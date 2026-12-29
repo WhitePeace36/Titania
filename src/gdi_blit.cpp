@@ -959,16 +959,42 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
     if (r) present.arm(gdi_get_dc_locked(hd));
     return r;
 }
-static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy)
+static inline __attribute__((always_inline)) void blt_copy_0xmm(void *dst, const void *src, size_t n)
+{
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+#if defined(__x86_64__)
+    if (n >= 128) {
+        __asm__ volatile("cld\n\trep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
+        return;
+    }
+    while (n >= 16) {
+        __asm__ volatile("movdqu (%1), %%xmm0\n\tmovdqu %%xmm0, (%0)" : : "r"(d), "r"(s) : "xmm0", "memory");
+        d += 16; s += 16; n -= 16;
+    }
+    if (n >= 8) {
+        uint64_t w; memcpy(&w, s, 8); memcpy(d, &w, 8);
+        d += 8; s += 8; n -= 8;
+    }
+    if (n >= 4) {
+        uint32_t w; memcpy(&w, s, 4); memcpy(d, &w, 4);
+        d += 4; s += 4; n -= 4;
+    }
+    while (n--) *d++ = *s++;
+#else
+    memcpy(d, s, n);
+#endif
+}
+static inline __attribute__((always_inline)) bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy)
 {
     if (w <= 0 || h <= 0) return false;
     if ((int64_t)x + w > INT_MAX || (int64_t)y + h > INT_MAX ||
         (int64_t)sx + w > INT_MAX || (int64_t)sy + h > INT_MAX) return false;
     uint32_t dv = (uint32_t)(uintptr_t)hd, sv = (uint32_t)(uintptr_t)hs;
     if (!dv || !sv) return false;
-    if (__builtin_expect(tt_gdi_lock_depth() != 0, 0)) return false;
 
-    gdi_shared_guard guard;
+    /* gdi_shared_try_enter_ms() returns -1 when gdi_lock_depth > 0 */
+    gdi_shared_guard_ms guard;
     if (__builtin_expect(!guard, 0)) return false;
     const dc_blt_slot &ds = g_dc_blt[dv & (DC_FAST_SLOTS - 1u)];
     uint32_t dseq = __atomic_load_n(&ds.seq, __ATOMIC_ACQUIRE);
@@ -1012,15 +1038,15 @@ static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int 
     size_t row_bytes = (size_t)cnt * 4u;
 
     if (a0 == 0 && src_x0 == 0 && dpitch == spitch && dpitch > 0 && (size_t)dpitch == row_bytes) {
-        memcpy(dtop + b0 * (int64_t)dpitch, stop + src_y0 * (int64_t)spitch, row_bytes * (size_t)rows);
+        blt_copy_0xmm(dtop + b0 * (int64_t)dpitch, stop + src_y0 * (int64_t)spitch, row_bytes * (size_t)rows);
     } else if (a0 == 0 && src_x0 == 0 && dpitch == spitch && dpitch < 0 && (size_t)(-(int64_t)dpitch) == row_bytes) {
         int64_t dlast = b0 + rows - 1, slast = src_y0 + rows - 1;
-        memcpy(dtop + dlast * (int64_t)dpitch, stop + slast * (int64_t)spitch, row_bytes * (size_t)rows);
+        blt_copy_0xmm(dtop + dlast * (int64_t)dpitch, stop + slast * (int64_t)spitch, row_bytes * (size_t)rows);
     } else {
         uint8_t *dp = dtop + b0 * (int64_t)dpitch + a0 * 4;
         const uint8_t *sp = stop + src_y0 * (int64_t)spitch + src_x0 * 4;
         for (int64_t r = 0; r < rows; r++, dp += dpitch, sp += spitch)
-            memcpy(dp, sp, row_bytes);
+            blt_copy_0xmm(dp, sp, row_bytes);
     }
     return true;
 }
@@ -1056,7 +1082,8 @@ static WINAPI __attribute__((noinline)) BOOL bitblt_slow(HDC hd, int x, int y, i
     if (r) present.arm(gdi_get_dc_locked(hd));
     return r;
 }
-static WINAPI BOOL tt_BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, DWORD rop)
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+BOOL tt_BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, DWORD rop)
 {
     if (rop & 0x40000000 /* CAPTUREBLT */) rop &= ~0x40000000u;
     if (rop & 0x80000000 /* NOMIRRORBITMAP */) rop &= ~0x80000000u;
@@ -1331,6 +1358,17 @@ static inline void src_rect_to_dev(const gdi_dc *sdc, int ox, int oy, int sx, in
     *rw = fabs(ax1 - ax0);
     *rh = fabs(ay1 - ay0);
 }
+/* Exact rounded / 255: matches (v + 127) / 255 bit-for-bit for all v in [0, 65025] */
+static inline __attribute__((always_inline)) uint32_t div255_round(uint32_t v)
+{
+    uint32_t t = v + 128u;
+    return (t + (t >> 8)) >> 8;
+}
+static inline __attribute__((always_inline)) uint32_t swar_div255_pair(uint32_t pair)
+{
+    pair += 0x00800080u;
+    return ((pair + ((pair >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+}
 static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, BLENDFUNCTION_ bf)
 {
     gdi_held_present present(hd);
@@ -1395,38 +1433,70 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
     if (can_unlock) pin.pin(db, si.b, nullptr);
     {
         gdi_unlock_scope unlock(can_unlock);
-        bool have = direct || fetch_scaled(si_local, fsx, fsy, fsw, fsh, dwl, dhl, area.left - oxl, area.top - oyl, area.right - oxl, area.bottom - oyl, blit_surf, true);
-        for (int i = 0; have && i < n; i++) {
-            int x0 = std::max<int>(area.left, b[i].x1), y0 = std::max<int>(area.top, b[i].y1), x1 = std::min<int>(area.right, b[i].x2), y1 = std::min<int>(area.bottom, b[i].y2);
-            if (x0 >= x1) continue;
-            int cnt = x1 - x0;
-            for (int yy = y0; yy < y1; yy++) {
-                uint32_t *row = v.px + (long)yy * v.pitch + x0;
-                const uint32_t *sr = direct
-                    ? (const uint32_t *)(si_local.b->top + (long)(syi + (yy - oyl)) * si_local.b->pitch) + (sxi + (x0 - oxl))
-                    : blit_surf.data() + (size_t)(yy - area.top) * aw + (x0 - area.left);
-                for (int k = 0; k < cnt; k++) {
-                    /* out = src * ca + dst * (1 - src_alpha * ca); without AC_SRC_ALPHA the source is opaque */
-                    uint32_t S = sr[k], D = row[k], o = 0;
-                    if (per_pixel) {
-                        uint32_t sa8 = S >> 24, sa = (sa8 * ca + 127) / 255;
-                        for (int c = 0; c < 32; c += 8) {
-                            uint32_t sc = (S >> c) & 0xFF, dv = (D >> c) & 0xFF;
-                            uint32_t r = (sc * ca + 127) / 255 + (dv * (255 - sa) + 127) / 255;
-                            o |= (r > 255 ? 255 : r) << c;
+        if (ca != 0) {
+            bool have = direct || fetch_scaled(si_local, fsx, fsy, fsw, fsh, dwl, dhl, area.left - oxl, area.top - oyl, area.right - oxl, area.bottom - oyl, blit_surf, true);
+            for (int i = 0; have && i < n; i++) {
+                int x0 = std::max<int>(area.left, b[i].x1), y0 = std::max<int>(area.top, b[i].y1), x1 = std::min<int>(area.right, b[i].x2), y1 = std::min<int>(area.bottom, b[i].y2);
+                if (x0 >= x1) continue;
+                int cnt = x1 - x0;
+                for (int yy = y0; yy < y1; yy++) {
+                    uint32_t *row = v.px + (long)yy * v.pitch + x0;
+                    const uint32_t *sr = direct
+                        ? (const uint32_t *)(si_local.b->top + (long)(syi + (yy - oyl)) * si_local.b->pitch) + (sxi + (x0 - oxl))
+                        : blit_surf.data() + (size_t)(yy - area.top) * aw + (x0 - area.left);
+                    if (!per_pixel) {
+                        if (ca == 255u) {
+                            memcpy(row, sr, (size_t)cnt * 4u);
+                        } else {
+                            const uint32_t ica = 255u - ca;
+                            for (int k = 0; k < cnt; k++) {
+                                uint32_t S = sr[k], D = row[k];
+                                uint32_t rb = (S & 0x00FF00FFu) * ca + (D & 0x00FF00FFu) * ica + 0x00800080u;
+                                rb = ((rb + ((rb >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+                                uint32_t ag = ((S >> 8) & 0x00FF00FFu) * ca + ((D >> 8) & 0x00FF00FFu) * ica + 0x00800080u;
+                                ag = (ag + ((ag >> 8) & 0x00FF00FFu)) & 0xFF00FF00u;
+                                row[k] = rb | ag;
+                            }
+                        }
+                    } else if (ca == 255u) {
+                        /* AC_SRC_ALPHA with ca == 255: premultiplied source */
+                        for (int k = 0; k < cnt; k++) {
+                            uint32_t S = sr[k];
+                            if (!S) continue;
+                            uint32_t sa = S >> 24;
+                            if (sa == 255u) { row[k] = S; continue; }
+                            uint32_t inv = 255u - sa, D = row[k];
+                            uint32_t drb = swar_div255_pair((D & 0x00FF00FFu) * inv);
+                            uint32_t dag = swar_div255_pair(((D >> 8) & 0x00FF00FFu) * inv);
+                            uint32_t b0 = (S & 0xFFu) + (drb & 0xFFu);
+                            uint32_t g0 = ((S >> 8) & 0xFFu) + (dag & 0xFFu);
+                            uint32_t r0 = ((S >> 16) & 0xFFu) + (drb >> 16);
+                            uint32_t a0 = sa + (dag >> 16);
+                            row[k] = (b0 > 255u ? 255u : b0) | ((g0 > 255u ? 255u : g0) << 8) |
+                                     ((r0 > 255u ? 255u : r0) << 16) | ((a0 > 255u ? 255u : a0) << 24);
                         }
                     } else {
-                        for (int c = 0; c < 32; c += 8) {
-                            uint32_t sc = (S >> c) & 0xFF, dv = (D >> c) & 0xFF;
-                            uint32_t r = (sc * ca + dv * (255 - ca) + 127) / 255;
-                            o |= (r > 255 ? 255 : r) << c;
+                        for (int k = 0; k < cnt; k++) {
+                            uint32_t S = sr[k];
+                            if (!S) continue;
+                            uint32_t sa = div255_round((S >> 24) * ca);
+                            uint32_t inv = 255u - sa, D = row[k];
+                            uint32_t srb = swar_div255_pair((S & 0x00FF00FFu) * ca);
+                            uint32_t sag = swar_div255_pair(((S >> 8) & 0x00FF00FFu) * ca);
+                            uint32_t drb = swar_div255_pair((D & 0x00FF00FFu) * inv);
+                            uint32_t dag = swar_div255_pair(((D >> 8) & 0x00FF00FFu) * inv);
+                            uint32_t b0 = (srb & 0xFFu) + (drb & 0xFFu);
+                            uint32_t g0 = (sag & 0xFFu) + (dag & 0xFFu);
+                            uint32_t r0 = (srb >> 16) + (drb >> 16);
+                            uint32_t a0 = (sag >> 16) + (dag >> 16);
+                            row[k] = (b0 > 255u ? 255u : b0) | ((g0 > 255u ? 255u : g0) << 8) |
+                                     ((r0 > 255u ? 255u : r0) << 16) | ((a0 > 255u ? 255u : a0) << 24);
                         }
                     }
-                    row[k] = o;
                 }
             }
+            if (!direct) tls_trim(blit_surf);
         }
-        if (!direct) tls_trim(blit_surf);
     }
     pixman_region32_fini(&clip);
     if (can_unlock) blit_finish_unlocked(dst_h, db, dst_argb, v, vrect, area, false);
@@ -1463,6 +1533,11 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     bool dst_argb = db->argb();
     RECT vrect = { std::max<LONG>(area.left, 0), std::max<LONG>(area.top, 0), std::min<LONG>(area.right, db->w), std::min<LONG>(area.bottom, db->h) };
     bool can_unlock = (tt_gdi_lock_depth() == 1) && dc->kind == 0 && mem_bitmap_pinnable(db) && mem_bitmap_pinnable(si.b);
+    int sxi = (int)lround(fsx), syi = (int)lround(fsy);
+    bool direct = si.b->argb() && !si.mono_ddb && si.b != db &&
+                  fabs(fsw - (double)dwl) <= 1e-6 && fabs(fsh - (double)dhl) <= 1e-6 &&
+                  fabs(fsx - sxi) <= 1e-6 && fabs(fsy - syi) <= 1e-6 &&
+                  sxi >= 0 && syi >= 0 && sxi + dwl <= si.b->w && syi + dhl <= si.b->h;
     uint32_t k = gdi_pixel(key);
     int aw = area.right - area.left;
     int n; pixman_box32_t *b = pixman_region32_rectangles(&clip, &n);
@@ -1473,16 +1548,23 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     if (can_unlock) pin.pin(db, si.b, nullptr);
     {
         gdi_unlock_scope unlock(can_unlock);
-        TryPix<uint32_t> &s = blit_surf;
-        bool have = fetch_scaled(si_local, fsx, fsy, fsw, fsh, dwl, dhl, area.left - oxl, area.top - oyl, area.right - oxl, area.bottom - oyl, s, false);
+        bool have = direct || fetch_scaled(si_local, fsx, fsy, fsw, fsh, dwl, dhl, area.left - oxl, area.top - oyl, area.right - oxl, area.bottom - oyl, blit_surf, false);
         for (int i = 0; have && i < n; i++) {
             int x0 = std::max<int>(area.left, b[i].x1), y0 = std::max<int>(area.top, b[i].y1), x1 = std::min<int>(area.right, b[i].x2), y1 = std::min<int>(area.bottom, b[i].y2);
-            for (int yy = y0; yy < y1; yy++) for (int xx = x0; xx < x1; xx++) {
-                uint32_t S = s[(size_t)(yy - area.top) * aw + (xx - area.left)];
-                if ((S & 0xFFFFFF) != k) v.px[(long)yy * v.pitch + xx] = S;
+            if (x0 >= x1) continue;
+            int cnt = x1 - x0;
+            for (int yy = y0; yy < y1; yy++) {
+                uint32_t *drow = v.px + (long)yy * v.pitch + x0;
+                const uint32_t *sr = direct
+                    ? (const uint32_t *)(si_local.b->top + (long)(syi + (yy - oyl)) * si_local.b->pitch) + (sxi + (x0 - oxl))
+                    : blit_surf.data() + (size_t)(yy - area.top) * aw + (x0 - area.left);
+                for (int idx = 0; idx < cnt; idx++) {
+                    uint32_t S = sr[idx] & 0xFFFFFFu;
+                    if (S != k) drow[idx] = S;
+                }
             }
         }
-        tls_trim(blit_surf);
+        if (!direct) tls_trim(blit_surf);
     }
     pixman_region32_fini(&clip);
     if (can_unlock) blit_finish_unlocked(dst_h, db, dst_argb, v, vrect, area, false);

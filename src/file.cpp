@@ -31,6 +31,7 @@
 #include "util/wow64_mirror.h"
 #include "file_internal.h"
 #include "util/dos_attrib.h"
+#include "util/utf16.h"
 #include "util/volume.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -1543,8 +1544,14 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             }
         }
     }
-    struct stat ps;   /* (O_PATH | O_NOFOLLOW opens a link swapped in as the link: refused like the ELOOP of any other open) */
-    if (fd >= 0 && (of & O_NOFOLLOW) && !fstat(fd, &ps) && S_ISLNK(ps.st_mode)) { close(fd); fd = -1; errno = ELOOP; }
+    struct stat fst{};
+    bool have_fst = false, did_fst = false;
+    if (fd >= 0 && (of & O_NOFOLLOW)) {
+        /* (O_PATH | O_NOFOLLOW opens a link swapped in as the link: refused like the ELOOP of any other open) */
+        did_fst = true;
+        have_fst = (fstat(fd, &fst) == 0);
+        if (have_fst && S_ISLNK(fst.st_mode)) { close(fd); fd = -1; errno = ELOOP; }
+    }
     if (fd < 0 && (of & O_NOFOLLOW) && errno == ELOOP) { free(up); set_file_err(4395 /* ERROR_REPARSE_POINT_ENCOUNTERED */, (NTSTATUS)0xC000050B); return INVALID_HANDLE_VALUE; }
     if (fd < 0) {
         DWORD e = errno == EEXIST ? ERROR_FILE_EXISTS : tt_path_error(up, errno);
@@ -1553,8 +1560,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         set_file_win_err(e);
         return INVALID_HANDLE_VALUE;
     }
-    struct stat fst{};
-    bool have_fst = (fstat(fd, &fst) == 0);
+    if (!did_fst) have_fst = (fstat(fd, &fst) == 0);
     if (defer_reg_sd) {
         extern DWORD tt_file_dev_xattr_access_check(int fd, const char *upath, dev_t dev, bool is_dir, DWORD desired, DWORD *granted_out);
         const dev_t reg_dev = (!have_fst || S_ISREG(fst.st_mode)) ? (have_fst ? fst.st_dev : st.st_dev) : 0;
@@ -4734,12 +4740,16 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     /* a known class with a buffer that is not there: ERROR_NOACCESS */
     if (min_size[cls] && (!buf || !tt_mem_writable(buf, size))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     struct stat st; tt_btime birth;
-    if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, cls == 0 ? &birth : nullptr)) {
-        tt::Malloc<char> fp(tt_file_path_dup(o.get()));
-        tt_set_last_error(tt_path_error(fp, errno));
-        return FALSE;
+    DWORD rp = 0;
+    if (cls == 0 || cls == 1 || cls == 7 || cls == 8 || cls == 9 || cls == 18) {
+        if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, cls == 0 ? &birth : nullptr)) {
+            tt::Malloc<char> fp(tt_file_path_dup(o.get()));
+            tt_set_last_error(tt_path_error(fp, errno));
+            return FALSE;
+        }
+        if (o->u.file.link == TT_FILE_LINK)
+            rp = tt_file_link_stat(o.get(), &st);   /* the link itself: REPARSE_POINT + normalized link mode/size */
     }
-    DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself: REPARSE_POINT */
     if (cls == 0 && size >= 40) {          /* FileBasicInfo */
         uint8_t *b = ((uint8_t*)buf); FILETIME ft;
         tt_wr32_le(b + 32, attrs_from_stat_fd(fd, o.get(), &st, nullptr, &birth) | rp);
@@ -4755,21 +4765,56 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         tt_wr32_le(b + 16, (DWORD)nlink - (dp && nlink ? 1u : 0u));
         b[20] = dp; b[21] = S_ISDIR(st.st_mode);
     } else if ((cls == 2 || cls == 24) && size >= 8) { /* FileNameInfo / FileNormalizedNameInfo */
-        extern bool tt_fd_path(int fd, std::string *out);
+        char fd_sbo[512];
         std::string cur;
-        bool have_fd = !o->u.file.link && tt_fd_path(fd, &cur);
-        tt::Malloc<char> fp(have_fd ? nullptr : tt_file_path_dup(o.get()));
-        const char *use_p = have_fd ? cur.c_str() : fp.get();
-        char *wp = use_p ? tt_unix_to_win(use_p) : strdup("\\");
-        WCHAR *w = wp ? tt_u2w(wp[0] && wp[1] == ':' ? wp + 2 : wp, -1) : NULL;
-        if (!w) { ok = FALSE; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* (bug: a NULL name was dereferenced) */
-        else {
-            size_t l = tt_wcslen(w) * 2;
-            tt_wr32_le(buf, (DWORD)l);
-            if (size < 4 + l) { ok = FALSE; tt_set_last_error(ERROR_MORE_DATA); }
-            else memcpy((uint8_t *)buf + 4, w, l);
+        const char *use_p = nullptr;
+        if (!o->u.file.link) {
+            char lpath[64];
+            snprintf(lpath, sizeof lpath, "/proc/self/fd/%d", fd);
+            ssize_t rl = readlink(lpath, fd_sbo, sizeof fd_sbo - 1);
+            if (rl > 0 && (size_t)rl < sizeof fd_sbo - 1) {
+                fd_sbo[rl] = '\0';
+                static const char del[] = " (deleted)";
+                if (!((size_t)rl > sizeof del - 1 && !memcmp(fd_sbo + rl - (sizeof del - 1), del, sizeof del - 1)))
+                    use_p = fd_sbo;
+            } else if (rl >= (ssize_t)(sizeof fd_sbo - 1)) {
+                extern bool tt_fd_path(int fd, std::string *out);
+                if (tt_fd_path(fd, &cur)) use_p = cur.c_str();
+            }
         }
-        free(w); free(wp);
+        tt::Malloc<char> fp(use_p ? nullptr : tt_file_path_dup(o.get()));
+        if (!use_p) use_p = fp.get();
+        tt::Malloc<char> wp(use_p ? tt_unix_to_win(use_p) : nullptr);
+        if (use_p && !wp) { ok = FALSE; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
+        else {
+            const char *src = wp ? (wp[0] && wp[1] == ':' ? wp.get() + 2 : wp.get()) : "\\";
+            size_t slen = strlen(src);
+            WCHAR w_sbo[512];
+            WCHAR *w = w_sbo;
+            WCHAR *w_heap = nullptr;
+            int n = -1;
+            if (slen <= 512) {
+                n = tt_u8_to_u16(src, slen, w_sbo, 512, true);
+            } else {
+                n = tt_u8_to_u16(src, slen, nullptr, 0, true);
+                if (n >= 0 && (size_t)n <= SIZE_MAX / 2) {
+                    w_heap = (WCHAR *)malloc((size_t)n * sizeof(WCHAR));
+                    w = w_heap;
+                    if (!w) n = -1;
+                    else if (n) tt_u8_to_u16(src, slen, w, n, true);
+                } else {
+                    n = -1;
+                }
+            }
+            if (n < 0) { ok = FALSE; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
+            else {
+                size_t l = (size_t)n * 2;
+                tt_wr32_le(buf, (DWORD)l);
+                if (size < 4 + l) { ok = FALSE; tt_set_last_error(ERROR_MORE_DATA); }
+                else if (l) memcpy((uint8_t *)buf + 4, w, l);
+            }
+            free(w_heap);
+        }
     } else if (cls == 9) {                 /* FileAttributeTagInfo: the reparse tag of a link opened as itself or AF_UNIX socket, else 0 */
         tt_wr32_le(buf, attrs_from_stat_fd(fd, o.get(), &st, nullptr) | rp);
         tt_wr32_le((uint8_t *)buf + 4, rp ? tt_file_link_tag(o.get()) : S_ISSOCK(st.st_mode) ? 0x80000023u : 0);

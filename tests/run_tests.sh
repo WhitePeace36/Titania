@@ -8923,6 +8923,32 @@ run "test_h34_p1_d2d_iocp_g_1440 (Bug Hunt 34+35 P1/P2: global 0-COMDAT tt_peek_
 run "test_p3_stack_bytes_w6_1440 (Win11 26100 i386 __stdcall stack-pop arities for 6 ntdll + 13 user32 exports)" "TEST_P3_STACK_BYTES_W6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_stack_bytes_w6_1440.exe
 run "test_p3_ll2_ws1b_ld1_1440 (P3 WS-1b ShowWindow/redraw_rgn/upd_add/redraw_locked/g_startup_flags fast paths + LD-1 DefWindowProc/ntdll identity parity)" "TEST_P3_LL2_WS1B_LD1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_ll2_ws1b_ld1_1440.exe
 run "test_p3_reg_cryptmsg_1440 (Wave 1440 P3: reg query /f /k /d /v /s /c /e + R9 mass value delete order + CT-7 concurrent CryptMsg decode)" "TEST_P3_REG_CRYPTMSG_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_reg_cryptmsg_1440.exe
+run "test_h34_p1_perf_blit_wgi_1440 (Bug Hunt 34 P1/P2: BitBlt 0-XMM-spill, GdiAlphaBlend exact div-free & GdiTransparentBlt 1:1 direct, WGI GetCurrentReading 0-XMM-spill seqlock, file.cpp single fstat & lazy statx/SBO FileNameInfo)" "TEST_H34_P1_PERF_BLIT_WGI_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$FP 2>/dev/null; command rm -rf \"\$D\"" EXIT; mkdir -p "$D/in" || exit 1; python3 -I -c "
+import os, select, socket, struct, sys, time
+d, is32 = sys.argv[1], bool(sys.argv[2])
+evf = \"iiHHi\" if is32 else \"llHHi\"
+def ev(t, c, v): return struct.pack(evf, 0, 0, t, c, v)
+def sync(): return ev(0, 0, 0)
+def mkpad(node, hdr, init_evs):
+ s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(f\"{d}/new-{node}\"); s.listen(8); s.setblocking(False); os.rename(f\"{d}/new-{node}\", f\"{d}/in/{node}\")
+ return [s, hdr.encode(), init_evs, []]
+p_gp = mkpad(\"event1\", \"TITANIA-PAD 1\\nname Microsoft X-Box 360 pad\\nid 045e 028e\\nbus 3\\nkey 0x130 0x131 0x133 0x134 0x136 0x137 0x13a 0x13b 0x13d 0x13e\\nabs 0 -32768 32767\\nabs 1 -32768 32767\\nabs 2 0 255\\nabs 3 -32768 32767\\nabs 4 -32768 32767\\nabs 5 0 255\\nend\\n\", ev(3, 0, 0) + ev(3, 1, 0) + sync())
+p_wh = mkpad(\"event2\", \"TITANIA-PAD 1\\nname Test Racing Wheel\\nid 046d c29b\\nbus 3\\nkey 0x150 0x151 0x120 0x121\\nabs 8 -32768 32767\\nabs 9 0 255\\nabs 10 0 255\\nend\\n\", ev(3, 8, 0) + sync())
+p_st = mkpad(\"event3\", \"TITANIA-PAD 1\\nname Test Flight Stick\\nid 046d c215\\nbus 3\\nkey 0x120 0x121 0x122\\nabs 0 -32768 32767\\nabs 1 -32768 32767\\nabs 5 -32768 32767\\nend\\n\", ev(3, 0, 0) + ev(3, 1, 0) + sync())
+pads = [p_gp, p_wh, p_st]
+open(f\"{d}/ready\", \"w\").write(\"ok\")
+end = time.time() + 25
+while time.time() < end and not os.path.exists(f\"{d}/done\"):
+ r, _, _ = select.select([p[0] for p in pads], [], [], 0.01)
+ for s in r:
+  for p in pads:
+   if s is p[0]: c, _ = s.accept(); c.sendall(p[1] + p[2]); p[3].append(c)
+ if os.path.exists(f\"{d}/cmd_press\"):
+  os.unlink(f\"{d}/cmd_press\")
+  for c in p_gp[3]: c.sendall(ev(1, 0x130, 1) + ev(3, 0, 32767) + sync())
+  for c in p_wh[3]: c.sendall(ev(1, 0x150, 1) + ev(3, 8, 32767) + sync())
+  for c in p_st[3]: c.sendall(ev(1, 0x120, 1) + ev(3, 0, 32767) + sync())
+" "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" prlimit --core=1 ../titania test_h34_p1_perf_blit_wgi_1440.exe "$D"; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

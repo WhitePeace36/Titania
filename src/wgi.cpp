@@ -278,7 +278,60 @@ extern "C" {
 WINAPI uint64_t tt_qpc_fast_100ns(void);
 }
 /* reading time stamps: QueryPerformanceCounter's clock in microseconds (it counts host suspend; bug: CLOCK_MONOTONIC) */
-ULONGLONG now_us() { return tt_qpc_fast_100ns() / 10; }
+static inline __attribute__((always_inline)) ULONGLONG now_us() { return tt_qpc_fast_100ns() / 10; }
+
+/* Bumped lock-free on every joystick event or Dev disconnect so GetCurrentReading fast paths stay 0-spill & lock-free. */
+alignas(64) uint32_t g_joy_event_gen = 1;
+
+static inline __attribute__((always_inline)) bool wgi_writable_inline(void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t last = a + n - 1;
+    if (last < a) return false;
+    uintptr_t cur = a;
+    for (;;) {
+        if (!tt_touch_write_byte((void *)cur)) return false;
+        if ((cur | 4095u) >= last) return true;
+        cur = (cur | 4095u) + 1;
+    }
+}
+static inline __attribute__((always_inline)) bool wgi_poke_copy_inline(void *dst, const void *src, size_t n)
+{
+    int ok = 1;
+    if (n)
+        __asm__ volatile(
+            "cld\n\t"
+            "1: rep movsb\n\t"
+            "movl $1, %0\n\t"
+            "jmp 3f\n\t"
+            "2: xorl %0, %0\n\t"
+            "3:\n\t"
+            ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long 2b - .\n.popsection\n"
+            : "=&r"(ok), "+S"(src), "+D"(dst), "+c"(n)
+            :
+            : "memory", "cc");
+    return ok != 0;
+}
+static WINAPI __attribute__((noinline, cold)) bool wgi_poke_zero_ms(void *dst, size_t n)
+{
+    return tt_poke_zero(dst, n);
+}
+static inline __attribute__((always_inline)) void wgi_copy_0xmm(void *dst, const void *src, size_t n)
+{
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    while (n >= 8) {
+        uint64_t w; memcpy(&w, s, 8); memcpy(d, &w, 8);
+        s += 8; d += 8; n -= 8;
+    }
+    if (n >= 4) {
+        uint32_t w; memcpy(&w, s, 4); memcpy(d, &w, 4);
+        s += 4; d += 4; n -= 4;
+    }
+    while (n--) *d++ = *s++;
+}
 
 /* ------------------------------------------------------------------ IInspectable helpers */
 
@@ -552,6 +605,22 @@ struct Dev {
     WgiBox<HeadsetObj> *headset = nullptr;   /* null when no controller headset is attached */
     bool motor_made = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* vib, motor, headset */
+    pthread_mutex_t snap_lock = PTHREAD_MUTEX_INITIALIZER;   /* seqlock writers for GetCurrentReading snapshots */
+    uint32_t gp_snap_seq = 0, gp_snap_gen = 0;
+    uint8_t gp_snap_valid = 0;
+    GamepadReading gp_snap = {};
+    uint32_t raw_snap_seq = 0, raw_snap_gen = 0;
+    uint8_t raw_snap_valid = 0;
+    int raw_nbtn = 0, raw_nsw = 0, raw_nax = 0;
+    uint8_t raw_buttons[128] = {};
+    INT32 raw_switches[4] = {};
+    DOUBLE raw_axes[16] = {};
+    uint32_t wheel_snap_seq = 0, wheel_snap_gen = 0;
+    uint8_t wheel_snap_valid = 0;
+    RacingWheelReading wheel_snap = {};
+    uint32_t stick_snap_seq = 0, stick_snap_gen = 0;
+    uint8_t stick_snap_valid = 0;
+    FlightStickReading stick_snap = {};
     ~Dev() {
         if (!tt_unwind_ending) {
             if (motor) motor->release_native();
@@ -559,9 +628,18 @@ struct Dev {
             if (headset) headset->release_native();
         }
         pthread_mutex_destroy(&lock);
+        pthread_mutex_destroy(&snap_lock);
     }
     bool is_connected() const { return __atomic_load_n(&connected, __ATOMIC_ACQUIRE); }
-    void disconnect() { __atomic_store_n(&connected, false, __ATOMIC_RELEASE); }
+    void disconnect()
+    {
+        __atomic_store_n(&connected, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gp_snap_valid, (uint8_t)0, __ATOMIC_RELEASE);
+        __atomic_store_n(&raw_snap_valid, (uint8_t)0, __ATOMIC_RELEASE);
+        __atomic_store_n(&wheel_snap_valid, (uint8_t)0, __ATOMIC_RELEASE);
+        __atomic_store_n(&stick_snap_valid, (uint8_t)0, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_joy_event_gen, 1u, __ATOMIC_RELEASE);
+    }
     /* the force feedback motor (one per device, so StopAllEffects and the master gain cover every effect);
      * gamepads have none: their motors are Gamepad.Vibration, as on Windows */
     IInspectable *ff_motor()
@@ -906,25 +984,55 @@ public:
         if (dev->is_connected()) tt_joy_rumble(dev->id, (uint16_t)(v.LeftMotor * 65535 + 0.5), (uint16_t)(v.RightMotor * 65535 + 0.5));
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentReading(GamepadReading *r) override
+    static WINAPI __attribute__((noinline, cold)) HRESULT get_current_reading_slow(Dev *d, GamepadReading *r)
     {
-        if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER;
+        uint32_t gen = __atomic_load_n(&g_joy_event_gen, __ATOMIC_ACQUIRE);
         GamepadReading out = {};
-        out.Timestamp = now_us();
         tt_joy_pad p;
-        if (dev->is_connected() && tt_joy_gamepad(dev->id, &p)) {
+        if (d->is_connected() && tt_joy_gamepad(d->id, &p)) {
             static const struct { uint16_t xi; UINT32 wgi; } map[] = {
                 { 0x0010, 0x1 }, { 0x0020, 0x2 }, { 0x1000, 0x4 }, { 0x2000, 0x8 }, { 0x4000, 0x10 }, { 0x8000, 0x20 }, { 0x0001, 0x40 },
                 { 0x0002, 0x80 }, { 0x0004, 0x100 }, { 0x0008, 0x200 }, { 0x0100, 0x400 }, { 0x0200, 0x800 }, { 0x0040, 0x1000 }, { 0x0080, 0x2000 },
             };
             for (auto &m : map) if (p.buttons & m.xi) out.Buttons |= m.wgi;
-            auto stick = [](int16_t v) { double d = v / 32767.0; return d < -1 ? -1.0 : d; };
+            auto stick = [](int16_t v) { double dv = v / 32767.0; return dv < -1 ? -1.0 : dv; };
             out.LeftTrigger = p.lt / 255.0; out.RightTrigger = p.rt / 255.0;
             out.LeftThumbstickX = stick(p.lx); out.LeftThumbstickY = stick(p.ly);
             out.RightThumbstickX = stick(p.rx); out.RightThumbstickY = stick(p.ry);
         }
-        memcpy(r, &out, sizeof out);
-        return S_OK;
+        {
+            tt::ScopedLock l(d->snap_lock);
+            if (!d->gp_snap_valid || (int32_t)(gen - d->gp_snap_gen) >= 0) {
+                uint32_t q = __atomic_load_n(&d->gp_snap_seq, __ATOMIC_RELAXED);
+                __atomic_store_n(&d->gp_snap_seq, q + 1u, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                d->gp_snap = out;
+                __atomic_store_n(&d->gp_snap_gen, gen, __ATOMIC_RELAXED);
+                __atomic_store_n(&d->gp_snap_valid, (uint8_t)1, __ATOMIC_RELAXED);
+                __atomic_store_n(&d->gp_snap_seq, q + 2u, __ATOMIC_RELEASE);
+            }
+        }
+        out.Timestamp = now_us();
+        return tt_poke_copy(r, &out, sizeof out) ? S_OK : E_POINTER;
+    }
+    __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
+    HRESULT WINAPI GetCurrentReading(GamepadReading *r) override
+    {
+        if (__builtin_expect(!r || !wgi_writable_inline(r, sizeof(*r)), 0)) return E_POINTER;
+        Dev *d = dev;
+        uint32_t gen = __atomic_load_n(&g_joy_event_gen, __ATOMIC_ACQUIRE);
+        uint32_t s0 = __atomic_load_n(&d->gp_snap_seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((s0 & 1u) == 0 && __atomic_load_n(&d->gp_snap_valid, __ATOMIC_RELAXED) &&
+                             __atomic_load_n(&d->gp_snap_gen, __ATOMIC_RELAXED) == gen, 1)) {
+            alignas(8) uint64_t tmp[sizeof(GamepadReading) / 8];
+            wgi_copy_0xmm(tmp, &d->gp_snap, sizeof tmp);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&d->gp_snap_seq, __ATOMIC_RELAXED) == s0, 1)) {
+                tmp[0] = now_us();
+                return wgi_poke_copy_inline(r, tmp, sizeof tmp) ? S_OK : E_POINTER;
+            }
+        }
+        return get_current_reading_slow(d, r);
     }
 };
 
@@ -1005,29 +1113,26 @@ public:
         *kind = 2;   /* EightWay */
         return i >= 0 && i < dev->raw_switch_count() ? S_OK : E_INVALIDARG;
     }
-    HRESULT WINAPI GetCurrentReading(UINT32 nb, BYTE *buttons, UINT32 ns, INT32 *switches, UINT32 na, DOUBLE *axes, ULONGLONG *ts) override
+    static WINAPI __attribute__((noinline, cold)) HRESULT get_current_reading_slow(
+        Dev *d, UINT32 nb, BYTE *buttons, UINT32 ns, INT32 *switches, UINT32 na, DOUBLE *axes, ULONGLONG *ts)
     {
-        const tt_joy_layout &l = dev->lay;
-        const tt_pad_layout &pl = dev->play;
-        int nbtn = dev->raw_button_count(), nsw = dev->raw_switch_count(), nax = dev->raw_axis_count();
-        size_t sb = 0, ab = 0;
-        if (!ts || !tt_mem_writable(ts, sizeof(*ts)) ||
-            (nb && (!buttons || !tt_mem_writable(buttons, nb))) ||
-            (ns && (!switches || !tt::checked_mul((size_t)ns, sizeof(*switches), &sb) || !tt_mem_writable(switches, sb))) ||
-            (na && (!axes || !tt::checked_mul((size_t)na, sizeof(*axes), &ab) || !tt_mem_writable(axes, ab))))
-            return E_POINTER;
-        if (nb < (UINT32)nbtn || ns < (UINT32)nsw || na < (UINT32)nax) return E_INVALIDARG;
+        const tt_joy_layout &l = d->lay;
+        const tt_pad_layout &pl = d->play;
+        const UINT32 nbtn = (UINT32)d->raw_nbtn, nsw = (UINT32)d->raw_nsw, nax = (UINT32)d->raw_nax;
+        uint32_t gen = __atomic_load_n(&g_joy_event_gen, __ATOMIC_ACQUIRE);
         int abs[ABS_CNT] = {};
         uint8_t keys[KEY_CNT / 8 + 1];
-        bool on = dev->state(abs, keys);
+        bool on = d->state(abs, keys);
+        uint8_t btmp[128] = {};
+        INT32 stmp[4] = {};
+        DOUBLE atmp[16] = {};
         const int *btns = pl.xbox ? pl.buttons : l.buttons;
-        for (UINT32 i = 0; i < nb; i++) buttons[i] = on && (int)i < nbtn && tt_joy_bit(keys, btns[i]);
-        for (UINT32 i = 0; i < ns; i++) switches[i] = 0;
-        for (int i = 0, s = 0; i < l.nhats && (UINT32)s < ns; i++) {
+        for (UINT32 i = 0; i < nbtn; i++) btmp[i] = on && tt_joy_bit(keys, btns[i]);
+        for (int i = 0, s = 0; i < l.nhats && (UINT32)s < nsw; i++) {
             if (tt_pad_skip_hat(pl, l.hats[i])) continue;
             int x = 0, y = 0;
             if (on) tt_joy_hat_state(&l, i, abs, keys, &x, &y);
-            switches[s++] = switch_pos(x, y);
+            stmp[s++] = switch_pos(x, y);
         }
         int ax_codes[16];
         int ax_n = 0;
@@ -1036,19 +1141,73 @@ public:
         } else {
             for (int i = 0; i < l.naxes; i++) ax_codes[ax_n++] = l.axes[i];
         }
-        for (UINT32 i = 0; i < na; i++) {
-            DOUBLE val = 0;
-            if ((int)i < ax_n) {
-                if (!on) val = 0.5;
-                else if (ax_codes[i] == TT_PAD_COMBINED_Z)
-                    val = (double)tt_pad_combined_z(dev->info, pl.lt_code, pl.rt_code, abs[pl.lt_code], abs[pl.rt_code]) / 65535.0;
-                else val = dev->unit(abs, ax_codes[i]);
-            }
-            memcpy(&axes[i], &val, sizeof val);
+        for (int i = 0; i < ax_n; i++) {
+            if (!on) atmp[i] = 0.5;
+            else if (ax_codes[i] == TT_PAD_COMBINED_Z)
+                atmp[i] = (double)tt_pad_combined_z(d->info, pl.lt_code, pl.rt_code, abs[pl.lt_code], abs[pl.rt_code]) / 65535.0;
+            else atmp[i] = d->unit(abs, ax_codes[i]);
         }
+        {
+            tt::ScopedLock lk(d->snap_lock);
+            if (!d->raw_snap_valid || (int32_t)(gen - d->raw_snap_gen) >= 0) {
+                uint32_t q = __atomic_load_n(&d->raw_snap_seq, __ATOMIC_RELAXED);
+                __atomic_store_n(&d->raw_snap_seq, q + 1u, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                if (nbtn) memcpy(d->raw_buttons, btmp, nbtn);
+                if (nsw) memcpy(d->raw_switches, stmp, (size_t)nsw * sizeof(INT32));
+                if (nax) memcpy(d->raw_axes, atmp, (size_t)nax * sizeof(DOUBLE));
+                __atomic_store_n(&d->raw_snap_gen, gen, __ATOMIC_RELAXED);
+                __atomic_store_n(&d->raw_snap_valid, (uint8_t)1, __ATOMIC_RELAXED);
+                __atomic_store_n(&d->raw_snap_seq, q + 2u, __ATOMIC_RELEASE);
+            }
+        }
+        if (nbtn && !tt_poke_copy(buttons, btmp, nbtn)) return E_POINTER;
+        if (nb > nbtn && !tt_poke_zero(buttons + nbtn, nb - nbtn)) return E_POINTER;
+        if (nsw && !tt_poke_copy(switches, stmp, (size_t)nsw * sizeof(INT32))) return E_POINTER;
+        if (ns > nsw && !tt_poke_zero(switches + nsw, (size_t)(ns - nsw) * sizeof(INT32))) return E_POINTER;
+        if (nax && !tt_poke_copy(axes, atmp, (size_t)nax * sizeof(DOUBLE))) return E_POINTER;
+        if (na > nax && !tt_poke_zero(axes + nax, (size_t)(na - nax) * sizeof(DOUBLE))) return E_POINTER;
         ULONGLONG now = now_us();
-        memcpy(ts, &now, sizeof now);
-        return S_OK;
+        return tt_poke_copy(ts, &now, sizeof now) ? S_OK : E_POINTER;
+    }
+    __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
+    HRESULT WINAPI GetCurrentReading(UINT32 nb, BYTE *buttons, UINT32 ns, INT32 *switches, UINT32 na, DOUBLE *axes, ULONGLONG *ts) override
+    {
+        Dev *d = dev;
+        const UINT32 nbtn = (UINT32)d->raw_nbtn, nsw = (UINT32)d->raw_nsw, nax = (UINT32)d->raw_nax;
+        size_t sb = (size_t)ns * sizeof(*switches), ab = (size_t)na * sizeof(*axes);
+        if (__builtin_expect(!ts || (nb && !buttons) ||
+                             (ns && (!switches || ns > SIZE_MAX / sizeof(*switches))) ||
+                             (na && (!axes || na > SIZE_MAX / sizeof(*axes))) ||
+                             !wgi_writable_inline(ts, sizeof(*ts)) ||
+                             (nb && !wgi_writable_inline(buttons, nb)) ||
+                             (ns && !wgi_writable_inline(switches, sb)) ||
+                             (na && !wgi_writable_inline(axes, ab)), 0))
+            return E_POINTER;
+        if (__builtin_expect(nb < nbtn || ns < nsw || na < nax, 0)) return E_INVALIDARG;
+        uint32_t gen = __atomic_load_n(&g_joy_event_gen, __ATOMIC_ACQUIRE);
+        uint32_t s0 = __atomic_load_n(&d->raw_snap_seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((s0 & 1u) == 0 && __atomic_load_n(&d->raw_snap_valid, __ATOMIC_RELAXED) &&
+                             __atomic_load_n(&d->raw_snap_gen, __ATOMIC_RELAXED) == gen, 1)) {
+            uint8_t btmp[128];
+            INT32 stmp[4];
+            alignas(8) uint64_t atmp[16];
+            if (nbtn) wgi_copy_0xmm(btmp, d->raw_buttons, nbtn);
+            if (nsw) wgi_copy_0xmm(stmp, d->raw_switches, (size_t)nsw * sizeof(INT32));
+            if (nax) wgi_copy_0xmm(atmp, d->raw_axes, (size_t)nax * sizeof(uint64_t));
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&d->raw_snap_seq, __ATOMIC_RELAXED) == s0, 1)) {
+                if (nbtn && !wgi_poke_copy_inline(buttons, btmp, nbtn)) return E_POINTER;
+                if (__builtin_expect(nb > nbtn, 0) && !wgi_poke_zero_ms(buttons + nbtn, nb - nbtn)) return E_POINTER;
+                if (nsw && !wgi_poke_copy_inline(switches, stmp, (size_t)nsw * sizeof(INT32))) return E_POINTER;
+                if (__builtin_expect(ns > nsw, 0) && !wgi_poke_zero_ms(switches + nsw, (size_t)(ns - nsw) * sizeof(INT32))) return E_POINTER;
+                if (nax && !wgi_poke_copy_inline(axes, atmp, (size_t)nax * sizeof(uint64_t))) return E_POINTER;
+                if (__builtin_expect(na > nax, 0) && !wgi_poke_zero_ms(axes + nax, (size_t)(na - nax) * sizeof(uint64_t))) return E_POINTER;
+                ULONGLONG now = now_us();
+                return wgi_poke_copy_inline(ts, &now, sizeof now) ? S_OK : E_POINTER;
+            }
+        }
+        return get_current_reading_slow(d, nb, buttons, ns, switches, na, axes, ts);
     }
 };
 
@@ -1082,21 +1241,21 @@ public:
         *label = 0;
         return b && !(b & (b - 1)) && b <= 0x40000000 ? S_OK : E_INVALIDARG;
     }
-    HRESULT WINAPI GetCurrentReading(RacingWheelReading *r) override
+    static WINAPI __attribute__((noinline, cold)) HRESULT get_current_reading_slow(WheelObj *self, RacingWheelReading *r)
     {
-        if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER;
+        Dev *d = self->dev;
+        uint32_t gen = __atomic_load_n(&g_joy_event_gen, __ATOMIC_ACQUIRE);
         RacingWheelReading out = {};
-        out.Timestamp = now_us();
         int abs[ABS_CNT] = {};
         uint8_t keys[KEY_CNT / 8 + 1];
-        if (dev->state(abs, keys)) {
-            out.Wheel = dev->centered(abs, axis_wheel());
-            int t = axis_throttle(), b = axis_brake();
-            out.Throttle = t >= 0 ? dev->unit(abs, t) : 0;
-            out.Brake = b >= 0 ? dev->unit(abs, b) : 0;
+        if (d->state(abs, keys)) {
+            out.Wheel = d->centered(abs, self->axis_wheel());
+            int t = self->axis_throttle(), b = self->axis_brake();
+            out.Throttle = t >= 0 ? d->unit(abs, t) : 0;
+            out.Brake = b >= 0 ? d->unit(abs, b) : 0;
             if (tt_joy_bit(keys, BTN_GEAR_DOWN)) out.Buttons |= 0x1;   /* PreviousGear */
             if (tt_joy_bit(keys, BTN_GEAR_UP)) out.Buttons |= 0x2;     /* NextGear */
-            const tt_joy_layout &l = dev->lay;
+            const tt_joy_layout &l = d->lay;
             if (l.nhats) {
                 int x, y;
                 tt_joy_hat_state(&l, 0, abs, keys, &x, &y);
@@ -1113,8 +1272,39 @@ public:
                 n++;
             }
         }
-        memcpy(r, &out, sizeof out);
-        return S_OK;
+        {
+            tt::ScopedLock lk(d->snap_lock);
+            if (!d->wheel_snap_valid || (int32_t)(gen - d->wheel_snap_gen) >= 0) {
+                uint32_t q = __atomic_load_n(&d->wheel_snap_seq, __ATOMIC_RELAXED);
+                __atomic_store_n(&d->wheel_snap_seq, q + 1u, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                d->wheel_snap = out;
+                __atomic_store_n(&d->wheel_snap_gen, gen, __ATOMIC_RELAXED);
+                __atomic_store_n(&d->wheel_snap_valid, (uint8_t)1, __ATOMIC_RELAXED);
+                __atomic_store_n(&d->wheel_snap_seq, q + 2u, __ATOMIC_RELEASE);
+            }
+        }
+        out.Timestamp = now_us();
+        return tt_poke_copy(r, &out, sizeof out) ? S_OK : E_POINTER;
+    }
+    __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
+    HRESULT WINAPI GetCurrentReading(RacingWheelReading *r) override
+    {
+        if (__builtin_expect(!r || !wgi_writable_inline(r, sizeof(*r)), 0)) return E_POINTER;
+        Dev *d = dev;
+        uint32_t gen = __atomic_load_n(&g_joy_event_gen, __ATOMIC_ACQUIRE);
+        uint32_t s0 = __atomic_load_n(&d->wheel_snap_seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((s0 & 1u) == 0 && __atomic_load_n(&d->wheel_snap_valid, __ATOMIC_RELAXED) &&
+                             __atomic_load_n(&d->wheel_snap_gen, __ATOMIC_RELAXED) == gen, 1)) {
+            alignas(8) uint64_t tmp[sizeof(RacingWheelReading) / 8];
+            wgi_copy_0xmm(tmp, &d->wheel_snap, sizeof tmp);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&d->wheel_snap_seq, __ATOMIC_RELAXED) == s0, 1)) {
+                tmp[0] = now_us();
+                return wgi_poke_copy_inline(r, tmp, sizeof tmp) ? S_OK : E_POINTER;
+            }
+        }
+        return get_current_reading_slow(this, r);
     }
 };
 
@@ -1136,26 +1326,56 @@ public:
         *label = 0;
         return b == 1 || b == 2 ? S_OK : E_INVALIDARG;
     }
-    HRESULT WINAPI GetCurrentReading(FlightStickReading *r) override
+    static WINAPI __attribute__((noinline, cold)) HRESULT get_current_reading_slow(Dev *d, FlightStickReading *r)
     {
-        if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER;
+        uint32_t gen = __atomic_load_n(&g_joy_event_gen, __ATOMIC_ACQUIRE);
         FlightStickReading out = {};
-        out.Timestamp = now_us();
         int abs[ABS_CNT] = {};
         uint8_t keys[KEY_CNT / 8 + 1];
-        if (dev->state(abs, keys)) {
-            const tt_joy_layout &l = dev->lay;
+        if (d->state(abs, keys)) {
+            const tt_joy_layout &l = d->lay;
             if (l.nbuttons > 0 && tt_joy_bit(keys, l.buttons[0])) out.Buttons |= 1;   /* FirePrimary: the trigger */
             if (l.nbuttons > 1 && tt_joy_bit(keys, l.buttons[1])) out.Buttons |= 2;   /* FireSecondary */
             if (l.nhats) { int x, y; tt_joy_hat_state(&l, 0, abs, keys, &x, &y); out.HatSwitch = switch_pos(x, y); }
-            const tt_joy_axis *a = dev->info.abs;
-            out.Roll = dev->centered(abs, ABS_X);
-            out.Pitch = dev->centered(abs, ABS_Y);
-            out.Yaw = a[ABS_RZ].present ? dev->centered(abs, ABS_RZ) : dev->centered(abs, ABS_RUDDER);
-            out.Throttle = a[ABS_THROTTLE].present ? dev->unit(abs, ABS_THROTTLE) : 0;
+            const tt_joy_axis *a = d->info.abs;
+            out.Roll = d->centered(abs, ABS_X);
+            out.Pitch = d->centered(abs, ABS_Y);
+            out.Yaw = a[ABS_RZ].present ? d->centered(abs, ABS_RZ) : d->centered(abs, ABS_RUDDER);
+            out.Throttle = a[ABS_THROTTLE].present ? d->unit(abs, ABS_THROTTLE) : 0;
         }
-        memcpy(r, &out, sizeof out);
-        return S_OK;
+        {
+            tt::ScopedLock lk(d->snap_lock);
+            if (!d->stick_snap_valid || (int32_t)(gen - d->stick_snap_gen) >= 0) {
+                uint32_t q = __atomic_load_n(&d->stick_snap_seq, __ATOMIC_RELAXED);
+                __atomic_store_n(&d->stick_snap_seq, q + 1u, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                d->stick_snap = out;
+                __atomic_store_n(&d->stick_snap_gen, gen, __ATOMIC_RELAXED);
+                __atomic_store_n(&d->stick_snap_valid, (uint8_t)1, __ATOMIC_RELAXED);
+                __atomic_store_n(&d->stick_snap_seq, q + 2u, __ATOMIC_RELEASE);
+            }
+        }
+        out.Timestamp = now_us();
+        return tt_poke_copy(r, &out, sizeof out) ? S_OK : E_POINTER;
+    }
+    __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
+    HRESULT WINAPI GetCurrentReading(FlightStickReading *r) override
+    {
+        if (__builtin_expect(!r || !wgi_writable_inline(r, sizeof(*r)), 0)) return E_POINTER;
+        Dev *d = dev;
+        uint32_t gen = __atomic_load_n(&g_joy_event_gen, __ATOMIC_ACQUIRE);
+        uint32_t s0 = __atomic_load_n(&d->stick_snap_seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((s0 & 1u) == 0 && __atomic_load_n(&d->stick_snap_valid, __ATOMIC_RELAXED) &&
+                             __atomic_load_n(&d->stick_snap_gen, __ATOMIC_RELAXED) == gen, 1)) {
+            alignas(8) uint64_t tmp[sizeof(FlightStickReading) / 8];
+            wgi_copy_0xmm(tmp, &d->stick_snap, sizeof tmp);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&d->stick_snap_seq, __ATOMIC_RELAXED) == s0, 1)) {
+                tmp[0] = now_us();
+                return wgi_poke_copy_inline(r, tmp, sizeof tmp) ? S_OK : E_POINTER;
+            }
+        }
+        return get_current_reading_slow(d, r);
     }
 };
 
@@ -1890,6 +2110,9 @@ Ctl make_ctl(const tt_joy_info &j)
     c.dev->info = j;
     tt_joy_layout_of(&j, &c.dev->lay);
     tt_pad_layout_of(&j, &c.dev->play);
+    c.dev->raw_nbtn = c.dev->raw_button_count();
+    c.dev->raw_nsw = c.dev->raw_switch_count();
+    c.dev->raw_nax = c.dev->raw_axis_count();
     classify(c.dev);
     c.items[K_RAW] = WgiBox<IInspectable>::adopt(static_cast<IRawGameController *>(new (std::nothrow) RawObj(c.dev)));
     if (c.dev->gamepad) c.items[K_GAMEPAD] = WgiBox<IInspectable>::adopt(static_cast<IGamepad *>(new (std::nothrow) GamepadObj(c.dev)));
@@ -2028,16 +2251,18 @@ void reconcile()
     delete rw;
 }
 
-/* the input thread's listener (native thread): only wakes the dispatcher */
-void on_joy(void *, uint32_t, int type, int, int) { if ((type == TT_JOY_ADDED || type < 0) && wake_obj) tt_event_set(wake_obj); }
+/* the input thread's listener (native thread): bumps snapshot gen and wakes the dispatcher on hotplug */
+void on_joy(void *, uint32_t, int type, int, int)
+{
+    __atomic_fetch_add(&g_joy_event_gen, 1u, __ATOMIC_RELEASE);
+    if ((type == TT_JOY_ADDED || type < 0) && wake_obj) tt_event_set(wake_obj);
+}
 
 void init()
 {
     HANDLE ev = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
-    if (ev) {
-        wake_obj = tt_handle_get(ev, TT_OBJ_EVENT);
-        tt_joy_listen(on_joy, nullptr);
-    }
+    if (ev) wake_obj = tt_handle_get(ev, TT_OBJ_EVENT);
+    tt_joy_listen(on_joy, nullptr);
     /* populate the initial list before spawning the dispatcher so reconcile() never runs concurrently */
     reconcile();
     if (!ev) return;

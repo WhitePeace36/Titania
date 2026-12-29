@@ -21293,3 +21293,8 @@ src/crypt_cmsg.cpp                    ^test_p3_reg_cryptmsg_1440\b
 src/crypt_cmsg_encode.cpp             ^test_p3_reg_cryptmsg_1440\b
 src/crypt_cmsg_param.cpp              ^test_p3_reg_cryptmsg_1440\b
 tests/test_p3_reg_cryptmsg_1440.c     ^test_p3_reg_cryptmsg_1440\b
+# test_h34_p1_perf_blit_wgi_1440: Bug Hunt 34 P1/P2 (gdi_blit BitBlt/AlphaBlend/TransparentBlt, wgi GetCurrentReading, file CreateFileW/GetFileInformationByHandleEx)
+src/gdi_blit.cpp                       ^test_h34_p1_perf_blit_wgi_1440\b
+src/wgi.cpp                            ^test_h34_p1_perf_blit_wgi_1440\b
+src/file.cpp                           ^test_h34_p1_perf_blit_wgi_1440\b
+tests/test_h34_p1_perf_blit_wgi_1440.c ^test_h34_p1_perf_blit_wgi_1440\b
