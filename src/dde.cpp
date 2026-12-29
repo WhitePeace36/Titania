@@ -14,6 +14,7 @@
 #include "titania.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/take_msg.h"
 #include "util/try_alloc.h"
@@ -25,6 +26,7 @@
 #include <unistd.h>
 #include <wctype.h>
 #include <algorithm>
+#include <climits>
 #include <memory>
 #include <new>
 #include <string>
@@ -223,6 +225,7 @@ struct DdeBytes {
     bool resize_zero(size_t want)
     {
         if (want <= n) { n = want; return true; }
+        if (!tt::can_alloc_hw(want)) return false;
         uint8_t *q = p ? (uint8_t *)realloc(p, want) : (uint8_t *)calloc(1, want);
         if (!q) return false;
         if (p) memset(q + n, 0, want - n);
@@ -554,13 +557,15 @@ static bool read_conv_context(const CONVCONTEXT_ *pCC, bool unicode, CONVCONTEXT
     if (!pCC) return true;
     if (!tt_mem_readable(pCC, sizeof(UINT))) return false;
     UINT cb = 0;
-    memcpy(&cb, pCC, sizeof cb);
+    if (!tt_probe_peek_copy(&cb, pCC, sizeof cb)) return false;
     if (cb < sizeof(UINT)) return false;
     size_t n = std::min<size_t>(cb, sizeof(CONVCONTEXT_));
     if (!tt_mem_readable(pCC, n)) return false;
-    memcpy(&out, pCC, n);
-    out.cb = sizeof(CONVCONTEXT_);
-    if (!out.iCodePage) out.iCodePage = unicode ? (int)CP_WINUNICODE_ : (int)CP_WINANSI_;
+    CONVCONTEXT_ tmp = default_conv_context(unicode);
+    if (!tt_probe_peek_copy(&tmp, pCC, n)) return false;
+    tmp.cb = sizeof(CONVCONTEXT_);
+    if (!tmp.iCodePage) tmp.iCodePage = unicode ? (int)CP_WINUNICODE_ : (int)CP_WINANSI_;
+    out = tmp;
     return true;
 }
 
@@ -937,12 +942,15 @@ static bool dde_exec_w_to_a(const uint8_t *in, size_t in_len, tt::TryBuf &out)
     while (slen < wlen && wsrc[slen] != 0) slen++;
     const uint8_t z = 0;
     if (!w2m) return out.append(&z, 1);
+    if (slen > (size_t)INT_MAX) return false;
     int need = slen ? w2m(0 /* CP_ACP */, 0, wsrc, (int)slen, nullptr, 0, nullptr, nullptr) : 0;
     if (need < 0) need = 0;
-    char *tmp = (char *)calloc((size_t)need + 1, 1);
+    size_t out_bytes = 0;
+    if (!tt::checked_add((size_t)need, (size_t)1, &out_bytes) || !tt::can_alloc_hw(out_bytes)) return false;
+    char *tmp = (char *)calloc(out_bytes, 1);
     if (!tmp) return false;
     if (need > 0) w2m(0 /* CP_ACP */, 0, wsrc, (int)slen, tmp, need, nullptr, nullptr);
-    bool ok = out.append(tmp, (size_t)need + 1);
+    bool ok = out.append(tmp, out_bytes);
     free(tmp);
     return ok;
 }
@@ -956,12 +964,18 @@ static bool dde_exec_a_to_w(const uint8_t *in, size_t in_len, tt::TryBuf &out)
     while (slen < in_len && in[slen] != 0) slen++;
     const WCHAR z = 0;
     if (!m2w) return out.append(&z, sizeof(z));
+    if (slen > (size_t)INT_MAX) return false;
     int need = slen ? m2w(0 /* CP_ACP */, 0, reinterpret_cast<const char *>(in), (int)slen, nullptr, 0) : 0;
     if (need < 0) need = 0;
-    WCHAR *tmp = (WCHAR *)calloc((size_t)need + 1, sizeof(WCHAR));
+    size_t out_elems = 0, out_bytes = 0;
+    if (!tt::checked_add((size_t)need, (size_t)1, &out_elems) ||
+        !tt::checked_mul(out_elems, sizeof(WCHAR), &out_bytes) ||
+        out_bytes > (size_t)UINT32_MAX ||
+        !tt::can_alloc_hw(out_bytes)) return false;
+    WCHAR *tmp = (WCHAR *)calloc(out_elems, sizeof(WCHAR));
     if (!tmp) return false;
     if (need > 0) m2w(0 /* CP_ACP */, 0, reinterpret_cast<const char *>(in), (int)slen, tmp, need);
-    bool ok = out.append(tmp, ((size_t)need + 1) * sizeof(WCHAR));
+    bool ok = out.append(tmp, out_bytes);
     free(tmp);
     return ok;
 }
@@ -1229,17 +1243,17 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         tt::TryBuf bytes;
         bool valid_poke = false;
         SIZE_T sz = tt_GlobalSize(hPoke);
-        if (sz >= 4 && sz <= (16u << 20)) {
+        if (sz >= 4 && (size_t)(sz - 4) <= (size_t)UINT32_MAX) {
             if (BYTE *p = (BYTE *)tt_GlobalLock(hPoke)) {
                 SHORT fmt = 0;
-                bool ok = tt_peek_copy(&pflags, p, 2) && tt_peek_copy(&fmt, p + 2, 2);
+                bool ok = tt_probe_peek_copy(&pflags, p, 2) && tt_probe_peek_copy(&fmt, p + 2, 2);
                 if (ok) {
                     wFmt = (UINT)(USHORT)fmt;
-                    uint8_t tmp[1024];
+                    uint8_t tmp[4096];
                     size_t off = 0, pay = (size_t)(sz - 4);
                     while (off < pay && ok) {
                         size_t take = std::min(pay - off, sizeof tmp);
-                        ok = tt_peek_copy(tmp, p + 4 + off, take) && bytes.append(tmp, take);
+                        ok = tt_probe_peek_copy(tmp, p + 4 + off, take) && bytes.append(tmp, take);
                         off += take;
                     }
                 }
@@ -1273,7 +1287,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         }
 
         UINT_PTR status = 0;
-        if (cb && hConv) {
+        if (cb && hConv && hData) {
             tt::UnwindUndo u_top(hszTop, dde_unwind_release_hsz);
             tt::UnwindUndo u_item(hszItem, dde_unwind_release_hsz);
             tt::UnwindUndo u_data(hData, dde_unwind_erase_data);
@@ -1312,17 +1326,19 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
 
         tt::TryBuf bytes;
         SIZE_T sz = tt_GlobalSize(hMem);
-        if (sz > 0 && sz <= (16u << 20)) {
+        bool exec_ok = (sz == 0);
+        if (sz > 0 && sz <= (size_t)UINT32_MAX) {
             if (void *p = tt_GlobalLock(hMem)) {
-                uint8_t tmp[1024];
+                uint8_t tmp[4096];
                 size_t off = 0;
                 bool ok = true;
                 while (off < sz && ok) {
                     size_t take = std::min((size_t)sz - off, sizeof tmp);
-                    ok = tt_peek_copy(tmp, (const uint8_t *)p + off, take) && bytes.append(tmp, take);
+                    ok = tt_probe_peek_copy(tmp, (const uint8_t *)p + off, take) && bytes.append(tmp, take);
                     off += take;
                 }
                 if (!ok) bytes = tt::TryBuf();
+                exec_ok = ok;
                 tt_GlobalUnlock(hMem);
             }
         }
@@ -1333,7 +1349,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
          * ASCII-leading UTF-16LE (b[0] != 0 && b[1] == 0) is recognized as Unicode; otherwise ANSI. */
         const uint8_t *bptr = (const uint8_t *)bytes.data();
         bool looks_uni = (bytes.size() >= 2 && bptr[0] != 0 && bptr[1] == 0);
-        if (bytes.size() > 0) {
+        if (exec_ok && bytes.size() > 0) {
             tt::TryBuf conv;
             if (!srv_unicode) {
                 if (looks_uni && dde_exec_w_to_a(bptr, bytes.size(), conv)) bytes.swap(conv);
@@ -1351,24 +1367,26 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
 
         PFNCALLBACK_ cb = nullptr;
         HANDLE hConv = nullptr, hszTop = nullptr, hData = nullptr;
-        pthread_mutex_lock(&dde_lock);
-        DdeInstance *in = find_inst_locked(inst_id);
-        if (in && in->cb && !(in->af_cmd & CBF_FAIL_EXECUTES_)) {
-            for (const auto &kv : convs) {
-                if (kv.second && kv.second->inst_id == inst_id && !kv.second->is_client && kv.second->raw_client == cli) {
-                    hConv = kv.second->handle;
-                    hszTop = kv.second->hsz_topic;
-                    hsz_add_internal_ref_locked(hszTop);
-                    cb = in->cb;
-                    hData = data_alloc_locked(inst_id, bytes.size() ? (const uint8_t *)bytes.data() : nullptr, bytes.size(), 0, 0, false);
-                    break;
+        if (exec_ok) {
+            pthread_mutex_lock(&dde_lock);
+            DdeInstance *in = find_inst_locked(inst_id);
+            if (in && in->cb && !(in->af_cmd & CBF_FAIL_EXECUTES_)) {
+                for (const auto &kv : convs) {
+                    if (kv.second && kv.second->inst_id == inst_id && !kv.second->is_client && kv.second->raw_client == cli) {
+                        hConv = kv.second->handle;
+                        hszTop = kv.second->hsz_topic;
+                        hsz_add_internal_ref_locked(hszTop);
+                        cb = in->cb;
+                        hData = data_alloc_locked(inst_id, bytes.size() ? (const uint8_t *)bytes.data() : nullptr, bytes.size(), 0, 0, false);
+                        break;
+                    }
                 }
             }
+            pthread_mutex_unlock(&dde_lock);
         }
-        pthread_mutex_unlock(&dde_lock);
 
         UINT_PTR status = 0;
-        if (cb && hConv) {
+        if (cb && hConv && hData) {
             tt::UnwindUndo u_top(hszTop, dde_unwind_release_hsz);
             tt::UnwindUndo u_data(hData, dde_unwind_erase_data);
             HANDLE ret = call_dde_cb(cb, XTYP_EXECUTE_, 0, hConv, hszTop, nullptr, hData, 0, 0);
@@ -1824,7 +1842,7 @@ static UINT dde_init_common(DWORD *pidInst, PFNCALLBACK_ pfnCallback, DWORD afCm
     if (!pidInst || !tt_mem_writable(pidInst, sizeof(DWORD))) return DMLERR_INVALIDPARAMETER_;
 
     DWORD existing = 0;
-    memcpy(&existing, pidInst, sizeof existing);
+    if (!tt_probe_peek_copy(&existing, pidInst, sizeof existing)) return DMLERR_INVALIDPARAMETER_;
 
     pthread_mutex_lock(&dde_lock);
     if (existing != 0) {
@@ -1868,7 +1886,12 @@ static UINT dde_init_common(DWORD *pidInst, PFNCALLBACK_ pfnCallback, DWORD afCm
     instances[id] = std::move(in);
     pthread_mutex_unlock(&dde_lock);
 
-    memcpy(pidInst, &id, sizeof id);
+    if (!tt_probe_poke_copy(pidInst, &id, sizeof id)) {
+        pthread_mutex_lock(&dde_lock);
+        instances.erase(id);
+        pthread_mutex_unlock(&dde_lock);
+        return DMLERR_INVALIDPARAMETER_;
+    }
     return DMLERR_NO_ERROR_;
 }
 
@@ -2048,8 +2071,19 @@ static WINAPI HANDLE tt_DdeCreateStringHandleW(DWORD idInst, LPCWSTR psz, int iC
     if (len == 0) return nullptr;
     if (len > MAX_DDE_STRING_CHARS) len = MAX_DDE_STRING_CHARS;
 
-    std::u16string str(len, u'\0');
-    memcpy(str.data(), psz, len * sizeof(WCHAR));
+    std::u16string str;
+    if (!tt::try_str_reset_resize(str, len)) {
+        pthread_mutex_lock(&dde_lock);
+        set_entry_err_locked(idInst, DMLERR_MEMORY_ERROR_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (!tt_probe_peek_copy(str.data(), psz, len * sizeof(WCHAR))) {
+        pthread_mutex_lock(&dde_lock);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
 
     pthread_mutex_lock(&dde_lock);
     DdeInstance *in = find_inst_or_err_locked(idInst);
@@ -2165,7 +2199,7 @@ static WINAPI DWORD tt_DdeQueryStringW(DWORD idInst, HANDLE hsz, LPWSTR psz, DWO
         /* Windows reads the NULL HSZ as an empty string and returns its size in bytes (Win11 26100). */
         pthread_mutex_unlock(&dde_lock);
         WCHAR nul = 0;
-        if (psz && cchMax && tt_mem_writable(psz, sizeof nul)) memcpy(psz, &nul, sizeof nul);
+        if (psz && cchMax && tt_mem_writable(psz, sizeof nul)) tt_probe_poke_copy(psz, &nul, sizeof nul);
         return sizeof(WCHAR);
     }
     DdeString *s = find_hsz_locked(hsz);
@@ -2188,9 +2222,14 @@ static WINAPI DWORD tt_DdeQueryStringW(DWORD idInst, HANDLE hsz, LPWSTR psz, DWO
         pthread_mutex_unlock(&dde_lock);
         return 0;
     }
-    if (copy_chars > 0) memcpy(psz, text.data(), copy_chars * sizeof(WCHAR));
     WCHAR nul = 0;
-    memcpy(psz + copy_chars, &nul, sizeof nul);
+    if ((copy_chars > 0 && !tt_probe_poke_copy(psz, text.data(), copy_chars * sizeof(WCHAR))) ||
+        !tt_probe_poke_copy(psz + copy_chars, &nul, sizeof nul)) {
+        pthread_mutex_lock(&dde_lock);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
     return (DWORD)copy_chars;
 }
 
@@ -2214,7 +2253,8 @@ static WINAPI DWORD tt_DdeQueryStringA(DWORD idInst, HANDLE hsz, LPSTR psz, DWOR
     if (!hsz) {
         /* Same as DdeQueryStringW: an empty string, size in bytes. */
         pthread_mutex_unlock(&dde_lock);
-        if (psz && cchMax && tt_mem_writable(psz, 1)) psz[0] = 0;
+        char nul = 0;
+        if (psz && cchMax && tt_mem_writable(psz, 1)) tt_probe_poke_copy(psz, &nul, 1);
         return 1;
     }
     DdeString *s = find_hsz_locked(hsz);
@@ -2241,8 +2281,14 @@ static WINAPI DWORD tt_DdeQueryStringA(DWORD idInst, HANDLE hsz, LPSTR psz, DWOR
         pthread_mutex_unlock(&dde_lock);
         return 0;
     }
-    if (copy_chars > 0) memcpy(psz, tmp.data(), copy_chars);
-    psz[copy_chars] = 0;
+    char nul = 0;
+    if ((copy_chars > 0 && !tt_probe_poke_copy(psz, tmp.data(), copy_chars)) ||
+        !tt_probe_poke_copy(psz + copy_chars, &nul, 1)) {
+        pthread_mutex_lock(&dde_lock);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
     return (DWORD)copy_chars;
 }
 
@@ -2410,7 +2456,12 @@ static WINAPI BYTE *tt_DdeAccessData(HANDLE hData, DWORD *pcbDataSize)
     BYTE *ptr = d->bytes.empty() ? empty_data_sentinel : d->bytes.data();
     pthread_mutex_unlock(&dde_lock);
 
-    if (pcbDataSize) memcpy(pcbDataSize, &sz, sizeof sz);
+    if (pcbDataSize && !tt_probe_poke_copy(pcbDataSize, &sz, sizeof sz)) {
+        pthread_mutex_lock(&dde_lock);
+        if (DdeData *d = find_data_locked(hData)) { if (d->access_count > 0) d->access_count--; }
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
     return ptr;
 }
 
@@ -3360,7 +3411,7 @@ static WINAPI UINT tt_DdeQueryConvInfo(HANDLE hConv, DWORD idTransaction, CONVIN
     (void)idTransaction;
     if (!pConvInfo || !tt_mem_readable(pConvInfo, sizeof(DWORD))) return 0;
     DWORD req_cb = 0;
-    memcpy(&req_cb, pConvInfo, sizeof req_cb);
+    if (!tt_probe_peek_copy(&req_cb, pConvInfo, sizeof req_cb)) return 0;
     if (req_cb < sizeof(DWORD)) return 0;
 
     size_t copy_len = std::min<size_t>(req_cb, sizeof(CONVINFO_));
@@ -3392,7 +3443,7 @@ static WINAPI UINT tt_DdeQueryConvInfo(HANDLE hConv, DWORD idTransaction, CONVIN
     ci.hwndPartner = c->is_client ? c->raw_server : c->raw_client;
     pthread_mutex_unlock(&dde_lock);
 
-    memcpy(pConvInfo, &ci, copy_len);
+    if (!tt_probe_poke_copy(pConvInfo, &ci, copy_len)) return 0;
     return (UINT)copy_len;
 }
 
@@ -3463,7 +3514,10 @@ static WINAPI BOOL tt_DdeSetQualityOfService(HWND hwndClient, const SQOS_ *pqosN
         return FALSE;
     }
     SQOS_ next = {};
-    memcpy(&next, pqosNew, sizeof next);
+    if (!tt_probe_peek_copy(&next, pqosNew, sizeof next)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (next.Length < sizeof(SQOS_)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -3490,7 +3544,10 @@ static WINAPI BOOL tt_DdeSetQualityOfService(HWND hwndClient, const SQOS_ *pqosN
     __atomic_store_n(&hwnd_qos_live, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&dde_lock);
 
-    if (pqosPrev) memcpy(pqosPrev, &prev, sizeof prev);
+    if (pqosPrev && !tt_probe_poke_copy(pqosPrev, &prev, sizeof prev)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 

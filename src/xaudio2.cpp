@@ -27,6 +27,7 @@
  */
 #include "xaudio2_internal.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/muldiv64.h"
 namespace tt_xa2 {
 /* ------------------------------------------------------------------ formats */
@@ -43,23 +44,31 @@ bool parse_src_format(const WAVEFORMATEX *wf, SrcFormat *f)
 {
     if (!wf || !tt_mem_readable(wf, 16)) return false;
     WAVEFORMATEX hdr = {};
-    memcpy(&hdr, wf, 16);
+    if (!tt_probe_peek_copy(&hdr, wf, 16)) return false;
     WORD tag = hdr.wFormatTag;
     f->ch = hdr.nChannels; f->rate = hdr.nSamplesPerSec; f->bits = hdr.wBitsPerSample; f->block = hdr.nBlockAlign;
     f->mask = default_mask(f->ch);
     WORD cbSize = 0;
+    std::vector<BYTE> tail;
     bool need_cb = (tag == 0xFFFE || tag == WAVE_FORMAT_WMAUDIO2 || tag == WAVE_FORMAT_WMAUDIO3 ||
                     tag == WAVE_FORMAT_XMA2 || tag == 2);
     if (need_cb) {
-        if (!tt_mem_readable(wf, sizeof(WAVEFORMATEX))) return false;
-        memcpy(&cbSize, (const BYTE *)wf + 16, sizeof(WORD));
-        if (cbSize && !tt_mem_readable((const BYTE *)(wf + 1), cbSize)) return false;
+        if (!tt_mem_readable(wf, sizeof(WAVEFORMATEX)) ||
+            !tt_probe_peek_copy(&cbSize, (const BYTE *)wf + 16, sizeof(WORD))) return false;
+        if (cbSize) {
+            if (!tt_mem_readable((const BYTE *)(wf + 1), cbSize)) return false;
+            if (!tt::try_vec_grow(tail, cbSize)) return false;
+            tail.resize(cbSize);
+            if (!tt_probe_peek_copy(tail.data(), (const BYTE *)(wf + 1), cbSize)) return false;
+        }
     }
     size_t ext_off = 0;
     if (tag == 0xFFFE) {
         if (cbSize < 22) return false;
         WAVEFORMATEXTENSIBLE x = {};
-        memcpy(&x, wf, sizeof(WAVEFORMATEXTENSIBLE));
+        x.Format = hdr;
+        x.Format.cbSize = cbSize;
+        memcpy((BYTE *)&x + sizeof(WAVEFORMATEX), tail.data(), 22);
         static const GUID sub_adpcm = { 0x0002, 0, 0x10, { 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71 } };
         static const GUID sub_wma2  = { 0x0161, 0, 0x10, { 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71 } };
         static const GUID sub_wma3  = { 0x0162, 0, 0x10, { 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71 } };
@@ -77,14 +86,25 @@ bool parse_src_format(const WAVEFORMATEX *wf, SrcFormat *f)
     f->avg = hdr.nAvgBytesPerSec;
     if (tag == WAVE_FORMAT_WMAUDIO2 || tag == WAVE_FORMAT_WMAUDIO3) {   /* xWMA: whole packets of nBlockAlign bytes */
         if (!f->block || !f->avg || f->ch > 8) return false;
-        f->extra.assign((const BYTE *)(wf + 1) + ext_off, (const BYTE *)(wf + 1) + cbSize);
+        if (ext_off == 0) {
+            f->extra = std::move(tail);
+        } else {
+            size_t rem = cbSize - ext_off;
+            f->extra.clear();
+            if (rem) {
+                if (!tt::try_vec_grow(f->extra, rem)) return false;
+                f->extra.assign(tail.data() + ext_off, tail.data() + cbSize);
+            }
+        }
         return true;
     }
     if (tag == WAVE_FORMAT_XMA2) {   /* XMA2WAVEFORMATEX: the 34-byte tail is the decoder's setup */
         if (cbSize < 34) return false;
-        const BYTE *x = (const BYTE *)(wf + 1);
+        const BYTE *x = tail.data();
         DWORD m = x[2] | x[3] << 8 | x[4] << 16 | (DWORD)x[5] << 24;
         if ((unsigned)__builtin_popcount(m) == f->ch) f->mask = m;
+        f->extra.clear();
+        if (!tt::try_vec_grow(f->extra, 34)) return false;
         f->extra.assign(x, x + 34);
         return true;
     }
@@ -92,7 +112,7 @@ bool parse_src_format(const WAVEFORMATEX *wf, SrcFormat *f)
     if (tag == 3) return f->bits == 32 && f->block == f->ch * 4;
     if (tag == 2) {   /* ADPCMWAVEFORMAT: wSamplesPerBlock, wNumCoef, the standard coefficients */
         if (cbSize < ext_off + 32 || f->ch > 2 || f->bits != 4) return false;
-        const BYTE *x = (const BYTE *)(wf + 1) + ext_off;
+        const BYTE *x = tail.data() + ext_off;
         f->spb = x[0] | x[1] << 8;
         unsigned ncoef = x[2] | x[3] << 8;
         if (ncoef < 7 || f->spb < 2 || (((f->spb - 2) * f->ch) & 1) || f->block != (f->spb - 2) * f->ch / 2 + 7 * f->ch) return false;

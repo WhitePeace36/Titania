@@ -22512,3 +22512,9 @@ src/odbc32.cpp                        ^test_h36_p2_unify_misc_1440\b
 src/msgbox.cpp                        ^test_h36_p2_unify_misc_1440\b
 src/newdev.cpp                        ^test_h36_p2_unify_misc_1440\b
 tests/test_h36_p2_unify_misc_1440.c   ^test_h36_p2_unify_misc_1440\b
+# test_h37_p1_dde_xa2_vfw_1440: Hunt 37 P1 DDE + XAudio2 + VFW + DSSENH
+src/dde.cpp                           ^test_h37_p1_dde_xa2_vfw_1440\b
+src/xaudio2.cpp                       ^test_h37_p1_dde_xa2_vfw_1440\b
+src/vfw_codecs.cpp                    ^test_h37_p1_dde_xa2_vfw_1440\b
+src/dssenh.cpp                        ^test_h37_p1_dde_xa2_vfw_1440\b
+tests/test_h37_p1_dde_xa2_vfw_1440.c  ^test_h37_p1_dde_xa2_vfw_1440\b

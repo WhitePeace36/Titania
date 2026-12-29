@@ -12,6 +12,7 @@
 #include "util/dib.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_shared.h"
 #include "com.h"
 #ifdef TT_HAVE_FFMPEG
@@ -183,8 +184,11 @@ struct ICDECOMPRESS_ {
 static bool read_bih(const BITMAPINFOHEADER_ *p, BITMAPINFOHEADER_ *out)
 {
     if (!p || !tt_mem_readable(p, sizeof(BITMAPINFOHEADER_))) return false;
-    memcpy(out, p, sizeof(BITMAPINFOHEADER_));
-    return out->biSize >= sizeof(BITMAPINFOHEADER_);
+    BITMAPINFOHEADER_ tmp = {};
+    if (!tt_probe_peek_copy(&tmp, p, sizeof(tmp))) return false;
+    if (tmp.biSize < sizeof(BITMAPINFOHEADER_)) return false;
+    *out = tmp;
+    return true;
 }
 
 static bool dib_dims(const BITMAPINFOHEADER_ &bi, uint32_t *w, uint32_t *h)
@@ -240,7 +244,7 @@ static LRESULT fill_icinfo(LPARAM lp1, LPARAM lp2, DWORD fcc, DWORD flags,
     copy_wstr_n(tmp.szName, 16, name);
     copy_wstr_n(tmp.szDescription, 128, desc);
     copy_wstr_n(tmp.szDriver, 128, drv);
-    memcpy(info, &tmp, sizeof(tmp));
+    if (!tt_probe_poke_copy(info, &tmp, sizeof(tmp))) return 0;
     return (LRESULT)sizeof(ICINFO_);
 }
 
@@ -398,10 +402,10 @@ static LRESULT WINAPI tt_msrle32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPAR
         return fill_icinfo(lp1, lp2, FCC_MRLE_, 0x00000001u /* VIDCF_QUALITY */,
                            "MRLE", "Microsoft RLE", "msrle32.dll");
     case ICM_GETDEFAULTQUALITY_:
-        if (lp1 && tt_mem_writable((void *)lp1, sizeof(DWORD))) { DWORD q = 8500; memcpy((void *)lp1, &q, 4); }
+        if (lp1 && tt_mem_writable((void *)lp1, sizeof(DWORD))) { DWORD q = 8500; tt_probe_poke_copy((void *)lp1, &q, 4); }
         return ICERR_OK_;
     case ICM_GETDEFAULTKEYFRAMERATE_:
-        if (lp1 && tt_mem_writable((void *)lp1, sizeof(DWORD))) { DWORD k = 15; memcpy((void *)lp1, &k, 4); }
+        if (lp1 && tt_mem_writable((void *)lp1, sizeof(DWORD))) { DWORD k = 15; tt_probe_poke_copy((void *)lp1, &k, 4); }
         return ICERR_OK_;
     case ICM_DECOMPRESS_QUERY_: {
         BITMAPINFOHEADER_ in = {}, out = {};
@@ -431,9 +435,11 @@ static LRESULT WINAPI tt_msrle32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPAR
         if (valid_pal_hdr &&
             tt_mem_readable((const uint8_t *)lp1 + in.biSize, (size_t)colors * 4u) &&
             tt_mem_writable((uint8_t *)lp2 + sizeof(out), (size_t)colors * 4u)) {
-            memmove((uint8_t *)lp2 + sizeof(out), (const uint8_t *)lp1 + in.biSize, (size_t)colors * 4u);
+            DWORD pal[256];
+            if (tt_probe_peek_copy(pal, (const uint8_t *)lp1 + in.biSize, (size_t)colors * 4u))
+                tt_probe_poke_copy((uint8_t *)lp2 + sizeof(out), pal, (size_t)colors * 4u);
         }
-        memcpy((void *)lp2, &out, sizeof(out));
+        if (!tt_probe_poke_copy((void *)lp2, &out, sizeof(out))) return ICERR_BADPARAM_;
         return ICERR_OK_;
     }
     case ICM_DECOMPRESS_BEGIN_:
@@ -443,7 +449,7 @@ static LRESULT WINAPI tt_msrle32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPAR
     case ICM_DECOMPRESS_: {
         if (!lp1 || !tt_mem_readable((const void *)lp1, sizeof(ICDECOMPRESS_))) return ICERR_BADPARAM_;
         ICDECOMPRESS_ icd = {};
-        memcpy(&icd, (const void *)lp1, sizeof(icd));
+        if (!tt_probe_peek_copy(&icd, (const void *)lp1, sizeof(icd))) return ICERR_BADPARAM_;
         if (!icd.lpbiInput || !icd.lpInput || !icd.lpbiOutput || !icd.lpOutput) return ICERR_BADPARAM_;
         BITMAPINFOHEADER_ in = {}, out = {};
         if (!read_bih(icd.lpbiInput, &in) || !read_bih(icd.lpbiOutput, &out)) return ICERR_BADFORMAT_;
@@ -468,7 +474,7 @@ static LRESULT WINAPI tt_msrle32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPAR
         if (!ok) return ICERR_ERROR_;
         if (tt_mem_writable(icd.lpbiOutput, sizeof(BITMAPINFOHEADER_))) {
             DWORD img_sz = (DWORD)dst_bytes;
-            memcpy((BYTE *)icd.lpbiOutput + offsetof(BITMAPINFOHEADER_, biSizeImage), &img_sz, sizeof(DWORD));
+            tt_probe_poke_copy((BYTE *)icd.lpbiOutput + offsetof(BITMAPINFOHEADER_, biSizeImage), &img_sz, sizeof(DWORD));
         }
         return ICERR_OK_;
     }
@@ -497,7 +503,7 @@ static LRESULT WINAPI tt_msrle32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPAR
         uint64_t sz = (uint64_t)img_bytes * 2ull + (uint64_t)ih * 2ull + 4ull;
         if (sz > UINT32_MAX || sz > (uint64_t)SIZE_MAX) return ICERR_BADFORMAT_;
         out.biSizeImage = (DWORD)sz;
-        memcpy((void *)lp2, &out, sizeof(out));
+        if (!tt_probe_poke_copy((void *)lp2, &out, sizeof(out))) return ICERR_BADPARAM_;
         return ICERR_OK_;
     }
     case ICM_COMPRESS_GET_SIZE_: {
@@ -516,7 +522,7 @@ static LRESULT WINAPI tt_msrle32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPAR
     case ICM_COMPRESS_: {
         if (!lp1 || !tt_mem_readable((const void *)lp1, sizeof(ICCOMPRESS_))) return ICERR_BADPARAM_;
         ICCOMPRESS_ icc = {};
-        memcpy(&icc, (const void *)lp1, sizeof(icc));
+        if (!tt_probe_peek_copy(&icc, (const void *)lp1, sizeof(icc))) return ICERR_BADPARAM_;
         if (!icc.lpbiInput || !icc.lpInput || !icc.lpbiOutput || !icc.lpOutput) return ICERR_BADPARAM_;
         BITMAPINFOHEADER_ in = {}, out = {};
         if (!read_bih(icc.lpbiInput, &in) || !read_bih(icc.lpbiOutput, &out)) return ICERR_BADFORMAT_;
@@ -542,15 +548,15 @@ static LRESULT WINAPI tt_msrle32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPAR
         }
         if (tt_mem_writable(icc.lpbiOutput, sizeof(BITMAPINFOHEADER_))) {
             DWORD img_sz = (DWORD)written;
-            memcpy((BYTE *)icc.lpbiOutput + offsetof(BITMAPINFOHEADER_, biSizeImage), &img_sz, sizeof(DWORD));
+            tt_probe_poke_copy((BYTE *)icc.lpbiOutput + offsetof(BITMAPINFOHEADER_, biSizeImage), &img_sz, sizeof(DWORD));
         }
         if (icc.lpdwFlags && tt_mem_writable(icc.lpdwFlags, sizeof(DWORD))) {
             DWORD fl = AVIIF_KEYFRAME_;
-            memcpy(icc.lpdwFlags, &fl, sizeof(DWORD));
+            tt_probe_poke_copy(icc.lpdwFlags, &fl, sizeof(DWORD));
         }
         if (icc.lpckid && tt_mem_writable(icc.lpckid, sizeof(DWORD))) {
             DWORD ck = mk_fcc('0', '0', 'd', 'c');
-            memcpy(icc.lpckid, &ck, sizeof(DWORD));
+            tt_probe_poke_copy(icc.lpckid, &ck, sizeof(DWORD));
         }
         return ICERR_OK_;
     }
@@ -675,7 +681,7 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
         size_t img_bytes = 0;
         if (!dib_image_bytes(out, &img_bytes)) return ICERR_BADFORMAT_;
         out.biSizeImage = (DWORD)img_bytes;
-        memcpy((void *)lp2, &out, sizeof(out));
+        if (!tt_probe_poke_copy((void *)lp2, &out, sizeof(out))) return ICERR_BADPARAM_;
         return ICERR_OK_;
     }
     case ICM_DECOMPRESS_BEGIN_: {
@@ -695,7 +701,7 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
             return (LRESULT)(DWORD)ICERR_ERROR_;
         if (!lp1 || !tt_mem_readable((const void *)lp1, sizeof(ICDECOMPRESS_))) return ICERR_BADPARAM_;
         ICDECOMPRESS_ icd = {};
-        memcpy(&icd, (const void *)lp1, sizeof(icd));
+        if (!tt_probe_peek_copy(&icd, (const void *)lp1, sizeof(icd))) return ICERR_BADPARAM_;
         if (!icd.lpbiInput || !icd.lpInput || !icd.lpbiOutput || !icd.lpOutput) return ICERR_BADPARAM_;
         BITMAPINFOHEADER_ in = {}, out = {};
         if (!read_bih(icd.lpbiInput, &in) || !read_bih(icd.lpbiOutput, &out)) return ICERR_BADFORMAT_;
@@ -736,7 +742,7 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
         }
         if (tt_mem_writable(icd.lpbiOutput, sizeof(BITMAPINFOHEADER_))) {
             DWORD img_sz = (DWORD)dst_bytes;
-            memcpy((BYTE *)icd.lpbiOutput + offsetof(BITMAPINFOHEADER_, biSizeImage), &img_sz, sizeof(DWORD));
+            tt_probe_poke_copy((BYTE *)icd.lpbiOutput + offsetof(BITMAPINFOHEADER_, biSizeImage), &img_sz, sizeof(DWORD));
         }
         return ICERR_OK_;
     }
@@ -764,7 +770,7 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
         out.biBitCount = 12;
         out.biCompression = FCC_IYUV_;
         out.biSizeImage = (DWORD)sz;
-        memcpy((void *)lp2, &out, sizeof(out));
+        if (!tt_probe_poke_copy((void *)lp2, &out, sizeof(out))) return ICERR_BADPARAM_;
         return ICERR_OK_;
     }
     case ICM_COMPRESS_GET_SIZE_: {
@@ -781,7 +787,7 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
     case ICM_COMPRESS_: {
         if (!lp1 || !tt_mem_readable((const void *)lp1, sizeof(ICCOMPRESS_))) return ICERR_BADPARAM_;
         ICCOMPRESS_ icc = {};
-        memcpy(&icc, (const void *)lp1, sizeof(icc));
+        if (!tt_probe_peek_copy(&icc, (const void *)lp1, sizeof(icc))) return ICERR_BADPARAM_;
         if (!icc.lpbiInput || !icc.lpInput || !icc.lpbiOutput || !icc.lpOutput) return ICERR_BADPARAM_;
         BITMAPINFOHEADER_ in = {}, out = {};
         if (!read_bih(icc.lpbiInput, &in) || !read_bih(icc.lpbiOutput, &out)) return ICERR_BADFORMAT_;
@@ -852,15 +858,15 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
         }
         if (tt_mem_writable(icc.lpbiOutput, sizeof(BITMAPINFOHEADER_))) {
             DWORD img_sz = (DWORD)dst_bytes;
-            memcpy((BYTE *)icc.lpbiOutput + offsetof(BITMAPINFOHEADER_, biSizeImage), &img_sz, sizeof(DWORD));
+            tt_probe_poke_copy((BYTE *)icc.lpbiOutput + offsetof(BITMAPINFOHEADER_, biSizeImage), &img_sz, sizeof(DWORD));
         }
         if (icc.lpdwFlags && tt_mem_writable(icc.lpdwFlags, sizeof(DWORD))) {
             DWORD fl = AVIIF_KEYFRAME_;
-            memcpy(icc.lpdwFlags, &fl, sizeof(DWORD));
+            tt_probe_poke_copy(icc.lpdwFlags, &fl, sizeof(DWORD));
         }
         if (icc.lpckid && tt_mem_writable(icc.lpckid, sizeof(DWORD))) {
             DWORD ck = mk_fcc('0', '0', 'd', 'c');
-            memcpy(icc.lpckid, &ck, sizeof(DWORD));
+            tt_probe_poke_copy(icc.lpckid, &ck, sizeof(DWORD));
         }
         return ICERR_OK_;
     }
@@ -1032,7 +1038,7 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
         size_t bytes = 0;
         if (!dib_image_bytes(out, &bytes)) return ICERR_BADFORMAT_;
         out.biSizeImage = (DWORD)bytes;
-        memcpy((void *)lp2, &out, sizeof(out));
+        if (!tt_probe_poke_copy((void *)lp2, &out, sizeof(out))) return ICERR_BADPARAM_;
         return ICERR_OK_;
     }
     case ICM_DECOMPRESS_BEGIN_: {
@@ -1066,7 +1072,7 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
 #ifdef TT_HAVE_FFMPEG
         if (!lp1 || !tt_mem_readable((const void *)lp1, sizeof(ICDECOMPRESS_))) return ICERR_BADPARAM_;
         ICDECOMPRESS_ icd = {};
-        memcpy(&icd, (const void *)lp1, sizeof(icd));
+        if (!tt_probe_peek_copy(&icd, (const void *)lp1, sizeof(icd))) return ICERR_BADPARAM_;
         if (!icd.lpbiInput || !icd.lpInput || !icd.lpbiOutput || !icd.lpOutput) return ICERR_BADPARAM_;
         BITMAPINFOHEADER_ in = {}, out = {};
         if (!read_bih(icd.lpbiInput, &in) || !read_bih(icd.lpbiOutput, &out)) return ICERR_BADFORMAT_;
@@ -1088,13 +1094,12 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
         if (!pkt) return ICERR_MEMORY_;
         refs.hold(pkt, [](void *p) { AVPacket *k = (AVPacket *)p; av.av_packet_free(&k); });
         if (av.av_new_packet(pkt, (int)in.biSizeImage) < 0) return ICERR_MEMORY_;
-        memcpy(pkt->data, icd.lpInput, in.biSizeImage);
+        if (!tt_probe_peek_copy(pkt->data, icd.lpInput, in.biSizeImage)) return ICERR_BADPARAM_;
         if (in.biBitCount && in.biBitCount <= 8) {
             DWORD colors[256];
             const DWORD all = 1u << in.biBitCount, n = in.biClrUsed && in.biClrUsed < all ? in.biClrUsed : all;
             const uint8_t *table = (const uint8_t *)icd.lpbiInput + in.biSize;
-            if (tt_mem_readable(table, n * 4u)) {
-                memcpy(colors, table, n * 4u);
+            if (tt_mem_readable(table, n * 4u) && tt_probe_peek_copy(colors, table, n * 4u)) {
                 if (!tt_av_packet_palette(av, pkt, colors, n)) return ICERR_MEMORY_;
             }
         }
@@ -1132,10 +1137,10 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
             int dl[4] = { td ? (int)dst_stride : -(int)dst_stride, 0, 0, 0 };
             av.sws_scale(inst->sws, inst->frm->data, inst->frm->linesize, 0, inst->frm->height, dp, dl);
         }
-        memcpy(icd.lpOutput, pic, dst_bytes);
+        if (!tt_probe_poke_copy(icd.lpOutput, pic, dst_bytes)) return ICERR_BADPARAM_;
         if (tt_mem_writable(icd.lpbiOutput, sizeof(BITMAPINFOHEADER_))) {
             DWORD img_sz = (DWORD)dst_bytes;
-            memcpy((BYTE *)icd.lpbiOutput + offsetof(BITMAPINFOHEADER_, biSizeImage), &img_sz, sizeof(DWORD));
+            tt_probe_poke_copy((BYTE *)icd.lpbiOutput + offsetof(BITMAPINFOHEADER_, biSizeImage), &img_sz, sizeof(DWORD));
         }
         return ICERR_OK_;
 #else
@@ -1248,10 +1253,11 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
     case DRV_OPEN_: {
         if (lp2 && tt_mem_writable((void *)lp2, sizeof(MCI_OPEN_DRV_W_))) {
             MCI_OPEN_DRV_W_ p = {};
-            memcpy(&p, (const void *)lp2, sizeof(p));
-            p.wCustomCommandTable = MCI_NO_COMMAND_TABLE_;
-            p.wType = MCI_DEVTYPE_DIGITAL_VIDEO_;
-            memcpy((void *)lp2, &p, sizeof(p));
+            if (tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p))) {
+                p.wCustomCommandTable = MCI_NO_COMMAND_TABLE_;
+                p.wType = MCI_DEVTYPE_DIGITAL_VIDEO_;
+                tt_probe_poke_copy((void *)lp2, &p, sizeof(p));
+            }
         }
         DWORD_PTR nid = (DWORD_PTR)g_mci_vid_next_id.fetch_add(1, std::memory_order_relaxed);
         MciVideoInst inst = {};
@@ -1277,7 +1283,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         if (!lp2 || !tt_mem_writable((void *)lp2, sizeof(MCI_DEVCAPS_P_))) return MCIERR_NULL_PARAMETER_BLOCK_;
         if (!((DWORD)lp1 & MCI_GETDEVCAPS_ITEM_)) return MCIERR_MISSING_PARAMETER_;
         MCI_DEVCAPS_P_ p = {};
-        memcpy(&p, (const void *)lp2, sizeof(p));
+        if (!tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p))) return MCIERR_NULL_PARAMETER_BLOCK_;
         LRESULT ret = 0;
         switch (p.dwItem) {
         case MCI_GETDEVCAPS_CAN_PLAY_:
@@ -1295,27 +1301,31 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         default:
             return MCIERR_UNSUPPORTED_FUNCTION_;
         }
-        memcpy((void *)lp2, &p, sizeof(p));
-        return ret;
+        return tt_probe_poke_copy((void *)lp2, &p, sizeof(p)) ? ret : MCIERR_NULL_PARAMETER_BLOCK_;
     }
     case MCI_INFO_: {
         if (!lp2 || !tt_mem_writable((void *)lp2, sizeof(MCI_INFO_W_))) return MCIERR_NULL_PARAMETER_BLOCK_;
         if (!((DWORD)lp1 & MCI_INFO_PRODUCT_)) return MCIERR_MISSING_PARAMETER_;
         MCI_INFO_W_ p = {};
-        memcpy(&p, (const void *)lp2, sizeof(p));
+        if (!tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p))) return MCIERR_NULL_PARAMETER_BLOCK_;
         size_t bytes = 0;
         if (!p.lpstrReturn || p.dwRetSize == 0 ||
             !tt::checked_mul((size_t)p.dwRetSize, sizeof(WCHAR), &bytes) ||
             !tt_mem_writable(p.lpstrReturn, bytes))
             return MCIERR_OUTOFRANGE_;
-        copy_wstr_n(p.lpstrReturn, p.dwRetSize, product);
+        WCHAR tmp[64];
+        size_t cap = std::min<size_t>((size_t)p.dwRetSize, sizeof(tmp) / sizeof(tmp[0]));
+        copy_wstr_n(tmp, cap, product);
+        size_t out_n = 0;
+        while (out_n + 1 < cap && tmp[out_n]) out_n++;
+        if (!tt_probe_poke_copy(p.lpstrReturn, tmp, (out_n + 1) * sizeof(WCHAR))) return MCIERR_OUTOFRANGE_;
         return 0;
     }
     case MCI_STATUS_: {
         if (!lp2 || !tt_mem_writable((void *)lp2, sizeof(MCI_STATUS_P_))) return MCIERR_NULL_PARAMETER_BLOCK_;
         if (!((DWORD)lp1 & MCI_STATUS_ITEM_)) return MCIERR_MISSING_PARAMETER_;
         MCI_STATUS_P_ p = {};
-        memcpy(&p, (const void *)lp2, sizeof(p));
+        if (!tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p))) return MCIERR_NULL_PARAMETER_BLOCK_;
         tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
@@ -1328,7 +1338,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         case MCI_STATUS_LENGTH_:        p.dwReturn = 0; break;
         default:                        return MCIERR_UNSUPPORTED_FUNCTION_;
         }
-        return tt_poke_copy((void *)lp2, &p, sizeof(p)) ? 0 : MCIERR_NULL_PARAMETER_BLOCK_;
+        return tt_probe_poke_copy((void *)lp2, &p, sizeof(p)) ? 0 : MCIERR_NULL_PARAMETER_BLOCK_;
     }
     case MCI_PLAY_: {
         tt::ScopedLock l(g_mci_vid_mtx);
@@ -1363,7 +1373,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         MCI_SEEK_P_ p;
-        if (lp2 && tt_peek_copy(&p, (const void *)lp2, sizeof(p))) it->second.position = p.dwTo;
+        if (lp2 && tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p))) it->second.position = p.dwTo;
         it->second.mode = MCI_MODE_STOP_;
         return 0;
     }
@@ -1372,7 +1382,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         MCI_SET_P_ p;
-        if (lp2 && tt_peek_copy(&p, (const void *)lp2, sizeof(p)) && ((DWORD)lp1 & 0x00000400u)) it->second.time_format = p.dwTimeFormat;
+        if (lp2 && tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p)) && ((DWORD)lp1 & 0x00000400u)) it->second.time_format = p.dwTimeFormat;
         return 0;
     }
     case MCI_WHERE_: {
@@ -1381,14 +1391,14 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         MCI_RECT_P_ p;
-        if (!tt_peek_copy(&p, (const void *)lp2, sizeof(p))) return MCIERR_NULL_PARAMETER_BLOCK_;
+        if (!tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p))) return MCIERR_NULL_PARAMETER_BLOCK_;
         p.left = it->second.rc[0]; p.top = it->second.rc[1];
         p.right = it->second.rc[2]; p.bottom = it->second.rc[3];
-        return tt_poke_copy((void *)lp2, &p, sizeof(p)) ? 0 : MCIERR_NULL_PARAMETER_BLOCK_;
+        return tt_probe_poke_copy((void *)lp2, &p, sizeof(p)) ? 0 : MCIERR_NULL_PARAMETER_BLOCK_;
     }
     case MCI_PUT_: {
         MCI_RECT_P_ p;
-        if (lp2 && tt_peek_copy(&p, (const void *)lp2, sizeof(p))) {
+        if (lp2 && tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p))) {
             tt::ScopedLock l(g_mci_vid_mtx);
             auto it = g_mci_vid_insts.find(id);
             if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
