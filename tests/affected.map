@@ -20803,3 +20803,12 @@ src/shortcuts.cpp                     ^test_h30_wmi_drag_dwm_1440\b
 src/wmi.cpp                           ^test_h30_wmi_drag_dwm_1440\b
 src/winmm_wave.cpp                    ^test_h30_wmi_drag_dwm_1440\b
 tests/test_h30_wmi_drag_dwm_1440.c    ^test_h30_wmi_drag_dwm_1440\b
+# test_h32_comdat_b2_1440: Bug Hunt 32 H32-AV-05 COMDAT tt_peek_table elimination & H32-UNIFY-13 wic_codecs can_alloc_hw
+src/dxva2.cpp                         ^test_h32_comdat_b2_1440\b
+src/xaudio2_voice.cpp                 ^test_h32_comdat_b2_1440\b
+src/mfsource.cpp                      ^test_h32_comdat_b2_1440\b
+src/dwrite_fallback.cpp               ^test_h32_comdat_b2_1440\b
+src/uiautomation.cpp                  ^test_h32_comdat_b2_1440\b
+src/uia_patterns.inc                  ^test_h32_comdat_b2_1440\b
+src/wic_codecs.cpp                    ^test_h32_comdat_b2_1440\b
+tests/test_h32_comdat_b2_1440.c       ^test_h32_comdat_b2_1440\b

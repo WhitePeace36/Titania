@@ -21,13 +21,14 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
-#include "util/guest_array.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "mf_d3d.h"
 #include "video_device_handles.h"
+#include <memory>
 #include <new>
 #include <pthread.h>
 #include <vector>
@@ -402,11 +403,11 @@ public:
             undo.end();
         }
         bool ok = true;
-        if (pDeviceGuid)           ok = ok && tt_poke_copy(pDeviceGuid, &guid_, sizeof(guid_));
-        if (pVideoDesc)            ok = ok && tt_poke_copy(pVideoDesc, &desc_, sizeof(desc_));
-        if (pConfig)               ok = ok && tt_poke_copy(pConfig, &cfg_, sizeof(cfg_));
-        if (pNumSurfaces)          ok = ok && tt_poke_copy(pNumSurfaces, &n, sizeof(n));
-        if (pDecoderRenderTargets) ok = ok && tt_poke_copy(pDecoderRenderTargets, &arr, sizeof(arr));
+        if (pDeviceGuid)           ok = ok && tt_probe_poke_copy(pDeviceGuid, &guid_, sizeof(guid_));
+        if (pVideoDesc)            ok = ok && tt_probe_poke_copy(pVideoDesc, &desc_, sizeof(desc_));
+        if (pConfig)               ok = ok && tt_probe_poke_copy(pConfig, &cfg_, sizeof(cfg_));
+        if (pNumSurfaces)          ok = ok && tt_probe_poke_copy(pNumSurfaces, &n, sizeof(n));
+        if (pDecoderRenderTargets) ok = ok && tt_probe_poke_copy(pDecoderRenderTargets, &arr, sizeof(arr));
         if (!ok) {
             free_arr(arr);
             return E_POINTER;
@@ -482,10 +483,16 @@ public:
                 !params.pCompressedBuffers || !tt_mem_readable(params.pCompressedBuffers, desc_bytes))
                 return E_INVALIDARG;
         }
-        tt::guest_array<DXVA2_DecodeBufferDesc_, 16> descs(params.NumCompBuffers);
+        DXVA2_DecodeBufferDesc_ sbo[16];
+        std::unique_ptr<DXVA2_DecodeBufferDesc_[]> heap;
+        DXVA2_DecodeBufferDesc_ *descs = sbo;
         if (params.NumCompBuffers) {
-            if (!descs.p) return E_OUTOFMEMORY;
-            if (!descs.read(params.pCompressedBuffers, params.NumCompBuffers)) return E_INVALIDARG;
+            if (params.NumCompBuffers > 16) {
+                heap.reset(new (std::nothrow) DXVA2_DecodeBufferDesc_[params.NumCompBuffers]);
+                if (!heap) return E_OUTOFMEMORY;
+                descs = heap.get();
+            }
+            if (!tt_probe_peek_copy(descs, params.pCompressedBuffers, desc_bytes)) return E_INVALIDARG;
         }
         if (params.pExtensionData &&
             !tt_mem_readable(params.pExtensionData, sizeof(DXVA2_DecodeExtensionData_)))
@@ -493,7 +500,7 @@ public:
         tt::ScopedLock l(lock_);
         if (!in_frame_) return E_FAIL;
         for (UINT i = 0; i < params.NumCompBuffers; i++) {
-            if (descs.p[i].CompressedBufferType > DXVA2_MAX_BUFFER_TYPE_)
+            if (descs[i].CompressedBufferType > DXVA2_MAX_BUFFER_TYPE_)
                 return E_INVALIDARG;
         }
         return S_OK;

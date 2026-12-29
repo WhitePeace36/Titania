@@ -1316,7 +1316,7 @@ public:
         if (hr < 0) return hr;
         if (!raw) return S_OK;
         size_t len = 0, bytes = 0;
-        bool ok_str = tt_peek_len(raw, &len) && !__builtin_mul_overflow(len, sizeof(WCHAR), &bytes);
+        bool ok_str = uia_peek_wlen(raw, &len) && !__builtin_mul_overflow(len, sizeof(WCHAR), &bytes);
         WCHAR *tmp = nullptr;
         if (ok_str && len) {
             tmp = (WCHAR *)malloc(bytes);
@@ -1324,7 +1324,7 @@ public:
                 if ((uintptr_t)raw >= 4 && tt_mem_readable((const uint8_t *)raw - 4, 4)) tt_SysFreeString(raw);
                 return E_OUTOFMEMORY;
             }
-            if (!tt_peek_copy(tmp, raw, bytes)) ok_str = false;
+            if (!tt_probe_peek_copy(tmp, raw, bytes)) ok_str = false;
         }
         if (ok_str && (uintptr_t)raw >= 4 && tt_mem_readable((const uint8_t *)raw - 4, 4))
             tt_SysFreeString(raw);
@@ -1666,11 +1666,11 @@ class ComProxyFactoryEntry final : public tt::Com<ComProxyFactoryEntry, IUIAutom
     {
         if (!s) return true;
         size_t len = 0, bytes = 0;
-        if (!tt_peek_len(s, &len) || __builtin_mul_overflow(len, sizeof(WCHAR), &bytes)) return false;
+        if (!uia_peek_wlen(s, &len) || __builtin_mul_overflow(len, sizeof(WCHAR), &bytes)) return false;
         if (!len) return true;
         WCHAR *tmp = (WCHAR *)malloc(bytes);
         if (!tmp) return false;
-        bool ok = tt_peek_copy(tmp, s, bytes);
+        bool ok = tt_probe_peek_copy(tmp, s, bytes);
         if (ok) val.assign(reinterpret_cast<const char16_t *>(tmp), len);
         free(tmp);
         return ok;
@@ -1792,7 +1792,7 @@ public:
                     return E_INVALIDARG;
                 }
                 evs.resize(cnt);
-                bool ok = tt_peek_copy(evs.data(), data, bytes);
+                bool ok = tt_probe_peek_copy(evs.data(), data, bytes);
                 sa_unaccess(winEvents);
                 if (!ok) return E_INVALIDARG;
             }
@@ -1883,7 +1883,7 @@ class ComProxyFactoryMapping final : public tt::Com<ComProxyFactoryMapping, IUIA
             if (data) sa_unaccess(sa);
             return E_INVALIDARG;
         }
-        bool ok_copy = tt_peek_copy(raw_ptrs->data(), data, bytes);
+        bool ok_copy = tt_probe_peek_copy(raw_ptrs->data(), data, bytes);
         sa_unaccess(sa);
         if (!ok_copy) return E_INVALIDARG;
         for (size_t i = 0; i < cnt; ++i) {
@@ -2201,7 +2201,7 @@ public:
         std::vector<int> tv;
         if (changesCount > 0) {
             tv.resize((size_t)changesCount);
-            if (!tt_peek_copy(tv.data(), changeTypes, bytes)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(tv.data(), changeTypes, bytes)) return E_INVALIDARG;
         }
         pthread_mutex_lock(&mu);
         changes_items.push_back({ scope, std::move(tv), h });
@@ -2237,7 +2237,7 @@ public:
         std::vector<int> pv;
         if (cnt > 0) {
             pv.resize((size_t)cnt);
-            if (!tt_peek_copy(pv.data(), props, bytes)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(pv.data(), props, bytes)) return E_INVALIDARG;
         }
         pthread_mutex_lock(&mu);
         prop_items.push_back({ scope, h, std::move(pv) });

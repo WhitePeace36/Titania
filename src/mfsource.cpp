@@ -1154,7 +1154,7 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = bs_->Read((BYTE *)buf, n, &done); }
         if (hr < 0) return hr;
-        if (got && !tt_poke(got, done)) return STG_E_INVALIDPOINTER_;
+        if (got && !tt_probe_poke_copy(got, &done, sizeof(done))) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *written) override
@@ -1165,7 +1165,7 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = bs_->Write((const BYTE *)buf, n, &done); }
         if (hr < 0) return hr;
-        if (written && !tt_poke(written, done)) return STG_E_INVALIDPOINTER_;
+        if (written && !tt_probe_poke_copy(written, &done, sizeof(done))) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     /* Seek, Stat and CopyTo make several byte-stream calls: hold a reference so a callback that drops the last one
@@ -1197,7 +1197,7 @@ public:
         QWORD pos = base + (QWORD)move;
         { tt::AppCall app; hr = bs_->SetCurrentPosition(pos); }
         if (hr < 0) return hr;
-        if (newpos && !tt_poke_copy(newpos, &pos, sizeof(*newpos))) return STG_E_INVALIDPOINTER_;
+        if (newpos && !tt_probe_poke_copy(newpos, &pos, sizeof(*newpos))) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     HRESULT WINAPI SetSize(uint64_t size) override { tt::AppCall app; return bs_->SetLength(size); }

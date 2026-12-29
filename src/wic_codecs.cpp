@@ -29,7 +29,6 @@
 #include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
-#include <unistd.h>
 #include <wctype.h>
 #include <algorithm>
 #include <memory>
@@ -105,18 +104,6 @@ protected:
         return S_OK;
     }
 };
-static bool wic_codecs_count_fits_ram(UINT cnt, size_t elem_sz)
-{
-    size_t est = 0;
-    if (cnt == 0) return true;
-    if (!tt::checked_mul((size_t)cnt, elem_sz, &est)) return false;
-    if (cnt > 1024u) {
-        long pages = sysconf(_SC_PHYS_PAGES), psize = sysconf(_SC_PAGE_SIZE);
-        uint64_t phys = (pages > 0 && psize > 0) ? (uint64_t)pages * (uint64_t)psize : 0;
-        if (phys && (uint64_t)est > phys) return false;
-    }
-    return true;
-}
 
 template <class T>
 struct FalliblePtrList {
@@ -324,7 +311,9 @@ HRESULT wic_create_property_bag_from_pb2(const PROPBAG2_ *opts, UINT n, IPropert
     size_t opts_bytes = 0;
     if (n && (!opts || !tt::checked_mul((size_t)n, sizeof(*opts), &opts_bytes) || !tt_mem_readable(opts, opts_bytes)))
         return E_INVALIDARG;
-    if (!wic_codecs_count_fits_ram(n, sizeof(PropBag::Prop))) return E_OUTOFMEMORY;
+    size_t prop_bytes = 0;
+    if (n && (!tt::checked_mul((size_t)n, sizeof(PropBag::Prop), &prop_bytes) || !tt::can_alloc_hw(prop_bytes)))
+        return E_OUTOFMEMORY;
     PropBag *b = new (std::nothrow) PropBag();
     if (!b) return E_OUTOFMEMORY;
     if (n) {
@@ -2572,12 +2561,13 @@ HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlo
     HRESULT hr;
     { tt::AppCall app; hr = r->GetCount(&n); }
     if (FAILED(hr)) return hr;
-    if (!wic_codecs_count_fits_ram(n, sizeof(IWICMetadataWriter_ *))) return E_OUTOFMEMORY;
-    if (n > 1024u) {
-        void *probe = malloc((size_t)n * sizeof(IWICMetadataWriter_ *));
-        if (!probe) return E_OUTOFMEMORY;
-        free(probe);
-    }
+    size_t writer_bytes = 0, est_bytes = 0;
+    /* Each entry allocates an IWICMetadataWriter COM object (>64 B) plus its pointer slot in next. */
+    if (n && (!tt::checked_mul((size_t)n, sizeof(IWICMetadataWriter_ *), &writer_bytes) ||
+              !tt::checked_mul((size_t)n, sizeof(IWICMetadataWriter_ *) + 64u, &est_bytes) ||
+              !tt::can_alloc_hw(est_bytes)))
+        return E_OUTOFMEMORY;
+    if (n > 1024u && !tt::try_alloc_probe(writer_bytes)) return E_OUTOFMEMORY;
     auto *next = new (std::nothrow) FalliblePtrList<IWICMetadataWriter_>();
     if (!next) return E_OUTOFMEMORY;
     tt::UnwindUndo next_undo(next, [](void *p) {

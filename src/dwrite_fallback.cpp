@@ -42,6 +42,11 @@ bool locale_fits(const char16_t *map_p, size_t n, const ws &text)
 {
     return n <= text.size() && ieq(map_p, text.data(), n) && (n == text.size() || text[n] == u'-');
 }
+/* Non-COMDAT helper so tt_peek_table relocations stay in .text when called from COMDAT class methods. */
+static __attribute__((noinline, noipa, used, section(".text"))) bool dwrite_peek_wlen(const WCHAR *s, size_t *len)
+{
+    return tt_peek_len(s, len);
+}
 struct U16Buf {
     std::unique_ptr<char16_t[]> p;
     size_t n = 0;
@@ -57,7 +62,7 @@ struct U16Buf {
         if (!tt::checked_mul(len, sizeof(char16_t), &bytes) || len == SIZE_MAX) return false;
         auto buf = tt::try_make_unique<char16_t[]>(len + 1);
         if (!buf) return false;
-        if (!tt_peek_copy(buf.get(), src, bytes)) { *bad_mem = true; return false; }
+        if (!tt_probe_peek_copy(buf.get(), src, bytes)) { *bad_mem = true; return false; }
         buf[len] = 0;
         p = std::move(buf);
         n = len;
@@ -473,8 +478,8 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
             !tt::checked_mul((size_t)family_count, sizeof *families, &fcb) || !tt_mem_readable(families, fcb))
             return E_INVALIDARG;
         size_t loc_len = 0, base_len = 0;
-        if (locale && !tt_peek_len(locale, &loc_len)) return E_INVALIDARG;
-        if (base_family && !tt_peek_len(base_family, &base_len)) return E_INVALIDARG;
+        if (locale && !dwrite_peek_wlen(locale, &loc_len)) return E_INVALIDARG;
+        if (base_family && !dwrite_peek_wlen(base_family, &base_len)) return E_INVALIDARG;
         Mapping *raw = new (std::nothrow) Mapping();
         if (!raw) return E_OUTOFMEMORY;
         std::unique_ptr<Mapping> guard(raw);
@@ -486,7 +491,7 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
             const WCHAR *fam = nullptr;
             tt_read_once(fam, families + i);
             size_t flen = 0;
-            if (!fam || !tt_peek_len(fam, &flen)) return E_INVALIDARG;
+            if (!fam || !dwrite_peek_wlen(fam, &flen)) return E_INVALIDARG;
             bool bad_mem = false;
             if (!m.families[i].peek_from(fam, flen, &bad_mem)) return bad_mem ? E_INVALIDARG : E_OUTOFMEMORY;
         }

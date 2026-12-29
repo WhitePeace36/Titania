@@ -351,12 +351,12 @@ public:
         tt::TryBuf lbig;
         if (opset != XAUDIO2_COMMIT_NOW && size) {
             if (size <= sizeof sbuf) {
-                if (!tt_peek_copy(sbuf, p, size)) return XAUDIO2_E_INVALID_CALL;
+                if (!tt_probe_peek_copy(sbuf, p, size)) return XAUDIO2_E_INVALID_CALL;
             } else {
                 BYTE chunk[2048];
                 for (UINT32 off = 0; off < size; ) {
                     UINT32 take = size - off < (UINT32)sizeof chunk ? size - off : (UINT32)sizeof chunk;
-                    if (!tt_peek_copy(chunk, (const BYTE *)p + off, take)) return XAUDIO2_E_INVALID_CALL;
+                    if (!tt_probe_peek_copy(chunk, (const BYTE *)p + off, take)) return XAUDIO2_E_INVALID_CALL;
                     if (!lbig.append(chunk, take)) return E_OUTOFMEMORY;
                     off += take;
                 }
@@ -1065,7 +1065,7 @@ public:
             delete v;
             return hr;
         }
-        if (!tt_poke(out, impl)) {
+        if (!tt_probe_poke_copy(out, &impl, sizeof(impl))) {
             impl->DestroyVoice();
             return XAUDIO2_E_INVALID_CALL;
         }
@@ -1118,7 +1118,7 @@ public:
             }
         }
         if (hr != S_OK) return hr;
-        if (!tt_poke(out, impl)) {
+        if (!tt_probe_poke_copy(out, &impl, sizeof(impl))) {
             impl->DestroyVoice();
             return XAUDIO2_E_INVALID_CALL;
         }
@@ -1199,7 +1199,7 @@ public:
             delete v;
             return hr;
         }
-        if (!tt_poke(out, impl)) {
+        if (!tt_probe_poke_copy(out, &impl, sizeof(impl))) {
             impl->DestroyVoice();
             return XAUDIO2_E_INVALID_CALL;
         }

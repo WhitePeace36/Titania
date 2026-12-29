@@ -1583,7 +1583,7 @@ public:
         default:
             break;
         }
-        if (!tt_poke_copy(pRetVal, &v, sizeof v)) {
+        if (!tt_probe_poke_copy(pRetVal, &v, sizeof v)) {
             tt_VariantClear(&v);
             return E_POINTER;
         }
@@ -1906,7 +1906,7 @@ public:
         UiaSelfPin<UiaIAccessibleProvider> self_pin(this);
         IUnknown *pat = pattern_;
         if (pat && tt::com_addref_safe(pat)) {
-            if (!tt_poke_copy(pRetVal, &pat, sizeof pat)) {
+            if (!tt_probe_poke_copy(pRetVal, &pat, sizeof pat)) {
                 tt::com_release_safe(pat);
                 return E_POINTER;
             }
@@ -2030,7 +2030,7 @@ public:
         default:
             break;
         }
-        if (!tt_poke_copy(pRetVal, &v, sizeof v)) {
+        if (!tt_probe_poke_copy(pRetVal, &v, sizeof v)) {
             tt_VariantClear(&v);
             return E_POINTER;
         }
@@ -2621,10 +2621,16 @@ HRESULT WINAPI AccWinEventTearOff::RespondToWinEvent(DWORD idWinEvent, HWND, LON
 } // namespace tt_uia
 namespace {
 
+/* Non-COMDAT helper so tt_peek_table relocations stay in .text when called from COMDAT class methods. */
+static __attribute__((noinline, noipa, used, section(".text"))) bool uia_peek_wlen(const WCHAR *s, size_t *len)
+{
+    return tt_peek_len(s, len);
+}
+
 template <typename T>
 static inline bool uia_poke(T *dst, const T &val)
 {
-    return tt_poke_copy(dst, &val, sizeof(T));
+    return tt_probe_poke_copy(dst, &val, sizeof(T));
 }
 
 /* ---- LRESULT token redeem helper ---- */
