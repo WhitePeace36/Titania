@@ -1393,13 +1393,19 @@ static WINAPI DWORD tt_ResUtilGetPropertySize(HKEY hkeyClusterKey, const RESUTIL
         !tt_mem_writable(pcbOutPropertyListSize, sizeof(DWORD)) ||
         !tt_mem_writable(pnPropertyCount, sizeof(DWORD)))
         return ERROR_INVALID_PARAMETER;
+    RESUTIL_PROPERTY_ITEM_ item{};
+    if (!tt_peek_copy(&item, pPropertyTableItem, sizeof(item))) return ERROR_INVALID_PARAMETER;
     size_t nlen = 0;
-    if (!pPropertyTableItem->Name || !tt_safe_wcsnlen(pPropertyTableItem->Name, 4096, &nlen))
+    if (!item.Name || !tt_safe_cwcsnlen(item.Name, 0x3FFFFFFEu, &nlen))
         return ERROR_INVALID_PARAMETER;
+    tt::guest_array<WCHAR> name_snap(nlen + 1);
+    if (!name_snap.p) return ERROR_NOT_ENOUGH_MEMORY;
+    if (nlen && !name_snap.read(item.Name, nlen)) return ERROR_INVALID_PARAMETER;
+    name_snap.p[nlen] = 0;
     DWORD type = 0, cb = 0;
-    DWORD err = resutil_reg_query(hkeyClusterKey, pPropertyTableItem->Name, &type, nullptr, &cb);
+    DWORD err = resutil_reg_query(hkeyClusterKey, name_snap.p, &type, nullptr, &cb);
     if (err == ERROR_FILE_NOT_FOUND) {
-        cb = (pPropertyTableItem->Format == CLUSPROP_FORMAT_DWORD_ || pPropertyTableItem->Format == CLUSPROP_FORMAT_LONG_)
+        cb = (item.Format == CLUSPROP_FORMAT_DWORD_ || item.Format == CLUSPROP_FORMAT_LONG_)
              ? sizeof(DWORD) : sizeof(WCHAR);
     } else if (err != ERROR_SUCCESS) {
         return err;
@@ -1407,12 +1413,15 @@ static WINAPI DWORD tt_ResUtilGetPropertySize(HKEY hkeyClusterKey, const RESUTIL
     if (cb > 0x7FFFFFFCu) return ERROR_ARITHMETIC_OVERFLOW_;
     DWORD name_part = sizeof(CLUSPROP_VALUE_) + align_clusprop((DWORD)((nlen + 1) * sizeof(WCHAR)));
     DWORD val_part = sizeof(CLUSPROP_VALUE_) + align_clusprop(cb) + sizeof(DWORD);
+    DWORD cur_sz = 0, cur_cnt = 0;
+    if (!tt_peek_u32(pcbOutPropertyListSize, &cur_sz) || !tt_peek_u32(pnPropertyCount, &cur_cnt))
+        return ERROR_INVALID_PARAMETER;
     DWORD total = 0, next_sz = 0;
     if (__builtin_add_overflow(name_part, val_part, &total) ||
-        __builtin_add_overflow(*pcbOutPropertyListSize, total, &next_sz))
+        __builtin_add_overflow(cur_sz, total, &next_sz))
         return ERROR_ARITHMETIC_OVERFLOW_;
-    *pcbOutPropertyListSize = next_sz;
-    *pnPropertyCount += 1;
+    if (!tt_poke(pcbOutPropertyListSize, next_sz) || !tt_poke(pnPropertyCount, cur_cnt + 1))
+        return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
@@ -1424,23 +1433,29 @@ static WINAPI DWORD tt_ResUtilGetProperty(HKEY hkeyClusterKey, const RESUTIL_PRO
         !tt_mem_writable(pOutPropertyItem, sizeof(*pOutPropertyItem)) ||
         !tt_mem_writable(pcbOutPropertyItemSize, sizeof(DWORD)))
         return ERROR_INVALID_PARAMETER;
+    RESUTIL_PROPERTY_ITEM_ item{};
+    if (!tt_peek_copy(&item, pPropertyTableItem, sizeof(item))) return ERROR_INVALID_PARAMETER;
     size_t nlen = 0;
-    if (!pPropertyTableItem->Name || !tt_safe_wcsnlen(pPropertyTableItem->Name, 4096, &nlen))
+    if (!item.Name || !tt_safe_cwcsnlen(item.Name, 0x3FFFFFFEu, &nlen))
         return ERROR_INVALID_PARAMETER;
+    tt::guest_array<WCHAR> name_snap(nlen + 1);
+    if (!name_snap.p) return ERROR_NOT_ENOUGH_MEMORY;
+    if (nlen && !name_snap.read(item.Name, nlen)) return ERROR_INVALID_PARAMETER;
+    name_snap.p[nlen] = 0;
     DWORD type = 0, cb = 0;
-    DWORD err = resutil_reg_query(hkeyClusterKey, pPropertyTableItem->Name, &type, nullptr, &cb);
+    DWORD err = resutil_reg_query(hkeyClusterKey, name_snap.p, &type, nullptr, &cb);
     std::unique_ptr<BYTE, decltype(&free)> data(nullptr, free);
     if (err == ERROR_SUCCESS) {
         err = tt_sized_read(cb, ERROR_MORE_DATA_, [&](DWORD &size) {
             BYTE *p = (BYTE *)calloc(1, size ? (size_t)size : 1u);
             if (!p) return (DWORD)ERROR_NOT_ENOUGH_MEMORY;
             data.reset(p);
-            return (DWORD)resutil_reg_query(hkeyClusterKey, pPropertyTableItem->Name, &type, data.get(), &size);
+            return (DWORD)resutil_reg_query(hkeyClusterKey, name_snap.p, &type, data.get(), &size);
         });
         if (err != ERROR_SUCCESS) return err;
     } else if (err == ERROR_FILE_NOT_FOUND) {
-        if (pPropertyTableItem->Format == CLUSPROP_FORMAT_DWORD_ || pPropertyTableItem->Format == CLUSPROP_FORMAT_LONG_) {
-            DWORD dv = (DWORD)pPropertyTableItem->DefaultPtr;
+        if (item.Format == CLUSPROP_FORMAT_DWORD_ || item.Format == CLUSPROP_FORMAT_LONG_) {
+            DWORD dv = (DWORD)item.DefaultPtr;
             data.reset((BYTE *)malloc(sizeof(DWORD)));
             if (!data) return ERROR_NOT_ENOUGH_MEMORY;
             memcpy(data.get(), &dv, sizeof(DWORD));
@@ -1454,14 +1469,20 @@ static WINAPI DWORD tt_ResUtilGetProperty(HKEY hkeyClusterKey, const RESUTIL_PRO
         return err;
     }
     tt::TryBuf entry;
-    if (!append_clusprop_entry(entry, pPropertyTableItem->Name, nlen, pPropertyTableItem->Format, data.get(), cb))
+    if (!append_clusprop_entry(entry, name_snap.p, nlen, item.Format, data.get(), cb))
         return ERROR_NOT_ENOUGH_MEMORY;
     if (entry.size() > UINT32_MAX) return ERROR_ARITHMETIC_OVERFLOW_;
-    if (*pcbOutPropertyItemSize < entry.size()) return ERROR_MORE_DATA_;
-    if (!*pOutPropertyItem || !tt_mem_writable(*pOutPropertyItem, entry.size())) return ERROR_INVALID_PARAMETER;
-    memcpy(*pOutPropertyItem, entry.data(), entry.size());
-    *pOutPropertyItem = (BYTE *)(*pOutPropertyItem) + entry.size();
-    *pcbOutPropertyItemSize -= (DWORD)entry.size();
+    DWORD avail = 0;
+    if (!tt_peek_u32(pcbOutPropertyItemSize, &avail)) return ERROR_INVALID_PARAMETER;
+    if (avail < entry.size()) return ERROR_MORE_DATA_;
+    void *dst = nullptr;
+    if (!tt_peek_ptr(pOutPropertyItem, &dst) || !dst || !tt_mem_writable(dst, entry.size()))
+        return ERROR_INVALID_PARAMETER;
+    if (!tt_poke_copy(dst, entry.data(), entry.size())) return ERROR_INVALID_PARAMETER;
+    void *next_dst = (BYTE *)dst + entry.size();
+    DWORD next_avail = avail - (DWORD)entry.size();
+    if (!tt_poke(pOutPropertyItem, next_dst) || !tt_poke(pcbOutPropertyItemSize, next_avail))
+        return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 

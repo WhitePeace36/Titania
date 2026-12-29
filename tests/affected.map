@@ -21503,3 +21503,12 @@ src/ntdll_ktm_syscalls.cpp            ^test_h35_p1_u02_u04_ole_1440\b
 src/advapi32_etw_elf_reg.cpp          ^test_h35_p1_u02_u04_ole_1440\b
 src/kernelbase_win10_sec.cpp          ^test_h35_p1_u02_u04_ole_1440\b
 tests/test_h35_p1_u02_u04_ole_1440.c  ^test_h35_p1_u02_u04_ole_1440\b
+
+# test_h35_p0_av02_toctou_1440: Bug Hunt 35 P0 H35-AV-02 post-writeback *out TOCTOU
+src/shlwapi.cpp                       ^test_h35_p0_av02_toctou_1440\b
+src/misc.cpp                          ^test_h35_p0_av02_toctou_1440\b
+src/ole32_comcat.cpp                  ^test_h35_p0_av02_toctou_1440\b
+src/taskschd.cpp                      ^test_h35_p0_av02_toctou_1440\b
+src/resutils.cpp                      ^test_h35_p0_av02_toctou_1440\b
+src/shell32_pidl.cpp                  ^test_h35_p0_av02_toctou_1440\b
+tests/test_h35_p0_av02_toctou_1440.c  ^test_h35_p0_av02_toctou_1440\b

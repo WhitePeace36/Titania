@@ -43,6 +43,7 @@ struct ISynchronize : tt::IUnknown {
 }
 namespace {
 using namespace tt_comcat;
+static inline bool probe_out_ptr(void **p) { return tt_probe_out_ptr(p); }
 TT_GUID(CLSID_StdComponentCategoriesMgr, 0x0002E005, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_ManualResetEvent, 0x0000032C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumGUID, 0x0002E000, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -140,8 +141,10 @@ class CategoryMgr final : public ICatRegister, public ICatInformation {
     }
     static HRESULT enum_guids(const std::vector<GUID> &v, tt::IUnknown **out)
     {
-        *out = new (std::nothrow) tt_snap::SnapEnum<GUID>(v, &IID_IEnumGUID);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        tt::IUnknown *en = new (std::nothrow) tt_snap::SnapEnum<GUID>(v, &IID_IEnumGUID);
+        if (!en) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(out, &en, sizeof(en))) { en->Release(); return E_POINTER; }
+        return S_OK;
     }
     static HRESULT enum_class(const GUID &clsid, const char16_t *type, tt::IUnknown **out)
     {
@@ -217,14 +220,15 @@ public:
             if (description(Key(category_path(g), false), lcid, ci.desc, sizeof ci.desc) < 0) memset(ci.desc, 0, sizeof ci.desc);
             v.push_back(ci);
         }
-        *out = new (std::nothrow) tt_snap::SnapEnum<CATEGORYINFO>(v, &IID_IEnumCATEGORYINFO);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        tt::IUnknown *en = new (std::nothrow) tt_snap::SnapEnum<CATEGORYINFO>(v, &IID_IEnumCATEGORYINFO);
+        if (!en) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(out, &en, sizeof(en))) { en->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetCategoryDesc(const GUID &id, DWORD lcid, WCHAR **desc) override
     {
         if (!desc) return E_INVALIDARG;
-        if (!tt_mem_writable(desc, sizeof(*desc))) return E_POINTER;
-        *desc = nullptr;
+        if (!probe_out_ptr((void **)desc)) return E_POINTER;
         GUID g;
         if (!tt_probe_guid_ref(id, &g)) return E_POINTER;
         Key k(category_path(g), false);
@@ -232,9 +236,10 @@ public:
         WCHAR buf[128];
         if (HRESULT hr = description(k, lcid, buf, sizeof buf)) return hr;
         size_t n = (tt_wcslen(buf) + 1) * sizeof(WCHAR);
-        *desc = (WCHAR *)tt_CoTaskMemAlloc(n);
-        if (!*desc) return E_OUTOFMEMORY;
-        memcpy(*desc, buf, n);
+        WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(n);
+        if (!p) return E_OUTOFMEMORY;
+        memcpy(p, buf, n);
+        if (!tt_probe_poke_copy(desc, &p, sizeof(p))) { tt_CoTaskMemFree(p); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI EnumClassesOfCategories(ULONG nimpl, const GUID *impl, ULONG nreq, const GUID *req, tt::IUnknown **out) override

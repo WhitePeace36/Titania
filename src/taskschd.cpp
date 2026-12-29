@@ -2211,10 +2211,12 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     HRESULT WINAPI GetRunTimes(const SYSTEMTIME_ *start, const SYSTEMTIME_ *end, DWORD *count, SYSTEMTIME_ **times) override
     {
         if (!out_ok(count) || !out_ok(times)) return E_POINTER;
-        *times = nullptr;
+        if (!tt_poke(times, (SYSTEMTIME_ *)nullptr)) return E_POINTER;
+        DWORD req = 0;
+        if (!tt_peek_u32(count, &req)) return E_POINTER;
         SYSTEMTIME_ start_snap{}, end_snap{};
-        if (start && !tt_peek_copy(&start_snap, start, sizeof start_snap)) { *count = 0; return E_POINTER; }
-        if (end && !tt_peek_copy(&end_snap, end, sizeof end_snap)) { *count = 0; return E_POINTER; }
+        if (start && !tt_peek_copy(&start_snap, start, sizeof start_snap)) { (void)tt_poke(count, (DWORD)0); return E_POINTER; }
+        if (end && !tt_peek_copy(&end_snap, end, sizeof end_snap)) { (void)tt_poke(count, (DWORD)0); return E_POINTER; }
         const SYSTEMTIME_ *ps = start ? &start_snap : nullptr;
         const SYSTEMTIME_ *pe = end ? &end_snap : nullptr;
         /* (Windows 26100, sweep156 and sweep169 runs.*) the runs after start, up to and with end. A start of the year 0 is none:
@@ -2223,10 +2225,10 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         const int64_t first = wall_time(1601, 1, 1, 0, 0, 0) - 1, last = wall_time(30828, 1, 1, 0, 0, 0) - 1;   /* (a SYSTEMTIME's years) */
         int64_t a = first, b = last;
         auto bad = [&](const SYSTEMTIME_ *s, int64_t *at) { if (s && !s->y) *at = first; return s && s->y && !parse_systime(&s->y, at); };
-        if (bad(ps, &a) || bad(pe, &b)) { *count = 0; return E_INVALIDARG; }
+        if (bad(ps, &a) || bad(pe, &b)) { (void)tt_poke(count, (DWORD)0); return E_INVALIDARG; }
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
-        const size_t want = *count ? (size_t)*count : 65000 / sizeof(SYSTEMTIME_);
+        const size_t want = req ? (size_t)req : 65000 / sizeof(SYSTEMTIME_);
         std::vector<int64_t> got;
         auto each = timed(t);   /* a trigger and its next run, which holds until it is over */
         bool oom = false;
@@ -2248,19 +2250,26 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
             a = x;
         }
         node_unref(t);
-        if (oom) { *count = 0; return E_OUTOFMEMORY; }
+        if (oom) { (void)tt_poke(count, (DWORD)0); return E_OUTOFMEMORY; }
         const bool more = got.size() > want;
         if (more) got.resize(want);
-        *count = (DWORD)got.size();
-        if (got.empty()) return each.empty() ? SCHED_S_TASK_NOT_SCHEDULED : SCHED_S_TASK_NO_MORE_RUNS;
+        if (got.empty()) {
+            if (!tt_poke(count, (DWORD)0)) return E_POINTER;
+            return each.empty() ? SCHED_S_TASK_NOT_SCHEDULED : SCHED_S_TASK_NO_MORE_RUNS;
+        }
         size_t nb = 0;
-        if (!tt::checked_mul(got.size(), sizeof(SYSTEMTIME_), &nb)) { *count = 0; return E_OUTOFMEMORY; }
-        *times = (SYSTEMTIME_ *)tt_CoTaskMemAlloc(nb);
-        if (!*times) { *count = 0; return E_OUTOFMEMORY; }
-        memset(*times, 0, nb);
+        if (!tt::checked_mul(got.size(), sizeof(SYSTEMTIME_), &nb)) { (void)tt_poke(count, (DWORD)0); return E_OUTOFMEMORY; }
+        SYSTEMTIME_ *arr = (SYSTEMTIME_ *)tt_CoTaskMemAlloc(nb);
+        if (!arr) { (void)tt_poke(count, (DWORD)0); return E_OUTOFMEMORY; }
+        memset(arr, 0, nb);
         for (size_t i = 0; i < got.size(); i++) {
             struct tm tm = {}; tt_localtime64(got[i], &tm);
-            (*times)[i] = SYSTEMTIME_{ (WORD)(tm.tm_year + 1900), (WORD)(tm.tm_mon + 1), (WORD)tm.tm_wday, (WORD)tm.tm_mday, (WORD)tm.tm_hour, (WORD)tm.tm_min, (WORD)tm.tm_sec, 0 };
+            arr[i] = SYSTEMTIME_{ (WORD)(tm.tm_year + 1900), (WORD)(tm.tm_mon + 1), (WORD)tm.tm_wday, (WORD)tm.tm_mday, (WORD)tm.tm_hour, (WORD)tm.tm_min, (WORD)tm.tm_sec, 0 };
+        }
+        if (!tt_poke(count, (DWORD)got.size()) || !tt_poke(times, arr)) {
+            tt_CoTaskMemFree(arr);
+            (void)tt_poke(count, (DWORD)0);
+            return E_POINTER;
         }
         return more ? S_FALSE : S_OK;
     }

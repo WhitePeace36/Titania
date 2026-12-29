@@ -1898,21 +1898,25 @@ HRESULT tt_com_builtin_create_instance(const GUID &clsid, tt::IUnknown *outer, c
     for (custom_class_obj_entry *e = custom_class_objs; e; e = e->next)
         if (*e->clsid == clsid) return REGDB_E_CLASSNOTREG;   /* its own class object: the caller takes that path */
     tt_com_class *cls = com_find(clsid);
-    if (!cls) { *out = nullptr; return REGDB_E_CLASSNOTREG; }
+    if (!cls) { (void)tt_poke(out, (void *)nullptr); return REGDB_E_CLASSNOTREG; }
     if (is_ole_std_guid(clsid) && clsid.d1 == 0x00000320 /* CLSID_PSFactoryBuffer */)
         return REGDB_E_CLASSNOTREG;   /* (no IClassFactory: the caller takes the class-object path) */
+    if (!tt_poke(out, (void *)nullptr)) return E_POINTER;
+    void *obj = nullptr;
     HRESULT hr;
     if (cls->create_agg) {
-        *out = nullptr;
         if (outer && !(iid == IID_IUnknown)) return E_NOINTERFACE;
-        hr = cls->create_agg(outer, iid, out);
+        hr = cls->create_agg(outer, iid, &obj);
     } else {
-        *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION;
-        hr = cls->create(iid, out);
+        hr = cls->create(iid, &obj);
     }
-    if (hr >= 0 && *out) return S_OK;
-    *out = nullptr;
+    if (hr >= 0 && obj) {
+        if (!tt_poke(out, obj)) { tt_com_safe_release(obj); return E_POINTER; }
+        return S_OK;
+    }
+    if (obj) tt_com_safe_release(obj);
+    (void)tt_poke(out, (void *)nullptr);
     return hr < 0 ? hr : E_NOINTERFACE;
 }
 namespace tt_misc_com {
@@ -3718,34 +3722,37 @@ static WINAPI HRESULT tt_CLSIDFromProgIDEx(LPCWSTR progid, GUID *out) { return t
 static WINAPI HRESULT tt_ProgIDFromCLSID(const GUID *clsid, LPWSTR *out)
 {
     if (!clsid || !out) return E_INVALIDARG;
-    *out = NULL;
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (LPWSTR)nullptr)) return E_POINTER;
+    GUID g{};
+    if (!tt_mem_readable(clsid, sizeof(g)) || !tt_peek_copy(&g, clsid, sizeof(g))) return E_POINTER;
     /* the activation context's manifest, then the registry (HKCR\CLSID\{...}\ProgID), then the builtin classes */
     tt_sxs_class c;
     WCHAR reg[280];
     size_t len = 0;
-    if (tt_sxs_com_class(*clsid, &c)) {
+    if (tt_sxs_com_class(g, &c)) {
         if (c.progid.empty()) return REGDB_E_CLASSNOTREG;   /* named by the manifest without one */
         int n = tt_utf8_to_utf16(c.progid.c_str(), -1, reg, 280);
         len = n > 0 ? (size_t)n - 1 : 0;
-    } else if (tt_com_class_value(*clsid, "\\ProgID", reg, sizeof reg)) len = tt_wcslen(reg);
+    } else if (tt_com_class_value(g, "\\ProgID", reg, sizeof reg)) len = tt_wcslen(reg);
     if (len) {
-        if (!(*out = (WCHAR *)tt_CoTaskMemAlloc((len + 1) * 2))) return E_OUTOFMEMORY;
-        memcpy(*out, reg, (len + 1) * 2);
+        WCHAR *w = (WCHAR *)tt_CoTaskMemAlloc((len + 1) * sizeof(WCHAR));
+        if (!w) return E_OUTOFMEMORY;
+        memcpy(w, reg, (len + 1) * sizeof(WCHAR));
+        if (!tt_poke(out, w)) { tt_CoTaskMemFree(w); return E_POINTER; }
         return S_OK;
     }
     for (progid_entry *e = progids; e; e = e->next)
-        if (*e->clsid == *clsid) {
+        if (*e->clsid == g) {
             /* the most specific (longest) name registered for the class */
             const char *best = e->progid;
-            for (progid_entry *f = e->next; f; f = f->next) if (*f->clsid == *clsid && strlen(f->progid) > strlen(best)) best = f->progid;
+            for (progid_entry *f = e->next; f; f = f->next) if (*f->clsid == g && strlen(f->progid) > strlen(best)) best = f->progid;
             size_t n = strlen(best);
-            WCHAR *w = (WCHAR *)tt_CoTaskMemAlloc((n + 1) * 2);   /* CoTaskMemFree */
+            WCHAR *w = (WCHAR *)tt_CoTaskMemAlloc((n + 1) * sizeof(WCHAR));   /* CoTaskMemFree */
             if (!w) return E_OUTOFMEMORY;
             for (size_t i = 0; i <= n; i++) w[i] = (WCHAR)best[i];
-            *out = w;
+            if (!tt_poke(out, w)) { tt_CoTaskMemFree(w); return E_POINTER; }
             return S_OK;
         }
-    *out = NULL;
     return REGDB_E_CLASSNOTREG;
 }
 TT_EXPORTS("ole32", ole32_progid, TT_X(CLSIDFromProgID), TT_X(CLSIDFromProgIDEx), TT_X(ProgIDFromCLSID))

@@ -604,14 +604,37 @@ static WINAPI BOOL tt_IsOS(DWORD os)
 static WINAPI LONG tt_SHStrDupW(const WCHAR *s, WCHAR **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!s) { *out = NULL; return E_INVALIDARG; }   /* the output is cleared (bug: left as it was) */
-    size_t n = tt_wcslen(s);
-    *out = (WCHAR *)tt_CoTaskMemAlloc((n + 1) * 2);   /* CoTaskMemFree */
-    if (!*out) return E_OUTOFMEMORY;
-    memcpy(*out, s, (n + 1) * 2);
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (WCHAR *)nullptr)) return E_POINTER;
+    if (!s) return E_INVALIDARG;   /* the output is cleared (bug: left as it was) */
+    size_t n = 0;
+    if (!tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &n)) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (!tt::checked_mul(n + 1, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
+    WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(bytes);   /* CoTaskMemFree */
+    if (!p) return E_OUTOFMEMORY;
+    if (n && !tt_peek_copy(p, s, n * sizeof(WCHAR))) { tt_CoTaskMemFree(p); return E_INVALIDARG; }
+    p[n] = 0;
+    if (!tt_poke(out, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
     return S_OK;
 }
-static WINAPI LONG tt_SHStrDupA(const char *s, WCHAR **out) { if (!out) return E_INVALIDARG; if (!s) { *out = NULL; return E_INVALIDARG; } WCHAR *w = tt_acp2w(s, -1); LONG r = tt_SHStrDupW(w, out); free(w); return r; }
+static WINAPI LONG tt_SHStrDupA(const char *s, WCHAR **out)
+{
+    if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (WCHAR *)nullptr)) return E_POINTER;
+    if (!s) return E_INVALIDARG;
+    size_t n = 0;
+    if (!tt_safe_cstrnlen(s, SIZE_MAX, &n)) return E_INVALIDARG;
+    char *tmp = (char *)malloc(n + 1);
+    if (!tmp) return E_OUTOFMEMORY;
+    if (n && !tt_peek_copy(tmp, s, n)) { free(tmp); return E_INVALIDARG; }
+    tmp[n] = 0;
+    WCHAR *w = tt_acp2w(tmp, -1);
+    free(tmp);
+    if (!w) return E_OUTOFMEMORY;
+    LONG r = tt_SHStrDupW(w, out);
+    free(w);
+    return r;
+}
 struct QITAB_ { const GUID *piid; DWORD dwOffset; };
 static WINAPI LONG tt_QISearch(void *self, const QITAB_ *tab, const GUID *iid, void **out)
 {
