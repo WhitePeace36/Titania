@@ -22451,3 +22451,7 @@ tests/test_h36_p1_hooks_perf_1440.c   ^test_h36_p1_hooks_perf_1440\b
 src/p2_launcher_ui_classes.cpp        ^test_h36_p1_p2_launcher_1440\b
 src/p3_adsldpc.cpp                    ^test_h36_p1_p2_launcher_1440\b
 tests/test_h36_p1_p2_launcher_1440.c  ^test_h36_p1_p2_launcher_1440\b
+src/p4_satellites.cpp                 ^test_h36_p1_p4_sat_w4_1440\b
+src/p4_tail_w4.cpp                    ^test_h36_p1_p4_sat_w4_1440\b
+src/p3_nobuiltin_b.cpp                ^test_h36_p1_p4_sat_w4_1440\b
+tests/test_h36_p1_p4_sat_w4_1440.c    ^test_h36_p1_p4_sat_w4_1440\b

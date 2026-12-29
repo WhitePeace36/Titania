@@ -16,10 +16,12 @@
 #include "util/base64.h"
 #include "util/crc32.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/keep_errno.h"
 #include "com.h"
 #include "orpc.h"
 #include "com_moniker.h"
@@ -386,11 +388,18 @@ struct VirtualStreamImpl final : IStream_sat {
         if (pstm == this) {   /* moves behind both the bytes read and those written, but changes none (Win11 26100) */
             tt::ScopedLock lk2(mu_);
             cb = std::min<ULONGLONG>(cb, pos_ < buf_.size() ? buf_.size() - pos_ : 0);
-            pos_ += (size_t)(2 * cb);
+            size_t step = 0, next_pos = 0;
+            if (__builtin_add_overflow((size_t)cb, (size_t)cb, &step) ||
+                __builtin_add_overflow(pos_, step, &next_pos)) {
+                lk2.unlock();
+                return (HRESULT)0x80030019; /* STG_E_SEEKERROR */
+            }
+            pos_ = next_pos;
             lk2.unlock();
-            if (pcbR) *pcbR = cb;
-            if (pcbW) *pcbW = cb;
-            return S_OK;
+            bool out_ok = true;
+            if (pcbR && !tt_probe_poke_copy(pcbR, &cb, sizeof(cb))) out_ok = false;
+            if (pcbW && !tt_probe_poke_copy(pcbW, &cb, sizeof(cb))) out_ok = false;
+            return out_ok ? S_OK : E_POINTER;
         }
         uint8_t tmp[2048];
         ULONGLONG tr = 0, tw = 0;
@@ -1391,13 +1400,19 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         int slen_in = pnSizeOfSource ? *pnSizeOfSource : -1;
         size_t slen = 0;
         if (slen_in < 0) {
-            if (!tt_safe_strnlen(pSource, 1, 1u << 20, &slen) || slen >= (1u << 20)) return E_INVALIDARG;
+            if (!tt_safe_cstrnlen(pSource, (size_t)INT_MAX, &slen)) return E_INVALIDARG;
         } else {
             slen = (size_t)slen_in;
-            if (slen > (1u << 20) || (slen > 0 && !tt_mem_readable(pSource, slen))) return E_INVALIDARG;
+            if (slen > 0 && !tt_mem_readable(pSource, slen)) return E_INVALIDARG;
+        }
+        tt::TryBuf src_buf;
+        if (slen > 0) {
+            if (!src_buf.resize(slen)) return E_OUTOFMEMORY;
+            if (!tt_probe_peek_copy(src_buf.bytes(), pSource, slen)) return E_INVALIDARG;
         }
         std::vector<BYTE> out;
-        if (!mime_convert_bytes(cpiSource, cpiDest, (const BYTE *)pSource, slen, out)) return E_FAIL;
+        if (!mime_convert_bytes(cpiSource, cpiDest, slen ? src_buf.bytes() : (const BYTE *)"", slen, out)) return E_FAIL;
+        if (out.size() > (size_t)INT_MAX) return E_OUTOFMEMORY;
         int cap = *pnDstSize;
         if (!pDestination || cap <= 0) {
             *pnDstSize = (int)out.size();
@@ -2610,6 +2625,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         bool may_beside = (existing_attrs != 0xFFFFFFFFu) &&
                           !(existing_attrs & (0x1u /* READONLY */ | 0x2u /* HIDDEN */ | 0x4u /* SYSTEM */ | 0x10u /* DIRECTORY */));
         if (may_beside) {
+            tt::KeepErrno keep_errno;
             if (char *up = tt_win_to_unix(ctx->path.c_str())) {
                 ctx->local_unix = up;
                 free(up);
@@ -2640,6 +2656,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             if (got > kChunk) got = kChunk;
             if (got > 0) {
                 if (ctx->lfd >= 0) {
+                    tt::KeepErrno keep_errno;
                     if (!tt_write_all_fd(ctx->lfd, buf, got)) {
                         DWORD e = tt_errno_to_win(errno);
                         return (HRESULT)(0x80070000u | (e & 0xFFFFu));
@@ -2653,13 +2670,27 @@ struct MimeBodyImpl final : IMimeBody_sat {
         }
 
         if (ctx->lfd >= 0) {
-            DWORD ce = tt_fd_close_error(ctx->lfd);
+            tt::KeepErrno keep_errno;
+            int se = tt_fd_sync(ctx->lfd, false);
+            int cl = tt_fd_close_error(ctx->lfd);
+            DWORD ce = se ? tt_errno_to_win(se) : (cl ? tt_errno_to_win(cl) : 0u);
             int fd = ctx->lfd;
             ctx->lfd = -1;
             if (close(fd) != 0 && !ce) ce = tt_errno_to_win(errno);
             if (!ce) ce = tt_save_share_check(ctx->local_unix.c_str());
             if (!ce && rename(ctx->beside.c_str(), ctx->local_unix.c_str()) != 0)
                 ce = tt_errno_to_win(errno);
+            if (!ce) {
+                size_t sl = ctx->local_unix.rfind('/');
+                std::string dir = (sl == std::string::npos) ? "." : (sl == 0 ? "/" : ctx->local_unix.substr(0, sl));
+                int dfd;
+                do dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                while (dfd < 0 && errno == EINTR);
+                if (dfd >= 0) {
+                    (void)tt_fd_sync(dfd, false);
+                    close(dfd);
+                }
+            }
             if (ce) return (HRESULT)(0x80070000u | (ce & 0xFFFFu));
             ctx->committed = true;
         } else {
@@ -4234,14 +4265,9 @@ static bool u16_starts_with_ci(const std::u16string &s, const char *pfx)
     return true;
 }
 
-static bool sat_read_u16(LPCWSTR ws, std::u16string &out, size_t max_chars = 32768)
+static bool sat_read_u16(LPCWSTR ws, std::u16string &out)
 {
-    out.clear();
-    if (!ws) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(ws, max_chars, &len)) return false;
-    out.assign((const char16_t *)ws, len);
-    return true;
+    return tt_peek_guest_wstr(ws, out);
 }
 
 struct IInternetProtocol_sat : tt::IUnknown {
@@ -4311,8 +4337,8 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
                 }
                 if (pcchResult) *pcchResult = (DWORD)(inner.size() + 1);
                 if (!pwzResult || cchResult <= inner.size()) return S_FALSE;
-                if (!tt_mem_writable(pwzResult, (inner.size() + 1) * sizeof(WCHAR))) return E_POINTER;
-                memcpy(pwzResult, inner.c_str(), (inner.size() + 1) * sizeof(WCHAR));
+                if (!tt_probe_write_array(pwzResult, inner.size() + 1u, sizeof(WCHAR))) return E_POINTER;
+                memcpy(pwzResult, inner.c_str(), (inner.size() + 1u) * sizeof(WCHAR));
                 return S_OK;
             }
             return INET_E_USE_DEFAULT_PROTOCOLHANDLER_;
@@ -4342,8 +4368,8 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
                 if (pcchResult) *pcchResult = 0;
                 return E_FAIL;
             }
-            if (!tt_mem_writable(pwzResult, (res.size() + 1) * sizeof(WCHAR))) return E_POINTER;
-            memcpy(pwzResult, res.c_str(), (res.size() + 1) * sizeof(WCHAR));
+            if (!tt_probe_write_array(pwzResult, res.size() + 1u, sizeof(WCHAR))) return E_POINTER;
+            memcpy(pwzResult, res.c_str(), (res.size() + 1u) * sizeof(WCHAR));
             if (pcchResult) *pcchResult = (DWORD)res.size();
             return S_OK;
         }
@@ -7165,28 +7191,33 @@ static WINAPI NTSTATUS tt_CDBuildIntegrityVect(ULONG *pCount, ULONG *pCheckSums)
 
 static WINAPI NTSTATUS tt_CDFindCommonCSystem(ULONG ClientCount, const ULONG *ClientEtypes, ULONG *SelectedEtype)
 {
-    if (!SelectedEtype || !tt_mem_writable(SelectedEtype, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
-    *SelectedEtype = 0;
-    if (ClientCount == 0 || ClientCount > 4096u || !ClientEtypes) return STATUS_INVALID_PARAMETER;
+    ULONG zero = 0;
+    if (!SelectedEtype || !tt_mem_writable(SelectedEtype, sizeof(ULONG)) ||
+        !tt_probe_poke_copy(SelectedEtype, &zero, sizeof(zero)))
+        return STATUS_INVALID_PARAMETER;
+    if (ClientCount == 0 || !ClientEtypes) return STATUS_INVALID_PARAMETER;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)ClientCount, sizeof(ULONG), &bytes) || !tt_mem_readable(ClientEtypes, bytes))
         return STATUS_INVALID_PARAMETER;
-    std::vector<ULONG> c(ClientCount);
-    memcpy(c.data(), ClientEtypes, bytes);
     ULONG found = 0;
     bool matched = false;
-    {
+    ULONG chunk[256];
+    for (size_t off = 0; off < (size_t)ClientCount && !matched; ) {
+        size_t n = std::min<size_t>((size_t)ClientCount - off, sizeof(chunk) / sizeof(chunk[0]));
+        if (!tt_probe_peek_copy(chunk, ClientEtypes + off, n * sizeof(ULONG)))
+            return STATUS_INVALID_PARAMETER;
         tt::ScopedLock l(g_krb_ctx_lock);
-        for (ULONG et : c) {
-            if (krb_find_csys_locked(et)) {
-                found = et;
+        for (size_t i = 0; i < n; i++) {
+            if (krb_find_csys_locked(chunk[i])) {
+                found = chunk[i];
                 matched = true;
                 break;
             }
         }
+        off += n;
     }
     if (matched) {
-        *SelectedEtype = found;
+        if (!tt_probe_poke_copy(SelectedEtype, &found, sizeof(found))) return STATUS_INVALID_PARAMETER;
         return STATUS_SUCCESS;
     }
     return (NTSTATUS)0x80090331 /* SEC_E_ALGORITHM_MISMATCH */;
@@ -7195,36 +7226,42 @@ static WINAPI NTSTATUS tt_CDFindCommonCSystem(ULONG ClientCount, const ULONG *Cl
 static WINAPI NTSTATUS tt_CDFindCommonCSystemWithKey(ULONG ClientCount, const ULONG *ClientEtypes,
                                                     ULONG KeyCount, const ULONG *KeyEtypes, ULONG *SelectedEtype)
 {
-    if (!SelectedEtype || !tt_mem_writable(SelectedEtype, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
-    *SelectedEtype = 0;
-    if (ClientCount == 0 || ClientCount > 4096u || !ClientEtypes ||
-        KeyCount == 0 || KeyCount > 4096u || !KeyEtypes)
+    ULONG zero = 0;
+    if (!SelectedEtype || !tt_mem_writable(SelectedEtype, sizeof(ULONG)) ||
+        !tt_probe_poke_copy(SelectedEtype, &zero, sizeof(zero)))
+        return STATUS_INVALID_PARAMETER;
+    if (ClientCount == 0 || !ClientEtypes || KeyCount == 0 || !KeyEtypes)
         return STATUS_INVALID_PARAMETER;
     size_t cbytes = 0, kbytes = 0;
     if (!tt::checked_mul((size_t)ClientCount, sizeof(ULONG), &cbytes) || !tt_mem_readable(ClientEtypes, cbytes) ||
         !tt::checked_mul((size_t)KeyCount, sizeof(ULONG), &kbytes) || !tt_mem_readable(KeyEtypes, kbytes))
         return STATUS_INVALID_PARAMETER;
-    std::vector<ULONG> c(ClientCount), k(KeyCount);
-    memcpy(c.data(), ClientEtypes, cbytes);
-    memcpy(k.data(), KeyEtypes, kbytes);
+    std::vector<ULONG> k;
+    if (!tt::try_vec_grow(k, (size_t)KeyCount)) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
+    k.resize((size_t)KeyCount);
+    if (!tt_probe_peek_copy(k.data(), KeyEtypes, kbytes)) return STATUS_INVALID_PARAMETER;
+    std::sort(k.begin(), k.end());
+    k.erase(std::unique(k.begin(), k.end()), k.end());
     ULONG found = 0;
     bool matched = false;
-    {
+    ULONG chunk[256];
+    for (size_t off = 0; off < (size_t)ClientCount && !matched; ) {
+        size_t n = std::min<size_t>((size_t)ClientCount - off, sizeof(chunk) / sizeof(chunk[0]));
+        if (!tt_probe_peek_copy(chunk, ClientEtypes + off, n * sizeof(ULONG)))
+            return STATUS_INVALID_PARAMETER;
         tt::ScopedLock l(g_krb_ctx_lock);
-        for (ULONG et : c) {
-            if (!krb_find_csys_locked(et)) continue;
-            for (ULONG ket : k) {
-                if (ket == et) {
-                    found = et;
-                    matched = true;
-                    break;
-                }
+        for (size_t i = 0; i < n; i++) {
+            ULONG et = chunk[i];
+            if (krb_find_csys_locked(et) && std::binary_search(k.begin(), k.end(), et)) {
+                found = et;
+                matched = true;
+                break;
             }
-            if (matched) break;
         }
+        off += n;
     }
     if (matched) {
-        *SelectedEtype = found;
+        if (!tt_probe_poke_copy(SelectedEtype, &found, sizeof(found))) return STATUS_INVALID_PARAMETER;
         return STATUS_SUCCESS;
     }
     return (NTSTATUS)0x80090331 /* SEC_E_ALGORITHM_MISMATCH */;

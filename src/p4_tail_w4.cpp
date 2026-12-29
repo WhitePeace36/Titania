@@ -22,6 +22,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/file_save.h"
+#include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
@@ -1537,12 +1538,30 @@ static WINAPI HRESULT tt_wiasCreateChildAppItem(BYTE *pParentWiasContext, LONG l
         if (pParentWiasContext) {
             WiaItemCtx_ *parent = wia_lookup_locked(pParentWiasContext);
             if (!parent) { delete child; return E_INVALIDARG; }
+            size_t want = 0;
+            if (!tt::checked_add(parent->children.size(), (size_t)1u, &want) ||
+                !tt::try_vec_grow(parent->children, want)) {
+                delete child;
+                return E_OUTOFMEMORY;
+            }
             child->parent = parent;
             parent->children.push_back(child);
         }
         g_wia_items.insert(child);
     }
-    *ppWiasChildContext = reinterpret_cast<BYTE *>(child);
+    BYTE *out_child = reinterpret_cast<BYTE *>(child);
+    if (!tt_probe_poke_copy(ppWiasChildContext, &out_child, sizeof(out_child))) {
+        {
+            tt::ScopedLock lk(g_wia_mu);
+            g_wia_items.erase(child);
+            if (child->parent && g_wia_items.count(child->parent)) {
+                auto &cv = child->parent->children;
+                cv.erase(std::remove(cv.begin(), cv.end(), child), cv.end());
+            }
+        }
+        delete child;
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1589,8 +1608,22 @@ static WINAPI HRESULT tt_wiasCreateDrvItem(LONG lObjectFlags, BSTR bstrItemName,
         g_wia_items.insert(ctx);
         g_wia_drv_items.insert(drv);
     }
-    if (ppDevSpecContext) *ppDevSpecContext = drv->dev_spec_.empty() ? nullptr : drv->dev_spec_.data();
-    *ppIWiaDrvItem = drv;
+    BYTE *dev_spec_out = drv->dev_spec_.empty() ? nullptr : drv->dev_spec_.data();
+    IWiaDrvItem_w4 *drv_out = drv;
+    bool poke_ok = true;
+    if (ppDevSpecContext && !tt_probe_poke_copy(ppDevSpecContext, &dev_spec_out, sizeof(dev_spec_out)))
+        poke_ok = false;
+    if (poke_ok && !tt_probe_poke_copy(ppIWiaDrvItem, &drv_out, sizeof(drv_out))) {
+        if (ppDevSpecContext) {
+            BYTE *nil_p = nullptr;
+            (void)tt_probe_poke_copy(ppDevSpecContext, &nil_p, sizeof(nil_p));
+        }
+        poke_ok = false;
+    }
+    if (!poke_ok) {
+        drv->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -2849,6 +2882,8 @@ struct AtmDcState_ {
     std::string menu_name;
     std::string ps_name;
     HGDIOBJ obj = nullptr;
+    HGDIOBJ cur_font = nullptr;
+    uint64_t seq = 0;
     int encoding = 0;
 };
 
@@ -2856,9 +2891,67 @@ static pthread_mutex_t g_atm_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<AtmFontEntry_> g_atm_fonts;
 static std::unordered_map<std::string, std::string> g_atm_substs;
 static std::unordered_map<uintptr_t, AtmDcState_> g_atm_dcs;
+static uint64_t g_atm_dc_seq = 0;
+static size_t g_atm_prune_ops = 0;
+static size_t g_atm_prune_every = 64u;
 static int g_atm_change_depth = 0;
 static DWORD g_atm_flags = 0;
 static uint32_t g_atm_force_count = 0;
+
+static bool atm_dc_live(HDC hDC)
+{
+    if (!hDC) return false;
+    typedef DWORD (WINAPI *got_t)(HGDIOBJ);
+    auto got = w4_api<got_t>("gdi32", "GetObjectType");
+    if (!got) return true;
+    DWORD saved = tt_get_last_error();
+    DWORD t = got(hDC);
+    tt_set_last_error(saved);
+    return t == 3u /* OBJ_DC */ || t == 10u /* OBJ_MEMDC */ ||
+           t == 4u /* OBJ_METADC */ || t == 12u /* OBJ_ENHMETADC */;
+}
+
+static HGDIOBJ atm_dc_cur_font(HDC hDC)
+{
+    if (!hDC) return nullptr;
+    typedef HGDIOBJ (WINAPI *gco_t)(HDC, UINT);
+    auto gco = w4_api<gco_t>("gdi32", "GetCurrentObject");
+    if (!gco) return nullptr;
+    DWORD saved = tt_get_last_error();
+    HGDIOBJ f = gco(hDC, 6u /* OBJ_FONT */);
+    tt_set_last_error(saved);
+    return f;
+}
+
+static void atm_prune_dead_dcs()
+{
+    std::vector<std::pair<uintptr_t, uint64_t>> snap;
+    {
+        tt::ScopedLock lk(g_atm_mu);
+        if (g_atm_dcs.empty()) {
+            g_atm_prune_ops = 0;
+            g_atm_prune_every = 64u;
+            return;
+        }
+        if (!tt::try_vec_grow(snap, g_atm_dcs.size())) return;
+        for (const auto &kv : g_atm_dcs) snap.emplace_back(kv.first, kv.second.seq);
+    }
+    std::vector<std::pair<uintptr_t, uint64_t>> dead;
+    for (const auto &item : snap) {
+        if (!atm_dc_live((HDC)item.first)) {
+            size_t want = 0;
+            if (!tt::checked_add(dead.size(), (size_t)1u, &want) || !tt::try_vec_grow(dead, want)) break;
+            dead.push_back(item);
+        }
+    }
+    tt::ScopedLock lk(g_atm_mu);
+    for (const auto &item : dead) {
+        auto it = g_atm_dcs.find(item.first);
+        if (it != g_atm_dcs.end() && it->second.seq == item.second) g_atm_dcs.erase(it);
+    }
+    g_atm_prune_ops = 0;
+    g_atm_prune_every = g_atm_dcs.size() > 64u ? g_atm_dcs.size() : 64u;
+}
 
 static std::string atm_basename_no_ext(const std::string &path)
 {
@@ -2881,11 +2974,23 @@ static std::string atm_make_ps_name(const std::string &menu)
 
 static std::string atm_dc_menu_name(HDC hDC)
 {
+    if (!hDC) return {};
+    if (!atm_dc_live(hDC)) {
+        tt::ScopedLock lk(g_atm_mu);
+        g_atm_dcs.erase((uintptr_t)hDC);
+        return {};
+    }
+    HGDIOBJ cur_font = atm_dc_cur_font(hDC);
     {
         tt::ScopedLock lk(g_atm_mu);
         auto it = g_atm_dcs.find((uintptr_t)hDC);
-        if (it != g_atm_dcs.end() && !it->second.menu_name.empty())
-            return it->second.menu_name;
+        if (it != g_atm_dcs.end()) {
+            if (it->second.cur_font && cur_font && it->second.cur_font != cur_font) {
+                g_atm_dcs.erase(it);
+            } else if (!it->second.menu_name.empty()) {
+                return it->second.menu_name;
+            }
+        }
     }
     if (hDC) {
         typedef int (WINAPI *gtfw_t)(HDC, int, LPWSTR);
@@ -3299,21 +3404,38 @@ static WINAPI int tt_ATMFontStatusW(LPCWSTR lpMenuName, int nStyle, LPCWSTR lpMe
 static WINAPI int tt_ATMFontSelected(HDC hDC)
 {
     if (!hDC) return 0;
+    if (!atm_dc_live(hDC)) {
+        tt::ScopedLock lk(g_atm_mu);
+        g_atm_dcs.erase((uintptr_t)hDC);
+        return 0;
+    }
+    HGDIOBJ cur_font = atm_dc_cur_font(hDC);
     tt::ScopedLock lk(g_atm_mu);
     auto it = g_atm_dcs.find((uintptr_t)hDC);
-    return (it != g_atm_dcs.end() && it->second.obj != nullptr) ? 1 : 0;
+    if (it == g_atm_dcs.end()) return 0;
+    if (it->second.cur_font && cur_font && it->second.cur_font != cur_font) {
+        g_atm_dcs.erase(it);
+        return 0;
+    }
+    return it->second.obj != nullptr ? 1 : 0;
 }
 
 static WINAPI HGDIOBJ tt_ATMSelectObject(HDC hDC, HGDIOBJ hObj, DWORD dwFlags)
 {
     (void)dwFlags;
     if (!hDC) return nullptr;
+    if (!atm_dc_live(hDC)) {
+        tt::ScopedLock lk(g_atm_mu);
+        g_atm_dcs.erase((uintptr_t)hDC);
+        return nullptr;
+    }
     HGDIOBJ prev = nullptr;
     if (hObj) {
         typedef HGDIOBJ (WINAPI *sel_t)(HDC, HGDIOBJ);
         auto sel = w4_api<sel_t>("gdi32", "SelectObject");
         if (sel) prev = sel(hDC, hObj);
     }
+    HGDIOBJ cur_font = (hObj && prev) ? atm_dc_cur_font(hDC) : nullptr;
     std::string face;
     typedef int (WINAPI *gtfw_t)(HDC, int, LPWSTR);
     auto gtfw = w4_api<gtfw_t>("gdi32", "GetTextFaceW");
@@ -3324,22 +3446,42 @@ static WINAPI HGDIOBJ tt_ATMSelectObject(HDC hDC, HGDIOBJ hObj, DWORD dwFlags)
             face = tt_u16_to_utf8(reinterpret_cast<const char16_t *>(buf));
         }
     }
-    tt::ScopedLock lk(g_atm_mu);
-    AtmDcState_ &st = g_atm_dcs[(uintptr_t)hDC];
-    HGDIOBJ old = st.obj;
-    st.obj = hObj;
-    if (!face.empty()) {
-        st.menu_name = face;
-        st.ps_name = atm_make_ps_name(face);
+    HGDIOBJ old = nullptr;
+    bool do_prune = false;
+    {
+        tt::ScopedLock lk(g_atm_mu);
+        AtmDcState_ &st = g_atm_dcs[(uintptr_t)hDC];
+        old = st.obj;
+        st.obj = hObj;
+        st.cur_font = cur_font;
+        st.seq = ++g_atm_dc_seq;
+        if (!face.empty()) {
+            st.menu_name = face;
+            st.ps_name = atm_make_ps_name(face);
+        }
+        if (++g_atm_prune_ops >= g_atm_prune_every) { g_atm_prune_ops = 0; do_prune = true; }
     }
+    if (do_prune) atm_prune_dead_dcs();
     return prev ? prev : old;
 }
 
 static WINAPI int tt_ATMSelectEncoding(HDC hDC, int nEncoding)
 {
     if (!hDC || nEncoding < 0 || nEncoding > 4) return ATM_BADPARM_;
-    tt::ScopedLock lk(g_atm_mu);
-    g_atm_dcs[(uintptr_t)hDC].encoding = nEncoding;
+    if (!atm_dc_live(hDC)) {
+        tt::ScopedLock lk(g_atm_mu);
+        g_atm_dcs.erase((uintptr_t)hDC);
+        return ATM_BADPARM_;
+    }
+    bool do_prune = false;
+    {
+        tt::ScopedLock lk(g_atm_mu);
+        AtmDcState_ &st = g_atm_dcs[(uintptr_t)hDC];
+        st.encoding = nEncoding;
+        st.seq = ++g_atm_dc_seq;
+        if (++g_atm_prune_ops >= g_atm_prune_every) { g_atm_prune_ops = 0; do_prune = true; }
+    }
+    if (do_prune) atm_prune_dead_dcs();
     return ATM_NOERR_;
 }
 
@@ -3877,19 +4019,18 @@ class RangeListImpl final : public IRangeList_w4 {
 
     void normalize_locked()
     {
-        if (segs_.empty()) return;
+        if (segs_.size() <= 1u) return;
         std::sort(segs_.begin(), segs_.end());
-        std::vector<std::pair<ULONG, ULONG>> out;
-        out.push_back(segs_[0]);
+        size_t w = 0;
         for (size_t i = 1; i < segs_.size(); i++) {
-            auto &b = out.back();
+            auto &b = segs_[w];
             if (segs_[i].first <= b.second || (b.second < 0xFFFFFFFFu && segs_[i].first == b.second + 1u)) {
                 if (segs_[i].second > b.second) b.second = segs_[i].second;
             } else {
-                out.push_back(segs_[i]);
+                segs_[++w] = segs_[i];
             }
         }
-        segs_ = std::move(out);
+        segs_.resize(w + 1u);
     }
 
     static HRESULT read_guest_rangelist(IRangeList_w4 *prl, std::vector<std::pair<ULONG, ULONG>> &pairs)
@@ -3909,13 +4050,20 @@ class RangeListImpl final : public IRangeList_w4 {
             if (buf) tt_CoTaskMemFree(buf);
             return E_INVALIDARG;
         }
-        pairs.reserve(sz / 8u);
-        for (ULONG off = 0; off + 8u <= sz; off += 8u) {
-            ULONG a = 0, b = 0;
-            memcpy(&a, buf + off, 4);
-            memcpy(&b, buf + off + 4u, 4);
-            if (a > b) std::swap(a, b);
-            pairs.emplace_back(a, b);
+        size_t count = (size_t)(sz / 8u);
+        if (!tt::try_vec_grow(pairs, count)) {
+            tt_CoTaskMemFree(buf);
+            return E_OUTOFMEMORY;
+        }
+        for (size_t i = 0; i < count; i++) {
+            ULONG ab[2] = {0, 0};
+            if (!tt_probe_peek_copy(ab, buf + i * 8u, sizeof(ab))) {
+                pairs.clear();
+                tt_CoTaskMemFree(buf);
+                return E_INVALIDARG;
+            }
+            if (ab[0] > ab[1]) std::swap(ab[0], ab[1]);
+            pairs.emplace_back(ab[0], ab[1]);
         }
         tt_CoTaskMemFree(buf);
         return S_OK;
@@ -3980,7 +4128,11 @@ public:
         if (!tt_probe_out_ptr((void **)ppbDest) || !tt_probe_write_obj(pulSize)) return E_POINTER;
         *pulSize = 0;
         std::vector<std::pair<ULONG, ULONG>> snap;
-        { tt::ScopedLock lk(mu_); snap = segs_; }
+        {
+            tt::ScopedLock lk(mu_);
+            if (!tt::try_vec_grow(snap, segs_.size())) return E_OUTOFMEMORY;
+            snap.assign(segs_.begin(), segs_.end());
+        }
         size_t bytes_sz = 0;
         if (!tt::checked_mul(snap.size(), (size_t)8u, &bytes_sz) || bytes_sz > (size_t)0xFFFFFFFFu)
             return E_OUTOFMEMORY;
@@ -4000,13 +4152,14 @@ public:
     {
         if (ulSize == 0) { tt::ScopedLock lk(mu_); segs_.clear(); return S_OK; }
         if ((ulSize % 8u) != 0 || !pbSrc || !tt_mem_readable(pbSrc, ulSize)) return E_INVALIDARG;
+        size_t count = (size_t)(ulSize / 8u);
         std::vector<std::pair<ULONG, ULONG>> next;
-        for (ULONG off = 0; off < ulSize; off += 8u) {
-            ULONG a = 0, b = 0;
-            memcpy(&a, pbSrc + off, 4);
-            memcpy(&b, pbSrc + off + 4u, 4);
-            if (a > b) std::swap(a, b);
-            next.emplace_back(a, b);
+        if (!tt::try_vec_grow(next, count)) return E_OUTOFMEMORY;
+        for (size_t i = 0; i < count; i++) {
+            ULONG ab[2] = {0, 0};
+            if (!tt_probe_peek_copy(ab, pbSrc + i * 8u, sizeof(ab))) return E_INVALIDARG;
+            if (ab[0] > ab[1]) std::swap(ab[0], ab[1]);
+            next.emplace_back(ab[0], ab[1]);
         }
         tt::ScopedLock lk(mu_);
         segs_ = std::move(next);
@@ -4017,6 +4170,9 @@ public:
     {
         if (low > high) std::swap(low, high);
         tt::ScopedLock lk(mu_);
+        size_t total = 0;
+        if (!tt::checked_add(segs_.size(), (size_t)1u, &total) || !tt::try_vec_grow(segs_, total))
+            return E_OUTOFMEMORY;
         segs_.emplace_back(low, high);
         normalize_locked();
         return S_OK;
@@ -4030,6 +4186,9 @@ public:
         if (FAILED(hr)) return hr;
         if (!pairs.empty()) {
             tt::ScopedLock lk(mu_);
+            size_t total = 0;
+            if (!tt::checked_add(segs_.size(), pairs.size(), &total) || !tt::try_vec_grow(segs_, total))
+                return E_OUTOFMEMORY;
             segs_.insert(segs_.end(), pairs.begin(), pairs.end());
             normalize_locked();
         }
@@ -4040,6 +4199,9 @@ public:
         if (low > high) std::swap(low, high);
         tt::ScopedLock lk(mu_);
         std::vector<std::pair<ULONG, ULONG>> out;
+        size_t cap = 0;
+        if (!tt::checked_add(segs_.size(), (size_t)1u, &cap) || !tt::try_vec_grow(out, cap))
+            return E_OUTOFMEMORY;
         for (const auto &s : segs_) {
             if (s.second < low || s.first > high) {
                 out.push_back(s);
@@ -4058,7 +4220,10 @@ public:
         std::vector<std::pair<ULONG, ULONG>> pairs;
         HRESULT hr = read_guest_rangelist(prl, pairs);
         if (FAILED(hr)) return hr;
-        for (const auto &p : pairs) DeleteRange(p.first, p.second);
+        for (const auto &p : pairs) {
+            hr = DeleteRange(p.first, p.second);
+            if (FAILED(hr)) return hr;
+        }
         return S_OK;
     }
     HRESULT WINAPI MinOfRange(ULONG value, ULONG *pulMin) override
@@ -5620,35 +5785,176 @@ static WINAPI HRESULT tt_MimeOleFileTimeToInetDate(const FILETIME_W4_ *pft, LPST
     return S_OK;
 }
 
+static bool mime_parse_month(const char *tok, size_t len, int *mon_out)
+{
+    static const char *const kMon[12] = { "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec" };
+    if (len < 3u) return false;
+    char low[4] = {
+        (char)tt_ascii_tolower((unsigned char)tok[0]),
+        (char)tt_ascii_tolower((unsigned char)tok[1]),
+        (char)tt_ascii_tolower((unsigned char)tok[2]),
+        0
+    };
+    for (int i = 0; i < 12; i++) {
+        if (tt_ascii_strcasecmp(low, kMon[i]) == 0) { *mon_out = i + 1; return true; }
+    }
+    return false;
+}
+
+static bool mime_parse_inet_date_ft100(const std::string &s, uint64_t *ft_out)
+{
+    const char *p = s.c_str();
+    const char *end = p + s.size();
+    auto skip_ws = [&]() { while (p < end && (*p == ' ' || *p == '\t')) p++; };
+    auto is_alpha = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
+    auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+    auto read_uint = [&](int min_d, int max_d, int *out, int *got_d = nullptr) -> bool {
+        int v = 0, d = 0;
+        while (p < end && is_digit(*p) && d < max_d) { v = v * 10 + (*p++ - '0'); d++; }
+        if (d < min_d || (p < end && is_digit(*p))) return false;
+        *out = v;
+        if (got_d) *got_d = d;
+        return true;
+    };
+    auto read_word = [&](const char **tok, size_t *tlen) -> bool {
+        const char *st = p;
+        while (p < end && is_alpha(*p)) p++;
+        if (p == st) return false;
+        *tok = st;
+        *tlen = (size_t)(p - st);
+        return true;
+    };
+    auto read_hms = [&](int *hh, int *mm, int *ss) -> bool {
+        if (!read_uint(1, 2, hh) || p >= end || *p++ != ':') return false;
+        if (!read_uint(2, 2, mm)) return false;
+        *ss = 0;
+        if (p < end && *p == ':') {
+            p++;
+            if (!read_uint(2, 2, ss)) return false;
+        }
+        return *hh >= 0 && *hh <= 23 && *mm >= 0 && *mm <= 59 && *ss >= 0 && *ss <= 60;
+    };
+
+    skip_ws();
+    /* Skip optional "Weekday," prefix (RFC 1123 / 2822 / 850) */
+    const char *comma = (const char *)memchr(p, ',', (size_t)(end - p));
+    if (comma) {
+        bool wk_ok = (comma > p);
+        for (const char *q = p; q < comma; q++) {
+            if (!is_alpha(*q) && *q != ' ' && *q != '\t') { wk_ok = false; break; }
+        }
+        if (wk_ok) {
+            p = comma + 1;
+            skip_ws();
+        }
+    }
+    if (p >= end) return false;
+
+    int day = 0, mon = 0, year = 0, yd = 0, hh = 0, mm = 0, ss = 0;
+    if (is_digit(*p)) {
+        /* RFC 1123 / 2822 / 5322 ("15 Nov 1994 12:45:26 +0000") or RFC 850 ("06-Nov-94 08:49:37 GMT") */
+        if (!read_uint(1, 2, &day)) return false;
+        if (p >= end || (*p != ' ' && *p != '\t' && *p != '-')) return false;
+        if (*p == '-') p++; else skip_ws();
+        const char *mtok = nullptr;
+        size_t mlen = 0;
+        if (!read_word(&mtok, &mlen) || !mime_parse_month(mtok, mlen, &mon)) return false;
+        if (p >= end || (*p != ' ' && *p != '\t' && *p != '-')) return false;
+        if (*p == '-') p++; else skip_ws();
+        if (!read_uint(2, 4, &year, &yd) || (yd != 2 && yd != 4)) return false;
+        if (p >= end || (*p != ' ' && *p != '\t')) return false;
+        skip_ws();
+        if (!read_hms(&hh, &mm, &ss)) return false;
+    } else if (is_alpha(*p)) {
+        /* ANSI C asctime() form: "[Sun ]Nov  6 08:49:37 1994" */
+        const char *tok = nullptr;
+        size_t tlen = 0;
+        if (!read_word(&tok, &tlen)) return false;
+        if (!mime_parse_month(tok, tlen, &mon)) {
+            if (p >= end || (*p != ' ' && *p != '\t')) return false;
+            skip_ws();
+            if (!read_word(&tok, &tlen) || !mime_parse_month(tok, tlen, &mon)) return false;
+        }
+        if (p >= end || (*p != ' ' && *p != '\t')) return false;
+        skip_ws();
+        if (!read_uint(1, 2, &day)) return false;
+        if (p >= end || (*p != ' ' && *p != '\t')) return false;
+        skip_ws();
+        if (!read_hms(&hh, &mm, &ss)) return false;
+        if (p >= end || (*p != ' ' && *p != '\t')) return false;
+        skip_ws();
+        if (!read_uint(2, 4, &year, &yd) || (yd != 2 && yd != 4)) return false;
+    } else {
+        return false;
+    }
+
+    /* Optional timezone (+HHMM / -HHMM / RFC-822 zone name) and optional trailing "(comment)" */
+    int64_t tz_off_sec = 0;
+    skip_ws();
+    if (p < end && *p != '(') {
+        if (*p == '+' || *p == '-') {
+            int sign = (*p++ == '+') ? 1 : -1;
+            int tz_h = 0, tz_m = 0;
+            if (end - p < 4 || !is_digit(p[0]) || !is_digit(p[1]) || !is_digit(p[2]) || !is_digit(p[3]))
+                return false;
+            tz_h = (p[0] - '0') * 10 + (p[1] - '0');
+            tz_m = (p[2] - '0') * 10 + (p[3] - '0');
+            p += 4;
+            if (p < end && is_digit(*p)) return false;
+            if (tz_h > 23 || tz_m > 59) return false;
+            tz_off_sec = (int64_t)sign * ((int64_t)tz_h * 3600LL + (int64_t)tz_m * 60LL);
+        } else {
+            const char *ztok = nullptr;
+            size_t zlen = 0;
+            if (!read_word(&ztok, &zlen)) return false;
+            std::string z(ztok, zlen);
+            if (tt_ascii_strcasecmp(z.c_str(), "GMT") == 0 ||
+                tt_ascii_strcasecmp(z.c_str(), "UTC") == 0 ||
+                tt_ascii_strcasecmp(z.c_str(), "UT") == 0 ||
+                tt_ascii_strcasecmp(z.c_str(), "Z") == 0) tz_off_sec = 0;
+            else if (tt_ascii_strcasecmp(z.c_str(), "EDT") == 0) tz_off_sec = -4LL * 3600LL;
+            else if (tt_ascii_strcasecmp(z.c_str(), "EST") == 0 || tt_ascii_strcasecmp(z.c_str(), "CDT") == 0) tz_off_sec = -5LL * 3600LL;
+            else if (tt_ascii_strcasecmp(z.c_str(), "CST") == 0 || tt_ascii_strcasecmp(z.c_str(), "MDT") == 0) tz_off_sec = -6LL * 3600LL;
+            else if (tt_ascii_strcasecmp(z.c_str(), "MST") == 0 || tt_ascii_strcasecmp(z.c_str(), "PDT") == 0) tz_off_sec = -7LL * 3600LL;
+            else if (tt_ascii_strcasecmp(z.c_str(), "PST") == 0) tz_off_sec = -8LL * 3600LL;
+            else return false;
+        }
+        skip_ws();
+    }
+    if (p < end && *p == '(') {
+        int depth = 0;
+        while (p < end) {
+            if (*p == '(') depth++;
+            else if (*p == ')') { if (--depth == 0) { p++; break; } }
+            p++;
+        }
+        if (depth != 0) return false;
+        skip_ws();
+    }
+    if (p != end) return false;
+
+    if (yd == 2) year += (year < 80) ? 2000 : 1900; /* Win11 pivot (http.cpp:737): 00..79 -> 20xx, 80..99 -> 19xx */
+    if (year < 1601 || year > 9999) return false;
+    int max_day = tt_days_in_month(year, mon);
+    if (day < 1 || day > max_day) return false;
+    if (ss == 60) ss = 59;
+    int64_t utc_sec = tt_days_from_civil(year, mon, day) * 86400LL +
+                      (int64_t)hh * 3600LL + (int64_t)mm * 60LL + (int64_t)ss - tz_off_sec;
+    if (utc_sec < -TT_FT_EPOCH_SEC || utc_sec > TT_FT_MAX_UNIX_SEC) return false;
+    *ft_out = tt_unix_sec_to_ft100(utc_sec);
+    return true;
+}
+
 static WINAPI HRESULT tt_MimeOleInetDateToFileTime(LPCSTR pszDate, FILETIME_W4_ *pft)
 {
     if (!tt_probe_write_obj(pft)) return E_POINTER;
     std::string s;
     if (!w4_read_astr(pszDate, s, 256) || s.empty()) return E_INVALIDARG;
-    size_t comma = s.find(',');
-    const char *p = (comma != std::string::npos) ? (s.c_str() + comma + 1u) : s.c_str();
-    while (*p == ' ' || *p == '\t') p++;
-    unsigned day = 0, year = 0, hh = 0, mm = 0, ss = 0;
-    char mon_str[16] = {0};
-    int matched = sscanf(p, "%u %15[A-Za-z] %u %u:%u:%u", &day, mon_str, &year, &hh, &mm, &ss);
-    if (matched < 5) return E_INVALIDARG;
-    if (year < 100u) year += (year >= 70u) ? 1900u : 2000u;
-    static const char *const kMon[12] = { "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec" };
-    int mon = 0;
-    for (int i = 0; i < 12; i++) {
-        if (tt_ascii_strcasecmp(mon_str, kMon[i]) == 0) { mon = i + 1; break; }
-    }
-    if (mon == 0 || day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 60) return E_INVALIDARG;
-    SYSTEMTIME_W4_ st{};
-    st.wYear = (WORD)year;
-    st.wMonth = (WORD)mon;
-    st.wDay = (WORD)day;
-    st.wHour = (WORD)hh;
-    st.wMinute = (WORD)mm;
-    st.wSecond = (WORD)(ss < 60 ? ss : 59);
-    typedef BOOL (WINAPI *st2ft_t)(const SYSTEMTIME_W4_ *, FILETIME_W4_ *);
-    auto fn = w4_api<st2ft_t>("kernel32", "SystemTimeToFileTime");
-    if (!fn || !fn(&st, pft)) return E_INVALIDARG;
+    uint64_t ft100 = 0;
+    if (!mime_parse_inet_date_ft100(s, &ft100)) return E_INVALIDARG;
+    FILETIME_W4_ out_ft{};
+    tt_ft100_store(ft100, &out_ft);
+    if (!tt_probe_poke_copy(pft, &out_ft, sizeof(out_ft))) return E_POINTER;
     return S_OK;
 }
 
@@ -5898,7 +6204,12 @@ static WINAPI HRESULT tt_MimeOleSMimeCapInit(const BYTE *pbSymCaps, DWORD cbSymC
         ctx->algs.push_back({ { kOidSha256, kOidSha256 + sizeof(kOidSha256) }, "2.16.840.1.101.3.4.2.1", 256, true });
     }
     { tt::ScopedLock lk(g_ic_mu); g_smime_caps.insert(ctx); }
-    *ppvSmimeCap = ctx;
+    void *out_ctx = ctx;
+    if (!tt_probe_poke_copy(ppvSmimeCap, &out_ctx, sizeof(out_ctx))) {
+        { tt::ScopedLock lk(g_ic_mu); g_smime_caps.erase(ctx); }
+        delete ctx;
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -6278,7 +6589,12 @@ static WINAPI HRESULT tt_HrAttachDataFromFile(void *pMsg, LPCWSTR pszFileName, v
             ad->size = ((uint64_t)fi.hi << 32) | (uint64_t)fi.lo;
     }
     { tt::ScopedLock lk(g_ic_mu); g_attach_data.insert(ad); }
-    *ppAttach = ad;
+    void *out_ad = ad;
+    if (!tt_probe_poke_copy(ppAttach, &out_ad, sizeof(out_ad))) {
+        { tt::ScopedLock lk(g_ic_mu); g_attach_data.erase(ad); }
+        delete ad;
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -6351,31 +6667,45 @@ static WINAPI HRESULT tt_HrGetDisplayNameWithSizeForFile(LPCWSTR pszPathName, LP
     return w4_copy_out_w(wout, pszDisplayName, cchMax) ? S_OK : E_INVALIDARG;
 }
 
+static bool hr_get_last_open_dir_u16(std::u16string &dir)
+{
+    dir.clear();
+    { tt::ScopedLock lk(g_ic_mu); dir = g_last_open_dir; }
+    if (!dir.empty()) return true;
+    typedef DWORD (WINAPI *gcd_t)(DWORD, LPWSTR);
+    auto gcd = w4_api<gcd_t>("kernel32", "GetCurrentDirectoryW");
+    if (!gcd) return true;
+    WCHAR sbo[512] = {0};
+    DWORD n = gcd(512u, sbo);
+    if (n > 0 && n < 512u) {
+        if (!tt::try_str_reset_resize(dir, n)) return false;
+        memcpy(&dir[0], sbo, (size_t)n * sizeof(WCHAR));
+        return true;
+    }
+    while (n >= 512u) {
+        DWORD cap = n;
+        if (!tt::try_str_reset_resize(dir, cap)) return false;
+        n = gcd(cap, reinterpret_cast<LPWSTR>(&dir[0]));
+        if (n == 0) { dir.clear(); return true; }
+        if (n < cap) { dir.resize(n); return true; }
+    }
+    return true;
+}
+
 static WINAPI HRESULT tt_HrGetLastOpenFileDirectoryW(int cchMax, LPWSTR pszDir)
 {
     if (cchMax <= 0 || !pszDir) return E_INVALIDARG;
     std::u16string dir;
-    { tt::ScopedLock lk(g_ic_mu); dir = g_last_open_dir; }
-    if (dir.empty()) {
-        typedef DWORD (WINAPI *gcd_t)(DWORD, LPWSTR);
-        auto gcd = w4_api<gcd_t>("kernel32", "GetCurrentDirectoryW");
-        if (gcd) {
-            WCHAR tmp[512] = {0};
-            DWORD n = gcd(512, tmp);
-            if (n > 0 && n < 512) dir.assign((const char16_t *)tmp, n);
-        }
-    }
+    if (!hr_get_last_open_dir_u16(dir)) return E_OUTOFMEMORY;
     return w4_copy_out_w(dir, pszDir, (size_t)cchMax) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_HrGetLastOpenFileDirectory(int cchMax, LPSTR pszDir)
 {
     if (cchMax <= 0 || !pszDir) return E_INVALIDARG;
-    WCHAR tmp[512] = {0};
-    HRESULT hr = tt_HrGetLastOpenFileDirectoryW(512, tmp);
-    if (FAILED(hr)) return hr;
-    std::u16string ws((const char16_t *)tmp);
-    return w4_copy_out_a(tt_u16_to_acp(ws), pszDir, (size_t)cchMax) ? S_OK : E_INVALIDARG;
+    std::u16string dir;
+    if (!hr_get_last_open_dir_u16(dir)) return E_OUTOFMEMORY;
+    return w4_copy_out_a(tt_u16_to_acp(dir), pszDir, (size_t)cchMax) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hAttach, LPWSTR *ppszFileName)

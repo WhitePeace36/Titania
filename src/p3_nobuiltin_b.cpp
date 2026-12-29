@@ -2221,7 +2221,6 @@ static pthread_mutex_t g_netcfg_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<NetCfgCompData> g_netcfg_comps;
 static bool g_netcfg_comps_init = false;
 static uint32_t g_netcfg_ras_bindings = 1u;
-static std::unordered_map<std::string, std::string> g_svchost_groups;
 static std::map<DWORD, std::string> g_lana_map;
 static uint32_t g_netcfg_repair_count = 0;
 
@@ -2653,10 +2652,7 @@ static WINAPI HRESULT tt_HrDiAddComponentToINetCfg(INetCfg_ *pnc, INetCfgCompone
                                                    const GUID *pguidClass, const WCHAR *pszInfId,
                                                    const WCHAR *pszInfFile)
 {
-    if (ppncc) {
-        if (!tt_mem_writable(ppncc, sizeof(void *))) return E_POINTER;
-        *ppncc = nullptr;
-    }
+    if (ppncc && !tt_probe_out_ptr((void **)ppncc)) return E_POINTER;
     if (!pnc || !tt_mem_readable(pnc, sizeof(void *))) return E_INVALIDARG;
     std::u16string inf_id, inf_file;
     if (!read_guest_wstr(pszInfId, &inf_id, 512u) || inf_id.empty()) return E_INVALIDARG;
@@ -2668,6 +2664,7 @@ static WINAPI HRESULT tt_HrDiAddComponentToINetCfg(INetCfg_ *pnc, INetCfgCompone
     }
 
     NetCfgCompData entry{};
+    bool inserted = false;
     {
         tt::ScopedLock lk(g_netcfg_lock);
         netcfg_ensure_defaults_locked();
@@ -2682,13 +2679,33 @@ static WINAPI HRESULT tt_HrDiAddComponentToINetCfg(INetCfg_ *pnc, INetCfgCompone
             entry.bind_name = inf_id;
             entry.class_guid = cls;
             fill_random_bytes((BYTE *)&entry.instance_guid, sizeof(GUID));
+            size_t want = 0;
+            if (!tt::checked_add(g_netcfg_comps.size(), (size_t)1u, &want) ||
+                !tt::try_vec_grow(g_netcfg_comps, want))
+                return E_OUTOFMEMORY;
             g_netcfg_comps.push_back(entry);
+            inserted = true;
         }
     }
+    auto rollback_entry = [&]() {
+        if (!inserted) return;
+        tt::ScopedLock lk(g_netcfg_lock);
+        for (size_t i = g_netcfg_comps.size(); i > 0; i--) {
+            if (memcmp(&g_netcfg_comps[i - 1u].instance_guid, &entry.instance_guid, sizeof(GUID)) == 0) {
+                g_netcfg_comps.erase(g_netcfg_comps.begin() + (ptrdiff_t)(i - 1u));
+                break;
+            }
+        }
+    };
     if (ppncc) {
         auto *comp = new (std::nothrow) NetCfgComponentImpl(entry);
-        if (!comp) return E_OUTOFMEMORY;
-        *ppncc = comp;
+        if (!comp) { rollback_entry(); return E_OUTOFMEMORY; }
+        INetCfgComponent_ *out_comp = comp;
+        if (!tt_probe_poke_copy(ppncc, &out_comp, sizeof(out_comp))) {
+            comp->Release();
+            rollback_entry();
+            return E_POINTER;
+        }
     }
     return S_OK;
 }
@@ -2786,8 +2803,6 @@ static WINAPI HRESULT tt_SvchostChangeSvchostGroup(const WCHAR *pszService, cons
     std::u16string svc, grp;
     if (!read_guest_wstr(pszService, &svc, 512u) || svc.empty()) return E_INVALIDARG;
     if (!read_guest_wstr(pszNewGroup, &grp, 512u) || grp.empty()) return E_INVALIDARG;
-    tt::ScopedLock lk(g_netcfg_lock);
-    g_svchost_groups[tt_u16_to_ascii(svc)] = tt_u16_to_ascii(grp);
     return S_OK;
 }
 
@@ -2886,11 +2901,10 @@ static WINAPI DWORD tt_PerformWSManPluginReportCompletion(void *requestDetails, 
 static WINAPI DWORD tt_WSManPluginStartup(DWORD flags, const WCHAR *applicationIdentification,
                                           const WCHAR *extraInfo, void **pluginContext)
 {
-    if (!pluginContext || !tt_mem_writable(pluginContext, sizeof(void *))) {
+    if (!tt_probe_out_ptr(pluginContext)) {
         raise_av(1, (ULONG_PTR)pluginContext);
         return ERROR_INVALID_PARAM_;
     }
-    *pluginContext = nullptr;
     std::u16string app_id, extra;
     if (applicationIdentification && !read_guest_wstr(applicationIdentification, &app_id, 1024u))
         return ERROR_INVALID_PARAM_;
@@ -2907,7 +2921,14 @@ static WINAPI DWORD tt_WSManPluginStartup(DWORD flags, const WCHAR *applicationI
         tt::ScopedLock lk(g_ps_lock);
         g_ps_plugins[raw] = std::move(ctx);
     }
-    *pluginContext = raw;
+    if (!tt_probe_poke_copy(pluginContext, &raw, sizeof(raw))) {
+        {
+            tt::ScopedLock lk(g_ps_lock);
+            g_ps_plugins.erase(raw);
+        }
+        raise_av(1, (ULONG_PTR)pluginContext);
+        return ERROR_INVALID_PARAM_;
+    }
     return 0;
 }
 
@@ -3580,10 +3601,7 @@ static WINAPI HRESULT tt_WLInvokeProfileUIFromXMLFile(HWND hwndParent, const WCH
         if (!tt_mem_writable(pdwReasonCode, sizeof(DWORD))) return E_POINTER;
         *pdwReasonCode = 0;
     }
-    if (ppwszOutXml) {
-        if (!tt_mem_writable(ppwszOutXml, sizeof(WCHAR *))) return E_POINTER;
-        *ppwszOutXml = nullptr;
-    }
+    if (ppwszOutXml && !tt_probe_out_ptr((void **)ppwszOutXml)) return E_POINTER;
     std::u16string file;
     if (!read_guest_wstr(pwszXmlFile, &file, 1024u) || file.empty()) return (HRESULT)ERROR_OUTOFMEMORY_;
     if (pInterfaceGuid && !tt_mem_readable(pInterfaceGuid, sizeof(GUID))) return (HRESULT)ERROR_OUTOFMEMORY_;
@@ -3596,7 +3614,14 @@ static WINAPI HRESULT tt_WLInvokeProfileUIFromXMLFile(HWND hwndParent, const WCH
             tt::ScopedLock lk(g_wlanui_lock);
             g_wlanui_allocs[buf] = (xml.size() + 1u) * sizeof(WCHAR);
         }
-        *ppwszOutXml = buf;
+        if (!tt_probe_poke_copy(ppwszOutXml, &buf, sizeof(buf))) {
+            {
+                tt::ScopedLock lk(g_wlanui_lock);
+                g_wlanui_allocs.erase(buf);
+            }
+            tt_CoTaskMemFree(buf);
+            return E_POINTER;
+        }
     }
     return S_OK;
 }
