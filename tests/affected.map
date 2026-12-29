@@ -21121,3 +21121,13 @@ src/shelllink.cpp                     ^test_h32_test13_gfx_1440\b
 src/explorer.cpp                      ^test_h32_test13_gfx_1440\b
 src/wbemdisp.cpp                      ^test_h32_test13_gfx_1440\b
 tests/test_h32_test13_gfx_1440.c      ^test_h32_test13_gfx_1440\b
+src/dwrite_tables.cpp                 ^test_h33_p1_abi_http_d2d_1440\b
+src/p2_inst_ext.cpp                   ^test_h33_p1_abi_http_d2d_1440\b
+src/p3_zero_empty.cpp                 ^test_h33_p1_abi_http_d2d_1440\b
+src/util/lzx.h                        ^test_h33_p1_abi_http_d2d_1440\b
+src/wic_codecs.cpp                    ^test_h33_p1_abi_http_d2d_1440\b
+src/wic.h                             ^test_h33_p1_abi_http_d2d_1440\b
+src/httpapi.cpp                       ^test_h33_p1_abi_http_d2d_1440\b
+src/d2d1_target.cpp                   ^test_h33_p1_abi_http_d2d_1440\b
+src/dxva2.cpp                         ^test_h33_p1_abi_http_d2d_1440\b
+tests/test_h33_p1_abi_http_d2d_1440.c ^test_h33_p1_abi_http_d2d_1440\b

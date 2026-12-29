@@ -1346,16 +1346,30 @@ public:
             if (x < f.w && y < f.h) { WICColor c = idx < f.pal.size() ? f.pal[idx] : 0u; uint32_t v = c & 0x00ffffffu; memcpy(row(y) + 4 * x, &v, 4); }
             x++;
         };
-        while (o + 2 <= n && y < f.h) {
-            BYTE a = p[o], b = p[o + 1]; o += 2;
+        while (o < n && n - o >= 2u && y < f.h) {
+            BYTE a = p[o], b = p[o + 1]; o += 2u;
             if (a) {
                 for (BYTE i = 0; i < a; i++) put(mode == RLE8 ? b : (i & 1 ? b & 15 : b >> 4));
             } else if (b == 0) { x = 0; y++; }
             else if (b == 1) break;
-            else if (b == 2) { if (o + 2 > n) break; x += p[o]; y += p[o + 1]; o += 2; }
+            else if (b == 2) { if (n - o < 2u) break; x += p[o]; y += p[o + 1]; o += 2u; }
             else {
-                if (mode == RLE8) { for (BYTE i = 0; i < b && o + i < n; i++) put(p[o + i]); o += (b + 1) & ~1u; }
-                else { for (BYTE i = 0; i < b; i++) { size_t k = o + i / 2; if (k >= n) break; put(i & 1 ? p[k] & 15 : p[k] >> 4); } o += ((b + 3) / 4) * 2; }
+                size_t avail = n - o;
+                if (mode == RLE8) {
+                    for (BYTE i = 0; i < b && (size_t)i < avail; i++) put(p[o + i]);
+                    size_t adv = ((size_t)b + 1u) & ~1u;
+                    if (adv > avail) break;
+                    o += adv;
+                } else {
+                    for (BYTE i = 0; i < b; i++) {
+                        size_t bi = (size_t)i / 2u;
+                        if (bi >= avail) break;
+                        put(i & 1 ? p[o + bi] & 15 : p[o + bi] >> 4);
+                    }
+                    size_t adv = (((size_t)b + 3u) / 4u) * 2u;
+                    if (adv > avail) break;
+                    o += adv;
+                }
             }
         }
         return S_OK;
@@ -2222,7 +2236,8 @@ public:
     HRESULT create_dds_frame(IWICBitmapFrameEncode_ **out, UINT *out_a, UINT *out_m, UINT *out_s)
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
+        IWICBitmapFrameEncode_ *zero_fe = nullptr;
+        if (!tt_poke_copy(out, &zero_fe, sizeof zero_fe)) return E_INVALIDARG;
         if ((out_a && !tt_mem_writable(out_a, sizeof(*out_a))) ||
             (out_m && !tt_mem_writable(out_m, sizeof(*out_m))) ||
             (out_s && !tt_mem_writable(out_s, sizeof(*out_s))))
@@ -2233,13 +2248,20 @@ public:
         UINT a = 0, m = 0, s = 0;
         if (!dds_subresource_at(frames.size(), &a, &m, &s)) return WINCODEC_ERR_WRONGSTATE;
         auto fr = tt::try_make_shared<EncFrame>();
-        if (!fr) return E_OUTOFMEMORY;
+        if (!fr || !tt::try_vec_grow(frames, frames.size() + 1)) return E_OUTOFMEMORY;
         frames.push_back(fr);
-        *out = new (std::nothrow) FrameEncode(this, fr);
-        if (!*out) { frames.pop_back(); return E_OUTOFMEMORY; }
-        if (out_a) *out_a = a;
-        if (out_m) *out_m = m;
-        if (out_s) *out_s = s;
+        auto *fe = new (std::nothrow) FrameEncode(this, fr);
+        if (!fe) { frames.pop_back(); return E_OUTOFMEMORY; }
+        IWICBitmapFrameEncode_ *fe_out = fe;
+        if (!tt_poke_copy(out, &fe_out, sizeof fe_out) ||
+            (out_a && !tt_poke_copy(out_a, &a, sizeof a)) ||
+            (out_m && !tt_poke_copy(out_m, &m, sizeof m)) ||
+            (out_s && !tt_poke_copy(out_s, &s, sizeof s))) {
+            tt_poke_copy(out, &zero_fe, sizeof zero_fe);
+            frames.pop_back();
+            fe->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override;
@@ -2313,18 +2335,28 @@ public:
         if (committed) return WINCODEC_ERR_WRONGSTATE;
         if (!codec->multiframe && !frames.empty()) return WINCODEC_ERR_UNSUPPORTEDOPERATION;   /* single-frame formats */
         auto fr = tt::try_make_shared<EncFrame>();
-        if (!fr) return E_OUTOFMEMORY;
+        if (!fr || !tt::try_vec_grow(frames, frames.size() + 1)) return E_OUTOFMEMORY;
         if (has_global_pal) { fr->pal = global_pal; fr->has_pal = true; }
         frames.push_back(fr);
+        IPropertyBag2_ *bag = nullptr;
         if (opts) {
-            HRESULT ohr = wic_create_property_bag(kind->props, kind->nprops, opts);
+            HRESULT ohr = wic_create_property_bag(kind->props, kind->nprops, &bag);
             if (FAILED(ohr)) { frames.pop_back(); return ohr; }
         }
-        *out = new (std::nothrow) FrameEncode(this, fr);
-        if (!*out) {
+        auto *fe = new (std::nothrow) FrameEncode(this, fr);
+        if (!fe) {
             frames.pop_back();
-            if (opts && *opts) { (*opts)->Release(); *opts = nullptr; }
+            if (bag) bag->Release();
             return E_OUTOFMEMORY;
+        }
+        IWICBitmapFrameEncode_ *fe_out = fe;
+        if (!tt_poke_copy(out, &fe_out, sizeof fe_out) ||
+            (opts && !tt_poke_copy(opts, &bag, sizeof bag))) {
+            if (opts) { IWICBitmapFrameEncode_ *z = nullptr; tt_poke_copy(out, &z, sizeof z); }
+            frames.pop_back();
+            fe->Release();
+            if (bag) bag->Release();
+            return E_INVALIDARG;
         }
         return S_OK;
     }

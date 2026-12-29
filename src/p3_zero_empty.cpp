@@ -26,6 +26,7 @@
 #include "util/com_alloc.h"
 #include "util/file_url.h"
 #include "util/file_save.h"
+#include "util/lzx.h"
 #include "util/pe_view.h"
 #include "util/try_alloc.h"
 #include <openssl/evp.h>
@@ -1686,250 +1687,16 @@ struct Pa30BitWriter {
     }
 };
 
-/* Self-contained LZXD decoder + verbatim delta encoder for real MS-Delta PA30 payloads */
+/* Self-contained LZXD decoder (shared util/lzx.h) + verbatim delta encoder for real MS-Delta PA30 payloads */
 struct Pa30Lzxd {
-    static constexpr uint32_t EXTRA_BITS[51] = {
-        0,0,0,0, 1,1,2,2, 3,3,4,4, 5,5,6,6, 7,7,8,8, 9,9,10,10, 11,11,12,12, 13,13,14,14,
-        15,15,16,16, 17,17,17,17, 17,17,17,17, 17,17,17,17, 17,17,17
-    };
-    static constexpr uint32_t BASE_POS[51] = {
-        0,1,2,3, 4,6,8,12, 16,24,32,48, 64,96,128,192, 256,384,512,768,
-        1024,1536,2048,3072, 4096,6144,8192,12288, 16384,24576,32768,49152,
-        65536,98304,131072,196608, 262144,393216,524288,655360, 786432,917504,
-        1048576,1179648, 1310720,1441792,1572864,1703936, 1835008,1966080,2097152
-    };
-
-    struct HuffTab {
-        std::vector<uint16_t> fast, left, right;
-        uint32_t tbits = 0;
-        bool build(const uint8_t *lens, uint32_t nsyms, uint32_t tb)
-        {
-            tbits = tb;
-            uint32_t tsz = 1u << tb;
-            fast.assign(tsz, 0xFFFFu);
-            left.assign(nsyms * 2 + 16, 0);
-            right.assign(nsyms * 2 + 16, 0);
-            uint32_t pos = 0, next_sym = nsyms;
-            for (uint32_t bit = 1; bit <= tb; bit++) {
-                uint32_t step = 1u << (tb - bit);
-                for (uint32_t sym = 0; sym < nsyms; sym++) {
-                    if (lens[sym] != bit) continue;
-                    if (pos + step > tsz) return false;
-                    for (uint32_t j = 0; j < step; j++) fast[pos + j] = (uint16_t)sym;
-                    pos += step;
-                }
-            }
-            if (pos == tsz) return true;
-            pos <<= (16 - tb);
-            uint32_t tmask = 1u << 15;
-            for (uint32_t bit = tb + 1; bit <= 16; bit++) {
-                uint32_t step = 1u << (16 - bit);
-                for (uint32_t sym = 0; sym < nsyms; sym++) {
-                    if (lens[sym] != bit) continue;
-                    if (pos + step > (1u << 16)) return false;
-                    uint32_t leaf = pos >> (16 - tb);
-                    if (fast[leaf] == 0xFFFFu) {
-                        if (next_sym >= left.size()) return false;
-                        fast[leaf] = (uint16_t)next_sym++;
-                    }
-                    uint32_t cur = fast[leaf];
-                    for (uint32_t b = tb + 1; b < bit; b++) {
-                        uint32_t dir = (pos & (tmask >> (b - 1))) ? 1 : 0;
-                        uint16_t &ch = dir ? right[cur] : left[cur];
-                        if (!ch) { if (next_sym >= left.size()) return false; ch = (uint16_t)next_sym++; }
-                        cur = ch;
-                    }
-                    ((pos & (tmask >> (bit - 1))) ? right[cur] : left[cur]) = (uint16_t)sym;
-                    pos += step;
-                }
-            }
-            return pos == (1u << 16);
-        }
-    };
-
-    const uint8_t *in = nullptr;
-    size_t in_len = 0, in_pos = 0;
-    uint64_t bit_buf = 0;
-    int bit_cnt = 0;
-    int eof_words = 0;
-    uint8_t main_lens[656] = {}, len_lens[249] = {}, align_lens[8] = {}, pre_lens[20] = {};
-    HuffTab h_main, h_len, h_align, h_pre;
-
-    void fill_bits(int n)
-    {
-        while (bit_cnt < n && bit_cnt <= 48) {
-            uint16_t w = 0;
-            if (in_pos + 2 <= in_len) { w = tt_rd16_le(in + in_pos); in_pos += 2; }
-            else if (in_pos < in_len) { w = in[in_pos++]; eof_words++; }
-            else { eof_words++; }
-            bit_buf |= ((uint64_t)w) << (48 - bit_cnt);
-            bit_cnt += 16;
-        }
-    }
-    uint32_t read_bits(int n)
-    {
-        if (!n) return 0;
-        fill_bits(n);
-        uint32_t v = (uint32_t)(bit_buf >> (64 - n));
-        bit_buf <<= n;
-        bit_cnt -= n;
-        return v;
-    }
-    bool decode_huff(const HuffTab &t, const uint8_t *lens, uint32_t nsyms, uint32_t &out_sym)
-    {
-        fill_bits(16);
-        uint32_t sym = t.fast[bit_buf >> (64 - t.tbits)];
-        if (sym == 0xFFFFu) return false;
-        if (sym >= nsyms) {
-            uint64_t mask = 1ULL << (63 - t.tbits);
-            while (sym >= nsyms) {
-                sym = (bit_buf & mask) ? t.right[sym] : t.left[sym];
-                mask >>= 1;
-                if (!mask && sym >= nsyms) return false;
-            }
-        }
-        uint8_t l = lens[sym];
-        if (!l || l > 16) return false;
-        bit_buf <<= l;
-        bit_cnt -= l;
-        out_sym = sym;
-        return true;
-    }
-    bool read_lens(uint8_t *lens, uint32_t first, uint32_t last)
-    {
-        for (int i = 0; i < 20; i++) pre_lens[i] = (uint8_t)read_bits(4);
-        if (!h_pre.build(pre_lens, 20, 6)) return false;
-        for (uint32_t x = first; x < last;) {
-            uint32_t sym = 0;
-            if (!decode_huff(h_pre, pre_lens, 20, sym)) return false;
-            if (sym == 17) {
-                uint32_t run = read_bits(4) + 4;
-                if (x + run > last) return false;
-                while (run--) lens[x++] = 0;
-            } else if (sym == 18) {
-                uint32_t run = read_bits(5) + 20;
-                if (x + run > last) return false;
-                while (run--) lens[x++] = 0;
-            } else if (sym == 19) {
-                uint32_t run = read_bits(1) + 4;
-                uint32_t s2 = 0;
-                if (!decode_huff(h_pre, pre_lens, 20, s2) || s2 > 16) return false;
-                uint8_t val = (uint8_t)((lens[x] + 17 - s2) % 17);
-                if (x + run > last) return false;
-                while (run--) lens[x++] = val;
-            } else if (sym <= 16) {
-                lens[x] = (uint8_t)((lens[x] + 17 - sym) % 17);
-                x++;
-            } else return false;
-        }
-        return true;
-    }
+    static constexpr const uint32_t (&EXTRA_BITS)[51] = tt::LzxDecoder::EXTRA_BITS;
+    static constexpr const uint32_t (&BASE_POS)[51] = tt::LzxDecoder::BASE_POS;
+    tt::LzxDecoder dec;
 
     bool decode(const uint8_t *src, size_t src_len, const uint8_t *old_buf, size_t old_len,
-                uint8_t *dst, size_t dst_len, uint32_t win_bits)
+                uint8_t *dst, size_t dst_len, uint32_t win_bits, bool *oom = nullptr)
     {
-        if (win_bits < 15) win_bits = 15;
-        if (win_bits > 25) win_bits = 25;
-        uint32_t win_size = 1u << win_bits;
-        std::unique_ptr<uint8_t[]> win(new (std::nothrow) uint8_t[win_size]());
-        if (!win) return false;
-        if (old_buf && old_len > 0) {
-            size_t pre = std::min<size_t>(old_len, win_size);
-            memcpy(win.get() + (win_size - pre), old_buf + (old_len - pre), pre);
-        }
-        uint32_t win_pos = 0, r0 = 1, r1 = 1, r2 = 1;
-        uint32_t num_pos_slots = (win_bits <= 19) ? (win_bits * 2u) : (win_bits == 20 ? 42u : 50u);
-        uint32_t main_elems = 256u + num_pos_slots * 8u;
-        memset(main_lens, 0, sizeof main_lens);
-        memset(len_lens, 0, sizeof len_lens);
-        in = src; in_len = src_len; in_pos = 0; bit_buf = 0; bit_cnt = 0; eof_words = 0;
-
-        size_t out_pos = 0;
-        while (out_pos < dst_len) {
-            if (eof_words > 4) return false;
-            uint32_t btype = read_bits(3);
-            uint32_t blen = read_bits(24);
-            if (!blen) return false;
-            if (btype == 1 || btype == 2) {
-                if (btype == 2) {
-                    for (int i = 0; i < 8; i++) align_lens[i] = (uint8_t)read_bits(3);
-                    if (!h_align.build(align_lens, 8, 7)) return false;
-                }
-                if (!read_lens(main_lens, 0, 256) || !read_lens(main_lens, 256, main_elems) ||
-                    !h_main.build(main_lens, main_elems, 12) ||
-                    !read_lens(len_lens, 0, 249) || !h_len.build(len_lens, 249, 10))
-                    return false;
-                uint32_t rem = blen;
-                while (rem > 0 && out_pos < dst_len) {
-                    if (eof_words > 4) return false;
-                    uint32_t sym = 0;
-                    if (!decode_huff(h_main, main_lens, main_elems, sym)) return false;
-                    if (sym < 256) {
-                        win[win_pos] = (uint8_t)sym;
-                        dst[out_pos++] = (uint8_t)sym;
-                        win_pos = (win_pos + 1u) & (win_size - 1u);
-                        rem--;
-                    } else {
-                        uint32_t ms = sym - 256u;
-                        uint32_t slot = ms >> 3;
-                        uint32_t lhdr = ms & 7u;
-                        uint32_t mlen = lhdr + 2u;
-                        if (lhdr == 7u) {
-                            uint32_t lsym = 0;
-                            if (!decode_huff(h_len, len_lens, 249, lsym)) return false;
-                            mlen = lsym + 9u;
-                        }
-                        uint32_t moff = 0;
-                        if (slot == 0) { moff = r0; }
-                        else if (slot == 1) { moff = r1; r1 = r0; r0 = moff; }
-                        else if (slot == 2) { moff = r2; r2 = r0; r0 = moff; }
-                        else {
-                            if (slot >= 51) return false;
-                            uint32_t eb = EXTRA_BITS[slot];
-                            uint32_t extra = 0;
-                            if (btype == 2 && eb >= 3) {
-                                extra = read_bits((int)(eb - 3)) << 3;
-                                uint32_t al = 0;
-                                if (!decode_huff(h_align, align_lens, 8, al)) return false;
-                                extra |= al;
-                            } else if (eb) {
-                                extra = read_bits((int)eb);
-                            }
-                            moff = BASE_POS[slot] + extra - 2u;
-                            r2 = r1; r1 = r0; r0 = moff;
-                        }
-                        if (moff == 0 || moff > win_size || mlen > rem || mlen > dst_len - out_pos) return false;
-                        for (uint32_t k = 0; k < mlen; k++) {
-                            uint8_t b = win[(win_pos - moff) & (win_size - 1u)];
-                            win[win_pos] = b;
-                            dst[out_pos++] = b;
-                            win_pos = (win_pos + 1u) & (win_size - 1u);
-                        }
-                        rem -= mlen;
-                    }
-                }
-            } else if (btype == 3) {
-                /* Uncompressed block */
-                while (bit_cnt >= 16) {
-                    if (eof_words > 0) eof_words--;
-                    else if (in_pos >= 2) in_pos -= 2;
-                    bit_cnt -= 16;
-                }
-                bit_buf = 0; bit_cnt = 0; eof_words = 0;
-                if (in_pos + 12 > in_len) return false;
-                r0 = tt_rd32_le(in + in_pos); r1 = tt_rd32_le(in + in_pos + 4); r2 = tt_rd32_le(in + in_pos + 8);
-                in_pos += 12;
-                if (blen > dst_len - out_pos || blen > in_len - in_pos) return false;
-                for (uint32_t k = 0; k < blen; k++) {
-                    uint8_t b = in[in_pos++];
-                    win[win_pos] = b;
-                    dst[out_pos++] = b;
-                    win_pos = (win_pos + 1u) & (win_size - 1u);
-                }
-                if (blen & 1u) { if (in_pos < in_len) in_pos++; }
-            } else return false;
-        }
-        return true;
+        return dec.decode(src, src_len, old_buf, old_len, dst, dst_len, win_bits, {}, nullptr, oom);
     }
 
     /* Canonical LZX verbatim delta encoder (preloads source into window and emits LZX matches + literals) */
@@ -2159,8 +1926,9 @@ static bool apply_pa30_bytes(const uint8_t *src, size_t slen,
             if (!dst) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return false; }
             std::unique_ptr<Pa30Lzxd> dec(new (std::nothrow) Pa30Lzxd);
             if (!dec) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return false; }
-            if (!dec->decode(parsed.patch + 2, parsed.patch_len - 2, src, slen, dst.get(), target_sz, wbits)) {
-                tt_set_last_error(ERR_INVALID_DATA_);
+            bool dec_oom = false;
+            if (!dec->decode(parsed.patch + 2, parsed.patch_len - 2, src, slen, dst.get(), target_sz, wbits, &dec_oom)) {
+                tt_set_last_error(dec_oom ? ERR_NOT_ENOUGH_MEM_ : ERR_INVALID_DATA_);
                 return false;
             }
             if (!out.append(dst.get(), target_sz)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return false; }

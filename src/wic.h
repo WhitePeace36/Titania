@@ -10,6 +10,7 @@
 #include "com.h"
 #include "istream.h"
 #include "wic_guids.h"
+#include "util/dib.h"
 #include <memory>
 #include <vector>
 #include <string>
@@ -420,8 +421,12 @@ enum {
 const wic_pf *wic_pf_find(const GUID &g);
 const wic_pf *wic_pf_by_id(int id);
 const wic_pf *wic_pf_list(size_t *n);
-static inline UINT wic_row_bytes(UINT bpp, UINT w) { return (UINT)(((uint64_t)bpp * w + 7) / 8); }
-static inline UINT wic_default_stride(UINT bpp, UINT w) { return (UINT)((((uint64_t)bpp * w + 31) / 32) * 4); }
+static inline uint64_t wic_row_bytes(UINT bpp, UINT w) { return ((uint64_t)bpp * (uint64_t)w + 7u) / 8u; }
+static inline uint64_t wic_default_stride(UINT bpp, UINT w)
+{
+    uint64_t s = 0;
+    return tt_dib_stride((uint64_t)w, (uint32_t)bpp, &s) ? s : 0u;
+}
 /* Buffers sized by an image's header (review R2). With -fno-exceptions a std::vector that cannot allocate
  * ends the process, and a size computed in a 32-bit size_t wraps to a small buffer that the decode then
  * overruns. wic_alloc_size: a * b * c bytes, false when the product overflows or exceeds WIC_ALLOC_MAX (the

@@ -690,11 +690,11 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
     }
     bool find_v1_root(UINT32 glyph_index, uint32_t *out_off) const
     {
-        if (colr_ver < 1 || !base_list_off || base_list_off + 4 > colr_tbl.size()) return false;
         const uint8_t *t = colr_tbl.data();
         size_t n = colr_tbl.size();
+        if (colr_ver < 1 || !base_list_off || (size_t)base_list_off > n || n - (size_t)base_list_off < 4) return false;
         uint32_t cnt = rd32(t + base_list_off);
-        size_t max_cnt = (n - base_list_off - 4) / 6;
+        size_t max_cnt = (n - (size_t)base_list_off - 4) / 6;
         if ((size_t)cnt > max_cnt) return false;
         uint32_t lo = 0, hi = cnt;
         while (lo < hi) {
@@ -705,8 +705,9 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
             else if (g > glyph_index) hi = mid;
             else {
                 uint32_t rel = rd32(t + roff + 2);
-                if (rel > n - base_list_off) return false;
-                *out_off = base_list_off + rel;
+                uint64_t abs_off = (uint64_t)base_list_off + rel;
+                if (abs_off > n || abs_off > UINT32_MAX) return false;
+                *out_off = (uint32_t)abs_off;
                 return true;
             }
         }
@@ -716,11 +717,11 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
     {
         const uint8_t *t = colr_tbl.data();
         size_t n = colr_tbl.size();
-        if (off + 3 > n) return false;
+        if ((size_t)off > n || n - (size_t)off < 3) return false;
         uint8_t ext = t[off];
         uint16_t cnt = rd16(t + off + 1);
         size_t stride = is_var ? 10 : 6;
-        if ((size_t)cnt > (n - (off + 3)) / stride) return false;
+        if ((size_t)cnt > (n - (size_t)off - 3) / stride) return false;
         stops_out.clear();
         if (!tt::try_vec_grow(stops_out, cnt)) return false;
         for (uint16_t i = 0; i < cnt; i++) {
@@ -840,7 +841,7 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
         case 12: case 13: { /* PaintTransform / PaintVarTransform */
             if (!need(7)) return false;
             uint32_t rel = rd24(t + off + 1), trel = rd24(t + off + 4);
-            if (rel > n - off || trel > n - off || (size_t)off + trel + 24 > n) return false;
+            if (rel > n - off || trel > n - off || n - (size_t)off - trel < 24) return false;
             const uint8_t *m = t + off + trel;
             fr.type = DWRITE_PAINT_TYPE_TRANSFORM_;
             fr.child_count = 1;
@@ -927,17 +928,18 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
     {
         if (idx >= parent.child_count) return false;
         if (parent.type == DWRITE_PAINT_TYPE_LAYERS_) {
-            if (!layer_list_off || layer_list_off + 4 > colr_tbl.size()) return false;
             size_t n = colr_tbl.size();
+            if (!layer_list_off || (size_t)layer_list_off > n || n - (size_t)layer_list_off < 4) return false;
             uint32_t nl = rd32(colr_tbl.data() + layer_list_off);
-            size_t max_nl = (n - layer_list_off - 4) / 4;
+            size_t max_nl = (n - (size_t)layer_list_off - 4) / 4;
             if ((size_t)nl > max_nl) return false;
             uint64_t li = (uint64_t)parent.layer_start + idx;
             if (li >= nl) return false;
             size_t pos = (size_t)layer_list_off + 4 + (size_t)li * 4;
             uint32_t rel = rd32(colr_tbl.data() + pos);
-            if (rel > n - layer_list_off) return false;
-            *out_off = layer_list_off + rel;
+            uint64_t abs_off = (uint64_t)layer_list_off + rel;
+            if (abs_off > n || abs_off > UINT32_MAX) return false;
+            *out_off = (uint32_t)abs_off;
             return true;
         }
         if (idx < 2) { *out_off = parent.child_off[idx]; return true; }

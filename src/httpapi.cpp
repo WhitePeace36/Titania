@@ -1354,6 +1354,8 @@ pthread_t g_io_thread = {};
 bool g_io_running = false;
 bool g_io_stopping = false;
 bool g_io_stop = false;
+bool g_io_abandoned = false;
+bool g_io_exited = false;
 bool g_wake_pending = false;
 uint32_t g_flushing = 0;   /* active flush_async_done calls writing guest OVERLAPPED (CancelIoEx/CloseHandle barrier) */
 int64_t g_accept_resume_ms = 0;   /* out of fds: listeners leave the poll set until then (they stay readable) */
@@ -1381,6 +1383,51 @@ void process_conn_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done);
 bool finish_response_locked(HttpConn *conn, std::vector<AsyncDone> &done);
 void destroy_conn_locked(HttpConn *conn, std::vector<AsyncDone> &done);
 
+void drain_eventfd(int fd)
+{
+    uint64_t tmp;
+    for (;;) {
+        ssize_t r = read(fd, &tmp, sizeof tmp);
+        if (r > 0 || (r < 0 && errno == EINTR)) continue;
+        break;
+    }
+}
+
+void finish_io_stop_locked()
+{
+    g_io_running = false;
+    g_io_stopping = false;
+    g_io_stop = false;
+    g_io_abandoned = false;
+    g_io_exited = false;
+    if (g_wake_fd >= 0) {
+        close(g_wake_fd);
+        g_wake_fd = -1;
+    }
+    if (!g_fds_to_close.empty()) {
+        for (int fd : g_fds_to_close) close(fd);
+        g_fds_to_close.clear();
+    }
+    if (!g_draining_fds.empty()) {
+        for (const auto &kv : g_draining_fds) close(kv.first);
+        g_draining_fds.clear();
+    }
+    pthread_cond_broadcast(&g_io_cv);
+}
+
+void abandon_io_stop(void *p)
+{
+    if (!p) return;
+    tt::PlainLock plk(g_mu);
+    if (!g_io_stopping) return;
+    if (g_io_exited) {
+        pthread_detach(g_io_thread);
+        finish_io_stop_locked();
+    } else {
+        g_io_abandoned = true;
+    }
+}
+
 void wake_io_locked()
 {
     if (!g_io_running || g_wake_fd < 0 || pthread_equal(pthread_self(), g_io_thread) || g_wake_pending)
@@ -1402,10 +1449,11 @@ bool ensure_io_thread_locked()
         g_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (g_wake_fd < 0) return false;
     } else {
-        uint64_t tmp;
-        while (read(g_wake_fd, &tmp, sizeof tmp) > 0) {}
+        drain_eventfd(g_wake_fd);
     }
     g_io_stop = false;
+    g_io_abandoned = false;
+    g_io_exited = false;
     g_wake_pending = false;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -3754,13 +3802,12 @@ void *io_thread_main(void *)
         int pr = poll(pfds.data(), (nfds_t)pfds.size(), poll_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
-            /* Abnormal poll() exit: drain g_fds_to_close and wake waiters so nobody deadlocks (H4) */
+            /* Abnormal poll() exit: drain g_fds_to_close and exit through final cleanup (H4) */
             tt::ScopedLock elk(g_mu);
             for (int fd : g_fds_to_close) close(fd);
             g_fds_to_close.clear();
             for (const auto &kv : g_draining_fds) close(kv.first);
             g_draining_fds.clear();
-            if (!g_io_stopping) g_io_running = false;
             pthread_cond_broadcast(&g_io_cv);
             break;
         }
@@ -3777,8 +3824,7 @@ void *io_thread_main(void *)
             short rev = pfds[i].revents;
             if (!rev && pfd_kind[i] != 2) continue;
             if (pfd_kind[i] == 0) {
-                uint64_t tmp;
-                while (read(g_wake_fd, &tmp, sizeof tmp) > 0) {}
+                drain_eventfd(g_wake_fd);
                 g_wake_pending = false;
             } else if (pfd_kind[i] == 1) {
                 if (rev & POLLNVAL) continue;
@@ -4018,6 +4064,21 @@ void *io_thread_main(void *)
     for (const auto &kv : g_draining_fds) close(kv.first);
     g_draining_fds.clear();
     unlock_and_flush_done(flk, done);
+    {
+        tt::ScopedLock xlk(g_mu);
+        if (g_io_stopping) {
+            if (g_io_abandoned) {
+                pthread_detach(pthread_self());
+                finish_io_stop_locked();
+            } else {
+                g_io_exited = true;
+                pthread_cond_broadcast(&g_io_cv);
+            }
+        } else {
+            pthread_detach(pthread_self());
+            finish_io_stop_locked();
+        }
+    }
     return nullptr;
 }
 
@@ -4392,31 +4453,30 @@ void maybe_stop_io_thread_locked(std::optional<tt::ScopedLock> &lk)
     if (!g_listeners.empty() || !g_conns.empty() || !g_queues.empty()) return;
     if (pthread_equal(pthread_self(), g_io_thread)) return;
 
-    /* Keep g_io_running = true while joining so no second thread can spawn or close fds in poll() (H4) */
+    /* Keep g_io_running = true while stopping so no second thread can spawn or close fds in poll() (H4).
+     * Arm at_end=true UnwindUndo so TerminateThread during stop wait hands cleanup to io_thread_main. */
     g_io_stop = true;
     g_io_stopping = true;
+    g_io_abandoned = false;
+    g_io_exited = false;
+    tt::UnwindUndo stop_undo(&g_mu, abandon_io_stop, /*at_end=*/true);
     wake_io_locked();
-    pthread_t th = g_io_thread;
-    lk.reset();
-    pthread_join(th, nullptr);
-    lk.emplace(g_mu);
-
-    g_io_running = false;
-    g_io_stopping = false;
-    g_io_stop = false;
-    if (g_wake_fd >= 0) {
-        close(g_wake_fd);
-        g_wake_fd = -1;
+    while (!g_io_exited && !tt_process_only_exiter())
+        tt_cond_wait_look(&g_io_cv, &g_mu);
+    if (g_io_exited) {
+        pthread_t th = g_io_thread;
+        stop_undo.end();
+        finish_io_stop_locked();
+        {
+            tt::NoStop ns;
+            lk.reset();
+            pthread_join(th, nullptr);
+        }
+        lk.emplace(g_mu);
+    } else {
+        stop_undo.end();
+        g_io_abandoned = true;
     }
-    if (!g_fds_to_close.empty()) {
-        for (int fd : g_fds_to_close) close(fd);
-        g_fds_to_close.clear();
-    }
-    if (!g_draining_fds.empty()) {
-        for (const auto &kv : g_draining_fds) close(kv.first);
-        g_draining_fds.clear();
-    }
-    pthread_cond_broadcast(&g_io_cv);
 }
 
 } // namespace
