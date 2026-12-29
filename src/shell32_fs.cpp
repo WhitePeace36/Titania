@@ -9,6 +9,7 @@
 #include "util/box_vec.h"
 #include "util/dir_rm.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/guid.h"
@@ -162,22 +163,21 @@ struct IMoniker_fs : tt::IUnknown {
 
 namespace {
 
-bool safe_read_w(const WCHAR *p, wstr &out, size_t max_chars = 32760)
+bool safe_read_w(const WCHAR *p, wstr &out, size_t max_chars = 0)
 {
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(p, max_chars, &len)) return false;
-    out.assign(p, len);
+    (void)max_chars;
+    out.clear();
+    std::u16string tmp;
+    if (!tt_peek_guest_wstr(p, tmp)) return false;
+    if (!tt::try_str_reset_resize(out, tmp.size())) return false;
+    if (!tmp.empty()) memcpy(&out[0], tmp.data(), tmp.size() * sizeof(WCHAR));
     return true;
 }
 
-bool safe_read_a(const char *p, std::string &out, size_t max_chars = 32760)
+bool safe_read_a(const char *p, std::string &out, size_t max_chars = 0)
 {
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_safe_strnlen(p, 1, max_chars, &len)) return false;
-    out.assign(p, len);
-    return true;
+    (void)max_chars;
+    return tt_peek_guest_astr(p, out);
 }
 
 WCHAR *co_dup_w(const wstr &s)
@@ -761,6 +761,7 @@ static WINAPI DWORD tt_DoEnvironmentSubstW(WCHAR *pszSrc, UINT cchSrc)
         if (!expand_env_w_unbounded(src, out) || out.size() + 1 > cchSrc) return (DWORD)(cchSrc & 0xFFFFu);
         size_t write_bytes = 0;
         if (!tt::checked_mul(out.size() + 1, sizeof(WCHAR), &write_bytes) ||
+            !tt_mem_writable(pszSrc, write_bytes) ||
             !tt_poke_copy(pszSrc, out.c_str(), write_bytes))
             return (DWORD)(cchSrc & 0xFFFFu);
         return ((DWORD)1 << 16) | ((DWORD)(out.size() + 1) & 0xFFFFu);
@@ -1753,6 +1754,9 @@ static WINAPI HRESULT tt_SHPropStgReadMultiple(IPropertyStorage_s32 *pps, UINT u
                                                const PROPSPEC_s32 *rgpspec, PROPVARIANT *rgvar)
 {
     if (!pps || !tt_probe_com_slots(pps, { 3, 14 }) || (cpspec > 0 && (!rgpspec || !rgvar))) return E_INVALIDARG;
+    size_t vbytes = 0;
+    if (cpspec > 0 && (!tt::checked_mul((size_t)cpspec, sizeof(PROPVARIANT), &vbytes) || !tt_mem_writable(rgvar, vbytes)))
+        return E_POINTER;
     STATPROPSETSTG_s32 st = {};
     HRESULT hr;
     { tt::AppCall app; hr = pps->Stat(&st); }
@@ -1769,9 +1773,8 @@ static WINAPI HRESULT tt_SHPropStgReadMultiple(IPropertyStorage_s32 *pps, UINT u
         clear_propvar_fs(&pv);
     }
     if (cpspec > 0) {
-        size_t vbytes = 0;
-        if (tt::checked_mul((size_t)cpspec, sizeof(PROPVARIANT), &vbytes))
-            tt_poke_zero(rgvar, vbytes);
+        if (!tt_mem_writable(rgvar, vbytes) || !tt_poke_zero(rgvar, vbytes))
+            return E_POINTER;
     }
     { tt::AppCall app; hr = pps->ReadMultiple(cpspec, rgpspec, rgvar); }
     return hr;

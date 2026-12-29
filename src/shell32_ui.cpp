@@ -503,22 +503,21 @@ typedef LONG (WINAPI *CPLAPPLET_u32)(HWND hwndCPl, UINT uMsg, LPARAM lParam1, LP
 
 namespace {
 
-bool safe_read_w(const WCHAR *p, wstr &out, size_t max_chars = 32760)
+bool safe_read_w(const WCHAR *p, wstr &out, size_t max_chars = 0)
 {
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(p, max_chars, &len)) return false;
-    out.assign(p, len);
+    (void)max_chars;
+    out.clear();
+    std::u16string tmp;
+    if (!tt_peek_guest_wstr(p, tmp)) return false;
+    if (!tt::try_str_reset_resize(out, tmp.size())) return false;
+    if (!tmp.empty()) memcpy(&out[0], tmp.data(), tmp.size() * sizeof(WCHAR));
     return true;
 }
 
-bool safe_read_a(const char *p, std::string &out, size_t max_chars = 32760)
+bool safe_read_a(const char *p, std::string &out, size_t max_chars = 0)
 {
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_safe_strnlen(p, 1, max_chars, &len)) return false;
-    out.assign(p, len);
-    return true;
+    (void)max_chars;
+    return tt_peek_guest_astr(p, out);
 }
 
 wstr acp_to_w(const char *s)
@@ -5069,62 +5068,79 @@ static WINAPI void tt_SHCreateLocalServerRunDll(HWND, HINSTANCE, const WCHAR *, 
 
 /* ---- IconCache / IconTable / Overlay / Thumbnail / DPI helpers (22) ---- */
 namespace {
-struct IconTableEntry_u32 {
+struct IconTableKey_u32 {
     wstr path_lc;
     int icon_id;
     UINT flags;
-    int sys_idx;
+    bool operator==(const IconTableKey_u32 &o) const noexcept {
+        return icon_id == o.icon_id && flags == o.flags && path_lc == o.path_lc;
+    }
 };
+struct IconTableKeyHash_u32 {
+    size_t operator()(const IconTableKey_u32 &k) const noexcept {
+        uint64_t h = 1469598103934665603ULL;
+        for (WCHAR c : k.path_lc) { h ^= (uint64_t)c; h *= 1099511628211ULL; }
+        h ^= (uint64_t)(uint32_t)k.icon_id * 0x9e3779b9u;
+        h ^= (uint64_t)k.flags * 0x85ebca6bu;
+        return (size_t)(h ^ (h >> 32));
+    }
+};
+using IconTable_u32 = std::unordered_map<IconTableKey_u32, int, IconTableKeyHash_u32>;
 pthread_mutex_t g_icon_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 bool g_icon_cache_ready = false;
 uint32_t g_icon_cache_gen = 0;
 LONG g_icon_extract_depth = 0;
-std::vector<IconTableEntry_u32> g_back_icon_table;
-std::vector<IconTableEntry_u32> g_front_icon_table;
+IconTable_u32 g_back_icon_table;
+IconTable_u32 g_front_icon_table;
 
 bool ic_norm_path(const WCHAR *path, wstr &out)
 {
-    if (!safe_read_w(path, out, 4096) || out.empty()) return false;
+    if (!safe_read_w(path, out) || out.empty()) return false;
     for (WCHAR &c : out) {
         if (c >= 'A' && c <= 'Z') c = (WCHAR)(c - 'A' + 'a');
     }
     return true;
 }
-int ic_table_add(std::vector<IconTableEntry_u32> &tbl, const WCHAR *path, int icon_id, UINT flags, int idx)
+int ic_table_add(IconTable_u32 &tbl, const WCHAR *path, int icon_id, UINT flags, int idx)
 {
-    wstr key;
-    if (!ic_norm_path(path, key)) return -1;
+    IconTableKey_u32 key;
+    if (!ic_norm_path(path, key.path_lc)) return -1;
+    key.icon_id = icon_id;
+    key.flags = flags;
     tt::ScopedLock l(g_icon_cache_lock);
-    for (auto it = tbl.begin(); it != tbl.end(); ++it) {
-        if (it->icon_id == icon_id && it->flags == flags && it->path_lc == key) {
-            it->sys_idx = idx;
-            std::rotate(it, it + 1, tbl.end());   /* most recently used last: the oldest goes first */
-            return idx;
-        }
+    auto it = tbl.find(key);
+    if (it != tbl.end()) {
+        it->second = idx;
+        return idx;
     }
-    if (tbl.size() >= 1024u) tbl.erase(tbl.begin());
-    tbl.push_back({ std::move(key), icon_id, flags, idx });
+    /* Probe OOM before inserting into unordered_map under -fno-exceptions. */
+    size_t need = sizeof(IconTable_u32::value_type) + 64u;
+    if (tbl.size() + 1u >= tbl.bucket_count()) {
+        size_t nb = std::max<size_t>(tbl.bucket_count(), (size_t)16u);
+        size_t bbytes = 0;
+        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) ||
+            !tt::checked_add(need, bbytes, &need))
+            return -1;
+    }
+    if (!tt::try_alloc_probe(need)) return -1;
+    tbl.emplace(std::move(key), idx);
     return idx;
 }
-int ic_table_lookup(std::vector<IconTableEntry_u32> &tbl, const WCHAR *path, int icon_id, UINT flags)
+int ic_table_lookup(IconTable_u32 &tbl, const WCHAR *path, int icon_id, UINT flags)
 {
-    wstr key;
-    if (!ic_norm_path(path, key)) return -1;
+    IconTableKey_u32 key;
+    if (!ic_norm_path(path, key.path_lc)) return -1;
+    key.icon_id = icon_id;
+    key.flags = flags;
     tt::ScopedLock l(g_icon_cache_lock);
-    for (auto it = tbl.begin(); it != tbl.end(); ++it) {
-        if (it->icon_id == icon_id && it->flags == flags && it->path_lc == key) {
-            int idx = it->sys_idx;
-            std::rotate(it, it + 1, tbl.end());
-            return idx;
-        }
-    }
-    return -1;
+    auto it = tbl.find(key);
+    return it == tbl.end() ? -1 : it->second;
 }
-void ic_table_purge(std::vector<IconTableEntry_u32> &tbl, int idx)
+void ic_table_purge(IconTable_u32 &tbl, int idx)
 {
-    for (size_t i = 0; i < tbl.size();) {
-        if (tbl[i].sys_idx == idx) tbl.erase(tbl.begin() + (ptrdiff_t)i);
-        else i++;
+    for (auto it = tbl.begin(); it != tbl.end(); ) {
+        if (it->second == idx) it = tbl.erase(it);
+        else ++it;
     }
 }
 } // namespace

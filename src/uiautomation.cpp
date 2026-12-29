@@ -4266,16 +4266,19 @@ public:
     HRESULT WINAPI get_Length(int *len) override
     {
         if (!len || !tt_mem_writable(len, sizeof *len)) return E_POINTER;
-        *len = (int)items_.size();
-        return S_OK;
+        int n = (int)items_.size();
+        return uia_poke(len, n) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetElement(int idx, IUIAutomationElement_ **el) override
     {
-        if (!el || !tt_mem_writable(el, sizeof *el)) return E_POINTER;
-        *el = nullptr;
+        if (!tt_probe_out_ptr(reinterpret_cast<void **>(el))) return E_POINTER;
         if (idx < 0 || (size_t)idx >= items_.size()) return E_INVALIDARG;
-        *el = items_[(size_t)idx];
-        if (*el) (*el)->AddRef();
+        IUIAutomationElement_ *item = items_[(size_t)idx];
+        if (item) item->AddRef();
+        if (!uia_poke(el, item)) {
+            if (item) tt::com_release_safe(item);
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -8206,10 +8209,24 @@ public:
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return (HRESULT)0x80020006u /* DISP_E_UNKNOWNNAME */; }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003u /* DISP_E_MEMBERNOTFOUND */; }
 
+    static bool uia_seen_insert_oom_ok(const std::unordered_set<uintptr_t> &s)
+    {
+        size_t need = sizeof(uintptr_t) + 64u;
+        if (s.size() + 1u >= s.bucket_count()) {
+            size_t nb = std::max<size_t>(s.bucket_count(), (size_t)16u);
+            size_t bbytes = 0;
+            if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) ||
+                !tt::checked_add(need, bbytes, &need))
+                return false;
+        }
+        return tt::try_alloc_probe(need);
+    }
+
     HRESULT WINAPI get_accParent(IDispatch **ppdispParent) override
     {
         if (!ppdispParent || !tt_mem_writable(ppdispParent, sizeof(*ppdispParent))) return E_INVALIDARG;
-        *ppdispParent = nullptr;
+        IDispatch *null_disp = nullptr;
+        if (!uia_poke(ppdispParent, null_disp)) return E_INVALIDARG;
         IRawElementProviderFragment_ *frag = nullptr;
         if (uia_qi_local(prov_, IID_IRawElementProviderFragment_, &frag) != S_OK || !frag) return S_FALSE;
         tt::UnwindUndo f_u(frag, uia_unwind_release);
@@ -8231,13 +8248,18 @@ public:
         ps_u.end();
         tt::com_release_safe(psimp);
         if (!wrap) return E_OUTOFMEMORY;
-        *ppdispParent = static_cast<IDispatch *>(wrap);
+        IDispatch *disp = static_cast<IDispatch *>(wrap);
+        if (!uia_poke(ppdispParent, disp)) {
+            wrap->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_accChildCount(LONG *pcountChildren) override
     {
         if (!pcountChildren || !tt_mem_writable(pcountChildren, sizeof(*pcountChildren))) return E_INVALIDARG;
-        *pcountChildren = 0;
+        LONG zero = 0;
+        if (!uia_poke(pcountChildren, zero)) return E_INVALIDARG;
         IRawElementProviderFragment_ *frag = nullptr;
         if (uia_qi_local(prov_, IID_IRawElementProviderFragment_, &frag) != S_OK || !frag) return S_OK;
         tt::UnwindUndo f_u(frag, uia_unwind_release);
@@ -8247,10 +8269,13 @@ public:
         f_u.end();
         tt::com_release_safe(frag);
         if (nhr != S_OK) { if (cur) tt::com_release_safe(cur); cur = nullptr; }
-        std::unordered_set<uintptr_t> seen;
+        tt::Box<std::unordered_set<uintptr_t>> seen;
+        if (!seen) { if (cur) tt::com_release_safe(cur); return E_OUTOFMEMORY; }
         LONG cnt = 0;
         while (cur && cnt < 0x7FFFFFFF) {
-            if (!seen.insert((uintptr_t)cur).second) { tt::com_release_safe(cur); break; }
+            if (seen->find((uintptr_t)cur) != seen->end()) { tt::com_release_safe(cur); break; }
+            if (!uia_seen_insert_oom_ok(*seen)) { tt::com_release_safe(cur); return E_OUTOFMEMORY; }
+            seen->insert((uintptr_t)cur);
             cnt++;
             IRawElementProviderFragment_ *next = nullptr;
             HRESULT shr = E_FAIL;
@@ -8261,14 +8286,19 @@ public:
             if (shr != S_OK) { if (next) tt::com_release_safe(next); next = nullptr; }
             cur = next;
         }
-        *pcountChildren = cnt;
-        return S_OK;
+        return uia_poke(pcountChildren, cnt) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI get_accChild(VARIANT varChild, IDispatch **ppdispChild) override
     {
         if (!ppdispChild || !tt_mem_writable(ppdispChild, sizeof(*ppdispChild))) return E_INVALIDARG;
-        *ppdispChild = nullptr;
-        if (is_self_child(varChild)) { AddRef(); *ppdispChild = static_cast<IDispatch *>(this); return S_OK; }
+        IDispatch *null_disp = nullptr;
+        if (!uia_poke(ppdispChild, null_disp)) return E_INVALIDARG;
+        if (is_self_child(varChild)) {
+            IDispatch *self = static_cast<IDispatch *>(this);
+            AddRef();
+            if (!uia_poke(ppdispChild, self)) { Release(); return E_INVALIDARG; }
+            return S_OK;
+        }
         if (varChild.vt != VT_I4 || varChild.lVal < 1) return E_INVALIDARG;
         IRawElementProviderFragment_ *frag = nullptr;
         if (uia_qi_local(prov_, IID_IRawElementProviderFragment_, &frag) != S_OK || !frag) return S_FALSE;
@@ -8279,8 +8309,12 @@ public:
         f_u.end();
         tt::com_release_safe(frag);
         if (nhr != S_OK) { if (cur) tt::com_release_safe(cur); cur = nullptr; }
-        std::unordered_set<uintptr_t> seen;
-        if (cur) seen.insert((uintptr_t)cur);
+        tt::Box<std::unordered_set<uintptr_t>> seen;
+        if (!seen) { if (cur) tt::com_release_safe(cur); return E_OUTOFMEMORY; }
+        if (cur) {
+            if (!uia_seen_insert_oom_ok(*seen)) { tt::com_release_safe(cur); return E_OUTOFMEMORY; }
+            seen->insert((uintptr_t)cur);
+        }
         LONG idx = 1;
         while (cur && idx < varChild.lVal) {
             IRawElementProviderFragment_ *next = nullptr;
@@ -8289,9 +8323,19 @@ public:
             if (tt_probe_com_slots(cur, {3})) { tt::AppCall app; shr = cur->Navigate(Nav_NextSibling, &next); }
             c_u.end();
             tt::com_release_safe(cur);
-            if (shr != S_OK || (next && !seen.insert((uintptr_t)next).second)) {
+            if (shr != S_OK) {
                 if (next) tt::com_release_safe(next);
                 next = nullptr;
+            } else if (next) {
+                if (seen->find((uintptr_t)next) != seen->end()) {
+                    tt::com_release_safe(next);
+                    next = nullptr;
+                } else if (!uia_seen_insert_oom_ok(*seen)) {
+                    tt::com_release_safe(next);
+                    return E_OUTOFMEMORY;
+                } else {
+                    seen->insert((uintptr_t)next);
+                }
             }
             cur = next;
             idx++;
@@ -8309,7 +8353,11 @@ public:
         ps_u.end();
         tt::com_release_safe(psimp);
         if (!wrap) return E_OUTOFMEMORY;
-        *ppdispChild = static_cast<IDispatch *>(wrap);
+        IDispatch *disp = static_cast<IDispatch *>(wrap);
+        if (!uia_poke(ppdispChild, disp)) {
+            wrap->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_accName(VARIANT varChild, BSTR *pszName) override

@@ -2457,6 +2457,47 @@ struct ncm_state {
 static ncm_state spi_ncm;
 static std::string spi_wallpaper;                                       /* SPI_GET/SETDESKWALLPAPER (access_lock) */
 static int spi_mm[4] = { 154, 0, 0, 8 /* ARW_HIDE */ };               /* SPI_GET/SETMINIMIZEDMETRICS (access_lock); SM_CXMINIMIZED is 6 more: 160 (Win11 26100) */
+/* Lock-free seqlock mirror of the scalar fields GetSystemMetrics / SPI_GETBORDER read (avoids access_lock + 520B LOGFONT copy). */
+struct ncm_scalars {
+    int iBorderWidth;
+    int iScrollWidth, iScrollHeight;
+    int iCaptionWidth, iCaptionHeight, caption_reg_w;
+    int iSmCaptionWidth, iSmCaptionHeight;
+    int iMenuWidth, iMenuHeight;
+    int iPaddedBorderWidth;
+    int caption_ave_w;
+    int menu_check_sz;
+    int mm[4];
+};
+static uint32_t spi_ncm_seq = 0; /* 0 = uninitialized; odd = writer active; even (>0) = published */
+static ncm_scalars spi_ncm_pub{};
+
+static void ncm_publish_locked(void)
+{
+    tt_nosuspend_enter();
+    uint32_t s = __atomic_load_n(&spi_ncm_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&spi_ncm_seq, s + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_ACQ_REL);
+    __atomic_store_n(&spi_ncm_pub.iBorderWidth, spi_ncm.iBorderWidth, __ATOMIC_RELAXED);
+    __atomic_store_n(&spi_ncm_pub.iScrollWidth, spi_ncm.iScrollWidth, __ATOMIC_RELAXED);
+    __atomic_store_n(&spi_ncm_pub.iScrollHeight, spi_ncm.iScrollHeight, __ATOMIC_RELAXED);
+    __atomic_store_n(&spi_ncm_pub.iCaptionWidth, spi_ncm.iCaptionWidth, __ATOMIC_RELAXED);
+    __atomic_store_n(&spi_ncm_pub.iCaptionHeight, spi_ncm.iCaptionHeight, __ATOMIC_RELAXED);
+    __atomic_store_n(&spi_ncm_pub.caption_reg_w, spi_ncm.caption_reg_w, __ATOMIC_RELAXED);
+    __atomic_store_n(&spi_ncm_pub.iSmCaptionWidth, spi_ncm.iSmCaptionWidth, __ATOMIC_RELAXED);
+    __atomic_store_n(&spi_ncm_pub.iSmCaptionHeight, spi_ncm.iSmCaptionHeight, __ATOMIC_RELAXED);
+    __atomic_store_n(&spi_ncm_pub.iMenuWidth, spi_ncm.iMenuWidth, __ATOMIC_RELAXED);
+    __atomic_store_n(&spi_ncm_pub.iMenuHeight, spi_ncm.iMenuHeight, __ATOMIC_RELAXED);
+    __atomic_store_n(&spi_ncm_pub.iPaddedBorderWidth, spi_ncm.iPaddedBorderWidth, __ATOMIC_RELAXED);
+    __atomic_store_n(&spi_ncm_pub.caption_ave_w, spi_ncm.caption_ave_w, __ATOMIC_RELAXED);
+    __atomic_store_n(&spi_ncm_pub.menu_check_sz, spi_ncm.menu_check_sz, __ATOMIC_RELAXED);
+    for (int k = 0; k < 4; k++)
+        __atomic_store_n(&spi_ncm_pub.mm[k], spi_mm[k], __ATOMIC_RELAXED);
+    uint32_t next = s + 2u;
+    if (next == 0) next = 2u;
+    __atomic_store_n(&spi_ncm_seq, next, __ATOMIC_RELEASE);
+    tt_nosuspend_leave();
+}
 static void ncm_font_metrics(const LOGFONTW *lf, int *out_h, int *out_ext, int *out_ave)
 {
     DWORD saved_err = tt_get_last_error();
@@ -2507,6 +2548,42 @@ static void ncm_ensure_init_locked(void)
     spi_ncm.iPaddedBorderWidth = padded_border();
     if (!spi_ncm.iPaddedBorderWidth) spi_ncm.iBorderWidth = 5;
     spi_ncm.inited = true;
+    ncm_publish_locked();
+}
+static ncm_scalars ncm_scalars_read(void)
+{
+    ncm_scalars out{};
+    for (;;) {
+        uint32_t s1 = __atomic_load_n(&spi_ncm_seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(s1 == 0, 0)) {
+            pthread_mutex_lock(&access_lock);
+            ncm_ensure_init_locked();
+            pthread_mutex_unlock(&access_lock);
+            continue;
+        }
+        if (__builtin_expect(s1 & 1u, 0)) {
+            __builtin_ia32_pause();
+            continue;
+        }
+        out.iBorderWidth = __atomic_load_n(&spi_ncm_pub.iBorderWidth, __ATOMIC_RELAXED);
+        out.iScrollWidth = __atomic_load_n(&spi_ncm_pub.iScrollWidth, __ATOMIC_RELAXED);
+        out.iScrollHeight = __atomic_load_n(&spi_ncm_pub.iScrollHeight, __ATOMIC_RELAXED);
+        out.iCaptionWidth = __atomic_load_n(&spi_ncm_pub.iCaptionWidth, __ATOMIC_RELAXED);
+        out.iCaptionHeight = __atomic_load_n(&spi_ncm_pub.iCaptionHeight, __ATOMIC_RELAXED);
+        out.caption_reg_w = __atomic_load_n(&spi_ncm_pub.caption_reg_w, __ATOMIC_RELAXED);
+        out.iSmCaptionWidth = __atomic_load_n(&spi_ncm_pub.iSmCaptionWidth, __ATOMIC_RELAXED);
+        out.iSmCaptionHeight = __atomic_load_n(&spi_ncm_pub.iSmCaptionHeight, __ATOMIC_RELAXED);
+        out.iMenuWidth = __atomic_load_n(&spi_ncm_pub.iMenuWidth, __ATOMIC_RELAXED);
+        out.iMenuHeight = __atomic_load_n(&spi_ncm_pub.iMenuHeight, __ATOMIC_RELAXED);
+        out.iPaddedBorderWidth = __atomic_load_n(&spi_ncm_pub.iPaddedBorderWidth, __ATOMIC_RELAXED);
+        out.caption_ave_w = __atomic_load_n(&spi_ncm_pub.caption_ave_w, __ATOMIC_RELAXED);
+        out.menu_check_sz = __atomic_load_n(&spi_ncm_pub.menu_check_sz, __ATOMIC_RELAXED);
+        for (int k = 0; k < 4; k++)
+            out.mm[k] = __atomic_load_n(&spi_ncm_pub.mm[k], __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&spi_ncm_seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(s1 == s2, 1)) return out;
+    }
 }
 static ncm_state ncm_snapshot(void)
 {
@@ -2541,58 +2618,63 @@ static WINAPI __attribute__((noinline, cold)) int get_system_metrics_slow_ms(int
     auto interactive = []() -> bool { return !tt_thread_has_teb() || is_interactive_winsta(); };
     auto primary_rect = [&]() -> RECT { return interactive() ? monitor_rect(0) : RECT{ 0, 0, 1024, 768 }; };
     switch (i) {
-    case 2: case 3: return ncm_snapshot().iScrollWidth; /* SM_CXVSCROLL, SM_CYHSCROLL */
-    case 4: return ncm_snapshot().iCaptionHeight + 1;  /* SM_CYCAPTION */
-    case 9: case 10: return ncm_snapshot().iScrollHeight;  /* SM_CYVTHUMB, SM_CXHTHUMB */
-    case 20: case 21: return ncm_snapshot().iScrollHeight; /* SM_CYVSCROLL, SM_CXHSCROLL: arrow buttons */
-    case 51: return ncm_snapshot().iSmCaptionHeight + 1; /* SM_CYSMCAPTION */
-    case 54: return ncm_snapshot().iMenuWidth;         /* SM_CXMENUSIZE */
-    case 55: return ncm_snapshot().iMenuHeight;        /* SM_CYMENUSIZE */
+    case 2: case 3: return ncm_scalars_read().iScrollWidth; /* SM_CXVSCROLL, SM_CYHSCROLL */
+    case 4: return ncm_scalars_read().iCaptionHeight + 1;  /* SM_CYCAPTION */
+    case 9: case 10: return ncm_scalars_read().iScrollHeight;  /* SM_CYVTHUMB, SM_CXHTHUMB */
+    case 20: case 21: return ncm_scalars_read().iScrollHeight; /* SM_CYVSCROLL, SM_CXHSCROLL: arrow buttons */
+    case 51: return ncm_scalars_read().iSmCaptionHeight + 1; /* SM_CYSMCAPTION */
+    case 54: return ncm_scalars_read().iMenuWidth;         /* SM_CXMENUSIZE */
+    case 55: return ncm_scalars_read().iMenuHeight;        /* SM_CYMENUSIZE */
     case 71: case 72: {                                /* SM_CXMENUCHECK, SM_CYMENUCHECK */
+        int cached = ncm_scalars_read().menu_check_sz;
+        if (cached > 0) return cached;
         ncm_state s = ncm_snapshot();
         if (s.menu_check_sz > 0) return s.menu_check_sz;
         int h = 0, ext = 0;
         ncm_font_metrics(&s.lfMenuFont, &h, &ext, nullptr);
         int sz = ((h + ext - 1) | 1);
         pthread_mutex_lock(&access_lock);
-        if (spi_ncm.menu_check_sz == 0) spi_ncm.menu_check_sz = sz;
+        if (spi_ncm.menu_check_sz == 0) {
+            spi_ncm.menu_check_sz = sz;
+            ncm_publish_locked();
+        }
         pthread_mutex_unlock(&access_lock);
         return sz;
     }
-    case 15: return ncm_snapshot().iMenuHeight + 1;    /* SM_CYMENU */
+    case 15: return ncm_scalars_read().iMenuHeight + 1;    /* SM_CYMENU */
     case 17: {                                         /* SM_CYFULLSCREEN */
         RECT p = primary_rect();
-        ncm_state s = ncm_snapshot();
+        ncm_scalars s = ncm_scalars_read();
         return (p.bottom - p.top) - (s.iCaptionHeight + 1);
     }
     case 28: case 34: {                                /* SM_CXMIN, SM_CXMINTRACK */
-        ncm_state s = ncm_snapshot();
+        ncm_scalars s = ncm_scalars_read();
         return 3 * std::max(s.caption_reg_w, 8) + s.iCaptionHeight + 4 + 4 * s.caption_ave_w + 2 * (s.iBorderWidth + 3 + s.iPaddedBorderWidth);
     }
     case 29: case 35: {                                /* SM_CYMIN, SM_CYMINTRACK */
-        ncm_state s = ncm_snapshot();
+        ncm_scalars s = ncm_scalars_read();
         return (s.iCaptionHeight + 1) + 2 * (s.iBorderWidth + 3 + s.iPaddedBorderWidth);   /* sizing frame with its padding: 39 (Win11 26100) */
     }
-    case 30: tt_set_last_error(0); return ncm_snapshot().iCaptionWidth; /* SM_CXSIZE (Win11 clears LastError) */
-    case 31: return ncm_snapshot().iCaptionHeight;     /* SM_CYSIZE */
-    case 32: case 33: return ncm_snapshot().iBorderWidth + 3; /* SM_CXFRAME/SM_CYFRAME: iBorderWidth + SM_CXDLGFRAME */
-    case 47: { int mm[4]; mm_snapshot(mm); return mm[0] + 6 + mm[1]; } /* SM_CXMINSPACING */
-    case 48: { int mm[4]; mm_snapshot(mm); return ncm_snapshot().iCaptionHeight + 6 + mm[2]; } /* SM_CYMINSPACING */
-    case 52: return ncm_snapshot().iSmCaptionWidth;    /* SM_CXSMSIZE */
-    case 53: return ncm_snapshot().iSmCaptionHeight;   /* SM_CYSMSIZE */
-    case 56: { int mm[4]; mm_snapshot(mm); return mm[3]; } /* SM_ARRANGE */
-    case 57: { int mm[4]; mm_snapshot(mm); return mm[0] + 6; } /* SM_CXMINIMIZED */
-    case 58: return ncm_snapshot().iCaptionHeight + 6; /* SM_CYMINIMIZED: SM_CYCAPTION + 5 */
+    case 30: tt_set_last_error(0); return ncm_scalars_read().iCaptionWidth; /* SM_CXSIZE (Win11 clears LastError) */
+    case 31: return ncm_scalars_read().iCaptionHeight;     /* SM_CYSIZE */
+    case 32: case 33: return ncm_scalars_read().iBorderWidth + 3; /* SM_CXFRAME/SM_CYFRAME: iBorderWidth + SM_CXDLGFRAME */
+    case 47: { ncm_scalars s = ncm_scalars_read(); return s.mm[0] + 6 + s.mm[1]; } /* SM_CXMINSPACING */
+    case 48: { ncm_scalars s = ncm_scalars_read(); return s.iCaptionHeight + 6 + s.mm[2]; } /* SM_CYMINSPACING */
+    case 52: return ncm_scalars_read().iSmCaptionWidth;    /* SM_CXSMSIZE */
+    case 53: return ncm_scalars_read().iSmCaptionHeight;   /* SM_CYSMSIZE */
+    case 56: return ncm_scalars_read().mm[3]; /* SM_ARRANGE */
+    case 57: return ncm_scalars_read().mm[0] + 6; /* SM_CXMINIMIZED */
+    case 58: return ncm_scalars_read().iCaptionHeight + 6; /* SM_CYMINIMIZED: SM_CYCAPTION + 5 */
     case 49: case 50: {                                /* SM_CXSMICON, SM_CYSMICON */
         if (tt_IsProcessDPIAware()) {
-            int cw = ncm_snapshot().iCaptionWidth;
+            int cw = ncm_scalars_read().iCaptionWidth;
             return std::max(std::min(16, cw - 2), 4) & ~1;
         }
         return 16;
     }
     case 59: case 60: case 61: case 62: {              /* SM_CXMAXTRACK, SM_CYMAXTRACK, SM_CXMAXIMIZED, SM_CYMAXIMIZED */
         RECT p = primary_rect();
-        ncm_state s = ncm_snapshot();
+        ncm_scalars s = ncm_scalars_read();
         return ((i & 1) ? p.right - p.left : p.bottom - p.top) + 2 * (s.iBorderWidth + 3 + s.iPaddedBorderWidth) + (i < 61 ? 4 : 0);
     }
     case 87: tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0;   /* SM_MEDIACENTER: Windows 10/11 look up the Media Center
@@ -3064,12 +3146,13 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         }
         maybe_broadcast();
         return TRUE;
-    case 0x05: /* SPI_GETBORDER */ return spi_get_const((DWORD)ncm_snapshot().iBorderWidth);
+    case 0x05: /* SPI_GETBORDER */ return spi_get_const((DWORD)ncm_scalars_read().iBorderWidth);
     case 0x06: { /* SPI_SETBORDER */
         int raw = (int)b, eff = raw < 1 ? 1 : raw;
         pthread_mutex_lock(&access_lock);
         ncm_ensure_init_locked();
         spi_ncm.iBorderWidth = eff;
+        ncm_publish_locked();
         pthread_mutex_unlock(&access_lock);
         if (f & 1) spi_reg_set_twips((const WCHAR *)u"BorderWidth", raw);
         maybe_broadcast();
@@ -3190,6 +3273,7 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         if (sz >= 504) spi_ncm.iPaddedBorderWidth = std::max(0, pad);
         spi_ncm.caption_ave_w = cap_ave;
         spi_ncm.menu_check_sz = ((mn_h + mn_ext - 1) | 1);
+        ncm_publish_locked();
         pthread_mutex_unlock(&access_lock);
         maybe_broadcast();
         return TRUE;
@@ -3237,7 +3321,9 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         int in[4]; memcpy(in, (const int *)p + 1, sizeof in);
         int mv[4] = { std::max(0, in[0]), std::max(0, in[1]), std::max(0, in[2]), in[3] & 0xf };
         pthread_mutex_lock(&access_lock);
+        ncm_ensure_init_locked();
         memcpy(spi_mm, mv, sizeof mv);
+        ncm_publish_locked();
         pthread_mutex_unlock(&access_lock);
         if (f & 1) {
             spi_reg_set_twips((const WCHAR *)u"MinWidth", mv[0]);

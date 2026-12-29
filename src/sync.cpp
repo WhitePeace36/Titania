@@ -31,6 +31,7 @@ static_assert(tt_custom_kind_unique_check(TT_CK_TOOLHELP), "TT_OBJ_CUSTOM kind t
 #include "util/handle_rights.h"
 #include "util/io_threads.h"
 #include "util/named_object.h"
+#include "util/try_alloc.h"
 #include <stddef.h>
 #include <sys/stat.h>
 #include <string>
@@ -6036,10 +6037,38 @@ TT_COLD_FN static uintptr_t cs_delete_debug_slow(uintptr_t csp, uintptr_t dp)
     }
     return 0;
 }
-struct cs_rtl_sem { uint32_t count; uint32_t refs; };
-static pthread_mutex_t g_cs_sem_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<CRITICAL_SECTION *, cs_rtl_sem *> g_cs_sems;
-static uint32_t g_cs_sem_count = 0;
+struct alignas(64) cs_rtl_sem { uint32_t count; uint32_t refs; };
+static_assert(sizeof(cs_rtl_sem) == 64 && alignof(cs_rtl_sem) == 64, "cs_rtl_sem cacheline aligned");
+
+static constexpr size_t CS_SEM_SHARDS = 64u;
+struct alignas(64) CsSemShard {
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    std::unordered_map<CRITICAL_SECTION *, cs_rtl_sem *> map;
+    uint64_t bloom = 0;
+};
+static CsSemShard g_cs_sem_shards[CS_SEM_SHARDS];
+alignas(64) static uint32_t g_cs_sem_count = 0;
+
+static inline uint64_t cs_sem_hash(uintptr_t p)
+{
+    uint64_t x = (uint64_t)p * 0x9e3779b97f4a7c15ull;
+    return x ^ (x >> 33);
+}
+static inline size_t cs_sem_shard_idx(const CRITICAL_SECTION *cs)
+{
+    return (size_t)((cs_sem_hash((uintptr_t)cs) >> 12) & (CS_SEM_SHARDS - 1u));
+}
+static inline uint64_t cs_sem_bloom_bits(uintptr_t p)
+{
+    uint64_t x = cs_sem_hash(p);
+    return (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
+}
+static inline bool cs_sem_bloom_may_match(uint64_t bloom, uintptr_t p)
+{
+    if (!bloom) return false;
+    uint64_t bits = cs_sem_bloom_bits(p);
+    return (bloom & bits) == bits;
+}
 
 static void cs_sem_release(cs_rtl_sem *s)
 {
@@ -6047,32 +6076,69 @@ static void cs_sem_release(cs_rtl_sem *s)
 }
 static cs_rtl_sem *cs_sem_get(CRITICAL_SECTION *cs)
 {
-    pthread_mutex_lock(&g_cs_sem_lock);
-    cs_rtl_sem *&slot = g_cs_sems[cs];
-    if (!slot) {
-        slot = (cs_rtl_sem *)calloc(1, sizeof(cs_rtl_sem));
-        if (slot) {
-            slot->refs = 1; /* map's reference */
-            __atomic_store_n(&g_cs_sem_count, (uint32_t)g_cs_sems.size(), __ATOMIC_RELEASE);
+    CsSemShard &shard = g_cs_sem_shards[cs_sem_shard_idx(cs)];
+    {
+        tt::ScopedRdLock rl(shard.lock);
+        auto it = shard.map.find(cs);
+        if (it != shard.map.end()) {
+            cs_rtl_sem *s = it->second;
+            __atomic_add_fetch(&s->refs, 1, __ATOMIC_RELAXED);
+            return s;
         }
     }
-    cs_rtl_sem *s = slot;
-    if (s) __atomic_add_fetch(&s->refs, 1, __ATOMIC_RELAXED);
-    pthread_mutex_unlock(&g_cs_sem_lock);
+    tt::ScopedWrLock wl(shard.lock);
+    auto it = shard.map.find(cs);
+    if (it != shard.map.end()) {
+        cs_rtl_sem *s = it->second;
+        __atomic_add_fetch(&s->refs, 1, __ATOMIC_RELAXED);
+        return s;
+    }
+    void *raw = nullptr;
+    if (posix_memalign(&raw, 64, sizeof(cs_rtl_sem)) != 0 || !raw) return nullptr;
+    memset(raw, 0, sizeof(cs_rtl_sem));
+    cs_rtl_sem *s = (cs_rtl_sem *)raw;
+    size_t need = sizeof(std::pair<CRITICAL_SECTION * const, cs_rtl_sem *>) + 64u;
+    if (shard.map.size() + 1u >= shard.map.bucket_count()) {
+        size_t nb = shard.map.bucket_count();
+        if (nb < 16u) nb = 16u;
+        size_t bbytes = 0;
+        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) ||
+            !tt::checked_add(need, bbytes, &need)) {
+            free(s);
+            return nullptr;
+        }
+    }
+    if (!tt::try_alloc_probe(need)) {
+        free(s);
+        return nullptr;
+    }
+    s->refs = 2; /* 1 for map + 1 for caller */
+    shard.map.emplace(cs, s);
+    uint64_t b = __atomic_load_n(&shard.bloom, __ATOMIC_RELAXED) | cs_sem_bloom_bits((uintptr_t)cs);
+    __atomic_store_n(&shard.bloom, b, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_cs_sem_count, 1, __ATOMIC_RELEASE);
     return s;
 }
 TT_COLD_FN static TT_NOSP uintptr_t cs_delete_sem_slow(uintptr_t csp, uintptr_t)
 {
     CRITICAL_SECTION *cs = (CRITICAL_SECTION *)csp;
+    CsSemShard &shard = g_cs_sem_shards[cs_sem_shard_idx(cs)];
     cs_rtl_sem *drop = nullptr;
-    pthread_mutex_lock(&g_cs_sem_lock);
-    auto it = g_cs_sems.find(cs);
-    if (it != g_cs_sems.end()) {
-        drop = it->second;
-        g_cs_sems.erase(it);
-        __atomic_store_n(&g_cs_sem_count, (uint32_t)g_cs_sems.size(), __ATOMIC_RELEASE);
+    {
+        tt::ScopedWrLock wl(shard.lock);
+        auto it = shard.map.find(cs);
+        if (it != shard.map.end()) {
+            drop = it->second;
+            shard.map.erase(it);
+            uint64_t b = 0;
+            for (const auto &kv : shard.map) {
+                b |= cs_sem_bloom_bits((uintptr_t)kv.first);
+                if (b == ~0ull) break;
+            }
+            __atomic_store_n(&shard.bloom, b, __ATOMIC_RELEASE);
+            __atomic_fetch_sub(&g_cs_sem_count, 1, __ATOMIC_RELEASE);
+        }
     }
-    pthread_mutex_unlock(&g_cs_sem_lock);
     if (drop) cs_sem_release(drop);
     return 0;
 }
@@ -6080,8 +6146,11 @@ TT_COLD_FN static TT_NOSP uintptr_t cs_delete_sem_slow(uintptr_t csp, uintptr_t)
 static WINAPI TT_NOSP NTSTATUS tt_DeleteCriticalSection(CRITICAL_SECTION *cs)
 {
     if (!cs) return 0;
-    if (__builtin_expect(__atomic_load_n(&g_cs_sem_count, __ATOMIC_RELAXED) != 0, 0))
-        TT_COLD_CALL(cs_delete_sem_slow, cs, 0);
+    if (__builtin_expect(__atomic_load_n(&g_cs_sem_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+        uint64_t bloom = __atomic_load_n(&g_cs_sem_shards[cs_sem_shard_idx(cs)].bloom, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(cs_sem_bloom_may_match(bloom, (uintptr_t)cs), 0))
+            TT_COLD_CALL(cs_delete_sem_slow, cs, 0);
+    }
     void *d = cs->DebugInfo;
     if (__builtin_expect(d && d != (void *)(LONG_PTR)-1, 0))
         TT_COLD_CALL(cs_delete_debug_slow, cs, d);
