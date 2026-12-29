@@ -46,6 +46,7 @@
 #include "titania.h"
 #include "util/fd_io.h"
 #include "util/host_name.h"
+#include "util/open_eintr.h"
 #include "util/vdf.h"
 #include "util/win_id.h"
 #include <dirent.h>
@@ -506,7 +507,7 @@ void tt_anticheat_name_prepare(void)
     if (sl > 10) {
         self[sl] = 0;
         if (!strcmp(self + sl - 10, "-preloader")) {
-            int fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+            int fd = tt_open_eintr("/proc/self/comm", O_RDONLY | O_CLOEXEC);
             if (fd >= 0) {
                 char comm[32];
                 ssize_t cn;

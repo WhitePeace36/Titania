@@ -21,6 +21,7 @@
 #include "tsf_ime_bridge.h"
 #include "xwindow.h"
 #include "util/flock_ns.h"
+#include "util/open_eintr.h"
 #include "util/plain_lock.h"
 #include "util/poll_eintr.h"
 #include "util/fd_pass.h"
@@ -226,9 +227,9 @@ int tt_session_shm_open(const char *name)
 /* (dfd: /dev/shm) (unlinked under the lock: a new user reopens) */
 static void remove_unused_table(int dfd, const char *name)
 {
-    int fd = openat(dfd, name, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    int fd = tt_openat_eintr(dfd, name, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return;
-    if (!flock(fd, LOCK_EX | LOCK_NB)) unlinkat(dfd, name, 0);
+    if (!tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB)) unlinkat(dfd, name, 0);
     close(fd);
 }
 /* /dev/shm/titania-<uid>-p<prefix>-*: removed when nobody holds the table's flock. /dev/shm/titania-<uid>-pidns<ino>-*: removed when no process of ours lives in that namespace any more and

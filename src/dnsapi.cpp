@@ -177,6 +177,8 @@ dns_alloc_fn g_dns_alloc = nullptr;
 dns_realloc_fn g_dns_realloc = nullptr;
 dns_free_fn g_dns_free = nullptr;
 std::unordered_map<void *, dns_custom_block> dns_custom_allocs;
+std::atomic<bool> g_dns_has_custom_alloc{ false };
+std::atomic<size_t> g_dns_custom_count{ 0 };
 std::atomic<DWORD> g_last_update_ip{ 0 };
 
 void record_server_list_ip(const void *servers)
@@ -194,6 +196,8 @@ void *dns_heap_alloc(size_t n)
 {
     if (n > 0x7FFFFFFFu) return nullptr;
     size_t sz = n ? n : 1;
+    if (!g_dns_has_custom_alloc.load(std::memory_order_acquire))
+        return tt_local_alloc(sz, true);
     dns_alloc_fn afn = nullptr;
     dns_custom_block blk = {};
     {
@@ -210,6 +214,7 @@ void *dns_heap_alloc(size_t n)
         memset(p, 0, sz);
         tt::ScopedLock l(dns_alloc_lock);
         dns_custom_allocs[p] = blk;
+        g_dns_custom_count.store(dns_custom_allocs.size(), std::memory_order_release);
         return p;
     }
     return tt_local_alloc(sz, true);
@@ -218,6 +223,10 @@ void *dns_heap_alloc(size_t n)
 void dns_heap_free(void *p)
 {
     if (!p) return;
+    if (g_dns_custom_count.load(std::memory_order_acquire) == 0) {
+        tt_heap_free(p);
+        return;
+    }
     bool custom = false;
     dns_free_fn ffn = nullptr;
     {
@@ -227,6 +236,7 @@ void dns_heap_free(void *p)
             custom = true;
             ffn = it->second.ffn;
             dns_custom_allocs.erase(it);
+            g_dns_custom_count.store(dns_custom_allocs.size(), std::memory_order_release);
         }
     }
     if (custom) {
@@ -5749,7 +5759,7 @@ static WINAPI void *tt_DnsApiRealloc(void *pMem, DWORD size)
     if (!size) { tt_DnsApiFree(pMem); return nullptr; }
     bool is_custom = false;
     dns_custom_block blk = {};
-    {
+    if (g_dns_custom_count.load(std::memory_order_acquire) != 0) {
         tt::ScopedLock l(dns_alloc_lock);
         auto it = dns_custom_allocs.find(pMem);
         if (it != dns_custom_allocs.end()) {
@@ -5770,6 +5780,7 @@ static WINAPI void *tt_DnsApiRealloc(void *pMem, DWORD size)
         if (is_custom) {
             dns_custom_allocs.erase(pMem);
             dns_custom_allocs[np] = blk;
+            g_dns_custom_count.store(dns_custom_allocs.size(), std::memory_order_release);
         }
         if (dns_list_nodes.erase(pMem)) dns_list_nodes.insert(np);
         if (dns_cache_nodes.erase(pMem)) dns_cache_nodes.insert(np);
@@ -5804,6 +5815,7 @@ static WINAPI void tt_DnsApiHeapReset(void *pAlloc, void *pRealloc, void *pFree)
     g_dns_alloc = (dns_alloc_fn)pAlloc;
     g_dns_realloc = (dns_realloc_fn)pRealloc;
     g_dns_free = (dns_free_fn)pFree;
+    g_dns_has_custom_alloc.store(pAlloc != nullptr, std::memory_order_release);
 }
 static WINAPI DNS_RECORD_ *tt_DnsAllocateRecord(WORD wBufferLength)
 {
@@ -7331,7 +7343,9 @@ DWORD dns_wire_udp_one(const sockaddr_storage &ss, const BYTE *q, size_t qlen, s
     socklen_t sl = ss.ss_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
     int fd = socket(ss.ss_family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return ERROR_TIMEOUT_;
-    if (connect(fd, (const sockaddr *)&ss, sl) < 0) { close(fd); return ERROR_TIMEOUT_; }
+    int cr;
+    do cr = connect(fd, (const sockaddr *)&ss, sl); while (cr < 0 && errno == EINTR);
+    if (cr < 0) { close(fd); return ERROR_TIMEOUT_; }
     WORD xid = 0;
     memcpy(&xid, q, 2);
     ssize_t sn;
@@ -7670,7 +7684,9 @@ static DWORD validate_server_probe(const sockaddr_storage &ss, socklen_t sl, con
     WORD xid = 0;
     memcpy(&xid, q, sizeof xid);
     /* connected: an ICMP port or host unreachable comes back as the socket's error */
-    if (connect(fd, (const sockaddr *)&ss, sl) < 0) verdict = VALSVR_UNREACHABLE_;
+    int cr;
+    do cr = connect(fd, (const sockaddr *)&ss, sl); while (cr < 0 && errno == EINTR);
+    if (cr < 0) verdict = VALSVR_UNREACHABLE_;
     for (int attempt = 0; attempt < 2 && verdict == VALSVR_NO_RESPONSE_; attempt++) {
         ssize_t sent;
         do sent = send(fd, q, qlen, MSG_NOSIGNAL); while (sent < 0 && errno == EINTR);

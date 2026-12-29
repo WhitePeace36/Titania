@@ -3049,7 +3049,10 @@ bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULON
         int e = 0;
         if (off < beyond && (!sparse || a >= b)) e = write_zeros(off, beyond);
         else if (off < beyond) {
-            if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)a, (off_t)(b - a)) != 0) {
+            int fr;
+            do { fr = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)a, (off_t)(b - a)); }
+            while (fr < 0 && errno == EINTR);
+            if (fr != 0) {
                 e = errno;
                 if (e == EOPNOTSUPP || e == ENOSYS || e == EINVAL) e = write_zeros(a, b);
             }

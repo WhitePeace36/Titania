@@ -23,6 +23,7 @@
 #include "util/guid.h"
 #include "util/k32_alloc.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 
 #include <atomic>
 #include <cstdio>
@@ -364,24 +365,63 @@ static std::u16string winbrand_edition_display(const std::u16string &ed)
     return ed;
 }
 
-static std::u16string winbrand_format_impl(const std::u16string &fmt, const std::u16string &edition)
+static bool winbrand_format_impl(const std::u16string &fmt, const std::u16string &edition, std::u16string &out)
 {
     std::u16string ed = winbrand_edition_display(edition);
-    std::u16string long_name = u"Microsoft Windows 11 " + ed;
-    std::u16string s = fmt;
-    auto rep = [&](const std::u16string &tok, const std::u16string &val) {
-        size_t pos = 0;
-        while ((pos = s.find(tok, pos)) != std::u16string::npos) {
-            s.replace(pos, tok.size(), val);
-            pos += val.size();
-        }
+    static const char16_t kLongPrefix[] = u"Microsoft Windows 11 ";
+    constexpr size_t kLongPrefixLen = sizeof(kLongPrefix) / sizeof(char16_t) - 1;
+    std::u16string long_name;
+    size_t long_len = 0;
+    if (!tt::checked_add(kLongPrefixLen, ed.size(), &long_len) || !tt::try_str_reserve(long_name, long_len))
+        return false;
+    long_name.assign(kLongPrefix, kLongPrefixLen);
+    long_name.append(ed);
+
+    static const char16_t kShortVal[]     = u"Windows 11";
+    static const char16_t kGenericVal[]   = u"Windows";
+    static const char16_t kCopyrightVal[] = u"Copyright Microsoft Corporation. All rights reserved.";
+    struct Tok { const char16_t *k; size_t kl; const char16_t *v; size_t vl; };
+    const Tok toks[] = {
+        { u"%WINDOWS_LONG%",      14, long_name.data(), long_name.size() },
+        { u"%WINDOWS_SHORT%",     15, kShortVal,        sizeof(kShortVal) / sizeof(char16_t) - 1 },
+        { u"%WINDOWS_PRODUCT%",   17, kShortVal,        sizeof(kShortVal) / sizeof(char16_t) - 1 },
+        { u"%WINDOWS_GENERIC%",   17, kGenericVal,      sizeof(kGenericVal) / sizeof(char16_t) - 1 },
+        { u"%WINDOWS_COPYRIGHT%", 19, kCopyrightVal,    sizeof(kCopyrightVal) / sizeof(char16_t) - 1 },
     };
-    rep(u"%WINDOWS_LONG%",      long_name);
-    rep(u"%WINDOWS_SHORT%",     u"Windows 11");
-    rep(u"%WINDOWS_PRODUCT%",   u"Windows 11");
-    rep(u"%WINDOWS_GENERIC%",   u"Windows");
-    rep(u"%WINDOWS_COPYRIGHT%", u"Copyright Microsoft Corporation. All rights reserved.");
-    return s;
+    out.clear();
+    if (!tt::try_str_reserve(out, fmt.size())) return false;
+    size_t i = 0, copy_from = 0, n = fmt.size();
+    while (i < n) {
+        size_t pct = fmt.find(u'%', i);
+        if (pct == std::u16string::npos) break;
+        const Tok *matched = nullptr;
+        for (const auto &t : toks) {
+            if (pct + t.kl <= n && memcmp(fmt.data() + pct, t.k, t.kl * sizeof(char16_t)) == 0) {
+                matched = &t;
+                break;
+            }
+        }
+        if (matched) {
+            size_t chunk = pct - copy_from, need = 0;
+            if (!tt::checked_add(out.size(), chunk, &need) ||
+                !tt::checked_add(need, matched->vl, &need) ||
+                !tt::try_str_reserve(out, need))
+                return false;
+            if (chunk) out.append(fmt.data() + copy_from, chunk);
+            if (matched->vl) out.append(matched->v, matched->vl);
+            i = pct + matched->kl;
+            copy_from = i;
+        } else {
+            i = pct + 1;
+        }
+    }
+    if (copy_from < n) {
+        size_t tail = n - copy_from, need = 0;
+        if (!tt::checked_add(out.size(), tail, &need) || !tt::try_str_reserve(out, need))
+            return false;
+        out.append(fmt.data() + copy_from, tail);
+    }
+    return true;
 }
 
 static std::u16string winbrand_string_for_id(UINT uID, const std::u16string &edition)
@@ -1325,10 +1365,13 @@ static WINAPI void tt_DebugPrintWaitWorkerThreads(DWORD dwDebugLevel)
 static WINAPI LPWSTR tt_BrandingFormatStringForEdition(LPCWSTR pszFormat, LPCWSTR pszEdition, DWORD dwFlags)
 {
     (void)dwFlags;
-    std::u16string fmt, ed;
+    std::u16string fmt, ed, out;
     if (!read_guest_wstr(pszFormat, fmt)) return nullptr;
     if (pszEdition && !read_guest_wstr(pszEdition, ed, 256)) return nullptr;
-    std::u16string out = winbrand_format_impl(fmt, ed);
+    if (!winbrand_format_impl(fmt, ed, out)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     return alloc_global_wstr(out);
 }
 

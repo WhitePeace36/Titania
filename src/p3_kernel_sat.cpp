@@ -2322,8 +2322,12 @@ public:
     HRESULT WINAPI GetSnapshotCount(UINT *pc) override
     {
         if (!pc || !tt_mem_writable(pc, sizeof(UINT))) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
-        *pc = (UINT)snaps_.size();
+        UINT n = 0;
+        {
+            tt::ScopedLock lk(mu_);
+            n = (UINT)snaps_.size();
+        }
+        if (!tt_probe_poke_copy(pc, &n, sizeof(n))) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI GetSnapshotDescription(UINT i, void **pp) override
@@ -2366,8 +2370,12 @@ public:
     HRESULT WINAPI GetOriginalSnapshotCount(LONG *pc) override
     {
         if (!pc || !tt_mem_writable(pc, sizeof(LONG))) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
-        *pc = orig_count_;
+        LONG c = 0;
+        {
+            tt::ScopedLock lk(mu_);
+            c = orig_count_;
+        }
+        if (!tt_probe_poke_copy(pc, &c, sizeof(c))) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI SetOriginalSnapshotCount(LONG c) override
@@ -2379,8 +2387,12 @@ public:
     HRESULT WINAPI GetAttributes(LONG *pl) override
     {
         if (!pl || !tt_mem_writable(pl, sizeof(LONG))) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
-        *pl = attrs_;
+        LONG a = 0;
+        {
+            tt::ScopedLock lk(mu_);
+            a = attrs_;
+        }
+        if (!tt_probe_poke_copy(pl, &a, sizeof(a))) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI SetAttributes(LONG a) override
@@ -3883,7 +3895,8 @@ static WINAPI DWORD tt_OpenVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR
     if (access_mask & ~0x003F0000u) return ERROR_INVALID_PARAMETER;
     VIRTUAL_STORAGE_TYPE_ vt{};
     memcpy(&vt, vtype, sizeof(vt));
-    *handle = INVALID_HANDLE_VALUE;
+    HANDLE inv = INVALID_HANDLE_VALUE;
+    if (!tt_probe_poke_copy(handle, &inv, sizeof(inv))) return ERROR_NOACCESS;
     tt::U8 u(reinterpret_cast<const WCHAR *>(wpath.c_str()));
     char *up = tt_win_to_unix(u.c_str());
     if (!up) return ERROR_FILE_NOT_FOUND;
@@ -3928,9 +3941,14 @@ static WINAPI DWORD tt_OpenVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR
     o->u.custom.kind = VIRTDISK_OBJ_KIND;
     o->u.custom.data = obj;
     o->u.custom.destroy = virtdisk_destroy;
+    tt_object_try_ref(o);
+    tt::Ref hold(o);
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); return ERROR_NOT_ENOUGH_MEMORY; }
-    *handle = h;
+    if (!tt_probe_poke_copy(handle, &h, sizeof(h))) {
+        tt_handle_close_if(h, hold.get());
+        return ERROR_NOACCESS;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -3943,7 +3961,8 @@ static WINAPI DWORD tt_CreateVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCH
     if (!vtype || !tt_mem_readable(vtype, sizeof(*vtype)) || !handle || !tt_mem_writable(handle, sizeof(*handle)) ||
         !tt_read_guest_wstr(path, wpath) || wpath.empty())
         return ERROR_INVALID_PARAMETER;
-    *handle = INVALID_HANDLE_VALUE;
+    HANDLE inv = INVALID_HANDLE_VALUE;
+    if (!tt_probe_poke_copy(handle, &inv, sizeof(inv))) return ERROR_NOACCESS;
     if (access_mask & ~0x003F0000u) return ERROR_INVALID_PARAMETER;
     if (!params || !tt_mem_readable(params, sizeof(DWORD)))
         return ERROR_INVALID_PARAMETER;
@@ -4054,9 +4073,14 @@ static WINAPI DWORD tt_CreateVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCH
     o->u.custom.kind = VIRTDISK_OBJ_KIND;
     o->u.custom.data = obj;
     o->u.custom.destroy = virtdisk_destroy;
+    tt_object_try_ref(o);
+    tt::Ref hold(o);
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); return ERROR_NOT_ENOUGH_MEMORY; }
-    *handle = h;
+    if (!tt_probe_poke_copy(handle, &h, sizeof(h))) {
+        tt_handle_close_if(h, hold.get());
+        return ERROR_NOACCESS;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -4171,7 +4195,11 @@ static WINAPI DWORD tt_CompactVirtualDisk(HANDLE h, DWORD flags, void *params, v
                 if (!tt_pread_all(fd, buf.get(), chunk, off)) break;
                 bool all_zero = true;
                 for (size_t i = 0; i < chunk; i++) { if (buf[i] != 0) { all_zero = false; break; } }
-                if (all_zero) (void)fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)chunk);
+                if (all_zero) {
+                    int fr;
+                    do { fr = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)chunk); }
+                    while (fr < 0 && errno == EINTR);
+                }
                 off += chunk;
             }
         }
@@ -4989,7 +5017,11 @@ static WINAPI HRESULT tt_CfDehydratePlaceholder(HANDLE h, LONGLONG offset, LONGL
         if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > offset) {
             off_t plen = (len < 0) ? (st.st_size - (off_t)offset)
                                    : std::min<off_t>((off_t)len, st.st_size - (off_t)offset);
-            if (plen > 0) (void)fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)offset, plen);
+            if (plen > 0) {
+                int fr;
+                do { fr = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)offset, plen); }
+                while (fr < 0 && errno == EINTR);
+            }
         }
     }
     meta.dehydrated = true;

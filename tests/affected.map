@@ -20941,3 +20941,17 @@ src/orpc.cpp                          ^test_h33_p1_av01_rehash1_1440\b
 src/session.cpp                       ^test_h33_p1_av01_rehash1_1440\b
 src/wnf.cpp                           ^test_h33_p1_av01_rehash1_1440\b
 tests/test_h33_p1_av01_rehash1_1440.c ^test_h33_p1_av01_rehash1_1440\b
+
+# test_h33_p1_eintr_sat_sc_1440: Bug Hunt 33 P1/P2 Wave 8 (p3_kernel_sat, EINTR retries, dnsapi fast path, p4_tail_w1 O(N), proclist/steam dynamic buffers)
+src/p3_kernel_sat.cpp                 ^test_h33_p1_eintr_sat_sc_1440\b
+src/misc.cpp                          ^test_h33_p1_eintr_sat_sc_1440\b
+src/dnsapi.cpp                        ^test_h33_p1_eintr_sat_sc_1440\b
+src/xwindow.cpp                       ^test_h33_p1_eintr_sat_sc_1440\b
+src/anticheat.cpp                     ^test_h33_p1_eintr_sat_sc_1440\b
+src/xembed.cpp                        ^test_h33_p1_eintr_sat_sc_1440\b
+src/portal.cpp                        ^test_h33_p1_eintr_sat_sc_1440\b
+src/rasapi32.cpp                      ^test_h33_p1_eintr_sat_sc_1440\b
+src/p4_tail_w1.cpp                    ^test_h33_p1_eintr_sat_sc_1440\b
+src/proclist.cpp                      ^test_h33_p1_eintr_sat_sc_1440\b
+src/steam.cpp                         ^test_h33_p1_eintr_sat_sc_1440\b
+tests/test_h33_p1_eintr_sat_sc_1440.c ^test_h33_p1_eintr_sat_sc_1440\b

@@ -526,16 +526,23 @@ void gs_close_session(DBusConnection *c, std::string &session_path)
     session_path.clear();
 }
 
+void drain_eventfd(int fd)
+{
+    uint64_t v;
+    for (;;) {
+        ssize_t r = read(fd, &v, sizeof v);
+        if (r > 0 || (r < 0 && errno == EINTR)) continue;
+        break;
+    }
+}
+
 void *gs_worker(void *)
 {
     struct GsExit {
         ~GsExit()
         {
             pthread_mutex_lock(&gs_lock);
-            if (gs_wake_fd >= 0) {
-                uint64_t v;
-                while (read(gs_wake_fd, &v, sizeof v) > 0) {}
-            }
+            if (gs_wake_fd >= 0) drain_eventfd(gs_wake_fd);
             gs_dirty = !gs_desired.empty();
             gs_started = false;
             pthread_mutex_unlock(&gs_lock);
@@ -726,7 +733,7 @@ void *gs_worker(void *)
 
         struct pollfd pfds[2] = { { dbus_fd, POLLIN, 0 }, { gs_wake_fd, POLLIN, 0 } };
         if (tt_poll_eintr(pfds, 2, -1) < 0) break;
-        if (pfds[1].revents & POLLIN) { uint64_t v; (void)read(gs_wake_fd, &v, sizeof v); }
+        if (pfds[1].revents & POLLIN) drain_eventfd(gs_wake_fd);
     }
     if (dbus.connection_get_is_connected(c)) gs_close_session(c, session_path);
     dbus.connection_close(c);
@@ -872,7 +879,7 @@ bool inh_serve(DBusConnection *c)
         struct pollfd pfd[2] = { { bus_fd, POLLIN, 0 }, { inh_wake_fd, POLLIN, 0 } };
         const int n = tt_poll_eintr(pfd, 2, cur ? -1 : 10000);
         if (n < 0) return true;
-        if (pfd[1].revents & POLLIN) { uint64_t v; (void)read(inh_wake_fd, &v, sizeof v); }
+        if (pfd[1].revents & POLLIN) drain_eventfd(inh_wake_fd);
         if (n == 0) {
             pthread_mutex_lock(&inh_lock);
             const bool idle = !inh_want_disp && !inh_want_sys;
@@ -926,7 +933,11 @@ void tt_portal_shortcuts_sync(uint64_t gen, const std::vector<tt_portal_shortcut
     }
     int fd = gs_wake_fd;
     pthread_mutex_unlock(&gs_lock);
-    if (fd >= 0) { uint64_t one = 1; (void)write(fd, &one, sizeof one); }
+    if (fd >= 0) {
+        uint64_t one = 1;
+        ssize_t wr;
+        do wr = write(fd, &one, sizeof one); while (wr < 0 && errno == EINTR);
+    }
 }
 
 void tt_portal_idle_inhibit(bool display, bool system)
@@ -947,7 +958,11 @@ void tt_portal_idle_inhibit(bool display, bool system)
     }
     int fd = inh_wake_fd;
     pthread_mutex_unlock(&inh_lock);
-    if (fd >= 0) { uint64_t one = 1; (void)write(fd, &one, sizeof one); }
+    if (fd >= 0) {
+        uint64_t one = 1;
+        ssize_t wr;
+        do wr = write(fd, &one, sizeof one); while (wr < 0 && errno == EINTR);
+    }
 }
 
 /* ---- org.freedesktop.portal.ScreenCast (CreateSession -> SelectSources -> Start -> OpenPipeWireRemote) */

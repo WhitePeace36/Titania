@@ -36,6 +36,7 @@
 #include "util/poll_eintr.h"
 #include "util/runtime_exe.h"
 #include "util/task_children.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include <fcntl.h>
 #include <poll.h>
@@ -208,11 +209,31 @@ bool has_windows_steam(void)
     tt_reg_system reg_sys_;
     HANDLE k = NULL;
     if (api<open_t>("RegOpenKeyExW")(HKCU_, (const WCHAR *)u"Software\\Valve\\Steam", 0, 0x20019 /* KEY_READ */, &k)) return false;
-    WCHAR exe[MAX_PATH]; DWORD t = 0, n = sizeof exe - 2;
+    auto rq = api<query_t>("RegQueryValueExW");
+    WCHAR sbuf[512];
+    std::vector<WCHAR> hbuf;
+    WCHAR *buf = sbuf;
+    DWORD cap_bytes = (DWORD)(sizeof sbuf - sizeof(WCHAR));
+    DWORD t = 0, n = cap_bytes;
+    LONG rc = rq(k, (const WCHAR *)u"SteamExe", NULL, &t, (BYTE *)buf, &n);
+    for (int tries = 0; rc == 234 /* ERROR_MORE_DATA */ && tries < 4; tries++) {
+        size_t wlen = 0;
+        if (!tt::checked_add((size_t)(n / sizeof(WCHAR)), (size_t)2u, &wlen) ||
+            wlen > (size_t)(UINT32_MAX / sizeof(WCHAR) - 1u) ||
+            !tt::try_vec_grow(hbuf, wlen))
+            break;
+        hbuf.resize(wlen);
+        buf = hbuf.data();
+        cap_bytes = (DWORD)((wlen - 1u) * sizeof(WCHAR));
+        n = cap_bytes;
+        rc = rq(k, (const WCHAR *)u"SteamExe", NULL, &t, (BYTE *)buf, &n);
+    }
     bool found = false;
-    if (!api<query_t>("RegQueryValueExW")(k, (const WCHAR *)u"SteamExe", NULL, &t, (BYTE *)exe, &n) && t == 1 /* REG_SZ */) {
-        exe[n / 2] = 0;
-        tt::U8 w(exe);
+    if (!rc && t == 1 /* REG_SZ */) {
+        size_t chars = n / sizeof(WCHAR);
+        if (chars > cap_bytes / sizeof(WCHAR)) chars = cap_bytes / sizeof(WCHAR);
+        buf[chars] = 0;
+        tt::U8 w(buf);
         char *u = w.c_str() ? tt_win_to_unix(w.c_str()) : NULL;
         struct stat st;
         if (u && !lstat(u, &st)) {

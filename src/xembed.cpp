@@ -18,6 +18,7 @@
  * coordinates) and requests to send the whole frame again (E visible again after a hide or clip).
  */
 #include "xwindow.h"
+#include "util/open_eintr.h"
 #include "util/poll_eintr.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -627,12 +628,17 @@ int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4])
         int fd = memfd_create("crafted", MFD_CLOEXEC | MFD_ALLOW_SEALING | (what == 4 ? MFD_HUGETLB : 0));
         size_t len = what == 4 ? (2u << 20) : 16 * 16 * 4;
         /* what == 4 tests compositor rejection of MFD_HUGETLB even without pre-reserved host hugepages */
-        if (fd < 0 || (what == 4 ? ftruncate(fd, (off_t)len) != 0 : !tt_fd_fill(fd, len))) { if (fd >= 0) close(fd); close(s); return -1; }
+        auto ftruncate_eintr = [](int f, off_t sz) {
+            int r;
+            do r = ftruncate(f, sz); while (r < 0 && errno == EINTR);
+            return r;
+        };
+        if (fd < 0 || (what == 4 ? ftruncate_eintr(fd, (off_t)len) != 0 : !tt_fd_fill(fd, len))) { if (fd >= 0) close(fd); close(s); return -1; }
         int seals = F_SEAL_SHRINK | (what == 1 ? F_SEAL_WRITE : 0) | (what == 2 ? F_SEAL_FUTURE_WRITE : 0);
         fcntl(fd, F_ADD_SEALS, seals);   /* hugetlbfs may refuse seals: the fd is no less wrong */
         if (what == 3) {
             char path[64]; snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-            int ro = open(path, O_RDONLY | O_CLOEXEC);
+            int ro = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
             close(fd); fd = ro;
             if (fd < 0) { close(s); return -1; }
         }

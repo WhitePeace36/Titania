@@ -36,6 +36,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <algorithm>
+#include <new>
 #include <unordered_map>
 
 uint64_t tt_proc_start(pid_t pid);            /* hbroker.cpp */
@@ -45,17 +46,29 @@ uint64_t tt_pidns_id(void);
 bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
 DWORD tt_services_host_parent(void);          /* services.cpp */
 
-static char proc_path[512];
+static std::string *proc_path_str;
 static pthread_once_t proc_once = PTHREAD_ONCE_INIT;
 static void find_proc_dir(void)
 {
     const char *base = tt_prefix_run_dir();
-    if (*base && (size_t)snprintf(proc_path, sizeof proc_path, "%s/procs", base) < sizeof proc_path && !tt_private_dir(proc_path)) {
-        tt_log("titania: %s is not a private directory of this user: no process list\n", proc_path);
-        proc_path[0] = 0;
+    if (!base || !*base) return;
+    size_t blen = strlen(base), need = 0;
+    if (!tt::checked_add(blen, (size_t)6u, &need)) return;
+    std::string p;
+    if (!tt::try_str_reserve(p, need)) return;
+    p.assign(base, blen);
+    p.append("/procs", 6);
+    if (!tt_private_dir(p.c_str())) {
+        tt_log("titania: %s is not a private directory of this user: no process list\n", p.c_str());
+        return;
     }
+    proc_path_str = new (std::nothrow) std::string(std::move(p));
 }
-static std::string proc_dir(void) { pthread_once(&proc_once, find_proc_dir); return proc_path; }
+static std::string proc_dir(void)
+{
+    pthread_once(&proc_once, find_proc_dir);
+    return proc_path_str ? *proc_path_str : std::string();
+}
 static std::string entry_name(DWORD pid, uint64_t ns, uint64_t start)
 {
     char b[80]; snprintf(b, sizeof b, "%u-%llx-%llx", (unsigned)pid, (unsigned long long)ns, (unsigned long long)start);
