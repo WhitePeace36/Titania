@@ -75,18 +75,26 @@ static WINAPI BOOL tt_ConvertStringSidToSidA(const char *s, void **out)
 {
     if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(s, 4096, &len)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    std::string copy(s, len);
+    std::string copy;
+    bool oom = false;
+    if (!tt_peek_guest_astr(s, copy, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return convert_string_sid_impl(copy.c_str(), out);
 }
 static WINAPI BOOL tt_ConvertStringSidToSidW(const WCHAR *s, void **out)
 {
     if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(s, 4096, &len)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    std::string a = tt_u16_to_utf8((const char16_t *)s, len);
+    std::u16string snap;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(s, snap, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    std::string a;
+    if (!tt_u16_to_utf8(snap, a)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return convert_string_sid_impl(a.c_str(), out);
 }
 bool tt_sec::is_object_ace_type(BYTE t) { return (t >= 5 && t <= 8) || t == 0xB || t == 0xC || t == 0xF || t == 0x10; }
@@ -344,10 +352,11 @@ static bool probe_local_sys_w(const WCHAR *sys, bool &is_local)
 {
     is_local = true;
     if (!sys) return true;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(sys, 2048, &len)) return false;
-    if (len == 0) return true;
-    std::string u = tt_u16_to_utf8((const char16_t *)sys, len);
+    std::u16string snap;
+    if (!tt_peek_guest_wstr(sys, snap)) return false;
+    if (snap.empty()) return true;
+    std::string u;
+    if (!tt_u16_to_utf8(snap, u)) return false;
     is_local = is_local_sys_u8(u.c_str());
     return true;
 }
@@ -355,10 +364,9 @@ static bool probe_local_sys_a(const char *sys, bool &is_local)
 {
     is_local = true;
     if (!sys) return true;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(sys, 2048, &len)) return false;
-    if (len == 0) return true;
-    std::string s(sys, len);
+    std::string s;
+    if (!tt_peek_guest_astr(sys, s)) return false;
+    if (s.empty()) return true;
     is_local = is_local_sys_u8(s.c_str());
     return true;
 }
@@ -519,9 +527,16 @@ WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, v
     std::string acct_u8;
     bool has_acct = false;
     if (acct) {
-        size_t alen = 0;
-        if (!tt_safe_cwcsnlen(acct, 2048, &alen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        if (alen) { acct_u8 = tt_u16_to_utf8((const char16_t *)acct, alen); has_acct = true; }
+        std::u16string snap;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(acct, snap, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+        if (!snap.empty()) {
+            if (!tt_u16_to_utf8(snap, acct_u8)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            has_acct = true;
+        }
     }
     sid_buf s; std::string dom_u8; int t = 1;
     if (!lookup_name_u8(acct_u8.c_str(), has_acct, s, dom_u8, t)) { tt_set_last_error(1332); return FALSE; }
@@ -559,14 +574,18 @@ static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void
     std::string acct_u8;
     bool has_acct = false;
     if (acct) {
-        size_t alen = 0;
-        if (!tt_safe_cstrnlen(acct, 2048, &alen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        if (alen) {
-            std::string acopy(acct, alen);
-            WCHAR *wa = tt_acp2w(acopy.c_str(), -1);
-            if (!wa) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            acct_u8 = tt_u16_to_utf8((const char16_t *)wa, tt_wcslen(wa));
-            free(wa);
+        std::string acopy;
+        bool oom = false;
+        if (!tt_peek_guest_astr(acct, acopy, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+        if (!acopy.empty()) {
+            std::u16string w;
+            if (!tt_acp_to_u16(acopy, w) || !tt_u16_to_utf8(w, acct_u8)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
             has_acct = true;
         }
     }

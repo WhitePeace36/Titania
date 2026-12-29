@@ -869,13 +869,26 @@ static WINAPI DWORD tt_WinHttpGetProxyForUrlEx2(void *resolver, const WCHAR *url
 {
     return start_proxy_resolve(resolver, url, opts, sel_len, sel, ctx);
 }
+static void free_proxy_entries_arr(DWORD count, PROXY_RESULT_ENTRY *entries)
+{
+    if (!entries) return;
+    for (DWORD i = 0; i < count; i++) tt_LocalFree(entries[i].pwszProxy);
+    tt_LocalFree(entries);
+}
 static WINAPI DWORD tt_WinHttpGetProxyResult(void *resolver, PROXY_RESULT *result)
 {
     DWORD err = 0;
     href w = get_quiet(resolver, K_RESOLVER, &err);
     if (!w) return err;
     if (!result || !tt_mem_writable(result, sizeof *result)) return ERROR_INVALID_PARAMETER;
-    return fill_proxy_entries(w.get(), &result->cEntries, &result->pEntries);
+    PROXY_RESULT out{};
+    err = fill_proxy_entries(w.get(), &out.cEntries, &out.pEntries);
+    if (err) return err;
+    if (!tt_probe_poke_copy(result, &out, sizeof out)) {
+        free_proxy_entries_arr(out.cEntries, out.pEntries);
+        return ERROR_INVALID_PARAMETER;
+    }
+    return 0;
 }
 static WINAPI DWORD tt_WinHttpGetProxyResultEx(void *resolver, PROXY_RESULT_EX *result)
 {
@@ -883,13 +896,21 @@ static WINAPI DWORD tt_WinHttpGetProxyResultEx(void *resolver, PROXY_RESULT_EX *
     href w = get_quiet(resolver, K_RESOLVER, &err);
     if (!w) return err;
     if (!result || !tt_mem_writable(result, sizeof *result)) return ERROR_INVALID_PARAMETER;
-    result->hProxyDetectionHandle = nullptr;
-    result->dwProxyInterfaceAffinity = 0;
-    err = fill_proxy_entries(w.get(), &result->cEntries, &result->pEntries);
+    PROXY_RESULT_EX out{};
+    err = fill_proxy_entries(w.get(), &out.cEntries, &out.pEntries);
     if (!err) {
         pthread_mutex_lock(&w->mu);
-        result->dwProxyInterfaceAffinity = w->proxy_affinity;
+        out.dwProxyInterfaceAffinity = w->proxy_affinity;
         pthread_mutex_unlock(&w->mu);
+        if (!tt_probe_poke_copy(result, &out, sizeof out)) {
+            free_proxy_entries_arr(out.cEntries, out.pEntries);
+            return ERROR_INVALID_PARAMETER;
+        }
+    } else {
+        void *z = nullptr;
+        DWORD za = 0;
+        tt_probe_poke_copy(&result->hProxyDetectionHandle, &z, sizeof z);
+        tt_probe_poke_copy(&result->dwProxyInterfaceAffinity, &za, sizeof za);
     }
     return err;
 }

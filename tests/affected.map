@@ -21851,3 +21851,18 @@ src/steam.cpp                         ^test_h35_p1_cio_res_gl_1440\b
 src/display.cpp                       ^test_h35_p1_cio_res_gl_1440\b
 src/file_reparse.cpp                  ^test_h35_p1_cio_res_gl_1440\b
 tests/test_h35_p1_cio_res_gl_1440.c   ^test_h35_p1_cio_res_gl_1440\b
+# test_h34_p1_u01_u03_u04_1440: Bug Hunt 34 P1 (H34-UNIFY-01/03/04 + H34-AV-03)
+src/util/stream_copy.h                    ^test_h34_p1_u01_u03_u04_1440\b
+src/shlwapi_ext.cpp                       ^test_h34_p1_u01_u03_u04_1440\b
+src/opcservices.cpp                       ^test_h34_p1_u01_u03_u04_1440\b
+src/fwpuclnt.cpp                          ^test_h34_p1_u01_u03_u04_1440\b
+src/wnf.cpp                               ^test_h34_p1_u01_u03_u04_1440\b
+src/d2d1_svg.cpp                          ^test_h34_p1_u01_u03_u04_1440\b
+src/winscard.cpp                          ^test_h34_p1_u01_u03_u04_1440\b
+src/p3_com_sat.cpp                        ^test_h34_p1_u01_u03_u04_1440\b
+src/shdocvw.cpp                           ^test_h34_p1_u01_u03_u04_1440\b
+src/sensapi.cpp                           ^test_h34_p1_u01_u03_u04_1440\b
+src/security_sd.cpp                       ^test_h34_p1_u01_u03_u04_1440\b
+src/winhttp.cpp                           ^test_h34_p1_u01_u03_u04_1440\b
+src/user32_msg.cpp                        ^test_h34_p1_u01_u03_u04_1440\b
+tests/test_h34_p1_u01_u03_u04_1440.c      ^test_h34_p1_u01_u03_u04_1440\b

@@ -20,8 +20,10 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
+#include "util/live_com.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
+#include "util/stream_copy.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <zlib.h>
@@ -735,15 +737,27 @@ struct SharedBuf {
     }
 };
 
-class PartContentStream final : public tt::Com<PartContentStream, IStream_> {
+class PartContentStream final : public tt::LiveCom<PartContentStream, IStream_> {
     SharedBuf *buf_;
     uint64_t pos_ = 0;
 
 public:
     explicit PartContentStream(SharedBuf *b) : buf_(b) { buf_->addref(); }
-    ~PartContentStream() { buf_->release(); }
+    ~PartContentStream() { unreg(); buf_->release(); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_ }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!probe_out(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IStream_) {
+            IStream_ *s = static_cast<IStream_ *>(this);
+            AddRef();
+            if (!tt_probe_poke_copy(out, &s, sizeof s)) { Release(); return E_POINTER; }
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
 
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
@@ -839,7 +853,21 @@ public:
         self.hold(this);
         uint64_t rd64 = 0, wr64 = 0;
         HRESULT hr = S_OK;
-        if (cb > 0) {
+        bool same = (dst == this);
+        PartContentStream *peer_raw = nullptr;
+        if (!same) {
+            tt::ComPtr<PartContentStream> peer = PartContentStream::acquire(dst);
+            if (peer && peer->buf_ == buf_) {
+                same = true;
+                peer_raw = peer.get();
+                peer_raw->AddRef();
+                self.hold(peer_raw);
+            }
+        }
+        if (same) {
+            hr = tt_copy_in_stream<IStream_>(this, peer_raw ? peer_raw : this, cb, &rd64, &wr64);
+        }
+        if (!same && cb > 0) {
             const size_t cap = cb < 2048u ? (size_t)cb : 2048u;
             uint8_t *gbuf = (uint8_t *)tt_heap_alloc(cap, false);
             if (!gbuf) return E_OUTOFMEMORY;
@@ -897,6 +925,7 @@ public:
         auto *c = new (std::nothrow) PartContentStream(buf_);
         if (!c) return E_OUTOFMEMORY;
         c->pos_ = pos_;
+        c->publish();
         *out = c;
         return S_OK;
     }
@@ -1536,6 +1565,7 @@ public:
         auto *st = new (std::nothrow) PartContentStream(sb);
         sb->release();
         if (!st) return E_OUTOFMEMORY;
+        st->publish();
         *stream = st;
         return S_OK;
     }
@@ -1645,6 +1675,7 @@ public:
         if (!probe_out(stream)) return E_POINTER;
         auto *s = new (std::nothrow) PartContentStream(buf_);
         if (!s) return E_OUTOFMEMORY;
+        s->publish();
         *stream = s;
         return S_OK;
     }

@@ -10,6 +10,7 @@
 #include "d2d1_internal.h"
 #include "util/base64.h"
 #include "util/file_url.h"
+#include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -140,13 +141,10 @@ enum : size_t { MAX_DEPTH = 256, MAX_USE_DEPTH = 32 };
 /* ---- strings ---- */
 static bool from_w(const WCHAR *w, std::string &out)   /* false: NULL, unreadable or unterminated */
 {
-    size_t n = 0;
-    if (!w || !tt_peek_len(w, &n) || n > (size_t)INT_MAX) return false;
-    int m = n ? tt_utf16_to_utf8(w, (int)n, nullptr, 0) : 0;
-    if (m < 0) return false;
-    out.resize((size_t)m);
-    if (m) tt_utf16_to_utf8(w, (int)n, out.data(), m);
-    return true;
+    out.clear();
+    std::u16string snap;
+    if (!tt_peek_guest_wstr(w, snap)) return false;
+    return tt_u16_to_utf8(snap, out);
 }
 static UINT32 wlen(const std::string &s) { return s.empty() ? 0 : (UINT32)tt_utf8_to_utf16(s.data(), (int)s.size(), nullptr, 0); }
 static HRESULT to_w(const std::string &s, WCHAR *buf, UINT32 n)

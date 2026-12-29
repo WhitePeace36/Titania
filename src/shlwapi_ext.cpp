@@ -29,6 +29,8 @@
 #include "util/com_alloc.h"
 #include "util/fnv1a.h"
 #include "util/k32_alloc.h"
+#include "util/live_com.h"
+#include "util/stream_copy.h"
 #include "util/try_alloc.h"
 #include <algorithm>
 #include <atomic>
@@ -377,35 +379,27 @@ struct WrapperStreamBuf {
     }
 };
 
-struct WrapperStream final : IStream_ {
-    std::atomic<LONG> refs{1};
+struct WrapperStream final : tt::LiveCom<WrapperStream, IStream_> {
     WrapperStreamBuf *shared;
     pthread_mutex_t pos_mu = PTHREAD_MUTEX_INITIALIZER;
     uint64_t pos = 0;
 
     WrapperStream(WrapperStreamBuf *buf, uint64_t start_pos)
         : shared(buf), pos(start_pos) { shared->addref(); }
-    ~WrapperStream() { shared->release(); pthread_mutex_destroy(&pos_mu); }
+    ~WrapperStream() { unreg(); shared->release(); pthread_mutex_destroy(&pos_mu); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (*piid == IID_IUnknown || *piid == shl_ext::IID_ISequentialStream || *piid == IID_IStream_) {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == shl_ext::IID_ISequentialStream || g == IID_IStream_) {
+            IStream_ *s = static_cast<IStream_ *>(this);
             AddRef();
-            *out = static_cast<IStream_ *>(this);
+            if (!tt_probe_poke_copy(out, &s, sizeof s)) { Release(); return E_POINTER; }
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
-    }
-    ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
-        return (ULONG)r;
     }
 
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
@@ -506,36 +500,52 @@ struct WrapperStream final : IStream_ {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(uint64_t))) return STG_E_INVALIDPOINTER_;
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(uint64_t))) return STG_E_INVALIDPOINTER_;
         if (!tt_probe_com_slots(pstm, {4}, false)) return STG_E_INVALIDPOINTER_;
-        uint64_t rem = cb;
-        size_t cap = rem > 65536u ? 65536u : (rem ? (size_t)rem : 1u);
-        BYTE *buf = static_cast<BYTE *>(tt_heap_alloc(cap, false));
-        if (!buf) return E_OUTOFMEMORY;
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
-        refs.hold(buf, tt_heap_free);
         uint64_t total_read = 0, written = 0;
         HRESULT hr = S_OK;
-        while (rem > 0) {
-            ULONG take = 0;
-            {
-                tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
-                if (pos < shared->len) {
-                    uint64_t avail = shared->len - pos;
-                    uint64_t want = rem < avail ? rem : avail;
-                    if (want > cap) want = cap;
-                    take = (ULONG)want;
-                    memcpy(buf, shared->data + pos, take);
-                    pos += take;
-                }
+        bool same = (pstm == this);
+        WrapperStream *peer_raw = nullptr;
+        if (!same) {
+            tt::ComPtr<WrapperStream> peer = WrapperStream::acquire(pstm);
+            if (peer && peer->shared == shared) {
+                same = true;
+                peer_raw = peer.get();
+                peer_raw->AddRef();
+                refs.hold(peer_raw);
             }
-            if (!take) break;
-            total_read += take;
-            rem -= take;
-            ULONG w = 0;
-            { tt::AppCall app; hr = pstm->Write(buf, take, &w); }
-            written += w;
-            if (hr < 0 || w < take) break;
+        }
+        if (same) {
+            hr = tt_copy_in_stream<IStream_>(this, peer_raw ? peer_raw : this, cb, &total_read, &written);
+        }
+        if (!same) {
+            uint64_t rem = cb;
+            size_t cap = rem > 65536u ? 65536u : (rem ? (size_t)rem : 1u);
+            BYTE *buf = static_cast<BYTE *>(tt_heap_alloc(cap, false));
+            if (!buf) return E_OUTOFMEMORY;
+            refs.hold(buf, tt_heap_free);
+            while (rem > 0) {
+                ULONG take = 0;
+                {
+                    tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
+                    if (pos < shared->len) {
+                        uint64_t avail = shared->len - pos;
+                        uint64_t want = rem < avail ? rem : avail;
+                        if (want > cap) want = cap;
+                        take = (ULONG)want;
+                        memcpy(buf, shared->data + pos, take);
+                        pos += take;
+                    }
+                }
+                if (!take) break;
+                total_read += take;
+                rem -= take;
+                ULONG w = 0;
+                { tt::AppCall app; hr = pstm->Write(buf, take, &w); }
+                written += w;
+                if (hr < 0 || w < take) break;
+            }
         }
         if (pcbRead && !tt_poke_copy(pcbRead, &total_read, sizeof(total_read))) return STG_E_INVALIDPOINTER_;
         if (pcbWritten && !tt_poke_copy(pcbWritten, &written, sizeof(written))) return STG_E_INVALIDPOINTER_;
@@ -572,6 +582,7 @@ struct WrapperStream final : IStream_ {
         }
         WrapperStream *c = new (std::nothrow) WrapperStream(shared, cur);
         if (!c) return E_OUTOFMEMORY;
+        c->publish();
         if (!tt_poke(ppstm, static_cast<IStream_ *>(c))) { c->Release(); return STG_E_INVALIDPOINTER_; }
         return S_OK;
     }
@@ -1132,6 +1143,7 @@ static WINAPI HRESULT tt_SHCreateStreamWrapper(BYTE *lpbData, DWORD dwDataLen, D
         if (!s->shared->resize(dwDataLen)) { s->Release(); return E_OUTOFMEMORY; }
         if (!tt_peek_copy(s->shared->data, lpbData, dwDataLen)) { s->Release(); return E_INVALIDARG; }
     }
+    s->publish();
     *lppStream = s;
     return S_OK;
 }

@@ -19,6 +19,7 @@
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/unwind_undo.h"
 #include "util/endian.h"
@@ -430,13 +431,9 @@ static std::set<OleCliObj *> g_olecli_objs;
 static std::map<LONG_PTR, OleCliObj *> g_olecli_srv_locks;
 static LONG_PTR g_olecli_next_lh = 1000;
 
-static bool olecli_read_cstr(const char *p, std::string &out, size_t max_len = 4096)
+static bool olecli_read_cstr(const char *p, std::string &out)
 {
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_safe_strnlen(p, 1, max_len + 1, &len) || len > max_len) return false;
-    out.assign(p, len);
-    return true;
+    return tt_peek_guest_astr(p, out);
 }
 
 static WINAPI LONG tt_OleQueryType(void *pObj, LONG *plType);
@@ -2082,11 +2079,13 @@ TT_GUID(IID_IPropertySetSerializer_wt_, 0x6E8E1C19, 0x196F, 0x492D, 0x98, 0x10, 
 static WINAPI HRESULT tt_RoIsApiContractPresent(const WCHAR *name, uint16_t majorVersion, uint16_t minorVersion, BOOL *present)
 {
     if (!name || !present || !tt_mem_writable(present, sizeof(*present))) return E_INVALIDARG;
-    size_t nlen = 0;
-    if (!tt_safe_wcsnlen(name, 512, &nlen) || nlen == 0 || nlen >= 512) return E_INVALIDARG;
+    std::u16string snap;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, snap, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (snap.empty()) return E_INVALIDARG;
     *present = FALSE;
     for (const auto &k : kWinrtApiContracts) {
-        if (wcs_eq_ascii(name, k.contract)) {
+        if (wcs_eq_ascii((const WCHAR *)snap.c_str(), k.contract)) {
             if (majorVersion < k.max_major || (majorVersion == k.max_major && minorVersion <= k.max_minor))
                 *present = TRUE;
             return S_OK;
@@ -4744,12 +4743,12 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
     }
     static bool is_system_foundation_winmd(const WCHAR *szScope)
     {
-        size_t len = 0;
-        if (!szScope || !tt_safe_wcsnlen(szScope, 1024, &len) || len == 0 || len >= 1024) return false;
+        std::u16string snap;
+        if (!tt_peek_guest_wstr(szScope, snap) || snap.empty()) return false;
         std::string s;
-        s.reserve(len);
-        for (size_t i = 0; i < len; ++i) {
-            WCHAR c = szScope[i];
+        if (!tt::try_str_reserve(s, snap.size())) return false;
+        for (char16_t ch : snap) {
+            WCHAR c = (WCHAR)ch;
             if (c == '/') c = '\\';
             if (c >= 'A' && c <= 'Z') c = (WCHAR)(c - 'A' + 'a');
             s.push_back(c < 128 ? (char)c : '?');
@@ -5105,13 +5104,11 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
     {
         out.clear();
         if (!s) return true;
-        size_t len = 0;
-        if (!tt_peek_len(s, &len)) return false;
-        if (len) {
-            size_t bytes = 0;
-            if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-            out.resize(len);
-            if (!tt_peek_copy(&out[0], s, bytes)) return false;
+        std::u16string snap;
+        if (!tt_peek_guest_wstr(s, snap)) return false;
+        if (!snap.empty()) {
+            if (!tt::try_str_reset_resize(out, snap.size())) return false;
+            memcpy(&out[0], snap.data(), snap.size() * sizeof(WCHAR));
         }
         return true;
     }

@@ -669,7 +669,7 @@ static NTSTATUS_ wnf_validate_sd(const void *sd)
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(sd, 4, &pst)) return (NTSTATUS_)pst;
     DWORD hdr = 0;
-    tt_read_once(hdr, sd);
+    if (!tt_peek_copy(&hdr, sd, sizeof hdr)) return ST_ACCESS_VIOLATION;
     const BYTE rev = (BYTE)hdr;
     const WORD ctrl = (WORD)(hdr >> 16);
     const bool rel = (ctrl & 0x8000u /* SE_SELF_RELATIVE */) != 0;
@@ -681,7 +681,7 @@ static NTSTATUS_ wnf_validate_sd(const void *sd)
     bool part_oob[4] = {};
     if (rel) {
         DWORD off[4] = {};
-        tt_read_once(off, (const BYTE *)sd + 4);
+        if (!tt_peek_copy(off, (const BYTE *)sd + 4, sizeof off)) return ST_ACCESS_VIOLATION;
         const uintptr_t base = (uintptr_t)sd;
         const uintptr_t umax = tt_probe_user_max();
         for (int i = 0; i < 4; i++) {
@@ -693,7 +693,7 @@ static NTSTATUS_ wnf_validate_sd(const void *sd)
         }
     } else {
         const void *ptrs[4] = {};
-        tt_read_once(ptrs, (const BYTE *)sd + (TT_64 ? 8u : 4u));
+        if (!tt_peek_copy(ptrs, (const BYTE *)sd + (TT_64 ? 8u : 4u), sizeof ptrs)) return ST_ACCESS_VIOLATION;
         parts[0] = (const BYTE *)ptrs[0];
         parts[1] = (const BYTE *)ptrs[1];
         parts[2] = (ctrl & 0x0010u /* SE_SACL_PRESENT */) ? (const BYTE *)ptrs[2] : nullptr;
@@ -709,10 +709,11 @@ static NTSTATUS_ wnf_validate_sd(const void *sd)
         if (!p && !part_oob[idx]) continue;
         if (part_oob[idx]) return ST_ACCESS_VIOLATION;
         if (!tt_probe_read_range(p, sizeof(ACL_), &pst)) return (NTSTATUS_)pst;
-        tt_read_once(acl_hdr[k], p);
+        if (!tt_peek_copy(&acl_hdr[k], p, sizeof(ACL_))) return ST_ACCESS_VIOLATION;
         if (acl_hdr[k].AclSize < sizeof(ACL_)) return ST_INVALID_ACL;
         if ((uintptr_t)p & 3u) return ST_DATATYPE_MISALIGNMENT;
         if (!tt_probe_read_range(p, acl_hdr[k].AclSize, &pst)) return (NTSTATUS_)pst;
+        if (!tt::try_vec_grow(acl_snap[k], acl_hdr[k].AclSize)) return ST_NO_MEMORY;
         acl_snap[k].resize(acl_hdr[k].AclSize);
         if (!tt_peek_copy(acl_snap[k].data(), p, acl_hdr[k].AclSize)) return ST_ACCESS_VIOLATION;
         memcpy(acl_snap[k].data(), &acl_hdr[k], sizeof(ACL_));
@@ -724,7 +725,7 @@ static NTSTATUS_ wnf_validate_sd(const void *sd)
         if ((uintptr_t)p & 3u) return ST_DATATYPE_MISALIGNMENT;
         if (part_oob[i]) return ST_ACCESS_VIOLATION;
         if (!tt_probe_read_range(p, 8, &pst)) return (NTSTATUS_)pst;
-        tt_read_once(sid_hdr[i], p);
+        if (!tt_peek_copy(sid_hdr[i], p, sizeof sid_hdr[i])) return ST_ACCESS_VIOLATION;
         if (sid_hdr[i][1] <= 15u) {
             if (!tt_probe_read_range(p, 8u + 4u * (size_t)sid_hdr[i][1], &pst)) return (NTSTATUS_)pst;
         }

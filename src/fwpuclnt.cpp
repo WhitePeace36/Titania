@@ -14,6 +14,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
+#include "util/sd_probe.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -1238,27 +1239,38 @@ SecurityDescRec default_security_desc()
 
 DWORD read_sid_in(const void *p, std::vector<uint8_t> &out)
 {
-    if (!p) return ERROR_INVALID_SID_;
-    if (!tt_mem_readable(p, 8)) return ERROR_INVALID_SID_;
+    out.clear();
+    NTSTATUS st = 0;
+    if (!p || !tt_probe_sid_read(p, &st)) return ERROR_INVALID_SID_;
     uint8_t hdr[8];
-    memcpy(hdr, p, 8);
-    if (hdr[0] != 1 || hdr[1] > 15) return ERROR_INVALID_SID_;
-    size_t sz = 8u + (size_t)hdr[1] * 4u;
-    if (!tt_mem_readable(p, sz)) return ERROR_INVALID_SID_;
-    out.assign((const uint8_t *)p, (const uint8_t *)p + sz);
+    if (!tt_probe_peek_copy(hdr, p, sizeof hdr)) return ERROR_INVALID_SID_;
+    if (hdr[0] != 1u || hdr[1] > 15u) return ERROR_INVALID_SID_;
+    const size_t sz = 8u + (size_t)hdr[1] * 4u;
+    if (!tt_probe_read_range(p, sz, &st)) return ERROR_INVALID_SID_;
+    if (!tt::try_vec_grow(out, sz)) return 8u /* ERROR_NOT_ENOUGH_MEMORY */;
+    out.resize(sz);
+    if (!tt_probe_peek_copy(out.data(), p, sz) || out[0] != 1u || out[1] != hdr[1]) {
+        out.clear();
+        return ERROR_INVALID_SID_;
+    }
     return 0;
 }
 
 DWORD read_acl_in(const void *p, std::vector<uint8_t> &out)
 {
-    if (!p) return ERROR_INVALID_ACL_;
+    out.clear();
+    NTSTATUS st = 0;
+    if (!p || !tt_probe_acl_read(p, &st)) return ERROR_INVALID_ACL_;
     ACL_HDR_W hdr = {};
-    if (!tt_mem_readable(p, sizeof hdr)) return ERROR_INVALID_ACL_;
-    memcpy(&hdr, p, sizeof hdr);
+    if (!tt_probe_peek_copy(&hdr, p, sizeof hdr)) return ERROR_INVALID_ACL_;
     if ((hdr.AclRevision < 2 || hdr.AclRevision > 4) || hdr.AclSize < sizeof hdr || (hdr.AclSize & 3u) != 0)
         return ERROR_INVALID_ACL_;
-    if (!tt_mem_readable(p, hdr.AclSize)) return ERROR_INVALID_ACL_;
-    std::vector<uint8_t> tmp((const uint8_t *)p, (const uint8_t *)p + hdr.AclSize);
+    if (!tt_probe_read_range(p, hdr.AclSize, &st)) return ERROR_INVALID_ACL_;
+    std::vector<uint8_t> tmp;
+    if (!tt::try_vec_grow(tmp, hdr.AclSize)) return 8u /* ERROR_NOT_ENOUGH_MEMORY */;
+    tmp.resize(hdr.AclSize);
+    if (!tt_probe_peek_copy(tmp.data(), p, hdr.AclSize) || memcmp(tmp.data(), &hdr, sizeof hdr) != 0)
+        return ERROR_INVALID_ACL_;
     size_t off = sizeof hdr;
     for (UINT16 i = 0; i < hdr.AceCount; i++) {
         if (off + 4 > tmp.size()) return ERROR_INVALID_ACL_;
@@ -1274,32 +1286,42 @@ DWORD read_acl_in(const void *p, std::vector<uint8_t> &out)
 DWORD read_sd_in(const void *p, SecurityDescRec &out)
 {
     if (!p) { out = default_security_desc(); return 0; }
-    if (!tt_mem_readable(p, sizeof(SD_RELATIVE_W))) return ERROR_INVALID_SECURITY_DESCR_;
-    SD_RELATIVE_W rel = {};
-    memcpy(&rel, p, sizeof rel);
-    if (rel.Revision != 1) return ERROR_INVALID_SECURITY_DESCR_;
+    NTSTATUS st = 0;
+    if (!tt_probe_sd_read(p, &st)) return ERROR_INVALID_SECURITY_DESCR_;
+    uint32_t hdr = 0;
+    if (!tt_probe_peek_copy(&hdr, p, sizeof hdr)) return ERROR_INVALID_SECURITY_DESCR_;
+    if ((uint8_t)hdr != 1u) return ERROR_INVALID_SECURITY_DESCR_;
+    const uint16_t ctrl = (uint16_t)(hdr >> 16);
     out = SecurityDescRec{};
-    if (rel.Control & SE_SELF_RELATIVE_) {
-        const uint8_t *base = (const uint8_t *)p;
+    if (ctrl & SE_SELF_RELATIVE_) {
+        SD_RELATIVE_W rel = {};
+        if (!tt_probe_read_range(p, sizeof rel, &st) || !tt_probe_peek_copy(&rel, p, sizeof rel) ||
+            rel.Revision != 1u || !(rel.Control & SE_SELF_RELATIVE_))
+            return ERROR_INVALID_SECURITY_DESCR_;
+        const uintptr_t base = (uintptr_t)p;
+        const uintptr_t umax = tt_probe_user_max();
         auto rel_ptr = [&](UINT32 off) -> const uint8_t * {
             if (off < sizeof(SD_RELATIVE_W) || (off & 3u) != 0) return nullptr;
-            if ((uintptr_t)base > UINTPTR_MAX - off) return nullptr;
-            return base + off;
+            if (base > umax || (uintptr_t)off > umax - base) return nullptr;
+            return (const uint8_t *)(base + (uintptr_t)off);
         };
         if (rel.Owner) {
             const uint8_t *op = rel_ptr(rel.Owner);
-            if (!op || read_sid_in(op, out.owner)) return ERROR_INVALID_SECURITY_DESCR_;
+            DWORD e = op ? read_sid_in(op, out.owner) : ERROR_INVALID_SECURITY_DESCR_;
+            if (e) return e == 8u ? e : ERROR_INVALID_SECURITY_DESCR_;
         }
         if (rel.Group) {
             const uint8_t *gp = rel_ptr(rel.Group);
-            if (!gp || read_sid_in(gp, out.group)) return ERROR_INVALID_SECURITY_DESCR_;
+            DWORD e = gp ? read_sid_in(gp, out.group) : ERROR_INVALID_SECURITY_DESCR_;
+            if (e) return e == 8u ? e : ERROR_INVALID_SECURITY_DESCR_;
         }
         if (rel.Control & SE_DACL_PRESENT_) {
             out.dacl_present = true;
             out.dacl_protected = (rel.Control & SE_DACL_PROTECTED_) != 0;
             if (rel.Dacl) {
                 const uint8_t *dp = rel_ptr(rel.Dacl);
-                if (!dp || read_acl_in(dp, out.dacl)) return ERROR_INVALID_SECURITY_DESCR_;
+                DWORD e = dp ? read_acl_in(dp, out.dacl) : ERROR_INVALID_SECURITY_DESCR_;
+                if (e) return e == 8u ? e : ERROR_INVALID_SECURITY_DESCR_;
             }
         }
         if (rel.Control & SE_SACL_PRESENT_) {
@@ -1307,24 +1329,38 @@ DWORD read_sd_in(const void *p, SecurityDescRec &out)
             out.sacl_protected = (rel.Control & SE_SACL_PROTECTED_) != 0;
             if (rel.Sacl) {
                 const uint8_t *sp = rel_ptr(rel.Sacl);
-                if (!sp || read_acl_in(sp, out.sacl)) return ERROR_INVALID_SECURITY_DESCR_;
+                DWORD e = sp ? read_acl_in(sp, out.sacl) : ERROR_INVALID_SECURITY_DESCR_;
+                if (e) return e == 8u ? e : ERROR_INVALID_SECURITY_DESCR_;
             }
         }
     } else {
-        if (!tt_mem_readable(p, sizeof(SD_ABSOLUTE_W))) return ERROR_INVALID_SECURITY_DESCR_;
         SD_ABSOLUTE_W abs = {};
-        memcpy(&abs, p, sizeof abs);
-        if (abs.Owner && read_sid_in(abs.Owner, out.owner)) return ERROR_INVALID_SECURITY_DESCR_;
-        if (abs.Group && read_sid_in(abs.Group, out.group)) return ERROR_INVALID_SECURITY_DESCR_;
+        if (!tt_probe_read_range(p, sizeof abs, &st) || !tt_probe_peek_copy(&abs, p, sizeof abs) ||
+            abs.Revision != 1u || (abs.Control & SE_SELF_RELATIVE_))
+            return ERROR_INVALID_SECURITY_DESCR_;
+        if (abs.Owner) {
+            DWORD e = read_sid_in(abs.Owner, out.owner);
+            if (e) return e == 8u ? e : ERROR_INVALID_SECURITY_DESCR_;
+        }
+        if (abs.Group) {
+            DWORD e = read_sid_in(abs.Group, out.group);
+            if (e) return e == 8u ? e : ERROR_INVALID_SECURITY_DESCR_;
+        }
         if (abs.Control & SE_DACL_PRESENT_) {
             out.dacl_present = true;
             out.dacl_protected = (abs.Control & SE_DACL_PROTECTED_) != 0;
-            if (abs.Dacl && read_acl_in(abs.Dacl, out.dacl)) return ERROR_INVALID_SECURITY_DESCR_;
+            if (abs.Dacl) {
+                DWORD e = read_acl_in(abs.Dacl, out.dacl);
+                if (e) return e == 8u ? e : ERROR_INVALID_SECURITY_DESCR_;
+            }
         }
         if (abs.Control & SE_SACL_PRESENT_) {
             out.sacl_present = true;
             out.sacl_protected = (abs.Control & SE_SACL_PROTECTED_) != 0;
-            if (abs.Sacl && read_acl_in(abs.Sacl, out.sacl)) return ERROR_INVALID_SECURITY_DESCR_;
+            if (abs.Sacl) {
+                DWORD e = read_acl_in(abs.Sacl, out.sacl);
+                if (e) return e == 8u ? e : ERROR_INVALID_SECURITY_DESCR_;
+            }
         }
     }
     return 0;

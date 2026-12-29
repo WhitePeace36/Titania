@@ -11,6 +11,8 @@
  */
 #include "titania.h"
 #include "netlist.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include <netdb.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,24 +74,35 @@ static WINAPI BOOL tt_IsNetworkAlive(DWORD *flags)
 static WINAPI BOOL tt_IsDestinationReachableA(const char *dest, QOCINFO_ *qoc)
 {
     if (!dest) return reachable(nullptr, qoc);
-    if (!tt_safe_cstrnlen(dest, 4096, nullptr)) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-    int n = tt_acp_to_utf16(dest, -1, nullptr, 0);
-    WCHAR *w = n > 0 ? (WCHAR *)malloc((size_t)n * sizeof(WCHAR)) : nullptr;
-    char *u = w && tt_acp_to_utf16(dest, -1, w, n) > 0 ? tt_w2u(w, -1) : nullptr;
-    free(w);
-    if (!u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    BOOL r = reachable(u, qoc);
-    free(u);
-    return r;
+    std::string a;
+    bool oom = false;
+    if (!tt_peek_guest_astr(dest, a, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_CALL_NOT_IMPLEMENTED);
+        return FALSE;
+    }
+    std::u16string w;
+    std::string u;
+    if (!tt_acp_to_u16(a, w) || !tt_u16_to_utf8(w, u)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return reachable(u.c_str(), qoc);
 }
 static WINAPI BOOL tt_IsDestinationReachableW(const WCHAR *dest, QOCINFO_ *qoc)
 {
     if (!dest) return reachable(nullptr, qoc);
-    if (!tt_safe_cwcsnlen(dest, 4096, nullptr)) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-    char *u = tt_w2u(dest, -1);
-    BOOL r = reachable(u, qoc);
-    free(u);
-    return r;
+    std::u16string w;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(dest, w, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_CALL_NOT_IMPLEMENTED);
+        return FALSE;
+    }
+    std::string u;
+    if (!tt_u16_to_utf8(w, u)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return reachable(u.c_str(), qoc);
 }
 
 TT_EXPORTS("sensapi", sensapi, TT_X(IsNetworkAlive), TT_X(IsDestinationReachableA), TT_X(IsDestinationReachableW))

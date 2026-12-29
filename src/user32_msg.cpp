@@ -6,7 +6,9 @@
 #include "util/k32_alloc.h"
 #include "util/box_vec.h"
 #include "util/code_ptr.h"
+#include "util/guest_probe.h"
 #include "util/take_msg.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include <list>
 #include <new>
@@ -1309,20 +1311,62 @@ static WINAPI int tt_TitaniaDmabufTest(int what, const void *table, UINT size, c
 {
     if (!test_hooks_on()) return -1;
     if (what == 0) return tt_wl_test_dmabuf_feedback(table, size, a, na, b, nb, (tt_dmabuf_fmt *)out, max);
-    if (what == 2) { uint64_t m = 0; if (a && na >= sizeof m) memcpy(&m, a, sizeof m); tt_wl_test_dmabuf_scanout((int)size, m); return 0; }
-    if (what == 4) return out && max >= 9 && tt_xp_owner_info((HWND)(uintptr_t)size, (uint64_t *)out) ? 0 : -1;
+    if (what == 2) {
+        uint64_t m = 0;
+        if (a && na >= sizeof m && !tt_probe_peek_copy(&m, a, sizeof m)) return -1;
+        tt_wl_test_dmabuf_scanout((int)size, m);
+        return 0;
+    }
+    if (what == 4) {
+        uint64_t info[9] = {};
+        return out && max >= 9 && tt_xp_owner_info((HWND)(uintptr_t)size, info) &&
+               tt_probe_poke_copy(out, info, sizeof info) ? 0 : -1;
+    }
     if (what == 5) { tt_window *w = tt_window_get((HWND)(uintptr_t)size); return w ? tt_wl_remote_blocked(w) : -1; }
     if (what == 6) return tt_xp_owner_sndbuf((HWND)(uintptr_t)size, (int)na) ? 0 : -1;
     if (what == 7) return tt_xp_explicit_sync() && tt_wl_syncobj_available();
-    if ((what != 1 && what != 3) || size > TT_XP_MAX_FORMATS || (size && !table) || (what == 1 && (max < 0 || (UINT)max < na)) || (what == 3 && !b)) return -1;
+    if ((what != 1 && what != 3) || size > TT_XP_MAX_FORMATS || (size && !table) || (na && !a) ||
+        (what == 1 && (max < 0 || (UINT)max < na || (na && !out))) || (what == 3 && !b))
+        return -1;
+    std::vector<tt_dmabuf_fmt> tbl;
+    if (size) {
+        size_t tbytes = 0;
+        if (!tt::checked_mul((size_t)size, sizeof(tt_dmabuf_fmt), &tbytes) || !tt::try_vec_grow(tbl, size))
+            return -1;
+        tbl.resize(size);
+        if (!tt_probe_peek_copy(tbl.data(), table, tbytes)) return -1;
+    }
+    std::vector<uint64_t> mods_in;
+    if (na) {
+        size_t abytes = 0;
+        if (!tt::checked_mul((size_t)na, sizeof(uint64_t), &abytes) || !tt::try_vec_grow(mods_in, na))
+            return -1;
+        mods_in.resize(na);
+        if (!tt_probe_peek_copy(mods_in.data(), a, abytes)) return -1;
+    }
+    uint64_t sw[2] = {};
+    if (what == 3 && !tt_probe_peek_copy(sw, b, sizeof sw)) return -1;
+    std::vector<uint64_t> mods_out;
+    if (what == 1 && na) {
+        size_t obytes = 0;
+        if (!tt::checked_mul((size_t)na, sizeof(uint64_t), &obytes) || !tt_probe_write(out, obytes) ||
+            !tt::try_vec_grow(mods_out, na))
+            return -1;
+        mods_out.resize(na);
+    }
     static tt_xp_formats f;
     static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
-    tt::ScopedLock lock(l);
-    f.count = size;
-    if (size && table) memcpy(f.f, table, size * sizeof f.f[0]);
-    if (what == 3) { uint64_t sw[2]; memcpy(sw, b, sizeof sw); return tt_xp_suboptimal(&f, nb, (const uint64_t *)a, na, sw[0], sw[1] != 0); }
-    uint32_t nscan = 0;
-    uint32_t n = tt_xp_pick_modifiers(&f, nb, (const uint64_t *)a, na, (uint64_t *)out, &nscan);
+    uint32_t nscan = 0, n = 0;
+    int sub = 0;
+    {
+        tt::ScopedLock lock(l);
+        f.count = size;
+        if (size) memcpy(f.f, tbl.data(), (size_t)size * sizeof f.f[0]);
+        if (what == 3) sub = tt_xp_suboptimal(&f, nb, mods_in.data(), na, sw[0], sw[1] != 0) ? 1 : 0;
+        else n = tt_xp_pick_modifiers(&f, nb, mods_in.data(), na, mods_out.data(), &nscan);
+    }
+    if (what == 3) return sub;
+    if (n && !tt_probe_poke_copy(out, mods_out.data(), (size_t)n * sizeof(uint64_t))) return -1;
     return (int)(n | (nscan << 16));
 }
 static WINAPI DWORD tt_GetMessagePos(void) { return (DWORD)(uint16_t)last_msg_pt.x | ((DWORD)(uint16_t)last_msg_pt.y << 16); }

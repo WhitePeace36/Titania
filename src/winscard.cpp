@@ -149,13 +149,18 @@ static bool read_multi_ansi(LPCSTR ms, std::vector<std::string> &out)
     if (!ms) return true;
     const char *p = ms;
     for (;;) {
-        size_t len = 0;
-        if (!tt_safe_cstrnlen(p, 4096, &len)) return false;
-        if (len == 0) return true;
-        if (!tt::try_vec_grow(out, out.size() + 1)) return false;
-        std::string a(p, len);
-        out.push_back(tt_u16_to_utf8(tt_acp_to_u16(a)));
-        p += len + 1;
+        std::string a;
+        if (!tt_peek_guest_astr(p, a)) { out.clear(); return false; }
+        if (a.empty()) return true;
+        std::u16string w;
+        std::string u;
+        if (!tt_acp_to_u16(a, w) || !tt_u16_to_utf8(w, u) || !tt::try_vec_grow(out, out.size() + 1)) {
+            out.clear();
+            return false;
+        }
+        out.push_back(std::move(u));
+        if ((uintptr_t)p > UINTPTR_MAX - (a.size() + 1u)) { out.clear(); return false; }
+        p += a.size() + 1u;
     }
 }
 
@@ -165,16 +170,19 @@ static bool read_multi_wide(LPCWSTR ms, std::vector<std::string> &out)
     if (!ms) return true;
     const WCHAR *p = ms;
     for (;;) {
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(p, 4096, &len)) return false;
-        if (len == 0) return true;
-        int need = tt_utf16_to_utf8(p, (int)len, nullptr, 0);
-        if (need < 0) return false;
-        if (!tt::try_vec_grow(out, out.size() + 1)) return false;
-        std::string s((size_t)need, '\0');
-        if (need > 0) tt_utf16_to_utf8(p, (int)len, s.data(), need);
+        std::u16string w;
+        if (!tt_peek_guest_wstr(p, w)) { out.clear(); return false; }
+        if (w.empty()) return true;
+        std::string s;
+        if (!tt_u16_to_utf8(w, s) || !tt::try_vec_grow(out, out.size() + 1)) {
+            out.clear();
+            return false;
+        }
         out.push_back(std::move(s));
-        p += len + 1;
+        size_t step_bytes = 0;
+        if (!tt::checked_mul(w.size() + 1u, sizeof(WCHAR), &step_bytes) ||
+            (uintptr_t)p > UINTPTR_MAX - step_bytes) { out.clear(); return false; }
+        p += w.size() + 1u;
     }
 }
 
