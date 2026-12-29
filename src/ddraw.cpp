@@ -1904,24 +1904,32 @@ static void subclass_install(DirectDraw *d, HWND h)
             e->active = true;
             return;
         }
+        if (!tt::try_vec_grow(g_subclasses, g_subclasses.size() + 1)) return;
         g_subclasses.push_back({ h, orig, ansi, d, true, false, false });
         inserted = true;
     }
     LONG_PTR prev = swlp(h, GWLP_WNDPROC_, (LONG_PTR)ddraw_wndproc);
-    Guard g;
-    SubclassEntry *e = find_subclass_locked(h);
-    if (!prev) {
-        if (inserted && e && e->dd == d && e->orig == orig)
-            g_subclasses.erase(g_subclasses.begin() + (e - g_subclasses.data()));
-        return;
+    bool restore_prev = false;
+    {
+        Guard g;
+        SubclassEntry *e = find_subclass_locked(h);
+        if (!prev) {
+            if (inserted && e && e->dd == d && e->orig == orig)
+                g_subclasses.erase(g_subclasses.begin() + (e - g_subclasses.data()));
+            return;
+        }
+        bool prev_self = tt_builtin_thunk_target((const void *)prev) == (const void *)ddraw_wndproc;
+        if (e) {
+            if (!prev_self) e->orig = prev;
+            if (inserted || !e->dd) { e->dd = d; e->active = true; }
+        } else if (!prev_self) {
+            if (tt::try_vec_grow(g_subclasses, g_subclasses.size() + 1))
+                g_subclasses.push_back({ h, prev, ansi, d, true, false, false });
+            else
+                restore_prev = true;
+        }
     }
-    bool prev_self = tt_builtin_thunk_target((const void *)prev) == (const void *)ddraw_wndproc;
-    if (e) {
-        if (!prev_self) e->orig = prev;
-        if (inserted || !e->dd) { e->dd = d; e->active = true; }
-    } else if (!prev_self) {
-        g_subclasses.push_back({ h, prev, ansi, d, true, false, false });
-    }
+    if (restore_prev) swlp(h, GWLP_WNDPROC_, prev);
 }
 
 static void subclass_remove(DirectDraw *d, HWND h, bool destroying_dd)
@@ -3213,17 +3221,18 @@ HRESULT fill(Surface *dst, const RECT &r, DWORD value, DWORD keep = 0)
     return DD_OK;
 }
 /* the rectangles a blit to s may touch (surface coordinates), from its clipper; false: no clipper */
-bool clip_list(Surface *s, std::vector<RECT> &out)
+bool clip_list(Surface *s, std::vector<RECT> &out, bool *oom = nullptr)
 {
+    if (oom) *oom = false;
     out.clear();
     if (!s->clip) return false;
     std::vector<RECT> rs;
-    if (!s->clip->clip_rects(rs)) return false;
+    if (!s->clip->clip_rects(rs, oom)) return false;
     RECT full = full_rect(s);
     if (s->clip->hwnd && !is_primary_chain(s)) {   /* a window clipper on an offscreen surface: its client size from 0,0 */
         for (RECT &r : rs) { r = { 0, 0, r.right - r.left, r.bottom - r.top }; }
     }
-    if (!tt::try_vec_grow(out, rs.size())) return false;
+    if (!tt::try_vec_grow(out, rs.size())) { if (oom) *oom = true; return false; }
     for (const RECT &r : rs) { RECT c = rect_and(r, full); if (!rect_empty(c)) out.push_back(c); }
     return true;
 }
@@ -3253,10 +3262,13 @@ static HRESULT WINAPI __attribute__((noinline)) do_blt_complex(
     if (dr.left >= dr.right || dr.top >= dr.bottom) return DDERR_INVALIDRECT;
     if (dst->clip && !dst->clip->hwnd && !dst->clip->has_list) return DDERR_NOCLIPLIST;
     std::vector<RECT> clips;
-    bool clipped = clip_list(dst, clips);
+    bool clip_oom = false;
+    bool clipped = clip_list(dst, clips, &clip_oom);
+    if (clip_oom) return DDERR_OUTOFMEMORY;
     RECT full = full_rect(dst);
     if (!clipped) {
         if (dr.left < 0 || dr.top < 0 || dr.right > full.right || dr.bottom > full.bottom) return DDERR_INVALIDRECT;
+        if (!tt::try_vec_grow(clips, 1)) return DDERR_OUTOFMEMORY;
         clips.push_back(dr);
     }
     const bool zbuf = dst->desc.caps.dwCaps & DDSCAPS_ZBUFFER;
@@ -3451,9 +3463,10 @@ HRESULT SurfIface::qi_from(const GUID &iid, void **out, void *caller)
 ULONG SurfIface::AddRef() { return surf_iface_addref(s, ver); }
 ULONG SurfIface::Release() { return surf_iface_release(s, ver); }
 
-static void collect_manual_flip_chain(Surface *front, std::vector<Surface *> &ch)
+static bool collect_manual_flip_chain(Surface *front, std::vector<Surface *> &ch)
 {
     ch.clear();
+    if (!tt::try_vec_grow(ch, 1)) return false;
     ch.push_back(front);
     /* Follow outgoing non-zbuffer attachments forward from front. */
     for (;;) {
@@ -3461,6 +3474,7 @@ static void collect_manual_flip_chain(Surface *front, std::vector<Surface *> &ch
         for (Surface *c : cur->attached)
             if (!(c->desc.caps.dwCaps & DDSCAPS_ZBUFFER) && std::find(ch.begin(), ch.end(), c) == ch.end()) { next = c; break; }
         if (!next) break;
+        if (!tt::try_vec_grow(ch, ch.size() + 1)) return false;
         ch.push_back(next);
     }
     /* Follow incoming non-zbuffer parent links backward from front so a chain
@@ -3470,9 +3484,11 @@ static void collect_manual_flip_chain(Surface *front, std::vector<Surface *> &ch
         for (Surface *p : cur->parents)
             if (!(p->desc.caps.dwCaps & DDSCAPS_ZBUFFER) && std::find(ch.begin(), ch.end(), p) == ch.end()) { prev = p; break; }
         if (!prev) break;
+        if (!tt::try_vec_grow(ch, ch.size() + 1)) return false;
         ch.push_back(prev);
         cur = prev;
     }
+    return true;
 }
 HRESULT SurfIface::AddAttachedSurface(void *p)
 {
@@ -3823,7 +3839,7 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
             if (s != r->chain[0]) return DDERR_NOTFLIPPABLE;   /* only the front buffer flips */
             chp = &r->chain;
         } else if ((s->desc.caps.dwCaps & (DDSCAPS_FLIP | DDSCAPS_FRONTBUFFER)) == (DDSCAPS_FLIP | DDSCAPS_FRONTBUFFER)) {
-            collect_manual_flip_chain(s, manual_ch);
+            if (!collect_manual_flip_chain(s, manual_ch)) return DDERR_OUTOFMEMORY;
             if (manual_ch.size() < 2) return DDERR_NOTFLIPPABLE;
             chp = &manual_ch;
         } else {
@@ -3932,28 +3948,29 @@ HRESULT SurfIface::GetFlipStatus(DWORD flags)
     if (!(s->desc.caps.dwCaps & DDSCAPS_FLIP)) return DDERR_NOTFLIPPABLE;
     return DD_OK;
 }
-HRESULT SurfIface::GetCaps(DDSCAPS2 *caps)
+HRESULT TT_NOSP SurfIface::GetCaps(DDSCAPS2 *caps)
 {
     size_t csz = ver >= 4 ? sizeof(DDSCAPS2) : sizeof(DWORD);
     if (!caps || !dd_writable(caps, csz)) return DDERR_INVALIDPARAMS;
     DDSCAPS2 out_c;
     { Guard g; out_c = s->desc.caps; }
-    if (ver >= 4) tt_block_move(caps, &out_c, sizeof(DDSCAPS2));
-    else caps->dwCaps = out_c.dwCaps;
-    return DD_OK;
+    return dd_writable(caps, csz) && tt_poke_copy_raw(caps, &out_c, csz) ? DD_OK : DDERR_INVALIDPARAMS;
 }
 HRESULT SurfIface::GetClipper(void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return DDERR_INVALIDPARAMS;
-    *out = nullptr;
-    void *res = nullptr;
+    if (!tt_poke(out, (void *)nullptr)) return DDERR_INVALIDPARAMS;
+    Clipper *got = nullptr;
     {
         Guard g;
         if (!s->clip) return DDERR_NOCLIPPERATTACHED;
         s->clip->AddRef();
-        res = static_cast<IClip *>(s->clip);
+        got = s->clip;
     }
-    *out = res;
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)static_cast<IClip *>(got))) {
+        got->Release();
+        return DDERR_INVALIDPARAMS;
+    }
     return DD_OK;
 }
 HRESULT SurfIface::SetClipper(void *p)
@@ -3981,16 +3998,12 @@ HRESULT SurfIface::GetColorKey(DWORD flags, DDCOLORKEY *key)
         if (!(s->desc.dwFlags & f)) return DDERR_NOCOLORKEY;
         out_k = f == DDSD_CKSRCBLT ? s->desc.ckSrcBlt : f == DDSD_CKDESTBLT ? s->desc.ckDestBlt : f == DDSD_CKSRCOVERLAY ? s->desc.ckSrcOverlay : s->desc.ckDestOverlay;
     }
-    *key = out_k;
-    return DD_OK;
+    return tt_mem_writable(key, sizeof(out_k)) && tt_poke_copy(key, &out_k, sizeof(out_k)) ? DD_OK : DDERR_INVALIDPARAMS;
 }
 HRESULT SurfIface::SetColorKey(DWORD flags, DDCOLORKEY *key)
 {
     DDCOLORKEY k = {};
-    if (key) {
-        if (!tt_mem_readable(key, sizeof(DDCOLORKEY))) return DDERR_INVALIDPARAMS;
-        memcpy(&k, key, sizeof(DDCOLORKEY));
-    }
+    if (key && !tt_peek_copy(&k, key, sizeof(DDCOLORKEY))) return DDERR_INVALIDPARAMS;
     Guard g;
     DWORD which = flags & ~DDCKEY_COLORSPACE;
     DWORD f = which == DDCKEY_SRCBLT ? DDSD_CKSRCBLT : which == DDCKEY_DESTBLT ? DDSD_CKDESTBLT :
@@ -4867,12 +4880,16 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_poke(out, (void *)nullptr)) return E_POINTER;
+        GUID g;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid != IID_IUnknown && *piid != IID_IDirect3DDevice7) return E_NOINTERFACE;
+        if (!piid || !tt_peek_copy(&g, piid, sizeof g)) return E_POINTER;
+        if (g != IID_IUnknown && g != IID_IDirect3DDevice7) return E_NOINTERFACE;
         AddRef();
-        *out = static_cast<IDev7 *>(this);
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)static_cast<IDev7 *>(this))) {
+            Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     static void WINAPI __attribute__((noinline, cold)) destroy_last(Device7 *dev)
@@ -6560,7 +6577,7 @@ template <class B> HRESULT DDImpl<B>::FlipToGDISurface()
         if (!p->chain.empty()) {
             chp = &p->chain;
         } else if (p->desc.caps.dwCaps & DDSCAPS_FRONTBUFFER) {
-            collect_manual_flip_chain(p, manual_ch);
+            if (!collect_manual_flip_chain(p, manual_ch)) return DDERR_OUTOFMEMORY;
             if (manual_ch.size() >= 2) chp = &manual_ch;
         }
         if (!chp) return DDERR_NOTFLIPPABLE;
@@ -6573,10 +6590,24 @@ template <class B> HRESULT DDImpl<B>::FlipToGDISurface()
         if (d->gdi_surface && d->gdi_surface != p) {
             auto it = std::find(ch.begin(), ch.end(), d->gdi_surface);
             if (it != ch.end()) {
-                size_t shift = (size_t)(it - ch.begin());
-                std::vector<Storage *> orig(ch.size());
-                for (size_t i = 0; i < ch.size(); i++) orig[i] = ch[i]->st;
-                for (size_t i = 0; i < ch.size(); i++) { ch[i]->st = orig[(i + shift) % ch.size()]; ch[i]->uniq++; }
+                size_t n = ch.size(), shift = (size_t)(it - ch.begin());
+                if (shift > 0) {
+                    size_t a = n, b = shift;
+                    while (b) { size_t t = a % b; a = b; b = t; }
+                    for (size_t c = 0; c < a; c++) {
+                        Storage *saved = ch[c]->st;
+                        size_t dst = c;
+                        for (;;) {
+                            size_t src = dst + shift;
+                            if (src >= n) src -= n;
+                            if (src == c) break;
+                            ch[dst]->st = ch[src]->st;
+                            dst = src;
+                        }
+                        ch[dst]->st = saved;
+                    }
+                }
+                for (size_t i = 0; i < n; i++) ch[i]->uniq++;
             }
             d->gdi_surface = p;
         }
@@ -7077,8 +7108,15 @@ DirectDraw *dd_new(int init_ver = 1)
     d->d3d3.d = d; d->d3d7.d = d;
     d->is_dd7 = (init_ver == 7);
     *dd_ref_ptr(d, init_ver) = 1;
-    Guard g;
-    g_ddraws.push_back(d);
+    bool ok = false;
+    {
+        Guard g;
+        if (tt::try_vec_grow(g_ddraws, g_ddraws.size() + 1)) {
+            g_ddraws.push_back(d);
+            ok = true;
+        }
+    }
+    if (!ok) { delete d; return nullptr; }
     return d;
 }
 
@@ -7090,42 +7128,55 @@ HRESULT WINAPI tt_DirectDrawCreate(GUID *guid, void **out, void *outer)
 {
     if (outer) return CLASS_E_NOAGGREGATION;
     if (!out || !tt_mem_writable(out, sizeof(void *))) return DDERR_INVALIDPARAMS;
-    *out = nullptr;
+    if (!tt_poke(out, (void *)nullptr)) return DDERR_INVALIDPARAMS;
     if (guid && guid != DDCREATE_HARDWAREONLY && guid != DDCREATE_EMULATIONONLY) return DDERR_INVALIDDIRECTDRAWGUID;
     w32_load();
     DirectDraw *d = dd_new();
     if (!d) return DDERR_OUTOFMEMORY;
     d->emulation_only = (guid == DDCREATE_EMULATIONONLY);
     d->hardware_only = (guid == DDCREATE_HARDWAREONLY);
-    *out = dd_iface(d, 1);
+    void *iface = dd_iface(d, 1);
+    if (!tt_mem_writable(out, sizeof(void *)) || !tt_poke(out, iface)) {
+        dd_iface_release(d, 1);
+        return DDERR_INVALIDPARAMS;
+    }
     return DD_OK;
 }
 HRESULT WINAPI tt_DirectDrawCreateEx(GUID *guid, void **out, const GUID *iid, void *outer)
 {
     if (outer) return CLASS_E_NOAGGREGATION;
     if (!out || !tt_mem_writable(out, sizeof(void *))) return DDERR_INVALIDPARAMS;
-    *out = nullptr;
-    if (!iid || !tt_mem_readable(iid, sizeof(GUID)) || !(*iid == IID_IDirectDraw7)) return DDERR_INVALIDPARAMS;
+    if (!tt_poke(out, (void *)nullptr)) return DDERR_INVALIDPARAMS;
+    GUID giid;
+    if (!iid || !tt_peek_copy(&giid, iid, sizeof giid) || !(giid == IID_IDirectDraw7)) return DDERR_INVALIDPARAMS;
     if (guid && guid != DDCREATE_HARDWAREONLY && guid != DDCREATE_EMULATIONONLY) return DDERR_INVALIDDIRECTDRAWGUID;
     w32_load();
     DirectDraw *d = dd_new(7);
     if (!d) return DDERR_OUTOFMEMORY;
     d->emulation_only = (guid == DDCREATE_EMULATIONONLY);
     d->hardware_only = (guid == DDCREATE_HARDWAREONLY);
-    *out = dd_iface(d, 7);
+    void *iface = dd_iface(d, 7);
+    if (!tt_mem_writable(out, sizeof(void *)) || !tt_poke(out, iface)) {
+        dd_iface_release(d, 7);
+        return DDERR_INVALIDPARAMS;
+    }
     return DD_OK;
 }
 HRESULT WINAPI tt_DirectDrawCreateClipper(DWORD flags, void **out, void *outer)
 {
     if (outer) return CLASS_E_NOAGGREGATION;
     if (!out || !tt_mem_writable(out, sizeof(void *))) return DDERR_INVALIDPARAMS;
-    *out = nullptr;
+    if (!tt_poke(out, (void *)nullptr)) return DDERR_INVALIDPARAMS;
     if (flags) return DDERR_INVALIDPARAMS;
     w32_load();
     Clipper *c = clipper_new();
     if (!c) return DDERR_OUTOFMEMORY;
     if (!c->publish()) { delete c; return DDERR_OUTOFMEMORY; }
-    *out = static_cast<IClip *>(c);
+    void *iface = static_cast<IClip *>(c);
+    if (!tt_mem_writable(out, sizeof(void *)) || !tt_poke(out, iface)) {
+        c->Release();
+        return DDERR_INVALIDPARAMS;
+    }
     return DD_OK;
 }
 struct dd_enum_strings_a {

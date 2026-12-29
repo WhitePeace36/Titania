@@ -495,8 +495,43 @@ static void test_ddraw(void)
         sz = sizeof(rgn_out);
         hr = ((HRESULT (WINAPI *)(void *, RECT *, void *, DWORD *))VTBL(clip)[3])(clip, NULL, g_ro, &sz);
         CHECK(FAILED(hr), "Clipper::GetClipList(RO rgn)");
+        if (rgb32_surf) {
+            /* SetClipper = slot 28, GetCaps = slot 14, GetClipper = slot 15, GetColorKey = slot 16, SetColorKey = slot 29 */
+            hr = ((HRESULT (WINAPI *)(void *, void *))VTBL(rgb32_surf)[28])(rgb32_surf, clip);
+            CHECK(SUCCEEDED(hr), "SurfIface::SetClipper hr=0x%08lx", (unsigned long)hr);
+            ULONG r_before = ((ULONG (WINAPI *)(void *))VTBL(clip)[1])(clip);
+            ((ULONG (WINAPI *)(void *))VTBL(clip)[2])(clip);
+            void **c_bad = (void **)straddle_ptr(sizeof(void *));
+            hr = ((HRESULT (WINAPI *)(void *, void **))VTBL(rgb32_surf)[15])(rgb32_surf, c_bad);
+            CHECK(FAILED(hr) && straddle_untouched(sizeof(void *)), "SurfIface::GetClipper(straddle RO)");
+            ULONG r_after = ((ULONG (WINAPI *)(void *))VTBL(clip)[1])(clip);
+            ((ULONG (WINAPI *)(void *))VTBL(clip)[2])(clip);
+            CHECK(r_after == r_before, "SurfIface::GetClipper(RO) no ref leak (%lu vs %lu)", (unsigned long)r_after, (unsigned long)r_before);
+            hr = ((HRESULT (WINAPI *)(void *, void *))VTBL(rgb32_surf)[14])(rgb32_surf, straddle_ptr(16));
+            CHECK(FAILED(hr) && straddle_untouched(16), "SurfIface::GetCaps(straddle RO)");
+            hr = ((HRESULT (WINAPI *)(void *, DWORD, void *))VTBL(rgb32_surf)[29])(rgb32_surf, 8 /* DDCKEY_SRCBLT */, g_na);
+            CHECK(FAILED(hr), "SurfIface::SetColorKey(NA)");
+            DWORD ck[2] = { 0x11, 0x22 };
+            hr = ((HRESULT (WINAPI *)(void *, DWORD, void *))VTBL(rgb32_surf)[29])(rgb32_surf, 8 /* DDCKEY_SRCBLT */, ck);
+            CHECK(SUCCEEDED(hr), "SurfIface::SetColorKey valid");
+            hr = ((HRESULT (WINAPI *)(void *, DWORD, void *))VTBL(rgb32_surf)[16])(rgb32_surf, 8 /* DDCKEY_SRCBLT */, straddle_ptr(8));
+            CHECK(FAILED(hr) && straddle_untouched(8), "SurfIface::GetColorKey(straddle RO)");
+            ((HRESULT (WINAPI *)(void *, void *))VTBL(rgb32_surf)[28])(rgb32_surf, NULL);
+        }
         ((ULONG (WINAPI *)(void *))VTBL(clip)[2])(clip);
     }
+
+    /* Factory exports with straddle RO out / NA iid */
+    CHECK(FAILED(pCreate(NULL, (void **)straddle_ptr(sizeof(void *)), NULL)) && straddle_untouched(sizeof(void *)),
+          "DirectDrawCreate(straddle RO)");
+    CHECK(FAILED(pCreateEx(NULL, (void **)straddle_ptr(sizeof(void *)), &MY_IID_IDirectDraw7, NULL)) && straddle_untouched(sizeof(void *)),
+          "DirectDrawCreateEx(straddle RO)");
+    {
+        void *dd_na = (void *)(uintptr_t)0xdeadbeef;
+        CHECK(FAILED(pCreateEx(NULL, &dd_na, (const GUID *)g_na, NULL)) && dd_na == NULL, "DirectDrawCreateEx(NA iid)");
+    }
+    CHECK(FAILED(pCreateClipper(0, (void **)straddle_ptr(sizeof(void *)), NULL)) && straddle_untouched(sizeof(void *)),
+          "DirectDrawCreateClipper(straddle RO)");
 
     if (pal_surf) ((ULONG (WINAPI *)(void *))VTBL(pal_surf)[2])(pal_surf);
     if (rgb32_surf) ((ULONG (WINAPI *)(void *))VTBL(rgb32_surf)[2])(rgb32_surf);
@@ -642,6 +677,9 @@ static void test_d3dcompiler(void)
     typedef HRESULT (WINAPI *trace_off_t)(const void *, SIZE_T, UINT, SIZE_T, SIZE_T, SIZE_T *, SIZE_T *);
     typedef HRESULT (WINAPI *disreg_t)(const void *, SIZE_T, UINT, const char *, SIZE_T, SIZE_T, SIZE_T *, void **);
     typedef HRESULT (WINAPI *dis10eff_t)(void *, UINT, void **);
+    typedef HRESULT (WINAPI *preproc_t)(const void *, SIZE_T, const char *, const MY_SHADER_MACRO *, void *, void **, void **);
+    typedef HRESULT (WINAPI *disasm_t)(const void *, SIZE_T, UINT, const char *, void **);
+    typedef HRESULT (WINAPI *dis11tr_t)(const void *, SIZE_T, void *, UINT, UINT, UINT, void **);
 
     compile_t pCompile = (compile_t)(void *)GetProcAddress(hm, "D3DCompile");
     reflect_t pReflect = (reflect_t)(void *)GetProcAddress(hm, "D3DReflect");
@@ -650,6 +688,9 @@ static void test_d3dcompiler(void)
     trace_off_t pTraceOff = (trace_off_t)(void *)GetProcAddress(hm, "D3DGetTraceInstructionOffsets");
     disreg_t pDisReg = (disreg_t)(void *)GetProcAddress(hm, "D3DDisassembleRegion");
     dis10eff_t pDis10Eff = (dis10eff_t)(void *)GetProcAddress(hm, "D3DDisassemble10Effect");
+    preproc_t pPreproc = (preproc_t)(void *)GetProcAddress(hm, "D3DPreprocess");
+    disasm_t pDisasm = (disasm_t)(void *)GetProcAddress(hm, "D3DDisassemble");
+    dis11tr_t pDis11Tr = (dis11tr_t)(void *)GetProcAddress(hm, "D3DDisassemble11Trace");
 
     CHECK(pCompile && pReflect && pGetInSig && pStrip && pTraceOff && pDisReg && pDis10Eff, "d3dcompiler exports");
     if (!pCompile) return;
@@ -699,6 +740,25 @@ static void test_d3dcompiler(void)
         hr = pDisReg(bc, bcsz, 0, NULL, 0, 1, (SIZE_T *)g_ro, &disb);
         CHECK(FAILED(hr), "H43-GFX-04: D3DDisassembleRegion(RO finish_offset)");
         if (disb) ((ULONG (WINAPI *)(void *))VTBL(disb)[2])(disb);
+
+        if (pDisasm) {
+            st_out = (void **)straddle_ptr(sizeof(void *));
+            hr = pDisasm(bc, bcsz, 0, NULL, st_out);
+            CHECK(FAILED(hr) && straddle_untouched(sizeof(void *)), "D3DDisassemble(straddle RO)");
+            void *db = (void *)(uintptr_t)0xdeadbeef;
+            hr = pDisasm(bc, bcsz, 0, (const char *)g_na, &db);
+            CHECK(FAILED(hr) && db == NULL, "D3DDisassemble(NA comments)");
+        }
+        if (pPreproc) {
+            st_out = (void **)straddle_ptr(sizeof(void *));
+            hr = pPreproc(src, strlen(src), "t.hlsl", defs, NULL, st_out, NULL);
+            CHECK(FAILED(hr) && straddle_untouched(sizeof(void *)), "D3DPreprocess(straddle RO)");
+        }
+        if (pDis11Tr) {
+            st_out = (void **)straddle_ptr(sizeof(void *));
+            hr = pDis11Tr(bc, bcsz, NULL, 0, 1, 0, st_out);
+            CHECK(hr == E_POINTER && straddle_untouched(sizeof(void *)), "D3DDisassemble11Trace(straddle RO)");
+        }
 
         ((ULONG (WINAPI *)(void *))VTBL(code)[2])(code);
     }

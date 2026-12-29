@@ -664,19 +664,22 @@ void run_one_rumble_job(const RumbleJob &j)
             do { w = write(j.fd, &e, sizeof e); } while (w < 0 && errno == EINTR);
         }
     }
-    pthread_mutex_lock(&xi.lock);
-    Pad *p = j.p;
-    p->ff_busy = false;
-    bool kick = false;
-    if (!p->closed) {
-        if (stop) p->ff_armed_at = 0;
-        else if (!ok) p->ff_sent = false;
-        else { p->ff_id = new_id; p->ff_armed_at = now_ms(); }
-        kick = p->ff_pend && xi.wake >= 0;
+    int wake_fd = -1;
+    Pad *dead = nullptr;
+    {
+        tt::ScopedLock lk(xi.lock);
+        Pad *p = j.p;
+        p->ff_busy = false;
+        bool kick = false;
+        if (!p->closed) {
+            if (stop) p->ff_armed_at = 0;
+            else if (!ok) p->ff_sent = false;
+            else { p->ff_id = new_id; p->ff_armed_at = now_ms(); }
+            kick = p->ff_pend && xi.wake >= 0;
+        }
+        wake_fd = kick ? xi.wake : -1;
+        dead = (!--p->ff_pins && p->closed) ? p : nullptr;
     }
-    int wake_fd = kick ? xi.wake : -1;
-    Pad *dead = (!--p->ff_pins && p->closed) ? p : nullptr;
-    pthread_mutex_unlock(&xi.lock);
     if (dead) free_pad(dead);
     wake_signal(wake_fd);
 }
@@ -1829,10 +1832,10 @@ bool tt_joy_xinput_battery(uint32_t id, uint8_t *type, uint8_t *level)
     if (kick) bat_kick();
     return found;
 }
-static bool wait_bat_snapshot_locked(uint32_t id, tt_joy_battery_info *out, bool *kick, bool wait_first)
+static bool wait_bat_snapshot_locked(uint32_t id, tt_joy_battery_info *out, bool *kick)
 {
     Pad *p = by_id_locked(id);
-    if (wait_first && p && p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
+    if (p && p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + 100000000LL;
@@ -1870,13 +1873,13 @@ bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out)
             need_wake = pre_kick || wake_fd >= 0;
         }
         if (!need_wake)
-            ok = wait_bat_snapshot_locked(id, out, &kick, true);
+            ok = wait_bat_snapshot_locked(id, out, &kick);
     }
     if (need_wake) {
         wake_signal(wake_fd);
         if (pre_kick) bat_kick();
         tt::ScopedLock lk(xi.lock);
-        ok = wait_bat_snapshot_locked(id, out, &kick, true);
+        ok = wait_bat_snapshot_locked(id, out, &kick);
     }
     if (kick) bat_kick();
     return ok;

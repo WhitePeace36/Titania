@@ -1174,11 +1174,11 @@ template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const cha
 {
     if (out) {
         if (!tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
-        *out = nullptr;
+        if (!tt_poke(out, (ID3DBlob_ *)nullptr)) return E_INVALIDARG_;
     }
     if (err) {
         if (!tt_mem_writable(err, sizeof(*err))) return E_INVALIDARG_;
-        *err = nullptr;
+        if (!tt_poke(err, (ID3DBlob_ *)nullptr)) return E_INVALIDARG_;
     }
     if (!d || !out) return E_INVALIDARG_;
     if (inc && inc != STANDARD_INCLUDE && !tt_probe_com_iface(inc, 2, true)) return E_INVALIDARG_;
@@ -1211,14 +1211,14 @@ template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const cha
     ID3DBlob_ *bo = *po, *be = pe ? *pe : nullptr;
     gst->loc_s = nullptr; gst->loc_e = nullptr;
     delete gst;
-    if (bo && !tt_poke(out, bo)) {
+    if (bo && (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, bo))) {
         bo->Release();
         if (be) be->Release();
         return E_INVALIDARG_;
     }
-    if (err && be && !tt_poke(err, be)) {
+    if (err && be && (!tt_mem_writable(err, sizeof(*err)) || !tt_poke(err, be))) {
         be->Release();
-        if (bo) { ID3DBlob_ *z = nullptr; tt_poke(out, z); bo->Release(); }
+        if (bo) { if (tt_mem_writable(out, sizeof(*out))) tt_poke(out, (ID3DBlob_ *)nullptr); bo->Release(); }
         return E_INVALIDARG_;
     }
     return hr;
@@ -1235,11 +1235,7 @@ HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const c
     HRESULT snap_hr = E_INVALIDARG_;
     if (!snapshot_guest_bytes(data, size, snap, &snap_hr)) return snap_hr;
     std::string cmt;
-    if (comments) {
-        size_t clen = 0;
-        if (!tt_safe_cstrnlen(comments, 65536, &clen)) return E_INVALIDARG_;
-        cmt.assign(comments, clen);
-    }
+    if (comments && !tt_read_guest_astr(comments, cmt, SIZE_MAX)) return E_INVALIDARG_;
     std::vector<dxbc_chunk> cs;   /* (legacy SM1-3 bytecode has no container) */
     if (snap.size() >= 4 && rd32(snap.data()) == TAG_DXBC && parse_dxbc(snap.data(), snap.size(), cs) && cs.empty())
         return E_FAIL_;           /* a container without chunks (Win11 26100) */
@@ -1270,7 +1266,7 @@ HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const c
         }
     }
     if (local) {
-        if (!tt_poke(out, local)) {
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, local)) {
             local->Release();
             return E_INVALIDARG_;
         }
@@ -2691,7 +2687,7 @@ static WINAPI HRESULT tt_D3DDisassemble11Trace(const void *src, SIZE_T src_size,
                                                UINT start_step, UINT num_steps, UINT flags, ID3DBlob_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_poke(out, (ID3DBlob_ *)nullptr)) return E_POINTER;
     if (!src || src_size < 32 || !trace || !tt_probe_com_slots(trace, { 3, 8, 9, 10 }, false)) return E_INVALIDARG_;
 
     struct TraceState {
