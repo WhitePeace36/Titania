@@ -182,7 +182,11 @@ static bool dnd_route_ole(pending_ole &po)
     }
     clip_offer *c = find_offer(dnd.offer);
     if (c && !try_copy_mimes(po.cur_mimes, c->mimes)) {
-        if (dnd.ole) { wl_data_offer_accept(dnd.offer, dnd.serial, NULL); dnd.ole = NULL; }
+        if (dnd.ole) {
+            if (!po.send_leave) { po.send_leave = true; po.leave_id = dnd.id; po.leave_hwnd = dnd.ole; po.leave_pt = pt; }
+            wl_data_offer_accept(dnd.offer, dnd.serial, NULL);
+            dnd.ole = NULL;
+        }
         return false;
     }
     if (!c) po.cur_mimes.clear();
