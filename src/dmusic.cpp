@@ -1536,8 +1536,9 @@ struct DmObjectCore {
     HRESULT get_size_max(uint64_t *pcbSize)
     {
         if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(uint64_t))) return E_POINTER;
-        tt::ScopedLock l(mtx);
-        if (!put_guest(pcbSize, raw_data.size())) return E_POINTER;
+        uint64_t sz = 0;
+        { tt::ScopedLock l(mtx); sz = raw_data.size(); }
+        if (!put_guest(pcbSize, sz)) return E_POINTER;
         return S_OK;
     }
 };
@@ -1889,17 +1890,20 @@ public:
 
     HRESULT WINAPI Open(DMUS_PORTPARAMS8_ *pPortParams) override
     {
-        tt::ScopedLock l(mtx_);
-        if (open_) return DMUS_E_ALREADYOPEN_;
+        {
+            tt::ScopedLock l(mtx_);
+            if (open_) return DMUS_E_ALREADYOPEN_;
+        }
         DWORD voices = 64, cgroups = 1, ch = 2, rate = 22050, fx = 0;
         bool modified = false;
+        DMUS_PORTPARAMS8_ p = {};
+        size_t copy_sz = 0;
         if (pPortParams) {
             DWORD sz = 0;
             if (!tt_probe_peek_copy(&sz, pPortParams, sizeof(DWORD))) return E_POINTER;
             if (sz < sizeof(DMUS_PORTPARAMS7_)) return E_INVALIDARG;
-            size_t copy_sz = sz >= sizeof(DMUS_PORTPARAMS8_) ? sizeof(DMUS_PORTPARAMS8_) : sizeof(DMUS_PORTPARAMS7_);
+            copy_sz = sz >= sizeof(DMUS_PORTPARAMS8_) ? sizeof(DMUS_PORTPARAMS8_) : sizeof(DMUS_PORTPARAMS7_);
             if (!tt_mem_writable(pPortParams, copy_sz)) return E_POINTER;
-            DMUS_PORTPARAMS8_ p = {};
             if (!tt_probe_peek_copy(&p, pPortParams, copy_sz)) return E_POINTER;
             if (p.dwValidParams & DMUS_PORTPARAMS_VOICES_) {
                 if (p.dwVoices == 0 || p.dwVoices > 1000) { voices = 64; modified = true; }
@@ -1927,17 +1931,39 @@ public:
             p.dwValidParams = DMUS_PORTPARAMS_VOICES_ | DMUS_PORTPARAMS_CHANNELGROUPS_ |
                               DMUS_PORTPARAMS_AUDIOCHANNELS_ | DMUS_PORTPARAMS_SAMPLERATE_ | DMUS_PORTPARAMS_EFFECTS_;
             if (copy_sz >= sizeof(DMUS_PORTPARAMS8_)) p.dwValidParams |= DMUS_PORTPARAMS_FEATURES_;
-            if (!tt_probe_poke_copy(pPortParams, &p, copy_sz)) return E_POINTER;
         }
-        voices_ = voices;
-        channel_groups_ = cgroups;
-        audio_channels_ = ch;
-        sample_rate_ = rate;
-        effect_flags_ = fx;
-        if (engine_) { delete engine_; engine_ = nullptr; }
-        engine_ = tt_midi::create_engine(sample_rate_);
-        open_ = true;
-        active_ = false;   /* M3: re-opening after Close starts inactive */
+        tt_midi::Engine *new_eng = tt_midi::create_engine(rate);
+        tt_midi::Engine *old_eng = nullptr;
+        {
+            tt::ScopedLock l(mtx_);
+            if (open_) {
+                l.unlock();
+                delete new_eng;
+                return DMUS_E_ALREADYOPEN_;
+            }
+            voices_ = voices;
+            channel_groups_ = cgroups;
+            audio_channels_ = ch;
+            sample_rate_ = rate;
+            effect_flags_ = fx;
+            old_eng = engine_;
+            engine_ = new_eng;
+            open_ = true;
+            active_ = false;   /* M3: re-opening after Close starts inactive */
+        }
+        delete old_eng;
+        if (pPortParams && !tt_probe_poke_copy(pPortParams, &p, copy_sz)) {
+            tt_midi::Engine *drop_eng = nullptr;
+            {
+                tt::ScopedLock l(mtx_);
+                open_ = false;
+                active_ = false;
+                drop_eng = engine_;
+                engine_ = nullptr;
+            }
+            delete drop_eng;
+            return E_POINTER;
+        }
         return modified ? S_FALSE : S_OK;
     }
 
@@ -1966,11 +1992,19 @@ public:
         if (!phDownload || !tt_mem_writable(phDownload, sizeof(HANDLE))) return E_POINTER;
         if (!pbFree || !tt_mem_writable(pbFree, sizeof(BOOL))) return E_POINTER;
         if (!pvData || !tt_mem_readable(pvData, 4)) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
-        if (!tt::try_alloc_probe(64)) return E_OUTOFMEMORY;
-        if (!put_guest(phDownload, next_dl_handle_) || !put_guest(pbFree, TRUE)) return E_POINTER;
-        downloads_[next_dl_handle_++] = {};
+        uintptr_t h = 0;
+        {
+            tt::ScopedLock l(mtx_);
+            if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
+            if (!dm_map_can_insert(downloads_)) return E_OUTOFMEMORY;
+            h = next_dl_handle_++;
+            downloads_[h] = {};
+        }
+        if (!put_guest(phDownload, h) || !put_guest(pbFree, TRUE)) {
+            tt::ScopedLock l(mtx_);
+            downloads_.erase(h);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -2147,25 +2181,36 @@ public:
     HRESULT WINAPI Render(int16_t *pBuffer, DWORD dwLength, int64_t) override
     {
         if (dwLength == 0) return S_OK;
-        tt::ScopedLock l(mtx_);
-        if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
-        if (!active_) return DMUS_E_SYNTHINACTIVE_;
+        DWORD ch = 0;
+        {
+            tt::ScopedLock l(mtx_);
+            if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
+            if (!active_) return DMUS_E_SYNTHINACTIVE_;
+            ch = audio_channels_;
+        }
 
         size_t total_samples = 0, byte_len = 0;
-        if (!tt::checked_mul((size_t)dwLength, (size_t)audio_channels_, &total_samples) ||
+        if (!tt::checked_mul((size_t)dwLength, (size_t)ch, &total_samples) ||
             !tt::checked_mul(total_samples, sizeof(int16_t), &byte_len))
             return E_INVALIDARG;
         if (!pBuffer || !tt_mem_writable(pBuffer, byte_len)) return E_POINTER;
 
         /* Render in 128-frame chunks (1536 B stack, <4 KiB guard-page safe) via tt_midi::Engine */
         constexpr DWORD kChunk = 128u;
-        float tmp[kChunk * 2] = {};   /* no engine: silence */
+        float tmp[kChunk * 2];
         int16_t out[kChunk * 2];
         DWORD done = 0;
         while (done < dwLength) {
             DWORD chunk = std::min<DWORD>(dwLength - done, kChunk);
-            if (engine_) engine_->render(tmp, chunk);
-            if (audio_channels_ == 2) {
+            {
+                tt::ScopedLock l(mtx_);
+                if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
+                if (!active_) return DMUS_E_SYNTHINACTIVE_;
+                if (audio_channels_ != ch) return E_INVALIDARG;
+                memset(tmp, 0, (size_t)chunk * 2 * sizeof(float));   /* no engine: silence */
+                if (engine_) engine_->render(tmp, chunk);
+            }
+            if (ch == 2) {
                 for (DWORD i = 0; i < chunk * 2; i++) {
                     float s = tmp[i];
                     if (s > 1.0f) s = 1.0f;
@@ -2180,7 +2225,7 @@ public:
                     out[i] = (int16_t)(s * 32767.0f);
                 }
             }
-            if (!tt_probe_poke_copy(pBuffer + (size_t)done * audio_channels_, out, (size_t)chunk * audio_channels_ * sizeof *out)) return E_POINTER;
+            if (!tt_probe_poke_copy(pBuffer + (size_t)done * ch, out, (size_t)chunk * ch * sizeof *out)) return E_POINTER;
             done += chunk;
         }
         return S_OK;
@@ -2201,9 +2246,13 @@ public:
     {
         if (!pdwPriority || !tt_mem_writable(pdwPriority, sizeof(DWORD))) return E_POINTER;
         if (dwChannel >= 16) return E_INVALIDARG;
-        tt::ScopedLock l(mtx_);
-        auto it = chan_priority_.find(((uint64_t)dwChannelGroup << 4) | dwChannel);
-        if (!put_guest(pdwPriority, (it != chan_priority_.end()) ? it->second : 0x80000000u)) return E_POINTER;
+        DWORD prio = 0x80000000u;
+        {
+            tt::ScopedLock l(mtx_);
+            auto it = chan_priority_.find(((uint64_t)dwChannelGroup << 4) | dwChannel);
+            if (it != chan_priority_.end()) prio = it->second;
+        }
+        if (!put_guest(pdwPriority, prio)) return E_POINTER;
         return S_OK;
     }
 
@@ -2273,14 +2322,23 @@ public:
             return E_INVALIDARG;
         if (!dwVoice || !tt_mem_readable(dwVoice, in_bytes)) return E_POINTER;
         if (!dwVoiceState || !tt_mem_writable(dwVoiceState, out_bytes)) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        for (DWORD i = 0; i < cbVoice; i++) {
-            uint32_t voice;
-            if (!tt_probe_peek_copy(&voice, &dwVoice[i], sizeof(voice))) return E_POINTER;
-            auto it = active_voices_map_.find(voice);
-            DMUS_VOICE_STATE_ vs = {};
-            if (it != active_voices_map_.end()) { vs.bExists = TRUE; vs.spPosition = it->second; }
-            if (!put_guest(&dwVoiceState[i], vs)) return E_POINTER;
+        constexpr DWORD kChunk = 128u;
+        DWORD ids[kChunk];
+        DMUS_VOICE_STATE_ states[kChunk];
+        DWORD done = 0;
+        while (done < cbVoice) {
+            DWORD n = std::min<DWORD>(cbVoice - done, kChunk);
+            if (!tt_probe_peek_copy(ids, &dwVoice[done], (size_t)n * sizeof(DWORD))) return E_POINTER;
+            {
+                tt::ScopedLock l(mtx_);
+                for (DWORD i = 0; i < n; i++) {
+                    auto it = active_voices_map_.find(ids[i]);
+                    states[i] = {};
+                    if (it != active_voices_map_.end()) { states[i].bExists = TRUE; states[i].spPosition = it->second; }
+                }
+            }
+            if (!tt_probe_poke_copy(&dwVoiceState[done], states, (size_t)n * sizeof(DMUS_VOICE_STATE_))) return E_POINTER;
+            done += n;
         }
         return S_OK;
     }
@@ -2476,10 +2534,13 @@ public:
     HRESULT WINAPI GetDesiredBufferSize(DWORD *pdwBufferSizeInSamples) override
     {
         if (!pdwBufferSizeInSamples || !tt_mem_writable(pdwBufferSizeInSamples, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        DWORD rc = 0, total = 0;
-        if (!tt::checked_mul(sample_rate_, channels_, &rc) || !tt::checked_mul(rc, (DWORD)2u, &total))
-            return E_INVALIDARG;
+        DWORD total = 0;
+        {
+            tt::ScopedLock l(mtx_);
+            DWORD rc = 0;
+            if (!tt::checked_mul(sample_rate_, channels_, &rc) || !tt::checked_mul(rc, (DWORD)2u, &total))
+                return E_INVALIDARG;
+        }
         if (!put_guest(pdwBufferSizeInSamples, total)) return E_POINTER;
         return S_OK;
     }
@@ -2535,18 +2596,20 @@ public:
     HRESULT WINAPI TotalTime(REFERENCE_TIME *prtTime) override
     {
         if (!prtTime || !tt_mem_writable(prtTime, sizeof(REFERENCE_TIME))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
         REFERENCE_TIME max_delta = 0;
-        size_t pos = 0;
-        while (pos + sizeof(DMUS_EVENTHEADER_) <= used_) {
-            DMUS_EVENTHEADER_ h = {};
-            memcpy(&h, data_ + pos, sizeof(h));
-            if (h.rtDelta > max_delta) max_delta = h.rtDelta;
-            size_t raw_adv = 0;
-            if (!tt::checked_add((size_t)sizeof(DMUS_EVENTHEADER_), (size_t)h.cbEvent, &raw_adv) || raw_adv > SIZE_MAX - 7u) break;
-            size_t adv = (raw_adv + 7u) & ~size_t(7u);
-            if (adv == 0 || adv > used_ - pos) break;
-            pos += adv;
+        {
+            tt::ScopedLock l(mtx_);
+            size_t pos = 0;
+            while (pos + sizeof(DMUS_EVENTHEADER_) <= used_) {
+                DMUS_EVENTHEADER_ h = {};
+                memcpy(&h, data_ + pos, sizeof(h));
+                if (h.rtDelta > max_delta) max_delta = h.rtDelta;
+                size_t raw_adv = 0;
+                if (!tt::checked_add((size_t)sizeof(DMUS_EVENTHEADER_), (size_t)h.cbEvent, &raw_adv) || raw_adv > SIZE_MAX - 7u) break;
+                size_t adv = (raw_adv + 7u) & ~size_t(7u);
+                if (adv == 0 || adv > used_ - pos) break;
+                pos += adv;
+            }
         }
         if (!put_guest(prtTime, max_delta)) return E_POINTER;
         return S_OK;
@@ -2575,11 +2638,23 @@ public:
     {
         if (cb == 0) return S_OK;
         if (!lpb || !tt_mem_readable(lpb, cb)) return E_POINTER;
-        tt::ScopedLock l(mtx_);
         size_t total = 0;
         if (!tt::checked_add((size_t)sizeof(DMUS_EVENTHEADER_), (size_t)cb, &total) || total > SIZE_MAX - 7u)
             return DMUS_E_BUFFER_FULL_;
         size_t need = (total + 7u) & ~size_t(7u);
+        {
+            tt::ScopedLock l(mtx_);
+            if (need > cap_ - used_) return DMUS_E_BUFFER_FULL_;
+        }
+        uint8_t sbo[4096];
+        tt::TryBuf staged;
+        uint8_t *src = sbo;
+        if (cb > sizeof(sbo)) {
+            if (!staged.resize(cb)) return E_OUTOFMEMORY;
+            src = staged.bytes();
+        }
+        if (!tt_probe_peek_copy(src, lpb, cb)) return E_POINTER;
+        tt::ScopedLock l(mtx_);
         if (need > cap_ - used_) return DMUS_E_BUFFER_FULL_;
         if (used_ == 0) start_time_ = rt;
         DMUS_EVENTHEADER_ h = {};
@@ -2589,7 +2664,7 @@ public:
         h.dwFlags = 0;
         memset(data_ + used_, 0, need);
         memcpy(data_ + used_, &h, sizeof(h));
-        if (!tt_probe_poke_copy(data_ + used_ + sizeof(h), lpb, cb)) return E_POINTER;
+        memcpy(data_ + used_ + sizeof(h), src, cb);
         used_ += (DWORD)need;
         return S_OK;
     }
@@ -2633,37 +2708,45 @@ public:
     HRESULT WINAPI GetRawBufferPtr(BYTE **ppData) override
     {
         if (!tt_probe_out_ptr((void **)ppData)) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(ppData, data_)) return E_POINTER;
+        BYTE *d = nullptr;
+        { tt::ScopedLock l(mtx_); d = data_; }
+        if (!put_guest(ppData, d)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetStartTime(REFERENCE_TIME *prt) override
     {
         if (!prt || !tt_mem_writable(prt, sizeof(REFERENCE_TIME))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (used_ == 0) return DMUS_E_BUFFER_EMPTY_;
-        if (!put_guest(prt, start_time_)) return E_POINTER;
+        REFERENCE_TIME st = 0;
+        {
+            tt::ScopedLock l(mtx_);
+            if (used_ == 0) return DMUS_E_BUFFER_EMPTY_;
+            st = start_time_;
+        }
+        if (!put_guest(prt, st)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetUsedBytes(DWORD *pcb) override
     {
         if (!pcb || !tt_mem_writable(pcb, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pcb, used_)) return E_POINTER;
+        DWORD u = 0;
+        { tt::ScopedLock l(mtx_); u = used_; }
+        if (!put_guest(pcb, u)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetMaxBytes(DWORD *pcb) override
     {
         if (!pcb || !tt_mem_writable(pcb, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pcb, cap_)) return E_POINTER;
+        DWORD c = 0;
+        { tt::ScopedLock l(mtx_); c = cap_; }
+        if (!put_guest(pcb, c)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetBufferFormat(GUID *pGuidFormat) override
     {
         if (!pGuidFormat || !tt_mem_writable(pGuidFormat, sizeof(GUID))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pGuidFormat, format_)) return E_POINTER;
+        GUID fmt = {};
+        { tt::ScopedLock l(mtx_); fmt = format_; }
+        if (!put_guest(pGuidFormat, fmt)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetStartTime(REFERENCE_TIME rt) override
@@ -3283,8 +3366,9 @@ public:
     HRESULT WINAPI GetNumChannelGroups(DWORD *pdwChannelGroups) override
     {
         if (!pdwChannelGroups || !tt_mem_writable(pdwChannelGroups, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pdwChannelGroups, channel_groups_)) return E_POINTER;
+        DWORD cg = 0;
+        { tt::ScopedLock l(mtx_); cg = channel_groups_; }
+        if (!put_guest(pdwChannelGroups, cg)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Activate(BOOL fActive) override;
@@ -4697,8 +4781,9 @@ public:
     HRESULT WINAPI GetRepeats(DWORD *pdwRepeats) override
     {
         if (!pdwRepeats || !tt_mem_writable(pdwRepeats, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pdwRepeats, repeats_)) return E_POINTER;
+        DWORD r = 0;
+        { tt::ScopedLock l(mtx_); r = repeats_; }
+        if (!put_guest(pdwRepeats, r)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetSegment(IDirectMusicSegment8_ **ppSegment) override
@@ -4714,22 +4799,25 @@ public:
     HRESULT WINAPI GetStartTime(MUSIC_TIME_ *pmtStart) override
     {
         if (!pmtStart || !tt_mem_writable(pmtStart, sizeof(MUSIC_TIME_))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pmtStart, start_time_)) return E_POINTER;
+        MUSIC_TIME_ st = 0;
+        { tt::ScopedLock l(mtx_); st = start_time_; }
+        if (!put_guest(pmtStart, st)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetSeek(MUSIC_TIME_ *pmtSeek) override
     {
         if (!pmtSeek || !tt_mem_writable(pmtSeek, sizeof(MUSIC_TIME_))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pmtSeek, seek_)) return E_POINTER;
+        MUSIC_TIME_ sk = 0;
+        { tt::ScopedLock l(mtx_); sk = seek_; }
+        if (!put_guest(pmtSeek, sk)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetStartPoint(MUSIC_TIME_ *pmtStart) override
     {
         if (!pmtStart || !tt_mem_writable(pmtStart, sizeof(MUSIC_TIME_))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pmtStart, start_point_)) return E_POINTER;
+        MUSIC_TIME_ sp = 0;
+        { tt::ScopedLock l(mtx_); sp = start_point_; }
+        if (!put_guest(pmtStart, sp)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetTrackConfig(const GUID *rguid, DWORD, DWORD, DWORD, DWORD) override
@@ -5041,8 +5129,9 @@ public:
     HRESULT WINAPI GetLength(MUSIC_TIME_ *pmtLength) override
     {
         if (!pmtLength || !tt_mem_writable(pmtLength, sizeof(MUSIC_TIME_))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pmtLength, length_)) return E_POINTER;
+        MUSIC_TIME_ len = 0;
+        { tt::ScopedLock l(mtx_); len = length_; }
+        if (!put_guest(pmtLength, len)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetLength(MUSIC_TIME_ mtLength) override
@@ -5055,8 +5144,9 @@ public:
     HRESULT WINAPI GetRepeats(DWORD *pdwRepeats) override
     {
         if (!pdwRepeats || !tt_mem_writable(pdwRepeats, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pdwRepeats, repeats_)) return E_POINTER;
+        DWORD r = 0;
+        { tt::ScopedLock l(mtx_); r = repeats_; }
+        if (!put_guest(pdwRepeats, r)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetRepeats(DWORD dwRepeats) override
@@ -5068,8 +5158,9 @@ public:
     HRESULT WINAPI GetDefaultResolution(DWORD *pdwResolution) override
     {
         if (!pdwResolution || !tt_mem_writable(pdwResolution, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pdwResolution, resolution_)) return E_POINTER;
+        DWORD res = 0;
+        { tt::ScopedLock l(mtx_); res = resolution_; }
+        if (!put_guest(pdwResolution, res)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetDefaultResolution(DWORD dwResolution) override
@@ -5142,11 +5233,16 @@ public:
     HRESULT WINAPI GetTrackGroup(IDirectMusicTrack8_ *pTrack, DWORD *pdwGroupBits) override
     {
         if (!pTrack || !pdwGroupBits || !tt_mem_writable(pdwGroupBits, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        for (const auto &t : tracks_) {
-            if (t.track.get() == pTrack) return put_guest(pdwGroupBits, t.group) ? S_OK : E_POINTER;
+        DWORD grp = 0;
+        bool found = false;
+        {
+            tt::ScopedLock l(mtx_);
+            for (const auto &t : tracks_) {
+                if (t.track.get() == pTrack) { grp = t.group; found = true; break; }
+            }
         }
-        return DMUS_E_TRACK_NOT_FOUND_;
+        if (!found) return DMUS_E_TRACK_NOT_FOUND_;
+        return put_guest(pdwGroupBits, grp) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI InsertTrack(IDirectMusicTrack8_ *pTrack, DWORD dwGroupBits) override
     {
@@ -5331,8 +5427,9 @@ public:
     HRESULT WINAPI GetStartPoint(MUSIC_TIME_ *pmtStart) override
     {
         if (!pmtStart || !tt_mem_writable(pmtStart, sizeof(MUSIC_TIME_))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pmtStart, start_point_)) return E_POINTER;
+        MUSIC_TIME_ sp = 0;
+        { tt::ScopedLock l(mtx_); sp = start_point_; }
+        if (!put_guest(pmtStart, sp)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetLoopPoints(MUSIC_TIME_ mtStart, MUSIC_TIME_ mtEnd) override
@@ -5347,9 +5444,10 @@ public:
     {
         if (!pmtStart || !tt_mem_writable(pmtStart, sizeof(MUSIC_TIME_))) return E_POINTER;
         if (!pmtEnd || !tt_mem_writable(pmtEnd, sizeof(MUSIC_TIME_))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pmtStart, loop_start_)) return E_POINTER;
-        if (!put_guest(pmtEnd, loop_end_)) return E_POINTER;
+        MUSIC_TIME_ ls = 0, le = 0;
+        { tt::ScopedLock l(mtx_); ls = loop_start_; le = loop_end_; }
+        if (!put_guest(pmtStart, ls)) return E_POINTER;
+        if (!put_guest(pmtEnd, le)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetPChannelsUsed(DWORD dwNumPChannels, DWORD *paPChannels) override
@@ -6691,13 +6789,17 @@ public:
     HRESULT WINAPI GetPrepareTime(DWORD *pdwMilliSeconds) override
     {
         if (!pdwMilliSeconds || !tt_mem_writable(pdwMilliSeconds, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock l(mtx_); return put_guest(pdwMilliSeconds, prepare_ms_) ? S_OK : E_POINTER;
+        DWORD v = 0;
+        { tt::ScopedLock l(mtx_); v = prepare_ms_; }
+        return put_guest(pdwMilliSeconds, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetBumperLength(DWORD dwMilliSeconds) override { tt::ScopedLock l(mtx_); bumper_ms_ = dwMilliSeconds; return S_OK; }
     HRESULT WINAPI GetBumperLength(DWORD *pdwMilliSeconds) override
     {
         if (!pdwMilliSeconds || !tt_mem_writable(pdwMilliSeconds, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock l(mtx_); return put_guest(pdwMilliSeconds, bumper_ms_) ? S_OK : E_POINTER;
+        DWORD v = 0;
+        { tt::ScopedLock l(mtx_); v = bumper_ms_; }
+        return put_guest(pdwMilliSeconds, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SendPMsg(DMUS_PMSG_ *pPMSG) override
     {
@@ -6947,10 +7049,18 @@ public:
     HRESULT WINAPI GetNotificationPMsg(DMUS_NOTIFICATION_PMSG_ **ppMsg) override
     {
         if (!tt_probe_out_ptr((void **)ppMsg)) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (notif_queue_.empty()) return S_FALSE;
-        if (!put_guest(ppMsg, notif_queue_.front())) return E_POINTER;
-        notif_queue_.pop_front();
+        DMUS_NOTIFICATION_PMSG_ *msg = nullptr;
+        {
+            tt::ScopedLock l(mtx_);
+            if (notif_queue_.empty()) return S_FALSE;
+            msg = notif_queue_.front();
+            notif_queue_.pop_front();
+        }
+        if (!put_guest(ppMsg, msg)) {
+            tt::ScopedLock l(mtx_);
+            notif_queue_.push_front(msg);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI AddNotificationType(const GUID *rguid) override
@@ -7156,25 +7266,32 @@ public:
         GUID g = {};
         if (!read_guid(rguidType, g)) return E_POINTER;
         if (!pParam || dwSize == 0 || !tt_mem_writable(pParam, dwSize)) return E_POINTER;
-        tt::ScopedLock l(mtx_);
         if (tt_guid_eq(g, GUID_PerfMasterTempo_)) {
             if (dwSize < sizeof(float)) return E_INVALIDARG;
-            if (!tt_probe_poke_copy(pParam, &master_tempo_, sizeof(float))) return E_POINTER;
+            float v = 1.0f;
+            { tt::ScopedLock l(mtx_); v = master_tempo_; }
+            if (!tt_probe_poke_copy(pParam, &v, sizeof(float))) return E_POINTER;
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfMasterVolume_)) {
             if (dwSize < sizeof(LONG)) return E_INVALIDARG;
-            if (!tt_probe_poke_copy(pParam, &master_volume_, sizeof(LONG))) return E_POINTER;
+            LONG v = 0;
+            { tt::ScopedLock l(mtx_); v = master_volume_; }
+            if (!tt_probe_poke_copy(pParam, &v, sizeof(LONG))) return E_POINTER;
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfMasterGrooveLevel_)) {
             if (dwSize < 1) return E_INVALIDARG;
-            if (!tt_probe_poke_copy(pParam, &master_groove_, 1)) return E_POINTER;
+            char v = 0;
+            { tt::ScopedLock l(mtx_); v = master_groove_; }
+            if (!tt_probe_poke_copy(pParam, &v, 1)) return E_POINTER;
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfAutoDownload_)) {
             if (dwSize < sizeof(BOOL)) return E_INVALIDARG;
-            if (!tt_probe_poke_copy(pParam, &auto_download_, sizeof(BOOL))) return E_POINTER;
+            BOOL v = FALSE;
+            { tt::ScopedLock l(mtx_); v = auto_download_; }
+            if (!tt_probe_poke_copy(pParam, &v, sizeof(BOOL))) return E_POINTER;
             return S_OK;
         }
         return E_INVALIDARG;
@@ -7184,29 +7301,35 @@ public:
         GUID g = {};
         if (!read_guid(rguidType, g)) return E_POINTER;
         if (!pParam || dwSize == 0 || !tt_mem_readable(pParam, dwSize)) return E_POINTER;
-        tt::ScopedLock l(mtx_);
         if (tt_guid_eq(g, GUID_PerfMasterTempo_)) {
             if (dwSize < sizeof(float)) return E_INVALIDARG;
             float t = 1.0f; if (!tt_probe_peek_copy(&t, pParam, sizeof(float))) return E_POINTER;
             if (t < 0.01f || t > 100.0f) return E_INVALIDARG;
+            tt::ScopedLock l(mtx_);
             master_tempo_ = t;
             pthread_cond_broadcast(&player_cv_);
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfMasterVolume_)) {
             if (dwSize < sizeof(LONG)) return E_INVALIDARG;
-            if (!tt_probe_peek_copy(&master_volume_, pParam, sizeof(LONG))) return E_POINTER;
+            LONG v = 0; if (!tt_probe_peek_copy(&v, pParam, sizeof(LONG))) return E_POINTER;
+            tt::ScopedLock l(mtx_);
+            master_volume_ = v;
             pthread_cond_broadcast(&player_cv_);
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfMasterGrooveLevel_)) {
             if (dwSize < 1) return E_INVALIDARG;
-            if (!tt_probe_peek_copy(&master_groove_, pParam, 1)) return E_POINTER;
+            char v = 0; if (!tt_probe_peek_copy(&v, pParam, 1)) return E_POINTER;
+            tt::ScopedLock l(mtx_);
+            master_groove_ = v;
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfAutoDownload_)) {
             if (dwSize < sizeof(BOOL)) return E_INVALIDARG;
-            if (!tt_probe_peek_copy(&auto_download_, pParam, sizeof(BOOL))) return E_POINTER;
+            BOOL v = FALSE; if (!tt_probe_peek_copy(&v, pParam, sizeof(BOOL))) return E_POINTER;
+            tt::ScopedLock l(mtx_);
+            auto_download_ = v;
             return S_OK;
         }
         return E_INVALIDARG;
@@ -7693,8 +7816,9 @@ public:
     HRESULT WINAPI GetTimeSignature(DMUS_TIMESIGNATURE_ *pTS) override
     {
         if (!pTS || !tt_mem_writable(pTS, sizeof(DMUS_TIMESIGNATURE_))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pTS, timesig_)) return E_POINTER;
+        DMUS_TIMESIGNATURE_ ts = {};
+        { tt::ScopedLock l(mtx_); ts = timesig_; }
+        if (!put_guest(pTS, ts)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetEmbellishmentLength(DWORD, DWORD, DWORD *pdwMin, DWORD *pdwMax) override
@@ -7707,8 +7831,9 @@ public:
     HRESULT WINAPI GetTempo(double *pTempo) override
     {
         if (!pTempo || !tt_mem_writable(pTempo, sizeof(double))) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (!put_guest(pTempo, tempo_)) return E_POINTER;
+        double t = 0.0;
+        { tt::ScopedLock l(mtx_); t = tempo_; }
+        if (!put_guest(pTempo, t)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI EnumPattern(DWORD, DWORD, WCHAR *pwszName) override
@@ -8209,35 +8334,45 @@ public:
     HRESULT WINAPI EnumRoutine(DWORD dwIndex, WCHAR *pwszName) override
     {
         if (!pwszName || !tt_mem_writable(pwszName, sizeof(WCHAR) * DMUS_MAX_NAME_)) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (dwIndex >= routines_.size()) return S_FALSE;
-        return write_wstr_safe(pwszName, DMUS_MAX_NAME_, routines_[dwIndex]) ? S_OK : E_POINTER;
+        std::u16string out;
+        {
+            tt::ScopedLock l(mtx_);
+            if (dwIndex >= routines_.size()) return S_FALSE;
+            if (!tt::try_str_reserve(out, routines_[dwIndex].size())) return E_OUTOFMEMORY;
+            out = routines_[dwIndex];
+        }
+        return write_wstr_safe(pwszName, DMUS_MAX_NAME_, out) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI EnumVariable(DWORD dwIndex, WCHAR *pwszName) override
     {
         if (!pwszName || !tt_mem_writable(pwszName, sizeof(WCHAR) * DMUS_MAX_NAME_)) return E_POINTER;
-        tt::ScopedLock l(mtx_);
-        if (dwIndex >= vars_.size()) return S_FALSE;
-        size_t idx = dwIndex;
-        if (!enum_valid_) {
-            enum_it_ = vars_.cbegin();
-            enum_idx_ = 0;
-            enum_valid_ = true;
+        std::u16string out;
+        {
+            tt::ScopedLock l(mtx_);
+            if (dwIndex >= vars_.size()) return S_FALSE;
+            size_t idx = dwIndex;
+            if (!enum_valid_) {
+                enum_it_ = vars_.cbegin();
+                enum_idx_ = 0;
+                enum_valid_ = true;
+            }
+            size_t d_cur = idx >= enum_idx_ ? (idx - enum_idx_) : (enum_idx_ - idx);
+            size_t d_beg = idx;
+            size_t d_end = vars_.size() - idx;
+            if (d_beg < d_cur && d_beg <= d_end) {
+                enum_it_ = vars_.cbegin();
+                enum_idx_ = 0;
+            } else if (d_end < d_cur) {
+                enum_it_ = vars_.cend();
+                enum_idx_ = vars_.size();
+            }
+            std::advance(enum_it_, (ptrdiff_t)idx - (ptrdiff_t)enum_idx_);
+            enum_idx_ = idx;
+            if (!tt::try_str_reserve(out, enum_it_->first.size())) return E_OUTOFMEMORY;
+            out = enum_it_->first;
         }
-        size_t d_cur = idx >= enum_idx_ ? (idx - enum_idx_) : (enum_idx_ - idx);
-        size_t d_beg = idx;
-        size_t d_end = vars_.size() - idx;
-        if (d_beg < d_cur && d_beg <= d_end) {
-            enum_it_ = vars_.cbegin();
-            enum_idx_ = 0;
-        } else if (d_end < d_cur) {
-            enum_it_ = vars_.cend();
-            enum_idx_ = vars_.size();
-        }
-        std::advance(enum_it_, (ptrdiff_t)idx - (ptrdiff_t)enum_idx_);
-        enum_idx_ = idx;
-        return write_wstr_safe(pwszName, DMUS_MAX_NAME_, enum_it_->first) ? S_OK : E_POINTER;
+        return write_wstr_safe(pwszName, DMUS_MAX_NAME_, out) ? S_OK : E_POINTER;
     }
 };
 
@@ -8352,19 +8487,31 @@ public:
             DWORD sz = 0; memcpy(&sz, pDesc, sizeof(DWORD));
             if (sz < sizeof(DMUS_OBJECTDESC_) || !tt_mem_writable(pDesc, sizeof(DMUS_OBJECTDESC_))) return E_INVALIDARG;
         }
-        tt::ScopedLock l(mtx_);
-        bool all = tt_guid_eq(cls, GUID_DirectMusicAllTypes_) || tt_guid_eq(cls, GUID_NULL_);
-        DWORD n = 0;
-        for (const auto &it : items_) {
-            if (!all && !tt_guid_eq(it.desc.guidClass, cls)) continue;
-            if (n == dwIndex) {
-                if (pDesc && !put_guest(pDesc, it.desc)) return E_POINTER;
-                if (pwszAlias && !write_wstr_safe(pwszAlias, DMUS_MAX_NAME_, it.alias)) return E_POINTER;
-                return S_OK;
+        bool found = false;
+        DMUS_OBJECTDESC_ out_desc = {};
+        std::u16string out_alias;
+        {
+            tt::ScopedLock l(mtx_);
+            bool all = tt_guid_eq(cls, GUID_DirectMusicAllTypes_) || tt_guid_eq(cls, GUID_NULL_);
+            DWORD n = 0;
+            for (const auto &it : items_) {
+                if (!all && !tt_guid_eq(it.desc.guidClass, cls)) continue;
+                if (n == dwIndex) {
+                    out_desc = it.desc;
+                    if (pwszAlias) {
+                        if (!tt::try_str_reserve(out_alias, it.alias.size())) return E_OUTOFMEMORY;
+                        out_alias = it.alias;
+                    }
+                    found = true;
+                    break;
+                }
+                n++;
             }
-            n++;
         }
-        return S_FALSE;
+        if (!found) return S_FALSE;
+        if (pDesc && !put_guest(pDesc, out_desc)) return E_POINTER;
+        if (pwszAlias && !write_wstr_safe(pwszAlias, DMUS_MAX_NAME_, out_alias)) return E_POINTER;
+        return S_OK;
     }
 };
 
@@ -8876,18 +9023,24 @@ public:
         DWORD sz = 0; memcpy(&sz, pDesc, sizeof(DWORD));
         if (sz < sizeof(DMUS_OBJECTDESC_) || !tt_mem_writable(pDesc, sizeof(DMUS_OBJECTDESC_))) return E_INVALIDARG;
         bool all = tt_guid_eq(cls, GUID_DirectMusicAllTypes_) || tt_guid_eq(cls, GUID_NULL_);
-        tt::ScopedLock l(mtx_);
-        DWORD n = 0;
-        for (const auto &e : cache_) {
-            if (!all && !tt_guid_eq(e.desc.guidClass, cls)) continue;
-            if (n == dwIndex) {
-                DMUS_OBJECTDESC_ out = e.desc;
-                sanitize_desc(out);
-                return put_guest(pDesc, out) ? S_OK : E_POINTER;
+        bool found = false;
+        DMUS_OBJECTDESC_ out = {};
+        {
+            tt::ScopedLock l(mtx_);
+            DWORD n = 0;
+            for (const auto &e : cache_) {
+                if (!all && !tt_guid_eq(e.desc.guidClass, cls)) continue;
+                if (n == dwIndex) {
+                    out = e.desc;
+                    sanitize_desc(out);
+                    found = true;
+                    break;
+                }
+                n++;
             }
-            n++;
         }
-        return S_FALSE;
+        if (!found) return S_FALSE;
+        return put_guest(pDesc, out) ? S_OK : E_POINTER;
     }
 
     void WINAPI CollectGarbage() override {}

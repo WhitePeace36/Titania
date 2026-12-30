@@ -1641,18 +1641,31 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
     obj->arch = std::move(arch);
 
     DWORD res_val = created ? WIM_CREATED_NEW_ : WIM_OPENED_EXISTING_;
-    tt::ScopedLock l(wim_lock);
-    if (!tt::try_alloc_probe(128)) {
-        obj.reset();
-        if (newly_created) unlink(upath.c_str());
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
+    uintptr_t hval = 0;
+    {
+        tt::ScopedLock l(wim_lock);
+        if (!tt::try_alloc_probe(sizeof(decltype(wim_handles)::value_type) + sizeof(void *) * 4u + 64u)) {
+            l.unlock();
+            obj.reset();
+            if (newly_created) unlink(upath.c_str());
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        hval = wim_next_handle++;
+        while (!hval || wim_handles.count(hval)) hval = wim_next_handle++;
+        wim_handles.emplace(hval, std::move(obj));
     }
-    uintptr_t hval = wim_next_handle++;
-    while (!hval || wim_handles.count(hval)) hval = wim_next_handle++;
-    wim_handles[hval] = std::move(obj);
     if (creation_result && !tt_probe_poke_copy(creation_result, &res_val, sizeof(res_val))) {
-        wim_handles.erase(hval);
+        std::unique_ptr<WimHandleObj> dead;
+        {
+            tt::ScopedLock l(wim_lock);
+            auto it = wim_handles.find(hval);
+            if (it != wim_handles.end()) {
+                dead = std::move(it->second);
+                wim_handles.erase(it);
+            }
+        }
+        dead.reset();
         if (newly_created) unlink(upath.c_str());
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;

@@ -4544,16 +4544,14 @@ static bool remote_read_limits(tt_object *o, pid_t pid, uint64_t *tmax_out, uint
     {
         char mp[48]; snprintf(mp, sizeof mp, "/proc/%d/maps", (int)pid);
         if (FILE *f = fopen(mp, "re")) {
-            char *line = nullptr;
-            size_t lcap = 0;
-            while (getline(&line, &lcap, f) > 0) {
+            std::string line;
+            while (tt_getline_str(f, line)) {
                 unsigned long long lo, hi; char perms[5];
-                if (sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) != 3) continue;
+                if (sscanf(line.c_str(), "%llx-%llx %4s", &lo, &hi, perms) != 3) continue;
                 if (hi > UINT64_C(0x100000000)) has_above_4g = true;
                 if (lo <= 0x7FFF0000ull && hi > 0x7FFF0000ull && perms[0] == '-' && perms[1] == '-' && perms[2] == '-') has_high_seal = true;
-                if (strstr(line, "[stack]") && hi > lo) { slo = lo; shi = hi; }
+                if (strstr(line.c_str(), "[stack]") && hi > lo) { slo = lo; shi = hi; }
             }
-            free(line);
             fclose(f);
         }
     }
@@ -4770,15 +4768,14 @@ static int maps_class(pid_t pid, uintptr_t a, size_t n, size_t *wr, uint64_t tma
     char p[48]; snprintf(p, sizeof p, "/proc/%d/maps", (int)pid);
     FILE *f = fopen(p, "re");
     if (!f) return 0;
-    char *line = nullptr;
-    size_t lcap = 0;
+    std::string line;
     uintptr_t at = a, end = a + n < a ? UINTPTR_MAX : a + n;
     if (tmax && tmax < UINTPTR_MAX && end > (uintptr_t)(tmax + 1)) end = (uintptr_t)(tmax + 1);
     int cls = 0;
-    while (getline(&line, &lcap, f) > 0) {
+    while (tt_getline_str(f, line)) {
         unsigned long long lo, hi; char perms[5];
-        if (sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) != 3 || lo > UINTPTR_MAX) continue;
-        if (strstr(line, "[stack]") || strstr(line, "[heap]") || strstr(line, "[vdso]") || strstr(line, "[vvar")) continue;
+        if (sscanf(line.c_str(), "%llx-%llx %4s", &lo, &hi, perms) != 3 || lo > UINTPTR_MAX) continue;
+        if (strstr(line.c_str(), "[stack]") || strstr(line.c_str(), "[heap]") || strstr(line.c_str(), "[vdso]") || strstr(line.c_str(), "[vvar")) continue;
         uintptr_t h = hi > UINTPTR_MAX ? UINTPTR_MAX : (uintptr_t)hi;
         if (!cls) {
             if (h <= a) continue;
@@ -4789,7 +4786,6 @@ static int maps_class(pid_t pid, uintptr_t a, size_t n, size_t *wr, uint64_t tma
         at = h;
         if (at >= end) break;
     }
-    free(line);
     fclose(f);
     if (cls) *wr = at >= end ? (size_t)(end - a) : (size_t)(at - a);
     return cls;
@@ -6673,14 +6669,12 @@ NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
             if (path[0] == '/') unix_path = path.get();
         } else if (pr < 0) {
             FILE *f = fopen("/proc/self/maps", "re");
-            char *line = nullptr;
-            size_t lcap = 0;
-            while (f && getline(&line, &lcap, f) > 0) {
+            std::string line;
+            while (f && tt_getline_str(f, line)) {
                 unsigned long lo, hi;
                 path[0] = 0;
-                if (sscanf(line, "%lx-%lx %*s %*s %*s %*s %4095[^\n]", &lo, &hi, path.get()) >= 2 && (uintptr_t)addr >= lo && (uintptr_t)addr < hi) { if (path[0] == '/') unix_path = path.get(); break; }
+                if (sscanf(line.c_str(), "%lx-%lx %*s %*s %*s %*s %4095[^\n]", &lo, &hi, path.get()) >= 2 && (uintptr_t)addr >= lo && (uintptr_t)addr < hi) { if (path[0] == '/') unix_path = path.get(); break; }
             }
-            free(line);
             if (f) fclose(f);
         }
         extern bool tt_shobj_host_path(const char *path);   /* shobj.cpp */
@@ -7771,19 +7765,19 @@ static uint32_t power_status_read(tt_battery_state *more)
         else if (type == "Battery") {
             batteries++;
             std::string c = rd("capacity"), s = rd("status"), f = rd("energy_full");
+            const bool energy = !f.empty();
+            if (!energy && (more || !c.empty())) f = rd("charge_full");
             charging |= s == "Charging"; full |= s == "Full";
             if (more) {   /* uWh and uW, or uAh and uA at the design voltage, else the present one, else 1 V: the levels are right to each other (and no 0) */
                 auto num = [&](const char *name) { return llabs(strtoll(rd(name).c_str(), nullptr, 10)); };   /* (a rate has a sign with some drivers) */
-                const bool energy = !rd("energy_full").empty();
                 const long long design = energy ? 1000000 : num("voltage_min_design"), uv = design ? design : num("voltage_now");
                 const double volt = uv ? (double)uv / 1e6 : 1;
-                more->full_uwh += (uint64_t)((double)num(energy ? "energy_full" : "charge_full") * volt);
+                more->full_uwh += (uint64_t)((double)llabs(strtoll(f.c_str(), nullptr, 10)) * volt);
                 more->now_uwh += (uint64_t)((double)num(energy ? "energy_now" : "charge_now") * volt);
                 more->rate_uw += (uint64_t)((double)num(energy ? "power_now" : "current_now") * volt);
                 more->discharging |= s == "Discharging";
             }
             if (c.empty()) continue;
-            if (f.empty()) f = rd("charge_full");
             const unsigned long long pc = strtoull(c.c_str(), nullptr, 10), w = strtoull(f.c_str(), nullptr, 10);
             levels++; sum += pc; weighted += pc * w; weight += w; weighed &= w != 0;
         }

@@ -325,43 +325,58 @@ struct VirtualStreamImpl final : IStream_sat {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
         if (pcbRead) *pcbRead = 0;
         if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
-        tt::ScopedLock lk2(mu_);
-        size_t avail = pos_ < buf_.size() ? buf_.size() - pos_ : 0;
-        size_t n = std::min<size_t>(cb, avail);
-        if (n) {
-            if (!tt_probe_poke_copy(pv, buf_.data() + pos_, n)) {
-                lk2.unlock();
+        size_t done = 0;
+        uint8_t tmp[4096];
+        while (done < cb) {
+            size_t n = 0;
+            {
+                tt::ScopedLock lk2(mu_);
+                size_t avail = pos_ < buf_.size() ? buf_.size() - pos_ : 0;
+                n = std::min<size_t>(std::min<size_t>((size_t)cb - done, sizeof(tmp)), avail);
+                if (n) {
+                    memcpy(tmp, buf_.data() + pos_, n);
+                    pos_ += n;
+                }
+            }
+            if (!n) break;
+            if (!tt_probe_poke_copy((uint8_t *)pv + done, tmp, n)) {
+                tt::ScopedLock lk2(mu_);
+                if (pos_ >= n) pos_ -= n;
                 return E_POINTER;
             }
-            pos_ += n;
+            done += n;
         }
-        lk2.unlock();
-        if (pcbRead) *pcbRead = (ULONG)n;
+        ULONG out_n = (ULONG)done;
+        if (pcbRead && !tt_probe_poke_copy(pcbRead, &out_n, sizeof(out_n))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override {
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(ULONG))) return E_POINTER;
         if (pcbWritten) *pcbWritten = 0;
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
-        tt::ScopedLock lk2(mu_);
-        size_t end_pos = 0;
-        if (__builtin_add_overflow(pos_, (size_t)cb, &end_pos)) {
-            lk2.unlock();
-            return E_OUTOFMEMORY;
+        uint8_t sbo[4096];
+        tt::TryBuf staged;
+        const uint8_t *src = nullptr;
+        if (cb) {
+            if (cb <= sizeof(sbo)) {
+                if (!tt_probe_peek_copy(sbo, pv, cb)) return E_POINTER;
+                src = sbo;
+            } else {
+                if (!staged.resize(cb)) return E_OUTOFMEMORY;
+                if (!tt_probe_peek_copy(staged.bytes(), pv, cb)) return E_POINTER;
+                src = staged.bytes();
+            }
         }
-        size_t old_sz = buf_.size();
-        if (end_pos > old_sz && !buf_.resize(end_pos)) {
-            lk2.unlock();
-            return E_OUTOFMEMORY;
+        {
+            tt::ScopedLock lk2(mu_);
+            size_t end_pos = 0;
+            if (__builtin_add_overflow(pos_, (size_t)cb, &end_pos)) return E_OUTOFMEMORY;
+            size_t old_sz = buf_.size();
+            if (end_pos > old_sz && !buf_.resize(end_pos)) return E_OUTOFMEMORY;
+            if (cb) memcpy(buf_.data() + pos_, src, cb);
+            pos_ = end_pos;
         }
-        if (cb && !tt_probe_peek_copy(buf_.data() + pos_, pv, cb)) {
-            buf_.resize(old_sz);
-            lk2.unlock();
-            return E_POINTER;
-        }
-        pos_ = end_pos;
-        lk2.unlock();
-        if (pcbWritten) *pcbWritten = cb;
+        if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &cb, sizeof(cb))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPos) override {
@@ -1036,7 +1051,7 @@ struct MimeSubStreamImpl final : IStream_sat {
         hr = tt_istream_read_exact(base_, pv, want, &got_sz, S_FALSE, /*dst_is_guest=*/true);
         ULONG got = (ULONG)got_sz;
         if (SUCCEEDED(hr)) {
-            tt::ScopedLock lk3(mu_); pos_ = cur + got; lk3.unlock();
+            { tt::ScopedLock lk3(mu_); pos_ = cur + got; }
             if (pcbRead && !tt_probe_poke_copy(pcbRead, &got, sizeof(got))) return E_POINTER;
         }
         return hr;
@@ -1111,7 +1126,7 @@ struct MimeSubStreamImpl final : IStream_sat {
         tt::CallRefs refs; AddRef(); refs.hold(this);
         auto *c = MimeSubStreamImpl::create(base_, size_);
         if (!c) return E_OUTOFMEMORY;
-        tt::ScopedLock lk2(mu_); c->pos_ = pos_; lk2.unlock();
+        { tt::ScopedLock lk2(mu_); c->pos_ = pos_; }
         IStream_sat *out_p = c;
         if (!tt_probe_poke_copy(ppstm, &out_p, sizeof(out_p))) { c->Release(); return E_POINTER; }
         return S_OK;
@@ -4592,19 +4607,30 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
         if (pcbRead) *pcbRead = 0;
         if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
-        tt::ScopedLock lk2(mu_);
-        size_t avail = read_pos_ < read_buf_.size() ? (read_buf_.size() - read_pos_) : 0;
-        size_t n = std::min<size_t>(cb, avail);
-        if (n > 0) {
-            if (!tt_probe_poke_copy(pv, read_buf_.data() + read_pos_, n)) {
-                lk2.unlock();
+        size_t done = 0;
+        uint8_t tmp[4096];
+        while (done < cb) {
+            size_t n = 0;
+            {
+                tt::ScopedLock lk2(mu_);
+                size_t avail = read_pos_ < read_buf_.size() ? (read_buf_.size() - read_pos_) : 0;
+                n = std::min<size_t>(std::min<size_t>((size_t)cb - done, sizeof(tmp)), avail);
+                if (n > 0) {
+                    memcpy(tmp, read_buf_.data() + read_pos_, n);
+                    read_pos_ += n;
+                }
+            }
+            if (!n) break;
+            if (!tt_probe_poke_copy((uint8_t *)pv + done, tmp, n)) {
+                tt::ScopedLock lk2(mu_);
+                if (read_pos_ >= n) read_pos_ -= n;
                 return E_POINTER;
             }
-            read_pos_ += n;
+            done += n;
         }
-        lk2.unlock();
-        if (pcbRead) *pcbRead = (ULONG)n;
-        return n > 0 ? S_OK : S_FALSE;
+        ULONG out_n = (ULONG)done;
+        if (pcbRead && !tt_probe_poke_copy(pcbRead, &out_n, sizeof(out_n))) return E_POINTER;
+        return done > 0 ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Seek(int64_t dlibMove, DWORD dwOrigin, uint64_t *plibNewPosition) override {
         if (plibNewPosition && !tt_mem_writable(plibNewPosition, sizeof(uint64_t))) return E_POINTER;

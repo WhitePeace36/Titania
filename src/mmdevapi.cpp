@@ -636,7 +636,6 @@ void WINAPI drv_midi_cb(HANDLE, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PT
 
 void drv_midi_register(DrvMidi *m, tt::UnwindUndo *u = nullptr)
 {
-    drain_retired_drv_midi();
     tt::ScopedLock l(g_drv_midi_lock);
     m->refs = 2;   /* 1 open-handle ref + 1 caller ref while OPEN runs */
     m->next = g_drv_midi_head;
@@ -763,14 +762,14 @@ static WINAPI DWORD tt_midMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
         if (!user || !d || !tt_mem_writable((void *)user, sizeof(DWORD_PTR)) || !tt_peek_copy(&desc_copy, d, sizeof(desc_copy)))
             return MMSYSERR_INVALPARAM_;
         if (dev >= api<UINT (WINAPI *)(void)>("winmm", "midiInGetNumDevs")()) return MMSYSERR_BADDEVICEID_;
+        drain_retired_drv_midi();
+        DrvMidi *m = new (std::nothrow) DrvMidi;
+        if (!m) return MMSYSERR_NOMEM_;
+        m->desc = desc_copy;
+        m->flags = (DWORD)p2;
         tt::UnwindUndo m_undo(nullptr, drv_midi_release_unwind, true);
-        DrvMidi *m = nullptr;
         {
             tt::NoStop ns;
-            m = new (std::nothrow) DrvMidi;
-            if (!m) return MMSYSERR_NOMEM_;
-            m->desc = desc_copy;
-            m->flags = (DWORD)p2;
             drv_midi_register(m, &m_undo);
         }
         *(DWORD_PTR *)user = (DWORD_PTR)m;
@@ -819,14 +818,14 @@ static WINAPI DWORD tt_modMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
         if (!user || !d || !tt_mem_writable((void *)user, sizeof(DWORD_PTR)) || !tt_peek_copy(&desc_copy, d, sizeof(desc_copy)))
             return MMSYSERR_INVALPARAM_;
         if (dev >= api<UINT (WINAPI *)(void)>("winmm", "midiOutGetNumDevs")()) return MMSYSERR_BADDEVICEID_;
+        drain_retired_drv_midi();
+        DrvMidi *m = new (std::nothrow) DrvMidi;
+        if (!m) return MMSYSERR_NOMEM_;
+        m->desc = desc_copy;
+        m->flags = (DWORD)p2;
         tt::UnwindUndo m_undo(nullptr, drv_midi_release_unwind, true);
-        DrvMidi *m = nullptr;
         {
             tt::NoStop ns;
-            m = new (std::nothrow) DrvMidi;
-            if (!m) return MMSYSERR_NOMEM_;
-            m->desc = desc_copy;
-            m->flags = (DWORD)p2;
             drv_midi_register(m, &m_undo);
         }
         /* stored before winmm's MOM_OPEN arrives: the program may send from its callback */

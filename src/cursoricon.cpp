@@ -2339,16 +2339,11 @@ static WINAPI HCURSOR tt_GetCursorFrameInfo(HCURSOR c, DWORD reserved, DWORD ste
     int fi = o->seq[step];
     HICON fh = nullptr;
     if (fi >= 0 && (size_t)fi < o->frames.size()) {
-        tt::ScopedWrLock lk(icons_lock);
-        if (o->frame_handles.size() < o->frames.size()) {
-            if (!tt::try_vec_grow(o->frame_handles, o->frames.size())) {
-                lk.unlock();
-                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                return nullptr;
-            }
-            o->frame_handles.resize(o->frames.size(), nullptr);
+        {
+            tt::ScopedRdLock lk(icons_lock);
+            if ((size_t)fi < o->frame_handles.size())
+                fh = o->frame_handles[fi];
         }
-        fh = o->frame_handles[fi];
         if (!fh) {
             icon_obj *fo = new (std::nothrow) icon_obj();
             if (fo) {
@@ -2357,17 +2352,38 @@ static WINAPI HCURSOR tt_GetCursorFrameInfo(HCURSOR c, DWORD reserved, DWORD ste
                 fo->w = src.w; fo->h = src.h; fo->hx = src.hx; fo->hy = src.hy;
                 fo->alpha = src.alpha;
                 fo->shared = true;
-                size_t slot = 0;
                 if (!fo->argb.copy_from(src.argb) || !fo->and_mask.copy_from(src.and_mask) ||
-                    !fo->xor_mono.copy_from(src.xor_mono) || !icon_alloc_slot_locked(fo, &slot)) {
-                    lk.unlock();
+                    !fo->xor_mono.copy_from(src.xor_mono)) {
                     delete fo;
                     tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                     return nullptr;
                 }
-                icon_epoch.fetch_add(1, std::memory_order_release);
-                fh = icon_handle(slot);
-                o->frame_handles[fi] = fh;
+                tt::ScopedWrLock lk(icons_lock);
+                if (o->frame_handles.size() < o->frames.size()) {
+                    if (!tt::try_vec_grow(o->frame_handles, o->frames.size())) {
+                        lk.unlock();
+                        delete fo;
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                        return nullptr;
+                    }
+                    o->frame_handles.resize(o->frames.size(), nullptr);
+                }
+                fh = o->frame_handles[fi];
+                if (!fh) {
+                    size_t slot = 0;
+                    if (!icon_alloc_slot_locked(fo, &slot)) {
+                        lk.unlock();
+                        delete fo;
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                        return nullptr;
+                    }
+                    icon_epoch.fetch_add(1, std::memory_order_release);
+                    fh = icon_handle(slot);
+                    o->frame_handles[fi] = fh;
+                    fo = nullptr;
+                }
+                lk.unlock();
+                delete fo;
             }
         }
     }

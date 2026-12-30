@@ -270,12 +270,12 @@ HDC gp_font_dc_acquire(const WCHAR *face, REAL em, INT style, BYTE quality, void
         if (s && u) u->held(s);
     }
     if (!s) {
-        {
-            tt::NoStop ns;
-            s = new (std::nothrow) ScratchFontDC();
-            if (s && u) u->held(s);
-        }
+        s = new (std::nothrow) ScratchFontDC();
         if (s) {
+            if (u) {
+                tt::NoStop ns;
+                u->held(s);
+            }
             s->dc = gdi().CreateCompatibleDC(nullptr);
             if (!s->dc) {
                 {

@@ -184,20 +184,32 @@ HANDLE set_characteristics(const WCHAR *name, const Task &t, DWORD *index)
         auto tit = task_indexes.find(e->key);
         DWORD cur_last = (tit != task_indexes.end()) ? tit->second : 0;
         if (idx > cur_last) { sl.unlock(); delete e; tt_set_last_error(ERR_INVALID_TASK_INDEX); return nullptr; }
-        size_t need = sizeof(decltype(handles)::value_type) + 64u;
+        bool inserted_task = false;
         if (tit == task_indexes.end()) {
-            size_t kbytes = 0;
-            if (__builtin_mul_overflow(e->key.size() + 1u, sizeof(char16_t), &kbytes) ||
-                __builtin_add_overflow(need, sizeof(decltype(task_indexes)::value_type) + 64u, &need) ||
-                __builtin_add_overflow(need, kbytes, &need)) {
+            std::u16string key_copy;
+            if (!tt::try_str_reserve(key_copy, e->key.size())) {
                 sl.unlock();
                 delete e;
                 tt_set_last_error(ERR_OUTOFMEMORY);
                 return nullptr;
             }
+            key_copy = e->key;
+            if (!tt::try_alloc_probe(sizeof(decltype(task_indexes)::value_type) + sizeof(void *) * 4u + 64u)) {
+                sl.unlock();
+                delete e;
+                tt_set_last_error(ERR_OUTOFMEMORY);
+                return nullptr;
+            }
+            tit = task_indexes.emplace(std::move(key_copy), 0).first;
+            inserted_task = true;
         }
-        if (!tt::try_alloc_probe(need)) { sl.unlock(); delete e; tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
-        if (tit == task_indexes.end()) tit = task_indexes.emplace(e->key, 0).first;
+        if (!tt::try_alloc_probe(sizeof(decltype(handles)::value_type) + sizeof(void *) * 4u + 64u)) {
+            if (inserted_task) task_indexes.erase(tit);
+            sl.unlock();
+            delete e;
+            tt_set_last_error(ERR_OUTOFMEMORY);
+            return nullptr;
+        }
         if (fresh) idx = ++tit->second;
         h = next_handle;
         next_handle += 4;

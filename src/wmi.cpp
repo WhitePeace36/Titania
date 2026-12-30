@@ -16,6 +16,7 @@
 #include "wmi_internal.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
@@ -23,6 +24,7 @@
 #include "util/time64.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/proc_numbers.h"
 #include "util/readlink_str.h"
 #include "util/reg_list.h"
 #include "util/stack_room.h"
@@ -614,14 +616,25 @@ static long long reg_nt_dword(const char16_t *v)
                                                               (const WCHAR *)v, 0x10 | 0x10000 /* RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY */, nullptr, &d, &n)) return -1;
     return d;
 }
-static long long boot_time()   /* /proc/stat btime */
+alignas(8) static uint64_t wmi_stat_kept = 0;
+static long long boot_time()   /* /proc/stat btime (constant since boot) */
 {
+    static std::atomic<long long> cached{-2};
+    long long v = cached.load(std::memory_order_acquire);
+    if (v != -2) return v;
     tt::KeepErrno ke;
-    FILE *f = fopen("/proc/stat", "re");
+    tt::ProcReadBuf buf;
     long long t = -1;
-    std::string line;
-    while (f && tt_getline_str(f, line)) if (!strncmp(line.c_str(), "btime ", 6)) { t = atoll(line.c_str() + 6); break; }
-    if (f) fclose(f);
+    if (buf.read(tt_proc_kept_fd(&wmi_stat_kept, "/proc/stat"))) {
+        const char *p = buf.data, *end = buf.data + buf.len;
+        while (p < end) {
+            const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+            size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+            if (len > 6 && !memcmp(p, "btime ", 6)) { t = strtoll(p + 6, nullptr, 10); break; }
+            p = nl ? nl + 1 : end;
+        }
+    }
+    if (t >= 0) cached.store(t, std::memory_order_release);
     return t;
 }
 static std::string cim_time(long long unix_utc)   /* CIM datetime in UTC ("+000") */
@@ -677,11 +690,14 @@ static std::string proc_creation_date(DWORD pid)
 static bool cpu_times(unsigned long long *total, unsigned long long *idle)
 {
     tt::KeepErrno ke;
-    FILE *f = fopen("/proc/stat", "re");
-    if (!f) return false;
+    int fd = tt_proc_kept_fd(&wmi_stat_kept, "/proc/stat");
+    if (fd < 0) return false;
+    char buf[512];
+    ssize_t r = tt_pread_some(fd, buf, sizeof(buf) - 1, 0);
+    if (r <= 0) return false;
+    buf[r] = '\0';
     unsigned long long v[8] = {};
-    int n = fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
-    fclose(f);
+    int n = sscanf(buf, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
     if (n < 4) return false;
     *total = 0;
     for (unsigned long long x : v) *total += x;
@@ -694,15 +710,14 @@ static unsigned load_last_pct;
 static unsigned cpu_load_percent()
 {
     unsigned long long total = 0, idle = 0;
+    bool ok = cpu_times(&total, &idle);
     tt::ScopedLock lk2(load_lock);
-    if (cpu_times(&total, &idle) && total > load_last_total && idle >= load_last_idle) {   /* (no tick since: the value before) */
+    if (ok && total > load_last_total && idle >= load_last_idle) {   /* (no tick since: the value before) */
         unsigned long long dt = total - load_last_total, di = idle - load_last_idle;
         load_last_pct = di >= dt ? 0 : (unsigned)(((dt - di) * 100 + dt / 2) / dt);
         load_last_total = total; load_last_idle = idle;
     }
-    unsigned pct = load_last_pct;
-    lk2.unlock();
-    return pct;
+    return load_last_pct;
 }
 
 /* The memory modules (SMBIOS type 17) as systemd's udev reads them into /run/udev/data/+dmi:id, readable by every user (the
@@ -720,9 +735,7 @@ static std::vector<dimm> memory_devices()
     if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
     FILE *f = fd >= 0 ? fdopen(fd, "r") : nullptr;
     if (!f) { if (fd >= 0) close(fd); return r; }
-    char *line = nullptr;
-    size_t cap = 0;
-    ssize_t len = 0;
+    std::string line;
     std::vector<std::pair<uint64_t, dimm>> entries;
     std::unordered_map<uint64_t, size_t> slot_of;
     static const char pfx[] = "E:MEMORY_DEVICE_";
@@ -731,10 +744,10 @@ static std::vector<dimm> memory_devices()
         if (!tt::try_str_reserve(dst, vn)) return;
         dst.assign(v, vn);
     };
-    while ((len = getline(&line, &cap, f)) >= 0) {
-        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-        if ((size_t)len <= sizeof(pfx) - 1 || memcmp(line, pfx, sizeof(pfx) - 1) != 0) continue;
-        char *p = line + (sizeof(pfx) - 1);
+    while (tt_getline_str(f, line)) {
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        if (line.size() <= sizeof(pfx) - 1 || memcmp(line.c_str(), pfx, sizeof(pfx) - 1) != 0) continue;
+        const char *p = line.c_str() + (sizeof(pfx) - 1);
         if (*p < '0' || *p > '9') continue;
         errno = 0;
         char *end = nullptr;
@@ -770,7 +783,6 @@ static std::vector<dimm> memory_devices()
         else if (klen == 9 && !memcmp(kv, "SPEED_MTS", 9)) d.speed = (unsigned)strtoul(val, nullptr, 10);
         else if (klen == 20 && !memcmp(kv, "CONFIGURED_SPEED_MTS", 20)) d.conf_speed = (unsigned)strtoul(val, nullptr, 10);
     }
-    free(line);
     fclose(f);
     std::sort(entries.begin(), entries.end(),
               [](const std::pair<uint64_t, dimm> &a, const std::pair<uint64_t, dimm> &b) { return a.first < b.first; });

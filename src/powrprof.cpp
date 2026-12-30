@@ -21,14 +21,18 @@
 #include "util/ascii.h"
 #include "util/clock_sync.h"
 #include "util/code_ptr.h"
+#include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/readlink_str.h"
+#include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
 #include <dirent.h>
+#include <fcntl.h>
+#include <time.h>
 #include <unistd.h>
 #include <algorithm>
 #include <map>
@@ -322,37 +326,84 @@ void init_power_state_locked()
     g_legacy_schemes[2] = make_scheme(2, u"Power saver", u"Saves energy by reducing performance where possible.", 300, 180, 900);
 }
 
-long read_sysfs_long(const std::string &p)
+long read_fd_long(int fd)
 {
-    FILE *f = fopen(p.c_str(), "re");
-    if (!f) return -1;
-    long v = -1;
-    if (fscanf(f, "%ld", &v) != 1) v = -1;
-    fclose(f);
+    if (fd < 0) return -1;
+    char buf[64];
+    ssize_t r = tt_pread_some(fd, buf, sizeof(buf) - 1, 0);
+    if (r <= 0) return -1;
+    buf[r] = '\0';
+    char *end = nullptr;
+    long v = strtol(buf, &end, 10);
+    return (end && end != buf) ? v : -1;
+}
+
+long read_sysfs_long(const char *p)
+{
+    int fd = tt_open_eintr(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    long v = read_fd_long(fd);
+    close(fd);
     return v;
+}
+
+uint64_t pwr_mono_ms()
+{
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+bool read_at_prefix(int dirfd_in, const char *name, const char *prefix, size_t plen)
+{
+    int fd;
+    do { fd = openat(dirfd_in, name, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    char buf[32];
+    ssize_t r = tt_read_some_fd(fd, buf, sizeof(buf));
+    close(fd);
+    return r >= (ssize_t)plen && memcmp(buf, prefix, plen) == 0;
 }
 
 bool on_battery_machine()
 {
-    DIR *d = opendir("/sys/class/power_supply");
-    if (!d) return false;
+    static uint64_t g_batt_cache = 0; /* bit63: valid, bit62: has_battery, bits0..61: mono_ms */
+    constexpr uint64_t kValidBit = 1ULL << 63;
+    constexpr uint64_t kValBit   = 1ULL << 62;
+    constexpr uint64_t kTsMask   = (1ULL << 62) - 1ULL;
+    constexpr uint64_t kTtlMs    = 5000ULL;
+    uint64_t now = pwr_mono_ms() & kTsMask;
+    uint64_t cur = __atomic_load_n(&g_batt_cache, __ATOMIC_ACQUIRE);
+    if ((cur & kValidBit) && ((now - (cur & kTsMask)) & kTsMask) < kTtlMs)
+        return (cur & kValBit) != 0;
     bool bat = false;
-    while (dirent *e = readdir(d)) {
-        std::string base = std::string("/sys/class/power_supply/") + e->d_name;
-        std::string b;
-        if (FILE *f = fopen((base + "/scope").c_str(), "re")) {      /* "Device": a peripheral's battery, not the machine's */
-            bool dev = tt_getline_str(f, b) && !strncmp(b.c_str(), "Device", 6);
-            fclose(f);
-            if (dev) continue;
+    if (DIR *d = opendir("/sys/class/power_supply")) {
+        int dfd = dirfd(d);
+        while (dirent *e = readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            int sub;
+            do { sub = openat(dfd, e->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (sub < 0 && errno == EINTR);
+            if (sub < 0) continue;
+            bool dev = read_at_prefix(sub, "scope", "Device", 6); /* "Device": a peripheral's battery, not the machine's */
+            if (!dev && read_at_prefix(sub, "type", "Battery", 7)) bat = true;
+            close(sub);
+            if (bat) break;
         }
-        FILE *f = fopen((base + "/type").c_str(), "re");
-        if (!f) continue;
-        if (tt_getline_str(f, b) && !strncmp(b.c_str(), "Battery", 7)) bat = true;
-        fclose(f);
+        closedir(d);
     }
-    closedir(d);
+    __atomic_store_n(&g_batt_cache, kValidBit | (bat ? kValBit : 0ULL) | now, __ATOMIC_RELEASE);
     return bat;
 }
+
+struct CpuFreqSlot {
+    int host_cpu = -1;
+    bool inited = false;
+    long max_khz = -1;
+    int cur_fd = -1;
+    int lim_fd = -1;
+};
+pthread_rwlock_t g_cpufreq_lock = PTHREAD_RWLOCK_INITIALIZER;
+std::vector<CpuFreqSlot> g_cpufreq_slots;
 
 struct GuidLess {
     bool operator()(const GUID &a, const GUID &b) const { return memcmp(&a, &b, sizeof(GUID)) < 0; }
@@ -624,17 +675,68 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
         for (int i = 0; i < n; i++) {
             int host_cpu = tt_topo_cpu_id(i);
             if (host_cpu < 0) host_cpu = i;
-            std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(host_cpu) + "/cpufreq/";
-            long mx = read_sysfs_long(base + "cpuinfo_max_freq");
-            long cur = read_sysfs_long(base + "scaling_cur_freq");
-            long lim = read_sysfs_long(base + "scaling_max_freq");
+            long mx = -1;
+            int cur_fd = -1, lim_fd = -1;
+            bool hit = false;
+            {
+                tt::ScopedRdLock lk(g_cpufreq_lock);
+                if ((size_t)i < g_cpufreq_slots.size() && g_cpufreq_slots[i].inited && g_cpufreq_slots[i].host_cpu == host_cpu) {
+                    mx = g_cpufreq_slots[i].max_khz;
+                    cur_fd = g_cpufreq_slots[i].cur_fd;
+                    lim_fd = g_cpufreq_slots[i].lim_fd;
+                    hit = true;
+                }
+            }
+            bool close_temp = false;
+            if (!hit) {
+                char path[128];
+                snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", host_cpu);
+                mx = read_sysfs_long(path);
+                snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", host_cpu);
+                cur_fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
+                snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", host_cpu);
+                lim_fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
+                int drop_cur = -1, drop_lim = -1;
+                {
+                    tt::ScopedWrLock lk(g_cpufreq_lock);
+                    bool can_store = (size_t)i < g_cpufreq_slots.size();
+                    if (!can_store && tt::try_vec_grow(g_cpufreq_slots, (size_t)n)) {
+                        g_cpufreq_slots.resize((size_t)n);
+                        can_store = true;
+                    }
+                    if (can_store) {
+                        CpuFreqSlot &sl = g_cpufreq_slots[i];
+                        if (sl.inited && sl.host_cpu == host_cpu) {
+                            drop_cur = cur_fd; drop_lim = lim_fd;
+                            mx = sl.max_khz; cur_fd = sl.cur_fd; lim_fd = sl.lim_fd;
+                        } else {
+                            sl.host_cpu = host_cpu;
+                            sl.inited = true;
+                            sl.max_khz = mx;
+                            sl.cur_fd = cur_fd;
+                            sl.lim_fd = lim_fd;
+                        }
+                    } else {
+                        close_temp = true;
+                    }
+                }
+                if (drop_cur >= 0) close(drop_cur);
+                if (drop_lim >= 0) close(drop_lim);
+            }
+            long cur = read_fd_long(cur_fd);
+            long lim = read_fd_long(lim_fd);
+            if (close_temp) {
+                if (cur_fd >= 0) close(cur_fd);
+                if (lim_fd >= 0) close(lim_fd);
+            }
             PROC_POWER_INFO_ info = {};
             info.Number = (ULONG)i;
             info.MaxMhz = mx > 0 ? (ULONG)(mx / 1000) : 2000;
             info.CurrentMhz = cur > 0 ? (ULONG)(cur / 1000) : info.MaxMhz;
             info.MhzLimit = lim > 0 ? (ULONG)(lim / 1000) : info.MaxMhz;
             info.MaxIdleState = 1;
-            memcpy((BYTE *)out + (size_t)i * sizeof(info), &info, sizeof(info));
+            if (!tt_poke_copy((BYTE *)out + (size_t)i * sizeof(info), &info, sizeof(info)))
+                return (LONG)0xC0000005u;
         }
         return 0;
     }

@@ -1326,17 +1326,19 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         if (!((DWORD)lp1 & MCI_STATUS_ITEM_)) return MCIERR_MISSING_PARAMETER_;
         MCI_STATUS_P_ p = {};
         if (!tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p))) return MCIERR_NULL_PARAMETER_BLOCK_;
-        tt::ScopedLock l(g_mci_vid_mtx);
-        auto it = g_mci_vid_insts.find(id);
-        if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
-        switch (p.dwItem) {
-        case MCI_STATUS_MODE_:          p.dwReturn = it->second.mode; break;
-        case MCI_STATUS_READY_:         p.dwReturn = 1; break;
-        case MCI_STATUS_MEDIA_PRESENT_: p.dwReturn = 1; break;
-        case MCI_STATUS_TIME_FORMAT_:   p.dwReturn = it->second.time_format; break;
-        case MCI_STATUS_POSITION_:      p.dwReturn = it->second.position; break;
-        case MCI_STATUS_LENGTH_:        p.dwReturn = 0; break;
-        default:                        return MCIERR_UNSUPPORTED_FUNCTION_;
+        {
+            tt::ScopedLock l(g_mci_vid_mtx);
+            auto it = g_mci_vid_insts.find(id);
+            if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
+            switch (p.dwItem) {
+            case MCI_STATUS_MODE_:          p.dwReturn = it->second.mode; break;
+            case MCI_STATUS_READY_:         p.dwReturn = 1; break;
+            case MCI_STATUS_MEDIA_PRESENT_: p.dwReturn = 1; break;
+            case MCI_STATUS_TIME_FORMAT_:   p.dwReturn = it->second.time_format; break;
+            case MCI_STATUS_POSITION_:      p.dwReturn = it->second.position; break;
+            case MCI_STATUS_LENGTH_:        p.dwReturn = 0; break;
+            default:                        return MCIERR_UNSUPPORTED_FUNCTION_;
+            }
         }
         return tt_probe_poke_copy((void *)lp2, &p, sizeof(p)) ? 0 : MCIERR_NULL_PARAMETER_BLOCK_;
     }
@@ -1369,31 +1371,35 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         return 0;
     }
     case MCI_SEEK_: {
+        MCI_SEEK_P_ p = {};
+        bool has_p = lp2 && tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p));
         tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
-        MCI_SEEK_P_ p;
-        if (lp2 && tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p))) it->second.position = p.dwTo;
+        if (has_p) it->second.position = p.dwTo;
         it->second.mode = MCI_MODE_STOP_;
         return 0;
     }
     case MCI_SET_: {
+        MCI_SET_P_ p = {};
+        bool has_p = lp2 && tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p));
         tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
-        MCI_SET_P_ p;
-        if (lp2 && tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p)) && ((DWORD)lp1 & 0x00000400u)) it->second.time_format = p.dwTimeFormat;
+        if (has_p && ((DWORD)lp1 & 0x00000400u)) it->second.time_format = p.dwTimeFormat;
         return 0;
     }
     case MCI_WHERE_: {
         if (!lp2 || !tt_mem_writable((void *)lp2, sizeof(MCI_RECT_P_))) return MCIERR_NULL_PARAMETER_BLOCK_;
-        tt::ScopedLock l(g_mci_vid_mtx);
-        auto it = g_mci_vid_insts.find(id);
-        if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
-        MCI_RECT_P_ p;
+        MCI_RECT_P_ p = {};
         if (!tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p))) return MCIERR_NULL_PARAMETER_BLOCK_;
-        p.left = it->second.rc[0]; p.top = it->second.rc[1];
-        p.right = it->second.rc[2]; p.bottom = it->second.rc[3];
+        {
+            tt::ScopedLock l(g_mci_vid_mtx);
+            auto it = g_mci_vid_insts.find(id);
+            if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
+            p.left = it->second.rc[0]; p.top = it->second.rc[1];
+            p.right = it->second.rc[2]; p.bottom = it->second.rc[3];
+        }
         return tt_probe_poke_copy((void *)lp2, &p, sizeof(p)) ? 0 : MCIERR_NULL_PARAMETER_BLOCK_;
     }
     case MCI_PUT_: {

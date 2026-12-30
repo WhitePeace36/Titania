@@ -3443,9 +3443,13 @@ static void enumerate_ids_for_type(DWORD obj_type, std::vector<std::u16string> &
         if (s.empty()) return;
         std::u16string low = u16_lower_ascii(s);
         if (seen.find(low) != seen.end()) return;
-        if (!tt::try_vec_grow(out_ids, out_ids.size() + 1u) || !tt::try_hash_insert_probe(seen)) return;
+        std::u16string copy;
+        if (!tt::try_str_reserve(copy, s.size())) return;
+        copy = s;
+        if (!tt::try_vec_grow(out_ids, out_ids.size() + 1u)) return;
+        if (!tt::try_hash_insert_probe(seen)) return;
         seen.insert(std::move(low));
-        out_ids.push_back(s);
+        out_ids.push_back(std::move(copy));
     };
 
     if (obj_type == 3 /* DevObjectTypeDevice */) {

@@ -2715,8 +2715,11 @@ public:
          * lock_ is dropped while the queued audio plays so the clock calls are not held up. A pause is waited out; a
          * stop or a new start drops the rest, Shutdown ends the loop through abort(), a device error at once */
         UINT done = 0, frames = 0, bpf = 0;
+        alignas(16) uint8_t raw_sbo[4096];
+        tt::TryBuf raw_dyn;
         for (;;) {
             renew();
+            UINT stage_frames = 0;
             {
                 tt::ScopedLock l(lock_);
                 if (shut_down_ || !client_ || !render_ || !p || gen_ != render_gen_ || tt_process_only_exiter()) break;
@@ -2724,6 +2727,23 @@ public:
                     tt_cond_wait_look(&cond_, &lock_);
                     continue;
                 }
+                if (!bpf) { bpf = (in_bits_ / 8) * channels_; frames = bpf ? len / bpf : 0; }
+                else if (bpf != (in_bits_ / 8) * channels_) break;
+                if (done < frames) {
+                    UINT cap_f = bufsize_ ? std::min<UINT>(bufsize_, 4096u) : 1024u;
+                    stage_frames = std::min<UINT>(frames - done, cap_f);
+                }
+            }
+            const uint8_t *staged = nullptr;
+            if (stage_frames > 0) {
+                size_t stage_bytes = (size_t)stage_frames * bpf;
+                uint8_t *dst_raw = raw_sbo;
+                if (stage_bytes > sizeof(raw_sbo)) {
+                    if (raw_dyn.size() < stage_bytes && !raw_dyn.resize(stage_bytes)) break;
+                    dst_raw = raw_dyn.bytes();
+                }
+                if (!tt_probe_peek_copy(dst_raw, p + (size_t)done * bpf, stage_bytes)) break;
+                staged = dst_raw;
             }
             int64_t wait_ns = 0;
             bool stop = false, paused = false;
@@ -2732,8 +2752,7 @@ public:
                 if (shut_down_ || !client_ || !render_ || !p || gen_ != render_gen_) { stop = true; }
                 else if (ts_state_ == MFCLOCK_STATE_PAUSED) { paused = true; }
                 else {
-                    if (!bpf) { bpf = (in_bits_ / 8) * channels_; frames = bpf ? len / bpf : 0; }
-                    else if (bpf != (in_bits_ / 8) * channels_) { stop = true; }
+                    if (bpf != (in_bits_ / 8) * channels_) { stop = true; }
                     if (!stop) {
                         UINT32 pad = 0;
                         HRESULT hr = client_->GetCurrentPadding(&pad);
@@ -2744,55 +2763,30 @@ public:
                             UINT quiet = std::min((UINT)(silence_ * rate_ / 10000000), bufsize_ > pad ? bufsize_ - pad : 0u);
                             silence_ = 0;
                             if (quiet && render_->GetBuffer(quiet, &dst) >= 0) { render_->ReleaseBuffer(quiet, 2 /* AUDCLNT_BUFFERFLAGS_SILENT */); pad += quiet; aud_written_ += quiet; }
-                            UINT n = std::min(frames - done, bufsize_ > pad ? bufsize_ - pad : 0u);
+                            UINT n = std::min(stage_frames, bufsize_ > pad ? bufsize_ - pad : 0u);
                             if (n && render_->GetBuffer(n, &dst) < 0) { stop = true; }
                             else {
                                 if (n) {
-                                    /* Peek guest sample bytes without AppCall so tt_nosuspend stays intact across lock_ and GetBuffer/ReleaseBuffer. */
-                                    alignas(16) uint8_t raw_sbo[4096];
-                                    tt::TryBuf raw_dyn;
-                                    uint8_t *raw = raw_sbo;
-                                    size_t raw_cap = sizeof(raw_sbo);
-                                    if (bpf > raw_cap) {
-                                        if (!raw_dyn.resize(bpf)) { render_->ReleaseBuffer(0, 0); stop = true; break; }
-                                        raw = raw_dyn.bytes();
-                                        raw_cap = bpf;
-                                    }
-                                    const UINT chunk_frames = std::max<UINT>(1u, (UINT)(raw_cap / bpf));
                                     float *o = (float *)dst;
-                                    bool copy_ok = true;
-                                    for (UINT off = 0; off < n; ) {
-                                        const UINT take = std::min(n - off, chunk_frames);
-                                        if (!tt_probe_peek_copy(raw, p + (size_t)(done + off) * bpf, (size_t)take * bpf)) {
-                                            copy_ok = false;
-                                            break;
-                                        }
-                                        if (in_float_) {
-                                            const float *srcf = (const float *)raw;
-                                            for (UINT i = 0; i < take; i++)
-                                                for (UINT c = 0; c < channels_; c++)
-                                                    o[(size_t)(off + i) * channels_ + c] = srcf[(size_t)i * channels_ + c] * chan_vol_locked(c);
-                                        } else {
-                                            const int16_t *srcs = (const int16_t *)raw;
-                                            for (UINT i = 0; i < take; i++)
-                                                for (UINT c = 0; c < channels_; c++)
-                                                    o[(size_t)(off + i) * channels_ + c] = (srcs[(size_t)i * channels_ + c] / 32768.0f) * chan_vol_locked(c);
-                                        }
-                                        off += take;
-                                    }
-                                    if (!copy_ok) {
-                                        render_->ReleaseBuffer(0, 0);
-                                        stop = true;
+                                    if (in_float_) {
+                                        const float *srcf = (const float *)staged;
+                                        for (UINT i = 0; i < n; i++)
+                                            for (UINT c = 0; c < channels_; c++)
+                                                o[(size_t)i * channels_ + c] = srcf[(size_t)i * channels_ + c] * chan_vol_locked(c);
                                     } else {
-                                        render_->ReleaseBuffer(n, 0);
-                                        aud_written_ += n;
-                                        if (!playing_) { client_->Start(); playing_ = true; }
-                                        done += n;
-                                        end_ = t + (LONGLONG)done * 10000000 / rate_;
-                                        aud_origin_ = end_ - ticks_to_100ns(aud_written_, rate_);
-                                        aud_idle_ = false;
-                                        extend_locked(end_);
+                                        const int16_t *srcs = (const int16_t *)staged;
+                                        for (UINT i = 0; i < n; i++)
+                                            for (UINT c = 0; c < channels_; c++)
+                                                o[(size_t)i * channels_ + c] = (srcs[(size_t)i * channels_ + c] / 32768.0f) * chan_vol_locked(c);
                                     }
+                                    render_->ReleaseBuffer(n, 0);
+                                    aud_written_ += n;
+                                    if (!playing_) { client_->Start(); playing_ = true; }
+                                    done += n;
+                                    end_ = t + (LONGLONG)done * 10000000 / rate_;
+                                    aud_origin_ = end_ - ticks_to_100ns(aud_written_, rate_);
+                                    aud_idle_ = false;
+                                    extend_locked(end_);
                                 }
                                 if (!stop && done >= frames) { stop = true; }
                                 else if (!stop) {

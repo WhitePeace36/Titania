@@ -727,36 +727,37 @@ bool add_signer_locked(msg_t *m, signer_t &s)
     DWORD e2 = tt_get_last_error();
     if (!ok) { delete s.h; s.h = nullptr; return fail(e2); }
     bool known = m->digests.count(s.hash.oid) != 0;
+    hasher *h = nullptr;
+    algid_t hash_copy;
+    std::string key_copy;
+    if (!known) {   /* its digest for CMSG_COMPUTED_HASH_PARAM and verification */
+        h = new (std::nothrow) hasher;
+        if (!h || !tt::try_str_reserve(hash_copy.oid, s.hash.oid.size()) ||
+            !tt::try_vec_grow(hash_copy.par, s.hash.par.size()) ||
+            !tt::try_str_reserve(key_copy, s.hash.oid.size()) ||
+            !tt::try_vec_grow(h->value, s.h->value.size())) {
+            delete h; delete s.h; s.h = nullptr;
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        hash_copy.oid = s.hash.oid;
+        hash_copy.par = s.hash.par;
+        key_copy = s.hash.oid;
+        h->init(hash_md(s.hash.oid));
+        h->value = s.h->value;
+        h->done = true;
+    }
     if (!tt::try_vec_grow(m->signers, m->signers.size() + 1) ||
         (!known && !tt::try_vec_grow(m->digest_algs, m->digest_algs.size() + 1))) {
-        delete s.h; s.h = nullptr;
+        delete h; delete s.h; s.h = nullptr;
         return fail(ERROR_NOT_ENOUGH_MEMORY);
     }
-    if (!known) {   /* its digest for CMSG_COMPUTED_HASH_PARAM and verification */
-        hasher *h = new (std::nothrow) hasher;
-        algid_t hash_copy;
-        std::string key_copy;
-        bool prep_ok = h &&
-                       tt::try_str_reserve(hash_copy.oid, s.hash.oid.size()) &&
-                       tt::try_vec_grow(hash_copy.par, s.hash.par.size()) &&
-                       tt::try_str_reserve(key_copy, s.hash.oid.size()) &&
-                       tt::try_vec_grow(h->value, s.h->value.size());
-        if (prep_ok) {
-            hash_copy.oid = s.hash.oid;
-            hash_copy.par = s.hash.par;
-            key_copy = s.hash.oid;
-            h->init(hash_md(s.hash.oid));
-            h->value = s.h->value;
-            h->done = true;
-            if (tt::try_alloc_probe(sizeof(void *) * 8 + sizeof(std::string) + sizeof(hasher *) + 64u)) {
-                m->digests.emplace(std::move(key_copy), h);
-                m->digest_algs.push_back(std::move(hash_copy));
-            } else {
-                delete h;
-            }
-        } else {
-            delete h;
+    if (!known) {
+        if (!tt::try_alloc_probe(sizeof(decltype(m->digests)::value_type) + sizeof(void *) * 4u + 64u)) {
+            delete h; delete s.h; s.h = nullptr;
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
         }
+        m->digests.emplace(std::move(key_copy), h);
+        m->digest_algs.push_back(std::move(hash_copy));
     }
     delete s.h; s.h = nullptr;
     m->signers.push_back(std::move(s));
