@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -357,26 +358,13 @@ struct GuestRef {
     }
 };
 
-template <class T>
-struct UnwindBox {
-    T *p_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit UnwindBox(T *p)
-        : p_(p), undo_(static_cast<void *>(p), [](void *q) { delete static_cast<T *>(q); }) {}
-    __attribute__((always_inline)) ~UnwindBox() { undo_.end(); delete p_; }
-    T *operator->() const noexcept { return p_; }
-    T &operator*() const noexcept { return *p_; }
-    explicit operator bool() const noexcept { return p_ != nullptr; }
-    UnwindBox(const UnwindBox &) = delete;
-    UnwindBox &operator=(const UnwindBox &) = delete;
-};
-
 struct UnwindBstr {
     BSTR b_;
     tt::UnwindUndo undo_;
+    static void drop(void *q) { if (q && !tt_unwind_ending) tt_SysFreeString(static_cast<BSTR>(q)); }
     __attribute__((always_inline)) explicit UnwindBstr(BSTR b)
-        : b_(b), undo_(static_cast<void *>(b), [](void *q) { if (q) tt_SysFreeString(static_cast<BSTR>(q)); }) {}
-    __attribute__((always_inline)) ~UnwindBstr() { undo_.end(); if (b_) tt_SysFreeString(b_); }
+        : b_(b), undo_(static_cast<void *>(b), drop, false) {}
+    __attribute__((always_inline)) ~UnwindBstr() { undo_.back(); undo_.end(); if (b_) tt_SysFreeString(b_); }
     BSTR get() const noexcept { return b_; }
     UnwindBstr(const UnwindBstr &) = delete;
     UnwindBstr &operator=(const UnwindBstr &) = delete;
@@ -1793,7 +1781,7 @@ public:
         switch (id) {
         case DISPID_WH_OPEN: {
             if (dp.cArgs < 2 || dp.cArgs > 3) return DISP_E_BADPARAMCOUNT_;
-            UnwindBox<std::pair<std::u16string, std::u16string>> strs(new (std::nothrow) std::pair<std::u16string, std::u16string>());
+            tt::Box<std::pair<std::u16string, std::u16string>> strs;
             if (!strs) return E_OUTOFMEMORY;
             if (variant_to_bstr(arg_at(0), &strs->first) < 0 || variant_to_bstr(arg_at(1), &strs->second) < 0)
                 return DISP_E_TYPEMISMATCH;
@@ -1803,7 +1791,7 @@ public:
         }
         case DISPID_WH_SETREQUESTHEADER: {
             if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-            UnwindBox<std::pair<std::u16string, std::u16string>> kv(new (std::nothrow) std::pair<std::u16string, std::u16string>());
+            tt::Box<std::pair<std::u16string, std::u16string>> kv;
             if (!kv) return E_OUTOFMEMORY;
             if (variant_to_bstr(arg_at(0), &kv->first) < 0 || variant_to_bstr(arg_at(1), &kv->second) < 0)
                 return DISP_E_TYPEMISMATCH;
@@ -1896,7 +1884,7 @@ public:
         }
         case DISPID_WH_SETCREDENTIALS: {
             if (dp.cArgs != 3) return DISP_E_BADPARAMCOUNT_;
-            UnwindBox<std::pair<std::u16string, std::u16string>> up(new (std::nothrow) std::pair<std::u16string, std::u16string>());
+            tt::Box<std::pair<std::u16string, std::u16string>> up;
             if (!up) return E_OUTOFMEMORY;
             LONG fl = 0;
             if (variant_to_bstr(arg_at(0), &up->first) < 0 || variant_to_bstr(arg_at(1), &up->second) < 0 ||
@@ -1948,7 +1936,7 @@ public:
         VARIANT ps_u, bl_u;
         if (unwrap_variant_value(proxy_server, &ps_u) < 0) return E_INVALIDARG;
         if (unwrap_variant_value(bypass_list, &bl_u) < 0) return E_INVALIDARG;
-        UnwindBox<std::u16string> ps(new (std::nothrow) std::u16string());
+        tt::Box<std::u16string> ps;
         if (!ps) return E_OUTOFMEMORY;
         std::u16string bl;
         if (!is_wh_optional_missing(ps_u) && variant_to_bstr(ps_u, &*ps) < 0) return E_INVALIDARG;
@@ -1981,7 +1969,7 @@ public:
     {
         if (!method || !url) return E_INVALIDARG;
         tt::SelfPin pin(this);
-        UnwindBox<std::pair<std::u16string, std::u16string>> mu_s(new (std::nothrow) std::pair<std::u16string, std::u16string>());
+        tt::Box<std::pair<std::u16string, std::u16string>> mu_s;
         if (!mu_s) return E_OUTOFMEMORY;
         if (!safe_read_wstr(method, &mu_s->first) || !safe_read_wstr(url, &mu_s->second)) return E_INVALIDARG;
         if (mu_s->first.empty() || mu_s->second.empty()) return E_INVALIDARG;
@@ -2124,7 +2112,7 @@ public:
                     }
                 } else if (bval.vt == VT_UNKNOWN) {
                     if (!bval.punkVal) return E_INVALIDARG;
-                    UnwindBox<tt::TryBuf> sb(new (std::nothrow) tt::TryBuf());
+                    tt::Box<tt::TryBuf> sb;
                     if (!sb) return E_OUTOFMEMORY;
                     HRESULT hrs = read_stream_all(bval.punkVal, &*sb);
                     if (hrs < 0) return hrs;
@@ -2767,7 +2755,7 @@ public:
     {
         if (dwFlags != 0) return DPNERR_INVALIDFLAGS_;
         auto &st = dp8_tp_state();
-        UnwindBox<std::vector<std::pair<DWORD, DWORD>>> to_destroy(new (std::nothrow) std::vector<std::pair<DWORD, DWORD>>());
+        tt::Box<std::vector<std::pair<DWORD, DWORD>>> to_destroy;
         if (!to_destroy) return E_OUTOFMEMORY;
         void *uctx = nullptr;
         HRESULT (WINAPI *h)(void *, DWORD, void *) = nullptr;
@@ -2827,7 +2815,7 @@ public:
         if (dwFlags != 0) return DPNERR_INVALIDFLAGS_;
         auto &st = dp8_tp_state();
         struct Delta { DWORD proc_id; DWORD old_n; DWORD new_n; };
-        UnwindBox<std::vector<Delta>> deltas(new (std::nothrow) std::vector<Delta>());
+        tt::Box<std::vector<Delta>> deltas;
         if (!deltas) return E_OUTOFMEMORY;
         void *uctx = nullptr;
         HRESULT (WINAPI *h)(void *, DWORD, void *) = nullptr;
@@ -3562,7 +3550,7 @@ public:
     {
         if (!strPropertyName) return E_INVALIDARG;
         tt::SelfPin pin(this);
-        UnwindBox<std::u16string> k(new (std::nothrow) std::u16string());
+        tt::Box<std::u16string> k;
         if (!k) return E_OUTOFMEMORY;
         if (!safe_read_wstr(strPropertyName, &*k) || k->empty()) return E_INVALIDARG;
         std::u16string v;
@@ -3898,7 +3886,7 @@ HRESULT WINAPI XmlElemCollectionObj::item(VARIANT var1, VARIANT var2, IDispatch 
     VARIANT v1;
     if (unwrap_variant_value(var1, &v1) < 0) return E_INVALIDARG;
     if (v1.vt == VT_BSTR) {
-        UnwindBox<std::u16string> name(new (std::nothrow) std::u16string());
+        tt::Box<std::u16string> name;
         if (!name) return E_OUTOFMEMORY;
         if (!safe_read_wstr(v1.bstrVal, &*name)) return E_INVALIDARG;
         LONG idx = 0;
@@ -4385,7 +4373,7 @@ public:
     {
         if (!tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
         tt::SelfPin pin(this);
-        UnwindBox<tt::TryBuf> xml_buf(new (std::nothrow) tt::TryBuf());
+        tt::Box<tt::TryBuf> xml_buf;
         if (!xml_buf) return E_OUTOFMEMORY;
         HRESULT hr = read_stream_all(pStm, &*xml_buf);
         if (hr < 0) return hr;
@@ -5012,7 +5000,7 @@ public:
                 r = gsw(h_, (UINT)fld, buf.data(), &sz2);
                 if (r == 0) {
                     if (res) {
-                        BSTR b = tt_SysAllocStringLen(buf.data(), sz2);
+                        BSTR b = tt_alloc_bstr(buf.data(), (size_t)sz2);
                         if (!b) return E_OUTOFMEMORY;
                         return p123_publish_bstr(res, b);
                     }
@@ -5205,7 +5193,7 @@ public:
         if (dt == VT_I2 || dt == VT_I4) {
             res->vt = VT_I4; res->lVal = (LONG)ival;
         } else if (dt == 30 /* VT_LPSTR */) {
-            BSTR b = tt_SysAllocStringLen(buf.data(), sz);
+            BSTR b = tt_alloc_bstr(buf.data(), (size_t)sz);
             if (!b) return E_OUTOFMEMORY;
             res->vt = VT_BSTR;
             res->bstrVal = b;
@@ -5477,7 +5465,7 @@ public:
         case 2: { /* Property */
             if (flags & DISPATCH_PROPERTYPUT_) {
                 if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-                UnwindBox<std::u16string> nm(new (std::nothrow) std::u16string());
+                tt::Box<std::u16string> nm;
                 if (!nm) return E_OUTOFMEMORY;
                 std::u16string val;
                 if (!msi_strict_bstr(args[1], &*nm) || variant_to_bstr(args[0], &val) < 0) return DISP_E_TYPEMISMATCH;
@@ -5501,7 +5489,7 @@ public:
                 buf.assign((size_t)sz2, 0);
                 if (gp && gp(h_, reinterpret_cast<const WCHAR *>(nm.c_str()), buf.data(), &sz2) == 0) {
                     if (res) {
-                        BSTR b = tt_SysAllocStringLen(buf.data(), sz2);
+                        BSTR b = tt_alloc_bstr(buf.data(), (size_t)sz2);
                         if (!b) return E_OUTOFMEMORY;
                         return p123_publish_bstr(res, b);
                     }
@@ -5701,7 +5689,7 @@ class MsiInstallerObj final : public IDispatch {
                     if (!exp) return E_OUTOFMEMORY;
                     DWORD got = ees(ws, exp.get(), need + 1u);
                     UINT len = (got > 0) ? (UINT)(got <= need + 1u ? got - 1u : need) : 0u;
-                    BSTR b = tt_SysAllocStringLen(exp.get(), len);
+                    BSTR b = tt_alloc_bstr(exp.get(), (size_t)len);
                     return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
                 }
                 BSTR b = alloc_bstr_u16(u"");
@@ -5749,7 +5737,7 @@ class MsiInstallerObj final : public IDispatch {
             if (!rqi || rqi(hk, cls, &csz, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != 0) csz = 0;
             rclose(hk);
             if (!res) return S_OK;
-            BSTR b = tt_SysAllocStringLen(cls, csz);
+            BSTR b = tt_alloc_bstr(cls, (size_t)csz);
             return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
         }
         if (idx > 0) {
@@ -5759,7 +5747,7 @@ class MsiInstallerObj final : public IDispatch {
             lr = rev ? rev(hk, (DWORD)(idx - 1), nm, &nsz, nullptr, nullptr, nullptr, nullptr) : 259;
             rclose(hk);
             if (lr == 0 && res) {
-                BSTR b = tt_SysAllocStringLen(nm, nsz);
+                BSTR b = tt_alloc_bstr(nm, (size_t)nsz);
                 return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
             }
             return S_OK;
@@ -5770,7 +5758,7 @@ class MsiInstallerObj final : public IDispatch {
         lr = rek ? rek(hk, (DWORD)(-(uint32_t)idx - 1u), nm, &nsz, nullptr, nullptr, nullptr, nullptr) : 259;
         rclose(hk);
         if (lr == 0 && res) {
-            BSTR b = tt_SysAllocStringLen(nm, nsz);
+            BSTR b = tt_alloc_bstr(nm, (size_t)nsz);
             return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
         }
         return S_OK;
@@ -6015,7 +6003,7 @@ public:
         case 12: { /* Environment(name) */
             if (flags & DISPATCH_PROPERTYPUT_) {
                 if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-                UnwindBox<std::u16string> nm(new (std::nothrow) std::u16string());
+                tt::Box<std::u16string> nm;
                 if (!nm) return E_OUTOFMEMORY;
                 std::u16string val;
                 if (!msi_strict_bstr(args[1], &*nm) || variant_to_bstr(args[0], &val) < 0) return DISP_E_TYPEMISMATCH;
@@ -6042,13 +6030,13 @@ public:
                     if (n >= cap2) n = 0;
                 }
                 if (res) {
-                    BSTR b = tt_SysAllocStringLen(buf.get(), n);
+                    BSTR b = tt_alloc_bstr(buf.get(), (size_t)n);
                     if (!b) return E_OUTOFMEMORY;
                     return p123_publish_bstr(res, b);
                 }
             } else if (res) {
                 WCHAR empty = 0;
-                BSTR b = tt_SysAllocStringLen(&empty, 0);
+                BSTR b = tt_alloc_bstr(&empty, 0);
                 if (!b) return E_OUTOFMEMORY;
                 return p123_publish_bstr(res, b);
             }
@@ -6063,11 +6051,22 @@ public:
             if (variant_to_bstr(a0, &path) < 0) return DISP_E_TYPEMISMATCH;
             auto gfv = api_fn<UINT (WINAPI *)(const WCHAR *, WCHAR *, DWORD *, WCHAR *, DWORD *)>("msi", "MsiGetFileVersionW");
             if (!gfv) return E_FAIL;
-            WCHAR ver[128] = {}; DWORD vsz = 128;
-            UINT r = gfv(reinterpret_cast<const WCHAR *>(path.c_str()), ver, &vsz, nullptr, nullptr);
+            DWORD vsz = 128;
+            std::vector<WCHAR> ver;
+            if (!tt::try_vec_grow(ver, vsz)) return E_OUTOFMEMORY;
+            ver.assign(vsz, 0);
+            UINT r = gfv(reinterpret_cast<const WCHAR *>(path.c_str()), ver.data(), &vsz, nullptr, nullptr);
+            if (r == 234 /* ERROR_MORE_DATA */) {
+                DWORD need = 0;
+                if (!tt::checked_add(vsz, (DWORD)1, &need) || !tt::try_vec_grow(ver, (size_t)need))
+                    return E_OUTOFMEMORY;
+                ver.assign((size_t)need, 0);
+                vsz = need;
+                r = gfv(reinterpret_cast<const WCHAR *>(path.c_str()), ver.data(), &vsz, nullptr, nullptr);
+            }
             if (r != 0) return msi_throw(ex, u"FileVersion,Path");
             if (res) {
-                BSTR b = tt_SysAllocStringLen(ver, vsz < 128 ? vsz : 127);
+                BSTR b = tt_alloc_bstr(ver.data(), (size_t)vsz);
                 if (!b) return E_OUTOFMEMORY;
                 return p123_publish_bstr(res, b);
             }
@@ -6092,11 +6091,22 @@ public:
             if (pnull || anull) return msi_throw(ex, u"ProductInfo,Product,Attribute");
             auto gpi = api_fn<UINT (WINAPI *)(const WCHAR *, const WCHAR *, WCHAR *, DWORD *)>("msi", "MsiGetProductInfoW");
             if (!gpi) return E_FAIL;
-            WCHAR buf[1024]; DWORD sz = 1024;
-            UINT r = gpi(reinterpret_cast<const WCHAR *>(pc.c_str()), reinterpret_cast<const WCHAR *>(attr.c_str()), buf, &sz);
+            DWORD sz = 1024;
+            std::vector<WCHAR> buf;
+            if (!tt::try_vec_grow(buf, sz)) return E_OUTOFMEMORY;
+            buf.assign(sz, 0);
+            UINT r = gpi(reinterpret_cast<const WCHAR *>(pc.c_str()), reinterpret_cast<const WCHAR *>(attr.c_str()), buf.data(), &sz);
+            if (r == 234 /* ERROR_MORE_DATA */) {
+                DWORD need = 0;
+                if (!tt::checked_add(sz, (DWORD)1, &need) || !tt::try_vec_grow(buf, (size_t)need))
+                    return E_OUTOFMEMORY;
+                buf.assign((size_t)need, 0);
+                sz = need;
+                r = gpi(reinterpret_cast<const WCHAR *>(pc.c_str()), reinterpret_cast<const WCHAR *>(attr.c_str()), buf.data(), &sz);
+            }
             if (r != 0) return msi_throw(ex, u"ProductInfo,Product,Attribute");
             if (res) {
-                BSTR b = tt_SysAllocStringLen(buf, sz < 1024 ? sz : 1023);
+                BSTR b = tt_alloc_bstr(buf.data(), (size_t)sz);
                 return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
             }
             return S_OK;
@@ -6594,7 +6604,7 @@ public:
         switch (id) {
         case 1: {
             if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-            UnwindBox<std::u16string> s(new (std::nothrow) std::u16string());
+            tt::Box<std::u16string> s;
             if (!s) return E_OUTOFMEMORY;
             LONG t = 0;
             if (variant_to_bstr(arg_at(0), &*s) < 0 || variant_to_long(arg_at(1), &t) < 0) return DISP_E_TYPEMISMATCH;
@@ -7363,7 +7373,7 @@ public:
         tt::SelfPin pin(this);
         if (id == 1 && dp.cArgs == 4) {
             struct OpenArgs { std::u16string path, user, pass; };
-            UnwindBox<OpenArgs> oa(new (std::nothrow) OpenArgs());
+            tt::Box<OpenArgs> oa;
             if (!oa) return E_OUTOFMEMORY;
             LONG flags = 0;
             if (variant_to_bstr(args[3], &oa->path) < 0 || variant_to_bstr(args[2], &oa->user) < 0 ||
@@ -7714,7 +7724,7 @@ static HRESULT p123_stream_read_u16_exact(ISequentialStream_ *ss, uint32_t wchar
     if (wchars == 0) return S_OK;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)wchars, sizeof(char16_t), &bytes)) return E_OUTOFMEMORY;
-    UnwindBox<tt::TryBuf> tb(new (std::nothrow) tt::TryBuf());
+    tt::Box<tt::TryBuf> tb;
     if (!tb) return E_OUTOFMEMORY;
     HRESULT hr = p123_stream_read_bytes_exact(ss, bytes, tb.operator->());
     if (hr < 0) return hr;
@@ -7777,8 +7787,8 @@ public:
             if (cb_ansi == 0 || cb_ansi > 0x7FFFFFFFu) {
                 hr = E_FAIL;
             } else {
-                UnwindBox<tt::TryBuf> ansi(new (std::nothrow) tt::TryBuf());
-                UnwindBox<tt::TryBuf> uni(new (std::nothrow) tt::TryBuf());
+                tt::Box<tt::TryBuf> ansi;
+                tt::Box<tt::TryBuf> uni;
                 if (!ansi || !uni) {
                     hr = E_OUTOFMEMORY;
                 } else {
@@ -7854,7 +7864,7 @@ public:
         if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
         if (!tt_probe_com_iface(ss, 5, true)) { tt::com_release_safe(ss); return E_INVALIDARG; }
         tt::UnwindUndo ss_undo(static_cast<void *>(ss), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
-        UnwindBox<std::u16string> nm(new (std::nothrow) std::u16string());
+        tt::Box<std::u16string> nm;
         if (!nm) {
             hr = E_OUTOFMEMORY;
         } else {
@@ -8927,7 +8937,7 @@ public:
         *resid = 0;
         tt::SelfPin pin(this);
         GuestRef<IDispenserDriver_> *drv = nullptr;
-        UnwindBox<std::vector<DWORD_PTR>> cands(new (std::nothrow) std::vector<DWORD_PTR>());
+        tt::Box<std::vector<DWORD_PTR>> cands;
         if (!cands) return E_OUTOFMEMORY;
         {
             tt::ScopedLock lk(mu_);
@@ -9081,7 +9091,7 @@ public:
     }
     HRESULT WINAPI Close() override
     {
-        UnwindBox<std::vector<DWORD_PTR>> pool(new (std::nothrow) std::vector<DWORD_PTR>());
+        tt::Box<std::vector<DWORD_PTR>> pool;
         if (!pool) return E_OUTOFMEMORY;
         GuestRef<IDispenserDriver_> *drv = nullptr;
         {
@@ -10172,7 +10182,7 @@ class PackageObj final : public IOleObject_ {
             auto *rs = (PkgReadStage *)tt_heap_alloc(sizeof(PkgReadStage), true);
             if (!rs) { stm_undo.end(); tt::com_release_safe(stm); return E_OUTOFMEMORY; }
             tt::UnwindUndo rs_undo(rs, tt_heap_free);
-            UnwindBox<tt::TryBuf> buf_box(new (std::nothrow) tt::TryBuf());
+            tt::Box<tt::TryBuf> buf_box;
             if (!buf_box) { rs_undo.end(); tt_heap_free(rs); stm_undo.end(); tt::com_release_safe(stm); return E_OUTOFMEMORY; }
             tt::TryBuf &buf = *buf_box;
             for (;;) {

@@ -1154,8 +1154,7 @@ DWORD stub_call(void *stub_buffer, IRpcChannelBuffer_ *channel, RPC_MESSAGE_ *ms
         obj = ((tt::IUnknown **)stub_buffer)[2];
         if (!obj) return (DWORD)0x80010108;   /* RPC_E_DISCONNECTED */
         if (msg->ProcNum >= h->count || msg->ProcNum < 3) return RPC_S_PROCNUM_OUT_OF_RANGE;
-        if (!tt_probe_com_slots(obj, { msg->ProcNum }, false)) return (DWORD)0xC0000005u;
-        fn = (*(void ***)obj)[msg->ProcNum];
+        if (!tt_peek_com_slot(obj, msg->ProcNum, &fn, false)) return (DWORD)0xC0000005u;
     } else {
         const RPC_INTERFACE_ *itf = (const RPC_INTERFACE_ *)msg->RpcInterfaceInformation;
         if (!itf || !itf->InterpreterInfo) return RPC_S_INTERNAL_ERROR;

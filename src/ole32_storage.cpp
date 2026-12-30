@@ -21,6 +21,7 @@
 #include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/istream_read.h"
@@ -245,11 +246,24 @@ struct LockBytesBacking final : cfb::Backing {
     uint64_t end = 0;
     bool end_known = false;
     bool locked = false;
-    explicit LockBytesBacking(ILockBytes *l) : lb(l), own(tt_code_is_titania((*(void ***)l)[3] /* ReadAt */)) { call([&] { return lb->AddRef(); }); }
+    bool held = false;
+    static bool lb_is_own(ILockBytes *l)
+    {
+        void *fn = nullptr;
+        return tt_peek_com_slot(l, 3, &fn) && tt_code_is_titania(fn);
+    }
+    explicit LockBytesBacking(ILockBytes *l) : lb(l), own(lb_is_own(l))
+    {
+        if (own) { lb->AddRef(); held = true; }
+        else held = tt::com_addref_safe(lb);
+    }
     ~LockBytesBacking() override
     {
         if (locked) call([&] { return lb->UnlockRegion(0x7FFFFF80ULL, 1, 2); });
-        call([&] { return lb->Release(); });
+        if (held) {
+            if (own) lb->Release();
+            else tt::com_release_safe(lb);
+        }
     }
     HRESULT stat_lb(STATSTG *out)
     {
@@ -2346,6 +2360,7 @@ static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode
     if (!(mode & (STGM_CREATE | STGM_CONVERT))) return cfb::STG_E_FILEALREADYEXISTS;
     std::unique_ptr<LockBytesBacking> b(new (std::nothrow) LockBytesBacking(lb));
     if (!b) return cfb::STG_E_INSUFFICIENTMEMORY;
+    if (!b->held) return cfb::STG_E_INVALIDPOINTER;
     if ((hr = b->acquire_lock()) < 0) return hr;
     Doc *doc = new (std::nothrow) Doc();
     if (!doc) return cfb::STG_E_INSUFFICIENTMEMORY;
@@ -2369,6 +2384,7 @@ static WINAPI HRESULT tt_StgOpenStorageOnILockBytes(ILockBytes *lb, IStorage *pr
     if (priority) { tt::AppCall app; priority->Release(); }
     std::unique_ptr<LockBytesBacking> bk(new (std::nothrow) LockBytesBacking(lb));
     if (!bk) return cfb::STG_E_INSUFFICIENTMEMORY;
+    if (!bk->held) return cfb::STG_E_INVALIDPOINTER;
     DWORD sh = mode & 0x70u;
     bool need_lock = can_write(mode) || sh == STGM_SHARE_EXCLUSIVE || (mode & STGM_PRIORITY) != 0;
     if (need_lock && (hr = bk->acquire_lock()) < 0) return hr;

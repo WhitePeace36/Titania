@@ -25084,8 +25084,9 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                                     fn->set_proc(script_trim(bh), params, false, ev_name, false,
                                                  scope->kind() == u"CallFrame" ? scope : nullptr);
                                     using BindHandlerFn = HRESULT (WINAPI *)(IUnknown *, const WCHAR *, IDispatch *);
-                                    auto bind_fn = reinterpret_cast<BindHandlerFn>((*reinterpret_cast<void ***>(beh))[3]);
-                                    if (bind_fn && tt_code_callable(reinterpret_cast<const void *>(bind_fn))) {
+                                    void *bind_raw = nullptr;
+                                    if (tt_peek_com_slot(beh, 3, &bind_raw)) {
+                                        auto bind_fn = reinterpret_cast<BindHandlerFn>(bind_raw);
                                         size_t bytes = 0;
                                         WCHAR *gev = tt::checked_mul(ev_name.size() + 1u, sizeof(WCHAR), &bytes)
                                             ? static_cast<WCHAR *>(tt_heap_alloc(bytes, false)) : nullptr;

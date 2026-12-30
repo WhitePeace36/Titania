@@ -721,10 +721,6 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         if (!(name && *name && tt_sa_refuses_new(refused, csa))) { tt_set_last_error(refused); return NULL; }
         if (csa) csa = &sa_own.own;   /* keep snapshotted bInheritHandle; refused SD is never applied to a new object */
     }
-    if (((access | raw_access) & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
-        tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
-        return NULL;
-    }
     if (!file) file = INVALID_HANDLE_VALUE;   /* Win32 CreateFileMapping(NULL, ...) == pagefile section (NtCreateSection FileHandle=NULL) */
     /* the protection one of the six a section takes, the SEC_ flags in the combinations Windows takes (Wine's
      * kernel32 tables): bug: any value was taken, PAGE_NOACCESS/PAGE_EXECUTE and SEC_FILE, SEC_RESERVE|SEC_COMMIT
@@ -741,6 +737,14 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
             bad |= (sec & S_LARGE) && ((sec & S_RESERVE) || file != INVALID_HANDLE_VALUE);
         }
         if (bad) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    }
+    if (!from_cfm && (raw_access & ~0xF31F001Fu)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    if (((access | raw_access) & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+        tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+        return NULL;
     }
     if (prot & 0x1000000 /* SEC_IMAGE */) {
         /* an image section needs a PE file: its size is the image's, whatever the caller asked; without a file

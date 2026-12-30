@@ -7969,10 +7969,9 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         if (!tom_doc_filename(var, &fname)) return E_INVALIDARG;
 
         UI("kernel32", CreateFileW, HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
-        UI("kernel32", ReadFile, BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *));
         UI("kernel32", CloseHandle, BOOL (WINAPI *)(HANDLE));
         UI("kernel32", GetLastError, DWORD (WINAPI *)());
-        if (!CreateFileW_ || !ReadFile_ || !CloseHandle_) return E_FAIL;
+        if (!CreateFileW_ || !CloseHandle_) return E_FAIL;
 
         DWORD access = (flags & 0x100 /* tomReadOnly */) ? 0x80000000u : (0x80000000u | 0x40000000u);
         DWORD share = 3u; /* FILE_SHARE_READ | FILE_SHARE_WRITE */
@@ -7996,7 +7995,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         std::unique_ptr<char[]> buf(new (std::nothrow) char[65536]);
         if (!buf) { CloseHandle_(hf); return E_OUTOFMEMORY; }
         DWORD got = 0;
-        while (ReadFile_(hf, buf.get(), 65536, &got, nullptr) && got > 0) {
+        while (tt_file_read_host(hf, buf.get(), 65536, &got, nullptr) && got > 0) {
             if (!raw.append(buf.get(), got)) { CloseHandle_(hf); return E_OUTOFMEMORY; }
         }
         bool keep_open = (flags & (0x200 /* tomShareDenyRead */ | 0x400 /* tomShareDenyWrite */)) != 0;
@@ -8050,10 +8049,9 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         if (!tom_doc_filename(var, &fname)) return E_INVALIDARG;
 
         UI("kernel32", CreateFileW, HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
-        UI("kernel32", WriteFile, BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *));
         UI("kernel32", CloseHandle, BOOL (WINAPI *)(HANDLE));
         UI("kernel32", GetLastError, DWORD (WINAPI *)());
-        if (!CreateFileW_ || !WriteFile_ || !CloseHandle_) return E_FAIL;
+        if (!CreateFileW_ || !CloseHandle_) return E_FAIL;
 
         DWORD disp = 2u; /* CREATE_ALWAYS default */
         switch (flags & 0xF0) {
@@ -8098,7 +8096,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         while (off < payload.size()) {
             DWORD chunk = (DWORD)std::min<size_t>(payload.size() - off, 0x100000u);
             DWORD wrote = 0;
-            if (!WriteFile_(hf, payload.data() + off, chunk, &wrote, nullptr) || wrote == 0) {
+            if (!tt_file_write_host(hf, payload.data() + off, chunk, &wrote, nullptr) || wrote == 0) {
                 DWORD err = GetLastError_ ? GetLastError_() : 29u;
                 CloseHandle_(hf);
                 return (HRESULT)(0x80070000u | (err & 0xFFFFu));

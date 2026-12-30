@@ -1113,27 +1113,34 @@ std::string variant_string(const VARIANT &v)
 
 HRESULT tt_VariantCopyInd_(VARIANT *d, const VARIANT *s)
 {
+    if (!d || !s) return E_INVALIDARG;
     const VARIANT *cur = s;
-    for (int depth = 0; depth < 8 && cur; ++depth) {
-        if (!tt_mem_readable(cur, sizeof(VARIANT))) return E_INVALIDARG;
-        if (cur->vt == (VT_VARIANT | VT_BYREF)) {
-            if (!cur->byref) return E_INVALIDARG;
-            cur = (const VARIANT *)cur->byref;
+    bool deref_var = false;
+    VARIANT cur_v{};
+    for (;;) {
+        if (!tt_probe_peek_copy(&cur_v, cur, sizeof(cur_v))) return E_INVALIDARG;
+        if (cur_v.vt == (VT_VARIANT | VT_BYREF)) {
+            if (deref_var || !cur_v.byref) return E_INVALIDARG;
+            deref_var = true;
+            cur = (const VARIANT *)cur_v.byref;
             continue;
         }
-        if ((cur->vt == VT_UNKNOWN || cur->vt == VT_DISPATCH) && cur->punkVal) {
-            if (!probe_com_slots3(cur->punkVal)) return E_INVALIDARG;
-        } else if (cur->vt == (VT_UNKNOWN | VT_BYREF) || cur->vt == (VT_DISPATCH | VT_BYREF)) {
-            if (!cur->byref || !tt_mem_readable(cur->byref, sizeof(void *))) return E_INVALIDARG;
+        if ((cur_v.vt == VT_UNKNOWN || cur_v.vt == VT_DISPATCH) && cur_v.punkVal) {
+            if (!probe_com_slots3(cur_v.punkVal)) return E_INVALIDARG;
+        } else if (cur_v.vt == (VT_UNKNOWN | VT_BYREF) || cur_v.vt == (VT_DISPATCH | VT_BYREF)) {
             void *p = nullptr;
-            memcpy(&p, cur->byref, sizeof(void *));
+            if (!cur_v.byref || !tt_probe_peek_copy(&p, cur_v.byref, sizeof(p))) return E_INVALIDARG;
             if (p && !probe_com_slots3(p)) return E_INVALIDARG;
-        } else if (cur->vt & VT_ARRAY) {
+            cur_v.vt = (VARTYPE)(cur_v.vt & ~VT_BYREF);
+            cur_v.punkVal = (IUnknown *)p;
+        } else if (cur_v.vt & VT_ARRAY) {
             SAFEARRAY *sa_p = nullptr;
-            if (cur->vt & VT_BYREF) {
-                if (!cur->byref || !tt_probe_peek_copy(&sa_p, cur->byref, sizeof(sa_p))) return E_INVALIDARG;
+            if (cur_v.vt & VT_BYREF) {
+                if (!cur_v.byref || !tt_probe_peek_copy(&sa_p, cur_v.byref, sizeof(sa_p))) return E_INVALIDARG;
+                cur_v.vt = (VARTYPE)(cur_v.vt & ~VT_BYREF);
+                cur_v.parray = sa_p;
             } else {
-                sa_p = cur->parray;
+                sa_p = cur_v.parray;
             }
             if (sa_p) {
                 SAFEARRAY sa{};
@@ -1147,7 +1154,7 @@ HRESULT tt_VariantCopyInd_(VARIANT *d, const VARIANT *s)
         break;
     }
     tt::AppCall app;
-    return tt_VariantCopyInd(d, s);
+    return tt_VariantCopyInd(d, &cur_v);
 }
 static void addref_com_safe(IUnknown *p) { if (p && probe_com_slots3(p)) { tt::AppCall app; p->AddRef(); } }
 static void free_bstr_safe(void *p) { tt_SysFreeString(static_cast<BSTR>(p)); }

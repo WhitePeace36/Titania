@@ -14973,17 +14973,20 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             if (qi_guest_hr(sample, kIID_IMFSample, &smp) < 0 || !smp) return E_INVALIDARG;
             tt::CallRefs refs;
             hold_com_safe(refs, smp);
-            if (!tt_probe_com_slots(smp, {35, 37, 41})) return E_INVALIDARG;
-            void **vt = *reinterpret_cast<void ***>(smp);
+            void *fn35 = nullptr, *fn37 = nullptr, *fn41 = nullptr;
+            if (!tt_peek_com_slot(smp, 35, &fn35) ||
+                !tt_peek_com_slot(smp, 37, &fn37, false) ||
+                !tt_peek_com_slot(smp, 41, &fn41, false))
+                return E_INVALIDARG;
             using fn_get_ll = HRESULT (WINAPI *)(IUnknown *, LONGLONG *);
             using fn_c2cb = HRESULT (WINAPI *)(IUnknown *, IMFMediaBuffer_m **);
             LONGLONG ts = 0, dur = 0;
             DWORD dmo_flags = 0;
-            { tt::AppCall app; if (reinterpret_cast<fn_get_ll>(vt[35])(smp, &ts) >= 0) dmo_flags |= 2u /* DMO_INPUT_DATA_BUFFERF_TIME */; }
-            { tt::AppCall app; if (reinterpret_cast<fn_get_ll>(vt[37])(smp, &dur) >= 0) dmo_flags |= 4u /* DMO_INPUT_DATA_BUFFERF_TIMELENGTH */; }
+            { tt::AppCall app; if (reinterpret_cast<fn_get_ll>(fn35)(smp, &ts) >= 0) dmo_flags |= 2u /* DMO_INPUT_DATA_BUFFERF_TIME */; }
+            { tt::AppCall app; if (reinterpret_cast<fn_get_ll>(fn37)(smp, &dur) >= 0) dmo_flags |= 4u /* DMO_INPUT_DATA_BUFFERF_TIMELENGTH */; }
             IMFMediaBuffer_m *mb = nullptr;
             HRESULT hr;
-            { tt::AppCall app; hr = reinterpret_cast<fn_c2cb>(vt[41])(smp, &mb); }
+            { tt::AppCall app; hr = reinterpret_cast<fn_c2cb>(fn41)(smp, &mb); }
             if (hr < 0 || !mb) return hr < 0 ? hr : E_FAIL;
             hold_com_safe(refs, mb);
             if (!tt_probe_com_slots(mb, {3, 4})) return E_INVALIDARG;
@@ -15038,18 +15041,22 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
                 chr = pCMB(need, &nb);
                 if (chr < 0 || !nb) return chr < 0 ? chr : E_OUTOFMEMORY;
                 hold_com_safe(refs, nb);
-                void **svt = *reinterpret_cast<void ***>(smp);
+                void *fn42 = nullptr;
+                if (!tt_peek_com_slot(smp, 42, &fn42)) return E_FAIL;
                 using fn_ab = HRESULT (WINAPI *)(IUnknown *, IMFMediaBuffer_m *);
-                { tt::AppCall app; chr = reinterpret_cast<fn_ab>(svt[42])(smp, nb); }
+                { tt::AppCall app; chr = reinterpret_cast<fn_ab>(fn42)(smp, nb); }
                 if (chr < 0) return chr;
                 created_smp = true;
             }
-            if (!tt_probe_com_slots(smp, {36, 38, 40})) return E_INVALIDARG;
-            void **svt = *reinterpret_cast<void ***>(smp);
+            void *fn36 = nullptr, *fn38 = nullptr, *fn40 = nullptr;
+            if (!tt_peek_com_slot(smp, 36, &fn36) ||
+                !tt_peek_com_slot(smp, 38, &fn38, false) ||
+                !tt_peek_com_slot(smp, 40, &fn40, false))
+                return E_INVALIDARG;
             using fn_gb = HRESULT (WINAPI *)(IUnknown *, DWORD, IMFMediaBuffer_m **);
             IMFMediaBuffer_m *mb = nullptr;
             HRESULT hr;
-            { tt::AppCall app; hr = reinterpret_cast<fn_gb>(svt[40])(smp, 0, &mb); }
+            { tt::AppCall app; hr = reinterpret_cast<fn_gb>(fn40)(smp, 0, &mb); }
             if (hr < 0 || !mb) return hr < 0 ? hr : E_INVALIDARG;
             hold_com_safe(refs, mb);
             if (!tt_probe_com_slots(mb, {3, 4, 6})) return E_INVALIDARG;
@@ -15067,9 +15074,9 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             { tt::AppCall app; mb->SetCurrentLength(adapter.cur_len_); }
             using fn_set_ll = HRESULT (WINAPI *)(IUnknown *, LONGLONG);
             if (dmo_out.dwStatus & 2u /* DMO_OUTPUT_DATA_BUFFERF_TIME */)
-                { tt::AppCall app; reinterpret_cast<fn_set_ll>(svt[36])(smp, dmo_out.rtTimestamp); }
+                { tt::AppCall app; reinterpret_cast<fn_set_ll>(fn36)(smp, dmo_out.rtTimestamp); }
             if (dmo_out.dwStatus & 4u /* DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH */)
-                { tt::AppCall app; reinterpret_cast<fn_set_ll>(svt[38])(smp, dmo_out.rtTimelength); }
+                { tt::AppCall app; reinterpret_cast<fn_set_ll>(fn38)(smp, dmo_out.rtTimelength); }
             if (created_smp) {
                 tt::com_addref_safe(smp);
                 out0.pSample = smp;
@@ -16576,19 +16583,19 @@ public:
             reinterpret_cast<fn_cb>(cb_fn)(wp, lp);
         } else if (m == Mode::CbIface && cb_if && cb_if->ptr) {
             ComBoxPin pin_c(std::move(cb_if));
-            if (tt_probe_com_slots(pin_c.ptr(), {3})) {
-                void **vt = *reinterpret_cast<void ***>(pin_c.ptr());
+            void *fn3 = nullptr;
+            if (tt_peek_com_slot(pin_c.ptr(), 3, &fn3)) {
                 using fn_nc = HRESULT (WINAPI *)(IUnknown *, WPARAM, LPARAM);
                 tt::AppCall app;
-                reinterpret_cast<fn_nc>(vt[3])(pin_c.ptr(), wp, lp);
+                reinterpret_cast<fn_nc>(fn3)(pin_c.ptr(), wp, lp);
             }
         } else if (m == Mode::Sink && sink && sink->ptr) {
             ComBoxPin pin_s(std::move(sink));
-            if (tt_probe_com_slots(pin_s.ptr(), {3})) {
-                void **vt = *reinterpret_cast<void ***>(pin_s.ptr());
+            void *fn3 = nullptr;
+            if (tt_peek_com_slot(pin_s.ptr(), 3, &fn3)) {
                 using fn_n = HRESULT (WINAPI *)(IUnknown *);
                 tt::AppCall app;
-                reinterpret_cast<fn_n>(vt[3])(pin_s.ptr());
+                reinterpret_cast<fn_n>(fn3)(pin_s.ptr());
             }
         }
     }

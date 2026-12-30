@@ -1632,17 +1632,27 @@ struct IMAGEHLP_SYMBOL64_ { DWORD SizeOfStruct; DWORD64 Address; DWORD Size, Fla
 static_assert(sizeof(IMAGEHLP_SYMBOL64_) == 32, "IMAGEHLP_SYMBOL64");
 bool fill_sym64(IMAGEHLP_SYMBOL64_ *s, const std::string &name, DWORD64 addr, DWORD sz = 0, DWORD fl = 0x200)
 {
-    if (!s || !tt_mem_writable(s, sizeof(IMAGEHLP_SYMBOL64_) - 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
-    if (s->SizeOfStruct < sizeof(IMAGEHLP_SYMBOL64_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
-    DWORD maxn = s->MaxNameLength;
+    IMAGEHLP_SYMBOL64_ snap{};
+    constexpr size_t hdr_sz = offsetof(IMAGEHLP_SYMBOL64_, Name);
+    if (!s || !tt_mem_writable(s, sizeof(IMAGEHLP_SYMBOL64_) - 1) || !tt_probe_peek_copy(&snap, s, hdr_sz)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return false;
+    }
+    if (snap.SizeOfStruct < sizeof(IMAGEHLP_SYMBOL64_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
+    DWORD maxn = snap.MaxNameLength;
     size_t ncopy = 0;
     if (maxn) {
         size_t want = name.size() < (size_t)(maxn - 1) ? name.size() : (size_t)(maxn - 1);
         if (!tt_mem_writable(s->Name, want + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
         ncopy = want;
     }
-    s->Address = addr; s->Size = sz; s->Flags = fl;
-    if (maxn) { if (ncopy) memcpy(s->Name, name.data(), ncopy); s->Name[ncopy] = 0; }
+    snap.Address = addr; snap.Size = sz; snap.Flags = fl;
+    if (!tt_probe_poke_copy(s, &snap, hdr_sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
+    if (maxn) {
+        if (ncopy && !tt_probe_poke_copy(s->Name, name.data(), ncopy)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
+        char nul = 0;
+        if (!tt_probe_poke_copy(s->Name + ncopy, &nul, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
+    }
     return true;
 }
 }
@@ -1660,7 +1670,10 @@ static WINAPI BOOL tt_SymGetSymFromAddr64(HANDLE process, DWORD64 addr, DWORD64 
         if (hit) { sz = hit->size; fl = hit->flags; }
     }
     if (!fill_sym64(s, name, start, sz, fl)) return FALSE;
-    if (disp) *disp = addr - start;
+    if (disp) {
+        DWORD64 dval = addr - start;
+        if (!tt_probe_poke_copy(disp, &dval, sizeof dval)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    }
     return TRUE;
 }
 /* The 32-bit form (both arches export it): a DWORD address and IMAGEHLP_SYMBOL (DWORD Address). Its own entry,
@@ -1670,17 +1683,27 @@ struct IMAGEHLP_SYMBOL_ { DWORD SizeOfStruct, Address, Size, Flags, MaxNameLengt
 static_assert(sizeof(IMAGEHLP_SYMBOL_) == 24, "IMAGEHLP_SYMBOL");
 bool fill_sym32(IMAGEHLP_SYMBOL_ *s, const std::string &name, DWORD64 addr, DWORD sz = 0, DWORD fl = 0x200)
 {
-    if (!s || !tt_mem_writable(s, sizeof(IMAGEHLP_SYMBOL_) - 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
-    if (s->SizeOfStruct < sizeof(IMAGEHLP_SYMBOL_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
-    DWORD maxn = s->MaxNameLength;
+    IMAGEHLP_SYMBOL_ snap{};
+    constexpr size_t hdr_sz = offsetof(IMAGEHLP_SYMBOL_, Name);
+    if (!s || !tt_mem_writable(s, sizeof(IMAGEHLP_SYMBOL_) - 1) || !tt_probe_peek_copy(&snap, s, hdr_sz)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return false;
+    }
+    if (snap.SizeOfStruct < sizeof(IMAGEHLP_SYMBOL_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
+    DWORD maxn = snap.MaxNameLength;
     size_t ncopy = 0;
     if (maxn) {
         size_t want = name.size() < (size_t)(maxn - 1) ? name.size() : (size_t)(maxn - 1);
         if (!tt_mem_writable(s->Name, want + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
         ncopy = want;
     }
-    s->Address = (DWORD)addr; s->Size = sz; s->Flags = fl;
-    if (maxn) { if (ncopy) memcpy(s->Name, name.data(), ncopy); s->Name[ncopy] = 0; }
+    snap.Address = (DWORD)addr; snap.Size = sz; snap.Flags = fl;
+    if (!tt_probe_poke_copy(s, &snap, hdr_sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
+    if (maxn) {
+        if (ncopy && !tt_probe_poke_copy(s->Name, name.data(), ncopy)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
+        char nul = 0;
+        if (!tt_probe_poke_copy(s->Name + ncopy, &nul, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
+    }
     return true;
 }
 bool sym_step(HANDLE process, DWORD64 cur_addr, bool next, std::string *name, DWORD64 *out_addr)
@@ -1715,7 +1738,11 @@ static WINAPI BOOL tt_SymGetSymFromAddr(HANDLE process, DWORD addr, DWORD *disp,
         tt::ScopedLock l(sym_lock);
         if (!find_proc(process)) return FALSE;
     }
-    if (s->SizeOfStruct < sizeof(IMAGEHLP_SYMBOL_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    IMAGEHLP_SYMBOL_ hdr{};
+    if (!tt_probe_peek_copy(&hdr, s, offsetof(IMAGEHLP_SYMBOL_, Name)) || hdr.SizeOfStruct < sizeof(IMAGEHLP_SYMBOL_) - 1) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     {
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
@@ -1725,7 +1752,7 @@ static WINAPI BOOL tt_SymGetSymFromAddr(HANDLE process, DWORD addr, DWORD *disp,
         if (hit) { sz = hit->size; fl = hit->flags; }
     }
     if (!fill_sym32(s, name, start, sz, fl)) return FALSE;
-    if (disp) *disp = (DWORD)(addr - start);
+    if (disp && !tt_poke(disp, (DWORD)(addr - start))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_SymGetSymFromName64(HANDLE process, const char *spec, IMAGEHLP_SYMBOL64_ *s)
@@ -1737,19 +1764,27 @@ static WINAPI BOOL tt_SymGetSymFromName64(HANDLE process, const char *spec, IMAG
 }
 static WINAPI BOOL tt_SymGetSymNext64(HANDLE process, IMAGEHLP_SYMBOL64_ *s)
 {
-    if (!s || !tt_mem_writable(s, sizeof(IMAGEHLP_SYMBOL64_) - 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    IMAGEHLP_SYMBOL64_ hdr{};
+    if (!s || !tt_mem_writable(s, sizeof(IMAGEHLP_SYMBOL64_) - 1) || !tt_probe_peek_copy(&hdr, s, offsetof(IMAGEHLP_SYMBOL64_, Name))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     { tt::ScopedLock l(sym_lock); if (!find_proc(process)) return FALSE; }
-    if (s->SizeOfStruct < sizeof(IMAGEHLP_SYMBOL64_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (hdr.SizeOfStruct < sizeof(IMAGEHLP_SYMBOL64_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     std::string n; DWORD64 a = 0;
-    return sym_step(process, s->Address, true, &n, &a) && fill_sym64(s, n, a);
+    return sym_step(process, hdr.Address, true, &n, &a) && fill_sym64(s, n, a);
 }
 static WINAPI BOOL tt_SymGetSymPrev64(HANDLE process, IMAGEHLP_SYMBOL64_ *s)
 {
-    if (!s || !tt_mem_writable(s, sizeof(IMAGEHLP_SYMBOL64_) - 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    IMAGEHLP_SYMBOL64_ hdr{};
+    if (!s || !tt_mem_writable(s, sizeof(IMAGEHLP_SYMBOL64_) - 1) || !tt_probe_peek_copy(&hdr, s, offsetof(IMAGEHLP_SYMBOL64_, Name))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     { tt::ScopedLock l(sym_lock); if (!find_proc(process)) return FALSE; }
-    if (s->SizeOfStruct < sizeof(IMAGEHLP_SYMBOL64_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (hdr.SizeOfStruct < sizeof(IMAGEHLP_SYMBOL64_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     std::string n; DWORD64 a = 0;
-    return sym_step(process, s->Address, false, &n, &a) && fill_sym64(s, n, a);
+    return sym_step(process, hdr.Address, false, &n, &a) && fill_sym64(s, n, a);
 }
 static WINAPI BOOL tt_SymGetSymFromName(HANDLE process, const char *spec, IMAGEHLP_SYMBOL_ *s)
 {
@@ -1760,19 +1795,27 @@ static WINAPI BOOL tt_SymGetSymFromName(HANDLE process, const char *spec, IMAGEH
 }
 static WINAPI BOOL tt_SymGetSymNext(HANDLE process, IMAGEHLP_SYMBOL_ *s)
 {
-    if (!s || !tt_mem_writable(s, sizeof(IMAGEHLP_SYMBOL_) - 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    IMAGEHLP_SYMBOL_ hdr{};
+    if (!s || !tt_mem_writable(s, sizeof(IMAGEHLP_SYMBOL_) - 1) || !tt_probe_peek_copy(&hdr, s, offsetof(IMAGEHLP_SYMBOL_, Name))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     { tt::ScopedLock l(sym_lock); if (!find_proc(process)) return FALSE; }
-    if (s->SizeOfStruct < sizeof(IMAGEHLP_SYMBOL_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (hdr.SizeOfStruct < sizeof(IMAGEHLP_SYMBOL_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     std::string n; DWORD64 a = 0;
-    return sym_step(process, (DWORD64)s->Address, true, &n, &a) && fill_sym32(s, n, a);
+    return sym_step(process, (DWORD64)hdr.Address, true, &n, &a) && fill_sym32(s, n, a);
 }
 static WINAPI BOOL tt_SymGetSymPrev(HANDLE process, IMAGEHLP_SYMBOL_ *s)
 {
-    if (!s || !tt_mem_writable(s, sizeof(IMAGEHLP_SYMBOL_) - 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    IMAGEHLP_SYMBOL_ hdr{};
+    if (!s || !tt_mem_writable(s, sizeof(IMAGEHLP_SYMBOL_) - 1) || !tt_probe_peek_copy(&hdr, s, offsetof(IMAGEHLP_SYMBOL_, Name))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     { tt::ScopedLock l(sym_lock); if (!find_proc(process)) return FALSE; }
-    if (s->SizeOfStruct < sizeof(IMAGEHLP_SYMBOL_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (hdr.SizeOfStruct < sizeof(IMAGEHLP_SYMBOL_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     std::string n; DWORD64 a = 0;
-    return sym_step(process, (DWORD64)s->Address, false, &n, &a) && fill_sym32(s, n, a);
+    return sym_step(process, (DWORD64)hdr.Address, false, &n, &a) && fill_sym32(s, n, a);
 }
 template <class C> using enum_sym_cb = BOOL (WINAPI *)(SYMBOL_INFO_T<C> *, ULONG, void *);
 template <class C> static BOOL enum_symbols(HANDLE process, DWORD64 base, const C *raw_mask, enum_sym_cb<C> cb, void *ctx)

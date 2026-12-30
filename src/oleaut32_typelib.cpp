@@ -1707,15 +1707,12 @@ extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VA
     }
     void *f = nullptr;
     if (inst) {
-        if ((ovft % sizeof(void *)) != 0 || !tt_mem_readable(inst, sizeof(void *))) return E_INVALIDARG;
-        void **vtbl = *(void ***)inst;
-        if (!vtbl || ovft > ~(uintptr_t)0 - (uintptr_t)vtbl || !tt_mem_readable((const char *)vtbl + ovft, sizeof(void *)))
+        if ((ovft % sizeof(void *)) != 0 || !tt_peek_com_slot(inst, (size_t)(ovft / sizeof(void *)), &f, false))
             return E_INVALIDARG;
-        f = vtbl[ovft / sizeof(void *)];
     } else {
         f = (void *)ovft;
+        if (!f || !tt_code_callable(f)) return E_INVALIDARG;
     }
-    if (!f || !tt_code_callable(f)) return E_INVALIDARG;
     bool hidden = rvt == VT_VARIANT || rvt == VT_DECIMAL;   /* returned in memory: a pointer after this */
     if (hidden && !res) return E_INVALIDARG;
     constexpr size_t INLINE_SLOTS = 64;

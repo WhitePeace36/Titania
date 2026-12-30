@@ -2,6 +2,7 @@
  * interfaces, the target kinds (DXGI, HWND, DC, WIC, bitmap, context) and their creation (split from d2d1.cpp) */
 #include "d2d1_effect.h"
 #include "util/call_refs.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
@@ -4316,18 +4317,19 @@ HRESULT DCFront::query_glyph_image_data(IDWriteFontFace *face, UINT16 glyph, UIN
     tt::IUnknown *ff4 = (tt::IUnknown *)qb->p;
     qbu.end();
     tt_heap_free(qb);
-    if (FAILED(hr) || !ff4 || !tt_probe_com_slots(ff4, { 51, 52 })) {
-        if (ff4 && tt_probe_com_iface(ff4, 3, true)) { tt::AppCall ac; ff4->Release(); }
+    void *get_raw = nullptr;
+    if (FAILED(hr) || !ff4 || !tt_peek_com_slot(ff4, 51, &get_raw) || !tt_peek_com_slot(ff4, 52, nullptr, false)) {
+        if (ff4) tt::com_release_safe(ff4);
         return FAILED(hr) ? hr : E_NOINTERFACE;
     }
     tt::CallRefs refs;
-    refs.hold(ff4, [](void *p) { tt::AppCall ac; static_cast<tt::IUnknown *>(p)->Release(); });
+    refs.hold(ff4, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     struct DataStage { GlyphImageData_ d; void *ctx; };
     auto *ds = (DataStage *)tt_heap_alloc(sizeof(DataStage), true);
     if (!ds) return E_OUTOFMEMORY;
     tt::UnwindUndo dsu(ds, tt_heap_free);
     typedef HRESULT (WINAPI *get_gid_t)(tt::IUnknown *, UINT16, UINT32, UINT32, GlyphImageData_ *, void **);
-    auto fn = (get_gid_t)((*(void ***)ff4)[51]);
+    auto fn = (get_gid_t)get_raw;
     { tt::AppCall ac; hr = fn(ff4, glyph, ppem, format, &ds->d, &ds->ctx); }
     *out_data = ds->d;
     *out_ctx = ds->ctx;
@@ -4341,13 +4343,14 @@ HRESULT DCFront::query_glyph_image_data(IDWriteFontFace *face, UINT16 glyph, UIN
 void DCFront::release_glyph_image_data(tt::IUnknown *ff4, void *ctx)
 {
     if (!ff4) return;
-    if (ctx && tt_probe_com_slots(ff4, { 52 })) {
+    void *rel_raw = nullptr;
+    if (ctx && tt_peek_com_slot(ff4, 52, &rel_raw)) {
         typedef void (WINAPI *rel_gid_t)(tt::IUnknown *, void *);
-        auto fn = (rel_gid_t)((*(void ***)ff4)[52]);
+        auto fn = (rel_gid_t)rel_raw;
         tt::AppCall ac;
         fn(ff4, ctx);
     }
-    if (tt_probe_com_iface(ff4, 3, true)) { tt::AppCall ac; ff4->Release(); }
+    tt::com_release_safe(ff4);
 }
 void WINAPI DCFront::DrawColorBitmapGlyphRun(UINT32 format, D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, UINT32 measuring, UINT32 snap)
 {

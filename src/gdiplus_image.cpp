@@ -147,6 +147,7 @@ template <class T> struct GpUnwindBox {
     __attribute__((always_inline)) GpUnwindBox() : p(new (std::nothrow) T()), u(p, drop, false) {}
     __attribute__((always_inline)) ~GpUnwindBox()
     {
+        u.back();
         if (p) p->drain();
         u.end();
         delete p;
@@ -173,6 +174,7 @@ struct GuardedMetaReaders {
         : v(new (std::nothrow) std::vector<IWICMetadataReader_ *>()), u(v, drop, false) {}
     __attribute__((always_inline)) ~GuardedMetaReaders()
     {
+        u.back();
         if (v) release_all(*v);
         u.end();
         delete v;

@@ -2484,7 +2484,13 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
         else b = (BYTE *)tt_local_alloc(alloc_sz, false);
         if (!b) { if (len) tt_poke(len, (DWORD)0); return fail(14 /* ERROR_OUTOFMEMORY */); }
         if (alloc_fn && !tt_mem_writable(b, alloc_sz)) { if (len) tt_poke(len, (DWORD)0); return fail(E_ACCESS_VIOLATION); }   /* the program's allocator */
-        if (!o.empty()) memcpy(b, o.data(), o.size());
+        if (!o.empty() && !tt_probe_poke_copy(b, o.data(), o.size())) {
+            std::vector<BYTE>().swap(o);
+            if (len) tt_poke(len, (DWORD)0);
+            if (!alloc_fn) tt_heap_free(b);
+            else if (free_fn) { tt::AppCall app; free_fn(b); }
+            return fail(E_ACCESS_VIOLATION);
+        }
         size_t osz = o.size();
         std::vector<BYTE>().swap(o);
         if ((len && !tt_poke(len, (DWORD)osz)) || !tt_poke_copy(out, &b, sizeof b)) {

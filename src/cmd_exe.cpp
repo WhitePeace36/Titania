@@ -20,6 +20,7 @@
 #include "cli_internal.h"
 #include "util/close_error.h"
 #include "util/find_end.h"
+#include "util/host_io.h"
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -285,7 +286,7 @@ int told(const IO &io, int rc)
 BOOL read_on(HANDLE h, void *buf, DWORD size, DWORD *n)
 {
     BOOL ok;
-    do ok = ReadFile_()(h, buf, size, n, nullptr); while (!ok && GetLastError_()() == 995 /* ERROR_OPERATION_ABORTED */ && !pending());
+    do ok = tt_file_read_host(h, buf, size, n, nullptr); while (!ok && GetLastError_()() == 995 /* ERROR_OPERATION_ABORTED */ && !pending());
     return ok;
 }
 /* ReadFile for what the user may type; Ctrl+C ends it */
@@ -1521,7 +1522,7 @@ bool write_all(HANDLE h, const std::string &data)
     size_t off = 0;
     while (off < data.size()) {
         DWORD chunk = (DWORD)std::min<size_t>(data.size() - off, 0x40000000u), wrote = 0;
-        if (!WriteFile_()(h, data.data() + off, chunk, &wrote, nullptr) || !wrote) return false;
+        if (!tt_file_write_host(h, data.data() + off, chunk, &wrote, nullptr) || !wrote) return false;
         off += wrote;
     }
     return true;
@@ -1768,12 +1769,20 @@ DWORD make_junction(const ws &link, const ws &full)   /* 0, or the error */
                                 : INVALID_HANDLE_VALUE;
     DWORD e = h == INVALID_HANDLE_VALUE ? (data > 0xFFFF ? 4392u /* ERROR_INVALID_REPARSE_DATA */ : GetLastError_()()) : 0;
     if (!e) {
-        std::vector<uint8_t> b(8 + data, 0);   /* REPARSE_DATA_BUFFER: SubstituteName, then PrintName, each NUL-terminated */
-        uint32_t tag = 0xA0000003u; uint16_t v[6] = { (uint16_t)data, 0, 0, (uint16_t)sl, (uint16_t)(sl + 2), (uint16_t)pl };
-        memcpy(&b[0], &tag, 4); memcpy(&b[4], v, sizeof v);
-        memcpy(&b[16], sub.data(), sl); memcpy(&b[16 + sl + 2], target.data(), pl);
-        DWORD got;
-        if (!DeviceIoControl_()(h, 0x900A4 /* FSCTL_SET_REPARSE_POINT */, b.data(), (DWORD)b.size(), nullptr, 0, &got, nullptr)) e = GetLastError_()();
+        size_t rdb_sz = 8 + data;
+        uint8_t *b = static_cast<uint8_t *>(tt_heap_alloc(rdb_sz, true));
+        tt::GuestScratch<DWORD> got;
+        if (!b || !got.ptr) {
+            if (b) tt_heap_free(b);
+            e = 8u /* ERROR_NOT_ENOUGH_MEMORY */;
+        } else {
+            /* REPARSE_DATA_BUFFER: SubstituteName, then PrintName, each NUL-terminated; staged < 2 GiB for non-LAA i386 */
+            uint32_t tag = 0xA0000003u; uint16_t v[6] = { (uint16_t)data, 0, 0, (uint16_t)sl, (uint16_t)(sl + 2), (uint16_t)pl };
+            memcpy(b, &tag, 4); memcpy(b + 4, v, sizeof v);
+            memcpy(b + 16, sub.data(), sl); memcpy(b + 16 + sl + 2, target.data(), pl);
+            if (!DeviceIoControl_()(h, 0x900A4 /* FSCTL_SET_REPARSE_POINT */, b, (DWORD)rdb_sz, nullptr, 0, got.ptr, nullptr)) e = GetLastError_()();
+            tt_heap_free(b);
+        }
         CloseHandle_()(h);
     }
     if (e) RemoveDirectoryW_()(W(link));
@@ -2259,13 +2268,13 @@ int run_simple(ws text, IO io, int &el_policy)
                 bool any = false;
                 while (io.in && io.in != BAD && read_in(io.in, buf, sizeof buf, &got) && got) {
                     DWORD wr = 0;
-                    WriteFile_()(io.out, buf, got, &wr, nullptr);
+                    tt_file_write_host(io.out, buf, got, &wr, nullptr);
                     any = true;
                 }
                 if (any) {
                     const char nl[] = "\r\n";
                     DWORD wr = 0;
-                    WriteFile_()(io.out, nl, 2, &wr, nullptr);
+                    tt_file_write_host(io.out, nl, 2, &wr, nullptr);
                 }
             }
             return 0;
@@ -2788,7 +2797,7 @@ int for_f(Node *n, IO io)
                 IO cio = { io.in, th, io.err };
                 cmd_run_inproc(subcmd, cio);
                 SetFilePointer_()(th, 0, nullptr, 0);
-                while (ReadFile_()(th, buf, sizeof buf, &got, nullptr) && got) data.append(buf, got);
+                while (tt_file_read_host(th, buf, sizeof buf, &got, nullptr) && got) data.append(buf, got);
                 CloseHandle_()(th);
                 DeleteFileW_()(W(tpath));
                 ran_inproc = true;
@@ -2802,7 +2811,7 @@ int for_f(Node *n, IO io)
             IO cio = { io.in, wr, io.err };
             HANDLE p = spawn(W(self_path), subcmd, cio);
             CloseHandle_()(wr);
-            while (ReadFile_()(rd, buf, sizeof buf, &got, nullptr) && got) data.append(buf, got);
+            while (tt_file_read_host(rd, buf, sizeof buf, &got, nullptr) && got) data.append(buf, got);
             CloseHandle_()(rd);
             if (p) wait_exit(p);
         }

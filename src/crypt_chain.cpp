@@ -19,6 +19,7 @@
 #include "http.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/host_clock.h"
 #include "util/peek_len.h"
@@ -1932,19 +1933,22 @@ bool is_ms_root(const CERT_CONTEXT *c)
 bool read_ssl_extra(const POLICY_PARA *para, SSL_EXTRA *out, bool *bad_ptr = nullptr)
 {
     if (bad_ptr) *bad_ptr = false;
-    if (!para || !para->pvExtraPolicyPara) return false;
-    if (!tt_mem_readable(para->pvExtraPolicyPara, sizeof(DWORD))) {
-        if (bad_ptr) *bad_ptr = true;
-        return false;
-    }
+    if (!para) return false;
+    const void *extra = para->pvExtraPolicyPara;
+    if (!extra) return false;
     DWORD cb = 0;
-    memcpy(&cb, para->pvExtraPolicyPara, sizeof cb);
-    if (cb < sizeof(SSL_EXTRA)) return false;
-    if (!tt_mem_readable(para->pvExtraPolicyPara, sizeof(SSL_EXTRA))) {
+    if (!tt_probe_peek_copy(&cb, extra, sizeof cb)) {
         if (bad_ptr) *bad_ptr = true;
         return false;
     }
-    memcpy(out, para->pvExtraPolicyPara, sizeof(SSL_EXTRA));
+    if (cb < sizeof(SSL_EXTRA)) return false;
+    SSL_EXTRA snap{};
+    if (!tt_probe_peek_copy(&snap, extra, sizeof snap)) {
+        if (bad_ptr) *bad_ptr = true;
+        return false;
+    }
+    if (snap.cbSize < sizeof(SSL_EXTRA)) return false;
+    *out = snap;
     return true;
 }
 }
@@ -1976,8 +1980,7 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
     POLICY_PARA para_snap{};
     const POLICY_PARA *para_use = nullptr;
     if (para) {
-        if (!tt_mem_readable(para, sizeof *para)) return fail(E_INVALIDARG_);
-        para_snap = *para;
+        if (!tt_probe_peek_copy(&para_snap, para, sizeof para_snap)) return fail(E_INVALIDARG_);
         para_use = &para_snap;
     }
     auto first_cert = [&]() -> const CERT_CONTEXT * {

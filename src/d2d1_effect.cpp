@@ -3024,7 +3024,8 @@ HRESULT WINAPI Factory::RegisterEffectFromStream(const GUID &clsid, tt::IUnknown
     const GUID *pclsid = tt_refiid_ptr(clsid);
     GUID clsid_v;
     if (!pclsid || !tt_peek_copy(&clsid_v, pclsid, sizeof clsid_v)) return E_INVALIDARG;
-    if (!stream || !tt_probe_com_slots(stream, { 3 }) || !factory_fn || !tt_code_callable(factory_fn) || (n && !b))
+    void *read_raw = nullptr;
+    if (!stream || !tt_peek_com_slot(stream, 3, &read_raw) || !factory_fn || !tt_code_callable(factory_fn) || (n && !b))
         return E_INVALIDARG;
     tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Factory1 *>(this));
     auto *buf = new (std::nothrow) tt::TryBuf();
@@ -3034,7 +3035,7 @@ HRESULT WINAPI Factory::RegisterEffectFromStream(const GUID &clsid, tt::IUnknown
     if (!gchunk) { bu.end(); delete buf; return E_OUTOFMEMORY; }
     tt::UnwindUndo gu(gchunk, tt_heap_free);
     typedef HRESULT (WINAPI *read_fn)(tt::IUnknown *, void *, ULONG, ULONG *);
-    auto fn_read = (read_fn)((*(void ***)stream)[3]);
+    auto fn_read = (read_fn)read_raw;
     HRESULT hr = S_OK;
     for (;;) {
         ULONG got = 0;

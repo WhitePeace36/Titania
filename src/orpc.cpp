@@ -635,8 +635,10 @@ void release_thunk(void *arg) { tt::AppCall app; static_cast<tt::IUnknown *>(arg
 void disconnect_thunk(void *arg)
 {
     auto *s = static_cast<tt::IUnknown *>(arg);
+    void *fn = nullptr;
+    if (!tt_peek_com_slot(s, 4, &fn, false)) return;
     tt::AppCall app;
-    ((void (WINAPI *)(tt::IUnknown *))(*(void ***)s)[4])(s); /* IRpcStubBuffer/IRpcProxyBuffer::Disconnect */
+    ((void (WINAPI *)(tt::IUnknown *))fn)(s); /* IRpcStubBuffer/IRpcProxyBuffer::Disconnect */
 }
 /* Windows XP+ catches STATUS_ACCESS_VIOLATION from broken object destructors during stub teardown (marshal.c:2007, moniker.c) */
 void safe_release(tt::IUnknown *u)
@@ -1607,9 +1609,11 @@ void exec_call_cleanup(void *arg)
                     if (ptr) {
                         void *ta_ptr = *(void **)ptr;
                         tt_heap_free(ptr);
-                        if (ta_ptr && st->call_itf && tt_probe_com_slots(st->call_itf, { 19 }, false)) {
-                            auto rel_ta = (void (WINAPI *)(tt::IUnknown *, void *))(*(void ***)st->call_itf)[19];
-                            if (rel_ta) { tt::AppCall app; rel_ta(st->call_itf, ta_ptr); }
+                        void *rel_raw = nullptr;
+                        if (ta_ptr && st->call_itf && tt_peek_com_slot(st->call_itf, 19, &rel_raw, false)) {
+                            auto rel_ta = (void (WINAPI *)(tt::IUnknown *, void *))rel_raw;
+                            tt::AppCall app;
+                            rel_ta(st->call_itf, ta_ptr);
                         }
                     }
                     continue;
@@ -1760,54 +1764,58 @@ void exec_call(void *arg)
     w.peer = j.client;
     w.exported = &st->exported;
     if (r.err >= 0) {
-        void *f = (*(void ***)call_itf)[j.idx];
-        st->outer_client = tt_com_call_client;
-        st->outer_imp = tt_com_call_impersonating;
-        st->call_ctx_active = true;
-        tt_com_call_client = j.client;   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
-        tt_com_call_impersonating = false;
-        st->saved_ei = tt_com_ei_take();
-        st->has_saved_ei = true;
-        struct OrpcInvokeArg { void *fn; uint8_t *frame; size_t nslots; HRESULT ret; };
-        OrpcInvokeArg oia = { f, frame, TT_64 ? fsize / 8 : m.stack / 4, S_OK };
-        DWORD code = 0;
-        bool ok = tt_seh_guard([](void *arg) { OrpcInvokeArg *a = (OrpcInvokeArg *)arg; tt::AppCall app; a->ret = (HRESULT)tt_orpc_invoke(a->fn, a->frame, a->nslots); }, &oia, tt_com_seh_filter, nullptr, &code);
-        st->call_ei = tt_com_ei_take();
-        st->has_saved_ei = false;
-        tt_com_ei_set(st->saved_ei);
-        if (st->saved_ei) {
-            tt::IUnknown *sei = st->saved_ei;
-            st->saved_ei = nullptr;
-            safe_release(sei);
-        }
-        st->call_ctx_active = false;
-        tt_com_call_client = st->outer_client;
-        tt_com_call_impersonating = st->outer_imp;   /* a callee that did not revert: reverted with the call's end, as on Windows */
-        if (!ok) {
-            if (st->call_ei) { tt::IUnknown *ce = st->call_ei; st->call_ei = nullptr; safe_release(ce); }
-            j.st = tt_com_seh_hresult(code);
+        void *f = nullptr;
+        if (!tt_peek_com_slot(call_itf, j.idx, &f, false)) {
+            j.st = RPC_E_DISCONNECTED_;
         } else {
-            HRESULT ret = oia.ret;
-            w.v<int32_t>(ret);
-            for (uint16_t i = 0; i < m.n; i++) {
-                const Param &p = m.p[i];
-                uint8_t *slot = frame + p.off;
-                void *ptr = *(void **)slot;
-                if (p.t->kind == K_DISPPARAMS) { if (ptr) tt_orpc_put_byref_args(w, ptr, c); continue; }
-                if (!p.out || !ptr) continue;
-                if (p.t->kind == K_PTR) put(w, p.t->sub, ptr, c);
-                else if (p.t->kind == K_CARRAY) {
-                    uint32_t n = eval(p.t->size_is, c);   /* the callee may have changed the count: never past the allocation */
-                    if (n > cnt[i]) n = cnt[i];
-                    w.v(n);
-                    for (uint32_t k = 0; k < n; k++) put(w, p.t->sub, (uint8_t *)ptr + (size_t)k * p.t->sub->mem, c);
-                }
+            st->outer_client = tt_com_call_client;
+            st->outer_imp = tt_com_call_impersonating;
+            st->call_ctx_active = true;
+            tt_com_call_client = j.client;   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
+            tt_com_call_impersonating = false;
+            st->saved_ei = tt_com_ei_take();
+            st->has_saved_ei = true;
+            struct OrpcInvokeArg { void *fn; uint8_t *frame; size_t nslots; HRESULT ret; };
+            OrpcInvokeArg oia = { f, frame, TT_64 ? fsize / 8 : m.stack / 4, S_OK };
+            DWORD code = 0;
+            bool ok = tt_seh_guard([](void *arg) { OrpcInvokeArg *a = (OrpcInvokeArg *)arg; tt::AppCall app; a->ret = (HRESULT)tt_orpc_invoke(a->fn, a->frame, a->nslots); }, &oia, tt_com_seh_filter, nullptr, &code);
+            st->call_ei = tt_com_ei_take();
+            st->has_saved_ei = false;
+            tt_com_ei_set(st->saved_ei);
+            if (st->saved_ei) {
+                tt::IUnknown *sei = st->saved_ei;
+                st->saved_ei = nullptr;
+                safe_release(sei);
             }
-            if (w.err >= 0) ei_write_wire(w, st->call_ei);
-            if (st->call_ei) { tt::IUnknown *ce = st->call_ei; st->call_ei = nullptr; safe_release(ce); }
-            j.st = w.err;
-            /* a reply that succeeded owns exported refs; on failure cleanup unexports them (review 149) */
-            if (j.st >= 0) st->release_exported = false;
+            st->call_ctx_active = false;
+            tt_com_call_client = st->outer_client;
+            tt_com_call_impersonating = st->outer_imp;   /* a callee that did not revert: reverted with the call's end, as on Windows */
+            if (!ok) {
+                if (st->call_ei) { tt::IUnknown *ce = st->call_ei; st->call_ei = nullptr; safe_release(ce); }
+                j.st = tt_com_seh_hresult(code);
+            } else {
+                HRESULT ret = oia.ret;
+                w.v<int32_t>(ret);
+                for (uint16_t i = 0; i < m.n; i++) {
+                    const Param &p = m.p[i];
+                    uint8_t *slot = frame + p.off;
+                    void *ptr = *(void **)slot;
+                    if (p.t->kind == K_DISPPARAMS) { if (ptr) tt_orpc_put_byref_args(w, ptr, c); continue; }
+                    if (!p.out || !ptr) continue;
+                    if (p.t->kind == K_PTR) put(w, p.t->sub, ptr, c);
+                    else if (p.t->kind == K_CARRAY) {
+                        uint32_t n = eval(p.t->size_is, c);   /* the callee may have changed the count: never past the allocation */
+                        if (n > cnt[i]) n = cnt[i];
+                        w.v(n);
+                        for (uint32_t k = 0; k < n; k++) put(w, p.t->sub, (uint8_t *)ptr + (size_t)k * p.t->sub->mem, c);
+                    }
+                }
+                if (w.err >= 0) ei_write_wire(w, st->call_ei);
+                if (st->call_ei) { tt::IUnknown *ce = st->call_ei; st->call_ei = nullptr; safe_release(ce); }
+                j.st = w.err;
+                /* a reply that succeeded owns exported refs; on failure cleanup unexports them (review 149) */
+                if (j.st >= 0) st->release_exported = false;
+            }
         }
     } else j.st = r.err;
     w.exported = nullptr;
@@ -2012,12 +2020,14 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
     Hdr h; Rd r;
     HRESULT hr = rpc(m->pid, w, M_QI, m->oid, iid, 0, 0, &h, &r, nullptr);
     if (hr < 0) { mgr_u.end(); mgr_release(m); return hr; }
-    if (!tt_probe_com_slots(d->ps, { 3 }, false)) { mgr_u.end(); mgr_release(m); return E_NOINTERFACE; }
+    void *cp_raw = nullptr;
+    if (!tt_peek_com_slot(d->ps, 3, &cp_raw, false)) { mgr_u.end(); mgr_release(m); return E_NOINTERFACE; }
     typedef HRESULT (WINAPI *create_proxy_t)(tt::IUnknown *, tt::IUnknown *, const GUID &, tt::IUnknown **, void **);
     tt::IUnknown *buf = nullptr;
     void *itf = nullptr;
-    { tt::AppCall app; hr = ((create_proxy_t)(*(void ***)d->ps)[3])(d->ps, (tt::IUnknown *)m, iid, &buf, &itf); }
-    if (hr < 0 || !buf || !itf || !tt_probe_com_iface(buf, 5, true)) {
+    { tt::AppCall app; hr = ((create_proxy_t)cp_raw)(d->ps, (tt::IUnknown *)m, iid, &buf, &itf); }
+    void *conn_raw = nullptr;
+    if (hr < 0 || !buf || !itf || !tt_probe_com_iface(buf, 5, true) || !tt_peek_com_slot(buf, 3, &conn_raw, false)) {
         if (hr >= 0 && buf) tt::com_release_safe(buf);
         mgr_u.end(); mgr_release(m);
         return hr < 0 ? hr : E_NOINTERFACE;
@@ -2033,7 +2043,7 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
         safe_disconnect(u);
         safe_release(u);
     });
-    { tt::AppCall app; hr = ((HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *))(*(void ***)buf)[3])(buf, ch); }   /* IRpcProxyBuffer::Connect */
+    { tt::AppCall app; hr = ((HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *))conn_raw)(buf, ch); }   /* IRpcProxyBuffer::Connect */
     if (hr < 0) {
         buf_undo.end();
         safe_release(buf);
@@ -2148,7 +2158,8 @@ void exec_ndr(CallJob &j)
     }
     if (!stub) {
         if (!itf) { j.st = (HRESULT)0x80010108; return; }   /* RPC_E_DISCONNECTED */
-        if (!x->desc->ps || !tt_probe_com_slots(x->desc->ps, { 4 }, false)) {
+        void *cs_raw = nullptr;
+        if (!x->desc->ps || !tt_peek_com_slot(x->desc->ps, 4, &cs_raw, false)) {
             safe_release(itf);
             j.st = E_NOINTERFACE;
             return;
@@ -2158,7 +2169,7 @@ void exec_ndr(CallJob &j)
         HRESULT hr;
         {
             tt::UnwindUndo itf_undo(itf, [](void *p) { safe_release((tt::IUnknown *)p); });
-            { tt::AppCall app; hr = ((create_stub_t)(*(void ***)x->desc->ps)[4])(x->desc->ps, x->iid, itf, &s); }
+            { tt::AppCall app; hr = ((create_stub_t)cs_raw)(x->desc->ps, x->iid, itf, &s); }
             itf_undo.end();
         }
         safe_release(itf);
@@ -2239,8 +2250,9 @@ void exec_ndr(CallJob &j)
     typedef HRESULT (WINAPI *invoke_t)(tt::IUnknown *, RPCOLEMESSAGE_ *, IRpcChannelBuffer_ *);
     struct NdrInvokeArg { invoke_t fn; tt::IUnknown *stub; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *chan; HRESULT hr; };
     HRESULT hr = E_FAIL;
-    if (tt_probe_com_slots(stub, { 5 }, false)) {
-        NdrInvokeArg nia = { (invoke_t)(*(void ***)stub)[5], stub, &msg, &chan, S_OK };
+    void *inv_raw = nullptr;
+    if (tt_peek_com_slot(stub, 5, &inv_raw, false)) {
+        NdrInvokeArg nia = { (invoke_t)inv_raw, stub, &msg, &chan, S_OK };
         DWORD code = 0;
         if (!tt_seh_guard([](void *arg) { NdrInvokeArg *a = (NdrInvokeArg *)arg; tt::AppCall app; a->hr = a->fn(a->stub, a->msg, a->chan); }, &nia, tt_com_seh_filter, nullptr, &code))
             nia.hr = tt_com_seh_hresult(code);

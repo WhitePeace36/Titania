@@ -250,25 +250,12 @@ using ComBox = tt::ComBoxNode<tt::IUnknown>;
 
 static void com_release_cb(void *p) { if (p) static_cast<tt::IUnknown *>(p)->Release(); }
 
-template <class T>
-struct UnwindBox {
-    T *p_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit UnwindBox(T *p)
-        : p_(p), undo_(static_cast<void *>(p), [](void *q) { delete static_cast<T *>(q); }) {}
-    __attribute__((always_inline)) ~UnwindBox() { undo_.end(); delete p_; }
-    T *operator->() const noexcept { return p_; }
-    T &operator*() const noexcept { return *p_; }
-    explicit operator bool() const noexcept { return p_ != nullptr; }
-    UnwindBox(const UnwindBox &) = delete;
-    UnwindBox &operator=(const UnwindBox &) = delete;
-};
-
 struct GuestBufPin {
     void *p_;
     tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit GuestBufPin(void *p) : p_(p), undo_(p, tt_heap_free) {}
-    __attribute__((always_inline)) ~GuestBufPin() { undo_.end(); if (p_) tt_heap_free(p_); }
+    static void drop(void *q) { if (q && !tt_unwind_ending) tt_heap_free(q); }
+    __attribute__((always_inline)) explicit GuestBufPin(void *p) : p_(p), undo_(p, drop, false) {}
+    __attribute__((always_inline)) ~GuestBufPin() { undo_.back(); undo_.end(); if (p_) tt_heap_free(p_); }
     GuestBufPin(const GuestBufPin &) = delete;
     GuestBufPin &operator=(const GuestBufPin &) = delete;
 };
@@ -2128,12 +2115,13 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
                 if (!std::isfinite(d)) return E_INVALIDARG;
             }
             size_t var_bytes = 0;
-            if (!tt::checked_mul(bytes, (size_t)5, &var_bytes) || !tt::try_alloc_probe(var_bytes))
+            if (!tt::checked_mul(bytes, (size_t)5, &var_bytes) ||
+                !tt::checked_add(var_bytes, sizeof(UIAnimationVariableImpl) + 256u, &var_bytes))
                 return E_OUTOFMEMORY;
             owner_->prune_dead();
             pthread_mutex_lock(&owner_->mu_);
             if (owner_->shutdown_) { pthread_mutex_unlock(&owner_->mu_); return UI_E_SHUTDOWN_CALLED_; }
-            if (!tt::try_vec_grow(owner_->vars_, owner_->vars_.size() + 1)) {
+            if (!tt::try_vec_grow(owner_->vars_, owner_->vars_.size() + 1) || !tt::try_alloc_probe(var_bytes)) {
                 pthread_mutex_unlock(&owner_->mu_);
                 return E_OUTOFMEMORY;
             }
@@ -9398,7 +9386,7 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
                 static_cast<IACList_ac *>(al_box->ptr)->Expand(garg);
             }
         }
-        UnwindBox<std::vector<std::u16string>> fetched_items(new (std::nothrow) std::vector<std::u16string>());
+        tt::Box<std::vector<std::u16string>> fetched_items;
         if (!fetched_items) return;
         if (es_box) {
             auto *es = static_cast<IEnumString_ac *>(es_box->ptr);
@@ -10808,7 +10796,7 @@ public:
         std::vector<uint8_t>().swap(target_pidl);
         GuestBufPin g_pidl_pin(g_pidl);
 
-        UnwindBox<std::vector<ComBox *>> sinks(new (std::nothrow) std::vector<ComBox *>());
+        tt::Box<std::vector<ComBox *>> sinks;
         if (!sinks) return E_OUTOFMEMORY;
         *sinks = snap_sinks();
         tt::CallRefs refs;
@@ -11959,7 +11947,7 @@ public:
         if (!tt_probe_write_obj(processid)) return E_POINTER;
         *processid = 0;
         struct ActArgs { std::u16string aumid, arg; };
-        UnwindBox<ActArgs> aa(new (std::nothrow) ActArgs());
+        tt::Box<ActArgs> aa;
         if (!aa) return E_OUTOFMEMORY;
         if (!appusermodelid || !tt_read_guest_wstr(appusermodelid, aa->aumid) || aa->aumid.empty()) return E_INVALIDARG;
         if (!itemarray) return E_INVALIDARG;
@@ -11996,7 +11984,7 @@ public:
         if (!tt_probe_write_obj(processid)) return E_POINTER;
         *processid = 0;
         struct ActArgs { std::u16string aumid, arg; };
-        UnwindBox<ActArgs> aa(new (std::nothrow) ActArgs());
+        tt::Box<ActArgs> aa;
         if (!aa) return E_OUTOFMEMORY;
         if (!appusermodelid || !tt_read_guest_wstr(appusermodelid, aa->aumid) || aa->aumid.empty()) return E_INVALIDARG;
         if (!itemarray) return E_INVALIDARG;
