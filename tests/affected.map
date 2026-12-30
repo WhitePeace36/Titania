@@ -25456,5 +25456,6 @@ src/kuser.cpp                         ^test_h55_p1_perf_locks_1440\b
 src/ntdll_sysinfo.cpp                 ^test_h55_p1_perf_locks_1440\b
 src/powrprof.cpp                      ^test_h55_p1_perf_locks_1440\b
 src/util/cpu_topo.h                   ^test_h55_p1_perf_locks_1440\b
+src/util/proc_numbers.h               ^test_h55_p1_perf_locks_1440\b
 src/xinput.cpp                        ^test_h55_p1_perf_locks_1440\b
 tests/test_h55_p1_perf_locks_1440.c   ^test_h55_p1_perf_locks_1440\b

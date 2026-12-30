@@ -753,79 +753,11 @@ struct proc_stat_snapshot {
     bool valid = false;
 };
 
-/* Read an entire kept /proc fd from offset 0 into a stack buffer, spilling to heap dynamically if larger. */
-struct ProcReadBuf {
-    char sbo[8192];
-    std::string heap;
-    char *data = sbo;
-    size_t len = 0;
-
-    bool read(int fd)
-    {
-        tt::KeepErrno keep_err;
-        len = 0;
-        data = sbo;
-        if (fd < 0) return false;
-        off_t off = 0;
-        for (;;) {
-            if (data == sbo) {
-                size_t room = sizeof(sbo) - 1 - len;
-                if (room == 0) {
-                    size_t cap = sizeof(sbo) * 2;
-                    if (!tt::try_str_reset_resize(heap, cap)) return false;
-                    memcpy(&heap[0], sbo, len);
-                    data = &heap[0];
-                    continue;
-                }
-                ssize_t r = pread(fd, sbo + len, room, off);
-                if (r < 0) { if (errno == EINTR) continue; return false; }
-                if (r == 0) { sbo[len] = '\0'; return true; }
-                len += (size_t)r;
-                off += r;
-            } else {
-                if (len == heap.size()) {
-                    size_t cap = heap.size();
-                    if (cap > SIZE_MAX / 2) return false;
-                    cap *= 2;
-                    if (!tt::try_str_reserve(heap, cap)) return false;
-                    heap.resize(cap);
-                    data = &heap[0];
-                }
-                ssize_t r = pread(fd, &heap[len], heap.size() - len, off);
-                if (r < 0) { if (errno == EINTR) continue; return false; }
-                if (r == 0) {
-                    heap.resize(len);
-                    data = &heap[0];
-                    return true;
-                }
-                len += (size_t)r;
-                off += r;
-            }
-        }
-    }
-
-    template <typename Fn>
-    void for_each_line(Fn &&fn)
-    {
-        char *p = data, *end = data + len;
-        while (p < end) {
-            char *nl = (char *)memchr(p, '\n', (size_t)(end - p));
-            char *le = nl ? nl : end;
-            char saved = *le;
-            *le = '\0';
-            bool cont = fn(p, (size_t)(le - p));
-            *le = saved;
-            if (!cont) break;
-            p = nl ? nl + 1 : end;
-        }
-    }
-};
-
 proc_stat_snapshot read_proc_stat()
 {
     proc_stat_snapshot snap;
     alignas(8) static uint64_t stat_kept;
-    ProcReadBuf buf;
+    tt::ProcReadBuf buf;
     if (!buf.read(tt_proc_kept_fd(&stat_kept, "/proc/stat"))) return snap;
     buf.for_each_line([&](const char *s, size_t) {
         if (!strncmp(s, "cpu ", 4)) {
@@ -858,7 +790,7 @@ proc_stat_snapshot read_proc_stat()
 uint64_t read_vmstat_val(const char *key)
 {
     alignas(8) static uint64_t vmstat_kept;
-    ProcReadBuf buf;
+    tt::ProcReadBuf buf;
     if (!buf.read(tt_proc_kept_fd(&vmstat_kept, "/proc/vmstat"))) return 0;
     uint64_t r = 0;
     size_t kl = strlen(key);
@@ -875,7 +807,7 @@ uint64_t read_vmstat_val(const char *key)
 double read_uptime_sec()
 {
     alignas(8) static uint64_t uptime_kept;
-    ProcReadBuf buf;
+    tt::ProcReadBuf buf;
     if (!buf.read(tt_proc_kept_fd(&uptime_kept, "/proc/uptime"))) return 0.0;
     double up = 0.0;
     if (sscanf(buf.data, "%lf", &up) != 1) up = 0.0;
@@ -887,7 +819,7 @@ void read_loadavg_tasks(int *running, int *total)
     *running = 0;
     *total = 0;
     alignas(8) static uint64_t loadavg_kept;
-    ProcReadBuf buf;
+    tt::ProcReadBuf buf;
     if (!buf.read(tt_proc_kept_fd(&loadavg_kept, "/proc/loadavg"))) return;
     double a, b, c;
     int r = 0, t = 0;
@@ -1032,7 +964,7 @@ std::vector<disk_stat> read_diskstats()
 {
     std::vector<disk_stat> out;
     alignas(8) static uint64_t diskstats_kept;
-    ProcReadBuf buf;
+    tt::ProcReadBuf buf;
     if (!buf.read(tt_proc_kept_fd(&diskstats_kept, "/proc/diskstats"))) return out;
     buf.for_each_line([&](const char *s, size_t) {
         unsigned maj = 0, min = 0;
@@ -1065,7 +997,7 @@ std::vector<net_stat> read_netdev()
 {
     std::vector<net_stat> out;
     alignas(8) static uint64_t netdev_kept;
-    ProcReadBuf buf;
+    tt::ProcReadBuf buf;
     if (!buf.read(tt_proc_kept_fd(&netdev_kept, "/proc/net/dev"))) return out;
     int lineno = 0;
     buf.for_each_line([&](const char *s, size_t n) {
@@ -1110,7 +1042,7 @@ meminfo_snapshot read_meminfo_snapshot()
 {
     meminfo_snapshot m;
     alignas(8) static uint64_t meminfo_kept;
-    ProcReadBuf buf;
+    tt::ProcReadBuf buf;
     if (!buf.read(tt_proc_kept_fd(&meminfo_kept, "/proc/meminfo"))) return m;
     int left = 3;
     buf.for_each_line([&](const char *s, size_t) {

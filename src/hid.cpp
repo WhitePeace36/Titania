@@ -1604,13 +1604,13 @@ int tt_hid_refresh(void)
     std::sort(names.begin(), names.end(), [](const std::string &a, const std::string &b) { return atoi(a.c_str() + 6) < atoi(b.c_str() + 6); });
     /* Cache parsed report_descriptor + sysfs metadata for already-present (sysname, syspath) bindings
      * so repeated rescans only invoke scan_one() for newly plugged or reconnected devices. */
-    struct Probe { std::string name, syspath; bool cached = false; };
+    struct Probe { std::string name, syspath; size_t cached_idx = SIZE_MAX; };
     std::vector<Probe> probes;
     probes.reserve(names.size());
     for (auto &n : names) {
         if (!exists(std::string(root_dev) + "/" + n)) continue;
         if (char *real = realpath((std::string(root_sys) + "/" + n + "/device").c_str(), nullptr)) {
-            probes.push_back({ n, real, false });
+            probes.push_back({ n, real, SIZE_MAX });
             free(real);
         }
     }
@@ -1623,16 +1623,14 @@ int tt_hid_refresh(void)
         if (my_gen < g_published_gen) return (int)devs.size();
         for (size_t pi = 0; pi < probes.size(); pi++) {
             auto &pr = probes[pi];
-            bool hit = false;
             for (size_t i = 0; i < devs.size(); i++) {
                 if (!devs[i]->evdev && __atomic_load_n(&devs[i]->present, __ATOMIC_RELAXED) &&
                     !strcmp(devs[i]->sysname, pr.name.c_str()) && !strcmp(devs[i]->syspath, pr.syspath.c_str())) {
-                    pr.cached = true;
-                    hit = true;
+                    pr.cached_idx = i;
                     break;
                 }
             }
-            if (!hit) to_scan_idx.push_back(pi);
+            if (pr.cached_idx == SIZE_MAX) to_scan_idx.push_back(pi);
         }
     }
     std::vector<tt_hid_dev *> found;
@@ -1645,26 +1643,17 @@ int tt_hid_refresh(void)
             g_published_gen = my_gen;
             seen.assign(devs.size(), 0);
             for (const auto &pr : probes) {
-                if (!pr.cached) continue;
-                size_t match = devs.size();
-                for (size_t i = 0; i < devs.size(); i++) {
-                    if (!seen[i] && !devs[i]->evdev && !strcmp(devs[i]->syspath, pr.syspath.c_str())) {
-                        match = i;
-                        if (!strcmp(devs[i]->sysname, pr.name.c_str())) break;
-                    }
-                }
-                if (match < devs.size()) {
-                    tt_hid_dev *d = devs[match];
-                    if (!tt_si_device_hidden(pol, TT_SI_HIDRAW, d->vid, d->pid, d->name, hid_is_game_controller(d))) {
-                        seen[match] = 1;
-                        char node[sizeof d->node];
-                        snprintf(node, sizeof node, "%s/%s", root_dev, pr.name.c_str());
-                        if (strcmp(d->node, node) != 0)
-                            __atomic_store_n(&d->eacces_logged, false, __ATOMIC_RELAXED);
-                        snprintf(d->node, sizeof d->node, "%s", node);
-                        snprintf(d->sysname, sizeof d->sysname, "%s", pr.name.c_str());
-                        __atomic_store_n(&d->present, true, __ATOMIC_RELEASE);
-                    }
+                if (pr.cached_idx >= devs.size() || seen[pr.cached_idx]) continue;
+                tt_hid_dev *d = devs[pr.cached_idx];
+                if (!tt_si_device_hidden(pol, TT_SI_HIDRAW, d->vid, d->pid, d->name, hid_is_game_controller(d))) {
+                    seen[pr.cached_idx] = 1;
+                    char node[sizeof d->node];
+                    snprintf(node, sizeof node, "%s/%s", root_dev, pr.name.c_str());
+                    if (strcmp(d->node, node) != 0)
+                        __atomic_store_n(&d->eacces_logged, false, __ATOMIC_RELAXED);
+                    snprintf(d->node, sizeof d->node, "%s", node);
+                    snprintf(d->sysname, sizeof d->sysname, "%s", pr.name.c_str());
+                    __atomic_store_n(&d->present, true, __ATOMIC_RELEASE);
                 }
             }
             for (tt_hid_dev *&f : found) {

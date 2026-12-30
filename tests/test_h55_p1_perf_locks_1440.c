@@ -665,6 +665,80 @@ static const GUID GUID_DEVINTERFACE_HID_ = { 0x4D1E55B2, 0xF16F, 0x11CF, { 0x88,
 static const GUID GUID_DISPLAYCLASS_     = { 0x4D36E968, 0xE325, 0x11CE, { 0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18 } };
 typedef HANDLE (WINAPI *PFN_SetupDiGetClassDevsW)(const GUID *, const WCHAR *, HWND, DWORD);
 typedef BOOL (WINAPI *PFN_SetupDiDestroyDeviceInfoList)(HANDLE);
+typedef struct { DWORD cbSize; GUID InterfaceClassGuid; DWORD Flags; ULONG_PTR Reserved; } SP_DEV_IF_DATA_;
+typedef struct { DWORD cbSize; WCHAR DevicePath[512]; } SP_DEV_IF_DETAIL_W_;
+typedef BOOL (WINAPI *PFN_SetupDiEnumDeviceInterfaces)(HANDLE, void *, const GUID *, DWORD, SP_DEV_IF_DATA_ *);
+typedef BOOL (WINAPI *PFN_SetupDiGetDeviceInterfaceDetailW)(HANDLE, SP_DEV_IF_DATA_ *, SP_DEV_IF_DETAIL_W_ *, DWORD, DWORD *, void *);
+
+static int count_hid_pid(HMODULE sa, const WCHAR *needle)
+{
+    PFN_SetupDiGetClassDevsW pGet = (PFN_SetupDiGetClassDevsW)(void *)GetProcAddress(sa, "SetupDiGetClassDevsW");
+    PFN_SetupDiDestroyDeviceInfoList pDestroy = (PFN_SetupDiDestroyDeviceInfoList)(void *)GetProcAddress(sa, "SetupDiDestroyDeviceInfoList");
+    PFN_SetupDiEnumDeviceInterfaces pEnum = (PFN_SetupDiEnumDeviceInterfaces)(void *)GetProcAddress(sa, "SetupDiEnumDeviceInterfaces");
+    PFN_SetupDiGetDeviceInterfaceDetailW pDetail = (PFN_SetupDiGetDeviceInterfaceDetailW)(void *)GetProcAddress(sa, "SetupDiGetDeviceInterfaceDetailW");
+    if (!pGet || !pDestroy || !pEnum || !pDetail) return -1;
+    HANDLE h = pGet(&GUID_DEVINTERFACE_HID_, NULL, NULL, 0x12 /* DIGCF_PRESENT | DIGCF_DEVICEINTERFACE */);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    int hits = 0;
+    for (DWORD idx = 0; ; idx++) {
+        SP_DEV_IF_DATA_ ifd;
+        memset(&ifd, 0, sizeof ifd);
+        ifd.cbSize = sizeof ifd;
+        if (!pEnum(h, NULL, &GUID_DEVINTERFACE_HID_, idx, &ifd)) break;
+        SP_DEV_IF_DETAIL_W_ det;
+        memset(&det, 0, sizeof det);
+        det.cbSize = (DWORD)(sizeof(void *) == 8 ? 8 : 6);
+        if (pDetail(h, &ifd, &det, sizeof det, NULL, NULL)) {
+            if (wcsstr(det.DevicePath, needle)) hits++;
+        }
+    }
+    pDestroy(h);
+    return hits;
+}
+
+static void test_hid_rebind_cached_idx(HMODULE sa)
+{
+    char root[MAX_PATH];
+    DWORD n = GetEnvironmentVariableA("TITANIA_H55_HID_WIN", root, sizeof root);
+    if (!n || n >= sizeof root) return;
+    char devnode[MAX_PATH], uev[MAX_PATH];
+    snprintf(devnode, sizeof devnode, "%s\\dev\\hidraw0", root);
+    snprintf(uev, sizeof uev, "%s\\sys\\devices\\h55dev0\\uevent", root);
+
+    /* 1. Initial scan sees PID_0001 at devs[0] */
+    CHECK(count_hid_pid(sa, L"pid_0001") == 1 && count_hid_pid(sa, L"pid_0002") == 0,
+          "HID rebind step 1 (initial PID_0001)");
+
+    /* 2. Unplug dev/hidraw0 -> marks devs[0] absent (wait >50 ms devenum SYNC_TTL_MS) */
+    CHECK(DeleteFileA(devnode), "HID rebind delete dev/hidraw0");
+    Sleep(70);
+    CHECK(count_hid_pid(sa, L"pid_0001") == 0 && count_hid_pid(sa, L"pid_0002") == 0,
+          "HID rebind step 2 (unplugged)");
+
+    /* 3. Rebind same (syspath, sysname) with PID_0002 -> appends devs[1] */
+    HANDLE hf = CreateFileA(uev, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "HID rebind rewrite uevent");
+    if (hf != INVALID_HANDLE_VALUE) {
+        const char *txt = "HID_ID=0003:00001234:00000002\nHID_NAME=H55DevB\nHID_PHYS=usb-0/input0\n";
+        DWORD wr = 0;
+        WriteFile(hf, txt, (DWORD)strlen(txt), &wr, NULL);
+        CloseHandle(hf);
+    }
+    hf = CreateFileA(devnode, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "HID rebind recreate dev/hidraw0");
+    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+
+    Sleep(70);
+    CHECK(count_hid_pid(sa, L"pid_0001") == 0 && count_hid_pid(sa, L"pid_0002") == 1,
+          "HID rebind step 3 (rebound PID_0002)");
+
+    /* 4. Subsequent cached-probe refreshes MUST keep devs[1] (PID_0002) live and NOT resurrect absent devs[0] (PID_0001) */
+    for (int k = 0; k < 3; k++) {
+        Sleep(70);
+        CHECK(count_hid_pid(sa, L"pid_0001") == 0 && count_hid_pid(sa, L"pid_0002") == 1,
+              "HID rebind step 4 cached refresh k=%d", k);
+    }
+}
 
 typedef struct {
     PFN_SetupDiGetClassDevsW pGet;
@@ -702,6 +776,9 @@ static void test_hid_refresh_and_uni02(void)
             for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, hid_enum_thread, &hc, 0, NULL);
             for (int i = 0; i < 4; i++) if (th[i]) { WaitForSingleObject(th[i], 10000); CloseHandle(th[i]); }
             CHECK(hc.bad == 0, "concurrent HID refresh bad=%ld", hc.bad);
+
+            /* Verify cached_idx direct lookup does not resurrect absent stale device on same (syspath, sysname) rebind */
+            test_hid_rebind_cached_idx(sa);
 
             /* devenum.cpp read_sys (/sys/class/drm) */
             HANDLE disp = hc.pGet(&GUID_DISPLAYCLASS_, NULL, NULL, 0x02 /* DIGCF_PRESENT */);

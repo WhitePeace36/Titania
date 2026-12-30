@@ -3057,57 +3057,6 @@ static WINAPI DWORD tt_GetIpInterfaceEntry(IPIFROW *row)
 
 /* ---- statistics: /proc/net/snmp and /proc/net/snmp6 */
 
-struct SnmpReadBuf {
-    char sbo[8192];
-    std::string heap;
-    char *data = sbo;
-    size_t len = 0;
-
-    bool read(int fd)
-    {
-        tt::KeepErrno keep_err;
-        len = 0;
-        data = sbo;
-        if (fd < 0) return false;
-        off_t off = 0;
-        for (;;) {
-            if (data == sbo) {
-                size_t room = sizeof(sbo) - 1 - len;
-                if (room == 0) {
-                    size_t cap = sizeof(sbo) * 2;
-                    if (!tt::try_str_reset_resize(heap, cap)) return false;
-                    memcpy(&heap[0], sbo, len);
-                    data = &heap[0];
-                    continue;
-                }
-                ssize_t r = pread(fd, sbo + len, room, off);
-                if (r < 0) { if (errno == EINTR) continue; return false; }
-                if (r == 0) { sbo[len] = '\0'; return true; }
-                len += (size_t)r;
-                off += r;
-            } else {
-                if (len == heap.size()) {
-                    size_t cap = heap.size();
-                    if (cap > SIZE_MAX / 2) return false;
-                    cap *= 2;
-                    if (!tt::try_str_reserve(heap, cap)) return false;
-                    heap.resize(cap);
-                    data = &heap[0];
-                }
-                ssize_t r = pread(fd, &heap[len], heap.size() - len, off);
-                if (r < 0) { if (errno == EINTR) continue; return false; }
-                if (r == 0) {
-                    heap.resize(len);
-                    data = &heap[0];
-                    return true;
-                }
-                len += (size_t)r;
-                off += r;
-            }
-        }
-    }
-};
-
 static inline bool snmp_eq(const char *s, size_t n, const char *lit)
 {
     size_t l = strlen(lit);
@@ -3129,7 +3078,7 @@ static void for_each_snmp4(Fn &&fn)
 {
     tt::KeepErrno keep_errno;
     alignas(8) static uint64_t snmp4_kept;
-    SnmpReadBuf buf;
+    tt::ProcReadBuf buf;
     if (!buf.read(tt_proc_kept_fd(&snmp4_kept, "/proc/net/snmp"))) return;
     const char *p = buf.data, *end = buf.data + buf.len;
     while (p < end) {
@@ -3162,7 +3111,7 @@ static void for_each_snmp6(Fn &&fn)
 {
     tt::KeepErrno keep_errno;
     alignas(8) static uint64_t snmp6_kept;
-    SnmpReadBuf buf;
+    tt::ProcReadBuf buf;
     if (!buf.read(tt_proc_kept_fd(&snmp6_kept, "/proc/net/snmp6"))) return;
     const char *p = buf.data, *end = buf.data + buf.len;
     while (p < end) {

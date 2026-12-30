@@ -1,9 +1,13 @@
 #pragma once
 /* Numbers out of /proc files that programs ask for every frame (meminfo, self/status, self/statm). */
 #include "titania.h"
+#include "keep_errno.h"
+#include "try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <string.h>
+#include <string>
 #include <string_view>
 #include <unistd.h>
 
@@ -68,3 +72,73 @@ static inline void tt_proc_numbers(int fd, const std::string_view *names, int n,
         memmove(buf, s, have);
     }
 }
+
+namespace tt {
+/* Read an entire kept /proc fd from offset 0 into a stack buffer, spilling to heap dynamically if larger. */
+struct ProcReadBuf {
+    char sbo[8192];
+    std::string heap;
+    char *data = sbo;
+    size_t len = 0;
+
+    bool read(int fd)
+    {
+        tt::KeepErrno keep_err;
+        len = 0;
+        data = sbo;
+        if (fd < 0) return false;
+        off_t off = 0;
+        for (;;) {
+            if (data == sbo) {
+                size_t room = sizeof(sbo) - 1 - len;
+                if (room == 0) {
+                    size_t cap = sizeof(sbo) * 2;
+                    if (!tt::try_str_reset_resize(heap, cap)) return false;
+                    memcpy(&heap[0], sbo, len);
+                    data = &heap[0];
+                    continue;
+                }
+                ssize_t r = pread(fd, sbo + len, room, off);
+                if (r < 0) { if (errno == EINTR) continue; return false; }
+                if (r == 0) { sbo[len] = '\0'; return true; }
+                len += (size_t)r;
+                off += r;
+            } else {
+                if (len == heap.size()) {
+                    size_t cap = heap.size();
+                    if (cap > SIZE_MAX / 2) return false;
+                    cap *= 2;
+                    if (!tt::try_str_reserve(heap, cap)) return false;
+                    heap.resize(cap);
+                    data = &heap[0];
+                }
+                ssize_t r = pread(fd, &heap[len], heap.size() - len, off);
+                if (r < 0) { if (errno == EINTR) continue; return false; }
+                if (r == 0) {
+                    heap.resize(len);
+                    data = &heap[0];
+                    return true;
+                }
+                len += (size_t)r;
+                off += r;
+            }
+        }
+    }
+
+    template <typename Fn>
+    void for_each_line(Fn &&fn)
+    {
+        char *p = data, *end = data + len;
+        while (p < end) {
+            char *nl = (char *)memchr(p, '\n', (size_t)(end - p));
+            char *le = nl ? nl : end;
+            char saved = *le;
+            *le = '\0';
+            bool cont = fn(p, (size_t)(le - p));
+            *le = saved;
+            if (!cont) break;
+            p = nl ? nl + 1 : end;
+        }
+    }
+};
+} // namespace tt
