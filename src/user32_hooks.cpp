@@ -405,26 +405,22 @@ static LRESULT ll_invoke_body(tt_hook *h, tt_thread *me, int code, WPARAM wp, co
     if (__atomic_load_n(&h->ll_pending, __ATOMIC_ACQUIRE)) { if (__atomic_load_n(&h->ll_late, __ATOMIC_RELAXED)) { hook_put_disarm(h, on_hook); return 0; } }
     else __atomic_store_n(&h->ll_late, false, __ATOMIC_RELAXED);
     auto run_ll = [&](tt::UnwindUndo *on_sent) -> LRESULT {
-        ll_sent *s = nullptr;
+        ll_sent *s = (ll_sent *)calloc(1, sizeof *s);
+        if (!s) { hook_put_disarm(h, on_hook); return 0; }
+        s->s.kind = SENT_WAIT; s->s.run = ll_run; s->s.msg = (UINT)code; s->s.w = wp; s->s.cb_data = (ULONG_PTR)h->handle;
+        memcpy(&s->d, data, h->id == WH_KEYBOARD_LL_ ? sizeof s->d.kb : sizeof s->d.ms);
         bool queued = false;
         {
             tt::NoStop ns;
-            s = (ll_sent *)calloc(1, sizeof *s);
-            if (s) {
-                s->s.kind = SENT_WAIT; s->s.run = ll_run; s->s.msg = (UINT)code; s->s.w = wp; s->s.cb_data = (ULONG_PTR)h->handle;
-                memcpy(&s->d, data, h->id == WH_KEYBOARD_LL_ ? sizeof s->d.kb : sizeof s->d.ms);
-                __atomic_add_fetch(&h->ll_pending, 1, __ATOMIC_RELAXED);
-                if (queue_sent(h->owner, &s->s)) {
-                    if (on_sent) on_sent->held(s);
-                    queued = true;
-                } else {
-                    __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELAXED);
-                    free(s);
-                    s = nullptr;
-                }
+            __atomic_add_fetch(&h->ll_pending, 1, __ATOMIC_RELAXED);
+            if (queue_sent(h->owner, &s->s)) {
+                if (on_sent) on_sent->held(s);
+                queued = true;
+            } else {
+                __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELAXED);
             }
         }
-        if (!queued) { hook_put_disarm(h, on_hook); return 0; }
+        if (!queued) { free(s); hook_put_disarm(h, on_hook); return 0; }
         int d;
         uint64_t end = awake_ms() + LL_TIMEOUT_MS;
         if (me) {
@@ -438,6 +434,7 @@ static LRESULT ll_invoke_body(tt_hook *h, tt_thread *me, int code, WPARAM wp, co
         bool abandoned = false;
         LRESULT r = 0;
         bool reap = false;
+        ll_sent *to_free = nullptr;
         {
             tt::NoStop ns;
             if (on_sent) on_sent->end();
@@ -446,11 +443,12 @@ static LRESULT ll_invoke_body(tt_hook *h, tt_thread *me, int code, WPARAM wp, co
                 __atomic_store_n(&h->ll_late, true, __ATOMIC_RELAXED);
             } else {
                 r = __atomic_load_n(&s->s.done, __ATOMIC_ACQUIRE) == 1 ? s->s.result : 0;   /* (4: its thread ended) */
-                free(s);
+                to_free = s;
             }
             if (on_hook) on_hook->end();
             reap = (__atomic_sub_fetch(&h->state, 1u, __ATOMIC_SEQ_CST) == HOOK_DEAD);
         }
+        free(to_free);
         if (abandoned) TT_TRACE("low-level hook %p: no answer within %d ms\n", h->handle, LL_TIMEOUT_MS);
         if (reap) hooks_reap();
         return abandoned ? 0 : r;

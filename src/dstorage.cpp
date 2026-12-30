@@ -627,11 +627,14 @@ public:
             close(fd);
             return false;
         }
-        fd_ = fd;
-        sq_ptr_ = sq; sq_sz_ = sq_sz;
-        cq_ptr_ = cq; cq_sz_ = cq_sz;
-        sqes_ = sqes; sqes_sz_ = sqes_sz;
-        single_mmap_ = single;
+        {
+            tt::NoStop ns;
+            fd_ = fd;
+            sq_ptr_ = sq; sq_sz_ = sq_sz;
+            cq_ptr_ = cq; cq_sz_ = cq_sz;
+            sqes_ = sqes; sqes_sz_ = sqes_sz;
+            single_mmap_ = single;
+        }
         sq_head_ = (unsigned *)(sq + p.sq_off.head);
         sq_tail_ = (unsigned *)(sq + p.sq_off.tail);
         sq_mask_ = *(unsigned *)(sq + p.sq_off.ring_mask);
@@ -646,11 +649,22 @@ public:
 
     void destroy()
     {
-        if (sqes_) { munmap(sqes_, sqes_sz_); sqes_ = nullptr; }
-        if (!single_mmap_ && cq_ptr_) { munmap(cq_ptr_, cq_sz_); }
-        cq_ptr_ = nullptr;
-        if (sq_ptr_) { munmap(sq_ptr_, sq_sz_); sq_ptr_ = nullptr; }
-        if (fd_ >= 0) { close(fd_); fd_ = -1; }
+        io_uring_sqe *sqes; size_t sqes_sz;
+        uint8_t *cq, *sq; size_t cq_sz, sq_sz;
+        bool single; int fd;
+        auto detach = [&] {
+            sqes = sqes_; sqes_sz = sqes_sz_; sqes_ = nullptr;
+            single = single_mmap_;
+            cq = cq_ptr_; cq_sz = cq_sz_; cq_ptr_ = nullptr;
+            sq = sq_ptr_; sq_sz = sq_sz_; sq_ptr_ = nullptr;
+            fd = fd_; fd_ = -1;
+        };
+        if (tt_unwind_ending) detach();
+        else { tt::NoStop ns; detach(); }
+        if (sqes) munmap(sqes, sqes_sz);
+        if (!single && cq) munmap(cq, cq_sz);
+        if (sq) munmap(sq, sq_sz);
+        if (fd >= 0) close(fd);
     }
 
     ~DsUring() { destroy(); }
@@ -1929,8 +1943,8 @@ class DsQueue final : public IDStorageQueue2 {
             tt::NoStop ns;
             for (auto *e = tt_undos.top; e-- != tt_undos.e;)
                 if (e->obj == ws && e->undo == worker_state_unwind_end) { e->obj = nullptr; break; }
-            delete ws;
         }
+        delete ws;
     }
 
     static void worker_entry_unwind_end(void *p)
@@ -1974,18 +1988,15 @@ class DsQueue final : public IDStorageQueue2 {
     {
         tt::UnwindUndo ws_end(nullptr, worker_state_unwind_end, /*at_end=*/true);
         tt::UnwindUndo ws_seh(nullptr, worker_state_unwind_seh, /*at_end=*/false);
-        WorkerState *ws = nullptr;
+        WorkerState *ws = new (std::nothrow) WorkerState();
+        if (!ws) return;
+        ws->q = this;
         {
             tt::NoStop ns;
-            ws = new (std::nothrow) WorkerState();
-            if (ws) {
-                ws->q = this;
-                ws->ring.init(128);
-                ws_end.held(ws);
-                ws_seh.held(ws);
-            }
+            ws_end.held(ws);
+            ws_seh.held(ws);
         }
-        if (!ws) return;
+        ws->ring.init(128);
 
         HRESULT batch_first_err = S_OK;
 
@@ -2182,8 +2193,8 @@ class DsQueue final : public IDStorageQueue2 {
             tt::NoStop ns;
             ws_seh.end();
             ws_end.end();
-            delete ws;
         }
+        delete ws;
     }
 
     static DWORD WINAPI worker_entry(void *arg)

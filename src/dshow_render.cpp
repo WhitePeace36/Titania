@@ -529,7 +529,7 @@ struct QuartzUiInit {
     HANDLE th = nullptr;
     tt_object *th_obj = nullptr;
     QuartzUiInit *next_retired = nullptr;
-    std::atomic<int> refs{2};
+    std::atomic<int> refs{1};
 };
 static void dshow_render_drain_retired(void);
 TT_RETIRE_DRAIN_HOOK(g_dshow_render_drain_hook, dshow_render_drain_retired)
@@ -620,40 +620,29 @@ static HWND ensure_quartz_ui_thread()
     typedef DWORD (WINAPI *wfmo_t)(DWORD, const HANDLE *, BOOL, DWORD);
     static const wfmo_t wfmo = (wfmo_t)tt_builtin_lookup("kernel32", "WaitForMultipleObjects");
     tt::UnwindUndo init_undo(nullptr, quartz_ui_init_retire, /*at_end=*/true);
-    HANDLE ev = nullptr;
-    QuartzUiInit *init = nullptr;
-    tt_object *ev_obj = nullptr;
-    tt_retire_obj_node *oom_ret = nullptr;
-    {
-        tt::NoStop ns;
-        ev = w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (ev) {
-            ev_obj = tt_handle_get(ev, 0);
-            init = new (std::nothrow) QuartzUiInit{ ev, ev_obj };
-            if (init) {
-                init_undo.held(init);
-            } else {
-                oom_ret = tt_retire_obj_alloc(ev_obj, ev);
-                if (oom_ret) tt_retire_obj_at_end(oom_ret);
-            }
+    QuartzUiInit *init = new (std::nothrow) QuartzUiInit{ nullptr, nullptr };
+    if (init) {
+        {
+            tt::NoStop ns;
+            init_undo.held(init);
         }
-    }
-    if (ev) {
-        if (init) {
-            HANDLE th = nullptr;
+        HANDLE ev = w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (ev) {
+            tt_object *ev_obj = tt_handle_get(ev, 0);
             {
                 tt::NoStop ns;
-                th = thread_start(quartz_ui_thread_proc, init);
-                if (th) {
-                    init->th = th;
-                    init->th_obj = tt_handle_get(th, 0);
-                } else {
-                    init_undo.end();
-                    init->refs.fetch_sub(1, std::memory_order_acq_rel);
-                    quartz_ui_init_retire(init);
-                }
+                init->ready = ev;
+                init->ready_obj = ev_obj;
+                init->refs.fetch_add(1, std::memory_order_acq_rel);
             }
+            HANDLE th = thread_start(quartz_ui_thread_proc, init);
             if (th) {
+                tt_object *th_obj = tt_handle_get(th, 0);
+                {
+                    tt::NoStop ns;
+                    init->th = th;
+                    init->th_obj = th_obj;
+                }
                 if (wfmo) {
                     HANDLE hs[2] = { ev, th };
                     wfmo(2, hs, FALSE, 0xFFFFFFFFu /* INFINITE */);
@@ -665,13 +654,16 @@ static HWND ensure_quartz_ui_thread()
                     init_undo.end();
                     quartz_ui_init_retire(init);
                 }
+            } else {
+                tt::NoStop ns;
+                init_undo.end();
+                init->refs.fetch_sub(1, std::memory_order_acq_rel);
+                quartz_ui_init_retire(init);
             }
         } else {
-            if (oom_ret) tt_retire_obj_drain();
-            else {
-                tt_handle_close_if(ev, ev_obj);
-                if (ev_obj) tt_object_release(ev_obj);
-            }
+            tt::NoStop ns;
+            init_undo.end();
+            quartz_ui_init_retire(init);
         }
     }
     {

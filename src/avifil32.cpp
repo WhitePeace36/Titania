@@ -3326,8 +3326,7 @@ public:
         if (!pfi || !tt_mem_writable(pfi, sizeof(AVIFILEINFOW_))) return AVIERR_BADPARAM_;
         if (lSize < 0) return AVIERR_BADSIZE_;
         if ((size_t)lSize < sizeof(AVIFILEINFOW_)) return AVIERR_BUFFERTOOSMALL_;
-        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<TmpFileImpl *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<TmpFileImpl> self_pin(this);
 
         /* streams_ is immutable after construction until ~TmpFileImpl; iterate off-lock */
         AVIFILEINFOW_ fi{};
@@ -3363,10 +3362,7 @@ public:
         }
 
         size_t copy = std::min((size_t)lSize, sizeof fi);
-        HRESULT res = (copy == 0 || tt_poke_copy(pfi, &fi, copy)) ? AVIERR_OK_ : AVIERR_BADPARAM_;
-        self_undo.end();
-        Release();
-        return res;
+        return (copy == 0 || tt_poke_copy(pfi, &fi, copy)) ? AVIERR_OK_ : AVIERR_BADPARAM_;
     }
 
     HRESULT WINAPI GetStream(IAVIStream_ **ppStream, DWORD fccType, LONG lParam) override
@@ -3374,8 +3370,7 @@ public:
         if (!ppStream || !tt_mem_writable(ppStream, sizeof(*ppStream))) return AVIERR_BADPARAM_;
         *ppStream = nullptr;
         if (lParam < 0) return AVIERR_NODATA_;
-        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<TmpFileImpl *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<TmpFileImpl> self_pin(this);
 
         /* streams_ is immutable after construction until ~TmpFileImpl; iterate off-lock */
         LONG seen = 0;
@@ -3398,8 +3393,6 @@ public:
                 seen++;
             }
         }
-        self_undo.end();
-        Release();
         if (!found) return AVIERR_NODATA_;
         if (!tt_poke(ppStream, found)) {
             tt::com_release_safe(found);
@@ -3511,16 +3504,13 @@ public:
                 opt.fccHandler != make_fourcc('N', 'O', 'N', 'E'))
                 return AVIERR_NOCOMPRESSOR_;
         }
-        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<CompressedStreamImpl *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<CompressedStreamImpl> self_pin(this);
         { tt::AppCall app; ns->AddRef(); }
         StreamBox *nb = new (std::nothrow) StreamBox(ns);
-        if (!nb) { { tt::AppCall app; ns->Release(); } self_undo.end(); Release(); return AVIERR_MEMORY_; }
+        if (!nb) { { tt::AppCall app; ns->Release(); } return AVIERR_MEMORY_; }
         StreamBox *old = nullptr;
         { MutexGuard lk(&mutex_); old = src_; src_ = nb; }
         if (old) old->unpin();
-        self_undo.end();
-        Release();
         return AVIERR_OK_;
     }
     HRESULT WINAPI Info(AVISTREAMINFOW_ *psi, LONG lSize) override

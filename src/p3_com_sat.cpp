@@ -5046,11 +5046,10 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         GUID opt_id = *popt;
         RoOptSlot *ns = new (std::nothrow) RoOptSlot();
         if (!ns) return E_OUTOFMEMORY;
-        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<RoMetaDataDispenserImpl *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<RoMetaDataDispenserImpl> self_pin(this);
         tt::UnwindUndo ns_undo(ns, [](void *p) { if (p) static_cast<RoOptSlot *>(p)->release(); });
         HRESULT hr = tt_VariantCopy(&ns->val, value);
-        if (hr < 0) { ns_undo.end(); ns->release(); self_undo.end(); Release(); return hr; }
+        if (hr < 0) { ns_undo.end(); ns->release(); return hr; }
         RoOptSlot *old = nullptr;
         {
             tt::ScopedLock l(lock);
@@ -5067,8 +5066,6 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
             ns_undo.end();
         }
         if (old) old->release();
-        self_undo.end();
-        Release();
         return S_OK;
     }
     HRESULT WINAPI GetOption(const GUID &optionid, VARIANT *pvalue) override

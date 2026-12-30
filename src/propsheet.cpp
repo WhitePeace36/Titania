@@ -748,8 +748,13 @@ bool set_cur_sel(sheet *s, int i, bool notify_kill)
     if (!pg_ref.p || !*pg_ref.p) return false;
     page *pg = pg_ref.p->get();
     if (notify_kill && s->active >= 0 && s->active != i && page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_KILLACTIVE, 0)) return false;
-    for (int guard = 0; guard < 64; guard++) {
+    tt::Box<std::unordered_set<page *>> visited;
+    if (!visited.p) return false;
+    for (;;) {
         if ((i = page_index(s, pg)) < 0 || creating(s, pg)) return false;   /* asked from the page's own creation */
+        if (visited.p->count(pg)) break;
+        if (!tt::try_hash_insert_probe(*visited.p)) return false;
+        visited.p->insert(pg);
         if (!create_page_window(s, i)) {
             remove_page(s, bare_slot(s, pg, i));   /* the failed slot, not a duplicate that has its window */
             return true;

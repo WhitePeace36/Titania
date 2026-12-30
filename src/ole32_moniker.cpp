@@ -2350,8 +2350,7 @@ public:
         tt::IUnknown *o = obj_;
         if (!o) return (HRESULT)0x8000FFFF;   /* E_UNEXPECTED */
         if (!tt_probe_com_iface(o, 3, true)) return E_POINTER;
-        tt::UnwindUndo self_undo(static_cast<IMoniker *>(this), [](void *p) { static_cast<IMoniker *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<IMoniker> self_pin(this);
         void *res = nullptr;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = o->QueryInterface(giid, &res); }
@@ -2359,8 +2358,6 @@ public:
             if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
             hr = E_POINTER;
         }
-        self_undo.end();
-        Release();
         return hr;
     }
     HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override { return BindToObject(bc, left, iid, out); }
@@ -2439,8 +2436,7 @@ public:
     {
         if (!out || !eaten || !zero_out(out) || !pm_poke(eaten, (ULONG)0))
             return E_POINTER;
-        tt::UnwindUndo self_undo(static_cast<IMoniker *>(this), [](void *p) { static_cast<IMoniker *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<IMoniker> self_pin(this);
         tt::IUnknown *o = obj_;
         HRESULT hr = (HRESULT)0x8000FFFF;
         if (o) {
@@ -2465,8 +2461,6 @@ public:
                 }
             }
         }
-        self_undo.end();
-        Release();
         return hr;
     }
     HRESULT WINAPI IsSystemMoniker(DWORD *out) override

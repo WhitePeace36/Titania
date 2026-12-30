@@ -11,6 +11,7 @@
 #include "util/ascii.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
+#include "util/fnv1a.h"
 #include "util/open_eintr.h"
 #include "util/time64.h"
 #include "util/try_alloc.h"
@@ -939,8 +940,7 @@ std::string host_path(std::vector<std::string> &parts, bool *is_dir)
  * state file holding it is the user's as well, so this is Windows' behaviour, not a boundary) */
 static std::string hash_bytes(const std::vector<uint8_t> &b)
 {
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (uint8_t c : b) { h ^= c; h *= 0x100000001b3ull; }
+    uint64_t h = tt_fnv1a_64(b.data(), b.size());
     char out[40];
     snprintf(out, sizeof out, "%016llx-%zx", (unsigned long long)h, b.size());
     return out;

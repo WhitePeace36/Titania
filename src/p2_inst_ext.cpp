@@ -23,6 +23,7 @@
 #include "cab.h"
 #include "util/ascii.h"
 #include "util/code_ptr.h"
+#include "util/com_box.h"
 #include "util/com_alloc.h"
 #include "util/crc32.h"
 #include "util/endian.h"
@@ -3729,9 +3730,8 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
         struct IsoScratch { DWORD c2; WCHAR b2[1024]; };
         auto *sc = (IsoScratch *)tt_heap_alloc(sizeof(IsoScratch), true);
         if (!sc) return E_OUTOFMEMORY;
+        tt::SelfPin<IAssemblyName_> self_pin(this);
         tt::UnwindUndo sc_undo(sc, [](void *p) { if (p) tt_heap_free(p); });
-        tt::UnwindUndo self_undo(static_cast<IAssemblyName_ *>(this), [](void *p) { static_cast<IAssemblyName_ *>(p)->Release(); });
-        AddRef();
         sc->c2 = 1024;
         WCHAR *got_buf = sc->b2;
         size_t got_cap = 1024;
@@ -3779,8 +3779,6 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
         }
         dyn_undo.end();
         if (dyn_buf) tt_heap_free(dyn_buf);
-        self_undo.end();
-        Release();
         sc_undo.end();
         tt_heap_free(sc);
         return ret;

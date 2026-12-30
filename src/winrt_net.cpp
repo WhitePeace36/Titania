@@ -1460,8 +1460,7 @@ public:
         if (!out_ok(v)) return E_POINTER;
         *v = nullptr;
         if (!usage_) return S_OK;
-        tt::UnwindUndo self_undo(static_cast<IDataPlanStatus *>(this), [](void *p) { static_cast<IDataPlanStatus *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<IDataPlanStatus> self_pin(this);
         IInspectable *u = usage_.get();
         { tt::AppCall app; u->AddRef(); }
         HRESULT hr = S_OK;
@@ -1469,8 +1468,6 @@ public:
             { tt::AppCall app; u->Release(); }
             hr = E_POINTER;
         }
-        self_undo.end();
-        Release();
         return hr;
     }
     HRESULT WINAPI get_DataLimitInMegabytes(IReference_T<UINT32> **v) override
@@ -1775,8 +1772,7 @@ public:
         *eq = 0;
         if (!other) return S_OK;
         if (!tt_probe_com_iface(other, 11, true)) return E_INVALIDARG;
-        tt::UnwindUndo self_undo(static_cast<IHostName *>(this), [](void *p) { static_cast<IHostName *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<IHostName> self_pin(this);
         int32_t otype = -1;
         HRESULT hr;
         { tt::AppCall app; hr = other->get_Type(&otype); }
@@ -1789,8 +1785,6 @@ public:
                 hr = tt_poke_copy(eq, &same, sizeof(same)) ? S_OK : E_POINTER;
             }
         }
-        self_undo.end();
-        Release();
         return hr;
     }
 };

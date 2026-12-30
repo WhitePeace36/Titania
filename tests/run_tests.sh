@@ -10212,6 +10212,7 @@ finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_P0_BODYCAM_EAC_P13_1440 OK")
 '
+run "test_h52_p2_dlk9_com9_1440 (Bug Hunt 52 P2 H52-DLK-05/09 NoStop narrowing, H52-COM-09 SelfPin, H52-UNI-09 uncapped cycles & util clones)" "TEST_H52_P2_DLK9_COM9_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h52_p2_dlk9_com9_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

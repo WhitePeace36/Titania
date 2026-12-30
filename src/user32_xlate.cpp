@@ -886,30 +886,33 @@ static inline bool is_ownerdraw_no_strings(const tt_window *w, UINT m)
     }
 }
 
-static void sent_finish(tt_sent *s)
+static tt_sent *sent_finish_nofree(tt_sent *s)
 {
     int z = 0;
     if (!s->sender && s->xsock) {
         if (!__atomic_compare_exchange_n(&s->done, &z, 3, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return;   /* abandoned; receiver's sent_xunref() drops its ref when WndProc finishes */
+            return nullptr;   /* abandoned; receiver's sent_xunref() drops its ref when WndProc finishes */
         xm_answer(s);
         __atomic_store_n(&s->done, 1, __ATOMIC_RELEASE);
         tt_futex_wake((uint32_t *)&s->done, 1);
-        return;
+        return nullptr;
     }
     tt_thread *snd = s->sender;   /* snapshot before CAS: waking sender frees s as soon as done == 1 */
     if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 5) z = 5;   /* claimed by this thread: the sender cannot change 5 */
     if (__atomic_compare_exchange_n(&s->done, &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         if (snd) tt_thread_wake(snd);
         else tt_futex_wake((uint32_t *)&s->done, 1);   /* another process's: its connection thread waits on done */
-    } else free_local_sent(s);   /* abandoned */
+        return nullptr;
+    }
+    return s;   /* abandoned: caller frees s outside NoSuspend */
 }
 /* a handle is its low 32 bits, whatever a 64-bit program keeps above them */
 static inline bool same_hwnd(HWND a, HWND b) { return (uint32_t)(uintptr_t)a == (uint32_t)(uintptr_t)b; }
-/* s will never be answered (its window or the receiving thread went): whoever waits for it hears that now. s is off the queue */
-static void sent_drop(tt_sent *s)
+/* s will never be answered (its window or the receiving thread went): whoever waits for it hears that now. s is off the queue.
+ * Returns true if the caller must release s outside NoSuspend via sent_drop_free_one(). */
+static bool sent_drop_nofree(tt_sent *s)
 {
-    if (s->kind != SENT_WAIT) { sent_free_unwaited(s); return; }
+    if (s->kind != SENT_WAIT) return true;
     int z = 0;
     tt_thread *snd = s->sender;   /* (read first: once it says 4, the waiter may free s) */
     if (!snd && s->xsock) {
@@ -918,13 +921,19 @@ static void sent_drop(tt_sent *s)
             __atomic_store_n(&s->done, 1, __ATOMIC_RELEASE);
             tt_futex_wake((uint32_t *)&s->done, 1);
         }
-        sent_xunref(s);
-        return;
+        return true;
     }
     while (z != 2 && !__atomic_compare_exchange_n(&s->done, &z, 4, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
-    if (z == 2) free_local_sent(s);   /* abandoned */
-    else if (snd) tt_thread_wake(snd);
+    if (z == 2) return true;   /* abandoned */
+    if (snd) tt_thread_wake(snd);
     else tt_futex_wake((uint32_t *)&s->done, 1);   /* (a futex wake on freed memory wakes nobody) */
+    return false;
+}
+static void sent_drop_free_one(tt_sent *s)
+{
+    if (s->kind != SENT_WAIT) sent_free_unwaited(s);
+    else if (!s->sender && s->xsock) sent_xunref(s);
+    else free_local_sent(s);
 }
 /* The messages in q that somebody waits for are never answered: those to the window h, which is destroyed, or all (NULL: the thread
  * ended). The waiters sleep without a time limit, so the end of the window or thread has to tell them; the mark of that end is set
@@ -932,17 +941,23 @@ static void sent_drop(tt_sent *s)
 void tt_user32::sent_drop_waiting(struct tt_msgq *q, HWND h)
 {
     if (!__atomic_load_n(&q->sent, __ATOMIC_SEQ_CST)) return;
-    tt_sent *gone = NULL, **end = &gone, *last = NULL;
-    tt::NoSuspend whole;   /* terminated in here, the thread would leave the others waiting */
-    msgq_lock(q);
-    for (tt_sent **p = &q->sent; tt_sent *s = *p; ) {
-        if (s->kind != SENT_WAIT || (h && !same_hwnd(s->hwnd, h))) { last = s; p = &s->next; continue; }
-        __atomic_store_n(p, s->next, __ATOMIC_RELEASE);
-        s->next = NULL; *end = s; end = &s->next;
+    tt_sent *gone = NULL, **end = &gone, *last = NULL, *to_free = NULL;
+    {
+        tt::NoSuspend whole;   /* terminated in here, the thread would leave the others waiting */
+        msgq_lock(q);
+        for (tt_sent **p = &q->sent; tt_sent *s = *p; ) {
+            if (s->kind != SENT_WAIT || (h && !same_hwnd(s->hwnd, h))) { last = s; p = &s->next; continue; }
+            __atomic_store_n(p, s->next, __ATOMIC_RELEASE);
+            s->next = NULL; *end = s; end = &s->next;
+        }
+        q->sent_tail = last;
+        msgq_unlock(q);
+        while (tt_sent *s = gone) {
+            gone = s->next;
+            if (sent_drop_nofree(s)) { s->next = to_free; to_free = s; }
+        }
     }
-    q->sent_tail = last;
-    msgq_unlock(q);
-    while (tt_sent *s = gone) { gone = s->next; sent_drop(s); }
+    while (tt_sent *s = to_free) { to_free = s->next; sent_drop_free_one(s); }
 }
 /* false: it was handled meanwhile (the result is valid; the caller frees it), or the receiver claimed a pointer message (5) */
 bool tt_user32::sent_abandon(tt_sent *s)
@@ -1236,59 +1251,80 @@ bool tt_user_query_active_sent(MSG *out)
     return true;
 }
 
+struct sent_deferred {
+    tt_sent *queue_cb = nullptr;
+    tt_sent *free_raw = nullptr;
+    tt_sent *free_local = nullptr;
+    tt_sent *xunref = nullptr;
+    void run() const
+    {
+        if (queue_cb) queue_sent(queue_cb->sender, queue_cb);
+        if (free_raw) free(free_raw);
+        if (free_local) free_local_sent(free_local);
+        if (xunref) sent_xunref(xunref);
+    }
+};
+
 WINAPI BOOL tt_user_reply_message(LRESULT r)
 {
     sent_frame *f = program_frame();
     if (!f) return FALSE;
     if (f->replied) return TRUE;
-    tt::NoSuspend whole;   /* terminated in between, the thread would leave the sender waiting */
-    tt_sent *s = f->s;
-    f->s = nullptr;
-    f->replied = true;
-    if (!s) return TRUE;
-    if (s->kind == SENT_NOTIFY) {
-        /* On Windows, ReplyMessage during SendNotifyMessage returns TRUE without setting ISMEX_REPLIED */
-        free(s);
-        return TRUE;
+    sent_deferred def;
+    {
+        tt::NoSuspend whole;   /* terminated in between, the thread would leave the sender waiting */
+        tt_sent *s = f->s;
+        f->s = nullptr;
+        f->replied = true;
+        if (s) {
+            if (s->kind == SENT_NOTIFY) {
+                /* On Windows, ReplyMessage during SendNotifyMessage returns TRUE without setting ISMEX_REPLIED */
+                def.free_raw = s;
+            } else {
+                f->flags |= ISMEX_REPLIED_;
+                s->result = r;
+                if (s->kind == SENT_CALLBACK) {
+                    if (s->cb) { s->kind = SENT_REPLY; def.queue_cb = s; }
+                    else def.free_raw = s;
+                } else {
+                    def.free_local = sent_finish_nofree(s);
+                }
+            }
+        }
     }
-    f->flags |= ISMEX_REPLIED_;
-    s->result = r;
-    if (s->kind == SENT_CALLBACK) {
-        if (s->cb) { s->kind = SENT_REPLY; queue_sent(s->sender, s); }
-        else free(s);
-        return TRUE;
-    }
-    sent_finish(s);
+    def.run();
     return TRUE;
 }
 
-/* s was handled (s->result) */
-static void sent_done(tt_sent *s)
+/* s was handled (s->result): finish under NoSuspend and collect any heap teardown into def. */
+static void sent_done_nofree(tt_sent *s, sent_deferred &def)
 {
-    if (s->kind == SENT_NOTIFY) { free(s); return; }
+    if (s->kind == SENT_NOTIFY) { def.free_raw = s; return; }
     if (s->kind == SENT_CALLBACK) {
-        if (s->cb) { s->kind = SENT_REPLY; queue_sent(s->sender, s); }
-        else free(s);
+        if (s->cb) { s->kind = SENT_REPLY; def.queue_cb = s; }
+        else def.free_raw = s;
         return;
     }
     bool is_xproc = !s->sender && s->xsock != 0;
-    sent_finish(s);
-    if (is_xproc) sent_xunref(s);
+    def.free_local = sent_finish_nofree(s);
+    if (is_xproc) def.xunref = s;
 }
 /* the procedure returned r */
 static void sent_frame_done(sent_frame *f, LRESULT r)
 {
-    tt::NoSuspend whole;
-    sent_frame **p = &active_sent_frame;
-    while (*p && *p != f) p = &(*p)->prev;   /* (one that a jump left is ended with newer ones in front) */
-    if (*p) *p = f->prev;
-    tt_sent *s = f->s, *xs = f->xs;
-    const bool replied = f->replied;
+    sent_deferred def;
+    {
+        tt::NoSuspend whole;
+        sent_frame **p = &active_sent_frame;
+        while (*p && *p != f) p = &(*p)->prev;   /* (one that a jump left is ended with newer ones in front) */
+        if (*p) *p = f->prev;
+        tt_sent *s = f->s, *xs = f->xs;
+        const bool replied = f->replied;
+        if (!replied) { s->result = r; sent_done_nofree(s, def); }
+        else if (xs) def.xunref = xs;
+    }
     frame_recycle(f);
-    if (!replied) { s->result = r; sent_done(s); return; }
-    /* ReplyMessage already answered/queued/freed same-process s; for cross-process XM_SEND
-     * we kept s alive across call_wndproc via xrefs so marshaled lParam stays valid until return. */
-    if (xs) sent_xunref(xs);
+    def.run();
 }
 /* t ended (ExitThread, TerminateThread) in the messages it was handling: nobody will answer them. Called by t itself, or once t is
  * stopped for good. The frames stay: a later unwind of the thread's end may still find their entries. */
@@ -1297,13 +1333,18 @@ void tt_user32::sent_frames_ended(tt_thread *t)
     const bool self = pthread_equal(t->pthread, pthread_self());
     if (!self && __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1) return;   /* (it could not be stopped) */
     const intptr_t there = self ? 0 : (intptr_t)t->pthread - (intptr_t)pthread_self();   /* (as tt_undo_thread_ended) */
-    tt::NoSuspend whole;
-    for (sent_frame *f = *(sent_frame **)((intptr_t)&active_sent_frame + there); f; f = f->prev) {
-        tt_sent *s = f->replied ? NULL : f->s, *xs = f->replied ? f->xs : NULL;
-        f->s = f->xs = NULL; f->replied = true;
-        if (s) sent_drop(s);
-        if (xs) sent_xunref(xs);
+    tt_sent *drop_list = nullptr, *xunref_list = nullptr;
+    {
+        tt::NoSuspend whole;
+        for (sent_frame *f = *(sent_frame **)((intptr_t)&active_sent_frame + there); f; f = f->prev) {
+            tt_sent *s = f->replied ? NULL : f->s, *xs = f->replied ? f->xs : NULL;
+            f->s = f->xs = NULL; f->replied = true;
+            if (s && sent_drop_nofree(s)) { s->next = drop_list; drop_list = s; }
+            if (xs) { xs->next = xunref_list; xunref_list = xs; }
+        }
     }
+    while (tt_sent *s = drop_list) { drop_list = s->next; sent_drop_free_one(s); }
+    while (tt_sent *xs = xunref_list) { xunref_list = xs->next; sent_xunref(xs); }
 }
 /* a message sent to the window w of the calling thread (out of line: a second UnwindUndo in process_sent's own frame takes tt_undo_grow's slow way for each message) */
 static __attribute__((noinline)) LRESULT deliver_sent(tt_window *w, const tt_sent *s)
@@ -1322,6 +1363,7 @@ void tt_user32::process_sent(struct tt_msgq *q)
     tt_undo_left();   /* drain stale guest-calling UnwindUndo entries before KernelCallback / tt::NoSuspend */
     tt::KernelCallback kernel;
     while (__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) {
+        sent_frame *frame = frame_alloc();
         tt::NoSuspend taken;   /* until the message is in a frame: terminated in between, the thread would leave the sender waiting */
         msgq_lock(q);
         tt_sent *s = q->sent;
@@ -1332,11 +1374,16 @@ void tt_user32::process_sent(struct tt_msgq *q)
             if (s->kind == SENT_WINEVENT) q->wev_n--;
         }
         msgq_unlock(q);
-        if (!s) return;
+        if (!s) {
+            taken.leave();
+            if (frame) frame_recycle(frame);
+            return;
+        }
         if (s->kind == SENT_REPLY) {
             SENDASYNCPROC_ cb = s->cb; HWND sh = s->hwnd; UINT sm = s->msg; ULONG_PTR cd = s->cb_data; LRESULT sr = s->result;
-            free(s);
             taken.leave();
+            if (frame) frame_recycle(frame);
+            free(s);
             if (cb && tt_code_callable((const void *)cb)) {
                 { tt::AppCall app; cb(sh, sm, cd, sr); }
                 tt_undo_left_below();   /* drain stale entries left by cb() while preserving same-frame kernel */
@@ -1346,6 +1393,7 @@ void tt_user32::process_sent(struct tt_msgq *q)
         if (s->kind == SENT_WINEVENT) {
             tt::UnwindUndo on_unref(s, [](void *p) { sent_free_unwaited((tt_sent *)p); });
             taken.leave();
+            if (frame) frame_recycle(frame);
             wev_run(s);
             on_unref.end();
             sent_free_unwaited(s);
@@ -1356,9 +1404,17 @@ void tt_user32::process_sent(struct tt_msgq *q)
         if (s->kind == SENT_WAIT && s->sender) {
             if (!s->xkind && pointer_message(s->msg, s->w, s->l)) {
                 int z = 0;
-                if (!__atomic_compare_exchange_n(&s->done, &z, 5, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free_local_sent(s); continue; }
+                if (!__atomic_compare_exchange_n(&s->done, &z, 5, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    taken.leave();
+                    if (frame) frame_recycle(frame);
+                    free_local_sent(s);
+                    continue;
+                }
             } else if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 2) {
-                free_local_sent(s); continue;
+                taken.leave();
+                if (frame) frame_recycle(frame);
+                free_local_sent(s);
+                continue;
             }
         }
         bool is_xproc = !s->sender && s->xsock != 0;
@@ -1366,8 +1422,14 @@ void tt_user32::process_sent(struct tt_msgq *q)
         __atomic_store_n(&s->started, 1, __ATOMIC_RELEASE);
         DWORD ismex = s->kind == SENT_WAIT ? ISMEX_SEND_ :
                       s->kind == SENT_CALLBACK ? ISMEX_CALLBACK_ : ISMEX_NOTIFY_;
-        sent_frame *frame = frame_alloc();
-        if (!frame) { s->result = 0; sent_done(s); continue; }
+        if (!frame) {
+            s->result = 0;
+            sent_deferred def;
+            sent_done_nofree(s, def);
+            taken.leave();
+            def.run();
+            continue;
+        }
         *frame = { s, ismex, false, active_sent_frame, is_xproc ? s : nullptr, s->run != NULL };
         active_sent_frame = frame;
         taken.leave();

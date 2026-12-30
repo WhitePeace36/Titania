@@ -13,6 +13,7 @@
 #include <zlib.h>
 #include <algorithm>
 #include <new>
+#include <unordered_set>
 
 static inline uint16_t le16(const BYTE *p) { return tt_rd16_le(p); }
 static inline uint32_t le32(const BYTE *p) { return tt_rd32_le(p); }
@@ -417,7 +418,11 @@ public:
         le = p[0] == 'I';
         uint32_t off = g32(p + 4);
         /* offsets in 64 bits: an IFD offset near 4 GiB wrapped the bounds checks (bug: read at p + 0xffffffff) */
-        for (int guard = 0; off && (uint64_t)off + 2 <= n && guard < 1024; guard++) {
+        std::unordered_set<uint32_t> seen_ifds;
+        while (off && (uint64_t)off + 2 <= n) {
+            if (seen_ifds.count(off)) break;
+            if (!tt::try_hash_insert_probe(seen_ifds)) return E_OUTOFMEMORY;
+            seen_ifds.insert(off);
             Ifd d; d.off = off;
             wic_frame_info f;
             unsigned cnt = g16(p + off);
@@ -488,7 +493,7 @@ public:
                 }
             }
             uint32_t next = (uint64_t)off + 2 + 12 * (uint64_t)cnt + 4 <= n ? g32(p + off + 2 + 12 * cnt) : 0;
-            if (subfiletype & 1) { if (next <= off) break; off = next; continue; }
+            if (subfiletype & 1) { off = next; continue; }
             if (xr > 0 && yr > 0) { if (unit == 3) { xr *= 2.54; yr *= 2.54; } f.dx = xr; f.dy = yr; }
             const GUID *fmt = nullptr;
             if (d.photo <= 1 && d.spp == 1) fmt = d.bps == 1 ? &GUID_WICPixelFormatBlackWhite : d.bps == 2 ? &GUID_WICPixelFormat2bppGray : d.bps == 4 ? &GUID_WICPixelFormat4bppGray : d.bps == 8 ? &GUID_WICPixelFormat8bppGray : d.bps == 16 ? &GUID_WICPixelFormat16bppGray : d.bps == 32 ? &GUID_WICPixelFormat32bppGrayFloat : nullptr;
@@ -514,7 +519,6 @@ public:
                     return E_OUTOFMEMORY;
                 f.fmt = fmt; frames.push_back(std::move(f)); ifds.push_back(std::move(d));
             }
-            if (next <= off) break;
             off = next;
         }
         if (frames.empty()) return WINCODEC_ERR_BADHEADER;

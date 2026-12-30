@@ -1693,13 +1693,15 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     tt_wait_q_hook wait_hook;
     dw_sync_cancel_ctx wait_ctx = { nullptr, nullptr };
     if (!ov) {
-        tt::NoStop ns;
         sw = new (std::nothrow) dw_sync();
         if (!sw) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        sw_undo.held(sw);
-        if (!o->u.file.overlapped) sio_on.emplace(o.get());
-        wait_ctx = { sw, !o->u.file.overlapped ? &sio_on : nullptr };
-        tt_wait_q_push(&wait_hook, dw_sync_wait_cancel, &wait_ctx);
+        {
+            tt::NoStop ns;
+            sw_undo.held(sw);
+            if (!o->u.file.overlapped) sio_on.emplace(o.get());
+            wait_ctx = { sw, !o->u.file.overlapped ? &sio_on : nullptr };
+            tt_wait_q_push(&wait_hook, dw_sync_wait_cancel, &wait_ctx);
+        }
     }
     std::vector<dw_completion> comps;
     tt_dirwatch *discard = nullptr;
@@ -1709,10 +1711,12 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
         tt_dirwatch *nw = watch_build(root.c_str(), o->u.file.fd, subtree, filter);
         if (!nw) {
             if (sw) {
-                tt::NoStop ns;
-                tt_wait_q_pop(&wait_hook);
-                sio_on.reset();
-                sw_undo.end();
+                {
+                    tt::NoStop ns;
+                    tt_wait_q_pop(&wait_hook);
+                    sio_on.reset();
+                    sw_undo.end();
+                }
                 delete sw;
                 sw = nullptr;
             }
@@ -1784,9 +1788,9 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
         sbytes = sw->bytes;
         sstatus = sw->status;
         sw_undo.end();
-        dw_sync_drop(sw, 2u);
-        sw = nullptr;
     }
+    dw_sync_drop(sw, 2u);
+    sw = nullptr;
     if ((LONG)sstatus < 0) { tt_set_last_nt_error(sstatus); return FALSE; }   /* 995, 5 (deleted) */
     if (ret) tt_poke(ret, sbytes);
     return TRUE;
@@ -1841,13 +1845,15 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     tt_wait_q_hook wait_hook;
     dw_sync_cancel_ctx wait_ctx = { nullptr, nullptr };
     if (!async) {
-        tt::NoStop ns;
         sw = new (std::nothrow) dw_sync();
         if (!sw) return (NTSTATUS)0xC000009A;
-        sw_undo.held(sw);
-        sio_on.emplace(o.get());
-        wait_ctx = { sw, &sio_on };
-        tt_wait_q_push(&wait_hook, dw_sync_wait_cancel, &wait_ctx);
+        {
+            tt::NoStop ns;
+            sw_undo.held(sw);
+            sio_on.emplace(o.get());
+            wait_ctx = { sw, &sio_on };
+            tt_wait_q_push(&wait_hook, dw_sync_wait_cancel, &wait_ctx);
+        }
     }
     std::vector<dw_completion> comps;
     tt_dirwatch *discard = nullptr;
@@ -1860,10 +1866,12 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         tt_dirwatch *nw = watch_build(root.c_str(), o->u.file.fd, subtree != 0, filter);
         if (!nw) {
             if (sw) {
-                tt::NoStop ns;
-                tt_wait_q_pop(&wait_hook);
-                sio_on.reset();
-                sw_undo.end();
+                {
+                    tt::NoStop ns;
+                    tt_wait_q_pop(&wait_hook);
+                    sio_on.reset();
+                    sw_undo.end();
+                }
                 delete sw;
                 sw = nullptr;
             }
@@ -1933,9 +1941,9 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         sbytes = sw->bytes;
         sstatus = sw->status;
         sw_undo.end();
-        dw_sync_drop(sw, 2u);
-        sw = nullptr;
     }
+    dw_sync_drop(sw, 2u);
+    sw = nullptr;
     if (tt_mem_writable(iosb, sizeof(NT_IOSB_))) {
         tt_ov_store(iosb, (DWORD)sstatus, sbytes);
         tt_ov_wake_if_needed(iosb);

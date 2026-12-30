@@ -1540,7 +1540,6 @@ static WINAPI HRESULT tt_ActivatePackageVirtualizationContext(HANDLE context, UL
     }
     if (new_slot && me) tt_retire_drain_mark(&g_pvc_drain_hook);
     if (!tt_poke(cookie, c)) {
-        tt::NoStop ns;
         tt_thread *ow = nullptr;
         PvcThreadSlot *del_slot = nullptr;
         PkgVirtCtx *to_del = nullptr;
@@ -1575,7 +1574,6 @@ static WINAPI void tt_DeactivatePackageVirtualizationContext(ULONG_PTR cookie)
 {
     PvcThreadSlot *slot = g_pvc_stack.slot;
     if (!cookie || !slot || slot->frames.empty()) return;
-    tt::NoStop ns;
     tt_thread *ow = nullptr;
     PvcThreadSlot *del_slot = nullptr;
     PkgVirtCtx *to_del = nullptr;

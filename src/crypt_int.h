@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 #include "util/ascii.h"
+#include "util/fd_io.h"
 #include "util/try_alloc.h"
 
 namespace cr {
@@ -362,7 +363,6 @@ constexpr int PKCS_CTL_ID                   = 37;
 
 /* Shared safe POSIX I/O, registry, and integer comparison helpers (crypt_msg.cpp) */
 bool read_all_fd(int fd, std::vector<unsigned char> &out, size_t max_bytes);
-bool write_all_fd(int fd, const void *buf, size_t n);
 bool write_file_atomic(const std::string &dst, const void *buf, size_t n, unsigned default_mode = 0644);
 bool ensure_dir_unix_nofollow(const std::string &path, unsigned mode = 0755);
 bool int_eq_blob(const BLOB &a, const BLOB &b);

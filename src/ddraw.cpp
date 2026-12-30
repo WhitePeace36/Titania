@@ -2634,10 +2634,19 @@ static Surface *manual_flip_head(Surface *s)
     if (!s->chain.empty() || !(s->desc.caps.dwCaps & DDSCAPS_FLIP) || (s->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) return nullptr;
     for (Surface *c : s->attached) if (!(c->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) return nullptr;
     Surface *cur = s;
-    for (int hops = 0; hops < 64; hops++) {
+    std::unordered_set<Surface *> visited;
+    for (;;) {
         Surface *next = nullptr;
         for (Surface *p : cur->parents) if (!(p->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) { next = p; break; }
         if (!next || next == s) break;
+        if (cur != s) {
+            if (visited.empty()) {
+                if (!tt::try_hash_insert_probe(visited)) break;
+                visited.insert(cur);
+            }
+            if (visited.count(next) || !tt::try_hash_insert_probe(visited)) break;
+            visited.insert(next);
+        }
         cur = next;
     }
     return cur != s ? cur : nullptr;
