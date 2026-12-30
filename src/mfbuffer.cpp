@@ -7,6 +7,7 @@
  * over textures of its device (MFCreateDXGISurfaceBuffer's buffers, src/mfdxgi.cpp).
  */
 #include "mf_d3d.h"
+#include "com.h"
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include "util/call_refs.h"
@@ -27,11 +28,7 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 using namespace tt_mfattr;
 
 namespace {
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 }
 
 TT_GUID(IID_IMFVideoSampleAllocator, 0x86cbc910, 0xe533, 0x4751, 0x8e, 0x3b, 0xf1, 0x9b, 0x5b, 0x80, 0x6a, 0x03);
@@ -661,9 +658,10 @@ public:
             void *res = nullptr;
             HRESULT hr;
             StackGuid iid_res(IID_ID3D12Resource);
+            if (!iid_res) return E_OUTOFMEMORY;
             /* ID3D12Device::CreateCommittedResource = slot 27 */
             { tt::AppCall app; hr = tt_d3d::call<HRESULT>(device, 27, &hp, cfg.d3d12_heap_flags, &rd, (UINT)0 /* COMMON */,
-                                                          (const void *)nullptr, &iid_res.g, &res); }
+                                                          (const void *)nullptr, iid_res.ptr(), &res); }
             if (hr < 0 || !res) return hr < 0 ? hr : E_FAIL;
             if (!tt_probe_com_iface(res, 3, true)) return E_NOINTERFACE;
             refs.hold(res, [](void *p) { tt::com_release_safe(tt_d3d::unk(p)); });

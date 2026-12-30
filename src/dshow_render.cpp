@@ -17,6 +17,7 @@
  * Audio renderers write PCM ahead of its time (200 ms) into a streaming buffer that plays from Run.
  */
 #include "dshow.h"
+#include "com.h"
 #include "util/oleaut_decl.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
@@ -45,11 +46,7 @@ extern bool tt_process_only_exiter(void);
 #include <math.h>
 
 /* Direct3D 9 slices the VMR calls (SDK vtable order up to the last method used) */
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 struct D3DSURFACE_DESC_ { UINT Format, Type; DWORD Usage; UINT Pool, MultiSampleType; DWORD MultiSampleQuality; UINT Width, Height; };
 struct D3DLOCKED_RECT_ { INT Pitch; void *pBits; };
 struct IDirect3DSurface9_ : tt::IUnknown {

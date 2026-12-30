@@ -28,6 +28,7 @@
  * Return codes are numbered as the game's AGS version numbers them (5.4.1 inserted NO_AMD_DRIVER_INSTALLED).
  */
 #include "amd_gpu.h"
+#include "com.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/fd_io.h"
@@ -617,11 +618,7 @@ enum { X11_UAV_OVERLAP = 1 << 2, X11_DEPTH_BOUNDS = 1 << 3, X11_MDI = 1 << 4, X1
        X11_MDI_DEFERRED = 1 << 13, X11_UAV_OVERLAP_DEFERRED = 1 << 14, X11_DEPTH_BOUNDS_DEFERRED = 1 << 15 };
 
 /* Stage .rodata GUIDs on the stack before crossing into guest COM AppCalls */
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 
 /* the DXVK extensions of a device (AGS 6 bit layout) */
 unsigned dx11_extensions(tt::IUnknown *dev)
@@ -1135,7 +1132,9 @@ static inline __attribute__((always_inline)) ID3D11VkExtContext *ags_ext_ctx_hot
     if (!ags_com_slot_ok(dc, 0)) return nullptr;
     ID3D11VkExtContext *e = nullptr;
     HRESULT hr;
-    { AgsAppCall app; hr = dc->QueryInterface(StackGuid(IID_ID3D11VkExtContext), (void **)&e); }
+    GUID iid = IID_ID3D11VkExtContext;
+    __asm__ volatile("" : "+m"(iid));
+    { AgsAppCall app; hr = dc->QueryInterface(iid, (void **)&e); }
     if (hr < 0 || !e) return nullptr;
     if (!ags_com_slot_ok(e, need_slot)) {
         if (ags_com_slot_ok(e, 2)) { AgsAppCall app; e->Release(); }

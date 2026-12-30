@@ -21,6 +21,7 @@
  *   SetProcessUserModeExceptionPolicy, SetTimerQueueTimer, _DebugOut, _DebugPrintf, dprintf
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "util/code_ptr.h"
 #include "util/handle_rights.h"
 #include "util/named_object.h"
@@ -68,13 +69,7 @@ constexpr DWORD ERR_TRANSACTION_NOT_ACTIVE      = 6701u;
 
 constexpr DWORD INVALID_FILE_SIZE_              = 0xFFFFFFFFu;
 
-struct SaveLastError {
-    DWORD saved;
-    SaveLastError() : saved(tt_get_last_error()) {}
-    ~SaveLastError() { tt_set_last_error(saved); }
-    SaveLastError(const SaveLastError &) = delete;
-    SaveLastError &operator=(const SaveLastError &) = delete;
-};
+using SaveLastError = tt::KeepLastError;
 
 template <class Fn>
 static Fn k32_fn(void **slot, const char *name)

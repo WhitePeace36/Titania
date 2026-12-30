@@ -7,6 +7,7 @@
  * AdviseTime/AdvisePeriodic served by a timer thread).
  */
 #include "dshow.h"
+#include "com.h"
 #include "oaidl.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
@@ -32,11 +33,7 @@ extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* 
 
 namespace ds {
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 
 namespace {
 struct FilterPin {

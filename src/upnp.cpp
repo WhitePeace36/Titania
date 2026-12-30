@@ -36,11 +36,7 @@ static __attribute__((noinline)) bool poke_ptr(void **dst, void *v) { return tt_
 
 using tt::IUnknown;
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 
 TT_GUID(CLSID_UPnPDeviceFinder_,      0xe2085f28, 0xfeb7, 0x404a, 0xb8, 0xe7, 0xe6, 0x59, 0xbd, 0xea, 0xaa, 0x02);
 TT_GUID(IID_IDispatch_,               0x00020400, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);

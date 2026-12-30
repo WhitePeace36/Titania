@@ -24,6 +24,7 @@
  * source extensions and media keys, balance (stored, not applied), stereo 3D, D3D12 textures.
  */
 #include "mf_d3d.h"
+#include "com.h"
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include "util/box_vec.h"
@@ -53,11 +54,7 @@
 using namespace tt_mfattr;
 
 namespace {
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 }
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp: the other threads are ended */
 

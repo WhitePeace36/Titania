@@ -10,6 +10,7 @@
  * or Map for dynamic/staging textures) on the texture's device. No DXVA.
  */
 #include "mf_d3d.h"
+#include "com.h"
 #include "mf_attr.h"
 #include "video_device_handles.h"
 #include "util/call_refs.h"
@@ -33,11 +34,7 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 using namespace tt_mfattr;
 
 namespace {
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 
 TT_GUID(IID_ID3D12CommandQueue_, 0x0ec870a6, 0x5d7e, 0x4c22, 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed);
 TT_GUID(IID_ID3D12CommandAllocator_, 0x6102dee4, 0xaf59, 0x4b09, 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24);
@@ -759,27 +756,28 @@ public:
         D3D12_COMMAND_QUEUE_DESC_ qd = { 0 /* DIRECT */, 0, 0, 0 };
         StackGuid g_q(IID_ID3D12CommandQueue_), g_a(IID_ID3D12CommandAllocator_),
                   g_l(IID_ID3D12GraphicsCommandList_), g_f(IID_ID3D12Fence_), g_r(IID_ID3D12Resource);
+        if (!g_q || !g_a || !g_l || !g_f || !g_r) return E_OUTOFMEMORY;
         void *tmp = nullptr;
-        HRESULT hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommandQueue, &qd, &g_q.g, &tmp);
+        HRESULT hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommandQueue, &qd, g_q.ptr(), &tmp);
         if (hr < 0 || !tmp) return hr < 0 ? hr : E_FAIL;
         if (!tt_probe_com_slots(tmp, { D12Q_ExecuteCommandLists, D12Q_Signal })) { tt::com_release_safe(tt_d3d::unk(tmp)); return E_FAIL; }
         st->queue = tmp;
 
         tmp = nullptr;
-        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommandAllocator, (UINT)0, &g_a.g, &tmp);
+        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommandAllocator, (UINT)0, g_a.ptr(), &tmp);
         if (hr < 0 || !tmp) return hr < 0 ? hr : E_FAIL;
         if (!tt_probe_com_slots(tmp, { D12A_Reset })) { tt::com_release_safe(tt_d3d::unk(tmp)); return E_FAIL; }
         st->alloc = tmp;
 
         tmp = nullptr;
-        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommandList, (UINT)0, (UINT)0, st->alloc, (void *)nullptr, &g_l.g, &tmp);
+        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommandList, (UINT)0, (UINT)0, st->alloc, (void *)nullptr, g_l.ptr(), &tmp);
         if (hr < 0 || !tmp) return hr < 0 ? hr : E_FAIL;
         if (!tt_probe_com_slots(tmp, { D12L_Close, D12L_Reset, D12L_CopyTextureRegion })) { tt::com_release_safe(tt_d3d::unk(tmp)); return E_FAIL; }
         st->list = tmp;
         tt_d3d::call<HRESULT>(st->list, D12L_Close);
 
         tmp = nullptr;
-        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateFence, (uint64_t)0, (UINT)0, &g_f.g, &tmp);
+        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateFence, (uint64_t)0, (UINT)0, g_f.ptr(), &tmp);
         if (hr < 0 || !tmp) return hr < 0 ? hr : E_FAIL;
         if (!tt_probe_com_slots(tmp, { D12F_GetCompletedValue, D12F_SetEventOnCompletion })) { tt::com_release_safe(tt_d3d::unk(tmp)); return E_FAIL; }
         st->fence = tmp;
@@ -799,14 +797,14 @@ public:
 
         tmp = nullptr;
         D3D12_HEAP_PROPERTIES_ hp_rb = { 3 /* READBACK */, 0, 0, 0, 0 };
-        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommittedResource, &hp_rb, (UINT)0, &bd, (UINT)0x400 /* COPY_DEST */, (const void *)nullptr, &g_r.g, &tmp);
+        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommittedResource, &hp_rb, (UINT)0, &bd, (UINT)0x400 /* COPY_DEST */, (const void *)nullptr, g_r.ptr(), &tmp);
         if (hr < 0 || !tmp) return hr < 0 ? hr : E_FAIL;
         if (!tt_probe_com_slots(tmp, { D12R_Map, D12R_Unmap })) { tt::com_release_safe(tt_d3d::unk(tmp)); return E_FAIL; }
         st->readback = tmp;
 
         tmp = nullptr;
         D3D12_HEAP_PROPERTIES_ hp_up = { 2 /* UPLOAD */, 0, 0, 0, 0 };
-        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommittedResource, &hp_up, (UINT)0, &bd, (UINT)0xAC3 /* GENERIC_READ */, (const void *)nullptr, &g_r.g, &tmp);
+        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommittedResource, &hp_up, (UINT)0, &bd, (UINT)0xAC3 /* GENERIC_READ */, (const void *)nullptr, g_r.ptr(), &tmp);
         if (hr < 0 || !tmp) return hr < 0 ? hr : E_FAIL;
         if (!tt_probe_com_slots(tmp, { D12R_Map, D12R_Unmap })) { tt::com_release_safe(tt_d3d::unk(tmp)); return E_FAIL; }
         st->upload = tmp;
@@ -844,7 +842,8 @@ public:
         if (!tt_probe_com_slots(tex_, { D12R_GetDevice })) return E_FAIL;
         void *dev = nullptr;
         StackGuid g_dev(IID_ID3D12Device);
-        HRESULT hr = tt_d3d::call<HRESULT>(tex_, D12R_GetDevice, &g_dev.g, &dev);
+        if (!g_dev) return E_OUTOFMEMORY;
+        HRESULT hr = tt_d3d::call<HRESULT>(tex_, D12R_GetDevice, g_dev.ptr(), &dev);
         if (hr < 0 || !dev) return hr < 0 ? hr : E_FAIL;
         tt::UnwindUndo dev_undo(dev, unwind_d3d_release);
         hr = ensure_d3d12_staging(dev, desc);

@@ -13,6 +13,7 @@
  * answers end-of-segment markers once everything before them was rendered.
  */
 #include "mf_ext.h"
+#include "com.h"
 #include "util/audio_keep.h"
 #include "util/clock_sync.h"
 #include "util/endian.h"
@@ -39,11 +40,7 @@
 using namespace tt_mfattr;
 
 namespace {
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 }
 
 extern long tt_com_apartment(void); /* src/misc.cpp */

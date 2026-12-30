@@ -13,6 +13,7 @@
  *   securemem  RtlRegisterSecureMemoryCacheCallback, RtlFlushSecureMemoryCache
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "frame_trace.h"
 #include "util/code_ptr.h"
 #include "util/wow64_mirror.h"
@@ -66,7 +67,7 @@ extern NTSTATUS tt_nt_query_info_process_internal(HANDLE hp, int cls, void *buf,
 
 namespace {
 
-struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+using tt::KeepLastError;
 
 constexpr NTSTATUS ST_SUCCESS = 0, ST_UNSUCCESSFUL = (NTSTATUS)0xC0000001,
     ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, ST_INVALID_HANDLE = (NTSTATUS)0xC0000008,

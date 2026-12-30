@@ -19,6 +19,7 @@
  *     and the worker, which has a reference of its own, ends later. No callback starts after it.
  */
 #include "mf_attr.h"
+#include "com.h"
 #include "com_server.h"
 #include "util/box_vec.h"
 #include "util/call_refs.h"
@@ -44,11 +45,7 @@
 using namespace tt_mfattr;
 
 namespace {
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 }
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern bool tt_process_is_terminating(void);   /* process_thread.cpp */

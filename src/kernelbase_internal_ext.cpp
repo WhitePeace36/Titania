@@ -51,6 +51,7 @@
  * symbols automatically resolve on both kernelbase.dll and kernel32.dll.
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
@@ -139,13 +140,7 @@ struct SECURITY_ATTRIBUTES_KB5 {
     BOOL  bInheritHandle;
 };
 
-struct SaveLastError {
-    DWORD saved;
-    SaveLastError() : saved(tt_get_last_error()) {}
-    ~SaveLastError() { tt_set_last_error(saved); }
-    SaveLastError(const SaveLastError &) = delete;
-    SaveLastError &operator=(const SaveLastError &) = delete;
-};
+using SaveLastError = tt::KeepLastError;
 
 template <class Fn>
 static Fn cached_fn(void **slot, const char *dll, const char *name)

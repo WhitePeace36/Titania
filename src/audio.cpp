@@ -37,6 +37,7 @@
  * Registry: the endpoints are mirrored to HKLM\...\MMDevices\Audio, as Windows keeps them (sync_endpoint_registry).
  */
 #include "wasapi_com.h"
+#include "com.h"
 #include "audio_be.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
@@ -140,11 +141,7 @@ using namespace tt_wasapi;
 
 namespace {
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { __asm__ volatile("" : "+m"(g)); }
-    operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 static inline bool zero_out(void *out) { return out && tt_poke((void **)out, (void *)nullptr); }
 
 const GUID GUID_NULL_ = {};
@@ -5642,6 +5639,7 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
             tt::SelfPin<EndpointTopology> pin(t_);
             IConnector *c = nullptr;
             StackGuid iid_con(IID_IConnector);
+            if (!iid_con) return E_OUTOFMEMORY;
             HRESULT qhr;
             { tt::AppCall app; qhr = to->QueryInterface(iid_con, (void **)&c); }
             if (qhr != S_OK || !c) return E_NOINTERFACE;
@@ -5765,6 +5763,7 @@ public:
         for (IPart *p : { from, to }) {
             IPart *q = nullptr;
             StackGuid iid_part(IID_IPart);
+            if (!iid_part) return E_OUTOFMEMORY;
             HRESULT qhr;
             { tt::AppCall app; qhr = p->QueryInterface(iid_part, (void **)&q); }
             if (qhr != S_OK || !q) return E_NOINTERFACE;

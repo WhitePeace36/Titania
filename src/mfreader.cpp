@@ -13,6 +13,7 @@
  * MF_E_UNSUPPORTED_BYTESTREAM_TYPE. The FFmpeg plumbing is in src/mfav.cpp.
  */
 #include "mf_ffmpeg.h"
+#include "com.h"
 #include "mf_d3d.h"
 #include "mf_dxva_ifaces.h"
 #include "util/fd_io.h"
@@ -45,11 +46,7 @@ constexpr DWORD FIRST_VIDEO = 0xFFFFFFFC, FIRST_AUDIO = 0xFFFFFFFD, ALL_STREAMS 
 constexpr HRESULT MF_E_REVERSE_UNSUPPORTED_ = (HRESULT)0xC00D36D2;
 
 namespace {
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 
 static bool is_pcm_or_float_sub(const GUID &sub)
 {

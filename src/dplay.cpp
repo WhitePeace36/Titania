@@ -63,11 +63,7 @@ extern bool tt_process_only_exiter(void); /* process_thread.cpp */
 extern "C" volatile int tt_process_exiting;
 
 namespace {
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) const GUID *ptr() const { return &g; }
-};
+using tt::StackGuid;
 }
 
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
@@ -4846,6 +4842,7 @@ static HRESULT dp4_enum_conn_impl(bool unicode, void *cb, void *ctx, DWORD dwFla
         memcpy(p, &sz0, 4);                     p += 4;
         DWORD cb_flags = dwFlags ? (dwFlags & (DPCONNECTION_DIRECTPLAY_ | DPCONNECTION_DIRECTPLAYLOBBY_)) : DPCONNECTION_DIRECTPLAY_;
         StackGuid sg(*sp.guid);
+        if (!sg) return E_OUTOFMEMORY;
         BOOL cont;
         { tt::AppCall app; cont = ((EnumConnCb)cb)(sg.ptr(), conn, sizeof(conn), &nm, cb_flags, ctx); }
         if (!cont)
@@ -5196,6 +5193,7 @@ static HRESULT WINAPI dpl_EnumAddrTypes(DPLobbyObj *, void *cb_ptr, const GUID *
     typedef BOOL (WINAPI *EnumAddrTypeCb)(const GUID *, void *, DWORD);
     if (tt_guid_eq(*sp, DPSPGUID_TCPIP_)) {
         StackGuid sg(DPAID_INet_);
+        if (!sg) return E_OUTOFMEMORY;
         tt::AppCall app;
         ((EnumAddrTypeCb)cb_ptr)(sg.ptr(), ctx, 0);
     }
@@ -5487,12 +5485,28 @@ struct DPVObj {
     std::map<DWORD, void *> bufs_3d;
     ~DPVObj()
     {
-        for (auto &kv : bufs_3d) {
-            if (kv.second && tt_probe_com_slots(kv.second, { 2 }, false)) {
-                tt::AppCall app;
-                static_cast<tt::IUnknown *>(kv.second)->Release();
+        pthread_mutex_destroy(&mtx);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *s = static_cast<DPVObj *>(p);
+        if (!s || tt_unwind_ending) return;
+        if (!s->bufs_3d.empty() || s->ds8) {
+            tt::UnwindUndo retry(s, destroy);
+            while (!s->bufs_3d.empty()) {
+                auto it = s->bufs_3d.begin();
+                void *u = it->second;
+                s->bufs_3d.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (u) tt::com_release_safe(static_cast<tt::IUnknown *>(u));
             }
+            if (auto *n = s->ds8.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            retry.end();
         }
+        delete s;
     }
 };
 
@@ -5511,7 +5525,7 @@ static HRESULT WINAPI dpv_QI(DPVObj *self, const GUID *riid, void **ppv)
     return E_NOINTERFACE;
 }
 static ULONG WINAPI dpv_AddRef(DPVObj *s) { return (ULONG)s->ref.fetch_add(1, std::memory_order_relaxed) + 1; }
-static ULONG WINAPI dpv_Release(DPVObj *s) { LONG r = s->ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) delete s; return (ULONG)r; }
+static ULONG WINAPI dpv_Release(DPVObj *s) { LONG r = s->ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) DPVObj::destroy(s); return (ULONG)r; }
 static HRESULT WINAPI dpv_Initialize(DPVObj *s, void *pTransport, void *, void *, DWORD *, DWORD)
 {
     if (!pTransport) return DVERR_NOTRANSPORT_;
@@ -5582,6 +5596,7 @@ static HRESULT WINAPI dpv_Create3DBuf(DPVObj *s, DWORD dvid, void *lpdsSrc, DWOR
     if (lpdsSrc) {
         if (!tt_probe_com_slots(lpdsSrc, { 0, 1, 2 }, false)) return E_INVALIDARG;
         StackGuid sg(IID_IDirectSound3DBuffer_);
+        if (!sg) return E_OUTOFMEMORY;
         void *b3d = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall app; hr = static_cast<tt::IUnknown *>(lpdsSrc)->QueryInterface(*sg.ptr(), &b3d); }
@@ -5627,6 +5642,10 @@ static HRESULT WINAPI dpv_Create3DBuf(DPVObj *s, DWORD dvid, void *lpdsSrc, DWOR
     ds_holder.reset();
     if (hr < 0 || !sb) return hr < 0 ? hr : E_FAIL;
     StackGuid sg(IID_IDirectSound3DBuffer_);
+    if (!sg) {
+        static_cast<tt::IUnknown *>(sb)->Release();
+        return E_OUTOFMEMORY;
+    }
     void *b3d = nullptr;
     hr = static_cast<tt::IUnknown *>(sb)->QueryInterface(*sg.ptr(), &b3d);
     static_cast<tt::IUnknown *>(sb)->Release();
@@ -6033,6 +6052,7 @@ static HRESULT WINAPI tt_DirectPlayEnumerateA(void *lpEnumCallback, void *lpCont
     typedef BOOL (WINAPI *DpEnumCbA)(const GUID *, char *, DWORD, DWORD, void *);
     char name[] = "Internet TCP/IP Connection For DirectPlay";
     StackGuid sg(DPSPGUID_TCPIP_);
+    if (!sg) return E_OUTOFMEMORY;
     { tt::AppCall app; ((DpEnumCbA)lpEnumCallback)(sg.ptr(), name, 6, 0, lpContext); }
     return DP_OK_;
 }
@@ -6043,6 +6063,7 @@ static HRESULT WINAPI tt_DirectPlayEnumerateW(void *lpEnumCallback, void *lpCont
     typedef BOOL (WINAPI *DpEnumCbW)(const GUID *, WCHAR *, DWORD, DWORD, void *);
     char16_t name[] = u"Internet TCP/IP Connection For DirectPlay";
     StackGuid sg(DPSPGUID_TCPIP_);
+    if (!sg) return E_OUTOFMEMORY;
     { tt::AppCall app; ((DpEnumCbW)lpEnumCallback)(sg.ptr(), (WCHAR *)name, 6, 0, lpContext); }
     return DP_OK_;
 }

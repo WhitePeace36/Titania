@@ -166,11 +166,7 @@ TT_GUID(IID_ID3D12Fence,
 TT_GUID(IID_ID3D12Resource,
         0x696442be, 0xa72e, 0x4059, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad);
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 
 struct D3D12_COMMAND_QUEUE_DESC_ {
     UINT32 Type;
@@ -1378,6 +1374,7 @@ struct DmlStaging {
         D3D12_COMMAND_QUEUE_DESC_ qd = { 0 /* DIRECT */, 0, 0, 0 };
         StackGuid g_q(IID_ID3D12CommandQueue), g_a(IID_ID3D12CommandAllocator),
                   g_l(IID_ID3D12GraphicsCommandList), g_f(IID_ID3D12Fence);
+        if (!g_q || !g_a || !g_l || !g_f) return false;
         void *tmp = nullptr;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = fn_q(dev, &qd, g_q, &tmp); }
@@ -1452,6 +1449,7 @@ struct DmlStaging {
         bd.Layout = 1; /* D3D12_TEXTURE_LAYOUT_ROW_MAJOR */
         UINT32 state = is_upload ? 0xAC3u /* D3D12_RESOURCE_STATE_GENERIC_READ */ : 0x400u /* COPY_DEST */;
         StackGuid g_r(IID_ID3D12Resource);
+        if (!g_r) return false;
         void *tmp = nullptr;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = fn_cr(dev, &hp, 0, &bd, state, nullptr, g_r, &tmp); }
@@ -3210,7 +3208,7 @@ void WINAPI DmlCommandRecorder::RecordDispatch(tt::IUnknown *commandList, IDMLDi
 
     tt::IUnknown *d3d12 = nullptr;
     HRESULT hr = E_NOINTERFACE;
-    { StackGuid d3d12_iid(IID_ID3D12Device); tt::AppCall app; hr = d3d12Device->QueryInterface(d3d12_iid, (void **)&d3d12); }
+    { StackGuid d3d12_iid(IID_ID3D12Device); if (!d3d12_iid) return E_OUTOFMEMORY; tt::AppCall app; hr = d3d12Device->QueryInterface(d3d12_iid, (void **)&d3d12); }
     if (hr < 0 || !d3d12) return E_INVALIDARG;
 
     auto box = tt::ComBox<tt::IUnknown>::adopt(d3d12);
@@ -3254,7 +3252,7 @@ static WINAPI HRESULT tt_DMLCreateDeviceFromD3D12CommandQueue(tt::IUnknown *d3d1
     if (!get_dev) return E_INVALIDARG;
     tt::IUnknown *d3d12 = nullptr;
     HRESULT hr = E_FAIL;
-    { tt_dml::StackGuid d3d12_iid(tt_dml::IID_ID3D12Device); tt::AppCall app; hr = get_dev(d3d12CommandQueue, d3d12_iid, (void **)&d3d12); }
+    { tt_dml::StackGuid d3d12_iid(tt_dml::IID_ID3D12Device); if (!d3d12_iid) return E_OUTOFMEMORY; tt::AppCall app; hr = get_dev(d3d12CommandQueue, d3d12_iid, (void **)&d3d12); }
     if (hr < 0 || !d3d12) return E_INVALIDARG;
 
     tt::UnwindUndo dev_undo(d3d12, tt_dml::dml_release_unk);

@@ -379,11 +379,7 @@ static inline HRESULT guest_qi(T *p, const GUID &iid, void **out)
 
 static void release_com_safe(void *p) { guest_release(static_cast<IUnknown *>(p)); }
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 
 static inline locale_t sc_c_locale() noexcept
 {

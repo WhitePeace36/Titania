@@ -1,5 +1,6 @@
 /* dsound_fx.cpp: the standard effects and the effect DMOs (split from dsound.cpp) */
 #include "dsound_internal.h"
+#include "com.h"
 #include "ole32_storage.h"
 #include "util/com_alloc.h"
 #include "util/com_slots.h"
@@ -1596,12 +1597,7 @@ HRESULT create_fx_com_dispatch(const GUID &clsid, tt::IUnknown *outer, const GUI
     return REGDB_E_CLASSNOTREG;
 }
 
-struct StackGuid {
-    GUID g;
-    [[gnu::always_inline]] StackGuid(const GUID &src) : g(src) { __asm__ volatile("" : "+m"(g)); }
-    operator const GUID &() const { return g; }
-    const GUID *ptr() const { return &g; }
-};
+using tt::StackGuid;
 
 /* An application's own effect (Windows): the DMO registered under its CLSID, with the buffer's format as input
  * and output type; DirectSound needs it to process in place (IMediaObjectInPlace) */
@@ -1614,6 +1610,7 @@ HRESULT app_dmo_create(const GUID &clsid, const BYTE *wfx, size_t n, tt::IUnknow
     if (!cci || n < sizeof(WAVEFORMATEX) || n > UINT32_MAX) return REGDB_E_CLASSNOTREG;
     IMediaObject *mo = nullptr;
     StackGuid s_clsid(clsid), s_iid_mo(IID_IMediaObject_);
+    if (!s_clsid || !s_iid_mo) return E_OUTOFMEMORY;
     HRESULT hr = cci(s_clsid.ptr(), nullptr, 1 /* CLSCTX_INPROC_SERVER */, s_iid_mo.ptr(), (void **)&mo);
     if (hr < 0 || !mo) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_slots(mo, { 0, 2, 8, 9 }, false)) return E_NOINTERFACE;
@@ -1643,6 +1640,7 @@ HRESULT app_dmo_create(const GUID &clsid, const BYTE *wfx, size_t n, tt::IUnknow
     IMediaObjectInPlace *ip = nullptr;
     if (hr >= 0) {
         StackGuid s_iid_ip(IID_IMediaObjectInPlace_);
+        if (!s_iid_ip) return E_OUTOFMEMORY;
         tt::AppCall a;
         hr = mo->QueryInterface(s_iid_ip, (void **)&ip);
     }

@@ -150,12 +150,7 @@ struct IPropertyValueStatics_ps : IInspectable_ps {
 };
 
 /* COM interfaces outside anonymous namespace (CLAUDE.md) */
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-    __attribute__((always_inline)) const GUID *ptr() const { return &g; }
-};
+using tt::StackGuid;
 
 static inline locale_t ps_c_locale() noexcept
 {

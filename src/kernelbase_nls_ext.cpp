@@ -21,6 +21,7 @@
  *   9. Resource / Indirect String / MUI Cache Internals (5)
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
@@ -152,13 +153,7 @@ static_assert(sizeof(EVENT_DATA_DESCRIPTOR_KB4) == 16, "EVENT_DATA_DESCRIPTOR AB
  * Core RAII, Probing & Guest-Heap Scratch Utilities
  * ============================================================================ */
 
-struct SaveLastError {
-    DWORD saved;
-    SaveLastError() : saved(tt_get_last_error()) {}
-    ~SaveLastError() { tt_set_last_error(saved); }
-    SaveLastError(const SaveLastError &) = delete;
-    SaveLastError &operator=(const SaveLastError &) = delete;
-};
+using SaveLastError = tt::KeepLastError;
 
 struct GuestScratch {
     BYTE *ptr = nullptr;

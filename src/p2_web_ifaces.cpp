@@ -73,11 +73,7 @@ static inline bool p2w_peek(T *dst, const T *src) { return dst && src && tt_prob
 extern void tt_com_register_progid(const char *progid, const GUID *clsid);
 
 namespace {
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 
 static inline double c_strtod(const char *s, char **end) noexcept
 {

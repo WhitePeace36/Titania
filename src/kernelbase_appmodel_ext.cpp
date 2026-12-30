@@ -13,6 +13,7 @@
  * 16 of them that are not listed in src/kernelbase_only.inc, as on Windows.
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
@@ -171,13 +172,7 @@ struct ACE_HDR_KB2 {
  * Core RAII, Probing & Guest-Heap Scratch Utilities
  * ============================================================================ */
 
-struct SaveLastError {
-    DWORD saved;
-    SaveLastError() : saved(tt_get_last_error()) {}
-    ~SaveLastError() { tt_set_last_error(saved); }
-    SaveLastError(const SaveLastError &) = delete;
-    SaveLastError &operator=(const SaveLastError &) = delete;
-};
+using SaveLastError = tt::KeepLastError;
 
 struct GuestScratch {
     BYTE *ptr;

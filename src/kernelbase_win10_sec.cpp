@@ -8,6 +8,7 @@
  * completing api-ms-win-core-processthreads-l1-1-4 (53 exports total).
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "util/guest_copy.h"
 #include "util/guid_hash.h"
 #include "util/guest_probe.h"
@@ -110,13 +111,7 @@ constexpr NTSTATUS ST_DLL_NOT_FOUND_KB1    = (NTSTATUS)0xC0000135;
 constexpr NTSTATUS ST_NOT_IMPLEMENTED_KB1  = (NTSTATUS)0xC0000002;
 constexpr DWORD    ST_COMMITMENT_LIMIT_KB1 = 0xC000012Du;
 
-struct SaveLastError {
-    DWORD saved;
-    SaveLastError() : saved(tt_get_last_error()) {}
-    ~SaveLastError() { tt_set_last_error(saved); }
-    SaveLastError(const SaveLastError &) = delete;
-    SaveLastError &operator=(const SaveLastError &) = delete;
-};
+using SaveLastError = tt::KeepLastError;
 
 static bool check_process_handle(HANDLE h, DWORD want_access, DWORD *pid_out, DWORD *err_out)
 {

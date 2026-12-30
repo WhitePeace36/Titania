@@ -8,6 +8,7 @@
  * (GetIDsOfNames / Invoke), including dynamic WMI property access on ISWbemObject.
  */
 #include "wmi_internal.h"
+#include "com.h"
 #include "oaidl.h"
 #include "com_moniker.h"
 #include "util/guest_copy.h"
@@ -27,11 +28,7 @@ using namespace ttwmi;
 
 namespace ttwbemdisp {
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 
 /* ------------------------------------------------------------------ GUIDs */
 

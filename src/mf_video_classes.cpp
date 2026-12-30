@@ -17,6 +17,7 @@
  * namespace) to avoid GCC IPA devirtualization hazards on guest-visible COM objects.
  */
 #include "mf.h"
+#include "com.h"
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
 #include "util/com_box.h"
@@ -40,11 +41,7 @@
 
 namespace tt_mf_video {
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 
 /* ================================================================== GUIDs & constants */
 

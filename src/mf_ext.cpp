@@ -24,6 +24,7 @@
  * Program callbacks (collections, streams, sources, property stores) are always called outside our locks.
  */
 #include "mf_ext.h"
+#include "com.h"
 #include "istream.h"
 #include "com_server.h"
 #include "util/code_ptr.h"
@@ -48,11 +49,7 @@
 #include <string>
 
 namespace {
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 }
 #include <unordered_set>
 #include <vector>

@@ -19,6 +19,7 @@
  * Not the real driver's amdxc64.dll: that one assumes AMD's own ID3D12Device and crashes on VKD3D-Proton's.
  */
 #include "amd_gpu.h"
+#include "com.h"
 #include "display.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -533,11 +534,7 @@ static int drm_vrr_capable(const char *connector)
 
 static void amd_com_release_undo(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 
 int tt_gpu_displays(tt_gpu_display *out, int max, bool with_dxgi)
 {

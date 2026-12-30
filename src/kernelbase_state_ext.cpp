@@ -13,6 +13,7 @@
  * 4 of them that are not listed in src/kernelbase_only.inc, as on Windows.
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "fingerprint.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
@@ -98,13 +99,7 @@ constexpr NTSTATUS ST_BUFFER_TOO_SMALL_KB3 = (NTSTATUS)0xC0000023;
 constexpr NTSTATUS ST_INSUFFICIENT_RES_KB3 = (NTSTATUS)0xC000009A;
 constexpr NTSTATUS ST_BUFFER_OVERFLOW_KB3  = (NTSTATUS)0x80000005;
 
-struct SaveLastError {
-    DWORD saved;
-    SaveLastError() : saved(tt_get_last_error()) {}
-    ~SaveLastError() { tt_set_last_error(saved); }
-    SaveLastError(const SaveLastError &) = delete;
-    SaveLastError &operator=(const SaveLastError &) = delete;
-};
+using SaveLastError = tt::KeepLastError;
 
 template <typename T>
 static inline void write_guest(T *dst, const T &val)

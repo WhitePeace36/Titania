@@ -13,6 +13,7 @@
  * STATUS_ACCESS_DENIED as CreateRemoteThread gives.
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/handle_rights.h"
@@ -51,14 +52,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_NO_MORE_ENTRIES = (NTSTATUS)0x8000001A,
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
-struct KeepLastError {
-    bool ok;
-    DWORD e;
-    KeepLastError() : ok(tt_thread_has_teb_ms()), e(ok ? tt_get_last_error() : 0) {}
-    ~KeepLastError() { if (ok) tt_set_last_error(e); }
-    KeepLastError(const KeepLastError &) = delete;
-    KeepLastError &operator=(const KeepLastError &) = delete;
-};
+using tt::KeepLastError;
 
 struct OA { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
 struct CLIENT_ID_ { HANDLE UniqueProcess, UniqueThread; };

@@ -412,11 +412,7 @@ static bool probe_moniker_absolute(ttcom::IMoniker *mk, bool reduce_and_enum)
 
 TT_GUID(IID_IHlinkHistory_hl, 0x79EAC9C8, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 
 static HRESULT navigate_hlink_target(tt::IUnknown *obj, IHlinkBrowseContext_hl *bc, DWORD grf,
                                      const WCHAR *loc, bool init_bc)
