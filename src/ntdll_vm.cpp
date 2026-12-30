@@ -854,7 +854,7 @@ static NTSTATUS section_object_name(const OA *oa, DWORD access, std::u16string &
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     return ST_SUCCESS;
 }
-static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs,
+static WINAPI NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs,
                                HANDLE file, const EXT_PARAM *params, ULONG count, const char *trace_fn, const void *ra)
 {
     NTSTATUS pst = ST_ACCESS_VIOLATION;

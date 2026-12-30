@@ -463,7 +463,7 @@ static WINAPI NTSTATUS tt_NtSetQuotaInformationFile(HANDLE file_h, IOSB_ *iosb, 
 
 namespace {
 
-NTSTATUS pss_win32_to_nt(DWORD err)
+WINAPI NTSTATUS pss_win32_to_nt(DWORD err)
 {
     switch (err) {
     case 0:   return ST_OK;
@@ -645,7 +645,7 @@ bool sqm_copy_wstr(const WCHAR *s, std::u16string &out)
     return tt_peek_cstr_u16(s, out, SIZE_MAX, true) != TT_PROBE_STR_OOM;
 }
 
-SqmDpVal *sqm_get_or_create_locked(ULONG dp_id)
+WINAPI SqmDpVal *sqm_get_or_create_locked(ULONG dp_id)
 {
     auto it = g_sqm_common.find(dp_id);
     if (it != g_sqm_common.end()) return &it->second;

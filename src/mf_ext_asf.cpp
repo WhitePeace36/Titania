@@ -584,9 +584,11 @@ HRESULT copy_stream_config(IMFASFStreamConfig_ *src, StreamConfig **out)
     *out = nullptr;
     if (!src) return E_INVALIDARG;
     if (StreamConfig *ours = acquire_own_stream_config(src)) {
-        *out = ours->clone();
+        StreamConfig *clone = ours->clone();
         ours->Release();
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!clone) return E_OUTOFMEMORY;
+        *out = clone;
+        return S_OK;
     }
     if (!tt_probe_com_iface(src, 40, true)) return E_INVALIDARG;
     StreamConfig *c = new (std::nothrow) StreamConfig;

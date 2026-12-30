@@ -441,6 +441,13 @@ static void test_other_process(void)
     HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     for (BOOL ok = Process32First(s, &e); ok && !pid; ok = Process32Next(s, &e)) if (!_stricmp(e.szExeFile, "services.exe")) pid = e.th32ProcessID;
     CloseHandle(s);
+    /* services.exe runs at System IL (0x4000): opening it with PROCESS_VM_READ requires SeDebugPrivilege on Win11. */
+    HANDLE tok = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &tok)) {
+        TOKEN_PRIVILEGES tp = { 1, { { { 20, 0 } /* SeDebugPrivilege */, SE_PRIVILEGE_ENABLED } } };
+        AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL);
+        CloseHandle(tok);
+    }
     HANDLE p = OpenProcess(PROCESS_VM_READ, FALSE, pid);
     CHECK(p != NULL, "services.exe %lu: %lu", pid, GetLastError());
     BYTE k[0x330]; SIZE_T got = 0;

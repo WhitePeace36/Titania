@@ -1065,7 +1065,7 @@ static DWORD unlabeled_mic_access_check(const GENERIC_MAPPING_ *m, DWORD desired
 }
 /* access check against a raw self-relative SD buffer; tok_mode: -6 effective, -5 thread imp only, -4 process primary */
 static DWORD sd_buf_access_check_tok(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, int tok_mode,
-                                     DWORD *granted_out, DWORD default_label = 8192u)
+                                     DWORD *granted_out, DWORD default_label = 8192u, bool check_default_dacl = true)
 {
     if (granted_out) *granted_out = 0;
     const GENERIC_MAPPING_ *m = kobj_mapping_type(obj_type, custom_kind);
@@ -1092,7 +1092,7 @@ static DWORD sd_buf_access_check_tok(const std::vector<BYTE> &st, int obj_type, 
     }
     if (st.size() < 20) {
         const DWORD mic_policy = (obj_type == TT_OBJ_PROCESS || obj_type == TT_OBJ_THREAD) ? 3u : 1u;
-        return unlabeled_mic_access_check(m, desired, eff, tok_mode, granted_out, default_label, mic_policy);
+        return unlabeled_mic_access_check(m, desired, eff, tok_mode, granted_out, default_label, mic_policy, check_default_dacl);
     }
     sd_view v;
     if (!view_sd((const SD_ *)st.data(), st.size(), v)) return ERROR_ACCESS_DENIED;   /* bug: a damaged descriptor allowed everything */
@@ -1142,18 +1142,18 @@ DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWOR
     (void)thread_only;   /* SIB-SD-1: never skip o->sd on cross-process DuplicateHandle when not impersonating */
     return tt_object_access_check_tok(o, desired, -6, granted_out);
 }
-/* OpenProcess, OpenThread and their kin: SeDebugPrivilege grants access regardless of the DACL, except that an
- * OWNER_RIGHTS (S-1-3-4) ACE strips WRITE_DAC/WRITE_OWNER not granted by the DACL (RUN30 sweep474). */
+/* OpenProcess, OpenThread and their kin: SeDebugPrivilege bypasses both DACL and Mandatory Integrity Label
+ * (including unlabeled System-IL processes such as services.exe), except that an OWNER_RIGHTS (S-1-3-4) ACE
+ * strips WRITE_DAC/WRITE_OWNER not granted by the DACL (RUN30 sweep474). */
 DWORD tt_object_open_check(tt_object *o, DWORD desired, DWORD *granted_out)
 {
     std::vector<BYTE> sd = kobj_read_sd(o);
-    const DWORD def_il = sd.size() < 20 ? default_obj_il(o) : 8192u;
-    if (sd.size() >= 20 && tt_privilege_enabled(20 /* SeDebugPrivilege */)) {
-        sd_view v;
-        if (!view_sd((const SD_ *)sd.data(), sd.size(), v)) return ERROR_ACCESS_DENIED;
+    if (tt_privilege_enabled(20 /* SeDebugPrivilege */)) {
+        sd_view v = {};
+        if (sd.size() >= 20 && !view_sd((const SD_ *)sd.data(), sd.size(), v)) return ERROR_ACCESS_DENIED;
         DWORD g = 0;
-        if (DWORD e = sd_buf_access_check_tok({}, o->type, 0, desired, -6, &g, def_il)) return e;
-        if (dacl_has_owner_rights((const ACL_ *)v.part[3])) {
+        if (DWORD e = sd_buf_access_check_tok({}, o->type, 0, desired, -6, &g, 0u, false)) return e;
+        if (sd.size() >= 20 && dacl_has_owner_rights((const ACL_ *)v.part[3])) {
             DWORD dacl_g = 0;
             object_access_tok(v, 0x02000000u /* MAXIMUM_ALLOWED */, kobj_mapping(o), &dacl_g, -6);
             g &= ~(0x000C0000u & ~dacl_g);
@@ -1161,6 +1161,7 @@ DWORD tt_object_open_check(tt_object *o, DWORD desired, DWORD *granted_out)
         if (granted_out) *granted_out = g;
         return 0;
     }
+    const DWORD def_il = sd.size() < 20 ? default_obj_il(o) : 8192u;
     return sd_buf_access_check_tok(sd, o->type, 0, desired, -6, granted_out, def_il);
 }
 /* a new handle to a thread of another process, whose rights are *rights so far (0: all): 0, or it does not grant the access */

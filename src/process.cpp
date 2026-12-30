@@ -33,6 +33,7 @@
 #include "util/win_id.h"
 #include "util/plain_lock.h"
 #include "util/retire_obj.h"
+#include "util/retire_drain.h"
 #include "util/readlink_str.h"
 #include "util/unwind_undo.h"
 #include "proclist.h"
@@ -2178,8 +2179,10 @@ tt_thread *tt_process::main_thread;
 void __attribute__((noreturn)) tt_process_shutdown(UINT code);
 /* t no longer keeps the process alive: once only, whether it ended itself or TerminateThread ended
  * it (a thread terminated while on its way out must not be dropped twice) */
+static void thread_create_sd_drain(void);
 void tt_process::drop_live(tt_thread *t, DWORD code)
 {
+    if (!tt_nosuspend && !tt_unwind_ending) thread_create_sd_drain();
     ::tt_thread_clear_nt_priority(t);
     if (__atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL) && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0)
         tt_process_shutdown(code);   /* the last thread */
@@ -3476,12 +3479,13 @@ void tt_suspended_peb_restore(void)
  * render or job thread, pays nothing for it (bug: two system calls more, twice the time) */
 static int start_trampoline(pthread_t *th, const pthread_attr_t *a, tt_thread *t) { touch_stack(1); Sud32AllowGuard sud_allow; return next_pthread_create(th, a, thread_trampoline, t); }
 /* Kill an unstarted child thread whose creator failed or unwound during sa!=NULL SD/handle setup.
- * plain=true: at_end=true UnwindUndo (no tt_nosuspend nesting / tt_ns_blocked); plain=false: normal guest path. */
-static void thread_create_sd_kill_locked(tt_object *o, bool plain)
+ * Always called outside tt_nosuspend (direct fail path or retired-drain hook, never from at_end=true unwind). */
+static void thread_create_sd_kill_locked(tt_object *o)
 {
     tt_thread *t = o->u.thread.t;
     bool killed = false;
-    auto kill_locked = [&]() {
+    {
+        tt::ScopedLock lk(suspend_lock);
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             uint32_t st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
             while (st != START_RUNNING &&
@@ -3507,19 +3511,40 @@ static void thread_create_sd_kill_locked(tt_object *o, bool plain)
                 if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) susp_release(t);
             }
         }
-    };
-    if (plain) { tt::PlainLock lk(suspend_lock); kill_locked(); }
-    else { tt::ScopedLock lk(suspend_lock); kill_locked(); }
+    }
     if (killed && __atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL))
         __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
 }
+static tt_retire_obj_node *g_thread_create_sd_retired;
+static void thread_create_sd_drain(void)
+{
+    tt_retire_obj_node *list = __atomic_exchange_n(&g_thread_create_sd_retired, (tt_retire_obj_node *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        tt_retire_obj_node *rn = list;
+        list = rn->next;
+        rn->next = nullptr;
+        tt_object *o = __atomic_load_n(&rn->obj, __ATOMIC_ACQUIRE);
+        if (o) {
+            thread_create_sd_kill_locked(o);
+            tt_object_release(o);
+        }
+        tt_retire_obj_free(rn);
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_thread_create_sd_drain_hook, thread_create_sd_drain)
+/* at_end=true UnwindUndo: runs under tt_nosuspend >= 1 (tt_undo_take), so strictly lock-free/alloc-free retire. */
 static void thread_create_sd_unwind(void *p)
 {
     if (!p) return;
     auto *rn = (tt_retire_obj_node *)p;
-    if (tt_object *o = __atomic_load_n(&rn->obj, __ATOMIC_ACQUIRE))
-        thread_create_sd_kill_locked(o, /*plain=*/true);
-    tt_retire_obj_at_end(rn);
+    if (!__atomic_load_n(&rn->obj, __ATOMIC_ACQUIRE)) {
+        tt_retire_obj_at_end(rn);
+        return;
+    }
+    tt_retire_obj_node *head = __atomic_load_n(&g_thread_create_sd_retired, __ATOMIC_RELAXED);
+    do { rn->next = head; }
+    while (!__atomic_compare_exchange_n(&g_thread_create_sd_retired, &head, rn, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_thread_create_sd_drain_hook);
 }
 struct ThreadCreateSdGuard {
     tt_retire_obj_node *rn = nullptr;
@@ -3736,11 +3761,13 @@ static HANDLE thread_create_nt_body(SIZE_T commit_req, SIZE_T reserve_req, ULONG
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* pin o across publication + internal resume */
         h = tt_handle_alloc_flags_access(o, hflags, handle_access);
         if (!h) {
-            thread_create_sd_kill_locked(o, /*plain=*/false);
-            __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* pin (creator's ref still >= 1) */
-            tt_object_release(o);   /* creator's ref */
+            __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* drop pin while still under nosuspend */
+            tt_nosuspend_leave();
+            thread_create_sd_kill_locked(o);
+            tt_nosuspend_enter();
             if (sd_guard) sd_guard->disarm_under_nosuspend();
             tt_nosuspend_leave();
+            tt_object_release(o);   /* creator's ref */
             return fail(ERROR_NOT_ENOUGH_MEMORY);
         }
         if (hold_for_sd) {

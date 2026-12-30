@@ -275,16 +275,16 @@ void tt_file_note_open_flags(tt_object *o, DWORD flags)
     file_set_mode_extra(o, ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) ? 0x02u : 0u) | ((flags & 0x20000000u /* FILE_FLAG_NO_BUFFERING */) ? 0x08u : 0u) |
                            ((flags & 0x08000000u /* FILE_FLAG_SEQUENTIAL_SCAN */) ? 0x04u /* FILE_SEQUENTIAL_ONLY */ : 0u));
 }
-DWORD tt_file_mode_extra(tt_object *o)   /* for another process that gets the handle (spawn.cpp) */
+static WINAPI __attribute__((noinline, cold)) DWORD file_mode_extra_ms(tt_object *o)
 {
     if (!__atomic_load_n(&mode_extra_count, __ATOMIC_ACQUIRE)) return 0;
     tt::ScopedLock l(mode_extra_lock);
     auto it = mode_extra_map ? mode_extra_map->find(o) : decltype(mode_extra_map->end()){};
     return mode_extra_map && it != mode_extra_map->end() ? it->second : 0;
 }
-static WINAPI __attribute__((noinline, cold)) DWORD file_mode_extra_ms(tt_object *o)
+DWORD tt_file_mode_extra(tt_object *o)   /* for another process that gets the handle (spawn.cpp) */
 {
-    return tt_file_mode_extra(o);
+    return file_mode_extra_ms(o);
 }
 extern "C" WINAPI TT_NOSP DWORD tt_file_get_mode_flags_ms(tt_object *o)
 {
@@ -2864,7 +2864,7 @@ static int64_t write_at_end(int fd, const void *buf, size_t n, bool move_pos)
     if (use_pwrite && move_pos) lseek(fd, at + total, SEEK_SET);
     return total;
 }
-static BOOL file_write_obj(HANDLE h, tt_object *o, DWORD ha, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov, ULONG key, bool host_buf = false)
+static WINAPI BOOL file_write_obj(HANDLE h, tt_object *o, DWORD ha, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov, ULONG key, bool host_buf = false)
 {
     int fd = o ? o->u.file.fd : -1;
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }

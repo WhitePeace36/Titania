@@ -503,7 +503,7 @@ struct RegRwLock {
             futex_wake_all(st);
         reg_nosuspend_leave_ms();
     }
-    [[gnu::noinline]] void wrlock()
+    [[gnu::noinline]] WINAPI void wrlock()
     {
         if (__builtin_expect(__atomic_load_n(&late_readers, __ATOMIC_ACQUIRE) != 0u, 0))
             let_late_readers();
@@ -544,7 +544,7 @@ struct RegRwLock {
         }
         return true;
     }
-    [[gnu::noinline]] void wrunlock()
+    [[gnu::noinline]] WINAPI void wrunlock()
     {
         for (uint32_t i = N_STRIPES; i-- > 0;) {
             uint32_t *st = &stripes[i].state;
@@ -639,9 +639,9 @@ bool have_links;   /* some key is a link: lookups have to watch for them */
  * when hive gen[] is current and upgrade to wrlock only on writes or cross-process log catch-up. */
 static inline void reg_wrlock() { reg.lock.wrlock(); }
 static inline void reg_unlock() { reg.lock.wrunlock(); }
-void drain_app_unloads(bool try_only);
+WINAPI void drain_app_unloads(bool try_only);
 WINAPI __attribute__((noinline, cold)) void drain_app_unloads_ms(bool try_only) { drain_app_unloads(try_only); }
-void drain_deferred_free();
+WINAPI void drain_deferred_free();
 uint32_t pending_app_n = 0;
 uint32_t reg_lock_drops = 0;             /* LEAK-6: threads currently holding a transient Key* across a reg.lock drop */
 uint32_t deferred_free_n = 0;
@@ -675,8 +675,8 @@ struct RegDropGuard {
 };
 struct RegLock {
     bool locked = true;
-    RegLock() { reg.lock.wrlock(); }
-    void unlock()
+    [[gnu::always_inline]] RegLock() { reg.lock.wrlock(); }
+    [[gnu::always_inline]] void unlock()
     {
         if (locked) {
             if (__builtin_expect(__atomic_load_n(&deferred_free_n, __ATOMIC_ACQUIRE), 0)) drain_deferred_free();
@@ -684,7 +684,7 @@ struct RegLock {
             reg.lock.wrunlock();
         }
     }
-    ~RegLock() { unlock(); if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true); }
+    [[gnu::always_inline]] ~RegLock() { unlock(); if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true); }
     RegLock(const RegLock &) = delete;
     RegLock &operator=(const RegLock &) = delete;
 };
@@ -692,8 +692,8 @@ struct RegRdLock {
     uint32_t stripe;
     bool wr = false;
     bool locked = true;
-    RegRdLock() : stripe(reg.lock.rdlock()) {}
-    void unlock()
+    [[gnu::always_inline]] RegRdLock() : stripe(reg.lock.rdlock()) {}
+    [[gnu::always_inline]] void unlock()
     {
         if (!locked) return;
         if (wr && __builtin_expect(__atomic_load_n(&deferred_free_n, __ATOMIC_ACQUIRE), 0)) drain_deferred_free();
@@ -701,7 +701,7 @@ struct RegRdLock {
         if (wr) reg.lock.wrunlock();
         else reg.lock.rdunlock(stripe);
     }
-    ~RegRdLock()
+    [[gnu::always_inline]] ~RegRdLock()
     {
         unlock();
         if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true);
@@ -892,7 +892,7 @@ inline void key_unref_deferred(Key *k)
         __atomic_store_n(&deferred_free_n, (uint32_t)deferred_free.size(), __ATOMIC_RELEASE);
     }
 }
-void drain_deferred_free()
+WINAPI void drain_deferred_free()
 {
     if (!__atomic_load_n(&deferred_free_n, __ATOMIC_ACQUIRE) || __atomic_load_n(&reg_lock_drops, __ATOMIC_ACQUIRE)) return;
     std::vector<Key *> todo;
@@ -7775,7 +7775,7 @@ void drain_app_unloads_locked()
         key_unref_deferred(r);
     }
 }
-void drain_app_unloads(bool try_only)
+WINAPI void drain_app_unloads(bool try_only)
 {
     if (!__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE)) return;
     if (!try_only) reg.lock.wrlock();

@@ -10507,6 +10507,7 @@ for fd in list(fds.values()):
     try: os.close(fd)
     except OSError: pass
 " "$D" & HP=$!; i=0; while [ ! -f "$D/ready" ] && [ $i -lt 200 ]; do sleep 0.01; i=$((i+1)); done; W="Z:$(printf "%s/cmd" "$D" | tr / \\\\)"; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D" TITANIA_H55_PAD_CMD="$W" prlimit --core=1 ../titania test_h55_p1_d3d_dns_sync_1440.exe; R=$?; kill $HP 2>/dev/null; wait $HP 2>/dev/null; exit $R'
+run "test_h55_p0_proc_idle_av5_1440 (Hunt 55 P0 proc/idle/AV-05/PRF-04: nosuspend-safe thread_create_sd_unwind, services.exe System-IL + SeDebugPrivilege parity, WinRT CreateWatcher *out, core WINAPI helpers)" "TEST_H55_P0_PROC_IDLE_AV5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p0_proc_idle_av5_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -9153,8 +9153,7 @@ class DeviceInformationFactory final : public tt::IActivationFactory {
         std::vector<DevReqProp> extra;
         HRESULT phr = validate_additional_props(props, extra);
         if (phr < 0) return phr;
-        *w = DeviceWatcherImpl::make(kind, std::move(fstr), pr.ws_only, std::move(extra));
-        return *w ? S_OK : E_OUTOFMEMORY;
+        return wr_publish(w, DeviceWatcherImpl::make(kind, std::move(fstr), pr.ws_only, std::move(extra)));
     }
     struct S1 final : IDeviceInformationStatics_ {
         DeviceInformationFactory *outer;

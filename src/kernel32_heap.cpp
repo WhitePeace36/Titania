@@ -2122,7 +2122,7 @@ static WINAPI __attribute__((noinline, cold)) bool xh_match_live(const void *p, 
     return true;
 #endif
 }
-static inline DWORD xh_free(void *p)
+static WINAPI DWORD xh_free(void *p)
 {
     xchunk *c = xh_chunk(p);
     xheap *h = xh_chunk_heap(p);
@@ -3904,7 +3904,7 @@ static HANDLE xheap_create(DWORD flags, SIZE_T initial, SIZE_T maximum)
 static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h, std::vector<void *> *to_free);
 /* (lookup and unlink are one step under heaps_lock: a second HeapDestroy finds nothing. The memory goes after it: bug: every
  * HeapCreate, HeapDestroy and ending thread waited until the pages of a large heap were freed) */
-static bool xheap_destroy(HANDLE hh)
+static WINAPI bool xheap_destroy(HANDLE hh)
 {
     if (!hh || ((uintptr_t)hh & 0xFFFF)) return false;
     tt_undo_left();
@@ -4124,7 +4124,7 @@ static size_t glibc_tcache_key(void)
     __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
     return key;
 }
-__attribute__((noinline)) static heap_kind glibc_chunk(const void *p, size_t w)
+__attribute__((noinline)) static WINAPI heap_kind glibc_chunk(const void *p, size_t w)
 {
     const size_t SZ = sizeof(size_t);
     size_t sz = w & ~(size_t)7, v;
@@ -6039,7 +6039,7 @@ static_assert(sizeof(mem_entry) == 2 * sizeof(void *), "handles rely on the entr
 static mem_entry *mem_entries, *mem_fresh, *mem_free_head, *mem_free_tail;   /* guarded by mem_handle_lock */
 alignas(32) static mem_entry mem_free_sentinels[2];   /* &mem_free_sentinels[1] has non-zero low 16 bits and bit 0 clear */
 static pthread_rwlock_t mem_handle_lock = PTHREAD_RWLOCK_INITIALIZER;
-static inline void mem_handles_rdlock(void)
+static WINAPI __attribute__((noinline)) void mem_handles_rdlock(void)
 {
     tt_nosuspend_enter();
     if (__builtin_expect(pthread_rwlock_tryrdlock(&mem_handle_lock) != 0, 0)) {
@@ -6051,7 +6051,7 @@ static inline void mem_handles_rdlock(void)
     }
 }
 static inline void mem_handles_wrlock(void) { tt::tt_rwlock_wrlock_ns(&mem_handle_lock); }
-static inline void mem_handles_unlock(void) { tt::tt_rwlock_unlock_ns(&mem_handle_lock); }
+static WINAPI __attribute__((noinline)) void mem_handles_unlock(void) { tt::tt_rwlock_unlock_ns(&mem_handle_lock); }
 
 /* could h be a moveable handle (by its alignment)? Fixed pointers never are. */
 static inline bool mem_handle_shaped(const void *h) { return ((uintptr_t)h & (2 * sizeof(void *) - 1)) == sizeof(void *); }
@@ -6215,7 +6215,7 @@ extern "C" WINAPI TT_NOSP void *tt_LocalAlloc(UINT f, SIZE_T n)
 extern void tt_futex_wait_look(uint32_t *word, uint32_t expected);
 static uint32_t mem_idle_gen = 0;
 static uint32_t mem_idle_waiters = 0;
-static mem_entry *mem_from_handle_idle_rd(void *h)
+static WINAPI mem_entry *mem_from_handle_idle_rd(void *h)
 {
     mem_entry *m;
     while ((m = mem_from_handle(h)) && (m->flags & MEM_BUSY)) {
@@ -6337,7 +6337,7 @@ static WINAPI __attribute__((noinline, cold)) SIZE_T local_size_moveable(void *h
 {
     mem_handles_rdlock();
     mem_entry *m = mem_from_handle_idle_rd(h);
-    SIZE_T n = m && m->ptr ? tt_heap_size(m->ptr) : 0;
+    SIZE_T n = m && m->ptr ? tt_heap_size_ms(m->ptr) : 0;
     mem_handles_unlock();
     if (m) return n;
     tt_set_last_error(ERROR_INVALID_HANDLE);

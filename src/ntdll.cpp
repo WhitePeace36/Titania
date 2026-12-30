@@ -1365,7 +1365,7 @@ extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino, const char *path)
  * (bug: system calls without a builtin, STATUS_NOT_IMPLEMENTED). Files and directories: the host file's status, no open
  * (review 258 L1: an open blocked on a FIFO, failed on an unreadable directory, made a share lock file per inode and said
  * STATUS_ACCESS_DENIED for a delete-pending file); devices, pipes and UNC names through NtCreateFile. */
-static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, ULONG len, int cls)
+static WINAPI NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, ULONG len, int cls)
 {
     /* STATUS_ACCESS_VIOLATION / STATUS_GUARD_PAGE_VIOLATION: zero-syscall probe of oa, ObjectName, and info */
     NTSTATUS pst = 0;
@@ -6330,7 +6330,7 @@ static NTSTATUS_ set_thread_k32(HANDLE h, int cls, void *buf, ULONG len, bool pr
     if (st || ok) return st;
     return e == ERROR_BAD_LENGTH ? ST_INFO_LENGTH_MISMATCH : win32_to_status(e);
 }
-static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest)
+static WINAPI NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest)
 {
     /* Win11 10.0.26100 PsThreadInfoClass set table (cls 0..80).
      * 0=INV, 1=IMPL, 2=LEN_BIG, 3=LEN4_HND, 4=LEN4_INV, 5=LEN4_PRIV, 6=LEN4_ACC,
@@ -7820,7 +7820,7 @@ static __attribute__((noinline, cold)) void trace_protect_vm_ntdll(void *base, S
     TT_TRACE("NtProtectVirtualMemory(ntdll: base=%p size=%#zx prot=%#x -> %#x) nearest=%s+%#x%s from %s\n",
              base, (size_t)size, (unsigned)prot, (unsigned)st, best_name, (unsigned)best_off, hook_info, c);
 }
-static TT_COLD_FN NTSTATUS_ traced_protect_vm(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old, const void *ra)
+static TT_COLD_FN WINAPI NTSTATUS_ traced_protect_vm(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old, const void *ra)
 {
     void *tr_base = nullptr;
     SIZE_T tr_size = 0;
@@ -7847,7 +7847,7 @@ bool tt_k32_wow64_host_mod_at(HANDLE p, pid_t pid, const void *addr,
 /* NtQueryVirtualMemory: MemoryBasicInformation (0), MemoryMappedFilenameInformation / the section name (2),
  * MemoryRegionInformation (3), MemoryWorkingSetInformation (1) and MemoryWorkingSetExInformation (4); Wine's unix-library classes (1000+).
  * Bug: only class 0; a short buffer and an address beyond user space were both STATUS_INVALID_PARAMETER. */
-static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret, bool probe_guest = true)
+static WINAPI NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret, bool probe_guest = true)
 {
     if (probe_guest && ret) {
         NTSTATUS pst = 0;

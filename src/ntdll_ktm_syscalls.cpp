@@ -2776,7 +2776,7 @@ static WINAPI NTSTATUS tt_NtRecoverEnlistment(HANDLE en_handle, void *enlist_key
  *       4=PrePrepareComplete, 5=PrepareComplete, 6=CommitComplete, 7=RollbackComplete,
  *       8=ReadOnlyEnlistment, 9=SinglePhaseReject
  */
-static NTSTATUS enlist_phase_nt(HANDLE en_handle, const LONGLONG *vclock_ptr, int op)
+static WINAPI NTSTATUS enlist_phase_nt(HANDLE en_handle, const LONGLONG *vclock_ptr, int op)
 {
     NTSTATUS st = 0;
     int64_t vc_in = 0;

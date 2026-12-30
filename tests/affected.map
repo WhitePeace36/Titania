@@ -25549,3 +25549,20 @@ src/ws2_32_dns.cpp                    ^test_h55_p1_d3d_dns_sync_1440\b
 src/xinput.cpp                        ^test_h55_p1_d3d_dns_sync_1440\b
 src/sync.cpp                          ^test_h55_p1_d3d_dns_sync_1440\b
 tests/test_h55_p1_d3d_dns_sync_1440.c ^test_h55_p1_d3d_dns_sync_1440\b
+
+# test_h55_p0_proc_idle_av5_1440: Hunt 55 P0 proc/idle/AV-05/PRF-04
+src/process.cpp                        ^test_h55_p0_proc_idle_av5_1440\b
+src/security_objects.cpp               ^test_h55_p0_proc_idle_av5_1440\b
+src/misc.cpp                           ^test_h55_p0_proc_idle_av5_1440\b
+src/winrt_classes_ext.cpp              ^test_h55_p0_proc_idle_av5_1440\b
+src/mf_ext_asf.cpp                     ^test_h55_p0_proc_idle_av5_1440\b
+src/ntdll.cpp                          ^test_h55_p0_proc_idle_av5_1440\b
+src/ntdll_vm.cpp                       ^test_h55_p0_proc_idle_av5_1440\b
+src/ntdll_ktm_syscalls.cpp             ^test_h55_p0_proc_idle_av5_1440\b
+src/ntdll_prof_enclave.cpp             ^test_h55_p0_proc_idle_av5_1440\b
+src/file.cpp                           ^test_h55_p0_proc_idle_av5_1440\b
+src/file_lock.cpp                      ^test_h55_p0_proc_idle_av5_1440\b
+src/threadpool.cpp                     ^test_h55_p0_proc_idle_av5_1440\b
+src/kernel32_heap.cpp                  ^test_h55_p0_proc_idle_av5_1440\b
+src/registry.cpp                       ^test_h55_p0_proc_idle_av5_1440\b
+tests/test_h55_p0_proc_idle_av5_1440.c ^test_h55_p0_proc_idle_av5_1440\b

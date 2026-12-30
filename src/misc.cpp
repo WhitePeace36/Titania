@@ -3569,7 +3569,7 @@ static bool open_mic_common(pid_t pid, DWORD *rights, bool max, DWORD gr, DWORD 
     extern int tt_thread_impersonation_level(void);
     int imp_lv = tt_thread_impersonation_level();
     if (imp_lv >= 0 && imp_lv < 2 /* SecurityImpersonation */) return false;
-    if (pid == getpid()) return true;
+    if (pid == getpid() || tt_privilege_enabled(20 /* SeDebugPrivilege */)) return true;
     DWORD me = tt_caller_il(), target = 0;
     if (me >= 16384) return true;
     if (!tt_spawn_child_il(pid, &target)) {

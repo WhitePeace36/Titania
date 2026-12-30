@@ -1064,7 +1064,7 @@ static tt::Ref lock_target(HANDLE h)
 /* ov: LockFileEx's OVERLAPPED, nt: NtLockFile's completion (completed on success; on an overlapped handle a wait
  * pends through it) */
 extern void tt_test_io_pause(int when);   /* iocp.cpp */
-static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wait, OVERLAPPED *ov, const lk_nt *nt = nullptr, ULONG key = 0)
+static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wait, OVERLAPPED *ov, const lk_nt *nt = nullptr, ULONG key = 0)
 {
     tt_retire_obj_drain();
     tt::RetireObjPin o;
@@ -1317,7 +1317,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
     else if (nt) nt_lock_complete(o.get(), *nt, 0, tt_thread_has_teb() ? tt_current() : nullptr, true);
     return TRUE;
 }
-static BOOL unlock_range(HANDLE h, uint64_t off, uint64_t len, ULONG key = 0)
+static WINAPI BOOL unlock_range(HANDLE h, uint64_t off, uint64_t len, ULONG key = 0)
 {
     tt::Ref o = lock_target(h);
     if (!o) return FALSE;
@@ -1395,7 +1395,7 @@ static WINAPI BOOL tt_UnlockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD 
     if (void *fn = tt_ntdll_hooked(&s_ntuf, "NtUnlockFile")) return unlock_file_via_nt(fn, h, u64(lo, hi), u64(nlo, nhi), nullptr);
     return unlock_range(h, u64(lo, hi), u64(nlo, nhi));
 }
-static void overlapped_done(OVERLAPPED *o)
+static WINAPI void overlapped_done(OVERLAPPED *o)
 {
     /* Snapshot hEvent (masking bit 0) and pin its object before publishing Internal = 0. */
     tt::Ref ev;
@@ -1436,7 +1436,7 @@ static WINAPI BOOL tt_UnlockFileEx(HANDLE h, DWORD reserved, DWORD nlo, DWORD nh
  * the event alone (the I/O manager writes neither for a synchronous error); the event is reset on entry. Bad
  * pointers are STATUS_ACCESS_VIOLATION (the system service's probe), a handle of another type
  * STATUS_OBJECT_TYPE_MISMATCH. The last error is not touched. */
-static NTSTATUS lock_status(DWORD e, NTSTATUS conflict)
+static WINAPI NTSTATUS lock_status(DWORD e, NTSTATUS conflict)
 {
     switch (e) {
     case ERROR_LOCK_VIOLATION: return conflict;
@@ -1456,7 +1456,7 @@ static inline bool lock_pseudo_handle(HANDLE h)
     LONG_PTR v = (LONG_PTR)h;
     return v == -1 || v == -2 || v == -4 || v == -5 || v == -6;
 }
-static NTSTATUS nt_lock_handle(HANDLE h)
+static WINAPI NTSTATUS nt_lock_handle(HANDLE h)
 {
     if (lock_pseudo_handle(h)) return (NTSTATUS)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
     tt::Ref o = tt::handle(h, 0);

@@ -193,7 +193,7 @@ static inline __attribute__((always_inline)) void tp_pin_leave_ms(int s)
     __atomic_fetch_sub(&g_tp_pin_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);
     tt_nosuspend_leave();
 }
-static void tp_pin_drain(bool plain = false)
+static WINAPI void tp_pin_drain(bool plain = false)
 {
     if (!plain) tt_nosuspend_enter();
     uint32_t z = 0u;
@@ -392,7 +392,7 @@ struct item_owner {
     bool ctx_unasked = false;                                 /* a timer queue's or registered wait's flags are none of those of sweep439 */
     bool actctx_made = false;                                 /* actctx is the one that was active when the object was made */
     tp_pool *pool = nullptr;                           /* CallbackEnvironment's pool; null: the default pool */
-    void (*destroy)(item_owner *, bool plain) = nullptr;      /* unregisters + cleans up (Close*) */
+    void (WINAPI *destroy)(item_owner *, bool plain) = nullptr;      /* unregisters + cleans up (Close*) */
     void (*free_mem)(item_owner *) = nullptr;                 /* deletes memory when refs hits 0 */
     int refs = 1;                                             /* owning refcount (1 = live; pinned under tp_reg_lock) */
     void (*free_legacy)(void *, bool plain) = nullptr; void *legacy = nullptr;   /* timer-queue timer / registered wait */
@@ -457,7 +457,7 @@ static inline __attribute__((always_inline)) item_owner *tp_pin_owner_ms(void *p
     tp_pin_leave_ms(s);
     return o;
 }
-item_owner *tp_pin_owner(void *p, uint8_t kind)
+WINAPI item_owner *tp_pin_owner(void *p, uint8_t kind)
 {
     return tp_pin_owner_ms(p, kind);
 }
@@ -653,7 +653,7 @@ void run_instance_actions(instance &in)
 }
 
 static void group_disassoc_done(struct cleanup_group *g, bool plain = false);
-void raise_status(NTSTATUS st);
+WINAPI void raise_status(NTSTATUS st);
 
 /* ---- the DLL of a callback (SetThreadpoolCallbackLibrary) ----
  * As recorded (RUN23 FX 1, RUN25 HX 3, RUN26 IK 4, sweep413 group.*): queued work and a callback that runs (all kinds) hold one reference on
@@ -1217,7 +1217,7 @@ static void idle_waiter_at_end(void *arg)
     if (reap) tp_retire_push(retired_owners, o);
 }
 /* true: o was closed while the caller waited (by one of its callbacks) and is the caller's, the last waiter's, to free */
-bool wait_idle_keep(item_owner *o, bool cancel)
+WINAPI bool wait_idle_keep(item_owner *o, bool cancel)
 {
     if (cancel && cancel_queued(o)) return false;
     if (!st_outstanding(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE))) return false;
@@ -1561,7 +1561,7 @@ void *timer_main(void *)
 /* set (SetThreadpoolTimer, a cancelling wait): cancels what was set before, an expiry too whose callback has not begun. -> whether there was
  * something to cancel (sweep404 cancel.*, race.*, fired.*): TRUE to one of several callers, and never followed by that callback (SHE-2); a
  * one-shot timer has nothing from the start of its callback on (SHE-3), a periodic one always. Null: the callback on its way still comes */
-void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0, bool *set = nullptr)
+WINAPI void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0, bool *set = nullptr)
 {
     int queued = 0;
     pthread_mutex_lock(&t_lock);
@@ -1955,7 +1955,7 @@ static inline void wait_arming_leave_locked(wait_state *w)
 }
 /* arm: arms w (h: the duplicate it now owns, or null: only the deadline fires) unless it is closed; otherwise
  * disarms it. Returns whether it was armed. */
-bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = INT64_MAX, uint8_t kind = GB_NONE, int64_t due_ft = 0, tt::ObjRetireGuard *h_guard = nullptr, bool *handed_out = nullptr)
+WINAPI bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = INT64_MAX, uint8_t kind = GB_NONE, int64_t due_ft = 0, tt::ObjRetireGuard *h_guard = nullptr, bool *handed_out = nullptr)
 {
     keep_last_error kle;
     tt_retire_obj_drain();
@@ -2212,11 +2212,11 @@ static void destroy_common(item_owner *o, bool plain)
     tp_signal_event(o->done_event);
 }
 static void free_work(item_owner *o) { delete o; }
-static void destroy_work(item_owner *o, bool plain) { tp_unreg(o, TP_KIND_WORK, plain); destroy_common(o, plain); owner_unref(o, plain); }
+static WINAPI void destroy_work(item_owner *o, bool plain) { tp_unreg(o, TP_KIND_WORK, plain); destroy_common(o, plain); owner_unref(o, plain); }
 
 /* ntdll's thread pool raises for a misused argument instead of failing (no lock and no reference held: it unwinds) */
 namespace {
-__attribute__((noinline)) void raise_status(NTSTATUS st)
+__attribute__((noinline)) WINAPI void raise_status(NTSTATUS st)
 {
     typedef void (WINAPI *raise_st_t)(NTSTATUS);
     static void *slot_, *hslot_;
@@ -2224,7 +2224,7 @@ __attribute__((noinline)) void raise_status(NTSTATUS st)
     if (auto fn = (raise_st_t)tt_cached_builtin(&slot_, "ntdll", "RtlRaiseStatus")) fn(st);
 }
 } // namespace
-static void raise_invalid_parameter() { raise_status((NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */); }
+static WINAPI void raise_invalid_parameter() { raise_status((NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */); }
 static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {
     tp_drain_retired();
@@ -2377,7 +2377,7 @@ static void run_simple_owned(item_owner *o, instance *in, void *)
     ((TP_SIMPLE_CALLBACK)o->cb)(in, o->ctx);
 }
 static void free_simple_owned(item_owner *o) { delete o; }
-static void destroy_simple_owned(item_owner *o, bool plain) { destroy_common(o, plain); owner_unref(o, plain); }
+static WINAPI void destroy_simple_owned(item_owner *o, bool plain) { destroy_common(o, plain); owner_unref(o, plain); }
 
 static WINAPI __attribute__((noinline)) BOOL try_submit_cb_slow_ms(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
@@ -2523,7 +2523,7 @@ static void free_timer(item_owner *o)
 {
     delete (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner));
 }
-static void destroy_timer(item_owner *o, bool plain)
+static WINAPI void destroy_timer(item_owner *o, bool plain)
 {
     tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner));
     tp_unreg(t, TP_KIND_TIMER, plain);
@@ -2633,7 +2633,7 @@ static void free_wait(item_owner *o)
     delete w->stale_node;
     delete w;
 }
-static void destroy_wait(item_owner *o, bool plain)
+static WINAPI void destroy_wait(item_owner *o, bool plain)
 {
     wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner));
     tp_unreg(w, TP_KIND_WAIT, plain);
@@ -2654,7 +2654,7 @@ static WINAPI wait_state *tt_CreateThreadpoolWait(TP_WAIT_CALLBACK cb, void *ctx
  * SYNCHRONIZE or is a registry key or a mutex: the caller raises for it, as Windows does (sweep118 nosync.*, sweep145
  * waits.*, sweep157 regwait.*). mutexes: RtwqPutWaitingWorkItem still waits for one (not recorded) */
 constexpr int WAIT_REFUSED = -1;
-static int wait_arm(wait_state *w, HANDLE h, const int64_t *timeout, bool mutexes = false)
+static WINAPI int wait_arm(wait_state *w, HANDLE h, const int64_t *timeout, bool mutexes = false)
 {
     keep_last_error kle;
     if (!h) return wait_set(w, false);
@@ -2974,7 +2974,7 @@ static void free_io(item_owner *o)
     io->~tp_io();
     tt_heap_free(io);
 }
-static void destroy_io(item_owner *o, bool plain)
+static WINAPI void destroy_io(item_owner *o, bool plain)
 {
     tp_io *io = (tp_io *)((uint8_t *)o - offsetof(tp_io, owner));
     tp_unreg(io, TP_KIND_IO, plain);
@@ -3071,7 +3071,7 @@ static WINAPI __attribute__((no_stack_protector)) void tt_CancelThreadpoolIo(tp_
     cancel_io_slow_ms(io);
 }
 /* the started operations' completions are dropped when they come (o->lock taken here) */
-static bool io_skip_started(item_owner *o)
+static WINAPI bool io_skip_started(item_owner *o)
 {
     bool reap = false;
     pthread_mutex_lock(&o->lock);
