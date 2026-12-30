@@ -28,10 +28,12 @@
 #include "util/filetime.h"
 #include "util/random.h"
 #include "util/k32_alloc.h"
+#include "util/walk_module.h"
 #include "util/win_id.h"
 #include "proclist.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -2600,13 +2602,49 @@ pthread_mutex_t g_vss_lock = PTHREAD_MUTEX_INITIALIZER;
 std::map<void *, VssWriterState> g_vss_writers;
 
 static VSS_THISCALL void vss_writer_dtor(void *self);
-static void *const g_vss_writer_vtable[2] = { (void *)vss_writer_dtor, nullptr };
+static pthread_mutex_t g_vss_vtbl_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *const *g_vss_writer_vtbl_guest = nullptr;
+
+/* Lazily build a <2 GiB read-only vtable backed by vssapi's in-image PE export thunk for
+ * CVssWriter::~CVssWriter (never leaks host ELF .rodata/.text >= 2 GiB on non-LAA i386). */
+static void *const *vss_writer_guest_vtable()
+{
+    if (void *const *v = __atomic_load_n(&g_vss_writer_vtbl_guest, __ATOMIC_ACQUIRE))
+        return v;
+    void *dtor = nullptr;
+    tt_module *m = tt::with_module_by_name("vssapi", [](tt_module *mod) { return mod && mod->builtin ? mod : nullptr; });
+    if (m) dtor = tt_get_proc_address(m, TT_64 ? "??1CVssWriter@@UEAA@XZ" : "??1CVssWriter@@UAE@XZ", 0);
+    if (!dtor) dtor = const_cast<void *>(tt_image_proc(reinterpret_cast<const void *>(vss_writer_dtor)));
+#if !TT_64
+    if (!dtor || (uintptr_t)dtor > tt_probe_user_max()) return nullptr;
+#endif
+    tt::ScopedLock lk(g_vss_vtbl_lock);
+    if (void *const *v = __atomic_load_n(&g_vss_writer_vtbl_guest, __ATOMIC_RELAXED))
+        return v;
+    void *page = tt_vm_mmap_user(4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void **vtbl = nullptr;
+    bool is_mmap = false;
+    if (page && page != MAP_FAILED) {
+        vtbl = static_cast<void **>(page);
+        is_mmap = true;
+    } else {
+        vtbl = static_cast<void **>(tt_heap_alloc(2 * sizeof(void *), false));
+    }
+    if (!vtbl) return nullptr;
+    vtbl[0] = dtor;
+    vtbl[1] = nullptr;
+    if (is_mmap) mprotect(page, 4096, PROT_READ);
+    __atomic_store_n(&g_vss_writer_vtbl_guest, vtbl, __ATOMIC_RELEASE);
+    return vtbl;
+}
 
 static VSS_THISCALL void *vss_writer_ctor(void *self)
 {
     if (self) {
-        if (tt_mem_writable(self, sizeof(void *)))
-            *(const void **)self = g_vss_writer_vtable;
+        if (tt_mem_writable(self, sizeof(void *))) {
+            void *const *vtbl = vss_writer_guest_vtable();
+            (void)tt_probe_poke_copy(self, &vtbl, sizeof(vtbl));
+        }
         tt::ScopedLock lk(g_vss_lock);
         g_vss_writers[self] = VssWriterState{};
     }

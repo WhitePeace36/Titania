@@ -14108,11 +14108,12 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
 
     static bool valid_aec_dmo_mt(const DMO_MEDIA_TYPE_ *pmt, AecWfx_ *out_wfx)
     {
-        if (!pmt || !(pmt->majortype == kMediaTypeAudio_) || !(pmt->subtype == kMediaSubPCM_)) return false;
-        if (!(pmt->formattype == kFormatWfx_) || !pmt->pbFormat || pmt->cbFormat < sizeof(AecWfx_)) return false;
-        if (!tt_mem_readable(pmt->pbFormat, sizeof(AecWfx_))) return false;
+        DMO_MEDIA_TYPE_ mt = {};
+        if (!pmt || !tt_probe_peek_copy(&mt, pmt, sizeof(mt))) return false;
+        if (!(mt.majortype == kMediaTypeAudio_) || !(mt.subtype == kMediaSubPCM_)) return false;
+        if (!(mt.formattype == kFormatWfx_) || !mt.pbFormat || mt.cbFormat < sizeof(AecWfx_)) return false;
         AecWfx_ w = {};
-        memcpy(&w, pmt->pbFormat, sizeof(w));
+        if (!tt_probe_peek_copy(&w, mt.pbFormat, sizeof(w))) return false;
         if (!valid_aec_wfx(w)) return false;
         if (out_wfx) *out_wfx = w;
         return true;
@@ -14124,15 +14125,19 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         AecWfx_ *w = (AecWfx_ *)tt_CoTaskMemAlloc(sizeof(AecWfx_));
         if (!w) return E_OUTOFMEMORY;
         *w = { 1, 1, 8000, 16000, 2, 16, 0 };
-        memset(pmt, 0, sizeof(*pmt));
-        pmt->majortype = kMediaTypeAudio_;
-        pmt->subtype = kMediaSubPCM_;
-        pmt->bFixedSizeSamples = TRUE;
-        pmt->bTemporalCompression = FALSE;
-        pmt->lSampleSize = 0;
-        pmt->formattype = kFormatWfx_;
-        pmt->cbFormat = sizeof(AecWfx_);
-        pmt->pbFormat = (BYTE *)w;
+        DMO_MEDIA_TYPE_ mt = {};
+        mt.majortype = kMediaTypeAudio_;
+        mt.subtype = kMediaSubPCM_;
+        mt.bFixedSizeSamples = TRUE;
+        mt.bTemporalCompression = FALSE;
+        mt.lSampleSize = 0;
+        mt.formattype = kFormatWfx_;
+        mt.cbFormat = sizeof(AecWfx_);
+        mt.pbFormat = (BYTE *)w;
+        if (!tt_probe_poke_copy(pmt, &mt, sizeof(mt))) {
+            tt_CoTaskMemFree(w);
+            return E_POINTER;
+        }
         return S_OK;
     }
 

@@ -20,6 +20,7 @@
 #include "util/file_url.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -76,17 +77,14 @@ namespace {
 
 inline bool probe_com_slot(const void *obj, size_t slot)
 {
-    if (!tt_probe_com_iface(obj, slot + 1, false)) return false;
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, obj, sizeof(void *));
-    const void *fn = nullptr;
-    memcpy(&fn, static_cast<const uint8_t *>(vtbl) + slot * sizeof(void *), sizeof(void *));
-    return tt_code_callable(fn);
+    void *fn = nullptr;
+    return tt_peek_com_slot(obj, slot, &fn, false);
 }
 
 inline bool probe_activate(const void *act)
 {
-    return tt_probe_com_iface(act, 3, true) && probe_com_slot(act, 33);
+    void *fn = nullptr;
+    return tt_peek_com_slot(act, 33, &fn, true);
 }
 
 template <class T> T *hold_comref(tt::CallRefs &refs, tt::ComBox<T> &&r)
@@ -101,7 +99,7 @@ template <class T> std::vector<T *> *hold_comrefs(tt::CallRefs &refs, std::vecto
     auto *out = new (std::nothrow) std::vector<T *>();
     if (out) {
         refs.hold(out, [](void *p) { delete static_cast<std::vector<T *> *>(p); });
-        out->reserve(v.size());
+        if (!tt::try_vec_grow(*out, v.size())) out = nullptr;
     }
     for (auto &r : v) {
         T *p = hold_comref(refs, std::move(r));
@@ -128,23 +126,34 @@ class TypeHandler final : public tt::Com<TypeHandler, IMFMediaTypeHandler_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<tt::ComBox<IMFMediaType_>> types_;
     tt::ComBox<IMFMediaType_> current_;
+    bool ok_ = true;
 public:
-    TypeHandler(DWORD n, IMFMediaType_ **types)
+    TypeHandler(DWORD n, IMFMediaType_ *const *types)
     {
+        if (n && !tt::try_vec_grow(types_, n)) { ok_ = false; return; }
         for (DWORD i = 0; i < n; i++) {
             tt::ComBox<IMFMediaType_> r;
-            if (tt::ComBox<IMFMediaType_>::retain(types[i], r)) types_.push_back(std::move(r));
+            if (!tt::ComBox<IMFMediaType_>::retain(types[i], r)) { ok_ = false; return; }
+            types_.push_back(std::move(r));
         }
     }
+    bool init_ok() const { return ok_; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaTypeHandler }); }
     HRESULT WINAPI IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaType_ **closest) override
     {
-        if (closest) *closest = nullptr;
+        if (closest) {
+            if (!tt_mem_writable(closest, sizeof(*closest)) || !tt_poke(closest, static_cast<IMFMediaType_ *>(nullptr)))
+                return E_POINTER;
+        }
         if (!type) return E_POINTER;
         if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
         tt::CallRefs refs;
         std::vector<tt::ComBox<IMFMediaType_>> snap;
-        { tt::ScopedLock l(lock_); snap = types_; }
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(snap, types_.size())) return E_OUTOFMEMORY;
+            snap = types_;
+        }
         auto *types_p = hold_comrefs(refs, snap);
         if (types_p) {
             for (IMFMediaType_ *t : *types_p) {
@@ -223,7 +232,16 @@ public:
     ~StreamDescriptor() { if (handler_) handler_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFStreamDescriptor }); }
     HRESULT WINAPI GetStreamIdentifier(DWORD *id) override { if (!id) return E_POINTER; *id = id_; return S_OK; }
-    HRESULT WINAPI GetMediaTypeHandler(IMFMediaTypeHandler_ **out) override { if (!out) return E_POINTER; *out = handler_; handler_->AddRef(); return S_OK; }
+    HRESULT WINAPI GetMediaTypeHandler(IMFMediaTypeHandler_ **out) override
+    {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        handler_->AddRef();
+        if (!tt_poke(out, static_cast<IMFMediaTypeHandler_ *>(handler_))) {
+            handler_->Release();
+            return E_POINTER;
+        }
+        return S_OK;
+    }
 };
 
 class PresentationDescriptor final : public Attributes<PresentationDescriptor, IMFPresentationDescriptor_> {
@@ -231,14 +249,14 @@ class PresentationDescriptor final : public Attributes<PresentationDescriptor, I
     std::vector<Entry> streams_;
 public:
     explicit PresentationDescriptor(std::vector<Entry> &&entries) : streams_(std::move(entries)) {}
-    static PresentationDescriptor *create(DWORD n, IMFStreamDescriptor_ **sds)
+    static PresentationDescriptor *create(DWORD n, IMFStreamDescriptor_ *const *sds)
     {
         tt::CallRefs refs;
         std::vector<Entry> entries;
-        entries.reserve(n);
+        if (n && !tt::try_vec_grow(entries, n)) return nullptr;
         auto rel_sd = [](void *p) { tt::com_release_safe(static_cast<IMFStreamDescriptor_ *>(p)); };
         for (DWORD i = 0; i < n; i++) {
-            { tt::AppCall app; sds[i]->AddRef(); }
+            if (!tt::com_addref_safe(sds[i])) return nullptr;
             refs.hold(sds[i], rel_sd);
             entries.push_back({ sds[i], false });
         }
@@ -284,7 +302,7 @@ public:
             snap = streams_;
         }
         std::vector<IMFStreamDescriptor_ *> sds;
-        sds.reserve(snap.size());
+        if (!tt::try_vec_grow(sds, snap.size())) { tt_poke(out, (IMFPresentationDescriptor_ *)nullptr); return E_OUTOFMEMORY; }
         for (auto &e : snap) sds.push_back(e.sd);
         PresentationDescriptor *pd = PresentationDescriptor::create((DWORD)sds.size(), sds.data());
         if (!pd) { tt_poke(out, (IMFPresentationDescriptor_ *)nullptr); return E_OUTOFMEMORY; }
@@ -298,30 +316,38 @@ public:
 
 HRESULT tt_mf_create_stream_descriptor(DWORD id, DWORD n, IMFMediaType_ **types, IMFStreamDescriptor_ **out)
 {
-    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+    if (out && tt_mem_writable(out, sizeof(*out))) (void)tt_poke(out, static_cast<IMFStreamDescriptor_ *>(nullptr));
     if (!n || !types) return E_INVALIDARG;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     size_t arr_bytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof(void *), &arr_bytes) || !tt_mem_readable(types, arr_bytes))
         return E_INVALIDARG;
-    for (DWORD i = 0; i < n; i++) if (!tt_probe_com_iface(types[i], 11, true)) return E_INVALIDARG;
-    TypeHandler *h = new (std::nothrow) TypeHandler(n, types);
-    if (!h) return E_OUTOFMEMORY;
+    std::vector<IMFMediaType_ *> snap;
+    if (!tt::try_vec_grow(snap, n)) return E_OUTOFMEMORY;
+    snap.resize(n);
+    if (!tt_peek_copy(snap.data(), types, arr_bytes)) return E_INVALIDARG;
+    for (DWORD i = 0; i < n; i++) if (!tt_probe_com_iface(snap[i], 11, true)) return E_INVALIDARG;
+    TypeHandler *h = new (std::nothrow) TypeHandler(n, snap.data());
+    if (!h || !h->init_ok()) { if (h) h->Release(); return E_OUTOFMEMORY; }
     StreamDescriptor *sd = new (std::nothrow) StreamDescriptor(id, h);
     if (!sd) { h->Release(); return E_OUTOFMEMORY; }
-    *out = sd;
+    if (!tt_poke(out, static_cast<IMFStreamDescriptor_ *>(sd))) { sd->Release(); return E_POINTER; }
     return S_OK;
 }
 HRESULT tt_mf_create_presentation_descriptor(DWORD n, IMFStreamDescriptor_ **sds, IMFPresentationDescriptor_ **out)
 {
-    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+    if (out && tt_mem_writable(out, sizeof(*out))) (void)tt_poke(out, static_cast<IMFPresentationDescriptor_ *>(nullptr));
     if (!n || !sds) return E_INVALIDARG;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     size_t arr_bytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof(void *), &arr_bytes) || !tt_mem_readable(sds, arr_bytes))
         return E_INVALIDARG;
-    for (DWORD i = 0; i < n; i++) if (!tt_probe_com_iface(sds[i], 3, true)) return E_INVALIDARG;
-    PresentationDescriptor *pd = PresentationDescriptor::create(n, sds);
+    std::vector<IMFStreamDescriptor_ *> snap;
+    if (!tt::try_vec_grow(snap, n)) return E_OUTOFMEMORY;
+    snap.resize(n);
+    if (!tt_peek_copy(snap.data(), sds, arr_bytes)) return E_INVALIDARG;
+    for (DWORD i = 0; i < n; i++) if (!tt_probe_com_iface(snap[i], 3, true)) return E_INVALIDARG;
+    PresentationDescriptor *pd = PresentationDescriptor::create(n, snap.data());
     if (!pd) return E_OUTOFMEMORY;
     if (!tt_poke(out, static_cast<IMFPresentationDescriptor_ *>(pd))) { pd->Release(); return E_POINTER; }
     return S_OK;
@@ -334,7 +360,7 @@ static WINAPI HRESULT tt_MFCreatePresentationDescriptor(DWORD n, IMFStreamDescri
     if (!n && out && tt_mem_writable(out, sizeof(*out))) {
         PresentationDescriptor *pd = PresentationDescriptor::create(0, nullptr);
         if (!pd) return E_OUTOFMEMORY;
-        *out = pd;
+        if (!tt_poke(out, static_cast<IMFPresentationDescriptor_ *>(pd))) { pd->Release(); return E_POINTER; }
         return S_OK;
     }
     return tt_mf_create_presentation_descriptor(n, sds, out);

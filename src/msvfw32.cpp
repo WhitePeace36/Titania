@@ -1249,6 +1249,35 @@ static bool is_yuv_fourcc(DWORD fcc)
     return l == FCC_I420 || l == FCC_IYUV || l == FCC_YV12 || l == FCC_YUY2;
 }
 
+[[gnu::noinline]] static bool safe_guest_memmove(void *dst, const void *src, size_t n)
+{
+    if (!n) return true;
+    if (!tt_mem_readable(src, n) || !tt_mem_writable(dst, n)) return false;
+    if (dst == src) return true;
+    uint8_t chunk[1024];
+    auto *d = static_cast<uint8_t *>(dst);
+    auto *s = static_cast<const uint8_t *>(src);
+    uintptr_t da = (uintptr_t)d, sa = (uintptr_t)s;
+    if (da > sa && da - sa < n) {
+        size_t rem = n;
+        while (rem) {
+            size_t step = rem < sizeof(chunk) ? rem : sizeof(chunk);
+            rem -= step;
+            if (!tt_peek_copy(chunk, s + rem, step) || !tt_poke_copy(d + rem, chunk, step))
+                return false;
+        }
+    } else {
+        size_t off = 0;
+        while (off < n) {
+            size_t step = (n - off) < sizeof(chunk) ? (n - off) : sizeof(chunk);
+            if (!tt_peek_copy(chunk, s + off, step) || !tt_poke_copy(d + off, chunk, step))
+                return false;
+            off += step;
+        }
+    }
+    return true;
+}
+
 static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1, LPARAM lp2)
 {
     auto *st = (YuvState *)id;
@@ -1497,8 +1526,8 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
     case ICM_COMPRESS_END_:
         return ICERR_OK_;
     case ICM_COMPRESS_: {
-        if (!lp1 || !tt_mem_readable((const void *)lp1, sizeof(ICCOMPRESS_))) return ICERR_BADPARAM_;
-        ICCOMPRESS_ ic = *(const ICCOMPRESS_ *)lp1;
+        ICCOMPRESS_ ic{};
+        if (!lp1 || !tt_peek_copy(&ic, (const void *)lp1, sizeof(ic))) return ICERR_BADPARAM_;
         DibSnap in, out;
         BITMAPINFOHEADER_ *biOut = ic.lpbiOutput;
         if (ic.lpbiInput && biOut && (!tt_mem_readable(ic.lpbiInput, sizeof(BITMAPINFOHEADER_)) || !tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))))
@@ -1520,11 +1549,14 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         if (il == FCC_IYUV || il == FCC_I420) {
             if (icc->lpbiInput->biSizeImage != 0 && (uint64_t)icc->lpbiInput->biSizeImage < out_bytes)
                 return ICERR_BADPARAM_;
-            if (!tt_mem_readable(icc->lpInput, (size_t)out_bytes) || !tt_mem_writable(icc->lpOutput, (size_t)out_bytes))
+            if (!safe_guest_memmove(icc->lpOutput, icc->lpInput, (size_t)out_bytes))
                 return ICERR_BADPARAM_;
-            memmove(icc->lpOutput, icc->lpInput, (size_t)out_bytes);
-            if (icc->lpdwFlags) *icc->lpdwFlags = AVIIF_KEYFRAME_;
-            biOut->biSizeImage = (DWORD)out_bytes;
+            DWORD kf = AVIIF_KEYFRAME_;
+            if (icc->lpdwFlags && !tt_poke_copy(icc->lpdwFlags, &kf, sizeof(kf)))
+                return ICERR_BADPARAM_;
+            DWORD sz_out = (DWORD)out_bytes;
+            if (!tt_poke_copy(&biOut->biSizeImage, &sz_out, sizeof(sz_out)))
+                return ICERR_BADPARAM_;
             return ICERR_OK_;
         }
         size_t src_stride = 0, src_bytes = 0;

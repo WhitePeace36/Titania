@@ -4048,9 +4048,13 @@ struct SxsCacheImpl final : tt::Com<SxsCacheImpl, IAssemblyCache_> {
         (void)flags;
         u16str aw;
         if (!probe_wstr(asm_name, aw) || aw.empty()) return E_INVALIDARG;
-        if (info && !tt_mem_writable(info, sizeof(ASSEMBLY_INFO_))) return E_INVALIDARG;
-        if (info && info->cbAssemblyInfo && info->cbAssemblyInfo != sizeof(ASSEMBLY_INFO_))
-            return E_INVALIDARG;
+        ASSEMBLY_INFO_ snap{};
+        if (info) {
+            if (!tt_mem_writable(info, sizeof(snap)) || !tt_probe_peek_copy(&snap, info, sizeof(snap)))
+                return E_INVALIDARG;
+            if (snap.cbAssemblyInfo && snap.cbAssemblyInfo != sizeof(snap))
+                return E_INVALIDARG;
+        }
 
         SxsNameImpl parsed;
         HRESULT hr = sxs_parse_display_name(parsed, aw);
@@ -4062,19 +4066,26 @@ struct SxsCacheImpl final : tt::Com<SxsCacheImpl, IAssemblyCache_> {
         if (dir.empty()) return (HRESULT)0x80070490u /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */;
 
         if (info) {
-            info->dwAssemblyFlags = 1 /* ASSEMBLYINFO_FLAG_INSTALLED */;
-            info->uliAssemblySizeInKB = 0;
-            if (info->pszCurrentAssemblyPathBuf || info->cchBuf) {
+            snap.dwAssemblyFlags = 1 /* ASSEMBLYINFO_FLAG_INSTALLED */;
+            snap.uliAssemblySizeInKB = 0;
+            if (snap.pszCurrentAssemblyPathBuf || snap.cchBuf) {
+                if (dir.size() >= (size_t)UINT32_MAX) return E_OUTOFMEMORY;
                 DWORD need = (DWORD)(dir.size() + 1);
-                if (!info->pszCurrentAssemblyPathBuf || info->cchBuf < need) {
-                    info->cchBuf = need;
+                if (!snap.pszCurrentAssemblyPathBuf || snap.cchBuf < need) {
+                    snap.cchBuf = need;
+                    if (!tt_mem_writable(info, sizeof(snap)) || !tt_probe_poke_copy(info, &snap, sizeof(snap)))
+                        return E_INVALIDARG;
                     return (HRESULT)0x8007007Au /* ERROR_INSUFFICIENT_BUFFER */;
                 }
-                if (!tt_mem_writable(info->pszCurrentAssemblyPathBuf, need * sizeof(WCHAR)))
+                size_t bytes = 0;
+                if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) ||
+                    !tt_mem_writable(snap.pszCurrentAssemblyPathBuf, bytes) ||
+                    !tt_probe_poke_copy(snap.pszCurrentAssemblyPathBuf, dir.c_str(), bytes))
                     return E_INVALIDARG;
-                memcpy(info->pszCurrentAssemblyPathBuf, dir.c_str(), need * sizeof(WCHAR));
-                info->cchBuf = need;
+                snap.cchBuf = need;
             }
+            if (!tt_mem_writable(info, sizeof(snap)) || !tt_probe_poke_copy(info, &snap, sizeof(snap)))
+                return E_INVALIDARG;
         }
         return S_OK;
     }

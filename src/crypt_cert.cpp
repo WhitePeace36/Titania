@@ -1418,13 +1418,15 @@ static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD
                   (!c->cbCrlEncoded || (o.pbCrlEncoded && tt_mem_readable(o.pbCrlEncoded, c->cbCrlEncoded) &&
                                         !memcmp(o.pbCrlEncoded, c->pbCrlEncoded, c->cbCrlEncoded))); break; }
         case 3: { CRL_FIND_ISSUED_FOR_PARA_ p{};
+                  CERT_CONTEXT sub_cc{}, iss_cc{};
+                  CERT_INFO sub_ci{}, iss_ci{};
                   m = para && tt_peek_copy(&p, para, sizeof p) && p.pSubjectCert && p.pIssuerCert &&
-                      tt_mem_readable(p.pSubjectCert, sizeof *p.pSubjectCert) && p.pSubjectCert->pCertInfo &&
-                      tt_mem_readable(p.pSubjectCert->pCertInfo, sizeof *p.pSubjectCert->pCertInfo) &&
-                      tt_mem_readable(p.pIssuerCert, sizeof *p.pIssuerCert) && p.pIssuerCert->pCertInfo &&
-                      tt_mem_readable(p.pIssuerCert->pCertInfo, sizeof *p.pIssuerCert->pCertInfo) &&
-                      name_eq(ci->Issuer, p.pIssuerCert->pCertInfo->Subject) &&
-                      name_eq(ci->Issuer, p.pSubjectCert->pCertInfo->Issuer); break; }
+                      tt_peek_copy(&sub_cc, p.pSubjectCert, sizeof sub_cc) && sub_cc.pCertInfo &&
+                      tt_peek_copy(&sub_ci, sub_cc.pCertInfo, sizeof sub_ci) &&
+                      tt_peek_copy(&iss_cc, p.pIssuerCert, sizeof iss_cc) && iss_cc.pCertInfo &&
+                      tt_peek_copy(&iss_ci, iss_cc.pCertInfo, sizeof iss_ci) &&
+                      name_eq(ci->Issuer, iss_ci.Subject) &&
+                      name_eq(ci->Issuer, sub_ci.Issuer); break; }
         }
         if (m) return c;
     }

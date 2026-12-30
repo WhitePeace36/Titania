@@ -1117,7 +1117,10 @@ bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reje
         n = (bd_head *)realloc(h, (size_t)new_total);
         if (!n) return false;
         uintptr_t n_key = (uintptr_t)n;
-        if (n_key != h_key) { g_bds.erase(h_key); g_bds.insert(n_key); }
+        if (n_key != h_key) {
+            auto node = g_bds.extract(h_key);
+            if (node) { node.value() = n_key; g_bds.insert(std::move(node)); }
+        }
         bd_entry *e = (bd_entry *)((uint8_t *)n + cur_total);
         e->type = type; e->size = size;
         if (padded) memset(e + 1, 0, (size_t)padded);
@@ -1369,18 +1372,26 @@ bool tt_pns_set_sd(tt_object *o, const std::vector<BYTE> &sd)
  * in the global directory, so a client's "Global\x" meets a service's "x". "Session\<n>\" of a session that does not exist (here: all but 0 and 1) is
  * ERROR_PATH_NOT_FOUND. Names and prefixes are case-sensitive (kernel32 sets no OBJ_CASE_INSENSITIVE).
  * Bug (topic 265): every prefix was one namespace, so OpenMutex("Global\x") opened the program's own "x". */
+extern uint8_t *tt_current_peb(void);
+
+static inline bool is_session0()
+{
+    uint32_t sid = tt_session0 ? 0u : 1u;
+    if (uint8_t *peb = tt_current_peb()) (void)tt_peek_u32(peb + PEB_SessionId, &sid);
+    return sid == 0u;
+}
 static char *ns_canon(const char *name, DWORD *err)
 {
     bool global;
     const char *leaf;
     if (!strncmp(name, "Global\\", 7)) { global = true; leaf = name + 7; }
-    else if (!strncmp(name, "Local\\", 6)) { global = tt_session0; leaf = name + 6; }
+    else if (!strncmp(name, "Local\\", 6)) { global = is_session0(); leaf = name + 6; }
     else if (!strncmp(name, "Session\\", 8)) {
         const char *d = name + 8, *e = d;
         while (*e >= '0' && *e <= '9') e++;
         if (e == d || *e != '\\' || e - d != 1 || (*d != '0' && *d != '1')) { *err = ERROR_PATH_NOT_FOUND; return NULL; }
         global = *d == '0'; leaf = e + 1;
-    } else { global = tt_session0; leaf = name; }
+    } else { global = is_session0(); leaf = name; }
     /* "Local\", "Global\": no object name (as ntdll's STATUS_OBJECT_NAME_INVALID), not an unnamed object */
     if (!*leaf) { *err = ERROR_INVALID_NAME; return NULL; }
     std::string c = global ? std::string("Global\\") + leaf : std::string(leaf);
@@ -1393,7 +1404,7 @@ char *tt_pns_translate(const char *name, DWORD *err)
     *err = 0;
     if (!name || !*name || name[0] == '\1') return NULL;   /* unnamed, or already a namespace's (ntdll: RootDirectory a namespace) */
     const char *bs = strchr(name, '\\');
-    if (!bs) return tt_session0 ? ns_canon(name, err) : NULL;
+    if (!bs) return is_session0() ? ns_canon(name, err) : NULL;
     char *out = NULL;
     if (__atomic_load_n(&pns_count, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&pns_lock);
@@ -1427,7 +1438,9 @@ static WINAPI HANDLE tt_CreateBoundaryDescriptorW(LPCWSTR name, ULONG flags)
     if (!tt_safe_wcsnlen(name, 0x8000, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
     if (len == 0) return NULL;   /* Win11 26100: RtlCreateBoundaryDescriptor rejects empty name without changing LastError */
     if (len > 0x7FFF) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    std::vector<WCHAR> name_copy(len);
+    std::vector<WCHAR> name_copy;
+    if (!tt::try_vec_grow(name_copy, len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    name_copy.resize(len);
     if (len && !tt_peek_copy(name_copy.data(), name, len * sizeof(WCHAR))) {
         tt_set_last_error(ERROR_NOACCESS);
         return NULL;
@@ -1435,7 +1448,15 @@ static WINAPI HANDLE tt_CreateBoundaryDescriptorW(LPCWSTR name, ULONG flags)
     void *bd = malloc(sizeof(bd_head));
     if (!bd) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     *(bd_head *)bd = { BD_MAGIC, 0, (uint32_t)sizeof(bd_head), flags };
-    { tt::ScopedLock l(g_bd_lock); g_bds.insert((uintptr_t)bd); }
+    {
+        tt::ScopedLock l(g_bd_lock);
+        if (!tt::try_hash_insert_probe(g_bds)) {
+            free(bd);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return NULL;
+        }
+        g_bds.insert((uintptr_t)bd);
+    }
     if (!bd_add(&bd, BD_NAME, name_copy.data(), (uint32_t)(len * sizeof(WCHAR)))) {
         { tt::ScopedLock l(g_bd_lock); g_bds.erase((uintptr_t)bd); }
         free(bd);

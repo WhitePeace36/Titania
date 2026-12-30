@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/call_refs.h"
+#include "util/com_slots.h"
 #include "util/gdeflate.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -413,13 +414,10 @@ static const K32Api &k32()
 
 /* ---- Guest COM safe helpers (always off-lock, under tt::AppCall) ---- */
 
-static inline void *com_vslot(const void *obj, size_t idx)
+static inline void *com_vslot(const void *obj, size_t idx, bool check_iunk = true)
 {
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, obj, sizeof(void *));
     void *fn = nullptr;
-    memcpy(&fn, static_cast<const uint8_t *>(vtbl) + idx * sizeof(void *), sizeof(void *));
-    return fn;
+    return tt_peek_com_slot(obj, idx, &fn, check_iunk) ? fn : nullptr;
 }
 
 /* Non-COMDAT wrappers so tt_peek_table relocs stay in .text rather than COMDAT class methods. */
@@ -437,16 +435,16 @@ static inline bool ds_in_user_range(const void *p, size_t n)
 
 static inline void safe_guest_addref(tt::IUnknown *p)
 {
-    if (!p || !tt_probe_com_iface(p, 3, true)) return;
     auto fn = (ULONG (WINAPI *)(tt::IUnknown *))com_vslot(p, 1);
+    if (!fn) return;
     tt::AppCall app;
     fn(p);
 }
 
 static inline void safe_guest_release(tt::IUnknown *p)
 {
-    if (!p || !tt_probe_com_iface(p, 3, true)) return;
     auto fn = (ULONG (WINAPI *)(tt::IUnknown *))com_vslot(p, 2);
+    if (!fn) return;
     tt::AppCall app;
     fn(p);
 }
@@ -1255,12 +1253,11 @@ class DsD3D12Uploader {
     {
         if (inited_) return cq_ != nullptr;
         inited_ = true;
-        if (!dev_ || !tt_probe_com_iface(dev_, 39, true)) return false;
-
         auto create_cq = (HRESULT (WINAPI *)(tt::IUnknown *, const DS_D3D12_COMMAND_QUEUE_DESC *, const GUID *, void **))com_vslot(dev_, 8);
-        auto create_ca = (HRESULT (WINAPI *)(tt::IUnknown *, INT32, const GUID *, void **))com_vslot(dev_, 9);
-        auto create_cl = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, INT32, tt::IUnknown *, tt::IUnknown *, const GUID *, void **))com_vslot(dev_, 12);
-        auto create_fe = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, INT32, const GUID *, void **))com_vslot(dev_, 36);
+        auto create_ca = (HRESULT (WINAPI *)(tt::IUnknown *, INT32, const GUID *, void **))com_vslot(dev_, 9, false);
+        auto create_cl = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, INT32, tt::IUnknown *, tt::IUnknown *, const GUID *, void **))com_vslot(dev_, 12, false);
+        auto create_fe = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, INT32, const GUID *, void **))com_vslot(dev_, 36, false);
+        if (!create_cq || !create_ca || !create_cl || !create_fe) return false;
 
         INT32 list_type = 3; /* D3D12_COMMAND_LIST_TYPE_COPY */
         DS_D3D12_COMMAND_QUEUE_DESC qd = { list_type, 0, 0, 0 };
@@ -1289,8 +1286,7 @@ class DsD3D12Uploader {
         if (hr < 0 || !tmp) { cleanup(); return false; }
         cl_ = tmp;
 
-        if (tt_probe_com_iface(cl_, 10, true)) {
-            auto cl_close = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(cl_, 9);
+        if (auto cl_close = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(cl_, 9)) {
             tt::AppCall app;
             cl_close(cl_);
         }
@@ -1310,14 +1306,14 @@ class DsD3D12Uploader {
         if (bytes == 0) bytes = 256;
         if (staging_ && staging_cap_ >= bytes) return staging_;
         if (staging_) { tt::IUnknown *p = staging_; staging_ = nullptr; staging_cap_ = 0; safe_guest_release(p); }
-        if (!dev_ || !tt_probe_com_iface(dev_, 28, true)) return nullptr;
+        auto create_res = (HRESULT (WINAPI *)(tt::IUnknown *, const DS_D3D12_HEAP_PROPERTIES *, INT32,
+                                              const DS_D3D12_RESOURCE_DESC *, INT32, const void *,
+                                              const GUID *, void **))com_vslot(dev_, 27);
+        if (!create_res) return nullptr;
 
         uint64_t alloc_sz = bytes < (1ull << 20) ? (1ull << 20) : bytes;
         DS_D3D12_HEAP_PROPERTIES hp = { 2 /* UPLOAD */, 0, 0, 1, 1 };
         DS_D3D12_RESOURCE_DESC rd = { 1 /* BUFFER */, 0, alloc_sz, 1, 1, 1, 0, { 1, 0 }, 1 /* ROW_MAJOR */, 0 };
-        auto create_res = (HRESULT (WINAPI *)(tt::IUnknown *, const DS_D3D12_HEAP_PROPERTIES *, INT32,
-                                              const DS_D3D12_RESOURCE_DESC *, INT32, const void *,
-                                              const GUID *, void **))com_vslot(dev_, 27);
         HRESULT hr;
         tt::IUnknown *tmp = nullptr;
         GUID iid_res = IID_ID3D12Resource;
@@ -1331,13 +1327,14 @@ class DsD3D12Uploader {
     HRESULT wait_inflight()
     {
         if (completed_val_ >= fence_val_) return S_OK;
-        if (!fence_ || !ev_ || !k32().WaitForSingleObject || !tt_probe_com_iface(fence_, 10, true))
+        if (!fence_ || !ev_ || !k32().WaitForSingleObject)
             return E_FAIL;
         auto f_done = (UINT64 (WINAPI *)(tt::IUnknown *))com_vslot(fence_, 8);
+        auto f_ev = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, HANDLE))com_vslot(fence_, 9, false);
+        if (!f_done || !f_ev) return E_FAIL;
         uint64_t cur = 0;
         { tt::AppCall app; cur = f_done(fence_); }
         if (cur >= fence_val_) { completed_val_ = cur; return S_OK; }
-        auto f_ev = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, HANDLE))com_vslot(fence_, 9);
         HRESULT hr;
         { tt::AppCall app; hr = f_ev(fence_, fence_val_, ev_); }
         if (hr < 0) return hr;
@@ -1360,11 +1357,11 @@ class DsD3D12Uploader {
 
     HRESULT submit_and_wait()
     {
-        if (!tt_probe_com_iface(cl_, 10, true) || !tt_probe_com_iface(cq_, 15, true) || !tt_probe_com_iface(fence_, 10, true))
-            return E_FAIL;
         auto cl_close = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(cl_, 9);
         auto cq_exec  = (void (WINAPI *)(tt::IUnknown *, UINT32, tt::IUnknown **))com_vslot(cq_, 10);
-        auto cq_sig   = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64))com_vslot(cq_, 14);
+        auto cq_sig   = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64))com_vslot(cq_, 14, false);
+        if (!cl_close || !cq_exec || !cq_sig || !com_vslot(fence_, 8))
+            return E_FAIL;
 
         HRESULT hr;
         { tt::AppCall app; hr = cl_close(cl_); }
@@ -1379,9 +1376,9 @@ class DsD3D12Uploader {
 
     bool reset_cmd()
     {
-        if (!tt_probe_com_iface(ca_, 9, true) || !tt_probe_com_iface(cl_, 11, true)) return false;
         auto ca_reset = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(ca_, 8);
         auto cl_reset = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, tt::IUnknown *))com_vslot(cl_, 10);
+        if (!ca_reset || !cl_reset) return false;
         HRESULT hr;
         { tt::AppCall app; hr = ca_reset(ca_); }
         if (hr < 0) return false;
@@ -1391,8 +1388,9 @@ class DsD3D12Uploader {
 
     bool map_staging(tt::IUnknown *stg, void **ptr, uint64_t need_bytes)
     {
-        if (!tt_probe_com_iface(stg, 10, true) || need_bytes > SIZE_MAX) return false;
+        if (need_bytes > SIZE_MAX) return false;
         auto fn_map = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, const DS_D3D12_RANGE *, void **))com_vslot(stg, 8);
+        if (!fn_map) return false;
         DS_D3D12_RANGE r = { 0, 0 };
         void *p = nullptr;
         HRESULT hr;
@@ -1408,8 +1406,8 @@ class DsD3D12Uploader {
 
     void unmap_staging(tt::IUnknown *stg)
     {
-        if (!tt_probe_com_iface(stg, 10, true)) return;
         auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const DS_D3D12_RANGE *))com_vslot(stg, 9);
+        if (!fn_unmap) return;
         tt::AppCall app;
         fn_unmap(stg, 0, nullptr);
     }
@@ -1456,8 +1454,8 @@ public:
         unmap_staging(stg);
         if (!copied) return E_DS_ACCESS_VIOLATION;
         if (!reset_cmd()) return E_FAIL;
-        if (!tt_probe_com_iface(cl_, 16, true)) return E_FAIL;
         auto copy_buf = (void (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64, tt::IUnknown *, UINT64, UINT64))com_vslot(cl_, 15);
+        if (!copy_buf) return E_FAIL;
         { tt::AppCall app; copy_buf(cl_, dst_res, dst_off, stg, 0, size); }
         return submit_and_wait();
     }
@@ -1471,9 +1469,9 @@ public:
         HRESULT whr = wait_inflight();
         if (whr < 0) return whr;
 
-        if (!tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         DS_D3D12_RESOURCE_DESC desc = {};
         auto get_desc = (DS_D3D12_RESOURCE_DESC *(WINAPI *)(tt::IUnknown *, DS_D3D12_RESOURCE_DESC *))com_vslot(dst_res, 10);
+        if (!get_desc) return E_INVALIDARG;
         { tt::AppCall app; get_desc(dst_res, &desc); }
 
         DS_D3D12_RESOURCE_DESC rdesc = desc;
@@ -1482,12 +1480,12 @@ public:
         rdesc.DepthOrArraySize = (desc.Dimension == 4 /* TEXTURE3D */) ? (UINT16)(box.back - box.front) : (UINT16)1;
         rdesc.MipLevels = 1;
 
-        if (!dev_ || !tt_probe_com_iface(dev_, 39, true)) return E_FAIL;
+        auto get_fp = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_RESOURCE_DESC *, UINT32, UINT32, UINT64,
+                                       DS_D3D12_PLACED_FOOTPRINT *, UINT32 *, UINT64 *, UINT64 *))com_vslot(dev_, 38);
+        if (!get_fp) return E_FAIL;
         DS_D3D12_PLACED_FOOTPRINT fp = {};
         UINT32 num_rows = 0;
         UINT64 row_bytes = 0, total_bytes = 0;
-        auto get_fp = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_RESOURCE_DESC *, UINT32, UINT32, UINT64,
-                                       DS_D3D12_PLACED_FOOTPRINT *, UINT32 *, UINT64 *, UINT64 *))com_vslot(dev_, 38);
         { tt::AppCall app; get_fp(dev_, &rdesc, 0, 1, 0, &fp, &num_rows, &row_bytes, &total_bytes); }
         if (total_bytes == 0 || total_bytes == UINT64_MAX || total_bytes > SIZE_MAX || row_bytes == 0 || row_bytes > SIZE_MAX) return E_INVALIDARG;
         if (fp.Offset > total_bytes) return E_INVALIDARG;
@@ -1521,13 +1519,13 @@ public:
         if (copy_hr < 0) return copy_hr;
 
         if (!reset_cmd()) return E_FAIL;
-        if (!tt_probe_com_iface(cl_, 17, true)) return E_FAIL;
+        auto copy_tex = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_TEXTURE_COPY_LOCATION *, UINT32, UINT32, UINT32,
+                                         const DS_D3D12_TEXTURE_COPY_LOCATION *, const DS_D3D12_BOX *))com_vslot(cl_, 16);
+        if (!copy_tex) return E_FAIL;
         DS_D3D12_TEXTURE_COPY_LOCATION dloc = {};
         dloc.pResource = dst_res; dloc.Type = 0; dloc.SubresourceIndex = subres;
         DS_D3D12_TEXTURE_COPY_LOCATION sloc = {};
         sloc.pResource = stg; sloc.Type = 1; sloc.PlacedFootprint = fp;
-        auto copy_tex = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_TEXTURE_COPY_LOCATION *, UINT32, UINT32, UINT32,
-                                         const DS_D3D12_TEXTURE_COPY_LOCATION *, const DS_D3D12_BOX *))com_vslot(cl_, 16);
         { tt::AppCall app; copy_tex(cl_, &dloc, box.left, box.top, box.front, &sloc, nullptr); }
         return submit_and_wait();
     }
@@ -1539,9 +1537,9 @@ public:
         HRESULT whr = wait_inflight();
         if (whr < 0) return whr;
 
-        if (!tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         DS_D3D12_RESOURCE_DESC desc = {};
         auto get_desc = (DS_D3D12_RESOURCE_DESC *(WINAPI *)(tt::IUnknown *, DS_D3D12_RESOURCE_DESC *))com_vslot(dst_res, 10);
+        if (!get_desc) return E_INVALIDARG;
         { tt::AppCall app; get_desc(dst_res, &desc); }
 
         uint32_t mips = desc.MipLevels ? desc.MipLevels : 1u;
@@ -1552,7 +1550,9 @@ public:
         if (count64 == 0 || count64 > UINT32_MAX) return E_INVALIDARG;
         uint32_t count = (uint32_t)count64;
 
-        if (!dev_ || !tt_probe_com_iface(dev_, 39, true)) return E_FAIL;
+        auto get_fp = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_RESOURCE_DESC *, UINT32, UINT32, UINT64,
+                                       DS_D3D12_PLACED_FOOTPRINT *, UINT32 *, uint64_t *, UINT64 *))com_vslot(dev_, 38);
+        if (!get_fp) return E_FAIL;
         size_t fps_sz = 0, rbytes_sz = 0, rows_sz = 0, gbuf_sz = 0;
         if (!tt::checked_mul((size_t)count, sizeof(DS_D3D12_PLACED_FOOTPRINT), &fps_sz) ||
             !tt::checked_mul((size_t)count, sizeof(uint64_t), &rbytes_sz) ||
@@ -1567,8 +1567,6 @@ public:
         auto *rbytes = reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(gbuf) + fps_sz);
         auto *rows = reinterpret_cast<UINT32 *>(static_cast<uint8_t *>(gbuf) + fps_sz + rbytes_sz);
         UINT64 total_bytes = 0;
-        auto get_fp = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_RESOURCE_DESC *, UINT32, UINT32, UINT64,
-                                       DS_D3D12_PLACED_FOOTPRINT *, UINT32 *, uint64_t *, UINT64 *))com_vslot(dev_, 38);
         { tt::AppCall app; get_fp(dev_, &desc, first_sub, count, 0, fps, rows, rbytes, &total_bytes); }
         if (total_bytes == 0 || total_bytes == UINT64_MAX || total_bytes > SIZE_MAX) { gbuf_undo.end(); tt_heap_free(gbuf); return E_INVALIDARG; }
 
@@ -1604,9 +1602,9 @@ public:
         if (copy_hr < 0) { gbuf_undo.end(); tt_heap_free(gbuf); return copy_hr; }
 
         if (!reset_cmd()) { gbuf_undo.end(); tt_heap_free(gbuf); return E_FAIL; }
-        if (!tt_probe_com_iface(cl_, 17, true)) { gbuf_undo.end(); tt_heap_free(gbuf); return E_FAIL; }
         auto copy_tex = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_TEXTURE_COPY_LOCATION *, UINT32, UINT32, UINT32,
                                          const DS_D3D12_TEXTURE_COPY_LOCATION *, const DS_D3D12_BOX *))com_vslot(cl_, 16);
+        if (!copy_tex) { gbuf_undo.end(); tt_heap_free(gbuf); return E_FAIL; }
         for (uint32_t i = 0; i < count; i++) {
             DS_D3D12_TEXTURE_COPY_LOCATION dloc = {};
             dloc.pResource = dst_res; dloc.Type = 0; dloc.SubresourceIndex = first_sub + i;
@@ -1636,9 +1634,9 @@ public:
         if (!copied) return E_DS_ACCESS_VIOLATION;
 
         if (!reset_cmd()) return E_FAIL;
-        if (!tt_probe_com_iface(cl_, 19, true)) return E_FAIL;
         auto copy_tiles = (void (WINAPI *)(tt::IUnknown *, tt::IUnknown *, const DS_D3D12_TILED_COORD *,
                                            const DS_D3D12_TILE_REGION_SIZE *, tt::IUnknown *, UINT64, INT32))com_vslot(cl_, 18);
+        if (!copy_tiles) return E_FAIL;
         { tt::AppCall app; copy_tiles(cl_, dst_res, &coord, &rsize, stg, 0, 2 /* LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE */); }
         return submit_and_wait();
     }
@@ -2158,8 +2156,7 @@ class DsQueue final : public IDStorageQueue2 {
                     ws->reqs_accounted = i;
                 } else if (c.type == DS_CMD_SIGNAL) {
                     HRESULT shr = S_OK;
-                    if (c.fence && tt_probe_com_iface(c.fence, 11, true)) {
-                        auto fn_sig = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64))com_vslot(c.fence, 10);
+                    if (auto fn_sig = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64))com_vslot(c.fence, 10)) {
                         tt::AppCall app;
                         shr = fn_sig(c.fence, c.fence_val);
                     }

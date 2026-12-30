@@ -2480,16 +2480,21 @@ static WINAPI NTSTATUS tt_NtSetInformationSymbolicLink(HANDLE link_handle, ULONG
         return (NTSTATUS)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
     }
 }
+extern uint8_t *tt_current_peb(void);
+
 /* kernel32: the session's \Sessions\<n>\BaseNamedObjects directory (a service's: \BaseNamedObjects) */
 static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    static HANDLE dir;   /* opened once and kept, as kernel32 does */
-    HANDLE d = __atomic_load_n(&dir, __ATOMIC_ACQUIRE);
+    uint32_t sid = tt_session0 ? 0u : 1u;
+    if (uint8_t *peb = tt_current_peb()) (void)tt_peek_u32(peb + PEB_SessionId, &sid);
+    const size_t slot = sid == 0u ? 0u : 1u;
+    static HANDLE dirs[2];   /* opened once per session target and kept, as kernel32 does */
+    HANDLE d = __atomic_load_n(&dirs[slot], __ATOMIC_ACQUIRE);
     if (!d) {
         /* a service is in session 0: its directory is the global one (review 265 R-L1) */
-        int target_dir = tt_session0 ? DIR_BNO_GLOBAL : DIR_BNO_SESS1;
+        int target_dir = sid == 0u ? DIR_BNO_GLOBAL : DIR_BNO_SESS1;
         tt_object *o = static_dir_get_or_create(target_dir);
         if (!o) return ST_NO_MEMORY;
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
@@ -2497,7 +2502,7 @@ static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
         d = tt_handle_alloc_flags_access(o, 2u /* HANDLE_FLAG_PROTECT_FROM_CLOSE */, map_dir_access(0xF000F));
         if (!d) { tt_object_release(o); return ST_NO_MEMORY; }
         HANDLE expected = NULL;
-        if (!__atomic_compare_exchange_n(&dir, &expected, d, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_handle_close_if_force(d, o_hold.get()); d = expected; }
+        if (!__atomic_compare_exchange_n(&dirs[slot], &expected, d, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_handle_close_if_force(d, o_hold.get()); d = expected; }
     }
     if (!tt_poke_copy(out, &d, sizeof d)) return STATUS_ACCESS_VIOLATION;
     return ST_SUCCESS;

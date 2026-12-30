@@ -1648,7 +1648,7 @@ public:
                 return hr;
             }
         }
-        if (!tt_poke(data, out_ptr) || (max && !tt_poke(max, plane_size_)) || (cur && !tt_poke(cur, plane_size_))) {
+        if ((max && !tt_poke(max, plane_size_)) || (cur && !tt_poke(cur, plane_size_)) || !tt_poke(data, out_ptr)) {
             Unlock();
             if (need_lock) { ref_undo.back(); ref_undo.end(); Release(); }
             return E_POINTER;

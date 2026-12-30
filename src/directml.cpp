@@ -534,15 +534,12 @@ struct IDMLDevice1 : IDMLDevice {
                                         const GUID &riid, void **ppv) = 0;
 };
 
-/* ---- Guest COM vtable helper ---- */
+/* ---- Guest COM vtable helper (single-fetch snapshot via tt_peek_com_slot) ---- */
 
-static inline const void *com_vslot(const void *obj, size_t idx)
+static inline void *com_vslot(const void *obj, size_t idx, bool check_iunk = true)
 {
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, obj, sizeof(void *));
-    const void *fn = nullptr;
-    memcpy(&fn, static_cast<const uint8_t *>(vtbl) + idx * sizeof(void *), sizeof(void *));
-    return fn;
+    void *fn = nullptr;
+    return tt_peek_com_slot(obj, idx, &fn, check_iunk) ? fn : nullptr;
 }
 
 /* ---- Private Data Mixin (off-lock COM release) ---- */
@@ -1256,12 +1253,13 @@ static bool map_binding(const tt::ComBox<tt::IUnknown> &res, UINT64 offset, UINT
     if (__builtin_add_overflow(offset, size, &end)) return false;
 
     tt::IUnknown *r = res.get();
-    if (!tt_probe_com_iface(r, 10, true)) return false;
     if (offset > (UINT64)SIZE_MAX || size > (UINT64)SIZE_MAX || end > (UINT64)SIZE_MAX) {
+        if (!com_vslot(r, 8)) return false;
         if (size <= (UINT64)SIZE_MAX && out_try_stage) *out_try_stage = true;
         return false;
     }
     auto fn_map = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *, void **))com_vslot(r, 8);
+    if (!fn_map) return false;
     D3D12_RANGE range = { for_write ? 0 : (SIZE_T)offset, for_write ? 0 : (SIZE_T)end };
     void *ptr = nullptr;
     HRESULT hr = E_FAIL;
@@ -1277,8 +1275,7 @@ static bool map_binding(const tt::ComBox<tt::IUnknown> &res, UINT64 offset, UINT
     uint8_t *p = ok ? reinterpret_cast<uint8_t *>(p_addr) : nullptr;
     if (ok) ok = for_write ? tt_mem_writable(p, (size_t)size) : tt_mem_readable(p, (size_t)size);
     if (!ok) {
-        if (tt_probe_com_iface(r, 10, true)) {
-            auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(r, 9);
+        if (auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(r, 9)) {
             D3D12_RANGE empty = { 0, 0 };
             { tt::AppCall app; fn_unmap(r, 0, &empty); }
         }
@@ -1307,8 +1304,7 @@ static void unmap_binding(MappedBinding &mb, bool wrote)
     }
     if (!mb.res) return;
     tt::IUnknown *r = mb.res.get();
-    if (tt_probe_com_iface(r, 10, true)) {
-        auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(r, 9);
+    if (auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(r, 9)) {
         D3D12_RANGE range = { wrote ? (SIZE_T)mb.offset : 0, wrote ? (SIZE_T)(mb.offset + mb.size) : 0 };
         { tt::AppCall app; fn_unmap(r, 0, &range); }
     }
@@ -1372,14 +1368,12 @@ struct DmlStaging {
 
     bool init(tt::IUnknown *dev)
     {
-        if (!dev || !tt_probe_com_slots(dev, { D12D_CreateCommandQueue, D12D_CreateCommandAllocator,
-                                               D12D_CreateCommandList, D12D_CreateCommittedResource,
-                                               D12D_CreateFence }))
-            return false;
         auto fn_q = (HRESULT (WINAPI *)(tt::IUnknown *, const D3D12_COMMAND_QUEUE_DESC_ *, const GUID &, void **))com_vslot(dev, D12D_CreateCommandQueue);
-        auto fn_a = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, const GUID &, void **))com_vslot(dev, D12D_CreateCommandAllocator);
-        auto fn_l = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, UINT32, tt::IUnknown *, tt::IUnknown *, const GUID &, void **))com_vslot(dev, D12D_CreateCommandList);
-        auto fn_f = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, UINT32, const GUID &, void **))com_vslot(dev, D12D_CreateFence);
+        auto fn_a = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, const GUID &, void **))com_vslot(dev, D12D_CreateCommandAllocator, false);
+        auto fn_l = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, UINT32, tt::IUnknown *, tt::IUnknown *, const GUID &, void **))com_vslot(dev, D12D_CreateCommandList, false);
+        auto fn_f = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, UINT32, const GUID &, void **))com_vslot(dev, D12D_CreateFence, false);
+        if (!fn_q || !fn_a || !fn_l || !fn_f || !com_vslot(dev, D12D_CreateCommittedResource, false))
+            return false;
 
         D3D12_COMMAND_QUEUE_DESC_ qd = { 0 /* DIRECT */, 0, 0, 0 };
         StackGuid g_q(IID_ID3D12CommandQueue), g_a(IID_ID3D12CommandAllocator),
@@ -1412,6 +1406,7 @@ struct DmlStaging {
         }
         list = static_cast<tt::IUnknown *>(tmp);
         auto fn_close = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(list, D12L_Close);
+        if (!fn_close) return false;
         { tt::AppCall app; (void)fn_close(list); }
 
         tmp = nullptr;
@@ -1440,7 +1435,10 @@ struct DmlStaging {
         tt::IUnknown *&buf = is_upload ? upload : readback;
         UINT64 &cap = is_upload ? up_cap : rb_cap;
         if (buf && cap >= need) return true;
-        if (!dev || !tt_probe_com_slots(dev, { D12D_CreateCommittedResource })) return false;
+        auto fn_cr = (HRESULT (WINAPI *)(tt::IUnknown *, const D3D12_HEAP_PROPERTIES_ *, UINT32,
+                                         const D3D12_RESOURCE_DESC_ *, UINT32, const void *,
+                                         const GUID &, void **))com_vslot(dev, D12D_CreateCommittedResource);
+        if (!fn_cr) return false;
         UINT64 aligned = need < 4096 ? 4096 : need;
         if (aligned <= UINT64_MAX - 255) aligned = (aligned + 255ull) & ~255ull;
         D3D12_HEAP_PROPERTIES_ hp = { is_upload ? 2u /* UPLOAD */ : 3u /* READBACK */, 0, 0, 0, 0 };
@@ -1454,9 +1452,6 @@ struct DmlStaging {
         bd.Layout = 1; /* D3D12_TEXTURE_LAYOUT_ROW_MAJOR */
         UINT32 state = is_upload ? 0xAC3u /* D3D12_RESOURCE_STATE_GENERIC_READ */ : 0x400u /* COPY_DEST */;
         StackGuid g_r(IID_ID3D12Resource);
-        auto fn_cr = (HRESULT (WINAPI *)(tt::IUnknown *, const D3D12_HEAP_PROPERTIES_ *, UINT32,
-                                         const D3D12_RESOURCE_DESC_ *, UINT32, const void *,
-                                         const GUID &, void **))com_vslot(dev, D12D_CreateCommittedResource);
         void *tmp = nullptr;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = fn_cr(dev, &hp, 0, &bd, state, nullptr, g_r, &tmp); }
@@ -1476,11 +1471,11 @@ struct DmlStaging {
     {
         auto fn_close = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(list, D12L_Close);
         auto fn_exec  = (void (WINAPI *)(tt::IUnknown *, UINT32, tt::IUnknown *const *))com_vslot(queue, D12Q_ExecuteCommandLists);
-        auto fn_sig   = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64))com_vslot(queue, D12Q_Signal);
+        auto fn_sig   = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64))com_vslot(queue, D12Q_Signal, false);
         auto fn_val   = (UINT64 (WINAPI *)(tt::IUnknown *))com_vslot(fence, D12F_GetCompletedValue);
-        auto fn_ev    = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, HANDLE))com_vslot(fence, D12F_SetEventOnCompletion);
+        auto fn_ev    = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, HANDLE))com_vslot(fence, D12F_SetEventOnCompletion, false);
         auto fn_wait  = (DWORD (WINAPI *)(HANDLE, DWORD))tt_builtin_lookup("kernel32", "WaitForSingleObject");
-        if (!fn_wait || !ev) return false;
+        if (!fn_close || !fn_exec || !fn_sig || !fn_val || !fn_ev || !fn_wait || !ev) return false;
 
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = fn_close(list); }
@@ -1508,6 +1503,7 @@ struct DmlStaging {
     {
         auto fn_areset = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(alloc, D12A_Reset);
         auto fn_lreset = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, tt::IUnknown *))com_vslot(list, D12L_Reset);
+        if (!fn_areset || !fn_lreset) return false;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = fn_areset(alloc); }
         if (hr < 0) return false;
@@ -1518,6 +1514,7 @@ struct DmlStaging {
     void copy_region(tt::IUnknown *dst, UINT64 dst_off, tt::IUnknown *src, UINT64 src_off, UINT64 bytes)
     {
         auto fn_cp = (void (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64, tt::IUnknown *, UINT64, UINT64))com_vslot(list, D12L_CopyBufferRegion);
+        if (!fn_cp) return;
         { tt::AppCall app; fn_cp(list, dst, dst_off, src, src_off, bytes); }
     }
 };
@@ -2978,8 +2975,8 @@ void DmlCommandRecorder::dispatch_cleanup(void *p)
 static void dml_unwind_unmap_empty(void *p)
 {
     auto *res = static_cast<tt::IUnknown *>(p);
-    if (!res || !tt_probe_com_iface(res, D12R_Unmap + 1, true)) return;
     auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(res, D12R_Unmap);
+    if (!fn_unmap) return;
     D3D12_RANGE r_empty = { 0, 0 };
     tt::AppCall app;
     fn_unmap(res, 0, &r_empty);
@@ -3013,7 +3010,8 @@ static bool stage_readback_inputs(DmlStaging *stg, tt::IUnknown *d3d12_dev,
     if (!stg->exec_and_wait()) return false;
 
     auto fn_map   = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *, void **))com_vslot(stg->readback, D12R_Map);
-    auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(stg->readback, D12R_Unmap);
+    auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(stg->readback, D12R_Unmap, false);
+    if (!fn_map || !fn_unmap) return false;
     D3D12_RANGE r_read = { 0, (SIZE_T)total };
     void *ptr = nullptr;
     HRESULT hr = E_FAIL;
@@ -3068,7 +3066,8 @@ static bool stage_upload_outputs(DmlStaging *stg, tt::IUnknown *d3d12_dev,
     if (!stg->ensure_buf(d3d12_dev, true, total)) return false;
 
     auto fn_map   = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *, void **))com_vslot(stg->upload, D12R_Map);
-    auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(stg->upload, D12R_Unmap);
+    auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(stg->upload, D12R_Unmap, false);
+    if (!fn_map || !fn_unmap) return false;
     D3D12_RANGE r_empty = { 0, 0 };
     void *ptr = nullptr;
     HRESULT hr = E_FAIL;
@@ -3251,9 +3250,8 @@ static WINAPI HRESULT tt_DMLCreateDeviceFromD3D12CommandQueue(tt::IUnknown *d3d1
     if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     GUID iid = {};
     if (!tt_probe_read_guid(riid, &iid)) return E_POINTER;
-    if (!d3d12CommandQueue || !tt_probe_com_iface(d3d12CommandQueue, 8, true)) return E_INVALIDARG;
-
     auto get_dev = (HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, void **))tt_dml::com_vslot(d3d12CommandQueue, 7);
+    if (!get_dev) return E_INVALIDARG;
     tt::IUnknown *d3d12 = nullptr;
     HRESULT hr = E_FAIL;
     { tt_dml::StackGuid d3d12_iid(tt_dml::IID_ID3D12Device); tt::AppCall app; hr = get_dev(d3d12CommandQueue, d3d12_iid, (void **)&d3d12); }

@@ -905,8 +905,12 @@ static WINAPI BOOL tt_Str_SetPtrW(WCHAR **dst, const WCHAR *src)
             return FALSE;
         }
     }
-    mem_free(*dst);
-    *dst = n;
+    void *old = nullptr;
+    if (!tt_peek_ptr(dst, &old) || !tt_poke(dst, n)) {
+        mem_free(n);
+        return FALSE;
+    }
+    mem_free(old);
     return TRUE;
 }
 static WINAPI BOOL tt_Str_SetPtrA(char **dst, const char *src)
@@ -924,8 +928,12 @@ static WINAPI BOOL tt_Str_SetPtrA(char **dst, const char *src)
             return FALSE;
         }
     }
-    mem_free(*dst);
-    *dst = n;
+    void *old = nullptr;
+    if (!tt_peek_ptr(dst, &old) || !tt_poke(dst, n)) {
+        mem_free(n);
+        return FALSE;
+    }
+    mem_free(old);
     return TRUE;
 }
 /* Str_GetPtr: copies into a buffer of n characters; returns chars written incl. NUL, or needed

@@ -90,8 +90,10 @@ class GameBarFactory final : public tt::IActivationFactory {
         tt::IUnknown *eh = nullptr;
         HRESULT qhr = E_NOINTERFACE;
         {
+            GUID iid_eh = IID_IEventHandler_IInspectable;
+            asm volatile("" : "+m"(iid_eh));
             tt::AppCall app;
-            qhr = handler->QueryInterface(IID_IEventHandler_IInspectable, (void **)&eh);
+            qhr = handler->QueryInterface(iid_eh, (void **)&eh);
         }
         if (qhr < 0) return qhr;
         if (!eh || !tt_probe_com_iface(eh, 4, true)) {

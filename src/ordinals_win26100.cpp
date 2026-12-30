@@ -106,13 +106,15 @@ static WINAPI BOOL ord_s32_NTSHChangeNotifyDeregister(ULONG id) { auto fn = TT_B
  * Windows would fault reading Release out of a short or NULL vtable, this answers "bad" */
 static WINAPI BOOL ord_s32_SHIsBadInterfacePtr(const void *pv, UINT cbVtbl)
 {
+    uintptr_t pa = (uintptr_t)pv;
+    if (!pa || pa + sizeof(void *) - 1u < pa) return TRUE;
     const char *vtbl = nullptr;
-    if (!pv || !tt_mem_readable(pv, sizeof vtbl)) return TRUE;
-    memcpy(&vtbl, pv, sizeof vtbl);
-    size_t need = cbVtbl > 3 * sizeof(void *) ? cbVtbl : 3 * sizeof(void *);
-    if (!vtbl || !tt_mem_readable(vtbl, need)) return TRUE;
+    if (!tt_probe_peek_copy(&vtbl, pv, sizeof vtbl) || !vtbl) return TRUE;
+    size_t need = cbVtbl > 3u * sizeof(void *) ? (size_t)cbVtbl : 3u * sizeof(void *);
+    uintptr_t va = (uintptr_t)vtbl;
+    if (va + need - 1u < va || !tt_mem_readable(vtbl, need)) return TRUE;
     const void *release = nullptr;
-    memcpy(&release, vtbl + 2 * sizeof(void *), sizeof release);
+    if (!tt_probe_peek_copy(&release, vtbl + 2u * sizeof(void *), sizeof release)) return TRUE;
     return !release || !tt_mem_readable(release, 1);
 }
 

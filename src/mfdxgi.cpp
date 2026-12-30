@@ -1441,19 +1441,22 @@ HRESULT tt_mf_create_dxgi_buffer(tt::IUnknown *surface, UINT sub, bool bottom_up
 {
     (void)bottom_up;   /* Lock2D returns the top row first either way, as Windows */
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
-    if (!surface || !tt_probe_com_iface(surface, 3, true)) return E_INVALIDARG;
+    void *qi_fn = nullptr;
+    if (!surface || !tt_peek_com_slot(surface, 0, &qi_fn, true)) return E_INVALIDARG;
     void *tex = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = surface->QueryInterface(StackGuid(IID_ID3D11Texture2D), &tex); }
+    {
+        typedef HRESULT (WINAPI *qi_t)(tt::IUnknown *, const GUID &, void **);
+        tt::AppCall app;
+        hr = reinterpret_cast<qi_t>(qi_fn)(surface, StackGuid(IID_ID3D11Texture2D), &tex);
+    }
     if (hr < 0 || !tex) return hr < 0 ? hr : E_NOINTERFACE;
     tt::UnwindUndo tex_undo(tex, unwind_d3d_release);
-    if (!tt_probe_com_iface(tex, 11, false) || !tt_probe_com_iface(tex, 3, true)) { tex_undo.end(); tt::com_release_safe(tt_d3d::unk(tex)); return E_INVALIDARG; }
-    const void *vtbl = nullptr, *getdesc = nullptr;
-    memcpy(&vtbl, tex, sizeof(void *));
-    memcpy(&getdesc, static_cast<const uint8_t *>(vtbl) + 10 * sizeof(void *), sizeof(void *));
-    if (!getdesc || !tt_mem_readable(getdesc, 1)) { tex_undo.end(); tt::com_release_safe(tt_d3d::unk(tex)); return E_INVALIDARG; }
-    D3D11_TEXTURE2D_DESC_ d;
-    { tt::AppCall app; tt_d3d::tex_desc(tex, &d); }
+    void *getdesc = nullptr;
+    if (!tt_peek_com_slot(tex, 10, &getdesc, true)) { tex_undo.end(); tt::com_release_safe(tt_d3d::unk(tex)); return E_INVALIDARG; }
+    typedef void (WINAPI *get_desc_fn)(void *, D3D11_TEXTURE2D_DESC_ *);
+    D3D11_TEXTURE2D_DESC_ d = {};
+    { tt::AppCall app; reinterpret_cast<get_desc_fn>(getdesc)(tex, &d); }
     if (!d.Width || !d.Height) { tex_undo.end(); tt::com_release_safe(tt_d3d::unk(tex)); return MF_E_INVALIDMEDIATYPE; }
     UINT levels = d.MipLevels ? d.MipLevels : 1, mip = sub % levels;
     UINT w = mip_dim(d.Width, mip), h = mip_dim(d.Height, mip);

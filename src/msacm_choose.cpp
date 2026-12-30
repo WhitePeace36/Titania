@@ -122,20 +122,30 @@ MMRESULT list_formats(State &s)
     std::vector<BYTE> buf(max);
     if ((s.c->fdwEnum & (FE_CONVERT | FE_SUGGEST)) == (FE_CONVERT | FE_SUGGEST)) return INVALFLAG;
     if (s.c->fdwEnum & FE_NEEDS_REF) {
-        if (!s.c->pwfxEnum || !tt_mem_readable(s.c->pwfxEnum, 16)) return INVALPARAM;
+        const void *pwfx_enum = s.c->pwfxEnum;
+        BYTE hdr[18] = {};
+        if (!pwfx_enum || !tt_peek_copy(hdr, pwfx_enum, 16)) return INVALPARAM;
         /* WFORMATTAG..WBITSPERSAMPLE only read PCMWAVEFORMAT's 16 bytes; only CONVERT/SUGGEST inspect cbSize */
-        size_t n = 16;
         if (s.c->fdwEnum & (FE_CONVERT | FE_SUGGEST)) {
             WORD tag = 0, cb = 0;
-            memcpy(&tag, s.c->pwfxEnum, 2);
+            memcpy(&tag, hdr, 2);
             if (tag != 1 /* PCM: no cbSize */) {
-                if (!tt_mem_readable(s.c->pwfxEnum, 18)) return INVALPARAM;
-                memcpy(&cb, (BYTE *)s.c->pwfxEnum + 16, 2);
-                n = 18 + (size_t)cb;
-                if (!tt_mem_readable(s.c->pwfxEnum, n)) return INVALPARAM;
+                if (!tt_peek_copy(hdr + 16, (const BYTE *)pwfx_enum + 16, 2)) return INVALPARAM;
+                memcpy(&cb, hdr + 16, 2);
+                size_t n = 18 + (size_t)cb;
+                if (!tt_mem_readable(pwfx_enum, n)) return INVALPARAM;
+                size_t head_take = 18 < max ? 18 : max;
+                memcpy(buf.data(), hdr, head_take);
+                if (cb && max > 18) {
+                    size_t extra_take = (size_t)cb < (max - 18) ? (size_t)cb : (max - 18);
+                    if (!tt_peek_copy(buf.data() + 18, (const BYTE *)pwfx_enum + 18, extra_take)) return INVALPARAM;
+                }
+            } else {
+                memcpy(buf.data(), hdr, 16 < max ? 16 : max);
             }
+        } else {
+            memcpy(buf.data(), hdr, 16 < max ? 16 : max);
         }
-        memcpy(buf.data(), s.c->pwfxEnum, n < max ? n : max);
     }
     FMTDETAILS d = {};
     d.cbStruct = sizeof d; d.pwfx = buf.data(); d.cbwfx = max;
@@ -220,14 +230,14 @@ MMRESULT accept(HWND d, State &s)
     if (i >= s.entries.size()) return NOTPOSSIBLE;   /* an item the dialog did not add (hook or app template) */
     const Entry &e = s.entries[i];
     if (s.c->cbwfx < e.wfx.size()) return NOTPOSSIBLE;
-    if (!tt_mem_writable(s.c->pwfx, e.wfx.size())) return INVALPARAM;
-    memcpy(s.c->pwfx, e.wfx.data(), e.wfx.size());
+    void *pwfx_out = s.c->pwfx;
+    if (!tt_mem_writable(pwfx_out, e.wfx.size()) || !tt_poke_copy(pwfx_out, e.wfx.data(), e.wfx.size())) return INVALPARAM;
     for (auto &t : s.tags) if (t.tag == e.tag) { wcopy_unaligned(s.c->szTag, t.name, 48); break; }
     wcopy_unaligned(s.c->szItem, e.text, 128);
     /* shortcut: named formats (the registry list behind CMB_CUSTOM) are not kept, the name is empty; add them if an app needs one */
     if (s.c->pszName && s.c->cchName) {
-        if (!tt_mem_writable(s.c->pszName, sizeof(WCHAR))) return INVALPARAM;
-        s.c->pszName[0] = 0;
+        WCHAR z = 0;
+        if (!tt_mem_writable(s.c->pszName, sizeof(WCHAR)) || !tt_poke_copy(s.c->pszName, &z, sizeof(z))) return INVALPARAM;
     }
     return NOERROR_;
 }
@@ -356,9 +366,11 @@ MMRESULT format_choose(CHOOSE<WCHAR> *c, bool ansi, const char *ansi_tpl = nullp
     State s{ c, {}, {}, {} };
     if ((c->fdwStyle & S_INIT) && c->cbwfx) {
         size_t cap = c->cbwfx < 65536u ? (size_t)c->cbwfx : 65536u;
-        if (!tt_mem_readable(c->pwfx, cap)) return INVALPARAM;
+        const void *pwfx_in = c->pwfx;
+        if (!pwfx_in || !tt_mem_readable(pwfx_in, cap)) return INVALPARAM;
+        if (!tt::try_vec_grow(s.init_wfx, cap)) return NOMEM;
         s.init_wfx.resize(cap);
-        memcpy(s.init_wfx.data(), c->pwfx, cap);
+        if (!tt_peek_copy(s.init_wfx.data(), pwfx_in, cap)) return INVALPARAM;
     }
     if (MMRESULT r = list_formats(s)) return r;
     INT_PTR r;

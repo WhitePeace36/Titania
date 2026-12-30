@@ -90,27 +90,34 @@ extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_peek_copy_ms(void 
 }
 WINAPI __attribute__((no_stack_protector)) bool tt_probe_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy_ms(dst, src, n, nullptr); }
 WINAPI __attribute__((no_stack_protector)) bool tt_probe_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy_ms(dst, src, n, nullptr); }
+static inline __attribute__((always_inline)) bool peek_iunk_slot(const void *p, size_t slot, void **fn_out)
+{
+    uintptr_t oa = (uintptr_t)p;
+    if (!oa || oa + sizeof(void *) - 1u < oa) return false;
+    void *vtbl = nullptr;
+    if (!tt_probe_peek_copy(&vtbl, p, sizeof(void *)) || !vtbl) return false;
+    uintptr_t va = (uintptr_t)vtbl;
+    constexpr size_t vbytes = 3u * sizeof(void *);
+    if (va + vbytes - 1u < va || !tt_mem_readable(vtbl, vbytes)) return false;
+    void *fn = nullptr;
+    if (!tt_probe_peek_copy(&fn, static_cast<const uint8_t *>(vtbl) + slot * sizeof(void *), sizeof(void *))) return false;
+    if (!tt_code_callable(fn)) return false;
+    *fn_out = fn;
+    return true;
+}
 extern "C" WINAPI __attribute__((no_stack_protector)) void tt_com_release_safe_ms(void *p)
 {
-    if (!p || !tt_probe_com_iface(p, 3, false)) return;
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, p, sizeof(void *));
-    const void *rel = nullptr;
-    memcpy(&rel, static_cast<const uint8_t *>(vtbl) + 2 * sizeof(void *), sizeof(void *));
-    if (!tt_code_callable(rel)) return;
+    void *rel = nullptr;
+    if (!peek_iunk_slot(p, 2u, &rel)) return;
     tt::AppCall app;
-    reinterpret_cast<ULONG (WINAPI *)(void *)>(const_cast<void *>(rel))(p);
+    reinterpret_cast<ULONG (WINAPI *)(void *)>(rel)(p);
 }
 extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_com_addref_safe_ms(void *p)
 {
-    if (!p || !tt_probe_com_iface(p, 3, false)) return false;
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, p, sizeof(void *));
-    const void *ar = nullptr;
-    memcpy(&ar, static_cast<const uint8_t *>(vtbl) + sizeof(void *), sizeof(void *));
-    if (!tt_code_callable(ar)) return false;
+    void *ar = nullptr;
+    if (!peek_iunk_slot(p, 1u, &ar)) return false;
     tt::AppCall app;
-    reinterpret_cast<ULONG (WINAPI *)(void *)>(const_cast<void *>(ar))(p);
+    reinterpret_cast<ULONG (WINAPI *)(void *)>(ar)(p);
     return true;
 }
 extern "C" WINAPI bool tt_can_alloc_hw_slow_ms(size_t bytes) noexcept

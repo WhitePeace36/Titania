@@ -945,7 +945,7 @@ static LONG connect_impl(SCARDCONTEXT_ hContext, const std::string &reader, DWOR
     SCARDHANDLE_ h = card->handle;
     g_cards[h] = card;
     pthread_mutex_unlock(&g_scard_lock);
-    if (!tt_poke(phCard, h) || (pdwActiveProtocol && !tt_poke(pdwActiveProtocol, (DWORD)pproto))) {
+    if ((pdwActiveProtocol && !tt_poke(pdwActiveProtocol, (DWORD)pproto)) || !tt_poke(phCard, h)) {
         unsigned long disc_pcard = 0;
         pthread_mutex_lock(&g_scard_lock);
         auto it = g_cards.find(h);

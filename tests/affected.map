@@ -24612,3 +24612,26 @@ src/richedit.cpp                      ^test_h52_p0_uni1_2_1440\b
 src/p2_web_ext.cpp                    ^test_h52_p0_uni1_2_1440\b
 src/propsys.cpp                       ^test_h52_p0_uni1_2_1440\b
 tests/test_h52_p0_uni1_2_1440.c       ^test_h52_p0_uni1_2_1440\b
+# test_h52_p0_av1_3_1440: Bug Hunt 52 P0+P1 H52-AV-01/02/03/06/08 + H52-ABI-03/07
+src/ntdll_rtl_ext.cpp                  ^test_h52_p0_av1_3_1440\b
+src/mfsession.cpp                      ^test_h52_p0_av1_3_1440\b
+src/mfdxgi.cpp                         ^test_h52_p0_av1_3_1440\b
+src/mfsource.cpp                       ^test_h52_p0_av1_3_1440\b
+src/directml.cpp                       ^test_h52_p0_av1_3_1440\b
+src/dstorage.cpp                       ^test_h52_p0_av1_3_1440\b
+src/fusion.cpp                         ^test_h52_p0_av1_3_1440\b
+src/wic.cpp                            ^test_h52_p0_av1_3_1440\b
+src/ordinals_win26100.cpp              ^test_h52_p0_av1_3_1440\b
+src/crypt_cert.cpp                     ^test_h52_p0_av1_3_1440\b
+src/msacm_choose.cpp                   ^test_h52_p0_av1_3_1440\b
+src/msvfw32.cpp                        ^test_h52_p0_av1_3_1440\b
+src/p2_inst_ext.cpp                    ^test_h52_p0_av1_3_1440\b
+src/p4_com_classes.cpp                 ^test_h52_p0_av1_3_1440\b
+src/mfbuffer.cpp                       ^test_h52_p0_av1_3_1440\b
+src/winscard.cpp                       ^test_h52_p0_av1_3_1440\b
+src/dpa.cpp                            ^test_h52_p0_av1_3_1440\b
+src/winrt_gamebar.cpp                  ^test_h52_p0_av1_3_1440\b
+src/p3_kernel_sat.cpp                  ^test_h52_p0_av1_3_1440\b
+src/ntdll_obj.cpp                      ^test_h52_p0_av1_3_1440\b
+src/shobj.cpp                          ^test_h52_p0_av1_3_1440\b
+tests/test_h52_p0_av1_3_1440.c         ^test_h52_p0_av1_3_1440\b

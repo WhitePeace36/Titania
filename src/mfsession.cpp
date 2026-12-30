@@ -6097,23 +6097,27 @@ static WINAPI HRESULT tt_MFCreateMediaSession(IMFAttributes_ *config, IMFMediaSe
 static WINAPI HRESULT tt_MFGetService(tt::IUnknown *obj, const GUID *service, const GUID *iid, void **out)
 {
     if (!obj) return E_POINTER;
-    if (!tt_probe_com_iface(obj, 3, true)) {
+    void *qi_fn = nullptr;
+    if (!tt_peek_com_slot(obj, 0, &qi_fn, true)) {
         if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr;
         return (!service || !iid) ? E_INVALIDARG : E_POINTER;
     }
     IMFGetService_ *gs = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = obj->QueryInterface(StackGuid(IID_IMFGetService), (void **)&gs); }
+    {
+        typedef HRESULT (WINAPI *qi_t)(tt::IUnknown *, const GUID &, void **);
+        tt::AppCall app;
+        hr = reinterpret_cast<qi_t>(qi_fn)(obj, StackGuid(IID_IMFGetService), (void **)&gs);
+    }
     if (hr < 0 || !gs) return hr < 0 ? hr : MF_E_UNSUPPORTED_SERVICE;
     tt::CallRefs refs;
     refs.hold(gs, [](void *p) { tt::com_release_safe(static_cast<IMFGetService_ *>(p)); });
-    if (!tt_probe_com_iface(gs, 4, true)) return E_UNEXPECTED_;
+    void *get_svc = nullptr;
+    if (!tt_peek_com_slot(gs, 3, &get_svc, true)) return E_UNEXPECTED_;
     typedef HRESULT (WINAPI *get_svc_fn)(IMFGetService_ *, const GUID *, const GUID *, void **);
-    void **vtbl = nullptr;
-    memcpy(&vtbl, gs, sizeof(vtbl));
     {
         tt::AppCall app;
-        hr = ((get_svc_fn)vtbl[3])(gs, service, iid, out);
+        hr = reinterpret_cast<get_svc_fn>(get_svc)(gs, service, iid, out);
     }
     return hr;
 }

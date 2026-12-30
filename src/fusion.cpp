@@ -15,6 +15,7 @@
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/dir_rm.h"
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
@@ -333,13 +334,8 @@ static inline void wr_ptr(void *p, const void *v) { memcpy(p, &v, sizeof v); }
 
 static bool com_slot_readable(const void *obj, size_t slot)
 {
-    if (!obj || !tt_mem_readable(obj, sizeof(void *))) return false;
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, obj, sizeof(vtbl));
-    if (!vtbl || !tt_mem_readable(vtbl, (slot + 1) * sizeof(void *))) return false;
-    const void *fn = nullptr;
-    memcpy(&fn, (const uint8_t *)vtbl + slot * sizeof(void *), sizeof(fn));
-    return fn && tt_code_callable(fn);
+    void *fn = nullptr;
+    return tt_peek_com_slot(obj, slot, &fn, false);
 }
 
 static HRESULT safe_qi(const GUID &iid, void **out, void *self, tt::IUnknown *unk,
@@ -1126,7 +1122,7 @@ class ApplicationContextImpl final : public tt::Com<ApplicationContextImpl, IApp
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
                 IAssemblyName_ *old = p;
                 delete this;
-                if (old && com_slot_readable(old, 2)) { tt::AppCall app; old->Release(); }
+                if (old) tt::com_release_safe(old);
             }
         }
     };
@@ -1167,8 +1163,9 @@ class ApplicationContextImpl final : public tt::Com<ApplicationContextImpl, IApp
         {
             if (!ppAssemblyName || !tt_mem_writable(ppAssemblyName, sizeof(void *))) return E_INVALIDARG;
             IAssemblyName_ *p = name_ ? name_->p : nullptr;
-            if (!p || !com_slot_readable(p, 1)) { wr_ptr(ppAssemblyName, nullptr); return E_FAIL; }
-            { tt::AppCall app; p->AddRef(); }
+            void *ar = nullptr;
+            if (!p || !tt_peek_com_slot(p, 1, &ar, false)) { wr_ptr(ppAssemblyName, nullptr); return E_FAIL; }
+            { tt::AppCall app; reinterpret_cast<ULONG (WINAPI *)(void *)>(ar)(p); }
             if (!tt_poke_copy(ppAssemblyName, &p, sizeof p)) {
                 tt::com_release_safe(p);
                 return E_POINTER;
@@ -1223,11 +1220,12 @@ public:
 
     HRESULT WINAPI SetContextNameObject(IAssemblyName_ *pName) override
     {
-        if (pName && (!com_slot_readable(pName, 1) || !com_slot_readable(pName, 2))) return E_POINTER;
+        void *ar = nullptr;
+        if (pName && (!tt_peek_com_slot(pName, 1, &ar, false) || !com_slot_readable(pName, 2))) return E_POINTER;
         tt::SelfPin<ApplicationContextImpl> self_pin(this);
         NameRef next;
         if (pName) {
-            { tt::AppCall app; pName->AddRef(); }
+            { tt::AppCall app; reinterpret_cast<ULONG (WINAPI *)(void *)>(ar)(pName); }
             NameBox *raw = new (std::nothrow) NameBox(pName);
             if (!raw) { tt::com_release_safe(pName); return E_OUTOFMEMORY; }
             next = NameRef(raw);
@@ -1257,10 +1255,11 @@ public:
             NameRef cur(b);
             tt::UnwindUndo cur_undo(b, [](void *p) { ((NameBox *)p)->unpin(); });
             if (n) {
-                if (!com_slot_readable(n, 1)) {
+                void *ar = nullptr;
+                if (!tt_peek_com_slot(n, 1, &ar, false)) {
                     hr = E_FAIL;
                 } else {
-                    { tt::AppCall app; n->AddRef(); }
+                    { tt::AppCall app; reinterpret_cast<ULONG (WINAPI *)(void *)>(ar)(n); }
                     if (!tt_poke_copy(ppName, &n, sizeof(n))) {
                         tt::com_release_safe(n);
                         hr = E_POINTER;
@@ -1382,13 +1381,14 @@ public:
             if (!tt_mem_writable(ppAsmOut, sizeof(void *))) return E_POINTER;
             wr_ptr(ppAsmOut, nullptr);
         }
-        if (!pName || !com_slot_readable(pName, 1) || !com_slot_readable(pName, 2)) return E_INVALIDARG;
+        void *ar = nullptr;
+        if (!pName || !tt_peek_com_slot(pName, 1, &ar, false) || !com_slot_readable(pName, 2)) return E_INVALIDARG;
         std::u16string url;
         if (!pwzAsmURL || !tt_read_guest_wstr(pwzAsmURL, url) || url.empty()) return E_INVALIDARG;
 
         tt::SelfPin<ApplicationContextImpl> self_pin(this);
 
-        { tt::AppCall app; pName->AddRef(); }
+        { tt::AppCall app; reinterpret_cast<ULONG (WINAPI *)(void *)>(ar)(pName); }
         NameBox *raw = new (std::nothrow) NameBox(pName);
         if (!raw) { tt::com_release_safe(pName); return E_OUTOFMEMORY; }
         NameRef ref(raw);
@@ -2323,10 +2323,11 @@ public:
             impl->Release();
             return true;
         }
-        if (!com_slot_readable(iface, 4)) return false;
+        void *gp = nullptr;
+        if (!tt_peek_com_slot(iface, 4, &gp, false)) return false;
         auto get_prop = [&](DWORD id, void *pv, DWORD *pcb) -> HRESULT {
             tt::AppCall app;
-            return iface->GetProperty(id, pv, pcb);
+            return reinterpret_cast<HRESULT (WINAPI *)(IAssemblyName_ *, DWORD, void *, DWORD *)>(gp)(iface, id, pv, pcb);
         };
         WCHAR buf[512] = {};
         auto copy_wbuf_clamped = [](const WCHAR *src, DWORD cb_bytes, std::u16string &out) -> bool {
@@ -4680,7 +4681,8 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
              pAppCtx, pName, pAsmParent, pwzRuntimeVersion, ppNamePostPolicy, pvReserved);
     if (!ppNamePostPolicy || !tt_mem_writable(ppNamePostPolicy, sizeof(void *))) return E_INVALIDARG;
     wr_ptr(ppNamePostPolicy, nullptr);
-    if (!com_slot_readable(pAppCtx, 6)) return E_INVALIDARG;
+    void *ctx_get_fn = nullptr;
+    if (!tt_peek_com_slot(pAppCtx, 6, &ctx_get_fn, false)) return E_INVALIDARG;
     if (!com_slot_readable(pName, 0) || !com_slot_readable(pName, 4)) return E_INVALIDARG;
     if (pvReserved != nullptr) return E_INVALIDARG;
 
@@ -4736,8 +4738,9 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
             static const char16_t kAppBase[8] = u"APPBASE";
             memcpy(q->key, kAppBase, sizeof(kAppBase));
             q->cb = 0;
+            typedef HRESULT (WINAPI *ctx_get_t)(IApplicationContext_ *, const WCHAR *, void *, DWORD *, DWORD);
             HRESULT hr_base;
-            { tt::AppCall app; hr_base = pAppCtx->Get(q->key, nullptr, &q->cb, 0); }
+            { tt::AppCall app; hr_base = reinterpret_cast<ctx_get_t>(ctx_get_fn)(pAppCtx, q->key, nullptr, &q->cb, 0); }
             DWORD cb_base = q->cb;
             std::u16string base;
             if ((hr_base == S_OK || hr_base == HR_INSUFFICIENT_BUFFER) &&
@@ -4748,7 +4751,11 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
                     tt::UnwindUndo w_u(wbuf, [](void *p) { tt_heap_free(p); });
                     q->cb = (DWORD)(nchars * sizeof(WCHAR));
                     HRESULT hr_rd = E_FAIL;
-                    if (com_slot_readable(pAppCtx, 6)) { tt::AppCall app; hr_rd = pAppCtx->Get(q->key, wbuf, &q->cb, 0); }
+                    void *ctx_get_fn2 = nullptr;
+                    if (tt_peek_com_slot(pAppCtx, 6, &ctx_get_fn2, false)) {
+                        tt::AppCall app;
+                        hr_rd = reinterpret_cast<ctx_get_t>(ctx_get_fn2)(pAppCtx, q->key, wbuf, &q->cb, 0);
+                    }
                     DWORD cb_read = q->cb;
                     if (hr_rd == S_OK && cb_read >= sizeof(WCHAR)) {
                         size_t wchars = std::min<size_t>(nchars - 1, cb_read / sizeof(WCHAR));
