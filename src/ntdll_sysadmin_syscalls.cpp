@@ -25,6 +25,7 @@
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 extern HANDLE tt_handle_alloc_counted(tt_object *o, DWORD access, bool inherit, bool counted);
 extern bool tt_object_is_permanent(tt_object *o);
+extern void tt_object_set_permanent(tt_object *o, bool on);
 #include "nls.h"
 #include "nt_internal.h"
 #include "util/guest_copy.h"
@@ -1540,6 +1541,7 @@ static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, 
     if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
     bool poked = tt_poke_copy(out, &h, sizeof h);
     if (!poked) tt_handle_close_if(h, o);
+    else if (attrs & 0x10u /* OBJ_PERMANENT */) tt_object_set_permanent(o, true);
     tt_object_release(o);
     return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
@@ -1595,6 +1597,7 @@ static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, c
     if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
     bool poked = tt_poke_copy(out, &h, sizeof h);
     if (!poked) tt_handle_close_if(h, o);
+    else if (attrs & 0x10u /* OBJ_PERMANENT */) tt_object_set_permanent(o, true);
     tt_object_release(o);
     return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
@@ -1633,6 +1636,9 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
     ULONG attrs = 0;
     if (!probe_opt_oa_name(oa, &name, &st, KIND_CPU_PARTITION, &sd, &attrs)) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
+    if ((attrs & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061;
+    if (access & ~0xF31F0003u) return ST_ACCESS_DENIED;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
     const bool ci = (attrs & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
@@ -1713,6 +1719,7 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
         pthread_mutex_unlock(&g_cpu_part_mu);
         bool poked = tt_poke_copy(out, &h, sizeof h);
         if (!poked) tt_handle_close_if(h, o);
+        else if (attrs & 0x10u /* OBJ_PERMANENT */) tt_object_set_permanent(o, true);
         tt_object_release(o);
         return poked ? ST_OK : ST_ACCESS_VIOLATION;
     }

@@ -57,6 +57,98 @@ static CDECL int32_t tt_clock(void)
  * left a stale upper half, and _get_timezone/_get_dstbias wrote 8 bytes into a 4-byte long) */
 int32_t tt_crt::crt_timezone = 28800, tt_crt::crt_dstbias = -3600, tt_crt::crt_daylight = 1;
 static char crt_tzname0[64] = "PST", crt_tzname1[64] = "PDT"; char *tt_crt::crt_tzname[2] = { crt_tzname0, crt_tzname1 };
+#ifndef __x86_64__
+#include <sys/mman.h>
+struct CrtTzCells {
+    int32_t timezone;
+    int32_t dstbias;
+    int32_t daylight;
+    char *tzname[2];
+    char tzname0[64];
+    char tzname1[64];
+};
+static CrtTzCells *g_crt_tz_cells;
+static CrtTzCells *crt_tz_cells_alloc(void)
+{
+    auto *p = static_cast<CrtTzCells *>(tt_heap_alloc(sizeof(CrtTzCells), true));
+    if (!p) return nullptr;
+    p->timezone = __atomic_load_n(&crt_timezone, __ATOMIC_RELAXED);
+    p->dstbias = __atomic_load_n(&crt_dstbias, __ATOMIC_RELAXED);
+    p->daylight = __atomic_load_n(&crt_daylight, __ATOMIC_RELAXED);
+    memcpy(p->tzname0, crt_tzname0, sizeof p->tzname0);
+    memcpy(p->tzname1, crt_tzname1, sizeof p->tzname1);
+    p->tzname[0] = p->tzname0;
+    p->tzname[1] = p->tzname1;
+    CrtTzCells *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_crt_tz_cells, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return expected;
+    }
+    crt_tzname[0] = p->tzname0;
+    crt_tzname[1] = p->tzname1;
+    return p;
+}
+static inline CrtTzCells *crt_tz_cells(void)
+{
+    CrtTzCells *c = __atomic_load_n(&g_crt_tz_cells, __ATOMIC_ACQUIRE);
+    return __builtin_expect(c != nullptr, 1) ? c : crt_tz_cells_alloc();
+}
+static inline int32_t *tz_timezone_ptr(void) { CrtTzCells *c = crt_tz_cells(); return c ? &c->timezone : &crt_timezone; }
+static inline int32_t *tz_dstbias_ptr(void) { CrtTzCells *c = crt_tz_cells(); return c ? &c->dstbias : &crt_dstbias; }
+static inline int32_t *tz_daylight_ptr(void) { CrtTzCells *c = crt_tz_cells(); return c ? &c->daylight : &crt_daylight; }
+static inline char **tz_name_arr(void) { CrtTzCells *c = crt_tz_cells(); return c ? c->tzname : crt_tzname; }
+static inline char *tz_name0_buf(void) { CrtTzCells *c = crt_tz_cells(); return c ? c->tzname0 : crt_tzname0; }
+static inline char *tz_name1_buf(void) { CrtTzCells *c = crt_tz_cells(); return c ? c->tzname1 : crt_tzname1; }
+static CDECL int32_t *tt_i386_timezone(void) { CrtTzCells *c = crt_tz_cells(); return c ? &c->timezone : nullptr; }
+static CDECL int32_t *tt_i386_daylight(void) { CrtTzCells *c = crt_tz_cells(); return c ? &c->daylight : nullptr; }
+static CDECL int32_t *tt_i386_dstbias(void) { CrtTzCells *c = crt_tz_cells(); return c ? &c->dstbias : nullptr; }
+static CDECL char **tt_i386_tzname(void) { CrtTzCells *c = crt_tz_cells(); return c ? c->tzname : nullptr; }
+template <crt_dll D> static CDECL int tt_i386_get_timezone(int32_t *v)
+{
+    if (!v) return crt_refuse<D>();
+    CrtTzCells *c = crt_tz_cells();
+    if (!c) { errno = ENOMEM; return ENOMEM; }
+    *v = c->timezone;
+    return 0;
+}
+template <crt_dll D> static CDECL int tt_i386_get_daylight(int32_t *v)
+{
+    if (!v) return crt_refuse<D>();
+    CrtTzCells *c = crt_tz_cells();
+    if (!c) { errno = ENOMEM; return ENOMEM; }
+    *v = c->daylight;
+    return 0;
+}
+template <crt_dll D> static CDECL int tt_i386_get_dstbias(int32_t *v)
+{
+    if (!v) return crt_refuse<D>();
+    CrtTzCells *c = crt_tz_cells();
+    if (!c) { errno = ENOMEM; return ENOMEM; }
+    *v = c->dstbias;
+    return 0;
+}
+template <crt_dll D> static CDECL int tt_i386_get_tzname(size_t *ret, char *buf, size_t n, int i)
+{
+    if (!buf != !n) return crt_refuse<D>();
+    if (buf) buf[0] = 0;
+    if (!ret || i < 0 || i > 1) return crt_refuse<D>();
+    CrtTzCells *c = crt_tz_cells();
+    if (!c) { errno = ENOMEM; return ENOMEM; }
+    size_t l = strlen(c->tzname[i]) + 1;
+    *ret = l;
+    if (!buf) return 0;
+    if (n < l) return ERANGE;
+    memcpy(buf, c->tzname[i], l);
+    return 0;
+}
+#else
+static inline int32_t *tz_timezone_ptr(void) { return &crt_timezone; }
+static inline int32_t *tz_dstbias_ptr(void) { return &crt_dstbias; }
+static inline int32_t *tz_daylight_ptr(void) { return &crt_daylight; }
+static inline char **tz_name_arr(void) { return crt_tzname; }
+static inline char *tz_name0_buf(void) { return crt_tzname0; }
+static inline char *tz_name1_buf(void) { return crt_tzname1; }
+#endif
 static pthread_rwlock_t crt_tz_lock = PTHREAD_RWLOCK_INITIALIZER;
 static int crt_tz_ready;          /* _tzset ran once */
 static bool crt_tz_env;           /* the zone came from TZ: US rules */
@@ -84,9 +176,11 @@ static void tz_read_locked(void)
     WCHAR *we = env_dup_for((const WCHAR *)u"TZ", false);   /* the CRT's table, as getenv (order: crt_tz_lock, crt_env_lock) */
     char *e = we ? tt_w2u(we, -1) : nullptr;
     free(we);
+    int32_t *p_tz = tz_timezone_ptr(), *p_dl = tz_daylight_ptr(), *p_db = tz_dstbias_ptr();
+    char *n0 = tz_name0_buf(), *n1 = tz_name1_buf();
     if (e && *e) {
         __atomic_store_n(&crt_tz_env, true, __ATOMIC_RELAXED);
-        snprintf(crt_tzname0, sizeof crt_tzname0, "%.3s", e);
+        snprintf(n0, 64, "%.3s", e);
         const char *p = e + strnlen(e, 3);            /* Windows steps over 3 characters even past a shorter string's end */
         char minus = *p;
         if (minus == '-') p++;
@@ -100,9 +194,13 @@ static void tz_read_locked(void)
                 while (*p >= '0' && *p <= '9') p++;
             }
         }
-        __atomic_store_n(&crt_timezone, (int32_t)(minus == '-' ? 0u - tz : tz), __ATOMIC_RELAXED);
-        __atomic_store_n(&crt_daylight, (int32_t)(signed char)*p, __ATOMIC_RELAXED);   /* the character itself, as the CRT stores it */
-        if (*p) snprintf(crt_tzname1, sizeof crt_tzname1, "%.3s", p); else crt_tzname1[0] = 0;
+        int32_t new_tz = (int32_t)(minus == '-' ? 0u - tz : tz);
+        int32_t new_dl = (int32_t)(signed char)*p;
+        __atomic_store_n(p_tz, new_tz, __ATOMIC_RELAXED);
+        __atomic_store_n(p_dl, new_dl, __ATOMIC_RELAXED);   /* the character itself, as the CRT stores it */
+        if (p_tz != &crt_timezone) __atomic_store_n(&crt_timezone, new_tz, __ATOMIC_RELAXED);
+        if (p_dl != &crt_daylight) __atomic_store_n(&crt_daylight, new_dl, __ATOMIC_RELAXED);
+        if (*p) snprintf(n1, 64, "%.3s", p); else n1[0] = 0;
     } else {
         typedef DWORD (WINAPI *gtzi_t)(crt_tzi *);
         static gtzi_t gtzi;
@@ -113,11 +211,14 @@ static void tz_read_locked(void)
             if (z.StandardDate.wMonth) new_tz += z.StandardBias * 60;
             int32_t new_dl = (z.DaylightDate.wMonth && z.DaylightBias) ? 1 : 0;
             int32_t new_db = new_dl ? (z.DaylightBias - z.StandardBias) * 60 : 0;
-            __atomic_store_n(&crt_timezone, new_tz, __ATOMIC_RELAXED);
-            __atomic_store_n(&crt_daylight, new_dl, __ATOMIC_RELAXED);
-            __atomic_store_n(&crt_dstbias, new_db, __ATOMIC_RELAXED);
-            tz_name(crt_tzname0, z.StandardName);
-            tz_name(crt_tzname1, z.DaylightName);
+            __atomic_store_n(p_tz, new_tz, __ATOMIC_RELAXED);
+            __atomic_store_n(p_dl, new_dl, __ATOMIC_RELAXED);
+            __atomic_store_n(p_db, new_db, __ATOMIC_RELAXED);
+            if (p_tz != &crt_timezone) __atomic_store_n(&crt_timezone, new_tz, __ATOMIC_RELAXED);
+            if (p_dl != &crt_daylight) __atomic_store_n(&crt_daylight, new_dl, __ATOMIC_RELAXED);
+            if (p_db != &crt_dstbias) __atomic_store_n(&crt_dstbias, new_db, __ATOMIC_RELAXED);
+            tz_name(n0, z.StandardName);
+            tz_name(n1, z.DaylightName);
         }
         __atomic_store_n(&crt_tz_env, false, __ATOMIC_RELEASE);
     }
@@ -146,11 +247,11 @@ static tz_snap tz_snapshot(bool need_name = false, bool dst_name = false)
     tt::ScopedRdLock rl(crt_tz_lock);
     tz_snap s;
     s.env = crt_tz_env;
-    s.timezone = crt_timezone;
-    s.dstbias = crt_dstbias;
-    s.daylight = crt_daylight;
+    s.timezone = *tz_timezone_ptr();
+    s.dstbias = *tz_dstbias_ptr();
+    s.daylight = *tz_daylight_ptr();
     if (need_name) {
-        const char *src = crt_tzname[dst_name ? 1 : 0];
+        const char *src = tz_name_arr()[dst_name ? 1 : 0];
         if (src) snprintf(s.name, sizeof s.name, "%s", src);
         else s.name[0] = 0;
     } else s.name[0] = 0;
@@ -320,7 +421,27 @@ void tt_crt_zone_changed(void)
     __atomic_store_n(&ftime_dst_cache, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_crt_host_tz_cache, 0, __ATOMIC_SEQ_CST);
 }
-static __thread ms_tm tm_buf;
+static pthread_key_t g_tm_buf_key;
+static pthread_once_t g_tm_buf_once = PTHREAD_ONCE_INIT;
+static bool g_tm_buf_ready = false;
+static __thread ms_tm *tls_tm_buf;
+static void tm_buf_dtor(void *p) { tls_tm_buf = NULL; tt_heap_free(p); }
+static void tm_buf_key_init(void) { g_tm_buf_ready = (pthread_key_create(&g_tm_buf_key, tm_buf_dtor) == 0); }
+static CDECL __attribute__((noinline, cold)) ms_tm *tm_buf_alloc_cold(void)
+{
+    pthread_once(&g_tm_buf_once, tm_buf_key_init);
+    if (!g_tm_buf_ready) { errno = ENOMEM; return NULL; }
+    ms_tm *p = (ms_tm *)tt_heap_alloc(sizeof(ms_tm), true);
+    if (!p) { errno = ENOMEM; return NULL; }
+    if (pthread_setspecific(g_tm_buf_key, p) != 0) { tt_heap_free(p); errno = ENOMEM; return NULL; }
+    tls_tm_buf = p;
+    return p;
+}
+static inline ms_tm *tm_buf_get(void)
+{
+    ms_tm *p = tls_tm_buf;
+    return __builtin_expect(p != NULL, 1) ? p : tm_buf_alloc_cold();
+}
 static CDECL __attribute__((noinline, cold)) int crt_set_einval_cold(void) { errno = EINVAL; return CRT_EINVAL; }
 static CDECL __attribute__((noinline, cold)) int crt_einval_cold(void) { return crt_einval(); }
 template <crt_dll D> static CDECL __attribute__((noinline, cold)) int crt_refuse_cold(void) { return crt_refuse<D>(); }
@@ -361,14 +482,14 @@ static CDECL TT_NOSP ms_tm *crt_gmtime_range(int64_t t, int64_t min_t, int64_t m
 static const int64_t UCRT_GMTIME_MIN = -43200LL;
 static const int64_t MSVCRT_GMTIME64_MAX = 0x793406FFFLL + 46800LL;   /* 32535291599LL: 3001-01-01 20:59:59 UTC */
 static const int64_t UCRT_GMTIME64_MAX = 0x793406FFFLL + 1605600LL;
-template <crt_dll D> static CDECL TT_NOSP ms_tm *localtime64_(const int64_t *t) { if (__builtin_expect(!t, 0)) { crt_refuse_cold<D>(); return NULL; } return crt_time_conv_ms(*t, MAX_TIME64, true, &tm_buf); }
-CDECL TT_NOSP ms_tm *tt_crt::tt__localtime64(const int64_t *t) { if (__builtin_expect(!t, 0)) { crt_einval_cold(); return NULL; } return crt_time_conv_ms(*t, MAX_TIME64, true, &tm_buf); }
+template <crt_dll D> static CDECL TT_NOSP ms_tm *localtime64_(const int64_t *t) { if (__builtin_expect(!t, 0)) { crt_refuse_cold<D>(); return NULL; } ms_tm *b = tm_buf_get(); return __builtin_expect(b != NULL, 1) ? crt_time_conv_ms(*t, MAX_TIME64, true, b) : NULL; }
+CDECL TT_NOSP ms_tm *tt_crt::tt__localtime64(const int64_t *t) { if (__builtin_expect(!t, 0)) { crt_einval_cold(); return NULL; } ms_tm *b = tm_buf_get(); return __builtin_expect(b != NULL, 1) ? crt_time_conv_ms(*t, MAX_TIME64, true, b) : NULL; }
 /* gmtime takes times from -43200 (12 hours before 1970) in msvcrt.dll as in the UCRT on Win11 26100 (Wine's msvcrt
  * time.c 186 and 258 expect XP's NULL/EINVAL); msvcrt.dll caps at _MAX__TIME64_T + 46800 (time.c 319-335) */
-template <crt_dll D> static CDECL TT_NOSP ms_tm *tt__gmtime64(const int64_t *t) { if (__builtin_expect(!t, 0)) { crt_refuse_cold<D>(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, MSVCRT_GMTIME64_MAX, &tm_buf, true); }
+template <crt_dll D> static CDECL TT_NOSP ms_tm *tt__gmtime64(const int64_t *t) { if (__builtin_expect(!t, 0)) { crt_refuse_cold<D>(); return NULL; } ms_tm *b = tm_buf_get(); return __builtin_expect(b != NULL, 1) ? crt_gmtime_range(*t, UCRT_GMTIME_MIN, MSVCRT_GMTIME64_MAX, b, true) : NULL; }
 template <crt_dll D> static CDECL TT_NOSP int tt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s<D>(o, t, UCRT_GMTIME_MIN, MSVCRT_GMTIME64_MAX, false, true); }
-CDECL TT_NOSP ms_tm *tt_crt::tt__localtime32(const int32_t *t) { if (__builtin_expect(!t, 0)) { crt_einval_cold(); return NULL; } return crt_time_conv_ms(*t, MAX_TIME32, true, &tm_buf); }
-template <crt_dll D> static CDECL TT_NOSP ms_tm *ucrt__gmtime64(const int64_t *t) { if (__builtin_expect(!t, 0)) { crt_refuse_cold<D>(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, &tm_buf, true); }
+CDECL TT_NOSP ms_tm *tt_crt::tt__localtime32(const int32_t *t) { if (__builtin_expect(!t, 0)) { crt_einval_cold(); return NULL; } ms_tm *b = tm_buf_get(); return __builtin_expect(b != NULL, 1) ? crt_time_conv_ms(*t, MAX_TIME32, true, b) : NULL; }
+template <crt_dll D> static CDECL TT_NOSP ms_tm *ucrt__gmtime64(const int64_t *t) { if (__builtin_expect(!t, 0)) { crt_refuse_cold<D>(); return NULL; } ms_tm *b = tm_buf_get(); return __builtin_expect(b != NULL, 1) ? crt_gmtime_range(*t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, b, true) : NULL; }
 template <crt_dll D> static CDECL TT_NOSP int ucrt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s<D>(o, t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, false, true); }
 /* msvcrt.dll's and the UCRT's alike */
 static CDECL TT_NOSP int tt__gmtime32_s(ms_tm *o, const int32_t *t)
@@ -387,7 +508,7 @@ static CDECL TT_NOSP int tt__gmtime32_s(ms_tm *o, const int32_t *t)
     return 0;
 }
 /* _gmtime32_s on a static buffer, as the CRT's own (Wine's msvcrt time.c 186: -1 is 1970 with tm_sec < 0) */
-static CDECL TT_NOSP ms_tm *tt__gmtime32(const int32_t *t) { if (__builtin_expect(!t, 0)) { crt_einval_cold(); return NULL; } return tt__gmtime32_s(&tm_buf, t) ? NULL : &tm_buf; }
+static CDECL TT_NOSP ms_tm *tt__gmtime32(const int32_t *t) { if (__builtin_expect(!t, 0)) { crt_einval_cold(); return NULL; } ms_tm *b = tm_buf_get(); return (__builtin_expect(b != NULL, 1) && !tt__gmtime32_s(b, t)) ? b : NULL; }
 /* the fields as a count of seconds from 1970 (any out-of-range field carries over), normalised back */
 static CDECL TT_NOSP int64_t fields_to_utc(const ms_tm *t)
 {
@@ -428,8 +549,8 @@ template <crt_dll D> static CDECL TT_NOSP int64_t crt_mktime(ms_tm *t, int64_t m
     if (local) {
         if (__builtin_expect(!__atomic_load_n(&crt_tz_ready, __ATOMIC_ACQUIRE) || __atomic_load_n(&crt_tz_env, __ATOMIC_ACQUIRE), 0))
             return crt_mktime_env_cold(t, f, max);
-        int32_t tz = __atomic_load_n(&crt_timezone, __ATOMIC_RELAXED);
-        int32_t db = __atomic_load_n(&crt_dstbias, __ATOMIC_RELAXED);
+        int32_t tz = __atomic_load_n(tz_timezone_ptr(), __ATOMIC_RELAXED);
+        int32_t db = __atomic_load_n(tz_dstbias_ptr(), __ATOMIC_RELAXED);
         /* Evaluate at standard-time UTC (f + _timezone) so the repeated autumn hour picks standard time and
          * the missing spring hour picks daylight time regardless of zone sign, and shift by _dstbias (TIME-18). */
         uint32_t p = host_offset_packed(f + tz);
@@ -699,3 +820,64 @@ TT_EXPORTS("msvcrt", crt_time, TT_X(_Strftime), TT_X(_Wcsftime), TT_X(_strftime_
     TT_X(_gmtime32), TT_X(_gmtime32_s), TT_X(_mktime32), TT_X(_mkgmtime32), TT_X(wcsftime), TT_MSVCRT(_mktime64),
     { "mktime", TT_64 ? (void *)tt__mktime64<CRT_SHARED> : (void *)tt__mktime32 }, TT_X(_mkgmtime64),
     { "_mkgmtime", TT_64 ? (void *)tt__mkgmtime64 : (void *)tt__mkgmtime32 }, TT_X(strftime), TT_X(_tzset))
+
+#ifndef __x86_64__
+/* Back i386 __timezone/__daylight/__dstbias/__tzname (plus __p__* and direct data exports) on a single
+ * < 2 GiB CrtTzCells slab so non-LAA i386 guests never receive >= 2 GiB host .data/.bss pointers. */
+static tt_export crt_tz_i386_msvcrt_exp[16];
+static tt_export_table crt_tz_i386_msvcrt_tab = { "msvcrt", crt_tz_i386_msvcrt_exp, 0, NULL };
+static const tt_export crt_tz_i386_ucrt_exp[] = {
+    { "_get_tzname",      (void *)tt_i386_get_tzname<CRT_UCRT> },
+    { "_get_timezone",    (void *)tt_i386_get_timezone<CRT_UCRT> },
+    { "_get_daylight",    (void *)tt_i386_get_daylight<CRT_UCRT> },
+    { "_get_dstbias",     (void *)tt_i386_get_dstbias<CRT_UCRT> },
+    { "_o__get_tzname",   (void *)tt_i386_get_tzname<CRT_SHARED> },
+    { "_o__get_timezone", (void *)tt_i386_get_timezone<CRT_SHARED> },
+    { "_o__get_daylight", (void *)tt_i386_get_daylight<CRT_SHARED> },
+    { "_o__get_dstbias",  (void *)tt_i386_get_dstbias<CRT_SHARED> },
+};
+static tt_export_table crt_tz_i386_ucrt_tab = { "ucrtbase", crt_tz_i386_ucrt_exp, sizeof(crt_tz_i386_ucrt_exp) / sizeof(crt_tz_i386_ucrt_exp[0]), NULL };
+__attribute__((constructor)) static void crt_tz_i386_init(void)
+{
+    void *p = MAP_FAILED;
+    for (uintptr_t hint = 0x7ED00000u; hint >= 0x60000000u; hint -= 0x10000u) {
+        void *m = mmap((void *)hint, 4096, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (m == (void *)hint) { p = m; break; }
+        if (m != MAP_FAILED) munmap(m, 4096);
+    }
+    size_t n = 0;
+    if (p != MAP_FAILED) {
+        auto *c = static_cast<CrtTzCells *>(p);
+        c->timezone = crt_timezone;
+        c->dstbias = crt_dstbias;
+        c->daylight = crt_daylight;
+        memcpy(c->tzname0, crt_tzname0, sizeof c->tzname0);
+        memcpy(c->tzname1, crt_tzname1, sizeof c->tzname1);
+        c->tzname[0] = c->tzname0;
+        c->tzname[1] = c->tzname1;
+        __atomic_store_n(&g_crt_tz_cells, c, __ATOMIC_RELEASE);
+        crt_tzname[0] = c->tzname0;
+        crt_tzname[1] = c->tzname1;
+        crt_tz_i386_msvcrt_exp[n++] = { "_timezone", (void *)&c->timezone };
+        crt_tz_i386_msvcrt_exp[n++] = { "_daylight", (void *)&c->daylight };
+        crt_tz_i386_msvcrt_exp[n++] = { "_dstbias",  (void *)&c->dstbias };
+        crt_tz_i386_msvcrt_exp[n++] = { "_tzname",   (void *)c->tzname };
+    }
+    crt_tz_i386_msvcrt_exp[n++] = { "__p__timezone", (void *)tt_i386_timezone };
+    crt_tz_i386_msvcrt_exp[n++] = { "__p__daylight", (void *)tt_i386_daylight };
+    crt_tz_i386_msvcrt_exp[n++] = { "__p__dstbias",  (void *)tt_i386_dstbias };
+    crt_tz_i386_msvcrt_exp[n++] = { "__p__tzname",   (void *)tt_i386_tzname };
+    crt_tz_i386_msvcrt_exp[n++] = { "__timezone",    (void *)tt_i386_timezone };
+    crt_tz_i386_msvcrt_exp[n++] = { "__daylight",    (void *)tt_i386_daylight };
+    crt_tz_i386_msvcrt_exp[n++] = { "__dstbias",     (void *)tt_i386_dstbias };
+    crt_tz_i386_msvcrt_exp[n++] = { "__tzname",      (void *)tt_i386_tzname };
+    crt_tz_i386_msvcrt_exp[n++] = { "_get_timezone", (void *)tt_i386_get_timezone<CRT_SHARED> };
+    crt_tz_i386_msvcrt_exp[n++] = { "_get_daylight", (void *)tt_i386_get_daylight<CRT_SHARED> };
+    crt_tz_i386_msvcrt_exp[n++] = { "_get_dstbias",  (void *)tt_i386_get_dstbias<CRT_SHARED> };
+    crt_tz_i386_msvcrt_exp[n++] = { "_get_tzname",   (void *)tt_i386_get_tzname<CRT_SHARED> };
+    crt_tz_i386_msvcrt_tab.count = n;
+    tt_register_exports(&crt_tz_i386_msvcrt_tab);
+    tt_register_exports(&crt_tz_i386_ucrt_tab);
+}
+#endif

@@ -619,17 +619,25 @@ WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD h
     return 0;
 }
 
-/* Lazy per-thread buffers for gethostbyname / getservbyname / getservbyport (zero static TLS footprint) */
+typedef struct { char *p_name; char **p_aliases; short p_proto; } ws_protoent;
+/* Lazy per-thread guest-accessible (< 2 GiB on non-LAA i386) buffers for gethostby* / getservby* / inet_ntoa / getprotoby* */
 struct ws2_dns_tls {
     alignas(void *) uint8_t host_buf[1024];
     alignas(void *) char serv_buf[512];
+    char ntoa_buf[16];
+    struct {
+        ws_protoent pe;
+        char name[16];
+        char alias[16];
+        char *aliases[2];
+    } proto_buf;
 };
 static pthread_key_t g_ws2_dns_tls_key;
 static pthread_once_t g_ws2_dns_tls_once = PTHREAD_ONCE_INIT;
 static bool g_ws2_dns_tls_ready = false;
 static void ws2_dns_tls_init()
 {
-    if (pthread_key_create(&g_ws2_dns_tls_key, free) == 0) g_ws2_dns_tls_ready = true;
+    if (pthread_key_create(&g_ws2_dns_tls_key, tt_heap_free) == 0) g_ws2_dns_tls_ready = true;
 }
 static ws2_dns_tls *ws2_dns_tls_get()
 {
@@ -637,9 +645,9 @@ static ws2_dns_tls *ws2_dns_tls_get()
     if (!g_ws2_dns_tls_ready) return nullptr;
     auto *p = static_cast<ws2_dns_tls *>(pthread_getspecific(g_ws2_dns_tls_key));
     if (!p) {
-        p = static_cast<ws2_dns_tls *>(calloc(1, sizeof(ws2_dns_tls)));
+        p = static_cast<ws2_dns_tls *>(tt_heap_alloc(sizeof(ws2_dns_tls), true));
         if (!p) return nullptr;
-        if (pthread_setspecific(g_ws2_dns_tls_key, p) != 0) { free(p); return nullptr; }
+        if (pthread_setspecific(g_ws2_dns_tls_key, p) != 0) { tt_heap_free(p); return nullptr; }
     }
     return p;
 }
@@ -744,8 +752,15 @@ WINAPI ULONG tt_ws2::tt_inet_addr(const char *s)
     if (tt_ipv4_parse_a(s, false, &t, &a) || (*t && !(*t == ' ' || (*t >= '\t' && *t <= '\r')))) return 0xFFFFFFFFu;
     return a;
 }
-static __thread char ntoa_buf[16];
-static WINAPI char *tt_inet_ntoa(struct in_addr a) { snprintf(ntoa_buf, sizeof ntoa_buf, "%s", inet_ntoa(a)); set_wsa(0); return ntoa_buf; }
+static WINAPI char *tt_inet_ntoa(struct in_addr a)
+{
+    ws2_dns_tls *dtls = ws2_dns_tls_get();
+    if (!dtls) { set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return nullptr; }
+    const uint8_t *b = (const uint8_t *)&a.s_addr;
+    snprintf(dtls->ntoa_buf, sizeof dtls->ntoa_buf, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    set_wsa(0);
+    return dtls->ntoa_buf;
+}
 NTSTATUS tt_ipv6_parse_a(const char *s, const char **term, void *addr);   /* rtl.cpp */
 NTSTATUS tt_ipv4_parse_ex_a(const char *s, void *addr, USHORT *port);
 NTSTATUS tt_ipv6_parse_ex_a(const char *s, void *addr, ULONG *scope, USHORT *port);
@@ -825,12 +840,12 @@ static int proto_find(const char *name, int num)
         if (name ? !strcasecmp(name, win_protocols[i].name) || !strcasecmp(name, win_protocols[i].alias) : num == win_protocols[i].num) return (int)i;
     return -1;
 }
-typedef struct { char *p_name; char **p_aliases; short p_proto; } ws_protoent;
-static __thread struct { ws_protoent pe; char name[16]; char alias[16]; char *aliases[2]; } proto_buf;
 static ws_protoent *proto_result(int i)
 {
     if (i < 0) { set_wsa(WSANO_DATA); return nullptr; }
-    auto &b = proto_buf;
+    ws2_dns_tls *dtls = ws2_dns_tls_get();
+    if (!dtls) { set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return nullptr; }
+    auto &b = dtls->proto_buf;
     snprintf(b.name, sizeof b.name, "%s", win_protocols[i].name); snprintf(b.alias, sizeof b.alias, "%s", win_protocols[i].alias);
     b.aliases[0] = b.alias; b.aliases[1] = nullptr;
     b.pe.p_name = b.name; b.pe.p_aliases = b.aliases; b.pe.p_proto = (short)win_protocols[i].num;

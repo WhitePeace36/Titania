@@ -2149,6 +2149,8 @@ static NTSTATUS_S nt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, 
     if (has_oa && !tt_oa_header_ok(local_oa.Length, local_oa.attrs)) return (NTSTATUS_S)0xC000000D;
     tt_sa_copy own;
     if (NTSTATUS_S st = tok_check_oa_sd(own, local_oa.sd)) return st;
+    if (has_oa && (local_oa.attrs & 0x10u /* OBJ_PERMANENT */) && !priv_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS_S)0xC0000061;
     if (type == 1 && !(has_oa && local_oa.qos)) level = 2;   /* a primary token: the level does not apply */
     HANDLE h_out = NULL;
     DWORD e = duplicate_token_sa(src, access, level, type, effective, &h_out,
@@ -2597,7 +2599,9 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
     if (oa && !tt_oa_header_ok(oa_copy.Length, oa_copy.attrs)) return (NTSTATUS_S)0xC000000D;   /* ObCreateObject, as NtDuplicateToken */
     tt_sa_copy own;
     if (NTSTATUS_S st = tok_check_oa_sd(own, oa_copy.sd)) return st;
-
+    if (oa && (oa_copy.attrs & 0x10u /* OBJ_PERMANENT */) && !priv_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS_S)0xC0000061;
+    if (access & ~0xF31F01FFu) return (NTSTATUS_S)0xC0000022; /* STATUS_ACCESS_DENIED: invalid/reserved access bits */
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     if (!lowbox_can_derive(src, pkg, cap_list)) return (NTSTATUS_S)0xC0000022; /* STATUS_ACCESS_DENIED */
@@ -2686,7 +2690,9 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     if (oa && !tt_oa_header_ok(oa_copy.Length, oa_copy.attrs)) return (NTSTATUS_S)0xC000000D;   /* ObCreateObject, as NtDuplicateToken */
     tt_sa_copy own;
     if (NTSTATUS_S st = tok_check_oa_sd(own, oa_copy.sd)) return st;
-
+    if (oa && (oa_copy.attrs & 0x10u /* OBJ_PERMANENT */) && !priv_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS_S)0xC0000061;
+    if (access & ~0xF31F01FFu) return (NTSTATUS_S)0xC0000022; /* STATUS_ACCESS_DENIED: invalid/reserved access bits */
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     token *n = token_copy(process_token(), token_type == 1 ? KIND_PRIMARY : imp_kind(level));

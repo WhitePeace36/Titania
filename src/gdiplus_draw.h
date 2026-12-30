@@ -250,7 +250,7 @@ struct GraphicsLock {
     GpStatus err = Ok;
     GpGraphics *g;
     tt::CallEntry entry;   /* (a thread that is ended finishes the call: the clip, the saved states half changed) */
-    static GpGraphics *acquire(GpGraphics *gr, bool &ok, GpStatus &err)
+    static __attribute__((always_inline)) GpGraphics *acquire(GpGraphics *gr, bool &ok, GpStatus &err)
     {
         if (!gr) { ok = true; return nullptr; }   /* an optional Graphics argument that was not passed */
         if (!gp_obj_valid(gr, GP_KIND_GRAPHICS)) { ok = false; err = InvalidParameter; return nullptr; }
@@ -284,8 +284,8 @@ struct GraphicsLock {
      * nothing here may touch lock_depth after that. */
     void hold_dc() { dc = true; }
     void forget() { ok = false; }   /* g is being deleted */
-    ~GraphicsLock() { tt::NoStop s; release(); entry.pop(); }
-    void release()
+    __attribute__((always_inline)) ~GraphicsLock() { tt::NoStop s; release(); entry.pop(); }
+    __attribute__((always_inline)) void release()
     {
         if (!ok || !g) return;
         if (dc) { g->lock_depth = 0; __atomic_store_n(&g->lockw, (uintptr_t)&lock_tag | 1, __ATOMIC_RELEASE); return; }

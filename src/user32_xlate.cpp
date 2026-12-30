@@ -1132,20 +1132,33 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     }
     return true;
 }
-/* from: 1 or 2 */
-WINAPI LRESULT tt_user32::send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from)
+namespace tt_process { extern __thread tt_thread *bound_thread; }
+static WINAPI __attribute__((noinline, cold))
+LRESULT send_same_thread_slow(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from)
 {
-    tt_window *w = tt_window_get(h);
-    if (__builtin_expect(w && w->thread == tt_ensure_thread(), 1)) {   /* the fast path: no change since the translation came */
-        if (__builtin_expect(cur_input_src_device | cur_input_src_origin, 0)) return send_same_thread(w, m, wp, lp, from);
-        return send_call(w, m, wp, lp, from);
-    }
-    /* cross-thread or another process: queued to the owner, waited for (our own sent messages handled meanwhile).
-     * (no pin: the receiver only stores into s and wakes me; a sender that gave up leaves s to it, and a late
-     * wake lands on type-stable tt_thread memory) */
+    return send_same_thread(w, m, wp, lp, from);
+}
+static WINAPI __attribute__((noinline, cold))
+LRESULT send_message_from_slow(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from)
+{
     LRESULT r;
     send_message_ex(h, m, wp, lp, from, 0, XM_NO_TIMEOUT, &r);
     return r;
+}
+/* from: 1 or 2 */
+WINAPI TT_NOSP LRESULT tt_user32::send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from)
+{
+    tt_window *w = tt_window_get(h);
+    tt_thread *me = tt_process::bound_thread;
+    if (__builtin_expect(w != nullptr && me != nullptr && w->thread == me, 1)) {   /* fast path: same-thread non-translated unhooked */
+        if (__builtin_expect((cur_input_src_device | cur_input_src_origin) || from == 3 || sent_hooked() || xlate_msg(m), 0))
+            return send_same_thread_slow(w, m, wp, lp, from);
+        WNDPROC p = w->proc;
+        if (__builtin_expect(!p, 0)) return 0;
+        return call_proc_in_ctx(w, p, w->hwnd, m, wp, lp);
+    }
+    /* cross-thread, foreign host thread without TEB, or another process */
+    return send_message_from_slow(h, m, wp, lp, from);
 }
 LRESULT tt_user32::send_message(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {

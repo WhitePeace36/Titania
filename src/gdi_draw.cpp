@@ -1273,79 +1273,78 @@ static WINAPI __attribute__((noinline, cold)) BOOL rectangle_slow(HDC h, int l, 
     if (!dc) return FALSE;
     return rectangle_core(dc, l, t, r, b);
 }
+static inline __attribute__((always_inline)) __attribute__((optimize("no-tree-loop-distribute-patterns")))
+bool try_fast_32bpp_rect(gdi_dc *dc, int l, int t, int r, int b)
+{
+    if (!is_fast_32bpp_draw_dc(dc)) return false;
+    if (l == r || t == b) return true;
+    gdi_pen *pen = static_cast<gdi_pen *>(gdi_get_shared(dc->s.pen, G_PEN));
+    gdi_brush *br = static_cast<gdi_brush *>(gdi_get_shared(dc->s.brush, G_BRUSH));
+    if (!pen || !br) return false;
+    int pst = pen->style & 0xF;
+    bool pen_solid1 = (pst == 0 && !pen->ext && pen->width <= 1);
+    bool br_null = (br->style == 1);
+    bool br_solid = (br->style == 0);
+    if (!pen_solid1 || (!br_null && !br_solid)) return false;
+    COLORREF pc = pen->handle == stock[19] ? dc->s.dc_pen : pen->color;
+    COLORREF bc = br->handle == stock[18] ? dc->s.dc_brush : br->color;
+    bool p_ok = ((pc >> 24) == 0x00u || (pc >> 24) == 0x02u);
+    bool b_ok = br_null || ((bc >> 24) == 0x00u || (bc >> 24) == 0x02u);
+    if (!p_ok || !b_ok) return false;
+    int64_t x0 = l < r ? l : r, x1 = l < r ? r : l;
+    int64_t y0 = t < b ? t : b, y1 = t < b ? b : t;
+    gdi_bitmap *bm = dc->surface;
+    if (!br_null) {
+        int64_t fx0 = x0 + 1, fx1 = x1 - 1;
+        int64_t fy0 = y0 + 1, fy1 = y1 - 1;
+        if (fx0 < 0) fx0 = 0;
+        if (fy0 < 0) fy0 = 0;
+        if (fx1 > bm->w) fx1 = bm->w;
+        if (fy1 > bm->h) fy1 = bm->h;
+        if (fx0 < fx1 && fy0 < fy1) {
+            uint32_t bpx = ((bc & 0xFFu) << 16) | (bc & 0xFF00u) | ((bc >> 16) & 0xFFu);
+            int64_t cnt = fx1 - fx0;
+            uint8_t *row = bm->top + fy0 * (int64_t)bm->pitch + fx0 * 4;
+            for (int64_t y = fy0; y < fy1; y++, row += bm->pitch) {
+                uint32_t *p = (uint32_t *)row;
+                for (int64_t i = 0; i < cnt; i++) p[i] = bpx;
+            }
+        }
+    }
+    uint32_t ppx = ((pc & 0xFFu) << 16) | (pc & 0xFF00u) | ((pc >> 16) & 0xFFu);
+    int64_t cx0 = x0 < 0 ? 0 : x0, cx1 = x1 > bm->w ? bm->w : x1;
+    if (cx0 < cx1) {
+        int64_t cnt = cx1 - cx0;
+        if (y0 >= 0 && y0 < bm->h) {
+            uint32_t *p = (uint32_t *)(bm->top + y0 * (int64_t)bm->pitch) + cx0;
+            for (int64_t i = 0; i < cnt; i++) p[i] = ppx;
+        }
+        if (y1 - 1 > y0 && y1 - 1 >= 0 && y1 - 1 < bm->h) {
+            uint32_t *p = (uint32_t *)(bm->top + (y1 - 1) * (int64_t)bm->pitch) + cx0;
+            for (int64_t i = 0; i < cnt; i++) p[i] = ppx;
+        }
+    }
+    int64_t cy0 = (y0 + 1) < 0 ? 0 : (y0 + 1);
+    int64_t cy1 = (y1 - 1) > bm->h ? bm->h : (y1 - 1);
+    if (cy0 < cy1) {
+        if (x0 >= 0 && x0 < bm->w) {
+            uint8_t *row = bm->top + cy0 * (int64_t)bm->pitch + x0 * 4;
+            for (int64_t y = cy0; y < cy1; y++, row += bm->pitch) *(uint32_t *)row = ppx;
+        }
+        if (x1 - 1 > x0 && x1 - 1 >= 0 && x1 - 1 < bm->w) {
+            uint8_t *row = bm->top + cy0 * (int64_t)bm->pitch + (x1 - 1) * 4;
+            for (int64_t y = cy0; y < cy1; y++, row += bm->pitch) *(uint32_t *)row = ppx;
+        }
+    }
+    return true;
+}
 static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
 BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
 {
     {
         memdc_shared_lock ml(h);
         if (gdi_dc *dc = ml.dc) {
-            if (is_fast_32bpp_draw_dc(dc)) {
-                if (l == r || t == b) return TRUE;
-                gdi_pen *pen = static_cast<gdi_pen *>(gdi_get_shared(dc->s.pen, G_PEN));
-                gdi_brush *br = static_cast<gdi_brush *>(gdi_get_shared(dc->s.brush, G_BRUSH));
-                if (pen && br) {
-                    int pst = pen->style & 0xF;
-                    bool pen_solid1 = (pst == 0 && !pen->ext && pen->width <= 1);
-                    bool br_null = (br->style == 1);
-                    bool br_solid = (br->style == 0);
-                    if (pen_solid1 && (br_null || br_solid)) {
-                        COLORREF pc = pen->handle == stock[19] ? dc->s.dc_pen : pen->color;
-                        COLORREF bc = br->handle == stock[18] ? dc->s.dc_brush : br->color;
-                        bool p_ok = ((pc >> 24) == 0x00u || (pc >> 24) == 0x02u);
-                        bool b_ok = br_null || ((bc >> 24) == 0x00u || (bc >> 24) == 0x02u);
-                        if (p_ok && b_ok) {
-                            int64_t x0 = l < r ? l : r, x1 = l < r ? r : l;
-                            int64_t y0 = t < b ? t : b, y1 = t < b ? b : t;
-                            gdi_bitmap *bm = dc->surface;
-                            if (!br_null) {
-                                int64_t fx0 = x0 + 1, fx1 = x1 - 1;
-                                int64_t fy0 = y0 + 1, fy1 = y1 - 1;
-                                if (fx0 < 0) fx0 = 0;
-                                if (fy0 < 0) fy0 = 0;
-                                if (fx1 > bm->w) fx1 = bm->w;
-                                if (fy1 > bm->h) fy1 = bm->h;
-                                if (fx0 < fx1 && fy0 < fy1) {
-                                    uint32_t bpx = ((bc & 0xFFu) << 16) | (bc & 0xFF00u) | ((bc >> 16) & 0xFFu);
-                                    int64_t cnt = fx1 - fx0;
-                                    uint8_t *row = bm->top + fy0 * (int64_t)bm->pitch + fx0 * 4;
-                                    for (int64_t y = fy0; y < fy1; y++, row += bm->pitch) {
-                                        uint32_t *p = (uint32_t *)row;
-                                        for (int64_t i = 0; i < cnt; i++) p[i] = bpx;
-                                    }
-                                }
-                            }
-                            {
-                                uint32_t ppx = ((pc & 0xFFu) << 16) | (pc & 0xFF00u) | ((pc >> 16) & 0xFFu);
-                                int64_t cx0 = x0 < 0 ? 0 : x0, cx1 = x1 > bm->w ? bm->w : x1;
-                                if (cx0 < cx1) {
-                                    int64_t cnt = cx1 - cx0;
-                                    if (y0 >= 0 && y0 < bm->h) {
-                                        uint32_t *p = (uint32_t *)(bm->top + y0 * (int64_t)bm->pitch) + cx0;
-                                        for (int64_t i = 0; i < cnt; i++) p[i] = ppx;
-                                    }
-                                    if (y1 - 1 > y0 && y1 - 1 >= 0 && y1 - 1 < bm->h) {
-                                        uint32_t *p = (uint32_t *)(bm->top + (y1 - 1) * (int64_t)bm->pitch) + cx0;
-                                        for (int64_t i = 0; i < cnt; i++) p[i] = ppx;
-                                    }
-                                }
-                                int64_t cy0 = (y0 + 1) < 0 ? 0 : (y0 + 1);
-                                int64_t cy1 = (y1 - 1) > bm->h ? bm->h : (y1 - 1);
-                                if (cy0 < cy1) {
-                                    if (x0 >= 0 && x0 < bm->w) {
-                                        uint8_t *row = bm->top + cy0 * (int64_t)bm->pitch + x0 * 4;
-                                        for (int64_t y = cy0; y < cy1; y++, row += bm->pitch) *(uint32_t *)row = ppx;
-                                    }
-                                    if (x1 - 1 > x0 && x1 - 1 >= 0 && x1 - 1 < bm->w) {
-                                        uint8_t *row = bm->top + cy0 * (int64_t)bm->pitch + (x1 - 1) * 4;
-                                        for (int64_t y = cy0; y < cy1; y++, row += bm->pitch) *(uint32_t *)row = ppx;
-                                    }
-                                }
-                            }
-                            return TRUE;
-                        }
-                    }
-                }
-            }
+            if (try_fast_32bpp_rect(dc, l, t, r, b)) return TRUE;
         }
     }
     return rectangle_slow(h, l, t, r, b);
@@ -1453,7 +1452,7 @@ static BOOL roundrect_core(gdi_dc *dc, int l, int t, int r, int b, int ew, int e
     ellipse_points(dc, dr - 2 * rx, db - 2 * ry, dr, db, 3 * M_PI / 2, M_PI / 2, f.x, f.y, dev_coords);
     return emit(dc, { f }, true);
 }
-static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int eh)
+static WINAPI __attribute__((noinline, cold)) BOOL roundrect_slow(HDC h, int l, int t, int r, int b, int ew, int eh)
 {
     {
         memdc_shared_lock ml(h);
@@ -1464,6 +1463,17 @@ static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int e
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     return roundrect_core(dc, l, t, r, b, ew, eh);
+}
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int eh)
+{
+    if (l == r || t == b || (ew > -2 && ew < 2) || (eh > -2 && eh < 2)) {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (try_fast_32bpp_rect(dc, l, t, r, b)) return TRUE;
+        }
+    }
+    return roundrect_slow(h, l, t, r, b, ew, eh);
 }
 /* kind: 0 Arc, 1 Chord, 2 Pie, 3 ArcTo */
 static WINAPI __attribute__((noinline)) BOOL arc_shape(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye, int kind)

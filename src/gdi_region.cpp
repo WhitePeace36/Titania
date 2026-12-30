@@ -126,7 +126,7 @@ static WINAPI HGDIOBJ tt_CreateRectRgn(int l, int t, int r, int b)
     if (r > l && b > t) pixman_region32_init_rect(&g->r, l, t, (unsigned)(r - l), (unsigned)(b - t));
     return gdi_add(g);
 }
-static WINAPI HGDIOBJ tt_CreateRectRgnIndirect(const RECT *r)
+static WINAPI TT_NOSP HGDIOBJ tt_CreateRectRgnIndirect(const RECT *r)
 {
     RECT rc;
     if (!r || !tt_peek_copy(&rc, r, sizeof rc)) return nullptr;
@@ -167,7 +167,7 @@ static WINAPI HGDIOBJ tt_CreateEllipticRgn(int l, int t, int r, int b)
     if (!gdi_region_from_spans(&g->r, spans)) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return gdi_add(g);
 }
-static WINAPI HGDIOBJ tt_CreateEllipticRgnIndirect(const RECT *r)
+static WINAPI TT_NOSP HGDIOBJ tt_CreateEllipticRgnIndirect(const RECT *r)
 {
     RECT rc;
     if (!r || !tt_peek_copy(&rc, r, sizeof rc)) return nullptr;

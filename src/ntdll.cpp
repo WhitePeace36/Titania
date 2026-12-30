@@ -7299,7 +7299,11 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
             size_t at = 0;
             if (!w.compare(0, 7, u"Global\\")) { s = u"\\BaseNamedObjects\\"; at = 7; }
             else if (!w.empty() && w[0] == 1) s = u"\\BaseNamedObjects\\";
-            else s = tt_session0 ? u"\\BaseNamedObjects\\" : u"\\Sessions\\1\\BaseNamedObjects\\";
+            else {
+                ULONG session = tt_session_id();
+                if (uint8_t *peb = tt_current_peb()) (void)tt_peek_u32(peb + PEB_SessionId, &session);
+                s = session ? u"\\Sessions\\" + wide(std::to_string(session)) + u"\\BaseNamedObjects\\" : u"\\BaseNamedObjects\\";
+            }
             for (size_t i = at; i < w.size(); i++)
                 if (w[i] == 0xFFFF && i + 1 < w.size() && (w[i + 1] == 1 || w[i + 1] == 0xFFFF)) s += w[++i] == 1 ? u'\0' : u'\xFFFF';
                 else s += w[i] == 2 ? u'\\' : w[i];   /* (2: DIR_SEP, ntdll_obj.cpp) */
@@ -7313,14 +7317,14 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
          * a 32-bit caller is told the unrounded size on success (Win11 26100 state oracle, wave 930) */
         ULONG fail_rl = (cls == 2 && !TT_64) ? (((104u + text + 7u) & ~7u) - 8u) : total;
         if (len < fail_rl) {
-            if (ret) memcpy(ret, &fail_rl, sizeof fail_rl);
+            if (ret && !tt_poke_copy(ret, &fail_rl, sizeof fail_rl)) return ST_ACCESS_VIOLATION;
             if (cls == 1 && b && len >= sizeof(UNICODE_STRING) && o && o->type == TT_OBJ_FILE) return ST_BUFFER_OVERFLOW;
             return ST_INFO_LENGTH_MISMATCH;
         }
-        if (ret) memcpy(ret, &total, sizeof total);
+        if (ret && !tt_poke_copy(ret, &total, sizeof total)) return ST_ACCESS_VIOLATION;
         if (!TT_64 && (cls == 1 || cls == 2) && !tt_probe_write_range(b, len, &pst)) return (NTSTATUS_)pst;
-        memset(b, 0, head);
-        WCHAR *p = (WCHAR *)(b + head); memcpy(p, s.c_str(), text);
+        WCHAR *p = (WCHAR *)(b + head);
+        if (text && !tt_poke_copy(p, s.c_str(), text)) return ST_ACCESS_VIOLATION;
         if (cls == 2) {
             OBJECT_TYPE_INFO_ oti = {};
             oti.TypeName.Length = (USHORT)(s.size() * 2);
@@ -7338,13 +7342,13 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
                 oti.GenericRead = d.gr; oti.GenericWrite = d.gw; oti.GenericExecute = d.gx; oti.GenericAll = d.ga;
                 oti.ValidAccessMask = d.valid; oti.TypeIndex = (BYTE)(idx + 2);
             }
-            memcpy(b, &oti, sizeof oti);
+            if (!tt_poke_copy(b, &oti, sizeof oti)) return ST_ACCESS_VIOLATION;
         } else {
             UNICODE_STRING u = {};
             u.Length = (USHORT)(s.size() * 2);
             u.MaximumLength = (USHORT)text;
             u.Buffer = s.empty() ? NULL : p;
-            memcpy(b, &u, sizeof u);
+            if (!tt_poke_copy(b, &u, sizeof u)) return ST_ACCESS_VIOLATION;
         }
         return ST_SUCCESS;
     }

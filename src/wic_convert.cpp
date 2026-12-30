@@ -214,17 +214,79 @@ static const BYTE (*unpremul_table(void))[256]
     return unp.t;
 }
 
+/* Precomputed sRGB LUTs: exact bit-for-bit parity with powf() for 8-bit sRGB->linear, l2s_u8, and y_to_gray8 */
+struct SrgbLut {
+    float s2l[256];
+    BYTE l2s_approx[4096], y8_approx[4096];
+    float l2s_thresh[257], y8_thresh[257];
+    static inline float bits_to_f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+    static inline uint32_t f_to_bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+    static inline BYTE ref_l2s(float c) { float s = linear_to_srgb(c); int v = (int)(s * 256.0f); return v <= 0 ? 0 : v >= 255 ? 255 : (BYTE)v; }
+    static inline BYTE ref_y8(float c) { return u8(linear_to_srgb(c)); }
+    template <class Fn> static void build_thresh(float th[257], Fn fn)
+    {
+        th[0] = 0.0f; th[256] = 2.0f;
+        uint32_t lo_all = f_to_bits(0.0f), hi_all = f_to_bits(1.0f);
+        for (unsigned k = 1; k < 256; k++) {
+            uint32_t lo = lo_all, hi = hi_all;
+            while (lo < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                if (fn(bits_to_f(mid)) >= k) hi = mid; else lo = mid + 1;
+            }
+            th[k] = bits_to_f(lo);
+            lo_all = lo;
+        }
+    }
+    SrgbLut()
+    {
+        for (unsigned i = 0; i < 256; i++) s2l[i] = srgb_to_linear(i / 255.0f);
+        for (unsigned i = 0; i < 4096; i++) {
+            float c = (float)i / 4095.0f;
+            l2s_approx[i] = ref_l2s(c);
+            y8_approx[i] = ref_y8(c);
+        }
+        build_thresh(l2s_thresh, ref_l2s);
+        build_thresh(y8_thresh, ref_y8);
+    }
+};
+static inline const SrgbLut &srgb_lut(void) { static const SrgbLut lut; return lut; }
+
 static inline BYTE l2s_u8(float c)
 {
     if (!(c > 0.0f)) return 0;
     if (c >= 1.0f) return 255;
-    float s = linear_to_srgb(c);
-    int v = (int)(s * 256.0f);
-    return v <= 0 ? 0 : v >= 255 ? 255 : (BYTE)v;
+    if (c <= 0.0031308f) {
+        int v = (int)((c * 12.92f) * 256.0f);
+        return v <= 0 ? 0 : v >= 255 ? 255 : (BYTE)v;
+    }
+    const SrgbLut &lut = srgb_lut();
+    BYTE v = lut.l2s_approx[(unsigned)(c * 4095.0f)];
+    if (c >= lut.l2s_thresh[v + 1]) v++;
+    else if (c < lut.l2s_thresh[v]) v--;
+    return v;
 }
 static inline BYTE y_to_gray8(float y)
 {
-    return !(y > 0.0f) ? 0 : y >= 1.0f ? 255 : u8(linear_to_srgb(y));
+    if (!(y > 0.0f)) return 0;
+    if (y >= 1.0f) return 255;
+    if (y <= 0.0031308f) return u8(y * 12.92f);
+    const SrgbLut &lut = srgb_lut();
+    BYTE v = lut.y8_approx[(unsigned)(y * 4095.0f)];
+    if (y >= lut.y8_thresh[v + 1]) v++;
+    else if (y < lut.y8_thresh[v]) v--;
+    return v;
+}
+static inline bool is_srgb8_src(int id)
+{
+    switch (id) {
+    case PFI_I1: case PFI_I2: case PFI_I4: case PFI_I8:
+    case PFI_BW: case PFI_G2: case PFI_G4: case PFI_G8:
+    case PFI_555: case PFI_5551: case PFI_565:
+    case PFI_BGR24: case PFI_RGB24: case PFI_BGR32: case PFI_RGB32:
+    case PFI_BGRA: case PFI_RGBA: case PFI_PBGRA: case PFI_PRGBA:
+        return true;
+    default: return false;
+    }
 }
 
 /* ---- generic path: rows of float RGBA ---- */
@@ -471,15 +533,38 @@ static void transform_row(const wic_pf *s, const wic_pf *d, px *p, UINT w)
     bool cur_lin = s_lin;
     bool keep_pm = s_pm && ((d_pm && s_lin == d_lin && !gray_conv) || (!d_alpha && (s_lin == d_lin || gray_conv)));
     bool straight = !s_pm || !keep_pm;
+    bool s_u8 = !s_lin && !(s_pm && !keep_pm) && is_srgb8_src(s->id);
     if (s_pm && !keep_pm)
         for (UINT x = 0; x < w; x++) { float a = p[x].a; if (a > 0) { p[x].r /= a; p[x].g /= a; p[x].b /= a; } else p[x].r = p[x].g = p[x].b = 0; }
     if (gray_conv) {
-        if (!s_lin) for (UINT x = 0; x < w; x++) { p[x].r = srgb_to_linear(p[x].r); p[x].g = srgb_to_linear(p[x].g); p[x].b = srgb_to_linear(p[x].b); }
+        if (!s_lin) {
+            if (s_u8) {
+                const float *lut = srgb_lut().s2l;
+                for (UINT x = 0; x < w; x++) {
+                    p[x].r = lut[(unsigned)(p[x].r * 255.0f + 0.5f)];
+                    p[x].g = lut[(unsigned)(p[x].g * 255.0f + 0.5f)];
+                    p[x].b = lut[(unsigned)(p[x].b * 255.0f + 0.5f)];
+                }
+            } else {
+                for (UINT x = 0; x < w; x++) { p[x].r = srgb_to_linear(p[x].r); p[x].g = srgb_to_linear(p[x].g); p[x].b = srgb_to_linear(p[x].b); }
+            }
+        }
         for (UINT x = 0; x < w; x++) { float y = 0.2125f * p[x].r + 0.7154f * p[x].g + 0.0721f * p[x].b; p[x].r = p[x].g = p[x].b = y; }
         cur_lin = true;
     }
     if (cur_lin != d_lin) {
-        if (d_lin) for (UINT x = 0; x < w; x++) { p[x].r = srgb_to_linear(p[x].r); p[x].g = srgb_to_linear(p[x].g); p[x].b = srgb_to_linear(p[x].b); }
+        if (d_lin) {
+            if (s_u8) {
+                const float *lut = srgb_lut().s2l;
+                for (UINT x = 0; x < w; x++) {
+                    p[x].r = lut[(unsigned)(p[x].r * 255.0f + 0.5f)];
+                    p[x].g = lut[(unsigned)(p[x].g * 255.0f + 0.5f)];
+                    p[x].b = lut[(unsigned)(p[x].b * 255.0f + 0.5f)];
+                }
+            } else {
+                for (UINT x = 0; x < w; x++) { p[x].r = srgb_to_linear(p[x].r); p[x].g = srgb_to_linear(p[x].g); p[x].b = srgb_to_linear(p[x].b); }
+            }
+        }
         else if (gray_conv && d->id == PFI_G8) { /* stored through y_to_gray8 by the caller */ }
         else if (d->bpp <= 32 && d->id != PFI_G16 && d->id != PFI_BGR101010 &&
                  d->id != PFI_RGBA1010102 && d->id != PFI_R10G10B10A2) for (UINT x = 0; x < w; x++) {

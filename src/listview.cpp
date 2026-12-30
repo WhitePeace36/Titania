@@ -631,7 +631,7 @@ enum { NM_CLICK = -2, NM_DBLCLK = -3, NM_RETURN = -4, NM_RCLICK = -5, NM_RDBLCLK
 
 struct lv_sub { std::u16string text; bool cb = false; int image = 0; UINT state = 0; };
 struct lv_item { std::u16string text; bool cb = false; int image = 0; LPARAM lparam = 0; UINT state = 0; int indent = 0; int group = I_GROUPIDNONE; std::vector<lv_sub> subs; POINT pos = { 0, 0 }; bool placed = false; UINT id = 0; };
-struct lv_group { int id = 0; UINT state = 0, align = 0; int title_image = -1, ext_image = -1; std::u16string header, footer, subtitle, task, desc_top, desc_bottom; };
+struct lv_group { int id = 0; UINT state = 0, align = 0; int title_image = -1, ext_image = -1; int cached_citems = 0, cached_first = -1; std::u16string header, footer, subtitle, task, desc_top, desc_bottom; };
 /* the group view layout in document coordinates: empty rects for items and groups not shown; for report
  * views only the rows (top, bottom) count, the columns give x. order: the shown items top to bottom. */
 struct lv_layout { std::vector<RECT> item, group; std::vector<int> order; int key[5] = {}; };
@@ -666,6 +666,7 @@ struct listview : tt::ctl_base {
     COLORREF mark_color = 0;
     std::vector<lv_group> groups;      /* LVM_INSERTGROUP order */
     std::unordered_map<int, int> group_idx;   /* group id -> first index in groups */
+    bool group_items_dirty = true;     /* per-group cached_citems/cached_first need one O(G+N) refresh */
     bool group_view = false, gl_dirty = true;
     bool group_list = false;           /* Windows makes its group list at the first insert and frees it in LVM_REMOVEALLGROUPS */
     lv_layout gl;
@@ -1632,7 +1633,7 @@ int insert_item(listview *v, const LVITEMW_ *li_in, bool ansi)
     bool it_cb = it.cb;
     LPARAM it_lp = it.lparam;
     v->items.insert(v->items.begin() + at, std::move(it));
-    v->gl_dirty = true;
+    v->gl_dirty = true; v->group_items_dirty = true;
     if (v->cached_list_cx == -2) v->cached_list_cx = -1;   /* inserted while list_col_width measures */
     if (v->cached_list_cx >= 0) {
         int vw = view(v);
@@ -1690,7 +1691,7 @@ bool delete_item(listview *v, int i)
         }
     }
     else v->items.erase(v->items.begin() + i);
-    v->cached_list_cx = -1; v->gl_dirty = true;
+    v->cached_list_cx = -1; v->gl_dirty = true; v->group_items_dirty = true;
     shift_index(v->focus, i, -1); shift_index(v->mark, i, -1); shift_index(v->hot, i, -1);
     if (was_focused && count(v) > 0 && v->focus < 0) {
         int nf = i < count(v) ? i : count(v) - 1;
@@ -1716,7 +1717,7 @@ bool delete_all(listview *v, bool in_ncdestroy = false)
         }
     }
     v->items.clear(); v->od_state.clear(); v->od_count = 0;
-    v->cached_list_cx = -1; v->gl_dirty = true; v->any_placed = false;
+    v->cached_list_cx = -1; v->gl_dirty = true; v->group_items_dirty = true; v->any_placed = false;
     v->focus = v->mark = v->hot = -1; v->top = 0; v->xoff = v->yoff = 0;
     if (!in_ncdestroy && !v->dead) {
         hd_winevent(v->hwnd, 0x8004 /* EVENT_OBJECT_REORDER */, 0);
@@ -1834,7 +1835,7 @@ bool set_item(listview *v, const LVITEMW_ *li_in, bool ansi)
     /* Win11 ignores a group that does not exist (and I_GROUPIDCALLBACK) here and still returns TRUE */
     if (v->v6 && (li->mask & LVIF_GROUPID) && valid(v, i) && v->items[(size_t)i].group != li->iGroupId
         && (li->iGroupId == I_GROUPIDNONE || group_index(v, li->iGroupId) >= 0)) {
-        v->items[(size_t)i].group = li->iGroupId; v->gl_dirty = true;
+        v->items[(size_t)i].group = li->iGroupId; v->gl_dirty = true; v->group_items_dirty = true;
         if (grouped(v)) { update_scroll(v); if (v->dead) return true; }
     }
     if (li->mask & LVIF_STATE) { set_state(v, i, li->state, li->stateMask); if (v->dead) return true; }
@@ -2688,7 +2689,7 @@ bool sort_items(listview *v, compare_t cmp, LPARAM data, bool by_index)
     std::vector<lv_item> sorted; sorted.reserve(idx.size());
     for (int k : idx) sorted.push_back(std::move(v->items[(size_t)k]));
     v->items.swap(sorted);
-    v->gl_dirty = true;
+    v->gl_dirty = true; v->group_items_dirty = true;
     if (v->items.size() > 2000) v->cached_list_cx = -1;
     v->focus = -1;
     for (size_t k = 0; k < v->items.size(); k++) if (v->items[k].state & LVIS_FOCUSED) v->focus = (int)k;
@@ -2699,7 +2700,7 @@ bool sort_items(listview *v, compare_t cmp, LPARAM data, bool by_index)
 
 /* ------------------------------------------------------------------ groups */
 
-void groups_changed(listview *v) { v->gl_dirty = true; update_scroll(v); if (!v->dead) redraw(v); }
+void groups_changed(listview *v) { v->gl_dirty = true; v->group_items_dirty = true; update_scroll(v); if (!v->dead) redraw(v); }
 /* the bytes of a caller's LVGROUP to use: the whole struct, the pre-Vista part (LVGROUP_V5_SIZE) or 0 (unusable) */
 size_t lvgroup_size(const void *p, bool write)
 {
@@ -2800,8 +2801,28 @@ bool get_group(listview *v, int gi, void *p)
         if (g.mask & LVGF_TITLEIMAGE) g.iTitleImage = gr.title_image;
         if (g.mask & LVGF_EXTENDEDIMAGE) g.iExtendedImage = gr.ext_image;
         if (g.mask & LVGF_ITEMS) {
-            g.cItems = 0; g.iFirstItem = -1;
-            for (size_t k = 0; k < v->items.size(); k++) if (v->items[k].group == gr.id) { if (!g.cItems++) g.iFirstItem = (int)k; }
+            if (v->group_items_dirty) {
+                for (lv_group &x : v->groups) { x.cached_citems = 0; x.cached_first = -1; }
+                for (size_t k = 0; k < v->items.size(); k++) {
+                    int idx = group_index(v, v->items[k].group);
+                    if (idx >= 0) {
+                        lv_group &tg = v->groups[(size_t)idx];
+                        if (!tg.cached_citems++) tg.cached_first = (int)k;
+                    }
+                }
+                if (v->group_idx.size() != v->groups.size()) {
+                    for (lv_group &x : v->groups) {
+                        int first_gi = group_index(v, x.id);
+                        if (first_gi >= 0) {
+                            x.cached_citems = v->groups[(size_t)first_gi].cached_citems;
+                            x.cached_first = v->groups[(size_t)first_gi].cached_first;
+                        }
+                    }
+                }
+                v->group_items_dirty = false;
+            }
+            g.cItems = (UINT)gr.cached_citems;
+            g.iFirstItem = gr.cached_first;
         }
     }
     memcpy(p, &g, n);
@@ -2925,7 +2946,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0002: {   /* WM_DESTROY */
         if (!owner_data(v)) delete_all(v, true);
-        else { v->items.clear(); v->od_state.clear(); v->od_count = 0; }
+        else { v->items.clear(); v->od_state.clear(); v->od_count = 0; v->group_items_dirty = true; }
         return defproc(h, m, wp, lp);
     }
     case 0x0018: {   /* WM_SHOWWINDOW */

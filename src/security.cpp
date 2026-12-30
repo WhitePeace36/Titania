@@ -1106,12 +1106,13 @@ DWORD duplicate_token_sa(HANDLE src, DWORD access, int level, int type, bool eff
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { s };
     DWORD k = s->kind;
     if (!out) return 998;
-    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
-        return ERROR_PRIVILEGE_NOT_HELD;
     if (type != 1 && type != 2) return ERROR_INVALID_PARAMETER;
     if (level < 0 || level > 3) return ERROR_BAD_IMPERSONATION_LEVEL_;
     /* an impersonation token cannot become one with a higher level, nor a primary one below SecurityImpersonation */
     if ((k >> 8 & 0xFF) == 2 && ((type == 2 && level > (int)(k & 0xFF)) || (type == 1 && (k & 0xFF) < 2))) return ERROR_BAD_IMPERSONATION_LEVEL_;
+    if (access & ~0xF31F01FFu) return ERROR_ACCESS_DENIED;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return ERROR_PRIVILEGE_NOT_HELD;
     /* a primary token keeps the requested level too (TokenStatistics reports it, Win11) */
     token *n = token_copy(s, (type == 1 ? KIND_PRIMARY | (DWORD)level : imp_kind(level)) | (k & IMP_ANONYMOUS));
     if (!n) return ERROR_NOT_ENOUGH_MEMORY;

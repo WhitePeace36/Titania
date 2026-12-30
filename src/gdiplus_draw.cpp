@@ -1810,15 +1810,35 @@ GP_GET(GetPixelOffsetMode, pixel_offset)
 GP_GET(GetTextRenderingHint, text_hint)
 GP_GET(GetPageUnit, page_unit)
 static WINAPI GpStatus tt_GdipGetTextContrast(GpGraphics *g, UINT *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); *v = (UINT)g->st.text_contrast; return Ok; }
+static WINAPI __attribute__((noinline, cold)) void meta_rec_prop_cold(GpGraphics *g, WORD rec, WORD fl)
+{
+    if (meta_is_emfplus(g)) meta_rec_prop(g, rec, fl, nullptr, 0);
+}
+static WINAPI __attribute__((noinline, cold)) void meta_rec_origin_cold(GpGraphics *g, INT x, INT y)
+{
+    if (meta_is_emfplus(g)) { INT d[2] = { x, y }; meta_rec_prop(g, 0x401D, 0, d, 8); }
+}
+static WINAPI __attribute__((noinline, cold)) void meta_rec_page_transform_cold(GpGraphics *g)
+{
+    if (meta_is_emfplus(g)) meta_rec_page_transform(g, g->st.page_unit, g->st.page_scale);
+}
+static WINAPI __attribute__((noinline, cold)) void meta_rec_world_transform_cold(GpGraphics *g, WORD rec, INT order, const REAL *m, UINT cnt)
+{
+    if (meta_is_emfplus(g)) meta_rec_world_transform(g, rec, order, m, cnt);
+}
+static WINAPI __attribute__((noinline, cold)) void meta_rec_world_xy_cold(GpGraphics *g, WORD rec, INT order, REAL x, REAL y)
+{
+    if (meta_is_emfplus(g)) { REAL d[2] = { x, y }; meta_rec_world_transform(g, rec, order, d, 2); }
+}
 static WINAPI TT_NOSP GpStatus set_state(GpGraphics *g, INT v, INT lo, INT hi, INT *field, WORD rec_type = 0)
 {
     GP_LOCK(g);   /* Windows: ObjectBusy before the value is checked */
     if (v < lo || v > hi) return InvalidParameter;
     bool changed = (*field != v);
     *field = v;
-    if (changed && rec_type && gp_has_meta(g) && meta_is_emfplus(g)) {
+    if (__builtin_expect(changed && rec_type && gp_has_meta(g), 0)) {
         WORD fl = (rec_type == 0x401E) ? (WORD)((v << 1) | ((v == 2 || v >= 4) ? 1 : 0)) : (WORD)v;
-        meta_rec_prop(g, rec_type, fl, nullptr, 0);
+        meta_rec_prop_cold(g, rec_type, fl);
     }
     return Ok;
 }
@@ -1838,7 +1858,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipSetTextContrast(GpGraphics *g, UINT v)
 {
     if (!g || v > 12) return InvalidParameter;
     GP_LOCK(g);
-    if (g->st.text_contrast != (INT)v) { g->st.text_contrast = (INT)v; if (gp_has_meta(g) && meta_is_emfplus(g)) meta_rec_prop(g, 0x4020, (WORD)v, nullptr, 0); }
+    if (g->st.text_contrast != (INT)v) { g->st.text_contrast = (INT)v; if (__builtin_expect(gp_has_meta(g), 0)) meta_rec_prop_cold(g, 0x4020, (WORD)v); }
     return Ok;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipSetPageUnit(GpGraphics *g, INT v)
@@ -1847,7 +1867,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipSetPageUnit(GpGraphics *g, INT v)
     GP_LOCK(g);   /* Windows: ObjectBusy before the value is checked */
     if (v < 1 || v > 6) return InvalidParameter;
     g->st.page_unit = v;
-    if (gp_has_meta(g) && meta_is_emfplus(g)) meta_rec_page_transform(g, g->st.page_unit, g->st.page_scale);
+    if (__builtin_expect(gp_has_meta(g), 0)) meta_rec_page_transform_cold(g);
     return Ok;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipSetPageScale(GpGraphics *g, REAL v)
@@ -1856,7 +1876,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipSetPageScale(GpGraphics *g, REAL v)
     GP_LOCK(g);   /* Windows: ObjectBusy before the value is checked */
     if (!(v > 0) || v > 1e9f) return InvalidParameter;
     g->st.page_scale = v;
-    if (gp_has_meta(g) && meta_is_emfplus(g)) meta_rec_page_transform(g, g->st.page_unit, g->st.page_scale);
+    if (__builtin_expect(gp_has_meta(g), 0)) meta_rec_page_transform_cold(g);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetPageScale(GpGraphics *g, REAL *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); *v = g->st.page_scale; return Ok; }
@@ -1868,7 +1888,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipSetRenderingOrigin(GpGraphics *g, INT x, I
     GP_LOCK(g);
     if (g->st.origin_x != x || g->st.origin_y != y) {
         g->st.origin_x = x; g->st.origin_y = y;
-        if (gp_has_meta(g) && meta_is_emfplus(g)) { INT d[2] = { x, y }; meta_rec_prop(g, 0x401D, 0, d, 8); }
+        if (__builtin_expect(gp_has_meta(g), 0)) meta_rec_origin_cold(g, x, y);
     }
     return Ok;
 }
@@ -1998,13 +2018,13 @@ static WINAPI TT_NOSP GpStatus tt_GdipTransformMatrixPoints(const GpMatrix *m, G
     for (INT i = 0; i < n; i++) pts[i] = xf(*m, pts[i].X, pts[i].Y);
     return Ok;
 }
-static WINAPI TT_NOSP GpStatus tt_GdipSetWorldTransform(GpGraphics *g, const GpMatrix *m) { if (!g || !m) return InvalidParameter; GP_LOCK(g); g->st.world = *m; if (gp_has_meta(g) && meta_is_emfplus(g)) meta_rec_world_transform(g, 0x402A, 0, m->m, 6); return Ok; }
+static WINAPI TT_NOSP GpStatus tt_GdipSetWorldTransform(GpGraphics *g, const GpMatrix *m) { if (!g || !m) return InvalidParameter; GP_LOCK(g); g->st.world = *m; if (__builtin_expect(gp_has_meta(g), 0)) meta_rec_world_transform_cold(g, 0x402A, 0, m->m, 6); return Ok; }
 static WINAPI TT_NOSP GpStatus tt_GdipGetWorldTransform(GpGraphics *g, GpMatrix *m) { if (!g || !m) return InvalidParameter; GP_LOCK(g); *m = g->st.world; return Ok; }
-static WINAPI TT_NOSP GpStatus tt_GdipResetWorldTransform(GpGraphics *g) { if (!g) return InvalidParameter; GP_LOCK(g); g->st.world = GpMatrix(); if (gp_has_meta(g) && meta_is_emfplus(g)) meta_rec_world_transform(g, 0x402B, 0, nullptr, 0); return Ok; }
-static WINAPI TT_NOSP GpStatus tt_GdipTranslateWorldTransform(GpGraphics *g, REAL x, REAL y, INT order) { if (!g || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, translation(x, y), order); if (gp_has_meta(g) && meta_is_emfplus(g)) { REAL d[2] = { x, y }; meta_rec_world_transform(g, 0x402D, order, d, 2); } return Ok; }
-static WINAPI TT_NOSP GpStatus tt_GdipScaleWorldTransform(GpGraphics *g, REAL x, REAL y, INT order) { if (!g || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, scaling(x, y), order); if (gp_has_meta(g) && meta_is_emfplus(g)) { REAL d[2] = { x, y }; meta_rec_world_transform(g, 0x402E, order, d, 2); } return Ok; }
+static WINAPI TT_NOSP GpStatus tt_GdipResetWorldTransform(GpGraphics *g) { if (!g) return InvalidParameter; GP_LOCK(g); g->st.world = GpMatrix(); if (__builtin_expect(gp_has_meta(g), 0)) meta_rec_world_transform_cold(g, 0x402B, 0, nullptr, 0); return Ok; }
+static WINAPI TT_NOSP GpStatus tt_GdipTranslateWorldTransform(GpGraphics *g, REAL x, REAL y, INT order) { if (!g || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, translation(x, y), order); if (__builtin_expect(gp_has_meta(g), 0)) meta_rec_world_xy_cold(g, 0x402D, order, x, y); return Ok; }
+static WINAPI TT_NOSP GpStatus tt_GdipScaleWorldTransform(GpGraphics *g, REAL x, REAL y, INT order) { if (!g || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, scaling(x, y), order); if (__builtin_expect(gp_has_meta(g), 0)) meta_rec_world_xy_cold(g, 0x402E, order, x, y); return Ok; }
 static WINAPI TT_NOSP GpStatus tt_GdipRotateWorldTransform(GpGraphics *g, REAL a, INT order) { if (!g || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, rotation(a), order); if (gp_has_meta(g) && meta_is_emfplus(g)) meta_rec_world_transform(g, 0x402F, order, &a, 1); return Ok; }
-static WINAPI TT_NOSP GpStatus tt_GdipMultiplyWorldTransform(GpGraphics *g, const GpMatrix *m, INT order) { if (!m) return Ok; if (!g || !order_ok(order) || !gp_valid(m, GP_KIND_MATRIX)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, *m, order); if (gp_has_meta(g) && meta_is_emfplus(g)) meta_rec_world_transform(g, 0x402C, order, m->m, 6); return Ok; }
+static WINAPI TT_NOSP GpStatus tt_GdipMultiplyWorldTransform(GpGraphics *g, const GpMatrix *m, INT order) { if (!m) return Ok; if (!g || !order_ok(order) || !gp_valid(m, GP_KIND_MATRIX)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, *m, order); if (__builtin_expect(gp_has_meta(g), 0)) meta_rec_world_transform_cold(g, 0x402C, order, m->m, 6); return Ok; }
 
 /* ---------------------------------------------------------------- brushes and pens */
 static WINAPI TT_NOSP GpStatus tt_GdipCreateSolidFill(ARGB c, GpBrush **out) { if (!gp_initialized()) return GdiplusNotInitialized; if (!out) return InvalidParameter; *out = nullptr; GpBrush *b = new (std::nothrow) GpBrush(); if (!b) return OutOfMemory; b->color = c; gp_obj_reg(b, GP_KIND_BRUSH); *out = b; return Ok; }

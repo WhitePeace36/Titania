@@ -2387,6 +2387,22 @@ static WINAPI BOOL tt_GetTextExtentExPointI(HDC h, const WORD *gi, int n, int ma
 static BOOL get_char_width32_w_host(HDC h, UINT first, UINT last, int *out, bool has_out = true)
 {
     const size_t n = has_out && out && last >= first && last <= 0xFFFF ? (size_t)(last - first) + 1 : 0;
+    if (n) {
+        text_shared t(h);
+        if (t.dc) {
+            gdi_face *f = t.fc->face;
+            double sx = gdi_scale_x(t.dc);
+            bool ok = true;
+            for (size_t i = 0; i < n; i++) {
+                const char_hit *hit = f->chars.peek(first + (UINT)i);
+                if (!hit) { ok = false; break; }
+                const glyph *gl = hit->who->glyphs.peek(hit->gi);
+                if (!gl) { ok = false; break; }
+                out[i] = (int)lround(sx ? gl->adv / sx : gl->adv);
+            }
+            if (ok) return TRUE;
+        }
+    }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2557,8 +2573,8 @@ static WINAPI BOOL tt_GetCharWidth32A(HDC h, UINT first, UINT last, int *out)
 #endif
     return FALSE;
 }
-/* GetCharWidthI and GetCharABCWidthsI: one() for each glyph index, the program's arrays used without the lock */
-template <class T, class F> static BOOL glyph_widths(HDC h, UINT first, UINT n, const WORD *gis, T *out, F one)
+/* GetCharWidthI and GetCharABCWidthsI: fast() under text_shared when all glyphs are cached, else one() under gdi_guard */
+template <class T, class Fast, class F> static BOOL glyph_widths(HDC h, UINT first, UINT n, const WORD *gis, T *out, Fast fast, F one)
 {
     if (n && !gis && (first > 0xFFFFu || (uint64_t)n > 0x10000u - (uint64_t)first)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -2578,7 +2594,12 @@ template <class T, class F> static BOOL glyph_widths(HDC h, UINT first, UINT n, 
     tt::guest_array<T> w(n);
     if (!gi.p || !w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (n && gis && !gi.read(gis, n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    {
+    bool done = false;
+    if (out) {
+        text_shared t(h);
+        if (t.dc) done = fast(gdi_scale_x(t.dc), t.fc->face, gis ? gi.p : nullptr, first, n, w.p);
+    }
+    if (!done) {
         gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
         if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2592,7 +2613,16 @@ template <class T, class F> static BOOL glyph_widths(HDC h, UINT first, UINT n, 
 }
 static WINAPI BOOL tt_GetCharWidthI(HDC h, UINT first, UINT n, const WORD *gis, int *out)
 {
-    return glyph_widths<int>(h, first, n, gis, out, [](double sx, gdi_face *f, FT_UInt gi, int *w) { int adv = render(f->main, gi, f).adv; *w = (int)lround(sx ? adv / sx : adv); });
+    return glyph_widths<int>(h, first, n, gis, out,
+        [](double sx, const gdi_face *f, const WORD *gi, UINT first_, UINT cnt, int *w) {
+            for (UINT i = 0; i < cnt; i++) {
+                const glyph *gl = f->main.glyphs.peek(gi ? gi[i] : first_ + i);
+                if (!gl) return false;
+                w[i] = (int)lround(sx ? gl->adv / sx : gl->adv);
+            }
+            return true;
+        },
+        [](double sx, gdi_face *f, FT_UInt gi, int *w) { int adv = render(f->main, gi, f).adv; *w = (int)lround(sx ? adv / sx : adv); });
 }
 static BOOL get_char_width_float_w_host(HDC h, UINT first, UINT last, float *out)
 {
@@ -2668,6 +2698,25 @@ static void abc_of(double sx, gdi_face *owner, gdi_face_impl &fi, FT_UInt gi, AB
 static BOOL get_char_abc_widths_w_host(HDC h, UINT first, UINT last, ABC_ *out, bool has_out = true)
 {
     const size_t n = has_out && out && last >= first && last <= 0xFFFF ? (size_t)(last - first) + 1 : 0;
+    if (n) {
+        text_shared t(h);
+        if (t.dc && !t.fc->face->main.vertical) {
+            gdi_face *f = t.fc->face;
+            double sx = gdi_scale_x(t.dc);
+            bool ok = true;
+            for (size_t i = 0; i < n; i++) {
+                const char_hit *hit = f->chars.peek(first + (UINT)i);
+                if (!hit || hit->who->vertical) { ok = false; break; }
+                const glyph *gl = hit->who->glyphs.peek(hit->gi);
+                if (!gl) { ok = false; break; }
+                int a = gl->w ? gl->left : 0, b = gl->w ? gl->w : 1, c = gl->adv - a - b;
+                out[i].abcA = (int)lround(sx ? a / sx : a);
+                out[i].abcB = (UINT)(int)lround(sx ? b / sx : b);
+                out[i].abcC = (int)lround(sx ? c / sx : c);
+            }
+            if (ok) return TRUE;
+        }
+    }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!n) { if (!has_out || !out || last < first) tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2727,7 +2776,20 @@ static WINAPI BOOL tt_GetCharABCWidthsA(HDC h, UINT first, UINT last, ABC_ *out)
 }
 static WINAPI BOOL tt_GetCharABCWidthsI(HDC h, UINT first, UINT n, const WORD *gis, ABC_ *out)
 {
-    return glyph_widths<ABC_>(h, first, n, gis, out, [](double sx, gdi_face *f, FT_UInt gi, ABC_ *abc) { abc_of(sx, f, f->main, gi, abc); });
+    return glyph_widths<ABC_>(h, first, n, gis, out,
+        [](double sx, const gdi_face *f, const WORD *gi, UINT first_, UINT cnt, ABC_ *abc) {
+            if (f->main.vertical) return false;
+            for (UINT i = 0; i < cnt; i++) {
+                const glyph *gl = f->main.glyphs.peek(gi ? gi[i] : first_ + i);
+                if (!gl) return false;
+                int a = gl->w ? gl->left : 0, b = gl->w ? gl->w : 1, c = gl->adv - a - b;
+                abc[i].abcA = (int)lround(sx ? a / sx : a);
+                abc[i].abcB = (UINT)(int)lround(sx ? b / sx : b);
+                abc[i].abcC = (int)lround(sx ? c / sx : c);
+            }
+            return true;
+        },
+        [](double sx, gdi_face *f, FT_UInt gi, ABC_ *abc) { abc_of(sx, f, f->main, gi, abc); });
 }
 typedef struct { float A, B, C; } ABCFLOAT_;
 static BOOL get_char_abc_widths_float_w_host(HDC h, UINT first, UINT last, ABCFLOAT_ *out)
@@ -2766,6 +2828,21 @@ static DWORD get_glyph_indices_w(HDC h, LPCWSTR s, int n, WORD *out, DWORD flags
 }
 static bool glyph_indices(HDC h, const WCHAR *s, int n, WORD *out, DWORD flags)
 {
+    {
+        text_shared t(h);
+        if (t.dc && !t.fc->face->main.vertical) {
+            const gdi_face *f = t.fc->face;
+            const WORD miss = (flags & 1 /* GGI_MARK_NONEXISTING_GLYPHS */) ? 0xFFFF : 0;
+            bool ok = true;
+            for (int i = 0; i < n; i++) {
+                const char_hit *hit = f->chars.peek(s[i]);
+                if (!hit) { ok = false; break; }
+                FT_UInt gi = (hit->who == &f->main) ? hit->gi : 0;
+                out[i] = gi ? (WORD)gi : miss;
+            }
+            if (ok) return true;
+        }
+    }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) return false;
     if (raster_font(font)) {
@@ -2790,7 +2867,10 @@ static bool glyph_indices(HDC h, const WCHAR *s, int n, WORD *out, DWORD flags)
         tt::ScopedLock fl(f->main.file->mu);
         for (int i = 0; i < n; i++) {
             FT_UInt gi = FT_Get_Char_Index(f->main.face, s[i]);
-            if (gi) gi = apply_vert_subst(f->main, gi);
+            if (gi) {
+                if (!f->chars.peek(s[i])) f->chars.emplace(s[i], char_hit{ &f->main, gi });
+                gi = apply_vert_subst(f->main, gi);
+            }
             out[i] = gi ? (WORD)gi : (flags & 1 /* GGI_MARK_NONEXISTING_GLYPHS */) ? 0xFFFF : 0;
         }
     }

@@ -1644,6 +1644,9 @@ struct kmt_adapter_entry {
     UINT adapter_idx;
     bool has_integrated_peer;
     tt_display_adapter ad;
+    bool hwmon_probed;
+    char hwmon_temp[384];
+    char hwmon_fan[384];
 };
 struct kmt_device {
     UINT handle;
@@ -2531,7 +2534,7 @@ static UINT kmt_open_adapter_entry(const std::vector<tt_display_adapter> &list, 
     tt::ScopedWrLock l(st->lock);
     UINT h = alloc_handle_locked(st);
     if (!h) return 0;
-    st->adapters.push_back({ h, (UINT)idx, has_igpu, list[idx] });
+    st->adapters.push_back({ h, (UINT)idx, has_igpu, list[idx], false, {}, {} });
     kmt_fast_adapters_rebuild_locked(st);
     return h;
 }
@@ -3730,22 +3733,37 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         ap.Power = 0;
         ap.Temperature = 450u; /* 45.0 C in deci-Celsius */
         if (ad.pci && ad.sysfs_dev[0]) {
-            char hwdir[288];
-            snprintf(hwdir, sizeof hwdir, "%s/hwmon", ad.sysfs_dev);
-            DIR *d_hw = opendir(hwdir);
-            if (d_hw) {
-                struct dirent *de;
-                while ((de = tt_readdir(d_hw)) != nullptr) {
-                    if (strncmp(de->d_name, "hwmon", 5) != 0) continue;
-                    char hwpath[384];
-                    uint64_t val = 0;
-                    snprintf(hwpath, sizeof hwpath, "%s/%s/temp1_input", hwdir, de->d_name);
-                    if (kmt_read_sysfs_u64(hwpath, &val) && val > 0 && val < 200000) ap.Temperature = (UINT32)(val / 100);
-                    snprintf(hwpath, sizeof hwpath, "%s/%s/fan1_input", hwdir, de->d_name);
-                    if (kmt_read_sysfs_u64(hwpath, &val) && val <= UINT32_MAX) ap.FanRPM = (UINT32)val;
-                    break;
+            if (!ent.hwmon_probed) {
+                char hwdir[288];
+                snprintf(hwdir, sizeof hwdir, "%s/hwmon", ad.sysfs_dev);
+                DIR *d_hw = opendir(hwdir);
+                if (d_hw) {
+                    struct dirent *de;
+                    while ((de = tt_readdir(d_hw)) != nullptr) {
+                        if (strncmp(de->d_name, "hwmon", 5) != 0) continue;
+                        snprintf(ent.hwmon_temp, sizeof ent.hwmon_temp, "%s/%s/temp1_input", hwdir, de->d_name);
+                        snprintf(ent.hwmon_fan, sizeof ent.hwmon_fan, "%s/%s/fan1_input", hwdir, de->d_name);
+                        break;
+                    }
+                    closedir(d_hw);
                 }
-                closedir(d_hw);
+                ent.hwmon_probed = true;
+                if (kmt_state *st = kmt()) {
+                    tt::ScopedWrLock l(st->lock);
+                    for (auto &ae : st->adapters) {
+                        if (ae.handle == d.hAdapter) {
+                            ae.hwmon_probed = true;
+                            memcpy(ae.hwmon_temp, ent.hwmon_temp, sizeof ae.hwmon_temp);
+                            memcpy(ae.hwmon_fan, ent.hwmon_fan, sizeof ae.hwmon_fan);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (ent.hwmon_temp[0]) {
+                uint64_t val = 0;
+                if (kmt_read_sysfs_u64(ent.hwmon_temp, &val) && val > 0 && val < 200000) ap.Temperature = (UINT32)(val / 100);
+                if (kmt_read_sysfs_u64(ent.hwmon_fan, &val) && val <= UINT32_MAX) ap.FanRPM = (UINT32)val;
             }
         }
         memcpy(d.pPrivateDriverData, &ap, sizeof ap);

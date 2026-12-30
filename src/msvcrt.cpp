@@ -2001,19 +2001,21 @@ static CDECL int tt__fstat64i32(int fd, ms_stat64i32 *m)
     m->st_atime_ = s.st_atime_; m->st_mtime_ = s.st_mtime_; m->st_ctime_ = s.st_ctime_;
     return 0;
 }
-/* timezone data (above, with _tzset): _timezone is seconds west of UTC, _tzname the standard/daylight names */
+TT_EXPORTS("ucrtbase", crt_args_ucrt, { "__p___argc", (void *)tt_ucrt___p___argc }, { "__p___argv", (void *)tt_ucrt___p___argv },
+    { "__p___wargv", (void *)tt_ucrt___p___wargv })
+TT_EXPORTS("msvcrt", crt_games,
+    TT_MSVCRT(_wgetcwd), TT_MSVCRT(_wchdir), TT_X(_fstat64i32))
+#ifdef __x86_64__
+/* timezone data (above, with _tzset): _timezone is seconds west of UTC, _tzname the standard/daylight names; i386 exports live in msvcrt_time.cpp on < 2 GiB CrtTzCells */
 static CDECL int32_t *tt___p__timezone(void) { TT_LEAF(); return &crt_timezone; }
 static CDECL int32_t *tt___p__daylight(void) { TT_LEAF(); return &crt_daylight; }
 static CDECL int32_t *tt___p__dstbias(void) { TT_LEAF(); return &crt_dstbias; }
 static CDECL char **tt___p__tzname(void) { TT_LEAF(); return crt_tzname; }
-
-TT_EXPORTS("ucrtbase", crt_args_ucrt, { "__p___argc", (void *)tt_ucrt___p___argc }, { "__p___argv", (void *)tt_ucrt___p___argv },
-    { "__p___wargv", (void *)tt_ucrt___p___wargv })
-TT_EXPORTS("msvcrt", crt_games,
-    TT_MSVCRT(_wgetcwd), TT_MSVCRT(_wchdir), TT_X(_fstat64i32),
+TT_EXPORTS("msvcrt", crt_tz_data,
     { "_timezone", (void *)&crt_timezone }, { "_daylight", (void *)&crt_daylight },
     { "_dstbias", (void *)&crt_dstbias }, { "_tzname", (void *)crt_tzname }, { "__p__timezone", (void *)tt___p__timezone },
     { "__p__daylight", (void *)tt___p__daylight }, { "__p__tzname", (void *)tt___p__tzname }, { "__p__dstbias", (void *)tt___p__dstbias })
+#endif
 
 /* ---- directory enumeration: _findfirst/_findnext/_findclose in all struct layouts ----
  * msvcrt's _findfirst/_wfindfirst use 64-bit times with a 32-bit size on x64 and 32-bit times on x86
@@ -2317,7 +2319,8 @@ TT_EXPORTS("msvcrt", crt_find,
     { "_sys_errlist", (void *)crt_sys_errlist }, TT_X(_get_wide_winmain_command_line), TT_X(_get_narrow_winmain_command_line),
     TT_X(__fpe_flt_rounds))
 
-/* ---- UCRT accessors for the timezone globals (the UCRT exports functions, not data) ---- */
+#ifdef __x86_64__
+/* ---- UCRT accessors for the timezone globals (i386 exports live in msvcrt_time.cpp on < 2 GiB CrtTzCells) ---- */
 static CDECL int32_t *tt___timezone(void) { TT_LEAF(); return &crt_timezone; }
 static CDECL int32_t *tt___daylight(void) { TT_LEAF(); return &crt_daylight; }
 static CDECL int32_t *tt___dstbias(void) { TT_LEAF(); return &crt_dstbias; }
@@ -2338,17 +2341,19 @@ template <crt_dll D> static CDECL int tt__get_tzname(size_t *ret, char *buf, siz
     memcpy(buf, crt_tzname[i], l);
     return 0;
 }
+TT_EXPORTS("ucrtbase", ucrt_tzname, TT_UCRT(_get_tzname), TT_UCRT(_get_timezone), TT_UCRT(_get_daylight), TT_UCRT(_get_dstbias),
+    TT_O(_get_tzname), TT_O(_get_timezone), TT_O(_get_daylight), TT_O(_get_dstbias))
+TT_EXPORTS("msvcrt", crt_tz_ucrt,
+    TT_X(__timezone), TT_X(__daylight), TT_X(__dstbias), TT_X(__tzname), { "_get_timezone", (void *)tt__get_timezone<CRT_SHARED> }, { "_get_daylight", (void *)tt__get_daylight<CRT_SHARED> },
+    { "_get_dstbias", (void *)tt__get_dstbias<CRT_SHARED> }, { "_get_tzname", (void *)tt__get_tzname<CRT_SHARED> })
+#endif
 /* per-thread invalid parameter handlers (the handler is never called: Titania's CRT reports errors through errno) */
 static thread_local void *crt_tl_ip_handler;
 extern "C" void *tt_crt_tl_ip_handler(void) { return crt_tl_ip_handler; }
 static CDECL void *tt__set_thread_local_invalid_parameter_handler(void *h) { TT_LEAF(); void *o = crt_tl_ip_handler; crt_tl_ip_handler = h; return o; }
 static CDECL void *tt__get_thread_local_invalid_parameter_handler(void) { TT_LEAF(); return crt_tl_ip_handler; }
-TT_EXPORTS("ucrtbase", ucrt_tzname, TT_UCRT(_get_tzname), TT_UCRT(_get_timezone), TT_UCRT(_get_daylight), TT_UCRT(_get_dstbias),
-    TT_O(_get_tzname), TT_O(_get_timezone), TT_O(_get_daylight), TT_O(_get_dstbias))
-TT_EXPORTS("msvcrt", crt_tz_ucrt,
-    TT_X(__timezone), TT_X(__daylight), TT_X(__dstbias), TT_X(__tzname), { "_get_timezone", (void *)tt__get_timezone<CRT_SHARED> }, { "_get_daylight", (void *)tt__get_daylight<CRT_SHARED> },
-    { "_get_dstbias", (void *)tt__get_dstbias<CRT_SHARED> }, { "_get_tzname", (void *)tt__get_tzname<CRT_SHARED> }, TT_X(_set_thread_local_invalid_parameter_handler),
-    TT_X(_get_thread_local_invalid_parameter_handler))
+TT_EXPORTS("msvcrt", crt_tl_iph,
+    TT_X(_set_thread_local_invalid_parameter_handler), TT_X(_get_thread_local_invalid_parameter_handler))
 
 
 

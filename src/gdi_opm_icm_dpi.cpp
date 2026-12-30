@@ -637,14 +637,65 @@ void xyz_to_linear_srgb(double X, double Y, double Z, double *r, double *g, doub
     *b =  0.0557 * X - 0.2040 * Y + 1.0570 * Z;
 }
 
+/* Precomputed linear->sRGB8 LUT with exact double thresholds (0 LSB error, 0 per-pixel pow()) */
+struct IcmSrgb8Lut {
+    BYTE approx[4096];
+    double thresh[257];
+    static inline double bits_to_d(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
+    static inline uint64_t d_to_bits(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
+    static inline BYTE ref(double c)
+    {
+        double s = (c <= 0.0031308) ? (12.92 * c) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+        int v = (int)lround(s * 255.0);
+        return (BYTE)(v < 0 ? 0 : v > 255 ? 255 : v);
+    }
+    IcmSrgb8Lut()
+    {
+        for (unsigned i = 0; i < 4096; i++) approx[i] = ref((double)i / 4095.0);
+        thresh[0] = 0.0; thresh[256] = 2.0;
+        uint64_t lo_all = d_to_bits(0.0), hi_all = d_to_bits(1.0);
+        for (unsigned k = 1; k < 256; k++) {
+            uint64_t lo = lo_all, hi = hi_all;
+            while (lo < hi) {
+                uint64_t mid = lo + ((hi - lo) >> 1);
+                if (ref(bits_to_d(mid)) >= k) hi = mid; else lo = mid + 1;
+            }
+            thresh[k] = bits_to_d(lo);
+            lo_all = lo;
+        }
+    }
+};
 BYTE linear_to_srgb8(double c)
 {
-    if (c <= 0.0) return 0;
+    if (!(c > 0.0)) return 0;
     if (c >= 1.0) return 255;
-    double s = (c <= 0.0031308) ? (12.92 * c) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
-    int v = (int)lround(s * 255.0);
-    return (BYTE)(v < 0 ? 0 : v > 255 ? 255 : v);
+    if (c <= 0.0031308) {
+        int v = (int)lround((12.92 * c) * 255.0);
+        return (BYTE)(v < 0 ? 0 : v > 255 ? 255 : v);
+    }
+    static const IcmSrgb8Lut lut;
+    BYTE v = lut.approx[(unsigned)(c * 4095.0)];
+    if (c >= lut.thresh[v + 1]) v++;
+    else if (c < lut.thresh[v]) v--;
+    return v;
 }
+/* Lazy per-channel gamma LUT: avoids per-pixel pow() on large loops without wasting 768 pow() on 1-pixel calls */
+struct GammaLut256 {
+    double g[3];
+    uint64_t seen[3][4] = {};
+    double val[3][256];
+    explicit GammaLut256(const double gam[3]) : g{ gam[0], gam[1], gam[2] } {}
+    inline double get(int ch, BYTE b)
+    {
+        int slot = (ch == 1 && g[1] == g[0]) ? 0 : (ch == 2 && g[2] == g[0]) ? 0 : (ch == 2 && g[2] == g[1]) ? 1 : ch;
+        uint64_t bit = 1ULL << (b & 63u);
+        if (!(seen[slot][b >> 6] & bit)) {
+            val[slot][b] = pow(b / 255.0, g[slot]);
+            seen[slot][b >> 6] |= bit;
+        }
+        return val[slot][b];
+    }
+};
 
 } // namespace
 
@@ -692,12 +743,13 @@ static WINAPI BOOL tt_CheckColorsInGamut(HDC hdc, const void *lpRGBTriple, void 
         return TRUE;
     }
 
+    GammaLut256 glut(gam);
     for (DWORD i = 0; i < nCount; i++) {
         RGBTRIPLE_GDI_ px;
         memcpy(&px, &src[i], sizeof px);
-        double lr = pow(px.rgbtRed / 255.0, gam[0]);
-        double lg = pow(px.rgbtGreen / 255.0, gam[1]);
-        double lb = pow(px.rgbtBlue / 255.0, gam[2]);
+        double lr = glut.get(0, px.rgbtRed);
+        double lg = glut.get(1, px.rgbtGreen);
+        double lb = glut.get(2, px.rgbtBlue);
         double X = mat[0][0] * lr + mat[0][1] * lg + mat[0][2] * lb;
         double Y = mat[1][0] * lr + mat[1][1] * lg + mat[1][2] * lb;
         double Z = mat[2][0] * lr + mat[2][1] * lg + mat[2][2] * lb;
@@ -764,6 +816,7 @@ static WINAPI BOOL tt_ColorCorrectPalette(HDC hdc, HGDIOBJ hPal, DWORD deFirst, 
     }
     double bright = (double)color_adj[9] / 100.0;
     double contrast = 1.0 + (double)color_adj[8] / 100.0;
+    GammaLut256 glut(gam);
     for (size_t i = deFirst; i < end; i++) {
         uint32_t e = pal->entries[i];
         BYTE r = (BYTE)(e & 0xFFu);
@@ -771,9 +824,9 @@ static WINAPI BOOL tt_ColorCorrectPalette(HDC hdc, HGDIOBJ hPal, DWORD deFirst, 
         BYTE b = (BYTE)((e >> 16) & 0xFFu);
         uint32_t flags = e & 0xFF000000u;
         if (calibrated) {
-            double lr = pow(r / 255.0, gam[0]);
-            double lg = pow(gr / 255.0, gam[1]);
-            double lb = pow(b / 255.0, gam[2]);
+            double lr = glut.get(0, r);
+            double lg = glut.get(1, gr);
+            double lb = glut.get(2, b);
             double X = mat[0][0] * lr + mat[0][1] * lg + mat[0][2] * lb;
             double Y = mat[1][0] * lr + mat[1][1] * lg + mat[1][2] * lb;
             double Z = mat[2][0] * lr + mat[2][1] * lg + mat[2][2] * lb;
