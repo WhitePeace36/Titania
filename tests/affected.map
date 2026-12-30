@@ -23198,3 +23198,6 @@ src/ntdll_ktm_syscalls.cpp            ^test_h48_p0_valid_access_1440\b
 src/user32_misc.cpp                   ^test_h48_p0_valid_access_1440\b
 src/security.cpp                      ^test_h48_p0_valid_access_1440\b
 tests/test_h48_p0_valid_access_1440.c ^test_h48_p0_valid_access_1440\b
+include/titania.h                     ^test_h47_p1_hdr_uni4_s6_1440\b
+src/spawn.cpp                         ^test_h47_p1_hdr_uni4_s6_1440\b
+tests/test_h47_p1_hdr_uni4_s6_1440.c  ^test_h47_p1_hdr_uni4_s6_1440\b

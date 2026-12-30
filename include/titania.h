@@ -964,18 +964,41 @@ static inline __attribute__((always_inline)) bool tt_probe_write_iosb(void *p, N
     return tt_probe_write_aligned(p, 2 * sizeof(ULONG_PTR), 4, status);
 }
 #ifdef __cplusplus
+#include "../src/util/try_alloc.h"
+extern WINAPI bool tt_probe_peek_copy(void *dst, const void *src, size_t n);
+extern WINAPI bool tt_probe_poke_copy(void *dst, const void *src, size_t n);
 template <typename T>
 static inline bool tt_probe_read_val(const T *p, T *out, NTSTATUS *status)
 {
-    if (!tt_probe_read_range(p, sizeof(T), status)) return false;
-    memcpy(out, p, sizeof(T));
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t max = tt_probe_user_max();
+    uintptr_t last = a + sizeof(T) - 1u;
+    if (!a || a > max || last < a || last > max) {
+        if (status) *status = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    tt_peek_fault_vm = 0;
+    if (!tt_probe_peek_copy(out, p, sizeof(T))) {
+        if (status) *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : STATUS_ACCESS_VIOLATION;
+        return false;
+    }
     return true;
 }
 template <typename T>
 static inline bool tt_probe_write_val(T *p, const T &v, NTSTATUS *status)
 {
-    if (!tt_probe_write_range(p, sizeof(T), status)) return false;
-    memcpy(p, &v, sizeof(T));
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t max = tt_probe_user_max();
+    uintptr_t last = a + sizeof(T) - 1u;
+    if (!a || a > max || last < a || last > max) {
+        if (status) *status = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    tt_peek_fault_vm = 0;
+    if (!tt_probe_poke_copy(p, &v, sizeof(T))) {
+        if (status) *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : STATUS_ACCESS_VIOLATION;
+        return false;
+    }
     return true;
 }
 static inline bool tt_probe_unicode_string(const UNICODE_STRING *us, std::u16string &out, NTSTATUS *status)
@@ -984,10 +1007,33 @@ static inline bool tt_probe_unicode_string(const UNICODE_STRING *us, std::u16str
     UNICODE_STRING u;
     if (!tt_probe_read_val(us, &u, status)) return false;
     if (u.Length == 0) return true;
-    if (!tt_probe_read_range(u.Buffer, u.Length, status)) return false;
-    size_t n = u.Length / 2;
-    out.resize(n);
-    if (n) memcpy(&out[0], u.Buffer, n * 2);
+    uintptr_t a = (uintptr_t)u.Buffer;
+    uintptr_t max = tt_probe_user_max();
+    uintptr_t last = a + (size_t)u.Length - 1u;
+    if (!a || a > max || last < a || last > max) {
+        if (status) *status = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    size_t n = (size_t)u.Length / 2u;
+    if (n && !tt::try_str_reset_resize(out, n)) {
+        if (status) *status = (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+        return false;
+    }
+    tt_peek_fault_vm = 0;
+    if (n && !tt_probe_peek_copy(&out[0], u.Buffer, n * 2u)) {
+        out.clear();
+        if (status) *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    if (u.Length & 1u) {
+        uint8_t tail = 0;
+        tt_peek_fault_vm = 0;
+        if (!tt_probe_peek_copy(&tail, (const uint8_t *)u.Buffer + n * 2u, 1u)) {
+            out.clear();
+            if (status) *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : STATUS_ACCESS_VIOLATION;
+            return false;
+        }
+    }
     return true;
 }
 struct tt_oa_raw {
@@ -1877,8 +1923,8 @@ struct tt_spawn_shared {
     uint64_t main_peb;                        /* with TT_SPAWN_HAS_PEB: its PEB, published once the image is mapped (ImageBaseAddress, ProcessParameters set) */
     uint32_t main_seq;                        /* futex: bumped after main_peb is stored */
     /* with TT_SPAWN_HAS_TOKEN (security.cpp's token blobs): token_size nonzero: the child's primary token (CreateProcessAsUser,
-     * or the restricted token of its creator); imp_*: room for the primary thread's impersonation token, which the parent
-     * writes with SetThreadToken before the first ResumeThread (imp_size stored last) */
+     * or the restricted token of its creator); imp_*: primary thread's impersonation token written by the parent with
+     * SetThreadToken before the first ResumeThread (when imp_off >= size, stored dynamically in the spawn memfd tail; imp_size stored last) */
     uint32_t token_off, token_size;
     uint32_t imp_off, imp_cap, imp_size;
     uint32_t std_inherit[3];                  /* with TT_SPAWN_HAS_STD: the inherited handles that are the child's std handles (0: none) */
@@ -1927,7 +1973,6 @@ bool tt_wl_child_token_end(void *h, char *buf, size_t cap);   /* collect it (or 
 uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap);
 void tt_token_adopt(const uint8_t *blob, uint32_t size, bool impersonation);
 void tt_token_release(void *token);
-#define TT_TOKEN_BLOB_MAX 8192
 /* virtual memory without a TEB (kernel32.cpp; *err / the result: a Win32 error), and the same in another Titania
  * process through its handle broker (hbroker.cpp) */
 void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err);

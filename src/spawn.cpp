@@ -1062,19 +1062,17 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         if (!img_str.empty()) o->u.process.image = strdup(img_str.c_str());
         if (shfd >= 0) {
             struct stat sst;
+            tt_spawn_shared sh_hdr;
             if (!fstat(shfd, &sst) && sst.st_size >= (off_t)sizeof(tt_spawn_shared) &&
-                (uint64_t)sst.st_size <= (uint64_t)SIZE_MAX) {
-                void *sm = mmap(NULL, (size_t)sst.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, shfd, 0);
+                tt_pread_all(shfd, &sh_hdr, sizeof sh_hdr, 0) &&
+                sh_hdr.magic == SPAWN_MAGIC && sh_hdr.size >= sizeof(tt_spawn_shared) &&
+                (uint64_t)sh_hdr.size <= (uint64_t)sst.st_size &&
+                (uint64_t)sh_hdr.size <= (uint64_t)SIZE_MAX) {
+                void *sm = mmap(NULL, (size_t)sh_hdr.size, PROT_READ | PROT_WRITE, MAP_SHARED, shfd, 0);
                 if (sm != MAP_FAILED) {
-                    auto *sh = (tt_spawn_shared *)sm;
-                    if (sh->magic == SPAWN_MAGIC && sh->size >= sizeof(tt_spawn_shared) &&
-                        (uint64_t)sh->size <= (uint64_t)sst.st_size) {
-                        o->u.process.shared = sh;
-                        proc_shared_fd_put(o, shfd);
-                        shfd = -1;
-                    } else {
-                        munmap(sm, (size_t)sst.st_size);
-                    }
+                    o->u.process.shared = (tt_spawn_shared *)sm;
+                    proc_shared_fd_put(o, shfd);
+                    shfd = -1;
                 }
             }
             if (shfd >= 0) close(shfd);
@@ -1290,6 +1288,7 @@ bool tt_spawn_child_il(pid_t pid, DWORD *il)
 }
 
 static int creator_page = -1;  /* tt_spawn_creator, until the start wait is over */
+static int spawn_imp_fd = -1;  /* spawn memfd, kept until the start wait ends for dynamic impersonation token blobs */
 static int main_end_fd = -1;   /* the end pipe of our primary thread (TT_SPAWN_MAIN_THREAD) */
 static int g_pcon_in_fd = -1, g_pcon_out_fd = -1;
 int tt_pcon_in_fd(void) { return __atomic_load_n(&g_pcon_in_fd, __ATOMIC_ACQUIRE); }
@@ -1333,12 +1332,17 @@ void tt_spawn_child_init(void)
      * with /proc/self/environ, which unsetenv does not change) passes the variable on; whatever is at that
      * descriptor number there is not ours (bug: it was mapped and closed) */
     if (!ino_s || fstat(fd, &st) || (unsigned long long)st.st_ino != ino || st.st_size < (off_t)sizeof(tt_spawn_shared)) return;
-    void *m = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) return;
-    if (((tt_spawn_shared *)m)->magic != SPAWN_MAGIC) { munmap(m, (size_t)st.st_size); return; }
+    tt_spawn_shared sh_hdr;
+    if (!tt_pread_all(fd, &sh_hdr, sizeof sh_hdr, 0) ||
+        sh_hdr.magic != SPAWN_MAGIC || sh_hdr.size < sizeof(tt_spawn_shared) ||
+        (uint64_t)sh_hdr.size > (uint64_t)st.st_size || (uint64_t)sh_hdr.size > (uint64_t)SIZE_MAX) {
+        close(fd);
+        return;
+    }
+    void *m = mmap(NULL, (size_t)sh_hdr.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { close(fd); return; }
     tt_spawn_info = (tt_spawn_shared *)m;
-    spawn_info_mapped = (size_t)st.st_size;
+    spawn_info_mapped = (size_t)sh_hdr.size;
     if (const uint32_t c = tt_spawn_info->flags >> SPAWN_CLASS_SHIFT & 15u; c && c != 5 /* NORMAL */) {   /* before anyone can ask for it */
         uint8_t d[24] = {}; const uint32_t v = 1u << c; memcpy(d, &v, 4);
         tt_proc_page_info(tt_proc_page_self(), true, 18, d, ~0u);
@@ -1394,6 +1398,16 @@ void tt_spawn_child_init(void)
         const tt_spawn_creator *cr = spawn_creator(tt_spawn_info);
         if (cr && cr->page_fd >= 3) { creator_page = fcntl(cr->page_fd, F_DUPFD_CLOEXEC, crt_count > 16 ? crt_count : 16); close(cr->page_fd); }
     }
+    if ((tt_spawn_info->flags & TT_SPAWN_HAS_TOKEN) && tt_spawn_info->imp_cap) {
+        int min_fd = crt_count > 16 ? crt_count : 16;
+        spawn_imp_fd = fcntl(fd, F_DUPFD_CLOEXEC, min_fd);
+        if (spawn_imp_fd < 0) {
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+            spawn_imp_fd = fd;
+            fd = -1;
+        }
+    }
+    if (fd >= 0) close(fd);
     {
         int pin = -1, pout = -1;
         if (spawn_read_startup_ext_fds(&pin, &pout)) {
@@ -1648,9 +1662,24 @@ bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
         if (s & 4u && getppid() != (pid_t)sh->parent_pid && __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE) & 4u) creator_gone(sh);
     }
     if (creator_page >= 0) { close(creator_page); creator_page = -1; }
+    int imp_fd = spawn_imp_fd;
+    spawn_imp_fd = -1;
     /* the impersonation token the parent put on this thread while it waited (Chromium's sandbox: its initial token) */
     uint32_t isz = tok ? __atomic_load_n(&sh->imp_size, __ATOMIC_ACQUIRE) : 0;
-    if (isz && isz <= sh->imp_cap && (uint64_t)sh->imp_off + sh->imp_cap <= sh->size) tt_token_adopt((const uint8_t *)sh + sh->imp_off, isz, true);
+    if (isz) {
+        if (sh->imp_off < spawn_info_mapped && isz <= sh->imp_cap &&
+            (uint64_t)sh->imp_off + isz <= spawn_info_mapped) {
+            tt_token_adopt((const uint8_t *)sh + sh->imp_off, isz, true);
+        } else if (imp_fd >= 0 && sh->imp_off >= sh->size) {
+            std::vector<uint8_t> imp_blob;
+            if (tt::try_vec_grow(imp_blob, isz)) {
+                imp_blob.resize(isz);
+                if (tt_pread_all(imp_fd, imp_blob.data(), isz, sh->imp_off))
+                    tt_token_adopt(imp_blob.data(), isz, true);
+            }
+        }
+    }
+    if (imp_fd >= 0) close(imp_fd);
     if (tt_peb && __atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE)) {
         __atomic_fetch_or((uint32_t *)(tt_peb + PEB_CrossProcessFlags), PEB_CPF_IN_JOB, __ATOMIC_RELEASE);
 #if !TT_64
@@ -3019,6 +3048,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (opt.attr_ppid) tt_spawn_parent_enter(opt.attr_ppid);
     for (int tries = 0;; tries++) {
         uint32_t n = tt_spawn_token_blob(NULL, 0);
+        if (!tt::try_vec_grow(tok_blob, n)) { abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
         tok_blob.resize(n);
         if (!n || tt_spawn_token_blob(tok_blob.data(), n) == n) break;
         if (tries == 8) { abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }   /* (changing all the time) */
@@ -3026,9 +3056,6 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     uint32_t tok_size = (uint32_t)tok_blob.size();
     uint64_t tok_off64 = (size64 + 7u) & ~7ull;
     if (tok_size) size64 = tok_off64 + tok_size;
-    uint32_t imp_cap = (opt.suspended || opt.proc_suspended) ? TT_TOKEN_BLOB_MAX : 0;
-    uint64_t imp_off64 = (size64 + 7u) & ~7ull;
-    if (imp_cap) size64 = imp_off64 + imp_cap;
     std::vector<BYTE> proc_sd_blob, thr_sd_blob;
     if (opt.proc_sa) tt_sa_build_sd_for_type(TT_OBJ_PROCESS, 0, opt.proc_sa, &proc_sd_blob);
     if (opt.thread_sa) tt_sa_build_sd_for_type(TT_OBJ_THREAD, 0, opt.thread_sa, &thr_sd_blob);
@@ -3040,7 +3067,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (thr_sd_size) size64 = thr_sd_off64 + thr_sd_size;
     if (size64 > (uint64_t)UINT32_MAX - 0x40000u || size64 > (uint64_t)SIZE_MAX) { abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
     uint32_t hdr = (uint32_t)hdr64, inh_off = (uint32_t)inh_off64, r2_off = (uint32_t)r2_off64;
-    uint32_t tok_off = (uint32_t)tok_off64, imp_off = (uint32_t)imp_off64;
+    uint32_t tok_off = (uint32_t)tok_off64;
     uint32_t proc_sd_off = (uint32_t)proc_sd_off64, thr_sd_off = (uint32_t)thr_sd_off64;
     uint32_t size = (uint32_t)size64;
     extern bool tt_console_attached(void);
@@ -3081,6 +3108,9 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         st_foot_off = (cur + 7) & ~7u;
         size = st_foot_off + (uint32_t)sizeof(tt_spawn_startup_footer);
     }
+    bool want_imp = opt.suspended || opt.proc_suspended;
+    if (want_imp && size > UINT32_MAX - 7u) { abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
+    uint32_t imp_off = want_imp ? ((size + 7u) & ~7u) : 0u;
     int mfd = memfd_create("titania-spawn", MFD_CLOEXEC);
     if (mfd < 0 || !fd_at_least(mfd, fd_floor)) { const int e = errno; if (mfd >= 0) close(mfd); abort_inh(); return e == ENOMEM ? ERROR_NOT_ENOUGH_MEMORY : ERROR_TOO_MANY_OPEN_FILES; }
     if (!tt_fd_fill(mfd, size)) { close(mfd); abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
@@ -3126,7 +3156,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     bool dbg_only_this = (opt.debug_flags & 2) != 0 || (has_explicit_dbg && opt.no_debug_inherit);
     if (debugged) sh->flags |= TT_SPAWN_DEBUG | (dbg_only_this ? TT_SPAWN_DEBUG_ONLY_THIS : 0);
     if (tok_size) { memcpy((uint8_t *)sh + tok_off, tok_blob.data(), tok_size); sh->token_off = tok_off; sh->token_size = tok_size; }
-    if (imp_cap) { sh->imp_off = imp_off; sh->imp_cap = imp_cap; }
+    if (want_imp) { sh->imp_off = imp_off; sh->imp_cap = UINT32_MAX; }
     if (proc_sd_size || thr_sd_size) {
         sh->flags |= TT_SPAWN_HAS_SDS;
         if (proc_sd_size) { memcpy((uint8_t *)sh + proc_sd_off, proc_sd_blob.data(), proc_sd_size); sh->proc_sd_off = proc_sd_off; sh->proc_sd_size = proc_sd_size; }
@@ -3917,19 +3947,53 @@ bool tt_rthread_win32_start(tt_object *t, void **out)
     *out = (void *)(uintptr_t)info.start;
     return true;
 }
-/* SetThreadToken on the primary thread of a child that has not started: the token blob (size 0: none) goes into its
- * spawn page, where the thread takes it when it is resumed. Once it runs, its token is its own business (not
- * supported: ERROR_NOT_SUPPORTED), as is a child started without CREATE_SUSPENDED (no room). 0 or the error. */
+/* SetThreadToken on the primary thread of a child that has not started: the token blob (size 0: none) is written
+ * into the spawn memfd tail (dynamically grown without a fixed ceiling), where the thread takes it when resumed.
+ * Once it runs, its token is its own business (ERROR_NOT_SUPPORTED), as is a child started without CREATE_SUSPENDED. */
+static void ftruncate_eintr_best_effort(int fd, off_t len)
+{
+    int r;
+    do { r = ftruncate(fd, len); } while (r < 0 && errno == EINTR);
+}
+static pthread_mutex_t rthread_imp_lock = PTHREAD_MUTEX_INITIALIZER;
 DWORD tt_rthread_set_token(tt_object *t, const uint8_t *blob, uint32_t size)
 {
-    tt_spawn_shared *sh = t->u.thread.proc ? t->u.thread.proc->u.process.shared : NULL;
+    tt_object *proc = t->u.thread.proc;
+    tt_spawn_shared *sh = proc ? proc->u.process.shared : NULL;
     if (rthread_gone(t)) return ERROR_ACCESS_DENIED;
     if (t->u.thread.byid || !sh) return 50 /* ERROR_NOT_SUPPORTED */;
     if (!(sh->flags & TT_SPAWN_HAS_TOKEN) || !sh->imp_cap || !__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) > TT_MAIN_READY) return 50 /* ERROR_NOT_SUPPORTED */;
-    if (size > sh->imp_cap) return ERROR_NOT_ENOUGH_MEMORY;
-    __atomic_store_n(&sh->imp_size, 0, __ATOMIC_RELEASE);
-    if (size) memcpy((uint8_t *)sh + sh->imp_off, blob, size);
+    if (size && !blob) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(rthread_imp_lock);
+    if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) > TT_MAIN_READY) return 50 /* ERROR_NOT_SUPPORTED */;
+    if (!size) {
+        __atomic_store_n(&sh->imp_size, 0, __ATOMIC_RELEASE);
+        if (sh->imp_off >= sh->size) {
+            int mfd = proc_shared_fd_get(proc);
+            if (mfd >= 0) ftruncate_eintr_best_effort(mfd, (off_t)sh->size);
+        }
+        return 0;
+    }
+    if (sh->imp_off < sh->size) {
+        if (size > sh->imp_cap || (uint64_t)sh->imp_off + size > sh->size) return ERROR_NOT_ENOUGH_MEMORY;
+        __atomic_store_n(&sh->imp_size, 0, __ATOMIC_RELEASE);
+        memcpy((uint8_t *)sh + sh->imp_off, blob, size);
+    } else {
+        int mfd = proc_shared_fd_get(proc);
+        if (mfd < 0) return ERROR_NOT_ENOUGH_MEMORY;
+        uint64_t end = 0;
+        if (__builtin_add_overflow((uint64_t)sh->imp_off, (uint64_t)size, &end) ||
+            end > (uint64_t)SIZE_MAX || end > (uint64_t)std::numeric_limits<off_t>::max())
+            return ERROR_NOT_ENOUGH_MEMORY;
+        if (!tt_fd_fill(mfd, (size_t)end)) return ERROR_NOT_ENOUGH_MEMORY;
+        __atomic_store_n(&sh->imp_size, 0, __ATOMIC_RELEASE);
+        if (!tt_pwrite_all(mfd, blob, size, sh->imp_off)) return ERROR_NOT_ENOUGH_MEMORY;
+        struct stat st;
+        if (!fstat(mfd, &st) && st.st_size > 0 && (uint64_t)st.st_size > end)
+            ftruncate_eintr_best_effort(mfd, (off_t)end);
+    }
     __atomic_store_n(&sh->imp_size, size, __ATOMIC_RELEASE);
     return 0;
 }
@@ -4103,9 +4167,12 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
     }
     if (resume && !__atomic_load_n(&t->u.thread.rsusp, __ATOMIC_ACQUIRE) &&
         !(__atomic_load_n(&sh->flags, __ATOMIC_ACQUIRE) & TT_SPAWN_EXT_SUSPENDED)) {   /* only the start suspension: no call into the child */
-        if (__atomic_fetch_and(&sh->suspended, ~1u, __ATOMIC_ACQ_REL) & 1u) {
-            if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
-            return 1;
+        {
+            tt::ScopedLock lk(rthread_imp_lock);
+            if (__atomic_fetch_and(&sh->suspended, ~1u, __ATOMIC_ACQ_REL) & 1u) {
+                if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
+                return 1;
+            }
         }
         /* not started yet and not suspended: nobody else can have suspended it (the handle is ours alone, the child
          * cannot suspend it before it runs), so 0 at once (review 106 R3: it waited for the child's start) */
@@ -4130,9 +4197,12 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
         while (r && !__atomic_compare_exchange_n(&t->u.thread.rsusp, &r, r - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
         return local + start;
     }
-    if (__atomic_fetch_and(&sh->suspended, ~1u, __ATOMIC_ACQ_REL) & 1u) {
-        if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
-        return 1;
+    {
+        tt::ScopedLock lk(rthread_imp_lock);
+        if (__atomic_fetch_and(&sh->suspended, ~1u, __ATOMIC_ACQ_REL) & 1u) {
+            if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
+            return 1;
+        }
     }
     return 0;
 }
@@ -4143,6 +4213,7 @@ void tt_spawn_resume_process(HANDLE h)
     if (!o) return;
     if (o->u.process.shared) {
         tt_spawn_shared *sh = o->u.process.shared;
+        tt::ScopedLock lk(rthread_imp_lock);
         if (__atomic_fetch_and(&sh->suspended, ~2u, __ATOMIC_ACQ_REL) & 2u) {
             if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
         }
