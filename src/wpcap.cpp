@@ -1091,7 +1091,7 @@ static CDECL const char *tt_pcap_lib_version(void)
     tt::ScopedLock l(g_pcap_lock);
     if (g_lib_ver_guest) return g_lib_ver_guest;
     char *copy = pcap_guest_strdup(src);
-    if (!copy) return src;
+    if (!copy) return nullptr;
     __atomic_store_n(&g_lib_ver_guest, copy, __ATOMIC_RELEASE);
     return copy;
 }

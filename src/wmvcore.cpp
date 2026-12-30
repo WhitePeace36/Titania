@@ -33,6 +33,8 @@
 #include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
+#include "util/istream_read.h"
+#include "util/xml_esc.h"
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/try_alloc.h"
@@ -894,16 +896,12 @@ public:
         AddRef();
         self_pin.hold(this);
         STATSTG_ st{};
-        HRESULT shr;
-        { tt::AppCall app; shr = s_->Stat(&st, 1 /* STATFLAG_NONAME */); }
-        if (shr >= 0) return tt_poke_copy(len, &st.cbSize, sizeof(*len)) ? S_OK : E_POINTER;
-        uint64_t pos, end;
-        HRESULT h1, h2;
-        { tt::AppCall app; h1 = s_->Seek(0, 1, &pos); }
-        if (h1 < 0) return E_FAIL;
-        { tt::AppCall app; h2 = s_->Seek(0, 2, &end); }
-        if (h2 < 0) return E_FAIL;
-        { tt::AppCall app; s_->Seek((int64_t)pos, 0, nullptr); }
+        if (tt_istream_stat(s_, &st, sizeof(st), 1 /* STATFLAG_NONAME */, true) >= 0)
+            return tt_poke_copy(len, &st.cbSize, sizeof(*len)) ? S_OK : E_POINTER;
+        uint64_t pos = 0, end = 0;
+        if (tt_istream_seek(s_, 0, 1, &pos, true) < 0) return E_FAIL;
+        if (tt_istream_seek(s_, 0, 2, &end, true) < 0) return E_FAIL;
+        tt_istream_seek(s_, (int64_t)pos, 0, nullptr, true);
         return tt_poke_copy(len, &end, sizeof(*len)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetLength(QWORD len) override { if (!s_) return E_UNEXPECTED_; tt::AppCall app; return s_->SetSize(len); }
@@ -915,8 +913,7 @@ public:
         AddRef();
         self_pin.hold(this);
         uint64_t p = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = s_->Seek(0, 1, &p); }
+        HRESULT hr = tt_istream_seek(s_, 0, 1, &p, true);
         if (!tt_poke_copy(pos, &p, sizeof(*pos))) return E_POINTER;
         return hr;
     }
@@ -926,8 +923,7 @@ public:
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
-        HRESULT hr;
-        { tt::AppCall app; hr = s_->Seek((int64_t)pos, 0, nullptr); }
+        HRESULT hr = tt_istream_seek(s_, (int64_t)pos, 0, nullptr, true);
         if (hr >= 0) pos_ = pos;
         return hr;
     }
@@ -950,14 +946,14 @@ public:
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
-        ULONG g = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = s_->Read(buf, n, &g); }
+        size_t g_sz = 0;
+        HRESULT hr = tt_istream_read_exact(s_, buf, n, &g_sz, S_OK, true, true);
+        ULONG g = (ULONG)g_sz;
         if (g > n) g = n;
         if (hr >= 0 && g > 0 && pos_ < 65536) {
             size_t end = (size_t)std::min<QWORD>(pos_ + g, 65536);
-            if (head.size() < end) head.resize(end);
-            memcpy(head.data() + pos_, buf, end - (size_t)pos_);
+            if (head.size() < end && tt::try_vec_grow(head, end)) head.resize(end);
+            if (head.size() >= end) tt_peek_copy(head.data() + pos_, buf, end - (size_t)pos_);
         }
         if (hr >= 0) pos_ += g;
         if (got && !tt_poke(got, g)) return E_POINTER;
@@ -1015,9 +1011,9 @@ public:
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
-        ULONG w = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = s_->Write(buf, n, &w); }
+        size_t w_sz = 0;
+        HRESULT hr = tt_istream_write_exact(s_, buf, n, &w_sz, S_OK, true, true);
+        ULONG w = (ULONG)w_sz;
         if (w > n) w = n;
         if (hr >= 0) pos_ += w;
         if (written && !tt_poke(written, w)) return E_POINTER;
@@ -1054,8 +1050,7 @@ public:
         AddRef();
         self_pin.hold(this);
         uint64_t p = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = s_->Seek(off, origin ? 1 : 0, &p); }
+        HRESULT hr = tt_istream_seek(s_, off, origin ? 1 : 0, &p, true);
         if (hr >= 0) pos_ = p;
         if (pos && !tt_poke_copy(pos, &p, sizeof(*pos))) return E_POINTER;
         return hr;
@@ -5101,31 +5096,11 @@ class ProfileManager final : public tt::Com<ProfileManager, IWMProfileManager2_>
     int version_ = 0x80000;   /* WMT_VER_8_0 */
     static std::string xml_escape(const std::string &in)
     {
-        std::string out;
-        out.reserve(in.size());
-        for (char c : in) {
-            if (c == '&') out += "&amp;";
-            else if (c == '"') out += "&quot;";
-            else if (c == '<') out += "&lt;";
-            else if (c == '>') out += "&gt;";
-            else out.push_back(c);
-        }
-        return out;
+        return tt_xml_escape_u8(in, TT_XML_ESC_ATTR | TT_XML_ESC_STRIP_CTRL);
     }
     static std::string xml_unescape(const std::string &in)
     {
-        std::string out;
-        out.reserve(in.size());
-        for (size_t i = 0; i < in.size(); i++) {
-            if (in[i] == '&') {
-                if (!in.compare(i, 5, "&amp;")) { out.push_back('&'); i += 4; continue; }
-                if (!in.compare(i, 6, "&quot;")) { out.push_back('"'); i += 5; continue; }
-                if (!in.compare(i, 4, "&lt;")) { out.push_back('<'); i += 3; continue; }
-                if (!in.compare(i, 4, "&gt;")) { out.push_back('>'); i += 3; continue; }
-            }
-            out.push_back(in[i]);
-        }
-        return out;
+        return tt_xml_unescape_u8(in);
     }
     static bool xml_attr(const std::string &tag, const char *key, std::string *val)
     {

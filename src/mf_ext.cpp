@@ -3179,16 +3179,28 @@ public:
     }
     HRESULT WINAPI Clone(IMFNetProxyLocator_ **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        IMFNetProxyLocator_ *nullp = nullptr;
+        if (!out || !tt_probe_poke_copy(out, &nullp, sizeof(nullp))) return E_POINTER;
         ProxyLocator *c = new (std::nothrow) ProxyLocator(protocol_);
         if (!c) return E_OUTOFMEMORY;
+        bool ok = true;
         {
             tt::ScopedLock l(lock_);
-            c->list_ = list_;
+            if (!tt::try_vec_grow(c->list_, list_.size())) {
+                ok = false;
+            } else {
+                for (const auto &s : list_) {
+                    std::u16string sc;
+                    if (!tt::try_str_reserve(sc, s.size())) { ok = false; break; }
+                    sc.assign(s);
+                    c->list_.push_back(std::move(sc));
+                }
+            }
             c->current_ = current_;
         }
-        *out = c;
+        if (!ok) { c->Release(); return E_OUTOFMEMORY; }
+        IMFNetProxyLocator_ *res = static_cast<IMFNetProxyLocator_ *>(c);
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { c->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -3197,22 +3209,24 @@ public:
 /* MFCreateCredentialCache (documented) */
 static WINAPI HRESULT tt_MFCreateCredentialCache(IMFNetCredentialCache_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = new (std::nothrow) CredentialCache;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    auto *obj = new (std::nothrow) CredentialCache;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFNetCredentialCache_ *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 /* MFCreateProxyLocator (documented): the configuration store's keys are undocumented and not read */
 static WINAPI HRESULT tt_MFCreateProxyLocator(const WCHAR *protocol, IPropertyStore_mfx *config, IMFNetProxyLocator_ **out)
 {
     (void)config;
-    if (!protocol || !out) return E_POINTER;
-    *out = nullptr;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(protocol, 64, &n) || !n || n >= 64) return E_INVALIDARG;
+    if (!protocol || !out || !tt_mem_writable(out, sizeof *out) || !tt_poke(out, (IMFNetProxyLocator_ *)nullptr)) return E_POINTER;
     std::u16string p;
-    for (size_t i = 0; i < n; i++) p.push_back((char16_t)(protocol[i] >= 'A' && protocol[i] <= 'Z' ? protocol[i] + 32 : protocol[i]));
-    *out = new (std::nothrow) ProxyLocator(std::move(p));
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!tt_read_guest_wstr(protocol, p, 64) || p.empty() || p.size() >= 64) return E_INVALIDARG;
+    for (char16_t &ch : p) if (ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch + 32);
+    auto *obj = new (std::nothrow) ProxyLocator(std::move(p));
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFNetProxyLocator_ *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 /* ================================================================== mf.dll: PMP (no protected process on Titania) */
@@ -3310,9 +3324,8 @@ public:
 static WINAPI HRESULT tt_MFCreatePMPMediaSession(DWORD flags, IMFAttributes_ *config, IMFMediaSession_ **session, IMFActivate_ **enabler)
 {
     (void)flags;
-    if (enabler) *enabler = nullptr;
-    if (!session) return E_POINTER;
-    *session = nullptr;
+    if (enabler && (!tt_mem_writable(enabler, sizeof *enabler) || !tt_poke(enabler, (IMFActivate_ *)nullptr))) return E_POINTER;
+    if (!session || !tt_mem_writable(session, sizeof *session) || !tt_poke(session, (IMFMediaSession_ *)nullptr)) return E_POINTER;
     typedef HRESULT (WINAPI *ms_t)(IMFAttributes_ *, IMFMediaSession_ **);
     static const ms_t create_session = (ms_t)tt_mfx_fn("mf", "MFCreateMediaSession");
     return create_session ? create_session(config, session) : E_FAIL;
@@ -3321,18 +3334,22 @@ static WINAPI HRESULT tt_MFCreatePMPMediaSession(DWORD flags, IMFAttributes_ *co
 static WINAPI HRESULT tt_MFCreatePMPServer(DWORD flags, IMFPMPServer_ **out)
 {
     (void)flags;
-    if (!out) return E_POINTER;
-    *out = new (std::nothrow) PmpServer;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    auto *obj = new (std::nothrow) PmpServer;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFPMPServer_ *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 /* MFCreatePMPHost@12(flags, &host, &enabler): undocumented; creates an in-process PMP host (no enabler) */
 static WINAPI HRESULT tt_MFCreatePMPHost(DWORD flags, IMFPMPHost_ **out, IMFActivate_ **enabler)
 {
     (void)flags;
-    if (enabler) *enabler = nullptr;
-    if (!out) return E_POINTER;
-    *out = new (std::nothrow) PmpHost;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (enabler && (!tt_mem_writable(enabler, sizeof *enabler) || !tt_poke(enabler, (IMFActivate_ *)nullptr))) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    auto *obj = new (std::nothrow) PmpHost;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFPMPHost_ *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 /* ================================================================== Win11 / Server 2025 mfplat.dll exports (61) */
@@ -4319,8 +4336,10 @@ static WINAPI HRESULT tt_MFCallStackTracingRestoreSnapshot(void *snap) { (void)s
 static WINAPI HRESULT tt_MFCallStackTracingTakeSnapshot(void **snap)
 {
     if (!snap || !tt_mem_writable(snap, sizeof *snap)) return E_POINTER;
-    *snap = new (std::nothrow) CallStackSnapshotObj;
-    return *snap ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) CallStackSnapshotObj;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(snap, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_MFCallStackTracingLogSessionErrors(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7)
 { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return S_OK; }
@@ -5281,8 +5300,10 @@ static WINAPI HRESULT tt_MFCreateByteStreamHandlerAppServiceActivate(void **out)
 static WINAPI HRESULT tt_MFCreateByteStreamHandlerInprocActivate(void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-    *out = new (std::nothrow) InprocClsidActivate;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) InprocClsidActivate;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateContentDecryptorContext(const GUID *sys_id, void *dev, const void *cfg, void **out)
 { (void)sys_id; (void)dev; (void)cfg; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
@@ -5310,21 +5331,24 @@ static WINAPI HRESULT tt_MFCreateMediaExtensionActivate(const WCHAR *activatable
 }
 static WINAPI HRESULT tt_MFCreateMediaExtensionActivateNoInit(const WCHAR *activatable_id, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof *out) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
     if (!activatable_id) return E_INVALIDARG;
     std::u16string id;
     if (!tt_read_guest_wstr(activatable_id, id) || id.empty()) return E_INVALIDARG;
-    *out = new (std::nothrow) MediaExtensionActivate(std::move(id), nullptr);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) MediaExtensionActivate(std::move(id), nullptr);
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateMediaExtensionAppServiceActivate(void **out)
 { if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
 static WINAPI HRESULT tt_MFCreateMediaExtensionInprocActivate(void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-    *out = new (std::nothrow) InprocClsidActivate;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) InprocClsidActivate;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateOOPMFTProxy(void *a1, void *a2, void *a3, void **out)
 { (void)a1; (void)a2; (void)a3; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
@@ -5398,8 +5422,10 @@ static WINAPI HRESULT tt_MFCreateTelemetrySession(void *a1, void *a2, void *a3, 
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8;
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-    *out = new (std::nothrow) TelemetrySessionObj;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) TelemetrySessionObj;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateVideoDecryptorContext(const GUID *sys_id, void *dev, const void *cfg, void **out)
 { (void)sys_id; (void)dev; (void)cfg; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
@@ -5610,13 +5636,14 @@ static WINAPI HRESULT tt_MFGetLocalId(const BYTE *pbVerifier, DWORD cbVerifier, 
 static WINAPI HRESULT tt_MFGetSystemId(void **ppSystemId)
 {
     if (!ppSystemId || !tt_mem_writable(ppSystemId, sizeof(void *))) return E_POINTER;
-    *ppSystemId = new (std::nothrow) SystemIdObj;
-    return *ppSystemId ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) SystemIdObj;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppSystemId, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_MFLoadSignedLibrary(const WCHAR *pszName, void **ppLib)
 {
-    if (!ppLib || !tt_mem_writable(ppLib, sizeof(void *))) return E_POINTER;
-    *ppLib = nullptr;
+    if (!ppLib || !tt_mem_writable(ppLib, sizeof(void *)) || !tt_poke(ppLib, (void *)nullptr)) return E_POINTER;
     if (!pszName) return E_POINTER;
     std::u16string nm;
     if (!tt_read_guest_wstr(pszName, nm) || nm.empty()) return E_INVALIDARG;
@@ -5634,18 +5661,19 @@ static WINAPI HRESULT tt_MFLoadSignedLibrary(const WCHAR *pszName, void **ppLib)
         if (fl) fl(m);
         return E_OUTOFMEMORY;
     }
-    *ppLib = obj;
+    if (!tt_poke(ppLib, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFRR_CreateActivate(const WCHAR *pszUrl, void **ppActivate)
 {
-    if (!ppActivate || !tt_mem_writable(ppActivate, sizeof(void *))) return E_POINTER;
-    *ppActivate = nullptr;
+    if (!ppActivate || !tt_mem_writable(ppActivate, sizeof(void *)) || !tt_poke(ppActivate, (void *)nullptr)) return E_POINTER;
     if (!pszUrl) return E_POINTER;
     std::u16string url;
     if (!tt_read_guest_wstr(pszUrl, url) || url.empty()) return E_INVALIDARG;
-    *ppActivate = new (std::nothrow) UrlSourceActivate(std::move(url));
-    return *ppActivate ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) UrlSourceActivate(std::move(url));
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppActivate, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 TT_EXPORTS("mf", mf_ext,

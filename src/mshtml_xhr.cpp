@@ -9,6 +9,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/oleaut_decl.h"
 #include "util/peek_len.h"
 #include "util/take_msg.h"
 #include "http.h"
@@ -1117,8 +1118,7 @@ static bool append_u16_utf8_x(const WCHAR *s, size_t len, tt::TryBuf &out)
 
 static BSTR utf8_to_bstr(const std::string &s)
 {
-    std::u16string u16 = tt_utf8_to_u16(s);
-    return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u16.c_str()), (UINT)u16.size());
+    return tt_alloc_bstr_utf8_len(s.data(), s.size());
 }
 
 static BSTR utf8_response_to_bstr(const char *s, size_t len)
@@ -1128,15 +1128,7 @@ static BSTR utf8_response_to_bstr(const char *s, size_t len)
         s += 3;
         len -= 3;
     }
-    if (!len) return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u""), 0);
-    if (len > (size_t)INT_MAX) return nullptr;
-    int need = tt_utf8_to_utf16(s, (int)len, nullptr, 0);
-    if (need < 0) return nullptr;
-    BSTR b = tt_SysAllocStringLen(nullptr, (UINT)need);
-    if (!b) return nullptr;
-    tt_utf8_to_utf16(s, (int)len, reinterpret_cast<WCHAR *>(b), need);
-    b[need] = 0;
-    return b;
+    return tt_alloc_bstr_utf8_len(s, len);
 }
 
 static bool resolve_xhr_url(const std::u16string &base_u16, const WCHAR *req, size_t req_len, tt::TryBuf &out_u8)

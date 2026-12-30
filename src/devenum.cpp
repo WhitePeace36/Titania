@@ -452,6 +452,7 @@ int add_node_locked(const std::string &id, int parent, Kind k, int dev, int coll
 {
     for (size_t i = 0; i < nodes.size(); i++)
         if (!strcasecmp(nodes[i].id.c_str(), id.c_str())) { nodes[i].present = true; nodes[i].parent = parent; nodes[i].dev = dev; nodes[i].coll = coll; return (int)i; }
+    if (!tt::try_vec_grow(nodes, nodes.size() + 1u) || !tt::try_alloc_probe(id.size() + 1u)) return -1;
     nodes.push_back({ id, parent, k, dev, coll, true, false, nullptr, nullptr, nullptr });
     return (int)nodes.size() - 1;
 }
@@ -678,7 +679,9 @@ void sync_nodes(bool force)
     {
     tt::ScopedLock l(nodes_lock);
     classes_gen++;
-    if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
+    if (nodes.empty() && tt::try_vec_grow(nodes, 1u))
+        nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
+    if (!nodes.empty()) {
     for (size_t i = 1; i < nodes.size(); i++) if (nodes[i].kind != K_CUSTOM) { nodes[i].present = false; if (nodes[i].kind == K_USBDEV) nodes[i].usb.reset(); }
     for (int di = 0; di < n; di++) {
         tt_hid_dev *d = tt_hid_get(di);
@@ -687,6 +690,7 @@ void sync_nodes(bool force)
         if (d->bus == 3) {
             std::string inst = serial_ok(d->serial) ? d->serial : fmt("6&%08X&0&1", d->usb_hash);
             int usb = add_node_locked(fmt("USB\\VID_%04X&PID_%04X\\%s", d->vid, d->pid, inst.c_str()), 0, K_USBDEV, di, -1);
+            if (usb < 0) continue;
             parent = composite(d) ? add_node_locked(fmt("USB\\VID_%04X&PID_%04X&MI_%02X\\7&%08X&0&%04X", d->vid, d->pid, d->iface, d->usb_hash, d->iface), usb, K_USBIF, di, -1) : usb;
         } else if (d->bus == 5) {
             parent = add_node_locked(fmt("BTHENUM\\%s_VID&0002%04X_PID&%04X\\7&%08X&0&%s_C00000000", BT_HID_UUID, d->vid, d->pid, d->usb_hash,
@@ -696,12 +700,13 @@ void sync_nodes(bool force)
             const char *bus = d->bus == 0x18 ? "ACPI\\PNP0C50" : "ROOT";
             parent = add_node_locked(fmt("%s\\VID_%04X&PID_%04X\\%08X", bus, d->vid, d->pid, d->usb_hash), 0, K_BUS, di, -1);
         }
+        if (parent < 0) continue;
         int gc_raw = game_coll(d);
         int gc = ig[(size_t)di] ? gc_raw : -1;
         for (int c = 0; c < d->ncoll; c++) {
             if (suppress_game[(size_t)di] && c == gc_raw) continue;
             int hn = add_node_locked(hid_id(d, c, c == gc), parent, K_HID, di, c);
-            if (conn[(size_t)di]) nodes[hn].conn = conn[(size_t)di];
+            if (hn >= 0 && conn[(size_t)di]) nodes[hn].conn = conn[(size_t)di];
         }
     }
     /* Ensure virtual HID, mouse, and keyboard nodes exist when headless/sandboxed or when hidraw
@@ -723,18 +728,20 @@ void sync_nodes(bool force)
     }
     if (!synthetic_hid_root && (!has_hid || !has_mouse || !has_kbd)) {
         int bus = add_node_locked("ROOT\\VID_0000&PID_0000\\00000000", 0, K_BUS, -1, -1);
-        nodes[bus].registered = true;
-        if (!has_hid) {
-            int vhid = add_node_locked("HID\\VID_0000&PID_0000\\8&0000000a&0&0000", bus, K_HID, -1, 0);
-            nodes[vhid].registered = true;
-        }
-        if (!has_mouse) {
-            int vm = add_node_locked("HID\\VID_045E&PID_00CB\\6&1a2b3c4d&0&0000", bus, K_HID, -1, 1);
-            nodes[vm].registered = true;
-        }
-        if (!has_kbd) {
-            int vk = add_node_locked("HID\\VID_045E&PID_0750\\6&1a2b3c4d&0&0000", bus, K_HID, -1, 2);
-            nodes[vk].registered = true;
+        if (bus >= 0) {
+            nodes[bus].registered = true;
+            if (!has_hid) {
+                int vhid = add_node_locked("HID\\VID_0000&PID_0000\\8&0000000a&0&0000", bus, K_HID, -1, 0);
+                if (vhid >= 0) nodes[vhid].registered = true;
+            }
+            if (!has_mouse) {
+                int vm = add_node_locked("HID\\VID_045E&PID_00CB\\6&1a2b3c4d&0&0000", bus, K_HID, -1, 1);
+                if (vm >= 0) nodes[vm].registered = true;
+            }
+            if (!has_kbd) {
+                int vk = add_node_locked("HID\\VID_045E&PID_0750\\6&1a2b3c4d&0&0000", bus, K_HID, -1, 2);
+                if (vk >= 0) nodes[vk].registered = true;
+            }
         }
     }
     for (size_t i = 1; i < nodes.size(); i++) {
@@ -767,6 +774,7 @@ void sync_nodes(bool force)
             ni = add_node_locked(fmt("%s&IG_00\\9&%08X&0&0000", hid_prefix(d).c_str(), d->hash), parent, K_XUSB, (int)j.id, ps.di);
         } else
             ni = add_node_locked(pad_xusb_id(j, ps.vid, ps.pid), 0, K_XUSB, (int)j.id, -1);
+        if (ni < 0) continue;
         if (xusb) {
             tt_joy_info jc = j;
             jc.vendor = ps.vid; jc.product = ps.pid; jc.version = ps.ver;
@@ -776,8 +784,10 @@ void sync_nodes(bool force)
         if (!pads_listed) note(nodes[ni]);
         if (pd < 0) continue;
         int hn = add_node_locked(hid_id(tt_hid_get(pd), 0, xinput_served(j)), ni, K_HID, pd, 0);
-        nodes[hn].conn = j.id;
-        if (!pads_listed) note(nodes[hn]);
+        if (hn >= 0) {
+            nodes[hn].conn = j.id;
+            if (!pads_listed) note(nodes[hn]);
+        }
     }
     pads_listed = true;
     }
@@ -785,23 +795,25 @@ void sync_nodes(bool force)
     int first_an = -1;
     for (const tt_display_adapter &ad : ads) {
         int an = add_node_locked(tt_display_adapter_id(ad), 0, K_ADAPTER, -1, -1);
+        if (an < 0) continue;
         nodes[an].adapter = ImmRef<tt_display_adapter>::make(ad);
         if (first_an < 0) first_an = an;
         bool has_arrival = false;
         for (const auto &ci : custom_ifaces)
             if (ci.ni == an && tt_guid_eq(ci.cls, GUID_DISPLAY_DEVICE_ARRIVAL) && ci.ref.empty()) { has_arrival = true; break; }
-        if (!has_arrival) custom_ifaces.push_back({ an, GUID_DISPLAY_DEVICE_ARRIVAL, "", true });
+        if (!has_arrival && tt::try_vec_grow(custom_ifaces, custom_ifaces.size() + 1u))
+            custom_ifaces.push_back({ an, GUID_DISPLAY_DEVICE_ARRIVAL, "", true });
     }
     for (int i = 0; i < tt_wl_monitor_count() && first_an >= 0; i++) {
         tt_display_mon m;
         tt_display_monitor(i, &m);
         int mn = add_node_locked(tt_display_monitor_id(m), first_an, K_MONITOR, i, -1);
-        nodes[mn].mon = ImmRef<tt_display_mon>::make(m);
+        if (mn >= 0) nodes[mn].mon = ImmRef<tt_display_mon>::make(m);
     }
     for (int k = 0; k < 2; k++)
         for (auto &h : hw_nodes[k]) {
             int hn = add_node_locked(h.first, 0, k ? K_NET : K_DISK, -1, -1);
-            nodes[hn].hw = ImmRef<HwInfo>::make(std::move(h.second));
+            if (hn >= 0) nodes[hn].hw = ImmRef<HwInfo>::make(std::move(h.second));
         }
     for (const UsbDevInfo &u : usb_devs) {
         int existing = -1;
@@ -820,7 +832,7 @@ void sync_nodes(bool force)
             std::string inst = serial_ok(u.serial.c_str()) ? u.serial : fmt("6&%08X&0&1", fnv(u.syspath.c_str()));
             un = add_node_locked(fmt("USB\\VID_%04X&PID_%04X\\%s", u.vid, u.pid, inst.c_str()), 0, K_USBDEV, -1, -1);
         }
-        nodes[un].usb = ImmRef<UsbDevInfo>::make(u);
+        if (un >= 0) nodes[un].usb = ImmRef<UsbDevInfo>::make(u);
     }
     for (const auto &cp : com_ports) {
         add_node_locked(fmt("ACPI\\PNP0501\\COM%d", cp.first), 0, K_PORT, cp.first, -1);
@@ -830,6 +842,7 @@ void sync_nodes(bool force)
             need_seed = true;
             break;
         }
+    }
     }
     }
     if (need_seed) seed_builtin_nodes();
@@ -1401,8 +1414,11 @@ void seed_builtin_nodes()
     {
         tt::ScopedLock l(nodes_lock);
         for (size_t i = 1; i < nodes.size(); i++)
-            if (nodes[i].kind != K_CUSTOM && nodes[i].registered && !nodes[i].seeded_reg)
+            if (nodes[i].kind != K_CUSTOM && nodes[i].registered && !nodes[i].seeded_reg) {
+                if (!tt::try_vec_grow(pending, pending.size() + 1u) ||
+                    !tt::try_alloc_probe(nodes[i].id.size() + nodes[i].custom_desc.size() + 64u)) break;
                 pending.push_back({ (int)i, nodes[i] });
+            }
     }
     if (pending.empty()) return;
     tt_reg_system reg_sys_;
@@ -1740,14 +1756,28 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
         case 8: if (n.parent < 0) return false; prop_wstr(p, node_copy(n.parent).id); return true;
         case 9: {
             std::vector<std::string> kids;
-            { tt::ScopedLock l(nodes_lock); for (auto &c : nodes) if (c.parent == ni && c.registered && c.present) kids.push_back(c.id); }
+            {
+                tt::ScopedLock l(nodes_lock);
+                for (auto &c : nodes)
+                    if (c.parent == ni && c.registered && c.present) {
+                        if (!tt::try_vec_grow(kids, kids.size() + 1u) || !tt::try_alloc_probe(c.id.size() + 1u)) break;
+                        kids.push_back(c.id);
+                    }
+            }
             if (kids.empty()) return false;
             prop_list(p, kids); return true;
         }
         case 10: {
             if (n.parent < 0) return false;
             std::vector<std::string> sibs;
-            { tt::ScopedLock l(nodes_lock); for (int j = 0; j < (int)nodes.size(); j++) if (j != ni && nodes[j].parent == n.parent && nodes[j].registered && nodes[j].present) sibs.push_back(nodes[j].id); }
+            {
+                tt::ScopedLock l(nodes_lock);
+                for (int j = 0; j < (int)nodes.size(); j++)
+                    if (j != ni && nodes[j].parent == n.parent && nodes[j].registered && nodes[j].present) {
+                        if (!tt::try_vec_grow(sibs, sibs.size() + 1u) || !tt::try_alloc_probe(nodes[j].id.size() + 1u)) break;
+                        sibs.push_back(nodes[j].id);
+                    }
+            }
             if (sibs.empty()) return false;
             prop_list(p, sibs); return true;
         }
@@ -1932,7 +1962,10 @@ std::vector<DEVPROPKEY> collect_node_prop_keys(int ni)
             for (const auto &kv : it->second) {
                 bool seen = false;
                 for (const auto &e : out) if (tt_guid_eq(e.fmtid, kv.first.fmtid) && e.pid == kv.first.pid) { seen = true; break; }
-                if (!seen) out.push_back(kv.first);
+                if (!seen) {
+                    if (!tt::try_vec_grow(out, out.size() + 1u)) break;
+                    out.push_back(kv.first);
+                }
             }
         }
     }
@@ -1970,7 +2003,10 @@ std::vector<DEVPROPKEY> collect_iface_prop_keys(const IfaceRef &ir)
             for (const auto &kv : it->second) {
                 bool seen = false;
                 for (const auto &e : out) if (tt_guid_eq(e.fmtid, kv.first.fmtid) && e.pid == kv.first.pid) { seen = true; break; }
-                if (!seen) out.push_back(kv.first);
+                if (!seen) {
+                    if (!tt::try_vec_grow(out, out.size() + 1u)) break;
+                    out.push_back(kv.first);
+                }
             }
         }
     }
@@ -2998,8 +3034,10 @@ void prune_deleted_custom_nodes()
     {
         tt::ScopedLock l(nodes_lock);
         for (size_t i = 1; i < nodes.size(); i++) {
-            if (nodes[i].kind == K_CUSTOM && nodes[i].registered && !nodes[i].removed)
+            if (nodes[i].kind == K_CUSTOM && nodes[i].registered && !nodes[i].removed) {
+                if (!tt::try_vec_grow(check, check.size() + 1u) || !tt::try_alloc_probe(nodes[i].id.size() + 1u)) break;
                 check.push_back({ (int)i, nodes[i].id });
+            }
         }
     }
     std::vector<int> dead;
@@ -3094,6 +3132,7 @@ struct SetRef {
 void add_to_set(DevSet *s, int ni)
 {
     if (std::find(s->nodes.begin(), s->nodes.end(), ni) == s->nodes.end()) {
+        if (!tt::try_vec_grow(s->nodes, s->nodes.size() + 1u)) return;
         s->nodes.push_back(ni);
         tt::ScopedLock l(nodes_lock);
         if (ni >= 0 && (size_t)ni < nodes.size()) nodes[ni].live_set_refs++;
@@ -3252,7 +3291,8 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
             const GUID *ic = iface_class(nd);
             if (ic && ((flags & DIGCF_ALLCLASSES) || tt_guid_eq(gg, *ic))) {
                 ULONG_PTR tok = (ULONG_PTR)i + 1;
-                if (std::find(ref->set_ifaces.begin(), ref->set_ifaces.end(), tok) == ref->set_ifaces.end())
+                if (std::find(ref->set_ifaces.begin(), ref->set_ifaces.end(), tok) == ref->set_ifaces.end() &&
+                    tt::try_vec_grow(ref->set_ifaces, ref->set_ifaces.size() + 1u))
                     ref->set_ifaces.push_back(tok);
             }
             tt::ScopedLock l(nodes_lock);
@@ -3260,8 +3300,10 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
                 const auto &c = custom_ifaces[ci];
                 if (c.ni == i && !c.removed && ((flags & DIGCF_ALLCLASSES) || tt_guid_eq(gg, c.cls))) {
                     ULONG_PTR tok = CUSTOM_IFACE_TAG | ((ULONG_PTR)ci + 1);
-                    if (std::find(ref->set_ifaces.begin(), ref->set_ifaces.end(), tok) == ref->set_ifaces.end())
+                    if (std::find(ref->set_ifaces.begin(), ref->set_ifaces.end(), tok) == ref->set_ifaces.end()) {
+                        if (!tt::try_vec_grow(ref->set_ifaces, ref->set_ifaces.size() + 1u)) break;
                         ref->set_ifaces.push_back(tok);
+                    }
                 }
             }
         }
@@ -3444,7 +3486,10 @@ static BOOL create_devinfo(HANDLE h, const std::string &name, const GUID *cls, c
     int ni = -1;
     {
         tt::ScopedLock l(nodes_lock);
-        if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
+        if (nodes.empty()) {
+            if (!tt::try_vec_grow(nodes, 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
+        }
         std::string uname = name;
         for (char &ch : uname) if ((unsigned char)ch < 128) ch = (char)toupper((unsigned char)ch);
         std::string id;
@@ -3464,6 +3509,7 @@ static BOOL create_devinfo(HANDLE h, const std::string &name, const GUID *cls, c
             }
             id = uname;
         }
+        if (!tt::try_vec_grow(nodes, nodes.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         Node nd{ id, 0, K_CUSTOM, -1, -1, true, true, nullptr, nullptr, nullptr, c, desc, false };
         nodes.push_back(std::move(nd));
         ni = (int)nodes.size() - 1;
@@ -3586,7 +3632,8 @@ static WINAPI BOOL tt_SetupDiRemoveDevice(HANDLE h, SP_DEVINFO_DATA *dev)
         for (ULONG_PTR tok : ref->set_ifaces) {
             IfaceRef ir;
             if (resolve_iface_token(tok, ir) && ir.ni == ni) {
-                if (std::find(ref->removed_ifaces.begin(), ref->removed_ifaces.end(), tok) == ref->removed_ifaces.end())
+                if (std::find(ref->removed_ifaces.begin(), ref->removed_ifaces.end(), tok) == ref->removed_ifaces.end() &&
+                    tt::try_vec_grow(ref->removed_ifaces, ref->removed_ifaces.size() + 1u))
                     ref->removed_ifaces.push_back(tok);
             }
         }
@@ -3602,7 +3649,8 @@ static WINAPI BOOL tt_SetupDiRemoveDevice(HANDLE h, SP_DEVINFO_DATA *dev)
             for (size_t ci = 0; ci < custom_ifaces.size(); ci++) {
                 if (custom_ifaces[ci].ni == ni) {
                     std::string ip = iface_path_for(nodes[ni], custom_ifaces[ci].cls);
-                    iface_paths.push_back("SYSTEM\\CurrentControlSet\\Control\\DeviceClasses\\" + guid_str(custom_ifaces[ci].cls) + "\\##?#" + ip.substr(4));
+                    if (tt::try_vec_grow(iface_paths, iface_paths.size() + 1u))
+                        iface_paths.push_back("SYSTEM\\CurrentControlSet\\Control\\DeviceClasses\\" + guid_str(custom_ifaces[ci].cls) + "\\##?#" + ip.substr(4));
                     custom_ifaces[ci].active = false;
                     custom_ifaces[ci].removed = true;
                     iface_custom_props.erase(CUSTOM_IFACE_TAG | ((ULONG_PTR)ci + 1));
@@ -3728,8 +3776,10 @@ static WINAPI BOOL tt_SetupDiEnumDeviceInterfaces(HANDLE h, SP_DEVINFO_DATA *dev
             for (size_t ci = 0; ci < custom_ifaces.size(); ci++) {
                 const auto &c = custom_ifaces[ci];
                 ULONG_PTR tok = CUSTOM_IFACE_TAG | ((ULONG_PTR)ci + 1);
-                if (c.ni == ni && tt_guid_eq(c.cls, gg) && !is_del(tok) && (!c.removed || is_set_rem(tok)))
+                if (c.ni == ni && tt_guid_eq(c.cls, gg) && !is_del(tok) && (!c.removed || is_set_rem(tok))) {
+                    if (!tt::try_vec_grow(customs, customs.size() + 1u) || !tt::try_alloc_probe(c.ref.size() + 1u)) break;
                     customs.push_back({ c.ni, c.cls, c.ref, c.active && nd.present, tok, c.removed });
+                }
             }
         }
         for (const auto &ir : customs) {
@@ -3776,6 +3826,11 @@ static BOOL create_dev_iface(HANDLE h, SP_DEVINFO_DATA *dev, const GUID *cls, co
                 }
             }
             if (!tok) {
+                if (!tt::try_vec_grow(custom_ifaces, custom_ifaces.size() + 1u) ||
+                    !tt::try_alloc_probe(ref_str.size() + 1u)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
                 custom_ifaces.push_back({ ni, c, ref_str, false, false });
                 tok = CUSTOM_IFACE_TAG | (ULONG_PTR)custom_ifaces.size();
                 active = false;
@@ -3783,8 +3838,13 @@ static BOOL create_dev_iface(HANDLE h, SP_DEVINFO_DATA *dev, const GUID *cls, co
         }
     }
     ref->has_ifaces = true;
-    if (std::find(ref->set_ifaces.begin(), ref->set_ifaces.end(), tok) == ref->set_ifaces.end())
+    if (std::find(ref->set_ifaces.begin(), ref->set_ifaces.end(), tok) == ref->set_ifaces.end()) {
+        if (!tt::try_vec_grow(ref->set_ifaces, ref->set_ifaces.size() + 1u)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         ref->set_ifaces.push_back(tok);
+    }
     ref->deleted_ifaces.erase(std::remove(ref->deleted_ifaces.begin(), ref->deleted_ifaces.end(), tok), ref->deleted_ifaces.end());
     ref->removed_ifaces.erase(std::remove(ref->removed_ifaces.begin(), ref->removed_ifaces.end(), tok), ref->removed_ifaces.end());
     {
@@ -3818,6 +3878,10 @@ static WINAPI BOOL tt_SetupDiDeleteDeviceInterfaceData(HANDLE h, SP_DEVICE_INTER
     if (!ref) return FALSE;
     IfaceRef ir;
     if (!iface_lookup(ref.get(), ifd, ir)) return FALSE;
+    if (!tt::try_vec_grow(ref->deleted_ifaces, ref->deleted_ifaces.size() + 1u)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     ref->deleted_ifaces.push_back(ir.token);
     return TRUE;
 }
@@ -3836,14 +3900,23 @@ static WINAPI BOOL tt_SetupDiRemoveDeviceInterface(HANDLE h, SP_DEVICE_INTERFACE
         if (!iface_lookup(ref.get(), ifd, ir)) return FALSE;
         tt::ScopedLock l(nodes_lock);
         if (ir.token & CUSTOM_IFACE_TAG) {
+            if (std::find(ref->removed_ifaces.begin(), ref->removed_ifaces.end(), ir.token) == ref->removed_ifaces.end()) {
+                if (!tt::try_vec_grow(ref->removed_ifaces, ref->removed_ifaces.size() + 1u)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                ref->removed_ifaces.push_back(ir.token);
+            }
             size_t ci = (size_t)(ir.token & ~CUSTOM_IFACE_TAG) - 1;
             if (ci < custom_ifaces.size()) {
                 custom_ifaces[ci].active = false;
                 custom_ifaces[ci].removed = true;
             }
-            if (std::find(ref->removed_ifaces.begin(), ref->removed_ifaces.end(), ir.token) == ref->removed_ifaces.end())
-                ref->removed_ifaces.push_back(ir.token);
         } else {
+            if (!tt::try_vec_grow(ref->deleted_ifaces, ref->deleted_ifaces.size() + 1u)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
             ref->deleted_ifaces.push_back(ir.token);
         }
         iface_custom_props.erase(ir.token);
@@ -4137,6 +4210,11 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
     tt_cfgmgr_delete_custom_devnode_prop(node_copy(ni).id.c_str(), &k.fmtid, k.pid);
     {
         tt::ScopedLock l(nodes_lock);
+        if (!tt::try_alloc_probe(sizeof(std::pair<const int, std::map<DEVPROPKEY, Prop, DevPropKeyLess>>) +
+                                 sizeof(std::pair<const DEVPROPKEY, Prop>) + 128u)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         dev_custom_props[ni][k] = std::move(p);
     }
     tt_set_last_error(0);
@@ -4218,6 +4296,11 @@ static WINAPI BOOL tt_SetupDiSetDeviceInterfacePropertyW(HANDLE h, SP_DEVICE_INT
     }
     {
         tt::ScopedLock l(nodes_lock);
+        if (!tt::try_alloc_probe(sizeof(std::pair<const ULONG_PTR, std::map<DEVPROPKEY, Prop, DevPropKeyLess>>) +
+                                 sizeof(std::pair<const DEVPROPKEY, Prop>) + 128u)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         iface_custom_props[ir.token][k] = std::move(p);
     }
     return TRUE;
@@ -4329,7 +4412,11 @@ static BOOL open_devinfo(HANDLE h, const std::string &id, DWORD flags, SP_DEVINF
             if (ref->has_cls && !tt_guid_eq(ref->cls, kcls)) { tt_set_last_error(ERROR_CLASS_MISMATCH); return FALSE; }
             {
                 tt::ScopedLock l(nodes_lock);
-                if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
+                if (nodes.empty()) {
+                    if (!tt::try_vec_grow(nodes, 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                    nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
+                }
+                if (!tt::try_vec_grow(nodes, nodes.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 Node nd{ uid, 0, K_CUSTOM, -1, -1, true, true, nullptr, nullptr, nullptr, kcls, "", true };
                 nodes.push_back(std::move(nd));
                 ni = (int)nodes.size() - 1;
@@ -5100,9 +5187,19 @@ static WINAPI BOOL tt_SetupDiGetClassImageList(SP_CLASSIMAGELIST_DATA *data)
     if (!cil) { ild(himl); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     cil->guids.reserve(sizeof classes / sizeof classes[0]);
     for (auto &c : classes) cil->guids.push_back(c.guid);
+    bool pushed = false;
     {
         tt::ScopedLock l(cil_lock);
-        class_imagelists.push_back(cil);
+        if (tt::try_vec_grow(class_imagelists, class_imagelists.size() + 1u)) {
+            class_imagelists.push_back(cil);
+            pushed = true;
+        }
+    }
+    if (!pushed) {
+        ild(himl);
+        delete cil;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
     SP_CLASSIMAGELIST_DATA out{};
     out.cbSize = sizeof out;
@@ -7111,6 +7208,7 @@ static CONFIGRET create_devnode(DWORD *dn, const std::string &id_in, DWORD paren
             if (find_id_locked(id_in.c_str()) >= 0) return CR_ALREADY_SUCH_DEVNODE;
             id = id_in;
         }
+        if (!tt::try_vec_grow(nodes, nodes.size() + 1u)) return CR_OUT_OF_MEMORY;
         Node nd{ id, pni, K_CUSTOM, -1, -1, !(flags & 2 /* CM_CREATE_DEVNODE_PHANTOM */), true, nullptr, nullptr, nullptr, GUID_SYSTEM, "", true };
         nodes.push_back(std::move(nd));
         out_dn = devinst_of_locked((int)nodes.size() - 1);
@@ -7240,7 +7338,15 @@ static std::vector<std::string> id_list_vec(const std::string &filter, ULONG fla
 {
     sync_nodes();
     std::vector<Node> snap;
-    { tt::ScopedLock l(nodes_lock); snap = nodes; }
+    {
+        tt::ScopedLock l(nodes_lock);
+        if (tt::try_vec_grow(snap, nodes.size())) {
+            for (const auto &nd : nodes) {
+                if (!tt::try_alloc_probe(nd.id.size() + nd.custom_desc.size() + 64u)) break;
+                snap.push_back(nd);
+            }
+        }
+    }
     std::vector<std::string> out;
     for (const auto &n : snap) {
         if (!n.registered || n.removed) continue;
@@ -7486,8 +7592,10 @@ static std::vector<std::string> iface_list_vec(const GUID &gg, const std::string
         if (!n.registered) continue;
         const GUID *ic = iface_class(n);
         if (ic && tt_guid_eq(*ic, gg)) {
-            if (((flags & 1 /* ALL_DEVICES */) || n.present) && (dev.empty() || !strcasecmp(n.id.c_str(), dev.c_str())))
+            if (((flags & 1 /* ALL_DEVICES */) || n.present) && (dev.empty() || !strcasecmp(n.id.c_str(), dev.c_str()))) {
+                if (!tt::try_vec_grow(out, out.size() + 1u)) break;
                 out.push_back(iface_path_for(n, *ic));
+            }
         }
     }
     for (const auto &c : custom_ifaces) {
@@ -7496,6 +7604,7 @@ static std::vector<std::string> iface_list_vec(const GUID &gg, const std::string
         if (!n.registered || n.removed) continue;
         if (!(flags & 1) && (!c.active || !n.present)) continue;
         if (!dev.empty() && strcasecmp(n.id.c_str(), dev.c_str())) continue;
+        if (!tt::try_vec_grow(out, out.size() + 1u)) break;
         out.push_back(iface_path_for(n, c.cls, c.ref));
     }
     return out;
@@ -7680,7 +7789,10 @@ static WINAPI CONFIGRET tt_CM_Enumerate_Classes_Ex(ULONG index, GUID *out, ULONG
             if (ci.ni < 0 || (size_t)ci.ni >= nodes.size() || !nodes[ci.ni].registered) continue;
             bool seen = false;
             for (const auto &g : ifc) if (tt_guid_eq(g, ci.cls)) { seen = true; break; }
-            if (!seen) ifc.push_back(ci.cls);
+            if (!seen) {
+                if (!tt::try_vec_grow(ifc, ifc.size() + 1u)) break;
+                ifc.push_back(ci.cls);
+            }
         }
     }
     if (index >= ifc.size()) return CR_NO_SUCH_VALUE;
@@ -7707,7 +7819,10 @@ static CONFIGRET enum_enumerators(ULONG index, void *buf, ULONG *len, ULONG flag
             if (e.empty()) continue;
             bool seen = false;
             for (const auto &x : enums) if (!strcasecmp(x.c_str(), e.c_str())) { seen = true; break; }
-            if (!seen) enums.push_back(e);
+            if (!seen) {
+                if (!tt::try_vec_grow(enums, enums.size() + 1u)) break;
+                enums.push_back(std::move(e));
+            }
         }
     }
     if (index >= enums.size()) return CR_NO_SUCH_VALUE;
@@ -8239,7 +8354,11 @@ void deliver_volume_change(const std::map<WORD, DWORD> &arrived_by_flags,
     {
         tt::ScopedLock l(notif_lock);
         for (Notif *r : notifs) {
-            if (!r->dead && r->type == 5) { r->refs++; reg_list.push_back(r); }
+            if (!r->dead && r->type == 5) {
+                if (!tt::try_vec_grow(reg_list, reg_list.size() + 1u)) break;
+                r->refs++;
+                reg_list.push_back(r);
+            }
         }
     }
     typedef LRESULT (WINAPI *smto_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
@@ -8355,12 +8474,14 @@ void rescan_mounts_text(const std::string &text, bool notify, bool synthetic)
             if (known_mounts.find(kv.first) == known_mounts.end()) {
                 bool auto_created = false;
                 int letter = find_or_assign_drive_letter(kv.first, was_init, &auto_created, known_mounts);
+                if (!tt::try_alloc_probe(sizeof(std::pair<const std::string, MountVol>) + kv.first.size() * 2u + 192u))
+                    continue;
                 MountVol mv;
                 mv.target = kv.first;
                 mv.letter = letter;
                 mv.flags = kv.second;
                 mv.auto_link = auto_created;
-                known_mounts[kv.first] = mv;
+                known_mounts[kv.first] = std::move(mv);
                 if (letter >= 0 && letter < 26)
                     arrived_by_flags[kv.second] |= (1u << letter);
             }
@@ -8411,7 +8532,12 @@ void deliver(const Node &n, bool arrival)
     tt::UnwindUndo refs_unwind(nullptr, drop_refs, true);
     {
         tt::ScopedLock l(notif_lock);
-        for (Notif *r : notifs) if (!r->dead) { r->refs++; list->v.push_back(r); }
+        for (Notif *r : notifs)
+            if (!r->dead) {
+                if (!tt::try_vec_grow(list->v, list->v.size() + 1u)) break;
+                r->refs++;
+                list->v.push_back(r);
+            }
         refs_unwind.held(list);
     }
     for (Notif *r : list->v) {
@@ -8542,9 +8668,18 @@ void rescan_and_notify(bool devices = false)   /* devices: a device that is no n
             /* the same node, but another connection: it went and came back meanwhile, what programs have open of it is dead */
             bool again = n.present && n.notified && n.noted_conn && n.conn != n.noted_conn;
             if (n.notified == n.present && !again) continue;
-            if (again || !n.present) { gone.push_back(n); gone.back().present = false; }
-            if (again) gone.back().dev = n.noted_dev;
-            if (n.present) came.push_back(n);
+            if (again || !n.present) {
+                if (!tt::try_vec_grow(gone, gone.size() + 1u) ||
+                    !tt::try_alloc_probe(n.id.size() + n.custom_desc.size() + 64u)) break;
+                gone.push_back(n);
+                gone.back().present = false;
+                if (again) gone.back().dev = n.noted_dev;
+            }
+            if (n.present) {
+                if (!tt::try_vec_grow(came, came.size() + 1u) ||
+                    !tt::try_alloc_probe(n.id.size() + n.custom_desc.size() + 64u)) break;
+                came.push_back(n);
+            }
             note(n);
         }
     }
@@ -8759,6 +8894,7 @@ Notif *add_notif(Notif *n)
     pthread_once(&baseline_once, [] { baseline(); });
     {
         tt::ScopedLock l(notif_lock);
+        if (!tt::try_vec_grow(notifs, notifs.size() + 1u)) return nullptr;
         notifs.push_back(n);
     }
     ensure_watcher();
@@ -8850,7 +8986,9 @@ static WINAPI CONFIGRET tt_CM_Register_Notification(CM_NOTIFY_FILTER *f, void *c
     }
     default: delete n; return CR_INVALID_DATA;
     }
-    *out = (HANDLE)add_notif(n);
+    Notif *added = add_notif(n);
+    if (!added) { delete n; return CR_OUT_OF_MEMORY; }
+    *out = (HANDLE)added;
     return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Unregister_Notification(HANDLE h)
@@ -8907,7 +9045,7 @@ static HANDLE register_device_notification(HANDLE recipient, void *filter, DWORD
         delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL;
     }
     if (is_service) n->type = 4;   /* services get no window messages */
-    add_notif(n);
+    if (!add_notif(n)) { delete n; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     return (HANDLE)hid;
 }
 static WINAPI HANDLE tt_RegisterDeviceNotificationW(HANDLE recipient, void *filter, DWORD flags)

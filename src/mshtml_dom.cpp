@@ -2446,7 +2446,7 @@ public:
         IWICStream_ *s = nullptr;
         IWICBitmapDecoder_ *dec = nullptr;
         IWICBitmapFrameDecode_ *frame = nullptr;
-        const bool ok = SUCCEEDED(wic_create_factory(&f)) && SUCCEEDED(f->CreateStream(&s)) && body.size() <= 0x7fffffff &&
+        const bool ok = SUCCEEDED(wic_create_factory(&f)) && SUCCEEDED(f->CreateStream(&s)) && body.size() <= UINT32_MAX &&
                         SUCCEEDED(s->InitializeFromMemory((BYTE *)body.data(), (DWORD)body.size())) &&
                         SUCCEEDED(f->CreateDecoderFromStream(s, nullptr, WICDecodeMetadataCacheOnDemand, &dec)) && SUCCEEDED(dec->GetFrame(0, &frame));
         if (frame) frame->Release();

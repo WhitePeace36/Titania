@@ -355,7 +355,13 @@ struct Typography final : tt::Com<Typography, IDWriteTypography> {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     ~Typography() { pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteTypography }); }
-    HRESULT WINAPI AddFontFeature(DWRITE_FONT_FEATURE_ f) override { tt::ScopedLock l(lock); features.push_back(f); return S_OK; }
+    HRESULT WINAPI AddFontFeature(DWRITE_FONT_FEATURE_ f) override
+    {
+        tt::ScopedLock l(lock);
+        if (!tt::try_vec_grow(features, features.size() + 1u)) return E_OUTOFMEMORY;
+        features.push_back(f);
+        return S_OK;
+    }
     UINT32 WINAPI GetFontFeatureCount() override { tt::ScopedLock l(lock); return (UINT32)features.size(); }
     HRESULT WINAPI GetFontFeature(UINT32 i, DWRITE_FONT_FEATURE_ *f) override
     {
@@ -366,8 +372,7 @@ struct Typography final : tt::Com<Typography, IDWriteTypography> {
             if (i >= features.size()) return E_INVALIDARG;
             tmp = features[i];
         }
-        *f = tmp;
-        return S_OK;
+        return tt_poke_copy(f, &tmp, sizeof tmp) ? S_OK : E_INVALIDARG;
     }
 };
 

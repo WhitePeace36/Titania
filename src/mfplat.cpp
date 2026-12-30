@@ -477,7 +477,7 @@ public:
         if (!time || !duration || !tt_mem_writable(time, sizeof(*time)) || !tt_mem_writable(duration, sizeof(*duration))) return E_POINTER;
         LONGLONG t = 0, d = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             if (!has_desired_) return (HRESULT)0xC00D36D6u /* MF_E_NOT_AVAILABLE */;
             t = desired_time_;
             d = desired_duration_;
@@ -487,7 +487,7 @@ public:
     }
     void set_desired(LONGLONG time, LONGLONG duration)
     {
-        tt::ScopedLock l(lock_);
+        tt::CallLock l(&lock_);
         desired_time_ = time;
         desired_duration_ = duration;
         has_desired_ = true;
@@ -495,7 +495,7 @@ public:
     void clear_desired()
     {
         DeleteAllItems();
-        tt::ScopedLock l(lock_);
+        tt::CallLock l(&lock_);
         desired_time_ = 0;
         desired_duration_ = 0;
         has_desired_ = false;
@@ -533,7 +533,7 @@ public:
         if (!n) return E_INVALIDARG;
         if (!tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         DWORD cnt;
-        { tt::ScopedLock l(lock_); cnt = (DWORD)buffers_.size(); }
+        { tt::CallLock l(&lock_); cnt = (DWORD)buffers_.size(); }
         if (!tt_poke(n, cnt)) return E_POINTER;
         return S_OK;
     }
@@ -543,7 +543,7 @@ public:
         if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFMediaBuffer_ *)nullptr)) return E_POINTER;
         tt_mfattr::UnkBox *b = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             if (i >= buffers_.size()) return E_INVALIDARG;
             b = buffers_[i];
             if (b) b->pin();
@@ -575,7 +575,7 @@ public:
             refs.hold(snap, drain_unkbox_vec);
             uint64_t gen = 0;
             {
-                tt::ScopedLock l(lock_);
+                tt::CallLock l(&lock_);
                 if (buffers_.empty()) return E_UNEXPECTED_;
                 if (!tt::try_vec_grow(*snap, buffers_.size())) return E_OUTOFMEMORY;
                 if (buffers_.size() == 1) {
@@ -648,7 +648,7 @@ public:
             tt_mfattr::UnkBox *ret_box = nullptr;
             bool retry = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::CallLock l(&lock_);
                 if (buf_gen_ == gen) {
                     drop->swap(buffers_);
                     buffers_.push_back(nbox);
@@ -698,7 +698,7 @@ public:
         refs.give(b);
         bool ok = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             size_t need = 0;
             if (tt::checked_add(buffers_.size(), (size_t)1, &need) && tt::try_vec_grow(buffers_, need)) {
                 buffers_.push_back(box);
@@ -716,7 +716,7 @@ public:
     {
         tt_mfattr::UnkBox *drop = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             if (i >= buffers_.size()) return E_INVALIDARG;
             drop = buffers_[i];
             buffers_.erase(buffers_.begin() + i);
@@ -732,7 +732,7 @@ public:
         if (drop) {
             tt::UnwindUndo u(drop, drain_unkbox_vec);
             {
-                tt::ScopedLock l(lock_);
+                tt::CallLock l(&lock_);
                 drop->swap(buffers_);
                 buf_gen_++;
             }
@@ -748,7 +748,7 @@ public:
         for (;;) {
             tt_mfattr::UnkBox *b = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::CallLock l(&lock_);
                 if (buffers_.empty()) { buf_gen_++; break; }
                 b = buffers_.back();
                 buffers_.pop_back();
@@ -766,7 +766,7 @@ public:
         if (!snap) return E_OUTOFMEMORY;
         refs.hold(snap, drain_unkbox_vec);
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             if (!tt::try_vec_grow(*snap, buffers_.size())) return E_OUTOFMEMORY;
             for (auto *b : buffers_) { if (b) b->pin(); snap->push_back(b); }
         }
@@ -791,7 +791,7 @@ public:
         if (!snap) return E_OUTOFMEMORY;
         refs.hold(snap, drain_unkbox_vec);
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             if (!tt::try_vec_grow(*snap, buffers_.size())) return E_OUTOFMEMORY;
             for (auto *b : buffers_) { if (b) b->pin(); snap->push_back(b); }
         }
@@ -842,7 +842,7 @@ ULONG WINAPI Sample::Release()
     IMFAsyncResult_ *r = nullptr;
     ULONG n;
     {
-        tt::ScopedLock l(lock_);
+        tt::CallLock l(&lock_);
         if (tracked_result_) {
             n = Attributes::Release();   /* the result still holds a reference: the sample outlives this */
             if (n == tracked_refs_) { r = tracked_result_; tracked_result_ = nullptr; tracked_refs_ = 0; }
@@ -864,7 +864,7 @@ ULONG WINAPI Sample::Release()
 HRESULT Sample::set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state)
 {
     {
-        tt::ScopedLock l(lock_);
+        tt::CallLock l(&lock_);
         if (tracked_result_) return MF_E_NOTACCEPTING;
     }
     if (!cb || !tt_probe_com_iface(cb, 5, true)) return E_INVALIDARG;
@@ -878,7 +878,7 @@ HRESULT Sample::set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state)
     if (hr < 0 || !ar) return hr < 0 ? hr : E_OUTOFMEMORY;
     bool installed = false;
     {
-        tt::ScopedLock l(lock_);
+        tt::CallLock l(&lock_);
         if (!tracked_result_) {
             tracked_result_ = ar;
             tracked_refs_ = 1 + (state == static_cast<tt::IUnknown *>(&tracked_iface_) ||

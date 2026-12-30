@@ -3224,8 +3224,16 @@ void seed_zone(Key *m, Key *tk)
     Key *tzk = walk(m, u"System\\ControlSet001\\Control\\TimeZoneInformation", true);
     if (is_service_host() && has(tzk, u"TimeZoneKeyName") && has(tzk, u"ActiveTimeBias")) return;
     std::string src = env_source({ "TZ" });
-    char zone[512]; ssize_t zl = readlink("/etc/localtime", zone, sizeof zone - 1);
-    zone[zl > 0 ? zl : 0] = 0;
+    std::string zone;
+    for (size_t cap = 512;;) {
+        if (!tt::try_str_reserve(zone, cap)) { zone.clear(); break; }
+        zone.resize(cap);
+        ssize_t zl = readlink("/etc/localtime", &zone[0], cap);
+        if (zl < 0) { zone.clear(); break; }
+        if ((size_t)zl < cap) { zone.resize((size_t)zl); break; }
+        if (cap > SIZE_MAX / 2u) { zone.clear(); break; }
+        cap *= 2u;
+    }
     struct stat st = {};
     if (stat("/etc/localtime", &st)) st = {};
     time_t now = time(nullptr); struct tm tm; localtime_r(&now, &tm);
@@ -3436,7 +3444,6 @@ void seed_volatile(Key *m)
             return s;
         };
         std::vector<std::string> seen_real;
-        std::unique_ptr<char[]> real(new (std::nothrow) char[PATH_MAX]);
         for (const auto &c : cards) {
             std::string dev = droot + "/" + c + "/device";
             std::string cls_s = read_sys(dev + "/class"), ven_s = read_sys(dev + "/vendor"), dev_s = read_sys(dev + "/device");
@@ -3445,7 +3452,8 @@ void seed_volatile(Key *m)
             if ((cls >> 16) != 0x03) continue;
             uint16_t ven = (uint16_t)strtoul(ven_s.c_str(), nullptr, 16);
             if (!tt_drm_card_reachable(c, dev, ven)) continue;
-            const char *rp = real ? realpath(dev.c_str(), real.get()) : nullptr;
+            std::unique_ptr<char, decltype(&free)> rp_own(realpath(dev.c_str(), nullptr), free);
+            const char *rp = rp_own.get();
             std::string key = rp ? rp : dev;
             if (std::find(seen_real.begin(), seen_real.end(), key) != seen_real.end()) continue;
             seen_real.push_back(key);

@@ -108,7 +108,7 @@ static const char *d3d10_empty_str() noexcept
     char *p = g_d3d10_empty_str.load(std::memory_order_acquire);
     if (p) return p;
     p = (char *)tt_heap_alloc(1, true);
-    if (!p) return "";
+    if (!p) return nullptr;
     char *expected = nullptr;
     if (!g_d3d10_empty_str.compare_exchange_strong(expected, p, std::memory_order_acq_rel, std::memory_order_acquire)) {
         tt_heap_free(p);
@@ -137,9 +137,7 @@ static const char *d3d10_profile_str(bool v41, int idx) noexcept
             }
         }
     }
-    if (t) return t->s[v41 ? 1 : 0][idx];
-    static const char *const fallback[2][3] = { { "vs_4_0", "ps_4_0", "gs_4_0" }, { "vs_4_1", "ps_4_1", "gs_4_1" } };
-    return fallback[v41 ? 1 : 0][idx];
+    return t ? t->s[v41 ? 1 : 0][idx] : nullptr;
 }
 
 typedef HRESULT (WINAPI *core_create_t)(IDXGIFactory *, IDXGIObject *, UINT, UINT, tt::IUnknown **);
@@ -1320,6 +1318,8 @@ struct FxDynAssign {
 static bool eval_dyn_assign(const EffectImpl *fx, const FxDynAssign &da, uint32_t out[4], UINT *out_cnt);
 static UINT eval_idx_expr(const EffectImpl *fx, const EffectVarImpl *v, const FxBuf &expr_blob, UINT fallback);
 
+struct ApplyScratch { void *objs[128]; float bf[4]; };
+
 struct EffectPassImpl final : ID3D10EffectPass_ {
     bool valid = false;
     EffectImpl *owner = nullptr;
@@ -1337,6 +1337,12 @@ struct EffectPassImpl final : ID3D10EffectPass_ {
     UINT stencil_ref = 0, sample_mask = 0;
     float blend_factor[4] = {};
     std::vector<FxDynAssign> dyn_assigns;
+#ifndef __x86_64__
+    std::atomic<ApplyScratch *> apply_scratch{nullptr};
+    ~EffectPassImpl() { if (auto *p = apply_scratch.exchange(nullptr, std::memory_order_relaxed)) tt_heap_free(p); }
+    HRESULT apply_heap_scratch(tt::CallRefs &refs);
+#endif
+    HRESULT apply_body(ApplyScratch *as, tt::CallRefs &refs);
     UINT cur_shader_idx(int stage) const
     {
         return shader_idx_expr[stage].empty() ? shader_idx[stage]
@@ -1440,6 +1446,7 @@ static EffectTechniqueImpl *invalid_technique() { static EffectTechniqueImpl s; 
 struct FxRdefBind {
     std::string name;
     UINT rtype = 0, bpt = 0, bcnt = 0;
+    EffectVarImpl *target = nullptr;
 };
 
 struct FxShaderEntry {
@@ -1487,6 +1494,7 @@ struct EffectImpl final : ID3D10Effect_ {
     std::vector<EffectTechniqueImpl *> all_techs;
     std::vector<EffectVarImpl *> cbuffers, globals;
     std::vector<FxShaderEntry> shaders;
+    std::vector<std::vector<EffectVarImpl *>> pool_shader_targets;
     std::vector<D3D10_BLEND_DESC1_> blend_descs;
     std::vector<std::vector<FxDynAssign>> blend_dyn;
     std::vector<void *> d3d_blend_states;
@@ -1918,6 +1926,7 @@ HRESULT WINAPI StringView::GetString(const char **str)
     if (!ok || !v->valid) return E_FAIL;
     if (!str) return E_INVALIDARG;
     const char *s = v->strings.empty() ? d3d10_empty_str() : v->strings[0].c_str();
+    if (!s) return E_OUTOFMEMORY;
     return tt_poke_copy(str, &s, sizeof(s)) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI StringView::GetStringArray(const char **strs, UINT off, UINT n)
@@ -1928,7 +1937,10 @@ HRESULT WINAPI StringView::GetStringArray(const char **strs, UINT off, UINT n)
     if (!n) return S_OK;
     tt::guest_array<const char *, 32> staged(n);
     if (!staged.p) return E_OUTOFMEMORY;
-    for (UINT i = 0; i < n; i++) staged.p[i] = v->strings[off + i].c_str();
+    for (UINT i = 0; i < n; i++) {
+        staged.p[i] = v->strings[off + i].c_str();
+        if (!staged.p[i]) return E_OUTOFMEMORY;
+    }
     return tt_poke_copy(strs, staged.p, (size_t)n * sizeof(*strs)) ? S_OK : E_INVALIDARG;
 }
 static HRESULT ensure_res_arr(EffectVarImpl *v)
@@ -2984,16 +2996,23 @@ HRESULT WINAPI EffectPassImpl::ComputeStateBlockMask(void *m)
         auto *so = shader_var[st]->owner;
         uint64_t spos = (uint64_t)shader_var[st]->shader_base + cur_shader_idx(st);
         if (spos >= so->shaders.size()) continue;
-        for (const auto &rb : so->shaders[(size_t)spos].rdef_binds) {
-            if (rb.rtype == 0 && rb.bpt < 14u) {
-                for (auto *cb : owner->cbuffers) if (cb->name == rb.name) { mask_capture_local(mask, cb_dst[st], rb.bpt, 1u, true); break; }
-            } else if (rb.rtype == 1 && rb.bpt < 128u) {
-                for (auto *cb : owner->cbuffers) if (cb->name == rb.name) { mask_capture_local(mask, srv_dst[st], rb.bpt, 1u, true); break; }
-            } else if (rb.rtype == 2 && rb.bpt < 128u) {
-                for (auto *g : owner->globals) if (g->name == rb.name) { mask_capture_local(mask, srv_dst[st], rb.bpt, std::min<UINT>(rb.bcnt ? rb.bcnt : 1u, 128u - rb.bpt), true); break; }
-            } else if (rb.rtype == 3 && rb.bpt < 16u) {
-                for (auto *g : owner->globals) if (g->name == rb.name) { mask_capture_local(mask, smp_dst[st], rb.bpt, std::min<UINT>(rb.bcnt ? rb.bcnt : 1u, 16u - rb.bpt), true); break; }
-            }
+        const auto &binds = so->shaders[(size_t)spos].rdef_binds;
+        const std::vector<EffectVarImpl *> *ptargets =
+            (so != owner && so == owner->pool_fx && spos < owner->pool_shader_targets.size())
+            ? &owner->pool_shader_targets[(size_t)spos] : nullptr;
+        for (size_t bi = 0; bi < binds.size(); bi++) {
+            const auto &rb = binds[bi];
+            EffectVarImpl *tgt = (so == owner) ? rb.target
+                               : (ptargets && bi < ptargets->size()) ? (*ptargets)[bi] : nullptr;
+            if (!tgt) continue;
+            if (rb.rtype == 0 && rb.bpt < 14u)
+                mask_capture_local(mask, cb_dst[st], rb.bpt, 1u, true);
+            else if (rb.rtype == 1 && rb.bpt < 128u)
+                mask_capture_local(mask, srv_dst[st], rb.bpt, 1u, true);
+            else if (rb.rtype == 2 && rb.bpt < 128u)
+                mask_capture_local(mask, srv_dst[st], rb.bpt, std::min<UINT>(rb.bcnt ? rb.bcnt : 1u, 128u - rb.bpt), true);
+            else if (rb.rtype == 3 && rb.bpt < 16u)
+                mask_capture_local(mask, smp_dst[st], rb.bpt, std::min<UINT>(rb.bcnt ? rb.bcnt : 1u, 16u - rb.bpt), true);
         }
     }
     if (has_blend || has_blend_factor || has_sample_mask) mask->OMBlendState = 1;
@@ -3002,6 +3021,21 @@ HRESULT WINAPI EffectPassImpl::ComputeStateBlockMask(void *m)
     if (!tt_poke_copy(m, &local_mask, sizeof(local_mask))) return E_INVALIDARG;
     return S_OK;
 }
+#ifndef __x86_64__
+HRESULT __attribute__((noinline)) EffectPassImpl::apply_heap_scratch(tt::CallRefs &refs)
+{
+    ApplyScratch *p = apply_scratch.exchange(nullptr, std::memory_order_acq_rel);
+    if (!p) p = (ApplyScratch *)tt_heap_alloc(sizeof(ApplyScratch), false);
+    if (!p) return E_OUTOFMEMORY;
+    tt::UnwindUndo undo(p, d3d10_heap_free);
+    HRESULT hr = apply_body(p, refs);
+    undo.end();
+    ApplyScratch *expected = nullptr;
+    if (!apply_scratch.compare_exchange_strong(expected, p, std::memory_order_acq_rel, std::memory_order_relaxed))
+        tt_heap_free(p);
+    return hr;
+}
+#endif
 HRESULT WINAPI EffectPassImpl::Apply(UINT)
 {
     if (!valid) return E_FAIL;
@@ -3009,14 +3043,21 @@ HRESULT WINAPI EffectPassImpl::Apply(UINT)
     tt::CallRefs refs;
     owner->AddRef();
     refs.hold(static_cast<ID3D10Effect_ *>(owner));
+    ApplyScratch as_local;
+#ifndef __x86_64__
+    uintptr_t a = (uintptr_t)&as_local, end = 0;
+    if (__builtin_add_overflow(a, (uintptr_t)(sizeof(as_local) - 1u), &end) || end > tt_probe_user_max())
+        return apply_heap_scratch(refs);
+#endif
+    return apply_body(&as_local, refs);
+}
+HRESULT EffectPassImpl::apply_body(ApplyScratch *as, tt::CallRefs &refs)
+{
     static constexpr unsigned set_slots[3] = { 7 /* VSSetShader */, 17 /* GSSetShader */, 5 /* PSSetShader */ };
     static constexpr unsigned set_smp[3] = { 20, 23, 6 };
     static constexpr unsigned set_srv[3] = { 19, 22, 4 };
     static constexpr unsigned set_cb[3]  = { 3, 16, 10 };
     static constexpr UINT expect_tys[3] = { 16, 21, 15 };
-    struct ApplyScratch { void *objs[128]; float bf[4]; };
-    LowScratch<ApplyScratch> as;
-    if (!as) return E_OUTOFMEMORY;
     for (int st = 0; st < 3; st++) {
         if (!has_shader[st]) continue;
         UINT sidx = cur_shader_idx(st);
@@ -3030,54 +3071,46 @@ HRESULT WINAPI EffectPassImpl::Apply(UINT)
         auto *so = shader_var[st]->owner;
         uint64_t spos = (uint64_t)shader_var[st]->shader_base + sidx;
         if (spos >= so->shaders.size()) continue;
-        for (const auto &rb : so->shaders[(size_t)spos].rdef_binds) {
+        const auto &binds = so->shaders[(size_t)spos].rdef_binds;
+        const std::vector<EffectVarImpl *> *ptargets =
+            (so != owner && so == owner->pool_fx && spos < owner->pool_shader_targets.size())
+            ? &owner->pool_shader_targets[(size_t)spos] : nullptr;
+        for (size_t bi = 0; bi < binds.size(); bi++) {
+            const auto &rb = binds[bi];
+            EffectVarImpl *tgt = (so == owner) ? rb.target
+                               : (ptargets && bi < ptargets->size()) ? (*ptargets)[bi] : nullptr;
+            if (!tgt) continue;
             if (rb.rtype == 0 && rb.bpt < 14u) { /* CBUFFER */
-                for (auto *cb : owner->cbuffers) {
-                    if (cb->name != rb.name) continue;
-                    void *buf = nullptr;
-                    if (SUCCEEDED(cb->cb_v.GetConstantBuffer(&buf)) && buf) {
-                        refs.hold(buf, d3d10_release_guest_unk);
-                        upload_cb(owner->dev, cb, buf);
-                        as->objs[0] = buf;
-                        dev_call(owner->dev, set_cb[st], rb.bpt, 1u, &as->objs[0]);
-                        refs.undo(buf);
-                    }
-                    break;
+                void *buf = nullptr;
+                if (SUCCEEDED(tgt->cb_v.GetConstantBuffer(&buf)) && buf) {
+                    refs.hold(buf, d3d10_release_guest_unk);
+                    upload_cb(owner->dev, tgt, buf);
+                    as->objs[0] = buf;
+                    dev_call(owner->dev, set_cb[st], rb.bpt, 1u, &as->objs[0]);
+                    refs.undo(buf);
                 }
             } else if (rb.rtype == 1 && rb.bpt < 128u) { /* TBUFFER */
-                for (auto *cb : owner->cbuffers) {
-                    if (cb->name != rb.name) continue;
-                    void *srv = nullptr;
-                    if (SUCCEEDED(cb->cb_v.GetTextureBuffer(&srv)) && srv) {
-                        refs.hold(srv, d3d10_release_guest_unk);
-                        as->objs[0] = srv;
-                        dev_call(owner->dev, set_srv[st], rb.bpt, 1u, &as->objs[0]);
-                        refs.undo(srv);
-                    }
-                    break;
+                void *srv = nullptr;
+                if (SUCCEEDED(tgt->cb_v.GetTextureBuffer(&srv)) && srv) {
+                    refs.hold(srv, d3d10_release_guest_unk);
+                    as->objs[0] = srv;
+                    dev_call(owner->dev, set_srv[st], rb.bpt, 1u, &as->objs[0]);
+                    refs.undo(srv);
                 }
             } else if (rb.rtype == 2 && rb.bpt < 128u) { /* TEXTURE */
-                for (auto *g : owner->globals) {
-                    if (g->name != rb.name) continue;
-                    UINT cnt = std::min<UINT>(rb.bcnt ? rb.bcnt : 1u, 128u - rb.bpt);
-                    memset(as->objs, 0, (size_t)cnt * sizeof(void *));
-                    for (UINT k = 0; k < cnt && k < g->resources.size(); k++) as->objs[k] = g->resources[k];
-                    dev_call(owner->dev, set_srv[st], rb.bpt, cnt, as->objs);
-                    break;
-                }
+                UINT cnt = std::min<UINT>(rb.bcnt ? rb.bcnt : 1u, 128u - rb.bpt);
+                memset(as->objs, 0, (size_t)cnt * sizeof(void *));
+                for (UINT k = 0; k < cnt && k < tgt->resources.size(); k++) as->objs[k] = tgt->resources[k];
+                dev_call(owner->dev, set_srv[st], rb.bpt, cnt, as->objs);
             } else if (rb.rtype == 3 && rb.bpt < 16u) { /* SAMPLER */
-                for (auto *g : owner->globals) {
-                    if (g->name != rb.name) continue;
-                    UINT cnt = std::min<UINT>(rb.bcnt ? rb.bcnt : 1u, 16u - rb.bpt);
-                    memset(as->objs, 0, (size_t)cnt * sizeof(void *));
-                    for (UINT k = 0; k < cnt; k++) {
-                        g->samp_v.GetSampler(k, &as->objs[k]);
-                        if (as->objs[k]) refs.hold(as->objs[k], d3d10_release_guest_unk);
-                    }
-                    dev_call(owner->dev, set_smp[st], rb.bpt, cnt, as->objs);
-                    for (UINT k = cnt; k--;) if (as->objs[k]) refs.undo(as->objs[k]);
-                    break;
+                UINT cnt = std::min<UINT>(rb.bcnt ? rb.bcnt : 1u, 16u - rb.bpt);
+                memset(as->objs, 0, (size_t)cnt * sizeof(void *));
+                for (UINT k = 0; k < cnt; k++) {
+                    tgt->samp_v.GetSampler(k, &as->objs[k]);
+                    if (as->objs[k]) refs.hold(as->objs[k], d3d10_release_guest_unk);
                 }
+                dev_call(owner->dev, set_smp[st], rb.bpt, cnt, as->objs);
+                for (UINT k = cnt; k--;) if (as->objs[k]) refs.undo(as->objs[k]);
             }
         }
     }
@@ -4114,6 +4147,34 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                 }
             }
             tech->passes.push_back(pass);
+        }
+    }
+
+    auto resolve_rdef = [&](const FxRdefBind &rb) -> EffectVarImpl * {
+        if (rb.rtype == 0 || rb.rtype == 1) {
+            for (auto *cb : fx->cbuffers) if (cb->name == rb.name) return cb;
+        } else if (rb.rtype == 2 || rb.rtype == 3) {
+            for (auto *g : fx->globals) if (g->name == rb.name) return g;
+        }
+        return nullptr;
+    };
+    for (auto &se : fx->shaders) {
+        for (auto &rb : se.rdef_binds) rb.target = resolve_rdef(rb);
+    }
+    if (pool_fx && !pool_fx->shaders.empty()) {
+        if (!tt::try_vec_grow(fx->pool_shader_targets, pool_fx->shaders.size())) {
+            fx->Release();
+            return E_OUTOFMEMORY;
+        }
+        fx->pool_shader_targets.resize(pool_fx->shaders.size());
+        for (size_t si = 0; si < pool_fx->shaders.size(); si++) {
+            const auto &binds = pool_fx->shaders[si].rdef_binds;
+            if (binds.empty()) continue;
+            if (!tt::try_vec_grow(fx->pool_shader_targets[si], binds.size())) {
+                fx->Release();
+                return E_OUTOFMEMORY;
+            }
+            for (const auto &rb : binds) fx->pool_shader_targets[si].push_back(resolve_rdef(rb));
         }
     }
 

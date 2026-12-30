@@ -43,6 +43,7 @@ static inline bool zero_out(void *dst, size_t n) { return wr_poke_zero(dst, n); 
 #include "util/try_alloc.h"
 #include "util/url_pct.h"
 #include "util/win_dir_rm.h"
+#include "util/xml_esc.h"
 #include "util/win_path.h"
 #include <string_view>
 #include "portal.h"
@@ -20464,16 +20465,7 @@ static bool xml_unbox_opt_string(tt::IInspectable *v, std::u16string &out)
 
 static std::u16string xml_escape_text(const std::u16string &s, bool attr = false)
 {
-    std::u16string out;
-    out.reserve(s.size());
-    for (char16_t c : s) {
-        if (c == u'&') out += u"&amp;";
-        else if (c == u'<') out += u"&lt;";
-        else if (c == u'>') out += u"&gt;";
-        else if (attr && c == u'"') out += u"&quot;";
-        else out.push_back(c);
-    }
-    return out;
+    return tt_xml_escape_u16(s, (attr ? TT_XML_ESC_ATTR : TT_XML_ESC_TEXT) | TT_XML_ESC_STRIP_CTRL);
 }
 
 class XmlDomNodeImpl;

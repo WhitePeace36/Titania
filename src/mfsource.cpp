@@ -30,6 +30,7 @@
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/stream_copy.h"
+#include "util/istream_read.h"
 #include "util/try_alloc.h"
 #include "util/rwlock.h"
 #include <algorithm>
@@ -837,8 +838,7 @@ public:
         AddRef();
         refs.hold(this);
         STATSTG_ st = {};
-        HRESULT hr;
-        { tt::AppCall app; hr = s_->Stat(&st, 1 /* STATFLAG_NONAME */); }
+        HRESULT hr = tt_istream_stat(s_, &st, sizeof(st), 1 /* STATFLAG_NONAME */, true);
         if (hr < 0) return hr;
         DWORD val = 1 /* READABLE */ | 4 /* SEEKABLE */ | ((st.grfMode & 3) ? 2 /* WRITABLE: STGM_WRITE or STGM_READWRITE */ : 0);
         return tt_poke(caps, val) ? S_OK : E_POINTER;
@@ -852,8 +852,7 @@ public:
         AddRef();
         refs.hold(this);
         STATSTG_ st = {};
-        HRESULT hr;
-        { tt::AppCall app; hr = s_->Stat(&st, 1); }
+        HRESULT hr = tt_istream_stat(s_, &st, sizeof(st), 1, true);
         if (hr >= 0 && !tt_poke_copy(len, &st.cbSize, sizeof(*len))) return E_POINTER;
         return hr;
     }
@@ -908,6 +907,7 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
+        size_t done_sz = 0;
         ULONG done = 0;
         HRESULT hr = MF_E_INVALIDREQUEST;
         {
@@ -915,11 +915,9 @@ public:
             if (!is_closed()) {
                 QWORD pos = 0;
                 { tt::ScopedLock l(lock_); pos = pos_; }
-                {
-                    tt::AppCall app;
-                    hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
-                    if (hr >= 0) hr = s_->Read(buf, n, &done);
-                }
+                hr = tt_istream_seek(s_, (int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr, true);
+                if (hr >= 0) hr = tt_istream_read_exact(s_, buf, n, &done_sz, S_OK, true, true);
+                done = (ULONG)done_sz;
                 if (hr >= 0) {
                     if (done > n) done = n;
                     tt::ScopedLock l(lock_);
@@ -966,6 +964,7 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
+        size_t done_sz = 0;
         ULONG done = 0;
         HRESULT hr = MF_E_INVALIDREQUEST;
         {
@@ -973,11 +972,9 @@ public:
             if (!is_closed()) {
                 QWORD pos = 0;
                 { tt::ScopedLock l(lock_); pos = pos_; }
-                {
-                    tt::AppCall app;
-                    hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
-                    if (hr >= 0) hr = s_->Write(buf, n, &done);
-                }
+                hr = tt_istream_seek(s_, (int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr, true);
+                if (hr >= 0) hr = tt_istream_write_exact(s_, buf, n, &done_sz, S_OK, true, true);
+                done = (ULONG)done_sz;
                 if (hr >= 0) {
                     if (done > n) done = n;
                     tt::ScopedLock l(lock_);
