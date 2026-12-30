@@ -28,6 +28,7 @@
 #include "nt_hook_call.h"
 #include <algorithm>
 #include <deque>
+#include <errno.h>
 #include <linux/futex.h>
 #include <memory>
 #include <new>
@@ -38,6 +39,7 @@
 #include <string.h>
 #include <string>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -1381,14 +1383,27 @@ static inline void rcu_domain_addref(RcuDomain *d)
 static bool rcu_wait_lookups_quiesce(void)
 {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    const int saved_errno = errno;
     for (uint32_t s = 0; s < RCU_STRIPES; s++) {
+        uint32_t v;
         uint32_t spins = 0;
-        while (__atomic_load_n(&g_rcu_lookup[s].active, __ATOMIC_ACQUIRE) != 0u) {
-            if (tt_process_only_exiter()) return false;
-            if (++spins < 64u) __builtin_ia32_pause();
-            else sched_yield();
+        long wait_ns = 50000;
+        while ((v = __atomic_load_n(&g_rcu_lookup[s].active, __ATOMIC_ACQUIRE)) != 0u) {
+            if (tt_process_only_exiter()) {
+                errno = saved_errno;
+                return false;
+            }
+            if (spins < 64u) {
+                __builtin_ia32_pause();
+                ++spins;
+            } else {
+                struct timespec ts = { 0, wait_ns };
+                syscall(SYS_futex, &g_rcu_lookup[s].active, FUTEX_WAIT_PRIVATE, v, &ts, nullptr, 0);
+                if (wait_ns < 200000) wait_ns *= 2;
+            }
         }
     }
+    errno = saved_errno;
     return true;
 }
 

@@ -141,22 +141,18 @@ static HRESULT drm_write_wstr(const std::u16string &src, UINT *pcch, WCHAR *buf)
     if (src.size() >= (size_t)UINT32_MAX) return E_INVALIDARG;
     const UINT need = (UINT)(src.size() + 1u);
     UINT cap = 0;
-    memcpy(&cap, pcch, sizeof(cap));
+    if (!tt_peek_copy(&cap, pcch, sizeof(cap))) return E_INVALIDARG;
     if (!buf) {
-        memcpy(pcch, &need, sizeof(need));
-        return S_OK;
+        return tt_poke_copy(pcch, &need, sizeof(need)) ? S_OK : E_INVALIDARG;
     }
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)cap, sizeof(WCHAR), &bytes) || (cap > 0 && !tt_mem_writable(buf, bytes)))
         return E_INVALIDARG;
     if (cap < need) {
-        memcpy(pcch, &need, sizeof(need));
-        return E_DRM_INSUFFICIENT_BUFFER_;
+        return tt_poke_copy(pcch, &need, sizeof(need)) ? E_DRM_INSUFFICIENT_BUFFER_ : E_INVALIDARG;
     }
-    if (!src.empty()) memcpy(buf, src.data(), src.size() * sizeof(WCHAR));
-    buf[src.size()] = 0;
-    memcpy(pcch, &need, sizeof(need));
-    return S_OK;
+    if (!tt_poke_copy(buf, src.c_str(), (size_t)need * sizeof(WCHAR))) return E_INVALIDARG;
+    return tt_poke_copy(pcch, &need, sizeof(need)) ? S_OK : E_INVALIDARG;
 }
 
 /* Copy raw bytes using standard AD RMS 2-call sizing (in bytes). */
@@ -166,19 +162,16 @@ static HRESULT drm_write_bytes(const void *src, size_t len, UINT *pcb, BYTE *buf
     if (len > (size_t)UINT32_MAX) return E_INVALIDARG;
     const UINT need = (UINT)len;
     UINT cap = 0;
-    memcpy(&cap, pcb, sizeof(cap));
+    if (!tt_peek_copy(&cap, pcb, sizeof(cap))) return E_INVALIDARG;
     if (!buf) {
-        memcpy(pcb, &need, sizeof(need));
-        return S_OK;
+        return tt_poke_copy(pcb, &need, sizeof(need)) ? S_OK : E_INVALIDARG;
     }
     if (cap > 0 && !tt_mem_writable(buf, cap)) return E_INVALIDARG;
     if (cap < need) {
-        memcpy(pcb, &need, sizeof(need));
-        return E_DRM_INSUFFICIENT_BUFFER_;
+        return tt_poke_copy(pcb, &need, sizeof(need)) ? E_DRM_INSUFFICIENT_BUFFER_ : E_INVALIDARG;
     }
-    if (len > 0 && src) memcpy(buf, src, len);
-    memcpy(pcb, &need, sizeof(need));
-    return S_OK;
+    if (len > 0 && src && !tt_poke_copy(buf, src, len)) return E_INVALIDARG;
+    return tt_poke_copy(pcb, &need, sizeof(need)) ? S_OK : E_INVALIDARG;
 }
 
 /* Copy optional UTF-16 string: returns S_OK if pcch == nullptr (caller didn't request this field). */
@@ -203,9 +196,8 @@ static bool drm_read_opt_systime(const SYSTEMTIME_ *p, SYSTEMTIME_ *out, bool *h
     *has_val = false;
     memset(out, 0, sizeof(*out));
     if (!p) return true;
-    if (!tt_mem_readable(p, sizeof(SYSTEMTIME_))) return false;
-    memcpy(out, p, sizeof(SYSTEMTIME_));
-    if (!drm_valid_systime(*out)) return false;
+    if (!tt_peek_copy(out, p, sizeof(SYSTEMTIME_))) { memset(out, 0, sizeof(*out)); return false; }
+    if (!drm_valid_systime(*out)) { memset(out, 0, sizeof(*out)); return false; }
     *has_val = true;
     return true;
 }
@@ -215,11 +207,12 @@ static bool drm_read_opt_duration(const SYSTEMTIME_ *p, SYSTEMTIME_ *out, bool *
     *has_val = false;
     memset(out, 0, sizeof(*out));
     if (!p) return true;
-    if (!tt_mem_readable(p, sizeof(SYSTEMTIME_))) return false;
-    memcpy(out, p, sizeof(SYSTEMTIME_));
+    if (!tt_peek_copy(out, p, sizeof(SYSTEMTIME_))) { memset(out, 0, sizeof(*out)); return false; }
     if (out->wMonth > 12 || out->wDay > 31 || out->wHour > 23 ||
-        out->wMinute > 59 || out->wSecond > 59 || out->wMilliseconds > 999)
+        out->wMinute > 59 || out->wSecond > 59 || out->wMilliseconds > 999) {
+        memset(out, 0, sizeof(*out));
         return false;
+    }
     *has_val = true;
     return true;
 }
@@ -547,8 +540,19 @@ static UINT g_msdrm_global_opt_winhttp = 1u;
 static UINT g_msdrm_global_opt_ssp = 0u;
 static std::vector<DrmStoredLicense> g_msdrm_machine_certs;
 
+static bool drm_hash_insert_ok(size_t buckets, size_t val_sz)
+{
+    size_t b = buckets < 16u ? 16u : buckets;
+    size_t rehash = 0, need = 0;
+    return tt::checked_mul(b, 3u * sizeof(void *), &rehash) &&
+           tt::checked_add(rehash, val_sz + 64u, &need) &&
+           tt::try_alloc_probe(need);
+}
+
 static ULONG drm_alloc_handle_locked(DrmHandleRec rec)
 {
+    if (!drm_hash_insert_ok(g_msdrm_handles.bucket_count(), sizeof(std::pair<const ULONG, DrmHandleRec>)))
+        return 0u;
     ULONG h = 0;
     do {
         h = g_msdrm_next_handle++;
@@ -556,6 +560,13 @@ static ULONG drm_alloc_handle_locked(DrmHandleRec rec)
     } while (g_msdrm_handles.count(h));
     g_msdrm_handles.emplace(h, std::move(rec));
     return h;
+}
+
+static void drm_rollback_handle(ULONG h)
+{
+    if (!h) return;
+    tt::ScopedLock g(g_msdrm_lock);
+    g_msdrm_handles.erase(h);
 }
 
 static bool drm_is_generic_handle(DrmHandleKind k)
@@ -673,12 +684,13 @@ static HRESULT drm_query_attr_from_pairs(const std::vector<std::pair<std::u16str
             if (seen == idx) {
                 if (peEncoding) {
                     UINT enc = 1u /* DRMENCODINGTYPE_STRING */;
-                    memcpy(peEncoding, &enc, sizeof(enc));
+                    if (!tt_poke_copy(peEncoding, &enc, sizeof(enc))) return E_INVALIDARG;
                 }
-                const size_t bytes = (kv.second.size() + 1u) * sizeof(WCHAR);
-                std::vector<BYTE> tmp(bytes, 0);
-                if (!kv.second.empty()) memcpy(tmp.data(), kv.second.data(), kv.second.size() * sizeof(WCHAR));
-                return drm_write_bytes(tmp.data(), tmp.size(), pcBuffer, pbBuffer);
+                size_t bytes = 0;
+                if (kv.second.size() >= (size_t)UINT32_MAX ||
+                    !tt::checked_mul(kv.second.size() + 1u, sizeof(WCHAR), &bytes))
+                    return E_INVALIDARG;
+                return drm_write_bytes(kv.second.c_str(), bytes, pcBuffer, pbBuffer);
             }
             ++seen;
         }
@@ -793,7 +805,7 @@ static WINAPI HRESULT tt_DRMGetClientVersion(DRM_CLIENT_VERSION_INFO_ *pDRMClien
     if (!pDRMClientVersion || !tt_mem_writable(pDRMClientVersion, sizeof(DRM_CLIENT_VERSION_INFO_)))
         return E_INVALIDARG;
     UINT ver = 0;
-    memcpy(&ver, pDRMClientVersion, sizeof(ver));
+    if (!tt_peek_copy(&ver, pDRMClientVersion, sizeof(ver))) return E_INVALIDARG;
     if (ver != 1u) return E_INVALIDARG;
     DRM_CLIENT_VERSION_INFO_ info = {};
     info.uStructVersion = 1u;
@@ -805,8 +817,7 @@ static WINAPI HRESULT tt_DRMGetClientVersion(DRM_CLIENT_VERSION_INFO_ *pDRMClien
     static const char16_t desc[] = u"Windows Rights Management Services";
     memcpy(info.wszHierarchy, hier, sizeof(hier));
     memcpy(info.wszProductDescription, desc, sizeof(desc));
-    memcpy(pDRMClientVersion, &info, sizeof(info));
-    return S_OK;
+    return tt_poke_copy(pDRMClientVersion, &info, sizeof(info)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_DRMRegisterContent(BOOL fRegister)
@@ -832,7 +843,7 @@ static WINAPI HRESULT tt_DRMSetGlobalOptions(UINT eGlobalOptions, void *pvdata, 
     if (eGlobalOptions > 1u) return E_INVALIDARG;
     if (dwlen > 0 && (!pvdata || !tt_mem_readable(pvdata, dwlen))) return E_INVALIDARG;
     DWORD val = 1u;
-    if (pvdata && dwlen >= sizeof(DWORD)) memcpy(&val, pvdata, sizeof(val));
+    if (pvdata && dwlen >= sizeof(DWORD) && !tt_peek_copy(&val, pvdata, sizeof(val))) return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     if (eGlobalOptions == 0u) g_msdrm_global_opt_winhttp = val;
     else g_msdrm_global_opt_ssp = val;
@@ -849,6 +860,8 @@ static WINAPI HRESULT tt_DRMGetSecurityProvider(UINT uFlags, UINT *puTypeLen, WC
     if (hr1 < 0) return hr1;
     return hr2;
 }
+
+static WINAPI HRESULT tt_DRMCloseEnvironmentHandle(DRMENVHANDLE_ hEnv);
 
 static WINAPI HRESULT tt_DRMInitEnvironment(UINT eSecurityProviderType, UINT eSpecification,
                                             WCHAR *wszSecurityProvider, WCHAR *wszManifestCredentials,
@@ -887,14 +900,23 @@ static WINAPI HRESULT tt_DRMInitEnvironment(UINT eSecurityProviderType, UINT eSp
         er.kind = DrmHandleKind::Env;
         er.env = env;
         hEnv = drm_alloc_handle_locked(std::move(er));
+        if (!hEnv) return E_OUTOFMEMORY;
 
         DrmHandleRec lr{};
         lr.kind = DrmHandleKind::Library;
         lr.lib = lib;
         hLib = drm_alloc_handle_locked(std::move(lr));
+        if (!hLib) {
+            g_msdrm_handles.erase(hEnv);
+            return E_OUTOFMEMORY;
+        }
     }
-    memcpy(phEnv, &hEnv, sizeof(hEnv));
-    memcpy(phDefaultLibrary, &hLib, sizeof(hLib));
+    if (!tt_poke_copy(phEnv, &hEnv, sizeof(hEnv)) ||
+        !tt_poke_copy(phDefaultLibrary, &hLib, sizeof(hLib))) {
+        (void)tt_DRMCloseEnvironmentHandle(hEnv);
+        drm_rollback_handle(hLib);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -928,10 +950,16 @@ static WINAPI HRESULT tt_DRMDuplicateEnvironmentHandle(DRMENVHANDLE_ hToCopy, DR
         auto it = g_msdrm_handles.find(hToCopy);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
             return E_DRM_INVALID_HANDLE_;
-        it->second.env->handle_refs++;
-        out = drm_alloc_handle_locked(it->second);
+        DrmHandleRec copy = it->second;
+        auto env = copy.env;
+        out = drm_alloc_handle_locked(std::move(copy));
+        if (!out) return E_OUTOFMEMORY;
+        env->handle_refs++;
     }
-    memcpy(phCopy, &out, sizeof(out));
+    if (!tt_poke_copy(phCopy, &out, sizeof(out))) {
+        (void)tt_DRMCloseEnvironmentHandle(out);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -979,11 +1007,11 @@ static WINAPI HRESULT tt_DRMGetEnvironmentInfo(DRMENVHANDLE_ handle, WCHAR *wszA
     else return E_DRM_BAD_GET_INFO_QUERY_;
 
     UINT enc = 1u /* DRMENCODINGTYPE_STRING */;
-    memcpy(peEncoding, &enc, sizeof(enc));
-    const size_t bytes = (val.size() + 1u) * sizeof(WCHAR);
-    std::vector<BYTE> tmp(bytes, 0);
-    if (!val.empty()) memcpy(tmp.data(), val.data(), val.size() * sizeof(WCHAR));
-    return drm_write_bytes(tmp.data(), tmp.size(), pcBuffer, pbBuffer);
+    if (!tt_poke_copy(peEncoding, &enc, sizeof(enc))) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (val.size() >= (size_t)UINT32_MAX || !tt::checked_mul(val.size() + 1u, sizeof(WCHAR), &bytes))
+        return E_INVALIDARG;
+    return drm_write_bytes(val.c_str(), bytes, pcBuffer, pbBuffer);
 }
 
 static WINAPI HRESULT tt_DRMGetTime(DRMENVHANDLE_ hEnv, UINT eTimerIdType, SYSTEMTIME_ *poTimeObject)
@@ -1002,8 +1030,7 @@ static WINAPI HRESULT tt_DRMGetTime(DRMENVHANDLE_ hEnv, UINT eTimerIdType, SYSTE
                                             "kernel32", eTimerIdType == 0u ? "GetSystemTime" : "GetLocalTime");
     SYSTEMTIME_ st{};
     if (fn) fn(&st);
-    memcpy(poTimeObject, &st, sizeof(st));
-    return S_OK;
+    return tt_poke_copy(poTimeObject, &st, sizeof(st)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_DRMRegisterProtectedWindow(DRMENVHANDLE_ hEnv, HWND hwnd)
@@ -1014,8 +1041,13 @@ static WINAPI HRESULT tt_DRMRegisterProtectedWindow(DRMENVHANDLE_ hEnv, HWND hwn
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
         return E_DRM_INVALID_HANDLE_;
     uintptr_t w = (uintptr_t)hwnd;
-    if (it->second.env->protected_hwnds.insert(w).second)
+    if (!it->second.env->protected_hwnds.count(w)) {
+        if (!drm_hash_insert_ok(it->second.env->protected_hwnds.bucket_count(), sizeof(uintptr_t)) ||
+            !drm_hash_insert_ok(g_msdrm_protected_hwnds.bucket_count(), sizeof(std::pair<const uintptr_t, uint32_t>)))
+            return E_OUTOFMEMORY;
+        it->second.env->protected_hwnds.insert(w);
         g_msdrm_protected_hwnds[w]++;
+    }
     return S_OK;
 }
 
@@ -1028,8 +1060,7 @@ static WINAPI HRESULT tt_DRMIsWindowProtected(HWND hwnd, BOOL *pfProtected)
         auto it = g_msdrm_protected_hwnds.find((uintptr_t)hwnd);
         if (it != g_msdrm_protected_hwnds.end() && it->second > 0) prot = TRUE;
     }
-    memcpy(pfProtected, &prot, sizeof(prot));
-    return S_OK;
+    return tt_poke_copy(pfProtected, &prot, sizeof(prot)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_DRMLoadLibrary(DRMENVHANDLE_ hEnv, UINT eSpecification, WCHAR *wszLibraryProvider,
@@ -1056,8 +1087,9 @@ static WINAPI HRESULT tt_DRMLoadLibrary(DRMENVHANDLE_ hEnv, UINT eSpecification,
         rec.kind = DrmHandleKind::Library;
         rec.lib = std::move(lib);
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phLibrary, &out, sizeof(out));
+    if (!tt_poke_copy(phLibrary, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -1065,7 +1097,7 @@ static WINAPI HRESULT tt_DRMGetProcAddress(DRMHANDLE_ hLibrary, WCHAR *wszProcNa
 {
     if (!ppfnProcAddress || !tt_mem_writable(ppfnProcAddress, sizeof(void *))) return E_INVALIDARG;
     void *nullp = nullptr;
-    memcpy(ppfnProcAddress, &nullp, sizeof(nullp));
+    if (!tt_poke_copy(ppfnProcAddress, &nullp, sizeof(nullp))) return E_INVALIDARG;
     std::u16string proc;
     if (!tt_read_guest_wstr(wszProcName, proc, kUnboundedStr, false) || proc.empty()) return E_INVALIDARG;
     {
@@ -1077,8 +1109,7 @@ static WINAPI HRESULT tt_DRMGetProcAddress(DRMHANDLE_ hLibrary, WCHAR *wszProcNa
     std::string aname = tt_u16_to_utf8(proc);
     void *fn = tt_builtin_lookup("msdrm", aname.c_str());
     if (!fn) return E_DRM_INFO_NOT_PRESENT_;
-    memcpy(ppfnProcAddress, &fn, sizeof(fn));
-    return S_OK;
+    return tt_poke_copy(ppfnProcAddress, &fn, sizeof(fn)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_DRMCloseHandle(DRMHANDLE_ handle)
@@ -1101,9 +1132,11 @@ static WINAPI HRESULT tt_DRMDuplicateHandle(DRMHANDLE_ hToCopy, DRMHANDLE_ *phCo
         auto it = g_msdrm_handles.find(hToCopy);
         if (it == g_msdrm_handles.end() || !drm_is_generic_handle(it->second.kind))
             return E_DRM_INVALID_HANDLE_;
-        out = drm_alloc_handle_locked(it->second);
+        DrmHandleRec copy = it->second;
+        out = drm_alloc_handle_locked(std::move(copy));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phCopy, &out, sizeof(out));
+    if (!tt_poke_copy(phCopy, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -1116,9 +1149,9 @@ static WINAPI HRESULT tt_DRMCreateEnablingPrincipal(DRMENVHANDLE_ hEnv, DRMHANDL
     if (!tt_read_guest_wstr(wszObject, obj, kUnboundedStr, false) || obj.empty() ||
         !tt_read_guest_wstr(wszCredentials, creds, kUnboundedStr, false) || creds.empty())
         return E_INVALIDARG;
-    if (!pidPrincipal || !tt_mem_readable(pidPrincipal, sizeof(DRMID_))) return E_INVALIDARG;
+    if (!pidPrincipal) return E_INVALIDARG;
     DRMID_ pid{};
-    memcpy(&pid, pidPrincipal, sizeof(pid));
+    if (!tt_peek_copy(&pid, pidPrincipal, sizeof(pid))) return E_INVALIDARG;
     if (pid.uVersion != 0u) return E_DRM_INVALID_VERSION_;
     if (!tt_read_guest_wstr(pid.wszIDType, id_type, kUnboundedStr, true) ||
         !tt_read_guest_wstr(pid.wszID, id_val, kUnboundedStr, true))
@@ -1142,8 +1175,9 @@ static WINAPI HRESULT tt_DRMCreateEnablingPrincipal(DRMENVHANDLE_ hEnv, DRMHANDL
         rec.kind = DrmHandleKind::EnablingPrincipal;
         rec.principal = std::move(pr);
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(pHEnablingPrincipal, &out, sizeof(out));
+    if (!tt_poke_copy(pHEnablingPrincipal, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -1192,8 +1226,7 @@ static WINAPI HRESULT tt_DRMVerify(WCHAR *wszData, UINT *pcStrLenAttestedData, W
         else if (tt_u16_ieq(ch->tag, u"MANIFEST")) manifest = ch->text;
     }
     if (peType) {
-        if (!tt_mem_writable(peType, sizeof(UINT))) return E_INVALIDARG;
-        memcpy(peType, &type_val, sizeof(type_val));
+        if (!tt_poke_copy(peType, &type_val, sizeof(type_val))) return E_INVALIDARG;
     }
     HRESULT hr1 = drm_write_opt_wstr(attested, pcStrLenAttestedData, wszAttestedData);
     HRESULT hr2 = drm_write_opt_wstr(principal, pcPrincipalChain, wszPrincipalChain);
@@ -1213,7 +1246,7 @@ static WINAPI HRESULT tt_DRMCreateBoundLicense(DRMENVHANDLE_ hEnv, DRMBOUNDLICEN
     if (phErrorLog && !tt_mem_writable(phErrorLog, sizeof(DRMHANDLE_))) return E_INVALIDARG;
 
     DRMBOUNDLICENSEPARAMS_ params{};
-    memcpy(&params, pParams, sizeof(params));
+    if (!tt_peek_copy(&params, pParams, sizeof(params))) return E_INVALIDARG;
     if (params.uVersion > 1u) return E_DRM_INVALID_VERSION_;
 
     std::u16string chain, req_rights, req_group, res_type, res_id, def_creds;
@@ -1293,14 +1326,24 @@ static WINAPI HRESULT tt_DRMCreateBoundLicense(DRMENVHANDLE_ hEnv, DRMBOUNDLICEN
         rec.kind = DrmHandleKind::BoundLicense;
         rec.bound = std::move(root);
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
         if (phErrorLog) {
             DrmHandleRec erec{};
             erec.kind = DrmHandleKind::ErrorLog;
             err_h = drm_alloc_handle_locked(std::move(erec));
+            if (!err_h) {
+                g_msdrm_handles.erase(out);
+                return E_OUTOFMEMORY;
+            }
         }
     }
-    memcpy(phBoundLicense, &out, sizeof(out));
-    if (phErrorLog) memcpy(phErrorLog, &err_h, sizeof(err_h));
+    if (!tt_poke_copy(phBoundLicense, &out, sizeof(out)) ||
+        (phErrorLog && !tt_poke_copy(phErrorLog, &err_h, sizeof(err_h)))) {
+        tt::ScopedLock g(g_msdrm_lock);
+        g_msdrm_handles.erase(out);
+        if (err_h) g_msdrm_handles.erase(err_h);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -1323,8 +1366,7 @@ static WINAPI HRESULT tt_DRMGetBoundLicenseAttributeCount(DRMHANDLE_ hQueryRoot,
     for (const auto &kv : node->attrs) {
         if (tt_u16_ieq(kv.first, attr)) ++cnt;
     }
-    memcpy(pcAttributes, &cnt, sizeof(cnt));
-    return S_OK;
+    return tt_poke_copy(pcAttributes, &cnt, sizeof(cnt)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_DRMGetBoundLicenseAttribute(DRMHANDLE_ hQueryRoot, WCHAR *wszAttribute,
@@ -1365,8 +1407,7 @@ static WINAPI HRESULT tt_DRMGetBoundLicenseObjectCount(DRMHANDLE_ hQueryRoot, WC
     for (const auto &ch : node->children) {
         if (tt_u16_ieq(ch->type, sub)) ++cnt;
     }
-    memcpy(pcSubObject, &cnt, sizeof(cnt));
-    return S_OK;
+    return tt_poke_copy(pcSubObject, &cnt, sizeof(cnt)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_DRMGetBoundLicenseObject(DRMHANDLE_ hQueryRoot, WCHAR *wszSubObjectType,
@@ -1395,8 +1436,9 @@ static WINAPI HRESULT tt_DRMGetBoundLicenseObject(DRMHANDLE_ hQueryRoot, WCHAR *
         rec.kind = DrmHandleKind::BoundLicense;
         rec.bound = std::move(found);
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phSubObject, &out, sizeof(out));
+    if (!tt_poke_copy(phSubObject, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -1431,8 +1473,9 @@ static HRESULT drm_create_crypto(DRMHANDLE_ hBoundLicense, WCHAR *wszRight, DRMH
         rec.kind = DrmHandleKind::CryptoProvider;
         rec.crypto = std::move(cr);
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phCrypto, &out, sizeof(out));
+    if (!tt_poke_copy(phCrypto, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -1533,7 +1576,7 @@ static WINAPI HRESULT tt_DRMGetInfo(DRMHANDLE_ handle, WCHAR *wszAttribute, UINT
     }
     if (tt_u16_ieq(attr, u"block-size")) {
         UINT enc = 4u /* DRMENCODINGTYPE_UINT */;
-        memcpy(peEncoding, &enc, sizeof(enc));
+        if (!tt_poke_copy(peEncoding, &enc, sizeof(enc))) return E_INVALIDARG;
         UINT bs = 16u;
         return drm_write_bytes(&bs, sizeof(bs), pcBuffer, pbBuffer);
     }
@@ -1545,11 +1588,11 @@ static WINAPI HRESULT tt_DRMGetInfo(DRMHANDLE_ handle, WCHAR *wszAttribute, UINT
     else return E_DRM_BAD_GET_INFO_QUERY_;
 
     UINT enc = 1u /* DRMENCODINGTYPE_STRING */;
-    memcpy(peEncoding, &enc, sizeof(enc));
-    const size_t bytes = (val.size() + 1u) * sizeof(WCHAR);
-    std::vector<BYTE> tmp(bytes, 0);
-    if (!val.empty()) memcpy(tmp.data(), val.data(), val.size() * sizeof(WCHAR));
-    return drm_write_bytes(tmp.data(), tmp.size(), pcBuffer, pbBuffer);
+    if (!tt_poke_copy(peEncoding, &enc, sizeof(enc))) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (val.size() >= (size_t)UINT32_MAX || !tt::checked_mul(val.size() + 1u, sizeof(WCHAR), &bytes))
+        return E_INVALIDARG;
+    return drm_write_bytes(val.c_str(), bytes, pcBuffer, pbBuffer);
 }
 
 /* ---- Sessions & License Storage ---- */
@@ -1581,8 +1624,9 @@ static WINAPI HRESULT tt_DRMCreateClientSession(DRMCALLBACK_ pfnCallback, UINT u
         rec.kind = DrmHandleKind::ClientSession;
         rec.session = std::move(sess);
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phClient, &out, sizeof(out));
+    if (!tt_poke_copy(phClient, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -1619,8 +1663,9 @@ static WINAPI HRESULT tt_DRMCreateLicenseStorageSession(DRMENVHANDLE_ hEnv, DRMH
         rec.kind = DrmHandleKind::StorageSession;
         rec.session = std::move(st);
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phLicenseStorage, &out, sizeof(out));
+    if (!tt_poke_copy(phLicenseStorage, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -1644,9 +1689,11 @@ static WINAPI HRESULT tt_DRMDuplicateSession(DRMHSESSION_ hSessionIn, DRMHSESSIO
         auto it = g_msdrm_handles.find(hSessionIn);
         if (it == g_msdrm_handles.end() || !drm_is_session_handle(it->second.kind))
             return E_DRM_INVALID_HANDLE_;
-        out = drm_alloc_handle_locked(it->second);
+        DrmHandleRec copy = it->second;
+        out = drm_alloc_handle_locked(std::move(copy));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phSessionOut, &out, sizeof(out));
+    if (!tt_poke_copy(phSessionOut, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -1656,9 +1703,8 @@ static WINAPI HRESULT tt_DRMActivate(DRMHSESSION_ hClient, UINT uFlags, UINT uLa
     (void)uLangID; (void)hParentWnd;
     if (uFlags == 0u || (uFlags & ~0x7Fu) != 0u) return E_INVALIDARG;
     if (pActServInfo) {
-        if (!tt_mem_readable(pActServInfo, sizeof(DRM_ACTSERV_INFO_))) return E_INVALIDARG;
         DRM_ACTSERV_INFO_ asi{};
-        memcpy(&asi, pActServInfo, sizeof(asi));
+        if (!tt_peek_copy(&asi, pActServInfo, sizeof(asi))) return E_INVALIDARG;
         if (asi.uVersion != 0u) return E_DRM_INVALID_VERSION_;
         std::u16string pk, url;
         if (!tt_read_guest_wstr(asi.wszPubKey, pk, kUnboundedStr, true) ||
@@ -1801,7 +1847,7 @@ static WINAPI HRESULT tt_DRMEnumerateLicense(DRMHSESSION_ hSession, UINT uFlags,
         out_data = src[uIndex].data;
         shared = src[uIndex].shared ? TRUE : FALSE;
     }
-    if (pfSharedFlag) memcpy(pfSharedFlag, &shared, sizeof(shared));
+    if (pfSharedFlag && !tt_poke_copy(pfSharedFlag, &shared, sizeof(shared))) return E_INVALIDARG;
     return drm_write_wstr(out_data, puCertificateDataLen, wszCertificateData);
 }
 
@@ -1915,9 +1961,11 @@ static WINAPI HRESULT tt_DRMDuplicatePubHandle(DRMPUBHANDLE_ hPubIn, DRMPUBHANDL
         auto it = g_msdrm_handles.find(hPubIn);
         if (it == g_msdrm_handles.end() || !drm_is_pub_handle(it->second.kind))
             return E_DRM_INVALID_HANDLE_;
-        out = drm_alloc_handle_locked(it->second);
+        DrmHandleRec copy = it->second;
+        out = drm_alloc_handle_locked(std::move(copy));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phPubOut, &out, sizeof(out));
+    if (!tt_poke_copy(phPubOut, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -1943,8 +1991,9 @@ static WINAPI HRESULT tt_DRMCreateUser(WCHAR *wszUserName, WCHAR *wszUserId, WCH
         rec.kind = DrmHandleKind::User;
         rec.user = std::move(u);
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phUser, &out, sizeof(out));
+    if (!tt_poke_copy(phUser, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -1992,12 +2041,14 @@ static WINAPI HRESULT tt_DRMCreateRight(WCHAR *wszRightName, SYSTEMTIME_ *pstFro
             return E_INVALIDARG;
         for (UINT i = 0; i < cExtendedInfo; ++i) {
             WCHAR *kn = nullptr, *kv = nullptr;
-            memcpy(&kn, pwszExtendedInfoName + i, sizeof(kn));
-            memcpy(&kv, pwszExtendedInfoValue + i, sizeof(kv));
+            if (!tt_peek_copy(&kn, pwszExtendedInfoName + i, sizeof(kn)) ||
+                !tt_peek_copy(&kv, pwszExtendedInfoValue + i, sizeof(kv)))
+                return E_INVALIDARG;
             std::u16string sk, sv;
             if (!tt_read_guest_wstr(kn, sk, kUnboundedStr, false) || sk.empty() ||
                 !tt_read_guest_wstr(kv, sv, kUnboundedStr, true))
                 return E_INVALIDARG;
+            if (!tt::try_vec_grow(r->ext_info, r->ext_info.size() + 1u)) return E_OUTOFMEMORY;
             r->ext_info.emplace_back(std::move(sk), std::move(sv));
         }
     }
@@ -2009,8 +2060,9 @@ static WINAPI HRESULT tt_DRMCreateRight(WCHAR *wszRightName, SYSTEMTIME_ *pstFro
         rec.kind = DrmHandleKind::Right;
         rec.right = std::move(r);
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phRight, &out, sizeof(out));
+    if (!tt_poke_copy(phRight, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -2026,12 +2078,10 @@ static WINAPI HRESULT tt_DRMGetRightInfo(DRMPUBHANDLE_ hRight, UINT *puRightName
         r = it->second.right;
     }
     if (pstFrom) {
-        if (!tt_mem_writable(pstFrom, sizeof(SYSTEMTIME_))) return E_INVALIDARG;
-        memcpy(pstFrom, &r->from, sizeof(SYSTEMTIME_));
+        if (!tt_poke_copy(pstFrom, &r->from, sizeof(SYSTEMTIME_))) return E_INVALIDARG;
     }
     if (pstUntil) {
-        if (!tt_mem_writable(pstUntil, sizeof(SYSTEMTIME_))) return E_INVALIDARG;
-        memcpy(pstUntil, &r->until, sizeof(SYSTEMTIME_));
+        if (!tt_poke_copy(pstUntil, &r->until, sizeof(SYSTEMTIME_))) return E_INVALIDARG;
     }
     return drm_write_opt_wstr(r->name, puRightNameLength, wszRightName);
 }
@@ -2089,8 +2139,9 @@ static WINAPI HRESULT tt_DRMCreateIssuanceLicense(SYSTEMTIME_ *pstTimeFrom, SYST
         rec.kind = DrmHandleKind::IssuanceLicense;
         rec.issuance = std::move(il);
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phIssuanceLicense, &out, sizeof(out));
+    if (!tt_poke_copy(phIssuanceLicense, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -2107,8 +2158,10 @@ static WINAPI HRESULT tt_DRMAddRightWithUser(DRMPUBHANDLE_ hIssuanceLicense, DRM
         return E_DRM_INVALID_HANDLE_;
     auto &il = *iit->second.issuance;
     auto user = uit->second.user;
-    if (std::find(il.users.begin(), il.users.end(), user) == il.users.end())
-        il.users.push_back(user);
+    bool need_user = (std::find(il.users.begin(), il.users.end(), user) == il.users.end());
+    if (need_user && !tt::try_vec_grow(il.users, il.users.size() + 1u)) return E_OUTOFMEMORY;
+    if (!tt::try_vec_grow(il.grants, il.grants.size() + 1u)) return E_OUTOFMEMORY;
+    if (need_user) il.users.push_back(user);
     il.grants.emplace_back(std::move(user), rit->second.right);
     return S_OK;
 }
@@ -2139,8 +2192,9 @@ static WINAPI HRESULT tt_DRMGetUsers(DRMPUBHANDLE_ hIssuanceLicense, UINT uIndex
         rec.kind = DrmHandleKind::User;
         rec.user = users[uIndex];
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phUser, &out, sizeof(out));
+    if (!tt_poke_copy(phUser, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -2170,8 +2224,9 @@ static WINAPI HRESULT tt_DRMGetUserRights(DRMPUBHANDLE_ hIssuanceLicense, DRMPUB
         rec.kind = DrmHandleKind::Right;
         rec.right = std::move(found);
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phRight, &out, sizeof(out));
+    if (!tt_poke_copy(phRight, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -2251,6 +2306,7 @@ static WINAPI HRESULT tt_DRMSetApplicationSpecificData(DRMPUBHANDLE_ hIssuanceLi
         }
     }
     if (fDelete) return E_DRM_RECORD_NOT_FOUND_;
+    if (!tt::try_vec_grow(vec, vec.size() + 1u)) return E_OUTOFMEMORY;
     vec.emplace_back(std::move(name), std::move(val));
     return S_OK;
 }
@@ -2293,6 +2349,7 @@ static WINAPI HRESULT tt_DRMSetNameAndDescription(DRMPUBHANDLE_ hIssuanceLicense
         }
     }
     if (fDelete) return E_DRM_RECORD_NOT_FOUND_;
+    if (!tt::try_vec_grow(vec, vec.size() + 1u)) return E_OUTOFMEMORY;
     vec.push_back(DrmNameDescEntry{lcid, std::move(name), std::move(desc)});
     return S_OK;
 }
@@ -2311,8 +2368,7 @@ static WINAPI HRESULT tt_DRMGetNameAndDescription(DRMPUBHANDLE_ hIssuanceLicense
         entry = it->second.issuance->name_descs[uIndex];
     }
     if (pulcid) {
-        if (!tt_mem_writable(pulcid, sizeof(UINT))) return E_INVALIDARG;
-        memcpy(pulcid, &entry.lcid, sizeof(entry.lcid));
+        if (!tt_poke_copy(pulcid, &entry.lcid, sizeof(entry.lcid))) return E_INVALIDARG;
     }
     HRESULT hr1 = drm_write_opt_wstr(entry.name, puNameLength, wszName);
     HRESULT hr2 = drm_write_opt_wstr(entry.desc, puDescriptionLength, wszDescription);
@@ -2374,8 +2430,7 @@ static WINAPI HRESULT tt_DRMGetRevocationPoint(DRMPUBHANDLE_ hIssuanceLicense,
         freq = il.rev_freq; name = il.rev_name; pk = il.rev_pubkey;
     }
     if (pstFrequency) {
-        if (!tt_mem_writable(pstFrequency, sizeof(SYSTEMTIME_))) return E_INVALIDARG;
-        memcpy(pstFrequency, &freq, sizeof(freq));
+        if (!tt_poke_copy(pstFrequency, &freq, sizeof(freq))) return E_INVALIDARG;
     }
     HRESULT hr = S_OK;
     auto check = [&](HRESULT h) { if (hr >= 0 && h < 0) hr = h; };
@@ -2422,6 +2477,7 @@ static WINAPI HRESULT tt_DRMSetUsagePolicy(DRMPUBHANDLE_ hIssuanceLicense, UINT 
         }
         return E_DRM_RECORD_NOT_FOUND_;
     }
+    if (!tt::try_vec_grow(vec, vec.size() + 1u)) return E_OUTOFMEMORY;
     vec.push_back(std::move(e));
     return S_OK;
 }
@@ -2445,12 +2501,10 @@ static WINAPI HRESULT tt_DRMGetUsagePolicy(DRMPUBHANDLE_ hIssuanceLicense, UINT 
         e = it->second.issuance->usage_policies[uIndex];
     }
     if (peUsagePolicyType) {
-        if (!tt_mem_writable(peUsagePolicyType, sizeof(UINT))) return E_INVALIDARG;
-        memcpy(peUsagePolicyType, &e.type, sizeof(e.type));
+        if (!tt_poke_copy(peUsagePolicyType, &e.type, sizeof(e.type))) return E_INVALIDARG;
     }
     if (pfExclusion) {
-        if (!tt_mem_writable(pfExclusion, sizeof(BOOL))) return E_INVALIDARG;
-        memcpy(pfExclusion, &e.exclusion, sizeof(e.exclusion));
+        if (!tt_poke_copy(pfExclusion, &e.exclusion, sizeof(e.exclusion))) return E_INVALIDARG;
     }
     HRESULT hr = S_OK;
     auto check = [&](HRESULT h) { if (hr >= 0 && h < 0) hr = h; };
@@ -2486,8 +2540,7 @@ static WINAPI HRESULT tt_DRMGetIntervalTime(DRMPUBHANDLE_ hIssuanceLicense, UINT
         if (!it->second.issuance->has_interval) return E_DRM_INFO_NOT_IN_LICENSE_;
         days = it->second.issuance->interval_days;
     }
-    memcpy(pcDays, &days, sizeof(days));
-    return S_OK;
+    return tt_poke_copy(pcDays, &days, sizeof(days)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_DRMGetIssuanceLicenseInfo(DRMPUBHANDLE_ hIssuanceLicense, SYSTEMTIME_ *pstTimeFrom,
@@ -2522,9 +2575,9 @@ static WINAPI HRESULT tt_DRMGetIssuanceLicenseInfo(DRMPUBHANDLE_ hIssuanceLicens
     if (hr1 < 0) return hr1;
     if (hr2 < 0) return hr2;
 
-    if (pstTimeFrom) memcpy(pstTimeFrom, &from, sizeof(from));
-    if (pstTimeUntil) memcpy(pstTimeUntil, &until, sizeof(until));
-    if (pfOfficial) memcpy(pfOfficial, &official, sizeof(official));
+    if (pstTimeFrom && !tt_poke_copy(pstTimeFrom, &from, sizeof(from))) return E_INVALIDARG;
+    if (pstTimeUntil && !tt_poke_copy(pstTimeUntil, &until, sizeof(until))) return E_INVALIDARG;
+    if (pfOfficial && !tt_poke_copy(pfOfficial, &official, sizeof(official))) return E_INVALIDARG;
     if (phOwner) {
         DRMPUBHANDLE_ owner_h = 0;
         if (owner) {
@@ -2533,8 +2586,12 @@ static WINAPI HRESULT tt_DRMGetIssuanceLicenseInfo(DRMPUBHANDLE_ hIssuanceLicens
             orec.kind = DrmHandleKind::User;
             orec.user = std::move(owner);
             owner_h = drm_alloc_handle_locked(std::move(orec));
+            if (!owner_h) return E_OUTOFMEMORY;
         }
-        memcpy(phOwner, &owner_h, sizeof(owner_h));
+        if (!tt_poke_copy(phOwner, &owner_h, sizeof(owner_h))) {
+            if (owner_h) drm_rollback_handle(owner_h);
+            return E_INVALIDARG;
+        }
     }
     return S_OK;
 }
@@ -2596,7 +2653,9 @@ static WINAPI HRESULT tt_DRMGetSignedIssuanceLicense(DRMENVHANDLE_ hEnv, DRMPUBH
         iit->second.issuance->owner_license = signed_xml;
         iit->second.issuance->official = true;
     }
-    std::vector<WCHAR> wbuf(signed_xml.size() + 1u, 0);
+    std::vector<WCHAR> wbuf;
+    if (!tt::try_vec_grow(wbuf, signed_xml.size() + 1u)) return E_OUTOFMEMORY;
+    wbuf.resize(signed_xml.size() + 1u, 0);
     if (!signed_xml.empty()) memcpy(wbuf.data(), signed_xml.data(), signed_xml.size() * sizeof(WCHAR));
     drm_invoke_callback(pfnCallback, 5u /* DRM_MSG_SIGN_ISSUANCE_LICENSE */, S_OK, wbuf.data(), pvContext);
     return S_OK;
@@ -2643,8 +2702,9 @@ static WINAPI HRESULT tt_DRMParseUnboundLicense(WCHAR *wszCertificate, DRMQUERYH
         rec.kind = DrmHandleKind::QueryNode;
         rec.query = std::move(root);
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phQueryRoot, &out, sizeof(out));
+    if (!tt_poke_copy(phQueryRoot, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -2678,8 +2738,7 @@ static WINAPI HRESULT tt_DRMGetUnboundLicenseObjectCount(DRMQUERYHANDLE_ hQueryR
     for (const auto &ch : node->children) {
         if (tt_u16_ieq(ch->tag, sub)) ++cnt;
     }
-    memcpy(pcSubObjects, &cnt, sizeof(cnt));
-    return S_OK;
+    return tt_poke_copy(pcSubObjects, &cnt, sizeof(cnt)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_DRMGetUnboundLicenseObject(DRMQUERYHANDLE_ hQueryRoot, WCHAR *wszSubObjectType,
@@ -2708,8 +2767,9 @@ static WINAPI HRESULT tt_DRMGetUnboundLicenseObject(DRMQUERYHANDLE_ hQueryRoot, 
         rec.kind = DrmHandleKind::QueryNode;
         rec.query = std::move(found);
         out = drm_alloc_handle_locked(std::move(rec));
+        if (!out) return E_OUTOFMEMORY;
     }
-    memcpy(phSubQuery, &out, sizeof(out));
+    if (!tt_poke_copy(phSubQuery, &out, sizeof(out))) { drm_rollback_handle(out); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -2735,8 +2795,7 @@ static WINAPI HRESULT tt_DRMGetUnboundLicenseAttributeCount(DRMQUERYHANDLE_ hQue
     for (const auto &ch : node->children) {
         if (tt_u16_ieq(ch->tag, attr)) ++cnt;
     }
-    memcpy(pcAttributes, &cnt, sizeof(cnt));
-    return S_OK;
+    return tt_poke_copy(pcAttributes, &cnt, sizeof(cnt)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_DRMGetUnboundLicenseAttribute(DRMQUERYHANDLE_ hQueryRoot, WCHAR *wszAttributeType,
@@ -2775,7 +2834,7 @@ static WINAPI HRESULT tt_DRMConstructCertificateChain(UINT cCertificates, WCHAR 
     std::u16string chain = u"<CERTIFICATECHAIN>";
     for (UINT i = 0; i < cCertificates; ++i) {
         WCHAR *p = nullptr;
-        memcpy(&p, rgwszCertificates + i, sizeof(p));
+        if (!tt_peek_copy(&p, rgwszCertificates + i, sizeof(p))) return E_INVALIDARG;
         std::u16string cert;
         if (!tt_read_guest_wstr(p, cert, kUnboundedStr, false) || cert.empty()) return E_INVALIDARG;
         std::string u8 = tt_u16_to_utf8(cert);
@@ -2798,8 +2857,7 @@ static WINAPI HRESULT tt_DRMGetCertificateChainCount(WCHAR *wszChain, UINT *pcCe
     for (const auto &ch : root->children) {
         if (tt_u16_ieq(ch->tag, u"CERTIFICATE")) ++cnt;
     }
-    memcpy(pcCertCount, &cnt, sizeof(cnt));
-    return S_OK;
+    return tt_poke_copy(pcCertCount, &cnt, sizeof(cnt)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_DRMDeconstructCertificateChain(WCHAR *wszChain, UINT iWhich, UINT *pcCert, WCHAR *wszCert)
@@ -2839,18 +2897,16 @@ static WINAPI HRESULT tt_DRMEncode(WCHAR *wszAlgID, UINT uDataLen, BYTE *pbDecod
     const UINT enc_chars = uDataLen ? (((uDataLen + 2u) / 3u) * 4u) : 0u;
     const UINT need = enc_chars + 1u;
     UINT cap = 0;
-    memcpy(&cap, puEncodedStringLen, sizeof(cap));
+    if (!tt_peek_copy(&cap, puEncodedStringLen, sizeof(cap))) return E_INVALIDARG;
     if (!wszEncodedString) {
-        memcpy(puEncodedStringLen, &need, sizeof(need));
-        return S_OK;
+        return tt_poke_copy(puEncodedStringLen, &need, sizeof(need)) ? S_OK : E_INVALIDARG;
     }
     size_t out_bytes = 0;
     if (!tt::checked_mul((size_t)cap, sizeof(WCHAR), &out_bytes) ||
         (cap > 0 && !tt_mem_writable(wszEncodedString, out_bytes)))
         return E_INVALIDARG;
     if (cap < need) {
-        memcpy(puEncodedStringLen, &need, sizeof(need));
-        return E_DRM_INSUFFICIENT_BUFFER_;
+        return tt_poke_copy(puEncodedStringLen, &need, sizeof(need)) ? E_DRM_INSUFFICIENT_BUFFER_ : E_INVALIDARG;
     }
     /* Stream base64 in 3 KiB chunks (multiple of 3 -> 4 KiB WCHARs); only snapshot if in/out overlap. */
     tt::TryBuf overlap_snap;
@@ -2932,9 +2988,8 @@ static WINAPI HRESULT tt_msdrm_DllCanUnloadNow(void)
 
 static WINAPI HRESULT tt_msdrm_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     void *nullp = nullptr;
-    memcpy(ppv, &nullp, sizeof(nullp));
+    if (!ppv || !tt_poke_copy(ppv, &nullp, sizeof(nullp))) return E_POINTER;
     if (!rclsid || !tt_mem_readable(rclsid, sizeof(GUID)) ||
         !riid || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
@@ -2971,23 +3026,29 @@ static WINAPI BOOL tt_RasEntryDlgW(WCHAR *lpszPhonebook, WCHAR *lpszEntry, RASEN
         return FALSE;
     }
     DWORD cb = 0;
-    memcpy(&cb, lpInfo, sizeof(cb));
+    if (!tt_peek_copy(&cb, lpInfo, sizeof(cb))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (cb != sizeof(RASENTRYDLGW_) || !tt_mem_writable(lpInfo, sizeof(RASENTRYDLGW_))) {
         if (cb >= offsetof(RASENTRYDLGW_, dwError) + sizeof(DWORD) &&
             tt_mem_writable(lpInfo, offsetof(RASENTRYDLGW_, dwError) + sizeof(DWORD))) {
             DWORD err = ERROR_INVALID_SIZE_;
-            memcpy((BYTE *)lpInfo + offsetof(RASENTRYDLGW_, dwError), &err, sizeof(err));
+            (void)tt_poke_copy((BYTE *)lpInfo + offsetof(RASENTRYDLGW_, dwError), &err, sizeof(err));
         }
         tt_set_last_error(ERROR_INVALID_SIZE_);
         return FALSE;
     }
     RASENTRYDLGW_ info = {};
-    memcpy(&info, lpInfo, sizeof(info));
+    if (!tt_peek_copy(&info, lpInfo, sizeof(info))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (lpszPhonebook) {
         size_t pblen = 0;
         if (!tt_peek_len(lpszPhonebook, &pblen)) {
             info.dwError = ERROR_INVALID_PARAMETER;
-            memcpy(lpInfo, &info, sizeof(info));
+            (void)tt_poke_copy(lpInfo, &info, sizeof(info));
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -2997,7 +3058,7 @@ static WINAPI BOOL tt_RasEntryDlgW(WCHAR *lpszPhonebook, WCHAR *lpszEntry, RASEN
         if (!tt_safe_cwcsnlen(lpszEntry, RAS_MAX_ENTRY_NAME_ + 1, &elen) ||
             (elen && !tt_probe_peek_copy(info.szEntry, lpszEntry, elen * sizeof(WCHAR)))) {
             info.dwError = ERROR_INVALID_PARAMETER;
-            memcpy(lpInfo, &info, sizeof(info));
+            (void)tt_poke_copy(lpInfo, &info, sizeof(info));
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -3006,7 +3067,8 @@ static WINAPI BOOL tt_RasEntryDlgW(WCHAR *lpszPhonebook, WCHAR *lpszEntry, RASEN
         info.szEntry[actual] = 0;
     }
     info.dwError = 0;
-    memcpy(lpInfo, &info, sizeof(info));
+    if (!tt_poke_copy(lpInfo, &info, sizeof(info)))
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
 }
 
@@ -3017,23 +3079,29 @@ static WINAPI BOOL tt_RasEntryDlgA(char *lpszPhonebook, char *lpszEntry, RASENTR
         return FALSE;
     }
     DWORD cb = 0;
-    memcpy(&cb, lpInfo, sizeof(cb));
+    if (!tt_peek_copy(&cb, lpInfo, sizeof(cb))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (cb != sizeof(RASENTRYDLGA_) || !tt_mem_writable(lpInfo, sizeof(RASENTRYDLGA_))) {
         if (cb >= offsetof(RASENTRYDLGA_, dwError) + sizeof(DWORD) &&
             tt_mem_writable(lpInfo, offsetof(RASENTRYDLGA_, dwError) + sizeof(DWORD))) {
             DWORD err = ERROR_INVALID_SIZE_;
-            memcpy((BYTE *)lpInfo + offsetof(RASENTRYDLGA_, dwError), &err, sizeof(err));
+            (void)tt_poke_copy((BYTE *)lpInfo + offsetof(RASENTRYDLGA_, dwError), &err, sizeof(err));
         }
         tt_set_last_error(ERROR_INVALID_SIZE_);
         return FALSE;
     }
     RASENTRYDLGA_ info = {};
-    memcpy(&info, lpInfo, sizeof(info));
+    if (!tt_peek_copy(&info, lpInfo, sizeof(info))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (lpszPhonebook) {
         size_t pblen = 0;
         if (!tt_peek_len(lpszPhonebook, &pblen)) {
             info.dwError = ERROR_INVALID_PARAMETER;
-            memcpy(lpInfo, &info, sizeof(info));
+            (void)tt_poke_copy(lpInfo, &info, sizeof(info));
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -3043,7 +3111,7 @@ static WINAPI BOOL tt_RasEntryDlgA(char *lpszPhonebook, char *lpszEntry, RASENTR
         if (!tt_safe_cstrnlen(lpszEntry, RAS_MAX_ENTRY_NAME_ + 1, &elen) ||
             (elen && !tt_probe_peek_copy(info.szEntry, lpszEntry, elen))) {
             info.dwError = ERROR_INVALID_PARAMETER;
-            memcpy(lpInfo, &info, sizeof(info));
+            (void)tt_poke_copy(lpInfo, &info, sizeof(info));
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -3052,7 +3120,8 @@ static WINAPI BOOL tt_RasEntryDlgA(char *lpszPhonebook, char *lpszEntry, RASENTR
         info.szEntry[actual] = '\0';
     }
     info.dwError = 0;
-    memcpy(lpInfo, &info, sizeof(info));
+    if (!tt_poke_copy(lpInfo, &info, sizeof(info)))
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
 }
 
@@ -3064,30 +3133,39 @@ static WINAPI BOOL tt_RasDialDlgW(WCHAR *lpszPhonebook, WCHAR *lpszEntry, WCHAR 
         return FALSE;
     }
     DWORD cb = 0;
-    memcpy(&cb, lpInfo, sizeof(cb));
+    if (!tt_peek_copy(&cb, lpInfo, sizeof(cb))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (cb != sizeof(RASDIALDLG_) || !tt_mem_writable(lpInfo, sizeof(RASDIALDLG_))) {
         if (cb >= offsetof(RASDIALDLG_, dwError) + sizeof(DWORD) &&
             tt_mem_writable(lpInfo, offsetof(RASDIALDLG_, dwError) + sizeof(DWORD))) {
             DWORD err = ERROR_INVALID_SIZE_;
-            memcpy((BYTE *)lpInfo + offsetof(RASDIALDLG_, dwError), &err, sizeof(err));
+            (void)tt_poke_copy((BYTE *)lpInfo + offsetof(RASDIALDLG_, dwError), &err, sizeof(err));
         }
         tt_set_last_error(ERROR_INVALID_SIZE_);
         return FALSE;
     }
     RASDIALDLG_ info = {};
-    memcpy(&info, lpInfo, sizeof(info));
+    if (!tt_peek_copy(&info, lpInfo, sizeof(info))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     std::u16string pbk_s, ent_s, ph_s;
     if (!tt_read_guest_wstr(lpszPhonebook, pbk_s, kUnboundedStr, true) ||
         !tt_read_guest_wstr(lpszEntry, ent_s, RAS_MAX_ENTRY_NAME_ + 1, true) ||
         !tt_read_guest_wstr(lpszPhoneNumber, ph_s, kUnboundedStr, true)) {
         info.dwError = ERROR_INVALID_PARAMETER;
-        memcpy(lpInfo, &info, sizeof(info));
+        (void)tt_poke_copy(lpInfo, &info, sizeof(info));
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     DWORD err = rasdlg_check_phonebook_entry(pbk_s, lpszPhonebook != nullptr, ent_s, !ph_s.empty());
     info.dwError = err;
-    memcpy(lpInfo, &info, sizeof(info));
+    if (!tt_poke_copy(lpInfo, &info, sizeof(info))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (err) tt_set_last_error(err);
     return FALSE;
 }
@@ -3100,31 +3178,40 @@ static WINAPI BOOL tt_RasDialDlgA(char *lpszPhonebook, char *lpszEntry, char *lp
         return FALSE;
     }
     DWORD cb = 0;
-    memcpy(&cb, lpInfo, sizeof(cb));
+    if (!tt_peek_copy(&cb, lpInfo, sizeof(cb))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (cb != sizeof(RASDIALDLG_) || !tt_mem_writable(lpInfo, sizeof(RASDIALDLG_))) {
         if (cb >= offsetof(RASDIALDLG_, dwError) + sizeof(DWORD) &&
             tt_mem_writable(lpInfo, offsetof(RASDIALDLG_, dwError) + sizeof(DWORD))) {
             DWORD err = ERROR_INVALID_SIZE_;
-            memcpy((BYTE *)lpInfo + offsetof(RASDIALDLG_, dwError), &err, sizeof(err));
+            (void)tt_poke_copy((BYTE *)lpInfo + offsetof(RASDIALDLG_, dwError), &err, sizeof(err));
         }
         tt_set_last_error(ERROR_INVALID_SIZE_);
         return FALSE;
     }
     RASDIALDLG_ info = {};
-    memcpy(&info, lpInfo, sizeof(info));
+    if (!tt_peek_copy(&info, lpInfo, sizeof(info))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     std::string pbk_a, ent_a, ph_a;
     if (!tt_read_guest_astr(lpszPhonebook, pbk_a, kUnboundedStr, true) ||
         !tt_read_guest_astr(lpszEntry, ent_a, RAS_MAX_ENTRY_NAME_ + 1, true) ||
         !tt_read_guest_astr(lpszPhoneNumber, ph_a, kUnboundedStr, true)) {
         info.dwError = ERROR_INVALID_PARAMETER;
-        memcpy(lpInfo, &info, sizeof(info));
+        (void)tt_poke_copy(lpInfo, &info, sizeof(info));
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     DWORD err = rasdlg_check_phonebook_entry(tt_acp_to_u16(pbk_a), lpszPhonebook != nullptr,
                                              tt_acp_to_u16(ent_a), !ph_a.empty());
     info.dwError = err;
-    memcpy(lpInfo, &info, sizeof(info));
+    if (!tt_poke_copy(lpInfo, &info, sizeof(info))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (err) tt_set_last_error(err);
     return FALSE;
 }
@@ -3136,28 +3223,35 @@ static WINAPI BOOL tt_RasPhonebookDlgW(WCHAR *lpszPhonebook, WCHAR *lpszEntry, R
         return FALSE;
     }
     DWORD cb = 0;
-    memcpy(&cb, lpInfo, sizeof(cb));
+    if (!tt_peek_copy(&cb, lpInfo, sizeof(cb))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (cb != sizeof(RASPBDLGW_) || !tt_mem_writable(lpInfo, sizeof(RASPBDLGW_))) {
         if (cb >= offsetof(RASPBDLGW_, dwError) + sizeof(DWORD) &&
             tt_mem_writable(lpInfo, offsetof(RASPBDLGW_, dwError) + sizeof(DWORD))) {
             DWORD err = ERROR_INVALID_SIZE_;
-            memcpy((BYTE *)lpInfo + offsetof(RASPBDLGW_, dwError), &err, sizeof(err));
+            (void)tt_poke_copy((BYTE *)lpInfo + offsetof(RASPBDLGW_, dwError), &err, sizeof(err));
         }
         tt_set_last_error(ERROR_INVALID_SIZE_);
         return FALSE;
     }
     RASPBDLGW_ info = {};
-    memcpy(&info, lpInfo, sizeof(info));
+    if (!tt_peek_copy(&info, lpInfo, sizeof(info))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     std::u16string pbk_s, ent_s;
     if (!tt_read_guest_wstr(lpszPhonebook, pbk_s, kUnboundedStr, true) ||
         !tt_read_guest_wstr(lpszEntry, ent_s, RAS_MAX_ENTRY_NAME_ + 1, true)) {
         info.dwError = ERROR_INVALID_PARAMETER;
-        memcpy(lpInfo, &info, sizeof(info));
+        (void)tt_poke_copy(lpInfo, &info, sizeof(info));
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     info.dwError = 0;
-    memcpy(lpInfo, &info, sizeof(info));
+    if (!tt_poke_copy(lpInfo, &info, sizeof(info)))
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
 }
 
@@ -3168,28 +3262,35 @@ static WINAPI BOOL tt_RasPhonebookDlgA(char *lpszPhonebook, char *lpszEntry, RAS
         return FALSE;
     }
     DWORD cb = 0;
-    memcpy(&cb, lpInfo, sizeof(cb));
+    if (!tt_peek_copy(&cb, lpInfo, sizeof(cb))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (cb != sizeof(RASPBDLGA_) || !tt_mem_writable(lpInfo, sizeof(RASPBDLGA_))) {
         if (cb >= offsetof(RASPBDLGA_, dwError) + sizeof(DWORD) &&
             tt_mem_writable(lpInfo, offsetof(RASPBDLGA_, dwError) + sizeof(DWORD))) {
             DWORD err = ERROR_INVALID_SIZE_;
-            memcpy((BYTE *)lpInfo + offsetof(RASPBDLGA_, dwError), &err, sizeof(err));
+            (void)tt_poke_copy((BYTE *)lpInfo + offsetof(RASPBDLGA_, dwError), &err, sizeof(err));
         }
         tt_set_last_error(ERROR_INVALID_SIZE_);
         return FALSE;
     }
     RASPBDLGA_ info = {};
-    memcpy(&info, lpInfo, sizeof(info));
+    if (!tt_peek_copy(&info, lpInfo, sizeof(info))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     std::string pbk_a, ent_a;
     if (!tt_read_guest_astr(lpszPhonebook, pbk_a, kUnboundedStr, true) ||
         !tt_read_guest_astr(lpszEntry, ent_a, RAS_MAX_ENTRY_NAME_ + 1, true)) {
         info.dwError = ERROR_INVALID_PARAMETER;
-        memcpy(lpInfo, &info, sizeof(info));
+        (void)tt_poke_copy(lpInfo, &info, sizeof(info));
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     info.dwError = 0;
-    memcpy(lpInfo, &info, sizeof(info));
+    if (!tt_poke_copy(lpInfo, &info, sizeof(info)))
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
 }
 
@@ -3205,7 +3306,10 @@ static WINAPI BOOL tt_RasMonitorDlgW(WCHAR *lpszDeviceName, void *lpInfo)
         return FALSE;
     }
     DWORD cb = 0;
-    memcpy(&cb, lpInfo, sizeof(cb));
+    if (!tt_peek_copy(&cb, lpInfo, sizeof(cb))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (cb < (TT_64 ? 40u : 28u) || !tt_mem_writable(lpInfo, cb)) {
         tt_set_last_error(ERROR_INVALID_SIZE_);
         return FALSE;
@@ -3225,7 +3329,10 @@ static WINAPI BOOL tt_RasMonitorDlgA(char *lpszDeviceName, void *lpInfo)
         return FALSE;
     }
     DWORD cb = 0;
-    memcpy(&cb, lpInfo, sizeof(cb));
+    if (!tt_peek_copy(&cb, lpInfo, sizeof(cb))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (cb < (TT_64 ? 40u : 28u) || !tt_mem_writable(lpInfo, cb)) {
         tt_set_last_error(ERROR_INVALID_SIZE_);
         return FALSE;
@@ -3266,15 +3373,17 @@ static WINAPI BOOL tt_RasAutodialQueryDlgW(HWND hwndParent, const WCHAR *lpszAdd
     }
     if (lpszEntry && cchEntry > 0) {
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)cchEntry, sizeof(WCHAR), &bytes) || !tt_mem_writable(lpszEntry, bytes)) {
+        WCHAR nul = 0;
+        if (!tt::checked_mul((size_t)cchEntry, sizeof(WCHAR), &bytes) ||
+            !tt_mem_writable(lpszEntry, bytes) ||
+            !tt_poke_copy(lpszEntry, &nul, sizeof(nul))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        lpszEntry[0] = 0;
     }
     if (pdwResult && tt_mem_writable(pdwResult, sizeof(DWORD))) {
         DWORD zero = 0;
-        memcpy(pdwResult, &zero, sizeof(zero));
+        (void)tt_poke_copy(pdwResult, &zero, sizeof(zero));
     }
     return FALSE;
 }
@@ -3289,15 +3398,16 @@ static WINAPI BOOL tt_RasAutodialQueryDlgA(HWND hwndParent, const char *lpszAddr
         return FALSE;
     }
     if (lpszEntry && cchEntry > 0) {
-        if (!tt_mem_writable(lpszEntry, cchEntry)) {
+        char nul = '\0';
+        if (!tt_mem_writable(lpszEntry, cchEntry) ||
+            !tt_poke_copy(lpszEntry, &nul, sizeof(nul))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        lpszEntry[0] = '\0';
     }
     if (pdwResult && tt_mem_writable(pdwResult, sizeof(DWORD))) {
         DWORD zero = 0;
-        memcpy(pdwResult, &zero, sizeof(zero));
+        (void)tt_poke_copy(pdwResult, &zero, sizeof(zero));
     }
     return FALSE;
 }
@@ -3355,8 +3465,7 @@ static WINAPI DWORD tt_RasUserGetManualDial(HWND hwndParent, BOOL bLogon, BOOL *
         tt::ScopedLock g(g_rasdlg_lock);
         en = g_rasdlg_manual_dial ? TRUE : FALSE;
     }
-    memcpy(pbEnabled, &en, sizeof(en));
-    return 0u;
+    return tt_poke_copy(pbEnabled, &en, sizeof(en)) ? 0u : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI BOOL tt_RasUserPrefsDlg(HWND hwndParent)
@@ -3397,24 +3506,21 @@ static WINAPI DWORD tt_RasSrvIsServiceRunning(BOOL *pfRunning)
         tt::ScopedLock g(g_rasdlg_lock);
         running = (g_rassrv_initialized && g_rassrv_running) ? TRUE : FALSE;
     }
-    memcpy(pfRunning, &running, sizeof(running));
-    return 0u;
+    return tt_poke_copy(pfRunning, &running, sizeof(running)) ? 0u : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI DWORD tt_RasSrvAllowConnectionsConfig(BOOL *pfAllow)
 {
     if (!pfAllow || !tt_mem_writable(pfAllow, sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
     BOOL allow = TRUE;
-    memcpy(pfAllow, &allow, sizeof(allow));
-    return 0u;
+    return tt_poke_copy(pfAllow, &allow, sizeof(allow)) ? 0u : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI DWORD tt_RasSrvQueryShowIcon(BOOL *pfShowIcon)
 {
     if (!pfShowIcon || !tt_mem_writable(pfShowIcon, sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
     BOOL show = FALSE;
-    memcpy(pfShowIcon, &show, sizeof(show));
-    return 0u;
+    return tt_poke_copy(pfShowIcon, &show, sizeof(show)) ? 0u : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI DWORD tt_RasSrvEnumConnections(void *pConnections, DWORD *pcb, DWORD *pcConnections)
@@ -3424,8 +3530,9 @@ static WINAPI DWORD tt_RasSrvEnumConnections(void *pConnections, DWORD *pcb, DWO
         !pcConnections || !tt_mem_writable(pcConnections, sizeof(DWORD)))
         return ERROR_INVALID_PARAMETER;
     DWORD zero = 0;
-    memcpy(pcb, &zero, sizeof(zero));
-    memcpy(pcConnections, &zero, sizeof(zero));
+    if (!tt_poke_copy(pcb, &zero, sizeof(zero)) ||
+        !tt_poke_copy(pcConnections, &zero, sizeof(zero)))
+        return ERROR_INVALID_PARAMETER;
     return 0u;
 }
 
@@ -3434,8 +3541,7 @@ static WINAPI DWORD tt_RasSrvIsConnectionConnected(HANDLE hConn, BOOL *pfConnect
     (void)hConn;
     if (!pfConnected || !tt_mem_writable(pfConnected, sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
     BOOL conn = FALSE;
-    memcpy(pfConnected, &conn, sizeof(conn));
-    return 0u;
+    return tt_poke_copy(pfConnected, &conn, sizeof(conn)) ? 0u : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI DWORD tt_RasSrvHangupConnection(HANDLE hConn)
@@ -3467,9 +3573,8 @@ static WINAPI DWORD tt_RasWizCreateNewEntry(DWORD dwFlags, void *pvData, WCHAR *
         !tt_read_guest_wstr(pszEntry, ent_s, RAS_MAX_ENTRY_NAME_ + 1, true))
         return ERROR_INVALID_PARAMETER;
     if (pdwFlags) {
-        if (!tt_mem_writable(pdwFlags, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
         DWORD zero = 0;
-        memcpy(pdwFlags, &zero, sizeof(zero));
+        if (!tt_poke_copy(pdwFlags, &zero, sizeof(zero))) return ERROR_INVALID_PARAMETER;
     }
     return ERROR_CANCELLED_;
 }
@@ -3495,9 +3600,8 @@ static WINAPI DWORD tt_RasWizGetSuggestedEntryName(DWORD dwFlags, void *pvData, 
             pick = base + tt_ascii_to_u16(suffix);
         }
     }
-    memcpy(pszName, pick.data(), pick.size() * sizeof(WCHAR));
-    pszName[pick.size()] = 0;
-    return 0u;
+    if (pick.size() > RAS_MAX_ENTRY_NAME_) pick.resize(RAS_MAX_ENTRY_NAME_);
+    return tt_poke_copy(pszName, pick.c_str(), (pick.size() + 1u) * sizeof(WCHAR)) ? 0u : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI DWORD tt_RasWizGetUserInputConnectionName(void *pvData, WCHAR *pszName)
@@ -3511,9 +3615,7 @@ static WINAPI DWORD tt_RasWizGetUserInputConnectionName(void *pvData, WCHAR *psz
         name = g_raswiz_entry_name;
     }
     if (name.size() > RAS_MAX_ENTRY_NAME_) name.resize(RAS_MAX_ENTRY_NAME_);
-    memcpy(pszName, name.data(), name.size() * sizeof(WCHAR));
-    pszName[name.size()] = 0;
-    return 0u;
+    return tt_poke_copy(pszName, name.c_str(), (name.size() + 1u) * sizeof(WCHAR)) ? 0u : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI DWORD tt_RasWizSetEntryName(DWORD dwFlags, void *pvData, const WCHAR *pszName)
@@ -3533,8 +3635,7 @@ static WINAPI DWORD tt_RasWizIsEntryRenamable(DWORD dwFlags, void *pvData, BOOL 
     (void)dwFlags; (void)pvData;
     if (!pfRenamable || !tt_mem_writable(pfRenamable, sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
     BOOL yes = TRUE;
-    memcpy(pfRenamable, &yes, sizeof(yes));
-    return 0u;
+    return tt_poke_copy(pfRenamable, &yes, sizeof(yes)) ? 0u : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI DWORD tt_RasWizGetNCCFlags(DWORD dwFlags, void *pvData, DWORD *pdwNCCFlags)
@@ -3542,8 +3643,7 @@ static WINAPI DWORD tt_RasWizGetNCCFlags(DWORD dwFlags, void *pvData, DWORD *pdw
     (void)dwFlags; (void)pvData;
     if (!pdwNCCFlags || !tt_mem_writable(pdwNCCFlags, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     DWORD zero = 0;
-    memcpy(pdwNCCFlags, &zero, sizeof(zero));
-    return 0u;
+    return tt_poke_copy(pdwNCCFlags, &zero, sizeof(zero)) ? 0u : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI DWORD tt_RasWizQueryMaxPageCount(DWORD dwFlags)

@@ -5903,7 +5903,7 @@ class CUriObj final : public IUri_m {
                 if (!read_exact(rest, sizeof rest, hr)) return err_hr(hr) ? hr : E_FAIL;
                 flags = rest[2];
                 DWORD prop_count = 0;
-                if (!read_exact(&prop_count, sizeof prop_count, hr) || prop_count > 32) return E_FAIL;
+                if (!read_exact(&prop_count, sizeof prop_count, hr)) return E_FAIL;
                 bool have_raw = false;
                 for (DWORD i = 0; i < prop_count; i++) {
                     DWORD ph[2] = {};

@@ -75,6 +75,7 @@ namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
@@ -1875,8 +1876,13 @@ struct AlertWakeGuard {
     {
         if (!armed) return;
         armed = false;
+        const int saved_errno = errno;
         __atomic_store_n(&me->msg_wake_fd1, prev_fd1, __ATOMIC_SEQ_CST);
-        while (__atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST) != 0) __builtin_ia32_pause();
+        for (unsigned spins = 0; __atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST) != 0; ++spins) {
+            if (spins < 64u) __builtin_ia32_pause();
+            else if (spins < 128u) sched_yield();
+            else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, nullptr); }
+        }
         if (prev_fd1 && saw_wake) {
             uint64_t one = 1;
             ssize_t r;
@@ -1884,6 +1890,7 @@ struct AlertWakeGuard {
         }
         close(alert_fd);
         alert_fd = -1;
+        errno = saved_errno;
     }
     ~AlertWakeGuard() { disarm(); }
 };
