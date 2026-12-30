@@ -1111,6 +1111,19 @@ int main(void)
             SetLastError(0);
             CHECK(!CryptMsgGetParam(hm2, CMSG_CRL_PARAM, 1, NULL, &bl) && GetLastError() == (DWORD)CRYPT_E_INVALID_INDEX,
                   "SignedData(OCSP+CRL) CMSG_CRL_PARAM(1) fails CRYPT_E_INVALID_INDEX");
+            /* CMSG_CTRL_DEL_CRL must use the same 0x30-filtered indexing as CMSG_CRL_COUNT/CMSG_CRL */
+            DWORD del_bad = 1, del_ok = 0;
+            SetLastError(0);
+            CHECK(!CryptMsgControl(hm2, 0, CMSG_CTRL_DEL_CRL, &del_bad) && GetLastError() == (DWORD)CRYPT_E_INVALID_INDEX,
+                  "SignedData(OCSP+CRL) CMSG_CTRL_DEL_CRL(1) fails CRYPT_E_INVALID_INDEX");
+            CHECK(CryptMsgControl(hm2, 0, CMSG_CTRL_DEL_CRL, &del_ok),
+                  "SignedData(OCSP+CRL) CMSG_CTRL_DEL_CRL(0) deletes real 0x30 CRL");
+            rcnt = 99; rl = sizeof rcnt;
+            CHECK(CryptMsgGetParam(hm2, CMSG_CRL_COUNT_PARAM, 0, &rcnt, &rl) && rcnt == 0,
+                  "SignedData(OCSP+CRL) CMSG_CRL_COUNT_PARAM == 0 after DEL_CRL(0) (got %lu)", (unsigned long)rcnt);
+            SetLastError(0);
+            CHECK(!CryptMsgGetParam(hm2, CMSG_CRL_PARAM, 0, NULL, &bl) && GetLastError() == (DWORD)CRYPT_E_INVALID_INDEX,
+                  "SignedData(OCSP+CRL) CMSG_CRL_PARAM(0) fails after DEL_CRL(0)");
             CryptMsgClose(hm2);
         }
         buf_free(&raw_sd);

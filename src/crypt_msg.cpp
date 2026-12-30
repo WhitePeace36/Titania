@@ -1133,58 +1133,37 @@ struct p7msg {
     }
     STACK_OF(X509) *certs() const { return p7 ? p7->d.sign->cert : cms_certs; }
     STACK_OF(X509_CRL) *crls() const { return p7 ? p7->d.sign->crl : cms_crls; }
+    PKCS7_SIGNER_INFO *p7_si0() const {
+        STACK_OF(PKCS7_SIGNER_INFO) *sis = p7 ? PKCS7_get_signer_info(p7) : nullptr;
+        return (sis && sk_PKCS7_SIGNER_INFO_num(sis) >= 1) ? sk_PKCS7_SIGNER_INFO_value(sis, 0) : nullptr;
+    }
+    CMS_SignerInfo *cms_si0() const {
+        STACK_OF(CMS_SignerInfo) *sis = cms ? CMS_get0_SignerInfos(cms) : nullptr;
+        return (sis && sk_CMS_SignerInfo_num(sis) >= 1) ? sk_CMS_SignerInfo_value(sis, 0) : nullptr;
+    }
     int unauth_count() const {
-        if (p7) {
-            STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
-            PKCS7_SIGNER_INFO *si = (sis && sk_PKCS7_SIGNER_INFO_num(sis) >= 1) ? sk_PKCS7_SIGNER_INFO_value(sis, 0) : nullptr;
-            return (si && si->unauth_attr) ? sk_X509_ATTRIBUTE_num(si->unauth_attr) : 0;
-        }
-        if (cms) {
-            STACK_OF(CMS_SignerInfo) *sis = CMS_get0_SignerInfos(cms);
-            CMS_SignerInfo *si = (sis && sk_CMS_SignerInfo_num(sis) >= 1) ? sk_CMS_SignerInfo_value(sis, 0) : nullptr;
-            int n = si ? CMS_unsigned_get_attr_count(si) : 0;
-            return n > 0 ? n : 0;
-        }
+        if (PKCS7_SIGNER_INFO *si = p7_si0()) return si->unauth_attr ? sk_X509_ATTRIBUTE_num(si->unauth_attr) : 0;
+        if (CMS_SignerInfo *si = cms_si0()) { int n = CMS_unsigned_get_attr_count(si); return n > 0 ? n : 0; }
         return 0;
     }
     X509_ATTRIBUTE *unauth_attr(int i) const {
-        if (p7) {
-            STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
-            PKCS7_SIGNER_INFO *si = (sis && sk_PKCS7_SIGNER_INFO_num(sis) >= 1) ? sk_PKCS7_SIGNER_INFO_value(sis, 0) : nullptr;
-            return (si && si->unauth_attr) ? sk_X509_ATTRIBUTE_value(si->unauth_attr, i) : nullptr;
-        }
-        if (cms) {
-            STACK_OF(CMS_SignerInfo) *sis = CMS_get0_SignerInfos(cms);
-            CMS_SignerInfo *si = (sis && sk_CMS_SignerInfo_num(sis) >= 1) ? sk_CMS_SignerInfo_value(sis, 0) : nullptr;
-            return si ? CMS_unsigned_get_attr(si, i) : nullptr;
-        }
+        if (PKCS7_SIGNER_INFO *si = p7_si0()) return si->unauth_attr ? sk_X509_ATTRIBUTE_value(si->unauth_attr, i) : nullptr;
+        if (CMS_SignerInfo *si = cms_si0()) return CMS_unsigned_get_attr(si, i);
         return nullptr;
     }
     const ASN1_OCTET_STRING *signer0_sig() const {
-        if (p7) {
-            STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
-            PKCS7_SIGNER_INFO *si = (sis && sk_PKCS7_SIGNER_INFO_num(sis) >= 1) ? sk_PKCS7_SIGNER_INFO_value(sis, 0) : nullptr;
-            return si ? si->enc_digest : nullptr;
-        }
-        if (cms) {
-            STACK_OF(CMS_SignerInfo) *sis = CMS_get0_SignerInfos(cms);
-            CMS_SignerInfo *si = (sis && sk_CMS_SignerInfo_num(sis) >= 1) ? sk_CMS_SignerInfo_value(sis, 0) : nullptr;
-            return si ? CMS_SignerInfo_get0_signature(si) : nullptr;
-        }
+        if (PKCS7_SIGNER_INFO *si = p7_si0()) return si->enc_digest;
+        if (CMS_SignerInfo *si = cms_si0()) return CMS_SignerInfo_get0_signature(si);
         return nullptr;
     }
     X509 *signer0_cert() const {
-        if (p7) {
-            STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
-            PKCS7_SIGNER_INFO *si = (sis && sk_PKCS7_SIGNER_INFO_num(sis) >= 1) ? sk_PKCS7_SIGNER_INFO_value(sis, 0) : nullptr;
-            return (si && si->issuer_and_serial && si->issuer_and_serial->issuer && si->issuer_and_serial->serial)
+        if (PKCS7_SIGNER_INFO *si = p7_si0()) {
+            return (si->issuer_and_serial && si->issuer_and_serial->issuer && si->issuer_and_serial->serial)
                 ? X509_find_by_issuer_and_serial(p7->d.sign->cert, si->issuer_and_serial->issuer, si->issuer_and_serial->serial)
                 : nullptr;
         }
-        if (cms) {
-            STACK_OF(CMS_SignerInfo) *sis = CMS_get0_SignerInfos(cms);
-            CMS_SignerInfo *si = (sis && sk_CMS_SignerInfo_num(sis) >= 1) ? sk_CMS_SignerInfo_value(sis, 0) : nullptr;
-            for (int i = 0; si && cms_certs && i < sk_X509_num(cms_certs); i++) {
+        if (CMS_SignerInfo *si = cms_si0()) {
+            for (int i = 0; cms_certs && i < sk_X509_num(cms_certs); i++) {
                 X509 *x = sk_X509_value(cms_certs, i);
                 if (x && CMS_SignerInfo_cert_cmp(si, x) == 0) return x;
             }

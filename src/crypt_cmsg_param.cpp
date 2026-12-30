@@ -894,14 +894,11 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         tt::UnwindLock l(m->lock);
         if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         auto &v = ctrl == 11 ? m->certs : m->crls;
-        if (ctrl == 11) {   /* counted among the certificates proper */
-            DWORD k = 0;
-            for (size_t j = 0; j < v.size(); j++) if (v[j][0] == 0x30 && k++ == i) { v.erase(v.begin() + (long)j); m->modified = true; return TRUE; }
-            return fail(E_INVALID_INDEX);
+        DWORD k = 0;
+        for (size_t j = 0; j < v.size(); j++) if (!v[j].empty() && v[j][0] == 0x30 && k++ == i) {
+            v.erase(v.begin() + (long)j); m->modified = true; return TRUE;
         }
-        if (i >= v.size()) return fail(E_INVALID_INDEX);
-        v.erase(v.begin() + i); m->modified = true;
-        return TRUE;
+        return fail(E_INVALID_INDEX);
     }
     case 7: {   /* CMSG_CTRL_DEL_SIGNER: its index */
         if (mtype != M_SIGNED || !done) return fail(E_INVALID_MSG_TYPE);
