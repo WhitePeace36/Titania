@@ -188,9 +188,21 @@ static WINAPI NTSTATUS tt_NtRequestPort(HANDLE port_h, PORT_MESSAGE_ *req_msg)
     pthread_mutex_unlock(&peer->mu);
     target = psrv ? psrv : peer;
 
+    void *mtok = tt_alpc::port_capture_for_channel(ch.get());
+    if (!mtok) return ST_NO_MEMORY;
+    if (!tt_alpc::port_record_msg_token(target.get(), mid, m.hdr.ClientId, mtok)) return ST_NO_MEMORY;
+
     tt::ScopedLock lk(target->mu);
-    if (target->disconnected) return ST_PORT_DISCONNECTED;
-    if (!alpc_deque_push_oom_ok(target->inbox)) return ST_NO_MEMORY;
+    if (target->disconnected) {
+        lk.unlock();
+        tt_alpc::port_erase_msg_token(target.get(), mid);
+        return ST_PORT_DISCONNECTED;
+    }
+    if (!alpc_deque_push_oom_ok(target->inbox)) {
+        lk.unlock();
+        tt_alpc::port_erase_msg_token(target.get(), mid);
+        return ST_NO_MEMORY;
+    }
     target->queue(std::move(m));
     return ST_OK;
 }
@@ -227,6 +239,8 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
             srv->pending_replies.erase(mid);
             pthread_mutex_unlock(&srv->mu);
         }
+        tt_alpc::port_erase_msg_token(ch.get(), mid);
+        if (srv) tt_alpc::port_erase_msg_token(srv.get(), mid);
     }
     if (!target) return ST_PORT_DISCONNECTED;
 
@@ -360,6 +374,7 @@ static WINAPI NTSTATUS tt_NtAlpcCancelMessage(HANDLE port_h, ULONG flags, ALPC_C
             hit = true;
         }
         pthread_mutex_unlock(&target->mu);
+        if (hit) tt_alpc::port_erase_msg_token(target.get(), mid);
         return hit;
     };
 

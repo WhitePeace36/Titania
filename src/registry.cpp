@@ -26,6 +26,7 @@
 #include <new>
 #include "util/handle_rights.h"
 #include "util/named_object.h"
+#include "util/retire_drain.h"
 #include "util/unwind_undo.h"
 #include "nt_io.h"
 #include "util/reg_name.h"
@@ -816,6 +817,8 @@ struct SyncWatchState {
     SyncWatchState *next_retire = nullptr;
 };
 static SyncWatchState *retired_sync_watches = nullptr;
+static void drain_retired_sync_watches();
+TT_RETIRE_DRAIN_HOOK(g_reg_sync_watch_drain_hook, drain_retired_sync_watches)
 static inline void sync_watch_release(SyncWatchState *s)
 {
     if (s && __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) delete s;
@@ -829,6 +832,7 @@ static void sync_notify_undo(void *p)
     do {
         s->next_retire = head;
     } while (!__atomic_compare_exchange_n(&retired_sync_watches, &head, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_reg_sync_watch_drain_hook);
 }
 static void sync_watch_finish(SyncWatchState *s)
 {

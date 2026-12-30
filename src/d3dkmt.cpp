@@ -21,6 +21,7 @@
 #include "util/handle_rights.h"
 #include "util/open_eintr.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/rwlock.h"
 #include "util/named_object.h"
 #include "util/try_shared.h"
@@ -4518,6 +4519,13 @@ static void kmt_multi_waiter_drain_retired(kmt_state *st)
     }
 }
 
+static void kmt_multi_waiter_drain_hook_fn(void)
+{
+    kmt_state *st = __atomic_load_n(&g_kmt, __ATOMIC_ACQUIRE);
+    if (st) kmt_multi_waiter_drain_retired(st);
+}
+TT_RETIRE_DRAIN_HOOK(g_kmt_mw_drain_hook, kmt_multi_waiter_drain_hook_fn)
+
 static void kmt_multi_waiter_drop(void *p)
 {
     auto *mw = static_cast<kmt_multi_waiter *>(p);
@@ -4531,6 +4539,7 @@ static void kmt_multi_waiter_drop(void *p)
         kmt_multi_waiter *h = __atomic_load_n(&st->retired_multi_waiters, __ATOMIC_RELAXED);
         do { mw->next_retired = h; }
         while (!__atomic_compare_exchange_n(&st->retired_multi_waiters, &h, mw, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_kmt_mw_drain_hook);
         return;
     }
     delete mw;

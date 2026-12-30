@@ -27,6 +27,7 @@
  */
 #include "ktm_internal.h"
 #include "util/handle_rights.h"
+#include "util/retire_drain.h"
 #include "util/sd_tail.h"
 #include "nt_internal.h"
 #include "nt_due.h"
@@ -1048,19 +1049,24 @@ static pthread_mutex_t g_rm_retire_mu = PTHREAD_MUTEX_INITIALIZER;
 static rm_state *g_rm_retire_head = nullptr;
 static uint32_t g_rm_retire_pending = 0;
 static uint32_t g_ktm_async_active = 0;   /* queued async waiters + in-flight completions (fast path for tt_ktm_thread_gone) */
+void rm_drain_retired();
+TT_RETIRE_DRAIN_HOOK(g_rm_drain_hook, rm_drain_retired)
 
 void rm_retire_ref(void *p)
 {
     tt_object *o = (tt_object *)p;
     if (!o) return;
     auto *rm = (rm_state *)o->u.custom.data;
-    tt::PlainLock lk(g_rm_retire_mu);
-    if (rm->retired_refs++ == 0) {
-        rm->retire_obj = o;
-        rm->retire_next = g_rm_retire_head;
-        g_rm_retire_head = rm;
-        __atomic_store_n(&g_rm_retire_pending, 1u, __ATOMIC_RELEASE);
+    {
+        tt::PlainLock lk(g_rm_retire_mu);
+        if (rm->retired_refs++ == 0) {
+            rm->retire_obj = o;
+            rm->retire_next = g_rm_retire_head;
+            g_rm_retire_head = rm;
+            __atomic_store_n(&g_rm_retire_pending, 1u, __ATOMIC_RELEASE);
+        }
     }
+    tt_retire_drain_mark(&g_rm_drain_hook);
 }
 
 void rm_drain_retired()

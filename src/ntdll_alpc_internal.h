@@ -271,6 +271,9 @@ struct PortWaitState {
 
 void port_wait_retire(void *p);
 void port_drain_retired();
+void *port_capture_for_channel(const PortChannel *cli);
+bool port_record_msg_token(const PortChannel *target, ULONG mid, CLIENT_ID_ cid, void *tok);
+void port_erase_msg_token(const PortChannel *target, ULONG mid);
 
 class PortWaitGuard {
     PortWaitState *ws_ = nullptr;

@@ -25,6 +25,7 @@
 #include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "util/filetime.h"
+#include "util/retire_drain.h"
 #include "util/rwlock.h"
 #include "nt_due.h"
 #include "util/traced.h"
@@ -3161,6 +3162,8 @@ static inline __attribute__((always_inline)) void keyed_drain_retired(void)
     if (__builtin_expect(__atomic_load_n(&keyed_retired_head, __ATOMIC_RELAXED) != nullptr, 0))
         keyed_drain_retired_slow();
 }
+static void keyed_drain_retired_hook(void) { keyed_drain_retired(); }
+TT_RETIRE_DRAIN_HOOK(g_keyed_drain_hook, keyed_drain_retired_hook)
 static inline __attribute__((always_inline)) void keyed_thread_unref_ms(tt_thread *t)
 {
     int r = __atomic_load_n(&t->refs, __ATOMIC_RELAXED);
@@ -3227,17 +3230,12 @@ static void keyed_undo(void *p)
     if (o) {
         int r = __atomic_load_n(&o->refs, __ATOMIC_RELAXED);
         while (r > 1 && !__atomic_compare_exchange_n(&o->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
-        if (r == 1) {
-            keyed_entry *head = __atomic_load_n(&keyed_retired_head, __ATOMIC_RELAXED);
-            do { me->next = head; }
-            while (!__atomic_compare_exchange_n(&keyed_retired_head, &head, me, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-            return;
-        }
-        me->o = nullptr;
+        if (r != 1) me->o = nullptr;
     }
     keyed_entry *head = __atomic_load_n(&keyed_retired_head, __ATOMIC_RELAXED);
     do { me->next = head; }
     while (!__atomic_compare_exchange_n(&keyed_retired_head, &head, me, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_keyed_drain_hook);
 }
 /* Blocking wait / alertable slow path of keyed_op (entered with b locked and caller owning ref o if non-NULL). */
 static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_bucket *b, tt_object *o, const void *key,

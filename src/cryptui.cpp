@@ -12,6 +12,7 @@
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -1315,6 +1316,7 @@ static void drain_retired_sign_subjs()
         while (list) { SavedSignSubj *n = list->next_retired; delete list; list = n; }
     }
 }
+TT_RETIRE_DRAIN_HOOK(g_sign_subj_drain_hook, drain_retired_sign_subjs)
 
 static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, const WCHAR *pwszWizardTitle,
                                             const CRYPTUI_WIZ_DIGITAL_SIGN_INFO_ *pDigitalSignInfo,
@@ -1461,6 +1463,7 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                 SavedSignSubj *h = __atomic_load_n(&g_retired_sign_subjs, __ATOMIC_RELAXED);
                 do { s->next_retired = h; }
                 while (!__atomic_compare_exchange_n(&g_retired_sign_subjs, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+                tt_retire_drain_mark(&g_sign_subj_drain_hook);
             }, /*at_end=*/true);
             for (DWORD i = 0; i < si.cCertStore; i++) {
                 if (signer) break;

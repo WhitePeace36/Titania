@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/retire_drain.h"
 #include "util/unwind_undo.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -284,7 +285,7 @@ static bool port_set_client_sqos(const PortChannel *cli, ULONG level, bool dynam
     return true;
 }
 
-static void *port_capture_for_channel(const PortChannel *cli)
+void *port_capture_for_channel(const PortChannel *cli)
 {
     ULONG level = 2;
     bool effective_only = false;
@@ -304,7 +305,7 @@ static void *port_capture_for_channel(const PortChannel *cli)
     return port_capture_client_token(level, effective_only);
 }
 
-static bool port_record_msg_token(const PortChannel *target, ULONG mid, CLIENT_ID_ cid, void *tok)
+bool port_record_msg_token(const PortChannel *target, ULONG mid, CLIENT_ID_ cid, void *tok)
 {
     if (!tok || !mid) {
         if (tok) tt_sec_release_pipe_token(tok);
@@ -339,7 +340,7 @@ static bool port_record_msg_token(const PortChannel *target, ULONG mid, CLIENT_I
     return true;
 }
 
-static void port_erase_msg_token(const PortChannel *target, ULONG mid)
+void port_erase_msg_token(const PortChannel *target, ULONG mid)
 {
     if (!target || !mid) return;
     void *old_tok = nullptr;
@@ -597,16 +598,20 @@ void port_disconnect_channel(const std::shared_ptr<PortChannel> &ch)
 static pthread_mutex_t g_port_retire_mu = PTHREAD_MUTEX_INITIALIZER;
 static PortWaitState *g_port_retire_head = nullptr;
 static uint32_t g_port_retire_pending = 0;
+TT_RETIRE_DRAIN_HOOK(g_port_drain_hook, port_drain_retired)
 
 /* at_end=true: PlainLock + intrusive retire only (no heap free, map erase, or shared_ptr drop). */
 void port_wait_retire(void *p)
 {
     auto *ws = (PortWaitState *)p;
     if (!ws) return;
-    tt::PlainLock lk(g_port_retire_mu);
-    ws->retire_next = g_port_retire_head;
-    g_port_retire_head = ws;
-    __atomic_store_n(&g_port_retire_pending, 1u, __ATOMIC_RELEASE);
+    {
+        tt::PlainLock lk(g_port_retire_mu);
+        ws->retire_next = g_port_retire_head;
+        g_port_retire_head = ws;
+        __atomic_store_n(&g_port_retire_pending, 1u, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_port_drain_hook);
 }
 
 void port_drain_retired()

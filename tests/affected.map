@@ -22943,3 +22943,20 @@ src/file_path.cpp                     ^test_h46_p2_spn05_08_rmw_1440\b
 src/pipe.cpp                          ^test_h46_p2_spn05_08_rmw_1440\b
 src/mssign32.cpp                      ^test_h46_p2_spn05_08_rmw_1440\b
 tests/test_h46_p2_spn05_08_rmw_1440.c ^test_h46_p2_spn05_08_rmw_1440\b
+
+# test_h46_p1_apc09_11_ret_1440: H46-APC-09/10/11 retire-drain registry & THREAD_PARKS ordering + H46-SIB-27 NtRequestPort/NtReplyWaitReplyPort tokens
+src/util/retire_drain.h               ^test_h46_p1_apc09_11_ret_1440\b
+src/file.cpp                          ^test_h46_p1_apc09_11_ret_1440\b
+src/process.cpp                       ^test_h46_p1_apc09_11_ret_1440\b
+src/ntdll_workerfactory.cpp           ^test_h46_p1_apc09_11_ret_1440\b
+src/ntdll_obj.cpp                     ^test_h46_p1_apc09_11_ret_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h46_p1_apc09_11_ret_1440\b
+src/ntdll_alpc_internal.h             ^test_h46_p1_apc09_11_ret_1440\b
+src/ntdll_alpc_ext.cpp                ^test_h46_p1_apc09_11_ret_1440\b
+src/ntdll_ktm_syscalls.cpp            ^test_h46_p1_apc09_11_ret_1440\b
+src/registry.cpp                      ^test_h46_p1_apc09_11_ret_1440\b
+src/d3dkmt.cpp                        ^test_h46_p1_apc09_11_ret_1440\b
+src/xusb.cpp                          ^test_h46_p1_apc09_11_ret_1440\b
+src/cryptui.cpp                       ^test_h46_p1_apc09_11_ret_1440\b
+src/rasapi32.cpp                      ^test_h46_p1_apc09_11_ret_1440\b
+tests/test_h46_p1_apc09_11_ret_1440.c ^test_h46_p1_apc09_11_ret_1440\b

@@ -50,6 +50,7 @@
 #include "util/io_closed.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/unwind_undo.h"
 #include <pthread.h>
@@ -282,21 +283,27 @@ void drain_deferred_syncs()
         list = next;
     }
 }
+TT_RETIRE_DRAIN_HOOK(g_xusb_sync_drain_hook, drain_deferred_syncs)
 void sync_undo(void *p)
 {
     auto *s = (tt_xusbh::sync *)p;
     if (!s) return;
     /* at_end=true: PlainLock only, defer delete + tt_object_release off-lock outside tt_nosuspend / TLS teardown */
-    tt::PlainLock l(xs.lock);
-    if (s->linked) {
-        unlist_sync(s->h, s);
-        s->linked = false;
-        s->refs--;
+    bool mark = false;
+    {
+        tt::PlainLock l(xs.lock);
+        if (s->linked) {
+            unlist_sync(s->h, s);
+            s->linked = false;
+            s->refs--;
+        }
+        if (--s->refs == 0) {
+            s->next_drop = xs.deferred_syncs;
+            __atomic_store_n(&xs.deferred_syncs, s, __ATOMIC_RELEASE);
+            mark = true;
+        }
     }
-    if (--s->refs == 0) {
-        s->next_drop = xs.deferred_syncs;
-        __atomic_store_n(&xs.deferred_syncs, s, __ATOMIC_RELEASE);
-    }
+    if (mark) tt_retire_drain_mark(&g_xusb_sync_drain_hook);
 }
 BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD *ret)
 {

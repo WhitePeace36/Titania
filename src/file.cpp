@@ -25,6 +25,7 @@
 #include "util/mb_tail.h"
 #include "util/overlapped.h"
 #include "util/read_once.h"
+#include "util/retire_drain.h"
 #include "util/retire_obj.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
@@ -388,12 +389,70 @@ static pthread_rwlock_t &share_use_of(const tt_object *o) { return share_use[((u
 extern __thread bool tt_unwind_ending;
 static tt_retire_obj_node *g_retire_obj_head = nullptr;
 static uint32_t g_retire_obj_defer = 0;
+static tt_retire_drain_hook *g_retire_drain_head = nullptr;
+static uint32_t g_retire_drain_pending = 0;
 static pthread_mutex_t g_retire_obj_free_lock = PTHREAD_MUTEX_INITIALIZER;
 static tt_retire_obj_node *g_retire_obj_free_head = nullptr;
 static uint32_t g_retire_obj_free_cnt = 0;
 
 void tt_retire_obj_defer_enter(void) { __atomic_add_fetch(&g_retire_obj_defer, 1u, __ATOMIC_SEQ_CST); }
 void tt_retire_obj_defer_leave(void) { __atomic_sub_fetch(&g_retire_obj_defer, 1u, __ATOMIC_SEQ_CST); }
+
+void tt_retire_drain_register(tt_retire_drain_hook *h)
+{
+    if (!h || !h->fn) return;
+    uint32_t z = 0;
+    if (__atomic_compare_exchange_n(&h->registered, &z, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_retire_drain_hook *head = __atomic_load_n(&g_retire_drain_head, __ATOMIC_RELAXED);
+        do { h->next = head; }
+        while (!__atomic_compare_exchange_n(&g_retire_drain_head, &head, h, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+        __atomic_store_n(&h->registered, 2u, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&h->registered, __ATOMIC_ACQUIRE) != 2u) __builtin_ia32_pause();
+    }
+}
+
+void tt_retire_drain_mark(tt_retire_drain_hook *h)
+{
+    if (!h || !h->fn) return;
+    if (__builtin_expect(__atomic_load_n(&h->registered, __ATOMIC_ACQUIRE) != 2u, 0))
+        tt_retire_drain_register(h);
+    __atomic_store_n(&h->pending, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_retire_drain_pending, 1u, __ATOMIC_SEQ_CST);
+}
+
+static __attribute__((noinline, cold)) void retire_drain_hooks_slow(void)
+{
+    for (;;) {
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || __atomic_load_n(&g_retire_obj_defer, __ATOMIC_ACQUIRE) != 0, 0))
+            return;
+        if (!__atomic_exchange_n(&g_retire_drain_pending, 0u, __ATOMIC_SEQ_CST))
+            return;
+        if (__builtin_expect(__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) != 0, 0)) {
+            __atomic_store_n(&g_retire_drain_pending, 1u, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) == 0) continue;
+            return;
+        }
+        bool retry = false;
+        for (tt_retire_drain_hook *h = __atomic_load_n(&g_retire_drain_head, __ATOMIC_SEQ_CST); h; h = h->next) {
+            if (__builtin_expect(__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) != 0, 0)) {
+                __atomic_store_n(&g_retire_drain_pending, 1u, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) == 0) { retry = true; break; }
+                return;
+            }
+            if (!__atomic_exchange_n(&h->pending, 0u, __ATOMIC_SEQ_CST))
+                continue;
+            if (__builtin_expect(__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) != 0, 0)) {
+                __atomic_store_n(&h->pending, 1u, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&g_retire_drain_pending, 1u, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) == 0) { retry = true; break; }
+                return;
+            }
+            h->fn();
+        }
+        if (!retry) return;
+    }
+}
 
 static void retire_obj_push_list(tt_retire_obj_node *list)
 {
@@ -446,10 +505,10 @@ void tt_retire_obj_at_end(void *p)
 void tt_retire_obj_drain(void)
 {
     for (;;) {
-        if (__builtin_expect(!__atomic_load_n(&g_retire_obj_head, __ATOMIC_ACQUIRE), 1)) return;
+        if (__builtin_expect(!__atomic_load_n(&g_retire_obj_head, __ATOMIC_ACQUIRE), 1)) break;
         if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || __atomic_load_n(&g_retire_obj_defer, __ATOMIC_ACQUIRE) != 0, 0)) return;
         tt_retire_obj_node *list = __atomic_exchange_n(&g_retire_obj_head, (tt_retire_obj_node *)nullptr, __ATOMIC_SEQ_CST);
-        if (!list) return;
+        if (!list) break;
         if (__builtin_expect(__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) != 0, 0)) {
             retire_obj_push_list(list);
             if (__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) == 0) continue;
@@ -465,8 +524,10 @@ void tt_retire_obj_drain(void)
             if (h) tt_handle_close_if(h, o);
             if (o) tt_object_release(o);
         }
-        return;
+        break;
     }
+    if (__builtin_expect(__atomic_load_n(&g_retire_drain_pending, __ATOMIC_ACQUIRE) != 0, 0))
+        retire_drain_hooks_slow();
 }
 
 void tt_file_last_close(tt_object *o)

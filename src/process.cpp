@@ -1957,6 +1957,10 @@ extern void tt_io_thread_exit(tt_thread *), tt_undo_thread_ended(tt_thread *), t
 extern void tt_gl_thread_exit(void), tt_gdi_thread_exit(void), tt_devenum_thread_exit(DWORD);
 extern void tt_fls_thread_gone(tt_thread *), tt_reg_thread_exit(tt_thread *), tt_afd_thread_exit(uint64_t);
 extern void tt_retire_obj_drain(void), tt_tp_drain_retired(void), tt_state_drain_retired(void), tt_temp_resume_drain_retired(void);
+static void park_retire_defer_undo(void *p)
+{
+    if (p) ::tt_retire_obj_defer_leave();
+}
 /* What the subsystems still know of a thread that ends: requests that would write into its memory, waits, locks and pins that
  * others wait for. The one list for every way a thread ends (bug: five copies, and TerminateThread before the first function
  * had half of one: the thread's reads wrote into its freed stack later). Before its stack is freed: what lies on it is told by
@@ -1965,9 +1969,17 @@ void tt_process::thread_let_go(tt_thread *t, thread_end how)
 {
     tt_dbg_thread_teardown(t);   /* close TEB::DbgSsReserved[1] if this thread was a debugger */
     if (t->dr7 || how == THREAD_STOPPED) tt_dr_clear(t);   /* its hardware breakpoints */
+    alignas(tt::UnwindUndo) unsigned char defer_buf[sizeof(tt::UnwindUndo)];
+    tt::UnwindUndo *defer_undo = nullptr;
+    if (how == THREAD_PARKS && tt_undos.cap && tt_undos.top != tt_undos.e) {
+        tt_nosuspend_enter();
+        ::tt_retire_obj_defer_enter();
+        tt_undo_thread_ended(t);   /* no destructor runs its list; run before sock/io teardown so they reap retired state */
+        defer_undo = new (defer_buf) tt::UnwindUndo((void *)1, park_retire_defer_undo, /*at_end=*/true, /*record=*/false);
+        tt_nosuspend_leave();
+    }
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock pin table (and what an unwind left in it) */
     tt_io_thread_exit(t);   /* IoCancelThreadIo (iocp/uring/sock/pipe/dirwatch/comm/flocks/http/hid/xusb) */
-    if (how == THREAD_PARKS) { tt_undo_thread_ended(t); ::tt_retire_obj_drain(); ::tt_tp_drain_retired(); ::tt_state_drain_retired(); ::tt_temp_resume_drain_retired(); }   /* no destructor runs its list */
     if (how != THREAD_STOPPED) {
         tt_gl_thread_exit();   /* opengl32: the context still current on it (no ERROR_BUSY for good) */
         tt_gdi_thread_exit();
@@ -1977,6 +1989,15 @@ void tt_process::thread_let_go(tt_thread *t, thread_end how)
     tt_fls_thread_gone(t);
     if (t->reg_watches) tt_reg_thread_exit(t);
     tt_afd_thread_exit(t->serial);
+    if (defer_undo) {
+        tt_nosuspend_enter();
+        defer_undo->held(nullptr);
+        defer_undo->end();
+        defer_undo->~UnwindUndo();
+        ::tt_retire_obj_defer_leave();
+        tt_nosuspend_leave();
+    }
+    if (how == THREAD_PARKS) { ::tt_retire_obj_drain(); ::tt_tp_drain_retired(); ::tt_state_drain_retired(); ::tt_temp_resume_drain_retired(); }
 }
 static void ensure_thread_dtor(void *p)
 {

@@ -13,6 +13,7 @@
 #include "util/handle_rights.h"
 #include "util/sd_tail.h"
 #include "util/io_threads.h"
+#include "util/retire_drain.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "nt_due.h"
@@ -177,6 +178,9 @@ struct wf_wait_guard {
 };
 
 wf_wait_guard *g_retired_wf_waits = nullptr;
+static inline void drain_retired_wf_waits();
+static void wf_drain_retired_hook(void) { drain_retired_wf_waits(); }
+TT_RETIRE_DRAIN_HOOK(g_wf_drain_hook, wf_drain_retired_hook)
 
 /* Strictly lock-free atomic push only (safe under at_end=true / tt_nosuspend >= 1 / tt_unwind_ending). */
 void wf_wait_undo(void *p)
@@ -187,6 +191,7 @@ void wf_wait_undo(void *p)
     do {
         g->next_retire = head;
     } while (!__atomic_compare_exchange_n(&g_retired_wf_waits, &head, g, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_wf_drain_hook);
 }
 
 TT_COLD_FN static uintptr_t drain_retired_wf_waits_slow(uintptr_t, uintptr_t)

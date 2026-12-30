@@ -46,6 +46,7 @@
 #include "util/guest_probe.h"
 #include "util/lru_map.h"
 #include "util/random.h"
+#include "util/retire_drain.h"
 #include "util/str_conv.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -2810,6 +2811,7 @@ static void ras_notif_drain_retired()
         while (list) { RasNotifCtx *n = list->next_retired; ras_notif_free_one(list); list = n; }
     }
 }
+TT_RETIRE_DRAIN_HOOK(g_ras_notif_drain_hook, ras_notif_drain_retired)
 static void ras_notif_unref(RasNotifCtx *ctx)
 {
     if (ctx && ctx->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
@@ -2826,6 +2828,7 @@ static void ras_notif_cb_unwind(void *p)
         RasNotifCtx *h = __atomic_load_n(&g_retired_ras_notifs, __ATOMIC_RELAXED);
         do { c->next_retired = h; }
         while (!__atomic_compare_exchange_n(&g_retired_ras_notifs, &h, c, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_ras_notif_drain_hook);
     }
 }
 static WINAPI void ras_notif_tp_cb(void *, void *ctx_raw, void *wait, DWORD)
