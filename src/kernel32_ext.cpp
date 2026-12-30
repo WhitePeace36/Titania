@@ -7065,7 +7065,7 @@ TT_EXPORTS("kernel32", kernel32_findstr, TT_X(FindStringOrdinal))
 
 /* ------------------------------------------------------------------ app model policies (a desktop app) */
 
-static LONG app_policy_ok(HANDLE tok, int *p, int val)
+static WINAPI LONG app_policy_ok(HANDLE tok, int *p, int val)
 {
     if (!p || !tok) return 87; /* ERROR_INVALID_PARAMETER (Win11: NULL token fails without touching *p) */
     if (!tt_mem_writable(p, sizeof(*p))) return 998; /* ERROR_NOACCESS */

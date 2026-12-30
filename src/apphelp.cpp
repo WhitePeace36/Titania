@@ -4436,13 +4436,8 @@ extern int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void 
 static CDECL BOOL tt_ShimDbgPrint(DWORD level, LPCSTR fn, LPCSTR fmt, ...)
 {
     if (!fmt) return FALSE;
-    char fn_buf[257] = {};
-    if (fn) {
-        size_t fn_len = 0;
-        if (!tt_safe_cstrnlen(fn, 256, &fn_len)) return FALSE;
-        if (fn_len && !tt_probe_peek_copy(fn_buf, fn, fn_len)) return FALSE;
-        fn_buf[fn_len] = '\0';
-    }
+    std::string fn_buf;
+    if (fn && !tt_peek_guest_astr(fn, fn_buf)) return FALSE;
     char msg[512] = {};
     tt_va_list ap;
     tt_va_start(ap, fmt);
@@ -4454,7 +4449,7 @@ static CDECL BOOL tt_ShimDbgPrint(DWORD level, LPCSTR fn, LPCSTR fmt, ...)
     DWORD dbg_lvl = g_debug_level;
     pthread_mutex_unlock(&se_lock);
     if (level <= dbg_lvl || dbg_lvl > 0)
-        TT_TRACE("apphelp[L%u] %s: %s\n", (unsigned)level, fn_buf, msg);
+        TT_TRACE("apphelp[L%u] %s: %s\n", (unsigned)level, fn_buf.c_str(), msg);
     return TRUE;
 }
 

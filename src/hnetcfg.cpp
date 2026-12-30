@@ -1703,9 +1703,9 @@ public:
         HRESULT hr = S_OK;
         for (UINT i = 0; i < n; i++) {
             ids[i] = DISPID_UNKNOWN;
-            size_t len = 0;
-            if (!names[i] || !tt_safe_cwcsnlen(names[i], 256, &len)) { hr = DISP_E_UNKNOWNNAME; continue; }
-            std::u16string nm((const char16_t *)names[i], len);
+            void *np = nullptr;
+            std::u16string nm;
+            if (!tt_peek_ptr(names + i, &np) || !np || !tt_peek_guest_wstr((const WCHAR *)np, nm)) { hr = DISP_E_UNKNOWNNAME; continue; }
             for (const auto &p : kProps) {
                 if (ieq_u16(nm, p.name)) { ids[i] = p.id; break; }
             }

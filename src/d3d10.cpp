@@ -1798,7 +1798,7 @@ static void fx_write_elem(BYTE *dst, UINT dst_ty, const void *src, UINT src_ty)
     }
 }
 
-static HRESULT fx_vec_xfer(EffectVarImpl *v, bool ok, void *d, UINT caller_ty, UINT off, UINT n, UINT comps, bool write)
+static WINAPI HRESULT fx_vec_xfer(EffectVarImpl *v, bool ok, void *d, UINT caller_ty, UINT off, UINT n, UINT comps, bool write)
 {
     if (!ok || !v->valid || !v->type) return E_FAIL;
     if (n == 0) return S_OK;

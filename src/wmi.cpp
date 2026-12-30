@@ -23,6 +23,7 @@
 #include "util/time64.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/readlink_str.h"
 #include "util/reg_list.h"
 #include "util/stack_room.h"
 #include "util/str_conv.h"
@@ -617,8 +618,9 @@ static long long boot_time()   /* /proc/stat btime */
 {
     tt::KeepErrno ke;
     FILE *f = fopen("/proc/stat", "re");
-    long long t = -1; char line[256];
-    while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "btime ", 6)) { t = atoll(line + 6); break; }
+    long long t = -1;
+    std::string line;
+    while (f && tt_getline_str(f, line)) if (!strncmp(line.c_str(), "btime ", 6)) { t = atoll(line.c_str() + 6); break; }
     if (f) fclose(f);
     return t;
 }
@@ -1191,12 +1193,12 @@ static void collect(const std::string &cls, std::vector<object> &out)
     } else if (ieq(cls, "Win32_IP4RouteTable")) {
         FILE *f = fopen(tt_fp::host_path("/proc/net/route").c_str(), "re");
         if (f) {
-            char line[512];
-            if (fgets(line, sizeof line, f)) {
-                while (fgets(line, sizeof line, f)) {
+            std::string line;
+            if (tt_getline_str(f, line)) {
+                while (tt_getline_str(f, line)) {
                     char ifname[64];
                     unsigned dest = 0, gw = 0, flags = 0, ref = 0, use = 0, metric = 0, mask = 0;
-                    if (sscanf(line, "%63s %x %x %x %u %u %u %x",
+                    if (sscanf(line.c_str(), "%63s %x %x %x %u %u %u %x",
                                ifname, &dest, &gw, &flags, &ref, &use, &metric, &mask) != 8)
                         continue;
                     if (!(flags & 1u /* RTF_UP */)) continue;

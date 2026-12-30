@@ -1506,9 +1506,9 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         CRYPTUI_WIZ_DIGITAL_SIGN_EXTENDED_INFO_ ei{};
         memcpy(&ei, info.pSignExtInfo, sizeof(ei));
         if (ei.dwSize == sizeof(ei) && ei.pszHashAlg) {
-            size_t n = 0;
-            if (tt_safe_strnlen(ei.pszHashAlg, 1, 128, &n) && n > 0 && n < 128)
-                hash_oid_buf.assign(ei.pszHashAlg, n);
+            std::string ho;
+            if (tt_peek_guest_astr(ei.pszHashAlg, ho) && !ho.empty())
+                hash_oid_buf = std::move(ho);
         }
     }
     const char *hash_oid = hash_oid_buf.c_str();
@@ -1887,9 +1887,9 @@ static const cr::CERT_CONTEXT *create_local_self_signed_cert(const WCHAR *friend
     static const char16_t kDefaultDn[] = u"CN=Titania Local Enroll";
     std::u16string dn = u"CN=";
     if (friendly_cn) {
-        size_t len = 0;
-        if (tt_safe_cwcsnlen(friendly_cn, 256, &len) && len > 0)
-            dn.append((const char16_t *)friendly_cn, len);
+        std::u16string cn;
+        if (tt_peek_guest_wstr(friendly_cn, cn) && !cn.empty() && tt::try_str_reserve(dn, dn.size() + cn.size()))
+            dn.append(cn);
     }
     if (dn.size() == 3) dn = kDefaultDn;
 

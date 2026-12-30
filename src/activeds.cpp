@@ -72,7 +72,7 @@ static std::unordered_set<void *> g_ads_sd_live;
 
 static bool ads_read_bstr(const WCHAR *s, std::u16string &out)
 {
-    return tt_read_guest_wstr(s, out, 4096, true);
+    return tt_peek_guest_wstr(s, out, true);
 }
 
 static void *ads_probe_com_slot(void *o, size_t slot)
@@ -492,20 +492,21 @@ ULONG com_release(void *o)
 }
 
 /* the last ADSI error of this thread (ADsSetLastError / ADsGetLastError): allocated on demand and freed at thread exit */
-struct LastError { DWORD err; WCHAR text[256], provider[64]; };
+struct LastError { DWORD err = 0; std::u16string text, provider; };
 pthread_key_t last_error_key;
 pthread_once_t last_error_once = PTHREAD_ONCE_INIT;
 bool last_error_key_ok = false;
-void last_error_key_init() { last_error_key_ok = (pthread_key_create(&last_error_key, free) == 0); }
+void last_error_dtor(void *p) { delete static_cast<LastError *>(p); }
+void last_error_key_init() { last_error_key_ok = (pthread_key_create(&last_error_key, last_error_dtor) == 0); }
 LastError *last_error_get(bool create)
 {
     pthread_once(&last_error_once, last_error_key_init);
     if (!last_error_key_ok) return nullptr;
     auto *p = static_cast<LastError *>(pthread_getspecific(last_error_key));
     if (!p && create) {
-        p = static_cast<LastError *>(calloc(1, sizeof(LastError)));
+        p = new (std::nothrow) LastError();
         if (!p) return nullptr;
-        if (pthread_setspecific(last_error_key, p) != 0) { free(p); return nullptr; }
+        if (pthread_setspecific(last_error_key, p) != 0) { delete p; return nullptr; }
     }
     return p;
 }
@@ -576,20 +577,8 @@ static WINAPI void tt_ADsSetLastError(DWORD err, const WCHAR *text, const WCHAR 
     LastError *le = last_error_get(true);
     if (!le) return;
     le->err = err;
-    size_t n = 0;
-    if (text && tt_safe_wcsnlen(text, 255, &n)) {
-        if (n) memcpy(le->text, text, n * sizeof(WCHAR));
-        le->text[n] = 0;
-    } else {
-        le->text[0] = 0;
-    }
-    n = 0;
-    if (provider && tt_safe_wcsnlen(provider, 63, &n)) {
-        if (n) memcpy(le->provider, provider, n * sizeof(WCHAR));
-        le->provider[n] = 0;
-    } else {
-        le->provider[0] = 0;
-    }
+    if (!tt_peek_guest_wstr(text, le->text, true)) le->text.clear();
+    if (!tt_peek_guest_wstr(provider, le->provider, true)) le->provider.clear();
 }
 static WINAPI HRESULT tt_ADsGetLastError(DWORD *err, WCHAR *text, DWORD text_len, WCHAR *provider, DWORD provider_len)
 {
@@ -602,8 +591,8 @@ static WINAPI HRESULT tt_ADsGetLastError(DWORD *err, WCHAR *text, DWORD text_len
     LastError *le = last_error_get(false);
     DWORD e = le ? le->err : 0;
     memcpy(err, &e, sizeof(e));
-    if (text && text_len) copy_trunc(text, text_len, le ? le->text : none);
-    if (provider && provider_len) copy_trunc(provider, provider_len, le ? le->provider : none);
+    if (text && text_len) copy_trunc(text, text_len, le ? (const WCHAR *)le->text.c_str() : none);
+    if (provider && provider_len) copy_trunc(provider, provider_len, le ? (const WCHAR *)le->provider.c_str() : none);
     return S_OK;
 }
 

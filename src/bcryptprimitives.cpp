@@ -15,7 +15,7 @@
 #include <openssl/err.h>
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
-extern "C" NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out);   /* src/crypto.cpp */
+extern "C" WINAPI NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out);   /* src/crypto.cpp */
 
 namespace {
 

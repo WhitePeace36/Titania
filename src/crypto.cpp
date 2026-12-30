@@ -4091,7 +4091,7 @@ const bcp_table bcp_tables[] = {   /* indexed by kind - 1: the CLS_* order, then
 /* kind: 1 cipher, 2 hash, 3 asymmetric encryption, 4 secret agreement, 5 signature, 6 RNG (alg ignored),
  * 7 key derivation, 8 key encapsulation. Win11 26100: an algorithm of another class (RSA for signatures)
  * is STATUS_NOT_SUPPORTED with *out untouched; a bad out pointer for a supported one faults. */
-extern "C" NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out)
+extern "C" WINAPI NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out)
 {
     if (kind < 1 || kind > 8) return ST_NOT_SUPPORTED;
     if (kind != 6) {

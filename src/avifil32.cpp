@@ -17,6 +17,7 @@
 #include "util/open_eintr.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/com_box.h"
 #include "util/box_vec.h"
 #include "util/com_slots.h"
@@ -6779,7 +6780,7 @@ static HRESULT WINAPI tt_EditStreamSetNameW(IAVIStream_ *pavi, const WCHAR *lpsz
 {
     if (!avi_vtable_ok(pavi, 14)) return AVIERR_BADHANDLE_;
     size_t nlen = 0;
-    if (!lpszName || !tt_safe_cwcsnlen(lpszName, 4096, &nlen)) return AVIERR_BADPARAM_;
+    if (!lpszName || !tt_peek_len(lpszName, &nlen)) return AVIERR_BADPARAM_;
     WCHAR name_snap[64] = {};
     size_t copy_n = nlen < 63 ? nlen : 63;
     if (copy_n > 0 && !tt_peek_copy(name_snap, lpszName, copy_n * sizeof(WCHAR))) return AVIERR_BADPARAM_;
@@ -6795,9 +6796,11 @@ static HRESULT WINAPI tt_EditStreamSetNameW(IAVIStream_ *pavi, const WCHAR *lpsz
 static HRESULT WINAPI tt_EditStreamSetNameA(IAVIStream_ *pavi, const char *lpszName)
 {
     if (!avi_vtable_ok(pavi, 14)) return AVIERR_BADHANDLE_;
-    size_t nlen = 0;
-    if (!lpszName || !tt_safe_cstrnlen(lpszName, 4096, &nlen)) return AVIERR_BADPARAM_;
-    WCHAR *w = tt_acp2w(lpszName, -1);
+    std::string s;
+    bool oom = false;
+    if (!lpszName || !tt_peek_guest_astr(lpszName, s, false, &oom))
+        return oom ? AVIERR_MEMORY_ : AVIERR_BADPARAM_;
+    WCHAR *w = tt_acp2w(s.c_str(), -1);
     if (!w) return AVIERR_MEMORY_;
     tt::UnwindUndo w_undo(w, free);
     HRESULT hr = tt_EditStreamSetNameW(pavi, w);

@@ -10442,6 +10442,7 @@ run "test_h53_p0_dlk1_com1_1440 (Hunt 53 P0 H53-DLK-01/03/05/06/08, H53-COM-01/0
 run "test_h53_p1_prf8_av3_1440 (H53-PRF-08/09/10/11/12 + H53-AV-03/04/06 + H53-DLK-09 + NtOpenSession parity)" "TEST_H53_P1_PRF8_AV3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h53_p1_prf8_av3_1440.exe
 run "test_h53_p1_uni3_uni4_1440 (Hunt 53 P1 H53-UNI-03 BSTR + H53-UNI-04 getline + H53-AV-04/05 OOM/out-poke + H53-DLK-09 rtworkq)" "TEST_H53_P1_UNI3_UNI4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h53_p1_uni3_uni4_1440.exe
 run "test_h53_p1_com3_xps_1440 (Bug Hunt 53 P1 H53-COM-03/05, H53-DLK-02/04/09, H53-AV-04, H53-UNI-02/03/04, xps CopyTo 64K)" "TEST_H53_P1_COM3_XPS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h53_p1_com3_xps_1440.exe
+run "test_h53_p2_prf8_av6_1440 (H53-PRF-08 WINAPI dispatchers, H53-UNI-04 tt_getline_str, H53-AV-06 >4096-char guest strings)" "TEST_H53_P2_PRF8_AV6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h53_p2_prf8_av6_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

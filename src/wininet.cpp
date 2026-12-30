@@ -38,6 +38,7 @@ bool tt_winhttp_eval_pac_url(const std::string &pac_url, const std::string &targ
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/readlink_str.h"
 #include "util/http_url.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
@@ -166,19 +167,19 @@ static bool host_online(void)
         return (c & 1u) != 0;
 
     bool res = false;
-    char line[256];
+    std::string line;
     if (FILE *f = fopen("/proc/net/route", "re")) {
-        while (fgets(line, sizeof line, f)) {
+        while (tt_getline_str(f, line)) {
             char ifc[64]; unsigned dst, gw, flags;
-            if (sscanf(line, "%63s %x %x %x", ifc, &dst, &gw, &flags) == 4 && dst == 0 && (flags & 1 /* RTF_UP */) && strcmp(ifc, "lo")) { res = true; break; }
+            if (sscanf(line.c_str(), "%63s %x %x %x", ifc, &dst, &gw, &flags) == 4 && dst == 0 && (flags & 1 /* RTF_UP */) && strcmp(ifc, "lo")) { res = true; break; }
         }
         fclose(f);
     }
     if (!res) {
         if (FILE *f = fopen("/proc/net/ipv6_route", "re")) {
-            while (fgets(line, sizeof line, f)) {
+            while (tt_getline_str(f, line)) {
                 char dst[40], ifc[64]; unsigned plen;
-                if (sscanf(line, "%32s %x %*s %*s %*s %*s %*s %*s %*s %63s", dst, &plen, ifc) == 3 && plen == 0 && strcmp(ifc, "lo")) { res = true; break; }
+                if (sscanf(line.c_str(), "%32s %x %*s %*s %*s %*s %*s %*s %*s %63s", dst, &plen, ifc) == 3 && plen == 0 && strcmp(ifc, "lo")) { res = true; break; }
             }
             fclose(f);
         }

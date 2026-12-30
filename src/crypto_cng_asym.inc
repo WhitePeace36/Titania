@@ -435,19 +435,19 @@ NTSTATUS_ kdf_parse(const bc_buffer_desc *d, kdf_params *k)
             /* read within cbBuffer (bug: up to a NUL past it); cbBuffer 0: a NUL-terminated name of at most
              * 64 characters, as main and Wine took it from sloppy callers */
             if (!p || cb == 1) return ST_INVALID_PARAMETER;
-            WCHAR wbuf[65] = {};
-            ULONG used = 0;
             if (cb) {
-                used = cb < 128 ? cb : 128;
+                WCHAR wbuf[65] = {};
+                ULONG used = cb < 128 ? cb : 128;
                 if (!tt_peek_copy(wbuf, p, used)) return ST_INVALID_PARAMETER;
+                k->hash = hash_from_wname(wbuf, used); k->hash_set = true;
             } else {
-                size_t len = 0;
-                if (!tt_safe_cwcsnlen((const WCHAR *)p, 64, &len)) return ST_INVALID_PARAMETER;
-                used = (ULONG)(len * sizeof(WCHAR));
-                if (used && !tt_peek_copy(wbuf, p, used)) return ST_INVALID_PARAMETER;
-                wbuf[len] = 0;
+                std::u16string hw;
+                bool oom = false;
+                if (!tt_peek_guest_wstr((const WCHAR *)p, hw, false, &oom))
+                    return oom ? ST_NO_MEMORY : ST_INVALID_PARAMETER;
+                ULONG used = hw.size() > (size_t)(UINT32_MAX / sizeof(WCHAR)) ? UINT32_MAX : (ULONG)(hw.size() * sizeof(WCHAR));
+                k->hash = hash_from_wname((const WCHAR *)hw.c_str(), used ? used : 2); k->hash_set = true;
             }
-            k->hash = hash_from_wname(wbuf, used ? used : 2); k->hash_set = true;
             if (!k->hash) return ST_NOT_SUPPORTED;
             break;
         }
@@ -1135,13 +1135,16 @@ static WINAPI NTSTATUS_ tt_BCryptImportKeyPair(void *alg, void *import_key, cons
     ref<cng_key> wk(import_key ? key_get(import_key) : nullptr);
     NTSTATUS_ st;
     cng_akey *k = nullptr;
+    std::u16string type_w;
+    bool type_ok = false, type_oom = false;
     if (!a || !a->d->asym) st = ST_INVALID_HANDLE;
     else if (import_key && !wk) st = ST_INVALID_HANDLE;
     else if (!out || !in || !type || !tt_mem_writable(out, sizeof *out) ||
-             !tt_safe_cwcsnlen(type, 128, nullptr) || (cbin && !tt_mem_readable(in, cbin))) st = ST_INVALID_PARAMETER;
+             !(type_ok = tt_peek_guest_wstr(type, type_w, false, &type_oom)) || (cbin && !tt_mem_readable(in, cbin)))
+        st = type_oom ? ST_NO_MEMORY : ST_INVALID_PARAMETER;
     else if (wk) st = ST_NOT_SUPPORTED;
     else {
-        if (!(st = import_pair(a, type, &k, in, cbin, flags))) {
+        if (!(st = import_pair(a, (const WCHAR *)type_w.c_str(), &k, in, cbin, flags))) {
             obj_ref(a); k->prov = a;
             publish(k, MAGIC_AKEY);
             *out = k;
@@ -1152,7 +1155,7 @@ static WINAPI NTSTATUS_ tt_BCryptImportKeyPair(void *alg, void *import_key, cons
         static unsigned bc_imp_n[64];
         if (tt_trace_budget(&bc_imp_n[(unsigned)st % 64], "BCryptImportKeyPair"))
             TT_TRACE("BCryptImportKeyPair(%s, %s, %u bytes) -> %#x\n", a ? a->d->name : "?",
-                     (type && tt_safe_cwcsnlen(type, 128, nullptr)) ? wstr8(type).c_str() : "?", cbin, (unsigned)st);
+                     (type_ok || (type && tt_peek_guest_wstr(type, type_w))) ? wstr8((const WCHAR *)type_w.c_str()).c_str() : "?", cbin, (unsigned)st);
     }
     obj_put(a);
     return st;
@@ -1389,9 +1392,12 @@ static bool aes_wrap(cng_key *kek, bool wrap, const BYTE *in, size_t n, std::vec
 }
 static WINAPI NTSTATUS_ tt_BCryptExportKey(void *key, void *export_key, const WCHAR *type, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
 {
-    if (!type || !res || !tt_safe_cwcsnlen(type, 128, nullptr) || !tt_mem_writable(res, sizeof *res) ||
+    std::u16string type_w;
+    bool oom = false;
+    if (!type || !res || !tt_peek_guest_wstr(type, type_w, false, &oom) || !tt_mem_writable(res, sizeof *res) ||
         (out && cb && !tt_mem_writable(out, cb)))
-        return ST_INVALID_PARAMETER;
+        return oom ? ST_NO_MEMORY : ST_INVALID_PARAMETER;
+    const WCHAR *tname = (const WCHAR *)type_w.c_str();
     std::vector<unsigned char> v;
     NTSTATUS_ st;
     ref<cng_akey> ak(akey_get(key));
@@ -1402,10 +1408,10 @@ static WINAPI NTSTATUS_ tt_BCryptExportKey(void *key, void *export_key, const WC
     else if (ak) {
         if (!ak->finalized) st = ST_INVALID_HANDLE;
         else if (wk) st = ST_NOT_SUPPORTED;
-        else st = export_akey(ak.get(), type, v);
+        else st = export_akey(ak.get(), tname, v);
     }
     else if (sk->d->cls != CLS_CIPHER) st = ST_NOT_SUPPORTED;
-    else if (blob_is(type, "KeyDataBlob")) {   /* BCRYPT_KEY_DATA_BLOB_HEADER: 'KDBM', version 1, key length */
+    else if (blob_is(tname, "KeyDataBlob")) {   /* BCRYPT_KEY_DATA_BLOB_HEADER: 'KDBM', version 1, key length */
         ULONG hdr[3] = { 0x4d42444b, 1, (ULONG)sk->key.size() };
         v.assign((unsigned char *)hdr, (unsigned char *)hdr + 12); v.insert(v.end(), sk->key.begin(), sk->key.end());
         st = ST_OK;
@@ -1415,7 +1421,7 @@ static WINAPI NTSTATUS_ tt_BCryptExportKey(void *key, void *export_key, const WC
             OPENSSL_cleanse(v.data(), v.size());
             v = std::move(wrapped);
         }
-    } else if (blob_is(type, "OpaqueKeyBlob")) {   /* only this implementation reads it back: magic, version, algorithm, mode, key */
+    } else if (blob_is(tname, "OpaqueKeyBlob")) {   /* only this implementation reads it back: magic, version, algorithm, mode, key */
         ULONG hdr[5] = { 0x4b505454 /* "TTPK" */, 1, (ULONG)(sk->d - cng_algs), (ULONG)sk->mode, (ULONG)sk->key.size() };
         v.assign((unsigned char *)hdr, (unsigned char *)hdr + 20); v.insert(v.end(), sk->key.begin(), sk->key.end());
         st = ST_OK;
@@ -1425,7 +1431,7 @@ static WINAPI NTSTATUS_ tt_BCryptExportKey(void *key, void *export_key, const WC
             OPENSSL_cleanse(v.data(), v.size());
             v = std::move(wrapped);
         }
-    } else if (blob_is(type, "Rfc3565KeyWrapBlob")) {   /* BCRYPT_AES_WRAP_KEY_BLOB: the key wrapped with an AES key */
+    } else if (blob_is(tname, "Rfc3565KeyWrapBlob")) {   /* BCRYPT_AES_WRAP_KEY_BLOB: the key wrapped with an AES key */
         if (!wk) st = ST_INVALID_PARAMETER;
         else if (wk->d->cipher != C_AES) st = ST_NOT_SUPPORTED;
         else if (sk->key.size() % 8 || sk->key.size() < 16) st = ST_INVALID_PARAMETER;
@@ -1437,7 +1443,7 @@ static WINAPI NTSTATUS_ tt_BCryptExportKey(void *key, void *export_key, const WC
         extern bool tt_trace_budget(unsigned *n, const char *what);
         static unsigned bc_exp_n[64];
         if (tt_trace_budget(&bc_exp_n[(unsigned)st % 64], "BCryptExportKey"))
-            TT_TRACE("BCryptExportKey(%s, %s, %u) -> %#x (%u bytes)\n", ak ? ak->alg.c_str() : sk ? sk->d->name : "?", wstr8(type).c_str(), cb, (unsigned)st, res ? *res : 0);
+            TT_TRACE("BCryptExportKey(%s, %s, %u) -> %#x (%u bytes)\n", ak ? ak->alg.c_str() : sk ? sk->d->name : "?", wstr8(tname).c_str(), cb, (unsigned)st, res ? *res : 0);
     }
     return st;
 }
@@ -1450,11 +1456,14 @@ static WINAPI NTSTATUS_ tt_BCryptImportKey(void *alg, void *import_key, const WC
     if (a->d->cls != CLS_CIPHER) return ST_NOT_SUPPORTED;
     ref<cng_key> wk(import_key ? key_get(import_key) : nullptr);
     if (import_key && !wk) return ST_INVALID_HANDLE;
+    std::u16string type_w;
+    bool oom = false;
     if (!out || !in || !type || !tt_mem_writable(out, sizeof *out) ||
-        !tt_safe_cwcsnlen(type, 128, nullptr) || (cbin && !tt_mem_readable(in, cbin)))
-        return ST_INVALID_PARAMETER;
+        !tt_peek_guest_wstr(type, type_w, false, &oom) || (cbin && !tt_mem_readable(in, cbin)))
+        return oom ? ST_NO_MEMORY : ST_INVALID_PARAMETER;
+    const WCHAR *tname = (const WCHAR *)type_w.c_str();
     std::vector<unsigned char> secret;
-    if (blob_is(type, "KeyDataBlob")) {
+    if (blob_is(tname, "KeyDataBlob")) {
         BYTE *src = in; ULONG cbsrc = cbin;
         if (wk) {
             NTSTATUS_ wst = sym_wrap_blob(wk.get(), false, in, cbin, secret);
@@ -1471,7 +1480,7 @@ static WINAPI NTSTATUS_ tt_BCryptImportKey(void *alg, void *import_key, const WC
         if (!secret.empty()) OPENSSL_cleanse(secret.data(), secret.size());
         return st;
     }
-    if (blob_is(type, "OpaqueKeyBlob")) {
+    if (blob_is(tname, "OpaqueKeyBlob")) {
         BYTE *src = in; ULONG cbsrc = cbin;
         if (wk) {
             NTSTATUS_ wst = sym_wrap_blob(wk.get(), false, in, cbin, secret);
@@ -1683,11 +1692,14 @@ static NTSTATUS_ derive(cng_secret *s, const WCHAR *kdf, const bc_buffer_desc *p
 }
 static WINAPI NTSTATUS_ tt_BCryptDeriveKey(void *secret, const WCHAR *kdf, void *params, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
 {
-    if (!kdf || !res || !tt_safe_cwcsnlen(kdf, 128, nullptr) || !tt_mem_writable(res, sizeof *res) ||
+    std::u16string kdf_w;
+    bool oom = false;
+    if (!kdf || !res || !tt_peek_guest_wstr(kdf, kdf_w, false, &oom) || !tt_mem_writable(res, sizeof *res) ||
         (out && cb && !tt_mem_writable(out, cb)))
-        return ST_INVALID_PARAMETER;
+        return oom ? ST_NO_MEMORY : ST_INVALID_PARAMETER;
+    const WCHAR *kdf_name = (const WCHAR *)kdf_w.c_str();
     ref<cng_secret> s(obj_get<cng_secret>(secret, MAGIC_SECRET));
-    NTSTATUS_ st = !s ? ST_INVALID_HANDLE : derive(s.get(), kdf, (const bc_buffer_desc *)params, out, cb, res, flags);
+    NTSTATUS_ st = !s ? ST_INVALID_HANDLE : derive(s.get(), kdf_name, (const bc_buffer_desc *)params, out, cb, res, flags);
     if (__builtin_expect(tt_debug, 0)) {   /* the parameter list: buffer types and sizes, the hash name; no key material */
         std::string pl;
         const bc_buffer_desc *d = (const bc_buffer_desc *)params;
@@ -1699,19 +1711,17 @@ static WINAPI NTSTATUS_ tt_BCryptDeriveKey(void *secret, const WCHAR *kdf, void 
                 for (ULONG i = 0; i < cnt; i++) {
                     char b[96];
                     const bc_buffer &x = xb[i];
-                    size_t wlen = 0;
-                    WCHAR wtmp[65] = {};
+                    std::u16string hw;
                     if (x.BufferType == KDF_HASH_ALGORITHM && x.pvBuffer &&
-                        tt_safe_cwcsnlen((const WCHAR *)x.pvBuffer, 64, &wlen) &&
-                        tt_peek_copy(wtmp, x.pvBuffer, wlen * sizeof(WCHAR)))
-                        snprintf(b, sizeof b, " [hash %s]", wstr8(wtmp).c_str());
+                        tt_peek_guest_wstr((const WCHAR *)x.pvBuffer, hw))
+                        snprintf(b, sizeof b, " [hash %s]", wstr8((const WCHAR *)hw.c_str()).c_str());
                     else
                         snprintf(b, sizeof b, " [type %u, %u bytes]", x.BufferType, x.cbBuffer);
                     pl += b;
                 }
             }
         }
-        TT_TRACE("BCryptDeriveKey(%s,%s flags %#x, %u) -> %#x (%u bytes)\n", wstr8(kdf).c_str(), pl.c_str(), flags, cb, (unsigned)st, *res);
+        TT_TRACE("BCryptDeriveKey(%s,%s flags %#x, %u) -> %#x (%u bytes)\n", wstr8(kdf_name).c_str(), pl.c_str(), flags, cb, (unsigned)st, *res);
     }
     return st;
 }

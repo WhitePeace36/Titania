@@ -3171,7 +3171,7 @@ static WINAPI NTSTATUS_ tt_BCryptSetAuditingInterface(void *auditing_iface)
 }
 
 /* bcrypt.dll's primitive provider interface getters: the bcryptprimitives tables (crypto.cpp) */
-extern "C" NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out);
+extern "C" WINAPI NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out);
 static WINAPI NTSTATUS_ tt_GetCipherInterface(const WCHAR *, const WCHAR *alg, void **tbl, ULONG) { return tt_bcp_get_interface(1, alg, tbl); }
 static WINAPI NTSTATUS_ tt_GetHashInterface(const WCHAR *, const WCHAR *alg, void **tbl, ULONG) { return tt_bcp_get_interface(2, alg, tbl); }
 static WINAPI NTSTATUS_ tt_GetAsymmetricEncryptionInterface(const WCHAR *, const WCHAR *alg, void **tbl, ULONG) { return tt_bcp_get_interface(3, alg, tbl); }

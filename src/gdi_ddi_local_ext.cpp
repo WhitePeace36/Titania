@@ -2051,7 +2051,7 @@ static WINAPI UINT tt_GdiWinWatchGetClipList(HANDLE hWW, RECT *prc, UINT size, v
  * 3. Client-Side Local Handle Conversion / Cache Helpers (26 exports)
  * ============================================================================ */
 
-static HGDIOBJ validate_gdi_handle_type(HGDIOBJ h, int type)
+static WINAPI HGDIOBJ validate_gdi_handle_type(HGDIOBJ h, int type)
 {
     if (!h) {
         tt_set_last_error(ERROR_INVALID_HANDLE);

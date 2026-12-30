@@ -29,6 +29,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/same_stack.h"
 #include "util/unwind_undo.h"
 #include <limits.h>
@@ -297,10 +298,23 @@ static const cxx_type_info *find_caught_type(const cxx_exception_type *exc, cons
         if (!tv.type_info) continue;
         if (cb->type_info != tv.type_info) {
             size_t l1 = 0, l2 = 0;
-            if (!tt_safe_cstrnlen(tv.type_info->mangled, 4096, &l1) ||
-                !tt_safe_cstrnlen(cb->type_info->mangled, 4096, &l2) ||
-                l1 != l2 || memcmp(cb->type_info->mangled, tv.type_info->mangled, l1))
+            if (!tt_peek_len(tv.type_info->mangled, &l1) ||
+                !tt_peek_len(cb->type_info->mangled, &l2) ||
+                l1 != l2)
                 continue;
+            bool eq = true;
+            for (size_t off = 0; off < l1; ) {
+                size_t chunk = (l1 - off) < 64 ? (l1 - off) : 64;
+                char b1[64], b2[64];
+                if (!tt_peek_copy(b1, tv.type_info->mangled + off, chunk) ||
+                    !tt_peek_copy(b2, cb->type_info->mangled + off, chunk) ||
+                    memcmp(b1, b2, chunk)) {
+                    eq = false;
+                    break;
+                }
+                off += chunk;
+            }
+            if (!eq) continue;
         }
         /* a const/volatile object cannot bind to a less qualified catch */
         if ((cb->flags & TYPE_FLAG_CONST) < (ev.flags & TYPE_FLAG_CONST)) continue;

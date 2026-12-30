@@ -18,6 +18,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/keep_errno.h"
 #include "util/read_once.h"
 #include "nt_io.h"
@@ -879,10 +880,8 @@ static std::string luid_name(uint64_t luid)
 static WINAPI DWORD tt_if_nametoindex(const char *name)
 {
     tt::KeepErrno keep_errno;
-    size_t len = 0;
-    if (!name || !tt_safe_cstrnlen(name, 4096, &len) || !len) return 0;
-    std::string local(len, '\0');
-    if (!tt_peek_copy(&local[0], name, len)) return 0;
+    std::string local;
+    if (!name || !tt_peek_guest_astr(name, local) || local.empty()) return 0;
     for (const ifc &i : interfaces())
         if (luid_name(luid_of(i)) == local) return i.index;
     return if_nametoindex(local.c_str());
@@ -968,10 +967,9 @@ static WINAPI DWORD tt_ConvertInterfaceNameToLuidA(const char *name, ULONG64 *lu
 {
     if (!name) return 123 /* ERROR_INVALID_NAME */;
     if (!luid || !tt_mem_writable(luid, sizeof *luid)) return ERR_INVALID_PARAMETER;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(name, 4096, &len)) return ERR_INVALID_PARAMETER;
-    std::string local(len, '\0');
-    if (len && !tt_peek_copy(&local[0], name, len)) return ERR_INVALID_PARAMETER;
+    std::string local;
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, local, false, &oom)) return oom ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
     return match_if_name(local.c_str(), luid);
 }
 static WINAPI DWORD tt_ConvertInterfaceNameToLuidW(const WCHAR *name, ULONG64 *luid)
@@ -982,11 +980,10 @@ static WINAPI DWORD tt_ConvertInterfaceNameToLuidW(const WCHAR *name, ULONG64 *l
         if (!tt_poke_copy(luid, &zero, sizeof zero)) return ERR_INVALID_PARAMETER;
         return 123 /* ERROR_INVALID_NAME */;
     }
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(name, 4096, &len)) return ERR_INVALID_PARAMETER;
-    std::vector<WCHAR> wbuf(len + 1, 0);
-    if (len && !tt_peek_copy(wbuf.data(), name, len * sizeof(WCHAR))) return ERR_INVALID_PARAMETER;
-    tt::U8 n(wbuf.data());
+    std::u16string wbuf;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, wbuf, false, &oom)) return oom ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
+    tt::U8 n((const WCHAR *)wbuf.c_str());
     return match_if_name(n.c_str(), luid);
 }
 static WINAPI DWORD tt_ConvertInterfaceLuidToGuid(const ULONG64 *luid, IP_GUID *g)
@@ -2529,10 +2526,12 @@ static WINAPI DWORD tt_GetIfEntry(MIB_IFROW_ *row)
 }
 static WINAPI DWORD tt_GetAdapterIndex(const WCHAR *name, ULONG *idx)
 {
-    size_t nlen = 0;
-    if (!name || !idx || !tt_mem_writable(idx, sizeof *idx) || !tt_safe_cwcsnlen(name, 4096, &nlen)) return ERR_INVALID_PARAMETER;
+    std::u16string wname;
+    bool oom = false;
+    if (!name || !idx || !tt_mem_writable(idx, sizeof *idx) || !tt_peek_guest_wstr(name, wname, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
-    tt::U8 n(name);
+    tt::U8 n((const WCHAR *)wname.c_str());
     std::vector<ifc> list = interfaces();
     for (const ifc &i : list)
         if (!strcasecmp(n.c_str(), tcpip_name(i).c_str()) || !strcasecmp(n.c_str(), guid_str(guid_of(i.name)).c_str())) {
@@ -3460,13 +3459,15 @@ static bool parse_ipv4_cidr_host(const std::string &h, in_addr *out)
 }
 static WINAPI DWORD tt_ParseNetworkString(const WCHAR *str, DWORD types, NET_ADDRESS_INFO_W *info, USHORT *port_out, BYTE *prefix_out)
 {
-    size_t slen = 0;
-    if (!str || !tt_safe_cwcsnlen(str, 4096, &slen)) return ERR_INVALID_PARAMETER;
+    std::u16string wstr;
+    bool oom = false;
+    if (!str || !tt_peek_guest_wstr(str, wstr, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
     if ((info && !tt_mem_writable(info, sizeof *info)) ||
         (port_out && !tt_mem_writable(port_out, sizeof *port_out)) ||
         (prefix_out && !tt_mem_writable(prefix_out, sizeof *prefix_out)))
         return ERR_INVALID_PARAMETER;
-    tt::U8 u(str);
+    tt::U8 u((const WCHAR *)wstr.c_str());
     std::string s = u.c_str();
     NET_ADDRESS_INFO_W r; memset(&r, 0, sizeof r);
     unsigned port = 0, prefix = 0xFF;
@@ -5113,10 +5114,10 @@ bool local_addr_matches_if(const ifc &i, int fam, const uint8_t *addr)
 DWORD check_remote_server(const WCHAR *server)
 {
     if (!server) return NO_ERROR_;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(server, 512, &len)) return ERR_INVALID_PARAMETER;
-    if (len == 0) return NO_ERROR_;
-    std::u16string u16((const char16_t *)server, len);
+    std::u16string u16;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(server, u16, false, &oom)) return oom ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
+    if (u16.empty()) return NO_ERROR_;
     std::string u8 = tt::U8((const WCHAR *)u16.c_str()).c_str();
     const char *s = u8.c_str();
     while (*s == '\\') s++;
@@ -5297,10 +5298,7 @@ static WINAPI DWORD tt_SetNetworkInformation(const IP_GUID *net_guid, DWORD comp
 {
     if (!net_guid || !tt_mem_readable(net_guid, sizeof *net_guid)) return ERR_INVALID_PARAMETER;
     if (compartment_id == 0) return ERR_INVALID_PARAMETER;
-    if (name) {
-        size_t nlen = 0;
-        if (!tt_safe_wcsnlen(name, 256, &nlen)) return ERR_INVALID_PARAMETER;
-    }
+    if (name && !tt_peek_len(name, nullptr)) return ERR_INVALID_PARAMETER;
     if (compartment_id != 1) return ERR_NOT_FOUND;
     IP_GUID want; memcpy(&want, net_guid, sizeof want);
     for (const ifc &i : interfaces()) {
@@ -5403,10 +5401,10 @@ static WINAPI DWORD tt_ConvertRemoteInterfaceAliasToLuid(const WCHAR *server, co
 {
     DWORD r = check_remote_server(server);
     if (r) return r;
-    size_t alen = 0;
-    if (!alias || !luid || !tt_safe_wcsnlen(alias, 512, &alen) || alen >= 512 || !tt_mem_writable(luid, sizeof *luid))
-        return ERR_INVALID_PARAMETER;
-    std::u16string u16((const char16_t *)alias, alen);
+    std::u16string u16;
+    bool oom = false;
+    if (!alias || !luid || !tt_peek_guest_wstr(alias, u16, false, &oom) || !tt_mem_writable(luid, sizeof *luid))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
     return tt_ConvertInterfaceAliasToLuid((const WCHAR *)u16.c_str(), luid);
 }
 
@@ -5530,11 +5528,13 @@ static WINAPI DWORD tt_SetPerTcp6ConnectionStats(const BYTE *row, ULONG ver, BYT
 static WINAPI DWORD tt_NhGetGuidFromInterfaceName(const WCHAR *name, IP_GUID *guid, DWORD b_cache, DWORD b_refresh)
 {
     (void)b_cache; (void)b_refresh;
-    size_t len = 0;
-    if (!name || !guid || !tt_safe_wcsnlen(name, 260, &len) || len == 0 || !tt_mem_writable(guid, sizeof(IP_GUID)))
-        return ERR_INVALID_PARAMETER;
+    std::u16string wname;
+    bool oom = false;
+    if (!name || !guid || !tt_peek_guest_wstr(name, wname, false, &oom) || wname.empty() || !tt_mem_writable(guid, sizeof(IP_GUID)))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
     std::string a;
-    for (size_t i = 0; i < len; i++) a.push_back((char)(name[i] & 0x7Fu));
+    if (!tt::try_str_reserve(a, wname.size())) return ERROR_NOT_ENOUGH_MEMORY;
+    for (char16_t ch : wname) a.push_back((char)(ch & 0x7Fu));
     for (const ifc &i : interfaces()) {
         if (strcasecmp(i.name.c_str(), a.c_str()) == 0) {
             *guid = guid_of(i.name);
@@ -5624,12 +5624,12 @@ static WINAPI DWORD tt_NotifyRouteChangeEx(HANDLE *h, void *ov, BOOL ex) { (void
 static WINAPI DWORD tt_SetAdapterIpAddress(char *guid, DWORD dhcp, DWORD ip, DWORD mask, DWORD gw)
 {
     (void)gw;
-    size_t glen = 0;
-    if (!guid || !tt_safe_cstrnlen(guid, 256, &glen) || glen == 0)
-        return ERR_INVALID_PARAMETER;
+    std::string needle;
+    bool oom = false;
+    if (!guid || !tt_peek_guest_astr(guid, needle, false, &oom) || needle.empty())
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
     if (!dhcp && (ip == 0 || mask == 0))
         return ERR_INVALID_PARAMETER;
-    std::string needle(guid, glen);
     for (const ifc &i : interfaces()) {
         std::string gs = guid_str(guid_of(i.name));
         if (!strcasecmp(needle.c_str(), gs.c_str()) || !strcasecmp(needle.c_str(), i.name.c_str()))

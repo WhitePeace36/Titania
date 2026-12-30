@@ -12,6 +12,7 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/unwind_undo.h"
 #include "util/try_alloc.h"
 #include "util/com_cold.h"
@@ -3186,9 +3187,10 @@ static WINAPI void tt_cm_ServiceMain(DWORD argc, LPWSTR *argv)
 {
     const WCHAR *name = (const WCHAR *)u"CoreMessagingRegistrar";
     if (argc) {
+        void *arg0p = nullptr;
         size_t n = 0;
-        if (!argv || !tt_mem_readable(argv, sizeof(*argv)) || !argv[0] || !tt_safe_cwcsnlen(argv[0], 256, &n) || !n) return;
-        name = argv[0];
+        if (!argv || !tt_peek_ptr(argv, &arg0p) || !arg0p || !tt_peek_len((const WCHAR *)arg0p, &n) || !n) return;
+        name = (const WCHAR *)arg0p;
     }
     auto reg_ctrl = cm_api<void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *)>(
         "advapi32", "RegisterServiceCtrlHandlerExW");

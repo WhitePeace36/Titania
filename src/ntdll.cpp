@@ -39,6 +39,7 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "util/win_path.h"
 #include "util/endian.h"
 #include "util/open_eintr.h"
+#include "util/readlink_str.h"
 #include "util/ascii.h"
 #include "module_lookup.h"
 #include "proclist.h"
@@ -3768,13 +3769,13 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             uint64_t ct = pi.create_time || pi.kernel ? pi.create_time : now_ft;   /* (Idle's is 0, as on Windows) */
             proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, ct, shown(wide(pi.image.c_str())), {}, pi.kernel, 8 };
             if (pr.name.empty() && !pi.kernel) {
-                char cpath[64], cbuf[64] = {};
+                char cpath[64];
                 snprintf(cpath, sizeof cpath, "/proc/%u/comm", (unsigned)pi.pid);
                 if (FILE *cf = fopen(cpath, "re")) {
-                    if (fgets(cbuf, sizeof cbuf, cf)) {
-                        size_t cl = strlen(cbuf);
-                        while (cl && (cbuf[cl - 1] == '\n' || cbuf[cl - 1] == '\r')) cbuf[--cl] = 0;
-                        if (cl && strncasecmp(cbuf, "titania", 7) != 0) pr.name = wide(cbuf);
+                    std::string cbuf;
+                    if (tt_getline_str(cf, cbuf)) {
+                        while (!cbuf.empty() && (cbuf.back() == '\n' || cbuf.back() == '\r')) cbuf.pop_back();
+                        if (!cbuf.empty() && strncasecmp(cbuf.c_str(), "titania", 7) != 0) pr.name = wide(cbuf.c_str());
                     }
                     fclose(cf);
                 }
@@ -8031,22 +8032,17 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
                         FILE *fp = fdopen(mfd, "r");
                         if (!fp) close(mfd);
                         else {
-                            char line[256];
-                            bool at_bol = true;
-                            while (fgets(line, sizeof line, fp)) {
-                                if (at_bol) {
-                                    unsigned long long lo = 0, hi = 0;
-                                    char perms[8] = {};
-                                    if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) == 3 &&
-                                        perms[0] == '-' && perms[1] == '-' && perms[2] == '-' &&
-                                        lo < hi && lo <= UINTPTR_MAX) {
-                                        uintptr_t ehi = hi > (unsigned long long)UINTPTR_MAX ? UINTPTR_MAX : (uintptr_t)hi;
-                                        if (tt::try_vec_grow(none_vmas, none_vmas.size() + 1))
-                                            none_vmas.push_back({ (uintptr_t)lo, ehi });
-                                    }
+                            std::string line;
+                            while (tt_getline_str(fp, line)) {
+                                unsigned long long lo = 0, hi = 0;
+                                char perms[8] = {};
+                                if (sscanf(line.c_str(), "%llx-%llx %7s", &lo, &hi, perms) == 3 &&
+                                    perms[0] == '-' && perms[1] == '-' && perms[2] == '-' &&
+                                    lo < hi && lo <= UINTPTR_MAX) {
+                                    uintptr_t ehi = hi > (unsigned long long)UINTPTR_MAX ? UINTPTR_MAX : (uintptr_t)hi;
+                                    if (tt::try_vec_grow(none_vmas, none_vmas.size() + 1))
+                                        none_vmas.push_back({ (uintptr_t)lo, ehi });
                                 }
-                                size_t sl = strlen(line);
-                                at_bol = (sl == 0 || line[sl - 1] == '\n');
                             }
                             fclose(fp);
                         }

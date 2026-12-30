@@ -20,6 +20,7 @@
  */
 #include "crypt_cmsg_internal.h"
 #include "util/code_ptr.h"
+#include "util/guest_probe.h"
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include <new>
@@ -67,7 +68,7 @@ bytes attrs_der(const std::vector<attr_t> &attrs, BYTE tag)
     return set_of(items, tag);
 }
 bytes octets_der(const BYTE *d, size_t n) { bytes o; der_put(o, 0x04, d, n); return o; }
-bool oid_ok(const char *oid) { bytes c; return oid && tt_safe_cstrnlen(oid, 256, nullptr) && oid_encode(oid, c); }
+bool oid_ok(const char *oid) { std::string s; bytes c; return oid && tt_peek_guest_astr(oid, s) && oid_encode(s.c_str(), c); }
 
 /* reading */
 bool read_algid(const tlv &t, algid_t &a, DWORD *err)

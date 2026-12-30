@@ -188,12 +188,13 @@ void collect_aia_urls(AUTHORITY_INFO_ACCESS *aia, int want_nid, UrlCollection &o
 
 bool ext_oid_eq(const EXT &ex, const char *want_oid)
 {
+    if (!ex.pszObjId) return false;
     size_t wlen = strlen(want_oid);
     size_t olen = 0;
-    if (!ex.pszObjId || !tt_safe_cstrnlen(ex.pszObjId, 128, &olen) || olen != wlen) return false;
-    char buf[129];
-    if (!tt_peek_copy(buf, ex.pszObjId, olen + 1)) return false;
-    return memcmp(buf, want_oid, olen) == 0 && buf[olen] == 0;
+    if (!tt_peek_len(ex.pszObjId, &olen) || olen != wlen) return false;
+    std::string buf;
+    if (!tt::try_str_reset_resize(buf, olen + 1) || !tt_peek_copy(&buf[0], ex.pszObjId, olen + 1)) return false;
+    return memcmp(buf.data(), want_oid, olen) == 0 && buf[olen] == 0;
 }
 
 bool fits_long_len(size_t n)

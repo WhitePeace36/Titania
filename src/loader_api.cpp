@@ -21,6 +21,7 @@ static TT_COLD_FN HMODULE ldr_load_dll_via_hook(LPCWSTR name, HANDLE f, DWORD fl
 #include "util/traced.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/guest_array.h"
 #include "util/guest_raise.h"
 #include "util/code_ptr.h"
@@ -2893,7 +2894,7 @@ static LONG_PTR WINAPI delay_failed_proc(void) { tt_set_last_error(ERROR_PROC_NO
 static WINAPI void *tt_DelayLoadFailureHook(LPCSTR dll, LPCSTR proc)
 {
     size_t n = 0;
-    if ((dll && !tt_safe_cstrnlen(dll, 4096, &n)) || (((uintptr_t)proc >> 16) && !tt_safe_cstrnlen(proc, 4096, &n)))
+    if ((dll && !tt_peek_len(dll, &n)) || (((uintptr_t)proc >> 16) && !tt_peek_len(proc, &n)))
         return nullptr;
     if ((uintptr_t)proc >> 16) TT_TRACE("delay load failed: %s!%s\n", dll ? dll : "(null)", proc);
     else TT_TRACE("delay load failed: %s!#%u\n", dll ? dll : "(null)", (unsigned)(uintptr_t)proc);
@@ -2981,7 +2982,7 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
         return nullptr;
     size_t dll_len = 0;
     const char *dll_name = (const char *)dll_addr;
-    if (!tt_safe_cstrnlen(dll_name, 4096, &dll_len)) return nullptr;
+    if (!tt_peek_len(dll_name, &dll_len) || dll_len == SIZE_MAX) return nullptr;
     tt::guest_array<char, 256> dll_snap(dll_len + 1);
     if (!dll_snap.p || !tt_peek_copy(dll_snap.p, dll_name, dll_len)) return nullptr;
     dll_snap.p[dll_len] = '\0';
@@ -2993,7 +2994,7 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
         size_t plen = 0;
         uintptr_t name_off = (uintptr_t)(DWORD)n + 2;
         uintptr_t name_addr = b + name_off;
-        if (name_off < 2 || name_addr < b || !tt_safe_cstrnlen((const char *)name_addr, 4096, &plen))
+        if (name_off < 2 || name_addr < b || !tt_peek_len((const char *)name_addr, &plen))
             return nullptr;
         char head[8] = {};
         if (!tt_peek_copy(head, (const void *)name_addr, plen < 7 ? plen : 7)) return nullptr;

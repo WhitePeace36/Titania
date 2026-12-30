@@ -4063,15 +4063,15 @@ static WINAPI HRESULT tt_MFIsLocallyRegisteredMimeType(const WCHAR *mime, BOOL *
 {
     if (!reg || !tt_mem_writable(reg, sizeof *reg)) return E_POINTER;
     *reg = FALSE;
-    size_t n = 0;
-    if (!mime || !tt_safe_cwcsnlen(mime, 4096, &n)) return E_POINTER;
-    if (!n) return S_OK;   /* an extension-only handler has no MIME type: "" names none */
-    std::vector<WCHAR> mcopy(mime, mime + n);
+    std::u16string mcopy;
+    bool oom = false;
+    if (!mime || !tt_peek_guest_wstr(mime, mcopy, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+    if (mcopy.empty()) return S_OK;   /* an extension-only handler has no MIME type: "" names none */
     BOOL found = FALSE;
     {
         tt::ScopedLock l(local_handlers_lock);
         for (const auto &h : local_bytestream_handlers)
-            if (wstr_ieq(h.mime.data(), h.mime.size(), mcopy.data(), n)) { found = TRUE; break; }
+            if (wstr_ieq(h.mime.data(), h.mime.size(), (const WCHAR *)mcopy.data(), mcopy.size())) { found = TRUE; break; }
     }
     *reg = found;
     return S_OK;
@@ -4080,16 +4080,17 @@ static WINAPI HRESULT tt_MFIsLocallyRegisteredSchemeHandler(const WCHAR *scheme,
 {
     if (!reg || !tt_mem_writable(reg, sizeof *reg)) return E_POINTER;
     *reg = FALSE;
-    size_t n = 0;
-    if (!scheme || !tt_safe_cwcsnlen(scheme, 4096, &n)) return E_POINTER;
-    if (n && scheme[n - 1] == ':') n--;   /* registered without the colon */
+    std::u16string scopy;
+    bool oom = false;
+    if (!scheme || !tt_peek_guest_wstr(scheme, scopy, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+    size_t n = scopy.size();
+    if (n && scopy[n - 1] == u':') n--;   /* registered without the colon */
     if (!n) return S_OK;
-    std::vector<WCHAR> scopy(scheme, scheme + n);
     BOOL found = FALSE;
     {
         tt::ScopedLock l(local_handlers_lock);
         for (const auto &h : local_scheme_handlers)
-            if (wstr_ieq(h.scheme.data(), h.scheme.size(), scopy.data(), n)) { found = TRUE; break; }
+            if (wstr_ieq(h.scheme.data(), h.scheme.size(), (const WCHAR *)scopy.data(), n)) { found = TRUE; break; }
     }
     *reg = found;
     return S_OK;

@@ -607,14 +607,19 @@ cng_hash *hash_get(void *h)
 static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *)) || !tt_poke(out, (void *)nullptr)) return ST_INVALID_PARAMETER;
-    if (!id || !tt_safe_cwcsnlen(id, 256, nullptr) || !*id) return ST_INVALID_PARAMETER;
+    std::u16string id_w;
+    bool oom = false;
+    if (!id || !tt_peek_guest_wstr(id, id_w, false, &oom) || id_w.empty())
+        return oom ? ST_NO_MEMORY : ST_INVALID_PARAMETER;
     /* the primitive provider is the only one: "Microsoft Primitive Provider" (or NULL) */
     if (impl) {
-        if (!tt_safe_cwcsnlen(impl, 256, nullptr)) return ST_INVALID_PARAMETER;
-        if (*impl && !wieq(impl, "Microsoft Primitive Provider")) return ST_NOT_FOUND;
+        std::u16string impl_w;
+        if (!tt_peek_guest_wstr(impl, impl_w, false, &oom))
+            return oom ? ST_NO_MEMORY : ST_INVALID_PARAMETER;
+        if (!impl_w.empty() && !wieq((const WCHAR *)impl_w.c_str(), "Microsoft Primitive Provider")) return ST_NOT_FOUND;
     }
     /* other supported flags (BCRYPT_PROV_DISPATCH, BCRYPT_MULTI_FLAG) have no effect here */
-    std::string n = wstr8(id);
+    std::string n = wstr8((const WCHAR *)id_w.c_str());
     /* names are matched exactly as Windows does (case-insensitive is not documented, but apps rely on
      * the canonical spelling; the old code upper-cased) */
     const alg_desc *d = alg_find(n);
@@ -637,9 +642,11 @@ static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider(void **out, const WCHAR *
     if (tt_debug) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
         static unsigned bc_open_n[64];
-        if (tt_trace_budget(&bc_open_n[(unsigned)st % 64], "BCryptOpenAlgorithmProvider"))
+        if (tt_trace_budget(&bc_open_n[(unsigned)st % 64], "BCryptOpenAlgorithmProvider")) {
+            std::u16string id_w;
             TT_TRACE("BCryptOpenAlgorithmProvider(%s, flags %#x) -> %#x\n",
-                     (id && tt_safe_cwcsnlen(id, 256, nullptr)) ? wstr8(id).c_str() : "<bad>", flags, (unsigned)st);
+                     (id && tt_peek_guest_wstr(id, id_w)) ? wstr8((const WCHAR *)id_w.c_str()).c_str() : "<bad>", flags, (unsigned)st);
+        }
     }
     return st;
 }

@@ -8,6 +8,8 @@
 #include "crypt_int.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/wipe.h"
 #include <openssl/err.h>
@@ -194,9 +196,10 @@ static WINAPI BOOL tt_CryptSignCertificate(ULONG_PTR h, DWORD spec, DWORD enc, c
     ALGID a;
     memcpy(&a, alg, sizeof a);
     if (!a.pszObjId) return fail(NTE_BAD_ALGID_);
-    size_t oid_len = 0;
-    if (!tt_safe_cstrnlen(a.pszObjId, 256, &oid_len)) return fail(E_ACCESS_VIOLATION);
-    std::string oid(a.pszObjId, oid_len);
+    std::string oid;
+    bool oom = false;
+    if (!tt_peek_guest_astr(a.pszObjId, oid, false, &oom))
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_ACCESS_VIOLATION);
     if (enc && (enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
     if (n && (!tbs || !tt_mem_readable(tbs, n))) return fail(E_ACCESS_VIOLATION);
     if (!h && is_plain_hash_oid(oid.c_str())) {
@@ -278,7 +281,7 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
     ALGID alg_snap{};
     if (alg) {
         if (!tt_peek_copy(&alg_snap, alg, sizeof alg_snap)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        if (alg_snap.pszObjId && !tt_safe_cstrnlen(alg_snap.pszObjId, 256, nullptr))
+        if (alg_snap.pszObjId && !tt_peek_len(alg_snap.pszObjId, nullptr))
             return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
         if (alg_snap.Parameters.cbData && (!alg_snap.Parameters.pbData || !tt_mem_readable(alg_snap.Parameters.pbData, alg_snap.Parameters.cbData)))
             return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
@@ -310,7 +313,7 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
             if (!tt_peek_copy(ext_vec.data(), exts_snap.rgExtension, ext_bytes))
                 return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
             for (const EXT &e : ext_vec) {
-                if (!e.pszObjId || !tt_safe_cstrnlen(e.pszObjId, 256, nullptr))
+                if (!e.pszObjId || !tt_peek_len(e.pszObjId, nullptr))
                     return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
                 if (e.Value.cbData && (!e.Value.pbData || !tt_mem_readable(e.Value.pbData, e.Value.cbData)))
                     return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);

@@ -52,7 +52,12 @@ static inline bool peek_prop_name(const WCHAR *prop, WCHAR out[256], size_t *len
             return true;
         }
     }
-    return false;
+    size_t extra = 0;
+    if (!tt_peek_len(prop + 256, &extra)) return false;
+    out[0] = 0xFFFF;
+    out[1] = 0;
+    if (len_out) *len_out = 256 + extra;
+    return true;
 }
 static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_crypt_ms(bool enc, void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
 {
@@ -561,10 +566,10 @@ NTSTATUS_ set_alg_property(cng_alg *a, const WCHAR *prop, const BYTE *in, ULONG 
 
 static __attribute__((noinline, cold)) void trace_set_prop_cold(const WCHAR *prop, const BYTE *in, ULONG cb, NTSTATUS_ st)
 {
-    size_t plen = 0;
-    bool pok = prop && tt_safe_cwcsnlen(prop, 256, &plen);
+    std::u16string pw;
+    bool pok = prop && tt_peek_guest_wstr(prop, pw);
     bool str = in && cb >= 2 && !(cb & 1) && cb <= 512 && tt_mem_readable(in, cb) && !((const WCHAR *)in)[cb / 2 - 1];
-    TT_TRACE("BCryptSetProperty(%s, %s, %u bytes) -> %#x\n", pok ? wstr8(prop).c_str() : "<bad>", str ? wstr8((const WCHAR *)in).c_str() : "<binary>", cb, (unsigned)st);
+    TT_TRACE("BCryptSetProperty(%s, %s, %u bytes) -> %#x\n", pok ? wstr8((const WCHAR *)pw.c_str()).c_str() : "<bad>", str ? wstr8((const WCHAR *)in).c_str() : "<binary>", cb, (unsigned)st);
 }
 static NTSTATUS_ set_property(void *h, const WCHAR *prop, const BYTE *in, ULONG cb, ULONG flags)
 {
@@ -600,18 +605,21 @@ static NTSTATUS_ set_property(void *h, const WCHAR *prop, const BYTE *in, ULONG 
                 in_ptr = (const BYTE *)in_buf.data();
             }
         } else if (is(pname, "ChainingMode") || is(pname, "HkdfHashAlgorithm") || is(pname, "ECCCurveName") || is_psn) {
-            size_t slen = 0;
-            if (!tt_safe_cwcsnlen((const WCHAR *)in, is_psn ? 128 : 256, &slen)) return ST_INVALID_PARAMETER;
-            size_t nbytes = (slen + 1) * sizeof(WCHAR);
+            std::u16string sw;
+            bool oom = false;
+            if (!tt_peek_guest_wstr((const WCHAR *)in, sw, false, &oom))
+                return oom ? ST_NO_MEMORY : ST_INVALID_PARAMETER;
+            size_t slen = sw.size();
+            size_t nbytes = 0;
+            if (!tt::checked_add(slen, (size_t)1, &nbytes) || !tt::checked_mul(nbytes, sizeof(WCHAR), &nbytes) || nbytes > UINT32_MAX)
+                return ST_NO_MEMORY;
             if (nbytes <= sizeof in_sbo) {
                 in_sbo_len = nbytes;
-                if (slen && !tt_peek_copy(in_sbo, in, slen * sizeof(WCHAR))) return ST_INVALID_PARAMETER;
-                in_sbo[slen * 2] = 0; in_sbo[slen * 2 + 1] = 0;
+                memcpy(in_sbo, sw.c_str(), nbytes);
                 in_ptr = in_sbo;
                 in_cb = (ULONG)nbytes;
             } else {
-                WCHAR nul = 0;
-                if ((slen && !in_buf.append(in, slen * sizeof(WCHAR))) || !in_buf.append(&nul, sizeof nul))
+                if (!tt::can_alloc_hw(nbytes) || !in_buf.append(sw.c_str(), nbytes))
                     return ST_NO_MEMORY;
                 in_ptr = (const BYTE *)in_buf.data();
                 in_cb = (ULONG)in_buf.size();

@@ -25,6 +25,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/unwind_undo.h"
 #include <limits.h>
 #include <vector>
@@ -692,8 +693,8 @@ static WINAPI BOOL ord_s32_Link_AddExtraDataSection(ULONG_PTR a1)
 /* #211 Printers_GetPidl: returns a PIDL for the Printers folder or a named printer child (caller frees with ILFree). */
 static WINAPI void *ord_s32_Printers_GetPidl(const void *pidlParent, const WCHAR *pszName, ULONG_PTR, ULONG_PTR /* unknown */)
 {
-    size_t nlen = 0;
-    if (pszName && !tt_safe_cwcsnlen(pszName, 4096, &nlen)) return nullptr;
+    std::u16string name_snap;
+    if (pszName && !tt_peek_guest_wstr(pszName, name_snap)) return nullptr;
     if (pidlParent && !tt_shell::pidl_size(pidlParent)) return nullptr;
     void *base = nullptr;
     if (pidlParent) {
@@ -703,14 +704,27 @@ static WINAPI void *ord_s32_Printers_GetPidl(const void *pidlParent, const WCHAR
         auto special = TT_BUILTIN_FN("shell32", SHGetSpecialFolderLocation, HRESULT, HWND, int, void **);
         if (!special || special(nullptr, 0x04 /* CSIDL_PRINTERS */, &base) < 0) base = nullptr;
     }
-    if (!base || !pszName || !nlen) return base;
-    /* Build a child SHITEMID carrying the printer name and combine with the parent Printers PIDL. */
-    size_t item_bytes = 4 + (nlen + 1) * sizeof(WCHAR);
-    std::vector<BYTE> child(item_bytes + 2, 0);
+    if (!base || !pszName || name_snap.empty()) return base;
+    /* Build a child SHITEMID carrying the printer name (cb is a 16-bit SHITEMID wire field) and combine. */
+    size_t nlen = name_snap.size();
+    size_t item_bytes = 0;
+    if (!tt::checked_add(nlen, (size_t)1, &item_bytes) ||
+        !tt::checked_mul(item_bytes, sizeof(WCHAR), &item_bytes) ||
+        !tt::checked_add(item_bytes, (size_t)4, &item_bytes) ||
+        item_bytes > UINT16_MAX) {
+        if (auto il_free = TT_BUILTIN_FN("shell32", ILFree, void, void *)) il_free(base);
+        return nullptr;
+    }
+    std::vector<BYTE> child;
+    if (!tt::try_vec_grow(child, item_bytes + 2)) {
+        if (auto il_free = TT_BUILTIN_FN("shell32", ILFree, void, void *)) il_free(base);
+        return nullptr;
+    }
+    child.assign(item_bytes + 2, 0);
     uint16_t cb = (uint16_t)item_bytes;
     memcpy(child.data(), &cb, 2);
     child[2] = 0x32; /* Unicode item marker */
-    memcpy(child.data() + 4, pszName, nlen * sizeof(WCHAR));
+    memcpy(child.data() + 4, name_snap.data(), nlen * sizeof(WCHAR));
     auto comb = TT_BUILTIN_FN("shell32", ILCombine, void *, const void *, const void *);
     void *full = comb ? comb(base, child.data()) : nullptr;
     if (auto il_free = TT_BUILTIN_FN("shell32", ILFree, void, void *)) il_free(base);
@@ -765,7 +779,7 @@ static WINAPI LONG ord_s32_Printers_AddPrinterPropPages(const void *pPrinter, vo
     if (dwSize < sizeof(psh_hdr_w) || dwSize > 1024u || !tt_mem_writable(lpsh, dwSize)) return 0;
     psh_hdr_w hdr_snap = {};
     memcpy(&hdr_snap, lpsh, sizeof hdr_snap);
-    if (pPrinter && !tt_safe_cwcsnlen((const WCHAR *)pPrinter, 4096, nullptr)) return 0;
+    if (pPrinter && !tt_peek_len((const WCHAR *)pPrinter, nullptr)) return 0;
     auto create_psxa = TT_BUILTIN_FN("shell32", SHCreatePropSheetExtArray, HANDLE, HANDLE, const WCHAR *, UINT);
     auto add_psxa = TT_BUILTIN_FN("shell32", SHAddFromPropSheetExtArray, UINT, HANDLE, void *, LPARAM);
     auto destroy_psxa = TT_BUILTIN_FN("shell32", SHDestroyPropSheetExtArray, void, HANDLE);
