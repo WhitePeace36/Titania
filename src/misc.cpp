@@ -3596,17 +3596,19 @@ bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max)
 {
     return tt_open_thread_mic(pid, rights, max, 0);
 }
-static __attribute__((noinline, cold)) void trace_open_fail(DWORD pid, DWORD a)
+static __attribute__((noinline, cold)) void trace_open_fail(DWORD pid, DWORD a, int known_scope)
 {
     bool tt_trace_budget(unsigned *n, const char *what);
     static unsigned n[64];
     if (tt_trace_budget(&n[tt_get_last_error() % 64], "OpenProcess failures"))
-        TT_TRACE("OpenProcess(pid=%u access=0x%x) failed err=%u scope=%d\n", (unsigned)pid, (unsigned)a, (unsigned)tt_get_last_error(), (int)tt_process_scope(tt_linux_id(pid)));
+        TT_TRACE("OpenProcess(pid=%u access=0x%x) failed err=%u scope=%d\n", (unsigned)pid, (unsigned)a, (unsigned)tt_get_last_error(),
+                 known_scope >= 0 ? known_scope : (int)tt_process_scope(tt_linux_id(pid)));
 }
 static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 {
-    auto fail = [a, asked = pid]() -> HANDLE {
-        if (tt_debug >= 2) trace_open_fail(asked, a);
+    int fail_scope = -1;
+    auto fail = [a, asked = pid, &fail_scope]() -> HANDLE {
+        if (tt_debug >= 2) trace_open_fail(asked, a, fail_scope);
         return NULL;
     };
     pid = tt_linux_id(pid);
@@ -3637,11 +3639,12 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
         return fail();
     }
     tt_scope scope = tt_process_scope(pid);
+    fail_scope = (int)scope;
     if (tt_access_limited() && scope == TT_SCOPE_PREFIX && !tt_open_process_mic((pid_t)pid, &rights, max, exp_rights)) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail(); }
     /* (only a process a program can see has an id, proclist.h; MAXIMUM_ALLOWED next to a right a host process does not grant is refused there) */
     bool pass_max = scope == TT_SCOPE_HOST ? (max && !(a & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS))) : max;
-    extern HANDLE tt_spawn_open_access_ex(DWORD pid, DWORD access, bool max, bool inherit);
-    HANDLE h = tt_spawn_open_access_ex(pid, rights, pass_max, i != 0);
+    extern HANDLE tt_spawn_open_access_scoped(DWORD pid, DWORD access, bool max, bool inherit, tt_scope known_scope);
+    HANDLE h = tt_spawn_open_access_scoped(pid, rights, pass_max, i != 0, scope);
     if (!h) return fail();   /* the last error is set */
     if (max && exp_rights) {
         DWORD got = 0;

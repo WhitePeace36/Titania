@@ -61,6 +61,7 @@ extern bool tt_is_passive_explorer(const tt_procinfo &p);   /* services.cpp */
 bool tt_steam_game(const char *unix_exe);
 uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp */
 bool tt_proc_alive(pid_t pid, uint64_t start);
+extern uint64_t tt_reg_generation(void);   /* registry.cpp */
 struct tt_stage_item { const char *dst_name; const char *src; };
 void tt_stage_files_at(int dirfd, const tt_stage_item *items, size_t count,
                        const char *manifest_rel, const char *stamp_rel, const char *src_dir,
@@ -102,8 +103,23 @@ DWORD steam_pid(void)
 {
     const char *h = getenv("HOME");
     if (!h) return 0;
+    static constexpr char suffix[] = "/.steam/steam.pid";
+    const size_t hlen = strlen(h);
+    char sbuf[PATH_MAX];
+    tt::TryBuf hbuf;
+    const char *path = sbuf;
+    if (hlen <= sizeof sbuf - sizeof suffix) {
+        memcpy(sbuf, h, hlen);
+        memcpy(sbuf + hlen, suffix, sizeof suffix);
+    } else {
+        size_t need = 0;
+        if (__builtin_add_overflow(hlen, sizeof suffix, &need) || !hbuf.reserve(need)) return 0;
+        memcpy(hbuf.data(), h, hlen);
+        memcpy(hbuf.data() + hlen, suffix, sizeof suffix);
+        path = hbuf.data();
+    }
     char buf[32];
-    int fd = tt_open_eintr((std::string(h) + "/.steam/steam.pid").c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return 0;
     struct stat st;
     size_t got = 0;
@@ -125,13 +141,13 @@ DWORD steam_pid(void)
     return !strcmp(buf, "steam\n") ? (DWORD)pid : 0;
 }
 
-void set_if(HANDLE k, const char *name, DWORD type, const void *data, DWORD size)
+bool set_if(HANDLE k, const char *name, DWORD type, const void *data, DWORD size)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     tt::U16 n(name);
     BYTE cur[1024]; DWORD ct = 0, cs = sizeof cur;
-    if (!api<query_t>("RegQueryValueExW")(k, n, NULL, &ct, cur, &cs) && ct == type && cs == size && !memcmp(cur, data, size)) return;
-    api<set_t>("RegSetValueExW")(k, n, 0, type, (const BYTE *)data, size);
+    if (!api<query_t>("RegQueryValueExW")(k, n, NULL, &ct, cur, &cs) && ct == type && cs == size && !memcmp(cur, data, size)) return false;
+    return !api<set_t>("RegSetValueExW")(k, n, 0, type, (const BYTE *)data, size);
 }
 void set_sz(HANDLE k, const char *name, const char *v)
 {
@@ -270,10 +286,15 @@ bool active_steam_launcher_alive(HANDLE k)
 }
 
 /* the Linux Steam client this process published (or lazily validated from ActiveProcess "pid"):
- * its pid (atomic; 0: none) and start time. */
+ * its pid (0: none), start time, registry gen, and monotonic probe timestamp (100ns),
+ * published atomically via seqlock presented_seq (writer under presented_lock). */
+uint32_t presented_seq;
 DWORD presented_steam;
 uint64_t presented_start;
+uint64_t presented_reg_gen;
+uint64_t presented_checked_100ns;
 pthread_mutex_t presented_lock = PTHREAD_MUTEX_INITIALIZER;
+constexpr uint64_t PRESENTED_TTL_100NS = 10'000'000ull;   /* 1 s */
 
 DWORD reg_active_pid(void)
 {
@@ -292,11 +313,17 @@ DWORD reg_active_pid(void)
     return !r && t == 4 /* REG_DWORD */ && sz == sizeof pid ? tt_linux_id(pid) : 0;
 }
 
-void cache_presented_steam(DWORD pid, uint64_t st)
+void cache_presented_steam(DWORD pid, uint64_t st, uint64_t now, uint64_t reg_gen)
 {
     tt::ScopedLock lk(presented_lock);
+    const uint32_t s = __atomic_load_n(&presented_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&presented_seq, s + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&presented_start, st, __ATOMIC_RELAXED);
-    __atomic_store_n(&presented_steam, st ? pid : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&presented_steam, st ? pid : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&presented_reg_gen, reg_gen, __ATOMIC_RELAXED);
+    __atomic_store_n(&presented_checked_100ns, now ? now : 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&presented_seq, s + 2u, __ATOMIC_RELEASE);
 }
 
 void steam_bridge_setup_impl(const char *unix_exe, bool force)
@@ -368,19 +395,6 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
             api<close_t>("RegCloseKey")(k);
         }
     }
-    if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
-        if (!active_steam_launcher_alive(k)) {
-            DWORD pid = steam_pid(), shown = tt_win_id(pid);
-            set_if(k, "pid", 4 /* REG_DWORD */, &shown, sizeof shown);
-            cache_presented_steam(pid, pid ? tt_proc_start((pid_t)pid) : 0);
-        }
-        set_sz(k, "SteamClientDll", "C:\\Program Files (x86)\\Steam\\steamclient.dll");
-        set_sz(k, "SteamClientDll64", "C:\\Program Files (x86)\\Steam\\steamclient64.dll");
-        set_sz(k, "SteamPath", wdir);
-        set_sz_if_missing(k, "Universe", "Public");
-        set_dword_if_missing(k, "ActiveUser", 0);
-        api<close_t>("RegCloseKey")(k);
-    }
     /* SteamService / iscriptevaluator look up HKLM\SOFTWARE\Valve\Steam\InstallPath in both 64-bit and 32-bit
      * (WOW6432Node) registry views */
     for (DWORD view : { KEY_WOW64_64KEY_, KEY_WOW64_32KEY_ }) {
@@ -389,6 +403,23 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
             set_sz(k, "InstallPath", wdir);
             api<close_t>("RegCloseKey")(k);
         }
+    }
+    if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
+        set_sz(k, "SteamClientDll", "C:\\Program Files (x86)\\Steam\\steamclient.dll");
+        set_sz(k, "SteamClientDll64", "C:\\Program Files (x86)\\Steam\\steamclient64.dll");
+        set_sz(k, "SteamPath", wdir);
+        set_sz_if_missing(k, "Universe", "Public");
+        set_dword_if_missing(k, "ActiveUser", 0);
+        uint64_t reg_gen = tt_reg_generation();
+        if (!active_steam_launcher_alive(k)) {
+            DWORD pid = steam_pid(), shown = tt_win_id(pid);
+            if (set_if(k, "pid", 4 /* REG_DWORD */, &shown, sizeof shown))
+                reg_gen = tt_reg_generation();
+            cache_presented_steam(pid, pid ? tt_proc_start((pid_t)pid) : 0, tt_monotonic_100ns(), reg_gen);
+        } else {
+            cache_presented_steam(0, 0, tt_monotonic_100ns(), reg_gen);
+        }
+        api<close_t>("RegCloseKey")(k);
     }
 }
 
@@ -846,19 +877,38 @@ int tt_steam_launcher_main(int argc, char **argv)
  * only_if: 0 = whichever it is, else only that pid (nothing is read for any other) */
 DWORD tt_steam_presented_pid(DWORD only_if)
 {
-    DWORD p = __atomic_load_n(&presented_steam, __ATOMIC_ACQUIRE);
-    if (p) {
-        uint64_t st = __atomic_load_n(&presented_start, __ATOMIC_ACQUIRE);
-        if (st && tt_proc_alive((pid_t)p, st)) return (!only_if || only_if == p) ? p : 0;
+    uint64_t checked = 0, cached_gen = 0, st = 0;
+    DWORD p = 0;
+    for (;;) {
+        const uint32_t s1 = __atomic_load_n(&presented_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) { __builtin_ia32_pause(); continue; }
+        checked = __atomic_load_n(&presented_checked_100ns, __ATOMIC_RELAXED);
+        cached_gen = __atomic_load_n(&presented_reg_gen, __ATOMIC_RELAXED);
+        p = __atomic_load_n(&presented_steam, __ATOMIC_RELAXED);
+        st = __atomic_load_n(&presented_start, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&presented_seq, __ATOMIC_RELAXED) == s1) break;
     }
-    /* Lazy cross-process validation: preserves Topic 581 isolation by exposing ONLY the live
-     * Linux steam client whose pid is published in HKCU\Software\Valve\Steam\ActiveProcess\pid. */
+    const uint64_t now = tt_monotonic_100ns();
+    const uint64_t cur_gen = tt_reg_generation();
+    const bool gen_same = cached_gen == cur_gen;
+    const bool fresh = checked && gen_same && (now <= checked || (now - checked) < PRESENTED_TTL_100NS);
+    if (fresh) {
+        if (!p) return 0;
+        if (only_if && only_if != p) return 0;
+        if (st && tt_proc_alive((pid_t)p, st)) return p;
+    } else if (p && st && gen_same && tt_proc_alive((pid_t)p, st)) {
+        cache_presented_steam(p, st, now, cur_gen);
+        return (!only_if || only_if == p) ? p : 0;
+    }
+    /* Lazy cross-process validation (at most 1/sec or on registry write / Steam exit):
+     * preserves Topic 581 isolation by exposing ONLY the live Linux steam client whose pid
+     * is published in HKCU\Software\Valve\Steam\ActiveProcess\pid. */
+    const uint64_t probe_gen = tt_reg_generation();
     DWORD sp = steam_pid();
-    if (!sp) return 0;
-    if (only_if && only_if != sp) return 0;
-    if (reg_active_pid() != sp) return 0;
-    uint64_t st = tt_proc_start((pid_t)sp);
-    if (!st) return 0;
-    cache_presented_steam(sp, st);
-    return sp;
+    uint64_t sst = 0;
+    if (sp && reg_active_pid() == sp) sst = tt_proc_start((pid_t)sp);
+    const bool valid = sp && sst;
+    cache_presented_steam(valid ? sp : 0, valid ? sst : 0, now, probe_gen);
+    return (valid && (!only_if || only_if == sp)) ? sp : 0;
 }

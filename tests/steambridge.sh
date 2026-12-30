@@ -9,7 +9,7 @@
 # STEAMBRIDGE SH OK.
 . "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
-CASES="game host marks restart badpid badpid_edge nothing compat links kept nols proton parent stages xproc"
+CASES="game host marks restart badpid badpid_edge nothing compat links kept nols proton parent stages xproc perf"
 B=${1:-build}; [ $# = 0 ] || shift
 BT=$(cd "$B" && pwd)/tests
 R=$(cd "$B" && pwd)/titania
@@ -231,6 +231,40 @@ sleep 300 & OTHER=$!
 out=$(run "$H" -- steambridge.exe xproc-open "$SPID" "$OTHER")
 kill $OTHER 2>/dev/null; wait $OTHER 2>/dev/null
 ck "cross-process OpenProcess(ActiveProcess\\pid) without Steam env succeeds and rejects host PIDs" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+}
+
+perf() { steam_home
+# 14. BDO Steam/proclist perf: negative/positive TTL + reg_gen caching in tt_steam_presented_pid
+#     (a) --builtin steam: repeated non-Steam & Linux-Steam PID probes stay fast and keep ppid openable
+sleep 300 & OTHER=$!
+np; out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$P" SteamAppId=4000 timeout 60 "$R" --builtin steam -- "$BT/test_bdo_steam_perf_1440.exe" probe-builtin "$SPID" "$OTHER" 2>"$T/err")
+ck "--builtin steam rapid non-Steam PID probes stay fast and reject non-prefix PIDs" 'printf "%s" "$out" | grep -q "^TEST_BDO_STEAM_PERF_1440 OK"'
+
+#     (b) xproc: probing OTHER first caches SPID before returning 0, so deleting steam.pid + 1000 OTHER probes still lets OpenProcess(SPID) succeed
+np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
+ck "perf xproc setup" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+out=$(run "$H" -- test_bdo_steam_perf_1440.exe probe-xproc "$SPID" "$OTHER" "$H/.steam/steam.pid")
+ck "xproc caches SPID before only_if check and does not re-read steam.pid on bogus probes" 'printf "%s" "$out" | grep -q "^TEST_BDO_STEAM_PERF_1440 OK"'
+echo "$SPID" >"$H/.steam/steam.pid"
+
+#     (c) mid-run ActiveProcess\pid update invalidates negative cache immediately via tt_reg_generation()
+np; out=$(run "$H" -- test_bdo_steam_perf_1440.exe probe-regupdate "$SPID" "$OTHER")
+ck "mid-run ActiveProcess\\pid write invalidates negative presented_steam cache immediately" 'printf "%s" "$out" | grep -q "^TEST_BDO_STEAM_PERF_1440 OK"'
+
+#     (d) killing Linux Steam is observed immediately with zero 1 s stale window
+np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
+ck "perf exit setup" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+rm -f "$T/exit_ready" "$T/exit_killed" "$T/exit_out"
+run "$H" -- test_bdo_steam_perf_1440.exe probe-exit "$SPID" "$T/exit_ready" "$T/exit_killed" >"$T/exit_out" &
+PROBER=$!
+await '[ -f "$T/exit_ready" ] || ! kill -0 $PROBER 2>/dev/null'
+kill $SPID 2>/dev/null; wait $SPID 2>/dev/null
+: >"$T/exit_killed"
+wait $PROBER 2>/dev/null
+out=$(cat "$T/exit_out")
+SPID=
+kill $OTHER 2>/dev/null; wait $OTHER 2>/dev/null
+ck "killing Linux Steam invalidates OpenProcess(SPID) immediately with zero stale window" 'printf "%s" "$out" | grep -q "^TEST_BDO_STEAM_PERF_1440 OK"'
 }
 
 cases "$@"

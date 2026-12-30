@@ -24722,3 +24722,10 @@ src/ntdll_workerfactory.cpp           ^test_h52_p1_av6_abi5_1440\b
 src/ntdll_ktm_syscalls.cpp            ^test_h52_p1_av6_abi5_1440\b
 src/cli_wscript_exe.cpp               ^test_h52_p1_av6_abi5_1440\b
 tests/test_h52_p1_av6_abi5_1440.c     ^test_h52_p1_av6_abi5_1440\b
+# test_bdo_steam_perf_1440: BDO steam.cpp presented_steam cache + proclist has_entry fast path
+src/steam.cpp                          ^(test_bdo_steam_perf_1440|steambridge)\b
+src/proclist.cpp                       ^(test_bdo_steam_perf_1440|steambridge perf)\b
+src/misc.cpp                           ^(test_bdo_steam_perf_1440|steambridge perf)\b
+src/spawn.cpp                          ^(test_bdo_steam_perf_1440|steambridge perf)\b
+tests/test_bdo_steam_perf_1440.c       ^(test_bdo_steam_perf_1440|steambridge perf)\b
+tests/steambridge.sh                   ^steambridge\b

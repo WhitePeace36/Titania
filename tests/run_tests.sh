@@ -689,6 +689,7 @@ run "steambridge proton (lsteamclient.dll of a Proton in another Steam library)"
 run "steambridge parent (--builtin steam is the game's parent, exit code, pid 0 afterwards)" "STEAMBRIDGE SH OK" sh ../../tests/steambridge.sh "$PWD/$B" parent
 run "steambridge stages (--builtin steam waits for a detached grandchild)" "STEAMBRIDGE SH OK" sh ../../tests/steambridge.sh "$PWD/$B" stages
 run "steambridge xproc (ActiveProcess pid opened by a program without Steam's variables)" "STEAMBRIDGE SH OK" sh ../../tests/steambridge.sh "$PWD/$B" xproc
+run "steambridge perf (tt_steam_presented_pid TTL/reg_gen caching, --builtin steam & xproc non-re-read, immediate exit)" "STEAMBRIDGE SH OK" sh ../../tests/steambridge.sh "$PWD/$B" perf
 par_group crtext
 run "crtext (scanf with MSVC rules; _sopen/_stat/_locking/_utime; paths, temp names, time, wide numbers, UTF-8 conversions, _XcptFilter)" "CRTEXT OK" env TITANIA_STRICT=1 ../titania crtext.exe
 run "test_crt_numbers_1440 (printf of floats against a plain calculation, in as many digits as the format needs; string compares and searches up to an unreadable page; rounding, square roots, fmin by their bits, errno, _matherr, status flags)" "TEST_CRT_NUMBERS_1440 OK" env TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania test_crt_numbers_1440.exe
@@ -10094,6 +10095,7 @@ run "test_h52_p0_com3_a_1440 (Bug Hunt 52 P0/P1 COM3-A: H52-DLK-02/AV-05/06/07/C
 run "test_h52_p1_perf3_6_1440 (Bug Hunt 52 Perf H52-PRF-03/04/05/06/08/10/11 + H52-COM-05 + H52-AV-05)" "TEST_H52_P1_PERF3_6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h52_p1_perf3_6_1440.exe
 run "test_h52_p0_com3_b_1440 (Bug Hunt 52 P0+P1 COM/WinRT/DirectShow/MSHTML: H52-COM-03/04/05, H52-UNI-01/02/03, H52-AV-03/05/07/10, H52-DLK-05)" "TEST_H52_P0_COM3_B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h52_p0_com3_b_1440.exe
 run "test_h52_p1_av6_abi5_1440 (Bug Hunt 52 P1: H52-AV-05/06/09, H52-COM-06/09, H52-ABI-03/05 across 16 modules)" "TEST_H52_P1_AV6_ABI5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h52_p1_av6_abi5_1440.exe
+run "test_bdo_steam_perf_1440 (BDO steam.cpp presented_steam TTL/reg_gen cache + proclist has_entry fast path)" "TEST_BDO_STEAM_PERF_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_bdo_steam_perf_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

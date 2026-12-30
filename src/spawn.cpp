@@ -4780,7 +4780,7 @@ HANDLE tt_spawn_open_self_dup(DWORD access)
     if (!h) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000017); }
     return h;
 }
-static HANDLE open_pid(DWORD pid, DWORD access, bool max, bool check, bool inherit = false)
+static HANDLE open_pid(DWORD pid, DWORD access, bool max, bool check, bool inherit = false, int known_scope = -1)
 {
     if (pid == tt_self_pid()) {   /* a real handle to ourselves (never signalled while we run; inheritable) */
         tt_object *o = tt_object_new(TT_OBJ_PROCESS);
@@ -4791,6 +4791,12 @@ static HANDLE open_pid(DWORD pid, DWORD access, bool max, bool check, bool inher
     }
     if (!pid || (int32_t)pid < 0) { tt_set_last_nt_error((NTSTATUS)0xC000000B /* STATUS_INVALID_CID */); return NULL; }
     if (tt_object *o = find_process(pid, false)) return open_handle(o, access, max, check, inherit);
+    if (known_scope == TT_SCOPE_NONE) {
+        if (tt_object *o = find_process(pid, true)) return open_handle(o, access, max, check, inherit);   /* it has ended, its object is still there */
+        /* System, a kernel process: non-privileged opens fail with STATUS_ACCESS_DENIED */
+        tt_set_last_nt_error((pid_t)pid == TT_SYSTEM_ID ? (NTSTATUS)0xC0000022 : (NTSTATUS)0xC000000B /* STATUS_INVALID_CID */);
+        return NULL;
+    }
     int fd = pidfd_open((pid_t)pid), err = fd < 0 ? errno : 0;
     if (err == ENOMEM || err == EMFILE || err == ENFILE) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }
     tt_scope scope = TT_SCOPE_NONE;
@@ -4821,6 +4827,7 @@ static HANDLE open_pid(DWORD pid, DWORD access, bool max, bool check, bool inher
     monitor_add(o);
     return open_handle(o, access, max, check, inherit);
 }
+HANDLE tt_spawn_open_access_scoped(DWORD pid, DWORD access, bool max, bool inherit, tt_scope known_scope) { return open_pid(pid, access, max, true, inherit, (int)known_scope); }
 HANDLE tt_spawn_open_access_ex(DWORD pid, DWORD access, bool max, bool inherit) { return open_pid(pid, access, max, true, inherit); }
 HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max) { return open_pid(pid, access, max, true, false); }
 /* for the runtime's own use (a thread's process, a debugger's handles, as Windows' kernel opens them): its descriptor is not asked */

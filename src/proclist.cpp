@@ -48,6 +48,7 @@ bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
 DWORD tt_services_host_parent(void);          /* services.cpp */
 
 static std::string *proc_path_str;
+static int proc_dir_fd = -1;
 static pthread_once_t proc_once = PTHREAD_ONCE_INIT;
 static void find_proc_dir(void)
 {
@@ -64,21 +65,33 @@ static void find_proc_dir(void)
         return;
     }
     proc_path_str = new (std::nothrow) std::string(std::move(p));
+    if (proc_path_str) proc_dir_fd = tt_open_eintr(proc_path_str->c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
 }
-static std::string proc_dir(void)
+static const char *proc_dir_cstr(void)
 {
     pthread_once(&proc_once, find_proc_dir);
-    return proc_path_str ? *proc_path_str : std::string();
+    return proc_path_str ? proc_path_str->c_str() : "";
+}
+static const std::string &proc_dir(void)
+{
+    pthread_once(&proc_once, find_proc_dir);
+    static const std::string empty;
+    return proc_path_str ? *proc_path_str : empty;
+}
+static int format_entry_name(char *b, size_t cap, DWORD pid, uint64_t ns, uint64_t start)
+{
+    return snprintf(b, cap, "%u-%llx-%llx", (unsigned)pid, (unsigned long long)ns, (unsigned long long)start);
 }
 static std::string entry_name(DWORD pid, uint64_t ns, uint64_t start)
 {
-    char b[80]; snprintf(b, sizeof b, "%u-%llx-%llx", (unsigned)pid, (unsigned long long)ns, (unsigned long long)start);
+    char b[80];
+    format_entry_name(b, sizeof b, pid, ns, start);
     return b;
 }
 /* the entry of the process that has pid now ("" when there is none or no directory) */
 static std::string entry_file(DWORD pid)
 {
-    std::string d = proc_dir();
+    const std::string &d = proc_dir();
     uint64_t start = pid ? tt_proc_start((pid_t)pid) : 0;
     return d.empty() || !start ? std::string() : d + "/" + entry_name(pid, tt_pidns_id(), start);
 }
@@ -125,7 +138,7 @@ static std::unordered_map<const tt_proc_page *, std::pair<DWORD, uint64_t>> mapp
 static std::string extra_tids_path(DWORD pid, uint64_t start)
 {
     if (!start) { static const uint64_t own = tt_proc_start(getpid()); pid = (DWORD)getpid(); start = own; }
-    std::string d = proc_dir();
+    const std::string &d = proc_dir();
     if (d.empty() || !start) return {};
     return d + "/" + entry_name(pid, tt_pidns_id(), start) + ".t2";
 }
@@ -309,7 +322,7 @@ static off_t sd_at(const tt_proc_page *p, uint32_t tid)
 static int page_file(DWORD pid, uint64_t start)
 {
     if (!start) { static const uint64_t own = tt_proc_start(getpid()); pid = (DWORD)getpid(); start = own; }
-    std::string d = proc_dir();
+    const std::string &d = proc_dir();
     if (d.empty() || !start) { errno = ENOENT; return -1; }
     int fd = tt_open_eintr((d + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -1;
@@ -729,7 +742,7 @@ void tt_proclist_unregister(void)
 static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out, int *err)
 {
     tt::KeepErrno keep_errno;
-    std::string d = proc_dir();
+    const std::string &d = proc_dir();
     if (d.empty()) return false;
     std::string path = d + "/" + entry_name(pid, tt_pidns_id(), start);
     std::string data;
@@ -847,7 +860,7 @@ template <class F> static bool with_page(DWORD pid, F f, int *err = nullptr)
 template <class F> static bool each_member(F f)
 {
     tt::KeepErrno keep_errno;
-    std::string d = proc_dir();
+    const std::string &d = proc_dir();
     DIR *dir = d.empty() ? nullptr : opendir(d.c_str());
     if (!dir) return false;
     uint64_t ns = tt_pidns_id();
@@ -857,8 +870,9 @@ template <class F> static bool each_member(F f)
         uint64_t ens = strtoull(p + 1, &p, 16), start;
         if (*p != '-' || ens != ns) continue;   /* (another namespace's) */
         start = strtoull(p + 1, &p, 16);
-        std::string name = entry_name((DWORD)pid, ens, start);
-        if (name != std::string(e->d_name, (size_t)(p - e->d_name)) || (*p && *p != '.')) continue;
+        char name[80];
+        int nlen = format_entry_name(name, sizeof name, (DWORD)pid, ens, start);
+        if (nlen <= 0 || (size_t)nlen != (size_t)(p - e->d_name) || memcmp(name, e->d_name, (size_t)nlen) || (*p && *p != '.')) continue;
         if (!tt_proc_alive((pid_t)pid, start)) {   /* a dead process's: its name is no other's */
             if (!strcmp(p, ".t") && !kill((pid_t)pid, 0)) continue;   /* (perhaps not reaped yet: its creator looks for the exit code there) */
             unlinkat(dirfd(dir), e->d_name, 0);
@@ -1046,10 +1060,32 @@ static bool has_entry(DWORD pid)
 {
     tt::KeepErrno keep_errno;
     { tt::ScopedLock l(members_lock); if (const member *m = kept(pid)) return tt_proc_proven(m->start); }
-    const std::string d = proc_dir();
-    const uint64_t start = d.empty() ? 0 : tt_proc_start((pid_t)pid);
+    const char *d = proc_dir_cstr();
+    if (!*d) return false;
+    const uint64_t start = tt_proc_start((pid_t)pid);
+    if (!tt_proc_proven(start)) return false;
+    char name[80];
+    int nlen = format_entry_name(name, sizeof name, pid, tt_pidns_id(), start);
+    if (nlen <= 0 || (size_t)nlen >= sizeof name) return false;
     struct stat st;
-    return tt_proc_proven(start) && !lstat((d + "/" + entry_name(pid, tt_pidns_id(), start)).c_str(), &st) && S_ISREG(st.st_mode);
+    if (proc_dir_fd >= 0) return !fstatat(proc_dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode);
+    const size_t dlen = strlen(d);
+    char sbuf[PATH_MAX];
+    tt::TryBuf hbuf;
+    char *path = sbuf;
+    if ((size_t)nlen + 2u <= sizeof sbuf && dlen <= sizeof sbuf - (size_t)nlen - 2u) {
+        memcpy(sbuf, d, dlen);
+        sbuf[dlen] = '/';
+        memcpy(sbuf + dlen + 1u, name, (size_t)nlen + 1u);
+    } else {
+        size_t need = 0;
+        if (__builtin_add_overflow(dlen, (size_t)nlen + 2u, &need) || !hbuf.reserve(need)) return false;
+        memcpy(hbuf.data(), d, dlen);
+        hbuf.data()[dlen] = '/';
+        memcpy(hbuf.data() + dlen + 1u, name, (size_t)nlen + 1u);
+        path = hbuf.data();
+    }
+    return !lstat(path, &st) && S_ISREG(st.st_mode);
 }
 /* the host parent: only of a top-level process, only while it is the process that started us (a Titania parent's pid may
  * be a host process's by now), only with a /proc of our namespace */
@@ -1084,7 +1120,7 @@ tt_scope tt_process_scope(DWORD pid)
     tt::KeepErrno keep_errno;
     if (!pid || (int32_t)pid < 0) return TT_SCOPE_NONE;
     /* (children and the parent: also without a runtime directory, where nobody has an entry) */
-    if (pid == tt_self_pid() || has_entry(pid) || tt_spawn_is_relative(pid)) return TT_SCOPE_PREFIX;
+    if (pid == tt_self_pid() || tt_spawn_is_relative(pid) || has_entry(pid)) return TT_SCOPE_PREFIX;
     return host_process(pid, nullptr) && (tt_proc_ours() || tt_proc_proven(tt_proc_start((pid_t)pid))) ? TT_SCOPE_HOST : TT_SCOPE_NONE;
 }
 /* Windows' two kernel processes, which every enumeration lists first: Idle (0) and System (TT_SYSTEM_ID, a program's 4). No host process
