@@ -22877,3 +22877,11 @@ src/fusion.cpp                        ^test_h47_p1_av03_04_05_07_1440\b
 src/tdh.cpp                           ^test_h47_p1_av03_04_05_07_1440\b
 src/d3drm.cpp                         ^test_h47_p1_av03_04_05_07_1440\b
 tests/test_h47_p1_av03_04_05_07_1440.c ^test_h47_p1_av03_04_05_07_1440\b
+# test_h46_p1_sec06_sd_prb_1440: H46-SEC-06 (sd_probe/oa_probe/wow64_out fault-safe peek/poke) & H47-UNI-07 (dnsapi/loader_api/webauthn OOM probes)
+src/util/sd_probe.h                   ^test_h46_p1_sec06_sd_prb_1440\b
+src/util/oa_probe.h                   ^test_h46_p1_sec06_sd_prb_1440\b
+src/util/wow64_out.h                  ^test_h46_p1_sec06_sd_prb_1440\b
+src/dnsapi.cpp                        ^test_h46_p1_sec06_sd_prb_1440\b
+src/loader_api.cpp                    ^test_h46_p1_sec06_sd_prb_1440\b
+src/webauthn.cpp                      ^test_h46_p1_sec06_sd_prb_1440\b
+tests/test_h46_p1_sec06_sd_prb_1440.c ^test_h46_p1_sec06_sd_prb_1440\b

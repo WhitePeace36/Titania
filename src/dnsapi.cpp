@@ -3609,12 +3609,19 @@ WINAPI DWORD browse_worker_thread(void *p)
 template <typename M>
 static bool try_umap_probe(const M &m, size_t extra = 0)
 {
-    size_t bc = (m.empty() || m.size() + 1 >= m.bucket_count()) ? std::max<size_t>(m.bucket_count(), (size_t)16u) : 0;
-    size_t bbytes = 0, total = 0;
-    if (!tt::checked_mul(bc, 3u * sizeof(void *), &bbytes) ||
-        !tt::checked_add(bbytes, extra, &total) ||
-        !tt::checked_add(total, (size_t)128u, &total))
+    size_t next_sz = 0, total = 0;
+    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz) ||
+        !tt::checked_add(sizeof(typename M::value_type), (size_t)64u, &total) ||
+        !tt::checked_add(total, extra, &total))
         return false;
+    const size_t cur_bc = m.bucket_count();
+    if (m.empty() || next_sz >= cur_bc) {
+        const size_t bc = cur_bc < 16u ? 16u : cur_bc;
+        size_t bbytes = 0;
+        if (!tt::checked_mul(bc, 3u * sizeof(void *), &bbytes) ||
+            !tt::checked_add(total, bbytes, &total))
+            return false;
+    }
     return tt::try_alloc_probe(total);
 }
 

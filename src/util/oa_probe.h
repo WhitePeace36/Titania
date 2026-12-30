@@ -31,28 +31,31 @@ static inline NTSTATUS tt_probe_oa_copy(const void *oa, tt_probed_oa *out,
     if (capture_sd && tt_oa_misaligned(oa))
         return (NTSTATUS)0x80000002u /* STATUS_DATATYPE_MISALIGNMENT */;
     NTSTATUS st = STATUS_ACCESS_VIOLATION;
-    if (!tt_probe_read_range(oa, sizeof(tt_oa_raw), &st)) return st;
-    tt_read_once(out->oa, oa);
+    if (!tt_sd_probe_peek(&out->oa, oa, sizeof(tt_oa_raw), &st)) return st;
     if (check_header && !tt_oa_header_ok(out->oa.Length, out->oa.Attributes))
         return (NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */;
     out->local_oa = out->oa;
     if (!capture_sd) out->local_oa.SecurityDescriptor = NULL;
     if (out->oa.ObjectName) {
-        if (!tt_probe_read_range(out->oa.ObjectName, sizeof(UNICODE_STRING), &st)) return st;
-        tt_read_once(out->us, out->oa.ObjectName);
+        if (!tt_sd_probe_peek(&out->us, out->oa.ObjectName, sizeof(UNICODE_STRING), &st)) return st;
         if (out->us.Length && ((uintptr_t)out->us.Buffer & 1u))
             return (NTSTATUS)0x80000002u /* STATUS_DATATYPE_MISALIGNMENT */;
         if ((out->us.Length & 1u) || out->us.Length >= 0xFFFEu)
             return (NTSTATUS)0xC0000033u /* STATUS_OBJECT_NAME_INVALID */;
         if (out->us.Length) {
-            if (!tt_probe_read_range(out->us.Buffer, out->us.Length, &st)) return st;
-            /* Open calls reject Length > MaximumLength; creations do not (sweep272). */
-            if (!capture_sd && out->us.Length > out->us.MaximumLength)
+            if (!capture_sd && out->us.Length > out->us.MaximumLength) {
+                /* Open calls probe Buffer before rejecting Length > MaximumLength (sweep272). */
+                if (!tt_sd_probe_pages(out->us.Buffer, out->us.Length, &st)) return st;
                 return (NTSTATUS)0xC0000033u /* STATUS_OBJECT_NAME_INVALID */;
+            }
+            if (!tt_sd_probe_user_ok(out->us.Buffer, out->us.Length, &st)) return st;
             if (!tt::try_vec_grow(out->buf, out->us.Length / 2))
                 return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
             out->buf.resize(out->us.Length / 2);
-            memcpy(out->buf.data(), out->us.Buffer, out->us.Length);
+            if (!tt_sd_probe_peek(out->buf.data(), out->us.Buffer, out->us.Length, &st)) {
+                out->buf.clear();
+                return st;
+            }
             out->us.Buffer = out->buf.data();
         } else {
             out->us.Buffer = NULL;
@@ -63,7 +66,8 @@ static inline NTSTATUS tt_probe_oa_copy(const void *oa, tt_probed_oa *out,
         if (!tt_probe_sd_read(out->oa.SecurityDescriptor, &st)) return st;
     }
     if (out->oa.SecurityQualityOfService) {
-        if (!tt_probe_read_range(out->oa.SecurityQualityOfService, 12 /* sizeof(SECURITY_QUALITY_OF_SERVICE) */, &st))
+        BYTE qos[12];
+        if (!tt_sd_probe_peek(qos, out->oa.SecurityQualityOfService, sizeof(qos), &st))
             return st;
     }
     if (reject_root_pseudo && out->local_oa.RootDirectory) {

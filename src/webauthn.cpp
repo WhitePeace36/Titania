@@ -343,14 +343,19 @@ std::unordered_set<void *> g_live_credlist;
 template <typename S>
 bool set_insert_oom_ok(const S &s)
 {
-    if (!tt::try_alloc_probe(sizeof(typename S::value_type) + 2u * sizeof(void *))) return false;
-    if (s.size() + 1u >= s.bucket_count()) {
-        size_t bc = s.bucket_count() < 16u ? 16u : s.bucket_count();
+    size_t next_sz = 0, need = 0;
+    if (!tt::checked_add(s.size(), (size_t)1u, &next_sz) ||
+        !tt::checked_add(sizeof(typename S::value_type), (size_t)64u, &need))
+        return false;
+    const size_t cur_bc = s.bucket_count();
+    if (s.empty() || next_sz >= cur_bc) {
+        const size_t bc = cur_bc < 16u ? 16u : cur_bc;
         size_t rehash_bytes = 0;
-        if (!tt::checked_mul(bc, 3u * sizeof(void *), &rehash_bytes) || !tt::try_alloc_probe(rehash_bytes))
+        if (!tt::checked_mul(bc, 3u * sizeof(void *), &rehash_bytes) ||
+            !tt::checked_add(need, rehash_bytes, &need))
             return false;
     }
-    return true;
+    return tt::try_alloc_probe(need);
 }
 
 bool is_cancelled(const GUID &id)
@@ -859,6 +864,7 @@ WA_CRED_ATTESTATION *build_attestation(const std::vector<BYTE> &auth_data,
     a->bResidentKey = resident;
 
     tt::ScopedLock l(g_wa_lock);
+    if (!set_insert_oom_ok(g_live_attest)) { l.unlock(); tt_heap_free(mem); return nullptr; }
     g_live_attest.insert(a);
     return a;
 }
@@ -906,6 +912,7 @@ WA_ASSERTION *build_assertion(const std::vector<BYTE> &auth_data,
     }
 
     tt::ScopedLock l(g_wa_lock);
+    if (!set_insert_oom_ok(g_live_assert)) { l.unlock(); tt_heap_free(mem); return nullptr; }
     g_live_assert.insert(a);
     return a;
 }
@@ -1691,6 +1698,7 @@ static WINAPI HRESULT tt_WebAuthNGetPlatformCredentialList(
     for (auto &c : matched) cleanse_cred(c);
     {
         tt::ScopedLock l(g_wa_lock);
+        if (!set_insert_oom_ok(g_live_credlist)) { l.unlock(); tt_heap_free(mem); return HR_E_OUTOFMEMORY_; }
         g_live_credlist.insert(list);
     }
     *ppCredentialDetailsList = list;

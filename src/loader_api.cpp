@@ -1081,10 +1081,14 @@ static bool collectable(const tt_module *m)   /* not while a load still initiali
 }
 template <class M> static bool ldr_set_insert_oom_ok(const M &m)
 {
-    size_t need = 64u;
-    if (m.size() + 1u >= m.bucket_count()) {
+    size_t next_sz = 0, need = 0;
+    if (__builtin_add_overflow(m.size(), (size_t)1u, &next_sz) ||
+        __builtin_add_overflow(sizeof(typename M::value_type), (size_t)64u, &need))
+        return false;
+    const size_t cur_bc = m.bucket_count();
+    if (m.empty() || next_sz >= cur_bc) {
+        const size_t bc = cur_bc < 16u ? 16u : cur_bc;
         size_t bkt = 0;
-        size_t bc = m.bucket_count() > 16u ? m.bucket_count() : 16u;
         if (__builtin_mul_overflow(bc, 3u * sizeof(void *), &bkt) || __builtin_add_overflow(need, bkt, &need))
             return false;
     }
