@@ -4372,48 +4372,59 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         tt::TryBuf bodyBuf = std::move(raw);
         tt::TryBuf decoded;
         bool trailers = false;   /* after the last chunk: header lines up to an empty one */
-        size_t trailerBytes = 0;
         size_t bodyPos = 0;
+        size_t lineScan = 0;
         auto find_crlf = [&]() -> size_t {
-            if (bodyPos >= bodyBuf.size()) return std::string::npos;
-            const void *hit = memmem(bodyBuf.data() + bodyPos, bodyBuf.size() - bodyPos, "\r\n", 2);
+            if (lineScan < bodyPos) lineScan = bodyPos;
+            if (lineScan >= bodyBuf.size()) return std::string::npos;
+            const void *hit = memmem(bodyBuf.data() + lineScan, bodyBuf.size() - lineScan, "\r\n", 2);
             return hit ? (size_t)((const char *)hit - bodyBuf.data()) : std::string::npos;
         };
         auto compact_body = [&]() {
-            if (bodyPos == bodyBuf.size()) { bodyBuf = tt::TryBuf(); bodyPos = 0; }
-            else if (bodyPos >= 65536u && bodyPos >= bodyBuf.size() / 2) { bodyBuf.drop_front(bodyPos); bodyPos = 0; }
+            if (bodyPos == bodyBuf.size()) { bodyBuf = tt::TryBuf(); bodyPos = 0; lineScan = 0; }
+            else if (bodyPos >= 65536u && bodyPos >= bodyBuf.size() / 2) {
+                bodyBuf.drop_front(bodyPos);
+                lineScan = lineScan > bodyPos ? lineScan - bodyPos : 0;
+                bodyPos = 0;
+            }
         };
         while (true) {
+            lineScan = bodyPos;
             size_t crlf = find_crlf();
             while (crlf == std::string::npos) {
-                if (bodyBuf.size() - bodyPos > (trailers ? 65536u : 128u)) return WS_E_INVALID_FORMAT;
                 compact_body();
+                size_t prevSz = bodyBuf.size();
                 ssize_t n = read_some(buf, sizeof(buf));
                 if (n == -2) return WS_E_OPERATION_TIMED_OUT;
                 if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
                 if (!bodyBuf.append(buf, (size_t)n)) return E_OUTOFMEMORY;
+                lineScan = prevSz > bodyPos ? prevSz - 1u : bodyPos;
                 crlf = find_crlf();
             }
             size_t lineLen = crlf - bodyPos;
             if (trailers) {
                 bodyPos = crlf + 2;
                 if (lineLen == 0) break;
-                if ((trailerBytes += lineLen) > 65536) return WS_E_QUOTA_EXCEEDED;
                 continue;
             }
-            if (lineLen == 0 || lineLen > 128) return WS_E_INVALID_FORMAT;
-            std::string szLine(bodyBuf.data() + bodyPos, lineLen);
-            size_t semi = szLine.find(';');
-            if (semi != std::string::npos) szLine.resize(semi);
-            size_t lead = 0;
-            while (lead < szLine.size() && (szLine[lead] == ' ' || szLine[lead] == '\t')) ++lead;
-            if (lead) szLine.erase(0, lead);
-            while (!szLine.empty() && (szLine.back() == ' ' || szLine.back() == '\t')) szLine.pop_back();
-            if (szLine.empty() || !isxdigit((unsigned char)szLine[0])) return WS_E_INVALID_FORMAT;
-            errno = 0;
-            char *ep = nullptr;
-            unsigned long long parsedLen = strtoull(szLine.c_str(), &ep, 16);
-            if (errno != 0 || !ep || *ep != '\0') return WS_E_INVALID_FORMAT;
+            if (lineLen == 0) return WS_E_INVALID_FORMAT;
+            const char *lp = bodyBuf.data() + bodyPos;
+            const char *semi = (const char *)memchr(lp, ';', lineLen);
+            size_t szLen = semi ? (size_t)(semi - lp) : lineLen;
+            while (szLen && (*lp == ' ' || *lp == '\t')) { ++lp; --szLen; }
+            while (szLen && (lp[szLen - 1] == ' ' || lp[szLen - 1] == '\t')) --szLen;
+            if (szLen == 0 || !isxdigit((unsigned char)lp[0])) return WS_E_INVALID_FORMAT;
+            unsigned long long parsedLen = 0;
+            for (size_t i = 0; i < szLen; ++i) {
+                unsigned char c = (unsigned char)lp[i];
+                unsigned digit;
+                if (c >= '0' && c <= '9') digit = (unsigned)(c - '0');
+                else if (c >= 'a' && c <= 'f') digit = (unsigned)(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') digit = (unsigned)(c - 'A' + 10);
+                else return WS_E_INVALID_FORMAT;
+                if (parsedLen > (ULLONG_MAX - digit) / 16u) return WS_E_INVALID_FORMAT;
+                parsedLen = parsedLen * 16u + digit;
+            }
             bodyPos = crlf + 2;
             if (parsedLen == 0) { trailers = true; continue; }
             if (parsedLen > (unsigned long long)maxMsg) return WS_E_QUOTA_EXCEEDED;

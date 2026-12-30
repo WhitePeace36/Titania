@@ -526,7 +526,7 @@ static void test_corrupt(void)
     DWORD r = S("open mci_bad.mid alias b", buf);
     CHECK(GetTickCount() - t0 < 2000);
     if (!r) S("close b", buf);
-    /* a MIDI file of 3-byte events beyond the event limit: a clean error (bug: unbounded, aborted on i386) */
+    /* a MIDI file of 2.6M 3-byte events: succeeds (no artificial event cap) or returns clean OOM without aborting */
     {
         DWORD n_ev = 2600000, tlen = 4 + (n_ev - 1) * 3;   /* delta 0 + running-status note on/off: 3 bytes each */
         BYTE *big = malloc(22 + tlen);
@@ -538,7 +538,7 @@ static void test_corrupt(void)
         write_file("mci_huge.mid", big, (DWORD)(q - big));
         free(big);
         DWORD rr = S("open mci_huge.mid alias h", buf);
-        CHECK(rr == MCIERR_OUT_OF_MEMORY);
+        CHECK(rr == 0 || rr == MCIERR_OUT_OF_MEMORY);
         if (!rr) S("close h", buf);
         DeleteFileA("mci_huge.mid");
     }

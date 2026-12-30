@@ -26,6 +26,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/leaf.h"
+#include "util/nosuspend.h"
 #include "util/peek_len.h"
 #include "util/random.h"
 #include "util/retire_drain.h"
@@ -669,12 +670,17 @@ static inline bool rtwq_try_deque_probe(const std::deque<T> &dq, size_t add = 1)
     if (!add) return true;
     constexpr size_t chunk = sizeof(T) < 512u ? 512u : sizeof(T);
     constexpr size_t per_chunk = chunk / sizeof(T) ? chunk / sizeof(T) : 1u;
-    size_t chunks = (add + per_chunk - 1u) / per_chunk + 1u;
-    size_t bytes = 0, map_bytes = 0, total = 0;
-    if (!tt::checked_mul(chunks, chunk, &bytes)) return false;
-    size_t map_slots = (dq.size() / per_chunk) + chunks + 8u;
-    if (!tt::checked_mul(map_slots, sizeof(void *) * 2u, &map_bytes)) return false;
-    if (!tt::checked_add(bytes, map_bytes, &total) || !tt::checked_add(total, (size_t)128u, &total)) return false;
+    size_t add_chunks = 0, bytes = 0, total_chunks = 0, map_slots = 0, map_bytes = 0, total = 0;
+    if (!tt::checked_add((add - 1u) / per_chunk, (size_t)2u, &add_chunks) ||
+        !tt::checked_mul(add_chunks, chunk, &bytes) ||
+        !tt::checked_add(dq.size() / per_chunk + 1u, add_chunks, &total_chunks) ||
+        !tt::checked_add(total_chunks, (size_t)8u, &total_chunks) ||
+        !tt::checked_mul(total_chunks, (size_t)4u, &map_slots) ||
+        !tt::checked_add(map_slots, (size_t)2u, &map_slots) ||
+        !tt::checked_mul(map_slots, sizeof(void *), &map_bytes) ||
+        !tt::checked_add(bytes, map_bytes, &total) ||
+        !tt::checked_add(total, (size_t)128u, &total))
+        return false;
     return tt::try_alloc_probe(total);
 }
 
@@ -769,9 +775,8 @@ void finish_destroy_user_queue(void *p)
     if (target) tt_rtwq_unlock_work_queue(target);
 }
 
-void unref_queue(UserQueue *q)
+void unref_queue_finish_last(UserQueue *q)
 {
-    if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL)) return;
     tt::UnwindUndo u(q, finish_destroy_user_queue);
     while (!q->items.empty()) {
         IMFAsyncResult_ *r = q->items.front().r;
@@ -785,6 +790,12 @@ void unref_queue(UserQueue *q)
     pthread_mutex_destroy(&q->m);
     delete q;
     if (target) tt_rtwq_unlock_work_queue(target);
+}
+
+void unref_queue(UserQueue *q)
+{
+    if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL)) return;
+    unref_queue_finish_last(q);
 }
 void unref_queue_host_only(UserQueue *q)
 {
@@ -895,16 +906,28 @@ void run_sys(void *p)
 struct MtItem { UserQueue *q; IMFAsyncResult_ *r; };
 void run_mt(void *p)
 {
-    MtItem *it = (MtItem *)p;
-    UserQueue *q = it->q;
-    IMFAsyncResult_ *r = it->r;
-    delete it;
-    tt::UnwindUndo ended(q, [](void *p) { unref_queue((UserQueue *)p); });
-    tt::UnwindUndo end_host(q, [](void *p) { if (tt_unwind_ending) unref_queue_host_only((UserQueue *)p); }, true);
+    tt::UnwindUndo ended(nullptr, [](void *x) { if (x) unref_queue((UserQueue *)x); });
+    tt::UnwindUndo end_host(nullptr, [](void *x) { if (x && tt_unwind_ending) unref_queue_host_only((UserQueue *)x); }, true);
+    UserQueue *q = nullptr;
+    IMFAsyncResult_ *r = nullptr;
+    {
+        tt::NoSuspend ns;
+        MtItem *it = (MtItem *)p;
+        q = it->q;
+        r = it->r;
+        delete it;
+        ended.held(q);
+        end_host.held(q);
+    }
     if (!call_item(q, r) && tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
-    end_host.end();
-    ended.end();
-    unref_queue(q);
+    bool last = false;
+    {
+        tt::NoSuspend ns;
+        end_host.end();
+        ended.end();
+        last = (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL) == 0);
+    }
+    if (last) unref_queue_finish_last(q);
 }
 
 static bool rtwq_test_fail_handover(void)
@@ -1138,16 +1161,25 @@ public:
         if (inner_) {
             IMFAsyncResult_ *drop = inner_;
             inner_ = nullptr;
+            tt::UnwindUndo q_u(nullptr, [](void *p) { if (p) unref_queue((UserQueue *)p); });
+            tt::UnwindUndo q_hu(nullptr, [](void *p) { if (p && tt_unwind_ending) unref_queue_host_only((UserQueue *)p); }, true);
             {
                 tt::ScopedLock l(sq->m);
                 sq->draining = false;
                 if (sq->dead) pthread_cond_broadcast(&sq->idle);
+                q_u.held(sq);
+                q_hu.held(sq);
             }
-            tt::UnwindUndo q_u(sq, [](void *p) { if (p) unref_queue((UserQueue *)p); });
-            tt::UnwindUndo q_hu(sq, [](void *p) { if (p && tt_unwind_ending) unref_queue_host_only((UserQueue *)p); }, true);
             if (tt_probe_com_slots(drop, { 2 }, false)) { tt::AppCall app; drop->Release(); }
-            q_hu.end();
-            q_u.end();
+            bool last = false;
+            {
+                tt::NoSuspend ns;
+                q_hu.end();
+                q_u.end();
+                last = (__atomic_sub_fetch(&sq->refs, 1, __ATOMIC_ACQ_REL) == 0);
+            }
+            if (last) unref_queue_finish_last(sq);
+            return;
         }
         unref_queue(sq);
     }
@@ -1363,14 +1395,16 @@ void destroy_queue(UserQueue *q, bool drop_items = true)
         if (dropped) drop_work_entries(dropped.p);
     }
     tt_undo_left_below();
+    bool last = false;
     {
         tt::ScopedLock l(q->m);
         while (q->running > (is_current_queue(q) ? 1 : 0) && !tt_process_is_shutting_down())
             tt::cond_wait_answering(&q->idle, &q->m);
+        q_host_undo.end();
+        q_undo.end();
+        last = (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL) == 0);
     }
-    q_host_undo.end();
-    q_undo.end();
-    unref_queue(q);
+    if (last) unref_queue_finish_last(q);
 }
 
 /* ================================================================== scheduled, waiting, periodic items */
@@ -1508,13 +1542,21 @@ void periodic_dec_active(bool plain)
 
 void release_periodic(TimedItem *it)
 {
-    if ((__atomic_sub_fetch(&it->refs, 1, __ATOMIC_SEQ_CST) & ~PERIODIC_STOPPED) != 0) return;
-    tt::UnwindUndo mem_u(it, [](void *p) { periodic_mem_unref((TimedItem *)p); }, true);
+    tt::UnwindUndo mem_u(nullptr, [](void *p) { if (p) periodic_mem_unref((TimedItem *)p); }, true);
+    {
+        tt::NoSuspend ns;
+        if ((__atomic_sub_fetch(&it->refs, 1, __ATOMIC_SEQ_CST) & ~PERIODIC_STOPPED) != 0) return;
+        mem_u.held(it);
+    }
     tt::IUnknown *ctx = it->ctx;
     it->ctx = nullptr;
     if (ctx && tt_probe_com_slots(ctx, { 2 }, false)) { tt::AppCall app; ctx->Release(); }
-    mem_u.end();
-    periodic_mem_unref(it);
+    {
+        tt::NoSuspend ns;
+        mem_u.end();
+        periodic_mem_unref(it);
+    }
+    drain_retired_periodic();
 }
 
 void fire_item(TimedItem *it, bool wait)
@@ -1560,23 +1602,31 @@ WINAPI void periodic_cb(void *inst, void *ctx, void *)
     /* Increment active_periodic BEFORE try_addref (Dekker seq_cst pair with cancel_all_timed_items) so
      * RtwqShutdown never observes active_periodic == 0 while a tick is entering the callback. */
     tt::UnwindUndo active_undo(nullptr, [](void *p) { if (p) periodic_dec_active(true); }, true);
-    __atomic_add_fetch(&active_periodic, 1, __ATOMIC_SEQ_CST);
-    active_undo.held(it);
-    int cur = __atomic_load_n(&it->refs, __ATOMIC_ACQUIRE);
-    for (;;) {
-        if (cur <= 0 || (cur & PERIODIC_STOPPED)) {
-            active_undo.end();
-            periodic_dec_active(false);
-            return;
+    tt::UnwindUndo ref_undo_guest(nullptr, [](void *p) { if (p) release_periodic((TimedItem *)p); });
+    tt::UnwindUndo ref_undo_host(nullptr, [](void *p) {
+        if (p && tt_unwind_ending) {
+            TimedItem *ti = (TimedItem *)p;
+            if ((__atomic_sub_fetch(&ti->refs, 1, __ATOMIC_SEQ_CST) & ~PERIODIC_STOPPED) == 0)
+                periodic_mem_unref(ti);
         }
-        if (__atomic_compare_exchange_n(&it->refs, &cur, cur + 1, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
-            break;
-    }
-    /* Normal SEH unwind releases ctx + mem_ref; TerminateThread (tt_unwind_ending) does host-only ref drop. */
-    tt::UnwindUndo ref_undo_guest(it, [](void *p) { release_periodic((TimedItem *)p); });
-    tt::UnwindUndo ref_undo_host(it, [](void *p) {
-        if (tt_unwind_ending) __atomic_sub_fetch(&((TimedItem *)p)->refs, 1, __ATOMIC_SEQ_CST);
     }, true);
+    {
+        tt::NoSuspend ns;
+        __atomic_add_fetch(&active_periodic, 1, __ATOMIC_SEQ_CST);
+        active_undo.held(it);
+        int cur = __atomic_load_n(&it->refs, __ATOMIC_ACQUIRE);
+        for (;;) {
+            if (cur <= 0 || (cur & PERIODIC_STOPPED)) {
+                active_undo.end();
+                periodic_dec_active(false);
+                return;
+            }
+            if (__atomic_compare_exchange_n(&it->refs, &cur, cur + 1, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+                break;
+        }
+        ref_undo_guest.held(it);
+        ref_undo_host.held(it);
+    }
     /* Disassociate from the TP_TIMER now that it->refs + active_periodic own the callback lifetime:
      * wait_timer only drains ticks that have not yet loaded it->refs, never the guest callback itself
      * (so RemovePeriodicCallback cannot deadlock on caller locks and RtwqShutdown cannot hang if
@@ -1590,16 +1640,38 @@ WINAPI void periodic_cb(void *inst, void *ctx, void *)
                                [](void *p) { periodic_frames = (PeriodicFrame *)p; });
         periodic_frames = &frame;
         { tt::AppCall app; invoke_periodic_callback(it->cb, it->ctx); }
-        ref_undo_host.end();
-        ref_undo_guest.end();
-        /* Release it->ctx before signaling RtwqShutdown() so callers can inspect/free ctx immediately after Shutdown. */
-        release_periodic(it);
+        tt::UnwindUndo mem_u(nullptr, [](void *p) { if (p) periodic_mem_unref((TimedItem *)p); }, true);
+        bool release_last = false;
+        {
+            tt::NoSuspend ns;
+            ref_undo_host.end();
+            ref_undo_guest.end();
+            if ((__atomic_sub_fetch(&it->refs, 1, __ATOMIC_SEQ_CST) & ~PERIODIC_STOPPED) == 0) {
+                release_last = true;
+                mem_u.held(it);
+            }
+        }
+        if (release_last) {
+            /* Release it->ctx before signaling RtwqShutdown() so callers can inspect/free ctx immediately after Shutdown. */
+            tt::IUnknown *c = it->ctx;
+            it->ctx = nullptr;
+            if (c && tt_probe_com_slots(c, { 2 }, false)) { tt::AppCall app; c->Release(); }
+            {
+                tt::NoSuspend ns;
+                mem_u.end();
+                periodic_mem_unref(it);
+            }
+            drain_retired_periodic();
+        }
         pf_undo.back();
         periodic_frames = frame.prev;
         if (com_ok) { com_undo.end(); rtwq_com_mta_leave((void *)1); }
     }
-    active_undo.end();
-    periodic_dec_active(false);
+    {
+        tt::NoSuspend ns;
+        active_undo.end();
+        periodic_dec_active(false);
+    }
 }
 
 void stop_item(TimedItem *it)

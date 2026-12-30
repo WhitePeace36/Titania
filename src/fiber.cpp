@@ -13,6 +13,7 @@
 #include "nt_hook_call.h"
 #include "stack_room.h"
 #include "util/stack_sizes.h"
+#include "util/nosuspend.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
 #include "util/unwind_undo.h"
@@ -1106,69 +1107,75 @@ static WINAPI void tt_DeleteFiber(void *fiber)
         ((exit_t)tt_builtin_lookup("kernel32", "ExitThread"))(1);
         __builtin_unreachable();
     }
-    if (!live_fiber(f, true)) return;   /* a concurrent DeleteFiber won */
-    tt::kill_magic(f->magic);
-    /* Release host-only park counts and saved EH/actctx states before running guest FLS callbacks. */
-    if (f->parked_sys_owner) {
-        uint64_t owner = f->parked_sys_owner;
-        f->parked_sys_owner = 0;
-        tt_thread *cur = tt_current();
-        if (cur && cur->serial == owner) {
-            tt_syscall_fiber_park(-1);
-            tt_syscall_stack_unwind((uintptr_t)__builtin_frame_address(0));
-        } else {
-            pthread_mutex_lock(&conv_fiber_lock);
-            cross_park_push_locked(owner, 1, 0);
-            pthread_mutex_unlock(&conv_fiber_lock);
-        }
-    }
-#ifdef __x86_64__
-    if (f->parked_ntb_owner) {
-        uint64_t owner = f->parked_ntb_owner;
-        f->parked_ntb_owner = 0;
-        tt_thread *cur = tt_current();
-        if (cur && cur->serial == owner) {
-            if (tt_ntb_fiber_parked > 0) tt_ntb_fiber_parked--;
-            if (!tt_ntb_fiber_parked && !tt_ntb_host_rec && !tt_ntb_on_stack((uintptr_t)__builtin_frame_address(0)))
-                tt_ntb_stack_cur = tt_ntb_stack_top;
-        } else {
-            pthread_mutex_lock(&conv_fiber_lock);
-            cross_park_push_locked(owner, 0, 1);
-            pthread_mutex_unlock(&conv_fiber_lock);
-        }
-    }
-#endif
-    if (__builtin_expect(__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0)) {
-        pthread_mutex_lock(&conv_fiber_lock);
-        for (size_t i = 0; i < held_parks.size(); ) {
-            if (held_parks[i].fiber == f) {
-                cross_park_push_locked(held_parks[i].owner_serial, held_parks[i].dec_sys, held_parks[i].dec_ntb);
-                held_parks[i] = held_parks.back();
-                held_parks.pop_back();
-                continue;
+    /* Inner at_end=true wakes any parked creator thread & retires f without alloc/munmap on TerminateThread;
+     * outer at_end=false drains retired stacks/fibers immediately on normal SEH/longjmp unwind. */
+    tt::UnwindUndo u_seh(nullptr, fiber_drain_retired_undo, /*at_end=*/false);
+    tt::UnwindUndo u_end(nullptr, fiber_retire_at_end, /*at_end=*/true);
+    void **fls = nullptr;
+    {
+        tt::NoSuspend ns;
+        if (!live_fiber(f, true)) return;   /* a concurrent DeleteFiber won */
+        tt::kill_magic(f->magic);
+        /* Release host-only park counts and saved EH/actctx states before running guest FLS callbacks. */
+        if (f->parked_sys_owner) {
+            uint64_t owner = f->parked_sys_owner;
+            f->parked_sys_owner = 0;
+            tt_thread *cur = tt_current();
+            if (cur && cur->serial == owner) {
+                tt_syscall_fiber_park(-1);
+                tt_syscall_stack_unwind((uintptr_t)__builtin_frame_address(0));
+            } else {
+                pthread_mutex_lock(&conv_fiber_lock);
+                cross_park_push_locked(owner, 1, 0);
+                pthread_mutex_unlock(&conv_fiber_lock);
             }
-            i++;
         }
-        __atomic_store_n(&held_park_pending, (uint32_t)held_parks.size(), __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&conv_fiber_lock);
+#ifdef __x86_64__
+        if (f->parked_ntb_owner) {
+            uint64_t owner = f->parked_ntb_owner;
+            f->parked_ntb_owner = 0;
+            tt_thread *cur = tt_current();
+            if (cur && cur->serial == owner) {
+                if (tt_ntb_fiber_parked > 0) tt_ntb_fiber_parked--;
+                if (!tt_ntb_fiber_parked && !tt_ntb_host_rec && !tt_ntb_on_stack((uintptr_t)__builtin_frame_address(0)))
+                    tt_ntb_stack_cur = tt_ntb_stack_top;
+            } else {
+                pthread_mutex_lock(&conv_fiber_lock);
+                cross_park_push_locked(owner, 0, 1);
+                pthread_mutex_unlock(&conv_fiber_lock);
+            }
+        }
+#endif
+        if (__builtin_expect(__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0)) {
+            pthread_mutex_lock(&conv_fiber_lock);
+            for (size_t i = 0; i < held_parks.size(); ) {
+                if (held_parks[i].fiber == f) {
+                    cross_park_push_locked(held_parks[i].owner_serial, held_parks[i].dec_sys, held_parks[i].dec_ntb);
+                    held_parks[i] = held_parks.back();
+                    held_parks.pop_back();
+                    continue;
+                }
+                i++;
+            }
+            __atomic_store_n(&held_park_pending, (uint32_t)held_parks.size(), __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&conv_fiber_lock);
+        }
+        if (__builtin_expect(fiber_park_pending(), 0))
+            tt_fiber_reclaim_parked(tt_current());
+        if (f->seh_state) { tt_seh_fiber_free(f->seh_state); f->seh_state = nullptr; }
+        if (f->cxx_eh_state) { tt_cxx_eh_fiber_free(f->cxx_eh_state); f->cxx_eh_state = nullptr; }
+        if (f->actctx) { tt_actctx_fiber_free(f->actctx); f->actctx = nullptr; }
+        fls = f->fls;
+        f->fls = nullptr;
+        u_end.held(f);
     }
-    if (__builtin_expect(fiber_park_pending(), 0))
-        tt_fiber_reclaim_parked(tt_current());
-    if (f->seh_state) { tt_seh_fiber_free(f->seh_state); f->seh_state = nullptr; }
-    if (f->cxx_eh_state) { tt_cxx_eh_fiber_free(f->cxx_eh_state); f->cxx_eh_state = nullptr; }
-    if (f->actctx) { tt_actctx_fiber_free(f->actctx); f->actctx = nullptr; }
-    void **fls = f->fls;
-    f->fls = nullptr;
-    if (fls) {
-        /* Inner at_end=true wakes any parked creator thread & retires f without alloc/munmap on TerminateThread;
-         * outer at_end=false drains retired stacks/fibers immediately on normal SEH/longjmp unwind. */
-        tt::UnwindUndo u_seh(nullptr, fiber_drain_retired_undo, /*at_end=*/false);
-        tt::UnwindUndo u_end(f, fiber_retire_at_end, /*at_end=*/true);
-        tt_fls_destroy(fls);   /* FLS callbacks run for the deleted fiber's values */
+    if (fls) tt_fls_destroy(fls);   /* FLS callbacks run for the deleted fiber's values */
+    {
+        tt::NoSuspend ns;
         u_end.end();
-        u_seh.end();
+        fiber_finish_delete(f);
     }
-    fiber_finish_delete(f);
+    u_seh.end();
 }
 
 TT_EXPORTS("kernel32", fibers,

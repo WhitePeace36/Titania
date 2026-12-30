@@ -344,6 +344,26 @@ struct DxgiLockState {
     }
 };
 
+template <typename T>
+static inline bool mfreader_deque_probe(const std::deque<T> &dq, size_t add = 1u) noexcept
+{
+    if (!add) return true;
+    constexpr size_t chunk = sizeof(T) < 512u ? 512u : sizeof(T);
+    constexpr size_t per_chunk = chunk / sizeof(T) ? chunk / sizeof(T) : 1u;
+    size_t add_chunks = 0, bytes = 0, total_chunks = 0, map_slots = 0, map_bytes = 0, total = 0;
+    if (__builtin_add_overflow((add - 1u) / per_chunk, (size_t)2u, &add_chunks) ||
+        __builtin_mul_overflow(add_chunks, chunk, &bytes) ||
+        __builtin_add_overflow(dq.size() / per_chunk + 1u, add_chunks, &total_chunks) ||
+        __builtin_add_overflow(total_chunks, (size_t)8u, &total_chunks) ||
+        __builtin_mul_overflow(total_chunks, (size_t)4u, &map_slots) ||
+        __builtin_add_overflow(map_slots, (size_t)2u, &map_slots) ||
+        __builtin_mul_overflow(map_slots, sizeof(void *), &map_bytes) ||
+        __builtin_add_overflow(bytes, map_bytes, &total) ||
+        __builtin_add_overflow(total, (size_t)128u, &total))
+        return false;
+    return tt::try_alloc_probe(total);
+}
+
 class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceReaderEx_> {
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     using UnwindLock = tt::UnwindLock;
@@ -395,11 +415,13 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         s.packets.clear();
         s.packet_bytes = 0;
     }
-    void push_packet(Stream &s, AVPacket *p)
+    bool push_packet(Stream &s, AVPacket *p)
     {
+        if (!mfreader_deque_probe(s.packets, 1u)) return false;
         size_t sz = av_pkt_bytes(p);
         s.packets.push_back(p);
         s.packet_bytes += sz;
+        return true;
     }
     AVPacket *pop_packet(Stream &s)
     {
@@ -421,7 +443,14 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             return false;
         }
         for (auto &s : streams_)
-            if (s.av_index == p->stream_index && s.selected) { push_packet(s, p); return true; }
+            if (s.av_index == p->stream_index && s.selected) {
+                if (!push_packet(s, p)) {
+                    av.av_packet_free(&p);
+                    for (auto &st : streams_) st.demux_eof = true;
+                    return false;
+                }
+                return true;
+            }
         av.av_packet_free(&p);
         return true;
     }
@@ -996,6 +1025,7 @@ public:
                 tt::UnwindLock l(lock_);
                 clear_abandoned_requests_locked();
                 if (flushes_) return MF_E_NOTACCEPTING;   /* a flush is pending */
+                if (!mfreader_deque_probe(requests_, 1u)) return E_OUTOFMEMORY;
                 requests_.push_back({ index, flags, false });
                 kick = async_kick_locked(this);
             }
@@ -1047,12 +1077,18 @@ public:
             if (index != ALL_STREAMS && !target) return MF_E_INVALIDSTREAMNUMBER;
             if (!callback_) { flush_locked(index); return S_OK; }
             if (flushes_) return MF_E_INVALIDREQUEST;   /* one flush at a time, as Wine (SOURCE_READER_FLUSHING) */
+            if (!mfreader_deque_probe(requests_, 1u)) return E_OUTOFMEMORY;
             if (target) index = index_of(target);       /* OnFlush names the real stream */
             /* only the flushed stream's reads are cancelled; ANY_STREAM reads only by a flush of all */
-            std::deque<ReadRequest> keep;
-            for (const ReadRequest &q : requests_)
-                if (target && q.stream != ALL_STREAMS && stream(q.stream) != target) keep.push_back(q);
-            requests_.swap(keep);
+            size_t out_i = 0;
+            for (size_t i = 0; i < requests_.size(); i++) {
+                const ReadRequest &q = requests_[i];
+                if (target && q.stream != ALL_STREAMS && stream(q.stream) != target) {
+                    if (out_i != i) requests_[out_i] = q;
+                    out_i++;
+                }
+            }
+            requests_.resize(out_i);
             requests_.push_back({ index, 0, true });
             flushes_++;
             kick = async_kick_locked(this);
@@ -1111,17 +1147,20 @@ public:
                     for (size_t j = 0; j < i; j++)
                         if (r_->streams_[j].st->id == r_->streams_[i].st->id) { ids_ok = false; break; }
                 }
-                snaps.reserve(r_->streams_.size());
-                for (size_t i = 0; i < r_->streams_.size(); i++) {
-                    const Stream &s = r_->streams_[i];
-                    if (!s.native) continue;
-                    /* Clone under lock_ so concurrent SetNativeMediaType cannot free s.native,
-                     * without calling COM AddRef/Release while holding lock_. */
-                    IMFMediaType_ *mt = nullptr;
-                    hr = tt_mf_create_media_type(&mt);
-                    if (hr < 0 || !mt) { hr = hr < 0 ? hr : E_OUTOFMEMORY; break; }
-                    s.native->CopyAllItems(mt);
-                    snaps.push_back({ ids_ok ? (DWORD)s.st->id : (DWORD)i, s.selected, mt });
+                if (!r_->streams_.empty() && !tt::try_vec_grow(snaps, r_->streams_.size())) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    for (size_t i = 0; i < r_->streams_.size(); i++) {
+                        const Stream &s = r_->streams_[i];
+                        if (!s.native) continue;
+                        /* Clone under lock_ so concurrent SetNativeMediaType cannot free s.native,
+                         * without calling COM AddRef/Release while holding lock_. */
+                        IMFMediaType_ *mt = nullptr;
+                        hr = tt_mf_create_media_type(&mt);
+                        if (hr < 0 || !mt) { hr = hr < 0 ? hr : E_OUTOFMEMORY; break; }
+                        s.native->CopyAllItems(mt);
+                        snaps.push_back({ ids_ok ? (DWORD)s.st->id : (DWORD)i, s.selected, mt });
+                    }
                 }
                 if (hr >= 0 && r_->fmt_) {
                     if (r_->fmt_->duration != AV_NOPTS_VALUE) { has_dur = true; dur = (ULONGLONG)r_->fmt_->duration * 10; }
@@ -3091,6 +3130,7 @@ public:
                 tt::ScopedLock l(lock_);
                 clear_abandoned_requests_locked();
                 if (flushes_ || flush_sticky_) return MF_E_NOTACCEPTING;   /* a flush is pending */
+                if (!mfreader_deque_probe(requests_, 1u)) return E_OUTOFMEMORY;
                 requests_.push_back({ index, flags, false });
                 kick = async_kick_locked(this);
             }
@@ -3763,12 +3803,18 @@ public:
                 do_sync_flush = true;
             } else {
                 if (flushes_) return MF_E_INVALIDREQUEST;   /* one flush at a time */
+                if (!mfreader_deque_probe(requests_, 1u)) return E_OUTOFMEMORY;
                 flush_sticky_ = false;
                 /* as SourceReader::Flush: the stream's queued reads are dropped without OnReadSample, then OnFlush */
-                std::deque<ReadRequest> keep;
-                for (const ReadRequest &q : requests_)
-                    if (target && q.stream != ALL_STREAMS && stream_of(q.stream) != target) keep.push_back(q);
-                requests_.swap(keep);
+                size_t out_i = 0;
+                for (size_t i = 0; i < requests_.size(); i++) {
+                    const ReadRequest &q = requests_[i];
+                    if (target && q.stream != ALL_STREAMS && stream_of(q.stream) != target) {
+                        if (out_i != i) requests_[out_i] = q;
+                        out_i++;
+                    }
+                }
+                requests_.resize(out_i);
                 requests_.push_back({ real, 0, true });
                 flushes_++;
                 kick = async_kick_locked(this);

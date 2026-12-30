@@ -994,11 +994,8 @@ MCIERROR load_media(Device *d)
 #endif
 }
 
-/* Pinned by tests/mci.c:541 (expects MCIERR_OUT_OF_MEMORY on 2.6M-event MIDI file); fallible
- * push_ev/sysex probing below still ensures OOM never aborts below this threshold. */
-constexpr size_t MAX_EVENTS = 2u << 20;
 /* a standard MIDI file (or RMID): every track's events merged by tick, with times from the tempo
- * map; offsets in 64 bits, allocation failures answered */
+ * map; offsets in 64 bits, allocation failures answered via fallible push_ev/sysex probing */
 MCIERROR load_midi(Device *d)
 {
     HANDLE f = open_read(d->element);
@@ -1103,7 +1100,6 @@ MCIERROR load_midi(Device *d)
                 q += nd;
                 if (!push_ev(std::move(e))) { free(b); return MCIERR_OUT_OF_MEMORY; }
             } else break;   /* corrupt */
-            if (evs.size() > MAX_EVENTS) { free(b); return MCIERR_OUT_OF_MEMORY; }
         }
     }
     free(b);

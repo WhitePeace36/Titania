@@ -1900,6 +1900,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
         if (!dev_in_ctls_locked(dev)) skip = true;
         if (!skip) for (CustomCtl *cc : custom_ctls) if (!cc->pending_remove && cc->factory_id == fid && cc->dev == dev) { skip = true; break; }
         if (!skip) for (auto &p : custom_creating) if (p.first == fid && p.second == dev) { skip = true; break; }
+        if (!skip && !tt::try_vec_grow(custom_creating, custom_creating.size() + 1u)) skip = true;
         if (!skip) {
             custom_creating.push_back({ fid, dev });
             cu->in_creating = true;
@@ -2025,7 +2026,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
         fac_u.end();
         sink_u.end();
         gc_u.end();
-        if (dev_in_ctls_locked(dev)) {
+        if (dev_in_ctls_locked(dev) && tt::try_vec_grow(custom_ctls, custom_ctls.size() + 1u)) {
             custom_ctls.push_back(cc);
             au->cc = cc;
             published = true;
@@ -2074,15 +2075,23 @@ HRESULT register_custom_factory(FactoryRegKind kind, ICustomGameControllerFactor
     struct MatchedDevs { std::vector<Dev *> devs; size_t next; };
     MatchedDevs *ml = new (std::nothrow) MatchedDevs{ {}, 0 };
     if (!ml) { tt::com_release_safe(factory); return E_OUTOFMEMORY; }
-    bool dup = false;
+    bool dup = false, oom = false;
     {
         tt::ScopedLock l(g_lock);
         for (auto &r : custom_regs) if (same_reg(r, reg)) { dup = true; break; }
         if (!dup) {
-            custom_regs.push_back(reg);
-            for (auto &c : ctls) if (matches_reg(reg, c.dev)) { c.dev->addref(); ml->devs.push_back(c.dev); }
+            size_t match_n = 0;
+            for (auto &c : ctls) if (matches_reg(reg, c.dev)) match_n++;
+            if (!tt::try_vec_grow(custom_regs, custom_regs.size() + 1u) ||
+                (match_n && !tt::try_vec_grow(ml->devs, match_n))) {
+                oom = true;
+            } else {
+                custom_regs.push_back(reg);
+                for (auto &c : ctls) if (matches_reg(reg, c.dev)) { c.dev->addref(); ml->devs.push_back(c.dev); }
+            }
         }
     }
+    if (oom) { delete ml; tt::com_release_safe(factory); return E_OUTOFMEMORY; }
     if (dup) { delete ml; tt::com_release_safe(factory); return S_OK; }
     tt::UnwindUndo ml_u(ml, [](void *p) {
         auto *m = static_cast<MatchedDevs *>(p);
@@ -2134,8 +2143,9 @@ void fire(Handlers &h, IInspectable *obj)
     if (!fl) return;
     {
         tt::ScopedLock l(g_lock);
-        fl->fns.reserve(h.list.size());
-        for (auto &e : h.list) { e.second->retain(); fl->fns.push_back(e.second); }
+        if (tt::try_vec_grow(fl->fns, h.list.size())) {
+            for (auto &e : h.list) { e.second->retain(); fl->fns.push_back(e.second); }
+        }
     }
     tt::UnwindUndo fl_u(fl, [](void *p) {
         auto *l = static_cast<FireList *>(p);
@@ -2187,6 +2197,12 @@ void reconcile()
             for (int ji = 0; ji < n; ji++) still = still || now_buf[(size_t)ji].id == ctls[i].dev->id;
             if (!still) {
                 Dev *gd = ctls[i].dev;
+                size_t need_gc = 0;
+                for (size_t j = 0; j < custom_ctls.size(); j++)
+                    if (custom_ctls[j]->dev == gd && custom_ctls[j]->added_sent) need_gc++;
+                if (!tt::try_vec_grow(rw->gone, rw->gone.size() + 1u) ||
+                    (need_gc && !tt::try_vec_grow(rw->gone_custom, rw->gone_custom.size() + need_gc)))
+                    continue;
                 gd->disconnect();
                 rw->gone.push_back(ctls[i]);
                 ctls.erase(ctls.begin() + (long)i);
@@ -2205,6 +2221,10 @@ void reconcile()
             bool known = false;
             for (auto &c : ctls) known = known || c.dev->id == j.id;
             if (!known) {
+                if (!tt::try_vec_grow(ctls, ctls.size() + 1u) ||
+                    !tt::try_vec_grow(rw->fresh_events, rw->fresh_events.size() + (size_t)K_COUNT) ||
+                    (!custom_regs.empty() && !tt::try_vec_grow(rw->to_attach, rw->to_attach.size() + custom_regs.size())))
+                    break;
                 Ctl c = make_ctl(j);
                 if (!c.dev) continue;
                 ctls.push_back(c);
@@ -2290,9 +2310,18 @@ View *list_view(int k)
     View *v = new (std::nothrow) View(ids[k]);
     if (!v) return nullptr;
     std::vector<WgiBox<IInspectable> *> snap;
+    bool oom = false;
     {
         tt::ScopedLock l(g_lock);
-        for (auto &c : ctls) if (WgiBox<IInspectable> *b = c.box(k)) { b->retain(); snap.push_back(b); }
+        size_t need = 0;
+        for (auto &c : ctls) if (c.box(k)) need++;
+        if (need && !tt::try_vec_grow(snap, need)) oom = true;
+        else for (auto &c : ctls) if (WgiBox<IInspectable> *b = c.box(k)) { b->retain(); snap.push_back(b); }
+    }
+    if (oom || (!snap.empty() && !tt::try_vec_grow(v->items, snap.size()))) {
+        for (auto *b : snap) b->release();
+        v->Release();
+        return nullptr;
     }
     for (auto *b : snap) {
         b->p->AddRef();

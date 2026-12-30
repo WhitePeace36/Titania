@@ -214,6 +214,33 @@ TT_RETIRE_DRAIN_HOOK(g_msxml_http_send_drain_hook, drain_retired_send_guards)
 static pthread_mutex_t xhr_msg_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<LPARAM, HttpRequest *> *xhr_msgs = nullptr;
 static uintptr_t xhr_next_tok = 1;
+static inline bool msxml_copy_str(std::string &dst, const std::string &src) noexcept
+{
+    if (!tt::try_str_reserve(dst, src.size())) return false;
+    dst.assign(src);
+    return true;
+}
+
+template <typename T>
+static inline bool msxml_deque_probe(const std::deque<T> &dq, size_t add = 1u) noexcept
+{
+    if (!add) return true;
+    constexpr size_t chunk = sizeof(T) < 512u ? 512u : sizeof(T);
+    constexpr size_t per_chunk = chunk / sizeof(T) ? chunk / sizeof(T) : 1u;
+    size_t add_chunks = 0, bytes = 0, total_chunks = 0, map_slots = 0, map_bytes = 0, total = 0;
+    if (__builtin_add_overflow((add - 1u) / per_chunk, (size_t)2u, &add_chunks) ||
+        __builtin_mul_overflow(add_chunks, chunk, &bytes) ||
+        __builtin_add_overflow(dq.size() / per_chunk + 1u, add_chunks, &total_chunks) ||
+        __builtin_add_overflow(total_chunks, (size_t)8u, &total_chunks) ||
+        __builtin_mul_overflow(total_chunks, (size_t)4u, &map_slots) ||
+        __builtin_add_overflow(map_slots, (size_t)2u, &map_slots) ||
+        __builtin_mul_overflow(map_slots, sizeof(void *), &map_bytes) ||
+        __builtin_add_overflow(bytes, map_bytes, &total) ||
+        __builtin_add_overflow(total, (size_t)128u, &total))
+        return false;
+    return tt::try_alloc_probe(total);
+}
+
 static bool xhr_post_state(HWND wnd, WPARAM wp, HttpRequest *x)
 {
     LPARAM tok = 0;
@@ -221,6 +248,15 @@ static bool xhr_post_state(HWND wnd, WPARAM wp, HttpRequest *x)
         tt::ScopedLock l(xhr_msg_mu);
         if (!xhr_msgs) xhr_msgs = new (std::nothrow) std::unordered_map<LPARAM, HttpRequest *>();
         if (!xhr_msgs) return false;
+        size_t need = sizeof(std::pair<const LPARAM, HttpRequest *>) + 2u * sizeof(void *) + 64u, next_sz = 0;
+        if (__builtin_add_overflow(xhr_msgs->size(), (size_t)1u, &next_sz)) return false;
+        if (next_sz >= xhr_msgs->bucket_count()) {
+            size_t base = xhr_msgs->bucket_count() > 16u ? xhr_msgs->bucket_count() : 16u, rb = 0;
+            if (__builtin_mul_overflow(base, (size_t)3u * sizeof(void *), &rb) ||
+                __builtin_add_overflow(need, rb, &need))
+                return false;
+        }
+        if (!tt::try_alloc_probe(need)) return false;
         do {
             tok = (LPARAM)(xhr_next_tok++);
             if (!tok) tok = (LPARAM)(xhr_next_tok++);
@@ -713,10 +749,12 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             d = sink;
             if (d) {
                 rec = new (std::nothrow) SinkPinRec{ this, d, self };
-                if (rec) {
+                if (rec && tt::try_vec_grow(sink_pinners, sink_pinners.size() + 1u)) {
                     sink_pinners.push_back(rec);
                     pin_unwind.held(rec);
                 } else {
+                    delete rec;
+                    rec = NULL;
                     d = NULL;
                 }
             }
@@ -746,7 +784,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         std::string mm = utf8(m), uu = utf8(u);
         if (mm.empty() || uu.empty() || mm.find_first_of(" \t\r\n") != std::string::npos) return E_INVALIDARG;
         std::string base;
-        { tt::ScopedLock l(mu); base = site_url; }
+        bool oom = false;
+        { tt::ScopedLock l(mu); oom = !msxml_copy_str(base, site_url); }
+        if (oom) return E_OUTOFMEMORY;
         size_t colon = uu.find("://");
         bool has_scheme = false;
         if (!uu.empty() && isalpha((unsigned char)uu[0])) {
@@ -779,16 +819,24 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             return from_win32(12005);                   /* ERROR_WINHTTP_INVALID_URL */
         }
         if (scheme != "http" && scheme != "https") return from_win32(12006);      /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
+        bool check_origin = false, deny_no_site = false;
+        std::string cur_site;
         {
             tt::ScopedLock l(mu);
             if (!server && (safety_opts & 0x02u /* INTERFACESAFE_FOR_UNTRUSTED_DATA */)) {
                 if (!site_url.empty()) {
-                    std::string orig_site = url_origin(site_url), orig_req = url_origin(uu);
-                    if (!orig_site.empty() && orig_site != orig_req) return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
+                    if (!msxml_copy_str(cur_site, site_url)) oom = true;
+                    else check_origin = true;
                 } else if (version >= 6 && site) {
-                    return (HRESULT)0x80070005u; /* E_ACCESSDENIED: untrusted data with unverified site origin */
+                    deny_no_site = true;
                 }
             }
+        }
+        if (oom) return E_OUTOFMEMORY;
+        if (deny_no_site) return (HRESULT)0x80070005u; /* E_ACCESSDENIED: untrusted data with unverified site origin */
+        if (check_origin) {
+            std::string orig_site = url_origin(cur_site), orig_req = url_origin(uu);
+            if (!orig_site.empty() && orig_site != orig_req) return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
         }
         VARIANT c; tt_VariantInit(&c);
         std::string un, pw;
@@ -802,7 +850,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             cancel_locked();   /* a request still running is abandoned */
             async_mode = as;
             for (char &ch : mm) ch = (char)toupper((unsigned char)ch);   /* "get" is sent as GET */
-            method = mm; url = uu; user = un; tt_wipe(pass); pass.swap(pw);
+            method.swap(mm); url.swap(uu); user.swap(un); tt_wipe(pass); pass.swap(pw);
             headers.clear(); resp.clear(); body = tt::TryBuf(); raw_headers.clear(); status = 0; status_text.clear();
         }
         set_state(LOADING);
@@ -823,7 +871,17 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (!v) return E_INVALIDARG;
         if (hh.find_first_of(":\r\n") != std::string::npos || vv.find_first_of("\r\n") != std::string::npos) return E_INVALIDARG;
         for (auto &p : headers)   /* a header set twice is sent once with both values */
-            if (!strcasecmp(p.first.c_str(), hh.c_str())) { p.second += ", " + vv; return S_OK; }
+            if (!strcasecmp(p.first.c_str(), hh.c_str())) {
+                size_t need = 0;
+                if (__builtin_add_overflow(p.second.size(), (size_t)2u, &need) ||
+                    __builtin_add_overflow(need, vv.size(), &need) ||
+                    !tt::try_str_reserve(p.second, need))
+                    return E_OUTOFMEMORY;
+                p.second.append(", ", 2);
+                p.second.append(vv);
+                return S_OK;
+            }
+        if (!tt::try_vec_grow(headers, headers.size() + 1u)) return E_OUTOFMEMORY;
         headers.push_back({ std::move(hh), std::move(vv) });
         return S_OK;
     }
@@ -839,7 +897,16 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             tt::ScopedLock l(mu);
             if (state < LOADED) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
             for (auto &p : resp)
-                if (!strcasecmp(p.first.c_str(), hh.c_str())) { if (found) all += ", "; all += p.second; found = true; }
+                if (!strcasecmp(p.first.c_str(), hh.c_str())) {
+                    size_t need = 0;
+                    if (__builtin_add_overflow(all.size(), found ? (size_t)2u : (size_t)0u, &need) ||
+                        __builtin_add_overflow(need, p.second.size(), &need) ||
+                        !tt::try_str_reserve(all, need))
+                        return E_OUTOFMEMORY;
+                    if (found) all.append(", ", 2);
+                    all.append(p.second);
+                    found = true;
+                }
         }
         if (!found) { *v = tt_SysAllocStringLen(NULL, 0); return *v ? S_FALSE : E_OUTOFMEMORY; }
         *v = bstr(all);
@@ -853,7 +920,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         {
             tt::ScopedLock l(mu);
             if (state < LOADED) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
-            raw = raw_headers;
+            if (!msxml_copy_str(raw, raw_headers)) return E_OUTOFMEMORY;
         }
         *v = bstr(raw);
         return *v ? S_OK : E_OUTOFMEMORY;
@@ -1093,21 +1160,42 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (state != LOADING || !xfer_done) return E_FAIL;
         tt_http_req *r = new (std::nothrow) tt_http_req();
         if (!r) return E_OUTOFMEMORY;
-        r->method = method; r->url = url; r->user = user; r->pass = pass;
-        r->headers = headers;
+        auto copy_s = [](std::string &dst, const std::string &src) -> bool {
+            if (!tt::try_str_reserve(dst, src.size())) return false;
+            dst.assign(src);
+            return true;
+        };
+        if (!copy_s(r->method, method) || !copy_s(r->url, url) || !copy_s(r->user, user) ||
+            !copy_s(r->pass, pass) || !copy_s(r->proxy, proxy) || !copy_s(r->proxy_user, proxy_user) ||
+            !copy_s(r->proxy_pass, proxy_pass) || !tt::try_vec_grow(r->headers, headers.size() + 3u)) {
+            delete r;
+            return E_OUTOFMEMORY;
+        }
+        for (const auto &hp : headers) {
+            std::string k, v;
+            if (!copy_s(k, hp.first) || !copy_s(v, hp.second)) { delete r; return E_OUTOFMEMORY; }
+            r->headers.push_back({ std::move(k), std::move(v) });
+        }
         auto has_hdr = [&](const char *nm) {
             for (const auto &p : r->headers) if (!strcasecmp(p.first.c_str(), nm)) return true;
             return false;
         };
-        if (!site_url.empty() && site_url.find_first_of("\r\n") == std::string::npos && !has_hdr("Referer"))
-            r->headers.push_back({ "Referer", site_url });
-        if (src.is_text && src.has_body() && !has_hdr("Content-Type"))
-            r->headers.push_back({ "Content-Type", "text/plain;charset=UTF-8" });
+        if (!site_url.empty() && site_url.find_first_of("\r\n") == std::string::npos && !has_hdr("Referer")) {
+            std::string sv;
+            if (!copy_s(sv, site_url)) { delete r; return E_OUTOFMEMORY; }
+            r->headers.push_back({ "Referer", std::move(sv) });
+        }
+        if (src.is_text && src.has_body() && !has_hdr("Content-Type")) {
+            std::string ct;
+            if (!tt::try_str_reserve(ct, 24u)) { delete r; return E_OUTOFMEMORY; }
+            ct.assign("text/plain;charset=UTF-8");
+            r->headers.push_back({ "Content-Type", std::move(ct) });
+        }
+        if (!tt::try_str_reserve(r->agent, 60u)) { delete r; return E_OUTOFMEMORY; }
         r->agent = "Mozilla/4.0 (compatible; Win32; WinHttp.WinHttpRequest.5)";
         r->connect_ms = timeout_connect; r->send_ms = timeout_send; r->recv_ms = timeout_recv;
         /* SXH_SERVER_CERT_IGNORE_*: each flag drops one check, the default verifies everything */
         tt_http_apply_sec_flags(r, cert_flags);
-        r->proxy = proxy; r->proxy_user = proxy_user; r->proxy_pass = proxy_pass;
         r->decompress = true;
         /* Drop caller-supplied Content-Length so wire framing matches actual body and never conflicts with TE (SIB-H14C-2). */
         for (auto it = r->headers.begin(); it != r->headers.end(); ) {
@@ -1138,22 +1226,31 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         std::vector<std::pair<std::string, std::string>> resp;
     };
     /* snapshot status and headers under r->mu (never nested with mu) */
-    static HeaderSnap snapshot_headers(tt_http_req *r)
+    static bool snapshot_headers(tt_http_req *r, HeaderSnap &h)
     {
-        HeaderSnap h;
         std::string raw;
         {
             tt::ScopedLock rl(r->mu);
             h.status = r->status;
-            h.status_text = r->status_text;
-            h.resp = r->resp;
-            raw = r->raw;
+            if (!msxml_copy_str(h.status_text, r->status_text) ||
+                !msxml_copy_str(raw, r->raw) ||
+                (!r->resp.empty() && !tt::try_vec_grow(h.resp, r->resp.size())))
+                return false;
+            for (const auto &hp : r->resp) {
+                std::string k, v;
+                if (!msxml_copy_str(k, hp.first) || !msxml_copy_str(v, hp.second)) return false;
+                h.resp.push_back({ std::move(k), std::move(v) });
+            }
         }
         /* getAllResponseHeaders: the header lines without the status line, each ending in CRLF */
         size_t eol = raw.find("\r\n");
-        h.raw_headers = eol == std::string::npos ? std::string() : raw.substr(eol + 2);
+        if (eol != std::string::npos) {
+            size_t start = eol + 2u, len = raw.size() - start;
+            if (!tt::try_str_reserve(h.raw_headers, len)) return false;
+            h.raw_headers.assign(raw, start, len);
+        }
         while (h.raw_headers.size() >= 4 && !h.raw_headers.compare(h.raw_headers.size() - 4, 4, "\r\n\r\n")) h.raw_headers.resize(h.raw_headers.size() - 2);
-        return h;
+        return true;
     }
     void apply_headers_locked(HeaderSnap &h)
     {
@@ -1339,17 +1436,21 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (hr >= 0) {
             if (!tt_http_wait_headers(r)) hr = send_error(tt_http_get_err(r));
             else {
-                HeaderSnap hs = snapshot_headers(r);
-                bool go;
-                { tt::ScopedLock l(mu); go = live(); if (go) apply_headers_locked(hs); }
-                if (go) set_state(LOADED);
-                { tt::ScopedLock l(mu); go = live(); }
-                if (go) set_state(INTERACTIVE);
-                tt::TryBuf rdata;
-                { tt::ScopedLock l(mu); go = live(); }
-                if (go) hr = read_body(r, rdata);
-                tt::ScopedLock l(mu);
-                if (live() && hr >= 0) body.swap(rdata);
+                HeaderSnap hs;
+                if (!snapshot_headers(r, hs)) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    bool go;
+                    { tt::ScopedLock l(mu); go = live(); if (go) apply_headers_locked(hs); }
+                    if (go) set_state(LOADED);
+                    { tt::ScopedLock l(mu); go = live(); }
+                    if (go) set_state(INTERACTIVE);
+                    tt::TryBuf rdata;
+                    { tt::ScopedLock l(mu); go = live(); }
+                    if (go) hr = read_body(r, rdata);
+                    tt::ScopedLock l(mu);
+                    if (live() && hr >= 0) body.swap(rdata);
+                }
             }
         }
         bool mine;
@@ -1381,30 +1482,38 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         HRESULT hr = S_OK;
         if (!tt_http_wait_headers(r)) hr = transfer_error(tt_http_get_err(r));
         else {
-            HeaderSnap hs = snapshot_headers(r);
+            HeaderSnap hs;
             bool live = false;
-            {
-                tt::ScopedLock l(x->mu);
-                live = j->gen == x->gen;
-                if (live) {
-                    x->apply_headers_locked(hs);
-                    x->pending.push_back(LOADED);
-                    x->pending.push_back(INTERACTIVE);
+            if (!snapshot_headers(r, hs)) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                {
+                    tt::ScopedLock l(x->mu);
+                    live = j->gen == x->gen;
+                    if (live) {
+                        x->apply_headers_locked(hs);
+                        if (msxml_deque_probe(x->pending, 2u)) {
+                            x->pending.push_back(LOADED);
+                            x->pending.push_back(INTERACTIVE);
+                        } else if (msxml_deque_probe(x->pending, 1u)) {
+                            x->pending.push_back(INTERACTIVE);
+                        }
+                    }
                 }
-            }
-            if (live) {
-                x->AddRef();   /* released by the window procedure on the sending thread */
-                if (!xhr_post_state(wnd, 0, x))
-                    __atomic_sub_fetch(&x->refs, 1, __ATOMIC_ACQ_REL);
-            }
-            tt::TryBuf rdata;
-            if (live) {
-                HRESULT rhr = x->read_body(r, rdata);
-                if (rhr < 0) hr = rhr;
-            }
-            if (live) {
-                tt::ScopedLock l(x->mu);
-                if (j->gen == x->gen && hr >= 0) x->body.swap(rdata);
+                if (live) {
+                    x->AddRef();   /* released by the window procedure on the sending thread */
+                    if (!xhr_post_state(wnd, 0, x))
+                        __atomic_sub_fetch(&x->refs, 1, __ATOMIC_ACQ_REL);
+                }
+                tt::TryBuf rdata;
+                if (live) {
+                    HRESULT rhr = x->read_body(r, rdata);
+                    if (rhr < 0) hr = rhr;
+                }
+                if (live) {
+                    tt::ScopedLock l(x->mu);
+                    if (j->gen == x->gen && hr >= 0) x->body.swap(rdata);
+                }
             }
         }
         {
@@ -1412,7 +1521,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             if (j->gen == x->gen) {
                 /* a failed transfer completes too: status is the WinINet/WinHTTP error number (12029, 12007, ...) */
                 if (hr < 0) { x->status = hr & 0xffff; x->status_text.clear(); x->resp.clear(); x->raw_headers.clear(); x->body = tt::TryBuf(); }
-                x->pending.push_back(COMPLETE);
+                if (msxml_deque_probe(x->pending, 1u))
+                    x->pending.push_back(COMPLETE);
+                else if (!x->pending.empty())
+                    x->pending.back() = COMPLETE;
                 x->cur = NULL; x->xfer_done = true; x->completed = true;
                 pthread_cond_broadcast(&x->done_cv);
             }
@@ -1450,10 +1562,12 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 d = sink;
                 if (d) {
                     rec = new (std::nothrow) SinkPinRec{ this, d, self };
-                    if (rec) {
+                    if (rec && tt::try_vec_grow(sink_pinners, sink_pinners.size() + 1u)) {
                         sink_pinners.push_back(rec);
                         pin_unwind.held(rec);
                     } else {
+                        delete rec;
+                        rec = NULL;
                         d = NULL;
                     }
                 }
@@ -1524,24 +1638,30 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         {
             tt::ScopedLock l(mu);
             if (state != COMPLETE) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
-            txt = status_text;
+            if (!msxml_copy_str(txt, status_text)) return E_OUTOFMEMORY;
         }
         *s = bstr(txt);
         return *s ? S_OK : E_OUTOFMEMORY;
     }
-    /* the charset of the Content-Type header, or "" */
-    std::string charset()
+    /* the charset of the Content-Type header, or "" (mu held, fallible under -fno-exceptions) */
+    bool charset_locked(std::string &out) noexcept
     {
+        out.clear();
         for (auto &p : resp) {
             if (strcasecmp(p.first.c_str(), "Content-Type")) continue;
             const char *c = strcasestr(p.second.c_str(), "charset=");
-            if (!c) return "";
-            std::string cs = c + 8;
-            if (!cs.empty() && (cs[0] == '"' || cs[0] == '\'')) cs = cs.substr(1);
-            size_t e = cs.find_first_of("\"'; \t");
-            return e == std::string::npos ? cs : cs.substr(0, e);
+            if (!c) return true;
+            const char *s = c + 8;
+            if (*s == '"' || *s == '\'') s++;
+            const char *e = s;
+            while (*e && *e != '"' && *e != '\'' && *e != ';' && *e != ' ' && *e != '\t') e++;
+            size_t len = (size_t)(e - s);
+            if (!len) return true;
+            if (!tt::try_str_reserve(out, len)) return false;
+            out.assign(s, len);
+            return true;
         }
-        return "";
+        return true;
     }
     HRESULT WINAPI get_responseText(BSTR *out) override
     {
@@ -1552,7 +1672,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             tt::ScopedLock l(mu);
             if (state != COMPLETE) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
             if (!b.append(body.data(), body.size())) return E_OUTOFMEMORY;
-            cs = charset();
+            if (!charset_locked(cs)) return E_OUTOFMEMORY;
         }
         const char *bd = b.data() ? b.data() : "";
         size_t bn = b.size();
@@ -1778,7 +1898,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         {
             tt::ScopedLock l(mu);
             switch (opt) {
-            case -1: url_copy = url; break;
+            case -1: if (!msxml_copy_str(url_copy, url)) return E_OUTOFMEMORY; break;
             case 0: cp = url_codepage; break;
             case 1: esc = escape_percent; break;
             case 2: cf = cert_flags; break;

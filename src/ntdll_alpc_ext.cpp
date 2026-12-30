@@ -94,7 +94,7 @@ inline bool probe_wr(void *p, size_t n, NTSTATUS *st) { return tt_probe_write_ra
 template <class C>
 static bool alpc_hash_insert_bytes(const C &c, size_t *out) noexcept
 {
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    size_t need = sizeof(typename C::value_type) + 2u * sizeof(void *) + 64u, next_sz = 0;
     if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
     if (next_sz >= c.bucket_count()) {
         size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
@@ -117,12 +117,15 @@ static bool alpc_hash_insert_oom_ok(const C &c) noexcept
 static bool alpc_deque_push_oom_ok(const std::deque<PortMsg> &dq) noexcept
 {
     constexpr size_t chunk_bytes = sizeof(PortMsg) < 512u ? 512u : sizeof(PortMsg);
-    constexpr size_t per_chunk = sizeof(PortMsg) < 512u ? (512u / sizeof(PortMsg)) : 1u;
-    size_t chunks = dq.size() / per_chunk + 4u;
-    size_t map_bytes = 0, need = 0;
+    constexpr size_t per_chunk = chunk_bytes / sizeof(PortMsg) ? chunk_bytes / sizeof(PortMsg) : 1u;
+    size_t chunks = 0, map_slots = 0, map_bytes = 0, need = 0;
+    if (!tt::checked_add(dq.size() / per_chunk, (size_t)8u, &chunks)) return false;
     if (chunks < 16u) chunks = 16u;
-    if (!tt::checked_mul(chunks, (size_t)2u * sizeof(void *), &map_bytes) ||
-        !tt::checked_add(chunk_bytes, map_bytes, &need))
+    if (!tt::checked_mul(chunks, (size_t)4u, &map_slots) ||
+        !tt::checked_add(map_slots, (size_t)2u, &map_slots) ||
+        !tt::checked_mul(map_slots, sizeof(void *), &map_bytes) ||
+        !tt::checked_add(chunk_bytes, map_bytes, &need) ||
+        !tt::checked_add(need, (size_t)128u, &need))
         return false;
     return tt::try_alloc_probe(need);
 }

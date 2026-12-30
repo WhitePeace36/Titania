@@ -1419,9 +1419,15 @@ HANDLE wts_open_server_impl(const std::string &name, bool has_name, bool is_ex)
         tt_set_last_error(ERR_RPC_SERVER_UNAVAILABLE_);
         return nullptr;
     }
+    std::string srv_name;
+    const std::string &src_name = has_name ? name : computer_name();
+    if (!tt::try_str_reserve(srv_name, src_name.size())) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    srv_name.assign(src_name);
     tt::ScopedLock l(wts_srv_lock);
     constexpr uintptr_t kMaxIds = (UINTPTR_MAX >> 2) - 2u;
-    std::string srv_name = has_name ? name : computer_name();
     if (wts_srv_handles.size() >= kMaxIds || !session_hash_insert_oom_ok(wts_srv_handles, srv_name.size())) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -1432,7 +1438,7 @@ HANDLE wts_open_server_impl(const std::string &name, bool has_name, bool is_ex)
         if (wts_srv_next_id > kMaxIds || wts_srv_next_id == 0) wts_srv_next_id = 1;
         h = (uintptr_t)0x57540000u + (id << 2);
     } while (!h || h == (uintptr_t)-1 || wts_srv_handles.count(h));
-    wts_srv_handles[h] = { std::move(srv_name), is_ex };
+    wts_srv_handles.emplace(h, WtsServer{ std::move(srv_name), is_ex });
     tt_set_last_error(0);
     return (HANDLE)h;
 }
@@ -2432,11 +2438,40 @@ BOOL wts_query_user_config_impl(const C *srv, const C *user, DWORD cls, C **out,
     ukey = ustr;
     for (char &c : ukey) c = (char)tolower((unsigned char)c);
     WtsUserCfg cfg;
+    bool cfg_oom = false;
     {
+        auto copy_cfg_s = [](std::string &dst, const std::string &src) -> bool {
+            if (!tt::try_str_reserve(dst, src.size())) return false;
+            dst.assign(src);
+            return true;
+        };
         tt::ScopedLock l(wts_srv_lock);
         auto it = wts_user_cfgs.find(ukey);
-        if (it != wts_user_cfgs.end()) cfg = it->second;
+        if (it != wts_user_cfgs.end()) {
+            const WtsUserCfg &s = it->second;
+            cfg.InheritInitialProgram = s.InheritInitialProgram;
+            cfg.AllowLogonTerminalServer = s.AllowLogonTerminalServer;
+            cfg.TimeoutSettingsConnections = s.TimeoutSettingsConnections;
+            cfg.TimeoutSettingsDisconnections = s.TimeoutSettingsDisconnections;
+            cfg.TimeoutSettingsIdle = s.TimeoutSettingsIdle;
+            cfg.DeviceClientDrives = s.DeviceClientDrives;
+            cfg.DeviceClientPrinters = s.DeviceClientPrinters;
+            cfg.ClientDefaultPrinter = s.ClientDefaultPrinter;
+            cfg.BrokenTimeoutSettings = s.BrokenTimeoutSettings;
+            cfg.ReconnectSettings = s.ReconnectSettings;
+            cfg.ModemCallbackSettings = s.ModemCallbackSettings;
+            cfg.ShadowingSettings = s.ShadowingSettings;
+            cfg.TerminalServerRemoteHomeDir = s.TerminalServerRemoteHomeDir;
+            if (!copy_cfg_s(cfg.InitialProgram, s.InitialProgram) ||
+                !copy_cfg_s(cfg.WorkDirectory, s.WorkDirectory) ||
+                !copy_cfg_s(cfg.ModemCallbackPhoneNumber, s.ModemCallbackPhoneNumber) ||
+                !copy_cfg_s(cfg.TerminalServerProfilePath, s.TerminalServerProfilePath) ||
+                !copy_cfg_s(cfg.TerminalServerHomeDir, s.TerminalServerHomeDir) ||
+                !copy_cfg_s(cfg.TerminalServerHomeDirDrive, s.TerminalServerHomeDirDrive))
+                cfg_oom = true;
+        }
     }
+    if (cfg_oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto ret_str = [&](const std::string &s) -> BOOL {
         if constexpr (std::is_same_v<C, WCHAR>) {
             WCHAR *w = tt_u2w(s.c_str(), -1);
@@ -3134,25 +3169,27 @@ static WINAPI HRESULT tt_RegisterApplicationRestart(const WCHAR *cmd, DWORD flag
         size_t n = 0;
         if (!tt_safe_wcsnlen(cmd, 1024, &n)) return (HRESULT)0x80004003;   /* E_POINTER */
         if (n >= 1024 /* RESTART_MAX_CMD_LINE */) return (HRESULT)0x80070057;   /* E_INVALIDARG */
+        if (!tt::try_vec_grow(local_cmd, n + 1u)) return (HRESULT)0x8007000E;   /* E_OUTOFMEMORY */
         local_cmd.resize(n + 1, 0);
         if (n && !tt_peek_copy(local_cmd.data(), cmd, n * sizeof(WCHAR))) return (HRESULT)0x80004003;
     } else {
+        if (!tt::try_vec_grow(local_cmd, local_cmd.size() + 1u)) return (HRESULT)0x8007000E;   /* E_OUTOFMEMORY */
         local_cmd.push_back(0);
     }
     if (flags & ~0xFu) return (HRESULT)0x80070057;   /* E_INVALIDARG */
-    pthread_mutex_lock(&restart_lock);
-    restart_cmd = std::move(local_cmd);
-    restart_flags = flags;
-    restart_registered = true;
-    pthread_mutex_unlock(&restart_lock);
+    {
+        tt::ScopedLock l(restart_lock);
+        restart_cmd = std::move(local_cmd);
+        restart_flags = flags;
+        restart_registered = true;
+    }
     return 0;
 }
 static WINAPI HRESULT tt_UnregisterApplicationRestart(void)
 {
-    pthread_mutex_lock(&restart_lock);
+    tt::ScopedLock l(restart_lock);
     restart_registered = false;
     restart_cmd.clear();
-    pthread_mutex_unlock(&restart_lock);
     return 0;
 }
 static WINAPI HRESULT tt_GetApplicationRestartSettings(HANDLE process, WCHAR *cmd, DWORD *size, DWORD *flags)
@@ -3169,16 +3206,21 @@ static WINAPI HRESULT tt_GetApplicationRestartSettings(HANDLE process, WCHAR *cm
         return (HRESULT)0x80070490;          /* another process's registration: not visible here (ERROR_NOT_FOUND) */
     DWORD avail = 0;
     memcpy(&avail, size, sizeof avail);
-    bool reg = false;
+    bool reg = false, oom = false;
     std::vector<WCHAR> cmd_copy;
     DWORD flags_copy = 0;
-    pthread_mutex_lock(&restart_lock);
-    reg = restart_registered;
-    if (reg) {
-        cmd_copy = restart_cmd;
-        flags_copy = restart_flags;
+    {
+        tt::ScopedLock l(restart_lock);
+        reg = restart_registered;
+        if (reg) {
+            if (!restart_cmd.empty() && !tt::try_vec_grow(cmd_copy, restart_cmd.size())) oom = true;
+            else {
+                cmd_copy.assign(restart_cmd.begin(), restart_cmd.end());
+                flags_copy = restart_flags;
+            }
+        }
     }
-    pthread_mutex_unlock(&restart_lock);
+    if (oom) return (HRESULT)0x8007000E;   /* E_OUTOFMEMORY */
     HRESULT hr = 0;
     if (!reg) hr = (HRESULT)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
     else {

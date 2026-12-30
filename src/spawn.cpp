@@ -2203,32 +2203,64 @@ DWORD program_error(const std::string &unix_path, int *subsys)
         return std::all_of(f, f + got, [](uint8_t b) { return !b; }) ? 1392 /* ERROR_FILE_CORRUPT */ : 216 /* ERROR_EXE_MACHINE_TYPE_MISMATCH */;
     }
     size_t have_n = (size_t)got;
-    auto have = [&](uint64_t n) -> DWORD {   /* f: the first n bytes */
-        if (n > size || n > 0x10000000u) return 193;
-        if (n <= have_n) return 0;
-        uint8_t *m = (uint8_t *)realloc(c.more, (size_t)n);
-        if (!m) return ERROR_NOT_ENOUGH_MEMORY;
-        f = c.more = m;
-        if (!tt_pread_all(fd, m, (size_t)n, 0)) return 193;
-        have_n = (size_t)n;
-        return 0;
-    };
-    if (size < 0x40) return 216;
-    if (DWORD e = have(0x40)) return e;
+    if (size < 0x40 || have_n < 0x40) return 216;
     uint32_t pe; uint16_t machine, sections, opt_size, flags, magic, ss;
     memcpy(&pe, f + 0x3C, 4);
-    if ((uint64_t)pe + 4 > size) return 216;   /* a program for DOS has bytes of its own there */
-    if (DWORD e = have((uint64_t)pe + 4)) return e;
-    if (memcmp(f + pe, "PE\0\0", 4)) return 216;   /* DOS, NE, LE, LX */
-    if (DWORD e = have((uint64_t)pe + 24 + 72)) return e;
-    memcpy(&machine, f + pe + 4, 2); memcpy(&sections, f + pe + 6, 2); memcpy(&opt_size, f + pe + 20, 2); memcpy(&flags, f + pe + 22, 2);
-    memcpy(&magic, f + pe + 24, 2); memcpy(&ss, f + pe + 24 + 68, 2);
+    if (pe > (uint32_t)INT32_MAX || (uint64_t)pe + 4u > size) return 216;   /* a program for DOS has bytes of its own there */
+    uint8_t nt_head[24 + 72];
+    if ((uint64_t)pe + 4u <= have_n) {
+        if (memcmp(f + pe, "PE\0\0", 4)) return 216;   /* DOS, NE, LE, LX */
+    } else {
+        if (!tt_pread_all(fd, nt_head, 4, (off_t)pe)) return 193;
+        if (memcmp(nt_head, "PE\0\0", 4)) return 216;
+    }
+    if ((uint64_t)pe + sizeof nt_head > size) return 193;
+    const uint8_t *nt = nullptr;
+    if ((uint64_t)pe + sizeof nt_head <= have_n) {
+        nt = f + pe;
+    } else {
+        if (!tt_pread_all(fd, nt_head, sizeof nt_head, (off_t)pe)) return 193;
+        nt = nt_head;
+    }
+    memcpy(&machine, nt + 4, 2); memcpy(&sections, nt + 6, 2); memcpy(&opt_size, nt + 20, 2); memcpy(&flags, nt + 22, 2);
+    memcpy(&magic, nt + 24, 2); memcpy(&ss, nt + 24 + 68, 2);
     if (machine != 0x8664 && machine != 0x14C)   /* ARM64 with a 64-bit header and ARM with a 32-bit one are other machines, the rest is no program */
         return !machine || machine == (magic == 0x20B ? 0xAA64 : 0x1C4) ? 216 : 193;
     if ((flags & 0x2002) != 2) return 193;   /* a DLL, or not IMAGE_FILE_EXECUTABLE_IMAGE */
-    if (DWORD e = have((uint64_t)pe + 24 + std::max<uint32_t>(opt_size, 72) + 40u * sections)) return e;
+    const uint64_t hdr_len = 24ull + std::max<uint32_t>(opt_size, 72u) + 40ull * sections;
+    if (hdr_len > size || (uint64_t)pe > size - hdr_len) return 193;
     *subsys = ss;
-    return !tt_loader::pe_image_ok(f, (size_t)size) ? 193 : ss < 2 ? 129 /* ERROR_CHILD_NOT_COMPLETE: not for Win32 */ : 0;
+    bool img_ok = false;
+    if ((uint64_t)pe + hdr_len <= have_n && size <= (uint64_t)SIZE_MAX) {
+        img_ok = tt_loader::pe_image_ok(f, (size_t)size);
+    } else {
+        if (hdr_len > (uint64_t)SIZE_MAX) return ERROR_NOT_ENOUGH_MEMORY;
+        uint8_t *hdr_buf = (uint8_t *)malloc((size_t)hdr_len);
+        if (!hdr_buf) return ERROR_NOT_ENOUGH_MEMORY;
+        bool rd_ok = tt_pread_all(fd, hdr_buf, (size_t)hdr_len, (off_t)pe);
+        if (rd_ok) {
+            uint32_t salign, falign, soi, soh;
+            const uint8_t *opt = hdr_buf + 24;
+            memcpy(&salign, opt + 32, 4); memcpy(&falign, opt + 36, 4);
+            memcpy(&soi, opt + 56, 4); memcpy(&soh, opt + 60, 4);
+            auto pow2 = [](uint32_t v) { return v && !(v & (v - 1)); };
+            uint64_t img_sz = ((uint64_t)soi + 0xFFFull) & ~0xFFFull;
+            img_ok = pow2(salign) && pow2(falign) && soi && soh <= img_sz &&
+                     (sections || salign < 0x1000u ||
+                      img_sz <= (((uint64_t)soh + salign - 1u) & ~(uint64_t)(salign - 1u)));
+            const uint64_t sec_off = 24ull + opt_size;
+            for (unsigned i = 0; img_ok && i < sections; i++) {
+                uint32_t vs, va, raw, ptr;
+                const uint8_t *s = hdr_buf + sec_off + 40ull * i;
+                memcpy(&vs, s + 8, 4); memcpy(&va, s + 12, 4); memcpy(&raw, s + 16, 4); memcpy(&ptr, s + 20, 4);
+                if ((raw && (uint64_t)ptr + raw > size) || (uint64_t)va + (vs ? vs : raw) > img_sz)
+                    img_ok = false;
+            }
+        }
+        free(hdr_buf);
+        if (!rd_ok) return 193;
+    }
+    return !img_ok ? 193 : ss < 2 ? 129 /* ERROR_CHILD_NOT_COMPLETE: not for Win32 */ : 0;
 }
 bool exists_file(const ws &win, std::string &unix_out, bool *path_missing = nullptr, bool *is_dir = nullptr, DWORD *other_err = nullptr)
 {
@@ -4543,18 +4575,23 @@ static WINAPI __attribute__((noinline, cold)) BOOL get_exit_code_process_slow_ms
     DWORD st = __atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)
         ? __atomic_load_n(&o->u.process.status, __ATOMIC_RELAXED)
         : STILL_ACTIVE_;
-    memcpy(code, &st, sizeof st);
+    if (!tt_poke(code, st)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
     return TRUE;
 }
 static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)
 {
     if (__builtin_expect(!code || !tt_mem_writable(code, sizeof *code), 0))
         return get_exit_code_process_slow_ms(h, code);
-    if (h == (HANDLE)(LONG_PTR)-1) { DWORD st = STILL_ACTIVE_; memcpy(code, &st, sizeof st); return TRUE; }
+    if (h == (HANDLE)(LONG_PTR)-1) {
+        if (__builtin_expect(tt_poke(code, (DWORD)STILL_ACTIVE_), 1)) return TRUE;
+        tt_set_last_nt_error((NTSTATUS)0xC000000D);
+        return FALSE;
+    }
     DWORD st = 0;
     if (tt_handle_peek_proc_exit_ms(h, &st)) {
-        memcpy(code, &st, sizeof st);
-        return TRUE;
+        if (__builtin_expect(tt_poke(code, st), 1)) return TRUE;
+        tt_set_last_nt_error((NTSTATUS)0xC000000D);
+        return FALSE;
     }
     return get_exit_code_process_slow_ms(h, code);
 }
@@ -7407,7 +7444,7 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
     }
     uint32_t lfanew = 0;
     memcpy(&lfanew, dos + 0x3C, 4);
-    if (lfanew < 64 || lfanew > 0x10000000u || (uint64_t)lfanew + 26 > (uint64_t)st.st_size) {
+    if (lfanew < 64 || lfanew > (uint32_t)INT32_MAX || (uint64_t)lfanew + 26u > (uint64_t)st.st_size) {
         close(fd);
         fail_state = PsCreateFailExeFormat;
         return UP_INVALID_IMAGE_FORMAT;

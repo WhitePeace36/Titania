@@ -18,6 +18,7 @@
 #include "util/guest_copy.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
@@ -587,6 +588,8 @@ static bool compile_builtin_bpf(int linktype, int snaplen, const char *expr, std
 }
 
 /* ---- Handle representations ---- */
+static pthread_mutex_t g_pcap_lock = PTHREAD_MUTEX_INITIALIZER;
+
 struct PcapHandle {
     void *host = nullptr; /* non-null if backed by host libpcap live handle */
     bool is_dead = false;
@@ -628,8 +631,11 @@ struct PcapHandle {
     win_pcap_pkthdr *guest_hdr = nullptr;
     uint8_t *guest_pkt = nullptr;
     size_t guest_pkt_cap = 0;
+    char *guest_errbuf = nullptr;
     win_pcap_samp samp{ 0, 0 };
+    win_pcap_samp *guest_samp = nullptr;
     win_pcap_stat last_stat{};
+    win_pcap_stat *guest_last_stat = nullptr;
     uint32_t stat_recv = 0;
     uint32_t stat_drop = 0;
     PcapHandle *next_retired = nullptr;
@@ -637,12 +643,45 @@ struct PcapHandle {
     ~PcapHandle() {
         if (guest_hdr) tt_heap_free(guest_hdr);
         if (guest_pkt) tt_heap_free(guest_pkt);
+        if (guest_errbuf) tt_heap_free(guest_errbuf);
+        if (guest_samp) tt_heap_free(guest_samp);
+        if (guest_last_stat) tt_heap_free(guest_last_stat);
     }
     PcapHandle(const PcapHandle &) = delete;
     PcapHandle &operator=(const PcapHandle &) = delete;
     win_pcap_pkthdr *ensure_guest_hdr() {
         if (!guest_hdr) guest_hdr = (win_pcap_pkthdr *)tt_heap_alloc(sizeof(win_pcap_pkthdr), true);
         return guest_hdr;
+    }
+    char *ensure_guest_errbuf() {
+        char *p = __atomic_load_n(&guest_errbuf, __ATOMIC_ACQUIRE);
+        if (p) return p;
+        tt::ScopedLock l(g_pcap_lock);
+        if (guest_errbuf) return guest_errbuf;
+        p = (char *)tt_heap_alloc(PCAP_ERRBUF_SZ, true);
+        if (p) __atomic_store_n(&guest_errbuf, p, __ATOMIC_RELEASE);
+        return p;
+    }
+    win_pcap_samp *ensure_guest_samp() {
+        win_pcap_samp *p = __atomic_load_n(&guest_samp, __ATOMIC_ACQUIRE);
+        if (p) return p;
+        tt::ScopedLock l(g_pcap_lock);
+        if (guest_samp) return guest_samp;
+        p = (win_pcap_samp *)tt_heap_alloc(sizeof(win_pcap_samp), true);
+        if (p) {
+            *p = samp;
+            __atomic_store_n(&guest_samp, p, __ATOMIC_RELEASE);
+        }
+        return p;
+    }
+    win_pcap_stat *ensure_guest_last_stat() {
+        win_pcap_stat *p = __atomic_load_n(&guest_last_stat, __ATOMIC_ACQUIRE);
+        if (p) return p;
+        tt::ScopedLock l(g_pcap_lock);
+        if (guest_last_stat) return guest_last_stat;
+        p = (win_pcap_stat *)tt_heap_alloc(sizeof(win_pcap_stat), true);
+        if (p) __atomic_store_n(&guest_last_stat, p, __ATOMIC_RELEASE);
+        return p;
     }
     uint8_t *ensure_guest_pkt(size_t need) {
         size_t sz = need ? need : 1;
@@ -796,7 +835,6 @@ static char *pcap_guest_strdup(const char *s)
     return p;
 }
 
-static pthread_mutex_t g_pcap_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<PcapHandle *> g_pcap_handles;
 static std::unordered_set<PcapDumper *> g_pcap_dumpers;
 static std::unordered_set<win_pcap_if *> g_pcap_if_nodes;
@@ -811,10 +849,52 @@ static std::unordered_set<void *> g_pcap_bpf_insns;
 static std::unordered_map<win_pcap_send_queue *, SendQueueMeta> g_pcap_sendqueues;
 static std::vector<std::string> g_remoteact_hosts;
 static std::atomic<uint32_t> g_fmt_ring_idx{0};
-static char g_bpf_img_ring[8][256];
-static char g_dlt_desc_ring[8][64];
-static win_pcap_etherent g_etherent_ring[4];
 static std::atomic<uint32_t> g_etherent_idx{0};
+static std::unordered_map<const char *, char *> g_const_str_guest;
+
+struct PcapGuestRings {
+    char lookupdev_ring[8][256];
+    char strerror_ring[8][256];
+    char bpf_img_ring[8][256];
+    char dlt_desc_ring[8][64];
+    win_pcap_etherent etherent_ring[4];
+};
+static PcapGuestRings *g_guest_rings = nullptr;
+
+static PcapGuestRings *ensure_guest_rings()
+{
+    PcapGuestRings *r = __atomic_load_n(&g_guest_rings, __ATOMIC_ACQUIRE);
+    if (r) return r;
+    tt::ScopedLock l(g_pcap_lock);
+    if (g_guest_rings) return g_guest_rings;
+    r = (PcapGuestRings *)tt_heap_alloc(sizeof(PcapGuestRings), true);
+    if (r) {
+        for (auto &slot : r->lookupdev_ring) memcpy(slot, "lo", 3);
+        __atomic_store_n(&g_guest_rings, r, __ATOMIC_RELEASE);
+    }
+    return r;
+}
+
+static const char *pcap_guest_const_str(const char *lit)
+{
+    if (!lit) return nullptr;
+    tt::ScopedLock l(g_pcap_lock);
+    auto it = g_const_str_guest.find(lit);
+    if (it != g_const_str_guest.end()) return it->second;
+    size_t need = sizeof(std::pair<const char *const, char *>) + 2u * sizeof(void *) + 64u, next_sz = 0;
+    if (__builtin_add_overflow(g_const_str_guest.size(), (size_t)1u, &next_sz)) return nullptr;
+    if (next_sz >= g_const_str_guest.bucket_count()) {
+        size_t base = g_const_str_guest.bucket_count() > 16u ? g_const_str_guest.bucket_count() : 16u, rb = 0;
+        if (__builtin_mul_overflow(base, (size_t)3u * sizeof(void *), &rb) ||
+            __builtin_add_overflow(need, rb, &need))
+            return nullptr;
+    }
+    if (!tt::try_alloc_probe(need)) return nullptr;
+    char *copy = pcap_guest_strdup(lit);
+    if (!copy) return nullptr;
+    g_const_str_guest.emplace(lit, copy);
+    return copy;
+}
 
 static bool is_live_pcap(PcapHandle *p)
 {
@@ -981,7 +1061,6 @@ static void free_win_if_list(win_pcap_if *head)
     }
 }
 
-static char g_lookupdev_buf[256] = "lo";
 static char *g_lib_ver_guest = nullptr;
 
 } // namespace tt_wpcap
@@ -1019,28 +1098,39 @@ static CDECL const char *tt_pcap_lib_version(void)
 
 static CDECL const char *tt_pcap_statustostr(int error)
 {
+    const char *msg = "Unknown error";
     switch (error) {
-    case 0: return "No error";
-    case PCAP_ERROR: return "Generic error";
-    case PCAP_ERROR_BREAK: return "Loop terminated by pcap_breakloop";
-    case PCAP_ERROR_NOT_ACTIVATED: return "The pcap handle has not been activated";
-    case PCAP_ERROR_ACTIVATED: return "The setting can't be changed after the pcap handle is activated";
-    case PCAP_ERROR_NO_SUCH_DEVICE: return "No such device exists";
-    case PCAP_ERROR_RFMON_NOTSUP: return "That device doesn't support monitor mode";
-    case PCAP_ERROR_NOT_RFMON: return "That operation is supported only in monitor mode";
-    case PCAP_ERROR_PERM_DENIED: return "You don't have permission to capture on that device";
-    case PCAP_ERROR_IFACE_NOT_UP: return "That device is not up";
-    case PCAP_ERROR_CANTSET_TSTAMP_TYPE: return "This device doesn't support setting the time stamp type";
-    case PCAP_ERROR_PROMISC_PERM_DENIED: return "You don't have permission to capture in promiscuous mode";
-    case PCAP_ERROR_TSTAMP_PRECISION_NOTSUP: return "That device doesn't support that time stamp precision";
-    case PCAP_WARNING: return "Generic warning";
-    case PCAP_WARNING_PROMISC_NOTSUP: return "Promiscuous mode not supported";
-    case PCAP_WARNING_TSTAMP_TYPE_NOTSUP: return "Time stamp type not supported";
-    default: return "Unknown error";
+    case 0: msg = "No error"; break;
+    case PCAP_ERROR: msg = "Generic error"; break;
+    case PCAP_ERROR_BREAK: msg = "Loop terminated by pcap_breakloop"; break;
+    case PCAP_ERROR_NOT_ACTIVATED: msg = "The pcap handle has not been activated"; break;
+    case PCAP_ERROR_ACTIVATED: msg = "The setting can't be changed after the pcap handle is activated"; break;
+    case PCAP_ERROR_NO_SUCH_DEVICE: msg = "No such device exists"; break;
+    case PCAP_ERROR_RFMON_NOTSUP: msg = "That device doesn't support monitor mode"; break;
+    case PCAP_ERROR_NOT_RFMON: msg = "That operation is supported only in monitor mode"; break;
+    case PCAP_ERROR_PERM_DENIED: msg = "You don't have permission to capture on that device"; break;
+    case PCAP_ERROR_IFACE_NOT_UP: msg = "That device is not up"; break;
+    case PCAP_ERROR_CANTSET_TSTAMP_TYPE: msg = "This device doesn't support setting the time stamp type"; break;
+    case PCAP_ERROR_PROMISC_PERM_DENIED: msg = "You don't have permission to capture in promiscuous mode"; break;
+    case PCAP_ERROR_TSTAMP_PRECISION_NOTSUP: msg = "That device doesn't support that time stamp precision"; break;
+    case PCAP_WARNING: msg = "Generic warning"; break;
+    case PCAP_WARNING_PROMISC_NOTSUP: msg = "Promiscuous mode not supported"; break;
+    case PCAP_WARNING_TSTAMP_TYPE_NOTSUP: msg = "Time stamp type not supported"; break;
+    default: break;
     }
+    return pcap_guest_const_str(msg);
 }
 
-static CDECL const char *tt_pcap_strerror(int error) { return strerror(error); }
+static CDECL const char *tt_pcap_strerror(int error)
+{
+    PcapGuestRings *r = ensure_guest_rings();
+    if (!r) return nullptr;
+    char tmp[256] = {};
+    const char *s = strerror_r(error, tmp, sizeof(tmp));
+    uint32_t slot = g_fmt_ring_idx.fetch_add(1, std::memory_order_relaxed) & 7u;
+    snprintf(r->strerror_ring[slot], sizeof(r->strerror_ring[slot]), "%s", s ? s : "Unknown error");
+    return r->strerror_ring[slot];
+}
 
 static CDECL int tt_pcap_findalldevs(win_pcap_if **alldevsp, char *errbuf)
 {
@@ -1123,9 +1213,16 @@ static CDECL char *tt_pcap_lookupdev(char *errbuf)
     for (win_pcap_if *d = devs; d; d = d->next) {
         if (!(d->flags & PCAP_IF_LOOPBACK) && (d->flags & PCAP_IF_UP)) { pick = d; break; }
     }
-    snprintf(g_lookupdev_buf, sizeof(g_lookupdev_buf), "%s", pick->name ? pick->name : "lo");
+    PcapGuestRings *r = ensure_guest_rings();
+    if (!r) {
+        free_win_if_list(devs);
+        set_err(errbuf, "out of memory");
+        return nullptr;
+    }
+    uint32_t slot = g_fmt_ring_idx.fetch_add(1, std::memory_order_relaxed) & 7u;
+    snprintf(r->lookupdev_ring[slot], sizeof(r->lookupdev_ring[slot]), "%s", pick->name ? pick->name : "lo");
     free_win_if_list(devs);
-    return g_lookupdev_buf;
+    return r->lookupdev_ring[slot];
 }
 
 static CDECL int tt_pcap_lookupnet(const char *device, uint32_t *netp, uint32_t *maskp, char *errbuf)
@@ -1462,14 +1559,14 @@ static CDECL int tt_pcap_datalink_name_to_val(const char *name)
 static CDECL const char *tt_pcap_datalink_val_to_name(int dlt)
 {
     for (const auto &d : kDatalinks)
-        if (d.val == dlt) return d.name;
+        if (d.val == dlt) return pcap_guest_const_str(d.name);
     return nullptr;
 }
 
 static CDECL const char *tt_pcap_datalink_val_to_description(int dlt)
 {
     for (const auto &d : kDatalinks)
-        if (d.val == dlt) return d.desc;
+        if (d.val == dlt) return pcap_guest_const_str(d.desc);
     return nullptr;
 }
 
@@ -1550,14 +1647,14 @@ static CDECL int tt_pcap_tstamp_type_name_to_val(const char *name)
 static CDECL const char *tt_pcap_tstamp_type_val_to_name(int tstamp_type)
 {
     for (const auto &t : kTstampTypes)
-        if (t.val == tstamp_type) return t.name;
+        if (t.val == tstamp_type) return pcap_guest_const_str(t.name);
     return nullptr;
 }
 
 static CDECL const char *tt_pcap_tstamp_type_val_to_description(int tstamp_type)
 {
     for (const auto &t : kTstampTypes)
-        if (t.val == tstamp_type) return t.desc;
+        if (t.val == tstamp_type) return pcap_guest_const_str(t.desc);
     return nullptr;
 }
 
@@ -1663,10 +1760,13 @@ static CDECL int tt_pcap_minor_version(PcapHandle *p) { return p ? p->minor_ver 
 
 static CDECL char *tt_pcap_geterr(PcapHandle *p)
 {
-    if (!p) return (char *)"null pcap handle";
+    if (!p) return (char *)pcap_guest_const_str("null pcap handle");
     HostPcapApi &h = host_pcap();
-    if (p->host && h.geterr) return h.geterr(p->host);
-    return p->errbuf;
+    const char *src = (p->host && h.geterr) ? h.geterr(p->host) : p->errbuf;
+    char *dst = p->ensure_guest_errbuf();
+    if (!dst) return nullptr;
+    snprintf(dst, PCAP_ERRBUF_SZ, "%s", src ? src : "");
+    return dst;
 }
 
 static CDECL int tt_pcap_getnonblock(PcapHandle *p, char *errbuf)
@@ -2227,8 +2327,10 @@ static CDECL char *tt_bpf_image(const win_bpf_insn *p, int n)
     if (!p || !tt_mem_readable(p, sizeof(win_bpf_insn))) return nullptr;
     win_bpf_insn ins{};
     memcpy(&ins, p, sizeof(ins));
+    PcapGuestRings *r = ensure_guest_rings();
+    if (!r) return nullptr;
     uint32_t slot = g_fmt_ring_idx.fetch_add(1, std::memory_order_relaxed) & 7u;
-    char *buf = g_bpf_img_ring[slot];
+    char *buf = r->bpf_img_ring[slot];
     const char *op = "unimp";
     char operand[128] = {};
     uint16_t cls = ins.code & 0x07;
@@ -2382,9 +2484,11 @@ static CDECL const char *tt_pcap_datalink_val_to_description_or_dlt(int dlt)
 {
     const char *desc = tt_pcap_datalink_val_to_description(dlt);
     if (desc) return desc;
+    PcapGuestRings *r = ensure_guest_rings();
+    if (!r) return nullptr;
     uint32_t slot = g_fmt_ring_idx.fetch_add(1, std::memory_order_relaxed) & 7u;
-    snprintf(g_dlt_desc_ring[slot], sizeof(g_dlt_desc_ring[slot]), "DLT %d", dlt);
-    return g_dlt_desc_ring[slot];
+    snprintf(r->dlt_desc_ring[slot], sizeof(r->dlt_desc_ring[slot]), "DLT %d", dlt);
+    return r->dlt_desc_ring[slot];
 }
 
 static CDECL void *tt_pcap_dump_file(PcapDumper *p)
@@ -2566,8 +2670,10 @@ static CDECL win_pcap_etherent *tt_pcap_next_etherent(void *fp)
         while (*end && !isspace((unsigned char)*end) && *end != '#') end++;
         size_t nlen = (size_t)(end - p);
         if (nlen == 0) continue;
+        PcapGuestRings *r = ensure_guest_rings();
+        if (!r) return nullptr;
         uint32_t slot = g_etherent_idx.fetch_add(1, std::memory_order_relaxed) & 3u;
-        win_pcap_etherent *e = &g_etherent_ring[slot];
+        win_pcap_etherent *e = &r->etherent_ring[slot];
         memcpy(e->addr, mac, 6);
         if (nlen >= sizeof(e->name)) nlen = sizeof(e->name) - 1;
         memcpy(e->name, p, nlen);
@@ -2998,7 +3104,7 @@ static CDECL int tt_pcap_setmode(PcapHandle *p, int mode)
 static CDECL win_pcap_samp *tt_pcap_setsampling(PcapHandle *p)
 {
     if (!is_live_pcap(p)) return nullptr;
-    return &p->samp;
+    return p->ensure_guest_samp();
 }
 
 static CDECL int tt_pcap_setuserbuffer(PcapHandle *p, int size)
@@ -3014,8 +3120,11 @@ static CDECL win_pcap_stat *tt_pcap_stats_ex(PcapHandle *p, int *pcap_stat_size)
     *pcap_stat_size = 0;
     if (!is_live_pcap(p)) return nullptr;
     if (tt_pcap_stats(p, &p->last_stat) != 0) return nullptr;
+    win_pcap_stat *gs = p->ensure_guest_last_stat();
+    if (!gs) return nullptr;
+    *gs = p->last_stat;
     *pcap_stat_size = (int)sizeof(win_pcap_stat);
-    return &p->last_stat;
+    return gs;
 }
 
 TT_EXPORTS("wpcap", wpcap,

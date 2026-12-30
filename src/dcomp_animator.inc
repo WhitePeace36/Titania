@@ -190,25 +190,34 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
      * in the Present inside it, where the program's threads would wait as well; first for those of program threads that
      * could not take theirs. Not this frame after two refreshes. */
     HANDLE self = (HANDLE)(intptr_t)-1, wait = NULL;
-    AnimatorWaitHandle *wh = new (std::nothrow) AnimatorWaitHandle{ NULL, NULL };
+    AnimatorWaitHandle *wh = NULL;
     tt::UnwindUndo wait_u((void *)nullptr, animator_retire_wait, /*at_end=*/true);
-    if (wh) {
+    {
         Lock l;
-        if (t->latency && !t->dead && tt_duplicate_handle_internal(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
-            wh->h = wait;
-            wait_u.held(wh);
+        if (t->latency && !t->dead) {
+            wh = new (std::nothrow) AnimatorWaitHandle{ NULL, NULL };
+            if (wh) {
+                if (tt_duplicate_handle_internal(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
+                    wh->h = wait;
+                    wait_u.held(wh);
+                } else {
+                    delete wh;
+                    wh = NULL;
+                }
+            }
         }
     }
-    if (!wait) { delete wh; wh = NULL; }
     if (wait) {
         int64_t until = (int64_t)tt_monotonic_100ns() + std::max<int64_t>(100000, period * 2);
         for (bool own = false; !own;) {
             own = __atomic_load_n(&t->debt, __ATOMIC_RELAXED) <= 0;
             int64_t left = until - (int64_t)tt_monotonic_100ns();
             if (left < 0 || k32_wait(wait, (DWORD)(left / 10000)) != 0) {
+                tt_nosuspend_enter();
                 wait_u.end();
                 delete wh;
-                k32_close(wait);
+                tt_handle_close(wait);
+                tt_nosuspend_leave();
                 return;
             }
             if (!own) __atomic_sub_fetch(&t->debt, 1, __ATOMIC_RELAXED);
@@ -240,9 +249,11 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
     }
     if (wait) {
         if (!chain) k32_release_sem(wait, 1, NULL);   /* (no frame: the count back) */
+        tt_nosuspend_enter();
         wait_u.end();
         delete wh;
-        k32_close(wait);
+        tt_handle_close(wait);
+        tt_nosuspend_leave();
     }
     other_u.end(); com_unpin(other);
     chain_u.end(); rel(chain);
@@ -407,15 +418,29 @@ void start_animator()
         HMODULE m = NULL;
         k32<BOOL (WINAPI *)(DWORD, const void *, HMODULE *)>("GetModuleHandleExW")(1 /* PIN */ | 4 /* FROM_ADDRESS */, vt, &m);
     }
+    tt::UnwindUndo runs_u((void *)nullptr, [](void *p) {
+        if (!p) return;
+        tt::PlainLock l(lock);
+        __atomic_store_n(&animator_runs, false, __ATOMIC_SEQ_CST);
+    }, true);
     {
         Lock l;
         __atomic_store_n(&animator_wanted, false, __ATOMIC_RELAXED);
         if (animator_runs) return;
         __atomic_store_n(&animator_runs, true, __ATOMIC_SEQ_CST);
+        runs_u.held((void *)(uintptr_t)1);
     }
+    tt_nosuspend_enter();
     HANDLE h = k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(NULL, 0, animator_main, NULL, 0, NULL);
-    if (h) { k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h); return; }
+    if (h) {
+        runs_u.end();
+        tt_handle_close(h);
+        tt_nosuspend_leave();
+        return;
+    }
+    tt_nosuspend_leave();
     Lock l;
     __atomic_store_n(&animator_runs, false, __ATOMIC_SEQ_CST);
+    runs_u.end();
     TT_TRACE("dcomp: no thread for animations: they move at the program's commits and presents only\n");
 }

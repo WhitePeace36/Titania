@@ -1127,9 +1127,13 @@ public:
             ULONG bi_sz = TT_64 ? 128u : 84u;
             memcpy(bi, &bi_sz, sizeof bi_sz);
             refs.hold(bi, [](void *p) {
-                auto rbi = api_hl<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo");
-                if (rbi) rbi(p);
+                if (!p) return;
+                uint8_t local_bi[128];
+                memcpy(local_bi, p, sizeof local_bi);
                 free(p);
+                if (tt_unwind_ending) return;
+                auto rbi = api_hl<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo");
+                if (rbi) rbi(local_bi);
             });
             DWORD bf = 0;
             { tt::AppCall app; pibsc->GetBindInfo(&bf, bi); }
@@ -1201,7 +1205,31 @@ public:
                     if (bc_node) refs.give(bc_node);
                     if (in_node) refs.give(in_node);
                 }
-                struct WrapperHold { HlinkAsyncBSC *w; ttcom::IBindCtx *bc; bool revoke; };
+                struct WrapperHold {
+                    HlinkAsyncBSC *w;
+                    ttcom::IBindCtx *bc;
+                    bool revoke;
+                    static void cleanup(void *p)
+                    {
+                        auto *h = static_cast<WrapperHold *>(p);
+                        if (!h) return;
+                        HlinkAsyncBSC *w = h->w;
+                        ttcom::IBindCtx *bc = h->bc;
+                        bool do_revoke = h->revoke;
+                        delete h;
+                        if (!w || tt_unwind_ending) return;
+                        tt::UnwindUndo rel_u(w, [](void *q) {
+                            if (q && !tt_unwind_ending) static_cast<HlinkAsyncBSC *>(q)->Release();
+                        });
+                        w->detach();
+                        if (do_revoke) {
+                            auto revoke = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *)>("urlmon", "RevokeBindStatusCallback");
+                            if (revoke) revoke(bc, w);
+                        }
+                        rel_u.end();
+                        w->Release();
+                    }
+                };
                 auto *wh = wrapper ? new (std::nothrow) WrapperHold{ wrapper, bc, !own_bc } : nullptr;
                 if (!wrapper || !wh) {
                     delete wh;
@@ -1213,16 +1241,7 @@ public:
                     delete nav_st;
                     return E_OUTOFMEMORY_;
                 }
-                refs.hold(wh, [](void *p) {
-                    auto *h = static_cast<WrapperHold *>(p);
-                    h->w->detach();
-                    if (h->revoke) {
-                        auto revoke = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *)>("urlmon", "RevokeBindStatusCallback");
-                        if (revoke) revoke(h->bc, h->w);
-                    }
-                    h->w->Release();
-                    delete h;
-                });
+                refs.hold(wh, WrapperHold::cleanup);
                 auto rbsc = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *, IBindStatusCallback_hl **, DWORD)>("urlmon", "RegisterBindStatusCallback");
                 if (rbsc) rbsc(bc, wrapper, nullptr, 0);
 
