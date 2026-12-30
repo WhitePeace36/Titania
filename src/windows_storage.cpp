@@ -1058,18 +1058,6 @@ static bool ws_is_appdata_uri(const std::u16string &raw)
 
 static constexpr HRESULT RPC_E_WRONG_THREAD_WS = (HRESULT)0x8001010Eu;
 static constexpr GUID IID_IMarshal_ws = { 0x00000003, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
-template <class T> struct WsUnwindBox {
-    T *ptr = nullptr;
-    tt::UnwindUndo undo;
-    static void drop(void *p) { delete static_cast<T *>(p); }
-    __attribute__((always_inline)) WsUnwindBox() : ptr(new (std::nothrow) T()), undo(ptr, drop, false) {}
-    __attribute__((always_inline)) ~WsUnwindBox() { T *p = ptr; ptr = nullptr; undo.end(); delete p; }
-    T *operator->() const { return ptr; }
-    T &operator*() const { return *ptr; }
-    explicit operator bool() const { return ptr != nullptr; }
-    WsUnwindBox(const WsUnwindBox &) = delete;
-    WsUnwindBox &operator=(const WsUnwindBox &) = delete;
-};
 
 static bool ws_streamed_handler_wrong_thread(tt::IUnknown *handler)
 {
@@ -1377,7 +1365,7 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
             }
             refs.hold(opened, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
         } else if (!http_url.empty()) {
-            WsUnwindBox<std::u16string> fetched_ct;
+            tt::Box<std::u16string> fetched_ct;
             if (!fetched_ct) return E_OUTOFMEMORY;
             HRESULT hr = ws_http_fetch_to_ras(http_url, &opened, *fetched_ct);
             if (FAILED(hr) || !opened) {
@@ -2255,7 +2243,7 @@ struct StorageItemObj final : IStorageItem_ws {
             p->AddRef();
             refs.hold(p);
             struct OpenBufs { std::u16string cur, suri, wp, lo; };
-            WsUnwindBox<OpenBufs> ob;
+            tt::Box<OpenBufs> ob;
             if (!ob) return E_OUTOFMEMORY;
             IStreamedFileDataRequestedHandler_ws *shnd = nullptr;
             {
@@ -3114,7 +3102,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         AddRef();
         self_ref.hold(this);
         struct AddBufs { std::u16string meta, path; };
-        WsUnwindBox<AddBufs> ab;
+        tt::Box<AddBufs> ab;
         if (!ab) return E_OUTOFMEMORY;
         ab->meta = read_opt_hstr(metadata);
         if (!extract_item_path(file, ab->path)) return E_INVALIDARG;
@@ -3148,7 +3136,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         AddRef();
         self_ref.hold(this);
         struct RepBufs { std::u16string key, meta, path; };
-        WsUnwindBox<RepBufs> rb;
+        tt::Box<RepBufs> rb;
         if (!rb) return E_OUTOFMEMORY;
         if (!tt::try_str_reset_resize(rb->key, len)) return E_OUTOFMEMORY;
         memcpy(&rb->key[0], buf, (size_t)len * sizeof(char16_t));
@@ -3925,7 +3913,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
             uint32_t len = 0;
             const WCHAR *buf = displayName ? tt_hstring_buffer(displayName, &len) : nullptr;
             if (!buf || !len || !dataRequested) return E_INVALIDARG;
-            WsUnwindBox<std::u16string> dn;
+            tt::Box<std::u16string> dn;
             if (!dn) return E_OUTOFMEMORY;
             if (!tt::try_str_reset_resize(*dn, len)) return E_OUTOFMEMORY;
             memcpy(&(*dn)[0], buf, (size_t)len * sizeof(char16_t));
@@ -3957,7 +3945,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
             *op = nullptr;
             if (!fileToReplace || !dataRequested) return E_INVALIDARG;
             if (!tt_probe_com_slots(dataRequested, { 0, 1, 2, 3 }, false)) return E_INVALIDARG;
-            WsUnwindBox<std::u16string> target_path;
+            tt::Box<std::u16string> target_path;
             if (!target_path) return E_OUTOFMEMORY;
             if (!ws_extract_storage_item_path(fileToReplace, *target_path) || target_path->empty())
                 return E_INVALIDARG;
@@ -3988,7 +3976,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
             uint32_t len = 0;
             const WCHAR *buf = displayName ? tt_hstring_buffer(displayName, &len) : nullptr;
             if (!buf || !len) return E_INVALIDARG;
-            WsUnwindBox<std::u16string> dn;
+            tt::Box<std::u16string> dn;
             if (!dn) return E_OUTOFMEMORY;
             if (!tt::try_str_reset_resize(*dn, len)) return E_OUTOFMEMORY;
             memcpy(&(*dn)[0], buf, (size_t)len * sizeof(char16_t));
@@ -4008,7 +3996,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
             if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
             *op = nullptr;
             if (!fileToReplace) return E_INVALIDARG;
-            WsUnwindBox<std::u16string> target_path;
+            tt::Box<std::u16string> target_path;
             if (!target_path) return E_OUTOFMEMORY;
             if (!ws_extract_storage_item_path(fileToReplace, *target_path) || target_path->empty())
                 return E_INVALIDARG;

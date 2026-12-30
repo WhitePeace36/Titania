@@ -2718,9 +2718,11 @@ public:
         }
         refs.hold(tb, [](void *q) { static_cast<EvrComBox<IMFMediaType_> *>(q)->unpin(); });
         IMFMediaType_ *t = tb->ptr;
-        if (t && tt_probe_com_iface(t, 3, true)) { tt::AppCall app; t->AddRef(); }
+        if (!t || !tt::com_addref_safe(t)) return E_UNEXPECTED_;
+        refs.hold(t, [](void *q) { tt::com_release_safe(static_cast<IMFMediaType_ *>(q)); });
         refs.undo(tb);
-        *type = t;
+        if (!tt_poke(type, t)) return E_POINTER;
+        refs.give(t);
         return S_OK;
     }
     HRESULT WINAPI GetOutputCurrentType(DWORD id, IMFMediaType_ **type) override
@@ -2738,9 +2740,11 @@ public:
         }
         refs.hold(tb, [](void *q) { static_cast<EvrComBox<IMFMediaType_> *>(q)->unpin(); });
         IMFMediaType_ *t = tb->ptr;
-        if (t && tt_probe_com_iface(t, 3, true)) { tt::AppCall app; t->AddRef(); }
+        if (!t || !tt::com_addref_safe(t)) return E_UNEXPECTED_;
+        refs.hold(t, [](void *q) { tt::com_release_safe(static_cast<IMFMediaType_ *>(q)); });
         refs.undo(tb);
-        *type = t;
+        if (!tt_poke(type, t)) return E_POINTER;
+        refs.give(t);
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP GetInputStatus(DWORD id, DWORD *flags) override
@@ -4012,17 +4016,14 @@ public:
             if (mt) mt->pin();
         }
         if (!mt) return MF_E_NOT_INITIALIZED;
-        tt::UnwindUndo mt_undo(mt, [](void *p) { if (p && !tt_unwind_ending) ((EvrComBox<IMFFormatMediaType_> *)p)->unpin(); });
+        tt::CallRefs refs;
+        refs.hold(mt, [](void *p) { static_cast<EvrComBox<IMFFormatMediaType_> *>(p)->unpin(); });
         IMFFormatMediaType_ *v = mt->ptr;
-        if (!v || !tt_probe_com_iface(v, 3, true)) {
-            mt_undo.end();
-            mt->unpin();
-            return E_UNEXPECTED_;
-        }
-        { tt::AppCall app; v->AddRef(); }
-        mt_undo.end();
-        mt->unpin();
-        *type = v;
+        if (!v || !tt::com_addref_safe(v)) return E_UNEXPECTED_;
+        refs.hold(v, [](void *p) { tt::com_release_safe(static_cast<IMFFormatMediaType_ *>(p)); });
+        refs.undo(mt);
+        if (!tt_poke(type, v)) return E_POINTER;
+        refs.give(v);
         return S_OK;
     }
 };

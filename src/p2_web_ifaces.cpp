@@ -40,6 +40,7 @@ static inline bool p2w_peek(T *dst, const T *src) { return dst && src && tt_prob
 #include "util/com_slots.h"
 #include <locale.h>
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/call_refs.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -5318,9 +5319,26 @@ class ParseErrorCollectionObj final : public IXMLDOMParseErrorCollection {
     size_t pos_ = 0;
     ~ParseErrorCollectionObj()
     {
-        std::vector<ComRef<IUnknown>> tmp;
-        tmp.swap(items_);
+        for (auto &it : items_) (void)it.detach();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ParseErrorCollectionObj *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && !self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->items_.empty()) {
+                IUnknown *u = self->items_.back().detach();
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (u) tt::com_release_safe(u);
+            }
+            retry.end();
+        } else {
+            for (auto &it : self->items_) (void)it.detach();
+        }
+        delete self;
     }
 public:
     explicit ParseErrorCollectionObj(IUnknown *single_err)
@@ -5339,7 +5357,12 @@ public:
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
@@ -5347,15 +5370,21 @@ public:
 
     HRESULT WINAPI get_item(LONG index, IUnknown **error) override
     {
-        if (!error || !tt_mem_writable(error, sizeof(void *))) return E_POINTER_;
-        *error = nullptr;
+        if (!error || !p2w_poke(error, static_cast<IUnknown *>(nullptr))) return E_POINTER_;
+        tt::CallRefs out_ref;
         IUnknown *raw = nullptr;
-        pthread_mutex_lock(&mu_);
-        if (index >= 0 && (size_t)index < items_.size()) raw = items_[(size_t)index].get();
-        pthread_mutex_unlock(&mu_);
-        if (!raw) return S_FALSE;
-        if (!tt::com_addref_safe(raw)) return E_FAIL_;
-        *error = raw;
+        {
+            tt::SelfPin<ParseErrorCollectionObj> self_pin(this);
+            {
+                tt::ScopedLock lk(mu_);
+                if (index >= 0 && (size_t)index < items_.size()) raw = items_[(size_t)index].get();
+            }
+            if (!raw) return S_FALSE;
+            if (!tt::com_addref_safe(raw)) return E_FAIL_;
+            out_ref.hold(raw, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
+        }
+        if (!p2w_poke(error, raw)) return E_POINTER_;
+        out_ref.give(raw);
         return S_OK;
     }
     HRESULT WINAPI get_length(LONG *length) override
@@ -5367,15 +5396,21 @@ public:
     }
     HRESULT WINAPI get_next(IUnknown **error) override
     {
-        if (!error || !tt_mem_writable(error, sizeof(void *))) return E_POINTER_;
-        *error = nullptr;
+        if (!error || !p2w_poke(error, static_cast<IUnknown *>(nullptr))) return E_POINTER_;
+        tt::CallRefs out_ref;
         IUnknown *raw = nullptr;
-        pthread_mutex_lock(&mu_);
-        if (pos_ < items_.size()) raw = items_[pos_++].get();
-        pthread_mutex_unlock(&mu_);
-        if (!raw) return S_FALSE;
-        if (!tt::com_addref_safe(raw)) return E_FAIL_;
-        *error = raw;
+        {
+            tt::SelfPin<ParseErrorCollectionObj> self_pin(this);
+            {
+                tt::ScopedLock lk(mu_);
+                if (pos_ < items_.size()) raw = items_[pos_++].get();
+            }
+            if (!raw) return S_FALSE;
+            if (!tt::com_addref_safe(raw)) return E_FAIL_;
+            out_ref.hold(raw, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
+        }
+        if (!p2w_poke(error, raw)) return E_POINTER_;
+        out_ref.give(raw);
         return S_OK;
     }
     HRESULT WINAPI reset() override

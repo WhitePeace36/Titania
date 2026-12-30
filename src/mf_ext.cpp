@@ -407,7 +407,12 @@ template <class Src> HRESULT pv_read(Src &s, PROPVARIANT *out, int depth)
     if (!vp) { co_free(elems); return E_OUTOFMEMORY; }
     vp->vt = vt;
     vp->blob.pBlobData = elems;
-    refs.hold(vp, [](void *q) { auto *p = static_cast<PROPVARIANT *>(q); prop_clear(p); delete p; });
+    refs.hold(vp, [](void *q) {
+        auto *p = static_cast<PROPVARIANT *>(q);
+        PROPVARIANT copy = *p;
+        delete p;
+        if (!tt_unwind_ending) prop_clear(&copy);
+    });
     HRESULT hr = S_OK;
     for (uint32_t i = 0; i < n && hr >= 0; i++) {
         if ((size_t)i >= cap) {
@@ -2314,58 +2319,79 @@ public:
     {
         if (!info || !tt_mem_writable(info, sizeof *info)) return E_POINTER;
         memset(info, 0, sizeof *info);
-        GuestObjRef<IMFTranscodeProfile_> *p = take_ref(profile_);
-        if (!p) return MF_E_TRANSCODE_INVALID_PROFILE_;
-        TranscodeTargets t;
-        HRESULT hr = read_targets(p->ptr, &t);
-        p->drop();
+        tt::CallRefs out_refs;
+        auto hold_out = [&](void *q) { if (q) out_refs.hold(q, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); }); };
+        IMFMediaType_ *vid = nullptr, *aud = nullptr;
+        DWORD vid_id = (DWORD)-1, aud_id = (DWORD)-1;
+        HRESULT hr = S_OK;
+        {
+            tt::CallRefs refs;
+            GuestObjRef<IMFTranscodeProfile_> *p = take_ref(profile_);
+            if (!p) return MF_E_TRANSCODE_INVALID_PROFILE_;
+            refs.hold(p, [](void *q) { static_cast<GuestObjRef<IMFTranscodeProfile_> *>(q)->drop(); });
+            TranscodeTargets t;
+            hr = read_targets(p->ptr, &t);
+            vid = t.video; t.video = nullptr;
+            aud = t.audio; t.audio = nullptr;
+            vid_id = vid ? (t.is_asf() ? 1 : 0) : (DWORD)-1;
+            aud_id = aud ? (t.is_asf() ? (vid ? 2 : 1) : (vid ? 1 : 0)) : (DWORD)-1;
+            hold_out(vid);
+            hold_out(aud);
+        }
         if (hr < 0) return hr;
         MF_TRANSCODE_SINK_INFO_ out = {};
-        out.dwVideoStreamID = t.video_id();
-        out.dwAudioStreamID = t.audio_id();
-        out.pVideoMediaType = t.video;
-        out.pAudioMediaType = t.audio;
+        out.dwVideoStreamID = vid_id;
+        out.dwAudioStreamID = aud_id;
+        out.pVideoMediaType = vid;
+        out.pAudioMediaType = aud;
         if (!tt_poke_copy(info, &out, sizeof out)) return E_POINTER;
-        t.video = nullptr;   /* the caller releases them */
-        t.audio = nullptr;
+        if (vid) out_refs.give(vid);
+        if (aud) out_refs.give(aud);
         return S_OK;
     }
     HRESULT create(tt::IUnknown **out)
     {
-        tt::CallRefs refs;
-        auto hold_c = [&](void *q) { if (q) refs.hold(q, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); }); };
-        GuestObjRef<IMFTranscodeProfile_> *p = take_ref(profile_);
-        if (p) refs.hold(p, [](void *q) { static_cast<GuestObjRef<IMFTranscodeProfile_> *>(q)->drop(); });
-        GuestObjRef<IMFActivate_> *bsa = take_ref(bs_activate_);
-        if (bsa) refs.hold(bsa, [](void *q) { static_cast<GuestObjRef<IMFActivate_> *>(q)->drop(); });
-        tt::BoxVec<WCHAR> path;
-        if (!path.v) return E_OUTOFMEMORY;
-        {
-            tt::ScopedLock l(cfg_lock_);
-            if (!tt::try_vec_grow(*path.v, path_.size())) return E_OUTOFMEMORY;
-            *path.v = path_;
-        }
-        TranscodeTargets t;
-        HRESULT hr = p ? read_targets(p->ptr, &t) : MF_E_TRANSCODE_INVALID_PROFILE_;
-        if (t.video) { hold_c(t.video); }
-        if (t.audio) { hold_c(t.audio); }
-        IMFByteStream_ *bs = nullptr;
-        if (hr >= 0) {
-            if (bsa) {
-                if (!tt_probe_com_iface(bsa->ptr, 34, true)) hr = E_INVALIDARG;
-                else { tt::AppCall app; hr = bsa->ptr->ActivateObject(StackGuid(IID_IMFByteStream), (void **)&bs); if (hr < 0) bs = nullptr; }
-            }
-            else if (!path.v->empty()) hr = tt_mf_create_file(3 /* MF_ACCESSMODE_READWRITE */, 4 /* MF_OPENMODE_DELETE_IF_EXIST */, path.v->data(), &bs);
-            else hr = MF_E_NOT_INITIALIZED;
-        }
-        if (bs) hold_c(bs);
-        if (hr >= 0 && (!bs || !tt_probe_com_iface(bs, 17, true))) hr = E_UNEXPECTED_;
+        tt::CallRefs out_ref;
         IMFMediaSink_ *sink = nullptr;
-        if (hr >= 0) hr = create_container_sink(t, bs, &sink);
-        t.video = nullptr;
-        t.audio = nullptr;
+        HRESULT hr = S_OK;
+        {
+            tt::CallRefs refs;
+            auto hold_c = [&](void *q) { if (q) refs.hold(q, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); }); };
+            GuestObjRef<IMFTranscodeProfile_> *p = take_ref(profile_);
+            if (p) refs.hold(p, [](void *q) { static_cast<GuestObjRef<IMFTranscodeProfile_> *>(q)->drop(); });
+            GuestObjRef<IMFActivate_> *bsa = take_ref(bs_activate_);
+            if (bsa) refs.hold(bsa, [](void *q) { static_cast<GuestObjRef<IMFActivate_> *>(q)->drop(); });
+            tt::BoxVec<WCHAR> path;
+            if (!path.v) return E_OUTOFMEMORY;
+            {
+                tt::ScopedLock l(cfg_lock_);
+                if (!tt::try_vec_grow(*path.v, path_.size())) return E_OUTOFMEMORY;
+                *path.v = path_;
+            }
+            TranscodeTargets t;
+            hr = p ? read_targets(p->ptr, &t) : MF_E_TRANSCODE_INVALID_PROFILE_;
+            if (t.video) { hold_c(t.video); }
+            if (t.audio) { hold_c(t.audio); }
+            IMFByteStream_ *bs = nullptr;
+            if (hr >= 0) {
+                if (bsa) {
+                    if (!tt_probe_com_iface(bsa->ptr, 34, true)) hr = E_INVALIDARG;
+                    else { tt::AppCall app; hr = bsa->ptr->ActivateObject(StackGuid(IID_IMFByteStream), (void **)&bs); if (hr < 0) bs = nullptr; }
+                }
+                else if (!path.v->empty()) hr = tt_mf_create_file(3 /* MF_ACCESSMODE_READWRITE */, 4 /* MF_OPENMODE_DELETE_IF_EXIST */, path.v->data(), &bs);
+                else hr = MF_E_NOT_INITIALIZED;
+            }
+            if (bs) hold_c(bs);
+            if (hr >= 0 && (!bs || !tt_probe_com_iface(bs, 17, true))) hr = E_UNEXPECTED_;
+            if (hr >= 0) hr = create_container_sink(t, bs, &sink);
+            t.video = nullptr;
+            t.audio = nullptr;
+            if (hr >= 0 && sink)
+                out_ref.hold(sink, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+        }
         if (hr < 0) return hr;
-        *out = sink;
+        if (!tt_poke(out, static_cast<tt::IUnknown *>(sink))) return E_POINTER;
+        if (sink) out_ref.give(sink);
         return S_OK;
     }
 };
@@ -2391,39 +2417,45 @@ public:
         typedef HRESULT (WINAPI *enum_t)(GUID, UINT, const TypeInfo *, const TypeInfo *, IMFActivate_ ***, UINT *);
         static const enum_t mft_enum = (enum_t)tt_mfx_fn("mfplat", "MFTEnumEx");
         if (!mft_enum) return E_FAIL;
-        tt::CallRefs refs;
-        auto hold_c = [&](void *q) { if (q) refs.hold(q, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); }); };
-        IMFActivate_ **acts = nullptr;
-        UINT n = 0;
-        HRESULT hr = mft_enum(video_ ? MFT_CATEGORY_VIDEO_ENCODER : MFT_CATEGORY_AUDIO_ENCODER, 0x3F /* MFT_ENUM_FLAG_ALL */,
-                              nullptr, &info, &acts, &n);
-        if (acts) {
-            refs.hold(acts, co_free);
-            for (UINT i = 0; i < n; i++) hold_c(acts[i]);
-        }
+        tt::CallRefs out_ref;
         IMFTransform_ *mft = nullptr;
-        if (hr >= 0 && n) {
-            if (!tt_probe_com_iface(acts[0], 34, true)) hr = E_FAIL;
-            else { tt::AppCall app; hr = acts[0]->ActivateObject(StackGuid(IID_IMFTransform), (void **)&mft); }
-        }
-        if (mft) hold_c(mft);
-        if (hr < 0) return hr;
-        if (!mft) return MF_E_TOPO_CODEC_NOT_FOUND;
-        if (!tt_probe_com_iface(mft, 17, true)) return E_FAIL;
-        { tt::AppCall app; hr = mft->SetOutputType(0, type_, 0); }
-        if (hr >= 0 && props_) {   /* the encoding configuration goes to the encoder's own store */
-            IPropertyStore_mfx *store = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = mft->QueryInterface(StackGuid(IID_IPropertyStore_mf), (void **)&store); }
-            if (qhr >= 0 && store) {
-                hold_c(store);
-                if (tt_probe_com_iface(store, 7, true)) copy_store(props_, store, false);
-                refs.undo(store);
+        HRESULT hr = S_OK;
+        {
+            tt::CallRefs refs;
+            auto hold_c = [&](void *q) { if (q) refs.hold(q, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); }); };
+            IMFActivate_ **acts = nullptr;
+            UINT n = 0;
+            hr = mft_enum(video_ ? MFT_CATEGORY_VIDEO_ENCODER : MFT_CATEGORY_AUDIO_ENCODER, 0x3F /* MFT_ENUM_FLAG_ALL */,
+                          nullptr, &info, &acts, &n);
+            if (acts) {
+                refs.hold(acts, co_free);
+                for (UINT i = 0; i < n; i++) hold_c(acts[i]);
             }
+            if (hr >= 0 && n) {
+                if (!tt_probe_com_iface(acts[0], 34, true)) hr = E_FAIL;
+                else { tt::AppCall app; hr = acts[0]->ActivateObject(StackGuid(IID_IMFTransform), (void **)&mft); }
+            }
+            if (mft) hold_c(mft);
+            if (hr < 0) return hr;
+            if (!mft) return MF_E_TOPO_CODEC_NOT_FOUND;
+            if (!tt_probe_com_iface(mft, 17, true)) return E_FAIL;
+            { tt::AppCall app; hr = mft->SetOutputType(0, type_, 0); }
+            if (hr >= 0 && props_) {   /* the encoding configuration goes to the encoder's own store */
+                IPropertyStore_mfx *store = nullptr;
+                HRESULT qhr;
+                { tt::AppCall app; qhr = mft->QueryInterface(StackGuid(IID_IPropertyStore_mf), (void **)&store); }
+                if (qhr >= 0 && store) {
+                    hold_c(store);
+                    if (tt_probe_com_iface(store, 7, true)) copy_store(props_, store, false);
+                    refs.undo(store);
+                }
+            }
+            if (hr < 0) return hr;
+            out_ref.hold(mft, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+            refs.give(mft);
         }
-        if (hr < 0) return hr;
-        refs.give(mft);
-        *out = mft;
+        if (!tt_poke(out, static_cast<tt::IUnknown *>(mft))) return E_POINTER;
+        out_ref.give(mft);
         return S_OK;
     }
 };

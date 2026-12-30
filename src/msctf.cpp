@@ -25,11 +25,13 @@
 #include "oleauto.h"
 #include "util/oleaut_decl.h"
 #include "util/box_vec.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -1046,8 +1048,32 @@ public:
         pthread_mutex_lock(&lock_);
         rel.swap(sinks_);
         pthread_mutex_unlock(&lock_);
-        rel.clear();
+        if (tt_unwind_ending) {
+            for (auto &e : rel) (void)e.unk.detach();
+        } else {
+            while (!rel.empty()) {
+                ComBox<IUnknown> b = std::move(rel.back().unk);
+                rel.pop_back();
+                b.reset();
+            }
+        }
         pthread_mutex_destroy(&lock_);
+    }
+
+    bool pop_one(ComBox<IUnknown> &out)
+    {
+        tt::ScopedLock lk(lock_);
+        if (sinks_.empty()) return false;
+        out = std::move(sinks_.back().unk);
+        sinks_.pop_back();
+        return true;
+    }
+
+    void detach_all_no_release()
+    {
+        tt::ScopedLock lk(lock_);
+        for (auto &e : sinks_) (void)e.unk.detach();
+        sinks_.clear();
     }
 
     static bool read_refguid(const GUID &r, GUID *out)
@@ -1477,6 +1503,7 @@ public:
 /* ================================================================== Compartments */
 
 class CompartmentImpl final : public tt::Com<CompartmentImpl, ITfCompartment_> {
+    LONG own_refs_ = 1;
     GUID guid_;
     bool global_owned_ = false;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -1496,10 +1523,46 @@ public:
     }
     ~CompartmentImpl()
     {
-        tt_VariantClear(&val_);
-        val_unk_.reset();
+        (void)val_unk_.detach();
+        sinks_.detach_all_no_release();
         pthread_mutex_destroy(&lock_);
         if (!global_owned_) obj_dec();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<CompartmentImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            if (self->val_.vt != VT_EMPTY) {
+                VARIANT v = self->val_;
+                tt_VariantInit(&self->val_);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_VariantClear(&v);
+            }
+            if (auto *u = self->val_unk_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                u->release();
+            }
+            ComBox<IUnknown> s;
+            while (self->sinks_.pop_one(s)) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                s.reset();
+            }
+            retry.end();
+        } else {
+            tt_VariantInit(&self->val_);
+            (void)self->val_unk_.detach();
+            self->sinks_.detach_all_no_release();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
 
     void notify_changed()
@@ -1651,6 +1714,7 @@ public:
 };
 
 class CompartmentMgrImpl final : public tt::Com<CompartmentMgrImpl, ITfCompartmentMgr_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::map<GUID, ComBox<CompartmentImpl>, GuidLess> comps_;
     bool global_singleton_ = false;
@@ -1662,13 +1726,35 @@ public:
     }
     ~CompartmentMgrImpl()
     {
-        std::map<GUID, ComBox<CompartmentImpl>, GuidLess> rel;
-        pthread_mutex_lock(&lock_);
-        rel.swap(comps_);
-        pthread_mutex_unlock(&lock_);
-        rel.clear();
+        for (auto &kv : comps_) (void)kv.second.detach();
         pthread_mutex_destroy(&lock_);
         if (!global_singleton_) obj_dec();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<CompartmentMgrImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->comps_.empty()) {
+                auto it = self->comps_.begin();
+                auto *node = it->second.detach();
+                self->comps_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (node) node->release();
+            }
+            retry.end();
+        } else {
+            for (auto &kv : self->comps_) (void)kv.second.detach();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -3367,6 +3453,7 @@ public:
 
 static void activate_tips_for_thread(ThreadMgrImpl *tm);
 static LRESULT WINAPI msctf_cbt_hook(int code, WPARAM wp, LPARAM lp);
+static void msctf_drain_retired_tms(void);
 
 class ThreadMgrImpl final : public ITfThreadMgrEx_ {
     LONG refs_ = 1;
@@ -3832,6 +3919,8 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
     } uielem_tearoff_;
 
 public:
+    ThreadMgrImpl *retired_next_ = nullptr;
+
     explicit ThreadMgrImpl(DWORD tid)
         : thread_id_(tid),
           comp_mgr_(new (std::nothrow) CompartmentMgrImpl(false)),
@@ -3848,37 +3937,97 @@ public:
 
     ~ThreadMgrImpl();
 
-    void detach_thread_state()
-    {
+    struct DetachedState {
         ComBox<ITfDocumentMgr_> old_focus;
         std::vector<KeyEventSinkEntry> old_ksinks;
-        decltype(single_sinks_) old_ssinks;
-        decltype(hwnd_focus_) old_hwnd_map;
+        std::vector<std::pair<std::pair<TfClientId, GUID>, IUnknown *>> old_ssinks;
+        std::unordered_map<HWND, std::pair<ITfDocumentMgr_ *, ComBox<ITfDocumentMgr_>>> old_hwnd_map;
         std::vector<std::pair<GUID, ComBox<ITfTextInputProcessor_>>> old_tips;
         HANDLE old_hook = nullptr;
+        ~DetachedState()
+        {
+            if (tt_unwind_ending) {
+                (void)old_focus.detach();
+                for (auto &e : old_ksinks) (void)e.sink.detach();
+                for (auto &e : old_hwnd_map) (void)e.second.second.detach();
+                for (auto &e : old_tips) (void)e.second.detach();
+            }
+        }
+        static void drain(DetachedState *s)
+        {
+            if (!s) return;
+            if (HANDLE h = s->old_hook) {
+                s->old_hook = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                typedef BOOL (WINAPI *uh_t)(HANDLE);
+                if (auto uh = (uh_t)tt_builtin_lookup("user32", "UnhookWindowsHookEx")) uh(h);
+            }
+            while (!s->old_tips.empty()) {
+                auto *n = s->old_tips.back().second.detach();
+                s->old_tips.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            if (auto *n = s->old_focus.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            while (!s->old_hwnd_map.empty()) {
+                auto it = s->old_hwnd_map.begin();
+                auto *n = it->second.second.detach();
+                s->old_hwnd_map.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            while (!s->old_ksinks.empty()) {
+                auto *n = s->old_ksinks.back().sink.detach();
+                s->old_ksinks.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            while (!s->old_ssinks.empty()) {
+                IUnknown *u = s->old_ssinks.back().second;
+                s->old_ssinks.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (u) com_safe_release(u);
+            }
+        }
+    };
+
+    void detach_thread_state()
+    {
+        tt::Box<DetachedState, DetachedState::drain> st;
+        if (!st) {
+            if (tt_unwind_ending) return;
+            DetachedState fallback;
+            pthread_mutex_lock(&lock_);
+            fallback.old_focus.swap(focus_);
+            fallback.old_ksinks.swap(key_sinks_);
+            fallback.old_tips.swap(active_tips_);
+            fallback.old_hook = cbt_hook_;
+            cbt_hook_ = nullptr;
+            fg_key_tid_ = 0;
+            fallback.old_ssinks.swap(single_sinks_);
+            pthread_mutex_unlock(&lock_);
+            pthread_mutex_lock(&g_dm_ctx_lock);
+            fallback.old_hwnd_map.swap(hwnd_focus_);
+            pthread_mutex_unlock(&g_dm_ctx_lock);
+            DetachedState::drain(&fallback);
+            return;
+        }
         pthread_mutex_lock(&lock_);
-        old_focus.swap(focus_);
-        old_ksinks.swap(key_sinks_);
-        old_tips.swap(active_tips_);
-        old_hook = cbt_hook_;
+        st->old_focus.swap(focus_);
+        st->old_ksinks.swap(key_sinks_);
+        st->old_tips.swap(active_tips_);
+        st->old_hook = cbt_hook_;
         cbt_hook_ = nullptr;
         fg_key_tid_ = 0;
-        old_ssinks.swap(single_sinks_);
+        st->old_ssinks.swap(single_sinks_);
         pthread_mutex_unlock(&lock_);
 
         pthread_mutex_lock(&g_dm_ctx_lock);
-        old_hwnd_map.swap(hwnd_focus_);
+        st->old_hwnd_map.swap(hwnd_focus_);
         pthread_mutex_unlock(&g_dm_ctx_lock);
-
-        if (old_hook) {
-            typedef BOOL (WINAPI *uh_t)(HANDLE);
-            if (auto uh = (uh_t)tt_builtin_lookup("user32", "UnhookWindowsHookEx")) uh(old_hook);
-        }
-        old_tips.clear();
-        old_focus.reset();
-        old_hwnd_map.clear();
-        old_ksinks.clear();
-        for (auto &e : old_ssinks) if (e.second) com_safe_release(e.second);
     }
 
     void ensure_cbt_hook()
@@ -4258,14 +4407,25 @@ public:
     {
         if (!ppdimFocus || !tt_mem_writable(ppdimFocus, sizeof(void *))) return E_INVALIDARG;
         *ppdimFocus = nullptr;
-        ComBox<ITfDocumentMgr_> f;
-        pthread_mutex_lock(&lock_);
-        f = focus_;
-        pthread_mutex_unlock(&lock_);
-        if (!f) return S_FALSE;
-        ITfDocumentMgr_ *p = f.get();
-        com_safe_addref(p);
-        if (!ctf_poke(ppdimFocus, p)) { com_safe_release(p); return E_POINTER; }
+        tt::CallRefs out_ref;
+        ITfDocumentMgr_ *p = nullptr;
+        {
+            tt::SelfPin<ThreadMgrImpl> self_pin(this);
+            msctf_drain_retired_tms();
+            tt::ComBoxNode<ITfDocumentMgr_> *node = nullptr;
+            {
+                tt::ScopedLock lk(lock_);
+                node = focus_.node();
+                if (node) node->pin();
+            }
+            if (!node) return S_FALSE;
+            tt::ComBoxPin<ITfDocumentMgr_> pin(node);
+            p = pin.get();
+            if (!p || !tt::com_addref_safe(p)) return E_FAIL;
+            out_ref.hold(p, [](void *x) { com_safe_release(static_cast<ITfDocumentMgr_ *>(x)); });
+        }
+        if (!ctf_poke(ppdimFocus, p)) return E_POINTER;
+        out_ref.give(p);
         return S_OK;
     }
 
@@ -4273,6 +4433,7 @@ public:
     {
         if (pdimFocus && !tt_probe_com_iface(pdimFocus, 3, true)) return E_INVALIDARG;
         tt::SelfPin<ThreadMgrImpl> self_pin(this);
+        msctf_drain_retired_tms();
         ComBox<ITfDocumentMgr_> next = retain_com(pdimFocus);
         if (pdimFocus && !next) return E_OUTOFMEMORY;
         ComBox<ITfDocumentMgr_> prev;
@@ -4443,8 +4604,55 @@ public:
 static pthread_mutex_t g_tm_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<DWORD, ThreadMgrImpl *> g_thread_mgrs;
 static size_t g_thread_mgrs_count = 0;
+static ThreadMgrImpl *g_retired_tms = nullptr;
+static uint32_t g_retired_tms_pending = 0;
 static pthread_once_t g_tm_tls_once = PTHREAD_ONCE_INIT;
 static pthread_key_t g_tm_tls_key;
+
+static void msctf_drain_retired_list(void *p)
+{
+    auto *cur = static_cast<ThreadMgrImpl *>(p);
+    if (!cur) return;
+    if (tt_unwind_ending) {
+        ThreadMgrImpl *tail = cur;
+        while (tail->retired_next_) tail = tail->retired_next_;
+        tt::ScopedLock lk(g_tm_lock);
+        tail->retired_next_ = g_retired_tms;
+        g_retired_tms = cur;
+        __atomic_store_n(&g_retired_tms_pending, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    while (cur) {
+        ThreadMgrImpl *next = cur->retired_next_;
+        cur->retired_next_ = nullptr;
+        tt::UnwindUndo next_u(next, msctf_drain_retired_list);
+        tt::UnwindUndo cur_u(cur, [](void *q) {
+            if (q && !tt_unwind_ending) static_cast<ThreadMgrImpl *>(q)->Release();
+        });
+        cur->detach_thread_state();
+        cur_u.end();
+        cur->Release();
+        next_u.end();
+        cur = next;
+    }
+}
+
+/* Drains ThreadMgrs retired by pthread_key dtors only on safe TEB-bearing MSCTF entry points. */
+static void msctf_drain_retired_tms(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_retired_tms_pending, __ATOMIC_ACQUIRE) == 0, 1))
+        return;
+    if (tt_unwind_ending || tt_nosuspend || !tt_thread_has_teb())
+        return;
+    ThreadMgrImpl *list = nullptr;
+    {
+        tt::ScopedLock lk(g_tm_lock);
+        list = g_retired_tms;
+        g_retired_tms = nullptr;
+        __atomic_store_n(&g_retired_tms_pending, 0u, __ATOMIC_RELEASE);
+    }
+    if (list) msctf_drain_retired_list(list);
+}
 
 static DWORD current_tid(void);
 
@@ -4453,10 +4661,11 @@ static LRESULT WINAPI msctf_cbt_hook(int code, WPARAM wp, LPARAM lp)
     if (code == 9 /* HCBT_SETFOCUS */) {
         DWORD tid = current_tid();
         ThreadMgrImpl *tm = nullptr;
-        pthread_mutex_lock(&g_tm_lock);
-        auto it = g_thread_mgrs.find(tid);
-        if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
-        pthread_mutex_unlock(&g_tm_lock);
+        {
+            tt::ScopedLock lk(g_tm_lock);
+            auto it = g_thread_mgrs.find(tid);
+            if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
+        }
         if (tm) {
             tt::UnwindUndo tm_guard(tm, [](void *p) { static_cast<ThreadMgrImpl *>(p)->Release(); });
             HWND h_gain = (HWND)wp;
@@ -4481,18 +4690,19 @@ static void tm_thread_exit_cleanup(void *arg)
 {
     DWORD tid = (DWORD)(uintptr_t)arg;
     if (!tid) return;
-    ThreadMgrImpl *tm = nullptr;
-    pthread_mutex_lock(&g_tm_lock);
+    /* Host-only map detach under ScopedLock (dtor may run at tt_nosuspend == 0 inside __nptl_deallocate_tsd):
+     * never call UnhookWindowsHookEx or guest COM Release() here; defer to safe MSCTF entry points. */
+    tt::ScopedLock lk(g_tm_lock);
     auto it = g_thread_mgrs.find(tid);
     if (it != g_thread_mgrs.end()) {
-        if (it->second->try_addref()) tm = it->second;
+        ThreadMgrImpl *tm = it->second;
+        if (tm && tm->try_addref()) {
+            tm->retired_next_ = g_retired_tms;
+            g_retired_tms = tm;
+            __atomic_store_n(&g_retired_tms_pending, 1u, __ATOMIC_RELEASE);
+        }
         g_thread_mgrs.erase(it);
         __atomic_store_n(&g_thread_mgrs_count, g_thread_mgrs.size(), __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&g_tm_lock);
-    if (tm) {
-        tm->detach_thread_state();
-        tm->Release();
     }
 }
 
@@ -4514,18 +4724,19 @@ ULONG WINAPI ThreadMgrImpl::Release()
 {
     LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
     if (r == 0) TT_COM_COLD({
-        pthread_mutex_lock(&g_tm_lock);
-        if (__atomic_load_n(&refs_, __ATOMIC_ACQUIRE) == 0) {
-            auto it = g_thread_mgrs.find(thread_id_);
-            if (it != g_thread_mgrs.end() && it->second == this) {
-                g_thread_mgrs.erase(it);
-                __atomic_store_n(&g_thread_mgrs_count, g_thread_mgrs.size(), __ATOMIC_RELEASE);
+        bool do_del = false;
+        {
+            tt::ScopedLock lk(g_tm_lock);
+            if (__atomic_load_n(&refs_, __ATOMIC_ACQUIRE) == 0) {
+                auto it = g_thread_mgrs.find(thread_id_);
+                if (it != g_thread_mgrs.end() && it->second == this) {
+                    g_thread_mgrs.erase(it);
+                    __atomic_store_n(&g_thread_mgrs_count, g_thread_mgrs.size(), __ATOMIC_RELEASE);
+                }
+                do_del = true;
             }
-            pthread_mutex_unlock(&g_tm_lock);
-            delete this;
-            return;
         }
-        pthread_mutex_unlock(&g_tm_lock);
+        if (do_del) delete this;
     });
     return (ULONG)r;
 }
@@ -4537,31 +4748,36 @@ static DWORD current_tid(void)
 
 static HRESULT get_or_create_thread_mgr(bool create, const GUID &iid, void **out)
 {
+    msctf_drain_retired_tms();
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
     *out = nullptr;
     DWORD tid = current_tid();
 
     ThreadMgrImpl *tm = nullptr;
+    ThreadMgrImpl *oom_tm = nullptr;
     bool created = false;
-    pthread_mutex_lock(&g_tm_lock);
-    auto it = g_thread_mgrs.find(tid);
-    if (it != g_thread_mgrs.end() && it->second->try_addref()) {
-        tm = it->second;
-    } else if (create) {
-        if (!tt::try_hash_insert_probe(g_thread_mgrs)) {
-            pthread_mutex_unlock(&g_tm_lock);
-            return E_OUTOFMEMORY;
+    {
+        tt::ScopedLock lk(g_tm_lock);
+        auto it = g_thread_mgrs.find(tid);
+        if (it != g_thread_mgrs.end() && it->second->try_addref()) {
+            tm = it->second;
+        } else if (create) {
+            ThreadMgrImpl *cand = new (std::nothrow) ThreadMgrImpl(tid);
+            if (!cand) return E_OUTOFMEMORY;
+            if (!tt::try_hash_insert_probe(g_thread_mgrs)) {
+                oom_tm = cand;
+            } else {
+                g_thread_mgrs[tid] = cand;
+                __atomic_store_n(&g_thread_mgrs_count, g_thread_mgrs.size(), __ATOMIC_RELEASE);
+                tm = cand;
+                created = true;
+            }
         }
-        tm = new (std::nothrow) ThreadMgrImpl(tid);
-        if (!tm) {
-            pthread_mutex_unlock(&g_tm_lock);
-            return E_OUTOFMEMORY;
-        }
-        g_thread_mgrs[tid] = tm;
-        __atomic_store_n(&g_thread_mgrs_count, g_thread_mgrs.size(), __ATOMIC_RELEASE);
-        created = true;
     }
-    pthread_mutex_unlock(&g_tm_lock);
+    if (oom_tm) {
+        oom_tm->Release();
+        return E_OUTOFMEMORY;
+    }
 
     if (created) {
         pthread_once(&g_tm_tls_once, init_tm_tls_key);
@@ -5387,6 +5603,7 @@ public:
 };
 
 class TrackPropertyImpl final : public tt::Com<TrackPropertyImpl, ITfReadOnlyProperty_> {
+    LONG own_refs_ = 1;
     ContextImpl *ctx_;
     std::vector<ComBox<ITfReadOnlyProperty_>> tracked_;
 public:
@@ -5398,9 +5615,39 @@ public:
     }
     ~TrackPropertyImpl()
     {
-        tracked_.clear();
-        if (ctx_) ctx_->Release();
+        for (auto &b : tracked_) (void)b.detach();
         obj_dec();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TrackPropertyImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->tracked_.empty()) {
+                auto *n = self->tracked_.back().detach();
+                self->tracked_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            if (ContextImpl *c = self->ctx_) {
+                self->ctx_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                c->Release();
+            }
+            retry.end();
+        } else {
+            for (auto &b : self->tracked_) (void)b.detach();
+            self->ctx_ = nullptr;
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -5488,6 +5735,7 @@ public:
 };
 
 class RangeBackupImpl final : public tt::Com<RangeBackupImpl, ITfRangeBackup_> {
+    LONG own_refs_ = 1;
     ContextImpl *ctx_;
     ComBox<ITfRange_> orig_range_;
     LONG start_;
@@ -5502,9 +5750,37 @@ public:
     }
     ~RangeBackupImpl()
     {
-        orig_range_.reset();
-        if (ctx_) ctx_->Release();
+        (void)orig_range_.detach();
         obj_dec();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<RangeBackupImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->orig_range_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            if (ContextImpl *c = self->ctx_) {
+                self->ctx_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                c->Release();
+            }
+            retry.end();
+        } else {
+            (void)self->orig_range_.detach();
+            self->ctx_ = nullptr;
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -5625,15 +5901,12 @@ static HRESULT context_serialize_property(ContextImpl *ctx, ITfProperty_ *pProp,
             wire_buf[wire_len++] = (BYTE)(u >> 8);
         }
     }
-    ULONG written = 0;
+    size_t written_sz = 0;
     HRESULT whr = S_OK;
     {
         tt::UnwindUndo wire_guard(wire_buf, tt_heap_free);
         tt_VariantClear(&val);
-        {
-            tt::AppCall app;
-            whr = ((ISeqStream_ *)pStream)->Write(wire_buf, (ULONG)wire_len, &written);
-        }
+        whr = tt_istream_write_exact(pStream, wire_buf, wire_len, &written_sz, E_FAIL, false, true);
         wire_guard.end();
     }
     tt_heap_free(wire_buf);
@@ -5642,7 +5915,7 @@ static HRESULT context_serialize_property(ContextImpl *ctx, ITfProperty_ *pProp,
     hdr.guidType = gtype;
     hdr.ichStart = s;
     hdr.cch = e >= s ? (e - s) : 0;
-    hdr.cb = written;
+    hdr.cb = (ULONG)written_sz;
     hdr.dwPrivate = 0;
     hdr.clsidTIP = GUID_NULL_;
     return ctf_poke(pHdr, hdr) ? S_OK : E_POINTER;
@@ -5683,44 +5956,30 @@ static HRESULT context_unserialize_property(ContextImpl *ctx, ITfProperty_ *pPro
         if (owned_stm) com_safe_release(stm);
         return E_OUTOFMEMORY;
     }
-    size_t bounce_sz = hdr.cb > 0 ? (hdr.cb < 65536u ? (size_t)hdr.cb : (size_t)65536u) : 0;
-    BYTE *bounce = bounce_sz > 0 ? (BYTE *)tt_heap_alloc(bounce_sz, false) : nullptr;
-    if (bounce_sz > 0 && !bounce) {
-        delete wire_tb;
-        if (owned_stm) com_safe_release(stm);
-        return E_OUTOFMEMORY;
-    }
     HRESULT rhr = S_OK;
-    bool oom = false, bad_got = false;
+    bool oom = false;
     {
         tt::UnwindUndo tb_guard(wire_tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-        tt::UnwindUndo b_guard(bounce, tt_heap_free);
         if (hdr.cb > 0) {
-            tt::UnwindUndo stm_guard(owned_stm ? (void *)stm : nullptr, [](void *p) { com_safe_release(static_cast<ISeqStream_ *>(p)); });
+            tt::UnwindUndo stm_guard(owned_stm ? (void *)stm : nullptr, [](void *p) { if (p && !tt_unwind_ending) com_safe_release(static_cast<ISeqStream_ *>(p)); });
+            uint8_t chunk[16384];
             ULONG rem = hdr.cb;
             while (rem > 0) {
-                ULONG want = rem < (ULONG)bounce_sz ? rem : (ULONG)bounce_sz;
-                ULONG got = 0;
-                {
-                    tt::AppCall app;
-                    rhr = stm->Read(bounce, want, &got);
-                }
+                size_t want = rem < sizeof(chunk) ? (size_t)rem : sizeof(chunk);
+                size_t got = 0;
+                rhr = tt_istream_read_exact(stm, chunk, want, &got, S_FALSE, false, true);
                 if (rhr < 0) break;
-                if (got > want) { bad_got = true; break; }
-                if (got == 0) break;
-                if (!wire_tb->append(bounce, got)) { oom = true; break; }
-                rem -= got;
+                if (got && !wire_tb->append(chunk, got)) { oom = true; break; }
+                if (got < want || rhr == S_FALSE) break;
+                rem -= (ULONG)got;
             }
             stm_guard.end();
         }
         if (owned_stm) com_safe_release(stm);
-        b_guard.end();
         tb_guard.end();
     }
-    if (bounce) tt_heap_free(bounce);
     if (rhr < 0) { delete wire_tb; return rhr; }
     if (oom) { delete wire_tb; return E_OUTOFMEMORY; }
-    if (bad_got) { delete wire_tb; return E_FAIL; }
     size_t got = wire_tb ? wire_tb->size() : 0;
     const BYTE *wire = wire_tb ? reinterpret_cast<const BYTE *>(wire_tb->data()) : nullptr;
     if (got < 2) { delete wire_tb; return S_OK; }
@@ -7674,10 +7933,11 @@ void ContextImpl::on_selection_or_layout_change()
     pthread_mutex_unlock(&lock_);
     if (skip) return;
     ThreadMgrImpl *tm = nullptr;
-    pthread_mutex_lock(&g_tm_lock);
-    auto it = g_thread_mgrs.find(current_tid());
-    if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
-    pthread_mutex_unlock(&g_tm_lock);
+    {
+        tt::ScopedLock lk(g_tm_lock);
+        auto it = g_thread_mgrs.find(current_tid());
+        if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
+    }
     if (!tm) return;
     ContextImpl *fctx = tm->get_focus_ctx_impl(nullptr);
     tm->Release();
@@ -7904,10 +8164,11 @@ class InputProcessorProfilesImpl final : public tt::Com<InputProcessorProfilesIm
             pthread_mutex_unlock(&g_ipp_lock);
             DWORD tid = current_tid();
             ThreadMgrImpl *tm = nullptr;
-            pthread_mutex_lock(&g_tm_lock);
-            auto it = g_thread_mgrs.find(tid);
-            if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
-            pthread_mutex_unlock(&g_tm_lock);
+            {
+                tt::ScopedLock lk(g_tm_lock);
+                auto it = g_thread_mgrs.find(tid);
+                if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
+            }
             if (tm) {
                 tt::UnwindUndo tm_guard(tm, [](void *p) { static_cast<ThreadMgrImpl *>(p)->Release(); });
                 tm->release_active_tip(c);
@@ -9201,6 +9462,7 @@ public:
 };
 
 class LangBarMgrImpl final : public tt::Com<LangBarMgrImpl, ITfLangBarMgr_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     DWORD show_flags_ = 0x00000008u; /* TF_SFT_HIDDEN */
     DWORD next_cookie_ = 1;
@@ -9213,16 +9475,40 @@ public:
     LangBarMgrImpl() { obj_inc(); }
     ~LangBarMgrImpl()
     {
-        std::vector<std::pair<DWORD, ComBox<ITfLangBarEventSink_>>> drop;
-        ComBox<ITfLangBarEventSink_> drop_modal;
-        pthread_mutex_lock(&lock_);
-        drop.swap(sinks_);
-        drop_modal = std::move(modal_sink_);
-        pthread_mutex_unlock(&lock_);
-        drop.clear();
-        drop_modal.reset();
+        for (auto &e : sinks_) (void)e.second.detach();
+        (void)modal_sink_.detach();
         pthread_mutex_destroy(&lock_);
         obj_dec();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<LangBarMgrImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->sinks_.empty()) {
+                auto *n = self->sinks_.back().second.detach();
+                self->sinks_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            if (auto *n = self->modal_sink_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            retry.end();
+        } else {
+            for (auto &e : self->sinks_) (void)e.second.detach();
+            (void)self->modal_sink_.detach();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -9381,12 +9667,13 @@ extern "C" void tt_msctf_window_destroyed(HWND h)
 
     if (__atomic_load_n(&g_thread_mgrs_count, __ATOMIC_ACQUIRE) == 0) return;
     std::vector<ThreadMgrImpl *> tms;
-    pthread_mutex_lock(&g_tm_lock);
-    if (!g_thread_mgrs.empty() && tt::try_vec_grow(tms, g_thread_mgrs.size())) {
-        for (auto &kv : g_thread_mgrs)
-            if (kv.second && kv.second->try_addref()) tms.push_back(kv.second);
+    {
+        tt::ScopedLock lk(g_tm_lock);
+        if (!g_thread_mgrs.empty() && tt::try_vec_grow(tms, g_thread_mgrs.size())) {
+            for (auto &kv : g_thread_mgrs)
+                if (kv.second && kv.second->try_addref()) tms.push_back(kv.second);
+        }
     }
-    pthread_mutex_unlock(&g_tm_lock);
 
     for (ThreadMgrImpl *tm : tms) {
         ComBox<ITfDocumentMgr_> ext = tm->erase_hwnd_focus(h);
@@ -9601,11 +9888,13 @@ TT_COM_CLASS(TF_LangBarItemMgr,         CLSID_TF_LangBarItemMgr_,         create
 
 static HRESULT WINAPI tt_msctf_DllCanUnloadNow(void)
 {
+    msctf_drain_retired_tms();
     return __atomic_load_n(&g_msctf_live_objects, __ATOMIC_RELAXED) == 0 ? S_OK : S_FALSE;
 }
 
 static HRESULT WINAPI tt_msctf_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
+    msctf_drain_retired_tms();
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
@@ -9684,6 +9973,7 @@ static HRESULT WINAPI tt_TF_CreateLangBarItemMgr(ITfLangBarItemMgr_ **pplbim)
 
 static HRESULT WINAPI tt_TF_GetGlobalCompartment(ITfCompartmentMgr_ **ppcomp)
 {
+    msctf_drain_retired_tms();
     if (!ppcomp || !tt_mem_writable(ppcomp, sizeof(void *))) return E_INVALIDARG;
     CompartmentMgrImpl *m = get_global_comp_mgr();
     if (!m) { *ppcomp = nullptr; return E_OUTOFMEMORY; }
@@ -9937,10 +10227,12 @@ static BOOL WINAPI tt_TF_GetThreadFlags(DWORD dwThreadId, DWORD *pdwFlags1,
 {
     DWORD tid = dwThreadId ? dwThreadId : current_tid();
     DWORD f1 = 0;
-    pthread_mutex_lock(&g_tm_lock);
-    auto it = g_thread_mgrs.find(tid);
-    ThreadMgrImpl *tm = (it != g_thread_mgrs.end() && it->second->try_addref()) ? it->second : nullptr;
-    pthread_mutex_unlock(&g_tm_lock);
+    ThreadMgrImpl *tm = nullptr;
+    {
+        tt::ScopedLock lk(g_tm_lock);
+        auto it = g_thread_mgrs.find(tid);
+        if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
+    }
     if (tm) {
         f1 = tm->get_active_flags_snapshot();
         tm->Release();
@@ -10105,10 +10397,11 @@ extern "C" bool tt_msctf_has_active_thread_mgr(void)
     if (__atomic_load_n(&g_thread_mgrs_count, __ATOMIC_ACQUIRE) == 0) return false;
     DWORD tid = current_tid();
     ThreadMgrImpl *tm = nullptr;
-    pthread_mutex_lock(&g_tm_lock);
-    auto it = g_thread_mgrs.find(tid);
-    if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
-    pthread_mutex_unlock(&g_tm_lock);
+    {
+        tt::ScopedLock lk(g_tm_lock);
+        auto it = g_thread_mgrs.find(tid);
+        if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
+    }
     if (!tm) return false;
     bool act = tm->is_activated();
     tm->Release();
@@ -10128,10 +10421,11 @@ static ThreadMgrImpl *msctf_retain_thread_mgr(DWORD tid)
 {
     if (__atomic_load_n(&g_thread_mgrs_count, __ATOMIC_ACQUIRE) == 0) return nullptr;
     ThreadMgrImpl *tm = nullptr;
-    pthread_mutex_lock(&g_tm_lock);
-    auto it = g_thread_mgrs.find(tid);
-    if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
-    pthread_mutex_unlock(&g_tm_lock);
+    {
+        tt::ScopedLock lk(g_tm_lock);
+        auto it = g_thread_mgrs.find(tid);
+        if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
+    }
     return tm;
 }
 

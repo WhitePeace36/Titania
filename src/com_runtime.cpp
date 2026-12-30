@@ -3541,9 +3541,12 @@ public:
             delete q;
             self->unpin_param(pid);
         });
-        tt::com_addref_safe(obj);
+        if (!tt::com_addref_safe(obj)) return E_FAIL;
+        refs.hold(obj, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         refs.undo(pin);
-        *out = obj;
+        refs.undo(static_cast<IBindCtx *>(this));
+        if (!tt_poke(out, obj)) return E_POINTER;
+        refs.give(obj);
         return S_OK;
     }
     HRESULT WINAPI EnumObjectParam(IEnumString **out) override

@@ -24664,3 +24664,14 @@ src/ws2_32_dns.cpp                     ^test_h52_p0_dlk1_com1_1440\b
 src/ktm_internal.h                     ^test_h52_p0_dlk1_com1_1440\b
 src/xusb.cpp                           ^test_h52_p0_dlk1_com1_1440\b
 tests/test_h52_p0_dlk1_com1_1440.c     ^test_h52_p0_dlk1_com1_1440\b
+src/msctf.cpp                         ^test_h52_p0_com3_a_1440\b
+src/com_runtime.cpp                   ^test_h52_p0_com3_a_1440\b
+src/mfformat.cpp                      ^test_h52_p0_com3_a_1440\b
+src/comdlg.cpp                        ^test_h52_p0_com3_a_1440\b
+src/mf_ext.cpp                        ^test_h52_p0_com3_a_1440\b
+src/opcservices.cpp                   ^test_h52_p0_com3_a_1440\b
+src/p2_web_ifaces.cpp                 ^test_h52_p0_com3_a_1440\b
+src/p2_web_script_classes.cpp         ^test_h52_p0_com3_a_1440\b
+src/hnetcfg.cpp                       ^test_h52_p0_com3_a_1440\b
+src/windows_storage.cpp               ^test_h52_p0_com3_a_1440\b
+tests/test_h52_p0_com3_a_1440.c       ^test_h52_p0_com3_a_1440\b

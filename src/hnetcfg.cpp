@@ -17,8 +17,10 @@
 #include <string.h>
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/disp_table.h"
 #include "util/oleaut_decl.h"
@@ -482,20 +484,6 @@ template <> inline constexpr const GUID *tt::disp_iid<hnetcfg::INetFwProduct> = 
 using namespace hnetcfg;
 
 namespace {
-
-/* Heap-backed RAII box freed on normal exit or SEH/longjmp unwind (never passes stack address to tt_undos). */
-template <class T> struct FwUnwindBox {
-    T *ptr = nullptr;
-    tt::UnwindUndo undo;
-    static void drop(void *p) { delete static_cast<T *>(p); }
-    __attribute__((always_inline)) FwUnwindBox() : ptr(new (std::nothrow) T()), undo(ptr, drop, false) {}
-    __attribute__((always_inline)) ~FwUnwindBox() { auto *old = ptr; ptr = nullptr; undo.end(); delete old; }
-    T *operator->() const { return ptr; }
-    T &operator*() const { return *ptr; }
-    explicit operator bool() const { return ptr != nullptr; }
-    FwUnwindBox(const FwUnwindBox &) = delete;
-    FwUnwindBox &operator=(const FwUnwindBox &) = delete;
-};
 
 /* ---- helpers ---- */
 inline VARIANT_BOOL vbool(bool b) { return b ? VARIANT_TRUE : VARIANT_FALSE; }
@@ -2034,7 +2022,7 @@ HRESULT read_rule_from_com(INetFwRule *rule, RuleData &out)
     HRESULT ihr;
     { tt::AppCall app; ihr = rule->get_Interfaces(&v); }
     if (ihr == S_OK) {
-        FwUnwindBox<OwnedVariant> v_box;
+        tt::Box<OwnedVariant> v_box;
         if (!v_box) { tt_VariantClear(&v); return E_OUTOFMEMORY; }
         v_box->v = v;
         tt_VariantInit(&v);
@@ -2117,7 +2105,7 @@ public:
         tt::CallRefs self;
         AddRef();
         self.hold(this);
-        FwUnwindBox<RuleData> rd_box;
+        tt::Box<RuleData> rd_box;
         if (!rd_box) return E_OUTOFMEMORY;
         RuleData &rd = *rd_box;
         HRESULT hr = read_rule_from_com(rule, rd);
@@ -2582,7 +2570,7 @@ public:
         tt::CallRefs self;
         AddRef();
         self.hold(this);
-        FwUnwindBox<OpenPortData> d_box;
+        tt::Box<OpenPortData> d_box;
         if (!d_box) return E_OUTOFMEMORY;
         OpenPortData &d = *d_box;
         BSTR b = nullptr;
@@ -2753,7 +2741,7 @@ public:
         tt::CallRefs self;
         AddRef();
         self.hold(this);
-        FwUnwindBox<AuthAppData> d_box;
+        tt::Box<AuthAppData> d_box;
         if (!d_box) return E_OUTOFMEMORY;
         AuthAppData &d = *d_box;
         BSTR b = nullptr;
@@ -3355,7 +3343,7 @@ public:
         if (!tt_probe_out_ptr((void **)registration)) return E_POINTER;
         if (!product) return E_POINTER;
         if (!tt_probe_com_slots(product, { 7, 9 })) return E_INVALIDARG;
-        FwUnwindBox<ProductEntry> entry_box;
+        tt::Box<ProductEntry> entry_box;
         if (!entry_box) return E_OUTOFMEMORY;
         ProductEntry &entry = *entry_box;
         BSTR b = nullptr;
@@ -3366,7 +3354,7 @@ public:
         VARIANT v; tt_VariantInit(&v);
         { tt::AppCall app; hr = product->get_RuleCategories(&v); }
         if (hr == S_OK) {
-            FwUnwindBox<OwnedVariant> v_box;
+            tt::Box<OwnedVariant> v_box;
             if (!v_box) { tt_VariantClear(&v); return E_OUTOFMEMORY; }
             v_box->v = v;
             tt_VariantInit(&v);
@@ -3675,6 +3663,7 @@ public:
 /* Holds the program's callbacks as raw references: AddRef happens before and Release after the lock, so a
  * callback whose AddRef/Release re-enters this manager cannot deadlock it. */
 class NATEventManager final : public tt::Com<NATEventManager, INATEventManager> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IUnknown *ext_ip_cb_ = nullptr;
     IUnknown *num_entries_cb_ = nullptr;
@@ -3702,14 +3691,37 @@ class NATEventManager final : public tt::Com<NATEventManager, INATEventManager> 
 public:
     ~NATEventManager()
     {
-        IUnknown *c1 = ext_ip_cb_;
-        IUnknown *c2 = num_entries_cb_;
-        ext_ip_cb_ = nullptr;
-        num_entries_cb_ = nullptr;
         pthread_mutex_destroy(&lock_);
-        tt::CallRefs refs;
-        if (c2) refs.hold(c2, [](void *p) { tt::AppCall app; static_cast<IUnknown *>(p)->Release(); });
-        if (c1) { tt::AppCall app; c1->Release(); }
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<NATEventManager *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            if (IUnknown *c1 = self->ext_ip_cb_) {
+                self->ext_ip_cb_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(c1);
+            }
+            if (IUnknown *c2 = self->num_entries_cb_) {
+                self->num_entries_cb_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(c2);
+            }
+            retry.end();
+        } else {
+            self->ext_ip_cb_ = nullptr;
+            self->num_entries_cb_ = nullptr;
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INATEventManager }); }
     FW_DISPATCH_IMPL(INATEventManager)

@@ -3424,10 +3424,20 @@ public:
             if (!box) return E_OUTOFMEMORY;
             props_ = std::move(box);
         }
-        comdlg_shell::IPropertyStore_cd *ps = props_.get();
-        tt::SelfPin<IFileSaveDialog_> self_pin(this);
-        if (tt_probe_com_slots(ps, { 1 }, false)) { tt::AppCall app; ps->AddRef(); }
-        *ppStore = ps;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IFileSaveDialog_ *>(this));
+        auto *ps_node = props_.node();
+        if (!ps_node) return E_UNEXPECTED;
+        ps_node->pin();
+        refs.hold(ps_node, [](void *p) { static_cast<tt::ComBoxNode<comdlg_shell::IPropertyStore_cd> *>(p)->release(); });
+        comdlg_shell::IPropertyStore_cd *ps = ps_node->ptr;
+        if (!tt::com_addref_safe(ps)) return E_FAIL;
+        refs.hold(ps, [](void *p) { tt::com_release_safe(static_cast<comdlg_shell::IPropertyStore_cd *>(p)); });
+        refs.undo(ps_node);
+        refs.undo(static_cast<IFileSaveDialog_ *>(this));
+        if (!tt_poke(ppStore, static_cast<void *>(ps))) return E_POINTER;
+        refs.give(ps);
         return S_OK;
     }
     HRESULT WINAPI ApplyProperties(IShellItem_ *psi, void *pStore, HWND, void *) override
