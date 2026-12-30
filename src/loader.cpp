@@ -6092,9 +6092,79 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
  * Non-EOS processes file-back ntdll/kernelbase/kernel32 eagerly in builtin_module(); EOS EAC games defer all of them
  * to tt_anticheat_name_process() on TID==PID after PRCTL #3 in Wine/Proton order (ntdll -> kernel32 -> kernelbase),
  * where EAC v1.9.0 patches ntdll inside kernel32.dll's header mmap and kernel32!GetProcAddress inside kernelbase.dll's. */
+/* Transient Proton-ordered PEB->Ldr staging for EOS EAC while GameThread is parked on game_named
+ * (anticheat.cpp): saves the 3 list heads and up to 3 LDR entries (main_exe, ntdll, kernel32), exposes
+ * [main_exe] -> [main_exe, ntdll] -> [main_exe, ntdll, kernel32] across core DLL file-back, then restores
+ * every link unconditionally before dlopen(kernel32.so)/GameThread wakeup. */
+struct eos_ldr_snapshot {
+    bool active;
+    LIST_ENTRY heads[3];
+    LDR_DATA_TABLE_ENTRY *ent[3];
+    LIST_ENTRY links[3][3];
+};
+static eos_ldr_snapshot g_eos_ldr_snap;
+static void eos_ldr_set_stage(int count)
+{
+    if (!g_eos_ldr_snap.active || !ldr_data) return;
+    LIST_ENTRY *hl[3] = {
+        &ldr_data->InLoadOrderModuleList,
+        &ldr_data->InMemoryOrderModuleList,
+        &ldr_data->InInitializationOrderModuleList
+    };
+    for (int j = 0; j < 3; j++) hl[j]->Flink = hl[j]->Blink = hl[j];
+    for (int i = 0; i < count && i < 3; i++) {
+        LDR_DATA_TABLE_ENTRY *e = g_eos_ldr_snap.ent[i];
+        if (!e) continue;
+        list_append(hl[0], &e->InLoadOrderLinks);
+        list_append(hl[1], &e->InMemoryOrderLinks);
+        if (i > 0) list_append(hl[2], &e->InInitializationOrderLinks);
+    }
+}
+void tt_ldr_eos_begin(void)
+{
+    if (g_eos_ldr_snap.active || !ldr_data) return;
+    g_eos_ldr_snap = {};
+    g_eos_ldr_snap.heads[0] = ldr_data->InLoadOrderModuleList;
+    g_eos_ldr_snap.heads[1] = ldr_data->InMemoryOrderModuleList;
+    g_eos_ldr_snap.heads[2] = ldr_data->InInitializationOrderModuleList;
+    g_eos_ldr_snap.ent[0] = tt_main_module ? tt_main_module->ldr : nullptr;
+    g_eos_ldr_snap.ent[1] = tt::with_module_by_name("ntdll", [](tt_module *m) { return m ? m->ldr : nullptr; });
+    g_eos_ldr_snap.ent[2] = tt::with_module_by_name("kernel32", [](tt_module *m) { return m ? m->ldr : nullptr; });
+    for (int i = 0; i < 3; i++) {
+        LDR_DATA_TABLE_ENTRY *e = g_eos_ldr_snap.ent[i];
+        if (!e) continue;
+        g_eos_ldr_snap.links[i][0] = e->InLoadOrderLinks;
+        g_eos_ldr_snap.links[i][1] = e->InMemoryOrderLinks;
+        g_eos_ldr_snap.links[i][2] = e->InInitializationOrderLinks;
+    }
+    g_eos_ldr_snap.active = true;
+    eos_ldr_set_stage(1);
+}
+void tt_ldr_eos_restore(void)
+{
+    if (!g_eos_ldr_snap.active || !ldr_data) return;
+    ldr_data->InLoadOrderModuleList = g_eos_ldr_snap.heads[0];
+    ldr_data->InMemoryOrderModuleList = g_eos_ldr_snap.heads[1];
+    ldr_data->InInitializationOrderModuleList = g_eos_ldr_snap.heads[2];
+    for (int i = 0; i < 3; i++) {
+        LDR_DATA_TABLE_ENTRY *e = g_eos_ldr_snap.ent[i];
+        if (!e) continue;
+        e->InLoadOrderLinks = g_eos_ldr_snap.links[i][0];
+        e->InMemoryOrderLinks = g_eos_ldr_snap.links[i][1];
+        e->InInitializationOrderLinks = g_eos_ldr_snap.links[i][2];
+    }
+    g_eos_ldr_snap.active = false;
+}
 void tt_builtin_file_back_base_dlls(void)
 {
+    struct EosRestoreGuard { ~EosRestoreGuard() { tt_ldr_eos_restore(); } } restore_guard;
     for (const char *n : { "ntdll", "kernel32", "kernelbase", "win32u", "user32", "gdi32" }) {
+        if (g_eos_ldr_snap.active) {
+            if (!strcmp(n, "ntdll")) eos_ldr_set_stage(1);
+            else if (!strcmp(n, "kernel32")) eos_ldr_set_stage(2);
+            else if (!strcmp(n, "kernelbase")) eos_ldr_set_stage(3);
+            else tt_ldr_eos_restore();
+        }
         tt::module_loc loc = tt::with_module_by_name(n, [](tt_module *m) {
             return (m && m->builtin) ? tt::locate_module_locked(m) : tt::module_loc{};
         });

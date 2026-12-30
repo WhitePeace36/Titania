@@ -8447,7 +8447,7 @@ if b"libc.so.6" not in needed or any(b"libstdc++" in n for n in needed):
 mk = subprocess.run(["make", "-n", "-W", "Makefile", "-C", "../..", "ARCH=" + arch,
                      "%s/ntdll.so" % bdir, "%s/%s-unix/ntdll.so" % (bdir, arch)],
                     capture_output=True, text=True)
-if mk.returncode != 0 or "__wine_main" not in mk.stdout or "ln -f" not in mk.stdout:
+if mk.returncode != 0 or ("ntdll_so.c" not in mk.stdout and "__wine_main" not in mk.stdout) or "ln -f" not in mk.stdout:
     fail("Makefile ntdll.so rebuild check failed rc=%d out=%r err=%r" % (mk.returncode, mk.stdout, mk.stderr))
 # 3. Verify file_back_one_dll() maps ntdll/kernelbase/kernel32 cleanly without throwaway PROT_EXEC mmap probes (x64 cold + warm + noexec; i386 smoke).
 td = tempfile.mkdtemp(prefix="tt-bodycam-eac-")
@@ -9679,6 +9679,85 @@ run "test_h46_p1_nls_fastpath_1440 (Hunt 46 P1 H46-NLS-01..06: named/neutral loc
 run "test_h47_p1_prf_ws2_reg_1440 (Hunt 47 P1/P2 perf ws2_32/registry/msvcrt_io + H46-SEC-04 load_app_key: TCP/UDP/IPv6/WSAEventSelect fast paths, RegQueryValueExA ASCII streaming, RegLoadAppKey <2 imp gate, fgetc/fputc/bulk fread_s)" "TEST_H47_P1_PRF_WS2_REG_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h47_p1_prf_ws2_reg_1440.exe
 run "test_h46_p1_com01_02_hdr_1440 (Hunt 46 P1 H46-COM-01/02 + H46-UNW-01: tt::Box, tt::BoxVec, tt::CallRefs, wic drop_snap_items chained-SEH re-arming)" "TEST_H46_P1_COM01_02_HDR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h46_p1_com01_02_hdr_1440.exe
 run "test_h47_p1_prf_gpu_in_1440 (Bug Hunt 47 P1/P2 GPU & input perf: H47-PRF-02/03/04/05/08/09 opengl, GDI shared GetPixel/SetPixel/MemDC draw+blit, D3DKMT fast_adapters+TT_NOSP, dinput relative mouse lock-free GetDeviceState, wayland_input ptr_motion/axis lock-free, winmm_wave WAVE_MAPPER)" "TEST_H47_P1_PRF_GPU_IN_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h47_p1_prf_gpu_in_1440.exe
+run "test_p0_bodycam_eac_p9_1440 (BODYCAM-EAC-P9: page_prot RW/RWX fix, ntdll.so DT_SYMBOLIC+RTLD_NOW+289 Proton exports, transient Proton-ordered PEB->Ldr staging & restore, <0x700000000000 EOS core DLLs)" "TEST_P0_BODYCAM_EAC_P9_1440 OK" python3 -I -c '
+import os, re, shutil, subprocess, sys, tempfile
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+nt0 = os.path.abspath("../ntdll.so")
+dyn = subprocess.check_output(["readelf", "-d", nt0], text=True)
+if "(SYMBOLIC)" not in dyn and "SYMBOLIC" not in dyn:
+    fail("ntdll.so missing DT_SYMBOLIC: %s" % dyn)
+if "libc.so.6" not in dyn or "libstdc++" in dyn or "TEXTREL" in dyn:
+    fail("ntdll.so bad dynamic section: %s" % dyn)
+nm = subprocess.check_output(["nm", "-D", "--defined-only", nt0], text=True)
+syms = {}
+for l in nm.splitlines():
+    parts = l.split()
+    if len(parts) >= 3 and parts[1] == "T":
+        syms[parts[2]] = parts[0]
+req = ("__wine_main", "__tt_ntdll_mmap", "wine_server_call", "wine_server_fd_to_handle",
+       "wine_server_handle_to_fd", "wine_server_send_fd", "__wine_unix_spawnvp",
+       "KeUserModeCallback", "KeAddSystemServiceTable", "NtCurrentTeb",
+       "NtAllocateVirtualMemory", "NtFreeVirtualMemory", "NtProtectVirtualMemory",
+       "NtQueryVirtualMemory", "NtMapViewOfSection", "NtUnmapViewOfSection",
+       "NtReadVirtualMemory", "NtWriteVirtualMemory", "NtCreateFile", "NtOpenFile",
+       "NtReadFile", "NtWriteFile", "NtClose", "NtQueryInformationProcess",
+       "NtSetInformationProcess", "NtQueryInformationThread", "NtSetInformationThread",
+       "NtQuerySystemInformation", "NtCreateThreadEx", "NtTerminateProcess",
+       "NtTerminateThread", "NtWaitForSingleObject", "NtWaitForMultipleObjects",
+       "NtDelayExecution", "NtOpenProcess", "NtDuplicateObject",
+       "ntdll_get_unix_file_name", "ntdll_get_dos_file_name", "ntdll_umbstowcs",
+       "ntdll_wcstoumbs", "ntdll_wcsicmp", "ntdll_wcsnicmp",
+       "RtlUTF8ToUnicodeN", "RtlInitUnicodeString",
+       "__wine_dbg_output", "__wine_dbg_header", "__wine_dbg_strdup", "__wine_dbg_get_channel_flags")
+missing = [s for s in req if s not in syms]
+if missing: fail("ntdll.so missing exports: %r" % missing)
+if len(syms) < 289: fail("ntdll.so has only %d defined T exports (want >= 289)" % len(syms))
+if len(set(syms.values())) < 285: fail("ntdll.so exports collapsed by ICF (%d unique addrs)" % len(set(syms.values())))
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_LOG_LDR"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_p0_bodycam_eac_p9_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
+    r1 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p9"], env=e1, capture_output=True, text=True)
+    if r1.returncode != 0: fail("i386 --eos-p9 failed rc=%d out=%r err=%r" % (r1.returncode, r1.stdout, r1.stderr))
+    print("TEST_P0_BODYCAM_EAC_P9_1440 OK"); sys.exit(0)
+td = tempfile.mkdtemp(prefix="tt-p9-v19-")
+try:
+    lg = os.path.join(td, "v19.log")
+    ep9 = base_env.copy()
+    ep9.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+                "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+                "TT_V19_LOG": lg, "TT_V19_TARGET": "proton", "TT_V19_STRICT_P6": "1", "TT_V19_LOG_LDR": "1"})
+    rp9 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p9"],
+                         env=ep9, capture_output=True, text=True)
+    ltxt = open(lg).read() if os.path.exists(lg) else ""
+    if rp9.returncode != 0:
+        fail("--eos-p9 failed rc=%d out=%r err=%r log=%r" % (rp9.returncode, rp9.stdout, rp9.stderr, ltxt))
+    lines = ltxt.splitlines()
+    dl = [l for l in lines if l.startswith("V19_DLOPEN_NTSO ")]
+    if not dl or "global=0 now=1 symbolic=1" not in dl[0]:
+        fail("expected ntdll.so dlopen RTLD_NOW non-global + DT_SYMBOLIC, got %r" % dl)
+    ldr = {l.split()[1]: l for l in lines if l.startswith("V19_LDR ")}
+    bn = "test_p0_bodycam_eac_p9_1440.exe"
+    want = {
+        "ntdll.dll": "V19_LDR ntdll.dll load=%s mem=%s init=(empty)" % (bn, bn),
+        "kernel32.dll": "V19_LDR kernel32.dll load=%s,ntdll.dll mem=%s,ntdll.dll init=ntdll.dll" % (bn, bn),
+        "kernelbase.dll": "V19_LDR kernelbase.dll load=%s,ntdll.dll,kernel32.dll mem=%s,ntdll.dll,kernel32.dll init=ntdll.dll,kernel32.dll" % (bn, bn),
+    }
+    for k, exp in want.items():
+        if ldr.get(k) != exp:
+            fail("PEB->Ldr staging mismatch for %s: got=%r want=%r" % (k, ldr.get(k), exp))
+    if "V19_HOOKED ntdll_on_k32 " not in ltxt or "V19_HOOKED kernel32_on_kb " not in ltxt:
+        fail("missing strict-P6 hooks in P9 run: %r" % ltxt)
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_P0_BODYCAM_EAC_P9_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

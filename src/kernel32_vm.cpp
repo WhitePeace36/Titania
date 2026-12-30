@@ -4787,9 +4787,12 @@ static void *vm_map_try(void *addr, size_t size, int prot, unsigned flags)
         uintptr_t max_top = max + 1;
         if (span >= size) {
             if (!vm_image_hi && (flags & TT_VM_BUILTIN_GAP)) {
-                vm_free_node *core = vm_npool ? vm_free_at(VM_CORE_TOP - VM_CORE_SPAN) : NULL;
-                if (!vm_npool || (core && core->lo <= VM_CORE_TOP - VM_CORE_SPAN && core->hi >= VM_CORE_TOP + HEADROOM))
-                    vm_builtin_hi = vm_image_hi = VM_CORE_TOP - 1;
+                /* EOS EAC: place core builtins in Proton's 0x6ffff... range (< 0x700000000000, below Linux ELF space). */
+                extern bool tt_anticheat_eos_game(void);
+                const uintptr_t core_top = tt_anticheat_eos_game() ? (uintptr_t)0x6FFFFB000000ull : VM_CORE_TOP;
+                vm_free_node *core = vm_npool ? vm_free_at(core_top - VM_CORE_SPAN) : NULL;
+                if (!vm_npool || (core && core->lo <= core_top - VM_CORE_SPAN && core->hi >= core_top + HEADROOM))
+                    vm_builtin_hi = vm_image_hi = core_top - 1;
             }
             if (!vm_image_hi && (flags & TT_VM_BUILTIN_GAP)) {
                 /* Pick the highest free pool range holding [c, c + span) with >= 64 MiB contiguous free space

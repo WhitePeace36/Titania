@@ -1,0 +1,401 @@
+/*
+ * Wine/Proton unix ntdll.so shim (SONAME ntdll.so, DT_SYMBOLIC, DT_NEEDED libc.so.6 only).
+ * Exports Proton 11.0's unix ntdll.so dynamic symbol table (forwarding Titania's unixlib.dynlist
+ * symbols to the host executable via dlsym(RTLD_DEFAULT, ...)) plus non-tail-called __tt_ntdll_mmap()
+ * so EAC v1.9.0 sees libc!mmap return addresses strictly inside ntdll.so's r-x VMA.
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/mman.h>
+
+typedef uint16_t WCHAR;
+typedef unsigned int NTSTATUS;
+typedef struct { uint16_t Length; uint16_t MaximumLength; WCHAR *Buffer; } UNICODE_STRING;
+
+static void *resolve_host(void **slot, const char *name, void *self)
+{
+    void *fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = dlsym(RTLD_DEFAULT, name);
+        if (fn == self) fn = NULL;
+        if (fn) __atomic_store_n(slot, fn, __ATOMIC_RELEASE);
+    }
+    return fn;
+}
+
+__attribute__((noinline, optimize("no-optimize-sibling-calls")))
+void *__tt_ntdll_mmap(void *a, size_t n, int p, int f, int fd, off_t o)
+{
+    void *r = mmap(a, n, p, f, fd, o);
+    __asm__ __volatile__("" : "+r"(r) :: "memory");
+    return r;
+}
+
+/* ---- Forwarders to Titania's exported unixlib.dynlist symbols ---- */
+#define FWD_NT(name, params, args) \
+    NTSTATUS name params { \
+        static void *slot_; \
+        typedef NTSTATUS (*fn_t) params; \
+        fn_t fn = (fn_t)resolve_host(&slot_, #name, (void *)&name); \
+        return fn ? fn args : 0xC0000002u; \
+    }
+
+FWD_NT(NtClose, (void *h), (h))
+FWD_NT(NtCreateKey, (void **k, unsigned int a, void *oa, unsigned int ti, void *cls, unsigned int o, unsigned int *d), (k, a, oa, ti, cls, o, d))
+FWD_NT(NtSetValueKey, (void *k, const void *n, unsigned int ti, unsigned int t, const void *d, unsigned int s), (k, n, ti, t, d, s))
+FWD_NT(NtQuerySystemInformation, (int c, void *b, unsigned int l, unsigned int *r), (c, b, l, r))
+FWD_NT(NtAllocateVirtualMemory, (void *p, void **a, uintptr_t z, size_t *s, unsigned int t, unsigned int pr), (p, a, z, s, t, pr))
+FWD_NT(NtFreeVirtualMemory, (void *p, void **a, size_t *s, unsigned int t), (p, a, s, t))
+FWD_NT(NtWaitForSingleObject, (void *h, unsigned char al, const void *t), (h, al, t))
+FWD_NT(NtQueryPerformanceCounter, (void *c, void *f), (c, f))
+FWD_NT(NtQueryInformationToken, (void *t, int c, void *b, unsigned int l, unsigned int *r), (t, c, b, l, r))
+FWD_NT(NtQueryInformationProcess, (void *p, int c, void *b, unsigned int l, unsigned int *r), (p, c, b, l, r))
+FWD_NT(NtOpenProcess, (void **h, unsigned int a, const void *oa, const void *cid), (h, a, oa, cid))
+FWD_NT(RtlUTF8ToUnicodeN, (WCHAR *d, unsigned int dl, unsigned int *r, const char *s, unsigned int sl), (d, dl, r, s, sl))
+FWD_NT(ntdll_get_unix_file_name, (const WCHAR *nt, char **u, unsigned int disp), (nt, u, disp))
+FWD_NT(ntdll_get_dos_file_name, (const char *u, WCHAR **dos, unsigned int disp), (u, dos, disp))
+FWD_NT(KeUserModeCallback, (unsigned int id, const void *args, unsigned int len, void **ret, unsigned int *ret_len), (id, args, len, ret, ret_len))
+
+void *NtCurrentTeb(void)
+{
+    static void *slot_;
+    typedef void *(*fn_t)(void);
+    fn_t fn = (fn_t)resolve_host(&slot_, "NtCurrentTeb", (void *)&NtCurrentTeb);
+    return fn ? fn() : NULL;
+}
+unsigned int ntdll_umbstowcs(const char *src, unsigned int srclen, WCHAR *dst, unsigned int dstlen)
+{
+    static void *slot_;
+    typedef unsigned int (*fn_t)(const char *, unsigned int, WCHAR *, unsigned int);
+    fn_t fn = (fn_t)resolve_host(&slot_, "ntdll_umbstowcs", (void *)&ntdll_umbstowcs);
+    return fn ? fn(src, srclen, dst, dstlen) : 0;
+}
+int ntdll_wcstoumbs(const WCHAR *src, unsigned int srclen, char *dst, unsigned int dstlen, int strict)
+{
+    static void *slot_;
+    typedef int (*fn_t)(const WCHAR *, unsigned int, char *, unsigned int, int);
+    fn_t fn = (fn_t)resolve_host(&slot_, "ntdll_wcstoumbs", (void *)&ntdll_wcstoumbs);
+    return fn ? fn(src, srclen, dst, dstlen, strict) : -1;
+}
+unsigned char __wine_dbg_get_channel_flags(void *ch)
+{
+    static void *slot_;
+    typedef unsigned char (*fn_t)(void *);
+    fn_t fn = (fn_t)resolve_host(&slot_, "__wine_dbg_get_channel_flags", (void *)&__wine_dbg_get_channel_flags);
+    return fn ? fn(ch) : 0;
+}
+int __wine_dbg_header(int cls, void *ch, const char *function)
+{
+    static void *slot_;
+    typedef int (*fn_t)(int, void *, const char *);
+    fn_t fn = (fn_t)resolve_host(&slot_, "__wine_dbg_header", (void *)&__wine_dbg_header);
+    return fn ? fn(cls, ch, function) : -1;
+}
+int __wine_dbg_output(const char *str)
+{
+    static void *slot_;
+    typedef int (*fn_t)(const char *);
+    fn_t fn = (fn_t)resolve_host(&slot_, "__wine_dbg_output", (void *)&__wine_dbg_output);
+    return fn ? fn(str) : 0;
+}
+const char *__wine_dbg_strdup(const char *str)
+{
+    static void *slot_;
+    typedef const char *(*fn_t)(const char *);
+    fn_t fn = (fn_t)resolve_host(&slot_, "__wine_dbg_strdup", (void *)&__wine_dbg_strdup);
+    return fn ? fn(str) : "(null)";
+}
+
+/* ---- Wine unix / Rtl / server helpers ---- */
+void __wine_main(void) {}
+int __wine_unix_spawnvp(char *const argv[], int wait) { (void)argv; (void)wait; return -1; }
+void __wine_dbg_ftrace(const char *fmt, ...) { (void)fmt; }
+unsigned int wine_server_call(void *r) { (void)r; return 0xC0000002u; }
+unsigned int wine_server_fd_to_handle(int fd, unsigned int acc, unsigned int attr, void **h) { (void)fd; (void)acc; (void)attr; if (h) *h = NULL; return 0xC0000002u; }
+int wine_server_handle_to_fd(void *h, unsigned int acc, int *fd, unsigned int *opts) { (void)h; (void)acc; if (fd) *fd = -1; if (opts) *opts = 0; return (int)0xC0000002u; }
+int wine_server_send_fd(int fd) { (void)fd; return -1; }
+unsigned int KeAddSystemServiceTable(void *f, void *c, unsigned int lim, void *a, unsigned int idx) { (void)f; (void)c; (void)lim; (void)a; (void)idx; return 0; }
+void ntdll_add_syscall_debug_info(unsigned int idx, const char *mod, const char *name) { (void)idx; (void)mod; (void)name; }
+const char *ntdll_get_build_dir(void) { return NULL; }
+const char *ntdll_get_data_dir(void) { return NULL; }
+void ntdll_set_exception_jmp_buf(void *buf) { (void)buf; }
+static WCHAR ascii_lo(WCHAR c) { return (c >= 'A' && c <= 'Z') ? (WCHAR)(c + 32) : c; }
+static WCHAR ascii_hi(WCHAR c) { return (c >= 'a' && c <= 'z') ? (WCHAR)(c - 32) : c; }
+int ntdll_wcsicmp(const WCHAR *a, const WCHAR *b)
+{
+    while (*a && ascii_lo(*a) == ascii_lo(*b)) { a++; b++; }
+    return (int)ascii_lo(*a) - (int)ascii_lo(*b);
+}
+int ntdll_wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
+{
+    while (n && *a && ascii_lo(*a) == ascii_lo(*b)) { a++; b++; n--; }
+    return n ? (int)ascii_lo(*a) - (int)ascii_lo(*b) : 0;
+}
+WCHAR RtlDowncaseUnicodeChar(WCHAR c) { return ascii_lo(c); }
+WCHAR RtlUpcaseUnicodeChar(WCHAR c) { return ascii_hi(c); }
+void RtlInitUnicodeString(UNICODE_STRING *dst, const WCHAR *src)
+{
+    if (!dst) return;
+    if (!src) { dst->Length = dst->MaximumLength = 0; dst->Buffer = NULL; return; }
+    size_t n = 0;
+    while (src[n] && n < 0x7FFEu) n++;
+    dst->Length = (uint16_t)(n * 2u);
+    dst->MaximumLength = (uint16_t)((n + 1u) * 2u);
+    dst->Buffer = (WCHAR *)src;
+}
+unsigned int RtlGetLastWin32Error(void) { return 0; }
+void RtlSetLastWin32Error(unsigned int e) { (void)e; }
+unsigned int RtlNtStatusToDosError(NTSTATUS st) { return st ? 317u : 0u; }
+void RtlInitCodePageTable(uint16_t *p, void *t) { (void)p; (void)t; }
+NTSTATUS RtlCustomCPToUnicodeN(void *cp, WCHAR *d, unsigned int dl, unsigned int *r, const char *s, unsigned int sl) { (void)cp; (void)d; (void)dl; (void)r; (void)s; (void)sl; return 0xC0000002u; }
+NTSTATUS RtlUnicodeToCustomCPN(void *cp, char *d, unsigned int dl, unsigned int *r, const WCHAR *s, unsigned int sl) { (void)cp; (void)d; (void)dl; (void)r; (void)s; (void)sl; return 0xC0000002u; }
+NTSTATUS RtlUnicodeToUTF8N(char *d, unsigned int dl, unsigned int *r, const WCHAR *s, unsigned int sl) { (void)d; (void)dl; (void)r; (void)s; (void)sl; return 0xC0000002u; }
+
+/* ---- Proton 11.0 unix ntdll.so Nt* syscall exports ---- */
+#define STUB_NT(name) __attribute__((noinline)) NTSTATUS name(void) { __asm__ __volatile__(""); return 0xC0000002u; }
+
+STUB_NT(NtAcceptConnectPort)
+STUB_NT(NtAccessCheck)
+STUB_NT(NtAccessCheckAndAuditAlarm)
+STUB_NT(NtAccessCheckByTypeAndAuditAlarm)
+STUB_NT(NtAddAtom)
+STUB_NT(NtAdjustGroupsToken)
+STUB_NT(NtAdjustPrivilegesToken)
+STUB_NT(NtAlertMultipleThreadByThreadId)
+STUB_NT(NtAlertResumeThread)
+STUB_NT(NtAlertThread)
+STUB_NT(NtAlertThreadByThreadId)
+STUB_NT(NtAllocateLocallyUniqueId)
+STUB_NT(NtAllocateReserveObject)
+STUB_NT(NtAllocateUuids)
+STUB_NT(NtAllocateVirtualMemoryEx)
+STUB_NT(NtAreMappedFilesTheSame)
+STUB_NT(NtAssignProcessToJobObject)
+STUB_NT(NtCallbackReturn)
+STUB_NT(NtCancelIoFile)
+STUB_NT(NtCancelIoFileEx)
+STUB_NT(NtCancelSynchronousIoFile)
+STUB_NT(NtCancelTimer)
+STUB_NT(NtClearEvent)
+STUB_NT(NtCloseObjectAuditAlarm)
+STUB_NT(NtCommitTransaction)
+STUB_NT(NtCompareObjects)
+STUB_NT(NtCompareTokens)
+STUB_NT(NtCompleteConnectPort)
+STUB_NT(NtConnectPort)
+STUB_NT(NtContinue)
+STUB_NT(NtContinueEx)
+STUB_NT(NtConvertBetweenAuxiliaryCounterAndPerformanceCounter)
+STUB_NT(NtCreateDebugObject)
+STUB_NT(NtCreateDirectoryObject)
+STUB_NT(NtCreateEvent)
+STUB_NT(NtCreateFile)
+STUB_NT(NtCreateIoCompletion)
+STUB_NT(NtCreateJobObject)
+STUB_NT(NtCreateKeyedEvent)
+STUB_NT(NtCreateKeyTransacted)
+STUB_NT(NtCreateLowBoxToken)
+STUB_NT(NtCreateMailslotFile)
+STUB_NT(NtCreateMutant)
+STUB_NT(NtCreateNamedPipeFile)
+STUB_NT(NtCreatePagingFile)
+STUB_NT(NtCreatePort)
+STUB_NT(NtCreateSection)
+STUB_NT(NtCreateSectionEx)
+STUB_NT(NtCreateSemaphore)
+STUB_NT(NtCreateSymbolicLinkObject)
+STUB_NT(NtCreateThread)
+STUB_NT(NtCreateThreadEx)
+STUB_NT(NtCreateTimer)
+STUB_NT(NtCreateToken)
+STUB_NT(NtCreateTransaction)
+STUB_NT(NtCreateUserProcess)
+STUB_NT(NtDebugActiveProcess)
+STUB_NT(NtDebugContinue)
+STUB_NT(NtDelayExecution)
+STUB_NT(NtDeleteAtom)
+STUB_NT(NtDeleteFile)
+STUB_NT(NtDeleteKey)
+STUB_NT(NtDeleteValueKey)
+STUB_NT(NtDeviceIoControlFile)
+STUB_NT(NtDisplayString)
+STUB_NT(NtDuplicateObject)
+STUB_NT(NtDuplicateToken)
+STUB_NT(NtEnumerateKey)
+STUB_NT(NtEnumerateValueKey)
+STUB_NT(NtFilterToken)
+STUB_NT(NtFindAtom)
+STUB_NT(NtFlushBuffersFile)
+STUB_NT(NtFlushBuffersFileEx)
+STUB_NT(NtFlushInstructionCache)
+STUB_NT(NtFlushKey)
+STUB_NT(NtFlushProcessWriteBuffers)
+STUB_NT(NtFlushVirtualMemory)
+STUB_NT(NtFsControlFile)
+STUB_NT(NtGetContextThread)
+STUB_NT(NtGetCurrentProcessorNumber)
+STUB_NT(NtGetNextProcess)
+STUB_NT(NtGetNextThread)
+STUB_NT(NtGetNlsSectionPtr)
+STUB_NT(NtGetTickCount)
+STUB_NT(NtGetWriteWatch)
+STUB_NT(NtImpersonateAnonymousToken)
+STUB_NT(NtImpersonateClientOfPort)
+STUB_NT(NtInitializeNlsFiles)
+STUB_NT(NtInitiatePowerAction)
+STUB_NT(NtIsProcessInJob)
+STUB_NT(NtListenPort)
+STUB_NT(NtLoadDriver)
+STUB_NT(NtLoadKey)
+STUB_NT(NtLoadKey2)
+STUB_NT(NtLoadKeyEx)
+STUB_NT(NtLockFile)
+STUB_NT(NtLockVirtualMemory)
+STUB_NT(NtMakePermanentObject)
+STUB_NT(NtMakeTemporaryObject)
+STUB_NT(NtMapViewOfSection)
+STUB_NT(NtMapViewOfSectionEx)
+STUB_NT(NtNotifyChangeDirectoryFile)
+STUB_NT(NtNotifyChangeKey)
+STUB_NT(NtNotifyChangeMultipleKeys)
+STUB_NT(NtOpenDirectoryObject)
+STUB_NT(NtOpenEvent)
+STUB_NT(NtOpenFile)
+STUB_NT(NtOpenIoCompletion)
+STUB_NT(NtOpenJobObject)
+STUB_NT(NtOpenKey)
+STUB_NT(NtOpenKeyedEvent)
+STUB_NT(NtOpenKeyEx)
+STUB_NT(NtOpenKeyTransacted)
+STUB_NT(NtOpenKeyTransactedEx)
+STUB_NT(NtOpenMutant)
+STUB_NT(NtOpenProcessToken)
+STUB_NT(NtOpenProcessTokenEx)
+STUB_NT(NtOpenSection)
+STUB_NT(NtOpenSemaphore)
+STUB_NT(NtOpenSymbolicLinkObject)
+STUB_NT(NtOpenThread)
+STUB_NT(NtOpenThreadToken)
+STUB_NT(NtOpenThreadTokenEx)
+STUB_NT(NtOpenTimer)
+STUB_NT(NtPowerInformation)
+STUB_NT(NtPrivilegeCheck)
+STUB_NT(NtProtectVirtualMemory)
+STUB_NT(NtPulseEvent)
+STUB_NT(NtQueryAttributesFile)
+STUB_NT(NtQueryDefaultLocale)
+STUB_NT(NtQueryDefaultUILanguage)
+STUB_NT(NtQueryDirectoryFile)
+STUB_NT(NtQueryDirectoryObject)
+STUB_NT(NtQueryEaFile)
+STUB_NT(NtQueryEvent)
+STUB_NT(NtQueryFullAttributesFile)
+STUB_NT(NtQueryInformationAtom)
+STUB_NT(NtQueryInformationFile)
+STUB_NT(NtQueryInformationJobObject)
+STUB_NT(NtQueryInformationThread)
+STUB_NT(NtQueryInstallUILanguage)
+STUB_NT(NtQueryIoCompletion)
+STUB_NT(NtQueryKey)
+STUB_NT(NtQueryLicenseValue)
+STUB_NT(NtQueryMultipleValueKey)
+STUB_NT(NtQueryMutant)
+STUB_NT(NtQueryObject)
+STUB_NT(NtQuerySection)
+STUB_NT(NtQuerySecurityObject)
+STUB_NT(NtQuerySemaphore)
+STUB_NT(NtQuerySymbolicLinkObject)
+STUB_NT(NtQuerySystemEnvironmentValue)
+STUB_NT(NtQuerySystemEnvironmentValueEx)
+STUB_NT(NtQuerySystemInformationEx)
+STUB_NT(NtQuerySystemTime)
+STUB_NT(NtQueryTimer)
+STUB_NT(NtQueryTimerResolution)
+STUB_NT(NtQueryValueKey)
+STUB_NT(NtQueryVirtualMemory)
+STUB_NT(NtQueryVolumeInformationFile)
+STUB_NT(NtQueueApcThread)
+STUB_NT(NtQueueApcThreadEx)
+STUB_NT(NtQueueApcThreadEx2)
+STUB_NT(NtRaiseException)
+STUB_NT(NtRaiseHardError)
+STUB_NT(NtReadFile)
+STUB_NT(NtReadFileScatter)
+STUB_NT(NtReadRequestData)
+STUB_NT(NtReadVirtualMemory)
+STUB_NT(NtRegisterThreadTerminatePort)
+STUB_NT(NtReleaseKeyedEvent)
+STUB_NT(NtReleaseMutant)
+STUB_NT(NtReleaseSemaphore)
+STUB_NT(NtRemoveIoCompletion)
+STUB_NT(NtRemoveIoCompletionEx)
+STUB_NT(NtRemoveProcessDebug)
+STUB_NT(NtRenameKey)
+STUB_NT(NtReplaceKey)
+STUB_NT(NtReplyPort)
+STUB_NT(NtReplyWaitReceivePort)
+STUB_NT(NtReplyWaitReceivePortEx)
+STUB_NT(NtRequestWaitReplyPort)
+STUB_NT(NtResetEvent)
+STUB_NT(NtResetWriteWatch)
+STUB_NT(NtRestoreKey)
+STUB_NT(NtResumeProcess)
+STUB_NT(NtResumeThread)
+STUB_NT(NtRollbackTransaction)
+STUB_NT(NtSaveKey)
+STUB_NT(NtSecureConnectPort)
+STUB_NT(NtSetContextThread)
+STUB_NT(NtSetDebugFilterState)
+STUB_NT(NtSetDefaultLocale)
+STUB_NT(NtSetDefaultUILanguage)
+STUB_NT(NtSetEaFile)
+STUB_NT(NtSetEvent)
+STUB_NT(NtSetEventBoostPriority)
+STUB_NT(NtSetInformationDebugObject)
+STUB_NT(NtSetInformationFile)
+STUB_NT(NtSetInformationJobObject)
+STUB_NT(NtSetInformationKey)
+STUB_NT(NtSetInformationObject)
+STUB_NT(NtSetInformationProcess)
+STUB_NT(NtSetInformationThread)
+STUB_NT(NtSetInformationToken)
+STUB_NT(NtSetInformationVirtualMemory)
+STUB_NT(NtSetIntervalProfile)
+STUB_NT(NtSetIoCompletion)
+STUB_NT(NtSetIoCompletionEx)
+STUB_NT(NtSetLdtEntries)
+STUB_NT(NtSetSecurityObject)
+STUB_NT(NtSetSystemInformation)
+STUB_NT(NtSetSystemTime)
+STUB_NT(NtSetThreadExecutionState)
+STUB_NT(NtSetTimer)
+STUB_NT(NtSetTimerResolution)
+STUB_NT(NtSetVolumeInformationFile)
+STUB_NT(NtShutdownSystem)
+STUB_NT(NtSignalAndWaitForSingleObject)
+STUB_NT(NtSuspendProcess)
+STUB_NT(NtSuspendThread)
+STUB_NT(NtSystemDebugControl)
+STUB_NT(NtTerminateJobObject)
+STUB_NT(NtTerminateProcess)
+STUB_NT(NtTerminateThread)
+STUB_NT(NtTestAlert)
+STUB_NT(NtTraceControl)
+STUB_NT(NtUnloadDriver)
+STUB_NT(NtUnloadKey)
+STUB_NT(NtUnlockFile)
+STUB_NT(NtUnlockVirtualMemory)
+STUB_NT(NtUnmapViewOfSection)
+STUB_NT(NtUnmapViewOfSectionEx)
+STUB_NT(NtWaitForAlertByThreadId)
+STUB_NT(NtWaitForDebugEvent)
+STUB_NT(NtWaitForKeyedEvent)
+STUB_NT(NtWaitForMultipleObjects)
+STUB_NT(NtWorkerFactoryWorkerReady)
+STUB_NT(NtWriteFile)
+STUB_NT(NtWriteFileGather)
+STUB_NT(NtWriteRequestData)
+STUB_NT(NtWriteVirtualMemory)
+STUB_NT(NtYieldExecution)

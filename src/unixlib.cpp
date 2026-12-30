@@ -249,7 +249,7 @@ bool load_shim()
     if (dir.empty()) return false;
     std::string shim = ntdll_shim_path(dir);
     if (shim.empty()) return false;
-    if (void *h = dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+    if (void *h = dlopen(shim.c_str(), RTLD_NOW)) {
         record_shim(h);
     } else {
         shim_state = -1;
@@ -269,7 +269,7 @@ void tt_unixlib_preload_shim()
     if (dir.empty()) return;
     std::string shim = ntdll_shim_path(dir);
     if (shim.empty()) return;
-    if (void *h = dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) record_shim(h);
+    if (void *h = dlopen(shim.c_str(), RTLD_NOW)) record_shim(h);
 }
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t)
 {

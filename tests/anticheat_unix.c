@@ -307,6 +307,39 @@ int prctl(int option, ...)
     }
     return r;
 }
+static void v19_dump_ldr_list(uint8_t *head, size_t link_off, char *out, size_t cap)
+{
+    size_t pos = 0;
+    int guard = 0;
+    out[0] = 0;
+    for (uint8_t *cur = *(uint8_t **)head; cur && cur != head && guard++ < 128; cur = *(uint8_t **)cur) {
+        uint8_t *ent = cur - link_off;
+        uint16_t blen = *(uint16_t *)(ent + 0x58);
+        const uint16_t *w = *(const uint16_t **)(ent + 0x60);
+        if (pos && pos + 1 < cap) out[pos++] = ',';
+        size_t n = blen / 2u;
+        for (size_t i = 0; i < n && w && pos + 1 < cap; i++) {
+            uint16_t c = w[i];
+            if (c >= 'A' && c <= 'Z') c = (uint16_t)(c + 32);
+            out[pos++] = (c < 0x80) ? (char)c : '?';
+        }
+    }
+    if (!pos) snprintf(out, cap, "(empty)");
+    else out[pos] = 0;
+}
+static void v19_log_ldr_state(const char *logp, const char *dll, unsigned long gs)
+{
+    if (!gs || *(unsigned long *)(gs + 0x30) != gs) return;
+    uint8_t *peb = *(uint8_t **)(gs + 0x60);
+    uint8_t *ldr = peb ? *(uint8_t **)(peb + 0x18) : NULL;
+    if (!ldr) return;
+    char l0[256], l1[256], l2[256], line[896];
+    v19_dump_ldr_list(ldr + 0x10, 0x00, l0, sizeof l0);
+    v19_dump_ldr_list(ldr + 0x20, 0x10, l1, sizeof l1);
+    v19_dump_ldr_list(ldr + 0x30, 0x20, l2, sizeof l2);
+    snprintf(line, sizeof line, "V19_LDR %s load=%s mem=%s init=%s\n", dll, l0, l1, l2);
+    v19_log_line(logp, line);
+}
 static uint8_t *v19_find_ldr_base(unsigned long gs, const char *want_dll)
 {
     if (!gs || *(unsigned long *)(gs + 0x30) != gs) return NULL;
@@ -338,7 +371,7 @@ static int v19_patch_nt_stub(uint8_t *fn, void *dst_fn)
     return 1;
 }
 struct v19_phdr_res {
-    int found, has_pfx, has_libc, has_stdcxx, has_textrel, is_libwine;
+    int found, has_pfx, has_libc, has_stdcxx, has_textrel, is_libwine, has_symbolic;
     uintptr_t rx_lo, rx_hi;
 };
 static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *data)
@@ -370,6 +403,8 @@ static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *da
                 }
                 if (d->d_tag == DT_TEXTREL || (d->d_tag == DT_FLAGS && (d->d_un.d_val & DF_TEXTREL)))
                     r->has_textrel = 1;
+                if (d->d_tag == DT_SYMBOLIC || (d->d_tag == DT_FLAGS && (d->d_un.d_val & DF_SYMBOLIC)))
+                    r->has_symbolic = 1;
             }
             for (const Elf64_Dyn *d = dyn; d->d_tag != DT_NULL; d++) {
                 if (d->d_tag == DT_NEEDED && strtab) {
@@ -393,8 +428,14 @@ void *dlopen(const char *path, int flags)
             int wine_main = dlsym(h, "__wine_main") != NULL;
             int has_ntmmap = dlsym(h, "__tt_ntdll_mmap") != NULL;
             int has_wsc = dlsym(h, "wine_server_call") != NULL;
-            struct v19_phdr_res pr = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            struct v19_phdr_res pr = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
             dl_iterate_phdr(v19_check_ntdll_phdr, &pr);
+            if (getenv("TT_V19_LOG_LDR")) {
+                char dline[256];
+                snprintf(dline, sizeof dline, "V19_DLOPEN_NTSO flags=0x%x global=%d now=%d symbolic=%d\n",
+                         flags, (flags & RTLD_GLOBAL) ? 1 : 0, (flags & RTLD_NOW) ? 1 : 0, pr.has_symbolic);
+                v19_log_line(logp, dline);
+            }
             int pre_pe = __atomic_load_n(&v19_pre_pe, __ATOMIC_ACQUIRE);
             int strict_p5 = getenv("TT_V19_STRICT_P5") != NULL;
             int strict_p6 = getenv("TT_V19_STRICT_P6") != NULL;
@@ -547,6 +588,8 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                 snprintf(line, sizeof line, "V19_MMAP %s off=0x%lx len=0x%lx res=%d caller_ntso=%d libwine=%d prot=%d fixed=%d orig=%d p3=%d pidfile=%d gs=%d\n",
                          dll, (unsigned long)off, (unsigned long)len, res_ok, caller_ntso, libwine, prot, fixed, orig, p3, pidfile, gs_ok);
                 v19_log_line(logp, line);
+                if (off == 0 && orig && p3 && gs_ok && getenv("TT_V19_LOG_LDR"))
+                    v19_log_ldr_state(logp, dll, gs);
                 int strict_p5 = getenv("TT_V19_STRICT_P5") != NULL;
                 int strict_p6 = getenv("TT_V19_STRICT_P6") != NULL;
                 int p5_gate = (!strict_p5 && !strict_p6) || (caller_ntso && libwine);

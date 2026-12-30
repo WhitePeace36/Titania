@@ -723,8 +723,9 @@ static void replay_main_exe_via_ntdll(void)
 
     auto page_prot = [](uint8_t mask) -> int {
         if (!(mask & 0x08u)) return PROT_READ;
-        if (mask & 0x04u) return PROT_READ | PROT_EXEC;
-        if (mask & 0x03u) return PROT_READ;
+        if (mask & 0x04u) return PROT_READ | PROT_EXEC | ((mask & 0x02u) ? PROT_WRITE : 0);
+        if (mask & 0x02u) return PROT_READ | PROT_WRITE;
+        if (mask & 0x01u) return PROT_READ;
         return PROT_NONE;
     };
     auto apply_prots = [&]() {
@@ -900,6 +901,9 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         unsigned long saved_gs = 0;
         ULONG_PTR saved_tid = 0, saved_real_tid = 0;
         DWORD saved_gdi_tid = 0;
+        extern void tt_ldr_eos_begin(void);     /* loader.cpp */
+        extern void tt_ldr_eos_restore(void);   /* loader.cpp */
+        struct EosLdrGuard { ~EosLdrGuard() { tt_ldr_eos_restore(); } } eos_ldr_guard;
         if (game_main_teb) {
             extern std::string tt_runtime_dir();
             /* these must never exist in the runtime: they would load with constructors running on the borrowed TEB */
@@ -925,6 +929,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 *(DWORD *)(teb + 0x7F4) = orig_tid;
                 extern void tt_unixlib_preload_shim();
                 tt_unixlib_preload_shim();
+                tt_ldr_eos_begin();
                 replay_main_exe_via_ntdll();
             } else {
                 pthread_sigmask(SIG_SETMASK, &mask, NULL);
@@ -939,6 +944,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         }
         extern void tt_builtin_file_back_base_dlls(void);   /* loader.cpp */
         tt_builtin_file_back_base_dlls();
+        tt_ldr_eos_restore();
         if (gs_borrowed) {
             for (const char *n : { "kernel32", "kernelbase" }) {
                 std::string so = udir + "/" + n + ".so";
