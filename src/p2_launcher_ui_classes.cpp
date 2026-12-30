@@ -37,6 +37,7 @@
 #include "util/dos_wild.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/unwind_undo.h"
 #include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/service_profile.h"
@@ -6082,13 +6083,26 @@ private:
         if (!sm) return nullptr;
         struct TVITEMW_ { UINT mask; HANDLE hItem; UINT state, stateMask; WCHAR *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; };
         struct TVINSERTSTRUCTW_ { HANDLE hParent, hInsertAfter; TVITEMW_ item; };
-        TVINSERTSTRUCTW_ tvis = {};
-        tvis.hParent = parent_hti ? parent_hti : (HANDLE)(uintptr_t)-0x10000 /* TVI_ROOT */;
-        tvis.hInsertAfter = insert_after;
-        tvis.item.mask = 0x0001 /* TVIF_TEXT */ | (cChildren ? 0x0040u /* TVIF_CHILDREN */ : 0u);
-        tvis.item.pszText = (WCHAR *)text.c_str();
-        tvis.item.cChildren = cChildren;
-        return (HANDLE)(uintptr_t)sm(tv, 0x1132 /* TVM_INSERTITEMW */, 0, (LPARAM)&tvis);
+        size_t text_bytes = 0, total_bytes = 0;
+        if (__builtin_mul_overflow(text.size() + 1u, sizeof(WCHAR), &text_bytes) ||
+            __builtin_add_overflow(sizeof(TVINSERTSTRUCTW_), text_bytes, &total_bytes))
+            return nullptr;
+        auto *buf = static_cast<uint8_t *>(tt_heap_alloc(total_bytes, true));
+        if (!buf) return nullptr;
+        tt::UnwindUndo free_buf(buf, [](void *p) { tt_heap_free(p); }, false);
+        auto *tvis = reinterpret_cast<TVINSERTSTRUCTW_ *>(buf);
+        auto *gtext = reinterpret_cast<WCHAR *>(buf + sizeof(TVINSERTSTRUCTW_));
+        if (!text.empty()) memcpy(gtext, text.data(), text.size() * sizeof(WCHAR));
+        gtext[text.size()] = 0;
+        tvis->hParent = parent_hti ? parent_hti : (HANDLE)(uintptr_t)-0x10000 /* TVI_ROOT */;
+        tvis->hInsertAfter = insert_after;
+        tvis->item.mask = 0x0001 /* TVIF_TEXT */ | (cChildren ? 0x0040u /* TVIF_CHILDREN */ : 0u);
+        tvis->item.pszText = gtext;
+        tvis->item.cChildren = cChildren;
+        HANDLE res = (HANDLE)(uintptr_t)sm(tv, 0x1132 /* TVM_INSERTITEMW */, 0, (LPARAM)tvis);
+        free_buf.end();
+        tt_heap_free(buf);
+        return res;
     }
 
     void handle_tv_expanding(HANDLE hti)
@@ -6122,11 +6136,13 @@ private:
             if (tv) {
                 if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW")) {
                     struct TVITEMEXW_ { UINT mask; HANDLE hItem; UINT state, stateMask; WCHAR *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; int iIntegral; UINT uStateEx; HWND hwnd; int iExpandedImage; int iReserved; };
-                    TVITEMEXW_ tvi = {};
-                    tvi.mask = 0x0050u; /* TVIF_HANDLE | TVIF_CHILDREN */
-                    tvi.hItem = hti;
-                    tvi.cChildren = nkids > 0 ? 1 : 0;
-                    sm(tv, 0x113F /* TVM_SETITEMW */, 0, (LPARAM)&tvi);
+                    tt::GuestScratch<TVITEMEXW_> tvi;
+                    if (tvi) {
+                        tvi->mask = 0x0050u; /* TVIF_HANDLE | TVIF_CHILDREN */
+                        tvi->hItem = hti;
+                        tvi->cChildren = nkids > 0 ? 1 : 0;
+                        sm(tv, 0x113F /* TVM_SETITEMW */, 0, (LPARAM)tvi.get());
+                    }
                 }
             }
         }
@@ -6892,7 +6908,11 @@ public:
                 tvi.state = ((mask & flags) & 0x0004u) ? 0x0010u /* TVIS_BOLD */ : 0u;
                 if ((mask & 0x0002u) ^ (flags & 0x0002u)) tvi.stateMask = 0;
                 tvi.uStateEx = ((flags & mask) & 0x0008u) ? 0x0002u /* TVIS_EX_DISABLED */ : 0u;
-                sm(tv, 0x113F /* TVM_SETITEMW */, 0, (LPARAM)&tvi);
+                tt::GuestScratch<TVITEMEXW_> gtvi;
+                if (gtvi) {
+                    *gtvi.get() = tvi;
+                    sm(tv, 0x113F /* TVM_SETITEMW */, 0, (LPARAM)gtvi.get());
+                }
                 pthread_mutex_lock(&mu_);
                 for (auto &n : nodes_) {
                     if (n.hti == hti) {
@@ -7091,10 +7111,12 @@ public:
         RECT_ rc = { 0, row * 20, 120, (row + 1) * 20 };
         if (tv && hti) {
             if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW")) {
-                RECT_ tr = {};
-                memcpy(&tr, &hti, sizeof(hti));
-                if (sm(tv, 0x1104 /* TVM_GETITEMRECT */, FALSE, (LPARAM)&tr) && tr.bottom > tr.top && tr.right > tr.left)
-                    rc = tr;
+                tt::GuestScratch<RECT_> tr;
+                if (tr) {
+                    memcpy(tr.get(), &hti, sizeof(hti));
+                    if (sm(tv, 0x1104 /* TVM_GETITEMRECT */, FALSE, (LPARAM)tr.get()) && tr->bottom > tr->top && tr->right > tr->left)
+                        rc = *tr.get();
+                }
             }
         }
         if (tv) {
@@ -9462,7 +9484,16 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
         if (orig_unicode) {
             auto cwp = (LRESULT (WINAPI *)(void *, HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "CallWindowProcW");
             if (!cwp) return;
-            cwp(orig, hwnd, 0x000C /* WM_SETTEXT */, 0, (LPARAM)txt.c_str());
+            size_t bytes = 0;
+            if (__builtin_mul_overflow(txt.size() + 1u, sizeof(WCHAR), &bytes)) return;
+            WCHAR *gw = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+            if (!gw) return;
+            tt::UnwindUndo free_gw(gw, [](void *p) { tt_heap_free(p); }, false);
+            if (!txt.empty()) memcpy(gw, txt.data(), txt.size() * sizeof(WCHAR));
+            gw[txt.size()] = 0;
+            cwp(orig, hwnd, 0x000C /* WM_SETTEXT */, 0, (LPARAM)gw);
+            free_gw.end();
+            tt_heap_free(gw);
             cwp(orig, hwnd, 0x00B1 /* EM_SETSEL */, (WPARAM)sel_start_u16, (LPARAM)sel_end_u16);
             return;
         }
@@ -9470,9 +9501,16 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
         if (!cwp) return;
         char *a = tt_w2acp((const WCHAR *)txt.c_str(), -1);
         if (!a) return;
-        cwp(orig, hwnd, 0x000C /* WM_SETTEXT */, 0, (LPARAM)a);
-        cwp(orig, hwnd, 0x00B1 /* EM_SETSEL */, (WPARAM)sel_start_u16, (LPARAM)sel_end_u16);
+        size_t alen = strlen(a) + 1u;
+        char *ga = static_cast<char *>(tt_heap_alloc(alen, false));
+        if (ga) memcpy(ga, a, alen);
         free(a);
+        if (!ga) return;
+        tt::UnwindUndo free_ga(ga, [](void *p) { tt_heap_free(p); }, false);
+        cwp(orig, hwnd, 0x000C /* WM_SETTEXT */, 0, (LPARAM)ga);
+        free_ga.end();
+        tt_heap_free(ga);
+        cwp(orig, hwnd, 0x00B1 /* EM_SETSEL */, (WPARAM)sel_start_u16, (LPARAM)sel_end_u16);
     }
 
     void handle_char(HWND hwnd, WPARAM wp, void *orig, bool orig_u)
@@ -9493,7 +9531,9 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
             pthread_mutex_unlock(&mu_);
             return;
         }
-        WCHAR buf[1024] = {};
+        tt::GuestScratch<WCHAR[1024]> gbuf;
+        if (!gbuf) return;
+        WCHAR *buf = *gbuf.get();
         LRESULT len = smw(hwnd, 0x000D /* WM_GETTEXT */, 1024, (LPARAM)buf);
         size_t text_len = len > 0 ? (size_t)(len < 1023 ? len : 1023) : 0;   /* (an ANSI window gives its whole length) */
         if (text_len == 0) {
@@ -9525,8 +9565,14 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
             return a.full < b.full;
         });
 
+        tt::GuestScratch<DWORD[2]> gsel;
         DWORD sel_start = 0, sel_end = 0;
-        cwp(orig, hwnd, 0x00B0 /* EM_GETSEL */, (WPARAM)&sel_start, (LPARAM)&sel_end);
+        if (gsel) {
+            DWORD *sel = *gsel.get();
+            cwp(orig, hwnd, 0x00B0 /* EM_GETSEL */, (WPARAM)&sel[0], (LPARAM)&sel[1]);
+            sel_start = sel[0];
+            sel_end = sel[1];
+        }
         bool at_end = (sel_start == sel_end && sel_end == text.size());
 
         if (!found.empty() && (opts & 0x2u /* ACO_AUTOAPPEND */) && at_end) {

@@ -22,6 +22,7 @@
 #include "util/plain_lock.h"
 #include "util/mpeg_audio.h"
 #include "util/unwind_lock.h"
+#include "util/retire_drain.h"
 #include "util/io_threads.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <cmath>
@@ -836,17 +837,20 @@ FuncDrv *retired_func_drvs = nullptr;   /* under `lock` */
 
 void acm_drain_retired()
 {
+    if (__builtin_expect(!__atomic_load_n(&retired_open_drvs, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&retired_func_drvs, __ATOMIC_ACQUIRE), 1)) return;
     OpenDrv *ol = nullptr;
     FuncDrv *fl = nullptr;
     {
         tt::ScopedLock l(lock);
-        ol = retired_open_drvs; retired_open_drvs = nullptr;
+        ol = retired_open_drvs; __atomic_store_n(&retired_open_drvs, (OpenDrv *)nullptr, __ATOMIC_RELAXED);
         for (OpenDrv *p = ol; p; p = p->next_retired) open_drvs.erase(p);
-        fl = retired_func_drvs; retired_func_drvs = nullptr;
+        fl = retired_func_drvs; __atomic_store_n(&retired_func_drvs, (FuncDrv *)nullptr, __ATOMIC_RELAXED);
     }
     while (ol) { OpenDrv *nx = ol->next_retired; tt::kill_magic(ol->magic); delete ol; ol = nx; }
     while (fl) { FuncDrv *nx = fl->next_retired; delete fl; fl = nx; }
 }
+TT_RETIRE_DRAIN_HOOK(g_acm_drv_drain_hook, acm_drain_retired)
 
 class FuncDrvUse {
     FuncDrv *fd_ = nullptr;
@@ -1605,7 +1609,8 @@ static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
         if (!--od->closing && !od->retired) {
             od->retired = true;
             od->next_retired = retired_open_drvs;
-            retired_open_drvs = od;
+            __atomic_store_n(&retired_open_drvs, od, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&g_acm_drv_drain_hook);
         }
     }, true);
     {
@@ -1784,7 +1789,8 @@ static FuncDrv *forget_removed_locked(FuncDrv *fd, bool defer = false)
     if (defer || tt_unwind_ending) {
         fd->retired = true;
         fd->next_retired = retired_func_drvs;
-        retired_func_drvs = fd;
+        __atomic_store_n(&retired_func_drvs, fd, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_acm_drv_drain_hook);
         return nullptr;
     }
     return fd;

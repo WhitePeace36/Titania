@@ -16,6 +16,7 @@
 #include "ntdll_alpc_internal.h"
 #include "etw_int.h"
 #include "util/code_ptr.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -567,13 +568,16 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseDestroy(RTL_TRACE_DATABASE_ *db)
         if (!g_trace_dbs.count(db) || db->Destroying) return FALSE;
         db->Destroying = true;
     }
-    pthread_mutex_lock(&db->Lock);
-    __atomic_store_n(&db->Magic, 0u, __ATOMIC_RELEASE);
-    RTL_TRACE_BLOCK_ **buckets = db->Buckets;
-    ULONG nb = db->NoOfBuckets;
-    db->Buckets = nullptr;
-    db->NoOfBuckets = 0;
-    pthread_mutex_unlock(&db->Lock);
+    RTL_TRACE_BLOCK_ **buckets = nullptr;
+    ULONG nb = 0;
+    {
+        tt::CallLock<pthread_mutex_t> lk(&db->Lock);
+        __atomic_store_n(&db->Magic, 0u, __ATOMIC_RELEASE);
+        buckets = db->Buckets;
+        nb = db->NoOfBuckets;
+        db->Buckets = nullptr;
+        db->NoOfBuckets = 0;
+    }
     if (buckets) {
         for (ULONG i = 0; i < nb; i++) {
             RTL_TRACE_BLOCK_ *b = buckets[i];
@@ -616,48 +620,42 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
     if (!compute_trace_hash_staged(db, count, local_trace, trace_bytes, heap_trace.p, &h))
         return FALSE;
 
-    pthread_mutex_lock(&db->Lock);
-    if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic) {
-        pthread_mutex_unlock(&db->Lock);
-        return FALSE;
-    }
-    ULONG bidx = h % db->NoOfBuckets;
-    for (RTL_TRACE_BLOCK_ *b = db->Buckets[bidx]; b; b = b->Next) {
-        if (b->Size == count && memcmp(b->Trace, local_trace, trace_bytes) == 0) {
-            b->Count++;
-            pthread_mutex_unlock(&db->Lock);
-            if (out_block && !tt_poke_copy(out_block, &b, sizeof b)) return FALSE;
-            return TRUE;
+    RTL_TRACE_BLOCK_ *res_blk = nullptr;
+    {
+        tt::CallLock<pthread_mutex_t> lk(&db->Lock);
+        if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic)
+            return FALSE;
+        ULONG bidx = h % db->NoOfBuckets;
+        for (RTL_TRACE_BLOCK_ *b = db->Buckets[bidx]; b; b = b->Next) {
+            if (b->Size == count && memcmp(b->Trace, local_trace, trace_bytes) == 0) {
+                b->Count++;
+                res_blk = b;
+                break;
+            }
+        }
+        if (!res_blk) {
+            size_t alloc_sz = 0;
+            if (__builtin_add_overflow(sizeof(RTL_TRACE_BLOCK_), trace_bytes, &alloc_sz))
+                return FALSE;
+            if (db->MaximumSize && (alloc_sz > db->MaximumSize || db->CurrentSize > db->MaximumSize - alloc_sz))
+                return FALSE;
+
+            /* Guest heap keeps blk and blk->Trace <= tt_probe_user_max() on non-LAA i386 */
+            RTL_TRACE_BLOCK_ *blk = (RTL_TRACE_BLOCK_ *)tt_heap_alloc(alloc_sz, true);
+            if (!blk) return FALSE;
+            blk->Magic = kTraceBlockMagic;
+            blk->Count = 1;
+            blk->Size = count;
+            blk->Trace = (void **)(blk + 1);
+            memcpy(blk->Trace, local_trace, trace_bytes);
+            blk->Next = db->Buckets[bidx];
+            db->Buckets[bidx] = blk;
+            db->NoOfTraces++;
+            db->CurrentSize += alloc_sz;
+            res_blk = blk;
         }
     }
-
-    size_t alloc_sz = 0;
-    if (__builtin_add_overflow(sizeof(RTL_TRACE_BLOCK_), trace_bytes, &alloc_sz)) {
-        pthread_mutex_unlock(&db->Lock);
-        return FALSE;
-    }
-    if (db->MaximumSize && (alloc_sz > db->MaximumSize || db->CurrentSize > db->MaximumSize - alloc_sz)) {
-        pthread_mutex_unlock(&db->Lock);
-        return FALSE;
-    }
-
-    /* Guest heap keeps blk and blk->Trace <= tt_probe_user_max() on non-LAA i386 */
-    RTL_TRACE_BLOCK_ *blk = (RTL_TRACE_BLOCK_ *)tt_heap_alloc(alloc_sz, true);
-    if (!blk) {
-        pthread_mutex_unlock(&db->Lock);
-        return FALSE;
-    }
-    blk->Magic = kTraceBlockMagic;
-    blk->Count = 1;
-    blk->Size = count;
-    blk->Trace = (void **)(blk + 1);
-    memcpy(blk->Trace, local_trace, trace_bytes);
-    blk->Next = db->Buckets[bidx];
-    db->Buckets[bidx] = blk;
-    db->NoOfTraces++;
-    db->CurrentSize += alloc_sz;
-    pthread_mutex_unlock(&db->Lock);
-    if (out_block && !tt_poke_copy(out_block, &blk, sizeof blk)) return FALSE;
+    if (out_block && !tt_poke_copy(out_block, &res_blk, sizeof res_blk)) return FALSE;
     return TRUE;
 }
 
@@ -686,20 +684,19 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseFind(RTL_TRACE_DATABASE_ *db, ULONG cou
     if (!compute_trace_hash_staged(db, count, local_trace, trace_bytes, heap_trace.p, &h))
         return FALSE;
 
-    pthread_mutex_lock(&db->Lock);
-    if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic) {
-        pthread_mutex_unlock(&db->Lock);
-        return FALSE;
-    }
-    ULONG bidx = h % db->NoOfBuckets;
     RTL_TRACE_BLOCK_ *found = nullptr;
-    for (RTL_TRACE_BLOCK_ *b = db->Buckets[bidx]; b; b = b->Next) {
-        if (b->Size == count && memcmp(b->Trace, local_trace, trace_bytes) == 0) {
-            found = b;
-            break;
+    {
+        tt::CallLock<pthread_mutex_t> lk(&db->Lock);
+        if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic)
+            return FALSE;
+        ULONG bidx = h % db->NoOfBuckets;
+        for (RTL_TRACE_BLOCK_ *b = db->Buckets[bidx]; b; b = b->Next) {
+            if (b->Size == count && memcmp(b->Trace, local_trace, trace_bytes) == 0) {
+                found = b;
+                break;
+            }
         }
     }
-    pthread_mutex_unlock(&db->Lock);
     if (out_block && !tt_poke_copy(out_block, &found, sizeof found)) return FALSE;
     return found != nullptr ? TRUE : FALSE;
 }
@@ -713,40 +710,38 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseEnumerate(RTL_TRACE_DATABASE_ *db, RTL_
     if (!enumerator || !tt_probe_write_range(enumerator, sizeof(*enumerator), &pst)) return FALSE;
     if (!out_block || !tt_probe_write_range(out_block, sizeof(*out_block), &pst)) return FALSE;
 
-    RTL_TRACE_ENUMERATE_ en = *enumerator;
-    pthread_mutex_lock(&db->Lock);
-    if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic) {
-        pthread_mutex_unlock(&db->Lock);
-        return FALSE;
-    }
+    RTL_TRACE_ENUMERATE_ en{};
+    if (!tt_peek_copy(&en, enumerator, sizeof(en))) return FALSE;
+    RTL_TRACE_BLOCK_ *cur = nullptr;
+    {
+        tt::CallLock<pthread_mutex_t> lk(&db->Lock);
+        if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic)
+            return FALSE;
 
-    if (en.Database == nullptr) {
-        en.Database = db;
-        en.Index = 0;
-        en.Block = nullptr;
-    } else if (en.Database != db) {
-        pthread_mutex_unlock(&db->Lock);
-        return FALSE;
-    }
-
-    RTL_TRACE_BLOCK_ *cur = en.Block;
-    if (cur) {
-        RTL_TRACE_BLOCK_ blk{};
-        if (!tt_peek_copy(&blk, cur, sizeof(blk)) || blk.Magic != kTraceBlockMagic) {
-            pthread_mutex_unlock(&db->Lock);
+        if (en.Database == nullptr) {
+            en.Database = db;
+            en.Index = 0;
+            en.Block = nullptr;
+        } else if (en.Database != db) {
             return FALSE;
         }
-        cur = blk.Next;
-        if (!cur) en.Index++;
+
+        cur = en.Block;
+        if (cur) {
+            RTL_TRACE_BLOCK_ blk{};
+            if (!tt_peek_copy(&blk, cur, sizeof(blk)) || blk.Magic != kTraceBlockMagic)
+                return FALSE;
+            cur = blk.Next;
+            if (!cur) en.Index++;
+        }
+        while (!cur && en.Index < db->NoOfBuckets) {
+            cur = db->Buckets[en.Index];
+            if (!cur) en.Index++;
+        }
+        en.Block = cur;
     }
-    while (!cur && en.Index < db->NoOfBuckets) {
-        cur = db->Buckets[en.Index];
-        if (!cur) en.Index++;
-    }
-    en.Block = cur;
-    pthread_mutex_unlock(&db->Lock);
-    *enumerator = en;
-    *out_block = cur;
+    if (!tt_poke_copy(enumerator, &en, sizeof(en)) || !tt_poke_copy(out_block, &cur, sizeof(cur)))
+        return FALSE;
     return cur != nullptr ? TRUE : FALSE;
 }
 
@@ -787,11 +782,9 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseValidate(RTL_TRACE_DATABASE_ *db)
     if (!db) return FALSE;
     TraceDbRef ref(db);
     if (!ref) return FALSE;
-    pthread_mutex_lock(&db->Lock);
-    if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic) {
-        pthread_mutex_unlock(&db->Lock);
+    tt::CallLock<pthread_mutex_t> lk(&db->Lock);
+    if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic)
         return FALSE;
-    }
     SIZE_T counted = 0;
     bool ok = true;
     for (ULONG i = 0; i < db->NoOfBuckets && ok; i++) {
@@ -811,7 +804,6 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseValidate(RTL_TRACE_DATABASE_ *db)
         }
     }
     if (counted != db->NoOfTraces) ok = false;
-    pthread_mutex_unlock(&db->Lock);
     return ok ? TRUE : FALSE;
 }
 

@@ -56,6 +56,7 @@ extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread u
 #include "util/random.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
+#include "util/retire_drain.h"
 #include "util/win_id.h"
 #include <algorithm>
 #include <initializer_list>
@@ -323,6 +324,19 @@ void tell_guesses();
 bool test_no_thread;   /* hook 21: the next thread cannot be started */
 bool test_thread_fails() { return __builtin_expect(__atomic_load_n(&test_no_thread, __ATOMIC_RELAXED), 0) && __atomic_exchange_n(&test_no_thread, false, __ATOMIC_ACQ_REL); }
 
+void nq_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&nq.retired, __ATOMIC_ACQUIRE), 1)) return;
+    Job *ret = nullptr;
+    {
+        tt::ScopedLock l(nq.lock);
+        ret = nq.retired;
+        __atomic_store_n(&nq.retired, (Job *)nullptr, __ATOMIC_RELAXED);
+    }
+    while (ret) { Job *nx = ret->next; delete ret; ret = nx; }
+}
+TT_RETIRE_DRAIN_HOOK(g_audio_nq_drain_hook, nq_drain_retired)
+
 DWORD WINAPI notify_main(void *)
 {
     /* callbacks make a new device enumerator; guard MTA hold against SEH unwind */
@@ -341,23 +355,19 @@ DWORD WINAPI notify_main(void *)
             if (defer) {
                 auto *j = static_cast<Job *>(p);
                 j->next = nq.retired;
-                nq.retired = j;
+                __atomic_store_n(&nq.retired, j, __ATOMIC_RELEASE);
+                tt_retire_drain_mark(&g_audio_nq_drain_hook);
             }
             if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
         }
         if (!defer) delete static_cast<Job *>(p);
     }, true);
     {
-        Job *ret = nullptr;
-        {
-            tt::ScopedLock l(nq.lock);
-            nq.tid = pthread_self();
-            nq.tid_set = true;
-            ret = nq.retired;
-            nq.retired = nullptr;
-        }
-        while (ret) { Job *nx = ret->next; delete ret; ret = nx; }
+        tt::ScopedLock l(nq.lock);
+        nq.tid = pthread_self();
+        nq.tid_set = true;
     }
+    nq_drain_retired();
     for (;;) {
         Job *j = nullptr;
         for (;;) {

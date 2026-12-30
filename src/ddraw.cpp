@@ -594,7 +594,10 @@ static void dd_lock_drop(void *v)
     if (v) {
         ((tt::CallMutex *)v)->unlock();
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (tt_nosuspend > 0 && --tt_nosuspend == 0 && __builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+        if (tt_nosuspend > 0 && --tt_nosuspend == 0) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+        }
     }
 }
 struct DdLockGuard {
@@ -605,7 +608,10 @@ struct DdLockGuard {
         tt_nosuspend_enter();
         if (__builtin_expect(!m->try_lock(), 0)) {
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (--tt_nosuspend == 0 && __builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+            if (--tt_nosuspend == 0) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+            }
             tt::may_end();
             for (bool got = false; !got; ) {
                 tt::NoStop s;
@@ -624,7 +630,10 @@ struct DdLockGuard {
         entry.pop();
         m->unlock();
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (--tt_nosuspend == 0 && __builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+        if (--tt_nosuspend == 0) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+        }
     }
     DdLockGuard(const DdLockGuard &) = delete;
     DdLockGuard &operator=(const DdLockGuard &) = delete;

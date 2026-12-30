@@ -447,6 +447,66 @@ struct HostSqlite {
 HostSqlite g_sq;
 pthread_once_t g_sq_once = PTHREAD_ONCE_INIT;
 
+#ifndef __x86_64__
+/* Non-LAA i386 guest-accessible (< 2 GiB) allocator for host libsqlite3.so via SQLITE_CONFIG_MALLOC */
+struct SqMemMethods {
+    void *(*xMalloc)(int);
+    void (*xFree)(void *);
+    void *(*xRealloc)(void *, int);
+    int (*xSize)(void *);
+    int (*xRoundup)(int);
+    int (*xInit)(void *);
+    void (*xShutdown)(void *);
+    void *pAppData;
+};
+struct SqMemHdr {
+    int size;
+    int pad;
+    uint64_t align_pad;
+};
+static_assert(sizeof(SqMemHdr) == 16, "16-byte alignment for SQLite allocations");
+static int sq_mem_roundup(int n)
+{
+    if (n <= 0) return 8;
+    if (n > INT_MAX - 7) return n;
+    return (n + 7) & ~7;
+}
+static void *sq_mem_malloc(int n)
+{
+    if (n <= 0) return nullptr;
+    int r = sq_mem_roundup(n);
+    auto *h = static_cast<SqMemHdr *>(tt_heap_alloc(sizeof(SqMemHdr) + static_cast<size_t>(r), false));
+    if (!h) return nullptr;
+    h->size = r;
+    return h + 1;
+}
+static void sq_mem_free(void *p)
+{
+    if (!p) return;
+    tt_heap_free(static_cast<SqMemHdr *>(p) - 1);
+}
+static int sq_mem_size(void *p)
+{
+    if (!p) return 0;
+    return (static_cast<SqMemHdr *>(p) - 1)->size;
+}
+static void *sq_mem_realloc(void *p, int n)
+{
+    if (!p) return sq_mem_malloc(n);
+    if (n <= 0) { sq_mem_free(p); return nullptr; }
+    int r = sq_mem_roundup(n);
+    auto *h = static_cast<SqMemHdr *>(tt_heap_realloc(static_cast<SqMemHdr *>(p) - 1, sizeof(SqMemHdr) + static_cast<size_t>(r), false));
+    if (!h) return nullptr;
+    h->size = r;
+    return h + 1;
+}
+static int sq_mem_init(void *) { return SQLITE_OK_; }
+static void sq_mem_shutdown(void *) {}
+static SqMemMethods g_sq_mem_methods = {
+    sq_mem_malloc, sq_mem_free, sq_mem_realloc, sq_mem_size, sq_mem_roundup, sq_mem_init, sq_mem_shutdown, nullptr
+};
+#endif
+
 template <typename Fn>
 static void load_sym(void *dl, Fn &dst, const char *name)
 {
@@ -532,6 +592,11 @@ static void init_host_sqlite_once(void)
     S(vtab_in_next); S(vtab_nochange); S(vtab_on_conflict); S(vtab_rhs_value);
     S(wal_autocheckpoint); S(wal_checkpoint); S(wal_checkpoint_v2); S(wal_hook);
 #undef S
+
+#ifndef __x86_64__
+    /* Route all host libsqlite3 allocations into < 2 GiB guest heap before libsqlite3 initializes */
+    if (g_sq.config) g_sq.config(4 /* SQLITE_CONFIG_MALLOC */, &g_sq_mem_methods);
+#endif
 
     if (g_sq.libversion) {
         const char *ver = g_sq.libversion();
@@ -780,6 +845,103 @@ static bool sq_hash_insert_ok(const C &c)
         return false;
     return tt::try_alloc_probe(need);
 }
+
+#ifndef __x86_64__
+/* Mirror host .rodata/.so strings (>= 2 GiB on non-LAA i386) into cached < 2 GiB guest-heap copies */
+static pthread_mutex_t g_sq_str_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<const void *, void *> *g_sq_cstr_cache;
+static std::unordered_map<const void *, void *> *g_sq_wstr_cache;
+static std::unordered_map<uint64_t, void *> *g_sq_slice_cache;
+
+static const char *sq_guest_cstr(const char *s)
+{
+    if (!s || (uintptr_t)s <= tt_probe_user_max()) return s;
+    tt::ScopedLock lk(g_sq_str_mu);
+    if (!g_sq_cstr_cache) g_sq_cstr_cache = new (std::nothrow) std::unordered_map<const void *, void *>();
+    if (g_sq_cstr_cache) {
+        auto it = g_sq_cstr_cache->find(s);
+        if (it != g_sq_cstr_cache->end()) {
+            const char *cached = static_cast<const char *>(it->second);
+            if (strcmp(cached, s) == 0) return cached;
+        }
+    }
+    size_t n = strlen(s) + 1u;
+    char *g = static_cast<char *>(tt_heap_alloc(n, false));
+    if (!g) return nullptr;
+    memcpy(g, s, n);
+    if (g_sq_cstr_cache) {
+        auto it = g_sq_cstr_cache->find(s);
+        if (it != g_sq_cstr_cache->end()) it->second = g;
+        else if (sq_hash_insert_ok(*g_sq_cstr_cache)) (*g_sq_cstr_cache)[s] = g;
+    }
+    return g;
+}
+
+static const char *sq_guest_cstr_n(const char *s, size_t len)
+{
+    if (!s || (uintptr_t)s <= tt_probe_user_max()) return s;
+    if (len == SIZE_MAX) return nullptr;
+    uint64_t key = ((uint64_t)(uintptr_t)s << 32) | static_cast<uint32_t>(len);
+    tt::ScopedLock lk(g_sq_str_mu);
+    if (!g_sq_slice_cache) g_sq_slice_cache = new (std::nothrow) std::unordered_map<uint64_t, void *>();
+    if (g_sq_slice_cache) {
+        auto it = g_sq_slice_cache->find(key);
+        if (it != g_sq_slice_cache->end()) {
+            const char *cached = static_cast<const char *>(it->second);
+            if ((len == 0 || memcmp(cached, s, len) == 0) && cached[len] == '\0') return cached;
+        }
+    }
+    char *g = static_cast<char *>(tt_heap_alloc(len + 1u, false));
+    if (!g) return nullptr;
+    if (len) memcpy(g, s, len);
+    g[len] = '\0';
+    if (g_sq_slice_cache) {
+        auto it = g_sq_slice_cache->find(key);
+        if (it != g_sq_slice_cache->end()) it->second = g;
+        else if (sq_hash_insert_ok(*g_sq_slice_cache)) (*g_sq_slice_cache)[key] = g;
+    }
+    return g;
+}
+
+static const void *sq_guest_wstr(const void *s)
+{
+    if (!s || (uintptr_t)s <= tt_probe_user_max()) return s;
+    const WCHAR *ws = static_cast<const WCHAR *>(s);
+    size_t wlen = tt_wcslen(ws);
+    size_t n = 0;
+    if (__builtin_mul_overflow(wlen + 1u, sizeof(WCHAR), &n)) return nullptr;
+    tt::ScopedLock lk(g_sq_str_mu);
+    if (!g_sq_wstr_cache) g_sq_wstr_cache = new (std::nothrow) std::unordered_map<const void *, void *>();
+    if (g_sq_wstr_cache) {
+        auto it = g_sq_wstr_cache->find(s);
+        if (it != g_sq_wstr_cache->end()) {
+            const WCHAR *cached = static_cast<const WCHAR *>(it->second);
+            if (tt_wcslen(cached) == wlen && memcmp(cached, s, n) == 0) return cached;
+        }
+    }
+    void *g = tt_heap_alloc(n, false);
+    if (!g) return nullptr;
+    memcpy(g, s, n);
+    if (g_sq_wstr_cache) {
+        auto it = g_sq_wstr_cache->find(s);
+        if (it != g_sq_wstr_cache->end()) it->second = g;
+        else if (sq_hash_insert_ok(*g_sq_wstr_cache)) (*g_sq_wstr_cache)[s] = g;
+    }
+    return g;
+}
+
+static const void *sq_guest_blob(const void *p, int bytes)
+{
+    if (!p || (uintptr_t)p <= tt_probe_user_max()) return p;
+    if (bytes <= 0) return sq_guest_cstr("");
+    return sq_guest_cstr_n(static_cast<const char *>(p), static_cast<size_t>(bytes));
+}
+#else
+static inline const char *sq_guest_cstr(const char *s) { return s; }
+static inline const char *sq_guest_cstr_n(const char *s, size_t) { return s; }
+static inline const void *sq_guest_wstr(const void *s) { return s; }
+static inline const void *sq_guest_blob(const void *p, int) { return p; }
+#endif
 
 struct SqliteTrampPool {
     struct Page {
@@ -1807,6 +1969,76 @@ static int sysv_exec_tramp(void *p, int cols, char **vals, char **names)
 {
     auto *ec = static_cast<ExecCtx *>(p);
     if (!ec || !ec->cb) return 0;
+#ifndef __x86_64__
+    bool need_stage = (vals && (uintptr_t)vals > tt_probe_user_max()) ||
+                      (names && (uintptr_t)names > tt_probe_user_max());
+    if (!need_stage && cols > 0) {
+        for (int i = 0; i < cols; ++i) {
+            if ((vals && vals[i] && (uintptr_t)vals[i] > tt_probe_user_max()) ||
+                (names && names[i] && (uintptr_t)names[i] > tt_probe_user_max())) {
+                need_stage = true;
+                break;
+            }
+        }
+    }
+    if (need_stage) {
+        if (cols <= 0) {
+            tt::AppCall app;
+            return ec->cb(ec->arg, cols, nullptr, nullptr);
+        }
+        size_t n = static_cast<size_t>(cols);
+        size_t arr_bytes = 0, total = 0;
+        if (__builtin_mul_overflow(n, sizeof(char *), &arr_bytes)) return 1;
+        if (vals && __builtin_add_overflow(total, arr_bytes, &total)) return 1;
+        if (names && __builtin_add_overflow(total, arr_bytes, &total)) return 1;
+        for (size_t i = 0; i < n; ++i) {
+            if (vals && vals[i] && (uintptr_t)vals[i] > tt_probe_user_max()) {
+                size_t slen = strlen(vals[i]) + 1u;
+                if (__builtin_add_overflow(total, slen, &total)) return 1;
+            }
+            if (names && names[i] && (uintptr_t)names[i] > tt_probe_user_max()) {
+                size_t slen = strlen(names[i]) + 1u;
+                if (__builtin_add_overflow(total, slen, &total)) return 1;
+            }
+        }
+        uint8_t *stage = static_cast<uint8_t *>(tt_heap_alloc(total, false));
+        if (!stage) return 1;
+        size_t off = 0;
+        char **gv = nullptr, **gn = nullptr;
+        if (vals) { gv = reinterpret_cast<char **>(stage + off); off += arr_bytes; }
+        if (names) { gn = reinterpret_cast<char **>(stage + off); off += arr_bytes; }
+        for (size_t i = 0; i < n; ++i) {
+            if (gv) {
+                if (vals[i] && (uintptr_t)vals[i] > tt_probe_user_max()) {
+                    size_t slen = strlen(vals[i]) + 1u;
+                    char *dst = reinterpret_cast<char *>(stage + off);
+                    memcpy(dst, vals[i], slen);
+                    off += slen;
+                    gv[i] = dst;
+                } else {
+                    gv[i] = vals[i];
+                }
+            }
+            if (gn) {
+                if (names[i] && (uintptr_t)names[i] > tt_probe_user_max()) {
+                    size_t slen = strlen(names[i]) + 1u;
+                    char *dst = reinterpret_cast<char *>(stage + off);
+                    memcpy(dst, names[i], slen);
+                    off += slen;
+                    gn[i] = dst;
+                } else {
+                    gn[i] = names[i];
+                }
+            }
+        }
+        tt::UnwindUndo u(stage, [](void *x) { tt_heap_free(x); }, false);
+        int r;
+        { tt::AppCall app; r = ec->cb(ec->arg, cols, gv, gn); }
+        u.end();
+        tt_heap_free(stage);
+        return r;
+    }
+#endif
     tt::AppCall app;
     return ec->cb(ec->arg, cols, vals, names);
 }
@@ -2262,7 +2494,7 @@ static WINAPI int tt_sqlite3_bind_parameter_index(sqlite3_stmt *stmt, const char
 static WINAPI const char *tt_sqlite3_bind_parameter_name(sqlite3_stmt *stmt, int idx)
 {
     auto *h = sq();
-    return (h->bind_parameter_name && sq_valid(stmt, SQ_KIND_STMT)) ? h->bind_parameter_name(stmt, idx) : nullptr;
+    return (h->bind_parameter_name && sq_valid(stmt, SQ_KIND_STMT)) ? sq_guest_cstr(h->bind_parameter_name(stmt, idx)) : nullptr;
 }
 
 static WINAPI int tt_sqlite3_bind_pointer(sqlite3_stmt *stmt, int idx, void *p, const char *type, GuestDestructor xDel)
@@ -2536,25 +2768,25 @@ static WINAPI int tt_sqlite3_collation_needed16(sqlite3 *db, void *arg, GuestCol
     return h->collation_needed16(db, cb ? db : nullptr, cb ? sysv_coll_needed16_tramp : nullptr);
 }
 
-static WINAPI const void *tt_sqlite3_column_blob(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_blob && sq_valid(s, SQ_KIND_STMT)) ? h->column_blob(s, c) : nullptr; }
+static WINAPI const void *tt_sqlite3_column_blob(sqlite3_stmt *s, int c) { auto *h = sq(); if (!h->column_blob || !sq_valid(s, SQ_KIND_STMT)) return nullptr; const void *p = h->column_blob(s, c); return sq_guest_blob(p, h->column_bytes ? h->column_bytes(s, c) : 0); }
 static WINAPI int tt_sqlite3_column_bytes(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_bytes && sq_valid(s, SQ_KIND_STMT)) ? h->column_bytes(s, c) : 0; }
 static WINAPI int tt_sqlite3_column_bytes16(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_bytes16 && sq_valid(s, SQ_KIND_STMT)) ? h->column_bytes16(s, c) : 0; }
 static WINAPI int tt_sqlite3_column_count(sqlite3_stmt *s) { auto *h = sq(); return (h->column_count && sq_valid(s, SQ_KIND_STMT)) ? h->column_count(s) : 0; }
-static WINAPI const char *tt_sqlite3_column_database_name(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_database_name && sq_valid(s, SQ_KIND_STMT)) ? h->column_database_name(s, c) : nullptr; }
-static WINAPI const void *tt_sqlite3_column_database_name16(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_database_name16 && sq_valid(s, SQ_KIND_STMT)) ? h->column_database_name16(s, c) : nullptr; }
-static WINAPI const char *tt_sqlite3_column_decltype(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_decltype && sq_valid(s, SQ_KIND_STMT)) ? h->column_decltype(s, c) : nullptr; }
-static WINAPI const void *tt_sqlite3_column_decltype16(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_decltype16 && sq_valid(s, SQ_KIND_STMT)) ? h->column_decltype16(s, c) : nullptr; }
+static WINAPI const char *tt_sqlite3_column_database_name(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_database_name && sq_valid(s, SQ_KIND_STMT)) ? sq_guest_cstr(h->column_database_name(s, c)) : nullptr; }
+static WINAPI const void *tt_sqlite3_column_database_name16(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_database_name16 && sq_valid(s, SQ_KIND_STMT)) ? sq_guest_wstr(h->column_database_name16(s, c)) : nullptr; }
+static WINAPI const char *tt_sqlite3_column_decltype(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_decltype && sq_valid(s, SQ_KIND_STMT)) ? sq_guest_cstr(h->column_decltype(s, c)) : nullptr; }
+static WINAPI const void *tt_sqlite3_column_decltype16(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_decltype16 && sq_valid(s, SQ_KIND_STMT)) ? sq_guest_wstr(h->column_decltype16(s, c)) : nullptr; }
 static WINAPI double tt_sqlite3_column_double(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_double && sq_valid(s, SQ_KIND_STMT)) ? h->column_double(s, c) : 0.0; }
 static WINAPI int tt_sqlite3_column_int(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_int && sq_valid(s, SQ_KIND_STMT)) ? h->column_int(s, c) : 0; }
 static WINAPI sqlite3_int64 tt_sqlite3_column_int64(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_int64 && sq_valid(s, SQ_KIND_STMT)) ? h->column_int64(s, c) : 0; }
-static WINAPI const char *tt_sqlite3_column_name(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_name && sq_valid(s, SQ_KIND_STMT)) ? h->column_name(s, c) : nullptr; }
-static WINAPI const void *tt_sqlite3_column_name16(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_name16 && sq_valid(s, SQ_KIND_STMT)) ? h->column_name16(s, c) : nullptr; }
-static WINAPI const char *tt_sqlite3_column_origin_name(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_origin_name && sq_valid(s, SQ_KIND_STMT)) ? h->column_origin_name(s, c) : nullptr; }
-static WINAPI const void *tt_sqlite3_column_origin_name16(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_origin_name16 && sq_valid(s, SQ_KIND_STMT)) ? h->column_origin_name16(s, c) : nullptr; }
-static WINAPI const char *tt_sqlite3_column_table_name(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_table_name && sq_valid(s, SQ_KIND_STMT)) ? h->column_table_name(s, c) : nullptr; }
-static WINAPI const void *tt_sqlite3_column_table_name16(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_table_name16 && sq_valid(s, SQ_KIND_STMT)) ? h->column_table_name16(s, c) : nullptr; }
-static WINAPI const unsigned char *tt_sqlite3_column_text(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_text && sq_valid(s, SQ_KIND_STMT)) ? h->column_text(s, c) : nullptr; }
-static WINAPI const void *tt_sqlite3_column_text16(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_text16 && sq_valid(s, SQ_KIND_STMT)) ? h->column_text16(s, c) : nullptr; }
+static WINAPI const char *tt_sqlite3_column_name(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_name && sq_valid(s, SQ_KIND_STMT)) ? sq_guest_cstr(h->column_name(s, c)) : nullptr; }
+static WINAPI const void *tt_sqlite3_column_name16(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_name16 && sq_valid(s, SQ_KIND_STMT)) ? sq_guest_wstr(h->column_name16(s, c)) : nullptr; }
+static WINAPI const char *tt_sqlite3_column_origin_name(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_origin_name && sq_valid(s, SQ_KIND_STMT)) ? sq_guest_cstr(h->column_origin_name(s, c)) : nullptr; }
+static WINAPI const void *tt_sqlite3_column_origin_name16(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_origin_name16 && sq_valid(s, SQ_KIND_STMT)) ? sq_guest_wstr(h->column_origin_name16(s, c)) : nullptr; }
+static WINAPI const char *tt_sqlite3_column_table_name(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_table_name && sq_valid(s, SQ_KIND_STMT)) ? sq_guest_cstr(h->column_table_name(s, c)) : nullptr; }
+static WINAPI const void *tt_sqlite3_column_table_name16(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_table_name16 && sq_valid(s, SQ_KIND_STMT)) ? sq_guest_wstr(h->column_table_name16(s, c)) : nullptr; }
+static WINAPI const unsigned char *tt_sqlite3_column_text(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_text && sq_valid(s, SQ_KIND_STMT)) ? reinterpret_cast<const unsigned char *>(sq_guest_cstr(reinterpret_cast<const char *>(h->column_text(s, c)))) : nullptr; }
+static WINAPI const void *tt_sqlite3_column_text16(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_text16 && sq_valid(s, SQ_KIND_STMT)) ? sq_guest_wstr(h->column_text16(s, c)) : nullptr; }
 static WINAPI int tt_sqlite3_column_type(sqlite3_stmt *s, int c) { auto *h = sq(); return (h->column_type && sq_valid(s, SQ_KIND_STMT)) ? h->column_type(s, c) : 5 /* SQLITE_NULL */; }
 static WINAPI sqlite3_value *tt_sqlite3_column_value(sqlite3_stmt *s, int c) { auto *h = sq(); if (!h->column_value || (s && !sq_valid(s, SQ_KIND_STMT))) return nullptr; return h->column_value(s, c); }
 
@@ -2575,7 +2807,7 @@ static WINAPI void *tt_sqlite3_commit_hook(sqlite3 *db, GuestCommitCb cb, void *
     return prev;
 }
 
-static WINAPI const char *tt_sqlite3_compileoption_get(int n) { auto *h = sq(); return h->compileoption_get ? h->compileoption_get(n) : nullptr; }
+static WINAPI const char *tt_sqlite3_compileoption_get(int n) { auto *h = sq(); return h->compileoption_get ? sq_guest_cstr(h->compileoption_get(n)) : nullptr; }
 static WINAPI int tt_sqlite3_compileoption_used(const char *zOpt)
 {
     auto *h = sq();
@@ -2970,7 +3202,7 @@ static WINAPI sqlite3_filename tt_sqlite3_db_filename(sqlite3 *db, const char *z
 {
     auto *h = sq();
     if (!h->db_filename || !sq_valid(db, SQ_KIND_DB) || !probe_cstr_opt(zDbName)) return nullptr;
-    return h->db_filename(db, zDbName);
+    return sq_guest_cstr(h->db_filename(db, zDbName));
 }
 static WINAPI sqlite3 *tt_sqlite3_db_handle(sqlite3_stmt *s) { auto *h = sq(); return (h->db_handle && sq_valid(s, SQ_KIND_STMT)) ? h->db_handle(s) : nullptr; }
 static WINAPI sqlite3_mutex *tt_sqlite3_db_mutex(sqlite3 *db)
@@ -2981,7 +3213,7 @@ static WINAPI sqlite3_mutex *tt_sqlite3_db_mutex(sqlite3 *db)
     if (m) sq_reg(m, SQ_KIND_MUTEX_DB);
     return m;
 }
-static WINAPI const char *tt_sqlite3_db_name(sqlite3 *db, int n) { auto *h = sq(); return (h->db_name && sq_valid(db, SQ_KIND_DB)) ? h->db_name(db, n) : nullptr; }
+static WINAPI const char *tt_sqlite3_db_name(sqlite3 *db, int n) { auto *h = sq(); return (h->db_name && sq_valid(db, SQ_KIND_DB)) ? sq_guest_cstr(h->db_name(db, n)) : nullptr; }
 static WINAPI int tt_sqlite3_db_readonly(sqlite3 *db, const char *zDbName)
 {
     auto *h = sq();
@@ -3040,10 +3272,10 @@ static WINAPI int tt_sqlite3_drop_modules(sqlite3 *db, const char **azKeep)
 static WINAPI int tt_sqlite3_enable_load_extension(sqlite3 *db, int onoff) { auto *h = sq(); return (h->enable_load_extension && sq_valid(db, SQ_KIND_DB)) ? h->enable_load_extension(db, onoff) : SQLITE_MISUSE_; }
 static WINAPI int tt_sqlite3_enable_shared_cache(int onoff) { auto *h = sq(); return h->enable_shared_cache ? h->enable_shared_cache(onoff) : SQLITE_ERROR_; }
 static WINAPI int tt_sqlite3_errcode(sqlite3 *db) { auto *h = sq(); if (db && !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_; return h->errcode ? h->errcode(db) : SQLITE_NOMEM_; }
-static WINAPI const char *tt_sqlite3_errmsg(sqlite3 *db) { auto *h = sq(); if (db && !sq_valid(db, SQ_KIND_DB)) return h->errstr ? h->errstr(SQLITE_MISUSE_) : "bad parameter or other API misuse"; return h->errmsg ? h->errmsg(db) : "libsqlite3 unavailable"; }
-static WINAPI const void *tt_sqlite3_errmsg16(sqlite3 *db) { auto *h = sq(); if (db && !sq_valid(db, SQ_KIND_DB)) return u"bad parameter or other API misuse"; return h->errmsg16 ? h->errmsg16(db) : u"libsqlite3 unavailable"; }
+static WINAPI const char *tt_sqlite3_errmsg(sqlite3 *db) { auto *h = sq(); if (db && !sq_valid(db, SQ_KIND_DB)) return sq_guest_cstr(h->errstr ? h->errstr(SQLITE_MISUSE_) : "bad parameter or other API misuse"); return sq_guest_cstr(h->errmsg ? h->errmsg(db) : "libsqlite3 unavailable"); }
+static WINAPI const void *tt_sqlite3_errmsg16(sqlite3 *db) { auto *h = sq(); if (db && !sq_valid(db, SQ_KIND_DB)) return sq_guest_wstr(u"bad parameter or other API misuse"); return sq_guest_wstr(h->errmsg16 ? h->errmsg16(db) : u"libsqlite3 unavailable"); }
 static WINAPI int tt_sqlite3_error_offset(sqlite3 *db) { auto *h = sq(); if (db && !sq_valid(db, SQ_KIND_DB)) return -1; return h->error_offset ? h->error_offset(db) : -1; }
-static WINAPI const char *tt_sqlite3_errstr(int rc) { auto *h = sq(); return h->errstr ? h->errstr(rc) : "error"; }
+static WINAPI const char *tt_sqlite3_errstr(int rc) { auto *h = sq(); return sq_guest_cstr(h->errstr ? h->errstr(rc) : "error"); }
 
 static WINAPI int tt_sqlite3_exec(sqlite3 *db, const char *sql, GuestExecCb cb, void *arg, char **errmsg)
 {
@@ -3079,9 +3311,9 @@ static WINAPI int tt_sqlite3_file_control(sqlite3 *db, const char *zDbName, int 
     if (!h->file_control || !sq_valid(db, SQ_KIND_DB) || !probe_cstr_opt(zDbName)) return SQLITE_MISUSE_;
     return h->file_control(db, zDbName, op, pArg);
 }
-static WINAPI const char *tt_sqlite3_filename_database(sqlite3_filename f) { auto *h = sq(); return h->filename_database ? h->filename_database(f) : nullptr; }
-static WINAPI const char *tt_sqlite3_filename_journal(sqlite3_filename f) { auto *h = sq(); return h->filename_journal ? h->filename_journal(f) : nullptr; }
-static WINAPI const char *tt_sqlite3_filename_wal(sqlite3_filename f) { auto *h = sq(); return h->filename_wal ? h->filename_wal(f) : nullptr; }
+static WINAPI const char *tt_sqlite3_filename_database(sqlite3_filename f) { auto *h = sq(); return h->filename_database ? sq_guest_cstr(h->filename_database(f)) : nullptr; }
+static WINAPI const char *tt_sqlite3_filename_journal(sqlite3_filename f) { auto *h = sq(); return h->filename_journal ? sq_guest_cstr(h->filename_journal(f)) : nullptr; }
+static WINAPI const char *tt_sqlite3_filename_wal(sqlite3_filename f) { auto *h = sq(); return h->filename_wal ? sq_guest_cstr(h->filename_wal(f)) : nullptr; }
 static WINAPI int tt_sqlite3_finalize(sqlite3_stmt *s)
 {
     auto *h = sq();
@@ -3094,7 +3326,7 @@ static WINAPI void tt_sqlite3_free(void *p)
     if (!p) return;
     if (!sq_unreg(p, SQ_KIND_ALLOC)) return;
     auto *h = sq();
-    if (h->free_fn) h->free_fn(p); else free(p);
+    if (h->free_fn) h->free_fn(p); else tt_heap_free(p);
 }
 static WINAPI void tt_sqlite3_free_filename(sqlite3_filename f) { auto *h = sq(); if (h->free_filename && sq_unreg(f, SQ_KIND_FNAME)) h->free_filename(f); }
 static WINAPI void tt_sqlite3_free_table(char **res) { auto *h = sq(); if (h->free_table && res && sq_unreg(res, SQ_KIND_TABLE)) h->free_table(res); }
@@ -3134,10 +3366,19 @@ static WINAPI int tt_sqlite3_keyword_name(int i, const char **pzName, int *pnNam
 {
     auto *h = sq();
     if (!h->keyword_name || !probe_out_ptr(pzName, sizeof(*pzName)) || !probe_out_ptr(pnName, sizeof(int))) return SQLITE_ERROR_;
-    return h->keyword_name(i, pzName, pnName);
+    const char *name = nullptr;
+    int len = 0;
+    int r = h->keyword_name(i, &name, &len);
+    if (r == SQLITE_OK_) {
+        const char *gname = (name && len > 0) ? sq_guest_cstr_n(name, static_cast<size_t>(len)) : sq_guest_cstr(name);
+        if (name && !gname) return SQLITE_NOMEM_;
+        if (pzName && !tt_poke_copy(pzName, &gname, sizeof(gname))) return SQLITE_ERROR_;
+        if (pnName && !tt_poke_copy(pnName, &len, sizeof(len))) return SQLITE_ERROR_;
+    }
+    return r;
 }
 static WINAPI sqlite3_int64 tt_sqlite3_last_insert_rowid(sqlite3 *db) { auto *h = sq(); return (h->last_insert_rowid && sq_valid(db, SQ_KIND_DB)) ? h->last_insert_rowid(db) : 0; }
-static WINAPI const char *tt_sqlite3_libversion(void) { auto *h = sq(); return h->libversion ? h->libversion() : g_sqlite3_version; }
+static WINAPI const char *tt_sqlite3_libversion(void) { auto *h = sq(); return sq_guest_cstr(h->libversion ? h->libversion() : g_sqlite3_version); }
 static WINAPI int tt_sqlite3_libversion_number(void) { auto *h = sq(); return h->libversion_number ? h->libversion_number() : 3045000; }
 static WINAPI int tt_sqlite3_limit(sqlite3 *db, int id, int newVal) { auto *h = sq(); return (h->limit && sq_valid(db, SQ_KIND_DB)) ? h->limit(db, id, newVal) : -1; }
 static WINAPI int tt_sqlite3_load_extension(sqlite3 *db, const char *zFile, const char *zProc, char **pzErr)
@@ -3699,8 +3940,8 @@ static CDECL char *tt_sqlite3_snprintf(int n, char *zBuf, const char *zFormat, .
 
 static WINAPI void tt_sqlite3_soft_heap_limit(int n) { auto *h = sq(); if (h->soft_heap_limit) h->soft_heap_limit(n); }
 static WINAPI sqlite3_int64 tt_sqlite3_soft_heap_limit64(sqlite3_int64 n) { auto *h = sq(); return h->soft_heap_limit64 ? h->soft_heap_limit64(n) : 0; }
-static WINAPI const char *tt_sqlite3_sourceid(void) { auto *h = sq(); return h->sourceid ? h->sourceid() : ""; }
-static WINAPI const char *tt_sqlite3_sql(sqlite3_stmt *s) { auto *h = sq(); return (h->sql && sq_valid(s, SQ_KIND_STMT)) ? h->sql(s) : nullptr; }
+static WINAPI const char *tt_sqlite3_sourceid(void) { auto *h = sq(); return sq_guest_cstr(h->sourceid ? h->sourceid() : ""); }
+static WINAPI const char *tt_sqlite3_sql(sqlite3_stmt *s) { auto *h = sq(); return (h->sql && sq_valid(s, SQ_KIND_STMT)) ? sq_guest_cstr(h->sql(s)) : nullptr; }
 
 static WINAPI int tt_sqlite3_status(int op, int *pCur, int *pHi, int reset)
 {
@@ -3813,7 +4054,18 @@ static WINAPI int tt_sqlite3_table_column_metadata(
         !probe_out_ptr(pNotNull, sizeof(int)) || !probe_out_ptr(pPrimaryKey, sizeof(int)) || !probe_out_ptr(pAutoinc, sizeof(int))) {
         return SQLITE_MISUSE_;
     }
-    return h->table_column_metadata(db, zDbName, zTableName, zColName, pzDataType, pzCollSeq, pNotNull, pPrimaryKey, pAutoinc);
+    const char *dt = nullptr, *cs = nullptr;
+    int r = h->table_column_metadata(db, zDbName, zTableName, zColName,
+                                     pzDataType ? &dt : nullptr, pzCollSeq ? &cs : nullptr,
+                                     pNotNull, pPrimaryKey, pAutoinc);
+    if (r == SQLITE_OK_) {
+        const char *gdt = pzDataType ? sq_guest_cstr(dt) : nullptr;
+        const char *gcs = pzCollSeq ? sq_guest_cstr(cs) : nullptr;
+        if ((pzDataType && dt && !gdt) || (pzCollSeq && cs && !gcs)) return SQLITE_NOMEM_;
+        if (pzDataType) (void)tt_poke_copy(pzDataType, &gdt, sizeof(gdt));
+        if (pzCollSeq) (void)tt_poke_copy(pzCollSeq, &gcs, sizeof(gcs));
+    }
+    return r;
 }
 
 static CDECL int tt_sqlite3_test_control(int op, ...)
@@ -3990,12 +4242,12 @@ static WINAPI sqlite3_int64 tt_sqlite3_uri_int64(sqlite3_filename f, const char 
     if (!h->uri_int64 || !probe_cstr_opt(zParam)) return bDefault;
     return h->uri_int64(f, zParam, bDefault);
 }
-static WINAPI const char *tt_sqlite3_uri_key(sqlite3_filename f, int n) { auto *h = sq(); return h->uri_key ? h->uri_key(f, n) : nullptr; }
+static WINAPI const char *tt_sqlite3_uri_key(sqlite3_filename f, int n) { auto *h = sq(); return h->uri_key ? sq_guest_cstr(h->uri_key(f, n)) : nullptr; }
 static WINAPI const char *tt_sqlite3_uri_parameter(sqlite3_filename f, const char *zParam)
 {
     auto *h = sq();
     if (!h->uri_parameter || !probe_cstr_opt(zParam)) return nullptr;
-    return h->uri_parameter(f, zParam);
+    return sq_guest_cstr(h->uri_parameter(f, zParam));
 }
 
 static WINAPI void *tt_sqlite3_user_data(sqlite3_context *ctx)
@@ -4011,7 +4263,7 @@ static WINAPI void *tt_sqlite3_user_data(sqlite3_context *ctx)
     return raw;
 }
 
-static WINAPI const void *tt_sqlite3_value_blob(sqlite3_value *v) { auto *h = sq(); return h->value_blob ? h->value_blob(v) : nullptr; }
+static WINAPI const void *tt_sqlite3_value_blob(sqlite3_value *v) { auto *h = sq(); if (!h->value_blob) return nullptr; const void *p = h->value_blob(v); return sq_guest_blob(p, h->value_bytes ? h->value_bytes(v) : 0); }
 static WINAPI int tt_sqlite3_value_bytes(sqlite3_value *v) { auto *h = sq(); return h->value_bytes ? h->value_bytes(v) : 0; }
 static WINAPI int tt_sqlite3_value_bytes16(sqlite3_value *v) { auto *h = sq(); return h->value_bytes16 ? h->value_bytes16(v) : 0; }
 static WINAPI double tt_sqlite3_value_double(sqlite3_value *v) { auto *h = sq(); return h->value_double ? h->value_double(v) : 0.0; }
@@ -4036,10 +4288,10 @@ static WINAPI void *tt_sqlite3_value_pointer(sqlite3_value *v, const char *type)
     return h->value_pointer(v, type);
 }
 static WINAPI unsigned int tt_sqlite3_value_subtype(sqlite3_value *v) { auto *h = sq(); return h->value_subtype ? h->value_subtype(v) : 0; }
-static WINAPI const unsigned char *tt_sqlite3_value_text(sqlite3_value *v) { auto *h = sq(); return h->value_text ? h->value_text(v) : nullptr; }
-static WINAPI const void *tt_sqlite3_value_text16(sqlite3_value *v) { auto *h = sq(); return h->value_text16 ? h->value_text16(v) : nullptr; }
-static WINAPI const void *tt_sqlite3_value_text16be(sqlite3_value *v) { auto *h = sq(); return h->value_text16be ? h->value_text16be(v) : nullptr; }
-static WINAPI const void *tt_sqlite3_value_text16le(sqlite3_value *v) { auto *h = sq(); return h->value_text16le ? h->value_text16le(v) : nullptr; }
+static WINAPI const unsigned char *tt_sqlite3_value_text(sqlite3_value *v) { auto *h = sq(); return h->value_text ? reinterpret_cast<const unsigned char *>(sq_guest_cstr(reinterpret_cast<const char *>(h->value_text(v)))) : nullptr; }
+static WINAPI const void *tt_sqlite3_value_text16(sqlite3_value *v) { auto *h = sq(); return h->value_text16 ? sq_guest_wstr(h->value_text16(v)) : nullptr; }
+static WINAPI const void *tt_sqlite3_value_text16be(sqlite3_value *v) { auto *h = sq(); return h->value_text16be ? sq_guest_wstr(h->value_text16be(v)) : nullptr; }
+static WINAPI const void *tt_sqlite3_value_text16le(sqlite3_value *v) { auto *h = sq(); return h->value_text16le ? sq_guest_wstr(h->value_text16le(v)) : nullptr; }
 static WINAPI int tt_sqlite3_value_type(sqlite3_value *v) { auto *h = sq(); return h->value_type ? h->value_type(v) : 5; }
 
 static WINAPI sqlite3_vfs *tt_sqlite3_vfs_find(const char *zVfsName)
@@ -4102,7 +4354,7 @@ static WINAPI char *tt_sqlite3_vsnprintf(int n, char *zBuf, const char *zFormat,
     return zBuf;
 }
 
-static WINAPI const char *tt_sqlite3_vtab_collation(sqlite3_index_info *info, int idx) { auto *h = sq(); return h->vtab_collation ? h->vtab_collation(info, idx) : nullptr; }
+static WINAPI const char *tt_sqlite3_vtab_collation(sqlite3_index_info *info, int idx) { auto *h = sq(); return h->vtab_collation ? sq_guest_cstr(h->vtab_collation(info, idx)) : nullptr; }
 
 static CDECL int tt_sqlite3_vtab_config(sqlite3 *db, int op, ...)
 {
@@ -4189,7 +4441,7 @@ static WINAPI void *tt_sqlite3_wal_hook(sqlite3 *db, GuestWalCb cb, void *arg)
 static char *sqlite_dup_bytes(const void *src, size_t bytes, bool reg = true)
 {
     auto *h = sq();
-    void *p = h->malloc64 ? h->malloc64(static_cast<sqlite3_uint64>(bytes)) : malloc(bytes);
+    void *p = h->malloc64 ? h->malloc64(static_cast<sqlite3_uint64>(bytes)) : tt_heap_alloc(bytes, false);
     if (!p) return nullptr;
     memcpy(p, src, bytes);
     if (reg) sq_reg(p, SQ_KIND_ALLOC);
@@ -4260,19 +4512,19 @@ static WINAPI int tt_sqlite3_win32_set_directory8(DWORD type, const char *zValue
         std::string unix_dir = translate_sqlite_path_utf8(zValue);
         new_host = sqlite_dup_bytes(unix_dir.c_str(), unix_dir.size() + 1, false);
         if (!new_host) {
-            if (h->free_fn) h->free_fn(new_win); else free(new_win);
+            if (h->free_fn) h->free_fn(new_win); else tt_heap_free(new_win);
             return SQLITE_NOMEM_;
         }
     }
 
     tt::ScopedLock lk(g_global_cb_mutex);
-    if (*target) { if (h->free_fn) h->free_fn(*target); else free(*target); }
+    if (*target) { if (h->free_fn) h->free_fn(*target); else tt_heap_free(*target); }
     *target = new_win;
     if (host_target) {
-        if (*host_target) { if (h->free_fn) h->free_fn(*host_target); else free(*host_target); }
+        if (*host_target) { if (h->free_fn) h->free_fn(*host_target); else tt_heap_free(*host_target); }
         *host_target = new_host;
     } else if (new_host) {
-        if (h->free_fn) h->free_fn(new_host); else free(new_host);
+        if (h->free_fn) h->free_fn(new_host); else tt_heap_free(new_host);
     }
     return SQLITE_OK_;
 }

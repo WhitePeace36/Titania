@@ -10,6 +10,7 @@
 #include "util/rwlock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include "util/wow64_mirror.h"
 #include <limits.h>
 #include <linux/futex.h>
@@ -306,6 +307,7 @@ static void xh_drain_retired_pins()
         list = next;
     }
 }
+TT_RETIRE_DRAIN_HOOK(g_xh_pins_drain_hook, xh_drain_retired_pins)
 static_assert(offsetof(xheap, sig) / 64 == offsetof(xheap, lfh) / 64 &&
               offsetof(xheap, lfh) / 64 == offsetof(xheap, owner) / 64 &&
               offsetof(xheap, lfh) / 64 == offsetof(xheap, gen) / 64 &&
@@ -848,6 +850,7 @@ static __attribute__((noinline, cold)) void xh_commit_undo(void *p)
         destroyed = pin->destroyed;
         pin->next = xh_pins_retired;
         __atomic_store_n(&xh_pins_retired, pin, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_xh_pins_drain_hook);
     }
     if (!destroyed && h) xh_offlock_leave(h);
 }
@@ -3862,7 +3865,7 @@ static bool xheap_destroy(HANDLE hh)
             xh_commit_pin *p = *pp;
             if (p->h == h) {
                 if (pthread_equal(p->tid, me)) { p->destroyed = true; pp = &p->next; }
-                else if (only_exiter) { *pp = p->next; p->next = xh_pins_retired; __atomic_store_n(&xh_pins_retired, p, __ATOMIC_RELEASE); }
+                else if (only_exiter) { *pp = p->next; p->next = xh_pins_retired; __atomic_store_n(&xh_pins_retired, p, __ATOMIC_RELEASE); tt_retire_drain_mark(&g_xh_pins_drain_hook); }
                 else pp = &p->next;
             } else {
                 pp = &p->next;

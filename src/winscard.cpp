@@ -17,6 +17,7 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
+#include "util/retire_drain.h"
 #include "com.h"
 #include <memory>
 
@@ -840,10 +841,11 @@ static void reap_retired_contexts(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_contexts, __ATOMIC_ACQUIRE), 1)) return;
     ContextObj *list = nullptr;
-    pthread_mutex_lock(&g_scard_lock);
-    list = g_retired_contexts;
-    __atomic_store_n(&g_retired_contexts, nullptr, __ATOMIC_RELAXED);
-    pthread_mutex_unlock(&g_scard_lock);
+    {
+        tt::ScopedLock lk(g_scard_lock);
+        list = g_retired_contexts;
+        __atomic_store_n(&g_retired_contexts, nullptr, __ATOMIC_RELAXED);
+    }
     while (list) {
         ContextObj *next = list->next_retired;
         pthread_cond_destroy(&list->cv);
@@ -851,6 +853,7 @@ static void reap_retired_contexts(void)
         list = next;
     }
 }
+TT_RETIRE_DRAIN_HOOK(g_scard_ctx_drain_hook, reap_retired_contexts)
 
 static void undo_scard_wait(void *p)
 {
@@ -865,6 +868,7 @@ static void undo_scard_wait(void *p)
         if (should_free && (tt_unwind_ending || tt_nosuspend)) {
             ctx->next_retired = g_retired_contexts;
             __atomic_store_n(&g_retired_contexts, ctx, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&g_scard_ctx_drain_hook);
             should_free = false;
         }
     }

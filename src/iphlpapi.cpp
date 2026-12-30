@@ -13,6 +13,7 @@
 #include "titania.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
+#include "util/retire_drain.h"
 #include "util/plain_lock.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
@@ -1368,12 +1369,15 @@ HANDLE note_handle;
 struct monitor_start;
 mib_sub *retired_subs = nullptr;
 monitor_start *retired_monitors = nullptr;
+void drain_retired_note();
+TT_RETIRE_DRAIN_HOOK(g_iphlp_note_drain_hook, drain_retired_note)
 void sub_unref_locked(mib_sub *s)
 {
     if (!--s->refs) {
         if (tt_unwind_ending || tt_nosuspend) {
             s->next_retired = retired_subs;
             __atomic_store_n(&retired_subs, s, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&g_iphlp_note_drain_hook);
         } else {
             delete s;
         }
@@ -1565,6 +1569,7 @@ void monitor_ended(void *p)
         monitor_state = 0;   /* the next caller tries again */
         ms->next_retired = retired_monitors;
         __atomic_store_n(&retired_monitors, ms, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_iphlp_note_drain_hook);
         pthread_cond_broadcast(&note_cond);
     }
 }

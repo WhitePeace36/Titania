@@ -21,6 +21,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
+#include "util/retire_drain.h"
 #include "util/wipe.h"
 #include <new>
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -1284,6 +1285,8 @@ void reap_retired_cbs(wlan_state &st)
         list = next;
     }
 }
+static void wlan_drain_retired_cbs_hook(void) { reap_retired_cbs(state()); }
+TT_RETIRE_DRAIN_HOOK(g_wlan_cb_drain_hook, wlan_drain_retired_cbs_hook)
 
 [[gnu::noinline]] void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid, const void *data = nullptr, DWORD data_size = 0)
 {
@@ -1323,6 +1326,7 @@ void reap_retired_cbs(wlan_state &st)
             if (tt_unwind_ending || tt_nosuspend) {
                 r->next_retired = st_u.retired_cbs;
                 __atomic_store_n(&st_u.retired_cbs, r, __ATOMIC_RELEASE);
+                tt_retire_drain_mark(&g_wlan_cb_drain_hook);
                 tt_mutex_unlock_plain(&st_u.lock);
                 return;
             }

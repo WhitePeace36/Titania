@@ -1209,7 +1209,8 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n)
         /* Re-queue before completing too-small waiters so an immediate retry never misses n. */
         if (!too_small.empty()) r->nq.push_front(n);
         else r->nq.push_back(n);
-        pthread_cond_signal(&r->nq_cv);
+        /* nq_cv is shared with r->completing.wait; broadcast so a completing waiter cannot steal the wakeup */
+        pthread_cond_broadcast(&r->nq_cv);
     }
     pthread_mutex_unlock(&r->nq_mu);
 
@@ -2032,8 +2033,8 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
         if (notif_len < need) {
             out_len = need;
             pop_st = ST_BUFFER_TOO_SMALL;
-            /* Wake another waiter that may have a larger buffer so it isn't starved */
-            pthread_cond_signal(&r->nq_cv);
+            /* Wake another waiter that may have a larger buffer (nq_cv is shared with completing.wait) */
+            pthread_cond_broadcast(&r->nq_cv);
             return true;
         }
         kn_out = std::move(r->nq.front());

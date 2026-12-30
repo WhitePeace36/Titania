@@ -251,11 +251,12 @@ static bool vm_busy_wait_locked(uintptr_t lo, uintptr_t hi)
         tt_nosuspend_enter();
         mem_lock_leave(false);
         if (!tt_in_fault_handler) {
+            tt_nosuspend_enter();
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (!(__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()))
                 syscall(SYS_futex, &vm_busy_seq, FUTEX_WAIT_PRIVATE, s, NULL, NULL, 0);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_nosuspend_leave();
         } else {
             syscall(SYS_futex, &vm_busy_seq, FUTEX_WAIT_PRIVATE, s, NULL, NULL, 0);
         }

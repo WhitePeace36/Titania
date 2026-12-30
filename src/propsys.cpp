@@ -2830,12 +2830,30 @@ static WINAPI HRESULT tt_PropVariantToStringAlloc(const PROPVARIANT *ppropvar, W
     return S_OK;
 }
 
+static const WCHAR *guest_empty_wstr()
+{
+    static WCHAR *g_empty = nullptr;
+    WCHAR *p = __atomic_load_n(&g_empty, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(p != nullptr, 1)) return p;
+    WCHAR *n = static_cast<WCHAR *>(tt_heap_alloc(sizeof(WCHAR), true));
+    if (!n) return nullptr;
+    WCHAR *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&g_empty, &exp, n, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(n);
+        return exp;
+    }
+    return n;
+}
+
 static WINAPI const WCHAR *tt_PropVariantToStringWithDefault(const PROPVARIANT *ppropvar, const WCHAR *pszDefault)
 {
     PV v = {};
     if (!try_read_pv(ppropvar, &v)) return pszDefault;
     if ((v.vt == VT_LPWSTR || v.vt == VT_BSTR) && v.pwszVal) return v.pwszVal;
-    if (v.vt == VT_BSTR && !v.pwszVal) return (const WCHAR *)u"";
+    if (v.vt == VT_BSTR && !v.pwszVal) {
+        const WCHAR *e = guest_empty_wstr();
+        return e ? e : pszDefault;
+    }
     return pszDefault;
 }
 
@@ -3922,11 +3940,17 @@ static WINAPI const WCHAR *tt_VariantToStringWithDefault(const void *pvar, const
     if (v.vt == (VT_BYREF | VT_VARIANT)) {
         if (!v.byref || !try_read_var(v.byref, &v)) return pszDefault;
     }
-    if (v.vt == VT_BSTR) return v.bstrVal ? v.bstrVal : (const WCHAR *)u"";
+    if (v.vt == VT_BSTR) {
+        if (v.bstrVal) return v.bstrVal;
+        const WCHAR *e = guest_empty_wstr();
+        return e ? e : pszDefault;
+    }
     if (v.vt == (VT_BYREF | VT_BSTR) && v.byref) {
         WCHAR *b = nullptr;
         if (!tt_peek_copy(&b, v.byref, sizeof b)) return pszDefault;
-        return b ? b : (const WCHAR *)u"";
+        if (b) return b;
+        const WCHAR *e = guest_empty_wstr();
+        return e ? e : pszDefault;
     }
     return pszDefault;
 }

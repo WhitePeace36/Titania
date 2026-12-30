@@ -23503,3 +23503,20 @@ src/mfsession.cpp                     ^test_h48_p1_dlk7_ter_p345_1440\b
 src/oledrag.cpp                       ^test_h48_p1_dlk7_ter_p345_1440\b
 src/richedit.cpp                      ^test_h48_p1_dlk7_ter_p345_1440\b
 tests/test_h48_p1_dlk7_ter_p345_1440.c ^test_h48_p1_dlk7_ter_p345_1440\b
+
+# test_h48_p1_abi_dlk_rem_1440: Bug Hunt 48 P1 H48-ABI-02/03/04, H46-APC-06, H44-DLK-02, H38-KERN-06, H38-MED-01, H40-DLK-03, H48-DLK-09 W1
+src/winsqlite3.cpp                    ^test_h48_p1_abi_dlk_rem_1440\b
+src/propsys.cpp                       ^test_h48_p1_abi_dlk_rem_1440\b
+src/p2_launcher_ui_classes.cpp        ^test_h48_p1_abi_dlk_rem_1440\b
+src/ddraw.cpp                         ^test_h48_p1_abi_dlk_rem_1440\b
+src/ntdll_ktm_syscalls.cpp            ^test_h48_p1_abi_dlk_rem_1440\b
+src/kernel32_vm.cpp                   ^test_h48_p1_abi_dlk_rem_1440\b
+src/http.cpp                          ^test_h48_p1_abi_dlk_rem_1440\b
+src/ntdll_trace_ext.cpp               ^test_h48_p1_abi_dlk_rem_1440\b
+src/iphlpapi.cpp                      ^test_h48_p1_abi_dlk_rem_1440\b
+src/winscard.cpp                      ^test_h48_p1_abi_dlk_rem_1440\b
+src/msacm.cpp                         ^test_h48_p1_abi_dlk_rem_1440\b
+src/wlanapi.cpp                       ^test_h48_p1_abi_dlk_rem_1440\b
+src/kernel32_heap.cpp                 ^test_h48_p1_abi_dlk_rem_1440\b
+src/audio.cpp                         ^test_h48_p1_abi_dlk_rem_1440\b
+tests/test_h48_p1_abi_dlk_rem_1440.c  ^test_h48_p1_abi_dlk_rem_1440\b
