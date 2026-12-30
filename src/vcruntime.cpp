@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/stack_room.h"
@@ -555,9 +556,9 @@ static CDECL size_t tt___std_type_info_hash(const type_info_data *d)
 {
     /* FNV-1a over the decorated name without its leading '.', as the Microsoft runtime */
 #ifdef __x86_64__
-    uint64_t h = 0xcbf29ce484222325ull; const uint64_t prime = 0x100000001b3ull;
+    uint64_t h = TT_FNV1A_64_OFFSET; const uint64_t prime = TT_FNV1A_64_PRIME;
 #else
-    uint32_t h = 0x811c9dc5u; const uint32_t prime = 0x01000193u;
+    uint32_t h = TT_FNV1A_32_OFFSET; const uint32_t prime = TT_FNV1A_32_PRIME;
 #endif
     for (const char *p = d->decorated + 1; *p; p++) { h ^= (unsigned char)*p; h *= prime; }
 #ifdef __x86_64__

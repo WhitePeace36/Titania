@@ -5677,17 +5677,16 @@ public:
         if (!pRange) return E_INVALIDARG;
         if (!ctx_ || !ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
         if (tracked_.empty()) return S_FALSE;
-        AddRef();
-        tt::UnwindUndo self_guard(this, [](void *p) { static_cast<TrackPropertyImpl *>(p)->Release(); });
+        tt::SelfPin<TrackPropertyImpl> self_pin(this);
         typedef SAFEARRAY *(WINAPI *sacv_t)(VARTYPE, LONG, ULONG);
         typedef HRESULT (WINAPI *sape_t)(SAFEARRAY *, LONG *, void *);
         typedef HRESULT (WINAPI *sad_t)(SAFEARRAY *);
         auto psacv = (sacv_t)tt_builtin_lookup("oleaut32", "SafeArrayCreateVector");
         auto psape = (sape_t)tt_builtin_lookup("oleaut32", "SafeArrayPutElement");
         auto psad  = (sad_t)tt_builtin_lookup("oleaut32", "SafeArrayDestroy");
-        if (!psacv || !psape || !psad) { self_guard.end(); Release(); return E_FAIL; }
+        if (!psacv || !psape || !psad) return E_FAIL;
         SAFEARRAY *sa = psacv(VT_VARIANT, 0, (ULONG)tracked_.size());
-        if (!sa) { self_guard.end(); Release(); return E_OUTOFMEMORY; }
+        if (!sa) return E_OUTOFMEMORY;
         tt::UnwindUndo sa_guard(sa, [](void *p) {
             auto d = (HRESULT (WINAPI *)(SAFEARRAY *))tt_builtin_lookup("oleaut32", "SafeArrayDestroy");
             if (d && p) d(static_cast<SAFEARRAY *>(p));
@@ -5704,23 +5703,18 @@ public:
             if (hr < 0) {
                 sa_guard.end();
                 psad(sa);
-                self_guard.end();
-                Release();
                 return hr;
             }
         }
         sa_guard.end();
-        self_guard.end();
         VARIANT outv {};
         tt_VariantInit(&outv);
         outv.vt = (VARTYPE)(VT_ARRAY | VT_VARIANT);
         outv.parray = sa;
         if (!ctf_poke(pvarValue, outv)) {
             psad(sa);
-            Release();
             return E_POINTER;
         }
-        Release();
         return S_OK;
     }
     HRESULT WINAPI GetContext(ITfContext_ **ppContext) override
@@ -5789,10 +5783,9 @@ public:
     HRESULT WINAPI Restore(TfEditCookie ec, ITfRange_ *pRange) override
     {
         if (!ctx_ || !ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
-        AddRef();
-        tt::UnwindUndo self_guard(this, [](void *p) { static_cast<RangeBackupImpl *>(p)->Release(); });
+        tt::SelfPin<RangeBackupImpl> self_pin(this);
         ITfRange_ *target = pRange ? pRange : (orig_range_ ? orig_range_.get() : nullptr);
-        if (!target || !tt_probe_com_iface(target, 5, true)) { self_guard.end(); Release(); return E_INVALIDARG; }
+        if (!target || !tt_probe_com_iface(target, 5, true)) return E_INVALIDARG;
         void *q = nullptr;
         HRESULT qhr = ctf_qi_local(target, IID_ITfRangeACP_, &q);
         if (qhr == S_OK && q) {
@@ -5810,11 +5803,7 @@ public:
         HRESULT hr = S_OK;
         size_t tlen = text_.size();
         WCHAR *gtext = (WCHAR *)tt_heap_alloc((tlen + 1) * sizeof(WCHAR), false);
-        if (!gtext) {
-            self_guard.end();
-            Release();
-            return E_OUTOFMEMORY;
-        }
+        if (!gtext) return E_OUTOFMEMORY;
         if (tlen) memcpy(gtext, text_.data(), tlen * sizeof(WCHAR));
         gtext[tlen] = 0;
         {
@@ -5826,8 +5815,6 @@ public:
             text_guard.end();
         }
         tt_heap_free(gtext);
-        self_guard.end();
-        Release();
         return hr;
     }
 };
@@ -5937,12 +5924,19 @@ static HRESULT context_unserialize_property(ContextImpl *ctx, ITfProperty_ *pPro
     bool owned_stm = false;
     if (!stm && pLoader) {
         if (!tt_probe_com_iface(pLoader, 4, true)) return E_INVALIDARG;
-        void *loaded = nullptr;
+        struct LoadStage { TF_PERSISTENT_PROPERTY_HEADER_ACP_ hdr; void *loaded; };
+        auto *ls = static_cast<LoadStage *>(tt_heap_alloc(sizeof(LoadStage), true));
+        if (!ls) return E_OUTOFMEMORY;
+        ls->hdr = hdr;
+        tt::UnwindUndo ls_guard(ls, tt_heap_free);
         HRESULT lhr = E_FAIL;
         {
             tt::AppCall app;
-            lhr = pLoader->LoadProperty(&hdr, &loaded);
+            lhr = pLoader->LoadProperty(&ls->hdr, &ls->loaded);
         }
+        void *loaded = ls->loaded;
+        ls_guard.end();
+        tt_heap_free(ls);
         if (lhr < 0 || !loaded) return lhr < 0 ? lhr : E_FAIL;
         stm = (ISeqStream_ *)loaded;
         owned_stm = true;

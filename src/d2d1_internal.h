@@ -799,7 +799,7 @@ static void __attribute__((noinline, cold)) release_dropped_faces(std::vector<tt
 /* WINAPI noinline slow-path helpers: ms_abi preserves XMM6-15 and returns `at` by value in EAX so callers never take
  * a local stack address (&at), avoiding -fstack-protector-strong __stack_chk_fail@PLT and 10 BB0 XMM6-15 spills.
  * Lock acquisition/release and tt_unwind_locks push/pop run atomically under tt::NoStop (no mutex leak on TerminateThread). */
-static unsigned WINAPI __attribute__((noinline, cold)) flock_enter_ms(Factory *f, uintptr_t fp)
+static unsigned WINAPI __attribute__((noinline)) flock_enter_ms(Factory *f, uintptr_t fp)
 {
     unsigned at_out = 0xFFFFFFFFu;
     auto publish = [&]() {
@@ -877,7 +877,7 @@ static void __attribute__((noinline, cold)) release_dropped_faces(std::vector<tt
     d->v.swap(src);
     face_drain_run(d);
 }
-static void WINAPI __attribute__((noinline, cold)) flock_leave_ms(Factory *f, unsigned at)
+static void WINAPI __attribute__((noinline)) flock_leave_ms(Factory *f, unsigned at)
 {
     std::vector<tt::IUnknown *> v;
     {
@@ -897,12 +897,13 @@ static void WINAPI __attribute__((noinline, cold)) flock_leave_ms(Factory *f, un
     }
     if (__builtin_expect(!v.empty(), 0)) release_dropped_faces(v);
 }
-/* the factory lock (multi-threaded factories) around everything that touches shared state */
+/* the factory lock (multi-threaded factories) around everything that touches shared state;
+ * re-entrant FLock on the same factory is a zero-cost inline no-op since the outer FLock owns the mutex & unwind slot */
 struct FLock {
     Factory *f;
     unsigned at = 0xFFFFFFFFu;
     __attribute__((always_inline)) explicit FLock(Factory *f_)
-        : f(__builtin_expect(f_ && f_->mt, 0) ? f_ : nullptr)
+        : f(__builtin_expect(f_ && f_->mt && t_flock_factory != f_, 0) ? f_ : nullptr)
     {
         if (__builtin_expect(f != nullptr, 0)) at = flock_enter_ms(f, (uintptr_t)__builtin_frame_address(0));
     }

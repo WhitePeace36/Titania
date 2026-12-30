@@ -1951,7 +1951,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
     }
 
     /* Core typed property accessors shared by all 9 sub-interfaces */
-    HRESULT core_put_bstr(const char *prop_camel, BSTR v)
+    HRESULT WINAPI core_put_bstr(const char *prop_camel, BSTR v)
     {
         if (read_only_) return kReadOnlyErr_s;
         std::u16string s;
@@ -1973,7 +1973,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         return hr;
     }
 
-    HRESULT core_get_bstr(const char *prop_camel, BSTR *p)
+    HRESULT WINAPI core_get_bstr(const char *prop_camel, BSTR *p)
     {
         if (!p) return E_INVALIDARG;
         if (!tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
@@ -2001,7 +2001,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         return mshtml_alloc_bstr_opt(val, found, p);
     }
 
-    HRESULT core_put_var(const char *prop_camel, VARIANT v)
+    HRESULT WINAPI core_put_var(const char *prop_camel, VARIANT v)
     {
         if (read_only_) return kReadOnlyErr_s;
         std::u16string css = ascii_camel_to_css(prop_camel);
@@ -2016,7 +2016,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         return hr;
     }
 
-    HRESULT core_get_var(const char *prop_camel, VARIANT *p)
+    HRESULT WINAPI core_get_var(const char *prop_camel, VARIANT *p)
     {
         if (!p) return E_INVALIDARG;
         if (!tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
@@ -2793,7 +2793,7 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
 
     ~HtmlCurrentStyleObj() { if (bridge_) bridge_->style_release(); }
 
-    HRESULT cur_get_bstr(const char *prop_camel, BSTR *p)
+    HRESULT WINAPI cur_get_bstr(const char *prop_camel, BSTR *p)
     {
         if (!p) return E_INVALIDARG;
         if (!tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
@@ -2804,7 +2804,7 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
         return mshtml_alloc_bstr_opt(val, found, p);
     }
 
-    HRESULT cur_get_var(const char *prop_camel, VARIANT *p)
+    HRESULT WINAPI cur_get_var(const char *prop_camel, VARIANT *p)
     {
         if (!p) return E_INVALIDARG;
         if (!tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;

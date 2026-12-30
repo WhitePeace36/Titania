@@ -1021,10 +1021,12 @@ struct DP8AppDescCopy {
         out.desc.dwSize = sizeof(DPN_APPLICATION_DESC_);
         auto copy_wstr = [](const WCHAR *ws, std::vector<WCHAR> &dst) {
             if (!ws) return;
-            size_t len = 0;
-            if (!tt_safe_cwcsnlen(ws, 4096, &len)) return;
-            dst.assign(ws, ws + len);
-            dst.push_back(0);
+            std::u16string tmp;
+            if (!tt_peek_guest_wstr(ws, tmp)) return;
+            if (!tt::try_vec_grow(dst, tmp.size() + 1u)) return;
+            dst.resize(tmp.size() + 1u);
+            if (!tmp.empty()) memcpy(dst.data(), tmp.data(), tmp.size() * sizeof(WCHAR));
+            dst[tmp.size()] = 0;
         };
         auto copy_blob = [](const void *src, DWORD n, std::vector<BYTE> &dst, DWORD &out_n) {
             out_n = 0;
@@ -2071,16 +2073,29 @@ static HRESULT WINAPI dp8lob_RegProg(DP8LobbyObj *s, void *pDesc, DWORD)
     DPL_PROGRAM_DESC_ d = {};
     memcpy(&d, pDesc, sizeof(d));
     if (d.dwSize < sizeof(DPL_PROGRAM_DESC_)) return E_INVALIDARG;
-    auto read_w = [](const WCHAR *ws) -> std::u16string {
-        size_t len = 0;
-        if (!ws || !tt_safe_cwcsnlen(ws, 4096, &len) || !len) return {};
-        return std::u16string((const char16_t *)ws, len);
+    bool oom = false;
+    auto read_w = [&oom](const WCHAR *ws) -> std::u16string {
+        std::u16string out;
+        bool s_oom = false;
+        if (!ws) return {};
+        if (!tt_peek_guest_wstr(ws, out, false, &s_oom)) {
+            if (s_oom) oom = true;
+            return {};
+        }
+        return out;
     };
     std::u16string path = read_w(d.pwszExecutablePath);
     std::u16string file = read_w(d.pwszExecutableFilename);
-    std::u16string full = path;
+    if (oom) return E_OUTOFMEMORY;
+    std::u16string full = std::move(path);
     if (!file.empty()) {
-        if (!full.empty() && full.back() != u'\\' && full.back() != u'/') full.push_back(u'\\');
+        bool need_sep = !full.empty() && full.back() != u'\\' && full.back() != u'/';
+        size_t need = 0;
+        if (__builtin_add_overflow(full.size(), file.size(), &need) ||
+            (need_sep && __builtin_add_overflow(need, (size_t)1u, &need)) ||
+            !tt::try_str_reserve(full, need))
+            return E_OUTOFMEMORY;
+        if (need_sep) full.push_back(u'\\');
         full += file;
     }
     DP8ProgReg reg;
@@ -2088,10 +2103,12 @@ static HRESULT WINAPI dp8lob_RegProg(DP8LobbyObj *s, void *pDesc, DWORD)
     reg.exe = std::move(full);
     reg.cmdline = read_w(d.pwszCommandLine);
     reg.curdir = read_w(d.pwszCurrentDirectory);
+    if (oom) return E_OUTOFMEMORY;
     tt::ScopedLock pl(g_dp8_prog_mtx);
     for (auto &e : g_dp8_progs) {
         if (tt_guid_eq(e.guid, reg.guid)) { e = std::move(reg); return DPN_OK_; }
     }
+    if (!tt::try_vec_grow(g_dp8_progs, g_dp8_progs.size() + 1u)) return E_OUTOFMEMORY;
     g_dp8_progs.push_back(std::move(reg));
     return DPN_OK_;
 }

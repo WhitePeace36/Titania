@@ -1269,9 +1269,7 @@ HRESULT color_context_from_wic(Factory *f, IWICColorContext_ *wic, ID2D1ColorCon
 {
     if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1ColorContext *>(nullptr))) return E_POINTER;
     if (!wic || !tt_probe_com_iface(wic, 9, true)) return E_INVALIDARG;
-    tt::UnwindUndo f_undo(f, [](void *x) { ((Factory *)x)->Release(); });
-    f->AddRef();
-    struct FPinEnd { Factory *f; tt::UnwindUndo &u; ~FPinEnd() { u.end(); f->Release(); } } f_end{ f, f_undo };
+    tt::SelfPin<Factory> f_pin(f);
     struct WicCCBuf { DWORD type; UINT n; UINT got; UINT exif; };
     auto *wb = (WicCCBuf *)tt_heap_alloc(sizeof(WicCCBuf), true);
     if (!wb) return E_OUTOFMEMORY;

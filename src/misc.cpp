@@ -27,6 +27,7 @@
 #include "util/random.h"
 #include "util/guest_copy.h"
 #include "util/com_slots.h"
+#include "util/istream_read.h"
 #include "util/call_refs.h"
 #include "util/guid.h"
 #include "util/handle_rights.h"
@@ -2421,18 +2422,17 @@ TT_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00,
 static WINAPI LONG tt_WriteClassStm(IStream_ *s, const GUID *clsid)
 {
     if (!s || !clsid) return E_INVALIDARG;
-    if (!tt_mem_readable(clsid, sizeof(GUID)) || !tt_probe_com_slots(s, { 4 })) return E_POINTER;
-    tt::AppCall app;
-    return s->Write(clsid, 16, NULL);
+    GUID g{};
+    if (!tt_peek_copy(&g, clsid, sizeof g) || !tt_probe_com_slots(s, { 4 })) return E_POINTER;
+    return tt_istream_write_exact(s, &g, sizeof g, nullptr, (HRESULT)0x8003001D /* STG_E_WRITEFAULT */);
 }
 static WINAPI LONG tt_ReadClassStm(IStream_ *s, GUID *clsid)
 {
     if (!s || !clsid) return E_INVALIDARG;
     if (!tt_mem_writable(clsid, sizeof(GUID)) || !tt_probe_com_slots(s, { 3 })) return E_POINTER;
-    ULONG got = 0;
-    LONG hr;
-    { tt::AppCall app; hr = s->Read(clsid, 16, &got); }
-    if (hr < 0 || got != 16) {
+    size_t got = 0;
+    LONG hr = tt_istream_read_exact(s, clsid, sizeof(GUID), &got, (HRESULT)0x8003001E /* STG_E_READFAULT */, /*dst_is_guest=*/true);
+    if (hr < 0 || got != sizeof(GUID)) {
         tt_poke_zero(clsid, sizeof *clsid);
         return hr < 0 ? hr : (LONG)0x8003001E /* STG_E_READFAULT */;
     }
@@ -2442,10 +2442,15 @@ static WINAPI LONG tt_OleSaveToStream(IPersistStream_ *obj, IStream_ *s)
 {
     if (!s || !obj) return E_INVALIDARG;
     if (!tt_probe_com_slots(obj, { 3, 6 }) || !tt_probe_com_slots(s, { 4 })) return E_POINTER;
-    GUID clsid{};
+    GUID *g = static_cast<GUID *>(tt_heap_alloc(sizeof(GUID), true));
+    if (!g) return E_OUTOFMEMORY;
+    tt::UnwindUndo g_undo(g, tt_heap_free);
     LONG hr;
-    { tt::AppCall app; hr = obj->GetClassID(&clsid); }
-    if (hr >= 0) hr = tt_WriteClassStm(s, &clsid);
+    { tt::AppCall app; hr = obj->GetClassID(g); }
+    GUID clsid = *g;
+    g_undo.end();
+    tt_heap_free(g);
+    if (hr >= 0) hr = tt_istream_write_exact(s, &clsid, sizeof clsid, nullptr, (HRESULT)0x8003001D /* STG_E_WRITEFAULT */);
     if (hr >= 0) { tt::AppCall app; hr = obj->Save(s, TRUE); }
     return hr;
 }

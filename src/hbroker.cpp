@@ -30,6 +30,8 @@
 #include "util/fd_pass.h"
 #include "util/runtime_exe.h"
 #include "util/proc_id.h"
+#include "util/fd_io.h"
+#include "util/fnv1a.h"
 #include "util/open_eintr.h"
 #include "util/readlink_str.h"
 #include "util/keep_errno.h"
@@ -1544,8 +1546,7 @@ uint64_t read_start(pid_t pid, bool *unknown = nullptr)
     int fd = tt_open_eintr(p, O_RDONLY | O_CLOEXEC);
     if (unknown) *unknown = fd < 0 && tt_proc_shortage(errno);
     if (fd < 0) return 0;
-    ssize_t n;
-    do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
+    ssize_t n = tt_read_some_fd(fd, buf, sizeof buf - 1);
     close(fd);
     if (n <= 0) return 0;
     buf[n] = 0;
@@ -1701,8 +1702,7 @@ bool tt_pid_alive(pid_t pid)
             snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
             int fd = tt_open_eintr(p, O_RDONLY | O_CLOEXEC);
             if (fd < 0) return tt_proc_shortage(errno);   /* do not cache transient shortage */
-            ssize_t n;
-            do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
+            ssize_t n = tt_read_some_fd(fd, buf, sizeof buf - 1);
             close(fd);
             if (n > 0) {
                 buf[n] = 0;
@@ -1732,15 +1732,12 @@ uint64_t tt_ns_cookie(void)
     char boot[64] = "";
     int fd = tt_open_eintr("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-        ssize_t n;
-        do { n = read(fd, boot, sizeof boot - 1); } while (n < 0 && errno == EINTR);
+        ssize_t n = tt_read_some_fd(fd, boot, sizeof boot - 1);
         if (n > 0) boot[n] = 0;
         close(fd);
     }
     if (!st1 || !boot[0]) return 0;
-    c = 0xcbf29ce484222325ull;
-    for (const char *q = boot; *q; q++) { c ^= (uint8_t)*q; c *= 0x100000001b3ull; }
-    for (int i = 0; i < 8; i++) { c ^= (uint8_t)(st1 >> (8 * i)); c *= 0x100000001b3ull; }
+    c = tt_fnv1a_64_update(tt_fnv1a_64(boot, strlen(boot)), &st1, sizeof st1);
     if (c == 0 || c == ~0ull) c = 2;
     __atomic_store_n(&cookie, c, __ATOMIC_RELAXED);
     return c;

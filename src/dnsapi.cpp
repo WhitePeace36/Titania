@@ -339,19 +339,26 @@ int get_name(const wire &w, size_t off, std::string &out)
     out.clear();
     int used = -1;
     size_t p = off;
-    size_t seen_ptrs[32];
-    int nptrs = 0;
-    for (int steps = 0; steps < 128; steps++) {
+    uint64_t sbits[8] = {};
+    std::vector<uint64_t> hbits;
+    uint64_t *bits = sbits;
+    if (w.len > sizeof(sbits) * 8u) {
+        size_t nwords = (w.len + 63u) / 64u;
+        if (!tt::try_vec_grow(hbits, nwords)) return -1;
+        hbits.assign(nwords, 0ull);
+        bits = hbits.data();
+    }
+    for (;;) {
         if (p >= w.len) return -1;
+        uint64_t mask = 1ull << (p & 63u);
+        if (bits[p >> 6] & mask) return -1;   /* compression pointer cycle */
+        bits[p >> 6] |= mask;
         BYTE c = w.base[p];
         if ((c & 0xC0) == 0xC0) {
             if (p + 1 >= w.len) return -1;
             if (used < 0) used = (int)(p + 2 - off);
             size_t target = ((size_t)(c & 0x3F) << 8) | w.base[p + 1];
-            if (target >= w.len || target == p || nptrs >= 32) return -1;
-            for (int i = 0; i < nptrs; i++)
-                if (seen_ptrs[i] == target) return -1;
-            seen_ptrs[nptrs++] = p;
+            if (target >= w.len || target == p) return -1;
             p = target;
             continue;
         }
@@ -366,7 +373,6 @@ int get_name(const wire &w, size_t off, std::string &out)
         out.append((const char *)w.base + p + 1, c);
         p += 1 + c;
     }
-    return -1;
 }
 
 /* a record from the wire answer, or nullptr for types not represented (skipped).
@@ -3661,11 +3667,14 @@ bool mdns_resolve_local_name(const char *name, bool want_v4, bool want_v6, bool 
         pollfd pfd{ fd, POLLIN, 0 };
         int pr = tt_poll_eintr(&pfd, 1, (int)rem);
         if (pr <= 0 || !(pfd.revents & POLLIN)) break;
-        for (int iter = 0; iter < 16; iter++) {
+        for (;;) {
             ssize_t n = recvfrom_eintr(fd, buf.get(), kMdnsRxBuf, MSG_DONTWAIT, nullptr, nullptr);
             if (n <= 0) break;
             parsed_mdns_pkt pkt;
-            if (!parse_mdns_packet(buf.get(), (size_t)n, pkt) || !pkt.is_response) continue;
+            if (!parse_mdns_packet(buf.get(), (size_t)n, pkt) || !pkt.is_response) {
+                if (sd_now_ms() >= deadline) break;
+                continue;
+            }
             int64_t rx_now = sd_now_ms();
             for (const mdns_rr &rr : pkt.rrs) {
                 if (rr.canon_owner != canon || rr.ttl == 0) continue;
@@ -3677,6 +3686,7 @@ bool mdns_resolve_local_name(const char *name, bool want_v4, bool want_v6, bool 
                 for (const mdns_rr &rr : pkt.rrs)
                     if (rr.canon_owner == canon) update_remote_cache_locked(rr, rx_now);
             }
+            if (rx_now >= deadline) break;
         }
     }
     close(fd);
@@ -4418,7 +4428,8 @@ WINAPI DWORD mdns_pump_thread(void *)
                 (void)getsockopt(pfds[k].fd, SOL_SOCKET, SO_ERROR, &err, &elen);
             }
             if (!(pfds[k].revents & POLLIN)) continue;
-            for (int iter = 0; iter < 64; iter++) {
+            for (;;) {
+                if (sd_shutdown_in_progress() || tt_process_only_exiter()) break;
                 sockaddr_storage from = {};
                 socklen_t flen = sizeof from;
                 ssize_t n = recvfrom_eintr(pfds[k].fd, buf, kMdnsPumpBuf, MSG_DONTWAIT, (sockaddr *)&from, &flen);
@@ -7194,7 +7205,24 @@ uintptr_t g_dns26_next_h = 0x74002u;
 std::atomic<int> g_dns_zt_enabled{ 0 };
 std::atomic<uint32_t> g_dns_net_ver{ 1 };
 std::atomic<uint16_t> g_dns_xid_seq{ 0x1337u };
+#ifdef __x86_64__
 BYTE tt_DnsGlobals[256] = {};
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+static BYTE *g_dns_globals_low = nullptr;
+static BYTE *dns_globals_ptr(void)
+{
+    BYTE *cur = __atomic_load_n(&g_dns_globals_low, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    auto *p = static_cast<BYTE *>(tt_low_data_alloc(256, 16));
+    if (!p) return nullptr;
+    memset(p, 0, 256);
+    BYTE *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_dns_globals_low, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    return p;
+}
+#endif
 
 bool dns26_wstr(const WCHAR *w, std::u16string &out, size_t max_c = 0)
 {
@@ -9673,7 +9701,9 @@ TT_EXPORTS("dnsapi", dnsapi, TT_X(DnsValidateUtf8Byte), TT_X(DnsRecordBuild_UTF8
     TT_X(DnsEnableBNodeResolverThread), TT_X(DnsDisableBNodeResolverThread),
     TT_X(DnsRemoveRegistrations), TT_X(DnsNotifyResolver), TT_X(DnsUpdate),
     TT_X(DnsUpdateTest_A), TT_X(DnsUpdateTest_W), TT_X(DnsUpdateTest_UTF8),
+#ifdef __x86_64__
     { "DnsGlobals", (void *)tt_DnsGlobals },
+#endif
     TT_X(DnsIsZtEnabled), TT_X(AdaptiveTimeout_ClearInterfaceSpecificConfiguration), TT_X(AdaptiveTimeout_ResetAdaptiveTimeout),
     TT_X(AddRefQueryBlobEx), TT_X(BreakRecordsIntoBlob), TT_X(Coalesce_UpdateNetVersion), TT_X(CombineRecordsInBlob),
     TT_X(CreateSendBlob), TT_X(DeRefQueryBlobEx), TT_X(DelaySortDAServerlist), TT_X(DnsAddrArrayAddAddr),
@@ -9748,6 +9778,18 @@ TT_EXPORTS("dnsapi", dnsapi, TT_X(DnsValidateUtf8Byte), TT_X(DnsRecordBuild_UTF8
     TT_X(Socket_SetMulticastLoopBack), TT_X(Socket_SetTtl), TT_X(Socket_TcpListen), TT_X(ThreadPool_QueueWork),
     TT_X(Trace_Reset), TT_X(Update_ReplaceAddressRecordsW), TT_X(Util_IsIp6Running), TT_X(Util_IsRunningOnXboxOne),
     TT_X(WriteDnsNrptRulesToRegistry))
+
+#ifndef __x86_64__
+static tt_export dnsapi_data_exp[1];
+static tt_export_table dnsapi_data_tab = { "dnsapi", dnsapi_data_exp, 1, NULL };
+__attribute__((constructor)) static void dnsapi_data_init(void)
+{
+    BYTE *g = dns_globals_ptr();
+    if (!g) return;
+    dnsapi_data_exp[0] = { "DnsGlobals", (void *)g };
+    tt_register_exports(&dnsapi_data_tab);
+}
+#endif
 
 bool tt_mdns_resolve_local(const char *name, bool want_v4, bool want_v6,
                            std::vector<uint32_t> &v4_out, std::vector<std::array<uint8_t, 16>> &v6_out)

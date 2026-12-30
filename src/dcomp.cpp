@@ -611,10 +611,18 @@ struct Lock : tt::ScopedLock { Lock() : tt::ScopedLock(lock) {} };
 pthread_cond_t idle_cv = PTHREAD_COND_INITIALIZER;   /* a target's present is over (Target::presenting) */
 int idle_waiters = 0;   /* under lock: gate idle_cv broadcasts so idle frames skip cond broadcast */
 void wake_idle() { if (idle_waiters > 0) pthread_cond_broadcast(&idle_cv); }
-int idle_wait(const struct timespec *until)
+void idle_wait_unwind(void *p)   /* at_end=true: PlainLock-only */
+{
+    if (!p) return;
+    tt::PlainLock l(lock);
+    if (idle_waiters > 0) idle_waiters--;
+}
+int idle_wait(const struct timespec *until, tt::UnwindUndo &wait_u)
 {
     idle_waiters++;
+    wait_u.held(&idle_waiters);
     int r = pthread_cond_clockwait(&idle_cv, &lock, CLOCK_MONOTONIC, until);
+    wait_u.held(nullptr);
     idle_waiters--;
     return r;
 }
@@ -3569,6 +3577,7 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
         Visual *old_root = NULL;
         TargetJunk junk;
         Target *del = NULL;
+        tt::UnwindUndo idle_u((void *)nullptr, idle_wait_unwind, true);
         {
             Lock l;
             dead = true;
@@ -3580,7 +3589,7 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
              * go of the lock, and so the last other hold could free it meanwhile.) */
             holds++;
             struct timespec until = presenting ? in_ms(500) : timespec{};
-            while (presenting && !idle_wait(&until)) {}
+            while (presenting && !idle_wait(&until, idle_u)) {}
             if (!presenting) close(&junk);
             del = drop(&junk);
         }
@@ -5129,6 +5138,7 @@ template <class P> bool show(Target *t, P pick, const Ask &a)
     bool left = false;
     tt::UnwindUndo claim_u((void *)nullptr, target_drop_claim, true);
     tt::UnwindUndo pres_u((void *)nullptr, target_drop_presenting, true);
+    tt::UnwindUndo idle_u((void *)nullptr, idle_wait_unwind, true);
     tt::UnwindUndo chain_u((void *)nullptr, rel_chain_unwind);
     for (bool late = false, busy = true; busy;) {
         ComNode *dev;
@@ -5136,7 +5146,7 @@ template <class P> bool show(Target *t, P pick, const Ask &a)
             Lock l;
             if (t->claims && !a.nowait && !t->unheard && pthread_equal(t->last, pthread_self())) {
                 struct timespec first = in_ms(2);
-                while (t->claims && !t->presenting && !t->dead && !idle_wait(&first)) {}
+                while (t->claims && !t->presenting && !t->dead && !idle_wait(&first, idle_u)) {}
                 t->unheard = t->claims && !t->presenting && !t->dead;
                 unheard_waits += t->unheard;
             }
@@ -5144,7 +5154,7 @@ template <class P> bool show(Target *t, P pick, const Ask &a)
             claim_u.held(t);
             while (t->presenting && !t->switching && !t->dead && !late && (!a.nowait || t->by_animator)) {
                 if (!until.tv_sec) { until = in_ms(500); waited++; }
-                late = idle_wait(&until) != 0;
+                late = idle_wait(&until, idle_u) != 0;
             }
             dev = t->device();
         }

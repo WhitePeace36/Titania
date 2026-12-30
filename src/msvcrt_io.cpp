@@ -1092,16 +1092,22 @@ struct WriteTextBufGuard {
     __attribute__((always_inline)) explicit WriteTextBufGuard(size_t data_sz) : entry(write_text_buf_drop)
     {
         if (!data_sz) return;
+        WriteTextBuf *p = (WriteTextBuf *)malloc(offsetof(WriteTextBuf, data) + data_sz);
+        if (!p) return;
         tt::NoStop ns;
-        node = (WriteTextBuf *)malloc(offsetof(WriteTextBuf, data) + data_sz);
-        if (node) entry.held(node);
+        node = p;
+        entry.held(p);
     }
     __attribute__((always_inline)) ~WriteTextBufGuard()
     {
         if (!node) return;
-        tt::NoStop ns;
-        entry.pop();
-        free(node);
+        WriteTextBuf *p = node;
+        node = nullptr;
+        {
+            tt::NoStop ns;
+            entry.pop();
+        }
+        free(p);
     }
     char *data() const { return node ? node->data : nullptr; }
     WriteTextBufGuard(const WriteTextBufGuard &) = delete;

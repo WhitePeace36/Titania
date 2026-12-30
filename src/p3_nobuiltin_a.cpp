@@ -3445,11 +3445,14 @@ static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCb
     if (oom) return kErrNotEnoughMemory;
     if (!st) return kErrInvalidHandle;
     auto drop_host_atomic = [&]() __attribute__((always_inline)) {
-        tt::NoStop ns;
-        undo_host.end();
-        if (st->fd >= 0) { close(st->fd); st->fd = -1; }
-        delete st;
+        FeRawCallState *dead = st;
         st = nullptr;
+        {
+            tt::NoStop ns;
+            undo_host.end();
+            if (dead->fd >= 0) { close(dead->fd); dead->fd = -1; }
+        }
+        delete dead;
     };
     st->buf = static_cast<BYTE *>(tt_heap_alloc(65536, true));
     if (!st->buf) { drop_host_atomic(); return kErrNotEnoughMemory; }
@@ -3519,11 +3522,14 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
     if (oom) return kErrNotEnoughMemory;
     if (!st) return kErrInvalidHandle;
     auto drop_host_atomic = [&]() __attribute__((always_inline)) {
-        tt::NoStop ns;
-        undo_host.end();
-        if (st->fd >= 0) { close(st->fd); st->fd = -1; }
-        delete st;
+        FeRawCallState *dead = st;
         st = nullptr;
+        {
+            tt::NoStop ns;
+            undo_host.end();
+            if (dead->fd >= 0) { close(dead->fd); dead->fd = -1; }
+        }
+        delete dead;
     };
     if (cbHdr > 0 && !is_dir) {
         BYTE chunk[4096];

@@ -5533,15 +5533,15 @@ static BOOL set_persite_decision(const std::string &host, DWORD decision)
 }
 static WINAPI BOOL tt_InternetSetPerSiteCookieDecisionA(const char *host, DWORD decision)
 {
-    size_t n = 0;
-    if (!host || !tt_safe_strnlen(host, 1, 2048, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return set_persite_decision(a8(host, (int)n), decision);
+    std::string h;
+    if (!host || !safe_a8(host, h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return set_persite_decision(h, decision);
 }
 static WINAPI BOOL tt_InternetSetPerSiteCookieDecisionW(const WCHAR *host, DWORD decision)
 {
-    size_t n = 0;
-    if (!host || !tt_safe_wcsnlen(host, 2048, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return set_persite_decision(u8(host, (int)n), decision);
+    std::string h;
+    if (!host || !safe_u8(host, h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return set_persite_decision(h, decision);
 }
 
 static BOOL get_persite_decision(const std::string &host, ULONG *res)
@@ -5566,15 +5566,15 @@ static BOOL get_persite_decision(const std::string &host, ULONG *res)
 }
 static WINAPI BOOL tt_InternetGetPerSiteCookieDecisionA(const char *host, ULONG *res)
 {
-    size_t n = 0;
-    if (!host || !tt_safe_strnlen(host, 1, 2048, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return get_persite_decision(a8(host, (int)n), res);
+    std::string h;
+    if (!host || !safe_a8(host, h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_persite_decision(h, res);
 }
 static WINAPI BOOL tt_InternetGetPerSiteCookieDecisionW(const WCHAR *host, ULONG *res)
 {
-    size_t n = 0;
-    if (!host || !tt_safe_wcsnlen(host, 2048, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return get_persite_decision(u8(host, (int)n), res);
+    std::string h;
+    if (!host || !safe_u8(host, h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_persite_decision(h, res);
 }
 
 template <class C> static BOOL enum_persite_decision(C *site_out, ULONG *size_inout, ULONG *decision_out, ULONG idx)
@@ -5727,16 +5727,16 @@ static BOOL set_dial_state_impl(const std::string &name, DWORD state, DWORD rese
 }
 static WINAPI BOOL tt_InternetSetDialStateA(const char *conn, DWORD state, DWORD reserved)
 {
-    size_t n = 0;
-    if (!conn || !tt_safe_strnlen(conn, 1, 512, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return set_dial_state_impl(a8(conn, (int)n), state, reserved);
+    std::string c;
+    if (!conn || !safe_a8(conn, c)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return set_dial_state_impl(c, state, reserved);
 }
 static WINAPI BOOL tt_InternetSetDialState(const char *conn, DWORD state, DWORD reserved) { return tt_InternetSetDialStateA(conn, state, reserved); }
 static WINAPI BOOL tt_InternetSetDialStateW(const WCHAR *conn, DWORD state, DWORD reserved)
 {
-    size_t n = 0;
-    if (!conn || !tt_safe_wcsnlen(conn, 512, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return set_dial_state_impl(u8(conn, (int)n), state, reserved);
+    std::string c;
+    if (!conn || !safe_u8(conn, c)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return set_dial_state_impl(c, state, reserved);
 }
 static WINAPI BOOL tt_InternetGoOnlineA(char *url, HANDLE hwnd, DWORD flags)
 {
@@ -5901,15 +5901,21 @@ static WINAPI BOOL tt_IsHostInProxyBypassList(int scheme, const char *host, DWOR
     if (!host) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t n = 0;
     if (host_len > 0) {
-        if (host_len > 2048 || !tt_mem_readable(host, host_len) || memchr(host, 0, host_len) != nullptr) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
         n = (size_t)host_len;
     } else {
-        if (!tt_safe_strnlen(host, 1, 2048, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_peek_len(host, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
-    std::string h(host, n);
+    tt::TryBuf tb;
+    std::string h;
+    bool oom = false;
+    if (!a_raw_buf(host, n, tb, &oom) || !try_buf_to_str(tb, h, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (host_len > 0 && memchr(h.data(), 0, h.size()) != nullptr) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (h.find('\\') != std::string::npos || h.find(':') != std::string::npos) {
         if (h != "::1" && h != "[::1]") { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return FALSE; }
     }
@@ -7848,8 +7854,7 @@ bool resolve_cache_file(CacheEntry &e, const std::string &dir)
 bool read_cache_index(const std::string &idx, tt::TryBuf &raw)
 {
     tt::KeepErrno ke;
-    int fd;
-    do { fd = open(idx.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    int fd = tt_open_regular_ro(idx.c_str(), nullptr, true);
     if (fd < 0) return false;
     bool ok = read_all_fd(fd, raw);
     close(fd);

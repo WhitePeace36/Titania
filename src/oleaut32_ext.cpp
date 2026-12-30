@@ -4006,12 +4006,12 @@ struct CtlTypeDesc {
                 if (!tt_mem_readable(local.lpadesc, sizeof(ARRAYDESC))) return false;
                 USHORT cdims = local.lpadesc->cDims;
                 if (cdims > 0) {
-                    USHORT nd = cdims > 64 ? 64 : cdims;
-                    if (!tt_probe_read_array(local.lpadesc->rgbounds, nd, sizeof(SAFEARRAYBOUND))) return false;
+                    if (!tt_probe_read_array(local.lpadesc->rgbounds, cdims, sizeof(SAFEARRAYBOUND))) return false;
                     CtlTypeDesc elem;
                     if (!from_td(&local.lpadesc->tdescElem, elem, depth + 1)) return false;
+                    if (!tt::try_vec_grow(out.bounds, cdims)) return false;
                     out.inner.push_back(std::move(elem));
-                    out.bounds.assign(local.lpadesc->rgbounds, local.lpadesc->rgbounds + nd);
+                    out.bounds.assign(local.lpadesc->rgbounds, local.lpadesc->rgbounds + cdims);
                 } else {
                     CtlTypeDesc v;
                     v.vt = VT_VOID;
@@ -4170,7 +4170,11 @@ static int32_t ctl_encode_td(std::vector<uint8_t> &seg_td, std::vector<uint8_t> 
     if (b == VT_CARRAY) {
         int32_t elem = !td.inner.empty() ? ctl_encode_td(seg_td, seg_arr, td.inner[0], depth + 1)
                                          : (int32_t)(0x80000000u | (uint32_t)VT_VOID);
-        USHORT nd = td.bounds.empty() ? 1 : (USHORT)(td.bounds.size() > 64 ? 64 : td.bounds.size());
+        constexpr size_t kMaxMsftArrayDims = UINT16_MAX / 8u; /* 8191: uint16_t cbBounds = nd * 8 */
+        USHORT nd = td.bounds.empty() ? 1 : (USHORT)(td.bounds.size() > kMaxMsftArrayDims ? kMaxMsftArrayDims : td.bounds.size());
+        size_t need_arr = 8u + (size_t)nd * 8u;
+        if (!tt::try_vec_grow(seg_arr, seg_arr.size() + need_arr) || !tt::try_vec_grow(seg_td, seg_td.size() + 8u))
+            return (int32_t)(0x80000000u | (uint32_t)VT_VOID);
         int32_t aoff = (int32_t)seg_arr.size();
         ctl_put32(seg_arr, elem);
         ctl_put16(seg_arr, nd);

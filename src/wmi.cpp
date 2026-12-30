@@ -4346,13 +4346,13 @@ public:
             gs->pname = nullptr;
             LONG cim = gs->cim;
             if (hr == S_OK) {
-                size_t plen = 0;
-                if (pname && tt_safe_cwcsnlen(pname, 4096, &plen) && plen > 0) {
+                std::string pstr;
+                if (probe_wstr(pname, pstr, false)) {
                     if (!tt::try_vec_grow(props, props.size() + 1)) {
                         res = WBEM_E_OUT_OF_MEMORY;
                     } else {
                         prop p;
-                        p.name = u8(pname);
+                        p.name = std::move(pstr);
                         p.cim = cim ? cim : CIM_STRING;
                         p.null = true;
                         props.push_back(std::move(p));
@@ -4404,9 +4404,8 @@ public:
         if (out && !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
         if (in) *in = nullptr;
         if (out) *out = nullptr;
-        size_t nlen = 0;
-        if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen || flags != 0) return WBEM_E_INVALID_PARAMETER;
-        std::string mname = u8(name);
+        std::string mname;
+        if (flags != 0 || !probe_wstr(name, mname, false)) return WBEM_E_INVALID_PARAMETER;
         method_def snap;
         bool found = false;
         {
@@ -4422,8 +4421,8 @@ public:
     }
     HRESULT WINAPI PutMethod(LPCWSTR name, LONG flags, IWbemClassObject *in, IWbemClassObject *out) override
     {
-        size_t nlen = 0;
-        if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        std::string mname;
+        if (flags != 0 || !probe_wstr(name, mname, false)) return WBEM_E_INVALID_PARAMETER;
         LONG genus = 0;
         {
             ObjLock ol(this);
@@ -4436,7 +4435,7 @@ public:
         auto *st = new (std::nothrow) PutMethodState();
         if (!st) return WBEM_E_OUT_OF_MEMORY;
         refs.hold(st, PutMethodState::cleanup);
-        st->mname = u8(name);
+        st->mname = std::move(mname);
         if (in || out) {
             st->gs = static_cast<SigScratch *>(tt_heap_alloc(sizeof(SigScratch), true));
             if (!st->gs) return WBEM_E_OUT_OF_MEMORY;
@@ -4474,9 +4473,8 @@ public:
     }
     HRESULT WINAPI DeleteMethod(LPCWSTR name) override
     {
-        size_t nlen = 0;
-        if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen) return WBEM_E_INVALID_PARAMETER;
-        std::string mname = u8(name);
+        std::string mname;
+        if (!probe_wstr(name, mname, false)) return WBEM_E_INVALID_PARAMETER;
         ObjLock ol(this);
         if (o_.genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
         ensure_methods_locked();
@@ -4561,9 +4559,8 @@ public:
     {
         if (c && !tt_mem_writable(c, sizeof(*c))) return WBEM_E_INVALID_PARAMETER;
         if (c) *c = nullptr;
-        size_t nlen = 0;
-        if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen || !c) return WBEM_E_INVALID_PARAMETER;
-        std::string mname = u8(name);
+        std::string mname;
+        if (!c || !probe_wstr(name, mname, false)) return WBEM_E_INVALID_PARAMETER;
         std::string orig;
         bool found = false;
         {
@@ -4586,9 +4583,8 @@ public:
     {
         if (!name || !handle || !tt_mem_writable(handle, sizeof(*handle))) return WBEM_E_INVALID_PARAMETER;
         if (type && !tt_mem_writable(type, sizeof(*type))) return WBEM_E_INVALID_PARAMETER;
-        size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(name, 4096, &nlen) || nlen == 0) return WBEM_E_INVALID_PARAMETER;
-        std::string n = u8(name);
+        std::string n;
+        if (!probe_wstr(name, n, false)) return WBEM_E_INVALID_PARAMETER;
         if (is_system_prop(n)) return WBEM_E_NOT_FOUND;
         LONG h = 0, t = 0;
         bool found = false;
@@ -6076,9 +6072,8 @@ public:
         if (res) *res = nullptr;
         if (out) *out = nullptr;
         bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
-        size_t nlen = 0;
-        if ((!semisync && !out) || !ns || !tt_safe_cwcsnlen(ns, 4096, &nlen) || !nlen) return WBEM_E_INVALID_PARAMETER;
-        std::string n = u8(ns);
+        std::string n;
+        if ((!semisync && !out) || !ClassObject::probe_wstr(ns, n, false)) return WBEM_E_INVALID_PARAMETER;
         for (char &c : n) if (c == '/') c = '\\';
         size_t lead = n.find_first_not_of('\\');
         if (lead == std::string::npos) n.clear();
@@ -6145,7 +6140,7 @@ public:
         bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
         if (!semisync && !obj) return WBEM_E_INVALID_PARAMETER;
         size_t plen = 0;
-        if (path && !tt_safe_cwcsnlen(path, 4096, &plen)) return WBEM_E_INVALID_PARAMETER;
+        if (path && !tt_peek_len(path, &plen)) return WBEM_E_INVALID_PARAMETER;
         tt_set_last_error(0);
         ClassObject *co = nullptr;
         HRESULT hr;
@@ -6171,7 +6166,7 @@ public:
     {
         size_t plen = 0;
         if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
-        if (path && !tt_safe_cwcsnlen(path, 4096, &plen)) return WBEM_E_INVALID_PARAMETER;
+        if (path && !tt_peek_len(path, &plen)) return WBEM_E_INVALID_PARAMETER;
         tt::SelfPin<Services> self(this);
         ClassObject *co = nullptr;
         HRESULT hr;
@@ -6364,9 +6359,8 @@ public:
     {
         if (!e || !tt_mem_writable(e, sizeof(*e))) return WBEM_E_INVALID_PARAMETER;
         *e = nullptr;
-        size_t slen = 0;
-        if (superclass && !tt_safe_cwcsnlen(superclass, 4096, &slen)) return WBEM_E_INVALID_PARAMETER;
-        std::string sup = (superclass && slen) ? u8(superclass) : std::string();
+        std::string sup;
+        if (superclass && !ClassObject::probe_wstr(superclass, sup)) return WBEM_E_INVALID_PARAMETER;
         std::vector<object> objs;
         HRESULT hr = collect_class_defs(sup, flags, objs);
         if (hr != S_OK) {
@@ -6384,9 +6378,8 @@ public:
     HRESULT WINAPI CreateClassEnumAsync(BSTR superclass, LONG flags, IWbemContext *, IWbemObjectSink *sink) override
     {
         if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
-        size_t slen = 0;
-        if (superclass && !tt_safe_cwcsnlen(superclass, 4096, &slen)) return WBEM_E_INVALID_PARAMETER;
-        std::string sup = (superclass && slen) ? u8(superclass) : std::string();
+        std::string sup;
+        if (superclass && !ClassObject::probe_wstr(superclass, sup)) return WBEM_E_INVALID_PARAMETER;
         std::vector<object> objs;
         HRESULT hr = collect_class_defs(sup, flags, objs);
         deliver_async(sink, flags, hr, std::move(objs));
@@ -6424,18 +6417,19 @@ public:
     }
     HRESULT WINAPI CreateInstanceEnum(BSTR cls, LONG flags, IWbemContext *, IEnumWbemClassObject **e) override
     {
-        size_t clen = 0;
-        if (!e || !tt_mem_writable(e, sizeof(*e)) || !cls || !tt_safe_cwcsnlen(cls, 4096, &clen)) return WBEM_E_INVALID_PARAMETER;
+        if (!e || !tt_mem_writable(e, sizeof(*e))) return WBEM_E_INVALID_PARAMETER;
+        std::string cls_s;
+        if (!ClassObject::probe_wstr(cls, cls_s)) return WBEM_E_INVALID_PARAMETER;
         *e = nullptr;
-        query q; q.cls = u8(cls);
+        query q; q.cls = std::move(cls_s);
         TT_TRACE("wmi: instances of %s\n", q.cls.c_str());
         return run(q, flags, e);
     }
     HRESULT WINAPI CreateInstanceEnumAsync(BSTR cls, LONG flags, IWbemContext *, IWbemObjectSink *sink) override
     {
-        size_t clen = 0;
-        if (!sink || !tt_probe_com_iface(sink, 5, true) || !cls || !tt_safe_cwcsnlen(cls, 4096, &clen)) return WBEM_E_INVALID_PARAMETER;
-        query q; q.cls = u8(cls);
+        std::string cls_s;
+        if (!sink || !tt_probe_com_iface(sink, 5, true) || !ClassObject::probe_wstr(cls, cls_s)) return WBEM_E_INVALID_PARAMETER;
+        query q; q.cls = std::move(cls_s);
         TT_TRACE("wmi: instances async of %s\n", q.cls.c_str());
         std::vector<object> objs;
         HRESULT hr = run_objects(q, objs);
@@ -6464,7 +6458,7 @@ public:
     {
         std::u16string lang_u16;
         if (!e || !tt_mem_writable(e, sizeof(*e)) ||
-            !lang || !tt_read_guest_wstr(lang, lang_u16, 4096) || lang_u16.empty())
+            !lang || !tt_peek_guest_wstr(lang, lang_u16) || lang_u16.empty())
             return WBEM_E_INVALID_PARAMETER;
         std::string t;
         WqlProbe tp = probe_wql_text(text, t);
@@ -6491,7 +6485,7 @@ public:
     {
         std::u16string lang_u16;
         if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
-        if (lang && !tt_read_guest_wstr(lang, lang_u16, 4096)) return WBEM_E_INVALID_PARAMETER;
+        if (lang && !tt_peek_guest_wstr(lang, lang_u16)) return WBEM_E_INVALID_PARAMETER;
         std::string t;
         WqlProbe tp = probe_wql_text(text, t);
         if (tp == WqlProbe::BadPtr) return WBEM_E_INVALID_PARAMETER;
@@ -6508,7 +6502,7 @@ public:
     {
         std::u16string lang_u16;
         if (!e || !tt_mem_writable(e, sizeof(*e)) ||
-            !lang || !tt_read_guest_wstr(lang, lang_u16, 4096) || lang_u16.empty())
+            !lang || !tt_peek_guest_wstr(lang, lang_u16) || lang_u16.empty())
             return WBEM_E_INVALID_PARAMETER;
         *e = nullptr;
         constexpr LONG kReqFlags = WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY;
@@ -6539,7 +6533,7 @@ public:
     {
         std::u16string lang_u16;
         if (!sink || !tt_probe_com_iface(sink, 5, true) ||
-            !lang || !tt_read_guest_wstr(lang, lang_u16, 4096) || lang_u16.empty())
+            !lang || !tt_peek_guest_wstr(lang, lang_u16) || lang_u16.empty())
             return WBEM_E_INVALID_PARAMETER;
         std::string t;
         WqlProbe tp = probe_wql_text(text, t);
@@ -7106,7 +7100,7 @@ public:
                     if (v.vt != VT_BSTR) {
                         rc = 87; /* ERROR_INVALID_PARAMETER */
                     } else if (v.bstrVal) {
-                        if (!tt_safe_cwcsnlen(v.bstrVal, 4096, &dlen)) {
+                        if (!tt_peek_len(v.bstrVal, &dlen)) {
                             rc = 87;
                         } else if (dlen > 0) {
                             WCHAR c0 = v.bstrVal[0];
@@ -7282,7 +7276,7 @@ public:
         if (out && !tt_poke(out, (IWbemClassObject *)nullptr)) return WBEM_E_INVALID_PARAMETER;
         if (res && !tt_poke(res, (IWbemCallResult *)nullptr)) return WBEM_E_INVALID_PARAMETER;
         size_t plen = 0, mlen = 0;
-        if (!path || !method || !tt_safe_cwcsnlen(path, 4096, &plen) || !tt_safe_cwcsnlen(method, 4096, &mlen) || !plen || !mlen)
+        if (!path || !method || !tt_peek_len(path, &plen) || !tt_peek_len(method, &mlen) || !plen || !mlen)
             return WBEM_E_INVALID_PARAMETER;
         tt::SelfPin<Services> self(this);
         ClassObject *co = nullptr;
@@ -7309,7 +7303,7 @@ public:
     {
         size_t plen = 0, mlen = 0;
         if (!sink || !tt_probe_com_iface(sink, 5, true) || !path || !method ||
-            !tt_safe_cwcsnlen(path, 4096, &plen) || !tt_safe_cwcsnlen(method, 4096, &mlen) || !plen || !mlen)
+            !tt_peek_len(path, &plen) || !tt_peek_len(method, &mlen) || !plen || !mlen)
             return WBEM_E_INVALID_PARAMETER;
         if (in_params && !tt_probe_com_iface(in_params, 5, true)) return WBEM_E_INVALID_PARAMETER;
         tt::SelfPin<Services> self(this);

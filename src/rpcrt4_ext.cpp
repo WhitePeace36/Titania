@@ -166,6 +166,8 @@ struct AsyncCall {
     HANDLE apc_thread = nullptr;
     tt::Ref apc_thread_obj;
     void *ndr_state = nullptr;
+    enum DispatchState : uint8_t { DS_PENDING = 0, DS_GO = 1, DS_ABORT = 2 };
+    uint8_t dispatch_state = DS_PENDING;
     bool worker_done = false;
     bool completing = false;
     bool notifying = false;
@@ -180,6 +182,11 @@ struct AsyncCall {
     AsyncCall *retired_next = nullptr;
     ~AsyncCall()
     {
+        if (ndr_state) {
+            void *ns = ndr_state;
+            ndr_state = nullptr;
+            ndr::tt_ndr_async_client_finish(ns, RPC_S_CALL_CANCELLED_, 0, nullptr, 0, nullptr);
+        }
         if (cancel_fd[0] >= 0) close(cancel_fd[0]);
         if (cancel_fd[1] >= 0) close(cancel_fd[1]);
         if (apc_thread) tt_handle_close_if(apc_thread, apc_thread_obj.get());
@@ -240,6 +247,22 @@ void async_one_ref_unwind(void *arg)
     }
     if (del) async_retire_push(c);
 }
+/* at_end=true unwind path for tt_rpc_async_dispatch before DS_GO handoff: PlainLock-only, always retires */
+void async_dispatch_unwind(void *arg)
+{
+    AsyncCall *c = (AsyncCall *)arg;
+    if (!c) return;
+    bool del = false;
+    {
+        tt::PlainLock l(c->lock);
+        if (c->dispatch_state == AsyncCall::DS_PENDING) {
+            c->dispatch_state = AsyncCall::DS_ABORT;
+            pthread_cond_broadcast(&c->cv);
+        }
+        del = (--c->refs == 0);
+    }
+    if (del) async_retire_push(c);
+}
 /* at_end=true unwind path: PlainLock-only, zero delete/allocation during tt_unwind_ending */
 void async_worker_unwind(void *arg)
 {
@@ -267,6 +290,30 @@ DWORD WINAPI async_recv_worker(void *p)
     AsyncCall *ac = (AsyncCall *)p;
     if (!ac) return 0;
     tt::UnwindUndo worker_undo(ac, async_worker_unwind, /*at_end=*/true);
+    bool aborted = false;
+    {
+        tt::ScopedLock l(ac->lock);
+        while (ac->dispatch_state == AsyncCall::DS_PENDING &&
+               !tt_process_is_shutting_down() && !tt_process_only_exiter())
+            tt_cond_wait_look(&ac->cv, &ac->lock);
+        aborted = (ac->dispatch_state != AsyncCall::DS_GO);
+    }
+    if (aborted) {
+        bool del = false;
+        {
+            tt::NoStop ns;
+            {
+                tt::ScopedLock l(ac->lock);
+                ac->worker_done = true;
+                pthread_cond_broadcast(&ac->cv);
+                del = (--ac->refs == 0);
+                worker_undo.end();
+            }
+        }
+        if (del) delete ac;
+        async_drain_retired();
+        return 0;
+    }
     DWORD fault = 0;
     DWORD wst = tt_rpc_async_recv(&ac->conn, ac->cancel_fd[0], &ac->reply_buf, &ac->reply_len, &fault);
     RPC_ASYNC_STATE_ *as = nullptr;
@@ -304,9 +351,9 @@ DWORD WINAPI async_recv_worker(void *p)
         pthread_cond_broadcast(&ac->cv);
     }
     async_notify_snap(as, ntype, nu, 0, apc_th);
+    bool del = false;
     {
         tt::NoStop ns;
-        bool del = false;
         {
             tt::ScopedLock l(ac->lock);
             ac->notifying = false;
@@ -314,8 +361,8 @@ DWORD WINAPI async_recv_worker(void *p)
             del = (--ac->refs == 0);
             worker_undo.end();
         }
-        if (del) delete ac;
     }
+    if (del) delete ac;
     async_drain_retired();
     return 0;
 }
@@ -540,77 +587,70 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
     DWORD st = ndr::tt_ndr_async_client_start(desc, types, f, frame, varargs, &ac->ndr_state, &ac->conn);
     if (st) { delete ac; return st; }
     ac->as = as;
-    /* Keep g_async_calls publish, guest RPC_ASYNC_STATE writes, and worker spawn atomic w.r.t.
-     * TerminateThread; on failure drop refs via async_call_unref (never raw delete ac). */
-    HANDLE th = nullptr;
-    bool inserted = false;
-    bool oom = false;
-    bool poke_ok = false;
-    bool rollback_erased = false;
-    {
-        tt::NoSuspend ns;
-        {
-            tt::ScopedLock l(g_rpc_ext_lock);
-            if (g_async_calls.find(as) != g_async_calls.end()) {
-                inserted = false;
-            } else if (!rpc_map_can_insert(g_async_calls, 64u)) {
-                oom = true;
-            } else {
-                inserted = g_async_calls.emplace(as, ac).second;
-            }
-        }
-        if (inserted) {
-            poke_ok = tt_poke(&as->Lock, (LONG)0) &&
-                      tt_poke(&as->Event, 0) &&
-                      tt_poke(&as->Reserved[0], (LONG_PTR)0) &&
-                      tt_poke(&as->Reserved[1], ASYNC_ST_PENDING) &&
-                      tt_poke(&as->Reserved[2], (LONG_PTR)sizeof(DWORD)) &&
-                      tt_poke(&as->RuntimeInfo, (void *)ac);
-            if (poke_ok) {
-                DWORD err = 0;
-                th = tt_thread_create_internal(128 << 10, async_recv_worker, ac, 0, nullptr, &err);
-            }
-            if (th) {
-                if (tt::Ref ho = tt::handle(th, TT_OBJ_THREAD)) tt_handle_close_if(th, ho.get());
-            } else {
-                {
-                    tt::ScopedLock l(g_rpc_ext_lock);
-                    auto it = g_async_calls.find(as);
-                    if (it != g_async_calls.end() && it->second == ac) {
-                        g_async_calls.erase(it);
-                        rollback_erased = true;
-                    }
-                }
-                void *nul = nullptr;
-                tt_poke(&as->RuntimeInfo, nul);
-                tt_poke(&as->Reserved[1], (LONG_PTR)0);
-                {
-                    tt::ScopedLock al(ac->lock);
-                    ac->wire_st = poke_ok ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
-                    ac->fault = 0;
-                    ac->completing = true;
-                    ac->worker_done = true;
-                    pthread_cond_broadcast(&ac->cv);
-                }
-            }
-        }
-    }
-    if (oom || !inserted) {
-        ndr::tt_ndr_async_client_finish(ac->ndr_state, oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ASYNC_HANDLE, 0, nullptr, 0, nullptr);
-        ac->ndr_state = nullptr;
-        delete ac;
-        return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ASYNC_HANDLE;
-    }
+    /* Gate worker on dispatch_state (DS_PENDING -> DS_GO/DS_ABORT) so thread creation, handle close,
+     * and guest pokes run outside tt_nosuspend >= 1 while TerminateThread cleanly aborts & retires ac
+     * with zero unpublished g_async_calls entry or hung cv waiter. */
+    tt::UnwindUndo dispatch_undo(ac, async_dispatch_unwind, /*at_end=*/true);
+    DWORD err = 0;
+    HANDLE th = tt_thread_create_internal(128 << 10, async_recv_worker, ac, 0, nullptr, &err);
     if (!th) {
-        DWORD fail_st = poke_ok ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
-        if (rollback_erased) {
-            void *ndr_st = ac->ndr_state;
-            ac->ndr_state = nullptr;
-            if (ndr_st) ndr::tt_ndr_async_client_finish(ndr_st, fail_st, 0, nullptr, 0, nullptr);
-            async_call_unref(ac); /* drop map's ref */
+        {
+            tt::NoStop ns;
+            dispatch_undo.held(nullptr);
+            dispatch_undo.end();
         }
-        async_call_unref(ac); /* drop worker's ref (worker never started) */
-        return fail_st;
+        void *ndr_st = ac->ndr_state;
+        ac->ndr_state = nullptr;
+        if (ndr_st) ndr::tt_ndr_async_client_finish(ndr_st, RPC_S_OUT_OF_MEMORY_, 0, nullptr, 0, nullptr);
+        delete ac;
+        return RPC_S_OUT_OF_MEMORY_;
+    }
+    if (tt::Ref ho = tt::handle(th, TT_OBJ_THREAD)) tt_handle_close_if(th, ho.get());
+    bool poke_ok = tt_poke(&as->Lock, (LONG)0) &&
+                   tt_poke(&as->Event, 0) &&
+                   tt_poke(&as->Reserved[0], (LONG_PTR)0) &&
+                   tt_poke(&as->Reserved[1], ASYNC_ST_PENDING) &&
+                   tt_poke(&as->Reserved[2], (LONG_PTR)sizeof(DWORD)) &&
+                   tt_poke(&as->RuntimeInfo, (void *)ac);
+    bool inserted = false;
+    bool dup = false;
+    bool oom = false;
+    if (poke_ok) {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        if (g_async_calls.find(as) != g_async_calls.end()) {
+            dup = true;
+        } else if (!rpc_map_can_insert(g_async_calls, 64u)) {
+            oom = true;
+        } else {
+            inserted = g_async_calls.emplace(as, ac).second;
+            if (inserted) {
+                tt::NoStop ns;
+                tt::ScopedLock al(ac->lock);
+                ac->dispatch_state = AsyncCall::DS_GO;
+                pthread_cond_broadcast(&ac->cv);
+                dispatch_undo.held(nullptr);
+                dispatch_undo.end();
+            }
+        }
+    }
+    if (!inserted) {
+        if (!dup) {
+            void *nul = nullptr;
+            tt_poke(&as->RuntimeInfo, nul);
+            tt_poke(&as->Reserved[1], (LONG_PTR)0);
+        }
+        bool del = false;
+        {
+            tt::NoStop ns;
+            dispatch_undo.held(nullptr);
+            dispatch_undo.end();
+            tt::ScopedLock al(ac->lock);
+            ac->dispatch_state = AsyncCall::DS_ABORT;
+            pthread_cond_broadcast(&ac->cv);
+            del = (--ac->refs == 0);
+        }
+        if (del) delete ac;
+        return !poke_ok ? RPC_S_INVALID_ARG : (oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ASYNC_HANDLE);
     }
     return 0;
 }
@@ -688,11 +728,14 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
             }
         }
         if (pending) {
+            bool del = false;
             {
                 tt::NoStop ns;
                 lookup_undo.end();
-                async_call_unref(ac);
+                tt::ScopedLock l(ac->lock);
+                del = (--ac->refs == 0);
             }
+            if (del) delete ac;
             async_drain_retired();
             return RPC_S_ASYNC_CALL_PENDING_;
         }
@@ -704,11 +747,14 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
             if (it != g_async_calls.end() && it->second == ac) { g_async_calls.erase(it); map_undo.held(ac); claimed = true; }
         }
         if (!claimed) {
+            bool del = false;
             {
                 tt::NoStop ns;
                 lookup_undo.end();
-                async_call_unref(ac);
+                tt::ScopedLock l(ac->lock);
+                del = (--ac->refs == 0);
             }
+            if (del) delete ac;
             async_drain_retired();
             return 1915;
         }
@@ -724,18 +770,18 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
         void *null_rt = nullptr;
         bool ok_sig = tt_poke_copy((BYTE *)as + offsetof(RPC_ASYNC_STATE_, Signature), &zero_sig, sizeof zero_sig);
         bool ok_rt = tt_poke_copy((BYTE *)as + offsetof(RPC_ASYNC_STATE_, RuntimeInfo), &null_rt, sizeof null_rt);
+        bool del = false;
         {
             tt::NoStop ns;
             map_undo.end();
             lookup_undo.end();
-            bool del = false;
             {
                 tt::ScopedLock l(ac->lock);
                 ac->refs -= 2;
                 del = (ac->refs == 0);
             }
-            if (del) delete ac;
         }
+        if (del) delete ac;
         async_drain_retired();
         if (!ok_sig || !ok_rt) return RPC_S_INVALID_ASYNC_HANDLE;
         return st;
@@ -3669,20 +3715,20 @@ static WINAPI HANDLE tt_I_RpcTransGetThreadEvent(void)
     if (!t_trans_event.ev) {
         auto *s = new (std::nothrow) TransEventSlot();
         if (!s) return nullptr;
+        auto fn = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
+        HANDLE h = fn ? fn(nullptr, TRUE, FALSE, nullptr) : nullptr;
+        if (!h) {
+            delete s;
+            return nullptr;
+        }
+        tt::Ref obj = tt::handle(h, TT_OBJ_EVENT);
+        if (!obj) {
+            delete s;
+            return nullptr;
+        }
         bool mark_hook = false;
         {
             tt::NoSuspend ns;
-            auto fn = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
-            HANDLE h = fn ? fn(nullptr, TRUE, FALSE, nullptr) : nullptr;
-            if (!h) {
-                delete s;
-                return nullptr;
-            }
-            tt::Ref obj = tt::handle(h, TT_OBJ_EVENT);
-            if (!obj) {
-                delete s;
-                return nullptr;
-            }
             tt_thread *me = tt_thread_has_teb() ? tt_current() : nullptr;
             if (me) tt_thread_ref(me);
             uint64_t ser = me ? me->serial : ((uint64_t)(uintptr_t)pthread_self() | (1ull << 63));

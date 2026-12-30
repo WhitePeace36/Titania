@@ -2735,7 +2735,6 @@ subclass_chain *retired_chains = nullptr;
 void drain_retired_chains()
 {
     if (__builtin_expect(!__atomic_load_n(&retired_chains, __ATOMIC_ACQUIRE), 1)) return;
-    tt::NoStop ns;
     subclass_chain *list = __atomic_exchange_n(&retired_chains, (subclass_chain *)nullptr, __ATOMIC_ACQ_REL);
     while (list) {
         subclass_chain *next = list->next_retired;

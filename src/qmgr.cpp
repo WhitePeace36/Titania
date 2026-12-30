@@ -26,6 +26,7 @@
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/host_io.h"
 #include "util/keep_errno.h"
 #include "util/try_alloc.h"
@@ -2551,7 +2552,7 @@ static TransferError receive_upload_reply(Transfer &t, const std::u16string &bas
 
 static bool bits_sid_valid(const std::u16string &s)
 {
-    if (s.empty() || s.size() > 1024) return false;
+    if (s.empty()) return false;
     for (char16_t c : s)
         if (c < 0x20 || c == 0x7F) return false;
     return true;
@@ -3419,7 +3420,7 @@ static WINAPI void tt_qmgr_ServiceMain(DWORD argc, LPWSTR *argv)
     const WCHAR *name = (const WCHAR *)u"BITS";
     if (argc) {
         size_t n = 0;
-        if (!argv || !tt_mem_readable(argv, sizeof(*argv)) || !argv[0] || !tt_safe_cwcsnlen(argv[0], 256, &n) || !n)
+        if (!argv || !tt_mem_readable(argv, sizeof(*argv)) || !argv[0] || !tt_peek_len(argv[0], &n) || !n)
             return;
         name = argv[0];
     }
