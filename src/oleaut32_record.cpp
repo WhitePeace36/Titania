@@ -559,20 +559,33 @@ struct Build {
     std::vector<IRecordInfo *> subs;
     std::vector<RecordInfo *> recs;
     std::vector<ITypeInfo *> refs;
-    ~Build()
+    ~Build() = default;
+    static void destroy(void *p)
     {
-        while (!vars.empty()) {
-            HeldVar x = vars.back(); vars.pop_back();
-            if (tt_probe_com_slots(x.ti, { 21 }, false)) { tt::AppCall app; x.ti->ReleaseVarDesc(x.vd); }
+        auto *self = static_cast<Build *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->vars.empty()) {
+                HeldVar x = self->vars.back(); self->vars.pop_back();
+                if (tt_probe_com_slots(x.ti, { 21 }, false)) { tt::AppCall app; x.ti->ReleaseVarDesc(x.vd); }
+            }
+            while (!self->attrs.empty()) {
+                HeldAttr x = self->attrs.back(); self->attrs.pop_back();
+                if (tt_probe_com_slots(x.ti, { 19 }, false)) { tt::AppCall app; x.ti->ReleaseTypeAttr(x.a); }
+            }
+            while (!self->subs.empty()) { auto *s = self->subs.back(); self->subs.pop_back(); tt::com_release_safe(s); }
+            while (!self->recs.empty()) { auto *r = self->recs.back(); self->recs.pop_back(); r->Release(); }
+            while (!self->refs.empty()) { auto *t = self->refs.back(); self->refs.pop_back(); tt::com_release_safe(t); }
+            while (!self->done.empty()) {
+                auto it = self->done.begin();
+                IRecordInfo *ri = it->second;
+                self->done.erase(it);
+                if (ri) ri->Release();
+            }
+            rearm.end();
         }
-        while (!attrs.empty()) {
-            HeldAttr x = attrs.back(); attrs.pop_back();
-            if (tt_probe_com_slots(x.ti, { 19 }, false)) { tt::AppCall app; x.ti->ReleaseTypeAttr(x.a); }
-        }
-        while (!subs.empty()) { auto *s = subs.back(); subs.pop_back(); tt::com_release_safe(s); }
-        while (!recs.empty()) { auto *r = recs.back(); recs.pop_back(); r->Release(); }
-        while (!refs.empty()) { auto *t = refs.back(); refs.pop_back(); tt::com_release_safe(t); }
-        for (auto &d : done) d.second->Release();
+        delete self;
     }
 };
 HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth);
@@ -764,11 +777,13 @@ extern "C" WINAPI HRESULT tt_GetRecordInfoFromTypeInfo(ITypeInfo *ti, IRecordInf
     if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IRecordInfo *)nullptr)) return E_POINTER;
     Build *b = new (std::nothrow) Build();
     if (!b) return E_OUTOFMEMORY;
-    tt::UnwindUndo b_undo(static_cast<void *>(b), [](void *p) { delete static_cast<Build *>(p); });
+    tt::UnwindUndo b_undo(static_cast<void *>(b), Build::destroy);
     IRecordInfo *res = nullptr;
     HRESULT hr = make(*b, ti, &res, 0);
+    tt::UnwindUndo res_u(res, [](void *p) { if (p && !tt_unwind_ending) static_cast<IRecordInfo *>(p)->Release(); });
     b_undo.end();
-    delete b;
+    Build::destroy(b);
+    res_u.end();
     if (hr >= 0 && !tt_poke(out, res)) {
         if (res) res->Release();
         return E_POINTER;

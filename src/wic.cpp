@@ -3702,7 +3702,7 @@ static bool wic_writer_header(const GUID &container, tt::IUnknown *w, IWICPersis
     HRESULT hr;
     { asm volatile("" : "+m"(iid)); tt::AppCall app; hr = w->QueryInterface(iid, (void **)&mw); }
     if (FAILED(hr) || !mw) return false;
-    tt::UnwindUndo mw_undo(mw, [](void *p) { tt::com_release_safe((IWICMetadataWriter_ *)p); });
+    tt::UnwindUndo mw_undo(mw, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe((IWICMetadataWriter_ *)p); });
     tt::IUnknown *hi = nullptr;
     if (tt_probe_com_slots(mw, { 4 })) {
         tt::AppCall app;
@@ -3710,8 +3710,11 @@ static bool wic_writer_header(const GUID &container, tt::IUnknown *w, IWICPersis
     } else {
         hr = E_FAIL;
     }
+    tt::UnwindUndo hi_early(hi, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe((tt::IUnknown *)p); });
     mw_undo.end();
     tt::com_release_safe(mw);
+    hi_early.end();
+    if (FAILED(hr) && hi) { tt::com_release_safe(hi); hi = nullptr; }
     if ((FAILED(hr) || !hi) && ps && tt_probe_com_slots(ps, { 3 })) {
         GUID clsid = {};
         HRESULT chr;
@@ -3723,14 +3726,14 @@ static bool wic_writer_header(const GUID &container, tt::IUnknown *w, IWICPersis
     }
     if (!hi) return false;
     if (!tt_probe_com_slots(hi, { 0 })) return false;
-    tt::UnwindUndo hi_undo(hi, [](void *p) { tt::com_release_safe((tt::IUnknown *)p); });
+    tt::UnwindUndo hi_undo(hi, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe((tt::IUnknown *)p); });
     IWICMetadataWriterInfo_ *wi = nullptr;
     iid = IID_IWICMetadataWriterInfo;
     { asm volatile("" : "+m"(iid)); tt::AppCall app; hr = hi->QueryInterface(iid, (void **)&wi); }
+    tt::UnwindUndo wi_undo(wi, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe((IWICMetadataWriterInfo_ *)p); });
     hi_undo.end();
     tt::com_release_safe(hi);
-    if (FAILED(hr) || !wi) return false;
-    tt::UnwindUndo wi_undo(wi, [](void *p) { tt::com_release_safe((IWICMetadataWriterInfo_ *)p); });
+    if (FAILED(hr) || !wi) { wi_undo.end(); if (wi) tt::com_release_safe(wi); return false; }
     if (!tt_probe_com_slots(wi, { 18 })) { wi_undo.end(); tt::com_release_safe(wi); return false; }
     UINT need = 0;
     { tt::AppCall app; hr = wi->GetHeader(&container, 0, nullptr, &need); }

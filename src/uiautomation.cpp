@@ -1096,7 +1096,7 @@ UiaReserved g_uia_mixed, g_uia_not_supported;
 pthread_mutex_t g_uia_lock = PTHREAD_MUTEX_INITIALIZER;
 LONG g_event_listener_count = 0;
 
-static void uia_unwind_release(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+static void uia_unwind_release(void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 
 /* Host-side atomically refcounted wrapper around IRawElementProviderSimple_ so
  * g_uia_lock can safely clone/detach references with pure atomic ops (zero guest COM calls under lock). */
@@ -7070,7 +7070,13 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
     }
 
     /* a provider may raise: its references, the variants and the nodes go back (heap-boxed: no stack pointers in CallRefs) */
-    auto var_drop = [](void *v) { auto *x = static_cast<VARIANT *>(v); tt_VariantClear(x); delete x; };
+    auto var_drop = [](void *v) {
+        if (!v) return;
+        auto *x = static_cast<VARIANT *>(v);
+        VARIANT tmp = *x;
+        delete x;
+        if (!tt_unwind_ending) tt_VariantClear(&tmp);
+    };
     tt::CallRefs refs;
     refs.hold(prov, uia_unwind_release);
     refs.hold(nc_p, uia_unwind_release);
@@ -8626,16 +8632,16 @@ public:
         IRawElementProviderFragment_ *pfrag = nullptr;
         HRESULT hr = E_FAIL;
         if (tt_probe_com_slots(frag, {3})) { tt::AppCall app; hr = frag->Navigate(Nav_Parent, &pfrag); }
+        tt::UnwindUndo pf_u(pfrag, uia_unwind_release);
         f_u.end();
         tt::com_release_safe(frag);
-        if (hr != S_OK || !pfrag) return S_FALSE;
-        tt::UnwindUndo pf_u(pfrag, uia_unwind_release);
+        if (hr != S_OK || !pfrag) { pf_u.end(); if (pfrag) tt::com_release_safe(pfrag); return S_FALSE; }
         IRawElementProviderSimple_ *psimp = nullptr;
         HRESULT qhr = uia_qi_local(pfrag, IID_IRawElementProviderSimple_, &psimp);
+        tt::UnwindUndo ps_u(psimp, uia_unwind_release);
         pf_u.end();
         tt::com_release_safe(pfrag);
-        if (qhr != S_OK || !psimp) return S_FALSE;
-        tt::UnwindUndo ps_u(psimp, uia_unwind_release);
+        if (qhr != S_OK || !psimp) { ps_u.end(); if (psimp) tt::com_release_safe(psimp); return S_FALSE; }
         bool attached = uia_provider_has_host_or_root(psimp);
         auto *wrap = new (std::nothrow) UiaProviderIAccessible(psimp, attached);
         tt::UnwindUndo wrap_u(static_cast<IUnknown *>(wrap), uia_unwind_release);
@@ -8661,8 +8667,10 @@ public:
         IRawElementProviderFragment_ *cur = nullptr;
         HRESULT nhr = E_FAIL;
         if (tt_probe_com_slots(frag, {3})) { tt::AppCall app; nhr = frag->Navigate(Nav_FirstChild, &cur); }
+        tt::UnwindUndo cur_u(cur, uia_unwind_release);
         f_u.end();
         tt::com_release_safe(frag);
+        cur_u.end();
         if (nhr != S_OK) { if (cur) tt::com_release_safe(cur); cur = nullptr; }
         tt::Box<std::unordered_set<uintptr_t>> seen;
         if (!seen) { if (cur) tt::com_release_safe(cur); return E_OUTOFMEMORY; }
@@ -8676,8 +8684,10 @@ public:
             HRESULT shr = E_FAIL;
             tt::UnwindUndo c_u(cur, uia_unwind_release);
             if (tt_probe_com_slots(cur, {3})) { tt::AppCall app; shr = cur->Navigate(Nav_NextSibling, &next); }
+            tt::UnwindUndo next_u(next, uia_unwind_release);
             c_u.end();
             tt::com_release_safe(cur);
+            next_u.end();
             if (shr != S_OK) { if (next) tt::com_release_safe(next); next = nullptr; }
             cur = next;
         }
@@ -8701,8 +8711,10 @@ public:
         IRawElementProviderFragment_ *cur = nullptr;
         HRESULT nhr = E_FAIL;
         if (tt_probe_com_slots(frag, {3})) { tt::AppCall app; nhr = frag->Navigate(Nav_FirstChild, &cur); }
+        tt::UnwindUndo cur_u(cur, uia_unwind_release);
         f_u.end();
         tt::com_release_safe(frag);
+        cur_u.end();
         if (nhr != S_OK) { if (cur) tt::com_release_safe(cur); cur = nullptr; }
         tt::Box<std::unordered_set<uintptr_t>> seen;
         if (!seen) { if (cur) tt::com_release_safe(cur); return E_OUTOFMEMORY; }
@@ -8716,8 +8728,10 @@ public:
             HRESULT shr = E_FAIL;
             tt::UnwindUndo c_u(cur, uia_unwind_release);
             if (tt_probe_com_slots(cur, {3})) { tt::AppCall app; shr = cur->Navigate(Nav_NextSibling, &next); }
+            tt::UnwindUndo next_u(next, uia_unwind_release);
             c_u.end();
             tt::com_release_safe(cur);
+            next_u.end();
             if (shr != S_OK) {
                 if (next) tt::com_release_safe(next);
                 next = nullptr;
@@ -8739,10 +8753,10 @@ public:
         tt::UnwindUndo c_u(cur, uia_unwind_release);
         IRawElementProviderSimple_ *psimp = nullptr;
         HRESULT qhr = uia_qi_local(cur, IID_IRawElementProviderSimple_, &psimp);
+        tt::UnwindUndo ps_u(psimp, uia_unwind_release);
         c_u.end();
         tt::com_release_safe(cur);
-        if (qhr != S_OK || !psimp) return S_FALSE;
-        tt::UnwindUndo ps_u(psimp, uia_unwind_release);
+        if (qhr != S_OK || !psimp) { ps_u.end(); if (psimp) tt::com_release_safe(psimp); return S_FALSE; }
         bool attached = uia_provider_has_host_or_root(psimp);
         auto *wrap = new (std::nothrow) UiaProviderIAccessible(psimp, attached);
         tt::UnwindUndo wrap_u(static_cast<IUnknown *>(wrap), uia_unwind_release);
@@ -9169,10 +9183,14 @@ static HRESULT wrap_tr_handle(ITextRangeProvider_ *trp, void **out)
     return S_OK;
 }
 
+static void uia_unwind_sa_destroy(void *p) { if (p && !tt_unwind_ending) sa_destroy(static_cast<SAFEARRAY *>(p)); }
+
 static HRESULT wrap_node_handle(IRawElementProviderSimple_ *raw, void **out)
 {
     if (!raw) { *out = nullptr; return S_OK; }
+    tt::UnwindUndo raw_u(raw, uia_unwind_release);
     HRESULT hr = tt_UiaNodeFromProvider(raw, out);
+    raw_u.end();
     tt::com_release_safe(raw);
     return hr;
 }
@@ -9351,7 +9369,9 @@ static WINAPI HRESULT tt_GridPattern_GetItem(void *hobj, int row, int col, void 
     tt::UnwindUndo u(p, uia_unwind_release);
     IRawElementProviderSimple_ *raw = nullptr;
     { tt::AppCall app; hr = p->GetItem(row, col, &raw); }
+    tt::UnwindUndo raw_u(raw, uia_unwind_release);
     u.end(); tt::com_release_safe(p);
+    raw_u.end();
     if (hr < 0) { tt::com_release_safe(raw); return hr; }
     return wrap_node_handle(raw, pResult);
 }
@@ -9379,8 +9399,10 @@ static WINAPI HRESULT tt_ItemContainerPattern_FindItemByProperty(void *hobj, voi
     tt::UnwindUndo u(p, uia_unwind_release);
     IRawElementProviderSimple_ *found = nullptr;
     { tt::AppCall app; hr = p->FindItemByProperty(start_p, propId, val, &found); }
+    tt::UnwindUndo found_u(found, uia_unwind_release);
     u.end(); tt::com_release_safe(p);
     su.end(); tt::com_release_safe(start_p);
+    found_u.end();
     if (hr < 0) { tt::com_release_safe(found); return hr; }
     return wrap_node_handle(found, pFound);
 }
@@ -9404,8 +9426,11 @@ static WINAPI HRESULT tt_LegacyIAccessiblePattern_GetIAccessible(void *hobj, voi
     tt::UnwindUndo u(p, uia_unwind_release);
     IAccessible_uia_ *acc = nullptr;
     { tt::AppCall app; hr = p->GetIAccessible(&acc); }
+    tt::UnwindUndo acc_u(acc, uia_unwind_release);
     u.end(); tt::com_release_safe(p);
-    if (hr >= 0 && !uia_poke(ppAccessible, (void *)acc)) { tt::com_release_safe(acc); return E_POINTER; }
+    acc_u.end();
+    if (hr < 0) { tt::com_release_safe(acc); return hr; }
+    if (!uia_poke(ppAccessible, (void *)acc)) { tt::com_release_safe(acc); return E_POINTER; }
     return hr;
 }
 static WINAPI HRESULT tt_LegacyIAccessiblePattern_Select(void *hobj, LONG flagsSelect)
@@ -9552,7 +9577,9 @@ static WINAPI HRESULT tt_TextPattern_GetSelection(void *hobj, SAFEARRAY **pRetVa
     tt::UnwindUndo u(p, uia_unwind_release);
     SAFEARRAY *raw = nullptr;
     { tt::AppCall app; hr = p->GetSelection(&raw); }
+    tt::UnwindUndo raw_u(raw, uia_unwind_sa_destroy);
     u.end(); tt::com_release_safe(p);
+    raw_u.end();
     if (hr < 0) { if (raw) sa_destroy(raw); return hr; }
     return wrap_tr_safearray(raw, pRetVal);
 }
@@ -9566,7 +9593,9 @@ static WINAPI HRESULT tt_TextPattern_GetVisibleRanges(void *hobj, SAFEARRAY **pR
     tt::UnwindUndo u(p, uia_unwind_release);
     SAFEARRAY *raw = nullptr;
     { tt::AppCall app; hr = p->GetVisibleRanges(&raw); }
+    tt::UnwindUndo raw_u(raw, uia_unwind_sa_destroy);
     u.end(); tt::com_release_safe(p);
+    raw_u.end();
     if (hr < 0) { if (raw) sa_destroy(raw); return hr; }
     return wrap_tr_safearray(raw, pRetVal);
 }
@@ -9585,8 +9614,10 @@ static WINAPI HRESULT tt_TextPattern_RangeFromChild(void *hobj, void *hnodeChild
     tt::UnwindUndo u(p, uia_unwind_release);
     ITextRangeProvider_ *trp = nullptr;
     { tt::AppCall app; hr = p->RangeFromChild(child_p, &trp); }
+    tt::UnwindUndo trp_u(trp, uia_unwind_release);
     u.end(); tt::com_release_safe(p);
     cu.end(); tt::com_release_safe(child_p);
+    trp_u.end();
     if (hr < 0) { tt::com_release_safe(trp); return hr; }
     return wrap_tr_handle(trp, pRetVal);
 }
@@ -9600,7 +9631,9 @@ static WINAPI HRESULT tt_TextPattern_RangeFromPoint(void *hobj, UiaPoint_ point,
     tt::UnwindUndo u(p, uia_unwind_release);
     ITextRangeProvider_ *trp = nullptr;
     { tt::AppCall app; hr = p->RangeFromPoint(point, &trp); }
+    tt::UnwindUndo trp_u(trp, uia_unwind_release);
     u.end(); tt::com_release_safe(p);
+    trp_u.end();
     if (hr < 0) { tt::com_release_safe(trp); return hr; }
     return wrap_tr_handle(trp, pRetVal);
 }
@@ -9614,7 +9647,9 @@ static WINAPI HRESULT tt_TextPattern_get_DocumentRange(void *hobj, void **pRetVa
     tt::UnwindUndo u(p, uia_unwind_release);
     ITextRangeProvider_ *trp = nullptr;
     { tt::AppCall app; hr = p->get_DocumentRange(&trp); }
+    tt::UnwindUndo trp_u(trp, uia_unwind_release);
     u.end(); tt::com_release_safe(p);
+    trp_u.end();
     if (hr < 0) { tt::com_release_safe(trp); return hr; }
     return wrap_tr_handle(trp, pRetVal);
 }
@@ -9650,7 +9685,9 @@ static WINAPI HRESULT tt_TextRange_Clone(void *hobj, void **pRetVal)
     tt::UnwindUndo u(p, uia_unwind_release);
     ITextRangeProvider_ *cloned = nullptr;
     { tt::AppCall app; hr = p->Clone(&cloned); }
+    tt::UnwindUndo cloned_u(cloned, uia_unwind_release);
     u.end(); tt::com_release_safe(p);
+    cloned_u.end();
     if (hr < 0) { tt::com_release_safe(cloned); return hr; }
     return wrap_tr_handle(cloned, pRetVal);
 }
@@ -9706,7 +9743,9 @@ static WINAPI HRESULT tt_TextRange_FindAttribute(void *hobj, int attrId, VARIANT
     tt::UnwindUndo u(p, uia_unwind_release);
     ITextRangeProvider_ *found = nullptr;
     { tt::AppCall app; hr = p->FindAttribute(attrId, val, backward, &found); }
+    tt::UnwindUndo found_u(found, uia_unwind_release);
     u.end(); tt::com_release_safe(p);
+    found_u.end();
     if (hr < 0) { tt::com_release_safe(found); return hr; }
     return wrap_tr_handle(found, pRetVal);
 }
@@ -9720,7 +9759,9 @@ static WINAPI HRESULT tt_TextRange_FindText(void *hobj, BSTR text, BOOL backward
     tt::UnwindUndo u(p, uia_unwind_release);
     ITextRangeProvider_ *found = nullptr;
     { tt::AppCall app; hr = p->FindText(text, backward, ignoreCase, &found); }
+    tt::UnwindUndo found_u(found, uia_unwind_release);
     u.end(); tt::com_release_safe(p);
+    found_u.end();
     if (hr < 0) { tt::com_release_safe(found); return hr; }
     return wrap_tr_handle(found, pRetVal);
 }
@@ -9758,7 +9799,9 @@ static WINAPI HRESULT tt_TextRange_GetChildren(void *hobj, SAFEARRAY **pRetVal)
     tt::UnwindUndo u(p, uia_unwind_release);
     SAFEARRAY *raw = nullptr;
     { tt::AppCall app; hr = p->GetChildren(&raw); }
+    tt::UnwindUndo raw_u(raw, uia_unwind_sa_destroy);
     u.end(); tt::com_release_safe(p);
+    raw_u.end();
     if (hr < 0) { if (raw) sa_destroy(raw); return hr; }
     return wrap_node_safearray(raw, pRetVal);
 }
@@ -9772,7 +9815,9 @@ static WINAPI HRESULT tt_TextRange_GetEnclosingElement(void *hobj, void **pRetVa
     tt::UnwindUndo u(p, uia_unwind_release);
     IRawElementProviderSimple_ *raw = nullptr;
     { tt::AppCall app; hr = p->GetEnclosingElement(&raw); }
+    tt::UnwindUndo raw_u(raw, uia_unwind_release);
     u.end(); tt::com_release_safe(p);
+    raw_u.end();
     if (hr < 0) { tt::com_release_safe(raw); return hr; }
     return wrap_node_handle(raw, pRetVal);
 }

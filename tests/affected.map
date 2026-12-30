@@ -22918,3 +22918,16 @@ src/p3_nobuiltin_a.cpp                ^test_h46_p2_nls11_12_lru_1440\b
 src/user32_pointer.cpp                ^test_h46_p2_nls11_12_lru_1440\b
 src/schannel.cpp                      ^test_h46_p2_nls11_12_lru_1440\b
 tests/test_h46_p2_nls11_12_lru_1440.c ^test_h46_p2_nls11_12_lru_1440\b
+
+# test_h47_p1_com_rem_s1_1440: H47-COM-01/02/06/08, H47-SIB-01, H47-UNI-01/02 remaining
+src/ws2_32_sock.cpp                   ^test_h47_p1_com_rem_s1_1440\b
+src/uiautomation.cpp                  ^test_h47_p1_com_rem_s1_1440\b
+src/wic.cpp                           ^test_h47_p1_com_rem_s1_1440\b
+src/p4_com_classes.cpp                ^test_h47_p1_com_rem_s1_1440\b
+src/ole32_moniker.cpp                 ^test_h47_p1_com_rem_s1_1440\b
+src/hlink.cpp                         ^test_h47_p1_com_rem_s1_1440\b
+src/oleaut32_record.cpp               ^test_h47_p1_com_rem_s1_1440\b
+src/mfsinks.cpp                       ^test_h47_p1_com_rem_s1_1440\b
+src/mfsource.cpp                      ^test_h47_p1_com_rem_s1_1440\b
+src/marshal.cpp                       ^test_h47_p1_com_rem_s1_1440\b
+tests/test_h47_p1_com_rem_s1_1440.c   ^test_h47_p1_com_rem_s1_1440\b

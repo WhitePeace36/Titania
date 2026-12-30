@@ -87,78 +87,14 @@ inline bool probe_activate(const void *act)
     return tt_probe_com_iface(act, 3, true) && probe_com_slot(act, 33);
 }
 
-template <class T> struct ComBox {
-    LONG refs = 1;
-    T *ptr;
-    explicit ComBox(T *p) : ptr(p) {}
-    void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void drop()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            T *p = ptr;
-            delete this;
-            tt::com_release_safe(p);
-        }
-    }
-};
-
-template <class T> class ComRef {
-    ComBox<T> *b_ = nullptr;
-public:
-    ComRef() = default;
-    ComRef(const ComRef &o) : b_(o.b_) { if (b_) b_->grab(); }
-    ComRef(ComRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
-    ~ComRef() { if (b_) b_->drop(); }
-    ComRef &operator=(const ComRef &o)
-    {
-        if (this != &o) {
-            if (o.b_) o.b_->grab();
-            if (b_) b_->drop();
-            b_ = o.b_;
-        }
-        return *this;
-    }
-    ComRef &operator=(ComRef &&o) noexcept
-    {
-        if (this != &o) {
-            if (b_) b_->drop();
-            b_ = o.b_;
-            o.b_ = nullptr;
-        }
-        return *this;
-    }
-    ComBox<T> *take_box() { ComBox<T> *r = b_; b_ = nullptr; return r; }
-    static bool adopt(T *p, ComRef &out)
-    {
-        out.reset();
-        if (!p) return true;
-        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
-        if (!b) { tt::com_release_safe(p); return false; }
-        out.b_ = b;
-        return true;
-    }
-    static bool retain(T *p, ComRef &out)
-    {
-        out.reset();
-        if (!p) return true;
-        if (!tt::com_addref_safe(p)) return false;
-        return adopt(p, out);
-    }
-    void swap(ComRef &o) noexcept { ComBox<T> *t = b_; b_ = o.b_; o.b_ = t; }
-    T *get() const { return b_ ? b_->ptr : nullptr; }
-    explicit operator bool() const { return b_ && b_->ptr; }
-    void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
-    T *export_ref() const { T *p = get(); tt::com_addref_safe(p); return p; }
-};
-
-template <class T> T *hold_comref(tt::CallRefs &refs, ComRef<T> &&r)
+template <class T> T *hold_comref(tt::CallRefs &refs, tt::ComBox<T> &&r)
 {
-    ComBox<T> *b = r.take_box();
+    tt::ComBoxNode<T> *b = r.detach();
     if (!b) return nullptr;
-    refs.hold(b, [](void *p) { static_cast<ComBox<T> *>(p)->drop(); });
+    refs.hold(b, [](void *p) { if (p && !tt_unwind_ending) static_cast<tt::ComBoxNode<T> *>(p)->release(); });
     return b->ptr;
 }
-template <class T> std::vector<T *> *hold_comrefs(tt::CallRefs &refs, std::vector<ComRef<T>> &v)
+template <class T> std::vector<T *> *hold_comrefs(tt::CallRefs &refs, std::vector<tt::ComBox<T>> &v)
 {
     auto *out = new (std::nothrow) std::vector<T *>();
     if (out) {
@@ -169,10 +105,10 @@ template <class T> std::vector<T *> *hold_comrefs(tt::CallRefs &refs, std::vecto
         T *p = hold_comref(refs, std::move(r));
         if (out && p) out->push_back(p);
     }
-    std::vector<ComRef<T>>().swap(v);
+    std::vector<tt::ComBox<T>>().swap(v);
     return out;
 }
-template <class T> HRESULT poke_comref(ComRef<T> &&r, T **out)
+template <class T> HRESULT poke_comref(tt::ComBox<T> &&r, T **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     tt::CallRefs refs;
@@ -188,14 +124,14 @@ template <class T> HRESULT poke_comref(ComRef<T> &&r, T **out)
 
 class TypeHandler final : public tt::Com<TypeHandler, IMFMediaTypeHandler_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<ComRef<IMFMediaType_>> types_;
-    ComRef<IMFMediaType_> current_;
+    std::vector<tt::ComBox<IMFMediaType_>> types_;
+    tt::ComBox<IMFMediaType_> current_;
 public:
     TypeHandler(DWORD n, IMFMediaType_ **types)
     {
         for (DWORD i = 0; i < n; i++) {
-            ComRef<IMFMediaType_> r;
-            if (ComRef<IMFMediaType_>::retain(types[i], r)) types_.push_back(std::move(r));
+            tt::ComBox<IMFMediaType_> r;
+            if (tt::ComBox<IMFMediaType_>::retain(types[i], r)) types_.push_back(std::move(r));
         }
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaTypeHandler }); }
@@ -205,7 +141,7 @@ public:
         if (!type) return E_POINTER;
         if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
         tt::CallRefs refs;
-        std::vector<ComRef<IMFMediaType_>> snap;
+        std::vector<tt::ComBox<IMFMediaType_>> snap;
         { tt::ScopedLock l(lock_); snap = types_; }
         auto *types_p = hold_comrefs(refs, snap);
         if (types_p) {
@@ -224,7 +160,7 @@ public:
     {
         if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
-        ComRef<IMFMediaType_> snap;
+        tt::ComBox<IMFMediaType_> snap;
         {
             tt::ScopedLock l(lock_);
             if (i >= types_.size()) return MF_E_NO_MORE_TYPES;
@@ -239,8 +175,8 @@ public:
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
-        ComRef<IMFMediaType_> next, old;
-        if (!ComRef<IMFMediaType_>::retain(type, next)) return E_OUTOFMEMORY;
+        tt::ComBox<IMFMediaType_> next, old;
+        if (!tt::ComBox<IMFMediaType_>::retain(type, next)) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock_);
             old.swap(current_);
@@ -252,7 +188,7 @@ public:
     {
         if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
-        ComRef<IMFMediaType_> snap;
+        tt::ComBox<IMFMediaType_> snap;
         {
             tt::ScopedLock l(lock_);
             snap = current_;
@@ -264,10 +200,10 @@ public:
     {
         if (!major) return E_POINTER;
         tt::CallRefs refs;
-        ComRef<IMFMediaType_> snap;
+        tt::ComBox<IMFMediaType_> snap;
         {
             tt::ScopedLock l(lock_);
-            snap = current_ ? current_ : (types_.empty() ? ComRef<IMFMediaType_>() : types_[0]);
+            snap = current_ ? current_ : (types_.empty() ? tt::ComBox<IMFMediaType_>() : types_[0]);
         }
         IMFMediaType_ *s = hold_comref(refs, std::move(snap));
         if (!s) return MF_E_ATTRIBUTENOTFOUND;
@@ -1794,10 +1730,10 @@ public:
 
 /* Thin wrapper that masks a >= 2^31 Hz WAV sample rate to 48 kHz for FFmpeg's signed-int wavdec. */
 class WavSrPatchStream final : public tt::Com<WavSrPatchStream, IMFByteStream_> {
-    ComRef<IMFByteStream_> inner_;
+    tt::ComBox<IMFByteStream_> inner_;
     size_t sr_off_;
 public:
-    WavSrPatchStream(const ComRef<IMFByteStream_> &in, size_t sr_off) : inner_(in), sr_off_(sr_off) {}
+    WavSrPatchStream(const tt::ComBox<IMFByteStream_> &in, size_t sr_off) : inner_(in), sr_off_(sr_off) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFByteStream }); }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override { tt::AppCall a; return inner_.get()->GetCapabilities(caps); }
     HRESULT WINAPI GetLength(QWORD *len) override { tt::AppCall a; return inner_.get()->GetLength(len); }
@@ -1905,15 +1841,15 @@ public:
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     enum State { STOPPED, STARTED, PAUSED, SHUTDOWN } state_ = STOPPED;
     std::string url_;
-    ComRef<IMFByteStream_> bytes_;
-    ComRef<IMFByteStream_> io_bytes_;
+    tt::ComBox<IMFByteStream_> bytes_;
+    tt::ComBox<IMFByteStream_> io_bytes_;
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
     std::vector<pthread_t> io_tids_;
     bool pending_close_ = false;
     std::vector<SourceStream *> streams_;
     IMFPresentationDescriptor_ *pd_ = nullptr;
-    ComRef<IMFAttributes_> src_attrs_;
+    tt::ComBox<IMFAttributes_> src_attrs_;
     tt::IUnknown *d3d_mgr_ = nullptr;
     tt_mf_ifaces::SourceExtState *ext_ = nullptr;
     bool demux_eof_ = false, rewind_ = false, worker_ = false, ended_ = false;
@@ -1956,7 +1892,7 @@ public:
         self_pin.hold(this);
         if (url) url_ = url;
         if (bs && !tt_probe_com_iface(bs, 18, true)) return E_INVALIDARG;
-        if (bs && !ComRef<IMFByteStream_>::retain(bs, bytes_)) return E_OUTOFMEMORY;
+        if (bs && !tt::ComBox<IMFByteStream_>::retain(bs, bytes_)) return E_OUTOFMEMORY;
         /* Probe up to 64 KiB at offset 0 BEFORE tt_av_open so byte-stream reads stay 0x40000-aligned and AvIo position stays in sync. */
         std::vector<uint8_t> hdr_buf;
         {
@@ -2005,7 +1941,7 @@ public:
         HRESULT hr = tt_av_open(url, bs, &fmt_, &io_);
         if (hr == MF_E_UNSUPPORTED_BYTESTREAM_TYPE && wav_sr_off != SIZE_MAX && bytes_) {
             WavSrPatchStream *pbs = new (std::nothrow) WavSrPatchStream(bytes_, wav_sr_off);
-            if (pbs && ComRef<IMFByteStream_>::adopt(pbs, io_bytes_)) {
+            if (pbs && tt::ComBox<IMFByteStream_>::adopt(pbs, io_bytes_)) {
                 hr = tt_av_open(nullptr, io_bytes_.get(), &fmt_, &io_);
                 if (hr >= 0) wav_patched_sr = wav_raw_sr;
                 else io_bytes_.reset();
@@ -2257,7 +2193,7 @@ public:
     {
         if (!attributes || !tt_mem_writable(attributes, sizeof(*attributes))) return E_POINTER;
         *attributes = nullptr;
-        ComRef<IMFAttributes_> snap;
+        tt::ComBox<IMFAttributes_> snap;
         {
             SafeHostLock l(&lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
@@ -2267,8 +2203,8 @@ public:
             IMFAttributes_ *raw = nullptr;
             HRESULT hr = tt_mf_create_attributes(&raw);
             if (hr < 0) return hr;
-            ComRef<IMFAttributes_> made;
-            if (!ComRef<IMFAttributes_>::adopt(raw, made)) return E_OUTOFMEMORY;
+            tt::ComBox<IMFAttributes_> made;
+            if (!tt::ComBox<IMFAttributes_>::adopt(raw, made)) return E_OUTOFMEMORY;
             {
                 SafeHostLock l(&lock_);
                 if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
@@ -2341,8 +2277,8 @@ public:
     {
         AVFormatContext *drop_fmt = nullptr;
         AVIOContext *drop_io = nullptr;
-        ComRef<IMFByteStream_> drop_bs;
-        ComRef<IMFByteStream_> drop_io_bs;
+        tt::ComBox<IMFByteStream_> drop_bs;
+        tt::ComBox<IMFByteStream_> drop_io_bs;
         {
             SafeHostLock l(&lock_);
             if (!pending_close_ || !io_tids_.empty()) return;
@@ -2491,8 +2427,8 @@ public:
     {
         AVFormatContext *drop_fmt = nullptr;
         AVIOContext *drop_io = nullptr;
-        ComRef<IMFByteStream_> drop_bs;
-        ComRef<IMFByteStream_> drop_io_bs;
+        tt::ComBox<IMFByteStream_> drop_bs;
+        tt::ComBox<IMFByteStream_> drop_io_bs;
         {
             tt::UnwindLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
@@ -2907,7 +2843,7 @@ bool tt_mf_source_origin(tt::IUnknown *source, char **url, IMFByteStream_ **bs)
     tt::CallRefs refs;
     refs.hold(o);
     MediaSource *src = o->self;
-    ComRef<IMFByteStream_> snap_bs;
+    tt::ComBox<IMFByteStream_> snap_bs;
     std::string snap_url;
     bool ok = false;
     {
@@ -2940,12 +2876,12 @@ constexpr DWORD RES_DISABLE_LOCAL_PLUGINS = 0x40;
 
 struct LocalSchemeHandler {
     std::vector<WCHAR> scheme;   /* normalized without trailing ':' */
-    ComRef<IMFActivate_> activate;
+    tt::ComBox<IMFActivate_> activate;
 };
 struct LocalByteStreamHandler {
     std::vector<WCHAR> ext;      /* e.g. ".foo" (may be empty) */
     std::vector<WCHAR> mime;     /* e.g. "video/x-foo" (may be empty) */
-    ComRef<IMFActivate_> activate;
+    tt::ComBox<IMFActivate_> activate;
 };
 pthread_mutex_t local_handlers_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<LocalSchemeHandler> local_scheme_handlers;
@@ -3098,7 +3034,7 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
         refs.undo(attrs);
     }
 
-    std::vector<ComRef<IMFActivate_>> matches;
+    std::vector<tt::ComBox<IMFActivate_>> matches;
     {
         tt::ScopedLock l(local_handlers_lock);
         for (size_t i = local_bytestream_handlers.size(); i-- > 0;) {
@@ -3178,7 +3114,7 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
     if (!extract_url_scheme(url, &scheme, &slen)) return MF_E_UNSUPPORTED_SCHEME;
 
     tt::CallRefs refs;
-    std::vector<ComRef<IMFActivate_>> matches;
+    std::vector<tt::ComBox<IMFActivate_>> matches;
     {
         tt::ScopedLock l(local_handlers_lock);
         for (size_t i = local_scheme_handlers.size(); i-- > 0;) {
@@ -3833,8 +3769,8 @@ static WINAPI HRESULT tt_MFRegisterLocalSchemeHandler(const WCHAR *scheme, IMFAc
     if (!scheme || !*scheme || !probe_activate(activate)) return E_INVALIDARG;
     std::vector<WCHAR> norm = copy_wvec(scheme, true);
     if (norm.empty()) return E_INVALIDARG;
-    ComRef<IMFActivate_> act;
-    if (!ComRef<IMFActivate_>::retain(activate, act)) return E_OUTOFMEMORY;
+    tt::ComBox<IMFActivate_> act;
+    if (!tt::ComBox<IMFActivate_>::retain(activate, act)) return E_OUTOFMEMORY;
     tt::ScopedLock l(local_handlers_lock);
     local_scheme_handlers.push_back({ std::move(norm), std::move(act) });
     return S_OK;
@@ -3845,8 +3781,8 @@ static WINAPI HRESULT tt_MFRegisterLocalByteStreamHandler(const WCHAR *extension
     if (((!extension || !*extension) && (!mime || !*mime)) || !probe_activate(activate)) return E_INVALIDARG;
     std::vector<WCHAR> e = copy_wvec(extension, false);
     std::vector<WCHAR> m = copy_wvec(mime, false);
-    ComRef<IMFActivate_> act;
-    if (!ComRef<IMFActivate_>::retain(activate, act)) return E_OUTOFMEMORY;
+    tt::ComBox<IMFActivate_> act;
+    if (!tt::ComBox<IMFActivate_>::retain(activate, act)) return E_OUTOFMEMORY;
     tt::ScopedLock l(local_handlers_lock);
     local_bytestream_handlers.push_back({ std::move(e), std::move(m), std::move(act) });
     return S_OK;

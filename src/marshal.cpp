@@ -25,6 +25,7 @@ extern void tt_com_mark_security_initialized(void);   /* src/misc.cpp */
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/peek_len.h"
 #include "util/guid.h"
 #include "util/com_alloc.h"
@@ -643,26 +644,25 @@ bool is_memstream(const IStream_ *st)
 }
 HRESULT read_all(IStream_ *st, void *p, ULONG n)
 {
-    if (!is_memstream(st) && !tt_probe_com_slots(st, { 3 }, false)) return E_INVALIDARG;
-    ULONG got = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = st->Read(p, n, &got); }
-    if (hr < 0) return hr;
-    return got == n ? S_OK : STG_E_READFAULT;
+    if (is_memstream(st)) {
+        ULONG got = 0;
+        HRESULT hr = st->Read(p, n, &got);
+        if (hr < 0) return hr;
+        return got == n ? S_OK : STG_E_READFAULT;
+    }
+    if (!st || !tt_probe_com_slots(st, { 3 }, false)) return E_INVALIDARG;
+    return tt_istream_read_exact(st, p, n, nullptr, STG_E_READFAULT, false, false, true);
 }
 HRESULT write_all(IStream_ *st, const void *p, ULONG n, bool trusted_mem_st = false)
 {
-    ULONG put = 0;
-    HRESULT hr;
-    if (trusted_mem_st) {
-        hr = st->Write(p, n, &put);
-    } else {
-        if (!is_memstream(st) && !tt_probe_com_slots(st, { 4 }, false)) return E_INVALIDARG;
-        tt::AppCall app;
-        hr = st->Write(p, n, &put);
+    if (trusted_mem_st || is_memstream(st)) {
+        ULONG put = 0;
+        HRESULT hr = st->Write(p, n, &put);
+        if (hr < 0) return hr;
+        return put == n ? S_OK : (HRESULT)0x8003001D /* STG_E_WRITEFAULT */;
     }
-    if (hr < 0) return hr;
-    return put == n ? S_OK : (HRESULT)0x8003001D /* STG_E_WRITEFAULT */;
+    if (!st || !tt_probe_com_slots(st, { 4 }, false)) return E_INVALIDARG;
+    return tt_istream_write_exact(st, p, n, nullptr, (HRESULT)0x8003001D /* STG_E_WRITEFAULT */, false, false);
 }
 
 /* ---- remote out-of-process wire tail inside DUALSTRINGARRAY ---- */

@@ -632,11 +632,12 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     if (not_started()) return INVALID_SOCKET;
     (void)g;
     if (info && !user_readable(info, offsetof(WSAPROTOCOL_INFOW_, szProtocol))) { set_wsa(WSAEFAULT); return INVALID_SOCKET; }
-    if (info && info->dwProviderReserved) {
+    DWORD raw = 0;
+    if (info && !tt_peek_u32(&info->dwProviderReserved, &raw)) { set_wsa(WSAEFAULT); return INVALID_SOCKET; }
+    if (info && raw) {
         /* WSADuplicateSocket already made the handle in this process (it goes with this
          * WSAPROTOCOL_INFO, which can be used once), whatever af/type/protocol say: FROM_PROTOCOL_INFO
          * or 0 (bug: only all -1 took it, WSASocket(0, 0, 0, &info) made nothing) */
-        DWORD raw = info->dwProviderReserved;
         bool has_pf = (raw & (1u << 28)) != 0;
         SOCKET h = (SOCKET)(has_pf ? (raw & 0x00FFFFFFu) : raw);
         sref r;
@@ -673,7 +674,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
                             __atomic_store_n(&r.s->dup_other_proc, true, __ATOMIC_RELAXED);
                             HANDLE nh = tt_handle_alloc(no);
                             if (nh) {
-                                tt_handle_close((HANDLE)h);
+                                tt_handle_close_if((HANDLE)h, r.o.get());
                                 h = (SOCKET)nh;
                             } else tt_object_release(no);
                         } else tt_object_release(no);
@@ -683,7 +684,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
         }
         if (!(flags & WSA_FLAG_NO_HANDLE_INHERIT)) tt_handle_set_flags((HANDLE)h, 1, 1);
         if (user_writable(&info->dwProviderReserved, sizeof info->dwProviderReserved))
-            info->dwProviderReserved = 0;
+            (void)tt_poke(&info->dwProviderReserved, (DWORD)0);
         wsa_handle_register(h);
         if (r.s->type == SOCK_DGRAM && unbound(r.s, r.fd)) dup_unbound_mark(h);
         wsa_ok(0);

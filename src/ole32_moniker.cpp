@@ -360,13 +360,14 @@ public:
         }
         return false;
     }
+    void destroy_self() { delete static_cast<D *>(this); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
             unpublish();
-            delete static_cast<D *>(this);
+            static_cast<D *>(this)->destroy_self();
         }
         return (ULONG)r;
     }
@@ -1228,14 +1229,44 @@ HRESULT anti_create(DWORD n, IMoniker **out)
 
 /* ------------------------------------------------------------------ generic composite */
 
-void rel_moniker_safe(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+void rel_moniker_safe(void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 
-class MonikerEnum final : public tt::Com<MonikerEnum, IEnumMoniker> {
+class MonikerEnum final : public IEnumMoniker {
+    LONG refs_ = 1;
 public:
     std::vector<IMoniker *> list;
     size_t at = 0;
-    ~MonikerEnum() { for (IMoniker *m : list) if (tt_probe_com_iface(m, 3, true)) { tt::AppCall app; m->Release(); } }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumMoniker_ }); }
+    ~MonikerEnum() = default;
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<MonikerEnum *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->list.empty()) {
+                IMoniker *cur = self->list.back();
+                self->list.pop_back();
+                if (cur) tt::com_release_safe(cur);
+            }
+            rearm.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        const GUID *piid = tt_refiid_ptr(iid);
+        HRESULT hr = tt_com_qi_check1(piid, out, &IID_IEnumMoniker_, true);
+        if (hr != S_OK) return hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<IEnumMoniker *>(this), static_cast<IEnumMoniker *>(this));
+    }
     HRESULT WINAPI Next(ULONG n, IMoniker **out, ULONG *fetched) override
     {
         if (!out) return E_INVALIDARG;
@@ -1292,7 +1323,23 @@ class CompositeMoniker final : public MonikerBase<CompositeMoniker> {
 public:
     static const GUID &cls() { return CLSID_CompositeMoniker; }
     std::vector<IMoniker *> parts;   /* two or more, none a composite */
-    ~CompositeMoniker() { for (IMoniker *m : parts) if (tt_probe_com_iface(m, 3, true)) { tt::AppCall app; m->Release(); } }
+    ~CompositeMoniker() = default;
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<CompositeMoniker *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->parts.empty()) {
+                IMoniker *cur = self->parts.back();
+                self->parts.pop_back();
+                if (cur) tt::com_release_safe(cur);
+            }
+            rearm.end();
+        }
+        delete self;
+    }
+    void destroy_self() { destroy(this); }
     HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = CLSID_CompositeMoniker; return S_OK; }
     static void drain_moniker_vec(void *p)
     {

@@ -1628,7 +1628,8 @@ public:
     }
 };
 
-class StdHlinkBrowseContext final : public tt::Com<StdHlinkBrowseContext, IHlinkBrowseContext_hl> {
+class StdHlinkBrowseContext final : public IHlinkBrowseContext_hl {
+    LONG refs_ = 1;
     struct RegEntry {
         DWORD cookie;
         tt::ComBox<tt::IUnknown> unk;
@@ -1865,22 +1866,59 @@ public:
     StdHlinkBrowseContext() { __atomic_add_fetch(&g_hlink_locks, 1, __ATOMIC_RELAXED); }
     ~StdHlinkBrowseContext()
     {
-        regs_.clear();
-        stack_.clear();
         pthread_mutex_destroy(&lock_);
         __atomic_sub_fetch(&g_hlink_locks, 1, __ATOMIC_RELAXED);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<StdHlinkBrowseContext *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->regs_.empty()) {
+                auto &back = self->regs_.back();
+                if (auto *un = back.unk.detach()) {
+                    un->release();
+                    continue;
+                }
+                if (auto *mn = back.mk.detach()) {
+                    mn->release();
+                    continue;
+                }
+                self->regs_.pop_back();
+            }
+            while (!self->stack_.empty()) {
+                auto *ln = self->stack_.back().link.detach();
+                self->stack_.pop_back();
+                if (ln) ln->release();
+            }
+            rearm.end();
+        } else {
+            for (auto &e : self->regs_) { (void)e.unk.detach(); (void)e.mk.detach(); }
+            for (auto &s : self->stack_) { (void)s.link.detach(); }
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        HRESULT hr = qi(iid, out, { &IID_IHlinkBrowseContext_hl });
-        if (hr != E_NOINTERFACE) return hr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        HRESULT hr = tt_com_qi_check1(piid, out, &IID_IHlinkBrowseContext_hl, true);
+        if (hr == S_OK) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IHlinkBrowseContext_hl *>(this), static_cast<IHlinkBrowseContext_hl *>(this));
+        }
+        if (hr != E_NOINTERFACE) return hr;
         if (*piid == IID_IPersist_hl) {
             AddRef();
-            *out = static_cast<IPersistStream_hl *>(&persist_);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IPersistStream_hl *>(&persist_), static_cast<IHlinkBrowseContext_hl *>(this));
         }
         return tt_com_qi_ftm(this, *piid, out);
     }

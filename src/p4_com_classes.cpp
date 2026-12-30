@@ -5907,20 +5907,39 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
                 IRowset_ *rs;
                 ULONG_PTR hrow;
                 FindGuestBuf *gb;
+                static void cleanup(void *p)
+                {
+                    auto *g = static_cast<FindLoopGuard *>(p);
+                    if (!g) return;
+                    if (!tt_unwind_ending) {
+                        tt::UnwindUndo rearm(g, cleanup);
+                        if (g->gb) {
+                            VARIANT tmp = g->gb->vbuf.val;
+                            tt_VariantInit(&g->gb->vbuf.val);
+                            if (tmp.vt != VT_EMPTY) tt_VariantClear(&tmp);
+                        }
+                        if (g->hrow) {
+                            ULONG_PTR hr_v = g->hrow;
+                            g->hrow = 0;
+                            if (g->gb && g->rs) {
+                                g->gb->hr_val = hr_v;
+                                tt::AppCall app;
+                                g->rs->ReleaseRows(1, &g->gb->hr_val, nullptr, nullptr, nullptr);
+                            }
+                        }
+                        rearm.end();
+                    }
+                    if (g->gb) {
+                        FindGuestBuf *b = g->gb;
+                        g->gb = nullptr;
+                        tt_heap_free(b);
+                    }
+                    delete g;
+                }
             };
             auto *fg = new (std::nothrow) FindLoopGuard{ rs, 0, gb };
             if (!fg) { tt_heap_free(gb); return E_OUTOFMEMORY; }
-            refs.hold(fg, [](void *p) {
-                auto *g = static_cast<FindLoopGuard *>(p);
-                tt_VariantClear(&g->gb->vbuf.val);
-                if (g->hrow) {
-                    g->gb->hr_val = g->hrow;
-                    tt::AppCall app;
-                    g->rs->ReleaseRows(1, &g->gb->hr_val, nullptr, nullptr, nullptr);
-                }
-                tt_heap_free(g->gb);
-                delete g;
-            });
+            refs.hold(fg, FindLoopGuard::cleanup);
 
             bool first_iter = true;
             intptr_t step = (cRows < 0) ? -1 : 1;
@@ -5963,7 +5982,9 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
                     gb->cur_bm = gb->bbuf.val;
                 }
                 if (ghr < 0) {
-                    tt_VariantClear(&gb->vbuf.val);
+                    VARIANT tmp_v = gb->vbuf.val;
+                    tt_VariantInit(&gb->vbuf.val);
+                    tt_VariantClear(&tmp_v);
                     fg->hrow = 0;
                     gb->hr_val = cur_hr;
                     { tt::AppCall app; rs->ReleaseRows(1, &gb->hr_val, nullptr, nullptr, nullptr); }
@@ -5972,7 +5993,11 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
                 }
                 HRESULT cmp_hr = S_OK;
                 bool matched = ado_compare_variant(gb->vbuf.val, find_v, op, &cmp_hr);
-                tt_VariantClear(&gb->vbuf.val);
+                {
+                    VARIANT tmp_v = gb->vbuf.val;
+                    tt_VariantInit(&gb->vbuf.val);
+                    tt_VariantClear(&tmp_v);
+                }
                 if (cmp_hr < 0) {
                     fg->hrow = 0;
                     gb->hr_val = cur_hr;
