@@ -63,9 +63,35 @@ struct NLSTABLEINFO_ {
 };
 
 /* Exported NLS globals (synced by tt_nls_codepage_sync() from tt_codepage_init() and RtlResetRtlTranslations) */
+#ifdef __x86_64__
 USHORT  g_NlsAnsiCodePage     = 1252;
 BOOLEAN g_NlsMbCodePageTag    = 0;
 BOOLEAN g_NlsMbOemCodePageTag = 0;
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+struct NtdllNlsLowData {
+    USHORT  ansi_cp;
+    BOOLEAN mb_cp;
+    BOOLEAN mb_oem_cp;
+    int64_t freeze_bias;
+};
+NtdllNlsLowData *g_nls_low_ptr = nullptr;
+NtdllNlsLowData *nls_low_data(void)
+{
+    NtdllNlsLowData *cur = __atomic_load_n(&g_nls_low_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    auto *p = static_cast<NtdllNlsLowData *>(tt_low_data_alloc(sizeof(NtdllNlsLowData), alignof(NtdllNlsLowData)));
+    if (!p) return nullptr;
+    p->ansi_cp = 1252;
+    p->mb_cp = 0;
+    p->mb_oem_cp = 0;
+    p->freeze_bias = 0;
+    NtdllNlsLowData *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_nls_low_ptr, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    return p;
+}
+#endif
 
 pthread_mutex_t g_nls_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -584,11 +610,19 @@ static void fill_nls_case_table(USHORT *ct)
 void tt_nls_codepage_sync(void)
 {
     pthread_mutex_lock(&g_nls_lock);
-    g_NlsAnsiCodePage = (USHORT)tt_acp;
     const cp_table *at = tt_cp_find(tt_acp);
     const cp_table *ot = tt_cp_find(tt_oemcp);
+#ifdef __x86_64__
+    g_NlsAnsiCodePage = (USHORT)tt_acp;
     g_NlsMbCodePageTag    = (at && at->maxchar > 1) ? 1 : 0;
     g_NlsMbOemCodePageTag = (ot && ot->maxchar > 1) ? 1 : 0;
+#else
+    if (NtdllNlsLowData *d = nls_low_data()) {
+        d->ansi_cp = (USHORT)tt_acp;
+        d->mb_cp = (at && at->maxchar > 1) ? 1 : 0;
+        d->mb_oem_cp = (ot && ot->maxchar > 1) ? 1 : 0;
+    }
+#endif
     if (tt_peb) {
         if (!g_peb_nls_base) {
             uint8_t *p = (uint8_t *)tt_vm_mmap_user(NLS_TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -695,9 +729,17 @@ static WINAPI void tt_RtlResetRtlTranslations(const NLSTABLEINFO_ *info)
     BOOLEAN mb_ansi = (BOOLEAN)(info->AnsiTableInfo.DBCSCodePage != 0);
     BOOLEAN mb_oem = (BOOLEAN)(info->OemTableInfo.DBCSCodePage != 0);
     pthread_mutex_lock(&g_nls_lock);
+#ifdef __x86_64__
     g_NlsAnsiCodePage     = cp;
     g_NlsMbCodePageTag    = mb_ansi;
     g_NlsMbOemCodePageTag = mb_oem;
+#else
+    if (NtdllNlsLowData *d = nls_low_data()) {
+        d->ansi_cp = cp;
+        d->mb_cp = mb_ansi;
+        d->mb_oem_cp = mb_oem;
+    }
+#endif
     pthread_mutex_unlock(&g_nls_lock);
 }
 
@@ -1171,7 +1213,9 @@ namespace {
 constexpr NTSTATUS ST_NAME_TOO_LONG_ = (NTSTATUS)0xC0000106;
 constexpr NTSTATUS ST_NOT_FOUND_N    = (NTSTATUS)0xC0000225;
 
+#ifdef __x86_64__
 static int64_t g_RtlpFreezeTimeBias = 0;
+#endif
 
 struct KeepLastError {
     bool ok;
@@ -2313,10 +2357,12 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlpSetUserPreferredUILanguages(ULONG flags, c
 static WINAPI NTSTATUS tt_RtlpVerifyAndCommitUILanguageSettings(void *ctx) { (void)ctx; return ST_SUCCESS; }
 
 TT_EXPORTS("ntdll", ntdll_nls_ext,
+#ifdef __x86_64__
     { "NlsAnsiCodePage", (void *)&g_NlsAnsiCodePage },
     { "NlsMbCodePageTag", (void *)&g_NlsMbCodePageTag },
     { "NlsMbOemCodePageTag", (void *)&g_NlsMbOemCodePageTag },
     { "RtlpFreezeTimeBias", (void *)&g_RtlpFreezeTimeBias },
+#endif
     TT_X(RtlInitCodePageTable), TT_X(RtlInitNlsTables), TT_X(RtlResetRtlTranslations),
     TT_X(RtlGetLocaleFileMappingAddress), TT_X(RtlAnsiCharToUnicodeChar),
     TT_X(RtlMultiByteToUnicodeSize),
@@ -2358,3 +2404,18 @@ TT_EXPORTS("ntdll", ntdll_nls_ext,
     TT_X(RtlpRefreshCachedUILanguage), TT_X(RtlpSetInstallLanguage),
     TT_X(RtlpSetPreferredUILanguages), TT_X(RtlpSetUserPreferredUILanguages),
     TT_X(RtlpVerifyAndCommitUILanguageSettings))
+
+#ifndef __x86_64__
+static tt_export ntdll_nls_data_exp[4];
+static tt_export_table ntdll_nls_data_tab = { "ntdll", ntdll_nls_data_exp, 4, NULL };
+__attribute__((constructor)) static void ntdll_nls_data_init(void)
+{
+    NtdllNlsLowData *d = nls_low_data();
+    if (!d) return;
+    ntdll_nls_data_exp[0] = { "NlsAnsiCodePage",     (void *)&d->ansi_cp };
+    ntdll_nls_data_exp[1] = { "NlsMbCodePageTag",    (void *)&d->mb_cp };
+    ntdll_nls_data_exp[2] = { "NlsMbOemCodePageTag", (void *)&d->mb_oem_cp };
+    ntdll_nls_data_exp[3] = { "RtlpFreezeTimeBias",  (void *)&d->freeze_bias };
+    tt_register_exports(&ntdll_nls_data_tab);
+}
+#endif

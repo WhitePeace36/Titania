@@ -133,7 +133,7 @@ struct LazyDeque {
             if (!tt::try_alloc_probe(sizeof(std::deque<T>) + 1024u)) return false;
             p.reset(new (std::nothrow) std::deque<T>());
             if (!p) return false;
-        } else if (!tt::try_alloc_probe(512u)) {
+        } else if (!tt::try_deque_push_ok(*p)) {
             return false;
         }
         p->push_back(v);

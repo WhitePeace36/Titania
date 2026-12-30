@@ -1003,14 +1003,17 @@ static WINAPI HGDIOBJ tt_gdi_pfn_SelectPalette(HDC hdc, HGDIOBJ pal, BOOL bkgnd)
     auto fn = g_fn<sp_t>(&slot_, "gdi32", "SelectPalette");
     return fn ? fn(hdc, pal, bkgnd) : nullptr;
 }
+#ifdef __x86_64__
 static void *exp_pfnRealizePalette = (void *)tt_gdi_pfn_RealizePalette;
 static void *exp_pfnSelectPalette = (void *)tt_gdi_pfn_SelectPalette;
+#endif
 
 /* ---- Internal GDI32 / ModernCore / LDC / PEB / Shared Globals (27 exports) ---- */
 namespace {
 thread_local void *tls_caller_info_stack[16] = {};
 thread_local int tls_caller_info_depth = 0;
 thread_local void *tls_caller_storage = nullptr;
+#ifdef __x86_64__
 void *g_exp_fpClosePrinter = nullptr;
 DWORD g_exp_gCookie = 0x54495441u;
 DWORD g_exp_gMaxGdiHandleCount = 10000u;
@@ -1019,8 +1022,35 @@ DWORD g_exp_g_systemCallFilterId = 0;
 HANDLE g_exp_ghICM = nullptr;
 BYTE g_exp_pGdiDevCaps[256] = {};
 BYTE g_exp_pGdiSharedMemory[64] = {};
+#else
+struct GdiExtLowData {
+    void *pfnRealizePalette;
+    void *pfnSelectPalette;
+    void *fpClosePrinter;
+    DWORD gCookie;
+    DWORD gMaxGdiHandleCount;
+    DWORD gW32PID;
+    DWORD g_systemCallFilterId;
+    HANDLE ghICM;
+    void *pGdiSharedHandleTable;
+    BYTE pGdiDevCaps[256];
+    BYTE pGdiSharedMemory[64];
+};
+GdiExtLowData *g_gdi_ext_low = nullptr;
+#endif
 } // namespace
 extern "C" void *tt_gdi_pGdiSharedHandleTable;
+#ifndef __x86_64__
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+extern "C" void tt_gdi_ext_sync_shared_table(void)
+{
+    GdiExtLowData *d = __atomic_load_n(&g_gdi_ext_low, __ATOMIC_ACQUIRE);
+    if (!d) return;
+    void *cur = __atomic_load_n(&tt_gdi_pGdiSharedHandleTable, __ATOMIC_ACQUIRE);
+    if (cur && !__atomic_load_n(&d->pGdiSharedHandleTable, __ATOMIC_RELAXED))
+        __atomic_store_n(&d->pGdiSharedHandleTable, cur, __ATOMIC_RELEASE);
+}
+#endif
 
 static WINAPI HDC tt_CreateDCExW(const WCHAR *pwszDriver, const WCHAR *pwszDevice, const WCHAR *pwszPort,
                                  const void *pdm, DWORD flags)
@@ -1165,14 +1195,17 @@ TT_EXPORTS("gdi32", gdi32_ext,
     TT_X(GetFontResourceInfoW), TT_X(GetGlyphOutline),
     TT_X(MirrorRgn), TT_X(NamedEscape), TT_X(SetMagicColors),
     TT_X(SetObjectOwner), TT_X(SetVirtualResolution),
+#ifdef __x86_64__
     { "pfnRealizePalette", (void *)&exp_pfnRealizePalette },
     { "pfnSelectPalette", (void *)&exp_pfnSelectPalette },
+#endif
     TT_X(CreateDCExW), TT_X(bCreateDCW), TT_X(InternalDeleteDC), TT_X(InternalDeleteObject),
     TT_X(ModerncoreCreateICW), TT_X(ModerncoreDeleteDC), TT_X(ModerncoreGdiInit),
     TT_X(pldcGet), TT_X(vSetPldc), TT_X(bDeleteLDC), TT_X(bMakePathNameW), TT_X(hGetPEBHandle),
     TT_X(GdiCurrentProcessSplWow64), TT_X(GdiGetEntry), TT_X(GdipIsAssertEnabled),
-    TT_X(GditGetCallerTLStorage), TT_X(GditPushCallerInfo), TT_X(GditPopCallerInfo),
-    { "fpClosePrinter", (void *)&g_exp_fpClosePrinter },
+    TT_X(GditGetCallerTLStorage), TT_X(GditPushCallerInfo), TT_X(GditPopCallerInfo)
+#ifdef __x86_64__
+    , { "fpClosePrinter", (void *)&g_exp_fpClosePrinter },
     { "gCookie", (void *)&g_exp_gCookie },
     { "gMaxGdiHandleCount", (void *)&g_exp_gMaxGdiHandleCount },
     { "gW32PID", (void *)&g_exp_gW32PID },
@@ -1180,4 +1213,38 @@ TT_EXPORTS("gdi32", gdi32_ext,
     { "ghICM", (void *)&g_exp_ghICM },
     { "pGdiDevCaps", (void *)g_exp_pGdiDevCaps },
     { "pGdiSharedHandleTable", (void *)&tt_gdi_pGdiSharedHandleTable },
-    { "pGdiSharedMemory", (void *)g_exp_pGdiSharedMemory })
+    { "pGdiSharedMemory", (void *)g_exp_pGdiSharedMemory }
+#endif
+)
+
+#ifndef __x86_64__
+static tt_export gdi32_ext_data_exp[11];
+static tt_export_table gdi32_ext_data_tab = { "gdi32", gdi32_ext_data_exp, 11, NULL };
+__attribute__((constructor)) static void gdi32_ext_data_init(void)
+{
+    auto *d = static_cast<GdiExtLowData *>(tt_low_data_alloc(sizeof(GdiExtLowData), alignof(GdiExtLowData)));
+    if (!d) return;
+    d->pfnRealizePalette = (void *)tt_gdi_pfn_RealizePalette;
+    d->pfnSelectPalette = (void *)tt_gdi_pfn_SelectPalette;
+    d->fpClosePrinter = nullptr;
+    d->gCookie = 0x54495441u;
+    d->gMaxGdiHandleCount = 10000u;
+    d->gW32PID = 0;
+    d->g_systemCallFilterId = 0;
+    d->ghICM = nullptr;
+    d->pGdiSharedHandleTable = __atomic_load_n(&tt_gdi_pGdiSharedHandleTable, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_gdi_ext_low, d, __ATOMIC_RELEASE);
+    gdi32_ext_data_exp[0]  = { "pfnRealizePalette",     (void *)&d->pfnRealizePalette };
+    gdi32_ext_data_exp[1]  = { "pfnSelectPalette",      (void *)&d->pfnSelectPalette };
+    gdi32_ext_data_exp[2]  = { "fpClosePrinter",        (void *)&d->fpClosePrinter };
+    gdi32_ext_data_exp[3]  = { "gCookie",               (void *)&d->gCookie };
+    gdi32_ext_data_exp[4]  = { "gMaxGdiHandleCount",    (void *)&d->gMaxGdiHandleCount };
+    gdi32_ext_data_exp[5]  = { "gW32PID",               (void *)&d->gW32PID };
+    gdi32_ext_data_exp[6]  = { "g_systemCallFilterId",  (void *)&d->g_systemCallFilterId };
+    gdi32_ext_data_exp[7]  = { "ghICM",                 (void *)&d->ghICM };
+    gdi32_ext_data_exp[8]  = { "pGdiDevCaps",           (void *)d->pGdiDevCaps };
+    gdi32_ext_data_exp[9]  = { "pGdiSharedHandleTable", (void *)&d->pGdiSharedHandleTable };
+    gdi32_ext_data_exp[10] = { "pGdiSharedMemory",      (void *)d->pGdiSharedMemory };
+    tt_register_exports(&gdi32_ext_data_tab);
+}
+#endif

@@ -1048,6 +1048,10 @@ static LONG write_cache_impl(SCARDCONTEXT_ hContext, const GUID *cardId, DWORD f
 
 /* ================================================================== Exported PCI data globals */
 
+#ifndef __x86_64__
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+#endif
+
 static const SCARD_IO_REQUEST_ g_rgSCardT0Pci_data  = { SCARD_PROTOCOL_T0_,  sizeof(SCARD_IO_REQUEST_) };
 static const SCARD_IO_REQUEST_ g_rgSCardT1Pci_data  = { SCARD_PROTOCOL_T1_,  sizeof(SCARD_IO_REQUEST_) };
 static const SCARD_IO_REQUEST_ g_rgSCardRawPci_data = { SCARD_PROTOCOL_RAW_, sizeof(SCARD_IO_REQUEST_) };
@@ -2767,11 +2771,33 @@ TT_EXPORTS("winscard", winscard,
     TT_X(SCardGetReaderIconA),
     TT_X(SCardGetReaderIconW),
     TT_X(SCardListReadersWithDeviceInstanceIdA),
-    TT_X(SCardListReadersWithDeviceInstanceIdW),
-    { "SCardPciRaw",     (void *)&g_rgSCardRawPci_data },
+    TT_X(SCardListReadersWithDeviceInstanceIdW)
+#ifdef __x86_64__
+    , { "SCardPciRaw",     (void *)&g_rgSCardRawPci_data },
     { "SCardPciT0",      (void *)&g_rgSCardT0Pci_data },
     { "SCardPciT1",      (void *)&g_rgSCardT1Pci_data },
     { "g_rgSCardRawPci", (void *)&g_rgSCardRawPci_data },
     { "g_rgSCardT0Pci",  (void *)&g_rgSCardT0Pci_data },
     { "g_rgSCardT1Pci",  (void *)&g_rgSCardT1Pci_data }
+#endif
 )
+
+#ifndef __x86_64__
+static tt_export winscard_pci_data_exp[6];
+static tt_export_table winscard_pci_data_tab = { "winscard", winscard_pci_data_exp, 6, NULL };
+__attribute__((constructor)) static void winscard_pci_data_init(void)
+{
+    auto *p = static_cast<SCARD_IO_REQUEST_ *>(tt_low_data_alloc(3 * sizeof(SCARD_IO_REQUEST_), alignof(SCARD_IO_REQUEST_)));
+    if (!p) return;
+    p[0] = g_rgSCardT0Pci_data;
+    p[1] = g_rgSCardT1Pci_data;
+    p[2] = g_rgSCardRawPci_data;
+    winscard_pci_data_exp[0] = { "SCardPciRaw",     (void *)&p[2] };
+    winscard_pci_data_exp[1] = { "SCardPciT0",      (void *)&p[0] };
+    winscard_pci_data_exp[2] = { "SCardPciT1",      (void *)&p[1] };
+    winscard_pci_data_exp[3] = { "g_rgSCardRawPci", (void *)&p[2] };
+    winscard_pci_data_exp[4] = { "g_rgSCardT0Pci",  (void *)&p[0] };
+    winscard_pci_data_exp[5] = { "g_rgSCardT1Pci",  (void *)&p[1] };
+    tt_register_exports(&winscard_pci_data_tab);
+}
+#endif

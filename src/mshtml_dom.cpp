@@ -2243,7 +2243,12 @@ public:
     DomNode *parent_ = nullptr;         /* raw non-owning pointer, cleared on detach */
     std::vector<DomNode *> children_;   /* each child has 1 strong ref owned by parent */
     std::vector<DomAttr *> attrs_;      /* each attr has 1 strong ref owned by element */
-    std::unordered_map<std::u16string, std::shared_ptr<VariantBox>> expandos_; /* dynamic properties via IDispatchEx */
+    struct ExpandoEntry {
+        std::shared_ptr<VariantBox> val;
+        size_t idx = 0;
+        bool live = true;
+    };
+    std::unordered_map<std::u16string, ExpandoEntry> expandos_; /* dynamic properties via IDispatchEx */
     std::vector<std::u16string> expando_order_;
     std::unique_ptr<ITypedElemSub> typed_;
     bool typed_checked_ = false;
@@ -4176,6 +4181,7 @@ public:
             pthread_mutex_unlock(&frame_nav_hook_->mu);
         }
         expandos_.clear();
+        expando_order_.clear();
         for (DomAttr *a : attrs_) {
             a->set_owner_locked(nullptr);
             a->Release();
@@ -6003,23 +6009,46 @@ HRESULT WINAPI DomNode::GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, 
     }
     std::shared_ptr<IActiveXObjectHost> ax;
     DISPID found_id = -1;
+    bool oom = false;
     DomTreeLock _tlk(this);
-    for (size_t i = 0; i < expando_order_.size(); i++) {
-        if (expando_order_[i] == nm && expandos_.count(nm)) {
-            found_id = kNodeExpandoBase + (DISPID)i;
-            break;
-        }
+    auto eit = expandos_.find(nm);
+    if (eit != expandos_.end() && eit->second.live) {
+        found_id = kNodeExpandoBase + (DISPID)eit->second.idx;
     }
     if (found_id == -1 && _tlk->document_mode_ < 9.0f) {
         if (DomAttr *a = find_attr_locked(nm)) {
-            std::u16string anm = a->name_locked();
-            size_t idx = expando_order_.size();
-            expando_order_.push_back(anm);
-            found_id = kNodeExpandoBase + (DISPID)idx;
+            const std::u16string &anm = a->name_locked();
+            auto ait = expandos_.find(anm);
+            if (ait != expandos_.end()) {
+                found_id = kNodeExpandoBase + (DISPID)ait->second.idx;
+            } else {
+                size_t idx = expando_order_.size();
+                if (idx >= (size_t)(kAxDispidBase - kNodeExpandoBase)) {
+                    oom = true;
+                } else {
+                    std::u16string key_map, key_vec;
+                    if (!tt::try_str_reserve(key_map, anm.size()) ||
+                        !tt::try_str_reserve(key_vec, anm.size()) ||
+                        !tt::try_vec_grow(expando_order_, idx + 1)) {
+                        oom = true;
+                    } else {
+                        key_map.assign(anm);
+                        key_vec.assign(anm);
+                        if (!tt::try_hash_insert_probe(expandos_)) {
+                            oom = true;
+                        } else {
+                            expandos_.emplace(std::move(key_map), ExpandoEntry{ nullptr, idx, false });
+                            expando_order_.push_back(std::move(key_vec));
+                            found_id = kNodeExpandoBase + (DISPID)idx;
+                        }
+                    }
+                }
+            }
         }
     }
-    if (found_id == -1) ax = ax_host_;
+    if (found_id == -1 && !oom) ax = ax_host_;
     _tlk.unlock();
+    if (oom) return E_OUTOFMEMORY;
     if (found_id != -1) { ids[0] = found_id; return S_OK; }
     if (ax) {
         auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
@@ -6103,9 +6132,9 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                 DomTreeLock _tlk(this);
                 if (idx < expando_order_.size()) {
                     auto it = expandos_.find(expando_order_[idx]);
-                    if (it != expandos_.end()) {
+                    if (it != expandos_.end() && it->second.live) {
                         found = true;
-                        box = it->second;
+                        box = it->second.val;
                     }
                 }
             }
@@ -6128,19 +6157,26 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             DomTreeLock _tlk(this);
             if (idx < expando_order_.size()) {
                 const std::u16string &enm = expando_order_[idx];
-                auto &slot = expandos_[enm];
-                old_slot = std::move(slot);
-                slot = box;
+                auto it = expandos_.find(enm);
+                if (it != expandos_.end()) {
+                    old_slot = std::move(it->second.val);
+                    it->second.val = box;
+                    it->second.live = true;
+                }
                 DomAttr *a = find_attr_locked(enm);
                 if (a) {
                     old_attr = a->set_raw_box_locked(box, sv);
                 } else {
                     auto *na = new (std::nothrow) DomAttr(_tlk.ptr(), enm, sv, true, true);
                     if (na) {
-                        old_attr = na->set_raw_box_locked(box, sv);
-                        na->set_owner_locked(this);
-                        attrs_.push_back(na);
-                        _tlk->dom_gen_++;
+                        if (tt::try_vec_grow(attrs_, attrs_.size() + 1)) {
+                            old_attr = na->set_raw_box_locked(box, sv);
+                            na->set_owner_locked(this);
+                            attrs_.push_back(na);
+                            _tlk->dom_gen_++;
+                        } else {
+                            na->Release();
+                        }
                     }
                 }
                 _tlk.unlock();
@@ -6261,7 +6297,10 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                 std::shared_ptr<VariantBox> dropped;
                 DomTreeLock _tlk(this);
                 auto eit = expandos_.find(nm);
-                if (eit != expandos_.end()) { dropped = std::move(eit->second); expandos_.erase(eit); }
+                if (eit != expandos_.end() && eit->second.live) {
+                    dropped = std::move(eit->second.val);
+                    eit->second.live = false;
+                }
             }
             if (hr >= 0 && res) {
                 VARIANT out_v{}; tt_VariantInit(&out_v); out_v.vt = VT_BOOL; out_v.boolVal = ok_vb;
@@ -6705,20 +6744,35 @@ HRESULT WINAPI DomNode::DispExSub::GetDispID(BSTR bstrName, DWORD grfdex, DISPID
     if (hr >= 0) return S_OK;
     if (grfdex & 0x2 /* fdexNameEnsure */) {
         DISPID eid = -1;
+        bool oom = false;
         DomTreeLock _tlk(n_);
-        for (size_t i = 0; i < n_->expando_order_.size(); i++) {
-            if (n_->expando_order_[i] == nm) {
-                eid = kNodeExpandoBase + (DISPID)i;
-                break;
+        auto it = n_->expandos_.find(nm);
+        if (it != n_->expandos_.end()) {
+            it->second.live = true;
+            eid = kNodeExpandoBase + (DISPID)it->second.idx;
+        } else {
+            size_t idx = n_->expando_order_.size();
+            if (idx >= (size_t)(kAxDispidBase - kNodeExpandoBase)) {
+                oom = true;
+            } else {
+                std::u16string key_vec;
+                if (!tt::try_str_reserve(key_vec, nm.size()) ||
+                    !tt::try_vec_grow(n_->expando_order_, idx + 1)) {
+                    oom = true;
+                } else {
+                    key_vec.assign(nm);
+                    if (!tt::try_hash_insert_probe(n_->expandos_)) {
+                        oom = true;
+                    } else {
+                        n_->expandos_.emplace(std::move(nm), DomNode::ExpandoEntry{ nullptr, idx, true });
+                        n_->expando_order_.push_back(std::move(key_vec));
+                        eid = kNodeExpandoBase + (DISPID)idx;
+                    }
+                }
             }
         }
-        if (eid == -1) {
-            size_t idx = n_->expando_order_.size();
-            n_->expando_order_.push_back(nm);
-            n_->expandos_[nm] = nullptr;
-            eid = kNodeExpandoBase + (DISPID)idx;
-        }
         _tlk.unlock();
+        if (oom) return E_OUTOFMEMORY;
         *pid = eid;
         return S_OK;
     }
@@ -6754,7 +6808,10 @@ HRESULT WINAPI DomNode::DispExSub::DeleteMemberByName(BSTR bstrName, DWORD)
     std::shared_ptr<VariantBox> old;
     DomTreeLock _tlk(n_);
     auto it = n_->expandos_.find(nm);
-    if (it != n_->expandos_.end()) { old = std::move(it->second); n_->expandos_.erase(it); }
+    if (it != n_->expandos_.end() && it->second.live) {
+        old = std::move(it->second.val);
+        it->second.live = false;
+    }
     _tlk.unlock();
     return S_OK;
 }
@@ -6767,7 +6824,10 @@ HRESULT WINAPI DomNode::DispExSub::DeleteMemberByDispID(DISPID id)
     DomTreeLock _tlk(n_);
     if (idx < n_->expando_order_.size()) {
         auto it = n_->expandos_.find(n_->expando_order_[idx]);
-        if (it != n_->expandos_.end()) { old = std::move(it->second); n_->expandos_.erase(it); }
+        if (it != n_->expandos_.end() && it->second.live) {
+            old = std::move(it->second.val);
+            it->second.live = false;
+        }
     }
     _tlk.unlock();
     return S_OK;
@@ -6797,7 +6857,8 @@ HRESULT WINAPI DomNode::DispExSub::GetNextDispID(DWORD, DISPID id, DISPID *pid)
     DomTreeLock _tlk(n_);
     size_t start = (id == -1) ? 0 : (id >= kNodeExpandoBase ? (size_t)(id - kNodeExpandoBase) + 1 : 0);
     for (size_t i = start; i < n_->expando_order_.size(); i++) {
-        if (n_->expandos_.count(n_->expando_order_[i])) {
+        auto it = n_->expandos_.find(n_->expando_order_[i]);
+        if (it != n_->expandos_.end() && it->second.live) {
             next_id = kNodeExpandoBase + (DISPID)i;
             break;
         }
@@ -14154,11 +14215,11 @@ static void collect_teardown_locked(DomNode *cur,
     if (cur->ax_host_) hosts.push_back(std::move(cur->ax_host_));
     if (cur->ev_store_) stores.push_back(cur->ev_store_);
     for (const auto &e : cur->expandos_) {
-        if (!e.second || (e.second->v.vt != VT_DISPATCH && e.second->v.vt != VT_UNKNOWN)) continue;
-        tt::IUnknown *u = (e.second->v.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(e.second->v.pdispVal) : e.second->v.punkVal;
+        if (!e.second.live || !e.second.val || (e.second.val->v.vt != VT_DISPATCH && e.second.val->v.vt != VT_UNKNOWN)) continue;
+        tt::IUnknown *u = (e.second.val->v.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(e.second.val->v.pdispVal) : e.second.val->v.punkVal;
         if (!u) continue;
         cur->add_ref();
-        cands.push_back(ExpandoCand{ cur, e.first, e.second });
+        cands.push_back(ExpandoCand{ cur, e.first, e.second.val });
     }
     for (DomNode *ch : cur->children_) collect_teardown_locked(ch, hosts, stores, cands, depth + 1);
 }
@@ -14197,11 +14258,11 @@ void tt_mshtml_dom_close_activex(const std::shared_ptr<DomTree> &tree)
         pthread_mutex_lock(&tree->mu_);
         for (auto &c : to_drop) {
             auto it = c.node->expandos_.find(c.key);
-            if (it != c.node->expandos_.end() && it->second == c.box) {
+            if (it != c.node->expandos_.end() && it->second.live && it->second.val == c.box) {
                 if (DomAttr *a = c.node->find_attr_locked(c.key))
                     dropped_boxes.push_back(a->set_value_locked(a->value_locked()));
-                dropped_boxes.push_back(std::move(it->second));
-                c.node->expandos_.erase(it);
+                dropped_boxes.push_back(std::move(it->second.val));
+                it->second.live = false;
             }
         }
         pthread_mutex_unlock(&tree->mu_);

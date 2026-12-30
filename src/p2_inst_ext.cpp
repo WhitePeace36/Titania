@@ -918,82 +918,99 @@ static bool wim_decompress_resource(int fd, const WIM_HEADER_ &hdr, const WIM_RE
         return false;
     if (!(rh.Flags & WIM_RESHDR_COMPRESSED_)) {
         if (comp_sz < orig_sz) return false;
-        std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t)orig_sz]);
-        if (!buf) return false;
-        if (!tt_pread_all(fd, buf.get(), (size_t)orig_sz, (off_t)rh.Offset)) return false;
-        return out.append(buf.get(), (size_t)orig_sz);
+        if (!out.resize((size_t)orig_sz)) return false;
+        if (!tt_pread_all(fd, out.bytes(), (size_t)orig_sz, (off_t)rh.Offset)) { out.reset(); return false; }
+        return true;
     }
     uint32_t chunk_sz = hdr.dwCompressionSize ? hdr.dwCompressionSize : 32768u;
-    if (chunk_sz < 4096u || chunk_sz > (1u << 26)) chunk_sz = 32768u;
+    if (chunk_sz < 4096u) chunk_sz = 32768u;
     uint64_t nchunks = (orig_sz / chunk_sz) + ((orig_sz % chunk_sz) != 0u ? 1u : 0u);
-    if (nchunks == 0 || nchunks > (1ULL << 26)) return false;
+    if (nchunks == 0) return false;
     size_t entry_w = (orig_sz >= (1ULL << 32)) ? 8u : 4u;
-    uint64_t tab_bytes = (nchunks > 1u) ? (nchunks - 1u) * entry_w : 0u;
-    if (tab_bytes > comp_sz) return false;
-    std::vector<uint64_t> ends;
-    size_t ends_bytes = 0;
-    if ((size_t)nchunks > ends.max_size() ||
-        !tt::checked_mul((size_t)nchunks, sizeof(uint64_t), &ends_bytes) ||
-        !tt::try_alloc_probe(ends_bytes))
+    uint64_t tab_bytes = 0;
+    if (nchunks > 1u && __builtin_mul_overflow(nchunks - 1u, (uint64_t)entry_w, &tab_bytes))
         return false;
-    ends.resize((size_t)nchunks, 0);
-    if (nchunks > 1u) {
-        std::unique_ptr<uint8_t[]> tbuf(new (std::nothrow) uint8_t[(size_t)tab_bytes]);
-        if (!tbuf || !tt_pread_all(fd, tbuf.get(), (size_t)tab_bytes, (off_t)rh.Offset)) return false;
-        for (size_t i = 0; i + 1 < (size_t)nchunks; i++) {
-            ends[i] = (entry_w == 8u) ? tt_rd64_le(tbuf.get() + i * 8u) : tt_rd32_le(tbuf.get() + i * 4u);
-            if (ends[i] > comp_sz - tab_bytes || (i > 0 && ends[i] < ends[i - 1])) return false;
-        }
-    }
-    ends[(size_t)nchunks - 1] = comp_sz - tab_bytes;
+    if (tab_bytes > comp_sz) return false;
 
-    std::unique_ptr<uint8_t[]> dst(new (std::nothrow) uint8_t[(size_t)orig_sz]);
-    if (!dst) return false;
+    if (!out.resize((size_t)orig_sz)) return false;
+    uint8_t *dst = out.bytes();
     uint64_t data_base = rh.Offset + tab_bytes;
+    uint64_t data_span = comp_sz - tab_bytes;
     int comp_alg = 0;
     if (hdr.dwFlags & 0x00100000u) comp_alg = 3;      /* LZMS */
     else if (hdr.dwFlags & 0x00040000u) comp_alg = 2; /* LZX */
     else if (hdr.dwFlags & 0x00020000u) comp_alg = 1; /* XPRESS */
     int lzx_bits = 15;
-    while ((1u << lzx_bits) < chunk_sz && lzx_bits < 21) lzx_bits++;
+    while (lzx_bits < 21 && (1u << lzx_bits) < chunk_sz) lzx_bits++;
 
     std::vector<uint8_t> cbuf;
+    uint8_t tpage[8192];
+    uint64_t tpage_off = UINT64_MAX;
+    size_t tpage_len = 0;
     uint64_t prev_end = 0;
     uint64_t out_off = 0;
-    for (size_t i = 0; i < (size_t)nchunks; i++) {
-        uint64_t csz = ends[i] - prev_end;
+    for (uint64_t i = 0; i < nchunks; i++) {
+        uint64_t cur_end = data_span;
+        if (i + 1u < nchunks) {
+            uint64_t eoff = i * (uint64_t)entry_w;
+            if (tpage_off == UINT64_MAX || eoff < tpage_off || eoff + entry_w > tpage_off + tpage_len) {
+                tpage_off = eoff;
+                uint64_t rem = tab_bytes - tpage_off;
+                tpage_len = (size_t)std::min<uint64_t>(sizeof(tpage), rem);
+                if (tpage_len < entry_w || !tt_pread_all(fd, tpage, tpage_len, (off_t)(rh.Offset + tpage_off))) {
+                    out.reset();
+                    return false;
+                }
+            }
+            const uint8_t *ep = tpage + (size_t)(eoff - tpage_off);
+            cur_end = (entry_w == 8u) ? tt_rd64_le(ep) : tt_rd32_le(ep);
+            if (cur_end > data_span || cur_end < prev_end) {
+                out.reset();
+                return false;
+            }
+        }
+        uint64_t csz = cur_end - prev_end;
         uint64_t usz = std::min<uint64_t>(chunk_sz, orig_sz - out_off);
         if (csz == 0 || csz > usz || prev_end > (uint64_t)INT64_MAX - data_base ||
-            csz > (uint64_t)INT64_MAX - (data_base + prev_end))
+            csz > (uint64_t)INT64_MAX - (data_base + prev_end)) {
+            out.reset();
             return false;
+        }
         if (cbuf.size() < (size_t)csz) {
-            if ((size_t)csz > cbuf.max_size() || !tt::try_alloc_probe((size_t)csz)) return false;
+            if (!tt::try_vec_grow(cbuf, (size_t)csz)) { out.reset(); return false; }
             cbuf.resize((size_t)csz);
         }
-        if (!tt_pread_all(fd, cbuf.data(), (size_t)csz, (off_t)(data_base + prev_end))) return false;
+        if (!tt_pread_all(fd, cbuf.data(), (size_t)csz, (off_t)(data_base + prev_end))) { out.reset(); return false; }
         if (csz == usz) {
-            memcpy(dst.get() + out_off, cbuf.data(), (size_t)usz);
+            memcpy(dst + out_off, cbuf.data(), (size_t)usz);
         } else if (comp_alg == 1) {
             size_t prod = 0;
-            if (tt_xca_decompress(4 /* XPRESS_HUFF */, cbuf.data(), (size_t)csz, dst.get() + out_off, (size_t)usz, &prod) != TT_XCA_OK || prod != usz) {
+            if (tt_xca_decompress(4 /* XPRESS_HUFF */, cbuf.data(), (size_t)csz, dst + out_off, (size_t)usz, &prod) != TT_XCA_OK || prod != usz) {
                 prod = 0;
-                if (tt_xca_decompress(3 /* XPRESS */, cbuf.data(), (size_t)csz, dst.get() + out_off, (size_t)usz, &prod) != TT_XCA_OK || prod != usz)
+                if (tt_xca_decompress(3 /* XPRESS */, cbuf.data(), (size_t)csz, dst + out_off, (size_t)usz, &prod) != TT_XCA_OK || prod != usz) {
+                    out.reset();
                     return false;
+                }
             }
         } else if (comp_alg == 2) {
             tt_lzx lzx;
-            if (!lzx.init(lzx_bits) || !lzx.frame(cbuf.data(), (size_t)csz, dst.get() + out_off, (size_t)usz))
+            if (!lzx.init(lzx_bits) || !lzx.frame(cbuf.data(), (size_t)csz, dst + out_off, (size_t)usz)) {
+                out.reset();
                 return false;
+            }
         } else if (comp_alg == 3) {
-            if (!tt_lzms_decompress(cbuf.data(), (size_t)csz, dst.get() + out_off, (size_t)usz))
+            if (!tt_lzms_decompress(cbuf.data(), (size_t)csz, dst + out_off, (size_t)usz)) {
+                out.reset();
                 return false;
+            }
         } else {
+            out.reset();
             return false;
         }
-        prev_end = ends[i];
+        prev_end = cur_end;
         out_off += usz;
     }
-    return out.append(dst.get(), (size_t)orig_sz);
+    return true;
 }
 
 static bool wim_write_resource(WimArchive &a, const uint8_t *data, size_t len, BYTE base_flags,

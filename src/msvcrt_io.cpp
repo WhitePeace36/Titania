@@ -192,20 +192,65 @@ int dos_to_errno(DWORD e)
 template <crt_dll D> [[gnu::noinline, gnu::cold]] CDECL int refuse(int e) { errno = e; crt_refuse<D>(e); return -1; }   /* what Windows was asked about */
 /* The descriptor functions call the handler for a descriptor that is not open, as Microsoft documents them (bug: only
  * _read did); -2, _fileno of a standard stream a GUI program never had, is only EBADF: `if (fd_closed(i)) return fail_fd(fd);` */
-inline bool fd_closed(const ioinfo *i) { return i->handle != NO_CONSOLE_H && !(i->wxflag & WX_OPEN); }
+inline bool fd_closed(const ioinfo *i) { return !i || (i->handle != NO_CONSOLE_H && !(i->wxflag & WX_OPEN)); }
 [[gnu::noinline, gnu::cold]] CDECL int fail_fd(int fd) { *tt_crt_doserrno() = 0; return fd == NO_CONSOLE_FD ? fail(EBADF_) : fail_pmt(EBADF_); }
 
 /* ------------------------------------------------------------------ descriptor table */
 ioinfo *block0;   /* descriptors 0-31: on the CRT heap like every block (see ioinfo_static_init) */
-ioinfo badioinfo = { INVALID_H, WX_TEXT, { 0 }, 0, {} };
 pthread_once_t io_once = PTHREAD_ONCE_INIT;
-int crt_fmode_ = 0, ucrt_fmode_ = O_TEXT_, crt_commode_ = 0, crt_umask_[2] = {};   /* each runtime has a _fmode (Win11 26100, sweep344 state.*); the mask: msvcrt.dll's, ucrtbase.dll's (sweep324 p3._umask) */
+int crt_umask_[2] = {};
 int max_streams = 512;
 bool io_ready;
+#ifdef __x86_64__
+ioinfo badioinfo = { INVALID_H, WX_TEXT, { 0 }, 0, {} };
+int crt_fmode_ = 0, ucrt_fmode_ = O_TEXT_, crt_commode_ = 0;   /* each runtime has a _fmode (Win11 26100, sweep344 state.*); the mask: msvcrt.dll's, ucrtbase.dll's (sweep324 p3._umask) */
 FILEm iob[IOB_ENTRIES];
 }
 extern "C" { ioinfo *tt_crt_pioinfo[MAX_FILES / FD_BLOCK]; }
 namespace {
+inline ioinfo **pioinfo_tbl(void) { return tt_crt_pioinfo; }
+inline ioinfo *badioinfo_ptr(void) { return &badioinfo; }
+inline bool is_badioinfo(const ioinfo *i) { return i == &badioinfo; }
+inline FILEm *iob_arr(void) { return iob; }
+inline int *fmode_cell(bool ucrt) { return ucrt ? &ucrt_fmode_ : &crt_fmode_; }
+inline int *commode_cell(void) { return &crt_commode_; }
+#else
+struct CrtIoLowData {
+    ioinfo *pioinfo[MAX_FILES / FD_BLOCK];
+    ioinfo badioinfo;
+    FILEm iob[IOB_ENTRIES];
+    int crt_fmode;
+    int ucrt_fmode;
+    int crt_commode;
+};
+}
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+extern "C" { ioinfo **tt_crt_pioinfo_low = nullptr; }
+namespace {
+CrtIoLowData *crt_io_low_ptr = nullptr;
+CrtIoLowData *crt_io_low(void)
+{
+    CrtIoLowData *cur = __atomic_load_n(&crt_io_low_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    auto *p = static_cast<CrtIoLowData *>(tt_low_data_alloc(sizeof(CrtIoLowData), alignof(CrtIoLowData)));
+    if (!p) return nullptr;
+    p->badioinfo = { INVALID_H, WX_TEXT, { 0 }, 0, {} };
+    p->crt_fmode = 0;
+    p->ucrt_fmode = O_TEXT_;
+    p->crt_commode = 0;
+    CrtIoLowData *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&crt_io_low_ptr, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    __atomic_store_n(&tt_crt_pioinfo_low, &p->pioinfo[0], __ATOMIC_RELEASE);
+    return p;
+}
+inline ioinfo **pioinfo_tbl(void) { CrtIoLowData *d = crt_io_low(); return d ? d->pioinfo : nullptr; }
+inline ioinfo *badioinfo_ptr(void) { CrtIoLowData *d = crt_io_low(); return d ? &d->badioinfo : nullptr; }
+inline bool is_badioinfo(const ioinfo *i) { return !i || i == badioinfo_ptr(); }
+inline FILEm *iob_arr(void) { CrtIoLowData *d = crt_io_low(); return d ? d->iob : nullptr; }
+inline int *fmode_cell(bool ucrt) { CrtIoLowData *d = crt_io_low(); return d ? (ucrt ? &d->ucrt_fmode : &d->crt_fmode) : nullptr; }
+inline int *commode_cell(void) { CrtIoLowData *d = crt_io_low(); return d ? &d->crt_commode : nullptr; }
+#endif
 
 ioinfo *new_block(void)
 {
@@ -221,7 +266,7 @@ static void ioinfo_block0_init_once(void)
 {
     block0 = new_block();
     if (!block0) abort();
-    tt_crt_pioinfo[0] = block0;
+    if (ioinfo **tbl = pioinfo_tbl()) tbl[0] = block0;
 }
 }
 extern "C" void tt_crt_ioinfo_init(void) { pthread_once(&block0_once, ioinfo_block0_init_once); }
@@ -243,8 +288,9 @@ inline void ensure_init(void) { if (__builtin_expect(!__atomic_load_n(&io_ready,
 __attribute__((always_inline)) inline ioinfo *get_ioinfo_nolock(int fd)
 {
     ensure_init();
-    ioinfo *b = fd >= 0 && fd < MAX_FILES ? __atomic_load_n(&tt_crt_pioinfo[fd / FD_BLOCK], __ATOMIC_ACQUIRE) : nullptr;
-    return b ? b + fd % FD_BLOCK : &badioinfo;
+    ioinfo **tbl = pioinfo_tbl();
+    ioinfo *b = (tbl && fd >= 0 && fd < MAX_FILES) ? __atomic_load_n(&tbl[fd / FD_BLOCK], __ATOMIC_ACQUIRE) : nullptr;
+    return b ? b + fd % FD_BLOCK : badioinfo_ptr();
 }
 /* A descriptor's lock is created when it is first used. The mutex guarding that is a leaf lock (nothing is
  * taken while it is held): with the files lock (FilesLock) here, a thread holding a stream lock and
@@ -265,12 +311,12 @@ __attribute__((always_inline)) inline void init_cs(ioinfo *i)
 CDECL TT_NOSP ioinfo *get_ioinfo(int fd)
 {
     ioinfo *i = get_ioinfo_nolock(fd);
-    if (i == &badioinfo) return i;
+    if (is_badioinfo(i)) return i;
     init_cs(i);
     EnterCriticalSection_p()(&i->crit);
     return i;
 }
-CDECL TT_NOSP void release_ioinfo(ioinfo *i) { if (i != &badioinfo && (i->exflag & EF_CRIT_INIT)) LeaveCriticalSection_p()(&i->crit); }
+CDECL TT_NOSP void release_ioinfo(ioinfo *i) { if (!is_badioinfo(i) && (i->exflag & EF_CRIT_INIT)) LeaveCriticalSection_p()(&i->crit); }
 /* the locks below: lock, then the entry for a jump out of the call; the members go the other way round. A stream or file
  * whose thread ended in the call stays locked, as on Windows (its next user hangs, ExitProcess ends the process there:
  * recorded, 26100): a half-written buffer must not be written on. */
@@ -284,17 +330,19 @@ struct IoLock : IoHold {
 bool alloc_block(int fd)
 {
     if (fd < 0 || fd >= MAX_FILES) { errno = ENFILE_; return false; }
+    ioinfo **tbl = pioinfo_tbl();
+    if (!tbl) { errno = ENOMEM_; return false; }
     ioinfo *b = new_block();
     if (!b) { errno = ENOMEM_; return false; }
     ioinfo *expected = nullptr;
-    if (!__atomic_compare_exchange_n(&tt_crt_pioinfo[fd / FD_BLOCK], &expected, b, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) tt_heap_free(b);
+    if (!__atomic_compare_exchange_n(&tbl[fd / FD_BLOCK], &expected, b, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) tt_heap_free(b);
     return true;
 }
 ioinfo *get_ioinfo_alloc_fd(int fd)
 {
     ioinfo *i = get_ioinfo(fd);
-    if (i != &badioinfo) return i;
-    if (!alloc_block(fd)) return &badioinfo;
+    if (!is_badioinfo(i)) return i;
+    if (!alloc_block(fd)) return badioinfo_ptr();
     return get_ioinfo(fd);
 }
 /* the lowest free descriptor, locked */
@@ -303,9 +351,10 @@ ioinfo *get_ioinfo_alloc(int *fd)
     *fd = -1;
     for (int k = 0; k < MAX_FILES; k++) {
         ioinfo *i = get_ioinfo_nolock(k);
-        if (i == &badioinfo) {
-            if (!alloc_block(k)) return &badioinfo;
+        if (is_badioinfo(i)) {
+            if (!alloc_block(k)) return badioinfo_ptr();
             i = get_ioinfo_nolock(k);
+            if (is_badioinfo(i)) return badioinfo_ptr();
         }
         if (__atomic_load_n(&i->handle, __ATOMIC_RELAXED) != INVALID_H) continue;
         init_cs(i);
@@ -316,12 +365,14 @@ ioinfo *get_ioinfo_alloc(int *fd)
         }
     }
     errno = EMFILE_;
-    return &badioinfo;
+    return badioinfo_ptr();
 }
 CDECL TT_NOSP int fd_of(const ioinfo *i)
 {
+    ioinfo **tbl = pioinfo_tbl();
+    if (!tbl) return -1;
     for (int b = 0; b < MAX_FILES / FD_BLOCK; b++) {
-        ioinfo *blk = __atomic_load_n(&tt_crt_pioinfo[b], __ATOMIC_ACQUIRE);
+        ioinfo *blk = __atomic_load_n(&tbl[b], __ATOMIC_ACQUIRE);
         if (blk && i >= blk && i < blk + FD_BLOCK) return b * FD_BLOCK + (int)(i - blk);
     }
     return -1;
@@ -354,7 +405,7 @@ void set_fd(ioinfo *i, HANDLE h, int flag)
 CDECL TT_NOSP void free_fd(ioinfo *i)
 {
     int fd = fd_of(i);
-    if (i != &badioinfo) { i->handle = INVALID_H; i->wxflag = 0; }
+    if (!is_badioinfo(i)) { i->handle = INVALID_H; i->wxflag = 0; }
     clear_u8_raw(fd);
     if (fd >= 0 && fd < 3) KCALL(SetStdHandle, std_id(fd), (HANDLE)nullptr);
 }
@@ -362,7 +413,7 @@ int alloc_fd(HANDLE h, int flag)
 {
     int fd;
     ioinfo *i = get_ioinfo_alloc(&fd);
-    if (i == &badioinfo) return -1;
+    if (is_badioinfo(i)) return -1;
     set_fd(i, h, flag);
     release_ioinfo(i);
     return fd;
@@ -375,8 +426,10 @@ int type_flags(HANDLE h)
 
 void init_std_streams(void)
 {
+    FILEm *arr = iob_arr();
+    if (!arr) return;
     for (int k = 0; k < 3; k++) {
-        FILEm *f = &iob[k];
+        FILEm *f = &arr[k];
         f->_file = block0[k].handle == NO_CONSOLE_H ? NO_CONSOLE_FD : k;
         f->_tmpfname = nullptr;
         f->_flag = k == 0 ? IOREAD : IOWRT;
@@ -408,7 +461,8 @@ void io_init(void)
 /* what the runtimes do differently: the _fmode, and _O_OBTAIN_DIR, which msvcrt.dll does not know (sweep344 calls.*._open.folder) */
 int open_flags(int oflags, bool ucrt)
 {
-    if (!(oflags & (O_BINARY_ | O_TEXT_ | O_WTEXT_ | O_U16TEXT_ | O_U8TEXT_))) oflags |= (ucrt ? ucrt_fmode_ : crt_fmode_) & O_BINARY_ ? O_BINARY_ : O_TEXT_;
+    int *fm = fmode_cell(ucrt);
+    if (!(oflags & (O_BINARY_ | O_TEXT_ | O_WTEXT_ | O_U16TEXT_ | O_U8TEXT_))) oflags |= (fm && (*fm & O_BINARY_)) ? O_BINARY_ : O_TEXT_;
     return ucrt ? oflags : oflags & ~O_OBTAIN_DIR_;
 }
 int split_oflags(int oflags)
@@ -483,7 +537,7 @@ extern "C" int tt_crt_wsopen(const WCHAR *path, int oflags, int shflags, int pmo
     /* the descriptor first, as the UCRT: without one the file must not be emptied. Its lock keeps it until the end */
     int nfd;
     IoLock slot(get_ioinfo_alloc(&nfd));
-    if (slot.i == &badioinfo) return errno;
+    if (is_badioinfo(slot.i)) return errno;
     HANDLE h = KCALL(CreateFileW, path, access, sharing, &sa, creation, attrib, (HANDLE)nullptr);
     if (h == INVALID_H) { set_errno_last(); return errno; }
     wx |= type_flags(h);
@@ -648,7 +702,7 @@ static CDECL int tt__dup2(int od, int nd)
         if (fds[0] > fds[1]) std::swap(fds[0], fds[1]);
         if (nfds == 3 && fds[1] > fds[2]) std::swap(fds[1], fds[2]);
         if (fds[0] > fds[1]) std::swap(fds[0], fds[1]);
-        auto lock_slot = [&](int f) -> ioinfo * { return f < 0 ? &badioinfo : (f == nd ? get_ioinfo_alloc_fd(nd) : get_ioinfo(f)); };
+        auto lock_slot = [&](int f) -> ioinfo * { return f < 0 ? badioinfo_ptr() : (f == nd ? get_ioinfo_alloc_fd(nd) : get_ioinfo(f)); };
         IoLock l0(lock_slot(fds[0]));
         IoLock l1(lock_slot(fds[1]));
         IoLock l2(lock_slot(nfds == 3 ? fds[2] : -1));
@@ -659,7 +713,7 @@ static CDECL int tt__dup2(int od, int nd)
             return nullptr;
         };
         ioinfo *io = pick(od), *in = pick(nd), *isib = sib >= 0 ? pick(sib) : nullptr;
-        if (in == &badioinfo) ret = fail(EBADF_);
+        if (is_badioinfo(in)) ret = fail(EBADF_);
         else if (io->wxflag & WX_OPEN) {
             HANDLE h;
             KeepErrno k;
@@ -702,7 +756,7 @@ static CDECL int tt__dup(int od)
     }
     int fd;
     ioinfo *in = get_ioinfo_alloc(&fd);
-    if (in == &badioinfo) {
+    if (is_badioinfo(in)) {
         KeepErrno k;
         CloseHandle_p()(h);
         return -1;
@@ -716,7 +770,7 @@ static CDECL int tt__dup(int od)
 namespace {
 CDECL TT_NOSP int64_t lseek_locked(ioinfo *i, int64_t off, int whence)
 {
-    if (i->handle == INVALID_H || i == &badioinfo) return fail(EBADF_);
+    if (is_badioinfo(i) || i->handle == INVALID_H) return fail(EBADF_);
     if (whence < 0 || whence > 2) return fail(EINVAL_);
     int64_t np = 0;
     KeepErrnoMs k;
@@ -767,7 +821,7 @@ static CDECL TT_NOSP LONG tt__tell(int fd) { return tt__lseek(fd, 0, 1); }
 static CDECL TT_NOSP int tt__isatty(int fd)
 {
     ioinfo *i = get_ioinfo_nolock(fd);
-    if (i == &badioinfo) { fail_fd(fd); return 0; }
+    if (is_badioinfo(i)) { fail_fd(fd); return 0; }
     return i->wxflag & WX_TTY;
 }
 static CDECL TT_NOSP int tt__eof(int fd)
@@ -1280,14 +1334,15 @@ std::vector<BYTE> tt_crt_fd_table(void)
     std::vector<BYTE> fl;
     std::vector<HANDLE> hs;
     int last = 0;
-    for (int fd = 0; fd < LIMIT; fd++) {
-        if (!__atomic_load_n(&tt_crt_pioinfo[fd / FD_BLOCK], __ATOMIC_ACQUIRE)) {
+    ioinfo **tbl = pioinfo_tbl();
+    for (int fd = 0; tbl && fd < LIMIT; fd++) {
+        if (!__atomic_load_n(&tbl[fd / FD_BLOCK], __ATOMIC_ACQUIRE)) {
             fd = (fd / FD_BLOCK + 1) * FD_BLOCK - 1;
             continue;
         }
         IoLock l(fd);
         ioinfo *i = l.i;
-        if (i == &badioinfo || i->handle == INVALID_H) continue;
+        if (is_badioinfo(i) || i->handle == INVALID_H) continue;
         last = fd + 1;
         DWORD info = 0;
         if ((i->wxflag & (WX_OPEN | WX_DONTINHERIT)) == WX_OPEN && i->handle != NO_CONSOLE_H &&
@@ -1341,22 +1396,33 @@ extern "C" void tt_crt_inherit_fds(const BYTE *blob, size_t size)
         if (!o) continue;
         tt_object_release(o);
         /* this runs before the process's first thread is a Windows thread: no critical sections yet */
-        if (!tt_crt_pioinfo[fd / FD_BLOCK] && !alloc_block((int)fd)) continue;
+        ioinfo **tbl = pioinfo_tbl();
+        if (!tbl) continue;
+        if (!tbl[fd / FD_BLOCK] && !alloc_block((int)fd)) continue;
         /* the standard descriptors are text whatever the parent had */
-        set_fdinfo(&tt_crt_pioinfo[fd / FD_BLOCK][fd % FD_BLOCK], h, (flags[fd] & ~WX_OPEN) | (fd < 3 ? WX_TEXT : 0));
+        set_fdinfo(&tbl[fd / FD_BLOCK][fd % FD_BLOCK], h, (flags[fd] & ~WX_OPEN) | (fd < 3 ? WX_TEXT : 0));
     }
 }
 
 /* ------------------------------------------------------------------ _fmode, _commode, _umask */
-template <bool ucrt> static CDECL int *tt___p__fmode(void) { return ucrt ? &ucrt_fmode_ : &crt_fmode_; }
-static CDECL int *tt___p__commode(void) { return &crt_commode_; }
+template <bool ucrt> static CDECL int *tt___p__fmode(void) { return fmode_cell(ucrt); }
+static CDECL int *tt___p__commode(void) { return commode_cell(); }
 template <bool ucrt> static CDECL int tt__set_fmode(int m)
 {
     if (m != O_TEXT_ && m != O_BINARY_ && m != O_WTEXT_) { fail_pmt(EINVAL_); return EINVAL_; }
-    *tt___p__fmode<ucrt>() = m;
+    int *p = tt___p__fmode<ucrt>();
+    if (!p) { errno = ENOMEM_; return ENOMEM_; }
+    *p = m;
     return 0;
 }
-template <bool ucrt> static CDECL int tt__get_fmode(int *m) { if (!m) { fail_pmt(EINVAL_); return EINVAL_; } *m = *tt___p__fmode<ucrt>(); return 0; }
+template <bool ucrt> static CDECL int tt__get_fmode(int *m)
+{
+    if (!m) { fail_pmt(EINVAL_); return EINVAL_; }
+    int *p = tt___p__fmode<ucrt>();
+    if (!p) { errno = ENOMEM_; return ENOMEM_; }
+    *m = *p;
+    return 0;
+}
 /* ================================================================== streams */
 namespace {
 file_crit *fstreams;       /* slots IOB_ENTRIES.. (never freed: a closed FILE stays valid memory, as on Windows) */
@@ -1368,7 +1434,7 @@ int ufstreams_ready = 0;
 FILEm *get_file(int i)
 {
     if (i >= max_streams) return nullptr;
-    if (i < IOB_ENTRIES) return &iob[i];
+    if (i < IOB_ENTRIES) { FILEm *arr = iob_arr(); return arr ? &arr[i] : nullptr; }
     if (!fstreams) {
         file_crit *f = (file_crit *)calloc(MAX_STREAMS - IOB_ENTRIES, sizeof(file_crit));
         if (!f) return nullptr;
@@ -1377,7 +1443,7 @@ FILEm *get_file(int i)
     }
     return &fstreams[i - IOB_ENTRIES].f;
 }
-int iob_index(const void *f) { const FILEm *p = (const FILEm *)f; return p >= iob && p < iob + IOB_ENTRIES ? (int)(p - iob) : -1; }
+int iob_index(const void *f) { FILEm *arr = iob_arr(); const FILEm *p = (const FILEm *)f; return arr && p >= arr && p < arr + IOB_ENTRIES ? (int)(p - arr) : -1; }
 file_crit *ext_of(const void *f)
 {
     file_crit *fs = __atomic_load_n(&fstreams, __ATOMIC_ACQUIRE);
@@ -1545,7 +1611,8 @@ inline void *std_fp(int idx)
 {
     ensure_init();
     if (__atomic_load_n(&ufstreams_ready, __ATOMIC_ACQUIRE)) return &ufstreams[idx];
-    return &iob[idx];
+    FILEm *arr = iob_arr();
+    return arr ? &arr[idx] : nullptr;
 }
 /* a free stream, now taken and locked (Locked); the files lock is held */
 void *alloc_fp(bool ucrt = false)
@@ -2224,7 +2291,7 @@ namespace {
 {
     IoLock l(f.file());
     ioinfo *i = l.i;
-    if (i == &badioinfo) return fail(EBADF_);
+    if (is_badioinfo(i)) return fail(EBADF_);
     int raw = (unsigned)f.file() < MAX_FILES ? __atomic_load_n(&u8_raw[f.file()], __ATOMIC_RELAXED) : 0;
     if (raw <= 0 || raw > lowio) return lowio;
     int64_t start = lowio - raw;
@@ -2384,7 +2451,7 @@ inline void clear_err_eof(const FView &f)
     f.flag() &= ~(f.fl_err() | f.fl_eof());
     if (f.file() < 0) return;
     IoLock l(f.file());
-    if (l.i != &badioinfo) l.i->wxflag &= ~WX_ATEOF;
+    if (!is_badioinfo(l.i)) l.i->wxflag &= ~WX_ATEOF;
 }
 }
 static CDECL TT_NOSP void tt_clearerr(void *f) { if (!f) { fail_pmt(EINVAL_); return; } FLock l(f); clear_err_eof(FView(f)); }
@@ -2531,7 +2598,7 @@ void tt_crt_flush_all_exit(int mode)
         if (!(f->_flag & IOWRT)) continue;
         /* the descriptor's lock, which the write takes: kept across the flush (it is recursive) */
         ioinfo *i = get_ioinfo_nolock(f->_file);
-        if (i == &badioinfo) { tt__fflush_nolock(f); continue; }
+        if (is_badioinfo(i)) { tt__fflush_nolock(f); continue; }
         if (exit_init_cs(i, deadline, suspended_gone) && exit_lock_cs(deadline, suspended_gone, &i->crit)) {
             IoLock il(i);
             tt__fflush_nolock(f);
@@ -2545,7 +2612,7 @@ void tt_crt_flush_all_exit(int mode)
             FLock sl(Locked{u});
             if (!(u->_flag & UIOWRT)) continue;
             ioinfo *i = get_ioinfo_nolock(u->_file);
-            if (i == &badioinfo) { tt__fflush_nolock(u); continue; }
+            if (is_badioinfo(i)) { tt__fflush_nolock(u); continue; }
             if (exit_init_cs(i, deadline, suspended_gone) && exit_lock_cs(deadline, suspended_gone, &i->crit)) {
                 IoLock il(i);
                 tt__fflush_nolock(u);
@@ -2569,7 +2636,7 @@ int parse_mode(const WCHAR *mode, int *oflags, int *sflags, bool ucrt)
     case 'A': case 'a': *oflags = O_CREAT_ | O_APPEND_ | (plus ? O_RDWR_ : O_WRONLY_); *sflags = plus ? IORW : IOWRT; break;
     default: return fail_pmt(EINVAL_);
     }
-    *sflags |= crt_commode_;
+    if (int *cm = commode_cell()) *sflags |= *cm;
     while (*mode && *mode != ',') {
         switch (*mode++) {
         case 'B': case 'b': *oflags = (*oflags | O_BINARY_) & ~O_TEXT_; break;
@@ -2934,8 +3001,8 @@ static CDECL int ucrt_tmpfile_s(void **out)
 }
 
 /* ---- the standard streams */
-static CDECL void *tt___iob_func(void) { ensure_init(); return iob; }
-static CDECL void *tt___acrt_iob_func(unsigned i) { ensure_init(); return i < 3 ? &iob[i] : nullptr; }
+static CDECL void *tt___iob_func(void) { ensure_init(); return iob_arr(); }
+static CDECL void *tt___acrt_iob_func(unsigned i) { ensure_init(); FILEm *arr = iob_arr(); return (arr && i < 3) ? &arr[i] : nullptr; }
 static CDECL TT_NOSP void *ucrt___acrt_iob_func(unsigned i) { ensure_ucrt_iob(); return i < 3 && ufstreams ? &ufstreams[i] : nullptr; }
 extern "C" void tt_crt_io_init(void) { ensure_init(); }
 
@@ -2972,7 +3039,7 @@ TT_D int d__close(int fd) { return closed(fd) ? refuse_fd<D>() : tt__close(fd); 
 TT_D int d__dup(int fd) { return closed(fd) ? refuse_fd<D>() : tt__dup(fd); }
 TT_D int d__dup2(int fd, int to) { return closed(fd) ? refuse_fd<D>() : tt__dup2(fd, to); }
 TT_D intptr_t d__get_osfhandle(int fd) { return closed(fd) ? refuse_fd<D>() : tt__get_osfhandle(fd); }
-TT_D int d__isatty(int fd) { return get_ioinfo_nolock(fd) == &badioinfo && fd != NO_CONSOLE_FD ? refuse_fd<D>(), 0 : tt__isatty(fd); }
+TT_D int d__isatty(int fd) { return is_badioinfo(get_ioinfo_nolock(fd)) && fd != NO_CONSOLE_FD ? refuse_fd<D>(), 0 : tt__isatty(fd); }
 TT_D LONG d__lseek(int fd, LONG off, int whence) { return closed(fd) ? refuse_fd<D>() : tt__lseek(fd, off, whence); }
 TT_D int d__read(int fd, void *b, unsigned n) { return closed(fd) ? refuse_fd<D>() : tt__read(fd, b, n); }
 TT_D int d__write(int fd, const void *b, unsigned n) { REFUSE_IF(!b && n && !fd_closed(get_ioinfo_nolock(fd)), EINVAL_, -1) return tt__write(fd, b, n); }   /* -2 too is closed (sweep341 *._write(-2)) */
@@ -3109,8 +3176,10 @@ TT_D int d__set_fmode(int m) { REFUSE_IF(m != O_TEXT_ && m != O_BINARY_ && m != 
     { "_wsopen_dispatch", (void *)tt__wsopen_dispatch<u> }, { "_creat", (void *)tt__creat<u> }, { "_wcreat", (void *)tt__wcreat<u> }, { "_pipe", (void *)tt__pipe<u> }, \
     { "__p__fmode", (void *)tt___p__fmode<u> }
 TT_EXPORTS("msvcrt", crt_io, ASKED(CRT_MSVCRT, ""),
+#ifdef __x86_64__
     { "__pioinfo", (void *)tt_crt_pioinfo }, { "__badioinfo", (void *)&badioinfo }, { "_iob", (void *)iob },
     { "_fmode", (void *)&crt_fmode_ }, { "_commode", (void *)&crt_commode_ },
+#endif
     OPEN_EXPORTS(false), { "_sopen_s_nolock", (void *)tt__sopen_s_nolock<false> }, { "_wsopen_s_nolock", (void *)tt__wsopen_s_nolock<false> },
     TT_X(_open_osfhandle),
     TT_X(_lseeki64), TT_X(_tell), TT_X(_telli64), TT_X(_eof),
@@ -3145,3 +3214,19 @@ TT_EXPORTS("ucrtbase", ucrt_io, ASKED(CRT_UCRT, ""), ASKED(CRT_SHARED, "_o_"), O
     { "tmpfile", (void *)ucrt_tmpfile }, { "gets_s", (void *)tt_gets_s<CRT_SHARED> }, { "_getws_s", (void *)tt__getws_s<CRT_SHARED> },
     TT_X(_ftelli64), TT_X(_ftelli64_nolock),
     { "_umask", (void *)d__umask<CRT_UCRT> }, { "_setmaxstdio", (void *)ucrt__setmaxstdio }, { "perror", (void *)ucrt_perror }, { "_wperror", (void *)ucrt__wperror })
+
+#ifndef __x86_64__
+static tt_export crt_io_data_exp[5];
+static tt_export_table crt_io_data_tab = { "msvcrt", crt_io_data_exp, 5, NULL };
+__attribute__((constructor)) static void crt_io_data_init(void)
+{
+    CrtIoLowData *d = crt_io_low();
+    if (!d) return;
+    crt_io_data_exp[0] = { "__pioinfo",   (void *)d->pioinfo };
+    crt_io_data_exp[1] = { "__badioinfo", (void *)&d->badioinfo };
+    crt_io_data_exp[2] = { "_iob",        (void *)d->iob };
+    crt_io_data_exp[3] = { "_fmode",      (void *)&d->crt_fmode };
+    crt_io_data_exp[4] = { "_commode",    (void *)&d->crt_commode };
+    tt_register_exports(&crt_io_data_tab);
+}
+#endif

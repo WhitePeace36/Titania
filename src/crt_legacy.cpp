@@ -19,7 +19,7 @@ extern void tt_rt_throw(int what, const char *msg);   /* src/msvcrt_cxx.cpp */
 #include <stdlib.h>
 #include <string.h>
 #ifndef __x86_64__
-#include <sys/mman.h>
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
 #endif
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
@@ -183,22 +183,73 @@ struct CrtDbgCells {
     int assert_busy;
     LONG break_alloc;
     int dbg_flag;
+    unsigned int amblksiz;
+    int fileinfo;
+    unsigned int basemajor;
+    unsigned int baseminor;
+    unsigned int baseversion;
+    unsigned int cpumode;
+    unsigned int osmode;
+    double huge_fb;
+    int argc_fb;
+    char **argv_fb;
+    int mb_cur_max_fb;
+    char *acmdln_fb;
+    void *aexit_rtn_fb;
+    int commode_fb;
+    char **environ_fb;
+    int fmode_fb;
+    unsigned int winmajor_fb;
+    unsigned int winminor_fb;
+    unsigned int winver_fb;
+    unsigned int osver_fb;
+    char *pgmptr_fb;
+    int sys_nerr_fb;
+    int32_t daylight_fb;
+    int32_t timezone_fb;
+    WORD *pctype_fb;
+    WORD *pwctype_fb;
+    uint32_t seeded_mask;
 };
 CrtDbgCells *crt_dbg_cells_ptr = nullptr;
 CrtDbgCells *crt_dbg_cells()
 {
     CrtDbgCells *cur = __atomic_load_n(&crt_dbg_cells_ptr, __ATOMIC_ACQUIRE);
     if (__builtin_expect(cur != nullptr, 1)) return cur;
-    auto *p = static_cast<CrtDbgCells *>(tt_heap_alloc(sizeof(CrtDbgCells), false));
+    auto *p = static_cast<CrtDbgCells *>(tt_low_data_alloc(sizeof(CrtDbgCells), alignof(CrtDbgCells)));
     if (!p) return nullptr;
     p->assert_busy = __atomic_load_n(&crt_assert_busy, __ATOMIC_RELAXED);
     p->break_alloc = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
     p->dbg_flag = __atomic_load_n(&crt_dbg_flag, __ATOMIC_RELAXED);
+    p->amblksiz = crt_amblksiz;
+    p->fileinfo = crt_fileinfo;
+    p->basemajor = crtdll_basemajor;
+    p->baseminor = crtdll_baseminor;
+    p->baseversion = crtdll_baseversion;
+    p->cpumode = crtdll_cpumode;
+    p->osmode = crtdll_osmode;
+    p->huge_fb = crtdll_huge_fallback;
+    p->argc_fb = crtdll_argc_fallback;
+    p->argv_fb = crtdll_argv_fallback;
+    p->mb_cur_max_fb = crtdll_mb_cur_max_fallback;
+    p->acmdln_fb = crtdll_acmdln_fallback;
+    p->aexit_rtn_fb = crtdll_aexit_rtn_fallback;
+    p->commode_fb = crtdll_commode_fallback;
+    p->environ_fb = crtdll_environ_fallback;
+    p->fmode_fb = crtdll_fmode_fallback;
+    p->winmajor_fb = crtdll_winmajor_fallback;
+    p->winminor_fb = crtdll_winminor_fallback;
+    p->winver_fb = crtdll_winver_fallback;
+    p->osver_fb = crtdll_osver_fallback;
+    p->pgmptr_fb = crtdll_pgmptr_fallback;
+    p->sys_nerr_fb = crtdll_sys_nerr_fallback;
+    p->daylight_fb = crt_daylight;
+    p->timezone_fb = crt_timezone;
+    p->pctype_fb = ctype_ptr;
+    p->pwctype_fb = pwctype_ptr;
     CrtDbgCells *expected = nullptr;
-    if (!__atomic_compare_exchange_n(&crt_dbg_cells_ptr, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        tt_heap_free(p);
+    if (!__atomic_compare_exchange_n(&crt_dbg_cells_ptr, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return expected;
-    }
     return p;
 }
 int *crt_dbg_flag_cell() { CrtDbgCells *c = crt_dbg_cells(); return c ? &c->dbg_flag : &crt_dbg_flag; }
@@ -587,6 +638,20 @@ int crt_rtc_init_count = 0;
 
 /* ------------------------------------------------------------------ crtdll live data routing */
 
+#ifndef __x86_64__
+template <class T>
+static void *crtdll_low_or_live(void *live, uint32_t bit, T *fb_cell, const T *direct_src = nullptr)
+{
+    if (live && (uintptr_t)live < 0x80000000u) return live;
+    CrtDbgCells *c = crt_dbg_cells();
+    if (!c) return nullptr;
+    const T *src = live ? static_cast<const T *>(live) : direct_src;
+    if (src && (__atomic_fetch_or(&c->seeded_mask, bit, __ATOMIC_ACQ_REL) & bit) == 0u)
+        *fb_cell = *src;
+    return (void *)fb_cell;
+}
+#endif
+
 extern "C" void *tt_crtdll_data_lookup(const char *func)
 {
     if (!func) return nullptr;
@@ -594,6 +659,7 @@ extern "C" void *tt_crtdll_data_lookup(const char *func)
     size_t len = strlen(func);
     if (len < 5 || strcmp(func + len - 4, "_dll") != 0) return nullptr;
 
+#ifdef __x86_64__
     /* For startup-initialized globals (argc/argv/acmdln/environ/pgmptr), call the UCRT's __p__* accessor (msvcrt.dll has them on i386 only)
      * once the main module is loaded so GetProcAddress sees initialized values even in UCRT/manual hosts. */
     if (!strcmp(func, "__argc_dll")) {
@@ -631,6 +697,62 @@ extern "C" void *tt_crtdll_data_lookup(const char *func)
     if (!strcmp(func, "_winminor_dll"))     return tt_builtin_lookup("msvcrt", "_winminor");
     if (!strcmp(func, "_winver_dll"))       return tt_builtin_lookup("msvcrt", "_winver");
     return nullptr;
+#else
+    CrtDbgCells *c = crt_dbg_cells();
+    if (!c) return nullptr;
+    if (!strcmp(func, "__argc_dll")) {
+        void *p = nullptr;
+        if (tt_main_module) { auto f = ucrt_fn<int *(CDECL *)(void)>("__p___argc"); if (f) p = f(); }
+        if (!p) p = tt_builtin_lookup("msvcrt", "__argc");
+        return crtdll_low_or_live(p, 1u << 0, &c->argc_fb);
+    }
+    if (!strcmp(func, "__argv_dll")) {
+        void *p = nullptr;
+        if (tt_main_module) { auto f = ucrt_fn<char ***(CDECL *)(void)>("__p___argv"); if (f) p = f(); }
+        if (!p) p = tt_builtin_lookup("msvcrt", "__argv");
+        return crtdll_low_or_live(p, 1u << 1, &c->argv_fb);
+    }
+    if (!strcmp(func, "_acmdln_dll")) {
+        void *p = nullptr;
+        if (tt_main_module) { auto f = ucrt_fn<char **(CDECL *)(void)>("__p__acmdln"); if (f) p = f(); }
+        if (!p) p = tt_builtin_lookup("msvcrt", "_acmdln");
+        return crtdll_low_or_live(p, 1u << 2, &c->acmdln_fb);
+    }
+    if (!strcmp(func, "_environ_dll")) {
+        void *p = nullptr;
+        if (tt_main_module) { auto f = ucrt_fn<char ***(CDECL *)(void)>("__p__environ"); if (f) p = f(); }
+        if (!p) p = tt_builtin_lookup("msvcrt", "_environ");
+        return crtdll_low_or_live(p, 1u << 3, &c->environ_fb);
+    }
+    if (!strcmp(func, "_pgmptr_dll")) {
+        void *p = nullptr;
+        if (tt_main_module) { auto f = ucrt_fn<char **(CDECL *)(void)>("__p__pgmptr"); if (f) p = f(); }
+        if (!p) p = tt_builtin_lookup("msvcrt", "_pgmptr");
+        return crtdll_low_or_live(p, 1u << 4, &c->pgmptr_fb);
+    }
+    if (!strcmp(func, "_HUGE_dll"))        return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_HUGE"),        1u << 5,  &c->huge_fb);
+    if (!strcmp(func, "__mb_cur_max_dll")) return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "__mb_cur_max"), 1u << 6,  &c->mb_cur_max_fb);
+    if (!strcmp(func, "_aexit_rtn_dll"))   return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_aexit_rtn"),   1u << 7,  &c->aexit_rtn_fb);
+    if (!strcmp(func, "_commode_dll"))     return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_commode"),     1u << 8,  &c->commode_fb);
+    if (!strcmp(func, "_fmode_dll"))       return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_fmode"),       1u << 9,  &c->fmode_fb);
+    if (!strcmp(func, "_baseversion_dll") || !strcmp(func, "_osver_dll"))
+        return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_osver"),    1u << 10, &c->osver_fb);
+    if (!strcmp(func, "_osmajor_dll") || !strcmp(func, "_winmajor_dll"))
+        return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_winmajor"), 1u << 11, &c->winmajor_fb);
+    if (!strcmp(func, "_osminor_dll") || !strcmp(func, "_winminor_dll"))
+        return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_winminor"), 1u << 12, &c->winminor_fb);
+    if (!strcmp(func, "_osversion_dll") || !strcmp(func, "_winver_dll"))
+        return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_winver"),   1u << 13, &c->winver_fb);
+    if (!strcmp(func, "_sys_nerr_dll"))    return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_sys_nerr"),    1u << 14, &c->sys_nerr_fb);
+    if (!strcmp(func, "_daylight_dll"))    return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_daylight"),    1u << 15, &c->daylight_fb, &crt_daylight);
+    if (!strcmp(func, "_timezone_dll"))    return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_timezone"),    1u << 16, &c->timezone_fb, &crt_timezone);
+    if (!strcmp(func, "_pctype_dll"))      return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_pctype"),      1u << 17, &c->pctype_fb,   &ctype_ptr);
+    if (!strcmp(func, "_pwctype_dll"))     return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_pwctype"),     1u << 18, &c->pwctype_fb,  &pwctype_ptr);
+    /* Seed _basemajor_dll/_baseminor_dll once after tt_main_module (tt_crt_told_version) without clobbering guest writes. */
+    if (!strcmp(func, "_basemajor_dll"))   return crtdll_low_or_live(nullptr, 1u << 19, &c->basemajor, tt_main_module ? &crtdll_basemajor : nullptr);
+    if (!strcmp(func, "_baseminor_dll"))   return crtdll_low_or_live(nullptr, 1u << 20, &c->baseminor, tt_main_module ? &crtdll_baseminor : nullptr);
+    return nullptr;
+#endif
 }
 
 /* ------------------------------------------------------------------ crtdll functions */
@@ -690,6 +812,24 @@ static CDECL char *tt__strspnp(const char *str1, const char *str2)
 
 /* ------------------------------------------------------------------ shared legacy msvcrt exports */
 
+#ifndef __x86_64__
+extern "C" CDECL unsigned int *tt___p__amblksiz(void) { CrtDbgCells *c = crt_dbg_cells(); return c ? &c->amblksiz : nullptr; }
+static CDECL int *tt___p__fileinfo(void) { CrtDbgCells *c = crt_dbg_cells(); return c ? &c->fileinfo : nullptr; }
+static CDECL int tt__get_fileinfo(int *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(int))) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    CrtDbgCells *c = crt_dbg_cells();
+    *out = c ? __atomic_load_n(&c->fileinfo, __ATOMIC_ACQUIRE) : __atomic_load_n(&crt_fileinfo, __ATOMIC_ACQUIRE);
+    return 0;
+}
+static CDECL int tt__set_fileinfo(int v)
+{
+    CrtDbgCells *c = crt_dbg_cells();
+    if (c) __atomic_store_n(&c->fileinfo, v, __ATOMIC_RELEASE);
+    __atomic_store_n(&crt_fileinfo, v, __ATOMIC_RELEASE);
+    return 0;
+}
+#else
 extern "C" CDECL unsigned int *tt___p__amblksiz(void) { return &crt_amblksiz; }
 static CDECL int *tt___p__fileinfo(void) { return &crt_fileinfo; }
 static CDECL int tt__get_fileinfo(int *out)
@@ -703,6 +843,7 @@ static CDECL int tt__set_fileinfo(int v)
     __atomic_store_n(&crt_fileinfo, v, __ATOMIC_RELEASE);
     return 0;
 }
+#endif
 
 static CDECL void __attribute__((noreturn)) tt__longjmpex(void *buf, int val)
 {
@@ -1889,7 +2030,10 @@ static CDECL const char *tt_type_info_name_x64(const void *self, void *node)
 /* ------------------------------------------------------------------ export tables */
 
 TT_EXPORTS("msvcrt", crt_legacy_shared,
-    TT_X(__p__amblksiz), TT_X(__p__fileinfo), { "_fileinfo", (void *)&crt_fileinfo },
+    TT_X(__p__amblksiz), TT_X(__p__fileinfo),
+#ifdef __x86_64__
+    { "_fileinfo", (void *)&crt_fileinfo },
+#endif
     TT_X(_get_fileinfo), TT_X(_set_fileinfo),
     TT_X(_longjmpex), TT_X(_getsystime), TT_X(_setsystime), TT_X(_heapused),
     TT_X(_ismbbalnum), TT_X(_ismbbalpha), TT_X(_ismbbgraph), TT_X(_ismbbkalnum),
@@ -1941,8 +2085,9 @@ TT_EXPORTS("msvcrt", crt_legacy_i386,
 
 TT_EXPORTS("crtdll", crtdll_exports,
     TT_X(__GetMainArgs), TT_X(_matherr),
-    TT_X(_strdec), TT_X(_strinc), TT_X(_strncnt), TT_X(_strnextc), TT_X(_strninc), TT_X(_strspnp),
-    { "_HUGE_dll",        (void *)&crtdll_huge_fallback },
+    TT_X(_strdec), TT_X(_strinc), TT_X(_strncnt), TT_X(_strnextc), TT_X(_strninc), TT_X(_strspnp)
+#ifdef __x86_64__
+    , { "_HUGE_dll",        (void *)&crtdll_huge_fallback },
     { "__argc_dll",       (void *)&crtdll_argc_fallback },
     { "__argv_dll",       (void *)&crtdll_argv_fallback },
     { "__mb_cur_max_dll", (void *)&crtdll_mb_cur_max_fallback },
@@ -1969,32 +2114,57 @@ TT_EXPORTS("crtdll", crtdll_exports,
     { "_timezone_dll",    (void *)&crt_timezone },
     { "_winmajor_dll",    (void *)&crtdll_winmajor_fallback },
     { "_winminor_dll",    (void *)&crtdll_winminor_fallback },
-    { "_winver_dll",      (void *)&crtdll_winver_fallback })
+    { "_winver_dll",      (void *)&crtdll_winver_fallback }
+#endif
+)
 
 #ifndef __x86_64__
-/* Back direct _crtAssertBusy/_crtBreakAlloc/_crtDbgFlag data exports on the exact same < 2 GiB
- * CrtDbgCells slab returned by __p__crt* so non-LAA i386 never sees >= 2 GiB host .bss or split-brain. */
-static tt_export crt_dbg_data_exp[3];
-static tt_export_table crt_dbg_data_tab = { "msvcrt", crt_dbg_data_exp, 3, NULL };
+/* Back direct _fileinfo / _crtAssertBusy / _crtBreakAlloc / _crtDbgFlag and crtdll *_dll data exports
+ * on the exact same < 2 GiB CrtDbgCells slab returned by __p__* so non-LAA i386 never sees >= 2 GiB
+ * host .bss or split-brain. */
+static tt_export crt_dbg_data_exp[4];
+static tt_export_table crt_dbg_data_tab = { "msvcrt", crt_dbg_data_exp, 4, NULL };
+static tt_export crtdll_data_exp[28];
+static tt_export_table crtdll_data_tab = { "crtdll", crtdll_data_exp, 28, NULL };
 __attribute__((constructor)) static void crt_dbg_data_init(void)
 {
-    void *p = MAP_FAILED;
-    for (uintptr_t hint = 0x7EE00000u; hint >= 0x60000000u; hint -= 0x10000u) {
-        void *m = mmap((void *)hint, 4096, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-        if (m == (void *)hint) { p = m; break; }
-        if (m != MAP_FAILED) munmap(m, 4096);
-    }
-    if (p == MAP_FAILED) return;
-    auto *c = static_cast<CrtDbgCells *>(p);
-    c->assert_busy = crt_assert_busy;
-    c->break_alloc = crt_break_alloc;
-    c->dbg_flag = crt_dbg_flag;
-    __atomic_store_n(&crt_dbg_cells_ptr, c, __ATOMIC_RELEASE);
+    CrtDbgCells *c = crt_dbg_cells();
+    if (!c) return;
     crt_dbg_data_exp[0] = { "_crtAssertBusy", (void *)&c->assert_busy };
     crt_dbg_data_exp[1] = { "_crtBreakAlloc", (void *)&c->break_alloc };
     crt_dbg_data_exp[2] = { "_crtDbgFlag",    (void *)&c->dbg_flag };
+    crt_dbg_data_exp[3] = { "_fileinfo",      (void *)&c->fileinfo };
     tt_register_exports(&crt_dbg_data_tab);
+
+    crtdll_data_exp[0]  = { "_HUGE_dll",        (void *)&c->huge_fb };
+    crtdll_data_exp[1]  = { "__argc_dll",       (void *)&c->argc_fb };
+    crtdll_data_exp[2]  = { "__argv_dll",       (void *)&c->argv_fb };
+    crtdll_data_exp[3]  = { "__mb_cur_max_dll", (void *)&c->mb_cur_max_fb };
+    crtdll_data_exp[4]  = { "_acmdln_dll",      (void *)&c->acmdln_fb };
+    crtdll_data_exp[5]  = { "_aexit_rtn_dll",   (void *)&c->aexit_rtn_fb };
+    crtdll_data_exp[6]  = { "_basemajor_dll",   (void *)&c->basemajor };
+    crtdll_data_exp[7]  = { "_baseminor_dll",   (void *)&c->baseminor };
+    crtdll_data_exp[8]  = { "_baseversion_dll", (void *)&c->osver_fb };
+    crtdll_data_exp[9]  = { "_commode_dll",     (void *)&c->commode_fb };
+    crtdll_data_exp[10] = { "_cpumode_dll",     (void *)&c->cpumode };
+    crtdll_data_exp[11] = { "_daylight_dll",    (void *)&c->daylight_fb };
+    crtdll_data_exp[12] = { "_environ_dll",     (void *)&c->environ_fb };
+    crtdll_data_exp[13] = { "_fileinfo_dll",    (void *)&c->fileinfo };
+    crtdll_data_exp[14] = { "_fmode_dll",       (void *)&c->fmode_fb };
+    crtdll_data_exp[15] = { "_osmajor_dll",     (void *)&c->winmajor_fb };
+    crtdll_data_exp[16] = { "_osminor_dll",     (void *)&c->winminor_fb };
+    crtdll_data_exp[17] = { "_osmode_dll",      (void *)&c->osmode };
+    crtdll_data_exp[18] = { "_osver_dll",       (void *)&c->osver_fb };
+    crtdll_data_exp[19] = { "_osversion_dll",   (void *)&c->winver_fb };
+    crtdll_data_exp[20] = { "_pctype_dll",      (void *)&c->pctype_fb };
+    crtdll_data_exp[21] = { "_pgmptr_dll",      (void *)&c->pgmptr_fb };
+    crtdll_data_exp[22] = { "_pwctype_dll",     (void *)&c->pwctype_fb };
+    crtdll_data_exp[23] = { "_sys_nerr_dll",    (void *)&c->sys_nerr_fb };
+    crtdll_data_exp[24] = { "_timezone_dll",    (void *)&c->timezone_fb };
+    crtdll_data_exp[25] = { "_winmajor_dll",    (void *)&c->winmajor_fb };
+    crtdll_data_exp[26] = { "_winminor_dll",    (void *)&c->winminor_fb };
+    crtdll_data_exp[27] = { "_winver_dll",      (void *)&c->winver_fb };
+    tt_register_exports(&crtdll_data_tab);
 }
 #endif
 

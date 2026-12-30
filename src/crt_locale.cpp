@@ -31,11 +31,34 @@
 const WORD *tt_crt_pctype(void);   /* msvcrt_str.cpp: the "C" ctype table */
 extern "C" bool tt_crt_cp_lead(unsigned cp, unsigned char c);   /* msvcrt_mbcs.cpp */
 
+#ifdef __x86_64__
 static unsigned int crt_lc_codepage;
 static int crt_lc_collate_cp;
 static DWORD crt_lc_handle[6];
 static unsigned int crt_setlc_active[2];
 static unsigned int crt_unguarded_readlc_active[2];
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+struct CrtLocaleLowData {
+    unsigned int lc_codepage;
+    int lc_collate_cp;
+    DWORD lc_handle[6];
+    unsigned int setlc_active[2];
+    unsigned int unguarded_readlc_active[2];
+};
+static CrtLocaleLowData *crt_locale_low_ptr = nullptr;
+static CrtLocaleLowData *crt_locale_low(void)
+{
+    CrtLocaleLowData *cur = __atomic_load_n(&crt_locale_low_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    auto *p = static_cast<CrtLocaleLowData *>(tt_low_data_alloc(sizeof(CrtLocaleLowData), alignof(CrtLocaleLowData)));
+    if (!p) return nullptr;
+    CrtLocaleLowData *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&crt_locale_low_ptr, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    return p;
+}
+#endif
 
 namespace tt_crt { int crt_einval(int e = EINVAL); extern int mb_cur_max_var; extern WORD *ctype_ptr; }   /* msvcrt.cpp, msvcrt_str.cpp */
 using tt_crt::crt_einval;
@@ -487,10 +510,19 @@ crt_locinfo *current(bool ucrt)
 }
 void sync_legacy_globals(const crt_locinfo *li)
 {
+#ifdef __x86_64__
     __atomic_store_n(&crt_lc_codepage, li->lc_codepage, __ATOMIC_RELEASE);
     __atomic_store_n(&crt_lc_collate_cp, (int)li->lc_collate_cp, __ATOMIC_RELEASE);
     for (int i = 0; i < 6; i++)
         __atomic_store_n(&crt_lc_handle[i], (DWORD)li->lcid[i], __ATOMIC_RELEASE);
+#else
+    if (CrtLocaleLowData *d = crt_locale_low()) {
+        __atomic_store_n(&d->lc_codepage, li->lc_codepage, __ATOMIC_RELEASE);
+        __atomic_store_n(&d->lc_collate_cp, (int)li->lc_collate_cp, __ATOMIC_RELEASE);
+        for (int i = 0; i < 6; i++)
+            __atomic_store_n(&d->lc_handle[i], (DWORD)li->lcid[i], __ATOMIC_RELEASE);
+    }
+#endif
     __atomic_store_n(&tt_crt::ctype_ptr, (WORD *)li->pctype, __ATOMIC_RELEASE);
     __atomic_store_n(&tt_crt::mb_cur_max_var, li->mb_cur_max, __ATOMIC_RELEASE);
 }
@@ -692,30 +724,43 @@ template <crt_dll D> static crt_locinfo *setlocale_locinfo_(int cat, const char 
         if (cur == cl || (cat != CRT_LC_ALL && !cur->cat[cat])) return cur;
         if (cat == CRT_LC_ALL) {
             int u = ucrt ? 1 : 0;
+#ifdef __x86_64__
             __atomic_add_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
             set_current(ucrt, cl);
             __atomic_sub_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
+#else
+            CrtLocaleLowData *d = crt_locale_low();
+            if (d) __atomic_add_fetch(&d->setlc_active[u], 1, __ATOMIC_ACQ_REL);
+            set_current(ucrt, cl);
+            if (d) __atomic_sub_fetch(&d->setlc_active[u], 1, __ATOMIC_ACQ_REL);
+#endif
             return cl;
         }
     } else if (s[0] && cur->lc_category[cat].locale && !strcmp(cur->lc_category[cat].locale, s)) {
         return cur;
     }
     int u = ucrt ? 1 : 0;
-    __atomic_add_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
+#ifdef __x86_64__
+    unsigned int *setlc_cell = &crt_setlc_active[u];
+#else
+    CrtLocaleLowData *d = crt_locale_low();
+    unsigned int *setlc_cell = d ? &d->setlc_active[u] : nullptr;
+#endif
+    if (setlc_cell) __atomic_add_fetch(setlc_cell, 1, __ATOMIC_ACQ_REL);
     cat_spec spec[6];
     spec_from(cur, spec);
     if (!apply(cat, s, spec, ucrt)) {
-        __atomic_sub_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
+        if (setlc_cell) __atomic_sub_fetch(setlc_cell, 1, __ATOMIC_ACQ_REL);
         return nullptr;
     }
     crt_locinfo *li = intern(spec);
     if (!li) {
-        __atomic_sub_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
+        if (setlc_cell) __atomic_sub_fetch(setlc_cell, 1, __ATOMIC_ACQ_REL);
         return nullptr;
     }
     if (li != c_locale()) loc_state[u].locale_ever_changed.store(true, std::memory_order_release);
     set_current(ucrt, li);
-    __atomic_sub_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
+    if (setlc_cell) __atomic_sub_fetch(setlc_cell, 1, __ATOMIC_ACQ_REL);
     return li;
 }
 template <crt_dll D> static char *setlocale_(int cat, const char *s, bool ucrt)
@@ -747,13 +792,25 @@ void tt_crt_locale_startup(void)
 {
     if (!loc_state[0].global_locinfo.load(std::memory_order_acquire)) {
         unsigned cp = c_locale_cp();
+#ifdef __x86_64__
         __atomic_store_n(&crt_lc_codepage, cp, __ATOMIC_RELEASE);
         __atomic_store_n(&crt_lc_collate_cp, (int)cp, __ATOMIC_RELEASE);
+#else
+        if (CrtLocaleLowData *d = crt_locale_low()) {
+            __atomic_store_n(&d->lc_codepage, cp, __ATOMIC_RELEASE);
+            __atomic_store_n(&d->lc_collate_cp, (int)cp, __ATOMIC_RELEASE);
+        }
+#endif
     }
 }
 __attribute__((constructor)) static void crt_locale_init_globals(void) { tt_crt_locale_startup(); }
+#ifdef __x86_64__
 template <bool U> static CDECL unsigned int setlc_active_func_(void) { TT_LEAF(); return __atomic_load_n(&crt_setlc_active[U ? 1 : 0], __ATOMIC_ACQUIRE); }
 template <bool U> static CDECL unsigned int *unguarded_readlc_active_add_func_(void) { TT_LEAF(); return &crt_unguarded_readlc_active[U ? 1 : 0]; }
+#else
+template <bool U> static CDECL unsigned int setlc_active_func_(void) { TT_LEAF(); CrtLocaleLowData *d = crt_locale_low(); return d ? __atomic_load_n(&d->setlc_active[U ? 1 : 0], __ATOMIC_ACQUIRE) : 0u; }
+template <bool U> static CDECL unsigned int *unguarded_readlc_active_add_func_(void) { TT_LEAF(); CrtLocaleLowData *d = crt_locale_low(); return d ? &d->unguarded_readlc_active[U ? 1 : 0] : nullptr; }
+#endif
 template <crt_dll D> static WCHAR *wsetlocale_(int cat, const WCHAR *s, bool ucrt)
 {
     if (cat < 0 || cat > 5) { crt_refuse<D>(); return nullptr; }
@@ -1887,9 +1944,11 @@ TT_EXPORTS("msvcrt", crt_locale,
     { "___lc_collate_cp_func", (void *)lc_collate_cp_func_<false> }, { "___lc_locale_name_func", (void *)lc_locale_name_func_<false> },
     { "___lc_handle_func", (void *)lc_handle_func_<false> }, { "__pctype_func", (void *)pctype_func_<false> },
     { "___setlc_active_func", (void *)setlc_active_func_<false> }, { "___unguarded_readlc_active_add_func", (void *)unguarded_readlc_active_add_func_<false> },
+#ifdef __x86_64__
     { "__lc_codepage", (void *)&crt_lc_codepage }, { "__lc_collate_cp", (void *)&crt_lc_collate_cp },
     { "__lc_handle", (void *)crt_lc_handle }, { "__setlc_active", (void *)&crt_setlc_active[0] },
     { "__unguarded_readlc_active", (void *)&crt_unguarded_readlc_active[0] },
+#endif
     TT_MSVCRT(strcoll), { "_strcoll_l", (void *)strcoll_l_<false> }, TT_MSVCRT(_stricoll), { "_stricoll_l", (void *)stricoll_l_<false> },
     TT_MSVCRT(_strncoll), { "_strncoll_l", (void *)strncoll_l_<false> }, TT_MSVCRT(_strnicoll), { "_strnicoll_l", (void *)strnicoll_l_<false> },
     TT_MSVCRT(wcscoll), { "_wcscoll_l", (void *)wcscoll_l_<false> }, TT_MSVCRT(_wcsicoll), { "_wcsicoll_l", (void *)wcsicoll_l_<false> },
@@ -1908,3 +1967,19 @@ TT_EXPORTS("msvcrt", crt_locale,
     TT_MSVCRT(_mbsnbset_s), { "_mbsnbset_s_l", (void *)tt__mbsnbset_s_l<CRT_SHARED> }, TT_MSVCRT(_mbsncat_s), { "_mbsncat_s_l", (void *)tt__mbsncat_s_l<CRT_SHARED> },
     TT_MSVCRT(_mbsnset_s), { "_mbsnset_s_l", (void *)tt__mbsnset_s_l<CRT_SHARED> }, TT_MSVCRT(_mbsset_s), { "_mbsset_s_l", (void *)tt__mbsset_s_l<CRT_SHARED> },
     { "_mbstrnlen", (void *)mbstrnlen_<false> }, { "_mbstrnlen_l", (void *)mbstrnlen_l_<false> })
+
+#ifndef __x86_64__
+static tt_export crt_locale_data_exp[5];
+static tt_export_table crt_locale_data_tab = { "msvcrt", crt_locale_data_exp, 5, NULL };
+__attribute__((constructor)) static void crt_locale_data_init(void)
+{
+    CrtLocaleLowData *d = crt_locale_low();
+    if (!d) return;
+    crt_locale_data_exp[0] = { "__lc_codepage",             (void *)&d->lc_codepage };
+    crt_locale_data_exp[1] = { "__lc_collate_cp",           (void *)&d->lc_collate_cp };
+    crt_locale_data_exp[2] = { "__lc_handle",               (void *)d->lc_handle };
+    crt_locale_data_exp[3] = { "__setlc_active",            (void *)&d->setlc_active[0] };
+    crt_locale_data_exp[4] = { "__unguarded_readlc_active", (void *)&d->unguarded_readlc_active[0] };
+    tt_register_exports(&crt_locale_data_tab);
+}
+#endif

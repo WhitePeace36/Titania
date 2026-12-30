@@ -325,6 +325,9 @@ static_assert(sizeof(gdi_handle_entry_) == 24 &&
 static gdi_handle_entry_ *gdi_shared_entries;
 static uint16_t gdi_cached_pid;
 extern "C" { void *tt_gdi_pGdiSharedHandleTable = nullptr; }
+#ifndef __x86_64__
+extern "C" void tt_gdi_ext_sync_shared_table(void);
+#endif
 static pthread_once_t gdi_shared_once = PTHREAD_ONCE_INIT;
 
 static void init_gdi_shared_table(void)
@@ -335,6 +338,9 @@ static void init_gdi_shared_table(void)
     if (p && p != MAP_FAILED) {
         gdi_shared_entries = (gdi_handle_entry_ *)p;
         __atomic_store_n(&tt_gdi_pGdiSharedHandleTable, p, __ATOMIC_RELEASE);
+#ifndef __x86_64__
+        tt_gdi_ext_sync_shared_table();
+#endif
 #if defined(__i386__)
         extern uint8_t *tt_peb64_shadow;
         if (tt_peb64_shadow)

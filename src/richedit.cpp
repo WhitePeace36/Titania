@@ -9207,12 +9207,15 @@ static WINAPI LONG tt_MathBuildDown(void *range, void *strs, LONG flags)
 static WINAPI LONG tt_MathTranslate(void *range, DWORD flags) { (void)flags; return range ? 0 : (LONG)0x80070057; }
 
 TT_EXPORTS("riched20", riched20,
-    TT_X(CreateTextServices), TT_X(REExtendedRegisterClass), TT_X(RichEditANSIWndProc), TT_X(RichEdit10ANSIWndProc),
-    { "IID_IRichEditOle", (void *)&exp_IID_IRichEditOle },
+    TT_X(CreateTextServices), TT_X(REExtendedRegisterClass), TT_X(RichEditANSIWndProc), TT_X(RichEdit10ANSIWndProc)
+#ifdef __x86_64__
+    , { "IID_IRichEditOle", (void *)&exp_IID_IRichEditOle },
     { "IID_IRichEditOleCallback", (void *)&exp_IID_IRichEditOleCallback },
     { "IID_ITextServices", (void *)&exp_IID_ITextServices },
     { "IID_ITextHost", (void *)&exp_IID_ITextHost },
-    { "IID_ITextHost2", (void *)&exp_IID_ITextHost2 })
+    { "IID_ITextHost2", (void *)&exp_IID_ITextHost2 }
+#endif
+)
 TT_EXPORTS("msftedit", msftedit,
     TT_X(CreateTextServices), TT_X(REExtendedRegisterClass), TT_X(RichEditANSIWndProc), TT_X(RichEditWndProc),
     TT_X(RichEdit10ANSIWndProc), TT_X(DllGetVersion),
@@ -9220,8 +9223,9 @@ TT_EXPORTS("msftedit", msftedit,
     TT_X(ShutdownTextServices),
     TT_X(SetCustomTextOutHandlerEx), TT_X(SetTextServicesDpiCalculationOverride),
     TT_X(GetMathAlphanumeric), TT_X(GetMathAlphanumericCode),
-    TT_X(MathBuildUp), TT_X(MathBuildDown), TT_X(MathTranslate),
-    { "IID_IRichEditOle", (void *)&exp_IID_IRichEditOle },
+    TT_X(MathBuildUp), TT_X(MathBuildDown), TT_X(MathTranslate)
+#ifdef __x86_64__
+    , { "IID_IRichEditOle", (void *)&exp_IID_IRichEditOle },
     { "IID_IRichEditOleCallback", (void *)&exp_IID_IRichEditOleCallback },
     { "IID_ITextServices", (void *)&exp_IID_ITextServices },
     { "IID_ITextServices2", (void *)&exp_IID_ITextServices2 },
@@ -9230,7 +9234,48 @@ TT_EXPORTS("msftedit", msftedit,
     { "IID_ITextHost2", (void *)&exp_IID_ITextHost2 },
     { "IID_IRicheditUiaOverrides", (void *)&exp_IID_IRicheditUiaOverrides },
     { "IID_IRicheditUiaNotificationOverrides", (void *)&exp_IID_IRicheditUiaNotificationOverrides },
-    { "IID_IRicheditWindowlessAccessibility", (void *)&exp_IID_IRicheditWindowlessAccessibility })
+    { "IID_IRicheditWindowlessAccessibility", (void *)&exp_IID_IRicheditWindowlessAccessibility }
+#endif
+)
+#ifndef __x86_64__
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+static tt_export riched20_iid_exp[5];
+static tt_export_table riched20_iid_tab = { "riched20", riched20_iid_exp, 5, NULL };
+static tt_export msftedit_iid_exp[10];
+static tt_export_table msftedit_iid_tab = { "msftedit", msftedit_iid_exp, 10, NULL };
+__attribute__((constructor)) static void richedit_iid_data_init(void)
+{
+    auto *g = static_cast<GUID *>(tt_low_data_alloc(10 * sizeof(GUID), alignof(GUID)));
+    if (!g) return;
+    g[0] = exp_IID_IRichEditOle;
+    g[1] = exp_IID_IRichEditOleCallback;
+    g[2] = exp_IID_ITextServices;
+    g[3] = exp_IID_ITextHost;
+    g[4] = exp_IID_ITextHost2;
+    g[5] = exp_IID_ITextServices2;
+    g[6] = exp_IID_ITextDocument2;
+    g[7] = exp_IID_IRicheditUiaOverrides;
+    g[8] = exp_IID_IRicheditUiaNotificationOverrides;
+    g[9] = exp_IID_IRicheditWindowlessAccessibility;
+    riched20_iid_exp[0] = { "IID_IRichEditOle",         (void *)&g[0] };
+    riched20_iid_exp[1] = { "IID_IRichEditOleCallback", (void *)&g[1] };
+    riched20_iid_exp[2] = { "IID_ITextServices",        (void *)&g[2] };
+    riched20_iid_exp[3] = { "IID_ITextHost",            (void *)&g[3] };
+    riched20_iid_exp[4] = { "IID_ITextHost2",           (void *)&g[4] };
+    tt_register_exports(&riched20_iid_tab);
+    msftedit_iid_exp[0] = { "IID_IRichEditOle",                      (void *)&g[0] };
+    msftedit_iid_exp[1] = { "IID_IRichEditOleCallback",              (void *)&g[1] };
+    msftedit_iid_exp[2] = { "IID_ITextServices",                     (void *)&g[2] };
+    msftedit_iid_exp[3] = { "IID_ITextServices2",                    (void *)&g[5] };
+    msftedit_iid_exp[4] = { "IID_ITextDocument2",                    (void *)&g[6] };
+    msftedit_iid_exp[5] = { "IID_ITextHost",                         (void *)&g[3] };
+    msftedit_iid_exp[6] = { "IID_ITextHost2",                        (void *)&g[4] };
+    msftedit_iid_exp[7] = { "IID_IRicheditUiaOverrides",             (void *)&g[7] };
+    msftedit_iid_exp[8] = { "IID_IRicheditUiaNotificationOverrides", (void *)&g[8] };
+    msftedit_iid_exp[9] = { "IID_IRicheditWindowlessAccessibility",  (void *)&g[9] };
+    tt_register_exports(&msftedit_iid_tab);
+}
+#endif
 #if TT_64
 TT_EXPORTS("msftedit", msftedit_oleinit, TT_X(DisableOleinitCheck))
 #else   /* Win11 x86 exports it stdcall-decorated (#8) */

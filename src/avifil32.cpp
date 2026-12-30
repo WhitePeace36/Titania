@@ -5363,7 +5363,8 @@ void *WINAPI AviGetFrameImpl::GetFrame(LONG lPos)
         auto *pkts = new (std::nothrow) std::vector<AviBuf>();
         if (!pkts) return nullptr;
         self_refs.hold(pkts, [](void *p) { delete static_cast<std::vector<AviBuf> *>(p); });
-        pkts->reserve((size_t)((int64_t)lPos - (int64_t)feed_from + 1));
+        size_t need_pkts = (size_t)((int64_t)lPos - (int64_t)feed_from + 1);
+        if (!tt::try_vec_grow(*pkts, need_pkts)) return nullptr;
         bool read_ok = true;
         for (int64_t cur = feed_from; cur <= (int64_t)lPos; cur++) {
             LONG bytes = 0;
@@ -5397,6 +5398,7 @@ void *WINAPI AviGetFrameImpl::GetFrame(LONG lPos)
                 if (!pkt.alloc(AV_INPUT_BUFFER_PADDING_SIZE)) { read_ok = false; break; }
                 memset(pkt.data(), 0, AV_INPUT_BUFFER_PADDING_SIZE);
             }
+            if (!tt::try_vec_grow(*pkts, pkts->size() + 1)) { read_ok = false; break; }
             pkts->push_back(std::move(pkt));
         }
         if (!read_ok) return nullptr;
@@ -6881,7 +6883,9 @@ TT_EXPORTS("avifil32", avifil32,
     TT_X(AVIStreamTimeToSample),
     TT_X(AVIStreamWrite),
     TT_X(AVIStreamWriteData),
+#ifdef __x86_64__
     { "CLSID_AVISimpleUnMarshal", (void *)&exp_CLSID_AVISimpleUnMarshal },
+#endif
     TT_X(CreateEditableStream),
     { "DllCanUnloadNow", (void *)tt_avifil32_DllCanUnloadNow },
     { "DllGetClassObject", (void *)tt_avifil32_DllGetClassObject },
@@ -6896,9 +6900,33 @@ TT_EXPORTS("avifil32", avifil32,
     TT_X(EditStreamSetInfoW),
     { "EditStreamSetName", (void *)tt_EditStreamSetNameA },
     TT_X(EditStreamSetNameA),
-    TT_X(EditStreamSetNameW),
-    { "IID_IAVIEditStream", (void *)&exp_IID_IAVIEditStream },
+    TT_X(EditStreamSetNameW)
+#ifdef __x86_64__
+    , { "IID_IAVIEditStream", (void *)&exp_IID_IAVIEditStream },
     { "IID_IAVIFile", (void *)&exp_IID_IAVIFile },
     { "IID_IAVIStream", (void *)&exp_IID_IAVIStream },
     { "IID_IGetFrame", (void *)&exp_IID_IGetFrame }
+#endif
 )
+
+#ifndef __x86_64__
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+static tt_export avifil32_guid_exp[5];
+static tt_export_table avifil32_guid_tab = { "avifil32", avifil32_guid_exp, 5, NULL };
+__attribute__((constructor)) static void avifil32_guid_data_init(void)
+{
+    auto *g = static_cast<GUID *>(tt_low_data_alloc(5 * sizeof(GUID), alignof(GUID)));
+    if (!g) return;
+    g[0] = exp_CLSID_AVISimpleUnMarshal;
+    g[1] = exp_IID_IAVIEditStream;
+    g[2] = exp_IID_IAVIFile;
+    g[3] = exp_IID_IAVIStream;
+    g[4] = exp_IID_IGetFrame;
+    avifil32_guid_exp[0] = { "CLSID_AVISimpleUnMarshal", (void *)&g[0] };
+    avifil32_guid_exp[1] = { "IID_IAVIEditStream",       (void *)&g[1] };
+    avifil32_guid_exp[2] = { "IID_IAVIFile",             (void *)&g[2] };
+    avifil32_guid_exp[3] = { "IID_IAVIStream",           (void *)&g[3] };
+    avifil32_guid_exp[4] = { "IID_IGetFrame",            (void *)&g[4] };
+    tt_register_exports(&avifil32_guid_tab);
+}
+#endif

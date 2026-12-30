@@ -9331,7 +9331,28 @@ TT_EXPORTS("oleacc", oleacc,
     TT_X(AccessibleChildren), TT_X(WindowFromAccessibleObject),
     TT_X(GetOleaccVersionInfo), TT_X(GetRoleTextA), TT_X(GetRoleTextW), TT_X(GetStateTextA), TT_X(GetStateTextW),
     TT_X(GetProcessHandleFromHwnd),
-    TT_X(AccSetRunningUtilityState), TT_X(AccGetRunningUtilityState), TT_X(AccNotifyTouchInteraction),
-    { "IID_IAccessible", (void *)&exp_IID_IAccessible },
+    TT_X(AccSetRunningUtilityState), TT_X(AccGetRunningUtilityState), TT_X(AccNotifyTouchInteraction)
+#ifdef __x86_64__
+    , { "IID_IAccessible", (void *)&exp_IID_IAccessible },
     { "IID_IAccessibleHandler", (void *)&exp_IID_IAccessibleHandler },
-    { "LIBID_Accessibility", (void *)&exp_LIBID_Accessibility })
+    { "LIBID_Accessibility", (void *)&exp_LIBID_Accessibility }
+#endif
+)
+
+#ifndef __x86_64__
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+static tt_export oleacc_iid_exp[3];
+static tt_export_table oleacc_iid_tab = { "oleacc", oleacc_iid_exp, 3, NULL };
+__attribute__((constructor)) static void oleacc_iid_data_init(void)
+{
+    auto *g = static_cast<GUID *>(tt_low_data_alloc(3 * sizeof(GUID), alignof(GUID)));
+    if (!g) return;
+    g[0] = exp_IID_IAccessible;
+    g[1] = exp_IID_IAccessibleHandler;
+    g[2] = exp_LIBID_Accessibility;
+    oleacc_iid_exp[0] = { "IID_IAccessible",        (void *)&g[0] };
+    oleacc_iid_exp[1] = { "IID_IAccessibleHandler", (void *)&g[1] };
+    oleacc_iid_exp[2] = { "LIBID_Accessibility",    (void *)&g[2] };
+    tt_register_exports(&oleacc_iid_tab);
+}
+#endif

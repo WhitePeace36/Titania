@@ -34,7 +34,12 @@ WINAPI void tt_sync_init_cs(void *cs);
 WINAPI void tt_sync_delete_cs(void *cs);
 WINAPI void tt_sync_enter_cs(void *cs);
 WINAPI void tt_sync_leave_cs(void *cs);
+#ifdef __x86_64__
 extern void *tt_crt_pioinfo[256];   /* msvcrt_io.cpp: ABI-fixed __pioinfo blocks */
+#else
+extern void **tt_crt_pioinfo_low;   /* msvcrt_io.cpp: < 2 GiB __pioinfo blocks */
+extern void *tt_low_data_alloc(size_t size, size_t align);
+#endif
 }
 
 namespace tt_msvcirt {
@@ -115,6 +120,7 @@ struct crt_cs {
 static_assert(sizeof(crt_cs) == (TT_64 ? 40 : 24), "crt_cs layout");
 
 /* Exported static data constants & globals */
+#ifdef __x86_64__
 const int filebuf_sh_none  = 0x800;
 const int filebuf_sh_read  = 0xa00;
 const int filebuf_sh_write = 0xc00;
@@ -131,6 +137,7 @@ crt_cs ios_static_lock     = { (void *)(LONG_PTR)-1, -1, 0, nullptr, nullptr, 40
 LONG ios_maxbit            = 0x8000;
 int ios_curindex           = -1;
 LONG ios_statebuf[STATEBUF_SIZE + 1] = { 0 };
+#endif
 static int iostream_init_refs = 0;
 
 /* Class layouts matching MSVC / Wine msvcirt.c */
@@ -213,10 +220,12 @@ struct exc_obj {
 constexpr int align_up(size_t sz, size_t al) { return (int)(((sz + al - 1) / al) * al); }
 
 /* Exported virtual base tables */
+#ifdef __x86_64__
 const int ostream_vbtable[2]          = { 0, align_up(sizeof(ostream), alignof(ios)) };
 const int istream_vbtable[2]          = { 0, align_up(sizeof(istream), alignof(ios)) };
 const int iostream_vbtable_istream[2] = { 0, align_up(sizeof(iostream), alignof(ios)) };
 const int iostream_vbtable_ostream[2] = { 0, align_up(sizeof(iostream), alignof(ios)) - (int)offsetof(iostream, base2) };
+#endif
 
 /* Global standard streams & static initial filebufs */
 struct cin_holder { istream is; ios vbase; };
@@ -229,12 +238,108 @@ static_assert(sizeof(cin_holder) == (size_t)align_up(sizeof(istream), alignof(io
 static_assert(sizeof(cout_holder) == (size_t)align_up(sizeof(ostream), alignof(ios)) + sizeof(ios), "cout stride");
 static_assert(sizeof(iostream_holder) == (size_t)align_up(sizeof(iostream), alignof(ios)) + sizeof(ios), "iostream stride");
 
+#ifdef __x86_64__
 cin_holder g_cin = {};
 cout_holder g_cout = {}, g_cerr = {}, g_clog = {};
 static filebuf g_cin_fb = {}, g_cout_fb = {}, g_cerr_fb = {}, g_clog_fb = {};
+#else
+struct MsvcirtLowData {
+    int filebuf_sh_none;
+    int filebuf_sh_read;
+    int filebuf_sh_write;
+    int filebuf_openprot;
+    int filebuf_binary;
+    int filebuf_text;
+    LONG ios_adjustfield;
+    LONG ios_basefield;
+    LONG ios_floatfield;
+    int ios_fLockcInit;
+    int ios_sunk_with_stdio;
+    crt_cs ios_static_lock;
+    LONG ios_maxbit;
+    int ios_curindex;
+    LONG ios_statebuf[STATEBUF_SIZE + 1];
+    int ostream_vbtable[2];
+    int istream_vbtable[2];
+    int iostream_vbtable_istream[2];
+    int iostream_vbtable_ostream[2];
+    cin_holder g_cin;
+    cout_holder g_cout, g_cerr, g_clog;
+    filebuf g_cin_fb, g_cout_fb, g_cerr_fb, g_clog_fb;
+    const void *streambuf_vtbl[12];
+    const void *filebuf_vtbl[12];
+    const void *strstreambuf_vtbl[12];
+    const void *stdiobuf_vtbl[12];
+    const void *ios_vtbl[2];
+    const void *ostream_vtbl[2];
+    const void *ostream_withassign_vtbl[2];
+    const void *ostrstream_vtbl[2];
+    const void *ofstream_vtbl[2];
+    const void *istream_vtbl[2];
+    const void *istream_withassign_vtbl[2];
+    const void *istrstream_vtbl[2];
+    const void *ifstream_vtbl[2];
+    const void *iostream_vtbl[2];
+    const void *strstream_vtbl[2];
+    const void *stdiostream_vtbl[2];
+    const void *fstream_vtbl[2];
+    const void *exception_vtbl[3];
+    const void *logic_error_vtbl[3];
+};
+static MsvcirtLowData *g_irt_low = nullptr;
+#define filebuf_sh_none          (g_irt_low->filebuf_sh_none)
+#define filebuf_sh_read          (g_irt_low->filebuf_sh_read)
+#define filebuf_sh_write         (g_irt_low->filebuf_sh_write)
+#define filebuf_openprot         (g_irt_low->filebuf_openprot)
+#define filebuf_binary           (g_irt_low->filebuf_binary)
+#define filebuf_text             (g_irt_low->filebuf_text)
+#define ios_adjustfield          (g_irt_low->ios_adjustfield)
+#define ios_basefield            (g_irt_low->ios_basefield)
+#define ios_floatfield           (g_irt_low->ios_floatfield)
+#define ios_fLockcInit           (g_irt_low->ios_fLockcInit)
+#define ios_sunk_with_stdio      (g_irt_low->ios_sunk_with_stdio)
+#define ios_static_lock          (g_irt_low->ios_static_lock)
+#define ios_maxbit               (g_irt_low->ios_maxbit)
+#define ios_curindex             (g_irt_low->ios_curindex)
+#define ios_statebuf             (g_irt_low->ios_statebuf)
+#define ostream_vbtable          (g_irt_low->ostream_vbtable)
+#define istream_vbtable          (g_irt_low->istream_vbtable)
+#define iostream_vbtable_istream (g_irt_low->iostream_vbtable_istream)
+#define iostream_vbtable_ostream (g_irt_low->iostream_vbtable_ostream)
+#define g_cin                    (g_irt_low->g_cin)
+#define g_cout                   (g_irt_low->g_cout)
+#define g_cerr                   (g_irt_low->g_cerr)
+#define g_clog                   (g_irt_low->g_clog)
+#define g_cin_fb                 (g_irt_low->g_cin_fb)
+#define g_cout_fb                (g_irt_low->g_cout_fb)
+#define g_cerr_fb                (g_irt_low->g_cerr_fb)
+#define g_clog_fb                (g_irt_low->g_clog_fb)
+#define streambuf_vtbl           (g_irt_low->streambuf_vtbl)
+#define filebuf_vtbl             (g_irt_low->filebuf_vtbl)
+#define strstreambuf_vtbl        (g_irt_low->strstreambuf_vtbl)
+#define stdiobuf_vtbl            (g_irt_low->stdiobuf_vtbl)
+#define ios_vtbl                 (g_irt_low->ios_vtbl)
+#define ostream_vtbl             (g_irt_low->ostream_vtbl)
+#define ostream_withassign_vtbl  (g_irt_low->ostream_withassign_vtbl)
+#define ostrstream_vtbl          (g_irt_low->ostrstream_vtbl)
+#define ofstream_vtbl            (g_irt_low->ofstream_vtbl)
+#define istream_vtbl             (g_irt_low->istream_vtbl)
+#define istream_withassign_vtbl  (g_irt_low->istream_withassign_vtbl)
+#define istrstream_vtbl          (g_irt_low->istrstream_vtbl)
+#define ifstream_vtbl            (g_irt_low->ifstream_vtbl)
+#define iostream_vtbl            (g_irt_low->iostream_vtbl)
+#define strstream_vtbl           (g_irt_low->strstream_vtbl)
+#define stdiostream_vtbl         (g_irt_low->stdiostream_vtbl)
+#define fstream_vtbl             (g_irt_low->fstream_vtbl)
+#define exception_vtbl           (g_irt_low->exception_vtbl)
+#define logic_error_vtbl         (g_irt_low->logic_error_vtbl)
+#endif
 
 static bool is_static_fb(const void *p)
 {
+#ifndef __x86_64__
+    if (!g_irt_low) return false;
+#endif
     return p == &g_cin_fb || p == &g_cout_fb || p == &g_cerr_fb || p == &g_clog_fb;
 }
 
@@ -284,7 +389,13 @@ static bool crt_fd_is_text(int fd)
     struct crt_ioinfo { HANDLE handle; uint8_t wxflag; char lookahead[3]; int exflag; crt_cs crit; };
     static_assert(sizeof(crt_ioinfo) == (TT_64 ? 56 : 36), "msvcrt ioinfo layout");
     if (fd < 0 || fd >= MAX_FILES) return false;
+#ifdef __x86_64__
     auto *blk = (crt_ioinfo *)__atomic_load_n(&tt_crt_pioinfo[fd / FD_BLOCK], __ATOMIC_ACQUIRE);
+#else
+    void **tbl = __atomic_load_n(&tt_crt_pioinfo_low, __ATOMIC_ACQUIRE);
+    if (!tbl) return false;
+    auto *blk = (crt_ioinfo *)__atomic_load_n(&tbl[fd / FD_BLOCK], __ATOMIC_ACQUIRE);
+#endif
     if (!blk) return false;
     crt_ioinfo *info = &blk[fd % FD_BLOCK];
     uint8_t wx = __atomic_load_n(&info->wxflag, __ATOMIC_RELAXED);
@@ -344,6 +455,7 @@ static int crt_printf_str(const char *s)
 
 /* Vtable storage: slot 0 = RTTI Complete Object Locator, slot 1+ = virtual methods.
  * Exported ??_7*@6B@ symbols point to &*_vtbl[1]. */
+#ifdef __x86_64__
 const void *streambuf_vtbl[12];
 const void *filebuf_vtbl[12];
 const void *strstreambuf_vtbl[12];
@@ -363,6 +475,7 @@ const void *stdiostream_vtbl[2];
 const void *fstream_vtbl[2];
 const void *exception_vtbl[3];
 const void *logic_error_vtbl[3];
+#endif
 
 /* Forward declarations needed across classes */
 static IRT_MEMBER void streambuf_setb(streambuf *self, char *ba, char *eb, int del);
@@ -4002,8 +4115,39 @@ static void fill_sb_vtable(const void **vt, void *vdtor, void *sync_fn, void *se
     vt[11] = doalloc_fn;
 }
 
+#ifndef __x86_64__
+static tt_export msvcirt_data_exp[54];
+static tt_export_table msvcirt_data_tab = { "msvcirt", msvcirt_data_exp, 54, NULL };
+static tt_export msvcrt40_data_exp[53];
+static tt_export_table msvcrt40_data_tab = { "msvcrt40", msvcrt40_data_exp, 53, NULL };
+static tt_export msvcrt20_data_exp[52];
+static tt_export_table msvcrt20_data_tab = { "msvcrt20", msvcrt20_data_exp, 52, NULL };
+#endif
+
 __attribute__((constructor)) static void init_msvcirt(void)
 {
+#ifndef __x86_64__
+    g_irt_low = static_cast<MsvcirtLowData *>(tt_low_data_alloc(sizeof(MsvcirtLowData), alignof(MsvcirtLowData)));
+    if (!g_irt_low) return;
+    filebuf_sh_none  = 0x800;
+    filebuf_sh_read  = 0xa00;
+    filebuf_sh_write = 0xc00;
+    filebuf_openprot = 420;
+    filebuf_binary   = CRT_O_BINARY;
+    filebuf_text     = CRT_O_TEXT;
+    ios_adjustfield  = FLAGS_left | FLAGS_right | FLAGS_internal;
+    ios_basefield    = FLAGS_dec | FLAGS_oct | FLAGS_hex;
+    ios_floatfield   = FLAGS_scientific | FLAGS_fixed;
+    ios_fLockcInit   = 0;
+    ios_sunk_with_stdio = 0;
+    ios_static_lock  = { (void *)(LONG_PTR)-1, -1, 0, nullptr, nullptr, 4000 };
+    ios_maxbit       = 0x8000;
+    ios_curindex     = -1;
+    ostream_vbtable[0] = 0; ostream_vbtable[1] = align_up(sizeof(ostream), alignof(ios));
+    istream_vbtable[0] = 0; istream_vbtable[1] = align_up(sizeof(istream), alignof(ios));
+    iostream_vbtable_istream[0] = 0; iostream_vbtable_istream[1] = align_up(sizeof(iostream), alignof(ios));
+    iostream_vbtable_ostream[0] = 0; iostream_vbtable_ostream[1] = align_up(sizeof(iostream), alignof(ios)) - (int)offsetof(iostream, base2);
+#endif
     tt_sync_init_cs(&ios_static_lock);
 
     fill_sb_vtable(streambuf_vtbl, (void *)streambuf_vector_dtor, (void *)streambuf_sync,
@@ -4063,6 +4207,74 @@ __attribute__((constructor)) static void init_msvcirt(void)
     ostream_withassign_sb_ctor(&g_clog.os, &g_clog_fb.base, TRUE);
     g_clog.vbase.delbuf = 1;
     g_clog.vbase.tie = &g_cout.os;
+#ifndef __x86_64__
+    const tt_export common_52[52] = {
+        { "??_7filebuf@@6B@", (void *)&filebuf_vtbl[1] },
+        { "??_7fstream@@6B@", (void *)&fstream_vtbl[1] },
+        { "??_7ifstream@@6B@", (void *)&ifstream_vtbl[1] },
+        { "??_7ios@@6B@", (void *)&ios_vtbl[1] },
+        { "??_7iostream@@6B@", (void *)&iostream_vtbl[1] },
+        { "??_7istream@@6B@", (void *)&istream_vtbl[1] },
+        { "??_7istream_withassign@@6B@", (void *)&istream_withassign_vtbl[1] },
+        { "??_7istrstream@@6B@", (void *)&istrstream_vtbl[1] },
+        { "??_7ofstream@@6B@", (void *)&ofstream_vtbl[1] },
+        { "??_7ostream@@6B@", (void *)&ostream_vtbl[1] },
+        { "??_7ostream_withassign@@6B@", (void *)&ostream_withassign_vtbl[1] },
+        { "??_7ostrstream@@6B@", (void *)&ostrstream_vtbl[1] },
+        { "??_7stdiobuf@@6B@", (void *)&stdiobuf_vtbl[1] },
+        { "??_7stdiostream@@6B@", (void *)&stdiostream_vtbl[1] },
+        { "??_7streambuf@@6B@", (void *)&streambuf_vtbl[1] },
+        { "??_7strstream@@6B@", (void *)&strstream_vtbl[1] },
+        { "??_7strstreambuf@@6B@", (void *)&strstreambuf_vtbl[1] },
+        { "??_8fstream@@7Bistream@@@", (void *)iostream_vbtable_istream },
+        { "??_8fstream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
+        { "??_8ifstream@@7B@", (void *)istream_vbtable },
+        { "??_8iostream@@7Bistream@@@", (void *)iostream_vbtable_istream },
+        { "??_8iostream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
+        { "??_8istream@@7B@", (void *)istream_vbtable },
+        { "??_8istream_withassign@@7B@", (void *)istream_vbtable },
+        { "??_8istrstream@@7B@", (void *)istream_vbtable },
+        { "??_8ofstream@@7B@", (void *)ostream_vbtable },
+        { "??_8ostream@@7B@", (void *)ostream_vbtable },
+        { "??_8ostream_withassign@@7B@", (void *)ostream_vbtable },
+        { "??_8ostrstream@@7B@", (void *)ostream_vbtable },
+        { "??_8stdiostream@@7Bistream@@@", (void *)iostream_vbtable_istream },
+        { "??_8stdiostream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
+        { "??_8strstream@@7Bistream@@@", (void *)iostream_vbtable_istream },
+        { "??_8strstream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
+        { "?adjustfield@ios@@2JB", (void *)&ios_adjustfield },
+        { "?basefield@ios@@2JB", (void *)&ios_basefield },
+        { "?binary@filebuf@@2HB", (void *)&filebuf_binary },
+        { "?cerr@@3Vostream_withassign@@A", (void *)&g_cerr },
+        { "?cin@@3Vistream_withassign@@A", (void *)&g_cin },
+        { "?clog@@3Vostream_withassign@@A", (void *)&g_clog },
+        { "?cout@@3Vostream_withassign@@A", (void *)&g_cout },
+        { "?fLockcInit@ios@@0HA", (void *)&ios_fLockcInit },
+        { "?floatfield@ios@@2JB", (void *)&ios_floatfield },
+        { "?openprot@filebuf@@2HB", (void *)&filebuf_openprot },
+        { "?sh_none@filebuf@@2HB", (void *)&filebuf_sh_none },
+        { "?sh_read@filebuf@@2HB", (void *)&filebuf_sh_read },
+        { "?sh_write@filebuf@@2HB", (void *)&filebuf_sh_write },
+        { "?sunk_with_stdio@ios@@0HA", (void *)&ios_sunk_with_stdio },
+        { "?text@filebuf@@2HB", (void *)&filebuf_text },
+        { "?x_curindex@ios@@0HA", (void *)&ios_curindex },
+        { "?x_lockc@ios@@0U_CRT_CRITICAL_SECTION@@A", (void *)&ios_static_lock },
+        { "?x_maxbit@ios@@0JA", (void *)&ios_maxbit },
+        { "?x_statebuf@ios@@0PAJA", (void *)ios_statebuf },
+    };
+    memcpy(msvcirt_data_exp, common_52, sizeof common_52);
+    msvcirt_data_exp[52] = { "??_7exception@@6B@", (void *)&exception_vtbl[1] };
+    msvcirt_data_exp[53] = { "??_7logic_error@@6B@", (void *)&logic_error_vtbl[1] };
+    tt_register_exports(&msvcirt_data_tab);
+
+    memcpy(msvcrt40_data_exp, common_52, sizeof common_52);
+    msvcrt40_data_exp[52] = { "??_7logic_error@@6B@", (void *)&logic_error_vtbl[1] };
+    tt_register_exports(&msvcrt40_data_tab);
+
+    memcpy(msvcrt20_data_exp, common_52, sizeof common_52);
+    msvcrt20_data_exp[51] = { "?x_statebuf@ios@@0QAJA", (void *)ios_statebuf };
+    tt_register_exports(&msvcrt20_data_tab);
+#endif
 }
 
 } // namespace tt_msvcirt
@@ -4631,41 +4843,6 @@ TT_EXPORTS("msvcirt", msvcirt_exports,
     { "??6ostream@@QAEAAV0@PBX@Z", (void *)ostream_print_ptr },
     { "??7ios@@QBEHXZ", (void *)ios_op_not },
     { "??Bios@@QBEPAXXZ", (void *)ios_op_void },
-    { "??_7exception@@6B@", (void *)&exception_vtbl[1] },
-    { "??_7filebuf@@6B@", (void *)&filebuf_vtbl[1] },
-    { "??_7fstream@@6B@", (void *)&fstream_vtbl[1] },
-    { "??_7ifstream@@6B@", (void *)&ifstream_vtbl[1] },
-    { "??_7ios@@6B@", (void *)&ios_vtbl[1] },
-    { "??_7iostream@@6B@", (void *)&iostream_vtbl[1] },
-    { "??_7istream@@6B@", (void *)&istream_vtbl[1] },
-    { "??_7istream_withassign@@6B@", (void *)&istream_withassign_vtbl[1] },
-    { "??_7istrstream@@6B@", (void *)&istrstream_vtbl[1] },
-    { "??_7logic_error@@6B@", (void *)&logic_error_vtbl[1] },
-    { "??_7ofstream@@6B@", (void *)&ofstream_vtbl[1] },
-    { "??_7ostream@@6B@", (void *)&ostream_vtbl[1] },
-    { "??_7ostream_withassign@@6B@", (void *)&ostream_withassign_vtbl[1] },
-    { "??_7ostrstream@@6B@", (void *)&ostrstream_vtbl[1] },
-    { "??_7stdiobuf@@6B@", (void *)&stdiobuf_vtbl[1] },
-    { "??_7stdiostream@@6B@", (void *)&stdiostream_vtbl[1] },
-    { "??_7streambuf@@6B@", (void *)&streambuf_vtbl[1] },
-    { "??_7strstream@@6B@", (void *)&strstream_vtbl[1] },
-    { "??_7strstreambuf@@6B@", (void *)&strstreambuf_vtbl[1] },
-    { "??_8fstream@@7Bistream@@@", (void *)iostream_vbtable_istream },
-    { "??_8fstream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
-    { "??_8ifstream@@7B@", (void *)istream_vbtable },
-    { "??_8iostream@@7Bistream@@@", (void *)iostream_vbtable_istream },
-    { "??_8iostream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
-    { "??_8istream@@7B@", (void *)istream_vbtable },
-    { "??_8istream_withassign@@7B@", (void *)istream_vbtable },
-    { "??_8istrstream@@7B@", (void *)istream_vbtable },
-    { "??_8ofstream@@7B@", (void *)ostream_vbtable },
-    { "??_8ostream@@7B@", (void *)ostream_vbtable },
-    { "??_8ostream_withassign@@7B@", (void *)ostream_vbtable },
-    { "??_8ostrstream@@7B@", (void *)ostream_vbtable },
-    { "??_8stdiostream@@7Bistream@@@", (void *)iostream_vbtable_istream },
-    { "??_8stdiostream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
-    { "??_8strstream@@7Bistream@@@", (void *)iostream_vbtable_istream },
-    { "??_8strstream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
     { "??_Dfstream@@QAEXXZ", (void *)iostream_vbase_dtor },
     { "??_Difstream@@QAEXXZ", (void *)istream_vbase_dtor },
     { "??_Diostream@@QAEXXZ", (void *)iostream_vbase_dtor },
@@ -4716,7 +4893,6 @@ TT_EXPORTS("msvcirt", msvcirt_exports,
     { "??_Gstreambuf@@UAEPAXI@Z", (void *)streambuf_scalar_dtor },
     { "??_Gstrstream@@UAEPAXI@Z", (void *)iostream_scalar_dtor },
     { "??_Gstrstreambuf@@UAEPAXI@Z", (void *)strstreambuf_scalar_dtor },
-    { "?adjustfield@ios@@2JB", (void *)&ios_adjustfield },
     { "?allocate@streambuf@@IAEHXZ", (void *)streambuf_allocate },
     { "?attach@filebuf@@QAEPAV1@H@Z", (void *)filebuf_attach },
     { "?attach@fstream@@QAEXH@Z", (void *)fstream_attach },
@@ -4724,21 +4900,15 @@ TT_EXPORTS("msvcirt", msvcirt_exports,
     { "?attach@ofstream@@QAEXH@Z", (void *)ofstream_attach },
     { "?bad@ios@@QBEHXZ", (void *)ios_bad },
     { "?base@streambuf@@IBEPADXZ", (void *)streambuf_base },
-    { "?basefield@ios@@2JB", (void *)&ios_basefield },
-    { "?binary@filebuf@@2HB", (void *)&filebuf_binary },
     { "?bitalloc@ios@@SAJXZ", (void *)ios_bitalloc },
     { "?blen@streambuf@@IBEHXZ", (void *)streambuf_blen },
-    { "?cerr@@3Vostream_withassign@@A", (void *)&g_cerr },
-    { "?cin@@3Vistream_withassign@@A", (void *)&g_cin },
     { "?clear@ios@@QAEXH@Z", (void *)ios_clear },
-    { "?clog@@3Vostream_withassign@@A", (void *)&g_clog },
     { "?close@filebuf@@QAEPAV1@XZ", (void *)filebuf_close },
     { "?close@fstream@@QAEXXZ", (void *)fstream_close },
     { "?close@ifstream@@QAEXXZ", (void *)ifstream_close },
     { "?close@ofstream@@QAEXXZ", (void *)ofstream_close },
     { "?clrlock@ios@@QAAXXZ", (void *)ios_clrlock },
     { "?clrlock@streambuf@@QAEXXZ", (void *)streambuf_clrlock },
-    { "?cout@@3Vostream_withassign@@A", (void *)&g_cout },
     { "?dbp@streambuf@@QAEXXZ", (void *)streambuf_dbp },
     { "?dec@@YAAAVios@@AAV1@@Z", (void *)ios_dec },
     { "?delbuf@ios@@QAEXH@Z", (void *)ios_delbuf_set },
@@ -4753,7 +4923,6 @@ TT_EXPORTS("msvcirt", msvcirt_exports,
     { "?ends@@YAAAVostream@@AAV1@@Z", (void *)ostream_ends },
     { "?eof@ios@@QBEHXZ", (void *)ios_eof },
     { "?epptr@streambuf@@IBEPADXZ", (void *)streambuf_epptr },
-    { "?fLockcInit@ios@@0HA", (void *)&ios_fLockcInit },
     { "?fail@ios@@QBEHXZ", (void *)ios_fail },
     { "?fd@filebuf@@QBEHXZ", (void *)filebuf_fd },
     { "?fd@fstream@@QBEHXZ", (void *)fstream_fd },
@@ -4763,7 +4932,6 @@ TT_EXPORTS("msvcirt", msvcirt_exports,
     { "?fill@ios@@QBEDXZ", (void *)ios_fill_get },
     { "?flags@ios@@QAEJJ@Z", (void *)ios_flags_set },
     { "?flags@ios@@QBEJXZ", (void *)ios_flags_get },
-    { "?floatfield@ios@@2JB", (void *)&ios_floatfield },
     { "?flush@@YAAAVostream@@AAV1@@Z", (void *)ostream_flush_manip },
     { "?flush@ostream@@QAEAAV1@XZ", (void *)ostream_flush },
     { "?freeze@strstreambuf@@QAEXH@Z", (void *)strstreambuf_freeze },
@@ -4807,7 +4975,6 @@ TT_EXPORTS("msvcirt", msvcirt_exports,
     { "?open@fstream@@QAEXPBDHH@Z", (void *)fstream_open },
     { "?open@ifstream@@QAEXPBDHH@Z", (void *)ifstream_open },
     { "?open@ofstream@@QAEXPBDHH@Z", (void *)ofstream_open },
-    { "?openprot@filebuf@@2HB", (void *)&filebuf_openprot },
     { "?opfx@ostream@@QAEHXZ", (void *)ostream_opfx },
     { "?osfx@ostream@@QAEXXZ", (void *)ostream_osfx },
     { "?out_waiting@streambuf@@QBEHXZ", (void *)streambuf_out_waiting },
@@ -4871,9 +5038,6 @@ TT_EXPORTS("msvcirt", msvcirt_exports,
     { "?setrwbuf@stdiobuf@@QAEHHH@Z", (void *)stdiobuf_setrwbuf },
     { "?sgetc@streambuf@@QAEHXZ", (void *)streambuf_sgetc },
     { "?sgetn@streambuf@@QAEHPADH@Z", (void *)streambuf_sgetn },
-    { "?sh_none@filebuf@@2HB", (void *)&filebuf_sh_none },
-    { "?sh_read@filebuf@@2HB", (void *)&filebuf_sh_read },
-    { "?sh_write@filebuf@@2HB", (void *)&filebuf_sh_write },
     { "?snextc@streambuf@@QAEHXZ", (void *)streambuf_snextc },
     { "?sputbackc@streambuf@@QAEHD@Z", (void *)streambuf_sputbackc },
     { "?sputc@streambuf@@QAEHH@Z", (void *)streambuf_sputc },
@@ -4884,7 +5048,6 @@ TT_EXPORTS("msvcirt", msvcirt_exports,
     { "?str@ostrstream@@QAEPADXZ", (void *)ostrstream_str },
     { "?str@strstream@@QAEPADXZ", (void *)strstream_str },
     { "?str@strstreambuf@@QAEPADXZ", (void *)strstreambuf_str },
-    { "?sunk_with_stdio@ios@@0HA", (void *)&ios_sunk_with_stdio },
     { "?sync@filebuf@@UAEHXZ", (void *)filebuf_sync },
     { "?sync@istream@@QAEHXZ", (void *)istream_sync },
     { "?sync@stdiobuf@@UAEHXZ", (void *)stdiobuf_sync },
@@ -4893,7 +5056,6 @@ TT_EXPORTS("msvcirt", msvcirt_exports,
     { "?sync_with_stdio@ios@@SAXXZ", (void *)ios_sync_with_stdio },
     { "?tellg@istream@@QAEJXZ", (void *)istream_tellg },
     { "?tellp@ostream@@QAEJXZ", (void *)ostream_tellp },
-    { "?text@filebuf@@2HB", (void *)&filebuf_text },
     { "?tie@ios@@QAEPAVostream@@PAV2@@Z", (void *)ios_tie_set },
     { "?tie@ios@@QBEPAVostream@@XZ", (void *)ios_tie_get },
     { "?unbuffered@streambuf@@IAEXH@Z", (void *)streambuf_unbuffered_set },
@@ -4914,10 +5076,6 @@ TT_EXPORTS("msvcirt", msvcirt_exports,
     { "?write@ostream@@QAEAAV1@PBEH@Z", (void *)ostream_write },
     { "?writepad@ostream@@AAEAAV1@PBD0@Z", (void *)ostream_writepad },
     { "?ws@@YAAAVistream@@AAV1@@Z", (void *)istream_ws },
-    { "?x_curindex@ios@@0HA", (void *)&ios_curindex },
-    { "?x_lockc@ios@@0U_CRT_CRITICAL_SECTION@@A", (void *)&ios_static_lock },
-    { "?x_maxbit@ios@@0JA", (void *)&ios_maxbit },
-    { "?x_statebuf@ios@@0PAJA", (void *)ios_statebuf },
     { "?xalloc@ios@@SAHXZ", (void *)ios_xalloc },
     { "?xsgetn@streambuf@@UAEHPADH@Z", (void *)streambuf_xsgetn },
     { "?xsputn@streambuf@@UAEHPBDH@Z", (void *)streambuf_xsputn },
@@ -5075,40 +5233,6 @@ TT_EXPORTS("msvcrt40", msvcrt40_irt,
     { "??6ostream@@QAEAAV0@PBX@Z", (void *)ostream_print_ptr },
     { "??7ios@@QBEHXZ", (void *)ios_op_not },
     { "??Bios@@QBEPAXXZ", (void *)ios_op_void },
-    { "??_7filebuf@@6B@", (void *)&filebuf_vtbl[1] },
-    { "??_7fstream@@6B@", (void *)&fstream_vtbl[1] },
-    { "??_7ifstream@@6B@", (void *)&ifstream_vtbl[1] },
-    { "??_7ios@@6B@", (void *)&ios_vtbl[1] },
-    { "??_7iostream@@6B@", (void *)&iostream_vtbl[1] },
-    { "??_7istream@@6B@", (void *)&istream_vtbl[1] },
-    { "??_7istream_withassign@@6B@", (void *)&istream_withassign_vtbl[1] },
-    { "??_7istrstream@@6B@", (void *)&istrstream_vtbl[1] },
-    { "??_7logic_error@@6B@", (void *)&logic_error_vtbl[1] },
-    { "??_7ofstream@@6B@", (void *)&ofstream_vtbl[1] },
-    { "??_7ostream@@6B@", (void *)&ostream_vtbl[1] },
-    { "??_7ostream_withassign@@6B@", (void *)&ostream_withassign_vtbl[1] },
-    { "??_7ostrstream@@6B@", (void *)&ostrstream_vtbl[1] },
-    { "??_7stdiobuf@@6B@", (void *)&stdiobuf_vtbl[1] },
-    { "??_7stdiostream@@6B@", (void *)&stdiostream_vtbl[1] },
-    { "??_7streambuf@@6B@", (void *)&streambuf_vtbl[1] },
-    { "??_7strstream@@6B@", (void *)&strstream_vtbl[1] },
-    { "??_7strstreambuf@@6B@", (void *)&strstreambuf_vtbl[1] },
-    { "??_8fstream@@7Bistream@@@", (void *)iostream_vbtable_istream },
-    { "??_8fstream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
-    { "??_8ifstream@@7B@", (void *)istream_vbtable },
-    { "??_8iostream@@7Bistream@@@", (void *)iostream_vbtable_istream },
-    { "??_8iostream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
-    { "??_8istream@@7B@", (void *)istream_vbtable },
-    { "??_8istream_withassign@@7B@", (void *)istream_vbtable },
-    { "??_8istrstream@@7B@", (void *)istream_vbtable },
-    { "??_8ofstream@@7B@", (void *)ostream_vbtable },
-    { "??_8ostream@@7B@", (void *)ostream_vbtable },
-    { "??_8ostream_withassign@@7B@", (void *)ostream_vbtable },
-    { "??_8ostrstream@@7B@", (void *)ostream_vbtable },
-    { "??_8stdiostream@@7Bistream@@@", (void *)iostream_vbtable_istream },
-    { "??_8stdiostream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
-    { "??_8strstream@@7Bistream@@@", (void *)iostream_vbtable_istream },
-    { "??_8strstream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
     { "??_Dfstream@@QAEXXZ", (void *)iostream_vbase_dtor },
     { "??_Difstream@@QAEXXZ", (void *)istream_vbase_dtor },
     { "??_Diostream@@QAEXXZ", (void *)iostream_vbase_dtor },
@@ -5159,7 +5283,6 @@ TT_EXPORTS("msvcrt40", msvcrt40_irt,
     { "??_Gstreambuf@@UAEPAXI@Z", (void *)streambuf_scalar_dtor },
     { "??_Gstrstream@@UAEPAXI@Z", (void *)iostream_scalar_dtor },
     { "??_Gstrstreambuf@@UAEPAXI@Z", (void *)strstreambuf_scalar_dtor },
-    { "?adjustfield@ios@@2JB", (void *)&ios_adjustfield },
     { "?allocate@streambuf@@IAEHXZ", (void *)streambuf_allocate },
     { "?attach@filebuf@@QAEPAV1@H@Z", (void *)filebuf_attach },
     { "?attach@fstream@@QAEXH@Z", (void *)fstream_attach },
@@ -5167,21 +5290,15 @@ TT_EXPORTS("msvcrt40", msvcrt40_irt,
     { "?attach@ofstream@@QAEXH@Z", (void *)ofstream_attach },
     { "?bad@ios@@QBEHXZ", (void *)ios_bad },
     { "?base@streambuf@@IBEPADXZ", (void *)streambuf_base },
-    { "?basefield@ios@@2JB", (void *)&ios_basefield },
-    { "?binary@filebuf@@2HB", (void *)&filebuf_binary },
     { "?bitalloc@ios@@SAJXZ", (void *)ios_bitalloc },
     { "?blen@streambuf@@IBEHXZ", (void *)streambuf_blen },
-    { "?cerr@@3Vostream_withassign@@A", (void *)&g_cerr },
-    { "?cin@@3Vistream_withassign@@A", (void *)&g_cin },
     { "?clear@ios@@QAEXH@Z", (void *)ios_clear },
-    { "?clog@@3Vostream_withassign@@A", (void *)&g_clog },
     { "?close@filebuf@@QAEPAV1@XZ", (void *)filebuf_close },
     { "?close@fstream@@QAEXXZ", (void *)fstream_close },
     { "?close@ifstream@@QAEXXZ", (void *)ifstream_close },
     { "?close@ofstream@@QAEXXZ", (void *)ofstream_close },
     { "?clrlock@ios@@QAAXXZ", (void *)ios_clrlock },
     { "?clrlock@streambuf@@QAEXXZ", (void *)streambuf_clrlock },
-    { "?cout@@3Vostream_withassign@@A", (void *)&g_cout },
     { "?dbp@streambuf@@QAEXXZ", (void *)streambuf_dbp },
     { "?dec@@YAAAVios@@AAV1@@Z", (void *)ios_dec },
     { "?delbuf@ios@@QAEXH@Z", (void *)ios_delbuf_set },
@@ -5196,7 +5313,6 @@ TT_EXPORTS("msvcrt40", msvcrt40_irt,
     { "?ends@@YAAAVostream@@AAV1@@Z", (void *)ostream_ends },
     { "?eof@ios@@QBEHXZ", (void *)ios_eof },
     { "?epptr@streambuf@@IBEPADXZ", (void *)streambuf_epptr },
-    { "?fLockcInit@ios@@0HA", (void *)&ios_fLockcInit },
     { "?fail@ios@@QBEHXZ", (void *)ios_fail },
     { "?fd@filebuf@@QBEHXZ", (void *)filebuf_fd },
     { "?fd@fstream@@QBEHXZ", (void *)fstream_fd },
@@ -5206,7 +5322,6 @@ TT_EXPORTS("msvcrt40", msvcrt40_irt,
     { "?fill@ios@@QBEDXZ", (void *)ios_fill_get },
     { "?flags@ios@@QAEJJ@Z", (void *)ios_flags_set },
     { "?flags@ios@@QBEJXZ", (void *)ios_flags_get },
-    { "?floatfield@ios@@2JB", (void *)&ios_floatfield },
     { "?flush@@YAAAVostream@@AAV1@@Z", (void *)ostream_flush_manip },
     { "?flush@ostream@@QAEAAV1@XZ", (void *)ostream_flush },
     { "?freeze@strstreambuf@@QAEXH@Z", (void *)strstreambuf_freeze },
@@ -5250,7 +5365,6 @@ TT_EXPORTS("msvcrt40", msvcrt40_irt,
     { "?open@fstream@@QAEXPBDHH@Z", (void *)fstream_open },
     { "?open@ifstream@@QAEXPBDHH@Z", (void *)ifstream_open },
     { "?open@ofstream@@QAEXPBDHH@Z", (void *)ofstream_open },
-    { "?openprot@filebuf@@2HB", (void *)&filebuf_openprot },
     { "?opfx@ostream@@QAEHXZ", (void *)ostream_opfx },
     { "?osfx@ostream@@QAEXXZ", (void *)ostream_osfx },
     { "?out_waiting@streambuf@@QBEHXZ", (void *)streambuf_out_waiting },
@@ -5314,9 +5428,6 @@ TT_EXPORTS("msvcrt40", msvcrt40_irt,
     { "?setrwbuf@stdiobuf@@QAEHHH@Z", (void *)stdiobuf_setrwbuf },
     { "?sgetc@streambuf@@QAEHXZ", (void *)streambuf_sgetc },
     { "?sgetn@streambuf@@QAEHPADH@Z", (void *)streambuf_sgetn },
-    { "?sh_none@filebuf@@2HB", (void *)&filebuf_sh_none },
-    { "?sh_read@filebuf@@2HB", (void *)&filebuf_sh_read },
-    { "?sh_write@filebuf@@2HB", (void *)&filebuf_sh_write },
     { "?snextc@streambuf@@QAEHXZ", (void *)streambuf_snextc },
     { "?sputbackc@streambuf@@QAEHD@Z", (void *)streambuf_sputbackc },
     { "?sputc@streambuf@@QAEHH@Z", (void *)streambuf_sputc },
@@ -5327,7 +5438,6 @@ TT_EXPORTS("msvcrt40", msvcrt40_irt,
     { "?str@ostrstream@@QAEPADXZ", (void *)ostrstream_str },
     { "?str@strstream@@QAEPADXZ", (void *)strstream_str },
     { "?str@strstreambuf@@QAEPADXZ", (void *)strstreambuf_str },
-    { "?sunk_with_stdio@ios@@0HA", (void *)&ios_sunk_with_stdio },
     { "?sync@filebuf@@UAEHXZ", (void *)filebuf_sync },
     { "?sync@istream@@QAEHXZ", (void *)istream_sync },
     { "?sync@stdiobuf@@UAEHXZ", (void *)stdiobuf_sync },
@@ -5336,7 +5446,6 @@ TT_EXPORTS("msvcrt40", msvcrt40_irt,
     { "?sync_with_stdio@ios@@SAXXZ", (void *)ios_sync_with_stdio },
     { "?tellg@istream@@QAEJXZ", (void *)istream_tellg },
     { "?tellp@ostream@@QAEJXZ", (void *)ostream_tellp },
-    { "?text@filebuf@@2HB", (void *)&filebuf_text },
     { "?tie@ios@@QAEPAVostream@@PAV2@@Z", (void *)ios_tie_set },
     { "?tie@ios@@QBEPAVostream@@XZ", (void *)ios_tie_get },
     { "?unbuffered@streambuf@@IAEXH@Z", (void *)streambuf_unbuffered_set },
@@ -5356,10 +5465,6 @@ TT_EXPORTS("msvcrt40", msvcrt40_irt,
     { "?write@ostream@@QAEAAV1@PBEH@Z", (void *)ostream_write },
     { "?writepad@ostream@@AAEAAV1@PBD0@Z", (void *)ostream_writepad },
     { "?ws@@YAAAVistream@@AAV1@@Z", (void *)istream_ws },
-    { "?x_curindex@ios@@0HA", (void *)&ios_curindex },
-    { "?x_lockc@ios@@0U_CRT_CRITICAL_SECTION@@A", (void *)&ios_static_lock },
-    { "?x_maxbit@ios@@0JA", (void *)&ios_maxbit },
-    { "?x_statebuf@ios@@0PAJA", (void *)ios_statebuf },
     { "?xalloc@ios@@SAHXZ", (void *)ios_xalloc },
     { "?xsgetn@streambuf@@UAEHPADH@Z", (void *)streambuf_xsgetn },
     { "?xsputn@streambuf@@UAEHPBDH@Z", (void *)streambuf_xsputn },
@@ -5510,39 +5615,6 @@ TT_EXPORTS("msvcrt20", msvcrt20_irt,
     { "??6ostream@@QAEAAV0@PBX@Z", (void *)ostream_print_ptr },
     { "??7ios@@QBEHXZ", (void *)ios_op_not },
     { "??Bios@@QBEPAXXZ", (void *)ios_op_void },
-    { "??_7filebuf@@6B@", (void *)&filebuf_vtbl[1] },
-    { "??_7fstream@@6B@", (void *)&fstream_vtbl[1] },
-    { "??_7ifstream@@6B@", (void *)&ifstream_vtbl[1] },
-    { "??_7ios@@6B@", (void *)&ios_vtbl[1] },
-    { "??_7iostream@@6B@", (void *)&iostream_vtbl[1] },
-    { "??_7istream@@6B@", (void *)&istream_vtbl[1] },
-    { "??_7istream_withassign@@6B@", (void *)&istream_withassign_vtbl[1] },
-    { "??_7istrstream@@6B@", (void *)&istrstream_vtbl[1] },
-    { "??_7ofstream@@6B@", (void *)&ofstream_vtbl[1] },
-    { "??_7ostream@@6B@", (void *)&ostream_vtbl[1] },
-    { "??_7ostream_withassign@@6B@", (void *)&ostream_withassign_vtbl[1] },
-    { "??_7ostrstream@@6B@", (void *)&ostrstream_vtbl[1] },
-    { "??_7stdiobuf@@6B@", (void *)&stdiobuf_vtbl[1] },
-    { "??_7stdiostream@@6B@", (void *)&stdiostream_vtbl[1] },
-    { "??_7streambuf@@6B@", (void *)&streambuf_vtbl[1] },
-    { "??_7strstream@@6B@", (void *)&strstream_vtbl[1] },
-    { "??_7strstreambuf@@6B@", (void *)&strstreambuf_vtbl[1] },
-    { "??_8fstream@@7Bistream@@@", (void *)iostream_vbtable_istream },
-    { "??_8fstream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
-    { "??_8ifstream@@7B@", (void *)istream_vbtable },
-    { "??_8iostream@@7Bistream@@@", (void *)iostream_vbtable_istream },
-    { "??_8iostream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
-    { "??_8istream@@7B@", (void *)istream_vbtable },
-    { "??_8istream_withassign@@7B@", (void *)istream_vbtable },
-    { "??_8istrstream@@7B@", (void *)istream_vbtable },
-    { "??_8ofstream@@7B@", (void *)ostream_vbtable },
-    { "??_8ostream@@7B@", (void *)ostream_vbtable },
-    { "??_8ostream_withassign@@7B@", (void *)ostream_vbtable },
-    { "??_8ostrstream@@7B@", (void *)ostream_vbtable },
-    { "??_8stdiostream@@7Bistream@@@", (void *)iostream_vbtable_istream },
-    { "??_8stdiostream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
-    { "??_8strstream@@7Bistream@@@", (void *)iostream_vbtable_istream },
-    { "??_8strstream@@7Bostream@@@", (void *)iostream_vbtable_ostream },
     { "??_Dfstream@@QAEXXZ", (void *)iostream_vbase_dtor },
     { "??_Difstream@@QAEXXZ", (void *)istream_vbase_dtor },
     { "??_Diostream@@QAEXXZ", (void *)iostream_vbase_dtor },
@@ -5591,7 +5663,6 @@ TT_EXPORTS("msvcrt20", msvcrt20_irt,
     { "??_Gstreambuf@@UAEPAXI@Z", (void *)streambuf_scalar_dtor },
     { "??_Gstrstream@@UAEPAXI@Z", (void *)iostream_scalar_dtor },
     { "??_Gstrstreambuf@@UAEPAXI@Z", (void *)strstreambuf_scalar_dtor },
-    { "?adjustfield@ios@@2JB", (void *)&ios_adjustfield },
     { "?allocate@streambuf@@IAEHXZ", (void *)streambuf_allocate },
     { "?attach@filebuf@@QAEPAV1@H@Z", (void *)filebuf_attach },
     { "?attach@fstream@@QAEXH@Z", (void *)fstream_attach },
@@ -5599,21 +5670,15 @@ TT_EXPORTS("msvcrt20", msvcrt20_irt,
     { "?attach@ofstream@@QAEXH@Z", (void *)ofstream_attach },
     { "?bad@ios@@QBEHXZ", (void *)ios_bad },
     { "?base@streambuf@@IBEPADXZ", (void *)streambuf_base },
-    { "?basefield@ios@@2JB", (void *)&ios_basefield },
-    { "?binary@filebuf@@2HB", (void *)&filebuf_binary },
     { "?bitalloc@ios@@SAJXZ", (void *)ios_bitalloc },
     { "?blen@streambuf@@IBEHXZ", (void *)streambuf_blen },
-    { "?cerr@@3Vostream_withassign@@A", (void *)&g_cerr },
-    { "?cin@@3Vistream_withassign@@A", (void *)&g_cin },
     { "?clear@ios@@QAEXH@Z", (void *)ios_clear },
-    { "?clog@@3Vostream_withassign@@A", (void *)&g_clog },
     { "?close@filebuf@@QAEPAV1@XZ", (void *)filebuf_close },
     { "?close@fstream@@QAEXXZ", (void *)fstream_close },
     { "?close@ifstream@@QAEXXZ", (void *)ifstream_close },
     { "?close@ofstream@@QAEXXZ", (void *)ofstream_close },
     { "?clrlock@ios@@QAAXXZ", (void *)ios_clrlock },
     { "?clrlock@streambuf@@QAEXXZ", (void *)streambuf_clrlock },
-    { "?cout@@3Vostream_withassign@@A", (void *)&g_cout },
     { "?dbp@streambuf@@QAEXXZ", (void *)streambuf_dbp },
     { "?dec@@YAAAVios@@AAV1@@Z", (void *)ios_dec },
     { "?delbuf@ios@@QAEXH@Z", (void *)ios_delbuf_set },
@@ -5628,7 +5693,6 @@ TT_EXPORTS("msvcrt20", msvcrt20_irt,
     { "?ends@@YAAAVostream@@AAV1@@Z", (void *)ostream_ends },
     { "?eof@ios@@QBEHXZ", (void *)ios_eof },
     { "?epptr@streambuf@@IBEPADXZ", (void *)streambuf_epptr },
-    { "?fLockcInit@ios@@0HA", (void *)&ios_fLockcInit },
     { "?fail@ios@@QBEHXZ", (void *)ios_fail },
     { "?fd@filebuf@@QBEHXZ", (void *)filebuf_fd },
     { "?fd@fstream@@QBEHXZ", (void *)fstream_fd },
@@ -5638,7 +5702,6 @@ TT_EXPORTS("msvcrt20", msvcrt20_irt,
     { "?fill@ios@@QBEDXZ", (void *)ios_fill_get },
     { "?flags@ios@@QAEJJ@Z", (void *)ios_flags_set },
     { "?flags@ios@@QBEJXZ", (void *)ios_flags_get },
-    { "?floatfield@ios@@2JB", (void *)&ios_floatfield },
     { "?flush@@YAAAVostream@@AAV1@@Z", (void *)ostream_flush_manip },
     { "?flush@ostream@@QAEAAV1@XZ", (void *)ostream_flush },
     { "?freeze@strstreambuf@@QAEXH@Z", (void *)strstreambuf_freeze },
@@ -5681,7 +5744,6 @@ TT_EXPORTS("msvcrt20", msvcrt20_irt,
     { "?open@fstream@@QAEXPBDHH@Z", (void *)fstream_open },
     { "?open@ifstream@@QAEXPBDHH@Z", (void *)ifstream_open },
     { "?open@ofstream@@QAEXPBDHH@Z", (void *)ofstream_open },
-    { "?openprot@filebuf@@2HB", (void *)&filebuf_openprot },
     { "?opfx@ostream@@QAEHXZ", (void *)ostream_opfx },
     { "?osfx@ostream@@QAEXXZ", (void *)ostream_osfx },
     { "?out_waiting@streambuf@@QBEHXZ", (void *)streambuf_out_waiting },
@@ -5745,9 +5807,6 @@ TT_EXPORTS("msvcrt20", msvcrt20_irt,
     { "?setrwbuf@stdiobuf@@QAEHHH@Z", (void *)stdiobuf_setrwbuf },
     { "?sgetc@streambuf@@QAEHXZ", (void *)streambuf_sgetc },
     { "?sgetn@streambuf@@QAEHPADH@Z", (void *)streambuf_sgetn },
-    { "?sh_none@filebuf@@2HB", (void *)&filebuf_sh_none },
-    { "?sh_read@filebuf@@2HB", (void *)&filebuf_sh_read },
-    { "?sh_write@filebuf@@2HB", (void *)&filebuf_sh_write },
     { "?snextc@streambuf@@QAEHXZ", (void *)streambuf_snextc },
     { "?sputbackc@streambuf@@QAEHD@Z", (void *)streambuf_sputbackc },
     { "?sputc@streambuf@@QAEHH@Z", (void *)streambuf_sputc },
@@ -5758,7 +5817,6 @@ TT_EXPORTS("msvcrt20", msvcrt20_irt,
     { "?str@ostrstream@@QAEPADXZ", (void *)ostrstream_str },
     { "?str@strstream@@QAEPADXZ", (void *)strstream_str },
     { "?str@strstreambuf@@QAEPADXZ", (void *)strstreambuf_str },
-    { "?sunk_with_stdio@ios@@0HA", (void *)&ios_sunk_with_stdio },
     { "?sync@filebuf@@UAEHXZ", (void *)filebuf_sync },
     { "?sync@istream@@QAEHXZ", (void *)istream_sync },
     { "?sync@stdiobuf@@UAEHXZ", (void *)stdiobuf_sync },
@@ -5767,7 +5825,6 @@ TT_EXPORTS("msvcrt20", msvcrt20_irt,
     { "?sync_with_stdio@ios@@SAXXZ", (void *)ios_sync_with_stdio },
     { "?tellg@istream@@QAEJXZ", (void *)istream_tellg },
     { "?tellp@ostream@@QAEJXZ", (void *)ostream_tellp },
-    { "?text@filebuf@@2HB", (void *)&filebuf_text },
     { "?tie@ios@@QAEPAVostream@@PAV2@@Z", (void *)ios_tie_set },
     { "?tie@ios@@QBEPAVostream@@XZ", (void *)ios_tie_get },
     { "?unbuffered@streambuf@@IAEXH@Z", (void *)streambuf_unbuffered_set },
@@ -5787,10 +5844,6 @@ TT_EXPORTS("msvcrt20", msvcrt20_irt,
     { "?write@ostream@@QAEAAV1@PBEH@Z", (void *)ostream_write },
     { "?writepad@ostream@@AAEAAV1@PBD0@Z", (void *)ostream_writepad },
     { "?ws@@YAAAVistream@@AAV1@@Z", (void *)istream_ws },
-    { "?x_curindex@ios@@0HA", (void *)&ios_curindex },
-    { "?x_lockc@ios@@0U_CRT_CRITICAL_SECTION@@A", (void *)&ios_static_lock },
-    { "?x_maxbit@ios@@0JA", (void *)&ios_maxbit },
-    { "?x_statebuf@ios@@0QAJA", (void *)ios_statebuf },
     { "?xalloc@ios@@SAHXZ", (void *)ios_xalloc },
     { "?xsgetn@streambuf@@UAEHPADH@Z", (void *)streambuf_xsgetn },
     { "?xsputn@streambuf@@UAEHPBDH@Z", (void *)streambuf_xsputn },

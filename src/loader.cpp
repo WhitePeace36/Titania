@@ -1082,6 +1082,63 @@ static int stub_set(const char *lname) { return !strcmp(lname, "ntdll") ? TT_STU
 /* a return address inside Titania's own code (a registry call of Titania's, not the program's) */
 extern "C" char __executable_start[], etext[], _end[];
 static bool is_code(const void *fn) { return (const char *)fn >= __executable_start && (const char *)fn < etext; }
+#ifndef __x86_64__
+/* Shared < 2 GiB bump arena for i386 non-code TT_EXPORTS data globals (callable during constructors and
+ * runtime). Maps 64 KiB aligned slabs descending from 0x7EE00000 (below user32@0x7EF00000) and returns
+ * nullptr on OOM — never falls back to >= 2 GiB host ELF .data/.bss. */
+extern "C" void *tt_low_data_alloc(size_t size, size_t align)
+{
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static uint8_t *cur = nullptr;
+    static size_t rem = 0;
+    static uintptr_t next_hint = 0x7EE00000u;
+    if (!size) size = 1;
+    if (align < sizeof(void *)) align = sizeof(void *);
+    if ((align & (align - 1u)) != 0u) return nullptr;
+    pthread_mutex_lock(&mu);
+    uintptr_t p = (uintptr_t)cur;
+    uintptr_t aligned = (p + align - 1u) & ~(uintptr_t)(align - 1u);
+    size_t pad = (aligned >= p) ? (size_t)(aligned - p) : SIZE_MAX;
+    if (cur && pad <= rem && size <= rem - pad) {
+        void *res = (void *)aligned;
+        cur = (uint8_t *)aligned + size;
+        rem -= pad + size;
+        pthread_mutex_unlock(&mu);
+        return res;
+    }
+    size_t want = size;
+    if (align > 0x1000u) {
+        if (__builtin_add_overflow(want, align, &want)) { pthread_mutex_unlock(&mu); return nullptr; }
+    }
+    size_t map_sz = (want <= 0x10000u) ? 0x10000u : ((want + 0xFFFFu) & ~(size_t)0xFFFFu);
+    if (map_sz < want || map_sz > 0x6EE00000u) { pthread_mutex_unlock(&mu); return nullptr; }
+    void *mapped = MAP_FAILED;
+    uintptr_t top = next_hint;
+    if (top > 0x7EF00000u - map_sz) top = (0x7EF00000u - map_sz) & ~(uintptr_t)0xFFFFu;
+    for (uintptr_t hint = top; hint >= 0x10000000u; hint -= 0x10000u) {
+        void *m = mmap((void *)hint, map_sz, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (m == (void *)hint && (uintptr_t)m + map_sz <= 0x7EF00000u) {
+            mapped = m;
+            next_hint = (hint >= 0x10010000u) ? (hint - 0x10000u) : 0u;
+            break;
+        }
+        if (m != MAP_FAILED) munmap(m, map_sz);
+        if (hint < 0x10010000u) break;
+    }
+    if (mapped == MAP_FAILED) { pthread_mutex_unlock(&mu); return nullptr; }
+    uintptr_t mp = (uintptr_t)mapped;
+    uintptr_t ma = (mp + align - 1u) & ~(uintptr_t)(align - 1u);
+    size_t mpad = (size_t)(ma - mp);
+    if (mpad > map_sz || size > map_sz - mpad) { munmap(mapped, map_sz); pthread_mutex_unlock(&mu); return nullptr; }
+    if (map_sz - mpad - size > rem) {
+        cur = (uint8_t *)ma + size;
+        rem = map_sz - mpad - size;
+    }
+    pthread_mutex_unlock(&mu);
+    return (void *)ma;
+}
+#endif
 bool tt_code_is_titania(const void *p)
 {
     return (const char *)p >= __executable_start && (const char *)p < etext;
@@ -2795,6 +2852,7 @@ enum : uint32_t {
     BASE_EAT_MAGIC        = 0x54414542u,   /* "BEAT" */
     BASE_EAT_VERSION      = 1u,
     BASE_EAT_NDLLS        = 6u,
+    BASE_EAT_DYN_DATA     = 0xFFFFFFFEu,   /* runtime-mapped (< 2 GiB) data export resolved via tt_builtin_lookup */
     BASE_EAT_NO_FN        = 0xFFFFFFFFu,
     BASE_EAT_CAP          = 896u * 1024u,
     BASE_EAT_F_TABLE_DATA = 1u,            /* host-backed DATA export stored in .data table (dereferenced by find_export) */
@@ -2869,7 +2927,7 @@ static inline const base_eat_dll *base_eat_find(const char *lname)
     return idx >= 0 && h->dlls[idx].n_names ? &h->dlls[idx] : nullptr;
 }
 static inline const char *base_eat_str(uint32_t off) { return (const char *)(tt_base_eat_blob + off); }
-static inline void *base_eat_fn(uint32_t off) { return off == BASE_EAT_NO_FN ? nullptr : (void *)(__executable_start + off); }
+static inline void *base_eat_fn(uint32_t off) { return off >= BASE_EAT_DYN_DATA ? nullptr : (void *)(__executable_start + off); }
 static void base_eat_dump(const char *out_path);
 #ifdef __x86_64__
 static void core_dlls_dump(const char *out_dir);
@@ -3523,7 +3581,12 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     const base_eat_named *p_named = pre ? (const base_eat_named *)(const void *)(tt_base_eat_blob + pre->named_off) : nullptr;
     const base_eat_ord *p_ord = pre ? (const base_eat_ord *)(const void *)(tt_base_eat_blob + pre->ord_off) : nullptr;
     auto ex_name = [&](size_t i) -> const char * { return pre ? base_eat_str(p_named[i].name_off) : plan.ex[i]->name; };
-    auto ex_fn = [&](size_t i) -> void * { return pre ? base_eat_fn(p_named[i].fn_off) : plan.ex[i]->fn; };
+    auto ex_fn = [&](size_t i) -> void * {
+        if (!pre) return plan.ex[i]->fn;
+        return p_named[i].fn_off == BASE_EAT_DYN_DATA
+            ? tt_builtin_lookup(lname, base_eat_str(p_named[i].name_off))
+            : base_eat_fn(p_named[i].fn_off);
+    };
     auto ex_slot = [&](size_t i) -> uint32_t { return pre ? p_named[i].slot : plan.slot[i]; };
     auto ex_has_fwd = [&](size_t i) -> bool { return pre ? (p_named[i].fwd_off != 0) : (plan.fwd_to[i] != nullptr); };
     const size_t n = pre ? (size_t)pre->n_names : plan.n_names;
@@ -4030,7 +4093,23 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         for (size_t k = 0; k < n_ord_ex; k++) {
             uint32_t ord_num = pre ? p_ord[k].ordinal : (uint32_t)plan.ord_ex[k].ordinal;
             int32_t alias_of = pre ? p_ord[k].alias_of : plan.ord_ex[k].alias_of;
-            void *ofn = pre ? base_eat_fn(p_ord[k].fn_off) : plan.ord_ex[k].fn;
+            void *ofn = nullptr;
+            if (!pre) {
+                ofn = plan.ord_ex[k].fn;
+            } else if (p_ord[k].fn_off == BASE_EAT_DYN_DATA) {
+                char obuf[16];
+                size_t op = 0;
+                obuf[op++] = '#';
+                char rev[12];
+                size_t rn = 0;
+                uint32_t v = ord_num;
+                do { rev[rn++] = (char)('0' + (v % 10u)); v /= 10u; } while (v);
+                while (rn) obuf[op++] = rev[--rn];
+                obuf[op] = '\0';
+                ofn = tt_builtin_lookup(lname, obuf);
+            } else {
+                ofn = base_eat_fn(p_ord[k].fn_off);
+            }
             uint32_t s = ord_num - 1u;
             if (s >= num_funcs) continue;
             if (alias_of >= 0) {
@@ -4718,9 +4797,14 @@ static builtin_layout layout_with_rsrc(const char *lname, bool dir_slot, std::ve
 static uint32_t base_eat_ptr_off(const void *fn, const char *ctx)
 {
     if (!fn) return BASE_EAT_NO_FN;
-    uintptr_t off = (uintptr_t)fn - (uintptr_t)__executable_start;
-    if (!addr_in_titania(fn) || off >= (uintptr_t)BASE_EAT_NO_FN) {
+    if (!addr_in_titania(fn)) {
+        if (!is_code(fn)) return BASE_EAT_DYN_DATA;
         fprintf(stderr, "gen_base_eat: %s pointer %p outside Titania image [%p, %p)\n", ctx, fn, (void *)__executable_start, (void *)_end);
+        _exit(1);
+    }
+    uintptr_t off = (uintptr_t)fn - (uintptr_t)__executable_start;
+    if (off >= (uintptr_t)BASE_EAT_DYN_DATA) {
+        fprintf(stderr, "gen_base_eat: %s pointer %p offset out of range\n", ctx, fn);
         _exit(1);
     }
     return (uint32_t)off;
@@ -4880,7 +4964,10 @@ static void base_eat_dump(const char *out_path)
                 for (size_t k = 0; k * PTR + PTR <= tbuf.size(); k++) {
                     void *p = nullptr;
                     memcpy(&p, tbuf.data() + k * PTR, PTR);
-                    if (p) tbl.push_back({ (uint32_t)k, base_eat_ptr_off(p, lname) });
+                    if (p) {
+                        uint32_t off = base_eat_ptr_off(p, lname);
+                        if (off != BASE_EAT_DYN_DATA) tbl.push_back({ (uint32_t)k, off });
+                    }
                 }
             }
         }
@@ -4925,7 +5012,9 @@ static bool base_eat_verify(const char *lname)
         const char *pfwd = en[i].fwd_off ? base_eat_str(en[i].fwd_off) : nullptr;
         if (strcmp(base_eat_str(en[i].name_off), plan.ex[i]->name) || en[i].slot != plan.slot[i] ||
             (!fwd != !pfwd) || (fwd && strcmp(fwd, pfwd)) ||
-            (!fwd && base_eat_fn(en[i].fn_off) != plan.ex[i]->fn)) {
+            (!fwd && (en[i].fn_off == BASE_EAT_DYN_DATA
+                ? (!plan.ex[i]->fn || is_code(plan.ex[i]->fn) || addr_in_titania(plan.ex[i]->fn))
+                : base_eat_fn(en[i].fn_off) != plan.ex[i]->fn))) {
             printf("tt_base_eat entry mismatch in %s at %zu (%s)\n", lname, i, plan.ex[i]->name);
             ok = false;
         }
@@ -6097,6 +6186,16 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
                 for (uint32_t k = 0; k < pre->n_tbl; k++) {
                     void *fn = base_eat_fn(te[k].fn_off);
                     memcpy(d.table + sizeof(void *) * te[k].idx, &fn, sizeof fn);
+                }
+                const base_eat_named *en = (const base_eat_named *)(const void *)(tt_base_eat_blob + pre->named_off);
+                for (uint32_t i = 0; i < pre->n_names; i++) {
+                    if ((en[i].flags & BASE_EAT_F_TABLE_DATA) && en[i].fn_off == BASE_EAT_DYN_DATA) {
+                        uint32_t f = en[i].rva[sidx];
+                        if (f >= L.table_rva && f - L.table_rva + sizeof(void *) <= L.table_span) {
+                            void *fn = tt_builtin_lookup(n, base_eat_str(en[i].name_off));
+                            memcpy(d.table + (f - L.table_rva), &fn, sizeof fn);
+                        }
+                    }
                 }
                 const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
                 uint64_t iat[KB_NT_SLOTS + 1] = {};
@@ -10710,8 +10809,11 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                             if (!c) {
                                 if (en[mid].fwd_off)
                                     return resolve_forwarder(m, base_eat_str(en[mid].fwd_off), depth);
-                                if (en[mid].flags & BASE_EAT_F_TABLE_DATA)
-                                    return base_eat_fn(en[mid].fn_off);
+                                if (en[mid].flags & BASE_EAT_F_TABLE_DATA) {
+                                    return en[mid].fn_off == BASE_EAT_DYN_DATA
+                                        ? tt_builtin_lookup(mlname, lookup)
+                                        : base_eat_fn(en[mid].fn_off);
+                                }
                                 return ld->base + en[mid].rva[sidx];
                             }
                             if (c < 0) hi = mid - 1; else lo = mid + 1;
