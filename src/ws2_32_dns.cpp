@@ -10,6 +10,7 @@
 #include "util/io_threads.h"
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
+#include "util/readlink_str.h"
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
@@ -179,19 +180,19 @@ static bool default_route_if(bool v6, char name[IF_NAMESIZE])
     name[0] = 0;
     FILE *f = fopen(v6 ? "/proc/net/ipv6_route" : "/proc/net/route", "re");
     if (!f) return false;
-    char line[512];
+    std::string line;
     unsigned long best = ~0ul;
-    while (fgets(line, sizeof line, f)) {
+    while (tt_getline_str(f, line)) {
         char dev[IF_NAMESIZE + 1] = "";
         unsigned long metric = 0, flags = 0;
         bool dflt;
         if (v6) {
             char dst[33], src[33], hop[33]; unsigned plen, slen, ref, use;
-            if (sscanf(line, "%32s %x %32s %x %32s %lx %x %x %lx %16s", dst, &plen, src, &slen, hop, &metric, &ref, &use, &flags, dev) != 10) continue;
+            if (sscanf(line.c_str(), "%32s %x %32s %x %32s %lx %x %x %lx %16s", dst, &plen, src, &slen, hop, &metric, &ref, &use, &flags, dev) != 10) continue;
             dflt = !plen && !strcmp(dst, "00000000000000000000000000000000") && strcmp(dev, "lo");
         } else {
             unsigned long dst, gw, mask; unsigned ref, use;
-            if (sscanf(line, "%16s %lx %lx %lx %u %u %lu %lx", dev, &dst, &gw, &flags, &ref, &use, &metric, &mask) != 8) continue;   /* the header line fails */
+            if (sscanf(line.c_str(), "%16s %lx %lx %lx %u %u %lu %lx", dev, &dst, &gw, &flags, &ref, &use, &metric, &mask) != 8) continue;   /* the header line fails */
             dflt = !dst && !mask;
         }
         if (dflt && (flags & 1 /* RTF_UP */) && !(flags & 0x200 /* RTF_REJECT */) && metric < best) { best = metric; memcpy(name, dev, IF_NAMESIZE); name[IF_NAMESIZE - 1] = 0; }
@@ -1075,11 +1076,36 @@ struct async_req {
     db_kind kind = DB_HOST; int op = 0;   /* op: 0 by name, 1 by address/port/number */
     std::string a, b; bool has_b = false; int num = 0, alen = 0, atype = 0;
     bool cancelled = false;
+    bool spawn_attempted = false;
+    int start_state = 0;   /* 0: spawning, 1: handed off, 2: aborted */
+    async_req *next_retired = nullptr;
 };
 pthread_mutex_t async_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t async_cv = PTHREAD_COND_INITIALIZER;
 std::vector<async_req *> async_pending;
+async_req *async_retired_head = nullptr;
 uintptr_t async_done[32]; unsigned async_done_n;   /* recently finished handles: WSAEALREADY */
 uintptr_t async_next;
+}
+static void async_drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&async_retired_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    async_req *list = __atomic_exchange_n(&async_retired_head, (async_req *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        async_req *nx = list->next_retired;
+        delete list;
+        list = nx;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_dns_async_drain_hook, async_drain_retired)
+static void async_retire(async_req *q)
+{
+    if (!q) return;
+    async_req *head = __atomic_load_n(&async_retired_head, __ATOMIC_RELAXED);
+    do { q->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&async_retired_head, &head, q, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dns_async_drain_hook);
 }
 static void async_unlist(async_req *q)
 {
@@ -1088,6 +1114,13 @@ static void async_unlist(async_req *q)
 static void *async_worker(void *p)
 {
     async_req *q = (async_req *)p;
+    {
+        pthread_mutex_lock(&async_lock);
+        while (q->start_state == 0) pthread_cond_wait(&async_cv, &async_lock);
+        bool aborted = (q->start_state != 1);
+        pthread_mutex_unlock(&async_lock);
+        if (aborted) { delete q; return nullptr; }
+    }
     db_entry e;
     switch (q->kind) {
     case DB_HOST: e.err = q->op ? host_by_addr(q->a.data(), q->alen, q->atype, &e) : host_by_name(q->a.c_str(), &e); break;
@@ -1121,35 +1154,66 @@ static void *async_worker(void *p)
     if (do_post) post_msg(hwnd, msg, (WPARAM)handle, (LPARAM)lp);
     return nullptr;
 }
+static void async_start_undo(void *p)
+{
+    auto *q = static_cast<async_req *>(p);
+    if (!q) return;
+    bool own_free = false;
+    {
+        tt::PlainLock l(async_lock);
+        async_unlist(q);
+        if (q->spawn_attempted) {
+            q->cancelled = true;
+            q->start_state = 2;
+            pthread_cond_broadcast(&async_cv);
+        } else {
+            own_free = true;
+        }
+    }
+    if (own_free) {
+        if (tt_unwind_ending) async_retire(q);
+        else delete q;
+    }
+}
 static HANDLE async_start(async_req *q)
 {
+    async_drain_retired();
+    tt::UnwindUndo q_undo(q, async_start_undo, true);
     /* Prime cached host/computer names on the Windows thread before spawning a TEB-free native pthread. */
     if (q->kind == DB_HOST) { (void)tt_fp::dns_host_name(); (void)tt_fp::computer_name(); }
-    pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
-    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
     uintptr_t h = 0;
-    int r = ENOMEM;
     {
-        tt::NoSuspend ns;
-        {
-            tt::ScopedLock l(async_lock);
-            if (tt::try_vec_grow(async_pending, async_pending.size() + 1)) {
-                do q->handle = ++async_next & 0xFFFFFFFF; while (!q->handle);
-                async_pending.push_back(q);
-                h = q->handle;
-            }
+        tt::ScopedLock l(async_lock);
+        if (tt::try_vec_grow(async_pending, async_pending.size() + 1)) {
+            do q->handle = ++async_next & 0xFFFFFFFF; while (!q->handle);
+            async_pending.push_back(q);
+            q->spawn_attempted = true;
+            h = q->handle;
         }
-        if (h) {
-            r = pthread_create(&t, &at, async_worker, q);
-            if (r) {
-                tt::ScopedLock l(async_lock);
-                async_unlist(q);
-            }
-        }
+    }
+    int r = ENOMEM;
+    if (h) {
+        pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
+        r = pthread_create(&t, &at, async_worker, q);
         pthread_attr_destroy(&at);
-        if (!h || r) delete q;
+        tt::ScopedLock l(async_lock);
+        if (!r) {
+            tt::NoStop ns;
+            q->start_state = 1;
+            q_undo.end();
+            pthread_cond_broadcast(&async_cv);
+        } else {
+            tt::NoStop ns;
+            async_unlist(q);
+            q->spawn_attempted = false;
+            q_undo.end();
+        }
+    } else {
+        q_undo.end();
     }
     if (!h || r) {
+        delete q;
         set_wsa(WSAENOBUFS);
         return nullptr;
     }

@@ -735,19 +735,40 @@ template <class T> T *make_d3d_svc(tt::IUnknown *d)
     return s;
 }
 
-class DecoderService final : public tt::Com<DecoderService, IDirectXVideoDecoderService_> {
+class DecoderService final : public IDirectXVideoDecoderService_ {
+    LONG refs_ = 1;
     tt::IUnknown *dev_;
 public:
     explicit DecoderService(tt::IUnknown *d) : dev_(d) {}
-    ~DecoderService() { tt::com_release_safe(dev_); }
-    void grab() { tt::Com<DecoderService, IDirectXVideoDecoderService_>::AddRef(); }
+    ~DecoderService() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DecoderService *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::IUnknown *d = self->dev_;
+        self->dev_ = nullptr;
+        delete self;
+        if (d) tt::com_release_safe(d);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
+    void grab() { AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        return qi(*piid, out, { &IID_IDirectXVideoAccelerationService, &IID_IDirectXVideoDecoderService });
+        if (*piid == IID_IUnknown || *piid == IID_IDirectXVideoAccelerationService || *piid == IID_IDirectXVideoDecoderService) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IDirectXVideoDecoderService_ *>(this), static_cast<IDirectXVideoDecoderService_ *>(this));
+        }
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT n, UINT fmt, UINT pool, DWORD, DWORD type, void **s, HANDLE *sh) override
     { tt::SelfPin<DecoderService> self(this); return create_surfaces(dev_, w, h, n, fmt, pool, type, s, sh); }
@@ -815,14 +836,31 @@ public:
     HRESULT WINAPI SetSurfaceType(DWORD type) override;
 };
 
-class ProcessorService final : public tt::Com<ProcessorService, IDirectXVideoProcessorService_> {
+class ProcessorService final : public IDirectXVideoProcessorService_ {
+    LONG refs_ = 1;
     tt::IUnknown *dev_;
 public:
     MemConfigIface mem_config_{ this };
     DWORD surface_type_ = DXVA2_VideoProcessorRenderTarget;
     explicit ProcessorService(tt::IUnknown *d) : dev_(d) {}
-    ~ProcessorService() { tt::com_release_safe(dev_); }
-    void grab() { tt::Com<ProcessorService, IDirectXVideoProcessorService_>::AddRef(); }
+    ~ProcessorService() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ProcessorService *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::IUnknown *d = self->dev_;
+        self->dev_ = nullptr;
+        delete self;
+        if (d) tt::com_release_safe(d);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
+    void grab() { AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -830,7 +868,11 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (*piid == IID_IDirectXVideoMemoryConfiguration) { *out = &mem_config_; AddRef(); return S_OK; }
-        return qi(*piid, out, { &IID_IDirectXVideoAccelerationService, &IID_IDirectXVideoProcessorService });
+        if (*piid == IID_IUnknown || *piid == IID_IDirectXVideoAccelerationService || *piid == IID_IDirectXVideoProcessorService) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IDirectXVideoProcessorService_ *>(this), static_cast<IDirectXVideoProcessorService_ *>(this));
+        }
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT n, UINT fmt, UINT pool, DWORD, DWORD type, void **s, HANDLE *sh) override
     { tt::SelfPin<ProcessorService> self(this); return create_surfaces(dev_, w, h, n, fmt, pool, type, s, sh); }

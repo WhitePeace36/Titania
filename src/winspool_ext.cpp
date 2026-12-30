@@ -5693,7 +5693,16 @@ class PrintAsyncNotifyChannelImpl final : public tt_winspool_com::IPrintAsyncNot
 public:
     PrintAsyncNotifyChannelImpl(tt_wstr prn_lo, GUID schema, DWORD style, tt_winspool_com::IPrintAsyncNotifyCallback_ *cb)
         : printer_lower_(std::move(prn_lo)), schema_(schema), conv_style_(style), sender_cb_(cb) {}
-    ~PrintAsyncNotifyChannelImpl() { if (sender_cb_) tt::com_release_safe(sender_cb_); }
+    ~PrintAsyncNotifyChannelImpl() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<PrintAsyncNotifyChannelImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        auto *cb = self->sender_cb_;
+        self->sender_cb_ = nullptr;
+        delete self;
+        if (cb) tt::com_release_safe(cb);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -5718,7 +5727,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) destroy(this);
         return (ULONG)r;
     }
     std::vector<std::shared_ptr<async_notify_reg>> snapshot_listeners()

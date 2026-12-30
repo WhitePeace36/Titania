@@ -14,6 +14,7 @@
 #include "util/dib.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/read_once.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
@@ -694,8 +695,7 @@ GpStatus load_stream(IStream_ *s, GpBitmap **out)
     if (!tt_probe_com_iface(s, 14, true)) return InvalidParameter;
     /* from the start of the stream (as Wine's, which programs run with today); the decoders never read at or past
      * its end (topic 215: Guild Wars 2's stream asserts on that) */
-    HRESULT hr;
-    { tt::AppCall app; hr = s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr); }
+    HRESULT hr = tt_istream_seek(s, 0, 0 /* STREAM_SEEK_SET */, nullptr, true);
     if (FAILED(hr)) return gp_status(hr);
     IWICImagingFactory2_ *f = factory();
     if (!f) return OutOfMemory;

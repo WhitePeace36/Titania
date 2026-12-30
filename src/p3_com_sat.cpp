@@ -2852,7 +2852,16 @@ struct MtxHolderImpl final : IHolder_ {
     LONG refs = 1;
     tt::IUnknown *driver;
     explicit MtxHolderImpl(tt::IUnknown *d) : driver(d) {}
-    ~MtxHolderImpl() { tt::com_release_safe(driver); }
+    ~MtxHolderImpl() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<MtxHolderImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::IUnknown *d = self->driver;
+        self->driver = nullptr;
+        delete self;
+        if (d) tt::com_release_safe(d);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2862,7 +2871,7 @@ struct MtxHolderImpl final : IHolder_ {
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
     HRESULT WINAPI AllocResource(ULONG_PTR, ULONG_PTR *resid) override
     {
         if (!tt_probe_write_obj(resid)) return E_INVALIDARG;

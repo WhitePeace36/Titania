@@ -1787,36 +1787,32 @@ struct CustomCtl {
     IGameControllerInputSink *sink;
     bool added_sent;
     bool pending_remove;
-    ~CustomCtl()
-    {
-        if (sink) tt::com_release_safe(sink);
-        if (gc) tt::com_release_safe(gc);
-        if (provider) provider->Release();
-        if (factory) tt::com_release_safe(factory);
-        if (dev) dev->release();
-    }
+    ~CustomCtl() = default;
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *raw)
+    {
+        auto *c = static_cast<CustomCtl *>(raw);
+        if (!c || tt_unwind_ending) return;
+        IGameControllerInputSink *s = c->sink;
+        IGameController *g = c->gc;
+        ICustomGameControllerFactory *f = c->factory;
+        ProviderObj *p = c->provider;
+        Dev *d = c->dev;
+        c->sink = nullptr; c->gc = nullptr; c->factory = nullptr; c->provider = nullptr; c->dev = nullptr;
+        delete c;
+        if (p) p->Release();
+        if (d) d->release();
+        tt::UnwindUndo f_u(f, [](void *x) { if (x && !tt_unwind_ending) tt::com_release_safe(static_cast<ICustomGameControllerFactory *>(x)); }, false);
+        tt::UnwindUndo g_u(g, [](void *x) { if (x && !tt_unwind_ending) tt::com_release_safe(static_cast<IGameController *>(x)); }, false);
+        if (s) tt::com_release_safe(s);
+        g_u.end();
+        if (g) tt::com_release_safe(g);
+        f_u.end();
+        if (f) tt::com_release_safe(f);
+    }
     void release()
     {
-        if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) {
-            IGameControllerInputSink *s = sink;
-            IGameController *g = gc;
-            ICustomGameControllerFactory *f = factory;
-            ProviderObj *p = provider;
-            Dev *d = dev;
-            sink = nullptr; gc = nullptr; factory = nullptr; provider = nullptr; dev = nullptr;
-            delete this;
-            if (p) p->Release();
-            if (d) d->release();
-            if (tt_unwind_ending) return;
-            tt::UnwindUndo f_u(f, [](void *x) { if (x && !tt_unwind_ending) tt::com_release_safe(static_cast<ICustomGameControllerFactory *>(x)); });
-            tt::UnwindUndo g_u(g, [](void *x) { if (x && !tt_unwind_ending) tt::com_release_safe(static_cast<IGameController *>(x)); });
-            if (s) tt::com_release_safe(s);
-            g_u.end();
-            if (g) tt::com_release_safe(g);
-            f_u.end();
-            if (f) tt::com_release_safe(f);
-        }
+        if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) destroy(this);
     }
 };
 std::vector<Ctl> ctls;

@@ -4856,18 +4856,16 @@ struct AsyncState {
         s->run();
         bool last = false;
         {
+            tt::ScopedLock l(s->lock);
             tt::NoStop ns;
-            {
-                tt::PlainLock l(s->lock);
-                tl_state = nullptr;
-                guest_guard.end();
-                host_guard.end();
-                s->thread = s->closing = false;
-                last = (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0);
-                pthread_cond_broadcast(&s->cond);
-            }
-            if (last) delete s;
+            tl_state = nullptr;
+            guest_guard.end();
+            host_guard.end();
+            s->thread = s->closing = false;
+            last = (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0);
+            pthread_cond_broadcast(&s->cond);
         }
+        if (last) delete s;
     }
     static __thread AsyncState *tl_state;   /* the delivery thread's reader (calls from callbacks) */
 };

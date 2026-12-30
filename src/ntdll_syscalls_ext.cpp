@@ -985,21 +985,20 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
         }
     };
     PortWaitGuard wg;
-    PortWaitState *ws = nullptr;
+    std::shared_ptr<PortChannel> srv;
+    if ((st = lookup_named_port(name, srv))) { trace_port_fail(st); return st; }
+    auto client_ch = tt::try_make_shared<PortChannel>();
+    if (!client_ch) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+    PortWaitState *ws = new (std::nothrow) PortWaitState();
+    if (!ws) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+    client_ch->is_alpc = true;
+    client_ch->port_flags = pa.Flags;
+    client_ch->server = srv;
+    client_ch->max_msg_len = srv->max_msg_len;
+    client_ch->max_section_size = pa.MaxSectionSize;
+    client_ch->max_view_size = pa.MaxViewSize;
     {
         tt::NoSuspend ns;
-        std::shared_ptr<PortChannel> srv;
-        if ((st = lookup_named_port(name, srv))) { trace_port_fail(st); return st; }
-        auto client_ch = tt::try_make_shared<PortChannel>();
-        if (!client_ch) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
-        ws = new (std::nothrow) PortWaitState();
-        if (!ws) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
-        client_ch->is_alpc = true;
-        client_ch->port_flags = pa.Flags;
-        client_ch->server = srv;
-        client_ch->max_msg_len = srv->max_msg_len;
-        client_ch->max_section_size = pa.MaxSectionSize;
-        client_ch->max_view_size = pa.MaxViewSize;
         ws->peer = std::move(srv);
         ws->ch = std::move(client_ch);
         wg.arm(ws);
@@ -1195,17 +1194,16 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
         }
     };
     PortWaitGuard wg;
-    PortWaitState *ws = nullptr;
+    std::shared_ptr<PortChannel> srv;
+    if ((st = lookup_named_port(name, srv))) { trace_lpc_fail(st); return st; }
+    auto client_ch = tt::try_make_shared<PortChannel>();
+    if (!client_ch) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+    PortWaitState *ws = new (std::nothrow) PortWaitState();
+    if (!ws) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+    client_ch->server = srv;
+    client_ch->max_msg_len = srv->max_msg_len;
     {
         tt::NoSuspend ns;
-        std::shared_ptr<PortChannel> srv;
-        if ((st = lookup_named_port(name, srv))) { trace_lpc_fail(st); return st; }
-        auto client_ch = tt::try_make_shared<PortChannel>();
-        if (!client_ch) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
-        ws = new (std::nothrow) PortWaitState();
-        if (!ws) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
-        client_ch->server = srv;
-        client_ch->max_msg_len = srv->max_msg_len;
         ws->peer = std::move(srv);
         ws->ch = std::move(client_ch);
         wg.arm(ws);
@@ -1322,13 +1320,12 @@ static WINAPI NTSTATUS tt_NtListenPort(HANDLE port_h, PORT_MESSAGE_ *conn_req)
     bool want_msg64 = init_hdr.u1.s1.TotalLength >= sizeof(tt_alpc::PORT_MESSAGE64_);
 #endif
     PortWaitGuard wg;
-    PortWaitState *ws = nullptr;
+    std::shared_ptr<PortChannel> srv;
+    if (NTSTATUS st = get_port_checked(port_h, true, false, PORT_CONNECT, srv)) return st;
+    PortWaitState *ws = new (std::nothrow) PortWaitState();
+    if (!ws) return ST_NO_MEMORY;
     {
         tt::NoSuspend ns;
-        std::shared_ptr<PortChannel> srv;
-        if (NTSTATUS st = get_port_checked(port_h, true, false, PORT_CONNECT, srv)) return st;
-        ws = new (std::nothrow) PortWaitState();
-        if (!ws) return ST_NO_MEMORY;
         ws->ch = std::move(srv);
         wg.arm(ws);
     }
@@ -1456,13 +1453,12 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
     if (!probe_rd(req_msg, sizeof *req_msg, &st)) return st;
     if (!probe_wr(reply_msg, sizeof *reply_msg, &st)) return st;
     PortWaitGuard wg;
-    PortWaitState *ws = nullptr;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, false, true, PORT_CONNECT, ch))) return st;
+    PortWaitState *ws = new (std::nothrow) PortWaitState();
+    if (!ws) return ST_NO_MEMORY;
     {
         tt::NoSuspend ns;
-        std::shared_ptr<PortChannel> ch;
-        if ((st = get_port_checked(port_h, false, true, PORT_CONNECT, ch))) return st;
-        ws = new (std::nothrow) PortWaitState();
-        if (!ws) return ST_NO_MEMORY;
         ws->ch = std::move(ch);
         wg.arm(ws);
     }
@@ -1598,13 +1594,12 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *por
         has_deadline = nt_timeout_to_mono(tv, deadline);
     }
     PortWaitGuard wg;
-    PortWaitState *ws = nullptr;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
+    PortWaitState *ws = new (std::nothrow) PortWaitState();
+    if (!ws) return ST_NO_MEMORY;
     {
         tt::NoSuspend ns;
-        std::shared_ptr<PortChannel> ch;
-        if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
-        ws = new (std::nothrow) PortWaitState();
-        if (!ws) return ST_NO_MEMORY;
         ws->ch = std::move(ch);
         wg.arm(ws);
     }
@@ -1920,15 +1915,13 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
     std::shared_ptr<PortChannel> ch;
     PortWaitState *ws = nullptr;
     PortWaitGuard wg;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     if (recv_msg) {
-        tt::NoSuspend ns;
-        if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
         ws = new (std::nothrow) PortWaitState();
         if (!ws) return ST_NO_MEMORY;
+        tt::NoSuspend ns;
         ws->ch = std::move(ch);
         wg.arm(ws);
-    } else {
-        if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     }
     PortChannel *chp = ws ? ws->ch.get() : ch.get();
     bool sync_req = (flags & 0x20000 /* ALPC_MSGFLG_SYNC_REQUEST */) != 0;
@@ -2205,8 +2198,6 @@ static NTSTATUS private_namespace(HANDLE *out, DWORD access, const OA_ *oa, cons
     bool inherit = (oa_copy.Attributes & 2 /* OBJ_INHERIT */) != 0;
     struct { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } sa = {
         (DWORD)sizeof sa, oa_copy.SecurityDescriptor, inherit ? TRUE : FALSE };
-    std::vector<WCHAR> wname(name.size() + 1, 0);
-    if (!name.empty()) memcpy(wname.data(), name.data(), name.size() * 2);
     HANDLE h = NULL;
     DWORD req_access = create
         ? (tt_dir_rights(access) | (access & 0x01000000u))
@@ -2215,7 +2206,7 @@ static NTSTATUS private_namespace(HANDLE *out, DWORD access, const OA_ *oa, cons
             : ((access & 0x02000000u /* MAXIMUM_ALLOWED */)
                 ? ((tt_dir_rights(access & ~0x02000000u) & ~0x00800000u) | (access & 0x03000000u))
                 : (tt_dir_rights(access) | (access & 0x01000000u))));
-    if ((st = tt_pns_open_nt(create ? &sa : nullptr, bd, has_name ? wname.data() : nullptr, create, req_access, inherit, &h))) return st;
+    if ((st = tt_pns_open_nt(create ? &sa : nullptr, bd, has_name ? reinterpret_cast<const WCHAR *>(name.c_str()) : nullptr, create, req_access, inherit, &h))) return st;
     tt::Ref h_hold = tt::handle(h, 0);
     if (!tt_poke_copy(out, &h, sizeof h)) {
         if (h_hold) tt_handle_close_if(h, h_hold.get());
@@ -3674,28 +3665,73 @@ static void exec_key_init(void) { pthread_key_create(&exec_key, exec_thread_end)
  * desktops have no call for that: awake for a minute from the last request, given back by a thread that lives as long. Within
  * the first sixth of a minute further requests only read the clock. */
 static pthread_mutex_t pulse_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pulse_cv = PTHREAD_COND_INITIALIZER;
 static std::atomic<uint64_t> pulse_renew[2];   /* system, display: a request before this tick (ms) changes nothing */
 static uint64_t pulse_end[2];                  /* 0: not held */
-static bool pulse_thread;
-static void *pulse_main(void *)
+static bool pulse_held[2];                     /* true only after tt_power_hold(+1) completed */
+static bool pulse_holding[2];                  /* true while tt_power_hold(+1) is in flight */
+static int pulse_state;                        /* 0: off, 1: starting, 2: running */
+static uintptr_t pulse_gen;
+static int pulse_in_flight;
+static void *pulse_main(void *arg)
 {
     pthread_setname_np(pthread_self(), "tt-idle-hold");
+    const uintptr_t my_gen = (uintptr_t)arg;
     for (;;) {
         uint64_t next = UINT64_MAX;
+        int off[2] = {};
         {
             tt::ScopedLock l(pulse_lock);
+            while (pulse_state == 1 && pulse_gen == my_gen) pthread_cond_wait(&pulse_cv, &pulse_lock);
+            if (pulse_gen != my_gen || pulse_state != 2) return nullptr;
             const uint64_t now = tt_tick_ms();
-            int off[2] = {};
             for (int i = 0; i < 2; i++) {
-                if (pulse_end[i] && pulse_end[i] <= now) { off[i] = -1; pulse_end[i] = 0; pulse_renew[i].store(0, std::memory_order_relaxed); }
-                else if (pulse_end[i]) next = std::min(next, pulse_end[i] - now);
+                if (pulse_held[i] && pulse_end[i] && pulse_end[i] <= now) {
+                    off[i] = -1;
+                    pulse_held[i] = false;
+                    pulse_end[i] = 0;
+                    pulse_renew[i].store(0, std::memory_order_relaxed);
+                } else if (pulse_end[i]) {
+                    next = std::min(next, pulse_end[i] > now ? pulse_end[i] - now : 1);
+                }
             }
-            if (off[0] || off[1]) tt_power_hold(off[1], off[0]);
-            if (next == UINT64_MAX) { pulse_thread = false; return nullptr; }
+            if (!off[0] && !off[1] && next == UINT64_MAX && pulse_in_flight == 0) {
+                pulse_state = 0;
+                return nullptr;
+            }
         }
+        if (off[0] || off[1]) tt_power_hold(off[1], off[0]);
+        if (next == UINT64_MAX) next = 50;
         struct timespec ts = { (time_t)(next / 1000), (long)(next % 1000) * 1000000 };
         nanosleep(&ts, nullptr);   /* (interrupted: looks again) */
     }
+}
+static void pulse_spawn_undo(void *p)
+{
+    if (!p) return;
+    const uintptr_t my_gen = (uintptr_t)p;
+    tt::PlainLock l(pulse_lock);
+    if (pulse_state == 1 && pulse_gen == my_gen) {
+        pulse_state = 0;
+        pulse_gen++;
+        pthread_cond_broadcast(&pulse_cv);
+    }
+}
+static void pulse_flight_undo(void *p)
+{
+    uintptr_t mask = (uintptr_t)p;
+    if (!mask) return;
+    tt::PlainLock l(pulse_lock);
+    for (int i = 0; i < 2; i++) {
+        if (mask & ((uintptr_t)1u << i)) {
+            pulse_holding[i] = false;
+            if (!pulse_held[i]) {
+                pulse_end[i] = 0;
+                pulse_renew[i].store(0, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (pulse_in_flight > 0) pulse_in_flight--;
 }
 static __attribute__((noinline, cold)) void pulse_slow(ULONG bits, uint64_t now)
 {
@@ -3706,22 +3742,69 @@ static __attribute__((noinline, cold)) void pulse_slow(ULONG bits, uint64_t now)
         return (uint64_t)(60000 / (n > 0 ? n : 1));
     }();
     tt_wl_available();   /* (the first call connects: not inside the region) */
-    tt::NoSuspend region;
-    tt::ScopedLock l(pulse_lock);
-    if (!pulse_thread) {
-        pthread_t t; pthread_attr_t a;
-        pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
-        pulse_thread = pthread_create(&t, &a, pulse_main, nullptr) == 0;
-        pthread_attr_destroy(&a);
-        if (!pulse_thread) return;   /* nobody would give it back */
-    }
+    tt::UnwindUndo spawn_undo(nullptr, pulse_spawn_undo, true);
+    tt::UnwindUndo flight_undo(nullptr, pulse_flight_undo, true);
     int on[2] = {};
-    for (int i = 0; i < 2; i++) if (bits & (1u << i)) {
-        on[i] = !pulse_end[i];
-        pulse_end[i] = now + minute;
-        pulse_renew[i].store(now + minute / 6, std::memory_order_relaxed);
+    for (;;) {
+        bool need_spawn = false;
+        uintptr_t my_gen = 0;
+        {
+            tt::ScopedLock l(pulse_lock);
+            while (pulse_state == 1) tt_cond_wait_look(&pulse_cv, &pulse_lock);
+            if (pulse_state == 0) {
+                pulse_state = 1;
+                my_gen = ++pulse_gen;
+                if (!my_gen) my_gen = ++pulse_gen;
+                spawn_undo.held((void *)my_gen);
+                need_spawn = true;
+            } else {
+                for (int i = 0; i < 2; i++) if (bits & (1u << i)) {
+                    if (!pulse_held[i] && !pulse_holding[i]) { on[i] = 1; pulse_holding[i] = true; }
+                    pulse_end[i] = now + minute;
+                    pulse_renew[i].store(now + minute / 6, std::memory_order_relaxed);
+                }
+                if (on[0] || on[1]) {
+                    pulse_in_flight++;
+                    flight_undo.held((void *)(uintptr_t)(on[0] | (on[1] << 1)));
+                }
+                break;
+            }
+        }
+        if (need_spawn) {
+            pthread_t t; pthread_attr_t a;
+            pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
+            int rc = pthread_create(&t, &a, pulse_main, (void *)my_gen);
+            pthread_attr_destroy(&a);
+            tt::ScopedLock l(pulse_lock);
+            if (rc != 0) {
+                pulse_state = 0;
+                pulse_gen++;
+                spawn_undo.end();
+                pthread_cond_broadcast(&pulse_cv);
+                return;   /* nobody would give it back */
+            }
+            pulse_state = 2;
+            spawn_undo.end();
+            for (int i = 0; i < 2; i++) if (bits & (1u << i)) {
+                if (!pulse_held[i] && !pulse_holding[i]) { on[i] = 1; pulse_holding[i] = true; }
+                pulse_end[i] = now + minute;
+                pulse_renew[i].store(now + minute / 6, std::memory_order_relaxed);
+            }
+            if (on[0] || on[1]) {
+                pulse_in_flight++;
+                flight_undo.held((void *)(uintptr_t)(on[0] | (on[1] << 1)));
+            }
+            pthread_cond_broadcast(&pulse_cv);
+            break;
+        }
     }
-    if (on[0] || on[1]) tt_power_hold(on[1], on[0]);
+    if (on[0] || on[1]) {
+        tt_power_hold(on[1], on[0]);
+        tt::ScopedLock l(pulse_lock);
+        for (int i = 0; i < 2; i++) if (on[i]) { pulse_held[i] = true; pulse_holding[i] = false; }
+        if (pulse_in_flight > 0) pulse_in_flight--;
+        flight_undo.end();
+    }
 }
 
 static WINAPI NTSTATUS tt_NtSetThreadExecutionState(ULONG new_state, ULONG *old_state)

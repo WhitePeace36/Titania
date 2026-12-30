@@ -1,6 +1,7 @@
 /* Power events for windows and callbacks (power_events.h). */
 #include "power_events.h"
 #include "util/code_ptr.h"
+#include "util/io_threads.h"
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
 #include "util/sent_messages.h"
@@ -22,7 +23,8 @@ pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* never held while the prog
 pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 std::vector<Listener> listeners;
 std::vector<Event> events;
-bool teller_on;
+int teller_state;   /* 0: off, 1: starting, 2: running */
+uintptr_t teller_gen;
 uint32_t last_number, told;   /* events up to `told` were handled */
 uint32_t running;                      /* the listener whose callback runs */
 tt_thread *teller;
@@ -39,10 +41,14 @@ void clear_running(void *p)
 void clear_teller(void *p)
 {
     if (!p) return;
+    const uintptr_t my_gen = (uintptr_t)p;
     tt::PlainLock l(lock);
-    teller_on = false;
-    teller = nullptr;
-    pthread_cond_broadcast(&changed);
+    if (teller_gen == my_gen) {
+        teller_state = 0;
+        teller = nullptr;
+        teller_gen++;
+        pthread_cond_broadcast(&changed);
+    }
 }
 void call_back(uint32_t id, ULONG pbt, void *setting)
 {
@@ -106,16 +112,22 @@ void tell_all(const Event &ev, const std::vector<Listener> &list)
     for (uint64_t now; unanswered > 0 && (now = tt_monotonic_100ns()) < end; tt::answer_sent_messages())
         wait(0, nullptr, (DWORD)((end - now) / 10000 + 1), 0x0040 /* QS_SENDMESSAGE */, 4 /* MWMO_INPUTAVAILABLE */);
 }
-WINAPI DWORD tell(void *)
+WINAPI DWORD tell(void *arg)
 {
-    tt::UnwindUndo teller_undo((void *)(uintptr_t)1, clear_teller, true);
+    const uintptr_t my_gen = (uintptr_t)arg;
+    {
+        tt::ScopedLock l(lock);
+        while (teller_state == 1 && teller_gen == my_gen) tt_cond_wait_look(&changed, &lock);
+        if (teller_gen != my_gen || teller_state != 2) return 0;
+    }
+    tt::UnwindUndo teller_undo((void *)my_gen, clear_teller, true);
     for (;;) {
         Event ev;
         std::vector<Listener> list;
         {
             tt::NoSuspend region;
             tt::ScopedLock l(lock);
-            if (events.empty()) { teller_on = false; teller = nullptr; teller_undo.end(); pthread_cond_broadcast(&changed); return 0; }
+            if (events.empty()) { teller_state = 0; teller = nullptr; teller_undo.end(); pthread_cond_broadcast(&changed); return 0; }
             teller = tt_current();
             ev = events.front();
             events.erase(events.begin());
@@ -137,23 +149,37 @@ uint32_t queue(ULONG pbt, uint32_t only, const uint8_t *guid)
 {
     Event ev = { pbt, 0, only, {} };
     if (guid) memcpy(ev.guid, guid, 16);
-    HANDLE t = nullptr;
-    tt::Ref ho;
+    tt::UnwindUndo spawn_undo(nullptr, clear_teller, true);
+    uintptr_t my_gen = 0;
     {
-        tt::NoSuspend region;
+        tt::ScopedLock l(lock);
+        if (!tt::try_vec_grow(events, events.size() + 1u)) return 0;
+        ev.number = ++last_number;
+        events.push_back(ev);
+        if (teller_state != 0) return ev.number;
+        teller_state = 1;
+        my_gen = ++teller_gen;
+        if (!my_gen) my_gen = ++teller_gen;
+        spawn_undo.held((void *)my_gen);
+    }
+    DWORD err;
+    HANDLE t = tt_thread_create_internal(64 << 10, tell, (void *)my_gen, 0, nullptr, &err);
+    tt::Ref ho;
+    if (t) {
         {
             tt::ScopedLock l(lock);
-            if (!tt::try_vec_grow(events, events.size() + 1u)) return 0;
-            ev.number = ++last_number;
-            events.push_back(ev);
-            if (teller_on) return ev.number;
-            teller_on = true;
+            teller_state = 2;
+            spawn_undo.end();
+            pthread_cond_broadcast(&changed);
         }
-        DWORD err;
-        t = tt_thread_create_internal(64 << 10, tell, nullptr, 0, nullptr, &err);
-        if (t) ho = tt::handle(t, TT_OBJ_THREAD);
-        else { tt::ScopedLock l(lock); teller_on = false; }   /* (the next event tells this one too) */
-    }
+        ho = tt::handle(t, TT_OBJ_THREAD);
+    } else {
+        tt::ScopedLock l(lock);
+        teller_state = 0;
+        teller_gen++;
+        spawn_undo.end();
+        pthread_cond_broadcast(&changed);
+    }   /* (the next event tells this one too) */
     if (t && ho) tt_handle_close_if(t, ho.get());
     return ev.number;
 }
@@ -218,7 +244,7 @@ void tt_power_wait_told(uint32_t number, int ms)
     ts.tv_nsec = (long)(ns % 1000000000LL);
     tt::NoSuspend region;
     tt::ScopedLock l(lock);
-    while ((int32_t)(told - number) < 0 && teller_on) {
+    while ((int32_t)(told - number) < 0 && teller_state != 0) {
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         int r = pthread_cond_clockwait(&changed, &lock, CLOCK_MONOTONIC, &ts);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;

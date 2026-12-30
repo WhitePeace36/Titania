@@ -202,13 +202,20 @@ static WINAPI HRESULT tt_OleLoad(IStorage *stg, const GUID *iid, tt::IUnknown *s
     if (!stg || !iid) return E_INVALIDARG;
     GUID req_iid{};
     if (!tt_probe_read_guid(iid, &req_iid)) return E_POINTER;
-    if (!tt_probe_com_slots(stg, {17}, false)) return E_POINTER;
-    STATSTG st = {};
+    void *stat_fn_ptr = nullptr;
+    if (!tt_peek_com_slot(stg, 17, &stat_fn_ptr, false)) return E_POINTER;
+    auto *st_g = static_cast<STATSTG *>(tt_heap_alloc(sizeof(STATSTG), true));
+    if (!st_g) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st_g, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }, false);
+    using stat_fn_t = HRESULT (WINAPI *)(IStorage *, STATSTG *, DWORD);
     HRESULT hr;
-    { tt::AppCall app; hr = stg->Stat(&st, STATFLAG_NONAME); }
+    { tt::AppCall app; hr = reinterpret_cast<stat_fn_t>(stat_fn_ptr)(stg, st_g, STATFLAG_NONAME); }
+    GUID stg_clsid = st_g->clsid;
+    st_undo.end();
+    tt_heap_free(st_g);
     if (hr < 0) return hr;
     tt::IUnknown *obj;
-    if ((hr = make_object(st.clsid, true, stg, site, &obj)) < 0) return hr;
+    if ((hr = make_object(stg_clsid, true, stg, site, &obj)) < 0) return hr;
     tt::CallRefs refs;
     refs.hold(obj, safe_rel);
     { tt::AppCall app; hr = obj->QueryInterface(req_iid, out); }
@@ -261,8 +268,10 @@ static WINAPI HRESULT tt_OleCreateFromFile(const GUID *clsid, const WCHAR *file,
         if ((hr = api<oss_t>("ole32", "StgOpenStorage")(file, nullptr, 0x10000 | 0x40 /* TRANSACTED | SHARE_DENY_NONE */, nullptr, 0, &src)) < 0) return hr;
         tt::CallRefs refs;
         if (src) refs.hold(src, safe_rel);
-        if (!src || !tt_probe_com_slots(src, {7}, false)) return E_POINTER;
-        { tt::AppCall app; hr = src->CopyTo(0, nullptr, nullptr, stg); }
+        void *copy_fn_ptr = nullptr;
+        if (!src || !tt_peek_com_slot(src, 7, &copy_fn_ptr, false)) return E_POINTER;
+        using copy_fn_t = HRESULT (WINAPI *)(IStorage *, DWORD, const GUID *, void *, IStorage *);
+        { tt::AppCall app; hr = reinterpret_cast<copy_fn_t>(copy_fn_ptr)(src, 0, nullptr, nullptr, stg); }
         refs.undo(src);
         if (hr < 0) return hr;
         tt::IUnknown *obj;

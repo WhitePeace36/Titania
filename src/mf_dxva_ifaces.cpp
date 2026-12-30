@@ -33,6 +33,7 @@
 #include "util/call_refs.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/oleaut_decl.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -111,8 +112,10 @@ static HRESULT co_dup_u16(const std::u16string &s, WCHAR **out)
 static HRESULT bstr_dup_u16(const std::u16string &s, BSTR *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
-    return *out ? S_OK : E_OUTOFMEMORY;
+    WCHAR *b = tt_alloc_bstr(s);
+    if (!b) return E_OUTOFMEMORY;
+    if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+    return S_OK;
 }
 
 static std::string u16_to_lower_ascii(const std::u16string &s)
@@ -2179,16 +2182,16 @@ public:
         tt::CallRefs self;
         AddRef();
         self.hold(this);
-        BYTE chunk[2048];
+        BYTE chunk[16384];
         uint64_t total_read = 0;
         while (total_read < cap) {
-            ULONG want = (ULONG)((cap - total_read < sizeof(chunk)) ? (cap - total_read) : sizeof(chunk));
-            ULONG got = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = stream->Read(chunk, want, &got); }
-            if (hr < 0 || got == 0) break;
-            if (got > want) return E_FAIL;
+            size_t want = (size_t)((cap - total_read < sizeof(chunk)) ? (cap - total_read) : sizeof(chunk));
+            size_t got = 0;
+            HRESULT hr = tt_bytestream_read_exact(stream, chunk, want, &got, S_FALSE, false, true, true);
+            if (hr < 0) return hr;
+            if (got == 0) break;
             total_read += got;
+            if (hr == S_FALSE || got < want) break;
         }
         return append_len(total_read);
     }
@@ -2924,9 +2927,7 @@ public:
                         if (!tt_mem_readable(data, cur)) {
                             write_hr = E_POINTER;
                         } else if (tt_probe_com_iface(bs_, 13, true)) {
-                            ULONG written = 0;
-                            tt::AppCall app;
-                            write_hr = bs_->Write(data, cur, &written);
+                            write_hr = tt_bytestream_write_exact(bs_, data, cur, nullptr, E_FAIL, true, true);
                         }
                     }
                     refs.undo(buf);

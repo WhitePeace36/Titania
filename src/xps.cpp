@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -975,59 +976,73 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
             if (!tt_mem_writable(pcbWritten, sizeof(*pcbWritten))) return STG_E_INVALIDPOINTER_;
             *pcbWritten = 0;
         }
-        if (!pstm || !tt_probe_com_slots(pstm, {4}, false)) return STG_E_INVALIDPOINTER_;
+        void *write_fn_ptr = nullptr;
+        if (!pstm || !tt_peek_com_slot(pstm, 4, &write_fn_ptr, false)) return STG_E_INVALIDPOINTER_;
         if (writable_) return STG_E_ACCESSDENIED_;
         if (cb == 0) return S_OK;
         auto rf = XPS_API("kernel32", ReadFile, BOOL, HANDLE, void *, DWORD, DWORD *, void *);
         auto sfpe = XPS_API("kernel32", SetFilePointerEx, BOOL, HANDLE, LONGLONG, LONGLONG *, DWORD);
         if (!rf) return E_FAIL;
 
+        using write_fn_t = HRESULT (WINAPI *)(void *, const void *, ULONG, ULONG *);
+        auto write_fn = reinterpret_cast<write_fn_t>(write_fn_ptr);
         constexpr ULONG kChunk = 65536u;
+        struct CopyStage {
+            ULONG wr;
+            BYTE buf[1];
+        };
         ULONG bufsz = cb < kChunk ? (ULONG)cb : kChunk;
-        BYTE *buf = (BYTE *)tt_heap_alloc(bufsz, false);
-        if (!buf) return E_OUTOFMEMORY;
-        AddRef();
-        tt::UnwindUndo pin_self(this, [](void *p) { static_cast<FileHandleStream *>(p)->Release(); });
-        tt::UnwindUndo undo_buf(buf, tt_heap_free);
+        auto *st = static_cast<CopyStage *>(tt_heap_alloc(offsetof(CopyStage, buf) + bufsz, false));
+        if (!st) return E_OUTOFMEMORY;
 
         ULONGLONG rem = cb, total_rd = 0, total_wr = 0;
         HRESULT hr = S_OK;
-        const bool is_seek = __atomic_load_n(&seekable_, __ATOMIC_ACQUIRE);
-        while (rem > 0) {
-            ULONG want = rem < bufsz ? (ULONG)rem : bufsz;
-            DWORD rd = 0;
-            BOOL ok = FALSE;
-            HRESULT io_hr = S_OK;
-            if (is_seek) {
-                tt::ScopedLock g(lock_->mu);
-                if (pos_ > (ULONGLONG)INT64_MAX) {
-                    io_hr = STG_E_SEEKERROR_;
-                } else if (!sfpe) {
-                    io_hr = E_FAIL;
-                } else if (!sfpe(h_file_, (LONGLONG)pos_, nullptr, 0 /* FILE_BEGIN */)) {
-                    io_hr = hr_from_win32(tt_get_last_error());
+        {
+            tt::SelfPin<FileHandleStream> pin_self(this);
+            tt::UnwindUndo undo_st(st, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }, false);
+            const bool is_seek = __atomic_load_n(&seekable_, __ATOMIC_ACQUIRE);
+            while (rem > 0) {
+                ULONG want = rem < bufsz ? (ULONG)rem : bufsz;
+                DWORD rd = 0;
+                BOOL ok = FALSE;
+                HRESULT io_hr = S_OK;
+                if (is_seek) {
+                    tt::ScopedLock g(lock_->mu);
+                    if (pos_ > (ULONGLONG)INT64_MAX) {
+                        io_hr = STG_E_SEEKERROR_;
+                    } else if (!sfpe) {
+                        io_hr = E_FAIL;
+                    } else if (!sfpe(h_file_, (LONGLONG)pos_, nullptr, 0 /* FILE_BEGIN */)) {
+                        io_hr = hr_from_win32(tt_get_last_error());
+                    } else {
+                        ok = rf(h_file_, st->buf, want, &rd, nullptr);
+                        if (!ok) io_hr = hr_from_win32(tt_get_last_error());
+                        else pos_ += rd;
+                    }
                 } else {
-                    ok = rf(h_file_, buf, want, &rd, nullptr);
+                    ok = rf(h_file_, st->buf, want, &rd, nullptr);
                     if (!ok) io_hr = hr_from_win32(tt_get_last_error());
-                    else pos_ += rd;
                 }
-            } else {
-                ok = rf(h_file_, buf, want, &rd, nullptr);
-                if (!ok) io_hr = hr_from_win32(tt_get_last_error());
+                if (!ok) { hr = io_hr; break; }
+                if (rd == 0) break;
+                total_rd += rd;
+                rem -= rd;
+                ULONG sub = 0;
+                while (sub < rd) {
+                    st->wr = 0;
+                    HRESULT whr = E_FAIL;
+                    { tt::AppCall app; whr = write_fn(pstm, st->buf + sub, rd - sub, &st->wr); }
+                    if (whr < 0) { hr = whr; break; }
+                    ULONG wr = st->wr;
+                    if (!wr || wr > rd - sub) { hr = STG_E_MEDIUMFULL_; break; }
+                    sub += wr;
+                    total_wr += wr;
+                }
+                if (hr < 0) break;
             }
-            if (!ok) { hr = io_hr; break; }
-            if (rd == 0) break;
-            total_rd += rd;
-            rem -= rd;
-            size_t wr = 0;
-            HRESULT whr = tt_istream_write_exact(pstm, buf, rd, &wr, STG_E_MEDIUMFULL_);
-            total_wr += wr;
-            if (whr < 0) { hr = whr; break; }
+            undo_st.end();
+            tt_heap_free(st);
         }
-        undo_buf.end();
-        tt_heap_free(buf);
-        pin_self.end();
-        Release();
         if (pcbRead && !tt_probe_poke_copy(pcbRead, &total_rd, sizeof(total_rd))) return STG_E_INVALIDPOINTER_;
         if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &total_wr, sizeof(total_wr))) return STG_E_INVALIDPOINTER_;
         return hr;
@@ -1308,15 +1323,26 @@ static HRESULT create_xps_om_object_factory(const GUID &iid, void **out)
     return hr;
 }
 
-struct StreamSenderAdapter final : tt::Com<StreamSenderAdapter, ISequentialStream_> {
+struct StreamSenderAdapter final : ISequentialStream_ {
+    LONG refs_ = 1;
     ISequentialStream_ *inner_;
     explicit StreamSenderAdapter(ISequentialStream_ *s) : inner_(s) {} /* adopts ref */
-    ~StreamSenderAdapter()
+    ~StreamSenderAdapter() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (inner_ && tt_probe_com_slots(inner_, {2}, false)) {
-            tt::AppCall app;
-            inner_->Release();
-        }
+        auto *self = static_cast<StreamSenderAdapter *>(p);
+        if (!self || tt_unwind_ending) return;
+        ISequentialStream_ *in = self->inner_;
+        self->inner_ = nullptr;
+        delete self;
+        if (in) tt::com_release_safe(in);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1350,15 +1376,26 @@ struct StreamSenderAdapter final : tt::Com<StreamSenderAdapter, ISequentialStrea
     }
 };
 
-struct XpsPipelineObj final : tt::Com<XpsPipelineObj, tt::IUnknown> {
+struct XpsPipelineObj final : tt::IUnknown {
+    LONG refs_ = 1;
     tt::IUnknown *backing_;
     explicit XpsPipelineObj(tt::IUnknown *b) : backing_(b) {} /* adopts caller's ref */
-    ~XpsPipelineObj()
+    ~XpsPipelineObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (backing_ && tt_probe_com_slots(backing_, {2}, false)) {
-            tt::AppCall app;
-            backing_->Release();
-        }
+        auto *self = static_cast<XpsPipelineObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::IUnknown *b = self->backing_;
+        self->backing_ = nullptr;
+        delete self;
+        if (b) tt::com_release_safe(b);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

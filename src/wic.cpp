@@ -583,7 +583,7 @@ HRESULT wic_stream_head(IStream_ *s, BYTE *head, ULONG max, ULONG *got)
     ULONG want = size < max ? (ULONG)size : max;
     if (!want) return S_OK;
     size_t got_sz = 0;
-    hr = tt_istream_read_exact(s, head, want, &got_sz, S_OK, /*dst_is_guest=*/false, /*check_iunk=*/true, /*allow_partial_loop=*/true);
+    hr = tt_istream_read_exact(s, head, want, &got_sz, S_OK, /*dst_is_guest=*/false, /*check_iunk=*/true, /*allow_partial_loop=*/true, 3, /*clamp_overread=*/true);
     if (FAILED(hr)) { *got = 0; return hr; }
     *got = (ULONG)got_sz;
     return S_OK;
@@ -650,7 +650,7 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
     if (!stream_length(s, &size)) size = 0;
     tt::Box<tt::TryBuf> raw_buf;
     if (!raw_buf) return E_OUTOFMEMORY;
-    HRESULT ret = tt_istream_read_all(s, *raw_buf, size ? size : ~0ull, false);
+    HRESULT ret = tt_istream_read_all(s, *raw_buf, size ? size : ~0ull, false, 3, /*clamp_overread=*/size != 0);
     if (SUCCEEDED(ret) && size && !exact_size && stream_data_incomplete((const BYTE *)raw_buf->data(), raw_buf->size())) {
         constexpr size_t kChunk = 4096u;
         BYTE chunk[kChunk];
@@ -2984,7 +2984,7 @@ public:
             (void)tt_istream_seek(s, (int64_t)saved, 0, nullptr, true);
             ULONG want = size > saved ? (ULONG)std::min<uint64_t>(sizeof head, size - saved) : 0;
             size_t got_sz = 0;
-            if (want) hr = tt_istream_read_exact(s, head, want, &got_sz, S_OK, false, true, true);
+            if (want) hr = tt_istream_read_exact(s, head, want, &got_sz, S_OK, false, true, true, 3, /*clamp_overread=*/true);
             got = (ULONG)got_sz;
             (void)tt_istream_seek(s, (int64_t)saved, 0, nullptr, true);
         } else {

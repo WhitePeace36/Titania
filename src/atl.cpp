@@ -36,6 +36,7 @@
 #include "util/code_ptr.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/istream_read.h"
 #include "util/try_alloc.h"
 #include "com.h"
 #include "com_server.h"
@@ -1774,13 +1775,8 @@ static WINAPI HRESULT tt_AtlIPersistStreamInit_Load(IStream_ *pStm, ATL_PROPMAP_
 {
     (void)pUnk;
     if (!tt_probe_com_iface(pStm, 4, true) || !pMap || !pThis) return E_INVALIDARG;
-    struct IoScratch { DWORD ver; ULONG rd; };
-    tt::GuestScratch<IoScratch> gs;
-    if (!gs) return E_OUTOFMEMORY;
-    tt::UnwindUndo gs_undo(gs.heap ? (void *)gs.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-    gs->ver = 0; gs->rd = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = pStm->Read(&gs->ver, sizeof(gs->ver), &gs->rd); }
+    DWORD ver = 0;
+    HRESULT hr = tt_istream_read_exact(pStm, &ver, sizeof(ver), nullptr, S_OK, false, true);
     if (hr < 0) return hr;
     for (ATL_PROPMAP_ENTRY_ *e = pMap;; e++) {
         if (!tt_mem_readable(e, sizeof(*e))) return E_INVALIDARG;
@@ -1792,7 +1788,7 @@ static WINAPI HRESULT tt_AtlIPersistStreamInit_Load(IStream_ *pStm, ATL_PROPMAP_
         if (ent.dwSizeData && ent.vt != VT_BSTR && ent.vt != VT_UNKNOWN && ent.vt != VT_DISPATCH) {
             BYTE *dst = (BYTE *)pThis + ent.dwOffsetData;
             if (!tt_mem_writable(dst, ent.dwSizeData)) return E_INVALIDARG;
-            { tt::AppCall app; hr = pStm->Read(dst, ent.dwSizeData, &gs->rd); }
+            hr = tt_istream_read_exact(pStm, dst, ent.dwSizeData, nullptr, S_OK, true, true);
             if (hr < 0) return hr;
         }
     }
@@ -1803,13 +1799,8 @@ static WINAPI HRESULT tt_AtlIPersistStreamInit_Save(IStream_ *pStm, BOOL fClearD
 {
     (void)fClearDirty; (void)pUnk;
     if (!tt_probe_com_iface(pStm, 5, true) || !pMap || !pThis) return E_INVALIDARG;
-    struct IoScratch { DWORD ver; ULONG wr; };
-    tt::GuestScratch<IoScratch> gs;
-    if (!gs) return E_OUTOFMEMORY;
-    tt::UnwindUndo gs_undo(gs.heap ? (void *)gs.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-    gs->ver = 0x0300u; gs->wr = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = pStm->Write(&gs->ver, sizeof(gs->ver), &gs->wr); }
+    DWORD ver = 0x0300u;
+    HRESULT hr = tt_istream_write_exact(pStm, &ver, sizeof(ver), nullptr, E_FAIL, false, true);
     if (hr < 0) return hr;
     for (ATL_PROPMAP_ENTRY_ *e = pMap;; e++) {
         if (!tt_mem_readable(e, sizeof(*e))) return E_INVALIDARG;
@@ -1821,7 +1812,7 @@ static WINAPI HRESULT tt_AtlIPersistStreamInit_Save(IStream_ *pStm, BOOL fClearD
         if (ent.dwSizeData && ent.vt != VT_BSTR && ent.vt != VT_UNKNOWN && ent.vt != VT_DISPATCH) {
             BYTE *src = (BYTE *)pThis + ent.dwOffsetData;
             if (!tt_mem_readable(src, ent.dwSizeData)) return E_INVALIDARG;
-            { tt::AppCall app; hr = pStm->Write(src, ent.dwSizeData, &gs->wr); }
+            hr = tt_istream_write_exact(pStm, src, ent.dwSizeData, nullptr, E_FAIL, true, true);
             if (hr < 0) return hr;
         }
     }

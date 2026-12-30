@@ -20,6 +20,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
+#include "util/istream_read.h"
 #include "util/keep_errno.h"
 #include "util/try_alloc.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -2124,80 +2125,24 @@ constexpr DWORD MF_ATTR_SER_UNKNOWN_BYREF = 1u;
 HRESULT stm_write_all(IStream_ *s, const void *buf, ULONG cb)
 {
     if (!cb) return S_OK;
-    const BYTE *p = (const BYTE *)buf;
-    ULONG cap = cb < 65536u ? cb : 65536u;
-    BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
-    if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
-    HRESULT hr = S_OK;
-    while (cb > 0) {
-        ULONG chunk = cb < cap ? cb : cap, wr = 0;
-        memcpy(gbuf, p, chunk);
-        { tt::AppCall app; hr = s->Write(gbuf, chunk, &wr); }
-        if (hr < 0) break;
-        if (!wr || wr > chunk) { hr = E_FAIL; break; }
-        p += wr; cb -= wr;
-    }
-    gbuf_undo.end();
-    tt_heap_free(gbuf);
-    return hr;
+    return tt_istream_write_exact(s, buf, cb, nullptr, E_FAIL);
 }
 HRESULT stm_read_all(IStream_ *s, void *buf, ULONG cb)
 {
     if (!cb) return S_OK;
-    BYTE *p = (BYTE *)buf;
-    ULONG cap = cb < 65536u ? cb : 65536u;
-    BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
-    if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
-    HRESULT hr = S_OK;
-    while (cb > 0) {
-        ULONG chunk = cb < cap ? cb : cap, rd = 0;
-        { tt::AppCall app; hr = s->Read(gbuf, chunk, &rd); }
-        if (hr < 0) break;
-        if (!rd || rd > chunk) { hr = E_FAIL; break; }
-        memcpy(p, gbuf, rd);
-        p += rd; cb -= rd;
-    }
-    gbuf_undo.end();
-    tt_heap_free(gbuf);
-    return hr;
+    return tt_istream_read_exact(s, buf, cb, nullptr, E_FAIL);
 }
 HRESULT stm_read_guest_buf(IStream_ *s, uint32_t cb, BYTE **out)
 {
     *out = nullptr;
     if (!cb) return S_OK;
-    ULONG chunk_cap = cb < 65536u ? cb : 65536u;
-    BYTE *gbuf = (BYTE *)tt_heap_alloc(chunk_cap, false);
-    if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
-    size_t cap = chunk_cap, got = 0;
-    BYTE *buf = (BYTE *)tt_heap_alloc(cap, false);
-    if (!buf) { gbuf_undo.end(); tt_heap_free(gbuf); return E_OUTOFMEMORY; }
-    HRESULT hr = S_OK;
-    while (got < cb) {
-        size_t rem = (size_t)cb - got;
-        ULONG want = rem < chunk_cap ? (ULONG)rem : chunk_cap, rd = 0;
-        {
-            tt::UnwindUndo buf_undo(buf, tt_heap_free, false);
-            { tt::AppCall app; hr = s->Read(gbuf, want, &rd); }
-            buf_undo.end();
-        }
-        if (hr < 0) break;
-        if (!rd || rd > want) { hr = E_FAIL; break; }
-        if (got + rd > cap) {
-            size_t ncap = cap <= ((size_t)cb - cap) ? cap * 2 : (size_t)cb;
-            if (ncap < got + rd) ncap = got + rd;
-            BYTE *nb = (BYTE *)tt_heap_realloc(buf, ncap, false);
-            if (!nb) { hr = E_OUTOFMEMORY; break; }
-            buf = nb; cap = ncap;
-        }
-        memcpy(buf + got, gbuf, rd);
-        got += rd;
-    }
-    gbuf_undo.end();
-    tt_heap_free(gbuf);
-    if (hr < 0) { tt_heap_free(buf); return hr; }
+    tt::TryBuf tb;
+    HRESULT hr = tt_istream_read_all(s, tb, cb);
+    if (hr < 0) return hr;
+    if (tb.size() != cb) return E_FAIL;
+    BYTE *buf = (BYTE *)tt_heap_alloc(cb, false);
+    if (!buf) return E_OUTOFMEMORY;
+    memcpy(buf, tb.data(), cb);
     *out = buf;
     return S_OK;
 }
@@ -2214,7 +2159,7 @@ void release_marshaled_unk(const void *data, size_t size)
     IStream_ *ms = tt_create_memory_stream();
     if (!ms) return;
     if (stm_write_all(ms, (const BYTE *)data + 4, (ULONG)(size - 4)) >= 0) {
-        ms->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+        (void)tt_istream_seek(ms, 0, 0 /* STREAM_SEEK_SET */);
         co_rel(ms);
     }
     ms->Release();
@@ -2402,7 +2347,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         hr = co_marshal(ms, IID_IUnknown, it.unk.get(), 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
         if (hr >= 0) {
             uint64_t end = 0;
-            hr = ms->Seek(0, 2 /* STREAM_SEEK_END */, &end);
+            hr = tt_istream_seek(ms, 0, 2 /* STREAM_SEEK_END */, &end);
             if (hr >= 0 && (end == 0 || end > UINT32_MAX - 4u)) hr = E_FAIL;
             if (hr >= 0) {
                 uint32_t cb32 = (uint32_t)end;
@@ -2410,12 +2355,12 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
                 if (!it.data) { hr = E_OUTOFMEMORY; }
                 else {
                     memcpy(it.data, &cb32, 4);
-                    hr = ms->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+                    hr = tt_istream_seek(ms, 0, 0 /* STREAM_SEEK_SET */);
                     if (hr >= 0) hr = stm_read_all(ms, it.data + 4, cb32);
                     if (hr >= 0) it.size = size_t(4) + (size_t)cb32;
                 }
                 if (hr < 0) {
-                    ms->Seek(0, 0, nullptr);
+                    (void)tt_istream_seek(ms, 0, 0);
                     static const co_release_marshal_t co_rel = (co_release_marshal_t)tt_builtin_lookup("ole32", "CoReleaseMarshalData");
                     if (co_rel) co_rel(ms);
                     free(it.data); it.data = nullptr; it.size = 0;
@@ -2537,7 +2482,7 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
                         hr = stm_write_all(ms, mb, cb);
                         tt::IUnknown *u = nullptr;
                         if (hr >= 0) {
-                            ms->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+                            (void)tt_istream_seek(ms, 0, 0 /* STREAM_SEEK_SET */);
                             hr = co_unmarshal(ms, IID_IUnknown, (void **)&u);
                         }
                         refs.undo(ms);

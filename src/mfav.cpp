@@ -4,6 +4,7 @@
 #include "mf_ffmpeg.h"
 #include "util/guid.h"
 #include "util/com_slots.h"
+#include "util/istream_read.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #ifdef TT_HAVE_FFMPEG
@@ -394,10 +395,9 @@ static int io_read(void *opaque, uint8_t *buf, int n)
         QWORD in_blk = io->pos - b_off;
         if (io->blk_off != b_off || in_blk >= io->blk_len) {
             if (!io->blk) {
-                io->blk = (uint8_t *)tt_heap_alloc((size_t)kAvIoBlock + sizeof(ULONG), false);
+                io->blk = (uint8_t *)tt_heap_alloc((size_t)kAvIoBlock, false);
                 if (!io->blk) return AVERROR(ENOMEM);
             }
-            auto *got_p = reinterpret_cast<ULONG *>(io->blk + kAvIoBlock);
             if (io->stream_pos != b_off) {
                 if (!tt_probe_com_slots(io->bs, { 7 })) { io->stream_pos = ~0ull; return AVERROR(EIO); }
                 HRESULT shr;
@@ -407,19 +407,11 @@ static int io_read(void *opaque, uint8_t *buf, int n)
             }
             ULONG req = (ULONG)kAvIoBlock;
             if (io->len != ~0ull && io->len > b_off && io->len - b_off < req) req = (ULONG)(io->len - b_off);
-            ULONG total = 0;
-            bool hit_eof = false;
-            while (total < req) {
-                if (!tt_probe_com_slots(io->bs, { 9 })) { io->stream_pos = ~0ull; io->blk_off = ~0ull; io->blk_len = 0; return AVERROR(EIO); }
-                *got_p = 0;
-                HRESULT hr;
-                { tt::AppCall app; hr = io->bs->Read(io->blk + total, req - total, got_p); }
-                if (hr < 0) { io->stream_pos = ~0ull; io->blk_off = ~0ull; io->blk_len = 0; return AVERROR(EIO); }
-                ULONG got = *got_p;
-                if (got > req - total) got = req - total;
-                total += got;
-                if (got == 0) { hit_eof = true; break; }
-            }
+            size_t got_sz = 0;
+            HRESULT hr = tt_bytestream_read_exact(io->bs, io->blk, req, &got_sz, S_FALSE, false, true, true);
+            if (hr < 0) { io->stream_pos = ~0ull; io->blk_off = ~0ull; io->blk_len = 0; return AVERROR(EIO); }
+            ULONG total = (ULONG)got_sz;
+            bool hit_eof = (total < req);
             io->stream_pos = b_off + total;
             io->blk_off = b_off;
             io->blk_len = total;
@@ -440,20 +432,11 @@ static int io_read(void *opaque, uint8_t *buf, int n)
         if (shr < 0) { io->stream_pos = ~0ull; return AVERROR(EIO); }
         io->stream_pos = io->pos;
     }
-    if (!tt_probe_com_slots(io->bs, { 9 })) { io->stream_pos = ~0ull; return AVERROR(EIO); }
-    if (!io->blk) {
-        io->blk = (uint8_t *)tt_heap_alloc((size_t)kAvIoBlock + sizeof(ULONG), false);
-        if (!io->blk) return AVERROR(ENOMEM);
-    }
     if (want > (ULONG)kAvIoBlock) want = (ULONG)kAvIoBlock;
-    auto *got_p = reinterpret_cast<ULONG *>(io->blk + kAvIoBlock);
-    *got_p = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = io->bs->Read(io->blk, want, got_p); }
+    size_t got_sz = 0;
+    HRESULT hr = tt_bytestream_read_exact(io->bs, buf, want, &got_sz, S_FALSE, false, true, false);
     if (hr < 0) { io->stream_pos = ~0ull; return AVERROR(EIO); }
-    ULONG got = *got_p;
-    if (got > want) got = want;
-    if (got) memcpy(buf, io->blk, got);
+    ULONG got = (ULONG)got_sz;
     io->pos += got; io->stream_pos = io->pos;
     if (!got) {
         if (io->len != ~0ull) io->len = io->pos;   /* shorter than it claimed: no Read here again unless it reports anew */

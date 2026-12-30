@@ -15,7 +15,7 @@
 #include <string.h>
 
 static inline HRESULT tt_istream_read_all(void *stm, tt::TryBuf &out, uint64_t max_bytes = ~0ull, bool append = false,
-                                          size_t slot = 3)
+                                          size_t slot = 3, bool clamp_overread = false)
 {
     if (!append) out.reset();
     void *fn_ptr = nullptr;
@@ -58,7 +58,10 @@ static inline HRESULT tt_istream_read_all(void *stm, tt::TryBuf &out, uint64_t m
         }
         if (hr < 0) { res = hr; break; }
         ULONG got = st->got;
-        if (got > want) got = want;
+        if (got > want) {
+            if (!clamp_overread) { res = E_FAIL; break; }
+            got = want;
+        }
         if (got && !acc->append(st->buf, got)) { res = E_OUTOFMEMORY; break; }
         done += got;
         if (got == 0 || hr == S_FALSE) break;
@@ -122,7 +125,7 @@ static inline HRESULT tt_istream_write_all(void *stm, const void *data, size_t l
 static inline HRESULT tt_istream_read_exact(void *stm, void *dst, size_t len, size_t *got_out = nullptr,
                                             HRESULT short_hr = E_FAIL, bool dst_is_guest = false,
                                             bool check_iunk = false, bool allow_partial_loop = true,
-                                            size_t slot = 3)
+                                            size_t slot = 3, bool clamp_overread = false)
 {
     if (got_out) *got_out = 0;
     void *fn_ptr = nullptr;
@@ -166,7 +169,10 @@ static inline HRESULT tt_istream_read_exact(void *stm, void *dst, size_t len, si
             }
             if (hr < 0) { res = hr; break; }
             ULONG got = st->got;
-            if (got > want) got = want;
+            if (got > want) {
+                if (!clamp_overread) { res = bad_got_hr; break; }
+                got = want;
+            }
             if (got) {
                 if (dst_is_guest) {
                     if (!tt_poke_copy(out + done, st->buf, got)) { res = E_POINTER; break; }
@@ -303,9 +309,10 @@ static inline HRESULT tt_istream_seek(void *stm, int64_t off, DWORD origin, uint
 }
 
 /* Guest-safe IMFByteStream helpers (vtable slot 9 = Read, slot 12 = Write). */
-static inline HRESULT tt_bytestream_read_all(void *bs, tt::TryBuf &out, uint64_t max_bytes = ~0ull, bool append = false)
+static inline HRESULT tt_bytestream_read_all(void *bs, tt::TryBuf &out, uint64_t max_bytes = ~0ull, bool append = false,
+                                             bool clamp_overread = false)
 {
-    return tt_istream_read_all(bs, out, max_bytes, append, 9);
+    return tt_istream_read_all(bs, out, max_bytes, append, 9, clamp_overread);
 }
 static inline HRESULT tt_bytestream_write_all(void *bs, const void *data, size_t len, uint64_t *written_total = nullptr)
 {
@@ -313,9 +320,11 @@ static inline HRESULT tt_bytestream_write_all(void *bs, const void *data, size_t
 }
 static inline HRESULT tt_bytestream_read_exact(void *bs, void *dst, size_t len, size_t *got_out = nullptr,
                                                HRESULT short_hr = E_FAIL, bool dst_is_guest = false,
-                                               bool check_iunk = false, bool allow_partial_loop = true)
+                                               bool check_iunk = false, bool allow_partial_loop = true,
+                                               bool clamp_overread = false)
 {
-    return tt_istream_read_exact(bs, dst, len, got_out, short_hr, dst_is_guest, check_iunk, allow_partial_loop, 9);
+    return tt_istream_read_exact(bs, dst, len, got_out, short_hr, dst_is_guest, check_iunk, allow_partial_loop, 9,
+                                 clamp_overread);
 }
 static inline HRESULT tt_bytestream_write_exact(void *bs, const void *src, size_t len, size_t *put_out = nullptr,
                                                 HRESULT short_hr = E_FAIL, bool src_is_guest = false,

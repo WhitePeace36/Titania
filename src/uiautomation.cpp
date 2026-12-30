@@ -8304,13 +8304,15 @@ public:
         g_live_patterns.insert(this);
         pthread_mutex_unlock(&g_uia_lock);
     }
-    ~UiaPatternObj()
+    ~UiaPatternObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (provider) {
-            IUnknown *old = provider;
-            provider = nullptr;
-            tt::com_release_safe(old);
-        }
+        auto *self = static_cast<UiaPatternObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        IUnknown *old = self->provider;
+        self->provider = nullptr;
+        delete self;
+        if (old) tt::com_release_safe(old);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -8324,19 +8326,11 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
-        IUnknown *old = nullptr;
         pthread_mutex_lock(&g_uia_lock);
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) {
-            g_live_patterns.erase(this);
-            old = provider;
-            provider = nullptr;
-        }
+        if (r == 0) g_live_patterns.erase(this);
         pthread_mutex_unlock(&g_uia_lock);
-        if (r == 0) {
-            delete this;
-            tt::com_release_safe(old);
-        }
+        if (r == 0) destroy(this);
         return (ULONG)r;
     }
 };
@@ -8352,13 +8346,15 @@ public:
         g_live_textranges.insert(this);
         pthread_mutex_unlock(&g_uia_lock);
     }
-    ~UiaTextRangeObj()
+    ~UiaTextRangeObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (provider) {
-            IUnknown *old = provider;
-            provider = nullptr;
-            tt::com_release_safe(old);
-        }
+        auto *self = static_cast<UiaTextRangeObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        IUnknown *old = self->provider;
+        self->provider = nullptr;
+        delete self;
+        if (old) tt::com_release_safe(old);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -8372,19 +8368,11 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
-        IUnknown *old = nullptr;
         pthread_mutex_lock(&g_uia_lock);
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) {
-            g_live_textranges.erase(this);
-            old = provider;
-            provider = nullptr;
-        }
+        if (r == 0) g_live_textranges.erase(this);
         pthread_mutex_unlock(&g_uia_lock);
-        if (r == 0) {
-            delete this;
-            tt::com_release_safe(old);
-        }
+        if (r == 0) destroy(this);
         return (ULONG)r;
     }
 };

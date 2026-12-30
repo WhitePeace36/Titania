@@ -585,8 +585,7 @@ public:
             if (!tt_probe_com_slots(local.u, {})) return E_INVALIDARG;
             kept = local.u;
         }
-        AddRef();
-        tt::UnwindUndo self_u(this, [](void *p) { static_cast<DataObjectProxy *>(p)->Release(); });
+        tt::SelfPin<DataObjectProxy> self_pin(this);
         if (kept) {
             tt::AppCall app;
             kept->AddRef();
@@ -595,8 +594,6 @@ public:
         HRESULT hr = marshal_apt_invoke(src_apt_, [&]() { return target_->GetDataHere(f, &local); });
         u_undo.end();
         if (kept) safe_release(kept);
-        self_u.end();
-        Release();
         return hr;
     }
     HRESULT WINAPI QueryGetData(FORMATETC_m *f) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->QueryGetData(f); }); }
@@ -3606,9 +3603,18 @@ class FtmTearOff final : public IMarshal_ {
     tt::IUnknown *outer_;
 public:
     explicit FtmTearOff(tt::IUnknown *outer) : outer_(outer) {}   /* caller already AddRef'd outer */
-    ~FtmTearOff()
+    ~FtmTearOff() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (tt::com_outer_slot_ok(outer_, 2)) { tt::AppCall app; outer_->Release(); }
+        auto *self = static_cast<FtmTearOff *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::IUnknown *o = self->outer_;
+        self->outer_ = nullptr;
+        delete self;
+        if (o && tt::com_outer_slot_ok(o, 2)) {
+            tt::AppCall app;
+            o->Release();
+        }
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -3631,7 +3637,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) destroy(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override
@@ -3928,8 +3934,7 @@ public:
     {
         if (!srv) return E_INVALIDARG;
         if (!tt_probe_com_iface(srv, 3, true)) return E_INVALIDARG;
-        AddRef();
-        tt::UnwindUndo self_pin(this, [](void *p) { static_cast<Ole32StubBuffer *>(p)->Release(); });
+        tt::SelfPin<Ole32StubBuffer> self_pin(this);
         GUID local_iid = iid_;
         tt::IUnknown *obj = nullptr;
         HRESULT hr;
@@ -3937,7 +3942,7 @@ public:
         tt::ComBoxNode<tt::IUnknown> *next = nullptr;
         if (hr >= 0 && obj) {
             next = tt::ComBoxNode<tt::IUnknown>::adopt(obj);
-            if (!next) { self_pin.end(); Release(); return E_OUTOFMEMORY; }
+            if (!next) return E_OUTOFMEMORY;
         }
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         {
@@ -3946,8 +3951,6 @@ public:
             server_ = next;
         }
         if (old) old->release();
-        self_pin.end();
-        Release();
         return hr;
     }
     void WINAPI Disconnect() override
@@ -3974,17 +3977,14 @@ public:
         bool is_typelib = (local_iid == IID_ITypeLib_m);
         if (!is_persist && !is_window && !is_typelib) return E_NOTIMPL;
         if (!tt_probe_com_slots(pchan, { 3 })) return E_INVALIDARG;
-        AddRef();
-        tt::UnwindUndo self_pin(this, [](void *p) { static_cast<Ole32StubBuffer *>(p)->Release(); });
+        tt::SelfPin<Ole32StubBuffer> self_pin(this);
         tt::ComBoxNode<tt::IUnknown> *node = snap_server();
-        if (!node) { self_pin.end(); Release(); return (HRESULT)0x8000FFFF; }
+        if (!node) return (HRESULT)0x8000FFFF;
         tt::UnwindUndo node_undo(node, release_com_node);
         tt::IUnknown *srv = node->ptr;
         if (!tt_probe_com_slots(srv, { 3 })) {
             node_undo.end();
             node->release();
-            self_pin.end();
-            Release();
             return E_INVALIDARG;
         }
         BYTE reply[sizeof(GUID) + sizeof(HRESULT)] = {};
@@ -4030,8 +4030,6 @@ public:
                 }
             }
         }
-        self_pin.end();
-        Release();
         return hr;
     }
     IRpcStubBuffer_m *WINAPI IsIIDSupported(const GUID &iid) override
@@ -4122,13 +4120,10 @@ public:
         if (*piid == iid_) {
             if (is_agg()) {
                 if (!tt::com_outer_slot_ok(outer_, 1)) return E_FAIL;
-                AddRef();
-                tt::UnwindUndo self_pin(this, [](void *p) { static_cast<Ole32ProxyBuffer *>(p)->Release(); });
+                tt::SelfPin<Ole32ProxyBuffer> self_pin(this);
                 outer_addref();
                 bool ok = tt_poke(out, static_cast<void *>(&iface));
                 if (!ok) outer_release();
-                self_pin.end();
-                Release();
                 return ok ? S_OK : E_POINTER;
             }
             AddRef();
@@ -4143,11 +4138,10 @@ public:
     {
         if (!chan) return E_INVALIDARG;
         if (!tt_probe_com_iface(chan, 3, true)) return E_INVALIDARG;
-        AddRef();
-        tt::UnwindUndo self_pin(this, [](void *p) { static_cast<Ole32ProxyBuffer *>(p)->Release(); });
+        tt::SelfPin<Ole32ProxyBuffer> self_pin(this);
         { tt::AppCall app; chan->AddRef(); }
         tt::ComBoxNode<tt::IUnknown> *next = tt::ComBoxNode<tt::IUnknown>::adopt(chan);
-        if (!next) { self_pin.end(); Release(); return E_OUTOFMEMORY; }
+        if (!next) return E_OUTOFMEMORY;
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         {
             tt::ScopedLock l(mu_);
@@ -4155,8 +4149,6 @@ public:
             channel_ = next;
         }
         if (old) old->release();
-        self_pin.end();
-        Release();
         return S_OK;
     }
     void WINAPI Disconnect() override
@@ -4175,18 +4167,15 @@ static HRESULT proxy_call_out_buf(Ole32ProxyIface *This, void *out_val, size_t v
     if (!out_val || !tt_mem_writable(out_val, val_size)) return E_POINTER;
     if (!This || !tt_mem_readable(This, sizeof(*This)) || !This->owner) return (HRESULT)0x8000FFFF;
     Ole32ProxyBuffer *owner = This->owner;
-    owner->AddRef();
-    tt::UnwindUndo owner_pin(owner, [](void *p) { static_cast<Ole32ProxyBuffer *>(p)->Release(); });
+    tt::SelfPin<Ole32ProxyBuffer> owner_pin(owner);
     GUID local_iid = owner->iid();
     tt::ComBoxNode<tt::IUnknown> *node = owner->snap_channel();
-    if (!node) { owner_pin.end(); owner->Release(); return RPC_E_DISCONNECTED_M; }
+    if (!node) return RPC_E_DISCONNECTED_M;
     tt::UnwindUndo node_undo(node, release_com_node);
     auto *ch = static_cast<IRpcChannelBuffer_ *>(node->ptr);
     if (!tt_probe_com_slots(ch, { 3, 4, 5 })) {
         node_undo.end();
         node->release();
-        owner_pin.end();
-        owner->Release();
         return E_INVALIDARG;
     }
     RPCOLEMESSAGE_ msg = {};
@@ -4219,8 +4208,6 @@ static HRESULT proxy_call_out_buf(Ole32ProxyIface *This, void *out_val, size_t v
     }
     node_undo.end();
     node->release();
-    owner_pin.end();
-    owner->Release();
     return hr;
 }
 WINAPI HRESULT proxy_iface_qi(Ole32ProxyIface *This, const GUID &iid, void **out) { return This->owner->outer_qi(iid, out); }

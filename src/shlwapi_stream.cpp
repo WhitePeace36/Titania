@@ -123,32 +123,20 @@ struct FileStream final : IStream_ {
         if (!dst || !tt_probe_com_iface(dst, 5, true)) return STG_E_INVALIDPOINTER_;
         uint64_t in = 0, out = 0;
         constexpr size_t CHUNK = 65536;
-        struct CopyStage {
-            ULONG put;
-            BYTE buf[CHUNK];
-        };
-        auto *st = (CopyStage *)tt_heap_alloc(sizeof(CopyStage), false);   /* (seen by a stream copied onto itself: it reads what it has written, Win11 26100) */
-        if (!st) return E_OUTOFMEMORY;
+        BYTE *buf = (BYTE *)tt_heap_alloc(CHUNK, false);   /* (seen by a stream copied onto itself: it reads what it has written, Win11 26100) */
+        if (!buf) return E_OUTOFMEMORY;
         HRESULT hr = S_OK;
         tt::CallRefs refs;
-        refs.hold(st, tt_heap_free);
+        refs.hold(buf, tt_heap_free);
         AddRef(); refs.hold(this);   /* the target can drop the last reference */
         while (in < n) {
             ULONG want = (ULONG)(n - in < CHUNK ? n - in : CHUNK), got = 0;
-            if (FAILED(hr = Read(st->buf, want, &got)) || !got) break;
+            if (FAILED(hr = Read(buf, want, &got)) || !got) break;
             in += got;
-            ULONG sub = 0;
-            while (sub < got) {
-                st->put = 0;
-                { tt::AppCall app; hr = dst->Write(st->buf + sub, got - sub, &st->put); }
-                if (FAILED(hr)) break;
-                ULONG put_ = st->put;
-                if (put_ > got - sub) { hr = E_FAIL; break; }
-                out += put_;
-                if (!put_) break;
-                sub += put_;
-            }
-            if (FAILED(hr) || sub < got) break;
+            size_t put = 0;
+            hr = tt_istream_write_exact(dst, buf, got, &put, E_FAIL, false, true);
+            out += put;
+            if (FAILED(hr) || put < got) break;
         }
         if (rd && !tt_poke_copy(rd, &in, sizeof in)) return STG_E_INVALIDPOINTER_;
         if (wr && !tt_poke_copy(wr, &out, sizeof out)) return STG_E_INVALIDPOINTER_;
@@ -323,7 +311,7 @@ static WINAPI HRESULT tt_IStream_Read(IStream_ *s, void *buf, ULONG n)
 {
     if (!istream_slot_ok(s, 3)) return E_INVALIDARG;
     if (n && (!buf || !shl_probe_pages(buf, n, true))) return E_INVALIDARG;
-    return tt_istream_read_exact(s, buf, n, nullptr, E_FAIL, true);
+    return tt_istream_read_exact(s, buf, n, nullptr, E_FAIL, true, false, true, 3, /*clamp_overread=*/true);
 }
 static WINAPI HRESULT tt_IStream_Write(IStream_ *s, const void *buf, ULONG n)
 {

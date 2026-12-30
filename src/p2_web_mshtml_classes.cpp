@@ -6499,6 +6499,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     HANDLE worker_thread_ = nullptr;
     DWORD worker_tid_ = 0;
     bool worker_ready_ = false;
+    bool worker_owns_ref_ = false;
     std::shared_ptr<IInternetProtocolSink_m> http_sink_;
     std::shared_ptr<IHttpNegotiate_m> http_neg_;
     std::shared_ptr<IStream_m> post_stream_;
@@ -6833,15 +6834,17 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         tt::UnwindUndo mta_u(nullptr, [](void *x) { if (x) tt_com_mta_usage(-1); });
         tt_com_mta_usage(1);
         mta_u.held((void *)1);
-        bool aborted = false;
+        bool aborted = false, drop_ref = false;
         {
             tt::ScopedLock lk(self->mu_);
             while (!self->worker_ready_ && !self->aborted_ && !tt_process_only_exiter())
                 tt_cond_wait_look(&self->cv_, &self->mu_);
             aborted = self->aborted_ || tt_process_only_exiter();
+            drop_ref = self->worker_owns_ref_;
+            self->worker_owns_ref_ = false;
         }
         if (!aborted) self->http_worker_main(false);
-        self->Release();
+        if (drop_ref) self->Release();
         mta_u.end();
         tt_com_mta_usage(-1);
         return 0;
@@ -7763,6 +7766,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         pos_ = 0;
         aborted_ = false;
         worker_ready_ = false;
+        worker_owns_ref_ = false;
         terminated_ = false;
         http_active_ = true;
         http_eof_ = false;
@@ -7832,52 +7836,53 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             StartToken::retire(tok, with_ref);
             if (!with_ref) tt_retire_drain_mark(&proto_drain_hook_);
         }, /*at_end=*/true);
-        StartToken *tok = nullptr;
-        if (outer()) {
-            AddRef();
-            tt::NoStop ns;
-            tok = new (std::nothrow) StartToken{ this, false, nullptr, nullptr, nullptr };
-            start_ref_u.held(this);
-            if (tok) start_undo.held(tok);
-        } else {
-            tt::NoStop ns;
-            tok = new (std::nothrow) StartToken{ this, true, nullptr, nullptr, nullptr };
-            if (tok) {
-                inner_addref();
-                start_ref_u.held(this);
-                start_undo.held(tok);
-            }
-        }
+        StartToken *tok = new (std::nothrow) StartToken{ this, false, nullptr, nullptr, nullptr };
         if (!tok) {
-            if (outer()) { start_ref_u.end(); Release(); }
             http_stop_worker();
             return E_OUTOFMEMORY;
         }
-        DWORD err = 0;
-        HANDLE hTh = nullptr;
         {
             tt::NoStop ns;
-            hTh = tt_thread_create_native((void *)http_worker_entry, this, &err);
-            if (hTh) {
-                tok->ref_held = false;
-                start_ref_u.end();
+            start_undo.held(tok);
+        }
+        if (outer()) {
+            AddRef();
+            tt::NoStop ns;
+            start_ref_u.held(this);
+        } else {
+            tt::NoStop ns;
+            inner_addref();
+            tok->ref_held = true;
+            start_ref_u.held(this);
+        }
+        DWORD err = 0;
+        HANDLE hTh = tt_thread_create_native((void *)http_worker_entry, this, &err);
+        if (hTh) {
+            {
+                tt::NoStop ns;
                 tok->th = hTh;
                 tok->th_obj = tt_handle_get(hTh, 0);
+            }
+            tt::ScopedLock lk(mu_);
+            tt::NoStop ns;
+            worker_owns_ref_ = true;
+            tok->ref_held = false;
+            start_ref_u.end();
+        } else {
+            {
+                tt::ScopedLock lk(mu_);
+                aborted_ = true;
+                worker_ready_ = true;
+                pthread_cond_broadcast(&cv_);
+            }
+            tt::NoStop ns;
+            start_undo.end();
+            if (outer()) {
+                StartToken::retire(tok, false);
+                tt_retire_drain_mark(&proto_drain_hook_);
             } else {
-                {
-                    tt::ScopedLock lk(mu_);
-                    aborted_ = true;
-                    worker_ready_ = true;
-                    pthread_cond_broadcast(&cv_);
-                }
-                start_undo.end();
-                if (outer()) {
-                    StartToken::retire(tok, false);
-                    tt_retire_drain_mark(&proto_drain_hook_);
-                } else {
-                    start_ref_u.end();
-                    StartToken::retire(tok, true);
-                }
+                start_ref_u.end();
+                StartToken::retire(tok, true);
             }
         }
         if (!hTh) {
