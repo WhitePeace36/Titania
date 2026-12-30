@@ -8639,8 +8639,6 @@ HRESULT WINAPI SequencerTopoProvider::GetMediaSourceTopology(IMFPresentationDesc
     return owner_->get_presentation_context(pd, nullptr, topology);
 }
 
-WCHAR *mf_bstr_alloc_len(const WCHAR *s, UINT len) { return tt_SysAllocStringLen(s, len); }
-
 class NamedPropertyStore final : public tt::Com<NamedPropertyStore, INamedPropertyStore_mf> {
     struct PropBox {
         LONG refs = 1;
@@ -8762,7 +8760,7 @@ public:
             if (iProp >= entries_.size()) return E_INVALIDARG;
             name = entries_[iProp].name;
         }
-        WCHAR *b = mf_bstr_alloc_len((const WCHAR *)name.c_str(), (UINT)name.size());
+        WCHAR *b = tt_alloc_bstr(name);
         if (!b) return E_OUTOFMEMORY;
         *pbstrName = b;
         return S_OK;

@@ -1642,7 +1642,8 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
 
     auto *cp = new (std::nothrow) CpuPartitionObj();
     if (!cp) return ST_NO_MEMORY;
-    cp->name = name;
+    if (!tt::try_str_reserve(cp->name, name.size())) { delete cp; return ST_NO_MEMORY; }
+    cp->name.assign(name);
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     int n = (ncpu > 0 && ncpu < 64) ? (int)ncpu : 64;
     cp->affinity = (n >= 64) ? ~0ULL : ((1ULL << n) - 1ULL);
@@ -1690,17 +1691,10 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
             tt_object_release(o);
             return ST_OBJECT_NAME_COLLISION;
         }
-        if (!name.empty() && g_cpu_parts.size() == g_cpu_parts.capacity()) {
-            size_t ncap = g_cpu_parts.capacity() ? g_cpu_parts.capacity() * 2u : 1u;
-            size_t bytes = 0;
-            if (ncap > g_cpu_parts.max_size() ||
-                !tt::checked_mul(ncap, sizeof(tt_object *), &bytes) ||
-                !tt::try_alloc_probe(bytes)) {
-                pthread_mutex_unlock(&g_cpu_part_mu);
-                tt_object_release(o);
-                return ST_NO_MEMORY;
-            }
-            g_cpu_parts.reserve(ncap);
+        if (!name.empty() && !tt::try_vec_grow(g_cpu_parts, g_cpu_parts.size() + 1u)) {
+            pthread_mutex_unlock(&g_cpu_part_mu);
+            tt_object_release(o);
+            return ST_NO_MEMORY;
         }
         cp->id = g_cpu_part_next_id++;
         __atomic_add_fetch(&o->refs, name.empty() ? 1 : 2, __ATOMIC_ACQ_REL);

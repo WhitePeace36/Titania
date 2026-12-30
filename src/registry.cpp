@@ -8210,8 +8210,10 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
             if (m.exclusive || want_excl) return 32 /* ERROR_SHARING_VIOLATION */;
             DWORD g = 0;
             if (LONG e = compute_grant(m.root, &g)) return e;
-            *out = new_handle(m.root, view, g);
-            return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
+            HANDLE h = new_handle(m.root, view, g);
+            if (!h) return ERROR_NO_SYSTEM_RESOURCES;
+            *out = h;
+            return ERROR_SUCCESS;
         }
     }
     if (in_use(path, true)) return 32 /* ERROR_SHARING_VIOLATION */;
@@ -8256,9 +8258,9 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     }
     if (!app_ok) { if (file_lfd >= 0) close(file_lfd); destroy(root); return ERROR_NO_SYSTEM_RESOURCES; }
     key_ref(root);
-    mounts.push_back({ root, path, false, true, id, 0, false, file_lfd, want_excl, false });
-    *out = new_handle(root, view, g);
-    if (!*out) {
+    mounts.push_back({ root, std::move(path), false, true, id, 0, false, file_lfd, want_excl, false });
+    HANDLE h = new_handle(root, view, g);
+    if (!h) {
         {
             tt::ScopedLock wl(watches_lock);
             for (auto it = app_refs.begin(); it != app_refs.end();) {
@@ -8276,6 +8278,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
         destroy(root);
         return ERROR_NO_SYSTEM_RESOURCES;
     }
+    *out = h;
     return ERROR_SUCCESS;
 }
 

@@ -352,7 +352,7 @@ bool pv_clone(const PROPVARIANT_ &src, PROPVARIANT_ &dst)
         if (!src.pwszVal) return true;
         UINT n = 0;
         if (!probe_bstr_wlen(src.pwszVal, &n)) return false;
-        dst.pwszVal = tt_SysAllocStringLen(src.pwszVal, n);
+        dst.pwszVal = tt_alloc_bstr(src.pwszVal, n);
         return dst.pwszVal != nullptr;
     }
     default:
@@ -750,7 +750,7 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             UINT wlen = n / 2u;
             const auto *ws = reinterpret_cast<const WCHAR *>(d + 4);
             if (wlen > 0 && ws[wlen - 1] == 0) wlen--;
-            pvar->pwszVal = tt_SysAllocStringLen(ws, wlen);
+            pvar->pwszVal = tt_alloc_bstr(ws, wlen);
             if (!pvar->pwszVal) { pvar->vt = VT_EMPTY_; return FALSE; }
             return TRUE;
         }
@@ -760,7 +760,7 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
         if (slen > 0 && d[4 + slen - 1] == 0) slen--;
         if (slen == 0) {
             WCHAR empty = 0;
-            pvar->pwszVal = tt_SysAllocStringLen(&empty, 0);
+            pvar->pwszVal = tt_alloc_bstr(&empty, 0);
             if (!pvar->pwszVal) { pvar->vt = VT_EMPTY_; return FALSE; }
             return TRUE;
         }

@@ -858,17 +858,15 @@ void run_mt(void *p)
 {
     tt::UnwindUndo ended(nullptr, [](void *x) { if (x) unref_queue((UserQueue *)x); });
     tt::UnwindUndo end_host(nullptr, [](void *x) { if (x && tt_unwind_ending) unref_queue_host_only((UserQueue *)x); }, true);
-    UserQueue *q = nullptr;
-    IMFAsyncResult_ *r = nullptr;
+    MtItem *it = (MtItem *)p;
+    UserQueue *q = it->q;
+    IMFAsyncResult_ *r = it->r;
     {
         tt::NoSuspend ns;
-        MtItem *it = (MtItem *)p;
-        q = it->q;
-        r = it->r;
-        delete it;
         ended.held(q);
         end_host.held(q);
     }
+    delete it;
     if (!call_item(q, r) && tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
     bool last = false;
     {

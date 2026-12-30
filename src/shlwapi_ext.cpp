@@ -703,8 +703,7 @@ struct PropertyBag final : IPropertyBag_ {
             while (chars > 0 && ws[chars - 1] == 0) chars--;
             tmp.vt = VT_BSTR;
             if (type == REG_SZ_) {
-                if (chars > UINT32_MAX / sizeof(WCHAR)) return E_OUTOFMEMORY;
-                tmp.bstrVal = tt_SysAllocStringLen(ws, (UINT)chars);
+                tmp.bstrVal = tt_alloc_bstr(ws, chars);
             } else {
                 wstr s;
                 if (!tt::try_str_reserve(s, chars)) return E_OUTOFMEMORY;

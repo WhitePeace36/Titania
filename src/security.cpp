@@ -12,6 +12,7 @@
 #include "util/as_process.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/keep_errno.h"
 #include "util/named_object.h"
@@ -1571,8 +1572,15 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
             n->nprivs = n->elevated ? ADMIN_PRIVS : STANDARD_PRIVS;
             for (int i = 0; i < n->nprivs; i++) { n->p[i].luid = privs[i].luid; n->p[i].attrs = privs[i].attrs; }
             n->group = none_group_sid();
-            *v = token_handle(n, 0xF01FF); token_unref(n);
-            if (!*v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }   /* handle table full */
+            tt::Ref hold;
+            HANDLE h = token_handle(n, 0xF01FF, &hold);
+            token_unref(n);
+            if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }   /* handle table full */
+            if (!tt_poke_copy(v, &h, sizeof h)) {
+                tt_handle_close_if(h, hold.get());
+                tt_set_last_error(998 /* ERROR_NOACCESS */);
+                return FALSE;
+            }
         }
         return TRUE;
     }

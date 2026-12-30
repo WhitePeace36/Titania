@@ -8,6 +8,7 @@
 #include "util/cpu_topo.h"
 #include "util/endian.h"
 #include "util/proc_numbers.h"
+#include "util/readlink_str.h"
 #include "util/secureboot.h"
 #include "util/told_version.h"
 #include "util/try_alloc.h"
@@ -835,14 +836,15 @@ void tt_cpu_times_with_ctxt(tt_cpu_time *out, int n, unsigned long long *ctxt_ou
     const topo &t = get_topo();
     uint64_t hz_ = cached_clk_tck();
     auto ft = [hz_](unsigned long long ticks) { return (uint64_t)ticks / hz_ * 10000000ull + (uint64_t)ticks % hz_ * 10000000ull / hz_; };
-    char line[512];
-    while (fgets(line, sizeof line, f)) {
+    std::string line;
+    while (tt_getline_str(f, line)) {
+        const char *s = line.c_str();
         /* user nice system idle iowait irq softirq steal (guest time is inside user/nice); old
            kernels lack the later fields */
-        if (!strncmp(line, "cpu", 3)) {
-            if (!isdigit((unsigned char)line[3])) continue;   /* the aggregate "cpu  ..." line (cpu%d would take its user ticks) */
+        if (!strncmp(s, "cpu", 3)) {
+            if (!isdigit((unsigned char)s[3])) continue;   /* the aggregate "cpu  ..." line (cpu%d would take its user ticks) */
             int cpu; unsigned long long v[8] = {};
-            if (sscanf(line, "cpu%d %llu %llu %llu %llu %llu %llu %llu %llu", &cpu, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) < 5) continue;
+            if (sscanf(s, "cpu%d %llu %llu %llu %llu %llu %llu %llu %llu", &cpu, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) < 5) continue;
             for (int i = 0; i < n && i < t.n; i++) {
                 if (t.ids[(size_t)i] != cpu) continue;
                 tt_cpu_time &c = out[i];
@@ -855,8 +857,8 @@ void tt_cpu_times_with_ctxt(tt_cpu_time *out, int n, unsigned long long *ctxt_ou
             continue;
         }
         if (!ctxt_out) break;   /* the cpu lines come first; skip the long intr line when ctxt is not needed */
-        if (!strncmp(line, "ctxt ", 5)) {
-            *ctxt_out = strtoull(line + 5, NULL, 10);
+        if (!strncmp(s, "ctxt ", 5)) {
+            *ctxt_out = strtoull(s + 5, NULL, 10);
             break;
         }
     }
@@ -1106,12 +1108,13 @@ static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
         FILE *f = fopen(p, "re");
         if (f) {
             opened = true;
-            char line[128]; unsigned long long v;
-            while (fgets(line, sizeof line, f)) {
-                if (sscanf(line, "rchar: %llu", &v) == 1) tmp.ReadTransferCount = v;
-                else if (sscanf(line, "wchar: %llu", &v) == 1) tmp.WriteTransferCount = v;
-                else if (sscanf(line, "syscr: %llu", &v) == 1) tmp.ReadOperationCount = v;
-                else if (sscanf(line, "syscw: %llu", &v) == 1) tmp.WriteOperationCount = v;
+            std::string line; unsigned long long v;
+            while (tt_getline_str(f, line)) {
+                const char *s = line.c_str();
+                if (sscanf(s, "rchar: %llu", &v) == 1) tmp.ReadTransferCount = v;
+                else if (sscanf(s, "wchar: %llu", &v) == 1) tmp.WriteTransferCount = v;
+                else if (sscanf(s, "syscr: %llu", &v) == 1) tmp.ReadOperationCount = v;
+                else if (sscanf(s, "syscw: %llu", &v) == 1) tmp.WriteOperationCount = v;
             }
             fclose(f);
         }

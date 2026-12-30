@@ -5356,7 +5356,7 @@ static bool prop_value(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PMe
             UINT wlen = n / 2;
             const WCHAR *ws = (const WCHAR *)(d + 4);
             if (wlen > 0 && ws[wlen - 1] == 0) wlen--;
-            pvar->pwszVal = tt_SysAllocStringLen(ws, wlen);
+            pvar->pwszVal = tt_alloc_bstr(ws, wlen);
             if (!pvar->pwszVal) { pvar->vt = VT_EMPTY; return FALSE; }
             set_wire(wire);
             return TRUE;
@@ -5367,7 +5367,7 @@ static bool prop_value(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PMe
         if (src_len > 0 && d[4 + src_len - 1] == 0) src_len--;
         if (src_len == 0) {
             WCHAR empty = 0;
-            pvar->pwszVal = tt_SysAllocStringLen(&empty, 0);
+            pvar->pwszVal = tt_alloc_bstr(&empty, 0);
             if (!pvar->pwszVal) { pvar->vt = VT_EMPTY; return FALSE; }
             set_wire(4u + (size_t)n);
             return TRUE;
@@ -5385,7 +5385,7 @@ static bool prop_value(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PMe
             return FALSE;
         }
         tmp[got_w] = 0;
-        pvar->pwszVal = tt_SysAllocStringLen(tmp, (UINT)got_w);
+        pvar->pwszVal = tt_alloc_bstr(tmp, (size_t)got_w);
         free(tmp);
         if (!pvar->pwszVal) { pvar->vt = VT_EMPTY; return FALSE; }
         set_wire(4u + (size_t)n);

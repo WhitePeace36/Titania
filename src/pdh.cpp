@@ -23,6 +23,7 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/readlink_str.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/win_id.h"
@@ -755,29 +756,30 @@ proc_stat_snapshot read_proc_stat()
     proc_stat_snapshot snap;
     FILE *f = fopen("/proc/stat", "re");
     if (!f) return snap;
-    char line[512];
-    while (fgets(line, sizeof(line), f)) {
-        if (!strncmp(line, "cpu ", 4)) {
+    std::string line;
+    while (tt_getline_str(f, line)) {
+        const char *s = line.c_str();
+        if (!strncmp(s, "cpu ", 4)) {
             unsigned long long v[8] = {};
-            int n = sscanf(line + 4, "%llu %llu %llu %llu %llu %llu %llu %llu",
+            int n = sscanf(s + 4, "%llu %llu %llu %llu %llu %llu %llu %llu",
                            &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
             if (n >= 4) {
                 snap.total_cpu = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7] };
                 snap.valid = true;
             }
-        } else if (!strncmp(line, "cpu", 3) && isdigit((unsigned char)line[3])) {
+        } else if (!strncmp(s, "cpu", 3) && isdigit((unsigned char)s[3])) {
             unsigned idx = 0;
             unsigned long long v[8] = {};
-            int n = sscanf(line + 3, "%u %llu %llu %llu %llu %llu %llu %llu %llu",
+            int n = sscanf(s + 3, "%u %llu %llu %llu %llu %llu %llu %llu %llu",
                            &idx, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
             if (n >= 5 && idx < 4096) {
                 if (snap.per_cpu.size() <= idx) snap.per_cpu.resize(idx + 1);
                 snap.per_cpu[idx] = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7] };
             }
-        } else if (!strncmp(line, "intr ", 5)) {
-            snap.intr_total = strtoull(line + 5, nullptr, 10);
-        } else if (!strncmp(line, "ctxt ", 5)) {
-            snap.ctxt_total = strtoull(line + 5, nullptr, 10);
+        } else if (!strncmp(s, "intr ", 5)) {
+            snap.intr_total = strtoull(s + 5, nullptr, 10);
+        } else if (!strncmp(s, "ctxt ", 5)) {
+            snap.ctxt_total = strtoull(s + 5, nullptr, 10);
         }
     }
     fclose(f);
@@ -788,12 +790,12 @@ uint64_t read_meminfo_bytes(const char *key)
 {
     FILE *f = fopen("/proc/meminfo", "re");
     if (!f) return 0;
-    char line[128];
+    std::string line;
     uint64_t r = 0;
     size_t kl = strlen(key);
-    while (fgets(line, sizeof(line), f)) {
-        if (!strncmp(line, key, kl) && line[kl] == ':') {
-            r = strtoull(line + kl + 1, nullptr, 10) * 1024ULL;
+    while (tt_getline_str(f, line)) {
+        if (line.size() > kl && !memcmp(line.data(), key, kl) && line[kl] == ':') {
+            r = strtoull(line.c_str() + kl + 1, nullptr, 10) * 1024ULL;
             break;
         }
     }
@@ -805,12 +807,12 @@ uint64_t read_vmstat_val(const char *key)
 {
     FILE *f = fopen("/proc/vmstat", "re");
     if (!f) return 0;
-    char line[128];
+    std::string line;
     uint64_t r = 0;
     size_t kl = strlen(key);
-    while (fgets(line, sizeof(line), f)) {
-        if (!strncmp(line, key, kl) && line[kl] == ' ') {
-            r = strtoull(line + kl + 1, nullptr, 10);
+    while (tt_getline_str(f, line)) {
+        if (line.size() > kl && !memcmp(line.data(), key, kl) && line[kl] == ' ') {
+            r = strtoull(line.c_str() + kl + 1, nullptr, 10);
             break;
         }
     }
@@ -934,11 +936,12 @@ bool read_single_proc(const tt_procinfo &listed, proc_info &pi)
     snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
     FILE *sf = fopen(path, "re");
     if (sf) {
-        char line[128];
-        while (fgets(line, sizeof(line), sf)) {
-            if (!strncmp(line, "RssAnon:", 8)) pi.rss_anon = strtoull(line + 8, nullptr, 10) * 1024ULL;
-            else if (!strncmp(line, "VmData:", 7)) pi.vm_data = strtoull(line + 7, nullptr, 10) * 1024ULL;
-            else if (!strncmp(line, "VmSwap:", 7)) pi.vm_swap = strtoull(line + 7, nullptr, 10) * 1024ULL;
+        std::string line;
+        while (tt_getline_str(sf, line)) {
+            const char *s = line.c_str();
+            if (!strncmp(s, "RssAnon:", 8)) pi.rss_anon = strtoull(s + 8, nullptr, 10) * 1024ULL;
+            else if (!strncmp(s, "VmData:", 7)) pi.vm_data = strtoull(s + 7, nullptr, 10) * 1024ULL;
+            else if (!strncmp(s, "VmSwap:", 7)) pi.vm_swap = strtoull(s + 7, nullptr, 10) * 1024ULL;
         }
         fclose(sf);
     }
@@ -978,12 +981,12 @@ std::vector<disk_stat> read_diskstats()
     std::vector<disk_stat> out;
     FILE *f = fopen("/proc/diskstats", "re");
     if (!f) return out;
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
+    std::string line;
+    while (tt_getline_str(f, line)) {
         unsigned maj = 0, min = 0;
         char dev[64] = {};
         unsigned long long rd = 0, rdm = 0, rds = 0, rdt = 0, wr = 0, wrm = 0, wrs = 0, wrt = 0, infl = 0, iot = 0;
-        int n = sscanf(line, " %u %u %63s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+        int n = sscanf(line.c_str(), " %u %u %63s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
                        &maj, &min, dev, &rd, &rdm, &rds, &rdt, &wr, &wrm, &wrs, &wrt, &infl, &iot);
         if (n >= 13 && strncmp(dev, "loop", 4) != 0 && strncmp(dev, "ram", 3) != 0) {
             disk_stat ds;
@@ -1011,21 +1014,20 @@ std::vector<net_stat> read_netdev()
     std::vector<net_stat> out;
     FILE *f = fopen("/proc/net/dev", "re");
     if (!f) return out;
-    char line[512];
+    std::string line;
     int lineno = 0;
-    while (fgets(line, sizeof(line), f)) {
+    while (tt_getline_str(f, line)) {
         if (++lineno <= 2) continue;
-        char *colon = strchr(line, ':');
-        if (!colon) continue;
-        *colon = 0;
-        char *nm = line;
-        while (*nm == ' ' || *nm == '\t') nm++;
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        size_t nm = 0;
+        while (nm < colon && (line[nm] == ' ' || line[nm] == '\t')) nm++;
         unsigned long long rx_b = 0, rx_p = 0, rx_e = 0, rx_d = 0, rx_f = 0, rx_fr = 0, rx_c = 0, rx_m = 0;
         unsigned long long tx_b = 0;
-        if (sscanf(colon + 1, " %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+        if (sscanf(line.c_str() + colon + 1, " %llu %llu %llu %llu %llu %llu %llu %llu %llu",
                    &rx_b, &rx_p, &rx_e, &rx_d, &rx_f, &rx_fr, &rx_c, &rx_m, &tx_b) == 9) {
             net_stat ns;
-            ns.name = nm;
+            ns.name.assign(line, nm, colon - nm);
             ns.rx_bytes = rx_b;
             ns.tx_bytes = tx_b;
             out.push_back(std::move(ns));
@@ -1057,12 +1059,13 @@ meminfo_snapshot read_meminfo_snapshot()
     meminfo_snapshot m;
     FILE *f = fopen("/proc/meminfo", "re");
     if (!f) return m;
-    char line[128];
+    std::string line;
     int left = 3;
-    while (left > 0 && fgets(line, sizeof(line), f)) {
-        if (!strncmp(line, "MemAvailable:", 13)) { m.avail = strtoull(line + 13, nullptr, 10) * 1024ULL; left--; }
-        else if (!strncmp(line, "SReclaimable:", 13)) { m.sreclaim = strtoull(line + 13, nullptr, 10) * 1024ULL; left--; }
-        else if (!strncmp(line, "SUnreclaim:", 11)) { m.sunreclaim = strtoull(line + 11, nullptr, 10) * 1024ULL; left--; }
+    while (left > 0 && tt_getline_str(f, line)) {
+        const char *s = line.c_str();
+        if (!strncmp(s, "MemAvailable:", 13)) { m.avail = strtoull(s + 13, nullptr, 10) * 1024ULL; left--; }
+        else if (!strncmp(s, "SReclaimable:", 13)) { m.sreclaim = strtoull(s + 13, nullptr, 10) * 1024ULL; left--; }
+        else if (!strncmp(s, "SUnreclaim:", 11)) { m.sunreclaim = strtoull(s + 11, nullptr, 10) * 1024ULL; left--; }
     }
     fclose(f);
     return m;

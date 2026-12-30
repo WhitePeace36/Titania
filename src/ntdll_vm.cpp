@@ -19,6 +19,7 @@
 #include "util/iosb_store.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
+#include "util/readlink_str.h"
 #include "util/pe_view.h"
 #include "util/oa_probe.h"
 #include "util/sa_copy.h"
@@ -789,16 +790,14 @@ bool mapped_file_of(const void *addr, dev_t *dev, ino_t *ino)
     pbuf.reset();
     FILE *f = fopen("/proc/self/maps", "re");
     if (!f) return false;
-    constexpr size_t kLineSz = 4352;
-    std::unique_ptr<char[]> line(new (std::nothrow) char[kLineSz]);
-    if (!line) { fclose(f); return false; }
+    std::string line;
     bool ok = false;
-    while (fgets(line.get(), (int)kLineSz, f)) {
+    while (tt_getline_str(f, line)) {
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
         unsigned long a, b, off, ma, mi; char perms[8]; unsigned long long in; int path_at = 0;
-        if (sscanf(line.get(), "%lx-%lx %7s %lx %lx:%lx %llu %n", &a, &b, perms, &off, &ma, &mi, &in, &path_at) < 7) continue;
+        if (sscanf(line.c_str(), "%lx-%lx %7s %lx %lx:%lx %llu %n", &a, &b, perms, &off, &ma, &mi, &in, &path_at) < 7) continue;
         if ((uintptr_t)addr < a || (uintptr_t)addr >= b) continue;
-        char *path = path_at ? line.get() + path_at : NULL;
-        if (path) path[strcspn(path, "\n")] = 0;
+        const char *path = (path_at > 0 && (size_t)path_at <= line.size()) ? line.c_str() + path_at : NULL;
         struct stat st;
         if (in && path && *path == '/' && !stat(path, &st) && (unsigned long long)st.st_ino == in) { *dev = st.st_dev; *ino = st.st_ino; ok = true; }
         break;

@@ -14,6 +14,7 @@
 #include "util/clock_sync.h"
 #include "util/guest_probe.h"
 #include "util/poll_eintr.h"
+#include "util/readlink_str.h"
 #include "util/random.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -338,20 +339,12 @@ static bool pid_holds_any_target(pid_t pid, const std::unordered_set<DevIno, Dev
     snprintf(mapsp, sizeof(mapsp), "/proc/%u/maps", (unsigned)pid);
     FILE *mf = fopen(mapsp, "re");
     if (mf) {
-        char line[1024];
-        bool skip_rest = false;
+        std::string line;
         bool matched = false;
-        while (fgets(line, sizeof(line), mf)) {
-            size_t len = strlen(line);
-            bool has_nl = (len > 0 && line[len - 1] == '\n');
-            if (skip_rest) {
-                if (has_nl) skip_rest = false;
-                continue;
-            }
-            if (!has_nl) skip_rest = true;
+        while (tt_getline_str(mf, line)) {
             /* Format: start-end perms offset maj:min inode [pathname] */
-            const char *p = line;
-            const char *end = line + len;
+            const char *p = line.c_str();
+            const char *end = p + line.size();
             int fields = 0;
             while (p < end && fields < 3) {
                 while (p < end && *p != ' ' && *p != '\t') p++;

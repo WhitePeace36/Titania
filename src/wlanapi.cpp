@@ -19,6 +19,7 @@
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/random.h"
+#include "util/readlink_str.h"
 #include "util/try_alloc.h"
 #include "util/plain_lock.h"
 #include "util/unwind_undo.h"
@@ -600,12 +601,13 @@ std::string read_trimmed(const std::string &path)
 {
     FILE *f = fopen(path.c_str(), "re");
     if (!f) return {};
-    char buf[256] = {};
-    if (!fgets(buf, sizeof buf, f)) { fclose(f); return {}; }
+    std::string line;
+    bool ok = tt_getline_str(f, line);
     fclose(f);
-    size_t n = strlen(buf);
-    while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t')) n--;
-    return std::string(buf, n);
+    if (!ok) return {};
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+        line.pop_back();
+    return line;
 }
 
 bool is_wireless_name(const std::string &name)
@@ -625,12 +627,12 @@ std::string wireless_description(const std::string &ifname)
     FILE *f = fopen(("/sys/class/net/" + ifname + "/device/uevent").c_str(), "re");
     std::string drv;
     if (f) {
-        char line[256];
-        while (fgets(line, sizeof line, f)) {
-            if (!strncmp(line, "DRIVER=", 7)) {
-                size_t n = strlen(line + 7);
+        std::string line;
+        while (tt_getline_str(f, line)) {
+            if (line.size() >= 7 && !memcmp(line.data(), "DRIVER=", 7)) {
+                size_t n = line.size() - 7;
                 while (n && (line[7 + n - 1] == '\n' || line[7 + n - 1] == '\r')) n--;
-                drv.assign(line + 7, n);
+                drv.assign(line, 7, n);
                 break;
             }
         }
@@ -659,18 +661,17 @@ bool read_proc_wireless(const std::string &ifname, int *rssi_dbm, uint32_t *qual
 {
     FILE *f = fopen("/proc/net/wireless", "re");
     if (!f) return false;
-    char line[256];
+    std::string line;
     bool found = false;
-    while (fgets(line, sizeof line, f)) {
-        char *colon = strchr(line, ':');
-        if (!colon) continue;
-        *colon = 0;
-        char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        if (ifname != p) continue;
+    while (tt_getline_str(f, line)) {
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        size_t p = 0;
+        while (p < colon && (line[p] == ' ' || line[p] == '\t')) p++;
+        if (ifname.size() != colon - p || memcmp(ifname.data(), line.data() + p, ifname.size()) != 0) continue;
         unsigned status = 0;
         double link = 0, level = 0, noise = 0;
-        if (sscanf(colon + 1, " %x %lf %lf %lf", &status, &link, &level, &noise) >= 3) {
+        if (sscanf(line.c_str() + colon + 1, " %x %lf %lf %lf", &status, &link, &level, &noise) >= 3) {
             /* Modern cfg80211 drivers report level == 0 when WEXT signal stats are unsupported */
             int rssi = (level > 0 && level <= 255) ? (int)(level - 256) : (int)level;
             bool valid_rssi = (level != 0.0) && (rssi >= -120 && rssi < 0);

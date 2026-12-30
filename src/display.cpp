@@ -13,6 +13,7 @@
 #include "util/gpu_name.h"
 #include "util/open_eintr.h"
 #include "util/poll_eintr.h"
+#include "util/readlink_str.h"
 #include "util/runtime_exe.h"
 #include "util/try_alloc.h"
 #include <vulkan/vulkan.h>
@@ -649,24 +650,25 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
         FILE *fp = fopen(f, "re");
         if (!fp) continue;
         opened = true;
-        char line[512];
+        std::string line;
         bool in_vendor = false;
-        while (fgets(line, sizeof line, fp)) {
-            if (line[0] == '#' || line[0] == '\n') continue;
-            if (line[0] == 'C' && line[1] == ' ') break;   /* the class list follows the vendors */
-            if (line[0] != '\t') {
+        while (tt_getline_str(fp, line)) {
+            const char *s = line.c_str();
+            if (s[0] == '#' || s[0] == '\n' || s[0] == '\0') continue;
+            if (s[0] == 'C' && s[1] == ' ') break;   /* the class list follows the vendors */
+            if (s[0] != '\t') {
                 if (in_vendor) break;
                 char *end = NULL;
-                unsigned long v = strtoul(line, &end, 16);
-                if (end == line + 4 && line[4] == ' ' && line[5] == ' ' && v == ven) {
+                unsigned long v = strtoul(s, &end, 16);
+                if (end == s + 4 && s[4] == ' ' && s[5] == ' ' && v == ven) {
                     in_vendor = true;
-                    snprintf(entry.ven, sizeof entry.ven, "%s", line + 6);
+                    snprintf(entry.ven, sizeof entry.ven, "%s", s + 6);
                 }
-            } else if (in_vendor && line[1] != '\t') {
+            } else if (in_vendor && s[1] != '\t') {
                 char *end = NULL;
-                unsigned long dv = strtoul(line + 1, &end, 16);
-                if (end == line + 5 && line[5] == ' ' && line[6] == ' ' && dv == dev) {
-                    snprintf(entry.dev, sizeof entry.dev, "%s", line + 7);
+                unsigned long dv = strtoul(s + 1, &end, 16);
+                if (end == s + 5 && s[5] == ' ' && s[6] == ' ' && dv == dev) {
+                    snprintf(entry.dev, sizeof entry.dev, "%s", s + 7);
                     break;
                 }
             }

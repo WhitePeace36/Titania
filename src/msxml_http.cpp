@@ -10,6 +10,7 @@
  * abort() and a new open() cancel the transfer; changes of an earlier request are dropped.
  */
 #include "oleauto.h"
+#include "util/oleaut_decl.h"
 #include "util/disp_table.h"
 #include "http.h"
 #include "util/guest_probe.h"
@@ -173,7 +174,7 @@ BSTR bstr_n(const char *s, size_t n)
     if (n > (size_t)INT_MAX) return NULL;
     WCHAR *w = tt_a2w(s ? s : "", (int)n, 65001);
     if (!w) return NULL;
-    BSTR b = tt_SysAllocStringLen(w, (UINT)tt_wcslen(w));
+    BSTR b = tt_alloc_bstr(w, tt_wcslen(w));
     free(w);
     return b;
 }
@@ -902,7 +903,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 }
         }
         if (!found) {
-            BSTR empty = tt_SysAllocStringLen(NULL, 0);
+            BSTR empty = tt_alloc_bstr(nullptr, 0);
             if (!empty) return E_OUTOFMEMORY;
             if (!tt_probe_poke_copy(v, &empty, sizeof empty)) { tt_SysFreeString(empty); return E_POINTER; }
             return S_FALSE;
@@ -1664,19 +1665,18 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         const char *bd = b.data() ? b.data() : "";
         size_t bn = b.size();
+        auto put = [&](BSTR r) -> HRESULT {
+            if (!r) return E_OUTOFMEMORY;
+            if (!tt_poke_copy(out, &r, sizeof r)) { tt_SysFreeString(r); return E_POINTER; }
+            return S_OK;
+        };
         /* a byte order mark wins, then the Content-Type charset; UTF-8 otherwise */
-        if (bn >= 2 && (unsigned char)bd[0] == 0xFF && (unsigned char)bd[1] == 0xFE) {
-            *out = tt_SysAllocStringLen((const WCHAR *)(bd + 2), (UINT)((bn - 2) / 2));
-            return *out ? S_OK : E_OUTOFMEMORY;
-        }
-        if (bn >= 3 && !memcmp(bd, "\xEF\xBB\xBF", 3)) {
-            *out = bstr_n(bd + 3, bn - 3);
-            return *out ? S_OK : E_OUTOFMEMORY;
-        }
-        if (!strcasecmp(cs.c_str(), "utf-16") || !strcasecmp(cs.c_str(), "utf-16le")) {
-            *out = tt_SysAllocStringLen((const WCHAR *)bd, (UINT)(bn / 2));
-            return *out ? S_OK : E_OUTOFMEMORY;
-        }
+        if (bn >= 2 && (unsigned char)bd[0] == 0xFF && (unsigned char)bd[1] == 0xFE)
+            return put(tt_alloc_bstr((const WCHAR *)(bd + 2), (bn - 2) / 2));
+        if (bn >= 3 && !memcmp(bd, "\xEF\xBB\xBF", 3))
+            return put(bstr_n(bd + 3, bn - 3));
+        if (!strcasecmp(cs.c_str(), "utf-16") || !strcasecmp(cs.c_str(), "utf-16le"))
+            return put(tt_alloc_bstr((const WCHAR *)bd, bn / 2));
         if (!cs.empty() && strcasecmp(cs.c_str(), "utf-8") && strcasecmp(cs.c_str(), "us-ascii")) {
             iconv_t ic = iconv_open("UTF-8", cs.c_str());
             if (ic != (iconv_t)-1) {   /* an unknown charset falls back to UTF-8 */
@@ -1690,12 +1690,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                     in++; il--; if (ol >= 3) { memcpy(o, "\xEF\xBF\xBD", 3); o += 3; ol -= 3; }   /* U+FFFD */
                 }
                 iconv_close(ic);
-                *out = bstr_n(u.get(), ucap - ol);
-                return *out ? S_OK : E_OUTOFMEMORY;
+                return put(bstr_n(u.get(), ucap - ol));
             }
         }
-        *out = bstr_n(bd, bn);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return put(bstr_n(bd, bn));
     }
     HRESULT WINAPI get_responseXML(IDispatch **out) override
     {

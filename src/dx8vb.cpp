@@ -1562,7 +1562,7 @@ static WINAPI HRESULT tt_VB_GetStringFromBuffer(SAFEARRAY_ **ppsa, LONG *offset,
         __builtin_add_overflow((ULONG)tmp_off, bytes, &end_off) || end_off > 0x7FFFFFFFu ||
         end_off > sa->rgsabound[0].cElements)
         return E_INVALIDARG;
-    WCHAR *s = tt_SysAllocStringLen(nullptr, chars);
+    WCHAR *s = tt_alloc_bstr(nullptr, chars);
     if (!s) return E_OUTOFMEMORY;
     if (bytes > 0) {
         hr = tt_VB_GetDataFromBuffer(ppsa, s, (LONG)bytes, &tmp_off);

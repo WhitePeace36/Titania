@@ -17,6 +17,7 @@
 #include "util/file_url.h"
 #include "util/guest_copy.h"
 #include "util/plain_lock.h"
+#include "util/readlink_str.h"
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
@@ -2863,18 +2864,18 @@ static CDECL uint8_t *tt_pcap_ether_hostton(const char *name)
     std::string target(name, nlen);
     FILE *fp = fopen("/etc/ethers", "re");
     if (!fp) return nullptr;
-    char line[512];
+    std::string line;
     uint8_t found_mac[6];
     bool found = false;
-    while (fgets(line, (int)sizeof(line), fp)) {
-        char *p = line;
+    while (tt_getline_str(fp, line)) {
+        const char *p = line.c_str();
         while (*p && isspace((unsigned char)*p)) p++;
         if (*p == '\0' || *p == '#') continue;
         uint8_t mac[6];
         if (!parse_mac_str(p, mac)) continue;
         while (*p && !isspace((unsigned char)*p)) p++;
         while (*p && isspace((unsigned char)*p)) p++;
-        char *end = p;
+        const char *end = p;
         while (*end && !isspace((unsigned char)*end) && *end != '#') end++;
         std::string host(p, (size_t)(end - p));
         if (tt_ascii_ieq(host.c_str(), target.c_str())) {
@@ -3021,8 +3022,8 @@ static CDECL int tt_pcap_oid_get_request(PcapHandle *p, uint32_t oid, void *data
             std::string sysp = "/sys/class/net/" + p->device + "/address";
             FILE *fp = fopen(sysp.c_str(), "re");
             if (fp) {
-                char buf[64] = {};
-                if (fgets(buf, (int)sizeof(buf), fp)) (void)parse_mac_str(buf, mac);
+                std::string line;
+                if (tt_getline_str(fp, line)) (void)parse_mac_str(line.c_str(), mac);
                 fclose(fp);
             }
         }

@@ -377,15 +377,19 @@ static inline uint8_t vk_format_plane_count(VkFormat fmt)
         return 1;
     }
 }
-[[gnu::noinline, gnu::cold]] static void multiplanar_image_add(VkDevice dev, VkImage img, uint8_t planes)
+[[gnu::noinline, gnu::cold]] static bool multiplanar_image_add(VkDevice dev, VkImage img, uint8_t planes)
 {
-    if (!dev) return;
+    if (!dev) return true;
     uint64_t key = vk_image_key(img);
     tt::ScopedLock l(vk_lock);
     auto *m = multiplanar_images();
-    auto r = m->emplace(multiplanar_image_key{ vk_disp_key(dev), key }, planes);
-    if (r.second) multiplanar_image_bloom.add_locked(key);
-    else r.first->second = planes;
+    multiplanar_image_key mk{ vk_disp_key(dev), key };
+    auto it = m->find(mk);
+    if (it != m->end()) { it->second = planes; return true; }
+    if (!tt::try_hash_insert_probe(*m)) return false;
+    m->emplace(mk, planes);
+    multiplanar_image_bloom.add_locked(key);
+    return true;
 }
 [[gnu::noinline, gnu::cold]] static void multiplanar_image_erase(VkDevice dev, VkImage img)
 {
@@ -536,21 +540,24 @@ static std::vector<cpu_icd_dev_entry> *cpu_icd_devs(void)
     static auto *v = new (buf) std::vector<cpu_icd_dev_entry>();
     return v;
 }
-[[gnu::noinline, gnu::cold]] static void cpu_icd_device_created(VkDevice dev, VkPhysicalDevice pd)
+[[gnu::noinline, gnu::cold]] static bool cpu_icd_device_created(VkDevice dev, VkPhysicalDevice pd)
 {
-    if (!dev || !pd) return;
+    if (!dev || !pd) return true;
     PFN_vkGetPhysicalDeviceProperties gprops = __atomic_load_n(&tt_real_vkGetPhysicalDeviceProperties, __ATOMIC_ACQUIRE);
-    if (!gprops) return;
+    if (!gprops) return true;
     VkPhysicalDeviceProperties props = {};
     gprops(pd, &props);
-    if (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) return;
+    if (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) return true;
     PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE);
     PFN_vkDeviceWaitIdle wi = real_gdpa ? (PFN_vkDeviceWaitIdle)real_gdpa(dev, "vkDeviceWaitIdle") : NULL;
     if (!wi) wi = __atomic_load_n(&tt_real_vkDeviceWaitIdle, __ATOMIC_ACQUIRE);
-    if (!wi) return;
+    if (!wi) return true;
     tt::ScopedLock l(vk_lock);
-    cpu_icd_devs()->push_back({ dev, wi });
+    auto *v = cpu_icd_devs();
+    if (!tt::try_vec_grow(*v, v->size() + 1u)) return false;
+    v->push_back({ dev, wi });
     __atomic_add_fetch(&cpu_icd_dev_count, 1, __ATOMIC_RELEASE);
+    return true;
 }
 [[gnu::noinline, gnu::cold]] static void cpu_icd_device_destroyed(VkDevice dev)
 {
@@ -1314,9 +1321,9 @@ static void *tt_vk_dev_dispatch(void *handle, int idx)
     void *r = __atomic_load_n(tt_vk_funcs[idx].real, __ATOMIC_ACQUIRE);
     return (r && r != disp_of(idx)) ? r : NULL;
 }
-static void dev_dispatch_register(VkDevice dev)
+static bool dev_dispatch_register(VkDevice dev)
 {
-    if (!dev) return;
+    if (!dev) return true;
     void *key = *(void **)dev;
     PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE);
     /* Probe non-loader-intercepted core Vulkan 1.0 commands (vkDestroyDevice is intercepted by
@@ -1324,20 +1331,23 @@ static void dev_dispatch_register(VkDevice dev)
     void *p0 = real_gdpa ? (void *)real_gdpa(dev, "vkCmdDraw") : NULL;
     void *p1 = real_gdpa ? (void *)real_gdpa(dev, "vkDeviceWaitIdle") : NULL;
     tt::ScopedLock l(vk_lock);
-    live_devs()->push_back({ key, dev });
+    auto *ld = live_devs();
+    if (!tt::try_vec_grow(*ld, ld->size() + 1u)) return false;
+    ld->push_back({ key, dev });
     live_devices++;
     if (!have_icd_probe) {
         first_icd_probe[0] = p0;
         first_icd_probe[1] = p1;
         have_icd_probe = true;
-        return;
+        return true;
     }
-    if (multi_icd_process || (p0 == first_icd_probe[0] && p1 == first_icd_probe[1])) return;
+    if (multi_icd_process || (p0 == first_icd_probe[0] && p1 == first_icd_probe[1])) return true;
     /* Second ICD (or per-device specialized entrypoint) detected: downgrade all currently pinned
      * single-ICD pointers before returning dev. */
     multi_icd_process = true;
     for (int i = 0; i < TT_VK_NFUNCS; i++)
         if (dev_state[i] == DEV_DIRECT) dev_downgrade_locked(i);
+    return true;
 }
 static void dev_dispatch_forget(VkDevice dev)
 {
@@ -1345,7 +1355,9 @@ static void dev_dispatch_forget(VkDevice dev)
     void *key = *(void **)dev;
     tt::ScopedLock l(vk_lock);
     auto *ld = live_devs();
+    size_t old_sz = ld->size();
     ld->erase(std::remove_if(ld->begin(), ld->end(), [dev](const live_dev_entry &e) { return e.dev == dev; }), ld->end());
+    bool was_live = ld->size() < old_sz;
     auto *qm = queue_devs();
     for (auto it = qm->begin(); it != qm->end(); ) {
         if (it->second == dev) it = qm->erase(it);
@@ -1363,7 +1375,7 @@ static void dev_dispatch_forget(VkDevice dev)
             __atomic_store_n(&c->seq, s + 2, __ATOMIC_RELEASE);
         }
     }
-    if (live_devices > 0 && --live_devices == 0) {
+    if (was_live && live_devices > 0 && --live_devices == 0) {
         first_icd_probe[0] = first_icd_probe[1] = NULL;
         have_icd_probe = false;
         multi_icd_process = false;
@@ -3946,12 +3958,20 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
     }
     auto finish = [&](VkResult r, VkImage local_h) -> VkResult {
         if (__builtin_expect(r != VK_SUCCESS, 0)) { zero_out(); return r; }
+        bool added_mp = false;
+        if (__builtin_expect(local_h && vk_format_plane_count(ci_snap.format) > 1, 0)) {
+            if (!multiplanar_image_add(dev, local_h, vk_format_plane_count(ci_snap.format))) {
+                if (auto dfn = __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE)) dfn(dev, local_h, NULL);
+                zero_out();
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            added_mp = true;
+        }
         if (!tt_poke_copy(out, &local_h, sizeof local_h)) {
+            if (added_mp) multiplanar_image_erase(dev, local_h);
             if (auto dfn = __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE)) dfn(dev, local_h, NULL);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
-        if (__builtin_expect(local_h && vk_format_plane_count(ci_snap.format) > 1, 0))
-            multiplanar_image_add(dev, local_h, vk_format_plane_count(ci_snap.format));
         return r;
     };
     if (__builtin_expect(!ci_snap.pNext, 1)) {
@@ -7228,9 +7248,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
     if (r == VK_SUCCESS) {
         remote_device_created(dev, pd, ci, exts);
         ext_win32_device_created(dev, pd, want_mem, want_nv_mem, want_km, want_sem, want_fence);
-        cpu_icd_device_created(dev, pd);
-        dev_dispatch_register(dev);
-        if (!tt_poke_copy(out, &dev, sizeof dev)) {
+        if (!cpu_icd_device_created(dev, pd) || !dev_dispatch_register(dev) ||
+            !tt_poke_copy(out, &dev, sizeof dev)) {
             tt_vk_special_vkDestroyDevice(dev, NULL);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }

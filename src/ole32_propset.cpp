@@ -117,7 +117,6 @@ using namespace tt_propset_com;
 
 void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n ? n : 1); }
 void co_free(void *p) { if (p) tt_CoTaskMemFree(p); }
-WCHAR *bstr_alloc(const WCHAR *s, UINT n) { return tt_SysAllocStringLen(s, n); }
 void bstr_free(WCHAR *s) { if (s) tt_SysFreeString(s); }
 UINT bstr_len(const WCHAR *s) { return s ? tt_SysStringLen(const_cast<WCHAR *>(s)) : 0; }
 HRESULT sa_destroy(void *p) { auto f = TT_BUILTIN_FN("oleaut32", SafeArrayDestroy, HRESULT, void *); return (p && f) ? f(p) : S_OK; }
@@ -421,8 +420,9 @@ HRESULT elem_copy(USHORT vt, void *d, const void *s, int depth)
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
         if (bytes && !tt_mem_readable(x, bytes)) return E_INVALIDARG;
-        *(WCHAR **)d = bstr_alloc(x, n);
-        return !*(WCHAR **)d ? E_OUTOFMEMORY : S_OK;
+        WCHAR *b = tt_alloc_bstr(x, n);
+        *(WCHAR **)d = b;
+        return !b ? E_OUTOFMEMORY : S_OK;
     }
     case VT_CF_: {
         CLIPDATA_ src;
@@ -742,7 +742,7 @@ bool get_cpstr(In &r, UINT cp, char **out, WCHAR **bout, bool bstr)
     else u = mb_to_u((const char *)s, n, cp);
     while (!u.empty() && !u.back()) u.pop_back();
     r.pad();
-    if (bstr) { *bout = bstr_alloc((const WCHAR *)u.data(), (UINT)u.size()); return *bout != nullptr; }
+    if (bstr) { WCHAR *b = tt_alloc_bstr((const WCHAR *)u.data(), u.size()); *bout = b; return b != nullptr; }
     *out = co_str(u_to_mb(u, acp()));
     return *out != nullptr;
 }
