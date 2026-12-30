@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum : uint32_t { TT_BUILTIN_NT_OFF = 0xF8, TT_BUILTIN_NT_OFF_OLD = 0x40 /* images of before, still in prefixes */ };
+enum : uint32_t { TT_BUILTIN_NT_OFF = 0xF8, TT_BUILTIN_NT_OFF_WINE = 0x80, TT_BUILTIN_NT_OFF_OLD = 0x40 /* images of before, still in prefixes */ };
 /* Header values of every builtin image (builtin_headers, loader.cpp) that are also how a file is recognised as one
  * Titania wrote (image_nt_off, builtin_programs.cpp): a file that does not match is a foreign DLL, never rewritten
  * and mapped as a native one. Changing one of them needs a new recognised form next to the ones there are. */

@@ -953,16 +953,23 @@ uint32_t image_nt_off(const uint8_t *b, size_t n)
     auto u32 = [b](size_t o) { uint32_t v; memcpy(&v, b + o, 4); return v; };
     const uint32_t lf = u32(0x3C);
     const size_t oh = (size_t)lf + 24;   /* the optional header; FileAlignment +36, SizeOfHeaders +60 in PE32 and PE32+ */
-    if ((lf != TT_BUILTIN_NT_OFF && lf != TT_BUILTIN_NT_OFF_OLD) || n < oh + 64) return 0;
+    if ((lf != TT_BUILTIN_NT_OFF && lf != TT_BUILTIN_NT_OFF_WINE && lf != TT_BUILTIN_NT_OFF_OLD) || n < oh + 64) return 0;
     if (lf == TT_BUILTIN_NT_OFF) {
         uint8_t want[TT_BUILTIN_NT_OFF] = {};
         tt_builtin_dos_header(want);
         bool dos_ok = !memcmp(b, want, sizeof want);
         if (!dos_ok) {
-            tt_builtin_dos_header_wine(want);
+            /* Legacy P10 Wine-signed header (e_lfanew = 0xF8 with "Wine builtin DLL" at +0x40 and zeros to 0xF8). */
+            static const char wine_sig[32] = "Wine builtin DLL";
+            memcpy(want + 0x40, wine_sig, sizeof wine_sig);
+            memset(want + 0x60, 0, TT_BUILTIN_NT_OFF - 0x60);
             dos_ok = !memcmp(b, want, sizeof want);
         }
         if (!dos_ok || u32(lf + 8) != TT_BUILTIN_TIMESTAMP) return 0;
+    } else if (lf == TT_BUILTIN_NT_OFF_WINE) {
+        uint8_t want[TT_BUILTIN_NT_OFF_WINE] = {};
+        tt_builtin_dos_header_wine(want);
+        if (memcmp(b, want, sizeof want) != 0 || u32(lf + 8) != TT_BUILTIN_TIMESTAMP) return 0;
     } else {
         for (size_t i = 2; i < 0x3C; i++) if (b[i]) return 0;
     }
@@ -1005,7 +1012,9 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
         bool empty = !memcmp(have.data(), zero, std::min<size_t>(got, sizeof zero));   /* no header written: never a DLL */
         /* the start of this image, NT headers included: up to them a DLL link wrote (one another program is
          * writing right now) has the same bytes */
-        bool cut = got >= TT_BUILTIN_NT_OFF + 8 && got < want.size() && !memcmp(have.data(), want.data(), got);
+        uint32_t want_lf = TT_BUILTIN_NT_OFF;
+        if (want.size() >= 0x40) memcpy(&want_lf, want.data() + 0x3C, 4);
+        bool cut = got >= (size_t)want_lf + 8 && got < want.size() && !memcmp(have.data(), want.data(), got);
         bool old_stub = false;
         if (!empty && !cut && !image_nt_off(have.data(), got)) {
             const char *base = strrchr(path, '/');
@@ -1638,8 +1647,9 @@ void tt_builtin_dos_header_wine(uint8_t *b)
 {
     static const char wine_sig[32] = "Wine builtin DLL";
     tt_builtin_dos_header(b);
+    *(uint32_t *)(b + 0x3C) = TT_BUILTIN_NT_OFF_WINE;
     memcpy(b + 0x40, wine_sig, sizeof wine_sig);
-    memset(b + 0x60, 0, TT_BUILTIN_NT_OFF - 0x60);
+    memset(b + 0x60, 0, TT_BUILTIN_NT_OFF_WINE - 0x60);
 }
 
 /* test hook (TITANIA_TEST_HOOKS=1, syscall.exe): the image of the builtin lname written to win_path as start-up writes

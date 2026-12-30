@@ -65,6 +65,43 @@ void *NtCurrentTeb(void)
     fn_t fn = (fn_t)resolve_host(&slot_, "NtCurrentTeb", (void *)&NtCurrentTeb);
     return fn ? fn() : NULL;
 }
+void *RtlGetCurrentPeb(void)
+{
+    uint8_t *teb = (uint8_t *)NtCurrentTeb();
+    return teb ? *(void **)(teb + (sizeof(void *) == 8 ? 0x60u : 0x30u)) : NULL;
+}
+void *PsGetCurrentProcessId(void)
+{
+    uint8_t *teb = (uint8_t *)NtCurrentTeb();
+    return teb ? *(void **)(teb + (sizeof(void *) == 8 ? 0x40u : 0x20u)) : NULL;
+}
+void *PsGetCurrentThreadId(void)
+{
+    uint8_t *teb = (uint8_t *)NtCurrentTeb();
+    return teb ? *(void **)(teb + (sizeof(void *) == 8 ? 0x48u : 0x24u)) : NULL;
+}
+#ifdef __x86_64__
+static NTSTATUS uninit_syscall_dispatch(void) { return 0xC0000002u; }
+__attribute__((used, visibility("hidden"))) void *__tt_syscall_dispatch_target = (void *)uninit_syscall_dispatch;
+void __tt_set_syscall_dispatcher(void *fn)
+{
+    if (fn) __atomic_store_n(&__tt_syscall_dispatch_target, fn, __ATOMIC_RELEASE);
+}
+__asm__(
+    ".pushsection .text\n"
+    ".globl __wine_syscall_dispatcher\n"
+    ".type __wine_syscall_dispatcher,@function\n"
+    "__wine_syscall_dispatcher:\n"
+    "    .cfi_startproc\n"
+    "    .cfi_def_cfa_offset 16\n"
+    "    jmpq *__tt_syscall_dispatch_target(%rip)\n"
+    "    .cfi_endproc\n"
+    ".size __wine_syscall_dispatcher, . - __wine_syscall_dispatcher\n"
+    ".popsection\n"
+);
+#else
+void __wine_syscall_dispatcher(void) {}
+#endif
 unsigned int ntdll_umbstowcs(const char *src, unsigned int srclen, WCHAR *dst, unsigned int dstlen)
 {
     static void *slot_;
@@ -113,9 +150,17 @@ void __wine_main(void) {}
 int __wine_unix_spawnvp(char *const argv[], int wait) { (void)argv; (void)wait; return -1; }
 void __wine_dbg_ftrace(const char *fmt, ...) { (void)fmt; }
 unsigned int wine_server_call(void *r) { (void)r; return 0xC0000002u; }
+NTSTATUS wine_server_alloc_object_attributes(const void *attr, void **ret, unsigned int *ret_len)
+{
+    (void)attr;
+    if (ret) *ret = NULL;
+    if (ret_len) *ret_len = 0;
+    return 0xC0000002u;
+}
 unsigned int wine_server_fd_to_handle(int fd, unsigned int acc, unsigned int attr, void **h) { (void)fd; (void)acc; (void)attr; if (h) *h = NULL; return 0xC0000002u; }
 int wine_server_handle_to_fd(void *h, unsigned int acc, int *fd, unsigned int *opts) { (void)h; (void)acc; if (fd) *fd = -1; if (opts) *opts = 0; return (int)0xC0000002u; }
 int wine_server_send_fd(int fd) { (void)fd; return -1; }
+NTSTATUS ntdll_unmount_device(void *h) { (void)h; return 0xC0000002u; }
 unsigned int KeAddSystemServiceTable(void *f, void *c, unsigned int lim, void *a, unsigned int idx) { (void)f; (void)c; (void)lim; (void)a; (void)idx; return 0; }
 void ntdll_add_syscall_debug_info(unsigned int idx, const char *mod, const char *name) { (void)idx; (void)mod; (void)name; }
 const char *ntdll_get_build_dir(void) { return NULL; }
@@ -171,6 +216,12 @@ STUB_NT(NtAllocateLocallyUniqueId)
 STUB_NT(NtAllocateReserveObject)
 STUB_NT(NtAllocateUuids)
 STUB_NT(NtAllocateVirtualMemoryEx)
+STUB_NT(NtAlpcAcceptConnectPort)
+STUB_NT(NtAlpcConnectPort)
+STUB_NT(NtAlpcCreatePort)
+STUB_NT(NtAlpcDisconnectPort)
+STUB_NT(NtAlpcImpersonateClientOfPort)
+STUB_NT(NtAlpcSendWaitReceivePort)
 STUB_NT(NtAreMappedFilesTheSame)
 STUB_NT(NtAssignProcessToJobObject)
 STUB_NT(NtCallbackReturn)
@@ -271,6 +322,7 @@ STUB_NT(NtOpenKeyEx)
 STUB_NT(NtOpenKeyTransacted)
 STUB_NT(NtOpenKeyTransactedEx)
 STUB_NT(NtOpenMutant)
+STUB_NT(NtOpenPrivateNamespace)
 STUB_NT(NtOpenProcessToken)
 STUB_NT(NtOpenProcessTokenEx)
 STUB_NT(NtOpenSection)
@@ -398,4 +450,6 @@ STUB_NT(NtWriteFile)
 STUB_NT(NtWriteFileGather)
 STUB_NT(NtWriteRequestData)
 STUB_NT(NtWriteVirtualMemory)
+STUB_NT(PsCreateSystemThread)
+STUB_NT(PsTerminateSystemThread)
 STUB_NT(NtYieldExecution)

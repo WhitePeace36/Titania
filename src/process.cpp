@@ -4040,6 +4040,7 @@ static void *win_main_thread(void *p)
         }
     }
     { extern void tt_anticheat_image_ready(bool mapped); tt_anticheat_image_ready(true); }   /* and the process's name: the original thread gives it (anticheat.cpp) */
+    { extern void tt_loader_finish_d3d_vk_check(void); tt_loader_finish_d3d_vk_check(); }    /* deferred DXVK Vulkan probe (EOS startup timing) */
     if (!getenv("TITANIA_SERVICE_LOCKFD")) { extern void tt_fonts_dir_sync(void); tt_fonts_dir_sync(); }   /* after TEB/PEB/EAC dlopen, before Landlock & guest code */
     if (!steam_launcher && !uri_cli_mode) { extern void tt_services_process_start(void); tt_services_process_start(); }   /* the always-running services' svchost.exe, before any program code (services.cpp); not for steam.exe, Steam's launcher, not a program */
     if (!steam_launcher && !uri_cli_mode) { extern void tt_steam_bridge_setup(const char *unix_exe); tt_steam_bridge_setup(exe_path); }   /* src/steam.cpp: before any DllMain or entry point */

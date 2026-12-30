@@ -220,15 +220,24 @@ static void check_image_nt_off_recognition(void)
     DWORD sz2b = get_file_size(path);
     CHECK(sz2b == sizeof badtail, "mangled +0x60 tail Wine header was wrongly overwritten (sz=%lu)", (unsigned long)sz2b);
 
-    /* 3. Foreign Wine DLL ("Wine builtin DLL" at +0x40, e_lfanew = 0x80) -> MUST be rejected (left untouched)! */
+    /* 2c. Wine-signed header with Wine 11 e_lfanew = 0x80 -> ALSO recognized! */
+    uint8_t whdr80[0x400];
+    memcpy(whdr80, whdr, sizeof whdr80);
+    memmove(whdr80 + 0x80, whdr + lf, sizeof whdr80 - lf);
+    ((IMAGE_DOS_HEADER *)whdr80)->e_lfanew = 0x80;
+    CHECK(put_file(path, whdr80, sizeof whdr80), "write wine80 stub hdr");
+    CHECK(iw(path, "kernel32") == 1, "TitaniaImageWriteTest(wine80)");
+    DWORD sz2c = get_file_size(path);
+    CHECK(sz2c == sz1 && sz2c > sizeof whdr80, "wine80 header not recognized by tt_builtin_image_nt_off (sz=%lu)", (unsigned long)sz2c);
+
+    /* 3. Foreign Wine DLL ("Wine builtin DLL" at +0x40, e_lfanew = 0x80, FileAlignment = 0x1000) -> MUST be rejected! */
     uint8_t foreign[0x400];
-    memcpy(foreign, whdr, sizeof foreign);
-    memmove(foreign + 0x80, foreign + lf, 0x300);
-    ((IMAGE_DOS_HEADER *)foreign)->e_lfanew = 0x80;
+    memcpy(foreign, whdr80, sizeof foreign);
+    ((IMAGE_NT_HEADERS *)(foreign + 0x80))->OptionalHeader.FileAlignment = 0x1000;
     CHECK(put_file(path, foreign, sizeof foreign), "write foreign wine hdr");
     CHECK(iw(path, "kernel32") == 1, "TitaniaImageWriteTest(foreign wine)");
     DWORD sz3 = get_file_size(path);
-    CHECK(sz3 == sizeof foreign, "foreign Wine DLL (e_lfanew=0x80) was wrongly overwritten (sz=%lu)", (unsigned long)sz3);
+    CHECK(sz3 == sizeof foreign, "foreign Wine DLL (e_lfanew=0x80, FA=0x1000) was wrongly overwritten (sz=%lu)", (unsigned long)sz3);
 
     /* 4. Wine-signed header with wrong TimeDateStamp -> MUST be rejected! */
     uint8_t badts[0x400];
@@ -270,15 +279,17 @@ int main(int argc, char **argv)
         }
         check_image_nt_off_recognition();
     } else if (strcmp(mode, "--eos-p10") == 0) {
-        static const uint8_t zero_pad[0xF8 - 0x60] = { 0 };
+        static const uint8_t zero_pad[0x80 - 0x60] = { 0 };
         for (int i = 0; i < 3; i++) {
             const uint8_t *b = (const uint8_t *)GetModuleHandleA(core[i]);
             CHECK(b != NULL, "eos-p10: %s NULL", core[i]);
             if (!b) continue;
+            CHECK(((const IMAGE_DOS_HEADER *)b)->e_lfanew == 0x80,
+                  "eos-p10: %s e_lfanew=0x%lx expected 0x80", core[i], (unsigned long)((const IMAGE_DOS_HEADER *)b)->e_lfanew);
             CHECK(memcmp(b + 0x40, k_wine_sig, sizeof k_wine_sig) == 0,
                   "eos-p10: %s+0x40 missing 32-byte Wine builtin DLL signature", core[i]);
             CHECK(memcmp(b + 0x60, zero_pad, sizeof zero_pad) == 0,
-                  "eos-p10: %s+0x60..0xF7 not zeroed (first byte 0x%02x)", core[i], (unsigned)b[0x60]);
+                  "eos-p10: %s+0x60..0x7F not zeroed (first byte 0x%02x)", core[i], (unsigned)b[0x60]);
         }
         if (nt) {
             const uint8_t *nb = (const uint8_t *)nt;

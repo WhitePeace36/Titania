@@ -4218,9 +4218,15 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     if (!kept && !pre) scratch_unmap(plan.mem, plan.scratch);
     return ok;
 }
-/* The NT headers of a builtin's header page (in memory or the file's buffer): always at the offset builtin_headers
- * wrote them to. Never through e_lfanew: the page of a loaded builtin is the program's to change (Topic 578). */
-static inline IMAGE_NT_HEADERS_N *builtin_nt(uint8_t *page0) { return (IMAGE_NT_HEADERS_N *)(void *)(page0 + TT_BUILTIN_NT_OFF); }
+/* The NT headers of a builtin's header page (in memory or the file's buffer): always at TT_BUILTIN_NT_OFF_WINE (0x80)
+ * or TT_BUILTIN_NT_OFF (0xF8), never an arbitrary guest-controlled offset (Topic 578). */
+static inline uint32_t builtin_nt_off(const uint8_t *page0)
+{
+    uint32_t lf = 0;
+    memcpy(&lf, page0 + 0x3C, 4);
+    return lf == TT_BUILTIN_NT_OFF_WINE ? TT_BUILTIN_NT_OFF_WINE : TT_BUILTIN_NT_OFF;
+}
+static inline IMAGE_NT_HEADERS_N *builtin_nt(uint8_t *page0) { return (IMAGE_NT_HEADERS_N *)(void *)(page0 + builtin_nt_off(page0)); }
 enum { BUILTIN_MAX_SECTIONS = 8 };   /* builtin_headers writes at most six */
 static_assert(TT_BUILTIN_NT_OFF + sizeof(IMAGE_NT_HEADERS_N) + BUILTIN_MAX_SECTIONS * sizeof(IMAGE_SECTION_HEADER) <= 0x400,
               "a builtin's headers fit the first 0x400 bytes of its header page");
@@ -5950,7 +5956,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
     }
 
     if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
-    memcpy(p_hdr, hdr, 0x1000u);
+    if (memcmp(p_hdr, hdr, 0x1000u) != 0) memcpy(p_hdr, hdr, 0x1000u);
     if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
     mprotect(p_hdr, 0x1000u, PROT_READ);
     for (int i = 0; i < nsecs; i++) {
@@ -6206,7 +6212,7 @@ void tt_ldr_eos_restore(void)
     }
     g_eos_ldr_snap.active = false;
 }
-void tt_builtin_file_back_base_dlls(void)
+void tt_builtin_file_back_base_dlls_cb(void (*after_dll)(const char *, void *), void *ctx)
 {
     struct EosRestoreGuard { ~EosRestoreGuard() { tt_ldr_eos_restore(); } } restore_guard;
     for (const char *n : { "ntdll", "kernel32", "kernelbase", "win32u", "user32", "gdi32" }) {
@@ -6219,14 +6225,23 @@ void tt_builtin_file_back_base_dlls(void)
         tt::module_loc loc = tt::with_module_by_name(n, [](tt_module *m) {
             return (m && m->builtin) ? tt::locate_module_locked(m) : tt::module_loc{};
         });
-        if (!loc.found) continue;
-        /* the layout the module was built with, never re-read from its header page (the program's to change) */
-        lazy_dir *ld = nullptr;
-        for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc && !ld; i++)
-            if (lazy_dir_at(i).base == loc.base) ld = &lazy_dir_at(i);
-        if (ld) file_back_one_dll(*ld, loc.name, loc.size, /*published=*/true);
+        if (loc.found) {
+            /* the layout the module was built with, never re-read from its header page (the program's to change) */
+            lazy_dir *ld = nullptr;
+            for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc && !ld; i++)
+                if (lazy_dir_at(i).base == loc.base) ld = &lazy_dir_at(i);
+            if (ld) file_back_one_dll(*ld, loc.name, loc.size, /*published=*/true);
+        }
+        if (after_dll && (!strcmp(n, "kernel32") || !strcmp(n, "kernelbase"))) {
+            if (g_eos_ldr_snap.active) {
+                if (!strcmp(n, "kernel32")) eos_ldr_set_stage(3);
+                else tt_ldr_eos_restore();
+            }
+            after_dll(n, ctx);
+        }
     }
 }
+void tt_builtin_file_back_base_dlls(void) { tt_builtin_file_back_base_dlls_cb(nullptr, nullptr); }
 #endif
 
 #ifdef __x86_64__
@@ -6833,7 +6848,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     if (dir) mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE);
     extern bool tt_anticheat_eos_game(void);
     const bool wine_sig = tt_anticheat_eos_game() && is_core_wine_dll(lname_noext);
-    builtin_headers(m->base, lname_noext, L, (uintptr_t)m->base, wine_sig);
+    /* Wine leaves OptionalHeader.ImageBase == 0x180000000 untouched from disk for core DLLs (matching virtual.c). */
+    builtin_headers(m->base, lname_noext, L, (TT_64 && wine_sig) ? preferred_base : (uintptr_t)m->base, wine_sig);
     if (dir) {
         if (!L.nt_body) m->entry = m->base + (L.thunk_end - LAZY_THUNK);
         else if (wine_sig) m->entry = m->base + (L.nt_body_rva + NT_BODY_DLLMAIN_OFF);
@@ -7179,8 +7195,12 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     char wp[MAX_PATH];
     /* Win11 26100 reports C:\windows\system32\... for system DLLs even in WoW64 processes (kernel32:module/loader/toolhelp). */
     extern bool tt_builtin_in_wbem(const char *lname);   /* builtin_programs.cpp: WMI's in system32\wbem, as on Windows */
-    /* upper case on Windows (GetModuleBaseName, the PEB's loader list) */
-    if (!spelling) spelling = !strcmp(m->name, "kernel32.dll") ? "KERNEL32.DLL" : !strcmp(m->name, "kernelbase.dll") ? "KERNELBASE.dll" : m->name;
+    /* upper case on Windows (GetModuleBaseName, the PEB's loader list); Wine/Proton keeps lowercase on EOS */
+    if (!spelling) {
+        extern bool tt_anticheat_eos_game(void);
+        if (tt_anticheat_eos_game()) spelling = m->name;
+        else spelling = !strcmp(m->name, "kernel32.dll") ? "KERNEL32.DLL" : !strcmp(m->name, "kernelbase.dll") ? "KERNELBASE.dll" : m->name;
+    }
     if (cc6) comctl32_v6_win_path(wp, sizeof wp);
     else snprintf(wp, sizeof wp, "C:\\windows\\system32\\%s%s",
                   tt_builtin_in_wbem(mod_stem) ? "wbem\\" : "", spelling);
@@ -8351,7 +8371,7 @@ static bool check_exe_local_redirect(const char *name, bool known, bool from_api
     return file_exists_ci(g_exe_app_dir.c_str(), bn, out, outsz) && is_reg(out);
 }
 
-static void d3d_without_device(tt_module *m);   /* below, at steam_redirect */
+static void d3d_without_device(tt_module *m, bool need_mprotect = false);   /* below, at steam_redirect */
 tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency, const tt_load_call_save *call_save)
 {
     DWORD dummy; if (!err) err = &dummy;
@@ -10392,7 +10412,8 @@ static WINAPI void *no_d3d(UINT) { return nullptr; }
 static WINAPI LONG no_d3d9ex(UINT, void **out) { if (out) *out = nullptr; return (LONG)0x8876086A; }   /* D3DERR_NOTAVAILABLE */
 static WINAPI LONG no_dxgi(const void */*riid*/, void **out) { if (out) *out = nullptr; return (LONG)0x80004005; }   /* what DXVK's first call says */
 static WINAPI LONG no_dxgi2(UINT, const void */*riid*/, void **out) { if (out) *out = nullptr; return (LONG)0x80004005; }
-static void d3d_without_device(tt_module *m)
+static bool deferred_d3d_vk_check;
+static void d3d_without_device(tt_module *m, bool need_mprotect)
 {
     /* needs: DXVK goes to Vulkan, its d3d8.dll to d3d9.dll. A DLL without that text (SwiftShader) can do without a card */
     static const struct { const char *dll, *name; void *fn; const char *needs; } entry[] = {
@@ -10401,14 +10422,43 @@ static void d3d_without_device(tt_module *m)
         { "dxgi.dll", "CreateDXGIFactory", (void *)no_dxgi, "winevulkan.dll" }, { "dxgi.dll", "CreateDXGIFactory1", (void *)no_dxgi, "winevulkan.dll" },
         { "dxgi.dll", "CreateDXGIFactory2", (void *)no_dxgi2, "winevulkan.dll" },
     };
+    extern bool tt_anticheat_eos_game(void);
+    extern bool tt_anticheat_game_named(void);
     for (const auto &e : entry) {
         if (strcmp(m->name, e.dll)) continue;
-        if (tt_vk_seen_device() || !memmem(m->base, m->size, e.needs, strlen(e.needs)) || tt_vk_has_device()) return;
+        if (tt_vk_seen_device() || !memmem(m->base, m->size, e.needs, strlen(e.needs))) return;
+        if (!need_mprotect && tt_anticheat_eos_game() && !tt_anticheat_game_named()) {
+            __atomic_store_n(&deferred_d3d_vk_check, true, __ATOMIC_RELEASE);
+            return;
+        }
+        if (tt_vk_has_device()) return;
         static int said;
         if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
             tt_log("Direct3D is not available: the %s-bit Vulkan driver of your graphics card is missing or finds no card\n", TT_64 ? "64" : "32");
         uint8_t *at = (uint8_t *)find_export(m, e.name, 0, 0);
-        if (at && rva_in(m->size, (uint64_t)(at - m->base), 12)) jump_to(at, e.fn);
+        if (at && rva_in(m->size, (uint64_t)(at - m->base), 12)) {
+            if (need_mprotect) {
+                uintptr_t pg = (uintptr_t)at & ~(uintptr_t)0xFFF;
+                size_t span = (((uintptr_t)at + 12 + 0xFFF) & ~(uintptr_t)0xFFF) - pg;
+                if (mprotect((void *)pg, span, PROT_READ | PROT_WRITE) == 0) {
+                    jump_to(at, e.fn);
+                    __builtin___clear_cache((char *)at, (char *)at + 12);
+                    mprotect((void *)pg, span, PROT_READ | PROT_EXEC);
+                }
+            } else {
+                jump_to(at, e.fn);
+            }
+        }
+    }
+}
+void tt_loader_finish_d3d_vk_check(void)
+{
+    if (!__atomic_exchange_n(&deferred_d3d_vk_check, false, __ATOMIC_ACQ_REL)) return;
+    if (tt_vk_seen_device() || tt_vk_has_device()) return;
+    for (const char *dll : { "d3d8.dll", "d3d9.dll", "dxgi.dll" }) {
+        tt::with_module_by_name(dll, [](tt_module *m) {
+            if (m && !m->builtin && !m->exe_as_library) d3d_without_device(m, /*need_mprotect=*/true);
+        });
     }
 }
 

@@ -518,26 +518,32 @@ static int sud_probe_prctl(uintptr_t lo, size_t len)
 #ifdef __x86_64__
 /* ---- the stubs (x86-64) ---- */
 static const uintptr_t TABLE_PAGE = 0x7FFE1000;
+static const uintptr_t NT_TABLE_PAGE = TABLE_PAGE + 0x1000;
 static bool stubs_on, stubs_native, sud_on;
 bool tt_syscall_stubs_active(void) { return stubs_on; }
 bool tt_syscall_stubs_native(void) { return stubs_native; }
-/* the table: one pointer per number of both tables (win32u's at 8 * (W32_BASE + i)), inside KUSER_SHARED_DATA's 64 KiB */
+/* 0x7FFE1000 holds the Wine 11 syscall dispatcher pointer (`call [0x7FFE1000]; ret`); ntdll's dispatch table sits
+ * at 0x7FFE2000 (1 page) and win32u's at 0x7FFE9000 (8 * W32_BASE from TABLE_PAGE), all inside KUSER_SHARED_DATA's 64 KiB. */
 static const size_t TABLE_SPAN = (8 * (W32_BASE + NW32) + 0xFFF) & ~(size_t)0xFFF;
+static const size_t NT_TABLE_OFF = 0x1000;
 static const size_t W32_TABLE_OFF = 8 * W32_BASE;
 static const size_t W32_TABLE_SPAN = (8 * NW32 + 0xFFF) & ~(size_t)0xFFF;
-static const uint32_t DISPATCH_SLOT = (uint32_t)(TABLE_PAGE + W32_TABLE_OFF - 8);
+static const uint32_t DISPATCH_SLOT = (uint32_t)TABLE_PAGE;
 static_assert((W32_TABLE_OFF & 0xFFF) == 0 && W32_TABLE_OFF + W32_TABLE_SPAN == TABLE_SPAN, "win32u table pages are page-aligned");
 static_assert(TABLE_PAGE + TABLE_SPAN <= 0x7FFF0000, "the table stays inside the 64 KiB at 0x7FFE0000");
-static_assert(NSYS < W32_BASE - 1, "dispatch slot stays disjoint from ntdll and win32u tables");
+static_assert(8 * NSYS <= 0x1000 && NT_TABLE_OFF + 0x1000 <= W32_TABLE_OFF, "ntdll table stays disjoint from 0x7FFE1000 and win32u");
 extern "C" char tt_syscall_fast_dispatch[];
 __asm__(".pushsection .text\n"
         ".globl tt_syscall_fast_dispatch\n.hidden tt_syscall_fast_dispatch\n.type tt_syscall_fast_dispatch,@function\n"
         "tt_syscall_fast_dispatch:\n"
-        "    .cfi_startproc\n"                  /* (a thread stopped here is shown where the call came from) */
+        "    .cfi_startproc\n"                  /* entered via `call [0x7FFE1000]` (+8 return addr on stack) */
+        "    .cfi_def_cfa_offset 16\n"
+        "    leaq 8(%rsp), %rsp\n"              /* pop stub+0x1F return addr without touching RFLAGS */
+        "    .cfi_def_cfa_offset 8\n"
         "    andl $0x1FFF, %eax\n"              /* as tt_sud_nt_entry: the kernel looks at bits 0-12 */
         "    cmpl tt_nt_syscall_count(%rip), %eax\n"
         "    jae 1f\n"
-        "    jmpq *0x7FFE1000(,%rax,8)\n"
+        "    jmpq *0x7FFE2000(,%rax,8)\n"
         "1:  cmpl $0x1000, %eax\n"
         "    jb 2f\n"
         "    cmpl tt_w32_syscall_end(%rip), %eax\n"
@@ -575,12 +581,10 @@ void tt_syscall_write_stubs(int set, uint8_t *at)
             if (w32 || sc_list[i].stub) { memcpy(s, head_win, 32); memcpy(s + 4, &n, 4); }
             else { memcpy(s, plain_win, sizeof plain_win); memcpy(s + 4, &n, 4); }
         } else {
+            /* Wine 11 exact 32-byte stub: `call qword ptr [0x7FFE1000]; ret` (dispatcher inside ntdll.so on EOS). */
             static const uint8_t head[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
-                                            0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x24, 0x25, 0, 0, 0, 0, 0xC3 };
-            static const uint8_t plain[] = { 0xB8, 0, 0, 0, 0, 0xFF, 0x24, 0x25, 0, 0, 0, 0 };
-            uint32_t slot = (uint32_t)(TABLE_PAGE + 8 * n);
-            if (w32 || sc_list[i].stub) { memcpy(s, head, 32); memcpy(s + 4, &n, 4); memcpy(s + 27, &DISPATCH_SLOT, 4); }
-            else { memcpy(s, plain, sizeof plain); memcpy(s + 1, &n, 4); memcpy(s + 8, &slot, 4); }
+                                            0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x14, 0x25, 0, 0, 0, 0, 0xC3 };
+            memcpy(s, head, 32); memcpy(s + 4, &n, 4); memcpy(s + 27, &DISPATCH_SLOT, 4);
         }
     }
 }
@@ -604,11 +608,8 @@ bool tt_syscall_stub_unchanged(const void *fn, const char *name)
         else { memcpy(exp, plain_win, sizeof plain_win); memcpy(exp + 4, &n, 4); }
     } else {
         static const uint8_t head[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
-                                        0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x24, 0x25, 0, 0, 0, 0, 0xC3 };
-        static const uint8_t plain[] = { 0xB8, 0, 0, 0, 0, 0xFF, 0x24, 0x25, 0, 0, 0, 0 };
-        uint32_t slot = (uint32_t)(TABLE_PAGE + 8 * n);
-        if (sc_list[n].stub) { memcpy(exp, head, 32); memcpy(exp + 4, &n, 4); memcpy(exp + 27, &DISPATCH_SLOT, 4); }
-        else { memcpy(exp, plain, sizeof plain); memcpy(exp + 1, &n, 4); memcpy(exp + 8, &slot, 4); }
+                                        0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x14, 0x25, 0, 0, 0, 0, 0xC3 };
+        memcpy(exp, head, 32); memcpy(exp + 4, &n, 4); memcpy(exp + 27, &DISPATCH_SLOT, 4);
     }
     return memcmp(fn, exp, 32) == 0;
 }
@@ -681,15 +682,29 @@ static void stubs_init(void)
         return;
     }
     void **t = (void **)p;
+    void **nt_t = (void **)((uint8_t *)p + NT_TABLE_OFF);
     extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);   /* TITANIA_RELAY=1: through the relay */
     for (unsigned i = 0; i < NSYS; i++)
-        t[i] = tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub;
-    t[W32_BASE - 1] = (void *)tt_syscall_fast_dispatch;
+        nt_t[i] = tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub;
+    extern void *tt_unixlib_syscall_dispatcher(void);
+    void *disp = tt_unixlib_syscall_dispatcher();
+    t[0] = disp ? disp : (void *)tt_syscall_fast_dispatch;
     mprotect(p, TABLE_SPAN, PROT_READ);
     if (!tt_kuser_reserved) tt_vm_hide_range(p, TABLE_SPAN);   /* when tt_kuser_reserved, tt_kuser_init() already hid [0x7FFE1000, 0x7FFF0000) */
     tt_kuser_put32(0x308, 1);   /* SystemCall: the stubs take the jne */
     unnamed_register();
     stubs_on = true;
+}
+void tt_syscall_update_dispatcher(void *fn)
+{
+    if (!fn || !stubs_on || stubs_native) return;
+    pthread_mutex_lock(&table_lock);
+    void **t = (void **)TABLE_PAGE;
+    if (mprotect(t, 0x1000, PROT_READ | PROT_WRITE) == 0) {
+        __atomic_store_n(&t[0], fn, __ATOMIC_RELEASE);
+        mprotect(t, 0x1000, PROT_READ);
+    }
+    pthread_mutex_unlock(&table_lock);
 }
 /* populate win32u's table pages once (called under w32_init_lock from tt_win32u_init) */
 static void w32_fill_table_pages(void)
@@ -726,13 +741,14 @@ bool tt_syscall_instrument(bool on)
     extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);
     pthread_mutex_lock(&table_lock);
     void **t = (void **)TABLE_PAGE;
-    if (mprotect(t, 0x1000, PROT_READ | PROT_WRITE)) { pthread_mutex_unlock(&table_lock); return false; }
+    void **nt_t = (void **)NT_TABLE_PAGE;
+    if (mprotect(nt_t, 0x1000, PROT_READ | PROT_WRITE)) { pthread_mutex_unlock(&table_lock); return false; }
     for (unsigned i = 0; i < NSYS; i++) {
         if (!sc_list[i].stub || !strcmp(sc_list[i].name, "NtContinue")) continue;
         void *plain = tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub;
-        __atomic_store_n(&t[i], on ? (void *)tt_instr_nt_entry : plain, __ATOMIC_RELEASE);
+        __atomic_store_n(&nt_t[i], on ? (void *)tt_instr_nt_entry : plain, __ATOMIC_RELEASE);
     }
-    mprotect(t, 0x1000, PROT_READ);
+    mprotect(nt_t, 0x1000, PROT_READ);
     if (w32_table_filled) {
         if (!mprotect(t + W32_BASE, W32_TABLE_SPAN, PROT_READ | PROT_WRITE)) {
             for (unsigned i = 0; i < NW32; i++) {
@@ -1597,8 +1613,12 @@ bool tt_syscall_step_stub(void *ucv)
     if (n < NSYS) { if (!sc_list[n].stub) return false; base = tt_ntdll_stubs(); }
     else if (n >= W32_BASE && n - W32_BASE < NW32) { idx = n - W32_BASE; base = __atomic_load_n(&tt_instr_w32_stub_base, __ATOMIC_ACQUIRE); }
     else return false;
-    if (!base || ((void *)g[REG_RIP] != (void *)tt_syscall_fast_dispatch &&
-                  __atomic_load_n(&((void **)TABLE_PAGE)[n], __ATOMIC_ACQUIRE) != (void *)g[REG_RIP])) return false;
+    void *disp = __atomic_load_n(&((void **)TABLE_PAGE)[0], __ATOMIC_ACQUIRE);
+    void *entry = n < NSYS ? __atomic_load_n(&((void **)NT_TABLE_PAGE)[n], __ATOMIC_ACQUIRE)
+                           : __atomic_load_n(&((void **)TABLE_PAGE)[n], __ATOMIC_ACQUIRE);
+    bool via_call = ((void *)g[REG_RIP] == (void *)tt_syscall_fast_dispatch || (disp && (void *)g[REG_RIP] == disp));
+    if (!base || (!via_call && entry != (void *)g[REG_RIP])) return false;
+    if (via_call) g[REG_RSP] += 8;   /* pop stub+0x1F return addr pushed by `call [0x7FFE1000]` */
     tt_syscall_redirect(ucv, (uintptr_t)base + 32u * idx + 0x14, false);
     return true;
 }

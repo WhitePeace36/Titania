@@ -230,16 +230,30 @@ const char *tt_runtime_binary_path(void)
     }();
     return path.c_str();
 }
+#ifdef __x86_64__
+extern "C" char tt_syscall_fast_dispatch[];
+extern void tt_syscall_update_dispatcher(void *fn);
+#endif
 namespace {
 using ntdll_mmap_fn = void *(*)(void *, size_t, int, int, int, off_t);
 int shim_state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */
 void *shim_handle;                   /* dlopen handle for ntdll.so (under libs_lock) */
 ntdll_mmap_fn shim_mmap_fn;          /* __tt_ntdll_mmap resolved from shim_handle */
+void *shim_syscall_dispatcher;       /* __wine_syscall_dispatcher inside ntdll.so */
 void record_shim(void *h)
 {
     shim_handle = h;
     auto fn = (ntdll_mmap_fn)dlsym(h, "__tt_ntdll_mmap");
     __atomic_store_n(&shim_mmap_fn, fn, __ATOMIC_RELEASE);
+#ifdef __x86_64__
+    if (auto set_disp = (void (*)(void *))dlsym(h, "__tt_set_syscall_dispatcher")) {
+        set_disp((void *)tt_syscall_fast_dispatch);
+        if (void *disp = dlsym(h, "__wine_syscall_dispatcher")) {
+            __atomic_store_n(&shim_syscall_dispatcher, disp, __ATOMIC_RELEASE);
+            tt_syscall_update_dispatcher(disp);
+        }
+    }
+#endif
     shim_state = 1;
 }
 bool load_shim()
@@ -274,6 +288,10 @@ void tt_unixlib_preload_shim()
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t)
 {
     return __atomic_load_n(&shim_mmap_fn, __ATOMIC_ACQUIRE);
+}
+void *tt_unixlib_syscall_dispatcher(void)
+{
+    return __atomic_load_n(&shim_syscall_dispatcher, __ATOMIC_ACQUIRE);
 }
 namespace {
 
@@ -493,7 +511,15 @@ static NTSTATUS WINAPI wine_syscall_dispatcher_stub(void) { return ST_NOT_IMPLEM
 static void *syscall_dispatcher_ptr = (void *)wine_syscall_dispatcher_stub;   /* ntdll!__wine_syscall_dispatcher */
 static UINT64 unixlib_handle_val = (UINT64)(uintptr_t)&ntdll_unixlib_sentinel;   /* ntdll!__wine_unixlib_handle */
 void *tt_unix_call_dispatcher_fn(void) { return (void *)unix_call_dispatcher; }
-void *tt_wine_syscall_dispatcher_fn(void) { return (void *)wine_syscall_dispatcher_stub; }
+void *tt_wine_syscall_dispatcher_fn(void)
+{
+#ifdef __x86_64__
+    if (void *fn = __atomic_load_n(&shim_syscall_dispatcher, __ATOMIC_ACQUIRE)) return fn;
+    return (void *)tt_syscall_fast_dispatch;
+#else
+    return (void *)wine_syscall_dispatcher_stub;
+#endif
+}
 UINT64 tt_wine_ntdll_unixlib_handle(void) { return (UINT64)(uintptr_t)&ntdll_unixlib_sentinel; }
 extern "C" void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp)
 {

@@ -24137,3 +24137,18 @@ src/process_env.cpp                   ^test_h50_p1_abi5_tail_1440\b
 src/user32_misc.cpp                   ^test_h50_p1_abi5_tail_1440\b
 src/ws2_32_ext.cpp                    ^test_h50_p1_abi5_tail_1440\b
 tests/test_h50_p1_abi5_tail_1440.c    ^test_h50_p1_abi5_tail_1440\b
+
+# test_p0_bodycam_eac_p11_1440: BODYCAM-EAC-P11 (ntdll.so BIND_NOW/no-PLT + 14 Wine 11 exports + __wine_syscall_dispatcher, e_lfanew=0x80 + ImageBase=0x180000000, call [0x7FFE1000] stubs, dlopen(kernel32.so) order, d3d vk-probe deferral, kuser/proclist raw SYS_mmap)
+Makefile                              ^test_p0_bodycam_eac_p11_1440\b
+src/ntdll_so.c                        ^test_p0_bodycam_eac_p11_1440\b
+src/unixlib.cpp                       ^test_p0_bodycam_eac_p11_1440\b
+src/syscall.cpp                       ^test_p0_bodycam_eac_p11_1440\b
+src/builtin_image.h                   ^test_p0_bodycam_eac_p11_1440\b
+src/builtin_programs.cpp              ^test_p0_bodycam_eac_p11_1440\b
+src/loader.cpp                        ^test_p0_bodycam_eac_p11_1440\b
+src/anticheat.cpp                     ^test_p0_bodycam_eac_p11_1440\b
+src/process.cpp                       ^test_p0_bodycam_eac_p11_1440\b
+src/kuser.cpp                         ^test_p0_bodycam_eac_p11_1440\b
+src/proclist.cpp                      ^test_p0_bodycam_eac_p11_1440\b
+tests/anticheat_unix.c                ^test_p0_bodycam_eac_p11_1440\b
+tests/test_p0_bodycam_eac_p11_1440.c  ^test_p0_bodycam_eac_p11_1440\b

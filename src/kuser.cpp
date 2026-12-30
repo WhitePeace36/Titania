@@ -754,8 +754,15 @@ void tt_kuser_init(void)
     if (reserved) tt_vm_hide_range((void *)(KUSER + 4096), 0xF000);   /* hide the 60 KiB PROT_NONE tail [0x7FFE1000, 0x7FFF0000) */
     int fd = memfd_create("titania-kuser", MFD_CLOEXEC);
     if (fd < 0 || !tt_fd_fill(fd, 4096)) { if (fd >= 0) close(fd); if (reserved) tt_vm_hide_range((void *)KUSER, 4096); return; }
-    void *ro = mmap((void *)KUSER, 4096, PROT_READ, MAP_SHARED | (reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE), fd, 0);
-    rw = (uint8_t *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    auto kmap = [](void *a, size_t n, int p, int f, int mfd, off_t o) -> void * {
+#ifdef __x86_64__
+        extern bool tt_anticheat_eos_game(void);
+        if (tt_anticheat_eos_game()) return (void *)syscall(SYS_mmap, a, n, p, f, mfd, o);
+#endif
+        return mmap(a, n, p, f, mfd, o);
+    };
+    void *ro = kmap((void *)KUSER, 4096, PROT_READ, MAP_SHARED | (reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE), fd, 0);
+    rw = (uint8_t *)kmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (ro != (void *)KUSER || rw == MAP_FAILED) {
         TT_TRACE("KUSER_SHARED_DATA: 0x7FFE0000 not available\n");

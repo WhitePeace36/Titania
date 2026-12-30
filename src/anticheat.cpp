@@ -942,14 +942,16 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             extern void tt_vm_release_eos_windows(void);   /* kernel32_vm.cpp */
             tt_vm_release_eos_windows();
         }
-        extern void tt_builtin_file_back_base_dlls(void);   /* loader.cpp */
-        tt_builtin_file_back_base_dlls();
+        extern void tt_builtin_file_back_base_dlls_cb(void (*after_dll)(const char *, void *), void *ctx);   /* loader.cpp */
+        auto after_core_dll = [](const char *n, void *ctx) {
+            const std::string *dir = (const std::string *)ctx;
+            if (!dir || dir->empty()) return;
+            std::string so = *dir + "/" + n + ".so";
+            if (void *h = dlopen(so.c_str(), RTLD_NOW)) dlclose(h);
+        };
+        tt_builtin_file_back_base_dlls_cb(gs_borrowed ? +after_core_dll : nullptr, &udir);
         tt_ldr_eos_restore();
         if (gs_borrowed) {
-            for (const char *n : { "kernel32", "kernelbase" }) {
-                std::string so = udir + "/" + n + ".so";
-                if (void *h = dlopen(so.c_str(), RTLD_NOW)) dlclose(h);
-            }
             uint8_t *teb = (uint8_t *)game_main_teb;
             *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR)) = saved_tid;
             *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR)) = saved_real_tid;

@@ -418,12 +418,20 @@ bool tt_proclist_own_handle_table(tt_handle_table *out)
     *out = p->table;
     return true;
 }
+static void *proclist_mmap(void *a, size_t n, int p, int f, int fd, off_t o)
+{
+#ifdef __x86_64__
+    extern bool tt_anticheat_eos_game(void);
+    if (tt_anticheat_eos_game()) return (void *)syscall(SYS_mmap, a, n, p, f, fd, o);
+#endif
+    return mmap(a, n, p, f, fd, o);
+}
 static void publish_page(const std::string &f)
 {
     std::string path = f + ".t";
     unlink(path.c_str());
     int fd = tt_open_eintr(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    void *m = fd >= 0 && tt_fd_fill(fd, sizeof(tt_proc_page)) ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    void *m = fd >= 0 && tt_fd_fill(fd, sizeof(tt_proc_page)) ? proclist_mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     if (m == MAP_FAILED) TT_TRACE("process list: %s: %s\n", path.c_str(), strerror(errno));
     if (fd >= 0) close(fd);
     if (m == MAP_FAILED) { if (fd >= 0) unlink(path.c_str()); return; }
@@ -771,7 +779,7 @@ page_ref map_page(DWORD pid, uint64_t start, int *err = nullptr)
     struct stat st;
     void *m = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)offsetof(tt_proc_page, ended) &&
               tt_fd_fill(fd, (size_t)std::min<off_t>(st.st_size, (off_t)sizeof(tt_proc_page)))
-              ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;   /* (written: the exit code) */
+              ? proclist_mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;   /* (written: the exit code) */
     const int se = errno;
     close(fd);
     if (m == MAP_FAILED) { if (err) *err = se; return nullptr; }
