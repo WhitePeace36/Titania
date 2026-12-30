@@ -453,8 +453,11 @@ HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32
 }
 
 /* run: the caller's own copy, since the font face may be the program's and change the run it gave us */
-static HRESULT dwrite_run_advances_into(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, TryVec<FLOAT> &adv)
+static HRESULT dwrite_run_advances_into(const DWRITE_GLYPH_RUN_ *app_run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, TryVec<FLOAT> &adv)
 {
+    DWRITE_GLYPH_RUN_ own{};
+    if (!app_run || !tt_probe_peek_copy(&own, app_run, sizeof own)) return E_INVALIDARG;
+    const DWRITE_GLYPH_RUN_ *run = &own;
     if (!tt_probe_com_iface(run->fontFace, 3, true)) return E_INVALIDARG;
     void *p = nullptr;
     GUID giid = IID_IDWriteFontFace1;
@@ -470,18 +473,17 @@ static HRESULT dwrite_run_advances_into(const DWRITE_GLYPH_RUN_ *run, int measur
     tt::CallRefs refs;
     refs.hold(face, [](void *x) { tt::AppCall app; ((tt::IUnknown *)x)->Release(); });
     UINT32 n = run->glyphCount;
+    const UINT16 *src_indices = run->glyphIndices;
     size_t u_bytes = 0, i_bytes = 0;
     if (n && (!tt::checked_mul((size_t)n, sizeof(INT32), &u_bytes) || !tt::checked_mul((size_t)n, sizeof(UINT16), &i_bytes)))
         return E_OUTOFMEMORY;
-    if (n && run->glyphIndices && !tt_mem_readable(run->glyphIndices, i_bytes))
-        return E_INVALIDARG;
     auto *g_units = n ? (INT32 *)tt_heap_alloc(u_bytes, true) : nullptr;
     if (n && !g_units) return E_OUTOFMEMORY;
     tt::UnwindUndo u_undo(g_units, [](void *x) { if (x) tt_heap_free(x); });
-    auto *g_indices = (n && run->glyphIndices) ? (UINT16 *)tt_heap_alloc(i_bytes, false) : nullptr;
-    if (n && run->glyphIndices && !g_indices) { u_undo.end(); tt_heap_free(g_units); return E_OUTOFMEMORY; }
+    auto *g_indices = (n && src_indices) ? (UINT16 *)tt_heap_alloc(i_bytes, false) : nullptr;
+    if (n && src_indices && !g_indices) { u_undo.end(); tt_heap_free(g_units); return E_OUTOFMEMORY; }
     tt::UnwindUndo i_undo(g_indices, [](void *x) { if (x) tt_heap_free(x); });
-    if (g_indices && !tt_peek_copy(g_indices, run->glyphIndices, i_bytes)) {
+    if (g_indices && !tt_probe_peek_copy(g_indices, src_indices, i_bytes)) {
         i_undo.end(); tt_heap_free(g_indices);
         u_undo.end(); tt_heap_free(g_units);
         return E_INVALIDARG;

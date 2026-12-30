@@ -614,8 +614,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         return ::tt_shell32_create_item_for_path(f.c_str(), *g, ppv);
     }
     virtual HRESULT WINAPI Item(int idx, void **ppidl) {
-        if (!ppidl || !tt_mem_writable(ppidl, sizeof *ppidl)) return E_POINTER;
-        *ppidl = nullptr;
+        if (!ppidl || !tt_mem_writable(ppidl, sizeof *ppidl) || !tt_poke_zero(ppidl, sizeof *ppidl)) return E_POINTER;
         ensure_entries();
         wstr path;
         {
@@ -625,8 +624,10 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         }
         auto ilc = (void *(WINAPI *)(const WCHAR *))tt_builtin_lookup("shell32", "ILCreateFromPathW");
         if (!ilc) return E_FAIL;
-        *ppidl = ilc(path.c_str());
-        return *ppidl ? S_OK : E_OUTOFMEMORY;
+        void *pidl = ilc(path.c_str());
+        if (!pidl) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(ppidl, &pidl, sizeof pidl)) { tt_CoTaskMemFree(pidl); return E_POINTER; }
+        return S_OK;
     }
     virtual HRESULT WINAPI ItemCount(UINT flags, int *n) {
         if (!n || !tt_mem_writable(n, sizeof *n)) return E_POINTER;
@@ -819,8 +820,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         return found >= 0 ? S_OK : E_FAIL;
     }
     virtual HRESULT WINAPI GetSelection(BOOL none_implies_folder, void **array) {
-        if (!array || !tt_mem_writable(array, sizeof *array)) return E_POINTER;
-        *array = nullptr;
+        if (!array || !tt_mem_writable(array, sizeof *array) || !tt_poke_zero(array, sizeof *array)) return E_POINTER;
         ensure_entries();
         std::vector<wstr> paths;
         {
@@ -833,8 +833,10 @@ struct MinFolderView2_cd final : public tt::IUnknown {
                 return E_FAIL;
             }
         }
-        *array = ::tt_shell32_array_for_paths(paths);
-        return *array ? S_OK : E_OUTOFMEMORY;
+        void *arr = ::tt_shell32_array_for_paths(paths);
+        if (!arr) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(array, &arr, sizeof arr)) { static_cast<tt::IUnknown *>(arr)->Release(); return E_POINTER; }
+        return S_OK;
     }
     virtual HRESULT WINAPI GetSelectionState(const void *, DWORD *f) { if (!f || !tt_mem_writable(f, sizeof *f)) return E_POINTER; *f = 0; return S_OK; }
     virtual HRESULT WINAPI InvokeVerbOnSelection(const char *) { tt::ScopedLock l(mu); return selected.empty() ? S_FALSE : S_OK; }
@@ -2955,11 +2957,12 @@ public:
     }
     HRESULT WINAPI GetFileName(WCHAR **name) override
     {
-        if (!name || !tt_mem_writable(name, sizeof(*name))) return E_INVALIDARG;
-        *name = nullptr;
+        if (!name || !tt_mem_writable(name, sizeof(*name)) || !tt_poke_zero(name, sizeof(*name))) return E_INVALIDARG;
         if (!has_name_) return E_FAIL;
-        *name = co_str(name_);
-        return *name ? S_OK : E_OUTOFMEMORY;
+        WCHAR *out = co_str(name_);
+        if (!out) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(name, &out, sizeof out)) { tt_CoTaskMemFree(out); return E_INVALIDARG; }
+        return S_OK;
     }
     HRESULT WINAPI SetTitle(const WCHAR *title) override
     {
@@ -3116,8 +3119,7 @@ public:
     HRESULT WINAPI GetEditBoxText(DWORD id, WCHAR **text) override
     {
         tt_undo_left();
-        if (!text || !tt_mem_writable(text, sizeof(*text))) return E_POINTER;
-        *text = nullptr;
+        if (!text || !tt_mem_writable(text, sizeof(*text)) || !tt_poke_zero(text, sizeof(*text))) return E_POINTER;
         auto it = ctrls_.find(id);
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind != CtrlKind::EditBox) return E_NOINTERFACE;
@@ -3134,8 +3136,10 @@ public:
                 }
             }
         }
-        *text = co_str(it->second.text);
-        return *text ? S_OK : E_OUTOFMEMORY;
+        WCHAR *out = co_str(it->second.text);
+        if (!out) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(text, &out, sizeof out)) { tt_CoTaskMemFree(out); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI SetEditBoxText(DWORD id, const WCHAR *text) override
     {
@@ -3324,11 +3328,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi_common(iid, out, IID_IFileOpenDialog); }
     HRESULT WINAPI GetResults(IShellItemArray_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke_zero(out, sizeof(*out))) return E_INVALIDARG;
         if (!shown_ok_) return E_FAIL;
-        *out = (IShellItemArray_ *)::tt_shell32_array_for_paths(results_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        auto *arr = (IShellItemArray_ *)::tt_shell32_array_for_paths(results_);
+        if (!arr) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(out, &arr, sizeof arr)) { arr->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
     HRESULT WINAPI GetSelectedItems(IShellItemArray_ **out) override { return GetResults(out); }
 };

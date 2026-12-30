@@ -1148,12 +1148,17 @@ DWORD stub_call(void *stub_buffer, IRpcChannelBuffer_ *channel, RPC_MESSAGE_ *ms
     if (stub_buffer) {
         /* CStdStubBuffer: { lpVtbl, RefCount, pvServerObject, ... }; its vtable follows the CInterfaceStubHeader */
         struct Hdr { const GUID *piid; const MIDL_SERVER_INFO_ *si; ULONG count; const void *dispatch; };
-        const Hdr *h = (const Hdr *)((const uint8_t *)*(void **)stub_buffer - sizeof(Hdr));
-        si = h->si;
-        iid = h->piid;
-        obj = ((tt::IUnknown **)stub_buffer)[2];
+        size_t s_vtbl = 0, obj_w = 0;
+        Hdr h{};
+        if (!tt_peek_word((const size_t *)stub_buffer, &s_vtbl) || s_vtbl < sizeof(Hdr) ||
+            !tt_peek_copy(&h, (const uint8_t *)s_vtbl - sizeof(Hdr), sizeof(Hdr)) ||
+            !tt_peek_word((const size_t *)stub_buffer + 2, &obj_w))
+            return (DWORD)0xC0000005u;
+        si = h.si;
+        iid = h.piid;
+        obj = (tt::IUnknown *)obj_w;
         if (!obj) return (DWORD)0x80010108;   /* RPC_E_DISCONNECTED */
-        if (msg->ProcNum >= h->count || msg->ProcNum < 3) return RPC_S_PROCNUM_OUT_OF_RANGE;
+        if (msg->ProcNum >= h.count || msg->ProcNum < 3) return RPC_S_PROCNUM_OUT_OF_RANGE;
         if (!tt_peek_com_slot(obj, msg->ProcNum, &fn, false)) return (DWORD)0xC0000005u;
     } else {
         const RPC_INTERFACE_ *itf = (const RPC_INTERFACE_ *)msg->RpcInterfaceInformation;
@@ -1291,8 +1296,15 @@ void *tt_ndr_thunk(unsigned i) { return i < 1024 ? tt_ndr_thunks + 16 * i : null
 /* the stubless proxy info sits before a stubless vtable (CInterfaceProxyHeader: info, IID) */
 static uint64_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_t *pop)
 {
-    void **vtbl = *(void ***)*(void **)args;
-    const MIDL_STUBLESS_PROXY_INFO_ *info = (const MIDL_STUBLESS_PROXY_INFO_ *)vtbl[-2];
+    size_t self_w = 0, vtbl_w = 0, info_w = 0;
+    if (!args || !tt_peek_word((const size_t *)args, &self_w) || !self_w ||
+        !tt_peek_word((const size_t *)self_w, &vtbl_w) || vtbl_w < 2u * sizeof(void *) ||
+        !tt_peek_word((const size_t *)(vtbl_w - 2u * sizeof(void *)), &info_w) || !info_w) {
+        *pop = sizeof(void *);
+        return (uint64_t)(int64_t)E_NOTIMPL;
+    }
+    const MIDL_STUBLESS_PROXY_INFO_ *info = (const MIDL_STUBLESS_PROXY_INFO_ *)info_w;
+    if (!tt_mem_readable(info, sizeof(*info))) { *pop = sizeof(void *); return (uint64_t)(int64_t)E_NOTIMPL; }
     const uint8_t *f, *types;
     if (!proxy_format(info, idx, &f, &types)) { *pop = sizeof(void *); return (uint64_t)(int64_t)E_NOTIMPL; }
     Proc *pr = new (std::nothrow) Proc;

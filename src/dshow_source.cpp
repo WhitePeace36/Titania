@@ -1646,37 +1646,53 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
     AM_MEDIA_TYPE *dmt = nullptr;
     HRESULT ghr = S_FALSE;
     { tt::AppCall ac; ghr = smp->GetMediaType(&dmt); }
-    if (ghr == S_OK && dmt && tt_mem_readable(dmt, sizeof(*dmt))) {
+    AM_MEDIA_TYPE dmt_snap{};
+    if (ghr == S_OK && dmt && tt_probe_peek_copy(&dmt_snap, dmt, sizeof(dmt_snap))) {
         refs.hold(dmt, [](void *x) { if (tt_mem_writable(x, sizeof(AM_MEDIA_TYPE))) mt_delete(static_cast<AM_MEDIA_TYPE *>(x)); });
-        const OutFormat *df = (dmt->majortype == MEDIATYPE_Video) ? video_format(dmt->subtype) : nullptr;
-        const BITMAPINFOHEADER_ *db = mt_bih(dmt);
-        if (df && db && db->biWidth > 0 && db->biHeight != 0 && db->biHeight != INT32_MIN &&
-            db->biBitCount == df->bpp) {
-            LONG dh = db->biHeight < 0 ? -db->biHeight : db->biHeight;
-            LONG ds = plane_stride(df, db->biWidth);
-            LONG dsz = image_size(df, db->biWidth, dh);
+        const OutFormat *df = (dmt_snap.majortype == MEDIATYPE_Video) ? video_format(dmt_snap.subtype) : nullptr;
+        BITMAPINFOHEADER_ db_snap{};
+        VIDEOINFOHEADER_ dv_snap{};
+        bool has_db = false, has_dv = false;
+        if (df && dmt_snap.pbFormat) {
+            if ((dmt_snap.formattype == FORMAT_VideoInfo || dmt_snap.formattype == FORMAT_MPEGVideo) &&
+                dmt_snap.cbFormat >= sizeof(VIDEOINFOHEADER_) &&
+                tt_probe_peek_copy(&dv_snap, dmt_snap.pbFormat, sizeof(dv_snap))) {
+                db_snap = dv_snap.bmiHeader;
+                has_db = true;
+                has_dv = (dmt_snap.formattype == FORMAT_VideoInfo);
+            } else if (dmt_snap.formattype == FORMAT_VideoInfo2 &&
+                       dmt_snap.cbFormat >= sizeof(VIDEOINFOHEADER2_)) {
+                VIDEOINFOHEADER2_ dv2{};
+                if (tt_probe_peek_copy(&dv2, dmt_snap.pbFormat, sizeof(dv2))) {
+                    db_snap = dv2.bmiHeader;
+                    has_db = true;
+                }
+            }
+        }
+        if (df && has_db && db_snap.biWidth > 0 && db_snap.biHeight != 0 && db_snap.biHeight != INT32_MIN &&
+            db_snap.biBitCount == df->bpp) {
+            LONG dh = db_snap.biHeight < 0 ? -db_snap.biHeight : db_snap.biHeight;
+            LONG ds = plane_stride(df, db_snap.biWidth);
+            LONG dsz = image_size(df, db_snap.biWidth, dh);
             if (ds > 0 && dsz > 0) {
                 if (df != of_ && sws_) { av.sws_freeContext(sws_); sws_ = nullptr; }
                 of_ = df;
-                bottom_up_ = df->rgb && db->biHeight > 0;
+                bottom_up_ = df->rgb && db_snap.biHeight > 0;
                 ostride_ = ds;
                 osize_ = dsz;
-                dst_w_ = db->biWidth;
+                dst_w_ = db_snap.biWidth;
                 dst_h_ = dh;
                 off_x_ = 0; off_y_ = 0;
                 LONG tw = (st_ && st_->codecpar->width > 0 && st_->codecpar->width <= dst_w_) ? st_->codecpar->width : dst_w_;
                 LONG th = (st_ && st_->codecpar->height > 0 && st_->codecpar->height <= dst_h_) ? st_->codecpar->height : dst_h_;
-                if ((df->rgb || df->bpp == 16) && dmt->formattype == FORMAT_VideoInfo &&
-                    dmt->pbFormat && dmt->cbFormat >= sizeof(VIDEOINFOHEADER_) &&
-                    tt_mem_readable(dmt->pbFormat, sizeof(VIDEOINFOHEADER_))) {
-                    const auto *dv = (const VIDEOINFOHEADER_ *)dmt->pbFormat;
-                    if (dv->rcTarget.right > dv->rcTarget.left && dv->rcTarget.bottom > dv->rcTarget.top &&
-                        dv->rcTarget.left >= 0 && dv->rcTarget.top >= 0 &&
-                        dv->rcTarget.right <= dst_w_ && dv->rcTarget.bottom <= dst_h_) {
-                        off_x_ = dv->rcTarget.left;
-                        off_y_ = dv->rcTarget.top;
-                        tw = dv->rcTarget.right - dv->rcTarget.left;
-                        th = dv->rcTarget.bottom - dv->rcTarget.top;
+                if ((df->rgb || df->bpp == 16) && has_dv) {
+                    if (dv_snap.rcTarget.right > dv_snap.rcTarget.left && dv_snap.rcTarget.bottom > dv_snap.rcTarget.top &&
+                        dv_snap.rcTarget.left >= 0 && dv_snap.rcTarget.top >= 0 &&
+                        dv_snap.rcTarget.right <= dst_w_ && dv_snap.rcTarget.bottom <= dst_h_) {
+                        off_x_ = dv_snap.rcTarget.left;
+                        off_y_ = dv_snap.rcTarget.top;
+                        tw = dv_snap.rcTarget.right - dv_snap.rcTarget.left;
+                        th = dv_snap.rcTarget.bottom - dv_snap.rcTarget.top;
                     }
                 }
                 if (tw != ow_ || th != oh_) {

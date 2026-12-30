@@ -15,6 +15,7 @@
 #include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -185,14 +186,33 @@ TT_GUID(IID_IDWritePixelSnapping_, 0xeaf3a2da, 0xecf4, 0x4d24, 0xb6, 0x44, 0xb3,
 namespace d3d {
 template <class R, class... A> inline R call(void *obj, int slot, A... a)
 {
+    void *fn = nullptr;
+    if (!obj || slot < 0 || !tt_peek_com_slot(obj, (size_t)slot, &fn, false)) {
+        if constexpr (std::is_void_v<R>) return;
+        else if constexpr (std::is_same_v<R, HRESULT>) return E_POINTER;
+        else return R{};
+    }
     typedef R (WINAPI *fn_t)(void *, A...);
     tt::AppCall app;
-    return ((fn_t)(*(void ***)obj)[slot])(obj, a...);
+    return ((fn_t)fn)(obj, a...);
 }
 inline ULONG release(void *p);
 inline void rel_unwind(void *p);
-inline void addref(void *p) { if (!p) return; tt::AppCall app; ((tt::IUnknown *)p)->AddRef(); }
-inline HRESULT qi(void *p, const GUID &iid, void **out) { *out = nullptr; if (!p) return E_POINTER; tt::AppCall app; return ((tt::IUnknown *)p)->QueryInterface(iid, out); }
+inline void addref(void *p)
+{
+    void *fn = nullptr;
+    if (!p || !tt_peek_com_slot(p, 1, &fn, false)) return;
+    tt::AppCall app;
+    ((ULONG (WINAPI *)(void *))fn)(p);
+}
+inline HRESULT qi(void *p, const GUID &iid, void **out)
+{
+    *out = nullptr;
+    void *fn = nullptr;
+    if (!p || !tt_peek_com_slot(p, 0, &fn, false)) return E_POINTER;
+    tt::AppCall app;
+    return ((HRESULT (WINAPI *)(void *, const GUID &, void **))fn)(p, iid, out);
+}
 struct TEX2D_DESC { UINT Width, Height, MipLevels, ArraySize, Format, SampleCount, SampleQuality, Usage, BindFlags, CPUAccessFlags, MiscFlags; };
 struct BUFFER_DESC { UINT ByteWidth, Usage, BindFlags, CPUAccessFlags, MiscFlags, StructureByteStride; };
 struct SUBRESOURCE_DATA { const void *pSysMem; UINT SysMemPitch, SysMemSlicePitch; };

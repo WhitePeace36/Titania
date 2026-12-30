@@ -5133,10 +5133,10 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     }
     static HRESULT WINAPI __attribute__((noinline)) compute_origins(const DWRITE_GLYPH_RUN_ *app_run, int measuring, POINT2F origin, const DWRITE_MATRIX_ *t, POINT2F *origins)
     {
-        if (!app_run || !tt_mem_readable(app_run, sizeof *app_run)) return E_INVALIDARG;
-        if (t && !tt_mem_readable(t, sizeof *t)) return E_INVALIDARG;
-        DWRITE_GLYPH_RUN_ own;
-        tt_read_once(own, app_run);
+        DWRITE_GLYPH_RUN_ own{};
+        if (!app_run || !tt_probe_peek_copy(&own, app_run, sizeof own)) return E_INVALIDARG;
+        DWRITE_MATRIX_ t_snap{};
+        if (t && !tt_probe_peek_copy(&t_snap, t, sizeof t_snap)) return E_INVALIDARG;
         const DWRITE_GLYPH_RUN_ *run = &own;
         if (!origins || (run->glyphCount && !run->glyphIndices) || measuring < 0 || measuring > 2) return E_INVALIDARG;
         if (!run->glyphCount) return S_OK;
@@ -5151,27 +5151,39 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
             return E_INVALIDARG;
         if (run->glyphOffsets && (!tt::checked_mul((size_t)n, sizeof(DWRITE_GLYPH_OFFSET_), &ocb) || !tt_mem_readable(run->glyphOffsets, ocb)))
             return E_INVALIDARG;
-        const FLOAT *adv = run->glyphAdvances;
+        const FLOAT *adv_computed = nullptr;
         std::unique_ptr<std::vector<FLOAT>> computed_own;
         tt::UnwindUndo computed_undo((void *)nullptr, [](void *p) { delete static_cast<std::vector<FLOAT> *>(p); });
-        if (!adv) {
+        if (!run->glyphAdvances) {
             auto *cp = new (std::nothrow) std::vector<FLOAT>();
             if (!cp) return E_OUTOFMEMORY;
             computed_own.reset(cp);
             computed_undo.held(cp);
-            HRESULT hr = dwrite_run_advances(run, measuring, 1.0f, t, *cp);
+            DWRITE_MATRIX_ *gt = nullptr;
+            if (t) {
+                gt = (DWRITE_MATRIX_ *)tt_heap_alloc(sizeof(DWRITE_MATRIX_), false);
+                if (!gt) return E_OUTOFMEMORY;
+                *gt = t_snap;
+            }
+            tt::UnwindUndo gt_undo(gt, [](void *p) { if (p) tt_heap_free(p); });
+            HRESULT hr = dwrite_run_advances(run, measuring, 1.0f, gt, *cp);
+            gt_undo.end();
+            if (gt) tt_heap_free(gt);
             if (FAILED(hr)) return hr;
-            adv = cp->data();
+            adv_computed = cp->data();
         }
         bool rtl = (run->bidiLevel & 1) != 0;
         bool side = run->isSideways != 0;
-        if ((rtl || side) && run->fontFace && !tt_probe_com_slots(run->fontFace, { 8, 10 })) return E_INVALIDARG;
+        void *fn_metrics = nullptr, *fn_gmetrics = nullptr;
+        if ((rtl || side) && run->fontFace &&
+            (!tt_peek_com_slot(run->fontFace, 8, &fn_metrics) || !tt_peek_com_slot(run->fontFace, 10, &fn_gmetrics, false)))
+            return E_INVALIDARG;
         DWRITE_FONT_METRICS_ fm = {};
         if ((rtl || side) && run->fontFace) {
             auto *gfm = (DWRITE_FONT_METRICS_ *)tt_heap_alloc(sizeof(DWRITE_FONT_METRICS_), true);
             if (!gfm) return E_OUTOFMEMORY;
             tt::UnwindUndo gfm_undo(gfm, tt_heap_free);
-            { tt::CallOut app; run->fontFace->GetMetrics(gfm); }
+            { tt::CallOut app; ((void (WINAPI *)(IDWriteFontFace *, DWRITE_FONT_METRICS_ *))fn_metrics)(run->fontFace, gfm); }
             fm = *gfm;
             gfm_undo.end();
             tt_heap_free(gfm);
@@ -5182,47 +5194,74 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
             auto *gb = (G0Buf *)tt_heap_alloc(sizeof(G0Buf), true);
             if (!gb) return E_OUTOFMEMORY;
             tt::UnwindUndo gb_undo(gb, tt_heap_free);
-            tt_read_once(gb->g0, run->glyphIndices);
+            if (!tt_probe_peek_copy(&gb->g0, run->glyphIndices, sizeof(UINT16))) {
+                gb_undo.end();
+                tt_heap_free(gb);
+                return E_INVALIDARG;
+            }
             HRESULT mhr;
-            { tt::CallOut app; mhr = run->fontFace->GetDesignGlyphMetrics(&gb->g0, 1, &gb->gm0, FALSE); }
+            { tt::CallOut app; mhr = ((HRESULT (WINAPI *)(IDWriteFontFace *, const UINT16 *, UINT32, DWRITE_GLYPH_METRICS_ *, BOOL))fn_gmetrics)(run->fontFace, &gb->g0, 1, &gb->gm0, FALSE); }
             if (!FAILED(mhr)) base.x -= run->fontEmSize * (FLOAT)gb->gm0.advanceWidth / fm.designUnitsPerEm;
             gb_undo.end();
             tt_heap_free(gb);
         }
-        const DWRITE_GLYPH_OFFSET_ *offs = run->glyphOffsets;
         constexpr UINT32 CHUNK = 256;
-        DWRITE_GLYPH_METRICS_ *gm = nullptr;
+        struct SideBuf { UINT16 idx[CHUNK]; DWRITE_GLYPH_METRICS_ gm[CHUNK]; };
+        SideBuf *sb = nullptr;
         if (side && run->fontFace) {
-            gm = (DWRITE_GLYPH_METRICS_ *)tt_heap_alloc((size_t)CHUNK * sizeof(DWRITE_GLYPH_METRICS_), true);
-            if (!gm) return E_OUTOFMEMORY;
+            sb = (SideBuf *)tt_heap_alloc(sizeof(SideBuf), true);
+            if (!sb) return E_OUTOFMEMORY;
         }
-        tt::UnwindUndo gm_undo(gm, [](void *p) { if (p) tt_heap_free(p); });
+        tt::UnwindUndo sb_undo(sb, [](void *p) { if (p) tt_heap_free(p); });
+        FLOAT adv_chunk[CHUNK];
+        DWRITE_GLYPH_OFFSET_ off_chunk[CHUNK];
+        POINT2F out_chunk[CHUNK];
         for (UINT32 off = 0; off < n; off += CHUNK) {
             UINT32 k = std::min(CHUNK, n - off);
+            const FLOAT *adv_cur = adv_computed ? (adv_computed + off) : adv_chunk;
+            if (!adv_computed && !tt_probe_peek_copy(adv_chunk, run->glyphAdvances + off, (size_t)k * sizeof(FLOAT))) {
+                sb_undo.end();
+                if (sb) tt_heap_free(sb);
+                return E_INVALIDARG;
+            }
+            if (run->glyphOffsets && !tt_probe_peek_copy(off_chunk, run->glyphOffsets + off, (size_t)k * sizeof(DWRITE_GLYPH_OFFSET_))) {
+                sb_undo.end();
+                if (sb) tt_heap_free(sb);
+                return E_INVALIDARG;
+            }
             bool have_gm = false;
-            if (gm) {
+            if (sb) {
+                if (!tt_probe_peek_copy(sb->idx, run->glyphIndices + off, (size_t)k * sizeof(UINT16))) {
+                    sb_undo.end();
+                    tt_heap_free(sb);
+                    return E_INVALIDARG;
+                }
                 HRESULT mhr;
-                { tt::CallOut app; mhr = run->fontFace->GetDesignGlyphMetrics(run->glyphIndices + off, k, gm, TRUE); }
+                { tt::CallOut app; mhr = ((HRESULT (WINAPI *)(IDWriteFontFace *, const UINT16 *, UINT32, DWRITE_GLYPH_METRICS_ *, BOOL))fn_gmetrics)(run->fontFace, sb->idx, k, sb->gm, TRUE); }
                 have_gm = !FAILED(mhr);
             }
             if (off == 0 && rtl && side && have_gm && fm.designUnitsPerEm)
-                base.x -= run->fontEmSize * (FLOAT)gm[0].advanceHeight / fm.designUnitsPerEm;
+                base.x -= run->fontEmSize * (FLOAT)sb->gm[0].advanceHeight / fm.designUnitsPerEm;
             for (UINT32 j = 0; j < k; j++) {
-                UINT32 i = off + j;
-                origins[i] = base;
+                out_chunk[j] = base;
                 if (side && have_gm && fm.designUnitsPerEm && run->fontEmSize > 0.0f) {
-                    origins[i].x += run->fontEmSize * (FLOAT)gm[j].verticalOriginY / fm.designUnitsPerEm;
-                    origins[i].y += run->fontEmSize * (FLOAT)gm[j].advanceWidth / (2.0f * fm.designUnitsPerEm);
+                    out_chunk[j].x += run->fontEmSize * (FLOAT)sb->gm[j].verticalOriginY / fm.designUnitsPerEm;
+                    out_chunk[j].y += run->fontEmSize * (FLOAT)sb->gm[j].advanceWidth / (2.0f * fm.designUnitsPerEm);
                 }
-                FLOAT ao = offs ? offs[i].advanceOffset : 0.0f;
-                FLOAT yo = offs ? offs[i].ascenderOffset : 0.0f;
-                origins[i].x += rtl ? -ao : ao;
-                origins[i].y -= yo;
-                base.x += rtl ? -adv[i] : adv[i];
+                FLOAT ao = run->glyphOffsets ? off_chunk[j].advanceOffset : 0.0f;
+                FLOAT yo = run->glyphOffsets ? off_chunk[j].ascenderOffset : 0.0f;
+                out_chunk[j].x += rtl ? -ao : ao;
+                out_chunk[j].y -= yo;
+                base.x += rtl ? -adv_cur[j] : adv_cur[j];
+            }
+            if (!tt_probe_poke_copy(origins + off, out_chunk, (size_t)k * sizeof(POINT2F))) {
+                sb_undo.end();
+                if (sb) tt_heap_free(sb);
+                return E_INVALIDARG;
             }
         }
-        gm_undo.end();
-        if (gm) tt_heap_free(gm);
+        sb_undo.end();
+        if (sb) tt_heap_free(sb);
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP ComputeGlyphOrigins(const DWRITE_GLYPH_RUN_ *run, POINT2F origin, POINT2F *origins) override
@@ -5243,8 +5282,8 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     }
     DWRITE_CONTAINER_TYPE_ WINAPI AnalyzeContainerType(const void *data, UINT32 data_size) override
     {
-        if (!data || data_size < 4 || !tt_mem_readable(data, 4)) return DWRITE_CONTAINER_TYPE_UNKNOWN_;
-        const uint8_t *b = (const uint8_t *)data;
+        uint8_t b[4];
+        if (!data || data_size < 4 || !tt_probe_peek_copy(b, data, 4)) return DWRITE_CONTAINER_TYPE_UNKNOWN_;
         if (b[0] == 'w' && b[1] == 'O' && b[2] == 'F' && b[3] == 'F') return DWRITE_CONTAINER_TYPE_WOFF_;
         if (b[0] == 'w' && b[1] == 'O' && b[2] == 'F' && b[3] == '2') return DWRITE_CONTAINER_TYPE_WOFF2_;
         return DWRITE_CONTAINER_TYPE_UNKNOWN_;

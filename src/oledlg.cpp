@@ -101,8 +101,8 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
         return FALSE;
     };
 
-    if (!lpOleObj || !tt_probe_com_slots(lpOleObj, { 12 }, true)) return insert_disabled(u"Object");
-    void **ovt = *(void ***)lpOleObj;
+    void *fn_enum = nullptr;
+    if (!lpOleObj || !tt_peek_com_slot(lpOleObj, 12, &fn_enum, true)) return insert_disabled(u"Object");
 
     tt::CallRefs refs;
     auto *short_p = new (std::nothrow) std::u16string();   /* on the heap under refs: the object's calls may raise */
@@ -110,12 +110,13 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
     refs.hold(short_p, [](void *p) { delete static_cast<std::u16string *>(p); });
     std::u16string &short_type = *short_p;
     WCHAR *alloc_type = nullptr;
+    void *fn_get_ut = nullptr;
     if (lpszShortType) {
         (void)tt_peek_guest_wstr(lpszShortType, short_type);
-    } else if (tt_probe_com_slots(lpOleObj, { 16 }, false)) {
+    } else if (tt_peek_com_slot(lpOleObj, 16, &fn_get_ut, false)) {
         typedef HRESULT (WINAPI *get_ut_t)(void *, DWORD, WCHAR **);
         HRESULT ut_hr = E_FAIL;
-        { tt::AppCall app; ut_hr = ((get_ut_t)ovt[16])(lpOleObj, 2 /* USERCLASSTYPE_SHORT */, &alloc_type); }
+        { tt::AppCall app; ut_hr = ((get_ut_t)fn_get_ut)(lpOleObj, 2 /* USERCLASSTYPE_SHORT */, &alloc_type); }
         if (ut_hr == S_OK && alloc_type) {
             refs.hold(alloc_type, [](void *p) { tt_CoTaskMemFree(p); });
             (void)tt_peek_guest_wstr(alloc_type, short_type);
@@ -126,25 +127,29 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
     void *enum_v = nullptr;
     typedef HRESULT (WINAPI *enum_v_t)(void *, void **);
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = ((enum_v_t)ovt[12])(lpOleObj, &enum_v); }
-    if (hr < 0 || !enum_v || !tt_probe_com_slots(enum_v, { 3 }, true)) {
-        if (hr >= 0 && enum_v && tt_probe_com_slots(enum_v, { 2 }, false)) {
-            typedef ULONG (WINAPI *rel_t)(void *);
-            tt::AppCall app;
-            ((rel_t)(*(void ***)enum_v)[2])(enum_v);
+    { tt::AppCall app; hr = ((enum_v_t)fn_enum)(lpOleObj, &enum_v); }
+    void *fn_next = nullptr;
+    if (hr < 0 || !enum_v || !tt_peek_com_slot(enum_v, 3, &fn_next, true)) {
+        if (hr >= 0 && enum_v) {
+            void *fn_rel = nullptr;
+            if (tt_peek_com_slot(enum_v, 2, &fn_rel, false)) {
+                typedef ULONG (WINAPI *rel_t)(void *);
+                tt::AppCall app;
+                ((rel_t)fn_rel)(enum_v);
+            }
         }
         std::u16string lbl = short_type.empty() ? std::u16string(u"Object") : (short_type + u" Object");
         free_ut();
         return insert_disabled(lbl);
     }
     refs.hold(enum_v, [](void *p) {
-        if (tt_probe_com_slots(p, { 2 }, false)) {
+        void *fn_rel = nullptr;
+        if (tt_peek_com_slot(p, 2, &fn_rel, false)) {
             typedef ULONG (WINAPI *rel_t)(void *);
             tt::AppCall app;
-            ((rel_t)(*(void ***)p)[2])(p);
+            ((rel_t)fn_rel)(p);
         }
     });
-    void **evt = *(void ***)enum_v;
     struct OLEVERB_ { LONG lVerb; WCHAR *lpszVerbName; DWORD fuFlags; DWORD grfAttribs; };
     struct VerbEntry { LONG id; std::u16string name; DWORD flags; };
     tt::BoxVec<VerbEntry> box;   /* lives across the enumerator's Next */
@@ -152,7 +157,7 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
     std::vector<VerbEntry> &verbs = *box.v;
     {
         typedef HRESULT (WINAPI *next_t)(void *, ULONG, OLEVERB_ *, ULONG *);
-        auto pNext = (next_t)evt[3];
+        auto pNext = (next_t)fn_next;
         OLEVERB_ *gv = static_cast<OLEVERB_ *>(tt_heap_alloc(sizeof(OLEVERB_), true));
         if (!gv) {
             refs.undo(enum_v);
@@ -384,13 +389,15 @@ static WINAPI UINT tt_OleUIChangeSourceW(void *lpCS)     { return run_oleui_dial
 static WINAPI BOOL tt_OleUIUpdateLinksW(void *lpOleUILinkCntr, HWND hwndParent, LPWSTR lpszTitle, int cLinks)
 {
     (void)hwndParent; (void)lpszTitle;
-    if (!lpOleUILinkCntr || !tt_probe_com_slots(lpOleUILinkCntr, { 3, 9 }, true)) return FALSE;
+    void *fn_get_next = nullptr, *fn_update = nullptr;
+    if (!lpOleUILinkCntr || !tt_peek_com_slot(lpOleUILinkCntr, 3, &fn_get_next, true) ||
+        !tt_peek_com_slot(lpOleUILinkCntr, 9, &fn_update, false))
+        return FALSE;
     if (cLinks <= 0) return TRUE;
-    void **vt = *(void ***)lpOleUILinkCntr;
     typedef DWORD (WINAPI *get_next_t)(void *, DWORD);
     typedef HRESULT (WINAPI *upd_link_t)(void *, DWORD, BOOL, BOOL);
-    auto pGetNext = (get_next_t)vt[3];
-    auto pUpdate = (upd_link_t)vt[9];
+    auto pGetNext = (get_next_t)fn_get_next;
+    auto pUpdate = (upd_link_t)fn_update;
     DWORD dwLink = 0;
     BOOL all_ok = TRUE;
     for (int i = 0; i < cLinks; i++) {

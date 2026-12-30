@@ -1548,43 +1548,46 @@ static WINAPI BOOL tt_MapAndLoad(const char *ImageName, const char *DllPath,
 
 static WINAPI BOOL tt_UnMapAndLoad(LOADED_IMAGE_ *LoadedImage)
 {
-    if (!LoadedImage || !tt_mem_writable(LoadedImage, sizeof(LOADED_IMAGE_)))
+    LOADED_IMAGE_ snap{};
+    if (!LoadedImage || !tt_mem_writable(LoadedImage, sizeof(LOADED_IMAGE_)) ||
+        !tt_probe_peek_copy(&snap, LoadedImage, sizeof(snap)))
         return fail(ERROR_INVALID_PARAMETER);
 
-    if (LoadedImage->MappedAddress) {
-        if (!LoadedImage->fReadOnly && !LoadedImage->fDOSImage && LoadedImage->SizeOfImage >= sizeof(IMAGE_DOS_HEADER_)) {
-            if (tt_mem_writable(LoadedImage->MappedAddress, LoadedImage->SizeOfImage)) {
+    if (snap.MappedAddress) {
+        if (!snap.fReadOnly && !snap.fDOSImage && snap.SizeOfImage >= sizeof(IMAGE_DOS_HEADER_)) {
+            if (tt_mem_writable(snap.MappedAddress, snap.SizeOfImage)) {
                 PeInfo pe;
-                if (parse_pe_mem(LoadedImage->MappedAddress, LoadedImage->SizeOfImage, pe, false) &&
-                    (uint64_t)pe.checksum_off + 4u <= LoadedImage->SizeOfImage) {
+                if (parse_pe_mem(snap.MappedAddress, snap.SizeOfImage, pe, false) &&
+                    (uint64_t)pe.checksum_off + 4u <= snap.SizeOfImage) {
                     uint32_t cks = 0;
-                    if (compute_pe_checksum_mem(LoadedImage->MappedAddress, LoadedImage->SizeOfImage, pe.checksum_off, cks))
-                        poke_wr32(LoadedImage->MappedAddress + pe.checksum_off, cks);
+                    if (compute_pe_checksum_mem(snap.MappedAddress, snap.SizeOfImage, pe.checksum_off, cks))
+                        poke_wr32(snap.MappedAddress + pe.checksum_off, cks);
                 }
             }
-            k32_FlushViewOfFile(LoadedImage->MappedAddress, 0);
+            k32_FlushViewOfFile(snap.MappedAddress, 0);
         }
-        k32_UnmapViewOfFile(LoadedImage->MappedAddress);
-        LoadedImage->MappedAddress = nullptr;
+        k32_UnmapViewOfFile(snap.MappedAddress);
+        snap.MappedAddress = nullptr;
     } else {
         tt_set_last_nt_error((NTSTATUS)0xC0000019u /* STATUS_NOT_MAPPED_VIEW */);
     }
 
-    if (LoadedImage->hFile && LoadedImage->hFile != INVALID_HANDLE_VALUE) {
-        k32_CloseHandle(LoadedImage->hFile);
-        LoadedImage->hFile = INVALID_HANDLE_VALUE;
+    if (snap.hFile && snap.hFile != INVALID_HANDLE_VALUE) {
+        k32_CloseHandle(snap.hFile);
+        snap.hFile = INVALID_HANDLE_VALUE;
     }
 
-    if (LoadedImage->ModuleName) {
-        tt_heap_free(LoadedImage->ModuleName);
-        LoadedImage->ModuleName = nullptr;
+    if (snap.ModuleName) {
+        tt_heap_free(snap.ModuleName);
+        snap.ModuleName = nullptr;
     }
 
-    LoadedImage->FileHeader = nullptr;
-    LoadedImage->Sections = nullptr;
-    LoadedImage->LastRvaSection = nullptr;
-    LoadedImage->NumberOfSections = 0;
-    LoadedImage->SizeOfImage = 0;
+    snap.FileHeader = nullptr;
+    snap.Sections = nullptr;
+    snap.LastRvaSection = nullptr;
+    snap.NumberOfSections = 0;
+    snap.SizeOfImage = 0;
+    (void)tt_probe_poke_copy(LoadedImage, &snap, sizeof(snap));
     return TRUE;
 }
 
@@ -1724,31 +1727,33 @@ static WINAPI BOOL tt_ImageUnload(LOADED_IMAGE_ *LoadedImage)
 
 /* ---- Loaded-Image inspection helpers ---- */
 
-static bool validate_loaded_image(const LOADED_IMAGE_ *li, PeInfo &pe, bool load_sections)
+static bool validate_loaded_image(const LOADED_IMAGE_ *li, LOADED_IMAGE_ &snap, PeInfo &pe, bool load_sections)
 {
-    if (!li || !tt_mem_readable(li, sizeof(LOADED_IMAGE_))) return false;
-    if (!li->MappedAddress || li->SizeOfImage < sizeof(IMAGE_DOS_HEADER_)) return false;
-    if (!tt_mem_readable(li->MappedAddress, li->SizeOfImage)) return false;
-    return parse_pe_mem(li->MappedAddress, li->SizeOfImage, pe, load_sections);
+    if (!li || !tt_probe_peek_copy(&snap, li, sizeof(LOADED_IMAGE_))) return false;
+    if (!snap.MappedAddress || snap.SizeOfImage < sizeof(IMAGE_DOS_HEADER_)) return false;
+    if (!tt_mem_readable(snap.MappedAddress, snap.SizeOfImage)) return false;
+    return parse_pe_mem(snap.MappedAddress, snap.SizeOfImage, pe, load_sections);
 }
 
 static WINAPI DWORD tt_GetImageUnusedHeaderBytes(LOADED_IMAGE_ *LoadedImage, DWORD *SizeUnusedHeaderBytes)
 {
-    if (!SizeUnusedHeaderBytes || !tt_mem_writable(SizeUnusedHeaderBytes, sizeof(DWORD))) {
+    DWORD zero = 0;
+    if (!SizeUnusedHeaderBytes || !tt_mem_writable(SizeUnusedHeaderBytes, sizeof(DWORD)) ||
+        !tt_probe_poke_copy(SizeUnusedHeaderBytes, &zero, sizeof(DWORD))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    *SizeUnusedHeaderBytes = 0;
 
+    LOADED_IMAGE_ snap{};
     PeInfo pe;
-    if (!validate_loaded_image(LoadedImage, pe, true)) {
+    if (!validate_loaded_image(LoadedImage, snap, pe, true)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
 
     const uint64_t sections_end = (uint64_t)pe.sections_off + (uint64_t)pe.num_sections * sizeof(IMAGE_SECTION_HEADER_);
     uint64_t first_free = sections_end;
-    uint64_t limit = std::min<uint64_t>(pe.size_of_headers, LoadedImage->SizeOfImage);
+    uint64_t limit = std::min<uint64_t>(pe.size_of_headers, snap.SizeOfImage);
     for (const auto &s : pe.sections) {
         if (s.PointerToRawData > 0 && s.PointerToRawData < limit)
             limit = s.PointerToRawData;
@@ -1766,10 +1771,11 @@ static WINAPI DWORD tt_GetImageUnusedHeaderBytes(LOADED_IMAGE_ *LoadedImage, DWO
     }
 
     if (first_free > limit) {
-        *SizeUnusedHeaderBytes = 0;
+        (void)tt_probe_poke_copy(SizeUnusedHeaderBytes, &zero, sizeof(DWORD));
         return (DWORD)limit;
     }
-    *SizeUnusedHeaderBytes = (DWORD)(limit - first_free);
+    DWORD unused = (DWORD)(limit - first_free);
+    (void)tt_probe_poke_copy(SizeUnusedHeaderBytes, &unused, sizeof(DWORD));
     return (DWORD)first_free;
 }
 
@@ -1778,8 +1784,9 @@ static WINAPI BOOL tt_GetImageConfigInformation(LOADED_IMAGE_ *LoadedImage,
 {
     if (!ImageConfigInformation) return fail(ERROR_INVALID_PARAMETER);
 
+    LOADED_IMAGE_ snap{};
     PeInfo pe;
-    if (!validate_loaded_image(LoadedImage, pe, true))
+    if (!validate_loaded_image(LoadedImage, snap, pe, true))
         return fail(ERROR_INVALID_PARAMETER);
 
     /* Host arch struct must match image PE32/PE32+ bitness */
@@ -1791,14 +1798,14 @@ static WINAPI BOOL tt_GetImageConfigInformation(LOADED_IMAGE_ *LoadedImage,
         return fail(ERROR_INVALID_DATA);
 
     uint64_t file_off = 0, sec_end = 0;
-    if (!rva_to_file_offset(pe.sections, LoadedImage->SizeOfImage,
+    if (!rva_to_file_offset(pe.sections, snap.SizeOfImage,
                             pe.dirs[DIR_LOAD_CONFIG_].VirtualAddress, file_off, &sec_end))
         return fail(ERROR_INVALID_DATA);
 
     if (sec_end - file_off < 4u) return fail(ERROR_INVALID_DATA);
 
     uint32_t stored_sz = 0;
-    if (!peek_rd32(LoadedImage->MappedAddress + file_off, stored_sz))
+    if (!peek_rd32(snap.MappedAddress + file_off, stored_sz))
         return fail(ERROR_INVALID_DATA);
     uint32_t avail_sz = (uint32_t)std::min<uint64_t>(sec_end - file_off, sizeof(IMAGE_LOAD_CONFIG_DIRECTORY_));
     uint32_t src_sz = stored_sz >= 4u ? std::min<uint32_t>(stored_sz, avail_sz)
@@ -1807,7 +1814,7 @@ static WINAPI BOOL tt_GetImageConfigInformation(LOADED_IMAGE_ *LoadedImage,
 
     /* Read caller-supplied Size first so smaller legacy SDK structs are never overwritten past their end */
     DWORD caller_sz = 0;
-    if (!tt_mem_readable(ImageConfigInformation, 4) || !tt_peek_copy(&caller_sz, ImageConfigInformation, 4))
+    if (!tt_probe_peek_copy(&caller_sz, ImageConfigInformation, 4))
         return fail(ERROR_INVALID_PARAMETER);
     size_t dst_sz = sizeof(IMAGE_LOAD_CONFIG_DIRECTORY_);
     if (caller_sz != 0) {
@@ -1820,11 +1827,11 @@ static WINAPI BOOL tt_GetImageConfigInformation(LOADED_IMAGE_ *LoadedImage,
 
     size_t copy_sz = std::min<size_t>(src_sz, dst_sz);
     IMAGE_LOAD_CONFIG_DIRECTORY_ cfg = {};
-    if (!tt_peek_copy(&cfg, LoadedImage->MappedAddress + file_off, copy_sz))
+    if (!tt_probe_peek_copy(&cfg, snap.MappedAddress + file_off, copy_sz))
         return fail(ERROR_INVALID_DATA);
     if (cfg.Size > dst_sz)
         cfg.Size = (DWORD)copy_sz;
-    if (!tt_poke_copy(ImageConfigInformation, &cfg, dst_sz))
+    if (!tt_probe_poke_copy(ImageConfigInformation, &cfg, dst_sz))
         return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
@@ -1835,10 +1842,11 @@ static WINAPI BOOL tt_SetImageConfigInformation(LOADED_IMAGE_ *LoadedImage,
     if (!ImageConfigInformation || !tt_mem_readable(ImageConfigInformation, 4))
         return fail(ERROR_INVALID_PARAMETER);
 
+    LOADED_IMAGE_ snap{};
     PeInfo pe;
-    if (!validate_loaded_image(LoadedImage, pe, true))
+    if (!validate_loaded_image(LoadedImage, snap, pe, true))
         return fail(ERROR_INVALID_PARAMETER);
-    if (LoadedImage->fReadOnly)
+    if (snap.fReadOnly)
         return fail(ERROR_ACCESS_DENIED);
     if (pe.is_pe64 != (TT_64 != 0))
         return fail(ERROR_BAD_FORMAT_);
@@ -1848,19 +1856,19 @@ static WINAPI BOOL tt_SetImageConfigInformation(LOADED_IMAGE_ *LoadedImage,
         return fail(ERROR_INVALID_DATA);
 
     uint64_t file_off = 0, sec_end = 0;
-    if (!rva_to_file_offset(pe.sections, LoadedImage->SizeOfImage,
+    if (!rva_to_file_offset(pe.sections, snap.SizeOfImage,
                             pe.dirs[DIR_LOAD_CONFIG_].VirtualAddress, file_off, &sec_end))
         return fail(ERROR_INVALID_DATA);
     if (sec_end - file_off < 4u) return fail(ERROR_INVALID_DATA);
 
     uint32_t stored_sz = 0;
-    if (!peek_rd32(LoadedImage->MappedAddress + file_off, stored_sz))
+    if (!peek_rd32(snap.MappedAddress + file_off, stored_sz))
         return fail(ERROR_INVALID_DATA);
     uint32_t slot_sz = std::max<uint32_t>(pe.dirs[DIR_LOAD_CONFIG_].Size, stored_sz);
     slot_sz = (uint32_t)std::min<uint64_t>(slot_sz, sec_end - file_off);
 
     DWORD write_sz = 0;
-    if (!tt_peek_copy(&write_sz, ImageConfigInformation, 4))
+    if (!tt_probe_peek_copy(&write_sz, ImageConfigInformation, 4))
         return fail(ERROR_INVALID_PARAMETER);
     if (write_sz == 0) write_sz = sizeof(IMAGE_LOAD_CONFIG_DIRECTORY_);
     if (write_sz < 4u || write_sz > sizeof(IMAGE_LOAD_CONFIG_DIRECTORY_))
@@ -1869,20 +1877,20 @@ static WINAPI BOOL tt_SetImageConfigInformation(LOADED_IMAGE_ *LoadedImage,
         return fail(ERROR_INVALID_PARAMETER);
     if (write_sz > slot_sz)
         return fail(ERROR_INSUFFICIENT_BUFFER);
-    if (!tt_mem_writable(LoadedImage->MappedAddress + file_off, write_sz))
+    if (!tt_mem_writable(snap.MappedAddress + file_off, write_sz))
         return fail(ERROR_ACCESS_DENIED);
 
     IMAGE_LOAD_CONFIG_DIRECTORY_ cfg = {};
-    if (!tt_peek_copy(&cfg, ImageConfigInformation, write_sz))
+    if (!tt_probe_peek_copy(&cfg, ImageConfigInformation, write_sz))
         return fail(ERROR_INVALID_PARAMETER);
-    if (!tt_poke_copy(LoadedImage->MappedAddress + file_off, &cfg, write_sz))
+    if (!tt_probe_poke_copy(snap.MappedAddress + file_off, &cfg, write_sz))
         return fail(ERROR_ACCESS_DENIED);
     /* Update directory size if the config grew within its allocated slot */
     uint32_t dir_entry_off = pe.dir_off + DIR_LOAD_CONFIG_ * 8u;
     if (pe.dirs[DIR_LOAD_CONFIG_].Size < write_sz &&
-        (uint64_t)dir_entry_off + 8u <= LoadedImage->SizeOfImage &&
-        tt_mem_writable(LoadedImage->MappedAddress + dir_entry_off + 4u, 4)) {
-        poke_wr32(LoadedImage->MappedAddress + dir_entry_off + 4u, write_sz);
+        (uint64_t)dir_entry_off + 8u <= snap.SizeOfImage &&
+        tt_mem_writable(snap.MappedAddress + dir_entry_off + 4u, 4)) {
+        poke_wr32(snap.MappedAddress + dir_entry_off + 4u, write_sz);
     }
     return TRUE;
 }

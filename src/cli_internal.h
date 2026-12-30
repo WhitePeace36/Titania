@@ -7,6 +7,7 @@
 #include "titania.h"
 #include "nls.h"
 #include "util/ascii.h"
+#include "util/host_io.h"
 #include "util/k32_alloc.h"
 #include "util/str_conv.h"
 #include <string>
@@ -114,13 +115,38 @@ inline bool write_to(HANDLE h, const ws &s, bool raw = false)
     ws t;
     if (raw) t = s;
     else for (char16_t c : s) { if (c == u'\n' && (t.empty() || t.back() != u'\r')) t += u'\r'; t += c; }
-    DWORD mode, n;
-    if (GetConsoleMode_()(h, &mode)) return WriteConsoleW_()(h, W(t), (DWORD)t.size(), &n, nullptr) != 0;
+    tt::GuestScratch<DWORD> mode;
+    if (!mode) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    if (GetConsoleMode_()(h, mode.get())) {
+        struct ConsoleChunk { WCHAR ch[1024]; DWORD n; };
+        tt::GuestScratch<ConsoleChunk> sc;
+        if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        size_t off = 0;
+        while (off < t.size()) {
+            size_t step = t.size() - off;
+            if (step > 1024u) step = 1024u;
+            memcpy(sc->ch, W(t) + off, step * sizeof(WCHAR));
+            sc->n = 0;
+            if (!WriteConsoleW_()(h, sc->ch, (DWORD)step, &sc->n, nullptr) || !sc->n || sc->n > step)
+                return false;
+            off += sc->n;
+        }
+        return true;
+    }
     UINT cp = GetConsoleOutputCP_()();
     int len = WideCharToMultiByte_()(cp, 0, W(t), (int)t.size(), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return len == 0;
     std::string b((size_t)len, '\0');
     WideCharToMultiByte_()(cp, 0, W(t), (int)t.size(), &b[0], len, nullptr, nullptr);
-    return WriteFile_()(h, b.data(), (DWORD)b.size(), &n, nullptr) != 0;
+    size_t off = 0;
+    while (off < b.size()) {
+        size_t rem = b.size() - off;
+        DWORD want = (DWORD)(rem > (1u << 30) ? (1u << 30) : rem), n = 0;
+        if (!tt_file_write_host(h, b.data() + off, want, &n, nullptr) || !n || n > want)
+            return false;
+        off += n;
+    }
+    return true;
 }
 inline void out(const ws &s) { write_to(GetStdHandle_()((DWORD)-11), s); }
 inline void err(const ws &s) { write_to(GetStdHandle_()((DWORD)-12), s); }

@@ -7,6 +7,8 @@
  */
 #pragma once
 #include "mf.h"
+#include "util/com_slots.h"
+#include <type_traits>
 
 TT_GUID(IID_IMFDXGIDeviceManager, 0xeb533d5d, 0x2db6, 0x40f8, 0x97, 0xa9, 0x49, 0x46, 0x92, 0x01, 0x4f, 0x07);
 TT_GUID(IID_IMFDXGIBuffer, 0xe7174cfa, 0x1c9e, 0x48b1, 0x88, 0x66, 0x62, 0x62, 0x26, 0xbf, 0xc2, 0x58);
@@ -49,16 +51,23 @@ struct D3D11_QUERY_DESC_ { UINT Query, MiscFlags; };
 namespace tt_d3d {
 template <class R, class... A> inline R call(void *obj, int slot, A... a)
 {
+    void *fn = nullptr;
+    if (!obj || slot < 0 || !tt_peek_com_slot(obj, (size_t)slot, &fn, false)) {
+        if constexpr (std::is_void_v<R>) return;
+        else if constexpr (std::is_same_v<R, HRESULT>) return E_POINTER;
+        else return R{};
+    }
     typedef R (WINAPI *fn_t)(void *, A...);
     tt::AppCall app;
-    return ((fn_t)(*(void ***)obj)[slot])(obj, a...);
+    return ((fn_t)fn)(obj, a...);
 }
 inline tt::IUnknown *unk(void *p) { return (tt::IUnknown *)p; }
 inline ULONG release(void *p)
 {
-    if (!p) return 0;
+    void *fn = nullptr;
+    if (!p || !tt_peek_com_slot(p, 2, &fn, false)) return 0;
     tt::AppCall app;
-    return unk(p)->Release();
+    return ((ULONG (WINAPI *)(void *))fn)(p);
 }
 /* ID3D11DeviceChild::GetDevice (AddRef'd) */
 inline void *device_of(void *child) { void *d = nullptr; if (child) call<void>(child, 3, &d); return d; }
@@ -72,12 +81,13 @@ inline void copy_region(void *ctx, void *dst, UINT dsub, void *src, UINT ssub) {
 /* ID3D10Multithread (on the device): SetMultithreadProtected = 5, GetMultithreadProtected = 6 */
 inline void protect(void *dev)
 {
-    if (!dev) return;
+    void *qi_fn = nullptr;
+    if (!dev || !tt_peek_com_slot(dev, 0, &qi_fn, false)) return;
     void *mt = nullptr;
     HRESULT hr;
     GUID iid = IID_ID3D10Multithread;
     asm volatile("" : "+m"(iid));
-    { tt::AppCall app; hr = unk(dev)->QueryInterface(iid, &mt); }
+    { tt::AppCall app; hr = ((HRESULT (WINAPI *)(void *, const GUID &, void **))qi_fn)(dev, iid, &mt); }
     if (hr < 0 || !mt) return;
     if (!call<BOOL>(mt, 6)) call<BOOL>(mt, 5, (BOOL)TRUE);
     release(mt);

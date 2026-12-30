@@ -24,6 +24,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/host_io.h"
 #include "util/istream_read.h"
 #include "util/keep_errno.h"
 #include "util/live_com.h"
@@ -186,12 +187,11 @@ struct FileBacking final : cfb::Backing {
     HRESULT read(uint64_t off, void *buf, size_t n, size_t *got) override
     {
         tt::KeepErrno keep_errno;
-        K32(ReadFile, BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, OVERLAPPED_ *));
         *got = 0;
         while (n) {
             OVERLAPPED_ ov = {}; ov.Offset = (DWORD)off; ov.OffsetHigh = (DWORD)(off >> 32);
             DWORD k = (DWORD)std::min<size_t>(n, 1u << 30), r = 0;
-            if (!ReadFile_(h, buf, k, &r, &ov)) { DWORD e = last_error(); if (e == 38 /* ERROR_HANDLE_EOF */) return S_OK; return cfb::STG_E_READFAULT; }
+            if (!tt_file_read_host(h, buf, k, &r, &ov)) { DWORD e = last_error(); if (e == 38 /* ERROR_HANDLE_EOF */) return S_OK; return cfb::STG_E_READFAULT; }
             if (!r) return S_OK;
             *got += r; off += r; n -= r; buf = (uint8_t *)buf + r;
         }
@@ -200,11 +200,10 @@ struct FileBacking final : cfb::Backing {
     HRESULT write(uint64_t off, const void *buf, size_t n) override
     {
         tt::KeepErrno keep_errno;
-        K32(WriteFile, BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, OVERLAPPED_ *));
         while (n) {
             OVERLAPPED_ ov = {}; ov.Offset = (DWORD)off; ov.OffsetHigh = (DWORD)(off >> 32);
             DWORD k = (DWORD)std::min<size_t>(n, 1u << 30), w = 0;
-            if (!WriteFile_(h, buf, k, &w, &ov) || !w) { DWORD e = last_error(); return e == 112 ? cfb::STG_E_MEDIUMFULL : e == 5 ? cfb::STG_E_ACCESSDENIED : cfb::STG_E_WRITEFAULT; }
+            if (!tt_file_write_host(h, buf, k, &w, &ov) || !w) { DWORD e = last_error(); return e == 112 ? cfb::STG_E_MEDIUMFULL : e == 5 ? cfb::STG_E_ACCESSDENIED : cfb::STG_E_WRITEFAULT; }
             off += w; n -= w; buf = (const uint8_t *)buf + w;
         }
         return S_OK;

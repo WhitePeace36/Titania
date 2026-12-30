@@ -28,6 +28,7 @@
 #include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/sent_text.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -3139,31 +3140,37 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x004E: {   /* WM_NOTIFY from the header */
         NMHEADER_ *nh = (NMHEADER_ *)lp;
-        if (!v->header || !nh || !tt_mem_readable(nh, sizeof *nh) || nh->hdr.hwndFrom != v->header) return 0;
-        int code = (int)nh->hdr.code, w = code <= -300 && code >= -308 ? code - 20 : code;   /* HDN_*A -> HDN_*W */
+        NMHEADER_ nh_snap{};
+        if (!v->header || !nh || !tt_probe_peek_copy(&nh_snap, nh, sizeof nh_snap) || nh_snap.hdr.hwndFrom != v->header) return 0;
+        int code = (int)nh_snap.hdr.code, w = code <= -300 && code >= -308 ? code - 20 : code;   /* HDN_*A -> HDN_*W */
         switch (w) {
         case -322: {   /* HDN_ITEMCLICK: LVN_COLUMNCLICK first */
-            NMLISTVIEW_ nm = {}; nm.iItem = -1; nm.iSubItem = nh->iItem;
+            NMLISTVIEW_ nm = {}; nm.iItem = -1; nm.iSubItem = nh_snap.iItem;
             lv_notify(v, &nm, LVN_COLUMNCLICK);
             if (v->dead) return 0;
             break;
         }
-        case -325: set_column_width(v, nh->iItem, -1, false); if (v->dead) return 0; break;   /* HDN_DIVIDERDBLCLICK: autosize first */
+        case -325: set_column_width(v, nh_snap.iItem, -1, false); if (v->dead) return 0; break;   /* HDN_DIVIDERDBLCLICK: autosize first */
         case -310: if (!(v->ex & LVS_EX_HEADERDRAGDROP)) return 1; break;               /* HDN_BEGINDRAG: no reordering */
         /* Windows keeps HDN_ITEMDBLCLICK, BEGINTRACK, BEGIN/ENDFILTEREDIT, ITEMSTATEICONCLICK, ITEMKEYDOWN and header NM_CUSTOMDRAW inside */
         case -12: case -323: case -326: case -314: case -315: case -316: case -317: return 0;
         }
-        const int col = nh->iItem;   /* read once: the painting below runs the program */
-        if (w == -321 && nh->pitem && tt_mem_readable(nh->pitem, offsetof(HDITEMW_, cxy) + sizeof(int)) &&
-            (nh->pitem->mask & HDI_WIDTH) && col >= 0 && col < (int)v->cols.size()) {
-            int new_cx = nh->pitem->cxy;
-            if (v->cols[(size_t)col].cx != new_cx) {
-                update_window(h);
-                if (v->dead || col >= (int)v->cols.size()) return 0;
-                v->cols[(size_t)col].cx = new_cx;   /* HDN_ITEMCHANGED: a column was resized */
-                update_scroll(v); redraw(v);
-                update_window(h);
-                if (v->dead) return 0;
+        const int col = nh_snap.iItem;   /* read once: the painting below runs the program */
+        if (w == -321 && nh_snap.pitem && col >= 0 && col < (int)v->cols.size()) {
+            struct HdiPrefix { UINT mask; int cxy; };
+            static_assert(offsetof(HDITEMW_, mask) == offsetof(HdiPrefix, mask) &&
+                          offsetof(HDITEMW_, cxy) == offsetof(HdiPrefix, cxy));
+            HdiPrefix hdi{};
+            if (tt_probe_peek_copy(&hdi, nh_snap.pitem, sizeof hdi) && (hdi.mask & HDI_WIDTH)) {
+                int new_cx = hdi.cxy;
+                if (v->cols[(size_t)col].cx != new_cx) {
+                    update_window(h);
+                    if (v->dead || col >= (int)v->cols.size()) return 0;
+                    v->cols[(size_t)col].cx = new_cx;   /* HDN_ITEMCHANGED: a column was resized */
+                    update_scroll(v); redraw(v);
+                    update_window(h);
+                    if (v->dead) return 0;
+                }
             }
         }
         LRESULT pr = v->hdr_quiet && (w == -320 || w == -321) ? 0 : forward_header(v, nh);

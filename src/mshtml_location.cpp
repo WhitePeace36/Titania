@@ -3711,10 +3711,12 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             HRESULT hr = h->host_qi_doc(kIID_Doc7, reinterpret_cast<void **>(&doc7));
             h->host_release_inner();
             if (hr < 0 || !doc7) return hr < 0 ? hr : E_FAIL;
-            void **vt = *reinterpret_cast<void ***>(doc7);
-            using fn_gs = HRESULT (WINAPI *)(tt::IUnknown *, void **);
-            hr = reinterpret_cast<fn_gs>(vt[9])(doc7, p);
-            doc7->Release();
+            tt::CallRefs refs;
+            refs.hold(doc7, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+            void *fn_gs = nullptr;
+            if (!tt_peek_com_slot(doc7, 9, &fn_gs)) return E_FAIL;
+            using fn_gs_t = HRESULT (WINAPI *)(tt::IUnknown *, void **);
+            { tt::AppCall app; hr = reinterpret_cast<fn_gs_t>(fn_gs)(doc7, p); }
             return hr;
         }
         HRESULT WINAPI getComputedStyle(void *elt, BSTR, void **p) override
@@ -4263,13 +4265,15 @@ public:
     }
     HRESULT WINAPI get_Image(void **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!p || !tt_mem_writable(p, sizeof(void *)) || !tt_poke_zero(p, sizeof(void *))) return E_POINTER;
         auto *h = lock_host();
         if (!h) return E_FAIL;
-        *p = new (std::nothrow) HtmlImageFactoryObj(h);
+        auto *obj = new (std::nothrow) HtmlImageFactoryObj(h);
         h->host_release_inner();
-        return *p ? S_OK : E_OUTOFMEMORY;
+        if (!obj) return E_OUTOFMEMORY;
+        void *out = obj;
+        if (!tt_probe_poke_copy(p, &out, sizeof out)) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_location(void **p) override
     {
@@ -4281,9 +4285,11 @@ public:
     }
     HRESULT WINAPI get_history(void **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = ensure_history();
-        return *p ? S_OK : E_OUTOFMEMORY;
+        if (!p || !tt_mem_writable(p, sizeof(void *)) || !tt_poke_zero(p, sizeof(void *))) return E_POINTER;
+        void *out = ensure_history();
+        if (!out) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(p, &out, sizeof out)) { static_cast<tt::IUnknown *>(out)->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI close() override
     {
@@ -4303,9 +4309,11 @@ public:
     HRESULT WINAPI get_opener(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); p->vt = VT_EMPTY; return S_OK; }
     HRESULT WINAPI get_navigator(void **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = ensure_navigator();
-        return *p ? S_OK : E_OUTOFMEMORY;
+        if (!p || !tt_mem_writable(p, sizeof(void *)) || !tt_poke_zero(p, sizeof(void *))) return E_POINTER;
+        void *out = ensure_navigator();
+        if (!out) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(p, &out, sizeof out)) { static_cast<tt::IUnknown *>(out)->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI put_name(BSTR v) override
     {
@@ -4423,19 +4431,23 @@ public:
     HRESULT WINAPI showHelp(BSTR, VARIANT, BSTR) override { return E_NOTIMPL; }
     HRESULT WINAPI get_screen(void **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = ensure_screen();
-        return *p ? S_OK : E_OUTOFMEMORY;
+        if (!p || !tt_mem_writable(p, sizeof(void *)) || !tt_poke_zero(p, sizeof(void *))) return E_POINTER;
+        void *out = ensure_screen();
+        if (!out) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(p, &out, sizeof out)) { static_cast<tt::IUnknown *>(out)->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_Option(void **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!p || !tt_mem_writable(p, sizeof(void *)) || !tt_poke_zero(p, sizeof(void *))) return E_POINTER;
         auto *h = lock_host();
         if (!h) return E_FAIL;
-        *p = new (std::nothrow) HtmlOptionFactoryObj(h);
+        auto *obj = new (std::nothrow) HtmlOptionFactoryObj(h);
         h->host_release_inner();
-        return *p ? S_OK : E_OUTOFMEMORY;
+        if (!obj) return E_OUTOFMEMORY;
+        void *out = obj;
+        if (!tt_probe_poke_copy(p, &out, sizeof out)) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI focus() override
     {

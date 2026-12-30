@@ -399,19 +399,20 @@ class PipeTextStreamObj final : public tt::Com<PipeTextStreamObj, ITextStream_sr
 
     static BSTR bytes_to_bstr(const char *data, size_t len)
     {
-        if (!len) return tt_SysAllocStringLen(nullptr, 0);
-        if (len > 0x7FFFFFFFu) return nullptr;
+        constexpr size_t kMaxBstrChars = (UINT32_MAX - 6u) / 2u;
+        if (!len) return tt_alloc_bstr(nullptr, 0);
+        if (len > kMaxBstrChars) return nullptr;
         auto mb2wc = api_web<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
         if (mb2wc) {
             int need = mb2wc(0, 0, data, (int)len, nullptr, 0);
-            if (need > 0 && (size_t)need <= 0x7FFFFFFFu) {
-                BSTR b = tt_SysAllocStringLen(nullptr, (UINT)need);
+            if (need > 0 && (size_t)need <= kMaxBstrChars) {
+                BSTR b = tt_alloc_bstr(nullptr, (size_t)need);
                 if (!b) return nullptr;
                 if (mb2wc(0, 0, data, (int)len, b, need) > 0) return b;
                 tt_SysFreeString(b);
             }
         }
-        BSTR b = tt_SysAllocStringLen(nullptr, (UINT)len);
+        BSTR b = tt_alloc_bstr(nullptr, len);
         if (!b) return nullptr;
         for (size_t i = 0; i < len; i++) b[i] = (WCHAR)(unsigned char)data[i];
         return b;
@@ -550,16 +551,17 @@ public:
 
     HRESULT WINAPI Read(LONG Characters, BSTR *Text) override
     {
-        if (!Text || !tt_mem_writable(Text, sizeof(BSTR))) return E_POINTER;
-        *Text = nullptr;
+        if (!Text || !tt_mem_writable(Text, sizeof(BSTR)) || !tt_poke_zero(Text, sizeof(BSTR))) return E_POINTER;
         if (Characters < 0) return E_INVALIDARG_;
         pthread_mutex_lock(&lock_);
         if (closed_) { pthread_mutex_unlock(&lock_); return E_FAIL_; }
         if (mode_ != 1) { pthread_mutex_unlock(&lock_); return CTL_E_BADFILEMODE_; }
         if (Characters == 0) {
             pthread_mutex_unlock(&lock_);
-            *Text = tt_SysAllocStringLen(nullptr, 0);
-            return *Text ? S_OK : E_OUTOFMEMORY_;
+            BSTR empty = tt_alloc_bstr(nullptr, 0);
+            if (!empty) return E_OUTOFMEMORY_;
+            if (!tt_probe_poke_copy(Text, &empty, sizeof empty)) { tt_SysFreeString(empty); return E_POINTER; }
+            return S_OK;
         }
         if (peek_byte_locked() < 0) {
             pthread_mutex_unlock(&lock_);
@@ -579,14 +581,15 @@ public:
         }
         if (cn && !acc.append(chunk, cn)) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY_; }
         pthread_mutex_unlock(&lock_);
-        *Text = bytes_to_bstr(acc.data(), acc.size());
-        return *Text ? S_OK : E_OUTOFMEMORY_;
+        BSTR out_b = bytes_to_bstr(acc.data(), acc.size());
+        if (!out_b) return E_OUTOFMEMORY_;
+        if (!tt_probe_poke_copy(Text, &out_b, sizeof out_b)) { tt_SysFreeString(out_b); return E_POINTER; }
+        return S_OK;
     }
 
     HRESULT WINAPI ReadLine(BSTR *Text) override
     {
-        if (!Text || !tt_mem_writable(Text, sizeof(BSTR))) return E_POINTER;
-        *Text = nullptr;
+        if (!Text || !tt_mem_writable(Text, sizeof(BSTR)) || !tt_poke_zero(Text, sizeof(BSTR))) return E_POINTER;
         pthread_mutex_lock(&lock_);
         if (closed_) { pthread_mutex_unlock(&lock_); return E_FAIL_; }
         if (mode_ != 1) { pthread_mutex_unlock(&lock_); return CTL_E_BADFILEMODE_; }
@@ -613,14 +616,15 @@ public:
         }
         if (cn && !line.append(chunk, cn)) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY_; }
         pthread_mutex_unlock(&lock_);
-        *Text = bytes_to_bstr(line.data(), line.size());
-        return *Text ? S_OK : E_OUTOFMEMORY_;
+        BSTR out_b = bytes_to_bstr(line.data(), line.size());
+        if (!out_b) return E_OUTOFMEMORY_;
+        if (!tt_probe_poke_copy(Text, &out_b, sizeof out_b)) { tt_SysFreeString(out_b); return E_POINTER; }
+        return S_OK;
     }
 
     HRESULT WINAPI ReadAll(BSTR *Text) override
     {
-        if (!Text || !tt_mem_writable(Text, sizeof(BSTR))) return E_POINTER;
-        *Text = nullptr;
+        if (!Text || !tt_mem_writable(Text, sizeof(BSTR)) || !tt_poke_zero(Text, sizeof(BSTR))) return E_POINTER;
         pthread_mutex_lock(&lock_);
         if (closed_) { pthread_mutex_unlock(&lock_); return E_FAIL_; }
         if (mode_ != 1) { pthread_mutex_unlock(&lock_); return CTL_E_BADFILEMODE_; }
@@ -642,8 +646,10 @@ public:
         }
         if (cn && !all.append(chunk, cn)) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY_; }
         pthread_mutex_unlock(&lock_);
-        *Text = bytes_to_bstr(all.data(), all.size());
-        return *Text ? S_OK : E_OUTOFMEMORY_;
+        BSTR out_b = bytes_to_bstr(all.data(), all.size());
+        if (!out_b) return E_OUTOFMEMORY_;
+        if (!tt_probe_poke_copy(Text, &out_b, sizeof out_b)) { tt_SysFreeString(out_b); return E_POINTER; }
+        return S_OK;
     }
 
     HRESULT WINAPI Write(BSTR Text) override
@@ -1038,9 +1044,8 @@ static WINAPI HRESULT tt_iertutil_PrivateCoInternetCanonicalizeIUri(void *uri, D
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     *out = nullptr;
-    if (!uri || !tt_probe_com_slots(uri, {18, 7})) return E_INVALIDARG_;
-    void **vt = *reinterpret_cast<void ***>(uri);
-    void *fn18 = vt[18], *fn7 = vt[7];
+    void *fn18 = nullptr, *fn7 = nullptr;
+    if (!uri || !tt_peek_com_slot(uri, 18, &fn18) || !tt_peek_com_slot(uri, 7, &fn7, false)) return E_INVALIDARG_;
     using fn_get_bstr = HRESULT (WINAPI *)(void *, BSTR *);
     BSTR raw = nullptr;
     HRESULT hr;
@@ -1131,20 +1136,20 @@ static WINAPI HRESULT tt_iertutil_IUriBuilderInternalCreateDomain(void *b, DWORD
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     *out = nullptr;
-    if (!b || !tt_probe_com_slots(b, {3})) return E_INVALIDARG_;
-    void **vt = *reinterpret_cast<void ***>(b);
+    void *fn3 = nullptr;
+    if (!b || !tt_peek_com_slot(b, 3, &fn3)) return E_INVALIDARG_;
     using fn_cus = HRESULT (WINAPI *)(void *, DWORD, ULONG_PTR, tt::IUnknown **);
     tt::IUnknown *uri = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = reinterpret_cast<fn_cus>(vt[3])(b, 0, 0, &uri); } /* CreateUriSimple */
+    { tt::AppCall app; hr = reinterpret_cast<fn_cus>(fn3)(b, 0, 0, &uri); } /* CreateUriSimple */
     if (hr < 0 || !uri) return hr < 0 ? hr : E_FAIL_;
     tt::CallRefs refs;
-    refs.hold(uri);
-    if (!tt_probe_com_slots(uri, {10})) return E_FAIL_;
-    void **uvt = *reinterpret_cast<void ***>(uri);
+    refs.hold(uri, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    void *fn10 = nullptr;
+    if (!tt_peek_com_slot(uri, 10, &fn10)) return E_FAIL_;
     using fn_gd = HRESULT (WINAPI *)(tt::IUnknown *, BSTR *);
     BSTR dom = nullptr;
-    { tt::AppCall app; hr = reinterpret_cast<fn_gd>(uvt[10])(uri, &dom); } /* GetDomain */
+    { tt::AppCall app; hr = reinterpret_cast<fn_gd>(fn10)(uri, &dom); } /* GetDomain */
     if (hr < 0 || !dom) { if (dom) tt_SysFreeString(dom); return hr < 0 ? hr : S_FALSE; }
     std::u16string ds;
     bool ok = read_guest_wstr_web(reinterpret_cast<const WCHAR *>(dom), ds);
@@ -1533,18 +1538,20 @@ static void mshtml_dispex_free_var(void *p)
 
 static void mshtml_dispex_set_prop(tt::IUnknown *win_unk, const char16_t *name, const VARIANT *val)
 {
-    if (!win_unk || !val || !tt_probe_com_slots(win_unk, { 0 })) return;
+    void *qi_fn = nullptr;
+    if (!win_unk || !val || !tt_peek_com_slot(win_unk, 0, &qi_fn)) return;
     static constexpr GUID kIID_DispEx = { 0xA6EF9860, 0xC720, 0x11D0, { 0x93,0x37,0x00,0xA0,0xC9,0x0D,0xCA,0xA9 } };
     GUID giid = kIID_DispEx;
     asm volatile("" : "+m"(giid));
     tt::IUnknown *dex = nullptr;
+    using fn_qi = HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, void **);
     HRESULT qhr;
-    { tt::AppCall app; qhr = win_unk->QueryInterface(giid, reinterpret_cast<void **>(&dex)); }
+    { tt::AppCall app; qhr = reinterpret_cast<fn_qi>(qi_fn)(win_unk, giid, reinterpret_cast<void **>(&dex)); }
     if (qhr < 0 || !dex) return;
     tt::CallRefs refs;
     refs.hold(dex, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-    if (!tt_probe_com_slots(dex, { 7, 8 })) return;
-    void **vt = *reinterpret_cast<void ***>(dex);
+    void *fn7 = nullptr, *fn8 = nullptr;
+    if (!tt_peek_com_slot(dex, 7, &fn7) || !tt_peek_com_slot(dex, 8, &fn8, false)) return;
     using fn_gd = HRESULT (WINAPI *)(tt::IUnknown *, BSTR, DWORD, LONG *);
     using fn_inv = HRESULT (WINAPI *)(tt::IUnknown *, LONG, DWORD, WORD, DISPPARAMS *, VARIANT *, void *, void *);
     BSTR bn = tt_SysAllocString(reinterpret_cast<const WCHAR *>(name));
@@ -1552,7 +1559,7 @@ static void mshtml_dispex_set_prop(tt::IUnknown *win_unk, const char16_t *name, 
     refs.hold(bn, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
     LONG id = -1;
     HRESULT hr;
-    { tt::AppCall app; hr = reinterpret_cast<fn_gd>(vt[7])(dex, bn, 0x00000002u /* fdexNameEnsure */, &id); }
+    { tt::AppCall app; hr = reinterpret_cast<fn_gd>(fn7)(dex, bn, 0x00000002u /* fdexNameEnsure */, &id); }
     refs.undo(bn);
     if (hr >= 0) {
         VARIANT *arg = static_cast<VARIANT *>(tt_heap_alloc(sizeof(VARIANT), true));
@@ -1566,7 +1573,7 @@ static void mshtml_dispex_set_prop(tt::IUnknown *win_unk, const char16_t *name, 
             dp.rgdispidNamedArgs = &named;
             dp.cArgs = 1;
             dp.cNamedArgs = 1;
-            { tt::AppCall app; reinterpret_cast<fn_inv>(vt[8])(dex, id, 0x0409, 4 /* DISPATCH_PROPERTYPUT */, &dp, nullptr, nullptr, nullptr); }
+            { tt::AppCall app; reinterpret_cast<fn_inv>(fn8)(dex, id, 0x0409, 4 /* DISPATCH_PROPERTYPUT */, &dp, nullptr, nullptr, nullptr); }
         }
         if (arg->vt != VT_EMPTY) {
             VARIANT tmp = *arg;
@@ -1580,18 +1587,20 @@ static void mshtml_dispex_set_prop(tt::IUnknown *win_unk, const char16_t *name, 
 
 static void mshtml_dispex_get_prop(tt::IUnknown *win_unk, const char16_t *name, VARIANT *out)
 {
-    if (!win_unk || !out || !tt_probe_com_slots(win_unk, { 0 })) return;
+    void *qi_fn = nullptr;
+    if (!win_unk || !out || !tt_peek_com_slot(win_unk, 0, &qi_fn)) return;
     static constexpr GUID kIID_DispEx = { 0xA6EF9860, 0xC720, 0x11D0, { 0x93,0x37,0x00,0xA0,0xC9,0x0D,0xCA,0xA9 } };
     GUID giid = kIID_DispEx;
     asm volatile("" : "+m"(giid));
     tt::IUnknown *dex = nullptr;
+    using fn_qi = HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, void **);
     HRESULT qhr;
-    { tt::AppCall app; qhr = win_unk->QueryInterface(giid, reinterpret_cast<void **>(&dex)); }
+    { tt::AppCall app; qhr = reinterpret_cast<fn_qi>(qi_fn)(win_unk, giid, reinterpret_cast<void **>(&dex)); }
     if (qhr < 0 || !dex) return;
     tt::CallRefs refs;
     refs.hold(dex, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-    if (!tt_probe_com_slots(dex, { 7, 8 })) return;
-    void **vt = *reinterpret_cast<void ***>(dex);
+    void *fn7 = nullptr, *fn8 = nullptr;
+    if (!tt_peek_com_slot(dex, 7, &fn7) || !tt_peek_com_slot(dex, 8, &fn8, false)) return;
     using fn_gd = HRESULT (WINAPI *)(tt::IUnknown *, BSTR, DWORD, LONG *);
     using fn_inv = HRESULT (WINAPI *)(tt::IUnknown *, LONG, DWORD, WORD, DISPPARAMS *, VARIANT *, void *, void *);
     BSTR bn = tt_SysAllocString(reinterpret_cast<const WCHAR *>(name));
@@ -1599,7 +1608,7 @@ static void mshtml_dispex_get_prop(tt::IUnknown *win_unk, const char16_t *name, 
     refs.hold(bn, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
     LONG id = -1;
     HRESULT hr;
-    { tt::AppCall app; hr = reinterpret_cast<fn_gd>(vt[7])(dex, bn, 0x00000001u /* fdexNameCaseInsensitive */, &id); }
+    { tt::AppCall app; hr = reinterpret_cast<fn_gd>(fn7)(dex, bn, 0x00000001u /* fdexNameCaseInsensitive */, &id); }
     refs.undo(bn);
     if (hr >= 0) {
         VARIANT *res = static_cast<VARIANT *>(tt_heap_alloc(sizeof(VARIANT), true));
@@ -1608,7 +1617,7 @@ static void mshtml_dispex_get_prop(tt::IUnknown *win_unk, const char16_t *name, 
         tt::UnwindUndo res_u(res, mshtml_dispex_free_var);
         DISPPARAMS dp{};
         HRESULT ihr;
-        { tt::AppCall app; ihr = reinterpret_cast<fn_inv>(vt[8])(dex, id, 0x0409, 2 /* DISPATCH_PROPERTYGET */, &dp, res, nullptr, nullptr); }
+        { tt::AppCall app; ihr = reinterpret_cast<fn_inv>(fn8)(dex, id, 0x0409, 2 /* DISPATCH_PROPERTYGET */, &dp, res, nullptr, nullptr); }
         if (ihr >= 0) tt_VariantCopy(out, res);
         if (res->vt != VT_EMPTY) {
             VARIANT tmp = *res;
@@ -1634,20 +1643,33 @@ static HRESULT host_html_doc_window(HWND hwndParent, const std::u16string &url,
     HRESULT hr = cci(&kCLSID_HTMLDoc, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &kIID_Doc2, reinterpret_cast<void **>(&doc));
     if (hr < 0 || !doc) return hr < 0 ? hr : E_OUTOFMEMORY_;
     tt::CallRefs refs;
-    refs.hold(doc);
+    refs.hold(doc, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
 
     tt::IUnknown *psi = nullptr;
-    if (doc->QueryInterface(kIID_PSI, reinterpret_cast<void **>(&psi)) >= 0 && psi) {
-        void **pvt = *reinterpret_cast<void ***>(psi);
-        reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *)>(pvt[8])(psi); /* InitNew */
-        psi->Release();
+    void *doc_qi = nullptr;
+    if (tt_peek_com_slot(doc, 0, &doc_qi)) {
+        using fn_qi = HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, void **);
+        HRESULT qhr;
+        { tt::AppCall app; qhr = reinterpret_cast<fn_qi>(doc_qi)(doc, kIID_PSI, reinterpret_cast<void **>(&psi)); }
+        if (qhr >= 0 && psi) {
+            refs.hold(psi, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            void *psi_init = nullptr;
+            if (tt_peek_com_slot(psi, 8, &psi_init)) {
+                tt::AppCall app;
+                reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *)>(psi_init)(psi); /* InitNew */
+            }
+            refs.undo(psi);
+        }
     }
 
     /* Wire dialogArguments before writing HTML so inline <script> sees it */
     tt::IUnknown *win = nullptr;
-    void **dvt = *reinterpret_cast<void ***>(doc);
-    reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown **)>(dvt[108])(doc, &win); /* get_parentWindow */
-    if (win) refs.hold(win);
+    void *doc_gpwin = nullptr;
+    if (tt_peek_com_slot(doc, 108, &doc_gpwin)) {
+        tt::AppCall app;
+        reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown **)>(doc_gpwin)(doc, &win); /* get_parentWindow */
+    }
+    if (win) refs.hold(win, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     if (win && arg_in) mshtml_dispex_set_prop(win, u"dialogArguments", arg_in);
 
     /* Create Win32 host window */
@@ -1698,8 +1720,15 @@ static HRESULT host_html_doc_window(HWND hwndParent, const std::u16string &url,
                 if (v.bstrVal) {
                     sap(sa, &i0, &v);
                     tt_VariantClear(&v);
-                    reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *, SAFEARRAY *)>(dvt[59])(doc, sa); /* write */
-                    reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *)>(dvt[62])(doc); /* close */
+                    void *doc_write = nullptr, *doc_close = nullptr;
+                    if (tt_peek_com_slot(doc, 59, &doc_write)) {
+                        tt::AppCall app;
+                        reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *, SAFEARRAY *)>(doc_write)(doc, sa); /* write */
+                    }
+                    if (tt_peek_com_slot(doc, 62, &doc_close)) {
+                        tt::AppCall app;
+                        reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *)>(doc_close)(doc); /* close */
+                    }
                 }
                 sa_u.end();
                 sad(sa);
@@ -1712,11 +1741,14 @@ static HRESULT host_html_doc_window(HWND hwndParent, const std::u16string &url,
     bool headless = (!wd || !*wd || strncmp(wd, "titania-none-", 13) == 0);
     auto is_closed = [&]() -> bool {
         if (!win) return true;
-        void **wvt = *reinterpret_cast<void ***>(win);
+        void *win_closed = nullptr;
         VARIANT_BOOL cl = VARIANT_FALSE;
         /* IHTMLWindow2::get_closed is slot 60 */
-        if (reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *, VARIANT_BOOL *)>(wvt[60])(win, &cl) >= 0 && cl != VARIANT_FALSE)
-            return true;
+        if (tt_peek_com_slot(win, 60, &win_closed)) {
+            HRESULT chr;
+            { tt::AppCall app; chr = reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *, VARIANT_BOOL *)>(win_closed)(win, &cl); }
+            if (chr >= 0 && cl != VARIANT_FALSE) return true;
+        }
         return dlg && isw && !isw(dlg);
     };
     if (pm && tm && dm) {
@@ -2847,12 +2879,13 @@ TT_EXPORTS("bcp47langs", bcp47langs,
 
 static WINAPI HRESULT tt_DoOpenPipeStream(HANDLE pipe, LONG mode, ITextStream_sr **ret)
 {
-    if (!ret || !tt_mem_writable(ret, sizeof(ITextStream_sr *))) return E_POINTER;
-    *ret = nullptr;
+    if (!ret || !tt_mem_writable(ret, sizeof(ITextStream_sr *)) || !tt_poke_zero(ret, sizeof(ITextStream_sr *))) return E_POINTER;
     if (!pipe || pipe == (HANDLE)(LONG_PTR)-1) return E_INVALIDARG_;
     if (mode != 1 && mode != 2 && mode != 8) return E_INVALIDARG_;
-    *ret = new (std::nothrow) PipeTextStreamObj(pipe, mode);
-    return *ret ? S_OK : E_OUTOFMEMORY_;
+    ITextStream_sr *obj = new (std::nothrow) PipeTextStreamObj(pipe, mode);
+    if (!obj) return E_OUTOFMEMORY_;
+    if (!tt_probe_poke_copy(ret, &obj, sizeof obj)) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_scrrun_DllCanUnloadNow()
