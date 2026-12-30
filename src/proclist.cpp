@@ -411,6 +411,13 @@ void tt_proclist_handles_ready(void)
     p->table = t;
     __atomic_store_n(&p->table.ptr, ptr, __ATOMIC_RELEASE);   /* last: 0 is "not yet" */
 }
+bool tt_proclist_own_handle_table(tt_handle_table *out)
+{
+    const tt_proc_page *p = __atomic_load_n(&own_page, __ATOMIC_ACQUIRE);
+    if (!__atomic_load_n(&p->table.ptr, __ATOMIC_ACQUIRE)) return false;
+    *out = p->table;
+    return true;
+}
 static void publish_page(const std::string &f)
 {
     std::string path = f + ".t";

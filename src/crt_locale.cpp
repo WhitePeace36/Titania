@@ -689,7 +689,7 @@ template <crt_dll D> static crt_locinfo *setlocale_locinfo_(int cat, const char 
     if (s[0] == 'C' && !s[1]) {
         crt_locinfo *cl = c_locale();
         if (!cl) return nullptr;
-        if (cur == cl) return cur;
+        if (cur == cl || (cat != CRT_LC_ALL && !cur->cat[cat])) return cur;
         if (cat == CRT_LC_ALL) {
             int u = ucrt ? 1 : 0;
             __atomic_add_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
@@ -697,6 +697,8 @@ template <crt_dll D> static crt_locinfo *setlocale_locinfo_(int cat, const char 
             __atomic_sub_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
             return cl;
         }
+    } else if (s[0] && cur->lc_category[cat].locale && !strcmp(cur->lc_category[cat].locale, s)) {
+        return cur;
     }
     int u = ucrt ? 1 : 0;
     __atomic_add_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
@@ -755,9 +757,16 @@ template <bool U> static CDECL unsigned int *unguarded_readlc_active_add_func_(v
 template <crt_dll D> static WCHAR *wsetlocale_(int cat, const WCHAR *s, bool ucrt)
 {
     if (cat < 0 || cat > 5) { crt_refuse<D>(); return nullptr; }
+    const char *cs = nullptr;
     std::string a;
-    if (s && !try_u8(s, a)) { errno = ENOMEM; return nullptr; }
-    crt_locinfo *li = setlocale_locinfo_<D>(cat, s ? a.c_str() : nullptr, ucrt);
+    if (s) {
+        if (s[0] == 'C' && !s[1]) cs = "C";
+        else {
+            if (!try_u8(s, a)) { errno = ENOMEM; return nullptr; }
+            cs = a.c_str();
+        }
+    }
+    crt_locinfo *li = setlocale_locinfo_<D>(cat, cs, ucrt);
     return li ? li->lc_category[cat].wlocale : nullptr;
 }
 static CDECL WCHAR *tt__wsetlocale(int cat, const WCHAR *s) { return wsetlocale_<CRT_MSVCRT>(cat, s, false); }
@@ -786,7 +795,14 @@ static crt_locale_struct *make_locale(int cat, const char *s, bool ucrt)
 static void *ms_locale(crt_locale_struct *l) { if (l) l->locinfo = (crt_locinfo *)&l->locinfo->ms.v; return l; }
 static CDECL void *ucrt__create_locale(int cat, const char *s) { return make_locale(cat, s, true); }
 static CDECL void *tt__create_locale(int cat, const char *s) { return ms_locale(make_locale(cat, s, false)); }
-static crt_locale_struct *wmake_locale(int cat, const WCHAR *s, bool ucrt) { if (!s) { errno = EINVAL; return nullptr; } std::string a; if (!try_u8(s, a)) { errno = ENOMEM; return nullptr; } return make_locale(cat, a.c_str(), ucrt); }
+static crt_locale_struct *wmake_locale(int cat, const WCHAR *s, bool ucrt)
+{
+    if (!s) { errno = EINVAL; return nullptr; }
+    if (s[0] == 'C' && !s[1]) return make_locale(cat, "C", ucrt);
+    std::string a;
+    if (!try_u8(s, a)) { errno = ENOMEM; return nullptr; }
+    return make_locale(cat, a.c_str(), ucrt);
+}
 static CDECL void *ucrt__wcreate_locale(int cat, const WCHAR *s) { return wmake_locale(cat, s, true); }
 static CDECL void *tt__wcreate_locale(int cat, const WCHAR *s) { return ms_locale(wmake_locale(cat, s, false)); }
 static CDECL void tt__free_locale(void *l) { if (l) tt_heap_free(l); }
@@ -919,10 +935,23 @@ constexpr DWORD STRINGSORT = 0x1000, IGNORECASE = 1;
 /* narrow text in the code page of LC_COLLATE (Win11 26100, both DLLs: sweep280 text.*.strcoll.*); no more units than bytes.
  * bad: some of it is no text in that code page, which Windows does not compare (sweep315 coll.*) */
 struct widened {
-    WCHAR sbuf[256]; std::vector<WCHAR> heap; WCHAR *p = sbuf; int n = 0; bool bad = false;
+    WCHAR sbuf[256]; std::vector<WCHAR> heap; WCHAR *p = sbuf; int n = 0; bool bad = false; bool oom = false;
     widened(unsigned cp, const char *s, size_t len) {
         if (!len) return;
-        if (len > 256) { heap.resize(len); p = heap.data(); }
+        if (len > 256) {
+            if (!tt::try_vec_grow(heap, len)) { oom = true; return; }
+            heap.resize(len);
+            p = heap.data();
+        }
+        if (cp == 65001u || (cp >= 4u && tt_cp_ascii(cp))) {
+            size_t i = 0;
+            for (; i < len; i++) {
+                unsigned char c = (unsigned char)s[i];
+                if (__builtin_expect(c >= 0x80u, 0)) break;
+                p[i] = c;
+            }
+            if (__builtin_expect(i == len, 1)) { n = (int)len; return; }
+        }
         n = tt_mb_to_utf16(cp, s, (int)len, p, (int)len);
         if (n < 0) n = 0;
         char all = 0;
@@ -963,6 +992,7 @@ template <crt_dll D = CRT_SHARED, bool U = (D == CRT_UCRT)> int coll_a(const cha
     }
     int saved = errno;                                       /* the first use of a code page or a locale reads files */
     widened wa(li->lc_collate_cp, a, strnlen(a, n)), wb(li->lc_collate_cp, b, strnlen(b, n));
+    if (__builtin_expect(wa.oom || wb.oom, 0)) { errno = ENOMEM; return NLSCMPERROR; }
     if (__builtin_expect((wa.bad && wb.n) || (wb.bad && wa.n), 0)) { errno = EINVAL; return NLSCMPERROR; }   /* (beside an empty text: not recorded, compared as before) */
     int r = tt_nls_compare(l, STRINGSORT | (ci ? IGNORECASE : 0), wa.p, wa.n, wb.p, wb.n);
     if (!r) { errno = EINVAL; return NLSCMPERROR; }
@@ -1043,6 +1073,7 @@ template <bool asked, bool U> static CDECL size_t strxfrm_(char *d, const char *
     }
     int saved = errno;
     widened w(li->lc_collate_cp, s, len);
+    if (__builtin_expect(w.oom, 0)) { if (n) d[0] = 0; errno = ENOMEM; return INT_MAX; }
     if (__builtin_expect(w.bad, 0)) { if (n) d[0] = 0; errno = 42 /* EILSEQ */; return INT_MAX; }
     return xfrm(d, n, w.p, w.n, l, false, saved);
 }

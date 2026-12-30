@@ -23138,3 +23138,10 @@ src/p2_web_mshtml_classes.cpp         ^test_h47_p2_av09_spn11_1440\b
 src/debugapi.cpp                      ^test_h47_p2_av09_spn11_1440\b
 src/ntdll_proc_rtl.cpp                ^test_h47_p2_av09_spn11_1440\b
 tests/test_h47_p2_av09_spn11_1440.c   ^test_h47_p2_av09_spn11_1440\b
+# test_h46_p1_apc01_05_07_1440: H46-APC-07 (msvcrt.cpp) + H46-RMW-09 (process_suspend.cpp/proclist.cpp) + H46-NLS-07 (crt_locale.cpp) + H46-APC-01 (ws2_32.cpp)
+src/msvcrt.cpp                        ^test_h46_p1_apc01_05_07_1440\b
+src/process_suspend.cpp               ^test_h46_p1_apc01_05_07_1440\b
+src/proclist.cpp                      ^test_h46_p1_apc01_05_07_1440\b
+src/proclist.h                        ^test_h46_p1_apc01_05_07_1440\b
+src/crt_locale.cpp                    ^test_h46_p1_apc01_05_07_1440\b
+tests/test_h46_p1_apc01_05_07_1440.c  ^test_h46_p1_apc01_05_07_1440\b

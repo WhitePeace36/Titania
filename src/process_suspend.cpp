@@ -1,6 +1,8 @@
 /* process_suspend.cpp: where a thread may be stopped, the suspend signal handler, no-suspend regions and
  * condition variables, SuspendThread/ResumeThread, thread contexts (split from process.cpp) */
 #include "remote_thread.h"
+#include "handle_table.h"
+#include "proclist.h"
 #include "nt_hook_call.h"
 #include "process_internal.h"
 #include "module_lookup.h"
@@ -4196,7 +4198,30 @@ static WINAPI void __attribute__((noreturn)) tt_FreeLibraryAndExitThread(HMODULE
 
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
-static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
+static tt_object *const *g_ht_handles;
+static const DWORD *g_ht_access;
+static int g_ht_state;   /* 0 = uninit, 1 = ready, -1 = unavailable */
+
+static WINAPI __attribute__((noinline, cold)) bool ht_peek_init_ms(void)
+{
+    tt_handle_table t;
+    if (tt_proclist_own_handle_table(&t) && t.handles && t.access) {
+        __atomic_store_n(&g_ht_handles, (tt_object *const *)(uintptr_t)t.handles, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ht_access, (const DWORD *)(uintptr_t)t.access, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ht_state, 1, __ATOMIC_RELEASE);
+        return true;
+    }
+    if (tt_main_module) __atomic_store_n(&g_ht_state, -1, __ATOMIC_RELEASE);
+    return false;
+}
+static inline __attribute__((always_inline)) bool ht_peek_ready(void)
+{
+    int st = __atomic_load_n(&g_ht_state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(st == 1, 1)) return true;
+    return st == 0 && ht_peek_init_ms();
+}
+
+static WINAPI __attribute__((noinline, cold)) BOOL get_exit_code_thread_slow_ms(HANDLE h, DWORD *code)
 {
     DWORD out = STILL_ACTIVE;
     if (h != (HANDLE)(LONG_PTR)-2) {
@@ -4208,7 +4233,7 @@ static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
             return FALSE;
         }
         if (tt_thread_obj_remote(o.get())) { DWORD c; out = tt_rthread_ended(o.get(), &c) ? c : STILL_ACTIVE; }
-        else out = o->u.thread.t->finished ? o->u.thread.t->exit_code : STILL_ACTIVE;
+        else out = __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_ACQUIRE) ? __atomic_load_n(&o->u.thread.t->exit_code, __ATOMIC_RELAXED) : STILL_ACTIVE;
     }
     if (!code || !tt_mem_writable(code, sizeof *code)) {
         ULONG_PTR ei[2] = { 1, (ULONG_PTR)code };
@@ -4218,10 +4243,49 @@ static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
     *code = out;
     return TRUE;
 }
-
-static WINAPI DWORD tt_GetThreadId(HANDLE h)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
 {
-    if (h == (HANDLE)(LONG_PTR)-2) return tt_win_id(tt_current()->tid);
+    if (h == (HANDLE)(LONG_PTR)-2) {
+        if (__builtin_expect(code != nullptr && tt_poke(code, (DWORD)STILL_ACTIVE), 1)) return TRUE;
+        return get_exit_code_thread_slow_ms(h, code);
+    }
+    uintptr_t v = (uintptr_t)h;
+    if (__builtin_expect(v >= 4 && v / 4 < TT_HANDLE_BLOCK && ht_peek_ready(), 1)) {
+        uint32_t idx = (uint32_t)(v / 4);
+        tt_object *const *ht_h = __atomic_load_n(&g_ht_handles, __ATOMIC_RELAXED);
+        const DWORD *ht_a = __atomic_load_n(&g_ht_access, __ATOMIC_RELAXED);
+        tt_object *o = __atomic_load_n(&ht_h[idx], __ATOMIC_ACQUIRE);
+        if (__builtin_expect(o != nullptr, 1)) {
+            uint32_t seq0 = __atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE);
+            DWORD acc = __atomic_load_n(&ht_a[idx], __ATOMIC_ACQUIRE);
+            if (__builtin_expect(!(seq0 & 1u) && (!acc || (acc & 0x0840u)) &&
+                                 __atomic_load_n(&o->type, __ATOMIC_ACQUIRE) == TT_OBJ_THREAD, 1)) {
+                tt_thread *t = __atomic_load_n(&o->u.thread.t, __ATOMIC_ACQUIRE);
+                if (__builtin_expect(t != nullptr, 1)) {
+                    /* Re-verify life_seq + slot + liveness BEFORE dereferencing type-stable tt_thread* (prevents cross-type union ABA). */
+                    __atomic_signal_fence(__ATOMIC_ACQ_REL);
+                    if (__builtin_expect(__atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE) == seq0 &&
+                                         __atomic_load_n(&ht_h[idx], __ATOMIC_ACQUIRE) == o &&
+                                         __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 0, 1)) {
+                        int fin = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE);
+                        DWORD out = fin ? __atomic_load_n(&t->exit_code, __ATOMIC_RELAXED) : STILL_ACTIVE;
+                        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+                        if (__builtin_expect(__atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE) == seq0 &&
+                                             __atomic_load_n(&ht_h[idx], __ATOMIC_ACQUIRE) == o &&
+                                             __atomic_load_n(&ht_a[idx], __ATOMIC_ACQUIRE) == acc &&
+                                             __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 0, 1)) {
+                            if (__builtin_expect(code != nullptr && tt_poke(code, out), 1)) return TRUE;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return get_exit_code_thread_slow_ms(h, code);
+}
+
+static WINAPI __attribute__((noinline, cold)) DWORD get_thread_id_slow_ms(HANDLE h)
+{
     DWORD rights = 0;
     tt::Ref o = tt_ref_rights(h, TT_OBJ_THREAD, &rights);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
@@ -4231,6 +4295,41 @@ static WINAPI DWORD tt_GetThreadId(HANDLE h)
     }
     if (tt_thread_obj_remote(o.get())) return tt_win_id(tt_rthread_tid(o.get()));   /* a child's primary thread */
     return tt_win_id(tt_thread_id(o->u.thread.t));   /* bug: 0 for a thread that had not started running yet */
+}
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetThreadId(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-2) return tt_win_id((DWORD)__atomic_load_n(&tt_current()->tid, __ATOMIC_RELAXED));
+    uintptr_t v = (uintptr_t)h;
+    if (__builtin_expect(v >= 4 && v / 4 < TT_HANDLE_BLOCK && ht_peek_ready(), 1)) {
+        uint32_t idx = (uint32_t)(v / 4);
+        tt_object *const *ht_h = __atomic_load_n(&g_ht_handles, __ATOMIC_RELAXED);
+        const DWORD *ht_a = __atomic_load_n(&g_ht_access, __ATOMIC_RELAXED);
+        tt_object *o = __atomic_load_n(&ht_h[idx], __ATOMIC_ACQUIRE);
+        if (__builtin_expect(o != nullptr, 1)) {
+            uint32_t seq0 = __atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE);
+            DWORD acc = __atomic_load_n(&ht_a[idx], __ATOMIC_ACQUIRE);
+            if (__builtin_expect(!(seq0 & 1u) && (!acc || (acc & 0x0840u)) &&
+                                 __atomic_load_n(&o->type, __ATOMIC_ACQUIRE) == TT_OBJ_THREAD, 1)) {
+                tt_thread *t = __atomic_load_n(&o->u.thread.t, __ATOMIC_ACQUIRE);
+                if (__builtin_expect(t != nullptr, 1)) {
+                    __atomic_signal_fence(__ATOMIC_ACQ_REL);
+                    if (__builtin_expect(__atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE) == seq0 &&
+                                         __atomic_load_n(&ht_h[idx], __ATOMIC_ACQUIRE) == o &&
+                                         __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 0, 1)) {
+                        pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+                        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+                        if (__builtin_expect(tid != 0 &&
+                                             __atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE) == seq0 &&
+                                             __atomic_load_n(&ht_h[idx], __ATOMIC_ACQUIRE) == o &&
+                                             __atomic_load_n(&ht_a[idx], __ATOMIC_ACQUIRE) == acc &&
+                                             __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 0, 1))
+                            return tt_win_id((DWORD)tid);
+                    }
+                }
+            }
+        }
+    }
+    return get_thread_id_slow_ms(h);
 }
 static WINAPI DWORD tt_GetCurrentThreadId(void) { return (DWORD)*(volatile ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
 static WINAPI DWORD tt_GetCurrentProcessId(void) { return (DWORD)*(volatile ULONG_PTR *)(tt_teb() + TEB_ClientId); }
@@ -4242,15 +4341,41 @@ static WINAPI HANDLE tt_GetCurrentProcess(void) { return (HANDLE)(LONG_PTR)-1; }
 static WINAPI void *tt_NtCurrentTeb(void) { return tt_teb(); }
 TT_EXPORTS("kernel32", process_suspend_teb, TT_X(NtCurrentTeb))
 #endif
-static WINAPI DWORD tt_GetProcessId(HANDLE h)
+static WINAPI __attribute__((noinline, cold)) DWORD get_process_id_slow_ms(HANDLE h)
 {
-    if (h == (HANDLE)(LONG_PTR)-1) return tt_win_id(tt_self_pid());
     DWORD rights = 0;
     tt::Ref o = tt_ref_rights(h, TT_OBJ_PROCESS, &rights);
     DWORD pid = o ? (DWORD)o->u.process.pid : 0;
     if (pid && !tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_INFORMATION, _LIMITED_ */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     if (!pid) tt_set_last_error(ERROR_INVALID_HANDLE);
     return tt_win_id(pid);
+}
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetProcessId(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-1) return tt_win_id(tt_self_pid());
+    uintptr_t v = (uintptr_t)h;
+    if (__builtin_expect(v >= 4 && v / 4 < TT_HANDLE_BLOCK && ht_peek_ready(), 1)) {
+        uint32_t idx = (uint32_t)(v / 4);
+        tt_object *const *ht_h = __atomic_load_n(&g_ht_handles, __ATOMIC_RELAXED);
+        const DWORD *ht_a = __atomic_load_n(&g_ht_access, __ATOMIC_RELAXED);
+        tt_object *o = __atomic_load_n(&ht_h[idx], __ATOMIC_ACQUIRE);
+        if (__builtin_expect(o != nullptr, 1)) {
+            uint32_t seq0 = __atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE);
+            DWORD acc = __atomic_load_n(&ht_a[idx], __ATOMIC_ACQUIRE);
+            if (__builtin_expect(!(seq0 & 1u) && (!acc || (acc & 0x1400u)) &&
+                                 __atomic_load_n(&o->type, __ATOMIC_ACQUIRE) == TT_OBJ_PROCESS, 1)) {
+                DWORD pid = (DWORD)__atomic_load_n(&o->u.process.pid, __ATOMIC_RELAXED);
+                __atomic_signal_fence(__ATOMIC_ACQ_REL);
+                if (__builtin_expect(pid != 0 &&
+                                     __atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE) == seq0 &&
+                                     __atomic_load_n(&ht_h[idx], __ATOMIC_ACQUIRE) == o &&
+                                     __atomic_load_n(&ht_a[idx], __ATOMIC_ACQUIRE) == acc &&
+                                     __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 0, 1))
+                    return tt_win_id(pid);
+            }
+        }
+    }
+    return get_process_id_slow_ms(h);
 }
 
 #ifdef __x86_64__

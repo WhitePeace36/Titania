@@ -146,6 +146,7 @@ static CDECL __attribute__((noinline, cold)) void crt_lock_slow(int idx)
             } while (c != 0u);
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_blocked_futex = prev_futex;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
         }
     }
     __atomic_store_n(&s->owner, self, __ATOMIC_RELAXED);

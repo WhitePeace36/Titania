@@ -68,6 +68,7 @@ void tt_proclist_thread_add(DWORD tid);
 void tt_proclist_thread_remove(DWORD tid);
 void tt_proclist_thread_ended(DWORD tid, DWORD code);
 void tt_proclist_handles_ready(void);                       /* its inherited handles have their values */
+bool tt_proclist_own_handle_table(tt_handle_table *out);    /* own published handle table (lock-free, no syscall) */
 
 /* spawn.cpp. access: tt_process_rights'; max: MAXIMUM_ALLOWED (a host process grants what it has) */
 HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max = false);
