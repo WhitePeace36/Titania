@@ -11,6 +11,8 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/read_once.h"
+#include "util/sd_tail.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include <arpa/inet.h>
@@ -2246,14 +2248,16 @@ static WINAPI DWORD tt_NsiSetObjectSecurity(NSI_OBJECT_SECURITY_PARAMS *params)
     if (!mod || params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
         return NSI_ERR_INVALID_PARAM;
 
-    if (!params->sec_desc || params->sec_desc_len < 20 || params->sec_desc_len > 65536 ||
+    if (!params->sec_desc || params->sec_desc_len < 20 || params->sec_desc_len > TT_SD_MAX ||
         !tt_mem_readable(params->sec_desc, params->sec_desc_len))
         return NSI_ERR_INVALID_PARAM;
 
     const BYTE *raw = (const BYTE *)params->sec_desc;
     if (raw[0] != 1 /* SECURITY_DESCRIPTOR_REVISION */) return NSI_ERR_INVALID_PARAM;
 
-    std::vector<BYTE> copy(raw, raw + params->sec_desc_len);
+    std::vector<BYTE> copy;
+    if (!tt::try_vec_grow(copy, params->sec_desc_len)) return NSI_ERR_NOT_ENOUGH_MEM;
+    copy.assign(raw, raw + params->sec_desc_len);
     tt::ScopedLock l(g_nsi_store_lock);
     g_obj_security[{ mod, (UINT)params->table }] = std::move(copy);
     return NSI_ERR_SUCCESS;

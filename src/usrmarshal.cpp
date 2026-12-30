@@ -108,6 +108,7 @@ extern "C" WINAPI ULONG tt_WdtpInterfacePointer_UserSize(ULONG *flags, ULONG rea
     return sz;
 }
 static void unwind_release_stream(void *p) { if (p && !tt_unwind_ending) ((IStream_ *)p)->Release(); }
+static void unwind_release_com(void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 
 static void wdtp_marshal_w(ULONG *flags, ULONG real_flags, WireWrite &ww, tt::IUnknown *unk, const GUID &iid)
 {
@@ -448,13 +449,13 @@ static bool recinfo_inspect(IRecordInfo *ri, RecInfoDesc &out, DWORD *err)
         ITypeInfo *ti = nullptr;
         { tt::AppCall app; ghr = ri->GetTypeInfo(&ti); }
         if (ghr >= 0 && ti) {
-            tt::UnwindUndo ti_u(ti, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            tt::UnwindUndo ti_u(ti, unwind_release_com);
             if (tt_probe_com_slots(ti, { 18 })) {
                 ITypeLib *tl = nullptr;
                 UINT idx = 0;
                 { tt::AppCall app; ghr = ti->GetContainingTypeLib(&tl, &idx); }
                 if (ghr >= 0 && tl) {
-                    tt::UnwindUndo tl_u(tl, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+                    tt::UnwindUndo tl_u(tl, unwind_release_com);
                     if (tt_probe_com_slots(tl, { 7, 12 })) {
                         TLIBATTR *la = nullptr;
                         { tt::AppCall app; ghr = tl->GetLibAttr(&la); }
@@ -785,7 +786,7 @@ static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int de
     if (!cell_count_checked(sa, dims, &cells)) { *err = RPC_S_INVALID_BOUND; return size; }
     IRecordInfo *ri = nullptr;
     RecInfoDesc ri_desc{};
-    tt::UnwindUndo ri_u(nullptr, [](void *p) { if (p) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
+    tt::UnwindUndo ri_u(nullptr, unwind_release_com, false);
     if (t == SF_RECORD) {
         HRESULT rhr = api<getri_t>("oleaut32", "SafeArrayGetRecordInfo")(sa, &ri);
         if (rhr < 0 || !ri) { *err = RPC_X_NULL_REF_POINTER; return size; }
@@ -894,7 +895,7 @@ static void safearray_marshal_w(ULONG *flags, WireWrite &ww, SAFEARRAY **psa, co
     if (!cell_count_checked(sa, dims, &cells)) { ww.fail(RPC_S_INVALID_BOUND); return; }
     IRecordInfo *ri = nullptr;
     RecInfoDesc ri_desc{};
-    tt::UnwindUndo ri_u(nullptr, [](void *p) { if (p) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
+    tt::UnwindUndo ri_u(nullptr, unwind_release_com, false);
     if (t == SF_RECORD) {
         HRESULT rhr = api<getri_t>("oleaut32", "SafeArrayGetRecordInfo")(sa, &ri);
         if (rhr < 0 || !ri) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
@@ -1035,7 +1036,7 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
     GUID iid = t == SF_DISPATCH ? IID_IDispatch_ : IID_IUnknown;
     if (t == SF_HAVEIID && !w.get(iid)) return;
     IRecordInfo *ri = nullptr;
-    tt::UnwindUndo ri_u(nullptr, [](void *p) { if (p) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
+    tt::UnwindUndo ri_u(nullptr, unwind_release_com, false);
     if (t == SF_RECORD) {
         recinfo_unmarshal_w(flags, w, &ri);
         if (w.failed || !ri) return;
@@ -1521,7 +1522,7 @@ static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
         IRecordInfo *ri = nullptr;
         recinfo_unmarshal_w(flags, w, &ri);
         if (w.failed || !ri) return;
-        tt::UnwindUndo ri_u(ri, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
+        tt::UnwindUndo ri_u(ri, unwind_release_com, false);
         ULONG rec_size = 0;
         HRESULT shr = E_FAIL;
         if (tt_probe_com_slots(ri, { 8 })) { tt::AppCall app; shr = ri->GetSize(&rec_size); }

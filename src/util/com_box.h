@@ -114,7 +114,7 @@ public:
         if (old) old->release();
     }
     void swap(ComBox &o) noexcept { ComBoxNode<T> *t = h_; h_ = o.h_; o.h_ = t; }
-    explicit operator bool() const { return h_ != nullptr; }
+    explicit operator bool() const { return h_ != nullptr && h_->ptr != nullptr; }
     bool operator==(std::nullptr_t) const { return !h_; }
     bool operator!=(std::nullptr_t) const { return h_ != nullptr; }
     bool operator==(const ComBox &o) const { return get() == o.get(); }
@@ -123,8 +123,25 @@ public:
     T *operator->() const { return h_ ? h_->ptr : nullptr; }
     ComBoxNode<T> *node() const noexcept { return h_; }
     ComBoxNode<T> *detach() noexcept { ComBoxNode<T> *r = h_; h_ = nullptr; return r; }
+    T *export_ref() const { T *p = get(); return (p && com_addref_safe(p)) ? p : nullptr; }
     static ComBox adopt(T *owned) { return ComBox(ComBoxNode<T>::adopt(owned)); }
     static ComBox retain(T *p) { return ComBox(ComBoxNode<T>::retain(p)); }
+    static bool adopt(T *p, ComBox &out)
+    {
+        ComBoxNode<T> *n = p ? ComBoxNode<T>::adopt(p) : nullptr;
+        ComBoxNode<T> *old = out.h_;
+        out.h_ = n;
+        if (old) old->release();
+        return !p || n != nullptr;
+    }
+    static bool retain(T *p, ComBox &out)
+    {
+        ComBoxNode<T> *n = p ? ComBoxNode<T>::retain(p) : nullptr;
+        ComBoxNode<T> *old = out.h_;
+        out.h_ = n;
+        if (old) old->release();
+        return !p || n != nullptr;
+    }
 };
 
 /* Unwind-safe stack pin for a ComBoxNode<T> across guest callbacks (declare on the calling frame). */
@@ -142,6 +159,7 @@ struct ComBoxPin {
     }
     __attribute__((always_inline)) ~ComBoxPin()
     {
+        u_.back();
         u_.end();
         if (h_) { ComBoxNode<T> *old = h_; h_ = nullptr; old->release(); }
     }
@@ -191,6 +209,7 @@ struct SelfPin {
     }
     __attribute__((always_inline)) ~SelfPin()
     {
+        u_.back();
         u_.end();
         if (p_) p_->Release();
     }

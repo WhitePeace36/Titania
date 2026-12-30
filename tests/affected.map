@@ -22601,3 +22601,12 @@ src/ntdll_sec_ext.cpp                 ^test_h46_p0_sec01_05_il_1440\b
 src/advapi32_lsa_efs_safer.cpp        ^test_h46_p0_sec01_05_il_1440\b
 src/services.cpp                      ^test_h46_p0_sec01_05_il_1440\b
 tests/test_h46_p0_sec01_05_il_1440.c  ^test_h46_p0_sec01_05_il_1440\b
+src/util/com_box.h                    ^test_h47_p0_uni01_03_com_1440\b
+src/mfsession.cpp                     ^test_h47_p0_uni01_03_com_1440\b
+src/mfplay.cpp                        ^test_h47_p0_uni01_03_com_1440\b
+src/util/regf.h                       ^test_h47_p0_uni01_03_com_1440\b
+src/nsi.cpp                           ^test_h47_p0_uni01_03_com_1440\b
+src/marshal.cpp                       ^test_h47_p0_uni01_03_com_1440\b
+src/usrmarshal.cpp                    ^test_h47_p0_uni01_03_com_1440\b
+src/wbemdisp.cpp                      ^test_h47_p0_uni01_03_com_1440\b
+tests/test_h47_p0_uni01_03_com_1440.c ^test_h47_p0_uni01_03_com_1440\b

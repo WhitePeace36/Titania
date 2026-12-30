@@ -762,12 +762,32 @@ class VariantEnum final : public tt::Com<VariantEnum, IEnumVARIANT_> {
     size_t pos_ = 0;
 public:
     explicit VariantEnum(std::vector<VARIANT> items, size_t pos = 0) : items_(std::move(items)), pos_(pos) {}
-    ~VariantEnum() { for (auto &v : items_) tt_VariantClear(&v); }
+    ~VariantEnum()
+    {
+        while (!items_.empty()) {
+            VARIANT v = items_.back();
+            items_.pop_back();
+            if (!tt_unwind_ending) tt_VariantClear(&v);
+        }
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumVARIANT_ }); }
+    static void drain_variant_vec(std::vector<VARIANT> *v)
+    {
+        while (!v->empty()) {
+            VARIANT e = v->back();
+            v->pop_back();
+            if (!tt_unwind_ending) tt_VariantClear(&e);
+        }
+    }
     static void drop_variant_vec(void *x)
     {
         auto *v = static_cast<std::vector<VARIANT> *>(x);
-        for (auto &e : *v) tt_VariantClear(&e);
+        if (!v) return;
+        if (!tt_unwind_ending && !v->empty()) {
+            tt::UnwindUndo rearm(v, drop_variant_vec);
+            drain_variant_vec(v);
+            rearm.end();
+        }
         delete v;
     }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgvar, ULONG *fetched) override
@@ -780,10 +800,7 @@ public:
         size_t cb = 0;
         if (celt && (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &cb) ||
                      !tt_mem_writable(rgvar, cb) || !tt_poke_zero(rgvar, cb))) return E_POINTER;
-        struct SelfRef { VariantEnum *o; ~SelfRef() { if (o) o->Release(); } };
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, [](void *x) { static_cast<VariantEnum *>(x)->Release(); });
+        tt::SelfPin<VariantEnum> self_pin(this);
         auto *staged = new (std::nothrow) std::vector<VARIANT>();
         if (!staged) return E_OUTOFMEMORY;
         tt::UnwindUndo staged_u(staged, drop_variant_vec);
@@ -791,7 +808,7 @@ public:
         size_t want = (size_t)celt < avail ? (size_t)celt : avail;
         if (want && !tt::try_vec_grow(*staged, want)) {
             staged_u.end();
-            drop_variant_vec(staged);
+            delete staged;
             return E_OUTOFMEMORY;
         }
         size_t cur = pos_;
@@ -801,8 +818,9 @@ public:
             tt_VariantInit(&tmp);
             HRESULT hr = tt_VariantCopy(&tmp, &items_[cur++]);
             if (FAILED(hr)) {
+                drain_variant_vec(staged);
                 staged_u.end();
-                drop_variant_vec(staged);
+                delete staged;
                 if (fetched) (void)tt_poke_zero(fetched, sizeof(*fetched));
                 return hr;
             }
@@ -812,14 +830,16 @@ public:
         if (n && !tt_poke_copy(rgvar, staged->data(), (size_t)n * sizeof(VARIANT))) {
             (void)tt_poke_zero(rgvar, (size_t)n * sizeof(VARIANT));
             if (fetched) (void)tt_poke_zero(fetched, sizeof(*fetched));
+            drain_variant_vec(staged);
             staged_u.end();
-            drop_variant_vec(staged);
+            delete staged;
             return E_POINTER;
         }
         if (fetched && !tt_poke_copy(fetched, &n, sizeof(n))) {
             if (n) (void)tt_poke_zero(rgvar, (size_t)n * sizeof(VARIANT));
+            drain_variant_vec(staged);
             staged_u.end();
-            drop_variant_vec(staged);
+            delete staged;
             return E_POINTER;
         }
         pos_ = cur;
@@ -836,18 +856,14 @@ public:
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumVARIANT_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        struct SelfRef { VariantEnum *o; ~SelfRef() { if (o) o->Release(); } };
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, [](void *x) { static_cast<VariantEnum *>(x)->Release(); });
+        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
+        tt::SelfPin<VariantEnum> self_pin(this);
         auto *copy = new (std::nothrow) std::vector<VARIANT>();
         if (!copy) return E_OUTOFMEMORY;
         tt::UnwindUndo copy_u(copy, drop_variant_vec);
         if (!items_.empty() && !tt::try_vec_grow(*copy, items_.size())) {
             copy_u.end();
-            drop_variant_vec(copy);
+            delete copy;
             return E_OUTOFMEMORY;
         }
         for (size_t i = 0; i < items_.size(); i++) {
@@ -855,16 +871,18 @@ public:
             tt_VariantInit(&tmp);
             HRESULT hr = tt_VariantCopy(&tmp, &items_[i]);
             if (FAILED(hr)) {
+                drain_variant_vec(copy);
                 copy_u.end();
-                drop_variant_vec(copy);
+                delete copy;
                 return hr;
             }
             copy->push_back(tmp);
         }
         auto *cl = new (std::nothrow) VariantEnum(std::move(*copy), pos_);
         if (!cl) {
+            drain_variant_vec(copy);
             copy_u.end();
-            drop_variant_vec(copy);
+            delete copy;
             return E_OUTOFMEMORY;
         }
         copy_u.end();

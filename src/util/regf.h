@@ -35,6 +35,7 @@ inline constexpr uint32_t TT_REGF_MAX_DEPTH      = 512u;
 inline constexpr uint32_t TT_REGF_MAX_LIST_DEPTH = 8u;
 inline constexpr uint32_t TT_REGF_LEAF_CHUNK     = 500u;   /* fits one lh/lf cell comfortably in a 4KB hbin */
 inline constexpr uint32_t TT_REGF_MAX_HIVE_BYTES = 0x7FFFF000u;
+inline constexpr uint32_t TT_REGF_MAX_SD_BYTES   = 0x20100u; /* TT_SD_MAX: 64 KiB DACL + 64 KiB SACL + SIDs + header */
 
 inline constexpr uint16_t TT_REGF_NK_VOLATILE    = 0x0001u;
 inline constexpr uint16_t TT_REGF_NK_HIVE_ENTRY  = 0x0004u;
@@ -225,7 +226,7 @@ struct WriterCtx {
 
     uint32_t get_sk(const uint8_t *sd, size_t sd_len)
     {
-        if (!sd || sd_len < 20u || sd_len > 65536u) return TT_REGF_NO_CELL;
+        if (!sd || sd_len < 20u || sd_len > TT_REGF_MAX_SD_BYTES) return TT_REGF_NO_CELL;
         if (!tt::try_alloc_probe(sd_len + 1u)) { bw.failed = true; return TT_REGF_NO_CELL; }
         std::string key(reinterpret_cast<const char *>(sd), sd_len);
         auto it = sk_map.find(key);
@@ -594,7 +595,7 @@ struct ReaderCtx {
             uint32_t slen = 0;
             if (!get_cell(sk_off, &sp, &slen) || slen < 0x14u || sp[0] != 's' || sp[1] != 'k') return false;
             uint32_t dlen = tt_rd32_le(sp + 0x10);
-            if (dlen > slen - 0x14u || dlen > 65536u) return false;
+            if (dlen > slen - 0x14u || dlen > TT_REGF_MAX_SD_BYTES) return false;
             if (dlen >= 20u && sp[0x14] == 1u) {
                 sd_ptr = sp + 0x14;
                 sd_len = dlen;
