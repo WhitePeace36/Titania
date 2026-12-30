@@ -863,7 +863,25 @@ public:
             r.map.erase(static_cast<IMoniker *>(this));
             r.map.erase(static_cast<IMarshal_e *>(&marshal_));
         }
-        if (obj_) { tt::AppCall app; obj_->Release(); }
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ObjrefMoniker *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            auto &r = LiveReg::get();
+            tt::ScopedLock l(r.mu);
+            r.map.erase(static_cast<IMoniker *>(self));
+            r.map.erase(static_cast<IMarshal_e *>(&self->marshal_));
+        }
+        if (tt::IUnknown *u = self->obj_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->obj_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(u);
+            retry.end();
+        }
+        delete self;
     }
     tt::IUnknown *object_ptr() const { return obj_; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -886,7 +904,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetClassID(GUID *out) override { if (!out) return E_POINTER; *out = CLSID_ObjrefMoniker_; return S_OK; }

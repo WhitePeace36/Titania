@@ -4870,11 +4870,22 @@ public:
         close_ffmpeg();
 #endif
         if (out_dib_) { tt_heap_free(out_dib_); out_dib_ = nullptr; out_dib_sz_ = 0; }
-        IAVIStream_ *s = stream_;
-        stream_ = nullptr;
-        if (s) { tt::AppCall app; s->Release(); }
         pthread_mutex_destroy(&mutex_);
         __atomic_sub_fetch(&g_live_objects, 1, __ATOMIC_RELAXED);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AviGetFrameImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (IAVIStream_ *s = self->stream_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->stream_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(s);
+            retry.end();
+        }
+        delete self;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -4895,7 +4906,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 

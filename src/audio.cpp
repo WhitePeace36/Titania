@@ -49,6 +49,7 @@ extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread u
 #include "com_server.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
@@ -5083,6 +5084,7 @@ public:
 };
 
 class SpatialAudioStream final : public tt::Com<SpatialAudioStream, ISpatialAudioObjectRenderStream> {
+    LONG own_refs_ = 1;
     AudioClient *ac_;
     SpatialStreamState *st_;
     ISpatialAudioObjectRenderStreamNotify *notify_;
@@ -5231,26 +5233,68 @@ public:
     void set_notify(ISpatialAudioObjectRenderStreamNotify *n) { notify_ = n; }
     ~SpatialAudioStream()
     {
-        {
-            ClientGuard l(st_->lock);
-            st_->destroyed = true;
-            for (SpatialAudioObject *o : st_->objects) {
-                o->active_ = false;
-                o->registered_ = false;
+        if (st_) {
+            {
+                ClientGuard l(st_->lock);
+                st_->destroyed = true;
+                for (SpatialAudioObject *o : st_->objects) {
+                    o->active_ = false;
+                    o->registered_ = false;
+                }
+                st_->objects.clear();
+                st_->active_dyn = 0;
+                st_->active_static_mask = 0;
             }
-            st_->objects.clear();
-            st_->active_dyn = 0;
-            st_->active_static_mask = 0;
+            st_->release();
+            st_ = nullptr;
         }
-        free(mix_buf_);
-        mix_buf_ = nullptr;
-        mix_cap_ = 0;
+        if (mix_buf_) {
+            free(mix_buf_);
+            mix_buf_ = nullptr;
+            mix_cap_ = 0;
+        }
         if (ac_) { ac_->Stop(); ac_->Release(); ac_ = nullptr; }
-        st_->release();
-        st_ = nullptr;
-        ISpatialAudioObjectRenderStreamNotify *n = notify_;
-        notify_ = nullptr;
-        if (n) { tt::AppCall app; n->Release(); }
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SpatialAudioStream *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->st_) {
+            {
+                ClientGuard l(self->st_->lock);
+                self->st_->destroyed = true;
+                for (SpatialAudioObject *o : self->st_->objects) {
+                    o->active_ = false;
+                    o->registered_ = false;
+                }
+                self->st_->objects.clear();
+                self->st_->active_dyn = 0;
+                self->st_->active_static_mask = 0;
+            }
+            self->st_->release();
+            self->st_ = nullptr;
+        }
+        if (self->mix_buf_) {
+            free(self->mix_buf_);
+            self->mix_buf_ = nullptr;
+            self->mix_cap_ = 0;
+        }
+        if (self->ac_) { self->ac_->Stop(); self->ac_->Release(); self->ac_ = nullptr; }
+        if (ISpatialAudioObjectRenderStreamNotify *n = self->notify_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->notify_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(n);
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

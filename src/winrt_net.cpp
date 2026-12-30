@@ -19,6 +19,7 @@
 #include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -1436,6 +1437,7 @@ public:
 static const GUID IID_IReference_DateTime_ = { 0x5541d8a7, 0x497c, 0x5aa4, { 0x86,0xfc,0x77,0x13,0xad,0xbf,0x2a,0x2c } };
 
 class DataPlanStatusObj final : public tt::Com<DataPlanStatusObj, IDataPlanStatus> {
+    LONG own_refs_ = 1;
     tt::ComBox<IInspectable> usage_;
     bool has_limit_ = false;
     UINT32 limit_mb_ = 0;
@@ -1448,6 +1450,26 @@ class DataPlanStatusObj final : public tt::Com<DataPlanStatusObj, IDataPlanStatu
     bool has_max_transfer_ = false;
     UINT32 max_transfer_mb_ = 0;
 public:
+    ~DataPlanStatusObj() { (void)usage_.detach(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DataPlanStatusObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (auto *u = self->usage_.detach()) {
+            tt::UnwindUndo retry(self, destroy);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            u->release();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IDataPlanStatus_ });

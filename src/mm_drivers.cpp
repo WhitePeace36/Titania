@@ -19,6 +19,7 @@
 #include "com.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/mpeg_audio.h"
@@ -2281,19 +2282,39 @@ struct EmulatedDMusicPort {
 
     ~EmulatedDMusicPort()
     {
-        if (hmo) {
-            auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("midiOutClose");
-            if (close_fn) close_fn(hmo);
-            hmo = nullptr;
-        }
         if (latency_clock) { dmclk_Release(latency_clock); latency_clock = nullptr; }
         for (auto &e : downloaded) { if (e.obj) dmdown_Release(e.obj); }
         downloaded.clear();
-        if (dsbuf) { tt::com_release_safe(dsbuf); dsbuf = nullptr; }
-        if (dsound) { tt::com_release_safe(dsound); dsound = nullptr; }
         pthread_mutex_destroy(&mtx);
     }
 };
+
+[[gnu::noinline, gnu::cold]] static void dmport_destroy(void *p)
+{
+    auto *self = static_cast<EmulatedDMusicPort *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (self->hmo || self->dsbuf || self->dsound) {
+        tt::UnwindUndo retry(self, dmport_destroy);
+        if (HANDLE h = self->hmo) {
+            self->hmo = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("midiOutClose");
+            if (close_fn) close_fn(h);
+        }
+        if (tt::IUnknown *b = self->dsbuf) {
+            self->dsbuf = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(b);
+        }
+        if (tt::IUnknown *d = self->dsound) {
+            self->dsound = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(d);
+        }
+        retry.end();
+    }
+    delete self;
+}
 
 static HRESULT WINAPI dmport_QI(EmulatedDMusicPort *self, const GUID *riid, void **ppv)
 {
@@ -2311,7 +2332,7 @@ static ULONG WINAPI dmport_AddRef(EmulatedDMusicPort *self) { return (ULONG)self
 static ULONG WINAPI dmport_Release(EmulatedDMusicPort *self)
 {
     LONG r = self->ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (r == 0) delete self;
+    if (r == 0) tt_com_cold_run([self]() { dmport_destroy(self); });
     return (ULONG)r;
 }
 static HRESULT WINAPI dmport_PlayBuffer(EmulatedDMusicPort *self, void *pBuffer) { (void)self; return pBuffer ? S_OK : E_POINTER; }

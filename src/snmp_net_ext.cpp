@@ -2152,18 +2152,24 @@ public:
         if (ctx_) { tt::AppCall ac; ctx_->AddRef(); }
     }
     ~WsdDiscoveryPublisherImpl() {
+        for (auto &s : sinks_) (void)s.detach();
+        pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) {
+        auto *self = static_cast<WsdDiscoveryPublisherImpl *>(p);
+        if (!self || tt_unwind_ending) return;
         HANDLE th = nullptr;
         int wfd = -1, rfd = -1;
-        std::vector<tt::ComBox<IWSDiscoveryPublisherNotifyObj>> old_sinks;
         {
-            tt::ScopedLock lk(mu_);
-            stop_.store(true, std::memory_order_release);
-            th = listen_thread_;
-            listen_thread_ = nullptr;
-            wfd = wake_pipe_[1];
-            rfd = wake_pipe_[0];
-            wake_pipe_[1] = -1;
-            old_sinks.swap(sinks_);
+            tt::ScopedLock lk(self->mu_);
+            self->stop_.store(true, std::memory_order_release);
+            th = self->listen_thread_;
+            self->listen_thread_ = nullptr;
+            wfd = self->wake_pipe_[1];
+            rfd = self->wake_pipe_[0];
+            self->wake_pipe_[1] = -1;
+            self->wake_pipe_[0] = -1;
+            self->listen_fd_ = -1;
         }
         if (wfd >= 0) {
             char b = 1;
@@ -2173,7 +2179,7 @@ public:
         }
         if (th) {
             pid_t cur_tid = (pid_t)syscall(SYS_gettid);
-            bool on_listener = (listen_tid_.load(std::memory_order_acquire) == cur_tid);
+            bool on_listener = (self->listen_tid_.load(std::memory_order_acquire) == cur_tid);
             typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
             typedef BOOL (WINAPI *ch_t)(HANDLE);
             static const wfso_t wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
@@ -2181,17 +2187,24 @@ public:
             if (!on_listener && wfso) wfso(th, 0xFFFFFFFFu);
             if (ch) ch(th);
         }
-        wake_pipe_[0] = -1;
-        listen_fd_ = -1;
         if (wfd >= 0) close(wfd);
         if (rfd >= 0) close(rfd);
-        IWSDXMLContextObj *c = ctx_;
-        ctx_ = nullptr;
-        pthread_mutex_destroy(&mu_);
-        tt::UnwindUndo ctx_u(c, [](void *x) { tt::com_release_safe((IWSDXMLContextObj *)x); });
-        old_sinks.clear();
-        ctx_u.end();
-        tt::com_release_safe(c);
+        if (!self->sinks_.empty() || self->ctx_) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->sinks_.empty()) {
+                auto *n = self->sinks_.back().detach();
+                self->sinks_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            if (IWSDXMLContextObj *c = self->ctx_) {
+                self->ctx_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(c);
+            }
+            retry.end();
+        }
+        delete self;
     }
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
@@ -2206,7 +2219,7 @@ public:
     ULONG WINAPI AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return r;
     }
     HRESULT WINAPI SetAddressFamily(DWORD dwAf) override {

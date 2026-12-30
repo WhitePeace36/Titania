@@ -2295,7 +2295,22 @@ public:
         auto &lm = MonikerLiveMap<PointerMoniker>::instance();
         lm.remove(static_cast<IMoniker *>(this));
         lm.remove(static_cast<IMarshal_m *>(&marshal_));
-        if (obj_) tt::com_release_safe(obj_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<PointerMoniker *>(p);
+        if (!self || tt_unwind_ending) return;
+        auto &lm = MonikerLiveMap<PointerMoniker>::instance();
+        lm.remove(static_cast<IMoniker *>(self));
+        lm.remove(static_cast<IMarshal_m *>(&self->marshal_));
+        if (tt::IUnknown *u = self->obj_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->obj_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(u);
+            retry.end();
+        }
+        delete self;
     }
     bool try_addref()
     {
@@ -2310,7 +2325,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

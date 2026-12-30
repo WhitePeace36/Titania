@@ -12,6 +12,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/dib.h"
 #include "util/guest_copy.h"
@@ -218,6 +219,7 @@ public:
         if (registered) {
             tt::ScopedLock l(g_wic_stream_lock);
             wic_live_streams().erase(static_cast<const IWICStream_ *>(this));
+            registered = false;
         }
         if (fd >= 0) close(fd);
         free(owned_buf);
@@ -226,16 +228,25 @@ public:
     {
         auto *self = static_cast<WicStream *>(p);
         if (!self || tt_unwind_ending) return;
-        IStream_ *in = self->inner;
-        self->inner = nullptr;
+        if (self->registered) {
+            tt::ScopedLock l(g_wic_stream_lock);
+            wic_live_streams().erase(static_cast<const IWICStream_ *>(self));
+            self->registered = false;
+        }
+        if (IStream_ *in = self->inner) {
+            tt::UnwindUndo retry(self, destroy);
+            self->inner = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(in);
+            retry.end();
+        }
         delete self;
-        if (in) tt::com_release_safe(in);
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

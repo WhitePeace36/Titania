@@ -1157,6 +1157,7 @@ class OpcRelationshipObj final : public tt::Com<OpcRelationshipObj, IOpcRelation
     std::u16string id_;
     std::u16string type_;
     IOpcUri *source_;
+    LONG own_refs_ = 1;
     IUri *target_;
     DWORD mode_;
 
@@ -1176,31 +1177,32 @@ public:
         }
         return obj;
     }
-    LONG own_refs_ = 1;
     ~OpcRelationshipObj() = default;
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
         auto *self = static_cast<OpcRelationshipObj *>(p);
         if (!self || tt_unwind_ending) return;
-        tt::UnwindUndo retry(self, destroy);
-        if (IOpcUri *s = self->source_) {
-            self->source_ = nullptr;
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            tt::com_release_safe(s);
+        if (self->source_ || self->target_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (IOpcUri *s = self->source_) {
+                self->source_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(s);
+            }
+            if (IUri *t = self->target_) {
+                self->target_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(t);
+            }
+            retry.end();
         }
-        if (IUri *t = self->target_) {
-            self->target_ = nullptr;
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            tt::com_release_safe(t);
-        }
-        retry.end();
         delete self;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 
@@ -1958,6 +1960,7 @@ class OpcPackageObj final : public tt::Com<OpcPackageObj, IOpcPackage> {
     bool has_loader_ = false;
     pthread_t loader_thr_{};
     HRESULT load_hr_ = S_OK;
+    LONG own_refs_ = 1;
     tt::ComBoxNode<IStream_> *pending_stream_ = nullptr;
 
     HRESULT ensure_loaded()
@@ -2013,13 +2016,40 @@ public:
     {}
     ~OpcPackageObj()
     {
-        tt::ComBoxNode<IStream_> *stm = pending_stream_;
-        pending_stream_ = nullptr;
-        if (stm) stm->release();
-        rels_->Release();
-        parts_->Release();
         pthread_cond_destroy(&load_cv_);
         pthread_mutex_destroy(&load_lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<OpcPackageObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->pending_stream_ || self->rels_ || self->parts_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (tt::ComBoxNode<IStream_> *stm = self->pending_stream_) {
+                self->pending_stream_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                stm->release();
+            }
+            if (OpcRelationshipSetObj *rels = self->rels_) {
+                self->rels_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                rels->Release();
+            }
+            if (OpcPartSetObj *parts = self->parts_) {
+                self->parts_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                parts->Release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
 
     static HRESULT create(OpcPackageObj **out, tt::ComBoxNode<IStream_> *lazy_stm = nullptr)

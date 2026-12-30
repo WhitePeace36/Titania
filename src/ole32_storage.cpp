@@ -21,6 +21,7 @@
 #include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -256,13 +257,29 @@ struct LockBytesBacking final : cfb::Backing {
         if (own) { lb->AddRef(); held = true; }
         else held = tt::com_addref_safe(lb);
     }
-    ~LockBytesBacking() override
+    ~LockBytesBacking() override = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (locked) call([&] { return lb->UnlockRegion(0x7FFFFF80ULL, 1, 2); });
-        if (held) {
-            if (own) lb->Release();
-            else tt::com_release_safe(lb);
+        auto *self = static_cast<LockBytesBacking *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->locked || self->held) {
+            tt::UnwindUndo retry(self, destroy);
+            if (self->locked) {
+                self->locked = false;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                self->call([&] { return self->lb->UnlockRegion(0x7FFFFF80ULL, 1, 2); });
+            }
+            if (self->held) {
+                self->held = false;
+                ILockBytes *l = self->lb;
+                bool is_own = self->own;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (is_own) l->Release();
+                else tt::com_release_safe(l);
+            }
+            retry.end();
         }
+        delete self;
     }
     HRESULT stat_lb(STATSTG *out)
     {
@@ -464,6 +481,7 @@ struct Doc {
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     std::unique_ptr<cfb::Backing> bk;
+    void (*bk_destroy)(void *) = nullptr;
     cfb::File file;
     ustr path;                          /* file-based: the full path */
     bool del_on_release = false, simple = false, closed = false;
@@ -473,10 +491,25 @@ struct Doc {
     std::list<Copied> copying;          /* through a program's IStorage, which may lead back into this file */
     uint32_t copies_ended = 0;          /* futex (Storage::after_copies) */
     void ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Doc *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->bk_destroy && self->bk) {
+            tt::UnwindUndo retry(self, destroy);
+            auto fn = self->bk_destroy;
+            self->bk_destroy = nullptr;
+            void *raw = self->bk.release();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            fn(raw);
+            retry.end();
+        }
+        delete self;
+    }
     void unref()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) return;
-        delete this;
+        destroy(this);
     }
     bool is_open(cfb::Tree *t, uint32_t n)
     {
@@ -579,6 +612,7 @@ namespace {
 void *stream_vtbl;
 
 class Stream final : public tt::LiveCom<Stream, IStream> {
+    LONG own_refs_ = 1;
 public:
     static constexpr uint32_t MAGIC = 0x6D727453;   /* 'Strm' */
     uint32_t magic = MAGIC;
@@ -598,7 +632,39 @@ public:
         if (!tt::try_vec_grow(d->open, d->open.size() + 1)) return nullptr;
         return new (std::nothrow) Stream(d, r, m, sc);
     }
-    ~Stream() { { Lock l(doc); doc->forget(&e); } magic = 0; doc->unref(); }
+    ~Stream() = default;
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Stream *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unreg();
+        if (Doc *d = self->doc) {
+            tt::UnwindUndo retry(self, destroy);
+            self->doc = nullptr;
+            self->magic = 0;
+            { Lock l(d); d->forget(&self->e); }
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            d->unref();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     bool valid() const { return !doc->broken && e.valid(); }   /* (Stat and Seek work without: they only look at the element) */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream, &IID_ISequentialStream }); }
 
@@ -929,13 +995,71 @@ public:
     }
     /* references of its enumerators: they keep it open, but programs do not see them in the count */
     LONG held = 0;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Storage *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        if (self->propset_ || self->doc) {
+            tt::UnwindUndo retry(self, destroy);
+            if (void *ps = self->propset_) {
+                self->propset_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                propset_destroy(ps);
+            }
+            if (Doc *d = self->doc) {
+                self->doc = nullptr;
+                void *raw_bk = nullptr;
+                void (*raw_bk_destroy)(void *) = nullptr;
+                ustr del_path;
+                bool do_del = false;
+                {
+                    Lock l(d);
+                    if (self->root) {
+                        bool do_flush = !d->closed && !d->broken && !(self->mode & STGM_TRANSACTED) && d->file.writable;
+                        d->closed = true;
+                        if (do_flush) {
+                            self->doc = d;
+                            d->file.flush();
+                            self->doc = nullptr;
+                        }
+                        if (d->bk_destroy && d->bk) {
+                            raw_bk = d->bk.release();
+                            raw_bk_destroy = d->bk_destroy;
+                            d->bk_destroy = nullptr;
+                        } else {
+                            d->bk_destroy = nullptr;
+                            d->bk.reset();
+                        }
+                        if (d->del_on_release && !d->path.empty()) {
+                            del_path = d->path;
+                            do_del = true;
+                            d->del_on_release = false;
+                        }
+                    } else {
+                        d->forget(&self->e);
+                    }
+                    self->me->alive = false;
+                    self->me->ov.reset();
+                }
+                tt::UnwindUndo d_unref_u(d, [](void *x) { if (x && !tt_unwind_ending) static_cast<Doc *>(x)->unref(); });
+                if (raw_bk_destroy && raw_bk) raw_bk_destroy(raw_bk);
+                if (do_del) {
+                    tt::KeepErrno keep_errno;
+                    K32(DeleteFileW, BOOL (WINAPI *)(const WCHAR *));
+                    DeleteFileW_((const WCHAR *)del_path.c_str());
+                }
+                d_unref_u.end();
+                d->unref();
+            }
+            retry.end();
+        }
+        delete self;
+    }
     ULONG drop_ref()
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            unpublish();
-            delete this;
-        }
+        if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     void hold() { __atomic_add_fetch(&held, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -948,30 +1072,7 @@ public:
         return r > (ULONG)h ? r - (ULONG)h : 0;
     }
     void *propset_ = nullptr;
-    ~Storage()
-    {
-        unpublish();
-        if (propset_) { propset_destroy(propset_); propset_ = nullptr; }
-        {
-            Lock l(doc);
-            if (root) close_root();
-            else doc->forget(&e);
-            me->alive = false;
-            me->ov.reset();
-        }
-        doc->unref();
-    }
-    void close_root()
-    {
-        if (!doc->closed && !doc->broken && !(mode & STGM_TRANSACTED) && doc->file.writable) doc->file.flush();
-        doc->closed = true;
-        doc->bk.reset();   /* closes the file / releases the ILockBytes */
-        if (doc->del_on_release && !doc->path.empty()) {
-            tt::KeepErrno keep_errno;
-            K32(DeleteFileW, BOOL (WINAPI *)(const WCHAR *));
-            DeleteFileW_((const WCHAR *)doc->path.c_str());
-        }
-    }
+    ~Storage() { unpublish(); }
     bool valid() const
     {
         if (doc->closed || doc->broken) return false;
@@ -2142,11 +2243,13 @@ HRESULT create_docfile(const WCHAR *name, DWORD mode, int version, IStorage **ou
 
 HRESULT open_doc(Doc *doc, DWORD mode, SNB exclude, IStorage **out)
 {
+    tt::UnwindUndo doc_u(doc, Doc::destroy);
     std::vector<ustr> excl;
-    if (exclude && !read_snb_safe(exclude, excl)) { doc->bk.reset(); delete doc; return cfb::STG_E_INVALIDPOINTER; }
+    if (exclude && !read_snb_safe(exclude, excl)) { doc_u.end(); Doc::destroy(doc); return cfb::STG_E_INVALIDPOINTER; }
     bool write = can_write(mode) && !(mode & STGM_PRIORITY);
     HRESULT hr = doc->file.open(doc->bk.get(), write);
-    if (hr < 0) { doc->bk.reset(); delete doc; return hr; }
+    if (hr < 0) { doc_u.end(); Doc::destroy(doc); return hr; }
+    doc_u.end();
     IStorage *s = make_root(doc, mode);
     if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
     if (!excl.empty()) static_cast<Storage *>(s)->apply_exclude(excl);
@@ -2357,14 +2460,25 @@ static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode
     if (mode & STGM_DELETEONRELEASE) return cfb::STG_E_INVALIDFLAG;
     /* an ILockBytes always exists, even empty: without STGM_CREATE it is STG_E_FILEALREADYEXISTS (Win11 26100) */
     if (!(mode & (STGM_CREATE | STGM_CONVERT))) return cfb::STG_E_FILEALREADYEXISTS;
-    std::unique_ptr<LockBytesBacking> b(new (std::nothrow) LockBytesBacking(lb));
+    auto *b = new (std::nothrow) LockBytesBacking(lb);
     if (!b) return cfb::STG_E_INSUFFICIENTMEMORY;
-    if (!b->held) return cfb::STG_E_INVALIDPOINTER;
-    if ((hr = b->acquire_lock()) < 0) return hr;
+    tt::UnwindUndo b_u(b, LockBytesBacking::destroy);
+    if (!b->held) { b_u.end(); LockBytesBacking::destroy(b); return cfb::STG_E_INVALIDPOINTER; }
+    if ((hr = b->acquire_lock()) < 0) { b_u.end(); LockBytesBacking::destroy(b); return hr; }
     Doc *doc = new (std::nothrow) Doc();
-    if (!doc) return cfb::STG_E_INSUFFICIENTMEMORY;
-    doc->bk = std::move(b);
-    if ((hr = doc->file.create(doc->bk.get(), 3, (mode & STGM_TRANSACTED) != 0)) < 0) { doc->bk.reset(); delete doc; return hr; }
+    if (!doc) { b_u.end(); LockBytesBacking::destroy(b); return cfb::STG_E_INSUFFICIENTMEMORY; }
+    doc->bk.reset(b);
+    doc->bk_destroy = LockBytesBacking::destroy;
+    b_u.end();
+    {
+        tt::UnwindUndo doc_u(doc, Doc::destroy);
+        if ((hr = doc->file.create(doc->bk.get(), 3, (mode & STGM_TRANSACTED) != 0)) < 0) {
+            doc_u.end();
+            Doc::destroy(doc);
+            return hr;
+        }
+        doc_u.end();
+    }
     IStorage *s = make_root(doc, mode);
     if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
     if (!tt_poke(out, s)) { s->Release(); return cfb::STG_E_INVALIDPOINTER; }
@@ -2381,15 +2495,18 @@ static WINAPI HRESULT tt_StgOpenStorageOnILockBytes(ILockBytes *lb, IStorage *pr
     if (hr < 0) return hr;
     if (exclude && !(mode & STGM_TRANSACTED) && !can_write(mode)) return cfb::STG_E_ACCESSDENIED;
     if (priority) { tt::AppCall app; priority->Release(); }
-    std::unique_ptr<LockBytesBacking> bk(new (std::nothrow) LockBytesBacking(lb));
+    auto *bk = new (std::nothrow) LockBytesBacking(lb);
     if (!bk) return cfb::STG_E_INSUFFICIENTMEMORY;
-    if (!bk->held) return cfb::STG_E_INVALIDPOINTER;
+    tt::UnwindUndo bk_u(bk, LockBytesBacking::destroy);
+    if (!bk->held) { bk_u.end(); LockBytesBacking::destroy(bk); return cfb::STG_E_INVALIDPOINTER; }
     DWORD sh = mode & 0x70u;
     bool need_lock = can_write(mode) || sh == STGM_SHARE_EXCLUSIVE || (mode & STGM_PRIORITY) != 0;
-    if (need_lock && (hr = bk->acquire_lock()) < 0) return hr;
+    if (need_lock && (hr = bk->acquire_lock()) < 0) { bk_u.end(); LockBytesBacking::destroy(bk); return hr; }
     Doc *doc = new (std::nothrow) Doc();
-    if (!doc) return cfb::STG_E_INSUFFICIENTMEMORY;
-    doc->bk = std::move(bk);
+    if (!doc) { bk_u.end(); LockBytesBacking::destroy(bk); return cfb::STG_E_INSUFFICIENTMEMORY; }
+    doc->bk.reset(bk);
+    doc->bk_destroy = LockBytesBacking::destroy;
+    bk_u.end();
     return open_doc(doc, mode, exclude, out);
 }
 

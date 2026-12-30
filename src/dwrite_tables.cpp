@@ -11,6 +11,8 @@
  */
 #include "dwrite.h"
 #include "util/call_refs.h"
+#include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -529,14 +531,31 @@ struct Layer { UINT16 glyph, color; };   /* color: palette entry, 0xFFFF the tex
 /* The runs go layer by layer, bottom up; each is a stretch of neighbouring glyphs with one color, so it keeps the
  * original advances and offsets whatever the direction. A glyph without layers is its own one layer in the text color. */
 struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
+    LONG own_refs_ = 1;
     IDWriteFontFace *face = nullptr;
     ~ColorRuns()
     {
         if (g_slab) { tt_heap_free(g_slab); g_slab = nullptr; }
-        if (IDWriteFontFace *f = face) {
-            face = nullptr;
-            if (tt_probe_com_iface(f, 3, true)) { tt::AppCall app; f->Release(); }
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ColorRuns *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (IDWriteFontFace *f = self->face) {
+            tt::UnwindUndo retry(self, destroy);
+            self->face = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(f);
+            retry.end();
         }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     TryVec<UINT16> glyphs;
     TryVec<FLOAT> adv, pen;              /* pen: each glyph's origin relative to the run's */

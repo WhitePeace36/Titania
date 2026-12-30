@@ -20,6 +20,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/dib.h"
 #include "util/file_url.h"
@@ -125,13 +126,34 @@ public:
 class AsyncReaderFilter final : public BaseFilter {
 public:
     class AsyncEnumPins final : public tt::Com<AsyncEnumPins, IEnumPins_> {
+        LONG own_refs_ = 1;
     public:
         AsyncReaderFilter *f_;
         std::vector<IPin_ *> snap_;
         size_t pos_ = 0;
         AsyncEnumPins(AsyncReaderFilter *f, std::vector<IPin_ *> snap, size_t pos)
             : f_(f), snap_(std::move(snap)), pos_(pos) { f_->AddRef(); }
-        ~AsyncEnumPins() { f_->Release(); }
+        ~AsyncEnumPins() = default;
+        [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+        {
+            auto *self = static_cast<AsyncEnumPins *>(p);
+            if (!self || tt_unwind_ending) return;
+            if (AsyncReaderFilter *f = self->f_) {
+                tt::UnwindUndo retry(self, destroy);
+                self->f_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                f->Release();
+                retry.end();
+            }
+            delete self;
+        }
+        ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+        {
+            LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+            return (ULONG)r;
+        }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
             if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -191,48 +213,42 @@ public:
     size_t done_head_ = 0;
     bool flushing_ = false;
     AsyncReaderFilter() : BaseFilter(CLSID_AsyncReader) {}
+    static void drain_state(void *p)
+    {
+        auto *self = static_cast<AsyncReaderFilter *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->done_head_ < self->done_.size() || self->path_ || self->type_.pUnk || self->type_.pbFormat) {
+            tt::UnwindUndo retry(self, drain_state);
+            while (self->done_head_ < self->done_.size()) {
+                IMediaSample_ *smp = self->done_[self->done_head_++].first;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(smp);
+            }
+            self->done_.clear();
+            self->done_head_ = 0;
+            if (WCHAR *path = self->path_) {
+                self->path_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_CoTaskMemFree(path);
+            }
+            AM_MEDIA_TYPE mt = self->type_;
+            memset(&self->type_, 0, sizeof(self->type_));
+            if (mt.pUnk || mt.pbFormat) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                mt_free(&mt);
+            }
+            retry.end();
+        }
+    }
+    void destroy() override
+    {
+        drain_state(this);
+    }
     ~AsyncReaderFilter()
     {
         if (file_) { w32.CloseHandle(file_); file_ = nullptr; }
         pthread_cond_destroy(&io_cond_);
         pthread_mutex_destroy(&io_lock_);
-        struct DropState {
-            std::vector<std::pair<IMediaSample_ *, DWORD_PTR>> done;
-            size_t head;
-            WCHAR *path;
-            AM_MEDIA_TYPE mt;
-            static void drop(void *x)
-            {
-                auto *s = static_cast<DropState *>(x);
-                if (!s || tt_unwind_ending) return;
-                tt::UnwindUndo retry(s, drop);
-                while (s->head < s->done.size()) {
-                    IMediaSample_ *smp = s->done[s->head++].first;
-                    tt::com_release_safe(smp);
-                }
-                if (WCHAR *p = s->path) {
-                    s->path = nullptr;
-                    tt_CoTaskMemFree(p);
-                }
-                AM_MEDIA_TYPE tmp = s->mt;
-                memset(&s->mt, 0, sizeof(s->mt));
-                retry.end();
-                delete s;
-                mt_free(&tmp);
-            }
-        };
-        if (auto *st = new (std::nothrow) DropState{ std::move(done_), done_head_, path_, type_ }) {
-            done_head_ = 0;
-            path_ = nullptr;
-            memset(&type_, 0, sizeof(type_));
-            DropState::drop(st);
-            return;
-        }
-        WCHAR *p = path_; path_ = nullptr;
-        AM_MEDIA_TYPE mt = type_; memset(&type_, 0, sizeof(type_));
-        for (size_t i = done_head_; i < done_.size(); ++i) tt::com_release_safe(done_[i].first);
-        if (p) tt_CoTaskMemFree(p);
-        mt_free(&mt);
     }
     HRESULT WINAPI EnumPins(IEnumPins_ **out) override
     {

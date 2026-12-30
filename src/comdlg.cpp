@@ -2697,23 +2697,38 @@ protected:
 public:
     explicit DialogBase(bool save) : save_(save), options_(save ? FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR
                                                                  : FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR) {}
-    virtual ~DialogBase()
+    virtual ~DialogBase() = default;
+    bool has_extra_com() const { return false; }
+    void drain_extra_com() {}
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        std::reverse(events_.begin(), events_.end());
-        while (!events_.empty()) {
-            IFileDialogEvents_ *ev = events_.back().second;
-            events_.pop_back();
-            tt::AppCall app;
-            ev->Release();
+        auto *self = static_cast<Derived *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->events_.empty() || self->item_filter_ || self->has_extra_com()) {
+            tt::UnwindUndo retry(self, destroy);
+            self->drain_extra_com();
+            while (!self->events_.empty()) {
+                IFileDialogEvents_ *ev = self->events_.front().second;
+                self->events_.erase(self->events_.begin());
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(ev);
+            }
+            if (IShellItemFilter *f = self->item_filter_) {
+                self->item_filter_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(f);
+            }
+            retry.end();
         }
-        if (item_filter_) { tt::AppCall app; item_filter_->Release(); }
+        delete self;
     }
 
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_COLD(delete static_cast<Derived *>(this));
+        if (!r) TT_COM_COLD(destroy(static_cast<Derived *>(this)));
         return (ULONG)r;
     }
 
@@ -3342,6 +3357,15 @@ class SaveDialog final : public DialogBase<SaveDialog, IFileSaveDialog_> {
     bool collected_ = false;
 public:
     SaveDialog() : DialogBase(true) {}
+    ~SaveDialog() override { (void)props_.detach(); }
+    bool has_extra_com() const { return (bool)props_; }
+    void drain_extra_com()
+    {
+        if (auto *n = props_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            n->release();
+        }
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi_common(iid, out, IID_IFileSaveDialog); }
     static void pv_unwind_cleanup(void *p)
     {

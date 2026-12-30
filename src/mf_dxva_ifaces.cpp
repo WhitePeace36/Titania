@@ -30,6 +30,7 @@
 #include "mf_dxva_ifaces.h"
 #include "util/try_shared.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/call_refs.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
@@ -1756,7 +1757,23 @@ public:
     explicit TimedText(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
     ~TimedText()
     {
+        (void)notify_.detach();
         for (auto *t : tracks_) t->Release();
+        pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TimedText *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->notify_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *nn = self->notify_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                nn->release();
+            }
+            retry.end();
+        }
+        delete self;
     }
     tt::ComBoxNode<IMFTimedTextNotify_> *detach_notify() noexcept { return notify_.detach(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2052,7 +2069,11 @@ public:
     void grab_ref() { AddRef(); }
     SourceBuffer(std::u16string mime, tt::ComBox<IMFSourceBufferNotify_> notify)
         : mime_(std::move(mime)), notify_(std::move(notify)) {}
-    ~SourceBuffer() { pthread_mutex_destroy(&lock_); }
+    ~SourceBuffer()
+    {
+        (void)notify_.detach();
+        pthread_mutex_destroy(&lock_);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -2254,10 +2275,34 @@ public:
 };
 
 class SourceBufferList final : public tt::Com<SourceBufferList, IMFSourceBufferList_> {
+    LONG own_refs_ = 1;
     std::vector<SourceBuffer *> bufs_;
 public:
     explicit SourceBufferList(std::vector<SourceBuffer *> &&src) noexcept : bufs_(std::move(src)) {}
-    ~SourceBufferList() { for (auto *b : bufs_) b->Release(); }
+    ~SourceBufferList() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SourceBufferList *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->bufs_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->bufs_.empty()) {
+                SourceBuffer *b = self->bufs_.back();
+                self->bufs_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->Release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -2274,6 +2319,7 @@ public:
 };
 
 class MediaSourceExtension final : public tt::Com<MediaSourceExtension, IMFMediaSourceExtension_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     tt::ComBox<IMFMediaSourceExtensionNotify_> notify_;
     DWORD ready_state_ = 2 /* MF_MSE_READY_OPEN */;
@@ -2290,7 +2336,35 @@ public:
         : notify_(std::move(notify)) {}
     ~MediaSourceExtension()
     {
-        for (auto *b : bufs_) b->Release();
+        (void)notify_.detach();
+        pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<MediaSourceExtension *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->bufs_.empty() || self->notify_) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->bufs_.empty()) {
+                SourceBuffer *b = self->bufs_.back();
+                self->bufs_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->Release();
+            }
+            if (auto *nn = self->notify_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                nn->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     void fire_open()
     {
