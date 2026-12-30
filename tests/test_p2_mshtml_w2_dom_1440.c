@@ -295,10 +295,10 @@ static void test_dom_tree_and_safety(void)
         hr = IHTMLDOMNode_appendChild(c1_nd, c1_nd, &out_nd);
         CHECK(FAILED(hr) && out_nd == NULL, "Self appendChild must fail & zero out");
 
-        /* Deep tree (depth 400) + depth cap (>512 rejected) + iterative teardown without stack overflow */
+        /* Deep tree (>512, unbounded) + iterative teardown without stack overflow */
         IHTMLDOMNode *cur = c2_nd;
         IHTMLDOMNode_AddRef(cur);
-        int i, hit_cap = 0;
+        int i, built = 0;
         tag = SysAllocString(L"div");
         for (i = 0; i < 600; i++) {
             IHTMLElement *el = NULL;
@@ -310,17 +310,17 @@ static void test_dom_tree_and_safety(void)
             out_nd = NULL;
             hr = IHTMLDOMNode_appendChild(cur, nd, &out_nd);
             if (FAILED(hr)) {
-                hit_cap = i;
                 IHTMLDOMNode_Release(nd);
                 break;
             }
+            built++;
             if (out_nd) IHTMLDOMNode_Release(out_nd);
             IHTMLDOMNode_Release(cur);
             cur = nd;
         }
         SysFreeString(tag);
         IHTMLDOMNode_Release(cur);
-        CHECK(hit_cap > 450 && hit_cap <= 520, "Depth cap expected around 512, got %d", hit_cap);
+        CHECK(built == 600, "Deep DOM tree (600 levels) must succeed without artificial 512 cap, got %d", built);
 
         /* removeChild */
         out_nd = NULL;
@@ -1304,7 +1304,11 @@ static void test_review_fixes_1_to_10(void)
                 }
                 IHTMLDOMNode *out = NULL;
                 hr = IHTMLDOMNode_appendChild(a_leaf, b_root, &out);
-                CHECK(hr == E_INVALIDARG && out == NULL, "R7: 300+300 subtree attachment rejected (hr=0x%08lx)", hr);
+                CHECK(hr == S_OK && out != NULL, "R7: 300+300 subtree attachment succeeds without artificial 512 cap (hr=0x%08lx)", hr);
+                if (out) IHTMLDOMNode_Release(out);
+                out = NULL;
+                hr = IHTMLDOMNode_appendChild(b_leaf, a_root, &out);
+                CHECK(hr == E_INVALIDARG && out == NULL, "R7: deep cycle attachment still rejected (hr=0x%08lx)", hr);
                 IHTMLDOMNode_Release(a_leaf); IHTMLDOMNode_Release(b_leaf);
                 IHTMLDOMNode_Release(a_root); IHTMLDOMNode_Release(b_root);
             }

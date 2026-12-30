@@ -8,7 +8,9 @@
  */
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
+#include "util/oleaut_decl.h"
 #include "util/peek_len.h"
 #include <vector>
 
@@ -539,12 +541,14 @@ static WINAPI HRESULT tt_StrRetToStrA(STRRET_ *sr, const void *pidl, char **out)
 static WINAPI HRESULT tt_StrRetToBSTR(STRRET_ *sr, const void *pidl, WCHAR **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt_poke(out, (WCHAR *)nullptr)) return E_POINTER;
     if (!sr) return E_INVALIDARG;
     wstr t; bool wide;
     if (!strret_text(sr, pidl, t, wide)) return E_FAIL;
-    *out = SHL_API("oleaut32", SysAllocStringLen, WCHAR *, const WCHAR *, UINT)(t.c_str(), (UINT)t.size());
-    return *out ? S_OK : E_OUTOFMEMORY;
+    WCHAR *b = tt_alloc_bstr(t.c_str(), t.size());
+    if (!b) return E_OUTOFMEMORY;
+    if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+    return S_OK;
 }
 
 /* SHAnsiToAnsi / SHUnicodeToUnicode: StrCpyN, returning chars written with NUL, or 0 on truncation */

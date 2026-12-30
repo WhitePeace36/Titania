@@ -137,7 +137,14 @@ static void *dom_downcast_qi(tt::IUnknown *u, const GUID &priv_iid, void *expect
 
 void tt_mshtml_ev_drop_script_handlers(const std::shared_ptr<EventTargetStore> &st);
 
-static constexpr size_t kMaxDomDepth   = 512;
+static bool peek_first_disp_arg(const DISPPARAMS *dp, VARIANT *out)
+{
+    DISPPARAMS dsnap{};
+    if (!dp || !tt_probe_peek_copy(&dsnap, dp, sizeof(dsnap)) || dsnap.cArgs < 1 || !dsnap.rgvarg)
+        return false;
+    return tt_probe_peek_copy(out, dsnap.rgvarg, sizeof(*out));
+}
+
 static constexpr HRESULT kEUnexpected  = (HRESULT)0x8000FFFFu;
 static constexpr HRESULT kDispEUnknown = (HRESULT)0x80020006u;
 static constexpr HRESULT kDispEMember  = (HRESULT)0x80020003u;
@@ -2105,9 +2112,9 @@ public:
             if (id == 1005) { VARIANT_BOOL v = 0; HRESULT hr = attr2_.get_expando(&v); if (hr >= 0) { res->vt = VT_BOOL; res->boolVal = v; } return hr; }
             if (id == 1006) { res->vt = VT_I4; res->lVal = DOM_NODE_ATTRIBUTE; return S_OK; }
         }
-        if (is_put && dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs >= 1 &&
-            dp->rgvarg && tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) {
-            if (id == 1001 || id == 1004) return put_nodeValue(dp->rgvarg[0]);
+        VARIANT arg0{};
+        if (is_put && peek_first_disp_arg(dp, &arg0)) {
+            if (id == 1001 || id == 1004) return put_nodeValue(arg0);
         }
         return kDispEMember;
     }
@@ -2271,11 +2278,9 @@ public:
     bool is_attached_to_root_locked() const
     {
         const DomNode *cur = this;
-        size_t d = 0;
-        while (cur && d < kMaxDomDepth) {
+        while (cur) {
             if (cur == tree_priv_->root_ || cur->type_ == DOM_NODE_DOCUMENT) return true;
             cur = cur->parent_;
-            d++;
         }
         return false;
     }
@@ -2304,15 +2309,14 @@ public:
         bool attached = false;
         DomTreeLock _tlk(this);
         DomNode *cur = this;
-        size_t depth = 0;
-        while (cur && depth < kMaxDomDepth) {
+        while (cur) {
             if (cur->type_ == DOM_NODE_DOCUMENT) { attached = true; break; }
             if (cur == _tlk->root_) { attached = true; break; }
+            if (!tt::try_vec_grow(g.nodes, g.nodes.size() + 1)) break;
             cur->add_ref();
             g.refs.hold(cur);
             g.nodes.push_back(cur);
             cur = cur->parent_;
-            depth++;
         }
         if (attached && (g.host = _tlk->try_lock_host_locked())) g.hold_host(g.host);
         _tlk.unlock();
@@ -2801,8 +2805,14 @@ public:
             }
             /* Build ancestor chains from each node to its root */
             std::vector<DomNode *> chain_a, chain_b;
-            for (DomNode *p = n_; p && chain_a.size() <= kMaxDomDepth; p = p->parent_) chain_a.push_back(p);
-            for (DomNode *p = o;  p && chain_b.size() <= kMaxDomDepth; p = p->parent_) chain_b.push_back(p);
+            for (DomNode *p = n_; p; p = p->parent_) {
+                if (!tt::try_vec_grow(chain_a, chain_a.size() + 1)) { _tlk.unlock(); o->Release(); return E_OUTOFMEMORY; }
+                chain_a.push_back(p);
+            }
+            for (DomNode *p = o; p; p = p->parent_) {
+                if (!tt::try_vec_grow(chain_b, chain_b.size() + 1)) { _tlk.unlock(); o->Release(); return E_OUTOFMEMORY; }
+                chain_b.push_back(p);
+            }
             if (chain_a.back() != chain_b.back()) {
                 fl = (USHORT)(0x01 /* DISCONNECTED */ | 0x20 /* IMPLEMENTATION_SPECIFIC */ |
                               ((uintptr_t)n_ < (uintptr_t)o ? 0x04 : 0x02));
@@ -3244,8 +3254,7 @@ public:
             DomTreeLock _tlk(n_);
             if (c->load_tree() != _tlk.ptr()) { _tlk.unlock(); c->Release(); return S_OK; }
             bool found = false;
-            size_t depth = 0;
-            for (DomNode *cur = c; cur && depth <= kMaxDomDepth; cur = cur->parent_, depth++) {
+            for (DomNode *cur = c; cur; cur = cur->parent_) {
                 if (cur == n_) { found = true; break; }
             }
             _tlk.unlock();
@@ -4321,8 +4330,7 @@ public:
 
     DomNode *find_ancestor_tag_locked(const std::u16string &tag_upper) const
     {
-        size_t d = 0;
-        for (DomNode *cur = parent_; cur && d <= kMaxDomDepth; cur = cur->parent_, d++) {
+        for (DomNode *cur = parent_; cur; cur = cur->parent_) {
             if (cur->type_ == DOM_NODE_ELEMENT && cur->name_ == tag_upper) return cur;
         }
         return nullptr;
@@ -4362,35 +4370,10 @@ public:
 
     bool is_ancestor_or_self_locked(DomNode *potential_ancestor) const
     {
-        size_t d = 0;
-        for (const DomNode *cur = this; cur && d <= kMaxDomDepth; cur = cur->parent_, d++) {
+        for (const DomNode *cur = this; cur; cur = cur->parent_) {
             if (cur == potential_ancestor) return true;
         }
         return false;
-    }
-
-    size_t depth_locked() const
-    {
-        size_t d = 0;
-        for (const DomNode *cur = this; cur && d <= kMaxDomDepth; cur = cur->parent_) d++;
-        return d;
-    }
-
-    static size_t subtree_height_locked(const DomNode *root)
-    {
-        if (!root) return 0;
-        size_t max_h = 0;
-        std::vector<std::pair<const DomNode *, size_t>> st;
-        st.push_back({ root, 0 });
-        while (!st.empty()) {
-            auto [cur, h] = st.back();
-            st.pop_back();
-            if (h > max_h) max_h = h;
-            if (max_h > kMaxDomDepth) return max_h;
-            for (const DomNode *ch : cur->children_)
-                st.push_back({ ch, h + 1 });
-        }
-        return max_h;
     }
 
     /* Core IHTMLElement attribute methods */
@@ -4815,8 +4798,7 @@ public:
             return E_INVALIDARG;
         }
         DomNode *target = (before_begin || after_end) ? parent_ : this;
-        if (!target || target->type_ == DOM_NODE_DOCUMENT || target->is_ancestor_or_self_locked(el) ||
-            target->depth_locked() + 1 + subtree_height_locked(el) > kMaxDomDepth) {
+        if (!target || target->type_ == DOM_NODE_DOCUMENT || target->is_ancestor_or_self_locked(el)) {
             _tlk.unlock();
             el->Release();
             return E_INVALIDARG;
@@ -4876,13 +4858,6 @@ public:
                 return E_INVALIDARG;
             }
             DomNode *par = parent_;
-            size_t par_d = par->depth_locked();
-            if (par_d + 1 + subtree_height_locked(el) > kMaxDomDepth ||
-                par_d + 2 + subtree_height_locked(this) > kMaxDomDepth) {
-                _tlk.unlock();
-                el->Release();
-                return E_INVALIDARG;
-            }
             auto it = std::find(par->children_.begin(), par->children_.end(), this);
             if (it == par->children_.end()) { _tlk.unlock(); el->Release(); return E_FAIL; }
             if (el->parent_) {
@@ -4900,13 +4875,6 @@ public:
             el->children_.push_back(this);
             _tlk->dom_gen_++;
         } else {
-            size_t my_d = this->depth_locked();
-            if (my_d + 1 + subtree_height_locked(el) > kMaxDomDepth ||
-                (!children_.empty() && my_d + 1 + subtree_height_locked(this) > kMaxDomDepth)) {
-                _tlk.unlock();
-                el->Release();
-                return E_INVALIDARG;
-            }
             if (el->parent_) {
                 auto &os = el->parent_->children_;
                 auto oit = std::find(os.begin(), os.end(), el);
@@ -5343,10 +5311,9 @@ public:
                 for (DomNode *ch : cur->children_) st.push_back(ch);
             }
         };
-        size_t my_depth = depth_locked();
         if (type_ == DOM_NODE_TEXT || type_ == DOM_NODE_COMMENT || type_ == DOM_NODE_CDATA_SECTION ||
             type_ == DOM_NODE_PROCESSING_INSTRUCTION || type_ == DOM_NODE_DOCUMENT_TYPE ||
-            my_depth >= kMaxDomDepth || is_ancestor_or_self_locked(nc)) {
+            is_ancestor_or_self_locked(nc)) {
             hr = E_INVALIDARG;
         }
         size_t pos = children_.size();
@@ -5357,8 +5324,7 @@ public:
         }
         if (hr >= 0 && nc->type_ == DOM_NODE_DOCUMENT_FRAGMENT) {
             for (DomNode *fc : nc->children_) {
-                if ((!cross_frag && fc->load_tree() != dst_tree) || is_ancestor_or_self_locked(fc) ||
-                    my_depth + 1 + subtree_height_locked(fc) > kMaxDomDepth) {
+                if ((!cross_frag && fc->load_tree() != dst_tree) || is_ancestor_or_self_locked(fc)) {
                     hr = E_INVALIDARG;
                     break;
                 }
@@ -5379,26 +5345,22 @@ public:
                 }
             }
         } else if (hr >= 0) {
-            if (my_depth + 1 + subtree_height_locked(nc) > kMaxDomDepth) {
-                hr = E_INVALIDARG;
-            } else {
-                if (nc->parent_) {
-                    auto &osibs = nc->parent_->children_;
-                    auto oit = std::find(osibs.begin(), osibs.end(), nc);
-                    if (oit != osibs.end()) {
-                        if (nc->parent_ == this && (size_t)(oit - osibs.begin()) < pos) pos--;
-                        osibs.erase(oit);
-                        old_par_drops.push_back(nc);
-                    }
-                    nc->parent_ = nullptr;
+            if (nc->parent_) {
+                auto &osibs = nc->parent_->children_;
+                auto oit = std::find(osibs.begin(), osibs.end(), nc);
+                if (oit != osibs.end()) {
+                    if (nc->parent_ == this && (size_t)(oit - osibs.begin()) < pos) pos--;
+                    osibs.erase(oit);
+                    old_par_drops.push_back(nc);
                 }
-                if (cross_frag) rebind_subtree_tree_locked(nc);
-                nc->add_ref(); /* parent owns 1 ref */
-                nc->parent_ = this;
-                children_.insert(children_.begin() + (ptrdiff_t)pos, nc);
-                dst_tree->dom_gen_++;
-                if (src_tree != dst_tree) src_tree->dom_gen_++;
+                nc->parent_ = nullptr;
             }
+            if (cross_frag) rebind_subtree_tree_locked(nc);
+            nc->add_ref(); /* parent owns 1 ref */
+            nc->parent_ = this;
+            children_.insert(children_.begin() + (ptrdiff_t)pos, nc);
+            dst_tree->dom_gen_++;
+            if (src_tree != dst_tree) src_tree->dom_gen_++;
         }
         DomNode *out_node = nullptr;
         if (hr >= 0 && out) { nc->add_ref(); out_node = nc; }
@@ -5517,8 +5479,7 @@ public:
             nc->Release(); oc->Release();
             return hr;
         }
-        size_t my_depth = depth_locked();
-        if (is_ancestor_or_self_locked(nc) || my_depth >= kMaxDomDepth) {
+        if (is_ancestor_or_self_locked(nc)) {
             pthread_mutex_unlock(&my_tree->mu_);
             nc->Release(); oc->Release();
             return E_INVALIDARG;
@@ -5526,8 +5487,7 @@ public:
         size_t pos = (size_t)(it - children_.begin());
         if (nc->type_ == DOM_NODE_DOCUMENT_FRAGMENT) {
             for (DomNode *fc : nc->children_) {
-                if (fc->load_tree() != my_tree || is_ancestor_or_self_locked(fc) ||
-                    my_depth + 1 + subtree_height_locked(fc) > kMaxDomDepth) {
+                if (fc->load_tree() != my_tree || is_ancestor_or_self_locked(fc)) {
                     pthread_mutex_unlock(&my_tree->mu_);
                     nc->Release(); oc->Release();
                     return E_INVALIDARG;
@@ -5553,11 +5513,6 @@ public:
                 }
             }
         } else {
-            if (my_depth + 1 + subtree_height_locked(nc) > kMaxDomDepth) {
-                pthread_mutex_unlock(&my_tree->mu_);
-                nc->Release(); oc->Release();
-                return E_INVALIDARG;
-            }
             if (nc->parent_) {
                 auto &osibs = nc->parent_->children_;
                 auto oit = std::find(osibs.begin(), osibs.end(), nc);
@@ -5612,17 +5567,27 @@ public:
         DomNode *root_clone = clone_one(this);
         if (!root_clone) { _tlk.unlock(); return E_OUTOFMEMORY; }
         if (fDeep != VARIANT_FALSE) {
-            struct Frame { DomNode *src; DomNode *dst; size_t depth; };
-            std::vector<Frame> stack = { { this, root_clone, 0 } };
+            struct Frame { DomNode *src; DomNode *dst; };
+            std::vector<Frame> stack;
+            if (!tt::try_vec_grow(stack, 1u)) { _tlk.unlock(); root_clone->Release(); return E_OUTOFMEMORY; }
+            stack.push_back({ this, root_clone });
             while (!stack.empty()) {
                 Frame f = stack.back(); stack.pop_back();
-                if (f.depth >= kMaxDomDepth) continue;
+                if (!f.src->children_.empty() &&
+                    !tt::try_vec_grow(f.dst->children_, f.dst->children_.size() + f.src->children_.size())) {
+                    _tlk.unlock(); root_clone->Release(); return E_OUTOFMEMORY;
+                }
                 for (DomNode *ch : f.src->children_) {
                     DomNode *cc = clone_one(ch);
-                    if (!cc) break;
+                    if (!cc) { _tlk.unlock(); root_clone->Release(); return E_OUTOFMEMORY; }
                     cc->parent_ = f.dst;
                     f.dst->children_.push_back(cc);
-                    if (!ch->children_.empty()) stack.push_back({ ch, cc, f.depth + 1 });
+                    if (!ch->children_.empty()) {
+                        if (!tt::try_vec_grow(stack, stack.size() + 1)) {
+                            _tlk.unlock(); root_clone->Release(); return E_OUTOFMEMORY;
+                        }
+                        stack.push_back({ ch, cc });
+                    }
                 }
             }
         }
@@ -5684,12 +5649,6 @@ public:
         auto ita = pa ? std::find(pa->children_.begin(), pa->children_.end(), this) : std::vector<DomNode *>::iterator{};
         auto itb = pb ? std::find(pb->children_.begin(), pb->children_.end(), o)    : std::vector<DomNode *>::iterator{};
         if (pa && ita != pa->children_.end() && pb && itb != pb->children_.end()) {
-            if (pa->depth_locked() + 1 + subtree_height_locked(o) > kMaxDomDepth ||
-                pb->depth_locked() + 1 + subtree_height_locked(this) > kMaxDomDepth) {
-                _tlk.unlock();
-                o->Release();
-                return E_INVALIDARG;
-            }
             *ita = o;
             *itb = this;
             parent_ = pb;
@@ -6074,9 +6033,9 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
     if (id >= kOnEventDispidBase && id < kOnEventDispidBase + (DISPID)kOnEventCount) {
         const char16_t *ev_nm = kOnEventNames[id - kOnEventDispidBase];
         if (is_put) {
-            if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 ||
-                !dp->rgvarg || !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return E_INVALIDARG;
-            return put_ev_on(ev_nm, dp->rgvarg[0]);
+            VARIANT arg0{};
+            if (!peek_first_disp_arg(dp, &arg0)) return E_INVALIDARG;
+            return put_ev_on(ev_nm, arg0);
         }
         if (is_get && res) return get_ev_on(ev_nm, res);
         return S_OK;
@@ -6126,10 +6085,11 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             }
             return dom_copy_variant_box(std::move(box), res);
         }
-        if (is_put && dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs >= 1 &&
-            dp->rgvarg && tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) {
+        if (is_put) {
+            VARIANT arg0{};
+            if (!peek_first_disp_arg(dp, &arg0)) return E_INVALIDARG;
             HRESULT hr = S_OK;
-            auto box = VariantBox::copy_from(dp->rgvarg[0], &hr);
+            auto box = VariantBox::copy_from(arg0, &hr);
             if (!box) return hr;
             std::u16string sv;
             variant_to_u16(box->v, sv);
@@ -6648,11 +6608,11 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             return hr;
         }
     }
-    if (is_put && dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs >= 1 &&
-        dp->rgvarg && tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) {
+    VARIANT put_arg0{};
+    if (is_put && peek_first_disp_arg(dp, &put_arg0)) {
         std::u16string s;
         if (id >= 1 && id <= 40) {
-            if (!variant_to_u16(dp->rgvarg[0], s)) return kDispEType;
+            if (!variant_to_u16(put_arg0, s)) return kDispEType;
             BSTR b = tt_alloc_bstr(s);
             if (!b) return E_OUTOFMEMORY;
             tt::UnwindUndo b_u(b, [](void *p) { if (p && !tt_unwind_ending) tt_SysFreeString(static_cast<BSTR>(p)); });
@@ -6665,9 +6625,9 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             case 6:  hr = elem_.put_id(b); break;
             case 7:  hr = elem_.put_className(b); break;
             case 8:  hr = elem_.put_title(b); break;
-            case 11: hr = put_nodeValue(dp->rgvarg[0]); break;
+            case 11: hr = put_nodeValue(put_arg0); break;
             case 24: hr = text_.put_data(b); break;
-            case 26: hr = node3_.put_textContent(dp->rgvarg[0]); break;
+            case 26: hr = node3_.put_textContent(put_arg0); break;
             case 28: hr = elem2_.put_dir(b); break;
             case 29: hr = elem_.put_lang(b); break;
             case 30: hr = set_attr_bstr(u"href", b); break;
@@ -6685,9 +6645,8 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             if (hr != kDispEMember) return hr;
         }
         if (id == 89 || id == 90) {
-            VARIANT arg0{}, v;
-            memcpy(&arg0, &dp->rgvarg[0], sizeof(arg0));
-            if (!dom_unwrap_byref(arg0, &v)) return E_INVALIDARG;
+            VARIANT v;
+            if (!dom_unwrap_byref(put_arg0, &v)) return E_INVALIDARG;
             LONG lv = 0;
             if (v.vt == VT_I4) lv = v.lVal;
             else if (v.vt == VT_I2) lv = v.iVal;
@@ -6698,9 +6657,8 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             return (id == 89) ? elem2_.put_scrollLeft(lv) : elem2_.put_scrollTop(lv);
         }
         if (id == 93) {
-            VARIANT arg0{}, v;
-            memcpy(&arg0, &dp->rgvarg[0], sizeof(arg0));
-            if (!dom_unwrap_byref(arg0, &v)) return E_INVALIDARG;
+            VARIANT v;
+            if (!dom_unwrap_byref(put_arg0, &v)) return E_INVALIDARG;
             short sv = 0;
             if (v.vt == VT_I2) sv = v.iVal;
             else if (v.vt == VT_I4) sv = (short)v.lVal;
@@ -6709,9 +6667,8 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             return elem2_.put_tabIndex(sv);
         }
         if (id == 94) {
-            VARIANT arg0{}, v;
-            memcpy(&arg0, &dp->rgvarg[0], sizeof(arg0));
-            if (!dom_unwrap_byref(arg0, &v)) return E_INVALIDARG;
+            VARIANT v;
+            if (!dom_unwrap_byref(put_arg0, &v)) return E_INVALIDARG;
             bool dis = (v.vt == VT_BOOL && v.boolVal != VARIANT_FALSE) ||
                        (v.vt == VT_I4 && v.lVal != 0) || (v.vt == VT_I2 && v.iVal != 0);
             return elem3_.put_disabled(dis ? VARIANT_TRUE : VARIANT_FALSE);
@@ -7031,9 +6988,8 @@ public:
             return hr;
         }
         if (id == 0 && has_dp && ldp.cArgs >= 1) {
-            if (!ldp.rgvarg || !tt_mem_readable(ldp.rgvarg, sizeof(VARIANT))) return E_POINTER;
             VARIANT arg0{};
-            memcpy(&arg0, &ldp.rgvarg[0], sizeof(VARIANT));
+            if (!ldp.rgvarg || !tt_probe_peek_copy(&arg0, ldp.rgvarg, sizeof(VARIANT))) return E_POINTER;
             LONG idx = -1;
             if (!variant_to_long(arg0, idx)) return kDispEType;
             IDispatch *it = nullptr;
@@ -7693,11 +7649,10 @@ public:
             size_t arg_bytes = 0;
             if (!ldp.rgvarg || !tt::checked_mul((size_t)ldp.cArgs, sizeof(VARIANT), &arg_bytes))
                 return E_INVALIDARG;
-            if (!tt_mem_readable(ldp.rgvarg, arg_bytes)) return E_POINTER;
             VARIANT vname{}, vidx{};
-            memcpy(&vname, &ldp.rgvarg[ldp.cArgs - 1], sizeof(VARIANT));
+            if (!tt_probe_peek_copy(&vname, &ldp.rgvarg[ldp.cArgs - 1], sizeof(VARIANT))) return E_POINTER;
             tt_VariantInit(&vidx);
-            if (ldp.cArgs >= 2) memcpy(&vidx, &ldp.rgvarg[ldp.cArgs - 2], sizeof(VARIANT));
+            if (ldp.cArgs >= 2 && !tt_probe_peek_copy(&vidx, &ldp.rgvarg[ldp.cArgs - 2], sizeof(VARIANT))) return E_POINTER;
             IDispatch *it = nullptr;
             HRESULT hr = item(vname, vidx, &it);
             if (hr >= 0 && res) {
@@ -8162,9 +8117,8 @@ public:
             return hr;
         }
         if (id == 0 && has_dp && ldp.cArgs >= 1) {
-            if (!ldp.rgvarg || !tt_mem_readable(ldp.rgvarg, sizeof(VARIANT))) return E_POINTER;
             VARIANT arg{};
-            memcpy(&arg, &ldp.rgvarg[0], sizeof(VARIANT));
+            if (!ldp.rgvarg || !tt_probe_peek_copy(&arg, ldp.rgvarg, sizeof(VARIANT))) return E_POINTER;
             IDispatch *d = nullptr;
             HRESULT hr = item(&arg, &d);
             if (hr >= 0 && res) {
@@ -8690,8 +8644,21 @@ public:
             DualDomTreeLock _tlk(sn, en);
             if (_tlk.tree_a() == _tlk.tree_b()) {
                 std::vector<DomNode *> ca, cb;
-                for (DomNode *x = sn; x && ca.size() <= kMaxDomDepth; x = x->parent_) ca.push_back(x);
-                for (DomNode *x = en; x && cb.size() <= kMaxDomDepth; x = x->parent_) cb.push_back(x);
+                bool oom = false;
+                for (DomNode *x = sn; x; x = x->parent_) {
+                    if (!tt::try_vec_grow(ca, ca.size() + 1)) { oom = true; break; }
+                    ca.push_back(x);
+                }
+                for (DomNode *x = en; x && !oom; x = x->parent_) {
+                    if (!tt::try_vec_grow(cb, cb.size() + 1)) { oom = true; break; }
+                    cb.push_back(x);
+                }
+                if (oom) {
+                    _tlk.unlock();
+                    sn->Release();
+                    en->Release();
+                    return E_OUTOFMEMORY;
+                }
                 size_t ia = ca.size(), ib = cb.size();
                 while (ia > 0 && ib > 0 && ca[ia - 1] == cb[ib - 1]) { lca = ca[ia - 1]; ia--; ib--; }
                 if (lca) lca->add_ref();
@@ -12042,7 +12009,6 @@ static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, 
     bool doctype_is_standards = false;
 
     std::vector<DomNode *> open_stack;
-    const size_t base_depth = root_parent ? root_parent->depth_locked() : 1;
     if (full_document) {
         html_el = create_node_locked(tree, DOM_NODE_ELEMENT, u"HTML");
         head_el = create_node_locked(tree, DOM_NODE_ELEMENT, u"HEAD");
@@ -12353,8 +12319,8 @@ static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, 
             continue;
         }
 
-        if (!is_void && base_depth + open_stack.size() < kMaxDomDepth) {
-            if (!in_head || par == head_el) open_stack.push_back(el);
+        if (!is_void && (!in_head || par == head_el) && tt::try_vec_grow(open_stack, open_stack.size() + 1)) {
+            open_stack.push_back(el);
         }
     }
 
@@ -12372,14 +12338,13 @@ static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, 
 static bool serialize_node_locked(DomNode *node, bool standards_mode, std::u16string &out)
 {
     if (!node) return true;
-    struct Frame { DomNode *n; bool closing; size_t depth; };
+    struct Frame { DomNode *n; bool closing; };
     std::vector<Frame> stack;
     if (!tt::try_vec_grow(stack, 1u)) return false;
-    stack.push_back({ node, false, 0 });
+    stack.push_back({ node, false });
     while (!stack.empty()) {
         Frame f = stack.back(); stack.pop_back();
         DomNode *cur = f.n;
-        if (f.depth > kMaxDomDepth) continue;
         if (cur->type_ == DOM_NODE_TEXT) {
             bool raw = (cur->parent_ && is_raw_text_tag_upper(cur->parent_->name_));
             if (raw ? !append_u16_try(out, cur->data_)
@@ -12411,9 +12376,9 @@ static bool serialize_node_locked(DomNode *node, bool standards_mode, std::u16st
                     if (__builtin_add_overflow(stack.size(), cur->children_.size() + 1u, &need) ||
                         !tt::try_vec_grow(stack, need))
                         return false;
-                    stack.push_back({ cur, true, f.depth });
+                    stack.push_back({ cur, true });
                     for (size_t i = cur->children_.size(); i > 0; i--)
-                        stack.push_back({ cur->children_[i - 1], false, f.depth + 1 });
+                        stack.push_back({ cur->children_[i - 1], false });
                 }
             }
         } else if (cur->type_ == DOM_NODE_DOCUMENT || cur->type_ == DOM_NODE_DOCUMENT_FRAGMENT) {
@@ -12422,7 +12387,7 @@ static bool serialize_node_locked(DomNode *node, bool standards_mode, std::u16st
                 !tt::try_vec_grow(stack, need))
                 return false;
             for (size_t i = cur->children_.size(); i > 0; i--)
-                stack.push_back({ cur->children_[i - 1], false, f.depth + 1 });
+                stack.push_back({ cur->children_[i - 1], false });
         }
     }
     return true;
@@ -14110,14 +14075,26 @@ void DomNode::run_script_element()
     host->host_release_inner();
 }
 
-static void collect_objects_and_scripts_locked(DomNode *cur, std::vector<DomNode *> &out, size_t depth = 0)
+static void collect_objects_and_scripts_locked(DomNode *root, std::vector<DomNode *> &out)
 {
-    if (!cur || depth > kMaxDomDepth) return;
-    if (cur->type_ == DOM_NODE_ELEMENT && (cur->name_ == u"OBJECT" || cur->name_ == u"SCRIPT")) {
-        cur->add_ref();
-        out.push_back(cur);
+    if (!root) return;
+    std::vector<DomNode *> st;
+    if (!tt::try_vec_grow(st, 1u)) return;
+    st.push_back(root);
+    while (!st.empty()) {
+        DomNode *cur = st.back(); st.pop_back();
+        if (cur->type_ == DOM_NODE_ELEMENT && (cur->name_ == u"OBJECT" || cur->name_ == u"SCRIPT")) {
+            if (tt::try_vec_grow(out, out.size() + 1)) {
+                cur->add_ref();
+                out.push_back(cur);
+            }
+        }
+        size_t need = 0;
+        if (!cur->children_.empty() && tt::checked_add(st.size(), cur->children_.size(), &need) &&
+            tt::try_vec_grow(st, need)) {
+            for (size_t i = cur->children_.size(); i > 0; i--) st.push_back(cur->children_[i - 1]);
+        }
     }
-    for (DomNode *ch : cur->children_) collect_objects_and_scripts_locked(ch, out, depth + 1);
 }
 
 static void run_collected_nodes(std::vector<DomNode *> &nodes)
@@ -14221,23 +14198,34 @@ struct ExpandoCand {
     std::shared_ptr<VariantBox> box;
 };
 
-static void collect_teardown_locked(DomNode *cur,
+static void collect_teardown_locked(DomNode *root,
                                     std::vector<std::shared_ptr<IActiveXObjectHost>> &hosts,
                                     std::vector<std::shared_ptr<EventTargetStore>> &stores,
-                                    std::vector<ExpandoCand> &cands,
-                                    size_t depth = 0)
+                                    std::vector<ExpandoCand> &cands)
 {
-    if (!cur || depth > kMaxDomDepth) return;
-    if (cur->ax_host_) hosts.push_back(std::move(cur->ax_host_));
-    if (cur->ev_store_) stores.push_back(cur->ev_store_);
-    for (const auto &e : cur->expandos_) {
-        if (!e.second.live || !e.second.val || (e.second.val->v.vt != VT_DISPATCH && e.second.val->v.vt != VT_UNKNOWN)) continue;
-        tt::IUnknown *u = (e.second.val->v.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(e.second.val->v.pdispVal) : e.second.val->v.punkVal;
-        if (!u) continue;
-        cur->add_ref();
-        cands.push_back(ExpandoCand{ cur, e.first, e.second.val });
+    if (!root) return;
+    std::vector<DomNode *> st;
+    if (!tt::try_vec_grow(st, 1u)) return;
+    st.push_back(root);
+    while (!st.empty()) {
+        DomNode *cur = st.back(); st.pop_back();
+        if (cur->ax_host_ && tt::try_vec_grow(hosts, hosts.size() + 1))
+            hosts.push_back(std::move(cur->ax_host_));
+        if (cur->ev_store_ && tt::try_vec_grow(stores, stores.size() + 1))
+            stores.push_back(cur->ev_store_);
+        for (const auto &e : cur->expandos_) {
+            if (!e.second.live || !e.second.val || (e.second.val->v.vt != VT_DISPATCH && e.second.val->v.vt != VT_UNKNOWN)) continue;
+            tt::IUnknown *u = (e.second.val->v.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(e.second.val->v.pdispVal) : e.second.val->v.punkVal;
+            if (!u || !tt::try_vec_grow(cands, cands.size() + 1)) continue;
+            cur->add_ref();
+            cands.push_back(ExpandoCand{ cur, e.first, e.second.val });
+        }
+        size_t need = 0;
+        if (!cur->children_.empty() && tt::checked_add(st.size(), cur->children_.size(), &need) &&
+            tt::try_vec_grow(st, need)) {
+            for (size_t i = cur->children_.size(); i > 0; i--) st.push_back(cur->children_[i - 1]);
+        }
     }
-    for (DomNode *ch : cur->children_) collect_teardown_locked(ch, hosts, stores, cands, depth + 1);
 }
 
 void tt_mshtml_dom_close_activex(const std::shared_ptr<DomTree> &tree)
@@ -14288,17 +14276,25 @@ void tt_mshtml_dom_close_activex(const std::shared_ptr<DomTree> &tree)
     dropped_boxes.clear();
 }
 
-static DomNode *find_node_by_id_or_name_locked(DomNode *cur, const std::u16string &nm, size_t depth = 0)
+static DomNode *find_node_by_id_or_name_locked(DomNode *root, const std::u16string &nm)
 {
-    if (!cur || depth > kMaxDomDepth) return nullptr;
-    if (cur->type_ == DOM_NODE_ELEMENT) {
-        std::u16string a;
-        if ((cur->get_attr_locked(u"id", a) && a == nm) ||
-            (cur->get_attr_locked(u"name", a) && a == nm))
-            return cur;
-    }
-    for (DomNode *ch : cur->children_) {
-        if (DomNode *r = find_node_by_id_or_name_locked(ch, nm, depth + 1)) return r;
+    if (!root) return nullptr;
+    std::vector<DomNode *> st;
+    if (!tt::try_vec_grow(st, 1u)) return nullptr;
+    st.push_back(root);
+    while (!st.empty()) {
+        DomNode *cur = st.back(); st.pop_back();
+        if (cur->type_ == DOM_NODE_ELEMENT) {
+            std::u16string a;
+            if ((cur->get_attr_locked(u"id", a) && a == nm) ||
+                (cur->get_attr_locked(u"name", a) && a == nm))
+                return cur;
+        }
+        size_t need = 0;
+        if (!cur->children_.empty() && tt::checked_add(st.size(), cur->children_.size(), &need) &&
+            tt::try_vec_grow(st, need)) {
+            for (size_t i = cur->children_.size(); i > 0; i--) st.push_back(cur->children_[i - 1]);
+        }
     }
     return nullptr;
 }

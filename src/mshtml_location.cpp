@@ -32,6 +32,14 @@ extern HRESULT tt_VariantChangeType(VARIANT *dst, const VARIANT *src, USHORT fla
 
 namespace tt_mshtml {
 
+static bool peek_first_disp_arg(const DISPPARAMS *pdp, VARIANT *out)
+{
+    DISPPARAMS dsnap{};
+    if (!pdp || !tt_probe_peek_copy(&dsnap, pdp, sizeof(dsnap)) || dsnap.cArgs < 1 || !dsnap.rgvarg)
+        return false;
+    return tt_probe_peek_copy(out, dsnap.rgvarg, sizeof(*out));
+}
+
 #define MSHTML_GUID(name, l, w1, w2, b0,b1,b2,b3,b4,b5,b6,b7) \
     static constexpr GUID name = { l, w1, w2, { b0,b1,b2,b3,b4,b5,b6,b7 } }
 
@@ -3006,10 +3014,11 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 if (idx >= named_elems_.size()) return DISP_E_MEMBERNOTFOUND;
                 nm = named_elems_[idx];
             }
-            if (is_put && pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs >= 1 &&
-                pdp->rgvarg && tt_mem_readable(pdp->rgvarg, sizeof(VARIANT))) {
+            if (is_put) {
+                VARIANT arg0{};
+                if (!peek_first_disp_arg(pdp, &arg0)) return E_INVALIDARG;
                 HRESULT hr = S_OK;
-                auto box = VariantBox::copy_from(pdp->rgvarg[0], &hr);
+                auto box = VariantBox::copy_from(arg0, &hr);
                 if (!box) return hr;
                 std::u16string lower = tt_u16_ascii_lower(nm);
                 if (!nm.empty() && lower.empty()) return E_OUTOFMEMORY;
@@ -3033,10 +3042,11 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         }
         /* Window expando property */
         if (id >= kWinExpandoBase && id < kWinScriptBase) {
-            if (is_put && pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs >= 1 &&
-                pdp->rgvarg && tt_mem_readable(pdp->rgvarg, sizeof(VARIANT))) {
+            if (is_put) {
+                VARIANT arg0{};
+                if (!peek_first_disp_arg(pdp, &arg0)) return E_INVALIDARG;
                 HRESULT hr = S_OK;
-                auto box = VariantBox::copy_from(pdp->rgvarg[0], &hr);
+                auto box = VariantBox::copy_from(arg0, &hr);
                 if (!box) return hr;
                 std::shared_ptr<VariantBox> old;
                 {
@@ -3455,19 +3465,18 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
 
     HRESULT invoke_post_message(DISPPARAMS *pdp, void *pspCaller)
     {
-        if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS))) return E_INVALIDARG;
         DISPPARAMS dp{};
-        memcpy(&dp, pdp, sizeof(DISPPARAMS));
+        if (!pdp || !tt_probe_peek_copy(&dp, pdp, sizeof(DISPPARAMS))) return E_INVALIDARG;
         size_t arg_bytes = 0;
         if (dp.cArgs < 1 || !dp.rgvarg ||
-            !tt::checked_mul((size_t)dp.cArgs, sizeof(VARIANT), &arg_bytes) ||
-            !tt_mem_readable(dp.rgvarg, arg_bytes))
+            !tt::checked_mul((size_t)dp.cArgs, sizeof(VARIANT), &arg_bytes))
             return E_INVALIDARG;
         bool ie9 = is_ie9_mode();
         if (!ie9 && !pspCaller) return (HRESULT)0x80004004u /* E_ABORT */;
         /* DISPPARAMS args are in reverse order: rgvarg[cArgs-1] = msg, rgvarg[0] = targetOrigin */
         VARIANT raw_msg{}, vmsg;
-        memcpy(&raw_msg, &dp.rgvarg[dp.cArgs - 1], sizeof(VARIANT));
+        if (!tt_probe_peek_copy(&raw_msg, &dp.rgvarg[dp.cArgs - 1], sizeof(VARIANT)))
+            return E_INVALIDARG;
         if (!mshtml_unwrap_byref(raw_msg, &vmsg)) return E_INVALIDARG;
         std::u16string data, target_orig;
         if (vmsg.vt == VT_BSTR) {
@@ -3475,7 +3484,8 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         }
         if (dp.cArgs >= 2) {
             VARIANT raw_orig{}, vorig;
-            memcpy(&raw_orig, &dp.rgvarg[0], sizeof(VARIANT));
+            if (!tt_probe_peek_copy(&raw_orig, &dp.rgvarg[0], sizeof(VARIANT)))
+                return E_INVALIDARG;
             if (!mshtml_unwrap_byref(raw_orig, &vorig)) return E_INVALIDARG;
             if (vorig.vt == VT_BSTR && vorig.bstrVal) {
                 if (!read_bstr_safe(vorig.bstrVal, target_orig)) return E_INVALIDARG;

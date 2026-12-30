@@ -1159,11 +1159,11 @@ static void test_review_576_regressions(void)
                       "R576-4a: re-dispatching inflight ev rejected (calls=%d hr=0x%08lx)", h_re.calls, h_re.last_hr);
                 IEventTarget_removeEventListener(et, bclick, (IDispatch *)&h_re, VARIANT_FALSE);
 
-                /* Fix #4b: nested fresh dispatch capped at <= 64 */
+                /* Fix #4b: nested fresh dispatch succeeds past old 64 cap (bounded only by stack room) */
                 ReentEvHandler h_nest = { { &g_reh_vtbl }, 1, et, de_fac, NULL, NULL, 2, 0, S_OK };
                 IEventTarget_addEventListener(et, bclick, (IDispatch *)&h_nest, VARIANT_FALSE);
                 IEventTarget_dispatchEvent(et, ev, &res_b);
-                CHECK(h_nest.calls == 64, "R576-4b: nested dispatch depth capped at 64 (got %d)", h_nest.calls);
+                CHECK(h_nest.calls == 100, "R576-4b: nested dispatch runs past old 64 cap (got %d)", h_nest.calls);
                 IEventTarget_removeEventListener(et, bclick, (IDispatch *)&h_nest, VARIANT_FALSE);
 
                 /* Fix #4c: removed sibling listener must NOT fire */

@@ -1019,8 +1019,8 @@ struct RT {
                 set_error(E_OUTOFMEMORY);
                 return false;
             }
-            dev->faces.push_back(face);
             dev->glyph_slots.emplace(fk, GlyphSlot{});
+            dev->faces.push_back(face);
             took_ref = false;
             added_face = true;
         }

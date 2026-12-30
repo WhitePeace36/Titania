@@ -1107,11 +1107,30 @@ static bool safe_read_wstr_len(const WCHAR *s, int n, std::u16string *out)
 static BSTR alloc_bstr(const std::u16string &w) { return tt_alloc_bstr(w); }
 static BSTR alloc_bstr_utf8_len(const char *s, size_t n) { return tt_alloc_bstr_utf8_len(s, n); }
 
+static inline HRESULT poke_bstr(BSTR *out, BSTR b, HRESULT ok_hr = S_OK)
+{
+    if (!b) return E_OUTOFMEMORY;
+    if (!p2s_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+    return ok_hr;
+}
+template <class OutT, class ObjT>
+static inline HRESULT poke_com(OutT **out, ObjT *obj, HRESULT ok_hr = S_OK)
+{
+    if (!obj) return E_OUTOFMEMORY;
+    if (!p2s_poke(out, static_cast<OutT *>(obj))) { obj->Release(); return E_POINTER; }
+    return ok_hr;
+}
+static inline HRESULT poke_comem(WCHAR **out, WCHAR *p)
+{
+    if (!p) return E_OUTOFMEMORY;
+    if (!p2s_poke(out, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
+    return S_OK;
+}
+
 static HRESULT alloc_bstr_or_null(const std::u16string &w, BSTR *out)
 {
-    if (w.empty()) { *out = nullptr; return S_OK; }
-    *out = alloc_bstr(w);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (w.empty()) return p2s_poke(out, (BSTR)nullptr) ? S_OK : E_POINTER;
+    return poke_bstr(out, alloc_bstr(w));
 }
 
 static BSTR alloc_bstr_utf8(const std::string &s) { return tt_alloc_bstr_utf8_len(s.data(), s.size()); }
@@ -1411,8 +1430,8 @@ public:
         if (pBstrHelpFile && tt_mem_writable(pBstrHelpFile, sizeof(BSTR))) *pBstrHelpFile = nullptr;
         if (pBstrName) {
             if (!tt_mem_writable(pBstrName, sizeof(BSTR))) return E_POINTER;
-            *pBstrName = alloc_bstr(name_);
-            if (!*pBstrName) return E_OUTOFMEMORY;
+            HRESULT bhr = poke_bstr(pBstrName, alloc_bstr(name_));
+            if (bhr < 0) return bhr;
         }
         return S_OK;
     }
@@ -1468,8 +1487,7 @@ public:
     HRESULT WINAPI GetClassInfo(ITypeInfo **ppTI) override
     {
         if (!ppTI || !tt_mem_writable(ppTI, sizeof(void *))) return E_POINTER;
-        *ppTI = new (std::nothrow) CoclassTypeInfoObj(*clsid_, tt_ascii_to_u16(name_));
-        return *ppTI ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppTI, new (std::nothrow) CoclassTypeInfoObj(*clsid_, tt_ascii_to_u16(name_)));
     }
 };
 
@@ -1792,14 +1810,18 @@ static HRESULT disp_arg_bstr(DISPPARAMS *p, UINT idx, BSTR *out_bstr, bool allow
     VARIANT *v = disp_arg_pos(p, idx);
     if (!v) {
         if (!allow_empty_missing) return DISP_E_BADPARAMCOUNT_;
-        *out_bstr = tt_SysAllocStringLen(nullptr, 0);
-        return *out_bstr ? S_OK : E_OUTOFMEMORY;
+        BSTR b = tt_SysAllocStringLen(nullptr, 0);
+        if (!b) return E_OUTOFMEMORY;
+        *out_bstr = b;
+        return S_OK;
     }
     std::u16string s;
     HRESULT hr = variant_to_u16(v, &s);
     if (hr < 0) return hr;
-    *out_bstr = alloc_bstr(s);
-    return *out_bstr ? S_OK : E_OUTOFMEMORY;
+    BSTR b = alloc_bstr(s);
+    if (!b) return E_OUTOFMEMORY;
+    *out_bstr = b;
+    return S_OK;
 }
 
 static HRESULT disp_arg_i4(DISPPARAMS *p, UINT idx, LONG *out_v)
@@ -3157,10 +3179,8 @@ public:
             pthread_mutex_unlock(&mu_);
             size_t chars = out.size() / sizeof(char16_t);
             if (chars == 0) return CTL_E_ENDOFFILE_;
-            if (chars > UINT32_MAX) return E_OUTOFMEMORY;
-            *Text = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)chars);
-            if (!*Text) return E_OUTOFMEMORY;
-            return ((LONG)chars < Characters) ? S_FALSE : S_OK;
+            return poke_bstr(Text, tt_alloc_bstr(reinterpret_cast<const WCHAR *>(out.data()), chars),
+                             ((LONG)chars < Characters) ? S_FALSE : S_OK);
         } else {
             size_t cn = 0;
             for (LONG i = 0; i < Characters; i++) {
@@ -3181,9 +3201,8 @@ public:
             }
             pthread_mutex_unlock(&mu_);
             if (out.size() == 0) return CTL_E_ENDOFFILE_;
-            *Text = alloc_bstr_acp_len(out.data(), out.size());
-            if (!*Text) return E_OUTOFMEMORY;
-            return ((LONG)out.size() < Characters) ? S_FALSE : S_OK;
+            return poke_bstr(Text, alloc_bstr_acp_len(out.data(), out.size()),
+                             ((LONG)out.size() < Characters) ? S_FALSE : S_OK);
         }
     }
     HRESULT WINAPI ReadLine(BSTR *Text) override
@@ -3217,9 +3236,7 @@ public:
             }
             pthread_mutex_unlock(&mu_);
             size_t chars = out.size() / sizeof(char16_t);
-            if (chars > UINT32_MAX) return E_OUTOFMEMORY;
-            *Text = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)chars);
-            return *Text ? S_OK : E_OUTOFMEMORY;
+            return poke_bstr(Text, tt_alloc_bstr(reinterpret_cast<const WCHAR *>(out.data()), chars));
         } else {
             size_t cn = 0;
             for (;;) {
@@ -3240,8 +3257,7 @@ public:
                 return E_OUTOFMEMORY;
             }
             pthread_mutex_unlock(&mu_);
-            *Text = alloc_bstr_acp_len(out.data(), out.size());
-            return *Text ? S_OK : E_OUTOFMEMORY;
+            return poke_bstr(Text, alloc_bstr_acp_len(out.data(), out.size()));
         }
     }
     HRESULT WINAPI ReadAll(BSTR *Text) override
@@ -3273,9 +3289,7 @@ public:
             pthread_mutex_unlock(&mu_);
             if (out.size() == 0) return CTL_E_ENDOFFILE_;
             size_t chars = out.size() / sizeof(char16_t);
-            if (chars > UINT32_MAX) return E_OUTOFMEMORY;
-            *Text = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)chars);
-            return *Text ? S_FALSE : E_OUTOFMEMORY;
+            return poke_bstr(Text, tt_alloc_bstr(reinterpret_cast<const WCHAR *>(out.data()), chars), S_FALSE);
         } else {
             size_t cn = 0;
             int c;
@@ -3295,8 +3309,7 @@ public:
             }
             pthread_mutex_unlock(&mu_);
             if (out.size() == 0) return CTL_E_ENDOFFILE_;
-            *Text = alloc_bstr_acp_len(out.data(), out.size());
-            return *Text ? S_FALSE : E_OUTOFMEMORY;
+            return poke_bstr(Text, alloc_bstr_acp_len(out.data(), out.size()), S_FALSE);
         }
     }
     HRESULT WINAPI Write(BSTR Text) override
@@ -3742,15 +3755,13 @@ public:
     {
         if (!pbstrPath || !tt_mem_writable(pbstrPath, sizeof(BSTR))) return E_POINTER;
         std::u16string p = (root_.size() >= 2 && root_[1] == ':') ? root_.substr(0, 2) : root_;
-        *pbstrPath = alloc_bstr(p);
-        return *pbstrPath ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrPath, alloc_bstr(p));
     }
     HRESULT WINAPI get_DriveLetter(BSTR *pbstrLetter) override
     {
         if (!pbstrLetter || !tt_mem_writable(pbstrLetter, sizeof(BSTR))) return E_POINTER;
         std::u16string l = (!root_.empty()) ? root_.substr(0, 1) : std::u16string();
-        *pbstrLetter = alloc_bstr(l);
-        return *pbstrLetter ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrLetter, alloc_bstr(l));
     }
     HRESULT WINAPI get_ShareName(BSTR *pbstrShareName) override
     {
@@ -3777,8 +3788,7 @@ public:
     HRESULT WINAPI get_RootFolder(IFolder_ **ppfolder) override
     {
         if (!ppfolder || !tt_mem_writable(ppfolder, sizeof(void *))) return E_POINTER;
-        *ppfolder = make_folder(root_);
-        return *ppfolder ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppfolder, make_folder(root_));
     }
     HRESULT WINAPI get_AvailableSpace(VARIANT *pvarAvail) override
     {
@@ -3928,7 +3938,7 @@ public:
         char16_t ch = s[0];
         if (ch >= 'a' && ch <= 'z') ch = (char16_t)(ch - 32);
         for (const auto &d : drives_) {
-            if (!d.empty() && d[0] == ch) { *ppdrive = make_drive(d); return *ppdrive ? S_OK : E_OUTOFMEMORY; }
+            if (!d.empty() && d[0] == ch) return poke_com(ppdrive, make_drive(d));
         }
         return CTL_E_ELEMENT_NOT_FOUND_;
     }
@@ -4052,14 +4062,12 @@ public:
     HRESULT WINAPI get_Path(BSTR *pbstrPath) override
     {
         if (!pbstrPath || !tt_mem_writable(pbstrPath, sizeof(BSTR))) return E_POINTER;
-        *pbstrPath = alloc_bstr(snap_path());
-        return *pbstrPath ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrPath, alloc_bstr(snap_path()));
     }
     HRESULT WINAPI get_Name(BSTR *pbstrName) override
     {
         if (!pbstrName || !tt_mem_writable(pbstrName, sizeof(BSTR))) return E_POINTER;
-        *pbstrName = alloc_bstr(fso_get_file_name(snap_path()));
-        return *pbstrName ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrName, alloc_bstr(fso_get_file_name(snap_path())));
     }
     HRESULT WINAPI put_Name(BSTR pbstrName) override
     {
@@ -4077,28 +4085,24 @@ public:
     HRESULT WINAPI get_ShortPath(BSTR *pbstrPath) override
     {
         if (!pbstrPath || !tt_mem_writable(pbstrPath, sizeof(BSTR))) return E_POINTER;
-        *pbstrPath = alloc_bstr(fso_short_path(snap_path()));
-        return *pbstrPath ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrPath, alloc_bstr(fso_short_path(snap_path())));
     }
     HRESULT WINAPI get_ShortName(BSTR *pbstrName) override
     {
         if (!pbstrName || !tt_mem_writable(pbstrName, sizeof(BSTR))) return E_POINTER;
-        *pbstrName = alloc_bstr(fso_get_file_name(fso_short_path(snap_path())));
-        return *pbstrName ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrName, alloc_bstr(fso_get_file_name(fso_short_path(snap_path()))));
     }
     HRESULT WINAPI get_Drive(IDrive_ **ppdrive) override
     {
         if (!ppdrive || !tt_mem_writable(ppdrive, sizeof(void *))) return E_POINTER;
         std::u16string drv = fso_get_drive_name(snap_path());
         if (drv.size() == 2 && drv[1] == ':') drv.push_back('\\');
-        *ppdrive = make_drive(drv);
-        return *ppdrive ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppdrive, make_drive(drv));
     }
     HRESULT WINAPI get_ParentFolder(IFolder_ **ppfolder) override
     {
         if (!ppfolder || !tt_mem_writable(ppfolder, sizeof(void *))) return E_POINTER;
-        *ppfolder = make_folder(fso_get_parent_folder(snap_path()));
-        return *ppfolder ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppfolder, make_folder(fso_get_parent_folder(snap_path())));
     }
     HRESULT WINAPI get_Attributes(LONG *pfa) override
     {
@@ -4140,8 +4144,7 @@ public:
     HRESULT WINAPI get_Type(BSTR *pbstrType) override
     {
         if (!pbstrType || !tt_mem_writable(pbstrType, sizeof(BSTR))) return E_POINTER;
-        *pbstrType = alloc_bstr(u"File");
-        return *pbstrType ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrType, alloc_bstr(u"File"));
     }
     HRESULT WINAPI Delete(VARIANT_BOOL Force) override
     {
@@ -4235,8 +4238,7 @@ public:
         auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
         DWORD a = gfa ? gfa(reinterpret_cast<const WCHAR *>(full.c_str())) : ~0u;
         if (a == ~0u || (a & 0x10u)) return CTL_E_FILENOTFOUND_;
-        *ppfile = make_file(full);
-        return *ppfile ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppfile, make_file(full));
     }
     HRESULT WINAPI get__NewEnum(IUnknown **ppenum) override
     {
@@ -4327,8 +4329,7 @@ public:
         std::u16string full = fso_build_path(dir_, nm);
         auto cd = lookup_fn<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
         if (!cd || !cd(reinterpret_cast<const WCHAR *>(full.c_str()), nullptr)) return CTL_E_FILEALREADYEXISTS_;
-        *ppfolder = make_folder(full);
-        return *ppfolder ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppfolder, make_folder(full));
     }
     HRESULT WINAPI get_Item(VARIANT Key, IFolder_ **ppfolder) override
     {
@@ -4341,8 +4342,7 @@ public:
         auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
         DWORD a = gfa ? gfa(reinterpret_cast<const WCHAR *>(full.c_str())) : ~0u;
         if (a == ~0u || !(a & 0x10u)) return CTL_E_PATHNOTFOUND_;
-        *ppfolder = make_folder(full);
-        return *ppfolder ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppfolder, make_folder(full));
     }
     HRESULT WINAPI get__NewEnum(IUnknown **ppenum) override
     {
@@ -4682,14 +4682,12 @@ public:
     HRESULT WINAPI get_Path(BSTR *pbstrPath) override
     {
         if (!pbstrPath || !tt_mem_writable(pbstrPath, sizeof(BSTR))) return E_POINTER;
-        *pbstrPath = alloc_bstr(snap_path());
-        return *pbstrPath ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrPath, alloc_bstr(snap_path()));
     }
     HRESULT WINAPI get_Name(BSTR *pbstrName) override
     {
         if (!pbstrName || !tt_mem_writable(pbstrName, sizeof(BSTR))) return E_POINTER;
-        *pbstrName = alloc_bstr(fso_get_file_name(snap_path()));
-        return *pbstrName ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrName, alloc_bstr(fso_get_file_name(snap_path())));
     }
     HRESULT WINAPI put_Name(BSTR pbstrName) override
     {
@@ -4707,30 +4705,26 @@ public:
     HRESULT WINAPI get_ShortPath(BSTR *pbstrPath) override
     {
         if (!pbstrPath || !tt_mem_writable(pbstrPath, sizeof(BSTR))) return E_POINTER;
-        *pbstrPath = alloc_bstr(fso_short_path(snap_path()));
-        return *pbstrPath ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrPath, alloc_bstr(fso_short_path(snap_path())));
     }
     HRESULT WINAPI get_ShortName(BSTR *pbstrName) override
     {
         if (!pbstrName || !tt_mem_writable(pbstrName, sizeof(BSTR))) return E_POINTER;
-        *pbstrName = alloc_bstr(fso_get_file_name(fso_short_path(snap_path())));
-        return *pbstrName ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrName, alloc_bstr(fso_get_file_name(fso_short_path(snap_path()))));
     }
     HRESULT WINAPI get_Drive(IDrive_ **ppdrive) override
     {
         if (!ppdrive || !tt_mem_writable(ppdrive, sizeof(void *))) return E_POINTER;
         std::u16string drv = fso_get_drive_name(snap_path());
         if (drv.size() == 2 && drv[1] == ':') drv.push_back('\\');
-        *ppdrive = make_drive(drv);
-        return *ppdrive ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppdrive, make_drive(drv));
     }
     HRESULT WINAPI get_ParentFolder(IFolder_ **ppfolder) override
     {
         if (!ppfolder || !tt_mem_writable(ppfolder, sizeof(void *))) return E_POINTER;
         std::u16string par = fso_get_parent_folder(snap_path());
-        if (par.empty()) { *ppfolder = nullptr; return S_OK; }
-        *ppfolder = make_folder(par);
-        return *ppfolder ? S_OK : E_OUTOFMEMORY;
+        if (par.empty()) return p2s_poke(ppfolder, (IFolder_ *)nullptr) ? S_OK : E_POINTER;
+        return poke_com(ppfolder, make_folder(par));
     }
     HRESULT WINAPI get_Attributes(LONG *pfa) override
     {
@@ -4755,8 +4749,7 @@ public:
     HRESULT WINAPI get_Type(BSTR *pbstrType) override
     {
         if (!pbstrType || !tt_mem_writable(pbstrType, sizeof(BSTR))) return E_POINTER;
-        *pbstrType = alloc_bstr(u"File Folder");
-        return *pbstrType ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrType, alloc_bstr(u"File Folder"));
     }
     HRESULT WINAPI Delete(VARIANT_BOOL Force) override { return delete_folder_recursive(fso_full_path(snap_path()), Force != VARIANT_FALSE); }
     HRESULT WINAPI Copy(BSTR Destination, VARIANT_BOOL OverWriteFiles) override
@@ -4796,14 +4789,12 @@ public:
     HRESULT WINAPI get_SubFolders(IFolderCollection_ **ppfolders) override
     {
         if (!ppfolders || !tt_mem_writable(ppfolders, sizeof(void *))) return E_POINTER;
-        *ppfolders = make_folder_collection(snap_path());
-        return *ppfolders ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppfolders, make_folder_collection(snap_path()));
     }
     HRESULT WINAPI get_Files(IFileCollection_ **ppfiles) override
     {
         if (!ppfiles || !tt_mem_writable(ppfiles, sizeof(void *))) return E_POINTER;
-        *ppfiles = make_file_collection(snap_path());
-        return *ppfiles ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppfiles, make_file_collection(snap_path()));
     }
     HRESULT WINAPI CreateTextFile(BSTR FileName, VARIANT_BOOL Overwrite, VARIANT_BOOL Unicode, ITextStream_ **ppts) override
     {
@@ -5076,8 +5067,7 @@ public:
     HRESULT WINAPI get_Drives(IDriveCollection_ **ppdrives) override
     {
         if (!ppdrives || !tt_mem_writable(ppdrives, sizeof(void *))) return E_POINTER;
-        *ppdrives = make_drive_collection();
-        return *ppdrives ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppdrives, make_drive_collection());
     }
     HRESULT WINAPI BuildPath(BSTR Path, BSTR Name, BSTR *pbstrResult) override
     {
@@ -5085,8 +5075,7 @@ public:
         *pbstrResult = nullptr;
         std::u16string p, n;
         if (!safe_read_wstr(Path, &p, true) || !safe_read_wstr(Name, &n, true)) return E_INVALIDARG;
-        *pbstrResult = alloc_bstr(fso_build_path(p, n));
-        return *pbstrResult ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrResult, alloc_bstr(fso_build_path(p, n)));
     }
     HRESULT WINAPI GetDriveName(BSTR Path, BSTR *pbstrResult) override
     {
@@ -5121,8 +5110,7 @@ public:
         std::u16string fn = fso_get_file_name(p);
         if (fn.empty()) return S_OK;
         size_t dot = fn.rfind(u'.');
-        *pbstrResult = alloc_bstr(dot != std::u16string::npos ? fn.substr(0, dot) : fn);
-        return *pbstrResult ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrResult, alloc_bstr(dot != std::u16string::npos ? fn.substr(0, dot) : fn));
     }
     HRESULT WINAPI GetExtensionName(BSTR Path, BSTR *pbstrResult) override
     {
@@ -5139,8 +5127,7 @@ public:
         std::u16string p;
         if (!safe_read_wstr(Path, &p, true)) return E_INVALIDARG;
         if (p.empty()) p = u".";
-        *pbstrResult = alloc_bstr(fso_full_path(p));
-        return *pbstrResult ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrResult, alloc_bstr(fso_full_path(p)));
     }
     HRESULT WINAPI GetTempName(BSTR *pbstrResult) override
     {
@@ -5149,8 +5136,7 @@ public:
         uint32_t id = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
         char buf[32];
         snprintf(buf, sizeof buf, "rad%05X.tmp", (unsigned)(id & 0xFFFFFu));
-        *pbstrResult = alloc_bstr(tt_ascii_to_u16(buf));
-        return *pbstrResult ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrResult, alloc_bstr(tt_ascii_to_u16(buf)));
     }
     HRESULT WINAPI DriveExists(BSTR DriveSpec, VARIANT_BOOL *pfExists) override
     {
@@ -5208,8 +5194,7 @@ public:
         if (!gld || !(gld() & (1u << (ch - 'A')))) return CTL_E_DEVICEUNAVAILABLE_;
         std::u16string root;
         root.push_back(ch); root.push_back(':'); root.push_back('\\');
-        *ppdrive = make_drive(root);
-        return *ppdrive ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppdrive, make_drive(root));
     }
     HRESULT WINAPI GetFile(BSTR FilePath, IFile_ **ppfile) override
     {
@@ -5221,8 +5206,7 @@ public:
         auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
         DWORD a = gfa ? gfa(reinterpret_cast<const WCHAR *>(full.c_str())) : ~0u;
         if (a == ~0u || (a & 0x10u)) return CTL_E_FILENOTFOUND_;
-        *ppfile = make_file(full);
-        return *ppfile ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppfile, make_file(full));
     }
     HRESULT WINAPI GetFolder(BSTR FolderPath, IFolder_ **ppfolder) override
     {
@@ -5234,8 +5218,7 @@ public:
         auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
         DWORD a = gfa ? gfa(reinterpret_cast<const WCHAR *>(full.c_str())) : ~0u;
         if (a == ~0u || !(a & 0x10u)) return CTL_E_PATHNOTFOUND_;
-        *ppfolder = make_folder(full);
-        return *ppfolder ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppfolder, make_folder(full));
     }
     HRESULT WINAPI GetSpecialFolder(LONG SpecialFolder, IFolder_ **ppfolder) override
     {
@@ -5267,8 +5250,7 @@ public:
             if (n > UINT32_MAX - 1u) return E_OUTOFMEMORY;
             cap = n + 1u;
         }
-        *ppfolder = make_folder(std::u16string(reinterpret_cast<const char16_t *>(buf.data()), n));
-        return *ppfolder ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppfolder, make_folder(std::u16string(reinterpret_cast<const char16_t *>(buf.data()), n)));
     }
     HRESULT WINAPI DeleteFile(BSTR FileSpec, VARIANT_BOOL Force) override
     {
@@ -5334,8 +5316,7 @@ public:
         std::u16string full = fso_full_path(p);
         auto cd = lookup_fn<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
         if (!cd || !cd(reinterpret_cast<const WCHAR *>(full.c_str()), nullptr)) return CTL_E_FILEALREADYEXISTS_;
-        *ppfolder = make_folder(full);
-        return *ppfolder ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppfolder, make_folder(full));
     }
     HRESULT WINAPI CreateTextFile(BSTR FileName, VARIANT_BOOL Overwrite, VARIANT_BOOL Unicode, ITextStream_ **ppts) override
     {
@@ -5401,12 +5382,10 @@ public:
                 snprintf(vbuf, sizeof vbuf, "%u.%u.%u.%u",
                          (unsigned)(ffi->fvMS >> 16), (unsigned)(ffi->fvMS & 0xFFFFu),
                          (unsigned)(ffi->fvLS >> 16), (unsigned)(ffi->fvLS & 0xFFFFu));
-                *FileVersion = alloc_bstr(tt_ascii_to_u16(vbuf));
-                return *FileVersion ? S_OK : E_OUTOFMEMORY;
+                return poke_bstr(FileVersion, alloc_bstr(tt_ascii_to_u16(vbuf)));
             }
         }
-        *FileVersion = tt_SysAllocStringLen(nullptr, 0);
-        return *FileVersion ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(FileVersion, tt_SysAllocStringLen(nullptr, 0));
     }
 };
 
@@ -5470,8 +5449,7 @@ public:
         *pbstrStreamOut = nullptr;
         std::u16string ext, in;
         if (!safe_read_wstr(szExt, &ext, true) || !safe_read_wstr(bstrStreamIn, &in, true)) return E_INVALIDARG;
-        *pbstrStreamOut = alloc_bstr(in);
-        return *pbstrStreamOut ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrStreamOut, alloc_bstr(in));
     }
 };
 
@@ -5633,8 +5611,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshCollection_, tt_ascii_to_u16("IWshCollection"), 4 /* TKIND_DISPATCH */);
-        return *ti ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ti, new (std::nothrow) CoclassTypeInfoObj(IID_IWshCollection_, tt_ascii_to_u16("IWshCollection"), 4 /* TKIND_DISPATCH */));
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -5780,8 +5757,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshEnvironment_, tt_ascii_to_u16("IWshEnvironment"), 4 /* TKIND_DISPATCH */);
-        return *ti ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ti, new (std::nothrow) CoclassTypeInfoObj(IID_IWshEnvironment_, tt_ascii_to_u16("IWshEnvironment"), 4 /* TKIND_DISPATCH */));
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -5934,8 +5910,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshExec_, tt_ascii_to_u16("IWshExec"), 4 /* TKIND_DISPATCH */);
-        return *ti ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ti, new (std::nothrow) CoclassTypeInfoObj(IID_IWshExec_, tt_ascii_to_u16("IWshExec"), 4 /* TKIND_DISPATCH */));
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -6099,8 +6074,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshShortcut_, tt_ascii_to_u16("IWshShortcut"), 4 /* TKIND_DISPATCH */);
-        return *ti ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ti, new (std::nothrow) CoclassTypeInfoObj(IID_IWshShortcut_, tt_ascii_to_u16("IWshShortcut"), 4 /* TKIND_DISPATCH */));
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -6152,16 +6126,14 @@ public:
     {
         if (!name || !tt_mem_writable(name, sizeof(BSTR))) return E_POINTER;
         pthread_mutex_lock(&mu_); std::u16string s = full_name_; pthread_mutex_unlock(&mu_);
-        *name = alloc_bstr(s);
-        return *name ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(name, alloc_bstr(s));
     }
     HRESULT WINAPI get_Arguments(BSTR *v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(BSTR))) return E_POINTER;
         WCHAR buf[1024] = {};
         if (IShellLinkW_ *sl = acquire_sl()) { sl->GetArguments(buf, 1024); sl->Release(); }
-        *v = tt_SysAllocString(buf);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(v, tt_SysAllocString(buf));
     }
     HRESULT WINAPI put_Arguments(BSTR v) override
     {
@@ -6179,8 +6151,7 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(BSTR))) return E_POINTER;
         WCHAR buf[1024] = {};
         if (IShellLinkW_ *sl = acquire_sl()) { sl->GetDescription(buf, 1024); sl->Release(); }
-        *v = tt_SysAllocString(buf);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(v, tt_SysAllocString(buf));
     }
     HRESULT WINAPI put_Description(BSTR v) override
     {
@@ -6197,8 +6168,7 @@ public:
     {
         if (!v || !tt_mem_writable(v, sizeof(BSTR))) return E_POINTER;
         pthread_mutex_lock(&mu_); std::u16string s = hotkey_; pthread_mutex_unlock(&mu_);
-        *v = alloc_bstr(s);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(v, alloc_bstr(s));
     }
     HRESULT WINAPI put_Hotkey(BSTR v) override
     {
@@ -6215,8 +6185,7 @@ public:
         if (IShellLinkW_ *sl = acquire_sl()) { sl->GetIconLocation(buf, 1024, &idx); sl->Release(); }
         std::u16string s(reinterpret_cast<const char16_t *>(buf));
         if (!s.empty() || idx != 0) s += tt_ascii_to_u16("," + std::to_string(idx));
-        *v = alloc_bstr(s);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(v, alloc_bstr(s));
     }
     HRESULT WINAPI put_IconLocation(BSTR v) override
     {
@@ -6249,8 +6218,7 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(BSTR))) return E_POINTER;
         WCHAR buf[1024] = {};
         if (IShellLinkW_ *sl = acquire_sl()) { sl->GetPath(buf, 1024, nullptr, 0); sl->Release(); }
-        *v = tt_SysAllocString(buf);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(v, tt_SysAllocString(buf));
     }
     HRESULT WINAPI put_TargetPath(BSTR v) override
     {
@@ -6281,8 +6249,7 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(BSTR))) return E_POINTER;
         WCHAR buf[1024] = {};
         if (IShellLinkW_ *sl = acquire_sl()) { sl->GetWorkingDirectory(buf, 1024); sl->Release(); }
-        *v = tt_SysAllocString(buf);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(v, tt_SysAllocString(buf));
     }
     HRESULT WINAPI put_WorkingDirectory(BSTR v) override
     {
@@ -6398,8 +6365,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshShell3_, tt_ascii_to_u16("IWshShell3"), 4 /* TKIND_DISPATCH */);
-        return *ti ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ti, new (std::nothrow) CoclassTypeInfoObj(IID_IWshShell3_, tt_ascii_to_u16("IWshShell3"), 4 /* TKIND_DISPATCH */));
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -6737,8 +6703,7 @@ public:
         if (!buf) return E_OUTOFMEMORY;
         DWORD got = ees(reinterpret_cast<const WCHAR *>(src.c_str()), buf.get(), need);
         UINT len = (got > 0 && got <= need) ? (UINT)(got - 1) : 0;
-        *out_Dst = tt_SysAllocStringLen(buf.get(), len);
-        return *out_Dst ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(out_Dst, tt_alloc_bstr(buf.get(), len));
     }
     HRESULT WINAPI RegRead(BSTR Name, VARIANT *out_Value) override
     {
@@ -6994,15 +6959,14 @@ public:
         auto gcd = lookup_fn<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetCurrentDirectoryW");
         if (!gcd) return E_FAIL;
         DWORD need = gcd(0, nullptr);
-        if (need == 0) { *out_Directory = tt_SysAllocStringLen(nullptr, 0); return *out_Directory ? S_OK : E_OUTOFMEMORY; }
+        if (need == 0) return poke_bstr(out_Directory, tt_SysAllocStringLen(nullptr, 0));
         for (int attempt = 0; attempt < 4; attempt++) {
             std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[need]);
             if (!buf) return E_OUTOFMEMORY;
             DWORD got = gcd(need, buf.get());
-            if (got == 0) { *out_Directory = tt_SysAllocStringLen(nullptr, 0); return *out_Directory ? S_OK : E_OUTOFMEMORY; }
+            if (got == 0) return poke_bstr(out_Directory, tt_SysAllocStringLen(nullptr, 0));
             if (got < need) {
-                *out_Directory = tt_SysAllocStringLen(buf.get(), (UINT)got);
-                return *out_Directory ? S_OK : E_OUTOFMEMORY;
+                return poke_bstr(out_Directory, tt_alloc_bstr(buf.get(), got));
             }
             need = got;
         }
@@ -7054,8 +7018,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshNetwork2_, tt_ascii_to_u16("IWshNetwork2"), 4 /* TKIND_DISPATCH */);
-        return *ti ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ti, new (std::nothrow) CoclassTypeInfoObj(IID_IWshNetwork2_, tt_ascii_to_u16("IWshNetwork2"), 4 /* TKIND_DISPATCH */));
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -7671,8 +7634,7 @@ public:
     HRESULT WINAPI get_Value(BSTR *pValue) override
     {
         if (!pValue || !tt_mem_writable(pValue, sizeof(BSTR))) return E_POINTER;
-        *pValue = alloc_bstr(rec_.value);
-        return *pValue ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pValue, alloc_bstr(rec_.value));
     }
     HRESULT WINAPI get_FirstIndex(LONG *pFirstIndex) override
     {
@@ -8113,9 +8075,8 @@ public:
         bool has = has_pattern_;
         std::u16string p = pattern_;
         pthread_mutex_unlock(&mu_);
-        if (!has) { *pPattern = nullptr; return S_OK; }
-        *pPattern = alloc_bstr(p);
-        return *pPattern ? S_OK : E_OUTOFMEMORY;
+        if (!has) return p2s_poke(pPattern, (BSTR)nullptr) ? S_OK : E_POINTER;
+        return poke_bstr(pPattern, alloc_bstr(p));
     }
     HRESULT WINAPI put_Pattern(BSTR pPattern) override
     {
@@ -8541,8 +8502,7 @@ public:
         if (!pbstrSourceLine || !tt_mem_writable(pbstrSourceLine, sizeof(BSTR))) return E_POINTER;
         *pbstrSourceLine = nullptr;
         if (!has_src_line_) return E_FAIL;
-        *pbstrSourceLine = alloc_bstr(src_line_);
-        return *pbstrSourceLine ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrSourceLine, alloc_bstr(src_line_));
     }
 };
 
@@ -8661,8 +8621,10 @@ public:
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         *pp = nullptr;
         if (idx >= 7) return TYPE_E_ELEMENTNOTFOUND_;
-        *pp = alloc_dispatch_funcdesc((int)idx);
-        return *pp ? S_OK : E_OUTOFMEMORY;
+        FUNCDESC *fd = alloc_dispatch_funcdesc((int)idx);
+        if (!fd) return E_OUTOFMEMORY;
+        if (!p2s_poke(pp, fd)) { tt_heap_free(fd); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetVarDesc(UINT, VARDESC **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return TYPE_E_ELEMENTNOTFOUND_; }
     HRESULT WINAPI GetNames(MEMBERID memid, BSTR *rg, UINT max_n, UINT *cnt) override
@@ -10815,9 +10777,8 @@ public:
         std::u16string tname = custom_type_name_;
         pthread_mutex_unlock(&mu_);
         if (tname.empty()) tname = vbs ? u"VBScriptTypeInfo" : u"JScriptTypeInfo";
-        *ppTInfo = new (std::nothrow) ScriptTypeInfoObj(std::move(tname),
-                                                        lcid, std::move(vars), std::move(funcs));
-        return *ppTInfo ? S_OK : E_OUTOFMEMORY;
+        return poke_com(ppTInfo, new (std::nothrow) ScriptTypeInfoObj(std::move(tname),
+                                                        lcid, std::move(vars), std::move(funcs)));
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **rgszNames, UINT cNames, LCID, DISPID *rgDispId) override
     {
@@ -11904,8 +11865,7 @@ public:
         if (idx >= 0) { nm = props_[(size_t)idx].name; found = true; }
         pthread_mutex_unlock(&mu_);
         if (!found) return DISP_E_MEMBERNOTFOUND;
-        *pbstrName = alloc_bstr(nm);
-        return *pbstrName ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrName, alloc_bstr(nm));
     }
     HRESULT WINAPI GetNextDispID(DWORD, DISPID id, DISPID *pid) override
     {
@@ -17961,7 +17921,12 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
             for (LONG k = 0; k < (LONG)matches.size(); k++) {
                 VARIANT sv; tt_VariantInit(&sv);
                 sv.vt = VT_BSTR;
-                sv.bstrVal = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(matches[k].data()), (UINT)matches[k].size());
+                sv.bstrVal = tt_alloc_bstr(matches[k]);
+                if (!sv.bstrVal) {
+                    auto sad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy");
+                    if (sad) sad(res);
+                    return vbs_err(7, u"Out of memory");
+                }
                 sape(res, &k, &sv);
                 tt_VariantClear(&sv);
             }
@@ -30010,8 +29975,7 @@ public:
     HRESULT WINAPI get_Name(BSTR *pbstrName) override
     {
         if (!pbstrName || !tt_mem_writable(pbstrName, sizeof(BSTR))) return E_POINTER;
-        *pbstrName = alloc_bstr(name_);
-        return *pbstrName ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrName, alloc_bstr(name_));
     }
     HRESULT WINAPI get_NumArgs(LONG *pcArgs) override
     {
@@ -31146,8 +31110,7 @@ public:
         if (!pbstrName || !tt_mem_writable(pbstrName, sizeof(BSTR))) return E_POINTER;
         *pbstrName = nullptr;
         if (!is_valid()) return E_FAIL;
-        *pbstrName = alloc_bstr(name_);
-        return *pbstrName ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pbstrName, alloc_bstr(name_));
     }
     HRESULT WINAPI get_CodeObject(IDispatch **ppdispObject) override
     {
@@ -32692,13 +32655,14 @@ class ScriptControlObj final : public IScriptControl_ {
             tt::CallRefs refs;
             BSTR lang_bstr = nullptr;
             if (hdr.lang_chars > 0) {
+                if (hdr.lang_chars > (UINT32_MAX - 6u) / 2u) return E_OUTOFMEMORY;
                 const uint64_t lang_bytes = (uint64_t)hdr.lang_chars * sizeof(WCHAR);
                 tt::Box<tt::TryBuf> lang_buf;
                 if (!lang_buf) return E_OUTOFMEMORY;
                 hr = tt_istream_read_all(stm, *lang_buf, lang_bytes);
                 if (FAILED(hr)) return hr;
                 if (lang_buf->size() != lang_bytes) return (HRESULT)0x8003001Eu; /* STG_E_READFAULT */
-                lang_bstr = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(lang_buf->data()), hdr.lang_chars);
+                lang_bstr = tt_alloc_bstr(reinterpret_cast<const WCHAR *>(lang_buf->data()), (size_t)hdr.lang_chars);
                 if (!lang_bstr) return E_OUTOFMEMORY;
                 refs.hold(lang_bstr, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
             }
@@ -32863,8 +32827,7 @@ class ScriptControlObj final : public IScriptControl_ {
             virtual HRESULT WINAPI Clone(void **pp)
             {
                 if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-                *pp = new (std::nothrow) EnumCP(cpc_, pos_);
-                return *pp ? S_OK : E_OUTOFMEMORY;
+                return poke_com(pp, new (std::nothrow) EnumCP(cpc_, pos_));
             }
         };
         ScriptControlObj *p_;
@@ -32876,8 +32839,7 @@ class ScriptControlObj final : public IScriptControl_ {
         HRESULT WINAPI EnumConnectionPoints(void **ppEnum) override
         {
             if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
-            *ppEnum = new (std::nothrow) EnumCP(this);
-            return *ppEnum ? S_OK : E_OUTOFMEMORY;
+            return poke_com(ppEnum, new (std::nothrow) EnumCP(this));
         }
         HRESULT WINAPI FindConnectionPoint(const GUID &riid, IConnectionPoint_SC_ **ppCP) override
         {
@@ -32886,8 +32848,7 @@ class ScriptControlObj final : public IScriptControl_ {
             const GUID *g = tt_refiid_ptr(riid);
             if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
             if (*g == IID_IPropertyNotifySink_ || *g == DIID_DScriptControlSource_) {
-                *ppCP = new (std::nothrow) ScriptConnPointObj(*g, this);
-                return *ppCP ? S_OK : E_OUTOFMEMORY;
+                return poke_com(ppCP, new (std::nothrow) ScriptConnPointObj(*g, this));
             }
             return CONNECT_E_NOCONNECTION_;
         }
@@ -33387,9 +33348,8 @@ public:
     {
         if (!v || !tt_mem_writable(v, sizeof(BSTR))) return E_POINTER;
         pthread_mutex_lock(&mu_); std::u16string s = language_; pthread_mutex_unlock(&mu_);
-        if (s.empty()) { *v = nullptr; return S_OK; }
-        *v = alloc_bstr(s);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        if (s.empty()) return p2s_poke(v, (BSTR)nullptr) ? S_OK : E_POINTER;
+        return poke_bstr(v, alloc_bstr(s));
     }
     HRESULT WINAPI put_Language(BSTR v) override
     {
@@ -37851,8 +37811,7 @@ public:
     {
         if (!enc || !tt_mem_writable(enc, sizeof(BSTR))) return E_POINTER;
         pthread_mutex_lock(&mu_); std::u16string s = encoding_; pthread_mutex_unlock(&mu_);
-        *enc = alloc_bstr(s);
-        return *enc ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(enc, alloc_bstr(s));
     }
     HRESULT WINAPI put_byteOrderMark(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); bom_ = (v != VARIANT_FALSE); pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_byteOrderMark(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); bool val = bom_; pthread_mutex_unlock(&mu_); *v = val ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
@@ -37875,8 +37834,7 @@ public:
     {
         if (!ver || !tt_mem_writable(ver, sizeof(BSTR))) return E_POINTER;
         pthread_mutex_lock(&mu_); std::u16string s = version_; pthread_mutex_unlock(&mu_);
-        *ver = alloc_bstr(s);
-        return *ver ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(ver, alloc_bstr(s));
     }
     HRESULT WINAPI put_disableOutputEscaping(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); disable_esc_ = (v != VARIANT_FALSE); pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_disableOutputEscaping(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); bool val = disable_esc_; pthread_mutex_unlock(&mu_); *v = val ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
@@ -38279,8 +38237,7 @@ public:
     {
         if (!pErrorInfo || !tt_mem_writable(pErrorInfo, sizeof(BSTR))) return E_POINTER;
         pthread_mutex_lock(&mu_); std::u16string s = err_info_; pthread_mutex_unlock(&mu_);
-        *pErrorInfo = alloc_bstr(s);
-        return *pErrorInfo ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(pErrorInfo, alloc_bstr(s));
     }
     ULONG WINAPI GetFlags() override { pthread_mutex_lock(&mu_); ULONG f = flags_; pthread_mutex_unlock(&mu_); return f; }
     HRESULT WINAPI GetURL(const WCHAR **ppBuf) override
@@ -38881,8 +38838,7 @@ public:
         raw = resp_raw_headers_;
         pthread_mutex_unlock(&mu_);
         if (!ready) return (HRESULT)0x8000000A /* E_PENDING */;
-        *headers = tt_co_wcsdup(reinterpret_cast<const WCHAR *>(raw.c_str()));
-        return *headers ? S_OK : E_OUTOFMEMORY;
+        return poke_comem(headers, tt_co_wcsdup(reinterpret_cast<const WCHAR *>(raw.c_str())));
     }
     HRESULT WINAPI GetCookie(const WCHAR *url, const WCHAR *name, DWORD, ULONG *cookies_cnt, void **cookies) override
     {
@@ -38957,8 +38913,7 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!ready) return (HRESULT)0x8000000A /* E_PENDING */;
         if (!found) return E_NOTFOUND;
-        *value = tt_co_wcsdup(reinterpret_cast<const WCHAR *>(joined.c_str()));
-        return *value ? S_OK : E_OUTOFMEMORY;
+        return poke_comem(value, tt_co_wcsdup(reinterpret_cast<const WCHAR *>(joined.c_str())));
     }
     HRESULT WINAPI SetClientCertificate(DWORD cHash, const BYTE *pbHash, const WCHAR *pwszStore) override
     {
@@ -39885,9 +39840,10 @@ public:
             combined = chm_normalize_obj_path(tt_utf8_to_u16(dir) + rel);
         }
         std::u16string disp = u"mk:@MSITStore:" + chm + u"::" + tt_utf8_to_u16(combined);
-        *ppmkOut = new (std::nothrow) MsitMonikerObj(std::move(chm), std::move(combined), std::move(disp));
-        if (!*ppmkOut) return E_OUTOFMEMORY;
-        if (pchEaten) *pchEaten = (ULONG)rel.size();
+        auto *mk = new (std::nothrow) MsitMonikerObj(std::move(chm), std::move(combined), std::move(disp));
+        HRESULT phr = poke_com(ppmkOut, mk);
+        if (phr < 0) return phr;
+        if (pchEaten) (void)p2s_poke(pchEaten, (ULONG)rel.size());
         return S_OK;
     }
     HRESULT WINAPI IsSystemMoniker(DWORD *out) override { if (!out || !tt_mem_writable(out, sizeof(DWORD))) return E_POINTER; *out = 0; return S_FALSE; }
@@ -40301,11 +40257,11 @@ public:
         return S_OK;
     }
     HRESULT WINAPI put_Path(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); path_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Path(BSTR *s) override { if (!s || !tt_mem_writable(s, sizeof(BSTR))) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string u = path_; pthread_mutex_unlock(&mu_); *s = alloc_bstr(u); return *s ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_Path(BSTR *s) override { if (!s || !tt_mem_writable(s, sizeof(BSTR))) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string u = path_; pthread_mutex_unlock(&mu_); return poke_bstr(s, alloc_bstr(u)); }
     HRESULT WINAPI put_Doc(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); doc_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Doc(BSTR *s) override { if (!s || !tt_mem_writable(s, sizeof(BSTR))) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string u = doc_; pthread_mutex_unlock(&mu_); *s = alloc_bstr(u); return *s ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_Doc(BSTR *s) override { if (!s || !tt_mem_writable(s, sizeof(BSTR))) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string u = doc_; pthread_mutex_unlock(&mu_); return poke_bstr(s, alloc_bstr(u)); }
     HRESULT WINAPI put_Name(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); name_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Name(BSTR *s) override { if (!s || !tt_mem_writable(s, sizeof(BSTR))) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string u = name_; pthread_mutex_unlock(&mu_); *s = alloc_bstr(u); return *s ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_Name(BSTR *s) override { if (!s || !tt_mem_writable(s, sizeof(BSTR))) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string u = name_; pthread_mutex_unlock(&mu_); return poke_bstr(s, alloc_bstr(u)); }
     HRESULT WINAPI put_MajorVersion(WORD v) override { pthread_mutex_lock(&mu_); major_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_MajorVersion(WORD *v) override { if (!v || !tt_mem_writable(v, sizeof(WORD))) return E_POINTER; pthread_mutex_lock(&mu_); WORD val = major_; pthread_mutex_unlock(&mu_); *v = val; return S_OK; }
     HRESULT WINAPI put_MinorVersion(WORD v) override { pthread_mutex_lock(&mu_); minor_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -40313,7 +40269,7 @@ public:
     HRESULT WINAPI Write() override { return S_OK; }
     HRESULT WINAPI Reset() override { pthread_mutex_lock(&mu_); path_.clear(); doc_.clear(); name_.clear(); guid_.clear(); urls_.clear(); major_ = 1; minor_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_GUID(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); guid_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_GUID(BSTR *s) override { if (!s || !tt_mem_writable(s, sizeof(BSTR))) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string u = guid_; pthread_mutex_unlock(&mu_); *s = alloc_bstr(u); return *s ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_GUID(BSTR *s) override { if (!s || !tt_mem_writable(s, sizeof(BSTR))) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string u = guid_; pthread_mutex_unlock(&mu_); return poke_bstr(s, alloc_bstr(u)); }
 };
 
 /* Windows Script Component (.wsc) registration & runtime COM factory for scrobj.dll */
@@ -40815,22 +40771,40 @@ class ScriptletObj final : public IDispatchEx_ {
         return DISP_E_MEMBERNOTFOUND;
     }
 
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<ScriptletObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->engines_.empty()) {
+                EngineSlot &es = self->engines_.back();
+                if (IDispatchEx_ *x = es.dispex) { es.dispex = nullptr; guest_release(x); }
+                if (IDispatch *x = es.disp) { es.disp = nullptr; guest_release(x); }
+                if (IActiveScript_ *x = es.eng) {
+                    es.eng = nullptr;
+                    tt::CallRefs er;
+                    er.hold(x, scrobj_close_release_eng);
+                    if (probe_com_vtable(x, 8)) {
+                        tt::AppCall app;
+                        (void)x->SetScriptState(0 /* SCRIPTSTATE_UNINITIALIZED */);
+                    }
+                }
+                if (ScrobjScriptSite *x = es.site) { es.site = nullptr; x->Release(); }
+                self->engines_.pop_back();
+            }
+            while (!self->prop_vals_.empty()) {
+                VarBox vb = std::move(self->prop_vals_.back());
+                self->prop_vals_.pop_back();
+                vb.reset();
+            }
+            rearm.end();
+        }
+        delete self;
+    }
+
     ~ScriptletObj()
     {
-        for (EngineSlot &es : engines_) {
-            guest_release(es.dispex);
-            guest_release(es.disp);
-            if (es.eng) {
-                if (probe_com_vtable(es.eng, 8)) {
-                    tt::AppCall app;
-                    es.eng->SetScriptState(0 /* SCRIPTSTATE_UNINITIALIZED */);
-                    es.eng->Close();
-                }
-                guest_release(es.eng);
-            }
-            if (es.site) es.site->Release();
-        }
-        prop_vals_.clear();
         pthread_mutex_destroy(&mu_);
     }
 public:
@@ -40943,7 +40917,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -41086,8 +41060,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
         *out = nullptr;
         if (id < 1 || (size_t)id > members_.size()) return DISP_E_MEMBERNOTFOUND;
-        *out = alloc_bstr(members_[(size_t)(id - 1)].name);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr(out, alloc_bstr(members_[(size_t)(id - 1)].name));
     }
     HRESULT WINAPI GetNextDispID(DWORD, DISPID id, DISPID *pid) override
     {

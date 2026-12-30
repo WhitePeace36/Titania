@@ -1460,6 +1460,7 @@ void enqueue_scan_complete(const GUID &guid)
     bool need_spawn = false;
     {
         tt::ScopedLock l(st.lock);
+        if (!tt::try_deque_push_ok(st.scan_queue)) return;
         st.scan_queue.push_back(guid);
         if (!st.scan_worker_started) {
             st.scan_worker_started = true;
@@ -2455,14 +2456,18 @@ static WINAPI DWORD tt_WlanSetProfile(HANDLE hClientHandle, const GUID *pInterfa
             }
         }
         if (!found) {
-            wlan_profile np;
-            np.name = std::move(name);
-            np.xml = std::move(xml_copy);
-            np.flags = dwFlags;
-            c.profiles.push_back(std::move(np));
-            reason = WLAN_REASON_SUCCESS;
-            write_reason = true;
-            rc = ERR_SUCCESS_;
+            if (!tt::try_vec_grow(c.profiles, c.profiles.size() + 1)) {
+                rc = ERR_NOT_ENOUGH_MEMORY_;
+            } else {
+                wlan_profile np;
+                np.name = std::move(name);
+                np.xml = std::move(xml_copy);
+                np.flags = dwFlags;
+                c.profiles.push_back(std::move(np));
+                reason = WLAN_REASON_SUCCESS;
+                write_reason = true;
+                rc = ERR_SUCCESS_;
+            }
         }
     }
     if (write_reason) *pdwReasonCode = reason;
@@ -2817,15 +2822,17 @@ static WINAPI DWORD tt_WlanSetFilterList(HANDLE hClientHandle, DWORD wlanFilterL
             if (!tt::checked_mul((size_t)n, sizeof(DOT11_NETWORK_), &bytes) ||
                 !tt_mem_readable(pNetworkList->Network, bytes))
                 return ERR_INVALID_PARAMETER_;
-            if (!tt::try_alloc_probe(bytes)) return ERR_NOT_ENOUGH_MEMORY_;
+            if (!tt::try_vec_grow(items, n)) return ERR_NOT_ENOUGH_MEMORY_;
             items.resize(n);
             if (!tt_peek_copy(items.data(), pNetworkList->Network, bytes))
                 return ERR_INVALID_PARAMETER_;
         }
     }
+    std::vector<DOT11_NETWORK_> old_items;
     {
         wlan_state &st = state();
         tt::ScopedLock l(st.lock);
+        old_items = std::move(st.filters[wlanFilterListType]);
         st.filters[wlanFilterListType] = std::move(items);
     }
     return ERR_SUCCESS_;
@@ -2846,8 +2853,13 @@ static WINAPI DWORD tt_WlanGetSecuritySettings(HANDLE hClientHandle, DWORD Secur
         wlan_state &st = state();
         tt::ScopedLock l(st.lock);
         user_set = !st.sddls[SecurableObject].empty();
-        sddl = user_set ? st.sddls[SecurableObject] : std::u16string(default_sddl);
+        if (user_set) {
+            if (!tt::try_str_reserve(sddl, st.sddls[SecurableObject].size()))
+                return ERR_NOT_ENOUGH_MEMORY_;
+            sddl = st.sddls[SecurableObject];
+        }
     }
+    if (!user_set) sddl.assign(default_sddl);
     WCHAR *out = (WCHAR *)wlan_alloc((sddl.size() + 1) * sizeof(WCHAR));
     if (!out) return ERR_NOT_ENOUGH_MEMORY_;
     memcpy(out, sddl.data(), sddl.size() * sizeof(WCHAR));
@@ -3176,8 +3188,16 @@ static DWORD hosted_init_settings_impl(HANDLE hClientHandle, DWORD *pFailReason,
             BYTE rnd[16]{};
             if (tt_getrandom_full(rnd, sizeof(rnd))) {
                 static const char kAlnum[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-                std::vector<BYTE> prev = st.hosted.key;
+                std::vector<BYTE> prev;
+                if (!tt::try_vec_grow(prev, st.hosted.key.size()))
+                    return ERR_NOT_ENOUGH_MEMORY_;
+                prev = st.hosted.key;
                 tt_wipe(st.hosted.key);
+                st.hosted.key.clear();
+                if (!tt::try_vec_grow(st.hosted.key, 17)) {
+                    st.hosted.key = std::move(prev);
+                    return ERR_NOT_ENOUGH_MEMORY_;
+                }
                 st.hosted.key.resize(17);
                 for (size_t i = 0; i < 16; i++) st.hosted.key[i] = (BYTE)kAlnum[rnd[i] % (sizeof(kAlnum) - 1)];
                 st.hosted.key[16] = 0;

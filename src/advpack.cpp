@@ -2892,10 +2892,23 @@ BOOL sr_set_restore_point_impl(DWORD ev_type, DWORD rp_type, int64_t seq_in, STA
     }
     tt::ScopedLock l(g_sr_lock);
     if (ev_type == 100 /* BEGIN_SYSTEM_CHANGE */ || ev_type == 102 /* BEGIN_NESTED_SYSTEM_CHANGE */) {
+        if (!tt::try_alloc_probe(sizeof(int64_t) + 64u)) {
+            l.unlock();
+            STATEMGRSTATUS_ st{ 8u /* ERROR_NOT_ENOUGH_MEMORY */, 0 };
+            (void)tt_probe_poke_copy(status, &st, sizeof(st));
+            tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+            return FALSE;
+        }
         int64_t seq = g_sr_next_seq++;
         g_sr_active.insert(seq);
-        status->nStatus = ERR_SUCCESS;
-        status->llSequenceNumber = seq;
+        l.unlock();
+        STATEMGRSTATUS_ st{ ERR_SUCCESS, seq };
+        if (!tt_probe_poke_copy(status, &st, sizeof(st))) {
+            tt::ScopedLock l2(g_sr_lock);
+            g_sr_active.erase(seq);
+            tt_set_last_error(ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
         tt_set_last_error(ERR_SUCCESS);
         return TRUE;
     }

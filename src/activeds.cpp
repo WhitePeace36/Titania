@@ -108,9 +108,11 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
     static void release_acl_node(void *x) { if (x && !tt_unwind_ending) static_cast<tt::ComBoxNode<IDispatch_ads> *>(x)->release(); }
 
     ADsSecurityDescriptorObj() = default;
-    void publish() {
+    bool publish() {
         tt::ScopedLock lk(g_ads_sd_mu);
+        if (!tt::try_hash_insert_probe(g_ads_sd_live)) return false;
         g_ads_sd_live.insert(static_cast<IADsSecurityDescriptor_ *>(this));
+        return true;
     }
     void unpublish() {
         tt::ScopedLock lk(g_ads_sd_mu);
@@ -414,8 +416,15 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         }
         c->dacl_ = d;
         c->sacl_ = s;
-        c->publish();
-        *pp = static_cast<IDispatch_ads *>(c);
+        if (!c->publish()) {
+            c->Release();
+            return E_OUTOFMEMORY;
+        }
+        IDispatch_ads *out_p = static_cast<IDispatch_ads *>(c);
+        if (!tt_probe_poke_copy(pp, &out_p, sizeof(out_p))) {
+            c->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -943,7 +952,10 @@ static WINAPI HRESULT tt_ConvertSecDescriptorToVariant(const WCHAR *server, void
         obj->Release();
         return E_ADS_BAD_PARAMETER;
     }
-    obj->publish();
+    if (!obj->publish()) {
+        obj->Release();
+        return E_OUTOFMEMORY;
+    }
     VARIANT_ res{};
     res.vt = 9 /* VT_DISPATCH */;
     res.byref = static_cast<tt_activeds::IDispatch_ads *>(obj);

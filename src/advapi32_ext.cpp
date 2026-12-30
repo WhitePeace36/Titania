@@ -4433,8 +4433,16 @@ static WINAPI void *tt_OpenThreadWaitChainSession(DWORD flags, void *callback)
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     s->flags = flags;
     s->callback = callback;
-    tt::ScopedLock lk(wct_lock);
-    g_wct_sessions.push_back(s);
+    {
+        tt::ScopedLock lk(wct_lock);
+        if (!tt::try_vec_grow(g_wct_sessions, g_wct_sessions.size() + 1)) {
+            lk.unlock();
+            delete s;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        g_wct_sessions.push_back(s);
+    }
     tt_set_last_error(0);
     return s;
 }

@@ -14,6 +14,7 @@
 #include "util/ascii.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
+#include "util/stack_room.h"
 #include "util/try_shared.h"
 #include "util/com_cold.h"
 
@@ -547,8 +548,6 @@ static constexpr DISPID kScriptDispidBase = 0x20000000;
 static constexpr DISPID kScriptDispidMax  = 0x2FFFFFFF;
 
 class ScriptHostImpl final : public IScriptHost {
-    static constexpr int kMaxScriptRecursion = 64;
-
     struct ScriptDispBox {
         IDispatch *disp = nullptr;
         IDispatchEx_s *dispex = nullptr;
@@ -622,7 +621,6 @@ class ScriptHostImpl final : public IScriptHost {
     std::vector<MappedDisp> disp_map_;
     bool closed_ = false;
     bool all_connected_ = false;
-    int exec_depth_ = 0; /* atomic recursion guard across execScript / javascript: / on* */
 
     static void drop_engine_vec(void *p)
     {
@@ -1021,18 +1019,6 @@ class ScriptHostImpl final : public IScriptHost {
         }
     }
 
-    struct DepthGuard {
-        int *counter_;
-        bool ok_ = false;
-        tt::UnwindUndo on_unwind_;
-        __attribute__((always_inline)) explicit DepthGuard(int *c) : counter_(c), on_unwind_(c, [](void *p) { __atomic_sub_fetch((int *)p, 1, __ATOMIC_ACQ_REL); })
-        {
-            int d = __atomic_add_fetch(counter_, 1, __ATOMIC_ACQ_REL);
-            ok_ = (d <= kMaxScriptRecursion);
-        }
-        __attribute__((always_inline)) ~DepthGuard() { on_unwind_.end(); __atomic_sub_fetch(counter_, 1, __ATOMIC_ACQ_REL); }
-    };
-
     template <class T>
     struct SpBox {
         std::shared_ptr<T> *p = nullptr;
@@ -1061,8 +1047,7 @@ public:
 
     HRESULT exec_script(const std::u16string &code, const std::u16string &lang, VARIANT *ret, bool is_script_tag) override
     {
-        DepthGuard dg(&exec_depth_);
-        if (!dg.ok_) return E_FAIL;
+        if (tt_stack_ends(65536)) return E_FAIL;
 
         SpBox<EngineEntry> eng_box;
         if (!eng_box.p) return E_OUTOFMEMORY;

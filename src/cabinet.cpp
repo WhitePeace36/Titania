@@ -3076,6 +3076,12 @@ BOOL create_comp_obj(DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES_ *routines, v
     obj->scratch = scratch;
 
     pthread_mutex_lock(&comp_table_lock);
+    if (!tt::try_hash_insert_probe(comp_table)) {
+        pthread_mutex_unlock(&comp_table_lock);
+        obj.reset(); /* runs guest Free callback strictly UNLOCKED */
+        tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     uintptr_t hval = 0;
     for (;;) {
         uint64_t id = comp_next_id++;

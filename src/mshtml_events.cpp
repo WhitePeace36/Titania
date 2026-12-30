@@ -12,6 +12,7 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/locked_copy.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/com_cold.h"
@@ -340,7 +341,6 @@ struct EventData {
     bool immediate_stopped = false;
     bool cancel_bubble = false;
     bool dispatching = false;
-    int outer_depth = 0;         /* of the thread that dispatches it, before that */
     USHORT event_phase = 0;
     ULONGLONG time_stamp = 0;
 
@@ -407,21 +407,6 @@ static void reg_html_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); if (tt::
 static void unreg_html_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); g_html_ev_objs.erase(p); }
 static void reg_dom_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); if (tt::try_hash_insert_probe(g_dom_ev_objs)) g_dom_ev_objs.insert(p); }
 static void unreg_dom_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); g_dom_ev_objs.erase(p); }
-
-static pthread_once_t g_ev_depth_once = PTHREAD_ONCE_INIT;
-static pthread_key_t g_ev_depth_key;
-static bool g_ev_depth_key_ok = false;
-static void init_ev_depth_key() { g_ev_depth_key_ok = (pthread_key_create(&g_ev_depth_key, nullptr) == 0); }
-static int get_ev_dispatch_depth()
-{
-    pthread_once(&g_ev_depth_once, init_ev_depth_key);
-    return g_ev_depth_key_ok ? (int)(uintptr_t)pthread_getspecific(g_ev_depth_key) : 0;
-}
-static void set_ev_dispatch_depth(int d)
-{
-    pthread_once(&g_ev_depth_once, init_ev_depth_key);
-    if (g_ev_depth_key_ok) pthread_setspecific(g_ev_depth_key, (void *)(uintptr_t)d);
-}
 
 static HRESULT qi_com_box(tt::IUnknown *raw, const GUID &iid, void **ppv)
 {
@@ -2226,8 +2211,7 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
                               bool is_fire_event,
                               bool ie9)
 {
-    static constexpr int kMaxEventDispatchDepth = 64;
-    if (!ev || chain.empty()) return true;
+    if (!ev || chain.empty() || tt_stack_ends(65536)) return true;
     struct SnapHandler {
         tt::ComBox<IDispatch> disp;
         EvRemovedPtr removed;
@@ -2260,7 +2244,6 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
                 tt::ScopedLock l(e->mu_);
                 if (!e->dispatching) {
                     e->dispatching = true;
-                    e->outer_depth = get_ev_dispatch_depth();
                     claimed = true;
                 }
             }
@@ -2271,9 +2254,7 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
             u->ev = e;
             st = u;
             return (void *)u;
-        }, unwind_drop) {
-            if (st) set_ev_dispatch_depth(st->ev->outer_depth + 1);
-        }
+        }, unwind_drop) {}
         static void unwind_drop(void *p) {
             auto *u = static_cast<DispatchUndoState *>(p);
             if (!u) return;
@@ -2285,14 +2266,12 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
             if (ob) refs.hold(ob, ev_drop_combox_ptr<tt::IUnknown>);
             tt::ComBox<tt::IUnknown> ob_fallback;
             if (u->ev) {
-                int outer = u->ev->outer_depth;
                 pthread_mutex_lock(&u->ev->mu_);
                 if (ob) *ob = std::move(u->ev->current_target);
                 else ob_fallback = std::move(u->ev->current_target);
                 u->ev->event_phase = 0;
                 u->ev->dispatching = false;
                 pthread_mutex_unlock(&u->ev->mu_);
-                set_ev_dispatch_depth(outer);
             }
             ob_fallback.reset();
             if (u->pushed && u->host) u->host->host_pop_event();
@@ -2313,11 +2292,9 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
             IMshtmlDocumentHost *host = u->host;
             delete u;
             if (ev) {
-                int outer = ev->outer_depth;
                 pthread_mutex_lock(&ev->mu_);
                 ev->dispatching = false;
                 pthread_mutex_unlock(&ev->mu_);
-                set_ev_dispatch_depth(outer);
             }
             if (host) host->host_release_inner();
         }
@@ -2330,7 +2307,7 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
     };
     tt_undo_left();
     DispatchGuard dguard(ev);
-    if (!dguard.st || ev->outer_depth >= kMaxEventDispatchDepth) return true;
+    if (!dguard.st) return true;
 
     auto &ev_type = dguard.st->ev_type;
     pthread_mutex_lock(&ev->mu_);

@@ -1434,6 +1434,17 @@ void sync_shm_clip(bool allow_open = false, bool force_reload = false)
         }
         /* Defer-free all replaced HGLOBAL handles (both fixed and moveable) while clipboard is open
          * so handles previously returned by GetClipboardData stay valid until EmptyClipboard/CloseClipboard. */
+        size_t need_defer = 0;
+        for (const clip_entry &e : clip) {
+            if (e.data && !is_gdi_fmt(e.fmt) && e.fmt != CF_METAFILEPICT && e.fmt != CF_DSPMETAFILEPICT)
+                need_defer++;
+        }
+        size_t want_defer = 0;
+        if (need_defer && (!tt::checked_add(clip_deferred_free.size(), need_defer, &want_defer) ||
+                           !tt::try_vec_grow(clip_deferred_free, want_defer))) {
+            for (clip_entry &e : imported) free_entry(e);
+            return;
+        }
         for (clip_entry &e : clip) {
             if (e.data && !is_gdi_fmt(e.fmt) && e.fmt != CF_METAFILEPICT && e.fmt != CF_DSPMETAFILEPICT) {
                 clip_deferred_free.push_back(e.data);
@@ -3192,6 +3203,10 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
                 }
             }
             if (!replaced) {
+                if (!tt::try_vec_grow(clip, clip.size() + 1)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return nullptr;
+                }
                 clip.push_back({ fmt, h, false, false, std::string() });
                 pin_gdi_clip(clip.back());
             }
@@ -3231,6 +3246,10 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
             } else k++;
         }
         if (!replaced) {
+            if (!tt::try_vec_grow(clip, clip.size() + 1)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return nullptr;
+            }
             clip.push_back({ fmt, h, false, false, std::string() });
             pin_gdi_clip(clip.back());
         }
@@ -3411,6 +3430,10 @@ static WINAPI BOOL tt_AddClipboardFormatListener(HWND h)
     {
         tt::ScopedLock l(clip_lock);
         for (HWND x : clip_listeners) if (x == h) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return FALSE; }
+        if (!tt::try_vec_grow(clip_listeners, clip_listeners.size() + 1)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         clip_listeners.push_back(h);
         clip_listeners_bloom.add_locked((uintptr_t)h);
     }
@@ -3418,7 +3441,7 @@ static WINAPI BOOL tt_AddClipboardFormatListener(HWND h)
     shm_update_listeners([&](std::vector<uint32_t> &lst) {
         shm_prune_dead_listeners(lst);
         for (uint32_t x : lst) if (x == h32) return;
-        lst.push_back(h32);
+        if (tt::try_vec_grow(lst, lst.size() + 1)) lst.push_back(h32);
     });
     return TRUE;
 }

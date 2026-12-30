@@ -2889,11 +2889,17 @@ static WINAPI CONFIGRET tt_CMP_RegisterNotification(HANDLE hRecipient, void *lpv
     (void)hRecipient;
     (void)dwFlags;
     tt::ScopedLock lk(g_cmp_notify_lock);
+    if (!tt::try_hash_insert_probe(g_cmp_notifies))
+        return CR_OUT_OF_MEMORY;
     uintptr_t tok = (uintptr_t)(0x434D4E00u + (g_cmp_notify_seq++ & 0x00FFFFFFu));
     if (tok == 0) tok = 0x434D4E01u;
     g_cmp_notifies.insert(tok);
     lk.unlock();
-    *phDevNotify = (HANDLE)tok;
+    if (!tt_poke(phDevNotify, (HANDLE)tok)) {
+        tt::ScopedLock lk2(g_cmp_notify_lock);
+        g_cmp_notifies.erase(tok);
+        return CR_INVALID_POINTER;
+    }
     return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CMP_UnregisterNotification(HANDLE hDevNotify)
@@ -4085,6 +4091,11 @@ static HRESULT create_object_query_impl(DWORD type, std::vector<std::u16string> 
 
     {
         tt::ScopedLock l(g_dq_handles_lock);
+        if (!tt::try_hash_insert_probe(g_dq_handles)) {
+            l.unlock();
+            delete ctx;
+            return E_OUTOFMEMORY;
+        }
         g_dq_handles.insert(ctx);
     }
     *devquery = (HANDLE)ctx;
@@ -4370,21 +4381,41 @@ static WINAPI HRESULT tt_SwDeviceInterfaceRegister(HANDLE hSwDevice, const GUID_
         memcpy(mem, path.data(), path.size() * sizeof(WCHAR));
         mem[path.size()] = 0;
     }
+    if (out_iface_id) {
+        tt::ScopedLock l(g_sw_lock);
+        if (!tt::try_hash_insert_probe(g_sw_allocs)) {
+            l.unlock();
+            free(mem);
+            return E_OUTOFMEMORY;
+        }
+        g_sw_allocs.insert(mem);
+    }
     {
         std::u16string path_low = u16_lower_ascii(path);
         tt::ScopedLock l(g_dq_lock);
+        if (g_reg_interfaces.find(path_low) == g_reg_interfaces.end() &&
+            !tt::try_alloc_probe(sizeof(RegisteredDevIface) + (path_low.size() + 1u) * sizeof(char16_t) + 128u)) {
+            l.unlock();
+            if (out_iface_id) {
+                tt::ScopedLock l2(g_sw_lock);
+                g_sw_allocs.erase(mem);
+                l2.unlock();
+                free(mem);
+            }
+            return E_OUTOFMEMORY;
+        }
         g_reg_interfaces[path_low] = RegisteredDevIface{ 0, g, path, enabled != FALSE };
         for (auto &sp : staged) {
             set_custom_prop_locked(1 /* DevObjectTypeDeviceInterface */, path_low, sp.key, sp.store, sp.locale, sp.type,
                                    nullptr, 0, &sp.data);
         }
     }
-    if (out_iface_id) {
-        {
-            tt::ScopedLock l(g_sw_lock);
-            g_sw_allocs.insert(mem);
-        }
-        *out_iface_id = mem;
+    if (out_iface_id && !tt_poke(out_iface_id, mem)) {
+        tt::ScopedLock l(g_sw_lock);
+        g_sw_allocs.erase(mem);
+        l.unlock();
+        free(mem);
+        return (HRESULT)0x80004003u /* E_POINTER */;
     }
     return S_OK;
 }

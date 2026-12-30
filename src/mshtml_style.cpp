@@ -1648,10 +1648,9 @@ static std::shared_ptr<const ParsedRule> get_parsed_rule(const std::u16string &b
     static size_t cur_bytes[2] = { 0, 0 };
     static constexpr size_t kGenLimit = 4096;
     static constexpr size_t kGenByteLimit = 4u << 20; /* 4 MiB per gen/mode (<= 16 MiB total) */
-    static constexpr size_t kMaxCacheBody = 65536;
     const int m = ie9 ? 1 : 0;
 
-    if (body.size() <= kMaxCacheBody) {
+    {
         std::unordered_map<std::u16string, std::shared_ptr<const ParsedRule>> evicted;
         std::shared_ptr<const ParsedRule> hit;
         pthread_mutex_lock(&cache_mu);
@@ -1662,16 +1661,20 @@ static std::shared_ptr<const ParsedRule> get_parsed_rule(const std::u16string &b
             auto oit = old[m].find(body);
             if (oit != old[m].end()) {
                 hit = oit->second;
-                size_t key_bytes = (body.size() + 1u) * sizeof(char16_t);
-                size_t entry_bytes = key_bytes + hit->approx_bytes + 64u;
-                if (cur[m].size() >= kGenLimit || cur_bytes[m] >= kGenByteLimit) {
-                    evicted.swap(old[m]);
-                    old[m].swap(cur[m]);
-                    cur_bytes[m] = 0;
-                }
-                if (tt::try_hash_insert_probe(cur[m], key_bytes)) {
-                    auto ins = cur[m].emplace(body, hit);
-                    if (ins.second) cur_bytes[m] += entry_bytes;
+                size_t key_chars = 0, key_bytes = 0, entry_bytes = 0;
+                if (tt::checked_add(body.size(), (size_t)1u, &key_chars) &&
+                    tt::checked_mul(key_chars, sizeof(char16_t), &key_bytes) &&
+                    tt::checked_add(key_bytes, hit->approx_bytes, &entry_bytes) &&
+                    tt::checked_add(entry_bytes, (size_t)64u, &entry_bytes)) {
+                    if (cur[m].size() >= kGenLimit || cur_bytes[m] >= kGenByteLimit) {
+                        evicted.swap(old[m]);
+                        old[m].swap(cur[m]);
+                        cur_bytes[m] = 0;
+                    }
+                    if (tt::try_hash_insert_probe(cur[m], key_bytes)) {
+                        auto ins = cur[m].emplace(body, hit);
+                        if (ins.second) cur_bytes[m] += entry_bytes;
+                    }
                 }
             }
         }
@@ -1694,11 +1697,13 @@ static std::shared_ptr<const ParsedRule> get_parsed_rule(const std::u16string &b
         est += (rm.size() + 1u) * sizeof(char16_t) + 48u;
     pr->approx_bytes = est;
 
-    if (body.size() <= kMaxCacheBody) {
+    size_t key_chars = 0, key_bytes = 0, entry_bytes = 0;
+    if (tt::checked_add(body.size(), (size_t)1u, &key_chars) &&
+        tt::checked_mul(key_chars, sizeof(char16_t), &key_bytes) &&
+        tt::checked_add(key_bytes, pr->approx_bytes, &entry_bytes) &&
+        tt::checked_add(entry_bytes, (size_t)64u, &entry_bytes)) {
         std::unordered_map<std::u16string, std::shared_ptr<const ParsedRule>> evicted;
         std::shared_ptr<const ParsedRule> res = pr;
-        size_t key_bytes = (body.size() + 1u) * sizeof(char16_t);
-        size_t entry_bytes = key_bytes + pr->approx_bytes + 64u;
         pthread_mutex_lock(&cache_mu);
         if (cur[m].size() >= kGenLimit || cur_bytes[m] >= kGenByteLimit) {
             evicted.swap(old[m]);
@@ -2295,13 +2300,15 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         std::u16string nm;
         if (!lookup_disp_name(id, nm)) return kDispEMember_s;
         if (wFlags & (4 | 8)) { /* DISPATCH_PROPERTYPUT / PUTREF */
-            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 ||
-                !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, sizeof(VARIANT)))
+            DISPPARAMS dsnap{};
+            VARIANT arg0{};
+            if (!pdp || !tt_probe_peek_copy(&dsnap, pdp, sizeof(dsnap)) || dsnap.cArgs < 1 ||
+                !dsnap.rgvarg || !tt_probe_peek_copy(&arg0, dsnap.rgvarg, sizeof(arg0)))
                 return E_INVALIDARG;
             BSTR bnm = tt_alloc_bstr(nm);
             if (!bnm) return E_OUTOFMEMORY;
             tt::UnwindUndo bnm_u(bnm, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
-            HRESULT hr = core_set_attribute(bnm, pdp->rgvarg[0], 0);
+            HRESULT hr = core_set_attribute(bnm, arg0, 0);
             bnm_u.end();
             tt_SysFreeString(bnm);
             return hr;

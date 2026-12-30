@@ -819,8 +819,6 @@ static WINAPI LONG tt_LsaCreateAccount(HANDLE pol, void *account_sid, DWORD desi
         for (const auto &a : g_lsa_accounts) {
             if (sid_eq(a->sid.b, local_sid.b)) return ST_OBJECT_NAME_COLLISION_;
         }
-        if (!tt::try_vec_grow(g_lsa_accounts, g_lsa_accounts.size() + 1u))
-            return ST_NO_MEMORY_;
         auto *raw = new (std::nothrow) lsa_account_record();
         if (!raw) return ST_NO_MEMORY_;
         lsa_acct_ref rec(raw);
@@ -830,6 +828,10 @@ static WINAPI LONG tt_LsaCreateAccount(HANDLE pol, void *account_sid, DWORD desi
 
         auto *hobj = new (std::nothrow) lsa_account_handle_obj{ rec, map_account_access(desired_access) };
         if (!hobj) return ST_NO_MEMORY_;
+        if (!tt::try_vec_grow(g_lsa_accounts, g_lsa_accounts.size() + 1u)) {
+            delete hobj;
+            return ST_NO_MEMORY_;
+        }
         h = lsa_alloc_custom_handle(LSA_KIND_ACCOUNT, (intptr_t)hobj, lsa_account_destroy);
         if (!h) { delete hobj; return ST_NO_MEMORY_; }
         created_rec = rec;
