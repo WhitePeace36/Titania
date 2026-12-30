@@ -1873,10 +1873,9 @@ void gp_meta_end_recording(GpBitmap *b)
         UINT n = g.GetEnhMetaFileBits(m->emf, 0, nullptr);
         HeapBytes v(n);
         if (n && v.p && g.GetEnhMetaFileBits(m->emf, n, v.p) == n) {
-            tt::UnwindUndo buf_undo(v.p, [](void *p) { free(p); });
-            ULONG put = 0;
-            tt::AppCall app;
-            m->stream->Write(v.p, n, &put);
+            tt::UnwindUndo buf_undo(v.p, [](void *p) { if (p && !tt_unwind_ending) free(p); });
+            (void)tt_istream_write_exact(m->stream, v.p, n);
+            buf_undo.end();
         }
     }
 }
@@ -2257,17 +2256,18 @@ static WINAPI GpStatus tt_GdipConvertToEmfPlusToStream(const GpGraphics *g, GpIm
     if (st != Ok) return st;
     UINT n = gdi().GetEnhMetaFileBits(res->meta->emf, 0, nullptr);
     HeapBytes v(n);
-    ULONG put = 0;
+    size_t put = 0;
     HRESULT whr = E_FAIL;
     if (n && v.p && gdi().GetEnhMetaFileBits(res->meta->emf, n, v.p) == n) {
-        tt::UnwindUndo res_undo(res, [](void *p) { delete (GpBitmap *)p; });
-        tt::UnwindUndo buf_undo(v.p, [](void *p) { free(p); });
-        tt::AppCall app;
-        whr = s->Write(v.p, n, &put);
+        tt::UnwindUndo res_undo(res, [](void *p) { if (p && !tt_unwind_ending) delete (GpBitmap *)p; });
+        tt::UnwindUndo buf_undo(v.p, [](void *p) { if (p && !tt_unwind_ending) free(p); });
+        whr = tt_istream_write_exact(s, v.p, n, &put);
+        buf_undo.end();
+        res_undo.end();
     }
     if (whr < 0 || put != n) {
         delete res;
-        return !v.p && n ? OutOfMemory : Win32Error;
+        return (!v.p && n) || whr == E_OUTOFMEMORY ? OutOfMemory : Win32Error;
     }
     if (!tt_poke(out, res)) { delete res; return InvalidParameter; }
     return Ok;

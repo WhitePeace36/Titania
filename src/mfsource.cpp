@@ -123,11 +123,40 @@ template <class T> HRESULT poke_comref(tt::ComBox<T> &&r, T **out)
 }
 
 class TypeHandler final : public tt::Com<TypeHandler, IMFMediaTypeHandler_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<tt::ComBox<IMFMediaType_>> types_;
     tt::ComBox<IMFMediaType_> current_;
     bool ok_ = true;
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TypeHandler *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->types_.empty() || self->current_) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->types_.empty()) {
+                auto *n = self->types_.back().detach();
+                self->types_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            if (auto *cn = self->current_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                cn->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    ~TypeHandler() { pthread_mutex_destroy(&lock_); }
     TypeHandler(DWORD n, IMFMediaType_ *const *types)
     {
         if (n && !tt::try_vec_grow(types_, n)) { ok_ = false; return; }
@@ -229,7 +258,23 @@ class StreamDescriptor final : public Attributes<StreamDescriptor, IMFStreamDesc
     TypeHandler *handler_;
 public:
     StreamDescriptor(DWORD id, TypeHandler *handler) : id_(id), handler_(handler) {}
-    ~StreamDescriptor() { if (handler_) handler_->Release(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<StreamDescriptor *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->handler_ || !self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *h = self->handler_) {
+                self->handler_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                h->Release();
+            }
+            self->drain_attributes();
+            retry.end();
+        }
+        delete self;
+    }
+    ~StreamDescriptor() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFStreamDescriptor }); }
     HRESULT WINAPI GetStreamIdentifier(DWORD *id) override { if (!id) return E_POINTER; *id = id_; return S_OK; }
     HRESULT WINAPI GetMediaTypeHandler(IMFMediaTypeHandler_ **out) override
@@ -265,10 +310,24 @@ public:
         for (DWORD i = n; i--;) refs.give(sds[i]);
         return pd;
     }
-    ~PresentationDescriptor()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        for (auto &e : streams_) { tt::AppCall app; e.sd->Release(); }
+        auto *self = static_cast<PresentationDescriptor *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->streams_.empty() || !self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->streams_.empty()) {
+                IMFStreamDescriptor_ *sd = self->streams_.back().sd;
+                self->streams_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(sd);
+            }
+            self->drain_attributes();
+            retry.end();
+        }
+        delete self;
     }
+    ~PresentationDescriptor() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFPresentationDescriptor }); }
     HRESULT WINAPI GetStreamDescriptorCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = (DWORD)streams_.size(); return S_OK; }
     HRESULT WINAPI GetStreamDescriptorByIndex(DWORD i, BOOL *selected, IMFStreamDescriptor_ **out) override
@@ -1703,6 +1762,28 @@ public:
     size_t packet_bytes = 0;
     std::deque<SampleReq> requests;   /* tokens (nullptr allowed) + requested thin state */
     ~SourceStream();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SourceStream *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->requests.empty() || self->sd || self->queue_) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->requests.empty()) {
+                tt::IUnknown *tok = self->requests.back().token;
+                self->requests.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(tok);
+            }
+            if (auto *d = self->sd) {
+                self->sd = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(d);
+            }
+            self->drain_queue();
+            retry.end();
+        }
+        delete self;
+    }
     MediaSource *acquire_source();
     MediaSource *detach_source();
     bool has_source()
@@ -1733,8 +1814,12 @@ public:
     void clear()
     {
         clear_packets();
-        for (auto &r : requests) if (r.token) r.token->Release();
-        requests.clear();
+        while (!requests.empty()) {
+            tt::IUnknown *tok = requests.back().token;
+            requests.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(tok);
+        }
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaStream }); }
     ULONG WINAPI AddRef() override;
@@ -1754,10 +1839,33 @@ public:
 
 /* Thin wrapper that masks a >= 2^31 Hz WAV sample rate to 48 kHz for FFmpeg's signed-int wavdec. */
 class WavSrPatchStream final : public tt::Com<WavSrPatchStream, IMFByteStream_> {
+    LONG own_refs_ = 1;
     tt::ComBox<IMFByteStream_> inner_;
     size_t sr_off_;
 public:
     WavSrPatchStream(const tt::ComBox<IMFByteStream_> &in, size_t sr_off) : inner_(in), sr_off_(sr_off) {}
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<WavSrPatchStream *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->inner_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *in = self->inner_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                in->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    ~WavSrPatchStream() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFByteStream }); }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override { tt::AppCall a; return inner_.get()->GetCapabilities(caps); }
     HRESULT WINAPI GetLength(QWORD *len) override { tt::AppCall a; return inner_.get()->GetLength(len); }
@@ -1903,14 +2011,61 @@ public:
     class RateSupport;
 
     LONG app_refs_ = 1, int_refs_ = 1;   /* external COM refs (shared with SourceStream); internal refs (+1 while app_refs_ > 0, +1 for worker) */
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<MediaSource *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        while (!self->streams_.empty()) {
+            SourceStream *s = self->streams_.back();
+            self->streams_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            SourceStream::destroy(s);
+        }
+        if (auto *pd = self->pd_) {
+            self->pd_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(pd);
+        }
+        if (auto *dm = self->d3d_mgr_) {
+            self->d3d_mgr_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(dm);
+        }
+        if (auto *an = self->src_attrs_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            an->release();
+        }
+        if (auto *ex = self->ext_) {
+            self->ext_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_mf_ifaces::delete_source_ext_state(ex);
+        }
+        tt_av_close(&self->fmt_, &self->io_);
+        if (auto *in = self->io_bytes_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            in->release();
+        }
+        if (auto *bn = self->bytes_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            bn->release();
+        }
+        self->drain_queue();
+        retry.end();
+        delete self;
+    }
     void ref() { __atomic_add_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL); }
-    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) destroy(this); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
+            tt::UnwindUndo unref_u(this, [](void *p) {
+                if (p && !tt_unwind_ending) static_cast<MediaSource *>(p)->unref();
+            });
             Shutdown();
+            unref_u.end();
             unref();
         }
         return (ULONG)r;
@@ -1919,13 +2074,7 @@ public:
     MediaSource() { self = this; }
     ~MediaSource()
     {
-        for (auto *s : streams_) { s->clear(); delete s; }
-        if (pd_) pd_->Release();
-        if (d3d_mgr_) d3d_mgr_->Release();
-        tt_mf_ifaces::delete_source_ext_state(ext_);
-        tt_av_close(&fmt_, &io_);
-        io_bytes_.reset();
-        bytes_.reset();
+        pthread_mutex_destroy(&lock_);
     }
     HRESULT open(const char *url, IMFByteStream_ *bs)
     {
@@ -2120,13 +2269,13 @@ public:
             s->av_index = (int)i; s->st = st;
             s->annexb.init(cp->codec_id, cp->extradata, cp->extradata_size);
             IMFMediaType_ *t = tt_av_native_type(st, &s->annexb);
-            if (!t) { delete s; return E_OUTOFMEMORY; }
+            if (!t) { SourceStream::destroy(s); return E_OUTOFMEMORY; }
             if (wav_patched_sr && cp->codec_type == AVMEDIA_TYPE_AUDIO)
                 t->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, wav_patched_sr);
             DWORD id = ids_ok ? (DWORD)st->id : n;   /* MP4 track IDs, like Windows' MPEG-4 source */
             if (tt_mf_create_stream_descriptor(id, 1, &t, &s->sd) < 0 || !s->sd) {
                 t->Release();
-                delete s;
+                SourceStream::destroy(s);
                 return E_OUTOFMEMORY;
             }
             bool lang_set = false;
@@ -2488,15 +2637,15 @@ public:
     {
         AVFormatContext *drop_fmt = nullptr;
         AVIOContext *drop_io = nullptr;
-        tt::ComBox<IMFByteStream_> drop_bs;
-        tt::ComBox<IMFByteStream_> drop_io_bs;
+        tt::ComBoxPin<IMFByteStream_> drop_bs;
+        tt::ComBoxPin<IMFByteStream_> drop_io_bs;
         {
             tt::UnwindLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
             state_ = SHUTDOWN;
             shutdown_queue();
             for (auto *s : streams_) {
-                s->clear();
+                s->clear_packets();
                 s->shutdown();
                 s->detach_source();
                 s->st = nullptr;
@@ -2508,11 +2657,28 @@ public:
             } else {
                 drop_fmt = fmt_; fmt_ = nullptr;
                 drop_io = io_; io_ = nullptr;
-                drop_bs = std::move(bytes_);
-                drop_io_bs = std::move(io_bytes_);
+                drop_bs.set(std::move(bytes_));
+                drop_io_bs.set(std::move(io_bytes_));
             }
         }
         tt_av_close(&drop_fmt, &drop_io);
+        for (;;) {
+            tt::IUnknown *tok = nullptr;
+            {
+                tt::UnwindLock l(lock_);
+                for (auto *s : streams_) {
+                    while (!s->requests.empty()) {
+                        tok = s->requests.back().token;
+                        s->requests.pop_back();
+                        if (tok) break;
+                    }
+                    if (tok) break;
+                }
+            }
+            if (!tok) break;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(tok);
+        }
         return S_OK;
     }
 
@@ -2694,8 +2860,7 @@ ULONG WINAPI SourceStream::AddRef() { return owner->AddRef(); }
 ULONG WINAPI SourceStream::Release() { return owner->Release(); }
 SourceStream::~SourceStream()
 {
-    clear();
-    if (sd) sd->Release();
+    clear_packets();
     pthread_mutex_destroy(&source_lock_);
 }
 MediaSource *SourceStream::acquire_source()

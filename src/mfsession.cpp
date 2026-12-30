@@ -186,17 +186,86 @@ public:
         LinkVec &operator=(const LinkVec &) = delete;
     };
     LONG live_refs_ = 1;
+    bool unreg_done_ = false;
     DWORD type_;
     ULONGLONG id_;
     tt::ComBox<tt::IUnknown> object_;
     std::vector<Link> inputs_, outputs_;           /* both ends hold references (broken on disconnect/Clear/RemoveNode) */
     std::vector<tt::ComBox<IMFMediaType_>> in_pref_, out_pref_;
 
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Node *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->unreg_done_) {
+            self->unreg_done_ = true;
+            tt::ScopedLock l(g_mf_live_lock);
+            g_live_nodes.erase(static_cast<INode *>(self));
+        }
+        tt::UnwindUndo retry(self, destroy);
+        for (;;) {
+            Node *peer = nullptr;
+            {
+                tt::ScopedLock ll(g_topo_link_lock);
+                while (!self->outputs_.empty()) {
+                    Link l = self->outputs_.back();
+                    self->outputs_.pop_back();
+                    if (l.node) {
+                        peer = l.node;
+                        if (peer->inputs_.size() > l.index && peer->inputs_[l.index].node == self)
+                            peer->inputs_[l.index].node = nullptr;
+                        break;
+                    }
+                }
+            }
+            if (!peer) break;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            peer->Release();
+        }
+        for (;;) {
+            Node *peer = nullptr;
+            {
+                tt::ScopedLock ll(g_topo_link_lock);
+                while (!self->inputs_.empty()) {
+                    Link l = self->inputs_.back();
+                    self->inputs_.pop_back();
+                    if (l.node) {
+                        peer = l.node;
+                        if (peer->outputs_.size() > l.index && peer->outputs_[l.index].node == self)
+                            peer->outputs_[l.index].node = nullptr;
+                        break;
+                    }
+                }
+            }
+            if (!peer) break;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            peer->Release();
+        }
+        while (!self->in_pref_.empty()) {
+            auto *n = self->in_pref_.back().detach();
+            self->in_pref_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        while (!self->out_pref_.empty()) {
+            auto *n = self->out_pref_.back().detach();
+            self->out_pref_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        if (auto *on = self->object_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            on->release();
+        }
+        self->drain_attributes();
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) destroy(this);
         return (ULONG)r;
     }
     bool try_addref()
@@ -218,43 +287,10 @@ public:
     }
     ~Node()
     {
-        {
+        if (!unreg_done_) {
             tt::ScopedLock l(g_mf_live_lock);
             g_live_nodes.erase(static_cast<INode *>(this));
         }
-        for (size_t i = 0;; i++) {
-            Node *peer = nullptr;
-            {
-                tt::ScopedLock ll(g_topo_link_lock);
-                if (i >= outputs_.size()) break;
-                Link &l = outputs_[i];
-                if (l.node) {
-                    peer = l.node;
-                    DWORD din = l.index;
-                    l.node = nullptr;
-                    if (peer->inputs_.size() > din && peer->inputs_[din].node == this)
-                        peer->inputs_[din].node = nullptr;
-                }
-            }
-            if (peer) peer->Release();
-        }
-        for (size_t i = 0;; i++) {
-            Node *peer = nullptr;
-            {
-                tt::ScopedLock ll(g_topo_link_lock);
-                if (i >= inputs_.size()) break;
-                Link &l = inputs_[i];
-                if (l.node) {
-                    peer = l.node;
-                    DWORD uout = l.index;
-                    l.node = nullptr;
-                    if (peer->outputs_.size() > uout && peer->outputs_[uout].node == this)
-                        peer->outputs_[uout].node = nullptr;
-                }
-            }
-            if (peer) peer->Release();
-        }
-        object_.reset();
     }
     /* Returns an owning ref if n is a live Titania Node (no untrusted guest QI). */
     static Node *from(IMFTopologyNode_ *n)
@@ -309,15 +345,18 @@ public:
                 had_in = true;
             }
         }
-        if (rel_self) grab_ref();
-        d->Release();
-        if (had_in && rel_self) this->Release();
-        if (rel_self) Release();
+        if (rel_self) {
+            tt::SelfPin<Node> self_pin(this);
+            if (had_in) Release();
+            d->Release();
+        } else {
+            d->Release();
+        }
     }
     void disconnect_output(DWORD out) { disconnect_output_impl(out, true); }
     void disconnect_all()
     {
-        grab_ref();
+        tt::SelfPin<Node> self_pin(this);
         for (size_t idx = 0;; idx++) {
             Node *d = nullptr;
             bool had_in = false;
@@ -336,8 +375,8 @@ public:
                 }
             }
             if (d) {
-                d->Release();
                 if (had_in) Release();
+                d->Release();
             }
         }
         for (size_t idx = 0;; idx++) {
@@ -358,11 +397,10 @@ public:
                 }
             }
             if (u) {
-                u->Release();
                 if (had_out) Release();
+                u->Release();
             }
         }
-        Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -643,14 +681,40 @@ struct ITopology : IMFTopology_ { Topology *self; };
 class Topology final : public Attributes<Topology, ITopology> {
 public:
     LONG live_refs_ = 1;
+    bool unreg_done_ = false;
     ULONGLONG id_ = next_topo_id();
     std::vector<Node *> nodes_;
     tt_mf_ifaces::TopoExtState *ext_ = nullptr;
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Topology *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->unreg_done_) {
+            self->unreg_done_ = true;
+            tt::ScopedLock l(g_mf_live_lock);
+            g_live_topos.erase(static_cast<ITopology *>(self));
+        }
+        tt::UnwindUndo retry(self, destroy);
+        for (size_t i = 0; i < self->nodes_.size(); i++) self->nodes_[i]->disconnect_all();
+        while (!self->nodes_.empty()) {
+            Node *n = self->nodes_.back();
+            self->nodes_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            n->Release();
+        }
+        self->drain_attributes();
+        retry.end();
+        if (auto *e = self->ext_) {
+            self->ext_ = nullptr;
+            tt_mf_ifaces::delete_topo_ext_state(e);
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) destroy(this);
         return (ULONG)r;
     }
     bool try_addref()
@@ -672,13 +736,11 @@ public:
     }
     ~Topology()
     {
-        {
+        if (!unreg_done_) {
             tt::ScopedLock l(g_mf_live_lock);
             g_live_topos.erase(static_cast<ITopology *>(this));
         }
         tt_mf_ifaces::delete_topo_ext_state(ext_);
-        for (auto *n : nodes_) n->disconnect_all();
-        for (auto *n : nodes_) n->Release();
     }
     /* Returns an owning ref if t is a live Titania Topology (no untrusted guest QI). */
     static Topology *from(IMFTopology_ *t)
@@ -2530,7 +2592,7 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
         delete u;
         if (!dropped && !__atomic_sub_fetch(&c->int_refs_, 1, __ATOMIC_ACQ_REL)) {
             tt_program_call prog;
-            delete c;
+            PresentationClock::destroy(c);
         }
     }
     static void poll_proc(void *arg);
@@ -2590,15 +2652,39 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
         }
     }
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<PresentationClock *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->stop_poll();
+        tt::UnwindUndo retry(self, destroy);
+        self->stop_timers(true);
+        while (!self->sinks_.empty()) {
+            auto *n = self->sinks_.back().detach();
+            self->sinks_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        if (auto *sn = self->source_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            sn->release();
+        }
+        retry.end();
+        delete self;
+    }
     void ref() { __atomic_add_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL); }
-    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) destroy(this); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
+            tt::UnwindUndo unref_u(this, [](void *p) {
+                if (p && !tt_unwind_ending) static_cast<PresentationClock *>(p)->unref();
+            });
             stop_poll();
             stop_timers(true);
+            unref_u.end();
             unref();
         }
         return (ULONG)r;
@@ -2607,8 +2693,6 @@ public:
     PresentationClock() { self = this; }
     ~PresentationClock()
     {
-        stop_poll();
-        stop_timers(true);
         pthread_cond_destroy(&poll_cond_);
         pthread_mutex_destroy(&lock_);
     }
@@ -2847,6 +2931,7 @@ TT_GUID(IID_IMFTimer_, 0xe56e4cbd, 0x8f70, 0x49d8, 0xa0, 0xf8, 0xed, 0xb3, 0xd6,
 TT_GUID(IID_TtClockTimerKey_, 0x7a34b6c1, 0x42e9, 0x4891, 0x91, 0x5c, 0x20, 0xa1, 0x8e, 0x3b, 0x77, 0x11);
 struct ClockTimerKey final : tt::Com<ClockTimerKey, tt::IUnknown> {
     LONG live_refs_ = 1;
+    bool unreg_done_ = false;
     ULONGLONG wk = 0;
     LONGLONG target = 0;
     uint64_t order = 0;
@@ -2856,11 +2941,34 @@ struct ClockTimerKey final : tt::Com<ClockTimerKey, tt::IUnknown> {
     bool relative = false;
     tt::ComBox<IMFAsyncCallback_> cb;
     tt::ComBox<tt::IUnknown> state;
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ClockTimerKey *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->unreg_done_) {
+            self->unreg_done_ = true;
+            tt::ScopedLock l(g_mf_live_lock);
+            g_live_timer_keys.erase(static_cast<tt::IUnknown *>(self));
+        }
+        if (self->cb || self->state) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *cn = self->cb.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                cn->release();
+            }
+            if (auto *sn = self->state.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                sn->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) destroy(this);
         return (ULONG)r;
     }
     bool try_addref()
@@ -2887,8 +2995,10 @@ struct ClockTimerKey final : tt::Com<ClockTimerKey, tt::IUnknown> {
     }
     ~ClockTimerKey()
     {
-        tt::ScopedLock l(g_mf_live_lock);
-        g_live_timer_keys.erase(static_cast<tt::IUnknown *>(this));
+        if (!unreg_done_) {
+            tt::ScopedLock l(g_mf_live_lock);
+            g_live_timer_keys.erase(static_cast<tt::IUnknown *>(this));
+        }
     }
     void grab_ref() { AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2975,26 +3085,52 @@ void PresentationClock::untrack_timer(ClockTimerKey *k)
 }
 void PresentationClock::stop_timers(bool clear_list)
 {
+    if (clear_list) {
+        for (;;) {
+            ClockTimerKey *drop = nullptr;
+            ULONGLONG wk = 0;
+            {
+                tt::ScopedLock l(lock_);
+                if (timers_.empty()) break;
+                drop = timers_.back();
+                timers_.pop_back();
+                __atomic_add_fetch(&drop->seq, 1u, __ATOMIC_ACQ_REL);
+                wk = __atomic_exchange_n(&drop->wk, (ULONGLONG)0, __ATOMIC_ACQ_REL);
+                __atomic_store_n(&drop->cancelled, true, __ATOMIC_RELEASE);
+            }
+            if (wk) tt_rtwq_cancel_work_item(wk);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            drop->Release();
+        }
+        return;
+    }
     std::vector<uint64_t> cancel_wks;
-    std::vector<ClockTimerKey *> drops;
     {
         tt::ScopedLock l(lock_);
-        for (auto it = timers_.begin(); it != timers_.end(); ) {
-            ClockTimerKey *k = *it;
+        for (ClockTimerKey *k : timers_) {
             __atomic_add_fetch(&k->seq, 1u, __ATOMIC_ACQ_REL);
             ULONGLONG wk = __atomic_exchange_n(&k->wk, (ULONGLONG)0, __ATOMIC_ACQ_REL);
-            if (wk) cancel_wks.push_back(wk);
-            if (clear_list || __atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE) || __atomic_load_n(&k->fired, __ATOMIC_ACQUIRE)) {
-                if (clear_list) __atomic_store_n(&k->cancelled, true, __ATOMIC_RELEASE);
-                drops.push_back(k);
-                it = timers_.erase(it);
-            } else {
-                ++it;
-            }
+            if (wk && tt::try_vec_grow(cancel_wks, cancel_wks.size() + 1u)) cancel_wks.push_back(wk);
         }
     }
     for (uint64_t wk : cancel_wks) tt_rtwq_cancel_work_item(wk);
-    for (ClockTimerKey *k : drops) k->Release();
+    for (;;) {
+        ClockTimerKey *drop = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (auto it = timers_.begin(); it != timers_.end(); ++it) {
+                ClockTimerKey *k = *it;
+                if (__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE) || __atomic_load_n(&k->fired, __ATOMIC_ACQUIRE)) {
+                    drop = k;
+                    timers_.erase(it);
+                    break;
+                }
+            }
+        }
+        if (!drop) break;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        drop->Release();
+    }
 }
 void PresentationClock::start_poll()
 {
@@ -3182,7 +3318,7 @@ void PresentationClock::poll_proc(void *arg)
     c->poll_running_ = false;
     pthread_cond_broadcast(&c->poll_cond_);
     pthread_mutex_unlock(&c->lock_);
-    if (last) { tt_program_call prog; delete c; }
+    if (last) { tt_program_call prog; PresentationClock::destroy(c); }
 }
 void PresentationClock::reschedule_timers()
 {
@@ -6771,10 +6907,32 @@ static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_
 
 namespace {
 class SimpleTypeHandler final : public tt::Com<SimpleTypeHandler, IMFMediaTypeHandler_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     tt::ComBox<IMFMediaType_> type_;
 public:
-    ~SimpleTypeHandler() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SimpleTypeHandler *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->type_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *tn = self->type_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tn->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    ~SimpleTypeHandler() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaTypeHandler }); }
     HRESULT WINAPI IsMediaTypeSupported(IMFMediaType_ *in, IMFMediaType_ **closest) override
     {
@@ -6848,6 +7006,7 @@ public:
 /* ================================================================== sample copier MFT */
 
 class SampleCopierMFT final : public tt::Com<SampleCopierMFT, IMFTransform_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IMFAttributes_ *attrs_ = nullptr;
     tt::ComBox<IMFMediaType_> in_type_, out_type_;
@@ -7002,14 +7161,42 @@ public:
         attrs_->SetUINT32(MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE, 1);
         return S_OK;
     }
-    ~SampleCopierMFT()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        auto *s = sample_; sample_ = nullptr;
-        tt::com_release_safe(s);
-        in_type_.reset();
-        out_type_.reset();
-        if (attrs_) attrs_->Release();
+        auto *self = static_cast<SampleCopierMFT *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->sample_ || self->in_type_ || self->out_type_ || self->attrs_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *s = self->sample_) {
+                self->sample_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(s);
+            }
+            if (auto *n = self->in_type_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            if (auto *n = self->out_type_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            if (auto *a = self->attrs_) {
+                self->attrs_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(a);
+            }
+            retry.end();
+        }
+        delete self;
     }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    ~SampleCopierMFT() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFTransform }); }
     HRESULT WINAPI GetStreamLimits(DWORD *in_min, DWORD *in_max, DWORD *out_min, DWORD *out_max) override
     {
@@ -8015,10 +8202,35 @@ public:
     bool paused_ = false;
 
     SequencerSource() { tt::ComBox<IMFMediaEventQueue_>::retain(queue_, qref_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SequencerSource *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->segments_.empty() || self->qref_ || self->queue_) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->segments_.empty()) {
+                auto *tn = self->segments_.back().topo.detach();
+                auto *pn = self->segments_.back().pd.detach();
+                self->segments_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::UnwindUndo pn_u(pn, [](void *x) {
+                    if (x && !tt_unwind_ending) static_cast<tt::ComBoxNode<IMFPresentationDescriptor_> *>(x)->release();
+                });
+                if (tn) tn->release();
+                pn_u.end();
+                if (pn) pn->release();
+            }
+            if (auto *qn = self->qref_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                qn->release();
+            }
+            self->drain_queue();
+            retry.end();
+        }
+        delete self;
+    }
     ~SequencerSource()
     {
-        segments_.clear();
-        qref_.reset();
         pthread_mutex_destroy(&lock_);
     }
 

@@ -300,15 +300,16 @@ class AggCom : public I {
     tt::IUnknown *owner_ = nullptr;
 public:
     explicit AggCom(tt::IUnknown *owner = nullptr) : owner_(owner) {}
-    ULONG WINAPI AddRef() override
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) { delete static_cast<Derived *>(p); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override
     {
         return owner_ ? owner_->AddRef() : (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
     }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         if (owner_) return owner_->Release();
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) tt_com_delete_ms(static_cast<Derived *>(this));
+        if (__builtin_expect(!r, 0)) Derived::destroy(static_cast<Derived *>(this));
         return (ULONG)r;
     }
 protected:
@@ -697,7 +698,22 @@ public:
         : AggCom(owner), topo_(owner ? tt::ComBox<IMFTopology_>{} : tt::ComBox<IMFTopology_>::retain(t)),
           owned_topo_(owner ? t : nullptr) {}
     bool init_ok(IMFTopology_ *t) const { return agg_owner() != nullptr || !t || (bool)topo_; }
-    ~TopoNodeAttrEditor() = default;
+    tt::ComBoxNode<IMFTopology_> *detach_topo() noexcept { return topo_.detach(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TopoNodeAttrEditor *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->topo_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *tn = self->topo_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tn->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ~TopoNodeAttrEditor() { pthread_mutex_destroy(&lock_); }
     void set_topology(IMFTopology_ *t)
     {
         if (agg_owner()) return;
@@ -775,13 +791,35 @@ public:
 };
 
 class TopoServiceLookup final : public tt::Com<TopoServiceLookup, IMFTopologyServiceLookup_> {
+    LONG own_refs_ = 1;
     IMFGetService_ *host_ = nullptr;
 public:
     explicit TopoServiceLookup(IMFGetService_ *host) : host_(host)
     {
         if (host_ && !tt::com_addref_safe(host_)) host_ = nullptr;
     }
-    ~TopoServiceLookup() { tt::com_release_safe(host_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TopoServiceLookup *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->host_) {
+            tt::UnwindUndo retry(self, destroy);
+            auto *h = self->host_;
+            self->host_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(h);
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    ~TopoServiceLookup() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -826,7 +864,22 @@ public:
     {
         if (owns_src_ && !tt::com_addref_safe(src_)) { src_ = nullptr; owns_src_ = false; }
     }
-    ~SourceTopologyProvider() { if (owns_src_) tt::com_release_safe(src_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SourceTopologyProvider *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->owns_src_ && self->src_) {
+            tt::UnwindUndo retry(self, destroy);
+            auto *s = self->src_;
+            self->src_ = nullptr;
+            self->owns_src_ = false;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(s);
+            retry.end();
+        }
+        delete self;
+    }
+    ~SourceTopologyProvider() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFMediaSourceTopologyProvider });
@@ -1012,13 +1065,35 @@ public:
 };
 
 class RemoteAsyncCallback final : public tt::Com<RemoteAsyncCallback, IMFRemoteAsyncCallback_> {
+    LONG own_refs_ = 1;
     IMFAsyncCallback_ *inner_ = nullptr;
 public:
     explicit RemoteAsyncCallback(IMFAsyncCallback_ *inner) : inner_(inner)
     {
         if (inner_ && !tt::com_addref_safe(inner_)) inner_ = nullptr;
     }
-    ~RemoteAsyncCallback() { tt::com_release_safe(inner_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<RemoteAsyncCallback *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->inner_) {
+            tt::UnwindUndo retry(self, destroy);
+            auto *in = self->inner_;
+            self->inner_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(in);
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    ~RemoteAsyncCallback() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -1933,6 +2008,7 @@ HRESULT qi_timed_text(TimedTextState *st, const GUID &iid, void **out)
 /* ================================================================== 3. MSE & EME (9 interfaces) */
 
 class SourceBuffer final : public tt::Com<SourceBuffer, IMFSourceBuffer_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string mime_;
     tt::ComBox<IMFSourceBufferNotify_> notify_;
@@ -1949,10 +2025,31 @@ class SourceBuffer final : public tt::Com<SourceBuffer, IMFSourceBuffer_> {
         return notify_;
     }
 public:
-    void grab_ref() { tt::Com<SourceBuffer, IMFSourceBuffer_>::AddRef(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SourceBuffer *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->notify_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *nn = self->notify_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                nn->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    void grab_ref() { AddRef(); }
     SourceBuffer(std::u16string mime, tt::ComBox<IMFSourceBufferNotify_> notify)
         : mime_(std::move(mime)), notify_(std::move(notify)) {}
-    ~SourceBuffer() = default;
+    ~SourceBuffer() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -2352,6 +2449,7 @@ public:
 };
 
 class MediaKeySession final : public tt::Com<MediaKeySession, IMFMediaKeySession_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string key_system_;
     std::u16string session_id_;
@@ -2362,9 +2460,30 @@ class MediaKeySession final : public tt::Com<MediaKeySession, IMFMediaKeySession
     std::unique_ptr<BYTE[]> key_data_;
     size_t key_len_ = 0;
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<MediaKeySession *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->notify_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *nn = self->notify_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                nn->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     MediaKeySession(std::u16string ks, std::u16string sid, tt::ComBox<IMFMediaKeySessionNotify_> notify)
         : key_system_(std::move(ks)), session_id_(std::move(sid)), notify_(std::move(notify)) {}
-    ~MediaKeySession() = default;
+    ~MediaKeySession() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -3153,7 +3272,22 @@ class VideoProcessorControl final : public AggCom<VideoProcessorControl, IMFVide
     tt::IUnknown *output_dev_ = nullptr;
 public:
     explicit VideoProcessorControl(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    ~VideoProcessorControl() { tt::com_release_safe(output_dev_); }
+    tt::IUnknown *detach_output_dev() noexcept { auto *d = output_dev_; output_dev_ = nullptr; return d; }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<VideoProcessorControl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->output_dev_) {
+            tt::UnwindUndo retry(self, destroy);
+            auto *d = self->output_dev_;
+            self->output_dev_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(d);
+            retry.end();
+        }
+        delete self;
+    }
+    ~VideoProcessorControl() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFVideoProcessorControl, &IID_IMFVideoProcessorControl2, &IID_IMFVideoProcessorControl3 });
@@ -3373,7 +3507,22 @@ class ClockConsumer final : public AggCom<ClockConsumer, IMFClockConsumer_> {
     tt::ComBox<IMFPresentationClock_> clock_;
 public:
     explicit ClockConsumer(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    ~ClockConsumer() = default;
+    tt::ComBoxNode<IMFPresentationClock_> *detach_clock() noexcept { return clock_.detach(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ClockConsumer *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->clock_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *cn = self->clock_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                cn->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ~ClockConsumer() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFClockConsumer });
@@ -3476,7 +3625,14 @@ struct SinkExtState {
         : streaming(owner), rt(owner), quality(owner), audio_policy(owner), clock(owner) {}
 };
 SinkExtState *new_sink_ext_state(tt::IUnknown *owner) { return new (std::nothrow) SinkExtState(owner); }
-void delete_sink_ext_state(SinkExtState *st) { delete st; }
+void delete_sink_ext_state(SinkExtState *st)
+{
+    if (!st) return;
+    if (tt_unwind_ending) return;
+    tt::ComBoxNode<IMFPresentationClock_> *cn = st->clock.detach_clock();
+    delete st;
+    if (cn) cn->release();
+}
 HRESULT qi_sink_ext(SinkExtState *st, const GUID &iid, void **out)
 {
     if (!st) return E_NOINTERFACE;
@@ -3497,7 +3653,23 @@ struct VideoProcExtState {
     explicit VideoProcExtState(tt::IUnknown *owner) : vp(owner), quality(owner), rt(owner), clock(owner) {}
 };
 VideoProcExtState *new_videoproc_ext_state(tt::IUnknown *owner) { return new (std::nothrow) VideoProcExtState(owner); }
-void delete_videoproc_ext_state(VideoProcExtState *st) { delete st; }
+static void destroy_videoproc_ext_state(void *p)
+{
+    auto *st = static_cast<VideoProcExtState *>(p);
+    if (!st || tt_unwind_ending) return;
+    tt::UnwindUndo retry(st, destroy_videoproc_ext_state);
+    if (auto *d = st->vp.detach_output_dev()) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt::com_release_safe(d);
+    }
+    if (auto *cn = st->clock.detach_clock()) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        cn->release();
+    }
+    retry.end();
+    delete st;
+}
+void delete_videoproc_ext_state(VideoProcExtState *st) { destroy_videoproc_ext_state(st); }
 HRESULT qi_videoproc_ext(VideoProcExtState *st, const GUID &iid, void **out)
 {
     if (!st) return E_NOINTERFACE;
@@ -3532,26 +3704,39 @@ struct SessionExtState {
     {
         return wqs && editor && meta && audio_policy && quality && local_mft && clock && vp && rt;
     }
-    ~SessionExtState()
+    ~SessionExtState() = default;
+    static void destroy(void *p)
     {
-        if (wqs) wqs->Release();
-        if (editor) editor->Release();
-        if (meta) meta->Release();
-        if (audio_policy) audio_policy->Release();
-        if (quality) quality->Release();
-        if (local_mft) local_mft->Release();
-        if (clock) clock->Release();
-        if (vp) vp->Release();
-        if (rt) rt->Release();
+        auto *st = static_cast<SessionExtState *>(p);
+        if (!st || tt_unwind_ending) return;
+        tt::UnwindUndo retry(st, destroy);
+        auto drop = [](auto *&ptr) {
+            if (auto *x = ptr) {
+                ptr = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                x->Release();
+            }
+        };
+        drop(st->wqs);
+        drop(st->editor);
+        drop(st->meta);
+        drop(st->audio_policy);
+        drop(st->quality);
+        drop(st->local_mft);
+        drop(st->clock);
+        drop(st->vp);
+        drop(st->rt);
+        retry.end();
+        delete st;
     }
 };
 SessionExtState *new_session_ext_state(IMFTopology_ *topo)
 {
     SessionExtState *st = new (std::nothrow) SessionExtState(topo);
-    if (st && !st->ok()) { delete st; return nullptr; }
+    if (st && !st->ok()) { SessionExtState::destroy(st); return nullptr; }
     return st;
 }
-void delete_session_ext_state(SessionExtState *st) { delete st; }
+void delete_session_ext_state(SessionExtState *st) { SessionExtState::destroy(st); }
 void session_ext_set_topology(SessionExtState *st, IMFTopology_ *topo)
 {
     if (st) st->editor->set_topology(topo);

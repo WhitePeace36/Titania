@@ -264,21 +264,34 @@ public:
 
     AsyncOp(std::u16string p, const GUID &i, tt::ComBox<IActivateAudioInterfaceCompletionHandler> h)
         : path(std::move(p)), iid(i), handler(std::move(h)) {}
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AsyncOp *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->iface || self->handler) {
+            tt::UnwindUndo retry(self, destroy);
+            if (tt::IUnknown *u = self->iface) {
+                self->iface = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(u);
+            }
+            if (auto *hn = self->handler.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                hn->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
     ~AsyncOp()
     {
-        if (iface) iface->Release();
         if (params.vt == VT_BLOB) free(params.blob.pBlobData);
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            /* Move guest handler out before deleting this so SEH unwind in handler->Release() never leaks AsyncOp */
-            auto h = std::move(handler);
-            delete this;
-            h.reset();
-        }
+        if (__builtin_expect(!r, 0)) destroy(this);
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override

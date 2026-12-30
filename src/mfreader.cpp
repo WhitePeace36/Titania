@@ -18,6 +18,7 @@
 #include "util/fd_io.h"
 #include "util/file_url.h"
 #include "util/guid.h"
+#include "util/istream_read.h"
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/call_refs.h"
@@ -1544,22 +1545,8 @@ public:
         BYTE tmp[2048];
         if (bs) {
             if (!tt_probe_com_slots(bs, { 7, 9 })) return false;
-            auto *rawp = new (std::nothrow) tt::TryBuf();
-            if (!rawp) return false;
-            tt::UnwindUndo raw_undo(rawp, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
             { tt::AppCall app; bs->SetCurrentPosition(0); }
-            bool ok = true;
-            for (;;) {
-                ULONG got = 0;
-                HRESULT rhr;
-                { tt::AppCall app; rhr = bs->Read(tmp, sizeof tmp, &got); }
-                if (rhr < 0 || !got) break;
-                if (got > sizeof tmp || !rawp->append(tmp, got)) { ok = false; break; }
-            }
-            if (ok) raw.swap(*rawp);
-            raw_undo.end();
-            delete rawp;
-            if (!ok) return false;
+            if (tt_bytestream_read_all(bs, raw) < 0) return false;
         } else if (url && *url) {
             int fd = tt_open_regular_ro(url);
             if (fd < 0) return false;

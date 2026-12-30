@@ -882,8 +882,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     {
         size_t hlen = 0;
         if (!h || !tt_safe_cwcsnlen(h, 65536, &hlen)) return E_INVALIDARG;
-        if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
-        *v = NULL;
+        BSTR null_b = NULL;
+        if (!v || !tt_mem_writable(v, sizeof *v) || !tt_probe_poke_copy(v, &null_b, sizeof null_b)) return E_POINTER;
         std::string hh = utf8(h), all;
         bool found = false;
         {
@@ -901,22 +901,31 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                     found = true;
                 }
         }
-        if (!found) { *v = tt_SysAllocStringLen(NULL, 0); return *v ? S_FALSE : E_OUTOFMEMORY; }
-        *v = bstr(all);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        if (!found) {
+            BSTR empty = tt_SysAllocStringLen(NULL, 0);
+            if (!empty) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(v, &empty, sizeof empty)) { tt_SysFreeString(empty); return E_POINTER; }
+            return S_FALSE;
+        }
+        BSTR res = bstr(all);
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(v, &res, sizeof res)) { tt_SysFreeString(res); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI getAllResponseHeaders(BSTR *v) override
     {
-        if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
-        *v = NULL;
+        BSTR null_b = NULL;
+        if (!v || !tt_mem_writable(v, sizeof *v) || !tt_probe_poke_copy(v, &null_b, sizeof null_b)) return E_POINTER;
         std::string raw;
         {
             tt::ScopedLock l(mu);
             if (state < LOADED) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
             if (!msxml_copy_str(raw, raw_headers)) return E_OUTOFMEMORY;
         }
-        *v = bstr(raw);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        BSTR res = bstr(raw);
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(v, &res, sizeof res)) { tt_SysFreeString(res); return E_POINTER; }
+        return S_OK;
     }
     struct BodySource {
         enum Kind { EMPTY, BYTES, SAFEARRAY_VIEW, STREAM } kind = EMPTY;

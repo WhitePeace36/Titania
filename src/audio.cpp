@@ -3667,7 +3667,7 @@ class StreamVolume final : public Service<StreamVolume, IAudioStreamVolume> {
 public:
     using Service::Service;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioStreamVolume }); }
-    HRESULT WINAPI GetChannelCount(UINT32 *n) override { if (!n) return E_POINTER; *n = c_->channels(); return S_OK; }
+    HRESULT WINAPI GetChannelCount(UINT32 *n) override { return n && tt_poke(n, c_->channels()) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetChannelVolume(UINT32 i, float v) override
     {
         if (i >= c_->channels() || !vol_ok(v)) return E_INVALIDARG;

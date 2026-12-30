@@ -14,11 +14,12 @@
 #include <stdint.h>
 #include <string.h>
 
-static inline HRESULT tt_istream_read_all(void *stm, tt::TryBuf &out, uint64_t max_bytes = ~0ull, bool append = false)
+static inline HRESULT tt_istream_read_all(void *stm, tt::TryBuf &out, uint64_t max_bytes = ~0ull, bool append = false,
+                                          size_t slot = 3)
 {
     if (!append) out.reset();
     void *fn_ptr = nullptr;
-    if (!stm || !tt_peek_com_slot(stm, 3, &fn_ptr)) {
+    if (!stm || !tt_peek_com_slot(stm, slot, &fn_ptr)) {
         if (append) out.reset();
         return E_POINTER;
     }
@@ -69,10 +70,11 @@ static inline HRESULT tt_istream_read_all(void *stm, tt::TryBuf &out, uint64_t m
     return res;
 }
 
-static inline HRESULT tt_istream_write_all(void *stm, const void *data, size_t len, uint64_t *written_total = nullptr)
+static inline HRESULT tt_istream_write_all(void *stm, const void *data, size_t len, uint64_t *written_total = nullptr,
+                                           size_t slot = 4)
 {
     void *fn_ptr = nullptr;
-    if (!stm || !tt_peek_com_slot(stm, 4, &fn_ptr)) return E_POINTER;
+    if (!stm || !tt_peek_com_slot(stm, slot, &fn_ptr)) return E_POINTER;
     if (len == 0) return S_OK;
 
     using write_fn_t = HRESULT (WINAPI *)(void *, const void *, ULONG, ULONG *);
@@ -119,11 +121,12 @@ static inline HRESULT tt_istream_write_all(void *stm, const void *data, size_t l
 
 static inline HRESULT tt_istream_read_exact(void *stm, void *dst, size_t len, size_t *got_out = nullptr,
                                             HRESULT short_hr = E_FAIL, bool dst_is_guest = false,
-                                            bool check_iunk = false, bool allow_partial_loop = true)
+                                            bool check_iunk = false, bool allow_partial_loop = true,
+                                            size_t slot = 3)
 {
     if (got_out) *got_out = 0;
     void *fn_ptr = nullptr;
-    if (!stm || !tt_peek_com_slot(stm, 3, &fn_ptr, check_iunk)) return E_POINTER;
+    if (!stm || !tt_peek_com_slot(stm, slot, &fn_ptr, check_iunk)) return E_POINTER;
 
     using read_fn_t = HRESULT (WINAPI *)(void *, void *, ULONG, ULONG *);
     auto read_fn = reinterpret_cast<read_fn_t>(fn_ptr);
@@ -186,11 +189,11 @@ static inline HRESULT tt_istream_read_exact(void *stm, void *dst, size_t len, si
 
 static inline HRESULT tt_istream_write_exact(void *stm, const void *src, size_t len, size_t *put_out = nullptr,
                                              HRESULT short_hr = E_FAIL, bool src_is_guest = false,
-                                             bool check_iunk = false)
+                                             bool check_iunk = false, size_t slot = 4)
 {
     if (put_out) *put_out = 0;
     void *fn_ptr = nullptr;
-    if (!stm || !tt_peek_com_slot(stm, 4, &fn_ptr, check_iunk)) return E_POINTER;
+    if (!stm || !tt_peek_com_slot(stm, slot, &fn_ptr, check_iunk)) return E_POINTER;
 
     using write_fn_t = HRESULT (WINAPI *)(void *, const void *, ULONG, ULONG *);
     auto write_fn = reinterpret_cast<write_fn_t>(fn_ptr);
@@ -297,4 +300,26 @@ static inline HRESULT tt_istream_seek(void *stm, int64_t off, DWORD origin, uint
     st_undo.end();
     tt_heap_free(st);
     return hr;
+}
+
+/* Guest-safe IMFByteStream helpers (vtable slot 9 = Read, slot 12 = Write). */
+static inline HRESULT tt_bytestream_read_all(void *bs, tt::TryBuf &out, uint64_t max_bytes = ~0ull, bool append = false)
+{
+    return tt_istream_read_all(bs, out, max_bytes, append, 9);
+}
+static inline HRESULT tt_bytestream_write_all(void *bs, const void *data, size_t len, uint64_t *written_total = nullptr)
+{
+    return tt_istream_write_all(bs, data, len, written_total, 12);
+}
+static inline HRESULT tt_bytestream_read_exact(void *bs, void *dst, size_t len, size_t *got_out = nullptr,
+                                               HRESULT short_hr = E_FAIL, bool dst_is_guest = false,
+                                               bool check_iunk = false, bool allow_partial_loop = true)
+{
+    return tt_istream_read_exact(bs, dst, len, got_out, short_hr, dst_is_guest, check_iunk, allow_partial_loop, 9);
+}
+static inline HRESULT tt_bytestream_write_exact(void *bs, const void *src, size_t len, size_t *put_out = nullptr,
+                                                HRESULT short_hr = E_FAIL, bool src_is_guest = false,
+                                                bool check_iunk = false)
+{
+    return tt_istream_write_exact(bs, src, len, put_out, short_hr, src_is_guest, check_iunk, 12);
 }

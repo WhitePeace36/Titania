@@ -638,7 +638,7 @@ struct ReaderCtx {
                         uint32_t rem = raw_dsz, written = 0;
                         for (uint16_t si = 0; si < nseg && rem > 0u; si++) {
                             uint32_t seg_off = tt_rd32_le(slp + (size_t)si * 4u);
-                            if (!seen_segs.insert(seg_off).second) return false;
+                            if (!tt::try_hash_insert_probe(seen_segs) || !seen_segs.insert(seg_off).second) return false;
                             const uint8_t *segp = nullptr;
                             uint32_t seglen = 0;
                             if (!get_cell(seg_off, &segp, &seglen)) return false;

@@ -18,6 +18,7 @@
 #include "util/endian.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/istream_read.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
@@ -507,7 +508,34 @@ public:
     ULONG stream_refs_ = 0;              /* external COM refs on stream_/type_handler_ (guarded by lock_) */
     bool stream_holds_app_ = false;      /* stream_ holds 1 app_ref_ on Sink until Shutdown() or stream_refs_==0 */
     void ref() { __atomic_add_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL); }
-    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) TT_COM_DELETE_THIS(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Sink *>(p);
+        if (!self || tt_unwind_ending) return;
+        { tt::UnwindLock l(self->lock_); }   /* the presenter is out of its unlock */
+        tt::UnwindUndo retry(self, destroy);
+        while (!self->items_.empty()) {
+            Item item = std::move(self->items_.front());
+            self->items_.pop_front();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (item.sample) tt::com_release_safe(item.sample);
+            else self->marker_done(item, S_OK);
+        }
+        if (auto *n = self->current_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->timer_key_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->timer_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->clock_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *ex = self->ext_) {
+            self->ext_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_mf_ifaces::delete_sink_ext_state(ex);
+        }
+        self->stream_.drain_queue();
+        self->events_.drain_queue();
+        retry.end();
+        delete self;
+    }
+    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) destroy(this); }
     ULONG stream_addref_locked()
     {
         ref();
@@ -560,14 +588,6 @@ public:
     }
     ~Sink()
     {
-        { tt::UnwindLock l(lock_); }   /* the presenter is out of its unlock */
-        std::deque<Item> dropped = std::move(items_);
-        drop_items(dropped, S_OK);
-        current_.reset();
-        timer_key_.reset();
-        timer_.reset();
-        clock_.reset();
-        tt_mf_ifaces::delete_sink_ext_state(ext_);
         delete r_;
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&cond_mu_);
@@ -821,7 +841,7 @@ public:
         Sink *s = (Sink *)p;
         tt::UnwindUndo pres_undo(s, presenter_unwound, /*at_end=*/true);
         bool last = s->presenter_loop(pres_undo);
-        if (last) delete s;
+        if (last) Sink::destroy(s);
     }
     void wake() { cond_broadcast(); }
 
@@ -1955,6 +1975,20 @@ public:
     tt::ComBox<IMFMediaType_> grabber_type_;
     tt::ComBox<IMFSampleGrabberSinkCallback_> grabber_cb_;
     explicit SinkActivate(sink_factory f, bool is_grabber = false) : create_(f), is_grabber_(is_grabber) {}
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SinkActivate *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->sink_ || self->grabber_type_ || self->grabber_cb_ || !self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->sink_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->grabber_type_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->grabber_cb_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            self->drain_attributes();
+            retry.end();
+        }
+        delete self;
+    }
     ~SinkActivate() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFActivate }); }
     HRESULT WINAPI ActivateObject(const GUID &iid, void **out) override
@@ -3543,16 +3577,7 @@ inline void archive_put_le16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
 inline void archive_put_le32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 HRESULT archive_bs_write_all(IMFByteStream_ *bs, const BYTE *buf, ULONG len)
 {
-    ULONG off = 0;
-    while (off < len) {
-        ULONG done = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = bs->Write(buf + off, len - off, &done); }
-        if (hr < 0) return hr;
-        if (!done || done > len - off) return E_FAIL;
-        off += done;
-    }
-    return S_OK;
+    return tt_bytestream_write_all(bs, buf, len);
 }
 
 bool archive_is_elementary(ArchiveKind kind)
@@ -3788,6 +3813,19 @@ public:
     {
         tt::ComBox<IMFMediaEventQueue_>::retain(queue_, qref_);
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ArchiveStreamSink *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->current_ || self->qref_ || self->queue_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->current_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->qref_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            self->drain_queue();
+            retry.end();
+        }
+        delete self;
+    }
     ~ArchiveStreamSink() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
@@ -3840,6 +3878,7 @@ public:
 
 class ArchiveMediaSink final : public tt::Com<ArchiveMediaSink, IMFFinalizableMediaSink_> {
 public:
+    LONG own_refs_ = 1;
     enum State { STOPPED, RUNNING, PAUSED };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t io_cond_ = PTHREAD_COND_INITIALIZER;
@@ -3857,7 +3896,14 @@ public:
     bool finalized_ = false;
     bool mux_active_ = false;
     bool destroying_ = false;
-    void grab_ref() { tt::Com<ArchiveMediaSink, IMFFinalizableMediaSink_>::AddRef(); }
+    void grab_ref() { AddRef(); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     /* Exclusive FFmpeg / IMFByteStream I/O state (never hold lock_ across FFmpeg or COM callbacks) */
     bool io_busy_ = false;
     pthread_t io_tid_{};
@@ -3914,40 +3960,65 @@ public:
         if (tt_mf_create_event_queue(&q) >= 0 && q)
             tt::ComBox<IMFMediaEventQueue_>::adopt(q, event_queue_);
     }
-    ~ArchiveMediaSink()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        tt::ComBox<IMFPresentationClock_> clock;
-        tt::ComBox<IMFByteStream_> bs;
-        std::vector<ArchiveStreamSink *> streams;
-        std::vector<ArchiveStreamSink *> removed;
+        auto *self = static_cast<ArchiveMediaSink *>(p);
+        if (!self || tt_unwind_ending) return;
 #ifdef TT_HAVE_FFMPEG
         AVFormatContext *fmt = nullptr;
         AVIOContext *io = nullptr;
 #endif
         {
-            tt::ScopedLock l(lock_);
-            destroying_ = true;
-            detach_muxer_locked(
+            tt::ScopedLock l(self->lock_);
+            self->destroying_ = true;
+            self->detach_muxer_locked(
 #ifdef TT_HAVE_FFMPEG
                 &fmt, &io
 #endif
             );
-            clock.swap(clock_);
-            bs.swap(bs_);
-            streams.swap(streams_);
-            removed.swap(removed_streams_);
-        }
-        for (auto *s : streams) delete s;
-        for (auto *s : removed) delete s;
-        if (clock) {
-            /* Guard against custom clocks invoking AddRef/Release inside RemoveClockStateSink at refs_ == 0 */
-            clock.get()->RemoveClockStateSink(&clock_sink_);
-            clock.reset();
         }
 #ifdef TT_HAVE_FFMPEG
         archive_free_ffmpeg(fmt, io);
 #endif
-        bs.reset();
+        tt::UnwindUndo retry(self, destroy);
+        while (!self->streams_.empty()) {
+            ArchiveStreamSink *s = self->streams_.back();
+            self->streams_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            ArchiveStreamSink::destroy(s);
+        }
+        while (!self->removed_streams_.empty()) {
+            ArchiveStreamSink *s = self->removed_streams_.back();
+            self->removed_streams_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            ArchiveStreamSink::destroy(s);
+        }
+        if (auto *cn = self->clock_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo cn_u(cn, [](void *x) {
+                if (x && !tt_unwind_ending) static_cast<tt::ComBoxNode<IMFPresentationClock_> *>(x)->release();
+            });
+            if (cn->ptr && tt_probe_com_slots(cn->ptr, { 12 })) {
+                tt::AppCall app;
+                cn->ptr->RemoveClockStateSink(&self->clock_sink_);
+            }
+            cn_u.end();
+            cn->release();
+        }
+        if (auto *bn = self->bs_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); bn->release(); }
+        if (auto *qn = self->event_queue_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); qn->release(); }
+        if (auto *ib = self->io_bs_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); ib->release(); }
+        while (!self->io_types_.empty()) {
+            auto *tn = self->io_types_.back().detach();
+            self->io_types_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (tn) tn->release();
+        }
+        retry.end();
+        delete self;
+    }
+    ~ArchiveMediaSink()
+    {
         pthread_cond_destroy(&io_cond_);
         pthread_mutex_destroy(&lock_);
     }

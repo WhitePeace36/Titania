@@ -17,6 +17,7 @@
 #include "shlwapi_int.h"
 #include "fingerprint.h"
 #include "istream.h"
+#include "util/istream_read.h"
 #include "oleauto.h"
 #include "com_moniker.h"
 #include "util/guest_probe.h"
@@ -528,10 +529,10 @@ struct WrapperStream final : tt::LiveCom<WrapperStream, IStream_> {
         }
         if (!same) {
             uint64_t rem = cb;
-            size_t cap = rem > 65536u ? 65536u : (rem ? (size_t)rem : 1u);
-            BYTE *buf = static_cast<BYTE *>(tt_heap_alloc(cap, false));
+            size_t cap = rem > 16384u ? 16384u : (rem ? (size_t)rem : 1u);
+            BYTE *buf = static_cast<BYTE *>(malloc(cap));
             if (!buf) return E_OUTOFMEMORY;
-            refs.hold(buf, tt_heap_free);
+            refs.hold(buf, free);
             while (rem > 0) {
                 ULONG take = 0;
                 {
@@ -548,10 +549,10 @@ struct WrapperStream final : tt::LiveCom<WrapperStream, IStream_> {
                 if (!take) break;
                 total_read += take;
                 rem -= take;
-                ULONG w = 0;
-                { tt::AppCall app; hr = pstm->Write(buf, take, &w); }
-                written += w;
-                if (hr < 0 || w < take) break;
+                size_t put = 0;
+                hr = tt_istream_write_exact(pstm, buf, take, &put);
+                written += put;
+                if (hr < 0 || put < take) break;
             }
         }
         if (pcbRead && !tt_poke_copy(pcbRead, &total_read, sizeof(total_read))) return STG_E_INVALIDPOINTER_;

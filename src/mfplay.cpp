@@ -25,6 +25,7 @@
 #include "util/com_box.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
+#include "util/istream_read.h"
 #include "util/io_threads.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
@@ -263,17 +264,8 @@ static inline uint16_t read_le16(const uint8_t *p) { return tt_rd16_le(p); }
 static inline uint32_t read_le32(const uint8_t *p) { return tt_rd32_le(p); }
 static HRESULT bs_read_exact(IMFByteStream_ *bs, uint8_t *buf, ULONG len)
 {
-    ULONG off = 0;
-    while (off < len) {
-        ULONG got = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = bs->Read(buf + off, len - off, &got); }
-        if (hr < 0) return hr;
-        if (!got) return MF_E_END_OF_STREAM_mfp;
-        if (got > len - off) return E_FAIL;
-        off += got;
-    }
-    return S_OK;
+    if (!len) return S_OK;
+    return tt_bytestream_read_exact(bs, buf, len, nullptr, MF_E_END_OF_STREAM_mfp);
 }
 
 static LONGLONG frames_to_100ns(uint64_t frames, DWORD rate)
@@ -302,6 +294,19 @@ public:
     {
         tt::ComBox<IMFStreamDescriptor_>::retain(sd, sd_);
         tt::ComBox<IMFMediaEventQueue_>::retain(queue_, qref_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<WaveMediaStream *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->sd_ || self->qref_ || self->queue_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->sd_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->qref_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            self->drain_queue();
+            retry.end();
+        }
+        delete self;
     }
     ~WaveMediaStream() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -340,7 +345,7 @@ public:
     bool eos_sent_ = false;
     bool shutdown_ = false;
 
-    void grab_ref() { tt::Com<WaveMediaSource, IMFMediaSource_>::AddRef(); }
+    void grab_ref() { AddRef(); }
 
     WaveMediaSource(IMFByteStream_ *bs, IMFPresentationDescriptor_ *pd, IMFStreamDescriptor_ *sd,
                     QWORD data_off, QWORD data_size, DWORD rate, DWORD avg_bps, WORD block_align, LONGLONG duration)
@@ -352,12 +357,27 @@ public:
         tt::ComBox<IMFMediaEventQueue_>::retain(queue_, qref_);
         stream_ = new (std::nothrow) WaveMediaStream(this, sd);
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<WaveMediaSource *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->stream_ || self->pd_ || self->bs_ || self->qref_ || self->queue_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (WaveMediaStream *st = self->stream_) {
+                self->stream_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                WaveMediaStream::destroy(st);
+            }
+            if (auto *n = self->pd_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->bs_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->qref_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            self->drain_queue();
+            retry.end();
+        }
+        delete self;
+    }
     ~WaveMediaSource()
     {
-        delete stream_; stream_ = nullptr;
-        pd_.reset();
-        bs_.reset();
-        qref_.reset();
         pthread_cond_destroy(&io_cv_);
         pthread_mutex_destroy(&lock_);
     }

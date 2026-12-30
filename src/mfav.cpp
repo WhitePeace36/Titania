@@ -681,10 +681,10 @@ void TtAvAnnexB::init(AVCodecID id, const uint8_t *e, int size)
         for (int set = 0; set < 2 && i < size; set++) {
             int n = set ? e[i] : e[i] & 0x1f;
             i++;
-            while (n-- > 0 && i + 2 <= size) {
+            while (n-- > 0 && size - i >= 2) {
                 int len = e[i] << 8 | e[i + 1];
                 i += 2;
-                if (i + len > size) break;
+                if (len > size - i) break;
                 put_nal(&header, e + i, (size_t)len);
                 i += len;
             }
@@ -693,13 +693,13 @@ void TtAvAnnexB::init(AVCodecID id, const uint8_t *e, int size)
         nal_len = (e[21] & 3) + 1;
         int arrays = e[22];
         i = 23;
-        while (arrays-- > 0 && i + 3 <= size) {
+        while (arrays-- > 0 && size - i >= 3) {
             int n = e[i + 1] << 8 | e[i + 2];
             i += 3;
-            while (n-- > 0 && i + 2 <= size) {
+            while (n-- > 0 && size - i >= 2) {
                 int len = e[i] << 8 | e[i + 1];
                 i += 2;
-                if (i + len > size) break;
+                if (len > size - i) break;
                 put_nal(&header, e + i, (size_t)len);
                 i += len;
             }
@@ -713,7 +713,7 @@ void TtAvAnnexB::convert(const uint8_t *p, int n, std::vector<uint8_t> *out, boo
     if (!nal_len) { out->assign(p, p + n); return; }
     if (key) out->insert(out->end(), header.begin(), header.end());   /* parameter sets before each IDR frame */
     int i = 0;
-    while (i + nal_len <= n) {
+    while (nal_len <= n - i) {
         uint32_t len = 0;
         for (int k = 0; k < nal_len; k++) len = len << 8 | p[i + k];
         i += nal_len;

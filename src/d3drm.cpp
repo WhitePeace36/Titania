@@ -12,6 +12,7 @@
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/guid.h"
 #include "util/keep_errno.h"
 #include "util/peek_len.h"
@@ -2203,38 +2204,22 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
     if (mode == D3DRMLOAD_FROMSTREAM_) {
         auto *stm = static_cast<D3DRMSeqStream_ *>(source);
         if (!tt_probe_com_iface(stm, 4, true)) return E_INVALIDARG;
-        auto *buf = new (std::nothrow) tt::TryBuf();
-        if (!buf) return E_OUTOFMEMORY;
-        tt::UnwindUndo buf_undo(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-        char chunk[2048];
-        HRESULT hr = D3DRM_OK_;
-        for (;;) {
-            ULONG got = 0;
-            HRESULT rhr = E_FAIL;
-            { tt::AppCall app; rhr = stm->Read(chunk, sizeof(chunk), &got); }
-            if (got > sizeof(chunk)) got = sizeof(chunk);
-            if (got > 0) {
-                if (!buf->append(chunk, got)) { hr = E_OUTOFMEMORY; break; }
-            }
-            if (FAILED(rhr)) { hr = rhr; break; }
-            if (got == 0) break;
-        }
+        tt::TryBuf buf;
+        HRESULT hr = tt_istream_read_all(stm, buf);
         if (SUCCEEDED(hr)) {
             size_t alloc_sz = 0;
-            if (buf->size() < 16u) hr = D3DRMERR_BADFILE_;
-            else if (!tt::checked_add(buf->size(), (size_t)1u, &alloc_sz)) hr = E_OUTOFMEMORY;
+            if (buf.size() < 16u) hr = D3DRMERR_BADFILE_;
+            else if (!tt::checked_add(buf.size(), (size_t)1u, &alloc_sz)) hr = E_OUTOFMEMORY;
             else {
                 out.data = (char *)malloc(alloc_sz);
                 if (!out.data) hr = E_OUTOFMEMORY;
                 else {
-                    memcpy(out.data, buf->data(), buf->size());
-                    out.data[buf->size()] = 0;
-                    out.len = buf->size();
+                    memcpy(out.data, buf.data(), buf.size());
+                    out.data[buf.size()] = 0;
+                    out.len = buf.size();
                 }
             }
         }
-        buf_undo.end();
-        delete buf;
         return hr;
     }
     return D3DRMERR_BADVALUE_;

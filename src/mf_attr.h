@@ -68,7 +68,12 @@ struct Value {
     }
     ~Value() { clear(); }
     tt::IUnknown *unk_ptr() const { return (vt == T_UNKNOWN && unk_box) ? unk_box->ptr : nullptr; }
-    void clear() { if (vt == T_UNKNOWN && unk_box) unk_box->unpin(); vt = 0; u64 = 0; bytes.clear(); }
+    void clear()
+    {
+        UnkBox *b = (vt == T_UNKNOWN) ? unk_box : nullptr;
+        vt = 0; u64 = 0; bytes.clear();
+        if (b && !tt_unwind_ending) b->unpin();
+    }
     bool operator==(const Value &o) const
     {
         if (vt != o.vt) return false;
@@ -240,10 +245,44 @@ using tt::UnwindLock;
 using tt::CallLock;
 
 /* the attribute store behind every IMFAttributes-derived object */
-template <class Derived, class I> class Attributes : public tt::Com<Derived, I> {
+template <class Derived, class I> class Attributes : public I {
+    LONG refs_ = 1;
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector, visibility("hidden"))) destroy_cold(uintptr_t self, uintptr_t)
+    {
+        Derived::destroy(static_cast<Derived *>(reinterpret_cast<Attributes *>(self)));
+        return 0;
+    }
 protected:
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     std::vector<std::pair<GUID, Value>> items_;
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        const GUID *piid = tt_refiid_ptr(iid);
+        HRESULT hr = iids.size() <= 1
+            ? tt_com_qi_check1(piid, out, iids.size() ? *iids.begin() : nullptr, true)
+            : tt_com_qi_check(piid, out, iids.begin(), iids.size(), true);
+        if (hr != S_OK) return hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<I *>(this), static_cast<I *>(this));
+    }
+    void drain_attributes()
+    {
+        while (!items_.empty()) {
+            Value v = std::move(items_.back().second);
+            items_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            v.clear();
+        }
+    }
+    void detach_attributes() noexcept
+    {
+        for (auto &kv : items_) {
+            if (kv.second.vt == T_UNKNOWN) {
+                kv.second.unk_box = nullptr;
+                kv.second.vt = 0;
+            }
+        }
+    }
     Value *find(const GUID &k)
     {
         for (auto &i : items_) if (guid_eq(i.first, k)) return &i.second;
@@ -287,6 +326,38 @@ protected:
         return set_key(key, std::move(v));
     }
 public:
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+        return (ULONG)r;
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Derived *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            self->drain_attributes();
+            retry.end();
+        }
+        delete self;
+    }
+    ~Attributes()
+    {
+        if (tt_unwind_ending) detach_attributes();
+        pthread_mutex_destroy(&lock_);
+    }
     HRESULT WINAPI GetItem(const GUID &k, PROPVARIANT *value) override
     {
         GUID key;
@@ -682,12 +753,68 @@ public:
 };
 
 /* IMFMediaEventGenerator on an event queue (sources, streams, sessions, stream sinks) */
-template <class Derived, class I> class EventGen : public tt::Com<Derived, I> {
+template <class Derived, class I> class EventGen : public I {
+    LONG refs_ = 1;
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector, visibility("hidden"))) destroy_cold(uintptr_t self, uintptr_t)
+    {
+        Derived::destroy(static_cast<Derived *>(reinterpret_cast<EventGen *>(self)));
+        return 0;
+    }
 protected:
     IMFMediaEventQueue_ *queue_ = nullptr;
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        const GUID *piid = tt_refiid_ptr(iid);
+        HRESULT hr = iids.size() <= 1
+            ? tt_com_qi_check1(piid, out, iids.size() ? *iids.begin() : nullptr, true)
+            : tt_com_qi_check(piid, out, iids.begin(), iids.size(), true);
+        if (hr != S_OK) return hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<I *>(this), static_cast<I *>(this));
+    }
 public:
     EventGen() { tt_mf_create_event_queue(&queue_); }
-    ~EventGen() { if (queue_) { queue_->Shutdown(); queue_->Release(); } }
+    ~EventGen() = default;
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+        return (ULONG)r;
+    }
+    void drain_queue()
+    {
+        if (IMFMediaEventQueue_ *q = queue_) {
+            queue_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo q_rel(q, [](void *x) {
+                if (x && !tt_unwind_ending) static_cast<IMFMediaEventQueue_ *>(x)->Release();
+            });
+            q->Shutdown();
+            q_rel.end();
+            q->Release();
+        }
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Derived *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->queue_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->drain_queue();
+            retry.end();
+        }
+        delete self;
+    }
     void shutdown_queue() { if (queue_) queue_->Shutdown(); }
     HRESULT queue_event(IMFMediaEvent_ *e) { return queue_ ? queue_->QueueEvent(e) : E_OUTOFMEMORY; }
     HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override { return queue_ ? queue_->GetEvent(flags, ev) : E_OUTOFMEMORY; }

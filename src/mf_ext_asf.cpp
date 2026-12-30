@@ -18,6 +18,7 @@
  */
 #include "mf_ext.h"
 #include "util/call_refs.h"
+#include "util/istream_read.h"
 #include "util/com_box.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
@@ -362,10 +363,26 @@ public:
         tt::ScopedLock l(stream_cfg_live_lock);
         live_stream_configs.erase(static_cast<IMFASFStreamConfig_ *>(this));
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<StreamConfig *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unreg();
+        if (self->type_ || !self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *t = self->type_) {
+                self->type_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                t->drop();
+            }
+            self->drain_attributes();
+            retry.end();
+        }
+        delete self;
+    }
     ~StreamConfig()
     {
         unreg();
-        if (type_) type_->drop();
     }
     bool try_addref()
     {
@@ -380,7 +397,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) { unreg(); delete this; }
+        if (!r) destroy(this);
         return (ULONG)r;
     }
     void grab_ref() { AddRef(); }
@@ -826,13 +843,36 @@ class Profile final : public Attributes<Profile, IMFASFProfile_> {
     std::vector<MutualExclusion *> mutexes_;
     StreamPrioritization *prio_ = nullptr;
 public:
-    void grab_ref() { tt::Com<Profile, IMFASFProfile_>::AddRef(); }
-    ~Profile()
+    void grab_ref() { AddRef(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        for (StreamConfig *s : streams_) s->Release();
-        for (MutualExclusion *m : mutexes_) m->Release();
-        if (prio_) prio_->Release();
+        auto *self = static_cast<Profile *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->streams_.empty() || !self->mutexes_.empty() || self->prio_ || !self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->streams_.empty()) {
+                StreamConfig *s = self->streams_.back();
+                self->streams_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                s->Release();
+            }
+            while (!self->mutexes_.empty()) {
+                MutualExclusion *m = self->mutexes_.back();
+                self->mutexes_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                m->Release();
+            }
+            if (auto *pr = self->prio_) {
+                self->prio_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                pr->Release();
+            }
+            self->drain_attributes();
+            retry.end();
+        }
+        delete self;
     }
+    ~Profile() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFASFProfile }); }
     HRESULT WINAPI GetStreamCount(DWORD *n) override
     {
@@ -1299,11 +1339,32 @@ public:
         tt::ScopedLock l(content_info_live_lock);
         live_content_infos.erase(static_cast<IMFASFContentInfo_ *>(this));
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ContentInfo *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unreg();
+        if (self->profile_ || !self->stores_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *pr = self->profile_) {
+                self->profile_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                pr->Release();
+            }
+            while (!self->stores_.empty()) {
+                auto it = self->stores_.begin();
+                auto *st = it->second;
+                self->stores_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (st) st->drop();
+            }
+            retry.end();
+        }
+        delete self;
+    }
     ~ContentInfo()
     {
         unreg();
-        if (profile_) profile_->Release();
-        for (auto &s : stores_) s.second->drop();
         pthread_mutex_destroy(&lock_);
     }
     bool try_addref()
@@ -1315,11 +1376,11 @@ public:
         }
         return false;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) { unreg(); delete this; }
+        if (__builtin_expect(!r, 0)) destroy(this);
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2626,36 +2687,22 @@ public:
         if (!tt_probe_com_iface(bs, 10, true)) return E_INVALIDARG;
         AddRef();
         tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this), unwind_release_own);
-        QWORD len = 0, pos = 0;
+        struct LenPos { QWORD len, pos; };
+        auto *lp = static_cast<LenPos *>(tt_heap_alloc(sizeof(LenPos), true));
+        if (!lp) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo lp_undo(lp, tt_heap_free);
         HRESULT hr;
-        { tt::AppCall app; hr = bs->GetLength(&len); }
-        if (hr >= 0) { tt::AppCall app; hr = bs->GetCurrentPosition(&pos); }
+        { tt::AppCall app; hr = bs->GetLength(&lp->len); }
+        if (hr >= 0) { tt::AppCall app; hr = bs->GetCurrentPosition(&lp->pos); }
+        QWORD len = lp->len, pos = lp->pos;
+        lp_undo.end();
+        tt_heap_free(lp);
         if (hr < 0) { self_undo.end(); Release(); return hr; }
         if (pos > len) { self_undo.end(); Release(); return MF_E_ASF_INVALIDDATA_; }
         if (len - pos > SIZE_MAX) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
         size_t total = (size_t)(len - pos);
-        auto *data_p = new (std::nothrow) tt::TryBuf();
-        if (!data_p) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
-        tt::UnwindUndo data_undo(data_p, [](void *p) { if (p && !tt_unwind_ending) delete static_cast<tt::TryBuf *>(p); });
-        constexpr size_t kChunk = 4096;
-        uint8_t *chunk = (uint8_t *)tt_heap_alloc(kChunk, false);
-        if (!chunk) { data_undo.end(); delete data_p; self_undo.end(); Release(); return E_OUTOFMEMORY; }
-        tt::UnwindUndo chunk_undo(chunk, tt_heap_free, false);
-        size_t got = 0;
-        while (hr >= 0 && got < total) {   /* the index objects, read unlocked */
-            ULONG n_read = 0;
-            size_t rem = total - got;
-            ULONG want = (ULONG)(rem < kChunk ? rem : kChunk);
-            { tt::AppCall app; hr = bs->Read(chunk, want, &n_read); }
-            if (hr >= 0 && (!n_read || n_read > want)) break;
-            if (hr >= 0 && !data_p->append(chunk, n_read)) { hr = E_OUTOFMEMORY; break; }
-            got += n_read;
-        }
-        chunk_undo.end();
-        tt_heap_free(chunk);
-        tt::TryBuf data(std::move(*data_p));
-        data_undo.end();
-        delete data_p;
+        tt::TryBuf data;
+        hr = tt_bytestream_read_all(bs, data, total);
         if (hr < 0) { self_undo.end(); Release(); return hr; }
         std::vector<Index> found;
         tt::ByteReader r((const uint8_t *)data.data(), data.size());
@@ -3241,27 +3288,12 @@ public:
 
 HRESULT write_all(IMFByteStream_ *bs, const uint8_t *p, size_t n)
 {
-    if (!n) return S_OK;
-    size_t cap = n < 65536u ? n : 65536u;
-    uint8_t *gbuf = (uint8_t *)tt_heap_alloc(cap, false);
-    if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
-    HRESULT hr = S_OK;
-    while (n) {
-        ULONG chunk = n > cap ? (ULONG)cap : (ULONG)n, wr = 0;
-        memcpy(gbuf, p, chunk);
-        { tt::AppCall app; hr = bs->Write(gbuf, chunk, &wr); }
-        if (hr < 0) break;
-        if (!wr || wr > chunk) { hr = E_FAIL; break; }
-        p += wr; n -= wr;
-    }
-    gbuf_undo.end();
-    tt_heap_free(gbuf);
-    return hr;
+    return tt_bytestream_write_all(bs, p, n);
 }
 
 /* one type per stream: the profile's */
 class AsfTypeHandler final : public tt::Com<AsfTypeHandler, IMFMediaTypeHandler_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     ObjRef<IMFMediaType_> *type_;
     GUID major_ = {}, sub_ = {};
@@ -3274,7 +3306,28 @@ public:
             type_->ptr->GetGUID(MF_MT_SUBTYPE, &sub_);
         }
     }
-    ~AsfTypeHandler() { if (type_) type_->drop(); pthread_mutex_destroy(&lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AsfTypeHandler *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->type_) {
+            tt::UnwindUndo retry(self, destroy);
+            auto *t = self->type_;
+            self->type_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            t->drop();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    ~AsfTypeHandler() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaTypeHandler }); }
     HRESULT WINAPI IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaType_ **closest) override
     {
@@ -3358,7 +3411,23 @@ class AsfStreamSink final : public EventGen<AsfStreamSink, IMFStreamSink_> {
 public:
     AsfStreamSink(AsfSink *sink, DWORD id, IMFMediaType_ *type);
     bool init_ok() const { return handler_ != nullptr; }
-    ~AsfStreamSink();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AsfStreamSink *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->handler_ || self->queue_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *h = self->handler_) {
+                self->handler_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                h->Release();
+            }
+            self->drain_queue();
+            retry.end();
+        }
+        delete self;
+    }
+    ~AsfStreamSink() = default;
     void shutdown();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -3448,8 +3517,8 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
                 } else {
                     AsfStreamSink *ss = new (std::nothrow) AsfStreamSink(this, n, copy);
                     if (!ss || !ss->init_ok()) {
-                        delete ss;
-                        if (!ss) copy->Release();
+                        if (ss) AsfStreamSink::destroy(ss);
+                        else copy->Release();
                         hr = E_OUTOFMEMORY;
                     } else {
                         streams_.push_back(ss);
@@ -3460,7 +3529,7 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
         release_all(ss);
         if (hr >= 0 && !tt::try_deque_push_ok(out_)) hr = E_OUTOFMEMORY;
         if (hr < 0) {
-            for (AsfStreamSink *s : streams_) delete s;
+            for (AsfStreamSink *s : streams_) AsfStreamSink::destroy(s);
             streams_.clear();
             return hr;
         }
@@ -3603,7 +3672,7 @@ public:
             while (!self->streams_.empty()) {
                 AsfStreamSink *s = self->streams_.back();
                 self->streams_.pop_back();
-                delete s;
+                AsfStreamSink::destroy(s);
             }
             if (auto *cl = self->clock_) { self->clock_ = nullptr; cl->drop(); }
             if (auto *b = self->bs_) { self->bs_ = nullptr; tt::com_release_safe(b); }
@@ -4010,7 +4079,6 @@ AsfStreamSink::AsfStreamSink(AsfSink *sink, DWORD id, IMFMediaType_ *type)
 {
     if (!handler_ && type) type->Release();
 }
-AsfStreamSink::~AsfStreamSink() { if (handler_) handler_->Release(); }
 ULONG WINAPI AsfStreamSink::AddRef() { return sink_->AddRef(); }
 ULONG WINAPI AsfStreamSink::Release() { return sink_->Release(); }
 void AsfStreamSink::shutdown()

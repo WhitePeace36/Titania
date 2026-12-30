@@ -574,6 +574,7 @@ enum : DWORD { LOCK_READ = 1, LOCK_WRITE = 2, LOCK_READWRITE = 3 };   /* MF2DBuf
 
 class DxgiBuffer final : public tt::Com<DxgiBuffer, IMFMediaBuffer_> {
 public:
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t map_cv_ = PTHREAD_COND_INITIALIZER;
     bool mapping_ = false;           /* map()/unmap() running off-lock; locks_ == 0 and linear_ptr_ == nullptr while true */
@@ -614,47 +615,54 @@ public:
         if (p && !tt_unwind_ending) static_cast<DxgiBuffer *>(p)->Release();
     }
 
-    static void destroy_self(void *p) { delete static_cast<DxgiBuffer *>(p); }
-    DxgiBuffer(void *tex, UINT sub) : tex_(tex), sub_(sub) {}
-    ~DxgiBuffer()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (!tt_unwind_ending && (locks_ || d3d12_stg_ || staging_ || !private_.empty() || pool_ || tex_)) {
-            tt::UnwindUndo retry(this, destroy_self);
-            if (locks_) {
-                locks_ = 0;
+        auto *self = static_cast<DxgiBuffer *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->locks_ || self->d3d12_stg_ || self->staging_ || !self->private_.empty() || self->pool_ || self->tex_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (self->locks_) {
+                self->locks_ = 0;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                unmap(0);   /* destroyed while locked (Lock or Lock2D): the staging copy stays mapped otherwise */
+                self->unmap(0);   /* destroyed while locked (Lock or Lock2D): the staging copy stays mapped otherwise */
             }
-            if (D3D12Staging *s = d3d12_stg_) {
-                d3d12_stg_ = nullptr;
+            if (D3D12Staging *s = self->d3d12_stg_) {
+                self->d3d12_stg_ = nullptr;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 D3D12Staging::destroy(s);
             }
-            if (void *st = staging_) {
-                staging_ = nullptr;
+            if (void *st = self->staging_) {
+                self->staging_ = nullptr;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 tt::com_release_safe(tt_d3d::unk(st));
             }
-            while (!private_.empty()) {
-                auto item = std::move(private_.back());
-                private_.pop_back();
+            while (!self->private_.empty()) {
+                auto *n = self->private_.back().second.detach();
+                self->private_.pop_back();
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                item.second.reset();
+                if (n) n->release();
             }
-            TtTexturePool *pl = pool_;
-            void *tx = tex_;
-            pool_ = nullptr;
-            tex_ = nullptr;
+            TtTexturePool *pl = self->pool_;
+            void *tx = self->tex_;
+            self->pool_ = nullptr;
+            self->tex_ = nullptr;
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (pl) pl->give_back(tx);
             else if (tx) tt::com_release_safe(tt_d3d::unk(tx));
             retry.end();
         }
-        if (D3D12Staging *s = d3d12_stg_) { d3d12_stg_ = nullptr; D3D12Staging::destroy(s); }
-        while (!private_.empty()) { (void)private_.back().second.detach(); private_.pop_back(); }
-        if (TtTexturePool *pl = pool_) { pool_ = nullptr; pl->unref(); }
-        tex_ = nullptr;
-        staging_ = nullptr;
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    DxgiBuffer(void *tex, UINT sub) : tex_(tex), sub_(sub) {}
+    ~DxgiBuffer()
+    {
         free(linear_buf_);
         linear_buf_ = nullptr;
         pthread_cond_destroy(&map_cv_);

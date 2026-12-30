@@ -690,19 +690,30 @@ public:
     HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        IMoniker *null_m = nullptr;
+        if (!tt_mem_writable(out, sizeof *out) || !tt_probe_poke_copy(out, &null_m, sizeof null_m)) return E_POINTER;
         if (!other) return E_INVALIDARG;
-        if (IsEqual(other) == S_OK) { AddRef(); *out = this; return MK_S_US_; }
+        if (IsEqual(other) == S_OK) {
+            AddRef();
+            IMoniker *self_m = static_cast<IMoniker *>(this);
+            if (!tt_probe_poke_copy(out, &self_m, sizeof self_m)) { Release(); return E_POINTER; }
+            return MK_S_US_;
+        }
         return MK_E_NOPREFIX_;
     }
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        IMoniker *null_m = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof *out) || !tt_probe_poke_copy(out, &null_m, sizeof null_m)) return E_POINTER;
         if (!other) return E_INVALIDARG;
+        IMoniker *rel = nullptr;
         /* Windows answers with the generic walk (MK_S_HIM: the other moniker) */
-        return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **, BOOL)>("ole32", "MonikerRelativePathTo")(this, other, out, TRUE);
+        HRESULT hr = api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **, BOOL)>("ole32", "MonikerRelativePathTo")(this, other, &rel, TRUE);
+        if (hr >= 0 && !tt_probe_poke_copy(out, &rel, sizeof rel)) {
+            tt::com_release_safe(rel);
+            return E_POINTER;
+        }
+        return hr;
     }
     HRESULT WINAPI GetDisplayName(IBindCtx *, IMoniker *, WCHAR **out) override
     {
@@ -6932,11 +6943,12 @@ static size_t dvtd_astr_cch(const BYTE *base, DWORD tdSize, WORD off)
 }
 static size_t dvtd_wstr_cch(const BYTE *base, DWORD tdSize, WORD off)
 {
-    if (!off || (size_t)off + 2 > tdSize) return 0;
+    if (!off || tdSize < (size_t)off + 2u) return 0;
+    size_t max_chars = ((size_t)tdSize - (size_t)off) / 2u;
     size_t n = 0;
-    while ((size_t)off + (n + 1) * 2 <= tdSize) {
+    while (n < max_chars) {
         WCHAR ch = 0;
-        memcpy(&ch, base + off + n * 2, 2);
+        memcpy(&ch, base + off + n * 2u, 2);
         if (!ch) break;
         n++;
     }

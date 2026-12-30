@@ -693,22 +693,21 @@ template <typename BoxT>
 static void drain_box_vec_elems(std::vector<BoxT> &v)
 {
     while (!v.empty()) {
-        BoxT it = std::move(v.back());
+        auto *n = v.back().detach();
         v.pop_back();
-        it.reset();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (n) n->release();
     }
 }
 template <typename BoxT>
 static void drain_box_vec(void *p)
 {
     auto *v = static_cast<std::vector<BoxT> *>(p);
-    if (!v) return;
-    if (!tt_unwind_ending) {
+    if (!v || tt_unwind_ending) return;
+    if (!v->empty()) {
         tt::UnwindUndo rearm(v, drain_box_vec<BoxT>);
         drain_box_vec_elems(*v);
         rearm.end();
-    } else {
-        for (auto &it : *v) (void)it.detach();
     }
     delete v;
 }
@@ -1080,12 +1079,31 @@ struct IEnumVARIANT_ : IUnknown {
 };
 
 class SimpleEnumVariantObj final : public tt::Com<SimpleEnumVariantObj, IEnumVARIANT_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<VarBox> items_;
     size_t idx_ = 0;
 public:
     explicit SimpleEnumVariantObj(std::vector<VarBox> items = {}, size_t idx = 0)
         : items_(std::move(items)), idx_(idx) {}
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SimpleEnumVariantObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            drain_box_vec_elems(self->items_);
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~SimpleEnumVariantObj() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -3055,6 +3073,7 @@ struct IWuAsyncJob_ : IDispatch {
 };
 
 class WuAsyncJobObj final : public tt::Com<WuAsyncJobObj, IWuAsyncJob_> {
+    LONG own_refs_ = 1;
     VarBox state_;
 public:
     explicit WuAsyncJobObj(VARIANT state)
@@ -3062,6 +3081,25 @@ public:
         VARIANT c; tt_VariantInit(&c);
         if (tt_VariantCopy(&c, &state) >= 0) state_ = adopt_var(c);
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<WuAsyncJobObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->state_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *vn = self->state_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); vn->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    ~WuAsyncJobObj() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
@@ -3088,6 +3126,7 @@ public:
 };
 
 class UpdateInstallerObj final : public tt::Com<UpdateInstallerObj, IUpdateInstaller_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string client_id_;
     VARIANT_BOOL forced_ = VARIANT_FALSE;
@@ -3096,6 +3135,25 @@ class UpdateInstallerObj final : public tt::Com<UpdateInstallerObj, IUpdateInsta
     ComBox<IUnknown> parent_win_;
     ComBox<IUnknown> updates_;
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<UpdateInstallerObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->parent_win_ || self->updates_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->parent_win_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->updates_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~UpdateInstallerObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -3432,12 +3490,31 @@ public:
 };
 
 class UpdateDownloaderObj final : public tt::Com<UpdateDownloaderObj, IUpdateDownloader_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string client_id_;
     VARIANT_BOOL forced_ = VARIANT_FALSE;
     LONG priority_ = 2;
     ComBox<IUnknown> updates_;
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<UpdateDownloaderObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->updates_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->updates_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~UpdateDownloaderObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -3526,10 +3603,29 @@ public:
 };
 
 class UpdateSessionObj final : public tt::Com<UpdateSessionObj, IUpdateSession_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string client_id_;
     ComBox<IUnknown> proxy_;
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<UpdateSessionObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->proxy_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->proxy_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~UpdateSessionObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -4317,12 +4413,36 @@ public:
 };
 
 class SingleEnumConnectionsObj final : public tt::Com<SingleEnumConnectionsObj, IEnumConnections_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::pair<DWORD, ComBox<IUnknown>>> items_;
     size_t idx_ = 0;
 public:
     explicit SingleEnumConnectionsObj(std::vector<std::pair<DWORD, ComBox<IUnknown>>> items, size_t idx = 0)
         : items_(std::move(items)), idx_(idx) {}
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SingleEnumConnectionsObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->items_.empty()) {
+                auto *n = self->items_.back().second.detach();
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~SingleEnumConnectionsObj() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -4433,6 +4553,7 @@ public:
 };
 
 class SingleEnumCPObj final : public tt::Com<SingleEnumCPObj, IEnumConnectionPoints_> {
+    LONG own_refs_ = 1;
     ComBox<IConnectionPoint_> cp_;
     bool done_ = false;
 public:
@@ -4440,6 +4561,25 @@ public:
     {
         if (cp) { cp->AddRef(); cp_ = adopt_com(cp); }
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SingleEnumCPObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->cp_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->cp_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    ~SingleEnumCPObj() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
@@ -4592,9 +4732,18 @@ class SingleCPCTearOff final : public IConnectionPointContainer_ {
 public:
     SingleCPCTearOff(Owner *o, const GUID &iid, const GUID *alt = nullptr)
         : owner_(o), iid_(iid), alt_iid_(alt ? *alt : GUID{}), has_alt_(alt != nullptr) {}
+    bool has_com() const noexcept { return !sinks_.empty(); }
+    void drain_com()
+    {
+        while (!sinks_.empty()) {
+            auto *n = sinks_.back().second.detach();
+            sinks_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+    }
     ~SingleCPCTearOff()
     {
-        sinks_.clear();
         pthread_mutex_destroy(&mu_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
@@ -4963,6 +5112,7 @@ public:
 class ADORecordsetObj;
 
 class ADOFieldObj final : public tt::Com<ADOFieldObj, Field_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string name_;
     LONG type_ = 0;
@@ -4983,6 +5133,25 @@ public:
                 ADORecordsetObj *rs = nullptr, ULONG_PTR col_ord = 0, size_t field_idx = 0)
         : name_(std::move(name)), type_(type), size_(sz), attrs_(attrs), prec_(prec), scale_(scale),
           col_ord_(col_ord), field_idx_(field_idx), rs_(rs) {}
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ADOFieldObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->value_ || self->fmt_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *vn = self->value_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); vn->release(); }
+            if (auto *fn = self->fmt_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); fn->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~ADOFieldObj() { pthread_mutex_destroy(&mu_); }
 
     void detach()
@@ -5347,12 +5516,31 @@ static bool ado_variant_to_index(const VARIANT *index, LONG *out)
 }
 
 class ADOFieldsObj final : public tt::Com<ADOFieldsObj, Fields_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<ComBox<ADOFieldObj>> items_;
     ADORecordsetObj *rs_ = nullptr; /* non-owning; cleared on Recordset dtor */
     SimpleSupportErrorInfoTearOff<ADOFieldsObj> sei_{ this };
 public:
     explicit ADOFieldsObj(ADORecordsetObj *rs = nullptr) : rs_(rs) {}
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ADOFieldsObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            drain_box_vec_elems(self->items_);
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~ADOFieldsObj() { pthread_mutex_destroy(&mu_); }
 
     void detach_owner()
@@ -5555,9 +5743,28 @@ public:
 };
 
 class ADOParametersObj final : public tt::Com<ADOParametersObj, Parameters_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<ComBox<_Parameter_>> items_;
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ADOParametersObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            drain_box_vec_elems(self->items_);
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~ADOParametersObj() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -5759,6 +5966,7 @@ static bool ado_compare_variant(const VARIANT &row_v, const VARIANT &find_v, DWO
 /* Wraps an OLE DB provider rowset for ADORecordsetConstruction::get_Rowset, adding
  * IRowsetExactScroll / IRowsetFind emulation while delegating IColumnsInfo/IRowsetInfo directly. */
 class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExactScroll_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     ComBox<IUnknown> inner_;
     ULONG_PTR bm_acc_ = 0;
@@ -6114,18 +6322,41 @@ public:
             inner_ = adopt_com(inner);
         }
     }
-    ~ADORowsetWrapperObj()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (bm_acc_ && inner_ && inner_->ptr) {
-            tt::CallRefs refs;
-            if (IAccessor_ *ia = qi_guest<IAccessor_>(inner_->ptr, IID_IAccessor_, {6})) {
-                hold_com_safe(refs, ia);
-                { tt::AppCall app; ia->ReleaseAccessor(bm_acc_, nullptr); }
+        auto *self = static_cast<ADORowsetWrapperObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->bm_acc_ || self->inner_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (self->bm_acc_) {
+                ULONG_PTR bm = self->bm_acc_;
+                self->bm_acc_ = 0;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (self->inner_ && self->inner_->ptr) {
+                    if (IAccessor_ *ia = qi_guest<IAccessor_>(self->inner_->ptr, IID_IAccessor_, {6})) {
+                        tt::UnwindUndo ia_u(ia, [](void *q) { if (q && !tt_unwind_ending) tt::com_release_safe(static_cast<IAccessor_ *>(q)); });
+                        { tt::AppCall app; ia->ReleaseAccessor(bm, nullptr); }
+                        ia_u.end();
+                        tt::com_release_safe(ia);
+                    }
+                }
             }
-            bm_acc_ = 0;
+            if (auto *in = self->inner_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                in->release();
+            }
+            retry.end();
         }
-        pthread_mutex_destroy(&mu_);
+        delete self;
     }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    ~ADORowsetWrapperObj() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
@@ -6948,11 +7179,85 @@ class ADORecordsetObj final : public _Recordset_ {
     }
     P4PersistStreamTearOff<ADORecordsetObj, &CLSID_ADORecordset_> persist_stm_{ this };
 public:
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ADORecordsetObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->fields_ && self->fields_->ptr) self->fields_->ptr->detach_owner();
+        tt::UnwindUndo retry(self, destroy);
+        IUnknown *raw = self->raw_rowset_ ? self->raw_rowset_->ptr : nullptr;
+        if (raw) {
+            if (self->has_cur_row_ && self->cur_hrow_) {
+                ULONG_PTR hrow = self->cur_hrow_;
+                self->cur_hrow_ = 0;
+                self->has_cur_row_ = false;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (IRowset_ *rs = qi_guest<IRowset_>(raw, IID_IRowset_, {6})) {
+                    tt::UnwindUndo rs_u(rs, [](void *q) { if (q && !tt_unwind_ending) tt::com_release_safe(static_cast<IRowset_ *>(q)); });
+                    GuestBuf hg;
+                    if (auto *ph = static_cast<ULONG_PTR *>(hg.alloc(sizeof(ULONG_PTR), false))) {
+                        *ph = hrow;
+                        tt::AppCall app;
+                        rs->ReleaseRows(1, ph, nullptr, nullptr, nullptr);
+                    }
+                    rs_u.end();
+                    tt::com_release_safe(rs);
+                }
+            } else {
+                self->has_cur_row_ = false;
+                self->cur_hrow_ = 0;
+            }
+            if (ULONG_PTR bm = self->bm_acc_) {
+                self->bm_acc_ = 0;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                release_one_accessor(raw, bm);
+            }
+            while (!self->read_accs_.empty()) {
+                auto it = self->read_accs_.begin();
+                ULONG_PTR acc = it->second;
+                self->read_accs_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                release_one_accessor(raw, acc);
+            }
+            while (!self->write_accs_.empty()) {
+                auto it = self->write_accs_.begin();
+                ULONG_PTR acc = it->second;
+                self->write_accs_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                release_one_accessor(raw, acc);
+            }
+            if (ULONG_PTR sk = self->seek_acc_) {
+                self->seek_acc_ = 0;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                release_one_accessor(raw, sk);
+            }
+            if (ULONG_PTR ch = self->filter_chapter_) {
+                self->filter_chapter_ = 0;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (IChapteredRowset_ *cr = qi_guest<IChapteredRowset_>(raw, IID_IChapteredRowset_, {4})) {
+                    tt::UnwindUndo cr_u(cr, [](void *q) { if (q && !tt_unwind_ending) tt::com_release_safe(static_cast<IChapteredRowset_ *>(q)); });
+                    { tt::AppCall app; cr->ReleaseChapter(ch, nullptr); }
+                    cr_u.end();
+                    tt::com_release_safe(cr);
+                }
+            }
+        }
+        if (auto *n = self->source_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->filter_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->active_conn_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->data_src_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->wrapped_rowset_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->raw_rowset_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->row_pos_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->fields_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) destroy(this);
         return (ULONG)r;
     }
     bool try_addref()
@@ -6966,13 +7271,6 @@ public:
     }
     ~ADORecordsetObj()
     {
-        if (fields_ && fields_->ptr) fields_->ptr->detach_owner();
-        cleanup_rowset_out_of_lock(raw_rowset_ ? raw_rowset_->ptr : nullptr, cur_hrow_, has_cur_row_, filter_chapter_, bm_acc_,
-                                   read_accs_, write_accs_, seek_acc_);
-        bm_acc_ = 0;
-        seek_acc_ = 0;
-        has_cur_row_ = false;
-        filter_chapter_ = 0;
         pthread_mutex_destroy(&mu_);
     }
 
@@ -8976,6 +9274,7 @@ void ADOFieldsObj::lazy_load_columns()
 }
 
 class ADOParameterObj final : public tt::Com<ADOParameterObj, _Parameter_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string name_;
     VarBox value_;
@@ -8986,6 +9285,27 @@ class ADOParameterObj final : public tt::Com<ADOParameterObj, _Parameter_> {
     ADO_LONGPTR_ size_ = 0;
     LONG attrs_ = 0;
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ADOParameterObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->value_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *vn = self->value_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                vn->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~ADOParameterObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -9238,15 +9558,34 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
     LONG mode_ = 0;
     LONG state_ = 0; /* adStateClosed */
     LONG tx_level_ = 0;
+    LONG own_refs_ = 1;
     UnkNode *dso_ = nullptr, *session_ = nullptr;
     ConstructionTearOff constr_{ this };
     SingleCPCTearOff<ADOConnectionObj> cpc_{ this, DIID_ConnectionEvents_, &IID_ConnectionEventsVt_ };
     SimpleSupportErrorInfoTearOff<ADOConnectionObj> sei_{ this };
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ADOConnectionObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->dso_ || self->session_ || self->cpc_.has_com()) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *d = self->dso_) { self->dso_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d->unpin(); }
+            if (auto *s = self->session_) { self->session_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); s->unpin(); }
+            self->cpc_.drain_com();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~ADOConnectionObj()
     {
-        if (dso_) { dso_->unpin(); dso_ = nullptr; }
-        if (session_) { session_->unpin(); session_ = nullptr; }
         pthread_mutex_destroy(&mu_);
     }
 
@@ -9490,6 +9829,7 @@ class ADOCommandObj final : public tt::Com<ADOCommandObj, _Command_> {
             return S_OK;
         }
     };
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     ComBox<_Connection_> active_conn_;
     ComBox<IUnknown> cmd_stream_;
@@ -9505,6 +9845,27 @@ class ADOCommandObj final : public tt::Com<ADOCommandObj, _Command_> {
     ComBox<ADOParametersObj> params_;
     ConstructionTearOff construction_to_{ this };
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ADOCommandObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->active_conn_ || self->cmd_stream_ || self->oledb_cmd_ || self->params_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->active_conn_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->cmd_stream_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->oledb_cmd_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->params_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~ADOCommandObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -9737,6 +10098,7 @@ public:
 };
 
 class ADORecordObj final : public tt::Com<ADORecordObj, _Record_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     LONG state_ = 0;
     LONG mode_ = 0;
@@ -9744,6 +10106,26 @@ class ADORecordObj final : public tt::Com<ADORecordObj, _Record_> {
     VarBox source_;
     ComBox<ADOFieldsObj> fields_;
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ADORecordObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->active_conn_ || self->source_ || self->fields_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->active_conn_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->source_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->fields_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~ADORecordObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -12591,13 +12973,11 @@ class ExtendedErrorInfoObj final : public tt::Com<ExtendedErrorInfoObj, IErrorRe
         static void destroy_raw(void *p)
         {
             auto *rp = static_cast<RecParams *>(p);
-            if (!rp) return;
-            if (!tt_unwind_ending) {
+            if (!rp || tt_unwind_ending) return;
+            if (!rp->args.empty()) {
                 tt::UnwindUndo retry(rp, destroy_raw, false, true);
                 drain_box_vec_elems(rp->args);
                 retry.end();
-            } else {
-                for (auto &it : rp->args) (void)it.detach();
             }
             delete rp;
         }
@@ -12609,6 +12989,7 @@ class ExtendedErrorInfoObj final : public tt::Com<ExtendedErrorInfoObj, IErrorRe
         ComBox<IUnknown> custom;
         SharedBox<RecParams> params;
     };
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<Rec> recs_;
 
@@ -12627,12 +13008,34 @@ class ExtendedErrorInfoObj final : public tt::Com<ExtendedErrorInfoObj, IErrorRe
     };
 
     class RecordErrInfoObj final : public tt::Com<RecordErrInfoObj, IErrorInfo_> {
+        LONG own_refs_ = 1;
         ComBox<ExtendedErrorInfoObj> owner_;
         ULONG rec_num_;
     public:
         RecordErrInfoObj(ExtendedErrorInfoObj *o, ULONG rec_num) : rec_num_(rec_num)
         {
             if (o) { o->AddRef(); owner_ = adopt_com(o); }
+        }
+        [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+        {
+            auto *self = static_cast<RecordErrInfoObj *>(p);
+            if (!self || tt_unwind_ending) return;
+            if (self->owner_) {
+                tt::UnwindUndo retry(self, destroy);
+                if (auto *on = self->owner_.detach()) {
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    on->release();
+                }
+                retry.end();
+            }
+            delete self;
+        }
+        ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+        {
+            LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(!r, 0)) destroy(this);
+            return (ULONG)r;
         }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
@@ -12668,6 +13071,36 @@ class ExtendedErrorInfoObj final : public tt::Com<ExtendedErrorInfoObj, IErrorRe
 
     ErrInfoTearOff errinfo_{ this };
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ExtendedErrorInfoObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->recs_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->recs_.empty()) {
+                auto &r = self->recs_.back();
+                if (auto *cn = r.custom.detach()) {
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    cn->release();
+                }
+                if (RecParams *rp = r.params.detach()) {
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (__atomic_sub_fetch(&rp->sb_refs_, 1, __ATOMIC_ACQ_REL) == 0)
+                        RecParams::destroy_raw(rp);
+                }
+                self->recs_.pop_back();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~ExtendedErrorInfoObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT get_record_guid(ULONG ulRecordNum, GUID *g)
@@ -12922,6 +13355,7 @@ public:
 };
 
 class RowPositionObj final : public tt::Com<RowPositionObj, IRowPosition_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     ComBox<IUnknown> rowset_;
     HCHAPTER_ chapter_ = 0;
@@ -12929,6 +13363,25 @@ class RowPositionObj final : public tt::Com<RowPositionObj, IRowPosition_> {
     DWORD flags_ = 1; /* DBPOSITION_NOROW */
     SingleCPCTearOff<RowPositionObj> cpc_{ this, IID_IRowPositionChange_ };
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<RowPositionObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->rowset_ || self->cpc_.has_com()) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->rowset_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            self->cpc_.drain_com();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~RowPositionObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -13023,6 +13476,7 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
         }
     }
 
+    LONG own_refs_ = 1;
     bool initialized_ = false;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     VarBox prop_vals_[kDbInitCount];
@@ -13414,6 +13868,27 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
     PropsTearOff props_{ this };
     PersistTearOff persist_{ this };
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<MsdasqlObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        for (ULONG i = 0; i < kDbInitCount; i++) {
+            if (auto *vn = self->prop_vals_[i].detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                vn->release();
+            }
+        }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~MsdasqlObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -13801,10 +14276,29 @@ class DHTMLEditObj final : public tt::Com<DHTMLEditObj, IDHTMLEdit_> {
     DWORD sb_appearance_ = 1;
     LONG snap_x_ = 50;
     LONG snap_y_ = 50;
+    LONG own_refs_ = 1;
     ComBox<IUnknown> dom_;
     ObjectSafetyTearOff<DHTMLEditObj> safety_{ this };
 public:
     explicit DHTMLEditObj(bool is_edit) : is_edit_(is_edit) {}
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DHTMLEditObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->dom_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->dom_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~DHTMLEditObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -14050,6 +14544,7 @@ struct IPropertyStore_ : IUnknown {
 };
 
 class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
+    LONG own_refs_ = 1;
     DWORD num_in_;
     DWORD num_out_;
     bool has_prop_store_;
@@ -14062,7 +14557,16 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
     struct PropHolder {
         LONG sb_refs_ = 1;
         PROPVARIANT val{};
-        ~PropHolder() { clear_pv(&val); }
+        ~PropHolder() { if (val.vt != VT_EMPTY && !tt_unwind_ending) clear_pv(&val); }
+        static void release_raw(PropHolder *h)
+        {
+            if (h && __atomic_sub_fetch(&h->sb_refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+                PROPVARIANT pv = h->val;
+                h->val.vt = VT_EMPTY;
+                delete h;
+                if (!tt_unwind_ending) clear_pv(&pv);
+            }
+        }
     };
     struct StoredProp {
         PROPERTYKEY key{};
@@ -14673,9 +15177,34 @@ public:
     {
         if (has_prop_store_) init_aec_props();
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<GenericDmoMftObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        drain_box_vec_elems(self->mft_in_types_);
+        drain_box_vec_elems(self->mft_out_types_);
+        if (auto *n = self->mft_attrs_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        drain_box_vec_elems(self->mft_in_attrs_);
+        drain_box_vec_elems(self->mft_out_attrs_);
+        while (!self->props_.empty()) {
+            PropHolder *h = self->props_.back().val.detach();
+            self->props_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            PropHolder::release_raw(h);
+        }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~GenericDmoMftObj()
     {
-        props_.clear();
         pthread_mutex_destroy(&mu_);
     }
 
@@ -15169,6 +15698,7 @@ public:
 };
 
 class RealTimeStylusObj final : public tt::Com<RealTimeStylusObj, IRealTimeStylus_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     BOOL enabled_ = FALSE;
     ULONG_PTR hwnd_ = 0;
@@ -15178,6 +15708,29 @@ class RealTimeStylusObj final : public tt::Com<RealTimeStylusObj, IRealTimeStylu
     ComBox<IRealTimeStylus_> child_rts_;
     std::vector<GUID> packet_props_;
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<RealTimeStylusObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->sync_plugins_.empty() || !self->async_plugins_.empty() || self->child_rts_) {
+            tt::UnwindUndo retry(self, destroy);
+            drain_box_vec_elems(self->sync_plugins_);
+            drain_box_vec_elems(self->async_plugins_);
+            if (auto *cn = self->child_rts_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                cn->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~RealTimeStylusObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -15841,16 +16394,22 @@ public:
         pthread_mutex_unlock(&mu_);
         return v;
     }
+    bool has_com() const noexcept { return (bool)cb_iface_ || (bool)sink_; }
+    void drain_com()
+    {
+        if (auto *cn = cb_iface_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            cn->release();
+        }
+        if (auto *sn = sink_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            sn->release();
+        }
+    }
     ~SpEventQueue()
     {
-        if (ev_) {
-            tt::Ref cur = tt::handle(ev_, TT_OBJ_EVENT);
-            if (cur && cur.get() == ev_obj_.get()) {
-                cur = tt::Ref();
-                using fn_ch = BOOL (WINAPI *)(HANDLE);
-                if (auto fn = lookup_fn<fn_ch>("kernel32", "CloseHandle")) fn(ev_);
-            }
-        }
+        if (ev_ && ev_obj_) tt_handle_close_if(ev_, ev_obj_.get());
+        ev_ = nullptr;
         ev_obj_ = tt::Ref();
         pthread_mutex_destroy(&mu_);
     }
@@ -15928,10 +16487,7 @@ public:
             mode_ = Mode::Win32Ev;
             if (!queue_.empty() && ev_obj_) tt_event_set(ev_obj_.get());
             pthread_mutex_unlock(&mu_);
-            if (drop) {
-                using fn_ch = BOOL (WINAPI *)(HANDLE);
-                if (auto ch = lookup_fn<fn_ch>("kernel32", "CloseHandle")) ch(drop);
-            }
+            if (drop && obj) tt_handle_close_if(drop, obj.get());
             return h ? S_OK : E_OUTOFMEMORY;
         }
         ComBox<IUnknown> old_s, old_c;
@@ -17230,12 +17786,31 @@ public:
 };
 
 class SpTokensEnumVariantObj final : public tt::Com<SpTokensEnumVariantObj, IEnumVARIANT_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<ComBox<ISpObjectToken_>> tokens_;
     ULONG pos_ = 0;
 public:
     explicit SpTokensEnumVariantObj(std::vector<ComBox<ISpObjectToken_>> toks, ULONG pos = 0)
         : tokens_(std::move(toks)), pos_(pos) {}
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SpTokensEnumVariantObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->tokens_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            drain_box_vec_elems(self->tokens_);
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~SpTokensEnumVariantObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -17351,6 +17926,7 @@ public:
 };
 
 class SpObjectTokenEnumObj final : public tt::Com<SpObjectTokenEnumObj, ISpObjectTokenEnumBuilder_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     bool initialized_ = false;
     std::u16string req_attribs_;
@@ -17471,6 +18047,24 @@ class SpObjectTokenEnumObj final : public tt::Com<SpObjectTokenEnumObj, ISpObjec
     bool expose_disp_ = true;
 public:
     explicit SpObjectTokenEnumObj(bool expose_disp = true) : expose_disp_(expose_disp) {}
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SpObjectTokenEnumObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->tokens_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            drain_box_vec_elems(self->tokens_);
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~SpObjectTokenEnumObj() { pthread_mutex_destroy(&mu_); }
 
     void mark_initialized()
@@ -17848,12 +18442,32 @@ struct ISpeechObjectTokenCategory_ : IDispatch {
 };
 
 class SpeechDataKeyObj final : public tt::Com<SpeechDataKeyObj, ISpeechDataKey_> {
+    LONG own_refs_ = 1;
     ComBox<ISpDataKey_> inner_;
 public:
     explicit SpeechDataKeyObj(ISpDataKey_ *dk)
     {
         if (dk) { { tt::AppCall app; dk->AddRef(); } inner_ = adopt_com(dk); }
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SpeechDataKeyObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->inner_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->inner_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    ~SpeechDataKeyObj() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
@@ -18854,6 +19468,22 @@ class SpResourceManagerObj final : public tt::Com<SpResourceManagerObj, ISpResou
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::pair<GUID, ComBox<IUnknown>>> objs_;
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SpResourceManagerObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->objs_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->objs_.empty()) {
+                auto *n = self->objs_.back().second.detach();
+                self->objs_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
     ~SpResourceManagerObj() { pthread_mutex_destroy(&mu_); }
 
     void addref_locked() { ++sref_; }
@@ -18870,7 +19500,7 @@ public:
         ULONG r = (ULONG)(--sref_);
         if (r == 0 && g_sp_rm == this) g_sp_rm = nullptr;
         pthread_mutex_unlock(&g_sp_rm_mu);
-        if (r == 0) delete this;
+        if (r == 0) destroy(this);
         return r;
     }
 
@@ -19051,6 +19681,7 @@ public:
 };
 
 class SpStreamObj final : public tt::LiveCom<SpStreamObj, ISpStream_> {
+    LONG own_refs_ = 1;
     enum class State { Uninitialized, Open, Closed };
     bool is_file_stream_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -19121,6 +19752,34 @@ class SpStreamObj final : public tt::LiveCom<SpStreamObj, ISpStream_> {
     SpeechFileTearOff file_disp_{ this };
 public:
     explicit SpStreamObj(bool is_file) : is_file_stream_(is_file) {}
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SpStreamObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unreg();
+        if (self->base_stream_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->base_stream_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~SpStreamObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -19531,6 +20190,7 @@ public:
 };
 
 class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
     bool is_in_ = false;
@@ -19579,10 +20239,7 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
             drop = created;
         }
         pthread_mutex_unlock(&mu_);
-        if (drop) {
-            typedef BOOL (WINAPI *ch_fn)(HANDLE);
-            if (auto ch = lookup_fn<ch_fn>("kernel32", "CloseHandle")) ch(drop);
-        }
+        if (drop && obj) tt_handle_close_if(drop, obj.get());
         return ev;
     }
     static void *timer_main(void *arg)
@@ -19699,6 +20356,28 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
     P4NullDispatchTearOff<SpMMAudioObj> disp_{ this };
 public:
     explicit SpMMAudioObj(bool is_in = false) : is_in_(is_in) {}
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SpMMAudioObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->token_ || self->evq_.has_com()) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *tn = self->token_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tn->release();
+            }
+            self->evq_.drain_com();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~SpMMAudioObj()
     {
         pthread_mutex_lock(&mu_);
@@ -19709,15 +20388,7 @@ public:
         pthread_cond_signal(&cv_);
         pthread_mutex_unlock(&mu_);
         if (joined) pthread_join(timer_th_, nullptr);
-        if (ev) {
-            /* Only close if the slot still refers to our event (guest may have closed/reused it). */
-            tt::Ref cur = tt::handle(ev, TT_OBJ_EVENT);
-            if (cur && cur.get() == event_obj_.get()) {
-                cur = tt::Ref();
-                typedef BOOL (WINAPI *ch_fn)(HANDLE);
-                if (auto fn = lookup_fn<ch_fn>("kernel32", "CloseHandle")) fn(ev);
-            }
-        }
+        if (ev && event_obj_) tt_handle_close_if(ev, event_obj_.get());
         event_obj_ = tt::Ref();
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&mu_);
@@ -19959,6 +20630,7 @@ static void retire_sp_job(SpRetiredJobNode *j)
 }
 
 class SpTTSEngineSiteObj final : public tt::Com<SpTTSEngineSiteObj, ISpTTSEngineSite_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     DWORD actions_ = 0xCu; /* SPVES_CONTINUE | SPVES_RATE | SPVES_VOLUME */
     LONG rate_ = 0;
@@ -19980,6 +20652,24 @@ public:
         : rate_(rate), volume_(vol), stream_(std::move(stm)), cancel_(std::move(cancel)),
           in_rate_(in_rate ? in_rate : 22050), out_rate_(out_rate ? out_rate : 22050),
           in_bps_(in_bps ? in_bps : 44100), resample_pcm16_(resample_pcm16), pace_audio_(pace_audio) {}
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SpTTSEngineSiteObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->stream_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->stream_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~SpTTSEngineSiteObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -20465,11 +21155,25 @@ class SpVoiceObj final : public ISpVoice_ {
     ComBox<ISpObjectToken_> out_tok_;
     ComBox<ISpStreamFormat_> out_stream_;
 
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SpVoiceObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->voice_tok_ || self->out_tok_ || self->out_stream_ || self->evq_.has_com()) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *vn = self->voice_tok_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); vn->release(); }
+            if (auto *on = self->out_tok_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); on->release(); }
+            if (auto *sn = self->out_stream_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); sn->release(); }
+            self->evq_.drain_com();
+            retry.end();
+        }
+        delete self;
+    }
     void add_life_ref() { life_refs_.fetch_add(1, std::memory_order_acq_rel); }
     void drop_life_ref()
     {
         if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
-            delete this;
+            destroy(this);
     }
     /* Host-only drop for at_end=true undos: never runs ~SpVoiceObj()/guest COM Release on terminator thread. */
     void drop_life_ref_if_not_last()
@@ -21358,19 +22062,16 @@ class SpVoiceObj final : public ISpVoice_ {
     ConnPtContainerTearOff cpc_{ this };
     void teardown()
     {
-        ComBox<ISpObjectToken_> drop_v, drop_o;
-        ComBox<ISpStreamFormat_> drop_s;
+        ComBoxPin<ISpObjectToken_> drop_v, drop_o;
+        ComBoxPin<ISpStreamFormat_> drop_s;
         { tt::ScopedLock lk(mu_); dead_ = true; }
         {
             std::optional<tt::ScopedLock> lk;
             lock_until_idle(lk, true);
-            drop_v = std::move(voice_tok_);
-            drop_o = std::move(out_tok_);
-            drop_s = std::move(out_stream_);
+            drop_v.set(std::move(voice_tok_));
+            drop_o.set(std::move(out_tok_));
+            drop_s.set(std::move(out_stream_));
         }
-        drop_v.reset();
-        drop_o.reset();
-        drop_s.reset();
     }
 public:
     ~SpVoiceObj()
@@ -21381,9 +22082,6 @@ public:
             if (ch) ch(worker_);
             worker_ = nullptr;
         }
-        voice_tok_.reset();
-        out_tok_.reset();
-        out_stream_.reset();
         mta_.reset();
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&mu_);
@@ -21394,7 +22092,9 @@ public:
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
+            tt::UnwindUndo life_u(this, undo_life_ref);
             teardown();
+            life_u.end();
             drop_life_ref();
         }
         return (ULONG)r;
@@ -21665,7 +22365,7 @@ public:
                     pthread_cond_broadcast(&cv_);
                 }
                 SpeakJob::drop_raw(job);
-                if (destroy_self) delete this;
+                if (destroy_self) destroy(this);
                 return E_OUTOFMEMORY;
             }
             auto gtid = lookup_fn<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId");
@@ -21688,7 +22388,7 @@ public:
                 destroy_self = (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1);
                 pthread_cond_broadcast(&cv_);
             }
-            if (destroy_self) delete this;
+            if (destroy_self) destroy(this);
             if (stale_h) {
                 auto wfso = lookup_fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
                 auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
@@ -21831,6 +22531,7 @@ struct ISpRecoContext_ : ISpEventSource_ {
 };
 
 class SpRecoContextObj final : public tt::Com<SpRecoContextObj, ISpRecoContext_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     ComBox<ISpRecognizer_> reco_;
     ComBox<ISpVoice_> voice_;
@@ -21845,6 +22546,26 @@ public:
     explicit SpRecoContextObj(ISpRecognizer_ *r)
     {
         if (r) { { tt::AppCall app; r->AddRef(); } reco_ = adopt_com(r); }
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SpRecoContextObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->reco_ || self->voice_ || self->evq_.has_com()) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *rn = self->reco_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); rn->release(); }
+            if (auto *vn = self->voice_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); vn->release(); }
+            self->evq_.drain_com();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
     }
     ~SpRecoContextObj()
     {
@@ -22029,6 +22750,7 @@ public:
 };
 
 class SpSharedRecognizerObj final : public tt::Com<SpSharedRecognizerObj, ISpRecognizer_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     DWORD reco_state_ = 1; /* SPRST_ACTIVE */
     ComBox<ISpObjectToken_> reco_tok_;
@@ -22039,6 +22761,27 @@ class SpSharedRecognizerObj final : public tt::Com<SpSharedRecognizerObj, ISpRec
     std::vector<std::pair<std::u16string, std::u16string>> str_props_;
     P4NullDispatchTearOff<SpSharedRecognizerObj> disp_{ this };
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SpSharedRecognizerObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->reco_tok_ || self->profile_tok_ || self->in_tok_ || self->in_stream_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->reco_tok_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->profile_tok_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->in_tok_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            if (auto *n = self->in_stream_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~SpSharedRecognizerObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -22237,6 +22980,7 @@ public:
 };
 
 class TTSEngineComObj final : public tt::Com<TTSEngineComObj, ISpTTSEngine_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     ComBox<ISpObjectToken_> token_;
 
@@ -22275,6 +23019,24 @@ class TTSEngineComObj final : public tt::Com<TTSEngineComObj, ISpTTSEngine_> {
 
     WithTokTearOff with_tok_{ this };
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TTSEngineComObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->token_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->token_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     ~TTSEngineComObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

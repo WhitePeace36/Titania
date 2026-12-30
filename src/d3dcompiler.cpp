@@ -613,11 +613,19 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
         uint8_t src_rmask = 0;
         bool src_clobbered = false;
     };
-    std::vector<NegDef> defs((size_t)max_temp * 4u);
+    std::vector<NegDef> defs;
+    size_t defs_n = 0;
+    if (!tt::checked_mul((size_t)max_temp, (size_t)4u, &defs_n) || !tt::try_vec_grow(defs, defs_n)) return;
+    defs.resize(defs_n);
     auto def_at = [&](uint32_t r, int c) -> NegDef & { return defs[(size_t)r * 4u + (size_t)c]; };
-    std::vector<uint8_t> ineg_other_use(insts.size(), 0);
-    std::vector<std::vector<uint32_t>> repl(insts.size());
-    std::vector<bool> replaced(insts.size(), false);
+    std::vector<uint8_t> ineg_other_use;
+    std::vector<std::vector<uint32_t>> repl;
+    std::vector<uint8_t> replaced;
+    if (!tt::try_vec_grow(ineg_other_use, insts.size()) || !tt::try_vec_grow(repl, insts.size()) ||
+        !tt::try_vec_grow(replaced, insts.size())) return;
+    ineg_other_use.resize(insts.size(), 0);
+    repl.resize(insts.size());
+    replaced.resize(insts.size(), 0);
     bool changed = false;
 
     for (size_t ii = 0; ii < insts.size(); ii++) {
@@ -664,20 +672,22 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
                     if (!used_before && !used_after) {
                         /* Case A: turn `ineg rD, src` -> `utof/itof rD, src`, and `utof/itof[_sat] dst, rD` -> `mov[_sat] dst, -rD` */
                         std::vector<uint32_t> nwords_new;
-                        nwords_new.reserve(nin.len);
+                        if (!tt::try_vec_grow(nwords_new, nin.len)) return;
                         nwords_new.push_back((nin.tok & ~0x7ffu) | in.opc);
                         for (uint32_t w = 1; w < nin.len; w++) nwords_new.push_back(rd_w(nin.pos + w));
-                        repl[(size_t)ni] = std::move(nwords_new);
-                        replaced[(size_t)ni] = true;
 
                         std::vector<uint32_t> iwords_new;
+                        size_t ineed = (size_t)3u + (size_t)dst.len + (src.len > 1u ? (size_t)(src.len - 1u) : 0u);
+                        if (!tt::try_vec_grow(iwords_new, ineed)) return;
                         iwords_new.push_back(((in.len + 1u) << 24) | sat | 0x36u /* MOV */);
                         for (uint32_t w = 0; w < dst.len; w++) iwords_new.push_back(rd_w(dst.off + w));
                         iwords_new.push_back(src.tok | 0x80000000u);
                         iwords_new.push_back(0x00000041u /* EXT_OPERAND_MODIFIER | NEG */);
                         for (uint32_t w = 1; w < src.len; w++) iwords_new.push_back(rd_w(src.off + w));
+                        repl[(size_t)ni] = std::move(nwords_new);
+                        replaced[(size_t)ni] = 1;
                         repl[ii] = std::move(iwords_new);
-                        replaced[ii] = true;
+                        replaced[ii] = 1;
                         changed = true;
                         matched_tof = true;
                     } else if (dst.type == 0 /* TEMP */ && dst.dim == 1 && dst.reg < max_temp) {
@@ -704,6 +714,8 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
                                 new_stok = (nsrc.tok & ~0xffcu) | (1u << 2 /* SWIZZLE */) | (swiz << 4);
                             }
                             uint32_t ulen = 1u + dst.len + nsrc.len;
+                            size_t b1_need = (size_t)8u + (size_t)dst.len + (nsrc.len > 1u ? (size_t)(nsrc.len - 1u) : 0u);
+                            if (!tt::try_vec_grow(iwords_new, b1_need)) return;
                             iwords_new.push_back((ulen << 24) | in.opc);
                             for (uint32_t w = 0; w < dst.len; w++) iwords_new.push_back(rd_w(dst.off + w));
                             iwords_new.push_back(new_stok);
@@ -712,6 +724,8 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
                         } else {
                             /* Case B2: nsrc clobbered/mutable; recover exact x = ineg(ineg(x)) from rD, convert, then float-negate */
                             uint32_t ilen2 = 1u + dst.len + src.len;
+                            size_t b2_need = (size_t)12u + (size_t)dst.len + (size_t)src.len;
+                            if (!tt::try_vec_grow(iwords_new, b2_need)) return;
                             iwords_new.push_back((ilen2 << 24) | 0x28u /* INEG */);
                             for (uint32_t w = 0; w < dst.len; w++) iwords_new.push_back(rd_w(dst.off + w));
                             for (uint32_t w = 0; w < src.len; w++) iwords_new.push_back(rd_w(src.off + w));
@@ -723,7 +737,7 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
                             make_self_neg_mov(dst, sat, iwords_new);
                         }
                         repl[ii] = std::move(iwords_new);
-                        replaced[ii] = true;
+                        replaced[ii] = 1;
                         changed = true;
                         matched_tof = true;
                     }
@@ -773,8 +787,13 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
     }
     if (!changed) return;
 
+    size_t total_out = 2u;
+    for (size_t ii = 0; ii < insts.size(); ii++) {
+        size_t add = replaced[ii] ? repl[ii].size() : (size_t)insts[ii].len;
+        if (!tt::checked_add(total_out, add, &total_out)) return;
+    }
     std::vector<uint32_t> out_words;
-    out_words.reserve(prog_words + 32);
+    if (total_out > UINT32_MAX / 4u || !tt::try_vec_grow(out_words, total_out)) return;
     out_words.push_back(rd_w(0));
     out_words.push_back(0); /* updated below */
     for (size_t ii = 0; ii < insts.size(); ii++) {

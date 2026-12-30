@@ -473,6 +473,7 @@ bool Reader::parse()
     L.dispatch_href = i32(0x4C);
     if (varflags & 0x100) L.helpdll = string(i32(0x54));
     if (bad || !L.name) return false;
+    if (!tt::try_vec_grow(L.types, (size_t)ntypes)) return false;
     L.types.resize((size_t)ntypes);
     for (int i = 0; i < ntypes; i++) if (!type(i, L.types[(size_t)i]) || bad) return false;
     return true;
