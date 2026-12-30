@@ -2316,15 +2316,12 @@ void Device::fx_charge(double fetches, size_t bytes)
 {
     if (fx_work + fetches > WORK_PER_SUBMIT || fx_bytes > MAX_PENDING || bytes > MAX_PENDING - fx_bytes) {
         submit();
-        AddRef();
-        tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+        tt::SelfPin<ID2D1Device7> self_pin(static_cast<ID2D1Device7 *>(this));
         {
             FUnlock unl(factory);
             OwnCtxLock cl(this);
             d3d::flush(ctx);   /* a submission of its own on the GPU, not one with what comes next */
         }
-        self_u.end();
-        Release();
     }
     fx_work += fetches;
     fx_bytes = bytes > SIZE_MAX - fx_bytes ? SIZE_MAX : fx_bytes + bytes;

@@ -1067,9 +1067,8 @@ HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
     size_t n = al(sizeof(TYPEATTR)) + td_extra(t->alias);
     TYPEATTR *a = (TYPEATTR *)xalloc(n);
     if (!a) return E_OUTOFMEMORY;
+    tt::SelfPin<TypeInfoImpl> self_pin(this);
     tt::UnwindUndo a_undo(a, tt_heap_free);
-    AddRef();
-    tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<TypeInfoImpl *>(p)->Release(); });
     a->guid = t->guid; a->lcid = lib->L.lcid; a->memidConstructor = a->memidDestructor = MEMBERID_NIL;
     a->cbSizeInstance = t->size; a->typekind = kind;
     a->cFuncs = (WORD)nfuncs(); a->cVars = (WORD)t->vars.size();
@@ -1140,13 +1139,9 @@ HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
     if (!tt_poke(out, a)) {
         a_undo.end();
         tt_heap_free(a);
-        self_undo.end();
-        Release();
         return E_POINTER;
     }
     a_undo.end();
-    self_undo.end();
-    Release();
     return S_OK;
 }
 HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)

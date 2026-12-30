@@ -911,12 +911,10 @@ struct RtWorkThunk_ {
 
 static WINAPI DWORD rt_work_trampoline(PVOID param)
 {
-    tt_nosuspend_enter();
     RtWorkThunk_ *t = (RtWorkThunk_ *)param;
     RT_WORKERFUNCTION_ fn = t->fn;
     PVOID ctx = t->ctx;
     delete t;
-    tt_nosuspend_leave();
     fn(ctx);
     return 0;
 }

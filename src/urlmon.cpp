@@ -3219,8 +3219,7 @@ public:
         if (pUri == static_cast<IUri_ *>(this)) { eq = TRUE; memcpy(pfEqual, &eq, sizeof eq); return S_OK; }
         if (!tt_probe_com_slots(pUri, { 7, 9, 18, 24 }, true)) return E_INVALIDARG_;
 
-        AddRef();
-        tt::UnwindUndo self_u(static_cast<IUri_ *>(this), [](void *x) { static_cast<IUri_ *>(x)->Release(); });
+        tt::SelfPin<IUri_> self_pin(this);
 
         /* Canonicalize both URIs to default canonical form for Win11 IsEqual parity
          * (handles NO_CANONICALIZE, FILE_USE_DOS_PATH, default port, and file: case insensitivity). */
@@ -3283,8 +3282,6 @@ public:
             else
                 eq = (ca.second == cb.second) ? TRUE : FALSE;
         }
-        self_u.end();
-        Release();
         return tt_poke(pfEqual, eq) ? S_OK : E_POINTER;
     }
 

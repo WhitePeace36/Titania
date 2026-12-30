@@ -1585,25 +1585,22 @@ struct EventTrigger final : TriggerT<EventTrigger, IEventTrigger_> {
             return S_OK;
         }
         if (!tt_probe_com_iface(coll, 13, true)) return E_INVALIDARG;
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *x) {
-            static_cast<EventTrigger *>(x)->Release();
-        });
+        tt::SelfPin<EventTrigger> self_pin(this);
         tt::BoxVec<std::pair<std::string, std::string>> pairs_b;
-        if (!pairs_b.v) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+        if (!pairs_b.v) return E_OUTOFMEMORY;
         auto &pairs = *pairs_b.v;
         LONG cnt = 0;
         HRESULT hr;
         { tt::AppCall app; hr = coll->get_Count(&cnt); }
-        if (hr < 0) { self_undo.end(); Release(); return hr; }
+        if (hr < 0) return hr;
         for (LONG i = 1; i <= cnt; i++) {
             VARIANT idx{}; idx.vt = VT_I4; idx.lVal = i;
             ITaskNamedValuePair_ *pr = nullptr;
             { tt::AppCall app; hr = coll->get_Item(idx, &pr); }
-            if (hr < 0 || !pr) { self_undo.end(); Release(); return hr < 0 ? hr : E_FAIL; }
+            if (hr < 0 || !pr) return hr < 0 ? hr : E_FAIL;
             tt::CallRefs refs;
             refs.hold(pr, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
-            if (!tt_probe_com_iface(pr, 11, true)) { self_undo.end(); Release(); return E_INVALIDARG; }
+            if (!tt_probe_com_iface(pr, 11, true)) return E_INVALIDARG;
             BSTR bn = nullptr, bv = nullptr;
             { tt::AppCall app; hr = pr->get_Name(&bn); }
             if (bn) refs.hold(bn, [](void *x) { tt_SysFreeString((BSTR)x); });
@@ -1611,8 +1608,8 @@ struct EventTrigger final : TriggerT<EventTrigger, IEventTrigger_> {
             if (bv) refs.hold(bv, [](void *x) { tt_SysFreeString((BSTR)x); });
             std::string sn, sv;
             bool ok = hr >= 0 && (!bn || read_bstr_u8(bn, &sn)) && (!bv || read_bstr_u8(bv, &sv));
-            if (!ok) { self_undo.end(); Release(); return hr < 0 ? hr : E_INVALIDARG; }
-            if (!tt::try_vec_grow(pairs, pairs.size() + 1)) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+            if (!ok) return hr < 0 ? hr : E_INVALIDARG;
+            if (!tt::try_vec_grow(pairs, pairs.size() + 1)) return E_OUTOFMEMORY;
             pairs.emplace_back(std::move(sn), std::move(sv));
         }
         {
@@ -1620,18 +1617,16 @@ struct EventTrigger final : TriggerT<EventTrigger, IEventTrigger_> {
             if (Node *q = find(p.root, "ValueQueries")) detach(q);
             if (!pairs.empty()) {
                 Node *q = find(p.root, "ValueQueries", true);
-                if (!q) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+                if (!q) return E_OUTOFMEMORY;
                 for (const auto &kv : pairs) {
                     Node *entry = node_new("Value");
-                    if (!entry) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+                    if (!entry) return E_OUTOFMEMORY;
                     set_attr(entry, "name", kv.first);
                     entry->text = kv.second;
                     insert(q, entry);
                 }
             }
         }
-        self_undo.end();
-        Release();
         return S_OK;
     }
 };

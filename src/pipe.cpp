@@ -2393,7 +2393,7 @@ static PipeEfdSlot *pipe_efd_slot_get(bool create)
     if (!serial) return nullptr;
     PipeEfdSlot *s = tl_pipe_efd;
     if (s) return s;
-    if (!create || tt_unwind_ending) return nullptr;
+    if (!create || tt_unwind_ending || tt_nosuspend) return nullptr;
     s = new (std::nothrow) PipeEfdSlot();
     if (!s) return nullptr;
     s->serial = serial;
@@ -2506,22 +2506,27 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
         ~PollWhPop() { if (*on) { *on = false; tt_wait_q_pop(h); } }
     } poll_wh_pop = { &poll_wh, &poll_wh_on };
     auto pop_poll_wh = [&]() { if (poll_wh_on) { poll_wh_on = false; tt_wait_q_pop(&poll_wh); } };
+    pipe_efd_slot_get(true);
+    efd = pipe_efd_take(false);
+    if (efd < 0) efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) return sio.poll(pfs, nfds, timeout_ms);
     bool alert_early = false;
     {
+        tt::UnwindUndo efd_u((void *)(intptr_t)(efd + 1), [](void *p) {
+            int f = (int)(intptr_t)p - 1;
+            if (f >= 0) close(f);
+        }, /*at_end=*/true);
         tt::NoSuspend ns;
-        efd = pipe_efd_take(false);
-        if (efd < 0) efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (efd >= 0) {
-            prev = __atomic_exchange_n(&me->msg_wake_fd1, efd + 1, __ATOMIC_SEQ_CST);
-            if (has_alert()) {
-                disarm(false, true);
-                alert_early = true;
-            } else {
-                hold.emplace(undo);
-                poll_wh_ctx.ph = &*hold;
-                tt_wait_q_push(&poll_wh, poll_wh_cancel, &poll_wh_ctx);
-                poll_wh_on = true;
-            }
+        efd_u.end();
+        prev = __atomic_exchange_n(&me->msg_wake_fd1, efd + 1, __ATOMIC_SEQ_CST);
+        if (has_alert()) {
+            disarm(false, true);
+            alert_early = true;
+        } else {
+            hold.emplace(undo);
+            poll_wh_ctx.ph = &*hold;
+            tt_wait_q_push(&poll_wh, poll_wh_cancel, &poll_wh_ctx);
+            poll_wh_on = true;
         }
     }
     if (alert_early) {
@@ -2529,7 +2534,6 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
         errno = ECANCELED;
         return -1;
     }
-    if (efd < 0) return sio.poll(pfs, nfds, timeout_ms);
     uint64_t deadline_ns = 0;
     if (timeout_ms > 0) {
         timespec ts;
@@ -2921,44 +2925,50 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
     auto msg_wq_enter = [&]() -> NTSTATUS {
         if (in_mqw) return 0;
         hold_on();
+        pipe_efd_slot_get(true);
         bool is_front = false;
-        {
-            tt::NoSuspend ns;
-            int efd = -1;
-            for (;;) {
-                {
-                    tt::ScopedLock l(p->fd_lock);
-                    if (!p->msg_wq_tail) {
-                        /* Uncontended front writer: no eventfd needed since nobody will ever signal us. */
-                        mqw.efd = -1;
-                        mqw.prev = mqw.next = nullptr;
-                        mqw.linked = true;
-                        p->msg_wq_head = p->msg_wq_tail = &mqw;
-                        __atomic_add_fetch(&p->msg_wq_n, 1u, __ATOMIC_RELEASE);
-                        in_mqw = true;
-                        is_front = true;
-                        break;
-                    }
-                    if (efd < 0) efd = pipe_efd_take(true);
-                    if (efd >= 0) {
-                        mqw.efd = efd;
-                        efd = -1;
-                        mqw.prev = p->msg_wq_tail;
-                        mqw.next = nullptr;
-                        mqw.linked = true;
-                        p->msg_wq_tail->next = &mqw;
-                        p->msg_wq_tail = &mqw;
-                        __atomic_add_fetch(&p->msg_wq_n, 1u, __ATOMIC_RELEASE);
-                        in_mqw = true;
-                        is_front = false;
-                        break;
-                    }
+        int efd = -1;
+        tt::UnwindUndo efd_u(nullptr, [](void *p) {
+            int f = (int)(intptr_t)p - 1;
+            if (f >= 0) close(f);
+        }, /*at_end=*/true);
+        for (;;) {
+            {
+                tt::NoSuspend ns;
+                tt::ScopedLock l(p->fd_lock);
+                if (!p->msg_wq_tail) {
+                    /* Uncontended front writer: no eventfd needed since nobody will ever signal us. */
+                    mqw.efd = -1;
+                    mqw.prev = mqw.next = nullptr;
+                    mqw.linked = true;
+                    p->msg_wq_head = p->msg_wq_tail = &mqw;
+                    __atomic_add_fetch(&p->msg_wq_n, 1u, __ATOMIC_RELEASE);
+                    in_mqw = true;
+                    is_front = true;
+                    break;
                 }
-                efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-                if (efd < 0) return (NTSTATUS)0xC000009A;
+                if (efd < 0) efd = pipe_efd_take(true);
+                if (efd >= 0) {
+                    mqw.efd = efd;
+                    efd = -1;
+                    efd_u.held(nullptr);
+                    mqw.prev = p->msg_wq_tail;
+                    mqw.next = nullptr;
+                    mqw.linked = true;
+                    p->msg_wq_tail->next = &mqw;
+                    p->msg_wq_tail = &mqw;
+                    __atomic_add_fetch(&p->msg_wq_n, 1u, __ATOMIC_RELEASE);
+                    in_mqw = true;
+                    is_front = false;
+                    break;
+                }
             }
-            if (efd >= 0) pipe_efd_put(true, efd);
+            efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            if (efd < 0) return (NTSTATUS)0xC000009A;
+            efd_u.held((void *)(intptr_t)(efd + 1));
         }
+        efd_u.end();
+        if (efd >= 0) pipe_efd_put(true, efd);
         while (!is_front) {
             struct pollfd pfs[2] = { { mqw.efd, POLLIN, 0 }, { fd, own_close(p, POLLRDHUP), 0 } };
             if (pipe_sio_poll_n(sio, sio_on && p->alertable, pfs, 2, -1) < 0) {

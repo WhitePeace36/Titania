@@ -3682,8 +3682,8 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                 transfer_done(o, skip_pipe_done);
                 fail_ov(0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
                 tt_object_release(o);
-                delete p;
                 tt_nosuspend_leave();
+                delete p;
                 set_err(ERROR_NOT_ENOUGH_MEMORY);
                 return 0;
             }
@@ -3698,8 +3698,9 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         release_pending_fd(p);
         inflight_end(p);
         tt_cancel_finishing(false);
-        tt_object_release(o); delete p;
+        tt_object_release(o);
         tt_nosuspend_leave();
+        delete p;
         if (done) *done = 0;
         set_err(997 /* ERROR_IO_PENDING */);
         return -1;
@@ -3793,8 +3794,9 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         tt_pipe_accept_done(o, -1);
         inflight_end(p);
         tt_cancel_finishing(false);
-        tt_object_release(o); delete p;
+        tt_object_release(o);
         tt_nosuspend_leave();
+        delete p;
         return true;
     }
     if (assigned == PS_QUEUED) {

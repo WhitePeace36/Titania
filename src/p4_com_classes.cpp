@@ -21556,8 +21556,8 @@ class SpVoiceObj final : public ISpVoice_ {
                 d_cancel = std::move(job->cancel);
                 life_end_undo.held(self);
                 entry_undo.end();
-                delete job;
             }
+            delete job;
             d_tok.reset(); d_eng.reset(); d_stm.reset(); d_cancel.reset();
             bool destroy_self = false;
             {
@@ -21590,8 +21590,8 @@ class SpVoiceObj final : public ISpVoice_ {
                 d_cancel = std::move(job->cancel);
                 speak_undo.held(self);
                 entry_undo.end();
-                delete job;
             }
+            delete job;
             /* release ComBox refs off-lock and off-NoSuspend */
         }
 

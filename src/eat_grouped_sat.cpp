@@ -3187,11 +3187,11 @@ static WINAPI DWORD tt_LocalGetConditionForString(const WCHAR *str, const WCHAR 
     if (sd_len < 20) return 1336u;
     DWORD dacl_off = 0;
     memcpy(&dacl_off, b + 16, 4);
-    if (dacl_off < 20 || dacl_off + 8 > sd_len) return 1336u;
+    if (dacl_off < 20 || dacl_off > sd_len || 8u > sd_len - dacl_off) return 1336u;
     WORD acl_sz = 0, ace_cnt = 0;
     memcpy(&acl_sz, b + dacl_off + 2, 2);
     memcpy(&ace_cnt, b + dacl_off + 4, 2);
-    if (ace_cnt < 1 || dacl_off + acl_sz > sd_len || acl_sz < 16) return 1336u;
+    if (ace_cnt < 1 || acl_sz < 16 || acl_sz > sd_len - dacl_off) return 1336u;
     const BYTE *ace = b + dacl_off + 8;
     WORD ace_sz = 0;
     memcpy(&ace_sz, ace + 2, 2);

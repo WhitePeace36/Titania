@@ -5781,12 +5781,9 @@ public:
             return (HRESULT)0x80040008u; /* CHANNEL_ALREADY_CLOSED */
         if (!pData || !tt_probe_com_slots(pData, { 3, 4 }, true))
             return E_INVALIDARG;
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) {
-            if (p && !tt_unwind_ending) static_cast<PrintAsyncNotifyChannelImpl *>(p)->Release();
-        });
+        tt::SelfPin<PrintAsyncNotifyChannelImpl> self_pin(this);
         auto *listeners = new (std::nothrow) std::vector<async_notify_reg *>(snapshot_listeners());
-        if (!listeners) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+        if (!listeners) return E_OUTOFMEMORY;
         tt::UnwindUndo list_undo(listeners, drain_listeners);
         for (async_notify_reg *reg : *listeners) {
             if (reg->cb && tt_probe_com_slots(reg->cb, { 3 }, true)) {
@@ -5796,8 +5793,6 @@ public:
         }
         list_undo.end();
         drain_listeners(listeners);
-        self_undo.end();
-        Release();
         return S_OK;
     }
     HRESULT WINAPI CloseChannel(tt_winspool_com::IPrintAsyncNotifyDataObject_ *pData) override
@@ -5806,12 +5801,9 @@ public:
             return E_INVALIDARG;
         if (closed_.exchange(true, std::memory_order_acq_rel))
             return (HRESULT)0x80040008u; /* CHANNEL_ALREADY_CLOSED */
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) {
-            if (p && !tt_unwind_ending) static_cast<PrintAsyncNotifyChannelImpl *>(p)->Release();
-        });
+        tt::SelfPin<PrintAsyncNotifyChannelImpl> self_pin(this);
         auto *listeners = new (std::nothrow) std::vector<async_notify_reg *>(snapshot_listeners());
-        if (!listeners) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+        if (!listeners) return E_OUTOFMEMORY;
         tt::UnwindUndo list_undo(listeners, drain_listeners);
         for (async_notify_reg *reg : *listeners) {
             if (reg->cb && tt_probe_com_slots(reg->cb, { 4 }, true)) {
@@ -5821,8 +5813,6 @@ public:
         }
         list_undo.end();
         drain_listeners(listeners);
-        self_undo.end();
-        Release();
         return S_OK;
     }
 };

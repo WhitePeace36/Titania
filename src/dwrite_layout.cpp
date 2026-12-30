@@ -2845,9 +2845,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     __attribute__((noinline)) HRESULT WINAPI draw_impl(void *ctx, IDWriteTextRenderer *r, FLOAT ox, FLOAT oy)
     {
         if (!tt_probe_com_iface(r, 10, true)) return E_INVALIDARG;
-        AddRef();   /* the renderer may release the program's last reference */
-        tt::ComPtr<TextLayout> self(this);
-        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<TextLayout *>(p)->Release(); });
+        tt::SelfPin<TextLayout> self_pin(this);   /* the renderer may release the program's last reference */
         HRESULT hr;
         Laid *held;
         {

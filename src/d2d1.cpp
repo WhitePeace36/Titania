@@ -32,6 +32,7 @@
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include "util/host_io.h"
+#include <optional>
 #include <unordered_map>
 namespace d2d {
 
@@ -282,8 +283,7 @@ static void internal_d3d_detach_keep(void *p) { internal_d3d_detach(static_cast<
 
 HRESULT Factory::internal_device(void **out)
 {
-    AddRef();
-    tt::UnwindUndo self_u(static_cast<ID2D1Factory1 *>(this), [](void *p) { static_cast<ID2D1Factory1 *>(p)->Release(); });
+    tt::SelfPin<ID2D1Factory1> self_pin(static_cast<ID2D1Factory1 *>(this));
     InternalD3dSlot *cur = nullptr;
     {
         FLock l(this);
@@ -300,8 +300,6 @@ HRESULT Factory::internal_device(void **out)
             *out = cur->dev;
             cur_u.end();
             internal_d3d_detach(cur, false);
-            self_u.end();
-            Release();
             return S_OK;
         }
         InternalD3dSlot *stale = nullptr;
@@ -334,7 +332,7 @@ HRESULT Factory::internal_device(void **out)
         /* Load d3d11.dll and create the D3D11 device outside FLock to avoid AB/BA with tt_loader_lock. */
         typedef HRESULT (WINAPI *create_t)(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
         auto create = (create_t)native_proc("d3d11.dll", "D3D11CreateDevice");
-        if (!create) { self_u.end(); Release(); return D2DERR_NO_HARDWARE_DEVICE; }
+        if (!create) return D2DERR_NO_HARDWARE_DEVICE;
         static const UINT levels[] = { 0xb000, 0xa100, 0xa000 };
         UINT fl = 0;
         void *fresh = nullptr;
@@ -343,7 +341,7 @@ HRESULT Factory::internal_device(void **out)
             tt::AppCall ac;
             hr = create(nullptr, 1 /* HARDWARE */, nullptr, 0x20 /* BGRA_SUPPORT */, levels, 3, 7, &fresh, &fl, nullptr);
         }
-        if (FAILED(hr) || !fresh) { self_u.end(); Release(); return FAILED(hr) ? hr : E_FAIL; }
+        if (FAILED(hr) || !fresh) return FAILED(hr) ? hr : E_FAIL;
         tt::UnwindUndo fresh_u(fresh, d3d::rel_unwind);
         /* Enable D3D11 multithread protection so concurrent IDXGISwapChain::Present/ResizeBuffers
          * across factories sharing this internal device safely synchronize with Device::ctx calls. */
@@ -356,7 +354,7 @@ HRESULT Factory::internal_device(void **out)
             d3d::release(mt);
         }
         auto *ns = new (std::nothrow) InternalD3dSlot{ fresh, 1 };
-        if (!ns) { fresh_u.end(); d3d::release(fresh); self_u.end(); Release(); return E_OUTOFMEMORY; }
+        if (!ns) { fresh_u.end(); d3d::release(fresh); return E_OUTOFMEMORY; }
         void *loser = nullptr;
         {
             tt::ScopedLock l(g_internal_d3d_mu);
@@ -400,8 +398,6 @@ HRESULT Factory::internal_device(void **out)
     use_u.end();
     internal_d3d_detach(use, false);
     if (drop_cand) internal_d3d_detach(drop_cand, false);
-    self_u.end();
-    Release();
     return S_OK;
 }
 
@@ -474,8 +470,7 @@ bool Device::opacity_pipeline()
     if (ps_op && cb_op) return true;
     bool need_ps = !ps_op, need_cb = !cb_op;
     void *nps = nullptr, *ncb = nullptr;
-    AddRef();
-    tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+    tt::SelfPin<ID2D1Device7> self_pin(static_cast<ID2D1Device7 *>(this));
     {
         FUnlock unl(factory);
         tt::UnwindUndo ps_u(nullptr, d3d::rel_unwind), cb_u(nullptr, d3d::rel_unwind);
@@ -500,10 +495,7 @@ bool Device::opacity_pipeline()
         cb_ru.end();
         if (drop_cb) d3d::release(drop_cb);
     }
-    bool ok = ps_op && cb_op;
-    self_u.end();
-    Release();
-    return ok;
+    return ps_op && cb_op;
 }
 /* the blend state of a composite mode (premultiplied source and destination); plain source over on failure */
 UINT Device::composite_blend(UINT32 mode)
@@ -517,17 +509,13 @@ UINT Device::composite_blend(UINT32 mode)
     d3d::BLEND_DESC b = {};
     b.RenderTarget[0] = { TRUE, f[mode][0], f[mode][1], 1 /* ADD */, invert_mode ? (UINT)ZERO : f[mode][0], invert_mode ? (UINT)ONE : f[mode][1], 1, 0xf };
     void *nb = nullptr;
-    AddRef();
-    tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+    tt::SelfPin<ID2D1Device7> self_pin(static_cast<ID2D1Device7 *>(this));
     {
         FUnlock unl(factory);
         if (FAILED(d3d::create_blend(dev, &b, &nb))) nb = nullptr;
     }
     if (nb) { if (!blend[5 + mode]) blend[5 + mode] = nb; else d3d::release(nb); }
-    UINT res = blend[5 + mode] ? (5 + mode) : 0;
-    self_u.end();
-    Release();
-    return res;
+    return blend[5 + mode] ? (5 + mode) : 0;
 }
 struct SubmitBatch {
     SubmitBatch *next = nullptr;
@@ -631,8 +619,8 @@ void Device::submit()
         }
     }
     if (!need_drain) return;
-    AddRef();
-    tt::UnwindUndo dev_pin(static_cast<ID2D1Device7 *>(this), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+    std::optional<tt::SelfPin<ID2D1Device7>> dev_pin;
+    dev_pin.emplace(static_cast<ID2D1Device7 *>(this));
     {
         FUnlock unl(factory);
         for (;;) {
@@ -730,8 +718,7 @@ void Device::submit()
             bu.end();
             submit_batch_cleanup(b);
         }
-        dev_pin.end();
-        Release();
+        dev_pin.reset();
     }
 }
 void *Device::sampler(bool linear, UINT ex, UINT ey)
@@ -741,17 +728,13 @@ void *Device::sampler(bool linear, UINT ex, UINT ey)
     static const UINT addr[4] = { 3 /* CLAMP */, 1 /* WRAP */, 2 /* MIRROR */, 4 /* BORDER */ };
     d3d::SAMPLER_DESC d = { linear ? 0x15u : 0u, addr[ex], addr[ey], 3, 0, 1, 1 /* NEVER */, { 0, 0, 0, 0 }, 0, 0 };
     void *ns = nullptr;
-    AddRef();
-    tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+    tt::SelfPin<ID2D1Device7> self_pin(static_cast<ID2D1Device7 *>(this));
     {
         FUnlock unl(factory);
         if (FAILED(d3d::create_sampler(dev, &d, &ns))) ns = nullptr;
     }
     if (ns) { if (!samplers[linear][ex][ey]) samplers[linear][ex][ey] = ns; else d3d::release(ns); }
-    void *res = samplers[linear][ex][ey];
-    self_u.end();
-    Release();
-    return res;
+    return samplers[linear][ex][ey];
 }
 HRESULT make_device(Factory *f, void *d3d_dev, bool own, Device **out)
 {

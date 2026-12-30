@@ -2539,11 +2539,10 @@ public:
         if (!fmt_ || state_ == SHUTDOWN) return;
         tt::UnwindUndo undo((void *)nullptr, io_leave, /*at_end=*/true);
         if (!tt::try_vec_grow(io_tids_, io_tids_.size() + 1u)) return;
-        IoLeaveToken *tok = nullptr;
+        IoLeaveToken *tok = new (std::nothrow) IoLeaveToken{ this, pthread_self(), nullptr };
+        if (!tok) return;
         {
             tt::NoStop ns;
-            tok = new (std::nothrow) IoLeaveToken{ this, pthread_self(), nullptr };
-            if (!tok) return;
             io_tids_.push_back(tok->tid);
             undo.held(tok);
         }
@@ -2553,8 +2552,8 @@ public:
             tt::NoStop ns;
             io_pop_tid(tok->tid);
             undo.end();
-            delete tok;
         }
+        delete tok;
         drain_retired_io_tokens();
         if (state_ == SHUTDOWN) return;
         for (auto *s : streams_) { s->clear_packets(); s->eos = false; }
@@ -2735,20 +2734,17 @@ public:
             demux_eof_ = true;
             return;
         }
-        IoLeaveToken *tok = nullptr;
-        {
-            tt::NoStop ns;
-            tok = new (std::nothrow) IoLeaveToken{ this, pthread_self(), nullptr };
-            if (tok) {
-                io_tids_.push_back(tok->tid);
-                undo.held(tok);
-            }
-        }
+        IoLeaveToken *tok = new (std::nothrow) IoLeaveToken{ this, pthread_self(), nullptr };
         if (!tok) {
             free_p.end();
             av.av_packet_free(&p);
             demux_eof_ = true;
             return;
+        }
+        {
+            tt::NoStop ns;
+            io_tids_.push_back(tok->tid);
+            undo.held(tok);
         }
         int r;
         { tt::AppCall app; r = av.av_read_frame(fmt_, p); }
@@ -2757,8 +2753,8 @@ public:
             tt::NoStop ns;
             io_pop_tid(tok->tid);
             undo.end();
-            delete tok;
         }
+        delete tok;
         drain_retired_io_tokens();
         free_p.end();
         if (r < 0 || state_ == SHUTDOWN) { av.av_packet_free(&p); demux_eof_ = true; return; }   /* OOM/shutdown ends it too */

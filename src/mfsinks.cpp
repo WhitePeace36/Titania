@@ -1530,11 +1530,11 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
             tt::NoStop ns;
             render_u.held(nullptr);
             render_u.end();
-            delete tok;
             LONG cur = __atomic_load_n(&sink->int_refs_, __ATOMIC_ACQUIRE);
             while (cur > 1 && !__atomic_compare_exchange_n(&sink->int_refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
             if (cur == 1) last_sink = true;
         }
+        delete tok;
         if (last_sink) sink->unref();
     } else sink->schedule_timer();
     return hr;
@@ -1936,11 +1936,11 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
             tt::NoStop ns;
             render_u.held(nullptr);
             render_u.end();
-            delete tok;
             LONG cur = __atomic_load_n(&sink->int_refs_, __ATOMIC_ACQUIRE);
             while (cur > 1 && !__atomic_compare_exchange_n(&sink->int_refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
             if (cur == 1) last_sink = true;
         }
+        delete tok;
         if (last_sink) sink->unref();
     } else if (resched) {
         sink->schedule_timer();

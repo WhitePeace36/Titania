@@ -167,9 +167,7 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         GUID iid_snap = *piid;
-        this->AddRef();
-        tt::UnwindUndo self_pin(static_cast<IMFActivate_ *>(this),
-                                [](void *p) { static_cast<IMFActivate_ *>(p)->Release(); });
+        tt::SelfPin<IMFActivate_> self_pin(static_cast<IMFActivate_ *>(this));
         activate_drain_retired_tokens();
         tt::UnwindUndo create_undo(nullptr, [](void *p) {
             if (!p) return;
@@ -214,8 +212,6 @@ public:
         }
         if (aborted || oom) {
             delete tok;
-            self_pin.end();
-            this->Release();
             return oom ? E_OUTOFMEMORY : MF_E_SHUTDOWN;
         }
         if (!ref) {
@@ -240,11 +236,7 @@ public:
                 pthread_cond_broadcast(&obj_cond_);
             }
             delete tok;
-            if (hr < 0) {
-                self_pin.end();
-                this->Release();
-                return hr;
-            }
+            if (hr < 0) return hr;
         } else {
             delete tok;
         }
@@ -274,8 +266,6 @@ public:
         }
         ref_undo.end();
         ref->drop();
-        self_pin.end();
-        this->Release();
         return hr;
     }
     HRESULT WINAPI ShutdownObject() override

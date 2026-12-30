@@ -1835,8 +1835,7 @@ public:
     HRESULT init_with_stream(tt::IUnknown *pstream, DWORD grfMode)
     {
         if (!pstream || !tt_probe_com_slots(pstream, { 1, 2 }, false)) return E_INVALIDARG_;
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<MemoryPropertyStore *>(p)->Release(); });
+        tt::SelfPin<MemoryPropertyStore> self_pin(this);
         { tt::AppCall app; pstream->AddRef(); }
         bool already = false;
         {
@@ -1852,12 +1851,8 @@ public:
         }
         if (already) {
             tt::com_release_safe(pstream);
-            self_undo.end();
-            Release();
             return (HRESULT)0x800704DF /* HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) */;
         }
-        self_undo.end();
-        Release();
         return S_OK;
     }
 
@@ -1877,8 +1872,7 @@ public:
             if (!tt::try_vec_grow(*keys.v, cKeys)) return E_OUTOFMEMORY_;
             for (UINT i = 0; i < cKeys; i++) keys.v->push_back(read_pkey(&rgKeys[i]));
         }
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<MemoryPropertyStore *>(p)->Release(); });
+        tt::SelfPin<MemoryPropertyStore> self_pin(this);
         if (pUnkFactory) {
             ICreateObject *co = nullptr;
             HRESULT qhr = with_sg(IID_ICreateObject, [&](const GUID &g) { tt::AppCall app; return pUnkFactory->QueryInterface(g, (void **)&co); });
@@ -1889,19 +1883,15 @@ public:
                     co_undo.end();
                     tt::com_release_safe(co);
                     void *got = nullptr;
-                    if (chr >= 0 && tt_peek_ptr(ppv, &got) && got) {
-                        self_undo.end();
-                        Release();
-                        return chr;
-                    }
-                    if (!tt_poke(ppv, (void *)nullptr)) { self_undo.end(); Release(); return E_POINTER_; }
+                    if (chr >= 0 && tt_peek_ptr(ppv, &got) && got) return chr;
+                    if (!tt_poke(ppv, (void *)nullptr)) return E_POINTER_;
                 } else {
                     tt::com_release_safe(co);
                 }
             }
         }
         MemoryPropertyStore *copy = new (std::nothrow) MemoryPropertyStore();
-        if (!copy) { self_undo.end(); Release(); return E_OUTOFMEMORY_; }
+        if (!copy) return E_OUTOFMEMORY_;
         /* Snapshot matching values into host memory under lock_ (never call pv_copy/guest HeapLock under lock_). */
         std::vector<std::pair<PROPERTYKEY, std::vector<BYTE>>> encoded;
         bool oom = false;
@@ -1923,7 +1913,7 @@ public:
                 }
             }
         }
-        if (oom) { copy->Release(); self_undo.end(); Release(); return E_OUTOFMEMORY_; }
+        if (oom) { copy->Release(); return E_OUTOFMEMORY_; }
         for (const auto &kv : encoded) {
             PROPVARIANT tmp = {};
             if (decode_pv(kv.second.data(), kv.second.size(), tmp)) {
@@ -1939,8 +1929,6 @@ public:
             if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
             hr = E_POINTER_;
         }
-        self_undo.end();
-        Release();
         return hr;
     }
 };
@@ -5583,7 +5571,6 @@ class PropertyChangeArrayImpl final : public IPropertyChangeArray_ps {
     std::vector<IPropertyChange_ps *> items_;   /* every call into an item can come back and change this list */
 
     static void drop(IPropertyChange_ps *p) { tt::com_release_safe(p); }
-    static void rel_self(void *p) { static_cast<PropertyChangeArrayImpl *>(p)->Release(); }
     /* item i has the key k; the item is held while it is called */
     bool has_key(size_t i, const PROPERTYKEY &k)
     {
@@ -5646,29 +5633,22 @@ public:
     }
     HRESULT WINAPI InsertAt(UINT iIndex, IPropertyChange_ps *ppropChange) override {
         if (!tt_probe_com_iface(ppropChange, 5, true) || iIndex > items_.size()) return E_INVALIDARG_;
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<void *>(this), rel_self);
-        if (!tt::com_addref_safe(ppropChange)) { self_undo.end(); Release(); return E_INVALIDARG_; }
-        if (iIndex > items_.size()) { drop(ppropChange); self_undo.end(); Release(); return E_INVALIDARG_; }
+        tt::SelfPin<PropertyChangeArrayImpl> self_pin(this);
+        if (!tt::com_addref_safe(ppropChange)) return E_INVALIDARG_;
+        if (iIndex > items_.size()) { drop(ppropChange); return E_INVALIDARG_; }
         items_.insert(items_.begin() + iIndex, ppropChange);
-        self_undo.end();
-        Release();
         return S_OK;
     }
     HRESULT WINAPI Append(IPropertyChange_ps *ppropChange) override {
         if (!tt_probe_com_iface(ppropChange, 5, true)) return E_INVALIDARG_;
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<void *>(this), rel_self);
-        if (!tt::com_addref_safe(ppropChange)) { self_undo.end(); Release(); return E_INVALIDARG_; }
+        tt::SelfPin<PropertyChangeArrayImpl> self_pin(this);
+        if (!tt::com_addref_safe(ppropChange)) return E_INVALIDARG_;
         items_.push_back(ppropChange);
-        self_undo.end();
-        Release();
         return S_OK;
     }
     HRESULT WINAPI AppendOrReplace(IPropertyChange_ps *ppropChange) override {
         if (!tt_probe_com_iface(ppropChange, 5, true)) return E_INVALIDARG_;
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<void *>(this), rel_self);
+        tt::SelfPin<PropertyChangeArrayImpl> self_pin(this);
         PROPERTYKEY k{};
         HRESULT ghr;
         { tt::AppCall app; ghr = ppropChange->GetPropertyKey(&k); }
@@ -5676,19 +5656,14 @@ public:
             for (size_t i = 0; i < items_.size(); i++) {
                 IPropertyChange_ps *old = items_[i];
                 if (!has_key(i, k)) continue;
-                if (!tt::com_addref_safe(ppropChange)) { self_undo.end(); Release(); return E_INVALIDARG_; }
+                if (!tt::com_addref_safe(ppropChange)) return E_INVALIDARG_;
                 if (i >= items_.size() || items_[i] != old) { drop(ppropChange); break; }   /* gone meanwhile: append */
                 items_[i] = ppropChange;
                 drop(old);
-                self_undo.end();
-                Release();
                 return S_OK;
             }
         }
-        HRESULT hr = Append(ppropChange);
-        self_undo.end();
-        Release();
-        return hr;
+        return Append(ppropChange);
     }
     HRESULT WINAPI RemoveAt(UINT iIndex) override {
         if (iIndex >= items_.size()) return E_INVALIDARG_;
@@ -5700,13 +5675,10 @@ public:
     HRESULT WINAPI IsKeyInArray(const PROPERTYKEY *key) override {
         if (!key || !tt_mem_readable(key, sizeof(*key))) return E_INVALIDARG_;
         PROPERTYKEY k = read_pkey(key);
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<void *>(this), rel_self);
+        tt::SelfPin<PropertyChangeArrayImpl> self_pin(this);
         HRESULT hr = E_FAIL_;
         for (size_t i = 0; i < items_.size(); i++)
             if (has_key(i, k)) { hr = S_OK; break; }
-        self_undo.end();
-        Release();
         return hr;
     }
 };

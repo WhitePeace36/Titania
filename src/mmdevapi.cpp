@@ -674,16 +674,14 @@ bool drv_midi_drop_open_locked(DrvMidi *m)
 }
 void drv_midi_release(DrvMidi *m, tt::UnwindUndo *u = nullptr)
 {
+    bool del = false;
     {
         tt::NoStop ns;
-        bool del = false;
-        {
-            tt::ScopedLock l(g_drv_midi_lock);
-            if (u) u->end();
-            del = drv_midi_release_locked(m);
-        }
-        if (del) delete m;
+        tt::ScopedLock l(g_drv_midi_lock);
+        if (u) u->end();
+        del = drv_midi_release_locked(m);
     }
+    if (del) delete m;
     drain_retired_drv_midi();
 }
 void drv_midi_release_unwind(void *p)
@@ -699,16 +697,14 @@ void drv_midi_release_unwind(void *p)
 }
 void drv_midi_drop_open(DrvMidi *m, tt::UnwindUndo *u = nullptr)
 {
+    bool del = false;
     {
         tt::NoStop ns;
-        bool del = false;
-        {
-            tt::ScopedLock l(g_drv_midi_lock);
-            if (u) u->end();
-            del = drv_midi_drop_open_locked(m);
-        }
-        if (del) delete m;
+        tt::ScopedLock l(g_drv_midi_lock);
+        if (u) u->end();
+        del = drv_midi_drop_open_locked(m);
     }
+    if (del) delete m;
     drain_retired_drv_midi();
 }
 void drv_midi_drop_open_unwind(void *p)
@@ -724,17 +720,15 @@ void drv_midi_drop_open_unwind(void *p)
 }
 void drv_midi_unclose(DrvMidi *m, tt::UnwindUndo *u = nullptr)
 {
+    bool del = false;
     {
         tt::NoStop ns;
-        bool del = false;
-        {
-            tt::ScopedLock l(g_drv_midi_lock);
-            if (u) u->end();
-            m->closing = false;
-            del = (--m->refs == 0);
-        }
-        if (del) delete m;
+        tt::ScopedLock l(g_drv_midi_lock);
+        if (u) u->end();
+        m->closing = false;
+        del = (--m->refs == 0);
     }
+    if (del) delete m;
     drain_retired_drv_midi();
 }
 

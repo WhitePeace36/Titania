@@ -835,15 +835,16 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
             if (p && !tt_unwind_ending) static_cast<IServiceActivity_ *>(p)->Release();
         });
         auto quwi = COMSVCS_API("kernel32", QueueUserWorkItem, BOOL, DWORD (WINAPI *)(void *), void *, ULONG);
-        if (!quwi) { self_undo.end(); Release(); return E_FAIL; }
+        if (!quwi) { self_undo.back(); self_undo.end(); Release(); return E_FAIL; }
         auto *item = new (std::nothrow) AsyncWorkItem{ this, pIServiceCall, nullptr, false };
-        if (!item) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+        if (!item) { self_undo.back(); self_undo.end(); Release(); return E_OUTOFMEMORY; }
         {
             tt::UnwindUndo undo_item(item, [](void *p) { delete static_cast<AsyncWorkItem *>(p); });
             { tt::AppCall app; pIServiceCall->AddRef(); }
             undo_item.end();
         }
         /* Transfer self_undo's ref directly to the queued AsyncWorkItem. */
+        self_undo.back();
         self_undo.end();
         __atomic_add_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
         if (!quwi(async_worker, item, 0)) {

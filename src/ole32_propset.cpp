@@ -1426,8 +1426,7 @@ public:
         if (!spec || !in) return E_INVALIDARG;
         size_t ib = 0;
         if (!tt::checked_mul((size_t)n, sizeof(PV), &ib) || !tt_mem_readable(in, ib)) return E_POINTER;
-        AddRef();
-        tt::UnwindUndo self_u(static_cast<void *>(this), [](void *p) { static_cast<PropStg *>(p)->Release(); });
+        tt::SelfPin<PropStg> self_pin(this);
         struct WriteBatch {
             std::vector<StagedSpec> specs;
             std::vector<PV> in_snap;
@@ -1450,14 +1449,12 @@ public:
             ~WriteBatch() { drain(); }
         };
         auto *wb = new (std::nothrow) WriteBatch();
-        if (!wb) { self_u.end(); Release(); return E_OUTOFMEMORY; }
+        if (!wb) return E_OUTOFMEMORY;
         tt::UnwindUndo wb_u(wb, [](void *p) { delete static_cast<WriteBatch *>(p); });
         auto finish = [&](HRESULT rhr) -> HRESULT {
             wb->drain();
             wb_u.end();
             delete wb;
-            self_u.end();
-            Release();
             return rhr;
         };
         HRESULT shr = stage_specs(n, spec, wb->specs);

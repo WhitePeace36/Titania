@@ -1369,9 +1369,12 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             }
             if (s->req) {
                 tt_http_stop(s->req);
-                tt::NoSuspend ns;
-                tt_http_req *req = s->req;
-                s->req = nullptr;
+                tt_http_req *req = nullptr;
+                {
+                    tt::NoSuspend ns;
+                    req = s->req;
+                    s->req = nullptr;
+                }
                 delete req;
             }
         }, /*at_end=*/false);

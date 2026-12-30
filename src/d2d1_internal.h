@@ -1306,12 +1306,8 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (own) return D2DERR_INVALID_CALL;   /* Windows: a device a render target made for itself does not hand its device out */
-        AddRef();
-        tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
-        HRESULT hr = d3d::qi(dev, IID_IDXGIDevice_, (void **)out);
-        self_u.end();
-        Release();
-        return hr;
+        tt::SelfPin<ID2D1Device7> self_pin(static_cast<ID2D1Device7 *>(this));
+        return d3d::qi(dev, IID_IDXGIDevice_, (void **)out);
     }
     /* shortcut: only kept (colour glyphs are not drawn); Windows does not document its default, this is the mask cache's budget */
     UINT64 color_glyph_cache = MASK_CACHE_BYTES;
@@ -1424,12 +1420,8 @@ struct Bitmap final : Com<Bitmap, ID2D1Bitmap1> {
         *s = nullptr;
         if (wic_target) return E_FAIL;
         if (!tex || dev->own) return D2DERR_INVALID_CALL;
-        AddRef();
-        tt::UnwindUndo self_u(static_cast<ID2D1Bitmap1 *>(this), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
-        HRESULT hr = d3d::qi(tex, IID_IDXGISurface_, (void **)s);
-        self_u.end();
-        Release();
-        return hr;
+        tt::SelfPin<ID2D1Bitmap1> self_pin(static_cast<ID2D1Bitmap1 *>(this));
+        return d3d::qi(tex, IID_IDXGISurface_, (void **)s);
     }
     HRESULT WINAPI Map(UINT32 opts, D2D1_MAPPED_RECT *m) override;
     HRESULT WINAPI Unmap() override;
@@ -1520,11 +1512,9 @@ struct GradientStops final : Com<GradientStops, ID2D1GradientStopCollection1> {
         d3d::SUBRESOURCE_DATA init = { px, sizeof px, 0 };
         void *ddev = d->dev;
         Ramp r = { ddev, nullptr, nullptr };
-        AddRef();
-        tt::UnwindUndo self_u(static_cast<ID2D1GradientStopCollection1 *>(this), [](void *p) { static_cast<ID2D1GradientStopCollection1 *>(p)->Release(); });
-        d->AddRef();
-        tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+        tt::SelfPin<ID2D1GradientStopCollection1> self_pin(static_cast<ID2D1GradientStopCollection1 *>(this));
         {
+            tt::SelfPin<ID2D1Device7> dev_pin(static_cast<ID2D1Device7 *>(d));
             FUnlock unl(factory);
             tt::UnwindUndo tex_u(nullptr, d3d::rel_unwind), srv_u(nullptr, d3d::rel_unwind), ddev_u(nullptr, d3d::rel_unwind);
             if (SUCCEEDED(d3d::create_tex2d(ddev, &td, &init, &r.tex)) && r.tex) {
@@ -1545,9 +1535,7 @@ struct GradientStops final : Com<GradientStops, ID2D1GradientStopCollection1> {
                 r.tex = r.srv = nullptr;
             }
         }
-        dev_u.end();
-        d->Release();
-        if (!r.srv) { self_u.end(); Release(); return nullptr; }
+        if (!r.srv) return nullptr;
         for (auto &ex : ramps) {
             if (ex.dev == ddev) {
                 tt::UnwindUndo dev_ru(r.dev, d3d::rel_unwind), tex_ru(r.tex, d3d::rel_unwind);
@@ -1556,14 +1544,10 @@ struct GradientStops final : Com<GradientStops, ID2D1GradientStopCollection1> {
                 d3d::release(r.tex);
                 dev_ru.end();
                 d3d::release(r.dev);
-                self_u.end();
-                Release();
                 return ex.srv;
             }
         }
         ramps.push_back(r);
-        self_u.end();
-        Release();
         return r.srv;
     }
 };
@@ -1726,16 +1710,12 @@ struct StateBlock final : Com<StateBlock, ID2D1DrawingStateBlock1> {
     }
     void WINAPI SetTextRenderingParams(IDWriteRenderingParams *p) override
     {
-        AddRef();
-        tt::UnwindUndo self_pin(static_cast<ID2D1DrawingStateBlock1 *>(this),
-                                [](void *u) { static_cast<ID2D1DrawingStateBlock1 *>(u)->Release(); });
+        tt::SelfPin<ID2D1DrawingStateBlock1> self_pin(static_cast<ID2D1DrawingStateBlock1 *>(this));
         tt::ComBox<IDWriteRenderingParams> next =
             p ? tt::ComBox<IDWriteRenderingParams>::retain(p) : tt::ComBox<IDWriteRenderingParams>{};
         tt::ComBox<IDWriteRenderingParams> old;
         { FLock l(factory); old = std::move(params); params = std::move(next); }
         old.reset();
-        self_pin.end();
-        Release();
     }
     void WINAPI GetTextRenderingParams(IDWriteRenderingParams **p) override
     {
