@@ -6117,16 +6117,15 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
         }
         if (!err) {
             std::vector<BYTE> cur_sd;
-            if (tt_sd_tail_get(n->fd, PIPE_SD_OFF_, &cur_sd)) {
-                DWORD req = 0x00000004u /* FILE_CREATE_PIPE_INSTANCE */;
-                if (nt_access) {
-                    req |= (tt_file_access(nt_access & ~0x02000000u) & ~0x00100000u)
-                         | (nt_access & (0x00040000u | 0x00080000u | 0x01000000u));
-                } else {
-                    req |= (access & 3u) | (open_mode & (0x00040000u | 0x00080000u | 0x01000000u));
-                }
-                if (DWORD se = tt_sd_buf_access_check(cur_sd, TT_OBJ_FILE, 0, req, nullptr)) err = se;
+            if (!tt_sd_tail_get(n->fd, PIPE_SD_OFF_, &cur_sd)) cur_sd.clear();
+            DWORD req = 0x00000004u /* FILE_CREATE_PIPE_INSTANCE */;
+            if (nt_access) {
+                req |= (tt_file_access(nt_access & ~0x02000000u) & ~0x00100000u)
+                     | (nt_access & (0x00040000u | 0x00080000u | 0x01000000u));
+            } else {
+                req |= (access & 3u) | (open_mode & (0x00040000u | 0x00080000u | 0x01000000u));
             }
+            if (DWORD se = tt_sd_buf_access_check(cur_sd, TT_OBJ_FILE, 0, req, nullptr)) err = se;
         }
     }
     int slot = -1;
@@ -6570,23 +6569,22 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         }
         {
             std::vector<BYTE> cur_sd;
-            if (tt_sd_tail_get(n->fd, PIPE_SD_OFF_, &cur_sd) || (access & 0x01000000u)) {
-                DWORD granted_sd = 0;
-                /* the right 4 of a client is not asked, and a client that wants nothing else gets nothing (26100, run 20 DM 3; bug: GENERIC_WRITE
-                 * has it, and a descriptor with 12019Bh, as Microsoft tells servers to use, kept everybody out) */
-                const DWORD check_acc = (tt_file_access(access & ~0x02000000u) & ~4u /* FILE_CREATE_PIPE_INSTANCE */) | (access & ~0xF01F01FFu);
-                if (!check_acc) {
-                    err = ERROR_ACCESS_DENIED;
-                    unguard(n);
-                    break;
-                }
-                if (DWORD se = tt_sd_buf_access_check(cur_sd, TT_OBJ_FILE, 0, check_acc, &granted_sd)) {
-                    err = se;
-                    unguard(n);
-                    break;
-                }
-                if (max_allowed && granted_sd) granted = granted_sd & 0x001F01FFu;
+            if (!tt_sd_tail_get(n->fd, PIPE_SD_OFF_, &cur_sd)) cur_sd.clear();
+            DWORD granted_sd = 0;
+            /* the right 4 of a client is not asked, and a client that wants nothing else gets nothing (26100, run 20 DM 3; bug: GENERIC_WRITE
+             * has it, and a descriptor with 12019Bh, as Microsoft tells servers to use, kept everybody out) */
+            const DWORD check_acc = (tt_file_access(access & ~0x02000000u) & ~4u /* FILE_CREATE_PIPE_INSTANCE */) | (access & ~0xF01F01FFu);
+            if (!check_acc) {
+                err = ERROR_ACCESS_DENIED;
+                unguard(n);
+                break;
             }
+            if (DWORD se = tt_sd_buf_access_check(cur_sd, TT_OBJ_FILE, 0, check_acc, &granted_sd)) {
+                err = se;
+                unguard(n);
+                break;
+            }
+            if (max_allowed && granted_sd) granted = granted_sd & 0x001F01FFu;
         }
         if (max_allowed && (om & 3u) != 3u) {
             /* One-way pipe with MAXIMUM_ALLOWED: grant only the supported client direction rights. */

@@ -123,7 +123,7 @@ static token_snap snap_token(const token *tk)
     tt::ScopedLock l(const_cast<token *>(tk)->lock);
     s.kind = tk->kind;
     s.deny_only = tk->deny_only;
-    s.il = token_il(tk);
+    s.il = token_effective_il_locked(tk);
     for (int i = 0; i < tk->nprivs; i++) {
         if (tk->p[i].luid == 8 && (tk->p[i].attrs & 2)) s.priv_sec = true;
         else if (tk->p[i].luid == 9 && (tk->p[i].attrs & 2)) s.priv_take_own = true;
@@ -1360,7 +1360,9 @@ DWORD tt_token_blob_il(const uint8_t *blob, uint32_t size)
     if (!blob || size < sizeof b) return 0;
     memcpy(&b, blob, sizeof b);
     if (b.magic != TOK_BLOB_MAGIC) return 0;
-    return b.il >= 0 ? (DWORD)b.il : (b.flags & TB_ELEVATED) ? 12288u : 8192u;
+    uint8_t acct = (uint8_t)((b.flags & TB_ACCT_MASK) >> TB_ACCT_SHIFT);
+    if (acct > TOK_ACCT_NETWORK_SERVICE) acct = TOK_ACCT_USER;
+    return b.il >= 0 ? (DWORD)b.il : acct != TOK_ACCT_USER ? 16384u : (b.flags & TB_ELEVATED) ? 12288u : 8192u;
 }
 /* the integrity RID of the caller's effective token (the thread's when it impersonates) */
 DWORD tt_caller_il(void)
@@ -1369,7 +1371,7 @@ DWORD tt_caller_il(void)
     if (!t) return 8192;
     tt::ScopedLock l(t->lock);
     if ((t->kind & IMP_ANONYMOUS) || (token_type_imp(t.t) && (t->kind & 0xFFu) < 2u)) return 0;
-    return token_il(t.t);
+    return token_effective_il_locked(t.t);
 }
 /* the child: its primary token, or (impersonation) its primary thread's token before the program starts */
 void tt_token_adopt(const uint8_t *blob, uint32_t size, bool impersonation)
@@ -1471,7 +1473,7 @@ static BOOL create_process_token(HANDLE tok, const WCHAR *app, WCHAR *cmd, void 
     if (t.fail()) return FALSE;
     if (tt_debug) {   /* (tests/webview2_sandbox.sh: the browser started its renderers this way) */
         bool restricted = token_restricted(t.t);
-        DWORD il; { tt::ScopedLock l(t.t->lock); il = token_il(t.t); }
+        DWORD il = token_effective_il(t.t);
         TT_TRACE("CreateProcessAsUser: %s token, integrity 0x%x: %s\n", restricted ? "a restricted" : "an unrestricted", (unsigned)il, cmd ? tt::U8(cmd).c_str() : "");
     }
     token *held = t.t;

@@ -583,10 +583,31 @@ token *token_of(HANDLE h, DWORD need, DWORD *err, DWORD *granted_out)
 DWORD token_kind(HANDLE h) { TokRef t(h); return t ? t->kind : 0; }
 bool is_token(HANDLE h) { return token_kind(h) != 0; }
 bool token_type_imp(const token *t) { return (t->kind >> 8 & 0xFF) == 2; }
-/* its integrity RID: what SetTokenInformation set, else High (elevated) or Medium */
-DWORD token_il(const token *t) { return t->il >= 0 ? (DWORD)t->il : t->elevated ? 12288u : 8192u; }
+/* its integrity RID: what SetTokenInformation set, else System (service account), High (elevated) or Medium */
+DWORD token_il(const token *t)
+{
+    return t->il >= 0 ? (DWORD)t->il
+         : t->acct != TOK_ACCT_USER ? 16384u
+         : t->elevated ? 12288u : 8192u;
 }
-DWORD tt_process_il(void) { token *t = process_token(); tt::ScopedLock l(t->lock); return token_il(t); }
+/* Effective integrity RID (caller holds t->lock): token_il(t), promoted to System (16384) for a
+ * session-0 LocalSystem service's default process token. */
+DWORD token_effective_il_locked(const token *t)
+{
+    DWORD il = token_il(t);
+    if (tt_session0 && t == __atomic_load_n(&proc_tok, __ATOMIC_ACQUIRE) && t->il < 0 &&
+        !t->nrestrict && !t->deny_only && il >= 12288u &&
+        (t->acct == TOK_ACCT_SYSTEM || (t->acct == TOK_ACCT_USER && !t->src_advapi)))
+        return 16384u;
+    return il;
+}
+DWORD token_effective_il(const token *t)
+{
+    tt::ScopedLock l(const_cast<token *>(t)->lock);
+    return token_effective_il_locked(t);
+}
+}
+DWORD tt_process_il(void) { return token_effective_il(process_token()); }
 /* what the caller's token (the thread's when it impersonates, else the process's) may do with the task store
  * (src/taskschd.cpp): 2 a full administrator (elevated, not filtered or restricted, High IL or above: may register
  * elevated and service-account tasks), 1 a standard user, 0 restricted or below Medium IL (no access at all) */
@@ -598,7 +619,7 @@ int tt_caller_rights(void)
     int r;
     {
         tt::ScopedLock l(t->lock);
-        DWORD il = token_il(t);
+        DWORD il = token_effective_il_locked(t);
         r = (t->kind & IMP_ANONYMOUS) || (token_type_imp(t) && (t->kind & 0xFFu) < 2u) || t->nrestrict || il < 8192
             ? 0 : t->elevated && !t->filtered && il >= 12288 ? 2 : 1;
     }
@@ -606,7 +627,7 @@ int tt_caller_rights(void)
     return r;
 }
 namespace tt_sec {
-sid_buf token_integrity(const token *t) { return make_sid(16, { token_il(t) }); }
+sid_buf token_integrity(const token *t) { return make_sid(16, { token_effective_il(t) }); }
 sid_buf token_user_sid(const token *t)
 {
     if (t->kind & IMP_ANONYMOUS) return make_sid(5, { 7 });
@@ -643,7 +664,8 @@ int token_groups(const token *t, group_def *out)
 {
     int n = token_base_groups(t, out);
     for (int i = 0; i < n; i++) if (t->deny_only & (1u << i)) out[i].attrs = (out[i].attrs & ~0xFu) | 0x10;   /* SE_GROUP_USE_FOR_DENY_ONLY; sweep434: SE_GROUP_OWNER goes too */
-    if (t->il >= 0) for (int i = 0; i < n; i++) if (out[i].attrs & 0x20 /* SE_GROUP_INTEGRITY */) out[i].sid = token_integrity(t);
+    const DWORD il = token_effective_il_locked(t);
+    for (int i = 0; i < n; i++) if (out[i].attrs & 0x20 /* SE_GROUP_INTEGRITY */) out[i].sid = make_sid(16, { il });
     return n;
 }
 int token_groups(group_def *out) { TokRef t((HANDLE)(LONG_PTR)-6); return token_groups(t.t, out); }
@@ -792,8 +814,8 @@ static bool primary_token_is_subset(token *caller, token *target)
     token *hi = caller < target ? target : caller;
     tt::ScopedLock l1(lo->lock), l2(hi->lock);
     if ((caller->kind & IMP_ANONYMOUS) && !(target->kind & IMP_ANONYMOUS)) return false;
-    DWORD cil = (caller->kind & IMP_ANONYMOUS) ? 0u : (caller_sys || (caller->acct == TOK_ACCT_SYSTEM && caller->il < 0)) ? 16384u : token_il(caller);
-    DWORD til = (target->kind & IMP_ANONYMOUS) ? 0u : (target->acct == TOK_ACCT_SYSTEM && target->il < 0) ? 16384u : token_il(target);
+    DWORD cil = (caller->kind & IMP_ANONYMOUS) ? 0u : token_effective_il_locked(caller);
+    DWORD til = (target->kind & IMP_ANONYMOUS) ? 0u : token_effective_il_locked(target);
     if (til > cil) return false;
     if (!caller->elevated && target->elevated) return false;
     if (caller->filtered && !target->filtered) return false;
@@ -941,14 +963,14 @@ BOOL tt_open_process_token_ex(HANDLE p, DWORD access, bool inherit, HANDLE *t)
         bool target_restricted = false, caller_restricted = false;
         {
             tt::ScopedLock l(tk->lock);
-            target_il = token_il(tk);
+            target_il = token_effective_il_locked(tk);
             target_restricted = tk->nrestrict > 0 || tk->appcontainer;
         }
         {
             TokRef eff((HANDLE)(LONG_PTR)-6);
             if (eff) {
                 tt::ScopedLock l(eff->lock);
-                caller_il = token_il(eff.t);
+                caller_il = token_effective_il_locked(eff.t);
                 caller_restricted = eff->nrestrict > 0 || eff->appcontainer;
             }
         }
@@ -1099,7 +1121,7 @@ static bool impersonation_needs_downgrade(token *target)
         int pi = priv_index(caller, 29 /* SeImpersonatePrivilege */);
         if (pi >= 0 && (caller->p[pi].attrs & 2u /* SE_PRIVILEGE_ENABLED */)) return false;
     }
-    if (token_il(target) > token_il(caller)) return true;
+    if (token_effective_il_locked(target) > token_effective_il_locked(caller)) return true;
     if (!caller->elevated && target->elevated) return true;
     if (caller->appcontainer) {
         if (!target->appcontainer || !sid_eq(caller->pkg_sid.b, target->pkg_sid.b))
@@ -1838,7 +1860,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (rid > 0x7FFFFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         const bool tcb = tt_privilege_enabled(7 /* SeTcbPrivilege */);
         tt::ScopedLock l(tk->lock);
-        if (rid > token_il(tk.t) && !tcb) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
+        if (rid > token_effective_il_locked(tk.t) && !tcb) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
         tk->il = (int)rid;
         token_changed(tk.t);
         if (rid < 12288) tt_sec_limited = true;   /* (the process's token, or one a thread may use) */
@@ -2485,7 +2507,7 @@ static WINAPI NTSTATUS_S tt_NtCompareTokens(HANDLE h1, HANDLE h2, BOOLEAN *equal
                (t1->acct == t2->acct) &&
                ((t1->deny_only & 0x80000000u) == (t2->deny_only & 0x80000000u)) &&
                (t1->elevated == t2->elevated) &&
-               (token_il(t1) == token_il(t2)) &&
+               (token_effective_il_locked(t1) == token_effective_il_locked(t2)) &&
                (t1->other_session == t2->other_session) &&
                (t1->nprivs == t2->nprivs) &&
                ((t1->nrestrict != 0) == (t2->nrestrict != 0)) &&

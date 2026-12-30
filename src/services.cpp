@@ -1384,20 +1384,6 @@ __thread bool tt_scm_system;   /* orpc.cpp: the SCM acts for RPCSS (a LocalServi
 extern int tt_caller_rights(void);              /* security.cpp */
 extern bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
 namespace {
-/* the caller's effective token (the thread's when it impersonates, else the process's) for AccessCheck; NULL: none */
-HANDLE caller_token(void)
-{
-    HANDLE cur = nullptr, tok = nullptr;
-    typedef BOOL (WINAPI *ott_t)(HANDLE, DWORD, BOOL, HANDLE *);
-    typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
-    typedef BOOL (WINAPI *dup_t)(HANDLE, int, HANDLE *);
-    if (adv<ott_t>("OpenThreadToken")((HANDLE)(LONG_PTR)-2, 0x8 /* TOKEN_QUERY */, TRUE, &tok)) return tok;   /* an impersonated client */
-    if (adv<opt_t>("OpenProcessToken")((HANDLE)(LONG_PTR)-1, 0xA /* TOKEN_DUPLICATE | TOKEN_QUERY */, &cur)) {
-        if (!adv<dup_t>("DuplicateToken")(cur, 1 /* SecurityIdentification */, &tok)) tok = nullptr;
-        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(cur);
-    }
-    return tok;
-}
 /* AccessCheck of the caller's token against `sd` (then `fallback`, a descriptor AccessCheck cannot use: no owner, as
  * an older Titania stored it); false: ERROR_ACCESS_DENIED (or AccessCheck's error: ERROR_PRIVILEGE_NOT_HELD) */
 bool caller_access(std::vector<BYTE> sd, const std::vector<BYTE> *fallback, const DWORD *mapping, DWORD desired, DWORD *granted)
@@ -4571,9 +4557,7 @@ static WINAPI BOOL tt_SetServiceObjectSecurity(HANDLE h, DWORD what, void *sd)
     void *obj = cur.empty() ? nullptr : tt_heap_alloc(cur.size(), false);
     if (!obj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(obj, cur.data(), cur.size());
-    HANDLE tok = caller_token();
-    BOOL ok = adv<BOOL (WINAPI *)(DWORD, void *, void **, const DWORD *, HANDLE)>("SetPrivateObjectSecurity")(what, mine.data(), &obj, scm ? scm_mapping : svc_mapping, tok);
-    if (tok) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok);
+    BOOL ok = adv<BOOL (WINAPI *)(DWORD, void *, void **, const DWORD *, HANDLE)>("SetPrivateObjectSecurity")(what, mine.data(), &obj, scm ? scm_mapping : svc_mapping, nullptr);
     if (!ok) { tt_heap_free(obj); return FALSE; }
     std::string hex = to_hex((BYTE *)obj, adv<DWORD (WINAPI *)(void *)>("GetSecurityDescriptorLength")(obj));
     tt_heap_free(obj);

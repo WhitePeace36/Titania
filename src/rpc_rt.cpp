@@ -457,13 +457,17 @@ bool endpoint_sd_put(const std::string &path, const std::vector<BYTE> &sd)
  * to read and write, not FILE_CREATE_PIPE_INSTANCE, which GENERIC_WRITE holds and servers keep from clients (inferred, RPCS-5) */
 DWORD endpoint_sd_check(const std::string &path, Protseq ps)
 {
+    if (ps == PS_TCP) return 0;
+    std::vector<BYTE> sd;
     int fd;
     do { fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return errno == ENOENT ? 0 : RPC_S_SERVER_UNAVAILABLE;
-    std::vector<BYTE> sd;
-    bool there = tt_sd_tail_get(fd, 0, &sd);
-    close(fd);
-    if (!there) return RPC_S_ACCESS_DENIED;
+    if (fd < 0) {
+        if (errno != ENOENT) return RPC_S_SERVER_UNAVAILABLE;
+    } else {
+        bool there = tt_sd_tail_get(fd, 0, &sd);
+        close(fd);
+        if (!there) return RPC_S_ACCESS_DENIED;
+    }
     return (ps == PS_NP ? tt_sd_buf_access_check(sd, TT_OBJ_FILE, 0, 0x0012019Bu, nullptr)
                         : tt_sd_buf_access_check(sd, TT_OBJ_CUSTOM, tt_alpc::KIND_PORT_CONN, tt_alpc::PORT_CONNECT, nullptr)) ? RPC_S_ACCESS_DENIED : 0;
 }

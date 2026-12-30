@@ -343,6 +343,8 @@ void token_deny_sid(token *t, const void *sid);
 void token_apply_lua(token *t, bool pure_lua);
 bool token_restrict(token *t, ULONG flags, const std::vector<sid_buf> &sids);
 DWORD token_il(const token *t);
+DWORD token_effective_il_locked(const token *t);
+DWORD token_effective_il(const token *t);
 sid_buf token_integrity(const token *t);
 token *token_new(DWORD kind);
 token *token_of(HANDLE h, DWORD need, DWORD *err, DWORD *granted_out = nullptr);

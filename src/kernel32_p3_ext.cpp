@@ -3919,7 +3919,7 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         return INVALID_HANDLE_VALUE;
     }
     DWORD mapped = acc ? (tt_file_access(acc) | (acc & 0x01000000u)) : 0x00120116u;
-    if (!sd.empty()) {
+    {
         DWORD granted = 0;
         if (DWORD e = tt_sd_buf_access_check(sd, TT_OBJ_FILE, 0, acc ? acc : mapped, &granted)) {
             munmap(hdr, 4096);
@@ -3928,14 +3928,6 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
             return INVALID_HANDLE_VALUE;
         }
         if (acc & 0x02000000u /* MAXIMUM_ALLOWED */) mapped = granted & 0x011F01FFu;
-    } else if (acc & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
-        extern bool tt_privilege_enabled(DWORD luid);
-        if (!tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
-            munmap(hdr, 4096);
-            close(fd);
-            tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
-            return INVALID_HANDLE_VALUE;
-        }
     }
     mailslot_file_id id = { fst.st_dev, fst.st_ino };
     mailslot_core *c = mailslot_attach_core(fd, hdr, id, key, shm_path);

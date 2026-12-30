@@ -2398,12 +2398,12 @@ static WINAPI BOOL tt_SaferiCompareTokenLevels(HANDLE tok1, HANDLE tok2, DWORD *
     bool res1 = false, res2 = false;
     {
         tt::ScopedLock l1(t1->lock);
-        il1 = token_il(t1.t);
+        il1 = token_effective_il_locked(t1.t);
         res1 = t1->filtered || t1->nrestrict > 0;
     }
     {
         tt::ScopedLock l2(t2->lock);
-        il2 = token_il(t2.t);
+        il2 = token_effective_il_locked(t2.t);
         res2 = t2->filtered || t2->nrestrict > 0;
     }
 
@@ -2479,7 +2479,7 @@ static bool safer_token_is_subset(token *cand, token *base)
     if (cand->acct != base->acct) return false;
     if (!sid_eq(token_user_sid(cand).b, token_user_sid(base).b)) return false;
     if (cand->other_session != base->other_session) return false;
-    if (token_il(cand) > token_il(base)) return false;
+    if (token_effective_il_locked(cand) > token_effective_il_locked(base)) return false;
     if (!base->elevated && cand->elevated) return false;
     if (base->appcontainer) {
         if (!cand->appcontainer) return false;
@@ -2528,7 +2528,7 @@ static bool safer_imp_needs_downgrade(token *caller, token *target)
     token *lo = caller < target ? caller : target;
     token *hi = caller < target ? target : caller;
     tt::ScopedLock l1(lo->lock), l2(hi->lock);
-    if (token_il(target) > token_il(caller)) return true;
+    if (token_effective_il_locked(target) > token_effective_il_locked(caller)) return true;
     if (!caller->elevated && target->elevated) return true;
     if (caller->appcontainer) {
         if (!target->appcontainer || !sid_eq(caller->pkg_sid.b, target->pkg_sid.b))

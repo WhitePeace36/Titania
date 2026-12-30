@@ -539,11 +539,11 @@ int64_t advance_tm_vclock_locked(const tt_ktm::KtmGuid &tm_id, bool has_tm, bool
 
 } // namespace
 
-/* an existing object opened with `access`: the rights of the handle, or the error of its descriptor (kept off objects without one) */
+/* an existing object opened with `access`: the rights of the handle, or the error of its descriptor */
 DWORD tt_ktm_open_rights(tt_object *o, DWORD access, DWORD *rights)
 {
     DWORD granted = 0;
-    if (o->sd) if (DWORD e = tt_object_access_check(o, access, false, &granted)) return e;
+    if (DWORD e = tt_object_access_check(o, access, false, &granted)) return e;
     if ((access & 0x02000000u /* MAXIMUM_ALLOWED */) && granted) *rights = granted;
     else tt_ktm_map_rights(o, access, rights);
     return 0;

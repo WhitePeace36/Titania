@@ -231,11 +231,9 @@ static bool sacl_has_label(const ACL_ *sacl)
 }
 static DWORD caller_il_rid(void)
 {
-    if (tt_caller_is_system_service()) return 16384u;
     TokRef t((HANDLE)(LONG_PTR)-6);
     if (!t) return 12288u;
-    tt::ScopedLock l(t->lock);
-    return t->acct == TOK_ACCT_SYSTEM && t->il < 0 ? 16384u : token_il(t.t);
+    return token_effective_il(t.t);
 }
 /* Win11 26100 (sweep190 q1440.labels.*): mandatory labels above the caller's IL (e.g. SYSTEM 0x4000) need SeRelabelPrivilege (32) */
 static bool sacl_label_needs_relabel(const ACL_ *sacl, DWORD limit_il)
@@ -974,9 +972,7 @@ static DWORD unlabeled_mic_access_check(const GENERIC_MAPPING_ *m, DWORD desired
     DWORD level;
     {
         tt::ScopedLock l(tok->lock);
-        level = (tok->kind & IMP_ANONYMOUS) ? 0u
-              : (tok->acct == TOK_ACCT_SYSTEM && tok->il < 0) ? 16384u
-              : token_il(tok.t);
+        level = (tok->kind & IMP_ANONYMOUS) ? 0u : token_effective_il_locked(tok.t);
     }
     if (default_label > level) {
         g &= ~tt_mic_denied(1u /* NO_WRITE_UP */, m->GenericRead, m->GenericWrite, m->GenericExecute);
@@ -1043,9 +1039,7 @@ static DWORD default_obj_il(tt_object *o)
     if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'K' && o->u.custom.data) {
         token *tk = (token *)o->u.custom.data;
         tt::ScopedLock l(tk->lock);
-        return (tk->kind & IMP_ANONYMOUS) ? 0u
-             : (tk->acct == TOK_ACCT_SYSTEM && tk->il < 0) ? 16384u
-             : token_il(tk);
+        return (tk->kind & IMP_ANONYMOUS) ? 0u : token_effective_il_locked(tk);
     }
     return 8192u;
 }
@@ -2024,7 +2018,7 @@ static DWORD assign_sd(const SD_ *parent, const SD_ *creator, bool container, DW
         if (!(flags & SEF_AVOID_PRIVILEGE_CHECK)) {
             if (sacl_needs_privilege((const ACL_ *)c.part[2]) && !(t && token_priv_enabled(t.t, 8))) return ERROR_PRIVILEGE_NOT_HELD;
             if (c.part[2]) {
-                DWORD lim = t ? ([&]{ tt::ScopedLock l(t->lock); return t->acct == TOK_ACCT_SYSTEM && t->il < 0 ? 16384u : token_il(t.t); }()) : 12288u;
+                DWORD lim = t ? token_effective_il(t.t) : 12288u;
                 if (sacl_label_needs_relabel((const ACL_ *)c.part[2], lim) && !(t && token_priv_enabled(t.t, 32))) return ERROR_PRIVILEGE_NOT_HELD;
             }
         }
@@ -2104,8 +2098,8 @@ static WINAPI BOOL tt_SetPrivateObjectSecurityEx(DWORD what, SD_ *mod, void **ob
             return FALSE;
         }
         if ((what & 0x18) && (in.ctrl & 0x10)) {
-            DWORD lim = t ? ([&]{ tt::ScopedLock l(t->lock); return t->acct == TOK_ACCT_SYSTEM && t->il < 0 ? 16384u : token_il(t.t); }()) : 12288u;
-            if (!token) lim = std::max(caller_il_rid(), 12288u);
+            DWORD lim = t ? token_effective_il(t.t) : 12288u;
+            if (!token) lim = std::max(lim, 12288u);
             if (sacl_label_needs_relabel((const ACL_ *)in.part[2], lim) && !(t && token_priv_enabled(t.t, 32 /* SeRelabelPrivilege */))) {
                 tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD);
                 return FALSE;

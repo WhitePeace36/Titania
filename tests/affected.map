@@ -22588,3 +22588,16 @@ tests/test_p3_ole_str_lz_cuda_1440.c  ^test_p3_ole_str_lz_cuda_1440\b
 src/sync.cpp                          ^test_h46_p1_spn01_03_sync_1440\b
 src/gdi_internal.h                    ^test_h46_p1_spn01_03_sync_1440\b
 tests/test_h46_p1_spn01_03_sync_1440.c ^test_h46_p1_spn01_03_sync_1440\b
+# test_h46_p0_sec01_05_il_1440: Hunt 46 P0/P1 security siblings (H46-SEC-01..05)
+src/pipe.cpp                          ^test_h46_p0_sec01_05_il_1440\b
+src/ntdll_ktm_syscalls.cpp            ^test_h46_p0_sec01_05_il_1440\b
+src/kernel32_p3_ext.cpp               ^test_h46_p0_sec01_05_il_1440\b
+src/rpc_rt.cpp                        ^test_h46_p0_sec01_05_il_1440\b
+src/security_internal.h               ^test_h46_p0_sec01_05_il_1440\b
+src/security.cpp                      ^test_h46_p0_sec01_05_il_1440\b
+src/security_access.cpp               ^test_h46_p0_sec01_05_il_1440\b
+src/security_objects.cpp              ^test_h46_p0_sec01_05_il_1440\b
+src/ntdll_sec_ext.cpp                 ^test_h46_p0_sec01_05_il_1440\b
+src/advapi32_lsa_efs_safer.cpp        ^test_h46_p0_sec01_05_il_1440\b
+src/services.cpp                      ^test_h46_p0_sec01_05_il_1440\b
+tests/test_h46_p0_sec01_05_il_1440.c  ^test_h46_p0_sec01_05_il_1440\b

@@ -1849,15 +1849,6 @@ static bool rtl_owner_allowed(const void *sid, token *tok)
     return token_priv_enabled(tok, 18 /* SeRestorePrivilege */);
 }
 
-static DWORD rtl_caller_il_rid(void)
-{
-    if (tt_caller_is_system_service()) return 16384u;
-    TokRef t((HANDLE)(LONG_PTR)-6);
-    if (!t) return 12288u;
-    tt::ScopedLock l(t->lock);
-    return t->acct == TOK_ACCT_SYSTEM && t->il < 0 ? 16384u : token_il(t.t);
-}
-
 static bool rtl_sacl_label_needs_relabel(const ACL_ *sacl, DWORD limit_il)
 {
     if (!sacl || sacl->AclSize < sizeof(ACL_)) return false;
@@ -1905,8 +1896,8 @@ static WINAPI NTSTATUS tt_RtlSetSecurityObjectEx(DWORD info, const SD_ *mod_sd, 
         if ((what & 8u) && !(t && token_priv_enabled(t.t, 8 /* SeSecurityPrivilege */)))
             return ST_PRIVILEGE_NOT_HELD;
         if ((what & 0x18u) && (in.ctrl & SE_SACL_PRESENT_)) {
-            DWORD lim = t ? ([&]{ tt::ScopedLock l(t->lock); return t->acct == TOK_ACCT_SYSTEM && t->il < 0 ? 16384u : token_il(t.t); }()) : 12288u;
-            if (!tok) lim = std::max(rtl_caller_il_rid(), 12288u);
+            DWORD lim = t ? token_effective_il(t.t) : 12288u;
+            if (!tok) lim = std::max(lim, 12288u);
             if (rtl_sacl_label_needs_relabel((const ACL_ *)in.part[2], lim) &&
                 !(t && token_priv_enabled(t.t, 32 /* SeRelabelPrivilege */)))
                 return ST_PRIVILEGE_NOT_HELD;
