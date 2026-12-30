@@ -1047,12 +1047,8 @@ static WINAPI LONG tt_LsaRegisterPolicyChangeNotification(int cls, HANDLE evt)
     }
     for (const auto &e : lsa_policy_notifs)
         if (e.cls == cls && e.evt == evt) return ST_SUCCESS_;
-    if (lsa_policy_notifs.size() == lsa_policy_notifs.capacity()) {
-        size_t next_cap = lsa_policy_notifs.capacity() ? lsa_policy_notifs.capacity() * 2u : 16u;
-        size_t bytes = 0;
-        if (!tt::checked_mul(next_cap, sizeof(LsaPolicyNotif), &bytes) || !tt::try_alloc_probe(bytes))
-            return ST_NO_MEMORY_;
-    }
+    if (!tt::try_vec_grow(lsa_policy_notifs, lsa_policy_notifs.size() + 1u))
+        return ST_NO_MEMORY_;
     lsa_policy_notifs.push_back({ cls, evt });
     return ST_SUCCESS_;
 }
@@ -1321,7 +1317,13 @@ static WINAPI BOOL tt_WTSRegisterSessionNotification(HWND h, DWORD flags)
         tt::ScopedLock l(wts_lock);
         bool found = false;
         for (wts_reg &r : wts_regs) if (r.h == h) { r.count++; found = true; }
-        if (!found) wts_regs.push_back({ h, 1 });
+        if (!found) {
+            if (!tt::try_vec_grow(wts_regs, wts_regs.size() + 1u)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            wts_regs.push_back({ h, 1 });
+        }
     }
     tt_session_watch(false);
     return TRUE;
@@ -1849,10 +1851,26 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
         tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */);
         return FALSE;
     }
+    auto publish = [&](void *p, DWORD sz, bool zero_le = false) -> BOOL {
+        if (!tt_poke(out, (WCHAR *)p)) {
+            tt_WTSFreeMemory(p);
+            tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */);
+            return FALSE;
+        }
+        if (!tt_poke(bytes, sz)) {
+            (void)tt_poke(out, (WCHAR *)nullptr);
+            tt_WTSFreeMemory(p);
+            tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */);
+            return FALSE;
+        }
+        if (zero_le) tt_set_last_error(0);
+        return TRUE;
+    };
     auto num = [&](DWORD v, DWORD sz) -> BOOL {
-        *out = (WCHAR *)wts_alloc(8);
-        if (!*out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        memcpy(*out, &v, sz); *bytes = sz; return TRUE;
+        void *p = wts_alloc(8);
+        if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        memcpy(p, &v, sz);
+        return publish(p, sz);
     };
     /* WTSSessionId echoes an explicit session ID without querying the terminal server (Windows 10.0.26100) */
     if (cls == 4) return num(session == 0xFFFFFFFFu ? (tt_session0 ? 0u : 1u) : session, 4);
@@ -1860,9 +1878,10 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
     bool is_sess0 = (session == 0) || (session == 0xFFFFFFFFu && tt_session0);
     auto str = [&](const std::string &s) -> BOOL {
         tt::U16 w(s.c_str()); size_t n = (tt_wcslen(w.c_str()) + 1) * 2;
-        *out = (WCHAR *)wts_alloc(n);
-        if (!*out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        memcpy(*out, w.c_str(), n); *bytes = (DWORD)n; return TRUE;
+        void *p = wts_alloc(n);
+        if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        memcpy(p, w.c_str(), n);
+        return publish(p, (DWORD)n);
     };
     switch (cls) {
     case 0: return str("");                                         /* WTSInitialProgram */
@@ -1880,12 +1899,12 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
     case 14: {                                                      /* WTSClientAddress */
         void *p = wts_alloc(24);
         if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        *out = (WCHAR *)p; *bytes = 24; tt_set_last_error(0); return TRUE;
+        return publish(p, 24, true);
     }
     case 15: {                                                      /* WTSClientDisplay */
         void *p = wts_alloc(12);
         if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        *out = (WCHAR *)p; *bytes = 12; tt_set_last_error(0); return TRUE;
+        return publish(p, 12, true);
     }
     case 16: return num(0, 2);                                      /* WTSClientProtocolType: console */
     case 24: {                                                      /* WTSSessionInfo */
@@ -1902,9 +1921,7 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
         info->LogonTime = logon;
         info->LastInputTime = now;
         info->CurrentTime = now;
-        *out = (WCHAR *)info;
-        *bytes = sizeof(WTSINFOW_);
-        return TRUE;
+        return publish(info, sizeof(WTSINFOW_));
     }
     case 29: return num(0, 1);                                      /* WTSIsRemoteSession: FALSE */
     }
@@ -1920,6 +1937,20 @@ static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int
         return FALSE;
     }
     if (cls != 4 && !wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
+    auto publish = [&](void *p, DWORD sz) -> BOOL {
+        if (!tt_poke(out, (char *)p)) {
+            tt_WTSFreeMemory(p);
+            tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */);
+            return FALSE;
+        }
+        if (!tt_poke(bytes, sz)) {
+            (void)tt_poke(out, (char *)nullptr);
+            tt_WTSFreeMemory(p);
+            tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */);
+            return FALSE;
+        }
+        return TRUE;
+    };
     if (cls == 24 /* WTSSessionInfo */) {
         bool is_sess0 = (session == 0) || (session == 0xFFFFFFFFu && tt_session0);
         WTSINFOA_ *info = (WTSINFOA_ *)wts_alloc(sizeof(WTSINFOA_));
@@ -1935,22 +1966,20 @@ static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int
         info->LogonTime = logon;
         info->LastInputTime = now;
         info->CurrentTime = now;
-        *out = (char *)info;
-        *bytes = sizeof(WTSINFOA_);
-        return TRUE;
+        return publish(info, sizeof(WTSINFOA_));
     }
     WCHAR *w = nullptr; DWORD n = 0;
     if (!tt_WTSQuerySessionInformationW(srv, session, cls, &w, &n)) return FALSE;
     if (cls == 4 || cls == 8 || cls == 9 || cls == 12 || cls == 13 || cls == 14 || cls == 15 || cls == 16 || cls == 29) {
-        *out = (char *)w; *bytes = n; return TRUE;
+        return publish(w, n);
     }
     tt::A8 s(w);
     tt_WTSFreeMemory(w);
     size_t l = strlen(s.c_str()) + 1;
-    *out = (char *)wts_alloc(l);
-    if (!*out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    memcpy(*out, s.c_str(), l); *bytes = (DWORD)l;
-    return TRUE;
+    void *p = wts_alloc(l);
+    if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    memcpy(p, s.c_str(), l);
+    return publish(p, (DWORD)l);
 }
 static WINAPI BOOL tt_WTSSetSessionInformationW(HANDLE srv, DWORD session, int cls, void *buf, DWORD cb)
 {
@@ -2356,12 +2385,6 @@ static WINAPI BOOL tt_WTSStopRemoteControlSession(ULONG session)
 
 /* WTSQueryUserConfig / WTSSetUserConfig: real per-user in-memory config store */
 namespace {
-std::string wts_user_key(const std::string &u)
-{
-    std::string k = u;
-    for (char &c : k) c = (char)tolower((unsigned char)c);
-    return k;
-}
 template <class C> struct WtsUserConfigStruct {
     DWORD Source;
     DWORD InheritInitialProgram;
@@ -2404,10 +2427,14 @@ BOOL wts_query_user_config_impl(const C *srv, const C *user, DWORD cls, C **out,
         if (!wts_peek_guest_utf8(srv, sstr, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return FALSE; }
         if (!wts_is_local_host(sstr)) { tt_set_last_error(ERR_RPC_SERVER_UNAVAILABLE_); return FALSE; }
     }
+    std::string ukey;
+    if (!tt::try_str_reserve(ukey, ustr.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    ukey = ustr;
+    for (char &c : ukey) c = (char)tolower((unsigned char)c);
     WtsUserCfg cfg;
     {
         tt::ScopedLock l(wts_srv_lock);
-        auto it = wts_user_cfgs.find(wts_user_key(ustr));
+        auto it = wts_user_cfgs.find(ukey);
         if (it != wts_user_cfgs.end()) cfg = it->second;
     }
     auto ret_str = [&](const std::string &s) -> BOOL {
@@ -2551,8 +2578,14 @@ BOOL wts_set_user_config_impl(const C *srv, const C *user, DWORD cls, const C *b
         tt_set_last_error(is_str_cls ? read_err : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    std::string ukey;
+    if (!tt::try_str_reserve(ukey, ustr.size())) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    ukey = ustr;
+    for (char &c : ukey) c = (char)tolower((unsigned char)c);
     tt::ScopedLock l(wts_srv_lock);
-    std::string ukey = wts_user_key(ustr);
     auto uit = wts_user_cfgs.find(ukey);
     if (uit == wts_user_cfgs.end()) {
         if (!session_hash_insert_oom_ok(wts_user_cfgs, ukey.size())) {

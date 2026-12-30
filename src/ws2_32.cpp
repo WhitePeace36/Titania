@@ -25,6 +25,7 @@
 #include "util/apc_hold.h"
 #include "util/apc_due.h"
 #include "util/try_alloc.h"
+#include <limits.h>
 #include <unordered_map>
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 bool tt_stop_due(void);                                /* process_suspend.cpp */
@@ -3787,8 +3788,13 @@ int tt_ws2::pins_add(tt_thread *t, tt_sock *s, tt_object *o, uintptr_t mark)
 {
     pin_table *pt = (pin_table *)t->sock_pins;
     if (!pt || pt->n == pt->cap) {
-        uint32_t cap = pt ? pt->cap * 2 : 16;
-        pin_table *np = (pin_table *)realloc(pt, sizeof(pin_table) + cap * sizeof(pin_rec));
+        if (pt && pt->cap > (uint32_t)(INT_MAX / 2)) return -1;
+        uint32_t cap = pt ? pt->cap * 2u : 16u;
+        size_t rec_bytes = 0, total_bytes = 0;
+        if (!tt::checked_mul((size_t)cap, sizeof(pin_rec), &rec_bytes) ||
+            !tt::checked_add(sizeof(pin_table), rec_bytes, &total_bytes))
+            return -1;
+        pin_table *np = (pin_table *)realloc(pt, total_bytes);
         if (!np) return -1;
         if (!pt) { np->n = 0; np->low = UINTPTR_MAX; }
         np->cap = cap; t->sock_pins = pt = np;

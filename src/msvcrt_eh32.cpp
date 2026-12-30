@@ -31,6 +31,7 @@
 #include "util/guest_copy.h"
 #include "util/same_stack.h"
 #include "util/unwind_undo.h"
+#include <limits.h>
 #include <sys/mman.h>
 
 #define EH_NONCONTINUABLE 0x01
@@ -502,8 +503,11 @@ static void __attribute__((noinline)) cxx_local_unwind(cxx_frame *f, const cxx_f
 static bool tmark_push(uintptr_t lo, uintptr_t hi)
 {
     if (tdepth >= tcap) {
+        if (tcap < 0 || tcap > INT_MAX / 2) return false;
         int ncap = tcap ? tcap * 2 : 8;
-        auto *np = (tmark_entry *)realloc(tmarks, (size_t)ncap * sizeof(tmark_entry));
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)ncap, sizeof(tmark_entry), &bytes)) return false;
+        auto *np = (tmark_entry *)realloc(tmarks, bytes);
         if (!np) return false;
         tmarks = np; tcap = ncap;
         pthread_setspecific(tmarks_key, np);

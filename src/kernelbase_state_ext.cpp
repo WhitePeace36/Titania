@@ -2421,17 +2421,58 @@ static inline uint8_t *stm_chunk_data(STM_CHUNK_KB3 *c)
     return (uint8_t *)(c + 1);
 }
 
-static bool stm_validate(STM_STREAM_KB3 *s, NTSTATUS *st_out)
+static bool stm_seen_can_insert(const std::unordered_set<const void *> &seen) noexcept
+{
+    size_t need = sizeof(const void *) + 64u, next_sz = 0;
+    if (!tt::checked_add(seen.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= seen.bucket_count()) {
+        size_t base = std::max<size_t>(seen.bucket_count(), (size_t)16u);
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+            !tt::checked_add(need, rehash_bytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
+static bool stm_copy_guest_to_guest(uint8_t *dst, const void *src, ULONG n)
+{
+    if (!n) return true;
+    if (!src || !dst) return false;
+    if (!tt_probe_read(src, n) || !tt_probe_write(dst, n)) return false;
+    uint8_t bounce[4096];
+    uintptr_t da = (uintptr_t)dst, sa = (uintptr_t)src;
+    if (da > sa && da - sa < (uintptr_t)n) {
+        ULONG rem = n;
+        while (rem > 0) {
+            ULONG step = std::min<ULONG>(rem, (ULONG)sizeof(bounce));
+            rem -= step;
+            if (!tt_peek_copy(bounce, (const uint8_t *)src + rem, step)) return false;
+            if (!tt_poke_copy(dst + rem, bounce, step)) return false;
+        }
+        return true;
+    }
+    ULONG off = 0;
+    while (off < n) {
+        ULONG step = std::min<ULONG>(n - off, (ULONG)sizeof(bounce));
+        if (!tt_peek_copy(bounce, (const uint8_t *)src + off, step)) return false;
+        if (!tt_poke_copy(dst + off, bounce, step)) return false;
+        off += step;
+    }
+    return true;
+}
+
+static bool stm_validate(STM_STREAM_KB3 *s, STM_STREAM_KB3 *snap, NTSTATUS *st_out)
 {
     if (!s) {
         *st_out = ST_INVALID_PARAM_KB3;
         return false;
     }
-    if (!tt_probe_write(s, sizeof(*s))) {
+    if (!tt_probe_write(s, sizeof(*s)) || !tt_peek_copy(snap, s, sizeof(*snap))) {
         *st_out = ST_ACCESS_VIOLATION_KB3;
         return false;
     }
-    if (s->Magic != STM_MAGIC_KB3 || (s->Head == nullptr) != (s->Tail == nullptr)) {
+    if (snap->Magic != STM_MAGIC_KB3 || (snap->Head == nullptr) != (snap->Tail == nullptr)) {
         *st_out = ST_INVALID_PARAM_KB3;
         return false;
     }
@@ -2455,54 +2496,55 @@ static void stm_free_chunks(STM_CHUNK_KB3 *head)
 {
     std::unordered_set<const void *> seen;
     STM_CHUNK_KB3 *cur = head;
-    while (cur && seen.insert(cur).second) {
+    while (cur) {
+        if (seen.count(cur)) break;
+        if (!stm_seen_can_insert(seen)) break;
+        seen.insert(cur);
         STM_CHUNK_KB3 hdr = {};
-        if (!tt_probe_read_val(cur, &hdr)) break;
+        if (!tt_probe_read(cur, sizeof(hdr)) || !tt_peek_copy(&hdr, cur, sizeof(hdr))) break;
         STM_CHUNK_KB3 *next = hdr.Next;
         tt_heap_free_checked(cur);
         cur = next;
     }
 }
 
-static bool stm_copy_out(const STM_STREAM_KB3 *s, uint8_t *dst, ULONG dst_cap)
+static bool stm_copy_out(const STM_STREAM_KB3 &snap, uint8_t *dst, ULONG dst_cap, NTSTATUS *st_out = nullptr)
 {
-    if (s->TotalSize > dst_cap) return false;
+    if (st_out) *st_out = ST_ACCESS_VIOLATION_KB3;
+    const ULONG total = snap.TotalSize;
+    if (total > dst_cap) return false;
     ULONG copied = 0;
-    if (s->FlatBuffer && s->FlatSize > 0 && !s->Head) {
-        ULONG n = std::min(s->TotalSize, s->FlatSize);
+    if (snap.FlatBuffer && snap.FlatSize > 0) {
+        ULONG n = std::min(total, snap.FlatSize);
         if (n > 0) {
-            if (!tt_probe_read(s->FlatBuffer, n)) return false;
-            memcpy(dst, s->FlatBuffer, n);
-            copied += n;
-        }
-    } else if (s->FlatBuffer && s->FlatSize > 0 && s->Head) {
-        /* Prefix data in FlatBuffer (filled up to FlatSize before spilling to chunks) */
-        ULONG n = std::min(s->TotalSize, s->FlatSize);
-        if (n > 0) {
-            if (!tt_probe_read(s->FlatBuffer, n)) return false;
-            memcpy(dst, s->FlatBuffer, n);
+            if (!stm_copy_guest_to_guest(dst, snap.FlatBuffer, n)) return false;
             copied += n;
         }
     }
     std::unordered_set<const void *> seen;
-    STM_CHUNK_KB3 *cur = s->Head;
-    while (cur && copied < s->TotalSize) {
-        if (!seen.insert(cur).second) return false;
+    STM_CHUNK_KB3 *cur = snap.Head;
+    while (cur && copied < total) {
+        if (seen.count(cur)) return false;
+        if (!stm_seen_can_insert(seen)) {
+            if (st_out) *st_out = ST_INSUFFICIENT_RES_KB3;
+            return false;
+        }
+        seen.insert(cur);
         STM_CHUNK_KB3 hdr = {};
-        if (!tt_probe_read_val(cur, &hdr)) return false;
-        ULONG take = std::min(hdr.Used, s->TotalSize - copied);
+        if (!tt_probe_read(cur, sizeof(hdr)) || !tt_peek_copy(&hdr, cur, sizeof(hdr))) return false;
+        if (hdr.Used > hdr.Capacity) return false;
+        ULONG take = std::min(hdr.Used, total - copied);
         if (take > 0) {
             const uint8_t *src = stm_chunk_data(cur);
-            if (!tt_probe_read(src, take)) return false;
-            memcpy(dst + copied, src, take);
+            if (!stm_copy_guest_to_guest(dst + copied, src, take)) return false;
             copied += take;
         }
         cur = hdr.Next;
     }
-    return copied == s->TotalSize;
+    return copied == total;
 }
 
-static void *stm_reserve_impl(STM_STREAM_KB3 *s, ULONG size, ULONG alignment, NTSTATUS *st_out)
+static void *stm_reserve_impl(STM_STREAM_KB3 *s, STM_STREAM_KB3 &snap, ULONG size, ULONG alignment, NTSTATUS *st_out)
 {
     *st_out = ST_OK_KB3;
     ULONG align = 1u;
@@ -2513,106 +2555,167 @@ static void *stm_reserve_impl(STM_STREAM_KB3 *s, ULONG size, ULONG alignment, NT
         }
         align = alignment;
     }
-    ULONG max_sz = s->MaxSize ? s->MaxSize : UINT32_MAX;
-    uint64_t pad = (align - (s->TotalSize % align)) % align;
-    uint64_t need_total = (uint64_t)s->TotalSize + pad + (uint64_t)size;
-    if (need_total > (uint64_t)max_sz) {
+    const ULONG max_sz = snap.MaxSize ? snap.MaxSize : UINT32_MAX;
+    const uint64_t pad = (align - (snap.TotalSize % align)) % align;
+    const uint64_t pad_plus_size = pad + (uint64_t)size;
+    const uint64_t need_total = (uint64_t)snap.TotalSize + pad_plus_size;
+    if (pad_plus_size > UINT32_MAX || need_total > (uint64_t)max_sz) {
         *st_out = ST_BUFFER_OVERFLOW_KB3;
         return nullptr;
     }
 
     /* Fast path: fits directly inside FlatBuffer when no chunks have been spilled yet */
-    if (!s->Head && s->FlatBuffer && need_total <= (uint64_t)s->FlatSize) {
-        uint8_t *base = (uint8_t *)s->FlatBuffer;
-        if (pad > 0) {
-            if (!tt_probe_write(base + s->TotalSize, (size_t)pad)) {
-                *st_out = ST_ACCESS_VIOLATION_KB3;
-                return nullptr;
-            }
-            memset(base + s->TotalSize, 0, (size_t)pad);
-        }
-        void *ret = base + s->TotalSize + pad;
-        if (size > 0 && !tt_probe_write(ret, size)) {
+    if (!snap.Head && snap.FlatBuffer && need_total <= (uint64_t)snap.FlatSize) {
+        uintptr_t base_addr = (uintptr_t)snap.FlatBuffer;
+        size_t total_off = (size_t)snap.TotalSize;
+        size_t pad_sz = (size_t)pad;
+        size_t size_sz = (size_t)size;
+        size_t end_off = 0;
+        if (!tt::checked_add(total_off, pad_sz, &end_off) ||
+            !tt::checked_add(end_off, size_sz, &end_off) ||
+            base_addr > UINTPTR_MAX - end_off) {
             *st_out = ST_ACCESS_VIOLATION_KB3;
             return nullptr;
         }
-        s->TotalSize = (ULONG)need_total;
+        uint8_t *base = (uint8_t *)base_addr;
+        if (pad_sz > 0) {
+            if (!tt_probe_write(base + total_off, pad_sz) || !tt_poke_zero(base + total_off, pad_sz)) {
+                *st_out = ST_ACCESS_VIOLATION_KB3;
+                return nullptr;
+            }
+        }
+        void *ret = base + total_off + pad_sz;
+        if (size_sz > 0 && !tt_probe_write(ret, size_sz)) {
+            *st_out = ST_ACCESS_VIOLATION_KB3;
+            return nullptr;
+        }
+        snap.TotalSize = (ULONG)need_total;
+        if (!tt_poke_copy(s, &snap, sizeof(snap))) {
+            *st_out = ST_ACCESS_VIOLATION_KB3;
+            return nullptr;
+        }
         return ret;
     }
 
     /* If we have partial data in FlatBuffer and need to spill into chunks, migrate FlatBuffer prefix
      * into a chunk so chunk-stream accounting stays exact (TotalSize == sum(chunk.Used)). */
-    if (!s->Head && s->FlatBuffer && s->TotalSize > 0) {
-        ULONG cap = std::max(s->ChunkSize ? s->ChunkSize : STM_DEF_CHUNK_KB3, s->TotalSize);
+    void *old_flat_to_free = nullptr;
+    STM_CHUNK_KB3 *migrated_first = nullptr;
+    if (!snap.Head && snap.FlatBuffer && snap.TotalSize > 0) {
+        const ULONG prefix_sz = snap.TotalSize;
+        ULONG cap = std::max(snap.ChunkSize ? snap.ChunkSize : STM_DEF_CHUNK_KB3, prefix_sz);
         STM_CHUNK_KB3 *first = stm_alloc_chunk(cap);
         if (!first) {
             *st_out = ST_INSUFFICIENT_RES_KB3;
             return nullptr;
         }
-        if (!tt_probe_read(s->FlatBuffer, s->TotalSize)) {
+        if (!tt_probe_read(snap.FlatBuffer, prefix_sz) || !tt_peek_copy(stm_chunk_data(first), snap.FlatBuffer, prefix_sz)) {
             tt_heap_free(first);
             *st_out = ST_ACCESS_VIOLATION_KB3;
             return nullptr;
         }
-        memcpy(stm_chunk_data(first), s->FlatBuffer, s->TotalSize);
-        first->Used = s->TotalSize;
-        s->Head = s->Tail = first;
-        if (!(s->Flags & STM_FLAG_EXT_FLAT_KB3)) tt_heap_free_checked(s->FlatBuffer);
-        s->FlatBuffer = nullptr;
-        s->FlatSize = 0;
-        s->Flags &= ~STM_FLAG_EXT_FLAT_KB3;
-    } else if (!s->Head && s->FlatBuffer && s->TotalSize == 0) {
-        if (!(s->Flags & STM_FLAG_EXT_FLAT_KB3)) tt_heap_free_checked(s->FlatBuffer);
-        s->FlatBuffer = nullptr;
-        s->FlatSize = 0;
-        s->Flags &= ~STM_FLAG_EXT_FLAT_KB3;
+        first->Used = prefix_sz;
+        if (!(snap.Flags & STM_FLAG_EXT_FLAT_KB3)) old_flat_to_free = snap.FlatBuffer;
+        migrated_first = first;
+        snap.Head = snap.Tail = first;
+        snap.FlatBuffer = nullptr;
+        snap.FlatSize = 0;
+        snap.Flags &= ~STM_FLAG_EXT_FLAT_KB3;
+    } else if (!snap.Head && snap.FlatBuffer && snap.TotalSize == 0) {
+        if (!(snap.Flags & STM_FLAG_EXT_FLAT_KB3)) old_flat_to_free = snap.FlatBuffer;
+        snap.FlatBuffer = nullptr;
+        snap.FlatSize = 0;
+        snap.Flags &= ~STM_FLAG_EXT_FLAT_KB3;
     }
 
     /* Check if tail chunk has room for pad + size */
-    if (s->Tail) {
+    if (snap.Tail) {
         STM_CHUNK_KB3 hdr = {};
-        if (!tt_probe_write(s->Tail, sizeof(STM_CHUNK_KB3)) || !tt_probe_read_val(s->Tail, &hdr)) {
+        if (!tt_probe_write(snap.Tail, sizeof(hdr)) || !tt_peek_copy(&hdr, snap.Tail, sizeof(hdr))) {
+            if (migrated_first) tt_heap_free(migrated_first);
             *st_out = ST_ACCESS_VIOLATION_KB3;
             return nullptr;
         }
         if (hdr.Used > hdr.Capacity) {
+            if (migrated_first) tt_heap_free(migrated_first);
             *st_out = ST_INVALID_PARAM_KB3;
             return nullptr;
         }
         uint64_t rem = (uint64_t)(hdr.Capacity - hdr.Used);
-        if (pad + (uint64_t)size <= rem) {
-            uint8_t *dst = stm_chunk_data(s->Tail) + hdr.Used;
-            if (pad + (uint64_t)size > 0 && !tt_probe_write(dst, (size_t)(pad + size))) {
+        if (pad_plus_size <= rem) {
+            uintptr_t data_base = (uintptr_t)stm_chunk_data(snap.Tail);
+            size_t used_off = (size_t)hdr.Used;
+            size_t pad_sz = (size_t)pad;
+            size_t req_sz = (size_t)pad_plus_size;
+            size_t end_off = 0;
+            if (!tt::checked_add(used_off, req_sz, &end_off) || data_base > UINTPTR_MAX - end_off) {
+                if (migrated_first) tt_heap_free(migrated_first);
                 *st_out = ST_ACCESS_VIOLATION_KB3;
                 return nullptr;
             }
-            if (pad > 0) memset(dst, 0, (size_t)pad);
-            void *ret = dst + pad;
-            s->Tail->Used = (ULONG)(hdr.Used + pad + size);
-            s->TotalSize = (ULONG)need_total;
-            return ret;
+            uint8_t *dst = (uint8_t *)(data_base + used_off);
+            if (req_sz > 0 && !tt_probe_write(dst, req_sz)) {
+                if (migrated_first) tt_heap_free(migrated_first);
+                *st_out = ST_ACCESS_VIOLATION_KB3;
+                return nullptr;
+            }
+            if (pad_sz > 0 && !tt_poke_zero(dst, pad_sz)) {
+                if (migrated_first) tt_heap_free(migrated_first);
+                *st_out = ST_ACCESS_VIOLATION_KB3;
+                return nullptr;
+            }
+            ULONG new_used = (ULONG)(hdr.Used + pad_plus_size);
+            if (!tt_poke(&snap.Tail->Used, new_used)) {
+                if (migrated_first) tt_heap_free(migrated_first);
+                *st_out = ST_ACCESS_VIOLATION_KB3;
+                return nullptr;
+            }
+            snap.TotalSize = (ULONG)need_total;
+            if (!tt_poke_copy(s, &snap, sizeof(snap))) {
+                (void)tt_poke(&snap.Tail->Used, hdr.Used);
+                if (migrated_first) tt_heap_free(migrated_first);
+                *st_out = ST_ACCESS_VIOLATION_KB3;
+                return nullptr;
+            }
+            if (old_flat_to_free) tt_heap_free_checked(old_flat_to_free);
+            return dst + pad_sz;
         }
     }
 
     /* Allocate new chunk big enough for pad + size */
-    ULONG def_chunk = s->ChunkSize ? s->ChunkSize : STM_DEF_CHUNK_KB3;
-    ULONG need_chunk = (ULONG)(pad + size);
+    ULONG def_chunk = snap.ChunkSize ? snap.ChunkSize : STM_DEF_CHUNK_KB3;
+    ULONG need_chunk = (ULONG)pad_plus_size;
     ULONG cap = std::max(def_chunk, need_chunk);
     STM_CHUNK_KB3 *nc = stm_alloc_chunk(cap);
     if (!nc) {
+        if (migrated_first) tt_heap_free(migrated_first);
         *st_out = ST_INSUFFICIENT_RES_KB3;
         return nullptr;
     }
-    if (pad > 0) memset(stm_chunk_data(nc), 0, (size_t)pad);
-    void *ret = stm_chunk_data(nc) + pad;
-    nc->Used = (ULONG)(pad + size);
-    if (!s->Head || !s->Tail) {
-        s->Head = s->Tail = nc;
+    void *ret = stm_chunk_data(nc) + (size_t)pad;
+    nc->Used = need_chunk;
+    STM_CHUNK_KB3 *prev_tail = nullptr;
+    if (!snap.Head || !snap.Tail) {
+        snap.Head = snap.Tail = nc;
     } else {
-        s->Tail->Next = nc;
-        s->Tail = nc;
+        prev_tail = snap.Tail;
+        if (!tt_probe_write(prev_tail, sizeof(STM_CHUNK_KB3)) || !tt_poke(&prev_tail->Next, nc)) {
+            tt_heap_free(nc);
+            if (migrated_first) tt_heap_free(migrated_first);
+            *st_out = ST_ACCESS_VIOLATION_KB3;
+            return nullptr;
+        }
+        snap.Tail = nc;
     }
-    s->TotalSize = (ULONG)need_total;
+    snap.TotalSize = (ULONG)need_total;
+    if (!tt_poke_copy(s, &snap, sizeof(snap))) {
+        if (prev_tail) (void)tt_poke(&prev_tail->Next, (STM_CHUNK_KB3 *)nullptr);
+        tt_heap_free(nc);
+        if (migrated_first) tt_heap_free(migrated_first);
+        *st_out = ST_ACCESS_VIOLATION_KB3;
+        return nullptr;
+    }
+    if (old_flat_to_free) tt_heap_free_checked(old_flat_to_free);
     return ret;
 }
 
@@ -2637,7 +2740,7 @@ static WINAPI NTSTATUS tt_StmInitialize(STM_STREAM_KB3 *stream, void *flat_buf,
     init.FlatBuffer = (flat_buf && flat_size > 0) ? flat_buf : nullptr;
     init.FlatSize   = (flat_buf && flat_size > 0) ? flat_size : 0;
     init.Flags      = (flat_buf && flat_size > 0) ? STM_FLAG_EXT_FLAT_KB3 : 0;
-    memcpy(stream, &init, sizeof(init));
+    if (!tt_poke_copy(stream, &init, sizeof(init))) return ST_ACCESS_VIOLATION_KB3;
     return ST_OK_KB3;
 }
 
@@ -2645,26 +2748,28 @@ static WINAPI void tt_StmDeinitialize(STM_STREAM_KB3 *stream)
 {
     SaveLastError save_le;
     NTSTATUS st = 0;
-    if (!stm_validate(stream, &st)) return;
-    stm_free_chunks(stream->Head);
-    if (stream->FlatBuffer && !(stream->Flags & STM_FLAG_EXT_FLAT_KB3)) {
-        tt_heap_free_checked(stream->FlatBuffer);
+    STM_STREAM_KB3 snap = {};
+    if (!stm_validate(stream, &snap, &st)) return;
+    stm_free_chunks(snap.Head);
+    if (snap.FlatBuffer && !(snap.Flags & STM_FLAG_EXT_FLAT_KB3)) {
+        tt_heap_free_checked(snap.FlatBuffer);
     }
-    memset(stream, 0, sizeof(*stream));
+    (void)tt_poke_zero(stream, sizeof(*stream));
 }
 
 static WINAPI void *tt_StmAllocateFlat(STM_STREAM_KB3 *stream, ULONG size)
 {
     NTSTATUS st = 0;
-    if (!stm_validate(stream, &st)) {
+    STM_STREAM_KB3 snap = {};
+    if (!stm_validate(stream, &snap, &st)) {
         tt_set_last_error(st == ST_ACCESS_VIOLATION_KB3 ? ERR_NOACCESS_KB3 : ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
-    if (stream->MaxSize && size > stream->MaxSize) {
+    if (snap.MaxSize && size > snap.MaxSize) {
         tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
-    if (stream->TotalSize > 0 && size < stream->TotalSize) {
+    if (snap.TotalSize > 0 && size < snap.TotalSize) {
         tt_set_last_error(ERR_INSUFFICIENT_BUFFER_KB3);
         return nullptr;
     }
@@ -2674,32 +2779,39 @@ static WINAPI void *tt_StmAllocateFlat(STM_STREAM_KB3 *stream, ULONG size)
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
-    if (stream->TotalSize > 0) {
-        if (!stm_copy_out(stream, (uint8_t *)flat, size)) {
+    if (snap.TotalSize > 0) {
+        NTSTATUS copy_st = ST_ACCESS_VIOLATION_KB3;
+        if (!stm_copy_out(snap, (uint8_t *)flat, size, &copy_st)) {
             tt_heap_free(flat);
-            tt_set_last_error(ERR_NOACCESS_KB3);
+            tt_set_last_error(copy_st == ST_INSUFFICIENT_RES_KB3 ? ERR_OUTOFMEMORY_KB3 : ERR_NOACCESS_KB3);
             return nullptr;
         }
     }
-    stm_free_chunks(stream->Head);
-    stream->Head = stream->Tail = nullptr;
-    if (stream->FlatBuffer && !(stream->Flags & STM_FLAG_EXT_FLAT_KB3)) {
-        tt_heap_free_checked(stream->FlatBuffer);
+    STM_CHUNK_KB3 *old_head = snap.Head;
+    void *old_flat = (snap.FlatBuffer && !(snap.Flags & STM_FLAG_EXT_FLAT_KB3)) ? snap.FlatBuffer : nullptr;
+    snap.Head = snap.Tail = nullptr;
+    snap.FlatBuffer = flat;
+    snap.FlatSize = size;
+    snap.Flags &= ~STM_FLAG_EXT_FLAT_KB3;
+    if (!tt_poke_copy(stream, &snap, sizeof(snap))) {
+        tt_heap_free(flat);
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return nullptr;
     }
-    stream->FlatBuffer = flat;
-    stream->FlatSize = size;
-    stream->Flags &= ~STM_FLAG_EXT_FLAT_KB3;
+    stm_free_chunks(old_head);
+    if (old_flat) tt_heap_free_checked(old_flat);
     return flat;
 }
 
 static WINAPI void *tt_StmReserve(STM_STREAM_KB3 *stream, ULONG size, ULONG alignment)
 {
     NTSTATUS st = 0;
-    if (!stm_validate(stream, &st)) {
+    STM_STREAM_KB3 snap = {};
+    if (!stm_validate(stream, &snap, &st)) {
         tt_set_last_error(st == ST_ACCESS_VIOLATION_KB3 ? ERR_NOACCESS_KB3 : ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
-    void *p = stm_reserve_impl(stream, size, alignment, &st);
+    void *p = stm_reserve_impl(stream, snap, size, alignment, &st);
     if (!p) {
         DWORD err = ERR_OUTOFMEMORY_KB3;
         if (st == ST_INVALID_PARAM_KB3) err = ERR_INVALID_PARAMETER_KB3;
@@ -2714,13 +2826,14 @@ static WINAPI NTSTATUS tt_StmWrite(STM_STREAM_KB3 *stream, const void *data, ULO
 {
     SaveLastError save_le;
     NTSTATUS st = 0;
-    if (!stm_validate(stream, &st)) return st;
+    STM_STREAM_KB3 snap = {};
+    if (!stm_validate(stream, &snap, &st)) return st;
     if (size == 0) return ST_OK_KB3;
     if (!data) return ST_INVALID_PARAM_KB3;
     if (!tt_probe_read(data, size)) return ST_ACCESS_VIOLATION_KB3;
-    void *dst = stm_reserve_impl(stream, size, 1u, &st);
+    void *dst = stm_reserve_impl(stream, snap, size, 1u, &st);
     if (!dst) return st;
-    memcpy(dst, data, size);
+    if (!stm_copy_guest_to_guest((uint8_t *)dst, data, size)) return ST_ACCESS_VIOLATION_KB3;
     return ST_OK_KB3;
 }
 
@@ -2728,35 +2841,43 @@ static WINAPI NTSTATUS tt_StmCoalesceChunks(STM_STREAM_KB3 *stream, void *dest_b
 {
     SaveLastError save_le;
     NTSTATUS st = 0;
-    if (!stm_validate(stream, &st)) return st;
+    STM_STREAM_KB3 snap = {};
+    if (!stm_validate(stream, &snap, &st)) return st;
 
     if (dest_buf) {
-        if (dest_size < stream->TotalSize) return ST_BUFFER_TOO_SMALL_KB3;
-        if (stream->TotalSize > 0) {
-            if (!tt_probe_write(dest_buf, stream->TotalSize)) return ST_ACCESS_VIOLATION_KB3;
-            if (!stm_copy_out(stream, (uint8_t *)dest_buf, dest_size)) return ST_ACCESS_VIOLATION_KB3;
+        if (dest_size < snap.TotalSize) return ST_BUFFER_TOO_SMALL_KB3;
+        if (snap.TotalSize > 0) {
+            NTSTATUS copy_st = ST_ACCESS_VIOLATION_KB3;
+            if (!stm_copy_out(snap, (uint8_t *)dest_buf, dest_size, &copy_st)) return copy_st;
         }
         return ST_OK_KB3;
     }
 
     /* Internal coalesce into a single guest-heap FlatBuffer */
-    if (!stream->Head) return ST_OK_KB3;
-    if (stream->MaxSize && stream->TotalSize > stream->MaxSize) return ST_BUFFER_OVERFLOW_KB3;
-    size_t alloc_sz = stream->TotalSize ? (size_t)stream->TotalSize : 1u;
+    if (!snap.Head) return ST_OK_KB3;
+    if (snap.MaxSize && snap.TotalSize > snap.MaxSize) return ST_BUFFER_OVERFLOW_KB3;
+    size_t alloc_sz = snap.TotalSize ? (size_t)snap.TotalSize : 1u;
     void *flat = tt_heap_alloc(alloc_sz, true);
     if (!flat) return ST_INSUFFICIENT_RES_KB3;
-    if (stream->TotalSize > 0 && !stm_copy_out(stream, (uint8_t *)flat, stream->TotalSize)) {
+    if (snap.TotalSize > 0) {
+        NTSTATUS copy_st = ST_ACCESS_VIOLATION_KB3;
+        if (!stm_copy_out(snap, (uint8_t *)flat, snap.TotalSize, &copy_st)) {
+            tt_heap_free(flat);
+            return copy_st;
+        }
+    }
+    STM_CHUNK_KB3 *old_head = snap.Head;
+    void *old_flat = (snap.FlatBuffer && !(snap.Flags & STM_FLAG_EXT_FLAT_KB3)) ? snap.FlatBuffer : nullptr;
+    snap.Head = snap.Tail = nullptr;
+    snap.FlatBuffer = flat;
+    snap.FlatSize = snap.TotalSize;
+    snap.Flags &= ~STM_FLAG_EXT_FLAT_KB3;
+    if (!tt_poke_copy(stream, &snap, sizeof(snap))) {
         tt_heap_free(flat);
         return ST_ACCESS_VIOLATION_KB3;
     }
-    stm_free_chunks(stream->Head);
-    stream->Head = stream->Tail = nullptr;
-    if (stream->FlatBuffer && !(stream->Flags & STM_FLAG_EXT_FLAT_KB3)) {
-        tt_heap_free_checked(stream->FlatBuffer);
-    }
-    stream->FlatBuffer = flat;
-    stream->FlatSize = stream->TotalSize;
-    stream->Flags &= ~STM_FLAG_EXT_FLAT_KB3;
+    stm_free_chunks(old_head);
+    if (old_flat) tt_heap_free_checked(old_flat);
     return ST_OK_KB3;
 }
 
@@ -2764,33 +2885,43 @@ static WINAPI NTSTATUS tt_StmReduceSize(STM_STREAM_KB3 *stream, ULONG new_size)
 {
     SaveLastError save_le;
     NTSTATUS st = 0;
-    if (!stm_validate(stream, &st)) return st;
-    if (new_size > stream->TotalSize) return ST_INVALID_PARAM_KB3;
-    if (new_size == stream->TotalSize) return ST_OK_KB3;
+    STM_STREAM_KB3 snap = {};
+    if (!stm_validate(stream, &snap, &st)) return st;
+    if (new_size > snap.TotalSize) return ST_INVALID_PARAM_KB3;
+    if (new_size == snap.TotalSize) return ST_OK_KB3;
 
-    if (!stream->Head) {
-        stream->TotalSize = new_size;
-        return ST_OK_KB3;
+    if (!snap.Head) {
+        snap.TotalSize = new_size;
+        return tt_poke_copy(stream, &snap, sizeof(snap)) ? ST_OK_KB3 : ST_ACCESS_VIOLATION_KB3;
     }
 
     ULONG keep = new_size;
-    STM_CHUNK_KB3 *cur = stream->Head;
+    STM_CHUNK_KB3 *cur = snap.Head;
     STM_CHUNK_KB3 *new_tail = nullptr;
     STM_CHUNK_KB3 *to_free = nullptr;
+    STM_CHUNK_KB3 *trimmed_chunk = nullptr;
+    STM_CHUNK_KB3 trimmed_orig = {};
     std::unordered_set<const void *> seen;
     while (cur) {
-        if (!seen.insert(cur).second) return ST_INVALID_PARAM_KB3;
+        if (seen.count(cur)) return ST_INVALID_PARAM_KB3;
+        if (!stm_seen_can_insert(seen)) return ST_INSUFFICIENT_RES_KB3;
+        seen.insert(cur);
         STM_CHUNK_KB3 hdr = {};
-        if (!tt_probe_read_val(cur, &hdr)) return ST_ACCESS_VIOLATION_KB3;
+        if (!tt_probe_read(cur, sizeof(hdr)) || !tt_peek_copy(&hdr, cur, sizeof(hdr))) return ST_ACCESS_VIOLATION_KB3;
         if (keep == 0) {
             to_free = cur;
             break;
         }
         if (hdr.Used >= keep) {
             if (!tt_probe_write(cur, sizeof(STM_CHUNK_KB3))) return ST_ACCESS_VIOLATION_KB3;
-            cur->Used = keep;
+            trimmed_chunk = cur;
+            trimmed_orig = hdr;
+            if (!tt_poke(&cur->Used, keep) || !tt_poke(&cur->Next, (STM_CHUNK_KB3 *)nullptr)) {
+                (void)tt_poke(&cur->Used, hdr.Used);
+                (void)tt_poke(&cur->Next, hdr.Next);
+                return ST_ACCESS_VIOLATION_KB3;
+            }
             to_free = hdr.Next;
-            cur->Next = nullptr;
             new_tail = cur;
             keep = 0;
             break;
@@ -2800,12 +2931,19 @@ static WINAPI NTSTATUS tt_StmReduceSize(STM_STREAM_KB3 *stream, ULONG new_size)
         cur = hdr.Next;
     }
     if (!new_tail) {
-        stream->Head = stream->Tail = nullptr;
+        snap.Head = snap.Tail = nullptr;
     } else {
-        stream->Tail = new_tail;
+        snap.Tail = new_tail;
+    }
+    snap.TotalSize = new_size;
+    if (!tt_poke_copy(stream, &snap, sizeof(snap))) {
+        if (trimmed_chunk) {
+            (void)tt_poke(&trimmed_chunk->Used, trimmed_orig.Used);
+            (void)tt_poke(&trimmed_chunk->Next, trimmed_orig.Next);
+        }
+        return ST_ACCESS_VIOLATION_KB3;
     }
     stm_free_chunks(to_free);
-    stream->TotalSize = new_size;
     return ST_OK_KB3;
 }
 
@@ -2813,13 +2951,14 @@ static WINAPI NTSTATUS tt_StmAlignSize(STM_STREAM_KB3 *stream)
 {
     SaveLastError save_le;
     NTSTATUS st = 0;
-    if (!stm_validate(stream, &st)) return st;
-    ULONG rem = stream->TotalSize & 7u;
+    STM_STREAM_KB3 snap = {};
+    if (!stm_validate(stream, &snap, &st)) return st;
+    ULONG rem = snap.TotalSize & 7u;
     if (rem == 0) return ST_OK_KB3;
     ULONG pad = 8u - rem;
-    void *p = stm_reserve_impl(stream, pad, 1u, &st);
+    void *p = stm_reserve_impl(stream, snap, pad, 1u, &st);
     if (!p) return st;
-    memset(p, 0, pad);
+    if (!tt_poke_zero(p, pad)) return ST_ACCESS_VIOLATION_KB3;
     return ST_OK_KB3;
 }
 

@@ -27,6 +27,7 @@
 #include "util/same_stack.h"
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
+#include <limits.h>
 #include <sys/mman.h>
 
 extern __thread uint8_t tt_pe_new;   /* process_suspend.cpp */
@@ -202,8 +203,11 @@ __thread CrtEhTls64 eh_tls;
 bool tmark_push(ULONG64 lo, ULONG64 hi)
 {
     if (tdepth >= tcap) {
+        if (tcap < 0 || tcap > INT_MAX / 2) return false;
         int ncap = tcap ? tcap * 2 : 8;
-        auto *np = (translator_mark *)realloc(tmarks, (size_t)ncap * sizeof(translator_mark));
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)ncap, sizeof(translator_mark), &bytes)) return false;
+        auto *np = (translator_mark *)realloc(tmarks, bytes);
         if (!np) return false;
         tmarks = np; tcap = ncap;
         pthread_setspecific(tmarks_key, np);

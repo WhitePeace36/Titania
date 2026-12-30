@@ -297,6 +297,17 @@ WCHAR *co_dup_u16(const std::u16string &s)
 
 void co_free_hl(void *p) { if (p) tt_CoTaskMemFree(p); }
 
+HRESULT publish_co_u16(WCHAR **out, const std::u16string &s)
+{
+    WCHAR *dup = co_dup_u16(s);
+    if (!dup) return E_OUTOFMEMORY_;
+    if (!tt_poke(out, dup)) {
+        co_free_hl(dup);
+        return E_POINTER;
+    }
+    return S_OK;
+}
+
 bool is_ascii_alpha_hl(char16_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 
 bool has_url_scheme_hl(const std::u16string &s)
@@ -1005,10 +1016,7 @@ public:
                 }
             }
             pthread_mutex_unlock(&lock_);
-            if (hf) {
-                *ppwzFriendlyName = co_dup_u16(fn);
-                return *ppwzFriendlyName ? S_OK : E_OUTOFMEMORY_;
-            }
+            if (hf) return publish_co_u16(ppwzFriendlyName, fn);
         }
         ttcom::IMoniker *mk = nullptr;
         GetMonikerReference(HLINKGETREF_DEFAULT_, &mk, nullptr);
@@ -1057,8 +1065,7 @@ public:
         std::u16string fr = frame_;
         pthread_mutex_unlock(&lock_);
         if (!hf) return S_FALSE;
-        *ppwzTargetFrameName = co_dup_u16(fr);
-        return *ppwzTargetFrameName ? S_OK : E_OUTOFMEMORY_;
+        return publish_co_u16(ppwzTargetFrameName, fr);
     }
 
     HRESULT WINAPI GetMiscStatus(DWORD *pdwStatus) override
@@ -2955,10 +2962,7 @@ static WINAPI HRESULT tt_HlinkGetSpecialReference(ULONG uReference, WCHAR **ppwz
     static const char16_t kMain[] = u"Software\\Microsoft\\Internet Explorer\\Main";
     DWORD bytes = 0;
     LONG r = regget(hkcu, (const WCHAR *)kMain, (const WCHAR *)val_name, 0x00000002 /* RRF_RT_REG_SZ */, nullptr, nullptr, &bytes);
-    if (r != 0 || bytes == 0) {
-        *ppwzReference = co_dup_u16(u"about:blank");
-        return *ppwzReference ? S_OK : E_OUTOFMEMORY_;
-    }
+    if (r != 0 || bytes == 0) return publish_co_u16(ppwzReference, u"about:blank");
 
     WCHAR *buf = nullptr;
     r = tt_sized_read(bytes, ERROR_MORE_DATA, [&](DWORD &size) {
@@ -3026,8 +3030,7 @@ static WINAPI HRESULT tt_HlinkTranslateURL(const WCHAR *pwzURL, DWORD grfFlags, 
         translated = u"http://" + url;
     }
 
-    *ppwzTranslatedURL = co_dup_u16(translated);
-    return *ppwzTranslatedURL ? S_OK : E_OUTOFMEMORY_;
+    return publish_co_u16(ppwzTranslatedURL, translated);
 }
 
 static WINAPI HRESULT tt_HlinkCreateExtensionServices(const WCHAR *pwzAdditionalHeaders, HWND phwnd,
@@ -3210,10 +3213,7 @@ static WINAPI HRESULT tt_HlinkGetValueFromParams(const WCHAR *pwzParams, const W
             for (size_t k = 0; k < name.size(); k++) {
                 if (!w_ieq_hl(params[key_start + k], name[k])) { eq = false; break; }
             }
-            if (eq) {
-                *ppwzValue = co_dup_u16(val);
-                return *ppwzValue ? S_OK : E_OUTOFMEMORY_;
-            }
+            if (eq) return publish_co_u16(ppwzValue, val);
         }
     }
     return S_FALSE;
@@ -3268,8 +3268,7 @@ static WINAPI HRESULT tt_HlinkCreateShortcutFromString(DWORD grfHLSHORTCUTF, con
     std::string content = "[InternetShortcut]\r\nURL=" + u16_to_utf8_hl(url) + "\r\n";
     if (DWORD err = tt_save_file((const WCHAR *)full.c_str(), content.data(), content.size(), 0)) return (HRESULT)(0x80070000u | err);
 
-    *ppwzShortcutFile = co_dup_u16(full);
-    return *ppwzShortcutFile ? S_OK : E_OUTOFMEMORY_;
+    return publish_co_u16(ppwzShortcutFile, full);
 }
 
 static WINAPI HRESULT tt_HlinkCreateShortcutFromMoniker(DWORD grfHLSHORTCUTF, ttcom::IMoniker *pimkTarget,
@@ -3384,16 +3383,29 @@ static WINAPI HRESULT tt_HlinkResolveShortcutToString(const WCHAR *pwzShortcutFi
     std::u16string tgt = (hash == std::u16string::npos) ? full_url : full_url.substr(0, hash);
     std::u16string loc = (hash == std::u16string::npos) ? std::u16string() : full_url.substr(hash + 1);
 
+    WCHAR *tgt_dup = nullptr;
+    WCHAR *loc_dup = nullptr;
     if (ppwzTarget) {
-        *ppwzTarget = co_dup_u16(tgt);
-        if (!*ppwzTarget) return E_OUTOFMEMORY_;
+        tgt_dup = co_dup_u16(tgt);
+        if (!tgt_dup) return E_OUTOFMEMORY_;
     }
     if (ppwzLocation && !loc.empty()) {
-        *ppwzLocation = co_dup_u16(loc);
-        if (!*ppwzLocation) {
-            if (ppwzTarget && *ppwzTarget) { co_free_hl(*ppwzTarget); *ppwzTarget = nullptr; }
+        loc_dup = co_dup_u16(loc);
+        if (!loc_dup) {
+            co_free_hl(tgt_dup);
             return E_OUTOFMEMORY_;
         }
+    }
+    if (ppwzTarget && !tt_poke(ppwzTarget, tgt_dup)) {
+        co_free_hl(tgt_dup);
+        co_free_hl(loc_dup);
+        return E_POINTER;
+    }
+    if (ppwzLocation && loc_dup && !tt_poke(ppwzLocation, loc_dup)) {
+        if (ppwzTarget) (void)tt_poke(ppwzTarget, (WCHAR *)nullptr);
+        co_free_hl(tgt_dup);
+        co_free_hl(loc_dup);
+        return E_POINTER;
     }
     return S_OK;
 }

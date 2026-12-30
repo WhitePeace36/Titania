@@ -48,6 +48,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
+#include <limits.h>
 #include <vector>
 
 #define UNW_FLAG_NHANDLER 0
@@ -1375,11 +1376,21 @@ static __thread uintptr_t dstack_low_none;
 static __attribute__((noinline, cold)) bool dstack_grow(int need)
 {
     int ci = (need >> 6) - 1;
+    if (ci < 0) return false;
     tt_nosuspend_enter();
     if (ci >= dstack_s.extra_cap) {
-        int nc = dstack_s.extra_cap ? dstack_s.extra_cap * 2 : 4;
-        while (nc <= ci) nc *= 2;
-        dstack_chunk **ne = (dstack_chunk **)realloc(dstack_s.extra, (size_t)nc * sizeof *ne);
+        if (dstack_s.extra_cap < 0) { tt_nosuspend_leave(); return false; }
+        int nc = dstack_s.extra_cap ? (dstack_s.extra_cap <= INT_MAX / 2 ? dstack_s.extra_cap * 2 : INT_MAX) : 4;
+        while (nc <= ci) {
+            if (nc > INT_MAX / 2) { nc = ci < INT_MAX ? ci + 1 : 0; break; }
+            nc *= 2;
+        }
+        size_t bytes = 0;
+        if (nc <= ci || !tt::checked_mul((size_t)nc, sizeof *dstack_s.extra, &bytes)) {
+            tt_nosuspend_leave();
+            return false;
+        }
+        dstack_chunk **ne = (dstack_chunk **)realloc(dstack_s.extra, bytes);
         if (!ne) { tt_nosuspend_leave(); return false; }
         memset(ne + dstack_s.extra_cap, 0, (size_t)(nc - dstack_s.extra_cap) * sizeof *ne);
         dstack_s.extra = ne;
@@ -1818,11 +1829,15 @@ static WINAPI __attribute__((noinline, cold)) bool guard_room(void)
     }
     guards.n = k;
     if (guards.cap && k <= guards.cap / 2) return true;
-    unsigned cap = guards.cap ? guards.cap * 2 : 32;
-    tt_nosuspend_enter();   /* (ended inside malloc, the thread would keep its lock) */
-    guard_rec *e = (guard_rec *)realloc(guards.e, cap * sizeof *e);
-    if (e) { guards.e = e; guards.cap = cap; }
-    tt_nosuspend_leave();
+    unsigned cap = guards.cap ? (guards.cap <= UINT_MAX / 2 ? guards.cap * 2u : 0u) : 32u;
+    size_t bytes = 0;
+    guard_rec *e = nullptr;
+    if (cap && tt::checked_mul((size_t)cap, sizeof *e, &bytes)) {
+        tt_nosuspend_enter();   /* (ended inside malloc, the thread would keep its lock) */
+        e = (guard_rec *)realloc(guards.e, bytes);
+        if (e) { guards.e = e; guards.cap = cap; }
+        tt_nosuspend_leave();
+    }
     if (!e) tt_log("no memory: an exception out of this guarded call passes its guard\n");
     return e;
 }

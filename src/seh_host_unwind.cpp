@@ -353,6 +353,7 @@ bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out, tt_host_walk_note
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "stack_room.h"
+#include <limits.h>
 __thread tt_undo_list tt_undos;   /* tt::UnwindUndo, both arches */
 __thread uint64_t tt_unwind_seq;  /* monotonic push order across tt_unwind_locks and tt_undos */
 __thread tt_pin_list tt_pins;
@@ -457,9 +458,13 @@ extern "C" WINAPI __attribute__((noinline, cold)) tt_undo_list::entry *tt_undo_g
         return tt_undos.top;
     }
     free_at_thread_end();
-    unsigned cap = tt_undos.cap ? tt_undos.cap * 2 : 32;
+    unsigned cap = tt_undos.cap ? (tt_undos.cap <= UINT_MAX / 2 ? tt_undos.cap * 2u : 0u) : 32u;
+    size_t slots = 0, bytes = 0;
     tt_nosuspend_enter();
-    auto *e = (tt_undo_list::entry *)realloc(tt_undos.cap ? tt_undos.e - 1 : nullptr, (cap + 1) * sizeof *tt_undos.e);
+    auto *e = (cap && tt::checked_add((size_t)cap, (size_t)1u, &slots) &&
+               tt::checked_mul(slots, sizeof *tt_undos.e, &bytes))
+            ? (tt_undo_list::entry *)realloc(tt_undos.cap ? tt_undos.e - 1 : nullptr, bytes)
+            : nullptr;
     if (!e) {
         tt_log("no memory: an exception out of this callback leaves the state of its call behind\n");
         tt_undo_ready();
@@ -475,9 +480,11 @@ extern "C" WINAPI __attribute__((noinline, cold)) tt_undo_list::entry *tt_undo_g
 extern "C" bool tt_pin_grow(void)
 {
     free_at_thread_end();
-    unsigned cap = tt_pins.cap ? tt_pins.cap * 2 : 8;
+    unsigned cap = tt_pins.cap ? (tt_pins.cap <= UINT_MAX / 2 ? tt_pins.cap * 2u : 0u) : 8u;
+    size_t bytes = 0;
+    if (!cap || !tt::checked_mul((size_t)cap, sizeof *tt_pins.e, &bytes)) return false;
     tt_nosuspend_enter();
-    void **e = (void **)realloc(tt_pins.e, cap * sizeof *e);
+    void **e = (void **)realloc(tt_pins.e, bytes);
     if (e) { tt_pins.e = e; tt_pins.cap = cap; }
     tt_nosuspend_leave();
     return e;

@@ -23201,3 +23201,13 @@ tests/test_h48_p0_valid_access_1440.c ^test_h48_p0_valid_access_1440\b
 include/titania.h                     ^test_h47_p1_hdr_uni4_s6_1440\b
 src/spawn.cpp                         ^test_h47_p1_hdr_uni4_s6_1440\b
 tests/test_h47_p1_hdr_uni4_s6_1440.c  ^test_h47_p1_hdr_uni4_s6_1440\b
+src/session.cpp                       ^test_h48_p0_av01_02_uni1_1440\b
+src/hlink.cpp                         ^test_h48_p0_av01_02_uni1_1440\b
+src/kernelbase_state_ext.cpp          ^test_h48_p0_av01_02_uni1_1440\b
+src/wbemdisp.cpp                      ^test_h48_p0_av01_02_uni1_1440\b
+src/cxx_eh64.cpp                      ^test_h48_p0_av01_02_uni1_1440\b
+src/msvcrt_eh32.cpp                   ^test_h48_p0_av01_02_uni1_1440\b
+src/seh.cpp                           ^test_h48_p0_av01_02_uni1_1440\b
+src/seh_host_unwind.cpp               ^test_h48_p0_av01_02_uni1_1440\b
+src/ws2_32.cpp                        ^test_h48_p0_av01_02_uni1_1440\b
+tests/test_h48_p0_av01_02_uni1_1440.c ^test_h48_p0_av01_02_uni1_1440\b

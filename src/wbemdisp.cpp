@@ -596,10 +596,23 @@ template <class T>
 struct OwnComGuard {
     T *p = nullptr;
     tt::UnwindUndo u_;
-    static void drop(void *x) { if (x && !tt_unwind_ending) static_cast<T *>(x)->Release(); }
+    static void drop(void *x) { if (x && !tt_unwind_ending) tt::com_release_safe(static_cast<T *>(x)); }
     __attribute__((always_inline)) explicit OwnComGuard(T *v = nullptr) : p(v), u_(v, drop) {}
-    __attribute__((always_inline)) ~OwnComGuard() { u_.end(); if (p) p->Release(); }
-    void reset(T *v = nullptr) { T *old = p; p = v; u_.held(v); if (old) old->Release(); }
+    __attribute__((always_inline)) ~OwnComGuard()
+    {
+        u_.back();
+        u_.end();
+        T *old = p;
+        p = nullptr;
+        if (old && !tt_unwind_ending) tt::com_release_safe(old);
+    }
+    void reset(T *v = nullptr)
+    {
+        T *old = p;
+        p = v;
+        u_.held(v);
+        if (old && !tt_unwind_ending) tt::com_release_safe(old);
+    }
     T *detach() { T *r = p; p = nullptr; u_.held(nullptr); return r; }
     OwnComGuard(const OwnComGuard &) = delete;
     OwnComGuard &operator=(const OwnComGuard &) = delete;
@@ -623,12 +636,13 @@ struct BoxVar {
     }
     __attribute__((always_inline)) ~BoxVar()
     {
+        u_.back();
         u_.end();
         if (v) {
             VARIANT tmp = *v;
             delete v;
             v = nullptr;
-            tt_VariantClear(&tmp);
+            if (!tt_unwind_ending) tt_VariantClear(&tmp);
         }
     }
     BoxVar(const BoxVar &) = delete;
@@ -2834,7 +2848,14 @@ public:
                                 tt::UnwindUndo u_;
                                 static void drop(void *x) { if (x && !tt_unwind_ending) static_cast<IWbemClassObject *>(x)->EndEnumeration(); }
                                 __attribute__((always_inline)) explicit EnumEnd(IWbemClassObject *s) : sig(s), u_(s, drop) {}
-                                __attribute__((always_inline)) ~EnumEnd() { u_.end(); if (sig) sig->EndEnumeration(); }
+                                __attribute__((always_inline)) ~EnumEnd()
+                                {
+                                    u_.back();
+                                    u_.end();
+                                    IWbemClassObject *old = sig;
+                                    sig = nullptr;
+                                    if (old && !tt_unwind_ending) old->EndEnumeration();
+                                }
                             } enum_end(in_sig.p);
                             UINT ai = 0;
                             while (ai < dp.cArgs) {
@@ -3350,7 +3371,7 @@ struct CtxGuard {
     static void release_foreign_ctx(void *a)
     {
         auto *ctx = static_cast<IWbemContext *>(a);
-        if (!ctx || !tt_probe_com_iface(ctx, 3, true)) return;
+        if (!ctx || tt_unwind_ending || !tt_probe_com_iface(ctx, 3, true)) return;
         DWORD ex = 0;
         tt_seh_guard([](void *x) { tt::AppCall app; static_cast<IWbemContext *>(x)->Release(); },
                      ctx, nullptr, nullptr, &ex);
@@ -3380,8 +3401,11 @@ struct CtxGuard {
     __attribute__((always_inline)) explicit CtxGuard(IDispatch *nvs) : CtxGuard(acquire_ctx(nvs)) {}
     __attribute__((always_inline)) ~CtxGuard()
     {
+        on_unwind_.back();
         on_unwind_.end();
-        if (p) (foreign ? release_foreign_ctx : release_own_ctx)(p);
+        IWbemContext *old = p;
+        p = nullptr;
+        if (old) (foreign ? release_foreign_ctx : release_own_ctx)(old);
     }
     CtxGuard(const CtxGuard &) = delete;
     CtxGuard &operator=(const CtxGuard &) = delete;
