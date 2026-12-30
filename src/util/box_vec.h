@@ -4,7 +4,11 @@
 #pragma once
 #include "unwind_undo.h"
 #include <new>
+#include <type_traits>
+#include <utility>
 #include <vector>
+
+extern __thread bool tt_unwind_ending;
 
 namespace tt {
 
@@ -14,12 +18,28 @@ template <class T, void (*Drop)(T *) = nullptr> struct Box {
     static void drop(void *q) {
         T *t = static_cast<T *>(q);
         if (!t) return;
-        if constexpr (Drop != nullptr) Drop(t);
-        delete t;
+        if constexpr (Drop != nullptr) {
+            if (!tt_unwind_ending) {
+                UnwindUndo retry(t, drop, false, true);
+                Drop(t);
+                retry.end();
+            }
+            delete t;
+        } else if constexpr (!std::is_trivially_destructible_v<T>) {
+            if (!tt_unwind_ending) delete t;
+        } else {
+            delete t;
+        }
     }
-    __attribute__((always_inline)) Box(bool record = true)
+    [[gnu::always_inline]] Box(bool record = true)
         : p(new (std::nothrow) T()), u(p, drop, false, record) {}
-    __attribute__((always_inline)) ~Box() { u.end(); drop(p); }
+    [[gnu::always_inline]] ~Box() {
+        if (p) {
+            if constexpr (Drop != nullptr) Drop(p);
+        }
+        u.end();
+        delete p;
+    }
     explicit operator bool() const noexcept { return p != nullptr; }
     T *operator->() const noexcept { return p; }
     T &operator*() const noexcept { return *p; }
@@ -30,9 +50,38 @@ template <class T, void (*Drop)(T *) = nullptr> struct Box {
 template <class T> struct BoxVec {
     std::vector<T> *v;
     UnwindUndo u;
-    __attribute__((always_inline)) BoxVec(bool record = true) : v(new (std::nothrow) std::vector<T>()),
-        u(v, [](void *p) { delete static_cast<std::vector<T> *>(p); }, false, record) {}
-    __attribute__((always_inline)) ~BoxVec() { u.end(); delete v; }
+    static void drain(std::vector<T> *vec) {
+        while (!vec->empty()) {
+            if constexpr (std::is_move_constructible_v<T>) {
+                T cur(std::move(vec->back()));
+                vec->pop_back();
+            } else {
+                vec->pop_back();
+            }
+        }
+    }
+    static void drop(void *p) {
+        auto *vec = static_cast<std::vector<T> *>(p);
+        if (!vec) return;
+        if constexpr (!std::is_trivially_destructible_v<T>) {
+            if (tt_unwind_ending) return;
+            if (!vec->empty()) {
+                UnwindUndo retry(vec, drop, false, true);
+                drain(vec);
+                retry.end();
+            }
+        }
+        delete vec;
+    }
+    [[gnu::always_inline]] BoxVec(bool record = true)
+        : v(new (std::nothrow) std::vector<T>()), u(v, drop, false, record) {}
+    [[gnu::always_inline]] ~BoxVec() {
+        if (v) {
+            if constexpr (!std::is_trivially_destructible_v<T>) drain(v);
+        }
+        u.end();
+        delete v;
+    }
     BoxVec(const BoxVec &) = delete;
     BoxVec &operator=(const BoxVec &) = delete;
 };

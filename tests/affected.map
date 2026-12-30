@@ -22674,3 +22674,7 @@ src/ws2_32_internal.h                 ^test_h47_p1_prf_ws2_reg_1440\b
 src/registry.cpp                      ^test_h47_p1_prf_ws2_reg_1440\b
 src/msvcrt_io.cpp                     ^test_h47_p1_prf_ws2_reg_1440\b
 tests/test_h47_p1_prf_ws2_reg_1440.c  ^test_h47_p1_prf_ws2_reg_1440\b
+src/util/box_vec.h                    ^test_h46_p1_com01_02_hdr_1440\b
+src/util/call_refs.h                  ^test_h46_p1_com01_02_hdr_1440\b
+src/wic.cpp                           ^test_h46_p1_com01_02_hdr_1440\b
+tests/test_h46_p1_com01_02_hdr_1440.c ^test_h46_p1_com01_02_hdr_1440\b

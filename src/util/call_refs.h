@@ -2,6 +2,7 @@
 #pragma once
 #include "titania.h"
 #include "unwind_lock.h"
+#include "unwind_undo.h"
 #include <new>
 #include <stdlib.h>
 #include <string.h>
@@ -49,11 +50,14 @@ class CallRefs {
     {
         Refs *r = (Refs *)p;
         if (!r) return;
-        if (tt_unwind_ending) return;
-        while (r->n) {
-            Ref x = r->buf()[--r->n];
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            x.undo(x.obj);
+        if (!tt_unwind_ending && r->n) {
+            UnwindUndo retry(r, undo_all, false, true);
+            while (r->n) {
+                Ref x = r->buf()[--r->n];
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                x.undo(x.obj);
+            }
+            retry.end();
         }
         delete r;
     }
@@ -66,7 +70,7 @@ class CallRefs {
         return false;
     }
 public:
-    __attribute__((always_inline)) CallRefs() : on_unwind_(undo_all) {}
+    [[gnu::always_inline]] CallRefs() : on_unwind_(undo_all) {}
     ~CallRefs()
     {
         if (!refs_) return;

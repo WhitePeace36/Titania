@@ -2781,7 +2781,11 @@ class WicFastMetadataEncoder final : public tt::Com<WicFastMetadataEncoder, IWIC
     };
     static void drop_snap_items(SnapItems *s)
     {
-        for (auto &it : s->v) wic_pv_clear(&it.second);
+        while (!s->v.empty()) {
+            PROPVARIANT pv = s->v.back().second;
+            s->v.pop_back();
+            wic_pv_clear(&pv);
+        }
     }
     static HRESULT snapshot_sig(IWICMetadataQueryWriter_ *qw, SigVec &out)
     {
@@ -2810,8 +2814,11 @@ class WicFastMetadataEncoder final : public tt::Com<WicFastMetadataEncoder, IWIC
                 h ^= it.second.uhVal;
             }
             out.emplace_back(std::move(it.first), h);
-            wic_pv_clear(&it.second);
+            PROPVARIANT pv = it.second;
+            memset(&it.second, 0, sizeof(it.second));
+            wic_pv_clear(&pv);
         }
+        items->v.clear();
         return S_OK;
     }
 public:
