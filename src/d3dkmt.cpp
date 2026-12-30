@@ -4178,7 +4178,7 @@ static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"
 
 /* ---- scanline & vertical blank waits ---- */
 
-static NTSTATUS vblank_args(UINT adapter, UINT source)
+static WINAPI NTSTATUS vblank_args(UINT adapter, UINT source)
 {
     kmt_adapter_entry ent;
     if (!kmt_find_open_adapter(adapter, &ent) || ent.adapter_idx != 0 || source >= (UINT)tt_wl_monitor_count())
@@ -4188,7 +4188,7 @@ static NTSTATUS vblank_args(UINT adapter, UINT source)
 
 extern WINAPI bool tt_vblank_scanline_ms(int mon, uint32_t *line, bool *in_vb);
 
-static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_get_scanline_slow(KMT_GETSCANLINE *d)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) NTSTATUS kmt_get_scanline_slow(KMT_GETSCANLINE *d)
 {
     if (NTSTATUS st = vblank_args(d->hAdapter, d->VidPnSourceId)) return st;
     uint32_t line = 0;
@@ -5927,7 +5927,7 @@ static WINAPI NTSTATUS kmt_create_mutex_impl(KMT_CREATEKEYEDMUTEX2 &d)
     return KMT_STATUS_SUCCESS;
 }
 
-static NTSTATUS kmt_destroy_mutex_handle(UINT hKeyedMutex);
+static WINAPI NTSTATUS kmt_destroy_mutex_handle(UINT hKeyedMutex);
 
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateKeyedMutex2(void *p)
 {
@@ -5966,7 +5966,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateKeyedMutex(void *p)
     return st;
 }
 
-static NTSTATUS kmt_destroy_mutex_handle(UINT hKeyedMutex)
+static WINAPI NTSTATUS kmt_destroy_mutex_handle(UINT hKeyedMutex)
 {
     if (!hKeyedMutex) return KMT_STATUS_INVALID_PARAMETER;
 

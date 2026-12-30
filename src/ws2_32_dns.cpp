@@ -128,7 +128,7 @@ static void *ai_alloc(size_t sz, AiNodeKind kind)
     if (p) { tt::ScopedLock l(g_ai_lock); g_ai_nodes[p] = kind; }
     return p;
 }
-template <class T> static void ai_free_list(T *a, AiNodeKind kind)
+static WINAPI void ai_free_list(void *a, size_t next_off, AiNodeKind kind)
 {
     while (a) {
         {
@@ -137,7 +137,8 @@ template <class T> static void ai_free_list(T *a, AiNodeKind kind)
             if (it == g_ai_nodes.end() || it->second != kind) break;
             g_ai_nodes.erase(it);
         }
-        T *n = a->ai_next;
+        void *n = nullptr;
+        memcpy(&n, (const char *)a + next_off, sizeof n);
         free(a);
         a = n;
     }
@@ -420,7 +421,7 @@ void tt_dns_cache_flush(const char *host)
 
 static int serv_name_port(const char *name, const char *proto);   /* below */
 /* TEB-free core: safe on gai_lookup's native pthread (never calls set_wsa / tt_teb). */
-static int getaddrinfo_core(const char *node, const char *service, const ws_addrinfo *hints, ws_addrinfo **out)
+static WINAPI int getaddrinfo_core(const char *node, const char *service, const ws_addrinfo *hints, ws_addrinfo **out)
 {
     if (!out) return WSAEFAULT;
     *out = nullptr;
@@ -528,10 +529,10 @@ static WINAPI int tt_getaddrinfo(const char *node, const char *service, const ws
     set_wsa(r);   /* 0 on success, as Windows */
     return r;
 }
-static WINAPI void tt_freeaddrinfo(ws_addrinfo *a) { ai_free_list(a, AI_KIND_A); }
+static WINAPI void tt_freeaddrinfo(ws_addrinfo *a) { if (a) ai_free_list(a, offsetof(ws_addrinfo, ai_next), AI_KIND_A); }
 
 static WINAPI void tt_FreeAddrInfoW(ws_addrinfow *a);
-static int getaddrinfow_core(LPCWSTR node, LPCWSTR service, const ws_addrinfow *hints, ws_addrinfow **out)
+static WINAPI int getaddrinfow_core(LPCWSTR node, LPCWSTR service, const ws_addrinfow *hints, ws_addrinfow **out)
 {
     if (!out) return WSAEFAULT;
     *out = nullptr;
@@ -575,7 +576,7 @@ static WINAPI int tt_GetAddrInfoW(LPCWSTR node, LPCWSTR service, const ws_addrin
     set_wsa(r);   /* 0 on success, as Windows */
     return r;
 }
-static WINAPI void tt_FreeAddrInfoW(ws_addrinfow *a) { ai_free_list(a, AI_KIND_W); }
+static WINAPI void tt_FreeAddrInfoW(ws_addrinfow *a) { if (a) ai_free_list(a, offsetof(ws_addrinfow, ai_next), AI_KIND_W); }
 
 static int serv_port_name(int port, bool udp, char *out, DWORD len);   /* below */
 WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD hl, char *serv, DWORD sl, int flags)
@@ -1109,7 +1110,8 @@ static void async_retire(async_req *q)
 }
 static void async_unlist(async_req *q)
 {
-    for (size_t i = 0; i < async_pending.size(); i++) if (async_pending[i] == q) { async_pending.erase(async_pending.begin() + (long)i); break; }
+    for (size_t i = 0; i < async_pending.size(); i++)
+        if (async_pending[i] == q) { async_pending[i] = async_pending.back(); async_pending.pop_back(); break; }
 }
 static void *async_worker(void *p)
 {
@@ -1307,7 +1309,7 @@ typedef struct ws_addrinfoexw {
 } ws_addrinfoexw;
 TT_ASSERT64(sizeof(ws_addrinfoexw) == 72, "ADDRINFOEXW layout");
 
-static WINAPI void tt_FreeAddrInfoExW(ws_addrinfoexw *a) { ai_free_list(a, AI_KIND_EXW); }
+static WINAPI void tt_FreeAddrInfoExW(ws_addrinfoexw *a) { if (a) ai_free_list(a, offsetof(ws_addrinfoexw, ai_next), AI_KIND_EXW); }
 static int gai_ex(const WCHAR *name, const WCHAR *service, const ws_addrinfoexw *hints, ws_addrinfoexw **out)
 {
     ws_addrinfow h = {}, *res = nullptr;
@@ -1359,7 +1361,7 @@ void gai_unref(gai_req *q) { if (!__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_R
 void gai_unlink_locked(gai_req *q)
 {
     for (size_t i = 0; i < gai_pending.size(); i++)
-        if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; }
+        if (gai_pending[i] == q) { gai_pending[i] = gai_pending.back(); gai_pending.pop_back(); break; }
 }
 void gai_drain_retired()
 {

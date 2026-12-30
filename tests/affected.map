@@ -25544,3 +25544,8 @@ src/syslink.cpp                        ^test_h55_p1_prf10_av5_1440\b
 src/dwrite.cpp                         ^test_h55_p1_prf10_av5_1440\b
 src/shelllink.cpp                      ^test_h55_p1_prf10_av5_1440\b
 tests/test_h55_p1_prf10_av5_1440.c     ^test_h55_p1_prf10_av5_1440\b
+src/d3dkmt.cpp                        ^test_h55_p1_d3d_dns_sync_1440\b
+src/ws2_32_dns.cpp                    ^test_h55_p1_d3d_dns_sync_1440\b
+src/xinput.cpp                        ^test_h55_p1_d3d_dns_sync_1440\b
+src/sync.cpp                          ^test_h55_p1_d3d_dns_sync_1440\b
+tests/test_h55_p1_d3d_dns_sync_1440.c ^test_h55_p1_d3d_dns_sync_1440\b

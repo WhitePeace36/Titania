@@ -10472,6 +10472,41 @@ run "test_h55_p1_dlk5_av6_1440 (H55-DLK-05 NoSuspend alloc/delete/eventfd + H55-
 run "test_h55_p1_com2_tail_1440 (Hunt 55 P1 H55-COM-02 tail 15 files + opcservices H55-AV-05)" "TEST_H55_P1_COM2_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p1_com2_tail_1440.exe
 run "test_h55_p1_uni3_uni4_1440 (Hunt 55 P1/P2: GuestScratchBuf consolidation, artificial depth-cap removals, mailslot poke)" "TEST_H55_P1_UNI3_UNI4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p1_uni3_uni4_1440.exe
 run "test_h55_p1_prf10_av5_1440 (Hunt 55 P1/P2: H55-PRF-10 locked vector swap-pop/compaction + H55-AV-05 *out writeback safety)" "TEST_H55_P1_PRF10_AV5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p1_prf10_av5_1440.exe
+run "test_h55_p1_d3d_dns_sync_1440 (Hunt 55 P1/P2 H55-PRF-04/05/10: D3DKMT/DNS WINAPI XMM, async_pending/gai_pending/xi.pads/fls_runs O(1) swap-and-pop)" "TEST_H55_P1_D3D_DNS_SYNC_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "rm -rf \"\$D\"" EXIT; python3 -I -c "
+import os, sys, time
+d = sys.argv[1]
+fds = {}
+for i in range(7):
+    p = os.path.join(d, f\"event{i}\")
+    os.mkfifo(p)
+for i in range(7):
+    p = os.path.join(d, f\"event{i}\")
+    fd = os.open(p, os.O_RDWR | os.O_NONBLOCK)
+    hdr = f\"TITANIA-PAD\nname Pad{i}\nid 045e {i+1:04x}\nabs 0 -32768 32767\nkey 304\nend\n\".encode()
+    os.write(fd, hdr)
+    fds[i] = fd
+cmd = os.path.join(d, \"cmd\")
+open(os.path.join(d, \"ready\"), \"w\").close()
+end_t = time.time() + 15
+while time.time() < end_t:
+    if os.path.exists(cmd):
+        try: txt = open(cmd).read().strip()
+        except OSError: txt = \"\"
+        if txt:
+            try: os.unlink(cmd)
+            except OSError: pass
+            if txt == \"quit\": break
+            if txt.startswith(\"unplug \"):
+                idx = int(txt.split()[1])
+                if idx in fds:
+                    os.close(fds.pop(idx))
+                    try: os.unlink(os.path.join(d, f\"event{idx}\"))
+                    except OSError: pass
+    time.sleep(0.005)
+for fd in list(fds.values()):
+    try: os.close(fd)
+    except OSError: pass
+" "$D" & HP=$!; i=0; while [ ! -f "$D/ready" ] && [ $i -lt 200 ]; do sleep 0.01; i=$((i+1)); done; W="Z:$(printf "%s/cmd" "$D" | tr / \\\\)"; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D" TITANIA_H55_PAD_CMD="$W" prlimit --core=1 ../titania test_h55_p1_d3d_dns_sync_1440.exe; R=$?; kill $HP 2>/dev/null; wait $HP 2>/dev/null; exit $R'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -8743,14 +8743,15 @@ static WINAPI TT_NOSP DWORD tt_FlsAlloc(fls_cb_t cb) { return fls_alloc_slow_ms(
 static constexpr ULONG_PTR FLS_CB_FREEING_ = ~(ULONG_PTR)1;
 /* The callbacks in progress of ending threads and deleted fibers (tls_lock): FlsFree waits for those of its slot (recorded,
  * q1440.fls.while_the_callback_runs.*; bug: a DLL unloaded right after its FlsFree was executed after its unmap) */
-struct fls_run { DWORD slot; uint64_t thread; TEB_FLS_DATA_ *data; };
+struct fls_run { DWORD slot; uint64_t thread; TEB_FLS_DATA_ *data; uint64_t seq; };
 static std::vector<fls_run> fls_runs;
+static uint64_t fls_run_seq;
 static uint32_t fls_runs_n, fls_waits;
 static pthread_cond_t fls_cond = PTHREAD_COND_INITIALIZER;
 static void fls_run_begin(DWORD slot, TEB_FLS_DATA_ *data)
 {
     if (!tt::try_vec_grow(fls_runs, fls_runs.size() + 1)) return;
-    fls_runs.push_back({ slot, tt_current()->serial, data });
+    fls_runs.push_back({ slot, tt_current()->serial, data, ++fls_run_seq });
     __atomic_store_n(&fls_runs_n, (uint32_t)fls_runs.size(), __ATOMIC_RELEASE);
 }
 static bool fls_run_active(DWORD slot, TEB_FLS_DATA_ *data)
@@ -8761,18 +8762,29 @@ static bool fls_run_active(DWORD slot, TEB_FLS_DATA_ *data)
 static bool fls_run_end(uint64_t thread, bool all)   /* the thread's newest, or all; true if any entry's block was already freed */
 {
     bool freed = false;
-    for (size_t k = fls_runs.size(); k--; )
-        if (fls_runs[k].thread == thread) {
-            if (TEB_FLS_DATA_ *d = fls_runs[k].data) {
-                unsigned in_c = 0, c = fls_chunk_of(fls_runs[k].slot, &in_c);
-                if (void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE))
-                    __atomic_store_n(&dc[in_c + 1], (void *)NULL, __ATOMIC_RELEASE);
-            } else {
-                freed = true;
-            }
-            fls_runs.erase(fls_runs.begin() + (ptrdiff_t)k);
-            if (!all) break;
+    auto pop_at = [&](size_t k) {
+        if (TEB_FLS_DATA_ *d = fls_runs[k].data) {
+            unsigned in_c = 0, c = fls_chunk_of(fls_runs[k].slot, &in_c);
+            if (void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE))
+                __atomic_store_n(&dc[in_c + 1], (void *)NULL, __ATOMIC_RELEASE);
+        } else {
+            freed = true;
         }
+        fls_runs[k] = fls_runs.back();
+        fls_runs.pop_back();
+    };
+    if (all) {
+        for (size_t k = 0; k < fls_runs.size(); ) {
+            if (fls_runs[k].thread == thread) pop_at(k);
+            else k++;
+        }
+    } else {
+        size_t best = SIZE_MAX;
+        for (size_t k = 0; k < fls_runs.size(); k++)
+            if (fls_runs[k].thread == thread && (best == SIZE_MAX || fls_runs[k].seq > fls_runs[best].seq))
+                best = k;
+        if (best != SIZE_MAX) pop_at(best);
+    }
     __atomic_store_n(&fls_runs_n, (uint32_t)fls_runs.size(), __ATOMIC_RELEASE);
     if (fls_waits) pthread_cond_broadcast(&fls_cond);
     return freed;

@@ -1030,7 +1030,9 @@ void apply_filter_locked(const tt_si_policy &pol, std::shared_ptr<const tt_si_so
         if (xi.slot[s]) continue;
         Pad *best = nullptr;
         for (Pad *q : xi.pads)
-            if (!q->hidden && q->slot < 0 && q->slot_prio > (best ? best->slot_prio : 0)) best = q;
+            if (!q->hidden && q->slot < 0 && q->slot_prio > 0 &&
+                (!best || q->slot_prio > best->slot_prio || (q->slot_prio == best->slot_prio && q->id < best->id)))
+                best = q;
         if (best) {
             xi.slot[s] = best;
             best->slot = best->last_slot = s;
@@ -1207,11 +1209,14 @@ Pad *close_device(Pad *p)   /* xi.lock held */
         xi.keyq[p->slot].clear();
         Pad *best = nullptr;
         for (Pad *q : xi.pads)
-            if (q != p && !q->hidden && q->slot < 0 && q->slot_prio > (best ? best->slot_prio : 0)) best = q;
+            if (q != p && !q->hidden && q->slot < 0 && q->slot_prio > 0 &&
+                (!best || q->slot_prio > best->slot_prio || (q->slot_prio == best->slot_prio && q->id < best->id)))
+                best = q;
         if (best) { xi.slot[p->slot] = best; best->slot = best->last_slot = p->slot; best->ks_down = 0; best->ks_rep_bit = -1; }   /* it came when all four were taken */
         publish(p->slot);
     }
-    for (size_t i = 0; i < xi.pads.size(); i++) if (xi.pads[i] == p) { xi.pads.erase(xi.pads.begin() + (long)i); break; }
+    for (size_t i = 0; i < xi.pads.size(); i++)
+        if (xi.pads[i] == p) { xi.pads[i] = xi.pads.back(); xi.pads.pop_back(); break; }
     if (xi.pads.empty()) __atomic_store_n(&xi_filter_active, 0, __ATOMIC_RELEASE);
     p->closed = true;
     pthread_cond_broadcast(&xi.bat_cond);
