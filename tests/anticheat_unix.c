@@ -452,18 +452,30 @@ void *dlopen(const char *path, int flags)
                          pr.found, pr.has_pfx, wine_main, pr.has_libc, pr.has_stdcxx, pr.has_textrel, pre_pe, pr.is_libwine, has_ntmmap, has_wsc);
             }
             v19_log_line(logp, line);
-        } else if (getenv("TT_V19_STRICT_P10")) {
+        } else if (getenv("TT_V19_STRICT_P10") || getenv("TT_V19_STRICT_P12")) {
             if (pl >= 12 && !strcmp(path + pl - 12, "/kernel32.so"))
                 v19_log_line(logp, "V19_DLOPEN kernel32.so\n");
             else if (pl >= 14 && !strcmp(path + pl - 14, "/kernelbase.so"))
                 v19_log_line(logp, "V19_DLOPEN kernelbase.so\n");
+            else if (getenv("TT_V19_STRICT_P12") && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE) &&
+                     !__atomic_load_n(&v19_k32_hdr, __ATOMIC_ACQUIRE)) {
+                char dline[512];
+                snprintf(dline, sizeof dline, "V19_PRE_K32_DLOPEN path=%s\n", path);
+                v19_log_line(logp, dline);
+            }
         }
-    } else if (logp && path && !h && getenv("TT_V19_STRICT_P10")) {
+    } else if (logp && path && !h && (getenv("TT_V19_STRICT_P10") || getenv("TT_V19_STRICT_P12"))) {
         size_t pl = strlen(path);
         if (pl >= 12 && !strcmp(path + pl - 12, "/kernel32.so"))
             v19_log_line(logp, "V19_DLOPEN kernel32.so\n");
         else if (pl >= 14 && !strcmp(path + pl - 14, "/kernelbase.so"))
             v19_log_line(logp, "V19_DLOPEN kernelbase.so\n");
+        else if (getenv("TT_V19_STRICT_P12") && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE) &&
+                 !__atomic_load_n(&v19_k32_hdr, __ATOMIC_ACQUIRE)) {
+            char dline[512];
+            snprintf(dline, sizeof dline, "V19_PRE_K32_DLOPEN path=%s\n", path);
+            v19_log_line(logp, dline);
+        }
     }
     return h;
 }
@@ -749,6 +761,11 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
             } else if (!p3 && (is_img || is_dll || is_exe)) {
                 char line[640];
                 snprintf(line, sizeof line, "V19_PRE_P3_POLLUTION path=%s off=0x%lx len=0x%lx orig=%d caller_ntso=%d prot=%d fixed=%d\n",
+                         linkbuf, (unsigned long)off, (unsigned long)len, orig, caller_ntso, prot, fixed);
+                v19_log_line(logp, line);
+            } else if (!p3 && armed && getenv("TT_V19_STRICT_P12")) {
+                char line[640];
+                snprintf(line, sizeof line, "V19_PRE_P3_FD_MMAP path=%s off=0x%lx len=0x%lx orig=%d caller_ntso=%d prot=%d fixed=%d\n",
                          linkbuf, (unsigned long)off, (unsigned long)len, orig, caller_ntso, prot, fixed);
                 v19_log_line(logp, line);
             }

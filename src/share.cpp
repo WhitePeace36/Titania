@@ -43,6 +43,8 @@
 #include "util/open_eintr.h"
 #include "util/readdir.h"
 #include "util/share_hold.h"
+#include <sys/syscall.h>
+extern bool tt_anticheat_eos_game(void);
 #include "util/share_map.h"
 #include "util/try_alloc.h"
 #include <memory>
@@ -360,7 +362,13 @@ void init_lock_dir(void)
             if (!fstat(fd, &hst) && S_ISREG(hst.st_mode) &&
                 hst.st_uid == geteuid() && !(hst.st_mode & 077) &&
                 tt_fd_fill(fd, 4096) && !fstat(fd, &hst) && hst.st_size >= 4096) {
+#ifdef __x86_64__
+                void *m = ::tt_anticheat_eos_game()
+                    ? (void *)syscall(SYS_mmap, (void *)nullptr, (size_t)4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)0)
+                    : mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+#else
                 void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+#endif
                 if (m != MAP_FAILED) {
                     auto *h = (share_hint *)m;
                     tt_nosuspend_enter();

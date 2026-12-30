@@ -234,6 +234,12 @@ const char *tt_runtime_binary_path(void)
 extern "C" char tt_syscall_fast_dispatch[];
 extern void tt_syscall_update_dispatcher(void *fn);
 #endif
+#ifdef __x86_64__
+static void *syscall_dispatcher_ptr = (void *)tt_syscall_fast_dispatch;       /* ntdll!__wine_syscall_dispatcher */
+#else
+static NTSTATUS WINAPI wine_syscall_dispatcher_stub(void) { return ST_NOT_IMPLEMENTED; }
+static void *syscall_dispatcher_ptr = (void *)wine_syscall_dispatcher_stub;   /* ntdll!__wine_syscall_dispatcher */
+#endif
 namespace {
 using ntdll_mmap_fn = void *(*)(void *, size_t, int, int, int, off_t);
 int shim_state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */
@@ -250,6 +256,7 @@ void record_shim(void *h)
         set_disp((void *)tt_syscall_fast_dispatch);
         if (void *disp = dlsym(h, "__wine_syscall_dispatcher")) {
             __atomic_store_n(&shim_syscall_dispatcher, disp, __ATOMIC_RELEASE);
+            __atomic_store_n(&syscall_dispatcher_ptr, disp, __ATOMIC_RELEASE);
             tt_syscall_update_dispatcher(disp);
         }
     }
@@ -507,8 +514,6 @@ static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, vo
     return st;
 }
 static void *dispatcher_ptr = (void *)unix_call_dispatcher;   /* ntdll!__wine_unix_call_dispatcher */
-static NTSTATUS WINAPI wine_syscall_dispatcher_stub(void) { return ST_NOT_IMPLEMENTED; }
-static void *syscall_dispatcher_ptr = (void *)wine_syscall_dispatcher_stub;   /* ntdll!__wine_syscall_dispatcher */
 static UINT64 unixlib_handle_val = (UINT64)(uintptr_t)&ntdll_unixlib_sentinel;   /* ntdll!__wine_unixlib_handle */
 void *tt_unix_call_dispatcher_fn(void) { return (void *)unix_call_dispatcher; }
 void *tt_wine_syscall_dispatcher_fn(void)

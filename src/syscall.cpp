@@ -675,21 +675,36 @@ static void stubs_init(void)
         stubs_on = true;
         return;
     }
-    void *p = mmap((void *)TABLE_PAGE, TABLE_SPAN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (tt_kuser_reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE), -1, 0);
+    extern bool tt_anticheat_eos_game(void);
+    const bool eos_raw = tt_anticheat_eos_game();
+    const int fixed_flag = tt_kuser_reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE;
+    auto smap = [eos_raw](void *a, size_t n, int prot, int flags) -> void * {
+        if (eos_raw) return (void *)syscall(SYS_mmap, a, n, prot, flags, -1, (off_t)0);
+        return mmap(a, n, prot, flags, -1, 0);
+    };
+    void *p = smap((void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | fixed_flag);
     if (p != (void *)TABLE_PAGE) {
-        if (p != MAP_FAILED) munmap(p, TABLE_SPAN);
+        if (p != MAP_FAILED) munmap(p, 0x1000);
         TT_TRACE("syscall: 0x7FFE1000 not available: ntdll's Nt exports are the functions themselves\n");
         return;
     }
+    void *p_tab = smap((void *)NT_TABLE_PAGE, TABLE_SPAN - 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | fixed_flag);
+    if (p_tab != (void *)NT_TABLE_PAGE) {
+        if (p_tab != MAP_FAILED) munmap(p_tab, TABLE_SPAN - 0x1000);
+        munmap(p, 0x1000);
+        TT_TRACE("syscall: 0x7FFE2000 not available: ntdll's Nt exports are the functions themselves\n");
+        return;
+    }
     void **t = (void **)p;
-    void **nt_t = (void **)((uint8_t *)p + NT_TABLE_OFF);
+    void **nt_t = (void **)p_tab;
     extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);   /* TITANIA_RELAY=1: through the relay */
     for (unsigned i = 0; i < NSYS; i++)
         nt_t[i] = tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub;
     extern void *tt_unixlib_syscall_dispatcher(void);
     void *disp = tt_unixlib_syscall_dispatcher();
     t[0] = disp ? disp : (void *)tt_syscall_fast_dispatch;
-    mprotect(p, TABLE_SPAN, PROT_READ);
+    mprotect(p_tab, TABLE_SPAN - 0x1000, PROT_READ);
+    if (!eos_raw) mprotect(p, 0x1000, PROT_READ);   /* EOS leaves 0x7FFE1000 RW as a standalone 1-page VMA matching Proton */
     if (!tt_kuser_reserved) tt_vm_hide_range(p, TABLE_SPAN);   /* when tt_kuser_reserved, tt_kuser_init() already hid [0x7FFE1000, 0x7FFF0000) */
     tt_kuser_put32(0x308, 1);   /* SystemCall: the stubs take the jne */
     unnamed_register();
@@ -698,12 +713,42 @@ static void stubs_init(void)
 void tt_syscall_update_dispatcher(void *fn)
 {
     if (!fn || !stubs_on || stubs_native) return;
+    extern bool tt_anticheat_eos_game(void);
     pthread_mutex_lock(&table_lock);
     void **t = (void **)TABLE_PAGE;
-    if (mprotect(t, 0x1000, PROT_READ | PROT_WRITE) == 0) {
+    if (tt_anticheat_eos_game()) {
+        __atomic_store_n(&t[0], fn, __ATOMIC_RELEASE);
+    } else if (mprotect(t, 0x1000, PROT_READ | PROT_WRITE) == 0) {
         __atomic_store_n(&t[0], fn, __ATOMIC_RELEASE);
         mprotect(t, 0x1000, PROT_READ);
     }
+    pthread_mutex_unlock(&table_lock);
+}
+extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);
+/* Match Proton's exact post-ntdll.dll sequence on EOS: 1-page RW anonymous mmap at 0x7FFE1000 via ntdll.so. */
+void tt_syscall_replay_eos_dispatcher_page(void)
+{
+    if (!stubs_on || stubs_native) return;
+    auto nt_mmap = tt_unixlib_ntdll_mmap();
+    if (!nt_mmap) return;
+    extern void *tt_unixlib_syscall_dispatcher(void);
+    void *disp = tt_unixlib_syscall_dispatcher();
+    if (!disp) disp = (void *)tt_syscall_fast_dispatch;
+    pthread_mutex_lock(&table_lock);
+    bool unmapped = (syscall(SYS_munmap, (void *)TABLE_PAGE, 0x1000) == 0);
+    void *p = nt_mmap((void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | (unmapped ? MAP_FIXED_NOREPLACE : MAP_FIXED), -1, 0);
+    if (p != (void *)TABLE_PAGE) {
+        if (p != MAP_FAILED) munmap(p, 0x1000);
+        p = nt_mmap((void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (p != (void *)TABLE_PAGE) {
+            if (p != MAP_FAILED) munmap(p, 0x1000);
+            p = (void *)syscall(SYS_mmap, (void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0);
+        }
+    }
+    if (p == (void *)TABLE_PAGE) __atomic_store_n(&((void **)p)[0], disp, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&table_lock);
 }
 /* populate win32u's table pages once (called under w32_init_lock from tt_win32u_init) */

@@ -87,6 +87,7 @@ extern const char tt_amd_software_version[];   /* src/amd_gpu.cpp */
 #include <time.h>
 #include <cpuid.h>
 #include <sys/syscall.h>
+extern bool tt_anticheat_eos_game(void);
 #include <linux/futex.h>
 
 using u16 = std::u16string;
@@ -2560,7 +2561,13 @@ void map_gen(bool take_session_lock = true)
      * no mark, and what processes with registry.gen write until one without, or a new one, finishes it is lost) */
     if (!already) reg.gen_shut = fd < 0 && errno != EACCES && errno != EPERM;
     if (fd < 0) return;
-    void *m = already ? (void *)reg.gen : (tt_fd_fill(fd, 4096) ? mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED);
+    auto gen_mmap = [](void *a, size_t n, int p, int f, int mfd, off_t o) -> void * {
+#ifdef __x86_64__
+        if (::tt_anticheat_eos_game()) return (void *)syscall(SYS_mmap, a, n, p, f, mfd, o);
+#endif
+        return mmap(a, n, p, f, mfd, o);
+    };
+    void *m = already ? (void *)reg.gen : (tt_fd_fill(fd, 4096) ? gen_mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED);
     if (m == MAP_FAILED) { close(fd); return; }
     /* REGSP-1: user-session processes hold LOCK_SH on registry.gen once the registry is loaded so exiting
      * processes know whether another registry-using user process is still alive in the prefix (service hosts

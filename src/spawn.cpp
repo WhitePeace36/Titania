@@ -910,6 +910,14 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
 {
     return tt_object_export_ref(h, e, fd_out, path, nullptr, nullptr);
 }
+static void *spawn_eos_mmap(size_t n, int fd)
+{
+#ifdef __x86_64__
+    extern bool tt_anticheat_eos_game(void);
+    if (tt_anticheat_eos_game()) return (void *)syscall(SYS_mmap, (void *)nullptr, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)0);
+#endif
+    return mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+}
 /* takes the fd */
 tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
 {
@@ -1068,7 +1076,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
                 sh_hdr.magic == SPAWN_MAGIC && sh_hdr.size >= sizeof(tt_spawn_shared) &&
                 (uint64_t)sh_hdr.size <= (uint64_t)sst.st_size &&
                 (uint64_t)sh_hdr.size <= (uint64_t)SIZE_MAX) {
-                void *sm = mmap(NULL, (size_t)sh_hdr.size, PROT_READ | PROT_WRITE, MAP_SHARED, shfd, 0);
+                void *sm = spawn_eos_mmap((size_t)sh_hdr.size, shfd);
                 if (sm != MAP_FAILED) {
                     o->u.process.shared = (tt_spawn_shared *)sm;
                     proc_shared_fd_put(o, shfd);
@@ -1339,7 +1347,7 @@ void tt_spawn_child_init(void)
         close(fd);
         return;
     }
-    void *m = mmap(NULL, (size_t)sh_hdr.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *m = spawn_eos_mmap((size_t)sh_hdr.size, fd);
     if (m == MAP_FAILED) { close(fd); return; }
     tt_spawn_info = (tt_spawn_shared *)m;
     spawn_info_mapped = (size_t)sh_hdr.size;
@@ -1467,7 +1475,7 @@ void tt_spawn_publish_tid_early(DWORD tid)
     int fd = atoi(fd_s);
     struct stat st;
     if (fstat(fd, &st) || (unsigned long long)st.st_ino != strtoull(ino_s + 1, NULL, 10) || st.st_size < (off_t)sizeof(tt_spawn_shared)) return;
-    tt_spawn_shared *sh = (tt_spawn_shared *)mmap(NULL, sizeof *sh, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    tt_spawn_shared *sh = (tt_spawn_shared *)spawn_eos_mmap(sizeof *sh, fd);
     if (sh == MAP_FAILED) return;
     if (sh->magic == SPAWN_MAGIC && (sh->flags & TT_SPAWN_MAIN_THREAD)) {
         if ((sh->flags & TT_SPAWN_HAS_SDS) && sh->proc_sd_size >= 20 && sh->proc_sd_size <= TT_SD_MAX) {   /* its descriptor counts before anybody can open it */

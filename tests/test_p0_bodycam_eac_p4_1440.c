@@ -167,6 +167,7 @@ static void check_trampoline_windows(const char *tag)
         { "ntdll-0x1000",  ntdll_base - 0x1000u  },
         { "k32-0x10000",   k32_base - 0x10000u   },
         { "k32-0xe000",    k32_base - 0xe000u    },
+        { "k32-0x1000",    k32_base - 0x1000u    },
     };
     for (int i = 0; i < (int)(sizeof probes / sizeof probes[0]); i++) {
         intptr_t got = linux_mmap_fixed_noreplace(probes[i].addr, 0x1000u);

@@ -24404,3 +24404,21 @@ src/kernel32_heap.cpp                 ^test_h51_p1_av6_dlk5_perf4_1440\b
 src/ws2_32_ext.cpp                    ^test_h51_p1_av6_dlk5_perf4_1440\b
 src/user32_misc.cpp                   ^test_h51_p1_av6_dlk5_perf4_1440\b
 tests/test_h51_p1_av6_dlk5_perf4_1440.c ^test_h51_p1_av6_dlk5_perf4_1440\b
+
+# test_p0_bodycam_eac_p12_1440: BODYCAM-EAC-P12 (EOS host window [0x700200000000,0x720200000000), pre-PRCTL#3 raw SYS_mmap siblings, 0x7FFE1000 1-page RW replay + SET_GS after ntdll.dll, syscall_dispatcher_ptr sync, pre-PRCTL#3 libxml2 dlopen avoidance, lowercase EOS EAT dir names)
+Makefile                              ^test_p0_bodycam_eac_p12_1440\b
+src/kernel32_vm.cpp                   ^test_p0_bodycam_eac_p12_1440\b
+src/file_lock.cpp                     ^test_p0_bodycam_eac_p12_1440\b
+src/registry.cpp                      ^test_p0_bodycam_eac_p12_1440\b
+src/share.cpp                         ^test_p0_bodycam_eac_p12_1440\b
+src/console_output.cpp                ^test_p0_bodycam_eac_p12_1440\b
+src/console_tty.cpp                   ^test_p0_bodycam_eac_p12_1440\b
+src/spawn.cpp                         ^test_p0_bodycam_eac_p12_1440\b
+src/shobj.cpp                         ^test_p0_bodycam_eac_p12_1440\b
+src/syscall.cpp                       ^test_p0_bodycam_eac_p12_1440\b
+src/anticheat.cpp                     ^test_p0_bodycam_eac_p12_1440\b
+src/unixlib.cpp                       ^test_p0_bodycam_eac_p12_1440\b
+src/actctx.cpp                        ^test_p0_bodycam_eac_p12_1440\b
+src/loader.cpp                        ^test_p0_bodycam_eac_p12_1440\b
+tests/anticheat_unix.c                ^test_p0_bodycam_eac_p12_1440\b
+tests/test_p0_bodycam_eac_p12_1440.c  ^test_p0_bodycam_eac_p12_1440\b

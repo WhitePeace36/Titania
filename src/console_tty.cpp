@@ -277,7 +277,14 @@ void tt_tty_bind(int fd)
         self = getpid();
         pthread_atfork(nullptr, nullptr, [] { __atomic_store_n(&bound, false, __ATOMIC_RELEASE); });   /* a host library's fork: not a process of the console */
     }
+#ifdef __x86_64__
+    extern bool tt_anticheat_eos_game(void);
+    void *m = tt_anticheat_eos_game()
+        ? (void *)syscall(SYS_mmap, (void *)view, (size_t)HEAD, PROT_READ | PROT_WRITE, MAP_SHARED | (view ? MAP_FIXED : 0), fd, (off_t)0)
+        : mmap(view, HEAD, PROT_READ | PROT_WRITE, MAP_SHARED | (view ? MAP_FIXED : 0), fd, 0);
+#else
     void *m = mmap(view, HEAD, PROT_READ | PROT_WRITE, MAP_SHARED | (view ? MAP_FIXED : 0), fd, 0);
+#endif
     if (m == MAP_FAILED) return;
     view = (tt_console_shm *)m;
     uint32_t none = 0;

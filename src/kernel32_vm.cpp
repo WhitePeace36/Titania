@@ -951,7 +951,16 @@ tt_proc_page *tt_proc_page_make(void)
     if (!pg) {
         int fd = (int)syscall(SYS_memfd_create, "titania-proc", 1u /* MFD_CLOEXEC */ | 2u /* MFD_ALLOW_SEALING */);
         void *p = MAP_FAILED;
-        if (fd >= 0 && tt_fd_fill(fd, 4096)) p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (fd >= 0 && tt_fd_fill(fd, 4096)) {
+#ifdef __x86_64__
+            extern bool tt_anticheat_eos_game(void);
+            p = tt_anticheat_eos_game()
+                ? (void *)syscall(SYS_mmap, (void *)nullptr, (size_t)4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)0)
+                : mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+#else
+            p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+#endif
+        }
         if (p != MAP_FAILED) {
             fcntl(fd, 1033 /* F_ADD_SEALS */, 2 | 4 | 1 /* F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL */);
             tt_vm_hide_range(p, 4096);
@@ -9524,6 +9533,12 @@ void tt_vm_seal_above_user_limit(void) {}
 uintptr_t tt_vm_place_top(void) { return vm_place_max; }
 /* shortcut: the program sees an address above 2 GiB when these 256 MB are full, and before Linux 6.11 when the next place is taken
  * (vm_find_try has no list then); give such mappings a place in the pools and a call that frees it if programs get there */
+static inline void *vm_eos_raw_mmap(void *a, size_t n, int p, int f, int fd, off_t o)
+{
+    extern bool tt_anticheat_eos_game(void);
+    if (fd >= 0 && tt_anticheat_eos_game()) return (void *)syscall(SYS_mmap, a, n, p, f, fd, o);
+    return mmap(a, n, p, f, fd, o);
+}
 static __attribute__((noinline, cold)) void *mmap_below_2g(size_t size, int prot, int flags, int fd, off_t off)
 {
     static uintptr_t next = VM_SMALL_HI;   /* atomic: the last place given; they go down from there */
@@ -9531,7 +9546,7 @@ static __attribute__((noinline, cold)) void *mmap_below_2g(size_t size, int prot
     if (span < size || span > VM_SMALL_HI - VM_SMALL_LO) return MAP_FAILED;
     uintptr_t at = last - VM_SMALL_LO >= span ? last - span : VM_SMALL_HI - span;
     for (int tries = 0; tries < 8 && at && at != (uintptr_t)-1; tries++) {
-        void *p = mmap((void *)at, size, prot, flags | MAP_FIXED_NOREPLACE, fd, off);
+        void *p = vm_eos_raw_mmap((void *)at, size, prot, flags | MAP_FIXED_NOREPLACE, fd, off);
         if (p == (void *)at) { __atomic_store_n(&next, at, __ATOMIC_RELAXED); return p; }
         if (p != MAP_FAILED) munmap(p, size);   /* (a kernel without MAP_FIXED_NOREPLACE) */
         else if (errno != EEXIST) return MAP_FAILED;
@@ -9544,7 +9559,7 @@ void *tt_vm_mmap_user(size_t size, int prot, int flags, int fd, off_t off)
     void *p = MAP_FAILED;
     if (__builtin_expect(vm_place_max == VM_BELOW_2G, 0))
         p = mmap_below_2g(size, prot, flags, fd, off);
-    if (p == MAP_FAILED) p = mmap(NULL, size, prot, flags, fd, off);
+    if (p == MAP_FAILED) p = vm_eos_raw_mmap(NULL, size, prot, flags, fd, off);
     if (p != MAP_FAILED) vm_changed();
     return p;
 }
@@ -9617,6 +9632,12 @@ void tt_address_space_init(const char *exe, char **argv)
     exe_flags(exe, &file_flags, &dll_flags);
     const bool below_2g = !(file_flags & 0x20 /* IMAGE_FILE_LARGE_ADDRESS_AWARE */);
     const uintptr_t kuser = 0x7FFE0000, top = tt_max_app_address() + 1;
+    extern bool tt_anticheat_eos_process(void);
+    const bool eos_host = tt_anticheat_eos_process();
+    /* EOS core builtins live at 0x6FFFFB000000 and start_protected_game's raw syscall page at 0x700100000000;
+     * place the 2 TiB host mmap(NULL) window above both so Linux top-down mmap(NULL) never steals their holes. */
+    const uintptr_t host_lo = eos_host ? (uintptr_t)0x700200000000ull : VM_HOST_LO;
+    const uintptr_t host_hi = eos_host ? (uintptr_t)0x720200000000ull : VM_HOST_HI;
     /* a pool is whole 64 KiB units; what is cut off at its ends is reserved too (bug while writing this: the
      * kernel put the PEB into such a sliver, above 8 TB) */
     static struct { uintptr_t a, e; bool pool, in_pool; } resv[4096]; static int nresv;   /* every reservation made, to take them back (below) */
@@ -9637,7 +9658,7 @@ void tt_address_space_init(const char *exe, char **argv)
         const struct { uintptr_t lo, hi; int kind; } part[] = {
             { min_addr, below_2g ? VM_SMALL_LO : kuser, 1 },
             { below_2g ? VM_SMALL_HI : kuser, kuser, 1 },
-            { kuser, kuser + 0x10000, 2 }, { kuser + 0x10000, VM_HOST_LO, 1 }, { VM_HOST_HI, top, 1 }, { top, ~(uintptr_t)0, 0 } };
+            { kuser, kuser + 0x10000, 2 }, { kuser + 0x10000, host_lo, 1 }, { host_hi, top, 1 }, { top, ~(uintptr_t)0, 0 } };
         for (auto &pt : part) {
             uintptr_t lo = a > pt.lo ? a : pt.lo, hi = e < pt.hi ? e : pt.hi;
             if (lo >= hi) continue;
@@ -9679,12 +9700,13 @@ void tt_address_space_init(const char *exe, char **argv)
     if (nresv) {
         const size_t probe_size = (size_t)64 << 20;
         void *probe = mmap(NULL, probe_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        bool ok = probe != MAP_FAILED && (uintptr_t)probe >= VM_HOST_LO && (uintptr_t)probe + probe_size <= VM_HOST_HI;
+        bool ok = probe != MAP_FAILED && (uintptr_t)probe >= host_lo && (uintptr_t)probe + probe_size <= host_hi;
         if (probe != MAP_FAILED) munmap(probe, probe_size);
         if (!ok) {
             for (int i = 0; i < nresv; i++) munmap((void *)resv[i].a, resv[i].e - resv[i].a);
             nresv = 0; vm_npool = 0; tt_kuser_reserved = false;
-            tt_log("vm: the kernel does not place mappings in [6 TB, 8 TB) here (%s): legacy address-space layout\n",
+            tt_log("vm: the kernel does not place mappings in %s here (%s): legacy address-space layout\n",
+                   eos_host ? "[0x700200000000, 0x720200000000)" : "[6 TB, 8 TB)",
                    probe == MAP_FAILED ? "no room for a mapping without an address" : "a mapping without an address landed elsewhere");
             return;
         }
@@ -9734,7 +9756,7 @@ void tt_address_space_init(const char *exe, char **argv)
             } else tt_log("vm: the range of the EOS bootstrapper's system-call page (%#lx) is not free\n", (unsigned long)eos_lo);
         }
     }
-    drain_high_heap();
+    if (!eos_host) drain_high_heap();
     if (below_2g) {
         vm_place_max = VM_BELOW_2G;
         /* Windows keeps the rest of the 4 GiB as one reserved region that the program can neither use nor free */

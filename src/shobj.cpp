@@ -677,7 +677,14 @@ bool tt_shobj_promote(tt_object *o)
 tt_object *tt_shobj_attach(int fd)
 {
     if (alive_token()) return NULL;
+#ifdef __x86_64__
+    extern bool tt_anticheat_eos_game(void);
+    tt_shared_page *p = (tt_shared_page *)(tt_anticheat_eos_game()
+        ? (void *)syscall(SYS_mmap, (void *)nullptr, (size_t)PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)0)
+        : mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+#else
     tt_shared_page *p = (tt_shared_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+#endif
     if (p == MAP_FAILED) return NULL;
     if (__atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) != PAGE_MAGIC) { munmap(p, PAGE_SIZE_); return NULL; }
     tt_object *o = wrap(fd, p, NULL);

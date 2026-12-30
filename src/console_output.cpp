@@ -38,6 +38,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+extern bool tt_anticheat_eos_game(void);
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -274,6 +275,13 @@ static tt_console_sess *sess_ref(tt_console_sess *s)
     if (s) __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
     return s;
 }
+static void *con_mmap(void *a, size_t n, int p, int f, int fd, off_t o)
+{
+#ifdef __x86_64__
+    if (::tt_anticheat_eos_game()) return (void *)syscall(SYS_mmap, a, n, p, f, fd, o);
+#endif
+    return mmap(a, n, p, f, fd, o);
+}
 static tt_console_sess *sess_from_fd(int fd)
 {
     tt::KeepErrno ke;
@@ -283,7 +291,7 @@ static tt_console_sess *sess_from_fd(int fd)
         close(fd);
         return nullptr;
     }
-    void *m = mmap(nullptr, sizeof(tt_console_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *m = con_mmap(nullptr, sizeof(tt_console_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) { close(fd); return nullptr; }
     auto *shm = (tt_console_shm *)m;
     if (shm->magic != TT_CONSOLE_SHM_MAGIC) { munmap(m, sizeof(tt_console_shm)); close(fd); return nullptr; }
@@ -304,7 +312,7 @@ static tt_console_sess *sess_create_new(int w, int h, bool has_window)
     int fd = (int)syscall(SYS_memfd_create, "titania-con2", 1u /* MFD_CLOEXEC */);
     if (fd < 0) return nullptr;
     if (!tt_fd_fill(fd, sizeof(tt_console_shm))) { close(fd); return nullptr; }
-    void *m = mmap(nullptr, sizeof(tt_console_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *m = con_mmap(nullptr, sizeof(tt_console_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) { close(fd); return nullptr; }
     auto *shm = (tt_console_shm *)m;
     shm->magic = TT_CONSOLE_SHM_MAGIC;
@@ -2827,7 +2835,7 @@ tt_object *tt_console_obj_import_alt(int sfd, int afd, uint64_t meta)
         close(afd); tt_console_sess_release(s); return nullptr;
     }
     size_t map_sz = (size_t)st.st_size;
-    void *m = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, afd, 0);
+    void *m = con_mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, afd, 0);
     if (m == MAP_FAILED) { close(afd); tt_console_sess_release(s); return nullptr; }
     auto *ashm = (tt_alt_buf_shm *)m;
     if (ashm->magic != TT_ALT_BUF_MAGIC) {

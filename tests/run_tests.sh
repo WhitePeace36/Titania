@@ -9986,6 +9986,97 @@ run "test_h51_p1_uni4_caps_1440 (Bug Hunt 51 P1s: H51-UNI-03/04/05, H51-AV-08, H
 run "test_h51_p1_com5_av8_1440 (Bug Hunt 51 P1s: H51-COM-04..09 COM/SEH teardown & handle ABA, H51-AV-07/08/09 RO *out & locked STL, H51-ABI-03 hlink <2GiB IStream, H51-PRF-07 dcomp transform parents)" "TEST_H51_P1_COM5_AV8_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p1_com5_av8_1440.exe
 run "test_h51_p0_opc_rpc_av2_1440 (Bug Hunt 51 P0/P1/P2: OPC/ROT/RPC/DNS/SNMP/Kernel32/Fusion/Moniker/OleAut32/MSHTML/ADO/D3D10)" "TEST_H51_P0_OPC_RPC_AV2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p0_opc_rpc_av2_1440.exe
 run "test_h51_p1_av6_dlk5_perf4_1440 (Bug Hunt 51 P1: H51-DLK-05/06/07/08, H51-PRF-04/05/08, H51-AV-06, H51-ABI-05)" "TEST_H51_P1_AV6_DLK5_PERF4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p1_av6_dlk5_perf4_1440.exe
+run "test_p0_bodycam_eac_p12_1440 (BODYCAM-EAC-P12: EOS host window [0x700200000000,0x720200000000), zero pre-PRCTL#3 libc!mmap(fd>=0) & dlopen(libxml2), standalone 1-page RW 0x7FFE1000 via ntdll.so after ntdll.dll, lowercase EOS EAT dir names)" "TEST_P0_BODYCAM_EAC_P12_1440 OK" python3 -I -c '
+import os, shutil, struct, subprocess, sys, tempfile
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+def pe_eat_name(path):
+    data = open(path, "rb").read()
+    lf = struct.unpack_from("<I", data, 0x3C)[0]
+    exp_rva = struct.unpack_from("<I", data, lf + 24 + 112)[0]
+    nsec = struct.unpack_from("<H", data, lf + 6)[0]
+    optsz = struct.unpack_from("<H", data, lf + 20)[0]
+    def rva_to_off(rva):
+        so = lf + 24 + optsz
+        for i in range(nsec):
+            vsz, va, raw, ptr = struct.unpack_from("<IIII", data, so + i * 40 + 8)
+            span = max(vsz, raw)
+            if va <= rva < va + span:
+                return ptr + (rva - va)
+        return None
+    eo = rva_to_off(exp_rva)
+    nrva = struct.unpack_from("<I", data, eo + 12)[0]
+    no = rva_to_off(nrva)
+    end = data.index(b"\x00", no)
+    return data[no:end].decode("ascii")
+if x64:
+    for dll in ("ntdll.dll", "kernel32.dll", "kernelbase.dll"):
+        p = os.path.abspath(os.path.join("..", "lib", "wine", "x86_64-windows", dll))
+        got = pe_eat_name(p)
+        if got != dll:
+            fail("%s on-disk EAT Name=%r != %r" % (dll, got, dll))
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_STRICT_P12", "TT_V19_LOG_LDR"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_p0_bodycam_eac_p12_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    td = tempfile.mkdtemp(prefix="tt-p12-i386-")
+    try:
+        exe_copy = os.path.join(td, "test_p0_bodycam_eac_p12_1440.exe")
+        shutil.copy2(exe, exe_copy)
+        open(exe_copy + ".manifest", "w").write(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+            "  <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\"><application><supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/></application></compatibility>\n"
+            "</assembly>\n"
+        )
+        e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
+        r1 = subprocess.run([os.path.abspath("../titania"), exe_copy, "--eos-p12"], env=e1, capture_output=True, text=True)
+        if r1.returncode != 0: fail("i386 --eos-p12 failed rc=%d out=%r err=%r" % (r1.returncode, r1.stdout, r1.stderr))
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+    print("TEST_P0_BODYCAM_EAC_P12_1440 OK"); sys.exit(0)
+td = tempfile.mkdtemp(prefix="tt-p12-v19-")
+try:
+    exe_copy = os.path.join(td, "test_p0_bodycam_eac_p12_1440.exe")
+    shutil.copy2(exe, exe_copy)
+    # External manifest with supportedOS (Win10) + Common-Controls v6 to exercise EOS pre-PRCTL#3 libxml2 avoidance.
+    open(exe_copy + ".manifest", "w").write(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+        "  <dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/></dependentAssembly></dependency>\n"
+        "  <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\"><application><supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/></application></compatibility>\n"
+        "</assembly>\n"
+    )
+    lg = os.path.join(td, "v19.log")
+    ep12 = base_env.copy()
+    ep12.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+                 "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+                 "TT_V19_LOG": lg, "TT_V19_STRICT_P6": "1", "TT_V19_STRICT_P10": "1", "TT_V19_STRICT_P12": "1"})
+    rp12 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe_copy, "--eos-p12"],
+                          env=ep12, capture_output=True, text=True)
+    ltxt = open(lg).read() if os.path.exists(lg) else ""
+    if rp12.returncode != 0:
+        fail("--eos-p12 failed rc=%d out=%r err=%r log=%r" % (rp12.returncode, rp12.stdout, rp12.stderr, ltxt))
+    lines = ltxt.splitlines()
+    bad_fd = [l for l in lines if l.startswith("V19_PRE_P3_FD_MMAP ")]
+    if bad_fd:
+        fail("pre-PRCTL#3 libc!mmap(fd>=0) leak(s) detected: %r" % bad_fd)
+    bad_dl = [l for l in lines if l.startswith("V19_PRE_K32_DLOPEN ")]
+    if bad_dl:
+        fail("pre-kernel32.dll dlopen leak(s) detected: %r" % bad_dl)
+    i_nt = ltxt.find("V19_MMAP ntdll.dll off=0x0 ")
+    i_7f = ltxt.find("V19_RESERVE addr=0x7ffe1000 len=0x1000 caller_ntso=1 prot=3 ")
+    i_k32 = ltxt.find("V19_MMAP kernel32.dll off=0x0 ")
+    if not (0 <= i_nt < i_7f < i_k32):
+        fail("0x7FFE1000 replay ordering wrong (nt=%d 7ffe1000=%d k32=%d): %r" % (i_nt, i_7f, i_k32, ltxt))
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_P0_BODYCAM_EAC_P12_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

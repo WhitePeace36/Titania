@@ -481,6 +481,13 @@ static bool is_comctl32_v6_lname(const char *lname) { return !strcmp(lname, "com
 static const char *eat_dll_stem(const char *lname) { return is_comctl32_v6_lname(lname) ? "comctl32" : lname; }
 static bool comctl32_v6_active(void)
 {
+    extern bool tt_anticheat_eos_game(void);
+    extern bool tt_anticheat_game_named(void);
+    if (tt_anticheat_eos_game() && !tt_anticheat_game_named()) {
+        extern int tt_actctx_eos_pre_comctl32_v6(void);
+        int r = tt_actctx_eos_pre_comctl32_v6();
+        if (r >= 0) return r != 0;
+    }
     typedef BOOL (WINAPI *facss_t)(DWORD, const void *, ULONG, LPCWSTR, void *);
     static facss_t const pFind = (facss_t)tt_builtin_lookup("kernel32", "FindActCtxSectionStringW");
     if (!pFind) return false;
@@ -3496,7 +3503,8 @@ static void *dll_tail_thunk(const char *upper, const char *en, const void *fn, b
 static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_stubs, uint8_t *dir, uint8_t *thunks,
                           uint8_t *pdata, uint32_t *pdata_used, uint8_t *table, bool relay = false, uint32_t image_base = 0,
                           uint8_t *reloc = nullptr, uint32_t *reloc_used = nullptr, bool sentinel_table = false,
-                          uint32_t *disk_sum = nullptr, const builtin_eat_plan *kept = nullptr, bool skip_pre = false)
+                          uint32_t *disk_sum = nullptr, const builtin_eat_plan *kept = nullptr, bool skip_pre = false,
+                          bool wine_lower_name = false)
 {
     if (pdata_used) *pdata_used = 0;
     if (reloc_used) *reloc_used = 0;
@@ -3590,8 +3598,10 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
 #include "eat_shared_names.inc"
 #undef TT_EAT_DIR_NAME
             };
-            for (const char *w : as_windows)
-                if (tt_ascii_ieq(w, dll_str)) { memcpy(dll_str, w, dll_len); break; }
+            if (!wine_lower_name) {
+                for (const char *w : as_windows)
+                    if (tt_ascii_ieq(w, dll_str)) { memcpy(dll_str, w, dll_len); break; }
+            }
             if (dir) memcpy(dir + so, dll_str, dll_len);
             if (disk_sum) pe_sum_at(sum, at + so, dll_str, dll_len);
         }
@@ -4306,6 +4316,8 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
 #else
     uint32_t reloc_bytes = 0;
 #endif
+    extern bool tt_anticheat_eos_game(void);
+    const bool wine_lower = tt_anticheat_eos_game() && (!strcmp(d.lname, "kernel32") || !strcmp(d.lname, "kernelbase"));
     bool ok = dir && thunks && table && (L.pdata_span == 0 || pdata) && (L.reloc_span == 0 || reloc) &&
               lazy_dir_fill(d.lname, L, stubs, dir, thunks, pdata,
 #ifdef __x86_64__
@@ -4325,7 +4337,7 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
 #else
                             nullptr,
 #endif
-                            false, nullptr, kept.mem ? &kept : nullptr);
+                            false, nullptr, kept.mem ? &kept : nullptr, /*skip_pre=*/false, wine_lower);
     if (kept.mem) scratch_unmap(kept.mem, kept.scratch);
 #ifndef __x86_64__
     if (ok && !strcmp(d.lname, "user32")) user32_unforward(d, dir, relay);
@@ -5572,7 +5584,7 @@ static bool builtin_image_file_ex(const char *lname, std::vector<uint8_t> &out, 
                            L.pdata_span ? b + L.pdata_rva : nullptr, &pdata_bytes,
                            TT_64 ? b + L.table_rva : nullptr, false, (uint32_t)image_base,
                            L.reloc_rva ? b + L.reloc_rva : nullptr, &reloc_bytes, /*sentinel_table=*/true, nullptr,
-                           kept.mem ? &kept : nullptr)) {
+                           kept.mem ? &kept : nullptr, /*skip_pre=*/false, /*wine_lower_name=*/wine_sig)) {
             memset(b + L.thunk_rva, 0, L.thunk_end - L.thunk_rva);
             memset(b + L.dir_rva, 0, L.dir_end - L.dir_rva);
             if (L.pdata_span) memset(b + L.pdata_rva, 0, L.pdata_span);
@@ -5760,7 +5772,8 @@ extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, o
  * live .data/header/IAT/saved .text pages, then tighten RO/RX sections via mprotect(). */
 static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_t map_len, int fd,
                                    const uint8_t hdr[0x1000], uint32_t iat_lo, const uint64_t *iat_vals,
-                                   const std::vector<saved_text_page> &saved_text, int *err_out)
+                                   const std::vector<saved_text_page> &saved_text, int *err_out,
+                                   const char *restore_eat_name = nullptr)
 {
     if ((LAZY_TEXT_AT & 0xFFFu) != 0 || (L.text_end & 0xFFFu) != 0 ||
         (L.dir_rva & 0xFFFu) != 0 || (L.dir_end & 0xFFFu) != 0 ||
@@ -5845,6 +5858,16 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
         return done == len;
     };
 
+    auto restore_eat = [&]() {
+        if (!restore_eat_name) return;
+        uint32_t name_rva = 0;
+        memcpy(&name_rva, base + L.dir_rva + offsetof(IMAGE_EXPORT_DIRECTORY, Name), sizeof name_rva);
+        size_t nlen = strlen(restore_eat_name) + 1u;
+        if (name_rva >= L.dir_rva && name_rva + nlen <= L.dir_end &&
+            memcmp(base + name_rva, restore_eat_name, nlen) != 0 &&
+            tt_ascii_ieq((const char *)(base + name_rva), restore_eat_name))
+            memcpy(base + name_rva, restore_eat_name, nlen);
+    };
     if (do_reserve) {
         /* Match Proton 11.0 map_view/anon_mmap_tryfixed RW|MAP_FIXED_NOREPLACE reservation before map_pe_header(). */
         size_t res_len = saved_data ? L.size : map_len;
@@ -5871,6 +5894,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                     mprotect(p_hdr, 0x1000u, PROT_READ);
                     if (restore_anon(LAZY_TEXT_AT, map_len - LAZY_TEXT_AT, /*force_anon=*/false)) {
                         if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+                        restore_eat();
                         if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
                         mprotect(p_ro, ro_len, PROT_READ);
                         mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
@@ -5911,6 +5935,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
         }
         if (do_reserve && restore_anon(LAZY_TEXT_AT, map_len - LAZY_TEXT_AT, /*force_anon=*/false)) {
             if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+            restore_eat();
             if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
             mprotect(p_ro, ro_len, PROT_READ);
             mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
@@ -5927,6 +5952,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0) == (void *)(base + map_len))
                     memcpy(base + map_len, saved_data.get(), data_len);
                 if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+                restore_eat();
                 memcpy(p_hdr, hdr, 0x1000u);
                 if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
                 mprotect(p_hdr, 0x1000u, PROT_READ);
@@ -5943,6 +5969,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
             bool rdata_rw = (i >= 2) || (i == 1 && cur_ok) || (i == 0 && tail_ok);
             if (rdata_rw && iat_lo && iat_vals)
                 memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+            if (rdata_rw) restore_eat();
             for (int j = 1; j < i; j++) mprotect(base + secs[j].rva, secs[j].len, PROT_READ);
             if (i >= 1 && cur_ok) mprotect(base + s.rva, s.len, PROT_READ);
             if (tail_ok) mprotect(base + tail_rva, map_len - tail_rva, PROT_READ);
@@ -5956,6 +5983,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
     }
 
     if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+    restore_eat();
     if (memcmp(p_hdr, hdr, 0x1000u) != 0) memcpy(p_hdr, hdr, 0x1000u);
     if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
     mprotect(p_hdr, 0x1000u, PROT_READ);
@@ -6042,6 +6070,10 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
                 (void)try_open(cand, /*fallback_on_missing=*/false);
         }
     }
+    extern bool tt_anticheat_eos_game(void);
+    const char *restore_eat_name = nullptr;
+    if (!strcmp(n, "kernel32")) restore_eat_name = tt_anticheat_eos_game() ? "kernel32.dll" : "KERNEL32.dll";
+    else if (!strcmp(n, "kernelbase")) restore_eat_name = tt_anticheat_eos_game() ? "kernelbase.dll" : "KERNELBASE.dll";
     extern int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, bool store);   /* builtin_programs.cpp */
     const int proof = fd >= 0 ? tt_builtin_image_proof(n, fd, st, false) : -1;   /* 1: compared before, not changed since */
     /* Fast path: verified system32 image on disk + unbuilt lazy dir + pre-built table -> fill ONLY .data table
@@ -6071,7 +6103,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
                 if (iat_lo)
                     for (uint32_t i = 0; i < KB_NT_SLOTS; i++) iat[i] = (uint64_t)(uintptr_t)kb_iat_addr(i);
                 int e = 0;
-                ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? iat : nullptr, saved_text, &e);
+                ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? iat : nullptr, saved_text, &e, restore_eat_name);
                 close(fd);
                 fd = -1;
                 if (ok) { if (is_core) record_core_fb_path(n, path); }
@@ -6098,11 +6130,26 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
     const uint32_t iat_hi = iat_lo ? (iat_lo + (uint32_t)sizeof saved_iat) : 0u;
     if (iat_lo) memcpy(saved_iat, d.base + iat_lo, sizeof saved_iat);
+    uint32_t eat_name_rva = 0;
+    size_t eat_name_len = restore_eat_name ? (strlen(restore_eat_name) + 1u) : 0u;
+    if (restore_eat_name) {
+        memcpy(&eat_name_rva, d.base + L.dir_rva + offsetof(IMAGE_EXPORT_DIRECTORY, Name), sizeof eat_name_rva);
+        if (eat_name_rva < L.dir_rva || eat_name_rva + eat_name_len > L.dir_end) eat_name_len = 0;
+    }
     bool same = true;
     static uint8_t buf[0x10000];   /* main PE thread only, once per process */
     for (size_t at = LAZY_TEXT_AT; proof <= 0 && same && at < map_len; at += sizeof buf) {
         size_t len = std::min(sizeof buf, map_len - at);
         if (pread_eintr(fd, buf, len, (off_t)at) != (ssize_t)len) { same = false; break; }
+        if (eat_name_len && at < eat_name_rva + eat_name_len && at + len > eat_name_rva) {
+            size_t lo = std::max(at, (size_t)eat_name_rva);
+            size_t hi = std::min(at + len, (size_t)(eat_name_rva + eat_name_len));
+            for (size_t k = lo; k < hi; k++) {
+                uint8_t &b = buf[k - at];
+                uint8_t m = d.base[k];
+                if (b != m && tt_ascii_tolower(b) == tt_ascii_tolower(m)) b = m;
+            }
+        }
         if (iat_lo && at < iat_hi && at + len > iat_lo) {
             size_t s0 = std::max(at, (size_t)iat_lo) - at;
             size_t s1 = std::min(at + len, (size_t)iat_hi) - at;
@@ -6137,7 +6184,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     }
     memcpy(hdr, d.base, sizeof hdr);
     int e = 0;
-    bool ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? saved_iat : nullptr, saved_text, &e);
+    bool ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? saved_iat : nullptr, saved_text, &e, restore_eat_name);
     close(fd);
     if (ok) { if (is_core) record_core_fb_path(n, path); }
     else tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
@@ -6232,9 +6279,10 @@ void tt_builtin_file_back_base_dlls_cb(void (*after_dll)(const char *, void *), 
                 if (lazy_dir_at(i).base == loc.base) ld = &lazy_dir_at(i);
             if (ld) file_back_one_dll(*ld, loc.name, loc.size, /*published=*/true);
         }
-        if (after_dll && (!strcmp(n, "kernel32") || !strcmp(n, "kernelbase"))) {
+        if (after_dll && (!strcmp(n, "ntdll") || !strcmp(n, "kernel32") || !strcmp(n, "kernelbase"))) {
             if (g_eos_ldr_snap.active) {
-                if (!strcmp(n, "kernel32")) eos_ldr_set_stage(3);
+                if (!strcmp(n, "ntdll")) eos_ldr_set_stage(2);
+                else if (!strcmp(n, "kernel32")) eos_ldr_set_stage(3);
                 else tt_ldr_eos_restore();
             }
             after_dll(n, ctx);
@@ -7093,7 +7141,9 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         /* Measure exact .pdata (x64) / .reloc (i386) size and fold the on-disk bytes of the lazy sections into
          * disk_sum so page 0 carries exact DataDirectory sizes and exact Windows PE CheckSum matching disk. */
         uint32_t pdata_bytes = 0, reloc_bytes = 0, lazy_sum = 0;
-        const base_eat_dll *pre = (!dir_race[0] || strcmp(dir_race, d.lname)) ? base_eat_find(d.lname) : nullptr;
+        extern bool tt_anticheat_eos_game(void);
+        const bool wine_lower = tt_anticheat_eos_game() && (!strcmp(d.lname, "kernel32") || !strcmp(d.lname, "kernelbase"));
+        const base_eat_dll *pre = (!wine_lower && (!dir_race[0] || strcmp(dir_race, d.lname))) ? base_eat_find(d.lname) : nullptr;
         const int sidx = (TT_64 && L.stubs) ? 1 : 0;
         if (pre && L.dir_rva == pre->dir_rva[sidx] && L.data_rva == pre->data_rva[sidx] && L.table_rva == pre->table_rva[sidx]) {
             if (TT_64) pdata_bytes = pre->pdata_or_reloc[sidx];
@@ -7104,7 +7154,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             if (keep) collect_builtin_exports(d.lname, kept);
             if (__builtin_expect(dir_race[0], 0) && !strcmp(d.lname, dir_race)) dir_race_tid = (int)gettid();
             if (!lazy_dir_fill(d.lname, L, L.stubs, nullptr, nullptr, nullptr, &pdata_bytes, nullptr, false,
-                               (uint32_t)preferred_base, nullptr, &reloc_bytes, /*sentinel_table=*/true, &lazy_sum, kept.mem ? &kept : nullptr)) {
+                               (uint32_t)preferred_base, nullptr, &reloc_bytes, /*sentinel_table=*/true, &lazy_sum,
+                               kept.mem ? &kept : nullptr, /*skip_pre=*/false, wine_lower)) {
                 pdata_bytes = 0; reloc_bytes = 0; lazy_sum = 0;
             }
             if (keep && kept.mem) {
@@ -9155,7 +9206,14 @@ static bool relay_alloc_slot(size_t slot_size, relay_slot *out)
             if (!tt_fd_fill(relay_pool_fd, off + wlen)) return false;
             relay_filled = off + wlen;
         }
+#ifdef __x86_64__
+        extern bool tt_anticheat_eos_game(void);
+        void *m = tt_anticheat_eos_game()
+            ? (void *)syscall(SYS_mmap, (void *)nullptr, wlen, PROT_READ | PROT_WRITE, MAP_SHARED, relay_pool_fd, (off_t)off)
+            : mmap(NULL, wlen, PROT_READ | PROT_WRITE, MAP_SHARED, relay_pool_fd, (off_t)off);
+#else
         void *m = mmap(NULL, wlen, PROT_READ | PROT_WRITE, MAP_SHARED, relay_pool_fd, (off_t)off);
+#endif
         if (m == MAP_FAILED) return false;
         out->rx = relay_pool + relay_used;
         out->w = (uint8_t *)m + delta;
@@ -10451,8 +10509,15 @@ static void d3d_without_device(tt_module *m, bool need_mprotect)
         }
     }
 }
+static bool deferred_exe_os_ver;
+static WORD deferred_exe_os_args[4];
 void tt_loader_finish_d3d_vk_check(void)
 {
+    if (__atomic_exchange_n(&deferred_exe_os_ver, false, __ATOMIC_ACQ_REL)) {
+        extern void tt_actctx_apply_exe_os_version(WORD os_major, WORD os_minor, WORD sub_major, WORD sub_minor);
+        tt_actctx_apply_exe_os_version(deferred_exe_os_args[0], deferred_exe_os_args[1],
+                                       deferred_exe_os_args[2], deferred_exe_os_args[3]);
+    }
     if (!__atomic_exchange_n(&deferred_d3d_vk_check, false, __ATOMIC_ACQ_REL)) return;
     if (tt_vk_seen_device() || tt_vk_has_device()) return;
     for (const char *dll : { "d3d8.dll", "d3d9.dll", "dxgi.dll" }) {
@@ -12333,8 +12398,17 @@ tt_module *tt_load_exe(const char *unix_path)
     }
     if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToInit, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tt_loader_lock);
-    extern void tt_actctx_apply_exe_os_version(WORD os_major, WORD os_minor, WORD sub_major, WORD sub_minor);
-    tt_actctx_apply_exe_os_version(oh.MajorOperatingSystemVersion, oh.MinorOperatingSystemVersion, oh.MajorSubsystemVersion, oh.MinorSubsystemVersion);
+    extern bool tt_anticheat_eos_game(void);
+    if (tt_anticheat_eos_game()) {
+        deferred_exe_os_args[0] = oh.MajorOperatingSystemVersion;
+        deferred_exe_os_args[1] = oh.MinorOperatingSystemVersion;
+        deferred_exe_os_args[2] = oh.MajorSubsystemVersion;
+        deferred_exe_os_args[3] = oh.MinorSubsystemVersion;
+        __atomic_store_n(&deferred_exe_os_ver, true, __ATOMIC_RELEASE);
+    } else {
+        extern void tt_actctx_apply_exe_os_version(WORD os_major, WORD os_minor, WORD sub_major, WORD sub_minor);
+        tt_actctx_apply_exe_os_version(oh.MajorOperatingSystemVersion, oh.MinorOperatingSystemVersion, oh.MajorSubsystemVersion, oh.MinorSubsystemVersion);
+    }
     { extern void tt_console_init_peb(void); tt_console_init_peb(); }
     return m;
 }

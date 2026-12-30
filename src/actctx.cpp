@@ -612,7 +612,7 @@ static std::string external_manifest(const std::string &exe)
     const size_t slash = exe.rfind('/');
     return child_ci(slash == std::string::npos ? "." : exe.substr(0, slash), exe.substr(slash + 1) + ".manifest");
 }
-static void load_process_manifest(void)
+static char *read_raw_process_manifest(size_t *out_len)
 {
     typedef HMODULE (WINAPI *gmh_t)(LPCWSTR);
     gmh_t gmh = (gmh_t)tt_builtin_lookup("kernel32", "GetModuleHandleW");
@@ -634,6 +634,110 @@ static void load_process_manifest(void)
             close(fd);
         }
     }
+    if (out_len) *out_len = n;
+    return m;
+}
+/* Pre-PRCTL#3 EOS fast filter: skip lazy-dlopen'ing libxml2 during tt_load_exe() when a raw UTF-8/ASCII
+ * manifest has no <file element and no non-Common-Controls <dependentAssembly/<dependency element. */
+static bool ascii_mem_has_ci(const char *hay, size_t hlen, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    if (!nlen || hlen < nlen) return false;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        size_t j = 0;
+        while (j < nlen && tt_ascii_tolower((unsigned char)hay[i + j]) == tt_ascii_tolower((unsigned char)needle[j])) j++;
+        if (j == nlen) return true;
+    }
+    return false;
+}
+static bool xml_open_tag_prefix(const char *xml, size_t pos)
+{
+    if (pos == 0 || (xml[pos - 1] != '<' && xml[pos - 1] != ':')) return false;
+    size_t k = pos;
+    while (k > 0 && xml[k - 1] != '<') k--;
+    return k > 0 && xml[k] != '/';
+}
+static bool xml_tag_end_char(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '>' || c == '/'; }
+static bool manifest_needs_sxs_xml(const char *xml, size_t len, bool *out_cc6 = nullptr)
+{
+    if (out_cc6) *out_cc6 = false;
+    if (!xml || !len) return false;
+    while (len && !xml[len - 1]) len--;
+    if (!len) return false;
+    if (memchr(xml, '\0', len)) return true;   /* UTF-16: fall through to libxml2 */
+    std::string nocom;
+    const char *s = xml;
+    size_t slen = len;
+    if (ascii_mem_has_ci(xml, len, "<!--")) {
+        if (!tt::try_str_reserve(nocom, len)) return true;
+        for (size_t i = 0; i < len; ) {
+            if (i + 4 <= len && !memcmp(xml + i, "<!--", 4)) {
+                const char *end = (const char *)memmem(xml + i + 4, len - (i + 4), "-->", 3);
+                if (!end) return true;   /* unterminated comment: fall through to libxml2 */
+                nocom.push_back(' ');
+                i = (size_t)(end - xml) + 3u;
+            } else {
+                nocom.push_back(xml[i++]);
+            }
+        }
+        s = nocom.data();
+        slen = nocom.size();
+    }
+    auto count_open = [&](const char *tag) -> size_t {
+        size_t tl = strlen(tag), cnt = 0;
+        for (size_t i = 0; i + tl <= slen; i++) {
+            size_t j = 0;
+            while (j < tl && tt_ascii_tolower((unsigned char)s[i + j]) == tt_ascii_tolower((unsigned char)tag[j])) j++;
+            if (j == tl && xml_open_tag_prefix(s, i) && (i + tl == slen || xml_tag_end_char(s[i + tl]))) {
+                cnt++;
+                i += tl - 1;
+            }
+        }
+        return cnt;
+    };
+    if (count_open("file") > 0) return true;
+    const bool has_cc = ascii_mem_has_ci(s, slen, "Microsoft.Windows.Common-Controls");
+    const bool has_cc6 = has_cc && (ascii_mem_has_ci(s, slen, "version=\"6.") || ascii_mem_has_ci(s, slen, "version='6."));
+    size_t da = count_open("dependentAssembly");
+    if (da == 0) return count_open("dependency") > 0;
+    if (da == 1 && has_cc6) {
+        if (out_cc6) *out_cc6 = true;
+        return false;
+    }
+    return true;
+}
+static bool eos_pre_named(void)
+{
+    extern bool tt_anticheat_eos_game(void);
+    extern bool tt_anticheat_game_named(void);
+    return tt_anticheat_eos_game() && !tt_anticheat_game_named();
+}
+struct eos_pre_manifest_info { bool has_manifest, needs_xml, has_cc6; };
+static const eos_pre_manifest_info &eos_pre_manifest(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    static eos_pre_manifest_info info;
+    pthread_once(&once, [] {
+        size_t n = 0;
+        char *m = read_raw_process_manifest(&n);
+        info.has_manifest = (m != nullptr);
+        info.needs_xml = manifest_needs_sxs_xml(m, n, &info.has_cc6);
+        free(m);
+    });
+    return info;
+}
+int tt_actctx_eos_pre_comctl32_v6(void)
+{
+    if (!tt_main_module) return 0;
+    if (act_depth || __atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE)) return -1;
+    const auto &info = eos_pre_manifest();
+    if (info.needs_xml) return -1;
+    return info.has_cc6 ? 1 : 0;
+}
+static void load_process_manifest(void)
+{
+    size_t n = 0;
+    char *m = read_raw_process_manifest(&n);
     if (m) xmlFreeDoc(parse_manifest(m, &n));   /* trims padding, as CreateActCtx does */
     process_manifest = m; process_manifest_len = n;
 }
@@ -2332,6 +2436,17 @@ extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name, bool *mi
 {
     const bool want_imp = importer && importer != tt_main_module && !importer->builtin && importer->unix_path;
     actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
+    if (!c && !__atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE) && eos_pre_named()) {
+        bool need_proc = tt_main_module && eos_pre_manifest().needs_xml;
+        bool need_imp = false;
+        if (want_imp) {
+            size_t ilen = 0;
+            char *ixml = module_manifest((HMODULE)importer->base, (LPCWSTR)(uintptr_t)2, &ilen);
+            need_imp = manifest_needs_sxs_xml(ixml, ilen);
+            free(ixml);
+        }
+        if (!need_proc && !need_imp) return NULL;
+    }
     if (!want_imp) {
         const uint64_t tag = names_tag(__atomic_load_n(&sxs_generation, __ATOMIC_ACQUIRE));
         const uint64_t p = __atomic_load_n(&sxs_proc_names, __ATOMIC_ACQUIRE) ^ tag, a = c ? __atomic_load_n(&c->names, __ATOMIC_ACQUIRE) ^ tag : 0;
@@ -2396,6 +2511,7 @@ extern "C" void tt_sxs_module_unloaded(const void *base)
  * A set of its own touches no shared caches or retired_sxs_records, so no sxs_lock is needed. */
 extern "C" bool tt_sxs_find_dll_xml(const char *xml, size_t len, const char *unix_path, const char *name, char *out, size_t outsz)
 {
+    if (eos_pre_named() && !manifest_needs_sxs_xml(xml, len)) return false;
     std::string lname = lower(name);
     if (lname.find('.') == std::string::npos) lname += ".dll";
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2619,6 +2735,8 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
 /* loader.cpp: true when the main program has an embedded (res 1) or external (<exe>.manifest) manifest (ACX-12) */
 bool tt_main_has_manifest(void)
 {
+    if (__atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE)) return true;
+    if (eos_pre_named() && tt_main_module) return eos_pre_manifest().has_manifest;
     size_t len = 0;
     return default_manifest(&len) != nullptr;
 }
