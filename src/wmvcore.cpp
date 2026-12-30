@@ -33,7 +33,9 @@
 #include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/istream_read.h"
+#include "util/str_conv.h"
 #include "util/xml_esc.h"
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
@@ -612,6 +614,7 @@ template <class N> HRESULT copy_wstr(const std::string &s, WCHAR *buf, N *len)
     N cap = *len;
     asm volatile("" : "+r"(cap));
     tt::U16 w(s.c_str());
+    if (!w.c_str()) return E_OUTOFMEMORY;
     size_t n = tt_wcslen(w.c_str()) + 1;
     if (n > (size_t)std::numeric_limits<N>::max()) return ASF_E_BUFFERTOOSMALL;
     if (!buf) { *len = (N)n; return S_OK; }
@@ -1553,12 +1556,14 @@ public:
             return is_open() ? E_INVALIDARG : E_UNEXPECTED_;
         }
         if (!tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
-        size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(name, 256, &nlen)) return E_POINTER;
+        std::u16string name_w;
+        std::string key;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, name_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         WORD cap = *len;
         asm volatile("" : "+r"(cap));
         if (value && cap && !tt_mem_writable(value, cap)) return E_POINTER;
-        std::string key = tt::U8(name).c_str();
+        if (!tt_u16_to_utf8(name_w, key)) return E_OUTOFMEMORY;
         int dtype = 0;
         WORD sz = 0;
         DWORD val = 0;
@@ -1591,10 +1596,12 @@ public:
             tt::UnwindLock l(lock);
             return is_open() ? E_INVALIDARG : E_UNEXPECTED_;
         }
-        size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(name, 256, &nlen)) return E_POINTER;
+        std::u16string name_w;
+        std::string key;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, name_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         if (len && !tt_mem_readable(value, len)) return E_POINTER;
-        std::string key = tt::U8(name).c_str();
+        if (!tt_u16_to_utf8(name_w, key)) return E_OUTOFMEMORY;
         DWORD v4 = 0; WORD v2 = 0;
         if (len >= 2) memcpy(&v2, value, 2);
         if (len >= 4) memcpy(&v4, value, 4);
@@ -2128,8 +2135,11 @@ public:
     HRESULT set_name(const WCHAR *name)
     {
         if (!name) return E_INVALIDARG;
-        size_t n = 0; if (!tt_safe_cwcsnlen(name, 4096, &n)) return E_POINTER;
-        std::string s = tt::U8(name).c_str();
+        std::u16string ws;
+        std::string s;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, ws, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        if (!tt_u16_to_utf8(ws, s)) return E_OUTOFMEMORY;
         tt::ScopedLock l(plock_);
         name_ = std::move(s);
         return S_OK;
@@ -2143,8 +2153,11 @@ public:
     HRESULT set_desc(const WCHAR *desc)
     {
         if (!desc) return E_INVALIDARG;
-        size_t n = 0; if (!tt_safe_cwcsnlen(desc, 4096, &n)) return E_POINTER;
-        std::string s = tt::U8(desc).c_str();
+        std::u16string ws;
+        std::string s;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(desc, ws, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        if (!tt_u16_to_utf8(ws, s)) return E_OUTOFMEMORY;
         tt::ScopedLock l(plock_);
         desc_ = std::move(s);
         return S_OK;
@@ -2787,11 +2800,14 @@ public:
     HRESULT WINAPI AddMarker(const WCHAR *name, QWORD time) override
     {
         if (!name) return E_INVALIDARG;
-        size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(name, 4096, &nlen)) return E_POINTER;
-        std::string s = tt::U8(name).c_str();
+        std::u16string ws;
+        std::string s;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, ws, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        if (!tt_u16_to_utf8(ws, s)) return E_OUTOFMEMORY;
         tt::UnwindLock l(c_->lock);
         if (!open_ok()) return NS_E_INVALID_REQUEST;
+        if (!tt::try_vec_grow(c_->markers, c_->markers.size() + 1)) return E_OUTOFMEMORY;
         c_->markers.push_back({ std::move(s), time });
         return S_OK;
     }
@@ -2843,11 +2859,15 @@ public:
     HRESULT WINAPI AddScript(const WCHAR *type, const WCHAR *cmd, QWORD time) override
     {
         if (!type || !cmd) return E_INVALIDARG;
-        size_t tl = 0, cl = 0;
-        if (!tt_safe_cwcsnlen(type, 4096, &tl) || !tt_safe_cwcsnlen(cmd, 4096, &cl)) return E_POINTER;
-        std::string ts = tt::U8(type).c_str(), cs = tt::U8(cmd).c_str();
+        std::u16string tw, cw;
+        std::string ts, cs;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(type, tw, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        if (!tt_peek_guest_wstr(cmd, cw, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        if (!tt_u16_to_utf8(tw, ts) || !tt_u16_to_utf8(cw, cs)) return E_OUTOFMEMORY;
         tt::UnwindLock l(c_->lock);
         if (!open_ok()) return NS_E_INVALID_REQUEST;
+        if (!tt::try_vec_grow(c_->scripts, c_->scripts.size() + 1)) return E_OUTOFMEMORY;
         c_->scripts.push_back({ std::move(ts), std::move(cs), time });
         return S_OK;
     }
@@ -3266,9 +3286,12 @@ public:
     {
         if (!lang) return E_INVALIDARG;
         if (idx && !tt_mem_writable(idx, sizeof(*idx))) return E_POINTER;
-        size_t n = 0;
-        if (!tt_safe_cwcsnlen(lang, 256, &n) || n == 0) return E_INVALIDARG;
-        std::string s = tt::U8(lang).c_str();
+        std::u16string ws;
+        std::string s;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(lang, ws, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (ws.empty()) return E_INVALIDARG;
+        if (!tt_u16_to_utf8(ws, s)) return E_OUTOFMEMORY;
         WORD pos = 0;
         {
             tt::ScopedLock l(lock_);
@@ -3277,6 +3300,7 @@ public:
                 if (ieq(langs_[i], s)) { pos = (WORD)i; found = true; break; }
             }
             if (!found) {
+                if (!tt::try_vec_grow(langs_, langs_.size() + 1)) return E_OUTOFMEMORY;
                 pos = (WORD)langs_.size();
                 langs_.push_back(std::move(s));
             }
@@ -3612,17 +3636,22 @@ class NetConfigStub final : public TearOff<IWMReaderNetworkConfig2_> {
     QWORD accel_dur_ = 0;
     DWORD reconnect_limit_ = 0;
 
-    static std::string lower_proto(const WCHAR *p)
+    static HRESULT peek_lower_proto(const WCHAR *p, std::string &out)
     {
-        std::string s = tt::U8(p).c_str();
-        for (char &c : s) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-        return s;
+        std::u16string ws;
+        bool oom = false;
+        if (!p || !tt_peek_guest_wstr(p, ws, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (ws.empty()) return E_INVALIDARG;
+        if (!tt_u16_to_utf8(ws, out)) return E_OUTOFMEMORY;
+        for (char &c : out) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        return S_OK;
     }
-    ProxyCfg &proxy_for(const std::string &proto)
+    ProxyCfg *proxy_for(std::string &&proto)
     {
-        for (auto &x : proxies_) if (x.proto == proto) return x;
-        proxies_.push_back({ proto });
-        return proxies_.back();
+        for (auto &x : proxies_) if (x.proto == proto) return &x;
+        if (!tt::try_vec_grow(proxies_, proxies_.size() + 1)) return nullptr;
+        proxies_.push_back({ std::move(proto) });
+        return &proxies_.back();
     }
     const ProxyCfg *find_proxy(const std::string &proto) const
     {
@@ -3682,8 +3711,9 @@ public:
     HRESULT WINAPI GetProxySettings(const WCHAR *proto, int *setting) override
     {
         if (!proto || !setting || !tt_mem_writable(setting, sizeof(*setting))) return E_INVALIDARG;
-        size_t len = 0; if (!tt_safe_cwcsnlen(proto, 64, &len) || !len) return E_INVALIDARG;
-        std::string p = lower_proto(proto);
+        std::string p;
+        HRESULT hr = peek_lower_proto(proto, p);
+        if (hr < 0) return hr;
         int val = 0;
         { tt::ScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->setting : 0; }
         *setting = val;
@@ -3692,35 +3722,46 @@ public:
     HRESULT WINAPI SetProxySettings(const WCHAR *proto, int setting) override
     {
         if (!proto || setting < 0 || setting > 4) return E_INVALIDARG;
-        size_t len = 0; if (!tt_safe_cwcsnlen(proto, 64, &len) || !len) return E_INVALIDARG;
-        std::string p = lower_proto(proto);
+        std::string p;
+        HRESULT hr = peek_lower_proto(proto, p);
+        if (hr < 0) return hr;
         tt::ScopedLock l(lock_);
-        proxy_for(p).setting = setting;
+        ProxyCfg *c = proxy_for(std::move(p));
+        if (!c) return E_OUTOFMEMORY;
+        c->setting = setting;
         return S_OK;
     }
     HRESULT WINAPI GetProxyHostName(const WCHAR *proto, WCHAR *host, DWORD *len) override
     {
         if (!proto || !len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
-        size_t plen = 0; if (!tt_safe_cwcsnlen(proto, 64, &plen) || !plen) return E_INVALIDARG;
-        std::string p = lower_proto(proto), h;
+        std::string p, h;
+        HRESULT hr = peek_lower_proto(proto, p);
+        if (hr < 0) return hr;
         { tt::ScopedLock l(lock_); if (const ProxyCfg *c = find_proxy(p)) h = c->host; }
         return copy_wstr(h, host, len);
     }
     HRESULT WINAPI SetProxyHostName(const WCHAR *proto, const WCHAR *host) override
     {
         if (!proto || !host) return E_INVALIDARG;
-        size_t plen = 0, hlen = 0;
-        if (!tt_safe_cwcsnlen(proto, 64, &plen) || !plen || !tt_safe_cwcsnlen(host, 1024, &hlen)) return E_INVALIDARG;
-        std::string p = lower_proto(proto), h = tt::U8(host).c_str();
+        std::string p, h;
+        HRESULT hr = peek_lower_proto(proto, p);
+        if (hr < 0) return hr;
+        std::u16string hw;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(host, hw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (!tt_u16_to_utf8(hw, h)) return E_OUTOFMEMORY;
         tt::ScopedLock l(lock_);
-        proxy_for(p).host = std::move(h);
+        ProxyCfg *c = proxy_for(std::move(p));
+        if (!c) return E_OUTOFMEMORY;
+        c->host = std::move(h);
         return S_OK;
     }
     HRESULT WINAPI GetProxyPort(const WCHAR *proto, DWORD *port) override
     {
         if (!proto || !port || !tt_mem_writable(port, sizeof(*port))) return E_INVALIDARG;
-        size_t plen = 0; if (!tt_safe_cwcsnlen(proto, 64, &plen) || !plen) return E_INVALIDARG;
-        std::string p = lower_proto(proto);
+        std::string p;
+        HRESULT hr = peek_lower_proto(proto, p);
+        if (hr < 0) return hr;
         DWORD val = 0;
         { tt::ScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->port : 0; }
         *port = val;
@@ -3729,35 +3770,46 @@ public:
     HRESULT WINAPI SetProxyPort(const WCHAR *proto, DWORD port) override
     {
         if (!proto || port > 65535) return E_INVALIDARG;
-        size_t plen = 0; if (!tt_safe_cwcsnlen(proto, 64, &plen) || !plen) return E_INVALIDARG;
-        std::string p = lower_proto(proto);
+        std::string p;
+        HRESULT hr = peek_lower_proto(proto, p);
+        if (hr < 0) return hr;
         tt::ScopedLock l(lock_);
-        proxy_for(p).port = port;
+        ProxyCfg *c = proxy_for(std::move(p));
+        if (!c) return E_OUTOFMEMORY;
+        c->port = port;
         return S_OK;
     }
     HRESULT WINAPI GetProxyExceptionList(const WCHAR *proto, WCHAR *list, DWORD *len) override
     {
         if (!proto || !len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
-        size_t plen = 0; if (!tt_safe_cwcsnlen(proto, 64, &plen) || !plen) return E_INVALIDARG;
-        std::string p = lower_proto(proto), ex;
+        std::string p, ex;
+        HRESULT hr = peek_lower_proto(proto, p);
+        if (hr < 0) return hr;
         { tt::ScopedLock l(lock_); if (const ProxyCfg *c = find_proxy(p)) ex = c->exceptions; }
         return copy_wstr(ex, list, len);
     }
     HRESULT WINAPI SetProxyExceptionList(const WCHAR *proto, const WCHAR *list) override
     {
         if (!proto || !list) return E_INVALIDARG;
-        size_t plen = 0, llen = 0;
-        if (!tt_safe_cwcsnlen(proto, 64, &plen) || !plen || !tt_safe_cwcsnlen(list, 4096, &llen)) return E_INVALIDARG;
-        std::string p = lower_proto(proto), ex = tt::U8(list).c_str();
+        std::string p, ex;
+        HRESULT hr = peek_lower_proto(proto, p);
+        if (hr < 0) return hr;
+        std::u16string lw;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(list, lw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (!tt_u16_to_utf8(lw, ex)) return E_OUTOFMEMORY;
         tt::ScopedLock l(lock_);
-        proxy_for(p).exceptions = std::move(ex);
+        ProxyCfg *c = proxy_for(std::move(p));
+        if (!c) return E_OUTOFMEMORY;
+        c->exceptions = std::move(ex);
         return S_OK;
     }
     HRESULT WINAPI GetProxyBypassForLocal(const WCHAR *proto, BOOL *bypass) override
     {
         if (!proto || !bypass || !tt_mem_writable(bypass, sizeof(*bypass))) return E_INVALIDARG;
-        size_t plen = 0; if (!tt_safe_cwcsnlen(proto, 64, &plen) || !plen) return E_INVALIDARG;
-        std::string p = lower_proto(proto);
+        std::string p;
+        HRESULT hr = peek_lower_proto(proto, p);
+        if (hr < 0) return hr;
         BOOL val = FALSE;
         { tt::ScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->bypass_local : FALSE; }
         *bypass = val;
@@ -3766,10 +3818,13 @@ public:
     HRESULT WINAPI SetProxyBypassForLocal(const WCHAR *proto, BOOL bypass) override
     {
         if (!proto) return E_INVALIDARG;
-        size_t plen = 0; if (!tt_safe_cwcsnlen(proto, 64, &plen) || !plen) return E_INVALIDARG;
-        std::string p = lower_proto(proto);
+        std::string p;
+        HRESULT hr = peek_lower_proto(proto, p);
+        if (hr < 0) return hr;
         tt::ScopedLock l(lock_);
-        proxy_for(p).bypass_local = bypass ? TRUE : FALSE;
+        ProxyCfg *c = proxy_for(std::move(p));
+        if (!c) return E_OUTOFMEMORY;
+        c->bypass_local = bypass ? TRUE : FALSE;
         return S_OK;
     }
     HRESULT WINAPI GetForceRerunAutoProxyDetection(BOOL *v) override
@@ -3806,9 +3861,14 @@ public:
     HRESULT WINAPI AddLoggingUrl(const WCHAR *u) override
     {
         if (!u) return E_INVALIDARG;
-        size_t len = 0; if (!tt_safe_cwcsnlen(u, 2048, &len) || !len) return E_INVALIDARG;
-        std::string s = tt::U8(u).c_str();
+        std::u16string ws;
+        std::string s;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(u, ws, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (ws.empty()) return E_INVALIDARG;
+        if (!tt_u16_to_utf8(ws, s)) return E_OUTOFMEMORY;
         tt::ScopedLock l(lock_);
+        if (!tt::try_vec_grow(log_urls_, log_urls_.size() + 1)) return E_OUTOFMEMORY;
         log_urls_.push_back(std::move(s));
         return S_OK;
     }
@@ -3872,9 +3932,10 @@ class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
     {
         std::string url_s;
         if (path) {
-            size_t plen = 0;
-            if (!tt_safe_cwcsnlen(path, 32767, &plen)) return E_POINTER;
-            if (char *u = tt_mf_unix_url(path)) { url_s = u; free(u); }
+            std::u16string pw;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(path, pw, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+            if (char *u = tt_mf_unix_url((const WCHAR *)pw.c_str())) { url_s = u; free(u); }
         }
         tt::CallRefs self_pin;
         AddRef();
@@ -4964,11 +5025,14 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         HRESULT WINAPI SaveFileAs(const WCHAR *path) override
         {
             if (!path) return E_INVALIDARG;
-            size_t len = 0; if (!tt_safe_cwcsnlen(path, 32767, &len) || !len) return E_INVALIDARG;
+            std::u16string pw;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(path, pw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (pw.empty()) return E_INVALIDARG;
             std::string src_path;
             { tt::ScopedLock l(s_->lock); if (!s_->thread || s_->closing) return NS_E_INVALID_REQUEST; src_path = s_->open_path; }
             if (src_path.empty()) return NS_E_INVALID_REQUEST;
-            char *dst_path = tt_mf_unix_url(path);
+            char *dst_path = tt_mf_unix_url((const WCHAR *)pw.c_str());
             if (!dst_path) return E_INVALIDARG;
             struct stat in_st{}, dst_st{};
             int in_fd = tt_open_regular_ro(src_path.c_str(), &in_st);
@@ -5154,10 +5218,13 @@ public:
     HRESULT open(const WCHAR *url, IStream_ *stm, IWMReaderCallback_ *cb, void *ctx)
     {
         if ((!url && !stm) || !cb) return E_INVALIDARG;
+        std::u16string url_w;
+        std::string saved_url;
         if (url) {
-            size_t ulen = 0;
-            if (!tt_safe_cwcsnlen(url, 32767, &ulen)) return E_POINTER;
-            if (!ulen) return E_INVALIDARG;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(url, url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+            if (url_w.empty()) return E_INVALIDARG;
+            if (!tt_u16_to_utf8(url_w, saved_url)) return E_OUTOFMEMORY;
         }
         if (!tt_probe_com_iface(cb, 5, true)) return E_INVALIDARG;
         if (stm && !tt_probe_com_iface(stm, 14, true)) return E_INVALIDARG;
@@ -5194,10 +5261,9 @@ public:
         if (stale_cba) refs.undo(stale_cba);
         if (stale_cb) refs.undo(stale_cb);
 
-        std::string saved_url = url ? tt::U8(url).c_str() : "";
         std::string saved_path;
         if (url) {
-            char *u = tt_mf_unix_url(url);
+            char *u = tt_mf_unix_url((const WCHAR *)url_w.c_str());
             if (u) { saved_path = u; free(u); }
         }
         HRESULT hr = E_OUTOFMEMORY;
@@ -5507,9 +5573,12 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
         *p = nullptr;
         if (!data) return E_INVALIDARG;
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(data, 131072, &len) || len < 8) return E_INVALIDARG;
-        std::string xml = tt::U8(data).c_str();
+        std::u16string data_w;
+        std::string xml;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(data, data_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (data_w.size() < 8) return E_INVALIDARG;
+        if (!tt_u16_to_utf8(data_w, xml)) return E_OUTOFMEMORY;
         size_t pstart = xml.find("<profile");
         if (pstart == std::string::npos) return E_INVALIDARG;
         size_t pend = xml.find('>', pstart);
@@ -6036,9 +6105,10 @@ public:
     HRESULT WINAPI Open(const WCHAR *path) override
     {
         if (!path) return E_POINTER;
-        size_t plen = 0;
-        if (!tt_safe_cwcsnlen(path, 32767, &plen)) return E_POINTER;
-        char *u = tt_mf_unix_url(path);
+        std::u16string pw;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(path, pw, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        char *u = tt_mf_unix_url((const WCHAR *)pw.c_str());
         if (!u) return E_OUTOFMEMORY;
         tt::UnwindLock l(core_.lock);
         if (core_.is_open()) { free(u); return NS_E_INVALID_REQUEST; }
@@ -6690,11 +6760,15 @@ class Writer final : public IWMWriter_ {
         {
             if (!name || !type || !len) return E_INVALIDARG;
             if (!tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
-            size_t nl = 0; if (!tt_safe_cwcsnlen(name, 256, &nl) || !nl) return E_INVALIDARG;
+            std::u16string nw;
+            std::string key;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(name, nw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (nw.empty()) return E_INVALIDARG;
             WORD cap = *len;
             asm volatile("" : "+r"(cap));
             if (val && cap && !tt_mem_writable(val, cap)) return E_POINTER;
-            std::string key = tt::U8(name).c_str();
+            if (!tt_u16_to_utf8(nw, key)) return E_OUTOFMEMORY;
             InputSetting snap{};
             bool found = false;
             {
@@ -6716,14 +6790,23 @@ class Writer final : public IWMWriter_ {
         HRESULT WINAPI SetInputSetting(DWORD input, const WCHAR *name, int type, const BYTE *val, WORD len) override
         {
             if (!name || type < T_DWORD || type > T_GUID) return E_INVALIDARG;
-            size_t nl = 0; if (!tt_safe_cwcsnlen(name, 256, &nl) || !nl) return E_INVALIDARG;
+            std::u16string nw;
+            std::string key;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(name, nw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (nw.empty()) return E_INVALIDARG;
             if (len && (!val || !tt_mem_readable(val, len))) return E_INVALIDARG;
-            std::string key = tt::U8(name).c_str();
-            std::vector<BYTE> data(val ? val : (const BYTE *)"", (val ? val : (const BYTE *)"") + len);
+            if (!tt_u16_to_utf8(nw, key)) return E_OUTOFMEMORY;
+            std::vector<BYTE> data;
+            if (len) {
+                if (!tt::try_vec_grow(data, len)) return E_OUTOFMEMORY;
+                data.assign(val, val + len);
+            }
             tt::UnwindLock l(w_->core_.lock);
             for (auto &is : w_->input_settings_) {
                 if (is.input == input && is.name == key) { is.type = type; is.val = std::move(data); return S_OK; }
             }
+            if (!tt::try_vec_grow(w_->input_settings_, w_->input_settings_.size() + 1)) return E_OUTOFMEMORY;
             w_->input_settings_.push_back({ input, std::move(key), type, std::move(data) });
             return S_OK;
         }
@@ -6881,9 +6964,10 @@ public:
     HRESULT WINAPI SetOutputFilename(const WCHAR *fn) override
     {
         if (!fn) return E_INVALIDARG;
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(fn, 32767, &len) || !len) return E_INVALIDARG;
-        std::u16string path(fn, fn + len);
+        std::u16string path;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(fn, path, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (path.empty()) return E_INVALIDARG;
         tt::UnwindLock l(core_.lock);
         output_path_ = std::move(path);
         return S_OK;
@@ -7214,9 +7298,11 @@ public:
     HRESULT WINAPI StartIndexing(const WCHAR *url, tt::IUnknown *cb, void *ctx) override
     {
         if (!url || !cb || !tt_probe_com_iface(cb, 3, true)) return E_INVALIDARG;
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(url, 32767, &len) || !len) return E_INVALIDARG;
-        char *u = tt_mf_unix_url(url);
+        std::u16string uw;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(url, uw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (uw.empty()) return E_INVALIDARG;
+        char *u = tt_mf_unix_url((const WCHAR *)uw.c_str());
         if (!u) return E_INVALIDARG;
         struct stat st{};
         bool exists = (stat(u, &st) == 0);
@@ -7322,9 +7408,11 @@ public:
     HRESULT WINAPI Open(const WCHAR *fn) override
     {
         if (!fn) return E_INVALIDARG;
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(fn, 32767, &len) || !len) return E_INVALIDARG;
-        char *u = tt_mf_unix_url(fn);
+        std::u16string fw;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(fn, fw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (fw.empty()) return E_INVALIDARG;
+        char *u = tt_mf_unix_url((const WCHAR *)fw.c_str());
         if (!u) return E_INVALIDARG;
         int fd = wmv_open_regular_out(u, O_WRONLY | O_CREAT | O_TRUNC, 0666);
         int saved = errno;
@@ -7415,9 +7503,12 @@ public:
     HRESULT WINAPI Connect(const WCHAR *url, const WCHAR *, BOOL) override
     {
         if (!url) return E_INVALIDARG;
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(url, 4096, &len) || !len) return E_INVALIDARG;
-        std::string u = tt::U8(url).c_str();
+        std::u16string uw;
+        std::string u;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(url, uw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (uw.empty()) return E_INVALIDARG;
+        if (!tt_u16_to_utf8(uw, u)) return E_OUTOFMEMORY;
         tt::ScopedLock l(lock_);
         url_ = std::move(u);
         connected_ = true;
@@ -7532,15 +7623,16 @@ static WINAPI HRESULT tt_WMIsContentProtected(const WCHAR *path, BOOL *prot)
 {
     if (!path || !prot || !tt_mem_writable(prot, sizeof(*prot))) return E_INVALIDARG;
     *prot = TRUE;
-    size_t plen = 0;
-    if (!tt_safe_cwcsnlen(path, 32768, &plen)) return E_INVALIDARG;
-    if (plen == 0) {
+    std::u16string pw;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(path, pw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (pw.empty()) {
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return (HRESULT)0x80070003u;
     }
     bool has_dir = false;
-    for (size_t i = 0; i < plen; i++) {
-        if (path[i] == '\\' || path[i] == '/' || path[i] == ':') { has_dir = true; break; }
+    for (char16_t ch : pw) {
+        if (ch == u'\\' || ch == u'/' || ch == u':') { has_dir = true; break; }
     }
     if (has_dir) {
         typedef DWORD (WINAPI *gfa_t)(const WCHAR *);

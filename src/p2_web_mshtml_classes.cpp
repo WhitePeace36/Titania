@@ -2129,11 +2129,35 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI Load(IStream_m *pStm) override
         {
-            if (!probe_com_obj(pStm, 4)) return E_INVALIDARG;
+            void *fn_ptr = nullptr;
+            if (!tt_peek_com_slot(pStm, 3, &fn_ptr)) return E_INVALIDARG;
             UnwindHostPinM pin(&o_->host_bridge_);
             tt::Box<tt::TryBuf> raw;
             if (!raw) return E_OUTOFMEMORY;
-            HRESULT hr = tt_istream_read_all(pStm, *raw);
+            constexpr size_t kChunk = 16384u;
+            struct ReadStage {
+                ULONG got;
+                uint8_t buf[kChunk];
+            };
+            auto *st = static_cast<ReadStage *>(tt_heap_alloc(sizeof(ReadStage), false));
+            if (!st) return E_OUTOFMEMORY;
+            tt::UnwindUndo st_undo(st, tt_heap_free);
+            using read_fn_t = HRESULT (WINAPI *)(void *, void *, ULONG, ULONG *);
+            auto read_fn = reinterpret_cast<read_fn_t>(fn_ptr);
+            HRESULT hr = S_OK;
+            for (;;) {
+                st->got = 0;
+                HRESULT rhr = E_FAIL;
+                { tt::AppCall app; rhr = read_fn(pStm, st->buf, (ULONG)kChunk, &st->got); }
+                if (err_hr(rhr)) { hr = rhr; break; }
+                ULONG got = st->got;
+                if (got > kChunk) { hr = E_FAIL; break; }
+                if (got == 0) break;
+                if (!raw->append(st->buf, got)) { hr = E_OUTOFMEMORY; break; }
+                if (rhr == S_FALSE) break;
+            }
+            st_undo.end();
+            tt_heap_free(st);
             if (err_hr(hr)) return hr;
             {
                 std::u16string html = tt_mshtml::tt_mshtml_decode_html(

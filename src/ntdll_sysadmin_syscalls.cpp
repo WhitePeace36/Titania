@@ -22,6 +22,7 @@
  * validate everything and then refuse with STATUS_ACCESS_DENIED (as SetFirmwareEnvironmentVariable does).
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 extern HANDLE tt_handle_alloc_counted(tt_object *o, DWORD access, bool inherit, bool counted);
 extern bool tt_object_is_permanent(tt_object *o);
@@ -783,10 +784,7 @@ void delete_temp(const std::u16string &tmp)
 }
 
 /* NT system calls leave the thread's last error alone; the kernel32 helpers above do not */
-struct KeepError {
-    DWORD e = tt_get_last_error();
-    ~KeepError() { tt_set_last_error(e); }
-};
+using KeepError = tt::KeepLastError;
 
 }   // namespace
 

@@ -3,6 +3,7 @@
  * NlsAnsiCodePage / NlsMbCodePageTag / NlsMbOemCodePageTag data exports.
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "util/wow64_mirror.h"
 #include "fingerprint.h"
 #include "util/filetime.h"
@@ -1217,14 +1218,7 @@ constexpr NTSTATUS ST_NOT_FOUND_N    = (NTSTATUS)0xC0000225;
 static int64_t g_RtlpFreezeTimeBias = 0;
 #endif
 
-struct KeepLastError {
-    bool ok;
-    DWORD e;
-    KeepLastError() : ok(tt_thread_has_teb_ms()), e(ok ? tt_get_last_error() : 0) {}
-    ~KeepLastError() { if (ok) tt_set_last_error(e); }
-    KeepLastError(const KeepLastError &) = delete;
-    KeepLastError &operator=(const KeepLastError &) = delete;
-};
+using tt::KeepLastError;
 
 void *nls_heap_alloc(SIZE_T bytes)
 {

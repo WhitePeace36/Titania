@@ -11,6 +11,7 @@
  *    Nt(Query|Set)DebugFilterState, DbgBreakPoint.
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "console_session.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
@@ -460,11 +461,7 @@ static WINAPI TT_NOSP DWORD tt_RtlGetLastWin32Error(void) { TT_LEAF(); return tt
 /* the NTSTATUS behind the last error: RtlNtStatusToDosError records it in the TEB (LastStatusValue) */
 static WINAPI TT_NOSP LONG tt_RtlGetLastNtStatus(void) { TT_LEAF(); return TEB_FIELD(LONG, TT_64 ? 0x1250 : 0xBF4); }
 namespace {
-struct KeepLastError_ {
-    DWORD saved;
-    KeepLastError_() : saved(tt_get_last_error()) {}
-    ~KeepLastError_() { tt_set_last_error(saved); }
-};
+using KeepLastError_ = tt::KeepLastError;
 }
 static WINAPI LONG tt_RtlUnicodeToMultiByteSize(ULONG *bytes, const WCHAR *src, ULONG len)
 {

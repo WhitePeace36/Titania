@@ -37,6 +37,7 @@
  *      WerpNotifyLoadStringResourceEx, WerpStringLookup
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "util/k32_alloc.h"
 #include "util/ascii.h"
 #include "util/guest_copy.h"
@@ -124,13 +125,7 @@ static_assert(sizeof(CONSOLE_HISTORY_INFO_K32) == 16, "CONSOLE_HISTORY_INFO ABI 
  * Core RAII, Probing & Guest-Heap Helpers
  * ============================================================================ */
 
-struct SaveLastError {
-    DWORD saved;
-    SaveLastError() : saved(tt_get_last_error()) {}
-    ~SaveLastError() { tt_set_last_error(saved); }
-    SaveLastError(const SaveLastError &) = delete;
-    SaveLastError &operator=(const SaveLastError &) = delete;
-};
+using SaveLastError = tt::KeepLastError;
 
 struct GuestScratch {
     BYTE *ptr;

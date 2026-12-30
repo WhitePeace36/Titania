@@ -24894,3 +24894,12 @@ src/threadpool.cpp                    ^test_bdo_heapwalk_perf_1440\b
 src/mshtml_internal.h                 ^test_bdo_heapwalk_perf_1440\b
 src/mshtml_xhr.cpp                    ^test_bdo_heapwalk_perf_1440\b
 tests/test_bdo_heapwalk_perf_1440.c   ^test_bdo_heapwalk_perf_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h52_p2_mshtml_uni9_1440\b
+src/unixlib.cpp                       ^test_h52_p2_mshtml_uni9_1440\b
+src/propsys.cpp                       ^test_h52_p2_mshtml_uni9_1440\b
+src/wmvcore.cpp                       ^test_h52_p2_mshtml_uni9_1440\b
+src/mfreader.cpp                      ^test_h52_p2_mshtml_uni9_1440\b
+src/dmusic.cpp                        ^test_h52_p2_mshtml_uni9_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h52_p2_mshtml_uni9_1440\b
+src/util/keep_last_error.h            ^test_h52_p2_mshtml_uni9_1440\b
+tests/test_h52_p2_mshtml_uni9_1440.c  ^test_h52_p2_mshtml_uni9_1440\b

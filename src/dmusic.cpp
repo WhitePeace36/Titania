@@ -75,6 +75,7 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include <new>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -5666,7 +5667,7 @@ private:
                     p.cur_mt += (double)dt * ticks_per_ns;
 
                     bool done_seg = false;
-                    for (int guard = 0; guard < 16 && !done_seg; guard++) {
+                    while (!done_seg) {
                         MUSIC_TIME_ pass_end = (p.repeats_left > 0 && p.loop_end > p.loop_start) ? p.loop_end : p.length;
                         if (pass_end <= 0) pass_end = 1;
                         double limit = std::min<double>(p.cur_mt, (double)pass_end);
@@ -5684,16 +5685,34 @@ private:
                         }
                         if (p.cur_mt >= (double)pass_end) {
                             if (p.repeats_left > 0) {
-                                if (p.repeats_left != 0xFFFFFFFFu) p.repeats_left--;
+                                const bool inf_rep = (p.repeats_left == 0xFFFFFFFFu);
+                                if (!inf_rep) p.repeats_left--;
                                 for (uint16_t nk : p.sounding)
                                     if (tt::try_vec_grow(batch, batch.size() + 1))
                                         batch.push_back(0x80u | ((nk >> 8) & 0x0Fu) | ((uint32_t)(nk & 0x7Fu) << 8));
                                 p.sounding.clear();
+                                double span = (double)pass_end - (double)p.loop_start;
                                 double over = p.cur_mt - (double)pass_end;
-                                p.cur_mt = (double)p.loop_start + over;
+                                if (span > 0.0 && over >= span) {
+                                    if (inf_rep) {
+                                        over = std::fmod(over, span);
+                                    } else if (p.repeats_left > 0) {
+                                        double skip = std::floor(over / span);
+                                        DWORD take = skip >= (double)p.repeats_left ? p.repeats_left : (DWORD)skip;
+                                        p.repeats_left -= take;
+                                        over -= (double)take * span;
+                                        if (over < 0.0) over = 0.0;
+                                    }
+                                }
+                                double next_mt = (double)p.loop_start + over;
                                 p.next_ev = 0;
                                 while (p.next_ev < p.events.size() && p.events[p.next_ev].mt < p.loop_start)
                                     p.next_ev++;
+                                if (!(span > 0.0) || !(next_mt < p.cur_mt)) {
+                                    p.cur_mt = (double)p.loop_start;
+                                    break;
+                                }
+                                p.cur_mt = next_mt;
                             } else if (p.finite_auto_end) {
                                 for (uint16_t nk : p.sounding)
                                     if (tt::try_vec_grow(batch, batch.size() + 1))
@@ -6255,9 +6274,17 @@ public:
             (void)FreePMsg(msg);
             return;
         }
-        for (int hops = 0; hops < 64; hops++) {
+        tt::Box<std::unordered_set<void *>> visited;
+        if (!visited) {
+            (void)FreePMsg(msg);
+            return;
+        }
+        for (;;) {
             void *cur_tool = nullptr;
             if (!tt_probe_peek_copy(&cur_tool, &msg->pTool, sizeof(cur_tool)) || !cur_tool) break;
+            if (visited->count(cur_tool)) break;
+            if (!tt::try_hash_insert_probe(*visited)) break;
+            visited->insert(cur_tool);
             IDirectMusicTool8_ *tool = (IDirectMusicTool8_ *)cur_tool;
             if (!tt_probe_com_slots(tool, { 7 })) break;
             HRESULT thr = S_OK;
@@ -6711,9 +6738,14 @@ public:
                 return S_OK;
             }
         }
-        for (int hops = 0; hops < 64; hops++) {
+        tt::Box<std::unordered_set<void *>> visited;
+        if (!visited) return E_OUTOFMEMORY;
+        for (;;) {
             void *cur_tool = nullptr;
             if (!tt_probe_peek_copy(&cur_tool, &pPMSG->pTool, sizeof(cur_tool)) || !cur_tool) break;
+            if (visited->count(cur_tool)) break;
+            if (!tt::try_hash_insert_probe(*visited)) break;
+            visited->insert(cur_tool);
             IDirectMusicTool8_ *tool = (IDirectMusicTool8_ *)cur_tool;
             if (!tt_probe_com_slots(tool, { 7 })) break;
             HRESULT thr = S_OK;

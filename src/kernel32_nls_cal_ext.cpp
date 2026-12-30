@@ -12,6 +12,7 @@
  * TT_EXPORTS("kernel32", ...).
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "nt_io.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
@@ -166,13 +167,7 @@ struct RTL_HEAP_TAG_INFO_K2 {
 };
 static_assert(sizeof(RTL_HEAP_TAG_INFO_K2) == (TT_64 ? 16 : 12), "RTL_HEAP_TAG_INFO ABI size");
 
-struct SaveLastError {
-    DWORD saved;
-    SaveLastError() : saved(tt_get_last_error()) {}
-    ~SaveLastError() { tt_set_last_error(saved); }
-    SaveLastError(const SaveLastError &) = delete;
-    SaveLastError &operator=(const SaveLastError &) = delete;
-};
+using SaveLastError = tt::KeepLastError;
 
 struct GuestBuf {
     void *ptr = nullptr;

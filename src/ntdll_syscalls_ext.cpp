@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/keep_last_error.h"
 #include "util/retire_drain.h"
 #include "util/unwind_undo.h"
 #include "util/try_alloc.h"
@@ -77,6 +78,7 @@ extern bool tt_alpc_cl_enqueue(void *chan, const void *hdr, size_t hdr_sz, const
 #include <pthread.h>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -167,10 +169,7 @@ inline bool is_pseudo_handle(HANDLE h)
     return tt_alpc::is_pseudo_handle(h);
 }
 
-struct KeepLastError {
-    DWORD saved = tt_get_last_error();
-    ~KeepLastError() { tt_set_last_error(saved); }
-};
+using tt::KeepLastError;
 
 /* zero-syscall probes (tt_probe_*): NULL, wrap-around and kernel-space pointers fail with STATUS_ACCESS_VIOLATION, a
  * consumed PAGE_GUARD with STATUS_GUARD_PAGE_VIOLATION (as Windows' copy from user memory) */
@@ -4406,9 +4405,30 @@ static WINAPI CROSS_PROCESS_WORK_ENTRY_ *tt_RtlWow64PopAllCrossProcessWorkFromWo
     uint32_t pos = prev.first & ~CP_LIST_FLUSH;
     if (!pos) return nullptr;
 
-    /* Reverse singly linked offset list so oldest item comes first (bounded against corrupt guest cycles) */
+    /* Reverse singly linked offset list so oldest item comes first (cycle-checked, zero artificial cap) */
+    uint32_t small_seen[16];
+    size_t small_n = 0;
+    std::unordered_set<uint32_t> seen;
     uint32_t prev_pos = 0;
-    for (int steps = 0; steps < 65536; steps++) {
+    for (;;) {
+        if (pos > UINTPTR_MAX - (uintptr_t)list) return nullptr;
+        if (seen.empty()) {
+            for (size_t i = 0; i < small_n; i++)
+                if (small_seen[i] == pos) return nullptr;
+            if (small_n < 16) {
+                small_seen[small_n++] = pos;
+            } else {
+                for (size_t i = 0; i < small_n; i++) {
+                    if (!tt::try_hash_insert_probe(seen)) return nullptr;
+                    seen.insert(small_seen[i]);
+                }
+                if (!tt::try_hash_insert_probe(seen)) return nullptr;
+                seen.insert(pos);
+            }
+        } else {
+            if (!tt::try_hash_insert_probe(seen)) return nullptr;
+            if (!seen.insert(pos).second) return nullptr;
+        }
         auto *entry = (CROSS_PROCESS_WORK_ENTRY_ *)((char *)list + pos);
         if (!tt_mem_writable(entry, sizeof *entry)) return nullptr;
         uint32_t nx = entry->next;
@@ -4417,7 +4437,6 @@ static WINAPI CROSS_PROCESS_WORK_ENTRY_ *tt_RtlWow64PopAllCrossProcessWorkFromWo
         prev_pos = pos;
         pos = nx;
     }
-    return nullptr;
 }
 
 static WINAPI CROSS_PROCESS_WORK_ENTRY_ *tt_RtlWow64PopCrossProcessWorkFromFreeList(CROSS_PROCESS_WORK_HDR_ *list)

@@ -9,6 +9,7 @@
  * Names compare without case (Unicode case mapping); a name may start with '=' ("=C:").
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "nt_internal.h"
 #include "nls.h"
 #include "util/guest_copy.h"
@@ -26,7 +27,7 @@ constexpr size_t MAX_USTR_CHARS = 32767;   /* UNICODE_STRING_MAX_CHARS */
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static name##_t var = api<name##_t>(dll, #name)
-struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+using tt::KeepLastError;
 
 typedef std::u16string ustring;
 WCHAR up(WCHAR c)

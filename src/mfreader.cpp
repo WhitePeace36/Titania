@@ -2076,7 +2076,11 @@ HRESULT tt_mf_create_reader(const char *url, IMFByteStream_ *bs, IMFSourceReader
 char *tt_mf_unix_url(const WCHAR *url)
 {
     char *u = tt_w2u(url, -1);
-    std::string s = u;
+    if (!u) return nullptr;
+    size_t ulen = strlen(u);
+    std::string s;
+    if (!tt::try_str_reserve(s, ulen)) { free(u); return nullptr; }
+    s.assign(u, ulen);
     free(u);
     std::string dec, raw;
     bool is_file = false;

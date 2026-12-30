@@ -21,6 +21,7 @@
  */
 #include "security_internal.h"
 #include "util/guest_copy.h"
+#include "util/keep_last_error.h"
 #include "util/handle_rights.h"
 #include "util/try_alloc.h"
 #include <algorithm>
@@ -618,7 +619,7 @@ DWORD sid_sub(const std::vector<BYTE> &s, size_t idx)
 
 void *nt_heap_alloc(SIZE_T bytes)
 {
-    struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } } keep;
+    tt::KeepLastError keep;
     static void *gph_s_, *ha_s_;
     auto gph = (HANDLE (WINAPI *)(void))tt_cached_builtin(&gph_s_, "kernel32", "GetProcessHeap");
     auto ha = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_cached_builtin(&ha_s_, "kernel32", "HeapAlloc");

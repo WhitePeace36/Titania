@@ -234,7 +234,6 @@ extern void tt_syscall_update_dispatcher(void *fn);
 static void *syscall_dispatcher_ptr = (void *)tt_syscall_fast_dispatch;       /* ntdll!__wine_syscall_dispatcher */
 #else
 static NTSTATUS WINAPI wine_syscall_dispatcher_stub(void) { return ST_NOT_IMPLEMENTED; }
-static void *syscall_dispatcher_ptr = (void *)wine_syscall_dispatcher_stub;   /* ntdll!__wine_syscall_dispatcher */
 #endif
 namespace {
 using ntdll_mmap_fn = void *(*)(void *, size_t, int, int, int, off_t);
@@ -483,12 +482,43 @@ static inline void ucall_pop(uintptr_t sp)
     tt_unix_call_depth = tt_unix_call_n ? ucall_items[tt_unix_call_n - 1].depth : 0;
 }
 
+#ifdef __x86_64__
 static const uint8_t ntdll_unixlib_sentinel = 0;
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, void *args);
+struct UnixlibLowData {
+    void *dispatcher_ptr;
+    void *syscall_dispatcher_ptr;
+    UINT64 unixlib_handle_val;
+    uint8_t ntdll_unixlib_sentinel;
+};
+static UnixlibLowData *g_unixlib_low = nullptr;
+static UnixlibLowData *unixlib_low_data(void)
+{
+    UnixlibLowData *cur = __atomic_load_n(&g_unixlib_low, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    auto *p = static_cast<UnixlibLowData *>(tt_low_data_alloc(sizeof(UnixlibLowData), alignof(UnixlibLowData)));
+    if (!p) return nullptr;
+    p->dispatcher_ptr = (void *)unix_call_dispatcher;
+    p->syscall_dispatcher_ptr = (void *)wine_syscall_dispatcher_stub;
+    p->ntdll_unixlib_sentinel = 0;
+    p->unixlib_handle_val = (UINT64)(uintptr_t)&p->ntdll_unixlib_sentinel;
+    UnixlibLowData *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_unixlib_low, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    return p;
+}
+#endif
 
 static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, void *args)
 {
     if (!handle) return ST_DLL_NOT_FOUND;
+#ifdef __x86_64__
     if (handle == (UINT64)(uintptr_t)&ntdll_unixlib_sentinel) return ST_NOT_IMPLEMENTED;
+#else
+    if (UnixlibLowData *d = unixlib_low_data(); d && handle == d->unixlib_handle_val) return ST_NOT_IMPLEMENTED;
+#endif
     if (handle != (UINT64)(ULONG_PTR)handle) return ST_INVALID_PARAMETER;
     const unixlib_entry_t *table = (const unixlib_entry_t *)(ULONG_PTR)handle;
     if ((size_t)code > (UINTPTR_MAX - (uintptr_t)table) / sizeof(unixlib_entry_t)) return ST_INVALID_PARAMETER;
@@ -509,8 +539,10 @@ static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, vo
     ucall_pop(sp);
     return st;
 }
+#ifdef __x86_64__
 static void *dispatcher_ptr = (void *)unix_call_dispatcher;   /* ntdll!__wine_unix_call_dispatcher */
 static UINT64 unixlib_handle_val = (UINT64)(uintptr_t)&ntdll_unixlib_sentinel;   /* ntdll!__wine_unixlib_handle */
+#endif
 void *tt_unix_call_dispatcher_fn(void) { return (void *)unix_call_dispatcher; }
 void *tt_wine_syscall_dispatcher_fn(void)
 {
@@ -521,7 +553,15 @@ void *tt_wine_syscall_dispatcher_fn(void)
     return (void *)wine_syscall_dispatcher_stub;
 #endif
 }
-UINT64 tt_wine_ntdll_unixlib_handle(void) { return (UINT64)(uintptr_t)&ntdll_unixlib_sentinel; }
+UINT64 tt_wine_ntdll_unixlib_handle(void)
+{
+#ifdef __x86_64__
+    return (UINT64)(uintptr_t)&ntdll_unixlib_sentinel;
+#else
+    UnixlibLowData *d = unixlib_low_data();
+    return d ? d->unixlib_handle_val : 0u;
+#endif
+}
 extern "C" void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp)
 {
     slot[0] = sp;
@@ -1062,9 +1102,26 @@ static WINAPI int tt___wine_dbg_write(const char *str, unsigned int len)
 
 TT_EXPORTS("ntdll", unixlib,
     TT_X(__wine_dbg_get_channel_flags), TT_X(__wine_dbg_strdup), TT_X(__wine_dbg_output), TT_X(__wine_dbg_header),
-    TT_X(__wine_dbg_write), TT_X(__wine_unix_call), { "__wine_unix_call_dispatcher", (void *)&dispatcher_ptr },
+    TT_X(__wine_dbg_write), TT_X(__wine_unix_call),
+#ifdef __x86_64__
+    { "__wine_unix_call_dispatcher", (void *)&dispatcher_ptr },
     { "__wine_syscall_dispatcher", (void *)&syscall_dispatcher_ptr },
     { "__wine_unixlib_handle", (void *)&unixlib_handle_val },
+#endif
     TT_X(__wine_ctrl_routine), TT_X(__wine_unix_spawnvp),
     TT_X(wine_server_call), TT_X(wine_server_fd_to_handle), TT_X(wine_server_handle_to_fd),
     TT_X(NtCallbackReturn), { "ZwCallbackReturn", (void *)tt_NtCallbackReturn })
+
+#ifndef __x86_64__
+static tt_export unixlib_data_exp[3];
+static tt_export_table unixlib_data_tab = { "ntdll", unixlib_data_exp, 3, NULL };
+__attribute__((constructor)) static void unixlib_data_init(void)
+{
+    UnixlibLowData *d = unixlib_low_data();
+    if (!d) return;
+    unixlib_data_exp[0] = { "__wine_unix_call_dispatcher", (void *)&d->dispatcher_ptr };
+    unixlib_data_exp[1] = { "__wine_syscall_dispatcher",   (void *)&d->syscall_dispatcher_ptr };
+    unixlib_data_exp[2] = { "__wine_unixlib_handle",       (void *)&d->unixlib_handle_val };
+    tt_register_exports(&unixlib_data_tab);
+}
+#endif

@@ -1816,9 +1816,11 @@ public:
 
     HRESULT init_with_file(const WCHAR *pszFilePath, DWORD grfMode)
     {
-        size_t len = 0;
-        if (!pszFilePath || !tt_safe_wcsnlen(pszFilePath, 32768, &len) || len == 0) return E_INVALIDARG_;
-        std::u16string local_path((const char16_t *)pszFilePath, len);
+        std::u16string local_path;
+        bool oom = false;
+        if (!pszFilePath || !tt_peek_guest_wstr(pszFilePath, local_path, false, &oom))
+            return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
+        if (local_path.empty()) return E_INVALIDARG_;
         tt::ScopedLock lk(lock_);
         if (initialized_) return (HRESULT)0x800704DF /* HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) */;
         initialized_ = true;
@@ -4738,11 +4740,15 @@ HRESULT WINAPI PropDescRelatedTearOff::GetRelatedProperty(const WCHAR *ppszRelat
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
-    size_t len = 0;
-    if (!ppszRelationshipName || !tt_safe_wcsnlen(ppszRelationshipName, 1024, &len) || len == 0) return E_INVALIDARG_;
+    std::u16string rel;
+    bool oom = false;
+    if (!ppszRelationshipName || !tt_peek_guest_wstr(ppszRelationshipName, rel, false, &oom))
+        return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
+    if (rel.empty()) return E_INVALIDARG_;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
-    if (!wcsicmp_ascii(ppszRelationshipName, (const WCHAR *)u"System.RelatedProperty.Text") ||
-        !wcsicmp_ascii(ppszRelationshipName, (const WCHAR *)u"System.RelatedProperty.PreviewTitle"))
+    const WCHAR *rn = (const WCHAR *)rel.c_str();
+    if (!wcsicmp_ascii(rn, (const WCHAR *)u"System.RelatedProperty.Text") ||
+        !wcsicmp_ascii(rn, (const WCHAR *)u"System.RelatedProperty.PreviewTitle"))
         return make_prop_desc(find_sys_prop_by_name((const WCHAR *)u"System.ItemNameDisplay"), riid, ppv);
     return TYPE_E_ELEMENTNOTFOUND_;
 }
@@ -7048,12 +7054,15 @@ static WINAPI HRESULT tt_PSGetNamedPropertyFromPropertyStorage(const void *psps,
     if (!ppropvar || !tt_mem_writable(ppropvar, sizeof(PV))) return E_POINTER_;
     PV empty = {}; write_pv(ppropvar, empty);
     if (!psps || !cb || !pszName || !tt_mem_readable(psps, cb)) return E_INVALIDARG_;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(pszName, 4096, &len) || len == 0) return E_INVALIDARG_;
+    std::u16string name;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pszName, name, false, &oom))
+        return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
+    if (name.empty()) return E_INVALIDARG_;
     MemoryPropertyStore *store = new (std::nothrow) MemoryPropertyStore();
     if (!store) return E_OUTOFMEMORY_;
     HRESULT hr = store->set_property_storage(psps, cb);
-    if (hr >= 0) hr = store->get_named_value(pszName, ppropvar);
+    if (hr >= 0) hr = store->get_named_value((const WCHAR *)name.c_str(), ppropvar);
     store->Release();
     return hr;
 }
@@ -7063,8 +7072,11 @@ static WINAPI HRESULT tt_PSLookupPropertyHandlerCLSID(const WCHAR *pszFilePath, 
     if (!pclsid || !tt_mem_writable(pclsid, sizeof(GUID))) return E_POINTER_;
     memset(pclsid, 0, sizeof(GUID));
     if (!pszFilePath) return E_INVALIDARG_;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(pszFilePath, 32768, &len) || len == 0) return E_INVALIDARG_;
+    std::u16string path;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pszFilePath, path, false, &oom))
+        return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
+    if (path.empty()) return E_INVALIDARG_;
     return (HRESULT)0x80040154u; /* REGDB_E_CLASSNOTREG */
 }
 

@@ -15,6 +15,7 @@
  *      Wow64Win32ApiEntry
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
@@ -91,13 +92,7 @@ constexpr NTSTATUS ST_BUFFER_OVERFLOW_    = (NTSTATUS)0x80000005u;
 constexpr NTSTATUS ST_RPC_SERVER_UNAVAIL_ = (NTSTATUS)0xC0020017u;
 constexpr NTSTATUS ST_RPC_NULL_REF_PTR_   = (NTSTATUS)0xC0030009u;
 
-struct SaveLastError {
-    DWORD saved;
-    SaveLastError() : saved(tt_get_last_error()) {}
-    ~SaveLastError() { tt_set_last_error(saved); }
-    SaveLastError(const SaveLastError &) = delete;
-    SaveLastError &operator=(const SaveLastError &) = delete;
-};
+using SaveLastError = tt::KeepLastError;
 
 constexpr ULONG OPERATION_API_VERSION_             = 1;
 constexpr ULONG OPERATION_START_TRACE_CUR_THREAD_  = 0x1;

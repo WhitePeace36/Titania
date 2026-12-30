@@ -24,6 +24,7 @@
  *           where the threads run, through their Linux affinity)
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "util/handle_rights.h"
 #include "util/rwlock.h"
 #include "builtin_image.h"
@@ -66,7 +67,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_INVALID_INFO_CLASS = (NTSTATUS)0xC0000003,
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
-struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+using tt::KeepLastError;
 
 /* the meminfo tt_mem_snapshot reads: /proc/meminfo; the test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_MEMINFO names a
  * file read instead. Resolved once (two getenv per call cost more than the parse). */

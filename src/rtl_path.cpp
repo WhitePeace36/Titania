@@ -5,6 +5,7 @@
 // current behaviour is taken: "\\.\CON" and CONIN$/CONOUT$ as Windows 8 and later, device names as Windows 11
 // (dos_device).
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "util/guest_raise.h"
 #include "util/unwind_undo.h"
 #include <string.h>
@@ -363,14 +364,7 @@ DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_p
 }
 
 namespace {
-struct KeepLastError {
-    bool ok;
-    DWORD e;
-    KeepLastError() : ok(tt_thread_has_teb_ms()), e(ok ? tt_get_last_error() : 0) {}
-    ~KeepLastError() { if (ok) tt_set_last_error(e); }
-    KeepLastError(const KeepLastError &) = delete;
-    KeepLastError &operator=(const KeepLastError &) = delete;
-};
+using tt::KeepLastError;
 /* does dir (a DOS path) name an existing directory? */
 bool is_directory(const WCHAR *dir)
 {

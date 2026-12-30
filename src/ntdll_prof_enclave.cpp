@@ -9,6 +9,7 @@
  *   (+ paired Zw* exports).
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
@@ -485,12 +486,7 @@ struct PSSNT_CAPTURE_DESC_ {
     ULONG ContextFlags;
 };
 
-struct KeepLastError {
-    bool ok;
-    DWORD e;
-    KeepLastError() : ok(tt_thread_has_teb()), e(ok ? tt_get_last_error() : 0) {}
-    ~KeepLastError() { if (ok) tt_set_last_error(e); }
-};
+using tt::KeepLastError;
 
 } // namespace
 

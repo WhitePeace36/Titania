@@ -14,6 +14,7 @@
  *   NtQueryInformationToken, NtOpenProcess
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "nt_internal.h"
 #include "proclist.h"
 #include "util/handle_rights.h"
@@ -46,7 +47,7 @@ struct OBJECT_ATTRIBUTES_ { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *
 struct CLIENT_ID_ { HANDLE UniqueProcess, UniqueThread; };
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+using tt::KeepLastError;
 
 /* ---- UTF-8 with Windows' exact rules (matching kernel32 utf8_decode / Win11 RtlUTF8ToUnicodeN) ---- */
 size_t utf8_decode(const unsigned char *s, size_t n, size_t *i, bool *bad)

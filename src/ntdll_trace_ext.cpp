@@ -12,6 +12,7 @@
  *              RtlTraceDatabaseUnlock, RtlTraceDatabaseValidate
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "nt_internal.h"
 #include "ntdll_alpc_internal.h"
 #include "etw_int.h"
@@ -1015,12 +1016,7 @@ static WINAPI NTSTATUS tt_EtwReplyNotification(void *hdr)
 static WINAPI HANDLE tt_EtwpCreateEtwThread(void *start_routine, void *param)
 {
     if (!start_routine) return nullptr;
-    struct KeepLastError {
-        bool ok;
-        DWORD e;
-        KeepLastError() : ok(tt_thread_has_teb()), e(ok ? tt_get_last_error() : 0) {}
-        ~KeepLastError() { if (ok) tt_set_last_error(e); }
-    } keep;
+    tt::KeepLastError keep;
     API(ct, "kernel32", CreateThread, WINAPI HANDLE (*CreateThread_t)(void *, SIZE_T, void *, void *, DWORD, DWORD *));
     return ct ? ct(nullptr, 0, start_routine, param, 0, nullptr) : nullptr;
 }

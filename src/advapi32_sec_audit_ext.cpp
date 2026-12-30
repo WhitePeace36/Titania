@@ -37,6 +37,7 @@
  */
 #include "security_internal.h"
 #include "util/actrl.h"
+#include "util/keep_last_error.h"
 #include "util/ascii.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -119,13 +120,7 @@ constexpr ULONG ACTRL_ACCESS_PROTECTED_     = 0x00000001u;
 constexpr ULONG TRUSTEE_ACCESS_ALLOWED_     = 0x00000001u;
 constexpr ULONG TRUSTEE_ACCESS_EXPLICIT_    = 0x00000001u;
 
-struct SaveLastError {
-    DWORD saved;
-    SaveLastError() : saved(tt_get_last_error()) {}
-    ~SaveLastError() { tt_set_last_error(saved); }
-    SaveLastError(const SaveLastError &) = delete;
-    SaveLastError &operator=(const SaveLastError &) = delete;
-};
+using SaveLastError = tt::KeepLastError;
 
 template <typename Fn>
 static Fn lookup_api(const char *dll, const char *name)

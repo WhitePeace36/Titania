@@ -15,6 +15,7 @@
  *   clocks                         RtlGetSystemTimePrecise, RtlQueryUnbiasedInterruptTime
  */
 #include "titania.h"
+#include "util/keep_last_error.h"
 #include "frame_trace.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
@@ -55,7 +56,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_TIMEOUT = 0x102, ST_PENDING = 0x103, ST_UN
     ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D,
     ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_NOT_OWNER = (NTSTATUS)0xC0000046;
 
-struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+using tt::KeepLastError;
 
 uint64_t realtime_100ns(void) { return tt_now_ft100(); }
 inline DWORD my_tid(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
