@@ -147,23 +147,10 @@ static WINAPI CSR_CAPTURE_BUFFER_ *tt_CsrAllocateCaptureBuffer(ULONG ArgumentCou
 
     {
         tt::ScopedLock l(g_csr_lock);
-        if (g_csr_bufs.find(buf) == g_csr_bufs.end()) {
-            size_t need = sizeof(decltype(g_csr_bufs)::value_type) + 64u;
-            if (g_csr_bufs.size() + 1u >= g_csr_bufs.bucket_count()) {
-                size_t nb = g_csr_bufs.bucket_count() > 16u ? g_csr_bufs.bucket_count() : 16u;
-                size_t bbytes = 0;
-                if (__builtin_mul_overflow(nb, 3u * sizeof(void *), &bbytes) ||
-                    __builtin_add_overflow(need, bbytes, &need)) {
-                    l.unlock();
-                    tt_heap_free(mem);
-                    return nullptr;
-                }
-            }
-            if (!tt::try_alloc_probe(need)) {
-                l.unlock();
-                tt_heap_free(mem);
-                return nullptr;
-            }
+        if (g_csr_bufs.find(buf) == g_csr_bufs.end() && !tt::try_hash_insert_probe(g_csr_bufs)) {
+            l.unlock();
+            tt_heap_free(mem);
+            return nullptr;
         }
         g_csr_bufs[buf] = CsrBufMeta{ ArgumentCount, (ULONG)total, mem + data_off };
     }

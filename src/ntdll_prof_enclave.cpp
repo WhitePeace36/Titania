@@ -654,15 +654,7 @@ SqmDpVal *sqm_get_or_create_locked(ULONG dp_id)
 {
     auto it = g_sqm_common.find(dp_id);
     if (it != g_sqm_common.end()) return &it->second;
-    size_t need = sizeof(decltype(g_sqm_common)::value_type) + 64u;
-    if (g_sqm_common.size() + 1u >= g_sqm_common.bucket_count()) {
-        size_t nb = std::max<size_t>(g_sqm_common.bucket_count(), 16u);
-        size_t bbytes = 0;
-        if (__builtin_mul_overflow(nb, 3u * sizeof(void *), &bbytes) ||
-            __builtin_add_overflow(need, bbytes, &need))
-            return nullptr;
-    }
-    if (!tt::try_alloc_probe(need)) return nullptr;
+    if (!tt::try_hash_insert_probe(g_sqm_common)) return nullptr;
     return &g_sqm_common[dp_id];
 }
 

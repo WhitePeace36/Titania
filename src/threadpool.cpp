@@ -2898,18 +2898,7 @@ static DWORD io_bind(HANDLE h, io_binding b, uint64_t *id_out)
     {
         tt::ScopedWrLock wl(sh.lock);
         if (!sh.bindings) sh.bindings = new (std::nothrow) std::unordered_map<uint64_t, io_binding>();
-        if (!sh.bindings) return ERROR_NOT_ENOUGH_MEMORY;
-        size_t next_sz = sh.bindings->size() + 1;
-        size_t bc = sh.bindings->bucket_count();
-        size_t need = sizeof(std::pair<const uint64_t, io_binding>) + 64u;
-        if (next_sz >= bc) {
-            size_t grow_b = bc > 16u ? bc : 16u;
-            size_t bbytes = 0;
-            if (!tt::checked_mul(grow_b, (size_t)3u * sizeof(void *), &bbytes) ||
-                !tt::checked_add(need, bbytes, &need))
-                return ERROR_NOT_ENOUGH_MEMORY;
-        }
-        if (!tt::try_alloc_probe(need)) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!sh.bindings || !tt::try_hash_insert_probe(*sh.bindings)) return ERROR_NOT_ENOUGH_MEMORY;
         (*sh.bindings)[id] = b;   /* before the bind: a completion may come at once */
     }
     DWORD err = tt_iocp_bind(h, port, (ULONG_PTR)id);

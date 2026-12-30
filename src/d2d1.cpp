@@ -28,6 +28,7 @@
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
 #include "util/rwlock.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include <unordered_map>
@@ -50,14 +51,7 @@ void live_reg(const void *iface, LiveEntry e)
     tt::ScopedWrLock l(s.lock);
     auto it = s.map.find(iface);
     if (it != s.map.end()) { it->second = e; return; }
-    size_t probe = sizeof(std::pair<const void *const, LiveEntry>) + 32u;
-    size_t need = s.map.size() + 1u;
-    if (need >= s.map.bucket_count()) {
-        size_t nb = std::max<size_t>(std::max<size_t>(s.map.bucket_count(), (size_t)16u), need);
-        size_t rb = 0;
-        if (!tt::checked_mul(nb, 3u * sizeof(void *), &rb) || !tt::checked_add(probe, rb, &probe)) return;
-    }
-    if (!tt::try_alloc_probe(probe)) return;
+    if (!tt::try_hash_insert_probe(s.map)) return;
     s.map.emplace(iface, e);
 }
 void live_unreg(const void *iface)

@@ -2091,19 +2091,9 @@ static void paint_caret_hide(HWND h, HDC dc)
                 it->second.extra.push_back({ h, ch });
                 stored = true;
             }
-        } else {
-            size_t bc = paint_carets.bucket_count();
-            size_t need = sizeof(std::pair<const paint_caret_key, paint_caret_slot>) + 64u;
-            bool probe_ok = true;
-            if (paint_carets.size() + 1u >= bc) {
-                size_t grow_b = std::max<size_t>(bc, 16u), bbytes = 0;
-                probe_ok = tt::checked_mul(grow_b, 3u * sizeof(void *), &bbytes) &&
-                           tt::checked_add(need, bbytes, &need);
-            }
-            if (probe_ok && tt::try_alloc_probe(need)) {
-                paint_carets.emplace(key, paint_caret_slot{ { h, ch }, {} });
-                stored = true;
-            }
+        } else if (tt::try_hash_insert_probe(paint_carets)) {
+            paint_carets.emplace(key, paint_caret_slot{ { h, ch }, {} });
+            stored = true;
         }
         __atomic_store_n(&paint_carets_n, (uint32_t)paint_carets.size(), __ATOMIC_RELEASE);
     }

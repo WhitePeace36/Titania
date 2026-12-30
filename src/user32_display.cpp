@@ -6,6 +6,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/muldiv64.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -505,15 +506,7 @@ static void set_mon_orient(int mon, uint32_t v)
         it->second = v;
         return;
     }
-    size_t bc = mon_orient_map.bucket_count();
-    size_t need = sizeof(std::pair<const uint32_t, uint32_t>) + 2 * sizeof(void *);
-    if (bc == 0 || mon_orient_map.size() + 1 >= bc ||
-        (double)(mon_orient_map.size() + 1) > (double)bc * mon_orient_map.max_load_factor()) {
-        size_t nb = std::max<size_t>(bc, 16u), bbytes = 0;
-        if (!tt::checked_mul(nb, (size_t)3 * sizeof(void *), &bbytes) ||
-            !tt::checked_add(need, bbytes, &need)) return;
-    }
-    if (!tt::try_alloc_probe(need)) return;
+    if (!tt::try_hash_insert_probe(mon_orient_map)) return;
     mon_orient_map.emplace(k, v);
 }
 static int get_dc_dpi_step(UINT id)
@@ -575,15 +568,7 @@ static void set_dc_flag(std::unordered_set<uint32_t> &s, UINT id, bool on)
     tt::ScopedLock l(disp_state_lock);
     if (!on) { s.erase(id); return; }
     if (s.find(id) != s.end()) return;
-    size_t bc = s.bucket_count();
-    size_t need = sizeof(uint32_t) + 2 * sizeof(void *);
-    if (bc == 0 || s.size() + 1 >= bc ||
-        (double)(s.size() + 1) > (double)bc * s.max_load_factor()) {
-        size_t nb = std::max<size_t>(bc, 16u), bbytes = 0;
-        if (!tt::checked_mul(nb, (size_t)3 * sizeof(void *), &bbytes) ||
-            !tt::checked_add(need, bbytes, &need)) return;
-    }
-    if (!tt::try_alloc_probe(need)) return;
+    if (!tt::try_hash_insert_probe(s)) return;
     s.insert(id);
 }
 

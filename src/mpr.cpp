@@ -26,18 +26,6 @@ namespace {
 using LPDWORD = DWORD *;
 using LPBYTE  = BYTE *;
 
-template <typename M>
-static inline bool try_hash_insert_probe(const M &m, size_t extra = 0) noexcept
-{
-    size_t bc = m.bucket_count();
-    size_t nb = (m.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
-    size_t rehash_b = 0, node_b = 0, need = 0;
-    return !__builtin_mul_overflow(nb, 3u * sizeof(void *), &rehash_b) &&
-           !__builtin_add_overflow(sizeof(typename M::value_type) + 64u, extra, &node_b) &&
-           !__builtin_add_overflow(rehash_b, node_b, &need) &&
-           tt::try_alloc_probe(need);
-}
-
 /* ---- WNet / Win32 constants ---- */
 enum : DWORD {
     WN_NO_ERROR_             = 0,
@@ -1098,7 +1086,7 @@ static DWORD open_enum_core(DWORD scope, DWORD type, DWORD usage, bool has_res,
         }
     }
 
-    if (!try_hash_insert_probe(st.enums)) return wnet_ret(WN_OUT_OF_MEMORY_);
+    if (!tt::try_hash_insert_probe(st.enums)) return wnet_ret(WN_OUT_OF_MEMORY_);
     HANDLE h = nullptr;
     do {
         if (st.next_enum_id < 0x4D500001u) st.next_enum_id = 0x4D500001u;
@@ -2108,7 +2096,7 @@ static WINAPI DWORD tt_NPSNotifyRegisterA(DWORD notifyType, void *pfNotifyCallBa
     auto it = st.nps_notifies.find(pfNotifyCallBack);
     if (it != st.nps_notifies.end()) it->second = notifyType;
     else {
-        if (!try_hash_insert_probe(st.nps_notifies)) return wnet_ret(WN_OUT_OF_MEMORY_);
+        if (!tt::try_hash_insert_probe(st.nps_notifies)) return wnet_ret(WN_OUT_OF_MEMORY_);
         st.nps_notifies.emplace(pfNotifyCallBack, notifyType);
     }
     return WN_NO_ERROR_;
@@ -2180,7 +2168,7 @@ static WINAPI DWORD tt_PwdSetPasswordStatusW(LPCWSTR lpProvider, DWORD dwIndex, 
     auto it = st.pwd_status.find(key);
     if (it != st.pwd_status.end()) it->second = status;
     else {
-        if (!try_hash_insert_probe(st.pwd_status)) return wnet_ret(WN_OUT_OF_MEMORY_);
+        if (!tt::try_hash_insert_probe(st.pwd_status)) return wnet_ret(WN_OUT_OF_MEMORY_);
         st.pwd_status.emplace(std::move(key), status);
     }
     return WN_NO_ERROR_;
@@ -2196,7 +2184,7 @@ static WINAPI DWORD tt_PwdSetPasswordStatusA(LPCSTR lpProvider, DWORD dwIndex, D
     auto it = st.pwd_status.find(key);
     if (it != st.pwd_status.end()) it->second = status;
     else {
-        if (!try_hash_insert_probe(st.pwd_status)) return wnet_ret(WN_OUT_OF_MEMORY_);
+        if (!tt::try_hash_insert_probe(st.pwd_status)) return wnet_ret(WN_OUT_OF_MEMORY_);
         st.pwd_status.emplace(std::move(key), status);
     }
     return WN_NO_ERROR_;
@@ -2249,7 +2237,7 @@ static WINAPI DWORD tt_WNetCachePassword(LPSTR pbResource, WORD cbResource, LPST
         if (!it->second.empty()) explicit_bzero(it->second.data(), it->second.size());
         it->second = std::move(val);
     } else {
-        if (!try_hash_insert_probe(st.pw_cache)) {
+        if (!tt::try_hash_insert_probe(st.pw_cache)) {
             lk.unlock();
             if (!val.empty()) explicit_bzero(val.data(), val.size());
             return wnet_ret(WN_OUT_OF_MEMORY_);

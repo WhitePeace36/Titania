@@ -342,17 +342,6 @@ static constexpr uint32_t MAPI_ALLOC_MAGIC = 0x4D415049u; /* 'MAPI' */
 static pthread_mutex_t g_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> g_live_allocs;
 
-template <typename M>
-static inline bool mapi_hash_insert_probe(const M &m) noexcept
-{
-    size_t bc = m.bucket_count();
-    size_t nb = (m.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
-    size_t rehash_b = 0, need = 0;
-    return !__builtin_mul_overflow(nb, 3u * sizeof(void *), &rehash_b) &&
-           !__builtin_add_overflow(rehash_b, sizeof(typename M::value_type) + 64u, &need) &&
-           tt::try_alloc_probe(need);
-}
-
 static inline bool checked_mul_sz(size_t a, size_t b, size_t *out)
 {
     return !__builtin_mul_overflow(a, b, out);
@@ -387,7 +376,7 @@ static SCODE mapi_alloc_buffer(ULONG cbSize, LPVOID *lppBuffer)
     void *user = (void *)(hdr + 1);
     {
         tt::ScopedLock lk(g_alloc_mu);
-        if (!mapi_hash_insert_probe(g_live_allocs)) {
+        if (!tt::try_hash_insert_probe(g_live_allocs)) {
             lk.unlock();
             tt_heap_free(hdr);
             return MAPI_E_NOT_ENOUGH_MEMORY;
@@ -431,7 +420,7 @@ static SCODE mapi_alloc_more(ULONG cbSize, LPVOID lpObject, LPVOID *lppBuffer)
         tt_heap_free(hdr);
         return MAPI_E_INVALID_PARAMETER;
     }
-    if (!mapi_hash_insert_probe(g_live_allocs)) {
+    if (!tt::try_hash_insert_probe(g_live_allocs)) {
         pthread_mutex_unlock(&g_alloc_mu);
         tt_heap_free(hdr);
         return MAPI_E_NOT_ENOUGH_MEMORY;
@@ -3420,7 +3409,7 @@ static WINAPI ULONG tt_MAPILogon(ULONG_PTR ulUIParam, LPSTR lpszProfileName, LPS
     if (!lplhSession || !tt_mem_writable(lplhSession, sizeof(ULONG_PTR)))
         return MAPI_E_FAILURE_SIMPLE;
     pthread_mutex_lock(&g_mapi_mu);
-    if (!mapi_hash_insert_probe(g_sessions)) {
+    if (!tt::try_hash_insert_probe(g_sessions)) {
         pthread_mutex_unlock(&g_mapi_mu);
         return MAPI_E_INSUFFICIENT_MEMORY;
     }
@@ -5923,7 +5912,7 @@ static WINAPI LPVOID tt_FtgRegisterIdleRoutine(PFN_IDLE pfnIdle, LPVOID pvIdlePa
 {
     if (!pfnIdle) return nullptr;
     pthread_mutex_lock(&g_idle_mu);
-    if (!mapi_hash_insert_probe(g_idle_routines)) {
+    if (!tt::try_hash_insert_probe(g_idle_routines)) {
         pthread_mutex_unlock(&g_idle_mu);
         return nullptr;
     }
@@ -6015,7 +6004,7 @@ static WINAPI SCODE tt_OpenIMsgSession(void *lpMalloc, ULONG ulFlags, void **lpp
     bool tracked = false;
     {
         tt::ScopedLock lk(g_imsg_mu);
-        if (mapi_hash_insert_probe(g_imsg_sessions)) {
+        if (tt::try_hash_insert_probe(g_imsg_sessions)) {
             g_imsg_sessions.insert(s);
             tracked = true;
         }
@@ -6090,7 +6079,7 @@ static WINAPI HRESULT tt_SetAttribIMsgOnIStg(LPVOID lpObject, SPropTagArray *lpP
         auto oit = g_imsg_attrs.find(lpObject);
         bool created_outer = false;
         if (oit == g_imsg_attrs.end()) {
-            if (!mapi_hash_insert_probe(g_imsg_attrs)) return MAPI_E_NOT_ENOUGH_MEMORY;
+            if (!tt::try_hash_insert_probe(g_imsg_attrs)) return MAPI_E_NOT_ENOUGH_MEMORY;
             oit = g_imsg_attrs.emplace(lpObject, std::unordered_map<ULONG, ULONG>{}).first;
             created_outer = true;
         }
@@ -6101,7 +6090,7 @@ static WINAPI HRESULT tt_SetAttribIMsgOnIStg(LPVOID lpObject, SPropTagArray *lpP
             if (pit != mp.end()) {
                 pit->second = attrs[i];
             } else {
-                if (!mapi_hash_insert_probe(mp)) {
+                if (!tt::try_hash_insert_probe(mp)) {
                     if (created_outer && mp.empty()) g_imsg_attrs.erase(oit);
                     return MAPI_E_NOT_ENOUGH_MEMORY;
                 }
@@ -6428,7 +6417,7 @@ static WINAPI ULONG tt_BMAPIReadMail(ULONG_PTR *lplMsg, ULONG *lpnRecips, ULONG 
     }
     ULONG_PTR h = 0;
     if (found) {
-        if (!mapi_hash_insert_probe(g_bmapi_reads)) {
+        if (!tt::try_hash_insert_probe(g_bmapi_reads)) {
             oom = true;
         } else {
             h = g_next_bmapi_handle++;
@@ -6517,7 +6506,7 @@ static WINAPI ULONG tt_cmc_logon(LPSTR service, LPSTR user, LPSTR password, LPST
     if (!session || !tt_poke_copy(session, &zero, sizeof zero)) return CMC_E_INVALID_PARAM_CODE;
     if (version > 100u) return CMC_E_UNSUPPORTED_VERSION;
     pthread_mutex_lock(&g_mapi_mu);
-    if (!mapi_hash_insert_probe(g_sessions)) {
+    if (!tt::try_hash_insert_probe(g_sessions)) {
         pthread_mutex_unlock(&g_mapi_mu);
         return CMC_E_INSUFFICIENT_MEM;
     }

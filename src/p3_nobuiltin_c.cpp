@@ -6021,16 +6021,7 @@ static WINAPI DWORD tt_GetNPPBlobTable(HBLOB hFilterBlob, NppBlobTable **ppBlobT
             matched = npp_blob_matches_filter_locked(cand, f);
         }
         if (matched) {
-            size_t bc = s.blobs.bucket_count();
-            size_t need = sizeof(NppBlobObj *) * 3u;
-            if (s.blobs.size() + 1u >= bc) {
-                size_t nbc = bc < 16u ? 16u : bc, bb = 0;
-                if (__builtin_mul_overflow(nbc, 3u * sizeof(void *), &bb) || __builtin_add_overflow(need, bb, &need)) {
-                    delete cand;
-                    return NMERR_OUT_OF_MEMORY_;
-                }
-            }
-            if (!tt::try_alloc_probe(need)) {
+            if (!tt::try_hash_insert_probe(s.blobs)) {
                 delete cand;
                 return NMERR_OUT_OF_MEMORY_;
             }

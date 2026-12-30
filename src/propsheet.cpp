@@ -118,17 +118,6 @@ struct page {
 pthread_mutex_t g_pages_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<void *, std::shared_ptr<page>> g_pages;
 
-template <typename M>
-static inline bool try_hash_insert_probe(const M &m) noexcept
-{
-    size_t bc = m.bucket_count();
-    size_t nb = (m.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
-    size_t rehash_b = 0, need = 0;
-    return !__builtin_mul_overflow(nb, 3u * sizeof(void *), &rehash_b) &&
-           !__builtin_add_overflow(rehash_b, sizeof(typename M::value_type) + 64u, &need) &&
-           tt::try_alloc_probe(need);
-}
-
 std::shared_ptr<page> page_of(void *h)
 {
     if (!h) return nullptr;
@@ -385,7 +374,7 @@ std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
     bool tracked = false;
     {
         tt::ScopedLock l(g_pages_lock);
-        if (try_hash_insert_probe(g_pages)) {
+        if (tt::try_hash_insert_probe(g_pages)) {
             g_pages.emplace(pg, *pg_b.p);
             tracked = true;
         }
@@ -1504,7 +1493,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     bool pend_ok = false;
     {
         tt::ScopedLock l(g_pending_sheets_lock);
-        if (try_hash_insert_probe(g_pending_sheets)) {
+        if (tt::try_hash_insert_probe(g_pending_sheets)) {
             g_pending_sheets.insert(s);
             pend_ok = true;
         }

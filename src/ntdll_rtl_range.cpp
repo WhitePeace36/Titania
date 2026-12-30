@@ -971,19 +971,6 @@ inline bool ht_list_remove(LIST_ENTRY_ *n, LIST_ENTRY_ **prev_out, LIST_ENTRY_ *
     *next_out = next;
     return true;
 }
-template <class C>
-inline bool ht_try_grow_probe(const C &c)
-{
-    size_t need = sizeof(typename C::value_type) + 64u;
-    if (c.size() + 1u >= c.bucket_count()) {
-        size_t nb = c.bucket_count() > 16u ? c.bucket_count() : 16u;
-        size_t bbytes = 0;
-        if (__builtin_mul_overflow(nb, 3u * sizeof(void *), &bbytes) ||
-            __builtin_add_overflow(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
 inline LIST_ENTRY_ *ht_advance_hare(LIST_ENTRY_ *hare, const LIST_ENTRY_ *head)
 {
     if (!hare || hare == head) return nullptr;
@@ -1034,9 +1021,12 @@ static WINAPI BOOLEAN tt_RtlCreateHashTableEx(HT_TABLE_ **out_ht, ULONG init_siz
     bool tracked = true;
     {
         tt::ScopedLock l(g_ht_lock);
-        if (g_ht_dirs.find(buckets) == g_ht_dirs.end() && !ht_try_grow_probe(g_ht_dirs)) {
-            tracked = false;
-        } else if (owned && g_ht_tables.find(ht) == g_ht_tables.end() && !ht_try_grow_probe(g_ht_tables)) {
+        size_t need = 0;
+        bool ok_dir = g_ht_dirs.find(buckets) != g_ht_dirs.end() ||
+                      tt::hash_insert_probe_bytes(g_ht_dirs, &need);
+        bool ok_tbl = ok_dir && (!owned || g_ht_tables.find(ht) != g_ht_tables.end() ||
+                      tt::hash_insert_probe_bytes(g_ht_tables, &need, need));
+        if (!ok_tbl || (need && !tt::try_alloc_probe(need))) {
             tracked = false;
         } else {
             g_ht_dirs[buckets] = sz;
@@ -1245,7 +1235,7 @@ static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
         tt::ScopedLock l(g_ht_lock);
         auto it = g_ht_dirs.find(ob);
         if (it != g_ht_dirs.end() && it->second == old_sz &&
-            (g_ht_dirs.find(nb) != g_ht_dirs.end() || ht_try_grow_probe(g_ht_dirs))) {
+            (g_ht_dirs.find(nb) != g_ht_dirs.end() || tt::try_hash_insert_probe(g_ht_dirs))) {
             g_ht_dirs[nb] = new_sz;
             tracked = true;
         }

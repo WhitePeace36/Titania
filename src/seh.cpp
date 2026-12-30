@@ -206,18 +206,6 @@ static void dyn_fill_snap_locked(dyn_snap *ns)
         if (dyn_tiers[k]) ns->runs[ns->nruns++] = dyn_tiers[k];
     }
 }
-static inline bool dyn_try_hash_probe(size_t sz, size_t buckets, size_t node_bytes, size_t extra = 0) noexcept
-{
-    size_t need = node_bytes + 64u, next_sz = 0;
-    if (!tt::checked_add(need, extra, &need) || !tt::checked_add(sz, (size_t)1u, &next_sz)) return false;
-    if (next_sz >= buckets) {
-        size_t nb = buckets < 16u ? 16u : buckets, bbytes = 0;
-        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) ||
-            !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
 /* Amortized O(log N) Bentley-Saxe sorted run merge + atomic RCU snapshot publish. */
 static bool dyn_add_locked(dyn_table *d)
 {
@@ -257,13 +245,12 @@ static bool dyn_add_locked(dyn_table *d)
     bool idx_ok = false;
     if (d->growable) {
         idx_ok = dyn_growables.find(d) != dyn_growables.end() ||
-                 dyn_try_hash_probe(dyn_growables.size(), dyn_growables.bucket_count(), sizeof(dyn_table *));
+                 tt::try_hash_insert_probe(dyn_growables);
     } else {
         auto bit = dyn_by_table.find(d->table);
         idx_ok = (bit != dyn_by_table.end())
             ? tt::try_vec_grow(bit->second, bit->second.size() + 1)
-            : dyn_try_hash_probe(dyn_by_table.size(), dyn_by_table.bucket_count(),
-                                 sizeof(std::pair<RUNTIME_FUNCTION * const, std::vector<dyn_table *>>), sizeof(dyn_table *));
+            : tt::try_hash_insert_probe(dyn_by_table, sizeof(dyn_table *));
     }
     if (!idx_ok) { free(ns); free(nr); return false; }
     for (size_t k = 0; k < dst; k++) {

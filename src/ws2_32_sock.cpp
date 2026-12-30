@@ -2,6 +2,7 @@
 #include "ws2_32_internal.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/keep_errno.h"
 #include "util/read_once.h"
@@ -458,19 +459,6 @@ pthread_mutex_t g_deferred_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uint64_t, std::deque<int>> g_deferred_q;
 std::atomic<size_t> g_deferred_overflow{ 0 };
 
-static inline bool sock_try_hash_probe(size_t sz, size_t buckets, size_t node_bytes, size_t extra = 0) noexcept
-{
-    size_t need = node_bytes + 64u, next_sz = 0;
-    if (!tt::checked_add(need, extra, &need) || !tt::checked_add(sz, (size_t)1u, &next_sz)) return false;
-    if (next_sz >= buckets) {
-        size_t nb = buckets < 16u ? 16u : buckets, bbytes = 0;
-        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) ||
-            !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 bool deferred_push(tt_sock *s, int fd)
 {
     tt::ScopedLock lk(g_deferred_mu);
@@ -479,8 +467,7 @@ bool deferred_push(tt_sock *s, int fd)
         return true;
     auto it = g_deferred_q.find(s->serial);
     if (it == g_deferred_q.end()) {
-        if (!sock_try_hash_probe(g_deferred_q.size(), g_deferred_q.bucket_count(),
-                                 sizeof(std::pair<const uint64_t, std::deque<int>>), 1024u))
+        if (!tt::try_hash_insert_probe(g_deferred_q, 1024u))
             return false;
         it = g_deferred_q.emplace(s->serial, std::deque<int>{}).first;
     } else if (!tt::try_deque_push_ok(it->second)) {
@@ -945,8 +932,7 @@ static void tcp_bind_update(const tcp_bind_ent &b)
         auto nbit = excl_binds_by_key.find(new_key);
         bool ok = (nbit != excl_binds_by_key.end())
             ? tt::try_vec_grow(nbit->second, nbit->second.size() + 1)
-            : sock_try_hash_probe(excl_binds_by_key.size(), excl_binds_by_key.bucket_count(),
-                                  sizeof(std::pair<const uint32_t, std::vector<tcp_bind_ent>>), sizeof(tcp_bind_ent));
+            : tt::try_hash_insert_probe(excl_binds_by_key, sizeof(tcp_bind_ent));
         if (!ok) return;
         vec.erase(it);
         if (vec.empty()) excl_binds_by_key.erase(bit);

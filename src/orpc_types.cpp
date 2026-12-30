@@ -30,6 +30,7 @@
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
 #include "util/read_once.h"
+#include "util/try_alloc.h"
 #include <new>
 #include <pthread.h>
 #include <string>
@@ -1167,15 +1168,7 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
     case 1: {                                                          /* TKIND_RECORD: its fields */
         auto it = t.memo.find(href | 0x40000000);
         if (it != t.memo.end()) return it->second == &T_BUSY ? nullptr : it->second;   /* a cycle: not marshallable */
-        const size_t bc = t.memo.bucket_count(), next_sz = t.memo.size() + 1;
-        size_t probe_bytes = 64u;
-        if (next_sz >= bc) {
-            size_t buckets = bc > 16u ? bc : 16u;
-            if (!tt::checked_mul(buckets, (size_t)3 * sizeof(void *), &probe_bytes) ||
-                __builtin_add_overflow(probe_bytes, (size_t)64u, &probe_bytes))
-                return nullptr;
-        }
-        if (!tt::try_alloc_probe(probe_bytes)) return nullptr;
+        if (!tt::try_hash_insert_probe(t.memo)) return nullptr;
         t.memo[href | 0x40000000] = &T_BUSY;
         int nvars = (int)((uint32_t)t.i32(ti + 0x18) >> 16);
         int32_t rec_off = t.i32(ti + 4);

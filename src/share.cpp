@@ -106,17 +106,6 @@ struct entry {
     std::vector<handle_tag> tags;   /* empty on 1-link non-DOC hot path (0 heap allocs) */
     std::unique_ptr<std::unordered_map<const tt_object *, size_t>> tag_idx;   /* lazy O(1) index when tags >= 16 */
 };
-template <class M> bool share_map_oom_ok(const M &m) noexcept
-{
-    size_t need = 64u;
-    if (m.size() + 1u >= m.bucket_count()) {
-        size_t bkt = 0;
-        size_t bc = m.bucket_count() > 16u ? m.bucket_count() : 16u;
-        if (__builtin_mul_overflow(bc, 3u * sizeof(void *), &bkt) || __builtin_add_overflow(need, bkt, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
 struct dev_ino {
     dev_t dev; ino_t ino;
     bool operator==(const dev_ino &o) const { return dev == o.dev && ino == o.ino; }
@@ -508,7 +497,7 @@ void id_in(dev_t vdev, uint64_t id)
     tt::ScopedLock l(s.mu);
     auto it = s.counts.find({ vdev, (ino_t)id });
     if (it != s.counts.end()) { it->second++; return; }
-    if (!share_map_oom_ok(s.counts)) return;
+    if (!tt::try_hash_insert_probe(s.counts)) return;
     s.counts.emplace(dev_ino{ vdev, (ino_t)id }, 1);
     if (fd >= 0) lk(fd, F_OFD_SETLK, F_RDLCK, lock_place((ino_t)id));
 }
@@ -906,7 +895,7 @@ void tag_idx_build(entry *e)
         new (std::nothrow) std::unordered_map<const tt_object *, size_t>());
     if (!m) return;
     for (size_t i = 0; i < e->tags.size(); i++) {
-        if (!share_map_oom_ok(*m)) return;
+        if (!tt::try_hash_insert_probe(*m)) return;
         m->emplace(e->tags[i].o, i);
     }
     e->tag_idx = std::move(m);
@@ -927,7 +916,7 @@ handle_tag *tag_get(entry *e, const tt_object *o)
     const size_t pos = e->tags.size();
     e->tags.push_back({ o, 0, 0, false });
     if (e->tag_idx) {
-        if (share_map_oom_ok(*e->tag_idx)) e->tag_idx->emplace(o, pos);
+        if (tt::try_hash_insert_probe(*e->tag_idx)) e->tag_idx->emplace(o, pos);
         else e->tag_idx.reset();
     } else if (e->tags.size() >= 16u) {
         tag_idx_build(e);
@@ -1008,9 +997,9 @@ entry *enter(dev_t dev, ino_t ino)
             tt::ScopedWrLock wl(sh.mu);
             auto it = sh.entries.find({ dev, ino });
             if (it == sh.entries.end()) {
-                if (!share_map_oom_ok(sh.entries)) return NULL;
                 entry *ne = new (std::nothrow) entry{ dev, ino, fd, lock_place(ino), {}, 1, false, PTHREAD_MUTEX_INITIALIZER };
                 if (!ne) return NULL;
+                if (!tt::try_hash_insert_probe(sh.entries)) { delete ne; return NULL; }
                 it = sh.entries.emplace(dev_ino{ dev, ino }, ne).first;
             }
             entry_ref(it->second);
@@ -2151,7 +2140,7 @@ void tt_name_hold(const std::string &key, bool on)
     auto it = names_held.find(id);
     if (on) {
         if (it != names_held.end()) { it->second++; return; }
-        if (!share_map_oom_ok(names_held)) return;
+        if (!tt::try_hash_insert_probe(names_held)) return;
         names_held.emplace(id, 1);
     } else {
         if (it == names_held.end()) return;

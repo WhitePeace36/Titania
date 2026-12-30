@@ -338,17 +338,6 @@ static std::string sess_key(SecHandle cred_h, const std::string &target, int min
     return k;
 }
 
-template <class C>
-static inline bool sch_map_insert_ok(const C &c, size_t node_bytes = 64u) noexcept
-{
-    size_t bc = c.bucket_count();
-    size_t next_b = (c.size() + 1u >= bc) ? std::max<size_t>(bc, 16u) : 0u;
-    size_t rehash_b = 0, need = 0;
-    return tt::checked_mul(next_b, 3u * sizeof(void *), &rehash_b) &&
-           tt::checked_add(rehash_b, node_bytes, &need) &&
-           tt::try_alloc_probe(need);
-}
-
 /* takes ownership of sess and chain */
 static void sess_cache_put(SecHandle cred_h, const std::string &key, SSL_SESSION *sess, STACK_OF(X509) *chain, unsigned trust_gen, DWORD lifespan_ms)
 {
@@ -424,7 +413,7 @@ static void sess_cache_put(SecHandle cred_h, const std::string &key, SSL_SESSION
         }
         sess_lru.pop_back();
     }
-    if (!sch_map_insert_ok(sess_map, sizeof(SessEntry) + sizeof(decltype(sess_map)::value_type) + 128u)) {
+    if (!tt::try_hash_insert_probe(sess_map, sizeof(SessEntry) + 64u)) {
         SSL_SESSION_free(sess);
         free_chain(chain);
         return;
@@ -670,7 +659,7 @@ static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_raw_g
                     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
                     SSL_CTX_sess_set_new_cb(ctx, on_new_session);
                 }
-                if (sch_map_insert_ok(ctx_cache)) {
+                if (tt::try_hash_insert_probe(ctx_cache)) {
                     ctx_cache.emplace(key, ctx);
                     SSL_CTX_up_ref(ctx);   /* caller's ref in addition to cache's ref */
                 }
@@ -1156,7 +1145,7 @@ void *out_alloc(size_t n)
     if (p) {
         CtxBufShard &sh = ctx_buf_shard(p);
         tt::ScopedLock l(sh.lock);
-        if (!sch_map_insert_ok(sh.bufs)) {
+        if (!tt::try_hash_insert_probe(sh.bufs)) {
             l.unlock();
             tt_heap_free(p);
             return nullptr;

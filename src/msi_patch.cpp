@@ -1357,18 +1357,6 @@ static std::vector<uint32_t> valid_transforms(Database *db, const PatchFile &pf)
     return out;
 }
 
-template <typename M>
-static inline bool msi_hash_insert_probe(const M &m, size_t extra = 0) noexcept
-{
-    size_t bc = m.bucket_count();
-    size_t nb = (m.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
-    size_t rehash_b = 0, node_b = 0, need = 0;
-    return !__builtin_mul_overflow(nb, 3u * sizeof(void *), &rehash_b) &&
-           !__builtin_add_overflow(sizeof(typename M::value_type) + 64u, extra, &node_b) &&
-           !__builtin_add_overflow(rehash_b, node_b, &need) &&
-           tt::try_alloc_probe(need);
-}
-
 UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>> &cl)
 {
     Database *db = p->db.get();
@@ -1424,7 +1412,7 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
         if (!valid_guid(x)) { PatchFile pf; if (!patch_open(x, pf)) x = pf.code; }
         ustr nx = norm_code(x);
         if (!remove_set.count(nx)) {
-            if (!msi_hash_insert_probe(remove_set)) return ERROR_NOT_ENOUGH_MEMORY;
+            if (!tt::try_hash_insert_probe(remove_set)) return ERROR_NOT_ENOUGH_MEMORY;
             remove_set.insert(std::move(nx));
         }
     }
@@ -1453,8 +1441,8 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
             }
             if (r) { p->log("Registered patch %s cannot be applied (%u)", u8(kv.first).c_str(), r); return r; }
             ustr nc = norm_code(c.pf.code);
-            if (!seen_codes.count(nc) && !msi_hash_insert_probe(seen_codes)) return ERROR_NOT_ENOUGH_MEMORY;
             if (!tt::try_vec_grow(cands, cands.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+            if (!seen_codes.count(nc) && !tt::try_hash_insert_probe(seen_codes)) return ERROR_NOT_ENOUGH_MEMORY;
             seen_codes.insert(std::move(nc));
             cands.push_back(std::move(c));
         }
@@ -1464,7 +1452,7 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
         if (!targets(c.pf, pc)) { p->log("Patch %s (%s) does not target %s", u8(c.path).c_str(), u8(c.pf.code).c_str(), u8(pc).c_str()); return E_PATCH_TARGET_NOT_FOUND; }
         ustr nc = norm_code(c.pf.code);
         if (!seen_codes.count(nc)) {
-            if (!msi_hash_insert_probe(seen_codes) || !tt::try_vec_grow(cands, cands.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+            if (!tt::try_vec_grow(cands, cands.size() + 1u) || !tt::try_hash_insert_probe(seen_codes)) return ERROR_NOT_ENOUGH_MEMORY;
             seen_codes.insert(std::move(nc));
             cands.push_back(std::move(c));
         }
@@ -1534,7 +1522,7 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
             if (fit == fam_frontier.end()) {
                 size_t kbytes = 0;
                 if (__builtin_mul_overflow(a.family.size() + 1u, sizeof(char16_t), &kbytes) ||
-                    !msi_hash_insert_probe(fam_frontier, kbytes))
+                    !tt::try_hash_insert_probe(fam_frontier, kbytes))
                     return ERROR_NOT_ENOUGH_MEMORY;
                 fit = fam_frontier.emplace(a.family, std::map<Ver4, OrderNode *>{}).first;
             }
@@ -1580,7 +1568,7 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
             if (fit == fam_sup.end()) {
                 size_t kbytes = 0;
                 if (__builtin_mul_overflow(b.family.size() + 1u, sizeof(char16_t), &kbytes) ||
-                    !msi_hash_insert_probe(fam_sup, kbytes))
+                    !tt::try_hash_insert_probe(fam_sup, kbytes))
                     return ERROR_NOT_ENOUGH_MEMORY;
                 fit = fam_sup.emplace(b.family, FamSup{}).first;
             }
@@ -1616,7 +1604,7 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
         ustr nc = norm_code(cands[xi].pf.code);
         auto cit = code_map.find(nc);
         if (cit == code_map.end()) {
-            if (!msi_hash_insert_probe(code_map)) return ERROR_NOT_ENOUGH_MEMORY;
+            if (!tt::try_hash_insert_probe(code_map)) return ERROR_NOT_ENOUGH_MEMORY;
             cit = code_map.emplace(std::move(nc), std::vector<size_t>{}).first;
         }
         if (!tt::try_vec_grow(cit->second, cit->second.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;

@@ -866,26 +866,10 @@ static uintptr_t alloc_cb_id_locked(void)
     return 0;
 }
 
-template <typename Map>
-static bool try_map_insert_probe(const Map &m) noexcept
-{
-    size_t need = sizeof(typename Map::value_type) + 2u * sizeof(void *);
-    size_t bc = m.bucket_count();
-    if (m.size() + 1u >= bc) {
-        /* Empty libstdc++ unordered_map has bucket_count()==1; clamp >=16 to cover initial prime buckets. */
-        size_t next_bc = bc < 16u ? 16u : bc;
-        size_t buckets_bytes = 0;
-        if (__builtin_mul_overflow(next_bc, 3u * sizeof(void *), &buckets_bytes) ||
-            __builtin_add_overflow(need, buckets_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 static uintptr_t register_oneshot_cb(void *guest_fn, void *guest_user)
 {
     tt::ScopedLock lk(cl_cb_lock);
-    if (!try_map_insert_probe(cl_oneshot_cbs)) return 0;
+    if (!tt::try_hash_insert_probe(cl_oneshot_cbs)) return 0;
     uintptr_t id = alloc_cb_id_locked();
     if (id) cl_oneshot_cbs.emplace(id, CallbackRecord{ guest_fn, guest_user });
     return id;
@@ -911,7 +895,7 @@ static bool take_oneshot_cb(uintptr_t id, CallbackRecord *out)
 static uintptr_t register_ctx_notify_cb(win_cl_context_notify_fn fn, void *user)
 {
     tt::ScopedLock lk(cl_cb_lock);
-    if (!try_map_insert_probe(cl_ctx_notify_cbs)) return 0;
+    if (!tt::try_hash_insert_probe(cl_ctx_notify_cbs)) return 0;
     uintptr_t id = alloc_cb_id_locked();
     if (id) cl_ctx_notify_cbs.emplace(id, CallbackRecord{ (void *)fn, user });
     return id;
@@ -967,7 +951,7 @@ static bool attach_ctx_notify_track(cl_context ctx, uintptr_t notify_id)
         old_it->second = ContextNotifyTrack{ notify_id, 1 };
         return true;
     }
-    if (!try_map_insert_probe(cl_ctx_tracks)) {
+    if (!tt::try_hash_insert_probe(cl_ctx_tracks)) {
         cl_ctx_notify_cbs.erase(notify_id);
         return false;
     }
@@ -3452,7 +3436,7 @@ static bool record_plat_ext(cl_platform_id plat, uint8_t id, void *fn)
         it->second = fn;
         return true;
     }
-    if (!try_map_insert_probe(cl_plat_exts)) return false;
+    if (!tt::try_hash_insert_probe(cl_plat_exts)) return false;
     cl_plat_exts.emplace(k, fn);
     return true;
 }
