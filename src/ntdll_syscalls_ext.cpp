@@ -210,8 +210,8 @@ DWORD tt_port_rights(DWORD access)
     DWORD r = access & tt_alpc::PORT_ALL_ACCESS;
     if (access & 0x10000000u /* GENERIC_ALL */)     r |= tt_alpc::PORT_ALL_ACCESS;
     if (access & 0x80000000u /* GENERIC_READ */)    r |= 0x00020001u;
-    if (access & 0x40000000u /* GENERIC_WRITE */)   r |= 0x00020001u;
-    if (access & 0x20000000u /* GENERIC_EXECUTE */) r |= 0x00020001u;
+    if (access & 0x40000000u /* GENERIC_WRITE */)   r |= 0x00010001u;
+    /* GENERIC_EXECUTE maps to 0x00000000 on Win11 ALPC Port */
     if (access & 0x02000000u /* MAXIMUM_ALLOWED */) r |= tt_alpc::PORT_ALL_ACCESS;
     return r ? r : 0x00800000u; /* TT_ACCESS_NONE */
 }

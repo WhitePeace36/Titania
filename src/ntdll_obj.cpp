@@ -693,7 +693,7 @@ static void symlink_destroy(void *p);
 
 static ACCESS_MASK map_dir_access(ACCESS_MASK a)
 {
-    ACCESS_MASK g = a & 0x001F000Fu;
+    ACCESS_MASK g = a & 0x000F000Fu;
     if (a & 0x80000000u) g |= 0x20003u;   /* GENERIC_READ -> STANDARD_RIGHTS_READ | QUERY | TRAVERSE */
     if (a & 0x40000000u) g |= 0x2000Cu;   /* GENERIC_WRITE -> STANDARD_RIGHTS_WRITE | CREATE_* */
     if (a & 0x20000000u) g |= 0x20003u;   /* GENERIC_EXECUTE */
@@ -703,7 +703,7 @@ static ACCESS_MASK map_dir_access(ACCESS_MASK a)
 }
 static ACCESS_MASK map_symlink_access(ACCESS_MASK a)
 {
-    ACCESS_MASK g = a & 0x001F0003u;
+    ACCESS_MASK g = a & 0x000F0003u;
     if (a & 0x80000000u) g |= 0x20001u;   /* GENERIC_READ -> STANDARD_RIGHTS_READ | SYMBOLIC_LINK_QUERY */
     if (a & 0x40000000u) g |= 0x20002u;   /* GENERIC_WRITE -> STANDARD_RIGHTS_WRITE | SYMBOLIC_LINK_SET */
     if (a & 0x20000000u) g |= 0x20001u;   /* GENERIC_EXECUTE */
@@ -2220,7 +2220,7 @@ static NTSTATUS nt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const 
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
     ACCESS_MASK mapped = map_dir_access(access) | (access & 0x01000000u);
-    if ((mapped == 0x00800000u && !(access & 0x01000000u)) || (access & ~0xF31F000Fu)) return ST_ACCESS_DENIED;
+    if ((mapped == 0x00800000u && !(access & 0x01000000u)) || (access & ~0xF30F000Fu)) return ST_ACCESS_DENIED;
     if (!obj) {
         if (dir >= 100) {
             tt::ScopedRdLock l(dyn_ns_lock);
@@ -2401,7 +2401,7 @@ static NTSTATUS nt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, con
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
     ACCESS_MASK mapped = map_symlink_access(access) | (access & 0x01000000u);
-    if ((mapped == 0x00800000u && !(access & 0x01000000u)) || (access & ~0xF31F0003u)) return ST_ACCESS_DENIED;
+    if ((mapped == 0x00800000u && !(access & 0x01000000u)) || (access & ~0xF30F0003u)) return ST_ACCESS_DENIED;
     if (!obj) {
         if (dyn_link_id >= 100) {
             tt::ScopedRdLock l(dyn_ns_lock);
@@ -3836,9 +3836,15 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
         if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
     }
+    if (!access || (access & ~0xF30F0003u)) return ST_ACCESS_DENIED;
     if ((access & 0x01000000u) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
-    if (!access || (access & ~0xF31F0003u)) return ST_ACCESS_DENIED;
+    std::vector<BYTE> ex_sd;
+    DWORD gsd = 0;
+    if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, SESSION_KIND, access, &gsd))
+        return ntobj_sec_err_to_nt(ae);
+    DWORD granted = map_session_access(access) | (access & 0x01000000u);
+    if ((access & 0x02000000u) && gsd) granted = gsd | 0x00800000u;
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
@@ -3847,7 +3853,7 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
     o->u.custom.kind = SESSION_KIND;
     o->u.custom.data = so;
     o->u.custom.destroy = session_destroy;
-    return publish_new_handle(out, o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, map_session_access(access) | (access & 0x01000000u));
+    return publish_new_handle(out, o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, granted);
 }
 
 static WINAPI NTSTATUS tt_NtNotifyChangeSession(HANDLE session_h, ULONG change_seq, const int64_t *timestamp,

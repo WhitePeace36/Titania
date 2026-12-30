@@ -5196,7 +5196,7 @@ static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG
     if (!o->u.custom.data) { tt_object_release(o); return (LONG)0xC0000017; }
     o->u.custom.destroy = reserve_destroy;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    HANDLE h = tt_handle_alloc_flags_access(o, (oa && (oa_copy.Attributes & 2)) ? 1u : 0u, 0x001F0003u);
+    HANDLE h = tt_handle_alloc_flags_access(o, (oa && (oa_copy.Attributes & 2)) ? 1u : 0u, 0x000F0003u);
     if (!h) { tt_object_release(o); tt_object_release(o); return (LONG)0xC0000017; }
     bool poked = tt_poke_copy(out, &h, sizeof h);
     if (!poked) tt_handle_close_if(h, o);

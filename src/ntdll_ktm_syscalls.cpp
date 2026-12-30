@@ -482,12 +482,18 @@ NTSTATUS publish_object_reg(tt_object *o, int want_kind, const std::u16string &c
     } else {
         o->handles = 1;
     }
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+        tt_object_handle_unpin(o);
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    }
     if (NTSTATUS rst = reg_fn()) {
         tt_object_handle_unpin(o);
         return rst;
     }
     DWORD granted = 0;
     tt_ktm_map_rights(o, access, &granted);
+    if (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)
+        granted = (granted == ACCESS_NONE_SENTINEL ? 0u : granted) | 0x01000000u;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_counted(o, granted, (oa_attrs & OBJ_INHERIT_) != 0, true);
     if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
@@ -546,7 +552,11 @@ DWORD tt_ktm_open_rights(tt_object *o, DWORD access, DWORD *rights)
     DWORD granted = 0;
     if (DWORD e = tt_object_access_check(o, access, false, &granted)) return e;
     if ((access & 0x02000000u /* MAXIMUM_ALLOWED */) && granted) *rights = granted;
-    else tt_ktm_map_rights(o, access, rights);
+    else {
+        tt_ktm_map_rights(o, access, rights);
+        if (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)
+            *rights = (*rights == ACCESS_NONE_SENTINEL ? 0u : *rights) | 0x01000000u;
+    }
     return 0;
 }
 bool tt_ktm_map_rights(const tt_object *o, DWORD access, DWORD *out)

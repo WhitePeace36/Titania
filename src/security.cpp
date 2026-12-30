@@ -1023,22 +1023,26 @@ BOOL tt_open_process_token_ex(HANDLE p, DWORD access, bool inherit, HANDLE *t)
         }
         {
             TokRef eff((HANDLE)(LONG_PTR)-6);
-            if (eff) {
-                tt::ScopedLock l(eff->lock);
-                caller_il = token_effective_il_locked(eff.t);
-                caller_restricted = eff->nrestrict > 0 || eff->appcontainer;
+            if (!eff || (token_type_imp(eff.t) && (eff.t->kind & 0xFFu) < 2u /* SecurityImpersonation */)) {
+                if (owned) token_unref(tk);
+                tt_set_last_error(ERROR_ACCESS_DENIED);
+                return FALSE;
             }
+            tt::ScopedLock l(eff->lock);
+            caller_il = (eff->kind & IMP_ANONYMOUS) ? 0u : token_effective_il_locked(eff.t);
+            caller_restricted = eff->nrestrict > 0 || eff->appcontainer;
         }
         if (target_il > caller_il || (caller_restricted && !target_restricted)) {
             constexpr DWORD query_only = 0x00020018u;   /* READ_CONTROL | TOKEN_QUERY | TOKEN_QUERY_SOURCE */
+            const bool sacl_denied = (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) != 0 && target_il > caller_il;
             if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
-                if (token_access(access & ~0x02000000u) & ~query_only) {
+                if (sacl_denied || (token_access(access & ~0x02000000u) & ~query_only)) {
                     if (owned) token_unref(tk);
                     tt_set_last_error(ERROR_ACCESS_DENIED);
                     return FALSE;
                 }
-                access = query_only | (access & 0x01000000u);
-            } else if (token_access(access) & ~query_only) {
+                access = query_only | (target_il > caller_il ? 0u : (access & 0x01000000u));
+            } else if (sacl_denied || (token_access(access) & ~query_only)) {
                 if (owned) token_unref(tk);
                 tt_set_last_error(ERROR_ACCESS_DENIED);
                 return FALSE;

@@ -756,7 +756,13 @@ static DWORD user_obj_init_sd(const std::vector<BYTE> &in_blob, bool desktop, st
 }
 static DWORD user_obj_check_access(const std::vector<BYTE> &stored, bool desktop, DWORD desired, DWORD default_mapped, DWORD *granted_out)
 {
-    DWORD sacl_bit = desired & 0x01000000u;
+    const GENERIC_MAPPING_ *m = user_obj_mapping(desktop);
+    if (desired & ~0xF31FFFFFu) return ERROR_ACCESS_DENIED;
+    const DWORD sacl_bit = desired & 0x01000000u;
+    const bool max = (desired & 0x02000000u) != 0;
+    const DWORD req = map_generic(desired & ~0x03000000u, m);
+    if (req & ~m->GenericAll) return ERROR_ACCESS_DENIED;
+    if (!max && !req && !sacl_bit) return ERROR_ACCESS_DENIED;
     if (stored.empty()) {
         TokRef tok((HANDLE)(LONG_PTR)-6);
         if (!tok) return ERROR_ACCESS_DENIED;
@@ -764,15 +770,29 @@ static DWORD user_obj_check_access(const std::vector<BYTE> &stored, bool desktop
             return ERROR_ACCESS_DENIED;
         if (sacl_bit && ((tok.t->kind & IMP_ANONYMOUS) || !token_priv_enabled(tok.t, 8 /* SeSecurityPrivilege */)))
             return ERROR_PRIVILEGE_NOT_HELD;
-        const GENERIC_MAPPING_ *m = user_obj_mapping(desktop);
-        const bool max = (desired & 0x02000000u) != 0;
-        DWORD req = map_generic(desired & ~0x03000000u, m);
-        DWORD g = max ? (m->GenericAll | req | sacl_bit) : (default_mapped | sacl_bit);
-        DWORD level;
+        bool need_dacl = false;
+        DWORD level = 0;
         {
             tt::ScopedLock l(tok->lock);
+            need_dacl = tok->appcontainer || tok->nrestrict > 0 || (tok->kind & IMP_ANONYMOUS) != 0;
             level = (tok->kind & IMP_ANONYMOUS) ? 0u : token_effective_il_locked(tok.t);
         }
+        if (need_dacl) {
+            sid_buf own = user_sid(), grp = none_group_sid();
+            std::vector<BYTE> dd = token_default_dacl(process_token());
+            std::vector<BYTE> md = dd.empty() ? std::vector<BYTE>{} : mapped_acl((const ACL_ *)dd.data(), m);
+            sd_view v = {};
+            v.part[0] = own.b;
+            v.part[1] = grp.b;
+            v.part[3] = md.empty() ? NULL : md.data();
+            v.ctrl = 0x0004;
+            DWORD g = 0;
+            DWORD e = object_access_tok(v, desired, m, &g, -6);
+            if (e) return e;
+            *granted_out = g;
+            return 0;
+        }
+        DWORD g = max ? (m->GenericAll | req | sacl_bit) : ((default_mapped & m->GenericAll) | sacl_bit);
         if (8192u /* Medium IL */ > level) {
             g &= ~tt_mic_denied(1u /* NO_WRITE_UP */, m->GenericRead, m->GenericWrite, m->GenericExecute);
             if (((req | sacl_bit) & ~g) || (max && !g))
@@ -781,17 +801,10 @@ static DWORD user_obj_check_access(const std::vector<BYTE> &stored, bool desktop
         *granted_out = g;
         return 0;
     }
-    if (sacl_bit) {
-        TokRef tok((HANDLE)(LONG_PTR)-6);
-        if (tok && token_type_imp(tok.t) && (tok.t->kind & 0xFFu) < 2u)
-            return ERROR_ACCESS_DENIED;
-        if (!tok || (tok.t->kind & IMP_ANONYMOUS) || !token_priv_enabled(tok.t, 8 /* SeSecurityPrivilege */))
-            return ERROR_PRIVILEGE_NOT_HELD;
-    }
     DWORD g = 0;
-    DWORD e = object_access((const SD_ *)stored.data(), desired & ~0x01000000u, user_obj_mapping(desktop), &g);
+    DWORD e = object_access((const SD_ *)stored.data(), desired, m, &g);
     if (e) return e;
-    *granted_out = g | sacl_bit;
+    *granted_out = g;
     return 0;
 }
 HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit, DWORD access, const void *sa = nullptr)
@@ -1563,26 +1576,31 @@ DWORD user_obj_dup_access(bool desk, DWORD src_acc, const std::vector<BYTE> &sd,
 {
     DWORD want_acc = src_acc;
     if (!(opts & 2 /* DUPLICATE_SAME_ACCESS */)) {
+        const GENERIC_MAPPING_ *m = user_obj_mapping(desk);
+        if (access & ~0xF31FFFFFu) return ERROR_ACCESS_DENIED;
         DWORD sacl_bit = access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */;
-        if (sacl_bit && !(src_acc & sacl_bit) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        bool need_sacl = sacl_bit && !(src_acc & sacl_bit);
+        if (need_sacl && !priv_enabled(8 /* SeSecurityPrivilege */))
             return ERROR_PRIVILEGE_NOT_HELD;
         DWORD mapped = desk ? map_desktop_access(access) : map_winsta_access(access);
         if (access != 0 && !mapped && !sacl_bit)
             return ERROR_ACCESS_DENIED;
+        DWORD valid_access = access & (0xF2000000u | m->GenericAll);
         if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
             DWORD explicit_req = desk ? map_desktop_access(access & ~0x02000000u) : map_winsta_access(access & ~0x02000000u);
             DWORD granted_sd = 0;
-            DWORD e = user_obj_check_access(sd, desk, access & ~0x01000000u, mapped, &granted_sd);
+            DWORD e = user_obj_check_access(sd, desk, valid_access | (need_sacl ? sacl_bit : 0u), mapped, &granted_sd);
             if (!e) want_acc = granted_sd | src_acc | sacl_bit;
-            else if (!(explicit_req & ~src_acc) && src_acc) want_acc = src_acc | sacl_bit;
+            else if (!need_sacl && !(explicit_req & ~src_acc) && src_acc) want_acc = src_acc | sacl_bit;
             else return e;
         } else {
             want_acc = mapped | sacl_bit;
-            if (mapped & ~src_acc) {
+            if ((mapped & ~src_acc) || need_sacl) {
                 DWORD granted_sd = 0;
-                DWORD e = user_obj_check_access(sd, desk, access & ~0x01000000u, mapped, &granted_sd);
+                DWORD check_acc = (mapped & ~src_acc) ? (valid_access | (need_sacl ? sacl_bit : 0u)) : sacl_bit;
+                DWORD e = user_obj_check_access(sd, desk, check_acc, mapped, &granted_sd);
                 if (e) return e;
-                want_acc = granted_sd | sacl_bit;
+                want_acc = granted_sd | (mapped & src_acc) | (sacl_bit & src_acc);
             }
         }
     }

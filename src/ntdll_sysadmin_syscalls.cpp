@@ -1759,14 +1759,11 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
         return ST_ACCESS_DENIED;
     }
     DWORD rights = 0;
-    if (__atomic_load_n(&found->sd, __ATOMIC_ACQUIRE)) {
-        DWORD se = tt_object_access_check(found, access, false, &rights);
-        if (se) {
-            tt_object_handle_unpin(found);
-            return se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED;
-        }
-        if ((access & 0x02000000u /* MAXIMUM_ALLOWED */) && rights) mapped = rights;
+    if (DWORD se = tt_object_access_check(found, access, false, &rights)) {
+        tt_object_handle_unpin(found);
+        return se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED;
     }
+    if ((access & 0x02000000u /* MAXIMUM_ALLOWED */) && rights) mapped = rights;
     __atomic_add_fetch(&found->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_counted(found, mapped, (attrs & 0x02u /* OBJ_INHERIT */) != 0, true);
     if (!h) { tt_object_release(found); tt_object_release(found); return ST_NO_MEMORY; }

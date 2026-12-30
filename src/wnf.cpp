@@ -454,14 +454,23 @@ static DWORD wnf_token_il(token *t, bool *ac_out = nullptr)
     return token_il(t);
 }
 
-/* Enforce stored self-relative SD + MIC on a WNF state entry (H46-ABI-05). */
+/* Enforce stored self-relative SD + MIC on a WNF state entry (H46-ABI-05, H48-VA-02). */
 static bool wnf_check_access(const std::vector<BYTE> &sd, DWORD desired)
 {
-    if (sd.size() < 20u) return true;
     TokRef eff((HANDLE)(LONG_PTR)-6);
     if (!eff) return false;
     if (token_type_imp(eff.t) && ((eff.t->kind & 0xFFu) < 2u || (eff.t->kind & IMP_ANONYMOUS)))
         return false;
+    if (sd.size() < 20u) {
+        bool ac = false;
+        DWORD level = wnf_token_il(eff.t, &ac);
+        if (ac) return false;
+        if (8192u /* Medium IL */ > level) {
+            DWORD denied = tt_mic_denied(1u /* NO_WRITE_UP */, kWnfMap.GenericRead, kWnfMap.GenericWrite, kWnfMap.GenericExecute) | WNF_ACCESS_DELETE_;
+            if (desired & denied) return false;
+        }
+        return true;
+    }
     sd_view v;
     if (!view_sd((const SD_ *)sd.data(), sd.size(), v)) return false;
     DWORD granted = 0;
