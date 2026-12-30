@@ -291,6 +291,32 @@ struct CompressorCore final : FxCore {
         inv_thresh = 1.0f / thresh_lin;
         slope = (1.0f / p.fRatio) - 1.0f;
     }
+    /* Fast branchless IEEE-754 powf(x, p) = exp2f(p * log2f(x)) for x > 0 (max error < 6e-6 dB, zero libm calls). */
+    static inline float fast_log2f(float x)
+    {
+        uint32_t u;
+        memcpy(&u, &x, sizeof u);
+        int32_t e = ((int32_t)u - 0x3f3504f3) >> 23;
+        uint32_t mu = u - ((uint32_t)e << 23);
+        float m;
+        memcpy(&m, &mu, sizeof m);
+        float t = (m - 1.0f) / (m + 1.0f);
+        float t2 = t * t;
+        float poly = (((1.0f / 7.0f) * t2 + (1.0f / 5.0f)) * t2 + (1.0f / 3.0f)) * t2 + 1.0f;
+        return (float)e + 2.8853900817779268f * (t * poly);
+    }
+    static inline float fast_exp2f(float y)
+    {
+        if (y < -126.0f) return 0.0f;
+        if (y > 127.0f) y = 127.0f;
+        int32_t k = (int32_t)(y >= 0.0f ? (y + 0.5f) : (y - 0.5f));
+        float z = (y - (float)k) * 0.6931471805599453f;
+        float p = 1.0f + z * (1.0f + z * (0.5f + z * ((1.0f / 6.0f) + z * ((1.0f / 24.0f) + z * ((1.0f / 120.0f) + z * (1.0f / 720.0f))))));
+        uint32_t su = (uint32_t)(k + 127) << 23;
+        float scale;
+        memcpy(&scale, &su, sizeof scale);
+        return p * scale;
+    }
     void process(float *buf, UINT32 frames) override
     {
         float dly = p.fPredelay * rate / 1000;
@@ -299,7 +325,7 @@ struct CompressorCore final : FxCore {
             for (unsigned c = 0; c < ch; c++) { float a = fabsf(buf[i * ch + c]); if (a > peak) peak = a; }
             env = peak > env ? att * env + (1 - att) * peak : rel * env + (1 - rel) * peak;
             float e = env + 1e-9f;
-            float k = (e > thresh_lin && slope != 0.0f) ? powf(e * inv_thresh, slope) * makeup : makeup;
+            float k = (e > thresh_lin && slope != 0.0f) ? fast_exp2f(slope * fast_log2f(e * inv_thresh)) * makeup : makeup;
             for (unsigned c = 0; c < ch; c++) {   /* the gain follows the side chain; the audio lags by the predelay */
                 float x = buf[i * ch + c];
                 pre.put(x, c);

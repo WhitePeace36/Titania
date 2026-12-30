@@ -426,12 +426,15 @@ template <class T> static inline void tp_retire_push(T *&head, T *node)
 static void tp_drain_retired();
 static void pool_unref(tp_pool *p, int n = 1, bool plain = false);
 inline void owner_ref(item_owner *o) { __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); }
+static WINAPI __attribute__((noinline, cold)) void owner_unref_free_ms(item_owner *o, bool plain)
+{
+    if (plain && o->pool) { tp_pool *p = o->pool; o->pool = nullptr; pool_unref(p, 1, true); }
+    o->free_mem(o);
+}
 inline void owner_unref(item_owner *o, bool plain = false)
 {
-    if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0 && o->free_mem) {
-        if (plain && o->pool) { tp_pool *p = o->pool; o->pool = nullptr; pool_unref(p, 1, true); }
-        o->free_mem(o);
-    }
+    if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0 && o->free_mem, 0))
+        owner_unref_free_ms(o, plain);
 }
 static inline __attribute__((always_inline)) item_owner *tp_pin_owner_ms(void *p, uint8_t kind)
 {
@@ -524,7 +527,7 @@ void owner_done(item_owner *o, int what, bool plain = false)
  * wait. The object is freed now when nothing is outstanding, otherwise when its last queued or running
  * callback returns (also when the closer is that callback). *others: callbacks outstanding besides the
  * caller's own. Returns true when it was freed now. */
-bool close_async(item_owner *o, int *others = nullptr, bool *closed_first = nullptr, bool plain = false)
+WINAPI bool close_async(item_owner *o, int *others = nullptr, bool *closed_first = nullptr, bool plain = false)
 {
     if (plain) tt_mutex_lock_plain(&o->lock); else pthread_mutex_lock(&o->lock);
     uint64_t prev = __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
@@ -1100,7 +1103,7 @@ void injector_kick(bool plain)
     if (plain) tt_mutex_unlock_plain(&pools_lock); else pthread_mutex_unlock(&pools_lock);
 }
 /* counted: the caller counted the callback queued already (it pinned the object) */
-void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = false, bool plain = false, const io_packet *io = nullptr)
+WINAPI void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = false, bool plain = false, const io_packet *io = nullptr)
 {
     if (!counted) __atomic_fetch_add(&o->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
     tp_pool *p = pool ? pool : o->pool ? o->pool : default_pool_get();
@@ -1198,20 +1201,44 @@ static bool wait_idle_locked(item_owner *o)
     }
     return true;
 }
+static void idle_waiter_at_end(void *arg)
+{
+    if (!arg) return;
+    auto *o = (item_owner *)arg;
+    bool reap = false;
+    {
+        tt::PlainLock l(o->lock);
+        if (o->idle_waiters && --o->idle_waiters == 0) {
+            uint64_t prev = __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
+            reap = !st_outstanding(prev) && (prev & ST_CLOSED);
+        }
+    }
+    if (reap) tp_retire_push(retired_owners, o);
+}
 /* true: o was closed while the caller waited (by one of its callbacks) and is the caller's, the last waiter's, to free */
 bool wait_idle_keep(item_owner *o, bool cancel)
 {
     if (cancel && cancel_queued(o)) return false;
     if (!st_outstanding(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE))) return false;
     tp_test_hold(100);
+    tt::UnwindUndo wait_undo(nullptr, idle_waiter_at_end, /*at_end=*/true);
     pthread_mutex_lock(&o->lock);
     /* idle by now: whoever ended the last callback or closed o has decided under the lock whether it frees o (bug: both did,
      * the late one hit the next object at that address, whose submit then did nothing) */
     if (!st_outstanding(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST))) { pthread_mutex_unlock(&o->lock); return false; }
-    if (++o->idle_waiters == 1) __atomic_fetch_or(&o->state, ST_WAITERS, __ATOMIC_SEQ_CST);
+    {
+        tt::NoStop ns;
+        if (++o->idle_waiters == 1) __atomic_fetch_or(&o->state, ST_WAITERS, __ATOMIC_SEQ_CST);
+        wait_undo.held(o);
+    }
     const bool idle = wait_idle_locked(o);
-    bool last = --o->idle_waiters == 0;
-    bool closed = last && (__atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST) & ST_CLOSED);
+    bool last, closed;
+    {
+        tt::NoStop ns;
+        last = --o->idle_waiters == 0;
+        closed = last && (__atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST) & ST_CLOSED);
+        wait_undo.end();
+    }
     pthread_mutex_unlock(&o->lock);
     return closed && idle;
 }
@@ -2147,14 +2174,23 @@ bool tt_tp_owns_thread(const tt_thread *t)
 static void close_wait(item_owner *o)
 {
     if (tp_current == o) { close_async(o); return; }
+    tt::UnwindUndo wait_undo(nullptr, idle_waiter_at_end, /*at_end=*/true);
     pthread_mutex_lock(&o->lock);
     uint64_t prev = __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
     if (prev & ST_CLOSED) { pthread_mutex_unlock(&o->lock); return; }
     bool idle = true;
     if (st_outstanding(prev)) {
-        if (++o->idle_waiters == 1) __atomic_fetch_or(&o->state, ST_WAITERS, __ATOMIC_SEQ_CST);
+        {
+            tt::NoStop ns;
+            if (++o->idle_waiters == 1) __atomic_fetch_or(&o->state, ST_WAITERS, __ATOMIC_SEQ_CST);
+            wait_undo.held(o);
+        }
         idle = wait_idle_locked(o);
-        if (--o->idle_waiters == 0) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
+        {
+            tt::NoStop ns;
+            if (--o->idle_waiters == 0) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
+            wait_undo.end();
+        }
     }
     bool reap = idle && !o->idle_waiters;
     pthread_mutex_unlock(&o->lock);
@@ -3768,13 +3804,22 @@ static BOOL delete_timer(legacy_timer *l, HANDLE completion, bool claimed)
         bool mine = claimed || legacy_claim(l);
         timer_arm(&t->entry, 0, 0, false);
         timer_forget(&t->entry);
+        tt::UnwindUndo wait_undo(nullptr, idle_waiter_at_end, /*at_end=*/true);
         pthread_mutex_lock(&o->lock);
         if (!in_timer_thread && (__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP)) { pthread_mutex_unlock(&o->lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        o->idle_waiters++;
+        {
+            tt::NoStop ns;
+            o->idle_waiters++;
+            wait_undo.held(o);
+        }
         __atomic_fetch_or(&o->state, ST_DROP | ST_WAITERS, __ATOMIC_SEQ_CST);
         while (st_running(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST)) > 1 && !tt_process_only_exiter())
             tt_cond_wait_look(&o->idle, &o->lock);
-        if (--o->idle_waiters == 0) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
+        {
+            tt::NoStop ns;
+            if (--o->idle_waiters == 0) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
+            wait_undo.end();
+        }
         pthread_mutex_unlock(&o->lock);
         cancel_queued(o);
         if (mine) close_async(o);   /* freed when this callback returns: may free l and t then */
@@ -4066,13 +4111,22 @@ static WINAPI BOOL tt_UnregisterWaitEx(HANDLE wait, HANDLE completion)
          * its callback runs) are waited for: running == 1 is only this one. They run on other threads, so this never
          * waits for itself. A second unregister racing from another callback of it does not wait (both would wait
          * for each other): it fails as the handle is going. */
+        tt::UnwindUndo wait_undo(nullptr, idle_waiter_at_end, /*at_end=*/true);
         pthread_mutex_lock(&o->lock);
         if (__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP) { pthread_mutex_unlock(&o->lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        o->idle_waiters++;
+        {
+            tt::NoStop ns;
+            o->idle_waiters++;
+            wait_undo.held(o);
+        }
         __atomic_fetch_or(&o->state, ST_DROP | ST_WAITERS, __ATOMIC_SEQ_CST);
         while (st_running(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST)) > (self ? 1 : 0) && !tt_process_only_exiter())
             tt_cond_wait_look(&o->idle, &o->lock);
-        if (--o->idle_waiters == 0) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
+        {
+            tt::NoStop ns;
+            if (--o->idle_waiters == 0) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
+            wait_undo.end();
+        }
         pthread_mutex_unlock(&o->lock);
         cancel_queued(o);
         close_async(o);   /* may free l and w */

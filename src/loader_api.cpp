@@ -3056,7 +3056,7 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
     return p;
 }
 
-static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
+static WINAPI __attribute__((noinline)) DWORD get_module_file_name_w_ms(HMODULE h, LPWSTR buf, DWORD size)
 {
     /* Win11 26100 (S121-LC-43): validate hModule before checking size == 0; NULL resolves via live PEB->ImageBaseAddress */
     void *target = (void *)h;
@@ -3104,6 +3104,10 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
     else { memcpy(buf, path, (n + 1) * 2); tt_set_last_error(0); }
     free(path);
     return r;
+}
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
+{
+    return get_module_file_name_w_ms(h, buf, size);
 }
 /* *size is in characters, without the terminator; PROCESS_NAME_NATIVE (0x1) returns the NT device path. */
 /* the image of the process a handle refers to: ours, or another one a program can see (proclist.h). Of one that has
@@ -3234,20 +3238,20 @@ static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LP
     free(s);
     return ok;
 }
-static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
+static WINAPI __attribute__((noinline)) DWORD get_module_file_name_a_ms(HMODULE h, LPSTR buf, DWORD size)
 {
     WCHAR ws[1024];
     std::vector<WCHAR> wdyn;
     WCHAR *w = ws;
     DWORD wcap = 1024;
-    DWORD n = tt_GetModuleFileNameW(h, w, wcap);
+    DWORD n = get_module_file_name_w_ms(h, w, wcap);
     while (n >= wcap) {
         if (wcap == UINT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         wcap = (wcap <= UINT32_MAX / 2u) ? (wcap * 2u) : UINT32_MAX;
         if (!tt::try_vec_grow(wdyn, wcap)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         wdyn.resize(wcap);
         w = wdyn.data();
-        n = tt_GetModuleFileNameW(h, w, wcap);
+        n = get_module_file_name_w_ms(h, w, wcap);
     }
     if (!n) return 0;
     if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
@@ -3259,6 +3263,10 @@ static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
     memcpy(buf, s, l + 1); free(s);
     tt_set_last_error(0);
     return (DWORD)l;
+}
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
+{
+    return get_module_file_name_a_ms(h, buf, size);
 }
 /* a module's base only: NULL, an address inside a module or a datafile handle is ERROR_MOD_NOT_FOUND (Windows) */
 static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)

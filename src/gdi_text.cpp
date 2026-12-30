@@ -5764,7 +5764,7 @@ std::u16string visible(std::u16string_view s, size_t n, bool prefixes, int tabch
 }
 struct DRAWTEXTPARAMS_ { UINT cbSize; int iTabLength, iLeftMargin, iRightMargin; UINT uiLengthDrawn; };
 }
-static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params,
+static WINAPI int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params,
                           bool *modified = nullptr, bool host_str = false, bool host_params = false)
 {
     /* Windows' order (Wine user32:text test_DrawTextCalcRect): with a bad DC nothing else is looked at (wild
@@ -5982,7 +5982,7 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
     if (params && (fmt & 0x2000 /* DT_EDITCONTROL */) && !(fmt & DT_NOCLIP)) params->uiLengthDrawn = (UINT)drawn_chars;
     return total_h;
 }
-static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_w(h, str, n, rc, fmt, params); }
+static WINAPI TT_NOSP int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_w(h, str, n, rc, fmt, params); }
 /* DrawText's format has the tab length in bits 8-15 with DT_TABSTOP (which then name no options); DrawTextEx's has not */
 struct tab_format {
     DRAWTEXTPARAMS_ p;
@@ -5990,10 +5990,10 @@ struct tab_format {
     tab_format(UINT f) : p{ sizeof p, (int)((f >> 8) & 0xFF), 0, 0, 0 }, fmt(f & (f & DT_TABSTOP ? ~0xFF00u : ~0u)) {}
     DRAWTEXTPARAMS_ *params() { return fmt & DT_TABSTOP ? &p : nullptr; }
 };
-static WINAPI int tt_DrawTextW(HDC h, LPCWSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return draw_text_ex_w(h, (LPWSTR)s, n, rc, t.fmt, t.params(), nullptr, false, true); }
+static WINAPI TT_NOSP int tt_DrawTextW(HDC h, LPCWSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return draw_text_ex_w(h, (LPWSTR)s, n, rc, t.fmt, t.params(), nullptr, false, true); }
 /* Windows' order (Wine's DrawTextExA): the DC before the string, a count of 0 draws nothing, a NULL string is an
  * empty one; the text goes by its length (bug: it ended at an embedded NUL) */
-static int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params, bool host_params = false)
+static WINAPI int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params, bool host_params = false)
 {
     TEXTMETRICW_ tm;
     if (!get_text_metrics_w(h, &tm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
@@ -6032,8 +6032,8 @@ static int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPAR
     }
     return s || !r ? r : 1;   /* a NULL string with a count of -1: 1 (sweep112, ptr.DrawTextA) */
 }
-static WINAPI int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_a(h, s, n, rc, fmt, params); }
-static WINAPI int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return draw_text_ex_a(h, (LPSTR)s, n, rc, t.fmt, t.params(), true); }
+static WINAPI TT_NOSP int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_a(h, s, n, rc, fmt, params); }
+static WINAPI TT_NOSP int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return draw_text_ex_a(h, (LPSTR)s, n, rc, t.fmt, t.params(), true); }
 /* tab stops: positive stops left-align the next segment; negative stops right-align the next segment to |stop| */
 static int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, const INT *tabs, int origin, bool draw)
 {

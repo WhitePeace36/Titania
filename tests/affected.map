@@ -24960,3 +24960,14 @@ src/gdiplus_image.cpp                  ^test_h53_p0_av1_uni1_1440\b
 src/upnp.cpp                           ^test_h53_p0_av1_uni1_1440\b
 src/file_map.cpp                       ^test_h53_p0_av1_uni1_1440\b
 tests/test_h53_p0_av1_uni1_1440.c      ^test_h53_p0_av1_uni1_1440\b
+src/file.cpp                           ^test_h53_p1_perf_iocp_tp_1440\b
+src/iocp.cpp                           ^test_h53_p1_perf_iocp_tp_1440\b
+src/threadpool.cpp                     ^test_h53_p1_perf_iocp_tp_1440\b
+src/d3dkmt.cpp                         ^test_h53_p1_perf_iocp_tp_1440\b
+src/dsound_fx.cpp                      ^test_h53_p1_perf_iocp_tp_1440\b
+src/ws2_32_sock.cpp                    ^test_h53_p1_perf_iocp_tp_1440\b
+src/loader_api.cpp                     ^test_h53_p1_perf_iocp_tp_1440\b
+src/gdi_text.cpp                       ^test_h53_p1_perf_iocp_tp_1440\b
+src/user32_msg.cpp                     ^test_h53_p1_perf_iocp_tp_1440\b
+src/user32_window.cpp                  ^test_h53_p1_perf_iocp_tp_1440\b
+tests/test_h53_p1_perf_iocp_tp_1440.c  ^test_h53_p1_perf_iocp_tp_1440\b

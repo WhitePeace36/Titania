@@ -2670,7 +2670,7 @@ static int no_option(int level, int type)
     return SOCKET_ERROR;
 }
 static int sso(int fd, int hl, int ho, const void *v, socklen_t n) { return setsockopt(fd, hl, ho, v, n) ? fail() : 0; }
-static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int len)
+static WINAPI int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int len)
 {
     tt::KeepErrno keep_errno;
     if (__builtin_expect(level == 0xFFFF && opt == 0x7008, 0)) {
@@ -2990,7 +2990,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     return SOCKET_ERROR;
 }
 
-static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
+static WINAPI int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
 {
     tt::KeepErrno keep_errno;
     if (__builtin_expect(level == 0xFFFF && opt == 0x7008, 0)) {

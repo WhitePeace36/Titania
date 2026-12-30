@@ -221,7 +221,7 @@ static WINAPI TT_NOSP LRESULT tt_SendMessageA(HWND h, UINT m, WPARAM w, LPARAM l
  * other threads' and other processes' windows (bug: ignored, a hung receiver hung the caller, and the
  * result was always TRUE). 0 with ERROR_TIMEOUT when it times out or the receiver is hung; *r untouched
  * then. HWND_BROADCAST: every top-level window, each with the timeout; TRUE. */
-static BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r, uint8_t from)
+static WINAPI BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r, uint8_t from)
 {
     if (m > MSG_LAST) return FALSE;   /* no error set (recorded, question 261) */
     if (f & ~(SMTO_BLOCK_ | SMTO_ABORTIFHUNG_ | SMTO_NOTIMEOUTIFNOTHUNG_ | SMTO_ERRORONEXIT_)) return FALSE;
@@ -358,7 +358,7 @@ bool tt_user32::xcall(HWND h, uint32_t op, uint64_t wp, uint64_t lp, uint64_t a0
 
 /* SendNotifyMessage / SendMessageCallback: the own thread's window runs the message at once; another
  * thread's gets it as a sent message without the sender waiting */
-static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data, int kind, uint8_t from, bool broadcast = false)
+static WINAPI BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data, int kind, uint8_t from, bool broadcast = false)
 {
     if (m > MSG_LAST) return refuse_message(m);
     if (cb && !tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

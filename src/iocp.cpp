@@ -2698,9 +2698,12 @@ pending *complete_and_promote(pending *p, DWORD status, DWORD bytes, PendState n
 struct EpollSlot {
     int fd = -1;
     pending *rd = nullptr, *wr = nullptr, *acc = nullptr;
-    uint32_t events = 0;
+    uint32_t armed_events = 0;   /* currently armed kernel mask (0 when disarmed by EPOLLONESHOT) */
+    bool in_epoll = false;       /* fd currently registered in g_reactor.epfd */
     bool dispatching = false;
+    bool in_idle = false;
     EpollSlot *next = nullptr;
+    EpollSlot *idle_prev = nullptr, *idle_next = nullptr;
 };
 struct AsyncReactor {
     alignas(64) int state = 0;        /* 0 = untried, 1 = ready, -1 = unavailable */
@@ -2752,8 +2755,43 @@ void *reactor_main(void *)
 {
     pthread_setname_np(pthread_self(), "tt-iocp-ep");
     constexpr size_t BUCKETS = 256;
+    constexpr size_t IDLE_CACHE_MAX = 256;
+    constexpr size_t FREE_CACHE_MAX = 64;
     EpollSlot *buckets[BUCKETS] = {};
+    EpollSlot *idle_head = nullptr, *idle_tail = nullptr;
+    size_t idle_count = 0;
+    EpollSlot *free_head = nullptr;
+    size_t free_count = 0;
     auto bucket_of = [](int fd) -> size_t { return ((size_t)(unsigned)fd * 2654435761u) & (BUCKETS - 1u); };
+    auto alloc_slot = [&]() -> EpollSlot * {
+        if (free_head) {
+            EpollSlot *s = free_head;
+            free_head = s->next;
+            free_count--;
+            *s = EpollSlot{};
+            return s;
+        }
+        return new (std::nothrow) EpollSlot();
+    };
+    auto recycle_slot = [&](EpollSlot *s) {
+        if (free_count < FREE_CACHE_MAX) {
+            s->next = free_head;
+            free_head = s;
+            free_count++;
+        } else {
+            delete s;
+        }
+    };
+    auto idle_unlink = [&](EpollSlot *s) {
+        if (!s->in_idle) return;
+        if (s->idle_prev) s->idle_prev->idle_next = s->idle_next;
+        else idle_head = s->idle_next;
+        if (s->idle_next) s->idle_next->idle_prev = s->idle_prev;
+        else idle_tail = s->idle_prev;
+        s->idle_prev = s->idle_next = nullptr;
+        s->in_idle = false;
+        idle_count--;
+    };
     auto find_slot = [&](int fd) -> EpollSlot * {
         for (EpollSlot *s = buckets[bucket_of(fd)]; s; s = s->next)
             if (s->fd == fd) return s;
@@ -2764,50 +2802,80 @@ void *reactor_main(void *)
         while (*pp) {
             if ((*pp)->fd == fd) {
                 EpollSlot *s = *pp;
+                idle_unlink(s);
                 *pp = s->next;
-                delete s;
+                recycle_slot(s);
                 return;
             }
             pp = &(*pp)->next;
         }
     };
+    auto idle_push = [&](EpollSlot *s) {
+        if (s->in_idle) return;
+        s->idle_prev = idle_tail;
+        s->idle_next = nullptr;
+        if (idle_tail) idle_tail->idle_next = s;
+        else idle_head = s;
+        idle_tail = s;
+        s->in_idle = true;
+        idle_count++;
+        while (idle_count > IDLE_CACHE_MAX && idle_head) {
+            EpollSlot *old = idle_head;
+            if (old->in_epoll) (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, old->fd, nullptr);
+            erase_slot(old->fd);
+        }
+    };
     auto sync_slot = [&](EpollSlot *s) -> bool {
         uint32_t want = ((s->rd || s->acc) ? (uint32_t)EPOLLIN : 0u) | (s->wr ? (uint32_t)EPOLLOUT : 0u);
-        if (want == s->events) return true;
         if (!want) {
-            if (s->events) (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
+            if (s->in_epoll && s->armed_events)
+                (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
             erase_slot(s->fd);
             return true;
         }
+        if (s->in_epoll && want == s->armed_events) return true;
         struct epoll_event ev = {};
-        ev.events = want;
+        ev.events = want | EPOLLONESHOT;
         ev.data.fd = s->fd;
-        int op = s->events ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
-        if (epoll_ctl(g_reactor.epfd, op, s->fd, &ev) < 0) return false;
-        s->events = want;
+        if (s->in_epoll) {
+            if (epoll_ctl(g_reactor.epfd, EPOLL_CTL_MOD, s->fd, &ev) == 0) {
+                s->armed_events = want;
+                return true;
+            }
+            if (errno != ENOENT) return false;
+            /* Old FD was closed and this number reused for a new file description: re-add. */
+            s->in_epoll = false;
+            s->armed_events = 0;
+        }
+        if (epoll_ctl(g_reactor.epfd, EPOLL_CTL_ADD, s->fd, &ev) < 0) return false;
+        s->in_epoll = true;
+        s->armed_events = want;
         return true;
     };
     auto arm_op = [&](pending *p) -> bool {
         int fd = p->listen_fd >= 0 ? p->listen_fd : p->fd;
         EpollSlot *s = find_slot(fd);
-        bool fresh = false;
         if (!s) {
-            s = new (std::nothrow) EpollSlot();
+            s = alloc_slot();
             if (!s) return false;
             s->fd = fd;
             size_t b = bucket_of(fd);
             s->next = buckets[b];
             buckets[b] = s;
-            fresh = true;
+        } else {
+            idle_unlink(s);
         }
         pending **dst = p->listen_fd >= 0 ? &s->acc : (p->write ? &s->wr : &s->rd);
         if (*dst != nullptr) return false;   /* duplicate fd from a distinct tt_object: fall back to pool worker */
         *dst = p;
-        uint32_t need_ev = (p->listen_fd >= 0 || !p->write) ? (uint32_t)EPOLLIN : (uint32_t)EPOLLOUT;
-        if (s->dispatching && (s->events & need_ev) == need_ev) return true;
+        if (s->dispatching) return true;
         if (!sync_slot(s)) {
             *dst = nullptr;
-            if (fresh) erase_slot(fd);
+            if (!s->rd && !s->wr && !s->acc) {
+                if (s->in_epoll && s->armed_events)
+                    (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
+                erase_slot(fd);
+            }
             return false;
         }
         return true;
@@ -2942,25 +3010,29 @@ void *reactor_main(void *)
                     for (size_t b = 0; b < BUCKETS; b++) {
                         for (EpollSlot **pp = &buckets[b]; *pp; ) {
                             EpollSlot *s = *pp;
+                            bool took = false;
                             auto take_if = [&](pending *&sp) {
                                 if (sp && __atomic_load_n(&sp->cancelled, __ATOMIC_ACQUIRE)) {
                                     sp->dispatch_next = clist;
                                     clist = sp;
                                     sp = nullptr;
+                                    took = true;
                                 }
                             };
                             take_if(s->rd); take_if(s->wr); take_if(s->acc);
+                            if (!took) { pp = &s->next; continue; }
                             uint32_t want = ((s->rd || s->acc) ? (uint32_t)EPOLLIN : 0u) | (s->wr ? (uint32_t)EPOLLOUT : 0u);
                             if (!want) {
-                                if (s->events) (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
+                                if (s->in_epoll) (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
+                                idle_unlink(s);
                                 *pp = s->next;
-                                delete s;
+                                recycle_slot(s);
                             } else {
-                                if (want != s->events) {
+                                if (want != s->armed_events) {
                                     struct epoll_event ev = {};
-                                    ev.events = want;
+                                    ev.events = want | EPOLLONESHOT;
                                     ev.data.fd = s->fd;
-                                    if (epoll_ctl(g_reactor.epfd, EPOLL_CTL_MOD, s->fd, &ev) == 0) s->events = want;
+                                    if (epoll_ctl(g_reactor.epfd, EPOLL_CTL_MOD, s->fd, &ev) == 0) s->armed_events = want;
                                 }
                                 pp = &s->next;
                             }
@@ -2985,10 +3057,12 @@ void *reactor_main(void *)
             if (fd == g_reactor.kick_fd) { kick_fired = true; continue; }
             EpollSlot *s = find_slot(fd);
             if (!s) continue;
+            s->armed_events = 0;   /* EPOLLONESHOT automatically disarmed this fd in the kernel */
             uint32_t rev = evs[i].events;
             pending *acc = (rev & (EPOLLIN | EPOLLERR | EPOLLHUP)) ? s->acc : nullptr;
             pending *rd = (rev & (EPOLLIN | EPOLLERR | EPOLLHUP)) ? s->rd : nullptr;
             pending *wr = (rev & (EPOLLOUT | EPOLLERR | EPOLLHUP)) ? s->wr : nullptr;
+            bool owned_fd = (acc && acc->owns_fd) || (rd && rd->owns_fd) || (wr && wr->owns_fd);
             if (acc) s->acc = nullptr;
             if (rd) s->rd = nullptr;
             if (wr) s->wr = nullptr;
@@ -2997,7 +3071,27 @@ void *reactor_main(void *)
             if (rd) handle_ready(rd, rev);
             if (wr) handle_ready(wr, rev);
             s->dispatching = false;
-            (void)sync_slot(s);
+            uint32_t want = ((s->rd || s->acc) ? (uint32_t)EPOLLIN : 0u) | (s->wr ? (uint32_t)EPOLLOUT : 0u);
+            if (!want) {
+                if (owned_fd || (rev & (EPOLLERR | EPOLLHUP))) {
+                    if (!owned_fd && s->in_epoll)
+                        (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
+                    erase_slot(s->fd);
+                } else {
+                    idle_push(s);
+                }
+            } else if (!sync_slot(s)) {
+                pending *rem[3] = { s->acc, s->rd, s->wr };
+                s->acc = s->rd = s->wr = nullptr;
+                if (s->in_epoll) (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
+                erase_slot(s->fd);
+                for (pending *rp : rem) {
+                    if (!rp) continue;
+                    rp->no_reactor = true;
+                    rp->untried = false;
+                    process_chain(rp);
+                }
+            }
         }
     }
     return nullptr;

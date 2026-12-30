@@ -882,12 +882,14 @@ struct kmt_fence_shm {
 };
 static_assert(offsetof(kmt_fence_shm, seq) == 4 && offsetof(kmt_fence_shm, fence_value) == 16 && sizeof(kmt_fence_shm) == 24);
 struct kmt_multi_waiter;
+struct kmt_async_waiter;
 
 struct kmt_fence_map {
     kmt_fence_shm *p = nullptr;
     int fd = -1;
     uint32_t wake_seq = 0;         /* per-shared-fence futex word: +2 per wake, bit 0 = waiter mark (WT-2b) */
     std::vector<kmt_multi_waiter *> multi_waiter_list; /* guarded by st->sync_lock */
+    std::vector<kmt_async_waiter *> async_waiter_list; /* guarded by st->sync_lock */
     uint32_t watch_seen = 0;       /* owned by kmt_fence_watch_main */
     bool watch_inited = false;     /* owned by kmt_fence_watch_main */
     ~kmt_fence_map() { if (p) munmap(p, KMT_FS_SIZE); if (fd >= 0) close(fd); }
@@ -902,7 +904,9 @@ struct kmt_sync_obj {
     std::shared_ptr<kmt_fence_map> shm; /* NT-shared fences: the value is shm->p->fence_value */
     uint32_t wake_seq = 0;             /* per-object futex word: +2 per wake, bit 0 = waiter mark (WT-2b) */
     uint32_t multi_waiters = 0;        /* atomic count of multi-object waiters referencing this sync */
+    uint32_t async_waiters = 0;        /* atomic count of async event waiters referencing this sync */
     std::vector<kmt_multi_waiter *> multi_waiter_list; /* guarded by st->sync_lock */
+    std::vector<kmt_async_waiter *> async_waiter_list; /* guarded by st->sync_lock */
     UINT type = 0;
     bool shared = false;
     bool nt_shared = false;
@@ -938,9 +942,15 @@ struct kmt_sync_local {
 
 struct kmt_async_waiter {
     std::vector<std::weak_ptr<kmt_sync_obj>> objs;
+    std::vector<std::weak_ptr<kmt_sync_obj>> linked_objs;
+    std::vector<std::weak_ptr<kmt_fence_map>> linked_shms;
     std::vector<uint64_t> targets;
+    size_t all_idx = 0;
     bool wait_any = false;
+    bool linked = false;
+    bool signal_event = false;
     tt_object *event = nullptr; /* owned reference */
+    kmt_async_waiter *next_done = nullptr;
 };
 
 static constexpr uint32_t KMT_KM_SHM_MAGIC    = 0x4D4B544Bu; /* "KTKM" */
@@ -1793,6 +1803,7 @@ struct kmt_fast_sync {
     UINT64 *fence;
     uint32_t *wake_seq;
     uint32_t *multi_waiters;
+    uint32_t *async_waiters;
 };
 
 struct alignas(64) kmt_state {
@@ -1841,7 +1852,7 @@ struct alignas(64) kmt_state {
     uint32_t single_shm_waiters = 0; /* atomic count of single-object waiters on NT-shared fences */
     std::vector<kmt_multi_waiter *> multi_waiters_all; /* guarded by sync_lock; rare device-destroy / shm wakes */
     kmt_multi_waiter *retired_multi_waiters = nullptr; /* lock-free retired stack for at_end / tt_nosuspend drops */
-    std::vector<kmt_async_waiter> async_waiters;
+    std::vector<kmt_async_waiter *> async_waiters;
     /* NT-shared fence pages this process maps (under sync_lock), watched by kmt_fence_watch_main */
     std::vector<std::weak_ptr<kmt_fence_map>> fence_maps;
     bool fence_watch_running = false;
@@ -1909,7 +1920,7 @@ static inline __attribute__((always_inline)) uint32_t kmt_sync_slot(UINT h, uint
 }
 static inline kmt_fast_sync kmt_fast_sync_make(UINT h, UINT flags, const std::shared_ptr<kmt_sync_obj> &obj)
 {
-    return { h, obj->type, flags, obj->shm != nullptr, obj->fence(), obj->wake_seq_ptr(), &obj->multi_waiters };
+    return { h, obj->type, flags, obj->shm != nullptr, obj->fence(), obj->wake_seq_ptr(), &obj->multi_waiters, &obj->async_waiters };
 }
 static inline void kmt_fast_sync_put(kmt_fast_sync *tbl, uint32_t mask, const kmt_fast_sync &entry, uint32_t *n_io)
 {
@@ -4456,37 +4467,103 @@ static bool kmt_sync_condition_met(const std::shared_ptr<kmt_sync_obj> *objs,
     return true;
 }
 
-static void kmt_eval_async_waiters_locked(kmt_state *st, std::vector<tt_object *> &to_signal,
-                                          std::vector<tt_object *> &to_release)
+static int kmt_check_async_waiter_locked(const kmt_async_waiter *aw)
 {
-    for (size_t i = 0; i < st->async_waiters.size(); ) {
-        auto &w = st->async_waiters[i];
-        bool satisfied = !w.wait_any;
-        bool any_alive = false;
-        bool any_dead = false;
-        for (size_t j = 0; j < w.objs.size(); j++) {
-            auto sp = w.objs[j].lock();
-            if (!sp) {
-                any_dead = true;
-                if (!w.wait_any) { satisfied = false; break; }
-                continue;
-            }
-            any_alive = true;
-            bool reached = __atomic_load_n(sp->fence(), __ATOMIC_ACQUIRE) >= w.targets[j];
-            if (w.wait_any && reached) { satisfied = true; break; }
-            if (!w.wait_any && !reached) satisfied = false;
+    bool satisfied = !aw->wait_any;
+    bool any_alive = false;
+    bool any_dead = false;
+    for (size_t j = 0; j < aw->objs.size(); j++) {
+        auto sp = aw->objs[j].lock();
+        if (!sp) {
+            any_dead = true;
+            if (!aw->wait_any) { satisfied = false; break; }
+            continue;
         }
-        if (satisfied) {
-            to_signal.push_back(w.event);
-            st->async_waiters.erase(st->async_waiters.begin() + (ptrdiff_t)i);
-        } else if ((!w.wait_any && any_dead) || (w.wait_any && !any_alive)) {
-            to_release.push_back(w.event);
-            st->async_waiters.erase(st->async_waiters.begin() + (ptrdiff_t)i);
-        } else {
-            i++;
+        any_alive = true;
+        bool reached = __atomic_load_n(sp->fence(), __ATOMIC_ACQUIRE) >= aw->targets[j];
+        if (aw->wait_any && reached) { satisfied = true; break; }
+        if (!aw->wait_any && !reached) satisfied = false;
+    }
+    if (satisfied) return 1;
+    if ((!aw->wait_any && any_dead) || (aw->wait_any && !any_alive)) return -1;
+    return 0;
+}
+
+static void kmt_async_waiter_unlink_locked(kmt_state *st, kmt_async_waiter *aw,
+                                           std::vector<kmt_async_waiter *> *already_removed)
+{
+    if (!aw->linked) return;
+    aw->linked = false;
+    if (&st->async_waiters != already_removed) {
+        size_t idx = aw->all_idx;
+        if (idx < st->async_waiters.size() && st->async_waiters[idx] == aw) {
+            kmt_async_waiter *back = st->async_waiters.back();
+            st->async_waiters[idx] = back;
+            st->async_waiters.pop_back();
+            if (idx < st->async_waiters.size()) back->all_idx = idx;
         }
     }
     __atomic_store_n(&st->async_waiters_n, (uint32_t)st->async_waiters.size(), __ATOMIC_RELEASE);
+    for (const auto &wp : aw->linked_objs) {
+        auto sp = wp.lock();
+        if (!sp) continue;
+        if (&sp->async_waiter_list != already_removed) {
+            auto &v = sp->async_waiter_list;
+            if (!v.empty() && v.back() == aw) {
+                v.pop_back();
+            } else {
+                for (size_t i = 0; i < v.size(); i++) {
+                    if (v[i] == aw) { v[i] = v.back(); v.pop_back(); break; }
+                }
+            }
+        }
+        __atomic_sub_fetch(&sp->async_waiters, 1u, __ATOMIC_SEQ_CST);
+    }
+    for (const auto &swp : aw->linked_shms) {
+        auto ssp = swp.lock();
+        if (!ssp) continue;
+        if (&ssp->async_waiter_list != already_removed) {
+            auto &sv = ssp->async_waiter_list;
+            if (!sv.empty() && sv.back() == aw) {
+                sv.pop_back();
+            } else {
+                for (size_t i = 0; i < sv.size(); i++) {
+                    if (sv[i] == aw) { sv[i] = sv.back(); sv.pop_back(); break; }
+                }
+            }
+        }
+    }
+}
+
+static void kmt_eval_async_list_locked(kmt_state *st, std::vector<kmt_async_waiter *> &list,
+                                       kmt_async_waiter **done_head)
+{
+    for (size_t i = list.size(); i-- > 0; ) {
+        kmt_async_waiter *aw = list[i];
+        int res = kmt_check_async_waiter_locked(aw);
+        if (res == 0) continue;
+        kmt_async_waiter *back = list.back();
+        list[i] = back;
+        list.pop_back();
+        if (&list == &st->async_waiters && i < list.size()) back->all_idx = i;
+        kmt_async_waiter_unlink_locked(st, aw, &list);
+        aw->signal_event = (res > 0);
+        aw->next_done = *done_head;
+        *done_head = aw;
+    }
+}
+
+static void kmt_finish_async_waiters(kmt_async_waiter *head)
+{
+    while (head) {
+        kmt_async_waiter *aw = head;
+        head = aw->next_done;
+        if (aw->event) {
+            if (aw->signal_event) tt_event_set(aw->event);
+            tt_object_release(aw->event);
+        }
+        delete aw;
+    }
 }
 
 struct kmt_multi_waiter {
@@ -4624,11 +4701,11 @@ static bool kmt_multi_waiter_register_locked(kmt_multi_waiter *mw)
 static void kmt_sync_mark_dead(kmt_state *st, const std::vector<std::shared_ptr<bool>> &dead_alives,
                                const std::vector<std::shared_ptr<kmt_sync_obj>> &dead_objs)
 {
-    std::vector<tt_object *> to_signal, to_release;
+    kmt_async_waiter *done_head = nullptr;
     {
         tt::ScopedLock l(st->sync_lock);
         for (const auto &a : dead_alives) if (a) __atomic_store_n(a.get(), false, __ATOMIC_RELEASE);
-        if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
+        if (!st->async_waiters.empty()) kmt_eval_async_list_locked(st, st->async_waiters, &done_head);
         if (dead_objs.empty() || dead_alives.size() > 1u) {
             for (kmt_multi_waiter *mw : st->multi_waiters_all) kmt_wake_priv_seq(&mw->seq);
         } else {
@@ -4636,11 +4713,7 @@ static void kmt_sync_mark_dead(kmt_state *st, const std::vector<std::shared_ptr<
         }
     }
     for (const auto &o : dead_objs) if (o) kmt_sync_wake_single(o.get());
-    for (tt_object *ev : to_signal) {
-        tt_event_set(ev);
-        tt_object_release(ev);
-    }
-    for (tt_object *ev : to_release) tt_object_release(ev);
+    kmt_finish_async_waiters(done_head);
 }
 
 /* ---- cross-process fence wakes ----
@@ -4674,24 +4747,22 @@ static void kmt_fence_shm_bump(kmt_fence_shm *p)
 
 static void kmt_fence_watch_notify(kmt_state *st, const std::vector<kmt_fence_map *> &changed, bool wake_all)
 {
-    std::vector<tt_object *> to_signal, to_release;
+    kmt_async_waiter *done_head = nullptr;
     {
         tt::ScopedLock l(st->sync_lock);
-        if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
         if (wake_all) {
+            if (!st->async_waiters.empty()) kmt_eval_async_list_locked(st, st->async_waiters, &done_head);
             for (kmt_multi_waiter *mw : st->multi_waiters_all) kmt_wake_priv_seq(&mw->seq);
         } else {
             for (kmt_fence_map *m : changed) {
+                if (!m->async_waiter_list.empty())
+                    kmt_eval_async_list_locked(st, m->async_waiter_list, &done_head);
                 for (kmt_multi_waiter *mw : m->multi_waiter_list)
                     kmt_wake_priv_seq(&mw->seq);
             }
         }
     }
-    for (tt_object *ev : to_signal) {
-        tt_event_set(ev);
-        tt_object_release(ev);
-    }
-    for (tt_object *ev : to_release) tt_object_release(ev);
+    kmt_finish_async_waiters(done_head);
 }
 
 enum : uint32_t { KMT_SHARD_IDLE = 0, KMT_SHARD_ARMED = 1, KMT_SHARD_CANCEL = 2, KMT_SHARD_STOP = 3 };
@@ -5368,19 +5439,19 @@ static WINAPI __attribute__((noinline, cold)) void kmt_signal_wake_slow(kmt_stat
         auto it = st->syncs.find(handle);
         if (it != st->syncs.end()) obj = it->second.obj;
     }
-    std::vector<tt_object *> to_signal, to_release;
-    if (__atomic_load_n(&st->async_waiters_n, __ATOMIC_ACQUIRE) != 0 ||
-        (obj && __atomic_load_n(&obj->multi_waiters, __ATOMIC_SEQ_CST) != 0)) {
+    kmt_async_waiter *done_head = nullptr;
+    if (obj && (__atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST) != 0 ||
+                __atomic_load_n(&obj->async_waiters, __ATOMIC_SEQ_CST) != 0 ||
+                __atomic_load_n(&obj->multi_waiters, __ATOMIC_SEQ_CST) != 0)) {
         tt::ScopedLock l(st->sync_lock);
-        if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
-        if (obj && !obj->multi_waiter_list.empty()) kmt_wake_multi_locked(obj.get());
+        if (!obj->async_waiter_list.empty()) kmt_eval_async_list_locked(st, obj->async_waiter_list, &done_head);
+        if (!obj->multi_waiter_list.empty()) kmt_wake_multi_locked(obj.get());
     }
     if (obj) {
         kmt_sync_wake_single(obj.get());
         if (obj->shm) kmt_fence_shm_bump(obj->shm->p);
     }
-    for (tt_object *ev : to_signal) { tt_event_set(ev); tt_object_release(ev); }
-    for (tt_object *ev : to_release) tt_object_release(ev);
+    kmt_finish_async_waiters(done_head);
 }
 
 static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_signal_sync_slow(const KMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU *dp)
@@ -5422,7 +5493,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_signal_sync_slow(cons
     }
 
     bool allow_rewind = (d.Flags & KMT_SIGNAL_FLAG_ALLOW_REWIND) != 0;
-    std::vector<tt_object *> to_signal, to_release;
+    kmt_async_waiter *done_head = nullptr;
     {
         tt::ScopedLock l(st->sync_lock);
         if (!allow_rewind) {
@@ -5441,18 +5512,17 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_signal_sync_slow(cons
             UINT64 cur = __atomic_load_n(fv, __ATOMIC_RELAXED);
             while (values[i] > cur && !__atomic_compare_exchange_n(fv, &cur, values[i], false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
         }
-        if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
-        for (size_t i = 0; i < count; i++) kmt_wake_multi_locked(objs[i].get());
+        for (size_t i = 0; i < count; i++) {
+            if (!objs[i]->async_waiter_list.empty())
+                kmt_eval_async_list_locked(st, objs[i]->async_waiter_list, &done_head);
+            kmt_wake_multi_locked(objs[i].get());
+        }
     }
     for (size_t i = 0; i < count; i++) {
         kmt_sync_wake_single(objs[i].get());
         if (objs[i]->shm) kmt_fence_shm_bump(objs[i]->shm->p);
     }
-    for (tt_object *ev : to_signal) {
-        tt_event_set(ev);
-        tt_object_release(ev);
-    }
-    for (tt_object *ev : to_release) tt_object_release(ev);
+    kmt_finish_async_waiters(done_head);
     return KMT_STATUS_SUCCESS;
 }
 
@@ -5496,7 +5566,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTSignalSynchronizationObjectFromCpu(void 
                         }
                         if (val == cur) __atomic_thread_fence(__ATOMIC_SEQ_CST);
                         uint32_t w = __atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST);
-                        w |= __atomic_load_n(&st->async_waiters_n, __ATOMIC_ACQUIRE);
+                        w |= __atomic_load_n(fs->async_waiters, __ATOMIC_SEQ_CST);
                         w |= __atomic_load_n(fs->multi_waiters, __ATOMIC_SEQ_CST);
                         w |= (__atomic_load_n(fs->wake_seq, __ATOMIC_SEQ_CST) & 1u);
                         if (__builtin_expect(w == 0, 1)) return KMT_STATUS_SUCCESS;
@@ -5582,18 +5652,53 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
         return (!wait_any && any_dead) || (wait_any && !any_alive);
     };
     if (async_ev) {
-        size_t obytes = 0, tbytes = 0;
-        if (__builtin_mul_overflow(count, sizeof(std::weak_ptr<kmt_sync_obj>), &obytes) ||
-            __builtin_mul_overflow(count, sizeof(uint64_t), &tbytes) ||
-            !tt::try_alloc_probe(obytes) || !tt::try_alloc_probe(tbytes))
-            return KMT_STATUS_NO_MEMORY;
-        kmt_async_waiter w;
-        w.objs.reserve(count);
-        for (size_t i = 0; i < count; i++) w.objs.push_back(objs[i]);
-        w.targets.assign(targets, targets + count);
-        w.wait_any = wait_any;
+        kmt_async_waiter *aw = new (std::nothrow) kmt_async_waiter();
+        if (!aw) return KMT_STATUS_NO_MEMORY;
+        std::vector<kmt_sync_obj *> uniq_objs;
+        std::vector<kmt_fence_map *> uniq_shms;
+        bool prep_ok = tt::try_vec_grow(aw->objs, count) &&
+                       tt::try_vec_grow(aw->targets, count) &&
+                       tt::try_vec_grow(uniq_objs, count) &&
+                       tt::try_vec_grow(aw->linked_objs, count);
+        if (prep_ok) {
+            for (size_t i = 0; i < count; i++) {
+                aw->objs.push_back(objs[i]);
+                aw->targets.push_back(targets[i]);
+                uniq_objs.push_back(objs[i].get());
+            }
+            if (count > 1u) {
+                std::sort(uniq_objs.begin(), uniq_objs.end());
+                uniq_objs.erase(std::unique(uniq_objs.begin(), uniq_objs.end()), uniq_objs.end());
+            }
+            for (size_t i = 0; i < count; i++) {
+                if (objs[i]->shm) {
+                    if (!tt::try_vec_grow(uniq_shms, uniq_shms.size() + 1u)) { prep_ok = false; break; }
+                    uniq_shms.push_back(objs[i]->shm.get());
+                }
+            }
+            if (prep_ok && uniq_shms.size() > 1u) {
+                std::sort(uniq_shms.begin(), uniq_shms.end());
+                uniq_shms.erase(std::unique(uniq_shms.begin(), uniq_shms.end()), uniq_shms.end());
+            }
+            if (prep_ok && !uniq_shms.empty())
+                prep_ok = tt::try_vec_grow(aw->linked_shms, uniq_shms.size());
+        }
+        if (!prep_ok) { delete aw; return KMT_STATUS_NO_MEMORY; }
+        for (kmt_sync_obj *uo : uniq_objs) {
+            for (size_t i = 0; i < count; i++) {
+                if (objs[i].get() == uo) { aw->linked_objs.push_back(objs[i]); break; }
+            }
+        }
+        for (kmt_fence_map *um : uniq_shms) {
+            for (size_t i = 0; i < count; i++) {
+                if (objs[i]->shm.get() == um) { aw->linked_shms.push_back(objs[i]->shm); break; }
+            }
+        }
+        aw->wait_any = wait_any;
 
         bool met = false;
+        bool dead_now = false;
+        bool oom_now = false;
         struct WaitEnterGuard : tt_unwind_entry {
             uint32_t *cnt;
             static void drop(void *p) { if (p) __atomic_sub_fetch((uint32_t *)p, 1u, __ATOMIC_RELEASE); }
@@ -5615,21 +5720,36 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
             tt::ScopedLock l(st->sync_lock);
             met = kmt_sync_condition_met(objs, targets, count, wait_any);
             if (!met) {
-                if (is_dead()) return KMT_STATUS_INVALID_HANDLE;
-                if (st->async_waiters.size() == st->async_waiters.capacity()) {
-                    size_t next_cap = st->async_waiters.capacity() ? st->async_waiters.capacity() * 2u : 1u;
-                    size_t wbytes = 0;
-                    if (next_cap < st->async_waiters.size() + 1u ||
-                        __builtin_mul_overflow(next_cap, sizeof(kmt_async_waiter), &wbytes) ||
-                        !tt::try_alloc_probe(wbytes))
-                        return KMT_STATUS_NO_MEMORY;
+                if (is_dead()) {
+                    dead_now = true;
+                } else {
+                    bool grow_ok = tt::try_vec_grow(st->async_waiters, st->async_waiters.size() + 1u);
+                    for (size_t i = 0; grow_ok && i < uniq_objs.size(); i++)
+                        grow_ok = tt::try_vec_grow(uniq_objs[i]->async_waiter_list, uniq_objs[i]->async_waiter_list.size() + 1u);
+                    for (size_t i = 0; grow_ok && i < uniq_shms.size(); i++)
+                        grow_ok = tt::try_vec_grow(uniq_shms[i]->async_waiter_list, uniq_shms[i]->async_waiter_list.size() + 1u);
+                    if (!grow_ok) {
+                        oom_now = true;
+                    } else {
+                        aw->event = async_ev.release();
+                        aw->all_idx = st->async_waiters.size();
+                        aw->linked = true;
+                        st->async_waiters.push_back(aw);
+                        for (kmt_sync_obj *uo : uniq_objs) {
+                            uo->async_waiter_list.push_back(aw);
+                            __atomic_add_fetch(&uo->async_waiters, 1u, __ATOMIC_SEQ_CST);
+                        }
+                        for (kmt_fence_map *um : uniq_shms) um->async_waiter_list.push_back(aw);
+                        __atomic_store_n(&st->async_waiters_n, (uint32_t)st->async_waiters.size(), __ATOMIC_SEQ_CST);
+                        kmt_fence_watch_need_locked(st, objs, count);
+                        aw = nullptr;
+                    }
                 }
-                w.event = async_ev.release();
-                st->async_waiters.push_back(std::move(w));
-                __atomic_store_n(&st->async_waiters_n, (uint32_t)st->async_waiters.size(), __ATOMIC_SEQ_CST);
-                kmt_fence_watch_need_locked(st, objs, count);
             }
         }
+        delete aw;
+        if (dead_now) return KMT_STATUS_INVALID_HANDLE;
+        if (oom_now) return KMT_STATUS_NO_MEMORY;
         if (met) tt_event_set(async_ev.get());
         return KMT_STATUS_SUCCESS;
     }
@@ -6185,7 +6305,7 @@ static void kmt_rollback_acquired_mutex(const std::shared_ptr<kmt_mutex_obj> &ob
     if (wake) kmt_shm_wake_all(obj->shm);
 }
 
-static NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGLONG *pTimeout,
+static WINAPI NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGLONG *pTimeout,
                                        UINT64 *out_fence, void *priv_buf, UINT *priv_size, bool has_priv,
                                        void *guest_p, const void *local_d, size_t d_size)
 {
@@ -6272,7 +6392,7 @@ static NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGL
     return result;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTAcquireKeyedMutex2(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTAcquireKeyedMutex2(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -6284,7 +6404,7 @@ static WINAPI NTSTATUS tt_D3DKMTAcquireKeyedMutex2(void *p)
                                   p, &d, sizeof d);
 }
 
-static WINAPI NTSTATUS tt_D3DKMTAcquireKeyedMutex(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTAcquireKeyedMutex(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -6375,7 +6495,7 @@ static WINAPI NTSTATUS tt_D3DKMTReleaseKeyedMutex(void *p)
 
 /* ---- allocations, resources, and D3DKMTShareObjects ---- */
 
-static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
+static WINAPI NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -6603,10 +6723,10 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
     return KMT_STATUS_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTCreateAllocation(void *p) { return kmt_create_allocation_impl(p, false); }
-static WINAPI NTSTATUS tt_D3DKMTCreateAllocation2(void *p) { return kmt_create_allocation_impl(p, true); }
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateAllocation(void *p) { return kmt_create_allocation_impl(p, false); }
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateAllocation2(void *p) { return kmt_create_allocation_impl(p, true); }
 
-static NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const UINT *list, UINT count)
+static WINAPI NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const UINT *list, UINT count)
 {
     if (!hDevice) return KMT_STATUS_INVALID_PARAMETER;
     if (count && !list) return KMT_STATUS_INVALID_PARAMETER;
@@ -6674,7 +6794,7 @@ static NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const 
     return KMT_STATUS_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTDestroyAllocation(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTDestroyAllocation(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -6684,7 +6804,7 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyAllocation(void *p)
     return kmt_destroy_allocation_impl(d.hDevice, d.hResource, d.phAllocationList, d.AllocationCount);
 }
 
-static WINAPI NTSTATUS tt_D3DKMTDestroyAllocation2(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTDestroyAllocation2(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -8128,19 +8248,18 @@ void tt_kmt_sync_signal(const std::shared_ptr<kmt_sync_obj> &sync, uint64_t valu
         while (value > cur && !__atomic_compare_exchange_n(fv, &cur, value, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {}
         if (value <= cur) __atomic_thread_fence(__ATOMIC_SEQ_CST);
     }
-    std::vector<tt_object *> to_signal, to_release;
+    kmt_async_waiter *done_head = nullptr;
     uint32_t w = __atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST) |
-                 __atomic_load_n(&st->async_waiters_n, __ATOMIC_ACQUIRE) |
+                 __atomic_load_n(&sync->async_waiters, __ATOMIC_SEQ_CST) |
                  __atomic_load_n(&sync->multi_waiters, __ATOMIC_SEQ_CST);
     if (w) {
         tt::ScopedLock l(st->sync_lock);
-        if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
+        if (!sync->async_waiter_list.empty()) kmt_eval_async_list_locked(st, sync->async_waiter_list, &done_head);
         if (!sync->multi_waiter_list.empty()) kmt_wake_multi_locked(sync.get());
     }
     kmt_sync_wake_single(sync.get());
     if (sync->shm) kmt_fence_shm_bump(sync->shm->p);
-    for (tt_object *ev : to_signal) { tt_event_set(ev); tt_object_release(ev); }
-    for (tt_object *ev : to_release) tt_object_release(ev);
+    kmt_finish_async_waiters(done_head);
 }
 
 int tt_kmt_sync_wait(const std::shared_ptr<kmt_sync_obj> *syncs, const uint64_t *values, uint32_t count,
@@ -9283,23 +9402,26 @@ static WINAPI __attribute__((noinline, cold)) void kmt_signal_wake_ctx_slow(kmt_
             if (it != st->syncs.end() && it->second.obj) objs[n++] = it->second.obj;
         }
     }
-    std::vector<tt_object *> to_signal, to_release;
-    bool need_sync_lock = (__atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST) != 0) ||
-                          (__atomic_load_n(&st->async_waiters_n, __ATOMIC_ACQUIRE) != 0);
+    kmt_async_waiter *done_head = nullptr;
+    bool need_sync_lock = (__atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST) != 0);
     for (UINT i = 0; !need_sync_lock && i < n; i++) {
-        if (__atomic_load_n(&objs[i]->multi_waiters, __ATOMIC_SEQ_CST) != 0) need_sync_lock = true;
+        if (__atomic_load_n(&objs[i]->async_waiters, __ATOMIC_SEQ_CST) != 0 ||
+            __atomic_load_n(&objs[i]->multi_waiters, __ATOMIC_SEQ_CST) != 0)
+            need_sync_lock = true;
     }
     if (need_sync_lock) {
         tt::ScopedLock l(st->sync_lock);
-        if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
-        for (UINT i = 0; i < n; i++) kmt_wake_multi_locked(objs[i].get());
+        for (UINT i = 0; i < n; i++) {
+            if (!objs[i]->async_waiter_list.empty())
+                kmt_eval_async_list_locked(st, objs[i]->async_waiter_list, &done_head);
+            kmt_wake_multi_locked(objs[i].get());
+        }
     }
     for (UINT i = 0; i < n; i++) {
         kmt_sync_wake_single(objs[i].get());
         if (objs[i]->shm) kmt_fence_shm_bump(objs[i]->shm->p);
     }
-    for (tt_object *ev : to_signal) { tt_event_set(ev); tt_object_release(ev); }
-    for (tt_object *ev : to_release) tt_object_release(ev);
+    kmt_finish_async_waiters(done_head);
 }
 static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_signal_sync_ctx_impl(UINT count, const UINT *handles, UINT flags, bool is_v2, UINT64 fence_val, HANDLE cpu_ev)
 {
@@ -9324,7 +9446,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_signal_sync_ctx_impl(
             objs[i] = it->second.obj;
         }
     }
-    std::vector<tt_object *> to_signal, to_release;
+    kmt_async_waiter *done_head = nullptr;
     if (count) {
         for (UINT i = 0; i < count; i++) {
             UINT64 *fv = objs[i]->fence();
@@ -9337,15 +9459,19 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_signal_sync_ctx_impl(
                 __atomic_add_fetch(fv, 1ULL, __ATOMIC_SEQ_CST);
             }
         }
-        bool need_sync_lock = (__atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST) != 0) ||
-                              (__atomic_load_n(&st->async_waiters_n, __ATOMIC_ACQUIRE) != 0);
+        bool need_sync_lock = (__atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST) != 0);
         for (UINT i = 0; !need_sync_lock && i < count; i++) {
-            if (__atomic_load_n(&objs[i]->multi_waiters, __ATOMIC_SEQ_CST) != 0) need_sync_lock = true;
+            if (__atomic_load_n(&objs[i]->async_waiters, __ATOMIC_SEQ_CST) != 0 ||
+                __atomic_load_n(&objs[i]->multi_waiters, __ATOMIC_SEQ_CST) != 0)
+                need_sync_lock = true;
         }
         if (need_sync_lock) {
             tt::ScopedLock l(st->sync_lock);
-            if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
-            for (UINT i = 0; i < count; i++) kmt_wake_multi_locked(objs[i].get());
+            for (UINT i = 0; i < count; i++) {
+                if (!objs[i]->async_waiter_list.empty())
+                    kmt_eval_async_list_locked(st, objs[i]->async_waiter_list, &done_head);
+                kmt_wake_multi_locked(objs[i].get());
+            }
         }
     }
     for (UINT i = 0; i < count; i++) {
@@ -9353,8 +9479,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_signal_sync_ctx_impl(
         if (objs[i]->shm) kmt_fence_shm_bump(objs[i]->shm->p);
     }
     if (ev_ref) tt_event_set(ev_ref.get());
-    for (tt_object *ev : to_signal) { tt_event_set(ev); tt_object_release(ev); }
-    for (tt_object *ev : to_release) tt_object_release(ev);
+    kmt_finish_async_waiters(done_head);
     return KMT_STATUS_SUCCESS;
 }
 static inline __attribute__((always_inline)) NTSTATUS kmt_signal_sync_ctx_fast(UINT count, const UINT *handles, UINT flags, bool is_v2, UINT64 fence_val, HANDLE cpu_ev)
@@ -9389,9 +9514,9 @@ static inline __attribute__((always_inline)) NTSTATUS kmt_signal_sync_ctx_fast(U
                                 __atomic_add_fetch(fv, 1ULL, __ATOMIC_SEQ_CST);
                             }
                         }
-                        uint32_t w = __atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST)
-                                   | __atomic_load_n(&st->async_waiters_n, __ATOMIC_ACQUIRE);
+                        uint32_t w = __atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST);
                         for (UINT i = 0; i < count; i++) {
+                            w |= __atomic_load_n(fss[i]->async_waiters, __ATOMIC_SEQ_CST);
                             w |= __atomic_load_n(fss[i]->multi_waiters, __ATOMIC_SEQ_CST);
                             w |= (__atomic_load_n(fss[i]->wake_seq, __ATOMIC_SEQ_CST) & 1u);
                         }

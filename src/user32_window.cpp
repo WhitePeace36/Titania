@@ -351,9 +351,11 @@ void tt_user32::wev_local(DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWO
             if (ev < k->min || ev > k->max) continue;
             if ((k->idproc && k->idproc != pid) || (k->idthread && k->idthread != tid)) continue;
             if (!remote && ((k->flags & WINEVENT_SKIPOWNPROCESS_) || ((k->flags & WINEVENT_SKIPOWNTHREAD_) && k->owner_tid == tid))) continue;
-            __atomic_add_fetch(&k->refs, 1, __ATOMIC_RELAXED);
             /* out of context is queued even for the hook's own thread (Win11: msg.c test_winevents 12608/12611) */
-            if (!remote && me && (k->flags & WINEVENT_INCONTEXT_)) sync.push_back(k); else async.push_back(k);
+            auto &dst = (!remote && me && (k->flags & WINEVENT_INCONTEXT_)) ? sync : async;
+            if (!tt::try_vec_grow(dst, dst.size() + 1u)) continue;
+            __atomic_add_fetch(&k->refs, 1, __ATOMIC_RELAXED);
+            dst.push_back(k);
         }
         pthread_mutex_unlock(&wehook_lock);
         for (tt_wehook *k : async) wev_queue(k, ev, h, obj, child, tid, time);
@@ -381,7 +383,7 @@ void tt_user32::wev_local(DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWO
 }
 /* An event of ours. src: the thread it belongs to (a window's, for events the Wayland thread or another
  * thread generates for it), NULL: the calling thread */
-static void win_event(DWORD ev, HWND h, LONG obj, LONG child, tt_thread *src = NULL)
+static WINAPI void win_event(DWORD ev, HWND h, LONG obj, LONG child, tt_thread *src = NULL)
 {
     if (!__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE) && !tt_wev_any()) return;   /* no hook anywhere: one load or two */
     tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
@@ -671,7 +673,7 @@ static TT_COLD_FN void trace_show_window(HWND h, int cmd, tt_window *w)
     }
 }
 
-static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
+static WINAPI HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode, bool kind)
 {
     tt_thread *me = tt_ensure_thread();
@@ -1113,7 +1115,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
                     !c->wl_popup || __atomic_load_n(&c->wl, __ATOMIC_ACQUIRE) || c->wl_parked || !c->owner) continue;
                 tt_window *r = tt_window_get(c->owner);
                 for (int d = 0; r && r->parent && d < 64; d++) r = tt_window_get(r->parent);
-                if (r == w) pending_popups.push_back(c->hwnd);
+                if (r == w && tt::try_vec_grow(pending_popups, pending_popups.size() + 1u)) pending_popups.push_back(c->hwnd);
             }
             pthread_mutex_unlock(&win_lock);
             for (HWND ch : pending_popups) {
@@ -1976,7 +1978,7 @@ static void send_destroy(tt_window *w)
     if (kids.v) {
         pthread_mutex_lock(&win_lock);
         for (tt_window *c = w->first_child; c; c = c->next_sib)
-            if (!c->destroyed && c->parent == h) kids.v->push_back(c->hwnd);
+            if (!c->destroyed && c->parent == h && tt::try_vec_grow(*kids.v, kids.v->size() + 1u)) kids.v->push_back(c->hwnd);
         pthread_mutex_unlock(&win_lock);
         for (HWND k : *kids.v) if (tt_window *c = tt_window_get(k); c && c->parent == h) send_destroy(c);
     }
@@ -3969,7 +3971,7 @@ int tt_user32::wcscmp_ci(const WCHAR *a, const WCHAR *b) { for (; *a && tt_upcas
 /* FindWindowEx: children of parent (NULL or the desktop: top-level windows; HWND_MESSAGE: message-only
  * windows) after 'after' in z-order. Other processes' windows count, as on Windows (a second instance
  * finds the first one's window): after this process's own. */
-static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void *title, bool unicode)
+static WINAPI HWND find_window_ex(HWND parent, HWND after, const void *cls, const void *title, bool unicode)
 {
     if (parent == message_window()) parent = HWND_MESSAGE;   /* the message root (GetAncestor of a message-only window) */
     bool top = !parent || parent == tt_GetDesktopWindow() || parent == HWND_MESSAGE;

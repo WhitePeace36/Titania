@@ -3504,10 +3504,10 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
     tt::UnwindUndo q_undo((void *)nullptr, file_nt_req_at_end, /*at_end=*/true);
     file_nt_req_retire *qn = nullptr;
     if (!ok && e == 997 && reg && !o->u.file.unbuffered && !ev && !apc && !(o->port && ctx)) {
-        {
+        qn = new (std::nothrow) file_nt_req_retire{ q, nullptr };
+        if (qn) {
             tt::NoStop ns;
-            qn = new (std::nothrow) file_nt_req_retire{ q, nullptr };
-            if (qn) q_undo.held(qn);
+            q_undo.held(qn);
         }
         tt_ov_wait_sync(&q->ov);
         NTSTATUS cst = (NTSTATUS)__atomic_load_n(&q->ov.Internal, __ATOMIC_ACQUIRE);
@@ -3519,16 +3519,20 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
     }
     /* the few devices that do not know OVERLAPPED (/dev/null): done */
     if (ok && !__atomic_load_n(&q->completed, __ATOMIC_ACQUIRE)) tt_nt_req_complete(o, q, 0, done, true);
-    {
-        tt::NoStop ns;
-        q_undo.end();
+    if (qn) {
+        {
+            tt::NoStop ns;
+            q_undo.end();
+        }
         delete qn;
-        st = tt_nt_req_end(q, ok, e, st);
+    } else {
+        q_undo.end();
     }
+    st = tt_nt_req_end(q, ok, e, st);
     tt_set_last_error(saved);
     return st;
 }
-static __attribute__((noinline)) NTSTATUS nt_write_reg_ms(tt_object *o, IO_STATUS_BLOCK_ *io, const void *buf, ULONG len)
+static __attribute__((noinline)) NTSTATUS nt_write_reg(tt_object *o, IO_STATUS_BLOCK_ *io, const void *buf, ULONG len)
 {
     int fd = o->u.file.fd;
     DWORD first = len > 1 && sync_wfail_hook() ? len / 2 : len;
@@ -3549,7 +3553,7 @@ static __attribute__((noinline)) NTSTATUS nt_write_reg_ms(tt_object *o, IO_STATU
     }
     return st;
 }
-static __attribute__((noinline)) NTSTATUS nt_write_slow_ms(tt_object *fobj, HANDLE h, HANDLE ev, void *apc, void *apc_ctx,
+static __attribute__((noinline)) NTSTATUS nt_write_slow(tt_object *fobj, HANDLE h, HANDLE ev, void *apc, void *apc_ctx,
                                                                   IO_STATUS_BLOCK_ *io, const void *buf, ULONG len, LONGLONG *off, ULONG *key)
 {
     tt::RetireObjPin eobj;
@@ -3609,10 +3613,9 @@ static __attribute__((noinline)) NTSTATUS nt_write_slow_ms(tt_object *fobj, HAND
     }
     return st;
 }
-static WINAPI TT_NOSP NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, const void *buf,
-                                              ULONG len, LONGLONG *off, ULONG *key)
+static WINAPI __attribute__((noinline)) NTSTATUS nt_write_file_ms(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, const void *buf,
+                                                                  ULONG len, LONGLONG *off, ULONG *key)
 {
-    if (__builtin_expect(file_pseudo_handle(h), 0)) return (NTSTATUS)0xC0000024;
     DWORD ha = 0;
     tt::RetireObjPin hold;
     tt_object *o = nullptr;
@@ -3643,9 +3646,15 @@ static WINAPI TT_NOSP NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, vo
             ULONG_PTR zi = 0;
             return (tt_poke(&io->Status, z) && tt_poke(&io->Information, zi)) ? STATUS_SUCCESS : (NTSTATUS)0xC0000005;
         }
-        return nt_write_reg_ms(o, io, buf, len);
+        return nt_write_reg(o, io, buf, len);
     }
-    return nt_write_slow_ms(o, h, ev, apc, apc_ctx, io, buf, len, off, key);
+    return nt_write_slow(o, h, ev, apc, apc_ctx, io, buf, len, off, key);
+}
+static WINAPI TT_NOSP NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, const void *buf,
+                                              ULONG len, LONGLONG *off, ULONG *key)
+{
+    if (__builtin_expect(file_pseudo_handle(h), 0)) return (NTSTATUS)0xC0000024;
+    return nt_write_file_ms(h, ev, apc, apc_ctx, io, buf, len, off, key);
 }
 static WINAPI __attribute__((noinline, cold)) void trace_large_nt_read(const tt_object *o, ULONG len, const IO_STATUS_BLOCK_ *io, ULONG_PTR info, NTSTATUS st, const void *ra)
 {
@@ -3672,7 +3681,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_large_nt_read(const tt_
     tt_log("NtReadFile(len=%#lx, info=%#zx, st=0x%08x, file=%s) from %s\n",
            (unsigned long)len, (size_t)info, (unsigned)st, fstr, c);
 }
-static __attribute__((noinline)) NTSTATUS nt_read_reg_ms(tt_object *o, IO_STATUS_BLOCK_ *io, void *buf, ULONG len)
+static __attribute__((noinline)) NTSTATUS nt_read_reg(tt_object *o, IO_STATUS_BLOCK_ *io, void *buf, ULONG len)
 {
     int fd = o->u.file.fd;
     DWORD first = len > 1 && sync_rshort_hook() ? len / 2 : len;
@@ -3693,7 +3702,7 @@ static __attribute__((noinline)) NTSTATUS nt_read_reg_ms(tt_object *o, IO_STATUS
         st = (NTSTATUS)0xC0000005;
     return st;
 }
-static __attribute__((noinline)) NTSTATUS nt_read_slow_ms(tt_object *fobj, HANDLE h, HANDLE ev, void *apc, void *apc_ctx,
+static __attribute__((noinline)) NTSTATUS nt_read_slow(tt_object *fobj, HANDLE h, HANDLE ev, void *apc, void *apc_ctx,
                                                                  IO_STATUS_BLOCK_ *io, void *buf, ULONG len, LONGLONG *off, ULONG *key, const void *ra)
 {
     tt::RetireObjPin eobj;
@@ -3754,10 +3763,9 @@ static __attribute__((noinline)) NTSTATUS nt_read_slow_ms(tt_object *fobj, HANDL
         trace_large_nt_read(fobj, len, nullptr, (ULONG_PTR)done, st, ra);
     return st;
 }
-static WINAPI TT_NOSP NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, void *buf,
-                                             ULONG len, LONGLONG *off, ULONG *key)
+static WINAPI __attribute__((noinline)) NTSTATUS nt_read_file_ms(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, void *buf,
+                                                                 ULONG len, LONGLONG *off, ULONG *key, const void *ra)
 {
-    if (__builtin_expect(file_pseudo_handle(h), 0)) return (NTSTATUS)0xC0000024;
     DWORD ha = 0;
     tt::RetireObjPin hold;
     tt_object *o = nullptr;
@@ -3785,9 +3793,15 @@ static WINAPI TT_NOSP NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, voi
             ULONG_PTR zi = 0;
             return (tt_poke(&io->Status, z) && tt_poke(&io->Information, zi)) ? STATUS_SUCCESS : (NTSTATUS)0xC0000005;
         }
-        return nt_read_reg_ms(o, io, buf, len);
+        return nt_read_reg(o, io, buf, len);
     }
-    return nt_read_slow_ms(o, h, ev, apc, apc_ctx, io, buf, len, off, key, __builtin_return_address(0));
+    return nt_read_slow(o, h, ev, apc, apc_ctx, io, buf, len, off, key, ra);
+}
+static WINAPI TT_NOSP NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, void *buf,
+                                             ULONG len, LONGLONG *off, ULONG *key)
+{
+    if (__builtin_expect(file_pseudo_handle(h), 0)) return (NTSTATUS)0xC0000024;
+    return nt_read_file_ms(h, ev, apc, apc_ctx, io, buf, len, off, key, __builtin_return_address(0));
 }
 TT_EXPORTS("ntdll", file_nt, TT_X(NtWriteFile), TT_X(NtReadFile))
 
