@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #define TT_NOSP __attribute__((no_stack_protector))
 
@@ -1010,28 +1011,80 @@ static WINAPI inline __attribute__((always_inline)) shm_input_state *shm_inp_get
     if (__builtin_expect(!t, 0)) t = shm_inp_get_slow();
     return t == &shm_inp_fallback ? nullptr : t;
 }
+static inline uint64_t shm_mono_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+/* Cross-process SHM PID spinlock with TTAS pre-check, short calibrated pause spin, brief yield,
+ * 50 us nanosleep backoff, and >= 15 ms rate-limited kill(owner, 0) stale-owner reclamation. */
+static bool shm_pid_lock_acquire(uint32_t *lock_pid, uint32_t my_pid)
+{
+    uint32_t z = 0;
+    if (__builtin_expect(__atomic_compare_exchange_n(lock_pid, &z, my_pid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED), 1))
+        return true;
+
+    int spin = tt_wait_spin_budget();
+    if (spin > 32) spin = 32;
+    for (int i = 0; i < spin; i++) {
+        if (__atomic_load_n(lock_pid, __ATOMIC_RELAXED) == 0u) {
+            z = 0;
+            if (__atomic_compare_exchange_n(lock_pid, &z, my_pid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                return true;
+        }
+        __builtin_ia32_pause();
+    }
+
+    for (int y = 0; y < 4; y++) {
+        if (__atomic_load_n(lock_pid, __ATOMIC_RELAXED) == 0u) {
+            z = 0;
+            if (__atomic_compare_exchange_n(lock_pid, &z, my_pid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                return true;
+        }
+        sched_yield();
+    }
+
+    int saved_errno = errno;
+    uint64_t deadline = shm_mono_ns() + 500000000ull; /* 500 ms bound under oversubscription */
+    uint64_t next_probe = 0;
+    bool locked = false;
+    for (;;) {
+        uint32_t owner = __atomic_load_n(lock_pid, __ATOMIC_ACQUIRE);
+        if (owner == 0u) {
+            z = 0;
+            if (__atomic_compare_exchange_n(lock_pid, &z, my_pid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                locked = true;
+                break;
+            }
+            continue;
+        }
+        uint64_t now = shm_mono_ns();
+        if (owner != my_pid && now >= next_probe) {
+            next_probe = now + 15000000ull; /* >= 15 ms between liveness syscalls */
+            if (kill((pid_t)owner, 0) != 0 && errno == ESRCH) {
+                uint32_t stale = owner;
+                if (__atomic_compare_exchange_n(lock_pid, &stale, my_pid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    locked = true;
+                    break;
+                }
+                continue;
+            }
+        }
+        if (now >= deadline) break;
+        struct timespec req = { 0, 50000 }; /* 50 us backoff */
+        nanosleep(&req, nullptr);
+    }
+    errno = saved_errno;
+    return locked;
+}
 static void shm_clip_write(bool active, const RECT &r, uint32_t only_if_owner = 0)
 {
     shm_input_state *t = shm_inp_get();
     if (!t) return;
     pthread_mutex_lock(&shm_clip_write_lock);
     uint32_t my_pid = tt_self_pid();
-    bool locked = false;
-    for (int spin = 0; spin < 10000; spin++) {
-        uint32_t owner = 0;
-        if (__atomic_compare_exchange_n(&t->clip_lock_pid, &owner, my_pid, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            locked = true;
-            break;
-        }
-        if (owner != my_pid && kill((pid_t)owner, 0) != 0 && errno == ESRCH) {
-            if (__atomic_compare_exchange_n(&t->clip_lock_pid, &owner, my_pid, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                locked = true;
-                break;
-            }
-            continue;
-        }
-        sched_yield();
-    }
+    bool locked = shm_pid_lock_acquire(&t->clip_lock_pid, my_pid);
     if (locked) {
         uint32_t cur = __atomic_load_n(&t->clip_gen, __ATOMIC_RELAXED);
         if (!only_if_owner || __atomic_load_n(&t->clip_slots[cur & 1u].active, __ATOMIC_RELAXED) == only_if_owner) {
@@ -1182,22 +1235,7 @@ bool tt_shm_tray_token_publish(const char *tok, size_t len, int64_t until_ns)
     if (!t) return false;
     pthread_mutex_lock(&shm_tray_tok_lock);
     uint32_t my_pid = tt_self_pid();
-    bool locked = false;
-    for (int spin = 0; spin < 10000; spin++) {
-        uint32_t owner = 0;
-        if (__atomic_compare_exchange_n(&t->tray_tok_lock_pid, &owner, my_pid, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            locked = true;
-            break;
-        }
-        if (owner != my_pid && kill((pid_t)owner, 0) != 0 && errno == ESRCH) {
-            if (__atomic_compare_exchange_n(&t->tray_tok_lock_pid, &owner, my_pid, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                locked = true;
-                break;
-            }
-            continue;
-        }
-        sched_yield();
-    }
+    bool locked = shm_pid_lock_acquire(&t->tray_tok_lock_pid, my_pid);
     if (locked) {
         uint32_t cur = __atomic_load_n(&t->tray_tok_seq, __ATOMIC_RELAXED);
         uint32_t odd = (cur & 1u) ? cur : (cur + 1u);

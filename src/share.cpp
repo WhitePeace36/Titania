@@ -378,6 +378,7 @@ void init_lock_dir(void)
                     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
                     lk(fd, F_OFD_SETLKW, F_WRLCK, 0);
                     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
                     bool mismatch = false;
                     if (!others_range(fd, 1, 1) && !others_range(fd, 16, 48)) {
                         clear_old_files(h);

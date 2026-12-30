@@ -31,6 +31,7 @@
 #include "util/plain_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 
 extern bool tt_process_in_exit_process(void);
 extern bool tt_process_only_exiter(void);
@@ -524,6 +525,8 @@ struct QuartzUiInit {
     QuartzUiInit *next_retired = nullptr;
     std::atomic<int> refs{2};
 };
+static void dshow_render_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_dshow_render_drain_hook, dshow_render_drain_retired)
 static QuartzUiInit *g_retired_ui_inits = nullptr;
 /* at_end=true & NoStop safe: lock-free atomic retire (no mutex/tt_handle_close/delete). */
 static void quartz_ui_init_retire(void *p)
@@ -534,6 +537,7 @@ static void quartz_ui_init_retire(void *p)
         QuartzUiInit *h = __atomic_load_n(&g_retired_ui_inits, __ATOMIC_RELAXED);
         do { q->next_retired = h; }
         while (!__atomic_compare_exchange_n(&g_retired_ui_inits, &h, q, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_dshow_render_drain_hook);
     }
 }
 static void quartz_ui_drain_retired()
@@ -808,6 +812,7 @@ struct VrwState {
             VrwState *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
             do { next_retired = h; }
             while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_dshow_render_drain_hook);
         }
     }
     static void drain_retired()
@@ -909,6 +914,7 @@ struct Notify9State {
             Notify9State *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
             do { next_retired = h; }
             while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_dshow_render_drain_hook);
         }
     }
     static void drain_retired()
@@ -1237,6 +1243,7 @@ public:
                 FrameBuf *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
                 do { next_retired = h; }
                 while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+                tt_retire_drain_mark(&g_dshow_render_drain_hook);
             }
         }
     };
@@ -6365,6 +6372,14 @@ template <class F> HRESULT make_agg(F &&ctor, tt::IUnknown *outer, const GUID &i
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
     return tt::finish_agg(ctor(), outer, *piid, out);
+}
+
+static void dshow_render_drain_retired(void)
+{
+    quartz_ui_drain_retired();
+    VrwState::drain_retired();
+    Notify9State::drain_retired();
+    VideoRenderer::FrameBuf::drain_retired();
 }
 
 } // namespace

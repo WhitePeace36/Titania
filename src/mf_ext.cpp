@@ -39,6 +39,7 @@
 #include "util/live_com.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include <pthread.h>
 #include <errno.h>
 #include <arpa/inet.h>
@@ -54,6 +55,24 @@ struct StackGuid {
 }
 #include <unordered_set>
 #include <vector>
+
+namespace tt_mfx {
+static ActivateCreateToken *g_retired_activate_tokens = nullptr;
+void activate_drain_retired_tokens(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_activate_tokens, __ATOMIC_RELAXED), 1)) return;
+    ActivateCreateToken *list = __atomic_exchange_n(&g_retired_activate_tokens, (ActivateCreateToken *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { ActivateCreateToken *n = list->next_retired; delete list; list = n; }
+}
+TT_RETIRE_DRAIN_HOOK(g_mfx_act_tok_drain_hook, activate_drain_retired_tokens)
+void activate_retire_token(ActivateCreateToken *t)
+{
+    ActivateCreateToken *h = __atomic_load_n(&g_retired_activate_tokens, __ATOMIC_RELAXED);
+    do { t->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_activate_tokens, &h, t, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_mfx_act_tok_drain_hook);
+}
+}
 
 using namespace tt_mfattr;
 using tt_mfx::ActivateBase;

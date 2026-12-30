@@ -241,12 +241,13 @@ static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock 
     for (;;) {
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
-            tt_ns_blocked--;
+            tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_nosuspend_leave(); tt_nosuspend_enter();
             continue;
         }
         { tt_known_wait known; e = fcntl(fd, F_OFD_SETLKW, &busy) ? errno : 0; }
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (e != EBADF || busy.l_type == F_RDLCK) break;
         busy.l_type = F_RDLCK;   /* a read-only private descriptor (kset) */
     }

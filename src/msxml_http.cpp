@@ -20,6 +20,7 @@
 #include "util/try_alloc.h"
 #include "util/wipe.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
 #include "util/plain_lock.h"
@@ -195,6 +196,21 @@ HRESULT from_win32(DWORD e) { return (HRESULT)(0x80070000 | (e & 0xffff)); }
  * posted to it from the worker (tt_post_native) and delivered by the thread's message loop */
 enum { WM_XHR_STATE = 0x0400 + 0x58 };   /* WM_USER + n: a private message of our window class */
 struct HttpRequest;
+struct SyncSendGuard {
+    HttpRequest *self;
+    tt_http_req *req;
+    unsigned gen;
+    bool cleared;
+    SyncSendGuard *next_retired = nullptr;
+};
+static SyncSendGuard *retired_send_guards = nullptr;
+static void drain_retired_send_guards(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_send_guards, __ATOMIC_RELAXED), 1)) return;
+    SyncSendGuard *list = __atomic_exchange_n(&retired_send_guards, (SyncSendGuard *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { SyncSendGuard *n = list->next_retired; delete list; list = n; }
+}
+TT_RETIRE_DRAIN_HOOK(g_msxml_http_send_drain_hook, drain_retired_send_guards)
 static pthread_mutex_t xhr_msg_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<LPARAM, HttpRequest *> *xhr_msgs = nullptr;
 static uintptr_t xhr_next_tok = 1;
@@ -1219,18 +1235,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             }
         }
         /* guard cur/xfer_done/r against guest SEH unwind in IStream::Read or onreadystatechange */
-        struct SyncSendGuard {
-            HttpRequest *self;
-            tt_http_req *req;
-            unsigned gen;
-            bool cleared;
-            SyncSendGuard *next_retired = nullptr;
-        };
-        static SyncSendGuard *retired_send_guards = nullptr;
-        if (__builtin_expect(__atomic_load_n(&retired_send_guards, __ATOMIC_RELAXED) != nullptr, 0)) {
-            SyncSendGuard *list = __atomic_exchange_n(&retired_send_guards, (SyncSendGuard *)nullptr, __ATOMIC_ACQ_REL);
-            while (list) { SyncSendGuard *n = list->next_retired; delete list; list = n; }
-        }
+        drain_retired_send_guards();
         auto *sg = new (std::nothrow) SyncSendGuard{ this, r, g, false };
         if (!sg) {
             {
@@ -1258,6 +1263,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             SyncSendGuard *h = __atomic_load_n(&retired_send_guards, __ATOMIC_RELAXED);
             do { s->next_retired = h; }
             while (!__atomic_compare_exchange_n(&retired_send_guards, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_msxml_http_send_drain_hook);
         }, /*at_end=*/true);
         tt::UnwindUndo send_stop_undo(sg, [](void *p) {
             auto *s = static_cast<SyncSendGuard *>(p);

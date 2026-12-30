@@ -18,6 +18,7 @@
 #include "util/futex_two.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/win_id.h"
 #include "proclist.h"
@@ -311,6 +312,7 @@ static void ll_sent_drain_retired(void)
     ll_sent *list = __atomic_exchange_n(&retired_ll_sent, (ll_sent *)nullptr, __ATOMIC_ACQ_REL);
     while (list) { ll_sent *n = list->next_retired; free(list); list = n; }
 }
+TT_RETIRE_DRAIN_HOOK(g_ll_sent_drain_hook, ll_sent_drain_retired)
 
 /* on the installing thread (process_sent). The hook is looked up again: it may be gone since */
 static LRESULT ll_run(tt_sent *s)
@@ -373,6 +375,7 @@ static LRESULT ll_invoke_body(tt_hook *h, tt_thread *me, int code, WPARAM wp, co
                 ll_sent *h = __atomic_load_n(&retired_ll_sent, __ATOMIC_RELAXED);
                 do { ls->next_retired = h; }
                 while (!__atomic_compare_exchange_n(&retired_ll_sent, &h, ls, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+                tt_retire_drain_mark(&g_ll_sent_drain_hook);
             }
         }, true);
         d = ll_wait_answering(me, &s->s, end);

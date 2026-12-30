@@ -255,6 +255,7 @@ static bool vm_busy_wait_locked(uintptr_t lo, uintptr_t hi)
             if (!(__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()))
                 syscall(SYS_futex, &vm_busy_seq, FUTEX_WAIT_PRIVATE, s, NULL, NULL, 0);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
         } else {
             syscall(SYS_futex, &vm_busy_seq, FUTEX_WAIT_PRIVATE, s, NULL, NULL, 0);
         }

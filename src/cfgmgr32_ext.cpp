@@ -28,6 +28,7 @@
 #include "util/nosuspend.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include "util/code_ptr.h"
 #include "util/ascii.h"
 #include "util/guest_copy.h"
@@ -3847,12 +3848,15 @@ struct DevQueryCtx {
 static pthread_mutex_t g_dq_handles_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<DevQueryCtx *> g_dq_handles;
 static DevQueryCtx *g_dq_retired = nullptr;
+static void dq_drain_retired();
+TT_RETIRE_DRAIN_HOOK(g_dq_drain_hook, dq_drain_retired)
 
 static void dq_retire(DevQueryCtx *ctx)
 {
     DevQueryCtx *h = __atomic_load_n(&g_dq_retired, __ATOMIC_RELAXED);
     do { ctx->next_retired = h; }
     while (!__atomic_compare_exchange_n(&g_dq_retired, &h, ctx, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dq_drain_hook);
 }
 
 static void dq_drain_retired()

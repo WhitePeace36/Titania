@@ -21,6 +21,7 @@
 #include "util/try_alloc.h"
 #include "util/nosuspend.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -1817,6 +1818,22 @@ static ULONG session_down(const LdapSession *s) { return s->unbound ? LDAP_USER_
 
 static bool session_wait_others_locked(LdapSession *s, int64_t deadline);
 
+struct ConnectUnwind {
+    LdapSession *s;
+    pid_t self;
+    pid_t outer;
+    int fd;
+    ConnectUnwind *next_retired = nullptr;
+};
+static ConnectUnwind *retired_conn_unwinds = nullptr;
+static void drain_retired_conn_unwinds(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_conn_unwinds, __ATOMIC_RELAXED), 1)) return;
+    ConnectUnwind *list = __atomic_exchange_n(&retired_conn_unwinds, (ConnectUnwind *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { ConnectUnwind *n = list->next_retired; delete list; list = n; }
+}
+TT_RETIRE_DRAIN_HOOK(g_ldap_conn_drain_hook, drain_retired_conn_unwinds)
+
 static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout, Op op)
 {
     const pid_t self = tt_current()->tid;
@@ -1932,18 +1949,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
                 /* Windows automatically uses TLS on LDAPS ports (636/3269) with LDAPv3 even if LDAP_OPT_SSL is off. */
                 bool want_ssl = use_ssl || ((p == LDAP_SSL_PORT_DEFAULT || p == 3269) && version >= LDAP_VERSION3_);
                 if (want_ssl && !use_udp) {
-                    struct ConnectUnwind {
-                        LdapSession *s;
-                        pid_t self;
-                        pid_t outer;
-                        int fd;
-                        ConnectUnwind *next_retired = nullptr;
-                    };
-                    static ConnectUnwind *retired_conn_unwinds = nullptr;
-                    if (__builtin_expect(__atomic_load_n(&retired_conn_unwinds, __ATOMIC_RELAXED) != nullptr, 0)) {
-                        ConnectUnwind *list = __atomic_exchange_n(&retired_conn_unwinds, (ConnectUnwind *)nullptr, __ATOMIC_ACQ_REL);
-                        while (list) { ConnectUnwind *n = list->next_retired; delete list; list = n; }
-                    }
+                    drain_retired_conn_unwinds();
                     int64_t rem = overall_deadline - now_ms();
                     tt::UnwindUndo conn_undo(nullptr, [](void *p) {
                         auto *u = (ConnectUnwind *)p;
@@ -1956,6 +1962,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
                         ConnectUnwind *h = __atomic_load_n(&retired_conn_unwinds, __ATOMIC_RELAXED);
                         do { u->next_retired = h; }
                         while (!__atomic_compare_exchange_n(&retired_conn_unwinds, &h, u, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+                        tt_retire_drain_mark(&g_ldap_conn_drain_hook);
                     }, true);
                     ConnectUnwind *cu = nullptr;
                     {

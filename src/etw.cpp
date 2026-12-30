@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "util/box_vec.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/plain_lock.h"
 #include "util/code_ptr.h"
@@ -2942,6 +2943,22 @@ static WINAPI ULONG tt_TraceQueryInformation(ULONG64 h, int cls, void *info, ULO
 static WINAPI ULONG64 tt_OpenTraceW(etw_trace_logfile *lf) { return open_trace_impl(lf, true); }
 static WINAPI ULONG64 tt_OpenTraceA(etw_trace_logfile *lf) { return open_trace_impl(lf, false); }
 
+struct ProcessTraceUndo {
+    std::vector<TraceConsumer *> cs;
+    int active_etl_fd = -1;
+    TraceSession *wait_sess = nullptr;
+    bool wait_multi = false;
+    ProcessTraceUndo *next_retired = nullptr;
+};
+static ProcessTraceUndo *retired_ptus = nullptr;
+static void drain_retired_ptus(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_ptus, __ATOMIC_RELAXED), 1)) return;
+    ProcessTraceUndo *list = __atomic_exchange_n(&retired_ptus, (ProcessTraceUndo *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { ProcessTraceUndo *n = list->next_retired; delete list; list = n; }
+}
+TT_RETIRE_DRAIN_HOOK(g_etw_ptu_drain_hook, drain_retired_ptus)
+
 static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_filetime *start, const etw_filetime *end)
 {
     if (!count || count > MAX_PROCESS_TRACE_HANDLES) return ERROR_BAD_LENGTH;   /* documented; checked before the array */
@@ -2978,18 +2995,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         etw_trace_logfile lf;
         std::vector<BufferedEvent> events;
     };
-    struct ProcessTraceUndo {
-        std::vector<TraceConsumer *> cs;
-        int active_etl_fd = -1;
-        TraceSession *wait_sess = nullptr;
-        bool wait_multi = false;
-        ProcessTraceUndo *next_retired = nullptr;
-    };
-    static ProcessTraceUndo *retired_ptus = nullptr;
-    if (__builtin_expect(__atomic_load_n(&retired_ptus, __ATOMIC_RELAXED) != nullptr, 0)) {
-        ProcessTraceUndo *list = __atomic_exchange_n(&retired_ptus, (ProcessTraceUndo *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { ProcessTraceUndo *n = list->next_retired; delete list; list = n; }
-    }
+    drain_retired_ptus();
     auto *ptu = new (std::nothrow) ProcessTraceUndo();
     if (!ptu) return ERROR_NOT_ENOUGH_MEMORY;
     ptu->cs.reserve(count);
@@ -3019,6 +3025,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         ProcessTraceUndo *h = __atomic_load_n(&retired_ptus, __ATOMIC_RELAXED);
         do { u->next_retired = h; }
         while (!__atomic_compare_exchange_n(&retired_ptus, &h, u, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_etw_ptu_drain_hook);
     }, true);
     tt::BoxVec<ConsumerBatch> batches_box;
     if (!batches_box.v || !tt::try_vec_grow(*batches_box.v, count)) { delete ptu; return ERROR_NOT_ENOUGH_MEMORY; }

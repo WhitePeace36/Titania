@@ -894,6 +894,7 @@ void wait_db_io_idle(const EseRef<DbIoState> &io)
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
     io->saving.wait(&io->cv, &io->state_mu);
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&io->state_mu);
     tt_nosuspend_leave();
 }

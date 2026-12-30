@@ -64,6 +64,18 @@ template <class T> struct ObjRef {
 /* Non-COMDAT out-of-line poke helper (tt_poke emits tt_peek_table relocations invalid in COMDAT). */
 [[gnu::noinline, gnu::used]] static bool mfx_poke_ptr(void *dst, void *val) { return tt_poke_copy(dst, &val, sizeof val); }
 
+struct ActivateCreateToken {
+    pthread_mutex_t *lock;
+    pthread_cond_t *cond;
+    bool *creating;
+    pid_t *creating_tid;
+    uint64_t *creating_gen;
+    uint64_t gen;
+    ActivateCreateToken *next_retired;
+};
+void activate_retire_token(ActivateCreateToken *t);
+void activate_drain_retired_tokens(void);
+
 /* an IMFActivate whose object Derived::create makes on first activation (serialized with a condvar,
  * strictly outside obj_lock_, and held in ObjRef so guest AddRef never runs under obj_lock_) */
 template <class Derived> class ActivateBase : public tt_mfattr::Attributes<Derived, IMFActivate_> {
@@ -123,33 +135,22 @@ public:
         this->AddRef();
         tt::UnwindUndo self_pin(static_cast<IMFActivate_ *>(this),
                                 [](void *p) { static_cast<IMFActivate_ *>(p)->Release(); });
-        struct CreateToken {
-            ActivateBase *s;
-            uint64_t gen;
-            CreateToken *next_retired;
-        };
-        static CreateToken *retired_tokens = nullptr;
-        if (__builtin_expect(__atomic_load_n(&retired_tokens, __ATOMIC_RELAXED) != nullptr, 0)) {
-            CreateToken *list = __atomic_exchange_n(&retired_tokens, (CreateToken *)nullptr, __ATOMIC_ACQ_REL);
-            while (list) { CreateToken *n = list->next_retired; delete list; list = n; }
-        }
+        activate_drain_retired_tokens();
         tt::UnwindUndo create_undo(nullptr, [](void *p) {
             if (!p) return;
-            auto *t = static_cast<CreateToken *>(p);
+            auto *t = static_cast<ActivateCreateToken *>(p);
             {
-                tt::PlainLock ul(t->s->obj_lock_);
-                if (t->s->creating_ && t->s->creating_gen_ == t->gen) {
-                    t->s->creating_ = false;
-                    t->s->creating_tid_ = 0;
-                    pthread_cond_broadcast(&t->s->obj_cond_);
+                tt::PlainLock ul(*t->lock);
+                if (*t->creating && *t->creating_gen == t->gen) {
+                    *t->creating = false;
+                    *t->creating_tid = 0;
+                    pthread_cond_broadcast(t->cond);
                 }
             }
-            CreateToken *h = __atomic_load_n(&retired_tokens, __ATOMIC_RELAXED);
-            do { t->next_retired = h; }
-            while (!__atomic_compare_exchange_n(&retired_tokens, &h, t, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            activate_retire_token(t);
         }, true);
         ObjRef<tt::IUnknown> *ref = nullptr;
-        CreateToken *tok = nullptr;
+        ActivateCreateToken *tok = nullptr;
         bool aborted = false;
         bool oom = false;
         for (;;) {
@@ -166,7 +167,7 @@ public:
             }
             if (!tok) {
                 l.unlock();
-                tok = new (std::nothrow) CreateToken{ this, 0, nullptr };
+                tok = new (std::nothrow) ActivateCreateToken{ &obj_lock_, &obj_cond_, &creating_, &creating_tid_, &creating_gen_, 0, nullptr };
                 if (!tok) { oom = true; break; }
                 continue;
             }

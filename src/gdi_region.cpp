@@ -905,6 +905,7 @@ WINAPI __attribute__((noinline, cold)) void tt_gdi::gdi_surface_draw_wait(gdi_bi
         tt_futex_wait(fw, seq, nullptr);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked--;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
     __atomic_store_n(&b->draw_inflight, 0u, __ATOMIC_RELAXED);
     tt_nosuspend_leave();

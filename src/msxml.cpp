@@ -33,6 +33,7 @@
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -9958,6 +9959,9 @@ struct IResponse_ : IDispatch {
     virtual HRESULT WINAPI BinaryWrite(VARIANT input) = 0;
 };
 
+static void msxml_drain_retired_xsl(void);
+TT_RETIRE_DRAIN_HOOK(g_msxml_xsl_drain_hook, msxml_drain_retired_xsl)
+
 struct XslProcessor final : IXSLProcessor {
     LONG refs = 1;
     XslTemplate *tpl;
@@ -9974,12 +9978,14 @@ struct XslProcessor final : IXSLProcessor {
         IoPinRec *h = __atomic_load_n(&retired_io_pins, __ATOMIC_RELAXED);
         do { rec->next_retired = h; }
         while (!__atomic_compare_exchange_n(&retired_io_pins, &h, rec, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_msxml_xsl_drain_hook);
     }
     static void retire_ext_guard(ExtPinsGuard *g)
     {
         ExtPinsGuard *h = __atomic_load_n(&retired_ext_guards, __ATOMIC_RELAXED);
         do { g->next_retired = h; }
         while (!__atomic_compare_exchange_n(&retired_ext_guards, &h, g, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_msxml_xsl_drain_hook);
     }
     static void drain_retired_io_pins()
     {
@@ -10616,6 +10622,8 @@ struct XslProcessor final : IXSLProcessor {
     }
     HRESULT WINAPI get_stylesheet(IXMLDOMNode **out) override { return tpl->get_stylesheet(out); }
 };
+static void msxml_drain_retired_xsl(void) { XslProcessor::drain_retired_io_pins(); }
+
 HRESULT WINAPI XslTemplate::createProcessor(IXSLProcessor **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;

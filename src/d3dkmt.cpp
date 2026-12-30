@@ -1687,12 +1687,13 @@ struct alignas(64) KmtFastRwLock {
                 continue;
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
-                tt_ns_blocked--;
+                tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 tt_nosuspend_leave(); tt_nosuspend_enter();
                 continue;
             }
             syscall(SYS_futex, &w, FUTEX_WAIT_BITSET_PRIVATE, want, nullptr, nullptr, BITSET_RD);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
         }
     }
     WINAPI __attribute__((noinline, cold)) void wake_writer()

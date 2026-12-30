@@ -102,6 +102,7 @@ static void gdi_late_enter(void)
 {
     tt_nosuspend_enter();
     tt_ns_blocked++;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (__atomic_fetch_add(&g_gdi_late, 1u, __ATOMIC_SEQ_CST) == 0u) __atomic_store_n(&g_gdi_late_from, gdi_us(), __ATOMIC_RELAXED);
 }
 static void gdi_late_leave(void)
@@ -112,7 +113,9 @@ static void gdi_late_leave(void)
         __atomic_store_n(&g_gdi_late_end, now, __ATOMIC_RELEASE);
         tt_futex_wake(&g_gdi_late, INT_MAX);
     }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked--;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_nosuspend_leave();
 }
 /* Holds nothing yet, and the late ones wait only for the current holder: no cycle. One wake-up is enough: with late ones
@@ -130,7 +133,7 @@ static WINAPI __attribute__((noinline, cold)) void gdi_let_late_first(void)
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     while ((v = __atomic_load_n(&g_gdi_late, __ATOMIC_ACQUIRE)) != 0u) {
         if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
-            tt_ns_blocked--;
+            tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_nosuspend_leave(); tt_nosuspend_enter();
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             continue;
@@ -139,6 +142,7 @@ static WINAPI __attribute__((noinline, cold)) void gdi_let_late_first(void)
     }
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked--;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
 }
 extern WINAPI void tt_count_lock_acquire_slow(uint32_t *l, int max_spin);   /* sync.cpp */
 static WINAPI __attribute__((noinline, cold)) void gdi_lock_slow(void)

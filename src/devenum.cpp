@@ -33,6 +33,7 @@
 #include "hid.h"
 #include "fingerprint.h"
 #include "display.h"
+#include "util/retire_drain.h"
 #include "util/gpu_name.h"
 #include "iphlpapi_shared.h"
 #include "joystick.h"
@@ -8042,6 +8043,8 @@ void drain_retired_notifs()
         llist = next;
     }
 }
+static void devenum_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_devenum_drain_hook, devenum_drain_retired)
 constexpr uintptr_t DEVNOTIFY_ID_BASE = 0x444E0001u;
 uintptr_t next_devnotify_id = DEVNOTIFY_ID_BASE;   /* atomic; +4 per registration, eliminates raw-ptr ABA */
 DWORD watcher_tid;            /* atomic */
@@ -8399,19 +8402,22 @@ void deliver(const Node &n, bool arrival)
     auto drop_refs = [](void *p) {
         if (!p) return;
         auto *nl = static_cast<NotifList *>(p);
-        tt::PlainLock l(notif_lock);
-        for (Notif *r : nl->v) {
-            r->refs--;
-            if (r->dead && !r->refs && !r->busy) {
-                auto it = std::find(notifs.begin(), notifs.end(), r);
-                if (it != notifs.end()) notifs.erase(it);
-                tt::kill_magic(r->magic);
-                r->next_retired = retired_notifs;
-                __atomic_store_n(&retired_notifs, r, __ATOMIC_RELEASE);
+        {
+            tt::PlainLock l(notif_lock);
+            for (Notif *r : nl->v) {
+                r->refs--;
+                if (r->dead && !r->refs && !r->busy) {
+                    auto it = std::find(notifs.begin(), notifs.end(), r);
+                    if (it != notifs.end()) notifs.erase(it);
+                    tt::kill_magic(r->magic);
+                    r->next_retired = retired_notifs;
+                    __atomic_store_n(&retired_notifs, r, __ATOMIC_RELEASE);
+                }
             }
+            nl->next_retired = retired_notif_lists;
+            __atomic_store_n(&retired_notif_lists, nl, __ATOMIC_RELEASE);
         }
-        nl->next_retired = retired_notif_lists;
-        __atomic_store_n(&retired_notif_lists, nl, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_devenum_drain_hook);
     };
     tt::UnwindUndo refs_unwind(nullptr, drop_refs, true);
     {
@@ -8619,6 +8625,11 @@ void drain_retired_watchers()
     WatcherState *list = __atomic_exchange_n(&retired_watchers, (WatcherState *)nullptr, __ATOMIC_ACQ_REL);
     while (list) { WatcherState *n = list->next_retired; delete list; list = n; }
 }
+static void devenum_drain_retired(void)
+{
+    drain_retired_notifs();
+    drain_retired_watchers();
+}
 void ensure_watcher();
 void finish_watcher_state(WatcherState *ws)
 {
@@ -8630,6 +8641,7 @@ void finish_watcher_state(WatcherState *ws)
         WatcherState *h = __atomic_load_n(&retired_watchers, __ATOMIC_RELAXED);
         do { ws->next_retired = h; }
         while (!__atomic_compare_exchange_n(&retired_watchers, &h, ws, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_devenum_drain_hook);
     } else {
         delete ws;
     }
