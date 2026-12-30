@@ -268,7 +268,8 @@ static int (*v_real_mprotect)(void *, size_t, int);
 static int (*v_real_sigprocmask)(int, const sigset_t *, sigset_t *);
 static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr, v19_main_exe_hdr;
 static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi;
-static void *v19_ntso_ucall, *v19_ntso_scall;
+static void *v19_ntso_ucall, *v19_ntso_scall, *v19_ntso_ufuncs;
+static int v19_ntso_non_ff25;
 static uintptr_t v19_res_addr;
 static size_t v19_res_len;
 static int v19_res_orig, v19_res_p3, v19_res_noreplace;
@@ -439,6 +440,14 @@ void *dlopen(const char *path, int flags)
             int has_wsc = dlsym(h, "wine_server_call") != NULL;
             void *uc_sym = dlsym(h, "__wine_unix_call_dispatcher");
             void *sc_sym = dlsym(h, "__wine_syscall_dispatcher");
+            void *uf_sym = dlsym(h, "__wine_unix_call_funcs");
+            void *ss_sym = dlsym(h, "__tt_ntdll_sigsys_trampoline");
+            int non_ff25 = 1;
+            const void *const tramps[3] = { sc_sym, uc_sym, ss_sym };
+            for (int ti = 0; ti < 3; ti++) {
+                const uint8_t *b = (const uint8_t *)tramps[ti];
+                if (!b || (b[0] == 0xFF && b[1] == 0x25) || b[0] == 0xE9) non_ff25 = 0;
+            }
             struct v19_phdr_res pr = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
             dl_iterate_phdr(v19_check_ntdll_phdr, &pr);
             if (getenv("TT_V19_LOG_LDR")) {
@@ -457,6 +466,8 @@ void *dlopen(const char *path, int flags)
                 __atomic_store_n(&v19_ntso_rx_hi, pr.rx_hi, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_ntso_ucall, uc_sym, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_ntso_scall, sc_sym, __ATOMIC_RELEASE);
+                __atomic_store_n(&v19_ntso_ufuncs, uf_sym, __ATOMIC_RELEASE);
+                __atomic_store_n(&v19_ntso_non_ff25, non_ff25, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_armed, 1, __ATOMIC_RELEASE);
                 snprintf(line, sizeof line, "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 libwine=%d ntmmap=%d wsc=%d rx_lo=0x%lx ucall=%d\n",
                          pr.is_libwine, has_ntmmap, has_wsc, (unsigned long)pr.rx_lo, uc_sym != NULL);
@@ -631,23 +642,45 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                     uint8_t *nt = v19_find_ldr_base(gs, "ntdll.dll");
                     uint8_t *uc_slot = nt ? find_export_named(nt, "__wine_unix_call_dispatcher") : NULL;
                     uint8_t *sc_slot = nt ? find_export_named(nt, "__wine_syscall_dispatcher") : NULL;
+                    uint8_t *uh_slot = nt ? find_export_named(nt, "__wine_unixlib_handle") : NULL;
                     uint8_t *ucall_fn = nt ? find_export_named(nt, "__wine_unix_call") : NULL;
+                    uint8_t *nt2u_fn = nt ? find_export_named(nt, "wine_nt_to_unix_file_name") : NULL;
                     void *uc_fn = uc_slot ? *(void **)uc_slot : NULL;
                     void *sc_fn = sc_slot ? *(void **)sc_slot : NULL;
+                    void *uh_val = uh_slot ? *(void **)uh_slot : NULL;
                     void *uc_sym = __atomic_load_n(&v19_ntso_ucall, __ATOMIC_ACQUIRE);
                     void *sc_sym = __atomic_load_n(&v19_ntso_scall, __ATOMIC_ACQUIRE);
+                    void *uf_sym = __atomic_load_n(&v19_ntso_ufuncs, __ATOMIC_ACQUIRE);
+                    int non_ff25 = __atomic_load_n(&v19_ntso_non_ff25, __ATOMIC_ACQUIRE);
                     int uc_in = (uc_fn && rx_lo && (uintptr_t)uc_fn >= rx_lo && (uintptr_t)uc_fn < rx_hi) ? 1 : 0;
                     int sc_in = (sc_fn && rx_lo && (uintptr_t)sc_fn >= rx_lo && (uintptr_t)sc_fn < rx_hi) ? 1 : 0;
                     int uc_eq = (uc_fn && uc_sym && uc_fn == uc_sym) ? 1 : 0;
                     int sc_eq = (sc_fn && sc_sym && sc_fn == sc_sym) ? 1 : 0;
+                    int uh_eq = (uh_val && uf_sym && uh_val == uf_sym) ? 1 : 0;
                     int uc_jmp = 0;
                     if (ucall_fn && uc_slot && ucall_fn[0] == 0x48 && ucall_fn[1] == 0xFF && ucall_fn[2] == 0x25) {
                         int32_t disp = 0;
                         memcpy(&disp, ucall_fn + 3, 4);
                         uc_jmp = (ucall_fn + 7 + disp == uc_slot) ? 1 : 0;
                     }
-                    snprintf(line, sizeof line, "V19_NTDLL_DISPATCHERS ucall_in_ntso=%d ucall_eq_sym=%d scall_in_ntso=%d scall_eq_sym=%d ucall_jmp=%d\n",
-                             uc_in, uc_eq, sc_in, sc_eq, uc_jmp);
+                    int nt2u_stub = 0;
+                    if (nt2u_fn && uh_slot && uc_slot &&
+                        nt2u_fn[0] == 0x55 && nt2u_fn[1] == 0x48 && nt2u_fn[2] == 0x89 && nt2u_fn[3] == 0xE5 &&
+                        nt2u_fn[4] == 0x48 && nt2u_fn[5] == 0x83 && nt2u_fn[6] == 0xEC && nt2u_fn[7] == 0x40 &&
+                        nt2u_fn[0x12] == 0x48 && nt2u_fn[0x13] == 0x8B && nt2u_fn[0x14] == 0x0D &&
+                        nt2u_fn[0x32] == 0xFF && nt2u_fn[0x33] == 0x15) {
+                        int32_t duh = 0, duc = 0;
+                        memcpy(&duh, nt2u_fn + 0x15, 4);
+                        memcpy(&duc, nt2u_fn + 0x34, 4);
+                        if (nt2u_fn + 0x19 + duh == uh_slot && nt2u_fn + 0x38 + duc == uc_slot)
+                            nt2u_stub = 1;
+                    }
+                    uintptr_t sp_here = (uintptr_t)&retaddr;
+                    uintptr_t sbase = *(const uintptr_t *)(gs + 0x08);
+                    uintptr_t slim = *(const uintptr_t *)(gs + 0x10);
+                    int gs_stk = (slim && sbase > slim && sp_here >= slim && sp_here < sbase) ? 1 : 0;
+                    snprintf(line, sizeof line, "V19_NTDLL_DISPATCHERS ucall_in_ntso=%d ucall_eq_sym=%d scall_in_ntso=%d scall_eq_sym=%d ucall_jmp=%d non_ff25=%d uh_eq_ntso=%d nt2u_stub=%d gs_stk=%d\n",
+                             uc_in, uc_eq, sc_in, sc_eq, uc_jmp, non_ff25, uh_eq, nt2u_stub, gs_stk);
                     v19_log_line(logp, line);
                 }
                 if (off == 0 && orig && p3 && gs_ok && getenv("TT_V19_LOG_LDR"))
@@ -756,7 +789,13 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
             int is_dll = ((size_t)rl >= 4 && strncasecmp(linkbuf + (size_t)rl - 4, ".dll", 4) == 0);
             int is_img = ((size_t)rl >= 4 && (strncasecmp(linkbuf + (size_t)rl - 4, ".img", 4) == 0 ||
                                               strncasecmp(linkbuf + (size_t)rl - 4, ".new", 4) == 0));
-            if (is_exe && armed && fixed && orig && !p3 && caller_ntso && prot == (PROT_READ | PROT_WRITE)) {
+            int is_reg_gen = ((size_t)rl >= 13 && !strcmp(linkbuf + (size_t)rl - 13, "/registry.gen"));
+            if (is_reg_gen && !armed) {
+                char line[640];
+                snprintf(line, sizeof line, "V19_REG_GEN_BEFORE_NTSO path=%s off=0x%lx len=0x%lx\n",
+                         linkbuf, (unsigned long)off, (unsigned long)len);
+                v19_log_line(logp, line);
+            } else if (is_exe && armed && fixed && orig && !p3 && caller_ntso && prot == (PROT_READ | PROT_WRITE)) {
                 uintptr_t res_addr = __atomic_load_n(&v19_res_addr, __ATOMIC_ACQUIRE);
                 size_t res_len = __atomic_load_n(&v19_res_len, __ATOMIC_ACQUIRE);
                 int res_ok = 0;

@@ -142,7 +142,8 @@ __asm__(
     "__wine_syscall_dispatcher:\n"
     "    .cfi_startproc\n"
     "    .cfi_def_cfa_offset 16\n"
-    "    jmpq *__tt_syscall_dispatch_target(%rip)\n"
+    "    movq __tt_syscall_dispatch_target(%rip), %r11\n"
+    "    jmpq *%r11\n"
     "    .cfi_endproc\n"
     ".size __wine_syscall_dispatcher, . - __wine_syscall_dispatcher\n"
     ".popsection\n"
@@ -158,7 +159,8 @@ __asm__(
     ".type __wine_unix_call_dispatcher,@function\n"
     "__wine_unix_call_dispatcher:\n"
     "    .cfi_startproc\n"
-    "    jmpq *__tt_unix_call_dispatch_target(%rip)\n"
+    "    movq __tt_unix_call_dispatch_target(%rip), %r11\n"
+    "    jmpq *%r11\n"
     "    .cfi_endproc\n"
     ".size __wine_unix_call_dispatcher, . - __wine_unix_call_dispatcher\n"
     ".popsection\n"
@@ -179,35 +181,40 @@ __asm__(
     ".type __tt_ntdll_sigsys_trampoline,@function\n"
     "__tt_ntdll_sigsys_trampoline:\n"
     "    .cfi_startproc\n"
-    "    jmpq *__tt_sig_targets+0(%rip)\n"
+    "    movq __tt_sig_targets+0(%rip), %r11\n"
+    "    jmpq *%r11\n"
     "    .cfi_endproc\n"
     ".size __tt_ntdll_sigsys_trampoline, . - __tt_ntdll_sigsys_trampoline\n"
     ".globl __tt_ntdll_sigfault_trampoline\n"
     ".type __tt_ntdll_sigfault_trampoline,@function\n"
     "__tt_ntdll_sigfault_trampoline:\n"
     "    .cfi_startproc\n"
-    "    jmpq *__tt_sig_targets+8(%rip)\n"
+    "    movq __tt_sig_targets+8(%rip), %r11\n"
+    "    jmpq *%r11\n"
     "    .cfi_endproc\n"
     ".size __tt_ntdll_sigfault_trampoline, . - __tt_ntdll_sigfault_trampoline\n"
     ".globl __tt_ntdll_sigtrap_trampoline\n"
     ".type __tt_ntdll_sigtrap_trampoline,@function\n"
     "__tt_ntdll_sigtrap_trampoline:\n"
     "    .cfi_startproc\n"
-    "    jmpq *__tt_sig_targets+16(%rip)\n"
+    "    movq __tt_sig_targets+16(%rip), %r11\n"
+    "    jmpq *%r11\n"
     "    .cfi_endproc\n"
     ".size __tt_ntdll_sigtrap_trampoline, . - __tt_ntdll_sigtrap_trampoline\n"
     ".globl __tt_ntdll_sigctrl_trampoline\n"
     ".type __tt_ntdll_sigctrl_trampoline,@function\n"
     "__tt_ntdll_sigctrl_trampoline:\n"
     "    .cfi_startproc\n"
-    "    jmpq *__tt_sig_targets+24(%rip)\n"
+    "    movq __tt_sig_targets+24(%rip), %r11\n"
+    "    jmpq *%r11\n"
     "    .cfi_endproc\n"
     ".size __tt_ntdll_sigctrl_trampoline, . - __tt_ntdll_sigctrl_trampoline\n"
     ".globl __tt_ntdll_sigusr1_trampoline\n"
     ".type __tt_ntdll_sigusr1_trampoline,@function\n"
     "__tt_ntdll_sigusr1_trampoline:\n"
     "    .cfi_startproc\n"
-    "    jmpq *__tt_sig_targets+32(%rip)\n"
+    "    movq __tt_sig_targets+32(%rip), %r11\n"
+    "    jmpq *%r11\n"
     "    .cfi_endproc\n"
     ".size __tt_ntdll_sigusr1_trampoline, . - __tt_ntdll_sigusr1_trampoline\n"
     ".popsection\n"
@@ -216,6 +223,30 @@ __asm__(
 void __wine_syscall_dispatcher(void) {}
 void __wine_unix_call_dispatcher(void) {}
 #endif
+__attribute__((noinline))
+static NTSTATUS unixcall_stub(void *args)
+{
+    __asm__ __volatile__("" : "+r"(args) :: "memory");
+    return 0xC0000002u;
+}
+__attribute__((noinline))
+static NTSTATUS unixcall_compat_wine_nt_to_unix_file_name(void *args)
+{
+    __asm__ __volatile__("" : "+r"(args) :: "memory");
+    return 0xC0000002u;
+}
+/* Proton 11 unix ntdll.so __wine_unix_call_funcs table (slot 0xd = compat_wine_nt_to_unix_file_name). */
+const void *const __wine_unix_call_funcs[32] = {
+    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
+    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
+    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
+    (const void *)unixcall_stub, (const void *)unixcall_compat_wine_nt_to_unix_file_name,
+    (const void *)unixcall_stub, (const void *)unixcall_stub,
+    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
+    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
+    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
+    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
+};
 unsigned int ntdll_umbstowcs(const char *src, unsigned int srclen, WCHAR *dst, unsigned int dstlen)
 {
     static void *slot_;

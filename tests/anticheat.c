@@ -601,6 +601,40 @@ int main(int argc, char **argv)
             }
 #endif
         }
+        else if (!strcmp(argv[i], "nt2unix")) {
+            HMODULE nt = GetModuleHandleA("ntdll.dll");
+            typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } US_;
+            typedef struct { ULONG Length; HANDLE RootDirectory; US_ *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; } OA_;
+            typedef LONG (WINAPI *nt2u_fn)(const OA_ *, char *, ULONG *, UINT);
+            nt2u_fn p_nt2u = (nt2u_fn)(void *)GetProcAddress(nt, "wine_nt_to_unix_file_name");
+            CHECK(p_nt2u != NULL);
+            if (p_nt2u) {
+                static const WCHAR path_w[] = L"\\??\\C:\\Windows";
+                US_ us = { (USHORT)(sizeof(path_w) - sizeof(WCHAR)), (USHORT)sizeof(path_w), (WCHAR *)path_w };
+                OA_ oa = { (ULONG)sizeof(OA_), NULL, &us, 0x40, NULL, NULL };
+                char buf[512] = "";
+                ULONG sz = sizeof buf;
+                LONG st = p_nt2u(&oa, buf, &sz, 1 /* FILE_OPEN */);
+                CHECK(st == 0 && sz == strlen(buf) + 1 && buf[0] == '/');
+#ifdef _WIN64
+                typedef LONG (WINAPI *ucall_fn)(UINT64, unsigned, void *);
+                ucall_fn p_uc = (ucall_fn)(void *)GetProcAddress(nt, "__wine_unix_call");
+                UINT64 *p_uh = (UINT64 *)(void *)GetProcAddress(nt, "__wine_unixlib_handle");
+                CHECK(p_uc != NULL && p_uh != NULL && *p_uh != 0);
+                if (p_uc && p_uh && *p_uh) {
+                    struct { const OA_ *attr; char *name; ULONG *size; UINT disposition; } args = { &oa, buf, &sz, 1 };
+                    char buf2[512] = "";
+                    ULONG sz2 = sizeof buf2;
+                    args.name = buf2;
+                    args.size = &sz2;
+                    LONG st2 = p_uc(*p_uh, 0xd, &args);
+                    CHECK(st2 == 0 && sz2 == sz && !strcmp(buf2, buf));
+                }
+                DWORD64 ib = 0;
+                CHECK(RtlLookupFunctionEntry((DWORD64)(uintptr_t)p_nt2u, &ib, NULL) != NULL);
+#endif
+            }
+        }
         else if (!strcmp(argv[i], "be-game")) {
             char orig[MAX_PATH] = "", self[MAX_PATH];
             GetModuleFileNameA(NULL, self, MAX_PATH);

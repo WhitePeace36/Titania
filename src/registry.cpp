@@ -89,6 +89,7 @@ extern const char tt_amd_software_version[];   /* src/amd_gpu.cpp */
 #include <cpuid.h>
 #include <sys/syscall.h>
 extern bool tt_anticheat_eos_game(void);
+extern bool tt_eac_enabled(void);
 #include <linux/futex.h>
 
 using u16 = std::u16string;
@@ -2562,7 +2563,8 @@ void map_gen(bool take_session_lock = true)
     if (fd < 0) return;
     auto gen_mmap = [](void *a, size_t n, int p, int f, int mfd, off_t o) -> void * {
 #ifdef __x86_64__
-        if (::tt_anticheat_eos_game()) return (void *)syscall(SYS_mmap, a, n, p, f, mfd, o);
+        if (::tt_anticheat_eos_game() || (::tt_eac_enabled() && getenv("EAC_LAUNCHERDIR") != nullptr))
+            return (void *)syscall(SYS_mmap, a, n, p, f, mfd, o);
 #endif
         return mmap(a, n, p, f, mfd, o);
     };

@@ -9816,6 +9816,7 @@ static bool exe_flags(const char *exe, uint16_t *file, uint16_t *dll)
     close(fd);
     return ok;
 }
+extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
 void tt_address_space_init(const char *exe, char **argv)
 {
     const char *mode = getenv("TITANIA_VM_LAYOUT");
@@ -9898,7 +9899,25 @@ void tt_address_space_init(const char *exe, char **argv)
             if (lo >= hi) continue;
             bool full_kuser = pt.kind == 2 && lo == kuser && hi == kuser + 0x10000;
             bool full_teb = pt.kind == 3 && eos_host && lo == teb_lo && hi == kuser;
-            bool ok = reserve(lo, hi, pt.kind == 1 || (pt.kind == 2 && !full_kuser) || (pt.kind == 3 && !full_teb));
+            bool ok = false;
+            if (full_kuser && eos_host) {
+                if (nresv + 2 <= (int)(sizeof resv / sizeof resv[0])) {
+                    auto nt_mmap = tt_unixlib_ntdll_mmap();
+                    void *kp = nt_mmap
+                        ? nt_mmap((void *)kuser, 0x1000, PROT_READ, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0)
+                        : (void *)syscall(SYS_mmap, (void *)kuser, 0x1000, PROT_READ, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, (off_t)0);
+                    if (kp == (void *)kuser) {
+                        resv[nresv++] = { kuser, kuser + 0x1000, false, false };
+                        ok = reserve(kuser + 0x1000, kuser + 0x10000, false);
+                        if (!ok) {
+                            syscall(SYS_munmap, (void *)kuser, (size_t)0x1000);
+                            nresv--;
+                        }
+                    }
+                }
+            } else {
+                ok = reserve(lo, hi, pt.kind == 1 || (pt.kind == 2 && !full_kuser) || (pt.kind == 3 && !full_teb));
+            }
             if (full_kuser && ok) tt_kuser_reserved = true;
             if (full_teb && ok) tt_eos_teb_arena_reserved = true;
         }
@@ -10225,6 +10244,7 @@ void tt_address_space_prepare(const char *exe, char **argv)
     vm_want_gpu_preload = want_preload;
     user_limit = laa ? 0xFFFEFFFFu : 0x7FFEFFFFu;
 }
+extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
 void tt_address_space_init(const char *exe, char **argv)
 {
     (void)exe; (void)argv;

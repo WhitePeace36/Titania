@@ -232,9 +232,11 @@ extern "C" char tt_syscall_fast_dispatch[];
 extern void tt_syscall_update_dispatcher(void *fn);
 #endif
 #ifdef __x86_64__
+static const uint8_t ntdll_unixlib_sentinel = 0;
 static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, void *args);
 static void *dispatcher_ptr = (void *)unix_call_dispatcher;                   /* ntdll!__wine_unix_call_dispatcher */
 static void *syscall_dispatcher_ptr = (void *)tt_syscall_fast_dispatch;       /* ntdll!__wine_syscall_dispatcher */
+static UINT64 unixlib_handle_val = (UINT64)(uintptr_t)&ntdll_unixlib_sentinel; /* ntdll!__wine_unixlib_handle */
 #else
 static NTSTATUS WINAPI wine_syscall_dispatcher_stub(void) { return ST_NOT_IMPLEMENTED; }
 #endif
@@ -260,6 +262,7 @@ ntdll_set_sig_fn shim_set_sig_fn;    /* __tt_set_sig_handler resolved from shim_
 void *shim_sig_trampolines[5];       /* 0:sys 1:fault 2:trap 3:ctrl 4:usr1 inside ntdll.so */
 void *shim_syscall_dispatcher;       /* __wine_syscall_dispatcher inside ntdll.so */
 void *shim_unix_call_dispatcher;     /* __wine_unix_call_dispatcher inside ntdll.so */
+void *shim_unix_call_funcs;          /* __wine_unix_call_funcs inside ntdll.so */
 void record_shim(void *h)
 {
     shim_handle = h;
@@ -294,6 +297,10 @@ void record_shim(void *h)
             __atomic_store_n(&shim_unix_call_dispatcher, udisp, __ATOMIC_RELEASE);
             __atomic_store_n(&dispatcher_ptr, udisp, __ATOMIC_RELEASE);
         }
+    }
+    if (void *ufuncs = dlsym(h, "__wine_unix_call_funcs")) {
+        __atomic_store_n(&shim_unix_call_funcs, ufuncs, __ATOMIC_RELEASE);
+        __atomic_store_n(&unixlib_handle_val, (UINT64)(uintptr_t)ufuncs, __ATOMIC_RELEASE);
     }
 #endif
     shim_state = 1;
@@ -566,7 +573,16 @@ static inline void ucall_pop(uintptr_t sp)
 }
 
 #ifdef __x86_64__
-static const uint8_t ntdll_unixlib_sentinel = 0;
+struct nt_to_unix_file_name_params {
+    const void *attr;
+    char *name;
+    ULONG *size;
+    UINT disposition;
+};
+static_assert(offsetof(nt_to_unix_file_name_params, attr) == 0x00, "attr off");
+static_assert(offsetof(nt_to_unix_file_name_params, name) == 0x08, "name off");
+static_assert(offsetof(nt_to_unix_file_name_params, size) == 0x10, "size off");
+static_assert(offsetof(nt_to_unix_file_name_params, disposition) == 0x18, "disposition off");
 #else
 extern "C" void *tt_low_data_alloc(size_t size, size_t align);
 static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, void *args);
@@ -598,7 +614,19 @@ static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, vo
 {
     if (!handle) return ST_DLL_NOT_FOUND;
 #ifdef __x86_64__
-    if (handle == (UINT64)(uintptr_t)&ntdll_unixlib_sentinel) return ST_NOT_IMPLEMENTED;
+    void *shim_funcs = __atomic_load_n(&shim_unix_call_funcs, __ATOMIC_ACQUIRE);
+    if (handle == (UINT64)(uintptr_t)&ntdll_unixlib_sentinel ||
+        (shim_funcs && handle == (UINT64)(uintptr_t)shim_funcs)) {
+        if (code == 0xd) {
+            if (!args) return ST_INVALID_PARAMETER;
+            nt_to_unix_file_name_params p = {};
+            NTSTATUS pst = 0;
+            if (!tt_probe_read_val((const nt_to_unix_file_name_params *)args, &p, &pst)) return pst;
+            extern NTSTATUS tt_wine_nt_to_unix_file_name_unix(const void *attr, char *name, ULONG *size, UINT disposition);
+            return tt_wine_nt_to_unix_file_name_unix(p.attr, p.name, p.size, p.disposition);
+        }
+        return ST_NOT_IMPLEMENTED;
+    }
 #else
     if (UnixlibLowData *d = unixlib_low_data(); d && handle == d->unixlib_handle_val) return ST_NOT_IMPLEMENTED;
 #endif
@@ -622,9 +650,6 @@ static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, vo
     ucall_pop(sp);
     return st;
 }
-#ifdef __x86_64__
-static UINT64 unixlib_handle_val = (UINT64)(uintptr_t)&ntdll_unixlib_sentinel;   /* ntdll!__wine_unixlib_handle */
-#endif
 void *tt_unix_call_dispatcher_fn(void)
 {
 #ifdef __x86_64__
@@ -644,6 +669,8 @@ void *tt_wine_syscall_dispatcher_fn(void)
 UINT64 tt_wine_ntdll_unixlib_handle(void)
 {
 #ifdef __x86_64__
+    if (void *uf = __atomic_load_n(&shim_unix_call_funcs, __ATOMIC_ACQUIRE))
+        return (UINT64)(uintptr_t)uf;
     return (UINT64)(uintptr_t)&ntdll_unixlib_sentinel;
 #else
     UnixlibLowData *d = unixlib_low_data();

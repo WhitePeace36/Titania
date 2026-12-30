@@ -2222,12 +2222,13 @@ enum : uint32_t {
     NT_BODY_WOW64_SYSCALL_OFF = 0x2A0, /* i386 in-image Wow64SystemServiceCall (jmp [ntdll!Wow64Transition]) */
     NT_BODY_DLLMAIN_OFF       = 0x2C0, /* 16-byte aligned minimal ntdll DllMain returning TRUE (Proton/EOS AddressOfEntryPoint) */
     NT_BODY_UNIXCALL_OFF      = 0x2D0, /* 16-byte aligned x64 __wine_unix_call: rex.W jmp *[rip + NT_DATA_UNIXCALL_OFF] (Proton 11) */
+    NT_BODY_NT2UNIX_OFF       = 0x2E0, /* 16-byte aligned x64 wine_nt_to_unix_file_name: Proton 11 unixcall 0xd wrapper (62 bytes) */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (K32_BTIT_LEN bytes) */
     K32_BTIT_LEN        = 40,
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
     KB_RAISE_DBGBRK_OFF = 0x20,   /* kernelbase raise page: DebugBreak (2-byte nop; int3; ret) */
     KB_RAISE_NTCALL_OFF = 0x40,   /* kernelbase raise page: call trampoline to program-hooked ntdll exports (x64: .pdata/.xdata) */
-    NT_UNWIND_RESERVE   = 176u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (176 bytes used) */
+    NT_UNWIND_RESERVE   = 192u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (188 bytes used, 16B aligned) */
     NO_FIXUPS_LEN       = 12u,    /* no_fixups_block */
     RDATA_TAIL          = 16u + (TT_64 ? NT_UNWIND_RESERVE : 0u),   /* the end of .rdata: the UNWIND_INFO records, no_fixups_block */
     EMPTY_IMP_RESERVE   = 32u,    /* .rdata tail reserved for 20-byte zero IMAGE_IMPORT_DESCRIPTOR (non-ntdll, non-x64-kernelbase) */
@@ -3984,6 +3985,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                     else if (tt_str_is(en, "KiUserApcDispatcher")) { f = ntb_rva + NT_BODY_KUAD_OFF; has_special = true; }
                     else if (tt_str_is(en, "LdrInitializeThunk")) { f = ntb_rva + NT_BODY_LDR_OFF; has_special = true; }
                     else if (tt_str_is(en, "__wine_unix_call") && !relay) { f = ntb_rva + NT_BODY_UNIXCALL_OFF; has_special = true; }
+                    else if (tt_str_is(en, "wine_nt_to_unix_file_name") && !relay) { f = ntb_rva + NT_BODY_NT2UNIX_OFF; has_special = true; }
 #else
                     else if (tt_str_is(en, "KiFastSystemCallRet")) { f = ntb_rva + NT_BODY_KFSCRET_OFF; has_special = true; }
 #endif
@@ -4207,8 +4209,9 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
          *             restoring RBX/RSI/RDI/R12-R15/RBP from fault_frame.ctx at frame + 8)
          *  +100 (68B): KB_RAISE_NTCALL_OFF (PrologSize=0x5c, FrameRegister=RBP: UWOP_SET_FPREG, 10x UWOP_SAVE_XMM128,
          *             UWOP_ALLOC_LARGE 0xa8, 8x UWOP_PUSH_NONVOL: kb_ntcall_code's prolog, MSVC's shape)
-         *  +168 (8B): NT_BODY_CALL5_OFF (PrologSize=19: UWOP_ALLOC_SMALL 0x30 @19, UWOP_PUSH_NONVOL RBX @1) */
-        static const uint8_t unwind_tbl[176] = {
+         *  +168 (8B): NT_BODY_CALL5_OFF (PrologSize=19: UWOP_ALLOC_SMALL 0x30 @19, UWOP_PUSH_NONVOL RBX @1)
+         *  +176 (12B): NT_BODY_NT2UNIX_OFF (PrologSize=8, FrameRegister=RBP: UWOP_ALLOC_SMALL 0x40 @8, UWOP_SET_FPREG @4, UWOP_PUSH_NONVOL RBP @1) */
+        static const uint8_t unwind_tbl[188] = {
             0x01, 0x00, 0x00, 0x00,
             0x01, 0x13, 0x02, 0x00, 0x13, 0x32, 0x01, 0x30,
             0x01, 0x04, 0x01, 0x00, 0x04, 0x82, 0x00, 0x00,
@@ -4236,6 +4239,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             0x04, 0x70, 0x03, 0x60, 0x02, 0x30, 0x01, 0x50,   /* PUSH_NONVOL rdi, rsi, rbx, rbp */
             0x00, 0x00,
             0x01, 0x13, 0x02, 0x00, 0x13, 0x52, 0x01, 0x30,
+            0x01, 0x08, 0x03, 0x05, 0x08, 0x72, 0x04, 0x03, 0x01, 0x50, 0x00, 0x00,
         };
         static_assert(sizeof unwind_tbl <= NT_UNWIND_RESERVE, "unwind_tbl fits NT_UNWIND_RESERVE");
         if (L.unwind_rva) {
@@ -4280,6 +4284,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_CALL5_OFF,   L.nt_body_rva + NT_BODY_CALL5_OFF + 59u, L.unwind_rva + 168u);
             pdata_add(L.nt_body_rva + NT_BODY_DLLMAIN_OFF, L.nt_body_rva + NT_BODY_DLLMAIN_OFF + 6u);
             pdata_add(L.nt_body_rva + NT_BODY_UNIXCALL_OFF, L.nt_body_rva + NT_BODY_UNIXCALL_OFF + 7u);
+            pdata_add(L.nt_body_rva + NT_BODY_NT2UNIX_OFF,  L.nt_body_rva + NT_BODY_NT2UNIX_OFF + 62u, L.unwind_rva + 176u);
         }
         if (L.u32_data) pdata_add(L.u32_kcb_rva, L.u32_kcb_rva + 6u);
         if (L.body) {
@@ -5247,17 +5252,43 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     static_assert(NT_BODY_VEH_OFF + sizeof veh_wrap <= NT_BODY_CALL5_OFF, "veh_wrap fits slot");
     static_assert(NT_BODY_CALL5_OFF + sizeof call5_wrap <= NT_BODY_DLLMAIN_OFF, "call5_wrap fits before dllmain");
     static_assert((NT_BODY_DLLMAIN_OFF & 15u) == 0 && NT_BODY_DLLMAIN_OFF + sizeof ntdll_dm <= NT_BODY_UNIXCALL_OFF, "ntdll_dm fits before unixcall");
-    static_assert((NT_BODY_UNIXCALL_OFF & 15u) == 0 && NT_BODY_UNIXCALL_OFF + 7u <= 0x1000, "unixcall_jmp fits page");
+    static_assert((NT_BODY_UNIXCALL_OFF & 15u) == 0 && NT_BODY_UNIXCALL_OFF + 7u <= NT_BODY_NT2UNIX_OFF, "unixcall_jmp fits before nt2unix");
+    static_assert((NT_BODY_NT2UNIX_OFF & 15u) == 0 && NT_BODY_NT2UNIX_OFF + 62u <= 0x1000, "nt2unix_stub fits page");
     memcpy(at + NT_BODY_ENTRY_OFF, entry_wrap, sizeof entry_wrap);
     memcpy(at + NT_BODY_TLS_OFF, tls_wrap, sizeof tls_wrap);
     at[NT_BODY_SVC_OFF] = 0xC3;   /* ret: in-image Win32StartAddress for internal service threads */
     memcpy(at + NT_BODY_VEH_OFF, veh_wrap, sizeof veh_wrap);
     memcpy(at + NT_BODY_CALL5_OFF, call5_wrap, sizeof call5_wrap);
     memcpy(at + NT_BODY_DLLMAIN_OFF, ntdll_dm, sizeof ntdll_dm);
+    const uint32_t data_rva = ptr_rva - NT_DATA_PTRS_OFF;
     uint8_t ucall_jmp[7] = { 0x48, 0xFF, 0x25, 0, 0, 0, 0 };   /* rex.W jmp *[rip + NT_DATA_UNIXCALL_OFF] */
-    int32_t ucall_disp = (int32_t)((ptr_rva - NT_DATA_PTRS_OFF + NT_DATA_UNIXCALL_OFF) - (code_rva + NT_BODY_UNIXCALL_OFF + 7u));
+    int32_t ucall_disp = (int32_t)((data_rva + NT_DATA_UNIXCALL_OFF) - (code_rva + NT_BODY_UNIXCALL_OFF + 7u));
     memcpy(ucall_jmp + 3, &ucall_disp, 4);
     memcpy(at + NT_BODY_UNIXCALL_OFF, ucall_jmp, sizeof ucall_jmp);
+    /* Proton 11 compat_wine_nt_to_unix_file_name: packs (rcx,rdx,r8,r9d) into [rbp-0x20..rbp-0x04] and calls unixcall 0xd. */
+    uint8_t nt2unix[62] = {
+        0x55,                                           /* +0x00: push rbp */
+        0x48, 0x89, 0xE5,                               /* +0x01: mov rbp, rsp */
+        0x48, 0x83, 0xEC, 0x40,                         /* +0x04: sub rsp, 0x40 */
+        0x66, 0x48, 0x0F, 0x6E, 0xCA,                   /* +0x08: movq xmm1, rdx */
+        0x66, 0x48, 0x0F, 0x6E, 0xC1,                   /* +0x0d: movq xmm0, rcx */
+        0x48, 0x8B, 0x0D, 0, 0, 0, 0,                   /* +0x12: mov rcx, [rip + NT_DATA_UNIXHANDLE_OFF] */
+        0x4C, 0x89, 0x45, 0xF0,                         /* +0x19: mov [rbp-0x10], r8 */
+        0x66, 0x0F, 0x6C, 0xC1,                         /* +0x1d: punpcklqdq xmm0, xmm1 */
+        0x44, 0x89, 0x4D, 0xF8,                         /* +0x21: mov [rbp-0x08], r9d */
+        0x4C, 0x8D, 0x45, 0xE0,                         /* +0x25: lea r8, [rbp-0x20] */
+        0xBA, 0x0D, 0x00, 0x00, 0x00,                   /* +0x29: mov edx, 0xd */
+        0x0F, 0x11, 0x45, 0xE0,                         /* +0x2e: movups [rbp-0x20], xmm0 */
+        0xFF, 0x15, 0, 0, 0, 0,                         /* +0x32: call *[rip + NT_DATA_UNIXCALL_OFF] */
+        0x48, 0x83, 0xC4, 0x40,                         /* +0x38: add rsp, 0x40 */
+        0x5D,                                           /* +0x3c: pop rbp */
+        0xC3,                                           /* +0x3d: ret */
+    };
+    int32_t nt2u_uh_disp = (int32_t)((data_rva + NT_DATA_UNIXHANDLE_OFF) - (code_rva + NT_BODY_NT2UNIX_OFF + 0x19u));
+    int32_t nt2u_uc_disp = (int32_t)((data_rva + NT_DATA_UNIXCALL_OFF) - (code_rva + NT_BODY_NT2UNIX_OFF + 0x38u));
+    memcpy(nt2unix + 0x15, &nt2u_uh_disp, 4);
+    memcpy(nt2unix + 0x34, &nt2u_uc_disp, 4);
+    memcpy(at + NT_BODY_NT2UNIX_OFF, nt2unix, sizeof nt2unix);
 }
 #else
 static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");
@@ -7282,7 +7313,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
 #ifdef __x86_64__
         (void)reloc_bytes;
         if (L.pdata_rva) {
-            if (L.nt_body && relay_enabled() && pdata_bytes) pdata_bytes += (uint32_t)sizeof(RUNTIME_FUNCTION);
+            if (L.nt_body && relay_enabled() && pdata_bytes) pdata_bytes += 2u * (uint32_t)sizeof(RUNTIME_FUNCTION);
             patch_pdata_header(m->base, pdata_bytes);
             /* the module's record of its function table: seh.cpp's module_pdata falls back to it when a program
              * overwrote the header page (Topic 578), as Windows keeps unwinding through ntdll then */
@@ -10831,6 +10862,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
             if (!strcmp(lookup, "KiUserApcDispatcher")) return nb + NT_BODY_KUAD_OFF;
             if (!strcmp(lookup, "LdrInitializeThunk")) return nb + NT_BODY_LDR_OFF;
             if (!strcmp(lookup, "__wine_unix_call") && !relay_enabled()) return nb + NT_BODY_UNIXCALL_OFF;
+            if (!strcmp(lookup, "wine_nt_to_unix_file_name") && !relay_enabled()) return nb + NT_BODY_NT2UNIX_OFF;
 #else
             if (!strcmp(lookup, "KiFastSystemCallRet")) return nb + NT_BODY_KFSCRET_OFF;
 #endif

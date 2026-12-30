@@ -916,6 +916,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         std::string udir;
         sigset_t mask;
         ULONG_PTR saved_tid = 0, saved_real_tid = 0;
+        ULONG_PTR saved_stack_base = 0, saved_stack_limit = 0;
         DWORD saved_gdi_tid = 0;
         extern void tt_ldr_eos_begin(void);     /* loader.cpp */
         extern void tt_ldr_eos_restore(void);   /* loader.cpp */
@@ -941,6 +942,11 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 saved_tid = *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR));
                 saved_real_tid = *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR));
                 saved_gdi_tid = *(DWORD *)(teb + 0x7F4);
+                saved_stack_base = *(ULONG_PTR *)(teb + TEB_StackBase);
+                saved_stack_limit = *(ULONG_PTR *)(teb + TEB_StackLimit);
+                uintptr_t sp = (uintptr_t)&saved_tid;
+                *(ULONG_PTR *)(teb + TEB_StackBase) = (ULONG_PTR)((sp + 0x10000ULL) & ~0xFFFULL);
+                *(ULONG_PTR *)(teb + TEB_StackLimit) = (ULONG_PTR)((sp - 0x40000ULL) & ~0xFFFULL);
                 *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR)) = (ULONG_PTR)orig_tid;
                 *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR)) = (ULONG_PTR)orig_tid;
                 *(DWORD *)(teb + 0x7F4) = orig_tid;
@@ -1002,6 +1008,8 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR)) = saved_tid;
             *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR)) = saved_real_tid;
             *(DWORD *)(teb + 0x7F4) = saved_gdi_tid;
+            *(ULONG_PTR *)(teb + TEB_StackBase) = saved_stack_base;
+            *(ULONG_PTR *)(teb + TEB_StackLimit) = saved_stack_limit;
             /* Keep GS = game_main_teb on parked host-only TID==PID (Proton never zeroes GS on orig thread;
              * bound_thread == NULL and tt_sud_sp == NULL keep TID==PID host-only). */
             if (!sigs_unblocked) eos_sigprocmask(SIG_SETMASK, &mask, NULL);

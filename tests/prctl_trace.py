@@ -27,6 +27,7 @@ last_gs, nt_rx, ptracer_info, sud4_info, post_p3_sigs, post_p4_unb = 0, None, No
 pipe_seen, altstack_seen, disp_munmap, disp_mmap_fixed, saw_p2, saw_p3, saw_p4 = None, False, 0, 0, False, False, False
 kuser_mmap, ntdll_dll_range, ntdll_mprots, sigsys_oact = None, None, [], 0
 pre_p3_libc_mprot, pre_sigsys_oact = 0, 0
+pre_ntso_reg_gen, pre_p2_kuser_res, ntso_seen, libc_rx = 0, 0, False, None
 def read_mem(addr, n):
     with open("/proc/%d/mem" % pid, "rb") as m:
         m.seek(addr)
@@ -109,6 +110,25 @@ while True:
                     post_p4_unb = (int(a0), mval)
                 elif nr == 11 and saw_p3 and a0 == 0x7ffe1000:   # munmap(0x7FFE1000)
                     disp_munmap += 1
+                elif nr == 9 and not saw_p2:
+                    fd = int(ctypes.c_int32(a4).value)
+                    if fd >= 0:
+                        try:
+                            lnk = os.readlink("/proc/%d/fd/%d" % (pid, fd))
+                        except OSError:
+                            lnk = ""
+                        if lnk.endswith("/ntdll.so"):
+                            ntso_seen = True
+                        elif not ntso_seen and lnk.endswith("/registry.gen"):
+                            if libc_rx is None:
+                                for l in parse_maps():
+                                    if ("/libc.so" in l or "/libc-" in l) and len(l.split()) > 1 and l.split()[1].startswith("r-x"):
+                                        lo, hi = (int(x, 16) for x in l.split()[0].split("-"))
+                                        libc_rx = (lo, hi); break
+                            if libc_rx and libc_rx[0] <= rip < libc_rx[1]:
+                                pre_ntso_reg_gen += 1
+                    elif a0 == 0x7ffe0000 and a1 == 0x1000 and a2 == 1 and (a3 & 0x32) == 0x32:
+                        pre_p2_kuser_res = 1
                 elif nr == 9 and a0 == 0x7ffe0000 and a1 == 0x1000 and a2 == 1 and int(ctypes.c_int32(a4).value) >= 0 and kuser_mmap is None:
                     kuser_mmap = (int(bool(altstack_seen)), int(not saw_p3), int((a3 & 0x11) == 0x11), int(os.path.exists("/tmp/eac_wine_pid_%X" % pid)))
                 elif nr == 9 and saw_p3 and a0 == 0x7ffe1000 and a1 == 0x1000:   # mmap(0x7FFE1000)
@@ -164,6 +184,9 @@ if maps2 is not None: print("MAPS@PTRACER " + maps2)
 if ptracer_info is not None and pipe_seen is not None:
     print("PTRACER_ORDER pid_ok=%d pipe_after=%d pipe_flags=%#x pipe_mask=%#x alt_after=%d" % (
         int(ptracer_info[0] == ptracer_info[1]), int(pipe_seen[0]), pipe_seen[1], pipe_seen[2], int(bool(altstack_seen))))
+if saw_p2 and kuser_mmap is not None:
+    print("PRE_NTSO_REG_GEN_MMAP %d" % pre_ntso_reg_gen)
+    print("PRE_P2_KUSER_RESERVE %d" % pre_p2_kuser_res)
 if kuser_mmap is not None:
     print("KUSER_MMAP after_alt=%d before_p3=%d shared_fixed=%d pidfile=%d" % kuser_mmap)
 if saw_p3: print("PRE_P3_LIBC_MPROTECT %d" % pre_p3_libc_mprot)

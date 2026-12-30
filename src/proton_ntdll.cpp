@@ -451,6 +451,10 @@ static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *at
     memcpy(size, &need, sizeof need);
     return st;
 }
+NTSTATUS tt_wine_nt_to_unix_file_name_unix(const void *attr, char *name, ULONG *size, UINT disposition)
+{
+    return tt_wine_nt_to_unix_file_name((const OBJECT_ATTRIBUTES_ *)attr, name, size, disposition);
+}
 static WINAPI NTSTATUS tt_wine_unix_to_nt_file_name(const char *name, WCHAR *buffer, DWORD *size)
 {
     if (!name || !size) return ST_INVALID_PARAMETER;
