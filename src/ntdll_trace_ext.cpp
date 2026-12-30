@@ -51,12 +51,8 @@ void safe_copy_cstr(const void *src, char *dst, size_t cap, const char *fallback
         snprintf(dst, cap, "%s", fallback);
         return;
     }
-    size_t n = 0;
-    if (!tt_safe_strnlen(src, 1, cap - 1, &n) || (n && !tt_probe_peek_copy(dst, src, n))) {
-        snprintf(dst, cap, "<bad-ptr>");
-        return;
-    }
-    dst[n] = '\0';
+    std::string s;
+    snprintf(dst, cap, "%s", tt_read_guest_astr((const char *)src, s) ? s.c_str() : "<bad-ptr>");
 }
 
 using RTL_DEBUG_INFO_ = tt_rtl_debug_info;

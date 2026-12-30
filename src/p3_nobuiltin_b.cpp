@@ -79,38 +79,12 @@ static constexpr DWORD   ERROR_DI_DO_DEFAULT_       = 0xE000020Eu;
 
 static bool read_guest_wstr(const WCHAR *ws, std::u16string *out, size_t /*max_chars*/ = 0)
 {
-    if (!out || !ws) return false;
-    out->clear();
-    size_t len = 0;
-    if (!tt_peek_len(ws, &len)) return false;
-    if (len > out->max_size()) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (len > out->capacity()) {
-        std::u16string().swap(*out);
-        size_t probe = 0;
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe)) return false;
-    }
-    out->resize(len);
-    if (bytes && !tt_peek_copy(out->data(), ws, bytes)) { std::u16string().swap(*out); return false; }
-    return true;
+    return out && ws && tt_peek_guest_wstr(ws, *out);
 }
 
 static bool read_guest_astr(const char *s, std::string *out, size_t /*max_chars*/ = 0)
 {
-    if (!out || !s) return false;
-    out->clear();
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
-    if (len > out->max_size()) return false;
-    if (len > out->capacity()) {
-        std::string().swap(*out);
-        size_t probe = 0;
-        if (!tt::checked_add(len, (size_t)65u, &probe) || !tt::try_alloc_probe(probe)) return false;
-    }
-    out->resize(len);
-    if (len && !tt_peek_copy(out->data(), s, len)) { std::string().swap(*out); return false; }
-    return true;
+    return out && s && tt_peek_guest_astr(s, *out);
 }
 
 static WCHAR *alloc_co_u16(const std::u16string &s)

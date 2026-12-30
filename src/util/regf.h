@@ -130,21 +130,6 @@ static inline bool try_vec_reserve_exact(std::vector<T> &v, size_t n)
     return true;
 }
 
-template <typename T>
-static inline bool try_vec_push(std::vector<T> &v, const T &val)
-{
-    if (v.size() == v.capacity()) {
-        size_t cap = v.capacity();
-        size_t min_cap = v.size() + 1u;
-        size_t grow = cap ? (cap <= v.max_size() / 2 ? cap * 2 : min_cap) : 16u;
-        if (grow < min_cap) grow = min_cap;
-        if (!try_vec_reserve_exact(v, grow) && (grow == min_cap || !try_vec_reserve_exact(v, min_cap)))
-            return false;
-    }
-    v.push_back(val);
-    return true;
-}
-
 struct BinWriter {
     std::vector<uint8_t> bins;
     uint32_t hbin_start = 0;
@@ -245,7 +230,8 @@ struct WriterCtx {
         tt_wr32_le(sp + 12, 1u);
         tt_wr32_le(sp + 16, (uint32_t)sd_len);
         memcpy(sp + 20, sd, sd_len);
-        if (!try_vec_push(sk_order, off)) { bw.failed = true; return TT_REGF_NO_CELL; }
+        if (!tt::try_vec_grow(sk_order, sk_order.size() + 1)) { bw.failed = true; return TT_REGF_NO_CELL; }
+        sk_order.push_back(off);
         sk_map.emplace(std::move(key), off);
         return off;
     }
@@ -440,7 +426,8 @@ struct WriterCtx {
             if (bw.failed) return;
             uint32_t vko = write_vk(vname, vtype, vdata, vlen);
             if (vko == TT_REGF_NO_CELL) return;
-            if (!try_vec_push(vk_offs, vko)) { bw.failed = true; return; }
+            if (!tt::try_vec_grow(vk_offs, vk_offs.size() + 1)) { bw.failed = true; return; }
+            vk_offs.push_back(vko);
             uint32_t vnb = (uint32_t)(vname.size() * 2u);
             if (vnb > max_vn) max_vn = vnb;
             if (vlen > max_vd) max_vd = (uint32_t)vlen;
@@ -459,7 +446,9 @@ struct WriterCtx {
         std::vector<KeyPtr> kids;
         a.for_each_child(k, [&](KeyPtr ch) {
             if (bw.failed) return;
-            if (!a.skip(ch, keep_vol) && !try_vec_push(kids, ch)) bw.failed = true;
+            if (a.skip(ch, keep_vol)) return;
+            if (!tt::try_vec_grow(kids, kids.size() + 1)) { bw.failed = true; return; }
+            kids.push_back(ch);
         });
         if (bw.failed) return TT_REGF_NO_CELL;
         std::sort(kids.begin(), kids.end(), [&](KeyPtr x, KeyPtr y) {

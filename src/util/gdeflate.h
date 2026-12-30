@@ -446,22 +446,6 @@ static inline bool try_vec_reserve(std::vector<T> &v, size_t n)
 }
 
 template <typename T>
-static inline bool try_vec_push(std::vector<T> &v, const T &val)
-{
-    if (v.size() == v.capacity()) {
-        size_t cap = v.capacity();
-        size_t min_cap = v.size() + 1u;
-        if (min_cap > v.max_size()) return false;
-        size_t grow = cap ? (cap <= v.max_size() / 2u ? cap * 2u : min_cap) : 16u;
-        if (grow < min_cap) grow = min_cap;
-        if (!try_vec_reserve(v, grow) && (grow == min_cap || !try_vec_reserve(v, min_cap)))
-            return false;
-    }
-    v.push_back(val);
-    return true;
-}
-
-template <typename T>
 static inline bool try_vec_resize(std::vector<T> &v, size_t n)
 {
     if (n > v.max_size()) return false;
@@ -496,16 +480,20 @@ struct Stream32Writer {
         acc_buf[lane] |= ((uint64_t)val & mask) << acc_cnt[lane];
         acc_cnt[lane] += nbits;
         while (acc_cnt[lane] >= 32u) {
-            if (!try_vec_push(lane_words[lane], (uint32_t)acc_buf[lane])) { oom = true; return; }
+            if (!tt::try_vec_grow(lane_words[lane], lane_words[lane].size() + 1)) { oom = true; return; }
+            lane_words[lane].push_back((uint32_t)acc_buf[lane]);
             acc_buf[lane] >>= 32;
             acc_cnt[lane] -= 32u;
         }
-        if (!try_vec_push(ops, Consume{ (uint8_t)lane, (uint8_t)nbits })) oom = true;
+        if (!tt::try_vec_grow(ops, ops.size() + 1)) { oom = true; return; }
+        ops.push_back(Consume{ (uint8_t)lane, (uint8_t)nbits });
     }
 
     void mark_refill()
     {
-        if (!oom && !try_vec_push(refill_marks, (uint32_t)ops.size())) oom = true;
+        if (oom) return;
+        if (!tt::try_vec_grow(refill_marks, refill_marks.size() + 1)) { oom = true; return; }
+        refill_marks.push_back((uint32_t)ops.size());
     }
 
     bool finish(std::vector<uint8_t> &out)
@@ -513,7 +501,8 @@ struct Stream32Writer {
         if (oom) return false;
         for (uint32_t s = 0; s < kNumStreams; s++) {
             if (acc_cnt[s] > 0) {
-                if (!try_vec_push(lane_words[s], (uint32_t)acc_buf[s])) return false;
+                if (!tt::try_vec_grow(lane_words[s], lane_words[s].size() + 1)) return false;
+                lane_words[s].push_back((uint32_t)acc_buf[s]);
                 acc_buf[s] = 0;
                 acc_cnt[s] = 0;
             }
@@ -528,7 +517,8 @@ struct Stream32Writer {
             for (uint32_t s = 0; s < kNumStreams; s++) {
                 if (sim_cnt[s] <= 32u) {
                     uint32_t w = (lane_idx[s] < lane_words[s].size()) ? lane_words[s][lane_idx[s]++] : 0u;
-                    if (!try_vec_push(out_words, w)) return false;
+                    if (!tt::try_vec_grow(out_words, out_words.size() + 1)) return false;
+                    out_words.push_back(w);
                     sim_cnt[s] += 32u;
                 }
             }
@@ -928,7 +918,8 @@ static inline bool compress_tile(const uint8_t *src, size_t n, int32_t level, st
             LzToken t = {};
             encode_len_sym(best_len, t.litlen, t.len_ex);
             encode_dist_sym(best_dist, t.dist_sym, t.dist_ex);
-            if (!try_vec_push(toks, t)) return false;
+            if (!tt::try_vec_grow(toks, toks.size() + 1)) return false;
+            toks.push_back(t);
             /* Insert intermediate positions into hash chains for better matches */
             size_t end = pos + best_len;
             size_t lim = (end > 2) ? (end - 2) : 0;
@@ -940,7 +931,8 @@ static inline bool compress_tile(const uint8_t *src, size_t n, int32_t level, st
             }
             pos = end;
         } else {
-            if (!try_vec_push(toks, LzToken{ src[pos], 0, 0, 0 })) return false;
+            if (!tt::try_vec_grow(toks, toks.size() + 1)) return false;
+            toks.push_back(LzToken{ src[pos], 0, 0, 0 });
             pos++;
         }
     }

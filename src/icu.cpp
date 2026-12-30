@@ -1023,18 +1023,18 @@ static bool read_icu_locale_arg(const WCHAR *wloc, std::string &out_ascii, DWORD
 {
     out_ascii.clear();
     if (!wloc) return true;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(wloc, 128, &n)) {
+    std::u16string w;
+    switch (tt_peek_cstr_u16(wloc, w, 128, false)) {
+    case TT_PROBE_STR_OK: break;
+    case TT_PROBE_STR_FAULT:
         if (err_out) *err_out = ICU_ERR_NOACCESS_;
         return false;
-    }
-    if (n >= 128) {
+    default:
         if (err_out) *err_out = ICU_ERR_INVALID_PARAMETER_;
         return false;
     }
-    out_ascii.reserve(n);
-    for (size_t i = 0; i < n; i++) {
-        WCHAR ch = wloc[i];
+    out_ascii.reserve(w.size());
+    for (char16_t ch : w) {
         if (ch > 0x7Fu) {
             if (err_out) *err_out = ICU_ERR_INVALID_PARAMETER_;
             return false;

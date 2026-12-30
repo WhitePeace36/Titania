@@ -103,33 +103,12 @@ bool ieq(const ustr &a, const ustr &b)
 bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars)
 {
     (void)max_chars;
-    ustr().swap(out);
-    if (!s) return false;
-    size_t len = 0, bytes = 0, alloc_bytes = 0;
-    if (!tt_peek_len(s, &len) || len > out.max_size() ||
-        !tt::checked_mul(len, sizeof(WCHAR), &bytes) ||
-        !tt::checked_add(bytes, sizeof(char16_t) + (size_t)64u, &alloc_bytes))
-        return false;
-    if (!len) return true;
-    if (!tt::try_alloc_probe(alloc_bytes)) return false;
-    out.resize(len);
-    if (!tt_peek_copy(&out[0], s, bytes)) { ustr().swap(out); return false; }
-    return true;
+    return tt_peek_guest_wstr(s, out);
 }
 bool probe_astr(const char *s, std::string &out, size_t max_chars)
 {
     (void)max_chars;
-    std::string().swap(out);
-    if (!s) return false;
-    size_t len = 0, alloc_bytes = 0;
-    if (!tt_peek_len(s, &len) || len > out.max_size() ||
-        !tt::checked_add(len, (size_t)65u, &alloc_bytes))
-        return false;
-    if (!len) return true;
-    if (!tt::try_alloc_probe(alloc_bytes)) return false;
-    out.resize(len);
-    if (!tt_peek_copy(&out[0], s, len)) { std::string().swap(out); return false; }
-    return true;
+    return tt_peek_guest_astr(s, out);
 }
 UINT copy_out_w(const ustr &s, WCHAR *buf, DWORD *len)
 {

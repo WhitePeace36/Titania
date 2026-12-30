@@ -139,28 +139,12 @@ Fn api_web(const char *dll, const char *name)
 
 bool read_guest_wstr_web(const WCHAR *p, std::u16string &out)
 {
-    out.clear();
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_peek_len(p, &len)) return false;
-    if (!len) return true;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt_probe_try_resize_str(out, len))
-        return false;
-    if (!tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_wstr(p, out);
 }
 
 bool read_guest_astr_web(const char *p, std::string &out)
 {
-    out.clear();
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_peek_len(p, &len)) return false;
-    if (!len) return true;
-    if (!tt_probe_try_resize_str(out, len)) return false;
-    if (!tt_peek_copy(&out[0], p, len)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_astr(p, out);
 }
 
 bool acp_to_u16_web(const std::string &a, std::u16string &out)

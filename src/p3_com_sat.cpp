@@ -3521,16 +3521,11 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
 
     static bool wstr_to_utf8(const WCHAR *ws, std::string &out)
     {
-        if (!ws) return false;
-        size_t len = 0;
-        if (!tt_peek_len(ws, &len) || len > (size_t)INT_MAX) return false;
-        if (len == 0) { out.clear(); return true; }
-        size_t wbytes = 0;
-        if (!tt::checked_mul(len, sizeof(WCHAR), &wbytes)) return false;
-        std::unique_ptr<WCHAR, decltype(&free)> snap((WCHAR *)malloc(wbytes), free);
-        if (!snap || !tt_peek_copy(snap.get(), ws, wbytes)) return false;
-        char *u = tt_w2u(snap.get(), (int)len);
-        snap.reset();
+        std::u16string snap;
+        if (!tt_peek_guest_wstr(ws, snap) || snap.size() > (size_t)INT_MAX) return false;
+        if (snap.empty()) { out.clear(); return true; }
+        char *u = tt_w2u((const WCHAR *)snap.c_str(), (int)snap.size());
+        std::u16string().swap(snap);
         if (!u) return false;
         size_t ulen = strlen(u);
         if (ulen > out.max_size()) { free(u); return false; }

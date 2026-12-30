@@ -279,34 +279,12 @@ typedef std::u16string u16str;
 
 bool probe_astr(const char *s, std::string &out)
 {
-    out.clear();
-    size_t len = 0;
-    if (!s || !tt_peek_len(s, &len)) return false;
-    if (!len) return true;
-    if (len == SIZE_MAX) return false;
-    std::unique_ptr<char[]> tmp(new (std::nothrow) char[len]);
-    if (!tmp || !tt_peek_copy(tmp.get(), s, len)) return false;
-    if (!tt::try_alloc_probe(len + 1)) return false;
-    std::string fresh(tmp.get(), len);
-    out.swap(fresh);
-    return true;
+    return tt_peek_guest_astr(s, out);
 }
 
 bool probe_wstr(const WCHAR *s, u16str &out)
 {
-    out.clear();
-    size_t len = 0, bytes = 0, alloc_bytes = 0;
-    if (!s || !tt_peek_len(s, &len)) return false;
-    if (!len) return true;
-    if (len == SIZE_MAX || !tt::checked_mul(len, sizeof(WCHAR), &bytes) ||
-        !tt::checked_mul(len + 1, sizeof(WCHAR), &alloc_bytes))
-        return false;
-    std::unique_ptr<char16_t[]> tmp(new (std::nothrow) char16_t[len]);
-    if (!tmp || !tt_peek_copy(tmp.get(), s, bytes)) return false;
-    if (!tt::try_alloc_probe(alloc_bytes)) return false;
-    u16str fresh(tmp.get(), len);
-    out.swap(fresh);
-    return true;
+    return tt_peek_guest_wstr(s, out);
 }
 
 bool try_copy_u16(const u16str &src, u16str &dst)

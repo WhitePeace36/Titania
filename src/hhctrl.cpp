@@ -10,6 +10,7 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/try_alloc.h"
 #include <algorithm>
@@ -370,48 +371,48 @@ bool try_to_lower_ascii(const std::string &s, std::string &out)
     return true;
 }
 
-bool try_w_to_u8(const WCHAR *w, std::string &out, size_t max_chars = 8192)
+/* Bad/NULL pointers read as empty; only OOM fails. */
+bool try_safe_copy_w(const WCHAR *w, std::u16string &out)
+{
+    bool oom = false;
+    return tt_peek_guest_wstr(w, out, true, &oom) || !oom;
+}
+
+bool try_safe_copy_a(const char *a, std::string &out)
+{
+    bool oom = false;
+    return tt_peek_guest_astr(a, out, true, &oom) || !oom;
+}
+
+bool try_w_to_u8(const WCHAR *w, std::string &out)
 {
     out.clear();
-    if (!w) return true;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(w, max_chars, &n) || n == 0) return true;
-    char *s = tt_w2u(w, (int)n);
+    std::u16string tmp;
+    if (!try_safe_copy_w(w, tmp) || tmp.size() > (size_t)INT_MAX) return false;
+    if (tmp.empty()) return true;
+    char *s = tt_w2u((const WCHAR *)tmp.c_str(), (int)tmp.size());
     if (!s) return false;
     bool ok = try_assign_str(out, s, strlen(s));
     free(s);
     return ok;
 }
 
-bool try_safe_copy_w(const WCHAR *w, std::u16string &out, size_t max_chars = 4096)
+bool try_safe_a_to_u8(const char *a, std::string &out)
 {
     out.clear();
-    if (!w) return true;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(w, max_chars, &n) || n == 0) return true;
-    return try_assign_str(out, (const char16_t *)w, n);
-}
-
-bool try_safe_a_to_u8(const char *a, std::string &out, size_t max_chars = 4096)
-{
-    out.clear();
-    if (!a) return true;
-    size_t n = 0;
-    if (!tt_safe_strnlen(a, 1, max_chars, &n) || n == 0) return true;
     std::string tmp;
-    if (!try_assign_str(tmp, a, n)) return false;
+    if (!try_safe_copy_a(a, tmp)) return false;
+    if (tmp.empty()) return true;
     tt::AU u(tmp.c_str());
     return u.c_str() ? try_assign_str(out, u.c_str(), strlen(u.c_str())) : false;
 }
 
-bool try_safe_a_to_u16(const char *a, std::u16string &out, size_t max_chars = 4096)
+bool try_safe_a_to_u16(const char *a, std::u16string &out)
 {
     out.clear();
-    if (!a) return true;
-    size_t n = 0;
-    if (!tt_safe_strnlen(a, 1, max_chars, &n) || n == 0) return true;
     std::string tmp;
-    if (!try_assign_str(tmp, a, n)) return false;
+    if (!try_safe_copy_a(a, tmp)) return false;
+    if (tmp.empty()) return true;
     tt::AU u(tmp.c_str());
     if (!u.c_str()) return false;
     tt::U16 w(u.c_str());
@@ -867,8 +868,8 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
         }
 
         if ((cmd == HH_DISPLAY_TOPIC || cmd == HH_DISPLAY_TOC || cmd == HH_SAFE_DISPLAY_TOPIC) && data) {
-            bool ok = ansi_caller ? try_safe_a_to_u8((const char *)data, topic, 4096)
-                                  : try_w_to_u8((const WCHAR *)data, topic, 4096);
+            bool ok = ansi_caller ? try_safe_a_to_u8((const char *)data, topic)
+                                  : try_w_to_u8((const WCHAR *)data, topic);
             if (!ok) { set_hh_oom(); return nullptr; }
         }
 
@@ -978,7 +979,7 @@ static WINAPI HANDLE tt_HtmlHelpW(HANDLE caller, const WCHAR *file, UINT cmd, DW
 static WINAPI HANDLE tt_HtmlHelpA(HANDLE caller, const char *file, UINT cmd, DWORD_PTR data)
 {
     std::string f;
-    if (file && !try_safe_a_to_u8(file, f, 8192)) {
+    if (file && !try_safe_a_to_u8(file, f)) {
         set_hh_oom();
         return (cmd == HH_GET_WIN_TYPE) ? (HANDLE)(intptr_t)-1 : nullptr;
     }

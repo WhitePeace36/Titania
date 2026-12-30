@@ -23738,3 +23738,24 @@ src/mfengine.cpp                      ^test_h49_p1_tail_com5_uni9_1440\b
 src/quartz.cpp                        ^test_h49_p1_tail_com5_uni9_1440\b
 src/com_runtime.cpp                   ^test_h49_p1_tail_com5_uni9_1440\b
 tests/test_h49_p1_tail_com5_uni9_1440.c ^test_h49_p1_tail_com5_uni9_1440\b
+# test_h47_p1_str_custom_c_1440: Bug Hunt 47 H47-SIB-02 P1-C batch C custom guest C-string helpers + H49-UNI-04 util try_vec_push
+src/util/regf.h                       ^(registry|test_h45_p1_pipe_reg_mfw_1440|test_h46_p1_uni01_reg_apc_1440|test_h47_p1_str_custom_c_1440)\b
+src/util/gdeflate.h                   ^(dstorage|test_h21_s1_p1_util_1440|test_h47_p1_str_custom_c_1440)\b
+src/util/v4l2_cam.h                   ^(test_p5c_hwvideo_capture_1440|test_h21_s1_p1_util_1440|test_h47_p1_str_custom_c_1440)\b
+src/gdi_misc.cpp                      ^test_h47_p1_str_custom_c_1440\b
+src/hhctrl.cpp                        ^test_h47_p1_str_custom_c_1440\b
+src/icu.cpp                           ^test_h47_p1_str_custom_c_1440\b
+src/iphlpapi.cpp                      ^test_h47_p1_str_custom_c_1440\b
+src/mscms.cpp                         ^test_h47_p1_str_custom_c_1440\b
+src/mshtml_style.cpp                  ^test_h47_p1_str_custom_c_1440\b
+src/msi_api.cpp                       ^test_h47_p1_str_custom_c_1440\b
+src/msi_db.cpp                        ^test_h47_p1_str_custom_c_1440\b
+src/ntdll_prof_enclave.cpp            ^test_h47_p1_str_custom_c_1440\b
+src/ntdll_trace_ext.cpp               ^test_h47_p1_str_custom_c_1440\b
+src/p2_inst_ext.cpp                   ^test_h47_p1_str_custom_c_1440\b
+src/p2_security_ext.cpp               ^test_h47_p1_str_custom_c_1440\b
+src/p2_web_ext.cpp                    ^test_h47_p1_str_custom_c_1440\b
+src/p3_com_sat.cpp                    ^test_h47_p1_str_custom_c_1440\b
+src/p3_nobuiltin_b.cpp                ^test_h47_p1_str_custom_c_1440\b
+src/p4_tail_w1.cpp                    ^test_h47_p1_str_custom_c_1440\b
+tests/test_h47_p1_str_custom_c_1440.c ^test_h47_p1_str_custom_c_1440\b

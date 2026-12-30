@@ -750,30 +750,12 @@ bool write_icc_header(tt::TryBuf &data, const PROFILEHEADER_ &hdr)
 
 bool cms_copy_wstr(const WCHAR *p, std::u16string &out, bool *oom = nullptr)
 {
-    out.clear();
-    if (oom) *oom = false;
-    if (!p) return false;
-    size_t len = 0, bytes = 0;
-    if (!tt_peek_len(p, &len)) return false;
-    if (!tt_probe_try_resize_str(out, len) || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) {
-        out.clear();
-        if (oom) *oom = true;
-        return false;
-    }
-    if (len && !tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_wstr(p, out, false, oom);
 }
 
 bool cms_copy_astr(const char *p, std::string &out, bool *oom = nullptr)
 {
-    out.clear();
-    if (oom) *oom = false;
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_peek_len(p, &len)) return false;
-    if (!tt_probe_try_resize_str(out, len)) { if (oom) *oom = true; return false; }
-    if (len && !tt_peek_copy(&out[0], p, len)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_astr(p, out, false, oom);
 }
 
 bool parse_icc_tags(const BYTE *d, size_t n, std::vector<IccTagEntry> &tags)

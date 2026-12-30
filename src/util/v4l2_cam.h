@@ -82,27 +82,6 @@ static inline bool try_vec_resize_exact(std::vector<T> &v, size_t n)
     return true;
 }
 
-template <typename T, typename U>
-static inline bool try_vec_push(std::vector<T> &v, U &&val)
-{
-    if (v.size() == v.capacity()) {
-        size_t cap = v.capacity();
-        size_t min_cap = v.size() + 1u;
-        if (min_cap > v.max_size()) return false;
-        size_t grow = cap ? (cap <= v.max_size() / 2u ? cap * 2u : min_cap) : 8u;
-        if (grow < min_cap) grow = min_cap;
-        auto try_res = [&](size_t want) -> bool {
-            size_t bytes = 0;
-            if (__builtin_mul_overflow(want, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes)) return false;
-            v.reserve(want);
-            return true;
-        };
-        if (!try_res(grow) && (grow == min_cap || !try_res(min_cap))) return false;
-    }
-    v.push_back(std::forward<U>(val));
-    return true;
-}
-
 static inline bool synthetic_enabled()
 {
     const char *h = getenv("TITANIA_TEST_HOOKS");
@@ -158,7 +137,8 @@ static inline void enum_v4l2_formats(int fd, std::vector<CamFormat> &out)
                     cf.fps_num = fiv.discrete.denominator;
                     cf.fps_den = fiv.discrete.numerator;
                 }
-                if (!try_vec_push(out, cf)) return;
+                if (!tt::try_vec_grow(out, out.size() + 1)) return;
+                out.push_back(cf);
                 added_any = true;
             } else if (fsz.type == V4L2_FRMSIZE_TYPE_STEPWISE || fsz.type == V4L2_FRMSIZE_TYPE_CONTINUOUS) {
                 uint32_t w = 640, h = 480;
@@ -167,13 +147,17 @@ static inline void enum_v4l2_formats(int fd, std::vector<CamFormat> &out)
                 if (h < fsz.stepwise.min_height) h = fsz.stepwise.min_height;
                 if (h > fsz.stepwise.max_height) h = fsz.stepwise.max_height;
                 if (w && h) {
-                    if (!try_vec_push(out, CamFormat{ fdsc.pixelformat, w, h, 30, 1 })) return;
+                    if (!tt::try_vec_grow(out, out.size() + 1)) return;
+                    out.push_back(CamFormat{ fdsc.pixelformat, w, h, 30, 1 });
                     added_any = true;
                 }
                 break;
             }
         }
-        if (!added_any && !try_vec_push(out, CamFormat{ fdsc.pixelformat, 640, 480, 30, 1 })) return;
+        if (!added_any) {
+            if (!tt::try_vec_grow(out, out.size() + 1)) return;
+            out.push_back(CamFormat{ fdsc.pixelformat, 640, 480, 30, 1 });
+        }
     }
 }
 

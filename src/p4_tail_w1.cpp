@@ -179,10 +179,11 @@ static bool probe_substr_array_a(DWORD count, LPSTR *arr)
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)count, sizeof(LPSTR), &bytes) || !tt_mem_readable(arr, bytes))
         return false;
+    std::string tmp;
     for (DWORD i = 0; i < count; i++) {
         LPSTR s = nullptr;
         if (!tt_probe_peek_copy(&s, &arr[i], sizeof(s))) return false;
-        if (s && !tt_safe_cstrnlen(s, SIZE_MAX, nullptr)) return false;
+        if (s && !tt_read_guest_astr(s, tmp)) return false;
     }
     return true;
 }
@@ -194,10 +195,11 @@ static bool probe_substr_array_w(DWORD count, LPWSTR *arr)
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)count, sizeof(LPWSTR), &bytes) || !tt_mem_readable(arr, bytes))
         return false;
+    std::u16string tmp;
     for (DWORD i = 0; i < count; i++) {
         LPWSTR s = nullptr;
         if (!tt_probe_peek_copy(&s, &arr[i], sizeof(s))) return false;
-        if (s && !tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), nullptr)) return false;
+        if (s && !tt_read_guest_wstr(s, tmp)) return false;
     }
     return true;
 }

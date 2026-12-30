@@ -17,6 +17,7 @@
 #include "util/plain_lock.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/keep_errno.h"
 #include "util/read_once.h"
 #include "nt_io.h"
@@ -5883,14 +5884,13 @@ void iph_heap_free(void *p)
     auto gp = (gph_t)tt_cached_builtin(&gp_s, "kernel32", "GetProcessHeap");
     if (hf && gp) hf(gp(), 0, p);
 }
-bool iph_read_wstr(const WCHAR *w, std::string &out, size_t max_c = 1024)
+bool iph_read_wstr(const WCHAR *w, std::string &out)
 {
-    if (!w) { out.clear(); return true; }
-    size_t n = 0;
-    if (!tt_safe_cwcsnlen(w, max_c, &n)) return false;
     out.clear();
-    out.reserve(n);
-    for (size_t i = 0; i < n; i++) out.push_back((char)(w[i] < 128 ? w[i] : '?'));
+    if (!w) return true;
+    std::u16string tmp;
+    if (!tt_peek_guest_wstr(w, tmp) || !tt::try_str_reserve(out, tmp.size())) return false;
+    for (char16_t c : tmp) out.push_back((char)(c < 128 ? c : '?'));
     return true;
 }
 } // namespace

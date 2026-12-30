@@ -11,6 +11,7 @@
 #include "security_internal.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/peek_len.h"
 #include "util/random.h"
@@ -40,39 +41,18 @@ static bool read_wstr_u16(const WCHAR *p, std::u16string &out, size_t max_chars 
 {
     out.clear();
     if (!p) return true;
-    size_t n = 0;
-    if (max_chars == SIZE_MAX) {
-        if (!tt_peek_len(p, &n)) return false;
-    } else {
-        if (!tt_safe_wcsnlen(p, max_chars, &n) || n >= max_chars) return false;
-    }
-    if (!n) return true;
-    size_t bytes = 0;
-    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes) || !tt::try_str_reset_resize(out, n)) {
-        if (oom) *oom = true;
-        return false;
-    }
-    if (!tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
-    return true;
+    tt_probe_str_status st = tt_peek_cstr_u16(p, out, max_chars, false);
+    if (st == TT_PROBE_STR_OOM && oom) *oom = true;
+    return st == TT_PROBE_STR_OK;
 }
 
 static bool read_astr_std(const char *p, std::string &out, size_t max_chars = SIZE_MAX, bool *oom = nullptr)
 {
     out.clear();
     if (!p) return true;
-    size_t n = 0;
-    if (max_chars == SIZE_MAX) {
-        if (!tt_peek_len(p, &n)) return false;
-    } else {
-        if (!tt_safe_strnlen(p, 1, max_chars, &n) || n >= max_chars) return false;
-    }
-    if (!n) return true;
-    if (!tt::try_str_reset_resize(out, n)) {
-        if (oom) *oom = true;
-        return false;
-    }
-    if (!tt_peek_copy(&out[0], p, n)) { out.clear(); return false; }
-    return true;
+    tt_probe_str_status st = tt_peek_cstr_u8(p, out, max_chars, false);
+    if (st == TT_PROBE_STR_OOM && oom) *oom = true;
+    return st == TT_PROBE_STR_OK;
 }
 
 /* ============================================================================

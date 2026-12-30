@@ -635,10 +635,8 @@ static bool snap_doc_wstr(const WCHAR *s, std::u16string &out, bool &has, bool &
 {
     has = false;
     if (!s) return true;
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
-    if (!tt_probe_try_resize_str(out, len)) { oom = true; return false; }
-    if (len && !tt_peek_copy(&out[0], s, len * sizeof(WCHAR))) return false;
+    bool o = false;
+    if (!tt_peek_guest_wstr(s, out, false, &o)) { oom |= o; return false; }
     has = true;
     return true;
 }
@@ -646,11 +644,10 @@ static bool snap_doc_astr(const char *s, std::u16string &out, bool &has, bool &o
 {
     has = false;
     if (!s) return true;
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
     std::string a;
-    if (!tt_probe_try_resize_str(a, len)) { oom = true; return false; }
-    if (len && !tt_peek_copy(&a[0], s, len)) return false;
+    bool o = false;
+    if (!tt_peek_guest_astr(s, a, false, &o)) { oom |= o; return false; }
+    size_t len = a.size();
     if (len > (size_t)INT_MAX) { oom = true; return false; }
     int wlen = len ? tt_acp_to_utf16(a.data(), (int)len, nullptr, 0) : 0;
     if (wlen < 0) return false;

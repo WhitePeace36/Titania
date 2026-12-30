@@ -647,15 +647,7 @@ ULONG64 g_sqm_next_session = 0x514D0001ULL;
 
 bool sqm_copy_wstr(const WCHAR *s, std::u16string &out)
 {
-    out.clear();
-    if (!s) return true;
-    size_t len = 0;
-    if (tt_probe_user_strnlen(s, sizeof(WCHAR), SIZE_MAX / sizeof(WCHAR), &len) != TT_PROBE_STR_OK)
-        return true;
-    if (!len) return true;
-    if (!tt::try_str_reset_resize(out, len)) return false;
-    if (!tt_probe_peek_copy(&out[0], s, len * sizeof(WCHAR))) { out.clear(); return true; }
-    return true;
+    return tt_peek_cstr_u16(s, out, SIZE_MAX, true) != TT_PROBE_STR_OOM;
 }
 
 SqmDpVal *sqm_get_or_create_locked(ULONG dp_id)

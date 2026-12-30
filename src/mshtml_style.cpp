@@ -83,22 +83,7 @@ static constexpr HRESULT kReadOnlyErr_s  = (HRESULT)0x80700007u; /* DOM NO_MODIF
 /* ---- Safe BSTR / string utilities ---- */
 static inline bool read_guest_wstr_s(const WCHAR *w, std::u16string &out)
 {
-    std::u16string().swap(out);
-    if (!w) return false;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(w, SIZE_MAX, &len)) return false;
-    if (!len) return true;
-    size_t bytes = 0, chars = 0, probe_bytes = 0;
-    if (len > out.max_size() || !tt::checked_mul(len, sizeof(WCHAR), &bytes) ||
-        !tt::checked_add(len, (size_t)1, &chars) || !tt::checked_mul(chars, sizeof(char16_t), &probe_bytes))
-        return false;
-    if (len > 7 && !tt::try_alloc_probe(probe_bytes)) return false;
-    std::u16string tmp(len, u'\0');
-    if (!tt_probe_peek_copy(&tmp[0], w, bytes)) return false;
-    size_t nul = tmp.find(char16_t(0));
-    if (nul != std::u16string::npos) tmp.resize(nul);
-    out.swap(tmp);
-    return true;
+    return tt_peek_guest_wstr(w, out);
 }
 
 static inline bool read_bstr_s(BSTR b, std::u16string &out, bool *was_null = nullptr)

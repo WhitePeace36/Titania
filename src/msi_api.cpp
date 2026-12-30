@@ -104,26 +104,24 @@ template <class S> static bool msi_try_resize(S &out, size_t len)
 /* Fault- and OOM-safe guest string readers (returns 0 ok, -1 invalid/unreadable ptr, -2 OOM). */
 static int msi_probe_wstr(const WCHAR *s, ustr &out)
 {
-    out.clear();
-    if (!s) return 0;
-    size_t len = 0, bytes = 0;
-    if (!tt_peek_len(s, &len)) return -1;
-    if (!len) return 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !msi_try_resize(out, len)) return -2;
-    if (!tt_peek_copy(out.data(), s, bytes)) { out.clear(); return -1; }
-    return 0;
+    switch (tt_peek_cstr_u16(s, out, SIZE_MAX, false)) {
+    case TT_PROBE_STR_OK: case TT_PROBE_STR_NULL: return 0;
+    case TT_PROBE_STR_OOM: return -2;
+    default: return -1;
+    }
 }
 
 static int msi_probe_astr_to_u16(const char *s, ustr &out)
 {
     out.clear();
-    if (!s) return 0;
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return -1;
-    if (!len) return 0;
     std::string raw;
-    if (!msi_try_resize(raw, len)) return -2;
-    if (!tt_peek_copy(raw.data(), s, len)) return -1;
+    switch (tt_peek_cstr_u8(s, raw, SIZE_MAX, false)) {
+    case TT_PROBE_STR_OK: case TT_PROBE_STR_NULL: break;
+    case TT_PROBE_STR_OOM: return -2;
+    default: return -1;
+    }
+    size_t len = raw.size();
+    if (!len) return 0;
     tt::TryBuf wbuf;
     size_t pos = 0;
     while (pos < len) {
