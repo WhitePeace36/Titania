@@ -313,8 +313,9 @@ public:
                 tt::NoSuspend ns;
                 ws_ = nullptr;
                 undo_.end();
+                port_wait_retire(ws);
             }
-            delete ws;
+            port_drain_retired();
         }
     }
     PortWaitGuard(const PortWaitGuard &) = delete;

@@ -3883,10 +3883,17 @@ bool snapshot(Scene &s, Visual *root, uint64_t id, Begin &begin, std::vector<Vis
     struct Frame { Visual *v; int parent; };
     Frame sbo[64];
     std::vector<Frame> heap;
+    bool on_heap = false;
     size_t sp = 0;
     sbo[sp++] = { root, -1 };
-    while (sp > 0) {
-        Frame cur = (sp <= 64 && heap.empty()) ? sbo[--sp] : heap[--sp];
+    while (on_heap ? !heap.empty() : sp > 0) {
+        Frame cur;
+        if (on_heap) {
+            cur = heap.back();
+            heap.pop_back();
+        } else {
+            cur = sbo[--sp];
+        }
         Visual *v = cur.v;
         int parent = cur.parent;
         Node n = {};
@@ -3927,17 +3934,20 @@ bool snapshot(Scene &s, Visual *root, uint64_t id, Begin &begin, std::vector<Vis
             o.t[i].ident = is_ident;
         }
         const size_t nkids = v->kids.size();
-        size_t need_sp = 0;
-        if (__builtin_add_overflow(sp, nkids, &need_sp)) return false;
+        const size_t cur_n = on_heap ? heap.size() : sp;
+        size_t need_n = 0;
+        if (__builtin_add_overflow(cur_n, nkids, &need_n)) return false;
         if ((moves && !tt::try_vec_grow(s.sources, s.sources.size() + 1)) ||
             !tt::try_vec_grow(s.nodes, s.nodes.size() + 1) ||
             !tt::try_vec_grow(vis_order, vis_order.size() + 1))
             return false;
-        if (nkids && (!heap.empty() || need_sp > 64)) {
-            if (heap.empty()) {
-                if (!tt::try_vec_grow(heap, need_sp)) return false;
+        if (nkids && (on_heap || need_n > 64)) {
+            if (!on_heap) {
+                if (!tt::try_vec_grow(heap, need_n)) return false;
                 heap.assign(sbo, sbo + sp);
-            } else if (!tt::try_vec_grow(heap, need_sp)) {
+                sp = 0;
+                on_heap = true;
+            } else if (!tt::try_vec_grow(heap, need_n)) {
                 return false;
             }
         }
@@ -3948,13 +3958,8 @@ bool snapshot(Scene &s, Visual *root, uint64_t id, Begin &begin, std::vector<Vis
         vis_order.push_back(v);
         for (size_t i = nkids; i-- > 0;) {
             Frame f = { v->kids[i], o.node };
-            if (!heap.empty()) {
-                if (sp < heap.size()) heap[sp] = f;
-                else heap.push_back(f);
-                sp++;
-            } else {
-                sbo[sp++] = f;
-            }
+            if (on_heap) heap.push_back(f);
+            else sbo[sp++] = f;
         }
     }
     return true;

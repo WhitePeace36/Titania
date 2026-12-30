@@ -66,6 +66,7 @@ struct RegTree {
     std::vector<RegValue> values;
     std::vector<std::pair<ustr, RegTree>> subkeys;
     bool link = false;
+    bool gone = false;
     RegTree() = default;
     RegTree(RegTree &&) noexcept = default;
     RegTree &operator=(RegTree &&) noexcept = default;
@@ -122,23 +123,31 @@ public:
  * tree either, so the link is kept as one */
 static LONG read_tree(HKEY_ root, const ustr &root_key, DWORD view, RegTree &root_tree)
 {
-    struct Frame { HKEY_ parent; ustr name; RegTree *dst; bool is_root; bool keep_parent; };
+    struct Frame { ustr name; RegTree *dst; bool is_root; bool prune; };
     std::vector<Frame> stack;
     if (!tt::try_vec_grow(stack, 1)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
-    stack.push_back({ root, root_key, &root_tree, true, true });
+    stack.push_back({ root_key, &root_tree, true, false });
     LONG err = 0;
     while (!stack.empty()) {
         Frame cur = std::move(stack.back());
         stack.pop_back();
-        if (err) {
-            if (!cur.keep_parent) close_key(cur.parent);
+        if (cur.prune) {
+            auto &sk = cur.dst->subkeys;
+            size_t out = 0;
+            for (size_t i = 0; i < sk.size(); i++) {
+                if (!sk[i].second.gone) {
+                    if (out != i) sk[out] = std::move(sk[i]);
+                    out++;
+                }
+            }
+            sk.resize(out);
             continue;
         }
         HKEY_ h = nullptr;
-        LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(cur.parent, wc(cur.name), cur.is_root ? 0 : 8 /* REG_OPTION_OPEN_LINK */, 0x20019 /* KEY_READ */ | view, &h);
-        if (!cur.keep_parent) close_key(cur.parent);
+        LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(cur.name), cur.is_root ? 0 : 8 /* REG_OPTION_OPEN_LINK */, 0x20019 /* KEY_READ */ | view, &h);
         if (e) {
-            if (cur.is_root || !tt_reg_gone(e)) err = e;
+            if (cur.is_root || !tt_reg_gone(e)) { err = e; break; }
+            cur.dst->gone = true;
             continue;
         }
         e = tt_reg_list_values(h, cur.dst->values);
@@ -146,31 +155,26 @@ static LONG read_tree(HKEY_ root, const ustr &root_key, DWORD view, RegTree &roo
         cur.dst->link = (tt_reg_key_flags(h, nullptr) & 2) != 0;   /* (not by its value: any key may have one of that name and type) */
         std::vector<ustr> names;
         if (!e && !cur.dst->link) e = tt_reg_list_keys(h, names);
+        close_key(h);
         if (e) {
-            close_key(h);
-            if (cur.is_root || !tt_reg_gone(e)) err = e;
+            if (cur.is_root || !tt_reg_gone(e)) { err = e; break; }
+            cur.dst->gone = true;
             continue;
         }
-        if (names.empty()) {
-            close_key(h);
-            continue;
-        }
-        if (!tt::try_vec_grow(cur.dst->subkeys, names.size()) || !tt::try_vec_grow(stack, stack.size() + names.size())) {
-            close_key(h);
+        if (names.empty()) continue;
+        if (!tt::try_vec_grow(cur.dst->subkeys, names.size()) || !tt::try_vec_grow(stack, stack.size() + names.size() + 1)) {
             err = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
-            continue;
+            break;
         }
         cur.dst->subkeys.resize(names.size());
         for (size_t i = 0; i < names.size(); i++) {
             tt_reg_counted_name(&names[i]);
             cur.dst->subkeys[i].first = names[i];
         }
-        /* Open children lazily against a parent path or reopen per child? Keep h open only for last pushed child?
-         * Instead pass full subkey path relative to root so we never hold >1 HKEY open at deep nesting! */
-        close_key(h);
+        stack.push_back({ ustr(), cur.dst, false, true });
         for (size_t i = names.size(); i-- > 0;) {
             ustr child_path = cur.name.empty() ? cur.dst->subkeys[i].first : (cur.name + u"\\" + cur.dst->subkeys[i].first);
-            stack.push_back({ root, std::move(child_path), &cur.dst->subkeys[i].second, false, true });
+            stack.push_back({ std::move(child_path), &cur.dst->subkeys[i].second, false, false });
         }
     }
     return err;
@@ -238,17 +242,19 @@ static void mu_bytes(std::vector<uint8_t> &b, const void *d, size_t n)
     if (n) b.insert(b.end(), (const uint8_t *)d, (const uint8_t *)d + n);
 }
 static void mu_ustr(std::vector<uint8_t> &b, const ustr &s) { mu_bytes(b, s.data(), s.size() * 2); }
-static void mu_tree(std::vector<uint8_t> &b, const RegTree &root)
+static bool mu_tree(std::vector<uint8_t> &b, const RegTree &root)
 {
     struct Frame { const ustr *name; const RegTree *t; };
     std::vector<Frame> stack;
-    if (!tt::try_vec_grow(stack, 1)) return;
+    if (!tt::try_vec_grow(stack, 1)) return false;
     stack.push_back({ nullptr, &root });
     while (!stack.empty()) {
         Frame cur = stack.back();
         stack.pop_back();
         if (cur.name) mu_ustr(b, *cur.name);
         const RegTree &t = *cur.t;
+        if (!t.subkeys.empty() && !tt::try_vec_grow(stack, stack.size() + t.subkeys.size()))
+            return false;
         b.push_back(t.link ? 1 : 0);
         mu_u32(b, (uint32_t)t.values.size());
         for (const auto &v : t.values) {
@@ -257,11 +263,10 @@ static void mu_tree(std::vector<uint8_t> &b, const RegTree &root)
             mu_bytes(b, v.data.data(), v.data.size());
         }
         mu_u32(b, (uint32_t)t.subkeys.size());
-        if (!t.subkeys.empty() && tt::try_vec_grow(stack, stack.size() + t.subkeys.size())) {
-            for (size_t i = t.subkeys.size(); i-- > 0;)
-                stack.push_back({ &t.subkeys[i].first, &t.subkeys[i].second });
-        }
+        for (size_t i = t.subkeys.size(); i-- > 0;)
+            stack.push_back({ &t.subkeys[i].first, &t.subkeys[i].second });
     }
+    return true;
 }
 
 static uint32_t predef_root_code(HKEY_ root)
@@ -348,8 +353,8 @@ bool rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
     if (uint32_t rcode = predef_root_code(root)) {
         std::vector<uint8_t> pl;
         mu_u32(pl, rcode); mu_u32(pl, view); mu_u32(pl, (uint32_t)mw); mu_ustr(pl, key);
-        mu_tree(pl, t->tree);
-        meta_record(j, MU_REG_TREE, pl);
+        if (mu_tree(pl, t->tree))
+            meta_record(j, MU_REG_TREE, pl);
     }
     j->undo.push_back([root, key, view, t, mw]() { MachineWrites w(mw); reg_delete_tree(root, key, view); write_tree(root, key, t->tree, view); });
     return true;

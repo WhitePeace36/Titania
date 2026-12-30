@@ -103,6 +103,29 @@ static void test_dcomp_deep_tree(void)
         CHECK(hr == S_OK, "SetRoot hr=0x%lx", (unsigned long)hr);
         hr = ((pCommit)dvt[3])(dev);
         CHECK(hr == S_OK, "Commit 650-deep visual tree hr=0x%lx", (unsigned long)hr);
+
+        /* Also test wide fan-out (>64 direct children on root, spilling sbo[64] at sp==0) */
+        void *wide_root = NULL;
+        hr = ((pCreateVisual)dvt[7])(dev, &wide_root);
+        CHECK(hr == S_OK && wide_root != NULL, "CreateVisual wide_root");
+        if (hr == S_OK && wide_root) {
+            void *kids[70];
+            memset(kids, 0, sizeof(kids));
+            int wk = 0;
+            for (int i = 0; i < 70; i++) {
+                if (((pCreateVisual)dvt[7])(dev, &kids[i]) == S_OK && kids[i]) {
+                    typedef HRESULT (WINAPI *pAddVisual)(void *, void *, BOOL, void *);
+                    if (((pAddVisual)(*(void ***)wide_root)[16])(wide_root, kids[i], TRUE, NULL) == S_OK) wk++;
+                }
+            }
+            CHECK(wk == 70, "created %d/70 wide children on root", wk);
+            hr = ((pSetRoot)tvt[3])(target, wide_root);
+            CHECK(hr == S_OK, "SetRoot(wide_root) hr=0x%lx", (unsigned long)hr);
+            hr = ((pCommit)dvt[3])(dev);
+            CHECK(hr == S_OK, "Commit 70-wide root visual tree hr=0x%lx", (unsigned long)hr);
+            for (int i = 0; i < 70; i++) if (kids[i]) ((pRelease)(*(void ***)kids[i])[2])(kids[i]);
+            ((pRelease)(*(void ***)wide_root)[2])(wide_root);
+        }
     }
 
     for (int i = created - 1; i >= 0; i--) {
