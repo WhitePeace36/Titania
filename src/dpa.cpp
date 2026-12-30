@@ -841,12 +841,16 @@ static WINAPI BOOL tt_Str_SetPtrW(WCHAR **dst, const WCHAR *src)
     WCHAR *n = nullptr;
     if (src) {
         size_t len = 0;
-        if (!tt_safe_cwcsnlen(src, 0x1000000, &len)) return FALSE;
+        if (!tt_safe_cwcsnlen(src, SIZE_MAX / sizeof(WCHAR), &len)) return FALSE;
         size_t chars = 0, bytes = 0;
         if (!tt::checked_add(len, (size_t)1, &chars) || !tt::checked_mul(chars, sizeof(WCHAR), &bytes)) return FALSE;
         n = (WCHAR *)mem_alloc(bytes);
         if (!n) return FALSE;
-        memcpy(n, src, bytes);
+        const WCHAR nul = 0;
+        if ((len && !tt_poke_copy_raw(n, src, len * sizeof(WCHAR))) || !tt_poke_copy_raw(n + len, &nul, sizeof(nul))) {
+            mem_free(n);
+            return FALSE;
+        }
     }
     mem_free(*dst);
     *dst = n;
@@ -858,10 +862,14 @@ static WINAPI BOOL tt_Str_SetPtrA(char **dst, const char *src)
     char *n = nullptr;
     if (src) {
         size_t len = 0, bytes = 0;
-        if (!tt_safe_cstrnlen(src, 0x1000000, &len) || !tt::checked_add(len, (size_t)1, &bytes)) return FALSE;
+        if (!tt_safe_cstrnlen(src, SIZE_MAX, &len) || !tt::checked_add(len, (size_t)1, &bytes)) return FALSE;
         n = (char *)mem_alloc(bytes);
         if (!n) return FALSE;
-        memcpy(n, src, bytes);
+        const char nul = 0;
+        if ((len && !tt_poke_copy_raw(n, src, len)) || !tt_poke_copy_raw(n + len, &nul, sizeof(nul))) {
+            mem_free(n);
+            return FALSE;
+        }
     }
     mem_free(*dst);
     *dst = n;
@@ -871,48 +879,50 @@ static WINAPI BOOL tt_Str_SetPtrA(char **dst, const char *src)
  * length incl. NUL when dst is NULL or n == 0 (Win7+/Win11 26100 also NUL-terminates dst on n == 0) */
 static WINAPI int tt_Str_GetPtrW(const WCHAR *src, WCHAR *dst, int n)
 {
+    const WCHAR nul = 0;
     if (!src) {
-        if (dst && n >= 0 && tt_mem_writable(dst, sizeof(WCHAR))) dst[0] = 0;
+        if (dst && n >= 0 && tt_mem_writable(dst, sizeof(WCHAR))) (void)tt_poke_copy_raw(dst, &nul, sizeof(nul));
         return 0;
     }
     size_t slen = 0;
-    if (!tt_safe_wcsnlen(src, 0x1000000, &slen)) {
-        if (dst && n >= 0 && tt_mem_writable(dst, sizeof(WCHAR))) dst[0] = 0;
+    if (!tt_safe_cwcsnlen(src, SIZE_MAX / sizeof(WCHAR), &slen)) {
+        if (dst && n >= 0 && tt_mem_writable(dst, sizeof(WCHAR))) (void)tt_poke_copy_raw(dst, &nul, sizeof(nul));
         return 0;
     }
-    if (!dst) return (int)slen + 1;
+    if (!dst) return slen < (size_t)INT_MAX ? (int)slen + 1 : 0;
     if (n == 0) {
-        if (tt_mem_writable(dst, sizeof(WCHAR))) dst[0] = 0;
-        return (int)slen + 1;
+        if (tt_mem_writable(dst, sizeof(WCHAR))) (void)tt_poke_copy_raw(dst, &nul, sizeof(nul));
+        return slen < (size_t)INT_MAX ? (int)slen + 1 : 0;
     }
     if (n < 0) return 0;
     size_t copy = slen < (size_t)(n - 1) ? slen : (size_t)(n - 1);
     if (!tt_mem_writable(dst, (copy + 1) * sizeof(WCHAR))) return 0;
-    if (copy) memcpy(dst, src, copy * sizeof(WCHAR));
-    dst[copy] = 0;
+    if (copy && dst != src && !tt_poke_copy_raw(dst, src, copy * sizeof(WCHAR))) return 0;
+    if (!tt_poke_copy_raw(dst + copy, &nul, sizeof(nul))) return 0;
     return (int)copy + 1;
 }
 static WINAPI int tt_Str_GetPtrA(const char *src, char *dst, int n)
 {
+    const char nul = 0;
     if (!src) {
-        if (dst && n >= 0 && tt_mem_writable(dst, 1)) dst[0] = 0;
+        if (dst && n >= 0 && tt_mem_writable(dst, 1)) (void)tt_poke_copy_raw(dst, &nul, sizeof(nul));
         return 0;
     }
     size_t slen = 0;
-    if (!tt_safe_cstrnlen(src, 0x1000000, &slen)) {
-        if (dst && n >= 0 && tt_mem_writable(dst, 1)) dst[0] = 0;
+    if (!tt_safe_cstrnlen(src, SIZE_MAX, &slen)) {
+        if (dst && n >= 0 && tt_mem_writable(dst, 1)) (void)tt_poke_copy_raw(dst, &nul, sizeof(nul));
         return 0;
     }
-    if (!dst) return (int)slen + 1;
+    if (!dst) return slen < (size_t)INT_MAX ? (int)slen + 1 : 0;
     if (n == 0) {
-        if (tt_mem_writable(dst, 1)) dst[0] = 0;
-        return (int)slen + 1;
+        if (tt_mem_writable(dst, 1)) (void)tt_poke_copy_raw(dst, &nul, sizeof(nul));
+        return slen < (size_t)INT_MAX ? (int)slen + 1 : 0;
     }
     if (n < 0) return 0;
     size_t copy = slen < (size_t)(n - 1) ? slen : (size_t)(n - 1);
     if (!tt_mem_writable(dst, copy + 1)) return 0;
-    if (copy) memcpy(dst, src, copy);
-    dst[copy] = 0;
+    if (copy && dst != src && !tt_poke_copy_raw(dst, src, copy)) return 0;
+    if (!tt_poke_copy_raw(dst + copy, &nul, sizeof(nul))) return 0;
     return (int)copy + 1;
 }
 

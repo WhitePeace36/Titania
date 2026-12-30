@@ -39,6 +39,7 @@
 #include <math.h>
 #include <string>
 #include <algorithm>
+#include <atomic>
 #include <new>
 #define U_SHOW_CPLUSPLUS_API 0
 #define U_HIDE_OBSOLETE_UTF_OLD_H 1
@@ -185,17 +186,34 @@ HRESULT dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len
     return S_OK;
 }
 namespace {
-std::string locale_at(IDWriteTextAnalysisSource *src, UINT32 pos)
+/* Read guest BCP-47 locale tag at pos into stack buffer `out[cap]` without heap allocs on ASCII tags. */
+size_t locale_tag_at(IDWriteTextAnalysisSource *src, UINT32 pos, char *out, size_t cap)
 {
+    if (!cap) return 0;
+    out[0] = 0;
     const WCHAR *l = NULL; UINT32 n = 0;
     HRESULT hr;
     { tt::CallOut app; hr = src->GetLocaleName(pos, &n, &l); }
-    if (hr || !l) return std::string();
-    std::u16string u;
-    if (!tt_read_guest_wstr(l, u, 256) || u.empty()) return std::string();
-    std::string r;
-    u16_to_utf8_into(u, r);
-    return r;
+    if (hr || !l) return 0;
+    size_t wlen = 0;
+    if (!tt_safe_cwcsnlen(l, 256, &wlen) || !wlen) return 0;
+    WCHAR wbuf[256];
+    if (!tt_peek_copy(wbuf, l, wlen * sizeof(WCHAR))) return 0;
+    size_t o = 0;
+    for (size_t i = 0; i < wlen; i++) {
+        if (wbuf[i] >= 0x80) {
+            std::u16string u(reinterpret_cast<const char16_t *>(wbuf), wlen);
+            std::string r;
+            u16_to_utf8_into(u, r);
+            if (r.size() >= cap) return 0;
+            memcpy(out, r.data(), r.size() + 1);
+            return r.size();
+        }
+        if (o + 1 >= cap) return 0;
+        out[o++] = (char)wbuf[i];
+    }
+    out[o] = 0;
+    return o;
 }
 /* ICU's form of a locale name ("en-US" -> "en_US") */
 std::string icu_locale(const std::string &tag)
@@ -398,7 +416,8 @@ struct PlaceState {
 struct CacheEntry { FaceData *face = nullptr; uint64_t key = 0; std::shared_ptr<FaceData> keep; std::shared_ptr<const Shaped> s; };
 struct DigitMemo { uint64_t key = 0; char16_t zero = 0; };
 struct LineBreakSlot {
-    std::string loc;
+    char tag[128] = {};
+    uint8_t tag_len = 0;
     UBreakIterator *bi = nullptr;
 };
 struct ThreadShapeCache {
@@ -558,9 +577,16 @@ namespace {
  * was ended does not go on) */
 HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
 {
-    UErrorCode nerr = U_ZERO_ERROR;
-    const UNormalizer2 *nfc = unorm2_getNFCInstance(&nerr);
-    if (U_FAILURE(nerr)) nfc = nullptr;
+    static std::atomic<const UNormalizer2 *> s_nfc{nullptr};
+    const UNormalizer2 *nfc = s_nfc.load(std::memory_order_acquire);
+    if (!nfc) {
+        UErrorCode nerr = U_ZERO_ERROR;
+        const UNormalizer2 *inst = unorm2_getNFCInstance(&nerr);
+        if (U_SUCCESS(nerr) && inst) {
+            s_nfc.store(inst, std::memory_order_release);
+            nfc = inst;
+        }
+    }
     tt::BoxVec<UINT32> cps_b, at_b;
     if (!cps_b.v || !at_b.v) return E_OUTOFMEMORY;
     std::vector<UINT32> &cps = *cps_b.v;
@@ -569,7 +595,7 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
         UINT32 s = i; UChar32 c;
         U16_NEXT(a.text, i, a.len, c);
         if (a.rtl && u_isMirrored(c)) c = u_charMirror(c);
-        if (nfc && !cps.empty() && u_getCombiningClass(c) != 0) {
+        if (nfc && c >= 0x0300 && !cps.empty() && u_getCombiningClass(c) != 0) {
             UChar32 comp = unorm2_composePair(nfc, (UChar32)cps.back(), c);
             if (comp >= 0) {
                 UINT32 ucomp = (UINT32)comp;
@@ -1043,67 +1069,119 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         return FAILED(hr) ? hr : S_OK;
     }
 
-    static bool compute_line_breakpoints(const char16_t *t, UINT32 n, std::string &loc, DWRITE_LINE_BREAKPOINT_ *bp)
+    static bool compute_line_breakpoints(const char16_t *t, UINT32 n, const char *tag, size_t tag_len, DWRITE_LINE_BREAKPOINT_ *bp)
     {
+        bool plain_ascii_words = true;
         for (UINT32 i = 0; i < n; i++) {
-            UChar32 c = t[i];
-            if (U16_IS_LEAD(t[i]) && i + 1 < n && U16_IS_TRAIL(t[i + 1])) c = U16_GET_SUPPLEMENTARY(t[i], t[i + 1]);
-            else if (U16_IS_TRAIL(t[i]) && i && U16_IS_LEAD(t[i - 1])) c = U16_GET_SUPPLEMENTARY(t[i - 1], t[i]);
+            char16_t u = t[i];
             bp[i] = {};
             bp[i].breakConditionBefore = DWRITE_BREAK_MAY_NOT;   /* the first character too, as on Windows */
             bp[i].breakConditionAfter = DWRITE_BREAK_MAY_NOT;
-            bp[i].isWhitespace = u_hasBinaryProperty(c, UCHAR_WHITE_SPACE);   /* no-break spaces too (Win11) */
-            bp[i].isSoftHyphen = c == 0xAD;
+            if (u < 0x80) {
+                if (u == u' ') {
+                    bp[i].isWhitespace = 1;
+                } else if ((u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z') || (u >= u'0' && u <= u'9')) {
+                    /* plain ASCII word char */
+                } else {
+                    bp[i].isWhitespace = (u >= 0x09 && u <= 0x0D);
+                    plain_ascii_words = false;
+                }
+            } else {
+                plain_ascii_words = false;
+                UChar32 c = u;
+                if (U16_IS_LEAD(u) && i + 1 < n && U16_IS_TRAIL(t[i + 1])) c = U16_GET_SUPPLEMENTARY(u, t[i + 1]);
+                else if (U16_IS_TRAIL(u) && i && U16_IS_LEAD(t[i - 1])) c = U16_GET_SUPPLEMENTARY(t[i - 1], u);
+                bp[i].isWhitespace = u_hasBinaryProperty(c, UCHAR_WHITE_SPACE);   /* no-break spaces too (Win11) */
+                bp[i].isSoftHyphen = (c == 0xAD);
+            }
+        }
+        /* Pure [A-Za-z0-9 ] has locale-invariant UAX #14 breaks: SP ÷ alnum, X x SP, and CAN at end of text. */
+        if (plain_ascii_words) {
+            for (UINT32 i = 0; i + 1 < n; i++) {
+                if (t[i] == u' ' && t[i + 1] != u' ') {
+                    bp[i].breakConditionAfter = DWRITE_BREAK_CAN;
+                    bp[i + 1].breakConditionBefore = DWRITE_BREAK_CAN;
+                }
+            }
+            bp[n - 1].breakConditionAfter = DWRITE_BREAK_CAN;
+            return true;
         }
         ThreadShapeCache *tc = thread_shape_cache();
+        LineBreakSlot *hit_slot = nullptr;
         UBreakIterator *bi = nullptr;
         UErrorCode err = U_ZERO_ERROR;
-        if (tc) {
+        bool cacheable = tc && tag_len < sizeof(LineBreakSlot::tag);
+        if (cacheable) {
             for (LineBreakSlot &s : tc->line_bi) {
-                if (s.bi && s.loc == loc) {
+                if (s.bi && s.tag_len == tag_len && (tag_len == 0 || memcmp(s.tag, tag, tag_len) == 0)) {
+                    hit_slot = &s;
                     bi = s.bi;
-                    s.bi = nullptr;
                     break;
                 }
             }
         }
         if (bi) {
             ubrk_setText(bi, (const UChar *)t, (int32_t)n, &err);
+            if (U_FAILURE(err)) {
+                ubrk_close(bi);
+                hit_slot->bi = nullptr;
+                return false;
+            }
         } else {
-            bi = ubrk_open(UBRK_LINE, loc.c_str(), (const UChar *)t, (int32_t)n, &err);
-        }
-        if (U_FAILURE(err) || !bi) {
-            if (bi) ubrk_close(bi);
-            return false;
+            char icu_buf[ULOC_FULLNAME_CAPACITY];
+            const char *icu_loc = "";
+            if (tag_len) {
+                UErrorCode lerr = U_ZERO_ERROR;
+                int32_t parsed = 0;
+                uloc_forLanguageTag(tag, icu_buf, sizeof icu_buf, &parsed, &lerr);
+                if (U_SUCCESS(lerr)) icu_loc = icu_buf;
+            }
+            bi = ubrk_open(UBRK_LINE, icu_loc, (const UChar *)t, (int32_t)n, &err);
+            if (U_FAILURE(err) || !bi) {
+                if (bi) ubrk_close(bi);
+                return false;
+            }
         }
         for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) {
             int cond = ubrk_getRuleStatus(bi) >= UBRK_LINE_HARD ? DWRITE_BREAK_MUST : DWRITE_BREAK_CAN;
             bp[b - 1].breakConditionAfter = cond;
             if ((UINT32)b < n) bp[b].breakConditionBefore = cond;
         }
-        static const UChar kEmptyText = 0;
-        UErrorCode ce = U_ZERO_ERROR;
-        ubrk_setText(bi, &kEmptyText, 0, &ce);
-        if (U_SUCCESS(ce) && tc) {
-            LineBreakSlot *dst = nullptr;
-            for (LineBreakSlot &s : tc->line_bi) {
-                if (!s.bi) { dst = &s; break; }
+        if (!hit_slot) {
+            if (cacheable) {
+                LineBreakSlot *dst = nullptr;
+                for (LineBreakSlot &s : tc->line_bi) {
+                    if (!s.bi) { dst = &s; break; }
+                }
+                if (!dst) {
+                    dst = &tc->line_bi[tc->line_bi_next++ % ThreadShapeCache::kLineBreakSlots];
+                    if (dst->bi) { ubrk_close(dst->bi); dst->bi = nullptr; }
+                }
+                if (tag_len) memcpy(dst->tag, tag, tag_len);
+                dst->tag[tag_len] = 0;
+                dst->tag_len = (uint8_t)tag_len;
+                dst->bi = bi;
+            } else {
+                ubrk_close(bi);
             }
-            if (!dst) {
-                dst = &tc->line_bi[tc->line_bi_next++ % ThreadShapeCache::kLineBreakSlots];
-                if (dst->bi) { ubrk_close(dst->bi); dst->bi = nullptr; }
-            }
-            dst->loc = std::move(loc);
-            dst->bi = bi;
-        } else {
-            ubrk_close(bi);
         }
         /* Win11 DirectWrite uses pre-Unicode-13 LB30: (AL | HL | NU) x OP including East Asian OP (e.g. U+300C). */
         for (UINT32 i = 0; i + 1 < n; i++) {
             if (bp[i].breakConditionAfter != DWRITE_BREAK_CAN) continue;
-            int lb0 = u_getIntPropertyValue((UChar32)t[i], UCHAR_LINE_BREAK);
-            int lb1 = u_getIntPropertyValue((UChar32)t[i + 1], UCHAR_LINE_BREAK);
-            if ((lb0 == U_LB_ALPHABETIC || lb0 == U_LB_HEBREW_LETTER || lb0 == U_LB_NUMERIC) && lb1 == U_LB_OPEN_PUNCTUATION) {
+            char16_t c1 = t[i + 1];
+            if (c1 < 0x80) {
+                if (c1 != u'(' && c1 != u'[' && c1 != u'{') continue;
+            } else if (u_getIntPropertyValue((UChar32)c1, UCHAR_LINE_BREAK) != U_LB_OPEN_PUNCTUATION) {
+                continue;
+            }
+            char16_t c0 = t[i];
+            if (c0 == u' ' || c0 == u'\t' || c0 == u'-' || c0 == u'/') continue;
+            bool is_al_hl_nu = (c0 >= u'0' && c0 <= u'9') || (c0 >= u'A' && c0 <= u'Z') || (c0 >= u'a' && c0 <= u'z');
+            if (!is_al_hl_nu) {
+                int lb0 = u_getIntPropertyValue((UChar32)c0, UCHAR_LINE_BREAK);
+                is_al_hl_nu = (lb0 == U_LB_ALPHABETIC || lb0 == U_LB_HEBREW_LETTER || lb0 == U_LB_NUMERIC);
+            }
+            if (is_al_hl_nu) {
                 bp[i].breakConditionAfter = DWRITE_BREAK_MAY_NOT;
                 bp[i + 1].breakConditionBefore = DWRITE_BREAK_MAY_NOT;
             }
@@ -1136,8 +1214,9 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             if (!n) return S_OK;
             DWRITE_LINE_BREAKPOINT_ bp[kLineSbo];
             {
-                std::string loc = icu_locale(locale_at(src, pos));
-                if (!compute_line_breakpoints(sbuf, n, loc, bp)) return E_FAIL;
+                char tag[128];
+                size_t tag_len = locale_tag_at(src, pos, tag, sizeof tag);
+                if (!compute_line_breakpoints(sbuf, n, tag, tag_len, bp)) return E_FAIL;
             }
             /* Windows: an edge of the range with more text beyond it has no condition of its own */
             if (pos) bp[0].breakConditionBefore = DWRITE_BREAK_NEUTRAL;
@@ -1174,9 +1253,9 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         }
         tt::UnwindUndo bp_undo(bp_heap, [](void *p) { if (p) tt_heap_free(p); });
         {
-            std::string loc = icu_locale(locale_at(src, pos));
-            if (!compute_line_breakpoints(t, n, loc, bp)) {
-                loc.clear(); loc.shrink_to_fit();
+            char tag[128];
+            size_t tag_len = locale_tag_at(src, pos, tag, sizeof tag);
+            if (!compute_line_breakpoints(t, n, tag, tag_len, bp)) {
                 bp_undo.end(); if (bp_heap) tt_heap_free(bp_heap);
                 tb_undo.end(); delete tb;
                 return E_FAIL;
@@ -1602,7 +1681,8 @@ HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL 
     /* NONE ignores the locale (NULL and unknown tags are valid on Windows) */
     if (method != 2 /* NONE */ && !loc.empty()) {
         typedef BOOL (WINAPI *ivln_t)(const WCHAR *);
-        auto ivln = (ivln_t)tt_builtin_lookup("kernel32", "IsValidLocaleName");
+        static void *s_ivln = nullptr;
+        auto ivln = (ivln_t)tt_cached_builtin(&s_ivln, "kernel32", "IsValidLocaleName");
         if (ivln && !ivln((const WCHAR *)loc.c_str())) return E_INVALIDARG;
     }
     std::string tag = loc.empty() ? std::string() : utf8((const WCHAR *)loc.c_str());

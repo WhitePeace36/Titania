@@ -29,6 +29,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/sent_text.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -48,16 +49,19 @@ std::u16string lv_text_in(const void *p, bool ansi)
     if (!p || p == LPSTR_TEXTCALLBACK_) return u"";
     size_t n = 0;
     if (!ansi) {
-        if (!tt_safe_cwcsnlen((const WCHAR *)p, 1u << 20, &n)) return u"";
-        std::u16string out(n, 0);
-        if (n && !tt_peek_copy(out.data(), p, n * sizeof(WCHAR))) return u"";
+        if (!tt_safe_cwcsnlen((const WCHAR *)p, SIZE_MAX / sizeof(WCHAR), &n)) return u"";
+        std::u16string out;
+        size_t bytes = 0;
+        if (n && (!tt::checked_mul(n, sizeof(WCHAR), &bytes) || !tt::try_str_reset_resize(out, n) || !tt_peek_copy(&out[0], p, bytes)))
+            return u"";
         return out;
     }
-    if (!tt_safe_cstrnlen((const char *)p, 1u << 20, &n)) return u"";
-    std::string a(n, 0);
-    if (n && !tt_peek_copy(a.data(), p, n)) return u"";
-    tt::A16 w(a.c_str());
-    return w.c_str() ? std::u16string((const char16_t *)w.c_str()) : u"";
+    if (!tt_safe_cstrnlen((const char *)p, SIZE_MAX, &n)) return u"";
+    std::string a;
+    if (n && (!tt::try_str_reset_resize(a, n) || !tt_peek_copy(&a[0], p, n))) return u"";
+    std::u16string out;
+    if (!a.empty() && !tt_acp_to_u16(a, out)) return u"";
+    return out;
 }
 int lv_text_out(const std::u16string &s, void *buf, int n, bool ansi)
 {

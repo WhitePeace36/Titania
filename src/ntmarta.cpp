@@ -5,6 +5,7 @@
  * (50 exports, exact Win11 26100 i386/x64 ABI parity).
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
@@ -452,17 +453,18 @@ static bool sid_bytes_equal(const void *a, const void *b)
 
 static bool resolve_trustee_to_sid(const void *trustee, HeapBuf<BYTE> &out_sid)
 {
-    if (!trustee || !tt_mem_readable(trustee, sizeof(TRUSTEE_W_M_))) return false;
+    if (!trustee) return false;
     TRUSTEE_W_M_ tr = {};
-    memcpy(&tr, trustee, sizeof(tr));
+    if (!tt_peek_copy(&tr, trustee, sizeof(tr))) return false;
     if (tr.TrusteeForm == 0 /* TRUSTEE_IS_SID */) {
-        if (!tr.ptstrName || !tt_mem_readable(tr.ptstrName, 8)) return false;
-        BYTE hdr[8];
-        memcpy(hdr, tr.ptstrName, 8);
+        if (!tr.ptstrName) return false;
+        BYTE hdr[8] = {};
+        if (!tt_peek_copy(hdr, tr.ptstrName, sizeof(hdr))) return false;
         if (hdr[0] != 1 || hdr[1] > 15) return false;
         size_t slen = 8u + (size_t)hdr[1] * 4u;
-        if (!tt_mem_readable(tr.ptstrName, slen) || !out_sid.alloc(slen)) return false;
-        memcpy(out_sid.p, tr.ptstrName, slen);
+        if (!out_sid.alloc(slen)) return false;
+        if (!tt_peek_copy(out_sid.p, tr.ptstrName, slen)) return false;
+        if (out_sid.p[0] != 1 || out_sid.p[1] != hdr[1]) return false;
         return tt_sid_valid(out_sid.p);
     }
     if (tr.TrusteeForm == 1 /* TRUSTEE_IS_NAME */) {

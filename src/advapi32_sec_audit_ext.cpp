@@ -292,6 +292,133 @@ static_assert(sizeof(INHERITED_FROM_S_<char>) == (TT_64 ? 16 : 8), "INHERITED_FR
 
 /* ================================================================== 1. AccessCheckByType*AuditAlarm* */
 
+static bool peek_sid_snap(const void *sid, BYTE out[68], NTSTATUS *pst)
+{
+    if (pst) *pst = 0;
+    if (!sid) return false;
+    if (pst && !tt_probe_read_range(sid, 8, pst)) return false;
+    BYTE hdr[8] = {};
+    if (!tt_peek_copy(hdr, sid, sizeof hdr)) {
+        if (pst) *pst = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    if (hdr[0] != 1u || hdr[1] > 15u) return false;
+    size_t len = 8u + 4u * (size_t)hdr[1];
+    if (pst && !tt_probe_read_range(sid, len, pst)) return false;
+    if (!tt_peek_copy(out, sid, len)) {
+        if (pst) *pst = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    if (len < 68) memset(out + len, 0, 68 - len);
+    if (out[0] != 1u || out[1] != hdr[1] || !sid_valid(out)) return false;
+    return true;
+}
+
+static bool peek_acl_snap(const ACL_ *acl, std::vector<BYTE> &out, NTSTATUS *pst = nullptr)
+{
+    out.clear();
+    if (pst) *pst = 0;
+    if (!acl) return false;
+    if (pst && !tt_probe_read_range(acl, sizeof(ACL_), pst)) return false;
+    ACL_ h{};
+    if (!tt_peek_copy(&h, acl, sizeof h)) {
+        if (pst) *pst = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    if (h.AclSize < sizeof h) return false;
+    if (pst && !tt_probe_read_range(acl, h.AclSize, pst)) return false;
+    if (!tt::try_vec_grow(out, h.AclSize)) {
+        if (pst) *pst = (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
+        return false;
+    }
+    out.resize(h.AclSize);
+    if (!tt_peek_copy(out.data(), acl, h.AclSize)) {
+        out.clear();
+        if (pst) *pst = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    memcpy(out.data(), &h, sizeof h);
+    if (!acl_ok(reinterpret_cast<const ACL_ *>(out.data()), h)) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+static bool peek_sd_read(const void *sd, NTSTATUS *status)
+{
+    if (status) *status = 0;
+    if (!tt_probe_read_range(sd, 4, status)) return false;
+    DWORD hdr = 0;
+    if (!tt_peek_copy(&hdr, sd, sizeof hdr)) {
+        if (status) *status = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    const BYTE rev = (BYTE)hdr;
+    const WORD ctrl = (WORD)(hdr >> 16);
+    auto check_part = [&](const void *part, int i) -> bool {
+        if (i < 2) {
+            if (!tt_probe_read_range(part, 8, status)) return false;
+            BYTE sh[2] = {};
+            if (!tt_peek_copy(sh, part, sizeof sh)) {
+                if (status) *status = STATUS_ACCESS_VIOLATION;
+                return false;
+            }
+            if (sh[0] == 1u && sh[1] <= 15u && !tt_probe_read_range(part, 8u + 4u * (size_t)sh[1], status))
+                return false;
+            return true;
+        }
+        if (!tt_probe_read_range(part, 8, status)) return false;
+        WORD sz = 0;
+        if (!tt_peek_copy(&sz, (const BYTE *)part + 2, sizeof sz)) {
+            if (status) *status = STATUS_ACCESS_VIOLATION;
+            return false;
+        }
+        if (sz >= 8u && !tt_probe_read_range(part, sz, status)) return false;
+        return true;
+    };
+    if (ctrl & SE_SELF_RELATIVE_) {
+        if (!tt_probe_read_range(sd, 20, status)) return false;
+        if (rev != 1u) return true;
+        DWORD off[4] = {};
+        if (!tt_peek_copy(off, (const BYTE *)sd + 4, sizeof off)) {
+            if (status) *status = STATUS_ACCESS_VIOLATION;
+            return false;
+        }
+        for (int i = 0; i < 4; i++)
+            if (off[i] && (off[i] < 20u || (off[i] & 3u))) return true;
+        const uintptr_t base = (uintptr_t)sd;
+        const uintptr_t umax = tt_probe_user_max();
+        for (int i = 0; i < 4; i++) {
+            if (!off[i]) continue;
+            if (i == 2 && !(ctrl & SE_SACL_PRESENT_)) continue;
+            if (i == 3 && !(ctrl & SE_DACL_PRESENT_)) continue;
+            if ((uintptr_t)off[i] > umax - base) {
+                if (status) *status = STATUS_ACCESS_VIOLATION;
+                return false;
+            }
+            if (!check_part((const BYTE *)sd + off[i], i)) return false;
+        }
+        return true;
+    }
+    constexpr size_t abs_sz = TT_64 ? 40 : 20;
+    constexpr size_t ptr_off = TT_64 ? 8 : 4;
+    if (!tt_probe_read_range(sd, abs_sz, status)) return false;
+    if (rev != 1u) return true;
+    const void *ptrs[4] = {};
+    if (!tt_peek_copy(ptrs, (const BYTE *)sd + ptr_off, sizeof ptrs)) {
+        if (status) *status = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (!ptrs[i]) continue;
+        if (i == 2 && !(ctrl & SE_SACL_PRESENT_)) continue;
+        if (i == 3 && !(ctrl & SE_DACL_PRESENT_)) continue;
+        if (!check_part(ptrs[i], i)) return false;
+    }
+    return true;
+}
+
 static bool probe_optional_wstr(const WCHAR *s, size_t) { size_t n = 0; return !s || tt_peek_len(s, &n); }
 static bool probe_optional_astr(const char *s, size_t) { size_t n = 0; return !s || tt_peek_len(s, &n); }
 
@@ -323,17 +450,15 @@ static BOOL access_check_by_type_audit_alarm_impl(const SD_ *sd, void *self_sid,
     *access_status = FALSE;
 
     NTSTATUS pst = 0;
-    if (!sd || !probe_sd_read(sd, &pst)) {
+    if (!sd || !peek_sd_read(sd, &pst)) {
         if (sd) tt_set_last_nt_error(pst); else tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
     if (self_sid) {
-        if (!probe_sid_read(self_sid, &pst)) {
-            tt_set_last_nt_error(pst);
-            return FALSE;
-        }
-        if (!sid_valid(self_sid)) {
-            tt_set_last_error(ERR_INVALID_SID_);
+        BYTE sid_snap[68];
+        if (!peek_sid_snap(self_sid, sid_snap, &pst)) {
+            if (pst) tt_set_last_nt_error(pst);
+            else tt_set_last_error(ERR_INVALID_SID_);
             return FALSE;
         }
     }
@@ -415,12 +540,10 @@ static BOOL access_check_by_type_rl_audit_impl(HANDLE tok_h,
     }
     if (self_sid) {
         NTSTATUS pst = 0;
-        if (!probe_sid_read(self_sid, &pst)) {
-            tt_set_last_nt_error(pst);
-            return FALSE;
-        }
-        if (!sid_valid(self_sid)) {
-            tt_set_last_error(ERR_INVALID_SID_);
+        BYTE sid_snap[68];
+        if (!peek_sid_snap(self_sid, sid_snap, &pst)) {
+            if (pst) tt_set_last_nt_error(pst);
+            else tt_set_last_error(ERR_INVALID_SID_);
             return FALSE;
         }
     }
@@ -728,7 +851,7 @@ static WINAPI BOOLEAN tt_AuditSetGlobalSaclA(const char *obj_type, ACL_ *p_acl)
     std::vector<BYTE> acl_snap;
     if (p_acl) {
         NTSTATUS pst = 0;
-        if (!acl_copy(acl_snap, p_acl, &pst)) {
+        if (!peek_acl_snap(p_acl, acl_snap, &pst)) {
             if (pst) tt_set_last_nt_error(pst);
             else tt_set_last_error(ERR_INVALID_ACL_);
             return FALSE;
@@ -761,8 +884,11 @@ static WINAPI DWORD tt_SetSecurityDescriptorRMControl(SD_ *sd, const BYTE *rm_ct
     SaveLastError sle;
     if (!sd || !tt_mem_writable(sd, 20 /* sizeof(SECURITY_DESCRIPTOR_RELATIVE) */))
         return ERR_INVALID_PARAMETER_;
-    if (sd->Revision != 1) return ERR_UNKNOWN_REVISION_;
-    if (rm_ctrl && !tt_mem_readable(rm_ctrl, sizeof(*rm_ctrl)))
+    BYTE rev = 0;
+    if (!tt_peek_copy(&rev, &sd->Revision, sizeof rev)) return ERR_INVALID_PARAMETER_;
+    if (rev != 1) return ERR_UNKNOWN_REVISION_;
+    BYTE rm_tmp = 0;
+    if (rm_ctrl && !tt_peek_copy(&rm_tmp, rm_ctrl, sizeof rm_tmp))
         return ERR_INVALID_PARAMETER_;
     typedef void (WINAPI *rtl_t)(SD_ *, const BYTE *);
     auto fn = lookup_api<rtl_t>("ntdll", "RtlSetSecurityDescriptorRMControl");
@@ -885,8 +1011,8 @@ static bool probe_optional_sid(const void *sid)
 {
     if (!sid) return true;
     NTSTATUS pst = 0;
-    sid_buf sb;
-    if (!sid_copy(sb, sid, &pst)) {
+    BYTE sid_snap[68];
+    if (!peek_sid_snap(sid, sid_snap, &pst)) {
         if (pst) tt_set_last_nt_error(pst);
         else tt_set_last_error(ERR_INVALID_SID_);
         return false;
@@ -900,7 +1026,7 @@ static WINAPI BOOL tt_ConvertSDToStringSDDomainW(const void *dom_sid, const void
 {
     if (!probe_optional_sid(dom_sid) || !probe_optional_sid(root_sid)) return FALSE;
     NTSTATUS pst = 0;
-    if (!sd || !probe_sd_read(sd, &pst)) {
+    if (!sd || !peek_sd_read(sd, &pst)) {
         if (sd) tt_set_last_nt_error(pst); else tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -924,7 +1050,7 @@ static WINAPI BOOL tt_ConvertSDToStringSDRootDomainA(const void *root_sid, const
 {
     if (!probe_optional_sid(root_sid)) return FALSE;
     NTSTATUS pst = 0;
-    if (!sd || !probe_sd_read(sd, &pst)) {
+    if (!sd || !peek_sd_read(sd, &pst)) {
         if (sd) tt_set_last_nt_error(pst); else tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -1010,7 +1136,7 @@ static bool resolve_trustee_sid(const T *t, sid_buf &out)
     if (!tr.ptstrName) return false;
     if (tr.TrusteeForm == 0 /* TRUSTEE_IS_SID */) {
         NTSTATUS pst = 0;
-        return sid_copy(out, tr.ptstrName, &pst);
+        return peek_sid_snap(tr.ptstrName, out.b, &pst);
     }
     if (tr.TrusteeForm == 3 /* TRUSTEE_IS_OBJECTS_AND_SID */) {
         OBJECTS_AND_SID_S_ os = {};
@@ -1018,7 +1144,7 @@ static bool resolve_trustee_sid(const T *t, sid_buf &out)
             !tt_probe_peek_copy(&os, tr.ptstrName, sizeof os))
             return false;
         NTSTATUS pst = 0;
-        return sid_copy(out, os.pSid, &pst);
+        return peek_sid_snap(os.pSid, out.b, &pst);
     }
     const C *name = nullptr;
     if (tr.TrusteeForm == 1 /* TRUSTEE_IS_NAME */) {
@@ -1139,22 +1265,23 @@ static DWORD get_inheritance_source_impl(const C *obj_name, int obj_type, DWORD 
             return ERR_INVALID_PARAMETER_;
         path_u16 = tt_acp_to_u16(a);
     }
-    if (!mapping || !tt_mem_readable(mapping, sizeof(*mapping))) return ERR_INVALID_PARAMETER_;
+    GENERIC_MAPPING_ map_snap{};
+    if (!mapping || !tt_peek_copy(&map_snap, mapping, sizeof map_snap)) return ERR_INVALID_PARAMETER_;
     if (guid_count > 0) {
         size_t gbytes = 0;
-        if (!class_guids || !tt::checked_mul((size_t)guid_count, sizeof(GUID_S_ *), &gbytes) ||
-            !tt_mem_readable(class_guids, gbytes))
+        if (!class_guids || !tt::checked_mul((size_t)guid_count, sizeof(GUID_S_ *), &gbytes))
             return ERR_INVALID_PARAMETER_;
         for (DWORD i = 0; i < guid_count; i++) {
             GUID_S_ *gp = nullptr;
-            memcpy(&gp, &class_guids[i], sizeof gp);
-            if (!gp || !tt_mem_readable(gp, sizeof(GUID_S_))) return ERR_INVALID_PARAMETER_;
+            GUID_S_ gtmp{};
+            if (!tt_peek_copy(&gp, &class_guids[i], sizeof gp) || !gp || !tt_peek_copy(&gtmp, gp, sizeof gtmp))
+                return ERR_INVALID_PARAMETER_;
         }
     }
     NTSTATUS pst = 0;
     if (!acl) return ERR_INVALID_PARAMETER_;
     std::vector<BYTE> acl_snap;
-    if (!acl_copy(acl_snap, acl, &pst)) return pst ? ntstatus_to_win32_sec(pst) : ERR_INVALID_ACL_;
+    if (!peek_acl_snap(acl, acl_snap, &pst)) return pst ? ntstatus_to_win32_sec(pst) : ERR_INVALID_ACL_;
     const ACL_ *sacl = reinterpret_cast<const ACL_ *>(acl_snap.data());
 
     WORD ace_cnt = sacl->AceCount;
@@ -1184,10 +1311,7 @@ static DWORD get_inheritance_source_impl(const C *obj_name, int obj_type, DWORD 
                      nullptr, nullptr, (query_bit == DACL_SEC_INFO_) ? &d : nullptr,
                      (query_bit == SACL_SEC_INFO_) ? &s : nullptr, &sd) == 0) {
                 const ACL_ *pa = (const ACL_ *)((query_bit == DACL_SEC_INFO_) ? d : s);
-                if (pa && acl_ok(pa)) {
-                    anc.acl_bytes.assign(reinterpret_cast<const BYTE *>(pa),
-                                         reinterpret_cast<const BYTE *>(pa) + pa->AclSize);
-                }
+                if (pa) (void)peek_acl_snap(pa, anc.acl_bytes);
                 if (sd) tt_heap_free(sd);
             }
         }
@@ -1292,19 +1416,19 @@ static DWORD probe_tree_inputs(const char *obj_name, DWORD sec_info, void *owner
     if (!safe_read_astr(obj_name, 0, a) || a.empty()) return ERR_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
     if ((sec_info & OWNER_SEC_INFO_) && owner) {
-        if (!sid_copy(snap.owner, owner, &pst)) return ERR_INVALID_SID_;
+        if (!peek_sid_snap(owner, snap.owner.b, &pst)) return ERR_INVALID_SID_;
         snap.has_owner = true;
     }
     if ((sec_info & GROUP_SEC_INFO_) && group) {
-        if (!sid_copy(snap.group, group, &pst)) return ERR_INVALID_SID_;
+        if (!peek_sid_snap(group, snap.group.b, &pst)) return ERR_INVALID_SID_;
         snap.has_group = true;
     }
     if ((sec_info & DACL_SEC_INFO_) && dacl) {
-        if (!acl_copy(snap.dacl, dacl, &pst)) return ERR_INVALID_ACL_;
+        if (!peek_acl_snap(dacl, snap.dacl, &pst)) return ERR_INVALID_ACL_;
         snap.has_dacl = true;
     }
     if ((sec_info & SACL_SEC_INFO_) && sacl) {
-        if (!acl_copy(snap.sacl, sacl, &pst)) return ERR_INVALID_ACL_;
+        if (!peek_acl_snap(sacl, snap.sacl, &pst)) return ERR_INVALID_ACL_;
         snap.has_sacl = true;
     }
     wname_out = tt_acp_to_u16(a);
@@ -2504,8 +2628,8 @@ static WINAPI DWORD tt_GetMangledSiteSid(const void *sid, ULONG cch_buf, WCHAR *
     SaveLastError sle;
     NTSTATUS pst = 0;
     if (!sid) return ERR_INVALID_PARAMETER_;
-    sid_buf sb;
-    if (!sid_copy(sb, sid, &pst)) return pst ? ntstatus_to_win32_sec(pst) : ERR_INVALID_SID_;
+    sid_buf sb{};
+    if (!peek_sid_snap(sid, sb.b, &pst)) return pst ? ntstatus_to_win32_sec(pst) : ERR_INVALID_SID_;
     char *s = sid_string(sb.b);
     if (!s) return ERR_INVALID_SID_;
     std::string mangled(s);

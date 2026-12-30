@@ -200,14 +200,19 @@ static WINAPI LONG tt_TabbedTextOutA(HDC dc, int x, int y, LPCSTR s, int n, int 
     int slen = n;
     if (slen < 0) {
         size_t l = 0;
-        if (!tt_safe_cstrnlen(s, 0x100000u, &l)) return 0;
+        if (!tt_safe_cstrnlen(s, SIZE_MAX, &l) || l > (size_t)INT_MAX) return 0;
         slen = (int)l;
     } else if (slen > 0 && !tt_mem_readable(s, (size_t)slen)) {
         return 0;
     }
-    std::string snap(slen > 0 ? s : "", (size_t)slen);
-    tt::A16 w(snap.c_str(), slen);
-    return api<LONG (WINAPI *)(HDC, int, int, LPCWSTR, int, int, const INT *, int)>("user32", "TabbedTextOutW")(dc, x, y, w.c_str(), (int)tt_wcslen(w.c_str()), ntabs, tabs, origin);
+    std::string snap;
+    if (slen > 0) {
+        if (!tt::try_str_reset_resize(snap, (size_t)slen) || !tt_probe_peek_copy(&snap[0], s, (size_t)slen)) return 0;
+    }
+    std::u16string w;
+    if (!snap.empty() && !tt_acp_to_u16(snap, w)) return 0;
+    if (w.size() > (size_t)INT_MAX) return 0;
+    return api<LONG (WINAPI *)(HDC, int, int, LPCWSTR, int, int, const INT *, int)>("user32", "TabbedTextOutW")(dc, x, y, (LPCWSTR)w.c_str(), (int)w.size(), ntabs, tabs, origin);
 }
 static WINAPI DWORD tt_GetTabbedTextExtentA(HDC dc, LPCSTR s, int n, int ntabs, const INT *tabs)
 {
@@ -215,14 +220,19 @@ static WINAPI DWORD tt_GetTabbedTextExtentA(HDC dc, LPCSTR s, int n, int ntabs, 
     int slen = n;
     if (slen < 0) {
         size_t l = 0;
-        if (!tt_safe_cstrnlen(s, 0x100000u, &l)) return 0;
+        if (!tt_safe_cstrnlen(s, SIZE_MAX, &l) || l > (size_t)INT_MAX) return 0;
         slen = (int)l;
     } else if (slen > 0 && !tt_mem_readable(s, (size_t)slen)) {
         return 0;
     }
-    std::string snap(slen > 0 ? s : "", (size_t)slen);
-    tt::A16 w(snap.c_str(), slen);
-    return api<DWORD (WINAPI *)(HDC, LPCWSTR, int, int, const INT *)>("user32", "GetTabbedTextExtentW")(dc, w.c_str(), (int)tt_wcslen(w.c_str()), ntabs, tabs);
+    std::string snap;
+    if (slen > 0) {
+        if (!tt::try_str_reset_resize(snap, (size_t)slen) || !tt_probe_peek_copy(&snap[0], s, (size_t)slen)) return 0;
+    }
+    std::u16string w;
+    if (!snap.empty() && !tt_acp_to_u16(snap, w)) return 0;
+    if (w.size() > (size_t)INT_MAX) return 0;
+    return api<DWORD (WINAPI *)(HDC, LPCWSTR, int, int, const INT *)>("user32", "GetTabbedTextExtentW")(dc, (LPCWSTR)w.c_str(), (int)w.size(), ntabs, tabs);
 }
 
 typedef BOOL (WINAPI *graystr_cb)(HDC, LPARAM, int);
@@ -396,17 +406,30 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
         int n = (int)wp;
         if (wide) {
             const WCHAR *s = (const WCHAR *)l;
-            size_t len = 0;
-            if (n > 0) { NTSTATUS pst = 0; if (!tt_probe_read_range(s, (size_t)n * sizeof(WCHAR), &pst)) return FALSE; len = (size_t)n; }
-            else if (!tt_safe_cwcsnlen(s, 0x100000u, &len)) return FALSE;
-            w.assign((const char16_t *)s, len);
+            size_t len = 0, cb = 0;
+            if (n > 0) {
+                NTSTATUS pst = 0;
+                if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &cb) || !tt_probe_read_range(s, cb, &pst)) return FALSE;
+                len = (size_t)n;
+            } else {
+                if (!tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &len) || len > (size_t)INT_MAX) return FALSE;
+                if (!tt::checked_mul(len, sizeof(WCHAR), &cb)) return FALSE;
+            }
+            if (len) {
+                if (!tt::try_str_reset_resize(w, len) || !tt_probe_peek_copy(&w[0], s, cb)) return FALSE;
+            }
         } else {
             const char *s = (const char *)l;
             size_t len = 0;
             if (n > 0) { NTSTATUS pst = 0; if (!tt_probe_read_range(s, (size_t)n, &pst)) return FALSE; len = (size_t)n; }
-            else if (!tt_safe_cstrnlen(s, 0x100000u, &len)) return FALSE;
-            tt::A16 u(s, (int)len); w = (const char16_t *)u.c_str();
+            else if (!tt_safe_cstrnlen(s, SIZE_MAX, &len) || len > (size_t)INT_MAX) return FALSE;
+            if (len) {
+                std::string a;
+                if (!tt::try_str_reset_resize(a, len) || !tt_probe_peek_copy(&a[0], s, len)) return FALSE;
+                if (!tt_acp_to_u16(a, w)) return FALSE;
+            }
         }
+        if (w.size() > (size_t)INT_MAX) return FALSE;
         if (!cx || !cy) {   /* the size from the text */
             SIZE sz = {};
             api<BOOL (WINAPI *)(HDC, LPCWSTR, int, SIZE *)>("gdi32", "GetTextExtentPoint32W")(dc, (LPCWSTR)w.c_str(), (int)w.size(), &sz);

@@ -580,14 +580,15 @@ static ULONG prop_data_size(const SPropValue *p)
     case PT_STRING8: {
         if (!p->Value.lpszA) return 0;
         size_t len = 0;
-        if (!tt_safe_cstrnlen(p->Value.lpszA, 1u << 20, &len)) return 0;
+        if (!tt_safe_cstrnlen(p->Value.lpszA, SIZE_MAX, &len) || len >= UINT32_MAX) return 0;
         return (ULONG)(len + 1);
     }
     case PT_UNICODE: {
         if (!p->Value.lpszW) return 0;
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(p->Value.lpszW, 1u << 20, &len)) return 0;
-        return (ULONG)((len + 1) * sizeof(WCHAR));
+        size_t len = 0, b = 0;
+        if (!tt_safe_cwcsnlen(p->Value.lpszW, SIZE_MAX / sizeof(WCHAR), &len) ||
+            !checked_mul_sz(len + 1, sizeof(WCHAR), &b) || b > UINT32_MAX) return 0;
+        return (ULONG)b;
     }
     case PT_BINARY: return p->Value.bin.cb;
     default:
@@ -617,8 +618,8 @@ static ULONG prop_data_size(const SPropValue *p)
                 for (ULONG i = 0; i < c; i++) {
                     if (p->Value.MVszA.lppszA[i]) {
                         size_t l = 0;
-                        if (tt_safe_cstrnlen(p->Value.MVszA.lppszA[i], 1u << 20, &l)) {
-                            if (__builtin_add_overflow(total, (ULONG)(l + 1), &total)) return 0;
+                        if (tt_safe_cstrnlen(p->Value.MVszA.lppszA[i], SIZE_MAX, &l)) {
+                            if (l >= UINT32_MAX || __builtin_add_overflow(total, (ULONG)(l + 1), &total)) return 0;
                         }
                     }
                 }
@@ -628,9 +629,10 @@ static ULONG prop_data_size(const SPropValue *p)
                 if (!p->Value.MVszW.lppszW || !checked_mul_sz(c, sizeof(LPWSTR), &bytes) || !tt_mem_readable(p->Value.MVszW.lppszW, bytes)) return 0;
                 for (ULONG i = 0; i < c; i++) {
                     if (p->Value.MVszW.lppszW[i]) {
-                        size_t l = 0;
-                        if (tt_safe_cwcsnlen(p->Value.MVszW.lppszW[i], 1u << 20, &l)) {
-                            if (__builtin_add_overflow(total, (ULONG)((l + 1) * sizeof(WCHAR)), &total)) return 0;
+                        size_t l = 0, b = 0;
+                        if (tt_safe_cwcsnlen(p->Value.MVszW.lppszW[i], SIZE_MAX / sizeof(WCHAR), &l)) {
+                            if (!checked_mul_sz(l + 1, sizeof(WCHAR), &b) || b > UINT32_MAX ||
+                                __builtin_add_overflow(total, (ULONG)b, &total)) return 0;
                         }
                     }
                 }
@@ -650,11 +652,11 @@ static bool prop_bad_one(const SPropValue *p)
     if (pt == PT_CLSID) return !p->Value.lpguid || !tt_mem_readable(p->Value.lpguid, sizeof(GUID));
     if (pt == PT_STRING8) {
         size_t len = 0;
-        return !p->Value.lpszA || !tt_safe_cstrnlen(p->Value.lpszA, 1u << 20, &len);
+        return !p->Value.lpszA || !tt_safe_cstrnlen(p->Value.lpszA, SIZE_MAX, &len);
     }
     if (pt == PT_UNICODE) {
         size_t len = 0;
-        return !p->Value.lpszW || !tt_safe_cwcsnlen(p->Value.lpszW, 1u << 20, &len);
+        return !p->Value.lpszW || !tt_safe_cwcsnlen(p->Value.lpszW, SIZE_MAX / sizeof(WCHAR), &len);
     }
     if (pt == PT_BINARY) {
         if (p->Value.bin.cb && (!p->Value.bin.lpb || !tt_mem_readable(p->Value.bin.lpb, p->Value.bin.cb)))
@@ -688,14 +690,14 @@ static bool prop_bad_one(const SPropValue *p)
             if (chk(p->Value.MVszA.lppszA, sizeof(LPSTR))) return true;
             for (ULONG i = 0; i < c; i++) {
                 size_t l = 0;
-                if (!p->Value.MVszA.lppszA[i] || !tt_safe_cstrnlen(p->Value.MVszA.lppszA[i], 1u << 20, &l)) return true;
+                if (!p->Value.MVszA.lppszA[i] || !tt_safe_cstrnlen(p->Value.MVszA.lppszA[i], SIZE_MAX, &l)) return true;
             }
             return false;
         case PT_UNICODE:
             if (chk(p->Value.MVszW.lppszW, sizeof(LPWSTR))) return true;
             for (ULONG i = 0; i < c; i++) {
                 size_t l = 0;
-                if (!p->Value.MVszW.lppszW[i] || !tt_safe_cwcsnlen(p->Value.MVszW.lppszW[i], 1u << 20, &l)) return true;
+                if (!p->Value.MVszW.lppszW[i] || !tt_safe_cwcsnlen(p->Value.MVszW.lppszW[i], SIZE_MAX / sizeof(WCHAR), &l)) return true;
             }
             return false;
         default: return true;
@@ -727,16 +729,16 @@ static SCODE count_props_impl(INT cValues, const SPropValue *lpProps, ULONG *lpc
             break;
         case PT_STRING8:
             if (p.Value.lpszA) {
-                size_t l = 0;
-                if (!tt_safe_cstrnlen(p.Value.lpszA, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
-                if (!checked_add_align8_u32(cb, l + 1)) return MAPI_E_INVALID_PARAMETER;
+                size_t l = 0, sb = 0;
+                if (!tt_safe_cstrnlen(p.Value.lpszA, SIZE_MAX, &l) || !tt::checked_add(l, (size_t)1, &sb)) return MAPI_E_INVALID_PARAMETER;
+                if (!checked_add_align8_u32(cb, sb)) return MAPI_E_INVALID_PARAMETER;
             }
             break;
         case PT_UNICODE:
             if (p.Value.lpszW) {
-                size_t l = 0;
-                if (!tt_safe_cwcsnlen(p.Value.lpszW, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
-                if (!checked_add_align8_u32(cb, (l + 1) * sizeof(WCHAR))) return MAPI_E_INVALID_PARAMETER;
+                size_t l = 0, sb = 0;
+                if (!tt_safe_cwcsnlen(p.Value.lpszW, SIZE_MAX / sizeof(WCHAR), &l) || !checked_mul_sz(l + 1, sizeof(WCHAR), &sb)) return MAPI_E_INVALID_PARAMETER;
+                if (!checked_add_align8_u32(cb, sb)) return MAPI_E_INVALID_PARAMETER;
             }
             break;
         case PT_BINARY:
@@ -777,9 +779,9 @@ static SCODE count_props_impl(INT cValues, const SPropValue *lpProps, ULONG *lpc
                         if (!chk_arr(p.Value.MVszA.lppszA, sizeof(LPSTR))) return MAPI_E_INVALID_PARAMETER;
                         for (ULONG j = 0; j < c; j++) {
                             if (p.Value.MVszA.lppszA[j]) {
-                                size_t l = 0;
-                                if (!tt_safe_cstrnlen(p.Value.MVszA.lppszA[j], 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
-                                if (!checked_add_align8_u32(cb, l + 1)) return MAPI_E_INVALID_PARAMETER;
+                                size_t l = 0, sb = 0;
+                                if (!tt_safe_cstrnlen(p.Value.MVszA.lppszA[j], SIZE_MAX, &l) || !tt::checked_add(l, (size_t)1, &sb)) return MAPI_E_INVALID_PARAMETER;
+                                if (!checked_add_align8_u32(cb, sb)) return MAPI_E_INVALID_PARAMETER;
                             }
                         }
                         break;
@@ -787,9 +789,9 @@ static SCODE count_props_impl(INT cValues, const SPropValue *lpProps, ULONG *lpc
                         if (!chk_arr(p.Value.MVszW.lppszW, sizeof(LPWSTR))) return MAPI_E_INVALID_PARAMETER;
                         for (ULONG j = 0; j < c; j++) {
                             if (p.Value.MVszW.lppszW[j]) {
-                                size_t l = 0;
-                                if (!tt_safe_cwcsnlen(p.Value.MVszW.lppszW[j], 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
-                                if (!checked_add_align8_u32(cb, (l + 1) * sizeof(WCHAR))) return MAPI_E_INVALID_PARAMETER;
+                                size_t l = 0, sb = 0;
+                                if (!tt_safe_cwcsnlen(p.Value.MVszW.lppszW[j], SIZE_MAX / sizeof(WCHAR), &l) || !checked_mul_sz(l + 1, sizeof(WCHAR), &sb)) return MAPI_E_INVALID_PARAMETER;
+                                if (!checked_add_align8_u32(cb, sb)) return MAPI_E_INVALID_PARAMETER;
                             }
                         }
                         break;
@@ -948,7 +950,8 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
         const char *s = src.Value.lpszA;
         if (s) {
             size_t l = 0;
-            if (!tt_safe_cstrnlen(s, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+            if (!tt_safe_cstrnlen(s, SIZE_MAX, &l)) return MAPI_E_INVALID_PARAMETER;
+            if (l >= UINT32_MAX) return MAPI_E_NOT_ENOUGH_MEMORY;
             LPVOID mem = nullptr;
             SCODE sc = alloc((ULONG)(l + 1), &mem);
             if (sc != S_OK) return sc;
@@ -961,9 +964,9 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
     case PT_UNICODE: {
         const WCHAR *w = src.Value.lpszW;
         if (w) {
-            size_t l = 0;
-            if (!tt_safe_cwcsnlen(w, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
-            size_t bytes = (l + 1) * sizeof(WCHAR);
+            size_t l = 0, bytes = 0;
+            if (!tt_safe_cwcsnlen(w, SIZE_MAX / sizeof(WCHAR), &l)) return MAPI_E_INVALID_PARAMETER;
+            if (!checked_mul_sz(l + 1, sizeof(WCHAR), &bytes) || bytes > UINT32_MAX) return MAPI_E_NOT_ENOUGH_MEMORY;
             LPVOID mem = nullptr;
             SCODE sc = alloc((ULONG)bytes, &mem);
             if (sc != S_OK) return sc;
@@ -1059,7 +1062,8 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
                     const char *sp = src_a[i];
                     if (sp) {
                         size_t l = 0;
-                        if (!tt_safe_cstrnlen(sp, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+                        if (!tt_safe_cstrnlen(sp, SIZE_MAX, &l)) return MAPI_E_INVALID_PARAMETER;
+                        if (l >= UINT32_MAX) return MAPI_E_NOT_ENOUGH_MEMORY;
                         LPVOID s = nullptr;
                         sc = alloc((ULONG)(l + 1), &s);
                         if (sc != S_OK) return sc;
@@ -1086,9 +1090,9 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
                         return MAPI_E_INVALID_PARAMETER;
                     const WCHAR *wp = src_w[i];
                     if (wp) {
-                        size_t l = 0;
-                        if (!tt_safe_cwcsnlen(wp, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
-                        size_t sb = (l + 1) * sizeof(WCHAR);
+                        size_t l = 0, sb = 0;
+                        if (!tt_safe_cwcsnlen(wp, SIZE_MAX / sizeof(WCHAR), &l)) return MAPI_E_INVALID_PARAMETER;
+                        if (!checked_mul_sz(l + 1, sizeof(WCHAR), &sb) || sb > UINT32_MAX) return MAPI_E_NOT_ENOUGH_MEMORY;
                         LPVOID s = nullptr;
                         sc = alloc((ULONG)sb, &s);
                         if (sc != S_OK) return sc;
@@ -1140,7 +1144,7 @@ static LONG compare_props_impl(const SPropValue *p1, const SPropValue *p2)
         const char *s1 = v1.Value.lpszA ? v1.Value.lpszA : "";
         const char *s2 = v2.Value.lpszA ? v2.Value.lpszA : "";
         size_t l1 = 0, l2 = 0;
-        if (!tt_safe_cstrnlen(s1, 1u << 20, &l1) || !tt_safe_cstrnlen(s2, 1u << 20, &l2)) return 0;
+        if (!tt_safe_cstrnlen(s1, SIZE_MAX, &l1) || !tt_safe_cstrnlen(s2, SIZE_MAX, &l2)) return 0;
         size_t m = std::min(l1, l2);
         int c = m ? memcmp(s1, s2, m) : 0;
         if (c != 0) return c < 0 ? -1 : 1;
@@ -1151,7 +1155,7 @@ static LONG compare_props_impl(const SPropValue *p1, const SPropValue *p2)
         const WCHAR *s1 = v1.Value.lpszW ? v1.Value.lpszW : empty;
         const WCHAR *s2 = v2.Value.lpszW ? v2.Value.lpszW : empty;
         size_t l1 = 0, l2 = 0;
-        if (!tt_safe_cwcsnlen(s1, 1u << 20, &l1) || !tt_safe_cwcsnlen(s2, 1u << 20, &l2)) return 0;
+        if (!tt_safe_cwcsnlen(s1, SIZE_MAX / sizeof(WCHAR), &l1) || !tt_safe_cwcsnlen(s2, SIZE_MAX / sizeof(WCHAR), &l2)) return 0;
         size_t m = std::min(l1, l2);
         for (size_t i = 0; i < m; i++) {
             if (s1[i] != s2[i]) return (s1[i] < s2[i]) ? -1 : 1;
@@ -2539,8 +2543,8 @@ static WINAPI HRESULT tt_MAPILogonEx(ULONG_PTR ulUIParam, LPWSTR lpszProfileName
     *lppSession = nullptr;
     if (lpszProfileName) {
         size_t len = 0;
-        bool ok = (ulFlags & 0x80000000u) ? tt_safe_wcsnlen(lpszProfileName, 1024, &len)
-                                          : tt_safe_strnlen((const char *)lpszProfileName, 1, 1024, &len);
+        bool ok = (ulFlags & 0x80000000u) ? tt_safe_cwcsnlen(lpszProfileName, SIZE_MAX / sizeof(WCHAR), &len)
+                                          : tt_safe_cstrnlen((const char *)lpszProfileName, SIZE_MAX, &len);
         if (!ok) return MAPI_E_INVALID_PARAMETER;
     }
     pthread_mutex_lock(&g_mapi_mu);
@@ -2637,7 +2641,7 @@ static WINAPI HRESULT tt_OpenStreamOnFile(PFN_ALLOCATEBUFFER lpAlloc, PFN_FREEBU
         if (unicode) {
             WCHAR *wp = (WCHAR *)lpszFileName;
             size_t len = 0;
-            if (!tt_safe_wcsnlen(wp, 32768, &len)) return MAPI_E_INVALID_PARAMETER;
+            if (!tt_safe_cwcsnlen(wp, SIZE_MAX / sizeof(WCHAR), &len) || len > (size_t)INT_MAX) return MAPI_E_INVALID_PARAMETER;
             char *utf8 = tt_w2u(wp, (int)len);
             if (utf8) {
                 char *u = tt_win_to_unix(utf8);
@@ -2646,7 +2650,7 @@ static WINAPI HRESULT tt_OpenStreamOnFile(PFN_ALLOCATEBUFFER lpAlloc, PFN_FREEBU
             }
         } else {
             size_t len = 0;
-            if (!tt_safe_cstrnlen(lpszFileName, 32768, &len)) return MAPI_E_INVALID_PARAMETER;
+            if (!tt_safe_cstrnlen(lpszFileName, SIZE_MAX, &len)) return MAPI_E_INVALID_PARAMETER;
             tt::AU utf8(lpszFileName);
             char *u = utf8.c_str() ? tt_win_to_unix(utf8.c_str()) : nullptr;
             if (u) { upath = u; free(u); }
@@ -2800,7 +2804,7 @@ static WINAPI ULONG tt_MNLS_lstrlenW(LPCWSTR s)
 {
     if (!s) return 0;
     size_t len = 0;
-    return tt_safe_wcsnlen(s, 1u << 24, &len) ? (ULONG)len : 0;
+    return tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &len) ? (ULONG)len : 0;
 }
 
 static WINAPI INT tt_MNLS_lstrcmpW(LPCWSTR s1, LPCWSTR s2)
@@ -2809,7 +2813,7 @@ static WINAPI INT tt_MNLS_lstrcmpW(LPCWSTR s1, LPCWSTR s2)
     if (!s1) return -1;
     if (!s2) return 1;
     size_t l1 = 0, l2 = 0;
-    if (!tt_safe_cwcsnlen(s1, 1u << 24, &l1) || !tt_safe_cwcsnlen(s2, 1u << 24, &l2)) return 0;
+    if (!tt_safe_cwcsnlen(s1, SIZE_MAX / sizeof(WCHAR), &l1) || !tt_safe_cwcsnlen(s2, SIZE_MAX / sizeof(WCHAR), &l2)) return 0;
     size_t m = std::min(l1, l2);
     for (size_t i = 0; i < m; i++) {
         if (s1[i] != s2[i]) return (INT)s1[i] - (INT)s2[i];
@@ -2821,7 +2825,7 @@ static WINAPI LPWSTR tt_MNLS_lstrcpyW(LPWSTR dst, LPCWSTR src)
 {
     if (!dst || !src) return dst;
     size_t len = 0, bytes = 0;
-    if (!tt_safe_cwcsnlen(src, 1u << 24, &len)) return dst;
+    if (!tt_safe_cwcsnlen(src, SIZE_MAX / sizeof(WCHAR), &len)) return dst;
     if (!checked_mul_sz(len + 1, sizeof(WCHAR), &bytes) || !tt_mem_writable(dst, bytes)) return dst;
     if (len) (void)tt_poke_copy(dst, src, len * sizeof(WCHAR));
     WCHAR nul = 0;
@@ -2870,8 +2874,8 @@ static WINAPI BOOL tt_FEqualNames(const MAPINAMEID *n1, const MAPINAMEID *n2)
     if (a.ulKind == 1) {
         if (!a.Kind.lpwstrName || !b.Kind.lpwstrName) return FALSE;
         size_t l1 = 0, l2 = 0;
-        if (!tt_safe_cwcsnlen(a.Kind.lpwstrName, 1u << 20, &l1) ||
-            !tt_safe_cwcsnlen(b.Kind.lpwstrName, 1u << 20, &l2)) return FALSE;
+        if (!tt_safe_cwcsnlen(a.Kind.lpwstrName, SIZE_MAX / sizeof(WCHAR), &l1) ||
+            !tt_safe_cwcsnlen(b.Kind.lpwstrName, SIZE_MAX / sizeof(WCHAR), &l2)) return FALSE;
         return l1 == l2 && memcmp(a.Kind.lpwstrName, b.Kind.lpwstrName, l1 * sizeof(WCHAR)) == 0;
     }
     return FALSE;
@@ -2889,9 +2893,9 @@ static WINAPI LPSTR tt_SzFindCh(LPCSTR lpsz, USHORT ch)
 {
     if (!lpsz) return nullptr;
     size_t len = 0;
-    if (!tt_safe_strnlen(lpsz, 1, 1u << 24, &len)) return nullptr;
+    if (!tt_safe_cstrnlen(lpsz, SIZE_MAX, &len)) return nullptr;
     unsigned char target = (unsigned char)ch;
-    if (target == 0) return len < (1u << 24) ? (LPSTR)(lpsz + len) : nullptr;
+    if (target == 0) return (LPSTR)(lpsz + len);
     for (size_t i = 0; i < len; i++)
         if ((unsigned char)lpsz[i] == target) return (LPSTR)(lpsz + i);
     return nullptr;
@@ -2901,9 +2905,9 @@ static WINAPI LPSTR tt_SzFindLastCh(LPCSTR lpsz, USHORT ch)
 {
     if (!lpsz) return nullptr;
     size_t len = 0;
-    if (!tt_safe_strnlen(lpsz, 1, 1u << 24, &len)) return nullptr;
+    if (!tt_safe_cstrnlen(lpsz, SIZE_MAX, &len)) return nullptr;
     unsigned char target = (unsigned char)ch;
-    if (target == 0) return len < (1u << 24) ? (LPSTR)(lpsz + len) : nullptr;
+    if (target == 0) return (LPSTR)(lpsz + len);
     LPSTR found = nullptr;
     for (size_t i = 0; i < len; i++)
         if ((unsigned char)lpsz[i] == target) found = (LPSTR)(lpsz + i);
@@ -2914,7 +2918,7 @@ static WINAPI LPSTR tt_SzFindSz(LPCSTR lpsz, LPCSTR lpszKey)
 {
     if (!lpsz || !lpszKey) return nullptr;
     size_t hlen = 0, nlen = 0;
-    if (!tt_safe_strnlen(lpsz, 1, 1u << 24, &hlen) || !tt_safe_strnlen(lpszKey, 1, 1u << 24, &nlen))
+    if (!tt_safe_cstrnlen(lpsz, SIZE_MAX, &hlen) || !tt_safe_cstrnlen(lpszKey, SIZE_MAX, &nlen))
         return nullptr;
     if (nlen == 0) return (LPSTR)lpsz;
     if (nlen > hlen) return nullptr;
@@ -2927,7 +2931,7 @@ static WINAPI UINT tt_UFromSz(LPCSTR lpsz)
 {
     if (!lpsz) return 0;
     size_t len = 0;
-    if (!tt_safe_strnlen(lpsz, 1, 1u << 20, &len)) return 0;
+    if (!tt_safe_cstrnlen(lpsz, SIZE_MAX, &len)) return 0;
     UINT val = 0;
     for (size_t i = 0; i < len && lpsz[i] >= '0' && lpsz[i] <= '9'; i++)
         val = val * 10u + (UINT)(lpsz[i] - '0');
@@ -2938,7 +2942,7 @@ static WINAPI ULONG tt_UlFromSzHex(LPCWSTR lpsz)
 {
     if (!lpsz) return 0;
     size_t len = 0;
-    if (!tt_safe_cwcsnlen(lpsz, 1u << 20, &len)) return 0;
+    if (!tt_safe_cwcsnlen(lpsz, SIZE_MAX / sizeof(WCHAR), &len)) return 0;
     ULONG val = 0;
     for (size_t i = 0; i < len; i++) {
         WCHAR c = lpsz[i];
@@ -2956,8 +2960,8 @@ static WINAPI ULONG tt_CbOfEncoded(LPCSTR lpszEnc)
 {
     if (!lpszEnc) return 0;
     size_t len = 0;
-    if (!tt_safe_strnlen(lpszEnc, 1, 1u << 24, &len)) return 0;
-    return (ULONG)((((len | 3u) >> 2) + 1u) * 3u);
+    if (!tt_safe_cstrnlen(lpszEnc, SIZE_MAX, &len)) return 0;
+    return (ULONG)(((len >> 2) + 1u) * 3u);
 }
 
 /* ---- FILETIME 64-bit arithmetic (-ret64 in Wine spec) ---- */
@@ -3037,7 +3041,7 @@ static WINAPI BOOL tt_FPropContainsProp(const SPropValue *lpDest, const SPropVal
         const char *d = dst.Value.lpszA, *s = src.Value.lpszA;
         if (!d || !s) return FALSE;
         size_t dl = 0, sl = 0;
-        if (!tt_safe_cstrnlen(d, 1u << 20, &dl) || !tt_safe_cstrnlen(s, 1u << 20, &sl)) return FALSE;
+        if (!tt_safe_cstrnlen(d, SIZE_MAX, &dl) || !tt_safe_cstrnlen(s, SIZE_MAX, &sl)) return FALSE;
         auto eq_n = [&](const char *a, const char *b, size_t n) {
             for (size_t i = 0; i < n; i++) {
                 int ca = nocase ? tolower((unsigned char)a[i]) : (unsigned char)a[i];
@@ -3060,7 +3064,7 @@ static WINAPI BOOL tt_FPropContainsProp(const SPropValue *lpDest, const SPropVal
         const WCHAR *d = dst.Value.lpszW, *s = src.Value.lpszW;
         if (!d || !s) return FALSE;
         size_t dl = 0, sl = 0;
-        if (!tt_safe_cwcsnlen(d, 1u << 20, &dl) || !tt_safe_cwcsnlen(s, 1u << 20, &sl)) return FALSE;
+        if (!tt_safe_cwcsnlen(d, SIZE_MAX / sizeof(WCHAR), &dl) || !tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &sl)) return FALSE;
         auto eq_n = [&](const WCHAR *a, const WCHAR *b, size_t n) {
             for (size_t i = 0; i < n; i++) {
                 wint_t ca = nocase ? tt_downcase16_hot(a[i]) : a[i];
@@ -3339,7 +3343,7 @@ static WINAPI ULONG tt_FBadRglpszA(LPSTR *lppszA, ULONG cStrings)
     if (!lppszA || !checked_mul_sz(cStrings, sizeof(LPSTR), &bytes) || !tt_mem_readable(lppszA, bytes)) return TRUE;
     for (ULONG i = 0; i < cStrings; i++) {
         size_t len = 0;
-        if (!lppszA[i] || !tt_safe_cstrnlen(lppszA[i], 1u << 20, &len)) return TRUE;
+        if (!lppszA[i] || !tt_safe_cstrnlen(lppszA[i], SIZE_MAX, &len)) return TRUE;
     }
     return FALSE;
 }
@@ -3351,7 +3355,7 @@ static WINAPI ULONG tt_FBadRglpszW(LPWSTR *lppszW, ULONG cStrings)
     if (!lppszW || !checked_mul_sz(cStrings, sizeof(LPWSTR), &bytes) || !tt_mem_readable(lppszW, bytes)) return TRUE;
     for (ULONG i = 0; i < cStrings; i++) {
         size_t len = 0;
-        if (!lppszW[i] || !tt_safe_cwcsnlen(lppszW[i], 1u << 20, &len)) return TRUE;
+        if (!lppszW[i] || !tt_safe_cwcsnlen(lppszW[i], SIZE_MAX / sizeof(WCHAR), &len)) return TRUE;
     }
     return FALSE;
 }
@@ -3407,11 +3411,11 @@ static WINAPI ULONG tt_MAPISendDocuments(ULONG_PTR ulUIParam, LPSTR lpszDelimCha
     if (ulReserved != 0) return MAPI_E_FAILURE_SIMPLE;
     if (lpszDelimChar) {
         size_t dl = 0;
-        if (!tt_safe_strnlen(lpszDelimChar, 1, 16, &dl)) return MAPI_E_FAILURE_SIMPLE;
+        if (!tt_safe_cstrnlen(lpszDelimChar, SIZE_MAX, &dl)) return MAPI_E_FAILURE_SIMPLE;
     }
     if (lpszFilePaths) {
         size_t fl = 0;
-        if (!tt_safe_strnlen(lpszFilePaths, 1, 32768, &fl)) return MAPI_E_FAILURE_SIMPLE;
+        if (!tt_safe_cstrnlen(lpszFilePaths, SIZE_MAX, &fl)) return MAPI_E_FAILURE_SIMPLE;
     }
     return MAPI_E_NOT_SUPPORTED_S;
 }
@@ -4911,13 +4915,14 @@ static SCODE count_notifs_impl(INT cNotif, const NOTIFICATION_ *lpNotif, ULONG *
     };
     auto add_str = [&](const char *s, bool unicode) -> bool {
         if (!s) return true;
-        size_t l = 0;
+        size_t l = 0, sb = 0;
         if (unicode) {
-            if (!tt_safe_cwcsnlen((const WCHAR *)s, 1u << 20, &l)) return false;
-            return checked_add_align8_u32(cb, (l + 1) * sizeof(WCHAR));
+            if (!tt_safe_cwcsnlen((const WCHAR *)s, SIZE_MAX / sizeof(WCHAR), &l) ||
+                !checked_mul_sz(l + 1, sizeof(WCHAR), &sb)) return false;
+            return checked_add_align8_u32(cb, sb);
         }
-        if (!tt_safe_cstrnlen(s, 1u << 20, &l)) return false;
-        return checked_add_align8_u32(cb, l + 1);
+        if (!tt_safe_cstrnlen(s, SIZE_MAX, &l) || !tt::checked_add(l, (size_t)1, &sb)) return false;
+        return checked_add_align8_u32(cb, sb);
     };
 
     for (INT i = 0; i < cNotif; i++) {
@@ -5026,7 +5031,7 @@ static WINAPI SCODE tt_ScBinFromHexBounded(LPSTR lpsz, BYTE *lpb, ULONG cb)
 {
     if (!lpsz) return MAPI_E_INVALID_PARAMETER;
     size_t len = 0;
-    if (!tt_safe_cstrnlen(lpsz, 1u << 20, &len)) return MAPI_E_INVALID_PARAMETER;
+    if (!tt_safe_cstrnlen(lpsz, SIZE_MAX, &len)) return MAPI_E_INVALID_PARAMETER;
     if ((len & 1u) != 0) return MAPI_E_INVALID_PARAMETER;
     size_t nbytes = len / 2;
     if (nbytes > cb) return MAPI_E_STRING_TOO_LONG;
@@ -5054,7 +5059,7 @@ static WINAPI BOOL tt_FDecodeID(LPSTR lpsz, ULONG *lpcbEID, BYTE *lpEID)
 {
     if (!lpsz || !lpcbEID || !tt_mem_writable(lpcbEID, sizeof(ULONG))) return FALSE;
     size_t len = 0;
-    if (!tt_safe_cstrnlen(lpsz, 1u << 20, &len)) return FALSE;
+    if (!tt_safe_cstrnlen(lpsz, SIZE_MAX, &len)) return FALSE;
     std::vector<uint8_t> dec;
     if (!tt_base64_decode(lpsz, len, dec, TT_B64_STRICT)) return FALSE;
     if (lpEID) {
@@ -5115,12 +5120,12 @@ static WINAPI HRESULT tt_WrapStoreEntryID(ULONG ulFlags, LPSTR szDLLName, ULONG 
     size_t dll_bytes = 0;
     if (uni) {
         size_t wlen = 0;
-        if (!tt_safe_cwcsnlen((const WCHAR *)szDLLName, 32768, &wlen)) return MAPI_E_INVALID_PARAMETER;
-        dll_bytes = (wlen + 1) * sizeof(WCHAR);
+        if (!tt_safe_cwcsnlen((const WCHAR *)szDLLName, SIZE_MAX / sizeof(WCHAR), &wlen) ||
+            !checked_mul_sz(wlen + 1, sizeof(WCHAR), &dll_bytes)) return MAPI_E_INVALID_PARAMETER;
     } else {
         size_t alen = 0;
-        if (!tt_safe_cstrnlen(szDLLName, 32768, &alen)) return MAPI_E_INVALID_PARAMETER;
-        dll_bytes = alen + 1;
+        if (!tt_safe_cstrnlen(szDLLName, SIZE_MAX, &alen) ||
+            !tt::checked_add(alen, (size_t)1, &dll_bytes)) return MAPI_E_INVALID_PARAMETER;
     }
     /* Standard MAPI wrapped store EntryID: 4B flags + 16B MUID_StoreWrap + 1B ver + 1B flag + DLL name + orig EID */
     size_t total = 0;
@@ -5321,7 +5326,7 @@ static WINAPI BOOL tt_FBadRglpNameID(MAPINAMEID **lppNameId, ULONG cNames)
         if (!n->lpguid || !tt_mem_readable(n->lpguid, sizeof(GUID))) return TRUE;
         if (n->ulKind == 1) { /* MNID_STRING */
             size_t len = 0;
-            if (!n->Kind.lpwstrName || !tt_safe_cwcsnlen(n->Kind.lpwstrName, 1u << 20, &len)) return TRUE;
+            if (!n->Kind.lpwstrName || !tt_safe_cwcsnlen(n->Kind.lpwstrName, SIZE_MAX / sizeof(WCHAR), &len)) return TRUE;
         } else if (n->ulKind != 0) {
             return TRUE;
         }
@@ -6166,8 +6171,8 @@ static WINAPI SCODE tt_ScUNCFromLocalPath(LPSTR szLocal, LPSTR szUNC, UINT cchUN
 {
     if (!szLocal || !szUNC || cchUNC == 0 || !tt_mem_writable(szUNC, cchUNC)) return MAPI_E_INVALID_PARAMETER;
     size_t len = 0;
-    if (!tt_safe_cstrnlen(szLocal, 32768, &len)) return MAPI_E_INVALID_PARAMETER;
-    if (len + 1 > cchUNC) return MAPI_E_TOO_BIG;
+    if (!tt_safe_cstrnlen(szLocal, SIZE_MAX, &len)) return MAPI_E_INVALID_PARAMETER;
+    if (len >= cchUNC) return MAPI_E_TOO_BIG;
     memcpy(szUNC, szLocal, len + 1);
     return S_OK;
 }
@@ -6176,8 +6181,8 @@ static WINAPI SCODE tt_ScLocalPathFromUNC(LPSTR szUNC, LPSTR szLocal, UINT cchLo
 {
     if (!szUNC || !szLocal || cchLocal == 0 || !tt_mem_writable(szLocal, cchLocal)) return MAPI_E_INVALID_PARAMETER;
     size_t len = 0;
-    if (!tt_safe_cstrnlen(szUNC, 32768, &len)) return MAPI_E_INVALID_PARAMETER;
-    if (len + 1 > cchLocal) return MAPI_E_TOO_BIG;
+    if (!tt_safe_cstrnlen(szUNC, SIZE_MAX, &len)) return MAPI_E_INVALID_PARAMETER;
+    if (len >= cchLocal) return MAPI_E_TOO_BIG;
     memcpy(szLocal, szUNC, len + 1);
     return S_OK;
 }

@@ -289,6 +289,36 @@ unsigned script_tags(const ScriptInfo *s, UINT32 *tags /* [5] */)
     tags[n++] = ot_tag("DFLT"); tags[n++] = ot_tag("dflt"); tags[n++] = ot_tag("latn");
     return n;
 }
+#ifdef TT_HAVE_HARFBUZZ
+struct LangTagMemoSlot {
+    char tag[64];
+    uint8_t tag_len;
+    uint8_t nl;
+    UINT32 tags[4];
+};
+struct LangTagMemo {
+    static constexpr unsigned kSlots = 4;
+    LangTagMemoSlot slots[kSlots];
+    unsigned next;
+};
+pthread_key_t lang_tag_memo_key;
+bool lang_tag_memo_key_ok = false;
+pthread_once_t lang_tag_memo_once = PTHREAD_ONCE_INIT;
+void lang_tag_memo_key_init() { lang_tag_memo_key_ok = (pthread_key_create(&lang_tag_memo_key, free) == 0); }
+LangTagMemo *thread_lang_tag_memo()
+{
+    pthread_once(&lang_tag_memo_once, lang_tag_memo_key_init);
+    if (!lang_tag_memo_key_ok) return nullptr;
+    auto *m = static_cast<LangTagMemo *>(pthread_getspecific(lang_tag_memo_key));
+    if (!m) {
+        m = static_cast<LangTagMemo *>(calloc(1, sizeof(LangTagMemo)));
+        if (!m) return nullptr;
+        if (pthread_setspecific(lang_tag_memo_key, m) != 0) { free(m); return nullptr; }
+    }
+    return m;
+}
+#endif
+
 /* the OpenType language system tags of a locale, best first. shortcut: needs the host's HarfBuzz (its BCP 47 table);
  * without it only the default language systems are used, upgrade with a table of our own if hosts without it matter */
 unsigned language_tags_n(const WCHAR *locale, size_t len, UINT32 *tags /* [4] */)
@@ -310,10 +340,27 @@ unsigned language_tags_n(const WCHAR *locale, size_t len, UINT32 *tags /* [4] */
         tag[i] = (char)locale[i];
     }
     tag[len] = 0;
+    LangTagMemo *memo = len < sizeof(LangTagMemoSlot::tag) ? thread_lang_tag_memo() : nullptr;
+    if (memo) {
+        for (const LangTagMemoSlot &s : memo->slots) {
+            if (s.tag_len == len && memcmp(s.tag, tag, len) == 0) {
+                for (unsigned k = 0; k < s.nl; k++) tags[k] = s.tags[k];
+                return s.nl;
+            }
+        }
+    }
     hb_tag_t st[3], lt[4];
     unsigned ns = 3, nl = 4;
     hb->ot_tags_from_script_and_language(HB_SCRIPT_UNKNOWN, hb->language_from_string(tag, (int)len), &ns, st, &nl, lt);
     for (unsigned k = 0; k < nl; k++) tags[k] = lt[k];
+    if (memo) {
+        LangTagMemoSlot &dst = memo->slots[memo->next++ % LangTagMemo::kSlots];
+        memcpy(dst.tag, tag, len);
+        dst.tag[len] = 0;
+        dst.tag_len = (uint8_t)len;
+        dst.nl = (uint8_t)nl;
+        for (unsigned k = 0; k < nl; k++) dst.tags[k] = lt[k];
+    }
     return nl;
 #else
     (void)locale; (void)len; (void)tags;

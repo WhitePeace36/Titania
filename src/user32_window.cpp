@@ -6,6 +6,7 @@
 #include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/rwlock.h"
 #include "util/win_id.h"
 #include <unordered_map>
@@ -783,11 +784,16 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         bool static_res_ord = !unicode && !wcscmp_ci(cls_now.name, (const WCHAR *)u"static") &&
                               ((style & 0x1Fu) == 0x03u /* SS_ICON */ || (style & 0x1Fu) == 0x0Eu /* SS_BITMAP */);
         if (unicode) {
-            size_t tlen = 0;
-            if (!tt_safe_cwcsnlen((const WCHAR *)title, 0x100000, &tlen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
-            WCHAR *tw = (WCHAR *)malloc((tlen + 1) * sizeof(WCHAR));
+            size_t tlen = 0, tchars = 0, tbytes = 0;
+            if (!tt_safe_cwcsnlen((const WCHAR *)title, SIZE_MAX / sizeof(WCHAR), &tlen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            if (!tt::checked_add(tlen, (size_t)1, &tchars) || !tt::checked_mul(tchars, sizeof(WCHAR), &tbytes)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
+            }
+            WCHAR *tw = (WCHAR *)malloc(tbytes);
             if (tw) {
-                if (tlen) memcpy(tw, title, tlen * sizeof(WCHAR));
+                if (tlen && !tt_peek_copy(tw, title, tlen * sizeof(WCHAR))) {
+                    free(tw); tt_set_last_error(ERROR_NOACCESS_); return NULL;
+                }
                 tw[tlen] = 0;
                 if (!win_uni) {
                     char *a = tt_w2acp(tw, -1);
@@ -804,8 +810,12 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
                 text = ord;
             } else {
                 size_t alen = 0;
-                if (!tt_safe_cstrnlen((const char *)title, 0x100000, &alen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
-                std::string at((const char *)title, alen);
+                if (!tt_safe_cstrnlen((const char *)title, SIZE_MAX, &alen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+                std::string at;
+                if (alen) {
+                    if (!tt::try_str_reset_resize(at, alen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+                    if (!tt_peek_copy(&at[0], title, alen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+                }
                 text = tt_acp2w(at.c_str(), -1);   /* the ANSI code page */
             }
         }
@@ -3912,18 +3922,27 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
     bool has_title = false;
     if (title) {
         if (unicode) {
-            size_t tlen = 0;
-            if (!tt_safe_cwcsnlen((const WCHAR *)title, 0x100000, &tlen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
-            want_title.resize(tlen + 1);
-            if (tlen) memcpy(want_title.data(), title, tlen * sizeof(WCHAR));
+            size_t tlen = 0, tchars = 0;
+            if (!tt_safe_cwcsnlen((const WCHAR *)title, SIZE_MAX / sizeof(WCHAR), &tlen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            if (!tt::checked_add(tlen, (size_t)1, &tchars) || !tt::try_vec_grow(want_title, tchars)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
+            }
+            want_title.resize(tchars);
+            if (tlen && !tt_peek_copy(want_title.data(), title, tlen * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
             want_title[tlen] = 0;
         } else {
             size_t alen = 0;
-            if (!tt_safe_cstrnlen((const char *)title, 0x100000, &alen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
-            std::string atitle((const char *)title, alen);
+            if (!tt_safe_cstrnlen((const char *)title, SIZE_MAX, &alen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            std::string atitle;
+            if (alen) {
+                if (!tt::try_str_reset_resize(atitle, alen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+                if (!tt_peek_copy(&atitle[0], title, alen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            }
             WCHAR *t = tt_acp2w(atitle.c_str(), -1);
             if (!t) return NULL;
-            want_title.assign(t, t + tt_wcslen(t) + 1);
+            size_t wn = tt_wcslen(t);
+            if (!tt::try_vec_grow(want_title, wn + 1)) { free(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+            want_title.assign(t, t + wn + 1);
             free(t);
         }
         has_title = true;

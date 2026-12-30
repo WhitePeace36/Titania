@@ -2088,7 +2088,7 @@ static WINAPI int tt_MBToWCSEx(WORD wCodePage, LPCSTR pMBString, int nMBCount, L
     if (nMBCount == 0) return 0;
     if (nMBCount == -1) {
         size_t slen = 0;
-        if (!tt_safe_cstrnlen(pMBString, 1u << 20, &slen)) {
+        if (!tt_safe_cstrnlen(pMBString, SIZE_MAX, &slen)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
@@ -2188,7 +2188,7 @@ static WINAPI int tt_WCSToMBEx(WORD wCodePage, LPCWSTR pUnicodeString, int nUnic
     if (nUnicodeCount == 0) return 0;
     if (nUnicodeCount == -1) {
         size_t wlen = 0;
-        if (!tt_safe_cwcsnlen(pUnicodeString, 1u << 20, &wlen)) {
+        if (!tt_safe_cwcsnlen(pUnicodeString, SIZE_MAX / sizeof(WCHAR), &wlen)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
@@ -2262,8 +2262,12 @@ static WINAPI BOOL tt_UserLpkPSMTextOut(HDC hdc, int xLeft, int yTop, LPCWSTR lp
     }
     size_t slen = 0;
     if (cchString == -1) {
-        if (!tt_safe_cwcsnlen(lpString, 65536u, &slen)) {
+        if (!tt_safe_cwcsnlen(lpString, SIZE_MAX / sizeof(WCHAR), &slen)) {
             tt_set_last_error(U32_ERR_NOACCESS);
+            return FALSE;
+        }
+        if (slen > (size_t)INT_MAX) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
     } else {
@@ -2385,8 +2389,12 @@ static WINAPI LONG tt_UserLpkTabbedTextOut(HDC hdc, int x, int y, LPCWSTR lpStri
     }
     size_t slen = 0;
     if (nCount == -1) {
-        if (!tt_safe_cwcsnlen(lpString, 65536u, &slen)) {
+        if (!tt_safe_cwcsnlen(lpString, SIZE_MAX / sizeof(WCHAR), &slen)) {
             tt_set_last_error(U32_ERR_NOACCESS);
+            return 0;
+        }
+        if (slen > (size_t)INT_MAX) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return 0;
         }
     } else {

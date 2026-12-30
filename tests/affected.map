@@ -22811,3 +22811,16 @@ src/normaliz.cpp                      ^test_h46_p1_apc06_pko05_1440\b
 src/util/idn.h                        ^test_h46_p1_apc06_pko05_1440\b
 src/kbdlayout.cpp                     ^test_h46_p1_apc06_pko05_1440\b
 tests/test_h46_p1_apc06_pko05_1440.c  ^test_h46_p1_apc06_pko05_1440\b
+
+# test_h47_p1_uni06_dpa_dw_1440: H47-UNI-06 + H46-NLS-10 + H46-SEC-07
+src/user32_window.cpp                 ^test_h47_p1_uni06_dpa_dw_1440\b
+src/user32_mag_desk_ime_ext.cpp       ^test_h47_p1_uni06_dpa_dw_1440\b
+src/ansi_compat.cpp                   ^test_h47_p1_uni06_dpa_dw_1440\b
+src/dpa.cpp                           ^test_h47_p1_uni06_dpa_dw_1440\b
+src/mapi32.cpp                        ^test_h47_p1_uni06_dpa_dw_1440\b
+src/listview.cpp                      ^test_h47_p1_uni06_dpa_dw_1440\b
+src/dwrite_text.cpp                   ^test_h47_p1_uni06_dpa_dw_1440\b
+src/dwrite_analysis.cpp               ^test_h47_p1_uni06_dpa_dw_1440\b
+src/advapi32_sec_audit_ext.cpp        ^test_h47_p1_uni06_dpa_dw_1440\b
+src/ntmarta.cpp                       ^test_h47_p1_uni06_dpa_dw_1440\b
+tests/test_h47_p1_uni06_dpa_dw_1440.c ^test_h47_p1_uni06_dpa_dw_1440\b
