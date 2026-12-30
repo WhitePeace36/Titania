@@ -3766,8 +3766,7 @@ public:
     HRESULT WINAPI get_ShareName(BSTR *pbstrShareName) override
     {
         if (!pbstrShareName || !tt_mem_writable(pbstrShareName, sizeof(BSTR))) return E_POINTER;
-        *pbstrShareName = tt_SysAllocStringLen(nullptr, 0);
-        return S_OK;
+        return poke_bstr(pbstrShareName, tt_SysAllocStringLen(nullptr, 0));
     }
     HRESULT WINAPI get_DriveType(LONG *pdt) override
     {
@@ -3826,8 +3825,7 @@ public:
         WCHAR vol[260] = {};
         auto gvi = lookup_fn<BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD)>("kernel32", "GetVolumeInformationW");
         if (gvi && !root_.empty()) gvi(reinterpret_cast<const WCHAR *>(root_.c_str()), vol, 260, nullptr, nullptr, nullptr, nullptr, 0);
-        *pbstrName = tt_SysAllocString(vol);
-        return S_OK;
+        return poke_bstr(pbstrName, tt_SysAllocString(vol));
     }
     HRESULT WINAPI put_VolumeName(BSTR pbstrName) override
     {
@@ -3846,8 +3844,7 @@ public:
         WCHAR fs[64] = { 'N', 'T', 'F', 'S', 0 };
         auto gvi = lookup_fn<BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD)>("kernel32", "GetVolumeInformationW");
         if (gvi && !root_.empty()) gvi(reinterpret_cast<const WCHAR *>(root_.c_str()), nullptr, 0, nullptr, nullptr, nullptr, fs, 64);
-        *pbstrFileSystem = tt_SysAllocString(fs);
-        return S_OK;
+        return poke_bstr(pbstrFileSystem, tt_SysAllocString(fs));
     }
     HRESULT WINAPI get_SerialNumber(LONG *pulSerialNumber) override
     {
@@ -6696,9 +6693,9 @@ public:
         std::u16string src;
         if (!safe_read_wstr(Src, &src, true)) return E_INVALIDARG;
         auto ees = lookup_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
-        if (!ees) { *out_Dst = alloc_bstr(src); return S_OK; }
+        if (!ees) return poke_bstr(out_Dst, alloc_bstr(src));
         DWORD need = ees(reinterpret_cast<const WCHAR *>(src.c_str()), nullptr, 0);
-        if (need == 0) { *out_Dst = tt_SysAllocStringLen(nullptr, 0); return S_OK; }
+        if (need == 0) return poke_bstr(out_Dst, tt_SysAllocStringLen(nullptr, 0));
         std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[need]);
         if (!buf) return E_OUTOFMEMORY;
         DWORD got = ees(reinterpret_cast<const WCHAR *>(src.c_str()), buf.get(), need);
@@ -7283,14 +7280,12 @@ public:
     HRESULT WINAPI get_Organization(BSTR *out_Organization) override
     {
         if (!out_Organization || !tt_mem_writable(out_Organization, sizeof(BSTR))) return E_POINTER;
-        *out_Organization = tt_SysAllocStringLen(nullptr, 0);
-        return S_OK;
+        return poke_bstr(out_Organization, tt_SysAllocStringLen(nullptr, 0));
     }
     HRESULT WINAPI get_Site(BSTR *out_Site) override
     {
         if (!out_Site || !tt_mem_writable(out_Site, sizeof(BSTR))) return E_POINTER;
-        *out_Site = tt_SysAllocStringLen(nullptr, 0);
-        return S_OK;
+        return poke_bstr(out_Site, tt_SysAllocStringLen(nullptr, 0));
     }
     HRESULT WINAPI MapNetworkDrive(BSTR LocalName, BSTR RemoteName, VARIANT *, VARIANT *, VARIANT *) override
     {
@@ -8680,12 +8675,18 @@ public:
         if (pHelp && tt_mem_writable(pHelp, sizeof(DWORD))) *pHelp = 0;
         if (pHelpFile && tt_mem_writable(pHelpFile, sizeof(BSTR))) *pHelpFile = nullptr;
         if (memid == -1) {
-            if (pName && tt_mem_writable(pName, sizeof(BSTR))) *pName = alloc_bstr(u"IDispatch");
+            if (pName) {
+                if (!tt_mem_writable(pName, sizeof(BSTR))) return E_POINTER;
+                return poke_bstr(pName, alloc_bstr(u"IDispatch"));
+            }
             return S_OK;
         }
         int idx = (int)(memid - 0x60000000);
         if (idx < 0 || idx >= 7) return TYPE_E_ELEMENTNOTFOUND_;
-        if (pName && tt_mem_writable(pName, sizeof(BSTR))) *pName = alloc_bstr(tt_ascii_to_u16(dispatch_methods()[idx]));
+        if (pName) {
+            if (!tt_mem_writable(pName, sizeof(BSTR))) return E_POINTER;
+            return poke_bstr(pName, alloc_bstr(tt_ascii_to_u16(dispatch_methods()[idx])));
+        }
         return S_OK;
     }
     HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *p1, BSTR *p2, WORD *p3) override
@@ -8981,18 +8982,27 @@ public:
         if (pHelp && tt_mem_writable(pHelp, sizeof(DWORD))) *pHelp = 0;
         if (pHelpFile && tt_mem_writable(pHelpFile, sizeof(BSTR))) *pHelpFile = nullptr;
         if (memid == -1) {
-            if (pName && tt_mem_writable(pName, sizeof(BSTR))) *pName = alloc_bstr(type_name_);
+            if (pName) {
+                if (!tt_mem_writable(pName, sizeof(BSTR))) return E_POINTER;
+                return poke_bstr(pName, alloc_bstr(type_name_));
+            }
             return S_OK;
         }
         for (const auto &v : vars_) {
             if (v.memid == memid) {
-                if (pName && tt_mem_writable(pName, sizeof(BSTR))) *pName = alloc_bstr(v.name);
+                if (pName) {
+                    if (!tt_mem_writable(pName, sizeof(BSTR))) return E_POINTER;
+                    return poke_bstr(pName, alloc_bstr(v.name));
+                }
                 return S_OK;
             }
         }
         for (const auto &f : funcs_) {
             if (f.memid == memid) {
-                if (pName && tt_mem_writable(pName, sizeof(BSTR))) *pName = alloc_bstr(f.name);
+                if (pName) {
+                    if (!tt_mem_writable(pName, sizeof(BSTR))) return E_POINTER;
+                    return poke_bstr(pName, alloc_bstr(f.name));
+                }
                 return S_OK;
             }
         }

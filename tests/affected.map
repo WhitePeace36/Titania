@@ -25398,6 +25398,7 @@ src/comm.cpp                          ^test_h55_p0_dlk1_com1_1440\b
 src/mmio.cpp                          ^test_h55_p0_dlk1_com1_1440\b
 tests/test_h55_p0_dlk1_com1_1440.c    ^test_h55_p0_dlk1_com1_1440\b
 src/mshtml_dom.cpp                    ^test_h55_p1_mshtml_stl_1440\b
+src/mshtml_doc.cpp                    ^test_h55_p1_mshtml_stl_1440\b
 src/mshtml_location.cpp               ^test_h55_p1_mshtml_stl_1440\b
 src/mshtml_style.cpp                  ^test_h55_p1_mshtml_stl_1440\b
 src/mshtml_events.cpp                 ^test_h55_p1_mshtml_stl_1440\b

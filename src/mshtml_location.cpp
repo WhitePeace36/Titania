@@ -3468,8 +3468,10 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         DISPPARAMS dp{};
         if (!pdp || !tt_probe_peek_copy(&dp, pdp, sizeof(DISPPARAMS))) return E_INVALIDARG;
         size_t arg_bytes = 0;
+        uintptr_t end_addr = 0;
         if (dp.cArgs < 1 || !dp.rgvarg ||
-            !tt::checked_mul((size_t)dp.cArgs, sizeof(VARIANT), &arg_bytes))
+            !tt::checked_mul((size_t)dp.cArgs, sizeof(VARIANT), &arg_bytes) ||
+            !tt::checked_add((uintptr_t)dp.rgvarg, arg_bytes, &end_addr))
             return E_INVALIDARG;
         bool ie9 = is_ie9_mode();
         if (!ie9 && !pspCaller) return (HRESULT)0x80004004u /* E_ABORT */;

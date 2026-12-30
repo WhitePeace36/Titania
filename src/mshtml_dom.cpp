@@ -6978,8 +6978,7 @@ public:
         DISPPARAMS ldp{};
         bool has_dp = false;
         if (dp) {
-            if (!tt_mem_readable(dp, sizeof(DISPPARAMS))) return E_POINTER;
-            memcpy(&ldp, dp, sizeof(ldp));
+            if (!tt_probe_peek_copy(&ldp, dp, sizeof(ldp))) return E_POINTER;
             has_dp = true;
         }
         if (id == 0 && (flags & 2) && (!has_dp || ldp.cArgs == 0) && res) {
@@ -7636,8 +7635,7 @@ public:
         DISPPARAMS ldp{};
         bool has_dp = false;
         if (dp) {
-            if (!tt_mem_readable(dp, sizeof(DISPPARAMS))) return E_POINTER;
-            memcpy(&ldp, dp, sizeof(ldp));
+            if (!tt_probe_peek_copy(&ldp, dp, sizeof(ldp))) return E_POINTER;
             has_dp = true;
         }
         if (id == 0 && (flags & 2) && (!has_dp || ldp.cArgs == 0) && res) {
@@ -7647,7 +7645,9 @@ public:
         }
         if (id == 0 && has_dp && ldp.cArgs >= 1) {
             size_t arg_bytes = 0;
-            if (!ldp.rgvarg || !tt::checked_mul((size_t)ldp.cArgs, sizeof(VARIANT), &arg_bytes))
+            uintptr_t end_addr = 0;
+            if (!ldp.rgvarg || !tt::checked_mul((size_t)ldp.cArgs, sizeof(VARIANT), &arg_bytes) ||
+                !tt::checked_add((uintptr_t)ldp.rgvarg, arg_bytes, &end_addr))
                 return E_INVALIDARG;
             VARIANT vname{}, vidx{};
             if (!tt_probe_peek_copy(&vname, &ldp.rgvarg[ldp.cArgs - 1], sizeof(VARIANT))) return E_POINTER;
@@ -8107,8 +8107,7 @@ public:
         DISPPARAMS ldp{};
         bool has_dp = false;
         if (dp) {
-            if (!tt_mem_readable(dp, sizeof(DISPPARAMS))) return E_POINTER;
-            memcpy(&ldp, dp, sizeof(ldp));
+            if (!tt_probe_peek_copy(&ldp, dp, sizeof(ldp))) return E_POINTER;
             has_dp = true;
         }
         if (id == 0 && (flags & 2) && (!has_dp || ldp.cArgs == 0) && res) {
@@ -13049,8 +13048,7 @@ public:
         DISPPARAMS ldp{};
         bool has_dp = false;
         if (dp) {
-            if (!tt_mem_readable(dp, sizeof(DISPPARAMS))) return E_POINTER;
-            memcpy(&ldp, dp, sizeof(ldp));
+            if (!tt_probe_peek_copy(&ldp, dp, sizeof(ldp))) return E_POINTER;
             has_dp = true;
         }
         if (id == 0 && (flags & 2) && (!has_dp || ldp.cArgs == 0) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
@@ -14216,9 +14214,13 @@ static void collect_teardown_locked(DomNode *root,
         for (const auto &e : cur->expandos_) {
             if (!e.second.live || !e.second.val || (e.second.val->v.vt != VT_DISPATCH && e.second.val->v.vt != VT_UNKNOWN)) continue;
             tt::IUnknown *u = (e.second.val->v.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(e.second.val->v.pdispVal) : e.second.val->v.punkVal;
-            if (!u || !tt::try_vec_grow(cands, cands.size() + 1)) continue;
+            if (!u) continue;
+            std::u16string k;
+            if (!tt::try_str_reserve(k, e.first.size())) continue;
+            k = e.first;
+            if (!tt::try_vec_grow(cands, cands.size() + 1)) continue;
             cur->add_ref();
-            cands.push_back(ExpandoCand{ cur, e.first, e.second.val });
+            cands.push_back(ExpandoCand{ cur, std::move(k), e.second.val });
         }
         size_t need = 0;
         if (!cur->children_.empty() && tt::checked_add(st.size(), cur->children_.size(), &need) &&

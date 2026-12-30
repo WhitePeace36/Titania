@@ -2859,11 +2859,12 @@ static WINAPI DWORD tt_WlanGetSecuritySettings(HANDLE hClientHandle, DWORD Secur
             sddl = st.sddls[SecurableObject];
         }
     }
-    if (!user_set) sddl.assign(default_sddl);
-    WCHAR *out = (WCHAR *)wlan_alloc((sddl.size() + 1) * sizeof(WCHAR));
+    const char16_t *src = user_set ? sddl.data() : default_sddl;
+    const size_t len = user_set ? sddl.size() : (sizeof(default_sddl) / sizeof(default_sddl[0]) - 1u);
+    WCHAR *out = (WCHAR *)wlan_alloc((len + 1u) * sizeof(WCHAR));
     if (!out) return ERR_NOT_ENOUGH_MEMORY_;
-    memcpy(out, sddl.data(), sddl.size() * sizeof(WCHAR));
-    out[sddl.size()] = 0;
+    memcpy(out, src, len * sizeof(WCHAR));
+    out[len] = 0;
     if (pValueType) *pValueType = user_set ? WLAN_OPCODE_VAL_USER : WLAN_OPCODE_VAL_QUERY_ONLY;
     *pstrCurrentSDDL = out;
     if (pdwGrantedAccess) *pdwGrantedAccess = 0x001200A9; /* WLAN_EXECUTE_ACCESS */

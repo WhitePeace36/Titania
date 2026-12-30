@@ -4404,7 +4404,7 @@ static WINAPI HRESULT tt_SwDeviceInterfaceRegister(HANDLE hSwDevice, const GUID_
             }
             return E_OUTOFMEMORY;
         }
-        g_reg_interfaces[path_low] = RegisteredDevIface{ 0, g, path, enabled != FALSE };
+        g_reg_interfaces[path_low] = RegisteredDevIface{ 0, g, std::move(path), enabled != FALSE };
         for (auto &sp : staged) {
             set_custom_prop_locked(1 /* DevObjectTypeDeviceInterface */, path_low, sp.key, sp.store, sp.locale, sp.type,
                                    nullptr, 0, &sp.data);

@@ -1185,10 +1185,14 @@ public:
                 const bool is_put = (f & 4 /* DISPATCH_PROPERTYPUT */) != 0 || (f & 8 /* DISPATCH_PROPERTYPUTREF */) != 0;
                 const bool is_get = (f & 2 /* DISPATCH_PROPERTYGET */) != 0;
                 const bool is_call = (f & 1 /* DISPATCH_METHOD */) != 0;
-                if (is_put && dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs >= 1 &&
-                    dp->rgvarg && tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) {
+                if (is_put) {
+                    DISPPARAMS dsnap{};
+                    VARIANT arg0{};
+                    if (!dp || !tt_probe_peek_copy(&dsnap, dp, sizeof(dsnap)) || dsnap.cArgs < 1 ||
+                        !dsnap.rgvarg || !tt_probe_peek_copy(&arg0, dsnap.rgvarg, sizeof(arg0)))
+                        return E_INVALIDARG;
                     HRESULT hr = S_OK;
-                    auto box = VariantBox::copy_from(dp->rgvarg[0], &hr);
+                    auto box = VariantBox::copy_from(arg0, &hr);
                     if (!box) return hr;
                     std::shared_ptr<VariantBox> old;
                     pthread_mutex_lock(&e_->mu_);

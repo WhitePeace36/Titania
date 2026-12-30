@@ -388,6 +388,25 @@ static void test_mshtml(void)
         }
     }
 
+    /* 1f. H55-AV-02: document expando PUT with bad rgvarg -> E_INVALIDARG (no fallthrough) */
+    {
+        IDispatchEx *dex = NULL;
+        if (IHTMLDocument2_QueryInterface(doc, &IID_IDispatchEx, (void **)&dex) == S_OK && dex) {
+            BSTR bnm = SysAllocString(L"docExp");
+            DISPID eid = -1;
+            if (IDispatchEx_GetDispID(dex, bnm, fdexNameEnsure, &eid) == S_OK) {
+                DISPPARAMS bad_dp;
+                memset(&bad_dp, 0, sizeof(bad_dp));
+                bad_dp.cArgs = 1;
+                bad_dp.rgvarg = (VARIANT *)(uintptr_t)0x00010000u;
+                HRESULT hr = IDispatchEx_InvokeEx(dex, eid, 0, DISPATCH_PROPERTYPUT, &bad_dp, NULL, NULL, NULL);
+                CHECK(hr == E_INVALIDARG, "H55-AV-02: HtmlDoc expando PUT with bad rgvarg -> E_INVALIDARG (hr=0x%08lx)", (unsigned long)hr);
+            }
+            SysFreeString(bnm);
+            IDispatchEx_Release(dex);
+        }
+    }
+
     if (doc3) IHTMLDocument3_Release(doc3);
     IHTMLDocument2_Release(doc);
 }
