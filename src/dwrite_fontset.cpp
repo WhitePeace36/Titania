@@ -22,6 +22,7 @@
 #include <array>
 #include <algorithm>
 #include <new>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace tt_dwrite_fontset {
@@ -605,46 +606,55 @@ struct FontSetEntry {
         };
         return dwrite_create_font_face_ref1(file.get(), unix_path, index, sims, std_axes, 4, out);
     }
+    template <class Fn>
+    void for_each_effective_range(Fn &&fn) const
+    {
+        if (!axis_ranges.empty()) {
+            for (const auto &r : axis_ranges) fn(r);
+        } else if (!axis_values.empty()) {
+            for (const auto &v : axis_values) fn(DWRITE_FONT_AXIS_RANGE_{ v.axisTag, v.value, v.value });
+        } else {
+            fn(DWRITE_FONT_AXIS_RANGE_{ DWRITE_FONT_AXIS_TAG_WEIGHT_, (FLOAT)weight, (FLOAT)weight });
+            FLOAT wd = dwrite_stretch_to_width(stretch);
+            fn(DWRITE_FONT_AXIS_RANGE_{ DWRITE_FONT_AXIS_TAG_WIDTH_, wd, wd });
+            FLOAT sl = style == 1 ? -20.0f : 0.0f;
+            fn(DWRITE_FONT_AXIS_RANGE_{ DWRITE_FONT_AXIS_TAG_SLANT_, sl, sl });
+            FLOAT it = style == 2 ? 1.0f : 0.0f;
+            fn(DWRITE_FONT_AXIS_RANGE_{ DWRITE_FONT_AXIS_TAG_ITALIC_, it, it });
+        }
+    }
     std::vector<DWRITE_FONT_AXIS_RANGE_> effective_ranges() const
     {
         if (!axis_ranges.empty()) return axis_ranges;
         std::vector<DWRITE_FONT_AXIS_RANGE_> out;
-        if (!axis_values.empty()) {
-            for (const auto &v : axis_values) out.push_back({ v.axisTag, v.value, v.value });
-        } else {
-            out.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT_, (FLOAT)weight, (FLOAT)weight });
-            FLOAT wd = dwrite_stretch_to_width(stretch);
-            out.push_back({ DWRITE_FONT_AXIS_TAG_WIDTH_, wd, wd });
-            FLOAT sl = style == 1 ? -20.0f : 0.0f;
-            out.push_back({ DWRITE_FONT_AXIS_TAG_SLANT_, sl, sl });
-            FLOAT it = style == 2 ? 1.0f : 0.0f;
-            out.push_back({ DWRITE_FONT_AXIS_TAG_ITALIC_, it, it });
-        }
+        for_each_effective_range([&](const DWRITE_FONT_AXIS_RANGE_ &r) { out.push_back(r); });
         return out;
     }
     bool matches_axis_range(const DWRITE_FONT_AXIS_RANGE_ &q) const
     {
-        auto rs = effective_ranges();
-        for (const auto &r : rs) {
-            if (r.axisTag == q.axisTag)
-                return r.minValue <= q.maxValue && r.maxValue >= q.minValue;
-        }
-        return false;
+        bool found = false, match = false;
+        for_each_effective_range([&](const DWRITE_FONT_AXIS_RANGE_ &r) {
+            if (!found && r.axisTag == q.axisTag) {
+                found = true;
+                match = (r.minValue <= q.maxValue && r.maxValue >= q.minValue);
+            }
+        });
+        return match;
     }
     double axis_distance(const DWRITE_FONT_AXIS_VALUE_ *vals, UINT32 count) const
     {
         if (!vals || !count) return 0.0;
-        auto rs = effective_ranges();
         double dist = 0.0;
         for (UINT32 i = 0; i < count; i++) {
             double best = 1000.0;
-            for (const auto &r : rs) {
-                if (r.axisTag != vals[i].axisTag) continue;
+            bool found = false;
+            for_each_effective_range([&](const DWRITE_FONT_AXIS_RANGE_ &r) {
+                if (found || r.axisTag != vals[i].axisTag) return;
                 FLOAT v = vals[i].value;
                 FLOAT d = v < r.minValue ? (r.minValue - v) : (v > r.maxValue ? (v - r.maxValue) : 0.0f);
                 best = (double)d;
-                break;
-            }
+                found = true;
+            });
             dist += best;
         }
         return dist;
@@ -1467,20 +1477,26 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         *actual_num_ranges = 0;
         if (num_ranges && !axis_ranges) return E_INVALIDARG;
         std::vector<DWRITE_FONT_AXIS_RANGE_> all;
+        std::unordered_map<UINT32, size_t> tag_idx;
+        bool oom = false;
         for (const auto &e : entries) {
-            auto rs = e->effective_ranges();
-            for (const auto &r : rs) {
-                bool merged = false;
-                for (auto &a : all) {
-                    if (a.axisTag == r.axisTag) {
-                        a.minValue = std::min(a.minValue, r.minValue);
-                        a.maxValue = std::max(a.maxValue, r.maxValue);
-                        merged = true;
-                        break;
+            e->for_each_effective_range([&](const DWRITE_FONT_AXIS_RANGE_ &r) {
+                if (oom) return;
+                auto it = tag_idx.find(r.axisTag);
+                if (it != tag_idx.end()) {
+                    auto &a = all[it->second];
+                    a.minValue = std::min(a.minValue, r.minValue);
+                    a.maxValue = std::max(a.maxValue, r.maxValue);
+                } else {
+                    if (!tt::try_vec_grow(all, all.size() + 1) || !tt::try_hash_insert_probe(tag_idx)) {
+                        oom = true;
+                        return;
                     }
+                    tag_idx.emplace(r.axisTag, all.size());
+                    all.push_back(r);
                 }
-                if (!merged) all.push_back(r);
-            }
+            });
+            if (oom) return E_OUTOFMEMORY;
         }
         size_t cb = 0, copy_n = std::min<size_t>(num_ranges, all.size());
         if (copy_n && (!tt::checked_mul(copy_n, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_writable(axis_ranges, cb)))

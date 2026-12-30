@@ -497,7 +497,7 @@ struct ObjState {
         return false;
     }
 
-    HRESULT add_destroy_cb(D3DRMOBJECTCALLBACK_ cb, void *ctx)
+    [[gnu::noinline]] HRESULT WINAPI add_destroy_cb(D3DRMOBJECTCALLBACK_ cb, void *ctx)
     {
         if (!cb) return D3DRMERR_BADVALUE_;
         tt::ScopedLock l(mu);
@@ -505,7 +505,7 @@ struct ObjState {
         destroy_cbs.insert(destroy_cbs.begin(), { cb, ctx });
         return D3DRM_OK_;
     }
-    HRESULT del_destroy_cb(D3DRMOBJECTCALLBACK_ cb, void *ctx)
+    [[gnu::noinline]] HRESULT WINAPI del_destroy_cb(D3DRMOBJECTCALLBACK_ cb, void *ctx)
     {
         if (!cb) return D3DRMERR_BADVALUE_;
         tt::ScopedLock l(mu);
@@ -524,7 +524,7 @@ struct ObjState {
         cbs_undo.end();
         delete cbs;
     }
-    HRESULT set_name(const char *s)
+    [[gnu::noinline]] HRESULT WINAPI set_name(const char *s)
     {
         if (!s) { tt::ScopedLock l(mu); name.clear(); return D3DRM_OK_; }
         size_t n = 0;
@@ -536,7 +536,7 @@ struct ObjState {
         name.swap(tmp);
         return D3DRM_OK_;
     }
-    HRESULT get_name(DWORD *sz, char *out)
+    [[gnu::noinline]] HRESULT WINAPI get_name(DWORD *sz, char *out)
     {
         if (!sz || !tt_mem_writable(sz, sizeof(DWORD))) return E_INVALIDARG;
         DWORD cap = *sz;
@@ -556,7 +556,7 @@ struct ObjState {
         *sz = req;
         return D3DRM_OK_;
     }
-    HRESULT get_class_name(DWORD *sz, char *out)
+    [[gnu::noinline]] HRESULT WINAPI get_class_name(DWORD *sz, char *out)
     {
         if (!sz || !tt_mem_writable(sz, sizeof(DWORD))) return E_INVALIDARG;
         DWORD req = (DWORD)(strlen(classname) + 1);

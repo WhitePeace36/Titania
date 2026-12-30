@@ -593,7 +593,6 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoA(LPCSTR path, DWORD attrs, SHFILEINFOA_
     return r;
 }
 /* SHAddToRecentDocs: manages .lnk entries in the prefix's Recent folder safely (O_NOFOLLOW) */
-static pthread_mutex_t recent_docs_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static std::string recent_docs_dir_unix(bool create)
 {
@@ -642,7 +641,6 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
     tt_set_last_error(0);
     if (!pv) {
         std::string dir = recent_docs_dir_unix(false);
-        pthread_mutex_lock(&recent_docs_lock);
         if (!dir.empty()) {
             int dfd = tt_open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (dfd >= 0) {
@@ -664,7 +662,6 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
                 }
             }
         }
-        pthread_mutex_unlock(&recent_docs_lock);
         return;
     }
 
@@ -712,10 +709,8 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
             bool ok = tt_write_all_fd(fd, blob.data(), blob.size());
             if (close(fd) != 0) ok = false;
             if (ok) {
-                pthread_mutex_lock(&recent_docs_lock);
                 if (renameat(dfd, tmp_name, dfd, lnk_name.c_str()) != 0)
                     unlinkat(dfd, tmp_name, 0);
-                pthread_mutex_unlock(&recent_docs_lock);
             } else {
                 unlinkat(dfd, tmp_name, 0);
             }

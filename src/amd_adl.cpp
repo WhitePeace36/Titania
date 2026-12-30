@@ -22,11 +22,16 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/retire_drain.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <dirent.h>
+#include <errno.h>
 #include <climits>
 #include <new>
+#include <string>
+#include <time.h>
+#include <unordered_map>
 #include <vector>
 
 enum {
@@ -410,9 +415,25 @@ static CDECL int tt_ADL2_Graphics_VersionsX3_Get(void *ctx, int i, ADLVersionsIn
     return ADL_OK;
 }
 
+static uint64_t adl_mono_ms(void)
+{
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
 /* GRAPHICS_PLATFORM_DESKTOP 0, MOBILE 1: a machine with a battery is a notebook */
 static bool has_battery(void)
 {
+    static uint64_t g_batt_cache = 0; /* bit63: valid, bit62: has_battery, bits0..61: mono_ms */
+    constexpr uint64_t kValidBit = 1ULL << 63;
+    constexpr uint64_t kValBit   = 1ULL << 62;
+    constexpr uint64_t kTsMask   = (1ULL << 62) - 1ULL;
+    constexpr uint64_t kTtlMs    = 5000ULL;
+    uint64_t now = adl_mono_ms() & kTsMask;
+    uint64_t cur = __atomic_load_n(&g_batt_cache, __ATOMIC_ACQUIRE);
+    if ((cur & kValidBit) && ((now - (cur & kTsMask)) & kTsMask) < kTtlMs)
+        return (cur & kValBit) != 0;
     bool r = false;
     if (DIR *d = opendir("/sys/class/power_supply")) {
         while (dirent *e = readdir(d)) {
@@ -430,6 +451,8 @@ static bool has_battery(void)
         }
         closedir(d);
     }
+    uint64_t next = kValidBit | (r ? kValBit : 0ULL) | now;
+    __atomic_store_n(&g_batt_cache, next, __ATOMIC_RELEASE);
     return r;
 }
 static CDECL int tt_ADL2_Graphics_Platform_Get(void *ctx, int *platform)
@@ -787,20 +810,75 @@ static CDECL int tt_ADL2_Display_DDCInfo2_Get(void *ctx, int i, int display, ADL
 static CDECL int tt_ADL_Display_DDCInfo2_Get(int i, int display, ADLDDCInfo2 *info) { return tt_ADL2_Display_DDCInfo2_Get(nullptr, i, display, info); }
 
 /* ---- sensors: the amdgpu driver's sysfs files */
+struct HwmonTempCache {
+    std::string temp_path;
+    uint64_t ts_ms = 0;
+};
+static pthread_mutex_t g_hwmon_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<std::string, HwmonTempCache> g_hwmon_temp_cache;
+
 static int temperature_mc(const tt_gpu &g)   /* millidegrees Celsius, -1 unknown */
 {
     char dir[512]; tt_gpu_sysfs(g, dir, sizeof dir);
     if (!*dir) return -1;
+    constexpr uint64_t kHwmonTtlMs = 5000ULL;
+    uint64_t now = adl_mono_ms();
+    std::string key;
+    if (!tt::try_str_reserve(key, strlen(dir))) return -1;
+    key.assign(dir);
+    std::string cached_path;
+    bool cache_hit = false;
+    bool neg_fresh = false;
+    {
+        tt::ScopedLock lk(g_hwmon_cache_mu);
+        auto it = g_hwmon_temp_cache.find(key);
+        if (it != g_hwmon_temp_cache.end()) {
+            cache_hit = true;
+            if (!it->second.temp_path.empty()) {
+                if (tt::try_str_reserve(cached_path, it->second.temp_path.size()))
+                    cached_path.assign(it->second.temp_path);
+            } else if ((now - it->second.ts_ms) < kHwmonTtlMs) {
+                neg_fresh = true;
+            }
+        }
+    }
+    if (neg_fresh) return -1;
+    if (cache_hit && !cached_path.empty()) {
+        int r = -1;
+        if (FILE *f = fopen(cached_path.c_str(), "re")) {
+            if (fscanf(f, "%d", &r) != 1) r = -1;
+            fclose(f);
+            return r;
+        }
+        if (errno != ENOENT && errno != ENODEV) return -1;
+    }
     strncat(dir, "/hwmon", sizeof dir - strlen(dir) - 1);
     int r = -1;
+    std::string found_path;
     if (DIR *d = opendir(dir)) {
         while (dirent *e = readdir(d)) {
             if (strncmp(e->d_name, "hwmon", 5)) continue;
             char p[800]; snprintf(p, sizeof p, "%s/%s/temp1_input", dir, e->d_name);
-            if (FILE *f = fopen(p, "re")) { if (fscanf(f, "%d", &r) != 1) r = -1; fclose(f); }
-            if (r >= 0) break;
+            if (FILE *f = fopen(p, "re")) {
+                if (fscanf(f, "%d", &r) != 1) r = -1;
+                fclose(f);
+                if (r >= 0) {
+                    if (tt::try_str_reserve(found_path, strlen(p))) found_path.assign(p);
+                    break;
+                }
+            }
         }
         closedir(d);
+    }
+    {
+        tt::ScopedLock lk(g_hwmon_cache_mu);
+        auto it = g_hwmon_temp_cache.find(key);
+        if (it != g_hwmon_temp_cache.end()) {
+            it->second.temp_path = std::move(found_path);
+            it->second.ts_ms = now;
+        } else if (tt::try_hash_insert_probe(g_hwmon_temp_cache)) {
+            g_hwmon_temp_cache.emplace(std::move(key), HwmonTempCache{ std::move(found_path), now });
+        }
     }
     return r;
 }

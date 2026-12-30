@@ -1946,19 +1946,42 @@ static WINAPI DWORD tt_GetGlyphOutlineWow(HDC hdc, UINT uChar, UINT fuFormat,
 }
 
 /* _GetHFONT@4 */
-static WINAPI HGDIOBJ tt_GetHFONT(HDC hdc)
+static WINAPI TT_NOSP HGDIOBJ tt_GetHFONT(HDC hdc)
 {
     if (!hdc) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    gdi_guard g;
-    gdi_dc *dc = gdi_get_dc(hdc);
-    if (!dc) {
+    gdi_shared_guard_ms g;
+    uint32_t v = (uint32_t)(uintptr_t)hdc, i = v & 0xFFFFu;
+    if (!i) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    return dc->s.font;
+    const gdi_slot &sl = gdi_slots[i];
+    uint32_t meta = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE);
+    if ((meta >> 16) != (v >> 16) || !gdi_type_matches(G_DC, (int)(meta & 0xFFu))) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    gdi_obj *o = __atomic_load_n(&sl.obj, __ATOMIC_ACQUIRE);
+    if (!o) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    if (g.stripe >= 0 && (int)(meta & 0xFFu) == G_MEMDC) {
+        gdi_obj_fast_lock(o);
+        bool ok = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE) == meta &&
+                  __atomic_load_n(&sl.obj, __ATOMIC_RELAXED) == o;
+        HGDIOBJ font = ok ? static_cast<gdi_dc *>(o)->s.font : nullptr;
+        gdi_obj_fast_unlock(o);
+        if (!ok) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+        return font;
+    }
+    return static_cast<gdi_dc *>(o)->s.font;
 }
 
 /* _GetProcessSessionFonts@20 */
@@ -2102,34 +2125,52 @@ static WINAPI BOOL tt_GetTextExtentExPointWPri(HDC hdc, LPCWSTR lpwsz, int cwc, 
 /* _GetTextFaceAliasW@12 */
 static WINAPI int tt_GetTextFaceAliasW(HDC hdc, int cChar, LPWSTR pszOut)
 {
-    std::u16string alias;
+    WCHAR alias[64] = {};
+    size_t alias_len = 0;
     {
-        gdi_guard g;
-        gdi_dc *dc = gdi_get_dc(hdc);
-        if (!dc) {
+        gdi_shared_guard_ms g;
+        uint32_t v = (uint32_t)(uintptr_t)hdc, i = v & 0xFFFFu;
+        const gdi_slot *sl = i ? &gdi_slots[i] : nullptr;
+        uint32_t meta = sl ? __atomic_load_n(&sl->fast_meta, __ATOMIC_ACQUIRE) : 0u;
+        int ty = (int)(meta & 0xFFu);
+        gdi_obj *o = (sl && (meta >> 16) == (v >> 16) && gdi_type_matches(G_DC, ty))
+            ? __atomic_load_n(&sl->obj, __ATOMIC_ACQUIRE) : nullptr;
+        if (!o) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return 0;
         }
-        gdi_font *font = static_cast<gdi_font *>(gdi_get(dc->s.font, G_FONT));
+        HGDIOBJ hfont = nullptr;
+        if (g.stripe >= 0 && ty == G_MEMDC) {
+            gdi_obj_fast_lock(o);
+            bool ok = __atomic_load_n(&sl->fast_meta, __ATOMIC_ACQUIRE) == meta &&
+                      __atomic_load_n(&sl->obj, __ATOMIC_RELAXED) == o;
+            if (ok) hfont = static_cast<gdi_dc *>(o)->s.font;
+            gdi_obj_fast_unlock(o);
+            if (!ok) {
+                tt_set_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+        } else {
+            hfont = static_cast<gdi_dc *>(o)->s.font;
+        }
+        gdi_font *font = static_cast<gdi_font *>(g ? gdi_get_shared(hfont, G_FONT) : gdi_get(hfont, G_FONT));
         if (font && font->lf.lfFaceName[0]) {
-            size_t n = 0;
-            while (n < 32 && font->lf.lfFaceName[n]) n++;
-            alias.assign((const char16_t *)font->lf.lfFaceName, n);
+            while (alias_len < 32 && font->lf.lfFaceName[alias_len]) {
+                alias[alias_len] = font->lf.lfFaceName[alias_len];
+                alias_len++;
+            }
         }
     }
-    if (alias.empty()) {
+    if (alias_len == 0) {
         typedef int (WINAPI *gtfw_t)(HDC, int, LPWSTR);
         static void *s_gtfw;
         auto pGtfw = cached_fn<gtfw_t>(&s_gtfw, "gdi32", "GetTextFaceW");
-        WCHAR tmp[64] = {};
-        if (pGtfw && pGtfw(hdc, 64, tmp) > 0) {
-            size_t n = 0;
-            while (n < 64 && tmp[n]) n++;
-            alias.assign((const char16_t *)tmp, n);
+        if (pGtfw && pGtfw(hdc, 64, alias) > 0) {
+            while (alias_len < 64 && alias[alias_len]) alias_len++;
         }
     }
     if (!pszOut) {
-        return (int)alias.size() + 1;
+        return (int)alias_len + 1;
     }
     if (cChar <= 0 || (size_t)cChar > SIZE_MAX / sizeof(WCHAR)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -2140,8 +2181,8 @@ static WINAPI int tt_GetTextFaceAliasW(HDC hdc, int cChar, LPWSTR pszOut)
         tt_set_last_error(probe_err(st));
         return 0;
     }
-    size_t copy_n = std::min<size_t>((size_t)(cChar - 1), alias.size());
-    if (copy_n > 0) memcpy(pszOut, alias.data(), copy_n * sizeof(WCHAR));
+    size_t copy_n = std::min<size_t>((size_t)(cChar - 1), alias_len);
+    if (copy_n > 0) memcpy(pszOut, alias, copy_n * sizeof(WCHAR));
     pszOut[copy_n] = 0;
     return (int)copy_n + 1;
 }

@@ -267,14 +267,25 @@ HDC gp_font_dc_acquire(const WCHAR *face, REAL em, INT style, BYTE quality, void
                 g_scratch_dc_cnt--;
             }
         }
-        if (!s) {
-            s = new (std::nothrow) ScratchFontDC();
-            if (s) {
-                s->dc = gdi().CreateCompatibleDC(nullptr);
-                if (!s->dc) { delete s; s = nullptr; }
+        if (s && u) u->held(s);
+    }
+    if (!s) {
+        s = new (std::nothrow) ScratchFontDC();
+        if (s) {
+            if (u) {
+                tt::NoStop ns;
+                u->held(s);
+            }
+            s->dc = gdi().CreateCompatibleDC(nullptr);
+            if (!s->dc) {
+                if (u) {
+                    tt::NoStop ns;
+                    u->end();
+                }
+                delete s;
+                s = nullptr;
             }
         }
-        if (s && u) u->held(s);
     }
     if (!s) return nullptr;
     if (!scratch_dc_select(s, face, em, style, quality)) {
@@ -553,12 +564,12 @@ static GpStatus add_font_bytes(GpFontCollection *c, const BYTE *p, size_t n, con
     size_t map_probe = 0;
     if (!tt::checked_mul(pairs.size(), (size_t)256, &map_probe)) return OutOfMemory;
     tt::ScopedLock lk(c->mu);
-    if (map_probe && !tt::try_alloc_probe(map_probe)) return OutOfMemory;
     if (file_opt) {
         size_t need = 0;
         if (!tt::checked_add(c->files.size(), (size_t)1, &need) || !tt::try_vec_grow(c->files, need)) return OutOfMemory;
-        c->files.push_back(std::move(fcopy));
     }
+    if (map_probe && !tt::try_alloc_probe(map_probe)) return OutOfMemory;
+    if (file_opt) c->files.push_back(std::move(fcopy));
     for (auto &pr : pairs) c->families.try_emplace(std::move(pr.first), std::move(pr.second));
     return Ok;
 }
@@ -613,8 +624,8 @@ static WINAPI GpStatus tt_GdipPrivateAddMemoryFont(GpFontCollection *c, const vo
     {
         tt::ScopedLock lk(c->mu);
         size_t need = 0;
-        if ((map_probe && !tt::try_alloc_probe(map_probe)) ||
-            !tt::checked_add(c->mem.size(), (size_t)1, &need) || !tt::try_vec_grow(c->mem, need)) {
+        if (!tt::checked_add(c->mem.size(), (size_t)1, &need) || !tt::try_vec_grow(c->mem, need) ||
+            (map_probe && !tt::try_alloc_probe(map_probe))) {
             oom = true;
         } else {
             for (auto &pr : pairs) c->families.try_emplace(std::move(pr.first), std::move(pr.second));

@@ -5965,7 +5965,7 @@ static WINAPI DWORD tt_wfpdiagW(int argc, WCHAR **argv)
 
 namespace {
 
-bool wfp_has_session(HANDLE eng_h)
+[[gnu::noinline, gnu::no_stack_protector]] bool WINAPI wfp_has_session(HANDLE eng_h)
 {
     if (!eng_h) return false;
     FwpEngine &eng = engine();
@@ -5973,7 +5973,7 @@ bool wfp_has_session(HANDLE eng_h)
     return eng.sessions.find(eng_h) != eng.sessions.end();
 }
 
-DWORD wfp_ext_session_err(HANDLE eng_h)
+[[gnu::no_stack_protector]] DWORD WINAPI wfp_ext_session_err(HANDLE eng_h)
 {
     return eng_h ? ERROR_INVALID_HANDLE : FWP_E_NULL_POINTER_;
 }
@@ -5982,7 +5982,7 @@ pthread_mutex_t g_wfp_ext_mu = PTHREAD_MUTEX_INITIALIZER;
 uintptr_t g_wfp_ext_next = 0x57460002u;
 std::unordered_map<uintptr_t, uint32_t> g_wfp_ext_handles; /* id -> tag */
 
-HANDLE wfp_ext_alloc(uint32_t tag)
+[[gnu::noinline]] HANDLE WINAPI wfp_ext_alloc(uint32_t tag)
 {
     tt::ScopedLock g(g_wfp_ext_mu);
     uintptr_t id = (g_wfp_ext_next += 4u) | 2u;
@@ -5990,7 +5990,7 @@ HANDLE wfp_ext_alloc(uint32_t tag)
     return (HANDLE)id;
 }
 
-bool wfp_ext_free(HANDLE h, uint32_t tag)
+[[gnu::noinline]] bool WINAPI wfp_ext_free(HANDLE h, uint32_t tag)
 {
     tt::ScopedLock g(g_wfp_ext_mu);
     auto it = g_wfp_ext_handles.find((uintptr_t)h);
@@ -5999,14 +5999,14 @@ bool wfp_ext_free(HANDLE h, uint32_t tag)
     return true;
 }
 
-bool wfp_ext_valid(HANDLE h, uint32_t tag)
+[[gnu::noinline, gnu::no_stack_protector]] bool WINAPI wfp_ext_valid(HANDLE h, uint32_t tag)
 {
     tt::ScopedLock g(g_wfp_ext_mu);
     auto it = g_wfp_ext_handles.find((uintptr_t)h);
     return it != g_wfp_ext_handles.end() && (!tag || it->second == tag);
 }
 
-DWORD wfp_enum_empty(HANDLE eng_h, HANDLE eh, uint32_t tag, void ***entries, UINT32 *num)
+[[gnu::noinline]] DWORD WINAPI wfp_enum_empty(HANDLE eng_h, HANDLE eh, uint32_t tag, void ***entries, UINT32 *num)
 {
     if (!entries || !tt_mem_writable(entries, sizeof *entries) || !num || !tt_mem_writable(num, sizeof *num))
         return FWP_E_NULL_POINTER_;

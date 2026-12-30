@@ -680,13 +680,13 @@ MMRESULT convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
             size_t pos = 0;
             uint8_t padded[2048 + AV_INPUT_BUFFER_PADDING_SIZE];
             while (pos + 4 <= len && dst_len - made >= d.align && m->pcm.empty()) {
-                if (!m->synced && pos + 10 <= len && !memcmp(in + pos, "ID3", 3)) {
+                if (!m->synced && len - pos >= 10 && !memcmp(in + pos, "ID3", 3)) {
                     size_t id3 = 10 + (((size_t)(in[pos + 6] & 0x7F) << 21) | ((size_t)(in[pos + 7] & 0x7F) << 14) | ((size_t)(in[pos + 8] & 0x7F) << 7) | (size_t)(in[pos + 9] & 0x7F));
-                    if (pos + id3 <= len) { pos += id3; continue; }
+                    if (id3 <= len - pos) { pos += id3; continue; }
                 }
                 const size_t flen = mp3_frame_bytes(in + pos, len - pos);
                 if (!flen || flen > 2048) { if (!m->synced) pos++; m->synced = false; continue; }
-                if (pos + flen + (m->synced ? 0 : 4) > len) break;
+                if (flen + (m->synced ? 0u : 4u) > len - pos) break;
                 if (!m->synced && !mp3_frame_bytes(in + pos + flen, len - pos - flen)) { pos++; continue; }
                 m->synced = true;
                 memcpy(padded, in + pos, flen);

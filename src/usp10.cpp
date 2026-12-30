@@ -1926,8 +1926,8 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
             uint64_t key = run_key(local_out.data(), ng, sa_local.fRTL);
             c->runs_old.erase(key);
             auto it_run = c->runs.find(key);
-            if (it_run != c->runs.end() || tt::try_hash_insert_probe(c->runs)) {
-                place_run &r = (it_run != c->runs.end()) ? it_run->second : c->runs[key];
+            if (it_run != c->runs.end()) {
+                place_run &r = it_run->second;
                 if (tt::try_vec_grow(r.glyphs, (size_t)ng) &&
                     tt::try_vec_grow(r.dadv, gl.size()) &&
                     tt::try_vec_grow(r.du, gl.size()) &&
@@ -1938,7 +1938,22 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
                     for (size_t k = 0; k < gl.size(); k++) { r.dadv[k] = gl[k].dadv; r.du[k] = gl[k].du; r.dv[k] = gl[k].dv; }
                     r.rtl = sa_local.fRTL;
                 } else {
-                    c->runs.erase(key);
+                    c->runs.erase(it_run);
+                }
+            } else {
+                place_run fresh;
+                if (tt::try_vec_grow(fresh.glyphs, (size_t)ng) &&
+                    tt::try_vec_grow(fresh.dadv, gl.size()) &&
+                    tt::try_vec_grow(fresh.du, gl.size()) &&
+                    tt::try_vec_grow(fresh.dv, gl.size())) {
+                    fresh.glyphs.assign(local_out.data(), local_out.data() + ng);
+                    fresh.dadv.resize(gl.size()); fresh.du.resize(gl.size()); fresh.dv.resize(gl.size());
+                    for (size_t k = 0; k < gl.size(); k++) { fresh.dadv[k] = gl[k].dadv; fresh.du[k] = gl[k].du; fresh.dv[k] = gl[k].dv; }
+                    fresh.rtl = sa_local.fRTL;
+                    if (tt::try_hash_insert_probe(c->runs)) {
+                        c->runs.emplace(key, std::move(fresh));
+                        c->runs_glyphs += (size_t)ng;
+                    }
                 }
             }
         } else if (!sa_local.fNoGlyphIndex && (!c->runs.empty() || !c->runs_old.empty())) {

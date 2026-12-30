@@ -2413,14 +2413,24 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
     {
         tt::ScopedLock l(g_heap_k2_lock);
         auto it = g_heap_tags_k2.find(hHeap);
-        if (it != g_heap_tags_k2.end() || tt::try_hash_insert_probe(g_heap_tags_k2)) {
-            HeapTagState &st = (it != g_heap_tags_k2.end()) ? it->second : g_heap_tags_k2[hHeap];
+        if (it != g_heap_tags_k2.end()) {
+            HeapTagState &st = it->second;
             if (added.size() <= MAX_WIN32_HEAP_TAG_INDEX &&
                 st.tags.size() <= MAX_WIN32_HEAP_TAG_INDEX - added.size()) {
                 size_t new_n = st.tags.size() + added.size();
                 if (tt::try_vec_grow(st.tags, new_n)) {
                     first_index = (DWORD)(st.tags.size() + 1u);
                     for (auto &e : added) st.tags.push_back(e);
+                    ok = true;
+                }
+            }
+        } else if (added.size() <= MAX_WIN32_HEAP_TAG_INDEX) {
+            HeapTagState fresh;
+            if (tt::try_vec_grow(fresh.tags, added.size())) {
+                for (auto &e : added) fresh.tags.push_back(e);
+                if (tt::try_hash_insert_probe(g_heap_tags_k2)) {
+                    g_heap_tags_k2.emplace(hHeap, std::move(fresh));
+                    first_index = 1u;
                     ok = true;
                 }
             }

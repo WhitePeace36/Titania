@@ -1604,14 +1604,15 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             if (n.empty()) return true;
             if (i0->first == r.startPosition) {
                 if (!tt::try_str_reserve(i0->second.family, n.size())) return false;
-            } else {
-                size_t nb = 0;
-                if (!tt::checked_mul(n.size() + 1u, sizeof(char16_t), &nb) || !tt::try_alloc_probe(nb))
-                    return false;
             }
             if (i0 != i1) {
                 for (auto it = std::next(i0); it != spans.end() && it->first < end; ++it)
                     if (!tt::try_str_reserve(it->second.family, n.size())) return false;
+            }
+            if (i0->first != r.startPosition) {
+                size_t nb = 0;
+                if (!tt::checked_mul(n.size() + 1u, sizeof(char16_t), &nb) || !tt::try_alloc_probe(nb))
+                    return false;
             }
             return true;
         });
@@ -1687,14 +1688,15 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             if (l.empty()) return true;
             if (i0->first == r.startPosition) {
                 if (!tt::try_str_reserve(i0->second.locale, l.size())) return false;
-            } else {
-                size_t lb = 0;
-                if (!tt::checked_mul(l.size() + 1u, sizeof(char16_t), &lb) || !tt::try_alloc_probe(lb))
-                    return false;
             }
             if (i0 != i1) {
                 for (auto it = std::next(i0); it != spans.end() && it->first < end; ++it)
                     if (!tt::try_str_reserve(it->second.locale, l.size())) return false;
+            }
+            if (i0->first != r.startPosition) {
+                size_t lb = 0;
+                if (!tt::checked_mul(l.size() + 1u, sizeof(char16_t), &lb) || !tt::try_alloc_probe(lb))
+                    return false;
             }
             return true;
         });

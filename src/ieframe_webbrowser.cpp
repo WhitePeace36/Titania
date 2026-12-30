@@ -1974,7 +1974,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     std::u16string mshtml_synced_url_;
     bool mshtml_url_dirty_ = true;
 
-    IHTMLDocument2_ie *ensure_mshtml_doc(IHTMLWindow2_ie **out_win = nullptr, IHTMLLocation_ie **out_loc = nullptr)
+    [[gnu::noinline]] IHTMLDocument2_ie *WINAPI ensure_mshtml_doc(IHTMLWindow2_ie **out_win = nullptr, IHTMLLocation_ie **out_loc = nullptr)
     {
         if (out_win) *out_win = nullptr;
         if (out_loc) *out_loc = nullptr;
@@ -3003,8 +3003,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             { tt::ScopedLock lk(o->mu_); h = o->effective_href_.empty() ? o->current_url_ : o->effective_href_; }
             return publish_bstr(p, alloc_bstr(h));
         }
-        template <typename Fn>
-        HRESULT fwd_loc_put(Fn &&fn)
+        [[gnu::noinline]] HRESULT WINAPI fwd_loc_put(HRESULT (WINAPI IHTMLLocation_ie::*method)(WCHAR *), WCHAR *v)
         {
             tt::CallRefs refs;
             IHTMLLocation_ie *ml = nullptr;
@@ -3012,7 +3011,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (md) refs.hold(md, release_unk_safe);
             if (ml) refs.hold(ml, release_unk_safe);
             if (!md || !ml) return E_FAIL;
-            HRESULT hr = fn(ml);
+            HRESULT hr = (ml->*method)(v);
             { tt::ScopedLock mlk(o->mshtml_mu_); o->mshtml_url_dirty_ = true; }
             WCHAR *nh = nullptr;
             if (SUCCEEDED(hr) && SUCCEEDED(ml->get_href(&nh)) && nh) {
@@ -3024,7 +3023,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             return hr;
         }
         template <typename Fn>
-        HRESULT fwd_loc_get(WCHAR **p, Fn &&fn)
+        [[gnu::always_inline]] HRESULT fwd_loc_get(WCHAR **p, Fn &&fn)
         {
             if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
             IHTMLLocation_ie *ml = nullptr;
@@ -3034,19 +3033,19 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             ml->Release(); md->Release();
             return hr;
         }
-        HRESULT WINAPI put_protocol(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_protocol(v); }); }
+        HRESULT WINAPI put_protocol(WCHAR *v) override { return fwd_loc_put(&IHTMLLocation_ie::put_protocol, v); }
         HRESULT WINAPI get_protocol(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_protocol(p); }); }
-        HRESULT WINAPI put_host(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_host(v); }); }
+        HRESULT WINAPI put_host(WCHAR *v) override { return fwd_loc_put(&IHTMLLocation_ie::put_host, v); }
         HRESULT WINAPI get_host(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_host(p); }); }
-        HRESULT WINAPI put_hostname(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_hostname(v); }); }
+        HRESULT WINAPI put_hostname(WCHAR *v) override { return fwd_loc_put(&IHTMLLocation_ie::put_hostname, v); }
         HRESULT WINAPI get_hostname(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_hostname(p); }); }
-        HRESULT WINAPI put_port(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_port(v); }); }
+        HRESULT WINAPI put_port(WCHAR *v) override { return fwd_loc_put(&IHTMLLocation_ie::put_port, v); }
         HRESULT WINAPI get_port(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_port(p); }); }
-        HRESULT WINAPI put_pathname(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_pathname(v); }); }
+        HRESULT WINAPI put_pathname(WCHAR *v) override { return fwd_loc_put(&IHTMLLocation_ie::put_pathname, v); }
         HRESULT WINAPI get_pathname(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_pathname(p); }); }
-        HRESULT WINAPI put_search(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_search(v); }); }
+        HRESULT WINAPI put_search(WCHAR *v) override { return fwd_loc_put(&IHTMLLocation_ie::put_search, v); }
         HRESULT WINAPI get_search(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_search(p); }); }
-        HRESULT WINAPI put_hash(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_hash(v); }); }
+        HRESULT WINAPI put_hash(WCHAR *v) override { return fwd_loc_put(&IHTMLLocation_ie::put_hash, v); }
         HRESULT WINAPI get_hash(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_hash(p); }); }
         HRESULT WINAPI reload(int16_t) override { return o->Refresh(); }
         HRESULT WINAPI replace(WCHAR *b) override { return put_href(b); }
@@ -3085,7 +3084,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                                    static_cast<EXCEPINFO *>(ei), ae);
         }
         template <typename Fn>
-        HRESULT fwd_win(Fn &&fn)
+        [[gnu::always_inline]] HRESULT fwd_win(Fn &&fn)
         {
             IHTMLWindow2_ie *mw = nullptr;
             IHTMLDocument2_ie *md = o->ensure_mshtml_doc(&mw, nullptr);
@@ -3391,7 +3390,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                                    static_cast<EXCEPINFO *>(ei), ae);
         }
         template <typename Fn>
-        HRESULT fwd_doc(Fn &&fn)
+        [[gnu::always_inline]] HRESULT fwd_doc(Fn &&fn)
         {
             IHTMLDocument2_ie *md = o->ensure_mshtml_doc();
             if (!md) return E_FAIL;

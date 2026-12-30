@@ -3867,7 +3867,17 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
     if (!tt_peek_copy(n.data(), us.Buffer, us.Length)) return ST_ACCESS_VIOLATION;
     if (oa_copy.RootDirectory) {
         if (n[0] == u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
-        n = (root_path == u"\\" ? root_path : root_path + u'\\') + n;
+        const bool need_sep = root_path != u"\\";
+        size_t total = 0;
+        if (!tt::checked_add(root_path.size(), (size_t)(need_sep ? 1u : 0u), &total) ||
+            !tt::checked_add(total, n.size(), &total))
+            return ST_NO_MEMORY;
+        std::u16string full;
+        if (!tt::try_str_reserve(full, total)) return ST_NO_MEMORY;
+        full.append(root_path);
+        if (need_sep) full.push_back(u'\\');
+        full.append(n);
+        n = std::move(full);
     } else if (n[0] != u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
     if (oa_copy.SecurityDescriptor) {
         if (!obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;

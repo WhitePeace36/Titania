@@ -818,11 +818,10 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
         if (!para_snap.rghCtlStore || !tt::checked_mul((size_t)para_snap.cCtlStore, sizeof(void *), &cs_bytes) ||
             !tt_mem_readable(para_snap.rghCtlStore, cs_bytes))
             return fail(E_INVALIDARG_);
-        if (!tt::try_alloc_probe(cs_bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        std::vector<void *> raw_stores(para_snap.cCtlStore);
-        if (!tt_peek_copy(raw_stores.data(), para_snap.rghCtlStore, cs_bytes)) return fail(E_INVALIDARG_);
-        if (!tt::try_vec_grow(stores, raw_stores.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        for (void *s : raw_stores) if (s) stores.push_back(s);
+        if (!tt::try_vec_grow(stores, para_snap.cCtlStore)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        stores.resize(para_snap.cCtlStore);
+        if (!tt_peek_copy(stores.data(), para_snap.rghCtlStore, cs_bytes)) return fail(E_INVALIDARG_);
+        stores.erase(std::remove(stores.begin(), stores.end(), nullptr), stores.end());
     } else {
         owned_trust = system_store_open("Trust");
         if (owned_trust) stores.push_back(owned_trust);
@@ -1103,21 +1102,26 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
             for (auto &x : it->second) if (x.id == prop_id) return fail(E_EXISTS);
         std::vector<keyid_prop> fresh;
         if (it == g_keyids.end()) {
-            if (!try_keyid_map_probe(k) || !tt::try_vec_grow(fresh, 1))
+            if (!tt::try_vec_grow(fresh, 1))
                 return fail(ERROR_NOT_ENOUGH_MEMORY);
         } else if (!tt::try_vec_grow(it->second, it->second.size() + 1)) {
             return fail(ERROR_NOT_ENOUGH_MEMORY);
         }
         /* handle properties (HCRYPTPROV, KEY_CONTEXT, NCRYPT_KEY_HANDLE) are process-local: never persist them */
         bool local = prop_id == 1 || prop_id == 5 || prop_id == 78 || prop_id == 79;
+        tt::RegSet reg;
         if (!local) {
-            tt::RegSet reg;
             LONG rc = reg.open(reg_root, wsub);
             if (!rc) rc = reg.set(wval.data(), 3 /* REG_BINARY */, payload.empty() ? (const BYTE *)"" : payload.data(), payload.size());
             if (rc) { reg.undo(); return fail((DWORD)rc); }
         }
-        if (it == g_keyids.end())
+        if (it == g_keyids.end()) {
+            if (!try_keyid_map_probe(k)) {
+                if (!local) reg.undo();
+                return fail(ERROR_NOT_ENOUGH_MEMORY);
+            }
             it = g_keyids.emplace(k, std::move(fresh)).first;
+        }
         auto &props = it->second;
         for (size_t i = 0; i < props.size(); i++)
             if (props[i].id == prop_id) { props.erase(props.begin() + (long)i); break; }   /* a replaced value moves to the end */

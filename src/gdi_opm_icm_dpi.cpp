@@ -1552,14 +1552,14 @@ static WINAPI HGDIOBJ tt_ClearBitmapAttributes(HGDIOBJ hbm, DWORD dwFlags)
     return hbm;
 }
 
-static WINAPI DWORD tt_GetBitmapAttributes(HGDIOBJ hbm)
+static WINAPI TT_NOSP DWORD tt_GetBitmapAttributes(HGDIOBJ hbm)
 {
     if (!hbm) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
-    gdi_guard g;
-    gdi_obj *o = gdi_get(hbm, G_BITMAP);
+    gdi_shared_guard_ms g;
+    gdi_obj *o = g ? gdi_get_shared(hbm, G_BITMAP) : gdi_get(hbm, G_BITMAP);
     if (!o) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -1627,14 +1627,14 @@ static WINAPI HGDIOBJ tt_ClearBrushAttributes(HGDIOBJ hbr, DWORD dwFlags)
     return hbr;
 }
 
-static WINAPI DWORD tt_GetBrushAttributes(HGDIOBJ hbr)
+static WINAPI TT_NOSP DWORD tt_GetBrushAttributes(HGDIOBJ hbr)
 {
     if (!hbr) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
-    gdi_guard g;
-    gdi_obj *o = gdi_get(hbr, G_BRUSH);
+    gdi_shared_guard_ms g;
+    gdi_obj *o = g ? gdi_get_shared(hbr, G_BRUSH) : gdi_get(hbr, G_BRUSH);
     if (!o) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -1657,8 +1657,8 @@ static WINAPI UINT tt_GetBitmapDpiScaleValue(HGDIOBJ hbm)
     }
     const gdi_obj *bm_obj = nullptr;
     {
-        gdi_guard g;
-        bm_obj = gdi_get(hbm, G_BITMAP);
+        gdi_shared_guard_ms g;
+        bm_obj = g ? gdi_get_shared(hbm, G_BITMAP) : gdi_get(hbm, G_BITMAP);
         if (!bm_obj) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return 0;
@@ -2194,13 +2194,29 @@ static WINAPI HDC tt_GdiGetDC(HANDLE SpoolFileHandle)
     return existing;
 }
 
-static WINAPI BOOL tt_GdiIsScreenDC(HDC hdc)
+static WINAPI TT_NOSP BOOL tt_GdiIsScreenDC(HDC hdc)
 {
     if (!hdc) return FALSE;
-    gdi_guard g;
-    gdi_dc *dc = gdi_get_dc(hdc);
-    if (!dc) return FALSE;
-    return (dc->kind == 1 /* window */ || dc->kind == 2 /* screen */) ? TRUE : FALSE;
+    gdi_shared_guard_ms g;
+    uint32_t v = (uint32_t)(uintptr_t)hdc, i = v & 0xFFFFu;
+    if (!i) return FALSE;
+    const gdi_slot &sl = gdi_slots[i];
+    uint32_t meta = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE);
+    if ((meta >> 16) != (v >> 16)) return FALSE;
+    int ty = (int)(meta & 0xFFu);
+    if (!gdi_type_matches(G_DC, ty)) return FALSE;
+    gdi_obj *o = __atomic_load_n(&sl.obj, __ATOMIC_ACQUIRE);
+    if (!o) return FALSE;
+    if (g.stripe >= 0 && ty == G_MEMDC) {
+        gdi_obj_fast_lock(o);
+        bool ok = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE) == meta &&
+                  __atomic_load_n(&sl.obj, __ATOMIC_RELAXED) == o;
+        int kind = ok ? static_cast<gdi_dc *>(o)->kind : 0;
+        gdi_obj_fast_unlock(o);
+        return (kind == 1 /* window */ || kind == 2 /* screen */) ? TRUE : FALSE;
+    }
+    int kind = static_cast<gdi_dc *>(o)->kind;
+    return (kind == 1 /* window */ || kind == 2 /* screen */) ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_GdiReleaseDC(HDC hdc)

@@ -2285,8 +2285,8 @@ public:
     void activate_subtree_objects_and_scripts();
 
     bool is_ie9_mode() const { auto t = load_tree(); return t && tt_mshtml_dom_get_document_mode(t) >= 9.0f; }
-    HRESULT put_ev_on(const char16_t *nm, const VARIANT &v) { return tt_mshtml_ev_put_on(ev_store_, nm, v, is_ie9_mode()); }
-    HRESULT get_ev_on(const char16_t *nm, VARIANT *p) { return tt_mshtml_ev_get_on(ev_store_, nm, p); }
+    [[gnu::noinline]] HRESULT WINAPI put_ev_on(const char16_t *nm, const VARIANT &v) { return tt_mshtml_ev_put_on(ev_store_, nm, v, is_ie9_mode()); }
+    [[gnu::noinline]] HRESULT WINAPI get_ev_on(const char16_t *nm, VARIANT *p) { return tt_mshtml_ev_get_on(ev_store_, nm, p); }
 
     /* the references of an event's path: refs gives them back at the end of the scope, and when a handler's exception or
      * longjmp unwinds it (no destructor runs then) */

@@ -238,13 +238,13 @@ static HRESULT sweep(const PtBuf &pt, const EdgeBuf &edges, F visit)
         return S_OK;
     }
 
-    size_t set_bytes = 0;
-    if (!tt::checked_mul(edges.size(), (size_t)64, &set_bytes) || !tt::try_alloc_probe(set_bytes))
-        return E_OUTOFMEMORY;
     std::set<uint32_t, decltype(below)> active(below);
     std::vector<decltype(active.begin())> at;
     if (!tt::try_vec_grow(at, edges.size())) return E_OUTOFMEMORY;
     at.resize(edges.size());
+    size_t set_bytes = 0;
+    if (!tt::checked_mul(edges.size(), (size_t)64, &set_bytes) || !tt::try_alloc_probe(set_bytes))
+        return E_OUTOFMEMORY;
     auto under = [&](uint32_t i) { auto it = at[i]; return it == active.begin() ? NONE : *std::prev(it); };
     uint32_t next = 0;
     for (uint32_t v = 0; v < pt.size(); v++) {
