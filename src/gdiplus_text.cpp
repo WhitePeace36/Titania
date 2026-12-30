@@ -856,6 +856,7 @@ bool glyph_path(HDC dc, UINT ch, REAL ox, REAL oy, REAL k, GpPath &p)
     const Gdi &f = gdi();
     if (!f.GetGlyphOutlineW) return true;
     MAT2_ id = { 0x10000, 0, 0, 0x10000 };
+    asm volatile("" : "+m"(id));
     GLYPHMETRICS_ gm = {};
     DWORD sz = f.GetGlyphOutlineW(dc, ch, 2u /* GGO_NATIVE */ | 0x100u /* GGO_UNHINTED */, &gm, 0, nullptr, &id);
     if (sz == 0xffffffffu || !sz) return true;

@@ -90,29 +90,33 @@ template <crt_dll D, bool U> static __attribute__((noinline, cold)) CDECL int st
 }
 template <crt_dll D, bool U> static __attribute__((always_inline)) inline int stricmp_body(const char *a, const char *b, void *l)
 {
-    const unsigned char *m = __atomic_load_n(&crt_lower_fast[U ? 1 : 0], __ATOMIC_RELAXED);
-    if (__builtin_expect(!a || !b || l != nullptr || m != crt_lower_ascii, 0))
+    const unsigned char *m = __builtin_expect(!a || !b, 0)
+        ? nullptr
+        : (l ? crt_lower_loc_fast(l) : __atomic_load_n(&crt_lower_fast[U ? 1 : 0], __ATOMIC_RELAXED));
+    if (__builtin_expect(!m, 0))
         return stricmp_slow_ms<D, U>(a, b, l);
     for (;; a++, b++) {
         unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
         if (x != y) {
             x = m[x]; y = m[y];
-            if (x != y) return TT_64 ? (int)x - (int)y : (x < y ? -1 : 1);
+            if (x != y) return (TT_64 || m != crt_lower_ascii) ? (int)x - (int)y : (x < y ? -1 : 1);
         }
         if (!x) return 0;
     }
 }
 template <crt_dll D, bool U> static __attribute__((always_inline)) inline int strnicmp_body(const char *a, const char *b, size_t n, void *l)
 {
-    const unsigned char *m = __atomic_load_n(&crt_lower_fast[U ? 1 : 0], __ATOMIC_RELAXED);
-    if (__builtin_expect(!a || !b || n > (size_t)INT_MAX || l != nullptr || m != crt_lower_ascii, 0))
+    const unsigned char *m = __builtin_expect(!a || !b || n > (size_t)INT_MAX, 0)
+        ? nullptr
+        : (l ? crt_lower_loc_fast(l) : __atomic_load_n(&crt_lower_fast[U ? 1 : 0], __ATOMIC_RELAXED));
+    if (__builtin_expect(!m, 0))
         return strnicmp_slow_ms<D, U>(a, b, n, l);
     uintptr_t pa = (uintptr_t)a, diff = (uintptr_t)b - pa, end = pa + n;
     for (; pa != end; pa++) {
         unsigned char x = *(const unsigned char *)pa, y = *(const unsigned char *)(pa + diff);
         if (x != y) {
             x = m[x]; y = m[y];
-            if (x != y) return TT_64 ? (int)x - (int)y : (x < y ? -1 : 1);
+            if (x != y) return (TT_64 || m != crt_lower_ascii) ? (int)x - (int)y : (x < y ? -1 : 1);
         }
         if (!x) return 0;
     }
@@ -378,8 +382,9 @@ CDECL TT_NOSP int tt_crt::tt_islower(int c) { return ct<false>(c, 2); }
 CDECL TT_NOSP int tt_crt::tt_isxdigit(int c) { return ct<false>(c, 0x80); }
 template <bool U> static inline __attribute__((always_inline)) int ct_l(int c, void *loc, int m)
 {
-    const unsigned short *tab = __atomic_load_n(&crt_pctype_fast[U ? 1 : 0], __ATOMIC_RELAXED);
-    if (__builtin_expect(!loc && tab != nullptr, 1)) return crt_ctype(tab, c, m);
+    const unsigned short *tab = loc ? crt_pctype_loc_fast(loc)
+                                    : __atomic_load_n(&crt_pctype_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(tab != nullptr, 1)) return crt_ctype(tab, c, m);
     return ctype_l_slow_ms<U>(c, loc, m);
 }
 template <bool U> static CDECL TT_NOSP int ispunct_(int c) { return ct<U>(c, 0x10); }

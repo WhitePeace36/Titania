@@ -3,6 +3,7 @@
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <new>
@@ -15,8 +16,15 @@ HRESULT notify_positions_sorted(DWORD count, const DSBPOSITIONNOTIFY *pos, std::
 {
     if (count && !pos) return DSERR_INVALIDPARAM;
     if (count > 100000 /* DSBNOTIFICATIONS_MAX */) return DSERR_INVALIDPARAM;
-    if (count && !tt_mem_readable(pos, (size_t)count * sizeof(*pos))) return DSERR_INVALIDPARAM;
-    out.assign(pos, pos + count);
+    out.clear();
+    if (count) {
+        if (!tt::try_vec_grow(out, count)) return DSERR_OUTOFMEMORY;
+        out.resize(count);
+        if (!tt_peek_copy(out.data(), pos, (size_t)count * sizeof(*pos))) {
+            out.clear();
+            return DSERR_INVALIDPARAM;
+        }
+    }
     std::stable_sort(out.begin(), out.end(), [](const DSBPOSITIONNOTIFY &a, const DSBPOSITIONNOTIFY &c) {
         return a.dwOffset + 1 < c.dwOffset + 1;   /* OFFSETSTOP wraps to 0 */
     });

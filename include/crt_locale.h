@@ -61,6 +61,37 @@ template <bool U = false> static inline const unsigned char *crt_upper_cur(void)
     return __builtin_expect(m != nullptr, 1) ? m : (U ? ucrt_upper_slow() : crt_upper_slow());
 }
 extern const unsigned char *crt_lower_ascii, *crt_upper_ascii;   /* the tables of the "C" and UTF-8 locales: A-Z only */
+/* Inline _locale_t table extractors (offsets static_asserted in src/crt_locale.cpp) for 0-spill _l fast paths */
+static constexpr uint64_t CRT_MS_LOCINFO_MAGIC = 0x6f666e69636f6c54ull;
+static constexpr size_t CRT_MS_PCTYPE_OFF = TT_64 ? 0x140 : 0xC8;
+static constexpr size_t CRT_MS_PCLMAP_OFF = TT_64 ? 0x148 : 0xCC;
+static constexpr size_t CRT_MS_PCUMAP_OFF = TT_64 ? 0x150 : 0xD0;
+static constexpr size_t CRT_UCRT_PCLMAP_OFF = TT_64 ? 0x110 : 0x94;
+static constexpr size_t CRT_UCRT_PCUMAP_OFF = TT_64 ? 0x118 : 0x98;
+static inline __attribute__((always_inline)) const unsigned short *crt_pctype_loc_fast(void *loc)
+{
+    const char *p = *(const char *const *)loc;
+    if (__builtin_expect(!p, 0)) return nullptr;
+    if (((uintptr_t)p & 63u) == 32u && *(const uint64_t *)(p - 32) == CRT_MS_LOCINFO_MAGIC)
+        return *(const unsigned short *const *)(p + CRT_MS_PCTYPE_OFF);
+    return *(const unsigned short *const *)p;
+}
+static inline __attribute__((always_inline)) const unsigned char *crt_lower_loc_fast(void *loc)
+{
+    const char *p = *(const char *const *)loc;
+    if (__builtin_expect(!p, 0)) return nullptr;
+    if (((uintptr_t)p & 63u) == 32u && *(const uint64_t *)(p - 32) == CRT_MS_LOCINFO_MAGIC)
+        return *(const unsigned char *const *)(p + CRT_MS_PCLMAP_OFF);
+    return *(const unsigned char *const *)(p + CRT_UCRT_PCLMAP_OFF);
+}
+static inline __attribute__((always_inline)) const unsigned char *crt_upper_loc_fast(void *loc)
+{
+    const char *p = *(const char *const *)loc;
+    if (__builtin_expect(!p, 0)) return nullptr;
+    if (((uintptr_t)p & 63u) == 32u && *(const uint64_t *)(p - 32) == CRT_MS_LOCINFO_MAGIC)
+        return *(const unsigned char *const *)(p + CRT_MS_PCUMAP_OFF);
+    return *(const unsigned char *const *)(p + CRT_UCRT_PCUMAP_OFF);
+}
 static inline int crt_case(const unsigned char *map, int c) { return (unsigned)c < 256u ? map[c] : c; }
 /* c comes from the program: outside EOF..255 it is in no class (the UCRT's window; Wine's _isctype test) */
 static inline int crt_ctype(const unsigned short *tab, int c, int mask) { return (unsigned)c + 1u <= 256u ? tab[c] & mask : 0; }

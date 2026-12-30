@@ -106,6 +106,10 @@ struct crt_locinfo {
 struct crt_locale_struct { crt_locinfo *locinfo; crt_mbcinfo *mbcinfo; };
 TT_ASSERT64(offsetof(crt_locinfo, lc_category) == 0x20, "UCRT __crt_locale_data layout");
 TT_ASSERT64(offsetof(crt_locinfo, locale_name) == 0x128, "UCRT __crt_locale_data layout");
+static_assert(MS_LOCINFO_MAGIC == CRT_MS_LOCINFO_MAGIC, "ms_locinfo magic");
+static_assert(offsetof(crt_locale_struct, locinfo) == 0 && offsetof(crt_locinfo, pctype) == 0, "crt_locinfo fast offsets");
+static_assert(offsetof(ms_locinfo, pctype) == CRT_MS_PCTYPE_OFF && offsetof(ms_locinfo, pclmap) == CRT_MS_PCLMAP_OFF && offsetof(ms_locinfo, pcumap) == CRT_MS_PCUMAP_OFF, "ms_locinfo fast offsets");
+static_assert(offsetof(crt_locinfo, pclmap) == CRT_UCRT_PCLMAP_OFF && offsetof(crt_locinfo, pcumap) == CRT_UCRT_PCUMAP_OFF, "crt_locinfo case offsets");
 
 namespace {
 int32_t immortal = 1;
@@ -682,6 +686,18 @@ template <crt_dll D> static crt_locinfo *setlocale_locinfo_(int cat, const char 
     crt_locinfo *cur = current(ucrt);
     if (!cur) return nullptr;
     if (!s) return cur;
+    if (s[0] == 'C' && !s[1]) {
+        crt_locinfo *cl = c_locale();
+        if (!cl) return nullptr;
+        if (cur == cl) return cur;
+        if (cat == CRT_LC_ALL) {
+            int u = ucrt ? 1 : 0;
+            __atomic_add_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
+            set_current(ucrt, cl);
+            __atomic_sub_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
+            return cl;
+        }
+    }
     int u = ucrt ? 1 : 0;
     __atomic_add_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
     cat_spec spec[6];
@@ -749,6 +765,14 @@ static CDECL WCHAR *ucrt__wsetlocale(int cat, const WCHAR *s) { return wsetlocal
 static crt_locale_struct *make_locale(int cat, const char *s, bool ucrt)
 {
     if (cat < 0 || cat > 5 || !s) { errno = EINVAL; return nullptr; }
+    if (s[0] == 'C' && !s[1]) {
+        crt_locinfo *li = c_locale();
+        if (!li) { errno = ENOMEM; return nullptr; }
+        crt_locale_struct *l = (crt_locale_struct *)tt_heap_alloc(sizeof *l, false);
+        if (!l) return nullptr;
+        l->locinfo = li; l->mbcinfo = &utf8_mbc;
+        return l;
+    }
     cat_spec spec[6];
     if (!apply(cat, s, spec, ucrt)) return nullptr;
     crt_locale_struct *l = (crt_locale_struct *)tt_heap_alloc(sizeof *l, false);
@@ -982,10 +1006,20 @@ template <bool U> static CDECL int wcsnicoll_l_(const WCHAR *a, const WCHAR *b, 
 static size_t xfrm(void *d, size_t n, const WCHAR *w, int wn, const tt_nls_locale *l, bool wide, int saved)
 {
     BYTE kbuf[512]; std::vector<BYTE> big; BYTE *k = kbuf;
-    int need = tt_nls_sortkey(l, 0, w, wn, nullptr, 0);
+    DWORD old_err = tt_get_last_error();
+    tt_set_last_error(0);
+    int need = tt_nls_sortkey(l, 0, w, wn, kbuf, (int)sizeof kbuf);
+    if (!need && tt_get_last_error() == 122 /* ERROR_INSUFFICIENT_BUFFER */) {
+        need = tt_nls_sortkey(l, 0, w, wn, nullptr, 0);
+        if (need > 0) {
+            if (!tt::try_vec_grow(big, (size_t)need)) { tt_set_last_error(old_err); errno = ENOMEM; return INT_MAX; }
+            big.resize((size_t)need);
+            k = big.data();
+            need = tt_nls_sortkey(l, 0, w, wn, k, need);
+        }
+    }
+    tt_set_last_error(old_err);
     if (!need) { errno = EINVAL; return INT_MAX; }
-    if (need > (int)sizeof kbuf) { big.resize((size_t)need); k = big.data(); }
-    tt_nls_sortkey(l, 0, w, wn, k, need);
     errno = saved;
     if ((size_t)need <= n && d) {
         if (wide) for (int i = 0; i < need; i++) ((WCHAR *)d)[i] = k[i];
@@ -1029,9 +1063,7 @@ template <bool U> static CDECL size_t wcsxfrm_cur_(WCHAR *d, const WCHAR *s, siz
 template <bool U, bool Upper> static CDECL __attribute__((noinline, cold)) WCHAR wcase_slow_ms(WCHAR c, void *loc)
 {
     if (!crt_locinfo_of(loc, U)->cat[CRT_LC_CTYPE]) return c;
-    WCHAR r = c;
-    tt_nls_case(nullptr, Upper, &c, 1, &r, 1);
-    return r;
+    return Upper ? tt_upcase16_ms(c) : tt_downcase16_ms(c);
 }
 static WCHAR wcase(WCHAR c, bool upper, void *loc, bool ucrt)
 {
@@ -1039,9 +1071,7 @@ static WCHAR wcase(WCHAR c, bool upper, void *loc, bool ucrt)
         if (upper) return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c;
         return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c;
     }
-    WCHAR r = c;
-    tt_nls_case(nullptr, upper, &c, 1, &r, 1);
-    return r;
+    return upper ? tt_upcase16_ms(c) : tt_downcase16_ms(c);
 }
 template <bool U> static CDECL __attribute__((no_stack_protector)) WCHAR towupper_(WCHAR c)
 {
@@ -1636,14 +1666,14 @@ bool crt_format_time(std::string &out, const char *fmt, const struct tm *h, cons
 }
 
 /* ---- MBCS / _ismbb*_l / _mbs*_s / _iswcsym*_l (msvcrt + ucrtbase completion) ---- */
-static CDECL int tt__ismbbalnum_l(unsigned int c, void *)  { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbalnum"); return f ? f(c) : 0; }
-static CDECL int tt__ismbbalpha_l(unsigned int c, void *)  { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbalpha"); return f ? f(c) : 0; }
-static CDECL int tt__ismbbgraph_l(unsigned int c, void *)  { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbgraph"); return f ? f(c) : 0; }
-static CDECL int tt__ismbbkalnum_l(unsigned int c, void *) { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbkalnum"); return f ? f(c) : 0; }
-static CDECL int tt__ismbbkprint_l(unsigned int c, void *) { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbkprint"); return f ? f(c) : 0; }
-static CDECL int tt__ismbbkpunct_l(unsigned int c, void *) { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbkpunct"); return f ? f(c) : 0; }
-static CDECL int tt__ismbbprint_l(unsigned int c, void *)  { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbprint"); return f ? f(c) : 0; }
-static CDECL int tt__ismbbpunct_l(unsigned int c, void *)  { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbpunct"); return f ? f(c) : 0; }
+static CDECL int tt__ismbbalnum_l(unsigned int c, void *)  { auto f = TT_BUILTIN_CDECL("msvcrt", _ismbbalnum, int, unsigned int); return f ? f(c) : 0; }
+static CDECL int tt__ismbbalpha_l(unsigned int c, void *)  { auto f = TT_BUILTIN_CDECL("msvcrt", _ismbbalpha, int, unsigned int); return f ? f(c) : 0; }
+static CDECL int tt__ismbbgraph_l(unsigned int c, void *)  { auto f = TT_BUILTIN_CDECL("msvcrt", _ismbbgraph, int, unsigned int); return f ? f(c) : 0; }
+static CDECL int tt__ismbbkalnum_l(unsigned int c, void *) { auto f = TT_BUILTIN_CDECL("msvcrt", _ismbbkalnum, int, unsigned int); return f ? f(c) : 0; }
+static CDECL int tt__ismbbkprint_l(unsigned int c, void *) { auto f = TT_BUILTIN_CDECL("msvcrt", _ismbbkprint, int, unsigned int); return f ? f(c) : 0; }
+static CDECL int tt__ismbbkpunct_l(unsigned int c, void *) { auto f = TT_BUILTIN_CDECL("msvcrt", _ismbbkpunct, int, unsigned int); return f ? f(c) : 0; }
+static CDECL int tt__ismbbprint_l(unsigned int c, void *)  { auto f = TT_BUILTIN_CDECL("msvcrt", _ismbbprint, int, unsigned int); return f ? f(c) : 0; }
+static CDECL int tt__ismbbpunct_l(unsigned int c, void *)  { auto f = TT_BUILTIN_CDECL("msvcrt", _ismbbpunct, int, unsigned int); return f ? f(c) : 0; }
 static CDECL int tt__ismbbblank(unsigned int c) { return (c == ' ' || c == '\t') ? 1 : 0; }
 static CDECL int tt__ismbbblank_l(unsigned int c, void *) { return tt__ismbbblank(c); }
 static CDECL int tt__ismbcblank(unsigned int c) { return (c == ' ' || c == '\t') ? 1 : 0; }
@@ -1654,7 +1684,7 @@ static CDECL int tt__iswcsymf_l(WCHAR c, void *) { return (c == '_' || (c >= 'A'
 static unsigned mbcs_cp_for(void *loc)
 {
     if (loc) return crt_ctype_cp(loc);
-    auto fn = (int (CDECL *)(void))tt_builtin_lookup("msvcrt", "_getmbcp");
+    auto fn = TT_BUILTIN_CDECL("msvcrt", _getmbcp, int, void);
     return fn ? (unsigned)fn() : 0u;
 }
 

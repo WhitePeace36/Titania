@@ -375,6 +375,7 @@ TT_COLD_FN static uintptr_t ags_lock_slow(uintptr_t, uintptr_t)
         if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
             tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_blocked_futex = prev_futex;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_nosuspend_leave(); tt_nosuspend_enter();
             continue;
         }
@@ -383,6 +384,7 @@ TT_COLD_FN static uintptr_t ags_lock_slow(uintptr_t, uintptr_t)
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_blocked_futex = prev_futex;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
     return 0;
 }
@@ -414,8 +416,11 @@ static inline __attribute__((always_inline)) void ags_unlock_fast()
     if (__builtin_expect(__atomic_exchange_n(&ags_lock_word, 0u, __ATOMIC_RELEASE) != 1u, 0))
         TT_COLD_CALL(ags_unlock_slow, 0, 0);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
-        TT_COLD_CALL(ags_ns_leave_slow, 0, 0);
+    if (--tt_nosuspend == 0) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0))
+            TT_COLD_CALL(ags_ns_leave_slow, 0, 0);
+    }
 }
 struct AgsLock {
     AgsLock() { ags_lock_fast(); }

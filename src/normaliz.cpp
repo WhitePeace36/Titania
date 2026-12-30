@@ -11,6 +11,7 @@
 #include <unicode/uidna.h>
 #include <unicode/unorm2.h>
 #include <algorithm>
+#include <atomic>
 #include <limits.h>
 #include <string>
 #include <vector>
@@ -23,8 +24,12 @@
 
 static const UNormalizer2 *form_instance(int form)
 {
+    static std::atomic<const UNormalizer2 *> cache[5]{};
+    int slot = form == 1 ? 0 : form == 2 ? 1 : form == 5 ? 2 : form == 6 ? 3 : form == 13 ? 4 : -1;
+    if (slot < 0) return nullptr;
+    const UNormalizer2 *inst = cache[slot].load(std::memory_order_acquire);
+    if (__builtin_expect(inst != nullptr, 1)) return inst;
     UErrorCode e = U_ZERO_ERROR;
-    const UNormalizer2 *inst = nullptr;
     switch (form) {
     case 1: inst = unorm2_getNFCInstance(&e); break;    /* NormalizationC */
     case 2: inst = unorm2_getNFDInstance(&e); break;    /* NormalizationD */
@@ -33,7 +38,31 @@ static const UNormalizer2 *form_instance(int form)
     case 13: inst = unorm2_getNFKCCasefoldInstance(&e); break; /* IDNA Nameprep */
     default: return nullptr;
     }
-    return U_SUCCESS(e) ? inst : nullptr;
+    if (U_FAILURE(e) || !inst) return nullptr;
+    cache[slot].store(inst, std::memory_order_release);
+    return inst;
+}
+/* Immutable, thread-safe ICU UTS #46 singletons (std3 off/on), shared with src/util/idn.h */
+UIDNA *tt_uidna_cached(bool std3)
+{
+    static std::atomic<UIDNA *> cache[2]{};
+    int idx = std3 ? 1 : 0;
+    UIDNA *h = cache[idx].load(std::memory_order_acquire);
+    if (__builtin_expect(h != nullptr, 1)) return h;
+    UErrorCode e = U_ZERO_ERROR;
+    uint32_t opt = UIDNA_NONTRANSITIONAL_TO_ASCII | UIDNA_NONTRANSITIONAL_TO_UNICODE | UIDNA_CHECK_CONTEXTJ;
+    if (std3) opt |= UIDNA_USE_STD3_RULES;
+    UIDNA *fresh = uidna_openUTS46(opt, &e);
+    if (!fresh || U_FAILURE(e)) {
+        if (fresh) uidna_close(fresh);
+        return nullptr;
+    }
+    UIDNA *expected = nullptr;
+    if (!cache[idx].compare_exchange_strong(expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        uidna_close(fresh);
+        return expected;
+    }
+    return fresh;
 }
 static bool ascii(const WCHAR *s, int n) { for (int i = 0; i < n; i++) if (s[i] >= 0x80) return false; return true; }
 
@@ -287,10 +316,8 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
     }
     {
         UErrorCode e = U_ZERO_ERROR;
-        uint32_t opt = UIDNA_NONTRANSITIONAL_TO_ASCII | UIDNA_NONTRANSITIONAL_TO_UNICODE | UIDNA_CHECK_CONTEXTJ;
-        if (flags & 2) opt |= UIDNA_USE_STD3_RULES;
-        UIDNA *h = uidna_openUTS46(opt, &e);
-        if (!h || U_FAILURE(e)) { tt_set_last_error(ERROR_NOT_SUPPORTED_); return 0; }
+        UIDNA *h = tt_uidna_cached((flags & 2) != 0);
+        if (!h) { tt_set_last_error(ERROR_NOT_SUPPORTED_); return 0; }
         buf.resize((size_t)std::max(n + 64, 512));
         UIDNAInfo info = UIDNA_INFO_INITIALIZER;
         out = (to_ascii ? uidna_nameToASCII : uidna_nameToUnicode)(h, (const UChar *)src, n, (UChar *)buf.data(), (int32_t)buf.size(), &info, &e);
@@ -300,7 +327,6 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
             buf.resize((size_t)out + 1);
             out = (to_ascii ? uidna_nameToASCII : uidna_nameToUnicode)(h, (const UChar *)src, n, (UChar *)buf.data(), (int32_t)buf.size(), &info, &e);
         }
-        uidna_close(h);
         uint32_t errs = info.errors;
         if (!(flags & 2)) errs &= ~(UIDNA_ERROR_LEADING_HYPHEN | UIDNA_ERROR_TRAILING_HYPHEN | UIDNA_ERROR_HYPHEN_3_4);
         if ((flags & 1 /* IDN_ALLOW_UNASSIGNED */) && (errs & (UIDNA_ERROR_DISALLOWED | UIDNA_ERROR_INVALID_ACE_LABEL | UIDNA_ERROR_PUNYCODE))) {
@@ -541,7 +567,11 @@ static const struct { uint32_t ch; uint8_t first, last; } fold_digits[] = {
 };
 static int digit_value(uint32_t c)
 {
-    for (const auto &r : fold_digits) if (c >= r.ch && c <= r.ch + (uint32_t)(r.last - r.first)) return r.first + (int)(c - r.ch);
+    if (c < 0x80) return (c >= '0' && c <= '9') ? (int)(c - '0') : -1;
+    for (size_t i = 1; i < sizeof(fold_digits) / sizeof(fold_digits[0]); i++) {
+        const auto &r = fold_digits[i];
+        if (c >= r.ch && c <= r.ch + (uint32_t)(r.last - r.first)) return r.first + (int)(c - r.ch);
+    }
     return -1;
 }
 static bool normalize_into(int form, const std::u16string &in, std::u16string &out)
@@ -581,6 +611,20 @@ static WINAPI int tt_FoldStringW(DWORD flags, const WCHAR *src, int srclen, WCHA
         tt_set_last_error(ERROR_INVALID_FLAGS_); return 0;
     }
     int n = (int)probed, term = srclen < 0 ? 1 : 0;
+    if (ascii(src, n)) {
+        if (n > INT_MAX - term) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return 0; }
+        int need = n + term;
+        if (!dstlen) return need;
+        if (need > dstlen) {
+            int partial = n < dstlen ? n : dstlen;
+            if (partial > 0) memcpy(dst, src, (size_t)partial * 2);
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
+            return 0;
+        }
+        if (n) memcpy(dst, src, (size_t)n * 2);
+        if (term) dst[n] = 0;
+        return need;
+    }
     std::u16string s((const char16_t *)src, (size_t)n), t;
     if (flags & 0x10) {                                             /* MAP_FOLDCZONE: NFKC (Windows Vista+) */
         if (!normalize_into(5, s, t)) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return 0; }
@@ -598,6 +642,7 @@ static WINAPI int tt_FoldStringW(DWORD flags, const WCHAR *src, int srclen, WCHA
         };
         t.clear();
         for (char16_t c : s) {
+            if (c < 0x00C6) { t += c; continue; }
             const char16_t *to = nullptr;
             for (const auto &l : lig) if (l.c == c) { to = l.to; break; }
             if (to) t += to; else t += c;
@@ -642,6 +687,25 @@ static WINAPI int tt_FoldStringA(DWORD flags, const char *src, int srclen, char 
         if (!tt_mem_readable(src, (size_t)srclen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     }
     if (dstlen && !tt_mem_writable(dst, (size_t)dstlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    size_t slen = srclen < 0 ? probed : (size_t)srclen;
+    bool all_ascii = true;
+    for (size_t i = 0; i < slen; i++) {
+        if ((unsigned char)src[i] >= 0x80u) { all_ascii = false; break; }
+    }
+    if (all_ascii) {
+        const DWORD valid = 0x10 | 0x20 | 0x40 | 0x80 | 0x2000;
+        if (!flags || (flags & ~valid) || ((flags & 0x20) && (flags & 0x40)) || ((flags & 0x2000) && (flags & (0x20 | 0x40)))) {
+            tt_set_last_error(ERROR_INVALID_FLAGS_); return 0;
+        }
+        int term = srclen < 0 ? 1 : 0;
+        if (slen > (size_t)(INT_MAX - term)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return 0; }
+        int need = (int)slen + term;
+        if (!dstlen) return need;
+        if (need > dstlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
+        if (slen) memcpy(dst, src, slen);
+        if (term) dst[slen] = 0;
+        return need;
+    }
     /* Preserve explicit lengths including embedded NULs and 1-byte NUL inputs (no tt_wcslen truncation). */
     int wn = tt_acp_to_utf16(src, srclen, nullptr, 0);
     if (wn <= 0) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return 0; }

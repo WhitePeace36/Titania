@@ -46,13 +46,14 @@ struct MfLock {
             if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             while (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
-                tt_ns_blocked--;
+                tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 tt_nosuspend_leave(); tt_nosuspend_enter();
                 tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             }
             if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
                 tt_futex_wait(lk, 2u, NULL);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
         }
     }
     static WINAPI __attribute__((noinline, cold)) void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 0x7fffffff); }
@@ -69,8 +70,11 @@ struct MfLock {
         if (__builtin_expect(__atomic_exchange_n(&w, 0u, __ATOMIC_RELEASE) != 1u, 0))
             unlock_wake(&w);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
-            nosuspend_leave_slow();
+        if (--tt_nosuspend == 0) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0))
+                nosuspend_leave_slow();
+        }
     }
 };
 struct MfGuard {

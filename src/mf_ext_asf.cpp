@@ -61,13 +61,14 @@ struct AsfLock {
             if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             while (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
-                tt_ns_blocked--;
+                tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 tt_nosuspend_leave(); tt_nosuspend_enter();
                 tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             }
             if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
                 tt_futex_wait(lk, 2u, NULL);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
         }
     }
     static WINAPI __attribute__((noinline, cold)) void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 0x7fffffff); }
@@ -84,8 +85,11 @@ struct AsfLock {
         if (__builtin_expect(__atomic_exchange_n(&w, 0u, __ATOMIC_RELEASE) != 1u, 0))
             unlock_wake(&w);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
-            nosuspend_leave_slow();
+        if (--tt_nosuspend == 0) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0))
+                nosuspend_leave_slow();
+        }
     }
 };
 struct AsfGuard {
@@ -602,7 +606,13 @@ HRESULT copy_stream_config(IMFASFStreamConfig_ *src, StreamConfig **out)
             { tt::AppCall app; hr = src->GetPayloadExtension(i, &e.id, &e.data_size, gbuf, &cb); }
             if (hr >= 0) {
                 DWORD copy_cb = cb <= alloc_cb ? cb : alloc_cb;
-                e.info.assign(gbuf, gbuf + copy_cb);
+                if (copy_cb) {
+                    if (!tt::try_vec_grow(e.info, copy_cb)) hr = E_OUTOFMEMORY;
+                    else {
+                        e.info.resize(copy_cb);
+                        if (!tt_peek_copy(e.info.data(), gbuf, copy_cb)) { e.info.clear(); hr = E_INVALIDARG; }
+                    }
+                }
             }
             gbuf_undo.end();
             tt_heap_free(gbuf);
@@ -2256,12 +2266,17 @@ public:
     }
     HRESULT WINAPI SelectStreams(WORD *nums, WORD n) override
     {
-        if (n && (!nums || !tt_mem_readable(nums, n * sizeof(WORD)))) return E_INVALIDARG;
+        if (n && !nums) return E_INVALIDARG;
         std::vector<WORD> req;
-        if (n) req.assign(nums, nums + n);
+        if (n) {
+            if (!tt::try_vec_grow(req, n)) return E_OUTOFMEMORY;
+            req.resize(n);
+            if (!tt_peek_copy(req.data(), nums, (size_t)n * sizeof(WORD))) return E_INVALIDARG;
+        }
         AsfGuard l(lock_);
         if (!init_) return MF_E_NOT_INITIALIZED;
         std::vector<WORD> sel;
+        if (n && !tt::try_vec_grow(sel, n)) return E_OUTOFMEMORY;
         for (WORD i = 0; i < n; i++) {
             bool known = false;
             for (WORD w : all_) known |= w == req[i];
@@ -2273,19 +2288,22 @@ public:
     }
     HRESULT WINAPI GetSelectedStreams(WORD *nums, WORD *n) override
     {
-        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
-        WORD cap = *n;
+        WORD cap = 0;
+        if (!n || !tt_mem_writable(n, sizeof(*n)) || !tt_peek_u16(n, &cap)) return E_POINTER;
         std::vector<WORD> sel;
         {
             AsfGuard l(lock_);
             if (!init_) return MF_E_NOT_INITIALIZED;
+            if (!tt::try_vec_grow(sel, selected_.size())) return E_OUTOFMEMORY;
             sel = selected_;
         }
         WORD need = (WORD)sel.size();
-        if (!nums || cap < need) { *n = need; return nums ? MF_E_BUFFERTOOSMALL : S_OK; }
-        if (need && !tt_mem_writable(nums, need * sizeof(WORD))) return E_INVALIDARG;
-        if (need) memcpy(nums, sel.data(), need * sizeof(WORD));
-        *n = need;
+        if (!nums || cap < need) {
+            if (!tt_poke_copy(n, &need, sizeof need)) return E_POINTER;
+            return nums ? MF_E_BUFFERTOOSMALL : S_OK;
+        }
+        if (need && !tt_poke_copy(nums, sel.data(), (size_t)need * sizeof(WORD))) return E_INVALIDARG;
+        if (!tt_poke_copy(n, &need, sizeof need)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI ParseData(IMFMediaBuffer_ *buf, DWORD offset, DWORD length) override

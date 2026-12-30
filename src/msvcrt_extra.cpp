@@ -53,14 +53,16 @@ template <bool U> static CDECL __attribute__((noinline, cold)) int crt_case_l_sl
 }
 template <bool U> static CDECL __attribute__((no_stack_protector)) int tolower_l_(int c, void *loc)
 {
-    const unsigned char *map = __atomic_load_n(&crt_lower_fast[U ? 1 : 0], __ATOMIC_RELAXED);
-    if (__builtin_expect(!loc && map != nullptr && (unsigned)c < 256u, 1)) return map[c];
+    const unsigned char *map = loc ? crt_lower_loc_fast(loc)
+                                   : __atomic_load_n(&crt_lower_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(map != nullptr && (unsigned)c < 256u, 1)) return map[c];
     return crt_case_l_slow_ms<U>(c, loc, false);
 }
 template <bool U> static CDECL __attribute__((no_stack_protector)) int toupper_l_(int c, void *loc)
 {
-    const unsigned char *map = __atomic_load_n(&crt_upper_fast[U ? 1 : 0], __ATOMIC_RELAXED);
-    if (__builtin_expect(!loc && map != nullptr && (unsigned)c < 256u, 1)) return map[c];
+    const unsigned char *map = loc ? crt_upper_loc_fast(loc)
+                                   : __atomic_load_n(&crt_upper_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(map != nullptr && (unsigned)c < 256u, 1)) return map[c];
     return crt_case_l_slow_ms<U>(c, loc, true);
 }
 static CDECL int tt_isctype(int c, int mask) { CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }

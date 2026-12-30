@@ -20,6 +20,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include <unicode/unorm2.h>
 #include <array>
+#include <atomic>
 #include <limits.h>
 #include <new>
 #include <pthread.h>
@@ -434,9 +435,14 @@ WCHAR tt_kbd_compose(WCHAR dead, WCHAR base)
     WCHAR comb = 0;
     for (auto &d : dead_keys) if (d.spacing == dead) comb = d.combining;
     if (!comb) return 0;
-    UErrorCode err = U_ZERO_ERROR;
-    const UNormalizer2 *nfc = unorm2_getNFCInstance(&err);
-    if (U_FAILURE(err) || !nfc) return 0;
+    static std::atomic<const UNormalizer2 *> nfc_cache{};
+    const UNormalizer2 *nfc = nfc_cache.load(std::memory_order_acquire);
+    if (!nfc) {
+        UErrorCode err = U_ZERO_ERROR;
+        nfc = unorm2_getNFCInstance(&err);
+        if (U_FAILURE(err) || !nfc) return 0;
+        nfc_cache.store(nfc, std::memory_order_release);
+    }
     UChar32 c = unorm2_composePair(nfc, base, comb);
     return c > 0 && c < 0x10000 ? (WCHAR)c : 0;
 }

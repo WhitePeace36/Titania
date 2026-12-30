@@ -22794,3 +22794,20 @@ src/dshow_source.cpp                  ^test_h46_p1_unw06_09_com_1440\b
 src/msdmo.cpp                         ^test_h46_p1_unw06_09_com_1440\b
 src/quartz.cpp                        ^test_h46_p1_unw06_09_com_1440\b
 tests/test_h46_p1_unw06_09_com_1440.c ^test_h46_p1_unw06_09_com_1440\b
+
+# test_h46_p1_apc06_pko05_1440: H46-APC-06/07, H47-AV-03, H46-PKO-05, H46-NLS-07/09
+src/amd_ags.cpp                       ^test_h46_p1_apc06_pko05_1440\b
+src/dsound_internal.h                 ^test_h46_p1_apc06_pko05_1440\b
+src/dsound_ds.cpp                     ^test_h46_p1_apc06_pko05_1440\b
+src/mf_ext_asf.cpp                    ^test_h46_p1_apc06_pko05_1440\b
+src/mfformat.cpp                      ^test_h46_p1_apc06_pko05_1440\b
+src/xaudio2_internal.h                ^test_h46_p1_apc06_pko05_1440\b
+src/gdiplus_text.cpp                  ^test_h46_p1_apc06_pko05_1440\b
+include/crt_locale.h                  ^test_h46_p1_apc06_pko05_1440\b
+src/msvcrt_str.cpp                    ^test_h46_p1_apc06_pko05_1440\b
+src/msvcrt_extra.cpp                  ^test_h46_p1_apc06_pko05_1440\b
+src/crt_locale.cpp                    ^test_h46_p1_apc06_pko05_1440\b
+src/normaliz.cpp                      ^test_h46_p1_apc06_pko05_1440\b
+src/util/idn.h                        ^test_h46_p1_apc06_pko05_1440\b
+src/kbdlayout.cpp                     ^test_h46_p1_apc06_pko05_1440\b
+tests/test_h46_p1_apc06_pko05_1440.c  ^test_h46_p1_apc06_pko05_1440\b

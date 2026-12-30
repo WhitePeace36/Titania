@@ -3,23 +3,21 @@
 #include <unicode/uidna.h>
 #include <string>
 
+extern UIDNA *tt_uidna_cached(bool std3);   /* normaliz.cpp: immutable, thread-safe ICU UTS #46 singleton */
+
 /* Shared UTS #46 IDN-to-ASCII conversion (safe on both Windows threads and TEB-less native threads). */
 static inline bool tt_idn_to_ascii_w(const WCHAR *in, WCHAR *out, int cap)
 {
     if (!in || !out || cap <= 1) return false;
     if (tt_thread_has_teb()) {
-        auto idn = (int (WINAPI *)(DWORD, const WCHAR *, int, WCHAR *, int))tt_builtin_lookup("normaliz", "IdnToAscii");
+        auto idn = TT_BUILTIN_FN("normaliz", IdnToAscii, int, DWORD, const WCHAR *, int, WCHAR *, int);
         if (idn) return idn(0, in, -1, out, cap) > 0;
     }
+    UIDNA *uh = tt_uidna_cached(false);
+    if (!uh) return false;
     UErrorCode ue = U_ZERO_ERROR;
-    UIDNA *uh = uidna_openUTS46(UIDNA_NONTRANSITIONAL_TO_ASCII | UIDNA_NONTRANSITIONAL_TO_UNICODE | UIDNA_CHECK_CONTEXTJ, &ue);
-    if (!uh || U_FAILURE(ue)) {
-        if (uh) uidna_close(uh);
-        return false;
-    }
     UIDNAInfo uinfo = UIDNA_INFO_INITIALIZER;
     int32_t n = uidna_nameToASCII(uh, (const UChar *)in, -1, (UChar *)out, cap - 1, &uinfo, &ue);
-    uidna_close(uh);
     uint32_t errs = uinfo.errors & ~(UIDNA_ERROR_LEADING_HYPHEN | UIDNA_ERROR_TRAILING_HYPHEN | UIDNA_ERROR_HYPHEN_3_4);
     if (U_FAILURE(ue) || errs || n <= 0 || n >= cap) return false;
     out[n] = 0;

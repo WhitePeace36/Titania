@@ -893,8 +893,11 @@ struct EngineLock {
         depth--;
         m.unlock();
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending != 0, 0))
-            tt_unwind_leave_ms();
+        if (--tt_nosuspend == 0) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0))
+                tt_unwind_leave_ms();
+        }
     }
 };
 class EngineHold {
