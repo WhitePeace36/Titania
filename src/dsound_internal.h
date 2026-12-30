@@ -755,7 +755,7 @@ public:
         while (v > 0) if (__atomic_compare_exchange_n(&ifaces_, &v, v + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return true;
         return false;
     }
-    void iface_down();
+    WINAPI void iface_down();
 
     DWORD nframes() const { return data ? data->len / fmt.block : 0; }
     bool is3d() const { return (flags & DSBCAPS_CTRL3D) && cur3d.dwMode != DS3DMODE_DISABLE; }
@@ -847,8 +847,10 @@ public:
     FullDuplex *owner = nullptr;   /* part of a full-duplex object: no counts of its own */
     explicit DSound(bool v8, FullDuplex *fd = nullptr) : ds8(v8), owner(fd) { if (fd) ref_ = ifaces_ = 0; }
     void *mta_cookie = nullptr;
-    void iface_up() { if (owner) duplex_iface_up(owner); else __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
-    void iface_down() { if (owner) duplex_iface_down(owner); else if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    WINAPI __attribute__((noinline, cold)) void iface_up_slow();
+    WINAPI __attribute__((noinline, cold)) void iface_down_slow();
+    void iface_up() { if (owner) iface_up_slow(); else __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
+    void iface_down() { if (owner) iface_down_slow(); else if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) iface_down_slow(); }
     ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
     ULONG WINAPI Release() override
     {

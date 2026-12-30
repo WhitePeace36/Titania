@@ -13,7 +13,7 @@
  * only the called slots). Verifies the vtable is readable through max(slots)
  * and that each requested slot (plus IUnknown 0..2 when check_iunk is true)
  * holds a non-null callable function pointer. */
-static inline bool tt_probe_com_slots(const void *obj, std::initializer_list<size_t> slots, bool check_iunk = true)
+static inline WINAPI __attribute__((no_stack_protector)) bool tt_probe_com_slots(const void *obj, std::initializer_list<size_t> slots, bool check_iunk = true)
 {
     size_t max_slot = check_iunk ? 2 : 0;
     for (size_t s : slots) if (s > max_slot) max_slot = s;

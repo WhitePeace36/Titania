@@ -48,7 +48,7 @@ static inline bool ww_may_overlap(const void *p, size_t len)
 
 /* Verify writability page-by-page without touching MEM_WRITE_WATCH pages so we never consume
  * queued socket bytes into a bounce buffer before discovering a PAGE_READONLY/unmapped guest page. */
-static bool ww_range_writable(const void *p, size_t len)
+static WINAPI __attribute__((noinline, cold)) bool ww_range_writable(const void *p, size_t len)
 {
     if (!len) return true;
     if (!p) return false;
@@ -66,7 +66,7 @@ static bool ww_range_writable(const void *p, size_t len)
         a = next;
     }
 }
-bool tt_ws2::user_writable_noww(const void *p, size_t n)
+WINAPI TT_NOSP bool tt_ws2::user_writable_noww(const void *p, size_t n)
 {
     if (__builtin_expect(!ww_may_overlap(p, n), 1))
         return user_writable((void *)p, n);
@@ -476,8 +476,8 @@ static inline bool user_probe(const void *p, size_t n, bool write)
         a = next;
     }
 }
-bool tt_ws2::user_readable(const void *p, size_t n) { return user_probe(p, n, false); }
-WINAPI bool tt_ws2::user_writable(void *p, size_t n) { return user_probe(p, n, true); }
+WINAPI TT_NOSP bool tt_ws2::user_readable(const void *p, size_t n) { return user_probe(p, n, false); }
+WINAPI TT_NOSP bool tt_ws2::user_writable(void *p, size_t n) { return user_probe(p, n, true); }
 static inline bool is_loopback_bcast(const sockaddr *to, socklen_t tl);
 static __attribute__((noinline, cold)) ssize_t sendmsg_loopback_bcast(tt_sock *s, int fd, msghdr *m, int flags, bool locked);
 /* Coalesce > IOV_MAX datagram scatter/gather arrays into a single OOM-safe heap buffer so

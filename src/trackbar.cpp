@@ -14,8 +14,10 @@
  */
 #include "ui.h"
 #include "controls_ref.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <cmath>
+#include <limits.h>
 #include <vector>
 
 using namespace tt_ui;
@@ -46,7 +48,6 @@ void notify_scroll(trackbar *t, WPARAM code)
     if (p) send(p, (tb_style(t) & TBS_VERT) ? 0x0115 : 0x0114, code, (LPARAM)t->hwnd);
 }
 void update_page(trackbar *t) { if (t->user_page) return; t->page = (LONG)(((int64_t)t->hi - (int64_t)t->lo) / 5); if (!t->page) t->page = 1; }
-constexpr uint64_t MAX_AUTO_TICS = 65536;
 void recalc_tics(trackbar *t)
 {
     t->tics.clear();
@@ -54,8 +55,8 @@ void recalc_tics(trackbar *t)
     uint64_t span = (uint64_t)((int64_t)t->hi - (int64_t)t->lo);
     uint64_t n = span / t->freq;
     if (n && span % t->freq == 0) n--;   /* the last tic is the end mark */
-    if (n > MAX_AUTO_TICS) n = MAX_AUTO_TICS;
-    t->tics.reserve((size_t)n);
+    /* Win32 TBM_GETTIC/TBM_GETNUMTICS index with signed 32-bit int; spans exceeding INT_MAX cannot be indexed. */
+    if (n > (uint64_t)INT_MAX || !tt::try_vec_grow(t->tics, (size_t)n)) return;
     int64_t tic = (int64_t)t->lo + (int64_t)t->freq;
     for (uint64_t i = 0; i < n; i++, tic += (int64_t)t->freq) t->tics.push_back((DWORD)(LONG)tic);
 }
@@ -365,6 +366,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 4: {   /* TBM_SETTIC */
         if ((LONG)lp < t->lo || (LONG)lp > t->hi) return FALSE;
+        if (t->tics.size() >= (size_t)INT_MAX || !tt::try_vec_grow(t->tics, t->tics.size() + 1)) return FALSE;
         t->tics.push_back((DWORD)lp);
         UI("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL));
         InvalidateRect_(h, nullptr, FALSE);

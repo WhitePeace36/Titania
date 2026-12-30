@@ -3354,8 +3354,6 @@ static WINAPI __attribute__((no_stack_protector)) NTSTATUS rtl_image_nt_header_e
     uint64_t off = (uint64_t)(uint32_t)lfanew;
     if (range_check) {
         if (off > size || size - off < NT32_SIZE) return ST_INVALID_IMAGE;
-    } else {
-        if (off >= 0x10000000ull) return ST_INVALID_IMAGE;
     }
 
     if (off > (uint64_t)(umax - baddr) || umax - (baddr + (uintptr_t)off) < 4u + sizeof(IMAGE_FILE_HEADER) + 2u - 1u)

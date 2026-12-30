@@ -146,7 +146,7 @@ static EGLDisplay dpy = EGL_NO_DISPLAY, pbuf_dpy = EGL_NO_DISPLAY;
 static std::vector<pixfmt> fmts;   /* index + 1 = pixel format number */
 static std::unordered_map<HWND, int> win_format;
 static std::unordered_map<HWND, HDC> win_format_dc;   /* the DC SetPixelFormat was called with last (gl_lock) */
-static tt::LruMap<HDC, uint8_t> gone_dcs;             /* bounded LRU of DestroyWindow-invalidated DCs (gl_lock) */
+static std::unordered_set<HDC> gone_dcs;              /* DestroyWindow-invalidated DCs (gl_lock) */
 static uint32_t gone_dcs_live = 0;
 static pthread_mutex_t dc_fmt_lock = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock: never nests with gl_lock or gdi_lock */
 static std::unordered_map<HDC, int> dc_format;
@@ -473,12 +473,13 @@ static void gl_ensure_extra_exts();
 static int gl_extra_ext_count();
 static const GLubyte *gl_extra_ext_str(const GLubyte *base);
 static const GLubyte *gl_extra_ext_at(GLuint index);
+static const GLubyte *gl_stage_guest_str(const GLubyte *src);
 static const GLubyte *wrap_glGetString(GLenum name)
 {
     auto fn = __atomic_load_n(&real_glGetString, __ATOMIC_ACQUIRE);
     const GLubyte *res = fn ? fn(name) : nullptr;
     if (name == 0x1F03 /* GL_EXTENSIONS */ && res && cur_ctx) return gl_extra_ext_str(res);
-    return res;
+    return gl_stage_guest_str(res);
 }
 static const GLubyte *wrap_glGetStringi(GLenum name, GLuint index)
 {
@@ -486,7 +487,7 @@ static const GLubyte *wrap_glGetStringi(GLenum name, GLuint index)
         if (const GLubyte *ex = gl_extra_ext_at(index)) return ex;
     }
     auto fn = __atomic_load_n(&real_glGetStringi, __ATOMIC_ACQUIRE);
-    return fn ? fn(name, index) : nullptr;
+    return gl_stage_guest_str(fn ? fn(name, index) : nullptr);
 }
 static GLenum gl_drain_drv_errors()
 {
@@ -1333,7 +1334,17 @@ struct glctx {
     GLenum sb_read_buf = GL_FRONT;
     std::unordered_set<GLuint> gen_fbos;   /* Core Profile FBOs are per-context container objects (not shared across wglShareLists) */
     std::unordered_map<GLuint, GLuint> ext_fbo_map;   /* implicit Core Profile glBindFramebufferEXT guest ID -> host FBO */
-    ~glctx() { if (ext_str_cache) tt_heap_free(ext_str_cache); }
+#ifndef __x86_64__
+    std::unordered_map<const GLubyte *, char *> guest_str_map;
+    std::vector<char *> guest_str_owned;
+#endif
+    ~glctx()
+    {
+        if (ext_str_cache) tt_heap_free(ext_str_cache);
+#ifndef __x86_64__
+        for (char *s : guest_str_owned) tt_heap_free(s);
+#endif
+    }
 };
 static const uint32_t CTX_MAGIC = 0x4c474c57;
 static std::unordered_map<void *, glctx *> contexts;   /* live HGLRCs (a stale handle never touches freed memory) */
@@ -1530,13 +1541,56 @@ static bool gl_ctx_has_host_ext(const char *tok)
     }
     return has;
 }
+/* Stage host libGL.so string pointers into < 2 GiB guest heap on i386 (never leak >= 2 GiB pointers). */
+static const GLubyte *gl_stage_guest_str(const GLubyte *src)
+{
+    if (!src) return nullptr;
+#ifdef __x86_64__
+    return src;
+#else
+    if ((uintptr_t)src <= tt_probe_user_max()) return src;
+    if (cur_ctx) {
+        auto it = cur_ctx->guest_str_map.find(src);
+        if (it != cur_ctx->guest_str_map.end() && strcmp(it->second, (const char *)src) == 0)
+            return (const GLubyte *)it->second;
+        size_t len = strlen((const char *)src) + 1u;
+        if (!tt::try_vec_grow(cur_ctx->guest_str_owned, cur_ctx->guest_str_owned.size() + 1u)) {
+            gl_set_pending_error(GL_OUT_OF_MEMORY);
+            return nullptr;
+        }
+        char *copy = (char *)tt_heap_alloc(len, false);
+        if (!copy) {
+            gl_set_pending_error(GL_OUT_OF_MEMORY);
+            return nullptr;
+        }
+        memcpy(copy, src, len);
+        cur_ctx->guest_str_owned.push_back(copy);
+        if (it != cur_ctx->guest_str_map.end()) it->second = copy;
+        else if (tt::try_hash_insert_probe(cur_ctx->guest_str_map)) cur_ctx->guest_str_map.emplace(src, copy);
+        return (const GLubyte *)copy;
+    }
+    static pthread_mutex_t orphan_str_lock = PTHREAD_MUTEX_INITIALIZER;
+    static std::unordered_map<const GLubyte *, char *> orphan_str_map;
+    tt::ScopedLock l(orphan_str_lock);
+    auto it = orphan_str_map.find(src);
+    if (it != orphan_str_map.end() && strcmp(it->second, (const char *)src) == 0)
+        return (const GLubyte *)it->second;
+    size_t len = strlen((const char *)src) + 1u;
+    char *copy = (char *)tt_heap_alloc(len, false);
+    if (!copy) return nullptr;
+    memcpy(copy, src, len);
+    if (it != orphan_str_map.end()) it->second = copy;
+    else if (tt::try_hash_insert_probe(orphan_str_map)) orphan_str_map.emplace(src, copy);
+    return (const GLubyte *)copy;
+#endif
+}
 /* Back guest-visible static extension strings in < 2 GiB tt_heap_alloc memory (non-LAA i386 safe). */
 static const char *gl_guest_static_str(char **slot, const char *lit, size_t len)
 {
     char *p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (p) return p;
     char *copy = (char *)tt_heap_alloc(len + 1, false);
-    if (!copy) return lit;
+    if (!copy) return nullptr;
     memcpy(copy, lit, len + 1);
     if (!__atomic_compare_exchange_n(slot, &p, copy, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         tt_heap_free(copy);
@@ -1551,19 +1605,27 @@ static void gl_ensure_extra_exts()
     static char *s_mem_w32, *s_sem_w32, *s_sem;
     bool has_mem_fd = gl_ctx_has_host_ext("GL_EXT_memory_object_fd");
     bool has_sem_fd = gl_ctx_has_host_ext("GL_EXT_semaphore_fd");
-    if (has_mem_fd && !gl_ctx_has_host_ext("GL_EXT_memory_object_win32"))
-        cur_ctx->extra_exts[cur_ctx->extra_exts_n++] = gl_guest_static_str(&s_mem_w32, "GL_EXT_memory_object_win32", 26);
+    if (has_mem_fd && !gl_ctx_has_host_ext("GL_EXT_memory_object_win32")) {
+        if (const char *s = gl_guest_static_str(&s_mem_w32, "GL_EXT_memory_object_win32", 26))
+            cur_ctx->extra_exts[cur_ctx->extra_exts_n++] = s;
+    }
     if (has_sem_fd) {
-        if (!gl_ctx_has_host_ext("GL_EXT_semaphore_win32"))
-            cur_ctx->extra_exts[cur_ctx->extra_exts_n++] = gl_guest_static_str(&s_sem_w32, "GL_EXT_semaphore_win32", 22);
+        if (!gl_ctx_has_host_ext("GL_EXT_semaphore_win32")) {
+            if (const char *s = gl_guest_static_str(&s_sem_w32, "GL_EXT_semaphore_win32", 22))
+                cur_ctx->extra_exts[cur_ctx->extra_exts_n++] = s;
+        }
     } else if (has_mem_fd) {
         /* Software renderers (e.g. llvmpipe) expose GL_EXT_memory_object_fd without GL_EXT_semaphore_fd;
          * emulate GL_EXT_semaphore + GL_EXT_semaphore_win32 via Titania KMT sync handles. */
         cur_ctx->sw_gl_sem = 1;
-        if (!gl_ctx_has_host_ext("GL_EXT_semaphore"))
-            cur_ctx->extra_exts[cur_ctx->extra_exts_n++] = gl_guest_static_str(&s_sem, "GL_EXT_semaphore", 16);
-        if (!gl_ctx_has_host_ext("GL_EXT_semaphore_win32"))
-            cur_ctx->extra_exts[cur_ctx->extra_exts_n++] = gl_guest_static_str(&s_sem_w32, "GL_EXT_semaphore_win32", 22);
+        if (!gl_ctx_has_host_ext("GL_EXT_semaphore")) {
+            if (const char *s = gl_guest_static_str(&s_sem, "GL_EXT_semaphore", 16))
+                cur_ctx->extra_exts[cur_ctx->extra_exts_n++] = s;
+        }
+        if (!gl_ctx_has_host_ext("GL_EXT_semaphore_win32")) {
+            if (const char *s = gl_guest_static_str(&s_sem_w32, "GL_EXT_semaphore_win32", 22))
+                cur_ctx->extra_exts[cur_ctx->extra_exts_n++] = s;
+        }
     }
 }
 static bool gl_ctx_sw_sem()
@@ -1672,7 +1734,7 @@ static int gl_extra_ext_count()
 static const GLubyte *gl_extra_ext_str(const GLubyte *base)
 {
     gl_ensure_extra_exts();
-    if (!cur_ctx || !cur_ctx->extra_exts_n) return base;
+    if (!cur_ctx || !cur_ctx->extra_exts_n) return gl_stage_guest_str(base);
     if (!cur_ctx->ext_str_cache) {
         size_t blen = strlen((const char *)base);
         size_t total = blen;
@@ -1684,7 +1746,7 @@ static const GLubyte *gl_extra_ext_str(const GLubyte *base)
             need_sp = true;
         }
         char *buf = (char *)tt_heap_alloc(total + 1, false);
-        if (!buf) return base;
+        if (!buf) { gl_set_pending_error(GL_OUT_OF_MEMORY); return nullptr; }
         char *q = buf;
         memcpy(q, base, blen); q += blen;
         need_sp = blen > 0 && ((const char *)base)[blen - 1] != ' ';
@@ -2988,7 +3050,7 @@ static void drop_current(void)
         bool gone = !d_valid && draw_dc && draw_dc == cur_dc && cur_draw && __atomic_load_n(&cur_draw->dead, __ATOMIC_ACQUIRE);
         if (!d_valid && draw_dc && !gone) {
             pthread_mutex_lock(&gl_lock);
-            gone = gone_dcs.find(draw_dc) != nullptr;
+            gone = gone_dcs.count(draw_dc) != 0;
             pthread_mutex_unlock(&gl_lock);
         }
         tt_set_last_error(gone ? (DWORD)ERROR_TRANSFORM_NOT_SUPPORTED_ : ERROR_INVALID_HANDLE);
@@ -3686,7 +3748,7 @@ void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
         pthread_mutex_unlock(&gl_lock);   /* lock order */
         bool live = tt_gdi_dc_window(dc) == hwnd;
         pthread_mutex_lock(&gl_lock);
-        if (live) { gone_dcs.put(dc, 1, 1024); __atomic_store_n(&gone_dcs_live, 1u, __ATOMIC_RELEASE); }
+        if (live && tt::try_hash_insert_probe(gone_dcs)) { gone_dcs.insert(dc); __atomic_store_n(&gone_dcs_live, 1u, __ATOMIC_RELEASE); }
     }
     if (!keep_format) win_format.erase(hwnd);
     auto it = surfaces.find(hwnd);

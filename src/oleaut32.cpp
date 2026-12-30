@@ -1170,7 +1170,7 @@ static bool sa_bytes(const SAFEARRAY *psa, ULONG first, size_t *out)
     return true;
 }
 /* 16 bytes in front of the descriptor hold the IID (FADF_HAVEIID at -16), the IRecordInfo (FADF_RECORD at -sizeof(void*)) or the VARTYPE at -4 */
-static bool sa_probe_desc(SAFEARRAY *psa, bool writable = false, USHORT *dims_out = nullptr);
+static WINAPI bool sa_probe_desc(SAFEARRAY *psa, bool writable = false, USHORT *dims_out = nullptr);
 static IRecordInfo *sa_rec(SAFEARRAY *psa)
 {
     void *p = nullptr;
@@ -1381,7 +1381,7 @@ static bool sa_take(SAFEARRAY *psa, SaTail *t, bool gone, const void *frame)
     return rec_done;
 }
 } // namespace
-static bool sa_probe_desc(SAFEARRAY *psa, bool writable, USHORT *dims_out)
+static WINAPI __attribute__((no_stack_protector)) bool sa_probe_desc(SAFEARRAY *psa, bool writable, USHORT *dims_out)
 {
     if (!psa) return false;
     if (writable ? !tt_mem_writable(psa, sizeof(SAFEARRAY)) : !tt_mem_readable(psa, sizeof(SAFEARRAY))) return false;

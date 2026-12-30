@@ -54,7 +54,7 @@ const mb_snapshot mb_initial = {};
 const mb_snapshot *mb_state = &mb_initial;
 mb_snapshot *mb_cache = nullptr;
 pthread_mutex_t mb_lock = PTHREAD_MUTEX_INITIALIZER;
-template <crt_dll D = CRT_SHARED> void *fail_null(int e) { crt_refuse<D>(e); return nullptr; }
+template <crt_dll D = CRT_SHARED> WINAPI __attribute__((noinline, cold)) void *fail_null(int e) { crt_refuse<D>(e); return nullptr; }
 
 const mb_snapshot *mb_cur(void) { return __atomic_load_n(&mb_state, __ATOMIC_ACQUIRE); }
 mb_snapshot *find_cached_locked(int cp)
@@ -384,14 +384,15 @@ static CDECL size_t tt__mbsnccnt_l(const unsigned char *s, size_t n, void *) { r
 namespace {
 constexpr int NLSCMPERROR = 0x7fffffff;
 /* a double-byte character the code page maps (ucrt's case-blind compares fail on one it does not, via LCMapStringA) */
-bool dbcs_valid(const mb_snapshot *mb, const unsigned char *p)
+WINAPI __attribute__((noinline, cold)) bool dbcs_valid(const mb_snapshot *mb, const unsigned char *p)
 {
     const cp_table *t = tt_cp_find((unsigned)mb->cp);
     WCHAR w;
     return !t || tt_cp_mbstowcs(t, 8 /* MB_ERR_INVALID_CHARS */, (const char *)p, 2, &w, 1) == 1;
 }
+WINAPI __attribute__((noinline, cold)) int cmp_einval() { errno = EINVAL_; return NLSCMPERROR; }
 /* a lead byte before the terminator ends the string, as the terminator does */
-int cmp_n(const unsigned char *a, const unsigned char *b, size_t n, bool icase, bool bytes)
+WINAPI __attribute__((no_stack_protector)) int cmp_n(const unsigned char *a, const unsigned char *b, size_t n, bool icase, bool bytes)
 {
     const mb_snapshot *mb = mb_cur();
     while (n) {
@@ -400,7 +401,7 @@ int cmp_n(const unsigned char *a, const unsigned char *b, size_t n, bool icase, 
         if (bytes && (la > n || lb > n)) { ca = *a; cb = *b; la = lb = 1; }   /* a character the count cuts: its first byte */
         if (mb->lead(*a) && !a[1]) ca = 0;
         if (mb->lead(*b) && !b[1]) cb = 0;
-        if (icase && ((la == 2 && !dbcs_valid(mb, a)) || (lb == 2 && !dbcs_valid(mb, b)))) { errno = EINVAL_; return NLSCMPERROR; }
+        if (icase && ((la == 2 && !dbcs_valid(mb, a)) || (lb == 2 && !dbcs_valid(mb, b)))) return cmp_einval();
         if (icase) { ca = to_lower(mb, ca); cb = to_lower(mb, cb); }
         if (ca != cb) return ca < cb ? -1 : 1;
         if (!ca) return 0;

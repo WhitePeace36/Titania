@@ -704,8 +704,33 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                         errors += "error: invalid include handler\n";
                         return false;
                     }
-                    tt::AppCall app;
-                    ihr = inc->Open(close == '"' ? 0 : 1, inc_name.c_str(), nested ? src : nullptr, &idata, &ibytes);
+                    struct IncOpenScratch {
+                        const void *data;
+                        UINT bytes;
+                        char name[1];
+                    };
+                    size_t sc_sz = 0;
+                    if (__builtin_add_overflow(offsetof(IncOpenScratch, name), inc_name.size() + 1u, &sc_sz)) {
+                        errors += "error: out of memory\n";
+                        return false;
+                    }
+                    auto *sc = (IncOpenScratch *)tt_heap_alloc(sc_sz, false);
+                    if (!sc) {
+                        errors += "error: out of memory\n";
+                        return false;
+                    }
+                    sc->data = nullptr;
+                    sc->bytes = 0;
+                    memcpy(sc->name, inc_name.c_str(), inc_name.size() + 1u);
+                    tt::UnwindUndo sc_undo(sc, [](void *p) { if (!tt_unwind_ending) tt_heap_free(p); });
+                    {
+                        tt::AppCall app;
+                        ihr = inc->Open(close == '"' ? 0 : 1, sc->name, nested ? src : nullptr, &sc->data, &sc->bytes);
+                    }
+                    idata = sc->data;
+                    ibytes = sc->bytes;
+                    sc_undo.end();
+                    tt_heap_free(sc);
                 } else {
                     ihr = inc->Open(close == '"' ? 0 : 1, inc_name.c_str(), nested ? src : nullptr, &idata, &ibytes);
                 }

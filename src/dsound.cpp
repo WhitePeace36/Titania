@@ -686,7 +686,10 @@ void Device::release()
     delete this;
 }
 
-void Buffer::iface_down()
+WINAPI void DSound::iface_up_slow() { duplex_iface_up(owner); }
+WINAPI void DSound::iface_down_slow() { if (owner) duplex_iface_down(owner); else delete this; }
+
+WINAPI void Buffer::iface_down()
 {
     if (__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) return;
     if (!primary) {

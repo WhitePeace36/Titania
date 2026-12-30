@@ -1303,7 +1303,8 @@ static void session_destroy_final(LdapSession *s, bool flush_tls = true)
     tt_heap_free(s->cached_host_w);
     pthread_cond_destroy(&s->cond);
     pthread_mutex_destroy(&s->lock);
-    delete s;
+    s->~LdapSession();
+    tt_heap_free(s);
 }
 
 struct SessionRef {
@@ -1461,8 +1462,11 @@ static void session_update_host_pub_locked(LdapSession *s)
 
 static LdapSession *session_create(const std::string &host, ULONG port, bool ssl, bool udp)
 {
-    LdapSession *s = new (std::nothrow) LdapSession();
-    if (!s) { set_ldap_err(nullptr, LDAP_NO_MEMORY); return nullptr; }
+    static_assert(alignof(LdapSession) <= 16, "LdapSession must fit tt_heap_alloc 16B alignment");
+    /* Allocate in < 2 GiB guest heap so &s->pub (LDAP*) is a valid non-LAA i386 guest pointer. */
+    void *mem = tt_heap_alloc(sizeof(LdapSession), false);
+    if (!mem) { set_ldap_err(nullptr, LDAP_NO_MEMORY); return nullptr; }
+    LdapSession *s = new (mem) LdapSession();
     memset(&s->pub, 0, sizeof(s->pub));
     pthread_mutex_init(&s->lock, nullptr);
     s->host = host;
@@ -1481,6 +1485,12 @@ static LdapSession *session_create(const std::string &host, ULONG port, bool ssl
     session_update_host_pub_locked(s);
     {
         tt::ScopedLock l(g_sessions_lock);
+        if (!tt::try_hash_insert_probe(g_sessions)) {
+            l.unlock();
+            session_destroy_final(s);
+            set_ldap_err(nullptr, LDAP_NO_MEMORY);
+            return nullptr;
+        }
         g_sessions.insert(s);
     }
     set_ldap_err(&s->pub, LDAP_SUCCESS);

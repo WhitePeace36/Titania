@@ -1082,8 +1082,38 @@ static WINAPI TT_NOSP UINT tt_uxtheme_ord96_GetImmersiveColorTypeFromName(const 
 }
 static WINAPI const WCHAR *const *tt_uxtheme_ord100_GetImmersiveColorNamedTypeByIndex(ULONG_PTR index)
 {
-    if (index >= sizeof(k_imm_names) / sizeof(k_imm_names[0])) return nullptr;
+    constexpr size_t N = sizeof(k_imm_names) / sizeof(k_imm_names[0]);
+    if (index >= N) return nullptr;
+#ifdef __x86_64__
     return &k_imm_names[index];
+#else
+    struct GuestImmNames {
+        const WCHAR *ptrs[N];
+        WCHAR s0[sizeof(k_imm_name0) / sizeof(WCHAR)];
+        WCHAR s1[sizeof(k_imm_name1) / sizeof(WCHAR)];
+        WCHAR s2[sizeof(k_imm_name2) / sizeof(WCHAR)];
+    };
+    static GuestImmNames *g_imm_guest = nullptr;
+    GuestImmNames *g = __atomic_load_n(&g_imm_guest, __ATOMIC_ACQUIRE);
+    if (!g) {
+        auto *p = static_cast<GuestImmNames *>(tt_heap_alloc(sizeof(GuestImmNames), false));
+        if (!p) return nullptr;
+        memcpy(p->s0, k_imm_name0, sizeof(k_imm_name0));
+        memcpy(p->s1, k_imm_name1, sizeof(k_imm_name1));
+        memcpy(p->s2, k_imm_name2, sizeof(k_imm_name2));
+        p->ptrs[0] = p->s0;
+        p->ptrs[1] = p->s1;
+        p->ptrs[2] = p->s2;
+        GuestImmNames *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&g_imm_guest, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            tt_heap_free(p);
+            g = expected;
+        } else {
+            g = p;
+        }
+    }
+    return &g->ptrs[index];
+#endif
 }
 /* QueryThemeServices (#1): QTS_AVAILABLE | QTS_RUNNING, visual styles are always on (IsThemeActive); the Win11 26100
  * i386 (WOW64) build reports 0 (live sweep85 oracle) */

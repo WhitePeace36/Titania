@@ -258,7 +258,7 @@ static uint8_t probe_pe_wow64(const std::string &path)
     uint32_t pe_off = 0;
     memcpy(&pe_off, dos + 60, 4);
     uint8_t pe[6] = {};
-    if (pe_off <= 0x1000000u) do { n = pread(fd, pe, sizeof pe, (off_t)pe_off); } while (n < 0 && errno == EINTR);
+    if ((int32_t)pe_off > 0) do { n = pread(fd, pe, sizeof pe, (off_t)pe_off); } while (n < 0 && errno == EINTR);
     else n = -1;
     close(fd);
     if (n != 6 || pe[0] != 'P' || pe[1] != 'E' || pe[2] != 0 || pe[3] != 0) return 0;

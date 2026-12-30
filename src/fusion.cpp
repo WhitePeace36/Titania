@@ -2806,12 +2806,23 @@ static HRESULT parse_clr_assembly_fd(int fd, ParsedAssemblyMeta &meta)
     if (!tt_pread_all(fd, bsjb, sizeof bsjb, (off_t)md_off)) return COR_E_ASSEMBLYEXPECTED_;
     if (rd_u32(bsjb) != 0x424A5342u) return COR_E_ASSEMBLYEXPECTED_; /* BSJB */
     uint32_t ver_len = rd_u32(bsjb + 12);
-    if (ver_len > 256 || (uint64_t)ver_len + 20ull > fsz - md_off) return COR_E_ASSEMBLYEXPECTED_;
+    if (fsz - md_off < 20ull || (uint64_t)ver_len > fsz - md_off - 20ull) return COR_E_ASSEMBLYEXPECTED_;
 
-    uint8_t ver_tail[260];
-    if (!tt_pread_all(fd, ver_tail, (size_t)ver_len + 4u, (off_t)(md_off + 16ull)))
+    uint8_t stack_tail[260];
+    std::vector<uint8_t> dyn_tail;
+    uint8_t *ver_tail = stack_tail;
+    size_t tail_need = 0;
+    if (__builtin_add_overflow((size_t)ver_len, (size_t)4u, &tail_need)) return E_OUTOFMEMORY;
+    if (tail_need > sizeof(stack_tail)) {
+        if (!tt::try_vec_grow(dyn_tail, tail_need)) return E_OUTOFMEMORY;
+        dyn_tail.resize(tail_need);
+        ver_tail = dyn_tail.data();
+    }
+    if (!tt_pread_all(fd, ver_tail, tail_need, (off_t)(md_off + 16ull)))
         return COR_E_ASSEMBLYEXPECTED_;
-    meta.clr_version.assign((const char *)ver_tail, strnlen((const char *)ver_tail, ver_len));
+    size_t vlen = strnlen((const char *)ver_tail, ver_len);
+    if (!tt::try_str_reserve(meta.clr_version, vlen)) return E_OUTOFMEMORY;
+    meta.clr_version.assign((const char *)ver_tail, vlen);
 
     /* Route .NET 4.x assemblies into GAC_{64,32,MSIL} (never legacy GAC root). */
     bool is_v4 = (strncmp(meta.clr_version.c_str(), "v4.", 3) == 0);

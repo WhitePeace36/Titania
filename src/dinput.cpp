@@ -4578,7 +4578,7 @@ static WINAPI const DIDATAFORMAT_ *tt_GetdfDIJoystick(void)
         GUID guids[8];
     };
     GuestDfJoy *g = (GuestDfJoy *)tt_heap_alloc(sizeof(GuestDfJoy), false);
-    if (!g) return &df_joystick;
+    if (!g) return nullptr;
     static const GUID *const src_guids[8] = {
         &GUID_XAxis, &GUID_YAxis, &GUID_ZAxis, &GUID_RxAxis, &GUID_RyAxis, &GUID_RzAxis, &GUID_Slider, &GUID_POV
     };

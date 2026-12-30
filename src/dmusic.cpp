@@ -1990,7 +1990,7 @@ public:
 
     HRESULT WINAPI SetNumChannelGroups(DWORD dwGroups) override
     {
-        if (dwGroups == 0 || dwGroups > 1000) return E_INVALIDARG;
+        if (dwGroups == 0) return E_INVALIDARG;
         tt::ScopedLock l(mtx_);
         if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
         channel_groups_ = dwGroups;

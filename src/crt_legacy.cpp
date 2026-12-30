@@ -18,6 +18,9 @@ extern void tt_rt_throw(int what, const char *msg);   /* src/msvcrt_cxx.cpp */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef __x86_64__
+#include <sys/mman.h>
+#endif
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -1892,9 +1895,11 @@ TT_EXPORTS("msvcrt", crt_legacy_shared,
     TT_X(_ismbbalnum), TT_X(_ismbbalpha), TT_X(_ismbbgraph), TT_X(_ismbbkalnum),
     TT_X(_ismbbkprint), TT_X(_ismbbkpunct), TT_X(_ismbbprint), TT_X(_ismbbpunct),
     TT_X(_cgetws),
+#ifdef __x86_64__
     { "_crtAssertBusy", (void *)&crt_assert_busy },
     { "_crtBreakAlloc", (void *)&crt_break_alloc },
     { "_crtDbgFlag",    (void *)&crt_dbg_flag },
+#endif
     TT_X(_malloc_dbg), TT_X(_calloc_dbg), TT_X(_realloc_dbg), TT_X(_expand_dbg),
     TT_X(_free_dbg), TT_X(_msize_dbg), TT_X(_strdup_dbg), TT_X(_wcsdup_dbg), TT_X(mbsdup_dbg),
     TT_X(_aligned_malloc_dbg), TT_X(_aligned_free_dbg), TT_X(_aligned_realloc_dbg),
@@ -1965,6 +1970,33 @@ TT_EXPORTS("crtdll", crtdll_exports,
     { "_winmajor_dll",    (void *)&crtdll_winmajor_fallback },
     { "_winminor_dll",    (void *)&crtdll_winminor_fallback },
     { "_winver_dll",      (void *)&crtdll_winver_fallback })
+
+#ifndef __x86_64__
+/* Back direct _crtAssertBusy/_crtBreakAlloc/_crtDbgFlag data exports on the exact same < 2 GiB
+ * CrtDbgCells slab returned by __p__crt* so non-LAA i386 never sees >= 2 GiB host .bss or split-brain. */
+static tt_export crt_dbg_data_exp[3];
+static tt_export_table crt_dbg_data_tab = { "msvcrt", crt_dbg_data_exp, 3, NULL };
+__attribute__((constructor)) static void crt_dbg_data_init(void)
+{
+    void *p = MAP_FAILED;
+    for (uintptr_t hint = 0x7EE00000u; hint >= 0x60000000u; hint -= 0x10000u) {
+        void *m = mmap((void *)hint, 4096, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (m == (void *)hint) { p = m; break; }
+        if (m != MAP_FAILED) munmap(m, 4096);
+    }
+    if (p == MAP_FAILED) return;
+    auto *c = static_cast<CrtDbgCells *>(p);
+    c->assert_busy = crt_assert_busy;
+    c->break_alloc = crt_break_alloc;
+    c->dbg_flag = crt_dbg_flag;
+    __atomic_store_n(&crt_dbg_cells_ptr, c, __ATOMIC_RELEASE);
+    crt_dbg_data_exp[0] = { "_crtAssertBusy", (void *)&c->assert_busy };
+    crt_dbg_data_exp[1] = { "_crtBreakAlloc", (void *)&c->break_alloc };
+    crt_dbg_data_exp[2] = { "_crtDbgFlag",    (void *)&c->dbg_flag };
+    tt_register_exports(&crt_dbg_data_tab);
+}
+#endif
 
 TT_EXPORTS("msvcrtd", msvcrtd_exports,
     TT_X(__p__crtAssertBusy), TT_X(__p__crtBreakAlloc), TT_X(__p__crtDbgFlag),
