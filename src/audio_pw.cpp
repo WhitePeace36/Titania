@@ -399,7 +399,8 @@ void registry_global_remove(void *, uint32_t id)
     for (size_t i = 0; i < nodes.size(); i++)
         if (nodes[i]->id == id) {
             Node *n = nodes[i];
-            nodes.erase(nodes.begin() + i);
+            nodes[i] = nodes.back();
+            nodes.pop_back();
             /* Immediately invalidate any pinned stream targeting this node so wait_event() wakes right away. */
             invalidate_pinned_streams(n->flow, n->name);
             be_device_removed(n->flow, id);
@@ -636,7 +637,7 @@ public:
         if (loop && registered_) {
             LoopLock l;
             for (size_t i = 0; i < active_streams.size(); i++)
-                if (active_streams[i] == this) { active_streams.erase(active_streams.begin() + i); break; }
+                if (active_streams[i] == this) { active_streams[i] = active_streams.back(); active_streams.pop_back(); break; }
             if (s_) {
                 destroying_ = true;
                 pw_stream *ps = s_;
@@ -917,7 +918,7 @@ void on_stream_destroy(void *data)
 {
     PwStream *s = (PwStream *)data;
     for (size_t i = 0; i < active_streams.size(); i++)
-        if (active_streams[i] == s) { active_streams.erase(active_streams.begin() + i); break; }
+        if (active_streams[i] == s) { active_streams[i] = active_streams.back(); active_streams.pop_back(); break; }
     /* pw_stream_destroy() emits destroy listeners before stream_disconnect() drains the RT thread;
      * keep s_ intact while destroying_ is set (cleared only after pw_stream_destroy() returns). */
     if (!s->destroying_) {

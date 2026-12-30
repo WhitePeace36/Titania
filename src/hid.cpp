@@ -2366,7 +2366,7 @@ void tt_hid_release(tt_object *o)
         tt::ScopedLock l(hid_list.lock);
         bool erased = false;
         for (size_t i = 0; i < hid_list.handles.size(); i++)
-            if (hid_list.handles[i] == h) { hid_list.handles.erase(hid_list.handles.begin() + (long)i); erased = true; break; }
+            if (hid_list.handles[i] == h) { hid_list.handles[i] = hid_list.handles.back(); hid_list.handles.pop_back(); erased = true; break; }
         if (erased) {
             __atomic_sub_fetch(&hid_list.open, 1, __ATOMIC_RELAXED);
             if (h->ev) __atomic_sub_fetch(&hid_list.ev_open, 1, __ATOMIC_RELAXED);
@@ -2442,7 +2442,7 @@ static void hid_sync_undo(void *p)
         tt::PlainLock l(s->h->m);
         if (s->linked) {
             for (size_t i = 0; i < s->h->syncs.size(); i++)
-                if (s->h->syncs[i] == s) { s->h->syncs.erase(s->h->syncs.begin() + (long)i); break; }
+                if (s->h->syncs[i] == s) { s->h->syncs[i] = s->h->syncs.back(); s->h->syncs.pop_back(); break; }
             s->linked = false;
             s->refs--;
         }
@@ -2502,15 +2502,15 @@ BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
                     {
                         tt::NoStop ns;
                         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-                        h->syncs.push_back(me);
                         sync_undo.held(me);
                     }
+                    h->syncs.push_back(me);
                     while (!h->count && !h->dead && !me->cancelled && !tt_process_only_exiter())
                         tt_cond_wait_look(&h->c, &h->m);
                     cancelled = me->cancelled || tt_process_only_exiter();
                     if (me->linked) {
                         for (size_t i = 0; i < h->syncs.size(); i++)
-                            if (h->syncs[i] == me) { h->syncs.erase(h->syncs.begin() + (long)i); break; }
+                            if (h->syncs[i] == me) { h->syncs[i] = h->syncs.back(); h->syncs.pop_back(); break; }
                         me->linked = false;
                         me->refs--;
                     }
@@ -2816,7 +2816,7 @@ static BOOL hid_put_sysfs_string(const tt_hid_dev *d, const char *cached, const 
     return put_string(cached, out, out_len, ret);
 }
 
-static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, bool probe_in = true)
+static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, bool probe_in = true)
 {
     *ret = 0;
     /* the I/O manager probes the buffers before hidclass sees the request: a bad one is ERROR_NOACCESS (bug: a fault
@@ -3040,14 +3040,18 @@ BOOL tt_hid_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, D
 /* ================================================================== HidD_* */
 
 /* the HID state of a handle; sets the error a non-HID handle gets */
-static tt::Ref hid_handle(HANDLE h)
+static WINAPI tt_object *hid_handle_raw(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
-    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return o; }
-    if (!o->u.file.hid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return tt::Ref(); }   /* a HID IOCTL on a plain file, as Windows */
-    return o;
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (!o->u.file.hid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* a HID IOCTL on a plain file, as Windows */
+    return o.release();
 }
-static BOOL hidd_ioctl(HANDLE file, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, bool probe_in = true)
+static inline __attribute__((always_inline)) tt::Ref hid_handle(HANDLE h)
+{
+    return tt::Ref(hid_handle_raw(h));
+}
+static WINAPI __attribute__((noinline)) BOOL hidd_ioctl(HANDLE file, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, bool probe_in = true)
 {
     tt::Ref o = hid_handle(file);
     if (!o) return FALSE;
@@ -3111,10 +3115,10 @@ static WINAPI BOOLEAN tt_HidD_SetOutputReport(HANDLE f, void *b, ULONG n) { retu
 static WINAPI BOOLEAN tt_HidD_GetManufacturerString(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_MANUFACTURER_STRING, NULL, 0, b, n); }
 static WINAPI BOOLEAN tt_HidD_GetProductString(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_PRODUCT_STRING, NULL, 0, b, n); }
 static WINAPI BOOLEAN tt_HidD_GetSerialNumberString(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_SERIALNUMBER_STRING, NULL, 0, b, n); }
-static WINAPI BOOLEAN tt_HidD_GetIndexedString(HANDLE f, ULONG i, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_INDEXED_STRING, &i, 4, b, n, false); }
+static WINAPI __attribute__((no_stack_protector)) BOOLEAN tt_HidD_GetIndexedString(HANDLE f, ULONG i, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_INDEXED_STRING, &i, 4, b, n, false); }
 static WINAPI BOOLEAN tt_HidD_GetPhysicalDescriptor(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_GET_PHYSICAL_DESCRIPTOR, NULL, 0, b, n); }
 static WINAPI BOOLEAN tt_HidD_GetNumInputBuffers(HANDLE f, ULONG *n) { return hidd_ioctl(f, IOCTL_GET_NUM_DEVICE_INPUT_BUFFERS, NULL, 0, n, 4); }
-static WINAPI BOOLEAN tt_HidD_SetNumInputBuffers(HANDLE f, ULONG n) { return hidd_ioctl(f, IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS, &n, 4, NULL, 0, false); }
+static WINAPI __attribute__((no_stack_protector)) BOOLEAN tt_HidD_SetNumInputBuffers(HANDLE f, ULONG n) { return hidd_ioctl(f, IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS, &n, 4, NULL, 0, false); }
 static WINAPI BOOLEAN tt_HidD_FlushQueue(HANDLE f) { return hidd_ioctl(f, IOCTL_HID_FLUSH_QUEUE, NULL, 0, NULL, 0); }
 static WINAPI BOOLEAN tt_HidD_GetMsGenreDescriptor(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_MS_GENRE_DESCRIPTOR, NULL, 0, b, n); }
 /* HIDD_CONFIGURATION is { cookie, HID_DRIVER_CONFIG }: hidclass sees the part after the cookie */

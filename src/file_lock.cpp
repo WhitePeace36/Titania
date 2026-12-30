@@ -1035,7 +1035,7 @@ static void *lock_waiter(void *arg)
     bool wake_done = false;
     {
         tt::ScopedLock wg(flocks_wait_m);
-        for (size_t i = 0; i < flocks_waits.size(); i++) if (flocks_waits[i] == w) { flocks_waits.erase(flocks_waits.begin() + (long)i); break; }
+        for (size_t i = 0; i < flocks_waits.size(); i++) if (flocks_waits[i] == w) { flocks_waits[i] = flocks_waits.back(); flocks_waits.pop_back(); break; }
         fl_update_nwaits();
         wake_done = fl_mark_done();
     }
@@ -1154,7 +1154,8 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             tt::ScopedLock wg(flocks_wait_m);
             for (size_t i = 0; i < flocks_sync_waits.size(); i++) {
                 if (flocks_sync_waits[i] == w) {
-                    flocks_sync_waits.erase(flocks_sync_waits.begin() + (long)i);
+                    flocks_sync_waits[i] = flocks_sync_waits.back();
+                    flocks_sync_waits.pop_back();
                     removed = true;
                     break;
                 }
@@ -1185,7 +1186,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             tt_wait_q_pop(&wait_hook);
             sw_listed = false;
             for (size_t i = 0; i < flocks_sync_waits.size(); i++)
-                if (flocks_sync_waits[i] == &sw) { flocks_sync_waits.erase(flocks_sync_waits.begin() + (long)i); break; }
+                if (flocks_sync_waits[i] == &sw) { flocks_sync_waits[i] = flocks_sync_waits.back(); flocks_sync_waits.pop_back(); break; }
             fl_update_nwaits();
         }
         on.reset();
@@ -1283,7 +1284,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
                 {
                     tt::ScopedLock wg(flocks_wait_m);
                     for (size_t i = 0; i < flocks_waits.size(); i++)
-                        if (flocks_waits[i] == w) { flocks_waits.erase(flocks_waits.begin() + (long)i); break; }
+                        if (flocks_waits[i] == w) { flocks_waits[i] = flocks_waits.back(); flocks_waits.pop_back(); break; }
                     fl_update_nwaits();
                     wake_done = fl_mark_done();
                 }

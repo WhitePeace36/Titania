@@ -281,15 +281,15 @@ struct TapiState {
     std::atomic<bool> line_ever_inited { false };
     std::atomic<bool> phone_ever_inited { false };
 };
-TapiState &tapi_st() { static TapiState s; return s; }
+WINAPI TapiState &tapi_st() { static TapiState s; return s; }
 
 /* TAPI RPC dispatch clears GLE and returns *ERR_UNINITIALIZED before first init. */
-LONG line_dispatch_err(LONG err)
+WINAPI LONG line_dispatch_err(LONG err)
 {
     tt_set_last_error(0);
     return tapi_st().line_ever_inited.load(std::memory_order_acquire) ? err : LINEERR_UNINITIALIZED_;
 }
-LONG phone_dispatch_err(LONG err)
+WINAPI LONG phone_dispatch_err(LONG err)
 {
     tt_set_last_error(0);
     return tapi_st().phone_ever_inited.load(std::memory_order_acquire) ? err : PHONEERR_UNINITIALIZED_;
@@ -1774,7 +1774,7 @@ pthread_mutex_t g_mmc_mu = PTHREAD_MUTEX_INITIALIZER;
 DWORD g_mmc_next = 0x4D4D0001u;
 std::unordered_map<DWORD, bool> g_mmc_apps;
 
-bool mmc_valid(DWORD h)
+WINAPI __attribute__((no_stack_protector)) bool mmc_valid(DWORD h)
 {
     tt::ScopedLock lk(g_mmc_mu);
     return g_mmc_apps.find(h) != g_mmc_apps.end();

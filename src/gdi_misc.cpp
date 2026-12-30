@@ -954,8 +954,8 @@ static WINAPI BOOL tt_GetICMProfileW(HDC h, DWORD *n, LPWSTR name)
 {
     if (!n || !tt_mem_writable(n, sizeof *n)) { tt_set_last_error(n ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     {
-        gdi_guard g;
-        if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        gdi_shared_guard_ms sg;
+        if (!(sg ? gdi_get_shared(h, G_DC) : gdi_get_locked_raw(h, G_DC))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     }
     static const char16_t path[] = u"C:\\windows\\system32\\spool\\drivers\\color\\sRGB Color Space Profile.icm";
     static_assert(sizeof(char16_t) == sizeof(WCHAR), "WCHAR size");
@@ -974,8 +974,8 @@ static WINAPI BOOL tt_GetICMProfileA(HDC h, DWORD *n, LPSTR name)
 {
     if (!n || !tt_mem_writable(n, sizeof *n)) { tt_set_last_error(n ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     {
-        gdi_guard g;
-        if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        gdi_shared_guard_ms sg;
+        if (!(sg ? gdi_get_shared(h, G_DC) : gdi_get_locked_raw(h, G_DC))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     }
     static const char path[] = "C:\\windows\\system32\\spool\\drivers\\color\\sRGB Color Space Profile.icm";
     const DWORD need = (DWORD)sizeof path;

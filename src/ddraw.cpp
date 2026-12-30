@@ -1050,17 +1050,13 @@ template <class T> struct GuestHeapBuf {
     T *p = nullptr;
     tt::UnwindUndo undo;
     [[gnu::always_inline]] GuestHeapBuf() : undo(nullptr, dd_free_guest_heap) {
-        tt_nosuspend_enter();
         p = (T *)tt_heap_alloc(sizeof(T), true);
         if (p) undo.held(p);
-        tt_nosuspend_leave();
     }
     [[gnu::always_inline]] ~GuestHeapBuf() {
         if (p) {
-            tt_nosuspend_enter();
             undo.end();
             tt_heap_free(p);
-            tt_nosuspend_leave();
         }
     }
     GuestHeapBuf(const GuestHeapBuf &) = delete;
@@ -7228,16 +7224,12 @@ HRESULT WINAPI tt_DirectDrawEnumerateA(ENUMDDA cb, void *ctx)
 {
     if (!dd_code_ptr_ok((const void *)cb)) return DDERR_INVALIDPARAMS;
     tt::UnwindUndo undo(nullptr, dd_free_enum_strings_a);
-    tt_nosuspend_enter();
     dd_enum_strings_a *s = dd_alloc_enum_strings_a();
-    if (s) undo.held(s);
-    tt_nosuspend_leave();
     if (!s) return DDERR_OUTOFMEMORY;
+    undo.held(s);
     { tt::AppCall app; cb(nullptr, s->desc, s->name, ctx); }
-    tt_nosuspend_enter();
     undo.end();
     tt_heap_free(s);
-    tt_nosuspend_leave();
     return DD_OK;
 }
 /* DirectDrawEnumerateW is not implemented on Windows: checks callback first, then returns DDERR_UNSUPPORTED. */
@@ -7251,16 +7243,12 @@ HRESULT WINAPI tt_DirectDrawEnumerateExA(ENUMDDEXA cb, void *ctx, DWORD flags)
 {
     if ((flags & ~enum_ex_flags) || !dd_code_ptr_ok((const void *)cb)) return DDERR_INVALIDPARAMS;
     tt::UnwindUndo undo(nullptr, dd_free_enum_strings_a);
-    tt_nosuspend_enter();
     dd_enum_strings_a *s = dd_alloc_enum_strings_a();
-    if (s) undo.held(s);
-    tt_nosuspend_leave();
     if (!s) return DDERR_OUTOFMEMORY;
+    undo.held(s);
     { tt::AppCall app; cb(nullptr, s->desc, s->name, ctx, nullptr); }
-    tt_nosuspend_enter();
     undo.end();
     tt_heap_free(s);
-    tt_nosuspend_leave();
     return DD_OK;
 }
 /* DirectDrawEnumerateExW is not implemented on Windows: returns DDERR_UNSUPPORTED without calling back. */

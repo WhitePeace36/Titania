@@ -1363,10 +1363,21 @@ static __thread const LoadPolicy *load_policy;
  * use (src/hostlibs.cpp), and a constructor here made every process load it (review 207b: ~2 ms per start) */
 static void msx_install_loader(void);
 static pthread_once_t loader_once = PTHREAD_ONCE_INIT;
+static bool loader_installed = false;
+static WINAPI __attribute__((noinline, cold)) void msx_ensure_loader(void)
+{
+    pthread_once(&loader_once, msx_install_loader);
+    __atomic_store_n(&loader_installed, true, __ATOMIC_RELEASE);
+}
 struct PolicyScope {
     const LoadPolicy *prev;
-    explicit PolicyScope(const LoadPolicy *p) : prev(load_policy) { pthread_once(&loader_once, msx_install_loader); load_policy = p; }
-    ~PolicyScope() { load_policy = prev; }
+    __attribute__((always_inline)) explicit PolicyScope(const LoadPolicy *p) : prev(load_policy)
+    {
+        if (__builtin_expect(!__atomic_load_n(&loader_installed, __ATOMIC_ACQUIRE), 0))
+            msx_ensure_loader();
+        load_policy = p;
+    }
+    __attribute__((always_inline)) ~PolicyScope() { load_policy = prev; }
 };
 static const LoadPolicy no_loads = { false, true };
 static xmlExternalEntityLoader host_loader;
@@ -1413,35 +1424,41 @@ struct MiscLock {
     MiscLock &operator=(const MiscLock &) = delete;
 };
 
+static WINAPI Document *node_doc_hold_doc(Document *doc)
+{
+    if (doc) doc_lock_pin(doc);
+    return doc;
+}
+static WINAPI Document *node_doc_hold_unk(NodeUnk *u, Document *fallback)
+{
+    for (;;) {
+        Document *cand = nullptr;
+        if (u) {
+            tt::ScopedRdLock rl(wrappers_lock);
+            cand = doc_try_pin(node_unk_doc_read(u));
+        } else if (fallback) {
+            cand = doc_try_pin(fallback);
+        }
+        if (!cand) return nullptr;
+        doc_lock_pin(cand);
+        if (!u || node_unk_doc_read(u) == cand) {
+            /* release extra try_pin ref (doc_lock_pin holds its own ref) */
+            doc_unlock_unpin_extra(cand);
+            return cand;
+        }
+        doc_unlock_unpin(cand);
+        doc_unlock_unpin_extra(cand);
+    }
+}
+static WINAPI void node_doc_release(Document *d)
+{
+    doc_unlock_unpin(d);
+}
 struct NodeDocHold {
     Document *d = nullptr;
-    explicit NodeDocHold(Document *doc)
-    {
-        if (doc) { doc_lock_pin(doc); d = doc; }
-    }
-    NodeDocHold(NodeUnk *u, Document *fallback)
-    {
-        for (;;) {
-            Document *cand = nullptr;
-            if (u) {
-                tt::ScopedRdLock rl(wrappers_lock);
-                cand = doc_try_pin(node_unk_doc_read(u));
-            } else if (fallback) {
-                cand = doc_try_pin(fallback);
-            }
-            if (!cand) return;
-            doc_lock_pin(cand);
-            if (!u || node_unk_doc_read(u) == cand) {
-                d = cand;
-                /* release extra try_pin ref (doc_lock_pin holds its own ref) */
-                doc_unlock_unpin_extra(cand);
-                return;
-            }
-            doc_unlock_unpin(cand);
-            doc_unlock_unpin_extra(cand);
-        }
-    }
-    ~NodeDocHold() { if (d) doc_unlock_unpin(d); }
+    __attribute__((always_inline)) explicit NodeDocHold(Document *doc) : d(node_doc_hold_doc(doc)) {}
+    __attribute__((always_inline)) NodeDocHold(NodeUnk *u, Document *fallback) : d(node_doc_hold_unk(u, fallback)) {}
+    __attribute__((always_inline)) ~NodeDocHold() { if (d) node_doc_release(d); }
     NodeDocHold(const NodeDocHold &) = delete;
     NodeDocHold &operator=(const NodeDocHold &) = delete;
 };

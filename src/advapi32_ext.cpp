@@ -4313,10 +4313,8 @@ static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void 
         if (n == 0) break;
     }
     { size_t w = 0; tt_poke_zero(buf, kEfsBufSz, &w); }
-    tt_nosuspend_enter();
     buf_undo.end();
     tt_heap_free(buf);
-    tt_nosuspend_leave();
     {
         tt::KeepErrno ke;
         tt_nosuspend_enter();
@@ -4384,10 +4382,8 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
         if (res != ERR_SUCCESS_) break;
     }
     { size_t w = 0; tt_poke_zero(buf, kEfsBufSz, &w); }
-    tt_nosuspend_enter();
     buf_undo.end();
     tt_heap_free(buf);
-    tt_nosuspend_leave();
     {
         tt::KeepErrno ke;
         tt_nosuspend_enter();

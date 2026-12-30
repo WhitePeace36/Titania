@@ -1814,7 +1814,37 @@ static WINAPI BOOL tt_SelectClipPath(HDC h, int mode)
 static WINAPI int tt_GetPath(HDC h, POINT *pts, BYTE *types, int n)
 {
     if (n < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    gdi_shared_guard_ms sg;
+    gdi_dc *dc = nullptr;
+    gdi_obj *fast_locked = nullptr;
+    if (sg) {
+        uint32_t v = (uint32_t)(uintptr_t)h, idx = v & 0xFFFFu;
+        if (idx) {
+            const gdi_slot &sl = gdi_slots[idx];
+            uint32_t meta = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE);
+            int ty = (int)(meta & 0xFFu);
+            if ((meta >> 16) == (v >> 16) && gdi_type_matches(G_DC, ty)) {
+                gdi_obj *o = __atomic_load_n(&sl.obj, __ATOMIC_ACQUIRE);
+                if (o) {
+                    if (ty == G_MEMDC) {
+                        gdi_obj_fast_lock(o);
+                        if (__atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE) == meta &&
+                            __atomic_load_n(&sl.obj, __ATOMIC_RELAXED) == o) {
+                            fast_locked = o;
+                            dc = static_cast<gdi_dc *>(o);
+                        } else {
+                            gdi_obj_fast_unlock(o);
+                        }
+                    } else {
+                        dc = static_cast<gdi_dc *>(o);
+                    }
+                }
+            }
+        }
+    } else {
+        dc = static_cast<gdi_dc *>(gdi_get_locked_raw(h, G_DC));
+    }
+    struct FastUnlock { gdi_obj *o; ~FastUnlock() { if (o) gdi_obj_fast_unlock(o); } } fu{ fast_locked };
     if (!dc) return -1;
     if (!dc->path.closed) { path_state_err(); return -1; }   /* also while the path is still open (Win11 26100) */
     int total = (int)dc->path.type.size();

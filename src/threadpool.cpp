@@ -270,7 +270,7 @@ static inline void tp_signal_event(HANDLE h)
     if (tt::Ref ev = tt::handle(h, TT_OBJ_EVENT)) tt_event_set(ev.get());
 }
 
-bool tp_unreg(void *p, uint8_t kind, bool plain = false)
+WINAPI bool tp_unreg(void *p, uint8_t kind, bool plain = false)
 {
     if (!p || (((uintptr_t)p & 7u) != 0)) return false;
     uint64_t expected = tp_magic_val(p, kind);
@@ -424,7 +424,7 @@ template <class T> static inline void tp_retire_push(T *&head, T *node)
     while (!__atomic_compare_exchange_n(&head, &cur, node, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
 static void tp_drain_retired();
-static void pool_unref(tp_pool *p, int n = 1, bool plain = false);
+static WINAPI void pool_unref(tp_pool *p, int n = 1, bool plain = false);
 inline void owner_ref(item_owner *o) { __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); }
 static WINAPI __attribute__((noinline, cold)) void owner_unref_free_ms(item_owner *o, bool plain)
 {
@@ -596,7 +596,7 @@ static tp_pool *tp_pin_pool(tp_pool *p)
     return res;
 }
 /* Must be called WITHOUT p->lock or pools_lock held */
-static void pool_unref(tp_pool *p, int n, bool plain)
+static WINAPI void pool_unref(tp_pool *p, int n, bool plain)
 {
     if (p->is_default) return;
     int old = __atomic_load_n(&p->refs, __ATOMIC_ACQUIRE);
@@ -808,9 +808,10 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
                         if (*pp == &fs->df) { *pp = &df; break; }
                 }
                 in.disassoc_node = &df;
-                delete fs;
+                tp_retire_push(retired_fins, fs);
             }
             tt_nosuspend_leave();
+            if (fs) tp_drain_retired();
             in.finalization_cb = nullptr;
         }
     }
@@ -1398,7 +1399,7 @@ struct callback_env {
     DWORD CallbackPriority;   /* v3 only */
     DWORD Size;               /* v3 only */
 };
-static bool env_valid_priority(const callback_env *env)
+static WINAPI bool env_valid_priority(const callback_env *env)
 {
     if (!env || !tt_mem_readable(env, sizeof(DWORD))) return true;
     DWORD ver = 0;
@@ -2446,14 +2447,14 @@ static WINAPI void tt_LeaveCriticalSectionWhenCallbackReturns(instance *in, void
 static WINAPI void tt_FreeLibraryWhenCallbackReturns(instance *in, HMODULE m) { if (in) { in->free_lib = m; in->at_end = true; } }
 /* TRUE when the pool can run its other callbacks meanwhile: a worker is idle or another can start (one starts now
  * when callbacks are queued); FALSE at the maximum, as on Windows */
-static tp_pool *tp_pin_instance_pool(instance *in)
+static WINAPI tp_pool *tp_pin_instance_pool(instance *in)
 {
     if (!in || !tt_mem_writable(in, sizeof *in)) return nullptr;
     tp_pool *p = in->pool;
     if (!p) return nullptr;
     return p == default_pool_get() ? p : tp_pin_pool(p);
 }
-static BOOL callback_may_run_long(instance *in, tp_pool *p)
+static WINAPI BOOL callback_may_run_long(instance *in, tp_pool *p)
 {
     if (in->may_run_long) return TRUE;
     in->may_run_long = true;   /* also when it fails: a repeat does not ask again (Wine sets it unconditionally too) */
@@ -3444,9 +3445,10 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
     pthread_mutex_unlock(&g->lock);
     tt_nosuspend_enter();
     group_undo.end();
-    delete bs;
-    group_unref(g);
+    tp_retire_push(retired_batches, bs);
+    group_unref(g, true);
     tt_nosuspend_leave();
+    tp_drain_retired();
 }
 static WINAPI void tt_CloseThreadpoolCleanupGroup(cleanup_group *g)
 {
@@ -4048,7 +4050,7 @@ static void WINAPI legacy_wait_cb(instance *in, void *ctx, wait_state *w, DWORD 
     legacy_wait *l = (legacy_wait *)ctx;
     l->cb(l->ctx, result == 0x102 /* WAIT_TIMEOUT: TimerOrWaitFired */);
 }
-static BOOL register_wait(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
+static WINAPI BOOL register_wait(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
 {
     if (!out || !cb || !tt_code_callable((const void *)cb) || !h || h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 /* GetCurrentThread() */ || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     legacy_wait *l = new (std::nothrow) legacy_wait{ 0, nullptr, cb, ctx };

@@ -378,7 +378,7 @@ template <class T> static inline HRESULT publish_com_opt(T **out, bool has, T *o
     if (!tt_poke_copy(out, &obj, sizeof(obj))) { if (obj) obj->Release(); return E_POINTER; }
     return S_OK;
 }
-HRESULT class_name(const char16_t *n, HSTRING *out)
+WINAPI HRESULT class_name(const char16_t *n, HSTRING *out)
 {
     if (!out_ok(out)) return E_POINTER;
     HSTRING h = nullptr;
@@ -387,7 +387,7 @@ HRESULT class_name(const char16_t *n, HSTRING *out)
     if (!tt_poke_copy(out, &h, sizeof(h))) { tt_hstring_delete(h); return E_POINTER; }
     return S_OK;
 }
-HRESULT trust(int *t) { if (!out_ok(t)) return E_POINTER; int z = 0; return tt_poke_copy(t, &z, sizeof(z)) ? S_OK : E_POINTER; }
+WINAPI HRESULT trust(int *t) { if (!out_ok(t)) return E_POINTER; int z = 0; return tt_poke_copy(t, &z, sizeof(z)) ? S_OK : E_POINTER; }
 
 std::u16string hstr_to_u16(HSTRING h)
 {

@@ -3106,7 +3106,7 @@ static bool is_groupbox(tt_window *w)
     static const WCHAR button[] = { 'B', 'u', 't', 't', 'o', 'n', 0 };
     return w->cls && !wcscmp_ci(w->cls->name, button) && (w->style & 0xF) == 7 /* BS_GROUPBOX */;
 }
-static HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
+static WINAPI HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
 {
     tt_window *p = tt_window_get(parent);
     RECT cr;
@@ -3150,7 +3150,7 @@ static HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
     }
     return groupbox ? groupbox : parent;
 }
-static HWND window_from_point_impl(POINT pt, bool send_hittest, bool caller_dpi = false)
+static WINAPI HWND window_from_point_impl(POINT pt, bool send_hittest, bool caller_dpi = false)
 {
     tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
     LPARAM ht_lp = (LPARAM)(((WORD)(short)pt.x) | ((DWORD)(WORD)(short)pt.y << 16));

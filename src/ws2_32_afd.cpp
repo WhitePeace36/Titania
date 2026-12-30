@@ -1024,11 +1024,10 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
     if (sync_handle && err == 997) {
         afd_nt_req_drain();
         tt::UnwindUndo q_undo((void *)nullptr, afd_nt_req_at_end, /*at_end=*/true);
-        afd_nt_req_retire *qn = nullptr;
-        {
+        afd_nt_req_retire *qn = new (std::nothrow) afd_nt_req_retire{ q, nullptr };
+        if (qn) {
             tt::NoStop ns;
-            qn = new (std::nothrow) afd_nt_req_retire{ q, nullptr };
-            if (qn) q_undo.held(qn);
+            q_undo.held(qn);
         }
         tt_ov_wait_sync(&q->ov);
         /* Ensure tt_nt_req_complete has finished signaling ev/APC/IOCP before returning synchronously. */
@@ -1038,10 +1037,15 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
             else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, nullptr); }
         }
         st = (NTSTATUS)__atomic_load_n(&q->ov.Internal, __ATOMIC_ACQUIRE);
-        {
-            tt::NoStop ns;
-            q_undo.end();
-            delete qn;
+        if (qn) {
+            {
+                tt::NoStop ns;
+                q_undo.end();
+                afd_nt_req_at_end(qn);
+            }
+            afd_nt_req_drain();
+            *res = st;
+        } else {
             *res = tt_nt_req_end(q, st == 0, 0, st);
         }
         tt_set_last_error(saved);

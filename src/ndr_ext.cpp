@@ -291,7 +291,7 @@ ULONG eng_memsize(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt)
     return res;
 }
 
-void eng_free(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *fmt, bool is_ptr_val, bool is_iface_val)
+WINAPI void eng_free(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *fmt, bool is_ptr_val, bool is_iface_val)
 {
     if (!m || !fmt || !tt_mem_writable(m, sizeof(*m)) || !tt_mem_readable(fmt, 1)) return;
     if (!mem && !is_ptr_val && !is_iface_val) return;

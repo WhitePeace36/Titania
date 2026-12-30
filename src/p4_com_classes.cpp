@@ -24432,8 +24432,8 @@ static void register_p4_com_progids()
 
 /* ================================================================== 17. Per-DLL Filtered Exports */
 
-static HRESULT dll_get_class_object_checked(const GUID *const *allowed, size_t n,
-                                            const GUID *clsid, const GUID *iid, void **out)
+static WINAPI HRESULT dll_get_class_object_checked(const GUID *const *allowed, size_t n,
+                                                   const GUID *clsid, const GUID *iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;

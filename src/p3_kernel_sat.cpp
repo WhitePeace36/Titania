@@ -138,14 +138,14 @@ std::set<HANDLE> g_winsta_lic_handles;
 uintptr_t g_winsta_next_srv = 0x57530001u;
 uintptr_t g_winsta_next_lic = 0x534C0001u;
 
-bool winsta_valid_server(HANDLE hServer)
+WINAPI __attribute__((no_stack_protector)) bool winsta_valid_server(HANDLE hServer)
 {
     if (!hServer) return true; /* SERVERNAME_CURRENT */
     tt::ScopedLock lk(g_winsta_lock);
     return g_winsta_servers.count(hServer) != 0;
 }
 
-bool winsta_valid_lic(HANDLE hLic)
+WINAPI __attribute__((no_stack_protector)) bool winsta_valid_lic(HANDLE hLic)
 {
     if (!hLic) return false;
     tt::ScopedLock lk(g_winsta_lock);
@@ -4753,7 +4753,7 @@ struct CfPlaceholderMeta {
 };
 std::map<std::pair<dev_t, ino_t>, CfPlaceholderMeta> g_cf_placeholders;
 
-bool cf_valid_handle(HANDLE h)
+WINAPI __attribute__((no_stack_protector)) bool cf_valid_handle(HANDLE h)
 {
     return h && !tt_is_pseudo_handle(h) && tt::handle(h);
 }

@@ -5884,7 +5884,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTWaitForSynchronizationObjectFromCpu(void
 
 /* ---- keyed mutexes ---- */
 
-static NTSTATUS kmt_create_mutex_impl(KMT_CREATEKEYEDMUTEX2 &d)
+static WINAPI NTSTATUS kmt_create_mutex_impl(KMT_CREATEKEYEDMUTEX2 &d)
 {
     if (d.PrivateRuntimeDataSize && !d.pPrivateRuntimeData) return KMT_STATUS_INVALID_PARAMETER;
     if (d.PrivateRuntimeDataSize) {
@@ -5929,7 +5929,7 @@ static NTSTATUS kmt_create_mutex_impl(KMT_CREATEKEYEDMUTEX2 &d)
 
 static NTSTATUS kmt_destroy_mutex_handle(UINT hKeyedMutex);
 
-static WINAPI NTSTATUS tt_D3DKMTCreateKeyedMutex2(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateKeyedMutex2(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -5944,7 +5944,7 @@ static WINAPI NTSTATUS tt_D3DKMTCreateKeyedMutex2(void *p)
     return st;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTCreateKeyedMutex(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateKeyedMutex(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -6067,7 +6067,7 @@ static NTSTATUS kmt_open_mutex_common(const std::shared_ptr<kmt_mutex_obj> &obj,
     return KMT_STATUS_SUCCESS;
 }
 
-static NTSTATUS kmt_open_mutex_global_impl(UINT hSharedHandle, void *priv_buf, UINT *priv_size, UINT *out_local)
+static WINAPI NTSTATUS kmt_open_mutex_global_impl(UINT hSharedHandle, void *priv_buf, UINT *priv_size, UINT *out_local)
 {
     if (!is_kmt_global(hSharedHandle)) return KMT_STATUS_INVALID_PARAMETER;
     kmt_state *st = kmt();
@@ -6102,7 +6102,7 @@ static NTSTATUS kmt_open_mutex_global_impl(UINT hSharedHandle, void *priv_buf, U
     return kmt_open_mutex_common(obj, priv_buf, priv_size, false, out_local);
 }
 
-static WINAPI NTSTATUS tt_D3DKMTOpenKeyedMutex2(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTOpenKeyedMutex2(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -6117,7 +6117,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenKeyedMutex2(void *p)
     return err;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTOpenKeyedMutex(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTOpenKeyedMutex(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -6413,8 +6413,8 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTAcquireKeyedMutex(void *p)
                                   nullptr, &dummy_sz, false, p, &d, sizeof d);
 }
 
-static NTSTATUS kmt_release_mutex_impl(UINT hKeyedMutex, UINT64 key, UINT64 fence,
-                                       const void *priv_buf, UINT priv_size)
+static WINAPI NTSTATUS kmt_release_mutex_impl(UINT hKeyedMutex, UINT64 key, UINT64 fence,
+                                              const void *priv_buf, UINT priv_size)
 {
     if (!hKeyedMutex) return KMT_STATUS_INVALID_PARAMETER;
     if (priv_size && !priv_buf) return KMT_STATUS_INVALID_PARAMETER;
@@ -6470,7 +6470,7 @@ static NTSTATUS kmt_release_mutex_impl(UINT hKeyedMutex, UINT64 key, UINT64 fenc
     return KMT_STATUS_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTReleaseKeyedMutex2(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTReleaseKeyedMutex2(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -6480,7 +6480,7 @@ static WINAPI NTSTATUS tt_D3DKMTReleaseKeyedMutex2(void *p)
     return kmt_release_mutex_impl(d.hKeyedMutex, d.Key, d.FenceValue, d.pPrivateRuntimeData, d.PrivateRuntimeDataSize);
 }
 
-static WINAPI NTSTATUS tt_D3DKMTReleaseKeyedMutex(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTReleaseKeyedMutex(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -8789,7 +8789,7 @@ uint32_t g_kmt_yield_pct = 0;
 uint32_t g_kmt_mem_budget_target = 0;
 BOOL g_kmt_stereo_enabled = FALSE;
 
-static uint32_t kmt_aux_alloc(uint32_t kind, uint32_t device = 0, uint32_t sync = 0)
+static WINAPI uint32_t kmt_aux_alloc(uint32_t kind, uint32_t device = 0, uint32_t sync = 0)
 {
     tt::ScopedLock l(g_kmt_ext_lock);
     uint32_t h = ++g_kmt_ext_next_h;
@@ -8797,7 +8797,7 @@ static uint32_t kmt_aux_alloc(uint32_t kind, uint32_t device = 0, uint32_t sync 
     g_kmt_aux_handles[h] = { kind, device, sync };
     return h;
 }
-static bool kmt_aux_free(uint32_t h)
+static WINAPI bool kmt_aux_free(uint32_t h)
 {
     tt::ScopedLock l(g_kmt_ext_lock);
     g_kmt_ctx_prio.erase(h);
@@ -9080,7 +9080,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTMapGpuVirtualAddress(void *p) { return k
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTUpdateGpuVirtualAddress(void *p) { return kmt_probe_ok(p, 16); }
 
 /* Context / HwContext / HwQueue / PagingQueue / Fence / Doorbell / Overlay */
-static WINAPI NTSTATUS tt_D3DKMTCreateContext(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateContext(void *p)
 {
     struct KMT_CREATE_CTX_ {
         uint32_t hDevice;
@@ -9110,7 +9110,7 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyContext(void *p)
     uint32_t h = 0; memcpy(&h, p, 4);
     return kmt_aux_free(h) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
 }
-static WINAPI NTSTATUS tt_D3DKMTCreateHwContext(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateHwContext(void *p)
 {
     struct KMT_CREATE_HWCTX_ {
         uint32_t hDevice;

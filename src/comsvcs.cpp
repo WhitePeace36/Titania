@@ -171,9 +171,33 @@ static void sd_drain_frames_rearming(void *vp)
         }
     }
 }
+static ServiceDomainSlot *g_sd_retired_slots = nullptr;
+static void sd_retire_slot(ServiceDomainSlot *s)
+{
+    ServiceDomainSlot *head = __atomic_load_n(&g_sd_retired_slots, __ATOMIC_RELAXED);
+    do { s->next = head; }
+    while (!__atomic_compare_exchange_n(&g_sd_retired_slots, &head, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_sd_tls_drain_hook);
+}
+static void sd_drain_retired_slots(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_sd_retired_slots, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_sd_tls_drain_hook);
+        return;
+    }
+    ServiceDomainSlot *list = __atomic_exchange_n(&g_sd_retired_slots, (ServiceDomainSlot *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        ServiceDomainSlot *nx = list->next;
+        if (list->owner) tt_thread_unref(list->owner);
+        delete list;
+        list = nx;
+    }
+}
 /* 100% host-only drain hook: moves dead threads' config frames onto g_sd_deferred_frames in one lock. */
 static void sd_tls_drain_hook(void)
 {
+    sd_drain_retired_slots();
     if (__builtin_expect(!__atomic_load_n(&g_sd_tls_head, __ATOMIC_ACQUIRE), 1)) return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
         tt_retire_drain_mark(&g_sd_tls_drain_hook);
@@ -625,6 +649,7 @@ static void pop_service_domain(tt::IUnknown *pUnkStatus)
 {
     sd_drain_deferred();
     ServiceDomainFrame *frame = nullptr;
+    bool need_slot_drain = false;
     {
         tt::NoStop ns;
         ServiceDomainSlot *slot = g_domain_tls.slot;
@@ -635,21 +660,19 @@ static void pop_service_domain(tt::IUnknown *pUnkStatus)
             slot->top = frame->prev;
         } else {
             g_domain_tls.slot = nullptr;
-            tt_thread *ow = nullptr;
             {
                 tt::ScopedLock l(g_sd_tls_lock);
                 slot->top = nullptr;
-                ow = slot->owner;
-                slot->owner = nullptr;
                 if (slot->prev) slot->prev->next = slot->next; else g_sd_tls_head = slot->next;
                 if (slot->next) slot->next->prev = slot->prev;
                 slot->prev = slot->next = nullptr;
             }
-            if (ow) tt_thread_unref(ow);
-            delete slot;
+            sd_retire_slot(slot);
+            need_slot_drain = true;
         }
         frame->prev = nullptr;
     }
+    if (need_slot_drain) sd_drain_retired_slots();
     HRESULT tx_hr = (__atomic_load_n(&frame->tx_vote, __ATOMIC_ACQUIRE) != 0) ? CONTEXT_E_ABORTED_ : S_OK;
     tt::IUnknown *cfg = frame->config;
     frame->config = nullptr;

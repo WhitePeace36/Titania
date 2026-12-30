@@ -696,7 +696,7 @@ WINAPI void Buffer::iface_down()
     if (!primary) {
         Device *d = dev;
         d->lock.lock();
-        for (size_t i = 0; i < d->buffers.size(); i++) if (d->buffers[i] == this) { d->buffers.erase(d->buffers.begin() + i); break; }
+        for (size_t i = 0; i < d->buffers.size(); i++) if (d->buffers[i] == this) { d->buffers[i] = d->buffers.back(); d->buffers.pop_back(); break; }
         d->lock.unlock();
     }
     if (fxdata) {

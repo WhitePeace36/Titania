@@ -4145,25 +4145,25 @@ struct UnwindNtPins : tt_unwind_entry {
     size_t count = 0;
     [[gnu::always_inline]] explicit UnwindNtPins(void *key) : tt_unwind_entry(nullptr, retire_nt_pins_box) {
         if (__builtin_expect(__atomic_load_n(&tt_nt_req_live, __ATOMIC_ACQUIRE) == 0, 1)) return;
-        tt_nosuspend_enter();
         NtPinsBox *pre = (NtPinsBox *)malloc(sizeof(NtPinsBox));
-        if (pre) {
-            size_t n = tt_nt_req_find_pin_all(key, pre->pins, 32);
-            if (n) {
-                pre->retire_next = nullptr;
-                pre->idx = 0;
-                pre->count = n;
-                box = pre;
-                count = n;
-                if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
-                    tt_unwind_locks.e[at].obj = box;
-                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                }
-            } else {
-                free(pre);
+        if (!pre) return;
+        bool keep = false;
+        tt_nosuspend_enter();
+        size_t n = tt_nt_req_find_pin_all(key, pre->pins, 32);
+        if (n) {
+            pre->retire_next = nullptr;
+            pre->idx = 0;
+            pre->count = n;
+            box = pre;
+            count = n;
+            if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
+                tt_unwind_locks.e[at].obj = box;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
             }
+            keep = true;
         }
         tt_nosuspend_leave();
+        if (!keep) free(pre);
     }
     tt_nt_req *pin_at(size_t i) const { return box ? box->pins[i] : nullptr; }
     void unpin_next() {
@@ -4178,6 +4178,7 @@ struct UnwindNtPins : tt_unwind_entry {
     }
     [[gnu::always_inline]] ~UnwindNtPins() {
         bool need_drain = false;
+        NtPinsBox *free_box = nullptr;
         tt_nosuspend_enter();
         NtPinsBox *b = box;
         box = nullptr;
@@ -4197,13 +4198,14 @@ struct UnwindNtPins : tt_unwind_entry {
             } else {
                 if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                free(b);
+                free_box = b;
             }
         } else {
             if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
         }
         tt_nosuspend_leave();
+        if (free_box) free(free_box);
         if (__builtin_expect(need_drain, 0)) tt_retire_obj_drain();
     }
     UnwindNtPins(const UnwindNtPins &) = delete;
@@ -4751,7 +4753,7 @@ static bool sio_cancel_on(tt_object *o)
     return any;
 }
 /* STATUS_INVALID_HANDLE, STATUS_ACCESS_DENIED (no THREAD_TERMINATE), STATUS_NOT_FOUND (nothing synchronous pending), 0 */
-static NTSTATUS cancel_sync(HANDLE th, void *iosb)
+static WINAPI NTSTATUS cancel_sync(HANDLE th, void *iosb)
 {
     DWORD rights = 0;
     UnwindRef r(th == (HANDLE)(LONG_PTR)-2 ? nullptr : th, TT_OBJ_THREAD, &rights);
@@ -5220,7 +5222,7 @@ bool tt_iocp_object_name(const tt_object *o, std::u16string &out)
     return false;
 }
 
-static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
+static WINAPI LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
@@ -5835,7 +5837,7 @@ bool wcp_target_waitable(const tt_object *o)
 }
 } // namespace
 
-static LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
+static WINAPI LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
