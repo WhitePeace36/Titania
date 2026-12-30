@@ -730,16 +730,17 @@ public:
     }
     HRESULT WINAPI GetMetadataQueryReader(IWICMetadataQueryReader_ **r) override
     {
-        if (!r) return E_INVALIDARG;
-        *r = nullptr;
+        if (!tt_probe_out_ptr((void **)r)) return E_INVALIDARG;
         std::vector<IWICMetadataReader_ *> blocks;
         {
             tt::ScopedLock l(lock);
             if (!init) return WINCODEC_ERR_WRONGSTATE;
             if (!be->decoder_meta(blocks)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
         }
-        *r = wic_query_reader(*codec->container, std::move(blocks));
-        return *r ? S_OK : E_OUTOFMEMORY;
+        IWICMetadataQueryReader_ *qr = wic_query_reader(*codec->container, std::move(blocks));
+        if (!qr) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(r, &qr, sizeof(qr))) { qr->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetPreview(IWICBitmapSource_ **s) override { if (s) *s = nullptr; return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
     HRESULT WINAPI GetColorContexts(UINT count, IWICColorContext_ **ctx, UINT *actual) override
@@ -881,12 +882,13 @@ HRESULT WINAPI Frame::CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE
 }
 HRESULT WINAPI Frame::GetMetadataQueryReader(IWICMetadataQueryReader_ **r)
 {
-    if (!r) return E_INVALIDARG;
-    *r = nullptr;
+    if (!tt_probe_out_ptr((void **)r)) return E_INVALIDARG;
     std::vector<IWICMetadataReader_ *> blocks;
     if (!dec->be->frame_meta(index, blocks)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-    *r = wic_query_reader(*dec->codec->container, std::move(blocks));
-    return *r ? S_OK : E_OUTOFMEMORY;
+    IWICMetadataQueryReader_ *qr = wic_query_reader(*dec->codec->container, std::move(blocks));
+    if (!qr) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(r, &qr, sizeof(qr))) { qr->Release(); return E_POINTER; }
+    return S_OK;
 }
 HRESULT WINAPI Frame::GetColorContexts(UINT count, IWICColorContext_ **ctx, UINT *actual)
 {

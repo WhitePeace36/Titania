@@ -1005,8 +1005,10 @@ HRESULT WINAPI PersistFile::GetCurFile(WCHAR **name)
         cur = o->cur_file;
     }
     if (cur.empty()) return S_FALSE;
-    *name = tt_co_wcsdup(cur.c_str());
-    return *name ? S_OK : E_OUTOFMEMORY;
+    WCHAR *res = tt_co_wcsdup(cur.c_str());
+    if (!res) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(name, &res, sizeof(res))) { tt_CoTaskMemFree(res); return E_POINTER; }
+    return S_OK;
 }
 
 /* ---- IPersistStream ---- */

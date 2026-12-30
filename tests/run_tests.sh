@@ -10471,6 +10471,7 @@ run "test_h55_p1_perf_locks_1440 (Hunt 55 P1/P2 H55-PRF-03/06/07/09 + H55-UNI-02
 run "test_h55_p1_dlk5_av6_1440 (H55-DLK-05 NoSuspend alloc/delete/eventfd + H55-AV-06 i386 wrap + H55-COM-03 SelfPin)" "TEST_H55_P1_DLK5_AV6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p1_dlk5_av6_1440.exe
 run "test_h55_p1_com2_tail_1440 (Hunt 55 P1 H55-COM-02 tail 15 files + opcservices H55-AV-05)" "TEST_H55_P1_COM2_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p1_com2_tail_1440.exe
 run "test_h55_p1_uni3_uni4_1440 (Hunt 55 P1/P2: GuestScratchBuf consolidation, artificial depth-cap removals, mailslot poke)" "TEST_H55_P1_UNI3_UNI4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p1_uni3_uni4_1440.exe
+run "test_h55_p1_prf10_av5_1440 (Hunt 55 P1/P2: H55-PRF-10 locked vector swap-pop/compaction + H55-AV-05 *out writeback safety)" "TEST_H55_P1_PRF10_AV5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p1_prf10_av5_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

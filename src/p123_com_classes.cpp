@@ -467,6 +467,27 @@ static BSTR alloc_bstr_utf8(const std::string &s)
     return tt_alloc_bstr_utf8_len(s.data(), s.size());
 }
 
+static inline HRESULT p123_poke_bstr(BSTR *out, BSTR b)
+{
+    if (!b) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &b, sizeof(b))) { tt_SysFreeString(b); return E_POINTER; }
+    return S_OK;
+}
+template <class OutT, class ObjT>
+static inline HRESULT p123_poke_com(OutT **out, ObjT *obj)
+{
+    if (!obj) return E_OUTOFMEMORY;
+    OutT *p = static_cast<OutT *>(obj);
+    if (!tt_probe_poke_copy(out, &p, sizeof(p))) { obj->Release(); return E_POINTER; }
+    return S_OK;
+}
+static inline HRESULT p123_poke_comem(WCHAR **out, WCHAR *p)
+{
+    if (!p) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &p, sizeof(p))) { tt_CoTaskMemFree(p); return E_POINTER; }
+    return S_OK;
+}
+
 static WCHAR *alloc_co_wstr(const std::u16string &s)
 {
     size_t bytes = 0;
@@ -1013,8 +1034,7 @@ static HRESULT make_p123_typeinfo(UINT iTInfo, ITypeInfo **ppTInfo, const GUID &
     if (!ppTInfo || !tt_mem_writable(ppTInfo, sizeof(void *))) return E_POINTER;
     *ppTInfo = nullptr;
     if (iTInfo != 0) return DISP_E_BADINDEX;
-    *ppTInfo = new (std::nothrow) SimpleDispTypeInfoObj(iid, members, count, type_name);
-    return *ppTInfo ? S_OK : E_OUTOFMEMORY;
+    return p123_poke_com(ppTInfo, new (std::nothrow) SimpleDispTypeInfoObj(iid, members, count, type_name));
 }
 
 static bool probe_dispparams(const DISPPARAMS *dp)
@@ -2057,8 +2077,7 @@ public:
             }
         }
         if (!found) return (HRESULT)0x80072F76; /* HRESULT_FROM_WIN32(ERROR_WINHTTP_HEADER_NOT_FOUND) */
-        *value = alloc_bstr_u16(joined);
-        return *value ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(value, alloc_bstr_u16(joined));
     }
 
     HRESULT WINAPI GetAllResponseHeaders(BSTR *headers) override
@@ -2072,8 +2091,7 @@ public:
             if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
             out = raw_headers_;
         }
-        *headers = alloc_bstr_u16(out);
-        return *headers ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(headers, alloc_bstr_u16(out));
     }
 
     HRESULT WINAPI Send(VARIANT body) override
@@ -2438,8 +2456,7 @@ public:
             if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
             s = status_text_;
         }
-        *status = alloc_bstr_u16(s);
-        return *status ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(status, alloc_bstr_u16(s));
     }
 
     HRESULT WINAPI get_ResponseText(BSTR *body) override
@@ -2454,8 +2471,7 @@ public:
             bytes = resp_body_;
         }
         std::u16string u16 = tt_utf8_to_u16((const char *)bytes.data(), bytes.size());
-        *body = alloc_bstr_u16(u16);
-        return *body ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(body, alloc_bstr_u16(u16));
     }
 
     HRESULT WINAPI get_ResponseBody(VARIANT *body) override
@@ -3018,14 +3034,12 @@ public:
     HRESULT WINAPI get_name(BSTR *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = alloc_bstr_u16(name_);
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(p, alloc_bstr_u16(name_));
     }
     HRESULT WINAPI get_value(BSTR *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = alloc_bstr_u16(val_);
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(p, alloc_bstr_u16(val_));
     }
 };
 
@@ -3409,8 +3423,7 @@ class XmlElemObj final : public IXMLElement_ {
             if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
             *ti = nullptr;
             if (i != 0) return DISP_E_BADINDEX;
-            *ti = new (std::nothrow) SimpleXmlTypeInfoObj(IID_IXMLElement2_, kXmlElemMembers, sizeof(kXmlElemMembers) / sizeof(kXmlElemMembers[0]));
-            return *ti ? S_OK : E_OUTOFMEMORY;
+            return p123_poke_com(ti, new (std::nothrow) SimpleXmlTypeInfoObj(IID_IXMLElement2_, kXmlElemMembers, sizeof(kXmlElemMembers) / sizeof(kXmlElemMembers[0])));
         }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override { return o_->GetIDsOfNames(r, n, c, l, id); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae) override { return o_->Invoke(id, r, l, f, p, res, e, ae); }
@@ -3518,8 +3531,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) SimpleXmlTypeInfoObj(IID_IXMLElement_, kXmlElemMembers, sizeof(kXmlElemMembers) / sizeof(kXmlElemMembers[0]));
-        return *ti ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_com(ti, new (std::nothrow) SimpleXmlTypeInfoObj(IID_IXMLElement_, kXmlElemMembers, sizeof(kXmlElemMembers) / sizeof(kXmlElemMembers[0])));
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -3599,8 +3611,7 @@ public:
         { tt::ScopedLock lk(node_->mu); ty = node_->type; t = node_->tag; }
         if (ty == 1 /* XMLELEMTYPE_TEXT */ || ty == 2 /* XMLELEMTYPE_COMMENT */) return E_NOTIMPL;
         if (t.empty()) return S_OK;
-        *p = alloc_bstr_u16(t);
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(p, alloc_bstr_u16(t));
     }
     HRESULT WINAPI put_tagName(BSTR p) override
     {
@@ -3711,8 +3722,7 @@ public:
         *p = nullptr;
         std::u16string t;
         collect_xml_text(node_, &t);
-        *p = alloc_bstr_u16(t);
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(p, alloc_bstr_u16(t));
     }
     HRESULT WINAPI put_text(BSTR p) override
     {
@@ -4260,8 +4270,7 @@ class XmlDocumentObj final : public IXMLDocument_ {
             if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
             *ti = nullptr;
             if (i != 0) return DISP_E_BADINDEX;
-            *ti = new (std::nothrow) SimpleXmlTypeInfoObj(IID_IXMLDocument2_, kXmlDocMembers, sizeof(kXmlDocMembers) / sizeof(kXmlDocMembers[0]));
-            return *ti ? S_OK : E_OUTOFMEMORY;
+            return p123_poke_com(ti, new (std::nothrow) SimpleXmlTypeInfoObj(IID_IXMLDocument2_, kXmlDocMembers, sizeof(kXmlDocMembers) / sizeof(kXmlDocMembers[0])));
         }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override { return o_->GetIDsOfNames(r, n, c, l, id); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae) override { return o_->Invoke(id, r, l, f, p, res, e, ae); }
@@ -4550,8 +4559,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) SimpleXmlTypeInfoObj(IID_IXMLDocument_, kXmlDocMembers, sizeof(kXmlDocMembers) / sizeof(kXmlDocMembers[0]));
-        return *ti ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_com(ti, new (std::nothrow) SimpleXmlTypeInfoObj(IID_IXMLDocument_, kXmlDocMembers, sizeof(kXmlDocMembers) / sizeof(kXmlDocMembers[0])));
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -4634,22 +4642,19 @@ public:
         if (!tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
         size_t sz = 0;
         { tt::ScopedLock lk(mu_); sz = file_size_; }
-        *p = alloc_bstr_utf8(std::to_string(sz));
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(p, alloc_bstr_utf8(std::to_string(sz)));
     }
     HRESULT WINAPI get_fileModifiedDate(BSTR *p) override
     {
         if (!p) return E_INVALIDARG;
         if (!tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = alloc_bstr_u16(u"");
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(p, alloc_bstr_u16(u""));
     }
     HRESULT WINAPI get_fileUpdatedDate(BSTR *p) override
     {
         if (!p) return E_INVALIDARG;
         if (!tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = alloc_bstr_u16(u"");
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(p, alloc_bstr_u16(u""));
     }
     HRESULT WINAPI get_URL(BSTR *p) override
     {
@@ -4657,8 +4662,7 @@ public:
         if (!tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
         std::u16string u;
         { tt::ScopedLock lk(mu_); u = url_; }
-        *p = alloc_bstr_u16(u);
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(p, alloc_bstr_u16(u));
     }
     HRESULT WINAPI put_URL(BSTR p) override
     {
@@ -4698,8 +4702,7 @@ public:
     {
         if (!p) return E_INVALIDARG;
         if (!tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = alloc_bstr_u16(u"text/xml");
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(p, alloc_bstr_u16(u"text/xml"));
     }
     HRESULT WINAPI get_readyState(LONG *p) override
     {
@@ -4716,8 +4719,7 @@ public:
         if (!tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
         std::u16string c;
         { tt::ScopedLock lk(mu_); c = charset_; }
-        *p = alloc_bstr_u16(c);
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(p, alloc_bstr_u16(c));
     }
     HRESULT WINAPI put_charset(BSTR p) override
     {
@@ -4733,8 +4735,7 @@ public:
         if (!tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
         std::u16string v;
         { tt::ScopedLock lk(mu_); v = version_; }
-        *p = alloc_bstr_u16(v);
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(p, alloc_bstr_u16(v));
     }
     HRESULT WINAPI get_doctype(BSTR *p) override
     {
@@ -4744,8 +4745,7 @@ public:
         std::u16string d;
         { tt::ScopedLock lk(mu_); d = doctype_; }
         if (d.empty()) return S_FALSE;
-        *p = alloc_bstr_u16(d);
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(p, alloc_bstr_u16(d));
     }
     HRESULT WINAPI get_dtdURL(BSTR *p) override
     {
@@ -4753,8 +4753,7 @@ public:
         if (!tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
         std::u16string d;
         { tt::ScopedLock lk(mu_); d = dtd_url_; }
-        *p = alloc_bstr_u16(d);
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(p, alloc_bstr_u16(d));
     }
     HRESULT WINAPI createElement(VARIANT vType, VARIANT var1, IXMLElement_ **ppElem) override
     {
@@ -6385,8 +6384,7 @@ public:
         if (!value || !tt_mem_writable(value, sizeof(BSTR))) return E_POINTER;
         std::u16string s;
         { tt::ScopedLock lk(mu_); s = dn_; }
-        *value = alloc_bstr_u16(s);
-        return *value ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(value, alloc_bstr_u16(s));
     }
     HRESULT WINAPI put_DNString(BSTR value) override
     {
@@ -6474,8 +6472,7 @@ public:
         if (!value || !tt_mem_writable(value, sizeof(BSTR))) return E_POINTER;
         std::u16string s;
         { tt::ScopedLock lk(mu_); s = str_; }
-        *value = alloc_bstr_u16(s);
-        return *value ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(value, alloc_bstr_u16(s));
     }
     HRESULT WINAPI put_StringValue(BSTR value) override
     {
@@ -6490,8 +6487,7 @@ public:
         if (!value || !tt_mem_writable(value, sizeof(BSTR))) return E_POINTER;
         std::u16string s;
         { tt::ScopedLock lk(mu_); s = dn_; }
-        *value = alloc_bstr_u16(s);
-        return *value ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(value, alloc_bstr_u16(s));
     }
     HRESULT WINAPI put_DNString(BSTR value) override
     {
@@ -6859,8 +6855,7 @@ public:
                 return E_INVALIDARG;
             }
         }
-        *path = alloc_bstr_u16(out);
-        return *path ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(path, alloc_bstr_u16(out));
     }
 
     HRESULT WINAPI GetNumElements(LONG *count) override
@@ -6882,8 +6877,7 @@ public:
             if (index < 0 || (size_t)index >= elems_.size()) return HRESULT_INVALID_INDEX_;
             out = format_elem(elems_[(size_t)index]);
         }
-        *element = alloc_bstr_u16(out);
-        return *element ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(element, alloc_bstr_u16(out));
     }
 
     HRESULT WINAPI AddLeafElement(BSTR element) override
@@ -6945,8 +6939,7 @@ public:
             if (need) out.push_back(u'\\');
             out.push_back(c);
         }
-        *str = alloc_bstr_u16(out);
-        return *str ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(str, alloc_bstr_u16(out));
     }
 
     HRESULT WINAPI get_EscapedMode(LONG *mode) override
@@ -7088,8 +7081,7 @@ public:
             DWORD err = tt_get_last_error();
             return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : (HRESULT)0x80070534u /* ERROR_NONE_MAPPED */;
         }
-        *retval = alloc_bstr_u16(std::u16string((const char16_t *)buf));
-        return *retval ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(retval, alloc_bstr_u16(std::u16string((const char16_t *)buf)));
     }
     HRESULT WINAPI get_ComputerName(BSTR *retval) override
     {
@@ -7102,26 +7094,22 @@ public:
             DWORD err = tt_get_last_error();
             return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : (HRESULT)0x80070547u /* ERROR_CANT_ACCESS_DOMAIN_INFO */;
         }
-        *retval = alloc_bstr_u16(std::u16string((const char16_t *)buf));
-        return *retval ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(retval, alloc_bstr_u16(std::u16string((const char16_t *)buf)));
     }
     HRESULT WINAPI get_SiteName(BSTR *retval) override
     {
         if (!retval || !tt_mem_writable(retval, sizeof(BSTR))) return E_POINTER;
-        *retval = alloc_bstr_u16(u"Default-First-Site-Name");
-        return *retval ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(retval, alloc_bstr_u16(u"Default-First-Site-Name"));
     }
     HRESULT WINAPI get_DomainShortName(BSTR *retval) override
     {
         if (!retval || !tt_mem_writable(retval, sizeof(BSTR))) return E_POINTER;
-        *retval = alloc_bstr_u16(query_host_computer_name());
-        return *retval ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(retval, alloc_bstr_u16(query_host_computer_name()));
     }
     HRESULT WINAPI get_DomainDNSName(BSTR *retval) override
     {
         if (!retval || !tt_mem_writable(retval, sizeof(BSTR))) return E_POINTER;
-        *retval = alloc_bstr_u16(query_host_computer_name() + u".local");
-        return *retval ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(retval, alloc_bstr_u16(query_host_computer_name() + u".local"));
     }
     HRESULT WINAPI get_ForestDNSName(BSTR *retval) override
     {
@@ -7131,8 +7119,7 @@ public:
     {
         if (!retval || !tt_mem_writable(retval, sizeof(BSTR))) return E_POINTER;
         std::u16string cn = query_host_computer_name();
-        *retval = alloc_bstr_u16(u"CN=NTDS Settings,CN=" + cn + u",CN=Servers,CN=Default-First-Site-Name,CN=Sites,CN=Configuration,DC=" + cn);
-        return *retval ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(retval, alloc_bstr_u16(u"CN=NTDS Settings,CN=" + cn + u",CN=Servers,CN=Default-First-Site-Name,CN=Sites,CN=Configuration,DC=" + cn));
     }
     HRESULT WINAPI get_SchemaRoleOwner(BSTR *retval) override
     {
@@ -7147,8 +7134,7 @@ public:
     HRESULT WINAPI GetAnyDCName(BSTR *retval) override
     {
         if (!retval || !tt_mem_writable(retval, sizeof(BSTR))) return E_POINTER;
-        *retval = alloc_bstr_u16(query_host_computer_name());
-        return *retval ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(retval, alloc_bstr_u16(query_host_computer_name()));
     }
     HRESULT WINAPI GetDCSiteName(BSTR server, BSTR *retval) override
     {
@@ -7156,8 +7142,7 @@ public:
         *retval = nullptr;
         std::u16string s;
         if (!safe_read_wstr(server, &s)) return E_INVALIDARG;
-        *retval = alloc_bstr_u16(u"Default-First-Site-Name");
-        return *retval ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_bstr(retval, alloc_bstr_u16(u"Default-First-Site-Name"));
     }
     HRESULT WINAPI RefreshSchemaCache() override { return S_OK; }
     HRESULT WINAPI GetTrees(VARIANT *retval) override
@@ -7237,8 +7222,7 @@ class ADsNamespaceObj final : public IADsOpenDSObject_ {
         static HRESULT out_bstr(const char16_t *s, BSTR *out)
         {
             if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
-            *out = alloc_bstr_u16(s);
-            return *out ? S_OK : E_OUTOFMEMORY;
+            return p123_poke_bstr(out, alloc_bstr_u16(s));
         }
         HRESULT WINAPI get_Name(BSTR *r) override { return out_bstr(u"LDAP:", r); }
         HRESULT WINAPI get_Class(BSTR *r) override { return out_bstr(u"Namespace", r); }
@@ -8087,8 +8071,7 @@ public:
         if (!ppszDisplayName || !tt_mem_writable(ppszDisplayName, sizeof(WCHAR *))) return E_POINTER;
         std::u16string nm;
         { tt::ScopedLock lk(mu_); nm = name_; }
-        *ppszDisplayName = alloc_co_wstr(nm.empty() ? u"Package" : nm);
-        return *ppszDisplayName ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_comem(ppszDisplayName, alloc_co_wstr(nm.empty() ? u"Package" : nm));
     }
     HRESULT WINAPI ParseDisplayName(IUnknown *, IMoniker_ *, WCHAR *, ULONG *pchEaten, IMoniker_ **ppmkOut) override
     {
@@ -8251,8 +8234,7 @@ class StdOleLinkObj final : public IOleObject_ {
                 return S_OK;
             }
             if (s.empty()) return E_FAIL;
-            *ppszDisplayName = alloc_co_wstr(s);
-            return *ppszDisplayName ? S_OK : E_OUTOFMEMORY;
+            return p123_poke_comem(ppszDisplayName, alloc_co_wstr(s));
         }
         HRESULT WINAPI BindToSource(DWORD bindflags, IUnknown *pbc) override
         {
@@ -8817,8 +8799,7 @@ public:
     HRESULT WINAPI GetUserType(DWORD, WCHAR **pszUserType) override
     {
         if (!pszUserType || !tt_mem_writable(pszUserType, sizeof(WCHAR *))) return E_POINTER;
-        *pszUserType = alloc_co_wstr(u"OLE Link");
-        return *pszUserType ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_comem(pszUserType, alloc_co_wstr(u"OLE Link"));
     }
     HRESULT WINAPI SetExtent(DWORD, void *psizel) override
     {
@@ -9567,8 +9548,7 @@ public:
         if (p.empty() && !(g == CLSID_NULL_)) {
             p = tt_guid_format_w(g, true, true);
         }
-        *ppszDisplayName = alloc_co_wstr(u"new:" + p);
-        return *ppszDisplayName ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_comem(ppszDisplayName, alloc_co_wstr(u"new:" + p));
     }
     static HRESULT parse_new_display_name(WCHAR *pszDisplayName, ULONG *pchEaten, IMoniker_ **ppmkOut)
     {
@@ -10431,8 +10411,7 @@ class PackageObj final : public IOleObject_ {
             if (!ppszFileName || !tt_mem_writable(ppszFileName, sizeof(WCHAR *))) return E_POINTER;
             std::u16string s;
             { tt::ScopedLock lk(owner_->mu_); s = owner_->filename_; }
-            *ppszFileName = alloc_co_wstr(s);
-            return *ppszFileName ? S_OK : E_OUTOFMEMORY;
+            return p123_poke_comem(ppszFileName, alloc_co_wstr(s));
         }
     };
 
@@ -10587,8 +10566,7 @@ public:
     HRESULT WINAPI GetUserType(DWORD, WCHAR **pszUserType) override
     {
         if (!pszUserType || !tt_mem_writable(pszUserType, sizeof(WCHAR *))) return E_POINTER;
-        *pszUserType = alloc_co_wstr(u"Package");
-        return *pszUserType ? S_OK : E_OUTOFMEMORY;
+        return p123_poke_comem(pszUserType, alloc_co_wstr(u"Package"));
     }
     HRESULT WINAPI SetExtent(DWORD, void *psizel) override
     {

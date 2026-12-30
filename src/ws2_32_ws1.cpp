@@ -1131,7 +1131,7 @@ static int rnr_begin(const WS_QUERYSET *q, const std::string &inst, DWORD flags,
         {
             tt::ScopedLock lk(rnr_lock);
             for (size_t i = 0; i < rnr_live.size(); i++)
-                if (rnr_live[i] == l) { rnr_live.erase(rnr_live.begin() + (long)i); break; }
+                if (rnr_live[i] == l) { rnr_live[i] = rnr_live.back(); rnr_live.pop_back(); break; }
         }
         delete l;
         return fault();
@@ -1260,7 +1260,8 @@ static WINAPI int tt_WSALookupServiceEnd(HANDLE h)
             if ((HANDLE)rnr_live[i] == h) {
                 victim = rnr_live[i];
                 waiters = std::move(victim->waiters);
-                rnr_live.erase(rnr_live.begin() + (long)i);
+                rnr_live[i] = rnr_live.back();
+                rnr_live.pop_back();
                 if (!waiters.empty()) { g_nsp_completing.begin(); completing = true; }
                 break;
             }

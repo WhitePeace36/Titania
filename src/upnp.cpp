@@ -296,8 +296,10 @@ public:
         if (!id || !read_bstr_u8(id, want) || want.empty()) return E_INVALIDARG;
         for (const auto &s : svcs_) {
             if (tt_ascii_ieq(s.service_id, want) || tt_ascii_ieq(s.service_type, want)) {
-                *out = new (std::nothrow) UPnPServiceImpl(s);
-                return *out ? S_OK : E_OUTOFMEMORY;
+                auto *obj = new (std::nothrow) UPnPServiceImpl(s);
+                if (!obj) return E_OUTOFMEMORY;
+                if (!poke_ptr((void **)out, obj)) { obj->Release(); return E_POINTER; }
+                return S_OK;
             }
         }
         return E_INVALIDARG;
@@ -334,8 +336,10 @@ public:
     HRESULT WINAPI get_Services(IUPnPServices_ **out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
-        *out = new (std::nothrow) UPnPServicesImpl(desc_.services);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        auto *obj = new (std::nothrow) UPnPServicesImpl(desc_.services);
+        if (!obj) return E_OUTOFMEMORY;
+        if (!poke_ptr((void **)out, obj)) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -369,8 +373,10 @@ public:
         if (!udn || !read_bstr_u8(udn, want) || want.empty()) return E_INVALIDARG;
         for (const auto &d : devs_) {
             if (tt_ascii_ieq(d.udn, want)) {
-                *out = new (std::nothrow) UPnPDeviceImpl(d);
-                return *out ? S_OK : E_OUTOFMEMORY;
+                auto *obj = new (std::nothrow) UPnPDeviceImpl(d);
+                if (!obj) return E_OUTOFMEMORY;
+                if (!poke_ptr((void **)out, obj)) { obj->Release(); return E_POINTER; }
+                return S_OK;
             }
         }
         return E_INVALIDARG;
@@ -380,8 +386,10 @@ public:
 HRESULT WINAPI UPnPDeviceImpl::get_Children(IUPnPDevices_ **out)
 {
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
-    *out = new (std::nothrow) UPnPDevicesImpl({});
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) UPnPDevicesImpl({});
+    if (!obj) return E_OUTOFMEMORY;
+    if (!poke_ptr((void **)out, obj)) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 static std::vector<tt_upnp_device_desc> discover_devices_for_type(const std::string &type_uri)
@@ -580,8 +588,10 @@ public:
         if (!bstrTypeURI || !read_bstr_u8(bstrTypeURI, uri) || !tt_ssdp_is_safe_token(uri, 256))
             return E_INVALIDARG;
         std::vector<tt_upnp_device_desc> devs = discover_devices_for_type(uri);
-        *pDevices = new (std::nothrow) UPnPDevicesImpl(std::move(devs));
-        return *pDevices ? S_OK : E_OUTOFMEMORY;
+        auto *obj = new (std::nothrow) UPnPDevicesImpl(std::move(devs));
+        if (!obj) return E_OUTOFMEMORY;
+        if (!poke_ptr((void **)pDevices, obj)) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
 
     HRESULT WINAPI CreateAsyncFind(BSTR bstrTypeURI, DWORD dwFlags, IUnknown *punkCb, LONG *plFindData) override
@@ -746,8 +756,10 @@ public:
         std::vector<tt_upnp_device_desc> devs = discover_devices_for_type(udn);
         for (const auto &d : devs) {
             if (tt_ascii_ieq(d.udn, udn)) {
-                *pDevice = new (std::nothrow) UPnPDeviceImpl(d);
-                return *pDevice ? S_OK : E_OUTOFMEMORY;
+                auto *obj = new (std::nothrow) UPnPDeviceImpl(d);
+                if (!obj) return E_OUTOFMEMORY;
+                if (!poke_ptr((void **)pDevice, obj)) { obj->Release(); return E_POINTER; }
+                return S_OK;
             }
         }
         return S_OK;

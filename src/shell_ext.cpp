@@ -7879,8 +7879,11 @@ struct EmptyShellEnum final : tt::IUnknown {
     virtual HRESULT WINAPI Clone(void **pp)
     {
         if (!pp || !tt_mem_writable(pp, sizeof *pp)) return E_POINTER;
-        *pp = new (std::nothrow) EmptyShellEnum(iid_);
-        return *pp ? S_OK : E_OUTOFMEMORY;
+        auto *obj = new (std::nothrow) EmptyShellEnum(iid_);
+        if (!obj) return E_OUTOFMEMORY;
+        void *pv = obj;
+        if (!tt_probe_poke_copy(pp, &pv, sizeof(pv))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 struct IOleUndoManager_se_;
@@ -8476,8 +8479,11 @@ static WINAPI HRESULT tt_SHCreateCategoryEnum(const void *, DWORD, const GUID *r
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     GUID g{}; memcpy(&g, riid, sizeof g);
-    *ppv = new (std::nothrow) shell_ext_com::EmptyShellEnum(g);
-    return *ppv ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) shell_ext_com::EmptyShellEnum(g);
+    if (!obj) return E_OUTOFMEMORY;
+    void *pv = obj;
+    if (!tt_probe_poke_copy(ppv, &pv, sizeof(pv))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 /* ---- PifMgr_* (opaque monotonic handle table, zero raw-pointer UAF) ---- */
@@ -9114,14 +9120,20 @@ static WINAPI HRESULT tt_SHELL32_AreAllItemsAvailable(BOOL, HWND, void *, DWORD)
 static WINAPI HRESULT tt_SHELL32_CDrivesDropTarget_Create(HWND, const void *, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = new (std::nothrow) shell_ext_com::ShellDropTargetObj();
-    return *ppv ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) shell_ext_com::ShellDropTargetObj();
+    if (!obj) return E_OUTOFMEMORY;
+    void *pv = obj;
+    if (!tt_probe_poke_copy(ppv, &pv, sizeof(pv))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_SHELL32_CDrives_CreateSFVCB(void *, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = new (std::nothrow) shell_ext_com::ShellFolderViewCBObj();
-    return *ppv ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) shell_ext_com::ShellFolderViewCBObj();
+    if (!obj) return E_OUTOFMEMORY;
+    void *pv = obj;
+    if (!tt_probe_poke_copy(ppv, &pv, sizeof(pv))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_SHELL32_CFSFolderCallback_Create(void *, void **ppv)
 {
@@ -9177,15 +9189,21 @@ static WINAPI HRESULT tt_SHELL32_Create_IEnumUICommand(tt::IUnknown *, const voi
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     static constexpr GUID kIID_EnumUICmd = { 0x869447da, 0x9f84, 0x4e2a, { 0xb9, 0x2d, 0x00, 0x64, 0x2d, 0xc8, 0xa9, 0x11 } };
-    *ppv = new (std::nothrow) shell_ext_com::EmptyShellEnum(kIID_EnumUICmd);
-    return *ppv ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) shell_ext_com::EmptyShellEnum(kIID_EnumUICmd);
+    if (!obj) return E_OUTOFMEMORY;
+    void *pv = obj;
+    if (!tt_probe_poke_copy(ppv, &pv, sizeof(pv))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_SHELL32_EnumCommonTasks(tt::IUnknown *, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     static constexpr GUID kIID_EnumUIElem = { 0x869447da, 0x9f84, 0x4e2a, { 0xb9, 0x2d, 0x00, 0x64, 0x2d, 0xc8, 0xa9, 0x11 } };
-    *ppv = new (std::nothrow) shell_ext_com::EmptyShellEnum(kIID_EnumUIElem);
-    return *ppv ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) shell_ext_com::EmptyShellEnum(kIID_EnumUIElem);
+    if (!obj) return E_OUTOFMEMORY;
+    void *pv = obj;
+    if (!tt_probe_poke_copy(ppv, &pv, sizeof(pv))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_SHELL32_GetCommandProviderForFolderType(const GUID *ftid, const GUID *riid, void **ppv)
 {

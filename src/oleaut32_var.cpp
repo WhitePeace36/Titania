@@ -2130,45 +2130,46 @@ static WINAPI HRESULT tt_VarDecFromDate(DATE v, DECIMAL_ *o)
 static WINAPI TT_NOSP HRESULT tt_VarDecFromDisp(IDispatch *d, LCID lcid, DECIMAL_ *o) { return var_from_disp_impl<VT_DECIMAL>(d, lcid, 0, o); }
 
 /* --- VarBstrFrom* (7; I4/I8/UI4/R8/Bool in oleaut32.cpp, Date/Dec/Cy in oleaut32_num.cpp) --- */
+static inline HRESULT poke_bstr_out(BSTR *o, BSTR b)
+{
+    if (!b) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(o, &b, sizeof(b))) { tt_SysFreeString(b); return E_POINTER; }
+    return S_OK;
+}
 static WINAPI TT_NOSP HRESULT tt_VarBstrFromI1(signed char v, LCID lcid, ULONG flags, BSTR *o)
 {
     (void)lcid;
     if (flags & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!o) return E_INVALIDARG;
-    *o = bstr_from_u64(v < 0 ? (uint64_t)(-(int)v) : (uint64_t)v, v < 0);
-    return *o ? S_OK : E_OUTOFMEMORY;
+    return poke_bstr_out(o, bstr_from_u64(v < 0 ? (uint64_t)(-(int)v) : (uint64_t)v, v < 0));
 }
 static WINAPI TT_NOSP HRESULT tt_VarBstrFromUI1(BYTE v, LCID lcid, ULONG flags, BSTR *o)
 {
     (void)lcid;
     if (flags & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!o) return E_INVALIDARG;
-    *o = bstr_from_u64(v, false);
-    return *o ? S_OK : E_OUTOFMEMORY;
+    return poke_bstr_out(o, bstr_from_u64(v, false));
 }
 static WINAPI TT_NOSP HRESULT tt_VarBstrFromI2(SHORT v, LCID lcid, ULONG flags, BSTR *o)
 {
     (void)lcid;
     if (flags & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!o) return E_INVALIDARG;
-    *o = bstr_from_u64(v < 0 ? (uint64_t)(-(int)v) : (uint64_t)v, v < 0);
-    return *o ? S_OK : E_OUTOFMEMORY;
+    return poke_bstr_out(o, bstr_from_u64(v < 0 ? (uint64_t)(-(int)v) : (uint64_t)v, v < 0));
 }
 static WINAPI TT_NOSP HRESULT tt_VarBstrFromUI2(USHORT v, LCID lcid, ULONG flags, BSTR *o)
 {
     (void)lcid;
     if (flags & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!o) return E_INVALIDARG;
-    *o = bstr_from_u64(v, false);
-    return *o ? S_OK : E_OUTOFMEMORY;
+    return poke_bstr_out(o, bstr_from_u64(v, false));
 }
 static WINAPI TT_NOSP HRESULT tt_VarBstrFromUI8(ULONGLONG v, LCID lcid, ULONG flags, BSTR *o)
 {
     (void)lcid;
     if (flags & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!o) return E_INVALIDARG;
-    *o = bstr_from_u64(v, false);
-    return *o ? S_OK : E_OUTOFMEMORY;
+    return poke_bstr_out(o, bstr_from_u64(v, false));
 }
 static __attribute__((noinline)) void r4_to_ascii_slow(float v, char buf[64])
 {
@@ -2211,13 +2212,11 @@ static WINAPI TT_NOSP HRESULT tt_VarBstrFromR4(float v, LCID lcid, ULONG flags, 
     if (!o) return E_INVALIDARG;
     if (v == 0.0f) {
         static const WCHAR zero[1] = { '0' };
-        *o = tt_SysAllocStringLen(zero, 1);
-        return *o ? S_OK : E_OUTOFMEMORY;
+        return poke_bstr_out(o, tt_SysAllocStringLen(zero, 1));
     }
     char buf[64];
     r4_to_ascii_slow(v, buf);
-    *o = bstr_from_ascii_num(buf, lcid);
-    return *o ? S_OK : E_OUTOFMEMORY;
+    return poke_bstr_out(o, bstr_from_ascii_num(buf, lcid));
 }
 static WINAPI TT_NOSP HRESULT tt_VarBstrFromDisp(IDispatch *d, LCID lcid, ULONG flags, BSTR *o)
 {

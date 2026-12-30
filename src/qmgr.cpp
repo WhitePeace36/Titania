@@ -1143,8 +1143,10 @@ public:
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
         *pVal = nullptr;
         if (!file_) return BG_E_FILE_NOT_AVAILABLE_;
-        *pVal = new (std::nothrow) BackgroundCopyFileImpl(job_, file_);
-        return *pVal ? S_OK : E_OUTOFMEMORY;
+        IBackgroundCopyFile_ *obj = new (std::nothrow) BackgroundCopyFileImpl(job_, file_);
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(pVal, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetErrorDescription(DWORD, LPWSTR *pErrorDescription) override { return text(error_text(err_.code), pErrorDescription); }
     HRESULT WINAPI GetErrorContextDescription(DWORD, LPWSTR *pContextDescription) override
@@ -1235,8 +1237,10 @@ public:
         if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
         size_t p = 0;
         { tt::ScopedLock l(mu_); p = pos_; }
-        *ppenum = new (std::nothrow) EnumBackgroundCopyFilesImpl(job_, items_, p);
-        return *ppenum ? S_OK : E_OUTOFMEMORY;
+        IEnumBackgroundCopyFiles_ *obj = new (std::nothrow) EnumBackgroundCopyFilesImpl(job_, items_, p);
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(ppenum, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetCount(ULONG *puCount) override
     {
@@ -1319,8 +1323,10 @@ public:
             if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
             snap = data_->files;
         }
-        *pEnum = new (std::nothrow) EnumBackgroundCopyFilesImpl(data_, std::move(snap));
-        return *pEnum ? S_OK : E_OUTOFMEMORY;
+        IEnumBackgroundCopyFiles_ *obj = new (std::nothrow) EnumBackgroundCopyFilesImpl(data_, std::move(snap));
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(pEnum, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI Suspend() override
     {
@@ -1491,8 +1497,10 @@ public:
             e = data_->error;
             f = data_->error_file;
         }
-        *ppError = new (std::nothrow) BackgroundCopyErrorImpl(data_, std::move(f), e);
-        return *ppError ? S_OK : E_OUTOFMEMORY;
+        IBackgroundCopyError_ *obj = new (std::nothrow) BackgroundCopyErrorImpl(data_, std::move(f), e);
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(ppError, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetOwner(LPWSTR *pVal) override
     {
@@ -3119,8 +3127,10 @@ public:
         if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
         size_t p = 0;
         { tt::ScopedLock l(mu_); p = pos_; }
-        *ppenum = new (std::nothrow) EnumBackgroundCopyJobsImpl(items_, p);
-        return *ppenum ? S_OK : E_OUTOFMEMORY;
+        IEnumBackgroundCopyJobs_ *obj = new (std::nothrow) EnumBackgroundCopyJobsImpl(items_, p);
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(ppenum, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetCount(ULONG *puCount) override
     {
@@ -3351,8 +3361,10 @@ public:
         GUID want = *p;
         for (const auto &jd : snapshot_all_jobs()) {
             if (jd->id == want) {
-                *ppJob = new (std::nothrow) BackgroundCopyJobImpl(jd);
-                return *ppJob ? S_OK : E_OUTOFMEMORY;
+                IBackgroundCopyJob_ *obj = new (std::nothrow) BackgroundCopyJobImpl(jd);
+                if (!obj) return E_OUTOFMEMORY;
+                if (!tt_probe_poke_copy(ppJob, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+                return S_OK;
             }
         }
         return BG_E_NOT_FOUND_;
@@ -3362,8 +3374,10 @@ public:
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(*ppEnum))) return E_POINTER;
         *ppEnum = nullptr;
         if (dwFlags & ~1u /* BG_JOB_ENUM_ALL_USERS */) return E_INVALIDARG;
-        *ppEnum = new (std::nothrow) EnumBackgroundCopyJobsImpl(snapshot_all_jobs());
-        return *ppEnum ? S_OK : E_OUTOFMEMORY;
+        IEnumBackgroundCopyJobs_ *obj = new (std::nothrow) EnumBackgroundCopyJobsImpl(snapshot_all_jobs());
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(ppEnum, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetErrorDescription(HRESULT hResult, DWORD LanguageId, LPWSTR *pErrorDescription) override
     {

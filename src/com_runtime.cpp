@@ -2010,7 +2010,7 @@ rot_entry rot_take_and_erase_locked(std::unordered_map<DWORD, rot_entry>::iterat
         auto cit = rot_by_comp.find(bytes_hash(it->second.comp.data(), it->second.comp.size()));
         if (cit != rot_by_comp.end()) {
             auto &v = cit->second;
-            for (size_t i = 0; i < v.size(); i++) if (v[i] == ck) { v.erase(v.begin() + (long)i); break; }
+            for (size_t i = 0; i < v.size(); i++) if (v[i] == ck) { v[i] = v.back(); v.pop_back(); break; }
             if (v.empty()) rot_by_comp.erase(cit);
         }
     }
@@ -2018,7 +2018,7 @@ rot_entry rot_take_and_erase_locked(std::unordered_map<DWORD, rot_entry>::iterat
         auto mit = rot_by_moniker.find(it->second.name);
         if (mit != rot_by_moniker.end()) {
             auto &v = mit->second;
-            for (size_t i = 0; i < v.size(); i++) if (v[i] == ck) { v.erase(v.begin() + (long)i); break; }
+            for (size_t i = 0; i < v.size(); i++) if (v[i] == ck) { v[i] = v.back(); v.pop_back(); break; }
             if (v.empty()) rot_by_moniker.erase(mit);
         }
     }

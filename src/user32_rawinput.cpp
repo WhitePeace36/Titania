@@ -275,14 +275,20 @@ void tt_user32::rawinput_window_destroyed(HWND h)
     tt_shm_ensure_init();
     pthread_mutex_lock(&raw_lock);
     bool erased = false, pads_changed = false;
-    for (size_t i = 0; i < raw_regs.size(); ) {
-        if (raw_regs[i].hwndTarget == h) { raw_regs.erase(raw_regs.begin() + (ptrdiff_t)i); erased = true; }
-        else i++;
+    size_t rw = 0;
+    for (size_t i = 0; i < raw_regs.size(); i++) {
+        if (raw_regs[i].hwndTarget == h) continue;
+        if (rw != i) raw_regs[rw] = raw_regs[i];
+        rw++;
     }
-    for (size_t i = 0; i < app_raw_regs.size(); ) {
-        if (app_raw_regs[i].hwndTarget == h) { app_raw_regs.erase(app_raw_regs.begin() + (ptrdiff_t)i); erased = true; }
-        else i++;
+    if (rw != raw_regs.size()) { raw_regs.resize(rw); erased = true; }
+    size_t aw = 0;
+    for (size_t i = 0; i < app_raw_regs.size(); i++) {
+        if (app_raw_regs[i].hwndTarget == h) continue;
+        if (aw != i) app_raw_regs[aw] = app_raw_regs[i];
+        aw++;
     }
+    if (aw != app_raw_regs.size()) { app_raw_regs.resize(aw); erased = true; }
     if (erased) {
         for (const RAWINPUTDEVICE &a : app_raw_regs) {
             bool present = false;

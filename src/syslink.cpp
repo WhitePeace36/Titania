@@ -657,8 +657,10 @@ public:
                 for (const run &rn : s->runs) if (rn.link == id - 1) name += rn.text;
             }
         }
-        *out = alloc_bstr(name);
-        return *out ? 0 : (HRESULT)0x8007000Eu;
+        WCHAR *b = alloc_bstr(name);
+        if (!b) return (HRESULT)0x8007000Eu;
+        if (!tt_probe_poke_copy(out, &b, sizeof(b))) { tt_SysFreeString(b); return (HRESULT)0x80004003u; }
+        return 0;
     }
     HRESULT WINAPI get_accValue(SlVar, WCHAR **out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr; return 1; }
     HRESULT WINAPI get_accDescription(SlVar, WCHAR **out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr; return 1; }
@@ -713,8 +715,10 @@ public:
             if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
         }
         if (id == 0) return 1 /* S_FALSE */;
-        *out = alloc_bstr(u"Click");
-        return *out ? 0 : (HRESULT)0x8007000Eu;
+        WCHAR *b = alloc_bstr(u"Click");
+        if (!b) return (HRESULT)0x8007000Eu;
+        if (!tt_probe_poke_copy(out, &b, sizeof(b))) { tt_SysFreeString(b); return (HRESULT)0x80004003u; }
+        return 0;
     }
     HRESULT WINAPI accSelect(LONG, SlVar) override { return 1; }
     HRESULT WINAPI accLocation(LONG *px, LONG *py, LONG *pcx, LONG *pcy, SlVar v) override

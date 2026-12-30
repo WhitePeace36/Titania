@@ -644,8 +644,10 @@ public:
     HRESULT WINAPI DumpItemData(BSTR *pbstrData) override
     {
         if (!tt_probe_out_ptr((void **)pbstrData)) return E_POINTER;
-        *pbstrData = tt_SysAllocString((const WCHAR *)full_name_.c_str());
-        return *pbstrData ? S_OK : E_OUTOFMEMORY;
+        BSTR b = tt_SysAllocString((const WCHAR *)full_name_.c_str());
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(pbstrData, &b, sizeof(b))) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI AddItemToFolder(IWiaDrvItem_w4 *pParent) override
     {
@@ -807,14 +809,18 @@ public:
     HRESULT WINAPI GetItemName(BSTR *pbstrItemName) override
     {
         if (!tt_probe_out_ptr((void **)pbstrItemName)) return E_POINTER;
-        *pbstrItemName = tt_SysAllocString((const WCHAR *)name_.c_str());
-        return *pbstrItemName ? S_OK : E_OUTOFMEMORY;
+        BSTR b = tt_SysAllocString((const WCHAR *)name_.c_str());
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(pbstrItemName, &b, sizeof(b))) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetFullItemName(BSTR *pbstrFullItemName) override
     {
         if (!tt_probe_out_ptr((void **)pbstrFullItemName)) return E_POINTER;
-        *pbstrFullItemName = tt_SysAllocString((const WCHAR *)full_name_.c_str());
-        return *pbstrFullItemName ? S_OK : E_OUTOFMEMORY;
+        BSTR b = tt_SysAllocString((const WCHAR *)full_name_.c_str());
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(pbstrFullItemName, &b, sizeof(b))) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -2395,12 +2401,25 @@ static WINAPI HRESULT tt_wiasReadPropStr(BYTE *pWiasContext, ULONG propid, BSTR 
         if (it != ctx->props.end()) { snap = it->second; have = true; }
     }
     if (!have) return bMustExist ? E_FAIL : S_FALSE;
-    *pbstr = tt_alloc_bstr(snap.sval);
-    if (!*pbstr) return E_OUTOFMEMORY;
+    BSTR b = tt_alloc_bstr(snap.sval);
+    if (!b) return E_OUTOFMEMORY;
+    BSTR bo = nullptr;
     if (pbstrOld) {
         const auto &os = snap.has_old ? snap.old_sval : snap.sval;
-        *pbstrOld = tt_alloc_bstr(os);
-        if (!*pbstrOld) { tt_SysFreeString(*pbstr); *pbstr = nullptr; return E_OUTOFMEMORY; }
+        bo = tt_alloc_bstr(os);
+        if (!bo) { tt_SysFreeString(b); return E_OUTOFMEMORY; }
+    }
+    if (!tt_probe_poke_copy(pbstr, &b, sizeof(b))) {
+        tt_SysFreeString(b);
+        if (bo) tt_SysFreeString(bo);
+        return E_POINTER;
+    }
+    if (pbstrOld && !tt_probe_poke_copy(pbstrOld, &bo, sizeof(bo))) {
+        BSTR nil = nullptr;
+        (void)tt_probe_poke_copy(pbstr, &nil, sizeof(nil));
+        tt_SysFreeString(b);
+        tt_SysFreeString(bo);
+        return E_POINTER;
     }
     return S_OK;
 }
@@ -4677,9 +4696,13 @@ public:
             }
         }
         if (!found) return MIME_E_NOT_FOUND_W4;
-        *data = w4_co_strdup_a(out);
-        if (!*data) return E_OUTOFMEMORY;
-        *count = (ULONG)out.size();
+        LPSTR res = w4_co_strdup_a(out);
+        if (!res) return E_OUTOFMEMORY;
+        ULONG sz = (ULONG)out.size();
+        if (!tt_probe_poke_copy(count, &sz, sizeof(sz)) || !tt_probe_poke_copy(data, &res, sizeof(res))) {
+            tt_CoTaskMemFree(res);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetRowData(HANDLE row, DWORD, LPCSTR data, ULONG count) override
@@ -5409,8 +5432,9 @@ static WINAPI HRESULT tt_MimeOleEncodeHeader(HANDLE hCharset, const MIME_PV_W4_ 
     bool need_enc = false;
     for (unsigned char c : utf8) { if (c >= 0x80u) { need_enc = true; break; } }
     std::string out = need_enc ? ("=?utf-8?B?" + tt_base64_encode(utf8.data(), utf8.size()) + "?=") : utf8;
-    *ppszEncoded = w4_co_strdup_a(out);
-    if (!*ppszEncoded) return E_OUTOFMEMORY;
+    LPSTR res = w4_co_strdup_a(out);
+    if (!res) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(ppszEncoded, &res, sizeof(res))) { tt_CoTaskMemFree(res); return E_POINTER; }
     if (pRfc1522Info) {
         pRfc1522Info->fRfc1522Used = need_enc ? TRUE : FALSE;
         pRfc1522Info->hRfc1522Cset = hCharset;
@@ -5985,8 +6009,10 @@ static WINAPI HRESULT tt_MimeOleGenerateFileName(LPCSTR pszContentType, LPCSTR p
             name += ".dat";
         }
     }
-    *ppszFileName = w4_co_strdup_a(name);
-    return *ppszFileName ? S_OK : E_OUTOFMEMORY;
+    LPSTR res = w4_co_strdup_a(name);
+    if (!res) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(ppszFileName, &res, sizeof(res))) { tt_CoTaskMemFree(res); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_MimeOleGetContentTypeExt(LPCSTR pszContentType, LPSTR *ppszExtension)
@@ -5994,8 +6020,10 @@ static WINAPI HRESULT tt_MimeOleGetContentTypeExt(LPCSTR pszContentType, LPSTR *
     if (!tt_probe_out_ptr((void **)ppszExtension)) return E_POINTER;
     std::string ct;
     if (!w4_read_astr(pszContentType, ct, 256) || ct.empty()) return E_INVALIDARG;
-    *ppszExtension = w4_co_strdup_a(mime_ext_for_ct(ct));
-    return *ppszExtension ? S_OK : E_OUTOFMEMORY;
+    LPSTR res = w4_co_strdup_a(mime_ext_for_ct(ct));
+    if (!res) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(ppszExtension, &res, sizeof(res))) { tt_CoTaskMemFree(res); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_MimeOleGetExtContentType(LPCSTR pszExtension, LPSTR *ppszContentType)
@@ -6003,8 +6031,10 @@ static WINAPI HRESULT tt_MimeOleGetExtContentType(LPCSTR pszExtension, LPSTR *pp
     if (!tt_probe_out_ptr((void **)ppszContentType)) return E_POINTER;
     std::string ext;
     if (!w4_read_astr(pszExtension, ext, 128) || ext.empty()) return E_INVALIDARG;
-    *ppszContentType = w4_co_strdup_a(mime_ct_for_ext(ext));
-    return *ppszContentType ? S_OK : E_OUTOFMEMORY;
+    LPSTR res = w4_co_strdup_a(mime_ct_for_ext(ext));
+    if (!res) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(ppszContentType, &res, sizeof(res))) { tt_CoTaskMemFree(res); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_MimeOleGetFileExtension(LPCSTR pszFilePath, LPSTR pszExt, ULONG cchMax)
@@ -6632,8 +6662,10 @@ static WINAPI HRESULT tt_HrGetAttachIcon(void *pMsg, HANDLE hAttach, BOOL fLarge
     *phIcon = nullptr;
     typedef HICON (WINAPI *li_t)(HINSTANCE, LPCWSTR);
     auto fn = w4_api<li_t>("user32", "LoadIconW");
-    if (fn) *phIcon = fn(nullptr, (LPCWSTR)(uintptr_t)32512u /* IDI_APPLICATION */);
-    return *phIcon ? S_OK : E_FAIL;
+    HICON hi = fn ? fn(nullptr, (LPCWSTR)(uintptr_t)32512u /* IDI_APPLICATION */) : nullptr;
+    if (!hi) return E_FAIL;
+    if (!tt_probe_poke_copy(phIcon, &hi, sizeof(hi))) return E_POINTER;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_HrGetAttachIconByFile(LPCWSTR pszFileName, BOOL fLargeIcon, HICON *phIcon)

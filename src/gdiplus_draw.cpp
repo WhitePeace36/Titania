@@ -3464,21 +3464,25 @@ bool gp_family_release(GpFontFamily *f);
 static WINAPI TT_NOSP GpStatus tt_GdipCreateFontFamilyFromName(const WCHAR *name, const GpFontCollection *collection, GpFontFamily **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
+    if (!out || !gp_mem_writable(out, sizeof(*out))) return InvalidParameter;
     *out = nullptr;
     if (!name) return InvalidParameter;
     if (gp_collection_private(collection)) {
         /* a private collection: only its own families (GDI finds them by name: FR_PRIVATE) */
         WCHAR canon[32];
         if (!name[0] || !gp_collection_has(collection, name, canon)) return FontFamilyNotFound;
-        *out = gp_collection_family(collection, canon);
-        return *out ? Ok : OutOfMemory;
+        GpFontFamily *fam = gp_collection_family(collection, canon);
+        if (!fam) return OutOfMemory;
+        if (!tt_probe_poke_copy(out, &fam, sizeof(fam))) { gp_family_release(fam); return InvalidParameter; }
+        return Ok;
     }
     WCHAR sub[32];
     const WCHAR *want = substitute_font_name(name, sub) ? sub : name;
     if (!want[0] || !family_exists(want)) return FontFamilyNotFound;
-    *out = gp_collection_family(nullptr, want);
-    return *out ? Ok : OutOfMemory;
+    GpFontFamily *fam = gp_collection_family(nullptr, want);
+    if (!fam) return OutOfMemory;
+    if (!tt_probe_poke_copy(out, &fam, sizeof(fam))) { gp_family_release(fam); return InvalidParameter; }
+    return Ok;
 }
 static GpStatus generic_family(const char *a, const char *b, GpFontFamily **out)
 {
@@ -3491,8 +3495,10 @@ static GpStatus generic_family(const char *a, const char *b, GpFontFamily **out)
         n[i] = 0;
         if (family_exists(n)) break;
     }
-    *out = gp_collection_family(nullptr, n);
-    return *out ? Ok : OutOfMemory;
+    GpFontFamily *fam = gp_collection_family(nullptr, n);
+    if (!fam) return OutOfMemory;
+    if (!tt_probe_poke_copy(out, &fam, sizeof(fam))) { gp_family_release(fam); return InvalidParameter; }
+    return Ok;
 }
 static WINAPI GpStatus tt_GdipGetGenericFontFamilySansSerif(GpFontFamily **out) { return generic_family("Microsoft Sans Serif", "Arial", out); }
 static WINAPI GpStatus tt_GdipGetGenericFontFamilySerif(GpFontFamily **out) { return generic_family("Times New Roman", "Times New Roman", out); }
@@ -3608,8 +3614,10 @@ static WINAPI GpStatus tt_GdipGetFontUnit(GpFont *f, INT *u) { if (!f || !u) ret
 static WINAPI GpStatus tt_GdipGetFamily(GpFont *f, GpFontFamily **out)
 {
     if (!f || !out) return InvalidParameter;
-    *out = gp_collection_family(f->family.coll, f->family.name);
-    return *out ? Ok : OutOfMemory;
+    GpFontFamily *fam = gp_collection_family(f->family.coll, f->family.name);
+    if (!fam) return OutOfMemory;
+    if (!tt_probe_poke_copy(out, &fam, sizeof(fam))) { gp_family_release(fam); return InvalidParameter; }
+    return Ok;
 }
 
 namespace {

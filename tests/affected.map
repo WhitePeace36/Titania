@@ -25518,3 +25518,29 @@ src/webservices.cpp                    ^test_h55_p1_uni3_uni4_1440\b
 src/webservices_xml.cpp                ^test_h55_p1_uni3_uni4_1440\b
 src/winrt.cpp                          ^test_h55_p1_uni3_uni4_1440\b
 tests/test_h55_p1_uni3_uni4_1440.c     ^test_h55_p1_uni3_uni4_1440\b
+
+# test_h55_p1_prf10_av5_1440: Hunt 55 PRF-10 locked vector swap-pop/compaction + AV-05 *out writeback
+src/user32_events.cpp                  ^test_h55_p1_prf10_av5_1440\b
+src/user32_rawinput.cpp                ^test_h55_p1_prf10_av5_1440\b
+src/com_runtime.cpp                    ^test_h55_p1_prf10_av5_1440\b
+src/wayland_clipboard.cpp              ^test_h55_p1_prf10_av5_1440\b
+src/clipboard.cpp                      ^test_h55_p1_prf10_av5_1440\b
+src/ws2_32_ws1.cpp                     ^test_h55_p1_prf10_av5_1440\b
+src/p123_com_classes.cpp               ^test_h55_p1_prf10_av5_1440\b
+src/p2_launcher_ui_classes.cpp         ^test_h55_p1_prf10_av5_1440\b
+src/msxml.cpp                          ^test_h55_p1_prf10_av5_1440\b
+src/wbemdisp.cpp                       ^test_h55_p1_prf10_av5_1440\b
+src/oleaut32_var.cpp                   ^test_h55_p1_prf10_av5_1440\b
+src/p4_tail_w4.cpp                     ^test_h55_p1_prf10_av5_1440\b
+src/qmgr.cpp                           ^test_h55_p1_prf10_av5_1440\b
+src/wldap32.cpp                        ^test_h55_p1_prf10_av5_1440\b
+src/upnp.cpp                           ^test_h55_p1_prf10_av5_1440\b
+src/shdocvw.cpp                        ^test_h55_p1_prf10_av5_1440\b
+src/p3_adsldpc.cpp                     ^test_h55_p1_prf10_av5_1440\b
+src/shell_ext.cpp                      ^test_h55_p1_prf10_av5_1440\b
+src/gdiplus_draw.cpp                   ^test_h55_p1_prf10_av5_1440\b
+src/wic_codecs.cpp                     ^test_h55_p1_prf10_av5_1440\b
+src/syslink.cpp                        ^test_h55_p1_prf10_av5_1440\b
+src/dwrite.cpp                         ^test_h55_p1_prf10_av5_1440\b
+src/shelllink.cpp                      ^test_h55_p1_prf10_av5_1440\b
+tests/test_h55_p1_prf10_av5_1440.c     ^test_h55_p1_prf10_av5_1440\b

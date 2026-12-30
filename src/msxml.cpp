@@ -628,7 +628,11 @@ struct MsxTypeInfo final : ITypeInfo {
         if (pHelpCtx) *pHelpCtx = 0;
         if (pHelpFile) *pHelpFile = nullptr;
         if (memid == -1) {
-            if (pName) { *pName = bstr_a(name); if (!*pName) return E_OUTOFMEMORY; }
+            if (pName) {
+                BSTR b = bstr_a(name);
+                if (!b) return E_OUTOFMEMORY;
+                if (!tt_probe_poke_copy(pName, &b, sizeof(b))) { tt_SysFreeString(b); return E_POINTER; }
+            }
             return S_OK;
         }
         return (HRESULT)0x8002802B;
@@ -990,7 +994,24 @@ static HRESULT msx_dispex_next(const tt::DispTable *tbl, DWORD grfdex, DISPID id
 }
 std::string utf8(const WCHAR *w) { if (!w) return ""; char *u = tt_w2u(w, -1); std::string s(u); free(u); return s; }
 const xmlChar *X(const std::string &s) { return (const xmlChar *)s.c_str(); }
-HRESULT str_out(BSTR *out, BSTR v) { if (!out || !tt_mem_writable(out, sizeof(BSTR))) { tt_SysFreeString(v); return E_INVALIDARG; } *out = v; return S_OK; }
+HRESULT str_out(BSTR *out, BSTR v) { if (!out || !tt_probe_poke_copy(out, &v, sizeof(v))) { tt_SysFreeString(v); return E_INVALIDARG; } return S_OK; }
+static inline HRESULT msx_poke_bstr(BSTR *out, BSTR b, HRESULT bad = E_POINTER)
+{
+    if (!b) return E_OUTOFMEMORY;
+    if (!out || !tt_probe_poke_copy(out, &b, sizeof(b))) { tt_SysFreeString(b); return bad; }
+    return S_OK;
+}
+template <class OutT, class ObjT>
+static inline HRESULT msx_poke_com(OutT **out, ObjT *obj, HRESULT null_hr = E_OUTOFMEMORY, HRESULT bad = E_POINTER)
+{
+    if (!obj) {
+        OutT *nil = nullptr;
+        return (out && tt_probe_poke_copy(out, &nil, sizeof(nil))) ? null_hr : bad;
+    }
+    OutT *p = static_cast<OutT *>(obj);
+    if (!out || !tt_probe_poke_copy(out, &p, sizeof(p))) { obj->Release(); return bad; }
+    return S_OK;
+}
 static bool safe_utf8(const WCHAR *w, std::string *out)
 {
     if (!w) { out->clear(); return true; }
@@ -3796,8 +3817,7 @@ template <class I> struct CharDataImpl : NodeImpl<I> {
             if (!cnt || (size_t)off >= s.size()) return S_FALSE;   /* nothing to return (Windows: S_FALSE, NULL) */
             r = s.substr((size_t)off, (size_t)cnt);
         }
-        *out = tt_alloc_bstr(r);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return msx_poke_bstr(out, tt_alloc_bstr(r));
     }
     HRESULT WINAPI appendData(BSTR d) override
     {
@@ -4156,14 +4176,13 @@ struct Element : NodeImpl<IXMLDOMElement> {
         if (!out) return S_FALSE;
         LOCK;
         xmlAttrPtr a = find_attr(node, n, cur_doc());
-        if (a) { *out = (IXMLDOMAttribute *)wrap_typed((xmlNodePtr)a, cur_doc()); return S_OK; }
+        if (a) return msx_poke_com(out, (IXMLDOMAttribute *)wrap_typed((xmlNodePtr)a, cur_doc()));
         if (n == "xmlns" || n.compare(0, 6, "xmlns:") == 0) {
             for (xmlNsPtr ns = node->nsDef; ns; ns = ns->next) {
                 std::string bn = (ns->prefix && *ns->prefix) ? (std::string("xmlns:") + (const char *)ns->prefix) : std::string("xmlns");
                 if (bn == n) {
                     xmlAttrPtr na = make_cached_attr_raw_locked(cur_doc(), node, bn, ns->href ? (const char *)ns->href : "");
-                    *out = na ? (IXMLDOMAttribute *)wrap_typed((xmlNodePtr)na, cur_doc()) : NULL;
-                    return *out ? S_OK : E_OUTOFMEMORY;
+                    return msx_poke_com(out, na ? (IXMLDOMAttribute *)wrap_typed((xmlNodePtr)na, cur_doc()) : nullptr);
                 }
             }
         }
@@ -5011,8 +5030,7 @@ struct NodeList final : IXMLDOMSelection {
     {
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
         LOCK;
-        *out = bstr8n(sel_expr);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return msx_poke_bstr(out, bstr8n(sel_expr));
     }
     HRESULT WINAPI put_expr(BSTR expr) override
     {
@@ -5041,12 +5059,10 @@ struct NodeList final : IXMLDOMSelection {
             sel_ctx_unk->AddRef();
             IXMLDOMNode *w = wrap_node_from_unk(sel_ctx_unk);
             if (!w) sel_ctx_unk->Release();
-            *out = w;
-            return w ? S_OK : S_FALSE;
+            return msx_poke_com(out, w, S_FALSE);
         }
         if (has_sel_ctx) {
-            *out = wrap_doc(d);
-            return *out ? S_OK : E_OUTOFMEMORY;
+            return msx_poke_com(out, wrap_doc(d));
         }
         return S_FALSE;
     }
@@ -5057,11 +5073,9 @@ struct NodeList final : IXMLDOMSelection {
         if (!out) return E_INVALIDARG;
         if (live) {
             xmlNodePtr n = live_peek_node();
-            *out = n ? wrap(n, cur_doc()) : NULL;
-            return *out ? S_OK : S_FALSE;
+            return msx_poke_com(out, n ? wrap(n, cur_doc()) : nullptr, S_FALSE);
         }
-        *out = at(pos);
-        return *out ? S_OK : S_FALSE;
+        return msx_poke_com(out, at(pos), S_FALSE);
     }
     HRESULT WINAPI matches(IXMLDOMNode *node, IXMLDOMNode **out) override;
     HRESULT WINAPI removeNext(IXMLDOMNode **out) override
@@ -5552,11 +5566,10 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
         LOCK; if (!out) return E_INVALIDARG;
         std::string n = utf8(name);
         xmlAttrPtr a = find_attr(elem, n, cur_doc());
-        if (a) { *out = wrap((xmlNodePtr)a, cur_doc()); return S_OK; }
+        if (a) return msx_poke_com(out, wrap((xmlNodePtr)a, cur_doc()));
         if (xmlNsPtr ns = find_nsdef(elem, n)) {
             xmlAttrPtr na = make_cached_attr_raw_locked(cur_doc(), elem, n, ns->href ? (const char *)ns->href : "");
-            *out = na ? wrap((xmlNodePtr)na, cur_doc()) : NULL;
-            return *out ? S_OK : E_OUTOFMEMORY;
+            return msx_poke_com(out, na ? wrap((xmlNodePtr)na, cur_doc()) : nullptr);
         }
         *out = NULL;
         return S_FALSE;
@@ -5672,8 +5685,7 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
             xmlNsPtr ns = elem->nsDef; while (ns && ns_i > 0) { ns = ns->next; ns_i--; }
             if (ns && ns_i == 0) {
                 xmlAttrPtr na = make_cached_attr_raw_locked(d, elem, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
-                *out = na ? wrap((xmlNodePtr)na, d) : NULL;
-                return *out ? S_OK : E_OUTOFMEMORY;
+                return msx_poke_com(out, na ? wrap((xmlNodePtr)na, d) : nullptr);
             }
             *out = NULL;
             return S_FALSE;
@@ -5682,8 +5694,7 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
         xmlNsPtr ns = elem->nsDef; while (ns && ns_i > 0) { ns = ns->next; ns_i--; }
         if (ns && ns_i == 0) {
             xmlAttrPtr na = make_cached_attr_raw_locked(d, elem, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
-            *out = na ? wrap((xmlNodePtr)na, d) : NULL;
-            return *out ? S_OK : E_OUTOFMEMORY;
+            return msx_poke_com(out, na ? wrap((xmlNodePtr)na, d) : nullptr);
         }
         *out = NULL;
         return S_FALSE;
@@ -5716,14 +5727,13 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
         LOCK; if (!out || !name) return E_INVALIDARG;   /* a NULL name leaves *out alone */
         std::string n = utf8(name), u = utf8(uri);
         xmlAttrPtr a = u.empty() ? xmlHasProp(elem, X(n)) : xmlHasNsProp(elem, X(n), X(u));
-        if (a) { *out = wrap((xmlNodePtr)a, cur_doc()); return S_OK; }
+        if (a) return msx_poke_com(out, wrap((xmlNodePtr)a, cur_doc()));
         if (u == "http://www.w3.org/2000/xmlns/") {
             for (xmlNsPtr ns = elem->nsDef; ns; ns = ns->next) {
                 const char *bn = (ns->prefix && *ns->prefix) ? (const char *)ns->prefix : "xmlns";
                 if (n == bn) {
                     xmlAttrPtr na = make_cached_attr_raw_locked(cur_doc(), elem, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
-                    *out = na ? wrap((xmlNodePtr)na, cur_doc()) : NULL;
-                    return *out ? S_OK : E_OUTOFMEMORY;
+                    return msx_poke_com(out, na ? wrap((xmlNodePtr)na, cur_doc()) : nullptr);
                 }
             }
         }
@@ -5850,7 +5860,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
         if (!safe_utf8(name, &n)) return E_INVALIDARG;
         LOCK;
         for (const auto &kv : parse_pseudo(pi)) {
-            if (kv.first == n) { *out = make_attr_locked(kv.first, kv.second); return *out ? S_OK : E_OUTOFMEMORY; }
+            if (kv.first == n) return msx_poke_com(out, make_attr_locked(kv.first, kv.second));
         }
         return S_FALSE;
     }
@@ -5878,7 +5888,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
             rebuilt += kv.first + "=\"" + kv.second + "\"";
         }
         xmlNodeSetContent(pi, X(rebuilt));
-        if (out) { *out = make_attr_locked(n, v); if (!*out) return E_OUTOFMEMORY; }
+        if (out) { HRESULT hr = msx_poke_com(out, make_attr_locked(n, v)); if (hr < 0) return hr; }
         return S_OK;
     }
     HRESULT WINAPI removeNamedItem(BSTR name, IXMLDOMNode **out) override
@@ -5901,7 +5911,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
         }
         if (!found) return S_FALSE;
         xmlNodeSetContent(pi, X(rebuilt));
-        if (out) { *out = make_attr_locked(n, removed_val); if (!*out) return E_OUTOFMEMORY; }
+        if (out) { HRESULT hr = msx_poke_com(out, make_attr_locked(n, removed_val)); if (hr < 0) return hr; }
         return S_OK;
     }
     HRESULT WINAPI get_item(LONG i, IXMLDOMNode **out) override
@@ -5911,8 +5921,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
         LOCK;
         auto items = parse_pseudo(pi);
         if (i < 0 || (size_t)i >= items.size()) return S_FALSE;
-        *out = make_attr_locked(items[(size_t)i].first, items[(size_t)i].second);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return msx_poke_com(out, make_attr_locked(items[(size_t)i].first, items[(size_t)i].second));
     }
     HRESULT WINAPI get_length(LONG *n) override { if (!n || !tt_mem_writable(n, sizeof(LONG))) return E_INVALIDARG; LOCK; *n = (LONG)parse_pseudo(pi).size(); return S_OK; }
     HRESULT WINAPI getQualifiedItem(BSTR name, BSTR uri, IXMLDOMNode **out) override
@@ -6307,8 +6316,7 @@ struct DetachedDtdItemBase : I {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG;
         LOCK;
         xmlDtdPtr dtd = (owner_doc && owner_doc->xdoc) ? xmlGetIntSubset(owner_doc->xdoc) : NULL;
-        *o = dtd ? wrap((xmlNodePtr)dtd, owner_doc) : NULL;
-        return *o ? S_OK : S_FALSE;
+        return msx_poke_com(o, dtd ? wrap((xmlNodePtr)dtd, owner_doc) : nullptr, S_FALSE);
     }
     HRESULT WINAPI get_childNodes(IXMLDOMNodeList **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG; LOCK; *o = static_list({}, owner_doc); return S_OK; }
     HRESULT WINAPI get_firstChild(IXMLDOMNode **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG; *o = NULL; return S_FALSE; }
@@ -6361,8 +6369,7 @@ struct DetachedDtdItemBase : I {
     HRESULT WINAPI get_ownerDocument(IXMLDOMDocument **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG;
-        *o = wrap_doc(owner_doc);
-        return *o ? S_OK : E_OUTOFMEMORY;
+        return msx_poke_com(o, wrap_doc(owner_doc));
     }
     HRESULT WINAPI cloneNode(VARIANT_BOOL, IXMLDOMNode **o) override { if (o) { if (!tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = NULL; } return E_FAIL; }
     HRESULT WINAPI get_nodeTypeString(BSTR *o) override { return str_out(o, bstr8n(type_str_)); }
@@ -6715,8 +6722,9 @@ struct XtlRuntimeTearOff final : IXTLRuntime {
         DocMultiLock lock_(nullptr, nullptr, np.ptr);
         xmlNodePtr x = unwrap_locked(np.ptr);
         if (!x) return E_INVALIDARG;
-        *pID = (LONG)((uintptr_t)x ^ ((uintptr_t)x >> 16));
-        if (*pID == 0) *pID = 1;
+        LONG id = (LONG)((uintptr_t)x ^ ((uintptr_t)x >> 16));
+        if (id == 0) id = 1;
+        if (!tt_probe_poke_copy(pID, &id, sizeof(id))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI depth(IXMLDOMNode *pNode, LONG *pDepth) override
@@ -6925,8 +6933,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_ownerDocument(IXMLDOMDocument
     LOCK;
     if (!out) return E_INVALIDARG;
     if (node->type == XML_DOCUMENT_NODE) { *out = NULL; return S_FALSE; }
-    *out = wrap_doc(cur_doc());
-    return *out ? S_OK : E_OUTOFMEMORY;
+    return msx_poke_com(out, wrap_doc(cur_doc()));
 }
 template <class I> HRESULT NodeImpl<I>::insert_locked(IXMLDOMNode *child_probed, xmlNodePtr before)
 {
@@ -8216,8 +8223,7 @@ HRESULT WINAPI NodeList::matches(IXMLDOMNode *node, IXMLDOMNode **out)
     if (hr < 0) return hr;
     for (xmlNodePtr n : v) {
         if (n == target) {
-            *out = (target->type == XML_DOCUMENT_NODE) ? (IXMLDOMNode *)wrap_doc(d) : wrap(target, d);
-            return *out ? S_OK : E_OUTOFMEMORY;
+            return msx_poke_com(out, (target->type == XML_DOCUMENT_NODE) ? (IXMLDOMNode *)wrap_doc(d) : wrap(target, d));
         }
     }
     return S_FALSE;

@@ -6391,8 +6391,12 @@ HRESULT dwrite_fallback_font(const WCHAR *family, const WCHAR *locale, UINT32 cp
 {
     (void)stretch;
     int i = dwrite_fallback_index(family, locale, cp, weight, style);
-    *out = i < 0 ? NULL : dwrite_system_font(i, weight, style);
-    return *out ? S_OK : DWRITE_E_NOFONT;
+    IDWriteFont *f = i < 0 ? NULL : dwrite_system_font(i, weight, style);
+    if (!tt_probe_poke_copy(out, &f, sizeof(f))) {
+        if (f) f->Release();
+        return E_POINTER;
+    }
+    return f ? S_OK : DWRITE_E_NOFONT;
 }
 IDWriteFontCollection *dwrite_system_collection(void) { return get_system_coll(); }
 

@@ -928,8 +928,10 @@ static WINAPI HRESULT tt_BuildADsPathFromLDAPPath2(BOOL bServerPresent, const WC
         std::u16string dn;
         if (szLDAPDn && read_wstr(szLDAPDn, dn, 16384) && !dn.empty()) out += dn;
     }
-    *ppszADsPath = alloc_ads_u16(out);
-    return *ppszADsPath ? S_OK_ : E_OUTOFMEMORY_;
+    WCHAR *res = alloc_ads_u16(out);
+    if (!res) return E_OUTOFMEMORY_;
+    if (!tt_probe_poke_copy(ppszADsPath, &res, sizeof(res))) { tt_FreeADsMem(res); return E_POINTER_; }
+    return S_OK_;
 }
 
 static WINAPI HRESULT tt_BuildADsPathFromLDAPPath(const WCHAR *szLDAPServer, const WCHAR *szLDAPDn,
@@ -1153,8 +1155,10 @@ static WINAPI HRESULT tt_GetDisplayName(const WCHAR *szName, WCHAR **ppszDisplay
             out.push_back(in[i]);
         }
     }
-    *ppszDisplayName = alloc_ads_u16(out);
-    return *ppszDisplayName ? S_OK_ : E_OUTOFMEMORY_;
+    WCHAR *res = alloc_ads_u16(out);
+    if (!res) return E_OUTOFMEMORY_;
+    if (!tt_probe_poke_copy(ppszDisplayName, &res, sizeof(res))) { tt_FreeADsMem(res); return E_POINTER_; }
+    return S_OK_;
 }
 
 static WINAPI HRESULT tt_GetServerAndPort(const WCHAR *szServerAndPort, WCHAR **ppszServer, DWORD *pdwPort)
@@ -1260,9 +1264,11 @@ static const char16_t *ldap_type_name_u16(DWORD id)
 
 static WINAPI HRESULT tt_GetLDAPTypeName(DWORD dwSyntaxId, WCHAR **ppszTypeName)
 {
-    if (!ppszTypeName || !tt_mem_writable(ppszTypeName, sizeof(*ppszTypeName))) return E_POINTER_;
-    *ppszTypeName = alloc_ads_u16(ldap_type_name_u16(dwSyntaxId));
-    return *ppszTypeName ? S_OK_ : E_OUTOFMEMORY_;
+    if (!tt_probe_out_ptr((void **)ppszTypeName)) return E_POINTER_;
+    WCHAR *res = alloc_ads_u16(ldap_type_name_u16(dwSyntaxId));
+    if (!res) return E_OUTOFMEMORY_;
+    if (!tt_probe_poke_copy(ppszTypeName, &res, sizeof(res))) { tt_FreeADsMem(res); return E_POINTER_; }
+    return S_OK_;
 }
 
 static DWORD syntax_for_attr_name(const std::u16string &attr)
@@ -3178,8 +3184,10 @@ static WINAPI HRESULT tt_LdapGetDn(void *hLdap, void *pEntry, WCHAR **ppszDn)
     bool ok = (e != nullptr);
     pthread_mutex_unlock(&g_ldap_mu);
     if (!ok) return E_INVALIDARG_;
-    *ppszDn = alloc_ads_u16(dn);
-    return *ppszDn ? S_OK_ : E_OUTOFMEMORY_;
+    WCHAR *res = alloc_ads_u16(dn);
+    if (!res) return E_OUTOFMEMORY_;
+    if (!tt_probe_poke_copy(ppszDn, &res, sizeof(res))) { tt_FreeADsMem(res); return E_POINTER_; }
+    return S_OK_;
 }
 
 static WINAPI HRESULT tt_LdapFirstAttribute(void *hLdap, void *pEntry, void **ppIter, WCHAR **ppszAttr)
@@ -3468,8 +3476,10 @@ static WINAPI HRESULT tt_LdapGetSubSchemaSubEntryPath(const WCHAR *szServer, WCH
 {
     (void)szServer; (void)pCreds; (void)dwPort;
     if (!ppszPath || !tt_mem_writable(ppszPath, sizeof(*ppszPath))) return E_POINTER_;
-    *ppszPath = alloc_ads_u16(u"CN=Aggregate,CN=Schema,CN=Configuration,DC=local");
-    return *ppszPath ? S_OK_ : E_OUTOFMEMORY_;
+    WCHAR *res = alloc_ads_u16(u"CN=Aggregate,CN=Schema,CN=Configuration,DC=local");
+    if (!res) return E_OUTOFMEMORY_;
+    if (!tt_probe_poke_copy(ppszPath, &res, sizeof(res))) { tt_FreeADsMem(res); return E_POINTER_; }
+    return S_OK_;
 }
 
 static WINAPI void tt_LdapInitializeSearchPreferences(ADS_SEARCH_PREF_STATE_ *pPrefs, BOOL fDefault)
@@ -4724,8 +4734,10 @@ static WINAPI HRESULT tt_ADsGetNextColumnName(void *hSearchHandle, WCHAR **ppszC
     }
     std::u16string cname = sh.col_names[sh.col_idx++];
     pthread_mutex_unlock(&g_ldap_mu);
-    *ppszColumnName = alloc_ads_u16(cname);
-    return *ppszColumnName ? S_OK_ : E_OUTOFMEMORY_;
+    WCHAR *res = alloc_ads_u16(cname);
+    if (!res) return E_OUTOFMEMORY_;
+    if (!tt_probe_poke_copy(ppszColumnName, &res, sizeof(res))) { tt_FreeADsMem(res); return E_POINTER_; }
+    return S_OK_;
 }
 
 static WINAPI HRESULT tt_ADsGetColumn(void *hSearchHandle, const WCHAR *szColumnName,

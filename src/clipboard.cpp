@@ -2107,7 +2107,7 @@ HANDLE get(UINT fmt)
             in_render_format = false;
             if (!remote) {
                 for (size_t i = clip_render_tids.size(); i-- > 0;)
-                    if (clip_render_tids[i] == owner_tid) { clip_render_tids.erase(clip_render_tids.begin() + (long)i); break; }
+                    if (clip_render_tids[i] == owner_tid) { clip_render_tids[i] = clip_render_tids.back(); clip_render_tids.pop_back(); break; }
             }
             if (foreign_pending) return nullptr;
             if (remote) sync_shm_clip(true, true);
@@ -2775,18 +2775,26 @@ void tt_clip_owner_destroying(HWND h)
         tt::ScopedLock l(clip_lock);
         clip_render_all_tid = 0;
         if (clip_owner != h) return;   /* emptied or taken meanwhile */
-        for (size_t k = 0; k < clip.size();) {
+        size_t w = 0;
+        for (size_t k = 0; k < clip.size(); k++) {
             if (!clip[k].data && clip[k].mime.empty() && !clip[k].synthesized) {
-                clip.erase(clip.begin() + (long)k);
                 dropped_delayed = true;
-            } else k++;
+                continue;
+            }
+            if (w != k) clip[w] = std::move(clip[k]);
+            w++;
         }
-        for (size_t k = 0; k < clip.size();) {   /* synthesized slots whose only source was dropped go too, except CF_LOCALE */
+        clip.resize(w);
+        w = 0;
+        for (size_t k = 0; k < clip.size(); k++) {   /* synthesized slots whose only source was dropped go too, except CF_LOCALE */
             if (clip[k].synthesized && clip[k].fmt != CF_LOCALE && !has_source(clip[k].fmt)) {
                 free_entry(clip[k]);
-                clip.erase(clip.begin() + (long)k);
-            } else k++;
+                continue;
+            }
+            if (w != k) clip[w] = std::move(clip[k]);
+            w++;
         }
+        clip.resize(w);
         for (export_item &x : exports) {   /* what was rendered is served from the snapshot now */
             if (!x.delayed) continue;
             UINT as, f = format_of_mime(x.mime);
@@ -2829,7 +2837,8 @@ void tt_clip_window_destroyed(HWND h)
         if (clip_viewer == h) { set_clip_viewer_locked(nullptr); upd_shm = true; }
         for (size_t k = 0; k < clip_listeners.size();) {
             if (clip_listeners[k] == h) {
-                clip_listeners.erase(clip_listeners.begin() + (long)k);
+                clip_listeners[k] = clip_listeners.back();
+                clip_listeners.pop_back();
                 clip_listeners_bloom.remove_locked((uintptr_t)h);
                 upd_shm = true;
             } else k++;
@@ -3453,7 +3462,8 @@ static WINAPI BOOL tt_RemoveClipboardFormatListener(HWND h)
         tt::ScopedLock l(clip_lock);
         for (size_t k = 0; k < clip_listeners.size(); k++) {
             if (clip_listeners[k] == h) {
-                clip_listeners.erase(clip_listeners.begin() + (long)k);
+                clip_listeners[k] = clip_listeners.back();
+                clip_listeners.pop_back();
                 clip_listeners_bloom.remove_locked((uintptr_t)h);
                 found = true;
                 break;

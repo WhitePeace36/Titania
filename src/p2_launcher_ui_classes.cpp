@@ -316,6 +316,26 @@ static void varbox_unpin_cb(void *p) { if (p) static_cast<VariantBox *>(p)->unpi
 static void guest_release_cb(void *p) { guest_release(static_cast<tt::IUnknown *>(p)); }
 static void co_free_cb(void *p) { if (p) tt_CoTaskMemFree(p); }
 static void bstr_free_cb(void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); }
+static inline HRESULT p2l_poke_bstr(BSTR *out, BSTR b)
+{
+    if (!b) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &b, sizeof(b))) { tt_SysFreeString(b); return E_POINTER; }
+    return S_OK;
+}
+template <class OutT, class ObjT>
+static inline HRESULT p2l_poke_com(OutT **out, ObjT *obj)
+{
+    if (!obj) return E_OUTOFMEMORY;
+    OutT *p = static_cast<OutT *>(obj);
+    if (!tt_probe_poke_copy(out, &p, sizeof(p))) { obj->Release(); return E_POINTER; }
+    return S_OK;
+}
+static inline HRESULT p2l_poke_comem(WCHAR **out, WCHAR *p)
+{
+    if (!p) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &p, sizeof(p))) { tt_CoTaskMemFree(p); return E_POINTER; }
+    return S_OK;
+}
 static void il_free_cb(void *p)
 {
     if (p) {
@@ -7705,8 +7725,8 @@ public:
     HRESULT WINAPI getErrorLine(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI getErrorChar(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI getErrorCode(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI getErrorMsg(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u""); return *p ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI getErrorUrl(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u""); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI getErrorMsg(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return p2l_poke_bstr(p, tt_SysAllocString((const WCHAR *)u"")); }
+    HRESULT WINAPI getErrorUrl(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return p2l_poke_bstr(p, tt_SysAllocString((const WCHAR *)u"")); }
     HRESULT WINAPI getAlwaysShowLockState(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI getDetailsPaneOpen(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = __atomic_load_n(&details_open_, __ATOMIC_ACQUIRE); return S_OK; }
     HRESULT WINAPI setDetailsPaneOpen(LONG v) override { __atomic_store_n(&details_open_, v, __ATOMIC_RELEASE); return S_OK; }
@@ -7727,8 +7747,7 @@ class SearchAssistantOCImpl final : public ISearchAssistantOC_ {
             pthread_mutex_lock(&owner_->mu_);
             std::u16string s = owner_->search_url_;
             pthread_mutex_unlock(&owner_->mu_);
-            *pbstrSearchUrl = tt_alloc_bstr(s);
-            return *pbstrSearchUrl ? S_OK : E_OUTOFMEMORY;
+            return p2l_poke_bstr(pbstrSearchUrl, tt_alloc_bstr(s));
         }
         HRESULT WINAPI GetSearchText(BSTR *pbstrSearchText) override
         {
@@ -7736,8 +7755,7 @@ class SearchAssistantOCImpl final : public ISearchAssistantOC_ {
             pthread_mutex_lock(&owner_->mu_);
             std::u16string s = owner_->find_text_;
             pthread_mutex_unlock(&owner_->mu_);
-            *pbstrSearchText = tt_alloc_bstr(s);
-            return *pbstrSearchText ? S_OK : E_OUTOFMEMORY;
+            return p2l_poke_bstr(pbstrSearchText, tt_alloc_bstr(s));
         }
         HRESULT WINAPI GetSearchStyle(DWORD *pdwSearchStyle) override
         {
@@ -7811,8 +7829,7 @@ public:
         virtual HRESULT WINAPI get_Default(BSTR *pbstrDefault)
         {
             if (!tt_probe_out_ptr((void **)pbstrDefault)) return E_POINTER;
-            *pbstrDefault = tt_alloc_bstr(def_id_);
-            return *pbstrDefault ? S_OK : E_OUTOFMEMORY;
+            return p2l_poke_bstr(pbstrDefault, tt_alloc_bstr(def_id_));
         }
         virtual HRESULT WINAPI Item(VARIANT, IDispatch **ppid)
         {
@@ -7854,8 +7871,7 @@ public:
         auto it = props_.find(k);
         if (it != props_.end()) v = it->second;
         pthread_mutex_unlock(&mu_);
-        *out = tt_alloc_bstr(v);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(out, tt_alloc_bstr(v));
     }
     HRESULT WINAPI put_EventHandled(VARIANT_BOOL) override { return S_OK; }
     HRESULT WINAPI ResetNextMenu() override { return S_OK; }
@@ -7867,8 +7883,7 @@ public:
     HRESULT WINAPI GetSearchAssistantURL(VARIANT_BOOL, VARIANT_BOOL, BSTR *out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
-        *out = tt_SysAllocString((const WCHAR *)u"");
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(out, tt_SysAllocString((const WCHAR *)u""));
     }
     HRESULT WINAPI NotifySearchSettingsChanged() override { return S_OK; }
     HRESULT WINAPI put_ASProvider(BSTR p) override
@@ -7882,8 +7897,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         pthread_mutex_lock(&mu_); std::u16string s = provider_; pthread_mutex_unlock(&mu_);
-        *out = tt_alloc_bstr(s);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(out, tt_alloc_bstr(s));
     }
     HRESULT WINAPI put_ASSetting(int32_t s) override { pthread_mutex_lock(&mu_); as_setting_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_ASSetting(int32_t *s) override { if (!tt_probe_write_obj(s)) return E_POINTER; pthread_mutex_lock(&mu_); int32_t v = as_setting_; pthread_mutex_unlock(&mu_); *s = v; return S_OK; }
@@ -7901,8 +7915,7 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         std::u16string s;
         if (val && !tt_read_guest_wstr(val, s)) return E_INVALIDARG;
-        *out = tt_alloc_bstr(s);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(out, tt_alloc_bstr(s));
     }
 };
 
@@ -7999,7 +8012,7 @@ public:
     HRESULT WINAPI get_Container(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return E_NOINTERFACE; }
     HRESULT WINAPI get_Document(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI get_TopLevelContainer(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = VARIANT_TRUE; return S_OK; }
-    HRESULT WINAPI get_Type(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u"HTML Document"); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_Type(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return p2l_poke_bstr(p, tt_SysAllocString((const WCHAR *)u"HTML Document")); }
     HRESULT WINAPI get_Left(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); LONG v = left_; pthread_mutex_unlock(&mu_); *p = v; return S_OK; }
     HRESULT WINAPI put_Left(LONG v) override { pthread_mutex_lock(&mu_); left_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_Top(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); LONG v = top_; pthread_mutex_unlock(&mu_); *p = v; return S_OK; }
@@ -8008,7 +8021,7 @@ public:
     HRESULT WINAPI put_Width(LONG v) override { pthread_mutex_lock(&mu_); width_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_Height(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); LONG v = height_; pthread_mutex_unlock(&mu_); *p = v; return S_OK; }
     HRESULT WINAPI put_Height(LONG v) override { pthread_mutex_lock(&mu_); height_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_LocationName(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = url_; pthread_mutex_unlock(&mu_); *p = tt_alloc_bstr(s); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_LocationName(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = url_; pthread_mutex_unlock(&mu_); return p2l_poke_bstr(p, tt_alloc_bstr(s)); }
     HRESULT WINAPI get_LocationURL(BSTR *p) override { return get_LocationName(p); }
     HRESULT WINAPI get_Busy(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI Quit() override { return S_OK; }
@@ -8063,15 +8076,15 @@ public:
         }
         return hr;
     }
-    HRESULT WINAPI get_Name(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u"File Explorer"); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_Name(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return p2l_poke_bstr(p, tt_SysAllocString((const WCHAR *)u"File Explorer")); }
     HRESULT WINAPI get_HWND(intptr_t *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI get_FullName(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u"C:\\windows\\explorer.exe"); return *p ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI get_Path(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u"C:\\windows\\"); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_FullName(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return p2l_poke_bstr(p, tt_SysAllocString((const WCHAR *)u"C:\\windows\\explorer.exe")); }
+    HRESULT WINAPI get_Path(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return p2l_poke_bstr(p, tt_SysAllocString((const WCHAR *)u"C:\\windows\\")); }
     HRESULT WINAPI get_Visible(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); VARIANT_BOOL v = visible_; pthread_mutex_unlock(&mu_); *p = v; return S_OK; }
     HRESULT WINAPI put_Visible(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); visible_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_StatusBar(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); VARIANT_BOOL v = statusbar_; pthread_mutex_unlock(&mu_); *p = v; return S_OK; }
     HRESULT WINAPI put_StatusBar(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); statusbar_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_StatusText(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = status_text_; pthread_mutex_unlock(&mu_); *p = tt_alloc_bstr(s); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_StatusText(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = status_text_; pthread_mutex_unlock(&mu_); return p2l_poke_bstr(p, tt_alloc_bstr(s)); }
     HRESULT WINAPI put_StatusText(BSTR s) override { std::u16string tmp; if (s && !tt_read_guest_wstr(s, tmp)) return E_INVALIDARG; pthread_mutex_lock(&mu_); status_text_ = std::move(tmp); pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_ToolBar(int32_t *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); int32_t v = toolbar_; pthread_mutex_unlock(&mu_); *p = v; return S_OK; }
     HRESULT WINAPI put_ToolBar(int32_t v) override { pthread_mutex_lock(&mu_); toolbar_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -8204,7 +8217,7 @@ public:
     HRESULT WINAPI put_Flags(ULONG v) override { pthread_mutex_lock(&mu_); flags_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_TVFlags(ULONG v) override { pthread_mutex_lock(&mu_); tv_flags_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_TVFlags(ULONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); ULONG v = tv_flags_; pthread_mutex_unlock(&mu_); *p = v; return S_OK; }
-    HRESULT WINAPI get_Columns(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = cols_; pthread_mutex_unlock(&mu_); *p = tt_alloc_bstr(s); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_Columns(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = cols_; pthread_mutex_unlock(&mu_); return p2l_poke_bstr(p, tt_alloc_bstr(s)); }
     HRESULT WINAPI put_Columns(BSTR s) override { std::u16string tmp; if (s && !tt_read_guest_wstr(s, tmp)) return E_INVALIDARG; pthread_mutex_lock(&mu_); cols_ = std::move(tmp); pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_CountViewTypes(int32_t *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI SetViewType(int32_t) override { return S_OK; }
@@ -9004,8 +9017,7 @@ public:
             else if (lq == u".html" || lq == u".htm") found = u"htmlfile";
             else return HRESULT_ERROR_NOT_FOUND_;
         }
-        *ppszAssociation = co_alloc_wstr(found);
-        return *ppszAssociation ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_comem(ppszAssociation, co_alloc_wstr(found));
     }
     HRESULT WINAPI QueryAppIsDefault(const WCHAR *pszQuery, int32_t atQueryType, int32_t alQueryLevel, const WCHAR *pszApp, BOOL *pfDefault) override
     {
@@ -12751,8 +12763,10 @@ extern "C" bool tt_custom_kf_get_path(const GUID *id, DWORD flags, WCHAR **out, 
     HRESULT hr = kf_resolve_path_locked(gid, flags, path);
     pthread_mutex_unlock(&g_kf_mu);
     if (hr < 0) { *out = nullptr; *out_hr = hr; return true; }
-    *out = co_alloc_wstr(path);
-    *out_hr = *out ? S_OK : E_OUTOFMEMORY;
+    WCHAR *res = co_alloc_wstr(path);
+    if (!res) { WCHAR *nil = nullptr; (void)tt_probe_poke_copy(out, &nil, sizeof(nil)); *out_hr = E_OUTOFMEMORY; return true; }
+    if (!tt_probe_poke_copy(out, &res, sizeof(res))) { tt_CoTaskMemFree(res); *out_hr = E_POINTER; return true; }
+    *out_hr = S_OK;
     return true;
 }
 
@@ -13775,8 +13789,7 @@ public:
         WCHAR buf[1024] = {};
         HRESULT hr = sl_ ? sl_->GetPath(buf, 1024, nullptr, 0) : E_FAIL;
         if (hr < 0) return hr;
-        *pbs = tt_SysAllocString(buf);
-        return *pbs ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(pbs, tt_SysAllocString(buf));
     }
     HRESULT WINAPI put_Path(BSTR bs) override
     {
@@ -13790,8 +13803,7 @@ public:
         WCHAR buf[1024] = {};
         HRESULT hr = sl_ ? sl_->GetDescription(buf, 1024) : E_FAIL;
         if (hr < 0) return hr;
-        *pbs = tt_SysAllocString(buf);
-        return *pbs ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(pbs, tt_SysAllocString(buf));
     }
     HRESULT WINAPI put_Description(BSTR bs) override
     {
@@ -13805,8 +13817,7 @@ public:
         WCHAR buf[1024] = {};
         HRESULT hr = sl_ ? sl_->GetWorkingDirectory(buf, 1024) : E_FAIL;
         if (hr < 0) return hr;
-        *pbs = tt_SysAllocString(buf);
-        return *pbs ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(pbs, tt_SysAllocString(buf));
     }
     HRESULT WINAPI put_WorkingDirectory(BSTR bs) override
     {
@@ -13820,8 +13831,7 @@ public:
         WCHAR buf[1024] = {};
         HRESULT hr = sl_ ? sl_->GetArguments(buf, 1024) : E_FAIL;
         if (hr < 0) return hr;
-        *pbs = tt_SysAllocString(buf);
-        return *pbs ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(pbs, tt_SysAllocString(buf));
     }
     HRESULT WINAPI put_Arguments(BSTR bs) override
     {
@@ -13852,8 +13862,7 @@ public:
         WCHAR buf[1024] = {};
         HRESULT hr = sl_ ? sl_->GetIconLocation(buf, 1024, piIcon) : E_FAIL;
         if (hr < 0) return hr;
-        *pbs = tt_SysAllocString(buf);
-        return *pbs ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(pbs, tt_SysAllocString(buf));
     }
     HRESULT WINAPI SetIconLocation(BSTR bs, int iIcon) override
     {
@@ -13947,8 +13956,7 @@ public:
     HRESULT WINAPI get_Application(IDispatch **p) override
     {
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
-        *p = create_shell_dispatch_p2();
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_com(p, create_shell_dispatch_p2());
     }
     HRESULT WINAPI get_Parent(IDispatch **p) override
     {
@@ -13961,8 +13969,7 @@ public:
     HRESULT WINAPI get_Name(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        *pbs = tt_alloc_bstr(v_.text);
-        return *pbs ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(pbs, tt_alloc_bstr(v_.text));
     }
     /* the empty verb that ends the list does nothing */
     HRESULT WINAPI DoIt() override { return v_.verb.empty() ? S_OK : shell_item_verb(v_.path, v_.verb, {}); }
@@ -14011,8 +14018,7 @@ public:
     HRESULT WINAPI get_Application(IDispatch **p) override
     {
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
-        *p = create_shell_dispatch_p2();
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_com(p, create_shell_dispatch_p2());
     }
     HRESULT WINAPI get_Parent(IDispatch **p) override
     {
@@ -14169,8 +14175,7 @@ public:
         pthread_mutex_lock(&mu_);
         nm = name_;
         pthread_mutex_unlock(&mu_);
-        *pbs = tt_alloc_bstr(nm);
-        return *pbs ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(pbs, tt_alloc_bstr(nm));
     }
     HRESULT WINAPI put_Name(BSTR bs) override
     {
@@ -14185,8 +14190,7 @@ public:
     HRESULT WINAPI get_Path(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        *pbs = tt_alloc_bstr(path_);
-        return *pbs ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(pbs, tt_alloc_bstr(path_));
     }
     HRESULT WINAPI get_GetLink(IDispatch **ppid) override
     {
@@ -14233,8 +14237,7 @@ public:
     HRESULT WINAPI get_Type(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        *pbs = tt_SysAllocString((const WCHAR *)(is_dir_ ? u"File folder" : u"File"));
-        return *pbs ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(pbs, tt_SysAllocString((const WCHAR *)(is_dir_ ? u"File folder" : u"File")));
     }
     HRESULT WINAPI Verbs(FolderItemVerbs_p2 **ppfic) override
     {
@@ -14582,8 +14585,7 @@ public:
     HRESULT WINAPI get_Title(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        *pbs = tt_alloc_bstr(title_);
-        return *pbs ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(pbs, tt_alloc_bstr(title_));
     }
     HRESULT WINAPI get_Application(IDispatch **ppid) override
     {
@@ -14719,8 +14721,7 @@ public:
     HRESULT WINAPI GetDetailsOf(VARIANT, int, BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        *pbs = tt_SysAllocString((const WCHAR *)u"");
-        return *pbs ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(pbs, tt_SysAllocString((const WCHAR *)u""));
     }
     HRESULT WINAPI get_Self(FolderItem_p2 **ppfi) override
     {
@@ -15175,8 +15176,7 @@ public:
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
         pthread_mutex_lock(&mu_); std::u16string s = group_by_; pthread_mutex_unlock(&mu_);
         if (s.empty()) return S_FALSE;
-        *p = tt_alloc_bstr(s);
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(p, tt_alloc_bstr(s));
     }
     HRESULT WINAPI put_GroupBy(BSTR bs) override
     {
@@ -15201,8 +15201,7 @@ public:
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
         pthread_mutex_lock(&mu_); std::u16string s = sort_cols_; pthread_mutex_unlock(&mu_);
         if (s.empty()) return S_FALSE;
-        *p = tt_alloc_bstr(s);
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p2l_poke_bstr(p, tt_alloc_bstr(s));
     }
     HRESULT WINAPI put_SortColumns(BSTR bs) override
     {

@@ -697,8 +697,10 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             std::u16string f = owner->cur_file_;
             pthread_mutex_unlock(&owner->lock_);
             if (f.empty()) return S_FALSE;
-            *ppszFileName = tt_co_wcsdup_alloc((const WCHAR *)f.c_str());
-            return *ppszFileName ? S_OK : E_OUTOFMEMORY;
+            WCHAR *res = tt_co_wcsdup_alloc((const WCHAR *)f.c_str());
+            if (!res) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(ppszFileName, &res, sizeof(res))) { tt_CoTaskMemFree(res); return E_POINTER; }
+            return S_OK;
         }
     } persist_;
 
@@ -1009,8 +1011,10 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             HRESULT WINAPI Clone(tt_shdocvw_com::IEnumSTATPROPSTG_sd **pp) override
             {
                 if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-                *pp = new (std::nothrow) PropStgEnum(items_, pos_);
-                return *pp ? S_OK : E_OUTOFMEMORY;
+                tt_shdocvw_com::IEnumSTATPROPSTG_sd *obj = new (std::nothrow) PropStgEnum(items_, pos_);
+                if (!obj) return E_OUTOFMEMORY;
+                if (!tt_probe_poke_copy(pp, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+                return S_OK;
             }
         };
         HRESULT WINAPI ReadPropertyNames(ULONG cpropid, const ULONG *rgpropid, WCHAR **rglpwstrName) override
@@ -1132,8 +1136,10 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             if (owner_->data_.has_description) items.push_back({ name_for(PID_IS_DESCRIPTION_), PID_IS_DESCRIPTION_, VT_LPWSTR });
             if (owner_->data_.has_comment) items.push_back({ name_for(PID_IS_COMMENT_), PID_IS_COMMENT_, VT_LPWSTR });
             pthread_mutex_unlock(&owner_->lock_);
-            *ppenum = new (std::nothrow) PropStgEnum(std::move(items));
-            return *ppenum ? S_OK : E_OUTOFMEMORY;
+            tt_shdocvw_com::IEnumSTATPROPSTG_sd *obj = new (std::nothrow) PropStgEnum(std::move(items));
+            if (!obj) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(ppenum, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+            return S_OK;
         }
         HRESULT WINAPI SetTimes(const void *pctime, const void *patime, const void *pmtime) override
         {
@@ -1230,8 +1236,10 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             HRESULT WINAPI Clone(tt_shdocvw_com::IEnumSTATPROPSETSTG_sd **pp) override
             {
                 if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-                *pp = new (std::nothrow) PropSetStgEnum(items_, pos_);
-                return *pp ? S_OK : E_OUTOFMEMORY;
+                tt_shdocvw_com::IEnumSTATPROPSETSTG_sd *obj = new (std::nothrow) PropSetStgEnum(items_, pos_);
+                if (!obj) return E_OUTOFMEMORY;
+                if (!tt_probe_poke_copy(pp, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+                return S_OK;
             }
         };
         HRESULT WINAPI Delete(const GUID &rfmtid) override
@@ -1261,8 +1269,10 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             pthread_mutex_unlock(&owner->lock_);
             std::vector<tt_shdocvw_com::STATPROPSETSTG_sd> items;
             items.push_back(st);
-            *ppenum = new (std::nothrow) PropSetStgEnum(std::move(items));
-            return *ppenum ? S_OK : E_OUTOFMEMORY;
+            tt_shdocvw_com::IEnumSTATPROPSETSTG_sd *obj = new (std::nothrow) PropSetStgEnum(std::move(items));
+            if (!obj) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(ppenum, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+            return S_OK;
         }
     } propset_;
 
@@ -1280,8 +1290,10 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             std::u16string tip = owner->data_.has_comment ? owner->data_.comment : owner->data_.url;
             pthread_mutex_unlock(&owner->lock_);
             if (tip.empty()) return S_FALSE;
-            *ppwszTip = tt_co_wcsdup_alloc((const WCHAR *)tip.c_str());
-            return *ppwszTip ? S_OK : E_OUTOFMEMORY;
+            WCHAR *res = tt_co_wcsdup_alloc((const WCHAR *)tip.c_str());
+            if (!res) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(ppwszTip, &res, sizeof(res))) { tt_CoTaskMemFree(res); return E_POINTER; }
+            return S_OK;
         }
         HRESULT WINAPI GetInfoFlags(DWORD *pdwFlags) override
         {
@@ -1893,8 +1905,10 @@ public:
         std::u16string u = data_.url;
         pthread_mutex_unlock(&lock_);
         if (u.empty()) return S_FALSE;
-        *ppszURL = tt_co_wcsdup_alloc((const WCHAR *)u.c_str());
-        return *ppszURL ? S_OK : E_OUTOFMEMORY;
+        LPWSTR res = tt_co_wcsdup_alloc((const WCHAR *)u.c_str());
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(ppszURL, &res, sizeof(res))) { tt_CoTaskMemFree(res); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI InvokeCommand(URLINVOKECOMMANDINFOW_ *purlici) override
     {
@@ -2186,8 +2200,10 @@ public:
     HRESULT WINAPI Clone(IEnumSTATURL_shdoc **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-        *pp = new (std::nothrow) UrlHistEnum(entries_, pos_, filter_);
-        return *pp ? S_OK : E_OUTOFMEMORY;
+        IEnumSTATURL_shdoc *obj = new (std::nothrow) UrlHistEnum(entries_, pos_, filter_);
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(pp, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI SetFilter(LPCWSTR poszFilter, DWORD) override
     {
@@ -2345,8 +2361,11 @@ public:
         *ppEnum = nullptr;
         std::vector<UrlHistEntry> snap;
         { tt::ScopedLock lk(mu_); snap = entries_; }
-        *ppEnum = new (std::nothrow) UrlHistEnum(std::move(snap));
-        return *ppEnum ? S_OK : E_OUTOFMEMORY;
+        auto *obj = new (std::nothrow) UrlHistEnum(std::move(snap));
+        if (!obj) return E_OUTOFMEMORY;
+        void *pv = obj;
+        if (!tt_probe_poke_copy(ppEnum, &pv, sizeof(pv))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI AddUrlAndNotify(LPCWSTR pocsUrl, LPCWSTR pocsTitle, DWORD dwFlags, BOOL fWriteHistory, void *, tt::IUnknown *) override
     {

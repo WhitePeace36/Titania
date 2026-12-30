@@ -2147,9 +2147,14 @@ static UINT current_mods(void)
  * table is looked at (a thread that ends by TerminateThread or ExitThread runs none of user32's code). */
 static bool hotkeys_prune_locked(void)
 {
-    bool pruned = false;
-    for (size_t i = hotkeys.size(); i-- > 0;)
-        if (__atomic_load_n(&hotkeys[i].thread->finished, __ATOMIC_ACQUIRE)) { hotkeys.erase(hotkeys.begin() + (long)i); pruned = true; }
+    size_t w = 0;
+    for (size_t i = 0; i < hotkeys.size(); i++) {
+        if (__atomic_load_n(&hotkeys[i].thread->finished, __ATOMIC_ACQUIRE)) continue;
+        if (w != i) hotkeys[w] = hotkeys[i];
+        w++;
+    }
+    bool pruned = w != hotkeys.size();
+    hotkeys.resize(w);
     __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
     return pruned;
 }
@@ -2221,8 +2226,14 @@ void tt_user32::hotkeys_window_destroyed(HWND h)
     std::vector<tt_portal_shortcut> snap;
     tt_shm_ensure_init();
     pthread_mutex_lock(&hotkey_lock);
-    for (size_t i = hotkeys.size(); i-- > 0;)
-        if (hotkeys[i].hwnd == h) { hotkeys.erase(hotkeys.begin() + (long)i); removed = true; }
+    size_t w = 0;
+    for (size_t i = 0; i < hotkeys.size(); i++) {
+        if (hotkeys[i].hwnd == h) continue;
+        if (w != i) hotkeys[w] = hotkeys[i];
+        w++;
+    }
+    removed = w != hotkeys.size();
+    hotkeys.resize(w);
     int cnt = (int)hotkeys.size();
     __atomic_store_n(&hotkey_count, cnt, __ATOMIC_RELEASE);
     if (removed) {
@@ -2278,7 +2289,8 @@ static WINAPI BOOL tt_UnregisterHotKey(HWND h, int id)
     pthread_mutex_lock(&hotkey_lock);
     for (size_t i = 0; i < hotkeys.size(); i++)
         if (hotkeys[i].hwnd == h && hotkeys[i].id == id && (h || hotkeys[i].thread == me)) {
-            hotkeys.erase(hotkeys.begin() + (long)i);
+            hotkeys[i] = hotkeys.back();
+            hotkeys.pop_back();
             int cnt = (int)hotkeys.size();
             __atomic_store_n(&hotkey_count, cnt, __ATOMIC_RELEASE);
             tt_shm_watch_set(4, cnt > 0);

@@ -1009,15 +1009,13 @@ public:
     {
         if (!name || !tt_mem_writable(name, sizeof(BSTR))) return E_POINTER;
         const auto *d = find_priv_by_id(st_->id);
-        *name = bstr_a(d ? d->name : "");
-        return *name ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_bstr(name, bstr_a(d ? d->name : ""));
     }
     HRESULT WINAPI get_DisplayName(BSTR *name) override
     {
         if (!name || !tt_mem_writable(name, sizeof(BSTR))) return E_POINTER;
         const auto *d = find_priv_by_id(st_->id);
-        *name = bstr_a(d ? d->display : "");
-        return *name ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_bstr(name, bstr_a(d ? d->display : ""));
     }
     HRESULT WINAPI get_Identifier(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = st_->id; return S_OK; }
 };
@@ -2205,8 +2203,7 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
         { tt::ScopedLock l(lock_); s = path_; }
-        *v = bstr(s);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_Path(BSTR v) override
     {
@@ -2225,8 +2222,7 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
         { tt::ScopedLock l(lock_); s = relpath_; }
-        *v = bstr(s);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_RelPath(BSTR v) override
     {
@@ -2245,8 +2241,7 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
         { tt::ScopedLock l(lock_); s = server_; }
-        *v = bstr(s);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_Server(BSTR v) override
     {
@@ -2262,8 +2257,7 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
         { tt::ScopedLock l(lock_); s = ns_; }
-        *v = bstr(s);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_Namespace(BSTR v) override
     {
@@ -2283,16 +2277,14 @@ public:
             size_t s = ns_.find_last_of(u'\\');
             if (s != std::u16string::npos) parent = ns_.substr(0, s);
         }
-        *v = bstr(parent);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_bstr(v, bstr(parent));
     }
     HRESULT WINAPI get_DisplayName(BSTR *v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
         { tt::ScopedLock l(lock_); s = u"winmgmts:" + path_; }
-        *v = bstr(s);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_DisplayName(BSTR v) override
     {
@@ -2323,8 +2315,7 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
         { tt::ScopedLock l(lock_); s = cls_; }
-        *v = bstr(s);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_Class(BSTR v) override
     {
@@ -2403,16 +2394,14 @@ public:
     HRESULT WINAPI get_Security_(ISWbemSecurity **s) override
     {
         if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER;
-        *s = new (std::nothrow) SWbemSecurity();
-        return *s ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_com(s, static_cast<ISWbemSecurity *>(new (std::nothrow) SWbemSecurity()));
     }
     HRESULT WINAPI get_Locale(BSTR *v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
         { tt::ScopedLock l(lock_); s = locale_; }
-        *v = bstr(s);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_Locale(BSTR v) override
     {
@@ -2427,8 +2416,7 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
         { tt::ScopedLock l(lock_); s = auth_; }
-        *v = bstr(s);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_Authority(BSTR v) override
     {
@@ -2503,8 +2491,7 @@ static HRESULT build_assoc_wql(BSTR path, BSTR assoc_cls, BSTR res_cls, BSTR res
         const char16_t *s = has_where ? u" SchemaOnly" : u" WHERE SchemaOnly";
         if (!wql_append(q, s, has_where ? 11 : 17)) return E_OUTOFMEMORY;
     }
-    *out_bstr = tt_alloc_bstr(q);
-    return *out_bstr ? S_OK : E_OUTOFMEMORY;
+    return wb_poke_bstr(out_bstr, tt_alloc_bstr(q));
 }
 
 static HRESULT build_refs_wql(BSTR path, BSTR res_cls, BSTR role,
@@ -2543,8 +2530,7 @@ static HRESULT build_refs_wql(BSTR path, BSTR res_cls, BSTR role,
         const char16_t *s = has_where ? u" SchemaOnly" : u" WHERE SchemaOnly";
         if (!wql_append(q, s, has_where ? 11 : 17)) return E_OUTOFMEMORY;
     }
-    *out_bstr = tt_alloc_bstr(q);
-    return *out_bstr ? S_OK : E_OUTOFMEMORY;
+    return wb_poke_bstr(out_bstr, tt_alloc_bstr(q));
 }
 
 static bool invoke_disp_guarded(IDispatch *sink, DISPID id, DISPPARAMS *dp)
@@ -3906,15 +3892,14 @@ public:
         HRESULT hr = en_->Next(timeout_ms, 1, &co, &got);
         if (FAILED(hr)) return hr;
         if (got == 0 || !co) return WBEM_S_TIMEDOUT_;
-        *obj = SWbemObject::create(co, svc_);
+        ISWbemObject *o = SWbemObject::create(co, svc_);
         co->Release();
-        return *obj ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_com(obj, o);
     }
     HRESULT WINAPI get_Security_(ISWbemSecurity **sec) override
     {
         if (!sec || !tt_mem_writable(sec, sizeof(void *))) return E_POINTER;
-        *sec = new (std::nothrow) SWbemSecurity();
-        return *sec ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_com(sec, static_cast<ISWbemSecurity *>(new (std::nothrow) SWbemSecurity()));
     }
 };
 

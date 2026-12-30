@@ -75,7 +75,7 @@ static bool try_push_str(std::vector<std::string> &v, const char *s)
 void tt_wl_clip_set_test_reader(tt_wl_clip_test_read_fn fn) { __atomic_store_n(&clip_test_read_fn, fn, __ATOMIC_RELEASE); }
 static void src_drop(struct wl_data_source *s)
 {
-    for (size_t i = 0; i < clip_srcs.size(); i++) if (clip_srcs[i].s == s) { clip_srcs.erase(clip_srcs.begin() + (long)i); break; }
+    for (size_t i = 0; i < clip_srcs.size(); i++) if (clip_srcs[i].s == s) { clip_srcs[i] = clip_srcs.back(); clip_srcs.pop_back(); break; }
     wl_data_source_destroy(s);
     wl_mark_flush();
 }
@@ -99,7 +99,7 @@ static clip_offer *find_offer(struct wl_data_offer *o)
 static void offer_free(clip_offer *c)
 {
     if (!c) return;
-    for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == c) { clip_offers.erase(clip_offers.begin() + (long)i); break; }
+    for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == c) { clip_offers[i] = clip_offers.back(); clip_offers.pop_back(); break; }
     if (c->offer) { wl_data_offer_destroy(c->offer); wl_mark_flush(); }
     delete c;
 }
@@ -322,7 +322,7 @@ static void dd_drop(void *d, struct wl_data_device *dev)
             dispatch_ole(po);
             return;
         }
-        if (c) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == c) { clip_offers.erase(clip_offers.begin() + (long)i); break; }
+        if (c) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == c) { clip_offers[i] = clip_offers.back(); clip_offers.pop_back(); break; }
         dnd_dropped.push_back({ dnd.id, dnd.offer, c });
         uint32_t sa = c ? c->src_actions : 0;
         HWND target = ole ? ole : dnd.ole;
@@ -358,7 +358,7 @@ static void dd_drop(void *d, struct wl_data_device *dev)
         dispatch_ole(po);
         return;
     }
-    if (j->rec) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == j->rec) { clip_offers.erase(clip_offers.begin() + (long)i); clip_offers.push_back(j->rec); break; }
+    if (j->rec) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == j->rec) { std::swap(clip_offers[i], clip_offers.back()); break; }
     wl_data_offer_receive(dnd.offer, "text/uri-list", p[1]);
     { tt::KeepErrno keep_errno; close(p[1]); }
     dnd.offer = NULL; dnd.target = nullptr;   /* the reader owns the offer now */
@@ -415,7 +415,8 @@ void tt_wl_dnd_finish(uint64_t id, uint32_t action)
     for (size_t i = 0; i < dnd_dropped.size(); i++) {
         if (dnd_dropped[i].id != id) continue;
         dropped_offer d = dnd_dropped[i];
-        dnd_dropped.erase(dnd_dropped.begin() + (long)i);
+        dnd_dropped[i] = dnd_dropped.back();
+        dnd_dropped.pop_back();
         /* finish only for an accepted drop with an action (anything else is a protocol error) */
         if (action && wl_data_offer_get_version(d.offer) >= 3 && d.rec && d.rec->action) wl_data_offer_finish(d.offer);
         wl_data_offer_destroy(d.offer);
@@ -598,7 +599,7 @@ static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_off
     clip_offer *c = NULL;
     if (o) {
         for (size_t i = 0; i < clip_offers.size(); i++)
-            if (clip_offers[i]->offer == o) { c = clip_offers[i]; clip_offers.erase(clip_offers.begin() + (long)i); break; }
+            if (clip_offers[i]->offer == o) { c = clip_offers[i]; clip_offers[i] = clip_offers.back(); clip_offers.pop_back(); break; }
         if (!c && clip_sel && clip_sel->offer == o) c = clip_sel;
     }
     if (clip_sel && clip_sel != c) offer_free(clip_sel);
@@ -675,13 +676,18 @@ void tt_wl::clip_confirm_locked(uint32_t gen)
     if (gen <= clip_conf_gen || !r) return;
     r->confirmed = true; clip_conf_gen = gen; clip_conf_lost = false;
     struct wl_data_source *keep = r->s;
-    for (size_t i = 0; i < clip_srcs.size();) {
-        if (clip_srcs[i].gen >= gen) { i++; continue; }
+    size_t w = 0;
+    for (size_t i = 0; i < clip_srcs.size(); i++) {
+        if (clip_srcs[i].gen >= gen) {
+            if (w != i) clip_srcs[w] = clip_srcs[i];
+            w++;
+            continue;
+        }
         if (clip_srcs[i].s == clip_over) clip_over = keep;
         wl_data_source_destroy(clip_srcs[i].s);
         wl_mark_flush();
-        clip_srcs.erase(clip_srcs.begin() + (long)i);
     }
+    clip_srcs.resize(w);
 }
 /* the compositor has processed the set of source gen: with the focus and no selection event naming it, it was
  * refused (a serial not newer than the selection's). A refused one that is superseded goes; one that is still
@@ -933,7 +939,7 @@ int tt_wl_h14a_clip_test(void)
     uint32_t a2 = rec->action;
     tt_wl_lock();
     for (size_t i = 0; i < dnd_dropped.size(); i++)
-        if (dnd_dropped[i].offer == fake_offer) { dnd_dropped.erase(dnd_dropped.begin() + (long)i); break; }
+        if (dnd_dropped[i].offer == fake_offer) { dnd_dropped[i] = dnd_dropped.back(); dnd_dropped.pop_back(); break; }
     tt_wl_unlock();
     delete rec;
     return (a1 == 2 && a2 == 0) ? 1 : 0;
@@ -1484,7 +1490,7 @@ int tt_wl_clip_paste_test(int which)
                     bool offers_ok = (clip_offers.size() == offers0 + 1);
                     bool drop_ok = (dnd_dropped.size() == drop0);
                     for (size_t i = 0; i < clip_offers.size(); i++)
-                        if (clip_offers[i] == rec) { clip_offers.erase(clip_offers.begin() + (long)i); break; }
+                        if (clip_offers[i] == rec) { clip_offers[i] = clip_offers.back(); clip_offers.pop_back(); break; }
                     tt_wl_unlock();
                     delete rec;
                     if (mimes_empty && offers_ok && drop_ok && h14 == 0 && cs_clean) mask |= 1 << 2;

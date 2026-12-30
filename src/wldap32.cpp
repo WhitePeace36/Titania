@@ -6419,8 +6419,10 @@ static CDECL ULONG tt_ldap_ufn2dnA(char *ufn, char **dn)
     bool ok = true;
     std::string u = acp_to_utf8_safe(ufn, &ok);
     if (!ok) return LDAP_PARAM_ERROR;
-    *dn = utf8_to_acp_tracked(ufn_to_dn_utf8(u));
-    return *dn ? LDAP_SUCCESS : LDAP_NO_MEMORY;
+    char *res = utf8_to_acp_tracked(ufn_to_dn_utf8(u));
+    if (!res) return LDAP_NO_MEMORY;
+    if (!tt_probe_poke_copy(dn, &res, sizeof(res))) { tt_ldap_memfreeA(res); return LDAP_PARAM_ERROR; }
+    return LDAP_SUCCESS;
 }
 
 static CDECL ULONG tt_ldap_ufn2dnW(WCHAR *ufn, WCHAR **dn)
@@ -6431,8 +6433,10 @@ static CDECL ULONG tt_ldap_ufn2dnW(WCHAR *ufn, WCHAR **dn)
     bool ok = true;
     std::string u = wide_to_utf8_safe(ufn, &ok);
     if (!ok) return LDAP_PARAM_ERROR;
-    *dn = utf8_to_wide_tracked(ufn_to_dn_utf8(u));
-    return *dn ? LDAP_SUCCESS : LDAP_NO_MEMORY;
+    WCHAR *res = utf8_to_wide_tracked(ufn_to_dn_utf8(u));
+    if (!res) return LDAP_NO_MEMORY;
+    if (!tt_probe_poke_copy(dn, &res, sizeof(res))) { tt_ldap_memfreeW(res); return LDAP_PARAM_ERROR; }
+    return LDAP_SUCCESS;
 }
 
 static CDECL ULONG tt_ldap_escape_filter_elementA(char *src, ULONG srclen, char *dst, ULONG dstlen)
@@ -6520,8 +6524,10 @@ static CDECL ULONG tt_ldap_create_page_controlA(LDAP_ *ld, ULONG page_size, BERV
     if (!s || !probe_write(ctrl, sizeof(*ctrl))) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     std::vector<uint8_t> val;
     if (!encode_page_control_val(page_size, cookie, val)) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    *ctrl = make_control_a(OID_PAGED_RESULT, val, is_crit);
-    return *ctrl ? LDAP_SUCCESS : LDAP_NO_MEMORY;
+    LDAPControlA_ *c = make_control_a(OID_PAGED_RESULT, val, is_crit);
+    if (!c) return LDAP_NO_MEMORY;
+    if (!tt_probe_poke_copy(ctrl, &c, sizeof(c))) { tt_ldap_control_freeA(c); set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    return LDAP_SUCCESS;
 }
 
 static CDECL ULONG tt_ldap_create_page_controlW(LDAP_ *ld, ULONG page_size, BERVAL_ *cookie, UCHAR is_crit, LDAPControlW_ **ctrl)
@@ -6530,8 +6536,10 @@ static CDECL ULONG tt_ldap_create_page_controlW(LDAP_ *ld, ULONG page_size, BERV
     if (!s || !probe_write(ctrl, sizeof(*ctrl))) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     std::vector<uint8_t> val;
     if (!encode_page_control_val(page_size, cookie, val)) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    *ctrl = make_control_w(OID_PAGED_RESULT, val, is_crit);
-    return *ctrl ? LDAP_SUCCESS : LDAP_NO_MEMORY;
+    LDAPControlW_ *c = make_control_w(OID_PAGED_RESULT, val, is_crit);
+    if (!c) return LDAP_NO_MEMORY;
+    if (!tt_probe_poke_copy(ctrl, &c, sizeof(c))) { tt_ldap_control_freeW(c); set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    return LDAP_SUCCESS;
 }
 
 static ULONG parse_page_control_val(const uint8_t *data, size_t len, ULONG *total_count, BERVAL_ **cookie)
@@ -6838,8 +6846,10 @@ static CDECL INT tt_ldap_create_vlv_controlA(LDAP_ *ld, LDAPVLVInfo_ *info, UCHA
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return (INT)LDAP_PARAM_ERROR;
     }
-    *ctrl = make_control_a(OID_VLV_REQ, val, is_crit);
-    return *ctrl ? (INT)LDAP_SUCCESS : (INT)LDAP_NO_MEMORY;
+    LDAPControlA_ *c = make_control_a(OID_VLV_REQ, val, is_crit);
+    if (!c) return (INT)LDAP_NO_MEMORY;
+    if (!tt_probe_poke_copy(ctrl, &c, sizeof(c))) { tt_ldap_control_freeA(c); set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return (INT)LDAP_PARAM_ERROR; }
+    return (INT)LDAP_SUCCESS;
 }
 
 static CDECL INT tt_ldap_create_vlv_controlW(LDAP_ *ld, LDAPVLVInfo_ *info, UCHAR is_crit, LDAPControlW_ **ctrl)
@@ -6850,8 +6860,10 @@ static CDECL INT tt_ldap_create_vlv_controlW(LDAP_ *ld, LDAPVLVInfo_ *info, UCHA
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return (INT)LDAP_PARAM_ERROR;
     }
-    *ctrl = make_control_w(OID_VLV_REQ, val, is_crit);
-    return *ctrl ? (INT)LDAP_SUCCESS : (INT)LDAP_NO_MEMORY;
+    LDAPControlW_ *c = make_control_w(OID_VLV_REQ, val, is_crit);
+    if (!c) return (INT)LDAP_NO_MEMORY;
+    if (!tt_probe_poke_copy(ctrl, &c, sizeof(c))) { tt_ldap_control_freeW(c); set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return (INT)LDAP_PARAM_ERROR; }
+    return (INT)LDAP_SUCCESS;
 }
 
 static INT parse_vlv_val(const uint8_t *data, size_t len, ULONG *target_pos, ULONG *list_count, BERVAL_ **context, INT *errcode)
