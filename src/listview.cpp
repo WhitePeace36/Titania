@@ -1566,17 +1566,27 @@ int insert_item(listview *v, const LVITEMW_ *li_in, bool ansi)
             v->od_count = n + 1;
         } else {
             od_split(v, at);
-            std::map<int, UINT> shifted;
-            auto push = [&](int k, UINT val) {
-                if (shifted.empty() || shifted.rbegin()->second != val) shifted.emplace_hint(shifted.end(), k, val);
-            };
-            bool inserted = false;
-            for (const auto &kv : v->od_state) {
-                if (!inserted && kv.first >= at) { push(at, ist); inserted = true; }
-                push(kv.first >= at ? kv.first + 1 : kv.first, kv.second);
+            for (auto it = v->od_state.end(); it != v->od_state.begin(); ) {
+                --it;
+                if (it->first < at) break;
+                auto next_it = std::next(it);
+                auto nh = v->od_state.extract(it);
+                nh.key() += 1;
+                it = v->od_state.insert(next_it, std::move(nh));
             }
-            if (!inserted) push(at, ist);
-            v->od_state.swap(shifted);
+            auto next = v->od_state.lower_bound(at);
+            bool same_prev = (next != v->od_state.begin() && std::prev(next)->second == ist);
+            bool same_next = (next != v->od_state.end() && next->second == ist);
+            if (same_prev && same_next) {
+                v->od_state.erase(next);
+            } else if (!same_prev && same_next) {
+                auto next_it = std::next(next);
+                auto nh = v->od_state.extract(next);
+                nh.key() = at;
+                v->od_state.insert(next_it, std::move(nh));
+            } else if (!same_prev && !same_next) {
+                v->od_state.emplace_hint(next, at, ist);
+            }
             v->od_count = n + 1;
         }
         v->cached_list_cx = -1;
@@ -1619,15 +1629,17 @@ int insert_item(listview *v, const LVITEMW_ *li_in, bool ansi)
         at = (int)(pos - v->items.begin());
     }
     it.id = v->next_item_id++;
-    v->items.insert(v->items.begin() + at, it);
+    bool it_cb = it.cb;
+    LPARAM it_lp = it.lparam;
+    v->items.insert(v->items.begin() + at, std::move(it));
     v->gl_dirty = true;
     if (v->cached_list_cx == -2) v->cached_list_cx = -1;   /* inserted while list_col_width measures */
     if (v->cached_list_cx >= 0) {
         int vw = view(v);
-        if (!v->redraw || (vw != LV_LIST && vw != LV_SMALLICON) || it.cb || (at < 2000 && v->items.size() > 2000)) v->cached_list_cx = -1;
+        if (!v->redraw || (vw != LV_LIST && vw != LV_SMALLICON) || it_cb || (at < 2000 && v->items.size() > 2000)) v->cached_list_cx = -1;
         else if (at < 2000) {
             int min_w = std::max(6 * lv_font_height(v) + 12, 100);
-            int cw = std::max(string_width(v->hwnd, v->font, it.text) + small_w(v) + state_w(v) + 12, min_w);
+            int cw = std::max(string_width(v->hwnd, v->font, v->items[(size_t)at].text) + small_w(v) + state_w(v) + 12, min_w);
             if (cw > v->cached_list_cx) v->cached_list_cx = cw;
         }
     }
@@ -1636,7 +1648,7 @@ int insert_item(listview *v, const LVITEMW_ *li_in, bool ansi)
         set_state(v, at, st, st & (LVIS_SELECTED | LVIS_FOCUSED));
         if (v->dead) return at;
     }
-    NMLISTVIEW_ nm = {}; nm.iItem = at; nm.lParam = it.lparam;
+    NMLISTVIEW_ nm = {}; nm.iItem = at; nm.lParam = it_lp;
     lv_notify(v, &nm, LVN_INSERTITEM);
     if (v->dead) return at;
     hd_winevent(v->hwnd, 0x8000 /* EVENT_OBJECT_CREATE */, at + 1);
@@ -1662,13 +1674,18 @@ bool delete_item(listview *v, int i)
         } else {
             od_split(v, i);
             if (i + 1 < v->od_count) od_split(v, i + 1);
-            std::map<int, UINT> shifted;
-            for (const auto &kv : v->od_state) {
-                if (kv.first == i) continue;
-                int nk = kv.first > i ? kv.first - 1 : kv.first;
-                if (shifted.empty() || shifted.rbegin()->second != kv.second) shifted.emplace_hint(shifted.end(), nk, kv.second);
+            auto it = v->od_state.find(i);
+            if (it != v->od_state.end()) it = v->od_state.erase(it);
+            else it = v->od_state.lower_bound(i);
+            if (it != v->od_state.begin() && it != v->od_state.end() && std::prev(it)->second == it->second)
+                it = v->od_state.erase(it);
+            while (it != v->od_state.end()) {
+                auto next_it = std::next(it);
+                auto nh = v->od_state.extract(it);
+                nh.key() -= 1;
+                v->od_state.insert(next_it, std::move(nh));
+                it = next_it;
             }
-            v->od_state.swap(shifted);
             v->od_count--;
         }
     }

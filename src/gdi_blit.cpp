@@ -121,12 +121,60 @@ static void mf_fill_rects(gdi_dc *dc, HGDIOBJ hb, const RECT *r, int n)
     if (temp) tt_DeleteObject(temp);
 }
 static inline LONG wrap_sub(LONG a, LONG b) { return (LONG)((ULONG)a - (ULONG)b); }
-/* user32's rectangle calls read the rectangle themselves: NULL or unreadable, it is the program's access violation (sweep112,
- * gdiptr.FillRect.rect), here before the lock. FillRect and InvertRect take the corners in any order, metafiles get the signed
- * size; FrameRect wants them ordered in logical units, old-style metafiles take none (sweep121, meta.*Rect) */
-WINAPI int tt_gdi::tt_FillRect(HDC h, const RECT *r, HGDIOBJ hb)
+static inline __attribute__((always_inline)) bool is_fast_32bpp_memdc(const gdi_dc *dc)
 {
-    const RECT rc = rect_arg(r);
+    const gdi_bitmap *b = dc->surface;
+    return !dc->track_bounds && !dc->visrgn && !dc->s.clip && !dc->s.meta &&
+           dc->origin.x == 0 && dc->origin.y == 0 &&
+           !(dc->s.layout & 1u) && dc->s.mapmode == 1 &&
+           dc->s.wnd_org.x == 0 && dc->s.wnd_org.y == 0 &&
+           dc->s.vp_org.x == 0 && dc->s.vp_org.y == 0 &&
+           dc->s.wnd_ext.cx == 1 && dc->s.wnd_ext.cy == 1 &&
+           dc->s.vp_ext.cx == 1 && dc->s.vp_ext.cy == 1 &&
+           dc->s.world.m11 == 1.0 && dc->s.world.m22 == 1.0 &&
+           dc->s.world.m12 == 0.0 && dc->s.world.m21 == 0.0 &&
+           dc->s.world.dx == 0.0 && dc->s.world.dy == 0.0 &&
+           b && b->bpp == 32 && !b->bitfields && !(b->pitch & 3) &&
+           b->top != nullptr && b->w > 0 && b->h > 0 &&
+           dc->vis.left == 0 && dc->vis.top == 0 &&
+           dc->vis.right == b->w && dc->vis.bottom == b->h;
+}
+static inline __attribute__((always_inline)) uint32_t fast_rgb_px(COLORREF c)
+{
+    return ((c & 0xFFu) << 16) | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
+}
+static inline __attribute__((always_inline)) bool fast_solid_brush_px(const gdi_dc *dc, HGDIOBJ hb, uint32_t *px, bool *is_null)
+{
+    gdi_brush *b = static_cast<gdi_brush *>(gdi_get_shared(hb, G_BRUSH));
+    if (!b) return false;
+    if (b->style == 1 /* BS_NULL */) { *is_null = true; return true; }
+    COLORREF c;
+    if (b->handle == stock[18]) c = dc->s.dc_brush;
+    else if (b->style == 0) c = b->color;
+    else return false;
+    uint32_t hi = c >> 24;
+    if (hi != 0x00u && hi != 0x02u) return false;
+    *is_null = false;
+    *px = fast_rgb_px(c);
+    return true;
+}
+static inline __attribute__((always_inline)) void fast_fill_rect32(gdi_bitmap *b, int64_t x0, int64_t y0, int64_t x1, int64_t y1, uint32_t px)
+{
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > b->w) x1 = b->w;
+    if (y1 > b->h) y1 = b->h;
+    if (x0 >= x1 || y0 >= y1) return;
+    int64_t cnt = x1 - x0;
+    uint8_t *row = b->top + y0 * (int64_t)b->pitch + x0 * 4;
+    for (int64_t y = y0; y < y1; y++, row += b->pitch) {
+        uint32_t *p = (uint32_t *)row;
+        for (int64_t i = 0; i < cnt; i++) p[i] = px;
+    }
+}
+static WINAPI __attribute__((noinline, cold)) int fill_rect_slow(HDC h, LONG l, LONG t, LONG r, LONG b, HGDIOBJ hb)
+{
+    const RECT rc = { l, t, r, b };
     {
         memdc_shared_lock ml(h);
         if (gdi_dc *dc = ml.dc) {
@@ -165,6 +213,36 @@ WINAPI int tt_gdi::tt_FillRect(HDC h, const RECT *r, HGDIOBJ hb)
     if (!paint_for_brush(dc, hb, &p)) return 1;
     fill_rect_with(dc, &rc, &p, true);
     return 1;
+}
+/* user32's rectangle calls read the rectangle themselves: NULL or unreadable, it is the program's access violation (sweep112,
+ * gdiptr.FillRect.rect), here before the lock. FillRect and InvertRect take the corners in any order, metafiles get the signed
+ * size; FrameRect wants them ordered in logical units, old-style metafiles take none (sweep121, meta.*Rect) */
+WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+int tt_gdi::tt_FillRect(HDC h, const RECT *r, HGDIOBJ hb)
+{
+    const RECT rc = rect_arg(r);
+    if (__builtin_expect((uintptr_t)hb > 31 || hb == nullptr, 1)) {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (is_fast_32bpp_memdc(dc)) {
+                gdi_obj *cur = gdi_get_shared(dc->s.brush);
+                gdi_obj *nb = hb ? gdi_get_shared(hb, G_BRUSH) : nullptr;
+                uint32_t px = 0; bool is_null = false;
+                if (!(cur && cur->doomed && nb && nb != cur) &&
+                    fast_solid_brush_px(dc, hb ? hb : dc->s.brush, &px, &is_null)) {
+                    if (!is_null) {
+                        int64_t x0 = rc.left < rc.right ? rc.left : rc.right;
+                        int64_t x1 = rc.left < rc.right ? rc.right : rc.left;
+                        int64_t y0 = rc.top < rc.bottom ? rc.top : rc.bottom;
+                        int64_t y1 = rc.top < rc.bottom ? rc.bottom : rc.top;
+                        fast_fill_rect32(dc->surface, x0, y0, x1, y1, px);
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+    return fill_rect_slow(h, rc.left, rc.top, rc.right, rc.bottom, hb);
 }
 WINAPI int tt_gdi::tt_FrameRect(HDC h, const RECT *r, HGDIOBJ hb)
 {
@@ -927,7 +1005,7 @@ src_info tt_gdi::dib_source(gdi_dc *dc, const gdi_bitmap *view)
     si.src_bk = bitmap_repr(view, gdi_dc_pixel(dc, dc->s.bk, false));
     return si;
 }
-static WINAPI BOOL tt_PatBlt(HDC h, int x, int y, int w, int hh, DWORD rop)
+static WINAPI __attribute__((noinline, cold)) BOOL patblt_slow(HDC h, int x, int y, int w, int hh, DWORD rop)
 {
     if (!rop_uses_src(rop)) {
         memdc_shared_lock ml(h);
@@ -941,6 +1019,45 @@ static WINAPI BOOL tt_PatBlt(HDC h, int x, int y, int w, int hh, DWORD rop)
     if (rop_uses_src(rop)) return FALSE;   /* Win11 26100 (S120-GSA-15): preserves LastError */
     if (dc->mf) { tt_mf_patblt(dc, x, y, w, hh, rop); return TRUE; }
     return blit(dc, x, y, w, hh, nullptr, 0, 0, 0, 0, rop, 0);
+}
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+BOOL tt_PatBlt(HDC h, int x, int y, int w, int hh, DWORD rop)
+{
+    uint8_t r8 = (uint8_t)(rop >> 16);
+    if (w >= 0 && hh >= 0 && (r8 == 0xF0u || r8 == 0x00u || r8 == 0xFFu || r8 == 0x55u)) {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (is_fast_32bpp_memdc(dc)) {
+                int64_t x0 = x, y0 = y, x1 = (int64_t)x + w, y1 = (int64_t)y + hh;
+                if (r8 == 0x00u || r8 == 0xFFu) {
+                    fast_fill_rect32(dc->surface, x0, y0, x1, y1, r8 == 0xFFu ? 0xFFFFFFFFu : 0u);
+                    return TRUE;
+                }
+                if (r8 == 0x55u) {
+                    gdi_bitmap *b = dc->surface;
+                    if (x0 < 0) x0 = 0;
+                    if (y0 < 0) y0 = 0;
+                    if (x1 > b->w) x1 = b->w;
+                    if (y1 > b->h) y1 = b->h;
+                    if (x0 < x1 && y0 < y1) {
+                        int64_t cnt = x1 - x0;
+                        uint8_t *row = b->top + y0 * (int64_t)b->pitch + x0 * 4;
+                        for (int64_t yy = y0; yy < y1; yy++, row += b->pitch) {
+                            uint32_t *p = (uint32_t *)row;
+                            for (int64_t i = 0; i < cnt; i++) p[i] = ~p[i];
+                        }
+                    }
+                    return TRUE;
+                }
+                uint32_t px = 0; bool is_null = false;
+                if (fast_solid_brush_px(dc, dc->s.brush, &px, &is_null)) {
+                    fast_fill_rect32(dc->surface, x0, y0, x1, y1, is_null ? 0u : px);
+                    return TRUE;
+                }
+            }
+        }
+    }
+    return patblt_slow(h, x, y, w, hh, rop);
 }
 static BOOL stretchblt_nosrc(gdi_dc *dc, int x, int y, int w, int h, DWORD rop)
 {
@@ -976,7 +1093,8 @@ static BOOL stretchblt_src(gdi_dc *dc, int x, int y, int w, int h, gdi_dc *sdc, 
     if (sdc->s.layout & 1 /* LAYOUT_RTL */) { ax += 1.0; bx += 1.0; }
     return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch, true);
 }
-static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, DWORD rop)
+static inline __attribute__((always_inline)) bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy);
+static WINAPI __attribute__((noinline, cold)) BOOL stretchblt_slow(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, DWORD rop)
 {
     if (!rop_uses_src(rop)) {
         memdc_shared_lock ml(hd);
@@ -1012,6 +1130,15 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
     BOOL r = stretchblt_src(dc, x, y, w, h, sdc, sx, sy, sw, sh, rop);
     if (r) present.arm(gdi_get_dc_locked(hd));
     return r;
+}
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, DWORD rop)
+{
+    if (__builtin_expect(((uint8_t)(rop >> 16)) == 0xCCu && w == sw && h == sh && w > 0 && h > 0 &&
+                         w < 0x7FFFFFF && h < 0x7FFFFFF && !(rop & 0xC0000000u), 1)) {
+        if (bitblt_fast_srccopy(hd, x, y, w, h, hs, sx, sy)) return TRUE;
+    }
+    return stretchblt_slow(hd, x, y, w, h, hs, sx, sy, sw, sh, rop);
 }
 static inline __attribute__((always_inline)) void blt_copy_0xmm(void *dst, const void *src, size_t n)
 {
@@ -1549,7 +1676,7 @@ static BOOL alphablend_core(gdi_dc *dc, gdi_dc *sdc, HDC hs, int x, int y, int w
     else gdi_end(dc, &area);
     return TRUE;
 }
-static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, BLENDFUNCTION_ bf)
+static WINAPI __attribute__((noinline, cold)) BOOL alphablend_slow(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, BLENDFUNCTION_ bf)
 {
     {
         memdc_shared_pair mp(hd, hs);
@@ -1566,6 +1693,82 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
     BOOL r = alphablend_core(dc, sdc, hs, x, y, w, h, sx, sy, sw, sh, bf);
     if (r) present.arm(gdi_get_dc_locked(hd));
     return r;
+}
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, BLENDFUNCTION_ bf)
+{
+    if (__builtin_expect(bf.BlendOp == 0 && bf.BlendFlags == 0 && (bf.AlphaFormat == 0 || bf.AlphaFormat == 1) &&
+                         w > 0 && h > 0 && w == sw && h == sh && sx >= 0 && sy >= 0, 1)) {
+        memdc_shared_pair mp(hd, hs);
+        if (mp.dc && mp.sdc && mp.dc != mp.sdc &&
+            is_fast_32bpp_memdc(mp.dc) && is_fast_32bpp_memdc(mp.sdc) && mp.dc->surface != mp.sdc->surface) {
+            gdi_bitmap *db = mp.dc->surface, *sb = mp.sdc->surface;
+            if ((int64_t)sx + sw <= sb->w && (int64_t)sy + sh <= sb->h) {
+                uint32_t ca = bf.SourceConstantAlpha;
+                if (ca == 0) return TRUE;
+                int64_t a0 = x > 0 ? x : 0, b0 = y > 0 ? y : 0;
+                int64_t a1 = (int64_t)x + w < db->w ? (int64_t)x + w : db->w;
+                int64_t b1 = (int64_t)y + h < db->h ? (int64_t)y + h : db->h;
+                if (a0 >= a1 || b0 >= b1) return TRUE;
+                int64_t cnt = a1 - a0;
+                bool per_pixel = bf.AlphaFormat != 0;
+                for (int64_t yy = b0; yy < b1; yy++) {
+                    uint32_t *row = (uint32_t *)(db->top + yy * (int64_t)db->pitch) + a0;
+                    const uint32_t *sr = (const uint32_t *)(sb->top + ((int64_t)sy + (yy - y)) * (int64_t)sb->pitch) + ((int64_t)sx + (a0 - x));
+                    if (!per_pixel) {
+                        if (ca == 255u) {
+                            blt_copy_0xmm(row, sr, (size_t)cnt * 4u);
+                        } else {
+                            const uint32_t ica = 255u - ca;
+                            for (int64_t k = 0; k < cnt; k++) {
+                                uint32_t S = sr[k], D = row[k];
+                                uint32_t rb = (S & 0x00FF00FFu) * ca + (D & 0x00FF00FFu) * ica + 0x00800080u;
+                                rb = ((rb + ((rb >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+                                uint32_t ag = ((S >> 8) & 0x00FF00FFu) * ca + ((D >> 8) & 0x00FF00FFu) * ica + 0x00800080u;
+                                ag = (ag + ((ag >> 8) & 0x00FF00FFu)) & 0xFF00FF00u;
+                                row[k] = rb | ag;
+                            }
+                        }
+                    } else if (ca == 255u) {
+                        for (int64_t k = 0; k < cnt; k++) {
+                            uint32_t S = sr[k];
+                            if (!S) continue;
+                            uint32_t sa = S >> 24;
+                            if (sa == 255u) { row[k] = S; continue; }
+                            uint32_t inv = 255u - sa, D = row[k];
+                            uint32_t drb = swar_div255_pair((D & 0x00FF00FFu) * inv);
+                            uint32_t dag = swar_div255_pair(((D >> 8) & 0x00FF00FFu) * inv);
+                            uint32_t b0c = (S & 0xFFu) + (drb & 0xFFu);
+                            uint32_t g0c = ((S >> 8) & 0xFFu) + (dag & 0xFFu);
+                            uint32_t r0c = ((S >> 16) & 0xFFu) + (drb >> 16);
+                            uint32_t a0c = sa + (dag >> 16);
+                            row[k] = (b0c > 255u ? 255u : b0c) | ((g0c > 255u ? 255u : g0c) << 8) |
+                                     ((r0c > 255u ? 255u : r0c) << 16) | ((a0c > 255u ? 255u : a0c) << 24);
+                        }
+                    } else {
+                        for (int64_t k = 0; k < cnt; k++) {
+                            uint32_t S = sr[k];
+                            if (!S) continue;
+                            uint32_t sa = div255_round((S >> 24) * ca);
+                            uint32_t inv = 255u - sa, D = row[k];
+                            uint32_t srb = swar_div255_pair((S & 0x00FF00FFu) * ca);
+                            uint32_t sag = swar_div255_pair(((S >> 8) & 0x00FF00FFu) * ca);
+                            uint32_t drb = swar_div255_pair((D & 0x00FF00FFu) * inv);
+                            uint32_t dag = swar_div255_pair(((D >> 8) & 0x00FF00FFu) * inv);
+                            uint32_t b0c = (srb & 0xFFu) + (drb & 0xFFu);
+                            uint32_t g0c = (sag & 0xFFu) + (dag & 0xFFu);
+                            uint32_t r0c = (srb >> 16) + (drb >> 16);
+                            uint32_t a0c = (sag >> 16) + (dag >> 16);
+                            row[k] = (b0c > 255u ? 255u : b0c) | ((g0c > 255u ? 255u : g0c) << 8) |
+                                     ((r0c > 255u ? 255u : r0c) << 16) | ((a0c > 255u ? 255u : a0c) << 24);
+                        }
+                    }
+                }
+                return TRUE;
+            }
+        }
+    }
+    return alphablend_slow(hd, x, y, w, h, hs, sx, sy, sw, sh, bf);
 }
 static BOOL transparentblt_core(gdi_dc *dc, gdi_dc *sdc, HDC hs, int x, int y, int w, int h, int sx, int sy, int sw, int sh, UINT key)
 {
@@ -1629,7 +1832,7 @@ static BOOL transparentblt_core(gdi_dc *dc, gdi_dc *sdc, HDC hs, int x, int y, i
     else gdi_end(dc, &area);
     return TRUE;
 }
-static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, UINT key)
+static WINAPI __attribute__((noinline, cold)) BOOL transparentblt_slow(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, UINT key)
 {
     {
         memdc_shared_pair mp(hd, hs);
@@ -1643,6 +1846,35 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     BOOL r = transparentblt_core(dc, sdc, hs, x, y, w, h, sx, sy, sw, sh, key);
     if (r) present.arm(gdi_get_dc_locked(hd));
     return r;
+}
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, UINT key)
+{
+    if (__builtin_expect(w > 0 && h > 0 && w == sw && h == sh && sx >= 0 && sy >= 0, 1)) {
+        memdc_shared_pair mp(hd, hs);
+        if (mp.dc && mp.sdc && mp.dc != mp.sdc &&
+            is_fast_32bpp_memdc(mp.dc) && is_fast_32bpp_memdc(mp.sdc) && mp.dc->surface != mp.sdc->surface) {
+            gdi_bitmap *db = mp.dc->surface, *sb = mp.sdc->surface;
+            if ((int64_t)sx + sw <= sb->w && (int64_t)sy + sh <= sb->h) {
+                int64_t a0 = x > 0 ? x : 0, b0 = y > 0 ? y : 0;
+                int64_t a1 = (int64_t)x + w < db->w ? (int64_t)x + w : db->w;
+                int64_t b1 = (int64_t)y + h < db->h ? (int64_t)y + h : db->h;
+                if (a0 >= a1 || b0 >= b1) return TRUE;
+                int64_t cnt = a1 - a0;
+                uint32_t k = (key >> 24) == 0x01u ? 0u : fast_rgb_px(key);
+                for (int64_t yy = b0; yy < b1; yy++) {
+                    uint32_t *drow = (uint32_t *)(db->top + yy * (int64_t)db->pitch) + a0;
+                    const uint32_t *sr = (const uint32_t *)(sb->top + ((int64_t)sy + (yy - y)) * (int64_t)sb->pitch) + ((int64_t)sx + (a0 - x));
+                    for (int64_t idx = 0; idx < cnt; idx++) {
+                        uint32_t S = sr[idx] & 0xFFFFFFu;
+                        if (S != k) drow[idx] = S;
+                    }
+                }
+                return TRUE;
+            }
+        }
+    }
+    return transparentblt_slow(hd, x, y, w, h, hs, sx, sy, sw, sh, key);
 }
 
 /* ---- GradientFill: Windows' interpolation (16-bit colours, truncated), rectangles and triangles in device space */

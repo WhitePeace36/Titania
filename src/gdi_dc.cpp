@@ -1239,7 +1239,7 @@ static WINAPI TT_NOSP BOOL tt_GetDCOrgEx(HDC h, POINT *p)
 }
 
 /* ---- coordinates */
-static void mapping_s(const gdi_dcstate &s, const RECT &vis, double *sx, double *sy, double *ox, double *oy)
+static inline __attribute__((always_inline)) void mapping_s(const gdi_dcstate &s, const RECT &vis, double *sx, double *sy, double *ox, double *oy)
 {
     double sx0 = s.wnd_ext.cx ? (double)s.vp_ext.cx / s.wnd_ext.cx : 1;
     double sy0 = s.wnd_ext.cy ? (double)s.vp_ext.cy / s.wnd_ext.cy : 1;
@@ -1791,7 +1791,7 @@ static WINAPI BOOL tt_ScaleWindowExtEx(HDC h, int xn, int xd, int yn, int yd, SI
     dc_fast_publish(dc);
     return TRUE;
 }
-static WINAPI BOOL tt_GetWorldTransform(HDC h, XFORM_ *x)
+static WINAPI TT_NOSP BOOL tt_GetWorldTransform(HDC h, XFORM_ *x)
 {
     if (!x || !tt_mem_writable(x, sizeof *x)) return FALSE;
     gdi_xform w;
@@ -1804,7 +1804,7 @@ static WINAPI BOOL tt_GetWorldTransform(HDC h, XFORM_ *x)
 }
 /* GetTransform (undocumented, used by gdiplus): 0x203 world-to-page, 0x304 page-to-device, 0x204 world-to-device,
  * 0x402 device-to-world (the inverse of 0x204) */
-static WINAPI BOOL tt_GetTransform(HDC h, DWORD which, XFORM_ *x)
+static WINAPI TT_NOSP BOOL tt_GetTransform(HDC h, DWORD which, XFORM_ *x)
 {
     if (!x || !tt_mem_writable(x, sizeof *x)) return FALSE;
     gdi_dcstate st; RECT vis;
@@ -1859,8 +1859,8 @@ static WINAPI BOOL tt_SetWorldTransform(HDC h, const XFORM_ *x)
     return TRUE;
 }
 /* an offset term: a zero offset adds nothing, even through an INF/NaN factor (Win11 CombineTransform) */
-static double off_term(double d, double m) { return d ? d * m : 0; }
-static gdi_xform mul(const gdi_xform &a, const gdi_xform &b)   /* a then b */
+static inline double off_term(double d, double m) { return d ? d * m : 0; }
+static inline gdi_xform mul(const gdi_xform &a, const gdi_xform &b)   /* a then b */
 {
     gdi_xform r;
     if (!a.m12 && !a.m21 && !b.m12 && !b.m21) {   /* two scales: Windows' fast path, the off-diagonal stays +0 */
@@ -1891,12 +1891,13 @@ static WINAPI BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
     if (dc->mf && dc->type == G_ENHMETADC) tt_mf_xform(dc, f, mode, true);
     return TRUE;
 }
-static WINAPI BOOL tt_CombineTransform(XFORM_ *out, const XFORM_ *a, const XFORM_ *b)
+static WINAPI TT_NOSP BOOL tt_CombineTransform(XFORM_ *out, const XFORM_ *a, const XFORM_ *b)
 {
     if (!out || !a || !b || !tt_mem_writable(out, sizeof *out) || !tt_mem_readable(a, sizeof *a) || !tt_mem_readable(b, sizeof *b)) return FALSE;
+    XFORM_ sa = *a, sb = *b;
     /* Win11 (x64 and WOW64) fails a first offset of 2^32 or more; the second one and the matrix are not limited */
-    if (std::fabs(a->eDx) >= 4294967296.0 || std::fabs(a->eDy) >= 4294967296.0) return FALSE;
-    gdi_xform r = mul({ a->eM11, a->eM12, a->eM21, a->eM22, a->eDx, a->eDy }, { b->eM11, b->eM12, b->eM21, b->eM22, b->eDx, b->eDy });
+    if (std::fabs((double)sa.eDx) >= 4294967296.0 || std::fabs((double)sa.eDy) >= 4294967296.0) return FALSE;
+    gdi_xform r = mul({ sa.eM11, sa.eM12, sa.eM21, sa.eM22, sa.eDx, sa.eDy }, { sb.eM11, sb.eM12, sb.eM21, sb.eM22, sb.eDx, sb.eDy });
     *out = { (float)r.m11, (float)r.m12, (float)r.m21, (float)r.m22, (float)r.dx, (float)r.dy };
     return TRUE;
 }
@@ -2601,7 +2602,7 @@ static WINAPI TT_NOSP HGDIOBJ tt_SelectPalette(HDC h, HGDIOBJ pal, BOOL bg)
     }
     return select_palette_slow(h, pal, bg);
 }
-static WINAPI UINT tt_RealizePalette(HDC h)
+static WINAPI __attribute__((noinline, cold)) UINT realize_palette_mf(HDC h)
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
@@ -2610,27 +2611,57 @@ static WINAPI UINT tt_RealizePalette(HDC h)
         if (dc->type == G_METADC || dc->s.palette != stock[15]) tt_mf_realize_palette(dc);
         return dc->type == G_METADC ? 1u : 0u;
     }
-    return 0;   /* 32 bpp: nothing to realise */
+    return 0;
+}
+static WINAPI TT_NOSP UINT tt_RealizePalette(HDC h)
+{
+    bool is_mf = false;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc) return (UINT)-1;
+        is_mf = (r.dc->mf != nullptr);
+    }
+    return __builtin_expect(is_mf, 0) ? realize_palette_mf(h) : 0u;   /* 32 bpp: nothing to realise */
+}
+static WINAPI __attribute__((noinline, cold)) bool get_sys_pal_entries_slow(DWORD def20[20])
+{
+    ensure_stock();
+    gdi_guard g;
+    gdi_palette *def = static_cast<gdi_palette *>(gdi_get(stock[15], G_PAL));
+    if (!def || def->entries.size() < 20) return false;
+    for (UINT i = 0; i < 20; i++) def20[i] = def->entries[i] & 0xFFFFFFu;
+    return true;
 }
 /* a true colour display has no system palette (0 entries), but Windows fills in the static colours
  * (the first and last ten of the default palette, black between): 8 bit games copy them */
-static WINAPI UINT tt_GetSystemPaletteEntries(HDC h, UINT start, UINT n, DWORD *out)
+static WINAPI TT_NOSP UINT tt_GetSystemPaletteEntries(HDC h, UINT start, UINT n, DWORD *out)
 {
-    ensure_stock();
-    UINT count = start < 256u ? std::min<UINT>(n, 256u - start) : 0u;
-    if (out && count && !tt_mem_writable(out, (size_t)count * sizeof(DWORD))) return 0;
-    gdi_guard g;
     (void)h;   /* filled in for any handle, as Windows does */
-    gdi_palette *def = static_cast<gdi_palette *>(gdi_get(stock[15], G_PAL));
-    if (out && def && def->entries.size() >= 20)
-        for (UINT i = 0; i < count; i++) {
-            UINT k = start + i;
-            DWORD c = k < 10 ? def->entries[k] & 0xFFFFFF : k >= 246 ? def->entries[k - 236] & 0xFFFFFF : 0;
-            if (!tt_poke(out + i, c)) break;
+    UINT count = start < 256u ? (n < 256u - start ? n : 256u - start) : 0u;
+    if (!out || !count) return 0;
+    if (!tt_mem_writable(out, (size_t)count * sizeof(DWORD))) return 0;
+    DWORD def20[20];
+    bool have = false;
+    HGDIOBJ sp = __atomic_load_n(&stock[15], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(sp != nullptr, 1)) {
+        gdi_shared_guard_ms sg;
+        if (__builtin_expect((bool)sg, 1)) {
+            gdi_palette *def = static_cast<gdi_palette *>(gdi_get_shared(sp, G_PAL));
+            if (def && def->entries.size() >= 20) {
+                for (UINT i = 0; i < 20; i++) def20[i] = def->entries[i] & 0xFFFFFFu;
+                have = true;
+            }
         }
+    }
+    if (__builtin_expect(!have, 0) && !get_sys_pal_entries_slow(def20)) return 0;
+    for (UINT i = 0; i < count; i++) {
+        UINT k = start + i;
+        DWORD c = k < 10 ? def20[k] : k >= 246 ? def20[k - 236] : 0u;
+        if (!tt_poke(out + i, c)) break;
+    }
     return 0;
 }
-static WINAPI COLORREF tt_GetNearestColor(HDC h, COLORREF c)
+static WINAPI __attribute__((noinline, cold)) COLORREF get_nearest_color_slow(HDC h, COLORREF c)
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
@@ -2638,6 +2669,27 @@ static WINAPI COLORREF tt_GetNearestColor(HDC h, COLORREF c)
     uint32_t px = gdi_dc_pixel(dc, c, false);
     if (dc->surface && dc->surface->bpp <= 8 && dc->surface->ncolors) px = bitmap_repr(dc->surface, px);   /* what the bitmap can hold */
     return gdi_colorref(px);
+}
+static WINAPI TT_NOSP COLORREF tt_GetNearestColor(HDC h, COLORREF c)
+{
+    bool indexed = false;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc) return 0xFFFFFFFF;
+        if (!r.dc->surface || r.dc->surface->bpp > 8) {
+            uint32_t hi = c >> 24;
+            if (hi == 0x00u || hi == 0x02u) return c & 0xFFFFFFu;
+            if (hi == 0x01u) {
+                gdi_palette *p = static_cast<gdi_palette *>(gdi_get_shared(r.dc->s.palette, G_PAL));
+                if (!p || p->entries.empty()) return 0;
+                uint32_t idx = c & 0xFFFFu;
+                return p->entries.data()[idx < p->entries.size() ? idx : 0] & 0xFFFFFFu;
+            }
+            return 0;
+        }
+        indexed = true;
+    }
+    return indexed ? get_nearest_color_slow(h, c) : 0xFFFFFFFF;
 }
 
 /* ------------------------------------------------------------------ D3DKMTCreateDCFromMemory */

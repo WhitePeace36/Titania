@@ -23865,3 +23865,16 @@ src/winmm_mci.cpp                     ^test_h50_p1_dlk_core_1440\b
 src/mfsource.cpp                      ^test_h50_p1_dlk_core_1440\b
 src/user32_xlate.cpp                  ^test_h50_p1_dlk_core_1440\b
 tests/test_h50_p1_dlk_core_1440.c     ^test_h50_p1_dlk_core_1440\b
+
+# test_h50_p1_perf_gdi_xa_1440: Bug Hunt 50 Perf & Scaling P1s (H50-PRF-01/02/04/07/08/09 + H50-UNI-06 + H50-AV-06)
+src/gdi_text.cpp                      ^test_h50_p1_perf_gdi_xa_1440\b
+src/gdi_blit.cpp                      ^test_h50_p1_perf_gdi_xa_1440\b
+src/gdi_draw.cpp                      ^test_h50_p1_perf_gdi_xa_1440\b
+src/gdi_dc.cpp                        ^test_h50_p1_perf_gdi_xa_1440\b
+src/gdiplus_draw.cpp                  ^test_h50_p1_perf_gdi_xa_1440\b
+src/gdiplus_text.cpp                  ^test_h50_p1_perf_gdi_xa_1440\b
+src/gdiplus.cpp                       ^test_h50_p1_perf_gdi_xa_1440\b
+src/xaudio2.cpp                       ^test_h50_p1_perf_gdi_xa_1440\b
+src/listview.cpp                      ^test_h50_p1_perf_gdi_xa_1440\b
+src/atom.cpp                          ^test_h50_p1_perf_gdi_xa_1440\b
+tests/test_h50_p1_perf_gdi_xa_1440.c  ^test_h50_p1_perf_gdi_xa_1440\b

@@ -19,6 +19,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include <unordered_map>
 #include <new>
 
 using namespace gp;
@@ -198,7 +199,17 @@ bool antialias(const GpGraphics *g) { INT s = g->st.smoothing; return s == 2 || 
 REAL centre_shift(const GpGraphics *g) { INT p = g->st.pixel_offset; return p == 2 || p == 4 ? 0 : 0.5f; }
 
 /* ---------------------------------------------------------------- surfaces */
-struct Surf { BYTE *p = nullptr; INT stride = 0, x0 = 0, y0 = 0, w = 0, h = 0; wic_buf tmp; };
+struct Surf {
+    BYTE *p = nullptr; INT stride = 0, x0 = 0, y0 = 0, w = 0, h = 0; wic_buf tmp;
+    HDC dib_dc = nullptr; HANDLE dib_old = nullptr;
+    ~Surf() {
+        if (dib_dc) {
+            const Gdi &f = gdi();
+            f.SelectObject(dib_dc, dib_old);
+            f.DeleteDC(dib_dc);
+        }
+    }
+};
 
 bool target_rect(GpGraphics *g, INT r[4])
 {
@@ -267,17 +278,17 @@ GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s)
         if (g->dib) f.DeleteObject(g->dib); else g->olddib = old;
         g->dib = dib; g->dibbits = (BYTE *)bits; g->dibw = w; g->dibh = h;
     }
-    /* If the DIB section selected at GdipCreateFromHDC was later deselected, blit against it directly */
-    HDC src_dc = g->hdc, tmp_dc = nullptr;
-    HANDLE tmp_old = nullptr;
+    /* If the DIB section selected at GdipCreateFromHDC was later deselected, blit against it directly
+     * and keep the scratch DC on Surf until surf_end instead of creating/destroying a second DC. */
+    HDC src_dc = g->hdc;
     if (g->hdc_dib && f.GetCurrentObject && f.GetCurrentObject(g->hdc, 7 /* OBJ_BITMAP */) != g->hdc_dib) {
         DIBSECTION_ ds = {};
         if (f.GetObjectW(g->hdc_dib, sizeof ds, &ds) == (int)sizeof ds && ds.dsBm.bmBits) {
-            tmp_dc = f.CreateCompatibleDC(nullptr);
-            if (tmp_dc) {
-                tmp_old = f.SelectObject(tmp_dc, g->hdc_dib);
-                if (tmp_old) src_dc = tmp_dc;
-                else { f.DeleteDC(tmp_dc); tmp_dc = nullptr; }
+            HDC tdc = f.CreateCompatibleDC(nullptr);
+            if (tdc) {
+                HANDLE told = f.SelectObject(tdc, g->hdc_dib);
+                if (told) { s.dib_dc = tdc; s.dib_old = told; src_dc = tdc; }
+                else f.DeleteDC(tdc);
             }
         }
     }
@@ -292,7 +303,6 @@ GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s)
     }
     f.BitBlt(g->memdc, 0, 0, s.w, s.h, src_dc, x0, y0, SRCCOPY);
     if (saved && f.RestoreDC) f.RestoreDC(g->hdc, saved);
-    if (tmp_dc) { f.SelectObject(tmp_dc, tmp_old); f.DeleteDC(tmp_dc); }
     s.p = g->dibbits; s.stride = g->dibw * 4;
     /* Preserve destination alpha: 32 bpp DIBs carry premultiplied ARGB (e.g. transparent layered windows via
      * UpdateLayeredWindow with AC_SRC_ALPHA); blend() computes RGB independent of dst alpha, and non-32 bpp DCs
@@ -307,17 +317,21 @@ GpStatus surf_end(GpGraphics *g, Surf &s)
         return Ok;
     }
     const Gdi &f = gdi();
-    HDC dst_dc = g->hdc, tmp_dc = nullptr;
+    HDC dst_dc = s.dib_dc ? s.dib_dc : g->hdc;
+    HDC tmp_dc = nullptr;
     HANDLE tmp_old = nullptr;
-    HANDLE cur_bm = f.GetCurrentObject ? f.GetCurrentObject(g->hdc, 7 /* OBJ_BITMAP */) : nullptr;
-    if (g->hdc_dib && cur_bm != g->hdc_dib) {
-        DIBSECTION_ ds = {};
-        if (f.GetObjectW(g->hdc_dib, sizeof ds, &ds) == (int)sizeof ds && ds.dsBm.bmBits) {
-            tmp_dc = f.CreateCompatibleDC(nullptr);
-            if (tmp_dc) {
-                tmp_old = f.SelectObject(tmp_dc, g->hdc_dib);
-                if (tmp_old) dst_dc = tmp_dc;
-                else { f.DeleteDC(tmp_dc); tmp_dc = nullptr; }
+    HANDLE cur_bm = nullptr;
+    if (!s.dib_dc) {
+        cur_bm = f.GetCurrentObject ? f.GetCurrentObject(g->hdc, 7 /* OBJ_BITMAP */) : nullptr;
+        if (g->hdc_dib && cur_bm != g->hdc_dib) {
+            DIBSECTION_ ds = {};
+            if (f.GetObjectW(g->hdc_dib, sizeof ds, &ds) == (int)sizeof ds && ds.dsBm.bmBits) {
+                tmp_dc = f.CreateCompatibleDC(nullptr);
+                if (tmp_dc) {
+                    tmp_old = f.SelectObject(tmp_dc, g->hdc_dib);
+                    if (tmp_old) dst_dc = tmp_dc;
+                    else { f.DeleteDC(tmp_dc); tmp_dc = nullptr; }
+                }
             }
         }
     }
@@ -351,6 +365,7 @@ GpStatus surf_end(GpGraphics *g, Surf &s)
     f.BitBlt(dst_dc, s.x0, s.y0, s.w, s.h, g->memdc, 0, 0, SRCCOPY);
     if (saved && f.RestoreDC) f.RestoreDC(g->hdc, saved);
     if (tmp_dc) { f.SelectObject(tmp_dc, tmp_old); f.DeleteDC(tmp_dc); }
+    if (s.dib_dc) { f.SelectObject(s.dib_dc, s.dib_old); f.DeleteDC(s.dib_dc); s.dib_dc = nullptr; s.dib_old = nullptr; }
     return Ok;
 }
 
@@ -391,17 +406,69 @@ inline int clamp_f2i(REAL v, int lo, int hi)
 {
     return !(v > (REAL)lo) ? lo : v >= (REAL)hi ? hi : (int)v;
 }
-/* 257 premultiplied colours of a gradient from a (t = 0) to e (t = 1): Blend, InterpolationColors, gamma */
+/* 1025 premultiplied colours of a gradient from a (t = 0) to e (t = 1): Blend, InterpolationColors, gamma.
+ * Cached by exact brush gradient parameters (coherent across any brush mutation) + static sRGB->linear LUT. */
+static float g_srgb_lin[256];
+static pthread_once_t g_srgb_lin_once = PTHREAD_ONCE_INIT;
+static void init_srgb_lin() { for (UINT v = 0; v < 256; v++) g_srgb_lin[v] = powf(v / 255.f, 2.2f); }
+struct GradLutSlot {
+    bool valid = false;
+    uint64_t hash = 0;
+    ARGB a = 0, e = 0;
+    bool gamma = false;
+    std::vector<REAL> blend_p, blend_f, preset_p;
+    std::vector<ARGB> preset_c;
+    std::shared_ptr<uint32_t[]> lut;
+};
+static pthread_mutex_t g_grad_lut_mu = PTHREAD_MUTEX_INITIALIZER;
+static GradLutSlot g_grad_lut_cache[32];
+static uint64_t grad_lut_hash(const GpBrush *b, ARGB a, ARGB e)
+{
+    auto mix_bytes = [](uint64_t h, const void *p, size_t n) {
+        const uint8_t *q = (const uint8_t *)p;
+        for (size_t i = 0; i < n; i++) { h ^= q[i]; h *= 1099511628211ull; }
+        return h;
+    };
+    uint64_t h = 14695981039346656037ull;
+    h = mix_bytes(h, &a, sizeof a);
+    h = mix_bytes(h, &e, sizeof e);
+    uint8_t gm = b->gamma ? 1 : 0;
+    h = mix_bytes(h, &gm, 1);
+    size_t sz[4] = { b->blend_p.size(), b->blend_f.size(), b->preset_p.size(), b->preset_c.size() };
+    h = mix_bytes(h, sz, sizeof sz);
+    if (!b->blend_p.empty()) h = mix_bytes(h, b->blend_p.data(), b->blend_p.size() * sizeof(REAL));
+    if (!b->blend_f.empty()) h = mix_bytes(h, b->blend_f.data(), b->blend_f.size() * sizeof(REAL));
+    if (!b->preset_p.empty()) h = mix_bytes(h, b->preset_p.data(), b->preset_p.size() * sizeof(REAL));
+    if (!b->preset_c.empty()) h = mix_bytes(h, b->preset_c.data(), b->preset_c.size() * sizeof(ARGB));
+    return h;
+}
+template <class T>
+static bool vec_bit_eq(const std::vector<T> &x, const std::vector<T> &y)
+{
+    return x.size() == y.size() && (x.empty() || memcmp(x.data(), y.data(), x.size() * sizeof(T)) == 0);
+}
 std::shared_ptr<uint32_t[]> gp_gradient_lut(const GpBrush *b, ARGB a, ARGB e)
 {
+    uint64_t h = grad_lut_hash(b, a, e);
+    size_t idx = (size_t)(h & 31u);
+    {
+        tt::ScopedLock lk(g_grad_lut_mu);
+        const GradLutSlot &s = g_grad_lut_cache[idx];
+        if (s.valid && s.hash == h && s.a == a && s.e == e && s.gamma == b->gamma &&
+            vec_bit_eq(s.blend_p, b->blend_p) && vec_bit_eq(s.blend_f, b->blend_f) &&
+            vec_bit_eq(s.preset_p, b->preset_p) && vec_bit_eq(s.preset_c, b->preset_c))
+            return s.lut;
+    }
     auto lut = tt::try_make_shared<uint32_t[]>(1025);
     if (!lut) return nullptr;
-    auto lin = [](UINT v) { return powf(v / 255.f, 2.2f); };
+    if (b->gamma) pthread_once(&g_srgb_lin_once, init_srgb_lin);
     auto mix = [&](ARGB p, ARGB q, REAL k) {
         ARGB r = 0;
         for (int sh = 0; sh < 32; sh += 8) {
             UINT u = (p >> sh) & 0xff, v = (q >> sh) & 0xff;
-            REAL c = sh < 24 && b->gamma ? powf(lin(u) + (lin(v) - lin(u)) * k, 1 / 2.2f) * 255 : u + ((REAL)v - u) * k;
+            REAL c = sh < 24 && b->gamma
+                ? powf(g_srgb_lin[u] + (g_srgb_lin[v] - g_srgb_lin[u]) * k, 1 / 2.2f) * 255
+                : u + ((REAL)v - u) * k;
             r |= (ARGB)clamp_f2i(c + 0.5f, 0, 255) << sh;
         }
         return r;
@@ -422,6 +489,25 @@ std::shared_ptr<uint32_t[]> gp_gradient_lut(const GpBrush *b, ARGB a, ARGB e)
             c = mix(a, e, bf);
         }
         lut[i] = premul(c);
+    }
+    std::vector<REAL> bp, bf, pp;
+    std::vector<ARGB> pc;
+    bool copy_ok = tt::try_vec_grow(bp, b->blend_p.size()) && tt::try_vec_grow(bf, b->blend_f.size()) &&
+                   tt::try_vec_grow(pp, b->preset_p.size()) && tt::try_vec_grow(pc, b->preset_c.size());
+    if (copy_ok) {
+        bp.assign(b->blend_p.begin(), b->blend_p.end());
+        bf.assign(b->blend_f.begin(), b->blend_f.end());
+        pp.assign(b->preset_p.begin(), b->preset_p.end());
+        pc.assign(b->preset_c.begin(), b->preset_c.end());
+        std::shared_ptr<uint32_t[]> old_lut;
+        {
+            tt::ScopedLock lk(g_grad_lut_mu);
+            GradLutSlot &s = g_grad_lut_cache[idx];
+            s.valid = true; s.hash = h; s.a = a; s.e = e; s.gamma = b->gamma;
+            s.blend_p.swap(bp); s.blend_f.swap(bf); s.preset_p.swap(pp); s.preset_c.swap(pc);
+            old_lut = std::move(s.lut);
+            s.lut = lut;
+        }
     }
     return lut;
 }
@@ -2749,8 +2835,90 @@ static WINAPI GpStatus tt_GdipSetImageAttributesWrapMode(GpImageAttributes *a, I
 }
 
 namespace {
+/* Per-draw precomputed adjustment tables: 256-byte gamma LUT (0 per-pixel powf) + O(log M) sorted remap. */
+struct FastAdj {
+    const GpAdjust *a = nullptr;
+    bool has_gamma = false;
+    uint8_t gamma_lut[256] = {};
+    UINT thr_u = 0;
+    std::vector<std::pair<ARGB, ARGB>> remap_sorted;
+    void init(const GpAdjust &adj)
+    {
+        a = &adj;
+        if (adj.gamma_on && adj.gamma != 1.f) {
+            has_gamma = true;
+            for (UINT v = 0; v < 256; v++) {
+                REAL s = powf(v / 255.f, adj.gamma) * 255.f;
+                gamma_lut[v] = (uint8_t)(!(s > 0.f) ? 0u : s >= 255.f ? 255u : (UINT)lrintf(s));
+            }
+        }
+        if (adj.thr_on) {
+            REAL ts = adj.thr * 255.f;
+            thr_u = !(ts > 0.f) ? 0u : ts >= 256.f ? 256u : (UINT)lrintf(ts);
+        }
+        if (adj.remap_on && adj.remap.size() > 8 && tt::try_vec_grow(remap_sorted, adj.remap.size())) {
+            remap_sorted.assign(adj.remap.begin(), adj.remap.end());
+            std::stable_sort(remap_sorted.begin(), remap_sorted.end(),
+                [](const std::pair<ARGB, ARGB> &x, const std::pair<ARGB, ARGB> &y) { return x.first < y.first; });
+            auto out = remap_sorted.begin();
+            for (auto it = remap_sorted.begin(); it != remap_sorted.end(); ++it)
+                if (out == remap_sorted.begin() || std::prev(out)->first != it->first) *out++ = *it;
+            remap_sorted.erase(out, remap_sorted.end());
+        }
+    }
+    inline ARGB adjust(ARGB c) const
+    {
+        const GpAdjust &adj = *a;
+        if (adj.noop) return c;
+        UINT r = c >> 16 & 0xff, g = c >> 8 & 0xff, b = c & 0xff, al = c >> 24;
+        if (adj.key_on) {
+            if (b >= (adj.key_lo & 0xff) && g >= (adj.key_lo >> 8 & 0xff) && r >= (adj.key_lo >> 16 & 0xff) &&
+                b <= (adj.key_hi & 0xff) && g <= (adj.key_hi >> 8 & 0xff) && r <= (adj.key_hi >> 16 & 0xff)) return 0;
+        }
+        if (adj.remap_on) {
+            if (!remap_sorted.empty()) {
+                auto it = std::lower_bound(remap_sorted.begin(), remap_sorted.end(), c,
+                    [](const std::pair<ARGB, ARGB> &m, ARGB key) { return m.first < key; });
+                if (it != remap_sorted.end() && it->first == c) {
+                    c = it->second; r = c >> 16 & 0xff; g = c >> 8 & 0xff; b = c & 0xff; al = c >> 24;
+                }
+            } else {
+                for (const auto &m : adj.remap)
+                    if (m.first == c) { c = m.second; r = c >> 16 & 0xff; g = c >> 8 & 0xff; b = c & 0xff; al = c >> 24; break; }
+            }
+        }
+        if (adj.cm_on) {
+            const REAL (*m)[5] = adj.cm;
+            bool gray = r == g && g == b;
+            if (!(gray && adj.cm_flags == 1)) {
+                if (gray && adj.cm_flags == 2) m = adj.gray;
+                REAL in[4] = { r / 255.f, g / 255.f, b / 255.f, al / 255.f }, o[4];
+                for (int j = 0; j < 4; j++) o[j] = in[0] * m[0][j] + in[1] * m[1][j] + in[2] * m[2][j] + in[3] * m[3][j] + m[4][j];
+                auto c8 = [](REAL v) -> UINT { REAL s = v * 255.f; return !(s > 0.f) ? 0u : s >= 255.f ? 255u : (UINT)lrintf(s); };
+                r = c8(o[0]); g = c8(o[1]); b = c8(o[2]); al = c8(o[3]);
+            }
+        }
+        if (has_gamma) {
+            r = gamma_lut[r]; g = gamma_lut[g]; b = gamma_lut[b];
+        }
+        if (adj.thr_on) {
+            r = r > thr_u ? 255 : 0; g = g > thr_u ? 255 : 0; b = b > thr_u ? 255 : 0;
+        }
+        if (adj.chan_on) {
+            UINT cc = 255 - r, mm = 255 - g, yy = 255 - b, kk = std::min({ cc, mm, yy }), v;
+            switch (adj.chan) {
+            case 0: v = cc - kk; break;
+            case 1: v = mm - kk; break;
+            case 2: v = yy - kk; break;
+            default: v = kk; break;
+            }
+            r = g = b = 255 - v;
+        }
+        return al << 24 | r << 16 | g << 8 | b;
+    }
+};
 /* a premultiplied pixel through an adjustment set */
-inline uint32_t color_matrix(uint32_t p, const GpAdjust &adj)
+inline uint32_t color_matrix_fast(uint32_t p, const FastAdj &fa)
 {
     UINT a = p >> 24;
     ARGB c = 0;
@@ -2758,7 +2926,7 @@ inline uint32_t color_matrix(uint32_t p, const GpAdjust &adj)
         auto un = [a](UINT v) { UINT r = (v * 255 + a / 2) / a; return r > 255 ? 255u : r; };
         c = a << 24 | un((p >> 16) & 0xff) << 16 | un((p >> 8) & 0xff) << 8 | un(p & 0xff);
     }
-    return premul(gp_adjust_color(adj, c));
+    return premul(fa.adjust(c));
 }
 
 /* draws the source rect (sx, sy, sw, sh) of b onto the device parallelogram p0 (top left), p1 (top right), p2 (bottom left) */
@@ -2826,6 +2994,8 @@ WINAPI TT_NOSP GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp
     REAL off = half ? 0.5f : 0.0f;
     INT lo_x = (INT)u0, hi_x = std::min((INT)ceilf(u1) - 1, iw - 1);
     INT lo_y = (INT)v0, hi_y = std::min((INT)ceilf(v1) - 1, ih - 1);
+    FastAdj fadj;
+    if (!simple) fadj.init(*adj);
     for (INT y = y0; y < y1; y++) {
         tt::may_end();
         BYTE *row = s.p + (size_t)(y - y0) * s.stride;
@@ -2859,7 +3029,7 @@ WINAPI TT_NOSP GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp
                     p |= (t > 255 ? 255u : t) << c;
                 }
             }
-            if (!simple) p = color_matrix(p, *adj);
+            if (!simple) p = color_matrix_fast(p, fadj);
             if (copy) tt_wr32_le(row + (x - x0) * 4, p);
             else blend(row + (x - x0) * 4, p, 256, false);
         }
@@ -2905,9 +3075,11 @@ static WINAPI TT_NOSP GpStatus new_texture(GpImage *img, const GpImageAttributes
         if (st != Ok) return st;
         st = gp_bitmap_read(src, rc, pf_pbgra(), copy->bits, copy->stride);
         if (st != Ok) { delete copy; return st; }
+        FastAdj fadj;
+        fadj.init(a->get(1));
         for (INT j = 0; j < rc.Height; j++) {
             uint32_t *row = (uint32_t *)(copy->bits + (ptrdiff_t)j * copy->stride);
-            for (INT i = 0; i < rc.Width; i++) row[i] = color_matrix(row[i], a->get(1));
+            for (INT i = 0; i < rc.Width; i++) row[i] = color_matrix_fast(row[i], fadj);
         }
         copy->dpix = src->dpix; copy->dpiy = src->dpiy;
     } else {
@@ -3130,14 +3302,30 @@ bool is_symbol_font_name(const WCHAR *name)
     for (const char *s : sym) if (wname_ieq(name, s)) return true;
     return false;
 }
+extern "C" unsigned tt_gdi_font_generation(void);
+static pthread_mutex_t g_fam_exists_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_fam_exists_gen = 0;
+static std::unordered_map<std::u16string, bool> g_fam_exists_cache;
 bool family_exists(const WCHAR *name)
 {
     if (!name || !name[0] || is_bitmap_font_name(name)) return false;
+    auto lower = [](WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; };
+    WCHAR lbuf[32] = {};
+    size_t n = 0;
+    while (name[n] && n < 31) { lbuf[n] = lower(name[n]); n++; }
+    std::u16string key;
+    if (tt::try_str_reserve(key, n)) key.assign((const char16_t *)lbuf, n);
+    unsigned gen = tt_gdi_font_generation();
+    if (!key.empty()) {
+        tt::ScopedLock lk(g_fam_exists_mu);
+        if (g_fam_exists_gen != gen) { g_fam_exists_cache.clear(); g_fam_exists_gen = gen; }
+        auto it = g_fam_exists_cache.find(key);
+        if (it != g_fam_exists_cache.end()) return it->second;
+    }
     const Gdi &f = gdi();
     LOGFONTW_ lf = {};
     lf.lfHeight = -12; lf.lfCharSet = 1;
-    size_t n = 0;
-    while (name[n] && n < 31) { lf.lfFaceName[n] = name[n]; n++; }
+    for (size_t i = 0; i < n; i++) lf.lfFaceName[i] = name[i];
     HANDLE font = f.CreateFontIndirectW(&lf);
     HDC dc = f.CreateCompatibleDC(nullptr);
     if (!font || !dc) { if (font) f.DeleteObject(font); if (dc) f.DeleteDC(dc); return true; }
@@ -3145,10 +3333,22 @@ bool family_exists(const WCHAR *name)
     WCHAR face[32] = {};
     f.GetTextFaceW(dc, 32, face);
     f.SelectObject(dc, old); f.DeleteObject(font); f.DeleteDC(dc);
-    if (const char *en = tt_ea_english((const char16_t *)lf.lfFaceName)) if (wname_ieq(face, en)) return true;   /* GetTextFace answers in English */
-    auto lower = [](WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; };
-    for (size_t i = 0; i <= n; i++) if (lower(face[i]) != lower(lf.lfFaceName[i])) return false;
-    return true;
+    bool found = true;
+    if (const char *en = tt_ea_english((const char16_t *)lf.lfFaceName)) {
+        if (!wname_ieq(face, en)) {
+            for (size_t i = 0; i <= n; i++) if (lower(face[i]) != lower(lf.lfFaceName[i])) { found = false; break; }
+        }
+    } else {
+        for (size_t i = 0; i <= n; i++) if (lower(face[i]) != lower(lf.lfFaceName[i])) { found = false; break; }
+    }
+    if (!key.empty()) {
+        tt::ScopedLock lk(g_fam_exists_mu);
+        if (tt_gdi_font_generation() == gen) {
+            if (g_fam_exists_gen != gen) { g_fam_exists_cache.clear(); g_fam_exists_gen = gen; }
+            if (tt::try_hash_insert_probe(g_fam_exists_cache)) g_fam_exists_cache.emplace(std::move(key), found);
+        }
+    }
+    return found;
 }
 bool substitute_font_name(const WCHAR *in, WCHAR out[32])
 {

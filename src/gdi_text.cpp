@@ -120,6 +120,8 @@ struct ft_file {
     int refs = 0;
     bool have_range = false;
     char_range range{};
+    bool have_kern_info = false;
+    DWORD kern_count = 0;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     ft_file() = default;
     ~ft_file() { pthread_mutex_destroy(&mu); }
@@ -127,6 +129,7 @@ struct ft_file {
     ft_file &operator=(const ft_file &) = delete;
 };
 std::unordered_map<std::string, ft_file *> files;
+std::unordered_map<DWORD, ft_file *> files_by_id;
 static pthread_mutex_t font_io_mu = PTHREAD_MUTEX_INITIALIZER;
 
 std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
@@ -281,9 +284,10 @@ bool fixed_pitch(FT_Face face)
  * character; symbol fonts use the private-use range. Fonts without these tables keep 1E..FFFC. */
 char_range font_char_range(ft_file *file)
 {
-    if (file->have_range) return file->range;
+    if (__atomic_load_n(&file->have_range, __ATOMIC_ACQUIRE)) return file->range;
     char_range r = { 0x1E, 0xFFFC, 0x20, 0x1F, 0x1E, 0xFF };
     tt::ScopedLock fl(file->mu);
+    if (__atomic_load_n(&file->have_range, __ATOMIC_RELAXED)) return file->range;
     FT_Face face = file->face;
     TT_OS2 *os2 = FT_IS_SFNT(face) ? (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2) : nullptr;
     FT_ULong len = 0;
@@ -325,7 +329,7 @@ char_range font_char_range(ft_file *file)
             r.def = (WCHAR)(r.brk - 1); r.first_a = (BYTE)(r.def - 1); r.last_a = (BYTE)std::min(ol, 0xFFu);
         }
     }
-    file->range = r; file->have_range = true;
+    file->range = r; __atomic_store_n(&file->have_range, true, __ATOMIC_RELEASE);
     return r;
 }
 static DWORD file_ids;   /* the last ft_file::id given */
@@ -379,15 +383,31 @@ ft_file *open_file(const std::string &path, int index, mem_font *mem, bool allow
         if (mem && !--mem->refs) delete mem;
         return nullptr;
     }
+    size_t b1 = 0, b2 = 0, total_probe = 0;
+    bool prep_ok = tt::try_str_reserve(f->key, key.size()) &&
+                   tt::try_str_reserve(f->path, path.size()) &&
+                   tt::hash_insert_probe_bytes(files, &b1, key.size() + 1) &&
+                   tt::hash_insert_probe_bytes(files_by_id, &b2) &&
+                   tt::checked_add(b1, b2, &total_probe) &&
+                   tt::try_alloc_probe(total_probe);
+    if (!prep_ok) {
+        delete f;
+        FT_Done_Face(face);
+        if (own_lib) FT_Done_FreeType(own_lib);
+        if (mem && !--mem->refs) delete mem;
+        return nullptr;
+    }
     f->id = ++file_ids;
     f->key = key; f->path = path; f->index = index; f->own_lib = own_lib; f->face = face; f->mem = mem; f->refs = 1;
     files[key] = f;
+    files_by_id[f->id] = f;
     return f;
 }
 void release_file(ft_file *f)
 {
     if (--f->refs) return;
     files.erase(f->key);
+    files_by_id.erase(f->id);
     FT_Done_Face(f->face);
     if (f->own_lib) FT_Done_FreeType(f->own_lib);
     if (f->mem && !--f->mem->refs) delete f->mem;
@@ -512,7 +532,12 @@ typedef struct {
     BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet;
 } TEXTMETRICW_;
 static_assert(sizeof(TEXTMETRICW_) == 60, "TEXTMETRICW layout");
-struct font_cache { double sy, sx; bool mono; gdi_face *face; bool have_tm = false; TEXTMETRICW_ tm = {}; char_range cr = { 0x1E, 0xFFFC, 0x20, 0x1F, 0x1E, 0xFF }; int raster_cell = -1; };
+struct font_cache {
+    double sy, sx; bool mono; gdi_face *face;
+    bool have_tm = false; TEXTMETRICW_ tm = {}; char_range cr = { 0x1E, 0xFFFC, 0x20, 0x1F, 0x1E, 0xFF };
+    int raster_cell = -1;
+    unsigned face_name_gen = 0; uint8_t face_name_len = 0; WCHAR face_name[32] = {};
+};
 std::unordered_map<gdi_font *, std::vector<font_cache>> sized;   /* per font: the faces it was realized at */
 std::map<face_key, gdi_face *> faces;
 
@@ -1932,6 +1957,7 @@ struct text_shared {
         if (fc) dc = d;
         else { mu_unwind.disarm(); hold.dc = nullptr; gdi_obj_fast_unlock(d); }
     }
+    __attribute__((always_inline)) ~text_shared() = default;
     text_shared(const text_shared &) = delete;
     text_shared &operator=(const text_shared &) = delete;
 };
@@ -1975,7 +2001,7 @@ static WINAPI TT_NOSP BOOL get_text_metrics_w(HDC h, TEXTMETRICW_ *tm, int *y_di
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetTextMetricsW(HDC h, TEXTMETRICW_ *tm) { return get_text_metrics_w(h, tm); }
-static WINAPI BOOL tt_GetTextMetricsA(HDC h, void *out)
+static WINAPI TT_NOSP BOOL tt_GetTextMetricsA(HDC h, void *out)
 {
     alignas(64) TEXTMETRICW_ w;
     char_range cr = { 0x1E, 0xFFFC, 0x20, 0x1F, 0x1E, 0xFF };
@@ -1993,38 +2019,76 @@ static WINAPI BOOL tt_GetTextMetricsA(HDC h, void *out)
     return TRUE;
 }
 static bool known_family(const WCHAR *face);
-static WINAPI int tt_GetTextFaceW(HDC h, int n, LPWSTR out)
+static WINAPI __attribute__((noinline, cold)) int get_text_face_w_slow(HDC h, int n, LPWSTR out)
 {
-    if (n <= 0 && out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (out && !tt_mem_writable(out, (size_t)n * sizeof(WCHAR))) return 0;   /* Win11: the last error stays */
-    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!dc_font(h, &dc, &font, &f, false)) return 0;
-    /* Copy fields before known_family() may drop gdi_lock via gdi_unlock_scope. */
-    WCHAR req_face[32];
-    memcpy(req_face, font->lf.lfFaceName, sizeof req_face);
-    req_face[31] = 0;
-    BYTE req_cs = font->lf.lfCharSet;
-    std::string matched_fam = f->main.family;
-    LONG req_weight = font->lf.lfWeight, req_height = font->lf.lfHeight;
-    BYTE req_pitch = font->lf.lfPitchAndFamily;
-    const std::string asked = tt::U8(req_face).c_str(), english = english_name(asked);
-    if (english != asked) tt_utf8_to_utf16(english.c_str(), -1, req_face, 32);
-    /* the requested name when it was a known family or a FontSubstitutes name (Windows reports
-     * "MS Shell Dlg", not its substitute), else the matched one (Win11 default fallback: Arial / MS Sans Serif) */
     std::u16string name;
-    if (req_face[0] && (known_family(req_face) || !substitute(tt::U8(req_face).c_str(), req_cs, nullptr).empty()))
-        name = (const char16_t *)req_face;
-    else if (req_face[0]) {
-        if (req_weight == 0 && (req_pitch & 0xF0) == 0 && req_height < 0) name = u"MS Sans Serif";
-        else if ((req_pitch & 0xF0) == 0x10 /* FF_ROMAN */) name = u"Times New Roman";
-        else if ((req_pitch & 3) == 1 || (req_pitch & 0xF0) == 0x30 /* FF_MODERN */) name = u"Courier New";
-        else name = u"Arial";
-    } else { tt::U16 w(matched_fam.c_str()); name = (const char16_t *)w.c_str(); }
+    {
+        gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+        if (!dc_font(h, &dc, &font, &f, false)) return 0;
+        /* Copy fields before known_family() may drop gdi_lock via gdi_unlock_scope. */
+        HGDIOBJ font_h = dc->s.font;
+        WCHAR req_face[32];
+        memcpy(req_face, font->lf.lfFaceName, sizeof req_face);
+        req_face[31] = 0;
+        BYTE req_cs = font->lf.lfCharSet;
+        std::string matched_fam = f->main.family;
+        LONG req_weight = font->lf.lfWeight, req_height = font->lf.lfHeight;
+        BYTE req_pitch = font->lf.lfPitchAndFamily;
+        const std::string asked = tt::U8(req_face).c_str(), english = english_name(asked);
+        if (english != asked) tt_utf8_to_utf16(english.c_str(), -1, req_face, 32);
+        unsigned gen = font_generation;
+        /* the requested name when it was a known family or a FontSubstitutes name (Windows reports
+         * "MS Shell Dlg", not its substitute), else the matched one (Win11 default fallback: Arial / MS Sans Serif) */
+        if (req_face[0] && (known_family(req_face) || !substitute(tt::U8(req_face).c_str(), req_cs, nullptr).empty()))
+            name = (const char16_t *)req_face;
+        else if (req_face[0]) {
+            if (req_weight == 0 && (req_pitch & 0xF0) == 0 && req_height < 0) name = u"MS Sans Serif";
+            else if ((req_pitch & 0xF0) == 0x10 /* FF_ROMAN */) name = u"Times New Roman";
+            else if ((req_pitch & 3) == 1 || (req_pitch & 0xF0) == 0x30 /* FF_MODERN */) name = u"Courier New";
+            else name = u"Arial";
+        } else { tt::U16 w(matched_fam.c_str()); name = (const char16_t *)w.c_str(); }
+        if (gen == font_generation && name.size() < 32) {
+            if (gdi_dc *dc2 = gdi_get_dc(h); dc2 && dc2->s.font == font_h) {
+                if (gdi_font *f2 = static_cast<gdi_font *>(gdi_get(dc2->s.font, G_FONT)); f2 == font && !raster_font(f2)) {
+                    if (font_cache *fc = realized_at(f2, dc2)) {
+                        memcpy(fc->face_name, name.c_str(), (name.size() + 1) * sizeof(WCHAR));
+                        fc->face_name_len = (uint8_t)name.size();
+                        __atomic_store_n(&fc->face_name_gen, gen, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+        }
+    }
     if (!out) return (int)name.size() + 1;
     int c = std::min<int>(n - 1, (int)name.size());
     name.resize((size_t)c);
     if (!tt_poke_copy(out, name.c_str(), ((size_t)c + 1) * 2)) return 0;
     return c + 1;   /* Windows GetTextFaceW includes the NUL terminator in the returned count */
+}
+static WINAPI TT_NOSP int tt_GetTextFaceW(HDC h, int n, LPWSTR out)
+{
+    if (n <= 0 && out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (out && !tt_mem_writable(out, (size_t)n * sizeof(WCHAR))) return 0;   /* Win11: the last error stays */
+    WCHAR buf[32];
+    uint8_t blen = 0;
+    bool hit = false;
+    {
+        text_shared t(h);
+        if (__builtin_expect(t.dc != nullptr, 1)) {
+            unsigned gen = __atomic_load_n(&font_generation, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&t.fc->face_name_gen, __ATOMIC_ACQUIRE) == gen && gen != 0, 1)) {
+                blen = t.fc->face_name_len;
+                for (uint8_t i = 0; i <= blen && i < 32; i++) buf[i] = t.fc->face_name[i];
+                hit = true;
+            }
+        }
+    }
+    if (__builtin_expect(!hit, 0)) return get_text_face_w_slow(h, n, out);
+    if (!out) return (int)blen + 1;
+    int c = (n - 1) < (int)blen ? (n - 1) : (int)blen;
+    buf[c] = 0;
+    if (!tt_poke_copy(out, buf, ((size_t)c + 1) * 2)) return 0;
+    return c + 1;
 }
 static WINAPI int tt_GetTextFaceA(HDC h, int n, LPSTR out)
 {
@@ -2832,14 +2896,12 @@ static bool sfnt_to_guest(FT_Face face, FT_ULong tag, uint64_t offset, void *out
     }
     return true;
 }
-static WINAPI DWORD tt_GetFontData(HDC h, DWORD table, DWORD offset, void *out, DWORD n)
+static DWORD get_font_data_impl(gdi_face_impl &m, DWORD table, DWORD offset, void *out, DWORD n)
 {
-    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!dc_font(h, &dc, &font, &f) || raster_font(font)) return 0xFFFFFFFF;   /* Win11: a raster font has no tables */
-    tt::ScopedLock fl(f->main.file->mu);
-    if (table == 0x656d616e /* 'name' */ && !f->main.alias_family.empty()) {
+    tt::ScopedLock fl(m.file->mu);
+    if (table == 0x656d616e /* 'name' */ && !m.alias_family.empty()) {
         std::vector<uint8_t> patched;
-        if (build_aliased_name_table(f->main.face, f->main.alias_family, f->main.alias_style, &patched)) {
+        if (build_aliased_name_table(m.face, m.alias_family, m.alias_style, &patched)) {
             if (offset >= patched.size()) return 0xFFFFFFFF;
             if (!out || !n) return (DWORD)(patched.size() - offset);
             size_t c = std::min<size_t>(n, patched.size() - offset);
@@ -2848,21 +2910,27 @@ static WINAPI DWORD tt_GetFontData(HDC h, DWORD table, DWORD offset, void *out, 
         }
     }
     FT_ULong tag = table == 0x66637474 /* 'ttcf' */ ? 0 : __builtin_bswap32(table), len = 0;
-    if (FT_Load_Sfnt_Table(f->main.face, tag, 0, nullptr, &len)) return 0xFFFFFFFF;
+    if (FT_Load_Sfnt_Table(m.face, tag, 0, nullptr, &len)) return 0xFFFFFFFF;
     if (offset >= len) return 0xFFFFFFFF;   /* Win11: also at the end ('head' at 54) */
     if (!out || !n) return (DWORD)(len - offset);
     FT_ULong c = std::min<FT_ULong>(n, len - offset);
     if (!c) return 0;
-    return tt_mem_writable(out, c) && sfnt_to_guest(f->main.face, tag, offset, out, c) ? (DWORD)c : 0xFFFFFFFF;
+    return tt_mem_writable(out, c) && sfnt_to_guest(m.face, tag, offset, out, c) ? (DWORD)c : 0xFFFFFFFF;
+}
+static WINAPI DWORD tt_GetFontData(HDC h, DWORD table, DWORD offset, void *out, DWORD n)
+{
+    {
+        text_shared t(h);
+        if (t.dc) return get_font_data_impl(t.fc->face->main, table, offset, out, n);
+    }
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f) || raster_font(font)) return 0xFFFFFFFF;   /* Win11: a raster font has no tables */
+    return get_font_data_impl(f->main, table, offset, out, n);
 }
 /* GetTextCharsetInfo: the realized charset and the face's FONTSIGNATURE (OS/2 Unicode and code page ranges) */
 static void font_signature(FT_Face face, DWORD sig[6]);
-bool gdi_char_width_info(HDC h, int out[3])
+static void char_width_info_impl(gdi_dc *dc, gdi_face_impl &m, int out[3])
 {
-    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!dc_font(h, &dc, &font, &f)) return false;
-    if (raster_font(font)) { out[0] = out[1] = out[2] = 0; return true; }
-    gdi_face_impl &m = f->main;
     tt::ScopedLock fl(m.file->mu);
     TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(m.face, FT_SFNT_HHEA);
     double s = (double)m.em / std::max<int>(1, m.face->units_per_EM);
@@ -2875,12 +2943,33 @@ bool gdi_char_width_info(HDC h, int out[3])
     out[0] = dev_to_log_x(dc, lsb);
     out[1] = dev_to_log_x(dc, rsb);
     out[2] = 0;
+}
+bool gdi_char_width_info(HDC h, int out[3])
+{
+    {
+        text_shared t(h);
+        if (t.dc) { char_width_info_impl(t.dc, t.fc->face->main, out); return true; }
+    }
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f)) return false;
+    if (raster_font(font)) { out[0] = out[1] = out[2] = 0; return true; }
+    char_width_info_impl(dc, f->main, out);
     return true;
 }
 /* The realized font as DirectWrite and browsers ask for it: the first is three DWORDs, the second starts with its
  * size, 16 or 24 bytes */
 static bool realization(HDC h, DWORD *flags, DWORD *id, int *face_index, WORD *simulations = nullptr)
 {
+    {
+        text_shared t(h);
+        if (t.dc) {
+            gdi_face *f = t.fc->face;
+            { tt::ScopedLock fl(f->main.file->mu); *flags = FT_IS_SCALABLE(f->main.face) ? 3 : 1; }
+            *id = f->main.file->id; *face_index = f->main.index;
+            if (simulations) *simulations = (WORD)((f->main.synth_bold ? 1 : 0) | (f->main.synth_italic ? 2 : 0));
+            return true;
+        }
+    }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) return false;
     { tt::ScopedLock fl(f->main.file->mu); *flags = (!raster_font(font) && FT_IS_SCALABLE(f->main.face)) ? 3 : 1; }
@@ -2910,10 +2999,11 @@ static WINAPI BOOL tt_GetFontRealizationInfo(HDC h, void *info)
     memcpy(info, &out, out.size);
     return TRUE;
 }
-/* the open font file GetFontRealizationInfo named; NULL: the last error is set. GDI lock held */
+/* the open font file GetFontRealizationInfo named; NULL: the last error is set. GDI lock (shared or exclusive) held */
 static ft_file *instance_file(DWORD id)
 {
-    for (const auto &e : files) if (e.second->id == id) return e.second;
+    auto it = files_by_id.find(id);
+    if (it != files_by_id.end()) return it->second;
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return nullptr;
 }
@@ -2926,7 +3016,18 @@ static WINAPI BOOL tt_GetFontFileInfo(DWORD id, DWORD, void *info, SIZE_T size, 
     if (needed) *needed = 0;
     std::string path;
     struct { uint64_t time, size; } out = {};
+    bool found = false;
     {
+        gdi_shared_guard_ms sg;
+        if (sg) {
+            ft_file *f = instance_file(id);
+            if (!f) return FALSE;
+            if (f->mem) out.size = f->mem->len;
+            path = f->path;
+            found = true;
+        }
+    }
+    if (!found) {
         gdi_guard g;
         ft_file *f = instance_file(id);
         if (!f) return FALSE;
@@ -2952,11 +3053,8 @@ static WINAPI BOOL tt_GetFontFileInfo(DWORD id, DWORD, void *info, SIZE_T size, 
     free(w);
     return fits;
 }
-static WINAPI BOOL tt_GetFontFileData(DWORD id, DWORD, uint64_t offset, void *out, SIZE_T n)
+static BOOL font_file_data_locked(ft_file *f, uint64_t offset, void *out, SIZE_T n)
 {
-    gdi_guard g;
-    ft_file *f = instance_file(id);
-    if (!f) return FALSE;
     tt::ScopedLock fl(f->mu);
     FT_ULong size = 0;   /* table 0: the whole file */
     if (FT_Load_Sfnt_Table(f->face, 0, 0, nullptr, &size) || offset > size || n > size - offset) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2964,12 +3062,40 @@ static WINAPI BOOL tt_GetFontFileData(DWORD id, DWORD, uint64_t offset, void *ou
     if (!sfnt_to_guest(f->face, 0, offset, out, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
+static WINAPI BOOL tt_GetFontFileData(DWORD id, DWORD, uint64_t offset, void *out, SIZE_T n)
+{
+    {
+        gdi_shared_guard_ms sg;
+        if (sg) {
+            ft_file *f = instance_file(id);
+            return f ? font_file_data_locked(f, offset, out, n) : FALSE;
+        }
+    }
+    gdi_guard g;
+    ft_file *f = instance_file(id);
+    if (!f) return FALSE;
+    return font_file_data_locked(f, offset, out, n);
+}
 static WINAPI int tt_GetTextCharsetInfo(HDC h, void *sig, DWORD flags)
 {
     (void)flags;
     DWORD s[6] = {};
     int cs = 1 /* DEFAULT_CHARSET */;
+    bool done = false;
     {
+        text_shared t(h);
+        if (t.dc) {
+            gdi_face *f = t.fc->face;
+            cs = realized_charset(f, t.font->lf);
+            if (sig) {
+                { tt::ScopedLock fl(f->main.file->mu); font_signature(f->main.face, s); }
+                if (virtual_symbol_font(f, t.font->lf)) { s[4] = 0x80000000u; s[5] = 0; }
+                else if (virtual_oem_font(t.font->lf)) s[4] |= 0x40000000u;
+            }
+            done = true;
+        }
+    }
+    if (!done) {
         gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
         if (dc_font(h, &dc, &font, &f)) {
             cs = realized_charset(f, font->lf);
@@ -2986,19 +3112,59 @@ static WINAPI int tt_GetTextCharset(HDC h) { return tt_GetTextCharsetInfo(h, nul
 /* GetKerningPairs: the format 0 subtables of the 'kern' table (GDI ignores GPOS kerning), glyphs mapped
  * back to characters, amounts scaled to the font size as Windows rounds them */
 typedef struct { WORD wFirst, wSecond; int iKernAmount; } KERNINGPAIR_;
+static DWORD kern_pair_count(ft_file *file)
+{
+    if (__atomic_load_n(&file->have_kern_info, __ATOMIC_ACQUIRE)) return file->kern_count;
+    tt::ScopedLock fl(file->mu);
+    if (__atomic_load_n(&file->have_kern_info, __ATOMIC_RELAXED)) return file->kern_count;
+    DWORD cnt = 0;
+    FT_ULong len = 0;
+    if (!FT_Load_Sfnt_Table(file->face, FT_MAKE_TAG('k', 'e', 'r', 'n'), 0, nullptr, &len) && len >= 4) {
+        std::vector<uint8_t> t;
+        if (tt::try_vec_grow(t, len)) {
+            t.resize(len);
+            if (!FT_Load_Sfnt_Table(file->face, FT_MAKE_TAG('k', 'e', 'r', 'n'), 0, t.data(), &len)) {
+                auto be16 = [&](size_t o) { return o + 2 <= t.size() ? (unsigned)(t[o] << 8 | t[o + 1]) : 0u; };
+                unsigned ntables = be16(2);
+                size_t at = 4;
+                for (unsigned i = 0; i < ntables && at + 6 <= t.size(); i++) {
+                    unsigned sublen = be16(at + 2), coverage = be16(at + 4);
+                    if (sublen < 6) break;
+                    size_t sub_end = std::min(t.size(), at + (size_t)sublen);
+                    if ((coverage >> 8) == 0 && (coverage & 1) && !(coverage & 4) && at + 14 <= sub_end) {
+                        unsigned n = be16(at + 6);
+                        unsigned max_n = (unsigned)((sub_end - (at + 14)) / 6);
+                        cnt += std::min(n, max_n);
+                    }
+                    at += sublen;
+                }
+            }
+        }
+    }
+    file->kern_count = cnt;
+    __atomic_store_n(&file->have_kern_info, true, __ATOMIC_RELEASE);
+    return cnt;
+}
 static void kerning_pairs(gdi_face_impl &m, std::vector<KERNINGPAIR_> &out)
 {
     out.clear();
+    DWORD expected = kern_pair_count(m.file);
+    if (!expected) return;
     tt::ScopedLock fl(m.file->mu);
     FT_ULong len = 0;
     if (FT_Load_Sfnt_Table(m.face, FT_MAKE_TAG('k', 'e', 'r', 'n'), 0, nullptr, &len) || len < 4) return;
-    std::vector<uint8_t> t(len);
+    std::vector<uint8_t> t;
+    if (!tt::try_vec_grow(t, len)) return;
+    t.resize(len);
     if (FT_Load_Sfnt_Table(m.face, FT_MAKE_TAG('k', 'e', 'r', 'n'), 0, t.data(), &len)) return;
     auto be16 = [&](size_t o) { return o + 2 <= t.size() ? (unsigned)(t[o] << 8 | t[o + 1]) : 0u; };
-    std::vector<uint16_t> to_char(65536, 0);
+    std::vector<uint16_t> to_char;
+    if (!tt::try_vec_grow(to_char, 65536)) return;
+    to_char.assign(65536, 0);
     FT_UInt gi; FT_ULong c = FT_Get_First_Char(m.face, &gi);
     while (gi) { if (c <= 0xFFFF && gi <= 0xFFFF && !to_char[gi]) to_char[gi] = (uint16_t)c; c = FT_Get_Next_Char(m.face, c, &gi); }
     long upem = m.face->units_per_EM ? m.face->units_per_EM : 2048, ppem = m.em;
+    (void)tt::try_vec_grow(out, expected);
     unsigned ntables = be16(2);
     size_t at = 4;
     for (unsigned i = 0; i < ntables && at + 6 <= t.size(); i++) {
@@ -3012,6 +3178,7 @@ static void kerning_pairs(gdi_face_impl &m, std::vector<KERNINGPAIR_> &out)
                 if (r + 6 > sub_end) break;
                 long v = (short)be16(r + 4) * ppem;   /* Windows' rounding (as Wine found it) */
                 if (v < 0) v -= upem / 2 + ppem; else if (v > 0) v += upem / 2 + ppem;
+                if (!tt::try_vec_grow(out, out.size() + 1)) return;
                 out.push_back({ to_char[be16(r)], to_char[be16(r + 2)], (int)(v / upem) });
             }
         }
@@ -3021,13 +3188,27 @@ static void kerning_pairs(gdi_face_impl &m, std::vector<KERNINGPAIR_> &out)
 static DWORD get_kerning_pairs_w(HDC h, DWORD n, void *pairs, bool host_out)
 {
     if (!n && pairs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!dc_font(h, &dc, &font, &f, false) || raster_font(font)) return 0;   /* Win11: a raster font has no pairs (sweep112) */
     std::vector<KERNINGPAIR_> all;
-    kerning_pairs(f->main, all);
-    if (!pairs) return (DWORD)all.size();
-    DWORD c = std::min<DWORD>(n, (DWORD)all.size());
-    for (DWORD i = 0; i < c; i++) all[i].iKernAmount = dev_to_log_x(dc, all[i].iKernAmount);
+    DWORD c = 0;
+    bool done = false;
+    {
+        text_shared t(h);
+        if (t.dc) {
+            if (!pairs) return kern_pair_count(t.fc->face->main.file);
+            kerning_pairs(t.fc->face->main, all);
+            c = std::min<DWORD>(n, (DWORD)all.size());
+            for (DWORD i = 0; i < c; i++) all[i].iKernAmount = dev_to_log_x(t.dc, all[i].iKernAmount);
+            done = true;
+        }
+    }
+    if (!done) {
+        gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+        if (!dc_font(h, &dc, &font, &f, false) || raster_font(font)) return 0;   /* Win11: a raster font has no pairs (sweep112) */
+        if (!pairs) return kern_pair_count(f->main.file);
+        kerning_pairs(f->main, all);
+        c = std::min<DWORD>(n, (DWORD)all.size());
+        for (DWORD i = 0; i < c; i++) all[i].iKernAmount = dev_to_log_x(dc, all[i].iKernAmount);
+    }
     static_assert(sizeof(KERNINGPAIR_) == 8);
     if (host_out) {
         if (c) memcpy(pairs, all.data(), (size_t)c * 8);
@@ -3079,6 +3260,21 @@ static WINAPI DWORD tt_GetKerningPairsA(HDC h, DWORD n, void *pairs)
 /* GCP_* flags of the selected font (as Wine derives them): DBCS code pages, Arabic shaping, kerning pairs */
 static WINAPI DWORD tt_GetFontLanguageInfo(HDC h)
 {
+    {
+        text_shared t(h);
+        if (t.dc) {
+            gdi_face *f = t.fc->face;
+            DWORD sig[6] = {};
+            { tt::ScopedLock fl(f->main.file->mu); font_signature(f->main.face, sig); }
+            if (virtual_symbol_font(f, t.font->lf)) { sig[4] = 0x80000000u; sig[5] = 0; }
+            else if (virtual_oem_font(t.font->lf)) sig[4] |= 0x40000000u;
+            DWORD r = 0;
+            if (sig[4] & 0x003F0000) r |= 0x0001;   /* GCP_DBCS */
+            if (sig[4] & 0x00000040) r |= 0x0010;   /* GCP_GLYPHSHAPE (Arabic) */
+            if (kern_pair_count(f->main.file)) r |= 0x0008;   /* GCP_USEKERNING */
+            return r;
+        }
+    }
     if (!gdi_has_dc(h, false)) return 0x8000;   /* GCP_ERROR */
     DWORD sig[6];
     tt_GetTextCharsetInfo(h, sig, 0);
@@ -3088,23 +3284,34 @@ static WINAPI DWORD tt_GetFontLanguageInfo(HDC h)
     if (tt_GetKerningPairsW(h, 0, nullptr)) r |= 0x0008;   /* GCP_USEKERNING */
     return r;
 }
+static void collect_unicode_ranges(gdi_face *f, std::vector<std::pair<uint32_t, uint32_t>> &ranges, uint32_t *total_out)
+{
+    uint32_t total = 0;
+    tt::ScopedLock fl(f->main.file->mu);
+    FT_UInt gi; FT_ULong c = FT_Get_First_Char(f->main.face, &gi);
+    while (gi) {
+        if (c > 0xFFFF) break;
+        if (!ranges.empty() && ranges.back().first + ranges.back().second == c && ranges.back().second < 0xFFFF) ranges.back().second++;
+        else ranges.push_back({ (uint32_t)c, 1 });
+        total++;
+        c = FT_Get_Next_Char(f->main.face, c, &gi);
+    }
+    *total_out = total;
+}
 static WINAPI DWORD tt_GetFontUnicodeRanges(HDC h, void *gs)
 {
-    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!dc_font(h, &dc, &font, &f, false)) return 0;
     /* GLYPHSET { cbThis, flAccel, cGlyphsSupported, cRanges, WCRANGE ranges[] { WCHAR wcLow; USHORT cGlyphs } } */
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
     uint32_t total = 0;
+    bool done = false;
     {
-        tt::ScopedLock fl(f->main.file->mu);
-        FT_UInt gi; FT_ULong c = FT_Get_First_Char(f->main.face, &gi);
-        while (gi) {
-            if (c > 0xFFFF) break;
-            if (!ranges.empty() && ranges.back().first + ranges.back().second == c && ranges.back().second < 0xFFFF) ranges.back().second++;
-            else ranges.push_back({ (uint32_t)c, 1 });
-            total++;
-            c = FT_Get_Next_Char(f->main.face, c, &gi);
-        }
+        text_shared t(h);
+        if (t.dc) { collect_unicode_ranges(t.fc->face, ranges, &total); done = true; }
+    }
+    if (!done) {
+        gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+        if (!dc_font(h, &dc, &font, &f, false)) return 0;
+        collect_unicode_ranges(f, ranges, &total);
     }
     DWORD size = (DWORD)(16 + ranges.size() * 4);
     if (!gs) return size;
@@ -3151,27 +3358,39 @@ static bool sfnt_name_u16(FT_Face face, FT_UShort name_id, std::u16string *out)
     if (!fallback.empty()) { *out = std::move(fallback); return true; }
     return false;
 }
-static UINT get_outline_text_metrics_w(HDC h, UINT n, OTM_ *out, bool host_out)
+/* Single-pass SFNT name table scan for the 4 OTM strings (ids 1, 2, 4, 3). */
+static void sfnt_otm_names_u16(FT_Face face, std::u16string *family, std::u16string *style, std::u16string *full_name, std::u16string *unique_id)
 {
-    /* sweep112: a bad buffer is 0 with the last error as it was, in a 32-bit program (UINT)-1 with 998 */
-    auto unwritable = [] {
-#ifdef __i386__
-        tt_set_last_error(ERROR_NOACCESS);
-        return ~0u;
-#else
-        return 0u;
-#endif
-    };
-    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!dc_font(h, &dc, &font, &f)) return 0;
-    if (!host_out && out && n && !tt_mem_writable(out, std::min<size_t>(n, sizeof *out))) return unwritable();
-    bool is_sys = false;
-    if (raster_font(font)) {
-        size_t flen = 0;
-        while (flen < 32 && font->lf.lfFaceName[flen]) flen++;
-        is_sys = tt_u16_ascii_ieq(font->lf.lfFaceName, flen, "System");
-        if (!is_sys) return 0;
+    if (!face) return;
+    FT_UInt cnt = FT_Get_Sfnt_Name_Count(face);
+    std::u16string en[4], fb[4];
+    bool have_en[4] = {}, have_fb[4] = {};
+    int en_done = 0;
+    for (FT_UInt i = 0; i < cnt && en_done < 4; i++) {
+        FT_SfntName sn;
+        if (FT_Get_Sfnt_Name(face, i, &sn) != 0 || !sn.string || !sn.string_len) continue;
+        int slot = sn.name_id == 1 ? 0 : sn.name_id == 2 ? 1 : sn.name_id == 4 ? 2 : sn.name_id == 3 ? 3 : -1;
+        if (slot < 0 || have_en[slot]) continue;
+        if (sn.platform_id == 3 /* Microsoft */ && (sn.encoding_id == 1 || sn.encoding_id == 10)) {
+            bool is_en = (sn.language_id == 0x0409);
+            if (!is_en && have_fb[slot]) continue;
+            std::u16string s;
+            s.reserve(sn.string_len / 2);
+            for (FT_UInt k = 0; k + 1 < sn.string_len; k += 2)
+                s.push_back((char16_t)(((unsigned)sn.string[k] << 8) | sn.string[k + 1]));
+            if (is_en) { en[slot] = std::move(s); have_en[slot] = true; en_done++; }
+            else { fb[slot] = std::move(s); have_fb[slot] = true; }
+        }
     }
+    if (have_en[0] || have_fb[0]) *family = std::move(have_en[0] ? en[0] : fb[0]);
+    if (have_en[1] || have_fb[1]) *style = std::move(have_en[1] ? en[1] : fb[1]);
+    if (have_en[2] || have_fb[2]) *full_name = std::move(have_en[2] ? en[2] : fb[2]);
+    else *full_name = *family;
+    if (have_en[3] || have_fb[3]) *unique_id = std::move(have_en[3] ? en[3] : fb[3]);
+}
+static UINT fill_outline_text_metrics_locked(gdi_dc *dc, gdi_font *font, gdi_face *f, bool is_sys,
+                                             UINT n, bool want_out, OTM_ *o_out, std::vector<uint8_t> *tail_out)
+{
     gdi_face_impl &m = f->main;
     std::u16string family, style, face_name, unique_id;
     if (is_sys) {
@@ -3186,10 +3405,7 @@ static UINT get_outline_text_metrics_w(HDC h, UINT n, OTM_ *out, bool host_out)
         unique_id = family + u" " + style;
         {
             tt::ScopedLock fl(m.file->mu);
-            sfnt_name_u16(m.face, 1 /* TT_NAME_ID_FONT_FAMILY */, &family);
-            sfnt_name_u16(m.face, 2 /* TT_NAME_ID_FONT_SUBFAMILY */, &style);
-            if (!sfnt_name_u16(m.face, 4 /* TT_NAME_ID_FULL_NAME */, &face_name)) face_name = family;
-            sfnt_name_u16(m.face, 3 /* TT_NAME_ID_UNIQUE_ID */, &unique_id);
+            sfnt_otm_names_u16(m.face, &family, &style, &face_name, &unique_id);
         }
         if (!m.alias_family.empty()) {
             tt::U16 af(m.alias_family.c_str()), as(m.alias_style.c_str());
@@ -3203,10 +3419,8 @@ static UINT get_outline_text_metrics_w(HDC h, UINT n, OTM_ *out, bool host_out)
         }
     }
     UINT need = (UINT)(sizeof(OTM_) + (family.size() + 1 + face_name.size() + 1 + style.size() + 1 + unique_id.size() + 1) * 2);
-    if (!out || !n) return need;
-    if (!host_out && !tt_mem_writable(out, std::min<size_t>(n, need))) return unwritable();
+    if (!want_out) return need;
     OTM_ o = {};
-    UINT ret = std::min<UINT>(n, need);
     o.otmSize = need;   /* Win11 26100 (S131-WO-58): otmSize always reports full required size */
     fill_metrics(dc, font, f, &o.otmTextMetrics);
     {
@@ -3237,14 +3451,56 @@ static UINT get_outline_text_metrics_w(HDC h, UINT n, OTM_ *out, bool host_out)
     o.otmusMinimumPPEM = 9;
     /* the strings follow the structure; the pointers are offsets from its start */
     size_t off = sizeof(OTM_);
-    std::vector<uint8_t> tail;
+    tail_out->clear();
     auto put = [&](const std::u16string &str) -> char * {
-        size_t at = off + tail.size(), bytes = (str.size() + 1) * 2;
+        size_t at = off + tail_out->size(), bytes = (str.size() + 1) * 2;
         const uint8_t *p = (const uint8_t *)str.c_str();
-        tail.insert(tail.end(), p, p + bytes);
+        tail_out->insert(tail_out->end(), p, p + bytes);
         return (at + bytes <= n) ? (char *)(uintptr_t)at : nullptr;
     };
     o.otmpFamilyName = put(family); o.otmpFaceName = put(face_name); o.otmpStyleName = put(style); o.otmpFullName = put(unique_id);
+    *o_out = o;
+    return need;
+}
+static UINT get_outline_text_metrics_w(HDC h, UINT n, OTM_ *out, bool host_out)
+{
+    /* sweep112: a bad buffer is 0 with the last error as it was, in a 32-bit program (UINT)-1 with 998 */
+    auto unwritable = [] {
+#ifdef __i386__
+        tt_set_last_error(ERROR_NOACCESS);
+        return ~0u;
+#else
+        return 0u;
+#endif
+    };
+    OTM_ o = {};
+    std::vector<uint8_t> tail;
+    UINT need = 0;
+    bool done = false;
+    {
+        text_shared t(h);
+        if (t.dc) {
+            if (!host_out && out && n && !tt_mem_writable(out, std::min<size_t>(n, sizeof *out))) return unwritable();
+            need = fill_outline_text_metrics_locked(t.dc, t.font, t.fc->face, false, n, out && n, &o, &tail);
+            done = true;
+        }
+    }
+    if (!done) {
+        gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+        if (!dc_font(h, &dc, &font, &f)) return 0;
+        if (!host_out && out && n && !tt_mem_writable(out, std::min<size_t>(n, sizeof *out))) return unwritable();
+        bool is_sys = false;
+        if (raster_font(font)) {
+            size_t flen = 0;
+            while (flen < 32 && font->lf.lfFaceName[flen]) flen++;
+            is_sys = tt_u16_ascii_ieq(font->lf.lfFaceName, flen, "System");
+            if (!is_sys) return 0;
+        }
+        need = fill_outline_text_metrics_locked(dc, font, f, is_sys, n, out && n, &o, &tail);
+    }
+    if (!out || !n) return need;
+    if (!host_out && !tt_mem_writable(out, std::min<size_t>(n, need))) return unwritable();
+    UINT ret = std::min<UINT>(n, need);
     if (host_out) {
         memcpy(out, &o, std::min<size_t>(n, sizeof o));
         if (n > sizeof o) memcpy(out + 1, tail.data(), std::min<size_t>(n - sizeof o, tail.size()));
@@ -3311,6 +3567,155 @@ int o_cubic(const FT_Vector *a, const FT_Vector *b, const FT_Vector *to, void *u
     return 0;
 }
 }
+static bool load_glyph_outline_ft(ft_file *ftf, FT_Size fts, int fi_ascent, int fi_descent, bool fi_synth_bold,
+                                  FT_UInt gi, int load, UINT kind, bool xf, const FT_Matrix &mx,
+                                  bool want_buf, DWORD n, void *buf,
+                                  FT_BBox *bb_out, FT_Vector *adv_out, GLYPHMETRICS_ *gm_out,
+                                  std::vector<uint8_t> *out_bytes, DWORD *ret_val_out)
+{
+    auto metrics_bytes = [](const GLYPHMETRICS_ &m) -> DWORD {
+        uint64_t st = 0, sz = 0;
+        return tt_dib_size(m.gmBlackBoxX, m.gmBlackBoxY, 1u, &st, &sz, 0xFFFFFFFEu) ? (DWORD)sz : 0xFFFFFFFFu;
+    };
+    tt::ScopedLock fl(ftf->mu);
+    FT_Face face = ftf->face;
+    if (face->size != fts) FT_Activate_Size(fts);
+    if (FT_Load_Glyph(face, gi, load)) return false;
+    FT_GlyphSlot s = face->glyph;
+    FT_Vector adv = { s->advance.x, 0 };
+    if (xf) { FT_Outline_Transform(&s->outline, &mx); FT_Vector_Transform(&adv, &mx); }
+    FT_BBox bb = {};
+    if (s->format == FT_GLYPH_FORMAT_BITMAP)
+        bb = { (FT_Pos)s->bitmap_left * 64, ((FT_Pos)s->bitmap_top - (FT_Pos)s->bitmap.rows) * 64,
+               ((FT_Pos)s->bitmap_left + (FT_Pos)s->bitmap.width) * 64, (FT_Pos)s->bitmap_top * 64 };
+    else FT_Outline_Get_CBox(&s->outline, &bb);
+    long x0 = bb.xMin >> 6, y0 = bb.yMin >> 6, x1 = (bb.xMax + 63) >> 6, y1 = (bb.yMax + 63) >> 6;
+    if (!xf) {
+        if (y1 > fi_ascent) y1 = fi_ascent;
+        if (y0 < -fi_descent) y0 = -fi_descent;
+        if (y1 < y0) y1 = y0;
+    }
+    GLYPHMETRICS_ out_gm = {};
+    out_gm.gmBlackBoxX = (UINT)std::max(1L, x1 - x0); out_gm.gmBlackBoxY = (UINT)std::max(1L, y1 - y0);
+    if (!xf && y1 - (long)out_gm.gmBlackBoxY < -fi_descent) y1 = std::min<long>(fi_ascent, -fi_descent + (long)out_gm.gmBlackBoxY);
+    out_gm.gmptGlyphOrigin = { (LONG)x0, (LONG)y1 };
+    out_gm.gmCellIncX = (short)(((adv.x + 32) >> 6) + (fi_synth_bold ? 1 : 0)); out_gm.gmCellIncY = (short)-((adv.y + 32) >> 6);
+    DWORD ret_val = 0xFFFFFFFF;
+    if (kind == 0) {
+        ret_val = metrics_bytes(out_gm);
+    } else if (kind == 2 || kind == 3) {
+        outline_writer w; w.cubic = kind == 3;
+        bool has_cubic = false;
+        if (!w.cubic) {
+            for (int pi = 0; pi < s->outline.n_points; pi++)
+                if (FT_CURVE_TAG(s->outline.tags[pi]) == FT_CURVE_TAG_CUBIC) { has_cubic = true; break; }
+        }
+        if (!w.cubic && !has_cubic) {
+            const FT_Outline &ol = s->outline;
+            auto is_on = [&](int idx) { return (FT_CURVE_TAG(ol.tags[idx]) & 1) != 0; };
+            for (int ci = 0; ci < ol.n_contours; ci++) {
+                int first = ci == 0 ? 0 : ol.contours[ci - 1] + 1;
+                int last = ol.contours[ci];
+                if (last <= first) continue;
+                bool all_same = true;
+                for (int k = first + 1; k <= last; k++)
+                    if (ol.points[k].x != ol.points[first].x || ol.points[k].y != ol.points[first].y) { all_same = false; break; }
+                if (all_same) continue;
+                FT_Vector start;
+                std::vector<std::pair<FT_Vector, bool>> seq;
+                seq.reserve((size_t)(last - first + 2));
+                if (is_on(first)) {
+                    start = ol.points[first];
+                    for (int k = first + 1; k <= last; k++) seq.push_back({ ol.points[k], is_on(k) });
+                } else if (is_on(last)) {
+                    start = ol.points[last];
+                    for (int k = first; k < last; k++) seq.push_back({ ol.points[k], is_on(k) });
+                } else {
+                    start = { (ol.points[last].x + ol.points[first].x) / 2, (ol.points[last].y + ol.points[first].y) / 2 };
+                    for (int k = first; k <= last; k++) seq.push_back({ ol.points[k], is_on(k) });
+                }
+                if (!seq.empty() && !seq.back().second)
+                    seq.push_back({ start, true });
+                o_move(&start, &w);
+                size_t si = 0;
+                while (si < seq.size()) {
+                    if (seq[si].second) {
+                        add_point(w, 1 /* TT_PRIM_LINE */, seq[si].first.x, seq[si].first.y);
+                        si++;
+                    } else {
+                        close_curve(w);
+                        while (si < seq.size() && !seq[si].second) {
+                            add_point(w, 2 /* TT_PRIM_QSPLINE */, seq[si].first.x, seq[si].first.y);
+                            si++;
+                        }
+                        if (si < seq.size()) {
+                            add_point(w, 2 /* TT_PRIM_QSPLINE */, seq[si].first.x, seq[si].first.y);
+                            si++;
+                        }
+                        close_curve(w);
+                    }
+                }
+            }
+        } else {
+            FT_Outline_Funcs fn = { o_move, o_line, o_conic, o_cubic, 0, 0 };
+            FT_Outline_Decompose(&s->outline, &fn, &w);
+        }
+        if (!(w.out.empty() && want_buf)) {
+            if (!want_buf) ret_val = (DWORD)w.out.size();
+            else if (n >= w.out.size()) { *out_bytes = std::move(w.out); ret_val = (DWORD)out_bytes->size(); }
+        }
+    } else {
+        bool mono = kind == 1;
+        int levels = kind == 4 ? 4 : kind == 5 ? 16 : kind == 6 ? 64 : 1;
+        if (((double)bb.xMax - bb.xMin + 192) * ((double)bb.yMax - bb.yMin + 192) <= 4096.0 * 4096.0 * 4096.0) {
+            bool blank = s->format == FT_GLYPH_FORMAT_OUTLINE && !s->outline.n_contours;
+            if (!FT_Render_Glyph(s, mono ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) {
+                FT_Bitmap &b = s->bitmap;
+                if (blank || !b.width || !b.rows) {
+                    if (!want_buf) {
+                        out_gm.gmBlackBoxX = 1; out_gm.gmBlackBoxY = 1; out_gm.gmptGlyphOrigin = { 0, 0 };
+                        ret_val = 0;
+                    }
+                } else {
+                    int bw = (int)b.width, bh = (int)b.rows;
+                    out_gm.gmBlackBoxX = (UINT)bw; out_gm.gmBlackBoxY = (UINT)bh; out_gm.gmptGlyphOrigin = { s->bitmap_left, s->bitmap_top };
+                    uint64_t stride64 = 0, size64 = 0;
+                    if (tt_dib_size((uint64_t)b.width, (uint64_t)b.rows, mono ? 1u : 8u, &stride64, &size64, 0xFFFFFFFEu)) {
+                        size_t pitch = (size_t)stride64;
+                        DWORD size = (DWORD)size64;
+                        if (!want_buf) {
+                            ret_val = size;
+                        } else if (n >= size) {
+                            if (!tt_mem_writable(buf, size)) {
+                                tt_set_last_error(ERROR_NOACCESS);
+                            } else if (tt::try_vec_grow(*out_bytes, size)) {
+                                FT_Bitmap px; FT_Bitmap_Init(&px);
+                                if (!FT_Bitmap_Convert(s->library, &b, &px, 1) && (int)px.width == bw && (int)px.rows == bh) {
+                                    int top = std::max(1, (int)px.num_grays - 1);
+                                    out_bytes->assign(size, 0);
+                                    for (int y = 0; y < bh; y++)
+                                        for (int x = 0; x < bw; x++) {
+                                            int v = px.buffer[(intptr_t)y * px.pitch + x] * 255 / top;
+                                            uint8_t *o = out_bytes->data() + (size_t)y * pitch;
+                                            if (mono) { if (v >= 128) o[x / 8] |= (uint8_t)(0x80 >> (x % 8)); }
+                                            else o[x] = (uint8_t)((v * levels + 127) / 255);
+                                        }
+                                    ret_val = size;
+                                }
+                                FT_Bitmap_Done(s->library, &px);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    *bb_out = bb;
+    *adv_out = adv;
+    *gm_out = out_gm;
+    *ret_val_out = ret_val;
+    return true;
+}
 static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ *gm, DWORD n, void *buf, const MAT2_ *pmat)
 {
     if (!h || !gm || !pmat) return 0xFFFFFFFF;
@@ -3329,25 +3734,98 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
         tt_set_last_error(ERROR_NOACCESS);
         return 0xFFFFFFFF;
     }
+    int32_t m11, m12, m21, m22;
+    memcpy(&m11, &mat->eM11, 4); memcpy(&m12, &mat->eM12, 4); memcpy(&m21, &mat->eM21, 4); memcpy(&m22, &mat->eM22, 4);
+    bool singular = ((int64_t)m11 * m22 == (int64_t)m12 * m21);
+    UINT ch16 = ch & 0xFFFFu;
+    UINT kind = fmt & ~0x180u;   /* only GGO_GLYPH_INDEX (0x80) and GGO_UNHINTED (0x100) are valid flags */
+    FT_Matrix mx = { (FT_Fixed)m11, (FT_Fixed)m21, (FT_Fixed)m12, (FT_Fixed)m22 };
+    bool xf = mx.xx != 0x10000 || mx.yy != 0x10000 || mx.xy || mx.yx;
+    bool unhinted = (fmt & 0x100 /* GGO_UNHINTED */) || xf;
+    bool want_buf = (buf != nullptr && n != 0);
+    /* Shared-lock fast path for realized non-raster fonts: serves GGO_METRICS cache hits and all non-caching
+     * bitmap/outline queries without acquiring exclusive 64-stripe gdi_guard. */
+    {
+        bool sh_done = false;
+        GLYPHMETRICS_ sh_gm = {};
+        DWORD sh_ret = 0xFFFFFFFF;
+        std::vector<uint8_t> sh_bytes;
+        {
+            text_shared t(h);
+            if (t.dc) {
+                if (singular) { tt_set_last_error(1003 /* ERROR_CAN_NOT_COMPLETE */); return 0xFFFFFFFF; }
+                if (kind > 6) return 0xFFFFFFFF;
+                gdi_face_impl *fi = &t.fc->face->main;
+                FT_UInt gi = 0;
+                if (fmt & 0x80 /* GGO_GLYPH_INDEX */) {
+                    gi = ch16;
+                } else {
+                    { tt::ScopedLock fl(fi->file->mu); gi = FT_Get_Char_Index(fi->face, ch16); }
+                    if (gi) gi = apply_vert_subst(*fi, gi);
+                }
+                if ((fmt & 0x80) || gi != 0) {
+                    if (fi->vertical && kind == 0 && !xf) {
+                        int vx0, vbw, vbh, vy1, vadv;
+                        if (vertical_glyph_box(*fi, gi, &vx0, &vbw, &vbh, &vy1, &vadv)) {
+                            sh_gm.gmBlackBoxX = (UINT)vbw; sh_gm.gmBlackBoxY = (UINT)vbh;
+                            sh_gm.gmptGlyphOrigin = { vx0, vy1 };
+                            sh_gm.gmCellIncX = (short)(vadv + (fi->synth_bold ? 1 : 0)); sh_gm.gmCellIncY = 0;
+                            sh_ret = metrics_bytes(sh_gm);
+                            sh_done = true;
+                        }
+                    }
+                    if (!sh_done) {
+                        bool scalable_ok = true;
+                        if (xf) { tt::ScopedLock fl(fi->file->mu); scalable_ok = FT_IS_SCALABLE(fi->face); }
+                        if (!scalable_ok) return 0xFFFFFFFF;
+                        uint32_t box_key = gi | (unhinted ? 0x80000000u : 0);
+                        if (kind == 0 && !xf) {
+                            if (const outline_box *cached = fi->boxes.peek(box_key)) {
+                                FT_BBox bb = cached->cbox;
+                                FT_Pos adv_x = cached->adv;
+                                long x0 = bb.xMin >> 6, y0 = bb.yMin >> 6, x1 = (bb.xMax + 63) >> 6, y1 = (bb.yMax + 63) >> 6;
+                                if (y1 > fi->ascent) y1 = fi->ascent;
+                                if (y0 < -fi->descent) y0 = -fi->descent;
+                                if (y1 < y0) y1 = y0;
+                                sh_gm.gmBlackBoxX = (UINT)std::max(1L, x1 - x0); sh_gm.gmBlackBoxY = (UINT)std::max(1L, y1 - y0);
+                                if (y1 - (long)sh_gm.gmBlackBoxY < -fi->descent) y1 = std::min<long>(fi->ascent, -fi->descent + (long)sh_gm.gmBlackBoxY);
+                                sh_gm.gmptGlyphOrigin = { (LONG)x0, (LONG)y1 };
+                                sh_gm.gmCellIncX = (short)(((adv_x + 32) >> 6) + (fi->synth_bold ? 1 : 0)); sh_gm.gmCellIncY = 0;
+                                sh_ret = metrics_bytes(sh_gm);
+                                sh_done = true;
+                            }
+                        } else {
+                            int load = unhinted ? FT_LOAD_NO_HINTING : (FT_LOAD_DEFAULT | (fi->mono_render ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL));
+                            if (kind == 2 || kind == 3 || xf) load |= FT_LOAD_NO_BITMAP;
+                            FT_BBox bb = {}; FT_Vector adv = {};
+                            load_glyph_outline_ft(fi->file, fi->size, fi->ascent, fi->descent, fi->synth_bold,
+                                                  gi, load, kind, xf, mx, want_buf, n, buf,
+                                                  &bb, &adv, &sh_gm, &sh_bytes, &sh_ret);
+                            sh_done = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (sh_done) {
+            if (sh_ret == 0xFFFFFFFF) return 0xFFFFFFFF;
+            if (!sh_bytes.empty() && (!tt_mem_writable(buf, sh_bytes.size()) || !tt_poke_copy(buf, sh_bytes.data(), sh_bytes.size()))) {
+                tt_set_last_error(ERROR_NOACCESS);
+                return 0xFFFFFFFF;
+            }
+            return answer(sh_gm, sh_ret);
+        }
+    }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     /* Win11: no DC and a raster font fail without an error code, a singular matrix with ERROR_CAN_NOT_COMPLETE */
     if (!dc_font(h, &dc, &font, &f) || raster_font(font)) return 0xFFFFFFFF;
-    {
-        int32_t m11, m12, m21, m22;
-        memcpy(&m11, &mat->eM11, 4); memcpy(&m12, &mat->eM12, 4); memcpy(&m21, &mat->eM21, 4); memcpy(&m22, &mat->eM22, 4);
-        if ((int64_t)m11 * m22 == (int64_t)m12 * m21) { tt_set_last_error(1003 /* ERROR_CAN_NOT_COMPLETE */); return 0xFFFFFFFF; }
-    }
-    ch &= 0xFFFFu;
+    if (singular) { tt_set_last_error(1003 /* ERROR_CAN_NOT_COMPLETE */); return 0xFFFFFFFF; }
+    ch = ch16;
     FT_UInt gi; gdi_face_impl *fi;
     face_pin pin(f);
     if (fmt & 0x80 /* GGO_GLYPH_INDEX */) { gi = ch; fi = &f->main; }
     else { fi = char_face(f, ch, &gi, true); if (gi) gi = apply_vert_subst(*fi, gi); }
-    UINT kind = fmt & ~0x180u;   /* only GGO_GLYPH_INDEX (0x80) and GGO_UNHINTED (0x100) are valid flags */
     if (kind > 6) return 0xFFFFFFFF;
-    /* MAT2 (16.16, y up) transforms the glyph, its box and its advance (Skia passes size and rotation in it) */
-    auto fx = [](const FIXED_ &v) { int32_t r; memcpy(&r, &v, 4); return (FT_Fixed)r; };
-    FT_Matrix mx = { fx(mat->eM11), fx(mat->eM21), fx(mat->eM12), fx(mat->eM22) };
-    bool xf = mx.xx != 0x10000 || mx.yy != 0x10000 || mx.xy || mx.yx;
     if (fi->vertical && kind == 0 && !xf) {
         int vx0, vbw, vbh, vy1, vadv;
         if (vertical_glyph_box(*fi, gi, &vx0, &vbw, &vbh, &vy1, &vadv)) {
@@ -3360,7 +3838,6 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
         }
     }
     /* hints fit the untransformed pixel grid: a scaled or rotated glyph is loaded unhinted (linear advance) */
-    bool unhinted = (fmt & 0x100 /* GGO_UNHINTED */) || xf;
     int load = unhinted ? FT_LOAD_NO_HINTING : (FT_LOAD_DEFAULT | (fi->mono_render ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL));
     { tt::ScopedLock fl(fi->file->mu); if (xf && !FT_IS_SCALABLE(fi->face)) return 0xFFFFFFFF; }   /* a bitmap font cannot be transformed */
     /* GGO_NATIVE/BEZIER (and a transform) need the outline; metrics and bitmaps use an embedded strike like
@@ -3390,7 +3867,6 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
     FT_Size fts = fi->size;
     int fi_ascent = fi->ascent, fi_descent = fi->descent;
     bool fi_synth_bold = fi->synth_bold;
-    bool want_buf = (buf != nullptr && n != 0);
     bool can_unlock = (tt_gdi_lock_depth() == 1);
     bool loaded = false;
     FT_BBox bb = {};
@@ -3400,138 +3876,9 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
     std::vector<uint8_t> out_bytes;
     {
         gdi_unlock_scope unlock(can_unlock);
-        tt::ScopedLock fl(ftf->mu);
-        FT_Face face = ftf->face;
-        if (face->size != fts) FT_Activate_Size(fts);
-        if (!FT_Load_Glyph(face, gi, load)) {
-            loaded = true;
-            FT_GlyphSlot s = face->glyph;
-            adv.x = s->advance.x;
-            if (xf) { FT_Outline_Transform(&s->outline, &mx); FT_Vector_Transform(&adv, &mx); }
-            if (s->format == FT_GLYPH_FORMAT_BITMAP)
-                bb = { (FT_Pos)s->bitmap_left * 64, ((FT_Pos)s->bitmap_top - (FT_Pos)s->bitmap.rows) * 64,
-                       ((FT_Pos)s->bitmap_left + (FT_Pos)s->bitmap.width) * 64, (FT_Pos)s->bitmap_top * 64 };
-            else FT_Outline_Get_CBox(&s->outline, &bb);
-            long x0 = bb.xMin >> 6, y0 = bb.yMin >> 6, x1 = (bb.xMax + 63) >> 6, y1 = (bb.yMax + 63) >> 6;
-            if (!xf) {
-                if (y1 > fi_ascent) y1 = fi_ascent;
-                if (y0 < -fi_descent) y0 = -fi_descent;
-                if (y1 < y0) y1 = y0;
-            }
-            out_gm.gmBlackBoxX = (UINT)std::max(1L, x1 - x0); out_gm.gmBlackBoxY = (UINT)std::max(1L, y1 - y0);
-            if (!xf && y1 - (long)out_gm.gmBlackBoxY < -fi_descent) y1 = std::min<long>(fi_ascent, -fi_descent + (long)out_gm.gmBlackBoxY);
-            out_gm.gmptGlyphOrigin = { (LONG)x0, (LONG)y1 };
-            out_gm.gmCellIncX = (short)(((adv.x + 32) >> 6) + (fi_synth_bold ? 1 : 0)); out_gm.gmCellIncY = (short)-((adv.y + 32) >> 6);
-            if (kind == 0) {
-                ret_val = metrics_bytes(out_gm);
-            } else if (kind == 2 || kind == 3) {
-                outline_writer w; w.cubic = kind == 3;
-                bool has_cubic = false;
-                if (!w.cubic) {
-                    for (int pi = 0; pi < s->outline.n_points; pi++)
-                        if (FT_CURVE_TAG(s->outline.tags[pi]) == FT_CURVE_TAG_CUBIC) { has_cubic = true; break; }
-                }
-                if (!w.cubic && !has_cubic) {
-                    const FT_Outline &ol = s->outline;
-                    auto is_on = [&](int idx) { return (FT_CURVE_TAG(ol.tags[idx]) & 1) != 0; };
-                    for (int ci = 0; ci < ol.n_contours; ci++) {
-                        int first = ci == 0 ? 0 : ol.contours[ci - 1] + 1;
-                        int last = ol.contours[ci];
-                        if (last <= first) continue;
-                        bool all_same = true;
-                        for (int k = first + 1; k <= last; k++)
-                            if (ol.points[k].x != ol.points[first].x || ol.points[k].y != ol.points[first].y) { all_same = false; break; }
-                        if (all_same) continue;
-                        FT_Vector start;
-                        std::vector<std::pair<FT_Vector, bool>> seq;
-                        seq.reserve((size_t)(last - first + 2));
-                        if (is_on(first)) {
-                            start = ol.points[first];
-                            for (int k = first + 1; k <= last; k++) seq.push_back({ ol.points[k], is_on(k) });
-                        } else if (is_on(last)) {
-                            start = ol.points[last];
-                            for (int k = first; k < last; k++) seq.push_back({ ol.points[k], is_on(k) });
-                        } else {
-                            start = { (ol.points[last].x + ol.points[first].x) / 2, (ol.points[last].y + ol.points[first].y) / 2 };
-                            for (int k = first; k <= last; k++) seq.push_back({ ol.points[k], is_on(k) });
-                        }
-                        if (!seq.empty() && !seq.back().second)
-                            seq.push_back({ start, true });
-                        o_move(&start, &w);
-                        size_t si = 0;
-                        while (si < seq.size()) {
-                            if (seq[si].second) {
-                                add_point(w, 1 /* TT_PRIM_LINE */, seq[si].first.x, seq[si].first.y);
-                                si++;
-                            } else {
-                                close_curve(w);
-                                while (si < seq.size() && !seq[si].second) {
-                                    add_point(w, 2 /* TT_PRIM_QSPLINE */, seq[si].first.x, seq[si].first.y);
-                                    si++;
-                                }
-                                if (si < seq.size()) {
-                                    add_point(w, 2 /* TT_PRIM_QSPLINE */, seq[si].first.x, seq[si].first.y);
-                                    si++;
-                                }
-                                close_curve(w);
-                            }
-                        }
-                    }
-                } else {
-                    FT_Outline_Funcs fn = { o_move, o_line, o_conic, o_cubic, 0, 0 };
-                    FT_Outline_Decompose(&s->outline, &fn, &w);
-                }
-                if (!(w.out.empty() && want_buf)) {
-                    if (!want_buf) ret_val = (DWORD)w.out.size();
-                    else if (n >= w.out.size()) { out_bytes = std::move(w.out); ret_val = (DWORD)out_bytes.size(); }
-                }
-            } else {
-                bool mono = kind == 1;
-                int levels = kind == 4 ? 4 : kind == 5 ? 16 : kind == 6 ? 64 : 1;
-                if (((double)bb.xMax - bb.xMin + 192) * ((double)bb.yMax - bb.yMin + 192) <= 4096.0 * 4096.0 * 4096.0) {
-                    bool blank = s->format == FT_GLYPH_FORMAT_OUTLINE && !s->outline.n_contours;
-                    if (!FT_Render_Glyph(s, mono ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) {
-                        FT_Bitmap &b = s->bitmap;
-                        if (blank || !b.width || !b.rows) {
-                            if (!want_buf) {
-                                out_gm.gmBlackBoxX = 1; out_gm.gmBlackBoxY = 1; out_gm.gmptGlyphOrigin = { 0, 0 };
-                                ret_val = 0;
-                            }
-                        } else {
-                            int bw = (int)b.width, bh = (int)b.rows;
-                            out_gm.gmBlackBoxX = (UINT)bw; out_gm.gmBlackBoxY = (UINT)bh; out_gm.gmptGlyphOrigin = { s->bitmap_left, s->bitmap_top };
-                            uint64_t stride64 = 0, size64 = 0;
-                            if (tt_dib_size((uint64_t)b.width, (uint64_t)b.rows, mono ? 1u : 8u, &stride64, &size64, 0xFFFFFFFEu)) {
-                                size_t pitch = (size_t)stride64;
-                                DWORD size = (DWORD)size64;
-                                if (!want_buf) {
-                                    ret_val = size;
-                                } else if (n >= size) {
-                                    if (!tt_mem_writable(buf, size)) {
-                                        tt_set_last_error(ERROR_NOACCESS);
-                                    } else if (tt::try_vec_grow(out_bytes, size)) {
-                                        FT_Bitmap px; FT_Bitmap_Init(&px);
-                                        if (!FT_Bitmap_Convert(s->library, &b, &px, 1) && (int)px.width == bw && (int)px.rows == bh) {
-                                            int top = std::max(1, (int)px.num_grays - 1);
-                                            out_bytes.assign(size, 0);
-                                            for (int y = 0; y < bh; y++)
-                                                for (int x = 0; x < bw; x++) {
-                                                    int v = px.buffer[(intptr_t)y * px.pitch + x] * 255 / top;
-                                                    uint8_t *o = out_bytes.data() + (size_t)y * pitch;
-                                                    if (mono) { if (v >= 128) o[x / 8] |= (uint8_t)(0x80 >> (x % 8)); }
-                                                    else o[x] = (uint8_t)((v * levels + 127) / 255);
-                                                }
-                                            ret_val = size;
-                                        }
-                                        FT_Bitmap_Done(s->library, &px);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        loaded = load_glyph_outline_ft(ftf, fts, fi_ascent, fi_descent, fi_synth_bold,
+                                       gi, load, kind, xf, mx, want_buf, n, buf,
+                                       &bb, &adv, &out_gm, &out_bytes, &ret_val);
     }
     if (loaded && cache) {
         fi->boxes.put(box_key, { bb, adv.x });

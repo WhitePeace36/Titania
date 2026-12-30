@@ -569,16 +569,28 @@ static WINAPI GpStatus tt_GdipPrivateAddFontFile(GpFontCollection *c, const WCHA
     HANDLE h = g.CreateFileW(file, 0x80000000, 1, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(intptr_t)-1) return FileNotFound;
     int64_t size = 0;
-    GuestStage<BYTE, 2048> data;
-    DWORD got = 0;
-    bool ok = g.GetFileSizeEx(h, &size) && size > 0 && size < 0x40000000;
-    bool alloc_ok = ok && data.alloc((size_t)size);
-    if (alloc_ok) ok = g.ReadFile(h, data.p, (DWORD)size, &got, nullptr) && got == (DWORD)size;
+    if (!g.GetFileSizeEx(h, &size) || size <= 0) { g.CloseHandle(h); return FileNotFound; }
+    if ((uint64_t)size > (uint64_t)SIZE_MAX) { g.CloseHandle(h); return OutOfMemory; }
+    size_t total = (size_t)size;
+    std::vector<BYTE> data;
+    if (!tt::try_vec_grow(data, total)) { g.CloseHandle(h); return OutOfMemory; }
+    data.resize(total);
+    size_t csz = std::min<size_t>(total, 65536u);
+    GuestStage<BYTE, 2048> chunk;
+    if (!chunk.alloc(csz)) { g.CloseHandle(h); return OutOfMemory; }
+    size_t off = 0;
+    bool ok = true;
+    while (off < total) {
+        DWORD want = (DWORD)std::min<size_t>(csz, total - off);
+        DWORD got = 0;
+        if (!g.ReadFile(h, chunk.p, want, &got, nullptr) || got == 0 || got > want) { ok = false; break; }
+        memcpy(data.data() + off, chunk.p, got);
+        off += got;
+    }
     g.CloseHandle(h);
-    if (ok && !alloc_ok) return OutOfMemory;
     if (!ok) return FileNotFound;
     if (!g.AddFontResourceExW(file, 0x10 /* FR_PRIVATE */, nullptr)) return FileNotFound;
-    GpStatus st = add_font_bytes(c, data.p, (size_t)size, file);
+    GpStatus st = add_font_bytes(c, data.data(), total, file);
     if (st != Ok) { g.RemoveFontResourceExW(file, 0x10, nullptr); return st; }
     return Ok;
 }

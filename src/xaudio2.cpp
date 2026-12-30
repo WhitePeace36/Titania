@@ -646,7 +646,12 @@ static UINT32 fetch_compressed(Voice *v, const SrcFormat &f, const BYTE *audio_d
     if (v->cdata != audio_data || s < v->cbase) {
         tt_xa_codec_flush(v->codec);
         UINT32 k = 0;
-        if (dpds_n) while (k + 1 < npkt && k < dpds_n && dpds[k] / (2 * ch) <= s) k++;
+        if (dpds_n && npkt > 1) {
+            size_t lim = std::min<size_t>(dpds_n, (size_t)(npkt - 1));
+            const UINT32 *it = std::upper_bound(dpds, dpds + lim, s,
+                [ch](UINT32 target, UINT32 bytes) { return target < bytes / (2u * ch); });
+            k = (UINT32)(it - dpds);
+        }
         v->next_pkt = k;
         v->cbase = k && k <= dpds_n ? dpds[k - 1] / (2 * ch) : 0;
         v->cache.clear();
@@ -654,10 +659,17 @@ static UINT32 fetch_compressed(Voice *v, const SrcFormat &f, const BYTE *audio_d
         v->cdata = audio_data;
     }
     while (!v->ceof && s + (UINT64)n > v->cbase + cached()) {
-        if (s > v->cbase) {   /* drop what has been consumed */
-            UINT64 drop = s - v->cbase < cached() ? s - v->cbase : cached();
-            v->cache.erase(v->cache.begin(), v->cache.begin() + (size_t)drop * ch);
-            v->cbase += drop;
+        if (s > v->cbase) {   /* amortized O(1) prefix drop: O(1) clear when fully consumed, compact only once >= half consumed */
+            UINT64 cur = cached(), consumed = s - v->cbase;
+            if (consumed >= cur) {
+                v->cache.clear();
+                v->cbase += cur;
+            } else if (consumed >= 4096 && consumed >= cur / 2) {
+                size_t keep = (size_t)(cur - consumed) * ch;
+                memmove(v->cache.data(), v->cache.data() + (size_t)consumed * ch, keep * sizeof(float));
+                v->cache.resize(keep);
+                v->cbase += consumed;
+            }
         }
         int r;
         if (v->next_pkt >= npkt) { tt_xa_codec_decode(v->codec, nullptr, 0, &v->cache); v->ceof = true; break; }   /* drain the decoder */

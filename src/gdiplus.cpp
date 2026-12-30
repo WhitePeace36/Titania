@@ -60,7 +60,7 @@ WINAPI void gp_obj_reg(const void *p, uint8_t kind)
     GpLiveCacheSlot &cs = st.cache[(h >> 6) & (GP_LIVE_CACHE_SLOTS - 1u)];
     tt::ScopedWrLock l(st.lock);
     if (!st.map) st.map = new (std::nothrow) std::unordered_map<const void *, uint8_t>();
-    if (!st.map) return;
+    if (!st.map || !tt::try_hash_insert_probe(*st.map)) return;
     (*st.map)[p] = kind;
     uint32_t s = __atomic_load_n(&cs.seq, __ATOMIC_RELAXED);
     __atomic_store_n(&cs.seq, s + 1u, __ATOMIC_RELAXED);
@@ -215,7 +215,7 @@ GpImage::GpImage()
     {
         tt::ScopedWrLock l(g_live_img_mu);
         if (!g_live_imgs) g_live_imgs = new (std::nothrow) std::unordered_set<GpImage *>();
-        if (g_live_imgs) g_live_imgs->insert(this);
+        if (g_live_imgs && tt::try_hash_insert_probe(*g_live_imgs)) g_live_imgs->insert(this);
     }
     gp_obj_reg(this, GP_KIND_IMAGE);
 }
@@ -628,10 +628,18 @@ GpStatus gp_decode_frame(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
     }
     f->Release();
     if (FAILED(hr)) return gp_status(hr);
-    if (bw) pal = { 0xff000000u, 0xffffffffu };
-    else if (gray8_idx) {
+    if (bw) {
+        if (!tt::try_vec_grow(pal, 2)) return OutOfMemory;
+        pal.assign({ 0xff000000u, 0xffffffffu });
+    } else if (gray8_idx) {
+        if (!tt::try_vec_grow(pal, 256)) return OutOfMemory;
         pal.resize(256);
         for (UINT i = 0; i < 256; i++) pal[i] = 0xff000000u | (i * 0x010101u);
+    }
+    std::vector<ARGB> new_pal;
+    if (!pal.empty()) {
+        if (!tt::try_vec_grow(new_pal, pal.size())) return OutOfMemory;
+        new_pal.assign(pal.begin(), pal.end());
     }
     GpPxBuf *new_own = GpPxBuf::wrap(buf.p);
     if (!new_own) { buf.p = nullptr; return OutOfMemory; }
@@ -644,7 +652,7 @@ GpStatus gp_decode_frame(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
         __atomic_store_n(&b->pbgra_valid, false, __ATOMIC_RELEASE);
         b->own_buf = new_own; b->bits = new_own->data;
         b->w = w; b->h = h; b->fmt = fmt; b->pf = dpf; b->stride = (INT)stride;
-        b->pal.assign(pal.begin(), pal.end());
+        b->pal.swap(new_pal);
         b->palflags = gray8_idx ? PaletteFlagsGrayScale : 0;
         for (ARGB c : b->pal) if ((c >> 24) != 0xff) b->palflags |= PaletteFlagsHasAlpha;
     }
