@@ -2110,14 +2110,13 @@ public:
     }
     HRESULT append_len(uint64_t len)
     {
-        AddRef();
-        tt::UnwindUndo self_undo(this, [](void *p) { if (p && !tt_unwind_ending) ((SourceBuffer *)p)->Release(); });
+        tt::SelfPin<SourceBuffer> self_pin(this);
         tt::UnwindUndo upd_undo((void *)nullptr, unwind_updating, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
-            if (updating_) { l.unlock(); self_undo.end(); Release(); return E_INVALID_OPERATION_; }
+            if (updating_) return E_INVALID_OPERATION_;
             uint64_t next_total = 0;
-            if (!tt::checked_add(total_bytes_, len, &next_total)) { l.unlock(); self_undo.end(); Release(); return E_OUTOFMEMORY; }
+            if (!tt::checked_add(total_bytes_, len, &next_total)) return E_OUTOFMEMORY;
             updating_ = true;
             upd_undo.held(this);
         }
@@ -2155,18 +2154,12 @@ public:
             updating_ = false;
             upd_undo.end();
         }
-        if (oom) {
-            self_undo.end();
-            Release();
-            return E_OUTOFMEMORY;
-        }
+        if (oom) return E_OUTOFMEMORY;
         if (n && tt_probe_com_iface(n, 8, true)) {
             tt::AppCall app;
             n->OnUpdate();
             n->OnUpdateEnd();
         }
-        self_undo.end();
-        Release();
         return S_OK;
     }
     HRESULT WINAPI Append(const BYTE *data, DWORD len) override
@@ -2210,12 +2203,11 @@ public:
     HRESULT WINAPI Remove(double start, double end) override
     {
         if (isnan(start) || isnan(end) || start < 0.0 || end <= start) return E_INVALIDARG;
-        AddRef();
-        tt::UnwindUndo self_undo(this, [](void *p) { if (p && !tt_unwind_ending) ((SourceBuffer *)p)->Release(); });
+        tt::SelfPin<SourceBuffer> self_pin(this);
         tt::UnwindUndo upd_undo((void *)nullptr, unwind_updating, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
-            if (updating_) { l.unlock(); self_undo.end(); Release(); return E_INVALID_OPERATION_; }
+            if (updating_) return E_INVALID_OPERATION_;
             updating_ = true;
             upd_undo.held(this);
         }
@@ -2251,18 +2243,12 @@ public:
             updating_ = false;
             upd_undo.end();
         }
-        if (oom) {
-            self_undo.end();
-            Release();
-            return E_OUTOFMEMORY;
-        }
+        if (oom) return E_OUTOFMEMORY;
         if (n && tt_probe_com_iface(n, 8, true)) {
             tt::AppCall app;
             n->OnUpdate();
             n->OnUpdateEnd();
         }
-        self_undo.end();
-        Release();
         return S_OK;
     }
 };

@@ -10452,6 +10452,7 @@ run "test_h53_tail_mshtml_net_1440 (Hunt 53 tail: H53-PRF-08 mshtml/netapi32 WIN
 run "test_h54_p0_dlk1_shell_1440 (Hunt 53+54 P0/P1 COM + Shell + MF + WinRT closure wave)" "TEST_H54_P0_DLK1_SHELL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h54_p0_dlk1_shell_1440.exe
 run "test_h54_p2_uni_misc_1440 (H54-UNI-01/03/04 + H54-AV-04/06 + H53-UNI-04 unification/OOM/depth-cap wave)" "TEST_H54_P2_UNI_MISC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h54_p2_uni_misc_1440.exe
 run "test_h54_p1_spawn_vm_uni_1440 (Hunt 53+54 Core/Loader/User32/D3DRM/Spawn/GDI/NTDLL/DWrite/Security closure)" "TEST_H54_P1_SPAWN_VM_UNI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h54_p1_spawn_vm_uni_1440.exe
+run "test_h54_p0_mf_wic_tail_1440 (Hunt 53+54 P0/P1 WIC/MF/COM teardown, H54-DLK-01/09/10, H54-COM-01..04, H54-AV-04, H53-UNI-06)" "TEST_H54_P0_MF_WIC_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h54_p0_mf_wic_tail_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

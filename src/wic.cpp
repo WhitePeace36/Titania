@@ -20,6 +20,7 @@
 #include "util/host_io.h"
 #include "util/fd_io.h"
 #include "util/istream_read.h"
+#include "util/plain_lock.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
@@ -1284,9 +1285,26 @@ public:
     std::vector<WICColor> spal, dpal;
     DWORD dpal_type = WICBitmapPaletteTypeCustom;
     double thr = 0;
+    LONG own_refs_ = 1;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     explicit Converter(bool def = false) : default_only(def) {}
-    ~Converter() { if (src) { tt::AppCall app; src->Release(); } }
+    ~Converter() { pthread_mutex_destroy(&lock); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Converter *>(p);
+        if (!self || tt_unwind_ending) return;
+        IWICBitmapSource_ *s = self->src;
+        self->src = nullptr;
+        delete self;
+        if (s) tt::com_release_safe(s);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWICFormatConverter, &IID_IWICBitmapSource }); }
     HRESULT WINAPI GetSize(UINT *w, UINT *h) override { if (!w || !h) return E_INVALIDARG; if (!src) return WINCODEC_ERR_NOTINITIALIZED; SelfPin self_pin(static_cast<IWICFormatConverter_ *>(this)); tt::AppCall app; return src->GetSize(w, h); }
     HRESULT WINAPI WIC_NOSP GetPixelFormat(GUID *f) override
@@ -1636,9 +1654,26 @@ public:
     UINT w = 0, h = 0; DWORD mode = 0;
     const wic_pf *pf = nullptr;
     wic_buf out; bool scaled = false; UINT ostride = 0;
+    LONG own_refs_ = 1;
     bool initializing = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    ~Scaler() { if (src) { tt::AppCall app; src->Release(); } pthread_mutex_destroy(&lock); }
+    ~Scaler() { pthread_mutex_destroy(&lock); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Scaler *>(p);
+        if (!self || tt_unwind_ending) return;
+        IWICBitmapSource_ *s = self->src;
+        self->src = nullptr;
+        delete self;
+        if (s) tt::com_release_safe(s);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **o) override
     {
         if (!wic_poke_null(o)) return E_POINTER;
@@ -1799,26 +1834,35 @@ public:
     {
         if (!tt_probe_com_iface(s, 8, true) || !nw || !nh || m > WICBitmapInterpolationModeHighQualityCubic) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICBitmapScaler_ *>(this));
+        tt::UnwindUndo init_undo((void *)nullptr, [](void *x) {
+            if (!x) return;
+            auto *self = static_cast<Scaler *>(x);
+            tt::PlainLock l(self->lock);
+            self->initializing = false;
+        }, /*at_end=*/true);
         {
             tt::ScopedLock l(lock);
             if (src || initializing) return WINCODEC_ERR_WRONGSTATE;
             initializing = true;
+            init_undo.held(this);
         }
-        tt::UnwindUndo init_undo(this, [](void *x) { auto *self = (Scaler *)x; tt::ScopedLock l(self->lock); self->initializing = false; });
         auto fail = [&](HRESULT hr) { tt::ScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
         GUID g; HRESULT hr;
         { tt::AppCall app; hr = s->GetPixelFormat(&g); }
         if (FAILED(hr)) return fail(hr);
         const wic_pf *p = wic_pf_find(g);
         if (!p || !p->bpp) return fail(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
+        tt::CallRefs refs;
         { tt::AppCall app; s->AddRef(); }
+        refs.hold(s, [](void *q) { tt::com_release_safe(static_cast<IWICBitmapSource_ *>(q)); });
         {
             tt::ScopedLock l(lock);
             w = nw; h = nh; mode = m; pf = p;
             __atomic_store_n(&src, s, __ATOMIC_RELEASE);
             initializing = false;
+            init_undo.end();
+            refs.give(s);
         }
-        init_undo.end();
         return S_OK;
     }
 };
@@ -1827,9 +1871,26 @@ public:
 class Clipper final : public tt::Com<Clipper, IWICBitmapClipper_> {
 public:
     IWICBitmapSource_ *src = nullptr; WICRect clip = {};
+    LONG own_refs_ = 1;
     bool initializing = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    ~Clipper() { if (src) { tt::AppCall app; src->Release(); } pthread_mutex_destroy(&lock); }
+    ~Clipper() { pthread_mutex_destroy(&lock); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Clipper *>(p);
+        if (!self || tt_unwind_ending) return;
+        IWICBitmapSource_ *s = self->src;
+        self->src = nullptr;
+        delete self;
+        if (s) tt::com_release_safe(s);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICBitmapClipper, &IID_IWICBitmapSource }); }
     HRESULT WINAPI WIC_NOSP GetSize(UINT *w, UINT *h) override
     {
@@ -1862,25 +1923,34 @@ public:
         WICRect in_rc{};
         if (!tt_probe_com_iface(s, 8, true) || !rc || !tt_peek_copy(&in_rc, rc, sizeof(in_rc))) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICBitmapClipper_ *>(this));
+        tt::UnwindUndo init_undo((void *)nullptr, [](void *x) {
+            if (!x) return;
+            auto *self = static_cast<Clipper *>(x);
+            tt::PlainLock l(self->lock);
+            self->initializing = false;
+        }, /*at_end=*/true);
         {
             tt::ScopedLock l(lock);
             if (src || initializing) return WINCODEC_ERR_WRONGSTATE;
             initializing = true;
+            init_undo.held(this);
         }
-        tt::UnwindUndo init_undo(this, [](void *x) { auto *self = (Clipper *)x; tt::ScopedLock l(self->lock); self->initializing = false; });
         auto fail = [&](HRESULT hr) { tt::ScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
         UINT w, h; HRESULT hr;
         { tt::AppCall app; hr = s->GetSize(&w, &h); }
         if (FAILED(hr)) return fail(hr);
         if (in_rc.X < 0 || in_rc.Y < 0 || in_rc.Width <= 0 || in_rc.Height <= 0 || (uint64_t)in_rc.X + in_rc.Width > w || (uint64_t)in_rc.Y + in_rc.Height > h) return fail(E_INVALIDARG);
+        tt::CallRefs refs;
         { tt::AppCall app; s->AddRef(); }
+        refs.hold(s, [](void *q) { tt::com_release_safe(static_cast<IWICBitmapSource_ *>(q)); });
         {
             tt::ScopedLock l(lock);
             clip = in_rc;
             __atomic_store_n(&src, s, __ATOMIC_RELEASE);
             initializing = false;
+            init_undo.end();
+            refs.give(s);
         }
-        init_undo.end();
         return S_OK;
     }
 };
@@ -1892,9 +1962,26 @@ class FlipRotator final : public tt::Com<FlipRotator, IWICBitmapFlipRotator_> {
 public:
     IWICBitmapSource_ *src = nullptr; DWORD opt = 0;
     const wic_pf *pf = nullptr; SourceCache cache;
+    LONG own_refs_ = 1;
     bool initializing = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    ~FlipRotator() { if (src) { tt::AppCall app; src->Release(); } pthread_mutex_destroy(&lock); }
+    ~FlipRotator() { pthread_mutex_destroy(&lock); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<FlipRotator *>(p);
+        if (!self || tt_unwind_ending) return;
+        IWICBitmapSource_ *s = self->src;
+        self->src = nullptr;
+        delete self;
+        if (s) tt::com_release_safe(s);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     bool swapped() const { return (opt & 3) == 1 || (opt & 3) == 3; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICBitmapFlipRotator, &IID_IWICBitmapSource }); }
     HRESULT WINAPI GetSize(UINT *w, UINT *h) override
@@ -1992,26 +2079,35 @@ public:
     {
         if (!tt_probe_com_iface(s, 8, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICBitmapFlipRotator_ *>(this));
+        tt::UnwindUndo init_undo((void *)nullptr, [](void *x) {
+            if (!x) return;
+            auto *self = static_cast<FlipRotator *>(x);
+            tt::PlainLock l(self->lock);
+            self->initializing = false;
+        }, /*at_end=*/true);
         {
             tt::ScopedLock l(lock);
             if (src || initializing) return WINCODEC_ERR_WRONGSTATE;
             initializing = true;
+            init_undo.held(this);
         }
-        tt::UnwindUndo init_undo(this, [](void *x) { auto *self = (FlipRotator *)x; tt::ScopedLock l(self->lock); self->initializing = false; });
         auto fail = [&](HRESULT hr) { tt::ScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
         GUID g; HRESULT hr;
         { tt::AppCall app; hr = s->GetPixelFormat(&g); }
         if (FAILED(hr)) return fail(hr);
         const wic_pf *p = wic_pf_find(g);
         if (!p || !p->bpp) return fail(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
+        tt::CallRefs refs;
         { tt::AppCall app; s->AddRef(); }
+        refs.hold(s, [](void *q) { tt::com_release_safe(static_cast<IWICBitmapSource_ *>(q)); });
         {
             tt::ScopedLock l(lock);
             opt = o; pf = p;
             __atomic_store_n(&src, s, __ATOMIC_RELEASE);
             initializing = false;
+            init_undo.end();
+            refs.give(s);
         }
-        init_undo.end();
         return S_OK;
     }
 };
@@ -2622,12 +2718,34 @@ class WicImageEncoder final : public tt::Com<WicImageEncoder, tt_wic_imgenc::IWI
         return hr;
     }
 
+    LONG own_refs_ = 1;
 public:
     WicImageEncoder(IWICImagingFactory_ *f, tt::IUnknown *dev) : fac_(f), d2d_dev_(dev) { fac_->AddRef(); }
-    ~WicImageEncoder()
+    ~WicImageEncoder() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        tt_wic_imgenc::release_com_safe(d2d_dev_);
-        if (fac_) fac_->Release();
+        auto *self = static_cast<WicImageEncoder *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        if (tt::IUnknown *d = self->d2d_dev_) {
+            self->d2d_dev_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_wic_imgenc::release_com_safe(d);
+        }
+        if (IWICImagingFactory_ *f = self->fac_) {
+            self->fac_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            f->Release();
+        }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

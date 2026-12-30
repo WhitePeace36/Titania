@@ -4092,7 +4092,7 @@ class ComMultiCondition final : public tt::Com<ComMultiCondition<Iface, IID_This
 public:
     explicit ComMultiCondition(tt::TryBuf c) : children_(std::move(c)), owned_n_(0)
     {
-        tt::UnwindUndo self_u(this, [](void *p) { delete static_cast<ComMultiCondition *>(p); });
+        tt::UnwindUndo self_u(this, destroy);
         size_t n = child_count();
         auto *arr = const_cast<IUIAutomationCondition_ **>(
             reinterpret_cast<IUIAutomationCondition_ *const *>(children_.data()));
@@ -4104,9 +4104,30 @@ public:
     }
     explicit ComMultiCondition(AdoptTag) {}
     void adopt_children(tt::TryBuf c) { children_ = std::move(c); owned_n_ = child_count(); }
-    ~ComMultiCondition()
+    LONG own_refs_ = 1;
+    ~ComMultiCondition() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        for (size_t i = 0; i < owned_n_; ++i) tt::com_release_safe(child_at(i));
+        auto *self = static_cast<ComMultiCondition *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->owned_n_) {
+            tt::UnwindUndo retry(self, destroy);
+            while (self->owned_n_) {
+                size_t idx = --self->owned_n_;
+                IUIAutomationCondition_ *c = self->child_at(idx);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (c) tt::com_release_safe(c);
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -4216,17 +4237,34 @@ using ComAndCondition = ComMultiCondition<IUIAutomationAndCondition_, &IID_IUIAu
 using ComOrCondition  = ComMultiCondition<IUIAutomationOrCondition_,  &IID_IUIAutomationOrCondition_>;
 
 class ComNotCondition final : public tt::Com<ComNotCondition, IUIAutomationNotCondition_> {
+    LONG own_refs_ = 1;
     IUIAutomationCondition_ *child_;
 public:
     explicit ComNotCondition(IUIAutomationCondition_ *c) : child_(nullptr)
     {
         if (c) {
-            tt::UnwindUndo self_u(this, [](void *p) { delete static_cast<ComNotCondition *>(p); });
+            tt::UnwindUndo self_u(this, destroy);
             if (tt::com_addref_safe(c)) child_ = c;
             self_u.end();
         }
     }
-    ~ComNotCondition() { tt::com_release_safe(child_); }
+    ~ComNotCondition() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ComNotCondition *>(p);
+        if (!self || tt_unwind_ending) return;
+        IUIAutomationCondition_ *ch = self->child_;
+        self->child_ = nullptr;
+        delete self;
+        if (ch) tt::com_release_safe(ch);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -5456,12 +5494,33 @@ class ComTreeWalker final : public tt::Com<ComTreeWalker, IUIAutomationTreeWalke
         if (next) tt_UiaNodeRelease(next);
         return S_OK;
     }
+    LONG own_refs_ = 1;
 public:
-    explicit ComTreeWalker(IUIAutomationCondition_ *c, bool is_v8 = false) : cond_(c), is_v8_(is_v8)
+    explicit ComTreeWalker(IUIAutomationCondition_ *c, bool is_v8 = false) : cond_(nullptr), is_v8_(is_v8)
     {
-        if (cond_ && !tt::com_addref_safe(cond_)) cond_ = nullptr;
+        if (c) {
+            tt::UnwindUndo self_u(this, destroy);
+            if (tt::com_addref_safe(c)) cond_ = c;
+            self_u.end();
+        }
     }
-    ~ComTreeWalker() { tt::com_release_safe(cond_); }
+    ~ComTreeWalker() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ComTreeWalker *>(p);
+        if (!self || tt_unwind_ending) return;
+        IUIAutomationCondition_ *c = self->cond_;
+        self->cond_ = nullptr;
+        delete self;
+        if (c) tt::com_release_safe(c);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -8720,11 +8779,15 @@ public:
             self_u.end();
         }
     }
-    ~UiaProviderIAccessible()
+    ~UiaProviderIAccessible() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        IRawElementProviderSimple_ *p = prov_;
-        prov_ = nullptr;
-        tt::com_release_safe(p);
+        auto *self = static_cast<UiaProviderIAccessible *>(p);
+        if (!self || tt_unwind_ending) return;
+        IRawElementProviderSimple_ *pr = self->prov_;
+        self->prov_ = nullptr;
+        delete self;
+        if (pr) tt::com_release_safe(pr);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -8744,7 +8807,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) destroy(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *pctinfo) override

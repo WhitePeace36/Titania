@@ -52,11 +52,13 @@
 #include <unistd.h>
 
 namespace {
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+static inline HRESULT wmv_qi(tt::IUnknown *u, const GUID &iid, void **out)
+{
+    tt::StackGuid sg(iid);
+    if (!sg) return E_OUTOFMEMORY;
+    tt::AppCall app;
+    return u->QueryInterface(sg, out);
+}
 }
 #include <algorithm>
 #include <deque>
@@ -1017,8 +1019,7 @@ public:
         if (obj_hr >= 0 && obj && tt_probe_com_iface(obj, 3, true)) {
             refs.hold(obj, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
             void *p = nullptr;
-            HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IoDone::IID_IoDone), &p); }
+            HRESULT qhr = wmv_qi(obj, IoDone::IID_IoDone, &p);
             if (qhr >= 0 && p && tt_probe_com_iface(p, 3, true)) {
                 refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
                 ULONG bytes = static_cast<IoDone *>(p)->bytes;
@@ -5287,10 +5288,7 @@ public:
             return hr;
         }
         IWMReaderCallbackAdvanced_ *cba = nullptr;
-        {
-            tt::AppCall app;
-            if (cb->QueryInterface(StackGuid(IID_IWMReaderCallbackAdvanced), (void **)&cba) < 0) cba = nullptr;
-        }
+        if (wmv_qi(cb, IID_IWMReaderCallbackAdvanced, (void **)&cba) < 0) cba = nullptr;
         if (cba) {
             if (!tt_probe_com_iface(cba, 9, true)) {
                 tt::com_release_safe(cba);
@@ -5630,8 +5628,7 @@ public:
         int ver = 0x90000, sf = 1;
         { tt::AppCall app; prof->GetVersion(&ver); }
         IWMProfile3_ *p3 = nullptr;
-        HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = prof->QueryInterface(StackGuid(IID_IWMProfile3), (void **)&p3); }
+        HRESULT qhr = wmv_qi(prof, IID_IWMProfile3, (void **)&p3);
         if (qhr >= 0 && p3) {
             refs.hold(p3, [](void *x) { tt::com_release_safe(static_cast<IWMProfile3_ *>(x)); });
             if (tt_probe_com_iface(p3, 24, true)) { tt::AppCall app; p3->GetStorageFormat(&sf); }
@@ -6547,8 +6544,7 @@ class Writer final : public IWMWriter_ {
         { tt::AppCall app; sc->GetStreamType(&major); }
         out.mt.majortype = major;
         IWMMediaProps_ *mp = nullptr;
-        HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = sc->QueryInterface(StackGuid(IID_IWMMediaProps), (void **)&mp); }
+        HRESULT hr = wmv_qi(sc, IID_IWMMediaProps, (void **)&mp);
         if (hr >= 0 && mp) {
             tt::UnwindUndo mp_guard(mp, [](void *p) { if (p) tt::com_release_safe(static_cast<IWMMediaProps_ *>(p)); }, /*at_end=*/false);
             if (tt_probe_com_iface(mp, 6, true)) {
@@ -7220,18 +7216,26 @@ public:
         auto &live_sinks = *live_sinks_b.v;
         tt::UnwindUndo drain_guard((void *)nullptr, Advanced::sink_retired_drain_undo, /*at_end=*/false);
         tt::UnwindUndo reader_guard((void *)nullptr, Advanced::sink_reader_host_undo, /*at_end=*/true);
-        {
-            tt::NoStop ns;
-            tt::UnwindLock l(core_.lock);
-            if (!writing_) return NS_E_INVALID_REQUEST;
-            if (!sinks_.empty() && !tt::try_vec_grow(sink_snap, sinks_.size())) return E_OUTOFMEMORY;
-            writing_ = false;
-            sink_snap = sinks_;
-            if (!sink_snap.empty()) {
-                sink_readers_++;
-                drain_guard.held(this);
-                reader_guard.held(this);
+        for (;;) {
+            size_t need = 0;
+            {
+                tt::NoStop ns;
+                tt::UnwindLock l(core_.lock);
+                if (!writing_) return NS_E_INVALID_REQUEST;
+                if (sink_snap.capacity() < sinks_.size()) {
+                    need = sinks_.size();
+                } else {
+                    writing_ = false;
+                    sink_snap.assign(sinks_.begin(), sinks_.end());
+                    if (!sink_snap.empty()) {
+                        sink_readers_++;
+                        drain_guard.held(this);
+                        reader_guard.held(this);
+                    }
+                    break;
+                }
             }
+            if (!tt::try_vec_grow(sink_snap, need)) return E_OUTOFMEMORY;
         }
         if (!sink_snap.empty()) {
             for (tt::IUnknown *s : sink_snap) {
@@ -7256,8 +7260,7 @@ public:
 #endif
         for (tt::IUnknown *s : live_sinks) {
             IWMWriterSink_ *ws = nullptr;
-            HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = s->QueryInterface(StackGuid(IID_IWMWriterSink), (void **)&ws); }
+            HRESULT qhr = wmv_qi(s, IID_IWMWriterSink, (void **)&ws);
             if (qhr >= 0 && ws && tt_probe_com_iface(ws, 8, true)) {
                 sink_refs.hold(ws, [](void *x) { tt::com_release_safe(static_cast<IWMWriterSink_ *>(x)); });
                 { tt::AppCall app; ws->OnEndWriting(); }
@@ -7308,11 +7311,8 @@ public:
         if (!exists) return (HRESULT)0x80070002;
         IWMReaderCallback_ *scb = nullptr;
         HRESULT qhr = E_NOINTERFACE;
-        {
-            tt::AppCall app;
-            qhr = cb->QueryInterface(StackGuid(IID_IWMStatusCallback), (void **)&scb);
-            if (qhr < 0 || !scb) qhr = cb->QueryInterface(StackGuid(IID_IWMReaderCallback), (void **)&scb);
-        }
+        qhr = wmv_qi(cb, IID_IWMStatusCallback, (void **)&scb);
+        if (qhr < 0 || !scb) qhr = wmv_qi(cb, IID_IWMReaderCallback, (void **)&scb);
         if (qhr >= 0 && scb && tt_probe_com_iface(scb, 4, true)) {
             tt::CallRefs refs;
             refs.hold(scb, [](void *x) { tt::com_release_safe(static_cast<IWMReaderCallback_ *>(x)); });

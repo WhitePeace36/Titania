@@ -7327,6 +7327,7 @@ public:
 /* ------------------------------------------------------------------ IUnsecuredApartment / IWbemUnsecuredApartment */
 
 class SinkStub final : public tt::Com<SinkStub, IWbemObjectSink> {
+    LONG own_refs_ = 1;
     IWbemObjectSink *inner_;
     explicit SinkStub(IWbemObjectSink *owned) : inner_(owned) {}
 public:
@@ -7337,7 +7338,23 @@ public:
         if (!ss) tt::com_release_safe(s);
         return ss;
     }
-    ~SinkStub() { tt::com_release_safe(inner_); }
+    ~SinkStub() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SinkStub *>(p);
+        if (!self || tt_unwind_ending) return;
+        IWbemObjectSink *in = self->inner_;
+        self->inner_ = nullptr;
+        delete self;
+        if (in) tt::com_release_safe(in);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemObjectSink }); }
     HRESULT WINAPI Indicate(LONG count, IWbemClassObject **objs) override
     {

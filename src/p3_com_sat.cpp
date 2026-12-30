@@ -2266,9 +2266,23 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
     std::map<std::u16string, tt::IInspectable *> entries;
     explicit RoPropertySetViewImpl(std::map<std::u16string, tt::IInspectable *> snap)
         : entries(std::move(snap)) {}
-    ~RoPropertySetViewImpl()
+    ~RoPropertySetViewImpl() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        for (auto &kv : entries) tt::com_release_safe(kv.second);
+        auto *self = static_cast<RoPropertySetViewImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->entries.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->entries.empty()) {
+                auto it = self->entries.begin();
+                tt::IInspectable *val = it->second;
+                self->entries.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (val) tt::com_release_safe(val);
+            }
+            retry.end();
+        }
+        delete self;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2281,7 +2295,7 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
     {
         return tt_winrt_iids(count, iids, { &IID_IMapView_HSTRING_Object_wt_ });
@@ -2509,32 +2523,67 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
     {
         if (!view || !tt_mem_writable(view, sizeof(*view))) return E_POINTER;
         *view = nullptr;
-        tt::CallRefs refs;
         using ItemVec = std::vector<std::pair<std::u16string, InspRef>>;
-        auto *items = new (std::nothrow) ItemVec();
-        if (!items) return E_OUTOFMEMORY;
-        refs.hold(items, [](void *p) { delete static_cast<ItemVec *>(p); });
-        {
-            tt::ScopedLock l(lock);
-            items->reserve(entries.size());
-            for (const auto &kv : entries) items->emplace_back(kv.first, kv.second);
-        }
         using EntryMap = std::map<std::u16string, tt::IInspectable *>;
-        auto *snap = new (std::nothrow) EntryMap();
-        if (!snap) return E_OUTOFMEMORY;
-        refs.hold(snap, [](void *p) { delete static_cast<EntryMap *>(p); });
-        for (const auto &it : *items) {
-            tt::IInspectable *p = it.second ? it.second->p : nullptr;
-            tt::IInspectable *val = nullptr;
-            if (p && tt::com_addref_safe(p)) {
-                val = p;
-                refs.hold(val, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
+        struct ItemDrain {
+            static void run(void *p)
+            {
+                auto *iv = static_cast<ItemVec *>(p);
+                if (!iv) return;
+                if (!tt_unwind_ending && !iv->empty()) {
+                    tt::UnwindUndo retry(iv, run);
+                    while (!iv->empty()) {
+                        InspRef r = std::move(iv->back().second);
+                        iv->pop_back();
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        r = InspRef{};
+                    }
+                    retry.end();
+                }
+                delete iv;
             }
-            snap->emplace(it.first, val);
+        };
+        RoPropertySetViewImpl *v = nullptr;
+        {
+            tt::CallRefs refs;
+            auto *items = new (std::nothrow) ItemVec();
+            if (!items) return E_OUTOFMEMORY;
+            refs.hold(items, ItemDrain::run);
+            bool oom = false;
+            {
+                tt::ScopedLock l(lock);
+                if (!tt::try_vec_grow(*items, entries.size())) {
+                    oom = true;
+                } else {
+                    for (const auto &kv : entries) {
+                        if (!tt::try_alloc_probe(kv.first.size() * sizeof(char16_t) + 32)) { oom = true; break; }
+                        items->emplace_back(kv.first, kv.second);
+                    }
+                }
+            }
+            if (oom) return E_OUTOFMEMORY;
+            auto *snap = new (std::nothrow) EntryMap();
+            if (!snap) return E_OUTOFMEMORY;
+            refs.hold(snap, [](void *p) { delete static_cast<EntryMap *>(p); });
+            for (const auto &it : *items) {
+                tt::IInspectable *p = it.second ? it.second->p : nullptr;
+                tt::IInspectable *val = nullptr;
+                if (p && tt::com_addref_safe(p)) {
+                    val = p;
+                    refs.hold(val, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
+                }
+                if (!tt::try_alloc_probe(sizeof(std::pair<const std::u16string, tt::IInspectable *>) + 64 + it.first.size() * sizeof(char16_t)))
+                    return E_OUTOFMEMORY;
+                snap->emplace(it.first, val);
+            }
+            v = new (std::nothrow) RoPropertySetViewImpl(std::move(*snap));
+            if (!v) return E_OUTOFMEMORY;
+            refs.hold(v);
+            for (const auto &kv : v->entries) if (kv.second) refs.give(kv.second);
+            refs.undo(snap);
+            refs.undo(items);
+            refs.give(v);
         }
-        RoPropertySetViewImpl *v = new (std::nothrow) RoPropertySetViewImpl(std::move(*snap));
-        if (!v) return E_OUTOFMEMORY;
-        for (const auto &kv : v->entries) if (kv.second) refs.give(kv.second);
         IMapView_PropertySet_wt_ *out_v = v;
         if (!tt_poke_copy(view, &out_v, sizeof(out_v))) { v->Release(); return E_POINTER; }
         return S_OK;

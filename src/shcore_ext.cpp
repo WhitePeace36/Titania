@@ -43,11 +43,13 @@ using namespace shl;
 /* WinRT & COM interfaces at non-anonymous scope so GCC never devirtualizes calls onto guest objects. */
 namespace shcore_ext {
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+static inline HRESULT sh_qi(tt::IUnknown *u, const GUID &iid, void **out)
+{
+    tt::StackGuid sg(iid);
+    if (!sg) return E_OUTOFMEMORY;
+    tt::AppCall app;
+    return u->QueryInterface(sg, out);
+}
 
 TT_GUID(IID_IClosable, 0x30d5a829, 0x7fa4, 0x4026, 0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e);
 TT_GUID(IID_IBuffer, 0x905a0fe0, 0xbc53, 0x11df, 0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda);
@@ -901,7 +903,7 @@ struct PositionedInputStream final : IInputStream_ {
         BYTE *dst = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
-            { tt::AppCall app; hr = buffer->QueryInterface(StackGuid(IID_IBufferByteAccess), &ba); }
+            { hr = sh_qi(buffer, IID_IBufferByteAccess, &ba); }
             if (hr >= 0 && ba) {
                 refs.hold(ba, sh_com_rel);
                 if (!tt_probe_com_slots(ba, { 3 })) hr = (HRESULT)0x8000FFFF;
@@ -1043,7 +1045,7 @@ struct PositionedOutputStream final : IOutputStream_ {
         BYTE *src = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
-            { tt::AppCall app; hr = buffer->QueryInterface(StackGuid(IID_IBufferByteAccess), &ba); }
+            { hr = sh_qi(buffer, IID_IBufferByteAccess, &ba); }
             if (hr >= 0 && ba) {
                 refs.hold(ba, sh_com_rel);
                 if (!tt_probe_com_slots(ba, { 3 })) hr = (HRESULT)0x8000FFFF;
@@ -1531,7 +1533,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         BYTE *dst = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
-            { tt::AppCall app; hr = buffer->QueryInterface(StackGuid(IID_IBufferByteAccess), &ba); }
+            { hr = sh_qi(buffer, IID_IBufferByteAccess, &ba); }
             if (hr >= 0 && ba) {
                 refs.hold(ba, sh_com_rel);
                 if (!tt_probe_com_slots(ba, { 3 })) hr = (HRESULT)0x8000FFFF;
@@ -1585,7 +1587,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         BYTE *src = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
-            { tt::AppCall app; hr = buffer->QueryInterface(StackGuid(IID_IBufferByteAccess), &ba); }
+            { hr = sh_qi(buffer, IID_IBufferByteAccess, &ba); }
             if (hr >= 0 && ba) {
                 refs.hold(ba, sh_com_rel);
                 if (!tt_probe_com_slots(ba, { 3 })) hr = (HRESULT)0x8000FFFF;
@@ -1754,8 +1756,7 @@ HRESULT wait_winrt_op(OpT *op)
     void *ai_p = nullptr;
     int st = ASYNC_COMPLETED_;
     HRESULT err_code = S_OK;
-    HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = op->QueryInterface(StackGuid(IID_IAsyncInfo), &ai_p); }
+    HRESULT qhr = sh_qi(op, IID_IAsyncInfo, &ai_p);
     if (qhr >= 0 && ai_p) {
         refs.hold(ai_p, sh_com_rel);
         if (!tt_probe_com_slots(ai_p, { 7 })) return (HRESULT)0x8000FFFF;
@@ -1801,13 +1802,50 @@ static RandomAccessStreamObj *find_own_ras(const void *ras)
     auto it = m.find(ras);
     return it != m.end() && it->second->try_addref() ? it->second : nullptr;
 }
-struct StreamOverRas final : tt::LiveCom<StreamOverRas, IStream_> {
+struct StreamOverRas final : IStream_ {
+    LONG refs_ = 1;
     IRandomAccessStream_ *ras;
     const void *origin;   /* the ras of the first of these clones, all on the same bytes: only compared (a chance match costs seeks) */
 
+    static tt::LiveSet<StreamOverRas, IStream_> &live()
+    {
+        alignas(tt::LiveSet<StreamOverRas, IStream_>) static unsigned char storage[sizeof(tt::LiveSet<StreamOverRas, IStream_>)];
+        static auto *s = new (storage) tt::LiveSet<StreamOverRas, IStream_>();
+        return *s;
+    }
+    bool publish() { return live().add(this); }
+    void unreg() { live().remove(this); }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    static tt::ComPtr<StreamOverRas> acquire(const void *p) { return live().acquire(p); }
+
     /* Adopts caller's already-owned reference to r (no guest AddRef inside new). */
     explicit StreamOverRas(IRandomAccessStream_ *r, const void *from = nullptr) : ras(r), origin(from ? from : r) {}
-    ~StreamOverRas() { tt::com_release_safe(ras); }
+    ~StreamOverRas() { unreg(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<StreamOverRas *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unreg();
+        IRandomAccessStream_ *r = self->ras;
+        self->ras = nullptr;
+        delete self;
+        if (r) tt::com_release_safe(r);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1835,8 +1873,7 @@ struct StreamOverRas final : tt::LiveCom<StreamOverRas, IStream_> {
         AddRef();
         refs.hold(this);
         void *in_p = nullptr;
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = ras->QueryInterface(StackGuid(IID_IInputStream), &in_p); }
+        HRESULT hr = sh_qi(ras, IID_IInputStream, &in_p);
         if (hr < 0 || !in_p) return hr < 0 ? hr : E_NOINTERFACE;
         refs.hold(in_p, sh_com_rel);
         auto *inp = static_cast<IInputStream_ *>(in_p);
@@ -1873,7 +1910,7 @@ struct StreamOverRas final : tt::LiveCom<StreamOverRas, IStream_> {
                         BYTE *src = nullptr;
                         HRESULT qhr = E_NOINTERFACE;
                         if (!tt_probe_com_slots(res, {})) hr = (HRESULT)0x8000FFFF;
-                        else { tt::AppCall app; qhr = res->QueryInterface(StackGuid(IID_IBufferByteAccess), &ba_p); }
+                        else qhr = sh_qi(res, IID_IBufferByteAccess, &ba_p);
                         if (hr >= 0 && qhr >= 0 && ba_p) {
                             refs.hold(ba_p, sh_com_rel);
                             if (!tt_probe_com_slots(ba_p, { 3 })) {
@@ -1921,8 +1958,7 @@ struct StreamOverRas final : tt::LiveCom<StreamOverRas, IStream_> {
             if (cwhr >= 0 && !cw) return E_NOTIMPL;
         }
         void *out_p = nullptr;
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = ras->QueryInterface(StackGuid(IID_IOutputStream), &out_p); }
+        HRESULT hr = sh_qi(ras, IID_IOutputStream, &out_p);
         if (hr < 0 || !out_p) return hr < 0 ? hr : E_NOINTERFACE;
         refs.hold(out_p, sh_com_rel);
         auto *outp = static_cast<IOutputStream_ *>(out_p);
@@ -2075,8 +2111,8 @@ struct StreamOverRas final : tt::LiveCom<StreamOverRas, IStream_> {
             if (cwhr >= 0 && !cw) return E_NOTIMPL;
         }
         void *out_p = nullptr;
-        HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = ras->QueryInterface(StackGuid(IID_IOutputStream), &out_p); }
+        HRESULT qhr = sh_qi(ras, IID_IOutputStream, &out_p);
+        if (qhr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
         if (qhr < 0 || !out_p) return S_OK;
         refs.hold(out_p, sh_com_rel);
         if (!tt_probe_com_slots(out_p, { 7 })) return (HRESULT)0x8000FFFF;
@@ -2419,8 +2455,8 @@ static WINAPI HRESULT tt_CreateStreamOverRandomAccessStream(tt::IUnknown *ras, c
     if (!tt_probe_com_slots(ras, {})) return E_INVALIDARG;
     tt::CallRefs refs;
     void *ras_p = nullptr;
-    HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = ras->QueryInterface(StackGuid(IID_IRandomAccessStream), &ras_p); }
+    HRESULT hr = sh_qi(ras, IID_IRandomAccessStream, &ras_p);
+    if (hr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
     if (hr < 0 || !ras_p) return E_NOINTERFACE;
     refs.hold(ras_p, sh_com_rel);
     if (!tt_probe_com_iface(ras_p, 15, true)) return (HRESULT)0x8000FFFF;

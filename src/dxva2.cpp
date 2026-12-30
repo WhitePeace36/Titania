@@ -54,11 +54,13 @@ enum : DWORD { DXVA2_VideoDecoderRenderTarget = 0, DXVA2_VideoProcessorRenderTar
 
 /* the IDirect3DDevice9 methods used here, by vtable slot (d3d9.h order) */
 namespace {
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+static inline HRESULT dxva2_qi(tt::IUnknown *u, const GUID &iid, void **out)
+{
+    tt::StackGuid sg(iid);
+    if (!sg) return E_OUTOFMEMORY;
+    tt::AppCall app;
+    return u->QueryInterface(sg, out);
+}
 
 void dxva2_release_undo(void *p) { if (p) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 
@@ -546,6 +548,7 @@ public:
 };
 
 class VideoProcessor final : public tt::Com<VideoProcessor, IDirectXVideoProcessor_> {
+    LONG own_refs_ = 1;
     IDirectXVideoProcessorService_ *service_;
     tt::IUnknown *d3d_dev_;
     GUID guid_;
@@ -559,10 +562,31 @@ public:
     {
         service_->AddRef();
     }
-    ~VideoProcessor()
+    ~VideoProcessor() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        tt::com_release_safe(d3d_dev_);
-        service_->Release();
+        auto *self = static_cast<VideoProcessor *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        if (tt::IUnknown *d = self->d3d_dev_) {
+            self->d3d_dev_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(d);
+        }
+        if (IDirectXVideoProcessorService_ *svc = self->service_) {
+            self->service_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            svc->Release();
+        }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1079,8 +1103,8 @@ public:
         if (!tt_dxva2::probe_com_unk(device)) return E_INVALIDARG;
         tt::CallRefs self; AddRef(); self.hold(this);
         void *d = nullptr;
-        HRESULT hr;
-        { tt::AppCall app; hr = device->QueryInterface(StackGuid(IID_IDirect3DDevice9_), &d); }
+        HRESULT hr = dxva2_qi(device, IID_IDirect3DDevice9_, &d);
+        if (hr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
         if (hr < 0 || !d) return E_INVALIDARG;
         h_.reset((tt::IUnknown *)d);
         clear_services();
@@ -1551,6 +1575,7 @@ class DxvahdVideoProcessor final : public tt::Com<DxvahdVideoProcessor, IDXVAHD_
         };
     };
 
+    LONG own_refs_ = 1;
     DxvahdDevice *dev_;
     HANDLE sw_vp_;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -1564,7 +1589,15 @@ class DxvahdVideoProcessor final : public tt::Com<DxvahdVideoProcessor, IDXVAHD_
 
 public:
     DxvahdVideoProcessor(DxvahdDevice *dev, HANDLE sw_vp, UINT max_streams);
-    ~DxvahdVideoProcessor();
+    ~DxvahdVideoProcessor() { pthread_mutex_destroy(&lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDXVAHD_VideoProcessor }); }
     HRESULT WINAPI SetVideoProcessBltState(UINT state, UINT size, const void *data) override;
     HRESULT WINAPI GetVideoProcessBltState(UINT state, UINT size, void *data) override;
@@ -1574,6 +1607,7 @@ public:
 };
 
 class DxvahdDevice final : public tt::Com<DxvahdDevice, IDXVAHD_Device_> {
+    LONG own_refs_ = 1;
 public:
     tt::IUnknown *d3d_dev_;
     DXVAHD_CONTENT_DESC_ desc_;
@@ -1585,12 +1619,33 @@ public:
     DxvahdDevice(tt::IUnknown *d3d_dev, const DXVAHD_CONTENT_DESC_ &desc, UINT usage, bool has_plugin,
                  const DXVAHDSW_CALLBACKS_ &cbs, HANDLE sw_dev)
         : d3d_dev_(d3d_dev), desc_(desc), usage_(usage), has_plugin_(has_plugin), cbs_(cbs), sw_dev_(sw_dev) {}
-    ~DxvahdDevice()
+    ~DxvahdDevice() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        tt::UnwindUndo d_undo(d3d_dev_, dxva2_release_undo);
-        if (has_plugin_ && cbs_.DestroyDevice && sw_dev_) { tt::AppCall app; cbs_.DestroyDevice(sw_dev_); }
-        d_undo.end();
-        tt::com_release_safe(d3d_dev_);
+        auto *self = static_cast<DxvahdDevice *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        if (self->has_plugin_ && self->cbs_.DestroyDevice && self->sw_dev_) {
+            HANDLE sw = self->sw_dev_;
+            self->sw_dev_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::AppCall app;
+            self->cbs_.DestroyDevice(sw);
+        }
+        if (tt::IUnknown *d = self->d3d_dev_) {
+            self->d3d_dev_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(d);
+        }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDXVAHD_Device }); }
     HRESULT WINAPI CreateVideoSurface(UINT w, UINT h, UINT fmt, UINT pool, DWORD, UINT type, UINT num_surfaces,
@@ -1719,13 +1774,25 @@ DxvahdVideoProcessor::DxvahdVideoProcessor(DxvahdDevice *dev, HANDLE sw_vp, UINT
 {
     dev_->AddRef();
 }
-DxvahdVideoProcessor::~DxvahdVideoProcessor()
+void DxvahdVideoProcessor::destroy(void *p)
 {
-    pthread_mutex_destroy(&lock_);
-    tt::UnwindUndo dev_undo(dev_, dxva2_release_undo);
-    if (dev_->has_plugin_ && dev_->cbs_.DestroyVideoProcessor && sw_vp_) { tt::AppCall app; dev_->cbs_.DestroyVideoProcessor(sw_vp_); }
-    dev_undo.end();
-    dev_->Release();
+    auto *self = static_cast<DxvahdVideoProcessor *>(p);
+    if (!self || tt_unwind_ending) return;
+    tt::UnwindUndo retry(self, destroy);
+    if (self->dev_ && self->dev_->has_plugin_ && self->dev_->cbs_.DestroyVideoProcessor && self->sw_vp_) {
+        HANDLE sw = self->sw_vp_;
+        self->sw_vp_ = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt::AppCall app;
+        self->dev_->cbs_.DestroyVideoProcessor(sw);
+    }
+    if (DxvahdDevice *d = self->dev_) {
+        self->dev_ = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        d->Release();
+    }
+    retry.end();
+    delete self;
 }
 HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessBltState(UINT state, UINT size, const void *data)
 {
@@ -2155,8 +2222,7 @@ static WINAPI HRESULT tt_DXVAHD_CreateDevice(tt::IUnknown *d3d_dev, const DXVAHD
     if (!tt_probe_com_slots(d3d_dev, {})) return E_INVALIDARG;
 
     void *d = nullptr;
-    HRESULT hr;
-    { tt::AppCall app; hr = d3d_dev->QueryInterface(StackGuid(IID_IDirect3DDevice9Ex_), &d); }
+    HRESULT hr = dxva2_qi(d3d_dev, IID_IDirect3DDevice9Ex_, &d);
     if (hr < 0 || !d) return hr < 0 ? hr : E_NOINTERFACE;
     tt::UnwindUndo d_undo(d, dxva2_release_undo);
 
@@ -2228,8 +2294,7 @@ static WINAPI HRESULT tt_OPMGetVideoOutputsFromIDirect3DDevice9Object(tt::IUnkno
     if (vos > 2) return E_INVALIDARG;
     if (!tt_probe_com_slots(dev, {})) return E_INVALIDARG;
     void *d3d9 = nullptr;
-    HRESULT hr;
-    { tt::AppCall app; hr = dev->QueryInterface(StackGuid(IID_IDirect3DDevice9_), &d3d9); }
+    HRESULT hr = dxva2_qi(dev, IID_IDirect3DDevice9_, &d3d9);
     if (hr < 0 || !d3d9) return hr < 0 ? hr : E_NOINTERFACE;
     tt::UnwindUndo d3d9_undo(d3d9, dxva2_release_undo);
     HMONITOR m = device_monitor((tt::IUnknown *)d3d9);

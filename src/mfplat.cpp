@@ -94,11 +94,57 @@ using namespace tt_mfattr;
 
 namespace {
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+static inline HRESULT mf_get_guid(IMFAttributes_ *a, const GUID &k, GUID *out)
+{
+    tt::StackGuid sg(k);
+    if (!sg) return E_OUTOFMEMORY;
+    tt::AppCall app;
+    return a->GetGUID(sg, out);
+}
+static inline HRESULT mf_get_u32(IMFAttributes_ *a, const GUID &k, UINT *out)
+{
+    tt::StackGuid sg(k);
+    if (!sg) return E_OUTOFMEMORY;
+    tt::AppCall app;
+    return a->GetUINT32(sg, out);
+}
+static inline HRESULT mf_get_blob_size(IMFAttributes_ *a, const GUID &k, UINT *out)
+{
+    tt::StackGuid sg(k);
+    if (!sg) return E_OUTOFMEMORY;
+    tt::AppCall app;
+    return a->GetBlobSize(sg, out);
+}
+static inline HRESULT mf_get_blob(IMFAttributes_ *a, const GUID &k, BYTE *buf, UINT sz, UINT *out)
+{
+    tt::StackGuid sg(k);
+    if (!sg) return E_OUTOFMEMORY;
+    tt::AppCall app;
+    return a->GetBlob(sg, buf, sz, out);
+}
+static inline HRESULT mf_set_guid(IMFAttributes_ *a, const GUID &k, const GUID &v)
+{
+    tt::StackGuid sk(k);
+    if (!sk) return E_OUTOFMEMORY;
+    tt::StackGuid sv(v);
+    if (!sv) return E_OUTOFMEMORY;
+    tt::AppCall app;
+    return a->SetGUID(sk, sv);
+}
+static inline HRESULT mf_set_u32(IMFAttributes_ *a, const GUID &k, UINT v)
+{
+    tt::StackGuid sg(k);
+    if (!sg) return E_OUTOFMEMORY;
+    tt::AppCall app;
+    return a->SetUINT32(sg, v);
+}
+static inline HRESULT mf_set_blob(IMFAttributes_ *a, const GUID &k, const BYTE *buf, UINT sz)
+{
+    tt::StackGuid sg(k);
+    if (!sg) return E_OUTOFMEMORY;
+    tt::AppCall app;
+    return a->SetBlob(sg, buf, sz);
+}
 
 class AttributeStore final : public Attributes<AttributeStore, IMFAttributes_> {
 public:
@@ -176,13 +222,14 @@ public:
         if (!other) return E_POINTER;   /* Windows faults here */
         if (!tt_probe_com_iface(other, 32, true)) return E_INVALIDARG;
         *flags = 0;
-        HRESULT ghr;
-        { tt::AppCall app; ghr = other->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &b); }
+        HRESULT ghr = mf_get_guid(other, MF_MT_MAJOR_TYPE, &b);
+        if (ghr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
         if (ghr < 0) return E_INVALIDARG;
         if (guid_eq(a, b)) *flags |= 1;   /* MF_MEDIATYPE_EQUAL_MAJOR_TYPES */
         bool sa = GetGUID(MF_MT_SUBTYPE, &a) >= 0;
-        bool sb;
-        { tt::AppCall app; sb = other->GetGUID(StackGuid(MF_MT_SUBTYPE), &b) >= 0; }
+        HRESULT shr = mf_get_guid(other, MF_MT_SUBTYPE, &b);
+        if (shr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+        bool sb = shr >= 0;
         if (sa == sb && (!sa || guid_eq(a, b))) *flags |= 2;   /* FORMAT_TYPES */
         /* format data: the items (except major/subtype/user-data/independence) of one type are a subset of the other's */
         auto data_match = [&](IMFAttributes_ *x, IMFAttributes_ *y) {
@@ -203,8 +250,9 @@ public:
         if ((*flags & 1) && (!sa || !sb || guid_eq(a, b)) && (data_match(this, other) || data_match(other, this))) *flags |= 4;   /* FORMAT_DATA */
         UINT la = 0, lb = 0;
         bool ua = GetBlobSize(MF_MT_USER_DATA, &la) >= 0;
-        bool ub;
-        { tt::AppCall app; ub = other->GetBlobSize(StackGuid(MF_MT_USER_DATA), &lb) >= 0; }
+        HRESULT uhr = mf_get_blob_size(other, MF_MT_USER_DATA, &lb);
+        if (uhr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+        bool ub = uhr >= 0;
         if (ua == ub) {
             bool same = !ua;
             if (ua && la == lb) {
@@ -214,12 +262,13 @@ public:
                 tt::UnwindUndo x_undo(x, tt_heap_free, false);
                 tt::UnwindUndo y_undo(y, tt_heap_free, false);
                 GetBlob(MF_MT_USER_DATA, x, la, nullptr);
-                { tt::AppCall app; other->GetBlob(StackGuid(MF_MT_USER_DATA), y, lb, nullptr); }
-                same = !memcmp(x, y, la);
+                HRESULT bhr = mf_get_blob(other, MF_MT_USER_DATA, y, lb, nullptr);
+                same = bhr >= 0 && !memcmp(x, y, la);
                 y_undo.end();
                 x_undo.end();
                 tt_heap_free(y);
                 tt_heap_free(x);
+                if (bhr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
             }
             if (same) *flags |= 8;   /* FORMAT_USER_DATA */
         }
@@ -1335,8 +1384,10 @@ public:
         refs.hold(o, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         if (!tt_probe_com_iface(o, 3, true)) return E_FAIL;
         IMFMediaEvent_ *qi_ev = nullptr;
+        tt::StackGuid sg_ev(IID_IMFMediaEvent);
+        if (!sg_ev) return E_OUTOFMEMORY;
         HRESULT hr;
-        { tt::AppCall app; hr = o->QueryInterface(StackGuid(IID_IMFMediaEvent), (void **)&qi_ev); }
+        { tt::AppCall app; hr = o->QueryInterface(sg_ev, (void **)&qi_ev); }
         if (hr >= 0 && qi_ev)
             refs.hold(qi_ev, [](void *p) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(p)); });
         refs.undo(o);
@@ -1519,7 +1570,10 @@ bool tt_mf_thread(void (*fn)(void *), void *ctx)
     DWORD err = 0;
     HANDLE h = tt_thread_create_native((void *)thread_thunk, w, &err);
     if (!h) { delete w; return false; }
-    tt_handle_close(h);
+    if (tt_object *tobj = tt_handle_get(h, TT_OBJ_THREAD)) {
+        tt_handle_close_if(h, tobj);
+        tt_object_release(tobj);
+    }
     return true;
 }
 
@@ -1586,12 +1640,33 @@ class Collection final : public tt::Com<Collection, IMFCollection_> {
         delete box;
         if (u) tt::com_release_safe(u);
     }
+    LONG own_refs_ = 1;
 public:
     ~Collection()
     {
-        for (size_t k = 0; k < nslots_; k++) if (slots_[k].box) slots_[k].box->unpin();
         free(slots_);
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Collection *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        while (self->nslots_) {
+            tt_mfattr::UnkBox *b = self->slots_[--self->nslots_].box;
+            self->slots_[self->nslots_].box = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (b) b->unpin();
+        }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFCollection }); }
     HRESULT WINAPI GetElementCount(DWORD *n) override
@@ -1655,8 +1730,7 @@ public:
     }
     HRESULT WINAPI RemoveElement(DWORD i, tt::IUnknown **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         tt_mfattr::UnkBox *b = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -1671,8 +1745,17 @@ public:
             for (size_t k = pos; k < nslots_; k++) slots_[k].idx--;
             count_--;
         }
-        if (b && b->ptr && tt::com_addref_safe(b->ptr)) *out = b->ptr;
-        if (b) b->unpin();
+        if (!b) return S_OK;
+        tt::CallRefs refs;
+        refs.hold(b, [](void *p) { static_cast<tt_mfattr::UnkBox *>(p)->unpin(); });
+        tt::IUnknown *elem = b->ptr;
+        bool ok = elem && tt::com_addref_safe(elem);
+        if (ok) refs.hold(elem, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        refs.undo(b);
+        if (ok) {
+            if (!tt_poke_copy(out, &elem, sizeof(elem))) return E_POINTER;
+            refs.give(elem);
+        }
         return S_OK;
     }
     HRESULT WINAPI InsertElementAt(DWORD i, tt::IUnknown *e) override
@@ -1767,26 +1850,25 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
         asm volatile("" : "+m"(ext_s));
         sub = ext_s.SubFormat;
     }
-    {
-        tt::AppCall app;
-        type->DeleteAllItems();
-        type->SetGUID(StackGuid(MF_MT_MAJOR_TYPE), StackGuid(MFMediaType_Audio));
-        type->SetGUID(StackGuid(MF_MT_SUBTYPE), StackGuid(sub));
-        type->SetUINT32(StackGuid(MF_MT_AUDIO_NUM_CHANNELS), wfx_s.nChannels);
-        type->SetUINT32(StackGuid(MF_MT_AUDIO_SAMPLES_PER_SECOND), wfx_s.nSamplesPerSec);
-        /* zero rates, alignments and sizes and valid bits equal to the sample size are left out (Win11 26100) */
-        if (wfx_s.nAvgBytesPerSec) type->SetUINT32(StackGuid(MF_MT_AUDIO_AVG_BYTES_PER_SECOND), wfx_s.nAvgBytesPerSec);
-        if (wfx_s.nBlockAlign) type->SetUINT32(StackGuid(MF_MT_AUDIO_BLOCK_ALIGNMENT), wfx_s.nBlockAlign);
-        if (wfx_s.wBitsPerSample) type->SetUINT32(StackGuid(MF_MT_AUDIO_BITS_PER_SAMPLE), wfx_s.wBitsPerSample);
-        if (ext) {
-            if (ext_s.wValidBitsPerSample && ext_s.wValidBitsPerSample != wfx_s.wBitsPerSample)
-                type->SetUINT32(StackGuid(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE), ext_s.wValidBitsPerSample);
-            type->SetUINT32(StackGuid(MF_MT_AUDIO_CHANNEL_MASK), ext_s.dwChannelMask);
-        } else type->SetUINT32(StackGuid(MF_MT_AUDIO_PREFER_WAVEFORMATEX), 1);
-        if (guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float)) type->SetUINT32(StackGuid(MF_MT_ALL_SAMPLES_INDEPENDENT), 1);
-        size_t extra = ext ? 0 : cb_extra;
-        if (extra && tt_mem_readable((const BYTE *)(wfx + 1), extra)) type->SetBlob(StackGuid(MF_MT_USER_DATA), (const BYTE *)(wfx + 1), (UINT)extra);
-    }
+    { tt::AppCall app; type->DeleteAllItems(); }
+    if (mf_set_guid(type, MF_MT_MAJOR_TYPE, MFMediaType_Audio) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    if (mf_set_guid(type, MF_MT_SUBTYPE, sub) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    if (mf_set_u32(type, MF_MT_AUDIO_NUM_CHANNELS, wfx_s.nChannels) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    if (mf_set_u32(type, MF_MT_AUDIO_SAMPLES_PER_SECOND, wfx_s.nSamplesPerSec) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    /* zero rates, alignments and sizes and valid bits equal to the sample size are left out (Win11 26100) */
+    if (wfx_s.nAvgBytesPerSec && mf_set_u32(type, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, wfx_s.nAvgBytesPerSec) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    if (wfx_s.nBlockAlign && mf_set_u32(type, MF_MT_AUDIO_BLOCK_ALIGNMENT, wfx_s.nBlockAlign) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    if (wfx_s.wBitsPerSample && mf_set_u32(type, MF_MT_AUDIO_BITS_PER_SAMPLE, wfx_s.wBitsPerSample) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    if (ext) {
+        if (ext_s.wValidBitsPerSample && ext_s.wValidBitsPerSample != wfx_s.wBitsPerSample &&
+            mf_set_u32(type, MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, ext_s.wValidBitsPerSample) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+        if (mf_set_u32(type, MF_MT_AUDIO_CHANNEL_MASK, ext_s.dwChannelMask) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    } else if (mf_set_u32(type, MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    if ((guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float)) &&
+        mf_set_u32(type, MF_MT_ALL_SAMPLES_INDEPENDENT, 1) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    size_t extra = ext ? 0 : cb_extra;
+    if (extra && tt_mem_readable((const BYTE *)(wfx + 1), extra) &&
+        mf_set_blob(type, MF_MT_USER_DATA, (const BYTE *)(wfx + 1), (UINT)extra) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type, WAVEFORMATEX_ **out, UINT *size, UINT flags)
@@ -1795,27 +1877,27 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
     *out = nullptr;
     if (!tt_probe_com_iface(type, 16, true)) return E_INVALIDARG;
     GUID major, sub;
-    HRESULT hr;
-    { tt::AppCall app; hr = type->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
+    HRESULT hr = mf_get_guid(type, MF_MT_MAJOR_TYPE, &major);
     if (hr < 0) return hr;
     if (!guid_eq(major, MFMediaType_Audio)) return E_INVALIDARG;
-    { tt::AppCall app; hr = type->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub); }
+    hr = mf_get_guid(type, MF_MT_SUBTYPE, &sub);
     if (hr < 0) return hr;
     UINT ch = 0, rate = 0, bits = 0, align = 0, bytes = 0, mask = 0, valid = 0;
     bool has_mask = false, has_valid = false;
     UINT user = 0;
-    {
-        tt::AppCall app;
-        type->GetUINT32(StackGuid(MF_MT_AUDIO_NUM_CHANNELS), &ch);
-        type->GetUINT32(StackGuid(MF_MT_AUDIO_SAMPLES_PER_SECOND), &rate);
-        type->GetUINT32(StackGuid(MF_MT_AUDIO_BITS_PER_SAMPLE), &bits);
-        /* absent alignment / byte rate stay 0 (Win11 26100) */
-        type->GetUINT32(StackGuid(MF_MT_AUDIO_BLOCK_ALIGNMENT), &align);
-        type->GetUINT32(StackGuid(MF_MT_AUDIO_AVG_BYTES_PER_SECOND), &bytes);
-        has_mask = type->GetUINT32(StackGuid(MF_MT_AUDIO_CHANNEL_MASK), &mask) >= 0;
-        has_valid = type->GetUINT32(StackGuid(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE), &valid) >= 0;
-        type->GetBlobSize(StackGuid(MF_MT_USER_DATA), &user);
-    }
+    if (mf_get_u32(type, MF_MT_AUDIO_NUM_CHANNELS, &ch) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    if (mf_get_u32(type, MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    if (mf_get_u32(type, MF_MT_AUDIO_BITS_PER_SAMPLE, &bits) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    /* absent alignment / byte rate stay 0 (Win11 26100) */
+    if (mf_get_u32(type, MF_MT_AUDIO_BLOCK_ALIGNMENT, &align) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    if (mf_get_u32(type, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &bytes) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    hr = mf_get_u32(type, MF_MT_AUDIO_CHANNEL_MASK, &mask);
+    if (hr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    has_mask = hr >= 0;
+    hr = mf_get_u32(type, MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, &valid);
+    if (hr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    has_valid = hr >= 0;
+    if (mf_get_blob_size(type, MF_MT_USER_DATA, &user) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
     /* WAVEFORMATEXTENSIBLE only when asked or needed: more than two channels, a mask other than the plain
      * mono/stereo one, or valid bits other than the sample size (Win11 26100: a stereo PCM type is a WAVEFORMATEX) */
     bool extensible = (flags & 1 /* MFWaveFormatExConvertFlag_ForceExtensible */) || ch > 2 ||
@@ -1839,8 +1921,9 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
         w->cbSize = (WORD)user;
         if (user) {
             tt::UnwindUndo w_undo(w, [](void *p) { tt_CoTaskMemFree(p); });
-            { tt::AppCall app; type->GetBlob(StackGuid(MF_MT_USER_DATA), (BYTE *)(w + 1), user, nullptr); }
+            HRESULT bhr = mf_get_blob(type, MF_MT_USER_DATA, (BYTE *)(w + 1), user, nullptr);
             w_undo.end();
+            if (bhr == E_OUTOFMEMORY) { tt_CoTaskMemFree(w); return E_OUTOFMEMORY; }
         }
     }
     *out = w;
@@ -1935,17 +2018,39 @@ static WINAPI HRESULT tt_MFTUnregister(GUID clsid)
 
 namespace {
 class LegacyBuffer final : public tt::Com<LegacyBuffer, IMediaBuffer_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IMFMediaBuffer_ *buf_; DWORD offset_;
     BYTE *locked_ = nullptr;
     bool is_locked_ = false;
 public:
     LegacyBuffer(IMFMediaBuffer_ *b, DWORD off) : buf_(b), offset_(off) {}   /* adopts caller's pre-retained ref */
-    ~LegacyBuffer()
+    ~LegacyBuffer() { pthread_mutex_destroy(&lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (is_locked_ && tt_probe_com_iface(buf_, 5, true)) { tt::AppCall app; buf_->Unlock(); }
-        tt::com_release_safe(buf_);
-        pthread_mutex_destroy(&lock_);
+        auto *self = static_cast<LegacyBuffer *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        if (self->is_locked_) {
+            self->is_locked_ = false;
+            IMFMediaBuffer_ *b = self->buf_;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (b && tt_probe_com_iface(b, 5, true)) { tt::AppCall app; b->Unlock(); }
+        }
+        if (IMFMediaBuffer_ *b = self->buf_) {
+            self->buf_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(b);
+        }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2067,11 +2172,28 @@ static WINAPI HRESULT tt_MFCreateLegacyMediaBufferOnMFMediaBuffer(IMFSample_ *sa
 namespace {
 /* IMFMediaBuffer slice over [offset, offset + len) of an existing IMFMediaBuffer */
 class BufferWrapper final : public tt::Com<BufferWrapper, IMFMediaBuffer_> {
+    LONG own_refs_ = 1;
     IMFMediaBuffer_ *inner_;
     DWORD offset_, max_, cur_;
 public:
     BufferWrapper(IMFMediaBuffer_ *b, DWORD off, DWORD len) : inner_(b), offset_(off), max_(len), cur_(len) {}   /* adopts caller's pre-retained ref */
-    ~BufferWrapper() { tt::com_release_safe(inner_); }
+    ~BufferWrapper() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<BufferWrapper *>(p);
+        if (!self || tt_unwind_ending) return;
+        IMFMediaBuffer_ *in = self->inner_;
+        self->inner_ = nullptr;
+        delete self;
+        if (in) tt::com_release_safe(in);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaBuffer }); }
     HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
     {
@@ -3104,9 +3226,10 @@ TT_GUID(IID_ID3D12Fence_, 0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x
  * ID3D12Fence::GetCompletedValue = 8, SetEventOnCompletion = 9 */
 inline HRESULT d3d12_create_fence(void *dev, UINT64 init, UINT flags, void **out)
 {
-    StackGuid iid(IID_ID3D12Fence_);
+    tt::StackGuid iid(IID_ID3D12Fence_);
+    if (!iid) return E_OUTOFMEMORY;
     tt::AppCall app;
-    return tt_d3d::call<HRESULT>(dev, 36, init, flags, &iid.g, out);
+    return tt_d3d::call<HRESULT>(dev, 36, init, flags, iid.ptr(), out);
 }
 inline HRESULT d3d12_queue_signal(void *q, void *fence, UINT64 val)
 { tt::AppCall app; return tt_d3d::call<HRESULT>(q, 14, fence, val); }
@@ -3280,8 +3403,10 @@ static WINAPI HRESULT tt_MFCreateD3D12SynchronizationObject(tt::IUnknown *device
     if (!tt_probe_com_iface(device, 3, true)) return E_INVALIDARG;
     tt::CallRefs refs;
     void *d3d12_dev = nullptr;
+    tt::StackGuid sg_d3d12(IID_ID3D12Device);
+    if (!sg_d3d12) return E_OUTOFMEMORY;
     HRESULT hr;
-    { tt::AppCall app; hr = device->QueryInterface(StackGuid(IID_ID3D12Device), &d3d12_dev); }
+    { tt::AppCall app; hr = device->QueryInterface(sg_d3d12, &d3d12_dev); }
     if (hr < 0 || !d3d12_dev) return hr < 0 ? hr : E_NOINTERFACE;
     refs.hold(d3d12_dev, [](void *p) { tt::com_release_safe(tt_d3d::unk(p)); });
     if (!tt_probe_com_slots(d3d12_dev, { 36 }, false)) return E_INVALIDARG;

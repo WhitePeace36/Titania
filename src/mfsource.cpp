@@ -50,14 +50,6 @@
 
 using namespace tt_mfattr;
 
-namespace {
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
-}
-
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 constexpr HRESULT MF_E_END_OF_STREAM = (HRESULT)0xC00D3E84, MF_E_OPERATION_CANCELLED = (HRESULT)0xC00D36ED;
@@ -248,8 +240,10 @@ public:
         IMFMediaType_ *s = hold_comref(refs, std::move(snap));
         if (!s) return MF_E_ATTRIBUTENOTFOUND;
         if (!tt_probe_com_iface(s, 11, true)) return E_INVALIDARG;
+        tt::StackGuid sg(MF_MT_MAJOR_TYPE);
+        if (!sg) return E_OUTOFMEMORY;
         tt::AppCall app;
-        return s->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), major);
+        return s->GetGUID(sg, major);
     }
 };
 
@@ -858,7 +852,7 @@ public:
             }
         }
         if (!ok) {
-            refs.give(s);
+            obj->s_ = nullptr;
             delete obj;
             return nullptr;
         }
@@ -872,13 +866,29 @@ public:
         tt::ScopedRdLock l(g_sbs_live_lock);
         return g_live_stream_bs.count(bs) ? (void *)static_cast<StreamByteStream *>(bs)->s_ : (void *)bs;
     }
+    LONG own_refs_ = 1;
     ~StreamByteStream()
     {
         { tt::ScopedWrLock l(g_sbs_live_lock); g_live_stream_bs.erase(static_cast<const IMFByteStream_ *>(this)); }
-        { tt::AppCall app; s_->Release(); }
         tt_mf_ifaces::delete_bytestream_ext_state(ext_);
         pthread_mutex_destroy(&io_);
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<StreamByteStream *>(p);
+        if (!self || tt_unwind_ending) return;
+        IStream_ *s = self->s_;
+        self->s_ = nullptr;
+        delete self;
+        if (s) tt::com_release_safe(s);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1142,8 +1152,10 @@ static WINAPI HRESULT tt_MFCreateMFByteStreamOnStreamEx(tt::IUnknown *punk, IMFB
     *out = nullptr;
     if (!tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
     IStream_ *stream = nullptr;
+    tt::StackGuid sg_stm(IID_IStream_);
+    if (!sg_stm) return E_OUTOFMEMORY;
     HRESULT hr;
-    { tt::AppCall app; hr = punk->QueryInterface(StackGuid(IID_IStream_), (void **)&stream); }
+    { tt::AppCall app; hr = punk->QueryInterface(sg_stm, (void **)&stream); }
     if (hr < 0 || !stream) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_iface(stream, 14, true)) {
         if (tt_probe_com_iface(stream, 3, true)) { tt::AppCall app; stream->Release(); }
@@ -1182,18 +1194,33 @@ public:
             }
         }
         if (!ok) {
-            refs.give(bs);
+            s->bs_ = nullptr;
             delete s;
             return nullptr;
         }
         refs.give(bs);
         return s;
     }
+    LONG own_refs_ = 1;
     ~ByteStreamIStream()
     {
         { tt::ScopedWrLock l(g_bsi_live_lock); g_live_bs_istream.erase(static_cast<const IStream_ *>(this)); }
-        tt::AppCall app;
-        bs_->Release();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ByteStreamIStream *>(p);
+        if (!self || tt_unwind_ending) return;
+        IMFByteStream_ *bs = self->bs_;
+        self->bs_ = nullptr;
+        delete self;
+        if (bs) tt::com_release_safe(bs);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_, &IID_ISequentialStream_mf }); }
     HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override
@@ -1561,8 +1588,10 @@ template <class T>
 static T *wrapper_qi_opt(IMFByteStream_ *stream, const GUID &iid, size_t slots, tt::CallRefs &refs)
 {
     T *p = nullptr;
+    tt::StackGuid sg(iid);
+    if (!sg) return nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = stream->QueryInterface(StackGuid(iid), (void **)&p); }
+    { tt::AppCall app; qhr = stream->QueryInterface(sg, (void **)&p); }
     if (qhr < 0 || !p || !tt_probe_com_iface(p, slots, true)) {
         if (qhr >= 0 && p && probe_com_slot(p, 2)) tt::com_release_safe(p);
         return nullptr;
@@ -3087,8 +3116,10 @@ bool tt_mf_source_origin(tt::IUnknown *source, char **url, IMFByteStream_ **bs)
     *url = nullptr; *bs = nullptr;
     if (!source || !tt_probe_com_iface(source, 3, true)) return false;
     IOrigin *o = nullptr;
+    tt::StackGuid sg_ms(IID_TtMediaSource);
+    if (!sg_ms) return false;
     HRESULT qhr;
-    { tt::AppCall app; qhr = source->QueryInterface(StackGuid(IID_TtMediaSource), (void **)&o); }
+    { tt::AppCall app; qhr = source->QueryInterface(sg_ms, (void **)&o); }
     if (qhr < 0 || !o) return false;
     tt::CallRefs refs;
     refs.hold(o);
@@ -3153,6 +3184,7 @@ std::vector<WCHAR> copy_wvec(const WCHAR *s, bool strip_trailing_colon)
 }
 
 class SyncResolveCallback final : public tt::Com<SyncResolveCallback, IMFAsyncCallback_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t m_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t c_ = PTHREAD_COND_INITIALIZER;
     IMFAsyncResult_ *res_ = nullptr;
@@ -3160,9 +3192,24 @@ class SyncResolveCallback final : public tt::Com<SyncResolveCallback, IMFAsyncCa
 public:
     ~SyncResolveCallback()
     {
-        tt::com_release_safe(res_);
         pthread_cond_destroy(&c_);
         pthread_mutex_destroy(&m_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SyncResolveCallback *>(p);
+        if (!self || tt_unwind_ending) return;
+        IMFAsyncResult_ *r = self->res_;
+        self->res_ = nullptr;
+        delete self;
+        if (r) tt::com_release_safe(r);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
     HRESULT WINAPI GetParameters(DWORD *flags, DWORD *queue) override { (void)flags; (void)queue; return E_NOTIMPL; }
@@ -3255,14 +3302,18 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
     std::vector<WCHAR> &mime = *mime_box.v;
     auto rel_com = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
     IMFAttributes_ *attrs = nullptr;
+    tt::StackGuid sg_attrs(IID_IMFAttributes);
+    if (!sg_attrs) return E_OUTOFMEMORY;
     HRESULT ahr;
-    { tt::AppCall app; ahr = bs->QueryInterface(StackGuid(IID_IMFAttributes), (void **)&attrs); }
+    { tt::AppCall app; ahr = bs->QueryInterface(sg_attrs, (void **)&attrs); }
     if (ahr >= 0 && attrs) {
         refs.hold(attrs, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
         if (tt_probe_com_iface(attrs, 13, true)) {
             UINT mlen = 0;
+            tt::StackGuid sg_ct(MF_BYTESTREAM_CONTENT_TYPE);
+            if (!sg_ct) return E_OUTOFMEMORY;
             HRESULT slhr;
-            { tt::AppCall app; slhr = attrs->GetStringLength(StackGuid(MF_BYTESTREAM_CONTENT_TYPE), &mlen); }
+            { tt::AppCall app; slhr = attrs->GetStringLength(sg_ct, &mlen); }
             size_t need = 0, bytes = 0;
             if (slhr >= 0 && mlen > 0 && tt::checked_add((size_t)mlen, (size_t)1, &need) &&
                 need <= UINT32_MAX && tt::checked_mul(need, sizeof(WCHAR), &bytes)) {
@@ -3271,7 +3322,7 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
                     tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
                     UINT got = 0;
                     HRESULT gshr;
-                    { tt::AppCall app; gshr = attrs->GetString(StackGuid(MF_BYTESTREAM_CONTENT_TYPE), gbuf, (UINT)need, &got); }
+                    { tt::AppCall app; gshr = attrs->GetString(sg_ct, gbuf, (UINT)need, &got); }
                     if (gshr >= 0) {
                         gbuf[mlen] = 0;
                         if (got > mlen) got = mlen;
@@ -3313,8 +3364,10 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
         if (hr < 0) {
             if (tried && have_pos) { tt::AppCall app; bs->SetCurrentPosition(start_pos); }
             IMFByteStreamHandler_ *h = nullptr;
+            tt::StackGuid sg_bsh(IID_IMFByteStreamHandler);
+            if (!sg_bsh) return E_OUTOFMEMORY;
             HRESULT act_hr;
-            { tt::AppCall app; act_hr = act->ActivateObject(StackGuid(IID_IMFByteStreamHandler), (void **)&h); }
+            { tt::AppCall app; act_hr = act->ActivateObject(sg_bsh, (void **)&h); }
             if (act_hr >= 0 && h) {
                 refs.hold(h, rel_com);
                 DWORD got_type = OBJ_INVALID;
@@ -3384,8 +3437,10 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
     if (acts_p) for (IMFActivate_ *act : *acts_p) {
         if (hr < 0) {
             IMFSchemeHandler_ *sh = nullptr;
+            tt::StackGuid sg_sh(IID_IMFSchemeHandler);
+            if (!sg_sh) return E_OUTOFMEMORY;
             HRESULT act_hr;
-            { tt::AppCall app; act_hr = act->ActivateObject(StackGuid(IID_IMFSchemeHandler), (void **)&sh); }
+            { tt::AppCall app; act_hr = act->ActivateObject(sg_sh, (void **)&sh); }
             if (act_hr >= 0 && sh) {
                 refs.hold(sh, rel_com);
                 DWORD got_type = OBJ_INVALID;
@@ -3411,8 +3466,10 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
                             if (hr >= 0) {
                                 if ((flags & RES_MEDIASOURCE) && otype == OBJ_BYTESTREAM && tt_probe_com_iface(obj, 3, true)) {
                                     IMFByteStream_ *bs = nullptr;
+                                    tt::StackGuid sg_bs(IID_IMFByteStream);
+                                    if (!sg_bs) return E_OUTOFMEMORY;
                                     HRESULT qhr;
-                                    { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IID_IMFByteStream), (void **)&bs); }
+                                    { tt::AppCall app; qhr = obj->QueryInterface(sg_bs, (void **)&bs); }
                                     if (qhr >= 0 && bs) {
                                         refs.hold(bs, rel_com);
                                         if (tt_probe_com_iface(bs, 18, true))
@@ -3843,21 +3900,46 @@ HRESULT resolve_bytestream(IMFByteStream_ *bs, const WCHAR *url, DWORD flags, tt
 }
 
 class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> {
-    struct Job { SourceResolver *self; WCHAR *url; IMFByteStream_ *bs; tt::IUnknown *props; DWORD flags; ResolverResult *res; IMFAsyncCallback_ *cb; tt::IUnknown *state; };
+    struct Job {
+        SourceResolver *self; WCHAR *url; IMFByteStream_ *bs; tt::IUnknown *props;
+        DWORD flags; ResolverResult *res; IMFAsyncCallback_ *cb; tt::IUnknown *state;
+        [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+        {
+            auto *j = static_cast<Job *>(p);
+            if (!j) return;
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo retry(j, destroy);
+                if (IMFAsyncCallback_ *c = j->cb) { j->cb = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(c); }
+                if (tt::IUnknown *st = j->state) { j->state = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(st); }
+                if (IMFByteStream_ *b = j->bs) { j->bs = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(b); }
+                if (tt::IUnknown *pr = j->props) { j->props = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(pr); }
+                if (ResolverResult *r = j->res) { j->res = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); r->Release(); }
+                retry.end();
+            }
+            free(j->url); j->url = nullptr;
+            if (SourceResolver *s = j->self) { j->self = nullptr; s->Release(); }
+            delete j;
+        }
+    };
     static void run(void *p)
     {
         Job *j = (Job *)p;
+        tt::UnwindUndo j_undo(j, Job::destroy);
         HRESULT hr;
         DWORD type = OBJ_INVALID; tt::IUnknown *obj = nullptr;
         hr = j->bs ? resolve_bytestream(j->bs, j->url, j->flags, j->props, &type, &obj) : resolve_url(j->url, j->flags, j->props, &type, &obj, j->res);
         if (j->res->is_cancelled()) {
             if (obj && tt_probe_com_iface(obj, 3, true)) {
+                tt::CallRefs cancel_refs;
+                cancel_refs.hold(obj, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
                 IMFMediaSource_ *s = nullptr;
-                HRESULT qhr;
-                { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)&s); }
-                if (qhr >= 0 && tt_probe_com_iface(s, 13, true)) { tt::AppCall app; s->Shutdown(); s->Release(); }
-                else if (qhr >= 0 && tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
-                { tt::AppCall app; obj->Release(); }
+                tt::StackGuid sg_ms(IID_IMFMediaSource);
+                HRESULT qhr = E_OUTOFMEMORY;
+                if (sg_ms) { tt::AppCall app; qhr = obj->QueryInterface(sg_ms, (void **)&s); }
+                if (qhr >= 0 && s) {
+                    cancel_refs.hold(s, [](void *x) { tt::com_release_safe(static_cast<IMFMediaSource_ *>(x)); });
+                    if (tt_probe_com_iface(s, 13, true)) { tt::AppCall app; s->Shutdown(); }
+                }
             }
             obj = nullptr;
             hr = MF_E_OPERATION_CANCELLED;
@@ -3865,21 +3947,13 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
         j->res->type = type; j->res->object = obj;
         IMFAsyncResult_ *r = nullptr;
         if (tt_mf_create_async_result(j->res, j->cb, j->state, &r) >= 0 && r) {
+            tt::CallRefs r_refs;
+            r_refs.hold(r);
             r->SetStatus(hr);
             tt_mf_invoke(r);
-            r->Release();
         }
-        j->res->Release();
-        {
-            tt::AppCall app;
-            j->cb->Release();
-            if (j->state) j->state->Release();
-            if (j->bs) j->bs->Release();
-            if (j->props) j->props->Release();
-        }
-        free(j->url);
-        j->self->Release();
-        delete j;
+        j_undo.end();
+        Job::destroy(j);
     }
     HRESULT begin(const WCHAR *url, IMFByteStream_ *bs, tt::IUnknown *props, DWORD flags, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state)
     {

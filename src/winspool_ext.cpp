@@ -317,13 +317,28 @@ struct stored_job_prop {
 };
 
 struct async_notify_reg {
+    LONG refs = 1;
     HANDLE handle = nullptr;
     tt_wstr printer_lower;
     GUID schema{};
     DWORD user_filter = 0;
     DWORD conv_style = 0;
     tt_winspool_com::IPrintAsyncNotifyCallback_ *cb = nullptr;
-    ~async_notify_reg() { if (cb) tt::com_release_safe(cb); }
+    ~async_notify_reg() = default;
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *r = static_cast<async_notify_reg *>(p);
+        if (!r || tt_unwind_ending) return;
+        auto *c = r->cb;
+        r->cb = nullptr;
+        delete r;
+        if (c) tt::com_release_safe(c);
+    }
+    void release()
+    {
+        if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) destroy(this);
+    }
 };
 
 struct spooler_state {
@@ -351,7 +366,7 @@ struct spooler_state {
     std::vector<driver_entry> drivers;
     std::vector<tt_job_record> jobs;
     std::map<std::pair<tt_wstr, DWORD>, std::map<tt_wstr, std::shared_ptr<stored_job_prop>>> job_props;
-    std::vector<std::shared_ptr<async_notify_reg>> async_regs;
+    std::vector<async_notify_reg *> async_regs;
     uintptr_t next_async_reg_id = 0x50414E01u;
 
     /* printer_key ("" for server, lower_w(printer) for printer) -> subkey (lower) -> valname (lower) -> (orig_name, val) */
@@ -5730,16 +5745,17 @@ public:
         if (!r) destroy(this);
         return (ULONG)r;
     }
-    std::vector<std::shared_ptr<async_notify_reg>> snapshot_listeners()
+    std::vector<async_notify_reg *> snapshot_listeners()
     {
-        std::vector<std::shared_ptr<async_notify_reg>> list;
+        std::vector<async_notify_reg *> list;
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
-        for (const auto &reg : s.async_regs) {
+        for (async_notify_reg *reg : s.async_regs) {
             bool prn_ok = reg->printer_lower.empty() || printer_lower_.empty() || reg->printer_lower == printer_lower_;
             bool sch_ok = !memcmp(&reg->schema, &schema_, sizeof(GUID));
             if (prn_ok && sch_ok) {
                 if (!tt::try_vec_grow(list, list.size() + 1)) break;
+                reg->addref();
                 list.push_back(reg);
             }
         }
@@ -5748,12 +5764,13 @@ public:
     static void drain_listeners(void *p)
     {
         if (!p || tt_unwind_ending) return;
-        auto *v = static_cast<std::vector<std::shared_ptr<async_notify_reg>> *>(p);
+        auto *v = static_cast<std::vector<async_notify_reg *> *>(p);
         tt::UnwindUndo again(v, drain_listeners);
         while (!v->empty()) {
-            std::shared_ptr<async_notify_reg> reg = std::move(v->back());
+            async_notify_reg *reg = v->back();
             v->pop_back();
-            reg.reset();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (reg) reg->release();
         }
         again.end();
         delete v;
@@ -5768,10 +5785,10 @@ public:
         tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) {
             if (p && !tt_unwind_ending) static_cast<PrintAsyncNotifyChannelImpl *>(p)->Release();
         });
-        auto *listeners = new (std::nothrow) std::vector<std::shared_ptr<async_notify_reg>>(snapshot_listeners());
+        auto *listeners = new (std::nothrow) std::vector<async_notify_reg *>(snapshot_listeners());
         if (!listeners) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
         tt::UnwindUndo list_undo(listeners, drain_listeners);
-        for (const auto &reg : *listeners) {
+        for (async_notify_reg *reg : *listeners) {
             if (reg->cb && tt_probe_com_slots(reg->cb, { 3 }, true)) {
                 tt::AppCall app;
                 reg->cb->OnEventNotify(this, pData);
@@ -5793,10 +5810,10 @@ public:
         tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) {
             if (p && !tt_unwind_ending) static_cast<PrintAsyncNotifyChannelImpl *>(p)->Release();
         });
-        auto *listeners = new (std::nothrow) std::vector<std::shared_ptr<async_notify_reg>>(snapshot_listeners());
+        auto *listeners = new (std::nothrow) std::vector<async_notify_reg *>(snapshot_listeners());
         if (!listeners) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
         tt::UnwindUndo list_undo(listeners, drain_listeners);
-        for (const auto &reg : *listeners) {
+        for (async_notify_reg *reg : *listeners) {
             if (reg->cb && tt_probe_com_slots(reg->cb, { 4 }, true)) {
                 tt::AppCall app;
                 reg->cb->ChannelClosed(this, pData);
@@ -6176,7 +6193,7 @@ static WINAPI LONG tt_RegisterForPrintAsyncNotifications(LPCWSTR name, const ws_
     auto *cb_if = static_cast<tt_winspool_com::IPrintAsyncNotifyCallback_ *>(cb);
     if (!cb_if || !tt_probe_com_slots(cb_if, { 3, 4 }, true)) return (LONG)0x80070057;
     { tt::AppCall app; cb_if->AddRef(); }
-    auto reg = tt::try_make_shared<async_notify_reg>();
+    auto *reg = new (std::nothrow) async_notify_reg();
     if (!reg) { tt::com_release_safe(cb_if); return (LONG)0x8007000E; }
     reg->cb = cb_if;
     reg->printer_lower = name ? lower_w(read_str_arg(name, true)) : tt_wstr{};
@@ -6191,11 +6208,11 @@ static WINAPI LONG tt_RegisterForPrintAsyncNotifications(LPCWSTR name, const ws_
         if (tt::try_vec_grow(s.async_regs, s.async_regs.size() + 1)) {
             h = (HANDLE)s.next_async_reg_id++;
             reg->handle = h;
-            s.async_regs.push_back(std::move(reg));
+            s.async_regs.push_back(reg);
             pushed = true;
         }
     }
-    if (!pushed) return (LONG)0x8007000E;
+    if (!pushed) { reg->release(); return (LONG)0x8007000E; }
     if (!tt_probe_write_range(ph_notify, sizeof(h), &st) || !tt_poke(ph_notify, h)) {
         tt_UnRegisterForPrintAsyncNotifications(h);
         return (LONG)0x80070057;
@@ -6311,19 +6328,21 @@ static WINAPI BOOL tt_SpoolerPrinterEvent(LPWSTR prn_name, INT evt, DWORD flags,
 static WINAPI LONG tt_UnRegisterForPrintAsyncNotifications(HANDLE hreg)
 {
     if (!hreg) return (LONG)0x80070057;
-    std::shared_ptr<async_notify_reg> dropped;
+    async_notify_reg *dropped = nullptr;
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
         for (size_t i = 0; i < s.async_regs.size(); i++) {
             if (s.async_regs[i]->handle == hreg) {
-                dropped = std::move(s.async_regs[i]);
+                dropped = s.async_regs[i];
                 s.async_regs.erase(s.async_regs.begin() + (long)i);
                 break;
             }
         }
     }
-    return dropped ? 0 /* S_OK */ : (LONG)0x8004000Du /* NOT_REGISTERED */;
+    if (!dropped) return (LONG)0x8004000Du /* NOT_REGISTERED */;
+    dropped->release();
+    return 0 /* S_OK */;
 }
 
 /* ================================================================== Export tables */
