@@ -10098,6 +10098,120 @@ run "test_h52_p1_av6_abi5_1440 (Bug Hunt 52 P1: H52-AV-05/06/09, H52-COM-06/09, 
 run "test_bdo_steam_perf_1440 (BDO steam.cpp presented_steam TTL/reg_gen cache + proclist has_entry fast path)" "TEST_BDO_STEAM_PERF_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_bdo_steam_perf_1440.exe
 run "test_h52_p1_abi2_crt_1440 (Bug Hunt 52 H52-ABI-02 i386 <2GiB data exports + CRT TLS/strerror, H52-PRF-02, H52-AV-06, H52-COM-08)" "TEST_H52_P1_ABI2_CRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h52_p1_abi2_crt_1440.exe
 run "test_h52_p1_perf2_perf7_1440 (Bug Hunt 52 P1 H52-PRF-02/07/09 + H51-PRF-02 XMM6-15 spill reduction, EM_FORMATRANGE batching & #3849 hot-path caches)" "TEST_H52_P1_PERF2_PERF7_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h52_p1_perf2_perf7_1440.exe
+run "test_p0_bodycam_eac_p13_1440 (BODYCAM-EAC-P13: x64 EOS low PEB/TEB arena + >255-thread overflow + decoupled host_blk, static dispatch tables off 0x7FFE2000, zero pre-PRCTL#3 VM libc!mmap, x64 EOS SUD PE-image filter + Proton #711)" "TEST_P0_BODYCAM_EAC_P13_1440 OK" python3 -I -c '
+import os, subprocess, sys, tempfile
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_P13_LOG"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_p0_bodycam_eac_p13_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
+    r1 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p13"], env=e1, capture_output=True, text=True)
+    if r1.returncode != 0: fail("i386 --eos-p13 failed rc=%d out=%r err=%r" % (r1.returncode, r1.stdout, r1.stderr))
+    print("TEST_P0_BODYCAM_EAC_P13_1440 OK"); sys.exit(0)
+td = tempfile.mkdtemp(prefix="tt-p13-hook-")
+try:
+    hc = os.path.join(td, "p13_hook.c")
+    hso = os.path.join(td, "p13_hook.so")
+    lg = os.path.join(td, "p13.log")
+    open(hc, "w").write(r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static void *(*real_mmap)(void *, size_t, int, int, int, off_t);
+static int (*real_prctl)(int, ...);
+static int p3_seen, orig_prctl_idx;
+static __thread int in_hook;
+static void log_line(const char *s) {
+    const char *p = getenv("TT_P13_LOG");
+    if (!p) return;
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) { ssize_t r = write(fd, s, strlen(s)); (void)r; close(fd); }
+}
+__attribute__((constructor)) static void init(void) {
+    real_mmap = dlsym(RTLD_NEXT, "mmap");
+    real_prctl = dlsym(RTLD_NEXT, "prctl");
+}
+int prctl(int op, ...) {
+    va_list ap; va_start(ap, op);
+    unsigned long a2 = va_arg(ap, unsigned long), a3 = va_arg(ap, unsigned long),
+                  a4 = va_arg(ap, unsigned long), a5 = va_arg(ap, unsigned long);
+    va_end(ap);
+    int r = real_prctl ? real_prctl(op, a2, a3, a4, a5) : (int)syscall(SYS_prctl, op, a2, a3, a4, a5);
+    if (!in_hook && syscall(SYS_gettid) == getpid()) {
+        in_hook = 1;
+        int idx = __atomic_add_fetch(&orig_prctl_idx, 1, __ATOMIC_ACQ_REL);
+        if (op == 15 && idx >= 2) __atomic_store_n(&p3_seen, 1, __ATOMIC_RELEASE);
+        char b[128];
+        snprintf(b, sizeof b, "P13_PRCTL idx=%d op=%d p3=%d\n", idx, op, __atomic_load_n(&p3_seen, __ATOMIC_ACQUIRE));
+        log_line(b);
+        in_hook = 0;
+    }
+    return r;
+}
+void *mmap(void *a, size_t n, int prot, int flags, int fd, off_t off) {
+    void *ra = __builtin_return_address(0);
+    void *ret = real_mmap ? real_mmap(a, n, prot, flags, fd, off) : (void *)syscall(SYS_mmap, a, n, prot, flags, fd, off);
+    if (!in_hook && !__atomic_load_n(&p3_seen, __ATOMIC_ACQUIRE)) {
+        in_hook = 1;
+        Dl_info di = {0};
+        if (dladdr(ra, &di) && di.dli_fname) {
+            const char *bn = strrchr(di.dli_fname, 47);
+            bn = bn ? bn + 1 : di.dli_fname;
+            if (!strcmp(bn, "wine64") || !strcmp(bn, "titania")) {
+                /* Catch any pre-PRCTL#3 VM init / reservation / probe / pool / tt_vm_mmap_user / stack-guard libc!mmap leak. */
+                int vm_leak = (prot == 0) || (prot == 1) || (fd >= 0) ||
+                              ((flags & (MAP_FIXED | 0x100000)) != 0) ||
+                              (n == 0x2000 && syscall(SYS_gettid) == getpid()) ||
+                              (n == 0x10000) || (n == 0x51000) || (n == 0x53000) || (n == 0x4000000);
+                if (vm_leak) {
+                    char b[256];
+                    snprintf(b, sizeof b, "P13_PRE_P3_MMAP caller=%s addr=%p len=0x%zx prot=%d flags=0x%x fd=%d\n",
+                             bn, a, n, prot, flags, fd);
+                    log_line(b);
+                }
+            }
+        }
+        in_hook = 0;
+    }
+    return ret;
+}
+""")
+    subprocess.check_call(["cc", "-O2", "-shared", "-fPIC", "-o", hso, hc, "-ldl"])
+    ep13 = base_env.copy()
+    ep13.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+                 "LD_PRELOAD": hso, "TT_P13_LOG": lg})
+    rp13 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p13"],
+                          env=ep13, capture_output=True, text=True)
+    ltxt = open(lg).read() if os.path.exists(lg) else ""
+    if rp13.returncode != 0:
+        fail("--eos-p13 failed rc=%d out=%r err=%r log=%r" % (rp13.returncode, rp13.stdout, rp13.stderr, ltxt))
+    lines = ltxt.splitlines()
+    bad_mmaps = [l for l in lines if l.startswith("P13_PRE_P3_MMAP ")]
+    if bad_mmaps:
+        fail("pre-PRCTL#3 wine64/titania libc!mmap leak(s): %r" % bad_mmaps)
+    sud_after_p3 = [l for l in lines if l.startswith("P13_PRCTL ") and " op=59 p3=1" in l]
+    if not sud_after_p3:
+        fail("missing post-PRCTL#3 SUD prctl(59) on TID==PID; log=%r" % ltxt)
+finally:
+    import shutil
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_P0_BODYCAM_EAC_P13_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

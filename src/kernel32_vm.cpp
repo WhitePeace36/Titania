@@ -88,6 +88,25 @@ static uint8_t mem_warn_kind;            /* (mem_lock) deferred vm warning emitt
 static uintptr_t mem_warn_lo, mem_warn_hi;
 extern WINAPI void tt_count_lock_acquire_slow(uint32_t *l, int max_spin);   /* sync.cpp */
 extern __thread int tt_in_fault_handler;   /* seh.cpp / seh32.cpp */
+#ifdef __x86_64__
+static int vm_eos_proc_cached = -1;
+static inline void *vm_internal_mmap(void *a, size_t n, int p, int f, int fd, off_t o, bool in_fault = false)
+{
+    int v = __atomic_load_n(&vm_eos_proc_cached, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0) && !in_fault && !tt_in_fault_handler) {
+        extern bool tt_anticheat_eos_process(void);
+        v = tt_anticheat_eos_process() ? 1 : 0;
+        __atomic_store_n(&vm_eos_proc_cached, v, __ATOMIC_RELAXED);
+    }
+    if (v > 0) return (void *)syscall(SYS_mmap, a, n, p, f, fd, o);
+    return mmap(a, n, p, f, fd, o);
+}
+#else
+static inline void *vm_internal_mmap(void *a, size_t n, int p, int f, int fd, off_t o, bool = false)
+{
+    return mmap(a, n, p, f, fd, o);
+}
+#endif
 static WINAPI __attribute__((noinline, cold)) void mem_lock_slow_ms(void)
 {
     int se = errno;
@@ -380,7 +399,7 @@ static bool hidden_grow_locked(void)
         !tt::checked_add(arr_bytes, (size_t)4096u, &slab_bytes)) return false;
     slab_bytes = (slab_bytes + 4095u) & ~(size_t)4095u;
     if (!slab_bytes) return false;
-    void *p = mmap(NULL, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *p = vm_internal_mmap(NULL, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return false;
     madvise(p, slab_bytes, MADV_NOHUGEPAGE);
     madvise(p, slab_bytes, MADV_DONTDUMP);
@@ -803,7 +822,7 @@ static void elf_refresh(void)
             if (ncap < m) ncap = m;
             size_t need = sizeof(elf_view) + (size_t)ncap * sizeof(elf_span);
             size_t sb = (need + 4095u) & ~(size_t)4095u;
-            void *p = mmap(NULL, sb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            void *p = vm_internal_mmap(NULL, sb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (p != MAP_FAILED) {
                 elf_view *nv = (elf_view *)p;
                 nv->cap = ncap;
@@ -1000,7 +1019,7 @@ static WINAPI __attribute__((noinline, cold)) bool region_pool_grow_locked(void)
 {
     tt::KeepErrno keep_errno;
     constexpr size_t slab_bytes = 65536;
-    void *p = mmap(NULL, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *p = vm_internal_mmap(NULL, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, region_in_fault);
     if (p == MAP_FAILED) return false;
     /* Name the anon VMA on Linux 5.17+ so it never merges with unnamed thread stacks or glibc arenas. Not on the original
      * thread of a game an EOS bootstrapper started: it counts that thread's prctls (anticheat.cpp). Cache EAC_LAUNCHERDIR
@@ -1539,7 +1558,7 @@ template <class T, int InitCap> struct vm_span_tab {
             !tt::checked_add(offsetof(slab, items), items_bytes, &bytes)) return false;
         bytes = (bytes + 4095u) & ~(size_t)4095u;
         if (!bytes) return false;
-        void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *p = vm_internal_mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, region_in_fault);
         if (p == MAP_FAILED) return false;
         if (!tt_in_fault_handler && !region_in_fault && (gettid() != getpid() || !getenv("EAC_LAUNCHERDIR")))
             prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, bytes, (unsigned long)"titania-vmpool");
@@ -2440,7 +2459,7 @@ void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size)
 {
     if (!__atomic_load_n(&tt_so_magic, __ATOMIC_RELAXED)) {
         /* (readable: libgcc's unwinder looks for the sigreturn code at a return address it has no table for) */
-        void *m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        void *m = vm_internal_mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         uintptr_t none = 0;
         if (m != MAP_FAILED) {
             if (__atomic_compare_exchange_n(&tt_so_magic, &none, (uintptr_t)m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -3408,7 +3427,7 @@ static reserve_view *rviews; static int nrviews, caprviews;
  * faulting thread would end the process or deadlock. NULL: no memory, old stays. */
 static void *vm_table_grow(void *old, size_t old_n, size_t n, size_t sz)
 {
-    void *p = mmap(NULL, n * sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *p = vm_internal_mmap(NULL, n * sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return NULL;
     tt_vm_hide_range(p, n * sz);
     if (old) { memcpy(p, old, old_n * sz); tt_vm_unhide_range(old, old_n * sz); munmap(old, old_n * sz); }
@@ -3805,7 +3824,7 @@ static bool vm_touches_pool(uintptr_t a, uintptr_t e) { return vm_npool && vm_po
 static WINAPI __attribute__((noinline, cold)) bool vm_free_pool_grow(void)
 {
     constexpr size_t slab_bytes = 64u << 10;
-    void *p = mmap(nullptr, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *p = vm_internal_mmap(nullptr, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return false;
     tt_vm_hide_range(p, slab_bytes);
     vm_free_node *arr = (vm_free_node *)p;
@@ -9481,6 +9500,9 @@ static WINAPI TT_NOSP SIZE_T tt_GetLargePageMinimum(void)
  * file views, and what host libraries (Vulkan drivers: mapped buffers the program sees) map. What ld.so loaded
  * before stays where it is. Large-address-aware programs keep all 4 GiB. */
 bool tt_kuser_reserved;   /* 0x7FFE0000 is ours to map over (kuser.cpp) */
+#ifdef __x86_64__
+bool tt_eos_teb_arena_reserved;   /* [0x7FDE0000, 0x7FFE0000) reserved for EOS PEB/TEB (process.cpp) */
+#endif
 /* the initial thread's stack grows on demand, and only into free address space: let it grow now */
 __attribute__((noinline)) static void grow_initial_stack(size_t n)
 {
@@ -9533,7 +9555,7 @@ uintptr_t tt_vm_place_top(void) { return vm_place_max; }
 static inline void *vm_eos_raw_mmap(void *a, size_t n, int p, int f, int fd, off_t o)
 {
     extern bool tt_anticheat_eos_game(void);
-    if (fd >= 0 && tt_anticheat_eos_game()) return (void *)syscall(SYS_mmap, a, n, p, f, fd, o);
+    if (tt_anticheat_eos_game()) return (void *)syscall(SYS_mmap, a, n, p, f, fd, o);
     return mmap(a, n, p, f, fd, o);
 }
 static __attribute__((noinline, cold)) void *mmap_below_2g(size_t size, int prot, int flags, int fd, off_t off)
@@ -9631,6 +9653,8 @@ void tt_address_space_init(const char *exe, char **argv)
     const uintptr_t kuser = 0x7FFE0000, top = tt_max_app_address() + 1;
     extern bool tt_anticheat_eos_process(void);
     const bool eos_host = tt_anticheat_eos_process();
+    __atomic_store_n(&vm_eos_proc_cached, eos_host ? 1 : 0, __ATOMIC_RELAXED);
+    const uintptr_t teb_lo = eos_host ? (uintptr_t)0x7FDE0000u : kuser;
     /* EOS core builtins live at 0x6FFFFB000000 and start_protected_game's raw syscall page at 0x700100000000;
      * place the 2 TiB host mmap(NULL) window above both so Linux top-down mmap(NULL) never steals their holes. */
     const uintptr_t host_lo = eos_host ? (uintptr_t)0x700200000000ull : VM_HOST_LO;
@@ -9638,9 +9662,12 @@ void tt_address_space_init(const char *exe, char **argv)
     /* a pool is whole 64 KiB units; what is cut off at its ends is reserved too (bug while writing this: the
      * kernel put the PEB into such a sliver, above 8 TB) */
     static struct { uintptr_t a, e; bool pool, in_pool; } resv[4096]; static int nresv;   /* every reservation made, to take them back (below) */
-    auto reserve = [](uintptr_t a, uintptr_t e, bool pool) {
+    auto reserve = [eos_host](uintptr_t a, uintptr_t e, bool pool) {
         if (e <= a || nresv == (int)(sizeof resv / sizeof resv[0])) return false;
-        if (mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) != (void *)a) return false;
+        void *p = eos_host
+            ? (void *)syscall(SYS_mmap, (void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, (off_t)0)
+            : mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p != (void *)a) return false;
         uintptr_t pa = up64k(a), pe = e & ~(uintptr_t)0xFFFF;
         bool in_pool = false;
         if (pool && pa < pe && vm_npool < (int)(sizeof vm_pool / sizeof vm_pool[0])) {
@@ -9650,18 +9677,21 @@ void tt_address_space_init(const char *exe, char **argv)
         resv[nresv++] = { a, e, pool, in_pool };
         return true;
     };
-    /* a free range, cut at the layout's borders: pool | KUSER_SHARED_DATA | pool | host | pool | beyond user space */
+    /* a free range, cut at the layout's borders: pool | EOS PEB/TEB arena | KUSER_SHARED_DATA | pool | host | pool | beyond user space */
     auto gap = [&](uintptr_t a, uintptr_t e) {
         const struct { uintptr_t lo, hi; int kind; } part[] = {
-            { min_addr, below_2g ? VM_SMALL_LO : kuser, 1 },
-            { below_2g ? VM_SMALL_HI : kuser, kuser, 1 },
+            { min_addr, below_2g ? VM_SMALL_LO : teb_lo, 1 },
+            { below_2g ? VM_SMALL_HI : teb_lo, teb_lo, 1 },
+            { teb_lo, kuser, 3 },
             { kuser, kuser + 0x10000, 2 }, { kuser + 0x10000, host_lo, 1 }, { host_hi, top, 1 }, { top, ~(uintptr_t)0, 0 } };
         for (auto &pt : part) {
             uintptr_t lo = a > pt.lo ? a : pt.lo, hi = e < pt.hi ? e : pt.hi;
             if (lo >= hi) continue;
             bool full_kuser = pt.kind == 2 && lo == kuser && hi == kuser + 0x10000;
-            bool ok = reserve(lo, hi, pt.kind == 1 || (pt.kind == 2 && !full_kuser));
+            bool full_teb = pt.kind == 3 && eos_host && lo == teb_lo && hi == kuser;
+            bool ok = reserve(lo, hi, pt.kind == 1 || (pt.kind == 2 && !full_kuser) || (pt.kind == 3 && !full_teb));
             if (full_kuser && ok) tt_kuser_reserved = true;
+            if (full_teb && ok) tt_eos_teb_arena_reserved = true;
         }
     };
     uintptr_t cur = 0, stack_lo = 0, stack_hi = 0;
@@ -9696,12 +9726,14 @@ void tt_address_space_init(const char *exe, char **argv)
      * process runs in the legacy layout. */
     if (nresv) {
         const size_t probe_size = (size_t)64 << 20;
-        void *probe = mmap(NULL, probe_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        void *probe = eos_host
+            ? (void *)syscall(SYS_mmap, (void *)NULL, probe_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, (off_t)0)
+            : mmap(NULL, probe_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         bool ok = probe != MAP_FAILED && (uintptr_t)probe >= host_lo && (uintptr_t)probe + probe_size <= host_hi;
         if (probe != MAP_FAILED) munmap(probe, probe_size);
         if (!ok) {
             for (int i = 0; i < nresv; i++) munmap((void *)resv[i].a, resv[i].e - resv[i].a);
-            nresv = 0; vm_npool = 0; tt_kuser_reserved = false;
+            nresv = 0; vm_npool = 0; tt_kuser_reserved = false; tt_eos_teb_arena_reserved = false;
             tt_log("vm: the kernel does not place mappings in %s here (%s): legacy address-space layout\n",
                    eos_host ? "[0x700200000000, 0x720200000000)" : "[6 TB, 8 TB)",
                    probe == MAP_FAILED ? "no room for a mapping without an address" : "a mapping without an address landed elsewhere");

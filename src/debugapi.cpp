@@ -2982,10 +2982,10 @@ static pthread_mutex_t dr_lock = PTHREAD_MUTEX_INITIALIZER;
  * one, and for good when there are more of them than breakpoints or one was missed. */
 #ifdef __x86_64__
 unsigned tt_fs_watch_ms = 3000;
+extern tt_sig_top *tt_thread_sig_top(tt_thread *t);
 static tt_sig_top *sig_top_of_thread(tt_thread *t)   /* null: it has none yet, or no more */
 {
-    uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
-    return teb ? (tt_sig_top *)teb - 1 : NULL;
+    return tt_thread_sig_top(t);
 }
 static constexpr unsigned fs_sites = sizeof tt_sig_top::site / sizeof(int);
 static uintptr_t fs_site[fs_sites];

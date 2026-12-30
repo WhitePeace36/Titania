@@ -946,10 +946,12 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         auto after_core_dll = [](const char *n, void *ctx) {
             if (!strcmp(n, "ntdll")) {
                 /* Match Proton's exact post-ntdll.dll sequence before kernel32.dll:
-                 * 1-page RW mmap(0x7FFE1000, 0x1000) via ntdll.so -> arch_prctl(ARCH_SET_GS, teb). */
+                 * 1-page RW mmap(0x7FFE1000, 0x1000) via ntdll.so -> arch_prctl(ARCH_SET_GS, teb) -> SUD prctl. */
                 extern void tt_syscall_replay_eos_dispatcher_page(void);   /* syscall.cpp */
+                extern void tt_syscall_arm_eos_orig_thread(void);          /* syscall.cpp */
                 tt_syscall_replay_eos_dispatcher_page();
                 if (game_main_teb) syscall(SYS_arch_prctl, ARCH_SET_GS, game_main_teb);
+                tt_syscall_arm_eos_orig_thread();
                 return;
             }
             const std::string *dir = (const std::string *)ctx;

@@ -92,15 +92,17 @@ __attribute__((stdcall)) bool tt_thread_has_teb(void);
     if (tt_has_fsgsbase) __asm__ volatile("wrfsbase %0" : : "r"(v) : "memory");   /* (the program still reads its selector) */
     else syscall(SYS_arch_prctl, ARCH_SET_FS, v);
 }
-/* The TEB (it follows the mark) as GS base again after a wrgsbase of the program's: an access violation and a thread switch do
- * that on Windows, a system call does not (recorded: q1440.gs.wrbase_own.*). Base 0 is fault_handler's, at the first access. */
+/* The thread's TEB as GS base again after a wrgsbase of the program's: an access violation and a thread switch do
+ * that on Windows, a system call does not (recorded: q1440.gs.wrbase_own.*). Base 0 is fault_handler's, at the first access.
+ * Uses host-FS TLS tt_sig_teb_base (set in thread_bind; %fs already restored by tt_sig_segments) since TEB may be decoupled from host_blk. */
+extern "C" __attribute__((visibility("hidden"))) __thread uintptr_t tt_sig_teb_base __attribute__((tls_model("local-exec")));
 static inline void tt_sig_teb(const void *ucv)
 {
     const tt_sig_top *top = tt_has_fsgsbase ? tt_sig_top_of(ucv) : nullptr;
-    uintptr_t gs = 0;
-    if (!top) return;
+    uintptr_t teb = top ? tt_sig_teb_base : 0, gs = 0;
+    if (!teb) return;
     __asm__ volatile("rdgsbase %0" : "=r"(gs));
-    if (__builtin_expect(gs != (uintptr_t)(top + 1), 0) && gs) __asm__ volatile("wrgsbase %0" : : "r"((uintptr_t)(top + 1)) : "memory");
+    if (__builtin_expect(gs != teb, 0) && gs) __asm__ volatile("wrgsbase %0" : : "r"(teb) : "memory");
 }
 #endif
 

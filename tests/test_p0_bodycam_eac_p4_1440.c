@@ -126,32 +126,44 @@ static void check_ntdll_so_eos(const char *maps, const char *tag)
           tag, min_lo, low_vma, sample);
 }
 
+typedef intptr_t (*linux_sc6_t)(intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t);
+static linux_sc6_t linux_sc_stub(void)
+{
+    static linux_sc6_t fn;
+    if (!fn) {
+        static const uint8_t code[] = {
+            0x57, 0x56,                         /* push rdi; push rsi */
+            0x48, 0x89, 0xC8,                   /* mov rax, rcx */
+            0x48, 0x89, 0xD7,                   /* mov rdi, rdx */
+            0x4C, 0x89, 0xC6,                   /* mov rsi, r8 */
+            0x4C, 0x89, 0xCA,                   /* mov rdx, r9 */
+            0x4C, 0x8B, 0x54, 0x24, 0x38,       /* mov r10, [rsp+0x38] */
+            0x4C, 0x8B, 0x44, 0x24, 0x40,       /* mov r8,  [rsp+0x40] */
+            0x4C, 0x8B, 0x4C, 0x24, 0x48,       /* mov r9,  [rsp+0x48] */
+            0x0F, 0x05,                         /* syscall */
+            0x5E, 0x5F, 0xC3                    /* pop rsi; pop rdi; ret */
+        };
+        uint8_t *p = (uint8_t *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (p) {
+            memcpy(p, code, sizeof code);
+            FlushInstructionCache(GetCurrentProcess(), p, sizeof code);
+            fn = (linux_sc6_t)(void *)p;
+        }
+    }
+    return fn;
+}
+
 static intptr_t linux_mmap_fixed_noreplace(uintptr_t addr, size_t len)
 {
     /* SYS_mmap = 9, PROT_READ|PROT_EXEC = 5, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE = 0x100022 */
-    intptr_t ret;
-    register intptr_t r10 __asm__("r10") = 0x100022;
-    register intptr_t r8  __asm__("r8")  = -1;
-    register intptr_t r9  __asm__("r9")  = 0;
-    __asm__ __volatile__(
-        "syscall"
-        : "=a"(ret)
-        : "a"((intptr_t)9), "D"(addr), "S"(len), "d"((intptr_t)5), "r"(r10), "r"(r8), "r"(r9)
-        : "rcx", "r11", "memory"
-    );
-    return ret;
+    linux_sc6_t sc = linux_sc_stub();
+    return sc ? sc(9, (intptr_t)addr, (intptr_t)len, 5, 0x100022, -1, 0) : -1;
 }
 
 static intptr_t linux_munmap(uintptr_t addr, size_t len)
 {
-    intptr_t ret;
-    __asm__ __volatile__(
-        "syscall"
-        : "=a"(ret)
-        : "a"((intptr_t)11), "D"(addr), "S"(len)
-        : "rcx", "r11", "memory"
-    );
-    return ret;
+    linux_sc6_t sc = linux_sc_stub();
+    return sc ? sc(11, (intptr_t)addr, (intptr_t)len, 0, 0, 0, 0) : -1;
 }
 
 static void check_trampoline_windows(const char *tag)

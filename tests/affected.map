@@ -24777,3 +24777,9 @@ src/nsi.cpp                            ^test_h52_p1_perf2_perf7_1440\b
 src/dnsapi.cpp                         ^test_h52_p1_perf2_perf7_1440\b
 src/file_path.cpp                      ^test_h52_p1_perf2_perf7_1440\b
 tests/test_h52_p1_perf2_perf7_1440.c   ^test_h52_p1_perf2_perf7_1440\b
+src/process.cpp                       ^test_p0_bodycam_eac_p13_1440\b
+src/debugapi.cpp                      ^test_p0_bodycam_eac_p13_1440\b
+src/kernel32_vm.cpp                   ^test_p0_bodycam_eac_p13_1440\b
+src/syscall.cpp                       ^test_p0_bodycam_eac_p13_1440\b
+src/anticheat.cpp                     ^test_p0_bodycam_eac_p13_1440\b
+tests/test_p0_bodycam_eac_p13_1440.c  ^test_p0_bodycam_eac_p13_1440\b

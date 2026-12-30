@@ -57,6 +57,7 @@
  * with the same table (their numbers are the 64-bit kernel's). 32-bit ntdll keeps plain exports.
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include "console_session.h"
 #include "util/diag_ring.h"
 #include "util/keep_errno.h"
@@ -518,21 +519,18 @@ static int sud_probe_prctl(uintptr_t lo, size_t len)
 #ifdef __x86_64__
 /* ---- the stubs (x86-64) ---- */
 static const uintptr_t TABLE_PAGE = 0x7FFE1000;
-static const uintptr_t NT_TABLE_PAGE = TABLE_PAGE + 0x1000;
-static bool stubs_on, stubs_native, sud_on;
+static bool stubs_on, stubs_native, sud_on, eos_sud_passthrough;
 bool tt_syscall_stubs_active(void) { return stubs_on; }
 bool tt_syscall_stubs_native(void) { return stubs_native; }
-/* 0x7FFE1000 holds the Wine 11 syscall dispatcher pointer (`call [0x7FFE1000]; ret`); ntdll's dispatch table sits
- * at 0x7FFE2000 (1 page) and win32u's at 0x7FFE9000 (8 * W32_BASE from TABLE_PAGE), all inside KUSER_SHARED_DATA's 64 KiB. */
-static const size_t TABLE_SPAN = (8 * (W32_BASE + NW32) + 0xFFF) & ~(size_t)0xFFF;
-static const size_t NT_TABLE_OFF = 0x1000;
-static const size_t W32_TABLE_OFF = 8 * W32_BASE;
-static const size_t W32_TABLE_SPAN = (8 * NW32 + 0xFFF) & ~(size_t)0xFFF;
+/* 0x7FFE1000 holds only the 1-page Wine 11 syscall dispatcher pointer (`call [0x7FFE1000]; ret`);
+ * ntdll/win32u dispatch tables live in host static arrays so [0x7FFE2000, 0x7FFF0000) stays pure PROT_NONE. */
 static const uint32_t DISPATCH_SLOT = (uint32_t)TABLE_PAGE;
-static_assert((W32_TABLE_OFF & 0xFFF) == 0 && W32_TABLE_OFF + W32_TABLE_SPAN == TABLE_SPAN, "win32u table pages are page-aligned");
-static_assert(TABLE_PAGE + TABLE_SPAN <= 0x7FFF0000, "the table stays inside the 64 KiB at 0x7FFE0000");
-static_assert(8 * NSYS <= 0x1000 && NT_TABLE_OFF + 0x1000 <= W32_TABLE_OFF, "ntdll table stays disjoint from 0x7FFE1000 and win32u");
-extern "C" char tt_syscall_fast_dispatch[];
+static_assert(W32_BASE == 0x1000, "tt_syscall_fast_dispatch subtracts 0x8000 = 8 * W32_BASE");
+extern "C" {
+__attribute__((visibility("hidden"))) void *tt_nt_dispatch_table[NSYS];
+__attribute__((visibility("hidden"))) void *tt_w32_dispatch_table[NW32];
+extern char tt_syscall_fast_dispatch[];
+}
 __asm__(".pushsection .text\n"
         ".globl tt_syscall_fast_dispatch\n.hidden tt_syscall_fast_dispatch\n.type tt_syscall_fast_dispatch,@function\n"
         "tt_syscall_fast_dispatch:\n"
@@ -543,12 +541,14 @@ __asm__(".pushsection .text\n"
         "    andl $0x1FFF, %eax\n"              /* as tt_sud_nt_entry: the kernel looks at bits 0-12 */
         "    cmpl tt_nt_syscall_count(%rip), %eax\n"
         "    jae 1f\n"
-        "    jmpq *0x7FFE2000(,%rax,8)\n"
+        "    leaq tt_nt_dispatch_table(%rip), %r11\n"
+        "    jmpq *(%r11,%rax,8)\n"
         "1:  cmpl $0x1000, %eax\n"
         "    jb 2f\n"
         "    cmpl tt_w32_syscall_end(%rip), %eax\n"
         "    jae 2f\n"
-        "    movq 0x7FFE1000(,%rax,8), %r11\n"
+        "    leaq tt_w32_dispatch_table-0x8000(%rip), %r11\n"
+        "    movq (%r11,%rax,8), %r11\n"
         "    testq %r11, %r11\n"
         "    jz 2f\n"
         "    jmpq *%r11\n"
@@ -688,24 +688,17 @@ static void stubs_init(void)
         TT_TRACE("syscall: 0x7FFE1000 not available: ntdll's Nt exports are the functions themselves\n");
         return;
     }
-    void *p_tab = smap((void *)NT_TABLE_PAGE, TABLE_SPAN - 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | fixed_flag);
-    if (p_tab != (void *)NT_TABLE_PAGE) {
-        if (p_tab != MAP_FAILED) munmap(p_tab, TABLE_SPAN - 0x1000);
-        munmap(p, 0x1000);
-        TT_TRACE("syscall: 0x7FFE2000 not available: ntdll's Nt exports are the functions themselves\n");
-        return;
-    }
     void **t = (void **)p;
-    void **nt_t = (void **)p_tab;
     extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);   /* TITANIA_RELAY=1: through the relay */
     for (unsigned i = 0; i < NSYS; i++)
-        nt_t[i] = tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub;
+        __atomic_store_n(&tt_nt_dispatch_table[i],
+                         tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub,
+                         __ATOMIC_RELEASE);
     extern void *tt_unixlib_syscall_dispatcher(void);
     void *disp = tt_unixlib_syscall_dispatcher();
     t[0] = disp ? disp : (void *)tt_syscall_fast_dispatch;
-    mprotect(p_tab, TABLE_SPAN - 0x1000, PROT_READ);
     if (!eos_raw) mprotect(p, 0x1000, PROT_READ);   /* EOS leaves 0x7FFE1000 RW as a standalone 1-page VMA matching Proton */
-    if (!tt_kuser_reserved) tt_vm_hide_range(p, TABLE_SPAN);   /* when tt_kuser_reserved, tt_kuser_init() already hid [0x7FFE1000, 0x7FFF0000) */
+    if (!tt_kuser_reserved) tt_vm_hide_range(p, 0x1000);   /* when tt_kuser_reserved, tt_kuser_init() already hid [0x7FFE1000, 0x7FFF0000) */
     tt_kuser_put32(0x308, 1);   /* SystemCall: the stubs take the jne */
     unnamed_register();
     stubs_on = true;
@@ -751,22 +744,18 @@ void tt_syscall_replay_eos_dispatcher_page(void)
     if (p == (void *)TABLE_PAGE) __atomic_store_n(&((void **)p)[0], disp, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&table_lock);
 }
-/* populate win32u's table pages once (called under w32_init_lock from tt_win32u_init) */
+/* populate win32u's dispatch table once (called under w32_init_lock from tt_win32u_init) */
 static void w32_fill_table_pages(void)
 {
     if (stubs_native) return;
     pthread_mutex_lock(&table_lock);
     if (stubs_on && !w32_table_filled) {
-        void **t = (void **)TABLE_PAGE;
         extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);
-        if (!mprotect(t + W32_BASE, W32_TABLE_SPAN, PROT_READ | PROT_WRITE)) {
-            for (unsigned i = 0; i < NW32; i++) {
-                void *plain = tt_w32_syscall_fn[i] ? tt_relay_wrap_export(tt_w32_syscall_fn[i], "win32u.dll", w32_list[i].name) : (void *)tt_syscall_unimpl_stub;
-                __atomic_store_n(&t[W32_BASE + i], instr_active ? (void *)tt_instr_nt_entry : plain, __ATOMIC_RELEASE);
-            }
-            mprotect(t + W32_BASE, W32_TABLE_SPAN, PROT_READ);
-            w32_table_filled = true;
+        for (unsigned i = 0; i < NW32; i++) {
+            void *plain = tt_w32_syscall_fn[i] ? tt_relay_wrap_export(tt_w32_syscall_fn[i], "win32u.dll", w32_list[i].name) : (void *)tt_syscall_unimpl_stub;
+            __atomic_store_n(&tt_w32_dispatch_table[i], instr_active ? (void *)tt_instr_nt_entry : plain, __ATOMIC_RELEASE);
         }
+        w32_table_filled = true;
     }
     pthread_mutex_unlock(&table_lock);
 }
@@ -785,22 +774,15 @@ bool tt_syscall_instrument(bool on)
     }
     extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);
     pthread_mutex_lock(&table_lock);
-    void **t = (void **)TABLE_PAGE;
-    void **nt_t = (void **)NT_TABLE_PAGE;
-    if (mprotect(nt_t, 0x1000, PROT_READ | PROT_WRITE)) { pthread_mutex_unlock(&table_lock); return false; }
     for (unsigned i = 0; i < NSYS; i++) {
         if (!sc_list[i].stub || !strcmp(sc_list[i].name, "NtContinue")) continue;
         void *plain = tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub;
-        __atomic_store_n(&nt_t[i], on ? (void *)tt_instr_nt_entry : plain, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_nt_dispatch_table[i], on ? (void *)tt_instr_nt_entry : plain, __ATOMIC_RELEASE);
     }
-    mprotect(nt_t, 0x1000, PROT_READ);
     if (w32_table_filled) {
-        if (!mprotect(t + W32_BASE, W32_TABLE_SPAN, PROT_READ | PROT_WRITE)) {
-            for (unsigned i = 0; i < NW32; i++) {
-                void *plain = tt_w32_syscall_fn[i] ? tt_relay_wrap_export(tt_w32_syscall_fn[i], "win32u.dll", w32_list[i].name) : (void *)tt_syscall_unimpl_stub;
-                __atomic_store_n(&t[W32_BASE + i], on ? (void *)tt_instr_nt_entry : plain, __ATOMIC_RELEASE);
-            }
-            mprotect(t + W32_BASE, W32_TABLE_SPAN, PROT_READ);
+        for (unsigned i = 0; i < NW32; i++) {
+            void *plain = tt_w32_syscall_fn[i] ? tt_relay_wrap_export(tt_w32_syscall_fn[i], "win32u.dll", w32_list[i].name) : (void *)tt_syscall_unimpl_stub;
+            __atomic_store_n(&tt_w32_dispatch_table[i], on ? (void *)tt_instr_nt_entry : plain, __ATOMIC_RELEASE);
         }
     }
     instr_active = on;
@@ -1659,8 +1641,8 @@ bool tt_syscall_step_stub(void *ucv)
     else if (n >= W32_BASE && n - W32_BASE < NW32) { idx = n - W32_BASE; base = __atomic_load_n(&tt_instr_w32_stub_base, __ATOMIC_ACQUIRE); }
     else return false;
     void *disp = __atomic_load_n(&((void **)TABLE_PAGE)[0], __ATOMIC_ACQUIRE);
-    void *entry = n < NSYS ? __atomic_load_n(&((void **)NT_TABLE_PAGE)[n], __ATOMIC_ACQUIRE)
-                           : __atomic_load_n(&((void **)TABLE_PAGE)[n], __ATOMIC_ACQUIRE);
+    void *entry = n < NSYS ? __atomic_load_n(&tt_nt_dispatch_table[n], __ATOMIC_ACQUIRE)
+                           : __atomic_load_n(&tt_w32_dispatch_table[idx], __ATOMIC_ACQUIRE);
     bool via_call = ((void *)g[REG_RIP] == (void *)tt_syscall_fast_dispatch || (disp && (void *)g[REG_RIP] == disp));
     if (!base || (!via_call && entry != (void *)g[REG_RIP])) return false;
     if (via_call) g[REG_RSP] += 8;   /* pop stub+0x1F return addr pushed by `call [0x7FFE1000]` */
@@ -1773,6 +1755,11 @@ static void sud_call_here(ucontext_t *uc, uintptr_t pc)
     g[REG_R11] = g[REG_EFL];
     g[REG_RIP] = (greg_t)pc;
 }
+static bool in_pe_image(uintptr_t pc)
+{
+    tt::ModListSignalRead ml;
+    return tt::find_module_by_addr_locked((const void *)pc) != NULL;
+}
 extern "C" __attribute__((visibility("hidden"))) __thread int tt_unix_call_depth;   /* unixlib.cpp */
 static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
 {
@@ -1816,8 +1803,8 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
     }
     if (si->si_arch != 0xC000003E) {        /* int 0x80 (AUDIT_ARCH_I386) */
         /* in the program's code a #GP on Windows: the access violation (bug: it ran as a Linux system call). Host code's,
-         * an active __wine_unix_call Linux thunk, or a fault nobody takes (the instruction would come back here): a Linux system call */
-        if (!host_code(pc - 2) && tt_unix_call_depth <= 0) {
+         * an active __wine_unix_call Linux thunk, EOS anonymous shellcode, or a fault nobody takes: a Linux system call */
+        if (!host_code(pc - 2) && tt_unix_call_depth <= 0 && (!eos_sud_passthrough || in_pe_image(pc - 2))) {
             extern void tt_fault_gp(void *ucv, uint16_t err);   /* seh.cpp */
             g[REG_RIP] = (greg_t)(pc - 2);
             tt_fault_gp(ucv, 0x80 << 3 | 2);
@@ -1829,7 +1816,10 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
         tt_ucontext_force_cs64(ucv);
         return;
     }
-    if (!host_code(pc - 2) && tt_unix_call_depth <= 0) { tt_syscall_redirect(ucv, pc, false); return; }
+    if (!host_code(pc - 2) && tt_unix_call_depth <= 0 && (!eos_sud_passthrough || in_pe_image(pc - 2))) {
+        tt_syscall_redirect(ucv, pc, false);
+        return;
+    }
     /* a host signal handler's own return (its restorer outside libc): libc's, which is inside the range and
      * leaves the stack as it is (repeated in tt_sud_host_entry the call would never come back to reset the
      * selector) */
@@ -1875,11 +1865,13 @@ static void sud_init(const char *exe)
 {
     const char *e = getenv("TITANIA_SYSCALL_DISPATCH");
     if (e && !strcmp(e, "0")) { TT_TRACE("syscall: TITANIA_SYSCALL_DISPATCH=0: no Syscall User Dispatch\n"); return; }
-    extern bool tt_anticheat_eos_process(void);   /* anticheat.cpp: process.cpp named the program's kind already */
-    if (exe && (!e || strcmp(e, "1") != 0) && tt_anticheat_eos_process()) {
-        TT_TRACE("syscall: EOS EAC process runs native Linux syscalls from anonymous memory: no Syscall User Dispatch\n");
+    extern int tt_anticheat_main_launcher(void);   /* anticheat.cpp: process.cpp named the program's kind already */
+    if (exe && (!e || strcmp(e, "1") != 0) && tt_anticheat_main_launcher() == 2) {
+        TT_TRACE("syscall: the EOS bootstrapper makes Linux system calls: no Syscall User Dispatch\n");
         return;
     }
+    extern bool tt_anticheat_eos_process(void);
+    eos_sud_passthrough = (exe && (!e || strcmp(e, "1") != 0) && tt_anticheat_eos_process());
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = tt_sig_entry<sigsys_handler>;
@@ -1934,6 +1926,13 @@ void tt_syscall_thread_init(size_t stack)
         static int once;
         if (!__atomic_exchange_n(&once, 1, __ATOMIC_RELAXED)) TT_TRACE("syscall: Syscall User Dispatch failed on a thread: %s\n", strerror(errno));
     }
+}
+void tt_syscall_arm_eos_orig_thread(void)
+{
+    if (!sud_on) return;
+    /* Keep tt_sud_sp NULL (host-only thread: sud_leave/host_sig_call must not treat TID==PID as a BLOCK-mode Windows thread). */
+    tt_sud_selector = 0;   /* ALLOW: original thread stays in Unix/loader code (matches Proton #711) */
+    prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, sud_lo, sud_len, &tt_sud_selector);
 }
 bool tt_syscall_dispatch_active(void) { return sud_on; }
 /* Zero-SIGSYS, errno-preserving, ms_abi-safe host Linux syscall helpers for hot WINAPI fast paths

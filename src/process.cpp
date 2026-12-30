@@ -679,7 +679,13 @@ static void peb_init(void)
         tt_peb = (uint8_t *)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     }
 #else
-    tt_peb = ((uint8_t*)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    extern bool tt_eos_teb_arena_reserved;
+    if (tt_eos_teb_arena_reserved &&
+        mprotect((void *)(uintptr_t)0x7FFDF000u, PEB_SIZE, PROT_READ | PROT_WRITE) == 0) {
+        tt_peb = (uint8_t *)(uintptr_t)0x7FFDF000u;
+    } else {
+        tt_peb = ((uint8_t*)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    }
 #endif
     *(HANDLE *)(tt_peb + PEB_Mutant) = (HANDLE)(LONG_PTR)-1;
     *(uint8_t *)(tt_peb + PEB_BitField) = 0x80u;   /* IsLongPathAwareProcess */
@@ -1434,13 +1440,101 @@ static inline void dead_lock_leave(void) { pthread_mutex_unlock(&dead_lock); }
 static tt_thread *dead_threads;
 static uint8_t *block_pool[16];
 static int block_pool_n;
-#if !TT_64
-/* CORE-9: Win11 26100 x86 places TEB32+TEB64 pairs inside a shared reserved VM region (>=0x7E000 below main TEB,
- * [main_teb-0x4000, main_teb+0x2000) committed RW, [main_teb-0x10000, main_teb-0x4000) MEM_RESERVE), separate from
- * hidden SYSSTACK+ALTSTACK. Trailing private slot on tt_thread stores host_blk (avoids touching titania.h). */
+/* Trailing private slot on tt_thread stores host_blk (SYSSTACK+ALTSTACK), decoupling it from t->teb on both arches. */
 struct thread_teb_host { uint8_t *host_blk; };
 static_assert(sizeof(tt_win_stack) % alignof(thread_teb_host) == 0);
 static inline thread_teb_host *thread_teb_host_of(tt_thread *t) { return (thread_teb_host *)(tt_win_stack_of(t) + 1); }
+
+#if TT_64
+extern bool tt_eos_teb_arena_reserved;   /* kernel32_vm.cpp: [0x7FDE0000, 0x7FFE0000) PROT_NONE */
+static constexpr uintptr_t EOS_TEB_ARENA_LO = 0x7FDE0000u;
+static constexpr uintptr_t EOS_TEB_SLOTS_HI = 0x7FFDE000u;   /* 1 guard page [0x7FFDE000, 0x7FFDF000) below PEB at 0x7FFDF000 */
+static constexpr unsigned  EOS_TEB_SLOTS    = (unsigned)((EOS_TEB_SLOTS_HI - EOS_TEB_ARENA_LO) / TEB_SIZE);   /* 255 slots */
+static_assert(EOS_TEB_SLOTS == 255u && EOS_TEB_ARENA_LO + (uintptr_t)EOS_TEB_SLOTS * TEB_SIZE == EOS_TEB_SLOTS_HI);
+static pthread_mutex_t eos_teb_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t eos_teb_used[4];
+static uint64_t eos_teb_dirty[4];
+
+static inline size_t thread_block_size(void)
+{
+    return tt_eos_teb_arena_reserved ? (SYSSTACK_TOTAL + ALTSTACK_SIZE) : THREAD_BLOCK;
+}
+
+static uint8_t *eos_teb_slot_alloc(void)
+{
+    int si = -1;
+    bool need_zero = false;
+    tt_nosuspend_enter();
+    pthread_mutex_lock(&eos_teb_lock);
+    for (unsigned w = 0; w < 4u; w++) {
+        uint64_t free_mask = ~eos_teb_used[w];
+        if (w == 3u) free_mask &= (1ULL << (EOS_TEB_SLOTS - 192u)) - 1ULL;
+        if (!free_mask) continue;
+        int b = __builtin_ctzll(free_mask);
+        eos_teb_used[w] |= 1ULL << b;
+        need_zero = (eos_teb_dirty[w] & (1ULL << b)) != 0;
+        eos_teb_dirty[w] &= ~(1ULL << b);
+        si = (int)(w * 64u + (unsigned)b);
+        break;
+    }
+    pthread_mutex_unlock(&eos_teb_lock);
+    tt_nosuspend_leave();
+    if (si >= 0) {
+        uint8_t *teb = (uint8_t *)(EOS_TEB_SLOTS_HI - (uintptr_t)(si + 1) * TEB_SIZE);
+        if (mprotect(teb, TEB_SIZE, PROT_READ | PROT_WRITE) == 0) {
+            if (__builtin_expect(need_zero, 0)) memset(teb, 0, TEB_SIZE);
+            extern void tt_vm_gen_bump(void);
+            tt_vm_gen_bump();
+            return teb;
+        }
+        tt_nosuspend_enter();
+        pthread_mutex_lock(&eos_teb_lock);
+        if (need_zero) eos_teb_dirty[(unsigned)si / 64u] |= 1ULL << ((unsigned)si & 63u);
+        eos_teb_used[(unsigned)si / 64u] &= ~(1ULL << ((unsigned)si & 63u));
+        pthread_mutex_unlock(&eos_teb_lock);
+        tt_nosuspend_leave();
+        return NULL;
+    }
+    /* No artificial thread limit: overflow cleanly outside the 2 MiB arena once all 255 slots are busy. */
+    void *p = tt_vm_mmap_user(TEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : (uint8_t *)p;
+}
+
+static void eos_teb_slot_free(uint8_t *teb)
+{
+    if (!teb) return;
+    extern void tt_vm_gen_bump(void);
+    uintptr_t a = (uintptr_t)teb;
+    if (a >= EOS_TEB_ARENA_LO && a < EOS_TEB_SLOTS_HI && ((EOS_TEB_SLOTS_HI - a) % TEB_SIZE) == 0) {
+        unsigned si = (unsigned)((EOS_TEB_SLOTS_HI - a) / TEB_SIZE) - 1u;
+        if (si < EOS_TEB_SLOTS) {
+            bool cleared = (madvise(teb, TEB_SIZE, MADV_DONTNEED) == 0);
+            if (mprotect(teb, TEB_SIZE, PROT_NONE) != 0) cleared = false;
+            tt_vm_gen_bump();
+            tt_nosuspend_enter();
+            pthread_mutex_lock(&eos_teb_lock);
+            if (!cleared) eos_teb_dirty[si / 64u] |= 1ULL << (si & 63u);
+            eos_teb_used[si / 64u] &= ~(1ULL << (si & 63u));
+            pthread_mutex_unlock(&eos_teb_lock);
+            tt_nosuspend_leave();
+            return;
+        }
+    }
+    syscall(SYS_munmap, teb, (size_t)TEB_SIZE);
+    tt_vm_gen_bump();
+}
+
+tt_sig_top *tt_thread_sig_top(tt_thread *t)
+{
+    if (!t) return NULL;
+    uint8_t *blk = __atomic_load_n(&thread_teb_host_of(t)->host_blk, __ATOMIC_ACQUIRE);
+    return blk ? (tt_sig_top *)(blk + SYSSTACK_TOTAL + ALTSTACK_SIZE) - 1 : NULL;
+}
+#else
+static inline size_t thread_block_size(void) { return THREAD_BLOCK; }
+/* CORE-9: Win11 26100 x86 places TEB32+TEB64 pairs inside a shared reserved VM region (>=0x7E000 below main TEB,
+ * [main_teb-0x4000, main_teb+0x2000) committed RW, [main_teb-0x10000, main_teb-0x4000) MEM_RESERVE), separate from
+ * hidden SYSSTACK+ALTSTACK. */
 
 static constexpr size_t TEB_ARENA_PREF0 = 0x80000u;    /* 512 KiB reserved below main TEB's 0x6000 commit */
 static constexpr size_t TEB_ARENA_PREFN = 0x20000u;    /* 128 KiB reserved below extra-arena slots */
@@ -1593,11 +1687,11 @@ static uint8_t *thread_block_alloc(void)
     dead_lock_leave();
     if (blk) {
 #if TT_64
-        memset(blk + SYSSTACK_TOTAL + ALTSTACK_SIZE, 0, TEB_SIZE);
+        if (!tt_eos_teb_arena_reserved) memset(blk + SYSSTACK_TOTAL + ALTSTACK_SIZE, 0, TEB_SIZE);
 #endif
         return blk;
     }
-    blk = (uint8_t *)tt_vm_mmap_user(THREAD_BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    blk = (uint8_t *)tt_vm_mmap_user(thread_block_size(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (blk == MAP_FAILED) return NULL;
     mprotect(blk, SYSSTACK_GUARD, PROT_NONE);
     tt_vm_hide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE);
@@ -1606,23 +1700,19 @@ static uint8_t *thread_block_alloc(void)
 /* NULL when out of memory */
 static tt_thread *thread_alloc(void)
 {
-#if !TT_64
     size_t sz = (sizeof(tt_thread) + sizeof(tt_thread_end) + sizeof(tt_win_stack) + sizeof(thread_teb_host) + 63) & ~(size_t)63;   /* own cache lines: other threads write wake_seq */
-#else
-    size_t sz = (sizeof(tt_thread) + sizeof(tt_thread_end) + sizeof(tt_win_stack) + 63) & ~(size_t)63;   /* own cache lines: other threads write wake_seq */
-#endif
     void *exp = tt_heap_alloc(TLS_EXPANSION_SLOTS * sizeof(void *), true);
     uint8_t *blk = exp ? thread_block_alloc() : NULL;
 #if !TT_64
     uint8_t *teb_mem = blk ? teb_slot_alloc() : NULL;
+#else
+    uint8_t *teb_mem = blk ? (tt_eos_teb_arena_reserved ? eos_teb_slot_alloc() : (blk + SYSSTACK_TOTAL + ALTSTACK_SIZE)) : NULL;
+#endif
     if (!teb_mem) {
-        if (blk) { tt_vm_unhide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE); syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK); }
+        if (blk) { tt_vm_unhide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE); syscall(SYS_munmap, blk, thread_block_size()); }
         tt_heap_free(exp);
         return NULL;
     }
-#else
-    if (!blk) { tt_heap_free(exp); return NULL; }
-#endif
     pthread_mutex_lock(&thread_pool_lock);
     tt_thread *t = thread_pool;
     if (t) thread_pool = t->reap_next;
@@ -1635,17 +1725,15 @@ static tt_thread *thread_alloc(void)
     else {   /* (the block goes back the way thread_free_memory hands it on) */
 #if !TT_64
         teb_slot_free(teb_mem);
+#else
+        if (tt_eos_teb_arena_reserved) eos_teb_slot_free(teb_mem);
 #endif
         tt_vm_unhide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE);
-        syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK); tt_heap_free(exp); return NULL;
+        syscall(SYS_munmap, blk, thread_block_size()); tt_heap_free(exp); return NULL;
     }
     t->serial = serial;
-#if !TT_64
-    thread_teb_host_of(t)->host_blk = blk;
+    __atomic_store_n(&thread_teb_host_of(t)->host_blk, blk, __ATOMIC_RELEASE);
     t->teb = teb_mem;
-#else
-    t->teb = blk + SYSSTACK_TOTAL + ALTSTACK_SIZE;
-#endif
     *(void **)(t->teb + TEB_Self) = t->teb;
     *(void **)(t->teb + TEB_Peb) = tt_peb;
     *(void **)(t->teb + TEB_ExceptionList) = (void *)(intptr_t)(TT_64 ? 0 : -1);   /* x64 has no chain: 0, recorded */
@@ -1688,19 +1776,17 @@ static void thread_free_memory(tt_thread *t)
     extern void tt_actctx_thread_cancel(uint64_t serial);
     tt_actctx_thread_cancel(t->serial);
     uint8_t *teb = t->teb;
-#if !TT_64
     uint8_t *blk = thread_teb_host_of(t)->host_blk;
-    thread_teb_host_of(t)->host_blk = NULL;
-#else
-    uint8_t *blk = teb - ALTSTACK_SIZE - SYSSTACK_TOTAL;
-#endif
     tt_heap_free(*(void **)(teb + TEB_TlsExpansionSlots));
     *(void **)(teb + TEB_TlsExpansionSlots) = NULL;
     tt_heap_free(*(void **)(teb + TEB_ReservedForOle));   /* ole32's SOleTlsData (src/misc.cpp) */
     *(void **)(teb + TEB_ReservedForOle) = NULL;
+    __atomic_store_n(&thread_teb_host_of(t)->host_blk, (uint8_t *)NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&t->teb, (uint8_t *)NULL, __ATOMIC_RELEASE);
 #if !TT_64
     teb_slot_free(teb);
+#else
+    if (tt_eos_teb_arena_reserved) eos_teb_slot_free(teb);
 #endif
 #ifdef __x86_64__
     tt_fs_watch_end((tt_sig_top *)(blk + SYSSTACK_TOTAL + ALTSTACK_SIZE) - 1);
@@ -1732,7 +1818,7 @@ static void thread_free_memory(tt_thread *t)
     dead_lock_leave();
     if (blk) {
         tt_vm_unhide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE);
-        syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK);
+        syscall(SYS_munmap, blk, thread_block_size());
         tt_vm_gen_bump();
     }
 }
@@ -1841,10 +1927,14 @@ static void thread_bind_stack(tt_thread *t, uintptr_t prog_sb)
 static constexpr size_t TRAMPOLINE_STACK = 256u << 10, OWN_CODE_STACK = TT_64 ? 8u << 20 : 2u << 20;   /* the host stacks thread_trampoline runs on (the least) */
 /* bind the calling host thread to t: GS, ids, stack bounds (thread_bind_stack). All of it is there when the id is (bug: a
  * creator that read the TEB of its suspended thread at once found StackBase 0) */
+#ifdef __x86_64__
+extern "C" { __attribute__((visibility("hidden"))) __thread uintptr_t tt_sig_teb_base __attribute__((tls_model("local-exec"))) = 0; }
+#endif
 static void thread_bind(tt_thread *t, uintptr_t prog_sb)
 {
     set_gs(t->teb);
 #ifdef __x86_64__
+    tt_sig_teb_base = (uintptr_t)t->teb;
     /* glibc makes a thread's random state at its first getrandom (arc4random, mkstemp), with every signal blocked: now, on
      * the host's stack, not below the guard page of the program's (touch_stack) */
     { char c; (void)!getrandom(&c, 1, GRND_NONBLOCK); }
@@ -1854,11 +1944,8 @@ static void thread_bind(tt_thread *t, uintptr_t prog_sb)
      * holding suspend_lock (and ExitProcess with it). tt_current() is valid once GS is set. */
     bound_thread = t;
     /* signal alt stack: fault handlers build the SEH frame on the thread's own stack */
-#if !TT_64
-    stack_t ss = {}; ss.ss_sp = thread_teb_host_of(t)->host_blk + SYSSTACK_TOTAL; ss.ss_size = ALTSTACK_SIZE;
-#else
-    stack_t ss = {}; ss.ss_sp = t->teb - ALTSTACK_SIZE; ss.ss_size = ALTSTACK_SIZE;
-#endif
+    uint8_t *hblk = thread_teb_host_of(t)->host_blk;
+    stack_t ss = {}; ss.ss_sp = hblk + SYSSTACK_TOTAL; ss.ss_size = ALTSTACK_SIZE;
     static_assert(TT_SIG_STACK_SIZE + sizeof(tt_sig_top) == ALTSTACK_SIZE);
     ss.ss_size = TT_SIG_STACK_SIZE;
     tt_sig_top *top = (tt_sig_top *)((uint8_t *)ss.ss_sp + ss.ss_size);
@@ -1868,7 +1955,7 @@ static void thread_bind(tt_thread *t, uintptr_t prog_sb)
     if (__builtin_expect(tt_fs_stored, 0)) tt_fs_watch_start(top);   /* (else from the thread's first store at address 0 on) */
     /* dedicated per-thread host syscall stack (guard-bounded, below alt stack): keeps direct
      * syscall / int 0x2e / instrumentation trampolines completely off the guest stack red zone */
-    tt_syscall_stack_init(t->teb - ALTSTACK_SIZE - SYSSTACK_SIZE, t->teb - ALTSTACK_SIZE);
+    tt_syscall_stack_init(hblk + SYSSTACK_GUARD, hblk + SYSSTACK_TOTAL);
 #endif
     /* system calls the program makes itself (syscall.cpp): Syscall User Dispatch on x86-64, after the alt stack
      * (its SIGSYS handler runs there); WOW64's "call fs:[0xC0]" (WOW32Reserved) on i386 */

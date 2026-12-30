@@ -58,31 +58,43 @@ static void check_eat_names(const char *tag, int expect_lower)
 }
 
 #ifdef _WIN64
+typedef intptr_t (*linux_sc6_t)(intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t);
+static linux_sc6_t linux_sc_stub(void)
+{
+    static linux_sc6_t fn;
+    if (!fn) {
+        static const uint8_t code[] = {
+            0x57, 0x56,                         /* push rdi; push rsi */
+            0x48, 0x89, 0xC8,                   /* mov rax, rcx */
+            0x48, 0x89, 0xD7,                   /* mov rdi, rdx */
+            0x4C, 0x89, 0xC6,                   /* mov rsi, r8 */
+            0x4C, 0x89, 0xCA,                   /* mov rdx, r9 */
+            0x4C, 0x8B, 0x54, 0x24, 0x38,       /* mov r10, [rsp+0x38] */
+            0x4C, 0x8B, 0x44, 0x24, 0x40,       /* mov r8,  [rsp+0x40] */
+            0x4C, 0x8B, 0x4C, 0x24, 0x48,       /* mov r9,  [rsp+0x48] */
+            0x0F, 0x05,                         /* syscall */
+            0x5E, 0x5F, 0xC3                    /* pop rsi; pop rdi; ret */
+        };
+        uint8_t *p = (uint8_t *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (p) {
+            memcpy(p, code, sizeof code);
+            FlushInstructionCache(GetCurrentProcess(), p, sizeof code);
+            fn = (linux_sc6_t)(void *)p;
+        }
+    }
+    return fn;
+}
+
 static intptr_t linux_mmap_fixed_noreplace(uintptr_t addr, size_t len)
 {
-    intptr_t ret;
-    register intptr_t r10 __asm__("r10") = 0x100022; /* MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE */
-    register intptr_t r8  __asm__("r8")  = -1;
-    register intptr_t r9  __asm__("r9")  = 0;
-    __asm__ __volatile__(
-        "syscall"
-        : "=a"(ret)
-        : "a"((intptr_t)9), "D"(addr), "S"(len), "d"((intptr_t)5), "r"(r10), "r"(r8), "r"(r9)
-        : "rcx", "r11", "memory"
-    );
-    return ret;
+    linux_sc6_t sc = linux_sc_stub();
+    return sc ? sc(9, (intptr_t)addr, (intptr_t)len, 5, 0x100022, -1, 0) : -1;
 }
 
 static intptr_t linux_munmap(uintptr_t addr, size_t len)
 {
-    intptr_t ret;
-    __asm__ __volatile__(
-        "syscall"
-        : "=a"(ret)
-        : "a"((intptr_t)11), "D"(addr), "S"(len)
-        : "rcx", "r11", "memory"
-    );
-    return ret;
+    linux_sc6_t sc = linux_sc_stub();
+    return sc ? sc(11, (intptr_t)addr, (intptr_t)len, 0, 0, 0, 0) : -1;
 }
 
 static int find_vma(uintptr_t addr, unsigned long long *out_lo, unsigned long long *out_hi,
@@ -115,19 +127,21 @@ static void check_x64_dispatcher_vma(const char *tag, int is_eos)
     char p1[8] = "", p2[8] = "", l1[256] = "", l2[256] = "";
     int f1 = find_vma(0x7FFE1000ull, &lo1, &hi1, p1, l1, sizeof l1);
     int f2 = find_vma(0x7FFE2000ull, &lo2, &hi2, p2, l2, sizeof l2);
-    CHECK(f1 == 1 && f2 == 1, "%s: missing 0x7FFE1000 (f1=%d) or 0x7FFE2000 (f2=%d)", tag, f1, f2);
-    if (f1 && f2) {
+    CHECK(f1 == 1, "%s: missing 0x7FFE1000 (f1=%d)", tag, f1);
+    if (f1) {
         if (is_eos) {
             CHECK(lo1 == 0x7FFE1000ull && hi1 == 0x7FFE2000ull && strncmp(p1, "rw-", 3) == 0,
                   "%s: 0x7FFE1000 expected standalone 1-page rw- VMA, got %llx-%llx %s (%s)",
                   tag, lo1, hi1, p1, l1);
-            CHECK(lo2 == 0x7FFE2000ull && hi2 >= 0x7FFED000ull && strncmp(p2, "r--", 3) == 0,
-                  "%s: 0x7FFE2000 expected separate r-- dispatch VMA, got %llx-%llx %s (%s)",
-                  tag, lo2, hi2, p2, l2);
         } else {
-            CHECK(strncmp(p1, "r--", 3) == 0, "%s: non-EOS 0x7FFE1000 expected r--, got %s (%s)", tag, p1, l1);
+            CHECK(lo1 == 0x7FFE1000ull && hi1 == 0x7FFE2000ull && strncmp(p1, "r--", 3) == 0,
+                  "%s: non-EOS 0x7FFE1000 expected standalone 1-page r-- VMA, got %llx-%llx %s (%s)",
+                  tag, lo1, hi1, p1, l1);
         }
     }
+    CHECK(!f2 || strncmp(p2, "---", 3) == 0,
+          "%s: 0x7FFE2000 expected unmapped/---p (tables off 0x7FFE2000), got f2=%d %llx-%llx %s (%s)",
+          tag, f2, lo2, hi2, p2, l2);
 
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     void *disp = *(void *const *)(uintptr_t)0x7FFE1000ull;
