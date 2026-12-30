@@ -712,6 +712,13 @@ public:
         worker_tid_ = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
         for (;;) {
             if (cmds_.empty()) {
+                if (shutdown_) {
+                    pthread_mutex_unlock(&lock_);
+                    teardown();
+                    release_audio_session();
+                    pthread_mutex_lock(&lock_);
+                    break;
+                }
                 bool scrub_wait = scrub_ && scrub_started_ && !scrub_done_;
                 bool need_timer = playing_ && !shutdown_ && (timeupdate_timer_ || !isnan(marker_));
                 if (!scrub_wait && !need_timer) {
@@ -739,8 +746,10 @@ public:
                         scrub_ = false;
                         scrub_done_ = true;
                         scrub_wait = false;
+                        if (!has_ts) continue;
+                    } else if (!has_ts || scrub_deadline_.tv_sec < ts.tv_sec || (scrub_deadline_.tv_sec == ts.tv_sec && scrub_deadline_.tv_nsec < ts.tv_nsec)) {
+                        ts = scrub_deadline_;
                     }
-                    if (!has_ts || scrub_deadline_.tv_sec < ts.tv_sec || (scrub_deadline_.tv_sec == ts.tv_sec && scrub_deadline_.tv_nsec < ts.tv_nsec)) ts = scrub_deadline_;
                 }
                 int r = 0;
                 do {
@@ -2231,7 +2240,14 @@ public:
         tt::ScopedLock l(lock_);
         if (!scrub_ || seq != scrub_seq_ || scrub_done_) return;
         scrub_done_ = true;
-        if (scrub_started_ && tt::try_deque_push_ok(cmds_)) { cmds_.push_back({ C_SCRUB_DONE, gen_, (LONGLONG)seq, nullptr }); pthread_cond_signal(&cond_); }
+        if (scrub_started_) {
+            if (tt::try_deque_push_ok(cmds_)) {
+                cmds_.push_back({ C_SCRUB_DONE, gen_, (LONGLONG)seq, nullptr });
+                pthread_cond_signal(&cond_);
+            } else {
+                scrub_ = false;
+            }
+        }
     }
     HRESULT WINAPI OnVideoStreamTick(LONGLONG *pts) override
     {
