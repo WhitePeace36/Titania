@@ -718,14 +718,17 @@ static NTSTATUS ldr_get_proc_impl(HMODULE m, const ANSI_STRING_ *name, ULONG ord
     if (!mod_ok) {
         /* Allow manually mapped PE images (base with valid MZ + PE signature) while rejecting invalid HMODULEs. */
         uint8_t dos[0x40];
-        if (!tt_probe_read_range(m, sizeof dos, &pst)) return ST_DLL_NOT_FOUND;
-        memcpy(dos, m, sizeof dos);
+        if (!tt_peek_copy(dos, m, sizeof dos)) return ST_DLL_NOT_FOUND;
         if (dos[0] != 'M' || dos[1] != 'Z') return ST_DLL_NOT_FOUND;
-        uint32_t pe_off = 0;
-        memcpy(&pe_off, dos + 0x3C, 4);
-        if (pe_off < 0x40 || pe_off > 0x100000 || !tt_probe_read_range((const uint8_t *)m + pe_off, 4, &pst)) return ST_DLL_NOT_FOUND;
+        int32_t pe_signed = 0;
+        memcpy(&pe_signed, dos + 0x3C, 4);
+        if (pe_signed < 0x40) return ST_DLL_NOT_FOUND;
+        uintptr_t baddr = (uintptr_t)m, umax = tt_probe_user_max();
+        uint64_t pe_off = (uint64_t)(uint32_t)pe_signed;
+        if (baddr > umax || pe_off > (uint64_t)(umax - baddr) || (uint64_t)(umax - baddr) - pe_off < 4u)
+            return ST_DLL_NOT_FOUND;
         uint8_t sig[4];
-        memcpy(sig, (const uint8_t *)m + pe_off, 4);
+        if (!tt_peek_copy(sig, (const uint8_t *)m + (uintptr_t)pe_off, sizeof sig)) return ST_DLL_NOT_FOUND;
         if (memcmp(sig, "PE\0\0", 4) != 0) return ST_DLL_NOT_FOUND;
     }
     DWORD saved = tt_get_last_error();

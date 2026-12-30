@@ -9412,10 +9412,11 @@ NTSTATUS tt_section_image_info(int fd, void *out, uint64_t *file_base)
     uint8_t dos[0x40];
     if (!tt_pread_all(fd, dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z')
         return (NTSTATUS_)0xC000007B;
-    uint32_t pe = 0; memcpy(&pe, dos + 0x3C, 4);
+    int32_t pe_signed = 0; memcpy(&pe_signed, dos + 0x3C, 4);
     uint8_t coff[24];
-    if (pe > 0x10000000u || !tt_pread_all(fd, coff, sizeof coff, pe) || memcmp(coff, "PE\0\0", 4))
+    if (pe_signed < 0 || !tt_pread_all(fd, coff, sizeof coff, (uint64_t)(uint32_t)pe_signed) || memcmp(coff, "PE\0\0", 4))
         return (NTSTATUS_)0xC000007B;
+    uint32_t pe = (uint32_t)pe_signed;
     uint16_t machine = 0, nsec = 0, ohsz = 0, chars = 0, magic = 0;
     memcpy(&machine, coff + 4, 2);
     memcpy(&nsec, coff + 6, 2);

@@ -2362,12 +2362,13 @@ static WINAPI BOOL tt_CertSetStoreProperty(void *h, DWORD id, DWORD flags, const
     if (!s) return fail(E_INVALIDARG_);
     std::vector<BYTE> payload;
     if (data) {
-        if (!tt_mem_readable(data, sizeof(BLOB))) return fail(E_INVALIDARG_);
-        BLOB b{}; memcpy(&b, data, sizeof b);
+        BLOB b{};
+        if (!tt_peek_copy(&b, data, sizeof b)) return fail(E_INVALIDARG_);
         if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return fail(E_INVALIDARG_);
         if (b.cbData) {
             if (!tt::try_vec_grow(payload, b.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            payload.assign(b.pbData, b.pbData + b.cbData);
+            payload.resize(b.cbData);
+            if (!tt_peek_copy(payload.data(), b.pbData, b.cbData)) return fail(E_INVALIDARG_);
         }
     }
     tt::ScopedLock l(s->lock);
@@ -2961,15 +2962,18 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
     } else if (id == 6 || id == 27) {   /* KEY_SPEC: a DWORD; DATE_STAMP: a FILETIME */
         size_t n = id == 6 ? sizeof(DWORD) : sizeof(FT);
         if (!tt_mem_readable(data, n)) return fail(E_INVALIDARG_);
-        v.assign((const BYTE *)data, (const BYTE *)data + n);
+        if (!tt::try_vec_grow(v, n)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        v.resize(n);
+        if (!tt_peek_copy(v.data(), data, n)) return fail(E_INVALIDARG_);
         if (id == 6) memcpy(&spec, v.data(), sizeof spec);
     } else {
-        if (!tt_mem_readable(data, sizeof(BLOB))) return fail(E_INVALIDARG_);
-        BLOB b{}; memcpy(&b, data, sizeof b);
+        BLOB b{};
+        if (!tt_peek_copy(&b, data, sizeof b)) return fail(E_INVALIDARG_);
         if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return fail(E_INVALIDARG_);
         if (b.cbData) {
             if (!tt::try_vec_grow(v, b.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            v.assign(b.pbData, b.pbData + b.cbData);
+            v.resize(b.cbData);
+            if (!tt_peek_copy(v.data(), b.pbData, b.cbData)) return fail(E_INVALIDARG_);
         }
     }
     auto apply_copy = [&](std::vector<prop> &list) -> bool {

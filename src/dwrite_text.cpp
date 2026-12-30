@@ -178,9 +178,11 @@ HRESULT dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len
         if (FAILED(hr) || !p || !n) break;
         size_t take = std::min<size_t>(n, (size_t)len - fetched);
         if (take > DWRITE_MAX_TEXT - fetched) return E_OUTOFMEMORY;
-        size_t cb = take * sizeof(char16_t);
+        size_t cb = 0, old_sz = out.size(), new_sz = 0;
+        if (!tt::checked_mul(take, sizeof(char16_t), &cb) || !tt::checked_add(old_sz, cb, &new_sz)) return E_OUTOFMEMORY;
         if (!tt_mem_readable(p, cb)) return E_INVALIDARG;
-        if (!out.append(p, cb)) return E_OUTOFMEMORY;
+        if (!out.resize(new_sz)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(out.data() + old_sz, p, cb)) { out.resize(old_sz); return E_INVALIDARG; }
         fetched += take;
     }
     return S_OK;

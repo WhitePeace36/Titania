@@ -23361,3 +23361,29 @@ src/dmusic.cpp                        ^test_h48_p0_ter_core_w2_1440\b
 src/wmvcore.cpp                       ^test_h48_p0_ter_core_w2_1440\b
 src/mfsinks.cpp                       ^test_h48_p0_ter_core_w2_1440\b
 tests/test_h48_p0_ter_core_w2_1440.c  ^test_h48_p0_ter_core_w2_1440\b
+
+# test_h48_p1_av05_06_uni6_1440: Bug Hunt 48 P1 H48-AV-05/06, H48-UNI-06/08
+src/console_output.cpp                ^test_h48_p1_av05_06_uni6_1440\b
+src/advapi32_ext.cpp                  ^test_h48_p1_av05_06_uni6_1440\b
+src/crypt32.cpp                       ^test_h48_p1_av05_06_uni6_1440\b
+src/crypt_keys.cpp                    ^test_h48_p1_av05_06_uni6_1440\b
+src/fwpuclnt.cpp                      ^test_h48_p1_av05_06_uni6_1440\b
+src/dwrite_text.cpp                   ^test_h48_p1_av05_06_uni6_1440\b
+src/d3drm.cpp                         ^test_h48_p1_av05_06_uni6_1440\b
+src/icu.cpp                           ^test_h48_p1_av05_06_uni6_1440\b
+src/xaudio2_voice.cpp                 ^test_h48_p1_av05_06_uni6_1440\b
+src/winrt_net.cpp                     ^test_h48_p1_av05_06_uni6_1440\b
+src/dwrite.cpp                        ^test_h48_p1_av05_06_uni6_1440\b
+src/ieframe_webbrowser.cpp            ^test_h48_p1_av05_06_uni6_1440\b
+src/explorer.cpp                      ^test_h48_p1_av05_06_uni6_1440\b
+src/wmiutils.cpp                      ^test_h48_p1_av05_06_uni6_1440\b
+src/debugapi.cpp                      ^test_h48_p1_av05_06_uni6_1440\b
+src/rtl.cpp                           ^test_h48_p1_av05_06_uni6_1440\b
+src/kernelbase_win10_sec.cpp          ^test_h48_p1_av05_06_uni6_1440\b
+src/ntdll.cpp                         ^test_h48_p1_av05_06_uni6_1440\b
+src/util/pe_view.h                    ^test_h48_p1_av05_06_uni6_1440\b
+src/user32_dwm_band_ext.cpp           ^test_h48_p1_av05_06_uni6_1440\b
+src/msasn1.cpp                        ^test_h48_p1_av05_06_uni6_1440\b
+src/msvfw32.cpp                       ^test_h48_p1_av05_06_uni6_1440\b
+src/kernel32_ext.cpp                  ^test_h48_p1_av05_06_uni6_1440\b
+tests/test_h48_p1_av05_06_uni6_1440.c ^test_h48_p1_av05_06_uni6_1440\b

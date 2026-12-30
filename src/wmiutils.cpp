@@ -654,8 +654,9 @@ public:
             if (FAILED(hr)) return hr;
         }
         if (keys) {
-            *keys = new (std::nothrow) PathKeyList(this, (int)idx);
-            if (!*keys) return WBEM_E_OUT_OF_MEMORY;
+            IWbemPathKeyList *kl = new (std::nothrow) PathKeyList(this, (int)idx);
+            if (!kl) return WBEM_E_OUT_OF_MEMORY;
+            if (!tt_poke_copy(keys, &kl, sizeof(kl))) { kl->Release(); return WBEM_E_INVALID_PARAMETER; }
         }
         return S_OK;
     }
@@ -715,8 +716,10 @@ public:
         bool has_cls = !cls_.empty();
         pthread_mutex_unlock(&lock_);
         if (!has_cls) return WBEM_E_INVALID_PARAMETER;
-        *out = new (std::nothrow) PathKeyList(this, -1);
-        return *out ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        IWbemPathKeyList *kl = new (std::nothrow) PathKeyList(this, -1);
+        if (!kl) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke_copy(out, &kl, sizeof(kl))) { kl->Release(); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
 
     HRESULT WINAPI CreateClassPart(LONG flags, LPCWSTR name) override
@@ -1228,8 +1231,10 @@ public:
         const char *msg = wbem_error_text(res);
         char buf[64];
         if (!msg) { snprintf(buf, sizeof buf, "Error code: 0x%08x", (unsigned)res); msg = buf; }
-        *text = bstr_u8(msg);
-        return *text ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        BSTR b = bstr_u8(msg);
+        if (!b) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke_copy(text, &b, sizeof(b))) { tt_SysFreeString(b); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
     HRESULT WINAPI GetFacilityCodeText(HRESULT res, LCID lcid, LONG flags, BSTR *text) override
     {
@@ -1245,8 +1250,10 @@ public:
         else if (fac == 1) msg = "RPC";
         char buf[64];
         if (!msg) { snprintf(buf, sizeof buf, "Facility code: 0x%04x", (unsigned)fac); msg = buf; }
-        *text = bstr_u8(msg);
-        return *text ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        BSTR b = bstr_u8(msg);
+        if (!b) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke_copy(text, &b, sizeof(b))) { tt_SysFreeString(b); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
 };
 

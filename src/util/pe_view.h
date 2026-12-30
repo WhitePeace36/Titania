@@ -293,7 +293,7 @@ static inline const uint8_t *tt_pe_probe_nt(const void *base)
     uint16_t mz = 0;
     if (!tt_peek_u16(base, &mz) || mz != 0x5A4Du) return nullptr;
     uint32_t off = 0;
-    if (!tt_peek_u32(static_cast<const uint8_t *>(base) + 0x3Cu, &off) || off == 0u || off >= 0x10000000u)
+    if (!tt_peek_u32(static_cast<const uint8_t *>(base) + 0x3Cu, &off) || off == 0u || off > static_cast<uint32_t>(INT32_MAX))
         return nullptr;
     if (static_cast<uint64_t>(off) > static_cast<uint64_t>(umax - baddr) ||
         static_cast<uint64_t>(umax - baddr) - off < 26u)

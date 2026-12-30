@@ -2355,9 +2355,8 @@ static WINAPI LONG tt_LsaSetInformationPolicy(HANDLE pol, int info_class, void *
 
     switch (info_class) {
     case 1: { /* PolicyAuditLogInformation */
-        if (!tt_mem_readable(buf, sizeof(POLICY_AUDIT_LOG_INFO_))) return ST_INVALID_PARAMETER_;
         POLICY_AUDIT_LOG_INFO_ in{};
-        memcpy(&in, buf, sizeof in);
+        if (!tt_peek_copy(&in, buf, sizeof in)) return ST_INVALID_PARAMETER_;
         tt::ScopedLock lk(lsa_ext_lock);
         g_lsa_policy.audit_log_size = in.MaximumLogSize;
         g_lsa_policy.audit_retention = in.AuditRetentionPeriod;
@@ -2365,15 +2364,18 @@ static WINAPI LONG tt_LsaSetInformationPolicy(HANDLE pol, int info_class, void *
         return ST_SUCCESS_;
     }
     case 2: { /* PolicyAuditEventsInformation */
-        if (!tt_mem_readable(buf, sizeof(POLICY_AUDIT_EVENTS_INFO_))) return ST_INVALID_PARAMETER_;
         POLICY_AUDIT_EVENTS_INFO_ in{};
-        memcpy(&in, buf, sizeof in);
+        if (!tt_peek_copy(&in, buf, sizeof in)) return ST_INVALID_PARAMETER_;
         if (in.MaximumAuditEventCount > 64) return ST_INVALID_PARAMETER_;
         std::vector<DWORD> opts;
         if (in.MaximumAuditEventCount > 0) {
-            if (!in.EventAuditingOptions || !tt_mem_readable(in.EventAuditingOptions, in.MaximumAuditEventCount * sizeof(DWORD)))
+            size_t obytes = (size_t)in.MaximumAuditEventCount * sizeof(DWORD);
+            if (!in.EventAuditingOptions || !tt_mem_readable(in.EventAuditingOptions, obytes))
                 return ST_INVALID_PARAMETER_;
-            opts.assign(in.EventAuditingOptions, in.EventAuditingOptions + in.MaximumAuditEventCount);
+            if (!tt::try_vec_grow(opts, in.MaximumAuditEventCount)) return ST_NO_MEMORY_;
+            opts.resize(in.MaximumAuditEventCount);
+            if (!tt_peek_copy(opts.data(), in.EventAuditingOptions, obytes))
+                return ST_INVALID_PARAMETER_;
         }
         tt::ScopedLock lk(lsa_ext_lock);
         g_lsa_policy.audit_enabled = in.AuditingMode != FALSE;
@@ -2381,16 +2383,15 @@ static WINAPI LONG tt_LsaSetInformationPolicy(HANDLE pol, int info_class, void *
         return ST_SUCCESS_;
     }
     case 6: { /* PolicyLsaServerRoleInformation */
-        if (!tt_mem_readable(buf, sizeof(POLICY_LSA_SERVER_ROLE_INFO_))) return ST_INVALID_PARAMETER_;
         POLICY_LSA_SERVER_ROLE_INFO_ in{};
-        memcpy(&in, buf, sizeof in);
+        if (!tt_peek_copy(&in, buf, sizeof in)) return ST_INVALID_PARAMETER_;
         tt::ScopedLock lk(lsa_ext_lock);
         g_lsa_policy.server_role = in.LsaServerRole;
         return ST_SUCCESS_;
     }
     case 10: { /* PolicyAuditFullSetInformation */
-        if (!tt_mem_readable(buf, sizeof(BOOLEAN))) return ST_INVALID_PARAMETER_;
-        BOOLEAN shut = *(const BOOLEAN *)buf;
+        BOOLEAN shut = 0;
+        if (!tt_peek_copy(&shut, buf, sizeof shut)) return ST_INVALID_PARAMETER_;
         tt::ScopedLock lk(lsa_ext_lock);
         g_lsa_policy.audit_shut_down = shut != FALSE;
         return ST_SUCCESS_;

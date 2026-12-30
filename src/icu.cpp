@@ -13,6 +13,7 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include <stdarg.h>
@@ -1150,9 +1151,16 @@ static WINAPI int icu_SortGetSearchKey(HANDLE hSortHandle, DWORD dwFlags, const 
         return -1;
     }
     tt::TryBuf src_copy;
-    if (src_len > 0 && !src_copy.append(lpSrcStr, src_len * sizeof(UChar))) {
-        tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
-        return -1;
+    if (src_len > 0) {
+        size_t src_bytes = 0;
+        if (!tt::checked_mul(src_len, sizeof(UChar), &src_bytes) || !src_copy.resize(src_bytes)) {
+            tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+            return -1;
+        }
+        if (!tt_peek_copy(src_copy.data(), lpSrcStr, src_bytes)) {
+            tt_set_last_error(ICU_ERR_NOACCESS_);
+            return -1;
+        }
     }
 
     pthread_mutex_lock(&g_icu_ext_lock);
@@ -1194,8 +1202,12 @@ static WINAPI int icu_SortGetSearchKey(HANDLE hSortHandle, DWORD dwFlags, const 
         tt_set_last_error(ICU_ERR_INSUFFICIENT_BUF_);
         return -1;
     }
-    memcpy(lpDestStr, tmp, (size_t)needed);
+    bool ok = tt_poke_copy(lpDestStr, tmp, (size_t)needed);
     free(tmp);
+    if (!ok) {
+        tt_set_last_error(ICU_ERR_NOACCESS_);
+        return -1;
+    }
     return (int)needed;
 }
 

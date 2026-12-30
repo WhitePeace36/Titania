@@ -364,6 +364,18 @@ template <class I, class O> struct Part : I {
 };
 
 template <class T> static inline bool out_ok(T *p) { return p && tt_mem_writable(p, sizeof(*p)); }
+template <class T> static inline HRESULT publish_com(T **out, T *obj)
+{
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke_copy(out, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
+}
+template <class T> static inline HRESULT publish_com_opt(T **out, bool has, T *obj)
+{
+    if (has && !obj) return E_OUTOFMEMORY;
+    if (!tt_poke_copy(out, &obj, sizeof(obj))) { if (obj) obj->Release(); return E_POINTER; }
+    return S_OK;
+}
 HRESULT class_name(const char16_t *n, HSTRING *out)
 {
     if (!out_ok(out)) return E_POINTER;
@@ -625,7 +637,7 @@ public:
     const ViewIids *ids;
     struct IterPart final : Part<IIterable_Obj, ObjView> {
         using Part::Part;
-        HRESULT WINAPI First(IIterator_Obj **v) override { if (!out_ok(v)) return E_POINTER; *v = new (std::nothrow) ObjIterator(o_); return *v ? S_OK : E_OUTOFMEMORY; }
+        HRESULT WINAPI First(IIterator_Obj **v) override { if (!out_ok(v)) return E_POINTER; return publish_com(v, static_cast<IIterator_Obj *>(new (std::nothrow) ObjIterator(o_))); }
     } iterable{ this };
     explicit ObjView(const ViewIids *i) : ids(i) {}
     ~ObjView() { for (size_t i = 0; i < items.size(); i++) tt::com_release_safe(items[i]); }
@@ -842,7 +854,7 @@ public:
     std::vector<std::u16string> items;
     struct IterPart final : Part<IIterable_Str, StrView> {
         using Part::Part;
-        HRESULT WINAPI First(IIterator_Str **v) override { if (!out_ok(v)) return E_POINTER; *v = new (std::nothrow) StrIterator(o_); return *v ? S_OK : E_OUTOFMEMORY; }
+        HRESULT WINAPI First(IIterator_Str **v) override { if (!out_ok(v)) return E_POINTER; return publish_com(v, static_cast<IIterator_Str *>(new (std::nothrow) StrIterator(o_))); }
     } iterable{ this };
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1286,8 +1298,7 @@ public:
     HRESULT WINAPI get_NetworkItem(INetworkItem **v) override
     {
         if (!out_ok(v)) return E_POINTER;
-        *v = new (std::nothrow) NetworkItemObj(snap_.guid, snap_.connectivity);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return publish_com(v, static_cast<INetworkItem *>(new (std::nothrow) NetworkItemObj(snap_.guid, snap_.connectivity)));
     }
     HRESULT WINAPI get_NetworkAdapterId(GUID *v) override { if (!out_ok(v)) return E_POINTER; *v = snap_.guid; return S_OK; }
     HRESULT WINAPI GetConnectedProfileAsync(IAsyncOp_Obj **v) override;
@@ -1315,8 +1326,7 @@ public:
     HRESULT WINAPI get_PrefixLength(IReference_T<BYTE> **v) override
     {
         if (!out_ok(v)) return E_POINTER;
-        *v = new (std::nothrow) ReferenceVal<BYTE>(prefix_, &IID_IReference_BYTE_, u"Windows.Foundation.IReference`1<Byte>");
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return publish_com(v, static_cast<IReference_T<BYTE> *>(new (std::nothrow) ReferenceVal<BYTE>(prefix_, &IID_IReference_BYTE_, u"Windows.Foundation.IReference`1<Byte>")));
     }
 };
 
@@ -1378,32 +1388,32 @@ public:
     HRESULT WINAPI get_DataLimitInMegabytes(IReference_T<UINT32> **v) override
     {
         if (!out_ok(v)) return E_POINTER;
-        *v = has_limit_ ? new (std::nothrow) ReferenceVal<UINT32>(limit_mb_, &IID_IReference_UINT32_, u"Windows.Foundation.IReference`1<UInt32>") : nullptr;
-        return (has_limit_ && !*v) ? E_OUTOFMEMORY : S_OK;
+        IReference_T<UINT32> *obj = has_limit_ ? new (std::nothrow) ReferenceVal<UINT32>(limit_mb_, &IID_IReference_UINT32_, u"Windows.Foundation.IReference`1<UInt32>") : nullptr;
+        return publish_com_opt(v, has_limit_, obj);
     }
     HRESULT WINAPI get_InboundBitsPerSecond(IReference_T<uint64_t> **v) override
     {
         if (!out_ok(v)) return E_POINTER;
-        *v = has_in_bps_ ? new (std::nothrow) ReferenceVal<uint64_t>(in_bps_, &IID_IReference_UINT64_, u"Windows.Foundation.IReference`1<UInt64>") : nullptr;
-        return (has_in_bps_ && !*v) ? E_OUTOFMEMORY : S_OK;
+        IReference_T<uint64_t> *obj = has_in_bps_ ? new (std::nothrow) ReferenceVal<uint64_t>(in_bps_, &IID_IReference_UINT64_, u"Windows.Foundation.IReference`1<UInt64>") : nullptr;
+        return publish_com_opt(v, has_in_bps_, obj);
     }
     HRESULT WINAPI get_OutboundBitsPerSecond(IReference_T<uint64_t> **v) override
     {
         if (!out_ok(v)) return E_POINTER;
-        *v = has_out_bps_ ? new (std::nothrow) ReferenceVal<uint64_t>(out_bps_, &IID_IReference_UINT64_, u"Windows.Foundation.IReference`1<UInt64>") : nullptr;
-        return (has_out_bps_ && !*v) ? E_OUTOFMEMORY : S_OK;
+        IReference_T<uint64_t> *obj = has_out_bps_ ? new (std::nothrow) ReferenceVal<uint64_t>(out_bps_, &IID_IReference_UINT64_, u"Windows.Foundation.IReference`1<UInt64>") : nullptr;
+        return publish_com_opt(v, has_out_bps_, obj);
     }
     HRESULT WINAPI get_NextBillingCycle(IReference_T<DateTime_> **v) override
     {
         if (!out_ok(v)) return E_POINTER;
-        *v = has_next_billing_ ? new (std::nothrow) ReferenceVal<DateTime_>(next_billing_, &IID_IReference_DateTime_, u"Windows.Foundation.IReference`1<Windows.Foundation.DateTime>") : nullptr;
-        return (has_next_billing_ && !*v) ? E_OUTOFMEMORY : S_OK;
+        IReference_T<DateTime_> *obj = has_next_billing_ ? new (std::nothrow) ReferenceVal<DateTime_>(next_billing_, &IID_IReference_DateTime_, u"Windows.Foundation.IReference`1<Windows.Foundation.DateTime>") : nullptr;
+        return publish_com_opt(v, has_next_billing_, obj);
     }
     HRESULT WINAPI get_MaxTransferSizeInMegabytes(IReference_T<UINT32> **v) override
     {
         if (!out_ok(v)) return E_POINTER;
-        *v = has_max_transfer_ ? new (std::nothrow) ReferenceVal<UINT32>(max_transfer_mb_, &IID_IReference_UINT32_, u"Windows.Foundation.IReference`1<UInt32>") : nullptr;
-        return (has_max_transfer_ && !*v) ? E_OUTOFMEMORY : S_OK;
+        IReference_T<UINT32> *obj = has_max_transfer_ ? new (std::nothrow) ReferenceVal<UINT32>(max_transfer_mb_, &IID_IReference_UINT32_, u"Windows.Foundation.IReference`1<UInt32>") : nullptr;
+        return publish_com_opt(v, has_max_transfer_, obj);
     }
 };
 
@@ -1467,7 +1477,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IProxyConfiguration_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Networking.Connectivity.ProxyConfiguration", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_ProxyUris(IVectorView_Obj **v) override { if (!out_ok(v)) return E_POINTER; *v = new (std::nothrow) ObjView(&vv_uri); return *v ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_ProxyUris(IVectorView_Obj **v) override { if (!out_ok(v)) return E_POINTER; return publish_com(v, static_cast<IVectorView_Obj *>(new (std::nothrow) ObjView(&vv_uri))); }
     HRESULT WINAPI get_CanConnectDirectly(BYTE *v) override { if (!out_ok(v)) return E_POINTER; *v = 1; return S_OK; }
 };
 
@@ -1487,50 +1497,47 @@ class ConnectionProfileObj final : public tt::Com<ConnectionProfileObj, IConnect
         HRESULT WINAPI get_WlanConnectionProfileDetails(IWlanConnectionProfileDetails **v) override
         {
             if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-            *v = o_->snap_.wireless ? new (std::nothrow) WlanDetailsObj(o_->snap_.name) : nullptr;
-            return (o_->snap_.wireless && !*v) ? E_OUTOFMEMORY : S_OK;
+            IWlanConnectionProfileDetails *obj = o_->snap_.wireless ? new (std::nothrow) WlanDetailsObj(o_->snap_.name) : nullptr;
+            return publish_com_opt(v, o_->snap_.wireless, obj);
         }
         HRESULT WINAPI get_ServiceProviderGuid(IReference_T<GUID> **v) override
         {
             if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-            *v = o_->snap_.has_sp_guid
+            IReference_T<GUID> *obj = o_->snap_.has_sp_guid
                 ? new (std::nothrow) ReferenceVal<GUID>(o_->snap_.sp_guid, &IID_IReference_GUID_, u"Windows.Foundation.IReference`1<Guid>")
                 : nullptr;
-            return (o_->snap_.has_sp_guid && !*v) ? E_OUTOFMEMORY : S_OK;
+            return publish_com_opt(v, o_->snap_.has_sp_guid, obj);
         }
         HRESULT WINAPI GetSignalBars(IReference_T<BYTE> **v) override
         {
             if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-            if (!o_->snap_.wireless) { *v = nullptr; return S_OK; }
+            if (!o_->snap_.wireless) return publish_com_opt<IReference_T<BYTE>>(v, false, nullptr);
             uint32_t q = 75;
             tt_wlan_query_link(o_->snap_.name.c_str(), nullptr, nullptr, &q, nullptr);
             BYTE bars = q == 0 ? 0 : (BYTE)((q + 19) / 20);
             if (bars > 5) bars = 5;
-            *v = new (std::nothrow) ReferenceVal<BYTE>(bars, &IID_IReference_BYTE_, u"Windows.Foundation.IReference`1<Byte>");
-            return *v ? S_OK : E_OUTOFMEMORY;
+            return publish_com(v, static_cast<IReference_T<BYTE> *>(new (std::nothrow) ReferenceVal<BYTE>(bars, &IID_IReference_BYTE_, u"Windows.Foundation.IReference`1<Byte>")));
         }
         HRESULT WINAPI GetDomainConnectivityLevel(int32_t *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = 0 /* None */; return S_OK; }
         HRESULT WINAPI GetNetworkUsageAsync(DateTime_, DateTime_, int32_t, NetworkUsageStates_, IAsyncOp_Obj **v) override
         {
-            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-            *v = nullptr;
+            if (!v || !tt_poke_zero(v, sizeof(*v))) return E_POINTER;
             ObjView *empty = new (std::nothrow) ObjView(&vv_usage);
             if (!empty) return E_OUTOFMEMORY;
-            *v = new (std::nothrow) CompletedAsyncObj(empty, &IID_AsyncOp_NetUsage,
+            IAsyncOp_Obj *op = new (std::nothrow) CompletedAsyncObj(empty, &IID_AsyncOp_NetUsage,
                                        u"Windows.Foundation.IAsyncOperation`1<Windows.Foundation.Collections.IVectorView`1<Windows.Networking.Connectivity.NetworkUsage>>");
             empty->Release();
-            return *v ? S_OK : E_OUTOFMEMORY;
+            return publish_com(v, op);
         }
         HRESULT WINAPI GetConnectivityIntervalsAsync(DateTime_, DateTime_, NetworkUsageStates_, IAsyncOp_Obj **v) override
         {
-            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-            *v = nullptr;
+            if (!v || !tt_poke_zero(v, sizeof(*v))) return E_POINTER;
             ObjView *empty = new (std::nothrow) ObjView(&vv_intv);
             if (!empty) return E_OUTOFMEMORY;
-            *v = new (std::nothrow) CompletedAsyncObj(empty, &IID_AsyncOp_ConnIntv,
+            IAsyncOp_Obj *op = new (std::nothrow) CompletedAsyncObj(empty, &IID_AsyncOp_ConnIntv,
                                        u"Windows.Foundation.IAsyncOperation`1<Windows.Foundation.Collections.IVectorView`1<Windows.Networking.Connectivity.ConnectivityInterval>>");
             empty->Release();
-            return *v ? S_OK : E_OUTOFMEMORY;
+            return publish_com(v, op);
         }
     } p2_{ this };
 public:
@@ -1582,33 +1589,29 @@ public:
     HRESULT WINAPI GetConnectionCost(IConnectionCost **v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-        *v = new (std::nothrow) ConnectionCostObj();
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return publish_com(v, static_cast<IConnectionCost *>(new (std::nothrow) ConnectionCostObj()));
     }
     HRESULT WINAPI GetDataPlanStatus(IDataPlanStatus **v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-        *v = new (std::nothrow) DataPlanStatusObj();
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return publish_com(v, static_cast<IDataPlanStatus *>(new (std::nothrow) DataPlanStatusObj()));
     }
     HRESULT WINAPI get_NetworkAdapter(INetworkAdapter **v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-        *v = new (std::nothrow) NetworkAdapterObj(snap_);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return publish_com(v, static_cast<INetworkAdapter *>(new (std::nothrow) NetworkAdapterObj(snap_)));
     }
     HRESULT WINAPI GetLocalUsage(DateTime_, DateTime_, IDataUsage **v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         tt_net::ifc dummy;
         dummy.name = snap_.name;
-        *v = new (std::nothrow) DataUsageObj(tt_net::stat_of(dummy, "tx_bytes"), tt_net::stat_of(dummy, "rx_bytes"));
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return publish_com(v, static_cast<IDataUsage *>(new (std::nothrow) DataUsageObj(tt_net::stat_of(dummy, "tx_bytes"), tt_net::stat_of(dummy, "rx_bytes"))));
     }
     HRESULT WINAPI GetLocalUsagePerRoamingStates(DateTime_ s, DateTime_ e, uint32_t states, IDataUsage **v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-        if (states == 2 /* Roaming only */) { *v = new (std::nothrow) DataUsageObj(0, 0); return *v ? S_OK : E_OUTOFMEMORY; }
+        if (states == 2 /* Roaming only */) return publish_com(v, static_cast<IDataUsage *>(new (std::nothrow) DataUsageObj(0, 0)));
         return GetLocalUsage(s, e, v);
     }
     HRESULT WINAPI get_NetworkSecuritySettings(INetworkSecuritySettings **v) override
@@ -1621,15 +1624,13 @@ public:
             auth = secured ? AUTH_RSNA_PSK : AUTH_OPEN80211;
             enc = secured ? ENC_CCMP : ENC_NONE;
         }
-        *v = new (std::nothrow) SecuritySettingsObj(auth, enc);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        return publish_com(v, static_cast<INetworkSecuritySettings *>(new (std::nothrow) SecuritySettingsObj(auth, enc)));
     }
 };
 
 HRESULT WINAPI NetworkAdapterObj::GetConnectedProfileAsync(IAsyncOp_Obj **v)
 {
-    if (!out_ok(v)) return E_POINTER;
-    *v = nullptr;
+    if (!v || !tt_poke_zero(v, sizeof(*v))) return E_POINTER;
     ConnectionProfileObj *cp = nullptr;
     for (const adapter_snap &s : connected_snaps()) {
         if (s.guid == snap_.guid) {
@@ -1638,10 +1639,10 @@ HRESULT WINAPI NetworkAdapterObj::GetConnectedProfileAsync(IAsyncOp_Obj **v)
             break;
         }
     }
-    *v = new (std::nothrow) CompletedAsyncObj(cp, &IID_AsyncOp_ConnProfile,
+    IAsyncOp_Obj *op = new (std::nothrow) CompletedAsyncObj(cp, &IID_AsyncOp_ConnProfile,
                                u"Windows.Foundation.IAsyncOperation`1<Windows.Networking.Connectivity.ConnectionProfile>");
     if (cp) cp->Release();
-    return *v ? S_OK : E_OUTOFMEMORY;
+    return publish_com(v, op);
 }
 
 /* ------------------------------------------------------------------ HostName & EndpointPair objects */
@@ -1715,8 +1716,7 @@ class HostNameFactory final : public tt::IActivationFactory {
             *value = nullptr;
             parsed_host h;
             if (!parse_hostname(name, h)) return E_INVALIDARG;
-            *value = new (std::nothrow) HostNameObj(std::move(h));
-            return *value ? S_OK : E_OUTOFMEMORY;
+            return publish_com(value, static_cast<IHostName *>(new (std::nothrow) HostNameObj(std::move(h))));
         }
     } factory_{ this };
     struct StaticsPart final : Part<IHostNameStatics, HostNameFactory> {
@@ -2053,14 +2053,12 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
             for (const adapter_snap &s : snaps) {
                 if (s.connectivity & TT_NLM_INTERNET) { best = &s; break; }
             }
-            *value = new (std::nothrow) ConnectionProfileObj(*best);
-            return *value ? S_OK : E_OUTOFMEMORY;
+            return publish_com(value, static_cast<IConnectionProfile *>(new (std::nothrow) ConnectionProfileObj(*best)));
         }
         HRESULT WINAPI GetLanIdentifiers(IVectorView_Obj **value) override
         {
             if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-            *value = new (std::nothrow) ObjView(&vv_lanid);
-            return *value ? S_OK : E_OUTOFMEMORY;
+            return publish_com(value, static_cast<IVectorView_Obj *>(new (std::nothrow) ObjView(&vv_lanid)));
         }
         HRESULT WINAPI GetHostNames(IVectorView_Obj **value) override
         {
@@ -2116,10 +2114,10 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
             if (!uri || !tt_probe_com_iface(uri, 3, true)) return E_INVALIDARG;
             ProxyConfigObj *cfg = new (std::nothrow) ProxyConfigObj();
             if (!cfg) return E_OUTOFMEMORY;
-            *value = new (std::nothrow) CompletedAsyncObj(cfg, &IID_AsyncOp_ProxyCfg,
+            IAsyncOp_Obj *op = new (std::nothrow) CompletedAsyncObj(cfg, &IID_AsyncOp_ProxyCfg,
                                            u"Windows.Foundation.IAsyncOperation`1<Windows.Networking.Connectivity.ProxyConfiguration>");
             cfg->Release();
-            return *value ? S_OK : E_OUTOFMEMORY;
+            return publish_com(value, op);
         }
         HRESULT WINAPI GetSortedEndpointPairs(IIterable_Obj *endpoints, uint32_t, IVectorView_Obj **value) override
         {
@@ -2338,18 +2336,15 @@ static WINAPI HRESULT tt_CreateHostNameFromString(const WCHAR *name, IHostName *
     if (!tt_read_guest_wstr(name, raw, 512)) return E_INVALIDARG;
     parsed_host ph;
     if (!parse_raw_u16_hostname(raw, ph)) return E_INVALIDARG;
-    *out = new (std::nothrow) HostNameObj(std::move(ph));
-    return *out ? S_OK : E_OUTOFMEMORY;
+    return publish_com(out, static_cast<IHostName *>(new (std::nothrow) HostNameObj(std::move(ph))));
 }
 
 static WINAPI HRESULT tt_CreateHostNameFromSockAddr(const void *sa, IHostName **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     parsed_host ph;
     if (!sockaddr_to_host_and_port(sa, ph, nullptr)) return E_INVALIDARG;
-    *out = new (std::nothrow) HostNameObj(std::move(ph));
-    return *out ? S_OK : E_OUTOFMEMORY;
+    return publish_com(out, static_cast<IHostName *>(new (std::nothrow) HostNameObj(std::move(ph))));
 }
 
 static WINAPI HRESULT tt_CreateEndpointPairFromSockAddrs(const void *local_sa, const void *remote_sa, IEndpointPair **out)
@@ -2418,15 +2413,12 @@ static WINAPI HRESULT tt_CreateNetworkAdapterFromGuid(const GUID *id, INetworkAd
     if (!id || !tt_mem_readable(id, sizeof(GUID))) return E_INVALIDARG;
     std::vector<adapter_snap> snaps = connected_snaps();
     for (const adapter_snap &s : snaps) {
-        if (!memcmp(&s.guid, id, sizeof(GUID))) {
-            *out = new (std::nothrow) NetworkAdapterObj(s);
-            return *out ? S_OK : E_OUTOFMEMORY;
-        }
+        if (!memcmp(&s.guid, id, sizeof(GUID)))
+            return publish_com(out, static_cast<INetworkAdapter *>(new (std::nothrow) NetworkAdapterObj(s)));
     }
     adapter_snap synth;
     synth.guid = *id;
-    *out = new (std::nothrow) NetworkAdapterObj(synth);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    return publish_com(out, static_cast<INetworkAdapter *>(new (std::nothrow) NetworkAdapterObj(synth)));
 }
 
 static WINAPI HRESULT tt_GetAllHostNames(IVectorView_Obj **out)

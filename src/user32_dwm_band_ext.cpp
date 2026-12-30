@@ -1035,7 +1035,7 @@ static WINAPI BOOL tt_MapPointsByVisualIdentifier(HWND hwnd, const U32_GUID_ *pV
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    if (cPoints > 0x100000u || (size_t)cPoints > SIZE_MAX / sizeof(POINT)) {
+    if ((size_t)cPoints > SIZE_MAX / sizeof(POINT)) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1092,7 +1092,7 @@ static WINAPI int tt_MapVisualRelativePoints(HWND hwndFrom, const U32_GUID_ *pVi
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return 0;
     }
-    if (cPoints > 0x100000u || (size_t)cPoints > SIZE_MAX / sizeof(POINT)) {
+    if ((size_t)cPoints > SIZE_MAX / sizeof(POINT)) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return 0;
     }

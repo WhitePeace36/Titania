@@ -43,6 +43,16 @@ template <class T> static bool d3drm_vec_ready(std::vector<T> &v, size_t add = 1
 template <typename T> static inline bool d3drm_poke(T *dst, T v) { return tt_probe_poke_copy(dst, &v, sizeof(v)); }
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool d3drm_peek_len(const char *s, size_t *len) { return tt_peek_len(s, len); }
+/* Fault-safe guest C-string copy into TryBuf: 1=non-empty ok, 0=null/empty/fault, -1=OOM. */
+static int d3drm_peek_cstr(const char *s, tt::TryBuf &out)
+{
+    size_t slen = 0, need = 0;
+    if (!s || !d3drm_peek_len(s, &slen) || slen == 0) return 0;
+    if (!tt::checked_add(slen, (size_t)1u, &need) || !out.resize(need)) return -1;
+    if (!tt_peek_copy(out.data(), s, slen)) return 0;
+    out.data()[slen] = '\0';
+    return out.data()[0] ? 1 : 0;
+}
 
 template <typename T> using ComHolder = tt::ComBoxNode<T>;
 template <typename T> using ComBox = tt::ComBox<T>;
@@ -1406,7 +1416,11 @@ public:
             }
         }
         tt::TryBuf pbuf;
-        if (!pbuf.append(fn, slen) || !pbuf.append("", 1)) { if (rm_i1) rm_i1->Release(); return E_OUTOFMEMORY; }
+        int cr = d3drm_peek_cstr(fn, pbuf);
+        if (cr <= 0) {
+            if (rm_i1) rm_i1->Release();
+            return cr < 0 ? E_OUTOFMEMORY : (from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_);
+        }
         char *upath = tt_win_to_unix(pbuf.data());
         if (!upath) { if (rm_i1) rm_i1->Release(); return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_; }
         int fd = tt_open_regular_ro(upath);
@@ -2100,26 +2114,25 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
 {
     DWORD mode = flags & D3DRMLOAD_SOURCE_MASK_;
     if (mode == D3DRMLOAD_FROMMEMORY_) {
-        if (!source || !tt_mem_readable(source, sizeof(D3DRMLOADMEMORY_))) return E_INVALIDARG;
-        D3DRMLOADMEMORY_ m = *(const D3DRMLOADMEMORY_ *)source;
+        D3DRMLOADMEMORY_ m{};
+        if (!source || !tt_peek_copy(&m, source, sizeof(m))) return E_INVALIDARG;
         if (!m.lpMemory) return E_INVALIDARG;
         if (m.dSize < 16u) return D3DRMERR_BADFILE_;
         size_t alloc_sz = 0;
         if (!tt::checked_add<size_t>((size_t)m.dSize, 1u, &alloc_sz)) return E_OUTOFMEMORY;
         if (!tt_mem_readable(m.lpMemory, m.dSize)) return E_INVALIDARG;
-        out.data = (char *)malloc(alloc_sz);
-        if (!out.data) return E_OUTOFMEMORY;
-        memcpy(out.data, m.lpMemory, m.dSize);
-        out.data[m.dSize] = 0;
+        char *buf = (char *)malloc(alloc_sz);
+        if (!buf) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(buf, m.lpMemory, m.dSize)) { free(buf); return E_INVALIDARG; }
+        buf[m.dSize] = 0;
+        out.data = buf;
         out.len = m.dSize;
         return D3DRM_OK_;
     }
     if (mode == D3DRMLOAD_FROMFILE_) {
-        size_t slen = 0;
-        if (!source || !d3drm_peek_len((const char *)source, &slen) || slen == 0)
-            return E_INVALIDARG;
         tt::TryBuf pbuf;
-        if (!pbuf.append(source, slen) || !pbuf.append("", 1)) return E_OUTOFMEMORY;
+        int cr = d3drm_peek_cstr((const char *)source, pbuf);
+        if (cr <= 0) return cr < 0 ? E_OUTOFMEMORY : E_INVALIDARG;
         char *upath = tt_win_to_unix(pbuf.data());
         if (!upath) return D3DRMERR_NOTFOUND_;
         int fd = tt_open_regular_ro(upath);
@@ -3708,10 +3721,9 @@ public:
         HRESULT WINAPI Load(void *src, void *oid, D3DRMLOADOPTIONS fl, void *cb, void *ctx) override { return b->load_impl(src, oid, fl, cb, ctx); }
         HRESULT WINAPI Save(const char *fn, DWORD, D3DRMSAVEOPTIONS) override
         {
-            size_t slen = 0;
-            if (!fn || !d3drm_peek_len(fn, &slen) || slen == 0) return D3DRMERR_BADVALUE_;
             tt::TryBuf pbuf;
-            if (!pbuf.append(fn, slen) || !pbuf.append("", 1)) return E_OUTOFMEMORY;
+            int cr = d3drm_peek_cstr(fn, pbuf);
+            if (cr <= 0) return cr < 0 ? E_OUTOFMEMORY : D3DRMERR_BADVALUE_;
             TryVec<D3DVECTOR_> vs;
             std::vector<LoadedFace> lfs;
             std::string mname;
@@ -5260,10 +5272,9 @@ public:
         }
         HRESULT WINAPI Save(const char *fn, DWORD, D3DRMSAVEOPTIONS) override
         {
-            size_t slen = 0;
-            if (!fn || !d3drm_peek_len(fn, &slen) || slen == 0) return D3DRMERR_BADVALUE_;
             tt::TryBuf pbuf;
-            if (!pbuf.append(fn, slen) || !pbuf.append("", 1)) return E_OUTOFMEMORY;
+            int cr = d3drm_peek_cstr(fn, pbuf);
+            if (cr <= 0) return cr < 0 ? E_OUTOFMEMORY : D3DRMERR_BADVALUE_;
             D3DRMMATRIX4D_ m{};
             std::string fname;
             {

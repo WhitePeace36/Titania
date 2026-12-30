@@ -3753,7 +3753,7 @@ static WINAPI HANDLE tt_ICImageDecompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ 
 
     if (!lpbiOut) {
         LRESULT sz = tt_ICSendMessage(hic, ICM_DECOMPRESS_GET_FORMAT_, (DWORD_PTR)in_bi, 0);
-        if (sz < (LRESULT)sizeof(BITMAPINFOHEADER_) || sz > 65536) return nullptr;
+        if (sz < (LRESULT)sizeof(BITMAPINFOHEADER_) || !tt::can_alloc_hw((size_t)sz)) return nullptr;
         out_hdr_sz = (size_t)sz;
         out_hdr_buf = (uint8_t *)tt_heap_alloc(out_hdr_sz, true);
         if (!out_hdr_buf) return nullptr;
@@ -3829,7 +3829,7 @@ static WINAPI HANDLE tt_ICImageCompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ *l
         refs.hold(out_hdr_buf, [](void *p) { tt_heap_free(p); });
     } else {
         LRESULT sz = tt_ICSendMessage(hic, ICM_COMPRESS_GET_FORMAT_, (DWORD_PTR)in_bi, 0);
-        if (sz < (LRESULT)sizeof(BITMAPINFOHEADER_) || sz > 65536) return nullptr;
+        if (sz < (LRESULT)sizeof(BITMAPINFOHEADER_) || !tt::can_alloc_hw((size_t)sz)) return nullptr;
         out_hdr_sz = (size_t)sz;
         out_hdr_buf = (uint8_t *)tt_heap_alloc(out_hdr_sz, true);
         if (!out_hdr_buf) return nullptr;
@@ -3910,7 +3910,7 @@ static WINAPI BOOL tt_ICSeqCompressFrameStart(COMPVARS_ *pc, BITMAPINFO_ *lpbiIn
     bool alloc_out = false;
     if (!bi_out) {
         LRESULT sz = tt_ICSendMessage(snap.hic, ICM_COMPRESS_GET_FORMAT_, (DWORD_PTR)&bi_in->bmiHeader, 0);
-        if (sz < (LRESULT)sizeof(BITMAPINFOHEADER_) || sz > 65536) return FALSE;
+        if (sz < (LRESULT)sizeof(BITMAPINFOHEADER_) || !tt::can_alloc_hw((size_t)sz)) return FALSE;
         bi_out = (BITMAPINFO_ *)tt_GlobalAlloc(GPTR_, (SIZE_T)sz);
         if (!bi_out) return FALSE;
         alloc_out = true;

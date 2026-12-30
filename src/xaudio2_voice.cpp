@@ -5,6 +5,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include <memory>
 #include <new>
 #define TT_NOSP __attribute__((no_stack_protector))
@@ -282,40 +283,60 @@ static WINAPI TT_NOSP __attribute__((noinline)) HRESULT voice_enable_effect(Voic
 }
 static WINAPI __attribute__((noinline, cold)) HRESULT voice_set_output_matrix_slow(Voice *v, IXAudio2Voice *dst, UINT32 sch, UINT32 dch, const float *m, UINT32 opset)
 {
-    UINT32 cnt = sch * dch;
-    if (!tt_mem_readable(m, (size_t)cnt * sizeof(float))) return XAUDIO2_E_INVALID_CALL;
+    size_t cnt_sz = 0, bytes = 0;
+    if (!tt::checked_mul((size_t)sch, (size_t)dch, &cnt_sz) || cnt_sz > UINT32_MAX ||
+        !tt::checked_mul(cnt_sz, sizeof(float), &bytes))
+        return XAUDIO2_E_INVALID_CALL;
+    UINT32 cnt = (UINT32)cnt_sz;
+    if (!tt_mem_readable(m, bytes)) return XAUDIO2_E_INVALID_CALL;
     float sbuf[XAUDIO2_MAX_AUDIO_CHANNELS];
     std::vector<float> lbig;
     const float *src = sbuf;
-    if (cnt <= XAUDIO2_MAX_AUDIO_CHANNELS) memcpy(sbuf, m, (size_t)cnt * sizeof(float));
-    else { lbig.assign(m, m + cnt); src = lbig.data(); }
+    if (cnt <= XAUDIO2_MAX_AUDIO_CHANNELS) {
+        if (bytes && !tt_peek_copy(sbuf, m, bytes)) return XAUDIO2_E_INVALID_CALL;
+    } else {
+        if (!tt::try_vec_grow(lbig, cnt)) return E_OUTOFMEMORY;
+        lbig.resize(cnt);
+        if (!tt_peek_copy(lbig.data(), m, bytes)) return XAUDIO2_E_INVALID_CALL;
+        src = lbig.data();
+    }
     for (UINT32 i = 0; i < cnt; i++) if (!(fabsf(src[i]) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
     EngineHold l(v->e->lock);
     Send *s = voice_find_send(v, dst);
     UINT32 och = v->out_ch ? v->out_ch : v->in_ch;
     if (!s || sch != och || dch != s->dst->in_ch) return XAUDIO2_E_INVALID_CALL;
     if (opset == XAUDIO2_COMMIT_NOW) {
-        if (s->m.size() == cnt) memcpy(s->m.data(), src, (size_t)cnt * sizeof(float));
+        if (s->m.size() == cnt && bytes) memcpy(s->m.data(), src, bytes);
         return S_OK;
     }
     Pending &pd = v->e->push_pending(opset, v, s->dst, OP_MATRIX);
     pd.idx = cnt;
-    if (cnt <= XAUDIO2_MAX_AUDIO_CHANNELS) memcpy(pd.fbuf, sbuf, (size_t)cnt * sizeof(float));
+    if (cnt <= XAUDIO2_MAX_AUDIO_CHANNELS) { if (bytes) memcpy(pd.fbuf, sbuf, bytes); }
     else pd.fbig.swap(lbig);
     return S_OK;
 }
 static WINAPI __attribute__((noinline, cold)) void voice_get_output_matrix_slow(Voice *v, IXAudio2Voice *dst, UINT32 sch, UINT32 dch, float *m)
 {
-    size_t cnt = (size_t)sch * (size_t)dch;
-    if (!tt_mem_writable(m, cnt * sizeof(float))) return;
+    size_t cnt = 0, bytes = 0;
+    if (!tt::checked_mul((size_t)sch, (size_t)dch, &cnt) || !tt::checked_mul(cnt, sizeof(float), &bytes))
+        return;
+    if (!tt_mem_writable(m, bytes)) return;
     std::vector<float> lbig;
+    if (cnt) {
+        if (!tt::try_vec_grow(lbig, cnt)) return;
+        lbig.resize(cnt);
+    }
     bool ok = false;
     {
         EngineHold l(v->e->lock);
         Send *s = voice_find_send(v, dst);
-        if (s && s->m.size() == cnt) { lbig = s->m; ok = true; }
+        UINT32 och = v->out_ch ? v->out_ch : v->in_ch;
+        if (s && sch == och && dch == s->dst->in_ch && s->m.size() == cnt) {
+            if (bytes) memcpy(lbig.data(), s->m.data(), bytes);
+            ok = true;
+        }
     }
-    if (ok) memcpy(m, lbig.data(), cnt * sizeof(float));
+    if (ok && bytes) (void)tt_poke_copy(m, lbig.data(), bytes);
 }
 static WINAPI __attribute__((noinline, cold)) HRESULT voice_set_output_voices(Voice *v, const XAUDIO2_VOICE_SENDS *sends)
 {

@@ -1166,8 +1166,7 @@ template <class T>
 DWORD probe_read_struct(const T *p, T &out)
 {
     if (!p) return FWP_E_NULL_POINTER_;
-    if (!tt_probe_read_obj(p)) return FWP_E_INVALID_PARAMETER_;
-    memcpy(&out, p, sizeof(T));
+    if (!tt_peek_copy(&out, p, sizeof(T))) return FWP_E_INVALID_PARAMETER_;
     return 0;
 }
 
@@ -1184,8 +1183,9 @@ DWORD probe_read_bytes(const UINT8 *p, UINT32 sz, std::vector<uint8_t> &out)
     if (sz == 0) return 0;
     if (!p) return FWP_E_NULL_POINTER_;
     if (!tt_mem_readable(p, sz)) return FWP_E_INVALID_PARAMETER_;
-    if (!tt::try_alloc_probe(sz)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
-    out.assign(p, p + sz);
+    if (!tt::try_vec_grow(out, sz)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+    out.resize(sz);
+    if (!tt_peek_copy(out.data(), p, sz)) { out.clear(); return FWP_E_INVALID_PARAMETER_; }
     return 0;
 }
 
@@ -1546,18 +1546,15 @@ bool copy_simple_value_in(const FWP_VALUE0_W &src, ValueRec &dst, DWORD &err)
     case FWP_INT64_:
     case FWP_DOUBLE_:
         if (!src.uint64) { err = FWP_E_NULL_POINTER_; return false; }
-        if (!tt_mem_readable(src.uint64, 8)) { err = FWP_E_INVALID_PARAMETER_; return false; }
-        memcpy(&dst.scalar, src.uint64, 8);
+        if (!tt_peek_copy(&dst.scalar, src.uint64, 8)) { err = FWP_E_INVALID_PARAMETER_; return false; }
         return true;
     case FWP_BYTE_ARRAY6_TYPE_:
         if (!src.byteArray6) { err = FWP_E_NULL_POINTER_; return false; }
-        if (!tt_mem_readable(src.byteArray6, 6)) { err = FWP_E_INVALID_PARAMETER_; return false; }
-        dst.bytes.assign(src.byteArray6->byteArray6, src.byteArray6->byteArray6 + 6);
+        if ((err = probe_read_bytes(src.byteArray6->byteArray6, 6, dst.bytes)) != 0) return false;
         return true;
     case FWP_BYTE_ARRAY16_TYPE_:
         if (!src.byteArray16) { err = FWP_E_NULL_POINTER_; return false; }
-        if (!tt_mem_readable(src.byteArray16, 16)) { err = FWP_E_INVALID_PARAMETER_; return false; }
-        dst.bytes.assign(src.byteArray16->byteArray16, src.byteArray16->byteArray16 + 16);
+        if ((err = probe_read_bytes(src.byteArray16->byteArray16, 16, dst.bytes)) != 0) return false;
         return true;
     case FWP_BYTE_BLOB_TYPE_:
     case FWP_SECURITY_DESCRIPTOR_TYPE_:

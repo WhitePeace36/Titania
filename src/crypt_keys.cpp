@@ -258,15 +258,13 @@ static bool ft_of_st(const SYSTEMTIME_ *st, uint64_t *out)
 static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, BLOB *subject, DWORD flags, KEY_PROV_INFO *kpi, ALGID *alg, SYSTEMTIME_ *start, SYSTEMTIME_ *end, EXTS *exts)
 {
     if (!subject) return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
-    if (!tt_mem_readable(subject, sizeof *subject)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-    BLOB subj_snap;
-    memcpy(&subj_snap, subject, sizeof subj_snap);
+    BLOB subj_snap{};
+    if (!tt_peek_copy(&subj_snap, subject, sizeof subj_snap)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
     if (subj_snap.cbData && (!subj_snap.pbData || !tt_mem_readable(subj_snap.pbData, subj_snap.cbData)))
         return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
     KEY_PROV_INFO kpi_snap{};
     if (kpi) {
-        if (!tt_mem_readable(kpi, sizeof *kpi)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        memcpy(&kpi_snap, kpi, sizeof kpi_snap);
+        if (!tt_peek_copy(&kpi_snap, kpi, sizeof kpi_snap)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
         if (kpi_snap.pwszContainerName && !tt_safe_cwcsnlen(kpi_snap.pwszContainerName, 32768, nullptr))
             return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
         if (kpi_snap.pwszProvName && !tt_safe_cwcsnlen(kpi_snap.pwszProvName, 32768, nullptr))
@@ -279,8 +277,7 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
     }
     ALGID alg_snap{};
     if (alg) {
-        if (!tt_mem_readable(alg, sizeof *alg)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        memcpy(&alg_snap, alg, sizeof alg_snap);
+        if (!tt_peek_copy(&alg_snap, alg, sizeof alg_snap)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
         if (alg_snap.pszObjId && !tt_safe_cstrnlen(alg_snap.pszObjId, 256, nullptr))
             return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
         if (alg_snap.Parameters.cbData && (!alg_snap.Parameters.pbData || !tt_mem_readable(alg_snap.Parameters.pbData, alg_snap.Parameters.cbData)))
@@ -289,29 +286,29 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
     }
     uint64_t nb_ft = 0, na_ft = 0;
     if (start) {
-        if (!tt_mem_readable(start, sizeof *start)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        SYSTEMTIME_ st_snap;
-        memcpy(&st_snap, start, sizeof st_snap);
+        SYSTEMTIME_ st_snap{};
+        if (!tt_peek_copy(&st_snap, start, sizeof st_snap)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
         if (!ft_of_st(&st_snap, &nb_ft)) return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
     }
     if (end) {
-        if (!tt_mem_readable(end, sizeof *end)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        SYSTEMTIME_ en_snap;
-        memcpy(&en_snap, end, sizeof en_snap);
+        SYSTEMTIME_ en_snap{};
+        if (!tt_peek_copy(&en_snap, end, sizeof en_snap)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
         if (!ft_of_st(&en_snap, &na_ft)) return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
     }
     std::vector<EXT> ext_vec;
     if (exts) {
-        if (!tt_mem_readable(exts, sizeof *exts)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        EXTS exts_snap;
-        memcpy(&exts_snap, exts, sizeof exts_snap);
+        EXTS exts_snap{};
+        if (!tt_peek_copy(&exts_snap, exts, sizeof exts_snap)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
         if (exts_snap.cExtension) {
             size_t ext_bytes = 0;
             if (!exts_snap.rgExtension || !tt::checked_mul((size_t)exts_snap.cExtension, sizeof(EXT), &ext_bytes) ||
                 !tt_mem_readable(exts_snap.rgExtension, ext_bytes))
                 return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-            if (!tt::try_alloc_probe(ext_bytes)) return (const CERT_CONTEXT *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY);
-            ext_vec.assign(exts_snap.rgExtension, exts_snap.rgExtension + exts_snap.cExtension);
+            if (!tt::try_vec_grow(ext_vec, exts_snap.cExtension))
+                return (const CERT_CONTEXT *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY);
+            ext_vec.resize(exts_snap.cExtension);
+            if (!tt_peek_copy(ext_vec.data(), exts_snap.rgExtension, ext_bytes))
+                return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
             for (const EXT &e : ext_vec) {
                 if (!e.pszObjId || !tt_safe_cstrnlen(e.pszObjId, 256, nullptr))
                     return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);

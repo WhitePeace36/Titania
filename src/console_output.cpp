@@ -1983,7 +1983,7 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
     if (want.Right < want.Left || want.Bottom < want.Top ||
         size.X <= 0 || size.Y <= 0 || at.X < 0 || at.Y < 0 || at.X >= size.X || at.Y >= size.Y) {
         if (!write) {
-            *r = want;
+            if (!put(r, want)) return FALSE;
             tt_set_last_error(ERROR_INVALID_FUNCTION);
         } else {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -2003,23 +2003,36 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
     int l0 = want.Left < 0 ? 0 : want.Left, t0 = want.Top < 0 ? 0 : want.Top;
     int r0 = want.Right >= bw ? bw - 1 : want.Right, b0 = want.Bottom >= bh ? bh - 1 : want.Bottom;
     if (r0 < l0 || b0 < t0) {
-        r->Right = (short)(want.Left - 1); r->Bottom = (short)(want.Top - 1);
+        SMALL_RECT_ empty_r = { want.Left, want.Top, (short)(want.Left - 1), (short)(want.Top - 1) };
+        if (!put(r, empty_r)) return FALSE;
         if (!write) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;   /* nothing to transfer */
     }
     size_t rw = (size_t)(r0 - l0 + 1), rh = (size_t)(b0 - t0 + 1);
+    size_t cells = 0, total_bytes = 0, row_bytes = 0;
+    if (!tt::checked_mul(rw, rh, &cells) || !tt::checked_mul(cells, sizeof(CHAR_INFO_), &total_bytes) ||
+        !tt::checked_mul(rw, sizeof(CHAR_INFO_), &row_bytes)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     /* kernelbase copies the cells itself: a null, unreadable or read-only buffer raises (10.0.26100, sweep125 7-42) */
     bool whole = rw == (size_t)size.X;   /* the rows follow each other: one probe */
     for (size_t dy = 0; dy < (whole ? 1 : rh); dy++) {
-        CHAR_INFO_ *row = ci ? ci + (size_t)(at.Y + dy) * size.X + at.X : nullptr;
-        size_t bytes = (whole ? rw * rh : rw) * sizeof(CHAR_INFO_);
+        CHAR_INFO_ *row = ci ? ci + (size_t)(at.Y + dy) * (size_t)size.X + (size_t)at.X : nullptr;
+        size_t bytes = whole ? total_bytes : row_bytes;
         if (!row || !(write ? tt_mem_readable(row, bytes) : tt_mem_writable(row, bytes))) { tt_raise_av(!write, row); return FALSE; }
     }
-    CHAR_INFO_ *host = (CHAR_INFO_ *)malloc(rw * rh * sizeof(CHAR_INFO_));
+    CHAR_INFO_ *host = (CHAR_INFO_ *)malloc(total_bytes);
     if (!host) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (write) {
-        for (size_t dy = 0; dy < rh; dy++)
-            memcpy(host + dy * rw, ci + (size_t)(at.Y + dy) * size.X + at.X, rw * sizeof(CHAR_INFO_));
+        for (size_t dy = 0; dy < rh; dy++) {
+            CHAR_INFO_ *row = ci + (size_t)(at.Y + dy) * (size_t)size.X + (size_t)at.X;
+            if (!tt_peek_copy(host + dy * rw, row, row_bytes)) {
+                free(host);
+                tt_raise_av(false, row);
+                return FALSE;
+            }
+        }
     }
     bool empty = false;
     {
@@ -2051,17 +2064,24 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
     }
     if (empty) {
         free(host);
-        r->Right = (short)(want.Left - 1); r->Bottom = (short)(want.Top - 1);
-        return TRUE;
+        SMALL_RECT_ empty_r = { want.Left, want.Top, (short)(want.Left - 1), (short)(want.Top - 1) };
+        return put(r, empty_r);
     }
     if (!write) {
         size_t copy_w = (size_t)(r0 - l0 + 1), copy_h = (size_t)(b0 - t0 + 1);
-        for (size_t dy = 0; dy < copy_h; dy++)
-            memcpy(ci + (size_t)(at.Y + dy) * size.X + at.X, host + dy * rw, copy_w * sizeof(CHAR_INFO_));
+        size_t copy_bytes = copy_w * sizeof(CHAR_INFO_);
+        for (size_t dy = 0; dy < copy_h; dy++) {
+            CHAR_INFO_ *row = ci + (size_t)(at.Y + dy) * (size_t)size.X + (size_t)at.X;
+            if (!tt_poke_copy(row, host + dy * rw, copy_bytes)) {
+                free(host);
+                tt_raise_av(true, row);
+                return FALSE;
+            }
+        }
     }
     free(host);
-    *r = { (short)l0, (short)t0, (short)r0, (short)b0 };
-    return TRUE;
+    SMALL_RECT_ out_r = { (short)l0, (short)t0, (short)r0, (short)b0 };
+    return put(r, out_r);
 }
 static WINAPI BOOL tt_WriteConsoleOutputW(HANDLE h, const CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT_ *r) { return rect_io(h, (CHAR_INFO_ *)ci, size, at, r, true, true); }
 static WINAPI BOOL tt_WriteConsoleOutputA(HANDLE h, const CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT_ *r) { return rect_io(h, (CHAR_INFO_ *)ci, size, at, r, true, false); }

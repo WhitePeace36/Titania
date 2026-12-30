@@ -1285,7 +1285,6 @@ static WINAPI ASN1module_t tt_ASN1_CreateModule(
 {
     (void)nVersion;
     if (!apfnEncoder || !apfnDecoder || !apfnFreeMemory || !acbStructSize) return nullptr;
-    if (cPDU > 0x100000u) return nullptr;
     if (cPDU) {
         size_t fn_bytes = 0, sz_bytes = 0;
         if (!tt::checked_mul<size_t>(cPDU, sizeof(void *), &fn_bytes) ||
@@ -1312,6 +1311,7 @@ static WINAPI ASN1module_t tt_ASN1_CreateModule(
             return nullptr;
     }
 
+    if (!tt::can_alloc_hw(total)) return nullptr;
     auto *impl = (ModuleImpl *)calloc(1, total);
     if (!impl) return nullptr;
     ASN1module_s *mod = &impl->pub;

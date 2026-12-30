@@ -1566,17 +1566,16 @@ static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char 
     SaveLastError guard;
     const BYTE *base = (const BYTE *)ParentBase;
     BYTE dos[64];
-    if (!tt_probe_read(base, sizeof dos)) return ST_ACCESS_VIOLATION_KB1;
-    memcpy(dos, base, sizeof dos);
+    if (!tt_peek_copy(dos, base, sizeof dos)) return ST_ACCESS_VIOLATION_KB1;
     if (dos[0] != 'M' || dos[1] != 'Z') return ST_INVALID_IMAGE_KB1;
-    uint32_t e_lfanew = 0;
-    memcpy(&e_lfanew, dos + 60, 4);
-    if (e_lfanew < 64 || e_lfanew > 0x1000000u) return ST_INVALID_IMAGE_KB1;
+    int32_t e_lfanew_s = 0;
+    memcpy(&e_lfanew_s, dos + 60, 4);
+    if (e_lfanew_s < 64) return ST_INVALID_IMAGE_KB1;
+    uint32_t e_lfanew = (uint32_t)e_lfanew_s;
 
     const BYTE *nt_p = rva_ptr64(base, e_lfanew);
-    if (!nt_p || !tt_probe_read(nt_p, 26)) return ST_ACCESS_VIOLATION_KB1;
     BYTE nthdr[26];
-    memcpy(nthdr, nt_p, sizeof nthdr);
+    if (!nt_p || !tt_peek_copy(nthdr, nt_p, sizeof nthdr)) return ST_ACCESS_VIOLATION_KB1;
     if (nthdr[0] != 'P' || nthdr[1] != 'E' || nthdr[2] != 0 || nthdr[3] != 0) return ST_INVALID_IMAGE_KB1;
     uint16_t magic = 0;
     memcpy(&magic, nthdr + 24, 2);

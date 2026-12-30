@@ -1177,14 +1177,17 @@ bool tt_dbg_sec_image(void *base, int fd, bool load)
     dbg_msg m;
     int img = -1;
     if (load) {
-        if (fd < 0 || !tt_mem_readable(base, 0x40)) return false;
+        if (fd < 0) return false;
         uint8_t dos[0x40];
-        memcpy(dos, base, 0x40);
+        if (!tt_peek_copy(dos, base, sizeof dos)) return false;
         if (dos[0] != 'M' || dos[1] != 'Z') return false;
-        uint32_t pe = 0; memcpy(&pe, dos + 0x3C, 4);
-        if (pe < 0x40 || pe > 0x10000 || !tt_mem_readable((const uint8_t *)base + pe, 24)) return false;
+        int32_t pe_signed = 0; memcpy(&pe_signed, dos + 0x3C, 4);
+        if (pe_signed < 0x40) return false;
+        uintptr_t baddr = (uintptr_t)base, umax = tt_probe_user_max();
+        uint64_t pe = (uint64_t)(uint32_t)pe_signed;
+        if (baddr > umax || pe > (uint64_t)(umax - baddr) || (uint64_t)(umax - baddr) - pe < 24u) return false;
         uint8_t nt[24];
-        memcpy(nt, (const uint8_t *)base + pe, 24);
+        if (!tt_peek_copy(nt, (const uint8_t *)base + (uintptr_t)pe, sizeof nt)) return false;
         if (memcmp(nt, "PE\0\0", 4) != 0) return false;
         uint16_t machine = 0; memcpy(&machine, nt + 4, 2);
 #if !defined(__x86_64__)

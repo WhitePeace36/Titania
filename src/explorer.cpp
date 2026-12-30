@@ -39,6 +39,12 @@
 
 namespace {
 template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+template <class T> static inline HRESULT publish_com(T **out, T *obj)
+{
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke_copy(out, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
+}
 TT_GUID(IID_IDispatch_, 0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ITypeInfo_, 0x00020401, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IServiceProvider_, 0x6D5140C1, 0x7436, 0x11CE, 0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA);
@@ -396,6 +402,21 @@ static HRESULT exp_poke_bstr(WCHAR **dst, const std::u16string &s)
     }
     return S_OK;
 }
+static HRESULT exp_poke_bstr_opt(WCHAR **dst, const std::u16string &s)
+{
+    if (!dst || !tt_mem_writable(dst, sizeof *dst)) return E_POINTER;
+    WCHAR *b = exp_alloc_bstr(s);
+    if (!b) {
+        if (!tt_poke_zero(dst, sizeof *dst)) return E_POINTER;
+        return s.empty() ? S_FALSE : E_OUTOFMEMORY;
+    }
+    if (!tt_poke_copy(dst, &b, sizeof b)) {
+        auto fn_f = fn<void (WINAPI *)(WCHAR *)>("oleaut32", "SysFreeString");
+        if (fn_f) fn_f(b);
+        return E_POINTER;
+    }
+    return S_OK;
+}
 static bool exp_read_wstr(const WCHAR *s, std::u16string &out)
 {
     out.clear();
@@ -450,8 +471,7 @@ public:
     HRESULT WINAPI Windows(IDispatch_ **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER;
-        *o = make_shell_windows_exp();
-        return *o ? S_OK : E_OUTOFMEMORY;
+        return publish_com(o, make_shell_windows_exp());
     }
     HRESULT WINAPI Open(VAR v) override { return run(bstr_of(v), nullptr, nullptr, nullptr, 1); }
     HRESULT WINAPI Explore(VAR v) override { return run(bstr_of(v), nullptr, nullptr, nullptr, 1); }
@@ -648,7 +668,7 @@ class FolderView final : public Obj<FolderView, IShellFolderViewDual3_> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IShellFolderViewDual_, &IID_IShellFolderViewDual2_, &IID_IShellFolderViewDual3_ }); }
     TT_DISPATCH_TYPEINFO(IID_IShellFolderViewDual3_)
-    HRESULT WINAPI get_Application(IDispatch_ **out) override { if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = new (std::nothrow) ShellDispatch(); return *out ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_Application(IDispatch_ **out) override { if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; return publish_com(out, static_cast<IDispatch_ *>(new (std::nothrow) ShellDispatch())); }
     HRESULT WINAPI get_Parent(IDispatch_ **out) override { if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; AddRef(); *out = this; return S_OK; }
     HRESULT WINAPI get_Folder(void **o) override
     {
@@ -667,21 +687,11 @@ public:
     HRESULT WINAPI get_CurrentViewMode(UINT *o) override { if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER; *o = view_mode_; return S_OK; }
     HRESULT WINAPI put_CurrentViewMode(UINT m) override { view_mode_ = m; return S_OK; }
     HRESULT WINAPI SelectItemRelative(int iRelative) override { sel_idx_ += iRelative; if (sel_idx_ < 0) sel_idx_ = 0; return S_OK; }
-    HRESULT WINAPI get_GroupBy(WCHAR **o) override
-    {
-        if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER;
-        *o = exp_alloc_bstr(group_by_);
-        return *o ? S_OK : (group_by_.empty() ? S_FALSE : E_OUTOFMEMORY);
-    }
+    HRESULT WINAPI get_GroupBy(WCHAR **o) override { return exp_poke_bstr_opt(o, group_by_); }
     HRESULT WINAPI put_GroupBy(WCHAR *s) override { return exp_read_wstr(s, group_by_) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI get_FolderFlags(DWORD *o) override { if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER; *o = folder_flags_; return S_OK; }
     HRESULT WINAPI put_FolderFlags(DWORD f) override { folder_flags_ = f; return S_OK; }
-    HRESULT WINAPI get_SortColumns(WCHAR **o) override
-    {
-        if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER;
-        *o = exp_alloc_bstr(sort_cols_);
-        return *o ? S_OK : (sort_cols_.empty() ? S_FALSE : E_OUTOFMEMORY);
-    }
+    HRESULT WINAPI get_SortColumns(WCHAR **o) override { return exp_poke_bstr_opt(o, sort_cols_); }
     HRESULT WINAPI put_SortColumns(WCHAR *s) override { return exp_read_wstr(s, sort_cols_) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI put_IconSize(int s) override { if (s > 0) icon_size_ = s; return S_OK; }
     HRESULT WINAPI get_IconSize(int *o) override { if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER; *o = icon_size_; return S_OK; }
@@ -859,7 +869,7 @@ public:
     }
     HRESULT WINAPI GetControlWindow(UINT, HWND *h) override { if (!h || !tt_mem_writable(h, sizeof *h)) return E_POINTER; *h = nullptr; return E_FAIL; }
     HRESULT WINAPI SendControlMsg(UINT, UINT, WPARAM, LPARAM, LRESULT *r) override { if (r && tt_mem_writable(r, sizeof *r)) *r = 0; return S_OK; }
-    HRESULT WINAPI QueryActiveShellView(IShellView_ **out) override { if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = new (std::nothrow) ShellView(); return *out ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI QueryActiveShellView(IShellView_ **out) override { if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; return publish_com(out, static_cast<IShellView_ *>(new (std::nothrow) ShellView())); }
     HRESULT WINAPI OnViewWindowActive(IShellView_ *) override { return S_OK; }
     HRESULT WINAPI SetToolbarItems(void *, UINT, UINT) override { return S_OK; }
 };
@@ -1420,8 +1430,7 @@ public:
             if (hwnd) *hwnd = (LONG)(LONG_PTR)desktop();
             if (opts & 1 /* SWFO_NEEDDISPATCH */) {
                 if (!out) return E_POINTER;
-                *out = new (std::nothrow) DesktopDispatch();
-                if (!*out) return E_OUTOFMEMORY;
+                return publish_com(out, static_cast<IDispatch_ *>(new (std::nothrow) DesktopDispatch()));
             }
             return S_OK;
         }

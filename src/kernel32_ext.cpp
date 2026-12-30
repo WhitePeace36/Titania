@@ -707,8 +707,8 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
         for (;;) {
             n = gmfn(NULL, dir.data(), (DWORD)dir.size());
             if (!n || n < dir.size()) break;
-            if (dir.size() >= 32768) { n = 0; break; }
-            size_t next = dir.size() * 2;
+            if (dir.size() >= (size_t)UINT32_MAX) { n = 0; break; }
+            size_t next = dir.size() <= (size_t)UINT32_MAX / 2u ? dir.size() * 2u : (size_t)UINT32_MAX;
             if (!tt::try_vec_grow(dir, next)) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
             dir.resize(next);
         }
@@ -737,10 +737,18 @@ static WINAPI DWORD tt_SearchPathA(const char *path, const char *file, const cha
 {
     UINT cp = tt_file_cp();
     WCHAR *p = path ? tt_a2w(path, -1, cp) : NULL, *f = file ? tt_a2w(file, -1, cp) : NULL, *e = ext ? tt_a2w(ext, -1, cp) : NULL, *wp = NULL;
-    std::vector<WCHAR> w(2048);
+    std::vector<WCHAR> w;
+    if (!tt::try_vec_grow(w, 2048)) { free(p); free(f); free(e); return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0); }
+    w.resize(2048);
     DWORD n = tt_SearchPathW(p, f, e, (DWORD)w.size(), w.data(), &wp);
-    if (n >= w.size() && n <= 32768) {
-        w.resize(n + 1);
+    if (n >= w.size()) {
+        size_t need = 0;
+        if (!tt::checked_add((size_t)n, (size_t)1u, &need) || need > (size_t)UINT32_MAX ||
+            !tt::try_vec_grow(w, need)) {
+            free(p); free(f); free(e);
+            return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        }
+        w.resize(need);
         n = tt_SearchPathW(p, f, e, (DWORD)w.size(), w.data(), &wp);
     }
     free(p); free(f); free(e);
