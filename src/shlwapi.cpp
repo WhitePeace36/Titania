@@ -12,6 +12,7 @@
 #include "util/guest_array.h"
 #include "util/sized_read.h"
 #include "util/call_refs.h"
+#include "util/istream_read.h"
 #include "util/peek_len.h"
 #include "util/stream_copy.h"
 #include "util/try_alloc.h"
@@ -1152,10 +1153,11 @@ struct Stream final : IStream_ {
         HRESULT hr = S_OK;
         refs.hold(buf, tt_heap_free);
         while (total < n) {
-            ULONG want = (ULONG)(n - total < CHUNK ? n - total : CHUNK), got = 0, put_ = 0;
+            ULONG want = (ULONG)(n - total < CHUNK ? n - total : CHUNK), got = 0;
             Read(buf, want, &got);
             if (!got) break;
-            { tt::AppCall app; hr = dst->Write(buf, got, &put_); }
+            size_t put_ = 0;
+            hr = tt_istream_write_exact(dst, buf, got, &put_, E_FAIL, false, false);
             total += got;
             written += put_;
             if (hr < 0 || got < want) break;

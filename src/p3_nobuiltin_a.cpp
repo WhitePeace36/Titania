@@ -2637,9 +2637,13 @@ static WINAPI DWORD tt_RegWinStationCreateW(HANDLE hServer, const WCHAR *pwszNam
 {
     std::u16string name;
     if (!read_wstr(pwszName, 256, &name) || name.empty()) return kErrInvalidParameter;
-    if (cbCfg > (1u << 20) || (cbCfg > 0 && (!pCfg || !tt_mem_readable(pCfg, cbCfg)))) return kErrInvalidParameter;
-    std::vector<BYTE> blob(cbCfg);
-    if (cbCfg > 0) memcpy(blob.data(), pCfg, cbCfg);
+    if (cbCfg > 0 && (!pCfg || !tt_mem_readable(pCfg, cbCfg))) return kErrInvalidParameter;
+    std::vector<BYTE> blob;
+    if (cbCfg > 0) {
+        if (!tt::try_vec_grow(blob, cbCfg)) return kErrNotEnoughMemory;
+        blob.resize(cbCfg);
+        if (!tt_peek_copy(blob.data(), pCfg, cbCfg)) return kErrInvalidParameter;
+    }
     auto key = to_lower_w(name);
     tt::ScopedLock lk(g_regapi_lock);
     auto *srv = regapi_resolve_locked(hServer);
@@ -2647,10 +2651,12 @@ static WINAPI DWORD tt_RegWinStationCreateW(HANDLE hServer, const WCHAR *pwszNam
     auto it = srv->winstations.find(key);
     if (!bCreate && it == srv->winstations.end()) return kErrNotFound;
     if (it == srv->winstations.end()) {
+        if (!tt::try_alloc_probe(sizeof(decltype(srv->winstations)::value_type) + 128u))
+            return kErrNotEnoughMemory;
         RegWinStationRec ws;
         ws.name = std::move(name);
         ws.config = std::move(blob);
-        srv->winstations[key] = std::move(ws);
+        srv->winstations.emplace(std::move(key), std::move(ws));
     } else {
         it->second.config = std::move(blob);
     }
@@ -3023,12 +3029,22 @@ static WINAPI DWORD tt_RegUserConfigSet(const WCHAR *pwszServer, const WCHAR *pw
     std::u16string srv_name, user;
     if (pwszServer && !read_wstr(pwszServer, 256, &srv_name)) return kErrInvalidParameter;
     if (!read_wstr(pwszUser, 256, &user) || user.empty()) return kErrInvalidParameter;
-    if (cbCfg == 0 || cbCfg > (1u << 20) || !pCfg || !tt_mem_readable(pCfg, cbCfg)) return kErrInvalidParameter;
-    std::vector<BYTE> blob(cbCfg);
-    memcpy(blob.data(), pCfg, cbCfg);
+    if (cbCfg == 0 || !pCfg || !tt_mem_readable(pCfg, cbCfg)) return kErrInvalidParameter;
+    std::vector<BYTE> blob;
+    if (!tt::try_vec_grow(blob, cbCfg)) return kErrNotEnoughMemory;
+    blob.resize(cbCfg);
+    if (!tt_peek_copy(blob.data(), pCfg, cbCfg)) return kErrInvalidParameter;
+    auto ukey = to_lower_w(user);
     tt::ScopedLock lk(g_regapi_lock);
     auto *srv = regapi_resolve_locked(nullptr);
-    srv->user_configs[to_lower_w(user)] = std::move(blob);
+    auto it = srv->user_configs.find(ukey);
+    if (it != srv->user_configs.end()) {
+        it->second = std::move(blob);
+    } else {
+        if (!tt::try_alloc_probe(sizeof(decltype(srv->user_configs)::value_type) + 128u))
+            return kErrNotEnoughMemory;
+        srv->user_configs.emplace(std::move(ukey), std::move(blob));
+    }
     return kErrSuccess;
 }
 
@@ -3107,7 +3123,7 @@ static WINAPI DWORD tt_RegGetUserConfigFromUserParameters(const WCHAR *pwszParam
 static WINAPI DWORD tt_RegMergeUserConfigWithUserParameters(const void *pCfg, DWORD cbCfg,
                                                              WCHAR *pwszParams, DWORD *pcchParams)
 {
-    if (!pCfg || cbCfg == 0 || cbCfg > (1u << 20) || !tt_mem_readable(pCfg, cbCfg) ||
+    if (!pCfg || cbCfg == 0 || !tt_mem_readable(pCfg, cbCfg) ||
         !pcchParams || !tt_mem_writable(pcchParams, sizeof(DWORD)))
         return kErrInvalidParameter;
     DWORD cap = *pcchParams;
@@ -3149,7 +3165,6 @@ std::unordered_set<void *> g_fe_unlock_ctxs;
 std::map<EdpCredKey, std::u16string> g_edp_creds;
 std::map<std::string, std::u16string> g_edp_containers;
 std::map<std::pair<std::string, DWORD>, std::u16string> g_edp_grants;
-std::list<std::map<std::pair<std::string, DWORD>, std::u16string>::iterator> g_edp_grants_fifo;
 std::map<DWORD, std::vector<BYTE>> g_edp_cred_info;
 std::vector<std::u16string> g_edp_enforced_owners;
 std::vector<std::u16string> g_edp_revoked_owners;
@@ -3830,29 +3845,10 @@ static WINAPI HRESULT tt_EdpAllowFileAccessForProcess(const WCHAR *pwszFile, DWO
     auto it = g_edp_grants.find(gkey);
     if (it != g_edp_grants.end()) {
         it->second = std::move(id);
-    } else if (g_edp_grants.size() >= 4096 && !g_edp_grants_fifo.empty()) {
-        while (g_edp_grants.size() > 4096 && g_edp_grants_fifo.size() > 1) {
-            g_edp_grants.erase(g_edp_grants_fifo.front());
-            g_edp_grants_fifo.pop_front();
-        }
-        auto lit = g_edp_grants_fifo.begin();
-        auto nh = g_edp_grants.extract(*lit);
-        nh.key() = std::move(gkey);
-        nh.mapped() = std::move(id);
-        auto ins = g_edp_grants.insert(std::move(nh));
-        if (ins.inserted) {
-            *lit = ins.position;
-            g_edp_grants_fifo.splice(g_edp_grants_fifo.end(), g_edp_grants_fifo, lit);
-        } else {
-            ins.position->second = std::move(ins.node.mapped());
-            g_edp_grants_fifo.erase(lit);
-        }
     } else {
-        if (!tt::try_alloc_probe(sizeof(decltype(g_edp_grants)::value_type) +
-                                 sizeof(decltype(g_edp_grants_fifo)::value_type) + 192u))
+        if (!tt::try_alloc_probe(sizeof(decltype(g_edp_grants)::value_type) + 128u))
             return E_OUTOFMEMORY;
-        auto ins = g_edp_grants.emplace(std::move(gkey), std::move(id));
-        if (ins.second) g_edp_grants_fifo.push_back(ins.first);
+        g_edp_grants.emplace(std::move(gkey), std::move(id));
     }
     return S_OK;
 }
@@ -4217,7 +4213,6 @@ DWORD g_drm_app_sec = 1000;
 std::u16string g_drm_store_path = u"drmv2.lic";
 std::vector<BYTE> g_drm_app_cert;
 std::map<std::string, DrmLicenseRec> g_drm_licenses;
-std::list<std::map<std::string, DrmLicenseRec>::iterator> g_drm_licenses_fifo;
 std::unordered_map<void *, DrmCryptoObj> g_drm_cryptos;
 
 static bool drm_put_license_locked(std::string kid, DrmLicenseRec rec)
@@ -4227,30 +4222,9 @@ static bool drm_put_license_locked(std::string kid, DrmLicenseRec rec)
         it->second = std::move(rec);
         return true;
     }
-    if (g_drm_licenses.size() >= 4096 && !g_drm_licenses_fifo.empty()) {
-        while (g_drm_licenses.size() > 4096 && g_drm_licenses_fifo.size() > 1) {
-            g_drm_licenses.erase(g_drm_licenses_fifo.front());
-            g_drm_licenses_fifo.pop_front();
-        }
-        auto lit = g_drm_licenses_fifo.begin();
-        auto nh = g_drm_licenses.extract(*lit);
-        nh.key() = std::move(kid);
-        nh.mapped() = std::move(rec);
-        auto ins = g_drm_licenses.insert(std::move(nh));
-        if (ins.inserted) {
-            *lit = ins.position;
-            g_drm_licenses_fifo.splice(g_drm_licenses_fifo.end(), g_drm_licenses_fifo, lit);
-        } else {
-            ins.position->second = std::move(ins.node.mapped());
-            g_drm_licenses_fifo.erase(lit);
-        }
-        return true;
-    }
-    if (!tt::try_alloc_probe(sizeof(decltype(g_drm_licenses)::value_type) +
-                             sizeof(decltype(g_drm_licenses_fifo)::value_type) + 192u))
+    if (!tt::try_alloc_probe(sizeof(decltype(g_drm_licenses)::value_type) + 128u))
         return false;
-    auto ins = g_drm_licenses.emplace(std::move(kid), std::move(rec));
-    if (ins.second) g_drm_licenses_fifo.push_back(ins.first);
+    g_drm_licenses.emplace(std::move(kid), std::move(rec));
     return true;
 }
 
@@ -4261,6 +4235,23 @@ static uint32_t drm_fnv1a(const void *p, size_t n)
 {
     uint32_t h = tt_fnv1a_32(p, n);
     return h ? h : 0xA5A55A5Au;
+}
+
+static bool drm_fnv1a_guest(const BYTE *src, DWORD len, uint32_t *out)
+{
+    uint32_t h = 2166136261u;
+    BYTE chunk[4096];
+    for (DWORD off = 0; off < len; ) {
+        DWORD take = std::min<DWORD>(len - off, sizeof chunk);
+        if (!tt_peek_copy(chunk, src + off, take)) return false;
+        for (DWORD i = 0; i < take; i++) {
+            h ^= chunk[i];
+            h *= 16777619u;
+        }
+        off += take;
+    }
+    *out = h ? h : 0xA5A55A5Au;
+    return true;
 }
 
 static void drm_xor_stream(BYTE *dst, const BYTE *src, DWORD len, uint32_t seed)
@@ -4345,12 +4336,14 @@ static WINAPI HRESULT tt_GetPMLicenseSize(const char *pszKeyId, DWORD *pcbSize)
 static WINAPI HRESULT tt_CreatePMLicense(const char *pszKeyId, const BYTE *pbData, DWORD cbData)
 {
     std::string kid;
-    if (!read_cstr(pszKeyId, 256, &kid) || kid.empty() || cbData == 0 || cbData > (1u << 20) ||
+    if (!read_cstr(pszKeyId, 256, &kid) || kid.empty() || cbData == 0 ||
         !pbData || !tt_mem_readable(pbData, cbData))
         return E_INVALIDARG;
     DrmLicenseRec rec;
     rec.key_id = kid;
-    rec.data.assign(pbData, pbData + cbData);
+    if (!tt::try_vec_grow(rec.data, cbData)) return E_OUTOFMEMORY;
+    rec.data.resize(cbData);
+    if (!tt_peek_copy(rec.data.data(), pbData, cbData)) return E_INVALIDARG;
     tt::ScopedLock lk(g_drm_lock);
     return drm_put_license_locked(std::move(kid), std::move(rec)) ? S_OK : E_OUTOFMEMORY;
 }
@@ -4362,10 +4355,14 @@ static WINAPI HRESULT tt_GenerateNewLicense(const char *pszKeyId, const BYTE *pb
     if (!read_cstr(pszKeyId, 256, &kid) || kid.empty() ||
         !pcbLicOut || !tt_mem_writable(pcbLicOut, sizeof(DWORD)))
         return E_INVALIDARG;
-    if (cbSeed > 4096u || (cbSeed > 0 && (!pbSeed || !tt_mem_readable(pbSeed, cbSeed))))
+    if (cbSeed > 0 && (!pbSeed || !tt_mem_readable(pbSeed, cbSeed)))
         return E_INVALIDARG;
     uint32_t h = drm_fnv1a(kid.data(), kid.size());
-    if (cbSeed > 0) h ^= drm_fnv1a(pbSeed, cbSeed);
+    if (cbSeed > 0) {
+        uint32_t sh = 0;
+        if (!drm_fnv1a_guest(pbSeed, cbSeed, &sh)) return E_INVALIDARG;
+        h ^= sh;
+    }
     std::string xml = "<LIC><KID>" + kid + "</KID><SIG>" + std::to_string(h) + "</SIG></LIC>";
     DrmLicenseRec rec;
     rec.key_id = kid;
@@ -4398,17 +4395,24 @@ static WINAPI HRESULT tt_RequestLicense(const char *pszHeader, char *pszChalleng
 
 static WINAPI HRESULT tt_ProcessResponse(const BYTE *pbResponse, DWORD cbResponse, DWORD *pdwResult)
 {
-    if (!pbResponse || cbResponse == 0 || cbResponse > (1u << 20) || !tt_mem_readable(pbResponse, cbResponse))
+    if (!pbResponse || cbResponse == 0 || !tt_mem_readable(pbResponse, cbResponse))
         return E_INVALIDARG;
     if (pdwResult && !tt_mem_writable(pdwResult, sizeof(DWORD))) return E_INVALIDARG;
-    std::string resp(reinterpret_cast<const char *>(pbResponse), cbResponse);
+    std::string resp;
+    if (!tt::try_str_reset_resize(resp, cbResponse)) return E_OUTOFMEMORY;
+    if (!tt_peek_copy(resp.data(), pbResponse, cbResponse)) return E_INVALIDARG;
     std::string kid = "response_" + std::to_string(drm_fnv1a(resp.data(), resp.size()));
     size_t a = resp.find("<KID>"), b = resp.find("</KID>");
-    if (a != std::string::npos && b != std::string::npos && b > a + 5)
-        kid = resp.substr(a + 5, b - (a + 5));
+    if (a != std::string::npos && b != std::string::npos && b > a + 5) {
+        size_t klen = b - (a + 5);
+        if (!tt::try_str_reset_resize(kid, klen)) return E_OUTOFMEMORY;
+        memcpy(kid.data(), resp.data() + a + 5, klen);
+    }
     DrmLicenseRec rec;
+    if (!tt::try_str_reserve(rec.key_id, kid.size()) || !tt::try_vec_grow(rec.data, cbResponse))
+        return E_OUTOFMEMORY;
     rec.key_id = kid;
-    rec.data.assign(pbResponse, pbResponse + cbResponse);
+    rec.data.assign(resp.begin(), resp.end());
     {
         tt::ScopedLock lk(g_drm_lock);
         if (!drm_put_license_locked(std::move(kid), std::move(rec))) return E_OUTOFMEMORY;

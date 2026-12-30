@@ -3224,9 +3224,15 @@ static WINAPI int tt_ASN1BERDecDouble(ASN1decoding_t dec, ASN1uint32_t tag, doub
         return 1;
     }
     /* Decimal ISO 6093 NR1/NR2/NR3 */
-    if (hdr < 1 || hdr > 3 || len > 128) return dec_fail(dec, ASN1_ERR_BADREAL_);
-    char buf[130];
+    if (hdr < 1 || hdr > 3) return dec_fail(dec, ASN1_ERR_BADREAL_);
+    char sbo[130];
+    tt::TryBuf dyn;
     size_t slen = len - 1u;
+    char *buf = sbo;
+    if (slen >= sizeof(sbo)) {
+        if (!dyn.resize(slen + 1u)) return dec_fail(dec, ASN1_ERR_MEMORY_);
+        buf = dyn.data();
+    }
     for (size_t i = 0; i < slen; i++) {
         char c = (char)p[1 + i];
         if (c == '\0') return dec_fail(dec, ASN1_ERR_BADREAL_);

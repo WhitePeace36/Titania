@@ -16,6 +16,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/random.h"
 #include "util/call_refs.h"
 #include "util/stream_copy.h"
@@ -4861,8 +4862,7 @@ struct MapiTnefImpl final : ITnef_ {
             uint16_t csum = 0;
             for (int i = 15; i < 23; i++) csum = (uint16_t)(csum + hdr[i]);
             memcpy(hdr + 23, &csum, 2);
-            ULONG wr = 0;
-            { tt::AppCall app; stream_->Write(hdr, (ULONG)sizeof(hdr), &wr); }
+            (void)tt_istream_write_exact(stream_.get(), hdr, sizeof(hdr));
         }
         if (lpKey) (void)tt_probe_poke_copy(lpKey, &k_out, sizeof(k_out));
         undo.end();
@@ -6235,37 +6235,31 @@ static WINAPI HRESULT tt_GetTnefStreamCodepage(void *lpStream, ULONG *lpulCodepa
     if (lpulSubCodepage && !tt_mem_writable(lpulSubCodepage, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER;
     *lpulCodepage = 0;
     if (lpulSubCodepage) *lpulSubCodepage = 0;
-    IStream_ *s = (IStream_ *)lpStream;
     BYTE hdr[6] = {};
-    ULONG got = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = s->Read(hdr, 6, &got); }
-    if (FAILED(hr) || got < 6) return MAPI_E_CORRUPT_DATA;
+    if (FAILED(tt_istream_read_exact(lpStream, hdr, 6, nullptr, MAPI_E_CORRUPT_DATA)))
+        return MAPI_E_CORRUPT_DATA;
     uint32_t sig = 0;
     memcpy(&sig, hdr, 4);
     if (sig != 0x223E9F78u) return MAPI_E_CORRUPT_DATA;
     ULONG cp = 1252, sub = 0;
-    for (int iter = 0; iter < 128; iter++) {
+    for (;;) {
         BYTE ah[9] = {};
-        ULONG ag = 0;
-        { tt::AppCall app; hr = s->Read(ah, 9, &ag); }
-        if (FAILED(hr) || ag < 9) break;
+        if (FAILED(tt_istream_read_exact(lpStream, ah, 9, nullptr, E_FAIL))) break;
         uint32_t att_id = 0, att_len = 0;
         memcpy(&att_id, ah + 1, 4);
         memcpy(&att_len, ah + 5, 4);
         if (att_id == 0x00069007u && att_len >= 4) { /* attOemCodepage */
             BYTE payload[8] = {};
-            ULONG rd = 0;
-            ULONG want = att_len >= 8 ? 8 : 4;
-            { tt::AppCall app; hr = s->Read(payload, want, &rd); }
+            size_t rd = 0;
+            size_t want = att_len >= 8 ? 8 : 4;
+            HRESULT hr = tt_istream_read_exact(lpStream, payload, want, &rd, S_OK);
             if (SUCCEEDED(hr) && rd >= 4) {
                 memcpy(&cp, payload, 4);
                 if (rd >= 8) memcpy(&sub, payload + 4, 4);
             }
             break;
         }
-        { tt::AppCall app; hr = s->Seek((LONGLONG)att_len + 2, 1 /* STREAM_SEEK_CUR */, nullptr); }
-        if (FAILED(hr)) break;
+        if (FAILED(tt_istream_seek(lpStream, (int64_t)att_len + 2, 1 /* STREAM_SEEK_CUR */))) break;
     }
     if (!tt_poke(lpulCodepage, cp)) return MAPI_E_INVALID_PARAMETER;
     if (lpulSubCodepage && !tt_poke(lpulSubCodepage, sub)) return MAPI_E_INVALID_PARAMETER;

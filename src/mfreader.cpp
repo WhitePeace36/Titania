@@ -2359,7 +2359,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
         bool got_started = false;
         DWORD got_streams = 0;
         HRESULT err_hr = S_OK;
-        for (int iter = 0; iter < 128; iter++) {
+        for (;;) {
             DWORD eflags = (got_started && got_streams >= want_streams) ? 1u /* MF_EVENT_FLAG_NO_WAIT */ : 0u;
             IMFMediaEvent_ *ev = nullptr;
             HRESULT ehr;
@@ -3371,7 +3371,7 @@ public:
             if (stream_flags) *stream_flags = RF_ERROR;
             return hr;
         }
-        for (int iter = 0; iter < 64; iter++) {
+        for (;;) {
             IMFMediaEvent_ *ev = nullptr;
             { tt::AppCall app; hr = sb->ptr->GetEvent(0, &ev); }
             if (hr < 0 || !ev) break;

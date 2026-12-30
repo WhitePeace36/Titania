@@ -2288,7 +2288,15 @@ public:
     LONGLONG silence_ = 0;   /* before the sample that is due: it follows a gap */
     tt::ComBox<tt_wasapi::ISimpleAudioVolume> vol_;
     tt::ComBox<tt_wasapi::IAudioSessionControl> sess_ctl_;
-    float chan_[32];
+    std::vector<float> chan_;
+    float chan_vol_locked(UINT i) const { return i < chan_.size() ? chan_[i] : 1.0f; }
+    bool ensure_chan_locked(UINT n)
+    {
+        if (chan_.size() >= n) return true;
+        if (!tt::try_vec_grow(chan_, n)) return false;
+        chan_.resize(n, 1.0f);
+        return true;
+    }
     bool in_float_ = true; UINT in_bits_ = 32;
     tt::ComBox<IMFMediaType_> cached_type_;
     std::vector<float> tmp_;
@@ -2375,7 +2383,7 @@ public:
         rebase_at_limit_locked();
         rendered_end_ = end;
     }
-    AudioRenderer() { for (auto &c : chan_) c = 1.0f; }
+    AudioRenderer() = default;
     ~AudioRenderer()
     {
         IAudioClient_ *cl = nullptr;
@@ -2437,7 +2445,9 @@ public:
             if (mf->wFormatTag == 0xFFFE) mask_ = ((WAVEFORMATEXTENSIBLE_ *)mf)->dwChannelMask;
             tt_CoTaskMemFree(mf);
         }
-        if (channels_ > 32) channels_ = 32;
+        /* WAVEFORMATEX::nBlockAlign is 16-bit (4 * channels <= UINT16_MAX). */
+        if (channels_ > 16383u) channels_ = 16383u;
+        if (!ensure_chan_locked(channels_)) return E_OUTOFMEMORY;
         WAVEFORMATEXTENSIBLE_ f = {};
         f.Format.wFormatTag = 0xFFFE; f.Format.nChannels = (WORD)channels_; f.Format.nSamplesPerSec = rate_; f.Format.wBitsPerSample = 32;
         f.Format.nBlockAlign = (WORD)(4 * channels_); f.Format.nAvgBytesPerSec = rate_ * 4 * channels_; f.Format.cbSize = 22;
@@ -2684,8 +2694,16 @@ public:
                             else {
                                 if (n) {
                                     /* Peek guest sample bytes without AppCall so tt_nosuspend stays intact across lock_ and GetBuffer/ReleaseBuffer. */
-                                    alignas(16) uint8_t raw[4096];
-                                    const UINT chunk_frames = std::max<UINT>(1u, (UINT)(sizeof(raw) / bpf));
+                                    alignas(16) uint8_t raw_sbo[4096];
+                                    tt::TryBuf raw_dyn;
+                                    uint8_t *raw = raw_sbo;
+                                    size_t raw_cap = sizeof(raw_sbo);
+                                    if (bpf > raw_cap) {
+                                        if (!raw_dyn.resize(bpf)) { render_->ReleaseBuffer(0, 0); stop = true; break; }
+                                        raw = raw_dyn.bytes();
+                                        raw_cap = bpf;
+                                    }
+                                    const UINT chunk_frames = std::max<UINT>(1u, (UINT)(raw_cap / bpf));
                                     float *o = (float *)dst;
                                     bool copy_ok = true;
                                     for (UINT off = 0; off < n; ) {
@@ -2698,12 +2716,12 @@ public:
                                             const float *srcf = (const float *)raw;
                                             for (UINT i = 0; i < take; i++)
                                                 for (UINT c = 0; c < channels_; c++)
-                                                    o[(size_t)(off + i) * channels_ + c] = srcf[(size_t)i * channels_ + c] * chan_[c];
+                                                    o[(size_t)(off + i) * channels_ + c] = srcf[(size_t)i * channels_ + c] * chan_vol_locked(c);
                                         } else {
                                             const int16_t *srcs = (const int16_t *)raw;
                                             for (UINT i = 0; i < take; i++)
                                                 for (UINT c = 0; c < channels_; c++)
-                                                    o[(size_t)(off + i) * channels_ + c] = (srcs[(size_t)i * channels_ + c] / 32768.0f) * chan_[c];
+                                                    o[(size_t)(off + i) * channels_ + c] = (srcs[(size_t)i * channels_ + c] / 32768.0f) * chan_vol_locked(c);
                                         }
                                         off += take;
                                     }
@@ -3020,44 +3038,66 @@ public:
     HRESULT WINAPI GetChannelCount(UINT *n) override { if (!n) return E_POINTER; *n = r->channels_; return S_OK; }
     HRESULT WINAPI SetChannelVolume(UINT i, float v) override
     {
-        if (i >= r->channels_ || !(v >= 0.0f && v <= 1.0f)) return E_INVALIDARG;
+        if (!(v >= 0.0f && v <= 1.0f)) return E_INVALIDARG;
         tt::ScopedLock l(r->lock_);
+        if (i >= r->channels_) return E_INVALIDARG;
+        if (!r->ensure_chan_locked(r->channels_)) return E_OUTOFMEMORY;
         r->chan_[i] = v;
         return S_OK;
     }
     HRESULT WINAPI GetChannelVolume(UINT i, float *v) override
     {
         if (!v) return E_POINTER;
-        if (i >= r->channels_) return E_INVALIDARG;
         float val;
-        { tt::ScopedLock l(r->lock_); val = r->chan_[i]; }
-        *v = val;
-        return S_OK;
+        {
+            tt::ScopedLock l(r->lock_);
+            if (i >= r->channels_) return E_INVALIDARG;
+            val = r->chan_vol_locked(i);
+        }
+        return tt_poke_copy(v, &val, sizeof val) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetAllVolumes(UINT n, const float *v) override
     {
         if (!v) return E_POINTER;
-        if (n != r->channels_ || n > 32) return E_INVALIDARG;
-        float tmp[32];
+        if (n != r->channels_) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(float), &bytes)) return E_INVALIDARG;
+        float sbo[32];
+        tt::TryBuf dyn;
+        float *tmp = sbo;
+        if (n > 32) {
+            if (!dyn.resize(bytes)) return E_OUTOFMEMORY;
+            tmp = reinterpret_cast<float *>(dyn.data());
+        }
+        if (bytes && !tt_probe_peek_copy(tmp, v, bytes)) return E_POINTER;
         for (UINT i = 0; i < n; i++) {
-            tmp[i] = v[i];
             if (!(tmp[i] >= 0.0f && tmp[i] <= 1.0f)) return E_INVALIDARG;
         }
         tt::ScopedLock l(r->lock_);
+        if (n != r->channels_) return E_INVALIDARG;
+        if (!r->ensure_chan_locked(n)) return E_OUTOFMEMORY;
         for (UINT i = 0; i < n; i++) r->chan_[i] = tmp[i];
         return S_OK;
     }
     HRESULT WINAPI GetAllVolumes(UINT n, float *v) override
     {
         if (!v) return E_POINTER;
-        if (n != r->channels_ || n > 32) return E_INVALIDARG;
-        float tmp[32];
+        if (n != r->channels_) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(float), &bytes)) return E_INVALIDARG;
+        float sbo[32];
+        tt::TryBuf dyn;
+        float *tmp = sbo;
+        if (n > 32) {
+            if (!dyn.resize(bytes)) return E_OUTOFMEMORY;
+            tmp = reinterpret_cast<float *>(dyn.data());
+        }
         {
             tt::ScopedLock l(r->lock_);
-            for (UINT i = 0; i < n; i++) tmp[i] = r->chan_[i];
+            if (n != r->channels_) return E_INVALIDARG;
+            for (UINT i = 0; i < n; i++) tmp[i] = r->chan_vol_locked(i);
         }
-        for (UINT i = 0; i < n; i++) v[i] = tmp[i];
-        return S_OK;
+        return (!bytes || tt_probe_poke_copy(v, tmp, bytes)) ? S_OK : E_POINTER;
     }
 };
 HRESULT AudioRenderer::service(const GUID &service, const GUID &iid, void **out)

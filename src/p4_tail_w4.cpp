@@ -4497,22 +4497,33 @@ public:
             if ((n >= 4 && raw->compare(n - 4, 4, "\r\n\r\n") == 0) ||
                 (n >= 2 && raw->compare(n - 2, 2, "\n\n") == 0)) break;
         }
-        tt::ScopedLock lk(mu_);
-        rows_.clear();
+        std::vector<Row_> next_rows;
         size_t p = 0;
         while (p < raw->size()) {
             size_t eol = raw->find('\n', p);
             if (eol == std::string::npos) eol = raw->size();
-            std::string line = raw->substr(p, eol - p);
-            if (!line.empty() && line.back() == '\r') line.pop_back();
+            size_t len = eol - p;
+            if (len > 0 && (*raw)[p + len - 1u] == '\r') len--;
+            std::string_view line(raw->data() + p, len);
             p = eol + 1u;
             size_t col = line.find(':');
-            if (col == std::string::npos) continue;
-            std::string nm = line.substr(0, col);
+            if (col == std::string_view::npos) continue;
+            std::string_view nm = line.substr(0, col);
             size_t vs = col + 1u;
             while (vs < line.size() && (line[vs] == ' ' || line[vs] == '\t')) vs++;
-            rows_.push_back({ next_id_++, nm, line.substr(vs) });
+            std::string_view val = line.substr(vs);
+            Row_ r{ 0, {}, {} };
+            if (!tt::try_str_reserve(r.name, nm.size()) ||
+                !tt::try_str_reserve(r.data, val.size()) ||
+                !tt::try_vec_grow(next_rows, next_rows.size() + 1u))
+                return E_OUTOFMEMORY;
+            r.name.assign(nm.data(), nm.size());
+            r.data.assign(val.data(), val.size());
+            next_rows.push_back(std::move(r));
         }
+        tt::ScopedLock lk(mu_);
+        for (auto &r : next_rows) r.id = next_id_++;
+        rows_.swap(next_rows);
         dirty_ = false;
         return S_OK;
     }

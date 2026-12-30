@@ -394,13 +394,12 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
     auto *init = new (std::nothrow) AsyncInit();
     if (!init) return E_OUTOFMEMORY;
     tt::UnwindUndo init_undo(init, [](void *p) { delete static_cast<AsyncInit *>(p); });
-    while (init->path.size() < 4096) {
-        WCHAR ch = 0;
-        if (!tt_peek_copy(&ch, path + init->path.size(), sizeof(ch))) { init_undo.end(); delete init; return E_POINTER; }
-        if (!ch) break;
-        init->path.push_back((char16_t)ch);
+    tt_probe_str_status pst = tt_peek_cstr_u16(path, init->path, SIZE_MAX, true);
+    if (pst != TT_PROBE_STR_OK) {
+        init_undo.end();
+        delete init;
+        return pst == TT_PROBE_STR_OOM ? E_OUTOFMEMORY : E_POINTER;
     }
-    if (init->path.size() == 4096) { init_undo.end(); delete init; return E_INVALIDARG; }
     if (!tt_probe_com_slots(handler, { 1, 2, 3 }, false)) { init_undo.end(); delete init; return E_POINTER; }
     GUID iid_copy = {};
     if (!tt_peek_copy(&iid_copy, iid, sizeof(iid_copy))) { init_undo.end(); delete init; return E_POINTER; }

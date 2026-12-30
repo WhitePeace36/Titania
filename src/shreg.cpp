@@ -91,7 +91,7 @@ bool us_register(USKey *k)
 {
     tt::ScopedLock l(us_table_lock);
     if (!us_live) us_live = new (std::nothrow) std::unordered_set<USKey *>();
-    if (!us_live) return false;
+    if (!us_live || !tt::try_hash_insert_probe(*us_live)) return false;
     us_live->insert(k);
     return true;
 }

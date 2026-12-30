@@ -2139,17 +2139,33 @@ bool tt_ws2::oob_drain_kernel_locked(tt_sock *s, int fd)
     for (int lim = 0; lim < 16; lim++) {
         pollfd pf = { fd, POLLPRI, 0 };
         if (poll(&pf, 1, 0) <= 0 || !(pf.revents & POLLPRI)) break;
+        bool need_ghost = (s->oob_urg_in_skb && s->oob_urg_pos > 0);
+        if (!s->oob_q.p) {
+            if (!tt::try_alloc_probe(sizeof(std::deque<uint8_t>) + 1024u)) break;
+            s->oob_q.p.reset(new (std::nothrow) std::deque<uint8_t>());
+            if (!s->oob_q.p) break;
+        }
+        if (need_ghost && !s->oob_ghost_offsets.p) {
+            if (!tt::try_alloc_probe(sizeof(std::deque<size_t>) + 1024u)) break;
+            s->oob_ghost_offsets.p.reset(new (std::nothrow) std::deque<size_t>());
+            if (!s->oob_ghost_offsets.p) break;
+        }
+        size_t need_q = 0, need_g = 0, need_total = 0;
+        if (!tt::deque_push_probe_bytes(*s->oob_q.p, 1u, &need_q) ||
+            (need_ghost && !tt::deque_push_probe_bytes(*s->oob_ghost_offsets.p, 1u, &need_g)) ||
+            !tt::checked_add(need_q, need_g, &need_total) ||
+            !tt::try_alloc_probe(need_total))
+            break;
         char ob = 0;
         ssize_t rr;
         do { rr = recv(fd, &ob, 1, MSG_OOB | MSG_DONTWAIT); } while (rr < 0 && errno == EINTR);
         if (rr != 1) break;
-        if (s->oob_q.size() >= 4096) break;
-        if (s->oob_urg_in_skb && s->oob_urg_pos > 0 && s->oob_ghost_offsets.size() < 4096) {
+        if (need_ghost) {
             /* Linux overwrote its single urg_seq slot while unread normal bytes preceded the prior
              * drained urgent byte, turning it into a ghost normal byte at offset oob_urg_pos;
              * record it so FIONREAD and normal recv skip it. (When oob_urg_pos == 0 Linux already
              * advanced copied_seq past it.) */
-            s->oob_ghost_offsets.push_back((size_t)s->oob_urg_pos);
+            s->oob_ghost_offsets.p->push_back((size_t)s->oob_urg_pos);
         }
         int av = 0;
         if (ioctl(fd, FIONREAD, &av) < 0 || av < 0) av = 0;
@@ -2157,7 +2173,7 @@ bool tt_ws2::oob_drain_kernel_locked(tt_sock *s, int fd)
         s->oob_urg_pos = (av > (int)ng) ? (av - (int)ng) : 0;
         s->oob_urg_in_skb = true;
         __atomic_store_n(&s->oob_consumed, true, __ATOMIC_RELEASE);
-        if (!s->oob_q.push_back((uint8_t)ob)) break;
+        s->oob_q.p->push_back((uint8_t)ob);
         __atomic_store_n(&s->oob_q_len, (uint32_t)s->oob_q.size(), __ATOMIC_RELEASE);
         got_any = true;
     }

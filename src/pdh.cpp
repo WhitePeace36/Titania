@@ -2035,26 +2035,41 @@ void commit_collect_locked(query *q, const std::vector<collect_result> &results)
         counter *c = as_counter_locked(res.c);
         if (!c || c->id != res.counter_id || c->q != q) continue;
         if (res.is_wildcard_inst) {
-            std::unordered_map<std::string, inst_sample> prev_map;
-            for (auto &old : c->instances) prev_map[old.name] = old;
+            std::unordered_map<std::string_view, size_t> prev_idx;
+            bool ok = true;
+            for (size_t i = 0; i < c->instances.size(); i++) {
+                std::string_view nm = c->instances[i].name;
+                if (prev_idx.find(nm) == prev_idx.end() && !tt::try_hash_insert_probe(prev_idx)) {
+                    ok = false;
+                    break;
+                }
+                prev_idx[nm] = i;
+            }
+            if (!ok) continue;
             std::vector<inst_sample> updated;
             if (!tt::try_vec_grow(updated, res.wild_samples.size())) continue;
             for (const auto &pr : res.wild_samples) {
                 inst_sample is;
-                auto it = prev_map.find(pr.first);
-                if (it != prev_map.end()) is = it->second;
-                else is.name = pr.first;
-                is.prev = is.cur;
+                if (!tt::try_str_reserve(is.name, pr.first.size())) { ok = false; break; }
+                auto it = prev_idx.find(pr.first);
+                if (it != prev_idx.end()) {
+                    const inst_sample &old = c->instances[it->second];
+                    is.prev = old.cur;
+                    is.samples = old.samples;
+                }
+                is.name.assign(pr.first.data(), pr.first.size());
                 is.cur = pr.second;
                 is.samples++;
                 updated.push_back(std::move(is));
             }
-            c->instances = std::move(updated);
+            if (ok) c->instances = std::move(updated);
         } else {
             if (c->instances.empty()) {
-                if (!tt::try_vec_grow(c->instances, 1)) continue;
                 inst_sample is;
-                is.name = res.inst_name;
+                if (!tt::try_str_reserve(is.name, res.inst_name.size()) ||
+                    !tt::try_vec_grow(c->instances, 1))
+                    continue;
+                is.name.assign(res.inst_name.data(), res.inst_name.size());
                 c->instances.push_back(std::move(is));
             }
             inst_sample &is = c->instances[0];
@@ -2068,44 +2083,47 @@ void commit_collect_locked(query *q, const std::vector<collect_result> &results)
 void *bg_collect_thread_fn(void *arg)
 {
     query *q = (query *)arg;
-    pthread_mutex_lock(&pdh_lock);
-    while (!q->stop_bg) {
-        if (q->bg_interval_sec == 0) {
-            pthread_cond_wait(&q->bg_cond, &pdh_lock);
-            continue;
-        }
-        uint64_t gen = q->bg_gen;
-        struct timespec ts = {};
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        DWORD secs = std::min<DWORD>(q->bg_interval_sec, 86400u);
-        ts.tv_sec += (time_t)secs;
-        int rc = 0;
-        while (!q->stop_bg && q->bg_interval_sec != 0 && q->bg_gen == gen) {
-            rc = pthread_cond_clockwait(&q->bg_cond, &pdh_lock, CLOCK_MONOTONIC, &ts);
-            if (rc == ETIMEDOUT) break;
-        }
-        if (rc != ETIMEDOUT || q->stop_bg || q->bg_interval_sec == 0 || q->bg_gen != gen) continue;
+    for (;;) {
         std::vector<collect_job> jobs;
-        PDH_STATUS st = snapshot_query_locked(q, jobs);
-        pthread_mutex_unlock(&pdh_lock);
+        PDH_STATUS st = PDH_CSTATUS_VALID_DATA_;
+        {
+            tt::ScopedLock l(pdh_lock);
+            if (q->stop_bg) break;
+            if (q->bg_interval_sec == 0) {
+                pthread_cond_wait(&q->bg_cond, &pdh_lock);
+                continue;
+            }
+            uint64_t gen = q->bg_gen;
+            struct timespec ts = {};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            DWORD secs = std::min<DWORD>(q->bg_interval_sec, 86400u);
+            ts.tv_sec += (time_t)secs;
+            int rc = 0;
+            while (!q->stop_bg && q->bg_interval_sec != 0 && q->bg_gen == gen) {
+                rc = pthread_cond_clockwait(&q->bg_cond, &pdh_lock, CLOCK_MONOTONIC, &ts);
+                if (rc == ETIMEDOUT) break;
+            }
+            if (rc != ETIMEDOUT || q->stop_bg || q->bg_interval_sec == 0 || q->bg_gen != gen) continue;
+            st = snapshot_query_locked(q, jobs);
+        }
 
         std::vector<collect_result> results;
         if (st == PDH_CSTATUS_VALID_DATA_)
             st = run_collect_jobs(jobs, results, nullptr);
 
-        pthread_mutex_lock(&pdh_lock);
-        if (q->stop_bg) break;
-        if (st == PDH_CSTATUS_VALID_DATA_) commit_collect_locked(q, results);
-        tt_object *ev = q->bg_event_obj;
-        if (ev) __atomic_add_fetch(&ev->refs, 1, __ATOMIC_RELAXED);
-        pthread_mutex_unlock(&pdh_lock);
+        tt_object *ev = nullptr;
+        {
+            tt::ScopedLock l(pdh_lock);
+            if (q->stop_bg) break;
+            if (st == PDH_CSTATUS_VALID_DATA_) commit_collect_locked(q, results);
+            ev = q->bg_event_obj;
+            if (ev) __atomic_add_fetch(&ev->refs, 1, __ATOMIC_RELAXED);
+        }
         if (ev) {
             tt_event_set(ev);
             tt_object_release(ev);
         }
-        pthread_mutex_lock(&pdh_lock);
     }
-    pthread_mutex_unlock(&pdh_lock);
     return nullptr;
 }
 

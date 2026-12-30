@@ -15817,7 +15817,7 @@ public:
         constexpr DWORD DMO_OUTPUT_DATA_BUFFERF_TIME_       = 0x00000002u;
         constexpr DWORD DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH_ = 0x00000004u;
         constexpr DWORD DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE_ = 0x01000000u;
-        for (int iter = 0; iter < 64; ++iter) {
+        for (;;) {
             if (HRESULT ghr = gate(gen, false); ghr != S_OK) return ghr;
             size_t samples_bytes = 0, bufs_bytes = 0;
             if (!tt::checked_mul((size_t)nout, sizeof(IMediaSample_ *), &samples_bytes) ||
@@ -15879,7 +15879,7 @@ public:
                 });
             }
 
-            bool more = false;
+            bool more = false, produced = false;
             HRESULT deliver_hr = S_OK;
             if (po_hr >= 0) {
                 for (DWORD i = 0; i < nout; ++i) {
@@ -15887,6 +15887,7 @@ public:
                     if (bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE_) more = true;
                     DWORD out_len = wrappers[i]->length();
                     if (out_len == 0) continue;
+                    produced = true;
                     if (tt_probe_com_slots(samples[i], { 6, 8, 12 })) {
                         tt::AppCall app;
                         samples[i]->SetActualDataLength((LONG)out_len);
@@ -15909,7 +15910,7 @@ public:
                 }
             }
             if (deliver_hr != S_OK) return deliver_hr;
-            if (po_hr < 0 || !more) break;
+            if (po_hr != S_OK || !more || !produced) break;
         }
         return S_OK;
     }

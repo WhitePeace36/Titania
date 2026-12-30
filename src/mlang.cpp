@@ -1325,6 +1325,8 @@ static HRESULT impl_map_font_common(HDC hdc, DWORD dwCodePages, HFONT hSrcFont, 
     if (!nf) return E_FAIL;
 
     std::vector<HFONT> evict;
+    HFONT drop_nf = nullptr;
+    bool oom = false;
     {
         tt::ScopedLock l(g_font_lock);
         /* Re-check in case another thread raced and cached the same mapping. */
@@ -1339,34 +1341,43 @@ static HRESULT impl_map_font_common(HDC hdc, DWORD dwCodePages, HFONT hSrcFont, 
                 entry.src_lf.lfOrientation == lf.lfOrientation) {
                 entry.refs++;
                 hit = entry.hfont;
-                evict.push_back(nf);
+                drop_nf = nf;
                 break;
             }
         }
         if (!hit) {
             size_t zero_refs = 0;
             for (const auto &entry : g_font_cache) if (entry.refs == 0) zero_refs++;
-            while (zero_refs >= MAX_ZERO_REF_FONTS) {
-                bool removed = false;
-                for (size_t i = 0; i < g_font_cache.size(); i++) {
-                    if (g_font_cache[i].refs == 0) {
-                        evict.push_back(g_font_cache[i].hfont);
-                        g_font_cache.erase(g_font_cache.begin() + (ptrdiff_t)i);
-                        zero_refs--;
-                        removed = true;
-                        break;
+            size_t to_evict = zero_refs >= MAX_ZERO_REF_FONTS ? (zero_refs - MAX_ZERO_REF_FONTS + 1u) : 0u;
+            if ((to_evict && !tt::try_vec_grow(evict, to_evict)) ||
+                (!to_evict && !tt::try_vec_grow(g_font_cache, g_font_cache.size() + 1u))) {
+                drop_nf = nf;
+                oom = true;
+            } else {
+                while (zero_refs >= MAX_ZERO_REF_FONTS) {
+                    bool removed = false;
+                    for (size_t i = 0; i < g_font_cache.size(); i++) {
+                        if (g_font_cache[i].refs == 0) {
+                            evict.push_back(g_font_cache[i].hfont);
+                            g_font_cache.erase(g_font_cache.begin() + (ptrdiff_t)i);
+                            zero_refs--;
+                            removed = true;
+                            break;
+                        }
                     }
+                    if (!removed) break;
                 }
-                if (!removed) break;
+                g_font_cache.push_back({ lf, chosen->bit, nf, 1 });
+                hit = nf;
             }
-            g_font_cache.push_back({ lf, chosen->bit, nf, 1 });
-            hit = nf;
         }
     }
-    if (!evict.empty()) {
+    if (drop_nf || !evict.empty()) {
         auto del = gdi<BOOL (WINAPI *)(HGDIOBJ)>("DeleteObject");
+        if (drop_nf) del(drop_nf);
         for (HFONT f : evict) del(f);
     }
+    if (oom) return E_OUTOFMEMORY;
     *phDestFont = hit;
     return S_OK;
 }

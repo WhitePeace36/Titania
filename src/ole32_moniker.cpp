@@ -23,6 +23,7 @@
 #include "util/unwind_undo.h"
 #include "util/win_path.h"
 #include "util/com_cold.h"
+#include <climits>
 #include <pthread.h>
 #include <string.h>
 #include <string>
@@ -121,15 +122,18 @@ std::string to_ansi(const ustr &s, bool *lossy)
     if (lossy) *lossy = def != FALSE;
     return r;
 }
-ustr from_ansi(const char *s, size_t n)
+bool try_from_ansi(const char *s, size_t n, ustr &out)
 {
     typedef int (WINAPI *f_t)(UINT, DWORD, const char *, int, WCHAR *, int);
     static const f_t f = api<f_t>("kernel32", "MultiByteToWideChar");
-    if (!n) return ustr();
+    out.clear();
+    if (!n) return true;
+    if (n > (size_t)INT_MAX) return false;
     int k = f(0, 0, s, (int)n, nullptr, 0);
-    ustr r(k > 0 ? (size_t)k : 0, 0);
-    if (k > 0) f(0, 0, s, (int)n, (WCHAR *)r.data(), k);
-    return r;
+    if (k <= 0) return true;
+    if (!tt::try_str_reset_resize(out, (size_t)k)) return false;
+    f(0, 0, s, (int)n, (WCHAR *)out.data(), k);
+    return true;
 }
 
 /* stream helpers for Load/Save (guest-staged <2 GiB chunks + partial-transfer loops) */
@@ -206,7 +210,13 @@ struct MonikerLiveMap {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<const void *, M *> map;
     static MonikerLiveMap &instance() { static MonikerLiveMap *m = new MonikerLiveMap(); return *m; }
-    void add(const void *k, M *o) { tt::ScopedLock l(mu); map[k] = o; }
+    bool add(const void *k, M *o)
+    {
+        tt::ScopedLock l(mu);
+        if (map.find(k) == map.end() && !tt::try_hash_insert_probe(map)) return false;
+        map[k] = o;
+        return true;
+    }
     void remove(const void *k) { tt::ScopedLock l(mu); map.erase(k); }
     M *acquire(const void *k)
     {
@@ -292,13 +302,17 @@ template <class D> class MonikerBase : public IMoniker {
     Marshal marshal_{ this };
 public:
     MonikerBase() = default;
-    void publish()
+    bool publish()
     {
         auto &lm = MonikerLiveMap<D>::instance();
         D *self = static_cast<D *>(this);
-        lm.add(static_cast<IMoniker *>(this), self);
-        lm.add(static_cast<IROTData *>(&rot_), self);
-        lm.add(static_cast<IMarshal_m *>(&marshal_), self);
+        if (!lm.add(static_cast<IMoniker *>(this), self) ||
+            !lm.add(static_cast<IROTData *>(&rot_), self) ||
+            !lm.add(static_cast<IMarshal_m *>(&marshal_), self)) {
+            unpublish();
+            return false;
+        }
+        return true;
     }
     void unpublish()
     {
@@ -494,9 +508,16 @@ public:
             has_uni = true;
         }
         /* All guest IStream AppCalls finished; safe to assign C++ members */
-        ustr p = has_uni
-            ? (ls->uni.size() ? ustr((const char16_t *)ls->uni.data(), ls->uni.size() / 2) : ustr())
-            : from_ansi(ls->ansi.data(), alen);
+        ustr p;
+        if (has_uni) {
+            if (ls->uni.size()) {
+                size_t wlen = ls->uni.size() / 2;
+                if (!tt::try_str_reset_resize(p, wlen)) return E_OUTOFMEMORY;
+                memcpy(p.data(), ls->uni.data(), wlen * 2);
+            }
+        } else if (!try_from_ansi(ls->ansi.data(), alen, p)) {
+            return E_OUTOFMEMORY;
+        }
         path = std::move(p); anti = cAnti; ansi_len = (DWORD)alen + 1;
         return S_OK;
     }
@@ -724,7 +745,7 @@ public:
             if (!m->path.empty()) m->path += u'\\';
             m->path += b[i];
         }
-        m->publish();
+        if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
         *out = m;
         return S_OK;
     }
@@ -780,7 +801,7 @@ public:
             m->anti = out_anti;
             /* C:\dir\ + a: one separator; an empty right path adds none (Win11 26100: ..\rel\a.txt + "" is ..\rel\a.txt) */
             m->path = base.empty() || r->path.empty() ? base + r->path : base.back() == u'\\' ? base + r->path : base + u"\\" + r->path;
-            m->publish();
+            if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
             *out = m;
             return S_OK;
         }
@@ -849,10 +870,11 @@ public:
             if (alen + 1 < n) {
                 /* Unicode follows the ANSI string inside the counted bytes */
                 size_t w = (n - alen - 1) / 2;
-                parts[k].assign((const char16_t *)(bd + alen + 1), w);
+                if (!tt::try_str_reset_resize(parts[k], w)) return E_OUTOFMEMORY;
+                if (w) memcpy(parts[k].data(), bd + alen + 1, w * 2);
                 while (!parts[k].empty() && !parts[k].back()) parts[k].pop_back();
             } else {
-                parts[k] = from_ansi(bd, alen);
+                if (!try_from_ansi(bd, alen, parts[k])) return E_OUTOFMEMORY;
             }
         }
         delim = std::move(parts[0]); item = std::move(parts[1]);
@@ -1179,7 +1201,7 @@ HRESULT anti_create(DWORD n, IMoniker **out)
     AntiMoniker *a = new (std::nothrow) AntiMoniker();
     if (!a) return E_OUTOFMEMORY;
     a->count = n;
-    a->publish();
+    if (!a->publish()) { a->Release(); return E_OUTOFMEMORY; }
     *out = a;
     return S_OK;
 }
@@ -1515,7 +1537,7 @@ public:
         if (!c) return nullptr;
         for (IMoniker *m : *kept.v) refs.give(m);
         c->parts = std::move(*kept.v);
-        c->publish();
+        if (!c->publish()) { c->Release(); return nullptr; }
         return c;
     }
     HRESULT WINAPI Reduce(IBindCtx *bc, DWORD how, IMoniker **left, IMoniker **out) override
@@ -1766,7 +1788,7 @@ public:
             if (!cm) return E_OUTOFMEMORY;
             for (IMoniker *m : prefix) cp_refs.give(m);
             cm->parts = std::move(prefix);
-            cm->publish();
+            if (!cm->publish()) { cm->Release(); return E_OUTOFMEMORY; }
             if (!tt_poke(out, static_cast<IMoniker *>(cm))) { cm->Release(); return E_POINTER; }
         }
         if (all_a && all_b) return MK_S_US;
@@ -2066,7 +2088,7 @@ HRESULT make_composite(IMoniker *a, IMoniker *b, IMoniker **out)
     if (!m) return E_OUTOFMEMORY;
     for (IMoniker *p : l) refs.give(p);
     m->parts = std::move(l);
-    m->publish();
+    if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(out, static_cast<IMoniker *>(m))) { m->Release(); return E_POINTER; }
     return S_OK;
 }
@@ -2084,7 +2106,7 @@ HRESULT FileMoniker::ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name,
         ItemMoniker *m = new (std::nothrow) ItemMoniker();
         if (!m) return E_OUTOFMEMORY;
         m->delim = u"!"; m->item = s.substr(0, k);
-        m->publish();
+        if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
         *out = m;
         *eaten = (ULONG)(1 + m->item.size());
         return S_OK;
@@ -2098,7 +2120,7 @@ template <class M> HRESULT make_moniker(const GUID &iid, void **out)
 {
     M *m = new (std::nothrow) M();
     if (!m) return E_OUTOFMEMORY;
-    m->publish();
+    if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
     HRESULT hr = m->QueryInterface(iid, out);
     m->Release();
     return hr;
@@ -2156,7 +2178,7 @@ static WINAPI HRESULT tt_CreateFileMoniker(const WCHAR *path, IMoniker **out)
     }
     if (off) p.erase(0, off);
     m->path = collapse_dotdot(p);
-    m->publish();
+    if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
     *out = m;
     return S_OK;
 }
@@ -2174,7 +2196,7 @@ static WINAPI HRESULT tt_CreateItemMoniker(const WCHAR *delim, const WCHAR *item
     if (!m) return E_OUTOFMEMORY;
     m->delim = std::move(dl); m->item = std::move(it);
     m->has_delim = (delim != nullptr); m->has_item = (item != nullptr);
-    m->publish();
+    if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
     *out = m;
     return S_OK;
 }
@@ -2256,11 +2278,17 @@ class PointerMoniker final : public IMoniker {
     Marshal marshal_{ this };
 public:
     /* Takes pre-retained ownership of o (no guest AddRef inside new ctor). */
-    explicit PointerMoniker(tt::IUnknown *o = nullptr) : obj_(o)
+    explicit PointerMoniker(tt::IUnknown *o = nullptr) : obj_(o) {}
+    bool publish()
     {
         auto &lm = MonikerLiveMap<PointerMoniker>::instance();
-        lm.add(static_cast<IMoniker *>(this), this);
-        lm.add(static_cast<IMarshal_m *>(&marshal_), this);
+        if (!lm.add(static_cast<IMoniker *>(this), this) ||
+            !lm.add(static_cast<IMarshal_m *>(&marshal_), this)) {
+            lm.remove(static_cast<IMoniker *>(this));
+            lm.remove(static_cast<IMarshal_m *>(&marshal_));
+            return false;
+        }
+        return true;
     }
     ~PointerMoniker()
     {
@@ -2466,6 +2494,7 @@ static WINAPI HRESULT tt_CreatePointerMoniker(tt::IUnknown *obj, IMoniker **out)
         if (obj) { tt::AppCall app; obj->Release(); }
         return E_OUTOFMEMORY;
     }
+    if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(out, static_cast<IMoniker *>(m))) {
         m->Release();
         return E_POINTER;
@@ -2476,6 +2505,7 @@ static HRESULT make_pointer_moniker(const GUID &iid, void **out)
 {
     PointerMoniker *m = new (std::nothrow) PointerMoniker(nullptr);
     if (!m) return E_OUTOFMEMORY;
+    if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
     HRESULT hr = m->QueryInterface(iid, out);
     m->Release();
     return hr;
@@ -2684,11 +2714,12 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
         ItemMoniker *it = new (std::nothrow) ItemMoniker();
         if (!it) { comp->Release(); return E_OUTOFMEMORY; }
         it->delim = u"!"; it->item = s.substr(at + 1, e - at - 1);
-        it->publish();
+        if (!it->publish()) { it->Release(); comp->Release(); return E_OUTOFMEMORY; }
+        if (!tt::try_vec_grow(comp->parts, comp->parts.size() + 1)) { it->Release(); comp->Release(); return E_OUTOFMEMORY; }
         comp->parts.push_back(it);
         at = e;
     }
-    comp->publish();
+    if (!comp->publish()) { comp->Release(); return E_OUTOFMEMORY; }
     ULONG ue = (ULONG)at;
     if (!tt_poke(eaten, ue) || !tt_poke(out, static_cast<IMoniker *>(comp))) {
         comp->Release();

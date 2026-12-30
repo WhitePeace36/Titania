@@ -511,18 +511,31 @@ WINAPI BOOL tt_ds_EnumW(HANDLE h, DWORD, void *cb_ptr, void *ctx)
     }
     using enum_cb_t = BOOL (WINAPI *)(HANDLE, const WCHAR *, void *, void *);
     auto cb = reinterpret_cast<enum_cb_t>(cb_ptr);
-    struct DsPkgInfo_ { WORD arch; WCHAR locale[85]; WCHAR inf_name[260]; DWORD flags; } info{};
+    struct DsPkgInfo_ { WORD arch; WCHAR locale[85]; WCHAR inf_name[260]; DWORD flags; };
+    struct DsEnumStage_ { DsPkgInfo_ info; WCHAR path[1]; };
     for (const auto &p : *infs.v) {
-        memset(&info, 0, sizeof info);
-        info.arch = TT_64 ? 9u /* PROCESSOR_ARCHITECTURE_AMD64 */ : 0u;
+        size_t pbytes = 0, total = 0;
+        if (!tt::checked_mul(p.size() + 1, sizeof(WCHAR), &pbytes) ||
+            !tt::checked_add(offsetof(DsEnumStage_, path), pbytes, &total)) {
+            tt_set_last_error(14u /* ERROR_OUTOFMEMORY */);
+            return FALSE;
+        }
+        auto *stg = static_cast<DsEnumStage_ *>(tt_heap_alloc(total, false));
+        if (!stg) { tt_set_last_error(14u /* ERROR_OUTOFMEMORY */); return FALSE; }
+        memset(&stg->info, 0, sizeof stg->info);
+        stg->info.arch = TT_64 ? 9u /* PROCESSOR_ARCHITECTURE_AMD64 */ : 0u;
         size_t sep = p.find_last_of(u"\\/");
         const char16_t *bptr = (sep == std::u16string::npos) ? p.data() : p.data() + sep + 1;
         size_t blen = (sep == std::u16string::npos) ? p.size() : p.size() - sep - 1;
         size_t n = blen < 259 ? blen : 259;
-        memcpy(info.inf_name, bptr, n * sizeof(WCHAR));
-        info.inf_name[n] = 0;
+        memcpy(stg->info.inf_name, bptr, n * sizeof(WCHAR));
+        stg->info.inf_name[n] = 0;
+        memcpy(stg->path, p.c_str(), pbytes);
+        tt::UnwindUndo su(stg, [](void *x) { if (!tt_unwind_ending) tt_heap_free(x); }, false);
         BOOL cont = FALSE;
-        { tt::AppCall ac; cont = cb(h, (const WCHAR *)p.c_str(), &info, ctx); }
+        { tt::AppCall ac; cont = cb(h, stg->path, &stg->info, ctx); }
+        su.end();
+        tt_heap_free(stg);
         if (!cont) break;
     }
     return TRUE;
@@ -639,10 +652,18 @@ WINAPI DWORD tt_ds_OfflineEnumW(void *cb_ptr, void *ctx, const WCHAR *sysroot)
     using cb_t = BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *);
     auto cb = reinterpret_cast<cb_t>(cb_ptr);
     for (const auto &p : *infs.v) {
+        size_t pbytes = 0;
+        if (!tt::checked_mul(p.size() + 1, sizeof(WCHAR), &pbytes)) return 14u /* ERROR_OUTOFMEMORY */;
+        auto *gp = static_cast<WCHAR *>(tt_heap_alloc(pbytes, false));
+        if (!gp) return 14u /* ERROR_OUTOFMEMORY */;
+        memcpy(gp, p.c_str(), pbytes);
         size_t sep = p.find_last_of(u"\\/");
-        const WCHAR *base = (const WCHAR *)(sep == std::u16string::npos ? p.c_str() : p.c_str() + sep + 1);
+        const WCHAR *base = (sep == std::u16string::npos) ? gp : gp + sep + 1;
+        tt::UnwindUndo su(gp, [](void *x) { if (!tt_unwind_ending) tt_heap_free(x); }, false);
         BOOL cont = FALSE;
-        { tt::AppCall ac; cont = cb(base, (const WCHAR *)p.c_str(), ctx); }
+        { tt::AppCall ac; cont = cb(base, gp, ctx); }
+        su.end();
+        tt_heap_free(gp);
         if (!cont) break;
     }
     return ERROR_SUCCESS;
@@ -664,8 +685,17 @@ WINAPI DWORD tt_ds_OfflineEnumA(void *cb_ptr, void *ctx, const char *sysroot)
         size_t sep = p.find_last_of(u"\\/");
         st->base = tt_u16_to_acp((sep == std::u16string::npos) ? p : p.substr(sep + 1));
         st->full = tt_u16_to_acp(p);
+        size_t bsz = st->base.size() + 1, fsz = st->full.size() + 1, total = 0;
+        if (!tt::checked_add(bsz, fsz, &total)) return 14u /* ERROR_OUTOFMEMORY */;
+        auto *gp = static_cast<char *>(tt_heap_alloc(total, false));
+        if (!gp) return 14u /* ERROR_OUTOFMEMORY */;
+        memcpy(gp, st->base.c_str(), bsz);
+        memcpy(gp + bsz, st->full.c_str(), fsz);
+        tt::UnwindUndo su(gp, [](void *x) { if (!tt_unwind_ending) tt_heap_free(x); }, false);
         BOOL cont = FALSE;
-        { tt::AppCall ac; cont = cb(st->base.c_str(), st->full.c_str(), ctx); }
+        { tt::AppCall ac; cont = cb(gp, gp + bsz, ctx); }
+        su.end();
+        tt_heap_free(gp);
         if (!cont) break;
     }
     return ERROR_SUCCESS;

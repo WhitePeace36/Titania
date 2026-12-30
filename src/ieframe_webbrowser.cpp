@@ -1322,7 +1322,7 @@ static HRESULT disp_finish_void_iface(void *p, VARIANT *res)
     HRESULT qhr = E_NOINTERFACE;
     if (tt_probe_com_slots(u, { 0 }, false)) {
         tt::AppCall app;
-        qhr = u->QueryInterface(tt::kDispIidDispatch, (void **)&d);
+        qhr = u->QueryInterface(tt::DispStackGuid(tt::kDispIidDispatch), (void **)&d);
     }
     if (qhr >= 0 && d) {
         refs.hold(d, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });

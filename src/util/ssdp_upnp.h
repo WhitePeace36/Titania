@@ -342,13 +342,14 @@ static inline void tt_ssdp_msearch(const std::vector<std::string> &targets, int 
     int cap_ms = timeout_ms < 20 ? 20 : (timeout_ms > 1500 ? 1500 : timeout_ms);
     int64_t deadline = tt_upnp_mono_ms() + cap_ms;
     char buf[2048];
-    while (hits.size() < 64) {
+    bool oom = false;
+    while (!oom) {
         int64_t rem = deadline - tt_upnp_mono_ms();
         if (rem <= 0) break;
         pollfd pfd{ fd, POLLIN, 0 };
         int pr = tt_poll_eintr(&pfd, 1, (int)rem);
         if (pr <= 0 || !(pfd.revents & POLLIN)) break;
-        for (int iter = 0; iter < 16 && hits.size() < 64; iter++) {
+        for (int iter = 0; iter < 16; iter++) {
             ssize_t n;
             do { n = recvfrom(fd, buf, sizeof buf, MSG_DONTWAIT, nullptr, nullptr); } while (n < 0 && errno == EINTR);
             if (n <= 0) break;
@@ -358,7 +359,10 @@ static inline void tt_ssdp_msearch(const std::vector<std::string> &targets, int 
             for (const auto &ex : hits) {
                 if (ex.location == hit.location && ex.usn == hit.usn) { dup = true; break; }
             }
-            if (!dup) hits.push_back(std::move(hit));
+            if (!dup) {
+                if (!tt::try_vec_grow(hits, hits.size() + 1)) { oom = true; break; }
+                hits.push_back(std::move(hit));
+            }
         }
         if (stop_on_first && !hits.empty()) {
             int64_t grace = tt_upnp_mono_ms() + 30;

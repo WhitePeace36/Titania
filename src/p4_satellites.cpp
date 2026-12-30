@@ -858,22 +858,26 @@ static HRESULT mime_set_option(pthread_mutex_t &mu, std::unordered_map<DWORD, Mi
     if (pv.vt == 30 /* VT_LPSTR */) {
         val.pv.pszVal = nullptr;
         if (pv.pszVal) {
-            size_t len = 0;
-            if (!tt_safe_strnlen(pv.pszVal, 1, 1u << 20, &len) || len >= (1u << 20)) return E_INVALIDARG;
-            val.str.assign(pv.pszVal, len);
+            tt_probe_str_status st = tt_peek_cstr_u8(pv.pszVal, val.str, SIZE_MAX, false);
+            if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? E_OUTOFMEMORY : E_INVALIDARG;
             val.has_str = true;
         }
     } else if (pv.vt == 31 /* VT_LPWSTR */) {
         val.pv.pwszVal = nullptr;
         if (pv.pwszVal) {
-            size_t len = 0;
-            if (!tt_safe_wcsnlen(pv.pwszVal, 1u << 20, &len) || len >= (1u << 20)) return E_INVALIDARG;
-            val.wstr.assign((const char16_t *)pv.pwszVal, len);
+            tt_probe_str_status st = tt_peek_cstr_u16(pv.pwszVal, val.wstr, SIZE_MAX, false);
+            if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? E_OUTOFMEMORY : E_INVALIDARG;
             val.has_str = true;
         }
     }
     tt::ScopedLock lk2(mu);
-    opts[oid] = std::move(val);
+    auto it = opts.find(oid);
+    if (it != opts.end()) {
+        it->second = std::move(val);
+    } else {
+        if (!tt::try_hash_insert_probe(opts)) return E_OUTOFMEMORY;
+        opts.emplace(oid, std::move(val));
+    }
     lk2.unlock();
     return S_OK;
 }
@@ -1262,9 +1266,9 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
     HRESULT WINAPI DecodeHeader(HANDLE hCharset, LPCSTR pszData, void *pDecoded, void *pRfc1522Info) override {
         if (!pszData || !pDecoded || !tt_mem_writable(pDecoded, sizeof(MIME_PROPVARIANT_))) return E_INVALIDARG;
         if (pRfc1522Info && !tt_mem_writable(pRfc1522Info, sizeof(RFC1522INFO_))) return E_INVALIDARG;
-        size_t slen = 0;
-        if (!tt_safe_strnlen(pszData, 1, 1u << 20, &slen) || slen >= (1u << 20)) return E_INVALIDARG;
-        std::string src(pszData, slen), dec, cs_name;
+        std::string src, dec, cs_name;
+        tt_probe_str_status st = tt_peek_cstr_u8(pszData, src, SIZE_MAX, false);
+        if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? E_OUTOFMEMORY : E_INVALIDARG;
         bool used = mime_rfc1522_decode_str(src, dec, cs_name);
         const CharsetEntry *cs = !cs_name.empty() ? find_charset_by_name(cs_name.c_str()) : find_charset_by_handle(hCharset);
         UINT src_cp = cs ? cs->cpiInet : 65001u;
@@ -1307,15 +1311,16 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         const char *cs_name = cs ? cs->name : "utf-8";
         std::string raw;
         if (pv.vt == 30 && pv.pszVal) {
-            size_t len = 0;
-            if (!tt_safe_strnlen(pv.pszVal, 1, 1u << 20, &len) || len >= (1u << 20)) return E_INVALIDARG;
-            raw.assign(pv.pszVal, len);
+            tt_probe_str_status st = tt_peek_cstr_u8(pv.pszVal, raw, SIZE_MAX, false);
+            if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? E_OUTOFMEMORY : E_INVALIDARG;
         } else if (pv.vt == 31 && pv.pwszVal) {
-            size_t wlen = 0;
-            if (!tt_safe_wcsnlen(pv.pwszVal, 1u << 20, &wlen) || wlen >= (1u << 20)) return E_INVALIDARG;
+            std::u16string ws;
+            tt_probe_str_status st = tt_peek_cstr_u16(pv.pwszVal, ws, SIZE_MAX, false);
+            if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? E_OUTOFMEMORY : E_INVALIDARG;
             std::vector<BYTE> mb;
-            if (!mime_convert_bytes(1200, dst_cp, (const BYTE *)pv.pwszVal, wlen * 2, mb)) return E_FAIL;
-            raw.assign((const char *)mb.data(), mb.size());
+            if (!mime_convert_bytes(1200, dst_cp, (const BYTE *)ws.data(), ws.size() * 2, mb)) return E_FAIL;
+            if (!tt::try_str_reset_resize(raw, mb.size())) return E_OUTOFMEMORY;
+            if (!mb.empty()) memcpy(raw.data(), mb.data(), mb.size());
         } else {
             return E_INVALIDARG;
         }
@@ -1366,15 +1371,17 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         std::vector<BYTE> out;
         if (in.vt == 31 /* VT_LPWSTR */) {
             if (!in.pwszVal) return E_INVALIDARG;
-            size_t wlen = 0;
-            if (!tt_safe_wcsnlen(in.pwszVal, 1u << 20, &wlen) || wlen >= (1u << 20)) return E_INVALIDARG; /* NUL must be in range */
-            if (!mime_convert_bytes(1200, cpiDest, (const BYTE *)in.pwszVal, (wlen + 1) * 2, out)) return E_FAIL;
+            std::u16string ws;
+            tt_probe_str_status st = tt_peek_cstr_u16(in.pwszVal, ws, SIZE_MAX, false);
+            if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (!mime_convert_bytes(1200, cpiDest, (const BYTE *)ws.c_str(), (ws.size() + 1) * 2, out)) return E_FAIL;
         } else if (in.vt == 30 /* VT_LPSTR */) {
             if (!in.pszVal) return E_INVALIDARG;
-            size_t alen = 0;
-            if (!tt_safe_strnlen(in.pszVal, 1, 1u << 20, &alen) || alen >= (1u << 20)) return E_INVALIDARG;
+            std::string as;
+            tt_probe_str_status st = tt_peek_cstr_u8(in.pszVal, as, SIZE_MAX, false);
+            if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? E_OUTOFMEMORY : E_INVALIDARG;
             UINT src_cp = (cpiSource == 1200) ? tt_acp : cpiSource;
-            if (!mime_convert_bytes(src_cp, cpiDest, (const BYTE *)in.pszVal, alen + 1, out)) return E_FAIL;
+            if (!mime_convert_bytes(src_cp, cpiDest, (const BYTE *)as.c_str(), as.size() + 1, out)) return E_FAIL;
         } else {
             return E_INVALIDARG;
         }
@@ -1432,10 +1439,10 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
     HRESULT WINAPI Rfc1522Decode(LPCSTR pszValue, LPSTR pszCharset, ULONG cchmax, LPSTR *ppszDecoded) override {
         if (!pszValue || !ppszDecoded || !tt_mem_writable(ppszDecoded, sizeof(LPSTR))) return E_INVALIDARG;
         *ppszDecoded = nullptr;
-        size_t slen = 0;
-        if (!tt_safe_strnlen(pszValue, 1, 1u << 20, &slen) || slen >= (1u << 20)) return E_INVALIDARG;
-        std::string dec, cs;
-        if (!mime_rfc1522_decode_str(std::string(pszValue, slen), dec, cs)) return S_FALSE;
+        std::string src, dec, cs;
+        tt_probe_str_status st = tt_peek_cstr_u8(pszValue, src, SIZE_MAX, false);
+        if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (!mime_rfc1522_decode_str(src, dec, cs)) return S_FALSE;
         if (pszCharset && cchmax > 0) {
             if (!tt_mem_writable(pszCharset, cchmax)) return E_INVALIDARG;
             snprintf(pszCharset, cchmax, "%s", cs.c_str());
@@ -1448,9 +1455,9 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
     HRESULT WINAPI Rfc1522Encode(LPCSTR pszValue, HANDLE hCharset, LPSTR *ppszEncoded) override {
         if (!pszValue || !ppszEncoded || !tt_mem_writable(ppszEncoded, sizeof(LPSTR))) return E_INVALIDARG;
         *ppszEncoded = nullptr;
-        size_t slen = 0;
-        if (!tt_safe_strnlen(pszValue, 1, 1u << 20, &slen) || slen >= (1u << 20)) return E_INVALIDARG;
-        std::string raw(pszValue, slen);
+        std::string raw;
+        tt_probe_str_status st = tt_peek_cstr_u8(pszValue, raw, SIZE_MAX, false);
+        if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? E_OUTOFMEMORY : E_INVALIDARG;
         if (mime_is_ascii_printable(raw)) return S_FALSE;
         const CharsetEntry *cs = find_charset_by_handle(hCharset);
         if (!cs) cs = find_charset_by_handle((HANDLE)(uintptr_t)g_default_charset_handle.load());
@@ -3563,14 +3570,18 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return S_OK;
     }
     HRESULT WINAPI InitNew() override {
-        std::vector<BodyHold> old_bodies;
+        std::vector<BodyHold> old_bodies, next_bodies;
         auto *root = new (std::nothrow) MimeBodyImpl();
-        if (root) root->handle_ = (HANDLE)(uintptr_t)1;
-        BodyHold rh = adopt_body(root);
+        if (root) {
+            root->handle_ = (HANDLE)(uintptr_t)1;
+            BodyHold rh = adopt_body(root);
+            if (!tt::try_vec_grow(next_bodies, 1)) return E_OUTOFMEMORY;
+            next_bodies.push_back(std::move(rh));
+        }
         tt::ScopedLock lk2(mu_);
         raw_ = tt::TryBuf();
         old_bodies.swap(bodies_);
-        if (rh) bodies_.push_back(std::move(rh));
+        bodies_.swap(next_bodies);
         dirty_ = false;
         lk2.unlock();
         old_bodies.clear();
@@ -3618,6 +3629,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (!offs) return E_OUTOFMEMORY;
         refs.hold(offs, [](void *p) { delete static_cast<std::vector<BODYOFFSETS_> *>(p); });
         tt::ScopedLock lk2(mu_);
+        if (!tt::try_vec_grow(*offs, bodies_.size())) return E_OUTOFMEMORY;
         for (const auto &b : bodies_) offs->push_back(b->offsets_);
         lk2.unlock();
         DWORD count = (DWORD)offs->size();
@@ -3644,7 +3656,13 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         tt::ScopedLock lk2(mu_);
         if (bodies_.empty()) {
             auto *root = new (std::nothrow) MimeBodyImpl();
-            if (root) { root->handle_ = (HANDLE)(uintptr_t)1; bodies_.push_back(adopt_body(root)); }
+            if (root) {
+                BodyHold rh = adopt_body(root);
+                if (tt::try_vec_grow(bodies_, 1)) {
+                    root->handle_ = (HANDLE)(uintptr_t)1;
+                    bodies_.push_back(std::move(rh));
+                }
+            }
         }
         b = find_body_locked(hBody);
         lk2.unlock();

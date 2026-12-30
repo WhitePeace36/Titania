@@ -34,16 +34,16 @@ enum : uint16_t { P_MUSTSIZE = 1, P_MUSTFREE = 2, P_PIPE = 4, P_IN = 8, P_OUT = 
                   P_BYVALUE = 0x80, P_SIMPLEREF = 0x100 };
 enum : uint8_t { OI_FULL_PTR = 1, OI_OBJECT = 4, OI_RPCFLAGS = 8, OI_COMM_FAULT = 0x20 };
 
+constexpr unsigned MAX_PARAMS = 255;
 struct Param { uint16_t attr, off; const uint8_t *type; uint8_t fc; };
 struct Proc {
     uint8_t handle_type, oi_flags, oi2 = 0, flags2 = 0, nparams = 0;
     uint16_t procnum, stack;
     const uint8_t *handle = nullptr;   /* the explicit handle's description */
     const uint8_t *params = nullptr;
-    Param p[64];
+    Param p[MAX_PARAMS];
     int ret = -1;                      /* the return value's parameter */
 };
-constexpr unsigned MAX_PARAMS = 64;
 const GUID NDR20 = { 0x8a885d04, 0x1ceb, 0x11c9, { 0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60 } };
 
 bool parse(const uint8_t *f, const uint8_t *types, Proc &pr)

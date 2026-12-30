@@ -4,6 +4,7 @@
 #include "mf_ffmpeg.h"
 #include "util/guid.h"
 #include "util/com_slots.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #ifdef TT_HAVE_FFMPEG
 extern "C" {
@@ -354,17 +355,22 @@ struct AvIo {
     bool seekable;
     QWORD blk_off = ~0ull;
     ULONG blk_len = 0;
-    uint8_t *blk = nullptr;   /* guest-heap staging buffer (< tt_probe_user_max()) for guest IMFByteStream::Read */
+    uint8_t *blk = nullptr;   /* guest-heap staging buffer (< tt_probe_user_max()): kAvIoBlock bytes + ULONG got slot */
     ~AvIo() { tt_heap_free(blk); }
 };
 }
 static QWORD io_length(IMFByteStream_ *b)
 {
     if (!tt_probe_com_slots(b, { 4 })) return ~0ull;
-    QWORD len = 0;
+    auto *len_p = static_cast<QWORD *>(tt_heap_alloc(sizeof(QWORD), true));
+    if (!len_p) return ~0ull;
+    tt::UnwindUndo u(len_p, [](void *x) { if (!tt_unwind_ending) tt_heap_free(x); }, false);
     HRESULT hr;
-    { tt::AppCall app; hr = b->GetLength(&len); }
-    return hr >= 0 ? len : ~0ull;
+    { tt::AppCall app; hr = b->GetLength(len_p); }
+    QWORD len = hr >= 0 ? *len_p : ~0ull;
+    u.end();
+    tt_heap_free(len_p);
+    return len;
 }
 static void io_relength(AvIo *io)
 {
@@ -388,9 +394,10 @@ static int io_read(void *opaque, uint8_t *buf, int n)
         QWORD in_blk = io->pos - b_off;
         if (io->blk_off != b_off || in_blk >= io->blk_len) {
             if (!io->blk) {
-                io->blk = (uint8_t *)tt_heap_alloc((size_t)kAvIoBlock, false);
+                io->blk = (uint8_t *)tt_heap_alloc((size_t)kAvIoBlock + sizeof(ULONG), false);
                 if (!io->blk) return AVERROR(ENOMEM);
             }
+            auto *got_p = reinterpret_cast<ULONG *>(io->blk + kAvIoBlock);
             if (io->stream_pos != b_off) {
                 if (!tt_probe_com_slots(io->bs, { 7 })) { io->stream_pos = ~0ull; return AVERROR(EIO); }
                 HRESULT shr;
@@ -404,10 +411,11 @@ static int io_read(void *opaque, uint8_t *buf, int n)
             bool hit_eof = false;
             while (total < req) {
                 if (!tt_probe_com_slots(io->bs, { 9 })) { io->stream_pos = ~0ull; io->blk_off = ~0ull; io->blk_len = 0; return AVERROR(EIO); }
-                ULONG got = 0;
+                *got_p = 0;
                 HRESULT hr;
-                { tt::AppCall app; hr = io->bs->Read(io->blk + total, req - total, &got); }
+                { tt::AppCall app; hr = io->bs->Read(io->blk + total, req - total, got_p); }
                 if (hr < 0) { io->stream_pos = ~0ull; io->blk_off = ~0ull; io->blk_len = 0; return AVERROR(EIO); }
+                ULONG got = *got_p;
                 if (got > req - total) got = req - total;
                 total += got;
                 if (got == 0) { hit_eof = true; break; }
@@ -434,14 +442,16 @@ static int io_read(void *opaque, uint8_t *buf, int n)
     }
     if (!tt_probe_com_slots(io->bs, { 9 })) { io->stream_pos = ~0ull; return AVERROR(EIO); }
     if (!io->blk) {
-        io->blk = (uint8_t *)tt_heap_alloc((size_t)kAvIoBlock, false);
+        io->blk = (uint8_t *)tt_heap_alloc((size_t)kAvIoBlock + sizeof(ULONG), false);
         if (!io->blk) return AVERROR(ENOMEM);
     }
     if (want > (ULONG)kAvIoBlock) want = (ULONG)kAvIoBlock;
-    ULONG got = 0;
+    auto *got_p = reinterpret_cast<ULONG *>(io->blk + kAvIoBlock);
+    *got_p = 0;
     HRESULT hr;
-    { tt::AppCall app; hr = io->bs->Read(io->blk, want, &got); }
+    { tt::AppCall app; hr = io->bs->Read(io->blk, want, got_p); }
     if (hr < 0) { io->stream_pos = ~0ull; return AVERROR(EIO); }
+    ULONG got = *got_p;
     if (got > want) got = want;
     if (got) memcpy(buf, io->blk, got);
     io->pos += got; io->stream_pos = io->pos;
@@ -479,9 +489,14 @@ HRESULT tt_av_open(const char *url, IMFByteStream_ *bs, AVFormatContext **fmt, A
     if (bs) {
         if (!tt_probe_com_slots(bs, { 3, 4, 7, 9 })) return E_INVALIDARG;
         /* the container starts at the beginning, wherever the stream was left; one that cannot seek starts where it is */
-        DWORD bscaps = 0;
+        auto *caps_p = static_cast<DWORD *>(tt_heap_alloc(sizeof(DWORD), true));
+        if (!caps_p) return E_OUTOFMEMORY;
+        tt::UnwindUndo cu(caps_p, [](void *x) { if (!tt_unwind_ending) tt_heap_free(x); }, false);
         HRESULT chr, shr;
-        { tt::AppCall app; chr = bs->GetCapabilities(&bscaps); }
+        { tt::AppCall app; chr = bs->GetCapabilities(caps_p); }
+        DWORD bscaps = *caps_p;
+        cu.end();
+        tt_heap_free(caps_p);
         bool cap_seek = chr < 0 || (bscaps & 4 /* MFBYTESTREAM_IS_SEEKABLE */) != 0;
         { tt::AppCall app; shr = bs->SetCurrentPosition(0); }
         seekable = (shr >= 0) && cap_seek;

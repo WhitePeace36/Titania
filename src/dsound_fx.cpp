@@ -6,6 +6,7 @@
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/read_once.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -1268,29 +1269,23 @@ public:
     HRESULT WINAPI Load(void *pStm) override
     {
         if (!pStm) return E_INVALIDARG;
-        if (!tt_probe_com_iface(pStm, 4, true)) return E_POINTER;
         tt::CallRefs refs;
         if (st->inner) { st->inner->AddRef(); refs.hold(st->inner); }
         else { { tt::AppCall a; st->owner->AddRef(); } refs.hold(st->owner, [](void *p) { tt::AppCall a; ((tt::IUnknown *)p)->Release(); }); }
         uint32_t w[16];
-        ULONG n = 0, size = st->nparams * 4;
-        HRESULT hr;
-        { tt::AppCall a; hr = ((tt_stg::IStream *)pStm)->Read(w, size, &n); }
+        ULONG size = st->nparams * 4;
+        HRESULT hr = tt_istream_read_exact(pStm, w, size, nullptr, E_FAIL, false, true);
         if (hr < 0) return hr;
-        if (n != size) return E_FAIL;
         DsGuard l(st->pm);
         return st->set(st->owner, w);
     }
     HRESULT WINAPI Save(void *pStm, BOOL) override
     {
         if (!pStm) return E_INVALIDARG;
-        if (!tt_probe_com_iface(pStm, 5, true)) return E_POINTER;
         uint32_t w[16];
-        ULONG n = 0, size = st->nparams * 4;
+        ULONG size = st->nparams * 4;
         { DsGuard l(st->pm); st->get(st->owner, w); }
-        HRESULT hr;
-        { tt::AppCall a; hr = ((tt_stg::IStream *)pStm)->Write(w, size, &n); }
-        return hr < 0 ? hr : n == size ? S_OK : E_FAIL;
+        return tt_istream_write_exact(pStm, w, size, nullptr, E_FAIL, false, true);
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
     {
