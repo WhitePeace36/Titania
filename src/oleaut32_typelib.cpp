@@ -200,7 +200,12 @@ struct Reader {
         memcpy(g, bytes() + (size_t)L.seg_off[S_GUID] + (size_t)off, 16);
         return true;
     }
-    TYPEDESC *keep_td(const TYPEDESC &t) { L.tds.push_back(t); return &L.tds.back(); }
+    TYPEDESC *keep_td(const TYPEDESC &t)
+    {
+        if (!tt::try_deque_push_ok(L.tds)) { oom = true; return nullptr; }
+        L.tds.push_back(t);
+        return &L.tds.back();
+    }
     /* a type description: negative = a base type inline, else an offset into the type description table */
     bool td(int32_t v, TYPEDESC &out)
     {
@@ -258,7 +263,9 @@ struct Reader {
                 memset(&cur, 0, sizeof cur);
                 cur.vt = vt;
                 if (vt == VT_USERDEFINED) cur.hreftype = (HREFTYPE)ref;
-                memo[mi].td = keep_td(cur);
+                TYPEDESC *saved = keep_td(cur);
+                if (!saved) { memo[mi].state = 0; clear_active(); return false; }
+                memo[mi].td = saved;
                 memo[mi].state = 2;
                 break;
             }
@@ -269,6 +276,7 @@ struct Reader {
             next.vt = f.vt;
             if (f.vt == VT_PTR || f.vt == VT_SAFEARRAY) {
                 next.lptdesc = keep_td(cur);
+                if (!next.lptdesc) { clear_active(); return false; }
             } else {
                 size_t bsz = sizeof(ARRAYDESC) + (size_t)f.dims * sizeof(SAFEARRAYBOUND);
                 std::vector<uint8_t> b;
@@ -280,10 +288,13 @@ struct Reader {
                     ad->rgbounds[k].cElements = (ULONG)i32(f.arr_off + 8 + k * 8u);
                     ad->rgbounds[k].lLbound = i32(f.arr_off + 12 + k * 8u);
                 }
+                if (!tt::try_deque_push_ok(L.blobs)) { clear_active(); oom = true; return false; }
                 L.blobs.push_back(std::move(b));
                 next.lpadesc = (ARRAYDESC *)L.blobs.back().data();
             }
-            memo[f.mi].td = keep_td(next);
+            TYPEDESC *saved = keep_td(next);
+            if (!saved) { clear_active(); return false; }
+            memo[f.mi].td = saved;
             memo[f.mi].state = 2;
             cur = next;
         }
@@ -1068,7 +1079,9 @@ void TypeInfoImpl::build_disp()
         if (is_syntax2 && first && o->t->guid == IID_IDispatch_) { o->Release(); break; }
         TypeInfoImpl *iv = o->iface();
         if (seen.count(iv)) { o->Release(); break; }
-        if (!tt::try_hash_insert_probe(seen)) { o->Release(); break; }
+        if (!tt::try_vec_grow(chain, chain.size() + 1) ||
+            (o->lib != lib && !tt::try_vec_grow(local_held, local_held.size() + 1)) ||
+            !tt::try_hash_insert_probe(seen)) { o->Release(); break; }
         seen.insert(iv);
         if (o->lib == lib) o->Release();   /* (a reference to our own library would keep it alive for ever) */
         else local_held.push_back(o);      /* keeps the other library alive */
@@ -1240,7 +1253,7 @@ HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)
     if (!f) return TYPE_E_ELEMENTNOTFOUND;
     HREFTYPE href_tag = 0;
     if (owner != this && owner != iface()) {
-        for (size_t k = 0; k < disp_owners.size(); k++)
+        for (size_t k = 0; k < disp_owners.size() && k < 63; k++)
             if (disp_owners[k] == owner) { href_tag = (HREFTYPE)((k + 1) << 26); break; }
     }
     auto tag_td = [&](TYPEDESC &td) -> void {

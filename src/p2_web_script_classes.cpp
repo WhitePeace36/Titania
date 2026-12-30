@@ -13396,12 +13396,13 @@ static bool script_is_numeric_vt(VARTYPE vt)
 
 struct ScriptPrimFrame {
     IDispatch *disp;
-    ScriptPrimFrame *prev;
+    ScriptPrimFrame *prev = nullptr;
     tt::UnwindUndo undo;
     static inline thread_local ScriptPrimFrame *head = nullptr;
     __attribute__((always_inline)) explicit ScriptPrimFrame(IDispatch *d)
-        : disp(d), prev(head),
-          undo(static_cast<void *>(prev), [](void *p) { head = static_cast<ScriptPrimFrame *>(p); })
+        : disp(d),
+          undo([&] { return static_cast<void *>(prev = head); },
+               [](void *p) { head = static_cast<ScriptPrimFrame *>(p); })
     {
         head = this;
     }
@@ -13417,19 +13418,20 @@ struct ScriptPrimFrame {
 
 static bool script_to_primitive(const VARIANT &v, VARIANT *out, bool vbs = false)
 {
+    tt_undo_left();
     tt_VariantInit(out);
     if (v.vt != VT_DISPATCH || !v.pdispVal) {
         return tt_VariantCopy(out, &v) >= 0;
     }
-    VARIANT owned; tt_VariantInit(&owned);
-    tt::UnwindUndo owned_u(&owned, [](void *p) { if (!tt_unwind_ending) tt_VariantClear(static_cast<VARIANT *>(p)); });
-    std::vector<IDispatch *> chain_seen;
-    const VARIANT *cur = &v;
+    tt::ComBoxPin<IDispatch> owned;
+    tt::BoxVec<IDispatch *> chain_seen;
+    IDispatch *disp = v.pdispVal;
     for (;;) {
-        IDispatch *disp = cur->pdispVal;
         if (!disp || tt_stack_ends(SCRIPT_STACK_KEEP) || ScriptPrimFrame::active(disp)) break;
         bool cyc = false;
-        for (IDispatch *s : chain_seen) if (s == disp) { cyc = true; break; }
+        if (chain_seen.v) {
+            for (IDispatch *s : *chain_seen.v) if (s == disp) { cyc = true; break; }
+        }
         if (cyc) break;
         if (!probe_com_vtable(disp, 7)) break;
         VARIANT res; tt_VariantInit(&res);
@@ -13453,23 +13455,34 @@ static bool script_to_primitive(const VARIANT &v, VARIANT *out, bool vbs = false
         }
         if (FAILED(hr)) { tt_VariantClear(&res); break; }
         if (res.vt != VT_DISPATCH) {
+            if (owned) {
+                auto *vh = new (std::nothrow) VarHolder(res);
+                if (!vh) { tt_VariantClear(&res); break; }
+                tt::UnwindUndo res_u(vh, [](void *x) { if (!tt_unwind_ending) static_cast<VarHolder *>(x)->release(); });
+                owned.reset();
+                res_u.end();
+                *out = vh->v;
+                vh->v.vt = VT_EMPTY;
+                delete vh;
+                return true;
+            }
             *out = res;
-            owned_u.end();
-            tt_VariantClear(&owned);
             return true;
         }
-        if (!vbs || !res.pdispVal || !tt::try_vec_grow(chain_seen, chain_seen.size() + 1)) {
+        if (!vbs || !res.pdispVal || !chain_seen.v || !tt::try_vec_grow(*chain_seen.v, chain_seen.v->size() + 1)) {
             tt_VariantClear(&res);
             break;
         }
-        chain_seen.push_back(disp);
-        VARIANT prev = owned;
-        owned = res;
-        cur = &owned;
-        tt_VariantClear(&prev);
+        auto *next_node = tt::ComBoxNode<IDispatch>::adopt(res.pdispVal);
+        if (!next_node) {
+            tt_VariantClear(&res);
+            break;
+        }
+        res.vt = VT_EMPTY;
+        chain_seen.v->push_back(disp);
+        owned.set(next_node);
+        disp = owned.get();
     }
-    owned_u.end();
-    tt_VariantClear(&owned);
     return false;
 }
 
@@ -30745,11 +30758,15 @@ struct ScriptHostState {
     }
     void close_engine();
     void clear_error();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
     void release();
     void release_engine()
     {
-        if (__atomic_sub_fetch(&engine_refs_, 1, __ATOMIC_ACQ_REL) == 0)
+        if (__atomic_sub_fetch(&engine_refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+            tt::UnwindUndo rel_u(this, [](void *p) { if (!tt_unwind_ending) static_cast<ScriptHostState *>(p)->release(); });
             close_engine();
+            rel_u.end();
+        }
         release();
     }
     void take_items(std::vector<std::pair<std::u16string, GuestRef<IUnknown> *>> *old)
@@ -32328,14 +32345,34 @@ void ScriptHostState::clear_error()
     if (err_obj) err_obj->Clear();
 }
 
+[[gnu::noinline, gnu::cold]] void ScriptHostState::destroy(void *p)
+{
+    auto *self = static_cast<ScriptHostState *>(p);
+    if (!self || tt_unwind_ending) return;
+    bool has_eng = false;
+    {
+        pthread_mutex_lock(&self->mu_);
+        has_eng = (self->engine != nullptr || self->parse != nullptr || !self->items.empty());
+        pthread_mutex_unlock(&self->mu_);
+    }
+    if (has_eng || self->err_obj) {
+        tt::UnwindUndo retry(self, destroy);
+        if (has_eng) self->close_engine();
+        if (ScriptErrorObj *e = self->err_obj) {
+            self->err_obj = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            e->Release();
+        }
+        retry.end();
+    }
+    pthread_mutex_destroy(&self->mu_);
+    delete self;
+}
+
 void ScriptHostState::release()
 {
-    if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) {
-        close_engine();
-        if (err_obj) err_obj->Release();
-        pthread_mutex_destroy(&mu_);
-        delete this;
-    }
+    if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0)
+        destroy(this);
 }
 
 struct IOleObject_SC_ : IUnknown {
