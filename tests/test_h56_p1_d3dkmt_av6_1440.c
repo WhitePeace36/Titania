@@ -76,6 +76,14 @@ typedef struct {
     UINT Flags;
 } KMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU;
 typedef struct {
+    UINT hDevice;
+    UINT ObjectCount;
+    const UINT *ObjectHandleArray;
+    const UINT64 *FenceValueArray;
+    HANDLE hAsyncEvent;
+    UINT Flags;
+} KMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU;
+typedef struct {
     UINT64 InitialValue;
     UINT hSharedHandle;
     UINT hKeyedMutex;
@@ -136,6 +144,29 @@ static DWORD WINAPI kmt_open_worker(LPVOID arg)
     return 0;
 }
 
+typedef struct {
+    kmt_fn pWaitCpu;
+    UINT hDevice;
+    UINT hSync;
+    UINT64 target;
+    volatile LONG entered;
+    volatile LONG status;
+} KmtWaitCtx;
+
+static DWORD WINAPI kmt_wait_worker(LPVOID arg)
+{
+    KmtWaitCtx *w = (KmtWaitCtx *)arg;
+    InterlockedExchange(&w->entered, 1);
+    KMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wt;
+    memset(&wt, 0, sizeof wt);
+    wt.hDevice = w->hDevice;
+    wt.ObjectCount = 1;
+    wt.ObjectHandleArray = &w->hSync;
+    wt.FenceValueArray = &w->target;
+    w->status = w->pWaitCpu(&wt);
+    return 0;
+}
+
 static void test_d3dkmt_perf_and_lifetime(void)
 {
     HMODULE g = LoadLibraryA("gdi32.dll");
@@ -151,14 +182,15 @@ static void test_d3dkmt_perf_and_lifetime(void)
     kmt_fn pOpenSync = (kmt_fn)GetProcAddress(g, "D3DKMTOpenSynchronizationObject");
     kmt_fn pDestroySync = (kmt_fn)GetProcAddress(g, "D3DKMTDestroySynchronizationObject");
     kmt_fn pSignalCpu = (kmt_fn)GetProcAddress(g, "D3DKMTSignalSynchronizationObjectFromCpu");
+    kmt_fn pWaitCpu = (kmt_fn)GetProcAddress(g, "D3DKMTWaitForSynchronizationObjectFromCpu");
     kmt_fn pCreateKm2 = (kmt_fn)GetProcAddress(g, "D3DKMTCreateKeyedMutex2");
     kmt_fn pOpenKm2 = (kmt_fn)GetProcAddress(g, "D3DKMTOpenKeyedMutex2");
     kmt_fn pDestroyKm = (kmt_fn)GetProcAddress(g, "D3DKMTDestroyKeyedMutex");
     CHECK(pEnum && pClose && pCreateDev && pDestroyDev && pSetLimit &&
-          pCreateSync2 && pOpenSync && pDestroySync && pSignalCpu &&
+          pCreateSync2 && pOpenSync && pDestroySync && pSignalCpu && pWaitCpu &&
           pCreateKm2 && pOpenKm2 && pDestroyKm, "d3dkmt procs");
     if (!pEnum || !pClose || !pCreateDev || !pDestroyDev || !pSetLimit ||
-        !pCreateSync2 || !pOpenSync || !pDestroySync || !pSignalCpu ||
+        !pCreateSync2 || !pOpenSync || !pDestroySync || !pSignalCpu || !pWaitCpu ||
         !pCreateKm2 || !pOpenKm2 || !pDestroyKm) return;
 
     KMT_ENUMADAPTERS ea;
@@ -231,6 +263,35 @@ static void test_d3dkmt_perf_and_lifetime(void)
     memset(&os3, 0, sizeof os3);
     os3.hSharedHandle = hSyncGlobal;
     CHECK(pOpenSync(&os3) == ST_INVALID_PARAMETER, "OpenSync after final destroy");
+
+    /* Review follow-up: destroy shared sync after a wait sets wake_seq bit 0 (wake_obj path) */
+    {
+        KMT_CREATESYNCHRONIZATIONOBJECT2 csw;
+        memset(&csw, 0, sizeof csw);
+        csw.hDevice = devs[79];
+        csw.Info.Type = 5;  /* D3DDDI_MONITORED_FENCE */
+        csw.Info.Flags = 1; /* Shared */
+        csw.Info.MonitoredFence.InitialFenceValue = 0;
+        CHECK(pCreateSync2(&csw) == ST_SUCCESS && csw.hSyncObject != 0 && csw.Info.SharedHandle != 0,
+              "CreateSync2 wait-destroy");
+        if (csw.hSyncObject && csw.Info.SharedHandle) {
+            KmtWaitCtx wc = { pWaitCpu, devs[79], csw.hSyncObject, 100, 0, 0 };
+            HANDLE wt = CreateThread(NULL, 0, kmt_wait_worker, &wc, 0, NULL);
+            CHECK(wt != NULL, "CreateThread kmt_wait_worker");
+            if (wt) {
+                while (!InterlockedCompareExchange(&wc.entered, 0, 0)) Sleep(1);
+                Sleep(20);
+                KMT_DESTROYSYNCHRONIZATIONOBJECT dsw = { csw.hSyncObject };
+                CHECK(pDestroySync(&dsw) == ST_SUCCESS, "DestroySync while waited (wake_seq bit 0)");
+                CHECK(WaitForSingleObject(wt, 5000) == WAIT_OBJECT_0, "kmt_wait_worker woke on destroy");
+                CloseHandle(wt);
+            }
+            KMT_OPENSYNCHRONIZATIONOBJECT osw;
+            memset(&osw, 0, sizeof osw);
+            osw.hSharedHandle = csw.Info.SharedHandle;
+            CHECK(pOpenSync(&osw) == ST_INVALID_PARAMETER, "OpenSync after wait+destroy");
+        }
+    }
 
     KMT_OPENKEYEDMUTEX2 okm2;
     memset(&okm2, 0, sizeof okm2);

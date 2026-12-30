@@ -5198,12 +5198,13 @@ static NTSTATUS kmt_destroy_sync_handle(UINT hSyncObject)
     }
     std::weak_ptr<kmt_sync_obj> wp = dropped;
     dropped.reset();
+    kmt_sync_mark_dead(st, { dead_alive }, wake_obj ? std::vector<std::shared_ptr<kmt_sync_obj>>{ wake_obj } : std::vector<std::shared_ptr<kmt_sync_obj>>{});
+    wake_obj.reset();
     if (gh && wp.expired()) {
         tt::ScopedWrLock l(st->lock);
         auto git = st->global_syncs.find(gh);
         if (git != st->global_syncs.end() && git->second.expired()) st->global_syncs.erase(git);
     }
-    kmt_sync_mark_dead(st, { dead_alive }, wake_obj ? std::vector<std::shared_ptr<kmt_sync_obj>>{ wake_obj } : std::vector<std::shared_ptr<kmt_sync_obj>>{});
     return KMT_STATUS_SUCCESS;
 }
 
