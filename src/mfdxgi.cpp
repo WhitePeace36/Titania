@@ -1406,20 +1406,18 @@ HRESULT WINAPI DxgiIface::GetUnknown(const GUID &key, const GUID &iid, void **ou
     if (!tt_probe_out_ptr(out)) return E_POINTER;
     GUID k, g;
     if (!tt_probe_guid_ref(key, &k) || !tt_probe_guid_ref(iid, &g)) return E_POINTER;
-    auto *sp = new (std::nothrow) tt::ComBox<tt::IUnknown>();
-    if (!sp) return E_OUTOFMEMORY;
-    tt::UnwindUndo sp_undo(sp, [](void *p) { if (p && !tt_unwind_ending) delete static_cast<tt::ComBox<tt::IUnknown> *>(p); });
+    tt::ComBoxPin<tt::IUnknown> sp;
     {
         tt::ScopedLock l(b->lock_);
-        for (auto &p : b->private_) if (p.first == k) { *sp = p.second; break; }
+        for (auto &p : b->private_) if (p.first == k) {
+            if (auto *n = p.second.node()) { n->pin(); sp.set(n); }
+            break;
+        }
     }
-    if (!*sp) { sp_undo.end(); delete sp; return MF_E_NOT_FOUND; }
-    if (!tt_probe_com_iface(sp->get(), 3, true)) { sp_undo.end(); delete sp; return E_NOINTERFACE; }
+    if (!sp) return MF_E_NOT_FOUND;
+    if (!tt_probe_com_iface(sp.get(), 3, true)) return E_NOINTERFACE;
     HRESULT hr;
-    { tt::AppCall app; hr = (*sp)->QueryInterface(g, out); }
-    sp_undo.back();
-    sp_undo.end();
-    delete sp;
+    { tt::AppCall app; hr = sp->QueryInterface(g, out); }
     return hr;
 }
 HRESULT WINAPI DxgiIface::SetUnknown(const GUID &key, tt::IUnknown *unk)

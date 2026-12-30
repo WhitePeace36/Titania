@@ -5,6 +5,7 @@
 #include "d2d1_effect.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -1311,7 +1312,7 @@ static bool dxbc_is_stage(const BYTE *buf, UINT32 size, UINT16 expected_type)
     if (!buf || size < 32 || memcmp(buf, "DXBC", 4) != 0) return false;
     UINT32 nchunks = 0;
     memcpy(&nchunks, buf + 28, 4);
-    if (nchunks > 64 || 32u + nchunks * 4u > size) return false;
+    if (nchunks > (size - 32u) / 4u) return false;
     for (UINT32 i = 0; i < nchunks; i++) {
         UINT32 off = 0;
         memcpy(&off, buf + 32 + i * 4, 4);
@@ -1475,7 +1476,8 @@ public:
     }
 };
 
-template <class D, class I> class RenderInfoBase : public tt::Com<D, I> {
+template <class D, class I> class RenderInfoBase : public I {
+    LONG refs_ = 1;
 public:
     Device *dev_;
     UINT32 input_count_;
@@ -1483,7 +1485,27 @@ public:
     UINT32 precision_ = 0, depth_ = 0, hint_ = 0;
     BOOL cached_ = FALSE;
     RenderInfoBase(Device *d, UINT32 n) : dev_(d), input_count_(n), input_descs_(n, D2D1_INPUT_DESCRIPTION_{ 0, 0 }) { d->AddRef(); }
-    ~RenderInfoBase() { dev_->Release(); }
+    ~RenderInfoBase() { if (dev_) dev_->Release(); }
+    static void destroy(void *p) { delete static_cast<D *>(p); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) D::destroy(static_cast<D *>(this));
+        return (ULONG)r;
+    }
+protected:
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        const GUID *piid = tt_refiid_ptr(iid);
+        HRESULT hr = iids.size() <= 1
+            ? tt_com_qi_check1(piid, out, iids.size() ? *iids.begin() : nullptr, true)
+            : tt_com_qi_check(piid, out, iids.begin(), iids.size(), true);
+        if (hr != S_OK) return hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<I *>(this), static_cast<I *>(this));
+    }
+public:
     bool shader_loaded_locked(const GUID &id) const
     {
         for (const auto &s : dev_->loaded_shaders) if (s.id == id) return true;
@@ -1540,11 +1562,28 @@ public:
     D2D1_BLEND_DESC_ blend_ = {};
     D2D1_VERTEX_RANGE_ vrange_ = {};
     using RenderInfoBase::RenderInfoBase;
-    ~DrawInfoImpl()
+    static void destroy(void *p)
     {
-        tt::AppCall ac;
-        for (auto *t : textures_) if (t) t->Release();
-        if (vbuf_) vbuf_->Release();
+        auto *self = static_cast<DrawInfoImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            for (auto &t : self->textures_) {
+                ID2D1ResourceTexture *cur = t;
+                t = nullptr;
+                if (cur) tt::com_release_safe(cur);
+            }
+            if (ID2D1VertexBuffer_ *vb = self->vbuf_) {
+                self->vbuf_ = nullptr;
+                tt::com_release_safe(vb);
+            }
+            if (Device *d = self->dev_) {
+                self->dev_ = nullptr;
+                d->Release();
+            }
+            rearm.end();
+        }
+        delete self;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1RenderInfo, &IID_ID2D1DrawInfo }); }
     HRESULT WINAPI SetPixelShaderConstantBuffer(const BYTE *buf, UINT32 sz) override
@@ -1649,7 +1688,25 @@ public:
     GUID cs_id_ = {};
     bool has_cs_ = false;
     using RenderInfoBase::RenderInfoBase;
-    ~ComputeInfoImpl() { tt::AppCall ac; for (auto *t : textures_) if (t) t->Release(); }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<ComputeInfoImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            for (auto &t : self->textures_) {
+                ID2D1ResourceTexture *cur = t;
+                t = nullptr;
+                if (cur) tt::com_release_safe(cur);
+            }
+            if (Device *d = self->dev_) {
+                self->dev_ = nullptr;
+                d->Release();
+            }
+            rearm.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1RenderInfo, &IID_ID2D1ComputeInfo }); }
     HRESULT WINAPI SetComputeShaderConstantBuffer(const BYTE *buf, UINT32 sz) override
     {
@@ -2456,8 +2513,15 @@ public:
     struct ImgRef {
         ID2D1Image *img = nullptr;
         explicit ImgRef(ID2D1Image *p) : img(p) {}
-        ~ImgRef() { if (img) { tt::AppCall ac; img->Release(); } }
+        ~ImgRef() { if (img) tt::com_release_safe(img); }
     };
+    static void drop_img_ref_box(void *p)
+    {
+        if (!p || tt_unwind_ending) return;
+        auto *box = static_cast<std::shared_ptr<ImgRef> *>(p);
+        std::shared_ptr<ImgRef> hold = std::move(*box);
+        delete box;
+    }
     struct InputArray {
         std::unique_ptr<std::shared_ptr<ImgRef>[]> p;
         size_t n = 0;
@@ -2525,18 +2589,50 @@ public:
     ~CustomEffect()
     {
         unpublish();
-        for (Entry &e : entries) {
-            if (is_iface_prop(e.type)) {
-                tt::IUnknown *u = nullptr;
-                memcpy(&u, e.b, sizeof u);
-                if (u) { tt::AppCall ac; u->Release(); }
+        if (dev) dev->Release();
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<CustomEffect *>(p);
+        if (!self) return;
+        self->unpublish();
+        if (tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            for (Entry &e : self->entries) {
+                if (is_iface_prop(e.type)) {
+                    tt::IUnknown *u = nullptr;
+                    memcpy(&u, e.b, sizeof u);
+                    if (u) {
+                        memset(e.b, 0, sizeof u);
+                        tt::com_release_safe(u);
+                    }
+                }
             }
+            if (ID2D1EffectImpl_ *im = self->impl) {
+                self->impl = nullptr;
+                tt::com_release_safe(im);
+            }
+            if (TransformGraphImpl *gr = self->graph) {
+                self->graph = nullptr;
+                detach_and_release_graph(gr);
+            }
+            if (EffectContextImpl *ec = self->ectx) {
+                self->ectx = nullptr;
+                ec->Release();
+            }
+            while (self->inputs.n) {
+                std::shared_ptr<ImgRef> item = std::move(self->inputs.p[--self->inputs.n]);
+                item.reset();
+            }
+            self->inputs.p.reset();
+            if (Device *d = self->dev) {
+                self->dev = nullptr;
+                d->Release();
+            }
+            rearm.end();
         }
-        if (impl) { tt::AppCall ac; impl->Release(); }
-        if (graph) detach_and_release_graph(graph);
-        if (ectx) ectx->Release();
-        inputs.clear();
-        dev->Release();
+        delete self;
     }
     bool try_addref()
     {
@@ -2569,7 +2665,7 @@ public:
     {
         if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(&output);
         ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) { unpublish(); delete this; }
+        if (!r) destroy(this);
         return r;
     }
     UINT32 WINAPI GetValueSize(UINT32 i) override
@@ -2765,7 +2861,7 @@ public:
     }
     static void detach_and_release_graph(void *p)
     {
-        if (!p) return;
+        if (!p || tt_unwind_ending) return;
         auto *g = static_cast<TransformGraphImpl *>(p);
         AdoptPin gp(static_cast<ID2D1TransformGraph_ *>(g));
         g->detach();
@@ -2773,8 +2869,8 @@ public:
     static void input_array_unwind(void *p)
     {
         auto *g = static_cast<InputArray *>(p);
-        if (!g) return;
-        if (!tt_unwind_ending) {
+        if (!g || tt_unwind_ending) return;
+        if (g->n) {
             tt::UnwindUndo again(g, input_array_unwind);
             while (g->n) {
                 std::shared_ptr<ImgRef> item = std::move(g->p[--g->n]);
@@ -2789,7 +2885,7 @@ public:
         SelfPin self_pin(static_cast<ID2D1Effect *>(this));
         auto *box = new (std::nothrow) std::shared_ptr<ImgRef>();
         if (!box) return;
-        tt::UnwindUndo box_u(box, [](void *p) { delete static_cast<std::shared_ptr<ImgRef> *>(p); });
+        tt::UnwindUndo box_u(box, drop_img_ref_box);
         if (img) {
             if (!tt_probe_com_iface(img, 3, true)) { box_u.end(); delete box; return; }
             *box = tt::try_make_shared<ImgRef>(nullptr);
@@ -2846,7 +2942,7 @@ public:
             graph = ng;
             ng->AddRef();
         }
-        tt::UnwindUndo ng_undo(ng, [](void *p) { if (p) ((TransformGraphImpl *)p)->Release(); });
+        tt::UnwindUndo ng_undo(ng, [](void *p) { if (p && !tt_unwind_ending) ((TransformGraphImpl *)p)->Release(); });
         tt::UnwindUndo old_g_undo(old_g, detach_and_release_graph);
         tt::UnwindUndo gone_undo(gone, input_array_unwind);
         while (gone->n) {
@@ -2870,8 +2966,7 @@ public:
         ID2D1Image *z = nullptr;
         auto *ref_box = new (std::nothrow) std::shared_ptr<ImgRef>();
         if (!ref_box) { (void)tt_probe_poke_copy(img, &z, sizeof z); return; }
-        std::unique_ptr<std::shared_ptr<ImgRef>> ref_own(ref_box);
-        tt::UnwindUndo ref_undo(ref_box, [](void *p) { delete static_cast<std::shared_ptr<ImgRef> *>(p); });
+        tt::UnwindUndo ref_undo(ref_box, drop_img_ref_box);
         {
             FLock l(dev->factory);
             if (i < inputs.size()) *ref_box = inputs[i];
@@ -2884,6 +2979,7 @@ public:
             (void)tt_probe_poke_copy(img, &z, sizeof z);
         }
         ref_undo.end();
+        drop_img_ref_box(ref_box);
     }
     UINT32 WINAPI GetInputCount() override { FLock l(dev->factory); return (UINT32)inputs.size(); }
     void WINAPI GetOutput(ID2D1Image **img) override { if (!img || !tt_mem_writable(img, sizeof(*img))) return; AddRef(); *img = &output; }
@@ -3299,8 +3395,7 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
     TransformGraphImpl::NodeRef *nr_raw = nullptr;
     auto *pt_box = new (std::nothrow) std::shared_ptr<CustomEffect::ImgRef>();
     if (!pt_box) return E_OUTOFMEMORY;
-    std::unique_ptr<std::shared_ptr<CustomEffect::ImgRef>> pt_own(pt_box);
-    tt::UnwindUndo pt_undo(pt_box, [](void *p) { delete static_cast<std::shared_ptr<CustomEffect::ImgRef> *>(p); });
+    tt::UnwindUndo pt_undo(pt_box, CustomEffect::drop_img_ref_box);
     {
         FLock l(ce->dev->factory);
         if (ce->graph) ce->graph->snapshot(&passthrough, &passthrough_idx, &nr_raw);
@@ -3311,13 +3406,13 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
         D2D1_RECT_L_ ir{};
         HRESULT hr = custom_input_rectl(h, (*pt_box)->img, &ir);
         pt_undo.end();
-        pt_own.reset();
+        CustomEffect::drop_img_ref_box(pt_box);
         if (FAILED(hr)) return hr;
         *out = { (float)ir.left / (float)h.sx(), (float)ir.top / (float)h.sy(), (float)ir.right / (float)h.sx(), (float)ir.bottom / (float)h.sy() };
         return S_OK;
     }
     pt_undo.end();
-    pt_own.reset();
+    CustomEffect::drop_img_ref_box(pt_box);
     ID2D1Transform *tr = nullptr;
     HRESULT qi_hr = E_NOINTERFACE;
     if (nr_pin.p && nr_pin.p->node) {
@@ -3340,15 +3435,14 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
         if (n) {
             auto *inputs_box = new (std::nothrow) CustomEffect::InputArray();
             if (!inputs_box) { o_undo.end(); tt_heap_free(in_opaque); r_undo.end(); tt_heap_free(in_rects); return E_OUTOFMEMORY; }
-            std::unique_ptr<CustomEffect::InputArray> inputs_own(inputs_box);
-            tt::UnwindUndo in_undo(inputs_box, [](void *p) { delete static_cast<CustomEffect::InputArray *>(p); });
+            tt::UnwindUndo in_undo(inputs_box, CustomEffect::input_array_unwind);
             UINT32 copy_n = 0;
             {
                 FLock l(ce->dev->factory);
                 copy_n = (UINT32)std::min<size_t>(n, ce->inputs.size());
                 if (copy_n) {
                     inputs_box->p = tt::try_make_unique<std::shared_ptr<CustomEffect::ImgRef>[]>(copy_n);
-                    if (!inputs_box->p) { in_undo.end(); inputs_own.reset(); o_undo.end(); tt_heap_free(in_opaque); r_undo.end(); tt_heap_free(in_rects); return E_OUTOFMEMORY; }
+                    if (!inputs_box->p) { in_undo.end(); CustomEffect::input_array_unwind(inputs_box); o_undo.end(); tt_heap_free(in_opaque); r_undo.end(); tt_heap_free(in_rects); return E_OUTOFMEMORY; }
                     inputs_box->n = copy_n;
                     for (UINT32 i = 0; i < copy_n; i++) inputs_box->p[i] = ce->inputs[i];
                 }
@@ -3356,9 +3450,10 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
             for (UINT32 i = 0; i < copy_n; i++) {
                 ID2D1Image *in_img = (*inputs_box)[i] ? (*inputs_box)[i]->img : nullptr;
                 HRESULT hr = custom_input_rectl(h, in_img, &in_rects[i]);
-                if (FAILED(hr)) { in_undo.end(); inputs_own.reset(); o_undo.end(); tt_heap_free(in_opaque); r_undo.end(); tt_heap_free(in_rects); return hr; }
+                if (FAILED(hr)) { in_undo.end(); CustomEffect::input_array_unwind(inputs_box); o_undo.end(); tt_heap_free(in_opaque); r_undo.end(); tt_heap_free(in_rects); return hr; }
             }
             in_undo.end();
+            CustomEffect::input_array_unwind(inputs_box);
         }
         D2D1_RECT_L_ out_r{}, out_op{};
         HRESULT hr;
@@ -3414,8 +3509,7 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
     TransformGraphImpl::NodeRef *nr0 = nullptr;
     auto *pt_box = new (std::nothrow) std::shared_ptr<CustomEffect::ImgRef>();
     if (!pt_box) return E_OUTOFMEMORY;
-    std::unique_ptr<std::shared_ptr<CustomEffect::ImgRef>> pt_own(pt_box);
-    tt::UnwindUndo pt_undo(pt_box, [](void *p) { delete static_cast<std::shared_ptr<CustomEffect::ImgRef> *>(p); });
+    tt::UnwindUndo pt_undo(pt_box, CustomEffect::drop_img_ref_box);
     {
         FLock l(ce->dev->factory);
         if (ce->graph) ce->graph->snapshot(&passthrough, &passthrough_idx, &nr0);
@@ -3426,10 +3520,11 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
     if (passthrough) {
         if (*pt_box && (*pt_box)->img) dc->DrawImage((*pt_box)->img, &offset, rect, interp, composite);
         pt_undo.end();
+        CustomEffect::drop_img_ref_box(pt_box);
         return S_OK;
     }
     pt_undo.end();
-    pt_own.reset();
+    CustomEffect::drop_img_ref_box(pt_box);
     if (!has_out) return S_OK;
     D2D1_RECT_F bounds = {};
     HRESULT hr = custom_effect_bounds(h, o, &bounds);

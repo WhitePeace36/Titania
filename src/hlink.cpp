@@ -6,6 +6,7 @@
  * IHttpNegotiate), and all 16 hlink.dll APIs integrated with urlmon monikers and ole32.
  */
 #include "titania.h"
+#include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -395,11 +396,12 @@ static bool probe_moniker_absolute(ttcom::IMoniker *mk, bool reduce_and_enum)
         WCHAR *dn = nullptr;
         HRESULT dhr;
         { tt::AppCall app; dhr = mk->GetDisplayName(bc, nullptr, &dn); }
+        if (SUCCEEDED(dhr) && dn) refs.hold(dn, co_free_hl);
         if (bc) refs.undo(bc);
         if (SUCCEEDED(dhr) && dn) {
             std::u16string out;
             read_guest_wstr_hl(dn, out);
-            co_free_hl(dn);
+            refs.undo(dn);
             abs = has_url_scheme_hl(out) || is_dos_path_hl(out);
         }
     }
@@ -459,11 +461,12 @@ std::u16string moniker_display_name(ttcom::IMoniker *mk)
     WCHAR *dn = nullptr;
     HRESULT dhr;
     { tt::AppCall app; dhr = mk->GetDisplayName(bc, nullptr, &dn); }
+    if (SUCCEEDED(dhr) && dn) refs.hold(dn, co_free_hl);
     if (bc) refs.undo(bc);
     std::u16string out;
     if (SUCCEEDED(dhr) && dn) {
         read_guest_wstr_hl(dn, out);
-        co_free_hl(dn);
+        refs.undo(dn);
     }
     return out;
 }
@@ -1719,8 +1722,8 @@ class StdHlinkBrowseContext final : public IHlinkBrowseContext_hl {
     static void drain_hlink_vec(void *p)
     {
         auto *v = static_cast<std::vector<tt::ComBox<IHlink_hl>> *>(p);
-        if (!v) return;
-        if (!tt_unwind_ending) {
+        if (!v || tt_unwind_ending) return;
+        if (!v->empty()) {
             tt::UnwindUndo rearm(v, drain_hlink_vec);
             while (!v->empty()) {
                 auto x = std::move(v->back());
@@ -1735,8 +1738,8 @@ class StdHlinkBrowseContext final : public IHlinkBrowseContext_hl {
     static void drain_stack_entries(void *p)
     {
         auto *v = static_cast<std::vector<StackEntry> *>(p);
-        if (!v) return;
-        if (!tt_unwind_ending) {
+        if (!v || tt_unwind_ending) return;
+        if (!v->empty()) {
             tt::UnwindUndo rearm(v, drain_stack_entries);
             while (!v->empty()) {
                 auto s = std::move(v->back());
@@ -1839,13 +1842,15 @@ class StdHlinkBrowseContext final : public IHlinkBrowseContext_hl {
             HLBWINFO_ bw = {};
             int32_t cur_idx = -1;
             DWORD next_id = 1;
-            pthread_mutex_lock(&owner_->lock_);
-            has_bw = owner_->has_bwinfo_;
-            bw = owner_->bwinfo_;
-            cur_idx = (int32_t)owner_->current_idx_;
-            next_id = (DWORD)owner_->next_hlid_;
-            *snap = owner_->stack_;
-            pthread_mutex_unlock(&owner_->lock_);
+            {
+                tt::ScopedLock l(owner_->lock_);
+                has_bw = owner_->has_bwinfo_;
+                bw = owner_->bwinfo_;
+                cur_idx = (int32_t)owner_->current_idx_;
+                next_id = (DWORD)owner_->next_hlid_;
+                if (!tt::try_vec_grow(*snap, owner_->stack_.size())) return E_OUTOFMEMORY_;
+                *snap = owner_->stack_;
+            }
             auto write_exact = [&](const void *src, ULONG sz) -> HRESULT {
                 ULONG wr = 0;
                 HRESULT whr;
@@ -1905,8 +1910,8 @@ public:
     static void destroy(void *p)
     {
         auto *self = static_cast<StdHlinkBrowseContext *>(p);
-        if (!self) return;
-        if (!tt_unwind_ending) {
+        if (!self || tt_unwind_ending) return;
+        {
             tt::UnwindUndo rearm(self, destroy);
             while (!self->regs_.empty()) {
                 auto &back = self->regs_.back();
@@ -1926,9 +1931,6 @@ public:
                 if (ln) ln->release();
             }
             rearm.end();
-        } else {
-            for (auto &e : self->regs_) { (void)e.unk.detach(); (void)e.mk.detach(); }
-            for (auto &s : self->stack_) { (void)s.link.detach(); }
         }
         delete self;
     }
@@ -1972,10 +1974,13 @@ public:
         auto *mn = tt::ComBoxNode<ttcom::IMoniker>::retain(pimk);
         if (!mn) return E_OUTOFMEMORY_;
         self.hold(mn, [](void *p) { static_cast<tt::ComBoxNode<ttcom::IMoniker> *>(p)->release(); });
-        pthread_mutex_lock(&lock_);
-        DWORD c = next_cookie_++;
-        regs_.push_back({ c, tt::ComBox<tt::IUnknown>(un), tt::ComBox<ttcom::IMoniker>(mn) });
-        pthread_mutex_unlock(&lock_);
+        DWORD c = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(regs_, regs_.size() + 1)) return E_OUTOFMEMORY_;
+            c = next_cookie_++;
+            regs_.push_back({ c, tt::ComBox<tt::IUnknown>(un), tt::ComBox<ttcom::IMoniker>(mn) });
+        }
         self.give(mn);
         self.give(un);
         if (!tt_poke_copy(pdwRegister, &c, sizeof c)) {
@@ -1995,37 +2000,28 @@ public:
         AddRef();
         self.hold(this);
 
-        auto *snap = new (std::nothrow) std::vector<RegEntry>();
-        if (!snap) return E_OUTOFMEMORY_;
-        tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<RegEntry> *>(p); });
-        pthread_mutex_lock(&lock_);
-        *snap = regs_;
-        pthread_mutex_unlock(&lock_);
+        tt::BoxVec<RegEntry> snap;
+        if (!snap.v) return E_OUTOFMEMORY_;
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(*snap.v, regs_.size())) return E_OUTOFMEMORY_;
+            *snap.v = regs_;
+        }
 
-        for (auto &r : *snap) {
+        for (auto &r : *snap.v) {
             if (!r.mk || !tt_probe_com_slots(r.mk.get(), { 13 }, false)) continue;
             HRESULT eq;
             { tt::AppCall app; eq = r.mk->IsEqual(pimk); }
             if (eq == S_OK) {
                 tt::IUnknown *found = r.unk.get();
-                if (!tt::com_addref_safe(found)) {
-                    snap_undo.end();
-                    delete snap;
-                    return E_FAIL_;
-                }
+                if (!tt::com_addref_safe(found)) return E_FAIL_;
                 if (!tt_poke_copy(ppiunk, &found, sizeof found)) {
                     tt::com_release_safe(found);
-                    snap_undo.end();
-                    delete snap;
                     return E_POINTER;
                 }
-                snap_undo.end();
-                delete snap;
                 return S_OK;
             }
         }
-        snap_undo.end();
-        delete snap;
         return (HRESULT)0x800401E3; /* MK_E_UNAVAILABLE */
     }
 
@@ -2100,17 +2096,20 @@ public:
         tt::ComBox<IHlink_hl> hl;
         HRESULT hr = make_hlink(pimkTarget, pwzLocation, pwzFriendlyName, hl);
         if (FAILED(hr)) return hr;
-        pthread_mutex_lock(&lock_);
-        if (!stack_.empty()) {
-            pthread_mutex_unlock(&lock_);
-            hl.reset();
-            return CO_E_ALREADYINIT_;
+        HRESULT ret = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            if (!stack_.empty()) {
+                ret = CO_E_ALREADYINIT_;
+            } else if (!tt::try_vec_grow(stack_, stack_.size() + 1)) {
+                ret = E_OUTOFMEMORY_;
+            } else {
+                stack_.push_back({ next_hlid_++, std::move(hl) });
+                current_idx_ = 0;
+                dirty_ = true;
+            }
         }
-        stack_.push_back({ next_hlid_++, std::move(hl) });
-        current_idx_ = 0;
-        dirty_ = true;
-        pthread_mutex_unlock(&lock_);
-        return S_OK;
+        return ret;
     }
 
     HRESULT WINAPI OnNavigateHlink(DWORD grfHLNF, ttcom::IMoniker *pimkTarget, const WCHAR *pwzLocation,
@@ -2131,26 +2130,21 @@ public:
         if (!dropped) return E_OUTOFMEMORY_;
         self.hold(dropped, drain_hlink_vec);
         ULONG id = 0;
-        pthread_mutex_lock(&lock_);
-        if (!tt::try_vec_grow(stack_, stack_.size() + 1)) {
-            pthread_mutex_unlock(&lock_);
-            return E_OUTOFMEMORY_;
-        }
-        if (current_idx_ >= 0 && current_idx_ + 1 < (int)stack_.size()) {
-            size_t tail = stack_.size() - (size_t)(current_idx_ + 1);
-            if (!tt::try_vec_grow(*dropped, tail)) {
-                pthread_mutex_unlock(&lock_);
-                return E_OUTOFMEMORY_;
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(stack_, stack_.size() + 1)) return E_OUTOFMEMORY_;
+            if (current_idx_ >= 0 && current_idx_ + 1 < (int)stack_.size()) {
+                size_t tail = stack_.size() - (size_t)(current_idx_ + 1);
+                if (!tt::try_vec_grow(*dropped, tail)) return E_OUTOFMEMORY_;
+                for (size_t i = (size_t)(current_idx_ + 1); i < stack_.size(); i++)
+                    dropped->push_back(std::move(stack_[i].link));
+                stack_.resize((size_t)(current_idx_ + 1));
             }
-            for (size_t i = (size_t)(current_idx_ + 1); i < stack_.size(); i++)
-                dropped->push_back(std::move(stack_[i].link));
-            stack_.resize((size_t)(current_idx_ + 1));
+            id = next_hlid_++;
+            stack_.push_back({ id, std::move(hl) });
+            current_idx_ = (int)stack_.size() - 1;
+            dirty_ = true;
         }
-        id = next_hlid_++;
-        stack_.push_back({ id, std::move(hl) });
-        current_idx_ = (int)stack_.size() - 1;
-        dirty_ = true;
-        pthread_mutex_unlock(&lock_);
         self.undo(dropped);
         if (puHLID && !tt_poke_copy(puHLID, &id, sizeof id)) return E_POINTER;
         return S_OK;
@@ -2186,14 +2180,16 @@ public:
         auto *snap = new (std::nothrow) std::vector<StackEntry>();
         if (!snap) return E_OUTOFMEMORY_;
         self.hold(snap, drain_stack_entries);
-        pthread_mutex_lock(&lock_);
-        *snap = stack_;
-        pthread_mutex_unlock(&lock_);
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(*snap, stack_.size())) return E_OUTOFMEMORY_;
+            *snap = stack_;
+        }
 
         auto *out = new (std::nothrow) std::vector<std::pair<ULONG, std::u16string>>();
         if (!out) return E_OUTOFMEMORY_;
-        tt::UnwindUndo out_undo(out, [](void *p) { delete static_cast<std::vector<std::pair<ULONG, std::u16string>> *>(p); });
-        out->reserve(snap->size());
+        tt::UnwindUndo out_undo(out, [](void *p) { if (p && !tt_unwind_ending) delete static_cast<std::vector<std::pair<ULONG, std::u16string>> *>(p); });
+        if (!tt::try_vec_grow(*out, snap->size())) { out_undo.end(); delete out; return E_OUTOFMEMORY_; }
         for (auto &p : *snap) {
             WCHAR *fn = nullptr;
             if (SUCCEEDED(p.link->GetFriendlyName(grfHLFNAMEF, &fn)) && fn) {
@@ -2262,13 +2258,19 @@ public:
         if (piunkOuter) return CLASS_E_NOAGG_;
         StdHlinkBrowseContext *c = new (std::nothrow) StdHlinkBrowseContext();
         if (!c) return E_OUTOFMEMORY;
-        pthread_mutex_lock(&lock_);
-        c->has_bwinfo_ = has_bwinfo_;
-        c->bwinfo_ = bwinfo_;
-        c->stack_ = stack_;
-        c->current_idx_ = current_idx_;
-        c->next_hlid_ = next_hlid_;
-        pthread_mutex_unlock(&lock_);
+        bool ok = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (tt::try_vec_grow(c->stack_, stack_.size())) {
+                c->has_bwinfo_ = has_bwinfo_;
+                c->bwinfo_ = bwinfo_;
+                c->stack_ = stack_;
+                c->current_idx_ = current_idx_;
+                c->next_hlid_ = next_hlid_;
+                ok = true;
+            }
+        }
+        if (!ok) { c->Release(); return E_OUTOFMEMORY; }
         HRESULT hr = c->QueryInterface(riid, (void **)ppiunkObj);
         c->Release();
         return hr;
@@ -2296,18 +2298,29 @@ public:
                     s.link.reset();
                 }
             }
-            ~CloseHold() { drain(); }
+            static void destroy(void *p)
+            {
+                auto *ch = static_cast<CloseHold *>(p);
+                if (!ch || tt_unwind_ending) return;
+                if (!ch->old_regs.empty() || !ch->old_stack.empty()) {
+                    tt::UnwindUndo rearm(ch, destroy);
+                    ch->drain();
+                    rearm.end();
+                }
+                delete ch;
+            }
         };
         tt::CallRefs refs;
         auto *box = new (std::nothrow) CloseHold();
-        if (box) refs.hold(box, [](void *p) { delete static_cast<CloseHold *>(p); });
+        if (box) refs.hold(box, CloseHold::destroy);
         CloseHold fb;
         CloseHold &h = box ? *box : fb;
-        pthread_mutex_lock(&lock_);
-        h.old_regs.swap(regs_);
-        h.old_stack.swap(stack_);
-        current_idx_ = -1;
-        pthread_mutex_unlock(&lock_);
+        {
+            tt::ScopedLock l(lock_);
+            h.old_regs.swap(regs_);
+            h.old_stack.swap(stack_);
+            current_idx_ = -1;
+        }
         h.drain();
         return S_OK;
     }

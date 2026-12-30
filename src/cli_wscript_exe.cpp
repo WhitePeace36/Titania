@@ -6,6 +6,8 @@
 #include "cli_internal.h"
 #include "com.h"
 #include "oaidl.h"
+#include "util/call_refs.h"
+#include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
@@ -635,19 +637,28 @@ struct WshSite : WshActiveScriptSite {
         ULONG line = 0; LONG col = 0;
         ws src, desc;
         if (punk && tt_probe_com_iface(punk, 3, true)) {
+            tt::CallRefs refs;
             WshActiveScriptError *se = nullptr;
-            if (punk->QueryInterface(IID_IActiveScriptErr_, (void **)&se) >= 0 && se) {
+            HRESULT qhr;
+            { tt::AppCall app; qhr = punk->QueryInterface(IID_IActiveScriptErr_, (void **)&se); }
+            if (qhr >= 0 && se) {
+                refs.hold(se, [](void *p) { tt::com_release_safe(static_cast<WshActiveScriptError *>(p)); });
                 if (tt_probe_com_iface(se, 6, true)) {
                     DWORD ctx = 0;
-                    se->GetSourcePosition(&ctx, &line, &col);
+                    { tt::AppCall app; se->GetSourcePosition(&ctx, &line, &col); }
                     EXCEPINFO ei = {};
-                    if (se->GetExceptionInfo(&ei) >= 0) {
-                        if (ei.bstrSource) { tt_peek_guest_wstr(ei.bstrSource, src, true); tt_SysFreeString(ei.bstrSource); }
-                        if (ei.bstrDescription) { tt_peek_guest_wstr(ei.bstrDescription, desc, true); tt_SysFreeString(ei.bstrDescription); }
-                        if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                    HRESULT ehr;
+                    { tt::AppCall app; ehr = se->GetExceptionInfo(&ei); }
+                    if (ehr >= 0) {
+                        if (ei.bstrSource) refs.hold(ei.bstrSource, [](void *p) { tt_SysFreeString((BSTR)p); });
+                        if (ei.bstrDescription) refs.hold(ei.bstrDescription, [](void *p) { tt_SysFreeString((BSTR)p); });
+                        if (ei.bstrHelpFile) refs.hold(ei.bstrHelpFile, [](void *p) { tt_SysFreeString((BSTR)p); });
+                        if (ei.bstrSource) { tt_peek_guest_wstr(ei.bstrSource, src, true); refs.undo(ei.bstrSource); }
+                        if (ei.bstrDescription) { tt_peek_guest_wstr(ei.bstrDescription, desc, true); refs.undo(ei.bstrDescription); }
+                        if (ei.bstrHelpFile) refs.undo(ei.bstrHelpFile);
                     }
                 }
-                if (tt_probe_com_iface(se, 3, true)) se->Release();
+                refs.undo(se);
             }
         }
         if (src.empty()) src = u"Windows Script Host";

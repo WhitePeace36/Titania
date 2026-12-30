@@ -5295,7 +5295,30 @@ public:
     }
 };
 
-class NotifEnumerator final : public tt::Com<NotifEnumerator, IEnumWbemClassObject> {
+template <class D, class I> class WmiCom : public I {
+    LONG refs_ = 1;
+public:
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) D::destroy(static_cast<D *>(this));
+        return (ULONG)r;
+    }
+protected:
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        const GUID *piid = tt_refiid_ptr(iid);
+        HRESULT hr = iids.size() <= 1
+            ? tt_com_qi_check1(piid, out, iids.size() ? *iids.begin() : nullptr, true)
+            : tt_com_qi_check(piid, out, iids.begin(), iids.size(), true);
+        if (hr != S_OK) return hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<I *>(this), static_cast<I *>(this));
+    }
+};
+
+class NotifEnumerator final : public WmiCom<NotifEnumerator, IEnumWbemClassObject> {
     struct InternalSink final : IWbemObjectSink {
         NotifEnumerator *owner_;
         explicit InternalSink(NotifEnumerator *o) : owner_(o) {}
@@ -5366,15 +5389,29 @@ public:
     explicit NotifEnumerator(IWbemServices *svc) : svc_(svc) { if (svc_) svc_->AddRef(); }
     ~NotifEnumerator()
     {
-        if (svc_) {
-            svc_->CancelAsyncCall(&sink_);
-            svc_->Release();
-            svc_ = nullptr;
-        }
-        for (IWbemClassObject *o : queue_) if (o) o->Release();
-        queue_.clear();
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&lock_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<NotifEnumerator *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            if (IWbemServices *s = self->svc_) {
+                self->svc_ = nullptr;
+                tt::CallRefs r;
+                r.hold(s, [](void *x) { tt::com_release_safe(static_cast<IWbemServices *>(x)); });
+                if (tt_probe_com_iface(s, 7, true)) { tt::AppCall app; s->CancelAsyncCall(&self->sink_); }
+            }
+            while (!self->queue_.empty()) {
+                IWbemClassObject *o = self->queue_.front();
+                self->queue_.pop_front();
+                if (o) tt::com_release_safe(o);
+            }
+            rearm.end();
+        }
+        delete self;
     }
     IWbemObjectSink *sink() { return &sink_; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -5743,17 +5780,23 @@ class Services final : public tt::Com<Services, IWbemServices> {
     }
     HRESULT run(const query &q, LONG flags, IEnumWbemClassObject **e)
     {
+        if (!e || !tt_mem_writable(e, sizeof(*e))) return WBEM_E_INVALID_PARAMETER;
         std::vector<object> out;
         HRESULT hr = run_objects(q, out);
+        Enumerator *en = nullptr;
         if (hr != S_OK) {
             if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) {
-                *e = new (std::nothrow) Enumerator(hr);
-                return *e ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                en = new (std::nothrow) Enumerator(hr);
+                if (!en) return WBEM_E_OUT_OF_MEMORY;
+                if (!tt_poke(e, static_cast<IEnumWbemClassObject *>(en))) { en->Release(); return WBEM_E_INVALID_PARAMETER; }
+                return S_OK;
             }
             return hr;
         }
-        *e = new (std::nothrow) Enumerator(std::move(out));
-        return *e ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        en = new (std::nothrow) Enumerator(std::move(out));
+        if (!en) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke(e, static_cast<IEnumWbemClassObject *>(en))) { en->Release(); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
     HRESULT resolve_object_path(BSTR path, ClassObject **out_obj)
     {
@@ -5862,8 +5905,10 @@ class Services final : public tt::Com<Services, IWbemServices> {
             objs[0].genus = WBEM_GENUS_CLASS;
             for (prop &pr : objs[0].props) set_null(pr);
         }
-        *out_obj = new (std::nothrow) ClassObject(std::move(objs[0]));
-        return *out_obj ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        auto *co = new (std::nothrow) ClassObject(std::move(objs[0]));
+        if (!co) return WBEM_E_OUT_OF_MEMORY;
+        *out_obj = co;
+        return S_OK;
     }
     void unlink_async_op(const std::shared_ptr<async_op> &op)
     {
@@ -6373,8 +6418,9 @@ public:
             TT_TRACE("wmi: cannot parse query\n");
             if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) {
                 Enumerator *en = new (std::nothrow) Enumerator(WBEM_E_INVALID_QUERY);
-                *e = en;
-                return en ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                if (!en) return WBEM_E_OUT_OF_MEMORY;
+                if (!tt_poke(e, static_cast<IEnumWbemClassObject *>(en))) { en->Release(); return WBEM_E_INVALID_PARAMETER; }
+                return S_OK;
             }
             return WBEM_E_INVALID_QUERY;
         }
@@ -6469,6 +6515,13 @@ public:
         DWORD pid = process_id_of(target);
         return !pid || tt_system_process(tt_linux_id(pid));
     }
+    static HRESULT make_out_co(ClassObject **out_co, object &&out)
+    {
+        auto *co = new (std::nothrow) ClassObject(std::move(out));
+        if (!co) return WBEM_E_OUT_OF_MEMORY;
+        *out_co = co;
+        return S_OK;
+    }
     HRESULT exec_method_impl(BSTR path, BSTR method, IWbemContext *ctx, IWbemClassObject *in_params, ClassObject **out_co)
     {
         *out_co = nullptr;
@@ -6548,8 +6601,7 @@ public:
                     pCsh(scm);
                 }
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             if (ieq(m, "ChangeStartMode")) {
                 std::string smode;
@@ -6582,8 +6634,7 @@ public:
                     }
                 }
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             return WBEM_E_METHOD_NOT_IMPLEMENTED;
         }
@@ -6659,8 +6710,7 @@ public:
                     }
                 }
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             if (ieq(m, "SetDWORDValue") || ieq(m, "SetQWORDValue")) {
                 const bool is_qw = ieq(m, "SetQWORDValue");
@@ -6705,8 +6755,7 @@ public:
                     }
                 }
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             if (ieq(m, "SetBinaryValue") || ieq(m, "SetMultiStringValue")) {
                 const bool is_bin = ieq(m, "SetBinaryValue");
@@ -6744,8 +6793,7 @@ public:
                     }
                 }
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             if (ieq(m, "DeleteValue")) {
                 HANDLE hk = nullptr;
@@ -6755,8 +6803,7 @@ public:
                     if (pRcls) pRcls(hk);
                 }
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             if (ieq(m, "CheckAccess")) {
                 DWORD req = 3u /* KEY_QUERY_VALUE | KEY_SET_VALUE */;
@@ -6778,22 +6825,19 @@ public:
                 }
                 add_b(out, "bGranted", granted);
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             if (ieq(m, "CreateKey")) {
                 HANDLE hk = nullptr;
                 LONG rc = !valid_hdef ? 6 : (pRck ? pRck(root, (const WCHAR *)subkey.c_str(), 0, nullptr, 0, 0x20019u /* KEY_READ */ | 0x20006u /* KEY_WRITE */ | view, nullptr, &hk, nullptr) : 1);
                 if (rc == 0 && hk && pRcls) pRcls(hk);
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             if (ieq(m, "DeleteKey")) {
                 LONG rc = !valid_hdef ? 6 : (pRdk ? pRdk(root, (const WCHAR *)subkey.c_str(), view, 0) : 1);
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             if (ieq(m, "EnumKey")) {
                 HANDLE hk = nullptr;
@@ -6808,8 +6852,7 @@ public:
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
                 if (rc == 0 && !names.empty()) add_s_arr(out, "sNames", std::move(names));
                 else add_null(out, "sNames", CIM_STRING | CIM_FLAG_ARRAY);
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             if (ieq(m, "EnumValues")) {
                 HANDLE hk = nullptr;
@@ -6833,8 +6876,7 @@ public:
                     add_null(out, "sNames", CIM_STRING | CIM_FLAG_ARRAY);
                     add_null(out, "Types", CIM_SINT32 | CIM_FLAG_ARRAY);
                 }
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             if (ieq(m, "GetStringValue") || ieq(m, "GetExpandedStringValue") ||
                 ieq(m, "GetDWORDValue") || ieq(m, "GetQWORDValue") ||
@@ -6958,8 +7000,7 @@ public:
                     }
                 }
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             return WBEM_E_METHOD_NOT_IMPLEMENTED;
         }
@@ -6987,8 +7028,7 @@ public:
                 add_u8_arr(out, "SD", std::move(sd_bytes));
                 add_id_qual(out.props.back(), 0);
                 add_i(out, "ReturnValue", 0, CIM_UINT32);
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             return WBEM_E_METHOD_NOT_IMPLEMENTED;
         }
@@ -7016,8 +7056,7 @@ public:
                 }
                 tt_VariantClear(&v);
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             return WBEM_E_METHOD_NOT_IMPLEMENTED;
         }
@@ -7091,8 +7130,7 @@ public:
                 }
             }
             target->Release();
-            *out_co = new (std::nothrow) ClassObject(std::move(out));
-            return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            return make_out_co(out_co, std::move(out));
         }
         if (ieq(m, "GetOwner")) {
             if (genus != WBEM_GENUS_INSTANCE) {
@@ -7104,8 +7142,7 @@ public:
                 add_null(out, "User", CIM_STRING); add_id_qual(out.props.back(), 0);
                 add_null(out, "Domain", CIM_STRING); add_id_qual(out.props.back(), 1);
                 target->Release();
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             using gun_t = BOOL (WINAPI *)(WCHAR *, DWORD *);
             auto gun = (gun_t)tt_builtin_lookup("advapi32", "GetUserNameW");
@@ -7122,8 +7159,7 @@ public:
             add_s(out, "User", user, CIM_STRING); add_id_qual(out.props.back(), 0);
             add_s(out, "Domain", dom, CIM_STRING); add_id_qual(out.props.back(), 1);
             target->Release();
-            *out_co = new (std::nothrow) ClassObject(std::move(out));
-            return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            return make_out_co(out_co, std::move(out));
         }
         if (ieq(m, "GetOwnerSid")) {
             if (genus != WBEM_GENUS_INSTANCE) {
@@ -7134,15 +7170,13 @@ public:
                 add_i(out, "ReturnValue", 2, CIM_UINT32);
                 add_null(out, "Sid", CIM_STRING); add_id_qual(out.props.back(), 0);
                 target->Release();
-                *out_co = new (std::nothrow) ClassObject(std::move(out));
-                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                return make_out_co(out_co, std::move(out));
             }
             std::string sid_str = tt_fp::user_sid_string();
             add_i(out, "ReturnValue", 0, CIM_UINT32);
             add_s(out, "Sid", sid_str, CIM_STRING); add_id_qual(out.props.back(), 0);
             target->Release();
-            *out_co = new (std::nothrow) ClassObject(std::move(out));
-            return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            return make_out_co(out_co, std::move(out));
         }
         if (ieq(m, "Terminate")) {
             if (genus != WBEM_GENUS_INSTANCE) {
@@ -7175,8 +7209,7 @@ public:
             }
             add_i(out, "ReturnValue", rc, CIM_UINT32);
             target->Release();
-            *out_co = new (std::nothrow) ClassObject(std::move(out));
-            return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            return make_out_co(out_co, std::move(out));
         }
         target->Release();
         return WBEM_E_METHOD_NOT_IMPLEMENTED;
@@ -7339,7 +7372,7 @@ template <class T> struct WmiBox {
     static void drop_fn(void *x) { if (x && !tt_unwind_ending) static_cast<WmiBox *>(x)->release(); }
 };
 
-class HiPerfEnum final : public tt::Com<HiPerfEnum, IWbemHiPerfEnum> {
+class HiPerfEnum final : public WmiCom<HiPerfEnum, IWbemHiPerfEnum> {
     struct item { LONG id; WmiBox<IWbemObjectAccess> *obj; };
     struct BoxList {
         WmiBox<IWbemObjectAccess> **arr = nullptr;
@@ -7356,8 +7389,8 @@ class HiPerfEnum final : public tt::Com<HiPerfEnum, IWbemHiPerfEnum> {
         static void cleanup(void *p)
         {
             auto *bl = static_cast<BoxList *>(p);
-            if (!bl) return;
-            if (!tt_unwind_ending) {
+            if (!bl || tt_unwind_ending) return;
+            if (bl->n) {
                 tt::UnwindUndo rearm(bl, cleanup);
                 bl->drain();
                 rearm.end();
@@ -7397,9 +7430,23 @@ public:
     HiPerfEnum() = default;
     ~HiPerfEnum()
     {
-        for (size_t i = 0; i < items_n_; i++) items_[i].obj->release();
         free(items_);
         pthread_mutex_destroy(&lock_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<HiPerfEnum *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->items_n_) {
+            tt::UnwindUndo rearm(self, destroy);
+            while (self->items_n_) {
+                auto *obj = self->items_[--self->items_n_].obj;
+                self->items_[self->items_n_].obj = nullptr;
+                if (obj) obj->release();
+            }
+            rearm.end();
+        }
+        delete self;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemHiPerfEnum }); }
     HRESULT WINAPI AddObjects(LONG flags, ULONG count, LONG *ids, IWbemObjectAccess **objs) override
@@ -7692,7 +7739,7 @@ public:
     }
 };
 
-class Refresher final : public tt::Com<Refresher, IWbemRefresher> {
+class Refresher final : public WmiCom<Refresher, IWbemRefresher> {
     struct obj_entry { LONG id; WmiBox<IWbemServices> *ns; std::u16string path; WmiBox<IWbemClassObject> *obj; };
     struct enum_entry { LONG id; WmiBox<IWbemServices> *ns; std::u16string cls; WmiBox<HiPerfEnum> *en; };
     struct child_entry { LONG id; WmiBox<IWbemRefresher> *child; };
@@ -7769,10 +7816,34 @@ public:
     Refresher() = default;
     ~Refresher()
     {
-        for (auto &e : objs_) { e.ns->release(); e.obj->release(); }
-        for (auto &e : enums_) { e.ns->release(); e.en->release(); }
-        for (auto &e : children_) { e.child->release(); }
         pthread_mutex_destroy(&lock_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<Refresher *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->objs_.empty()) {
+                auto &e = self->objs_.back();
+                if (auto *ns = e.ns) { e.ns = nullptr; ns->release(); continue; }
+                if (auto *obj = e.obj) { e.obj = nullptr; obj->release(); continue; }
+                self->objs_.pop_back();
+            }
+            while (!self->enums_.empty()) {
+                auto &e = self->enums_.back();
+                if (auto *ns = e.ns) { e.ns = nullptr; ns->release(); continue; }
+                if (auto *en = e.en) { e.en = nullptr; en->release(); continue; }
+                self->enums_.pop_back();
+            }
+            while (!self->children_.empty()) {
+                auto *c = self->children_.back().child;
+                self->children_.pop_back();
+                if (c) c->release();
+            }
+            rearm.end();
+        }
+        delete self;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

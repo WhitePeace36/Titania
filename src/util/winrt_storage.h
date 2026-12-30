@@ -7,6 +7,7 @@
 #include "guest_probe.h"
 #include "box_vec.h"
 #include "call_refs.h"
+#include "com_box.h"
 #include "try_alloc.h"
 #include "unwind_undo.h"
 #include <algorithm>
@@ -50,9 +51,38 @@ struct WinRtTxStream {
     }
     ~WinRtTxStream()
     {
-        if (stream) { tt::AppCall app; stream->Release(); }
-        close_and_release(retired);
+        tt::IInspectable *s = stream; stream = nullptr;
+        tt::IInspectable *r = retired; retired = nullptr;
         pthread_mutex_destroy(&mu);
+        if (tt_unwind_ending || (!s && !r)) return;
+        struct Drain {
+            tt::IInspectable *stream = nullptr;
+            tt::IInspectable *retired = nullptr;
+            static void run(void *p)
+            {
+                auto *d = static_cast<Drain *>(p);
+                if (!d || tt_unwind_ending) return;
+                {
+                    tt::UnwindUndo rearm(d, run);
+                    if (tt::IInspectable *cur = d->stream) {
+                        d->stream = nullptr;
+                        tt::com_release_safe(cur);
+                    }
+                    if (tt::IInspectable *ret = d->retired) {
+                        d->retired = nullptr;
+                        close_and_release(ret);
+                    }
+                    rearm.end();
+                }
+                delete d;
+            }
+        };
+        if (auto *d = new (std::nothrow) Drain{ s, r }) {
+            Drain::run(d);
+        } else {
+            if (s) tt::com_release_safe(s);
+            if (r) close_and_release(r);
+        }
     }
     WinRtTxStream(const WinRtTxStream &) = delete;
     WinRtTxStream &operator=(const WinRtTxStream &) = delete;

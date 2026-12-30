@@ -737,10 +737,10 @@ struct VarBoxPin {
     VarBoxNode *h_ = nullptr;
     tt::UnwindUndo undo_;
     __attribute__((always_inline)) VarBoxPin()
-        : undo_(nullptr, [](void *p) { if (p) static_cast<VarBoxNode *>(p)->release(); }) {}
+        : undo_(nullptr, [](void *p) { if (p && !tt_unwind_ending) static_cast<VarBoxNode *>(p)->release(); }) {}
     __attribute__((always_inline)) explicit VarBoxPin(VarBox &&box)
         : h_(box.detach()),
-          undo_(static_cast<void *>(h_), [](void *p) { if (p) static_cast<VarBoxNode *>(p)->release(); }) {}
+          undo_(static_cast<void *>(h_), [](void *p) { if (p && !tt_unwind_ending) static_cast<VarBoxNode *>(p)->release(); }) {}
     __attribute__((always_inline)) ~VarBoxPin()
     {
         undo_.end();
@@ -8280,13 +8280,9 @@ public:
         VARIANT cp;
         HRESULT hr = safe_copy_variant_ind(&c, &cp);
         if (hr < 0) return hr;
-        auto *cp_box = new (std::nothrow) VarBox(adopt_var(cp));
-        if (!cp_box || !*cp_box) {
-            delete cp_box;
-            return E_OUTOFMEMORY;
-        }
-        tt::UnwindUndo cp_undo(cp_box, [](void *p) { delete static_cast<VarBox *>(p); });
-        VARIANT &cp_v = (*cp_box)->v;
+        VarBoxPin cp_pin(adopt_var(cp));
+        if (!cp_pin) return E_OUTOFMEMORY;
+        VARIANT &cp_v = cp_pin->v;
 
         pthread_mutex_lock(&mu_);
         LONG st = state_;
@@ -8309,14 +8305,10 @@ public:
             {   /* parse criteria and stage BSTR before any guest call that may unwind */
                 std::u16string crit, col, val;
                 if (!safe_read_wstr(cp_v.bstrVal, &crit, true) || !ado_parse_criteria(crit, &col, &op, &val)) {
-                    cp_undo.end();
-                    delete cp_box;
                     return AD_ERR_INVALIDARG_;
                 }
                 if (st != 0) {
                     if (!(flds && flds.ptr()->find_field(col, &ord, nullptr))) {
-                        cp_undo.end();
-                        delete cp_box;
                         return AD_ERR_ITEMNOTFOUND_;
                     }
                     if (has_raw) fb = alloc_bstr(val);
@@ -8464,9 +8456,7 @@ public:
             }
         }
 
-        VarBox nb = std::move(*cp_box), old;
-        cp_undo.end();
-        delete cp_box;
+        VarBox nb = cp_pin.take(), old;
         pthread_mutex_lock(&mu_); old = std::move(filter_); filter_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }

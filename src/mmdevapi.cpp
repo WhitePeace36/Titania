@@ -18,6 +18,7 @@
 #include "com.h"
 #include "com_server.h"
 #include "util/stdcall_takes.h"
+#include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -25,6 +26,7 @@
 #include "util/guest_probe.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "winrt.h"
@@ -935,22 +937,8 @@ public:
 };
 
 /* handler lists per direction; tokens are unique across both */
-struct EvBox {
-    LONG refs = 1;
-    ITypedEventHandler *p;
-    explicit EvBox(ITypedEventHandler *h) : p(h) {}
-    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
-    void unpin()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            ITypedEventHandler *h = p;
-            delete this;
-            tt::com_release_safe(h);
-        }
-    }
-};
 pthread_mutex_t ev_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<std::pair<int64_t, EvBox *>> handlers[2];
+std::vector<std::pair<int64_t, tt::ComBox<ITypedEventHandler>>> handlers[2];
 int64_t next_token = 1;
 
 /* follows the endpoints' default changes (on src/audio.cpp's notification thread, a Windows thread) */
@@ -974,44 +962,31 @@ public:
         /* AudioDeviceRole: Default follows eConsole, Communications eCommunications (eMultimedia has no
          * role of its own here: it would report the same change twice) */
         if ((flow != eRender && flow != eCapture) || role == 1 /* eMultimedia */) return S_OK;
-        std::vector<EvBox *> hs;
+        tt::BoxVec<tt::ComBox<ITypedEventHandler>> hs;
+        if (!hs.v) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(ev_lock);
-            for (auto &h : handlers[flow]) { h.second->pin(); hs.push_back(h.second); }
-        }
-        if (hs.empty()) return S_OK;
-        ChangedArgs *args = new (std::nothrow) ChangedArgs(flow, role ? 1 : 0, interface_path(flow, id));
-        if (!args) {
-            for (EvBox *b : hs) b->unpin();
-            return E_OUTOFMEMORY;
-        }
-        struct Dispatch {
-            std::vector<EvBox *> hs;
-            size_t next = 0;
-            ChangedArgs *args = nullptr;
-            ~Dispatch()
-            {
-                for (size_t i = next; i < hs.size(); i++) hs[i]->unpin();
-                if (args) args->Release();
+            const auto &src = handlers[flow];
+            if (!src.empty()) {
+                if (!tt::try_vec_grow(*hs.v, src.size())) return E_OUTOFMEMORY;
+                for (const auto &h : src) hs.v->push_back(h.second);
             }
-        };
-        Dispatch *d = new (std::nothrow) Dispatch{ std::move(hs), 0, args };
-        if (!d) {
-            for (EvBox *b : hs) b->unpin();
-            args->Release();
-            return E_OUTOFMEMORY;
         }
-        tt::UnwindUndo undo(d, [](void *p) { delete static_cast<Dispatch *>(p); });
-        while (d->next < d->hs.size()) {
-            EvBox *b = d->hs[d->next];
-            if (tt_probe_com_slots(b->p, { 3 }, false)) { tt::AppCall app; b->p->Invoke(nullptr, d->args); }
-            d->next++;
-            b->unpin();
+        if (hs.v->empty()) return S_OK;
+        ChangedArgs *args = new (std::nothrow) ChangedArgs(flow, role ? 1 : 0, interface_path(flow, id));
+        if (!args) return E_OUTOFMEMORY;
+        tt::UnwindUndo args_u(args, [](void *p) {
+            if (p && !tt_unwind_ending) static_cast<ChangedArgs *>(p)->Release();
+        });
+        for (size_t i = 0; i < hs.v->size(); i++) {
+            tt::ComBoxPin<ITypedEventHandler> cur(std::move((*hs.v)[i]));
+            if (cur && tt_probe_com_slots(cur.get(), { 3 }, false)) {
+                tt::AppCall app;
+                cur->Invoke(nullptr, args);
+            }
         }
-        d->args->Release();
-        d->args = nullptr;
-        undo.end();
-        delete d;
+        args_u.end();
+        args->Release();
         return S_OK;
     }
     HRESULT WINAPI OnPropertyValueChanged(const WCHAR *, const PROPERTYKEY) override { return S_OK; }
@@ -1033,35 +1008,38 @@ HRESULT add_handler(int flow, ITypedEventHandler *h, EventRegistrationToken *t)
     if (!tt_probe_com_slots(h, { 1, 2, 3 }, false)) return E_POINTER;
     listen_once();
     if (!tt::com_addref_safe(h)) return E_POINTER;
-    EvBox *box = new (std::nothrow) EvBox(h);
-    if (!box) { tt::com_release_safe(h); return E_OUTOFMEMORY; }
-    int64_t token;
+    tt::ComBox<ITypedEventHandler> box = tt::ComBox<ITypedEventHandler>::adopt(h);
+    if (!box) return E_OUTOFMEMORY;
+    int64_t token = 0;
+    bool added = false;
     {
         tt::ScopedLock l(ev_lock);
-        token = next_token++;
-        handlers[flow].push_back({ token, box });
+        if (tt::try_vec_grow(handlers[flow], handlers[flow].size() + 1)) {
+            token = next_token++;
+            handlers[flow].push_back({ token, std::move(box) });
+            added = true;
+        }
     }
+    if (!added) return E_OUTOFMEMORY;
     if (!tt_poke_copy(&t->value, &token, sizeof(token))) {
-        EvBox *drop = nullptr;
+        tt::ComBox<ITypedEventHandler> drop;
         {
             tt::ScopedLock l(ev_lock);
             auto &v = handlers[flow];
-            for (size_t i = 0; i < v.size(); i++) if (v[i].first == token) { drop = v[i].second; v.erase(v.begin() + (long)i); break; }
+            for (size_t i = 0; i < v.size(); i++) if (v[i].first == token) { drop = std::move(v[i].second); v.erase(v.begin() + (long)i); break; }
         }
-        if (drop) drop->unpin();
         return E_POINTER;
     }
     return S_OK;
 }
 HRESULT remove_handler(int flow, EventRegistrationToken t)
 {
-    EvBox *box = nullptr;
+    tt::ComBox<ITypedEventHandler> box;
     {
         tt::ScopedLock l(ev_lock);
         auto &v = handlers[flow];
-        for (size_t i = 0; i < v.size(); i++) if (v[i].first == t.value) { box = v[i].second; v.erase(v.begin() + (long)i); break; }
+        for (size_t i = 0; i < v.size(); i++) if (v[i].first == t.value) { box = std::move(v[i].second); v.erase(v.begin() + (long)i); break; }
     }
-    if (box) box->unpin();
     return S_OK;   /* unknown tokens are ignored, as on Windows */
 }
 

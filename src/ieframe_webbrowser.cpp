@@ -24,6 +24,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -1311,24 +1312,39 @@ static bool is_javascript_void(const std::u16string &url)
 
 /* ---- IDispatch tables for IWebBrowser2, IShellUIHelper, IHTMLLocation, IHTMLWindow2, IHTMLDocument2 ---- */
 
+static HRESULT disp_finish_void_iface(void *p, VARIANT *res)
+{
+    if (!p) { res->vt = VT_DISPATCH; res->pdispVal = nullptr; return S_OK; }
+    auto *u = static_cast<tt::IUnknown *>(p);
+    tt::CallRefs refs;
+    refs.hold(u, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+    IDispatch *d = nullptr;
+    HRESULT qhr = E_NOINTERFACE;
+    if (tt_probe_com_slots(u, { 0 }, false)) {
+        tt::AppCall app;
+        qhr = u->QueryInterface(tt::kDispIidDispatch, (void **)&d);
+    }
+    if (qhr >= 0 && d) {
+        refs.hold(d, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
+        refs.undo(u);
+        refs.give(d);
+        res->vt = VT_DISPATCH;
+        res->pdispVal = d;
+    } else {
+        refs.give(u);
+        res->vt = VT_UNKNOWN;
+        res->punkVal = u;
+    }
+    return S_OK;
+}
+
 template <auto M, class I>
 HRESULT disp_get_void_iface(void *self, VARIANT *const *, VARIANT *res, DISPID, size_t *)
 {
     void *p = nullptr;
     HRESULT hr = (static_cast<I *>(self)->*M)(&p);
     if (hr < 0) return hr;
-    if (!p) { res->vt = VT_DISPATCH; res->pdispVal = nullptr; return S_OK; }
-    auto *u = static_cast<tt::IUnknown *>(p);
-    IDispatch *d = nullptr;
-    if (u->QueryInterface(tt::kDispIidDispatch, (void **)&d) >= 0 && d) {
-        u->Release();
-        res->vt = VT_DISPATCH;
-        res->pdispVal = d;
-    } else {
-        res->vt = VT_UNKNOWN;
-        res->punkVal = u;
-    }
-    return S_OK;
+    return disp_finish_void_iface(p, res);
 }
 HRESULT disp_ie_notimpl(void *, VARIANT *const *, VARIANT *, DISPID, size_t *) { return E_NOTIMPL; }
 

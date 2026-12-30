@@ -7380,12 +7380,68 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
     return S_OK;
 }
 
+static void host_stop_all(WS_SERVICE_HOST *host, bool abortMode);
+
+static void destroy_host(WS_SERVICE_HOST *serviceHost) {
+    host_stop_all(serviceHost, true);
+    serviceHost->magic = 0;
+    delete serviceHost;
+}
+using HostRef = WsObjRef<WS_SERVICE_HOST, MAGIC_HOST, destroy_host>;
+
+struct AcceptChannelGuard {
+    WS_SERVICE_HOST *host;
+    WS_SERVICE_HOST::EndpointEntry *entry;
+    WS_CHANNEL *ch;
+    WS_MESSAGE *inMsg = nullptr;
+    WS_MESSAGE *outMsg = nullptr;
+    WS_HEAP *opHeap = nullptr;
+    bool ctxLive = false;
+    WS_OPERATION_CONTEXT ctx{};
+};
+
+static void accept_channel_clear_active(void *p) {
+    auto *g = static_cast<AcceptChannelGuard *>(p);
+    if (!g) return;
+    tt::PlainLock l(g->host->lock);
+    if (g->entry->activeChannel == g->ch)
+        g->entry->activeChannel = nullptr;
+}
+
+static void accept_channel_cleanup(void *p) {
+    auto *g = static_cast<AcceptChannelGuard *>(p);
+    if (!g || tt_unwind_ending) return;
+    {
+        tt::ScopedLock l(g->host->lock);
+        if (g->entry->activeChannel == g->ch)
+            g->entry->activeChannel = nullptr;
+    }
+    if (g->ctxLive) {
+        g->ctxLive = false;
+        pthread_mutex_destroy(&g->ctx.cancelLock);
+    }
+    if (g->opHeap) WsFreeHeap(g->opHeap);
+    if (g->outMsg) WsFreeMessage(g->outMsg);
+    if (g->inMsg) WsFreeMessage(g->inMsg);
+    if (g->ch) {
+        WsCloseChannel(g->ch, nullptr, nullptr);
+        WsFreeChannel(g->ch);
+    }
+    delete g;
+}
+
 static void *service_host_accept_thread(void *arg) {
     ::tt_ensure_thread();
     auto *wa = (ServiceHostWorkerArg *)arg;
     WS_SERVICE_HOST *host = wa->host;
     auto *entry = wa->entry;
     delete wa;
+
+    /* Worker owns one host ref acquired in WsOpenServiceHost before pthread_create. */
+    tt::UnwindUndo host_undo(host, [](void *p) {
+        auto *h = static_cast<WS_SERVICE_HOST *>(p);
+        if (h && !tt_unwind_ending && ws_obj_release(h, MAGIC_HOST)) destroy_host(h);
+    }, /*at_end=*/false);
 
     while (!host->stopFlag.load(std::memory_order_acquire)) {
         WS_CHANNEL *ch = nullptr;
@@ -7398,37 +7454,48 @@ static void *service_host_accept_thread(void *arg) {
             if (host->stopFlag.load(std::memory_order_acquire)) break;
             continue;
         }
-        bool stopped = false;
-        {
-            tt::ScopedLock l(host->lock);
-            stopped = host->stopFlag.load(std::memory_order_acquire);
-            if (!stopped) entry->activeChannel = ch;
-        }
-        if (stopped) {
+        auto *g = new (std::nothrow) AcceptChannelGuard{ host, entry, ch };
+        if (!g) {
             WsCloseChannel(ch, nullptr, nullptr);
             WsFreeChannel(ch);
             break;
         }
+        tt::UnwindUndo accept_undo(g, accept_channel_cleanup, /*at_end=*/false);
+        tt::UnwindUndo active_undo(nullptr, accept_channel_clear_active, /*at_end=*/true);
+        bool stopped = false;
+        {
+            tt::ScopedLock l(host->lock);
+            stopped = host->stopFlag.load(std::memory_order_acquire);
+            if (!stopped) {
+                entry->activeChannel = ch;
+                active_undo.held(g);
+            }
+        }
+        if (stopped) {
+            active_undo.end();
+            accept_undo.end();
+            accept_channel_cleanup(g);
+            break;
+        }
 
         /* Handle request/reply loop on accepted channel (keep-alive HTTP and duplex session net.tcp) */
-        WS_MESSAGE *inMsg = nullptr, *outMsg = nullptr;
-        WS_HEAP *opHeap = nullptr;
-        WsCreateMessageForChannel(ch, nullptr, 0, &inMsg, nullptr);
-        WsCreateMessageForChannel(ch, nullptr, 0, &outMsg, nullptr);
-        WsCreateHeap(1024 * 1024, 0, nullptr, 0, &opHeap, nullptr);
+        WsCreateMessageForChannel(ch, nullptr, 0, &g->inMsg, nullptr);
+        WsCreateMessageForChannel(ch, nullptr, 0, &g->outMsg, nullptr);
+        WsCreateHeap(1024 * 1024, 0, nullptr, 0, &g->opHeap, nullptr);
 
-        while (inMsg && outMsg && opHeap && !host->stopFlag.load(std::memory_order_acquire)) {
-            if (WsReadMessageStart(ch, inMsg, nullptr, nullptr) != S_OK) break;
+        while (g->inMsg && g->outMsg && g->opHeap && !host->stopFlag.load(std::memory_order_acquire)) {
+            if (WsReadMessageStart(ch, g->inMsg, nullptr, nullptr) != S_OK) break;
 
-            WS_OPERATION_CONTEXT ctx{};
-            ctx.channel = ch;
-            ctx.contractDescription = entry->hasContract ? entry->contractCopy.contractDescription : nullptr;
-            ctx.hostUserState = host->hostUserState;
-            ctx.inputMessage = inMsg;
-            ctx.outputMessage = outMsg;
-            ctx.heap = opHeap;
-            ctx.listener = entry->listener;
-            ctx.endpointAddress = entry->ep.address;
+            new (&g->ctx) WS_OPERATION_CONTEXT();
+            g->ctxLive = true;
+            g->ctx.channel = ch;
+            g->ctx.contractDescription = entry->hasContract ? entry->contractCopy.contractDescription : nullptr;
+            g->ctx.hostUserState = host->hostUserState;
+            g->ctx.inputMessage = g->inMsg;
+            g->ctx.outputMessage = g->outMsg;
+            g->ctx.heap = g->opHeap;
+            g->ctx.listener = entry->listener;
+            g->ctx.endpointAddress = entry->ep.address;
 
             /* asked for every message, and only S_OK with TRUE lets it through; else the client gets a fault (question 268) */
             BOOL authorized = !entry->ep.authorizationCallback;
@@ -7437,90 +7504,114 @@ static void *service_host_accept_thread(void *arg) {
                     authorized = FALSE;
                 } else {
                     HRESULT ahr;
-                    { tt::AppCall app; ahr = entry->ep.authorizationCallback(&ctx, &authorized, nullptr); }
+                    { tt::AppCall app; ahr = entry->ep.authorizationCallback(&g->ctx, &authorized, nullptr); }
                     if (ahr != S_OK) authorized = FALSE;
                 }
             }
             if (!authorized) {
-                if (inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, inMsg, nullptr, nullptr);
-                WsSendFaultMessageForError(ch, outMsg, nullptr, (HRESULT)0x80070005 /* E_ACCESSDENIED */, WS_MINIMAL_FAULT_DISCLOSURE, inMsg, nullptr, nullptr);
+                if (g->inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, g->inMsg, nullptr, nullptr);
+                WsSendFaultMessageForError(ch, g->outMsg, nullptr, (HRESULT)0x80070005 /* E_ACCESSDENIED */, WS_MINIMAL_FAULT_DISCLOSURE, g->inMsg, nullptr, nullptr);
             } else {
                 bool handled = false;
-                service_host_dispatch_contract(host, entry, ch, inMsg, outMsg, opHeap, &ctx, &handled);
+                service_host_dispatch_contract(host, entry, ch, g->inMsg, g->outMsg, g->opHeap, &g->ctx, &handled);
                 if (!handled && entry->hasContract && entry->contractCopy.defaultMessageHandlerCallback) {
                     if (tt_code_callable((const void *)entry->contractCopy.defaultMessageHandlerCallback)) {
                         tt::AppCall app;
-                        entry->contractCopy.defaultMessageHandlerCallback(&ctx, nullptr, nullptr);
+                        entry->contractCopy.defaultMessageHandlerCallback(&g->ctx, nullptr, nullptr);
                     } else {
-                        if (inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, inMsg, nullptr, nullptr);
-                        WsSendFaultMessageForError(ch, outMsg, nullptr, E_INVALIDARG, host->faultDisclosure, inMsg, nullptr, nullptr);
+                        if (g->inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, g->inMsg, nullptr, nullptr);
+                        WsSendFaultMessageForError(ch, g->outMsg, nullptr, E_INVALIDARG, host->faultDisclosure, g->inMsg, nullptr, nullptr);
                     }
                 } else if (!handled) {
-                    if (inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, inMsg, nullptr, nullptr);
-                    WsSendFaultMessageForError(ch, outMsg, nullptr, WS_E_ENDPOINT_ACTION_NOT_SUPPORTED, host->faultDisclosure, inMsg, nullptr, nullptr);
+                    if (g->inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, g->inMsg, nullptr, nullptr);
+                    WsSendFaultMessageForError(ch, g->outMsg, nullptr, WS_E_ENDPOINT_ACTION_NOT_SUPPORTED, host->faultDisclosure, g->inMsg, nullptr, nullptr);
                 }
             }
-            if (ctx.freeStateCb && tt_code_callable((const void *)ctx.freeStateCb)) { tt::AppCall app; ctx.freeStateCb(ctx.cancelUserState); }
-            pthread_mutex_destroy(&ctx.cancelLock);
+            auto freeCb = g->ctx.freeStateCb;
+            void *cancelState = g->ctx.cancelUserState;
+            g->ctx.freeStateCb = nullptr;
+            if (freeCb && tt_code_callable((const void *)freeCb)) { tt::AppCall app; freeCb(cancelState); }
+            g->ctxLive = false;
+            pthread_mutex_destroy(&g->ctx.cancelLock);
 
-            if (inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, inMsg, nullptr, nullptr);
+            if (g->inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, g->inMsg, nullptr, nullptr);
             if (ch->readBroken || ch->state != WS_CHANNEL_STATE_OPEN) break;
-            WsResetMessage(inMsg, nullptr);
-            WsResetMessage(outMsg, nullptr);
-            WsResetHeap(opHeap, nullptr);
+            WsResetMessage(g->inMsg, nullptr);
+            WsResetMessage(g->outMsg, nullptr);
+            WsResetHeap(g->opHeap, nullptr);
         }
-
-        if (opHeap) WsFreeHeap(opHeap);
-        if (outMsg) WsFreeMessage(outMsg);
-        if (inMsg) WsFreeMessage(inMsg);
 
         {
             tt::ScopedLock l(host->lock);
-            entry->activeChannel = nullptr;
+            if (entry->activeChannel == ch) entry->activeChannel = nullptr;
+            active_undo.end();
         }
-
-        WsCloseChannel(ch, nullptr, nullptr);
-        WsFreeChannel(ch);
+        accept_undo.end();
+        accept_channel_cleanup(g);
     }
+
+    host_undo.end();
+    if (ws_obj_release(host, MAGIC_HOST)) destroy_host(host);
     return nullptr;
 }
-
-static void host_stop_all(WS_SERVICE_HOST *host, bool abortMode);
-
-static void destroy_host(WS_SERVICE_HOST *serviceHost) {
-    host_stop_all(serviceHost, true);
-    serviceHost->magic = 0;
-    delete serviceHost;
-}
-using HostRef = WsObjRef<WS_SERVICE_HOST, MAGIC_HOST, destroy_host>;
 
 HRESULT WINAPI WsOpenServiceHost(WS_SERVICE_HOST *serviceHost, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!serviceHost) return E_INVALIDARG;
     HostRef href(serviceHost);
     if (!href) return E_INVALIDARG;
-    if (serviceHost->state != WS_SERVICE_HOST_STATE_CREATED) return WS_E_INVALID_OPERATION;
+    {
+        tt::ScopedLock l(serviceHost->lock);
+        if (serviceHost->state != WS_SERVICE_HOST_STATE_CREATED) return WS_E_INVALID_OPERATION;
+        serviceHost->state = WS_SERVICE_HOST_STATE_OPENING;
+        serviceHost->stopFlag.store(false, std::memory_order_release);
+    }
 
-    serviceHost->stopFlag.store(false, std::memory_order_release);
     for (auto *e : serviceHost->endpoints) {
+        if (serviceHost->stopFlag.load(std::memory_order_acquire)) {
+            WsAbortServiceHost(serviceHost, nullptr);
+            return WS_E_INVALID_OPERATION;
+        }
         HRESULT hr = WsOpenListener(e->listener, &e->ep.address.url, nullptr, error);
         if (FAILED(hr)) {
             WsAbortServiceHost(serviceHost, nullptr);
             return hr;
         }
+        if (!ws_obj_acquire(serviceHost, MAGIC_HOST)) {
+            WsAbortServiceHost(serviceHost, nullptr);
+            return WS_E_INVALID_OPERATION;
+        }
         auto *wa = new (std::nothrow) ServiceHostWorkerArg{ serviceHost, e };
-        pthread_t tid{};
-        if (!wa || pthread_create(&tid, nullptr, service_host_accept_thread, wa) != 0) {
-            delete wa;
+        if (!wa) {
+            if (ws_obj_release(serviceHost, MAGIC_HOST)) destroy_host(serviceHost);
             WsAbortServiceHost(serviceHost, nullptr);
             return E_OUTOFMEMORY;
         }
+        bool stopped = false;
+        int prc = 0;
         {
             tt::ScopedLock l(serviceHost->lock);
-            e->thread = tid;
-            e->threadRunning = true;
+            stopped = serviceHost->stopFlag.load(std::memory_order_acquire);
+            if (!stopped) {
+                pthread_t tid{};
+                prc = pthread_create(&tid, nullptr, service_host_accept_thread, wa);
+                if (prc == 0) {
+                    e->thread = tid;
+                    e->threadRunning = true;
+                }
+            }
+        }
+        if (stopped || prc != 0) {
+            delete wa;
+            if (ws_obj_release(serviceHost, MAGIC_HOST)) destroy_host(serviceHost);
+            WsAbortServiceHost(serviceHost, nullptr);
+            return stopped ? WS_E_INVALID_OPERATION : E_OUTOFMEMORY;
         }
     }
-    serviceHost->state = WS_SERVICE_HOST_STATE_OPEN;
+    {
+        tt::ScopedLock l(serviceHost->lock);
+        if (serviceHost->stopFlag.load(std::memory_order_acquire)) return WS_E_INVALID_OPERATION;
+        serviceHost->state = WS_SERVICE_HOST_STATE_OPEN;
+    }
     return S_OK;
 }
 
@@ -7542,15 +7633,18 @@ static void host_stop_all(WS_SERVICE_HOST *h, bool abortMode) {
     for (auto *e : h->endpoints) {
         pthread_t t{};
         bool join = false;
+        bool detach_self = false;
         {
             tt::ScopedLock l(h->lock);
             if (e->threadRunning) {
                 t = e->thread;
                 e->threadRunning = false;
-                join = true;
+                if (pthread_equal(t, pthread_self())) detach_self = true;
+                else join = true;
             }
         }
         if (join) pthread_join(t, nullptr);
+        else if (detach_self) pthread_detach(t);
     }
 }
 
@@ -7559,7 +7653,10 @@ HRESULT WINAPI WsCloseServiceHost(WS_SERVICE_HOST *serviceHost, const WS_ASYNC_C
     HostRef href(serviceHost);
     if (!href) return E_INVALIDARG;
     host_stop_all(serviceHost, false);
-    serviceHost->state = WS_SERVICE_HOST_STATE_CLOSED;
+    {
+        tt::ScopedLock l(serviceHost->lock);
+        serviceHost->state = WS_SERVICE_HOST_STATE_CLOSED;
+    }
     return S_OK;
 }
 
@@ -7568,7 +7665,10 @@ HRESULT WINAPI WsAbortServiceHost(WS_SERVICE_HOST *serviceHost, WS_ERROR *error)
     HostRef href(serviceHost);
     if (!href) return E_INVALIDARG;
     host_stop_all(serviceHost, true);
-    serviceHost->state = WS_SERVICE_HOST_STATE_FAULTED;
+    {
+        tt::ScopedLock l(serviceHost->lock);
+        serviceHost->state = WS_SERVICE_HOST_STATE_FAULTED;
+    }
     return S_OK;
 }
 
@@ -7576,14 +7676,20 @@ HRESULT WINAPI WsResetServiceHost(WS_SERVICE_HOST *serviceHost, WS_ERROR *error)
     if (!serviceHost) return E_INVALIDARG;
     HostRef href(serviceHost);
     if (!href) return E_INVALIDARG;
-    if (serviceHost->state != WS_SERVICE_HOST_STATE_CREATED &&
-        serviceHost->state != WS_SERVICE_HOST_STATE_CLOSED &&
-        serviceHost->state != WS_SERVICE_HOST_STATE_FAULTED)
-        return WS_E_INVALID_OPERATION;
+    {
+        tt::ScopedLock l(serviceHost->lock);
+        if (serviceHost->state != WS_SERVICE_HOST_STATE_CREATED &&
+            serviceHost->state != WS_SERVICE_HOST_STATE_CLOSED &&
+            serviceHost->state != WS_SERVICE_HOST_STATE_FAULTED)
+            return WS_E_INVALID_OPERATION;
+    }
     for (auto *e : serviceHost->endpoints) {
         if (e->listener) WsResetListener(e->listener, error);
     }
-    serviceHost->state = WS_SERVICE_HOST_STATE_CREATED;
+    {
+        tt::ScopedLock l(serviceHost->lock);
+        serviceHost->state = WS_SERVICE_HOST_STATE_CREATED;
+    }
     return S_OK;
 }
 

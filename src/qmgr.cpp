@@ -1619,8 +1619,14 @@ public:
         *sph = std::move(sp);
         IUnknown *ni = (*sph)->p;
         HRESULT hr = S_OK;
+        auto drop_sp = [](void *x) {
+            if (!x || tt_unwind_ending) return;
+            auto *box = static_cast<std::shared_ptr<NotifyRef> *>(x);
+            std::shared_ptr<NotifyRef> hold = std::move(*box);
+            delete box;
+        };
         {
-            tt::UnwindUndo sp_u(sph, [](void *x) { delete static_cast<std::shared_ptr<NotifyRef> *>(x); });
+            tt::UnwindUndo sp_u(sph, drop_sp);
             if (!tt::com_addref_safe(ni)) {
                 hr = E_FAIL;
             } else if (!tt_probe_poke_copy(pVal, &ni, sizeof(ni))) {
@@ -1628,7 +1634,7 @@ public:
                 hr = E_POINTER;
             }
             sp_u.end();
-            delete sph;
+            drop_sp(sph);
         }
         return hr;
     }

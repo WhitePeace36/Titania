@@ -6,8 +6,10 @@
  * are always FALSE while event handlers are tracked with proper token/refcount semantics.
  */
 #include "winrt.h"
+#include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/unwind_undo.h"
 #include <new>
 #include <pthread.h>
 #include <vector>
@@ -134,7 +136,7 @@ class GameBarFactory final : public tt::IActivationFactory {
                 }
             }
         }
-        if (victim) { tt::AppCall app; victim->Release(); }
+        if (victim) tt::com_release_safe(victim);
         return S_OK;
     }
 
@@ -142,9 +144,39 @@ public:
     GameBarFactory() { statics_.outer = this; }
     ~GameBarFactory()
     {
-        for (auto &e : vis_handlers_) if (e.handler) { tt::AppCall app; e.handler->Release(); }
-        for (auto &e : input_handlers_) if (e.handler) { tt::AppCall app; e.handler->Release(); }
         pthread_mutex_destroy(&lock_);
+        if (tt_unwind_ending || (vis_handlers_.empty() && input_handlers_.empty())) return;
+        struct Drain {
+            std::vector<HandlerEntry> vis, inp;
+            static void run(void *p)
+            {
+                auto *d = static_cast<Drain *>(p);
+                if (!d || tt_unwind_ending) return;
+                {
+                    tt::UnwindUndo rearm(d, run);
+                    while (!d->vis.empty()) {
+                        tt::IUnknown *h = d->vis.back().handler;
+                        d->vis.pop_back();
+                        tt::com_release_safe(h);
+                    }
+                    while (!d->inp.empty()) {
+                        tt::IUnknown *h = d->inp.back().handler;
+                        d->inp.pop_back();
+                        tt::com_release_safe(h);
+                    }
+                    rearm.end();
+                }
+                delete d;
+            }
+        };
+        if (auto *d = new (std::nothrow) Drain()) {
+            d->vis.swap(vis_handlers_);
+            d->inp.swap(input_handlers_);
+            Drain::run(d);
+        } else {
+            for (auto &e : vis_handlers_) tt::com_release_safe(e.handler);
+            for (auto &e : input_handlers_) tt::com_release_safe(e.handler);
+        }
     }
 
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }

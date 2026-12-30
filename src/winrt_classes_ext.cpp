@@ -819,10 +819,9 @@ class BufferFactory final : public tt::IActivationFactory {
         HRESULT WINAPI Create(uint32_t capacity, IBuffer_ **value) override
         {
             if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
-            if (capacity > 0x7fffffffu) return E_INVALIDARG;
             auto *b = BufferImpl::make(capacity);
             if (!b) return E_OUTOFMEMORY;
-            *value = b;
+            if (!wr_poke(value, static_cast<IBuffer_ *>(b))) { b->Release(); return E_POINTER; }
             return S_OK;
         }
     };
@@ -1556,7 +1555,22 @@ class InspectableSnapshotIterator final : public IIterator_<tt::IInspectable *> 
     GUID iid_;
     std::vector<tt::IInspectable *> items_;
     size_t idx_ = 0;
-    ~InspectableSnapshotIterator() { for (auto *p : items_) if (p) { tt::AppCall app; p->Release(); } }
+    ~InspectableSnapshotIterator() = default;
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<InspectableSnapshotIterator *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->items_.empty()) {
+                tt::IInspectable *cur = self->items_.back();
+                self->items_.pop_back();
+                tt::com_release_safe(cur);
+            }
+            rearm.end();
+        }
+        delete self;
+    }
 public:
     InspectableSnapshotIterator(const GUID &iid, std::vector<tt::IInspectable *> items) : iid_(iid), items_(std::move(items)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -1570,7 +1584,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &iid_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IIterator", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -10436,9 +10450,23 @@ class GraphicsCaptureItemImpl final : public IGraphicsCaptureItem_ {
     WeakRefSourceTearOff weak_;
     ~GraphicsCaptureItemImpl()
     {
-        for (auto &kv : closed_handlers_) if (kv.second) { tt::AppCall app; kv.second->Release(); }
         weak_.destroy();
         pthread_mutex_destroy(&mu_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<GraphicsCaptureItemImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->closed_handlers_.empty()) {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->closed_handlers_.empty()) {
+                tt::IUnknown *h = self->closed_handlers_.back().second;
+                self->closed_handlers_.pop_back();
+                tt::com_release_safe(h);
+            }
+            rearm.end();
+        }
+        delete self;
     }
 public:
     GraphicsCaptureItemImpl(std::u16string name, int32_t w, int32_t h)
@@ -10456,7 +10484,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IGraphicsCaptureItem_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Capture.GraphicsCaptureItem", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -10593,6 +10621,7 @@ class GraphicsCaptureSessionImpl final : public IGraphicsCaptureSession_ {
         HRESULT WINAPI Close() override { return o->close_session(); }
     } close_{ this };
     ~GraphicsCaptureSessionImpl();
+    static void destroy(void *p);
     HRESULT close_session();
     static void on_pw_frame(void *ctx, uint32_t w, uint32_t h, uint64_t ts_100ns);
     static void *portal_worker(void *arg);
@@ -10611,7 +10640,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IGraphicsCaptureSession_, &IID_IGraphicsCaptureSession2_, &IID_IGraphicsCaptureSession3_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Capture.GraphicsCaptureSession", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -10656,17 +10685,30 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
 
     Direct3D11CaptureFramePoolImpl *next_retired_ = nullptr;
     static inline Direct3D11CaptureFramePoolImpl *retired_pools_ = nullptr;
+    static void drain_retired_list(void *p)
+    {
+        if (tt_unwind_ending) return;
+        auto *list = static_cast<Direct3D11CaptureFramePoolImpl *>(p);
+        while (list) {
+            Direct3D11CaptureFramePoolImpl *cur = list;
+            list = cur->next_retired_;
+            cur->next_retired_ = nullptr;
+            tt::UnwindUndo rest(list, drain_retired_list);
+            destroy(cur);
+            rest.end();
+        }
+    }
     static void drain_retired_pools()
     {
         if (__builtin_expect(!__atomic_load_n(&retired_pools_, __ATOMIC_ACQUIRE), 1)) return;
         Direct3D11CaptureFramePoolImpl *list = __atomic_exchange_n(&retired_pools_, (Direct3D11CaptureFramePoolImpl *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { Direct3D11CaptureFramePoolImpl *n = list->next_retired_; delete list; list = n; }
+        drain_retired_list(list);
     }
     void add_life_ref() { life_refs_.fetch_add(1, std::memory_order_acq_rel); }
     void drop_life_ref()
     {
         if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
-            delete this;
+            destroy(this);
     }
     void drop_life_refs_deferred(uint32_t n)
     {
@@ -10806,16 +10848,38 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     } close_{ this };
     ~Direct3D11CaptureFramePoolImpl()
     {
-        if (dispatch_thread_) {
-            stop_dispatcher_off_lock(dispatch_thread_, dispatch_tid_);
-            dispatch_thread_ = nullptr;
-            dispatch_tid_ = 0;
-        }
-        for (auto *f : queue_) if (f) f->Release();
-        for (auto &kv : arrived_handlers_) if (kv.second) kv.second->release();
-        if (dev_) { tt::AppCall app; dev_->Release(); }
         pthread_cond_destroy(&dispatch_cv_);
         pthread_mutex_destroy(&mu_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<Direct3D11CaptureFramePoolImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            if (HANDLE th = self->dispatch_thread_) {
+                DWORD tid = self->dispatch_tid_;
+                self->dispatch_thread_ = nullptr;
+                self->dispatch_tid_ = 0;
+                stop_dispatcher_off_lock(th, tid);
+            }
+            while (!self->queue_.empty()) {
+                auto *f = self->queue_.back();
+                self->queue_.pop_back();
+                if (f) f->Release();
+            }
+            while (!self->arrived_handlers_.empty()) {
+                auto *h = self->arrived_handlers_.back().second;
+                self->arrived_handlers_.pop_back();
+                if (h) h->release();
+            }
+            if (tt::IInspectable *d = self->dev_) {
+                self->dev_ = nullptr;
+                tt::com_release_safe(d);
+            }
+            rearm.end();
+        }
+        delete self;
     }
 public:
     /* Takes pre-retained ownership of dev (no guest AddRef inside new ctor). */
@@ -11165,11 +11229,28 @@ GraphicsCaptureSessionImpl::GraphicsCaptureSessionImpl(Direct3D11CaptureFramePoo
 
 GraphicsCaptureSessionImpl::~GraphicsCaptureSessionImpl()
 {
-    close_session();
-    if (pool_) pool_->Release();
-    if (item_) { tt::AppCall app; item_->Release(); }
     pthread_cond_destroy(&close_cv_);
     pthread_mutex_destroy(&mu_);
+}
+
+void GraphicsCaptureSessionImpl::destroy(void *p)
+{
+    auto *self = static_cast<GraphicsCaptureSessionImpl *>(p);
+    if (!self || tt_unwind_ending) return;
+    {
+        tt::UnwindUndo rearm(self, destroy);
+        self->close_session();
+        if (auto *pool = self->pool_) {
+            self->pool_ = nullptr;
+            pool->Release();
+        }
+        if (auto *item = self->item_) {
+            self->item_ = nullptr;
+            tt::com_release_safe(item);
+        }
+        rearm.end();
+    }
+    delete self;
 }
 
 HRESULT GraphicsCaptureSessionImpl::close_session()
@@ -12112,9 +12193,21 @@ class InspectableVectorViewImpl final : public IVectorView_<tt::IInspectable *> 
             return S_OK;
         }
     } iter_;
-    ~InspectableVectorViewImpl()
+    ~InspectableVectorViewImpl() = default;
+    static void destroy(void *p)
     {
-        for (auto *p : items_) if (p) { tt::AppCall app; p->Release(); }
+        auto *self = static_cast<InspectableVectorViewImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->items_.empty()) {
+                tt::IInspectable *cur = self->items_.back();
+                self->items_.pop_back();
+                tt::com_release_safe(cur);
+            }
+            rearm.end();
+        }
+        delete self;
     }
 public:
     /* Takes ownership of caller's refs in `items` */
@@ -12134,7 +12227,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &vec_iid_, &iter_iid_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IVectorView", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -14678,16 +14771,38 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
     ClosableTearOff closable_;
     ~MediaPlayerImpl()
     {
-        weak_.destroy();
-        std::vector<std::pair<int64_t, MpHandlerBox *>> d1, d2;
-        { tt::ScopedLock l(mu_); d1.swap(opened_handlers_); d2.swap(state_handlers_); }
-        for (auto &kv : d1) if (kv.second) kv.second->release();
-        for (auto &kv : d2) if (kv.second) kv.second->release();
         pthread_mutex_destroy(&mu_);
-        if (smtc_) {
-            smtc_->Release();
-            smtc_->Release();
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<MediaPlayerImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            self->weak_.destroy();
+            for (;;) {
+                MpHandlerBox *b = nullptr;
+                {
+                    tt::ScopedLock l(self->mu_);
+                    if (!self->opened_handlers_.empty()) {
+                        b = self->opened_handlers_.back().second;
+                        self->opened_handlers_.pop_back();
+                    } else if (!self->state_handlers_.empty()) {
+                        b = self->state_handlers_.back().second;
+                        self->state_handlers_.pop_back();
+                    }
+                }
+                if (!b) break;
+                b->release();
+            }
+            if (auto *smtc = self->smtc_) {
+                self->smtc_ = nullptr;
+                smtc->Release();
+                smtc->Release();
+            }
+            rearm.end();
         }
+        delete self;
     }
 public:
     MediaPlayerImpl()
@@ -14709,7 +14824,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IMediaPlayer_, &IID_IMediaPlayer2_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.Playback.MediaPlayer", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -15729,14 +15844,22 @@ class SpeechRecognizerImpl final : public ISpeechRecognizer_ {
     };
     SR2TearOff sr2_;
     ClosableTearOff closable_;
-    ~SpeechRecognizerImpl()
+    ~SpeechRecognizerImpl() = default;
+    static void destroy(void *p)
     {
-        weak_.destroy();
-        if (lang_) { tt::AppCall app; lang_->Release(); }
-        if (session_) session_->Release();
-        if (constraints_) constraints_->Release();
-        if (timeouts_) timeouts_->Release();
-        if (ui_opts_) ui_opts_->Release();
+        auto *self = static_cast<SpeechRecognizerImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            self->weak_.destroy();
+            if (ILanguage_ *lg = self->lang_) { self->lang_ = nullptr; tt::com_release_safe(lg); }
+            if (auto *s = self->session_) { self->session_ = nullptr; s->Release(); }
+            if (auto *c = self->constraints_) { self->constraints_ = nullptr; c->Release(); }
+            if (auto *t = self->timeouts_) { self->timeouts_ = nullptr; t->Release(); }
+            if (auto *u = self->ui_opts_) { self->ui_opts_ = nullptr; u->Release(); }
+            rearm.end();
+        }
+        delete self;
     }
 public:
     /* Takes pre-retained ownership of lang when non-null (no guest AddRef inside new ctor). */
@@ -15765,7 +15888,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ISpeechRecognizer_, &IID_ISpeechRecognizer2_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.SpeechRecognition.SpeechRecognizer", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }

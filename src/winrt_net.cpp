@@ -16,8 +16,10 @@
 #include "iphlpapi_shared.h"
 #include "fingerprint.h"
 #include "orpc.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
@@ -2056,42 +2058,42 @@ struct status_delivery {
 void deliver_status(void *arg)
 {
     status_delivery *d = (status_delivery *)arg;
-    tt::UnwindUndo d_undo(d, [](void *p) { delete static_cast<status_delivery *>(p); });
-    bool live = d->apt <= 0 || tt_com_apartment() == d->apt;
-    if (!live) drop_ended_sink(d->token);
-    else if (status_registered(d->token) && d->handler) {
-        tt::AppCall app;
-        d->handler->Invoke(nullptr);
-    }
-    d_undo.end();
+    tt::ComBoxPin<INetworkStatusChangedEventHandler> handler(std::move(d->handler));
+    int64_t token = d->token;
+    long apt = d->apt;
     delete d;
+    bool live = apt <= 0 || tt_com_apartment() == apt;
+    if (!live) drop_ended_sink(token);
+    else if (status_registered(token) && handler && tt_probe_com_slots(handler.get(), { 3 }, false)) {
+        tt::AppCall app;
+        handler->Invoke(nullptr);
+    }
 }
 
 void on_network_status_change(void *)
 {
-    auto *copy = new (std::nothrow) std::vector<status_sink>();
-    if (!copy) return;
-    tt::UnwindUndo copy_undo(copy, [](void *p) { delete static_cast<std::vector<status_sink> *>(p); });
+    tt::BoxVec<status_sink> copy;
+    if (!copy.v) return;
     bool copied = false;
     {
         tt::ScopedLock l(status_lock);
         auto &sinks = status_sinks();
-        if (tt::try_vec_grow(*copy, sinks.size())) {
-            *copy = sinks;
+        if (tt::try_vec_grow(*copy.v, sinks.size())) {
+            *copy.v = sinks;
             copied = true;
         }
     }
-    if (!copied) { copy_undo.end(); delete copy; return; }
-    for (const auto &s : *copy) {
+    if (!copied) return;
+    for (const auto &s : *copy.v) {
         status_delivery *d = new (std::nothrow) status_delivery{ s.handler, s.token, s.apt };
         if (!d) continue;
         if (s.apt <= 0) { deliver_status(d); continue; }
         if (orpc::apartment_run_async(s.apt, deliver_status, d)) continue;
+        tt::ComBox<INetworkStatusChangedEventHandler> drop(std::move(d->handler));
         delete d;
+        drop.reset();
         drop_ended_sink(s.token);
     }
-    copy_undo.end();
-    delete copy;
 }
 
 void start_status_listener()

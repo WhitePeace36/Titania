@@ -9885,6 +9885,7 @@ run "test_h48_p1_prf07_codeptr_1440 (Bug Hunt 48 P1 H48-PRF-07 + P2 H48-PRF-09: 
 run "test_h47_p1_str_custom_a_1440 (H47-SIB-02 P1-B/P1-C custom two-pass guest string readers -> single-pass guest_probe.h)" "TEST_H47_P1_STR_CUSTOM_A_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h47_p1_str_custom_a_1440.exe
 run "test_h47_p1_str_custom_b_1440 (H47-SIB-02 P1-C batch B: single-pass guest string helpers across 18 files)" "TEST_H47_P1_STR_CUSTOM_B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h47_p1_str_custom_b_1440.exe
 run "test_h47_p1_str_custom_d_1440 (Bug Hunt 47 H47-SIB-02 batch D custom two-pass guest string helpers across 18 files)" "TEST_H47_P1_STR_CUSTOM_D_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h47_p1_str_custom_d_1440.exe
+run "test_h50_p0_com2_uni1_1440 (Bug Hunt 50 P0 H50-COM-02/UNI-01 + H50-COM-05/06/07/08, H50-AV-06/07, H50-UNI-07)" "TEST_H50_P0_COM2_UNI1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h50_p0_com2_uni1_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

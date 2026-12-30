@@ -40,6 +40,7 @@ extern bool tt_process_only_exiter(void);
 #include <atomic>
 #include <deque>
 #include <dlfcn.h>
+#include <limits.h>
 #include <math.h>
 
 /* Direct3D 9 slices the VMR calls (SDK vtable order up to the last method used) */
@@ -921,7 +922,7 @@ template <class T> struct DsrRefPtr {
     {
         T *old = p;
         p = raw;
-        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old;
+        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) T::destroy(old);
     }
     void swap(DsrRefPtr &o) noexcept { T *t = p; p = o.p; o.p = t; }
     T *operator->() const noexcept { return p; }
@@ -935,6 +936,7 @@ struct Notify9State {
     VideoRenderer *r = nullptr;
     uint32_t active = 0;
     Notify9State *next_retired = nullptr;
+    static void destroy(void *p) { if (p && !tt_unwind_ending) delete static_cast<Notify9State *>(p); }
     void addref() { refs.fetch_add(1, std::memory_order_relaxed); }
     void release()
     {
@@ -1406,12 +1408,40 @@ public:
     struct Surfaces9Box {
         std::atomic<LONG> refs{ 1 };
         std::vector<IDirect3DSurface9_ *> v;
-        ~Surfaces9Box() { for (auto *s : v) tt::com_release_safe(s); }
+        static void destroy(void *p)
+        {
+            auto *self = static_cast<Surfaces9Box *>(p);
+            if (!self || tt_unwind_ending) return;
+            if (!self->v.empty()) {
+                tt::UnwindUndo rearm(self, destroy);
+                while (!self->v.empty()) {
+                    auto *s = self->v.back();
+                    self->v.pop_back();
+                    tt::com_release_safe(s);
+                }
+                rearm.end();
+            }
+            delete self;
+        }
     };
     struct Surfaces7Box {
         std::atomic<LONG> refs{ 1 };
         std::vector<IDirectDrawSurface7_r_ *> v; /* [0] unowned (AllocateSurface does not AddRef), [1..] AddRef'd via GetAttachedSurface */
-        ~Surfaces7Box() { for (size_t i = 1; i < v.size(); ++i) tt::com_release_safe(v[i]); }
+        static void destroy(void *p)
+        {
+            auto *self = static_cast<Surfaces7Box *>(p);
+            if (!self || tt_unwind_ending) return;
+            if (self->v.size() > 1) {
+                tt::UnwindUndo rearm(self, destroy);
+                while (self->v.size() > 1) {
+                    auto *s = self->v.back();
+                    self->v.pop_back();
+                    tt::com_release_safe(s);
+                }
+                rearm.end();
+            }
+            delete self;
+        }
     };
     ApBox *alloc9_box_ = nullptr;
     ApBox *presenter_box_ = nullptr;
@@ -2598,7 +2628,7 @@ public:
         }
         auto drop_s7 = [](void *x) {
             auto *b = static_cast<Surfaces7Box *>(x);
-            if (b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete b;
+            if (b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) Surfaces7Box::destroy(b);
         };
         refs.hold(box_raw, drop_s7);
         auto *front = static_cast<IDirectDrawSurface7_r_ *>(front_raw);
@@ -2669,7 +2699,7 @@ public:
         if (p7_box) refs.hold(p7_box, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
         refs.hold(s7_raw, [](void *x) {
             auto *b = static_cast<Surfaces7Box *>(x);
-            if (b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete b;
+            if (b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) Surfaces7Box::destroy(b);
         });
         if (surf) {
             { tt::AppCall app; static_cast<IVMRSurfaceAllocator7_ *>(a7_box->p)->PrepareSurface(id, surf, 0); }
@@ -2827,7 +2857,7 @@ public:
             }
             auto drop_s9 = [](void *x) {
                 auto *b = static_cast<Surfaces9Box *>(x);
-                if (b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete b;
+                if (b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) Surfaces9Box::destroy(b);
             };
             refs.hold(acq_raw, drop_s9);
             acq_raw->v.reserve(cnt);
@@ -2883,7 +2913,7 @@ public:
         if (s9_raw) {
             refs.hold(s9_raw, [](void *x) {
                 auto *b = static_cast<Surfaces9Box *>(x);
-                if (b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete b;
+                if (b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) Surfaces9Box::destroy(b);
             });
         }
         IDirect3DSurface9_ *old_staging = nullptr;
@@ -3321,10 +3351,27 @@ HRESULT VideoWindowImpl::put_Caption(BSTR v)
 HRESULT VideoWindowImpl::get_Caption(BSTR *v)
 {
     VW_CHECK(v);
-    WCHAR buf[256];
-    int n = w32.GetWindowTextW(r->hwnd_, buf, 256);
-    BSTR b = tt_SysAllocStringLen(buf, (UINT)(n > 0 ? (n < 255 ? n : 255) : 0));   /* (an ANSI window gives its whole length) */
-    if (!tt_poke_copy(v, &b, sizeof b)) { if (b) tt_SysFreeString(b); return E_POINTER; }
+    WCHAR sbuf[256];
+    int n = w32.GetWindowTextW(r->hwnd_, sbuf, 256);
+    if (n < 255) {
+        BSTR b = tt_SysAllocStringLen(sbuf, (UINT)(n > 0 ? n : 0));
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(v, &b, sizeof b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
+    }
+    std::vector<WCHAR> dbuf;
+    size_t cap = 512;
+    for (;;) {
+        if (!tt::try_vec_grow(dbuf, cap)) return E_OUTOFMEMORY;
+        dbuf.resize(cap);
+        n = w32.GetWindowTextW(r->hwnd_, dbuf.data(), (int)cap);
+        if (n < (int)cap - 1 || cap >= (size_t)INT_MAX) break;
+        cap = cap <= (size_t)INT_MAX / 2 ? cap * 2 : (size_t)INT_MAX;
+    }
+    UINT len = (UINT)(n > 0 ? ((size_t)n < cap - 1 ? (size_t)n : cap - 1) : 0);
+    BSTR b = tt_SysAllocStringLen(dbuf.data(), len);
+    if (!b) return E_OUTOFMEMORY;
+    if (!tt_poke_copy(v, &b, sizeof b)) { tt_SysFreeString(b); return E_POINTER; }
     return S_OK;
 }
 HRESULT VideoWindowImpl::put_WindowStyle(LONG v)
@@ -5106,9 +5153,8 @@ HRESULT VideoRenderer::DDrawVideoStub::GetCaps(void *caps)
     if (!caps || !tt_mem_readable(caps, sizeof(DWORD))) return E_POINTER;
     DWORD sz = 0;
     memcpy(&sz, caps, sizeof(sz));
-    if (sz < 16 || sz > 1024 || !tt_mem_writable(caps, sz)) return E_INVALIDARG;
-    memset(caps, 0, sz);
-    memcpy(caps, &sz, sizeof(sz));
+    if (sz < 16 || !tt_mem_writable(caps, sz)) return E_INVALIDARG;
+    if (!tt_poke_zero(caps, sz) || !tt_poke_copy(caps, &sz, sizeof(sz))) return E_POINTER;
     return S_OK;
 }
 HRESULT VideoRenderer::DDrawVideoStub::GetEmulatedCaps(void *caps) { return GetCaps(caps); }
@@ -5117,13 +5163,12 @@ HRESULT VideoRenderer::DDrawVideoStub::GetSurfaceDesc(void *sd)
     if (!sd || !tt_mem_readable(sd, sizeof(DWORD))) return E_POINTER;
     DWORD sz = 0;
     memcpy(&sz, sd, sizeof(sz));
-    if (sz < 108 || sz > 256 || !tt_mem_writable(sd, sz)) return E_INVALIDARG;
+    if (sz < 108 || !tt_mem_writable(sd, sz)) return E_INVALIDARG;
     LONG w = 0, h = 0;
     { tt::ScopedLock l(r_->frame_lock_); w = r_->w_; h = r_->h_; }
     if (!r_->connected_() || w <= 0 || h <= 0) return VFW_E_NOT_CONNECTED;
-    memset(sd, 0, sz);
     DWORD hdr[4] = { sz, 0x6u /* DDSD_HEIGHT | DDSD_WIDTH */, (DWORD)h, (DWORD)w };
-    memcpy(sd, hdr, sizeof(hdr));
+    if (!tt_poke_zero(sd, sz) || !tt_poke_copy(sd, hdr, sizeof(hdr))) return E_POINTER;
     return S_OK;
 }
 HRESULT VideoRenderer::DDrawVideoStub::GetFourCCCodes(DWORD *cnt, DWORD *codes)
@@ -6223,11 +6268,7 @@ public:
                     if (!stop) cond_wait_ms(10);
                     stop = gen_ != sample_gen_ || tt_process_only_exiter() || tt_process_is_terminating();
                 }
-                {
-                    tt::NoStop ns;
-                    pthread_mutex_lock(&dev_lock_);
-                    dev_l.entry.held(&dev_lock_);
-                }
+                dev_l.entry.lock(&dev_lock_, &dev_lock_, false);
                 if (stop || !buf_) return;
                 continue;
             }

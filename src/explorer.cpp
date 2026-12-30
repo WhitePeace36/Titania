@@ -1039,13 +1039,13 @@ public:
         if (vcopy) {
             HRESULT hr;
             {
-                tt::UnwindUndo undo_kp(kp, [](void *p) { delete static_cast<std::u16string *>(p); });
-                tt::UnwindUndo undo_box(box, [](void *p) { delete static_cast<ExpVarBox *>(p); });
+                tt::UnwindUndo undo_kp(kp, [](void *p) { if (p && !tt_unwind_ending) delete static_cast<std::u16string *>(p); });
+                tt::UnwindUndo undo_box(box, [](void *p) { if (p && !tt_unwind_ending) static_cast<ExpVarBox *>(p)->drop(); });
                 { tt::AppCall app; hr = vcopy(&box->v, &val); }
                 undo_box.end();
                 undo_kp.end();
             }
-            if (hr < 0) { delete box; delete kp; return hr; }
+            if (hr < 0) { box->drop(); delete kp; return hr; }
         } else {
             box->v = val;
         }

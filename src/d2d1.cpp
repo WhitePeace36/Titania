@@ -1451,19 +1451,18 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
     void WINAPI GetFill(ID2D1Brush **b) override
     {
         if (!b || !tt_mem_writable(b, sizeof(*b))) return;
-        auto *cur = new (std::nothrow) tt::ComBox<ID2D1Brush>();
-        if (!cur) return;
-        tt::UnwindUndo cur_u(cur, [](void *p) { delete static_cast<tt::ComBox<ID2D1Brush> *>(p); });
-        { FLock l(factory); *cur = fill; }
-        ID2D1Brush *raw = cur->get();
+        tt::ComBoxPin<ID2D1Brush> cur;
+        {
+            FLock l(factory);
+            if (auto *n = fill.node()) { n->pin(); cur.set(n); }
+        }
+        ID2D1Brush *raw = cur.get();
         if (raw) {
             tt::com_addref_safe(raw);
             if (!tt_probe_poke_copy(b, &raw, sizeof(raw))) tt::com_release_safe(raw);
         } else {
             tt_probe_poke_copy(b, &raw, sizeof(raw));
         }
-        cur_u.end();
-        delete cur;
     }
     HRESULT WINAPI SetStroke(ID2D1Brush *b, FLOAT w, const FLOAT *d, UINT32 n, FLOAT off) override
     {
@@ -1472,7 +1471,7 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
         size_t dbytes = 0;
         if (n && (!d || !tt::checked_mul((size_t)n, sizeof(FLOAT), &dbytes) || !tt_mem_readable(d, dbytes))) return E_INVALIDARG;
         FallibleVec<float> *nd = nullptr;
-        tt::UnwindUndo nd_u(nullptr, [](void *p) { delete static_cast<FallibleVec<float> *>(p); });
+        tt::UnwindUndo nd_u(nullptr, [](void *p) { if (p && !tt_unwind_ending) delete static_cast<FallibleVec<float> *>(p); });
         if (n) {
             nd = new (std::nothrow) FallibleVec<float>();
             if (!nd || !nd->resize(n)) { delete nd; return E_OUTOFMEMORY; }
@@ -1513,19 +1512,15 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
         bool write_b = b && tt_mem_writable(b, sizeof(*b));
         bool write_w = w && tt_mem_writable(w, sizeof(*w));
         bool write_off = off && tt_mem_writable(off, sizeof(*off));
-        tt::ComBox<ID2D1Brush> *cur = nullptr;
-        tt::UnwindUndo cur_u(nullptr, [](void *p) { delete static_cast<tt::ComBox<ID2D1Brush> *>(p); });
-        if (write_b) {
-            cur = new (std::nothrow) tt::ComBox<ID2D1Brush>();
-            if (!cur) write_b = false;
-            else cur_u.held(cur);
-        }
+        tt::ComBoxPin<ID2D1Brush> cur;
         float sw = 1.0f, doff = 0.0f;
         {
             FallibleVec<float> ds;
             {
                 FLock l(factory);
-                if (write_b) *cur = stroke;
+                if (write_b) {
+                    if (auto *n = stroke.node()) { n->pin(); cur.set(n); }
+                }
                 if (write_w) sw = stroke_width;
                 if (write_d && !ds.copy_from(dashes)) write_d = false;
                 if (write_off) doff = dash_offset;
@@ -1540,7 +1535,7 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
             if (write_off) tt_probe_poke_copy(off, &doff, sizeof(doff));
         } /* ds freed before guest AppCall in com_addref_safe */
         if (write_b) {
-            ID2D1Brush *raw = cur->get();
+            ID2D1Brush *raw = cur.get();
             if (raw) {
                 tt::com_addref_safe(raw);
                 if (!tt_probe_poke_copy(b, &raw, sizeof(raw))) tt::com_release_safe(raw);
@@ -1548,8 +1543,6 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
                 tt_probe_poke_copy(b, &raw, sizeof(raw));
             }
         }
-        cur_u.end();
-        delete cur;
     }
 };
 

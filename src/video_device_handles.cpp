@@ -42,11 +42,44 @@ static DWORD current_tid(void)
 
 VideoDeviceHandles::~VideoDeviceHandles()
 {
-    for (auto &s : handles_) if (s.state) { tt::IUnknown *st = s.state; s.state = nullptr; tt::com_release_safe(st); }
-    unpin_dev(device_);
+    std::vector<Slot> hs;
+    hs.swap(handles_);
+    DevBox *dev = device_;
     device_ = nullptr;
     pthread_cond_destroy(&unlocked_);
     pthread_mutex_destroy(&lock_);
+    if (tt_unwind_ending || (hs.empty() && !dev)) return;
+    struct Drain {
+        std::vector<Slot> handles;
+        DevBox *device = nullptr;
+        static void run(void *p)
+        {
+            auto *d = static_cast<Drain *>(p);
+            if (!d || tt_unwind_ending) return;
+            {
+                tt::UnwindUndo rearm(d, run);
+                while (!d->handles.empty()) {
+                    tt::IUnknown *st = d->handles.back().state;
+                    d->handles.pop_back();
+                    if (st) tt::com_release_safe(st);
+                }
+                if (DevBox *cur = d->device) {
+                    d->device = nullptr;
+                    unpin_dev(cur);
+                }
+                rearm.end();
+            }
+            delete d;
+        }
+    };
+    if (auto *d = new (std::nothrow) Drain()) {
+        d->handles.swap(hs);
+        d->device = dev;
+        Drain::run(d);
+    } else {
+        for (auto &s : hs) if (s.state) { tt::IUnknown *st = s.state; s.state = nullptr; tt::com_release_safe(st); }
+        unpin_dev(dev);
+    }
 }
 VideoDeviceHandles::Slot *VideoDeviceHandles::handle(HANDLE h)
 {
