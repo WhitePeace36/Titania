@@ -413,6 +413,13 @@ static bool probe_moniker_absolute(ttcom::IMoniker *mk, bool reduce_and_enum)
 TT_GUID(IID_IHlinkHistory_hl, 0x79EAC9C8, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 
 using tt::StackGuid;
+template <class Fn>
+static inline HRESULT with_sg(const GUID &src, Fn &&fn)
+{
+    StackGuid sg(src);
+    if (!sg) return E_OUTOFMEMORY;
+    return fn(static_cast<const GUID &>(sg));
+}
 
 static HRESULT navigate_hlink_target(tt::IUnknown *obj, IHlinkBrowseContext_hl *bc, DWORD grf,
                                      const WCHAR *loc, bool init_bc)
@@ -420,8 +427,7 @@ static HRESULT navigate_hlink_target(tt::IUnknown *obj, IHlinkBrowseContext_hl *
     if (!tt_probe_com_slots(obj, {})) return S_OK;
     tt::CallRefs refs;
     IHlinkTarget_hl *tgt = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IID_IHlinkTarget_hl), (void **)&tgt); }
+    HRESULT qhr = with_sg(IID_IHlinkTarget_hl, [&](const GUID &g) { tt::AppCall app; return obj->QueryInterface(g, (void **)&tgt); });
     if (FAILED(qhr) || !tgt) return S_OK;
     hold_com_hl(refs, tgt);
     if (init_bc && bc) {
@@ -432,8 +438,7 @@ static HRESULT navigate_hlink_target(tt::IUnknown *obj, IHlinkBrowseContext_hl *
         else if (tt_probe_com_slots(tgt, {3})) { tt::AppCall app; tgt->SetBrowseContext(bc); }
         if (tt_probe_com_slots(bc, {})) {
             tt::IUnknown *hist = nullptr;
-            HRESULT hhr;
-            { tt::AppCall app; hhr = bc->QueryInterface(StackGuid(IID_IHlinkHistory_hl), (void **)&hist); }
+            HRESULT hhr = with_sg(IID_IHlinkHistory_hl, [&](const GUID &g) { tt::AppCall app; return bc->QueryInterface(g, (void **)&hist); });
             if (SUCCEEDED(hhr) && hist) tt::com_release_safe(hist);
         }
     }
@@ -1273,8 +1278,7 @@ public:
                  * callbacks there too (H1) */
                 tt::IUnknown *bound = nullptr;
                 if (tt_probe_com_slots(mk, {8})) {
-                    tt::AppCall app;
-                    hr = mk->BindToObject(bc, nullptr, StackGuid(IID_IUnknown), (void **)&bound);
+                    hr = with_sg(IID_IUnknown, [&](const GUID &g) { tt::AppCall app; return mk->BindToObject(bc, nullptr, g, (void **)&bound); });
                 } else {
                     hr = E_INVALIDARG_;
                 }
@@ -1284,8 +1288,7 @@ public:
                     tt::IUnknown *stm = nullptr;
                     HRESULT shr = E_INVALIDARG_;
                     if (tt_probe_com_slots(mk, {9})) {
-                        tt::AppCall app;
-                        shr = mk->BindToStorage(bc, nullptr, StackGuid(IID_IUnknown), (void **)&stm);
+                        shr = with_sg(IID_IUnknown, [&](const GUID &g) { tt::AppCall app; return mk->BindToStorage(bc, nullptr, g, (void **)&stm); });
                     }
                     if (stm) tt::com_release_safe(stm);
                     if (SUCCEEDED(shr)) hr = shr == (HRESULT)0x000401E8 ? shr : S_OK;
@@ -1306,8 +1309,7 @@ public:
                                 tt::IUnknown *ustm = nullptr;
                                 HRESULT uhr = E_INVALIDARG_;
                                 if (tt_probe_com_slots(umk, {9})) {
-                                    tt::AppCall app;
-                                    uhr = umk->BindToStorage(bc, nullptr, StackGuid(IID_IUnknown), (void **)&ustm);
+                                    uhr = with_sg(IID_IUnknown, [&](const GUID &g) { tt::AppCall app; return umk->BindToStorage(bc, nullptr, g, (void **)&ustm); });
                                 }
                                 if (ustm) tt::com_release_safe(ustm);
                                 if (SUCCEEDED(uhr)) hr = uhr == (HRESULT)0x000401E8 ? uhr : S_OK;
@@ -1344,7 +1346,7 @@ public:
 
                 if (SUCCEEDED(hr) && bound && !obj_done) {
                     if (pibsc && !start_done && tt_probe_com_slots(pibsc, {3})) { tt::AppCall app; pibsc->OnStartBinding(0, nullptr); }
-                    if (pibsc && tt_probe_com_slots(pibsc, {10})) { tt::AppCall app; pibsc->OnObjectAvailable(StackGuid(IID_IUnknown), bound); }
+                    if (pibsc && tt_probe_com_slots(pibsc, {10})) { (void)with_sg(IID_IUnknown, [&](const GUID &g) { tt::AppCall app; return pibsc->OnObjectAvailable(g, bound); }); }
                     hr = navigate_hlink_target(bound, pihlbc, grfHLNF, hl ? (const WCHAR *)loc->c_str() : nullptr, true);
                     if (pibsc && !stop_done && tt_probe_com_slots(pibsc, {7})) { tt::AppCall app; pibsc->OnStopBinding(hr, nullptr); }
                 }
@@ -1865,7 +1867,7 @@ class StdHlinkBrowseContext final : public IHlinkBrowseContext_hl {
                 ULONG hlid = entry.hlid;
                 if (FAILED(hr = write_exact(&hlid, sizeof hlid))) return hr;
                 IPersistStream_hl *ps = nullptr;
-                { tt::AppCall app; hr = entry.link->QueryInterface(StackGuid(IID_IPersistStream_hl), (void **)&ps); }
+                hr = with_sg(IID_IPersistStream_hl, [&](const GUID &g) { tt::AppCall app; return entry.link->QueryInterface(g, (void **)&ps); });
                 if (FAILED(hr) || !ps) return FAILED(hr) ? hr : E_FAIL_;
                 tt::UnwindUndo ps_u(ps, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
                 if (!tt_probe_com_slots(ps, { 6 })) { ps_u.end(); tt::com_release_safe(ps); return E_FAIL_; }
@@ -2895,8 +2897,7 @@ static WINAPI HRESULT tt_HlinkResolveMonikerForData(ttcom::IMoniker *pimkReferen
     probe_moniker_absolute(target, false);
     if (!tt_probe_com_slots(target, {9})) return E_INVALIDARG_;
     tt::IUnknown *obj = nullptr;
-    HRESULT hr;
-    { tt::AppCall app; hr = target->BindToStorage(pibc, nullptr, StackGuid(IID_IUnknown), (void **)&obj); }
+    HRESULT hr = with_sg(IID_IUnknown, [&](const GUID &g) { tt::AppCall app; return target->BindToStorage(pibc, nullptr, g, (void **)&obj); });
     if (obj) tt::com_release_safe(obj);
     return hr;
 }
@@ -3162,8 +3163,7 @@ static WINAPI HRESULT tt_OleSaveToStreamEx(tt::IUnknown *piunk, IStream_hl *pist
         return E_INVALIDARG_;
     tt::CallRefs refs;
     IPersistStream_hl *ps = nullptr;
-    HRESULT hr;
-    { tt::AppCall app; hr = piunk->QueryInterface(StackGuid(IID_IPersistStream_hl), (void **)&ps); }
+    HRESULT hr = with_sg(IID_IPersistStream_hl, [&](const GUID &g) { tt::AppCall app; return piunk->QueryInterface(g, (void **)&ps); });
     if (FAILED(hr) || !ps) return FAILED(hr) ? hr : E_NOINTERFACE;
     hold_com_hl(refs, ps);
     if (!tt_probe_com_slots(ps, {3, 6})) return E_FAIL_;

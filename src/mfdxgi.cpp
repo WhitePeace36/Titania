@@ -187,11 +187,12 @@ public:
         if (!tt_probe_com_iface(device, 3, true)) return E_INVALIDARG;
         tt::SelfPin<DeviceManager> self_pin(this);
         tt::IUnknown *d = nullptr;
-        HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = device->QueryInterface(StackGuid(IID_ID3D11Device), (void **)&d); }
+        HRESULT hr = E_OUTOFMEMORY;
+        if (StackGuid sg(IID_ID3D11Device); sg) { tt::AppCall app; hr = device->QueryInterface(sg, (void **)&d); }
         if (hr < 0 || !d) {
             d = nullptr;
-            { tt::AppCall app; hr = device->QueryInterface(StackGuid(IID_ID3D12Device), (void **)&d); }
+            if (StackGuid sg(IID_ID3D12Device); sg) { tt::AppCall app; hr = device->QueryInterface(sg, (void **)&d); }
+            else hr = E_OUTOFMEMORY;
         }
         if (hr < 0 || !d) return E_INVALIDARG;
         h_.reset(d);
@@ -1454,8 +1455,9 @@ HRESULT tt_mf_create_dxgi_buffer(tt::IUnknown *surface, UINT sub, bool bottom_up
     HRESULT hr;
     {
         typedef HRESULT (WINAPI *qi_t)(tt::IUnknown *, const GUID &, void **);
-        tt::AppCall app;
-        hr = reinterpret_cast<qi_t>(qi_fn)(surface, StackGuid(IID_ID3D11Texture2D), &tex);
+        StackGuid sg(IID_ID3D11Texture2D);
+        if (!sg) hr = E_OUTOFMEMORY;
+        else { tt::AppCall app; hr = reinterpret_cast<qi_t>(qi_fn)(surface, sg, &tex); }
     }
     if (hr < 0 || !tex) return hr < 0 ? hr : E_NOINTERFACE;
     tt::UnwindUndo tex_undo(tex, unwind_d3d_release);
@@ -1487,8 +1489,8 @@ HRESULT tt_mf_create_d3d12_buffer(tt::IUnknown *resource, UINT sub, UINT w, UINT
     UINT row_bytes = 0, rows = 0;
     if (!tt_mf_dxgi_layout(format, w, h, &row_bytes, &rows)) return MF_E_INVALIDMEDIATYPE;
     void *res = nullptr;
-    HRESULT hr;
-    { tt::AppCall app; hr = resource->QueryInterface(StackGuid(IID_ID3D12Resource), &res); }
+    HRESULT hr = E_OUTOFMEMORY;
+    if (StackGuid sg(IID_ID3D12Resource); sg) { tt::AppCall app; hr = resource->QueryInterface(sg, &res); }
     if (hr < 0 || !res) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_iface(res, 3, true)) return E_NOINTERFACE;
     tt::UnwindUndo res_undo(res, unwind_d3d_release);
@@ -1538,7 +1540,8 @@ HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UIN
     tt::UnwindUndo km_sync_undo(nullptr, unwind_km_release_sync);
     HRESULT hr = S_OK;
     if (misc & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_) {
-        { tt::AppCall app; hr = tt_d3d::unk(tex)->QueryInterface(StackGuid(IID_IDXGIKeyedMutex), &km); }
+        hr = E_OUTOFMEMORY;
+        if (StackGuid sg(IID_IDXGIKeyedMutex); sg) { tt::AppCall app; hr = tt_d3d::unk(tex)->QueryInterface(sg, &km); }
         if (hr >= 0 && km) {
             km_undo.held(km);
             if (!tt_probe_com_slots(km, { 8, 9 })) {
@@ -1593,8 +1596,8 @@ static HRESULT create_d3d12_surface_buffer(tt::IUnknown *surface, UINT sub, IMFM
     if (!surface) return E_POINTER;
     if (!tt_probe_com_iface(surface, 3, true)) return E_INVALIDARG;
     void *res = nullptr;
-    HRESULT hr;
-    { tt::AppCall app; hr = surface->QueryInterface(StackGuid(IID_ID3D12Resource), &res); }
+    HRESULT hr = E_OUTOFMEMORY;
+    if (StackGuid sg(IID_ID3D12Resource); sg) { tt::AppCall app; hr = surface->QueryInterface(sg, &res); }
     if (hr < 0 || !res) return hr < 0 ? hr : E_NOINTERFACE;
     tt::UnwindUndo res_undo(res, unwind_d3d_release);
     if (!tt_probe_com_slots(res, { D12R_GetDesc })) {

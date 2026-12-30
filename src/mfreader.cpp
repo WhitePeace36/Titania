@@ -47,6 +47,13 @@ constexpr HRESULT MF_E_REVERSE_UNSUPPORTED_ = (HRESULT)0xC00D36D2;
 
 namespace {
 using tt::StackGuid;
+template <class Fn>
+static inline HRESULT with_sg(const GUID &src, Fn &&fn)
+{
+    StackGuid sg(src);
+    if (!sg) return E_OUTOFMEMORY;
+    return fn(static_cast<const GUID &>(sg));
+}
 
 static bool is_pcm_or_float_sub(const GUID &sub)
 {
@@ -568,7 +575,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
                 refs.hold(osa, [](void *x) { tt::com_release_safe(static_cast<IMFAttributes_ *>(x)); });
                 if (tt_probe_com_slots(osa, { 7 }, true)) {
                     UINT32 b32 = 0;
-                    { tt::AppCall app; if (osa->GetUINT32(StackGuid(MF_SA_D3D11_BINDFLAGS), &b32) >= 0 && b32) bind_ov = b32; }
+                    if (with_sg(MF_SA_D3D11_BINDFLAGS, [&](const GUID &g) { tt::AppCall app; return osa->GetUINT32(g, &b32); }) >= 0 && b32) bind_ov = b32;
                     UINT m32 = 0;
                     if (tt_mf_d3d11_shared_misc(osa, &m32)) misc_ov = m32;
                 }
@@ -893,10 +900,8 @@ public:
             Stream *s = stream(index);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
             GUID major, sub, nmajor, nsub;
-            {
-                tt::AppCall app;
-                if (type->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major) < 0 || type->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub) < 0) return MF_E_INVALIDMEDIATYPE;
-            }
+            if (with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &g) { tt::AppCall app; return type->GetGUID(g, &major); }) < 0 ||
+                with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return type->GetGUID(g, &sub); }) < 0) return MF_E_INVALIDMEDIATYPE;
             s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
             s->native->GetGUID(MF_MT_SUBTYPE, &nsub);
             if (!tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
@@ -904,10 +909,7 @@ public:
             bool has_bind = false, has_misc = false;
             if (dxgi_ && tt_guid_eq(major, MFMediaType_Video)) {
                 UINT32 b32 = 0;
-                {
-                    tt::AppCall app;
-                    if (type->GetUINT32(StackGuid(MF_SA_D3D11_BINDFLAGS), &b32) >= 0 && b32) { bind = b32; has_bind = true; }
-                }
+                if (with_sg(MF_SA_D3D11_BINDFLAGS, [&](const GUID &g) { tt::AppCall app; return type->GetUINT32(g, &b32); }) >= 0 && b32) { bind = b32; has_bind = true; }
                 has_misc = tt_mf_d3d11_shared_misc(type, &misc);
             }
             IMFMediaType_ *t = nullptr;
@@ -1716,12 +1718,9 @@ public:
         if (!is_pcm_or_float_sub(sub)) return MF_E_TOPO_CODEC_NOT_FOUND;
         bool want_float = tt_guid_eq(sub, MFAudioFormat_Float);
         UINT32 bits = 0, ch = 0, rate = 0;
-        {
-            tt::AppCall app;
-            type->GetUINT32(StackGuid(MF_MT_AUDIO_BITS_PER_SAMPLE), &bits);
-            type->GetUINT32(StackGuid(MF_MT_AUDIO_NUM_CHANNELS), &ch);
-            type->GetUINT32(StackGuid(MF_MT_AUDIO_SAMPLES_PER_SECOND), &rate);
-        }
+        (void)with_sg(MF_MT_AUDIO_BITS_PER_SAMPLE, [&](const GUID &g) { tt::AppCall app; return type->GetUINT32(g, &bits); });
+        (void)with_sg(MF_MT_AUDIO_NUM_CHANNELS, [&](const GUID &g) { tt::AppCall app; return type->GetUINT32(g, &ch); });
+        (void)with_sg(MF_MT_AUDIO_SAMPLES_PER_SECOND, [&](const GUID &g) { tt::AppCall app; return type->GetUINT32(g, &rate); });
         if (!bits) bits = (want_float == in_float_) ? in_bits_ : (want_float ? 32u : 16u);
         if (!ch) ch = in_ch_;
         if (!rate) rate = in_rate_;
@@ -2182,8 +2181,7 @@ static void prepare_vp_out_type(IMFMediaType_ *dst, IMFMediaType_ *req, IMFMedia
     dst->DeleteItem(MF_MT_PIXEL_ASPECT_RATIO);
     ULONGLONG req_fs = 0;
     if (req) {
-        HRESULT fhr;
-        { tt::AppCall app; fhr = req->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &req_fs); }
+        HRESULT fhr = with_sg(MF_MT_FRAME_SIZE, [&](const GUID &g) { tt::AppCall app; return req->GetUINT64(g, &req_fs); });
         if (fhr >= 0 && (UINT32)(req_fs >> 32) && (UINT32)req_fs) {
             dst->SetUINT64(MF_MT_FRAME_SIZE, req_fs);
             return;
@@ -2530,7 +2528,7 @@ public:
                 else tt::com_release_safe(dm);
             }
             UINT32 bind = 0;
-            { tt::AppCall app; if (attrs->GetUINT32(StackGuid(MF_SA_D3D11_BINDFLAGS), &bind) >= 0 && bind) bind_extra_ = bind; }
+            if (with_sg(MF_SA_D3D11_BINDFLAGS, [&](const GUID &g) { tt::AppCall app; return attrs->GetUINT32(g, &bind); }) >= 0 && bind) bind_extra_ = bind;
             UINT misc = 0;
             if (tt_mf_d3d11_shared_misc(attrs, &misc)) misc_flags_ = misc;
             IMFSourceReaderCallback_ *cb = nullptr;
@@ -2820,10 +2818,7 @@ public:
             if (!tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
             if (d3d_mgr_ && tt_guid_eq(major, MFMediaType_Video)) {
                 UINT32 b32 = 0;
-                {
-                    tt::AppCall app;
-                    if (type->GetUINT32(StackGuid(MF_SA_D3D11_BINDFLAGS), &b32) >= 0 && b32) { bind_upd = b32; has_bind_upd = true; }
-                }
+                if (with_sg(MF_SA_D3D11_BINDFLAGS, [&](const GUID &g) { tt::AppCall app; return type->GetUINT32(g, &b32); }) >= 0 && b32) { bind_upd = b32; has_bind_upd = true; }
                 has_misc_upd = tt_mf_d3d11_shared_misc(type, &misc_upd);
             }
             bool same_native = tt_guid_eq(sub, nsub);
@@ -3070,24 +3065,24 @@ public:
             if (use_tail_type) {
                 IMFMediaType_ *actual_out = nullptr;
                 if (tail->GetOutputCurrentType(0, &actual_out) >= 0 && actual_out) {
-                    if (tt_guid_eq(nmajor_saved, MFMediaType_Video)) actual_out->SetUINT32(StackGuid(MF_MT_COMPRESSED), 0);
+                    if (tt_guid_eq(nmajor_saved, MFMediaType_Video)) (void)with_sg(MF_MT_COMPRESSED, [&](const GUID &g) { return actual_out->SetUINT32(g, 0); });
                     if (!vp_mft) {
                         ULONGLONG u64 = 0;
                         UINT32 u32 = 0;
-                        if (actual_out->GetUINT64(StackGuid(MF_MT_FRAME_RATE), &u64) < 0 &&
-                            ((cur_ref && cur_ref->GetUINT64(StackGuid(MF_MT_FRAME_RATE), &u64) >= 0) ||
-                             (native_ref && native_ref->GetUINT64(StackGuid(MF_MT_FRAME_RATE), &u64) >= 0)))
-                            actual_out->SetUINT64(StackGuid(MF_MT_FRAME_RATE), u64);
+                        if (with_sg(MF_MT_FRAME_RATE, [&](const GUID &g) { return actual_out->GetUINT64(g, &u64); }) < 0 &&
+                            ((cur_ref && with_sg(MF_MT_FRAME_RATE, [&](const GUID &g) { return cur_ref->GetUINT64(g, &u64); }) >= 0) ||
+                             (native_ref && with_sg(MF_MT_FRAME_RATE, [&](const GUID &g) { return native_ref->GetUINT64(g, &u64); }) >= 0)))
+                            (void)with_sg(MF_MT_FRAME_RATE, [&](const GUID &g) { return actual_out->SetUINT64(g, u64); });
                         if (native_ref) {
-                            if (actual_out->GetUINT32(StackGuid(MF_MT_AVG_BIT_ERROR_RATE), &u32) < 0 &&
-                                native_ref->GetUINT32(StackGuid(MF_MT_AVG_BIT_ERROR_RATE), &u32) >= 0)
-                                actual_out->SetUINT32(StackGuid(MF_MT_AVG_BIT_ERROR_RATE), u32);
-                            if (native_ref->GetUINT32(StackGuid(MF_MT_INTERLACE_MODE), &u32) >= 0)
-                                actual_out->SetUINT32(StackGuid(MF_MT_INTERLACE_MODE), u32);
+                            if (with_sg(MF_MT_AVG_BIT_ERROR_RATE, [&](const GUID &g) { return actual_out->GetUINT32(g, &u32); }) < 0 &&
+                                with_sg(MF_MT_AVG_BIT_ERROR_RATE, [&](const GUID &g) { return native_ref->GetUINT32(g, &u32); }) >= 0)
+                                (void)with_sg(MF_MT_AVG_BIT_ERROR_RATE, [&](const GUID &g) { return actual_out->SetUINT32(g, u32); });
+                            if (with_sg(MF_MT_INTERLACE_MODE, [&](const GUID &g) { return native_ref->GetUINT32(g, &u32); }) >= 0)
+                                (void)with_sg(MF_MT_INTERLACE_MODE, [&](const GUID &g) { return actual_out->SetUINT32(g, u32); });
                             static constexpr GUID MF_MT_VIDEO_ROTATION_ = { 0xc380465d, 0x2271, 0x428c, { 0x9b, 0x83, 0xec, 0xea, 0x3b, 0x4a, 0x85, 0xc1 } };
-                            if (actual_out->GetUINT32(StackGuid(MF_MT_VIDEO_ROTATION_), &u32) < 0 &&
-                                native_ref->GetUINT32(StackGuid(MF_MT_VIDEO_ROTATION_), &u32) >= 0)
-                                actual_out->SetUINT32(StackGuid(MF_MT_VIDEO_ROTATION_), u32);
+                            if (with_sg(MF_MT_VIDEO_ROTATION_, [&](const GUID &g) { return actual_out->GetUINT32(g, &u32); }) < 0 &&
+                                with_sg(MF_MT_VIDEO_ROTATION_, [&](const GUID &g) { return native_ref->GetUINT32(g, &u32); }) >= 0)
+                                (void)with_sg(MF_MT_VIDEO_ROTATION_, [&](const GUID &g) { return actual_out->SetUINT32(g, u32); });
                         }
                     }
                     final_mt->Release();
@@ -3427,12 +3422,9 @@ public:
                             GUID maj = {}, sub = {};
                             ULONGLONG fs = 0;
                             bool got_vid = false;
-                            {
-                                tt::AppCall app;
-                                got_vid = (omt->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &maj) >= 0 && tt_guid_eq(maj, MFMediaType_Video) &&
-                                           omt->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub) >= 0 &&
-                                           omt->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs) >= 0);
-                            }
+                            got_vid = (with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &g) { tt::AppCall app; return omt->GetGUID(g, &maj); }) >= 0 && tt_guid_eq(maj, MFMediaType_Video) &&
+                                       with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return omt->GetGUID(g, &sub); }) >= 0 &&
+                                       with_sg(MF_MT_FRAME_SIZE, [&](const GUID &g) { tt::AppCall app; return omt->GetUINT64(g, &fs); }) >= 0);
                             if (got_vid) {
                                 UINT w = (UINT)(fs >> 32), h = (UINT)fs;
                                 if (w && h) {
@@ -3441,8 +3433,7 @@ public:
                                         static constexpr GUID min_out_k = { 0x851745d5, 0xc3d6, 0x476d, { 0x95, 0x27, 0x49, 0x8e, 0xf2, 0xd1, 0x0d, 0x18 } };
                                         IDirect3DDeviceManager9_r *dm9 = nullptr;
                                         IMFDXGIDeviceManager_ *dxgi = nullptr;
-                                        HRESULT q9, q11 = E_NOINTERFACE;
-                                        { tt::AppCall app; q9 = d3d_mgr_->QueryInterface(StackGuid(dm9_iid), (void **)&dm9); }
+                                        HRESULT q9 = with_sg(dm9_iid, [&](const GUID &g) { tt::AppCall app; return d3d_mgr_->QueryInterface(g, (void **)&dm9); }), q11 = E_NOINTERFACE;
                                         if (q9 >= 0 && dm9) {
                                             mrefs.hold(dm9, [](void *p) { tt::com_release_safe(static_cast<IDirect3DDeviceManager9_r *>(p)); });
                                             IMFAttributes_ *va = nullptr;
@@ -3450,7 +3441,7 @@ public:
                                             { tt::AppCall app; ahr = t_mft->GetAttributes(&va); }
                                             if (ahr >= 0 && va) {
                                                 mrefs.hold(va, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
-                                                { tt::AppCall app; va->SetUINT32(StackGuid(min_out_k), 6); }
+                                                (void)with_sg(min_out_k, [&](const GUID &g) { tt::AppCall app; return va->SetUINT32(g, 6); });
                                                 mrefs.undo(va);
                                             }
                                             UINT d3dfmt = tt_guid_eq(sub, MFVideoFormat_ARGB32) ? 21u
@@ -3494,7 +3485,7 @@ public:
                                             }
                                             mrefs.undo(dm9);
                                         } else {
-                                            { tt::AppCall app; q11 = d3d_mgr_->QueryInterface(StackGuid(IID_IMFDXGIDeviceManager), (void **)&dxgi); }
+                                            q11 = with_sg(IID_IMFDXGIDeviceManager, [&](const GUID &g) { tt::AppCall app; return d3d_mgr_->QueryInterface(g, (void **)&dxgi); });
                                             if (q11 >= 0 && dxgi) {
                                                 mrefs.hold(dxgi, [](void *p) { tt::com_release_safe(static_cast<IMFDXGIDeviceManager_ *>(p)); });
                                                 IMFAttributes_ *va = nullptr;
@@ -3502,7 +3493,7 @@ public:
                                                 { tt::AppCall app; ahr = t_mft->GetAttributes(&va); }
                                                 if (ahr >= 0 && va) {
                                                     mrefs.hold(va, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
-                                                    { tt::AppCall app; va->SetUINT32(StackGuid(min_out_k), 6); }
+                                                    (void)with_sg(min_out_k, [&](const GUID &g) { tt::AppCall app; return va->SetUINT32(g, 6); });
                                                     mrefs.undo(va);
                                                 }
                                                 UINT bind_cur = 0, misc_cur = 0;
@@ -3523,11 +3514,10 @@ public:
                                                         if (tt_mf_d3d11_shared_misc(osa, &osa_misc)) {
                                                             misc_cur = osa_misc;
                                                         } else {
-                                                            tt::AppCall app;
                                                             if (misc_cur == D3D11_RESOURCE_MISC_SHARED_)
-                                                                osa->SetUINT32(StackGuid(MF_SA_D3D11_SHARED_WITHOUT_MUTEX), 1);
+                                                                (void)with_sg(MF_SA_D3D11_SHARED_WITHOUT_MUTEX, [&](const GUID &g) { tt::AppCall app; return osa->SetUINT32(g, 1); });
                                                             else if (misc_cur == D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_)
-                                                                osa->SetUINT32(StackGuid(MF_SA_D3D11_SHARED), 1);
+                                                                (void)with_sg(MF_SA_D3D11_SHARED, [&](const GUID &g) { tt::AppCall app; return osa->SetUINT32(g, 1); });
                                                         }
                                                     }
                                                     mrefs.undo(osa);

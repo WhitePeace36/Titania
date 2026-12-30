@@ -604,8 +604,8 @@ public:
         tt::SelfPin<UPnPDeviceFinderImpl> self_pin(this);
 
         IUPnPDeviceFinderCallback_ *cb = nullptr;
-        HRESULT hr;
-        { tt::AppCall app; hr = punkCb->QueryInterface(StackGuid(IID_IUPnPDeviceFinderCallback_), (void **)&cb); }
+        HRESULT hr = E_OUTOFMEMORY;
+        if (StackGuid sg(IID_IUPnPDeviceFinderCallback_); sg) { tt::AppCall app; hr = punkCb->QueryInterface(sg, (void **)&cb); }
         if (hr < 0 || !cb) return E_NOINTERFACE;
         if (!tt_probe_com_iface(cb, 6, true)) {
             tt::com_release_safe(cb);

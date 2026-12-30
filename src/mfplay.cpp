@@ -46,6 +46,13 @@ using namespace tt_mfattr;
 
 namespace {
 using tt::StackGuid;
+template <class Fn>
+static inline HRESULT with_sg(const GUID &src, Fn &&fn)
+{
+    StackGuid sg(src);
+    if (!sg) return E_OUTOFMEMORY;
+    return fn(static_cast<const GUID &>(sg));
+}
 }
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
@@ -1494,8 +1501,7 @@ public:
         *out_src = nullptr;
         if (obj) {
             /* 1. Already an IMFMediaSource */
-            HRESULT qhr;
-            { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)out_src); }
+            HRESULT qhr = with_sg(IID_IMFMediaSource, [&](const GUID &g) { tt::AppCall app; return obj->QueryInterface(g, (void **)out_src); });
             if (qhr >= 0 && *out_src) {
                 if (!tt_probe_com_iface(*out_src, 13, true)) {
                     tt::com_release_safe(*out_src);
@@ -1506,7 +1512,7 @@ public:
             }
             /* 2. IMFByteStream via IMFSourceResolver */
             IMFByteStream_ *bs = nullptr;
-            { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IID_IMFByteStream), (void **)&bs); }
+            qhr = with_sg(IID_IMFByteStream, [&](const GUID &g) { tt::AppCall app; return obj->QueryInterface(g, (void **)&bs); });
             if (qhr < 0 || !bs)
                 return E_INVALIDARG;
             if (!tt_probe_com_iface(bs, 10, true)) {
@@ -1526,7 +1532,7 @@ public:
                 if (hr >= 0 && unk) {
                     refs.hold(unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                     if (tt_probe_com_iface(unk, 3, true)) {
-                        { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)out_src); }
+                        hr = with_sg(IID_IMFMediaSource, [&](const GUID &g) { tt::AppCall app; return unk->QueryInterface(g, (void **)out_src); });
                     } else {
                         hr = E_INVALIDARG;
                     }
@@ -1558,7 +1564,7 @@ public:
         if (hr >= 0 && unk) {
             refs.hold(unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             if (tt_probe_com_iface(unk, 3, true)) {
-                { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)out_src); }
+                hr = with_sg(IID_IMFMediaSource, [&](const GUID &g) { tt::AppCall app; return unk->QueryInterface(g, (void **)out_src); });
             } else {
                 hr = E_INVALIDARG;
             }
@@ -1814,8 +1820,7 @@ public:
             auto sit = custom_sinks ? custom_sinks->find(i) : SinkMap::iterator{};
             if (custom_sinks && sit != custom_sinks->end() && sit->second) {
                 IMFMediaSink_ *ms = nullptr;
-                HRESULT qhr;
-                { tt::AppCall app; qhr = sit->second.get()->QueryInterface(StackGuid(IID_IMFMediaSink), (void **)&ms); }
+                HRESULT qhr = with_sg(IID_IMFMediaSink, [&](const GUID &g) { tt::AppCall app; return sit->second.get()->QueryInterface(g, (void **)&ms); });
                 if (qhr >= 0 && ms) {
                     refs.hold(ms, [](void *p) { tt::com_release_safe(static_cast<IMFMediaSink_ *>(p)); });
                     if (tt_probe_com_iface(ms, 8, true)) {
@@ -1890,8 +1895,7 @@ public:
             if (s->GetClock(&clk) >= 0 && clk) {
                 refs.hold(clk, [](void *p) { tt::com_release_safe(static_cast<IMFClock_ *>(p)); });
                 if (tt_probe_com_iface(clk, 3, true)) {
-                    HRESULT qhr;
-                    { tt::AppCall app; qhr = clk->QueryInterface(StackGuid(IID_IMFPresentationClock), (void **)&pc); }
+                    HRESULT qhr = with_sg(IID_IMFPresentationClock, [&](const GUID &g) { tt::AppCall app; return clk->QueryInterface(g, (void **)&pc); });
                     if (qhr >= 0 && pc)
                         refs.hold(pc, [](void *p) { tt::com_release_safe(static_cast<IMFPresentationClock_ *>(p)); });
                     else
@@ -3279,8 +3283,7 @@ bool MediaItem::init(tt::IUnknown *orig_obj, IMFMediaSource_ *src, IMFPresentati
 
     ULONGLONG dur = 0;
     if (pd_) {
-        HRESULT dhr;
-        { tt::AppCall app; dhr = pd_.get()->GetUINT64(StackGuid(MF_PD_DURATION), &dur); }
+        HRESULT dhr = with_sg(MF_PD_DURATION, [&](const GUID &g) { tt::AppCall app; return pd_.get()->GetUINT64(g, &dur); });
         if (dhr >= 0) duration_ = (LONGLONG)dur;
     }
 
@@ -3315,13 +3318,12 @@ bool MediaItem::init(tt::IUnknown *orig_obj, IMFMediaSource_ *src, IMFPresentati
                             refs.hold(mt, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
                             if (tt_probe_com_iface(mt, 11, true)) {
                                 ULONGLONG fs = 0, par = 0;
-                                HRESULT fhr, phr;
-                                { tt::AppCall app; fhr = mt->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs); }
+                                HRESULT fhr = with_sg(MF_MT_FRAME_SIZE, [&](const GUID &g) { tt::AppCall app; return mt->GetUINT64(g, &fs); });
                                 if (fhr >= 0) {
                                     vw_ = (UINT)(fs >> 32);
                                     vh_ = (UINT)fs;
                                 }
-                                { tt::AppCall app; phr = mt->GetUINT64(StackGuid(MF_MT_PIXEL_ASPECT_RATIO), &par); }
+                                HRESULT phr = with_sg(MF_MT_PIXEL_ASPECT_RATIO, [&](const GUID &g) { tt::AppCall app; return mt->GetUINT64(g, &par); });
                                 if (phr >= 0 && (UINT)par && (UINT)(par >> 32)) {
                                     par_n_ = (UINT)(par >> 32);
                                     par_d_ = (UINT)par;
@@ -3367,8 +3369,7 @@ void MediaItem::destroy_cb(void *p)
         bool caller_source = false;
         if (self->orig_obj_ && tt_probe_com_iface(self->orig_obj_.get(), 3, true)) {
             IMFMediaSource_ *ms = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = self->orig_obj_.get()->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)&ms); }
+            HRESULT qhr = with_sg(IID_IMFMediaSource, [&](const GUID &g) { tt::AppCall app; return self->orig_obj_.get()->QueryInterface(g, (void **)&ms); });
             if (qhr >= 0 && ms) {
                 caller_source = (ms == self->source_.get());
                 tt::com_release_safe(ms);

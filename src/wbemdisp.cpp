@@ -446,8 +446,10 @@ public:
     {
         if (!pvInst || !tt_probe_com_iface(pvInst, 7, true)) return E_INVALIDARG;
         static const GUID kGuidNull = {};
+        StackGuid sg(kGuidNull);
+        if (!sg) return E_OUTOFMEMORY;
         tt::AppCall app;
-        return ((IDispatch *)pvInst)->Invoke(memid, StackGuid(kGuidNull), 0, flags, dp, res, ei, argerr);
+        return ((IDispatch *)pvInst)->Invoke(memid, sg, 0, flags, dp, res, ei, argerr);
     }
     HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pName, BSTR *pDoc, DWORD *pHelpCtx, BSTR *pHelpFile) override
     {
@@ -2552,8 +2554,10 @@ static bool invoke_disp_guarded(IDispatch *sink, DISPID id, DISPPARAMS *dp)
     return tt_seh_guard([](void *arg) {
         static const GUID kGuidNull = {};
         auto *c = (Ctx *)arg;
+        StackGuid sg(kGuidNull);
+        if (!sg) return;
         tt::AppCall app;
-        c->sink->Invoke(c->id, StackGuid(kGuidNull), 0, DISPATCH_METHOD_, c->dp, nullptr, nullptr, nullptr);
+        c->sink->Invoke(c->id, sg, 0, DISPATCH_METHOD_, c->dp, nullptr, nullptr, nullptr);
     }, &ctx, nullptr, nullptr, &ex);
 }
 
@@ -3367,7 +3371,7 @@ struct CtxGuard {
             return { nullptr, false };   /* (never asked for ISWbemNamedValueSet: see CompareTo_) */
         struct Q { IDispatch *d; IWbemContext *ctx; HRESULT hr; } q{ nvs, nullptr, E_NOINTERFACE };
         DWORD ex = 0;   /* swallowed: no caller's local is left behind by an exception out of the program's QueryInterface */
-        if (!tt_seh_guard([](void *arg) { auto *c = (Q *)arg; tt::AppCall app; c->hr = c->d->QueryInterface(StackGuid(IID_IWbemContext), (void **)&c->ctx); },
+        if (!tt_seh_guard([](void *arg) { auto *c = (Q *)arg; StackGuid sg(IID_IWbemContext); if (!sg) { c->hr = E_OUTOFMEMORY; return; } tt::AppCall app; c->hr = c->d->QueryInterface(sg, (void **)&c->ctx); },
                           &q, nullptr, nullptr, &ex)) return { nullptr, false };
         if (SUCCEEDED(q.hr) && q.ctx && tt_probe_com_iface(q.ctx, 3, true))
             return { q.ctx, true };

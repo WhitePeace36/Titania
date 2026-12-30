@@ -2607,8 +2607,8 @@ public:
         auto *a7 = static_cast<IVMRSurfaceAllocator7_ *>(a7_box->p);
         if (need_pres && tt_probe_com_slots(a7, {})) {
             IVMRImagePresenter7_ *pr = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = a7->QueryInterface(StackGuid(IID_IVMRImagePresenter7_), (void **)&pr); }
+            HRESULT qhr = E_OUTOFMEMORY;
+            if (StackGuid sg(IID_IVMRImagePresenter7_); sg) { tt::AppCall app; qhr = a7->QueryInterface(sg, (void **)&pr); }
             if (qhr >= 0 && pr) {
                 if (!tt_probe_com_slots(pr, { 3, 4, 5 })) {
                     tt::com_release_safe(pr);

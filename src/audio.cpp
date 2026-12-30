@@ -5888,7 +5888,8 @@ public:
                 if (hr < 0 || !flt) return hr;
                 if (!target->guid.empty()) {
                     tt_wasapi::IPersistPropertyBag_ *ppb = nullptr;
-                    if (flt->QueryInterface(StackGuid(IID_IPersistPropertyBag_), (void **)&ppb) == S_OK && ppb) {
+                    StackGuid iid_ppb(IID_IPersistPropertyBag_);
+                    if (iid_ppb && flt->QueryInterface(iid_ppb, (void **)&ppb) == S_OK && ppb) {
                         if (auto *bag = new (std::nothrow) DSGuidBag(target->guid)) {
                             ppb->Load(bag, nullptr);
                             bag->Release();

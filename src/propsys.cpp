@@ -151,6 +151,13 @@ struct IPropertyValueStatics_ps : IInspectable_ps {
 
 /* COM interfaces outside anonymous namespace (CLAUDE.md) */
 using tt::StackGuid;
+template <class Fn>
+static inline HRESULT with_sg(const GUID &src, Fn &&fn)
+{
+    StackGuid sg(src);
+    if (!sg) return E_OUTOFMEMORY;
+    return fn(static_cast<const GUID &>(sg));
+}
 
 static inline locale_t ps_c_locale() noexcept
 {
@@ -1874,13 +1881,11 @@ public:
         tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<MemoryPropertyStore *>(p)->Release(); });
         if (pUnkFactory) {
             ICreateObject *co = nullptr;
-            HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = pUnkFactory->QueryInterface(StackGuid(IID_ICreateObject), (void **)&co); }
+            HRESULT qhr = with_sg(IID_ICreateObject, [&](const GUID &g) { tt::AppCall app; return pUnkFactory->QueryInterface(g, (void **)&co); });
             if (qhr == S_OK && co) {
                 if (tt_probe_com_slots(co, { 3 }, false)) {
                     tt::UnwindUndo co_undo(static_cast<void *>(co), ps_com_rel);
-                    HRESULT chr = E_FAIL;
-                    { tt::AppCall app; chr = co->CreateObject(StackGuid(CLSID_InMemoryPropertyStore_).ptr(), nullptr, riid, ppv); }
+                    HRESULT chr = with_sg(CLSID_InMemoryPropertyStore_, [&](const GUID &g) { tt::AppCall app; return co->CreateObject(&g, nullptr, riid, ppv); });
                     co_undo.end();
                     tt::com_release_safe(co);
                     void *got = nullptr;
@@ -4953,13 +4958,12 @@ struct PropSysStoreFactoryTearOff final : IDelayedPropertyStoreFactory {
         if (pUnkFactory) {
             if (!tt_probe_com_iface(pUnkFactory, 3, true)) return E_INVALIDARG_;
             ICreateObject *co = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = pUnkFactory->QueryInterface(StackGuid(IID_ICreateObject), (void **)&co); }
+            HRESULT qhr = with_sg(IID_ICreateObject, [&](const GUID &g) { tt::AppCall app; return pUnkFactory->QueryInterface(g, (void **)&co); });
             if (qhr == S_OK && co) {
                 HRESULT hr = E_FAIL_;
                 if (tt_probe_com_iface(co, 4, true)) {
                     tt::UnwindUndo co_undo(static_cast<void *>(co), ps_com_rel);
-                    { tt::AppCall app; hr = co->CreateObject(StackGuid(CLSID_InMemoryPropertyStore_).ptr(), nullptr, riid, ppv); }
+                    hr = with_sg(CLSID_InMemoryPropertyStore_, [&](const GUID &g) { tt::AppCall app; return co->CreateObject(&g, nullptr, riid, ppv); });
                     co_undo.end();
                 }
                 tt::com_release_safe(co);
@@ -5356,8 +5360,7 @@ static HRESULT ps_create_store_from_pss(tt::IUnknown *ppss, DWORD grfMode, const
 {
     if (!tt_probe_com_iface(ppss, 3, true)) return E_INVALIDARG_;
     IPropertySetStorage_ps *pss = nullptr;
-    HRESULT hr;
-    { tt::AppCall app; hr = ppss->QueryInterface(StackGuid(IID_IPropertySetStorage_ps), (void **)&pss); }
+    HRESULT hr = with_sg(IID_IPropertySetStorage_ps, [&](const GUID &g) { tt::AppCall app; return ppss->QueryInterface(g, (void **)&pss); });
     if (hr < 0 || !pss) return hr < 0 ? hr : E_NOINTERFACE_;
     if (!tt_probe_com_iface(pss, 7, true)) {
         tt::com_release_safe(pss);
@@ -5395,8 +5398,7 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromObject(tt::IUnknown *punk, DWO
     /* If punk already implements IPropertyStore (or caller directly asks for IPropertyStoreCache /
      * INamedPropertyStore on it), return it directly without wrapping (M3). */
     IPropertyStore_ *ps = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = punk->QueryInterface(StackGuid(IID_IPropertyStore_), (void **)&ps); }
+    HRESULT qhr = with_sg(IID_IPropertyStore_, [&](const GUID &g) { tt::AppCall app; return punk->QueryInterface(g, (void **)&ps); });
     if (qhr >= 0 && ps) {
         HRESULT hr = E_FAIL_;
         if (tt_probe_com_iface(ps, 3, true)) {
@@ -5416,7 +5418,7 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromObject(tt::IUnknown *punk, DWO
     }
 
     IPropertySetStorage_ps *pss = nullptr;
-    { tt::AppCall app; qhr = punk->QueryInterface(StackGuid(IID_IPropertySetStorage_ps), (void **)&pss); }
+    qhr = with_sg(IID_IPropertySetStorage_ps, [&](const GUID &g) { tt::AppCall app; return punk->QueryInterface(g, (void **)&pss); });
     if (qhr >= 0 && pss) {
         tt::UnwindUndo pss_undo(static_cast<void *>(pss), ps_com_rel);
         HRESULT hr = ps_create_store_from_pss(pss, grfMode, target, ppv);
@@ -6901,8 +6903,7 @@ static WINAPI HRESULT tt_PSCreateMultiplexPropertyStore(tt::IUnknown **prgpunkSt
         if (!store_unk) continue;
         if (!tt_probe_com_slots(store_unk, { 0 }, false)) return E_INVALIDARG_;
         IPropertyStore_ *ps = nullptr;
-        HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = store_unk->QueryInterface(StackGuid(IID_IPropertyStore_), (void **)&ps); }
+        HRESULT qhr = with_sg(IID_IPropertyStore_, [&](const GUID &g) { tt::AppCall app; return store_unk->QueryInterface(g, (void **)&ps); });
         if (qhr >= 0 && ps) {
             refs.hold(ps, ps_com_rel);
             if (tt_probe_com_slots(ps, { 3, 4, 5 }, false)) {
@@ -7518,8 +7519,7 @@ static WINAPI HRESULT tt_PropVariantToWinRTPropertyValue(const PROPVARIANT *pv_i
     if (pv.vt == VT_UNKNOWN || pv.vt == VT_DISPATCH) {
         if (!pv.punkVal) return E_INVALIDARG;
         if (!tt_probe_com_slots(pv.punkVal, { 0 }, false)) return E_INVALIDARG;
-        tt::AppCall app;
-        return static_cast<tt::IUnknown *>(pv.punkVal)->QueryInterface(StackGuid(want_iid), ppv);
+        return with_sg(want_iid, [&](const GUID &g) { tt::AppCall app; return static_cast<tt::IUnknown *>(pv.punkVal)->QueryInterface(g, ppv); });
     }
 
     auto pWinCreateStr = (HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING_ps *))tt_builtin_lookup("combase", "WindowsCreateString");
@@ -7532,7 +7532,7 @@ static WINAPI HRESULT tt_PropVariantToWinRTPropertyValue(const PROPVARIANT *pv_i
     HRESULT hr = pWinCreateStr((const WCHAR *)kCls, (uint32_t)(std::size(kCls) - 1), &hcls);
     if (hr < 0) return hr;
     IPropertyValueStatics_ps *fac = nullptr;
-    hr = pRoGetFactory(hcls, StackGuid(IID_IPropertyValueStatics_ps_).ptr(), (void **)&fac);
+    hr = with_sg(IID_IPropertyValueStatics_ps_, [&](const GUID &g) { return pRoGetFactory(hcls, &g, (void **)&fac); });
     pWinDelStr(hcls);
     if (hr < 0 || !fac) return hr < 0 ? hr : E_FAIL;
     tt::CallRefs refs;
@@ -7680,7 +7680,7 @@ static WINAPI HRESULT tt_PropVariantToWinRTPropertyValue(const PROPVARIANT *pv_i
     }
     if (hr < 0 || !obj) return hr < 0 ? hr : E_FAIL;
     refs.hold(obj, ps_com_rel);
-    return obj->QueryInterface(StackGuid(want_iid), ppv);
+    return with_sg(want_iid, [&](const GUID &g) { return obj->QueryInterface(g, ppv); });
 }
 
 static WINAPI HRESULT tt_WinRTPropertyValueToPropVariant(tt::IUnknown *punk, PROPVARIANT *pv_out)
@@ -7690,8 +7690,7 @@ static WINAPI HRESULT tt_WinRTPropertyValueToPropVariant(tt::IUnknown *punk, PRO
     if (!tt_probe_com_slots(punk, { 0, 1 }, false)) return E_INVALIDARG;
 
     IPropertyValue_ps *ipv = nullptr;
-    HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall app; hr = punk->QueryInterface(StackGuid(IID_IPropertyValue_ps_), (void **)&ipv); }
+    HRESULT hr = with_sg(IID_IPropertyValue_ps_, [&](const GUID &g) { tt::AppCall app; return punk->QueryInterface(g, (void **)&ipv); });
     if (hr < 0 || !ipv) {
         PV out{};
         out.vt = VT_UNKNOWN;

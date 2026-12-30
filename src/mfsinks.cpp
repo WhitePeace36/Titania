@@ -41,6 +41,13 @@ using namespace tt_mfattr;
 
 namespace {
 using tt::StackGuid;
+template <class Fn>
+static inline HRESULT with_sg(const GUID &src, Fn &&fn)
+{
+    StackGuid sg(src);
+    if (!sg) return E_OUTOFMEMORY;
+    return fn(static_cast<const GUID &>(sg));
+}
 }
 
 extern long tt_com_apartment(void); /* src/misc.cpp */
@@ -958,8 +965,7 @@ public:
         }
         IMFTimer_ *raw_t = nullptr;
         if (clock && (r_->use_clock_timer() || r_->is_grabber())) {
-            HRESULT qhr;
-            { tt::AppCall app; qhr = clock->QueryInterface(StackGuid(IID_IMFTimer_), (void **)&raw_t); }
+            HRESULT qhr = with_sg(IID_IMFTimer_, [&](const GUID &g) { tt::AppCall app; return clock->QueryInterface(g, (void **)&raw_t); });
             if (qhr >= 0 && raw_t) {
                 if (tt_probe_com_iface(raw_t, 5, true))
                     refs.hold(raw_t, [](void *p) { tt::com_release_safe(static_cast<IMFTimer_ *>(p)); });
@@ -1216,7 +1222,7 @@ HRESULT WINAPI TypeHandler::GetMajorType(GUID *major)
     if (!fixed) {
         if (cb) {
             if (!tt_probe_com_iface(cb->ptr, 33, true)) hr = E_INVALIDARG;
-            else { tt::AppCall app; hr = cb->ptr->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &g); }
+            else hr = with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &k) { tt::AppCall app; return cb->ptr->GetGUID(k, &g); });
         } else if (t) hr = t->GetGUID(MF_MT_MAJOR_TYPE, &g);
         else hr = E_OUTOFMEMORY;
     }
@@ -2237,8 +2243,7 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
         b1 = gcb.detach();
         refs.hold(b1, [](void *p) { static_cast<tt::ComBoxNode<IMFSampleGrabberSinkCallback_> *>(p)->release(); });
         IMFSampleGrabberSinkCallback2_ *c2 = nullptr;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = cb_box->ptr->QueryInterface(StackGuid(IID_IMFSampleGrabberSinkCallback2), (void **)&c2); }
+        HRESULT qhr = with_sg(IID_IMFSampleGrabberSinkCallback2, [&](const GUID &g) { tt::AppCall app; return cb_box->ptr->QueryInterface(g, (void **)&c2); });
         if (qhr >= 0 && c2 && tt_probe_com_iface(c2, 12, true)) {
             tt::ComBox<IMFSampleGrabberSinkCallback2_> gcb2;
             if (tt::ComBox<IMFSampleGrabberSinkCallback2_>::adopt(c2, gcb2)) {
@@ -2258,7 +2263,7 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     if (attrs && attrs->GetUINT64(MF_SAMPLEGRABBERSINK_SAMPLE_TIME_OFFSET, &off) >= 0) offset = (LONGLONG)off;
     if (!tt_probe_com_iface(raw_t, 11, true)) return E_UNEXPECTED_;
     GUID major = {};
-    { tt::AppCall app; raw_t->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
+    (void)with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &g) { tt::AppCall app; return raw_t->GetGUID(g, &major); });
     Grabber *g = new (std::nothrow) Grabber(raw_t, b1, b2, ignore_clock, offset, major);
     if (!g) return E_OUTOFMEMORY;
     if (b2) refs.give(b2);
@@ -2348,7 +2353,7 @@ public:
         if (!client_) return;
         IAudioClock_ *c = nullptr;
         UINT64 f = 0;
-        if (client_->GetService(StackGuid(IID_IAudioClock_mf), (void **)&c) >= 0 && c) {
+        if (with_sg(IID_IAudioClock_mf, [&](const GUID &g) { return client_->GetService(g, (void **)&c); }) >= 0 && c) {
             if (c->GetFrequency(&f) >= 0 && f) { aud_clk_ = c; aud_freq_ = f; }
             else c->Release();
         }
@@ -2443,10 +2448,10 @@ public:
     {
         UINT role = 1 /* eMultimedia */;
         bool has_role = false;
-        if (attrs) { tt::AppCall app; has_role = attrs->GetUINT32(StackGuid(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE), &role) >= 0; }
+        if (attrs) has_role = with_sg(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE, [&](const GUID &g) { tt::AppCall app; return attrs->GetUINT32(g, &role); }) >= 0;
         WCHAR *id = nullptr; UINT len = 0;
         bool has_id = false;
-        if (attrs) { tt::AppCall app; has_id = attrs->GetAllocatedString(StackGuid(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ID), &id, &len) >= 0; }
+        if (attrs) has_id = with_sg(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ID, [&](const GUID &g) { tt::AppCall app; return attrs->GetAllocatedString(g, &id, &len); }) >= 0;
         if (has_role && has_id) { tt_CoTaskMemFree(id); return E_INVALIDARG; }
         IMMDeviceEnumerator_ *en = nullptr;
         if (tt_com_create(CLSID_MMDeviceEnumerator_mf, IID_IMMDeviceEnumerator_mf, (void **)&en) < 0 || !en) {
@@ -2465,7 +2470,7 @@ public:
         }
         en->Release();
         if (!dev) return MF_E_NO_AUDIO_PLAYBACK_DEVICE;
-        HRESULT hr = dev->Activate(StackGuid(IID_IAudioClient_mf), 1, nullptr, (void **)&client_);
+        HRESULT hr = with_sg(IID_IAudioClient_mf, [&](const GUID &g) { return dev->Activate(g, 1, nullptr, (void **)&client_); });
         if (pinned_dev) keep_.spec.dev = dev; else { keep_.spec.role = (int)role; dev->Release(); }
         if (hr < 0 || !client_) { client_ = nullptr; return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
         WAVEFORMATEX_ *mf = nullptr;
@@ -2489,17 +2494,17 @@ public:
         spec.fmt = f;
         spec.rests = true;
         HRESULT shr = E_FAIL;
-        if (attrs) { tt::AppCall app; shr = attrs->GetGUID(StackGuid(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID), &spec.session); }
+        if (attrs) shr = with_sg(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID, [&](const GUID &g) { tt::AppCall app; return attrs->GetGUID(g, &spec.session); });
         if (shr < 0) spec.session = GUID{};
         hr = client_->Initialize(0 /* shared */, spec.flags, spec.dur, 0, &f.Format, &spec.session);
         if (hr >= 0) tt_audio_client_rests(client_);
         if (hr >= 0) hr = client_->GetBufferSize(&bufsize_);
-        if (hr >= 0) hr = client_->GetService(StackGuid(IID_IAudioRenderClient_mf), (void **)&render_);
+        if (hr >= 0) hr = with_sg(IID_IAudioRenderClient_mf, [&](const GUID &g) { return client_->GetService(g, (void **)&render_); });
         if (hr < 0) { tt_log("mf: the audio renderer cannot open its WASAPI stream (0x%08x)\n", (unsigned)hr); return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
         tt_wasapi::ISimpleAudioVolume *sv = nullptr;
         tt_wasapi::IAudioSessionControl *sc = nullptr;
-        client_->GetService(StackGuid(tt_wasapi::IID_ISimpleAudioVolume), (void **)&sv);
-        client_->GetService(StackGuid(tt_wasapi::IID_IAudioSessionControl), (void **)&sc);
+        (void)with_sg(tt_wasapi::IID_ISimpleAudioVolume, [&](const GUID &g) { return client_->GetService(g, (void **)&sv); });
+        (void)with_sg(tt_wasapi::IID_IAudioSessionControl, [&](const GUID &g) { return client_->GetService(g, (void **)&sc); });
         tt::ComBox<tt_wasapi::ISimpleAudioVolume>::adopt(sv, vol_);
         tt::ComBox<tt_wasapi::IAudioSessionControl>::adopt(sc, sess_ctl_);
         IAudioClock_ *drop_clk = nullptr;
@@ -2510,14 +2515,13 @@ public:
     bool supports(IMFMediaType_ *t) override
     {
         GUID major, sub; UINT rate = 0, ch = 0, bits = 0, ba = 0, avg = 0;
-        tt::AppCall app;
-        if (t->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major) < 0 || !guid_eq(major, MFMediaType_Audio)) return false;
-        if (t->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub) < 0) return false;
-        if (t->GetUINT32(StackGuid(MF_MT_AUDIO_SAMPLES_PER_SECOND), &rate) < 0) return false;
-        if (t->GetUINT32(StackGuid(MF_MT_AUDIO_NUM_CHANNELS), &ch) < 0) return false;
-        if (t->GetUINT32(StackGuid(MF_MT_AUDIO_BITS_PER_SAMPLE), &bits) < 0) return false;
-        if (t->GetUINT32(StackGuid(MF_MT_AUDIO_BLOCK_ALIGNMENT), &ba) < 0) return false;
-        if (t->GetUINT32(StackGuid(MF_MT_AUDIO_AVG_BYTES_PER_SECOND), &avg) < 0) return false;
+        if (with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &g) { tt::AppCall app; return t->GetGUID(g, &major); }) < 0 || !guid_eq(major, MFMediaType_Audio)) return false;
+        if (with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return t->GetGUID(g, &sub); }) < 0) return false;
+        if (with_sg(MF_MT_AUDIO_SAMPLES_PER_SECOND, [&](const GUID &g) { tt::AppCall app; return t->GetUINT32(g, &rate); }) < 0) return false;
+        if (with_sg(MF_MT_AUDIO_NUM_CHANNELS, [&](const GUID &g) { tt::AppCall app; return t->GetUINT32(g, &ch); }) < 0) return false;
+        if (with_sg(MF_MT_AUDIO_BITS_PER_SAMPLE, [&](const GUID &g) { tt::AppCall app; return t->GetUINT32(g, &bits); }) < 0) return false;
+        if (with_sg(MF_MT_AUDIO_BLOCK_ALIGNMENT, [&](const GUID &g) { tt::AppCall app; return t->GetUINT32(g, &ba); }) < 0) return false;
+        if (with_sg(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, [&](const GUID &g) { tt::AppCall app; return t->GetUINT32(g, &avg); }) < 0) return false;
         if (rate != rate_ || ch != channels_) return false;
         if (!((guid_eq(sub, MFAudioFormat_Float) && bits == 32) || (guid_eq(sub, MFAudioFormat_PCM) && bits == 16))) return false;
         return ba == ch * (bits / 8) && avg == rate * ba;
@@ -2552,7 +2556,7 @@ public:
     void set_type(IMFMediaType_ *t) override
     {
         GUID sub = {};
-        { tt::AppCall app; t->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub); }
+        (void)with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return t->GetGUID(g, &sub); });
         tt::ScopedLock l(lock_);
         in_float_ = guid_eq(sub, MFAudioFormat_Float);
         in_bits_ = in_float_ ? 32 : 16;
@@ -2633,8 +2637,8 @@ public:
             if (!lost) {
                 tt_wasapi::ISimpleAudioVolume *nv = nullptr;
                 tt_wasapi::IAudioSessionControl *nc = nullptr;
-                client_->GetService(StackGuid(tt_wasapi::IID_ISimpleAudioVolume), (void **)&nv);
-                client_->GetService(StackGuid(tt_wasapi::IID_IAudioSessionControl), (void **)&nc);
+                (void)with_sg(tt_wasapi::IID_ISimpleAudioVolume, [&](const GUID &g) { return client_->GetService(g, (void **)&nv); });
+                (void)with_sg(tt_wasapi::IID_IAudioSessionControl, [&](const GUID &g) { return client_->GetService(g, (void **)&nc); });
                 if (nv) {
                     if (auto *vb = new (std::nothrow) tt::ComBoxNode<tt_wasapi::ISimpleAudioVolume>(nv)) {
                         old_sv.swap(vol_);
@@ -3230,10 +3234,9 @@ public:
     bool supports(IMFMediaType_ *t) override
     {
         GUID major, sub; ULONGLONG fs = 0;
-        tt::AppCall app;
-        if (t->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major) < 0 || !guid_eq(major, MFMediaType_Video)) return false;
-        if (t->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub) < 0 || !(guid_eq(sub, MFVideoFormat_RGB32) || guid_eq(sub, MFVideoFormat_ARGB32))) return false;
-        return t->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs) >= 0 && valid_size((UINT)(fs >> 32), (UINT)fs);
+        if (with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &g) { tt::AppCall app; return t->GetGUID(g, &major); }) < 0 || !guid_eq(major, MFMediaType_Video)) return false;
+        if (with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return t->GetGUID(g, &sub); }) < 0 || !(guid_eq(sub, MFVideoFormat_RGB32) || guid_eq(sub, MFVideoFormat_ARGB32))) return false;
+        return with_sg(MF_MT_FRAME_SIZE, [&](const GUID &g) { tt::AppCall app; return t->GetUINT64(g, &fs); }) >= 0 && valid_size((UINT)(fs >> 32), (UINT)fs);
     }
     DWORD type_count() override { return 2; }
     void type_at(DWORD i, IMFMediaType_ *t) override
@@ -3245,11 +3248,8 @@ public:
     {
         ULONGLONG fs = 0, par = 0;
         bool has_par = false;
-        {
-            tt::AppCall app;
-            t->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs);
-            has_par = t->GetUINT64(StackGuid(MF_MT_PIXEL_ASPECT_RATIO), &par) >= 0 && (UINT)par && (par >> 32);
-        }
+        (void)with_sg(MF_MT_FRAME_SIZE, [&](const GUID &g) { tt::AppCall app; return t->GetUINT64(g, &fs); });
+        has_par = with_sg(MF_MT_PIXEL_ASPECT_RATIO, [&](const GUID &g) { tt::AppCall app; return t->GetUINT64(g, &par); }) >= 0 && (UINT)par && (par >> 32);
         UINT w = (UINT)(fs >> 32), h = (UINT)fs;
         tt::ScopedLock l(lock_);
         if (!valid_size(w, h)) { w = 0; h = 0; }
@@ -3520,8 +3520,7 @@ UINT archive_u32(IMFAttributes_ *a, const GUID &k, UINT def)
 {
     if (!a) return def;
     UINT v = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = a->GetUINT32(StackGuid(k), &v); }
+    HRESULT hr = with_sg(k, [&](const GUID &g) { tt::AppCall app; return a->GetUINT32(g, &v); });
     return hr >= 0 ? v : def;
 }
 
@@ -3530,21 +3529,20 @@ bool archive_wave_params(IMFMediaType_ *t, WORD *out_tag, WORD *out_ch, DWORD *o
 {
     if (!t || !tt_probe_com_iface(t, 11, true)) return false;
     GUID major = {}, sub = {};
-    HRESULT ghr;
-    { tt::AppCall app; ghr = t->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
+    HRESULT ghr = with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &g) { tt::AppCall app; return t->GetGUID(g, &major); });
     if (ghr < 0 || !guid_eq(major, MFMediaType_Audio)) return false;
-    { tt::AppCall app; ghr = t->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub); }
+    ghr = with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return t->GetGUID(g, &sub); });
     if (ghr < 0) return false;
     WORD tag = 0;
     if (guid_eq(sub, MFAudioFormat_PCM)) tag = 1;           /* WAVE_FORMAT_PCM */
     else if (guid_eq(sub, MFAudioFormat_Float)) tag = 3;    /* WAVE_FORMAT_IEEE_FLOAT */
     else return false;
     UINT ch = 0, rate = 0, bits = 0;
-    { tt::AppCall app; ghr = t->GetUINT32(StackGuid(MF_MT_AUDIO_NUM_CHANNELS), &ch); }
+    ghr = with_sg(MF_MT_AUDIO_NUM_CHANNELS, [&](const GUID &g) { tt::AppCall app; return t->GetUINT32(g, &ch); });
     if (ghr < 0 || !ch || ch > 64) return false;
-    { tt::AppCall app; ghr = t->GetUINT32(StackGuid(MF_MT_AUDIO_SAMPLES_PER_SECOND), &rate); }
+    ghr = with_sg(MF_MT_AUDIO_SAMPLES_PER_SECOND, [&](const GUID &g) { tt::AppCall app; return t->GetUINT32(g, &rate); });
     if (ghr < 0 || !rate || rate > (UINT)INT_MAX) return false;
-    { tt::AppCall app; ghr = t->GetUINT32(StackGuid(MF_MT_AUDIO_BITS_PER_SAMPLE), &bits); }
+    ghr = with_sg(MF_MT_AUDIO_BITS_PER_SAMPLE, [&](const GUID &g) { tt::AppCall app; return t->GetUINT32(g, &bits); });
     if (ghr < 0) return false;
     if (tag == 1) {
         if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return false;
@@ -3633,17 +3631,16 @@ bool archive_type_supported(ArchiveKind kind, const GUID &stream_major, IMFMedia
                archive_wave_params(t, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     }
     GUID major = {}, sub = {};
-    HRESULT ghr;
-    { tt::AppCall app; ghr = t->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
+    HRESULT ghr = with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &g) { tt::AppCall app; return t->GetGUID(g, &major); });
     if (ghr < 0 || !guid_eq(major, stream_major)) return false;
-    { tt::AppCall app; ghr = t->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub); }
+    ghr = with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return t->GetGUID(g, &sub); });
     if (ghr < 0) return false;
     if (guid_eq(major, MFMediaType_Video)) {
         if (!archive_video_subtype_ok(kind, sub)) return false;
         /* Win11 (RUN18 part J, p19_sweep220): MPEG-4 family rejects bare H.264 / video without frame size. */
         if (archive_is_mp4_family(kind)) {
             UINT64 fs = 0;
-            { tt::AppCall app; ghr = t->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs); }
+            ghr = with_sg(MF_MT_FRAME_SIZE, [&](const GUID &g) { tt::AppCall app; return t->GetUINT64(g, &fs); });
             if (ghr < 0 || !(fs >> 32) || !(fs & 0xFFFFFFFFu)) return false;
         }
         return true;
@@ -4275,7 +4272,8 @@ public:
     {
         if (!mt) return MF_E_INVALIDMEDIATYPE;
         GUID major = {}, sub = {};
-        if (mt->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major) < 0 || mt->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub) < 0)
+        if (with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &g) { return mt->GetGUID(g, &major); }) < 0 ||
+            with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { return mt->GetGUID(g, &sub); }) < 0)
             return MF_E_INVALIDMEDIATYPE;
         UINT bits = archive_u32(mt, MF_MT_AUDIO_BITS_PER_SAMPLE, 0);
         if (bits > (UINT)INT_MAX) return MF_E_INVALIDMEDIATYPE;
@@ -4287,6 +4285,7 @@ public:
         UINT32 size = 0;
         StackGuid key(s->video_ && (cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC)
                       ? MF_MT_MPEG_SEQUENCE_HEADER : MF_MT_USER_DATA);
+        if (!key) return E_OUTOFMEMORY;
         if (mt->GetBlobSize(key, &size) >= 0 && size && size <= 16u * 1024u * 1024u) {
             std::unique_ptr<BYTE[]> blob(new (std::nothrow) BYTE[size]);
             if (!blob) return E_OUTOFMEMORY;
@@ -4302,12 +4301,12 @@ public:
         }
         if (s->video_) {
             ULONGLONG fs = 0, fr = 0;
-            mt->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs);
+            (void)with_sg(MF_MT_FRAME_SIZE, [&](const GUID &g) { return mt->GetUINT64(g, &fs); });
             UINT w = (UINT)(fs >> 32), h = (UINT)fs;
             if (w > (UINT)INT_MAX || h > (UINT)INT_MAX) return MF_E_INVALIDMEDIATYPE;
             cp->width = (int)w;
             cp->height = (int)h;
-            if (mt->GetUINT64(StackGuid(MF_MT_FRAME_RATE), &fr) >= 0 && (UINT)fr && (fr >> 32)) {
+            if (with_sg(MF_MT_FRAME_RATE, [&](const GUID &g) { return mt->GetUINT64(g, &fr); }) >= 0 && (UINT)fr && (fr >> 32)) {
                 UINT fn = (UINT)(fr >> 32), fd = (UINT)fr;
                 if (fn > (UINT)INT_MAX || fd > (UINT)INT_MAX) return MF_E_INVALIDMEDIATYPE;
                 st->avg_frame_rate = AVRational{ (int)fn, (int)fd };
@@ -4566,8 +4565,7 @@ public:
         refs.hold(this);
         GUID major = MFMediaType_Video;
         if (mt) {
-            HRESULT ghr;
-            { tt::AppCall app; ghr = mt->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
+            HRESULT ghr = with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &g) { tt::AppCall app; return mt->GetGUID(g, &major); });
             if (ghr < 0) return MF_E_INVALIDMEDIATYPE;
             if (!archive_type_supported(kind_, major, mt)) return MF_E_INVALIDMEDIATYPE;
         }
@@ -5124,10 +5122,10 @@ HRESULT WINAPI ArchiveStreamSink::ProcessSample(IMFSample_ *sample)
         tt::AppCall app;
         sample->GetSampleTime(&data->time);
         if (sample->GetSampleDuration(&data->duration) < 0) data->duration = 0;
-        UINT clean = 0;
-        data->clean = (sample->GetUINT32(StackGuid(MFSampleExtension_CleanPoint), &clean) >= 0 && clean != 0);
-        data->has_dts = (sample->GetUINT64(StackGuid(MFSampleExtension_DecodeTimestamp), &data->dts) >= 0);
     }
+    UINT clean = 0;
+    data->clean = (with_sg(MFSampleExtension_CleanPoint, [&](const GUID &g) { tt::AppCall app; return sample->GetUINT32(g, &clean); }) >= 0 && clean != 0);
+    data->has_dts = (with_sg(MFSampleExtension_DecodeTimestamp, [&](const GUID &g) { tt::AppCall app; return sample->GetUINT64(g, &data->dts); }) >= 0);
 
     hr = sink_->write_sample(this, *data);
     refs.undo(data);

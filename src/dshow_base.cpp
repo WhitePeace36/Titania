@@ -997,8 +997,8 @@ HRESULT BasePin::qc_notify(IBaseFilter_ *, Quality_ q)
                 refs.hold(peer, [](void *p) { tt::com_release_safe(static_cast<IPin_ *>(p)); });
                 if (!tt_probe_com_slots(peer, { 0 })) return E_POINTER;
                 IQualityControl_ *up = nullptr;
-                HRESULT hr;
-                { tt::AppCall app; hr = peer->QueryInterface(StackGuid(IID_IQualityControl), (void **)&up); }
+                HRESULT hr = E_OUTOFMEMORY;
+                if (StackGuid sg(IID_IQualityControl); sg) { tt::AppCall app; hr = peer->QueryInterface(sg, (void **)&up); }
                 if (hr >= 0 && up) refs.hold(up, [](void *p) { tt::com_release_safe(static_cast<IQualityControl_ *>(p)); });
                 refs.undo(peer);
                 if (hr >= 0 && up) {
@@ -1346,8 +1346,8 @@ HRESULT OutputPin::on_connect(IPin_ *peer)
     if (!peer || !tt_probe_com_iface(peer, 3, true)) return E_POINTER;
     FilterPin self_pin(filter_);
     IMemInputPin_ *inp = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = peer->QueryInterface(StackGuid(IID_IMemInputPin), (void **)&inp); }
+    HRESULT qhr = E_OUTOFMEMORY;
+    if (StackGuid sg(IID_IMemInputPin); sg) { tt::AppCall app; qhr = peer->QueryInterface(sg, (void **)&inp); }
     if (qhr < 0 || !inp) return E_NOINTERFACE;
     tt::CallRefs refs;
     refs.hold(inp, [](void *p) { tt::com_release_safe((IMemInputPin_ *)p); });
@@ -1913,8 +1913,10 @@ HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
     wcopy(nm, 128, name);   /* the program's string: before anything changes */
     IMediaEventSink_ *sink = nullptr;
     if (graph && tt_probe_com_slots(graph, { 0 })) {
-        tt::AppCall app;
-        if (graph->QueryInterface(StackGuid(IID_IMediaEventSink), (void **)&sink) < 0) sink = nullptr;
+        if (StackGuid sg(IID_IMediaEventSink); sg) {
+            tt::AppCall app;
+            if (graph->QueryInterface(sg, (void **)&sink) < 0) sink = nullptr;
+        }
     }
     bool had_prev = false, had_prev_sink = false;
     {
@@ -1952,8 +1954,8 @@ IMediaSeeking_ *PassThruSeeking::up()
     refs.hold(peer, [](void *p) { tt::com_release_safe((IPin_ *)p); });
     if (!tt_probe_com_iface(peer, 3, true)) return nullptr;
     IMediaSeeking_ *s = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = peer->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&s); }
+    HRESULT qhr = E_OUTOFMEMORY;
+    if (StackGuid sg(IID_IMediaSeeking); sg) { tt::AppCall app; qhr = peer->QueryInterface(sg, (void **)&s); }
     if (qhr < 0 || !s) return nullptr;
     if (!tt_probe_com_iface(s, 20, false) || !tt_probe_com_iface(s, 3, true)) {
         tt::com_release_safe(s);

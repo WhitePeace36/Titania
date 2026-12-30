@@ -1153,7 +1153,8 @@ public:
         refs.hold(unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         if (!tt_probe_com_iface(unk, 3, true)) return E_NOINTERFACE;
         IMFMediaSource_ *src = nullptr;
-        { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)&src); }
+        if (StackGuid sg(IID_IMFMediaSource); sg) { tt::AppCall app; hr = unk->QueryInterface(sg, (void **)&src); }
+        else hr = E_OUTOFMEMORY;
         if (hr >= 0 && src)
             refs.hold(src, [](void *p) { tt::com_release_safe(static_cast<IMFMediaSource_ *>(p)); });
         refs.undo(unk);
@@ -2655,15 +2656,16 @@ public:
         AddRef();
         refs.hold(this);
         void *tex = nullptr;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = surface->QueryInterface(StackGuid(IID_ID3D11Texture2D), &tex); }
+        HRESULT qhr = E_OUTOFMEMORY;
+        if (StackGuid sg(IID_ID3D11Texture2D); sg) { tt::AppCall app; qhr = surface->QueryInterface(sg, &tex); }
         if (qhr >= 0 && tex) {
             refs.hold(tex, [](void *p) { tt::com_release_safe(tt_d3d::unk(p)); });
             return to_texture(tex, src, dst, border);
         }
         IWICBitmap_ *bmp = nullptr;
         if (dxgi) return E_NOINTERFACE;   /* no WIC with a DXGI manager, as Windows */
-        { tt::AppCall app; qhr = surface->QueryInterface(StackGuid(IID_IWICBitmap), (void **)&bmp); }
+        qhr = E_OUTOFMEMORY;
+        if (StackGuid sg(IID_IWICBitmap); sg) { tt::AppCall app; qhr = surface->QueryInterface(sg, (void **)&bmp); }
         if (qhr < 0 || !bmp) return E_NOINTERFACE;
         refs.hold(bmp, [](void *p) { tt::com_release_safe(static_cast<IWICBitmap_ *>(p)); });
         return to_wic(bmp, src, dst, border);

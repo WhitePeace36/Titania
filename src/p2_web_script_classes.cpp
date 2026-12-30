@@ -380,6 +380,13 @@ static inline HRESULT guest_qi(T *p, const GUID &iid, void **out)
 static void release_com_safe(void *p) { guest_release(static_cast<IUnknown *>(p)); }
 
 using tt::StackGuid;
+template <class Fn>
+static inline HRESULT with_sg(const GUID &src, Fn &&fn)
+{
+    StackGuid sg(src);
+    if (!sg) return E_OUTOFMEMORY;
+    return fn(static_cast<const GUID &>(sg));
+}
 
 static inline locale_t sc_c_locale() noexcept
 {
@@ -1386,15 +1393,13 @@ public:
         if (!probe_com_ptr(unk)) return E_INVALIDARG;
         tt::CallRefs refs;
         IDispatch *disp = nullptr;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = unk->QueryInterface(StackGuid(IID_IDispatch_), (void **)&disp); }
+        HRESULT qhr = with_sg(IID_IDispatch_, [&](const GUID &g) { tt::AppCall app; return unk->QueryInterface(g, (void **)&disp); });
         if (qhr < 0 || !disp) return DISP_E_MEMBERNOTFOUND;
         refs.hold(disp, release_com_safe);
         HRESULT hr = DISP_E_MEMBERNOTFOUND;
         if (probe_com_vtable(disp, 7)) {
             static constexpr GUID kNullGuid = {};
-            tt::AppCall app;
-            hr = disp->Invoke(memid, StackGuid(kNullGuid), 0, wFlags, pdp, pVarResult, pExcepInfo, puArgErr);
+            hr = with_sg(kNullGuid, [&](const GUID &g) { tt::AppCall app; return disp->Invoke(memid, g, 0, wFlags, pdp, pVarResult, pExcepInfo, puArgErr); });
         }
         return hr;
     }
@@ -8697,15 +8702,13 @@ public:
         if (!probe_com_ptr(unk)) return E_INVALIDARG;
         tt::CallRefs refs;
         IDispatch *disp = nullptr;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = unk->QueryInterface(StackGuid(IID_IDispatch_), (void **)&disp); }
+        HRESULT qhr = with_sg(IID_IDispatch_, [&](const GUID &g) { tt::AppCall app; return unk->QueryInterface(g, (void **)&disp); });
         if (qhr < 0 || !disp) return DISP_E_MEMBERNOTFOUND;
         refs.hold(disp, release_com_safe);
         HRESULT hr = DISP_E_MEMBERNOTFOUND;
         if (probe_com_vtable(disp, 7)) {
             static constexpr GUID kNullGuid = {};
-            tt::AppCall app;
-            hr = disp->Invoke(memid, StackGuid(kNullGuid), 0, wFlags, pdp, pVarResult, pExcepInfo, puArgErr);
+            hr = with_sg(kNullGuid, [&](const GUID &g) { tt::AppCall app; return disp->Invoke(memid, g, 0, wFlags, pdp, pVarResult, pExcepInfo, puArgErr); });
         }
         return hr;
     }
@@ -9000,15 +9003,13 @@ public:
         if (!probe_com_ptr(unk)) return E_INVALIDARG;
         tt::CallRefs refs;
         IDispatch *disp = nullptr;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = unk->QueryInterface(StackGuid(IID_IDispatch_), (void **)&disp); }
+        HRESULT qhr = with_sg(IID_IDispatch_, [&](const GUID &g) { tt::AppCall app; return unk->QueryInterface(g, (void **)&disp); });
         if (qhr < 0 || !disp) return DISP_E_MEMBERNOTFOUND;
         refs.hold(disp, release_com_safe);
         HRESULT hr = DISP_E_MEMBERNOTFOUND;
         if (probe_com_vtable(disp, 7)) {
             static constexpr GUID kNullGuid = {};
-            tt::AppCall app;
-            hr = disp->Invoke(memid, StackGuid(kNullGuid), 0, wFlags, pdp, pVarResult, pExcepInfo, puArgErr);
+            hr = with_sg(kNullGuid, [&](const GUID &g) { tt::AppCall app; return disp->Invoke(memid, g, 0, wFlags, pdp, pVarResult, pExcepInfo, puArgErr); });
         }
         return hr;
     }
@@ -12931,8 +12932,11 @@ static HRESULT script_create_activex_object(const std::shared_ptr<ScriptRuntimeS
                 return (HRESULT)0x800A01ADu;
             refs.hold(sp, release_com_safe);
             IInternetHostSecurityManager_ *sm = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = sp->QueryService(StackGuid(IID_IInternetHostSecurityManager_), StackGuid(IID_IInternetHostSecurityManager_), (void **)&sm); }
+            HRESULT qhr = with_sg(IID_IInternetHostSecurityManager_, [&](const GUID &g) {
+                return with_sg(IID_IInternetHostSecurityManager_, [&](const GUID &g2) {
+                    tt::AppCall app; return sp->QueryService(g, g2, (void **)&sm);
+                });
+            });
             refs.undo(sp);
             if (FAILED(qhr) || !sm || !probe_com_vtable(sm, 6)) {
                 guest_release(sm);
@@ -12977,9 +12981,10 @@ static HRESULT script_create_activex_object(const std::shared_ptr<ScriptRuntimeS
         DWORD psize = 0;
         HRESULT qhr = E_FAIL;
         if (sm_p && probe_com_vtable(sm_p, 6)) {
-            tt::AppCall app;
-            qhr = sm_p->QueryCustomPolicy(StackGuid(GUID_CUSTOM_CONFIRMOBJECTSAFETY_),
-                &pbuf, &psize, reinterpret_cast<BYTE *>(&cs), sizeof(cs), 0);
+            qhr = with_sg(GUID_CUSTOM_CONFIRMOBJECTSAFETY_, [&](const GUID &g) {
+                tt::AppCall app;
+                return sm_p->QueryCustomPolicy(g, &pbuf, &psize, reinterpret_cast<BYTE *>(&cs), sizeof(cs), 0);
+            });
         }
         DWORD cpol = 3 /* URLPOLICY_DISALLOW */;
         bool ok_pol = SUCCEEDED(qhr) && pbuf && psize >= sizeof(DWORD) && tt_mem_readable(pbuf, sizeof(DWORD));
@@ -34339,8 +34344,7 @@ public:
         if (!unk || !probe_com_ptr(unk)) return E_INVALIDARG;
         tt::SelfPin<SAXAttributesObj> self_pin(this);
         ISAXAttributes_ *sa = nullptr;
-        HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_ISAXAttributes_), (void **)&sa); }
+        HRESULT hr = with_sg(IID_ISAXAttributes_, [&](const GUID &g) { tt::AppCall app; return unk->QueryInterface(g, (void **)&sa); });
         if (hr < 0 || !sa) return hr < 0 ? hr : E_INVALIDARG;
         tt::CallRefs refs;
         refs.hold(sa, release_com_safe);
@@ -34400,8 +34404,7 @@ public:
         if (!unk || !probe_com_ptr(unk)) return E_INVALIDARG;
         tt::SelfPin<SAXAttributesObj> self_pin(this);
         ISAXAttributes_ *sa = nullptr;
-        HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_ISAXAttributes_), (void **)&sa); }
+        HRESULT hr = with_sg(IID_ISAXAttributes_, [&](const GUID &g) { tt::AppCall app; return unk->QueryInterface(g, (void **)&sa); });
         if (hr < 0 || !sa) return hr < 0 ? hr : E_INVALIDARG;
         tt::CallRefs refs;
         refs.hold(sa, release_com_safe);

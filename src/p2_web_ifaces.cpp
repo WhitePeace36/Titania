@@ -74,6 +74,13 @@ extern void tt_com_register_progid(const char *progid, const GUID *clsid);
 
 namespace {
 using tt::StackGuid;
+template <class Fn>
+static inline HRESULT with_sg(const GUID &src, Fn &&fn)
+{
+    StackGuid sg(src);
+    if (!sg) return E_OUTOFMEMORY;
+    return fn(static_cast<const GUID &>(sg));
+}
 
 static inline double c_strtod(const char *s, char **end) noexcept
 {
@@ -2659,15 +2666,14 @@ public:
                 return S_OK;
             }
             ISAXEntityResolver *ser = nullptr;
-            HRESULT qhr = E_NOINTERFACE_;
-            { tt::AppCall app; qhr = o->QueryInterface(StackGuid(IID_ISAXEntityResolver), reinterpret_cast<void **>(&ser)); }
+            HRESULT qhr = with_sg(IID_ISAXEntityResolver, [&](const GUID &g) { tt::AppCall app; return o->QueryInterface(g, reinterpret_cast<void **>(&ser)); });
             if (qhr >= 0 && ser) {
                 ScopedCom<ISAXEntityResolver> ser_g(ser);
                 if (!probe_vtable(ser, 4)) return E_INVALIDARG_;
                 return r->putEntityResolver(ser);
             }
             IVBSAXEntityResolver *vber = nullptr;
-            { tt::AppCall app; qhr = o->QueryInterface(StackGuid(IID_IVBSAXEntityResolver), reinterpret_cast<void **>(&vber)); }
+            qhr = with_sg(IID_IVBSAXEntityResolver, [&](const GUID &g) { tt::AppCall app; return o->QueryInterface(g, reinterpret_cast<void **>(&vber)); });
             if (qhr >= 0 && vber) {
                 ScopedCom<IVBSAXEntityResolver> vber_g(vber);
                 if (!probe_vtable(vber, 8)) return E_INVALIDARG_;
@@ -2705,15 +2711,14 @@ public:
                 return S_OK;
             }
             ISAXContentHandler *sch = nullptr;
-            HRESULT qhr = E_NOINTERFACE_;
-            { tt::AppCall app; qhr = o->QueryInterface(StackGuid(IID_ISAXContentHandler), reinterpret_cast<void **>(&sch)); }
+            HRESULT qhr = with_sg(IID_ISAXContentHandler, [&](const GUID &g) { tt::AppCall app; return o->QueryInterface(g, reinterpret_cast<void **>(&sch)); });
             if (qhr >= 0 && sch) {
                 ScopedCom<ISAXContentHandler> sch_g(sch);
                 if (!probe_vtable(sch, 14)) return E_INVALIDARG_;
                 return r->putContentHandler(sch);
             }
             IVBSAXContentHandler *vbch = nullptr;
-            { tt::AppCall app; qhr = o->QueryInterface(StackGuid(IID_IVBSAXContentHandler), reinterpret_cast<void **>(&vbch)); }
+            qhr = with_sg(IID_IVBSAXContentHandler, [&](const GUID &g) { tt::AppCall app; return o->QueryInterface(g, reinterpret_cast<void **>(&vbch)); });
             if (qhr >= 0 && vbch) {
                 ScopedCom<IVBSAXContentHandler> vbch_g(vbch);
                 if (!probe_vtable(vbch, 18)) return E_INVALIDARG_;
@@ -2751,15 +2756,14 @@ public:
                 return S_OK;
             }
             ISAXDTDHandler *sdh = nullptr;
-            HRESULT qhr = E_NOINTERFACE_;
-            { tt::AppCall app; qhr = o->QueryInterface(StackGuid(IID_ISAXDTDHandler), reinterpret_cast<void **>(&sdh)); }
+            HRESULT qhr = with_sg(IID_ISAXDTDHandler, [&](const GUID &g) { tt::AppCall app; return o->QueryInterface(g, reinterpret_cast<void **>(&sdh)); });
             if (qhr >= 0 && sdh) {
                 ScopedCom<ISAXDTDHandler> sdh_g(sdh);
                 if (!probe_vtable(sdh, 5)) return E_INVALIDARG_;
                 return r->putDTDHandler(sdh);
             }
             IVBSAXDTDHandler *vbdh = nullptr;
-            { tt::AppCall app; qhr = o->QueryInterface(StackGuid(IID_IVBSAXDTDHandler), reinterpret_cast<void **>(&vbdh)); }
+            qhr = with_sg(IID_IVBSAXDTDHandler, [&](const GUID &g) { tt::AppCall app; return o->QueryInterface(g, reinterpret_cast<void **>(&vbdh)); });
             if (qhr >= 0 && vbdh) {
                 ScopedCom<IVBSAXDTDHandler> vbdh_g(vbdh);
                 if (!probe_vtable(vbdh, 9)) return E_INVALIDARG_;
@@ -2797,15 +2801,14 @@ public:
                 return S_OK;
             }
             ISAXErrorHandler *seh = nullptr;
-            HRESULT qhr = E_NOINTERFACE_;
-            { tt::AppCall app; qhr = o->QueryInterface(StackGuid(IID_ISAXErrorHandler), reinterpret_cast<void **>(&seh)); }
+            HRESULT qhr = with_sg(IID_ISAXErrorHandler, [&](const GUID &g) { tt::AppCall app; return o->QueryInterface(g, reinterpret_cast<void **>(&seh)); });
             if (qhr >= 0 && seh) {
                 ScopedCom<ISAXErrorHandler> seh_g(seh);
                 if (!probe_vtable(seh, 6)) return E_INVALIDARG_;
                 return r->putErrorHandler(seh);
             }
             IVBSAXErrorHandler *vbeh = nullptr;
-            { tt::AppCall app; qhr = o->QueryInterface(StackGuid(IID_IVBSAXErrorHandler), reinterpret_cast<void **>(&vbeh)); }
+            qhr = with_sg(IID_IVBSAXErrorHandler, [&](const GUID &g) { tt::AppCall app; return o->QueryInterface(g, reinterpret_cast<void **>(&vbeh)); });
             if (qhr >= 0 && vbeh) {
                 ScopedCom<IVBSAXErrorHandler> vbeh_g(vbeh);
                 if (!probe_vtable(vbeh, 10)) return E_INVALIDARG_;
@@ -3148,8 +3151,7 @@ public:
         if (!pvInstance || !probe_vtable(pvInstance, 7)) return E_INVALIDARG_;
         auto *disp = static_cast<IDispatch *>(pvInstance);
         static const GUID kNullGuid = {};
-        tt::AppCall app;
-        return disp->Invoke(memid, StackGuid(kNullGuid), 0, wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+        return with_sg(kNullGuid, [&](const GUID &g) { tt::AppCall app; return disp->Invoke(memid, g, 0, wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr); });
     }
     HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pBstrName, BSTR *pBstrDoc, DWORD *pdwHelp, BSTR *pBstrHelp) override
     {
@@ -3445,8 +3447,7 @@ public:
                 v.vt = VT_EMPTY;
                 v.punkVal = nullptr;
                 IDispatch *disp = nullptr;
-                HRESULT qhr = E_NOINTERFACE_;
-                { tt::AppCall app; qhr = orig_g->QueryInterface(StackGuid(IID_IDispatch_), reinterpret_cast<void **>(&disp)); }
+                HRESULT qhr = with_sg(IID_IDispatch_, [&](const GUID &g) { tt::AppCall app; return orig_g->QueryInterface(g, reinterpret_cast<void **>(&disp)); });
                 if (qhr >= 0 && disp) {
                     ScopedCom<IDispatch> disp_g(disp);
                     orig_g.reset();
@@ -5431,8 +5432,7 @@ public:
         for (auto *u : *raw) {
             IDispatch *d = nullptr;
             if (u && probe_vtable(u, 3)) {
-                HRESULT qhr = E_NOINTERFACE_;
-                { tt::AppCall app; qhr = u->QueryInterface(StackGuid(IID_IDispatch_), (void **)&d); }
+                HRESULT qhr = with_sg(IID_IDispatch_, [&](const GUID &g) { tt::AppCall app; return u->QueryInterface(g, (void **)&d); });
                 if (qhr >= 0 && d) {
                     refs.hold(d, [](void *p) { tt::com_release_safe(static_cast<IDispatch *>(p)); });
                     raw_disp->push_back(d);
@@ -5508,8 +5508,7 @@ public:
         if (keep) {
             tt::UnwindUndo keep_u(keep, release_com_box_node);
             IUnknown *res = nullptr;
-            HRESULT hr;
-            { tt::AppCall app; hr = keep->ptr->QueryInterface(StackGuid(IID_IXMLDOMDocument_), reinterpret_cast<void **>(&res)); }
+            HRESULT hr = with_sg(IID_IXMLDOMDocument_, [&](const GUID &g) { tt::AppCall app; return keep->ptr->QueryInterface(g, reinterpret_cast<void **>(&res)); });
             if (hr >= 0 && res)
                 self_ref.hold(res, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
             keep_u.end();
@@ -5536,7 +5535,7 @@ public:
         tt::UnwindUndo keep_u(keep, release_com_box_node);
         if (old) old->release();
         IUnknown *res = nullptr;
-        { tt::AppCall app; hr = keep->ptr->QueryInterface(StackGuid(IID_IXMLDOMDocument_), reinterpret_cast<void **>(&res)); }
+        hr = with_sg(IID_IXMLDOMDocument_, [&](const GUID &g) { tt::AppCall app; return keep->ptr->QueryInterface(g, reinterpret_cast<void **>(&res)); });
         if (hr >= 0 && res)
             self_ref.hold(res, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
         keep_u.end();
@@ -5556,8 +5555,7 @@ public:
         tt::ComBoxNode<IUnknown> *next = nullptr, *old = nullptr;
         if (ppDoc) {
             IUnknown *dom = nullptr;
-            HRESULT qhr = E_NOINTERFACE_;
-            { tt::AppCall app; qhr = ppDoc->QueryInterface(StackGuid(IID_IXMLDOMDocument_), reinterpret_cast<void **>(&dom)); }
+            HRESULT qhr = with_sg(IID_IXMLDOMDocument_, [&](const GUID &g) { tt::AppCall app; return ppDoc->QueryInterface(g, reinterpret_cast<void **>(&dom)); });
             if (qhr < 0 || !dom)
                 return E_INVALIDARG_;
             if (!probe_vtable(dom, 3)) return E_INVALIDARG_;
@@ -6055,8 +6053,7 @@ HRESULT tt_p2_web_xhr_notify_callback(tt::IUnknown *guest_cb, tt::IUnknown *xhr,
 {
     if (!guest_cb || !tt_probe_com_slots(guest_cb, {})) return S_OK;
     IXMLHTTPRequest2Callback *cb2 = nullptr;
-    HRESULT qhr = E_NOINTERFACE_;
-    { tt::AppCall app; qhr = guest_cb->QueryInterface(StackGuid(IID_IXMLHTTPRequest2Callback), reinterpret_cast<void **>(&cb2)); }
+    HRESULT qhr = with_sg(IID_IXMLHTTPRequest2Callback, [&](const GUID &g) { tt::AppCall app; return guest_cb->QueryInterface(g, reinterpret_cast<void **>(&cb2)); });
     if (qhr < 0 || !cb2)
         return S_OK;
     bool ok = (err_hr < 0) ? tt_probe_com_slots(cb2, {7}) : tt_probe_com_slots(cb2, {4, 6});

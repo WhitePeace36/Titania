@@ -42,6 +42,13 @@
 namespace tt_mf_video {
 
 using tt::StackGuid;
+template <class Fn>
+static inline HRESULT with_sg(const GUID &src, Fn &&fn)
+{
+    StackGuid sg(src);
+    if (!sg) return E_OUTOFMEMORY;
+    return fn(static_cast<const GUID &>(sg));
+}
 
 /* ================================================================== GUIDs & constants */
 
@@ -577,7 +584,7 @@ public:
             if (hr < 0 || !sr) return hr < 0 ? hr : E_FAIL;
             tt::CallRefs refs;
             refs.hold(sr, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
-            { tt::AppCall app; hr = sr->QueryInterface(StackGuid(iid_g), out); }
+            hr = with_sg(iid_g, [&](const GUID &g) { tt::AppCall app; return sr->QueryInterface(g, out); });
             return hr;
         }
         if (clsid_g == CLSID_MFSinkWriter_) {
@@ -589,7 +596,7 @@ public:
             if (hr < 0 || !sw) return hr < 0 ? hr : E_FAIL;
             tt::CallRefs refs;
             refs.hold(sw, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
-            { tt::AppCall app; hr = sw->QueryInterface(StackGuid(iid_g), out); }
+            hr = with_sg(iid_g, [&](const GUID &g) { tt::AppCall app; return sw->QueryInterface(g, out); });
             return hr;
         }
         return CLASS_E_CLASSNOTAVAILABLE_v;
@@ -616,9 +623,8 @@ public:
             auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
             IMFByteStream_ *bs = nullptr;
             IMFMediaSource_ *ms = nullptr;
-            HRESULT hr;
-            { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_IMFByteStream), (void **)&bs); }
-            if (hr < 0 || !bs) { bs = nullptr; tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)&ms); }
+            HRESULT hr = with_sg(IID_IMFByteStream, [&](const GUID &g) { tt::AppCall app; return unk->QueryInterface(g, (void **)&bs); });
+            if (hr < 0 || !bs) { bs = nullptr; hr = with_sg(IID_IMFMediaSource, [&](const GUID &g) { tt::AppCall app; return unk->QueryInterface(g, (void **)&ms); }); }
             if (hr < 0 || (!bs && !ms)) return E_NOINTERFACE;
             if (bs) hold_c(bs);
             if (ms) hold_c(ms);
@@ -645,9 +651,8 @@ public:
             auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
             IMFByteStream_ *bs = nullptr;
             IMFMediaSink_ *sink = nullptr;
-            HRESULT hr;
-            { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_IMFByteStream), (void **)&bs); }
-            if (hr < 0 || !bs) { bs = nullptr; tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_IMFMediaSink), (void **)&sink); }
+            HRESULT hr = with_sg(IID_IMFByteStream, [&](const GUID &g) { tt::AppCall app; return unk->QueryInterface(g, (void **)&bs); });
+            if (hr < 0 || !bs) { bs = nullptr; hr = with_sg(IID_IMFMediaSink, [&](const GUID &g) { tt::AppCall app; return unk->QueryInterface(g, (void **)&sink); }); }
             if (hr < 0 || (!bs && !sink)) return E_NOINTERFACE;
             if (bs) hold_c(bs);
             if (sink) hold_c(sink);
@@ -1169,11 +1174,10 @@ public:
         if (type) {
             if (!probe_obj(type, (flags & 0x1u) ? 11 : 33)) return E_INVALIDARG;
             GUID major{}, sub{};
-            HRESULT ghr;
-            { tt::AppCall app; ghr = type->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
+            HRESULT ghr = with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &g) { tt::AppCall app; return type->GetGUID(g, &major); });
             if (ghr < 0 || !(major == MFMediaType_Video))
                 return MF_E_INVALIDMEDIATYPE;
-            { tt::AppCall app; ghr = type->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub); }
+            ghr = with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return type->GetGUID(g, &sub); });
             if (ghr < 0 || !is_supported_in_subtype(sub))
                 return MF_E_INVALIDMEDIATYPE;
             if (flags & 0x1u /* MFT_SET_TYPE_TEST_ONLY */) return S_OK;
@@ -1213,11 +1217,10 @@ public:
         if (type) {
             if (!probe_obj(type, (flags & 0x1u) ? 11 : 33)) return E_INVALIDARG;
             GUID major{}, sub{};
-            HRESULT ghr;
-            { tt::AppCall app; ghr = type->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
+            HRESULT ghr = with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &g) { tt::AppCall app; return type->GetGUID(g, &major); });
             if (ghr < 0 || !(major == MFMediaType_Video))
                 return MF_E_INVALIDMEDIATYPE;
-            { tt::AppCall app; ghr = type->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub); }
+            ghr = with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return type->GetGUID(g, &sub); });
             if (ghr < 0 || !(sub == MFVideoFormat_H264))
                 return MF_E_INVALIDMEDIATYPE;
             if (flags & 0x1u /* MFT_SET_TYPE_TEST_ONLY */) return S_OK;
@@ -1347,8 +1350,7 @@ public:
             if (param) {
                 auto *u = (tt::IUnknown *)param;
                 if (!tt_probe_com_iface(u, 3, true)) return E_NOINTERFACE;
-                HRESULT qhr;
-                { tt::AppCall app; qhr = u->QueryInterface(StackGuid(IID_IMFDXGIDeviceManager), (void **)&next_mgr); }
+                HRESULT qhr = with_sg(IID_IMFDXGIDeviceManager, [&](const GUID &g) { tt::AppCall app; return u->QueryInterface(g, (void **)&next_mgr); });
                 if (qhr < 0 || !next_mgr) return E_NOINTERFACE;
             }
             IMFDXGIDeviceManager_ *old_mgr = nullptr;
@@ -1507,15 +1509,13 @@ public:
             UINT32 br = 1000000;
             int w = 0, h = 0, fps_n = 30, fps_d = 1;
             if (in_box && in_box->p) {
-                tt::AppCall app;
-                in_box->p->GetGUID(StackGuid(MF_MT_SUBTYPE), &in_sub);
-                if (in_box->p->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs) >= 0) { w = (int)(fs >> 32); h = (int)(UINT)fs; }
-                if (in_box->p->GetUINT64(StackGuid(MF_MT_FRAME_RATE), &fr) >= 0 && (UINT)fr) { fps_n = (int)(fr >> 32); fps_d = (int)(UINT)fr; }
+                (void)with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return in_box->p->GetGUID(g, &in_sub); });
+                if (with_sg(MF_MT_FRAME_SIZE, [&](const GUID &g) { tt::AppCall app; return in_box->p->GetUINT64(g, &fs); }) >= 0) { w = (int)(fs >> 32); h = (int)(UINT)fs; }
+                if (with_sg(MF_MT_FRAME_RATE, [&](const GUID &g) { tt::AppCall app; return in_box->p->GetUINT64(g, &fr); }) >= 0 && (UINT)fr) { fps_n = (int)(fr >> 32); fps_d = (int)(UINT)fr; }
             }
             if (out_box && out_box->p) {
-                tt::AppCall app;
-                if (!w && out_box->p->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs) >= 0) { w = (int)(fs >> 32); h = (int)(UINT)fs; }
-                out_box->p->GetUINT32(StackGuid(MF_MT_AVG_BITRATE), &br);
+                if (!w && with_sg(MF_MT_FRAME_SIZE, [&](const GUID &g) { tt::AppCall app; return out_box->p->GetUINT64(g, &fs); }) >= 0) { w = (int)(fs >> 32); h = (int)(UINT)fs; }
+                (void)with_sg(MF_MT_AVG_BITRATE, [&](const GUID &g) { tt::AppCall app; return out_box->p->GetUINT32(g, &br); });
             }
             IMFMediaBuffer_ *ib = nullptr;
             HRESULT chr = E_FAIL;
@@ -2474,8 +2474,7 @@ static WINAPI HRESULT tt_ASFCreateStreamSelector(void *pProfile, void **ppSelect
     if (pProfile) {
         if (!tt_mf_video::probe_obj(pProfile, 3)) return E_INVALIDARG;
         tt::IUnknown *asf_prof = nullptr;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = ((tt::IUnknown *)pProfile)->QueryInterface(tt_mf_video::StackGuid(tt_mf_video::IID_IMFASFProfile_v), (void **)&asf_prof); }
+        HRESULT qhr = tt_mf_video::with_sg(tt_mf_video::IID_IMFASFProfile_v, [&](const GUID &g) { tt::AppCall app; return ((tt::IUnknown *)pProfile)->QueryInterface(g, (void **)&asf_prof); });
         if (qhr >= 0 && asf_prof) {
             tt::CallRefs refs;
             refs.hold(asf_prof, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
