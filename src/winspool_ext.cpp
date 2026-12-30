@@ -509,9 +509,11 @@ template <typename T>
 static bool try_copy_vec_locked(std::vector<T> &out, const std::vector<T> &src)
 {
     if (src.empty()) return true;
-    size_t sb = 0;
+    size_t sb = 0, total = 0;
     for (const auto &e : src) if (!add_elem_str_bytes(sb, e)) return false;
-    if ((sb && !tt::try_alloc_probe(sb)) || !tt::try_vec_grow(out, src.size())) return false;
+    if (!tt::checked_add(out.size(), src.size(), &total) || !tt::try_vec_grow(out, total) ||
+        (sb && !tt::try_alloc_probe(sb)))
+        return false;
     for (const auto &e : src) out.push_back(e);
     return true;
 }
@@ -2541,7 +2543,7 @@ static DWORD enum_printer_data_impl(HANDLE hp, DWORD idx, void *vname, DWORD cb_
                 size_t sb = 0;
                 for (const auto &kv : kit->second.values)
                     if (!add_elem_str_bytes(sb, kv.second)) return ERR_NOT_ENOUGH_MEM_;
-                if ((sb && !tt::try_alloc_probe(sb)) || !tt::try_vec_grow(items, kit->second.values.size()))
+                if (!tt::try_vec_grow(items, kit->second.values.size()) || (sb && !tt::try_alloc_probe(sb)))
                     return ERR_NOT_ENOUGH_MEM_;
                 for (const auto &kv : kit->second.values) items.push_back(kv.second);
             }
@@ -2627,7 +2629,7 @@ static DWORD enum_printer_data_ex_impl(HANDLE hp, const WCHAR *key, void *buf, D
                         size_t sb = 0;
                         for (const auto &kv : kit->second.values)
                             if (!add_elem_str_bytes(sb, kv.second)) return ERR_NOT_ENOUGH_MEM_;
-                        if ((sb && !tt::try_alloc_probe(sb)) || !tt::try_vec_grow(items, kit->second.values.size()))
+                        if (!tt::try_vec_grow(items, kit->second.values.size()) || (sb && !tt::try_alloc_probe(sb)))
                             return ERR_NOT_ENOUGH_MEM_;
                         for (const auto &kv : kit->second.values) items.push_back(kv.second);
                     }

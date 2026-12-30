@@ -3575,7 +3575,7 @@ static size_t ext_pnext_node_size(VkStructureType t)
 
 static char *pnext_buf(std::deque<std::vector<char>> &bufs, size_t sz)
 {
-    if (!tt::try_alloc_probe(sz)) return nullptr;
+    if (!tt::try_deque_push_ok(bufs, sz)) return nullptr;
     bufs.emplace_back(sz);
     return bufs.back().data();
 }
@@ -3585,7 +3585,7 @@ static char *pnext_buf(pnext_room &r, size_t sz)
 {
     size_t at = (r.used + 7) & ~(size_t)7;
     if (sz <= sizeof r.buf - at) { r.used = at + sz; return r.buf + at; }
-    if (!tt::try_alloc_probe(sz) || !tt::try_vec_grow(r.more, r.more.size() + 1)) return nullptr;
+    if (!tt::try_vec_grow(r.more, r.more.size() + 1) || !tt::try_alloc_probe(sz)) return nullptr;
     r.more.emplace_back(sz);   /* the vectors' data stay where they are when more grows */
     return r.more.back().data();
 }

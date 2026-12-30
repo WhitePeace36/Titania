@@ -23547,3 +23547,18 @@ src/msasn1.cpp                        ^test_h49_p1_abi4_dlk1_1440\b
 src/fwpuclnt.cpp                      ^test_h49_p1_abi4_dlk1_1440\b
 src/wininet.cpp                       ^test_h49_p1_abi4_dlk1_1440\b
 tests/test_h49_p1_abi4_dlk1_1440.c    ^test_h49_p1_abi4_dlk1_1440\b
+
+# test_h49_p1_av3_5_uni6_1440: Bug Hunt 49 W4 H49-AV-03/04/05/07, H49-COM-02/03, H48-COM-06 d3d10, H49-UNI-03 oleclip, H49-UNI-06 kernel32_ext
+src/p4_doc_satellites.cpp             ^test_h49_p1_av3_5_uni6_1440\b
+src/d3d10.cpp                         ^test_h49_p1_av3_5_uni6_1440\b
+src/oleaut32_typelib.cpp              ^test_h49_p1_av3_5_uni6_1440\b
+src/winspool_ext.cpp                  ^test_h49_p1_av3_5_uni6_1440\b
+src/shortcuts.cpp                     ^test_h49_p1_av3_5_uni6_1440\b
+src/vulkan.cpp                        ^test_h49_p1_av3_5_uni6_1440\b
+src/process_env.cpp                   ^test_h49_p1_av3_5_uni6_1440\b
+src/kernel32_ext.cpp                  ^test_h49_p1_av3_5_uni6_1440\b
+src/writewatch.cpp                    ^test_h49_p1_av3_5_uni6_1440\b
+src/oleclip.cpp                       ^test_h49_p1_av3_5_uni6_1440\b
+src/webservices.cpp                   ^test_h49_p1_av3_5_uni6_1440\b
+src/wintab32.cpp                      ^test_h49_p1_av3_5_uni6_1440\b
+tests/test_h49_p1_av3_5_uni6_1440.c   ^test_h49_p1_av3_5_uni6_1440\b

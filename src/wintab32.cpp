@@ -15,6 +15,7 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -751,52 +752,51 @@ static WINAPI BOOL tt_WTQueueSizeSet(HCTX hCtx, int nPkts)
 
 static WINAPI BOOL tt_WTQueuePacketsEx(HCTX hCtx, UINT *lpOld, UINT *lpNew)
 {
-    pthread_mutex_lock(&g_wt_mu);
-    ContextState *st = find_ctx_locked(hCtx);
-    if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    UINT old_s = st->queue.empty() ? 0 : st->queue.front().pkSerialNumber;
-    UINT new_s = st->queue.empty() ? 0 : st->queue.back().pkSerialNumber;
-    pthread_mutex_unlock(&g_wt_mu);
-    if (lpOld && tt_mem_writable(lpOld, sizeof(UINT))) *lpOld = old_s;
-    if (lpNew && tt_mem_writable(lpNew, sizeof(UINT))) *lpNew = new_s;
+    UINT old_s = 0, new_s = 0;
+    {
+        tt::ScopedLock lk(g_wt_mu);
+        ContextState *st = find_ctx_locked(hCtx);
+        if (!st) return FALSE;
+        old_s = st->queue.empty() ? 0 : st->queue.front().pkSerialNumber;
+        new_s = st->queue.empty() ? 0 : st->queue.back().pkSerialNumber;
+    }
+    if (lpOld) (void)tt_poke(lpOld, old_s);
+    if (lpNew) (void)tt_poke(lpNew, new_s);
     return TRUE;
 }
 
 static int wt_packets_fetch(HCTX hCtx, int cMaxPkts, LPVOID lpPkts, bool remove)
 {
     if (cMaxPkts <= 0) return 0;
-    pthread_mutex_lock(&g_wt_mu);
-    ContextState *st = find_ctx_locked(hCtx);
-    if (!st) { pthread_mutex_unlock(&g_wt_mu); return 0; }
-    int n = std::min<int>(cMaxPkts, (int)st->queue.size());
-    WTPKT mask = st->ctx.lcPktData;
-    WtPacket dummy{};
-    size_t pkt_sz = pack_packet(dummy, mask, nullptr);
-    size_t total_bytes = 0;
-    if (lpPkts && n > 0) {
-        if (__builtin_mul_overflow((size_t)n, pkt_sz, &total_bytes) ||
-            (total_bytes > 0 && !tt_mem_writable(lpPkts, total_bytes))) {
-            pthread_mutex_unlock(&g_wt_mu);
-            return 0;
-        }
-    }
     std::vector<uint8_t> staged;
-    if (lpPkts && total_bytes > 0) {
-        if (!tt::try_vec_grow(staged, total_bytes)) {
-            pthread_mutex_unlock(&g_wt_mu);
-            return 0;
+    int n = 0;
+    {
+        tt::ScopedLock lk(g_wt_mu);
+        ContextState *st = find_ctx_locked(hCtx);
+        if (!st) return 0;
+        n = std::min<int>(cMaxPkts, (int)st->queue.size());
+        WTPKT mask = st->ctx.lcPktData;
+        WtPacket dummy{};
+        size_t pkt_sz = pack_packet(dummy, mask, nullptr);
+        size_t total_bytes = 0;
+        if (lpPkts && n > 0) {
+            if (__builtin_mul_overflow((size_t)n, pkt_sz, &total_bytes) ||
+                (total_bytes > 0 && !tt_mem_writable(lpPkts, total_bytes)))
+                return 0;
         }
-        staged.resize(total_bytes);
+        if (lpPkts && total_bytes > 0) {
+            if (!tt::try_vec_grow(staged, total_bytes)) return 0;
+            staged.resize(total_bytes);
+        }
+        uint8_t *dst = staged.empty() ? nullptr : staged.data();
+        for (int i = 0; i < n; i++) {
+            const WtPacket &pkt = remove ? st->queue.front() : st->queue[(size_t)i];
+            size_t sz = pack_packet(pkt, mask, dst);
+            if (dst) dst += sz;
+            if (remove) st->queue.pop_front();
+        }
     }
-    uint8_t *dst = staged.empty() ? nullptr : staged.data();
-    for (int i = 0; i < n; i++) {
-        const WtPacket &pkt = remove ? st->queue.front() : st->queue[(size_t)i];
-        size_t sz = pack_packet(pkt, mask, dst);
-        if (dst) dst += sz;
-        if (remove) st->queue.pop_front();
-    }
-    pthread_mutex_unlock(&g_wt_mu);
-    if (lpPkts && !staged.empty()) memcpy(lpPkts, staged.data(), staged.size());
+    if (lpPkts && !staged.empty() && !tt_poke_copy(lpPkts, staged.data(), staged.size())) return 0;
     return n;
 }
 
@@ -805,82 +805,87 @@ static WINAPI int tt_WTPacketsPeek(HCTX hCtx, int cMaxPkts, LPVOID lpPkts) { ret
 
 static WINAPI BOOL tt_WTPacket(HCTX hCtx, UINT wSerial, LPVOID lpPkt)
 {
-    pthread_mutex_lock(&g_wt_mu);
-    ContextState *st = find_ctx_locked(hCtx);
-    if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    WTPKT mask = st->ctx.lcPktData;
-    for (auto it = st->queue.begin(); it != st->queue.end(); ++it) {
-        if (it->pkSerialNumber == wSerial) {
-            size_t pkt_sz = pack_packet(*it, mask, nullptr);
-            if (lpPkt && pkt_sz > 0 && !tt_mem_writable(lpPkt, pkt_sz)) {
-                pthread_mutex_unlock(&g_wt_mu);
-                return FALSE;
+    WTPKT mask = 0;
+    size_t pkt_sz = 0;
+    WtPacket copy{};
+    bool found = false;
+    {
+        tt::ScopedLock lk(g_wt_mu);
+        ContextState *st = find_ctx_locked(hCtx);
+        if (!st) return FALSE;
+        mask = st->ctx.lcPktData;
+        for (auto it = st->queue.begin(); it != st->queue.end(); ++it) {
+            if (it->pkSerialNumber == wSerial) {
+                pkt_sz = pack_packet(*it, mask, nullptr);
+                if (lpPkt && pkt_sz > 0 && !tt_mem_writable(lpPkt, pkt_sz)) return FALSE;
+                copy = *it;
+                st->queue.erase(st->queue.begin(), it + 1);
+                found = true;
+                break;
             }
-            WtPacket copy = *it;
-            st->queue.erase(st->queue.begin(), it + 1);
-            pthread_mutex_unlock(&g_wt_mu);
-            if (lpPkt) pack_packet(copy, mask, (uint8_t *)lpPkt);
-            return TRUE;
         }
     }
-    pthread_mutex_unlock(&g_wt_mu);
-    return FALSE;
+    if (!found) return FALSE;
+    if (lpPkt && pkt_sz > 0) {
+        std::vector<uint8_t> staged;
+        if (!tt::try_vec_grow(staged, pkt_sz)) return FALSE;
+        staged.resize(pkt_sz);
+        pack_packet(copy, mask, staged.data());
+        if (!tt_poke_copy(lpPkt, staged.data(), pkt_sz)) return FALSE;
+    }
+    return TRUE;
 }
 
 static int wt_data_fetch(HCTX hCtx, UINT wBegin, UINT wEnd, int cMaxPkts, LPVOID lpPkts, INT *lpNPkts, bool remove)
 {
-    if (lpNPkts && !tt_mem_writable(lpNPkts, sizeof(INT))) return 0;
-    if (lpNPkts) *lpNPkts = 0;
+    if (lpNPkts && !tt_poke(lpNPkts, (INT)0)) return 0;
     if (cMaxPkts < 0) return 0;
-    pthread_mutex_lock(&g_wt_mu);
-    ContextState *st = find_ctx_locked(hCtx);
-    if (!st) { pthread_mutex_unlock(&g_wt_mu); return 0; }
-    WTPKT mask = st->ctx.lcPktData;
-    WtPacket dummy{};
-    size_t pkt_sz = pack_packet(dummy, mask, nullptr);
-    int total_in_range = 0, copied = 0;
-    for (const auto &pkt : st->queue) {
-        if (pkt.pkSerialNumber >= wBegin && pkt.pkSerialNumber <= wEnd) {
-            total_in_range++;
-            if (copied < cMaxPkts) copied++;
-        }
-    }
-    size_t total_bytes = 0;
-    if (lpPkts && copied > 0) {
-        if (__builtin_mul_overflow((size_t)copied, pkt_sz, &total_bytes) ||
-            (total_bytes > 0 && !tt_mem_writable(lpPkts, total_bytes))) {
-            pthread_mutex_unlock(&g_wt_mu);
-            return 0;
-        }
-    }
     std::vector<uint8_t> staged;
-    if (lpPkts && total_bytes > 0) {
-        if (!tt::try_vec_grow(staged, total_bytes)) {
-            pthread_mutex_unlock(&g_wt_mu);
-            return 0;
-        }
-        staged.resize(total_bytes);
-    }
-    uint8_t *dst = staged.empty() ? nullptr : staged.data();
-    int written = 0;
-    std::deque<WtPacket> remain;
-    for (const auto &pkt : st->queue) {
-        bool in_range = (pkt.pkSerialNumber >= wBegin && pkt.pkSerialNumber <= wEnd);
-        if (in_range) {
-            if (written < copied) {
-                size_t sz = pack_packet(pkt, mask, dst);
-                if (dst) dst += sz;
-                written++;
+    int total_in_range = 0, copied = 0;
+    {
+        tt::ScopedLock lk(g_wt_mu);
+        ContextState *st = find_ctx_locked(hCtx);
+        if (!st) return 0;
+        WTPKT mask = st->ctx.lcPktData;
+        WtPacket dummy{};
+        size_t pkt_sz = pack_packet(dummy, mask, nullptr);
+        for (const auto &pkt : st->queue) {
+            if (pkt.pkSerialNumber >= wBegin && pkt.pkSerialNumber <= wEnd) {
+                total_in_range++;
+                if (copied < cMaxPkts) copied++;
             }
-            if (!remove) remain.push_back(pkt);
-        } else {
-            remain.push_back(pkt);
         }
+        size_t total_bytes = 0;
+        if (lpPkts && copied > 0) {
+            if (__builtin_mul_overflow((size_t)copied, pkt_sz, &total_bytes) ||
+                (total_bytes > 0 && !tt_mem_writable(lpPkts, total_bytes)))
+                return 0;
+        }
+        if (lpPkts && total_bytes > 0) {
+            if (!tt::try_vec_grow(staged, total_bytes)) return 0;
+            staged.resize(total_bytes);
+        }
+        uint8_t *dst = staged.empty() ? nullptr : staged.data();
+        int written = 0;
+        size_t keep = 0;
+        for (size_t i = 0; i < st->queue.size(); i++) {
+            const WtPacket &pkt = st->queue[i];
+            bool in_range = (pkt.pkSerialNumber >= wBegin && pkt.pkSerialNumber <= wEnd);
+            if (in_range) {
+                if (written < copied) {
+                    size_t sz = pack_packet(pkt, mask, dst);
+                    if (dst) dst += sz;
+                    written++;
+                }
+            } else if (remove) {
+                if (keep != i) st->queue[keep] = pkt;
+                keep++;
+            }
+        }
+        if (remove) st->queue.resize(keep);
     }
-    if (remove) st->queue.swap(remain);
-    pthread_mutex_unlock(&g_wt_mu);
-    if (lpPkts && !staged.empty()) memcpy(lpPkts, staged.data(), staged.size());
-    if (lpNPkts) *lpNPkts = copied;
+    if (lpPkts && !staged.empty() && !tt_poke_copy(lpPkts, staged.data(), staged.size())) return 0;
+    if (lpNPkts && !tt_poke(lpNPkts, copied)) return 0;
     return total_in_range;
 }
 

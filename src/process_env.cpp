@@ -2678,11 +2678,19 @@ extern int tt_wtf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);   
 static WCHAR *env_block_w_fill_locked(WCHAR *buf, size_t *chars)
 {
     size_t cap = 2;
-    for (int i = 0; i < tt_env_n; i++) cap += strlen(tt_env[i]) + 1;
-    WCHAR *w = (WCHAR *)realloc(buf, cap * sizeof(WCHAR)), *p = w;
+    for (int i = 0; i < tt_env_n; i++) {
+        size_t slen = strlen(tt_env[i]), need = 0;
+        if (slen >= (size_t)INT_MAX || !tt::checked_add(slen, (size_t)1u, &need) || !tt::checked_add(cap, need, &cap))
+            return NULL;
+    }
+    size_t bytes = 0;
+    if (!tt::checked_mul(cap, sizeof(WCHAR), &bytes)) return NULL;
+    WCHAR *w = (WCHAR *)realloc(buf, bytes), *p = w;
     if (!w) return NULL;
     for (int i = 0; i < tt_env_n; i++) {
-        int l = tt_wtf8_to_utf16(tt_env[i], (int)strlen(tt_env[i]) + 1, p, (int)(cap - (size_t)(p - w)));
+        size_t rem = cap - (size_t)(p - w);
+        int out_cap = rem > (size_t)INT_MAX ? INT_MAX : (int)rem;
+        int l = tt_wtf8_to_utf16(tt_env[i], (int)strlen(tt_env[i]) + 1, p, out_cap);
         if (l > 0) p += l;
     }
     *p++ = 0;
@@ -2694,9 +2702,10 @@ static WCHAR *env_block_w_fill_locked(WCHAR *buf, size_t *chars)
 /* The same as a new block on the process heap */
 static WCHAR *env_block_w_locked(void)
 {
-    size_t chars;
-    WCHAR *b = env_block_w_fill_locked(NULL, &chars), *w = b ? (WCHAR *)tt_heap_alloc(chars * sizeof(WCHAR), false) : NULL;
-    if (w) memcpy(w, b, chars * sizeof(WCHAR));
+    size_t chars = 0, bytes = 0;
+    WCHAR *b = env_block_w_fill_locked(NULL, &chars);
+    WCHAR *w = (b && tt::checked_mul(chars, sizeof(WCHAR), &bytes)) ? (WCHAR *)tt_heap_alloc(bytes, false) : NULL;
+    if (w) memcpy(w, b, bytes);
     free(b);
     return w;
 }

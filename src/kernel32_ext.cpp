@@ -2721,14 +2721,20 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
         K32(gph, gph_t, "GetProcessHeaps");
         DWORD n = gph ? gph(0, NULL) : 0;
         if (n) {
-            size_t cap = (size_t)n + 16;
-            HANDLE *hs = (HANDLE *)tt_heap_alloc(cap * sizeof(HANDLE), false);
-            DWORD got = hs ? gph((DWORD)cap, hs) : 0;
+            auto alloc_heaps = [](DWORD want, DWORD *out_cap) -> HANDLE * {
+                DWORD c = want <= UINT32_MAX - 16u ? want + 16u : want;
+                size_t bytes = 0;
+                if (!tt::checked_mul((size_t)c, sizeof(HANDLE), &bytes)) return NULL;
+                *out_cap = c;
+                return (HANDLE *)tt_heap_alloc(bytes, false);
+            };
+            DWORD cap = 0;
+            HANDLE *hs = alloc_heaps(n, &cap);
+            DWORD got = hs ? gph(cap, hs) : 0;
             for (int tries = 0; tries < 8 && hs && got > cap; tries++) {
                 tt_heap_free(hs);
-                cap = (size_t)got + 16;
-                hs = (HANDLE *)tt_heap_alloc(cap * sizeof(HANDLE), false);
-                got = hs ? gph((DWORD)cap, hs) : 0;
+                hs = alloc_heaps(got, &cap);
+                got = hs ? gph(cap, hs) : 0;
             }
             if (!hs || got > cap) got = 0;
             if (got) {
@@ -7078,10 +7084,12 @@ static WINAPI DWORD tt_DsRoleGetPrimaryDomainInformation(const WCHAR *server, in
 {
     (void)server;
     if (!buf) return ERROR_INVALID_PARAMETER;
-    *buf = NULL;
+    if (!tt_mem_writable(buf, sizeof(*buf)) || !tt_poke(buf, (BYTE *)NULL)) return ERROR_NOACCESS;
     if (level == 2 || level == 3) {   /* DsRoleUpgradeStatus { OperationState, PreviousServerState } / DsRoleOperationState { OperationState }: idle, no upgrade */
-        *buf = (BYTE *)tt_heap_alloc(8, true);
-        return *buf ? 0 : ERROR_NOT_ENOUGH_MEMORY;
+        BYTE *b = (BYTE *)tt_heap_alloc(8, true);
+        if (!b) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!tt_poke(buf, b)) { tt_heap_free(b); return ERROR_NOACCESS; }
+        return 0;
     }
     if (level != 1) return ERROR_INVALID_PARAMETER;
     static const char16_t wg[] = u"WORKGROUP";
@@ -7090,7 +7098,7 @@ static WINAPI DWORD tt_DsRoleGetPrimaryDomainInformation(const WCHAR *server, in
     *(DWORD *)b = 0;   /* DsRole_RoleStandaloneWorkstation */
     *(WCHAR **)(b + 8) = (WCHAR *)(b + 48);
     memcpy(b + 48, wg, sizeof wg);
-    *buf = b;
+    if (!tt_poke(buf, b)) { tt_heap_free(b); return ERROR_NOACCESS; }
     return 0;
 }
 static WINAPI void tt_DsRoleFreeMemory(void *p) { if (p) tt_heap_free(p); }
@@ -7329,31 +7337,44 @@ static bool userenv_get_env_u16(const WCHAR *var, std::u16string *out)
     DWORD cap = MAX_PATH;
     DWORD n = gev(var, tmp, cap);
     if (!n) return false;
-    if (n < cap) { out->assign((const char16_t *)tmp, n); return true; }
+    if (n < cap) {
+        if (!tt::try_str_reserve(*out, n)) return false;
+        out->assign((const char16_t *)tmp, n);
+        return true;
+    }
     std::vector<WCHAR> dyn;
     while (n >= cap) {
-        if (n > 32768u) return false;
         cap = n;
+        if (!tt::try_vec_grow(dyn, cap)) return false;
         dyn.resize(cap);
         n = gev(var, dyn.data(), cap);
         if (!n) return false;
     }
+    if (!tt::try_str_reserve(*out, n)) return false;
     out->assign((const char16_t *)dyn.data(), n);
     return true;
 }
 static BOOL userenv_get_user_profile_dir_w(WCHAR *buf, DWORD *size, HANDLE token = nullptr)
 {
-    if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    DWORD req = 0;
+    if (!size || !tt_peek_copy(&req, size, sizeof(req)) || !tt_mem_writable(size, sizeof(*size)))
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     std::u16string prof;
     if (!tt_service_profile_root_u16(token, &prof)) {
         static const WCHAR up[] = { 'U','S','E','R','P','R','O','F','I','L','E',0 };
         if (!userenv_get_env_u16(up, &prof)) return set_error_ret(ERROR_FILE_NOT_FOUND, FALSE);
     }
+    if (prof.size() >= (size_t)UINT32_MAX) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
     const WCHAR *src = (const WCHAR *)prof.c_str();
-    DWORD n = (DWORD)prof.size();
-    if (!buf || *size < n + 1) { *size = n + 1; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
-    if (!tt_mem_writable(buf, (n + 1) * sizeof(WCHAR))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    memcpy(buf, src, (n + 1) * sizeof(WCHAR)); *size = n + 1;
+    DWORD need = (DWORD)prof.size() + 1u;
+    if (!buf || req < need) {
+        if (!tt_poke(size, need)) return set_error_ret(ERROR_NOACCESS, FALSE);
+        return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) || !tt_poke_copy(buf, src, bytes))
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!tt_poke(size, need)) return set_error_ret(ERROR_NOACCESS, FALSE);
     tt_set_last_error(0);
     return TRUE;
 }
@@ -7436,8 +7457,10 @@ static WINAPI BOOL tt_GetUserProfileDirectoryA(HANDLE token, char *buf, DWORD *s
     WCHAR tmp[MAX_PATH] = {};
     DWORD wlen = MAX_PATH;
     if (tt_GetUserProfileDirectoryW(token, tmp, &wlen)) return userenv_copy_adir(tmp, buf, size);
-    if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER || !wlen || wlen > 32768u) return FALSE;
-    std::vector<WCHAR> dyn(wlen);
+    if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER || !wlen) return FALSE;
+    std::vector<WCHAR> dyn;
+    if (!tt::try_vec_grow(dyn, wlen)) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    dyn.resize(wlen);
     if (!tt_GetUserProfileDirectoryW(token, dyn.data(), &wlen)) return FALSE;
     return userenv_copy_adir(dyn.data(), buf, size);
 }

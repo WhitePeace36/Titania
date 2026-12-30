@@ -295,7 +295,7 @@ struct PE {
         uint64_t e = off(ent_rva, cnt * 8);
         if (e == UINT64_MAX) return r;
         size_t ebytes = (size_t)cnt * 8;
-        if (!tt::try_alloc_probe(ebytes) || !tt::try_vec_grow(r, cnt)) return r;
+        if (!tt::try_vec_grow(r, cnt) || !tt::try_alloc_probe(ebytes)) return r;
         std::vector<uint8_t> eb(ebytes);
         if (!tt_pread_all(fd, eb.data(), eb.size(), e)) return r;
         for (unsigned i = 0; i < cnt; i++) {

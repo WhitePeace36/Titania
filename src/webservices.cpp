@@ -568,7 +568,7 @@ void error_set_string_utf8(WS_ERROR *error, const char *msg) {
     WsErrorString entry;
     if (!WsErrorString::make((const WCHAR *)u16.data(), (ULONG)u16.size(), entry)) return;
     pthread_mutex_lock(&error->lock);
-    if (tt::try_alloc_probe(512u + sizeof(WsErrorString)))
+    if (tt::try_deque_push_ok(error->strings))
         error->strings.push_back(std::move(entry));
     pthread_mutex_unlock(&error->lock);
 }
@@ -783,14 +783,16 @@ HRESULT WINAPI WsCopyError(WS_ERROR *source, WS_ERROR *target) {
     /* Lock in pointer address order to prevent lock-order inversion */
     WS_ERROR *first = source < target ? source : target;
     WS_ERROR *second = source < target ? target : source;
-    pthread_mutex_lock(&first->lock);
-    pthread_mutex_lock(&second->lock);
-
+    if (!tt::try_alloc_probe((sizeof(WsErrorString) > 512u ? sizeof(WsErrorString) : 512u) + 8u * sizeof(void *)))
+        return E_OUTOFMEMORY;
     std::deque<WsErrorString> copied;
+    tt::ScopedLock lk1(first->lock);
+    tt::ScopedLock lk2(second->lock);
+
     HRESULT hr = S_OK;
     for (const auto &s : source->strings) {
         WsErrorString dup;
-        if (!WsErrorString::make(s.chars, s.length, dup) || !tt::try_alloc_probe(512u + sizeof(WsErrorString))) {
+        if (!WsErrorString::make(s.chars, s.length, dup) || !tt::try_deque_push_ok(copied)) {
             hr = E_OUTOFMEMORY;
             break;
         }
@@ -800,7 +802,7 @@ HRESULT WINAPI WsCopyError(WS_ERROR *source, WS_ERROR *target) {
         error_clear_locked(target);
         target->originalErrorCode = source->originalErrorCode;
         target->langId = source->langId;
-        target->strings = std::move(copied);
+        target->strings.swap(copied);
     }
 
     if (SUCCEEDED(hr) && (source->hasFault || source->faultAction.length > 0 || source->faultHeader)) {
@@ -820,8 +822,6 @@ HRESULT WINAPI WsCopyError(WS_ERROR *source, WS_ERROR *target) {
         }
     }
 
-    pthread_mutex_unlock(&second->lock);
-    pthread_mutex_unlock(&first->lock);
     return hr;
 }
 
@@ -913,7 +913,7 @@ HRESULT WINAPI WsAddErrorString(WS_ERROR *error, const WS_STRING *string) {
     entry.chars = buf;
     entry.length = snap.length;
     pthread_mutex_lock(&error->lock);
-    if (!tt::try_alloc_probe(512u + sizeof(WsErrorString))) {
+    if (!tt::try_deque_push_ok(error->strings)) {
         pthread_mutex_unlock(&error->lock);
         return E_OUTOFMEMORY;
     }
@@ -1014,13 +1014,13 @@ HRESULT WINAPI WsSetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_
                     std::u16string msg;
                     if (tt::checked_add((size_t)error->fault.reasons[0].text.length, kExtra, &need) &&
                         need <= UINT32_MAX &&
-                        tt::try_str_reserve(msg, need) &&
-                        tt::try_alloc_probe(512u + sizeof(WsErrorString))) {
+                        tt::try_str_reserve(msg, need)) {
                         msg.assign(kPre);
                         msg.append((const char16_t *)error->fault.reasons[0].text.chars, error->fault.reasons[0].text.length);
                         msg += kSuf;
                         WsErrorString entry;
-                        if (WsErrorString::make((const WCHAR *)msg.data(), (ULONG)msg.size(), entry))
+                        if (WsErrorString::make((const WCHAR *)msg.data(), (ULONG)msg.size(), entry) &&
+                            tt::try_deque_push_ok(error->strings))
                             error->strings.push_back(std::move(entry));
                     }
                 }

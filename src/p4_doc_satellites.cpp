@@ -540,18 +540,9 @@ static UINT g_msdrm_global_opt_winhttp = 1u;
 static UINT g_msdrm_global_opt_ssp = 0u;
 static std::vector<DrmStoredLicense> g_msdrm_machine_certs;
 
-static bool drm_hash_insert_ok(size_t buckets, size_t val_sz)
-{
-    size_t b = buckets < 16u ? 16u : buckets;
-    size_t rehash = 0, need = 0;
-    return tt::checked_mul(b, 3u * sizeof(void *), &rehash) &&
-           tt::checked_add(rehash, val_sz + 64u, &need) &&
-           tt::try_alloc_probe(need);
-}
-
 static ULONG drm_alloc_handle_locked(DrmHandleRec rec)
 {
-    if (!drm_hash_insert_ok(g_msdrm_handles.bucket_count(), sizeof(std::pair<const ULONG, DrmHandleRec>)))
+    if (!tt::try_hash_insert_probe(g_msdrm_handles))
         return 0u;
     ULONG h = 0;
     do {
@@ -1042,8 +1033,11 @@ static WINAPI HRESULT tt_DRMRegisterProtectedWindow(DRMENVHANDLE_ hEnv, HWND hwn
         return E_DRM_INVALID_HANDLE_;
     uintptr_t w = (uintptr_t)hwnd;
     if (!it->second.env->protected_hwnds.count(w)) {
-        if (!drm_hash_insert_ok(it->second.env->protected_hwnds.bucket_count(), sizeof(uintptr_t)) ||
-            !drm_hash_insert_ok(g_msdrm_protected_hwnds.bucket_count(), sizeof(std::pair<const uintptr_t, uint32_t>)))
+        size_t need1 = 0, need2 = 0, total = 0;
+        if (!tt::hash_insert_probe_bytes(it->second.env->protected_hwnds, &need1) ||
+            !tt::hash_insert_probe_bytes(g_msdrm_protected_hwnds, &need2) ||
+            !tt::checked_add(need1, need2, &total) ||
+            !tt::try_alloc_probe(total))
             return E_OUTOFMEMORY;
         it->second.env->protected_hwnds.insert(w);
         g_msdrm_protected_hwnds[w]++;

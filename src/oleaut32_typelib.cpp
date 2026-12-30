@@ -4910,13 +4910,17 @@ class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
             std::vector<WCHAR *> ptrs;
             std::vector<DISPID> ids;
             if (max_names) {
-                size_t rb = 0, sb = 0, pb = 0, ib = 0;
+                size_t rb = 0, sb = 0, pb = 0, ib = 0, total = 0;
                 if ((size_t)max_names > nrefs.max_size() || (size_t)max_names > sbuf.max_size() ||
                     (size_t)max_names > ptrs.max_size() || (size_t)max_names > ids.max_size() ||
-                    !tt::checked_mul((size_t)max_names, sizeof(uint32_t), &rb) || !tt::try_alloc_probe(rb) ||
-                    !tt::checked_mul((size_t)max_names, sizeof(std::u16string), &sb) || !tt::try_alloc_probe(sb) ||
-                    !tt::checked_mul((size_t)max_names, sizeof(WCHAR *), &pb) || !tt::try_alloc_probe(pb) ||
-                    !tt::checked_mul((size_t)max_names, sizeof(DISPID), &ib) || !tt::try_alloc_probe(ib))
+                    !tt::checked_mul((size_t)max_names, sizeof(uint32_t), &rb) ||
+                    !tt::checked_mul((size_t)max_names, sizeof(std::u16string), &sb) ||
+                    !tt::checked_mul((size_t)max_names, sizeof(WCHAR *), &pb) ||
+                    !tt::checked_mul((size_t)max_names, sizeof(DISPID), &ib) ||
+                    !tt::checked_add(rb, sb, &total) ||
+                    !tt::checked_add(total, pb, &total) ||
+                    !tt::checked_add(total, ib, &total) ||
+                    !tt::try_alloc_probe(total))
                     return E_OUTOFMEMORY;
                 nrefs.resize(max_names);
                 sbuf.resize(max_names);

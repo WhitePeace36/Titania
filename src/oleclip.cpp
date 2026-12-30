@@ -23,6 +23,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/istream_read.h"
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -208,43 +209,21 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
          * the program's position is put back; a stream that cannot seek is read from where it is to its size */
         IStream_ *s = (IStream_ *)m.h;
         if (!tt_probe_com_slots(s, { 3 })) break;
-        auto *buf = new (std::nothrow) tt::TryBuf();
+        tt::Box<tt::TryBuf> buf;
         if (!buf) break;
-        tt::UnwindUndo buf_u(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, false);
-        constexpr size_t kChunk = 65536u;
-        uint8_t *tmp = (uint8_t *)tt_heap_alloc(kChunk, false);
-        if (!tmp) { buf_u.end(); delete buf; break; }
-        tt::UnwindUndo tmp_u(tmp, tt_heap_free, false);
-        ULONG got = 0;
         STATSTG_ st = {};
         uint64_t left = ~0ull;
-        if (tt_probe_com_slots(s, { 12 })) {
-            tt::AppCall app;
-            if (s->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0) left = st.cbSize;
-        }
+        if (tt_istream_stat(s, &st, sizeof(st), 1 /* STATFLAG_NONAME */) >= 0) left = st.cbSize;
         uint64_t old = 0;
-        bool can_seek = tt_probe_com_slots(s, { 5 });
         bool have_old = false;
-        if (can_seek) {
-            tt::AppCall app;
-            have_old = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &old) >= 0;
-            if (s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr) < 0 && left != ~0ull) left = have_old && old < left ? left - old : 0;
+        if (tt_probe_com_slots(s, { 5 })) {
+            have_old = tt_istream_seek(s, 0, 1 /* STREAM_SEEK_CUR */, &old) >= 0;
+            if (tt_istream_seek(s, 0, 0 /* STREAM_SEEK_SET */, nullptr) < 0 && left != ~0ull)
+                left = have_old && old < left ? left - old : 0;
         }
-        bool ok = true;
-        while (left) {
-            ULONG want = left < kChunk ? (ULONG)left : (ULONG)kChunk;
-            got = 0;
-            HRESULT rhr;
-            { tt::AppCall app; rhr = s->Read(tmp, want, &got); }
-            if (rhr < 0 || !got) break;
-            if (got > want) got = want;
-            if (!buf->append(tmp, got)) { ok = false; break; }
-            if (left != ~0ull) left -= got;
-        }
-        if (have_old) { tt::AppCall app; s->Seek((int64_t)old, 0 /* STREAM_SEEK_SET */, nullptr); }
-        tmp_u.end();
-        tt_heap_free(tmp);
-        if (ok) {
+        HRESULT rhr = tt_istream_read_all(s, *buf, left);
+        if (have_old) tt_istream_seek(s, (int64_t)old, 0 /* STREAM_SEEK_SET */, nullptr);
+        if (rhr >= 0) {
             h = tt_GlobalAlloc(0x0042, buf->size() ? buf->size() : 1);
             if (h) {
                 void *d = tt_GlobalLock(h);
@@ -255,8 +234,6 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
                 }
             }
         }
-        buf_u.end();
-        delete buf;
         break;
     }
     case TYMED_ISTORAGE_: {
@@ -359,28 +336,52 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
             }
         }
     }
-    struct MedGuard { STGMEDIUM_ m; bool owned; };
+    struct MedGuard {
+        STGMEDIUM_ m;
+        bool owned;
+        DWORD clip_tymed;
+        HANDLE clip_h;
+        static void drain(void *p)
+        {
+            MedGuard *q = static_cast<MedGuard *>(p);
+            if (!q) return;
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo cont(q, drain);
+                if (q->owned) {
+                    STGMEDIUM_ m = q->m;
+                    q->owned = false;
+                    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
+                }
+                if (q->clip_h) {
+                    DWORD t = q->clip_tymed;
+                    HANDLE ch = q->clip_h;
+                    q->clip_h = nullptr;
+                    free_clip_handle(t, ch);
+                }
+                cont.end();
+            }
+            tt_heap_free(q);
+        }
+    };
     auto *mg = (MedGuard *)tt_heap_alloc(sizeof(MedGuard), true);
     if (!mg) return false;
-    tt::UnwindUndo mg_u(mg, [](void *p) {
-        MedGuard *q = static_cast<MedGuard *>(p);
-        STGMEDIUM_ m = q->m;
-        bool owned = q->owned;
-        tt_heap_free(q);
-        if (owned) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
-    }, false);
+    tt::UnwindUndo mg_u(mg, MedGuard::drain, false);
     if (!tt_probe_com_slots(src, { 3 })) { mg_u.end(); tt_heap_free(mg); return false; }
     HRESULT hr;
     { tt::AppCall app; hr = src->GetData(&f, &mg->m); }
     if (hr < 0 && (f.tymed & TYMED_HGLOBAL_)) { mg->m = {}; f.tymed = TYMED_HGLOBAL_; tt::AppCall app; hr = src->GetData(&f, &mg->m); }
     if (hr < 0) { mg_u.end(); tt_heap_free(mg); return false; }
     mg->owned = true;
-    DWORD tymed = mg->m.tymed;
-    HANDLE h = medium_to_clip(f.cfFormat, mg->m);
+    mg->clip_tymed = mg->m.tymed;
+    mg->clip_h = medium_to_clip(f.cfFormat, mg->m);
     STGMEDIUM_ done_m = mg->m;
+    mg->owned = false;
+    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&done_m);
+    DWORD tymed = mg->clip_tymed;
+    HANDLE h = mg->clip_h;
+    mg->clip_h = nullptr;
     mg_u.end();
     tt_heap_free(mg);
-    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&done_m);
     if (!h) return false;
     if (SetClipboardData_(f.cfFormat, h)) return true;
     free_clip_handle(tymed, h);
@@ -406,15 +407,19 @@ LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case 0x0306: {                                   /* WM_RENDERALLFORMATS */
         tt::BoxVec<FORMATETC_> fmts;
         ClipBox *box = nullptr;
+        bool fmts_ok = false;
         {
             tt::ScopedLock lk(clip_lock);
             box = (clip_wnd == h) ? clip_src : nullptr;
             if (box) box->pin();
-            if (fmts.v) *fmts.v = clip_fmts;
+            if (fmts.v && tt::try_vec_grow(*fmts.v, clip_fmts.size())) {
+                *fmts.v = clip_fmts;
+                fmts_ok = true;
+            }
         }
         if (!box) return 0;
         ClipRef ref(box);
-        if (!fmts.v) return 0;
+        if (!fmts_ok) return 0;
         U32(OpenClipboard, BOOL (WINAPI *)(HWND));
         U32(CloseClipboard, BOOL (WINAPI *)(void));
         if (OpenClipboard_(h)) {
@@ -726,17 +731,16 @@ public:
                 else { memcpy(d, s, n); tt_GlobalUnlock(lm.h); }
             }
         } else {
-            ULONG w = 0;
             if (!tt_probe_com_slots(lm.h, { 4 })) hr = E_INVALIDARG;
             else {
                 tt::UnwindUndo med_undo(
                     tmp.pUnkForRelease ? (void *)tmp.pUnkForRelease : (void *)tmp.h,
                     tmp.pUnkForRelease
-                        ? [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+                        ? [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
                         : [](void *p) { tt_GlobalFree((HANDLE)p); },
                     false);
                 tt::UnwindUndo lock_undo((void *)tmp.h, [](void *p) { tt_GlobalUnlock((HANDLE)p); }, false);
-                { tt::AppCall app; hr = ((IStream_ *)lm.h)->Write(s, (ULONG)n, &w); }
+                hr = tt_istream_write_exact(lm.h, s, (size_t)n);
                 lock_undo.end();
                 med_undo.end();
             }
@@ -801,10 +805,17 @@ public:
         U32(CloseClipboard, BOOL (WINAPI *)(void));
         HWND owner = GetClipboardOwner_();
         std::vector<FORMATETC_> v;
+        bool oom = false;
         {
             tt::ScopedLock lk(clip_lock);
-            if (clip_wnd && owner == clip_wnd && !clip_fmts.empty())
-                v = clip_fmts;
+            if (clip_wnd && owner == clip_wnd && !clip_fmts.empty()) {
+                if (!tt::try_vec_grow(v, clip_fmts.size())) oom = true;
+                else v = clip_fmts;
+            }
+        }
+        if (oom) {
+            CloseClipboard_();
+            return E_OUTOFMEMORY;
         }
         if (v.empty()) {
             UINT priv = ole_private_format(), dobj = data_object_format();
@@ -825,8 +836,10 @@ public:
                                     fe.lindex = (LONG)(int32_t)p[4 + i * 4];
                                     fe.tymed = p[5 + i * 4];
                                     if (fe.cfFormat != priv && fe.cfFormat != dobj &&
-                                        IsClipboardFormatAvailable_(fe.cfFormat))
+                                        IsClipboardFormatAvailable_(fe.cfFormat)) {
+                                        if (!tt::try_vec_grow(v, v.size() + 1u)) { oom = true; break; }
                                         v.push_back(fe);
+                                    }
                                 }
                             }
                             tt_GlobalUnlock(hp);
@@ -834,18 +847,22 @@ public:
                     }
                 }
             }
-            for (UINT cf = EnumClipboardFormats_(0); cf; cf = EnumClipboardFormats_(cf)) {
-                if (cf == priv || cf == dobj) continue;
-                bool dup = false;
-                for (const FORMATETC_ &e : v) if (e.cfFormat == (WORD)cf) { dup = true; break; }
-                if (!dup) {
-                    DWORD ty = tymed_for(cf);
-                    if (ty == TYMED_HGLOBAL_) ty |= TYMED_ISTREAM_;
-                    v.push_back({ (WORD)cf, nullptr, 1, -1, ty });
+            if (!oom) {
+                for (UINT cf = EnumClipboardFormats_(0); cf; cf = EnumClipboardFormats_(cf)) {
+                    if (cf == priv || cf == dobj) continue;
+                    bool dup = false;
+                    for (const FORMATETC_ &e : v) if (e.cfFormat == (WORD)cf) { dup = true; break; }
+                    if (!dup) {
+                        DWORD ty = tymed_for(cf);
+                        if (ty == TYMED_HGLOBAL_) ty |= TYMED_ISTREAM_;
+                        if (!tt::try_vec_grow(v, v.size() + 1u)) { oom = true; break; }
+                        v.push_back({ (WORD)cf, nullptr, 1, -1, ty });
+                    }
                 }
             }
         }
         CloseClipboard_();
+        if (oom) return E_OUTOFMEMORY;
         FormatList *fl = new (std::nothrow) FormatList(std::move(v));
         if (!fl) return E_OUTOFMEMORY;
         if (!tt_poke(out, static_cast<IEnumFORMATETC_ *>(fl))) { fl->Release(); return E_POINTER; }
@@ -910,11 +927,19 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
             { tt::AppCall app; nhr = e->Next(1, &f, &got); }
             if (nhr != S_OK || got != 1) break;
             if (f.ptd) { tt_CoTaskMemFree(f.ptd); f.ptd = nullptr; }
+            if (!tt::try_vec_grow(*fmts.v, fmts.v->size() + 1u)) {
+                enum_hr = E_OUTOFMEMORY;
+                break;
+            }
             fmts.v->push_back(f);
             if (!(f.tymed & (TYMED_HGLOBAL_ | TYMED_ISTREAM_ | TYMED_ISTORAGE_ | TYMED_GDI_ | TYMED_MFPICT_ | TYMED_ENHMF_))) continue;
             bool dup = false;
             for (UINT x : *placed_cfs.v) if (x == f.cfFormat) { dup = true; break; }
             if (!dup) {
+                if (!tt::try_vec_grow(*placed_cfs.v, placed_cfs.v->size() + 1u)) {
+                    enum_hr = E_OUTOFMEMORY;
+                    break;
+                }
                 placed_cfs.v->push_back(f.cfFormat);
                 SetClipboardData_(f.cfFormat, nullptr);          /* delayed: WM_RENDERFORMAT */
             }
@@ -922,16 +947,21 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
         enum_undo.end();
         tt::com_release_safe(e);
         /* "Ole Private Data": the FORMATETCs, so OLE knows how the formats were offered */
-        HANDLE priv = tt_GlobalAlloc(0x0042, 8 + fmts.v->size() * 16);
-        if (priv) {
-            uint32_t *p = (uint32_t *)tt_GlobalLock(priv);
-            if (p) {
-                p[0] = (uint32_t)fmts.v->size(); p[1] = 0;
-                for (size_t i = 0; i < fmts.v->size(); i++) { p[2 + i * 4] = (*fmts.v)[i].cfFormat; p[3 + i * 4] = (*fmts.v)[i].dwAspect; p[4 + i * 4] = (uint32_t)(*fmts.v)[i].lindex; p[5 + i * 4] = (*fmts.v)[i].tymed; }
-                tt_GlobalUnlock(priv);
-                SetClipboardData_(ole_private_format(), priv);
-            } else {
-                tt_GlobalFree(priv);
+        size_t priv_arr = 0, priv_sz = 0;
+        if (enum_hr >= 0 && fmts.v->size() <= (size_t)UINT32_MAX &&
+            tt::checked_mul(fmts.v->size(), (size_t)16u, &priv_arr) &&
+            tt::checked_add((size_t)8u, priv_arr, &priv_sz)) {
+            HANDLE priv = tt_GlobalAlloc(0x0042, priv_sz);
+            if (priv) {
+                uint32_t *p = (uint32_t *)tt_GlobalLock(priv);
+                if (p) {
+                    p[0] = (uint32_t)fmts.v->size(); p[1] = 0;
+                    for (size_t i = 0; i < fmts.v->size(); i++) { p[2 + i * 4] = (*fmts.v)[i].cfFormat; p[3 + i * 4] = (*fmts.v)[i].dwAspect; p[4 + i * 4] = (uint32_t)(*fmts.v)[i].lindex; p[5 + i * 4] = (*fmts.v)[i].tymed; }
+                    tt_GlobalUnlock(priv);
+                    SetClipboardData_(ole_private_format(), priv);
+                } else {
+                    tt_GlobalFree(priv);
+                }
             }
         }
     } else if (enum_hr >= 0) {
@@ -944,7 +974,7 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
     {
         tt::ScopedLock lk(clip_lock);
         old = clip_src;
-        clip_src = box; clip_fmts = *fmts.v; clip_wnd = w;
+        clip_src = box; clip_fmts.swap(*fmts.v); clip_wnd = w;
     }
     close_undo.end();
     BOOL closed = CloseClipboard_();
@@ -962,16 +992,20 @@ static WINAPI HRESULT tt_OleFlushClipboard(void)
     tt::BoxVec<FORMATETC_> fmts;
     ClipBox *box = nullptr;
     HWND w = nullptr;
+    bool fmts_ok = false;
     {
         tt::ScopedLock lk(clip_lock);
         box = clip_wnd ? clip_src : nullptr;
         if (box) box->pin();
-        if (fmts.v) *fmts.v = clip_fmts;
+        if (fmts.v && tt::try_vec_grow(*fmts.v, clip_fmts.size())) {
+            *fmts.v = clip_fmts;
+            fmts_ok = true;
+        }
         w = clip_wnd;
     }
     if (!box) return S_OK;
     ClipRef ref(box);
-    if (!fmts.v) return E_OUTOFMEMORY;
+    if (!fmts_ok) return E_OUTOFMEMORY;
     U32(OpenClipboard, BOOL (WINAPI *)(HWND));
     U32(CloseClipboard, BOOL (WINAPI *)(void));
     if (!OpenClipboard_(w)) return CLIPBRD_E_CANT_OPEN;

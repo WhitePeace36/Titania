@@ -438,8 +438,13 @@ bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
         }
         if (need_snaps > snap_cap) {
             /* Allocate outside ww_lock and ww_op_stripes to avoid mem_lock -> ww_lock -> glibc_arena cycle. */
-            size_t new_cap = need_snaps + 8;
-            ww_snap *p = (ww_snap *)malloc(new_cap * sizeof(ww_snap));
+            size_t new_cap = 0, bytes = 0;
+            if (!tt::checked_add(need_snaps, (size_t)8u, &new_cap) ||
+                !tt::checked_mul(new_cap, sizeof(ww_snap), &bytes)) {
+                errno = ENOMEM;
+                return false;
+            }
+            ww_snap *p = (ww_snap *)malloc(bytes);
             if (!p) { errno = ENOMEM; return false; }
             if (sg.p && sg.p != snap_stk) free(sg.p);
             snaps = p;
