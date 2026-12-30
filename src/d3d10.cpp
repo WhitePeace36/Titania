@@ -4691,12 +4691,15 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
         auto it = wrappers.find((void *)i);
         W *w = (it != wrappers.end()) ? (W *)it->second : nullptr;
         if (!w) {
-            if (!tt::try_hash_insert_probe(wrappers, sizeof(W))) return nullptr;
-            if ((w = new (std::nothrow) W())) {
-                w->owner = this;
-                w->in = i;
-                wrappers.emplace((void *)i, (void *)w);
+            w = new (std::nothrow) W();
+            if (!w) return nullptr;
+            if (!tt::try_hash_insert_probe(wrappers)) {
+                ::operator delete(w);
+                return nullptr;
             }
+            w->owner = this;
+            w->in = i;
+            wrappers.emplace((void *)i, (void *)w);
         }
         return w;
     }

@@ -31,6 +31,7 @@
 #include "util/ctime_proof.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/host_io.h"
 #include "util/flock_ns.h"
 #include "util/open_eintr.h"
 #include "util/pe_view.h"
@@ -401,7 +402,6 @@ static int tt_fsutil_main(void)
 {
     auto gcl = (const WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCommandLineW");
     auto gsh = (HANDLE (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "GetStdHandle");
-    auto wf  = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_builtin_lookup("kernel32", "WriteFile");
     auto ffv = (HANDLE (WINAPI *)(WCHAR *, DWORD))tt_builtin_lookup("kernel32", "FindFirstVolumeW");
     auto fnv = (BOOL (WINAPI *)(HANDLE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "FindNextVolumeW");
     auto fvc = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FindVolumeClose");
@@ -409,8 +409,8 @@ static int tt_fsutil_main(void)
     auto gld = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetLogicalDriveStringsW");
     HANDLE out = gsh ? gsh((DWORD)-11 /* STD_OUTPUT_HANDLE */) : INVALID_HANDLE_VALUE;
     auto write_str = [&](const std::string &s) {
-        if (wf && out && out != INVALID_HANDLE_VALUE && !s.empty()) {
-            DWORD nw = 0; wf(out, s.data(), (DWORD)s.size(), &nw, nullptr);
+        if (out && out != INVALID_HANDLE_VALUE && !s.empty()) {
+            DWORD nw = 0; tt_file_write_host(out, s.data(), (DWORD)s.size(), &nw, nullptr);
         }
     };
     std::vector<std::string> args;
@@ -498,7 +498,6 @@ static int tt_fsutil_main(void)
 static int tt_hostname_main(void)
 {
     auto gsh = (HANDLE (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "GetStdHandle");
-    auto wf  = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_builtin_lookup("kernel32", "WriteFile");
     auto gcn = (BOOL (WINAPI *)(int, WCHAR *, DWORD *))tt_builtin_lookup("kernel32", "GetComputerNameExW");
     HANDLE out = gsh ? gsh((DWORD)-11 /* STD_OUTPUT_HANDLE */) : INVALID_HANDLE_VALUE;
     WCHAR wbuf[260] = {}; DWORD n = 259;
@@ -510,19 +509,18 @@ static int tt_hostname_main(void)
     if (host.empty())
         host = tt_fp::dns_host_name();
     host += "\r\n";
-    if (wf && out && out != INVALID_HANDLE_VALUE) { DWORD nw = 0; wf(out, host.data(), (DWORD)host.size(), &nw, nullptr); }
+    if (out && out != INVALID_HANDLE_VALUE) { DWORD nw = 0; tt_file_write_host(out, host.data(), (DWORD)host.size(), &nw, nullptr); }
     return 0;
 }
 static int tt_mountvol_main(void)
 {
     auto gcl = (const WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCommandLineW");
     auto gsh = (HANDLE (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "GetStdHandle");
-    auto wf  = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_builtin_lookup("kernel32", "WriteFile");
     auto gvn = (BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetVolumeNameForVolumeMountPointW");
     HANDLE out = gsh ? gsh((DWORD)-11 /* STD_OUTPUT_HANDLE */) : INVALID_HANDLE_VALUE;
     auto write_str = [&](const std::string &s) {
-        if (wf && out && out != INVALID_HANDLE_VALUE && !s.empty()) {
-            DWORD nw = 0; wf(out, s.data(), (DWORD)s.size(), &nw, nullptr);
+        if (out && out != INVALID_HANDLE_VALUE && !s.empty()) {
+            DWORD nw = 0; tt_file_write_host(out, s.data(), (DWORD)s.size(), &nw, nullptr);
         }
     };
     std::vector<std::u16string> args;

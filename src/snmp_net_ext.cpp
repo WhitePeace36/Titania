@@ -806,10 +806,7 @@ public:
         return hr;
     }
     HRESULT WINAPI SetLocalAddress(IWSDUdpAddressObj *pAddr) override {
-        struct SelfRef { WsdUdpMsgParamsImpl *o; ~SelfRef() { if (o) o->Release(); } };
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdUdpMsgParamsImpl *>(x)->Release(); });
+        tt::SelfPin<WsdUdpMsgParamsImpl> self_pin(this);
         tt::ComBoxNode<IWSDUdpAddressObj> *next = nullptr;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
@@ -849,10 +846,7 @@ public:
         return hr;
     }
     HRESULT WINAPI SetRemoteAddress(IWSDUdpAddressObj *pAddr) override {
-        struct SelfRef { WsdUdpMsgParamsImpl *o; ~SelfRef() { if (o) o->Release(); } };
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdUdpMsgParamsImpl *>(x)->Release(); });
+        tt::SelfPin<WsdUdpMsgParamsImpl> self_pin(this);
         tt::ComBoxNode<IWSDUdpAddressObj> *next = nullptr;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
@@ -1055,10 +1049,7 @@ public:
         return hr;
     }
     HRESULT WINAPI SetLocalAddress(IWSDUnknown *pAddr) override {
-        struct SelfRef { WsdHttpMsgParamsImpl *o; ~SelfRef() { if (o) o->Release(); } };
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdHttpMsgParamsImpl *>(x)->Release(); });
+        tt::SelfPin<WsdHttpMsgParamsImpl> self_pin(this);
         tt::ComBoxNode<IWSDUnknown> *next = nullptr;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
@@ -1090,10 +1081,7 @@ public:
         return hr;
     }
     HRESULT WINAPI SetRemoteAddress(IWSDUnknown *pAddr) override {
-        struct SelfRef { WsdHttpMsgParamsImpl *o; ~SelfRef() { if (o) o->Release(); } };
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdHttpMsgParamsImpl *>(x)->Release(); });
+        tt::SelfPin<WsdHttpMsgParamsImpl> self_pin(this);
         tt::ComBoxNode<IWSDUnknown> *next = nullptr;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
@@ -1154,10 +1142,7 @@ public:
         return HR_OK_;
     }
     HRESULT WINAPI SetContext(IWSDUnknown *pContext) override {
-        struct SelfRef { WsdHttpMsgParamsImpl *o; ~SelfRef() { if (o) o->Release(); } };
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdHttpMsgParamsImpl *>(x)->Release(); });
+        tt::SelfPin<WsdHttpMsgParamsImpl> self_pin(this);
         tt::ComBoxNode<IWSDUnknown> *next = nullptr;
         if (pContext) {
             if (!com_ptr_readable(pContext)) return HR_E_INVALIDARG_;
@@ -2049,7 +2034,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         WsdDiscoveryPublisherImpl *self;
         ~SelfRef() { if (self) self->Release(); }
     };
-    static void undo_release_self(void *p) { static_cast<WsdDiscoveryPublisherImpl *>(p)->Release(); }
+    static void undo_release_self(void *p) { if (p && !tt_unwind_ending) static_cast<WsdDiscoveryPublisherImpl *>(p)->Release(); }
     bool try_addref() {
         ULONG cur = refs_.load(std::memory_order_relaxed);
         while (cur != 0) {
@@ -2203,6 +2188,7 @@ public:
             for (const auto &s : sinks_) {
                 if (s.get() == snk) return HR_OK_;
             }
+            if (!tt::try_vec_grow(sinks_, sinks_.size() + 1u)) return HR_E_OUTOFMEM_;
             sinks_.push_back(std::move(holder));
         }
         ensure_listener_started();
@@ -4325,27 +4311,32 @@ struct SnmpMgmtCom_ {
 
 static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, BYTE **pBuffer, UINT *nLength)
 {
+    SnmpMgmtCom_ msg = {};
     if (!pMgmtPdu || !pBuffer || !nLength || !tt_mem_readable(pMgmtPdu, sizeof(SnmpMgmtCom_)) ||
+        !tt_peek_copy(&msg, pMgmtPdu, sizeof msg) ||
         !tt_mem_writable(pBuffer, sizeof(*pBuffer)) || !tt_mem_writable(nLength, sizeof(*nLength)))
         return 10u /* SNMP_BERAPI_INVALID_LENGTH */;
     if (snmpAuthType > 2u) return 30u /* SNMP_AUTHAPI_INVALID_VERSION */;
-    const auto *msg = (const SnmpMgmtCom_ *)pMgmtPdu;
     std::vector<BYTE> vbl_body;
-    if (msg->vbl.len > 0) {
+    if (msg.vbl.len > 0) {
         size_t vb_bytes = 0;
-        if (!msg->vbl.list ||
-            !tt::checked_mul((size_t)msg->vbl.len, sizeof(SnmpVarBind_), &vb_bytes) ||
-            !tt_mem_readable(msg->vbl.list, vb_bytes))
+        if (!msg.vbl.list ||
+            !tt::checked_mul((size_t)msg.vbl.len, sizeof(SnmpVarBind_), &vb_bytes) ||
+            !tt_mem_readable(msg.vbl.list, vb_bytes))
             return 10u;
-        for (UINT i = 0; i < msg->vbl.len; i++) {
+        for (UINT i = 0; i < msg.vbl.len; i++) {
             std::vector<BYTE> vb;
-            const SnmpVarBind_ &e = msg->vbl.list[i];
+            SnmpVarBind_ e = {};
+            if (!tt_peek_copy(&e, &msg.vbl.list[i], sizeof e))
+                return 10u;
             if (e.name.idLength > 0) {
                 size_t nb = 0;
+                UINT ids[128] = {};
                 if (e.name.idLength > 128u || !e.name.ids ||
-                    !tt::checked_mul((size_t)e.name.idLength, sizeof(UINT), &nb) || !tt_mem_readable(e.name.ids, nb))
+                    !tt::checked_mul((size_t)e.name.idLength, sizeof(UINT), &nb) ||
+                    !tt_mem_readable(e.name.ids, nb) || !tt_peek_copy(ids, e.name.ids, nb))
                     return 14u;
-                if (!ber_push_oid(vb, e.name.ids, e.name.idLength)) return 1u /* SNMP_MEM_ALLOC_ERROR */;
+                if (!ber_push_oid(vb, ids, e.name.idLength)) return 1u /* SNMP_MEM_ALLOC_ERROR */;
             } else {
                 if (!ber_push_oid(vb, nullptr, 0)) return 1u /* SNMP_MEM_ALLOC_ERROR */;
             }
@@ -4364,12 +4355,16 @@ static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, 
             case ASN_IPADDRESS_:
             case ASN_OPAQUE_: {
                 UINT sl = e.value.asnValue.string.length;
-                if (sl > 0 && (!e.value.asnValue.string.stream || !tt_mem_readable(e.value.asnValue.string.stream, sl)))
+                const BYTE *sp = e.value.asnValue.string.stream;
+                if (sl > 0 && (!sp || !tt_mem_readable(sp, sl)))
                     return 10u;
                 if (!ber_check_cap(vb, 1) || (vb.push_back(e.value.asnType), !ber_push_len(vb, sl)) || !ber_check_cap(vb, sl))
                     return 1u /* SNMP_MEM_ALLOC_ERROR */;
-                if (sl > 0)
-                    vb.insert(vb.end(), e.value.asnValue.string.stream, e.value.asnValue.string.stream + sl);
+                if (sl > 0) {
+                    size_t base = vb.size();
+                    vb.resize(base + sl);
+                    if (!tt_peek_copy(vb.data() + base, sp, sl)) return 10u;
+                }
                 break;
             }
             default:
@@ -4383,9 +4378,9 @@ static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, 
         }
     }
     std::vector<BYTE> pdu_body;
-    if (!ber_push_int(pdu_body, ASN_INTEGER_, msg->reqId) ||
-        !ber_push_int(pdu_body, ASN_INTEGER_, msg->errStatus) ||
-        !ber_push_int(pdu_body, ASN_INTEGER_, msg->errIndex) ||
+    if (!ber_push_int(pdu_body, ASN_INTEGER_, msg.reqId) ||
+        !ber_push_int(pdu_body, ASN_INTEGER_, msg.errStatus) ||
+        !ber_push_int(pdu_body, ASN_INTEGER_, msg.errIndex) ||
         !ber_wrap(pdu_body, 0x30, vbl_body))
         return 1u /* SNMP_MEM_ALLOC_ERROR */;
 
@@ -4393,17 +4388,21 @@ static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, 
     if (!ber_push_int(top_body, ASN_INTEGER_, (int64_t)snmpAuthType) || !ber_check_cap(top_body, 1))
         return 1u;
     top_body.push_back(ASN_OCTETSTRING_);
-    UINT clen = msg->context.length;
+    UINT clen = msg.context.length;
+    const BYTE *cp = msg.context.stream;
     if (clen > 0) {
-        if (!msg->context.stream || !tt_mem_readable(msg->context.stream, clen))
+        if (!cp || !tt_mem_readable(cp, clen))
             return 10u /* SNMP_BERAPI_INVALID_LENGTH */;
         if (!ber_push_len(top_body, clen) || !ber_check_cap(top_body, clen))
             return 1u /* SNMP_MEM_ALLOC_ERROR */;
-        top_body.insert(top_body.end(), msg->context.stream, msg->context.stream + clen);
+        size_t base = top_body.size();
+        top_body.resize(base + clen);
+        if (!tt_peek_copy(top_body.data() + base, cp, clen))
+            return 10u /* SNMP_BERAPI_INVALID_LENGTH */;
     } else {
         if (!ber_push_len(top_body, 0)) return 1u;
     }
-    BYTE ptag = msg->pduType ? msg->pduType : (BYTE)0xA0;
+    BYTE ptag = msg.pduType ? msg.pduType : (BYTE)0xA0;
     if (!ber_wrap(top_body, ptag, pdu_body))
         return 1u /* SNMP_MEM_ALLOC_ERROR */;
 
@@ -4413,8 +4412,11 @@ static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, 
     BYTE *out = (BYTE *)tt_SnmpUtilMemAlloc((UINT)pkt.size());
     if (!out) return 1u /* SNMP_MEM_ALLOC_ERROR */;
     memcpy(out, pkt.data(), pkt.size());
-    *pBuffer = out;
-    *nLength = (UINT)pkt.size();
+    UINT out_len = (UINT)pkt.size();
+    if (!tt_poke_copy(nLength, &out_len, sizeof out_len) || !tt_poke_copy(pBuffer, &out, sizeof out)) {
+        tt_SnmpUtilMemFree(out);
+        return 10u /* SNMP_BERAPI_INVALID_LENGTH */;
+    }
     return 0u;
 }
 

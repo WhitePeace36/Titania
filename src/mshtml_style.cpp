@@ -10,6 +10,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include "util/com_cold.h"
 
 #include <pthread.h>
@@ -2202,13 +2203,10 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         }
         pthread_mutex_unlock(&store_->mu_);
         if (exp) {
-            auto *eh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(exp));
+            tt::Box<std::shared_ptr<VariantBox>> eh;
             if (!eh) return E_OUTOFMEMORY;
-            tt::UnwindUndo eh_u(eh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
-            HRESULT hr = tt_VariantCopy(val, &(*eh)->v);
-            eh_u.end();
-            delete eh;
-            return hr;
+            *eh = std::move(exp);
+            return tt_VariantCopy(val, &(*eh)->v);
         }
         val->vt = VT_BSTR;
         if (!found) { val->bstrVal = nullptr; return S_OK; }

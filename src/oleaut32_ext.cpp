@@ -13,6 +13,7 @@
 #include "snap_enum.h"
 #include "util/dib.h"
 #include "util/file_save.h"
+#include "util/host_io.h"
 #include "util/file_url.h"
 #include "util/str_conv.h"
 #include "util/filetime.h"
@@ -2865,6 +2866,9 @@ HRESULT WINAPI OleFontPersistTearOff::Load(IStream_ *pStm)
     if (stream_read_exact(pStm, h, 1) < 0 || h[0] != 1 || stream_read_exact(pStm, h + 1, 10) < 0 ||
         stream_read_exact(pStm, name, h[10]) < 0) return E_FAIL;
     std::u16string w = tt_acp_to_u16((const char *)name, h[10]);
+    std::basic_string<WCHAR> wname;
+    if (!tt::try_str_reserve(wname, w.size())) return E_OUTOFMEMORY;
+    wname.assign((const WCHAR *)w.data(), w.size());
     uint32_t size;
     memcpy(&size, h + 6, 4);
     tt::ScopedLock l(o->lock);
@@ -2872,7 +2876,7 @@ HRESULT WINAPI OleFontPersistTearOff::Load(IStream_ *pStm)
     o->italic = !!(h[3] & 2); o->underline = !!(h[3] & 4); o->strikethrough = !!(h[3] & 8);
     memcpy(&o->weight, h + 4, 2);
     o->size.int64 = size;
-    o->name.assign((const WCHAR *)w.data(), w.size());
+    o->name = std::move(wname);
     o->invalidate_hfont_locked();
     return S_OK;
 }
@@ -3217,10 +3221,9 @@ static HRESULT load_picture_file(const WCHAR *path, const GUID &iid, void **out,
 {
     *err = 0;
     auto cf = ext_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto rf = ext_api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
     auto ch = ext_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     auto gle = ext_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
-    if (!cf || !rf || !ch || !gle) return E_FAIL;
+    if (!cf || !ch || !gle) return E_FAIL;
     HANDLE f = cf(path, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (f == (HANDLE)(intptr_t)-1) { *err = gle(); return E_FAIL; }
     std::unique_ptr<uint8_t[]> chunk(new (std::nothrow) uint8_t[65536]);
@@ -3230,7 +3233,7 @@ static HRESULT load_picture_file(const WCHAR *path, const GUID &iid, void **out,
     bool read_ok = true;
     for (;;) {
         DWORD rd = 0;
-        if (!rf(f, chunk.get(), 65536u, &rd, nullptr)) { read_ok = false; break; }
+        if (!tt_file_read_host(f, chunk.get(), 65536u, &rd, nullptr)) { read_ok = false; break; }
         if (rd == 0) break;
         if (!buf.append(chunk.get(), rd)) { ch(f); return E_OUTOFMEMORY; }
     }

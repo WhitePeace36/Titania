@@ -14,6 +14,7 @@
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 
 #include <cmath>
 #include <cstring>
@@ -4577,14 +4578,14 @@ public:
                 std::shared_ptr<EventData> ev;
                 std::vector<EventChainNode> chain;
             };
-            auto *st = new (std::nothrow) MsgState{ std::move(ev), {} };
+            tt::Box<MsgState> st;
             if (st) {
-                tt::UnwindUndo st_u(st, [](void *p) { delete static_cast<MsgState *>(p); });
+                st->ev = std::move(ev);
                 tt_mshtml_event_set_src_and_target(st->ev, nullptr, static_cast<IDispatch *>(this));
-                st->chain.push_back(EventChainNode{ ev_store_, static_cast<IDispatch *>(this), false });
-                tt_mshtml_dispatch_event(st->ev, st->chain, h, false, ie9);
-                st_u.end();
-                delete st;
+                if (tt::try_vec_grow(st->chain, st->chain.size() + 1u)) {
+                    st->chain.push_back(EventChainNode{ ev_store_, static_cast<IDispatch *>(this), false });
+                    tt_mshtml_dispatch_event(st->ev, st->chain, h, false, ie9);
+                }
             }
         }
         h_u.end();

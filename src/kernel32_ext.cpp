@@ -6817,20 +6817,29 @@ static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, v
     GROUP_AFFINITY_ gaff = {};
     if (attrs) {
         const attr_list *al = (const attr_list *)attrs;
-        if (!tt_mem_readable(al, offsetof(attr_list, a))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        DWORD cnt = al->count;
+        DWORD cnt = 0;
+        if (!tt_mem_readable(al, offsetof(attr_list, a)) || !tt_peek_copy(&cnt, &al->count, sizeof cnt)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return NULL;
+        }
         size_t abytes = 0;
         if (cnt && (!tt::checked_mul((size_t)cnt, sizeof(proc_thread_attr_), &abytes) || !tt_mem_readable(al->a, abytes))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return NULL;
         }
         for (DWORD i = 0; i < cnt; i++) {
-            if (al->a[i].attr == 0x00030003u /* PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY */) {
-                if (al->a[i].size != sizeof(GROUP_AFFINITY_) || !al->a[i].value || !tt_mem_readable(al->a[i].value, sizeof(GROUP_AFFINITY_))) {
+            proc_thread_attr_ ent = {};
+            if (!tt_peek_copy(&ent, &al->a[i], sizeof ent)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return NULL;
+            }
+            if (ent.attr == 0x00030003u /* PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY */) {
+                if (ent.size != sizeof(GROUP_AFFINITY_) || !ent.value ||
+                    !tt_mem_readable(ent.value, sizeof(GROUP_AFFINITY_)) ||
+                    !tt_peek_copy(&gaff, ent.value, sizeof gaff)) {
                     tt_set_last_error(ERROR_INVALID_PARAMETER);
                     return NULL;
                 }
-                memcpy(&gaff, al->a[i].value, sizeof gaff);
                 int ncpu = tt_ncpus();
                 ULONG_PTR smask = ncpu >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : (((ULONG_PTR)1 << ncpu) - 1);
                 if (gaff.Group || gaff.Reserved[0] || gaff.Reserved[1] || gaff.Reserved[2] || (gaff.Mask & ~smask)) {

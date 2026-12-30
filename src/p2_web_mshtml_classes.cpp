@@ -33,6 +33,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/istream_read.h"
+#include "util/host_io.h"
 #include "util/peek_len.h"
 /* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
 template <typename T>
@@ -3103,7 +3104,11 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 if (!tt_probe_com_slots(pStream, {4})) return E_INVALIDARG;
                 tt::Box<std::u16string> u_box;
                 if (!u_box) return E_OUTOFMEMORY;
-                { tt::ScopedLock lk2(o_->mu_); *u_box = o_->url_; }
+                {
+                    tt::ScopedLock lk2(o_->mu_);
+                    if (!tt::try_str_reserve(*u_box, o_->url_.size())) return E_OUTOFMEMORY;
+                    *u_box = o_->url_;
+                }
                 uint32_t len = (uint32_t)std::min<size_t>(u_box->size(), UINT32_MAX / sizeof(WCHAR));
                 HRESULT hr = tt_istream_write_exact(pStream, &len, sizeof(len), nullptr, E_FAIL);
                 if (ok_hr(hr) && len > 0)
@@ -6883,7 +6888,6 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
 
     [[gnu::noinline]] static void open_http_cache_file(
         const tt::TryBuf &first_chunk, bool eof_now, tt::CallRefs &refs,
-        BOOL (WINAPI *wf)(HANDLE, const void *, DWORD, DWORD *, void *),
         BOOL (WINAPI *ch)(HANDLE),
         std::u16string &cache_path, HANDLE &cache_hf)
     {
@@ -6891,7 +6895,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         auto gtf = lookup_api<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("kernel32", "GetTempFileNameW");
         auto cf  = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
         auto df  = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
-        if (!gtp || !gtf || !cf || !wf || !ch) return;
+        if (!gtp || !gtf || !cf || !ch) return;
         static const WCHAR kPfx[] = { 'u','r','l',0 };
         std::vector<WCHAR> tdir;
         DWORD dcap = 260;
@@ -6917,7 +6921,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             for (size_t off = 0; off < first_chunk.size(); ) {
                 DWORD part = (DWORD)((first_chunk.size() - off) > 0x7FFFFFFFu ? 0x7FFFFFFFu : (first_chunk.size() - off));
                 DWORD wr = 0;
-                if (!wf(hf, first_chunk.data() + off, part, &wr, nullptr) || wr == 0) break;
+                if (!tt_file_write_host(hf, first_chunk.data() + off, part, &wr, nullptr) || wr == 0) break;
                 off += wr;
             }
             cache_path.assign((const char16_t *)tfile.data());
@@ -7232,7 +7236,6 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
 
             /* Create temp cache file when BINDF_NEEDFILE is requested; keep open to append streamed chunks */
             cache_path.clear();
-            auto wf = lookup_api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
             auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
             HANDLE cache_hf = INVALID_HANDLE_VALUE;
             auto close_cache_file = [&]() {
@@ -7243,7 +7246,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             };
 
             if (bindf & BINDF_NEEDFILE_m)
-                open_http_cache_file(first_chunk, eof_now, refs, wf, ch, cache_path, cache_hf);
+                open_http_cache_file(first_chunk, eof_now, refs, ch, cache_path, cache_hf);
 
             bool empty_now = (first_chunk.size() == 0) && eof_now;
             tt::ScopedLock lk5(mu_);
@@ -7306,9 +7309,9 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                     if (!more.append(io_tmp, got)) { eof_now = true; break; }
                 }
                 if (is_aborted()) break;
-                if (cache_hf != INVALID_HANDLE_VALUE && more.size() > 0 && wf) {
+                if (cache_hf != INVALID_HANDLE_VALUE && more.size() > 0) {
                     DWORD wr = 0;
-                    wf(cache_hf, more.data(), (DWORD)more.size(), &wr, nullptr);
+                    tt_file_write_host(cache_hf, more.data(), (DWORD)more.size(), &wr, nullptr);
                 }
                 tt::ScopedLock lk6(mu_);
                 if (data_.append(more.data(), more.size())) {
@@ -8007,12 +8010,11 @@ public:
                 tt::AppCall ac;
                 pOIProtSink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, gempty);
             }
-            auto rf = lookup_api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
             auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
             auto gle = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
             std::u16string &p = ss->p;
             HANDLE hf = tt_open_local_url_file(url, true, &p);
-            if (hf == INVALID_HANDLE_VALUE || !rf || !ch) {
+            if (hf == INVALID_HANDLE_VALUE || !ch) {
                 DWORD err = gle ? gle() : ERROR_FILE_NOT_FOUND;
                 if (!err) err = ERROR_FILE_NOT_FOUND;
                 if (hf != INVALID_HANDLE_VALUE && ch) ch(hf);
@@ -8025,7 +8027,7 @@ public:
             bool ok = (chunk != nullptr), oom = !chunk;
             while (ok) {
                 DWORD got = 0;
-                if (!rf(hf, chunk.get(), (DWORD)kFileChunk, &got, nullptr)) { ok = false; break; }
+                if (!tt_file_read_host(hf, chunk.get(), (DWORD)kFileChunk, &got, nullptr)) { ok = false; break; }
                 if (got == 0) break;
                 if (!body.append(chunk.get(), got)) { ok = false; oom = true; break; }
             }

@@ -2273,7 +2273,7 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
  * Returns S_OK on hit, MK_E_UNAVAILABLE when not in local ROT, or marshal error. */
 HRESULT rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnknown **out)
 {
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (tt::IUnknown *)nullptr)) return E_POINTER;
     DWORD ck = rot_find_cookie(name, comp);
     if (!ck) return MK_E_UNAVAILABLE;
     rot_entry *pinned_e = nullptr;
@@ -2313,17 +2313,22 @@ HRESULT rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnkno
         return MK_E_UNAVAILABLE;
     }
     { tt::AppCall app; obj->AddRef(); }
+    tt::UnwindUndo obj_u(obj, [](void *p) { if (p && !tt_unwind_ending) tt_com_safe_release(p); });
     pin_u.end();
     rot_unpin({ ck });
     long cur_apt = tt_com_apartment();
     if (reg_apt >= 0 && cur_apt >= 0 && reg_apt != cur_apt) {
-        tt::UnwindUndo obj_u(obj, [](void *p) { tt_com_safe_release(p); });
         HRESULT hr = tt_marshal_cross_apt(obj, reg_apt, IID_IUnknown, (void **)out);
         obj_u.end();
         tt_com_safe_release(obj);
         return hr;
     }
-    *out = obj;
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, obj)) {
+        obj_u.end();
+        tt_com_safe_release(obj);
+        return E_POINTER;
+    }
+    obj_u.end();
     return S_OK;
 }
 /* "": out-of-process COM is off (no private directory) */

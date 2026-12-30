@@ -1224,10 +1224,7 @@ public:
     HRESULT WINAPI SetContextNameObject(IAssemblyName_ *pName) override
     {
         if (pName && (!com_slot_readable(pName, 1) || !com_slot_readable(pName, 2))) return E_POINTER;
-        struct SelfRef { ApplicationContextImpl *o; ~SelfRef() { if (o) o->Release(); } };
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, [](void *x) { static_cast<ApplicationContextImpl *>(x)->Release(); });
+        tt::SelfPin<ApplicationContextImpl> self_pin(this);
         NameRef next;
         if (pName) {
             { tt::AppCall app; pName->AddRef(); }
@@ -1389,10 +1386,7 @@ public:
         std::u16string url;
         if (!pwzAsmURL || !tt_read_guest_wstr(pwzAsmURL, url) || url.empty()) return E_INVALIDARG;
 
-        struct SelfRef { ApplicationContextImpl *o; ~SelfRef() { if (o) o->Release(); } };
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, [](void *x) { static_cast<ApplicationContextImpl *>(x)->Release(); });
+        tt::SelfPin<ApplicationContextImpl> self_pin(this);
 
         { tt::AppCall app; pName->AddRef(); }
         NameBox *raw = new (std::nothrow) NameBox(pName);
@@ -1473,16 +1467,25 @@ static uint8_t hexval16(char16_t c)
     return 0;
 }
 
-static std::u16string bytes_to_hex16(const uint8_t *data, size_t len)
+static bool append_bytes_hex16(std::u16string &out, const uint8_t *data, size_t len)
 {
     static constexpr char16_t hex[] = u"0123456789abcdef";
-    std::u16string out;
-    out.reserve(len * 2);
+    size_t nhex = 0, need = 0;
+    if (!tt::checked_mul(len, (size_t)2u, &nhex) ||
+        __builtin_add_overflow(out.size(), nhex, &need) ||
+        !tt::try_str_reserve(out, need))
+        return false;
     for (size_t i = 0; i < len; i++) {
         out.push_back(hex[(data[i] >> 4) & 0xF]);
         out.push_back(hex[data[i] & 0xF]);
     }
-    return out;
+    return true;
+}
+
+static bool bytes_to_hex16(const uint8_t *data, size_t len, std::u16string &out)
+{
+    out.clear();
+    return append_bytes_hex16(out, data, len);
 }
 
 static bool compute_pubkey_token(const uint8_t *pubkey, size_t len, uint8_t tok[8])
@@ -2129,48 +2132,53 @@ public:
         return S_OK;
     }
 
-    std::u16string format_display_locked(DWORD flags) const
+    bool format_display_locked(DWORD flags, std::u16string &out) const
     {
-        std::u16string out = name_;
+        out.clear();
+        auto append_n = [&](const char16_t *s, size_t n) -> bool {
+            size_t need = 0;
+            if (__builtin_add_overflow(out.size(), n, &need) || !tt::try_str_reserve(out, need))
+                return false;
+            out.append(s, n);
+            return true;
+        };
+        auto append_s = [&](const std::u16string &s) -> bool { return append_n(s.data(), s.size()); };
+        auto append_lit = [&](const char16_t *s) -> bool { return append_n(s, std::char_traits<char16_t>::length(s)); };
+        if (!append_s(name_)) return false;
         if ((flags & ASM_DISPLAYF_VERSION_) && (ver_mask_ & 1)) {
-            out += u", Version=";
-            out += u16_from_uint(version_[0]);
+            if (!append_lit(u", Version=") || !append_s(u16_from_uint(version_[0]))) return false;
             for (int i = 1; i < 4 && (ver_mask_ & (1u << i)); i++) {
-                out.push_back(u'.');
-                out += u16_from_uint(version_[i]);
+                if (!append_lit(u".") || !append_s(u16_from_uint(version_[i]))) return false;
             }
         }
         if ((flags & ASM_DISPLAYF_CULTURE_) && has_culture_) {
-            out += u", Culture=";
-            out += culture_.empty() ? std::u16string(u"neutral") : culture_;
+            if (!append_lit(u", Culture=")) return false;
+            if (culture_.empty() ? !append_lit(u"neutral") : !append_s(culture_)) return false;
         }
         if (flags & ASM_DISPLAYF_PUBLIC_KEY_TOKEN_) {
             if (has_pubkey_token_) {
-                out += u", PublicKeyToken=";
-                out += bytes_to_hex16(pubkey_token_, 8);
+                if (!append_lit(u", PublicKeyToken=") || !append_bytes_hex16(out, pubkey_token_, 8)) return false;
             } else if (null_pubkey_token_) {
-                out += u", PublicKeyToken=null";
+                if (!append_lit(u", PublicKeyToken=null")) return false;
             }
         }
         if ((flags & ASM_DISPLAYF_PUBLIC_KEY_) && has_pubkey_) {
-            out += u", PublicKey=";
-            out += bytes_to_hex16(pubkey_.bytes(), pubkey_.size());
+            if (!append_lit(u", PublicKey=") || !append_bytes_hex16(out, pubkey_.bytes(), pubkey_.size())) return false;
         }
         if ((flags & ASM_DISPLAYF_CUSTOM_) && has_custom_) {
-            out += u", Custom=";
-            out += bytes_to_hex16(custom_.bytes(), custom_.size());
+            if (!append_lit(u", Custom=") || !append_bytes_hex16(out, custom_.bytes(), custom_.size())) return false;
         }
         if ((flags & ASM_DISPLAYF_RETARGET_) && has_retarget_ && retarget_) {
-            out += u", Retargetable=Yes";
+            if (!append_lit(u", Retargetable=Yes")) return false;
         }
         if ((flags & ASM_DISPLAYF_PROCESSORARCHITECTURE_) && pekind_ != peNone_) {
             const char16_t *cn = pekind_canonical_name(pekind_);
             if (!procarch_.empty() || cn) {
-                out += u", processorArchitecture=";
-                out += !procarch_.empty() ? procarch_ : std::u16string(cn);
+                if (!append_lit(u", processorArchitecture=")) return false;
+                if (!procarch_.empty() ? !append_s(procarch_) : !append_lit(cn)) return false;
             }
         }
-        return out;
+        return true;
     }
 
     HRESULT WINAPI GetDisplayName(WCHAR *szDisplayName, DWORD *pccDisplayName, DWORD dwDisplayFlags) override
@@ -2183,8 +2191,10 @@ public:
             return FUSION_E_INVALID_NAME_;
         }
         DWORD effective_flags = (dwDisplayFlags == 0) ? ASM_DISPLAYF_FULL_ : dwDisplayFlags;
-        std::u16string result = format_display_locked(effective_flags);
+        std::u16string result;
+        bool ok = format_display_locked(effective_flags, result);
         pthread_mutex_unlock(&lock_);
+        if (!ok) return E_OUTOFMEMORY;
 
         return write_u16_buf(szDisplayName, pccDisplayName, result);
     }
@@ -4117,7 +4127,13 @@ public:
         char ver_buf[64];
         snprintf(ver_buf, sizeof ver_buf, "%u.%u.%u.%u",
                  meta.version[0], meta.version[1], meta.version[2], meta.version[3]);
-        std::string tok_str = tt_u16_to_utf8(bytes_to_hex16(meta.pubkey_token, 8));
+        std::u16string tok_u16;
+        if (!bytes_to_hex16(meta.pubkey_token, 8, tok_u16)) {
+            close(main_src_fd);
+            free(unix_src);
+            return E_OUTOFMEMORY;
+        }
+        std::string tok_str = tt_u16_to_utf8(tok_u16);
         std::string subdir = (is_v4 ? "v4.0_" : "") + std::string(ver_buf) + "_" + meta.culture + "_" + tok_str;
         if (!is_safe_path_component(subdir)) {
             close(main_src_fd);

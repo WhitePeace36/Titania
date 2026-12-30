@@ -22,6 +22,8 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/rwlock.h"
 #include "util/random.h"
 #include "util/fnv1a.h"
@@ -588,7 +590,7 @@ struct Endpoint { Protseq ps; std::string protseq, name, path; int fd; };
  * RpcSsDontSerializeContext calls take shared (wait only for excl); users keeps SCtx alive until all in-flight
  * calls finish even if a concurrent call closes it (RCM-12). */
 enum CtxHold : uint8_t { HOLD_NONE = 0, HOLD_SHARED = 1, HOLD_EXCL = 2 };
-struct SCtx { NDR_SCONTEXT_ h; GUID uuid; void (WINAPI *rundown)(void *); bool registered; int excl; int shared; int users; pthread_t owner; };
+struct SCtx { NDR_SCONTEXT_ h; GUID uuid; void (WINAPI *rundown)(void *); bool registered; int excl; int shared; int users; pthread_t owner; bool retired = false; SCtx *next_retired = nullptr; };
 struct CallCtx { SCtx *s; CtxHold hold; bool released; };
 struct Assoc { DWORD pid; uint64_t id; Protseq ps; int conns = 0; std::unordered_map<GUID, SCtx *, GuidHash, GuidEq> ctxs; };
 struct ServerCall {
@@ -669,13 +671,76 @@ std::shared_ptr<Itf> find_itf_locked(const GUID &id, uint16_t vmaj, uint16_t vmi
     return nullptr;
 }
 
+static SCtx *g_retired_sctx = nullptr;
+static std::atomic<uint32_t> g_has_retired_sctx{ 0 };
+static void rpc_drain_retired_sctx(void)
+{
+    if (!g_has_retired_sctx.load(std::memory_order_acquire)) return;
+    SCtx *list = nullptr;
+    {
+        tt::ScopedLock l(srv_lock);
+        list = g_retired_sctx;
+        g_retired_sctx = nullptr;
+        g_has_retired_sctx.store(0u, std::memory_order_release);
+        for (SCtx *it = list; it; it = it->next_retired)
+            g_live_sctx.erase(&it->h);
+    }
+    while (list) {
+        SCtx *nx = list->next_retired;
+        delete list;
+        list = nx;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_rpc_sctx_drain_hook, rpc_drain_retired_sctx)
+
+static void undo_sctx_waiter(void *p)
+{
+    if (!p) return;
+    tt::PlainLock lk(srv_lock);
+    if (sctx_waiters > 0) --sctx_waiters;
+}
+static void undo_srv_waiter(void *p)
+{
+    if (!p) return;
+    __atomic_sub_fetch(&srv_waiters, 1, __ATOMIC_ACQ_REL);
+}
+static void undo_listen_waiter(void *p)
+{
+    uintptr_t flags = (uintptr_t)p;
+    if (!flags) return;
+    tt::PlainLock lk(srv_lock);
+    if (flags & 2u) __atomic_sub_fetch(&srv_waiters, 1, __ATOMIC_ACQ_REL);
+    if ((flags & 1u) && listen_waiters > 0) --listen_waiters;
+    if (stop_requested && listen_waiters == 0) {
+        listening = false;
+        stop_requested = false;
+        __atomic_store_n(&g_listen_state, 0u, __ATOMIC_RELEASE);
+    }
+    pthread_cond_broadcast(&srv_cond);
+}
+static void undo_sctx_lock_wait(void *p)
+{
+    SCtx *s = static_cast<SCtx *>(p);
+    if (!s) return;
+    tt::PlainLock lk(srv_lock);
+    if (sctx_waiters > 0) --sctx_waiters;
+    if (s->users > 0) --s->users;
+    if (!s->registered && s->users == 0 && !s->retired) {
+        s->retired = true;
+        s->next_retired = g_retired_sctx;
+        g_retired_sctx = s;
+        g_has_retired_sctx.store(1u, std::memory_order_release);
+        tt_retire_drain_mark(&g_rpc_sctx_drain_hook);
+    }
+}
+
 static bool sctx_drop_hold_locked(SCtx *s, CtxHold hold)
 {
     if (hold == HOLD_EXCL && s->excl > 0) --s->excl;
     else if (hold == HOLD_SHARED && s->shared > 0) --s->shared;
     if (s->users > 0) --s->users;
     if (hold != HOLD_NONE && sctx_waiters > 0) pthread_cond_broadcast(&srv_cond);
-    if (!s->registered && s->users == 0) {
+    if (!s->registered && s->users == 0 && !s->retired) {
         g_live_sctx.erase(&s->h);
         return true;
     }
@@ -691,7 +756,7 @@ static void sctx_release_call(ServerCall *call)
             for (CallCtx &e : call->ctxs) {
                 if (e.released) continue;
                 e.released = true;
-                if (g_live_sctx.find(&e.s->h) == g_live_sctx.end()) continue;
+                if (g_live_sctx.find(&e.s->h) == g_live_sctx.end() || e.s->retired) continue;
                 if (sctx_drop_hold_locked(e.s, e.hold)) to_del.push_back(e.s);
             }
         }
@@ -704,7 +769,7 @@ static void sctx_release_call(ServerCall *call)
             tt::ScopedLock l(srv_lock);
             if (e.released) continue;
             e.released = true;
-            if (g_live_sctx.find(&e.s->h) == g_live_sctx.end()) continue;
+            if (g_live_sctx.find(&e.s->h) == g_live_sctx.end() || e.s->retired) continue;
             if (sctx_drop_hold_locked(e.s, e.hold)) del = e.s;
         }
         delete del;
@@ -944,7 +1009,7 @@ DWORD WINAPI accept_thread(void *p)
         DWORD err = 0;
         HANDLE t = tt_thread_create_internal(tt_rpc_get_server_stack_size(), conn_thread, a, 0, nullptr, &err);
         if (!t) { close(fd); delete a; continue; }
-        tt_handle_close(t);
+        if (tt::Ref ho = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, ho.get());
     }
 }
 
@@ -1017,8 +1082,11 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in, const vo
     DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
     HANDLE t = tt_thread_create_internal(128 << 10, accept_thread, arg, 0, nullptr, &err);
     if (!t) { delete arg; close(fd); unlink(path.c_str()); return RPC_S_OUT_OF_MEMORY; }
-    tt_handle_close(t);
+    tt::Ref th_ref = tt::handle(t, TT_OBJ_THREAD);
     endpoints->push_back({ ps, std::move(ps_name), std::move(ep), std::move(path), fd });
+    l.unlock();
+    making.close();
+    if (th_ref) tt_handle_close_if(t, th_ref.get());
     tt_rpc_server_start();
     return 0;
 }
@@ -1523,6 +1591,7 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *sta
     (void)in;
     bool noserialize = (flags & 0x04u) || (!(flags & 0x02u) && g_dont_serialize_ctx.load(std::memory_order_acquire));
     pthread_t self = pthread_self();
+    tt::UnwindUndo wait_u(nullptr, undo_sctx_waiter, /*at_end=*/true);
     tt::ScopedLock l(srv_lock);
     for (;;) {   /* looked up again after every wait: the call that had it may have closed it */
         auto it = call->assoc->ctxs.find(g);
@@ -1533,7 +1602,9 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *sta
             if ((x->excl && !pthread_equal(x->owner, self)) || x->shared > own_sh) {
                 if (tt_process_only_exiter()) { *status = 1818u /* RPC_S_CALL_CANCELLED */; return nullptr; }
                 sctx_waiters++;
+                wait_u.held((void *)1);
                 tt_cond_wait_look(&srv_cond, &srv_lock);
+                wait_u.held(nullptr);
                 sctx_waiters--;
                 continue;
             }
@@ -1550,7 +1621,9 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *sta
             if (x->excl && !pthread_equal(x->owner, self)) {
                 if (tt_process_only_exiter()) { *status = 1818u /* RPC_S_CALL_CANCELLED */; return nullptr; }
                 sctx_waiters++;
+                wait_u.held((void *)1);
                 tt_cond_wait_look(&srv_cond, &srv_lock);
+                wait_u.held(nullptr);
                 sctx_waiters--;
                 continue;
             }
@@ -1593,7 +1666,7 @@ void tt_rpc_sctx_done(NDR_SCONTEXT_ *h)
     bool del = false;
     {
         tt::ScopedLock l(srv_lock);
-        if (g_live_sctx.find(h) == g_live_sctx.end()) return;
+        if (g_live_sctx.find(h) == g_live_sctx.end() || s->retired) return;
         CtxHold hold = HOLD_NONE;
         if (call) {
             bool found = false;
@@ -1623,7 +1696,7 @@ void tt_rpc_sctx_marshal(NDR_SCONTEXT_ *h, uint8_t *wire, void (WINAPI *rundown)
     bool del = false;
     {
         tt::ScopedLock l(srv_lock);
-        if (g_live_sctx.find(h) == g_live_sctx.end()) return;
+        if (g_live_sctx.find(h) == g_live_sctx.end() || s->retired) return;
         CtxHold hold = HOLD_NONE;
         if (call) {
             bool found = false;
@@ -2236,11 +2309,14 @@ static WINAPI LONG tt_RpcServerUnregisterIf(const RPC_INTERFACE_ *spec, const GU
     }
     if (!removed) return !spec ? 1716 /* RPC_S_UNKNOWN_MGR_TYPE */ : RPC_S_UNKNOWN_IF;
     if (wait) {
+        tt::UnwindUndo sw_u(nullptr, undo_srv_waiter, /*at_end=*/true);
         tt::ScopedLock l(srv_lock);
         __atomic_add_fetch(&srv_waiters, 1, __ATOMIC_SEQ_CST);
+        sw_u.held((void *)1);
         for (auto &calls : gone)
             while (__atomic_load_n(calls.get(), __ATOMIC_ACQUIRE) > 0 && !tt_process_only_exiter())
                 tt_cond_wait_look(&srv_cond, &srv_lock);
+        sw_u.end();
         __atomic_sub_fetch(&srv_waiters, 1, __ATOMIC_ACQ_REL);
     }
     return 0;
@@ -2255,6 +2331,7 @@ static WINAPI LONG tt_RpcServerUnregisterIfEx(const RPC_INTERFACE_ *spec, const 
 static WINAPI LONG tt_RpcServerListen(unsigned minthreads, unsigned maxcalls, unsigned dontwait)
 {
     if (!minthreads || !maxcalls || minthreads > maxcalls) return RPC_S_MAX_CALLS_TOO_SMALL_;
+    tt::UnwindUndo lw_u(nullptr, undo_listen_waiter, /*at_end=*/true);
     tt::ScopedLock l(srv_lock);
     if (!endpoints || endpoints->empty()) return RPC_S_NO_PROTSEQS_REGISTERED;
     /* stopped and nobody waits for the end: it listens again (inferred, RPCS-7); with a waiter that one ends it first */
@@ -2264,10 +2341,13 @@ static WINAPI LONG tt_RpcServerListen(unsigned minthreads, unsigned maxcalls, un
     __atomic_store_n(&g_listen_state, 1u, __ATOMIC_RELEASE);
     if (dontwait) return 0;
     listen_waiters++;
+    lw_u.held((void *)(uintptr_t)1u);
     while (!stop_requested && !tt_process_only_exiter()) tt_cond_wait_look(&srv_cond, &srv_lock);
     __atomic_add_fetch(&srv_waiters, 1, __ATOMIC_SEQ_CST);
+    lw_u.held((void *)(uintptr_t)3u);
     while (__atomic_load_n(&active_calls, __ATOMIC_ACQUIRE) > 0 && !tt_process_only_exiter())
         tt_cond_wait_look(&srv_cond, &srv_lock);
+    lw_u.end();
     __atomic_sub_fetch(&srv_waiters, 1, __ATOMIC_ACQ_REL);
     listen_waiters--;
     listening = false;
@@ -2289,13 +2369,17 @@ static WINAPI LONG tt_RpcMgmtStopServerListening(void *h)
 }
 static WINAPI LONG tt_RpcMgmtWaitServerListen(void)
 {
+    tt::UnwindUndo lw_u(nullptr, undo_listen_waiter, /*at_end=*/true);
     tt::ScopedLock l(srv_lock);
     if (!listening) return RPC_S_NOT_LISTENING;
     listen_waiters++;
+    lw_u.held((void *)(uintptr_t)1u);
     while (!stop_requested && listening && !tt_process_only_exiter()) tt_cond_wait_look(&srv_cond, &srv_lock);
     __atomic_add_fetch(&srv_waiters, 1, __ATOMIC_SEQ_CST);
+    lw_u.held((void *)(uintptr_t)3u);
     while (__atomic_load_n(&active_calls, __ATOMIC_ACQUIRE) > 0 && !tt_process_only_exiter())
         tt_cond_wait_look(&srv_cond, &srv_lock);
+    lw_u.end();
     __atomic_sub_fetch(&srv_waiters, 1, __ATOMIC_ACQ_REL);
     listen_waiters--;
     listening = false;
@@ -2443,6 +2527,7 @@ LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive)
     SCtx *del_sctx = nullptr;
     LONG rc = 0;
     {
+        tt::UnwindUndo wait_u(nullptr, undo_sctx_lock_wait, /*at_end=*/true);
         tt::ScopedLock l(srv_lock);
         SCtx *s = nullptr;
         for (size_t i = 0; i < c->ctxs.size(); i++) {
@@ -2462,8 +2547,10 @@ LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive)
             if (s->shared == 0 && sctx_waiters > 0) pthread_cond_broadcast(&srv_cond);
             s->users++;   /* pin s across unlocked cond_wait against sctx_release_call freeing it */
             sctx_waiters++;
+            wait_u.held(s);
             while ((s->shared > 0 || (s->excl > 0 && !pthread_equal(s->owner, self))) && !tt_process_only_exiter())
                 tt_cond_wait_look(&srv_cond, &srv_lock);
+            wait_u.end();
             sctx_waiters--;
             if (tt_process_only_exiter()) {
                 rc = 1818 /* RPC_S_CALL_CANCELLED */;

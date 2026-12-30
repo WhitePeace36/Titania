@@ -871,14 +871,10 @@ public:
             hr = tt_copy_in_stream<IStream_>(this, peer_raw ? peer_raw : this, cb, &rd64, &wr64);
         }
         if (!same && cb > 0) {
-            const size_t cap = cb < 2048u ? (size_t)cb : 2048u;
-            uint8_t *gbuf = (uint8_t *)tt_heap_alloc(cap, false);
-            if (!gbuf) return E_OUTOFMEMORY;
-            tt::UnwindUndo gbuf_undo(gbuf, [](void *q) { tt_heap_free(q); });
             uint8_t chunk[2048];
             while (rd64 < cb) {
                 uint64_t rem = cb - rd64;
-                ULONG want = rem > cap ? (ULONG)cap : (ULONG)rem;
+                ULONG want = rem > sizeof chunk ? (ULONG)sizeof chunk : (ULONG)rem;
                 ULONG got = 0;
                 {
                     tt::ScopedLock l(buf_->lock);
@@ -891,14 +887,11 @@ public:
                 }
                 if (!got) break;
                 rd64 += got;
-                if (!tt_probe_poke_copy(gbuf, chunk, got)) { hr = E_FAIL; break; }
-                ULONG wr = 0;
-                { tt::AppCall app; hr = dst->Write(gbuf, got, &wr); }
+                size_t wr = 0;
+                hr = tt_istream_write_exact(dst, chunk, got, &wr);
                 wr64 += wr;
                 if (hr < 0 || wr < got) break;
             }
-            gbuf_undo.end();
-            tt_heap_free(gbuf);
         }
         if (pcbRead) tt_probe_poke_copy(pcbRead, &rd64, sizeof rd64);
         if (pcbWritten) tt_probe_poke_copy(pcbWritten, &wr64, sizeof wr64);
@@ -1104,8 +1097,8 @@ public:
                 if (hr < 0) break;
                 if (!got) break;
                 tot_r += got;
-                ULONG wr = 0;
-                { tt::AppCall app; hr = dst->Write(gbuf, got, &wr); }
+                size_t wr = 0;
+                hr = tt_istream_write_exact(dst, gbuf, got, &wr);
                 tot_w += wr;
                 if (hr < 0) break;
             }
@@ -2614,7 +2607,7 @@ static HRESULT populate_package_from_stream(IStream_ *stream, OpcPartSetObj *par
         if ((uint64_t)cd_count * 46u > cd_size) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
 
         std::vector<ZipEntry> entries;
-        entries.reserve(cd_count);
+        if (!tt::try_vec_grow(entries, cd_count)) return E_OUTOFMEMORY;
         size_t off = cd_off;
         for (uint16_t i = 0; i < cd_count; i++) {
             if (off + 46 > (size_t)cd_off + cd_size) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
@@ -2630,7 +2623,9 @@ static HRESULT populate_package_from_stream(IStream_ *stream, OpcPartSetObj *par
             uint16_t clen      = tt_rd16_le(h + 32);
             uint32_t lfh_off   = tt_rd32_le(h + 42);
             if (off + 46 + nlen + elen + clen > (size_t)cd_off + cd_size) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
-            std::string name((const char *)h + 46, nlen);
+            std::string name;
+            if (!tt::try_str_reserve(name, nlen)) return E_OUTOFMEMORY;
+            name.assign((const char *)h + 46, nlen);
             off += 46 + nlen + elen + clen;
 
             if ((uint64_t)lfh_off + 30 > data.size()) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
@@ -2730,8 +2725,8 @@ static HRESULT populate_package_from_stream(IStream_ *stream, OpcPartSetObj *par
             if (e.raw.size() > 0) {
                 IStream_ *cst = nullptr;
                 hr = part->GetContentStream(&cst);
-                if (hr >= 0) {
-                    hr = cst->Write(e.raw.data(), (ULONG)e.raw.size(), nullptr);
+                if (hr >= 0 && cst) {
+                    hr = tt_istream_write_all(cst, e.raw.data(), e.raw.size());
                     cst->Release();
                 }
             }
@@ -3149,14 +3144,20 @@ public:
     HRESULT WINAPI GetSignaturePartName(IOpcPartUri **out) override
     {
         if (!probe_out(out)) return E_POINTER;
-        tt::ComBox<IOpcPartUri> snap;
+        tt::ComBoxNode<IOpcPartUri> *n = nullptr;
         {
             tt::ScopedLock l(lock_);
-            snap = sig_part_name_;
+            n = sig_part_name_.node();
+            if (n) n->pin();
         }
-        if (!snap) return S_OK;
-        if (!tt::com_addref_safe(snap.get())) return E_FAIL;
-        *out = snap.get();
+        if (!n) return S_OK;
+        tt::ComBoxPin<IOpcPartUri> snap(n);
+        IOpcPartUri *p = snap.get();
+        if (!tt::com_addref_safe(p)) return E_FAIL;
+        if (!tt_probe_poke_copy(out, &p, sizeof p)) {
+            tt::com_release_safe(p);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetSignaturePartName(IOpcPartUri *name) override
@@ -3183,6 +3184,21 @@ class OpcDigitalSignatureManagerObj final : public tt::Com<OpcDigitalSignatureMa
     {
         if (p) refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<T *>(x)); });
     }
+    static WCHAR *stage_wstr(tt::CallRefs &refs, const char16_t *s, size_t n)
+    {
+        size_t bytes = 0;
+        if (!tt::checked_mul(n + 1u, sizeof(WCHAR), &bytes)) return nullptr;
+        WCHAR *g = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+        if (!g) return nullptr;
+        if (n) memcpy(g, s, n * sizeof(WCHAR));
+        g[n] = 0;
+        refs.hold(g, tt_heap_free);
+        return g;
+    }
+    template <size_t N> static WCHAR *stage_lit(tt::CallRefs &refs, const char16_t (&lit)[N])
+    {
+        return stage_wstr(refs, lit, N - 1u);
+    }
 
     HRESULT find_origin_uri(IOpcPartUri **out)
     {
@@ -3194,8 +3210,10 @@ class OpcDigitalSignatureManagerObj final : public tt::Com<OpcDigitalSignatureMa
         tt::CallRefs refs;
         hold_safe(refs, rels);
         if (!tt_probe_com_slots(rels, { 8 })) return E_FAIL;
+        WCHAR *g_origin_rel = stage_lit(refs, kSigOriginRelType);
+        if (!g_origin_rel) return E_OUTOFMEMORY;
         IOpcRelationshipEnumerator *en = nullptr;
-        { tt::AppCall app; hr = rels->GetEnumeratorForType((const WCHAR *)kSigOriginRelType, &en); }
+        { tt::AppCall app; hr = rels->GetEnumeratorForType(g_origin_rel, &en); }
         if (hr < 0 || !en) return hr;
         hold_safe(refs, en);
         if (!tt_probe_com_slots(en, { 3, 5 })) return E_FAIL;
@@ -3231,7 +3249,7 @@ class OpcDigitalSignatureManagerObj final : public tt::Com<OpcDigitalSignatureMa
         tt::CallRefs refs;
         hold_safe(refs, st);
         if (!tt_probe_com_slots(st, { 3, 5 })) return E_FAIL;
-        { tt::AppCall app; st->Seek(0, 0, nullptr); }
+        (void)tt_istream_seek(st, 0, 0);
         UnwindBox<tt::TryBuf> raw;
         if (!raw) return E_OUTOFMEMORY;
         hr = read_stream_all(st, *raw);
@@ -3336,8 +3354,10 @@ public:
                 if (hr == S_OK && orels) {
                     hold_safe(refs, orels);
                     if (!tt_probe_com_slots(orels, { 8 })) return E_FAIL;
+                    WCHAR *g_sig_rel = stage_lit(refs, kSigRelType);
+                    if (!g_sig_rel) return E_OUTOFMEMORY;
                     IOpcRelationshipEnumerator *en = nullptr;
-                    { tt::AppCall app; hr = orels->GetEnumeratorForType((const WCHAR *)kSigRelType, &en); }
+                    { tt::AppCall app; hr = orels->GetEnumeratorForType(g_sig_rel, &en); }
                     if (hr == S_OK && en) {
                         hold_safe(refs, en);
                         if (!tt_probe_com_slots(en, { 3, 5 })) return E_FAIL;
@@ -3408,8 +3428,10 @@ public:
         if (hr < 0 || !orels) return hr;
         hold_safe(refs, orels);
         if (!tt_probe_com_slots(orels, { 5, 8 })) return E_FAIL;
+        WCHAR *g_sig_rel = stage_lit(refs, kSigRelType);
+        if (!g_sig_rel) return E_OUTOFMEMORY;
         IOpcRelationshipEnumerator *en = nullptr;
-        { tt::AppCall app; hr = orels->GetEnumeratorForType((const WCHAR *)kSigRelType, &en); }
+        { tt::AppCall app; hr = orels->GetEnumeratorForType(g_sig_rel, &en); }
         if (hr < 0 || !en) return hr;
         hold_safe(refs, en);
         if (!tt_probe_com_slots(en, { 3, 5 })) return E_FAIL;
@@ -3447,8 +3469,10 @@ public:
             }
         }
         if (!match_id->empty()) {
+            WCHAR *g_match = stage_wstr(refs, match_id->data(), match_id->size());
+            if (!g_match) return E_OUTOFMEMORY;
             tt::AppCall app;
-            orels->DeleteRelationship((const WCHAR *)match_id->c_str());
+            orels->DeleteRelationship(g_match);
         }
         BOOL exists = FALSE;
         { tt::AppCall app; hr = ps->PartExists(signaturePartName, &exists); }
@@ -3576,8 +3600,10 @@ public:
             BOOL oex = FALSE;
             { tt::AppCall app; hr = ps->PartExists(origin_uri, &oex); }
             if (hr >= 0 && !oex) {
+                WCHAR *g_origin_ct = stage_lit(refs, kSigOriginContentType);
+                if (!g_origin_ct) return E_OUTOFMEMORY;
                 IOpcPart *op = nullptr;
-                { tt::AppCall app; hr = ps->CreatePart(origin_uri, (const WCHAR *)kSigOriginContentType, OPC_COMPRESSION_NORMAL_, &op); }
+                { tt::AppCall app; hr = ps->CreatePart(origin_uri, g_origin_ct, OPC_COMPRESSION_NORMAL_, &op); }
                 if (op) tt::com_release_safe(op);
                 if (hr < 0) return hr;
             }
@@ -3586,8 +3612,10 @@ public:
             if (hr < 0 || !prels) return hr;
             hold_safe(refs, prels);
             if (!tt_probe_com_slots(prels, { 4 })) return E_FAIL;
+            WCHAR *g_origin_rel = stage_lit(refs, kSigOriginRelType);
+            if (!g_origin_rel) return E_OUTOFMEMORY;
             IOpcRelationship *orel = nullptr;
-            { tt::AppCall app; hr = prels->CreateRelationship(nullptr, (const WCHAR *)kSigOriginRelType, origin_uri, OPC_URI_TARGET_MODE_INTERNAL_, &orel); }
+            { tt::AppCall app; hr = prels->CreateRelationship(nullptr, g_origin_rel, origin_uri, OPC_URI_TARGET_MODE_INTERNAL_, &orel); }
             if (orel) tt::com_release_safe(orel);
             if (hr < 0) return hr;
         } else {
@@ -3613,8 +3641,10 @@ public:
         BOOL sex = FALSE;
         { tt::AppCall app; ps->PartExists(sig_uri, &sex); }
         if (sex) { tt::AppCall app; ps->DeletePart(sig_uri); }
+        WCHAR *g_sig_xml_ct = stage_lit(refs, kSigXmlContentType);
+        if (!g_sig_xml_ct) return E_OUTOFMEMORY;
         IOpcPart *sig_part = nullptr;
-        { tt::AppCall app; hr = ps->CreatePart(sig_uri, (const WCHAR *)kSigXmlContentType, OPC_COMPRESSION_NORMAL_, &sig_part); }
+        { tt::AppCall app; hr = ps->CreatePart(sig_uri, g_sig_xml_ct, OPC_COMPRESSION_NORMAL_, &sig_part); }
         if (hr < 0 || !sig_part) return hr;
         hold_safe(refs, sig_part);
         if (!tt_probe_com_slots(sig_part, { 4 })) return E_FAIL;
@@ -3623,7 +3653,7 @@ public:
         if (hr < 0 || !cst) return hr;
         hold_safe(refs, cst);
         if (!tt_probe_com_slots(cst, { 4 })) return E_FAIL;
-        { tt::AppCall app; hr = cst->Write(bufs->xml.data(), (ULONG)bufs->xml.size(), nullptr); }
+        hr = tt_istream_write_all(cst, bufs->xml.data(), bufs->xml.size());
         if (hr < 0) return hr;
 
         IOpcRelationshipSet *orels = nullptr;
@@ -3631,9 +3661,11 @@ public:
         if (hr < 0 || !orels) return hr;
         hold_safe(refs, orels);
         if (!tt_probe_com_slots(orels, { 4, 8 })) return E_FAIL;
+        WCHAR *g_sig_rel = stage_lit(refs, kSigRelType);
+        if (!g_sig_rel) return E_OUTOFMEMORY;
         bool has_sig_rel = false;
         IOpcRelationshipEnumerator *ren = nullptr;
-        if (({ tt::AppCall app; hr = orels->GetEnumeratorForType((const WCHAR *)kSigRelType, &ren); }), hr == S_OK && ren) {
+        if (({ tt::AppCall app; hr = orels->GetEnumeratorForType(g_sig_rel, &ren); }), hr == S_OK && ren) {
             tt::CallRefs erefs;
             hold_safe(erefs, ren);
             if (!tt_probe_com_slots(ren, { 3, 5 })) return E_FAIL;
@@ -3663,7 +3695,7 @@ public:
         }
         if (!has_sig_rel) {
             IOpcRelationship *srel = nullptr;
-            { tt::AppCall app; hr = orels->CreateRelationship(nullptr, (const WCHAR *)kSigRelType, sig_uri, OPC_URI_TARGET_MODE_INTERNAL_, &srel); }
+            { tt::AppCall app; hr = orels->CreateRelationship(nullptr, g_sig_rel, sig_uri, OPC_URI_TARGET_MODE_INTERNAL_, &srel); }
             if (srel) tt::com_release_safe(srel);
             if (hr < 0) return hr;
         }
@@ -3714,8 +3746,8 @@ public:
         hold_safe(refs, cst);
         if (!tt_probe_com_slots(cst, { 4, 5, 6 })) return E_FAIL;
         { tt::AppCall app; hr = cst->SetSize(0); }
-        if (hr >= 0) { tt::AppCall app; hr = cst->Seek(0, 0, nullptr); }
-        if (hr >= 0 && count) { tt::AppCall app; hr = cst->Write(xml->data(), count, nullptr); }
+        if (hr >= 0) hr = tt_istream_seek(cst, 0, 0);
+        if (hr >= 0 && count) hr = tt_istream_write_all(cst, xml->data(), count);
         if (hr < 0) return hr;
         if (digitalSignature) {
             auto *so = OpcDigitalSignatureObj::create(signaturePartName, *xml);

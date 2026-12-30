@@ -9062,20 +9062,7 @@ public:
 };
 
 class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
-    struct UnkBox {
-        LONG refs = 1;
-        tt::IUnknown *p = nullptr;
-        explicit UnkBox(tt::IUnknown *u) : p(u) {}
-        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
-        void unpin()
-        {
-            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                tt::IUnknown *u = p;
-                delete this;
-                tt::com_release_safe(u);
-            }
-        }
-    };
+    using UnkNode = tt::ComBoxNode<tt::IUnknown>;
     class ConstructionTearOff final : public ADOConnectionConstruction15_ {
         ADOConnectionObj *owner_;
     public:
@@ -9087,24 +9074,20 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
         {
             if (!ppDSO || !tt_mem_writable(ppDSO, sizeof(void *))) return E_POINTER;
             *ppDSO = nullptr;
-            UnkBox *snap = nullptr;
+            UnkNode *snap = nullptr;
             pthread_mutex_lock(&owner_->mu_);
             snap = owner_->dso_;
             if (snap) snap->pin();
             pthread_mutex_unlock(&owner_->mu_);
             if (snap) {
-                tt::UnwindUndo su(snap, [](void *p) { static_cast<UnkBox *>(p)->unpin(); });
-                bool poke_ok = true;
-                if (snap->p) {
-                    { tt::AppCall app; snap->p->AddRef(); }
-                    if (!p4_poke(ppDSO, snap->p)) {
-                        tt::com_release_safe(snap->p);
-                        poke_ok = false;
+                tt::ComBoxPin<tt::IUnknown> pin(snap);
+                if (pin) {
+                    { tt::AppCall app; pin->AddRef(); }
+                    if (!p4_poke(ppDSO, pin.get())) {
+                        tt::com_release_safe(pin.get());
+                        return E_POINTER;
                     }
                 }
-                su.end();
-                snap->unpin();
-                if (!poke_ok) return E_POINTER;
             }
             return S_OK;
         }
@@ -9112,24 +9095,20 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
         {
             if (!ppSession || !tt_mem_writable(ppSession, sizeof(void *))) return E_POINTER;
             *ppSession = nullptr;
-            UnkBox *snap = nullptr;
+            UnkNode *snap = nullptr;
             pthread_mutex_lock(&owner_->mu_);
             snap = owner_->session_;
             if (snap) snap->pin();
             pthread_mutex_unlock(&owner_->mu_);
             if (snap) {
-                tt::UnwindUndo su(snap, [](void *p) { static_cast<UnkBox *>(p)->unpin(); });
-                bool poke_ok = true;
-                if (snap->p) {
-                    { tt::AppCall app; snap->p->AddRef(); }
-                    if (!p4_poke(ppSession, snap->p)) {
-                        tt::com_release_safe(snap->p);
-                        poke_ok = false;
+                tt::ComBoxPin<tt::IUnknown> pin(snap);
+                if (pin) {
+                    { tt::AppCall app; pin->AddRef(); }
+                    if (!p4_poke(ppSession, pin.get())) {
+                        tt::com_release_safe(pin.get());
+                        return E_POINTER;
                     }
                 }
-                su.end();
-                snap->unpin();
-                if (!poke_ok) return E_POINTER;
             }
             return S_OK;
         }
@@ -9138,20 +9117,18 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
             SelfPin pin(owner_);
             if (pDSO && !tt_probe_com_slots(pDSO, {})) return E_INVALIDARG;
             if (pSession && !tt_probe_com_slots(pSession, {})) return E_INVALIDARG;
-            UnkBox *nd = nullptr, *ns = nullptr;
-            tt::UnwindUndo nd_undo(nullptr, [](void *p) { if (p) static_cast<UnkBox *>(p)->unpin(); });
-            tt::UnwindUndo ns_undo(nullptr, [](void *p) { if (p) static_cast<UnkBox *>(p)->unpin(); });
+            tt::ComBoxPin<tt::IUnknown> nd, ns;
             if (pDSO) {
                 { tt::AppCall app; pDSO->AddRef(); }
-                nd = new (std::nothrow) UnkBox(pDSO);
-                if (!nd) { tt::com_release_safe(pDSO); return E_OUTOFMEMORY; }
-                nd_undo.held(nd);
+                UnkNode *n = UnkNode::adopt(pDSO);
+                if (!n) return E_OUTOFMEMORY;
+                nd.set(n);
             }
             if (pSession) {
                 { tt::AppCall app; pSession->AddRef(); }
-                ns = new (std::nothrow) UnkBox(pSession);
-                if (!ns) { tt::com_release_safe(pSession); nd_undo.end(); if (nd) nd->unpin(); return E_OUTOFMEMORY; }
-                ns_undo.held(ns);
+                UnkNode *n = UnkNode::adopt(pSession);
+                if (!n) return E_OUTOFMEMORY;
+                ns.set(n);
             }
             if (pSession) {
                 IUnknown *tmp = nullptr;
@@ -9169,7 +9146,7 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
                 pthread_mutex_unlock(&owner_->mu_);
                 IDBProperties_ *dbp = qi_guest<IDBProperties_>(pDSO, IID_IDBProperties_, {3, 5});
                 if (dbp) {
-                    tt::UnwindUndo dbp_undo(dbp, [](void *p) { tt::com_release_safe(static_cast<IDBProperties_ *>(p)); });
+                    tt::UnwindUndo dbp_undo(dbp, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<IDBProperties_ *>(p)); });
                     struct WrapPropStage {
                         DWORD pid;
                         DBPROPIDSET_ idset;
@@ -9225,14 +9202,12 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
                     tt::com_release_safe(dbp);
                 }
             }
-            UnkBox *old_d = nullptr, *old_s = nullptr;
+            UnkNode *old_d = nullptr, *old_s = nullptr;
             pthread_mutex_lock(&owner_->mu_);
-            ns_undo.end();
-            nd_undo.end();
             old_d = owner_->dso_;
             old_s = owner_->session_;
-            owner_->dso_ = nd;
-            owner_->session_ = ns;
+            owner_->dso_ = nd.detach();
+            owner_->session_ = ns.detach();
             owner_->state_ = 1; /* adStateOpen */
             pthread_mutex_unlock(&owner_->mu_);
             if (old_d) old_d->unpin();
@@ -9278,7 +9253,7 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
     LONG mode_ = 0;
     LONG state_ = 0; /* adStateClosed */
     LONG tx_level_ = 0;
-    UnkBox *dso_ = nullptr, *session_ = nullptr;
+    UnkNode *dso_ = nullptr, *session_ = nullptr;
     ConstructionTearOff constr_{ this };
     SingleCPCTearOff<ADOConnectionObj> cpc_{ this, DIID_ConnectionEvents_, &IID_ConnectionEventsVt_ };
     SimpleSupportErrorInfoTearOff<ADOConnectionObj> sei_{ this };
@@ -9357,7 +9332,7 @@ public:
     HRESULT WINAPI get_Version(BSTR *s) override { return copy_bstr_out(u"6.1", s); }
     HRESULT WINAPI Close() override
     {
-        UnkBox *old_d = nullptr, *old_s = nullptr;
+        UnkNode *old_d = nullptr, *old_s = nullptr;
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
         state_ = 0;

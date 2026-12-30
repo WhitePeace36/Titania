@@ -459,7 +459,7 @@ public:
     ustr path;
     WORD anti = 0;   /* leading ".." components carried as a count */
     DWORD ansi_len = 0;   /* cached ANSI byte length incl. NUL once serialized (Win11 CFileMoniker::GetSizeMax) */
-    HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = CLSID_FileMoniker; return S_OK; }
+    HRESULT WINAPI GetClassID(GUID *c) override { if (!c || !tt_mem_writable(c, sizeof(*c)) || !tt_poke_copy(c, &CLSID_FileMoniker, sizeof(*c))) return E_POINTER; return S_OK; }
     HRESULT WINAPI GetSizeMax(ULONGLONG *n) override
     {
         if (!n) return E_POINTER;
@@ -510,8 +510,8 @@ public:
         /* All guest IStream AppCalls finished; safe to assign C++ members */
         ustr p;
         if (has_uni) {
-            if (ls->uni.size()) {
-                size_t wlen = ls->uni.size() / 2;
+            size_t wlen = ls->uni.size() / 2;
+            if (wlen) {
                 if (!tt::try_str_reset_resize(p, wlen)) return E_OUTOFMEMORY;
                 memcpy(p.data(), ls->uni.data(), wlen * 2);
             }
@@ -839,7 +839,7 @@ public:
     static const GUID &cls() { return CLSID_ItemMoniker; }
     ustr delim, item;
     bool has_delim = true, has_item = true;
-    HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = CLSID_ItemMoniker; return S_OK; }
+    HRESULT WINAPI GetClassID(GUID *c) override { if (!c || !tt_mem_writable(c, sizeof(*c)) || !tt_poke_copy(c, &CLSID_ItemMoniker, sizeof(*c))) return E_POINTER; return S_OK; }
     HRESULT WINAPI Load(void *stm) override
     {
         IStream *s = (IStream *)stm;
@@ -1115,7 +1115,7 @@ class AntiMoniker final : public MonikerBase<AntiMoniker> {
 public:
     static const GUID &cls() { return CLSID_AntiMoniker; }
     DWORD count = 1;
-    HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = CLSID_AntiMoniker; return S_OK; }
+    HRESULT WINAPI GetClassID(GUID *c) override { if (!c || !tt_mem_writable(c, sizeof(*c)) || !tt_poke_copy(c, &CLSID_AntiMoniker, sizeof(*c))) return E_POINTER; return S_OK; }
     HRESULT WINAPI Load(void *stm) override
     {
         DWORD n;
@@ -1319,7 +1319,7 @@ public:
         delete self;
     }
     void destroy_self() { destroy(this); }
-    HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = CLSID_CompositeMoniker; return S_OK; }
+    HRESULT WINAPI GetClassID(GUID *c) override { if (!c || !tt_mem_writable(c, sizeof(*c)) || !tt_poke_copy(c, &CLSID_CompositeMoniker, sizeof(*c))) return E_POINTER; return S_OK; }
     static void drain_moniker_vec(void *p)
     {
         auto *v = static_cast<std::vector<IMoniker *> *>(p);
