@@ -33,6 +33,9 @@
 #include <utility>
 #include <vector>
 
+template <class T>
+[[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
+
 extern HRESULT tt_VariantChangeType(VARIANT *dst, const VARIANT *src, USHORT flags, VARTYPE vt);
 
 bool tt_is_script_dispatch(const void *p);
@@ -1800,7 +1803,7 @@ public:
 
 static DomNode *create_node_locked(const std::shared_ptr<DomTree> &tree, DomNodeType type,
                                    const std::u16string &name, const std::u16string &data = {});
-static void destroy_node_iterative(DomNode *root);
+[[gnu::noinline, gnu::cold]] static void WINAPI destroy_node_iterative(DomNode *root);
 static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, DomNode *parent,
                                           const std::u16string &html, bool full_document,
                                           std::vector<DomNode *> *deferred_drop = nullptr);
@@ -2056,7 +2059,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) tt_com_delete_ms(this);
         return (ULONG)r;
     }
 
@@ -5834,7 +5837,7 @@ static DomNode *create_node_locked(const std::shared_ptr<DomTree> &tree, DomNode
     return n;
 }
 
-static void destroy_node_iterative(DomNode *root)
+[[gnu::noinline, gnu::cold]] static void WINAPI destroy_node_iterative(DomNode *root)
 {
     if (!root) return;
     std::vector<DomNode *> work;
@@ -6808,11 +6811,12 @@ public:
         if (giid == IID_IUnknown || giid == IID_IEnumVARIANT_d) { AddRef(); *ppv = static_cast<IEnumVARIANT_d *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DomEnumVariant *p) { delete p; }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) destroy_cold(this);
         return (ULONG)r;
     }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *fetched) override
@@ -6898,10 +6902,11 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DomChildrenCollection *p) { delete p; }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) destroy_cold(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
@@ -7580,10 +7585,11 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DomElemCollection *p) { delete p; }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) destroy_cold(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
@@ -7996,10 +8002,11 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DomAttrCollection *p) { delete p; }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) destroy_cold(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
@@ -8239,7 +8246,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLRect_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
@@ -8273,7 +8280,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLRectCollection_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
@@ -8434,7 +8441,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLDOMImpl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
@@ -8536,7 +8543,8 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DomRangeObj *p) { delete p; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLDOMRange_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
@@ -9182,7 +9190,8 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(HtmlTxtRangeObj *p) { delete p; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLTxtRange_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
@@ -9698,7 +9707,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLSelectionObject_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
@@ -12948,7 +12957,8 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(StaticNodeListObj *p) { delete p; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispDOMChildrenColl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
@@ -13218,7 +13228,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetRule_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
@@ -13251,7 +13261,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetRules_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
@@ -13324,7 +13334,8 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(HtmlStyleSheetObj *p) { delete p; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheet_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
@@ -13369,7 +13380,8 @@ public:
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+        [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(ImportColObj *p) { delete p; }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
         HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetsCol_d, t) : (HRESULT)0x8002000Bu; }
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
@@ -13626,7 +13638,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetsCol_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }

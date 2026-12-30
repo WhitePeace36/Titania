@@ -23149,3 +23149,16 @@ tests/test_h46_p1_apc01_05_07_1440.c  ^test_h46_p1_apc01_05_07_1440\b
 src/security_objects.cpp              ^test_h47_p1_secobj_tests_1440\b
 src/security_sd.cpp                   ^test_h47_p1_secobj_tests_1440\b
 tests/test_h47_p1_secobj_tests_1440.c ^test_h47_p1_secobj_tests_1440\b
+# test_h44_p1_prf04_rel_w1_1440: H44-PRF-04 W1 cold WINAPI COM/WinRT Release() deleters across 11 TUs + windows_storage GetIids/GetTrustLevel
+src/winrt_classes_ext.cpp             ^test_h44_p1_prf04_rel_w1_1440\b
+src/p2_launcher_ui_classes.cpp        ^test_h44_p1_prf04_rel_w1_1440\b
+src/mshtml_location.cpp               ^test_h44_p1_prf04_rel_w1_1440\b
+src/windows_storage.cpp               ^test_h44_p1_prf04_rel_w1_1440\b
+src/p123_com_classes.cpp              ^test_h44_p1_prf04_rel_w1_1440\b
+src/propsys.cpp                       ^test_h44_p1_prf04_rel_w1_1440\b
+src/p4_satellites.cpp                 ^test_h44_p1_prf04_rel_w1_1440\b
+src/mf_dxva_ifaces.cpp                ^test_h44_p1_prf04_rel_w1_1440\b
+src/mshtml_dom.cpp                    ^test_h44_p1_prf04_rel_w1_1440\b
+src/combase_winrt_co_ext.cpp          ^test_h44_p1_prf04_rel_w1_1440\b
+src/dmusic.cpp                        ^test_h44_p1_prf04_rel_w1_1440\b
+tests/test_h44_p1_prf04_rel_w1_1440.c ^test_h44_p1_prf04_rel_w1_1440\b

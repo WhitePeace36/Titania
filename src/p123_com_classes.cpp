@@ -82,6 +82,9 @@ std::shared_ptr<T> try_shared(Args &&...args) noexcept {
 #include <unordered_map>
 #include <vector>
 
+template <class T>
+[[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
+
 extern void tt_com_register_progid(const char *progid, const GUID *clsid);
 extern void tt_com_register_class_object(const GUID *clsid, tt_com_factory get_obj);
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
@@ -763,7 +766,7 @@ public:
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_ITypeComp_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI Bind(WCHAR *szName, ULONG lHashVal, WORD wFlags, ITypeInfo **ppTInfo, int *pDescKind, BINDPTR *pBindPtr) override;
     HRESULT WINAPI BindType(WCHAR *szName, ULONG lHashVal, ITypeInfo **ppTInfo, ITypeComp **ppTComp) override
     {
@@ -795,7 +798,7 @@ public:
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_ITypeInfo_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeAttr(TYPEATTR **ppTypeAttr) override
     {
         if (!ppTypeAttr || !tt_mem_writable(ppTypeAttr, sizeof(void *))) return E_POINTER;
@@ -1209,7 +1212,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     static void drain_var_vec_elems(std::vector<VARIANT> &v)
@@ -1382,7 +1385,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI CreateDirectDraw(GUID *pGUID, HWND hWnd, DWORD dwCoopLevelFlags,
@@ -1675,7 +1678,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
 
@@ -2731,7 +2734,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI Initialize(void *pvUserContext, void *pfn, DWORD dwFlags) override
@@ -2988,7 +2991,7 @@ public:
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_IXMLAttribute_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override
     {
@@ -3184,7 +3187,7 @@ public:
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IEnumVARIANT_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pFetched) override;
     HRESULT WINAPI Skip(ULONG celt) override
     {
@@ -3249,7 +3252,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     static const DispNameEntry *col_names(size_t *n)
@@ -3425,7 +3428,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override
@@ -3694,7 +3697,7 @@ public:
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_IXMLElementCollection_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
     static const DispNameEntry *attr_col_names(size_t *n)
     {
         static const DispNameEntry kNames[] = { { "length", 1 }, { "item", 0 } };
@@ -4444,7 +4447,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
 
@@ -4758,7 +4761,7 @@ public:
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IEnumVARIANT_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pFetched) override
     {
         if (pFetched && !tt_mem_writable(pFetched, sizeof(ULONG))) return E_POINTER;
@@ -4844,7 +4847,7 @@ public:
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
     static const DispNameEntry *strlist_names(size_t *n)
     {
         static const DispNameEntry kNames[] = { { "Item", 0 }, { "Count", 1 }, { "_NewEnum", -4 } };
@@ -4919,7 +4922,7 @@ public:
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
     static const DispNameEntry *rec_names(size_t *n)
     {
         static const DispNameEntry kNames[] = {
@@ -5081,7 +5084,7 @@ public:
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
     static const DispNameEntry *suminfo_names(size_t *n)
     {
         static const DispNameEntry kNames[] = { { "Property", 1 }, { "PropertyCount", 2 }, { "Persist", 3 } };
@@ -5216,7 +5219,7 @@ public:
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
     static const DispNameEntry *view_names(size_t *n)
     {
         static const DispNameEntry kNames[] = {
@@ -5310,7 +5313,7 @@ public:
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
     static const DispNameEntry *db_names(size_t *n)
     {
         static const DispNameEntry kNames[] = {
@@ -5412,7 +5415,7 @@ public:
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
     static const DispNameEntry *sess_names(size_t *n)
     {
         static const DispNameEntry kNames[] = {
@@ -5763,7 +5766,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     static const DispNameEntry *installer_names(size_t *n)
@@ -6128,7 +6131,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
 };
@@ -6183,7 +6186,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     static const DispNameEntry *dn_bin_names(size_t *n)
@@ -6310,7 +6313,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     static const DispNameEntry *dn_str_names(size_t *n)
@@ -6526,7 +6529,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     static const DispNameEntry *pathname_names(size_t *n)
@@ -6895,7 +6898,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     static const DispNameEntry *adsys_names(size_t *n)
@@ -7310,7 +7313,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override
@@ -7390,7 +7393,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI ParseDisplayName(IUnknown *, WCHAR *pszDisplayName, ULONG *pchEaten, void **ppmkOut) override
@@ -7562,7 +7565,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override { return inner_->GetUnmarshalClass(iid, pv, ctx, pvctx, flags, clsid); }
     HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override { return inner_->GetMarshalSizeMax(iid, pv, ctx, pvctx, flags, size); }
     HRESULT WINAPI MarshalInterface(void *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override { return inner_->MarshalInterface(st, iid, pv, ctx, pvctx, flags); }
@@ -7713,7 +7716,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetClassID(GUID *pClassID) override
@@ -8608,7 +8611,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI SetClientSite(IUnknown *s) override
@@ -8786,7 +8789,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI CreateProxy(IUnknown *pUnkOuter, const GUID &riid, void **ppProxy, void **ppv) override
@@ -8883,7 +8886,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI AllocResource(DWORD_PTR typeid_, DWORD_PTR *resid) override
@@ -9103,20 +9106,29 @@ public:
     }
     void grab_ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] static ULONG WINAPI release_last_cold(DispenserManagerObj *p)
     {
         bool dead = false;
         ULONG r = 0;
         {
             tt::ScopedLock lk(g_dm_singleton_mu);
-            r = (ULONG)__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            r = (ULONG)__atomic_sub_fetch(&p->refs_, 1, __ATOMIC_ACQ_REL);
             if (!r) {
-                if (g_dm_singleton == this) g_dm_singleton = nullptr;
+                if (g_dm_singleton == p) g_dm_singleton = nullptr;
                 dead = true;
             }
         }
-        if (dead) delete this;
+        if (dead) delete p;
         return r;
+    }
+    ULONG WINAPI Release() override
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 1) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return (ULONG)(cur - 1);
+        }
+        return release_last_cold(this);
     }
     HRESULT WINAPI RegisterDispenser(IDispenserDriver_ *driver, const WCHAR *name, IHolder_ **dispenser) override
     {
@@ -9265,7 +9277,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetClassID(GUID *pClassID) override
@@ -9543,7 +9555,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI CreateInstance(IUnknown *outer, const GUID &iid, void **out) override
@@ -9629,7 +9641,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     static const DispNameEntry *shprop_names(size_t *n)
@@ -9718,7 +9730,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     static const DispNameEntry *shgrp_names(size_t *n)
@@ -9925,20 +9937,29 @@ public:
     }
     void grab_ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] static ULONG WINAPI release_last_cold(SharedPropertyGroupManagerObj *p)
     {
         bool dead = false;
         ULONG r = 0;
         {
             tt::ScopedLock lk(g_spm_singleton_mu);
-            r = (ULONG)__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            r = (ULONG)__atomic_sub_fetch(&p->refs_, 1, __ATOMIC_ACQ_REL);
             if (!r) {
-                if (g_spm_singleton == this) g_spm_singleton = nullptr;
+                if (g_spm_singleton == p) g_spm_singleton = nullptr;
                 dead = true;
             }
         }
-        if (dead) delete this;
+        if (dead) delete p;
         return r;
+    }
+    ULONG WINAPI Release() override
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 1) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return (ULONG)(cur - 1);
+        }
+        return release_last_cold(this);
     }
     static const DispNameEntry *shmgr_names(size_t *n)
     {
@@ -10376,7 +10397,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI SetClientSite(IUnknown *s) override

@@ -42,6 +42,9 @@
 #include <vector>
 #include <new>
 
+template <class T>
+[[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
+
 #ifndef SUCCEEDED
 #define SUCCEEDED(hr) (((HRESULT)(hr)) >= 0)
 #endif
@@ -189,9 +192,9 @@ static std::u16string ws_content_type_for_path(const std::u16string &path)
     return u"application/octet-stream";
 }
 
-static HRESULT ws_get_trust_level(int *l)
+static HRESULT WINAPI ws_get_trust_level(int *l)
 {
-    int z = 0;
+    static const int z = 0;
     if (!l || !tt_mem_writable(l, sizeof(*l)) || !tt_probe_poke_copy(l, &z, sizeof(z))) return E_POINTER;
     return S_OK;
 }
@@ -504,7 +507,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     ULONG WINAPI Release() override
     {
         ULONG r = --ref;
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return r;
     }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.Streams.RandomAccessStreamWithContentType",
@@ -605,7 +608,7 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.Streams.InMemoryRandomAccessStream",
                            &IID_IRandomAccessStream, &IID_IInputStream, &IID_IOutputStream, &IID_IClosable)
     HRESULT WINAPI get_Size(uint64_t *v) override
@@ -744,7 +747,7 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     ULONG WINAPI Release() override
     {
         ULONG r = --ref;
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return r;
     }
     WS_INSPECTABLE_METHODS(cls_name, &op_iid, &IID_IAsyncInfo)
@@ -903,7 +906,7 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Foundation.IAsyncAction", &IID_IAsyncAction_ws, &IID_IAsyncInfo)
     HRESULT WINAPI put_Completed(IAsyncOpCompletedHandler_ *h) override
     {
@@ -984,7 +987,7 @@ struct BasicPropertiesObj final : IBasicProperties_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.FileProperties.BasicProperties", &IID_IBasicProperties_ws)
     HRESULT WINAPI get_Size(uint64_t *v) override
     {
@@ -1289,7 +1292,7 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
     ULONG WINAPI Release() override
     {
         ULONG r = --ref;
-        if (!r) delete this;
+        if (!r) tt_com_delete_ms(this);
         return r;
     }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.Streams.RandomAccessStreamReference", &IID_IRandomAccessStreamReference)
@@ -1565,7 +1568,7 @@ struct RasRefFactory final : tt::IActivationFactory {
     ULONG WINAPI Release() override
     {
         ULONG r = ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) tt_com_delete_ms(this);
         return r;
     }
     WS_FACTORY_INSPECTABLE_METHODS(&IID_IActivationFactory, &IID_IRandomAccessStreamReferenceStatics)
@@ -1905,7 +1908,7 @@ struct StorageStreamTransactionWsObj final : IStorageStreamTransaction_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.StorageStreamTransaction", &IID_IStorageStreamTransaction_ws, &IID_IClosable)
     HRESULT WINAPI get_Stream(IRandomAccessStream_ **value) override
     {
@@ -1970,7 +1973,7 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Foundation.Collections.IIterator", &iid)
     HRESULT WINAPI get_Current(tt::IInspectable **cur) override
     {
@@ -2064,7 +2067,7 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Foundation.Collections.IVectorView", &vec_iid, &iter_iid)
     HRESULT WINAPI GetAt(uint32_t index, tt::IInspectable **item) override
     {
@@ -2144,7 +2147,7 @@ struct StreamedFileDataRequestObj final : IOutputStream_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.StreamedFileDataRequest",
                            &IID_IOutputStream, &IID_IClosable, &IID_IStreamedFileDataRequest_ws)
     HRESULT WINAPI WriteAsync(tt::IInspectable *buf, tt::IInspectable **op) override
@@ -2627,7 +2630,7 @@ struct StorageItemObj final : IStorageItem_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
     {
         if (is_folder) return tt_winrt_iids(c, iids, { &IID_IStorageFolder_ws, &IID_IStorageItem_ });
@@ -2778,7 +2781,7 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Foundation.Collections.IIterator`1<Windows.Storage.AccessCache.AccessListEntry>",
                            &IID_IIterator_AccessListEntry_ws)
     HRESULT WINAPI get_Current(AccessListEntry_ws *cur) override
@@ -2883,7 +2886,7 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.AccessCache.AccessListEntryView",
                            &IID_IVectorView_AccessListEntry_ws, &IID_IIterable_AccessListEntry_ws)
     HRESULT WINAPI GetAt(uint32_t index, AccessListEntry_ws *item) override
@@ -2976,7 +2979,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.AccessCache.StorageItemAccessList", &IID_IStorageItemAccessList_)
 
     static bool extract_item_path(IStorageItem_ws *item, std::u16string &out)
@@ -3189,7 +3192,7 @@ struct SortColumnArrayObj final : ISortColumnArray_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI GetCount(UINT *columnCount) override
     {
         if (!columnCount || !tt_mem_writable(columnCount, sizeof(*columnCount))) return E_POINTER;
@@ -3230,7 +3233,7 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI Next(ULONG celt, IShellItem_ws **rgelt, ULONG *pceltFetched) override
     {
         if (!rgelt || (celt > 1 && !pceltFetched)) return E_INVALIDARG;
@@ -3326,7 +3329,7 @@ struct EmptyEnumIDListObj final : IEnumIDList_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI Next(ULONG celt, void **rgelt, ULONG *pceltFetched) override
     {
         if (celt > 1 && !pceltFetched) return E_INVALIDARG;
@@ -3392,7 +3395,7 @@ struct EmptyShellItemArrayObj final : IShellItemArray_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI BindToHandler(void *, const GUID *bhid, const GUID *riid, void **ppv) override
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
@@ -3463,7 +3466,7 @@ struct TaskAddDocObj final : IRunnableTask_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI Run(void) override
     {
         state.store(1 /* RUNNING */, std::memory_order_release);
@@ -3772,7 +3775,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref.fetch_add(1, std::memory_order_relaxed) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (!r) tt_com_delete_ms(this); return r; }
     WS_FACTORY_INSPECTABLE_METHODS(&IID_IActivationFactory, &IID_IStorageFolderStatics_ws)
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
@@ -3958,7 +3961,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref.fetch_add(1, std::memory_order_relaxed) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (!r) tt_com_delete_ms(this); return r; }
     WS_FACTORY_INSPECTABLE_METHODS(&IID_IActivationFactory, &IID_IStorageFileStatics_ws)
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {

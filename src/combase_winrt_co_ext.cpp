@@ -59,6 +59,9 @@ extern "C" void tt_com_safe_disconnect_object(void *);
 #include <unordered_set>
 #include <vector>
 
+template <class T>
+[[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
+
 long tt_com_apartment(void);                /* src/misc.cpp */
 void tt_ole_errorinfo_clear(bool allow);    /* src/oleaut32.cpp */
 
@@ -296,7 +299,7 @@ struct MatchingRestrictedError final : IErrorInfo {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetGUID(GUID *g) override
@@ -460,7 +463,7 @@ struct ActivatableClassRegistrationImpl final : IActivatableClassRegistration_ {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
@@ -593,7 +596,7 @@ struct AggStdMarshalInner final : tt::IUnknown {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) tt_com_delete_ms(this);
         return (ULONG)r;
     }
 };
@@ -690,7 +693,7 @@ struct DeactivationCookieImpl final : tt::IUnknown {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) tt_com_delete_ms(this);
         return (ULONG)r;
     }
 };
@@ -744,7 +747,7 @@ struct CatalogHelperImpl final : IComCatalog_ {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT lookup_class(DWORD clsctx, const GUID &clsid, const GUID &iid, void **ppv)

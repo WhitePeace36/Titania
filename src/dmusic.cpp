@@ -75,6 +75,9 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include <utility>
 #include <vector>
 
+template <class T>
+[[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
+
 namespace tt_dmusic {
 
 template <class M>
@@ -1256,7 +1259,7 @@ public:
     ULONG WINAPI Release() override
     {
         uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete static_cast<Derived *>(this);
+        if (r == 0) tt_com_delete_ms(static_cast<Derived *>(this));
         return r;
     }
 };
@@ -4561,10 +4564,7 @@ public:
     ULONG WINAPI Release() override
     {
         uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) {
-            unreg();
-            delete this;
-        }
+        if (r == 0) tt_com_delete_ms(this);
         return r;
     }
 
@@ -5978,13 +5978,15 @@ public:
         pthread_mutex_destroy(&mtx_);
     }
 
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DirectMusicPerformanceObj *p)
+    {
+        p->release_all_resources(true);
+        p->drop_life_ref();
+    }
     ULONG WINAPI Release() override
     {
         uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) {
-            release_all_resources(true);
-            drop_life_ref();
-        }
+        if (r == 0) destroy_cold(this);
         return r;
     }
 

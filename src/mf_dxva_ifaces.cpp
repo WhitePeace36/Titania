@@ -51,6 +51,9 @@
 #include <utility>
 #include <vector>
 
+template <class T>
+[[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
+
 namespace tt_mf_ifaces {
 
 /* ================================================================== Common Safe Helpers */
@@ -306,7 +309,7 @@ public:
     {
         if (owner_) return owner_->Release();
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete static_cast<Derived *>(this);
+        if (!r) tt_com_delete_ms(static_cast<Derived *>(this));
         return (ULONG)r;
     }
 protected:
@@ -461,7 +464,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) { unreg(); delete this; }
+        if (!r) tt_com_delete_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

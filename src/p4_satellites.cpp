@@ -67,6 +67,9 @@
 #include <unordered_set>
 #include <vector>
 
+template <class T>
+[[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
+
 template <class F> static inline F sat_api(const char *dll, const char *name) {
     return (F)tt_builtin_lookup(dll, name);
 }
@@ -312,7 +315,7 @@ struct VirtualStreamImpl final : IStream_sat {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1) - 1;
-        if (r == 0) delete this;
+        if (r == 0) tt_com_delete_ms(this);
         return r;
     }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
@@ -672,7 +675,7 @@ struct MimeAllocatorImpl final : IMimeAllocator_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     LPVOID WINAPI Alloc(SIZE_T cb) override {
         size_t sz = cb ? cb : 1;
         void *p = tt_CoTaskMemAlloc(sz);
@@ -993,7 +996,7 @@ struct MimeSubStreamImpl final : IStream_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
         if (pcbRead) *pcbRead = 0;
@@ -1194,7 +1197,7 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI SetDefaultCharset(HANDLE hCharset) override {
         const CharsetEntry *c = find_charset_by_handle(hCharset);
         if (!c) return E_INVALIDARG;
@@ -1481,7 +1484,7 @@ struct MimePropertySchemaImpl final : IMimePropertySchema_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI RegisterProperty(const char *, DWORD, DWORD, WORD, DWORD *id) override {
         if (id) { if (!tt_mem_writable(id, sizeof(DWORD))) return E_POINTER; *id = 0x100; }
         return S_OK;
@@ -1526,7 +1529,7 @@ struct MimeSecurityImpl final : IMimeSecurity_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI InitNew() override { return S_OK; }
     HRESULT WINAPI CheckInit() override { return S_OK; }
     HRESULT WINAPI EncodeMessage(void *pTree, DWORD) override {
@@ -1615,7 +1618,7 @@ struct MimeEnumPropertiesImpl final : IMimeEnumProperties_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI Next(ULONG cFetch, ENUMPROPERTY_ *prgProp, ULONG *pcFetched) override {
         if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
         if (cFetch > 0 && (!prgProp || !tt_probe_write_array(prgProp, cFetch, sizeof(ENUMPROPERTY_)))) return E_INVALIDARG;
@@ -1846,7 +1849,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI GetClassID(GUID *p) override {
         if (!p || !tt_mem_writable(p, sizeof(GUID))) return E_INVALIDARG;
         *p = IID_IMimeBody_;
@@ -2821,7 +2824,7 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI Next(ULONG cFetch, ADDRESSPROPS_SAT *prgAdr, ULONG *pcFetched) override {
         if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
         if (pcFetched) *pcFetched = 0;
@@ -2906,7 +2909,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI Append(DWORD addrtype, DWORD encoding, LPCSTR friendly, LPCSTR email, HANDLE *address) override {
         if (address && !tt_mem_writable(address, sizeof(HANDLE))) return E_INVALIDARG;
         std::string sf, se;
@@ -3159,7 +3162,7 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI Next(ULONG cParts, tt::IUnknown **prgpMessage, ULONG *pcFetched) override {
         if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
         if (pcFetched) *pcFetched = 0;
@@ -3267,7 +3270,7 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI CombineParts(void **ppMessage) override {
         if (!ppMessage || !tt_mem_writable(ppMessage, sizeof(void *))) return E_INVALIDARG;
         *ppMessage = nullptr;
@@ -3527,7 +3530,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI GetClassID(GUID *p) override {
         if (!p || !tt_mem_writable(p, sizeof(GUID))) return E_INVALIDARG;
         *p = CLSID_IMimeMessage_;
@@ -4213,7 +4216,7 @@ struct InetCommObject final : tt::IUnknown {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
 };
 
 static bool is_known_inetcomm_clsid(const GUID &clsid)
@@ -4672,7 +4675,7 @@ struct GenericClassFactory final : IClassFactory_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *pOuter, const GUID &riid, void **ppv) override {
         if (clsid_ == CLSID_MimeHtmlProtocol_) return create_mime_html_protocol_agg(pOuter, riid, ppv);
         if (clsid_ == CLSID_StillImage_) return create_still_image_agg(pOuter, riid, ppv);
@@ -4797,7 +4800,7 @@ struct EnumWiaDevInfoImpl final : IEnumWIA_DEV_INFO_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI Next(ULONG celt, void **rgelt, ULONG *pceltFetched) override {
         if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(ULONG))) return E_POINTER;
         if (celt > 0) {
@@ -4849,7 +4852,7 @@ struct WiaDevMgrImpl final : IWiaDevMgr_sat {
         *ppv = nullptr; return *piid == orpc::IID_TitaniaInprocProxy ? E_INVALIDARG : E_NOINTERFACE;   /* as WiaDevMgr2 */
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI EnumDeviceInfo(LONG, void **pp) override {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         auto *e = new (std::nothrow) EnumWiaDevInfoImpl();
@@ -4921,7 +4924,7 @@ struct WiaDevMgr2Impl final : IWiaDevMgr2_sat {
         *ppv = nullptr; return *piid == orpc::IID_TitaniaInprocProxy ? E_INVALIDARG : E_NOINTERFACE;   /* a service's proxy refuses CoAllowSetForegroundWindow (sweep183 q1440.front.*) */
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI EnumDeviceInfo(LONG, void **pp) override {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         auto *e = new (std::nothrow) EnumWiaDevInfoImpl();
@@ -5067,7 +5070,7 @@ struct PStoreImpl final : IPStore_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI GetInfo(PST_PROVIDERINFO_ **pp) override {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
@@ -5218,7 +5221,7 @@ struct EnumPStoreProvidersImpl final : IEnumPStoreProviders_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI Next(DWORD celt, PST_PROVIDERINFO_ **rgelt, DWORD *pceltFetched) override {
         if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(DWORD))) return E_POINTER;
         if (pceltFetched) *pceltFetched = 0;
