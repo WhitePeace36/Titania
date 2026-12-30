@@ -480,6 +480,16 @@ static DWORD WINAPI eos_exit_worker(void *arg)
     fflush(stdout);
     ExitProcess(0);
 }
+typedef LONG (WINAPI *rgn_test_fn)(DWORD, DWORD);
+struct eos_altstack_ctx { rgn_test_fn fn; HANDLE ready; volatile LONG stop, res; };
+static DWORD WINAPI eos_altstack_worker(void *p)
+{
+    struct eos_altstack_ctx *c = (struct eos_altstack_ctx *)p;
+    SetEvent(c->ready);
+    c->res = c->fn(13, 250);
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) Sleep(1);
+    return 0;
+}
 #endif
 int main(int argc, char **argv)
 {
@@ -558,6 +568,37 @@ int main(int argc, char **argv)
             HANDLE w = CreateThread(NULL, 0, eos_exit_worker, &ctx, 0, NULL);
             CHECK(w != NULL);
             if (!fails) { CloseHandle(w); ExitThread(0); }
+#endif
+        }
+        else if (!strcmp(argv[i], "eos-altstack-susp")) {
+#ifdef _WIN64
+            rgn_test_fn p_region = (rgn_test_fn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+            CHECK(p_region != NULL);
+            if (p_region) {
+                struct eos_altstack_ctx ax = { p_region, CreateEventA(NULL, TRUE, FALSE, NULL), 0, -1 };
+                HANDLE w = CreateThread(NULL, 0, eos_altstack_worker, &ax, 0, NULL);
+                CHECK(w != NULL && ax.ready != NULL);
+                if (w && ax.ready) {
+                    CHECK(WaitForSingleObject(ax.ready, 5000) == WAIT_OBJECT_0);
+                    Sleep(30);
+                    LONG busy0 = p_region(3, 0), stops0 = p_region(2, 0);
+                    DWORD t0 = GetTickCount();
+                    DWORD sc = SuspendThread(w);
+                    DWORD dt = GetTickCount() - t0;
+                    LONG busy1 = p_region(3, 0), stops1 = p_region(2, 0);
+                    CHECK(sc == 0);
+                    CHECK(ResumeThread(w) == 1);
+                    InterlockedExchange(&ax.stop, 1);
+                    CHECK(WaitForSingleObject(w, 5000) == WAIT_OBJECT_0);
+                    CHECK(ax.res == 0);
+                    CHECK(busy1 - busy0 > 5 && stops1 == stops0 && dt >= 100);
+                    if (busy1 - busy0 <= 5 || stops1 != stops0 || dt < 100)
+                        printf("FAIL eos-altstack-susp: busy=%ld stops=%ld dt=%lu res=%ld\n",
+                               (long)(busy1 - busy0), (long)(stops1 - stops0), (unsigned long)dt, (long)ax.res);
+                }
+                if (w) CloseHandle(w);
+                if (ax.ready) CloseHandle(ax.ready);
+            }
 #endif
         }
         else if (!strcmp(argv[i], "be-game")) {

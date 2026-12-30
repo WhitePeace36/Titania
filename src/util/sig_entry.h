@@ -20,6 +20,8 @@
 #define SIG_STACKDUMP (SIGRTMIN + 6)   /* a thread logs its stack (seh.cpp); with SI_TIMER: tt_fs_watch_tick */
 /* Raw SYS_rt_sigaction for pre-PRCTL #3 EOS signal setup (syscall.cpp; plain sigaction on non-EOS / i386). */
 int tt_eos_raw_sigaction(int sig, const struct sigaction *act, struct sigaction *old);
+/* True only when x64 EOS armed Proton's sa_mask (0x10012a07, leaving SIG_SUSPEND unmasked on fault/SIGSYS handlers). */
+bool tt_syscall_eos_sigsys_active(void);
 /* What a handler needs to find the thread data again, right above the signal stack that thread_bind registers: the kernel names
  * that stack in every signal frame. A signal stack of this size with the mark above it is ours. */
 struct alignas(16) tt_sig_top {

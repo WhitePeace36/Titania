@@ -2212,13 +2212,16 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
             __atomic_compare_exchange_n(&t->susp_in, &in, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
         return;
     }
-    if (tt_sig_top *top = tt_sig_top_of(ucv);
-        top && UC_SP(ucv) - (uintptr_t)((ucontext_t *)ucv)->uc_stack.ss_sp < TT_SIG_STACK_SIZE) {
-        __atomic_add_fetch(&susp_busy_answers, 1, __ATOMIC_RELAXED);
-        __atomic_store_n(&t->susp_in, 3, __ATOMIC_RELEASE);
-        futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
-        if (t->special_apcs) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);
-        return;
+    if (tt_syscall_eos_sigsys_active()) {
+        /* x64 EOS installs fault/SIGSYS handlers with Proton's sa_mask (SIG_SUSPEND unmasked): busy-retry on ALTSTACK to avoid suspending inside their entry windows. */
+        if (tt_sig_top *top = tt_sig_top_of(ucv);
+            top && UC_SP(ucv) - (uintptr_t)((ucontext_t *)ucv)->uc_stack.ss_sp < TT_SIG_STACK_SIZE) {
+            __atomic_add_fetch(&susp_busy_answers, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&t->susp_in, 3, __ATOMIC_RELEASE);
+            futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+            if (t->special_apcs) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);
+            return;
+        }
     }
 #ifdef __x86_64__
     if (UC_PC(ucv) == (uintptr_t)tt_apc_code) {   /* on its way into a special APC, nothing done yet: back in the program, and led there again below */

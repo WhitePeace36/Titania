@@ -1117,7 +1117,7 @@ __asm__(".pushsection .text\n"
 static uintptr_t sud_lo, sud_len;     /* the range the kernel lets through: libc's code */
 static uintptr_t sud_eos_lo, sud_eos_len; /* full libc.so.6 PT_LOAD span for EOS PRCTL #4 */
 static uint8_t *eos_orig_sel;         /* TID==PID TEB+0x340 SUD selector when armed */
-static bool eos_proton_sigsys;        /* SIGSYS installed with Proton sa_mask 0x10012a07 */
+static bool eos_proton_sigsys;        /* Proton sa_mask 0x10012a07 handlers active (fault/trap/ctrl/usr1 + SIGSYS) */
 static uintptr_t vdso_lo, vdso_len;   /* the vDSO's code */
 static uintptr_t sud_restorer;        /* libc's __restore_rt */
 static struct sigaction prev_sigsys;
@@ -2107,6 +2107,7 @@ void tt_syscall_eos_register_sigsys(void)
         { SIGQUIT, 3, true }, { SIGUSR1, 4, false }, { SIGTRAP, 2, false },
         { SIGSEGV, 1, false }, { SIGILL, 1, false }, { SIGBUS, 1, false },
     };
+    __atomic_store_n(&eos_proton_sigsys, true, __ATOMIC_RELEASE);
     for (const auto &e : table) {
         if (e.keep_ign && is_ignored(e.sig)) continue;
         if (!tramps[e.slot]) continue;
@@ -2114,7 +2115,6 @@ void tt_syscall_eos_register_sigsys(void)
         do_sa(e.sig, &sa);
     }
     if (!sud_on) return;
-    __atomic_store_n(&eos_proton_sigsys, true, __ATOMIC_RELEASE);
     sa.sa_sigaction = (sa_fn)tramps[0];
     do_sa(SIGSYS, &sa);
     struct sigaction oact = {};
@@ -3011,6 +3011,15 @@ const void *tt_sud_unwrap_caller(const void *ra)
 /* (no longjmp of the executable's own on i386: libc's) */
 extern "C" void tt_real_siglongjmp(struct __jmp_buf_tag *env, int val) { siglongjmp(env, val); }
 #endif
+
+bool tt_syscall_eos_sigsys_active(void)
+{
+#ifdef __x86_64__
+    return __atomic_load_n(&eos_proton_sigsys, __ATOMIC_ACQUIRE);
+#else
+    return false;
+#endif
+}
 
 /* Safe even in __attribute__((constructor)) (before main/eos_on): raw SYS_rt_sigaction on EOS x64 games. */
 int tt_eos_raw_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
