@@ -15,6 +15,8 @@
 #include "util/oleaut_decl.h"
 #include "util/ssdp_upnp.h"
 #include "util/str_conv.h"
+#include "util/retire_drain.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <atomic>
 #include <new>
@@ -31,6 +33,26 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 
 /* Non-anonymous namespace: IUPnPDeviceFinderCallback is called on guest COM objects (no GCC IPA devirtualization). */
 namespace tt_upnp {
+
+static int32_t g_upnp_retired_mta_drops = 0;
+static void upnp_drain_retired_mta(void)
+{
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+    int32_t cur = __atomic_load_n(&g_upnp_retired_mta_drops, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(&g_upnp_retired_mta_drops, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            tt_com_mta_usage(-1);
+            cur = __atomic_load_n(&g_upnp_retired_mta_drops, __ATOMIC_ACQUIRE);
+        }
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_upnp_mta_drain_hook, upnp_drain_retired_mta)
+static void upnp_mta_defer_drop(void *p)
+{
+    if (!p) return;
+    __atomic_add_fetch(&g_upnp_retired_mta_drops, 1, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_upnp_mta_drain_hook);
+}
 
 static __attribute__((noinline)) bool poke_ptr(void **dst, void *v) { return tt_poke(dst, v); }
 
@@ -480,9 +502,12 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
         }
         job->worker_tid.store(cur_tid(), std::memory_order_release);
         tt::UnwindUndo job_undo(job, [](void *p) { static_cast<AsyncFindJob *>(p)->release(); });
-        tt::UnwindUndo mta_undo(nullptr, [](void *p) { if (p) tt_com_mta_usage(-1); });
-        tt_com_mta_usage(1);
-        mta_undo.held((void *)1);
+        tt::UnwindUndo mta_undo(nullptr, upnp_mta_defer_drop, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            tt_com_mta_usage(1);
+            mta_undo.held((void *)1);
+        }
         if (is_ready && !job->cancelled.load(std::memory_order_acquire) && !tt_process_only_exiter()) {
             auto *devs = new (std::nothrow) std::vector<tt_upnp_device_desc>(discover_devices_for_type(job->type_uri));
             if (devs) {
@@ -507,8 +532,13 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
                 job->cb->SearchComplete(job->id);
             }
         }
-        mta_undo.end();
-        tt_com_mta_usage(-1);
+        {
+            tt::NoStop ns;
+            mta_undo.end();
+            __atomic_add_fetch(&g_upnp_retired_mta_drops, 1, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&g_upnp_mta_drain_hook);
+        }
+        upnp_drain_retired_mta();
         job_undo.end();
         job->release();
         return 0;

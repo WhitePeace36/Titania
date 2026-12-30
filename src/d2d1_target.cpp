@@ -23,6 +23,18 @@ TT_GUID(CLSID_D2D1Opacity_, 0x811d79a4, 0xde28, 0x4454, 0x80, 0x94, 0xc6, 0x46, 
 TT_GUID(IID_ID2D1LookupTable3D_, 0x53dd9855, 0xa3b0, 0x4d5b, 0x82, 0xe1, 0x26, 0xe2, 0x5c, 0x5e, 0x57, 0x97);
 TT_GUID(IID_IDWriteFontFace4_, 0x27f2a904, 0x4eb8, 0x441d, 0x96, 0x78, 0x05, 0x63, 0xf5, 0x3e, 0x3e, 0x2f);
 
+struct ComPin {
+    tt::IUnknown *u;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit ComPin(tt::IUnknown *x = nullptr)
+        : u(x), undo(x, [](void *p) { if (p && !tt_unwind_ending) ((tt::IUnknown *)p)->Release(); })
+    { if (u) u->AddRef(); }
+    __attribute__((always_inline)) void pin(tt::IUnknown *x) { u = x; if (u) { u->AddRef(); undo.held(u); } }
+    __attribute__((always_inline)) ~ComPin() { undo.end(); if (u) u->Release(); }
+    ComPin(const ComPin &) = delete;
+    ComPin &operator=(const ComPin &) = delete;
+};
+
 /* ---- ID2D1LookupTable3D ---- */
 struct ID2D1LookupTable3D_ : ID2D1Resource {};
 static pthread_mutex_t g_lut3d_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -827,14 +839,23 @@ struct RT {
     bool draw_slot(MaskSlot sl, float ix, float iy, ID2D1Brush *b, ID2D1Brush *opacity_brush)
     {
         if (sl.empty) return true;
-        dev->tiles++;
-        tt::UnwindUndo tile_u(this, [](void *p) {
+        ComPin self_pin(self);
+        tt::UnwindUndo tile_u((void *)nullptr, [](void *p) {
             auto *rt = static_cast<RT *>(p);
-            FLock l(rt->factory);
-            rt->dev->tiles--;
-            rt->opacity = false;
-        });
-        auto done = [&]() { tile_u.end(); dev->tiles--; };
+            if (!rt) return;
+            __atomic_store_n(&rt->opacity, false, __ATOMIC_RELEASE);
+            __atomic_sub_fetch(&rt->dev->tiles, 1, __ATOMIC_ACQ_REL);
+        }, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            __atomic_add_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
+            tile_u.held(this);
+        }
+        auto done = [&]() {
+            tt::NoStop ns;
+            tile_u.end();
+            __atomic_sub_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
+        };
         Params p; void *srv, *samp;
         if (!setup_brush(b, p, &srv, &samp)) { done(); return true; }
         ClipInfo ci;
@@ -844,7 +865,7 @@ struct RT {
         p.mode[1] = 1;
         p.vp[2] = (float)x; p.vp[3] = (float)y;
         draw_quad(p, srv, samp, ci, { x, y, x + sl.w, y + sl.h }, sl.srv);
-        opacity = false;
+        __atomic_store_n(&opacity, false, __ATOMIC_RELEASE);
         done();
         return true;
     }
@@ -2172,17 +2193,6 @@ static void safe_guest_rel(void *p)
 {
     if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((tt::IUnknown *)p)->Release(); }
 }
-struct ComPin {
-    tt::IUnknown *u;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit ComPin(tt::IUnknown *x = nullptr)
-        : u(x), undo(x, [](void *p) { if (p && !tt_unwind_ending) ((tt::IUnknown *)p)->Release(); })
-    { if (u) u->AddRef(); }
-    __attribute__((always_inline)) void pin(tt::IUnknown *x) { u = x; if (u) { u->AddRef(); undo.held(u); } }
-    __attribute__((always_inline)) ~ComPin() { undo.end(); if (u) u->Release(); }
-    ComPin(const ComPin &) = delete;
-    ComPin &operator=(const ComPin &) = delete;
-};
 static HRESULT rt_bitmap_from_wic(RT *r, IWICBitmapSource_ *src, const D2D1_PIXEL_FORMAT *want, float dx, float dy, UINT32 options, Bitmap **out)
 {
     *out = nullptr;
@@ -3703,15 +3713,25 @@ void WINAPI DCFront::DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, con
     if (!saved_params) { r->set_error(E_OUTOFMEMORY); return; }
     RenderingParamsPin saved_pin(saved_params, r->factory);
     Device *dev = r->dev;
-    tt::UnwindUndo replay_undo(dev, [](void *p) { ((Device *)p)->replay_depth--; });
-    dev->replay_depth++;
+    ComPin dev_pin(dev);
+    tt::UnwindUndo replay_undo((void *)nullptr, [](void *p) {
+        if (p) __atomic_sub_fetch(&static_cast<Device *>(p)->replay_depth, 1, __ATOMIC_ACQ_REL);
+    }, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        __atomic_add_fetch(&dev->replay_depth, 1, __ATOMIC_ACQ_REL);
+        replay_undo.held(dev);
+    }
     dc_as_image(this, world, rect, &bounds, l->group || composite, composite, [&] {
         HRESULT hr = list_play(l, this, base);
         if (FAILED(hr)) r->set_error(hr);
         r->aa = aa; r->text_aa = text_aa; r->blend = blend; r->unit = unit; r->tag1 = t1; r->tag2 = t2; r->xf = xf;
     });
-    replay_undo.end();
-    dev->replay_depth--;
+    {
+        tt::NoStop ns;
+        replay_undo.end();
+        __atomic_sub_fetch(&dev->replay_depth, 1, __ATOMIC_ACQ_REL);
+    }
     tt::ComBox<IDWriteRenderingParams> replaced = std::move(r->params);
     r->params = std::move(*saved_params);
     saved_pin.release_now();
@@ -5139,22 +5159,38 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw, const BrushSpace *s
     s.dpix = space ? space->dpix : dpix; s.dpiy = space ? space->dpiy : dpiy; s.unit = space ? space->unit : unit;   /* for lists with pixel units */
     s.error = S_OK;
     s.drawing = true;
-    dev->tiles++;
-    tt::UnwindUndo tile_undo(&s, [](void *p) {
+    tt::UnwindUndo tile_guest_undo(&s, [](void *p) {
         RT *st = (RT *)p;
         FLock l(st->factory);
-        st->dev->tiles--;
         st->drawing = false;
         st->set_target(nullptr);
         st->outer = nullptr;
     });
+    tt::UnwindUndo tile_end_undo((void *)nullptr, [](void *p) {
+        RT *st = (RT *)p;
+        if (!st) return;
+        if (tt_unwind_ending) {
+            __atomic_store_n(&st->drawing, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->outer, (RT *)nullptr, __ATOMIC_RELEASE);
+        }
+        __atomic_sub_fetch(&st->dev->tiles, 1, __ATOMIC_ACQ_REL);
+    }, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        __atomic_add_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
+        tile_end_undo.held(&s);
+    }
     s.clear(nullptr);
     draw(*scratch);
-    tile_undo.end();
-    dev->tiles--;
-    s.drawing = false;
     s.set_target(nullptr);
-    s.outer = nullptr;
+    tile_guest_undo.end();
+    {
+        tt::NoStop ns;
+        tile_end_undo.end();
+        __atomic_store_n(&s.drawing, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&s.outer, (RT *)nullptr, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
+    }
     return s.error;
 }
 HRESULT ContextHost::leaf(ID2D1Image *img, Bitmap *dst, double x, double y, double kx, double ky)

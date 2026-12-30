@@ -6,6 +6,7 @@
 #include "util/audio_keep.h"
 #include "util/com_box.h"
 #include "util/known_wait.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <math.h>
@@ -838,6 +839,49 @@ void duplex_iface_down(FullDuplex *f);
 tt::IUnknown *duplex_unknown(FullDuplex *f);
 HRESULT duplex_qi(FullDuplex *f, const GUID &iid, void **out);
 
+struct DsMtaCookieNode {
+    void *cookie;
+    DsMtaCookieNode *next;
+};
+inline DsMtaCookieNode *g_ds_retired_mta_cookies = nullptr;
+inline void ds_drain_retired_mta_list(void *p)
+{
+    auto *list = static_cast<DsMtaCookieNode *>(p);
+    if (!list) return;
+    typedef HRESULT (WINAPI *dec_t)(void *);
+    auto dec = (dec_t)tt_builtin_lookup("ole32", "CoDecrementMTAUsage");
+    while (list) {
+        DsMtaCookieNode *cur = list;
+        list = cur->next;
+        void *c = cur->cookie;
+        delete cur;
+        if (dec && c) {
+            tt::UnwindUndo rest(list, ds_drain_retired_mta_list);
+            dec(c);
+            rest.end();
+        }
+    }
+}
+inline void ds_drain_retired_mta_cookies(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_ds_retired_mta_cookies, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+    DsMtaCookieNode *list = __atomic_exchange_n(&g_ds_retired_mta_cookies, (DsMtaCookieNode *)nullptr, __ATOMIC_ACQ_REL);
+    ds_drain_retired_mta_list(list);
+}
+inline tt_retire_drain_hook g_ds_mta_drain_hook = { ds_drain_retired_mta_cookies, nullptr, 0u, 0u };
+inline void ds_retire_mta_cookie_push(DsMtaCookieNode *node)
+{
+    DsMtaCookieNode *h = __atomic_load_n(&g_ds_retired_mta_cookies, __ATOMIC_RELAXED);
+    do { node->next = h; }
+    while (!__atomic_compare_exchange_n(&g_ds_retired_mta_cookies, &h, node, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ds_mta_drain_hook);
+}
+inline void ds_retire_mta_cookie_cb(void *p)
+{
+    if (p) ds_retire_mta_cookie_push(static_cast<DsMtaCookieNode *>(p));
+}
+
 class DSound final : public IDirectSound {
     LONG ref_ = 1, ifaces_ = 1;
     TearOff<tt::IUnknown, DSound> unk_{ this };
@@ -861,6 +905,7 @@ public:
     }
     ~DSound()
     {
+        ds_drain_retired_mta_cookies();
         void *cookie = mta_cookie;
         mta_cookie = nullptr;
         auto drop_mta = [](void *c) {
@@ -868,8 +913,11 @@ public:
             typedef HRESULT (WINAPI *dec_t)(void *);
             if (auto dec = (dec_t)tt_builtin_lookup("ole32", "CoDecrementMTAUsage")) dec(c);
         };
+        DsMtaCookieNode *node = cookie ? new (std::nothrow) DsMtaCookieNode{ cookie, nullptr } : nullptr;
+        if (node) tt_retire_drain_register(&g_ds_mta_drain_hook);
         /* Keep implicit MTA alive until mixer shutdown and buffer/device release complete (SIB-MTA-5). */
-        tt::UnwindUndo undo_mta(cookie, +drop_mta);
+        tt::UnwindUndo undo_mta(node, ds_retire_mta_cookie_cb, /*at_end=*/true);
+        tt::UnwindUndo undo_mta_oom((!node && cookie) ? cookie : nullptr, +drop_mta);
         if (dev) {
             dev->shutdown();
             dev->lock.lock();
@@ -881,8 +929,17 @@ public:
             if (p) p->iface_down();   /* drop DSound's owner ref; caller refs keep p and p->dev alive */
             dev->release();
         }
-        undo_mta.end();
-        drop_mta(cookie);
+        if (node) {
+            {
+                tt::NoStop ns;
+                undo_mta.end();
+                ds_retire_mta_cookie_push(node);
+            }
+            ds_drain_retired_mta_cookies();
+        } else {
+            undo_mta_oom.end();
+            drop_mta(cookie);
+        }
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

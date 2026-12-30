@@ -3260,7 +3260,7 @@ void PresentationClock::poll_proc(void *arg)
     pthread_mutex_lock(&c->lock_);
     c->poll_tid_ = pthread_self();
     c->has_poll_tid_ = true;
-    while (!c->poll_stop_ && !c->shutdown_ && c->state_ == MFCLOCK_STATE_RUNNING && c->source_ && !c->is_sys_source_) {
+    while (!c->poll_stop_ && !c->shutdown_ && c->state_ == MFCLOCK_STATE_RUNNING && c->source_ && !c->is_sys_source_ && !tt_process_only_exiter()) {
         std::vector<ClockTimerKey *> to_release;
         for (auto it = c->timers_.begin(); it != c->timers_.end(); ) {
             ClockTimerKey *k = *it;
@@ -3283,7 +3283,7 @@ void PresentationClock::poll_proc(void *arg)
         }
         if (c->timers_.empty() || !(c->rate_ > 0.0f || c->rate_ < 0.0f)) {
             /* Park indefinitely while idle or at rate 0: zero polling wakeups. */
-            pthread_cond_wait(&c->poll_cond_, &c->lock_);
+            tt_cond_wait_look(&c->poll_cond_, &c->lock_);
             continue;
         }
         tt::ComBox<IMFPresentationTimeSource_> src = c->source_;
@@ -3383,14 +3383,12 @@ void PresentationClock::poll_proc(void *arg)
             else if (d >= (double)MAX_WAIT_NS) wait_ns = MAX_WAIT_NS;
             else wait_ns = (int64_t)d;
         }
-        struct timespec deadline;
-        clock_gettime(CLOCK_MONOTONIC, &deadline);
-        int64_t total_nsec = (int64_t)deadline.tv_nsec + (wait_ns % 1000000000LL);
-        deadline.tv_sec += (time_t)(wait_ns / 1000000000LL) + (time_t)(total_nsec / 1000000000LL);
-        deadline.tv_nsec = (long)(total_nsec % 1000000000LL);
+        struct timespec now_ts;
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        int64_t deadline_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec + wait_ns;
         for (;;) {
-            int rc = pthread_cond_clockwait(&c->poll_cond_, &c->lock_, CLOCK_MONOTONIC, &deadline);
-            if (rc == ETIMEDOUT || rc == EINVAL || c->poll_stop_ || c->shutdown_ ||
+            if (!tt_cond_wait_look(&c->poll_cond_, &c->lock_, deadline_ns) ||
+                c->poll_stop_ || c->shutdown_ || tt_process_only_exiter() ||
                 c->state_ != MFCLOCK_STATE_RUNNING || !c->source_ || c->is_sys_source_ ||
                 c->poll_gen_ != gen)
                 break;

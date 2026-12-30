@@ -426,16 +426,35 @@ struct sheet {
     std::vector<HWND> changed_pages;
     std::vector<page *> creating;   /* pages inside create_page_window: their own WM_INITDIALOG may ask for them again */
     sheet *next_retired = nullptr;
+    bool retire_full_cleanup = false;
 };
 pthread_mutex_t g_pending_sheets_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_set<sheet *> g_pending_sheets;
+std::vector<sheet *> g_pending_sheets;
 pthread_mutex_t g_sheet_busy_lock = PTHREAD_MUTEX_INITIALIZER;
 sheet *g_retired_sheets = nullptr;
+void cleanup_dead_sheet(sheet *s);
+void drain_retired_sheets_list(void *p)
+{
+    sheet *list = static_cast<sheet *>(p);
+    while (list) {
+        sheet *cur = list;
+        list = cur->next_retired;
+        cur->next_retired = nullptr;
+        if (cur->retire_full_cleanup && tt_thread_has_teb()) {
+            tt::UnwindUndo rest(list, drain_retired_sheets_list);
+            cleanup_dead_sheet(cur);
+            rest.end();
+        } else {
+            delete cur;
+        }
+    }
+}
 void drain_retired_sheets()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_sheets, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
     sheet *list = __atomic_exchange_n(&g_retired_sheets, (sheet *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { sheet *n = list->next_retired; delete list; list = n; }
+    drain_retired_sheets_list(list);
 }
 TT_RETIRE_DRAIN_HOOK(g_sheet_drain_hook, drain_retired_sheets)
 void retire_sheet(sheet *s)
@@ -446,15 +465,40 @@ void retire_sheet(sheet *s)
     tt_retire_drain_mark(&g_sheet_drain_hook);
 }
 
+void unpending_sheet_plain(sheet *s)
+{
+    tt::PlainLock l(g_pending_sheets_lock);
+    for (size_t i = 0; i < g_pending_sheets.size(); i++) {
+        if (g_pending_sheets[i] == s) {
+            g_pending_sheets[i] = g_pending_sheets.back();
+            g_pending_sheets.pop_back();
+            break;
+        }
+    }
+}
 void unpending_sheet(void *p)
 {
+    sheet *s = (sheet *)p;
     tt::ScopedLock l(g_pending_sheets_lock);
-    g_pending_sheets.erase((sheet *)p);
+    for (size_t i = 0; i < g_pending_sheets.size(); i++) {
+        if (g_pending_sheets[i] == s) {
+            g_pending_sheets[i] = g_pending_sheets.back();
+            g_pending_sheets.pop_back();
+            break;
+        }
+    }
 }
 bool claim_pending_sheet(sheet *s)
 {
     tt::ScopedLock l(g_pending_sheets_lock);
-    return g_pending_sheets.erase(s) != 0;
+    for (size_t i = 0; i < g_pending_sheets.size(); i++) {
+        if (g_pending_sheets[i] == s) {
+            g_pending_sheets[i] = g_pending_sheets.back();
+            g_pending_sheets.pop_back();
+            return true;
+        }
+    }
+    return false;
 }
 void undo_sheet_busy(void *p)
 {
@@ -498,16 +542,16 @@ void undo_propsheet_busy(void *p)
 {
     sheet *s = (sheet *)p;
     if (!s) return;
-    unpending_sheet(s);
+    unpending_sheet_plain(s);
     bool gone = false;
     {
-        tt::ScopedLock l(g_sheet_busy_lock);
+        tt::PlainLock l(g_sheet_busy_lock);
         if (!--s->busy) {
-            if (!s->hwnd || s->dead) gone = true;
+            if (!s->hwnd || s->dead) { s->retire_full_cleanup = true; gone = true; }
             else s->modeless = true;   /* let WM_NCDESTROY free s when the window goes */
         }
     }
-    if (gone) cleanup_dead_sheet(s);
+    if (gone) retire_sheet(s);
 }
 void undo_free_tmpl(void *p)
 {
@@ -1424,7 +1468,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     sheet *s = new (std::nothrow) sheet();
     if (!s) return -1;
     s->busy = 1;   /* destroyed during creation/show/loop: freed here, not in WM_NCDESTROY */
-    tt::UnwindUndo u_sheet(s, undo_propsheet_busy);
+    tt::UnwindUndo u_sheet(s, undo_propsheet_busy, /*at_end=*/true);
     s->h = snap;
     s->ansi = ansi; s->flags = snap.dwFlags; s->parent = snap.hwndParent;
     s->wizard = s->flags & (PSH_WIZARD | PSH_WIZARD97 | PSH_WIZARD97_OLD | PSH_AEROWIZARD | PSH_WIZARD_LITE);
@@ -1523,8 +1567,9 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         if (tmpl_buf) memcpy(tmpl_buf, t.w.data(), tmpl_bytes);
     }
     if (!tmpl_buf) {
-        u_sheet.end();
-        cleanup_dead_sheet(s);
+        bool gone = false;
+        { tt::ScopedLock l(g_sheet_busy_lock); u_sheet.end(); gone = !--s->busy; }
+        if (gone) cleanup_dead_sheet(s);
         return -1;
     }
     tt::UnwindUndo u_tmpl(tmpl_buf, undo_free_tmpl);
@@ -1538,8 +1583,8 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     bool pend_ok = false;
     {
         tt::ScopedLock l(g_pending_sheets_lock);
-        if (tt::try_hash_insert_probe(g_pending_sheets)) {
-            g_pending_sheets.insert(s);
+        if (tt::try_vec_grow(g_pending_sheets, g_pending_sheets.size() + 1u)) {
+            g_pending_sheets.push_back(s);
             pend_ok = true;
         }
     }
@@ -1548,8 +1593,9 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         if (owner) enable(owner, true);
         u_tmpl.end();
         if (tmpl_buf && heap && HeapFree_) HeapFree_(heap, 0, tmpl_buf);
-        u_sheet.end();
-        cleanup_dead_sheet(s);
+        bool gone = false;
+        { tt::ScopedLock l(g_sheet_busy_lock); u_sheet.end(); gone = !--s->busy; }
+        if (gone) cleanup_dead_sheet(s);
         return -1;
     }
     HWND h = CreateDialogIndirectParamW_(snap.hInstance, tmpl_ptr, s->parent, sheet_proc, (LPARAM)s);
@@ -1559,8 +1605,9 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     if (!h || s->dead) {
         u_owner.end();
         if (owner) enable(owner, true);
-        u_sheet.end();
-        cleanup_dead_sheet(s);
+        bool gone = false;
+        { tt::ScopedLock l(g_sheet_busy_lock); u_sheet.end(); gone = !--s->busy; }
+        if (gone) cleanup_dead_sheet(s);
         return -1;
     }
     if (!s->modeless && s->ended) {
@@ -1569,8 +1616,14 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         u_owner.end();
         if (owner) enable(owner, true);
         DestroyWindow_(h);
-        u_sheet.end();
-        delete s;
+        bool gone = false;
+        {
+            tt::ScopedLock l(g_sheet_busy_lock);
+            u_sheet.end();
+            gone = !--s->busy;
+            if (!gone) s->modeless = true;
+        }
+        if (gone) delete s;
         return ret;
     }
     /* WM_SHOWWINDOW runs program code that may destroy a modeless sheet: it is freed here, not in sheet_proc */
@@ -1598,8 +1651,14 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         u_owner.end();
         if (owner) enable(owner, true);
         DestroyWindow_(h);
-        u_sheet.end();
-        delete s;
+        bool gone = false;
+        {
+            tt::ScopedLock l(g_sheet_busy_lock);
+            u_sheet.end();
+            gone = !--s->busy;
+            if (!gone) s->modeless = true;
+        }
+        if (gone) delete s;
         return -1;
     }
     tt::UnwindUndo u_msg(msg.heap ? msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
@@ -1613,8 +1672,14 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     u_owner.end();
     if (owner) enable(owner, true);
     DestroyWindow_(h);
-    u_sheet.end();
-    delete s;
+    bool gone = false;
+    {
+        tt::ScopedLock l(g_sheet_busy_lock);
+        u_sheet.end();
+        gone = !--s->busy;
+        if (!gone) s->modeless = true;
+    }
+    if (gone) delete s;
     return ret;
 }
 

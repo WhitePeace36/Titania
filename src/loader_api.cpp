@@ -1147,9 +1147,10 @@ static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
         return false;
     live.assign(set.size(), 0);
     /* a DLL the cycle alone holds goes with it, and that one's count can change without the lock: not from here on */
-    __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
-    tt::UnwindUndo ru_undo(nullptr, [](void *) { __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); });
+    tt::UnwindUndo ru_undo((void *)nullptr, [](void *p) { if (p) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); }, /*at_end=*/true);
     tt_nosuspend_enter();   /* tt_module_hold waits for the end of it */
+    __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    ru_undo.held((void *)1);
     __atomic_store_n(&collecting_state, 1u, __ATOMIC_SEQ_CST);
     modlist_synchronize();
     for (size_t i = 0; i < set.size(); i++)   /* != rather than >: a count below the inner references is not ours to judge */
@@ -1173,8 +1174,11 @@ static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
         if (unit.size() > 1) reverse_init_order(unit);
         unload_unit(unit.data(), unit.size());
     }
-    ru_undo.end();
-    __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    {
+        tt::NoStop ns;
+        ru_undo.end();
+        __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    }
     return !unit.empty();
 }
 /* a reference given back by FreeLibrary, an unload or a snapshot: the module goes at 0, or with the cycle that alone still holds it */

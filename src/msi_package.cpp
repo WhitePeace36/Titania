@@ -21,6 +21,8 @@
 #include "util/com_slots.h"
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
+#include "util/retire_drain.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
@@ -3962,15 +3964,54 @@ static WORD pe_machine(const ustr &path)
     return m;
 }
 
+static int32_t g_msi_retired_mta_drops = 0;
+static void msi_drain_retired_mta(void)
+{
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+    int32_t cur = __atomic_load_n(&g_msi_retired_mta_drops, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(&g_msi_retired_mta_drops, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            tt_com_mta_usage(-1);
+            cur = __atomic_load_n(&g_msi_retired_mta_drops, __ATOMIC_ACQUIRE);
+        }
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_msi_mta_drain_hook, msi_drain_retired_mta)
+static void msi_mta_defer_drop(void *p)
+{
+    if (!p) return;
+    __atomic_add_fetch(&g_msi_retired_mta_drops, 1, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_msi_mta_drain_hook);
+}
+struct MsiMtaGuard {
+    tt::UnwindUndo u;
+    MsiMtaGuard() : u(nullptr, msi_mta_defer_drop, /*at_end=*/true)
+    {
+        tt::NoStop ns;
+        tt_com_mta_usage(1);
+        u.held((void *)1);
+    }
+    ~MsiMtaGuard()
+    {
+        {
+            tt::NoStop ns;
+            u.end();
+            __atomic_add_fetch(&g_msi_retired_mta_drops, 1, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&g_msi_mta_drain_hook);
+        }
+        msi_drain_retired_mta();
+    }
+    MsiMtaGuard(const MsiMtaGuard &) = delete;
+    MsiMtaGuard &operator=(const MsiMtaGuard &) = delete;
+};
+
 thread_local int ca_depth = 0;
 bool in_custom_action() { tt_undo_left(); return ca_depth > 0 || remote_client_active(); }
 
 static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ignore)
 {
     tt_undo_left();
-    tt::CallRefs mta_refs;
-    tt_com_mta_usage(1);
-    mta_refs.hold((void *)1, [](void *) { tt_com_mta_usage(-1); });   /* (also for MsiDoAction outside an installation) */
+    MsiMtaGuard mta_guard;   /* (also for MsiDoAction outside an installation) */
     /* a DLL of the other architecture runs in a custom action server of its architecture */
     WORD machine = pe_machine(dll_path);
     if ((machine == 0x14C || machine == 0x8664) && machine != (TT_64 ? 0x8664 : 0x14C)) {
@@ -4423,9 +4464,8 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
             : p(x), u(x, [](void *q) { delete static_cast<ScriptSrc *>(q); }, false) {}
         __attribute__((always_inline)) ~SrcGuard() { u.end(); delete p; }
     } src(src_raw);
+    MsiMtaGuard mta_guard;
     tt::CallRefs refs;
-    tt_com_mta_usage(1);
-    refs.hold((void *)1, [](void *) { tt_com_mta_usage(-1); });
     auto cci = api<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
     if (!cci) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     MsiActiveScript *as = nullptr;
@@ -5999,12 +6039,11 @@ UINT install_package(const ustr &path, const ustr &cmdline)
     /* the log header names the image of the process that installs (SysWOW64 for a 32-bit msiexec) */
     log_begin();
     tt_undo_left();
-    tt::UnwindUndo mta_u(nullptr, [](void *x) { if (x) tt_com_mta_usage(-1); });
-    tt_com_mta_usage(1);   /* custom actions run in a COM process on Windows: the MTA is there, their own CoInitialize is the thread's first */
-    mta_u.held((void *)1);
-    UINT r = install_package_run(path, cmdline);
-    mta_u.end();
-    tt_com_mta_usage(-1);
+    UINT r;
+    {
+        MsiMtaGuard mta_guard;   /* custom actions run in a COM process on Windows: the MTA is there, their own CoInitialize is the thread's first */
+        r = install_package_run(path, cmdline);
+    }
     log_end(r);
     return r;
 }

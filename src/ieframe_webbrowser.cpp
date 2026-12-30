@@ -32,8 +32,11 @@
 #include "util/locked_copy.h"
 #include "util/disp_table.h"
 #include "util/oleaut_decl.h"
+#include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <cstring>
@@ -4875,6 +4878,45 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         return raw;
     }
 
+    struct GoUndo {
+        WebBrowserImpl *wb;
+        uint32_t seq;
+        int prev_pos;
+        bool restore_ever_back;
+        bool prev_ever_back;
+        GoUndo *next_retired = nullptr;
+    };
+    static inline GoUndo *g_wb_go_retired_ = nullptr;
+    static void wb_drain_retired_go(void)
+    {
+        if (__builtin_expect(!__atomic_load_n(&g_wb_go_retired_, __ATOMIC_ACQUIRE), 1)) return;
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+        GoUndo *list = __atomic_exchange_n(&g_wb_go_retired_, (GoUndo *)nullptr, __ATOMIC_ACQ_REL);
+        while (list) { GoUndo *nx = list->next_retired; delete list; list = nx; }
+    }
+    static inline tt_retire_drain_hook g_wb_go_drain_hook_ = { wb_drain_retired_go, nullptr, 0u, 0u };
+    static void wb_retire_go_undo(GoUndo *u)
+    {
+        GoUndo *h = __atomic_load_n(&g_wb_go_retired_, __ATOMIC_RELAXED);
+        do { u->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_wb_go_retired_, &h, u, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_wb_go_drain_hook_);
+    }
+    static void wb_go_undo_cb(void *p)
+    {
+        auto *u = static_cast<GoUndo *>(p);
+        if (!u) return;
+        {
+            tt::PlainLock lk(u->wb->mu_);
+            if (u->wb->nav_seq_ == u->seq) {
+                u->wb->nav_pending_ = false;
+                u->wb->history_pos_ = u->prev_pos;
+                if (u->restore_ever_back) u->wb->ever_went_back_ = u->prev_ever_back;
+            }
+        }
+        wb_retire_go_undo(u);
+    }
+
     HRESULT start_navigate(const std::u16string &raw_url)
     {
         tt::SelfPin<InnerUnk> pin(&inner_);
@@ -4895,6 +4937,13 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         SharedGuest<IOleInPlaceFrame_ie> fr;
         SharedGuest<IDocHostUIHandler_ie> hui;
         SharedGuest<IDocHostUIHandler2_ie> hui2;
+        tt::UnwindUndo nav_undo((void *)nullptr, [](void *p) {
+            auto *self = static_cast<WebBrowserImpl *>(p);
+            if (!self) return;
+            tt::PlainLock lk(self->mu_);
+            self->busy_ = false;
+            self->nav_pending_ = false;
+        }, /*at_end=*/true);
         {
             tt::ScopedLock lk(mu_);
             has_doc_ = true;
@@ -4911,6 +4960,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             fr = frame_;
             hui = host_ui_;
             hui2 = host_ui2_;
+            nav_undo.held(static_cast<void *>(this));
         }
         auto *amb_p = take_guest(refs, amb);
         auto *ct_p = take_guest(refs, ct);
@@ -4918,17 +4968,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         auto *hui_p = take_guest(refs, hui);
         auto *hui2_p = take_guest(refs, hui2);
 
-        tt::UnwindUndo nav_undo(static_cast<void *>(this), [](void *p) {
-            auto *self = static_cast<WebBrowserImpl *>(p);
-            tt::ScopedLock lk(self->mu_);
-            self->busy_ = false;
-            self->nav_pending_ = false;
-        });
-
         if (is_ie_) {
             bool cancel = false;
             fire_before_navigate2(url, 0, {}, cancel);
-            if (cancel) { nav_undo.end(); tt::ScopedLock lk(mu_); nav_pending_ = false; return S_OK; }
+            if (cancel) { tt::ScopedLock lk(mu_); nav_pending_ = false; nav_undo.end(); return S_OK; }
             nav_undo.end();
             post_wb_msg(h, WM_WB_NAVIGATE_COMPLETE, (WPARAM)seq, 0);
             return S_OK;
@@ -4940,9 +4983,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             bool cancel = false;
             fire_before_navigate2(url, 0, {}, cancel);
             if (cancel) {
-                nav_undo.end();
                 tt::ScopedLock lk(mu_);
                 nav_pending_ = false;
+                nav_undo.end();
                 return S_OK;
             }
             { tt::ScopedLock lk(mu_); busy_ = true; }
@@ -5032,6 +5075,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         tt::CallRefs refs;
         SharedGuest<IDocHostUIHandler_ie> hui;
         uint32_t seq = 0;
+        tt::UnwindUndo nav_undo((void *)nullptr, [](void *p) {
+            auto *self = static_cast<WebBrowserImpl *>(p);
+            if (!self) return;
+            tt::PlainLock lk(self->mu_);
+            self->nav_pending_ = false;
+        }, /*at_end=*/true);
         {
             tt::ScopedLock lk(mu_);
             prev_url = current_url_;
@@ -5041,13 +5090,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             seq = ++nav_seq_;
             pending_url_ = url;
             pending_flags_ = NAV_FL_FROM_PUT_HREF | (is_http ? NAV_FL_HTTP : 0);
+            nav_undo.held(static_cast<void *>(this));
         }
         auto *hui_p = take_guest(refs, hui);
-        tt::UnwindUndo nav_undo(static_cast<void *>(this), [](void *p) {
-            auto *self = static_cast<WebBrowserImpl *>(p);
-            tt::ScopedLock lk(self->mu_);
-            self->nav_pending_ = false;
-        });
         if (hui_p && tt_probe_com_iface(hui_p, 17, true)) {
             size_t ubytes = (url.size() + 1) * sizeof(WCHAR);
             if (WCHAR *gurl = static_cast<WCHAR *>(tt_heap_alloc(ubytes, false))) {
@@ -5074,9 +5119,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         fire_before_navigate2(url, 0x40, hdr, cancel);
         fire_bstr_event(DISPID_PROPERTYCHANGE_ie, u"");
         if (cancel) {
-            nav_undo.end();
             tt::ScopedLock lk(mu_);
             nav_pending_ = false;
+            nav_undo.end();
             return S_OK;
         }
         nav_undo.end();
@@ -5146,10 +5191,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
         tt::UnwindUndo busy_undo(static_cast<void *>(this), [](void *p) {
             auto *self = static_cast<WebBrowserImpl *>(p);
-            tt::ScopedLock lk(self->mu_);
+            if (!self) return;
+            tt::PlainLock lk(self->mu_);
             self->busy_ = false;
             self->ready_state_ = READYSTATE_COMPLETE_ie;
-        });
+        }, /*at_end=*/true);
 
         if (ie_mode) {
             bool errored = (flags & NAV_FL_HTTP) && !fetch_ok;
@@ -5169,8 +5215,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (errored) fire_navigate_error(url, (LONG)0x800C0005u);
             { tt::ScopedLock lk(mu_); ready_state_ = READYSTATE_LOADING_ie; busy_ = true; }
             fire_nav_url_event(DISPID_NAVIGATECOMPLETE2_ie, url);
-            { tt::ScopedLock lk(mu_); ready_state_ = READYSTATE_COMPLETE_ie; busy_ = false; }
-            busy_undo.end();
+            { tt::ScopedLock lk(mu_); ready_state_ = READYSTATE_COMPLETE_ie; busy_ = false; busy_undo.end(); }
             fire_nav_url_event(DISPID_DOCUMENTCOMPLETE_ie, url);
             return;
         }
@@ -5254,8 +5299,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             { tt::ScopedLock lk(mu_); busy_ = false; }
             fire_event(DISPID_DOWNLOADCOMPLETE_ie, nullptr, 0);
         }
-        { tt::ScopedLock lk(mu_); ready_state_ = READYSTATE_COMPLETE_ie; busy_ = false; }
-        busy_undo.end();
+        { tt::ScopedLock lk(mu_); ready_state_ = READYSTATE_COMPLETE_ie; busy_ = false; busy_undo.end(); }
         if (!(flags & NAV_FL_REFRESH)) fire_nav_url_event(DISPID_DOCUMENTCOMPLETE_ie, url);
         if (hui_p && tt_probe_com_iface(hui_p, 8, true)) { tt::AppCall app; hui_p->UpdateUI(); }
         if (ct_p) post_wb_msg(h, WM_WB_UPDATE_COMMANDS, (WPARAM)seq, 0);
@@ -5613,6 +5657,7 @@ public:
     HRESULT WINAPI GoBack() override
     {
         tt::SelfPin<InnerUnk> pin(&inner_);
+        wb_drain_retired_go();
         tt::Box<std::u16string> target_box;
         if (!target_box) return E_OUTOFMEMORY;
         std::u16string &target = *target_box;
@@ -5620,65 +5665,59 @@ public:
         int prev_pos = -1;
         bool prev_ever_back = false;
         HWND h = ensure_hwnd_off_lock(nullptr);
-        struct GoUndo {
-            WebBrowserImpl *wb;
-            uint32_t seq;
-            int prev_pos;
-            bool prev_ever_back;
-        };
-        auto *gu = new (std::nothrow) GoUndo{ this, 0, -1, false };
+        auto *gu = new (std::nothrow) GoUndo{ this, 0, -1, true, false, nullptr };
         if (!gu) return E_OUTOFMEMORY;
+        tt_retire_drain_register(&g_wb_go_drain_hook_);
+        tt::UnwindUndo go_undo((void *)nullptr, wb_go_undo_cb, /*at_end=*/true);
         uint32_t seq = 0;
+        bool ok = false;
         {
             tt::ScopedLock lk(mu_);
-            if (history_pos_ <= 0) { delete gu; return E_FAIL; }
-            prev_pos = history_pos_;
-            prev_ever_back = ever_went_back_;
-            history_pos_--;
-            target = history_[(size_t)history_pos_];
-            back_en = (history_pos_ > 0) &&
-                      (starts_with_ci(history_[(size_t)(history_pos_ - 1)], "http://") ||
-                       starts_with_ci(history_[(size_t)(history_pos_ - 1)], "https://"));
-            fwd_en = ever_went_back_;
-            ever_went_back_ = true;
-            nav_pending_ = true;
-            seq = ++nav_seq_;
-            pending_url_ = target;
-            pending_flags_ = NAV_FL_FROM_GOBACK |
-                             ((starts_with_ci(target, "http://") || starts_with_ci(target, "https://")) ? NAV_FL_HTTP : 0);
-            gu->seq = seq;
-            gu->prev_pos = prev_pos;
-            gu->prev_ever_back = prev_ever_back;
-        }
-        tt::UnwindUndo go_undo(gu, [](void *p) {
-            auto *u = static_cast<GoUndo *>(p);
-            {
-                tt::ScopedLock lk(u->wb->mu_);
-                if (u->wb->nav_seq_ == u->seq) {
-                    u->wb->nav_pending_ = false;
-                    u->wb->history_pos_ = u->prev_pos;
-                    u->wb->ever_went_back_ = u->prev_ever_back;
-                }
+            if (history_pos_ > 0) {
+                prev_pos = history_pos_;
+                prev_ever_back = ever_went_back_;
+                history_pos_--;
+                target = history_[(size_t)history_pos_];
+                back_en = (history_pos_ > 0) &&
+                          (starts_with_ci(history_[(size_t)(history_pos_ - 1)], "http://") ||
+                           starts_with_ci(history_[(size_t)(history_pos_ - 1)], "https://"));
+                fwd_en = ever_went_back_;
+                ever_went_back_ = true;
+                nav_pending_ = true;
+                seq = ++nav_seq_;
+                pending_url_ = target;
+                pending_flags_ = NAV_FL_FROM_GOBACK |
+                                 ((starts_with_ci(target, "http://") || starts_with_ci(target, "https://")) ? NAV_FL_HTTP : 0);
+                gu->seq = seq;
+                gu->prev_pos = prev_pos;
+                gu->prev_ever_back = prev_ever_back;
+                go_undo.held(gu);
+                ok = true;
             }
-            delete u;
-        });
+        }
+        if (!ok) { delete gu; return E_FAIL; }
         bool cancel = false;
         fire_before_navigate2(target, 0x40, {}, cancel);
         if (cancel) {
-            go_undo.end();
-            delete gu;
-            tt::ScopedLock lk(mu_);
-            if (nav_seq_ == seq) {
-                nav_pending_ = false;
-                history_pos_ = prev_pos;
-                ever_went_back_ = prev_ever_back;
+            {
+                tt::ScopedLock lk(mu_);
+                if (nav_seq_ == seq) {
+                    nav_pending_ = false;
+                    history_pos_ = prev_pos;
+                    ever_went_back_ = prev_ever_back;
+                }
+                go_undo.end();
             }
+            delete gu;
             return S_OK;
         }
         fire_command_state(CSC_NAVIGATEBACK_ie, back_en);
         fire_command_state(CSC_NAVIGATEFORWARD_ie, fwd_en);
         fire_bstr_event(DISPID_PROPERTYCHANGE_ie, u"");
-        go_undo.end();
+        {
+            tt::NoStop ns;
+            go_undo.end();
+        }
         delete gu;
         post_wb_msg(h, WM_WB_NAVIGATE_COMPLETE, (WPARAM)seq, 0);
         return S_OK;
@@ -5686,64 +5725,61 @@ public:
     HRESULT WINAPI GoForward() override
     {
         tt::SelfPin<InnerUnk> pin(&inner_);
+        wb_drain_retired_go();
         tt::Box<std::u16string> target_box;
         if (!target_box) return E_OUTOFMEMORY;
         std::u16string &target = *target_box;
         bool back_en = false, fwd_en = false;
         int prev_pos = -1;
         HWND h = ensure_hwnd_off_lock(nullptr);
-        struct GoUndo {
-            WebBrowserImpl *wb;
-            uint32_t seq;
-            int prev_pos;
-        };
-        auto *gu = new (std::nothrow) GoUndo{ this, 0, -1 };
+        auto *gu = new (std::nothrow) GoUndo{ this, 0, -1, false, false, nullptr };
         if (!gu) return E_OUTOFMEMORY;
+        tt_retire_drain_register(&g_wb_go_drain_hook_);
+        tt::UnwindUndo go_undo((void *)nullptr, wb_go_undo_cb, /*at_end=*/true);
         uint32_t seq = 0;
+        bool ok = false;
         {
             tt::ScopedLock lk(mu_);
-            if (history_pos_ < 0 || history_pos_ + 1 >= (int)history_.size()) { delete gu; return E_FAIL; }
-            prev_pos = history_pos_;
-            history_pos_++;
-            target = history_[(size_t)history_pos_];
-            back_en = (history_pos_ > 0) &&
-                      (starts_with_ci(history_[(size_t)(history_pos_ - 1)], "http://") ||
-                       starts_with_ci(history_[(size_t)(history_pos_ - 1)], "https://"));
-            fwd_en = (history_pos_ + 1 < (int)history_.size());
-            nav_pending_ = true;
-            seq = ++nav_seq_;
-            pending_url_ = target;
-            pending_flags_ = NAV_FL_FROM_GOFORWARD |
-                             ((starts_with_ci(target, "http://") || starts_with_ci(target, "https://")) ? NAV_FL_HTTP : 0);
-            gu->seq = seq;
-            gu->prev_pos = prev_pos;
-        }
-        tt::UnwindUndo go_undo(gu, [](void *p) {
-            auto *u = static_cast<GoUndo *>(p);
-            {
-                tt::ScopedLock lk(u->wb->mu_);
-                if (u->wb->nav_seq_ == u->seq) {
-                    u->wb->nav_pending_ = false;
-                    u->wb->history_pos_ = u->prev_pos;
-                }
+            if (history_pos_ >= 0 && history_pos_ + 1 < (int)history_.size()) {
+                prev_pos = history_pos_;
+                history_pos_++;
+                target = history_[(size_t)history_pos_];
+                back_en = (history_pos_ > 0) &&
+                          (starts_with_ci(history_[(size_t)(history_pos_ - 1)], "http://") ||
+                           starts_with_ci(history_[(size_t)(history_pos_ - 1)], "https://"));
+                fwd_en = (history_pos_ + 1 < (int)history_.size());
+                nav_pending_ = true;
+                seq = ++nav_seq_;
+                pending_url_ = target;
+                pending_flags_ = NAV_FL_FROM_GOFORWARD |
+                                 ((starts_with_ci(target, "http://") || starts_with_ci(target, "https://")) ? NAV_FL_HTTP : 0);
+                gu->seq = seq;
+                gu->prev_pos = prev_pos;
+                go_undo.held(gu);
+                ok = true;
             }
-            delete u;
-        });
+        }
+        if (!ok) { delete gu; return E_FAIL; }
         bool cancel = false;
         fire_before_navigate2(target, 0x40, {}, cancel);
         if (cancel) {
-            go_undo.end();
-            delete gu;
-            tt::ScopedLock lk(mu_);
-            if (nav_seq_ == seq) {
-                nav_pending_ = false;
-                history_pos_ = prev_pos;
+            {
+                tt::ScopedLock lk(mu_);
+                if (nav_seq_ == seq) {
+                    nav_pending_ = false;
+                    history_pos_ = prev_pos;
+                }
+                go_undo.end();
             }
+            delete gu;
             return S_OK;
         }
         fire_command_state(CSC_NAVIGATEBACK_ie, back_en);
         fire_command_state(CSC_NAVIGATEFORWARD_ie, fwd_en);
-        go_undo.end();
+        {
+            tt::NoStop ns;
+            go_undo.end();
+        }
         delete gu;
         post_wb_msg(h, WM_WB_NAVIGATE_COMPLETE, (WPARAM)seq, 0);
         return S_OK;

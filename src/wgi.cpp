@@ -34,6 +34,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/pad_layout.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
@@ -2341,6 +2342,25 @@ void on_joy(void *, uint32_t, int type, int, int)
     if ((type == TT_JOY_ADDED || type < 0) && wake_obj) tt_event_set(wake_obj);
 }
 
+static int32_t g_wgi_retired_mta_drops = 0;
+static void wgi_drain_retired_mta(void)
+{
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+    int32_t cur = __atomic_load_n(&g_wgi_retired_mta_drops, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(&g_wgi_retired_mta_drops, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            tt_com_mta_usage(-1);
+            cur = __atomic_load_n(&g_wgi_retired_mta_drops, __ATOMIC_ACQUIRE);
+        }
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_wgi_mta_drain_hook, wgi_drain_retired_mta)
+static void wgi_mta_defer_drop(void *p)
+{
+    if (!p) return;
+    __atomic_add_fetch(&g_wgi_retired_mta_drops, 1, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_wgi_mta_drain_hook);
+}
 void init()
 {
     HANDLE ev = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
@@ -2354,15 +2374,23 @@ void init()
         0, [](void *p) WINAPI -> DWORD {
             auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
             tt_undo_left();
-            tt::UnwindUndo mta_u(nullptr, [](void *x) { if (x) tt_com_mta_usage(-1); });
-            tt_com_mta_usage(1);   /* the program's event handlers run here */
-            mta_u.held((void *)1);
+            tt::UnwindUndo mta_u(nullptr, wgi_mta_defer_drop, /*at_end=*/true);
+            {
+                tt::NoStop ns;
+                tt_com_mta_usage(1);   /* the program's event handlers run here */
+                mta_u.held((void *)1);
+            }
             for (;;) {
                 if (wait((HANDLE)p, INFINITE) != 0) break;
                 reconcile();
             }
-            mta_u.end();
-            tt_com_mta_usage(-1);
+            {
+                tt::NoStop ns;
+                mta_u.end();
+                __atomic_add_fetch(&g_wgi_retired_mta_drops, 1, __ATOMIC_RELEASE);
+                tt_retire_drain_mark(&g_wgi_mta_drain_hook);
+            }
+            wgi_drain_retired_mta();
             return 0;
         }, ev, 0, nullptr, &err);
     if (t) {

@@ -6860,7 +6860,7 @@ static HWND create_device_window()
 static void clear_in_set_coop_cb(void *p)
 {
     if (!p) return;
-    Guard g;
+    PlainDdLock g(&g_lock);
     static_cast<DirectDraw *>(p)->in_set_coop = false;
 }
 template <class B> HRESULT DDImpl<B>::SetCooperativeLevel(HWND h, DWORD flags)
@@ -6916,7 +6916,7 @@ template <class B> HRESULT DDImpl<B>::SetCooperativeLevel(HWND h, DWORD flags)
         d->focus_hwnd = nullptr;
         if (destroy_dev) dev_undo.held((void *)destroy_dev);
     }
-    tt::UnwindUndo coop_undo((void *)nullptr, clear_in_set_coop_cb);
+    tt::UnwindUndo coop_undo((void *)nullptr, clear_in_set_coop_cb, /*at_end=*/true);
     bool outer_excl = false;
     if (hr == DD_OK && (flags & DDSCL_EXCLUSIVE)) {
         Guard g;

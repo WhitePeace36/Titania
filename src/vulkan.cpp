@@ -6298,11 +6298,69 @@ struct km_queue {
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     std::deque<km_pending> list;
     uint32_t flushers = 0;        /* tt_vk_km_flush threads inspecting fences outside km_lock */
+    uint32_t alive_refs = 1;      /* 1 for km_device_destroyed, +1 per in-flight tt_vk_km_flush token */
+    km_queue *next_retired = nullptr;
     bool stop = false;
     VkResult lost = VK_SUCCESS;   /* a wait failed: the answer of the later submits */
 };
+struct KmFlushTok {
+    static constexpr size_t kInline = 16;
+    km_queue *inline_qs[kInline];
+    km_queue **qs = inline_qs;
+    size_t n = 0;
+    size_t cur = 0;
+    KmFlushTok *next_retired = nullptr;
+    ~KmFlushTok() { if (qs != inline_qs) free(qs); }
+};
+static km_queue *g_km_queue_retired_head = nullptr;
+static KmFlushTok *g_km_tok_retired_head = nullptr;
+static void km_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_km_queue_retired_head, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&g_km_tok_retired_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    km_queue *qlist = __atomic_exchange_n(&g_km_queue_retired_head, (km_queue *)nullptr, __ATOMIC_ACQ_REL);
+    while (qlist) { km_queue *nx = qlist->next_retired; delete qlist; qlist = nx; }
+    KmFlushTok *tlist = __atomic_exchange_n(&g_km_tok_retired_head, (KmFlushTok *)nullptr, __ATOMIC_ACQ_REL);
+    while (tlist) { KmFlushTok *nx = tlist->next_retired; delete tlist; tlist = nx; }
+}
+TT_RETIRE_DRAIN_HOOK(g_km_drain_hook, km_drain_retired)
+static void km_queue_retire(km_queue *k)
+{
+    km_queue *h = __atomic_load_n(&g_km_queue_retired_head, __ATOMIC_RELAXED);
+    do { k->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_km_queue_retired_head, &h, k, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_km_drain_hook);
+}
+static void km_tok_retire(KmFlushTok *tok)
+{
+    KmFlushTok *h = __atomic_load_n(&g_km_tok_retired_head, __ATOMIC_RELAXED);
+    do { tok->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_km_tok_retired_head, &h, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_km_drain_hook);
+}
 static pthread_mutex_t km_lock = PTHREAD_MUTEX_INITIALIZER;   /* the list below and all in it; before a keyed mutex's own lock */
 static pthread_cond_t km_done_cv = PTHREAD_COND_INITIALIZER;  /* signaled when a queue's flushers drops to 0 */
+static void km_flush_undo(void *p)
+{
+    auto *tok = static_cast<KmFlushTok *>(p);
+    if (!tok) return;
+    size_t start = tok->cur, n = tok->n;
+    {
+        tt::PlainLock l(km_lock);
+        bool bcast = false;
+        for (size_t i = start; i < n; i++) {
+            if (--tok->qs[i]->flushers == 0) bcast = true;
+        }
+        if (bcast) pthread_cond_broadcast(&km_done_cv);
+    }
+    for (size_t i = start; i < n; i++) {
+        km_queue *k = tok->qs[i];
+        if (__atomic_sub_fetch(&k->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u)
+            km_queue_retire(k);
+    }
+    km_tok_retire(tok);
+}
 static std::vector<km_queue *> *km_queues(void)
 {
     alignas(std::vector<km_queue *>) static unsigned char b[sizeof(std::vector<km_queue *>)];
@@ -6345,36 +6403,87 @@ static km_queue *km_queue_find_locked(VkQueue q, VkDevice dev)
 /* the releases whose submissions have ended happen now: a program that waited for its fence finds the mutex free at once */
 void tt_vk_km_flush(void)
 {
-    vk_nosuspend ns;
-    constexpr size_t kQStack = 16;
-    km_queue *qs_sbo[kQStack];
-    std::vector<km_queue *> qs_dyn;
-    size_t qn = 0;
+    size_t need = 0;
     {
         tt::ScopedLock l(km_lock);
         for (km_queue *k : *km_queues()) {
             if (k->stop) continue;
-            bool has_work = false;
             for (const km_pending &e : k->list) {
-                if (!e.rels.empty() || !e.sw_sigs.empty()) { has_work = true; break; }
-            }
-            if (!has_work) continue;
-            if (qn < kQStack) {
-                qs_sbo[qn++] = k;
-                k->flushers++;
-            } else if (tt::try_vec_grow(qs_dyn, qs_dyn.size() + 1u)) {
-                qs_dyn.push_back(k);
-                k->flushers++;
-                qn++;
+                if (!e.rels.empty() || !e.sw_sigs.empty()) { need++; break; }
             }
         }
     }
-    if (!qn) return;
+    if (!need) return;
+    KmFlushTok *tok = new (std::nothrow) KmFlushTok();
+    if (!tok) return;
+    size_t cap = KmFlushTok::kInline;
+    if (need > cap) {
+        auto *ext = (km_queue **)malloc(need * sizeof(km_queue *));
+        if (ext) { tok->qs = ext; cap = need; }
+    }
+    tt::UnwindUndo flush_undo((void *)nullptr, km_flush_undo, /*at_end=*/true);
+    for (;;) {
+        size_t qn = 0;
+        {
+            tt::ScopedLock l(km_lock);
+            for (km_queue *k : *km_queues()) {
+                if (k->stop) continue;
+                bool has_work = false;
+                for (const km_pending &e : k->list) {
+                    if (!e.rels.empty() || !e.sw_sigs.empty()) { has_work = true; break; }
+                }
+                if (has_work) qn++;
+            }
+            if (qn <= cap) {
+                size_t idx = 0;
+                for (km_queue *k : *km_queues()) {
+                    if (k->stop) continue;
+                    bool has_work = false;
+                    for (const km_pending &e : k->list) {
+                        if (!e.rels.empty() || !e.sw_sigs.empty()) { has_work = true; break; }
+                    }
+                    if (!has_work) continue;
+                    tok->qs[idx++] = k;
+                    k->flushers++;
+                    __atomic_add_fetch(&k->alive_refs, 1u, __ATOMIC_RELAXED);
+                }
+                tok->n = idx;
+                tok->cur = 0;
+                if (idx) flush_undo.held(tok);
+                break;
+            }
+        }
+        auto *ext = (km_queue **)malloc(qn * sizeof(km_queue *));
+        if (!ext) {
+            /* OOM growing external array: flush up to cap queues cleanly. */
+            tt::ScopedLock l(km_lock);
+            size_t idx = 0;
+            for (km_queue *k : *km_queues()) {
+                if (k->stop || idx >= cap) continue;
+                bool has_work = false;
+                for (const km_pending &e : k->list) {
+                    if (!e.rels.empty() || !e.sw_sigs.empty()) { has_work = true; break; }
+                }
+                if (!has_work) continue;
+                tok->qs[idx++] = k;
+                k->flushers++;
+                __atomic_add_fetch(&k->alive_refs, 1u, __ATOMIC_RELAXED);
+            }
+            tok->n = idx;
+            tok->cur = 0;
+            if (idx) flush_undo.held(tok);
+            break;
+        }
+        if (tok->qs != tok->inline_qs) free(tok->qs);
+        tok->qs = ext;
+        cap = qn;
+    }
+    if (!tok->n) { delete tok; km_drain_retired(); return; }
     constexpr size_t kFStack = 16;
     VkFence f_sbo[kFStack];
     std::vector<VkFence> f_dyn;
-    for (size_t qi = 0; qi < qn; qi++) {
-        km_queue *k = qi < kQStack ? qs_sbo[qi] : qs_dyn[qi - kQStack];
+    for (size_t qi = 0; qi < tok->n; qi++) {
+        km_queue *k = tok->qs[qi];
         size_t fn = 0;
         f_dyn.clear();
         {
@@ -6390,27 +6499,39 @@ void tt_vk_km_flush(void)
             }
         }
         size_t done = 0;
-        for (; done < fn; done++) {
-            VkFence f = done < kFStack ? f_sbo[done] : f_dyn[done - kFStack];
-            if (k->status(k->dev, f) != VK_SUCCESS) break;
-        }
-        tt::ScopedLock l(km_lock);
-        if (done) {
-            size_t j = 0;
-            for (km_pending &e : k->list) {
-                if (j >= done) break;
-                VkFence f = j < kFStack ? f_sbo[j] : f_dyn[j - kFStack];
-                if (e.fence == f) {
-                    submit_release_kms(e.rels);
-                    e.rels.clear();
-                    submit_signal_sw_syncs(e.sw_sigs);
-                    e.sw_sigs.clear();
-                    j++;
-                }
+        {
+            vk_nosuspend ns;
+            for (; done < fn; done++) {
+                VkFence f = done < kFStack ? f_sbo[done] : f_dyn[done - kFStack];
+                if (k->status(k->dev, f) != VK_SUCCESS) break;
             }
         }
-        if (--k->flushers == 0) pthread_cond_broadcast(&km_done_cv);
+        bool free_k = false;
+        {
+            tt::ScopedLock l(km_lock);
+            if (done) {
+                size_t j = 0;
+                for (km_pending &e : k->list) {
+                    if (j >= done) break;
+                    VkFence f = j < kFStack ? f_sbo[j] : f_dyn[j - kFStack];
+                    if (e.fence == f) {
+                        submit_release_kms(e.rels);
+                        e.rels.clear();
+                        submit_signal_sw_syncs(e.sw_sigs);
+                        e.sw_sigs.clear();
+                        j++;
+                    }
+                }
+            }
+            if (--k->flushers == 0) pthread_cond_broadcast(&km_done_cv);
+            tok->cur = qi + 1u;
+            if (qi + 1u == tok->n) flush_undo.end();
+            free_k = (__atomic_sub_fetch(&k->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u);
+        }
+        if (free_k) delete k;
     }
+    delete tok;
+    km_drain_retired();
 }
 static VkResult km_queue_lost(VkQueue q)
 {
@@ -6442,7 +6563,8 @@ static void km_device_destroyed(VkDevice dev)
                     c->stop = true;
                     pthread_cond_signal(&c->cv);
                     if (c->flushers > 0) {
-                        pthread_cond_wait(&km_done_cv, &km_lock);
+                        if (tt_process_only_exiter()) continue;
+                        tt_cond_wait_look(&km_done_cv, &km_lock);
                         waited = true;
                         break;
                     }
@@ -6456,7 +6578,9 @@ static void km_device_destroyed(VkDevice dev)
         }
         if (!k) break;
         pthread_join(k->th, nullptr);
-        delete k;
+        if (__atomic_sub_fetch(&k->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u)
+            delete k;
+        km_drain_retired();
     }
 }
 /* rels are released when the queue has finished what was submitted. f: a fence of ours that ends with it, or NULL.

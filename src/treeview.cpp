@@ -27,8 +27,10 @@
 #include "merge_sort.h"
 #include "util/box_vec.h"
 #include "util/code_ptr.h"
+#include "util/retire_drain.h"
 #include "util/take_msg.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <mutex>
@@ -226,7 +228,24 @@ struct treeview : tt::ctl_base {
     node *mark = nullptr; bool mark_after = false; COLORREF mark_color = 0;   /* the insert mark */
     UINT scroll_time = 100;
     uint64_t next_sort_seq = 0;
+    treeview *next_retired = nullptr;
 };
+treeview *g_tv_retired_head = nullptr;
+void tv_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_tv_retired_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    treeview *list = __atomic_exchange_n(&g_tv_retired_head, (treeview *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { treeview *nx = list->next_retired; delete list; list = nx; }
+}
+TT_RETIRE_DRAIN_HOOK(g_tv_drain_hook, tv_drain_retired)
+void tv_retire(treeview *t)
+{
+    treeview *h = __atomic_load_n(&g_tv_retired_head, __ATOMIC_RELAXED);
+    do { t->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_tv_retired_head, &h, t, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_tv_drain_hook);
+}
 DWORD tv_style(treeview *t) { return style_of(t->hwnd); }
 node *item_of(treeview *t, void *h) { node *n = (node *)h; return n && t->live.count(n) ? n : nullptr; }
 node *any_live_item(treeview *t, void *h)
@@ -406,8 +425,22 @@ RECT text_rect(treeview *t, node *n, int row)
 
 /* ------------------------------------------------------------------ scrolling */
 
-void unwind_in_scroll(void *p) { auto *t = (treeview *)p; t->in_scroll = false; tt::ctl_release(t); }
-void unwind_deleting(void *p) { auto *t = (treeview *)p; t->deleting = false; tt::ctl_release(t); }
+void unwind_in_scroll(void *p)
+{
+    auto *t = (treeview *)p;
+    if (!t) return;
+    __atomic_store_n(&t->in_scroll, false, __ATOMIC_RELEASE);
+    if (__atomic_sub_fetch(&t->refs, 1u, __ATOMIC_ACQ_REL) == 0)
+        tv_retire(t);
+}
+void unwind_deleting(void *p)
+{
+    auto *t = (treeview *)p;
+    if (!t) return;
+    __atomic_store_n(&t->deleting, false, __ATOMIC_RELEASE);
+    if (__atomic_sub_fetch(&t->refs, 1u, __ATOMIC_ACQ_REL) == 0)
+        tv_retire(t);
+}
 void unwind_node_deleting(void *p)
 {
     node *n = (node *)p;
@@ -416,7 +449,18 @@ void unwind_node_deleting(void *p)
 }
 struct FlagDone {
     treeview *t; bool treeview::*flag; tt::UnwindUndo &u;
-    ~FlagDone() { u.end(); t->*flag = false; tt::ctl_release(t); }
+    ~FlagDone()
+    {
+        bool del = false;
+        {
+            tt::NoStop ns;
+            u.end();
+            __atomic_store_n(&(t->*flag), false, __ATOMIC_RELEASE);
+            del = (__atomic_sub_fetch(&t->refs, 1u, __ATOMIC_ACQ_REL) == 0);
+        }
+        if (del) delete t;
+        tv_drain_retired();
+    }
 };
 
 struct TvGdiGuard {
@@ -475,10 +519,14 @@ int tv_text_out(const std::u16string &s, void *buf, int n, bool ansi)
     if (t->in_scroll || (tv_style(t) & TVS_NOSCROLL)) return;
     if (!t->redraw) { t->scroll_dirty = true; return; }
     t->scroll_dirty = false;
-    __atomic_add_fetch(&t->refs, 1u, __ATOMIC_RELAXED);
-    tt::UnwindUndo scroll_undo(t, unwind_in_scroll);
+    tt::UnwindUndo scroll_undo((void *)nullptr, unwind_in_scroll, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        __atomic_add_fetch(&t->refs, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&t->in_scroll, true, __ATOMIC_RELEASE);
+        scroll_undo.held(t);
+    }
     FlagDone scroll_done{ t, &treeview::in_scroll, scroll_undo };
-    t->in_scroll = true;
     const std::vector<node *> &v = visible_cached(t);
     int n = (int)v.size(), pp = rows_visible(t);
     t->vis_count = n;
@@ -911,10 +959,14 @@ void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
                 t->scroll_dirty = true;
                 tt_undo_left();
                 if (t->redraw && !t->in_scroll) {
-                    __atomic_add_fetch(&t->refs, 1u, __ATOMIC_RELAXED);
-                    tt::UnwindUndo scroll_undo(t, unwind_in_scroll);
+                    tt::UnwindUndo scroll_undo((void *)nullptr, unwind_in_scroll, /*at_end=*/true);
+                    {
+                        tt::NoStop ns;
+                        __atomic_add_fetch(&t->refs, 1u, __ATOMIC_RELAXED);
+                        __atomic_store_n(&t->in_scroll, true, __ATOMIC_RELEASE);
+                        scroll_undo.held(t);
+                    }
                     FlagDone scroll_done{ t, &treeview::in_scroll, scroll_undo };
-                    t->in_scroll = true;
                     int pp = rows_visible(t);
                     UI("user32", SetScrollInfo, int (WINAPI *)(HWND, int, const SCROLLINFO_ *, BOOL));
                     UI("user32", IsWindowVisible, BOOL (WINAPI *)(HWND));
@@ -1687,10 +1739,14 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         tt_undo_left_below();
         if (!lp || (void *)lp == TVI_ROOT_) {   /* everything: the selection does not wander from item to item meanwhile */
             {
-                __atomic_add_fetch(&t->refs, 1u, __ATOMIC_RELAXED);
-                tt::UnwindUndo del_undo(t, unwind_deleting);
+                tt::UnwindUndo del_undo((void *)nullptr, unwind_deleting, /*at_end=*/true);
+                {
+                    tt::NoStop ns;
+                    __atomic_add_fetch(&t->refs, 1u, __ATOMIC_RELAXED);
+                    __atomic_store_n(&t->deleting, true, __ATOMIC_RELEASE);
+                    del_undo.held(t);
+                }
                 FlagDone del_done{ t, &treeview::deleting, del_undo };
-                t->deleting = true;
                 for (;;) {
                     node *child = nullptr;
                     for (node *k = t->root.last_child; k; k = k->prev_sib) {

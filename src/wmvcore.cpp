@@ -3358,13 +3358,51 @@ public:
         return E_INVALIDARG;
     }
 };
-class RefClockStub final : public TearOff<IReferenceClock_> {
+struct RefClockState {
     struct Advise { DWORD_PTR cookie; LONGLONG due; LONGLONG period; HANDLE h; bool periodic; };
-    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cv_;
-    std::vector<Advise> items_;
-    DWORD_PTR next_cookie_ = 1;
-    bool running_ = false, stop_req_ = false, signaling_ = false;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv;
+    std::vector<Advise> items;
+    DWORD_PTR next_cookie = 1;
+    bool running = false, stop_req = false, signaling = false;
+    uint32_t alive_refs = 1; /* 1 for RefClockStub, +1 while worker_entry runs */
+    RefClockState *next_retired = nullptr;
+    RefClockState()
+    {
+        pthread_condattr_t a;
+        pthread_condattr_init(&a);
+        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+        pthread_cond_init(&cv, &a);
+        pthread_condattr_destroy(&a);
+    }
+    ~RefClockState()
+    {
+        pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&lock);
+    }
+};
+static RefClockState *g_wmv_refclock_retired_head = nullptr;
+static void wmv_drain_retired_refclocks(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_wmv_refclock_retired_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    RefClockState *list = __atomic_exchange_n(&g_wmv_refclock_retired_head, (RefClockState *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        RefClockState *nx = list->next_retired;
+        delete list;
+        list = nx;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_wmv_refclock_drain_hook, wmv_drain_retired_refclocks)
+static void wmv_retire_refclock(RefClockState *st)
+{
+    RefClockState *h = __atomic_load_n(&g_wmv_refclock_retired_head, __ATOMIC_RELAXED);
+    do { st->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_wmv_refclock_retired_head, &h, st, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_wmv_refclock_drain_hook);
+}
+class RefClockStub final : public TearOff<IReferenceClock_> {
+    RefClockState *st_ = nullptr;
 
     static LONGLONG sat_add(LONGLONG a, LONGLONG b)
     {
@@ -3392,106 +3430,120 @@ class RefClockStub final : public TearOff<IReferenceClock_> {
     }
     static void worker_end_host(void *p)
     {
-        RefClockStub *self = (RefClockStub *)p;
-        if (!self) return;
-        tt::PlainLock l(self->lock_);
-        self->signaling_ = false;
-        self->running_ = false;
-        pthread_cond_broadcast(&self->cv_);
+        RefClockState *st = static_cast<RefClockState *>(p);
+        if (!st) return;
+        {
+            tt::PlainLock l(st->lock);
+            st->signaling = false;
+            st->running = false;
+            pthread_cond_broadcast(&st->cv);
+        }
+        if (__atomic_sub_fetch(&st->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u)
+            wmv_retire_refclock(st);
     }
     static void worker_entry(void *p)
     {
-        RefClockStub *self = (RefClockStub *)p;
-        tt::UnwindUndo worker_guard(self, worker_end_host, /*at_end=*/true);
-        pthread_mutex_lock(&self->lock_);
+        RefClockState *st = static_cast<RefClockState *>(p);
+        tt::UnwindUndo worker_guard(st, worker_end_host, /*at_end=*/true);
+        bool retire_self = false;
         for (;;) {
-            if (self->stop_req_ || tt_process_only_exiter()) break;
-            if (self->items_.empty()) {
-                tt_cond_wait_look(&self->cv_, &self->lock_);
-                continue;
-            }
-            LONGLONG now = now_100ns();
-            LONGLONG earliest = INT64_MAX;
             std::vector<std::pair<HANDLE, bool>> fire;
-            for (size_t i = 0; i < self->items_.size(); ) {
-                Advise &a = self->items_[i];
-                if (a.due <= now) {
-                    fire.push_back({ a.h, a.periodic });
-                    if (a.periodic) {
-                        if (a.period > 0) {
-                            uint64_t behind = (uint64_t)now - (uint64_t)a.due;
-                            uint64_t p = (uint64_t)a.period;
-                            uint64_t q = behind / p;
-                            if (q < (uint64_t)INT64_MAX / p)
-                                a.due = sat_add(a.due, (LONGLONG)((q + 1) * p));
-                            else
-                                a.due = sat_add(now, a.period);
-                        } else {
-                            a.due = INT64_MAX;
-                        }
-                        if (a.due < earliest) earliest = a.due;
-                        i++;
-                    } else {
-                        self->items_.erase(self->items_.begin() + (ptrdiff_t)i);
+            bool exit_loop = false;
+            {
+                tt::ScopedLock l(st->lock);
+                for (;;) {
+                    if (st->stop_req || tt_process_only_exiter()) {
+                        worker_guard.end();
+                        st->running = false;
+                        pthread_cond_broadcast(&st->cv);
+                        retire_self = (__atomic_sub_fetch(&st->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u);
+                        exit_loop = true;
+                        break;
                     }
-                } else {
-                    if (a.due < earliest) earliest = a.due;
-                    i++;
+                    if (st->items.empty()) {
+                        tt_cond_wait_look(&st->cv, &st->lock);
+                        continue;
+                    }
+                    LONGLONG now = now_100ns();
+                    LONGLONG earliest = INT64_MAX;
+                    for (size_t i = 0; i < st->items.size(); ) {
+                        RefClockState::Advise &a = st->items[i];
+                        if (a.due <= now) {
+                            fire.push_back({ a.h, a.periodic });
+                            if (a.periodic) {
+                                if (a.period > 0) {
+                                    uint64_t behind = (uint64_t)now - (uint64_t)a.due;
+                                    uint64_t per = (uint64_t)a.period;
+                                    uint64_t q = behind / per;
+                                    if (q < (uint64_t)INT64_MAX / per)
+                                        a.due = sat_add(a.due, (LONGLONG)((q + 1) * per));
+                                    else
+                                        a.due = sat_add(now, a.period);
+                                } else {
+                                    a.due = INT64_MAX;
+                                }
+                                if (a.due < earliest) earliest = a.due;
+                                i++;
+                            } else {
+                                st->items.erase(st->items.begin() + (ptrdiff_t)i);
+                            }
+                        } else {
+                            if (a.due < earliest) earliest = a.due;
+                            i++;
+                        }
+                    }
+                    if (!fire.empty()) {
+                        st->signaling = true;
+                        break;
+                    }
+                    int64_t dl_ns = (earliest <= 0) ? 0
+                        : (earliest >= INT64_MAX / 100LL) ? -1
+                        : (earliest * 100LL);
+                    tt_cond_wait_look(&st->cv, &st->lock, dl_ns);
                 }
             }
-            if (!fire.empty()) {
-                self->signaling_ = true;
-                pthread_mutex_unlock(&self->lock_);
-                for (auto &f : fire) signal_handle(f.first, f.second);
-                pthread_mutex_lock(&self->lock_);
-                self->signaling_ = false;
-                pthread_cond_broadcast(&self->cv_);
-                continue;
+            if (exit_loop) break;
+            for (auto &f : fire) signal_handle(f.first, f.second);
+            {
+                tt::ScopedLock l(st->lock);
+                st->signaling = false;
+                pthread_cond_broadcast(&st->cv);
             }
-            constexpr int64_t kMaxSec = (int64_t)std::numeric_limits<time_t>::max() - 1;
-            int64_t sec = earliest / 10000000LL;
-            long nsec = (long)((earliest % 10000000LL) * 100LL);
-            if (sec < 0) { sec = 0; nsec = 0; }
-            else if (sec > kMaxSec) { sec = kMaxSec; nsec = 0; }
-            struct timespec dl{};
-            dl.tv_sec = (time_t)sec;
-            dl.tv_nsec = nsec;
-            pthread_cond_clockwait(&self->cv_, &self->lock_, CLOCK_MONOTONIC, &dl);
         }
-        worker_guard.end();
-        self->running_ = false;
-        pthread_cond_broadcast(&self->cv_);
-        pthread_mutex_unlock(&self->lock_);
+        if (retire_self) delete st;
     }
     bool ensure_thread_locked()
     {
-        if (running_) return true;
-        stop_req_ = false;
-        running_ = true;
-        if (!tt_mf_thread(worker_entry, this)) { running_ = false; return false; }
+        if (st_->running) return true;
+        st_->stop_req = false;
+        st_->running = true;
+        __atomic_add_fetch(&st_->alive_refs, 1u, __ATOMIC_RELAXED);
+        if (!tt_mf_thread(worker_entry, st_)) {
+            st_->running = false;
+            __atomic_sub_fetch(&st_->alive_refs, 1u, __ATOMIC_ACQ_REL);
+            return false;
+        }
         return true;
     }
 public:
-    explicit RefClockStub(tt::IUnknown *o) : TearOff(o)
-    {
-        pthread_condattr_t a;
-        pthread_condattr_init(&a);
-        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-        pthread_cond_init(&cv_, &a);
-        pthread_condattr_destroy(&a);
-    }
+    explicit RefClockStub(tt::IUnknown *o) : TearOff(o), st_(new (std::nothrow) RefClockState()) {}
     ~RefClockStub()
     {
-        {
-            tt::ScopedLock l(lock_);
-            if (running_) {
-                stop_req_ = true;
-                pthread_cond_broadcast(&cv_);
-                while (running_ && !tt_process_only_exiter()) tt_cond_wait_look(&cv_, &lock_);
+        if (st_) {
+            bool retire_self = false;
+            {
+                tt::ScopedLock l(st_->lock);
+                if (st_->running) {
+                    st_->stop_req = true;
+                    pthread_cond_broadcast(&st_->cv);
+                    while (st_->running && !tt_process_only_exiter()) tt_cond_wait_look(&st_->cv, &st_->lock);
+                }
+                retire_self = (__atomic_sub_fetch(&st_->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u);
             }
+            if (retire_self) delete st_;
+            st_ = nullptr;
         }
-        pthread_cond_destroy(&cv_);
-        pthread_mutex_destroy(&lock_);
+        wmv_drain_retired_refclocks();
     }
     HRESULT WINAPI GetTime(LONGLONG *t) override
     {
@@ -3504,20 +3556,21 @@ public:
         if (!cookie || !tt_mem_writable(cookie, sizeof(*cookie))) return E_POINTER;
         *cookie = 0;
         if (!ev) return E_INVALIDARG;
+        if (!st_) return E_OUTOFMEMORY;
         LONGLONG due = sat_add(base, off);
         DWORD_PTR c = 0;
         if (due <= now_100ns()) {
             signal_handle(ev, false);
-            { tt::ScopedLock l(lock_); c = next_cookie_++; }
+            { tt::ScopedLock l(st_->lock); c = st_->next_cookie++; }
             *cookie = c;
             return S_OK;
         }
         {
-            tt::ScopedLock l(lock_);
+            tt::ScopedLock l(st_->lock);
             if (!ensure_thread_locked()) return E_OUTOFMEMORY;
-            c = next_cookie_++;
-            items_.push_back({ c, due, 0, ev, false });
-            pthread_cond_broadcast(&cv_);
+            c = st_->next_cookie++;
+            st_->items.push_back({ c, due, 0, ev, false });
+            pthread_cond_broadcast(&st_->cv);
         }
         *cookie = c;
         return S_OK;
@@ -3527,30 +3580,32 @@ public:
         if (!cookie || !tt_mem_writable(cookie, sizeof(*cookie))) return E_POINTER;
         *cookie = 0;
         if (!sem || period <= 0) return E_INVALIDARG;
+        if (!st_) return E_OUTOFMEMORY;
         DWORD_PTR c = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::ScopedLock l(st_->lock);
             if (!ensure_thread_locked()) return E_OUTOFMEMORY;
-            c = next_cookie_++;
-            items_.push_back({ c, start, period, sem, true });
-            pthread_cond_broadcast(&cv_);
+            c = st_->next_cookie++;
+            st_->items.push_back({ c, start, period, sem, true });
+            pthread_cond_broadcast(&st_->cv);
         }
         *cookie = c;
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD_PTR cookie) override
     {
-        tt::ScopedLock l(lock_);
+        if (!st_) return S_FALSE;
+        tt::ScopedLock l(st_->lock);
         bool found = false;
-        for (auto it = items_.begin(); it != items_.end(); ++it) {
+        for (auto it = st_->items.begin(); it != st_->items.end(); ++it) {
             if (it->cookie == cookie) {
-                items_.erase(it);
-                pthread_cond_broadcast(&cv_);
+                st_->items.erase(it);
+                pthread_cond_broadcast(&st_->cv);
                 found = true;
                 break;
             }
         }
-        while (signaling_ && !tt_process_only_exiter()) tt_cond_wait_look(&cv_, &lock_);
+        while (st_->signaling && !tt_process_only_exiter()) tt_cond_wait_look(&st_->cv, &st_->lock);
         return found ? S_OK : S_FALSE;
     }
 };

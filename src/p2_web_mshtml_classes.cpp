@@ -51,6 +51,7 @@ static bool p2m_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include "util/plain_lock.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
 #include "util/dib.h"
@@ -6874,13 +6875,37 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         return true;
     }
 
+    static inline int32_t proto_retired_mta_drops_ = 0;
+    static void proto_drain_retired_mta(void)
+    {
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+        int32_t cur = __atomic_load_n(&proto_retired_mta_drops_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&proto_retired_mta_drops_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                tt_com_mta_usage(-1);
+                cur = __atomic_load_n(&proto_retired_mta_drops_, __ATOMIC_ACQUIRE);
+            }
+        }
+    }
+    static inline tt_retire_drain_hook proto_mta_drain_hook_ = { proto_drain_retired_mta, nullptr, 0u, 0u };
+    static void proto_mta_defer_drop(void *p)
+    {
+        if (!p) return;
+        __atomic_add_fetch(&proto_retired_mta_drops_, 1, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&proto_mta_drain_hook_);
+    }
+
     static DWORD WINAPI http_worker_entry(void *param)
     {
         auto *self = static_cast<ProtocolObj *>(param);
         tt_undo_left();
-        tt::UnwindUndo mta_u(nullptr, [](void *x) { if (x) tt_com_mta_usage(-1); });
-        tt_com_mta_usage(1);
-        mta_u.held((void *)1);
+        tt_retire_drain_register(&proto_mta_drain_hook_);
+        tt::UnwindUndo mta_u(nullptr, proto_mta_defer_drop, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            tt_com_mta_usage(1);
+            mta_u.held((void *)1);
+        }
         bool aborted = false, drop_ref = false;
         {
             tt::ScopedLock lk(self->mu_);
@@ -6892,8 +6917,13 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         }
         if (!aborted) self->http_worker_main(false);
         if (drop_ref) self->Release();
-        mta_u.end();
-        tt_com_mta_usage(-1);
+        {
+            tt::NoStop ns;
+            mta_u.end();
+            __atomic_add_fetch(&proto_retired_mta_drops_, 1, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&proto_mta_drain_hook_);
+        }
+        proto_drain_retired_mta();
         return 0;
     }
 
