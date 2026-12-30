@@ -22960,3 +22960,12 @@ src/xusb.cpp                          ^test_h46_p1_apc09_11_ret_1440\b
 src/cryptui.cpp                       ^test_h46_p1_apc09_11_ret_1440\b
 src/rasapi32.cpp                      ^test_h46_p1_apc09_11_ret_1440\b
 tests/test_h46_p1_apc09_11_ret_1440.c ^test_h46_p1_apc09_11_ret_1440\b
+# test_p0_bodycam_eac_p10_1440: BODYCAM-EAC-P10 (Wine builtin DLL sig at DOS+0x40, non-zero ntdll EP, 7 Proton ntdll exports, tt_builtin_image_nt_off)
+src/builtin_image.h                   ^test_p0_bodycam_eac_p10_1440\b
+src/builtin_programs.cpp              ^test_p0_bodycam_eac_p10_1440\b
+src/loader.cpp                        ^test_p0_bodycam_eac_p10_1440\b
+src/ntdll_vm.cpp                      ^test_p0_bodycam_eac_p10_1440\b
+src/unixlib.cpp                       ^test_p0_bodycam_eac_p10_1440\b
+Makefile                              ^test_p0_bodycam_eac_p10_1440\b
+tests/anticheat_unix.c                ^test_p0_bodycam_eac_p10_1440\b
+tests/test_p0_bodycam_eac_p10_1440.c  ^test_p0_bodycam_eac_p10_1440\b

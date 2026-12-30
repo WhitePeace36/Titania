@@ -9776,6 +9776,60 @@ run "test_h47_p1_av03_04_05_07_1440 (Bug Hunt 47 P1 H47-AV-03/04/05/07 & H47-UNI
 run "test_h47_p1_sib02_dw_av2_1440 (Hunt 47 P1 H47-SIB-02 dwrite_layout SetFontFamilyName/SetLocaleName NUL race, H47-AV-02 dwrite chunked/cold fault safety & user32_misc BFS htab, H46-SEC-04 WindowStation/Desktop unlabeled MIC & <2 imp, H46-UNW-10 orpc ScopedLock, H46-NLS-08 nls LCID/neg-name caches & lock-free collator)" "TEST_H47_P1_SIB02_DW_AV2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h47_p1_sib02_dw_av2_1440.exe
 run "test_h47_p1_com_rem_s1_1440 (Hunt 47 P1 remaining COM/SEH/ABA/unification: ws2_32_sock ABA, uiautomation/wic/p4_com_classes SEH, moniker/hlink/oleaut32_record destructors, mfsinks/mfsource ComBox, marshal IStream staging)" "TEST_H47_P1_COM_REM_S1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h47_p1_com_rem_s1_1440.exe
 run "test_h46_p1_apc09_11_ret_1440 (Bug Hunt 46 P1 H46-APC-09/10/11 retire-drain registry & THREAD_PARKS order + H46-SIB-27 NtRequestPort/NtReplyWaitReplyPort token parity)" "TEST_H46_P1_APC09_11_RET_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h46_p1_apc09_11_ret_1440.exe
+run "test_p0_bodycam_eac_p10_1440 (BODYCAM-EAC-P10: Wine builtin DLL signature at DOS+0x40 on-disk & EOS in-memory, non-zero ntdll AddressOfEntryPoint & LDR EntryPoint, 7 Proton ntdll exports, tt_builtin_image_nt_off both stubs)" "TEST_P0_BODYCAM_EAC_P10_1440 OK" python3 -I -c '
+import os, shutil, struct, subprocess, sys, tempfile
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+wsig = b"Wine builtin DLL" + b"\x00" * 16
+if x64:
+    for dll in ("ntdll.dll", "kernel32.dll", "kernelbase.dll"):
+        p = os.path.abspath(os.path.join("..", "lib", "wine", "x86_64-windows", dll))
+        if not os.path.isfile(p): fail("missing core dll: " + p)
+        data = open(p, "rb").read()
+        if data[0x40:0x60] != wsig:
+            fail("%s+0x40 mismatch: %r" % (dll, data[0x40:0x60]))
+        if data[0x60:0xF8] != b"\x00" * (0xF8 - 0x60):
+            fail("%s+0x60..0xF7 not zeroed: %r" % (dll, data[0x60:0x80]))
+        lf = struct.unpack_from("<I", data, 0x3C)[0]
+        if lf != 0xF8: fail("%s e_lfanew=0x%x != 0xF8" % (dll, lf))
+        if dll == "ntdll.dll":
+            ep = struct.unpack_from("<I", data, lf + 24 + 16)[0]
+            if ep == 0 or (ep & 15) != 0:
+                fail("on-disk ntdll.dll bad AddressOfEntryPoint=0x%x" % ep)
+            if data[ep:ep+6] != b"\xb8\x01\x00\x00\x00\xc3":
+                fail("on-disk ntdll.dll EP bytes=%r" % data[ep:ep+6])
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_p0_bodycam_eac_p10_1440.exe")
+e0 = base_env.copy(); e0["TITANIA_TEST_HOOKS"] = "1"
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=e0, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
+    r1 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p10"], env=e1, capture_output=True, text=True)
+    if r1.returncode != 0: fail("i386 --eos-p10 failed rc=%d out=%r err=%r" % (r1.returncode, r1.stdout, r1.stderr))
+    print("TEST_P0_BODYCAM_EAC_P10_1440 OK"); sys.exit(0)
+td = tempfile.mkdtemp(prefix="tt-p10-v19-")
+try:
+    lg = os.path.join(td, "v19.log")
+    ep10 = base_env.copy()
+    ep10.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+                 "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+                 "TT_V19_LOG": lg, "TT_V19_TARGET": "proton", "TT_V19_STRICT_P6": "1", "TT_V19_STRICT_P10": "1"})
+    rp10 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p10"],
+                          env=ep10, capture_output=True, text=True)
+    ltxt = open(lg).read() if os.path.exists(lg) else ""
+    if rp10.returncode != 0:
+        fail("--eos-p10 failed rc=%d out=%r err=%r log=%r" % (rp10.returncode, rp10.stdout, rp10.stderr, ltxt))
+    for need in ("V19_P10 ntdll.dll hdr_sig=1 ", "V19_P10 kernel32.dll hdr_sig=1 nt_sig=1 ", "ldr_ep_ok=1", "V19_P10 kernelbase.dll hdr_sig=1 ", "V19_HOOKED ntdll_on_k32 ", "V19_HOOKED kernel32_on_kb "):
+        if need not in ltxt:
+            fail("missing %r in P10 v19 log: %r" % (need, ltxt))
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_P0_BODYCAM_EAC_P10_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

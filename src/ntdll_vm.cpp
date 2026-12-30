@@ -85,7 +85,9 @@ NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
 NTSTATUS tt_nt_new_object_name(const void *oa, DWORD access, std::u16string &out);
 bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64_out, bool &inherit_out, NTSTATUS *status_out);
 HANDLE tt_section_from_pe_fd(int fd, DWORD access, bool inherit);   /* file_map.cpp */
-bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
+bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);        /* loader.cpp */
+bool tt_builtin_image_file_wine(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
+bool tt_anticheat_eos_game(void);                                                /* anticheat.cpp */
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 uintptr_t tt_vm_place_top(void);
 /* [a, a + n) reaches beyond the user space of a 64-bit process: STATUS_INVALID_PARAMETER before anything else is looked at. WoW64 has no such check */
@@ -1147,8 +1149,14 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
     }
     if (!h) {
         std::vector<uint8_t> img;
-        if (!wow64 || !TT_64) tt_builtin_image_file(lname.c_str(), img);
-        else minimal_pe32_image(img);
+        bool is_core = !strcasecmp(lname.c_str(), "ntdll") || !strcasecmp(lname.c_str(), "kernel32") ||
+                       !strcasecmp(lname.c_str(), "kernelbase");
+        if (!wow64 || !TT_64) {
+            if (is_core && tt_anticheat_eos_game()) tt_builtin_image_file_wine(lname.c_str(), img);
+            else tt_builtin_image_file(lname.c_str(), img);
+        } else {
+            minimal_pe32_image(img);
+        }
         int fd = memfd_create(dll.c_str(), MFD_CLOEXEC);   /* the name tells map_image_view the module */
         if (fd < 0) return ST_NO_MEMORY;
         size_t off = 0;

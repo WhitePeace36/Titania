@@ -592,17 +592,50 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                     v19_log_ldr_state(logp, dll, gs);
                 int strict_p5 = getenv("TT_V19_STRICT_P5") != NULL;
                 int strict_p6 = getenv("TT_V19_STRICT_P6") != NULL;
+                int strict_p10 = getenv("TT_V19_STRICT_P10") != NULL;
                 int p5_gate = (!strict_p5 && !strict_p6) || (caller_ntso && libwine);
                 int rw_ok = (prot == (PROT_READ | PROT_WRITE));
                 int p6_gate = !strict_p6 || (res_ok && __atomic_load_n(&v19_res_noreplace, __ATOMIC_ACQUIRE) &&
                                              rw_ok && __atomic_load_n(&v19_main_exe_hdr, __ATOMIC_ACQUIRE));
                 int hdr_ok = (off == 0 && fixed && rw_ok);
-                if (hdr_ok && orig && p3 && pidfile && gs_ok && p5_gate && p6_gate) {
+                int p10_gate = 1;
+                if (strict_p10 && hdr_ok && orig && p3 && gs_ok && len >= 0x1000) {
+                    static const char wsig[32] = "Wine builtin DLL";
+                    int hdr_sig = memcmp((const uint8_t *)ret + 0x40, wsig, 32) == 0;
+                    int nt_sig = 1, ldr_ep_ok = 1;
+                    uint32_t nt_ep = 0;
+                    if (!strcmp(dll, "kernel32.dll")) {
+                        uint8_t *nt = v19_find_ldr_base(gs, "ntdll.dll");
+                        nt_sig = (nt != NULL && memcmp(nt + 0x40, wsig, 32) == 0);
+                        if (nt) {
+                            uint32_t pe_off = *(const uint32_t *)(nt + 0x3c);
+                            if (pe_off + 0x2c <= 0x1000) nt_ep = *(const uint32_t *)(nt + pe_off + 0x28);
+                            uint8_t *peb = *(uint8_t **)(gs + 0x60);
+                            uint8_t *ldr = peb ? *(uint8_t **)(peb + 0x18) : NULL;
+                            void *ldr_ep = NULL;
+                            if (ldr) {
+                                uint8_t *head = ldr + 0x10;
+                                int guard = 0;
+                                for (uint8_t *cur = *(uint8_t **)head; cur && cur != head && guard++ < 128; cur = *(uint8_t **)cur) {
+                                    if (*(uint8_t **)(cur + 0x30) == nt) { ldr_ep = *(void **)(cur + 0x38); break; }
+                                }
+                            }
+                            ldr_ep_ok = (nt_ep != 0 && ldr_ep == (void *)(nt + nt_ep));
+                        } else {
+                            ldr_ep_ok = 0;
+                        }
+                    }
+                    snprintf(line, sizeof line, "V19_P10 %s hdr_sig=%d nt_sig=%d nt_ep=0x%x ldr_ep_ok=%d\n",
+                             dll, hdr_sig, nt_sig, (unsigned)nt_ep, ldr_ep_ok);
+                    v19_log_line(logp, line);
+                    p10_gate = hdr_sig && nt_sig && ldr_ep_ok;
+                }
+                if (hdr_ok && orig && p3 && pidfile && gs_ok && p5_gate && p6_gate && p10_gate) {
                     if (!strcmp(dll, "ntdll.dll")) __atomic_store_n(&v19_ntdll_hdr, 1, __ATOMIC_RELEASE);
                     else if (!strcmp(dll, "kernel32.dll")) __atomic_store_n(&v19_k32_hdr, 1, __ATOMIC_RELEASE);
                 }
                 const char *target = getenv("TT_V19_TARGET");
-                if (target && orig && p3 && pidfile && gs_ok && p5_gate && p6_gate) {
+                if (target && orig && p3 && pidfile && gs_ok && p5_gate && p6_gate && p10_gate) {
                     if (!strcmp(target, "proton") && hdr_ok) {
                         /* Real GE-Proton EAC v1.9.0 trigger order: patch ntdll inside kernel32.dll header mmap,
                          * then patch kernel32!GetProcAddress inside kernelbase.dll header mmap. */

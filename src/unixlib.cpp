@@ -462,9 +462,12 @@ static inline void ucall_pop(uintptr_t sp)
     tt_unix_call_depth = tt_unix_call_n ? ucall_items[tt_unix_call_n - 1].depth : 0;
 }
 
+static const uint8_t ntdll_unixlib_sentinel = 0;
+
 static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, void *args)
 {
     if (!handle) return ST_DLL_NOT_FOUND;
+    if (handle == (UINT64)(uintptr_t)&ntdll_unixlib_sentinel) return ST_NOT_IMPLEMENTED;
     if (handle != (UINT64)(ULONG_PTR)handle) return ST_INVALID_PARAMETER;
     const unixlib_entry_t *table = (const unixlib_entry_t *)(ULONG_PTR)handle;
     if ((size_t)code > (UINTPTR_MAX - (uintptr_t)table) / sizeof(unixlib_entry_t)) return ST_INVALID_PARAMETER;
@@ -486,7 +489,12 @@ static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, vo
     return st;
 }
 static void *dispatcher_ptr = (void *)unix_call_dispatcher;   /* ntdll!__wine_unix_call_dispatcher */
+static NTSTATUS WINAPI wine_syscall_dispatcher_stub(void) { return ST_NOT_IMPLEMENTED; }
+static void *syscall_dispatcher_ptr = (void *)wine_syscall_dispatcher_stub;   /* ntdll!__wine_syscall_dispatcher */
+static UINT64 unixlib_handle_val = (UINT64)(uintptr_t)&ntdll_unixlib_sentinel;   /* ntdll!__wine_unixlib_handle */
 void *tt_unix_call_dispatcher_fn(void) { return (void *)unix_call_dispatcher; }
+void *tt_wine_syscall_dispatcher_fn(void) { return (void *)wine_syscall_dispatcher_stub; }
+UINT64 tt_wine_ntdll_unixlib_handle(void) { return (UINT64)(uintptr_t)&ntdll_unixlib_sentinel; }
 extern "C" void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp)
 {
     slot[0] = sp;
@@ -585,6 +593,31 @@ NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE
 }
 
 static WINAPI NTSTATUS tt___wine_unix_call(UINT64 handle, unsigned int code, void *args) { return unix_call_dispatcher(handle, code, args); }
+static WINAPI DWORD tt___wine_ctrl_routine(void *arg) { (void)arg; return (DWORD)ST_NOT_IMPLEMENTED; }
+static WINAPI NTSTATUS tt___wine_unix_spawnvp(char *const argv[], int wait) { (void)argv; (void)wait; return ST_NOT_IMPLEMENTED; }
+static CDECL unsigned int tt_wine_server_call(void *req) { (void)req; return (unsigned int)ST_NOT_IMPLEMENTED; }
+static CDECL NTSTATUS tt_wine_server_fd_to_handle(int fd, unsigned int access, unsigned int attributes, HANDLE *handle)
+{
+    (void)fd; (void)access; (void)attributes;
+    if (handle) {
+        HANDLE h = nullptr;
+        (void)tt_poke_copy(handle, &h, sizeof h);
+    }
+    return ST_NOT_IMPLEMENTED;
+}
+static CDECL NTSTATUS tt_wine_server_handle_to_fd(HANDLE handle, unsigned int access, int *unix_fd, unsigned int *options)
+{
+    (void)handle; (void)access;
+    if (unix_fd) {
+        int f = -1;
+        (void)tt_poke_copy(unix_fd, &f, sizeof f);
+    }
+    if (options) {
+        unsigned int o = 0;
+        (void)tt_poke_copy(options, &o, sizeof o);
+    }
+    return ST_NOT_IMPLEMENTED;
+}
 /* the callback's result is copied: its stack is gone once we are back in KeUserModeCallback */
 static WINAPI NTSTATUS tt_NtCallbackReturn(void *ret, ULONG ret_len, NTSTATUS status)
 {
@@ -1003,4 +1036,8 @@ static WINAPI int tt___wine_dbg_write(const char *str, unsigned int len)
 TT_EXPORTS("ntdll", unixlib,
     TT_X(__wine_dbg_get_channel_flags), TT_X(__wine_dbg_strdup), TT_X(__wine_dbg_output), TT_X(__wine_dbg_header),
     TT_X(__wine_dbg_write), TT_X(__wine_unix_call), { "__wine_unix_call_dispatcher", (void *)&dispatcher_ptr },
+    { "__wine_syscall_dispatcher", (void *)&syscall_dispatcher_ptr },
+    { "__wine_unixlib_handle", (void *)&unixlib_handle_val },
+    TT_X(__wine_ctrl_routine), TT_X(__wine_unix_spawnvp),
+    TT_X(wine_server_call), TT_X(wine_server_fd_to_handle), TT_X(wine_server_handle_to_fd),
     TT_X(NtCallbackReturn), { "ZwCallbackReturn", (void *)tt_NtCallbackReturn })

@@ -28,6 +28,8 @@ enum : uint32_t { TT_KERNEL_STUB_IMAGE_SIZE = 0x3000 };
 
 /* the DOS header, stub and padding into the zeroed b[0, TT_BUILTIN_NT_OFF) */
 void tt_builtin_dos_header(uint8_t *b);
+/* same DOS header with Wine's 32-byte "Wine builtin DLL" signature at +0x40 (Proton/EOS core DLLs) */
+void tt_builtin_dos_header_wine(uint8_t *b);
 /* the offset of the NT headers when b (the first n bytes of a file or view) is a builtin's image as
  * tt_builtin_image_file writes or wrote it (TT_BUILTIN_NT_OFF, TT_BUILTIN_NT_OFF_OLD), 0: it is none */
 uint32_t tt_builtin_image_nt_off(const uint8_t *b, size_t n);

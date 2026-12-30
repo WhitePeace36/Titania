@@ -957,7 +957,12 @@ uint32_t image_nt_off(const uint8_t *b, size_t n)
     if (lf == TT_BUILTIN_NT_OFF) {
         uint8_t want[TT_BUILTIN_NT_OFF] = {};
         tt_builtin_dos_header(want);
-        if (memcmp(b, want, sizeof want) || u32(lf + 8) != TT_BUILTIN_TIMESTAMP) return 0;
+        bool dos_ok = !memcmp(b, want, sizeof want);
+        if (!dos_ok) {
+            tt_builtin_dos_header_wine(want);
+            dos_ok = !memcmp(b, want, sizeof want);
+        }
+        if (!dos_ok || u32(lf + 8) != TT_BUILTIN_TIMESTAMP) return 0;
     } else {
         for (size_t i = 2; i < 0x3C; i++) if (b[i]) return 0;
     }
@@ -1288,6 +1293,9 @@ int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, boo
 void tt_builtin_images_install(const char *prefix)
 {
     extern bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
+#if TT_64
+    extern bool tt_builtin_image_file_wine(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
+#endif
     extern bool tt_syscall_stubs_active(void);
     if (TT_64 && !tt_syscall_stubs_active()) return;
     char key[160];
@@ -1328,8 +1336,10 @@ void tt_builtin_images_install(const char *prefix)
         p = sys + "/" + image_file(d);
         bool ok_img = tt_builtin_image_file(d, img) && write_image(p.c_str(), img);
 #if TT_64
-        if (ok_img && !pfx_x64w.empty() && (!strcmp(d, "ntdll") || !strcmp(d, "kernel32") || !strcmp(d, "kernelbase")))
-            ok_img = write_image((pfx_x64w + "/" + image_file(d)).c_str(), img);
+        if (ok_img && !pfx_x64w.empty() && (!strcmp(d, "ntdll") || !strcmp(d, "kernel32") || !strcmp(d, "kernelbase"))) {
+            std::vector<uint8_t> wimg;
+            ok_img = tt_builtin_image_file_wine(d, wimg) && write_image((pfx_x64w + "/" + image_file(d)).c_str(), wimg);
+        }
 #endif
         all &= ok_img;
         /* Remove stale extensionless dotted Titania images left by earlier prefixes before has_file_ext() */
@@ -1623,6 +1633,13 @@ void tt_builtin_dos_header(uint8_t *b)
     memcpy(b, dos_hdr, sizeof dos_hdr);
     *(uint32_t *)(b + 0x3C) = TT_BUILTIN_NT_OFF;
     memcpy(b + 0x40, DOS_STUB, sizeof DOS_STUB);
+}
+void tt_builtin_dos_header_wine(uint8_t *b)
+{
+    static const char wine_sig[32] = "Wine builtin DLL";
+    tt_builtin_dos_header(b);
+    memcpy(b + 0x40, wine_sig, sizeof wine_sig);
+    memset(b + 0x60, 0, TT_BUILTIN_NT_OFF - 0x60);
 }
 
 /* test hook (TITANIA_TEST_HOOKS=1, syscall.exe): the image of the builtin lname written to win_path as start-up writes

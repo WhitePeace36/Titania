@@ -1134,8 +1134,15 @@ static bool is_public_wine_export(const char *n)
            tt_str_is(n, "wine_unix_to_nt_file_name") ||
            tt_str_is(n, "wine_get_unix_file_name") ||
            tt_str_is(n, "wine_get_dos_file_name") ||
+           tt_str_is(n, "wine_server_call") ||
+           tt_str_is(n, "wine_server_fd_to_handle") ||
+           tt_str_is(n, "wine_server_handle_to_fd") ||
            tt_str_is(n, "__wine_unix_call") ||
            tt_str_is(n, "__wine_unix_call_dispatcher") ||
+           tt_str_is(n, "__wine_syscall_dispatcher") ||
+           tt_str_is(n, "__wine_unixlib_handle") ||
+           tt_str_is(n, "__wine_ctrl_routine") ||
+           tt_str_is(n, "__wine_unix_spawnvp") ||
            tt_str_is(n, "__wine_dbg_get_channel_flags") ||
            tt_str_is(n, "__wine_dbg_strdup") ||
            tt_str_is(n, "__wine_dbg_output") ||
@@ -2131,6 +2138,7 @@ enum : uint32_t {
     NT_BODY_CALL5_OFF   = 0x240,  /* in-image 5-arg call trampoline into ntdll exports (x64: .pdata/.xdata; i386: stdcall) */
     NT_BODY_WOW64_TRANS_OFF   = 0x280, /* i386 in-image Wow64Transition stub (jmp [ptrs+0x10]) */
     NT_BODY_WOW64_SYSCALL_OFF = 0x2A0, /* i386 in-image Wow64SystemServiceCall (jmp [ntdll!Wow64Transition]) */
+    NT_BODY_DLLMAIN_OFF       = 0x2C0, /* 16-byte aligned minimal ntdll DllMain returning TRUE (Proton/EOS AddressOfEntryPoint) */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (K32_BTIT_LEN bytes) */
     K32_BTIT_LEN        = 40,
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
@@ -2152,6 +2160,8 @@ enum : uint32_t {
     NT_DATA_WOW64_EXC_OFF = 0x20, /* x64 ntdll!Wow64PrepareForException pointer in .data page (NULL) */
     NT_DATA_UNIXCALL_OFF = 0x30,  /* ntdll!__wine_unix_call_dispatcher pointer in .data page */
     NT_DATA_FLTUSED_OFF = 0x40,   /* ntdll!_fltused (int32_t = 1) in .data page */
+    NT_DATA_SYSCALL_OFF = 0x50,   /* ntdll!__wine_syscall_dispatcher pointer in .data page */
+    NT_DATA_UNIXHANDLE_OFF = 0x60,/* ntdll!__wine_unixlib_handle (uint64_t) in .data page */
     NT_DATA_INITBLK_OFF = 0x100,  /* ntdll!LdrSystemDllInitBlock (PS_SYSTEM_DLL_INIT_BLOCK, 0xF0 bytes) */
     NT_DATA_PTRS_OFF    = 0x200,  /* ntdll nt_body_ptrs[] off .data + 0 so blind .data + 0 writes cannot clobber RtlUserThreadStart */
     NT_DATA_LDR_OFF     = 0x400,  /* ntdll in-image ldr_global_mem (PEB->Ldr, LdrpHashTable[32], PEB->LoaderLock) */
@@ -2442,6 +2452,8 @@ extern "C" void *tt_ntb_guest_scratch(size_t sz, size_t align)
 }
 #endif
 static_assert(NT_DATA_UNIXCALL_OFF + 8 <= NT_DATA_FLTUSED_OFF, "__wine_unix_call_dispatcher fits before _fltused");
+static_assert(NT_DATA_FLTUSED_OFF + 4 <= NT_DATA_SYSCALL_OFF && NT_DATA_SYSCALL_OFF + 8 <= NT_DATA_UNIXHANDLE_OFF &&
+              NT_DATA_UNIXHANDLE_OFF + 8 <= NT_DATA_INITBLK_OFF, "wine .data exports fit before LdrSystemDllInitBlock");
 static_assert(NT_DATA_INITBLK_OFF + sizeof(PS_SYSTEM_DLL_INIT_BLOCK) <= NT_DATA_PTRS_OFF, "nt_body_ptrs past LdrSystemDllInitBlock");
 static_assert(NT_DATA_PTRS_OFF + 0x40 <= NT_DATA_LDR_OFF, "ldr_global_mem past nt_body_ptrs");
 static_assert(NT_DATA_LDR_OFF + sizeof(ldr_global_mem) <= NT_DATA_PEBLOCK_OFF, "FastPebLock past ldr_global_mem");
@@ -3760,6 +3772,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 const char *en = ex_name(i);
                 if (ex_has_fwd(i)) continue;
                 if (tt_str_is(en, "LdrSystemDllInitBlock") || tt_str_is(en, "__wine_unix_call_dispatcher") ||
+                    tt_str_is(en, "__wine_syscall_dispatcher") || tt_str_is(en, "__wine_unixlib_handle") ||
                     tt_str_is(en, "_fltused") || tt_str_is(en, "Wow64Transition")) continue;
                 if (!is_code(ex_fn(i))) { extra_slots++; continue; }
                 if (tt_str_is(en, "KiUserExceptionDispatcher") || tt_str_is(en, "KiFastSystemCallRet") ||
@@ -3830,6 +3843,12 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             } else if (is_ntdll && tt_str_is(en, "__wine_unix_call_dispatcher")) {
                 if (!nt_ssn_layout) emit_pad(i);
                 f = L.data_rva + NT_DATA_UNIXCALL_OFF;
+            } else if (is_ntdll && tt_str_is(en, "__wine_syscall_dispatcher")) {
+                if (!nt_ssn_layout) emit_pad(i);
+                f = L.data_rva + NT_DATA_SYSCALL_OFF;
+            } else if (is_ntdll && tt_str_is(en, "__wine_unixlib_handle")) {
+                if (!nt_ssn_layout) emit_pad(i);
+                f = L.data_rva + NT_DATA_UNIXHANDLE_OFF;
             } else if (is_ntdll && tt_str_is(en, "_fltused")) {
                 if (!nt_ssn_layout) emit_pad(i);
                 f = L.data_rva + NT_DATA_FLTUSED_OFF;
@@ -4150,6 +4169,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_SVC_OFF,     L.nt_body_rva + NT_BODY_SVC_OFF + 1u);
             pdata_add(L.nt_body_rva + NT_BODY_VEH_OFF,     L.nt_body_rva + NT_BODY_VEH_OFF + 27u,   L.unwind_rva + 60u);
             pdata_add(L.nt_body_rva + NT_BODY_CALL5_OFF,   L.nt_body_rva + NT_BODY_CALL5_OFF + 59u, L.unwind_rva + 168u);
+            pdata_add(L.nt_body_rva + NT_BODY_DLLMAIN_OFF, L.nt_body_rva + NT_BODY_DLLMAIN_OFF + 6u);
         }
         if (L.u32_data) pdata_add(L.u32_kcb_rva, L.u32_kcb_rva + 6u);
         if (L.body) {
@@ -5093,15 +5113,18 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
         0x5B,                                               /* 57: pop rbx */
         0xC3,                                               /* 58: ret */
     };
+    static const uint8_t ntdll_dm[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };   /* mov eax, 1; ret */
     static_assert(NT_BODY_ENTRY_OFF + sizeof entry_wrap <= NT_BODY_TLS_OFF, "entry_wrap fits slot");
     static_assert(NT_BODY_TLS_OFF + sizeof tls_wrap <= NT_BODY_SVC_OFF, "tls_wrap fits slot");
     static_assert(NT_BODY_VEH_OFF + sizeof veh_wrap <= NT_BODY_CALL5_OFF, "veh_wrap fits slot");
-    static_assert(NT_BODY_CALL5_OFF + sizeof call5_wrap <= 0x1000, "call5_wrap fits page");
+    static_assert(NT_BODY_CALL5_OFF + sizeof call5_wrap <= NT_BODY_DLLMAIN_OFF, "call5_wrap fits before dllmain");
+    static_assert((NT_BODY_DLLMAIN_OFF & 15u) == 0 && NT_BODY_DLLMAIN_OFF + sizeof ntdll_dm <= 0x1000, "ntdll_dm fits page");
     memcpy(at + NT_BODY_ENTRY_OFF, entry_wrap, sizeof entry_wrap);
     memcpy(at + NT_BODY_TLS_OFF, tls_wrap, sizeof tls_wrap);
     at[NT_BODY_SVC_OFF] = 0xC3;   /* ret: in-image Win32StartAddress for internal service threads */
     memcpy(at + NT_BODY_VEH_OFF, veh_wrap, sizeof veh_wrap);
     memcpy(at + NT_BODY_CALL5_OFF, call5_wrap, sizeof call5_wrap);
+    memcpy(at + NT_BODY_DLLMAIN_OFF, ntdll_dm, sizeof ntdll_dm);
 }
 #else
 static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");
@@ -5155,6 +5178,9 @@ static void nt_body_code32(uint8_t *at, uint32_t image_base, uint32_t ptr_rva, u
     at[NT_BODY_WOW64_SYSCALL_OFF] = 0xFF; at[NT_BODY_WOW64_SYSCALL_OFF + 1] = 0x25;
     uint32_t sc_slot = image_base + data_rva + NT_DATA_WOW64_OFF;
     memcpy(at + NT_BODY_WOW64_SYSCALL_OFF + 2, &sc_slot, 4);
+    static const uint8_t ntdll_dm32[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x0C, 0x00 };   /* mov eax, 1; ret 12 */
+    static_assert((NT_BODY_DLLMAIN_OFF & 15u) == 0 && NT_BODY_DLLMAIN_OFF + sizeof ntdll_dm32 <= 0x1000, "ntdll_dm32 fits page");
+    memcpy(at + NT_BODY_DLLMAIN_OFF, ntdll_dm32, sizeof ntdll_dm32);
 }
 #endif
 /* Lock-free (when relay is off) unwrap of any in-image builtin .text thunk (both x64 and i386:
@@ -5337,12 +5363,17 @@ extern "C" const void *tt_image_proc_host(const void *p)
     }
     return p;
 }
+static bool is_core_wine_dll(const char *lname)
+{
+    return !strcmp(lname, "ntdll") || !strcmp(lname, "kernel32") || !strcmp(lname, "kernelbase");
+}
 /* the headers of a builtin image into the zeroed page b. Every section's file data lies at its RVA (PointerToRawData ==
  * VirtualAddress), so the system32 file is the image as memory has it; the table is zeros on disk (i386: no raw data)
  * or the sentinels of its used slots (x86-64: Topic 525). */
-static void builtin_headers(uint8_t *b, const char *lname, const builtin_layout &L, uint64_t image_base)
+static void builtin_headers(uint8_t *b, const char *lname, const builtin_layout &L, uint64_t image_base, bool wine_sig = false)
 {
-    tt_builtin_dos_header(b);
+    if (wine_sig && is_core_wine_dll(lname)) tt_builtin_dos_header_wine(b);
+    else tt_builtin_dos_header(b);
     IMAGE_NT_HEADERS_N *nt = builtin_nt(b);
     nt->Signature = 0x4550; nt->FileHeader.Machine = PE_MACHINE;
     nt->FileHeader.TimeDateStamp = TT_BUILTIN_TIMESTAMP;   /* part of the file recognition, see image_nt_off */
@@ -5394,6 +5425,7 @@ static void builtin_headers(uint8_t *b, const char *lname, const builtin_layout 
     add(".text", code_at, code_span, code_span, 0x60000020 /* code, execute, read */, true);
     nt->OptionalHeader.BaseOfCode = code_at; nt->OptionalHeader.SizeOfCode = code_span;
     if (!L.nt_body) nt->OptionalHeader.AddressOfEntryPoint = L.thunk_end - LAZY_THUNK;
+    else if (wine_sig) nt->OptionalHeader.AddressOfEntryPoint = L.nt_body_rva + NT_BODY_DLLMAIN_OFF;
     uint32_t rdata_span = L.dir_end - L.dir_rva;
     add(".rdata", L.dir_rva, rdata_span, rdata_span, 0x40000040 /* initialized data, read */, true);
     nt->OptionalHeader.SizeOfInitializedData = rdata_span + L.pdata_span + L.rsrc_span + (L.reloc_rva ? L.reloc_span : 0u);
@@ -5497,7 +5529,7 @@ static void raise_page_code(uint8_t *at, uint32_t raise_rva, uint32_t iat_rva, u
  * the thunks' table (.data) is not on disk on i386; on x86-64 it is, with TT_MANUAL_BUILTIN_SENTINEL in each slot a thunk
  * or ntdll's/kernel32's body jumps through and zeros (sparse) elsewhere, so a copy mapped by hand faults into
  * tt_manual_builtin_fault instead of jumping to 0. Other builtins: their header page (and .rsrc). */
-static bool builtin_image_file_ex(const char *lname, std::vector<uint8_t> &out, int stubs_override)
+static bool builtin_image_file_ex(const char *lname, std::vector<uint8_t> &out, int stubs_override, bool wine_sig = false)
 {
     if (!strcmp(lname, "win32u")) tt_win32u_init();
     std::vector<uint8_t> rsrc;
@@ -5510,7 +5542,7 @@ static bool builtin_image_file_ex(const char *lname, std::vector<uint8_t> &out, 
 #endif
     out.assign(fsize, 0);
     const uint64_t image_base = TT_64 ? 0x180000000ull : 0x10000000ull;
-    builtin_headers(out.data(), lname, L, image_base);
+    builtin_headers(out.data(), lname, L, image_base, wine_sig);
     uint8_t *b = out.data();
     if (L.dir) {
         uint32_t pdata_bytes = 0, reloc_bytes = 0;
@@ -5575,9 +5607,12 @@ static bool builtin_image_file_ex(const char *lname, std::vector<uint8_t> &out, 
 }
 bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 {
-    return builtin_image_file_ex(lname, out, -1);
+    return builtin_image_file_ex(lname, out, -1, false);
 }
-
+bool tt_builtin_image_file_wine(const char *lname, std::vector<uint8_t> &out)
+{
+    return builtin_image_file_ex(lname, out, -1, true);
+}
 #ifdef __x86_64__
 /* Build-time generator (TITANIA_GEN_CORE_DLLS=<dir>, invoked by Makefile): writes deterministic
  * x86_64-windows/{kernel32,kernelbase,ntdll}.dll alongside x86_64-unix/ntdll.so (Wine/Proton layout
@@ -5593,7 +5628,7 @@ static void core_dlls_dump(const char *out_dir)
     static const uint8_t zero[0x1000] = {};
     std::vector<uint8_t> img;
     for (const char *n : { "kernel32", "kernelbase", "ntdll" }) {
-        if (!builtin_image_file_ex(n, img, /*stubs_override=*/1)) {
+        if (!builtin_image_file_ex(n, img, /*stubs_override=*/1, /*wine_sig=*/true)) {
             fprintf(stderr, "core_dlls_dump: builtin_image_file_ex(%s) failed\n", n);
             _exit(1);
         }
@@ -6446,8 +6481,14 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
 #endif
         if (!manual) {
             extern void *tt_unix_call_dispatcher_fn(void);
+            extern void *tt_wine_syscall_dispatcher_fn(void);
+            extern UINT64 tt_wine_ntdll_unixlib_handle(void);
             void *fn_ucall = tt_unix_call_dispatcher_fn();
+            void *fn_sc = tt_wine_syscall_dispatcher_fn();
+            UINT64 uh = tt_wine_ntdll_unixlib_handle();
             memcpy(base + table_rva + NT_DATA_UNIXCALL_OFF, &fn_ucall, sizeof fn_ucall);
+            memcpy(base + table_rva + NT_DATA_SYSCALL_OFF, &fn_sc, sizeof fn_sc);
+            memcpy(base + table_rva + NT_DATA_UNIXHANDLE_OFF, &uh, sizeof uh);
             int32_t flt = 1;
             memcpy(base + table_rva + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             PS_SYSTEM_DLL_INIT_BLOCK blk;
@@ -6750,8 +6791,13 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     }
 #endif
     if (dir) mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE);
-    builtin_headers(m->base, lname_noext, L, (uintptr_t)m->base);
-    if (dir && !L.nt_body) m->entry = m->base + (L.thunk_end - LAZY_THUNK);
+    extern bool tt_anticheat_eos_game(void);
+    const bool wine_sig = tt_anticheat_eos_game() && is_core_wine_dll(lname_noext);
+    builtin_headers(m->base, lname_noext, L, (uintptr_t)m->base, wine_sig);
+    if (dir) {
+        if (!L.nt_body) m->entry = m->base + (L.thunk_end - LAZY_THUNK);
+        else if (wine_sig) m->entry = m->base + (L.nt_body_rva + NT_BODY_DLLMAIN_OFF);
+    }
     m->relocated = ((uintptr_t)m->base != m->original_base);
     /* image memory of the module, as every DLL on Windows: VirtualQuery says MEM_IMAGE with the module as
      * AllocationBase (review 88 M2: the directory and the thunks were private allocations of their own).
@@ -6851,7 +6897,11 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             uint32_t blk_sz = sizeof(PS_SYSTEM_DLL_INIT_BLOCK);
             pe_sum_at(disk_sum, L.data_rva + NT_DATA_INITBLK_OFF, &blk_sz, sizeof blk_sz);
             extern void *tt_unix_call_dispatcher_fn(void);
+            extern void *tt_wine_syscall_dispatcher_fn(void);
+            extern UINT64 tt_wine_ntdll_unixlib_handle(void);
             void *fn_ucall = tt_unix_call_dispatcher_fn();
+            void *fn_sc = tt_wine_syscall_dispatcher_fn();
+            UINT64 uh = tt_wine_ntdll_unixlib_handle();
             memcpy(ptrs + 0x00, &fn_uts, sizeof fn_uts);
             memcpy(ptrs + 0x08, &fn_tpw, sizeof fn_tpw);
             memcpy(ptrs + 0x10, &fn_tpwait, sizeof fn_tpwait);
@@ -6862,6 +6912,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(ptrs + 0x38, &fn_btit, sizeof fn_btit);
             memcpy(data_pg + NT_DATA_UNIXCALL_OFF, &fn_ucall, sizeof fn_ucall);
             memcpy(data_pg + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
+            memcpy(data_pg + NT_DATA_SYSCALL_OFF, &fn_sc, sizeof fn_sc);
+            memcpy(data_pg + NT_DATA_UNIXHANDLE_OFF, &uh, sizeof uh);
             memcpy(data_pg + NT_DATA_INITBLK_OFF, &init_blk, sizeof init_blk);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
             /* x86-64 .data stays PROT_READ | PROT_WRITE matching Characteristics 0xC0000040 & PAGE_READWRITE */
@@ -6889,10 +6941,16 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             void *const fn_rets[2] = { tt_thread_entry_ret, tt_main_entry_ret };
             memcpy(ptrs + 0x14, fn_rets, sizeof fn_rets);
             extern void *tt_unix_call_dispatcher_fn(void);
+            extern void *tt_wine_syscall_dispatcher_fn(void);
+            extern UINT64 tt_wine_ntdll_unixlib_handle(void);
             void *fn_ucall = tt_unix_call_dispatcher_fn();
+            void *fn_sc = tt_wine_syscall_dispatcher_fn();
+            UINT64 uh = tt_wine_ntdll_unixlib_handle();
             memcpy(data_pg + NT_DATA_WOW64_OFF, &fn_w64, sizeof fn_w64);
             memcpy(data_pg + NT_DATA_UNIXCALL_OFF, &fn_ucall, sizeof fn_ucall);
             memcpy(data_pg + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
+            memcpy(data_pg + NT_DATA_SYSCALL_OFF, &fn_sc, sizeof fn_sc);
+            memcpy(data_pg + NT_DATA_UNIXHANDLE_OFF, &uh, sizeof uh);
             memcpy(data_pg + NT_DATA_INITBLK_OFF, &init_blk, sizeof init_blk);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
             __atomic_store_n(&tt_ntdll_wow64_tr, fn_w64, __ATOMIC_RELEASE);
