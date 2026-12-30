@@ -5477,12 +5477,14 @@ template <KrbCtxKind K> static WINAPI NTSTATUS krb_sum(void *ctx, ULONG cb, cons
     KrbCtxPtr c = krb_ctx_get(ctx, K);
     if (!c || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
     uint8_t part[2048];
-    tt::ScopedLock l(c->lock);
     while (cb) {
         ULONG n = std::min<ULONG>(cb, sizeof part);
         if (!tt_peek_copy(part, data, n)) return STATUS_INVALID_PARAMETER;
-        if constexpr (K == KRB_CTX_CRC32) c->crc = tt_crc32_update(c->crc, part, n);
-        else if (EVP_DigestUpdate(c->md, part, n) != 1) return (NTSTATUS)0xC0000001;
+        {
+            tt::ScopedLock l(c->lock);
+            if constexpr (K == KRB_CTX_CRC32) c->crc = tt_crc32_update(c->crc, part, n);
+            else if (EVP_DigestUpdate(c->md, part, n) != 1) return (NTSTATUS)0xC0000001;
+        }
         data += n;
         cb -= n;
     }
@@ -5500,8 +5502,9 @@ static WINAPI NTSTATUS krb_crc32_final(void *ctx, BYTE *out)
 {
     KrbCtxPtr c = krb_ctx_get(ctx, KRB_CTX_CRC32);
     if (!c || !out) return STATUS_INVALID_PARAMETER;
-    tt::ScopedLock l(c->lock);
-    return tt_poke_copy(out, &c->crc, 4) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    uint32_t crc = 0;
+    { tt::ScopedLock l(c->lock); crc = c->crc; }
+    return tt_poke_copy(out, &crc, 4) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
 /* MD5 checksum (type 7: KERB_CHECKSUM_MD5) */
@@ -5521,8 +5524,9 @@ static WINAPI NTSTATUS krb_md5_final(void *ctx, BYTE *out)
     if (!c || !out || !tt_mem_writable(out, 16)) return STATUS_INVALID_PARAMETER;
     uint8_t digest[16];
     unsigned int len = 16;
-    tt::ScopedLock l(c->lock);
-    if (EVP_DigestFinal_ex(c->md, digest, &len) != 1) return (NTSTATUS)0xC0000001;
+    bool ok;
+    { tt::ScopedLock l(c->lock); ok = EVP_DigestFinal_ex(c->md, digest, &len) == 1; }
+    if (!ok) return (NTSTATUS)0xC0000001;
     return tt_poke_copy(out, digest, 16) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 

@@ -1751,6 +1751,7 @@ class DirectMusicSynthObj final : public DMComBase<DirectMusicSynthObj, IDirectM
     SynthKsTearOff ks_tearoff_;
     bool open_ = false;
     bool active_ = false;
+    uint64_t open_gen_ = 0;
     DWORD voices_ = 64;
     DWORD channel_groups_ = 1;
     DWORD audio_channels_ = 2;
@@ -1934,6 +1935,7 @@ public:
         }
         tt_midi::Engine *new_eng = tt_midi::create_engine(rate);
         tt_midi::Engine *old_eng = nullptr;
+        uint64_t my_gen = 0;
         {
             tt::ScopedLock l(mtx_);
             if (open_) {
@@ -1950,16 +1952,19 @@ public:
             engine_ = new_eng;
             open_ = true;
             active_ = false;   /* M3: re-opening after Close starts inactive */
+            my_gen = ++open_gen_;
         }
         delete old_eng;
         if (pPortParams && !tt_probe_poke_copy(pPortParams, &p, copy_sz)) {
             tt_midi::Engine *drop_eng = nullptr;
             {
                 tt::ScopedLock l(mtx_);
-                open_ = false;
-                active_ = false;
-                drop_eng = engine_;
-                engine_ = nullptr;
+                if (open_ && open_gen_ == my_gen) {
+                    open_ = false;
+                    active_ = false;
+                    drop_eng = engine_;
+                    engine_ = nullptr;
+                }
             }
             delete drop_eng;
             return E_POINTER;
@@ -7057,8 +7062,15 @@ public:
             notif_queue_.pop_front();
         }
         if (!put_guest(ppMsg, msg)) {
-            tt::ScopedLock l(mtx_);
-            notif_queue_.push_front(msg);
+            bool requeued = false;
+            {
+                tt::ScopedLock l(mtx_);
+                if (dm_deque_can_push(notif_queue_)) {
+                    notif_queue_.push_front(msg);
+                    requeued = true;
+                }
+            }
+            if (!requeued) (void)FreePMsg(&msg->hdr);
             return E_POINTER;
         }
         return S_OK;
