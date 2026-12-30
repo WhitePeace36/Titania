@@ -25444,3 +25444,17 @@ src/ntdll_syscalls_ext.cpp            ^test_h55_p0_atend_crt_1440\b
 src/console_input.cpp                 ^test_h55_p0_atend_crt_1440\b
 src/crt_c99.cpp                       ^test_h55_p0_atend_crt_1440\b
 tests/test_h55_p0_atend_crt_1440.c    ^test_h55_p0_atend_crt_1440\b
+src/dsound_fx.cpp                     ^test_h55_p1_perf_locks_1440\b
+src/d3dkmt.cpp                        ^test_h55_p1_perf_locks_1440\b
+src/esent.cpp                         ^test_h55_p1_perf_locks_1440\b
+src/pdh.cpp                           ^test_h55_p1_perf_locks_1440\b
+src/iphlpapi.cpp                      ^test_h55_p1_perf_locks_1440\b
+src/hid.cpp                           ^test_h55_p1_perf_locks_1440\b
+src/amd_adl.cpp                       ^test_h55_p1_perf_locks_1440\b
+src/devenum.cpp                       ^test_h55_p1_perf_locks_1440\b
+src/kuser.cpp                         ^test_h55_p1_perf_locks_1440\b
+src/ntdll_sysinfo.cpp                 ^test_h55_p1_perf_locks_1440\b
+src/powrprof.cpp                      ^test_h55_p1_perf_locks_1440\b
+src/util/cpu_topo.h                   ^test_h55_p1_perf_locks_1440\b
+src/xinput.cpp                        ^test_h55_p1_perf_locks_1440\b
+tests/test_h55_p1_perf_locks_1440.c   ^test_h55_p1_perf_locks_1440\b

@@ -10467,6 +10467,7 @@ run "test_h55_p0_dlk1_com1_1440 (Hunt 55 P0 Wave 3: TerminateThread pins + post-
 run "test_h55_p1_mshtml_stl_1440 (Hunt 55 Wave 5: MSHTML TOCTOU/limits, WebScript BSTR/*out/SEH, locked STL OOM)" "TEST_H55_P1_MSHTML_STL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p1_mshtml_stl_1440.exe
 run "test_wwm_cms_v3_1440 (WWM WinVerifyTrust CMS v3 RFC 3161 timestamp + 5 sib-cms-v3-pkcs7 siblings)" "TEST_WWM_CMS_V3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_wwm_cms_v3_1440.exe
 run "test_h55_p0_atend_crt_1440 (Hunt 55 P0/P1 at_end UnwindUndo, DLK-03/04, NtCreateMailslotFile privs, ucrtbase _o__cgetws KeepErrno)" "TEST_H55_P0_ATEND_CRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p0_atend_crt_1440.exe
+run "test_h55_p1_perf_locks_1440 (Hunt 55 P1/P2 H55-PRF-03/06/07/09 + H55-UNI-02: DSound fast math, D3DKMT/ESENT RdLock, PDH/Iphlpapi kept FDs, HID off-lock refresh, dynamic /proc/sys reads)" "TEST_H55_P1_PERF_LOCKS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p1_perf_locks_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

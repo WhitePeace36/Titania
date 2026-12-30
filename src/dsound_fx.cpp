@@ -129,6 +129,23 @@ template <bool Flanger> struct ModCore final : FxCore {
         if (dl) pthread_mutex_unlock(dl);
     }
     void update() {}
+    static inline void fast_sincos(double x, double &s, double &c)
+    {
+        constexpr double INV_PIO2 = 0.636619772367581343076;
+        constexpr double PIO2 = 1.570796326794896619231;
+        double qd = x * INV_PIO2 + (x >= 0.0 ? 0.5 : -0.5);
+        int64_t q = (int64_t)qd;
+        double r = x - (double)q * PIO2;
+        double r2 = r * r;
+        double sr = r * (1.0 + r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0 + r2 * (1.0 / 362880.0 - r2 / 39916800.0)))));
+        double cr = 1.0 + r2 * (-0.5 + r2 * (1.0 / 24.0 + r2 * (-1.0 / 720.0 + r2 * (1.0 / 40320.0 - r2 / 3628800.0))));
+        switch (q & 3) {
+        case 0: s = sr; c = cr; break;
+        case 1: s = cr; c = -sr; break;
+        case 2: s = -sr; c = -cr; break;
+        default: s = -cr; c = sr; break;
+        }
+    }
     void process(float *buf, UINT32 frames) override
     {
         if (!frames) return;
@@ -138,7 +155,9 @@ template <bool Flanger> struct ModCore final : FxCore {
         if (p.lWaveform) {
             constexpr double TWO_PI = 6.283185307179586476925;
             double ang = TWO_PI * phase, step = TWO_PI * inc;
-            double s = sin(ang), co = cos(ang), ds = sin(step), dc = cos(step);
+            double s, co, ds, dc;
+            fast_sincos(ang, s, co);
+            fast_sincos(step, ds, dc);
             LONG ph_mode = p.lPhase;   /* 0:-180, 1:-90, 2:0, 3:+90, 4:+180 deg */
             for (UINT32 i = 0; i < frames; i++) {
                 float lfo0 = (float)s;
@@ -159,7 +178,7 @@ template <bool Flanger> struct ModCore final : FxCore {
                 }
             }
             phase += inc * frames;
-            phase -= floor(phase);
+            if (phase >= 1.0) phase -= (double)(uint64_t)phase;
         } else {
             double off = (p.lPhase - 2) * 0.25;   /* -180 .. +180 degrees between the channels */
             for (UINT32 i = 0; i < frames; i++) {
@@ -241,12 +260,23 @@ struct DistortionCore final : FxCore {
         configure(r, c);
         if (dl) pthread_mutex_unlock(dl);
     }
+    /* Padé [7/6] rational tanh on [-4.9717869, 4.9717869], clamped to +-1 outside (max err < 1e-4, zero libm calls). */
+    static inline float fast_tanhf(float x)
+    {
+        constexpr float kLim = 4.97178686f;
+        if (x >= kLim) return 1.0f;
+        if (x <= -kLim) return -1.0f;
+        float x2 = x * x;
+        float num = x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
+        float den = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + x2 * 28.0f));
+        return num / den;
+    }
     void update()
     {
         float nyq = rate * 0.45f;
         lpk = 1 - expf(-2 * PI_F * (p.fPreLowpassCutoff < nyq ? p.fPreLowpassCutoff : nyq) / rate);
         drive = 1 + p.fEdge * 0.3f;
-        norm = 1 / tanhf(drive);
+        norm = 1 / fast_tanhf(drive);
         float fc = p.fPostEQCenterFrequency < nyq ? p.fPostEQCenterFrequency : nyq;
         post.bandpass((float)rate, fc, fc / p.fPostEQBandwidth);
         gain = db_gain(p.fGain);
@@ -257,7 +287,7 @@ struct DistortionCore final : FxCore {
             for (unsigned c = 0; c < ch; c++) {
                 float &x = buf[i * ch + c];
                 lp[c] += lpk * (x - lp[c]);
-                x = gain * post.run(tanhf(drive * lp[c]) * norm, c);
+                x = gain * post.run(fast_tanhf(drive * lp[c]) * norm, c);
             }
     }
 };

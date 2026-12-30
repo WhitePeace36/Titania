@@ -1,6 +1,7 @@
 /* What Linux says about the processors, for a list of CPUs: cores, caches, modules, packages, NUMA nodes and efficiency
  * classes. root: in front of every path, for made-up trees (tests/cpu_topo_unix.cpp). */
 #pragma once
+#include <errno.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,13 +29,37 @@ static inline int tt_topo_int(const std::string &path, int def)
     int v = def; if (fscanf(f, "%d", &v) != 1) v = def;
     fclose(f); return v;
 }
+static inline bool tt_topo_str(const std::string &path, std::string &out)
+{
+    out.clear();
+    FILE *f = fopen(path.c_str(), "re"); if (!f) return false;
+    char *line = nullptr;
+    size_t cap = 0;
+    ssize_t n;
+    for (;;) {
+        errno = 0;
+        n = ::getline(&line, &cap, f);
+        if (n >= 0) break;
+        if (errno == EINTR && !feof(f)) { clearerr(f); continue; }
+        free(line);
+        fclose(f);
+        return false;
+    }
+    fclose(f);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == ' ')) n--;
+    out.assign(line, (size_t)n);
+    free(line);
+    return true;
+}
 static inline bool tt_topo_str(const std::string &path, char *out, size_t n)
 {
-    FILE *f = fopen(path.c_str(), "re"); if (!f) return false;
-    bool ok = fgets(out, (int)n, f) != NULL;
-    fclose(f);
-    if (ok) { size_t l = strlen(out); while (l && (out[l - 1] == '\n' || out[l - 1] == ' ')) out[--l] = 0; }
-    return ok;
+    if (!out || !n) return false;
+    std::string s;
+    if (!tt_topo_str(path, s)) return false;
+    size_t cp = s.size() < n - 1 ? s.size() : n - 1;
+    if (cp) memcpy(out, s.data(), cp);
+    out[cp] = 0;
+    return true;
 }
 /* "0-3,8,10-11" -> ids */
 static inline std::vector<int> tt_parse_cpulist(const char *s)
@@ -60,13 +85,13 @@ static inline uint64_t tt_topo_mask(const std::vector<int> &ids, const char *lis
 static inline std::vector<uint64_t> tt_topo_nodes(const std::string &root, const std::vector<int> &ids)
 {
     std::vector<uint64_t> nodes;
-    char buf[1024];
+    std::string buf;
     std::vector<int> online;
-    if (tt_topo_str(root + "/sys/devices/system/node/online", buf, sizeof buf)) online = tt_parse_cpulist(buf);
+    if (tt_topo_str(root + "/sys/devices/system/node/online", buf)) online = tt_parse_cpulist(buf.c_str());
     for (int nn : online) {
-        if (nn < 0 || nn >= 64 || !tt_topo_str(root + "/sys/devices/system/node/node" + std::to_string(nn) + "/cpulist", buf, sizeof buf)) continue;
+        if (nn < 0 || nn >= 64 || !tt_topo_str(root + "/sys/devices/system/node/node" + std::to_string(nn) + "/cpulist", buf)) continue;
         nodes.resize((size_t)nn);
-        nodes.push_back(tt_topo_mask(ids, buf));
+        nodes.push_back(tt_topo_mask(ids, buf.c_str()));
     }
     if (nodes.empty()) nodes.push_back(ids.size() >= 64 ? ~0ull : ((uint64_t)1 << ids.size()) - 1);
     return nodes;
@@ -75,7 +100,7 @@ static inline tt_cpu_topo *tt_cpu_topo_read(const std::string &root, const std::
 {
     tt_cpu_topo *nt = new (std::nothrow) tt_cpu_topo();
     if (!nt) return nullptr;
-    char buf[1024];
+    std::string buf, v, list;
     nt->n = (int)ids.size();
     nt->ids = ids;
     std::vector<long> cap;   /* cpu_capacity (hybrid CPUs: bigger is faster), -1 if unknown */
@@ -93,26 +118,25 @@ static inline tt_cpu_topo *tt_cpu_topo_read(const std::string &root, const std::
          * count anew in each die: two cores became one with SMT) */
         snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/", ids[i]);
         const std::string dir = root + p;
-        const bool listed = tt_topo_str(dir + "core_cpus_list", buf, sizeof buf) || tt_topo_str(dir + "thread_siblings_list", buf, sizeof buf);
-        add(nt->cores, (listed ? mask_of_list(buf) : 0) | bit(i));
+        const bool listed = tt_topo_str(dir + "core_cpus_list", buf) || tt_topo_str(dir + "thread_siblings_list", buf);
+        add(nt->cores, (listed ? mask_of_list(buf.c_str()) : 0) | bit(i));
         bool found = false;
         for (auto &k : pkg_keys) if (k.first == pkg) { k.second |= bit(i); found = true; }
         if (!found) pkg_keys.push_back({ pkg, bit(i) });
-        if (tt_topo_str(dir + "cluster_cpus_list", buf, sizeof buf))   /* Linux 5.16+; else each core is its own module (below) */
-            add(nt->modules, mask_of_list(buf) | bit(i));
+        if (tt_topo_str(dir + "cluster_cpus_list", buf))   /* Linux 5.16+; else each core is its own module (below) */
+            add(nt->modules, mask_of_list(buf.c_str()) | bit(i));
         for (int c = 0; c < 8; c++) {
-            char base[160], v[64];
+            char base[160];
             snprintf(base, sizeof base, "/sys/devices/system/cpu/cpu%d/cache/index%d/", ids[i], c);
             std::string b = root + base;
-            if (!tt_topo_str(b + "level", v, sizeof v)) break;
+            if (!tt_topo_str(b + "level", v)) break;
             tt_topo_cache tc = {};
-            tc.level = atoi(v);
-            tc.type = tt_topo_str(b + "type", v, sizeof v) ? (!strcmp(v, "Data") ? 2 : !strcmp(v, "Instruction") ? 1 : 0) : 0;
-            if (tt_topo_str(b + "size", v, sizeof v)) { tc.size = (uint32_t)atoi(v); if (strchr(v, 'K')) tc.size *= 1024; else if (strchr(v, 'M')) tc.size *= 1024 * 1024; }
+            tc.level = atoi(v.c_str());
+            tc.type = tt_topo_str(b + "type", v) ? (v == "Data" ? 2 : v == "Instruction" ? 1 : 0) : 0;
+            if (tt_topo_str(b + "size", v)) { tc.size = (uint32_t)atoi(v.c_str()); if (v.find('K') != std::string::npos) tc.size *= 1024; else if (v.find('M') != std::string::npos) tc.size *= 1024 * 1024; }
             tc.line = (uint32_t)tt_topo_int(b + "coherency_line_size", 64);
             tc.ways = (uint32_t)tt_topo_int(b + "ways_of_associativity", 8);
-            char list[1024];
-            tc.mask = tt_topo_str(b + "shared_cpu_list", list, sizeof list) ? mask_of_list(list) : bit(i);
+            tc.mask = tt_topo_str(b + "shared_cpu_list", list) ? mask_of_list(list.c_str()) : bit(i);
             bool dup = false;
             for (auto &x : nt->caches) if (x.level == tc.level && x.type == tc.type && x.mask == tc.mask) dup = true;
             if (!dup) nt->caches.push_back(tc);
@@ -125,8 +149,8 @@ static inline tt_cpu_topo *tt_cpu_topo_read(const std::string &root, const std::
      * or three). ARM and RISC-V: cpu_capacity. Without either: cpufreq/cpuinfo_max_freq when a >=20%
      * spread exists (avoiding false splits on homogeneous favored-core boost bins). */
     bool has_cap = false;
-    if (tt_topo_str(root + "/sys/devices/cpu_core/cpus", buf, sizeof buf)) {
-        const uint64_t p_cores = mask_of_list(buf);
+    if (tt_topo_str(root + "/sys/devices/cpu_core/cpus", buf)) {
+        const uint64_t p_cores = mask_of_list(buf.c_str());
         for (int i = 0; i < nt->n; i++) cap[i] = p_cores & bit(i) ? 2 : 1;
         has_cap = true;
     }

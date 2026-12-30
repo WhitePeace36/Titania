@@ -24,6 +24,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
+#include "util/readlink_str.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
@@ -338,15 +339,15 @@ bool on_battery_machine()
     bool bat = false;
     while (dirent *e = readdir(d)) {
         std::string base = std::string("/sys/class/power_supply/") + e->d_name;
-        char b[32] = "";
+        std::string b;
         if (FILE *f = fopen((base + "/scope").c_str(), "re")) {      /* "Device": a peripheral's battery, not the machine's */
-            bool dev = fgets(b, sizeof b, f) && !strncmp(b, "Device", 6);
+            bool dev = tt_getline_str(f, b) && !strncmp(b.c_str(), "Device", 6);
             fclose(f);
             if (dev) continue;
         }
         FILE *f = fopen((base + "/type").c_str(), "re");
         if (!f) continue;
-        if (fgets(b, sizeof b, f) && !strncmp(b, "Battery", 7)) bat = true;
+        if (tt_getline_str(f, b) && !strncmp(b.c_str(), "Battery", 7)) bat = true;
         fclose(f);
     }
     closedir(d);

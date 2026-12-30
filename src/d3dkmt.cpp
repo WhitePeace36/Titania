@@ -6840,6 +6840,33 @@ static NTSTATUS kmt_query_resource_common(const std::shared_ptr<kmt_resource_obj
     return KMT_STATUS_SUCCESS;
 }
 
+static std::shared_ptr<kmt_resource_obj> kmt_lookup_global_resource(kmt_state *st, UINT h_global, UINT check_device = 0, bool *dev_ok = nullptr)
+{
+    std::shared_ptr<kmt_resource_obj> res;
+    bool stale = false;
+    {
+        tt::ScopedRdLock l(st->lock);
+        if (dev_ok) {
+            *dev_ok = find_device_locked(st, check_device) != nullptr;
+            if (!*dev_ok) return nullptr;
+        }
+        auto git = st->global_resources.find(h_global);
+        if (git != st->global_resources.end()) {
+            res = git->second.lock();
+            if (!res) stale = true;
+        }
+    }
+    if (stale) {
+        tt::ScopedWrLock l(st->lock);
+        auto git = st->global_resources.find(h_global);
+        if (git != st->global_resources.end()) {
+            res = git->second.lock();
+            if (!res) st->global_resources.erase(git);
+        }
+    }
+    return res;
+}
+
 static WINAPI NTSTATUS tt_D3DKMTQueryResourceInfo(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
@@ -6851,16 +6878,9 @@ static WINAPI NTSTATUS tt_D3DKMTQueryResourceInfo(void *p)
 
     kmt_state *st = kmt();
     if (!st) return KMT_STATUS_NO_MEMORY;
-    std::shared_ptr<kmt_resource_obj> res;
-    {
-        tt::ScopedWrLock l(st->lock);
-        if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
-        auto git = st->global_resources.find(d.hGlobalShare);
-        if (git != st->global_resources.end()) {
-            res = git->second.lock();
-            if (!res) st->global_resources.erase(git);
-        }
-    }
+    bool dev_ok = false;
+    std::shared_ptr<kmt_resource_obj> res = kmt_lookup_global_resource(st, d.hGlobalShare, d.hDevice, &dev_ok);
+    if (!dev_ok) return KMT_STATUS_INVALID_PARAMETER;
     if (!res) {
         if (tt_object *ro = kmt_fetch_remote_global(d.hGlobalShare, 1u)) {
             if (ro->type == TT_OBJ_CUSTOM && ro->u.custom.kind == KMT_NT_KIND && ro->u.custom.data) {
@@ -7107,16 +7127,9 @@ static NTSTATUS kmt_open_resource_global(void *p, bool is_v2)
 
     kmt_state *st = kmt();
     if (!st) return KMT_STATUS_NO_MEMORY;
-    std::shared_ptr<kmt_resource_obj> res;
-    {
-        tt::ScopedWrLock l(st->lock);
-        if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
-        auto git = st->global_resources.find(d.hGlobalShare);
-        if (git != st->global_resources.end()) {
-            res = git->second.lock();
-            if (!res) st->global_resources.erase(git);
-        }
-    }
+    bool dev_ok = false;
+    std::shared_ptr<kmt_resource_obj> res = kmt_lookup_global_resource(st, d.hGlobalShare, d.hDevice, &dev_ok);
+    if (!dev_ok) return KMT_STATUS_INVALID_PARAMETER;
     if (!res) {
         if (tt_object *ro = kmt_fetch_remote_global(d.hGlobalShare, 1u)) {
             if (ro->type == TT_OBJ_CUSTOM && ro->u.custom.kind == KMT_NT_KIND && ro->u.custom.data) {
@@ -7672,15 +7685,7 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
         if ((uintptr_t)h_global != raw || !is_kmt_global(h_global)) return -1;
         kmt_state *st = kmt();
         if (!st) return -1;
-        std::shared_ptr<kmt_resource_obj> res;
-        {
-            tt::ScopedWrLock l(st->lock);
-            auto git = st->global_resources.find(h_global);
-            if (git != st->global_resources.end()) {
-                res = git->second.lock();
-                if (!res) st->global_resources.erase(git);
-            }
-        }
+        std::shared_ptr<kmt_resource_obj> res = kmt_lookup_global_resource(st, h_global);
         if (!res) {
             if (tt_object *ro = kmt_fetch_remote_global(h_global, 1u)) {
                 if (ro->type == TT_OBJ_CUSTOM && ro->u.custom.kind == KMT_NT_KIND && ro->u.custom.data)
@@ -9284,14 +9289,7 @@ static WINAPI NTSTATUS tt_D3DKMTGetSharedResourceAdapterLuid(void *p)
         if (!is_kmt_global(d.hGlobalShare)) return KMT_STATUS_INVALID_PARAMETER;
         kmt_state *st = kmt();
         if (!st) return KMT_STATUS_NO_MEMORY;
-        {
-            tt::ScopedWrLock l(st->lock);
-            auto git = st->global_resources.find(d.hGlobalShare);
-            if (git != st->global_resources.end()) {
-                res = git->second.lock();
-                if (!res) st->global_resources.erase(git);
-            }
-        }
+        res = kmt_lookup_global_resource(st, d.hGlobalShare);
         if (!res) {
             if (tt_object *ro = kmt_fetch_remote_global(d.hGlobalShare, 1u)) {
                 if (ro->type == TT_OBJ_CUSTOM && ro->u.custom.kind == KMT_NT_KIND && ro->u.custom.data) {

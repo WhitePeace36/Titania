@@ -33,6 +33,7 @@
 #include "hid.h"
 #include "util/stdcall_takes.h"
 #include "util/fd_io.h"
+#include "util/readlink_str.h"
 #include "util/open_eintr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -1133,11 +1134,11 @@ void open_device(const std::string &path)
             up.resize(sl);
             FILE *f = fopen((up + "/uevent").c_str(), "re");
             if (!f) continue;
-            char line[256];
+            std::string line;
             unsigned b, v, prod;
             bool found = false;
-            while (fgets(line, sizeof line, f)) {
-                if (sscanf(line, "HID_ID=%x:%x:%x", &b, &v, &prod) == 3 && (v || prod)) {
+            while (tt_getline_str(f, line)) {
+                if (sscanf(line.c_str(), "HID_ID=%x:%x:%x", &b, &v, &prod) == 3 && (v || prod)) {
                     p->vendor = (uint16_t)v;
                     p->product = (uint16_t)prod;
                     if (!p->bus) p->bus = (uint16_t)b;
@@ -1659,11 +1660,9 @@ bool read_line(const std::string &path, std::string *out)
 {
     FILE *f = fopen(path.c_str(), "re");
     if (!f) return false;
-    char b[128] = { 0 };
-    bool ok = fgets(b, sizeof b, f) != nullptr;
+    bool ok = tt_getline_str(f, *out);
     fclose(f);
-    *out = b;
-    while (!out->empty() && (out->back() == '\n' || out->back() == ' ')) out->pop_back();
+    if (ok) while (!out->empty() && (out->back() == '\n' || out->back() == ' ')) out->pop_back();
     return ok;
 }
 bool read_num(const std::string &path, long long *v) { std::string s; if (!read_line(path, &s) || s.empty()) return false; *v = atoll(s.c_str()); return true; }

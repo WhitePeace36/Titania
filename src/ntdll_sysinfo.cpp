@@ -38,6 +38,7 @@
 #include "util/keep_errno.h"
 #include "util/pe_view.h"
 #include "util/proc_numbers.h"
+#include "util/readlink_str.h"
 #include "util/secureboot.h"
 #include "util/win_id.h"
 extern int tt_process_is_32bit(HANDLE h);
@@ -83,13 +84,13 @@ const char *meminfo_path()
     free(own);
     return expected;
 }
-bool read_line(const char *path, char *out, size_t n)
+bool read_line(const char *path, std::string &out)
 {
     FILE *f = fopen(path, "re");
     if (!f) return false;
-    bool ok = fgets(out, (int)n, f) != NULL;
+    bool ok = tt_getline_str(f, out);
     fclose(f);
-    if (ok) { size_t l = strlen(out); while (l && (out[l - 1] == '\n' || out[l - 1] == ' ')) out[--l] = 0; }
+    if (ok) while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) out.pop_back();
     return ok;
 }
 
@@ -486,10 +487,10 @@ NTSTATUS boot_environment(void *buf, ULONG len, ULONG *ret)
     if (ret) { ULONG rlen = len < min ? 32u : n; memcpy(ret, &rlen, sizeof rlen); }
     if (len < min) return ST_INFO_LENGTH_MISMATCH;
     uint8_t b[32] = {};
-    char id[64];
-    if (read_line("/proc/sys/kernel/random/boot_id", id, sizeof id)) {   /* 8-4-4-4-12 hex, like a GUID */
+    std::string id;
+    if (read_line("/proc/sys/kernel/random/boot_id", id)) {   /* 8-4-4-4-12 hex, like a GUID */
         uint8_t g[16];
-        if (tt_guid_parse_a(id, strcspn(id, "\r\n"), &g, TT_GUID_BARE_ONLY))
+        if (tt_guid_parse_a(id.c_str(), strcspn(id.c_str(), "\r\n"), &g, TT_GUID_BARE_ONLY))
             memcpy(b, g, 16);
     }
     tt_wr32_le(b + 16, tt_efi_is_uefi() ? 2u /* FirmwareTypeUefi */ : 1u /* FirmwareTypeBios */);

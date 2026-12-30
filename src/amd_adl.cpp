@@ -21,6 +21,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/readlink_str.h"
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
@@ -439,13 +440,13 @@ static bool has_battery(void)
         while (dirent *e = readdir(d)) {
             char p[300]; snprintf(p, sizeof p, "/sys/class/power_supply/%s/scope", e->d_name);
             if (FILE *f = fopen(p, "re")) {                          /* "Device": a peripheral's battery, not the machine's */
-                char t[32] = ""; bool dev = fgets(t, sizeof t, f) && !strncmp(t, "Device", 6);
+                std::string t; bool dev = tt_getline_str(f, t) && !strncmp(t.c_str(), "Device", 6);
                 fclose(f);
                 if (dev) continue;
             }
             snprintf(p, sizeof p, "/sys/class/power_supply/%s/type", e->d_name);
             if (FILE *f = fopen(p, "re")) {
-                char t[32] = ""; if (fgets(t, sizeof t, f) && !strncmp(t, "Battery", 7)) r = true;
+                std::string t; if (tt_getline_str(f, t) && !strncmp(t.c_str(), "Battery", 7)) r = true;
                 fclose(f);
             }
         }
@@ -890,10 +891,10 @@ static int current_clock(const tt_gpu &g, const char *file)
     strncat(p, "/", sizeof p - strlen(p) - 1); strncat(p, file, sizeof p - strlen(p) - 1);
     FILE *f = fopen(p, "re");
     if (!f) return -1;
-    char line[128]; int r = -1;
-    while (fgets(line, sizeof line, f)) {
+    std::string line; int r = -1;
+    while (tt_getline_str(f, line)) {
         int lvl, mhz;
-        if (strchr(line, '*') && sscanf(line, "%d: %d", &lvl, &mhz) == 2) r = mhz;
+        if (strchr(line.c_str(), '*') && sscanf(line.c_str(), "%d: %d", &lvl, &mhz) == 2) r = mhz;
     }
     fclose(f);
     return r;
@@ -1222,13 +1223,13 @@ static bool dpm_levels(const tt_gpu &g, const char *file, int *lo, int *hi, int 
     strncat(p, "/", sizeof p - strlen(p) - 1); strncat(p, file, sizeof p - strlen(p) - 1);
     FILE *f = fopen(p, "re");
     if (!f) return false;
-    char line[128]; bool any = false;
-    while (fgets(line, sizeof line, f)) {
+    std::string line; bool any = false;
+    while (tt_getline_str(f, line)) {
         int lvl, mhz;
-        if (sscanf(line, "%d: %d", &lvl, &mhz) != 2 || mhz <= 0) continue;
+        if (sscanf(line.c_str(), "%d: %d", &lvl, &mhz) != 2 || mhz <= 0) continue;
         if (!any || mhz < *lo) *lo = mhz;
         if (!any || mhz > *hi) *hi = mhz;
-        if (strchr(line, '*')) *cur = mhz;
+        if (strchr(line.c_str(), '*')) *cur = mhz;
         any = true;
     }
     fclose(f);

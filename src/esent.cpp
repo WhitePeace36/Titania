@@ -1989,7 +1989,7 @@ static WINAPI LONG tt_JetGetSystemParameterW(ULONG_PTR instance, ULONG_PTR sesid
     ULONG_PTR num_val = 0;
     std::string str_val;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         const std::map<ULONG, ULONG_PTR> *nm = &g_global_num_params;
         const std::map<ULONG, std::string> *sm = &g_global_str_params;
         if (instance != 0) {
@@ -3501,7 +3501,7 @@ static WINAPI LONG tt_JetGetTableColumnInfoW(ULONG_PTR sesid, ULONG_PTR tableid,
     if (InfoLevel == JET_ColInfo_ || InfoLevel == JET_ColInfoByColid_) {
         JET_COLUMNDEF_ def = {};
         {
-            tt::ScopedWrLock lk(g_ese_lock);
+            tt::ScopedRdLock lk(g_ese_lock);
             EseInstance *inst = nullptr;
             EseSession *ses = find_session(sesid, &inst);
             if (!ses) return JET_errInvalidSesid;
@@ -3538,7 +3538,7 @@ static WINAPI LONG tt_JetGetTableColumnInfoW(ULONG_PTR sesid, ULONG_PTR tableid,
     if (InfoLevel == JET_ColInfoBase_) {
         JET_COLUMNBASE_W_ base = {};
         {
-            tt::ScopedWrLock lk(g_ese_lock);
+            tt::ScopedRdLock lk(g_ese_lock);
             EseInstance *inst = nullptr;
             EseSession *ses = find_session(sesid, &inst);
             if (!ses) return JET_errInvalidSesid;
@@ -3800,7 +3800,7 @@ static WINAPI LONG tt_JetGetInstanceMiscInfo(ULONG_PTR instance, void *pvResult,
     (void)infoLevel;
     if (!pvResult || !cbMax || !tt_mem_writable(pvResult, cbMax)) return JET_errInvalidParameter;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         if (!find_instance(instance)) return JET_errInvalidInstance;
     }
     memset(pvResult, 0, cbMax);
@@ -3811,7 +3811,7 @@ static WINAPI LONG tt_JetGetVersion(ULONG_PTR sesid, ULONG *pwVersion)
 {
     if (!pwVersion || !tt_mem_writable(pwVersion, sizeof(ULONG))) return JET_errInvalidParameter;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         if (!find_session(sesid)) return JET_errInvalidSesid;
     }
     *pwVersion = 0x00000620u; /* ESE version */
@@ -3876,7 +3876,7 @@ static WINAPI LONG tt_JetGetSessionInfo(ULONG_PTR sesid, void *pvResult, ULONG c
     if (!pvResult || !cbMax || !tt_mem_writable(pvResult, cbMax)) return JET_errInvalidParameter;
     ULONG level = 0;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         EseSession *s = find_session(sesid);
         if (!s) return JET_errInvalidSesid;
         level = (ULONG)s->tx_marks.size();
@@ -3985,7 +3985,7 @@ static WINAPI LONG tt_JetGetMaxDatabaseSize(ULONG_PTR sesid, ULONG dbid, ULONG *
     if (!pcpg || !tt_mem_writable(pcpg, sizeof(ULONG))) return JET_errInvalidParameter;
     ULONG max_p = 0;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
         EseSession *s = find_session(sesid, &inst);
         if (!s || !inst) return JET_errInvalidSesid;
@@ -4051,7 +4051,7 @@ static WINAPI LONG tt_JetGetDatabaseInfoW(ULONG_PTR sesid, ULONG dbid, void *pvR
     if (!pvResult || !cbMax || !tt_mem_writable(pvResult, cbMax)) return JET_errInvalidParameter;
     std::string db_path;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
         EseSession *s = find_session(sesid, &inst);
         if (!s || !inst) return JET_errInvalidSesid;
@@ -4079,7 +4079,7 @@ static WINAPI LONG tt_JetGetDatabaseInfoA(ULONG_PTR sesid, ULONG dbid, void *pvR
     if (!pvResult || !cbMax || !tt_mem_writable(pvResult, cbMax)) return JET_errInvalidParameter;
     std::string db_path;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
         EseSession *s = find_session(sesid, &inst);
         if (!s || !inst) return JET_errInvalidSesid;
@@ -5480,7 +5480,7 @@ static WINAPI LONG tt_JetGetTableInfoW(ULONG_PTR sesid, ULONG_PTR tableid, void 
     std::string tname;
     ULONG dbid = 0;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
         if (!find_session(sesid, &inst) || !inst) return JET_errInvalidSesid;
         auto cit = g_cursors.find(tableid);
@@ -5510,7 +5510,7 @@ static WINAPI LONG tt_JetGetTableInfoA(ULONG_PTR sesid, ULONG_PTR tableid, void 
     std::string tname;
     ULONG dbid = 0;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
         if (!find_session(sesid, &inst) || !inst) return JET_errInvalidSesid;
         auto cit = g_cursors.find(tableid);
@@ -5538,7 +5538,7 @@ static WINAPI LONG tt_JetGetTableIndexInfoW(ULONG_PTR sesid, ULONG_PTR tableid, 
     if (szIndexName && !tt_peek_len(szIndexName, &tmp)) return JET_errInvalidParameter;
     if (!pvResult || !cbMax || !tt_mem_writable(pvResult, cbMax)) return JET_errInvalidParameter;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         if (!find_session(sesid)) return JET_errInvalidSesid;
         auto cit = g_cursors.find(tableid);
         if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
@@ -5577,7 +5577,7 @@ static WINAPI LONG tt_JetGetObjectInfoW(ULONG_PTR sesid, ULONG dbid, ULONG objty
         (szObjectName && !tt_peek_len(szObjectName, &tmp))) return JET_errInvalidParameter;
     if (!pvResult || !cbMax || !tt_mem_writable(pvResult, cbMax)) return JET_errInvalidParameter;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
         EseSession *s = find_session(sesid, &inst);
         if (!s || !inst) return JET_errInvalidSesid;
@@ -5764,7 +5764,7 @@ static WINAPI LONG tt_JetGetCounter(ULONG_PTR sesid, ULONG cid, ULONG *pval)
     (void)cid;
     if (!pval || !tt_mem_writable(pval, sizeof(ULONG))) return JET_errInvalidParameter;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         if (!find_session(sesid)) return JET_errInvalidSesid;
     }
     *pval = 0;
@@ -5782,7 +5782,7 @@ static WINAPI LONG tt_JetGetResourceParam(ULONG_PTR instance, ULONG resoper, ULO
     if (resoper == 0 || resid == 0) return JET_errInvalidParameter;
     ULONG_PTR val = 0;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         auto key = std::make_pair(resoper, resid);
         if (instance != 0) {
             EseInstance *inst = find_instance(instance);
@@ -6465,7 +6465,7 @@ static WINAPI LONG tt_JetOSSnapshotGetFreezeInfoW(ULONG_PTR snapId, ULONG *pcIns
     if (pcInstanceInfo && !tt_mem_writable(pcInstanceInfo, sizeof(ULONG))) return JET_errInvalidParameter;
     if (paInstanceInfo && !tt_mem_writable(paInstanceInfo, sizeof(void *))) return JET_errInvalidParameter;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::ScopedRdLock lk(g_ese_lock);
         auto sit = g_snapshots.find(snapId);
         if (sit == g_snapshots.end()) return JET_errOSSnapshotInvalidSnapId;
         if (sit->second.state != EseSnapshot::FROZEN) return JET_errOSSnapshotInvalidSequence;
@@ -6785,7 +6785,7 @@ static WINAPI LONG tt_JetGetDatabasePages(ULONG_PTR sesid, ULONG dbid, ULONG pgn
     if (pcbActual && !tt_mem_writable(pcbActual, sizeof(ULONG))) return JET_errInvalidParameter;
     if (pcbActual) *pcbActual = 0;
     if (!cpg || !pv || !cb || !tt_mem_writable(pv, cb)) return JET_errInvalidParameter;
-    tt::ScopedWrLock lk(g_ese_lock);
+    tt::ScopedRdLock lk(g_ese_lock);
     EseInstance *inst = nullptr;
     EseSession *s = find_session(sesid, &inst);
     if (!s || !inst) return JET_errInvalidSesid;

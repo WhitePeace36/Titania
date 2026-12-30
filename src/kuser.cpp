@@ -63,6 +63,7 @@
 #include "nt_due.h"
 #include "util/muldiv64.h"
 #include "util/random.h"
+#include "util/readlink_str.h"
 #include "fingerprint.h"
 #include "util/keep_errno.h"
 #include "util/known_wait.h"
@@ -731,10 +732,10 @@ static WINAPI __attribute__((noinline, cold)) uint32_t system_cookie_init_ms(voi
 {
     tt::KeepErrno ke;
     /* per boot, the same in every process, as on Windows (was random per process): from the host's boot id */
-    char id[64] = ""; FILE *f = fopen("/proc/sys/kernel/random/boot_id", "re");
-    if (f) { if (!fgets(id, sizeof id, f)) id[0] = 0; fclose(f); }
-    uint64_t h = tt_fp::fnv(id, tt_fp::fnv("kuser-cookie"));
-    uint32_t gen = id[0] ? (uint32_t)(h ^ (h >> 32)) : 0;
+    std::string id;
+    if (FILE *f = fopen("/proc/sys/kernel/random/boot_id", "re")) { (void)tt_getline_str(f, id); fclose(f); }
+    uint64_t h = tt_fp::fnv(id.c_str(), tt_fp::fnv("kuser-cookie"));
+    uint32_t gen = !id.empty() ? (uint32_t)(h ^ (h >> 32)) : 0;
     if (!gen && !tt_getrandom_full(&gen, sizeof gen)) gen = 0x5A5A1235u;
     gen |= 1u;
     uint32_t zero = 0;

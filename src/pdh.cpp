@@ -23,6 +23,8 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/keep_errno.h"
+#include "util/proc_numbers.h"
 #include "util/readlink_str.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -751,14 +753,81 @@ struct proc_stat_snapshot {
     bool valid = false;
 };
 
+/* Read an entire kept /proc fd from offset 0 into a stack buffer, spilling to heap dynamically if larger. */
+struct ProcReadBuf {
+    char sbo[8192];
+    std::string heap;
+    char *data = sbo;
+    size_t len = 0;
+
+    bool read(int fd)
+    {
+        tt::KeepErrno keep_err;
+        len = 0;
+        data = sbo;
+        if (fd < 0) return false;
+        off_t off = 0;
+        for (;;) {
+            if (data == sbo) {
+                size_t room = sizeof(sbo) - 1 - len;
+                if (room == 0) {
+                    size_t cap = sizeof(sbo) * 2;
+                    if (!tt::try_str_reset_resize(heap, cap)) return false;
+                    memcpy(&heap[0], sbo, len);
+                    data = &heap[0];
+                    continue;
+                }
+                ssize_t r = pread(fd, sbo + len, room, off);
+                if (r < 0) { if (errno == EINTR) continue; return false; }
+                if (r == 0) { sbo[len] = '\0'; return true; }
+                len += (size_t)r;
+                off += r;
+            } else {
+                if (len == heap.size()) {
+                    size_t cap = heap.size();
+                    if (cap > SIZE_MAX / 2) return false;
+                    cap *= 2;
+                    if (!tt::try_str_reserve(heap, cap)) return false;
+                    heap.resize(cap);
+                    data = &heap[0];
+                }
+                ssize_t r = pread(fd, &heap[len], heap.size() - len, off);
+                if (r < 0) { if (errno == EINTR) continue; return false; }
+                if (r == 0) {
+                    heap.resize(len);
+                    data = &heap[0];
+                    return true;
+                }
+                len += (size_t)r;
+                off += r;
+            }
+        }
+    }
+
+    template <typename Fn>
+    void for_each_line(Fn &&fn)
+    {
+        char *p = data, *end = data + len;
+        while (p < end) {
+            char *nl = (char *)memchr(p, '\n', (size_t)(end - p));
+            char *le = nl ? nl : end;
+            char saved = *le;
+            *le = '\0';
+            bool cont = fn(p, (size_t)(le - p));
+            *le = saved;
+            if (!cont) break;
+            p = nl ? nl + 1 : end;
+        }
+    }
+};
+
 proc_stat_snapshot read_proc_stat()
 {
     proc_stat_snapshot snap;
-    FILE *f = fopen("/proc/stat", "re");
-    if (!f) return snap;
-    std::string line;
-    while (tt_getline_str(f, line)) {
-        const char *s = line.c_str();
+    alignas(8) static uint64_t stat_kept;
+    ProcReadBuf buf;
+    if (!buf.read(tt_proc_kept_fd(&stat_kept, "/proc/stat"))) return snap;
+    buf.for_each_line([&](const char *s, size_t) {
         if (!strncmp(s, "cpu ", 4)) {
             unsigned long long v[8] = {};
             int n = sscanf(s + 4, "%llu %llu %llu %llu %llu %llu %llu %llu",
@@ -781,52 +850,35 @@ proc_stat_snapshot read_proc_stat()
         } else if (!strncmp(s, "ctxt ", 5)) {
             snap.ctxt_total = strtoull(s + 5, nullptr, 10);
         }
-    }
-    fclose(f);
+        return true;
+    });
     return snap;
-}
-
-uint64_t read_meminfo_bytes(const char *key)
-{
-    FILE *f = fopen("/proc/meminfo", "re");
-    if (!f) return 0;
-    std::string line;
-    uint64_t r = 0;
-    size_t kl = strlen(key);
-    while (tt_getline_str(f, line)) {
-        if (line.size() > kl && !memcmp(line.data(), key, kl) && line[kl] == ':') {
-            r = strtoull(line.c_str() + kl + 1, nullptr, 10) * 1024ULL;
-            break;
-        }
-    }
-    fclose(f);
-    return r;
 }
 
 uint64_t read_vmstat_val(const char *key)
 {
-    FILE *f = fopen("/proc/vmstat", "re");
-    if (!f) return 0;
-    std::string line;
+    alignas(8) static uint64_t vmstat_kept;
+    ProcReadBuf buf;
+    if (!buf.read(tt_proc_kept_fd(&vmstat_kept, "/proc/vmstat"))) return 0;
     uint64_t r = 0;
     size_t kl = strlen(key);
-    while (tt_getline_str(f, line)) {
-        if (line.size() > kl && !memcmp(line.data(), key, kl) && line[kl] == ' ') {
-            r = strtoull(line.c_str() + kl + 1, nullptr, 10);
-            break;
+    buf.for_each_line([&](const char *s, size_t n) {
+        if (n > kl && !memcmp(s, key, kl) && s[kl] == ' ') {
+            r = strtoull(s + kl + 1, nullptr, 10);
+            return false;
         }
-    }
-    fclose(f);
+        return true;
+    });
     return r;
 }
 
 double read_uptime_sec()
 {
-    FILE *f = fopen("/proc/uptime", "re");
-    if (!f) return 0.0;
+    alignas(8) static uint64_t uptime_kept;
+    ProcReadBuf buf;
+    if (!buf.read(tt_proc_kept_fd(&uptime_kept, "/proc/uptime"))) return 0.0;
     double up = 0.0;
-    if (fscanf(f, "%lf", &up) != 1) up = 0.0;
-    fclose(f);
+    if (sscanf(buf.data, "%lf", &up) != 1) up = 0.0;
     return up;
 }
 
@@ -834,15 +886,15 @@ void read_loadavg_tasks(int *running, int *total)
 {
     *running = 0;
     *total = 0;
-    FILE *f = fopen("/proc/loadavg", "re");
-    if (!f) return;
+    alignas(8) static uint64_t loadavg_kept;
+    ProcReadBuf buf;
+    if (!buf.read(tt_proc_kept_fd(&loadavg_kept, "/proc/loadavg"))) return;
     double a, b, c;
     int r = 0, t = 0;
-    if (fscanf(f, "%lf %lf %lf %d/%d", &a, &b, &c, &r, &t) == 5) {
+    if (sscanf(buf.data, "%lf %lf %lf %d/%d", &a, &b, &c, &r, &t) == 5) {
         *running = r;
         *total = t;
     }
-    fclose(f);
 }
 
 struct proc_info {
@@ -979,14 +1031,14 @@ struct disk_stat {
 std::vector<disk_stat> read_diskstats()
 {
     std::vector<disk_stat> out;
-    FILE *f = fopen("/proc/diskstats", "re");
-    if (!f) return out;
-    std::string line;
-    while (tt_getline_str(f, line)) {
+    alignas(8) static uint64_t diskstats_kept;
+    ProcReadBuf buf;
+    if (!buf.read(tt_proc_kept_fd(&diskstats_kept, "/proc/diskstats"))) return out;
+    buf.for_each_line([&](const char *s, size_t) {
         unsigned maj = 0, min = 0;
         char dev[64] = {};
         unsigned long long rd = 0, rdm = 0, rds = 0, rdt = 0, wr = 0, wrm = 0, wrs = 0, wrt = 0, infl = 0, iot = 0;
-        int n = sscanf(line.c_str(), " %u %u %63s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+        int n = sscanf(s, " %u %u %63s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
                        &maj, &min, dev, &rd, &rdm, &rds, &rdt, &wr, &wrm, &wrs, &wrt, &infl, &iot);
         if (n >= 13 && strncmp(dev, "loop", 4) != 0 && strncmp(dev, "ram", 3) != 0) {
             disk_stat ds;
@@ -999,8 +1051,8 @@ std::vector<disk_stat> read_diskstats()
             ds.io_ms = iot;
             out.push_back(std::move(ds));
         }
-    }
-    fclose(f);
+        return true;
+    });
     return out;
 }
 
@@ -1012,28 +1064,28 @@ struct net_stat {
 std::vector<net_stat> read_netdev()
 {
     std::vector<net_stat> out;
-    FILE *f = fopen("/proc/net/dev", "re");
-    if (!f) return out;
-    std::string line;
+    alignas(8) static uint64_t netdev_kept;
+    ProcReadBuf buf;
+    if (!buf.read(tt_proc_kept_fd(&netdev_kept, "/proc/net/dev"))) return out;
     int lineno = 0;
-    while (tt_getline_str(f, line)) {
-        if (++lineno <= 2) continue;
-        size_t colon = line.find(':');
-        if (colon == std::string::npos) continue;
-        size_t nm = 0;
-        while (nm < colon && (line[nm] == ' ' || line[nm] == '\t')) nm++;
+    buf.for_each_line([&](const char *s, size_t n) {
+        if (++lineno <= 2) return true;
+        const char *colon = (const char *)memchr(s, ':', n);
+        if (!colon) return true;
+        const char *nm = s;
+        while (nm < colon && (*nm == ' ' || *nm == '\t')) nm++;
         unsigned long long rx_b = 0, rx_p = 0, rx_e = 0, rx_d = 0, rx_f = 0, rx_fr = 0, rx_c = 0, rx_m = 0;
         unsigned long long tx_b = 0;
-        if (sscanf(line.c_str() + colon + 1, " %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+        if (sscanf(colon + 1, " %llu %llu %llu %llu %llu %llu %llu %llu %llu",
                    &rx_b, &rx_p, &rx_e, &rx_d, &rx_f, &rx_fr, &rx_c, &rx_m, &tx_b) == 9) {
             net_stat ns;
-            ns.name.assign(line, nm, colon - nm);
+            ns.name.assign(nm, (size_t)(colon - nm));
             ns.rx_bytes = rx_b;
             ns.tx_bytes = tx_b;
             out.push_back(std::move(ns));
         }
-    }
-    fclose(f);
+        return true;
+    });
     if (out.empty()) out.push_back({ "Loopback", 0, 0 });
     return out;
 }
@@ -1057,17 +1109,16 @@ struct meminfo_snapshot {
 meminfo_snapshot read_meminfo_snapshot()
 {
     meminfo_snapshot m;
-    FILE *f = fopen("/proc/meminfo", "re");
-    if (!f) return m;
-    std::string line;
+    alignas(8) static uint64_t meminfo_kept;
+    ProcReadBuf buf;
+    if (!buf.read(tt_proc_kept_fd(&meminfo_kept, "/proc/meminfo"))) return m;
     int left = 3;
-    while (left > 0 && tt_getline_str(f, line)) {
-        const char *s = line.c_str();
+    buf.for_each_line([&](const char *s, size_t) {
         if (!strncmp(s, "MemAvailable:", 13)) { m.avail = strtoull(s + 13, nullptr, 10) * 1024ULL; left--; }
         else if (!strncmp(s, "SReclaimable:", 13)) { m.sreclaim = strtoull(s + 13, nullptr, 10) * 1024ULL; left--; }
         else if (!strncmp(s, "SUnreclaim:", 11)) { m.sunreclaim = strtoull(s + 11, nullptr, 10) * 1024ULL; left--; }
-    }
-    fclose(f);
+        return left > 0;
+    });
     return m;
 }
 
@@ -1640,6 +1691,10 @@ struct collect_cache {
     std::vector<net_stat> nets;
     bool have_commit = false;
     unsigned long long commit_ch = 0, commit_lim = 0;
+    bool have_meminfo = false;
+    meminfo_snapshot meminfo;
+    bool have_uptime = false;
+    double uptime = 0.0;
 };
 
 bool sample_one_instance(const counter_desc *desc, const std::string &inst_name, collect_cache &cache, PDH_RAW_COUNTER_ &raw)
@@ -1693,7 +1748,8 @@ bool sample_one_instance(const counter_desc *desc, const std::string &inst_name,
         return true;
     }
     case K_MEM_AVAIL:
-        raw.FirstValue = (LONGLONG)read_meminfo_bytes("MemAvailable");
+        if (!cache.have_meminfo) { cache.meminfo = read_meminfo_snapshot(); cache.have_meminfo = true; }
+        raw.FirstValue = (LONGLONG)cache.meminfo.avail;
         return true;
     case K_MEM_COMMITTED:
         if (!cache.have_commit) { tt_commit_kb(&cache.commit_ch, &cache.commit_lim); cache.have_commit = true; }
@@ -1704,10 +1760,12 @@ bool sample_one_instance(const counter_desc *desc, const std::string &inst_name,
         raw.FirstValue = (LONGLONG)(cache.commit_lim * 1024ULL);
         return true;
     case K_MEM_POOL_PAGED:
-        raw.FirstValue = (LONGLONG)read_meminfo_bytes("SReclaimable");
+        if (!cache.have_meminfo) { cache.meminfo = read_meminfo_snapshot(); cache.have_meminfo = true; }
+        raw.FirstValue = (LONGLONG)cache.meminfo.sreclaim;
         return true;
     case K_MEM_POOL_NONPAGED:
-        raw.FirstValue = (LONGLONG)read_meminfo_bytes("SUnreclaim");
+        if (!cache.have_meminfo) { cache.meminfo = read_meminfo_snapshot(); cache.have_meminfo = true; }
+        raw.FirstValue = (LONGLONG)cache.meminfo.sunreclaim;
         return true;
     case K_MEM_PAGE_FAULTS:
         raw.FirstValue = (LONGLONG)read_vmstat_val("pgfault");
@@ -1728,7 +1786,8 @@ bool sample_one_instance(const counter_desc *desc, const std::string &inst_name,
         return true;
     }
     case K_SYS_UPTIME:
-        raw.FirstValue = (LONGLONG)read_uptime_sec();
+        if (!cache.have_uptime) { cache.uptime = read_uptime_sec(); cache.have_uptime = true; }
+        raw.FirstValue = (LONGLONG)cache.uptime;
         return true;
     case K_SYS_CTXT_RATE:
         if (!cache.have_stat) { cache.stat = read_proc_stat(); cache.have_stat = true; }
@@ -1794,9 +1853,9 @@ bool sample_one_instance(const counter_desc *desc, const std::string &inst_name,
         case K_PROC_ELAPSED: {
             long hz = sysconf(_SC_CLK_TCK);
             if (hz <= 0) hz = 100;
-            double up = read_uptime_sec();
+            if (!cache.have_uptime) { cache.uptime = read_uptime_sec(); cache.have_uptime = true; }
             double start_s = (double)agg.start_ticks / (double)hz;
-            raw.FirstValue = (LONGLONG)(up > start_s ? up - start_s : 0.0);
+            raw.FirstValue = (LONGLONG)(cache.uptime > start_s ? cache.uptime - start_s : 0.0);
             break;
         }
         default: break;

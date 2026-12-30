@@ -28,6 +28,7 @@
 #include "util/known_wait.h"
 #include "util/clock_sync.h"
 #include "util/k32_alloc.h"
+#include "util/proc_numbers.h"
 #include "util/try_alloc.h"
 #include "util/readlink_str.h"
 #include <climits>
@@ -3056,35 +3057,145 @@ static WINAPI DWORD tt_GetIpInterfaceEntry(IPIFROW *row)
 
 /* ---- statistics: /proc/net/snmp and /proc/net/snmp6 */
 
+struct SnmpReadBuf {
+    char sbo[8192];
+    std::string heap;
+    char *data = sbo;
+    size_t len = 0;
+
+    bool read(int fd)
+    {
+        tt::KeepErrno keep_err;
+        len = 0;
+        data = sbo;
+        if (fd < 0) return false;
+        off_t off = 0;
+        for (;;) {
+            if (data == sbo) {
+                size_t room = sizeof(sbo) - 1 - len;
+                if (room == 0) {
+                    size_t cap = sizeof(sbo) * 2;
+                    if (!tt::try_str_reset_resize(heap, cap)) return false;
+                    memcpy(&heap[0], sbo, len);
+                    data = &heap[0];
+                    continue;
+                }
+                ssize_t r = pread(fd, sbo + len, room, off);
+                if (r < 0) { if (errno == EINTR) continue; return false; }
+                if (r == 0) { sbo[len] = '\0'; return true; }
+                len += (size_t)r;
+                off += r;
+            } else {
+                if (len == heap.size()) {
+                    size_t cap = heap.size();
+                    if (cap > SIZE_MAX / 2) return false;
+                    cap *= 2;
+                    if (!tt::try_str_reserve(heap, cap)) return false;
+                    heap.resize(cap);
+                    data = &heap[0];
+                }
+                ssize_t r = pread(fd, &heap[len], heap.size() - len, off);
+                if (r < 0) { if (errno == EINTR) continue; return false; }
+                if (r == 0) {
+                    heap.resize(len);
+                    data = &heap[0];
+                    return true;
+                }
+                len += (size_t)r;
+                off += r;
+            }
+        }
+    }
+};
+
+static inline bool snmp_eq(const char *s, size_t n, const char *lit)
+{
+    size_t l = strlen(lit);
+    return n == l && !memcmp(s, lit, l);
+}
+
+static inline bool snmp_next_tok(const char *&p, const char *end, const char *&ts, size_t &tn)
+{
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
+    if (p >= end) return false;
+    ts = p;
+    while (p < end && *p != ' ' && *p != '\t' && *p != '\r') p++;
+    tn = (size_t)(p - ts);
+    return true;
+}
+
+template <typename Fn>
+static void for_each_snmp4(Fn &&fn)
+{
+    tt::KeepErrno keep_errno;
+    alignas(8) static uint64_t snmp4_kept;
+    SnmpReadBuf buf;
+    if (!buf.read(tt_proc_kept_fd(&snmp4_kept, "/proc/net/snmp"))) return;
+    const char *p = buf.data, *end = buf.data + buf.len;
+    while (p < end) {
+        const char *nl1 = (const char *)memchr(p, '\n', (size_t)(end - p));
+        if (!nl1) break;
+        const char *l1 = p, *l1e = nl1;
+        p = nl1 + 1;
+        if (p >= end) break;
+        const char *nl2 = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *l2 = p, *l2e = nl2 ? nl2 : end;
+        p = nl2 ? nl2 + 1 : end;
+        const char *sec = nullptr, *vsec = nullptr;
+        size_t slen = 0, vslen = 0;
+        if (!snmp_next_tok(l1, l1e, sec, slen) || !snmp_next_tok(l2, l2e, vsec, vslen) || !slen) continue;
+        size_t plen = slen - 1;   /* strip trailing ':' from "Ip:" */
+        const char *nk = nullptr, *vk = nullptr;
+        size_t nlen = 0, vlen = 0;
+        while (snmp_next_tok(l1, l1e, nk, nlen) && snmp_next_tok(l2, l2e, vk, vlen)) {
+            char tmp[40];
+            size_t cp = vlen < sizeof(tmp) - 1 ? vlen : sizeof(tmp) - 1;
+            memcpy(tmp, vk, cp);
+            tmp[cp] = '\0';
+            fn(sec, plen, nk, nlen, (uint64_t)strtoll(tmp, nullptr, 10));
+        }
+    }
+}
+
+template <typename Fn>
+static void for_each_snmp6(Fn &&fn)
+{
+    tt::KeepErrno keep_errno;
+    alignas(8) static uint64_t snmp6_kept;
+    SnmpReadBuf buf;
+    if (!buf.read(tt_proc_kept_fd(&snmp6_kept, "/proc/net/snmp6"))) return;
+    const char *p = buf.data, *end = buf.data + buf.len;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *ls = p, *le = nl ? nl : end;
+        p = nl ? nl + 1 : end;
+        const char *ks = nullptr, *vs = nullptr;
+        size_t klen = 0, vlen = 0;
+        if (!snmp_next_tok(ls, le, ks, klen) || !snmp_next_tok(ls, le, vs, vlen)) continue;
+        char tmp[40];
+        size_t cp = vlen < sizeof(tmp) - 1 ? vlen : sizeof(tmp) - 1;
+        memcpy(tmp, vs, cp);
+        tmp[cp] = '\0';
+        fn(ks, klen, (uint64_t)strtoull(tmp, nullptr, 10));
+    }
+}
+
 snmp_vals tt_net::read_snmp()
 {
     tt::KeepErrno keep_errno;
     snmp_vals out;
     out.m.reserve(256);
-    FILE *f = fopen("/proc/net/snmp", "re");
-    if (f) {
-        char *names = nullptr, *vals = nullptr;
-        size_t ncap = 0, vcap = 0;
-        while (getline(&names, &ncap, f) > 0 && getline(&vals, &vcap, f) > 0) {
-            char *sn, *sv;
-            char *n = strtok_r(names, " \n", &sn), *v = strtok_r(vals, " \n", &sv);   /* "Ip:" on both lines */
-            if (!n || !v) continue;
-            size_t plen = strlen(n);
-            if (!plen) continue;
-            std::string prefix(n, plen - 1);
-            prefix.push_back('.');
-            while ((n = strtok_r(nullptr, " \n", &sn)) && (v = strtok_r(nullptr, " \n", &sv)))
-                out.m.emplace(prefix + n, (uint64_t)strtoll(v, nullptr, 10));
-        }
-        free(names);
-        free(vals);
-        fclose(f);
-    }
-    if ((f = fopen("/proc/net/snmp6", "re"))) {
-        char k[128]; unsigned long long v;
-        while (fscanf(f, "%127s %llu", k, &v) == 2) out.m.emplace(k, (uint64_t)v);
-        fclose(f);
-    }
+    for_each_snmp4([&](const char *sec, size_t slen, const char *k, size_t klen, uint64_t v) {
+        std::string key;
+        key.reserve(slen + 1 + klen);
+        key.append(sec, slen);
+        key.push_back('.');
+        key.append(k, klen);
+        out.m.emplace(std::move(key), v);
+    });
+    for_each_snmp6([&](const char *k, size_t klen, uint64_t v) {
+        out.m.emplace(std::string(k, klen), v);
+    });
     return out;
 }
 struct IPSTATS_ { DWORD Forwarding, DefaultTTL, InReceives, InHdrErrors, InAddrErrors, ForwDatagrams, InUnknownProtos, InDiscards, InDelivers, OutRequests,
@@ -3095,19 +3206,34 @@ static WINAPI DWORD tt_GetIpStatisticsEx(IPSTATS_ *st, ULONG family)
     if (!st || !tt_mem_writable(st, sizeof *st)) return ERR_INVALID_PARAMETER;
     if (family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
-    snmp_vals s = read_snmp();
     IPSTATS_ out = {};
     std::vector<ifc> list = interfaces();
     out.NumIf = (DWORD)list.size();
     for (const ifc &i : list) out.NumAddr += (DWORD)(family == AF_INET ? i.v4.size() : i.v6.size());
     if (family == AF_INET) {
-        out.Forwarding = (DWORD)s["Ip.Forwarding"]; out.DefaultTTL = (DWORD)s["Ip.DefaultTTL"];
-        out.InReceives = (DWORD)s["Ip.InReceives"]; out.InHdrErrors = (DWORD)s["Ip.InHdrErrors"]; out.InAddrErrors = (DWORD)s["Ip.InAddrErrors"];
-        out.ForwDatagrams = (DWORD)s["Ip.ForwDatagrams"]; out.InUnknownProtos = (DWORD)s["Ip.InUnknownProtos"]; out.InDiscards = (DWORD)s["Ip.InDiscards"];
-        out.InDelivers = (DWORD)s["Ip.InDelivers"]; out.OutRequests = (DWORD)s["Ip.OutRequests"]; out.OutDiscards = (DWORD)s["Ip.OutDiscards"];
-        out.OutNoRoutes = (DWORD)s["Ip.OutNoRoutes"]; out.ReasmTimeout = (DWORD)s["Ip.ReasmTimeout"]; out.ReasmReqds = (DWORD)s["Ip.ReasmReqds"];
-        out.ReasmOks = (DWORD)s["Ip.ReasmOKs"]; out.ReasmFails = (DWORD)s["Ip.ReasmFails"]; out.FragOks = (DWORD)s["Ip.FragOKs"];
-        out.FragFails = (DWORD)s["Ip.FragFails"]; out.FragCreates = (DWORD)s["Ip.FragCreates"];
+        for_each_snmp4([&](const char *sec, size_t slen, const char *k, size_t klen, uint64_t v) {
+            if (!snmp_eq(sec, slen, "Ip")) return;
+            DWORD d = (DWORD)v;
+            if      (snmp_eq(k, klen, "Forwarding"))      out.Forwarding = d;
+            else if (snmp_eq(k, klen, "DefaultTTL"))      out.DefaultTTL = d;
+            else if (snmp_eq(k, klen, "InReceives"))      out.InReceives = d;
+            else if (snmp_eq(k, klen, "InHdrErrors"))     out.InHdrErrors = d;
+            else if (snmp_eq(k, klen, "InAddrErrors"))    out.InAddrErrors = d;
+            else if (snmp_eq(k, klen, "ForwDatagrams"))   out.ForwDatagrams = d;
+            else if (snmp_eq(k, klen, "InUnknownProtos")) out.InUnknownProtos = d;
+            else if (snmp_eq(k, klen, "InDiscards"))      out.InDiscards = d;
+            else if (snmp_eq(k, klen, "InDelivers"))      out.InDelivers = d;
+            else if (snmp_eq(k, klen, "OutRequests"))     out.OutRequests = d;
+            else if (snmp_eq(k, klen, "OutDiscards"))     out.OutDiscards = d;
+            else if (snmp_eq(k, klen, "OutNoRoutes"))     out.OutNoRoutes = d;
+            else if (snmp_eq(k, klen, "ReasmTimeout"))    out.ReasmTimeout = d;
+            else if (snmp_eq(k, klen, "ReasmReqds"))      out.ReasmReqds = d;
+            else if (snmp_eq(k, klen, "ReasmOKs"))        out.ReasmOks = d;
+            else if (snmp_eq(k, klen, "ReasmFails"))      out.ReasmFails = d;
+            else if (snmp_eq(k, klen, "FragOKs"))         out.FragOks = d;
+            else if (snmp_eq(k, klen, "FragFails"))       out.FragFails = d;
+            else if (snmp_eq(k, klen, "FragCreates"))     out.FragCreates = d;
+        });
         DWORD nroutes = 0;
         for (const route_row &rr : list_routes(AF_INET))
             for (const ifc &i : list) if (i.index == rr.oif) { nroutes++; break; }
@@ -3115,12 +3241,29 @@ static WINAPI DWORD tt_GetIpStatisticsEx(IPSTATS_ *st, ULONG family)
     } else {
         out.Forwarding = proc_sys_uint("/proc/sys/net/ipv6/conf/%s/forwarding", "all", 0) ? 1 : 2;
         out.DefaultTTL = proc_sys_uint("/proc/sys/net/ipv6/conf/%s/hop_limit", "default", 64);
-        out.InReceives = (DWORD)s["Ip6InReceives"]; out.InHdrErrors = (DWORD)s["Ip6InHdrErrors"]; out.InAddrErrors = (DWORD)s["Ip6InAddrErrors"];
-        out.ForwDatagrams = (DWORD)s["Ip6OutForwDatagrams"]; out.InUnknownProtos = (DWORD)s["Ip6InUnknownProtos"]; out.InDiscards = (DWORD)s["Ip6InDiscards"];
-        out.InDelivers = (DWORD)s["Ip6InDelivers"]; out.OutRequests = (DWORD)s["Ip6OutRequests"]; out.OutDiscards = (DWORD)s["Ip6OutDiscards"];
-        out.OutNoRoutes = (DWORD)s["Ip6OutNoRoutes"]; out.ReasmTimeout = (DWORD)s["Ip6ReasmTimeout"]; out.ReasmReqds = (DWORD)s["Ip6ReasmReqds"];
-        out.ReasmOks = (DWORD)s["Ip6ReasmOKs"]; out.ReasmFails = (DWORD)s["Ip6ReasmFails"]; out.FragOks = (DWORD)s["Ip6FragOKs"];
-        out.FragFails = (DWORD)s["Ip6FragFails"]; out.FragCreates = (DWORD)s["Ip6FragCreates"];
+        for_each_snmp6([&](const char *k, size_t klen, uint64_t v) {
+            if (klen <= 3 || memcmp(k, "Ip6", 3)) return;
+            const char *f = k + 3;
+            size_t flen = klen - 3;
+            DWORD d = (DWORD)v;
+            if      (snmp_eq(f, flen, "InReceives"))      out.InReceives = d;
+            else if (snmp_eq(f, flen, "InHdrErrors"))     out.InHdrErrors = d;
+            else if (snmp_eq(f, flen, "InAddrErrors"))    out.InAddrErrors = d;
+            else if (snmp_eq(f, flen, "OutForwDatagrams")) out.ForwDatagrams = d;
+            else if (snmp_eq(f, flen, "InUnknownProtos")) out.InUnknownProtos = d;
+            else if (snmp_eq(f, flen, "InDiscards"))      out.InDiscards = d;
+            else if (snmp_eq(f, flen, "InDelivers"))      out.InDelivers = d;
+            else if (snmp_eq(f, flen, "OutRequests"))     out.OutRequests = d;
+            else if (snmp_eq(f, flen, "OutDiscards"))     out.OutDiscards = d;
+            else if (snmp_eq(f, flen, "OutNoRoutes"))     out.OutNoRoutes = d;
+            else if (snmp_eq(f, flen, "ReasmTimeout"))    out.ReasmTimeout = d;
+            else if (snmp_eq(f, flen, "ReasmReqds"))      out.ReasmReqds = d;
+            else if (snmp_eq(f, flen, "ReasmOKs"))        out.ReasmOks = d;
+            else if (snmp_eq(f, flen, "ReasmFails"))      out.ReasmFails = d;
+            else if (snmp_eq(f, flen, "FragOKs"))         out.FragOks = d;
+            else if (snmp_eq(f, flen, "FragFails"))       out.FragFails = d;
+            else if (snmp_eq(f, flen, "FragCreates"))     out.FragCreates = d;
+        });
         void *t = nullptr;
         if (!tt_GetIpForwardTable2(WS_AF_INET6, &t)) { out.NumRoutes = *(ULONG *)t; tt_FreeMibTable(t); }
     }
@@ -3133,13 +3276,24 @@ static WINAPI DWORD tt_GetTcpStatisticsEx(TCPSTATS_ *st, ULONG family)
     if (!st || !tt_mem_writable(st, sizeof *st)) return ERR_INVALID_PARAMETER;
     if (family != AF_INET && family != WS_AF_INET6) return 50 /* ERROR_NOT_SUPPORTED */;
     tt_set_last_error(0);
-    snmp_vals s = read_snmp();   /* Linux counts TCP for both families together */
     TCPSTATS_ out = {};
-    out.RtoAlgorithm = (DWORD)s["Tcp.RtoAlgorithm"]; out.RtoMin = (DWORD)s["Tcp.RtoMin"]; out.RtoMax = (DWORD)s["Tcp.RtoMax"];
-    out.MaxConn = (DWORD)s["Tcp.MaxConn"]; out.ActiveOpens = (DWORD)s["Tcp.ActiveOpens"]; out.PassiveOpens = (DWORD)s["Tcp.PassiveOpens"];
-    out.AttemptFails = (DWORD)s["Tcp.AttemptFails"]; out.EstabResets = (DWORD)s["Tcp.EstabResets"];
-    out.InSegs = (DWORD)s["Tcp.InSegs"]; out.OutSegs = (DWORD)s["Tcp.OutSegs"]; out.RetransSegs = (DWORD)s["Tcp.RetransSegs"];
-    out.InErrs = (DWORD)s["Tcp.InErrs"]; out.OutRsts = (DWORD)s["Tcp.OutRsts"];
+    for_each_snmp4([&](const char *sec, size_t slen, const char *k, size_t klen, uint64_t v) {   /* Linux counts TCP for both families together */
+        if (!snmp_eq(sec, slen, "Tcp")) return;
+        DWORD d = (DWORD)v;
+        if      (snmp_eq(k, klen, "RtoAlgorithm")) out.RtoAlgorithm = d;
+        else if (snmp_eq(k, klen, "RtoMin"))       out.RtoMin = d;
+        else if (snmp_eq(k, klen, "RtoMax"))       out.RtoMax = d;
+        else if (snmp_eq(k, klen, "MaxConn"))      out.MaxConn = d;
+        else if (snmp_eq(k, klen, "ActiveOpens"))  out.ActiveOpens = d;
+        else if (snmp_eq(k, klen, "PassiveOpens")) out.PassiveOpens = d;
+        else if (snmp_eq(k, klen, "AttemptFails")) out.AttemptFails = d;
+        else if (snmp_eq(k, klen, "EstabResets"))  out.EstabResets = d;
+        else if (snmp_eq(k, klen, "InSegs"))       out.InSegs = d;
+        else if (snmp_eq(k, klen, "OutSegs"))      out.OutSegs = d;
+        else if (snmp_eq(k, klen, "RetransSegs"))  out.RetransSegs = d;
+        else if (snmp_eq(k, klen, "InErrs"))       out.InErrs = d;
+        else if (snmp_eq(k, klen, "OutRsts"))      out.OutRsts = d;
+    });
     std::vector<conn> c = connections(true, family != AF_INET, false);
     for (const conn &x : c) if (x.state == 5 /* ESTAB */ || x.state == 8 /* CLOSE_WAIT */) out.CurrEstab++;
     out.NumConns = (DWORD)c.size();
@@ -3152,11 +3306,29 @@ static WINAPI DWORD tt_GetUdpStatisticsEx(UDPSTATS_ *st, ULONG family)
     if (!st || !tt_mem_writable(st, sizeof *st)) return ERR_INVALID_PARAMETER;
     if (family != AF_INET && family != WS_AF_INET6) return 50 /* ERROR_NOT_SUPPORTED */;
     tt_set_last_error(0);
-    snmp_vals s = read_snmp();
     bool v6 = family != AF_INET;
     UDPSTATS_ out = {};
-    out.InDatagrams = (DWORD)s[v6 ? "Udp6InDatagrams" : "Udp.InDatagrams"]; out.NoPorts = (DWORD)s[v6 ? "Udp6NoPorts" : "Udp.NoPorts"];
-    out.InErrors = (DWORD)s[v6 ? "Udp6InErrors" : "Udp.InErrors"]; out.OutDatagrams = (DWORD)s[v6 ? "Udp6OutDatagrams" : "Udp.OutDatagrams"];
+    if (!v6) {
+        for_each_snmp4([&](const char *sec, size_t slen, const char *k, size_t klen, uint64_t v) {
+            if (!snmp_eq(sec, slen, "Udp")) return;
+            DWORD d = (DWORD)v;
+            if      (snmp_eq(k, klen, "InDatagrams"))  out.InDatagrams = d;
+            else if (snmp_eq(k, klen, "NoPorts"))      out.NoPorts = d;
+            else if (snmp_eq(k, klen, "InErrors"))     out.InErrors = d;
+            else if (snmp_eq(k, klen, "OutDatagrams")) out.OutDatagrams = d;
+        });
+    } else {
+        for_each_snmp6([&](const char *k, size_t klen, uint64_t v) {
+            if (klen <= 4 || memcmp(k, "Udp6", 4)) return;
+            const char *f = k + 4;
+            size_t flen = klen - 4;
+            DWORD d = (DWORD)v;
+            if      (snmp_eq(f, flen, "InDatagrams"))  out.InDatagrams = d;
+            else if (snmp_eq(f, flen, "NoPorts"))      out.NoPorts = d;
+            else if (snmp_eq(f, flen, "InErrors"))     out.InErrors = d;
+            else if (snmp_eq(f, flen, "OutDatagrams")) out.OutDatagrams = d;
+        });
+    }
     out.NumAddrs = (DWORD)connections(false, v6, false).size();
     return tt_poke_copy(st, &out, sizeof out) ? NO_ERROR_ : ERR_INVALID_PARAMETER;
 }
@@ -3166,40 +3338,69 @@ static WINAPI DWORD tt_GetIcmpStatistics(ICMPSTATS_ *st)   /* MIB_ICMP: in, then
 {
     if (!st || !tt_mem_writable(st, 2 * sizeof *st)) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
-    snmp_vals s = read_snmp();
     ICMPSTATS_ out[2] = {};
     static const char *f[] = { "Msgs", "Errors", "DestUnreachs", "TimeExcds", "ParmProbs", "SrcQuenchs", "Redirects", "Echos", "EchoReps", "Timestamps", "TimestampReps", "AddrMasks", "AddrMaskReps" };
-    for (int dir = 0; dir < 2; dir++)
-        for (int k = 0; k < 13; k++) { std::string key = std::string("Icmp.") + (dir ? "Out" : "In") + f[k]; ((DWORD *)&out[dir])[k] = (DWORD)s[key.c_str()]; }
+    for_each_snmp4([&](const char *sec, size_t slen, const char *k, size_t klen, uint64_t v) {
+        if (!snmp_eq(sec, slen, "Icmp")) return;
+        int dir = -1;
+        const char *rem = nullptr;
+        size_t rlen = 0;
+        if (klen > 2 && !memcmp(k, "In", 2))       { dir = 0; rem = k + 2; rlen = klen - 2; }
+        else if (klen > 3 && !memcmp(k, "Out", 3)) { dir = 1; rem = k + 3; rlen = klen - 3; }
+        if (dir < 0) return;
+        for (int i = 0; i < 13; i++)
+            if (snmp_eq(rem, rlen, f[i])) { ((DWORD *)&out[dir])[i] = (DWORD)v; break; }
+    });
     return tt_poke_copy(st, out, sizeof out) ? NO_ERROR_ : ERR_INVALID_PARAMETER;
 }
 void tt_net::fill_icmp_stats(bool v6, icmp_stats_ex *out)
 {
     memset(out, 0, sizeof *out);
-    snmp_vals s = read_snmp();
-    out->in_msgs    = (DWORD)s[v6 ? "Icmp6InMsgs"    : "Icmp.InMsgs"];
-    out->in_errors  = (DWORD)s[v6 ? "Icmp6InErrors"  : "Icmp.InErrors"];
-    out->out_msgs   = (DWORD)s[v6 ? "Icmp6OutMsgs"   : "Icmp.OutMsgs"];
-    out->out_errors = (DWORD)s[v6 ? "Icmp6OutErrors" : "Icmp.OutErrors"];
-    const char *in_pfx = v6 ? "Icmp6InType" : "IcmpMsg.InType";
-    const char *out_pfx = v6 ? "Icmp6OutType" : "IcmpMsg.OutType";
-    size_t in_len = strlen(in_pfx), out_len = strlen(out_pfx);
-    auto parse_type = [](const char *p) -> int {
-        if (!p || (unsigned char)*p < '0' || (unsigned char)*p > '9') return -1;
-        tt::KeepErrno keep_errno;
-        char *end = nullptr;
-        unsigned long v = strtoul(p, &end, 10);
-        return (end && *end == '\0' && v < 256) ? (int)v : -1;
-    };
-    for (const auto &kv : s.m) {
-        const std::string &k = kv.first;
-        if (k.size() > in_len && !k.compare(0, in_len, in_pfx)) {
-            int t = parse_type(k.c_str() + in_len);
-            if (t >= 0) out->in_type_counts[t] = (DWORD)kv.second;
-        } else if (k.size() > out_len && !k.compare(0, out_len, out_pfx)) {
-            int t = parse_type(k.c_str() + out_len);
-            if (t >= 0) out->out_type_counts[t] = (DWORD)kv.second;
+    auto parse_type = [](const char *p, size_t n) -> int {
+        if (!n || (unsigned char)*p < '0' || (unsigned char)*p > '9') return -1;
+        unsigned long v = 0;
+        for (size_t i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)p[i];
+            if (c < '0' || c > '9') return -1;
+            v = v * 10 + (unsigned long)(c - '0');
+            if (v >= 256) return -1;
         }
+        return (int)v;
+    };
+    if (!v6) {
+        for_each_snmp4([&](const char *sec, size_t slen, const char *k, size_t klen, uint64_t v) {
+            if (snmp_eq(sec, slen, "Icmp")) {
+                if      (snmp_eq(k, klen, "InMsgs"))    out->in_msgs = (DWORD)v;
+                else if (snmp_eq(k, klen, "InErrors"))  out->in_errors = (DWORD)v;
+                else if (snmp_eq(k, klen, "OutMsgs"))   out->out_msgs = (DWORD)v;
+                else if (snmp_eq(k, klen, "OutErrors")) out->out_errors = (DWORD)v;
+            } else if (snmp_eq(sec, slen, "IcmpMsg")) {
+                if (klen > 6 && !memcmp(k, "InType", 6)) {
+                    int t = parse_type(k + 6, klen - 6);
+                    if (t >= 0) out->in_type_counts[t] = (DWORD)v;
+                } else if (klen > 7 && !memcmp(k, "OutType", 7)) {
+                    int t = parse_type(k + 7, klen - 7);
+                    if (t >= 0) out->out_type_counts[t] = (DWORD)v;
+                }
+            }
+        });
+    } else {
+        for_each_snmp6([&](const char *k, size_t klen, uint64_t v) {
+            if (klen <= 5 || memcmp(k, "Icmp6", 5)) return;
+            const char *f = k + 5;
+            size_t flen = klen - 5;
+            if      (snmp_eq(f, flen, "InMsgs"))    out->in_msgs = (DWORD)v;
+            else if (snmp_eq(f, flen, "InErrors"))  out->in_errors = (DWORD)v;
+            else if (snmp_eq(f, flen, "OutMsgs"))   out->out_msgs = (DWORD)v;
+            else if (snmp_eq(f, flen, "OutErrors")) out->out_errors = (DWORD)v;
+            else if (flen > 6 && !memcmp(f, "InType", 6)) {
+                int t = parse_type(f + 6, flen - 6);
+                if (t >= 0) out->in_type_counts[t] = (DWORD)v;
+            } else if (flen > 7 && !memcmp(f, "OutType", 7)) {
+                int t = parse_type(f + 7, flen - 7);
+                if (t >= 0) out->out_type_counts[t] = (DWORD)v;
+            }
+        });
     }
 }
 struct ICMPSTATS_EX_ { DWORD Msgs, Errors, TypeCount[256]; };

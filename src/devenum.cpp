@@ -2528,8 +2528,8 @@ bool tt_devenum_ensure_pnp_registry()
         auto read_sys = [](const std::string &p) -> std::string {
             FILE *f = fopen(p.c_str(), "re");
             if (!f) return "";
-            char b[128] = {};
-            std::string s = fgets(b, sizeof b, f) ? b : "";
+            std::string s;
+            (void)tt_getline_str(f, s);
             fclose(f);
             while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
             return s;
