@@ -2493,7 +2493,7 @@ static token *lowbox_make(token *src, const sid_buf &pkg, std::vector<group_def>
     n->owner_admins = false;
     n->filtered = true;
     n->lua = false;
-    if (n->il > 4096 || n->il < 0) n->il = 4096; /* SECURITY_MANDATORY_LOW_RID (TKS-5 + RUN30 KZ; never raise Untrusted IL) */
+    n->il = 4096; /* SECURITY_MANDATORY_LOW_RID (TKS-5 + RUN30 KZ: Win11 26100 sets LowBox IL=0x1000 even from Untrusted base) */
     n->nprivs = 0;
     if (n->acct == TOK_ACCT_SYSTEM) token_deny_sid(n, make_sid(5, { 32, 544 }).b);
     n->appcontainer = true;

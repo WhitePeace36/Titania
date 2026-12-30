@@ -6,7 +6,7 @@
  *      rejected by file, registry, kernel object, SCM, admin, and privilege checks.
  *   3. H46-ABI-02 (P0): NtSetInformationProcess(ProcessAccessToken) enforces
  *      SeAssignPrimaryTokenPrivilege (LUID 3) or strict token subset and rejects < 2 impersonation.
- *   4. H46-SIB-03 (P1): NtCreateLowBoxToken preserves Untrusted IL (0) instead of raising to Low IL (4096).
+ *   4. H46-SIB-03 / TKS-5 (P1): NtCreateLowBoxToken sets Low IL (4096) even from Untrusted base (Win11 26100 RUN30 KZ); explicit SetTokenInformation(Untrusted) lowers it to 0.
  *   5. H46-SIB-04 (P1): impersonation_needs_downgrade enforces AppContainer capability subset on
  *      matching package SID and does not falsely downgrade write_restricted -> full-restricted.
  */
@@ -591,7 +591,8 @@ static void test_h46_sib03_untrusted_lowbox(HANDLE proc_tok)
     CHECK(ConvertStringSidToSidW(L"S-1-15-2-1440-9-8-7-6-5-4", &pkg) && pkg, "pkg sid");
     if (!pkg) return;
 
-    /* Untrusted IL (0) base token -> LowBox token must stay Untrusted IL (0), NEVER raised to 4096 */
+    /* TKS-5 + RUN30 KZ (Win11 26100): Untrusted IL (0) base token -> LowBox token has Low IL (4096);
+     * explicitly lowering the LowBox token afterwards via SetTokenInformation(Untrusted) yields IL 0. */
     HANDLE untrusted = NULL;
     CHECK(CreateRestrictedToken(proc_tok, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &untrusted) && untrusted,
           "create base restricted token");
@@ -604,7 +605,10 @@ static void test_h46_sib03_untrusted_lowbox(HANDLE proc_tok)
         CHECK(st == 0 && lb_untrusted != NULL, "NtCreateLowBoxToken(Untrusted) st=%#lx", (unsigned long)st);
         if (lb_untrusted) {
             DWORD il = query_tok_il(lb_untrusted);
-            CHECK(il == SECURITY_MANDATORY_UNTRUSTED_RID, "LowBox from Untrusted base kept IL=%lu (want 0)", (unsigned long)il);
+            CHECK(il == SECURITY_MANDATORY_LOW_RID, "LowBox from Untrusted base got IL=%lu (want 4096 per RUN30 KZ)", (unsigned long)il);
+            CHECK(set_tok_il(lb_untrusted, SECURITY_MANDATORY_UNTRUSTED_RID) &&
+                  query_tok_il(lb_untrusted) == SECURITY_MANDATORY_UNTRUSTED_RID,
+                  "explicitly lowering LowBox to Untrusted IL (0)");
             CloseHandle(lb_untrusted);
         }
         CloseHandle(untrusted);
@@ -1062,8 +1066,8 @@ static void test_review_2665_fixes(HANDLE proc_tok, const WCHAR *dir, HANDLE hi_
 
         HANDLE unt = NULL, lb_unt = NULL, lb_unt_imp = NULL;
         if (fnLowBox && pkg && CreateRestrictedToken(proc_tok, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &unt) &&
-            set_tok_il(unt, SECURITY_MANDATORY_UNTRUSTED_RID) &&
             fnLowBox(&lb_unt, unt, TOKEN_ALL_ACCESS, NULL, pkg, 0, NULL, 0, NULL) == 0 && lb_unt &&
+            set_tok_il(lb_unt, SECURITY_MANDATORY_UNTRUSTED_RID) &&
             DuplicateTokenEx(lb_unt, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &lb_unt_imp) &&
             SetThreadToken(NULL, lb_unt_imp)) {
             /* Read allowed (Low label has NO_WRITE_UP only), but write & WRITE_DAC & SetFileSecurity MUST be DENIED */

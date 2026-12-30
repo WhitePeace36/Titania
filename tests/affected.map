@@ -25566,3 +25566,6 @@ src/threadpool.cpp                     ^test_h55_p0_proc_idle_av5_1440\b
 src/kernel32_heap.cpp                  ^test_h55_p0_proc_idle_av5_1440\b
 src/registry.cpp                       ^test_h55_p0_proc_idle_av5_1440\b
 tests/test_h55_p0_proc_idle_av5_1440.c ^test_h55_p0_proc_idle_av5_1440\b
+src/security_access.cpp               ^test_h55_p0_tks5_rpc_av5_1440\b
+src/rpcrt4_ext.cpp                    ^test_h55_p0_tks5_rpc_av5_1440\b
+tests/test_h55_p0_tks5_rpc_av5_1440.c ^test_h55_p0_tks5_rpc_av5_1440\b

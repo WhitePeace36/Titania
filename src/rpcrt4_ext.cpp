@@ -1030,7 +1030,7 @@ static LONG ee_publish_handle(EeChain *c, RPC_ERROR_ENUM_HANDLE_ *h)
 static WINAPI LONG tt_RpcErrorStartEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
 {
     if (t_ee_records.empty()) {
-        if (h && tt_mem_writable(h, sizeof *h)) memset(h, 0, sizeof *h);
+        if (h) { RPC_ERROR_ENUM_HANDLE_ z{}; (void)tt_probe_poke_copy(h, &z, sizeof z); }
         return RPC_S_ENTRY_NOT_FOUND_;
     }
     if (!h || !tt_mem_writable(h, sizeof *h)) return RPC_S_INVALID_ARG;
@@ -1040,7 +1040,9 @@ static WINAPI LONG tt_RpcErrorStartEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
 }
 static WINAPI LONG tt_RpcErrorGetNextRecord(RPC_ERROR_ENUM_HANDLE_ *h, BOOL copy_strings, RPC_EXTENDED_ERROR_INFO_ *info)
 {
-    if (!h || !info || !tt_mem_readable(h, sizeof(*h)) || !tt_mem_writable(info, sizeof(*info)) || info->Version != 1)
+    ULONG ver = 0;
+    if (!h || !info || !tt_mem_readable(h, sizeof(*h)) || !tt_mem_writable(info, sizeof(*info)) ||
+        !tt_probe_peek_copy(&ver, &info->Version, sizeof(ver)) || ver != 1)
         return RPC_S_INVALID_ARG;
     RPC_ERROR_ENUM_HANDLE_ snap{};
     if (!tt_peek_copy(&snap, h, sizeof(snap)) || snap.Signature != EE_MAGIC || !snap.Head)
@@ -1054,16 +1056,22 @@ static WINAPI LONG tt_RpcErrorGetNextRecord(RPC_ERROR_ENUM_HANDLE_ *h, BOOL copy
         if (c->idx >= c->recs.size()) return RPC_S_NO_MORE_ENTRIES_;
         r = c->recs[c->idx++];
     }
-    memset(info, 0, sizeof *info);
-    info->Version = 1;
-    info->ProcessID = r.process_id;
-    info->GeneratingComponent = r.component;
-    info->Status = r.status;
-    info->DetectionLocation = r.location;
-    info->Flags = r.flags;
+    RPC_EXTENDED_ERROR_INFO_ out{};
+    out.Version = 1;
+    out.ProcessID = r.process_id;
+    out.GeneratingComponent = r.component;
+    out.Status = r.status;
+    out.DetectionLocation = r.location;
+    out.Flags = r.flags;
+    WCHAR *comp = nullptr;
     if (copy_strings && !r.computer.empty()) {
-        info->ComputerName = rpc_dup_w(r.computer);
-        if (!info->ComputerName) return RPC_S_OUT_OF_MEMORY_;
+        comp = rpc_dup_w(r.computer);
+        if (!comp) return RPC_S_OUT_OF_MEMORY_;
+        out.ComputerName = comp;
+    }
+    if (!tt_probe_poke_copy(info, &out, sizeof out)) {
+        if (comp) tt_heap_free(comp);
+        return RPC_S_INVALID_ARG;
     }
     return RPC_S_OK_LOCAL;
 }
@@ -1084,15 +1092,18 @@ static WINAPI LONG tt_RpcErrorEndEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
     }
     if (!c) return RPC_S_INVALID_ARG;
     delete c;
-    memset(h, 0, sizeof *h);
+    RPC_ERROR_ENUM_HANDLE_ zero{};
+    (void)tt_probe_poke_copy(h, &zero, sizeof zero);
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcErrorSaveErrorInfo(RPC_ERROR_ENUM_HANDLE_ *h, void **blob, SIZE_T *blob_size)
 {
+    void *nul = nullptr;
+    SIZE_T zsz = 0;
     if (!h || !blob || !blob_size || !tt_mem_readable(h, sizeof *h) ||
-        !tt_mem_writable(blob, sizeof *blob) || !tt_mem_writable(blob_size, sizeof *blob_size))
+        !tt_probe_poke_copy(blob, &nul, sizeof nul) ||
+        !tt_probe_poke_copy(blob_size, &zsz, sizeof zsz))
         return RPC_S_INVALID_ARG;
-    *blob = nullptr; *blob_size = 0;
     RPC_ERROR_ENUM_HANDLE_ snap{};
     if (!tt_peek_copy(&snap, h, sizeof(snap)) || snap.Signature != EE_MAGIC || !snap.Head)
         return RPC_S_INVALID_ARG;
@@ -1104,6 +1115,13 @@ static WINAPI LONG tt_RpcErrorSaveErrorInfo(RPC_ERROR_ENUM_HANDLE_ *h, void **bl
         EeChain *c = (EeChain *)snap.Head;
         if (g_live_ee.find(c) == g_live_ee.end() || c->magic != EE_MAGIC)
             return RPC_S_INVALID_ARG;
+        size_t total = 8u;
+        for (const EeRecord &r : c->recs) {
+            if (!tt::checked_add(total, (size_t)20u, &total) ||
+                !tt::checked_add(total, r.computer.size(), &total))
+                return (LONG)RPC_S_OUT_OF_MEMORY_;
+        }
+        if (!tt::try_vec_grow(buf, total)) return (LONG)RPC_S_OUT_OF_MEMORY_;
         push_u32(EE_MAGIC);
         push_u32((uint32_t)c->recs.size());
         for (const EeRecord &r : c->recs) {
@@ -1120,8 +1138,13 @@ static WINAPI LONG tt_RpcErrorSaveErrorInfo(RPC_ERROR_ENUM_HANDLE_ *h, void **bl
     void *out = tt_heap_alloc(buf.size(), false);
     if (!out) return RPC_S_OUT_OF_MEMORY_;
     memcpy(out, buf.data(), buf.size());
-    *blob = out;
-    *blob_size = buf.size();
+    SIZE_T out_sz = buf.size();
+    if (!tt_probe_poke_copy(blob_size, &out_sz, sizeof out_sz) ||
+        !tt_probe_poke_copy(blob, &out, sizeof out)) {
+        (void)tt_probe_poke_copy(blob_size, &zsz, sizeof zsz);
+        tt_heap_free(out);
+        return RPC_S_INVALID_ARG;
+    }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcErrorLoadErrorInfo(void *blob, SIZE_T blob_size, RPC_ERROR_ENUM_HANDLE_ *h)
@@ -1194,19 +1217,21 @@ static bool ep_inq_valid(void *ctx)
 }
 static WINAPI LONG tt_RpcMgmtEpEltInqBegin(void *ep_binding, ULONG inquiry_type, const RPC_IF_ID_ *if_id, ULONG vers_opt, const GUID *obj_uuid, void **ctx_out)
 {
-    if (!ctx_out || !tt_mem_writable(ctx_out, sizeof(void *))) return RPC_S_INVALID_ARG;
-    *ctx_out = nullptr;
+    void *nul = nullptr;
+    if (!ctx_out || !tt_probe_poke_copy(ctx_out, &nul, sizeof nul)) return RPC_S_INVALID_ARG;
     if (ep_binding && tt_rpc_server_is_valid_binding(ep_binding) != 0) return RPC_S_INVALID_BINDING;
     if (inquiry_type > 3) return RPC_S_INVALID_ARG;
-    if (obj_uuid && !tt_mem_readable(obj_uuid, sizeof(GUID))) return RPC_S_INVALID_ARG;
-    if (if_id && !tt_mem_readable(if_id, sizeof(RPC_IF_ID_))) return RPC_S_INVALID_ARG;
+    GUID obj_snap{};
+    if (obj_uuid && !tt_probe_peek_copy(&obj_snap, obj_uuid, sizeof obj_snap)) return RPC_S_INVALID_ARG;
+    RPC_IF_ID_ if_snap{};
+    if (if_id && !tt_probe_peek_copy(&if_snap, if_id, sizeof if_snap)) return RPC_S_INVALID_ARG;
     EpInqCtx *c = new (std::nothrow) EpInqCtx{};
     if (!c) return (LONG)RPC_S_OUT_OF_MEMORY_;
     c->magic = 0x51495045u;
     c->inquiry_type = inquiry_type;
     c->vers_option = vers_opt;
-    if (obj_uuid) c->obj = *obj_uuid;
-    if (if_id) { c->ifid = *if_id; c->has_ifid = true; }
+    if (obj_uuid) c->obj = obj_snap;
+    if (if_id) { c->ifid = if_snap; c->has_ifid = true; }
     bool oom = false;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
@@ -1216,7 +1241,18 @@ static WINAPI LONG tt_RpcMgmtEpEltInqBegin(void *ep_binding, ULONG inquiry_type,
             g_ep_inq_ctxs.push_back(c);
     }
     if (oom) { delete c; return (LONG)RPC_S_OUT_OF_MEMORY_; }
-    *ctx_out = c;
+    void *out_p = c;
+    if (!tt_probe_poke_copy(ctx_out, &out_p, sizeof out_p)) {
+        bool erased = false;
+        {
+            tt::ScopedLock l(g_rpc_ext_lock);
+            for (auto it = g_ep_inq_ctxs.begin(); it != g_ep_inq_ctxs.end(); ++it) {
+                if (*it == c) { g_ep_inq_ctxs.erase(it); erased = true; break; }
+            }
+        }
+        if (erased) delete c;
+        return RPC_S_INVALID_ARG;
+    }
     return RPC_S_OK_LOCAL;
 }
 
@@ -1698,7 +1734,7 @@ static WINAPI LONG tt_I_RpcNegotiateTransferSyntax(RPC_MESSAGE_ *msg)
             p = fresh;
         }
     }
-    msg->TransferSyntax = p;
+    if (!tt_probe_poke_copy(&msg->TransferSyntax, &p, sizeof p)) return RPC_S_INVALID_ARG;
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_I_RpcSendReceive(RPC_MESSAGE_ *msg)
@@ -3353,49 +3389,74 @@ static WINAPI HRESULT tt_NdrpGetProcFormatString(void *cookie, void *ti, void *f
 }
 static WINAPI HRESULT tt_NdrpGetTypeFormatString(void *cookie, void **fmt, USHORT *len)
 {
-    bool fmt_ok = fmt && tt_mem_writable(fmt, sizeof(void *));
-    bool len_ok = len && tt_mem_writable(len, sizeof(USHORT));
-    if (fmt_ok) *fmt = nullptr;
-    if (len_ok) *len = 0;
+    void *nul = nullptr;
+    USHORT zlen = 0;
+    bool fmt_ok = fmt && tt_probe_poke_copy(fmt, &nul, sizeof nul);
+    bool len_ok = len && tt_probe_poke_copy(len, &zlen, sizeof zlen);
     if (!fmt_ok || !len_ok) return (HRESULT)0x80004003u /* E_POINTER */;
     if (!cookie) return (HRESULT)0x80070057u;
     std::vector<uint8_t> copy;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
         if (!g_typegen_cookies.count(cookie)) return (HRESULT)0x80070057u;
-        copy = ((TypeGenCookieObj *)cookie)->fmt;
+        const auto &src = ((TypeGenCookieObj *)cookie)->fmt;
+        if (!src.empty()) {
+            if (!tt::try_vec_grow(copy, src.size())) return (HRESULT)0x8007000Eu;
+            copy.assign(src.begin(), src.end());
+        }
     }
     size_t sz = copy.empty() ? 2u : copy.size();
     void *buf = tt_heap_alloc(sz, true);
     if (!buf) return (HRESULT)0x8007000Eu;
     if (!copy.empty()) memcpy(buf, copy.data(), copy.size());
+    bool reg_ok = false;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
-        if (!rpc_map_can_insert(g_typegen_fmts, 64u)) {
-            tt_heap_free(buf);
-            return (HRESULT)0x8007000Eu;
+        if (rpc_map_can_insert(g_typegen_fmts, 64u)) {
+            g_typegen_fmts.insert(buf);
+            reg_ok = true;
         }
-        g_typegen_fmts.insert(buf);
     }
-    *fmt = buf;
-    *len = (USHORT)(sz > 0xFFFFu ? 0xFFFFu : sz);
+    if (!reg_ok) { tt_heap_free(buf); return (HRESULT)0x8007000Eu; }
+    USHORT out_len = (USHORT)(sz > 0xFFFFu ? 0xFFFFu : sz);
+    if (!tt_probe_poke_copy(len, &out_len, sizeof out_len) ||
+        !tt_probe_poke_copy(fmt, &buf, sizeof buf)) {
+        (void)tt_probe_poke_copy(len, &zlen, sizeof zlen);
+        bool erased = false;
+        {
+            tt::ScopedLock l(g_rpc_ext_lock);
+            erased = g_typegen_fmts.erase(buf) > 0;
+        }
+        if (erased) tt_heap_free(buf);
+        return (HRESULT)0x80004003u /* E_POINTER */;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_NdrpGetTypeGenCookie(void **cookie)
 {
-    if (!cookie || !tt_mem_writable(cookie, sizeof(void *))) return (HRESULT)0x80070057u;
-    *cookie = nullptr;
+    void *nul = nullptr;
+    if (!cookie || !tt_probe_poke_copy(cookie, &nul, sizeof nul)) return (HRESULT)0x80070057u;
     TypeGenCookieObj *c = new (std::nothrow) TypeGenCookieObj{};
     if (!c) return (HRESULT)0x8007000Eu;
+    bool reg_ok = false;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
-        if (!rpc_map_can_insert(g_typegen_cookies, 64u)) {
-            delete c;
-            return (HRESULT)0x8007000Eu;
+        if (rpc_map_can_insert(g_typegen_cookies, 64u)) {
+            g_typegen_cookies.insert(c);
+            reg_ok = true;
         }
-        g_typegen_cookies.insert(c);
     }
-    *cookie = c;
+    if (!reg_ok) { delete c; return (HRESULT)0x8007000Eu; }
+    void *out_p = c;
+    if (!tt_probe_poke_copy(cookie, &out_p, sizeof out_p)) {
+        bool erased = false;
+        {
+            tt::ScopedLock l(g_rpc_ext_lock);
+            erased = g_typegen_cookies.erase(c) > 0;
+        }
+        if (erased) delete c;
+        return (HRESULT)0x80070057u;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_NdrpReleaseTypeFormatString(void *fmt)
@@ -3557,10 +3618,13 @@ static WINAPI LONG tt_I_RpcEnableWmiTrace(void *fn, void *arg)
 }
 static WINAPI void tt_I_RpcFreePipeBuffer(RPC_MESSAGE_ *msg)
 {
-    if (msg && tt_mem_writable(msg, sizeof(*msg)) && msg->Buffer) {
-        ndr::rpc_free_buf(msg->Buffer);
-        msg->Buffer = nullptr;
-        msg->BufferLength = 0;
+    void *buf = nullptr;
+    if (!msg || !tt_probe_peek_copy(&buf, &msg->Buffer, sizeof buf) || !buf) return;
+    void *nul = nullptr;
+    unsigned int zlen = 0;
+    if (tt_probe_poke_copy(&msg->Buffer, &nul, sizeof nul)) {
+        (void)tt_probe_poke_copy(&msg->BufferLength, &zlen, sizeof zlen);
+        ndr::rpc_free_buf(buf);
     }
 }
 static WINAPI LONG tt_I_RpcReallocPipeBuffer(RPC_MESSAGE_ *msg, unsigned int new_sz)
@@ -4034,16 +4098,32 @@ static WINAPI LONG tt_RpcServerInterfaceGroupCreateA(void *if_arr, ULONG num_if,
     ULONG idle_period, void *idle_cb, void *idle_ctx, void **out_group)
 {
     (void)if_arr; (void)ep_arr; (void)idle_period;
-    if (!out_group || !tt_mem_writable(out_group, sizeof(void *))) return RPC_S_INVALID_ARG;
-    *out_group = nullptr;
+    void *nul = nullptr;
+    if (!out_group || !tt_probe_poke_copy(out_group, &nul, sizeof nul)) return RPC_S_INVALID_ARG;
     if ((num_if && !if_arr) || (num_ep && !ep_arr)) return RPC_S_INVALID_ARG;
     auto *g = new (std::nothrow) RpcIfGroup_{ RPC_IFGROUP_MAGIC, false, idle_cb, idle_ctx };
     if (!g) return (LONG)RPC_S_OUT_OF_MEMORY_;
+    bool oom = false;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
-        g_rpc_if_groups.push_back(g);
+        if (!tt::try_vec_grow(g_rpc_if_groups, g_rpc_if_groups.size() + 1u))
+            oom = true;
+        else
+            g_rpc_if_groups.push_back(g);
     }
-    *out_group = g;
+    if (oom) { delete g; return (LONG)RPC_S_OUT_OF_MEMORY_; }
+    void *out_p = g;
+    if (!tt_probe_poke_copy(out_group, &out_p, sizeof out_p)) {
+        bool erased = false;
+        {
+            tt::ScopedLock l(g_rpc_ext_lock);
+            for (auto it = g_rpc_if_groups.begin(); it != g_rpc_if_groups.end(); ++it) {
+                if (*it == g) { g_rpc_if_groups.erase(it); erased = true; break; }
+            }
+        }
+        if (erased) delete g;
+        return RPC_S_INVALID_ARG;
+    }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcServerInterfaceGroupCreateW(void *if_arr, ULONG num_if, void *ep_arr, ULONG num_ep,
@@ -4594,8 +4674,8 @@ static WINAPI LONG tt_I_RpcSystemHandleTypeSpecificWork(void *handle, BYTE actua
 static WINAPI LONG tt_I_RpcFwThisIsTheManager(void) { return RPC_S_OK_LOCAL; }
 static WINAPI LONG tt_I_RpcGetDefaultSD(void **ppSD)
 {
-    if (!ppSD || !tt_mem_writable(ppSD, sizeof(void *))) return RPC_S_INVALID_ARG;
-    *ppSD = nullptr;
+    void *nul = nullptr;
+    if (!ppSD || !tt_probe_poke_copy(ppSD, &nul, sizeof nul)) return RPC_S_INVALID_ARG;
     auto pInitSD   = api<BOOL (WINAPI *)(void *, DWORD)>("advapi32", "InitializeSecurityDescriptor");
     auto pInitAcl  = api<BOOL (WINAPI *)(void *, DWORD, DWORD)>("advapi32", "InitializeAcl");
     auto pAddAce   = api<BOOL (WINAPI *)(void *, DWORD, DWORD, void *)>("advapi32", "AddAccessAllowedAce");
@@ -4658,8 +4738,12 @@ static WINAPI LONG tt_I_RpcGetDefaultSD(void **ppSD)
             if (!sr) {
                 rc = (LONG)RPC_S_OUT_OF_MEMORY_;
             } else if (pMakeSR(abs_sd, sr, &sr_len)) {
-                *ppSD = sr;
-                rc = RPC_S_OK_LOCAL;
+                if (tt_probe_poke_copy(ppSD, &sr, sizeof sr)) {
+                    rc = RPC_S_OK_LOCAL;
+                } else {
+                    tt_I_RpcFree(sr);
+                    rc = RPC_S_INVALID_ARG;
+                }
             } else {
                 tt_I_RpcFree(sr);
             }
