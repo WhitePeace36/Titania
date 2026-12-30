@@ -970,6 +970,16 @@ __asm__(".pushsection .text\n"
         "    movq %r8,  -0x20(%rbp)\n"           /* sud_trace_rec.a2 */
         "    movq %r9,  -0x18(%rbp)\n"           /* sud_trace_rec.a3 */
         "    jmp 11b\n"
+        "18: cmpb $0, tt_syscall_record(%rip)\n"
+        "    jz 12f\n"
+        "    movq %rax, -0x10(%rbp)\n"           /* sud_trace_rec.ret */
+        "    leaq -0x38(%rbp), %rcx\n"
+        "    movq 16(%rbp), %rdx\n"              /* resume_rip (caller) */
+        "    leaq -0xA8(%rbp), %rsp\n"           /* 16-byte aligned */
+        "    subq $0x20, %rsp\n"                 /* 32-byte Win64 shadow space */
+        "    call tt_syscall_trace_log\n"
+        "    movq -0x10(%rbp), %rax\n"           /* restore exact return value */
+        "    jmp 12f\n"
         "8:  cmpl tt_w32_syscall_end(%rip), %r10d\n"   /* the arrays indexed from 0x1000 */
         "    jae 3f\n"
         "    leaq tt_w32_syscall_fn-0x8000(%rip), %r11\n"
@@ -981,7 +991,7 @@ __asm__(".pushsection .text\n"
         "    subq $0x20, %rsp\n"
         "    call tt_syscall_unimplemented\n"
         "6:  cmpb $0, tt_sud_hooks_active(%rip)\n"
-        "    jnz 18f\n"
+        "    jnz 18b\n"
         "12: movq 32(%rbp), %r10\n"              /* prev_sud_last_caller */
         "    movq %r10, %fs:tt_sud_last_caller@tpoff\n"
         "    movq 64(%rbp), %r10\n"              /* prev_sud_last_guest_rsp */
@@ -1110,17 +1120,6 @@ __asm__(".pushsection .text\n"
         "    .cfi_register %rip, %r10\n"
         "tt_sud_step_jmp2:\n"
         "    jmp *%rcx\n"
-        "18: .cfi_def_cfa %rbp, 24\n"            /* cold trace log before tt_sud_nt_leave */
-        "    cmpb $0, tt_syscall_record(%rip)\n"
-        "    jz 12b\n"
-        "    movq %rax, -0x10(%rbp)\n"           /* sud_trace_rec.ret */
-        "    leaq -0x38(%rbp), %rcx\n"
-        "    movq 16(%rbp), %rdx\n"              /* resume_rip (caller) */
-        "    leaq -0xA8(%rbp), %rsp\n"           /* 16-byte aligned */
-        "    subq $0x20, %rsp\n"                 /* 32-byte Win64 shadow space */
-        "    call tt_syscall_trace_log\n"
-        "    movq -0x10(%rbp), %rax\n"           /* restore exact return value */
-        "    jmp 12b\n"
         "    .cfi_endproc\n"
         ".globl tt_sud_nt_entry_end\n.hidden tt_sud_nt_entry_end\n.globl tt_sud_nt_leave\n.hidden tt_sud_nt_leave\n"
         "tt_sud_nt_entry_end:\n"
