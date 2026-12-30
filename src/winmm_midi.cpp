@@ -1530,7 +1530,7 @@ MMRESULT midi_out_short_single(HANDLE h, DWORD msg, DWORD *out_resolved, bool *o
         if (!o) return MMSYSERR_INVALHANDLE;
         if (o->kind == PORT_SYNTH) {
             BYTE st = (BYTE)(msg & 0xFF);
-            if (st < 0x80 && o->running) resolved = (msg << 8) | o->running;
+            if (st < 0x80) resolved = o->running ? ((msg << 8) | o->running) : 0;
             MMRESULT r = send_short(o, &o->running, msg);
             if (out_resolved) *out_resolved = resolved;
             if (out_is_virtual) *out_is_virtual = false;
@@ -1543,7 +1543,7 @@ MMRESULT midi_out_short_single(HANDLE h, DWORD msg, DWORD *out_resolved, bool *o
     if (o->kind == PORT_SYNTH) {
         tt::ScopedLock l(g.lock);
         BYTE st = (BYTE)(msg & 0xFF);
-        if (st < 0x80 && o->running) resolved = (msg << 8) | o->running;
+        if (st < 0x80) resolved = o->running ? ((msg << 8) | o->running) : 0;
         MMRESULT r = send_short(o, &o->running, msg);
         if (out_resolved) *out_resolved = resolved;
         if (out_is_virtual) *out_is_virtual = false;
@@ -1625,8 +1625,14 @@ void midi_propagate_short(HANDLE start_in, HANDLE start_out, DWORD msg, bool sta
         }
     };
 
-    if (start_out && tt::try_hash_insert_probe(st->visited_outs))
+    if (start_out) {
+        if (!tt::try_hash_insert_probe(st->visited_outs)) {
+            st_undo.end();
+            delete st;
+            return;
+        }
         st->visited_outs.insert(start_out);
+    }
     if (start_in) enqueue_conns(start_in, msg);
     if (start_out) enqueue_conns(start_out, msg);
     if (start_virtual) deliver_virt(msg);
@@ -1636,7 +1642,7 @@ void midi_propagate_short(HANDLE start_in, HANDLE start_out, DWORD msg, bool sta
         DWORD omsg = st->pending_outs[idx].second;
         DWORD ores = omsg;
         bool ovirt = false;
-        if (midi_out_short_single(out, omsg, &ores, &ovirt) == MMSYSERR_NOERROR) {
+        if (midi_out_short_single(out, omsg, &ores, &ovirt) == MMSYSERR_NOERROR && (ores & 0xFFu) >= 0x80u) {
             DWORD clean = ores & 0xFFFFFFu;
             enqueue_conns(out, clean);
             if (ovirt) deliver_virt(clean);
@@ -1828,7 +1834,7 @@ WINAPI __attribute__((noinline)) MMRESULT midi_out_short_impl(HANDLE h, DWORD ms
     bool is_virtual = false;
     MMRESULT r = midi_out_short_single(h, msg, &resolved, &is_virtual);
     if (r != MMSYSERR_NOERROR) return r;
-    if (is_virtual || g_midi_conn_count.load(std::memory_order_acquire) != 0)
+    if ((resolved & 0xFFu) >= 0x80u && (is_virtual || g_midi_conn_count.load(std::memory_order_acquire) != 0))
         midi_propagate_short(nullptr, h, resolved & 0xFFFFFFu, is_virtual);
     return MMSYSERR_NOERROR;
 }

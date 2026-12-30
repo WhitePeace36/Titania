@@ -321,6 +321,12 @@ static void test_uni02_midi_chain(void)
         CHECK(pConn((HMIDI)outs[i], outs[i + 1], NULL) == MMSYSERR_NOERROR, "midiConnect out[%d]->out[%d]", i, i + 1);
     CHECK(pConn((HMIDI)outs[5], hsynth, NULL) == MMSYSERR_NOERROR, "midiConnect out[5]->hsynth");
 
+    /* Unresolved running-status (<0x80) on fresh outs[0] must NOT propagate downstream even if outs[1] has active running status */
+    CHECK(pOutShort(outs[1], 0x00643C90) == MMSYSERR_NOERROR, "prime outs[1] running status");
+    InterlockedExchange(&g_midi_rx, 0);
+    CHECK(pOutShort(outs[0], 0x0000003C) == MMSYSERR_NOERROR, "unresolved running-status on outs[0]");
+    CHECK(g_midi_rx == 0, "unresolved running-status did not inject phantom downstream MIDI event (rx=%ld)", (long)g_midi_rx);
+
     InterlockedExchange(&g_midi_rx, 0);
     g_midi_last = 0;
     CHECK(pOutShort(outs[0], 0x00643C90) == MMSYSERR_NOERROR, "midiOutShortMsg 6-stage chain");
