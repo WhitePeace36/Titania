@@ -4715,8 +4715,7 @@ public:
     }
     HRESULT WINAPI GetSessionEnumerator(IAudioSessionEnumerator **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (IAudioSessionEnumerator *)nullptr)) return E_POINTER;
         std::vector<Session *> l;
         {
             tt::ScopedLock sl(sess_lock);
@@ -4725,8 +4724,9 @@ public:
             if (want && !tt::try_vec_grow(l, want)) return E_OUTOFMEMORY;
             for (Session *s : sessions) if (s->dev == d_) { session_addref(s); l.push_back(s); }
         }
-        *out = new (std::nothrow) SessionEnumerator(std::move(l));
-        if (!*out) { for (Session *s : l) session_release(s); return E_OUTOFMEMORY; }
+        IAudioSessionEnumerator *obj = new (std::nothrow) SessionEnumerator(std::move(l));
+        if (!obj) { for (Session *s : l) session_release(s); return E_OUTOFMEMORY; }
+        if (!tt_poke(out, obj)) { obj->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI RegisterSessionNotification(IAudioSessionNotification *cb) override

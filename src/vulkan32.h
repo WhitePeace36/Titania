@@ -417,13 +417,12 @@ static vk32_gpl_info vk32_gpl_parse_info(VkDevice dev, const VkGraphicsPipelineC
                 if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) continue;
                 uint64_t bits = vk32_gpl_bloom_bits(h);
                 if ((__atomic_load_n(&sh.bloom, __ATOMIC_ACQUIRE) & bits) != bits) continue;
-                pthread_rwlock_rdlock(&sh.lock);
+                tt::ScopedRdLock rlk(sh.lock);
                 auto *m = vk32_gpl_map(sh, false);
                 if (m) {
                     auto it = m->find({ dev, pipe });
                     if (it != m->end()) linked |= it->second;
                 }
-                pthread_rwlock_unlock(&sh.lock);
             }
         } else if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
             const VkPipelineRenderingCreateInfo *r = (const VkPipelineRenderingCreateInfo *)p;
@@ -462,7 +461,7 @@ static void vk32_gpl_record(VkDevice dev, const VkGraphicsPipelineCreateInfo *in
         for (uint32_t sm = shard_mask; sm; sm &= sm - 1u) {
             uint32_t s = (uint32_t)__builtin_ctz(sm);
             vk32_gpl_shard &sh = vk32_gpl_shards[s];
-            pthread_rwlock_wrlock(&sh.lock);
+            tt::ScopedWrLock wlk(sh.lock);
             auto *m = vk32_gpl_map(sh, true);
             if (m) {
                 uint32_t old_sz = (uint32_t)m->size();
@@ -477,7 +476,6 @@ static void vk32_gpl_record(VkDevice dev, const VkGraphicsPipelineCreateInfo *in
                 __atomic_store_n(&sh.count, new_sz, __ATOMIC_RELEASE);
                 if (new_sz > old_sz) __atomic_fetch_add(&vk32_gpl_count, new_sz - old_sz, __ATOMIC_RELEASE);
             }
-            pthread_rwlock_unlock(&sh.lock);
         }
         if (bad) break;
     }
@@ -490,7 +488,7 @@ static void vk32_gpl_forget(VkDevice dev, VkPipeline p)
     if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) return;
     uint64_t bits = vk32_gpl_bloom_bits(h);
     if ((__atomic_load_n(&sh.bloom, __ATOMIC_ACQUIRE) & bits) != bits) return;
-    pthread_rwlock_wrlock(&sh.lock);
+    tt::ScopedWrLock wlk(sh.lock);
     auto *m = vk32_gpl_map(sh, false);
     if (m && m->erase({ dev, (uint64_t)p })) {
         uint32_t sz = (uint32_t)m->size();
@@ -498,7 +496,6 @@ static void vk32_gpl_forget(VkDevice dev, VkPipeline p)
         __atomic_store_n(&sh.count, sz, __ATOMIC_RELEASE);
         __atomic_fetch_sub(&vk32_gpl_count, 1u, __ATOMIC_RELEASE);
     }
-    pthread_rwlock_unlock(&sh.lock);
 }
 static void vk32_gpl_forget_device(VkDevice dev)
 {
@@ -506,7 +503,7 @@ static void vk32_gpl_forget_device(VkDevice dev)
     for (uint32_t s = 0; s < VK32_GPL_SHARDS; s++) {
         vk32_gpl_shard &sh = vk32_gpl_shards[s];
         if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) continue;
-        pthread_rwlock_wrlock(&sh.lock);
+        tt::ScopedWrLock wlk(sh.lock);
         auto *m = vk32_gpl_map(sh, false);
         if (m) {
             uint32_t old_sz = (uint32_t)m->size();
@@ -522,7 +519,6 @@ static void vk32_gpl_forget_device(VkDevice dev)
                 __atomic_fetch_sub(&vk32_gpl_count, old_sz - new_sz, __ATOMIC_RELEASE);
             }
         }
-        pthread_rwlock_unlock(&sh.lock);
     }
 }
 
@@ -575,7 +571,7 @@ static void vk32_cb_record(VkDevice dev, const VkCommandBufferAllocateInfo *ai, 
         for (uint32_t sm = shard_mask; sm; sm &= sm - 1u) {
             uint32_t s = (uint32_t)__builtin_ctz(sm);
             vk32_cb_shard &sh = vk32_sec_cb_shards[s];
-            pthread_rwlock_wrlock(&sh.lock);
+            tt::ScopedWrLock wlk(sh.lock);
             auto *m = vk32_sec_cb_map(sh, true);
             if (m) {
                 uint32_t old_sz = (uint32_t)m->size();
@@ -590,7 +586,6 @@ static void vk32_cb_record(VkDevice dev, const VkCommandBufferAllocateInfo *ai, 
                 __atomic_store_n(&sh.count, new_sz, __ATOMIC_RELEASE);
                 if (new_sz > old_sz) __atomic_fetch_add(&vk32_sec_cb_count, new_sz - old_sz, __ATOMIC_RELEASE);
             }
-            pthread_rwlock_unlock(&sh.lock);
         }
         if (bad) break;
     }
@@ -620,7 +615,7 @@ static void vk32_cb_forget(uint32_t count, const VkCommandBuffer *cbs)
         for (uint32_t sm = shard_mask; sm; sm &= sm - 1u) {
             uint32_t s = (uint32_t)__builtin_ctz(sm);
             vk32_cb_shard &sh = vk32_sec_cb_shards[s];
-            pthread_rwlock_wrlock(&sh.lock);
+            tt::ScopedWrLock wlk(sh.lock);
             auto *m = vk32_sec_cb_map(sh, false);
             if (m) {
                 uint32_t old_sz = (uint32_t)m->size();
@@ -634,7 +629,6 @@ static void vk32_cb_forget(uint32_t count, const VkCommandBuffer *cbs)
                     __atomic_fetch_sub(&vk32_sec_cb_count, old_sz - new_sz, __ATOMIC_RELEASE);
                 }
             }
-            pthread_rwlock_unlock(&sh.lock);
         }
         if (bad || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) break;
     }
@@ -645,7 +639,7 @@ static void vk32_cb_forget_owner(VkDevice dev, VkCommandPool pool, bool match_po
     for (uint32_t s = 0; s < VK32_CB_SHARDS; s++) {
         vk32_cb_shard &sh = vk32_sec_cb_shards[s];
         if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) continue;
-        pthread_rwlock_wrlock(&sh.lock);
+        tt::ScopedWrLock wlk(sh.lock);
         auto *m = vk32_sec_cb_map(sh, false);
         if (m) {
             uint32_t old_sz = (uint32_t)m->size();
@@ -661,7 +655,6 @@ static void vk32_cb_forget_owner(VkDevice dev, VkCommandPool pool, bool match_po
                 __atomic_fetch_sub(&vk32_sec_cb_count, old_sz - new_sz, __ATOMIC_RELEASE);
             }
         }
-        pthread_rwlock_unlock(&sh.lock);
     }
 }
 static void vk32_cb_forget_pool(VkDevice dev, VkCommandPool pool) { vk32_cb_forget_owner(dev, pool, true); }
@@ -674,11 +667,9 @@ static bool vk32_cb_is_secondary(VkCommandBuffer cb)
     if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) return false;
     uint64_t bits = vk32_cb_bloom_bits(h);
     if ((__atomic_load_n(&sh.bloom, __ATOMIC_ACQUIRE) & bits) != bits) return false;
-    pthread_rwlock_rdlock(&sh.lock);
+    tt::ScopedRdLock rlk(sh.lock);
     auto *m = vk32_sec_cb_map(sh, false);
-    bool r = m && m->find(cb) != m->end();
-    pthread_rwlock_unlock(&sh.lock);
-    return r;
+    return m && m->find(cb) != m->end();
 }
 
 /* One entry of a member program. h is not cleared beforehand: every entry writes all its host bytes, the pointers and

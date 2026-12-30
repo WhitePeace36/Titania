@@ -2354,8 +2354,7 @@ static WINAPI HRESULT tt_CreateHostNameFromSockAddr(const void *sa, IHostName **
 
 static WINAPI HRESULT tt_CreateEndpointPairFromSockAddrs(const void *local_sa, const void *remote_sa, IEndpointPair **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_poke(out, (IEndpointPair *)nullptr)) return E_POINTER;
     IHostName *lh = nullptr, *rh = nullptr;
     std::u16string ls_u16, rs_u16;
     if (local_sa) {
@@ -2397,8 +2396,15 @@ static WINAPI HRESULT tt_CreateEndpointPairFromSockAddrs(const void *local_sa, c
         if (rnode) rnode->release();
         hr = E_OUTOFMEMORY;
     } else {
-        *out = new (std::nothrow) EndpointPairObj(lnode, lhs, rnode, rhs);
-        if (!*out) { if (lnode) lnode->release(); if (rnode) rnode->release(); hr = E_OUTOFMEMORY; }
+        IEndpointPair *obj = new (std::nothrow) EndpointPairObj(lnode, lhs, rnode, rhs);
+        if (!obj) {
+            if (lnode) lnode->release();
+            if (rnode) rnode->release();
+            hr = E_OUTOFMEMORY;
+        } else if (!tt_poke(out, obj)) {
+            obj->Release();
+            hr = E_POINTER;
+        }
     }
     if (lhs) { auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString"); if (del) del(lhs); }
     if (rhs) { auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString"); if (del) del(rhs); }

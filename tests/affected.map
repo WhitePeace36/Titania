@@ -22651,3 +22651,12 @@ src/dstorage.cpp                      ^test_h47_p1_abi01_comdat_1440\b
 src/shell32_pidl.cpp                  ^test_h47_p1_abi01_comdat_1440\b
 src/d3d10.cpp                         ^test_h47_p1_abi01_comdat_1440\b
 tests/test_h47_p1_abi01_comdat_1440.c ^test_h47_p1_abi01_comdat_1440\b
+src/winrt_net.cpp                     ^test_h47_p0_av_dlk_reg_1440\b
+src/audio.cpp                         ^test_h47_p0_av_dlk_reg_1440\b
+src/upnp.cpp                          ^test_h47_p0_av_dlk_reg_1440\b
+src/vulkan.cpp                        ^test_h47_p0_av_dlk_reg_1440\b
+src/vulkan32.h                        ^test_h47_p0_av_dlk_reg_1440\b
+src/debugapi.cpp                      ^test_h47_p0_av_dlk_reg_1440\b
+src/httpapi.cpp                       ^test_h47_p0_av_dlk_reg_1440\b
+src/schannel.cpp                      ^test_h47_p0_av_dlk_reg_1440\b
+tests/test_h47_p0_av_dlk_reg_1440.c   ^test_h47_p0_av_dlk_reg_1440\b

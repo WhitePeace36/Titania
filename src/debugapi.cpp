@@ -41,6 +41,7 @@
  */
 #include "titania.h"
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 #include "nt_due.h"
 #include "util/named_object.h"
 #include "util/nosuspend.h"
@@ -269,21 +270,50 @@ uint32_t ev_lock_word, ev_serial, ev_exc_waiting;
 tt_thread *ev_waiting[64];
 void ev_lock(void)
 {
+    tt_nosuspend_enter();
     uint32_t c = 0;
     if (__atomic_compare_exchange_n(&ev_lock_word, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-    tt_thread **mark = nullptr, *self = tt_nosuspend && tt_thread_has_teb() ? tt_current() : nullptr;
+    const bool outer_ns = tt_nosuspend > 1;
+    tt_thread **mark = nullptr, *self = outer_ns && tt_thread_has_teb() ? tt_current() : nullptr;
     for (tt_thread *&w : ev_waiting) {
         tt_thread *none = nullptr;
         if (self && __atomic_compare_exchange_n(&w, &none, self, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) { mark = &w; break; }
     }
     if (mark && __atomic_load_n(&self->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&self->susp_ack, INT32_MAX);   /* (a freeze may wait for us already) */
     if (c != 2) c = __atomic_exchange_n(&ev_lock_word, 2, __ATOMIC_ACQUIRE);
-    while (c != 0) { tt_futex_wait(&ev_lock_word, 2, NULL); c = __atomic_exchange_n(&ev_lock_word, 2, __ATOMIC_ACQUIRE); }
+    while (c != 0) {
+        uintptr_t prev_futex = tt_blocked_futex;
+        tt_blocked_futex = (uintptr_t)&ev_lock_word;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked++;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (!outer_ns && __builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_blocked_futex = prev_futex; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_nosuspend_leave();
+            tt_nosuspend_enter();
+            c = __atomic_exchange_n(&ev_lock_word, 2, __ATOMIC_ACQUIRE);
+            continue;
+        }
+        if (__atomic_load_n(&ev_lock_word, __ATOMIC_RELAXED) == 2)
+            tt_futex_wait(&ev_lock_word, 2, NULL);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked--;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_blocked_futex = prev_futex;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        c = __atomic_exchange_n(&ev_lock_word, 2, __ATOMIC_ACQUIRE);
+    }
     if (mark) __atomic_store_n(mark, (tt_thread *)nullptr, __ATOMIC_RELEASE);
 }
 void ev_unlock(void)
 {
     if (__atomic_fetch_sub(&ev_lock_word, 1, __ATOMIC_RELEASE) != 1) { __atomic_store_n(&ev_lock_word, 0, __ATOMIC_RELEASE); tt_futex_wake(&ev_lock_word, 1); }
+}
+void ev_unlock_local(void)
+{
+    ev_unlock();
+    tt_nosuspend_leave();
 }
 /* the event in flight (event lock): what its thread waits for */
 struct ev_wait { uint32_t done, status; bool frozen, exc, locked; };   /* locked: its thread holds the event lock (send_event) */
@@ -693,7 +723,7 @@ bool attach_events(void)
     }
     __atomic_store_n(&start_sent, 1, __ATOMIC_RELEASE);   /* the program's own events from now on */
     tt_unfreeze();
-    ev_unlock();
+    ev_unlock_local();
     if (got_detach) {
         const uint32_t gen = __atomic_load_n(&port_gen, __ATOMIC_ACQUIRE);
         detach();
@@ -771,7 +801,7 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
         ev_lock();
         if (m->code == 4 && __atomic_load_n(&ev_exc_waiting, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0) {
-            ev_unlock();
+            ev_unlock_local();
             continue;
         }
         if (counted_exc) {
@@ -781,8 +811,8 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
         const uint32_t port = __atomic_load_n(&port_serial, __ATOMIC_SEQ_CST);
         int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
         /* (start_sent again: the port can be the next debugger's by now, whose attach is still to come) */
-        if (fd < 0 || (dll ? !dll_is_news(dll, m->code == 6) : m->code != 3 && !__atomic_load_n(&start_sent, __ATOMIC_ACQUIRE))) { ev_unlock(); return none; }
-        if (m->code == 2 && std::erase(attach_tids_told, m->tid) != 0) { ev_unlock(); return none; }
+        if (fd < 0 || (dll ? !dll_is_news(dll, m->code == 6) : m->code != 3 && !__atomic_load_n(&start_sent, __ATOMIC_ACQUIRE))) { ev_unlock_local(); return none; }
+        if (m->code == 2 && std::erase(attach_tids_told, m->tid) != 0) { ev_unlock_local(); return none; }
         if (m->code == 4) std::erase(attach_tids_told, m->tid);
         ev_wait w = {}; w.exc = m->code == 1;
         if (self && ctx) {
@@ -797,6 +827,7 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
         unsigned alarm_left = alarm(0);   /* (ExitProcess's watchdog: the debugger's time is not the shutdown's) */
         bool sent = port_send(port, fd, *m, img_fd);
         if (!sent && !complete(&w, none)) sent = true;   /* (a detach meanwhile ended it: its status) */
+        tt_nosuspend_leave();
         tt_nosuspend_leave();
         if (sent) while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) tt_futex_wait(&w.done, 0, NULL);
         if (sent && delivered) *delivered = true;
@@ -1074,7 +1105,7 @@ void tt_dbg_thread_exit(tt_thread *t, DWORD code)
     if (t && __atomic_load_n(&t->dbg_hidden, __ATOMIC_ACQUIRE)) {
         ev_lock();
         std::erase(attach_tids_told, (DWORD)t->tid);
-        ev_unlock();
+        ev_unlock_local();
         return;
     }
     dbg_msg m = {};
@@ -1099,7 +1130,7 @@ void tt_dbg_process_exit(DWORD code)
     const uint32_t port = __atomic_load_n(&port_serial, __ATOMIC_SEQ_CST);
     int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
     if (fd >= 0) port_send(port, fd, m, -1);
-    if (lock) ev_unlock();
+    if (lock) ev_unlock_local();
 }
 void tt_dbg_dll(const tt_module *mod, bool load)
 {
@@ -1117,7 +1148,7 @@ void tt_dbg_dll_gone(const tt_module *mod)
 {
     ev_lock();
     std::erase(attach_told, mod);
-    ev_unlock();
+    ev_unlock_local();
 }
 bool tt_dbg_sec_image(void *base, int fd, bool load)
 {

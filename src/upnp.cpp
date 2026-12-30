@@ -31,6 +31,8 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 /* Non-anonymous namespace: IUPnPDeviceFinderCallback is called on guest COM objects (no GCC IPA devirtualization). */
 namespace tt_upnp {
 
+static __attribute__((noinline)) bool poke_ptr(void **dst, void *v) { return tt_poke(dst, v); }
+
 using tt::IUnknown;
 
 struct StackGuid {
@@ -284,8 +286,9 @@ public:
             if (!o) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
             items.push_back(o);
         }
-        *ppunk = new (std::nothrow) UpnpVariantEnum(std::move(items));
-        if (!*ppunk) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
+        IUnknown *obj = new (std::nothrow) UpnpVariantEnum(std::move(items));
+        if (!obj) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
+        if (!poke_ptr((void **)ppunk, obj)) { obj->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_Item(BSTR id, IUPnPService_ **out) override
@@ -356,8 +359,9 @@ public:
             if (!o) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
             items.push_back(o);
         }
-        *ppunk = new (std::nothrow) UpnpVariantEnum(std::move(items));
-        if (!*ppunk) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
+        IUnknown *obj = new (std::nothrow) UpnpVariantEnum(std::move(items));
+        if (!obj) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
+        if (!poke_ptr((void **)ppunk, obj)) { obj->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_Item(BSTR udn, IUPnPDevice_ **out) override

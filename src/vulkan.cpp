@@ -27,6 +27,7 @@
 #include "util/io_threads.h"
 #include "util/poll_eintr.h"
 #include "util/open_eintr.h"
+#include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include <algorithm>
 #include <atomic>

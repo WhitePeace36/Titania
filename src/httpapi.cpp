@@ -1453,17 +1453,30 @@ void finish_io_stop_locked()
     pthread_cond_broadcast(&g_io_cv);
 }
 
+void reap_abandoned_io_stop_locked()
+{
+    if (g_io_stopping && g_io_abandoned && g_io_exited) {
+        pthread_detach(g_io_thread);
+        finish_io_stop_locked();
+    }
+}
+
+void wait_io_stop_locked()
+{
+    for (;;) {
+        reap_abandoned_io_stop_locked();
+        if (!g_io_stopping || tt_process_only_exiter()) break;
+        tt_cond_wait_look(&g_io_cv, &g_mu);
+    }
+}
+
 void abandon_io_stop(void *p)
 {
     if (!p) return;
     tt::PlainLock plk(g_mu);
     if (!g_io_stopping) return;
-    if (g_io_exited) {
-        pthread_detach(g_io_thread);
-        finish_io_stop_locked();
-    } else {
-        g_io_abandoned = true;
-    }
+    g_io_abandoned = true;
+    if (g_io_exited) pthread_cond_broadcast(&g_io_cv);
 }
 
 void wake_io_locked()
@@ -1481,8 +1494,7 @@ void wake_io_locked()
 bool ensure_io_thread_locked()
 {
     tt::KeepErrno ke;
-    while (g_io_stopping && !tt_process_only_exiter())
-        tt_cond_wait_look(&g_io_cv, &g_mu);
+    wait_io_stop_locked();
     if (g_io_stopping) return false;
     if (g_io_running) return true;
     if (g_wake_fd < 0) {
@@ -4637,6 +4649,7 @@ ULONG gather_data_chunks(USHORT count, const void *chunks_raw, tt::TryBuf &out_b
 
 void maybe_stop_io_thread_locked(std::optional<tt::ScopedLock> &lk)
 {
+    reap_abandoned_io_stop_locked();
     if (!g_io_running || g_io_stopping || __atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE) > 0) return;
     if (!g_listeners.empty() || !g_conns.empty() || !g_queues.empty()) return;
     if (pthread_equal(pthread_self(), g_io_thread)) return;
@@ -4710,6 +4723,7 @@ static WINAPI ULONG tt_HttpInitialize(HTTPAPI_VERSION_ v, ULONG flags, void *res
     if (!((v.major == 1 && v.minor == 0) || (v.major == 2 && v.minor == 0))) return ERR_INVALID_DLL;
     if (reserved || (flags & ~7u) || (!flags && v.major == 1)) return ERR_INVALID_PARAMETER;
     tt::ScopedLock lk(g_mu);
+    reap_abandoned_io_stop_locked();
     if (flags & HTTP_INIT_SERVER)
         __atomic_store_n(&g_server_init_count, g_server_init_count + 1, __ATOMIC_RELEASE);
     if (flags & HTTP_INIT_CONFIG) g_config_init_count++;
@@ -5131,8 +5145,7 @@ static WINAPI ULONG tt_HttpAddUrl(HANDLE queue, const WCHAR *url, void *reserved
     if (pu.https) ensure_ssl_ctx_for_port(pu.port);
 
     tt::ScopedLock lk(g_mu);
-    while (g_io_stopping && !tt_process_only_exiter())
-        tt_cond_wait_look(&g_io_cv, &g_mu);
+    wait_io_stop_locked();
     if (g_io_stopping) return ERR_OPERATION_ABORTED;
     if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
     HttpQueue *q = queue_of(qobj.get());
@@ -5424,8 +5437,7 @@ static WINAPI ULONG tt_HttpAddUrlToUrlGroup(uint64_t group_id, const WCHAR *url,
     if (pu.https) ensure_ssl_ctx_for_port(pu.port);
 
     tt::ScopedLock lk(g_mu);
-    while (g_io_stopping && !tt_process_only_exiter())
-        tt_cond_wait_look(&g_io_cv, &g_mu);
+    wait_io_stop_locked();
     if (g_io_stopping) return ERR_OPERATION_ABORTED;
     if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
     HttpUrlGroup *g = find_group_locked(group_id);
