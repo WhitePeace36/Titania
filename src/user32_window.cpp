@@ -546,7 +546,6 @@ static HMENU load_class_menu(tt_class *c, HINSTANCE inst)
 static void insert_below_locked(tt_window *w, tt_window *a);
 static tt_window *lowest_topmost_locked(tt_window *skip);
 static HWND owner_root_locked(tt_window *c);
-static void collect_owned_locked(tt_window *owner, std::vector<HWND> &out, int depth);
 static void place_owned_above_locked(tt_window *owner, std::vector<HWND> *notified = nullptr, int depth = 0);
 static void unpromote_owners_locked(tt_window *w);
 /* unicode: the strings' kind; kind: the window's kind for the system controls (the creating API's) */
@@ -1113,8 +1112,13 @@ static WINAPI HWND create_window(DWORD ex, const void *cls_name, const void *tit
             for (tt_window *c = win_first; c; c = c->lnext) {
                 if (__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) || c == w ||
                     !c->wl_popup || __atomic_load_n(&c->wl, __ATOMIC_ACQUIRE) || c->wl_parked || !c->owner) continue;
-                tt_window *r = tt_window_get(c->owner);
-                for (int d = 0; r && r->parent && d < 64; d++) r = tt_window_get(r->parent);
+                tt_window *r = tt_window_get(c->owner), *hare = r;
+                while (r && r->parent) {
+                    r = tt_window_get(r->parent);
+                    if (hare && hare->parent) hare = tt_window_get(hare->parent);
+                    if (hare && hare->parent) hare = tt_window_get(hare->parent);
+                    if (r && r == hare) break;
+                }
                 if (r == w && tt::try_vec_grow(pending_popups, pending_popups.size() + 1u)) pending_popups.push_back(c->hwnd);
             }
             pthread_mutex_unlock(&win_lock);
@@ -1336,15 +1340,28 @@ static void collect_visible_children(tt_window *w, SmallWinList &out)
     pthread_mutex_unlock(&win_lock);
 }
 /* w has painted: windows of other threads below it, whose WM_PAINT waited for that (peek), may go on */
-__attribute__((noinline, cold)) void tt_user32::wake_painters(tt_window *w, const tt_thread *painted, int depth)
+__attribute__((noinline, cold)) void tt_user32::wake_painters(tt_window *w, const tt_thread *painted, int)
 {
-    if (depth > 64) return;
-    SmallWinList kids;
-    collect_visible_children(w, kids);
-    kids.each([&](tt_window *c) {
-        if (c->thread != painted && __atomic_load_n(&c->needs_paint, __ATOMIC_ACQUIRE)) upd_changed(c);   /* (its hint may be used up) */
-        wake_painters(c, painted, depth + 1);
-    });
+    if (!w) return;
+    std::vector<tt_window *> stack;
+    std::unordered_set<tt_window *> seen;
+    if (!tt::try_vec_grow(stack, 1u) || !tt::try_hash_insert_probe(seen, 1u)) return;
+    seen.insert(w);
+    stack.push_back(w);
+    while (!stack.empty()) {
+        tt_window *cur = stack.back();
+        stack.pop_back();
+        SmallWinList kids;
+        collect_visible_children(cur, kids);
+        kids.each([&](tt_window *c) {
+            if (seen.count(c)) return;
+            if (c->thread != painted && __atomic_load_n(&c->needs_paint, __ATOMIC_ACQUIRE)) upd_changed(c);   /* (its hint may be used up) */
+            if (tt::try_vec_grow(stack, stack.size() + 1u) && tt::try_hash_insert_probe(seen, 1u)) {
+                seen.insert(c);
+                stack.push_back(c);
+            }
+        });
+    }
 }
 /* needs_paint follows the region; the queue's hint makes peek() look for WM_PAINT */
 void tt_user32::upd_changed(tt_window *w)
@@ -1491,94 +1508,146 @@ std::vector<tt_window *> tt_user32::visible_children(tt_window *w)
 }
 /* RedrawWindow's invalidation and validation for one window and, as the flags and WS_CLIPCHILDREN say,
  * its children. rgn: client coordinates (it may reach into the frame), NULL: the whole window. */
-static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int depth = 0)
+static void redraw_rgn(tt_window *root, const pixman_region32_t *root_rgn, UINT root_f)
 {
-    if (!w || w->destroying || w->destroyed || depth > 64) return;
-    /* Win11 26100 (sweep147 paint): hidden windows and descendants of hidden/minimized parents get no update region
-     * (preserve explicit dirty rects on hidden unredirected ULW windows per test_arc_ulw_paint_1440,
-     * and across WM_SETREDRAW FALSE / on minimized windows themselves). */
-    if ((f & RDW_INVALIDATE_) && !(f & RDW_INTERNALPAINT_) && !tree_paintable(w, true) &&
-        !tt_window_is_unredirected_layered(w)) return;
-    RECT wr = tt_rect_load(&w->rect), wc = tt_rect_load(&w->client);
-    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
-    /* the window rectangle in client coordinates: only needed when rgn != nullptr */
-    pixman_region32_t win = {};
-    if (rgn) {
-        pixman_region32_init_rect(&win, -wc.left, -wc.top, (unsigned)std::max(0, ww), (unsigned)std::max(0, wh));
-        pixman_region32_intersect(&win, &win, (pixman_region32_t *)rgn);
+    struct RedrawItem {
+        tt_window *w;
+        pixman_region32_t rgn;
+        bool has_rgn;
+        UINT f;
+    };
+    if (!root || root->destroying || root->destroyed) return;
+    std::vector<RedrawItem> stack;
+    std::unordered_set<tt_window *> seen;
+    if (!tt::try_vec_grow(stack, 1u) || !tt::try_hash_insert_probe(seen, 1u)) return;
+    seen.insert(root);
+    RedrawItem first{};
+    first.w = root;
+    first.has_rgn = (root_rgn != nullptr);
+    first.f = root_f;
+    if (root_rgn) {
+        pixman_region32_init(&first.rgn);
+        pixman_region32_copy(&first.rgn, (pixman_region32_t *)root_rgn);
     }
-    if (f & RDW_INVALIDATE_) {
-        if (f & RDW_FRAME_) __atomic_store_n(&w->needs_ncpaint, true, __ATOMIC_RELEASE);
-        if (f & RDW_INTERNALPAINT_) {
-            __atomic_store_n(&w->internal_paint, true, __ATOMIC_RELEASE);
-            if (f & RDW_ERASE_) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
+    stack.push_back(first);
+    while (!stack.empty()) {
+        RedrawItem cur = stack.back();
+        stack.pop_back();
+        tt_window *w = cur.w;
+        const pixman_region32_t *rgn = cur.has_rgn ? &cur.rgn : nullptr;
+        UINT f = cur.f;
+        if (!w || w->destroying || w->destroyed) {
+            if (cur.has_rgn) pixman_region32_fini(&cur.rgn);
+            continue;
         }
-        upd_add(w, rgn, f & RDW_ERASE_);
-        if ((f & RDW_FRAME_) && !upd_has_client_dirty(w) && !w->internal_paint &&
-            ww > 0 && wh > 0 &&
-            (!rgn || pixman_region32_not_empty(&win))) {
-            __atomic_store_n(&w->ncpaint_dirty, true, __ATOMIC_RELEASE);
+        /* Win11 26100 (sweep147 paint): hidden windows and descendants of hidden/minimized parents get no update region
+         * (preserve explicit dirty rects on hidden unredirected ULW windows per test_arc_ulw_paint_1440,
+         * and across WM_SETREDRAW FALSE / on minimized windows themselves). */
+        if ((f & RDW_INVALIDATE_) && !(f & RDW_INTERNALPAINT_) && !tree_paintable(w, true) &&
+            !tt_window_is_unredirected_layered(w)) {
+            if (cur.has_rgn) pixman_region32_fini(&cur.rgn);
+            continue;
+        }
+        RECT wr = tt_rect_load(&w->rect), wc = tt_rect_load(&w->client);
+        int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+        /* the window rectangle in client coordinates: only needed when rgn != nullptr */
+        pixman_region32_t win = {};
+        if (rgn) {
+            pixman_region32_init_rect(&win, -wc.left, -wc.top, (unsigned)std::max(0, ww), (unsigned)std::max(0, wh));
+            pixman_region32_intersect(&win, &win, (pixman_region32_t *)rgn);
+        }
+        if (f & RDW_INVALIDATE_) {
+            if (f & RDW_FRAME_) __atomic_store_n(&w->needs_ncpaint, true, __ATOMIC_RELEASE);
+            if (f & RDW_INTERNALPAINT_) {
+                __atomic_store_n(&w->internal_paint, true, __ATOMIC_RELEASE);
+                if (f & RDW_ERASE_) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
+            }
+            upd_add(w, rgn, f & RDW_ERASE_);
+            if ((f & RDW_FRAME_) && !upd_has_client_dirty(w) && !w->internal_paint &&
+                ww > 0 && wh > 0 &&
+                (!rgn || pixman_region32_not_empty(&win))) {
+                __atomic_store_n(&w->ncpaint_dirty, true, __ATOMIC_RELEASE);
+                upd_changed(w);
+            }
+        } else if (f & RDW_VALIDATE_) {
+            if (f & RDW_NOFRAME_) { __atomic_store_n(&w->needs_ncpaint, false, __ATOMIC_RELEASE); __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE); }
+            if (f & RDW_NOINTERNALPAINT_) __atomic_store_n(&w->internal_paint, false, __ATOMIC_RELEASE);
+            if (f & RDW_NOERASE_) __atomic_store_n(&w->erase_pending, false, __ATOMIC_RELEASE);
+            upd_sub(w, rgn);
+            if (!upd_has_client_dirty(w)) { if (!rgn) __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE); upd_changed(w); }
+        } else {
+            if (f & RDW_INTERNALPAINT_) __atomic_store_n(&w->internal_paint, true, __ATOMIC_RELEASE);
+            if (f & RDW_NOINTERNALPAINT_) __atomic_store_n(&w->internal_paint, false, __ATOMIC_RELEASE);
             upd_changed(w);
         }
-    } else if (f & RDW_VALIDATE_) {
-        if (f & RDW_NOFRAME_) { __atomic_store_n(&w->needs_ncpaint, false, __ATOMIC_RELEASE); __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE); }
-        if (f & RDW_NOINTERNALPAINT_) __atomic_store_n(&w->internal_paint, false, __ATOMIC_RELEASE);
-        if (f & RDW_NOERASE_) __atomic_store_n(&w->erase_pending, false, __ATOMIC_RELEASE);
-        upd_sub(w, rgn);
-        if (!upd_has_client_dirty(w)) { if (!rgn) __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE); upd_changed(w); }
-    } else {
-        if (f & RDW_INTERNALPAINT_) __atomic_store_n(&w->internal_paint, true, __ATOMIC_RELEASE);
-        if (f & RDW_NOINTERNALPAINT_) __atomic_store_n(&w->internal_paint, false, __ATOMIC_RELEASE);
-        upd_changed(w);
-    }
-    bool children = (f & RDW_ALLCHILDREN_) || (!(f & RDW_NOCHILDREN_) && !(w->style & 0x02000000 /* WS_CLIPCHILDREN */));
-    if (children && (f & (RDW_INVALIDATE_ | RDW_VALIDATE_)) && w->first_child) {
-        pixman_region32_t cl = {};
-        if (!rgn) pixman_region32_init_rect(&cl, 0, 0, (unsigned)std::max(0, wc.right - wc.left), (unsigned)std::max(0, wc.bottom - wc.top));
-        pixman_region32_t *src = rgn ? &win : &cl;
-        const pixman_box32_t *ext = pixman_region32_extents(src);
-        if (ext->x1 < ext->x2 && ext->y1 < ext->y2) {
-            tt_window *hits[16]; int nh = 0; std::vector<tt_window *> extra;
-            pthread_mutex_lock(&win_lock);
-            for (tt_window *c = w->first_child; c; c = c->next_sib) {
-                if (c->destroyed || !c->visible || !tt_is_child(c) || c->parent != w->hwnd) continue;
-                RECT crc = tt_rect_load(&c->rect);
-                if (crc.right <= crc.left || crc.bottom <= crc.top) continue;
-                if (crc.right <= ext->x1 || crc.left >= ext->x2 || crc.bottom <= ext->y1 || crc.top >= ext->y2) continue;
-                if (nh < 16) hits[nh++] = c;
-                else if (tt::try_vec_grow(extra, extra.size() + 1u)) extra.push_back(c);
-            }
-            pthread_mutex_unlock(&win_lock);
-            auto do_child = [&](tt_window *c) {
-                if ((f & RDW_INVALIDATE_) && tt_window_is_unredirected_layered(c)) return;
-                /* the part of rgn over the child, in the child's client coordinates; the parent paints over
-                 * the child's frame too, so a child whose frame it touches draws its frame again */
-                bool is_pdc = c->cls && (c->cls->style & 0x80 /* CS_PARENTDC */);
-                RECT crc = tt_rect_load(&c->rect), ccl = tt_rect_load(&c->client);
-                pixman_region32_t k;
-                pixman_region32_init_rect(&k, crc.left, crc.top, (unsigned)std::max(0L, (long)(crc.right - crc.left)), (unsigned)std::max(0L, (long)(crc.bottom - crc.top)));
-                pixman_region32_intersect(&k, &k, src);
-                if (pixman_region32_not_empty(&k)) {
-                    if (is_pdc) pixman_region32_copy(&k, src);
-                    pixman_region32_translate(&k, -(crc.left + ccl.left), -(crc.top + ccl.top));
-                    UINT cf = (f & RDW_INVALIDATE_) ? (f | RDW_FRAME_ | RDW_ERASE_) : (f & ~(UINT)(RDW_NOFRAME_ | RDW_NOERASE_));
-                    redraw_rgn(c, &k, cf, depth + 1);
+        bool children = (f & RDW_ALLCHILDREN_) || (!(f & RDW_NOCHILDREN_) && !(w->style & 0x02000000 /* WS_CLIPCHILDREN */));
+        if (children && (f & (RDW_INVALIDATE_ | RDW_VALIDATE_)) && w->first_child) {
+            pixman_region32_t cl = {};
+            if (!rgn) pixman_region32_init_rect(&cl, 0, 0, (unsigned)std::max(0, wc.right - wc.left), (unsigned)std::max(0, wc.bottom - wc.top));
+            pixman_region32_t *src = rgn ? &win : &cl;
+            const pixman_box32_t *ext = pixman_region32_extents(src);
+            if (ext->x1 < ext->x2 && ext->y1 < ext->y2) {
+                tt_window *hits[16]; int nh = 0; std::vector<tt_window *> extra;
+                pthread_mutex_lock(&win_lock);
+                for (tt_window *c = w->first_child; c; c = c->next_sib) {
+                    if (c->destroyed || !c->visible || !tt_is_child(c) || c->parent != w->hwnd) continue;
+                    RECT crc = tt_rect_load(&c->rect);
+                    if (crc.right <= crc.left || crc.bottom <= crc.top) continue;
+                    if (crc.right <= ext->x1 || crc.left >= ext->x2 || crc.bottom <= ext->y1 || crc.top >= ext->y2) continue;
+                    if (nh < 16) hits[nh++] = c;
+                    else if (tt::try_vec_grow(extra, extra.size() + 1u)) extra.push_back(c);
                 }
-                pixman_region32_fini(&k);
-            };
-            for (int i = 0; i < nh; i++) do_child(hits[i]);
-            for (tt_window *c : extra) do_child(c);
+                pthread_mutex_unlock(&win_lock);
+                auto enqueue_child = [&](tt_window *c) {
+                    if (seen.count(c)) return;
+                    if ((f & RDW_INVALIDATE_) && tt_window_is_unredirected_layered(c)) return;
+                    bool is_pdc = c->cls && (c->cls->style & 0x80 /* CS_PARENTDC */);
+                    RECT crc = tt_rect_load(&c->rect), ccl = tt_rect_load(&c->client);
+                    pixman_region32_t k;
+                    pixman_region32_init_rect(&k, crc.left, crc.top, (unsigned)std::max(0L, (long)(crc.right - crc.left)), (unsigned)std::max(0L, (long)(crc.bottom - crc.top)));
+                    pixman_region32_intersect(&k, &k, src);
+                    if (pixman_region32_not_empty(&k) && tt::try_vec_grow(stack, stack.size() + 1u)) {
+                        if (is_pdc) pixman_region32_copy(&k, src);
+                        pixman_region32_translate(&k, -(crc.left + ccl.left), -(crc.top + ccl.top));
+                        UINT cf = (f & RDW_INVALIDATE_) ? (f | RDW_FRAME_ | RDW_ERASE_) : (f & ~(UINT)(RDW_NOFRAME_ | RDW_NOERASE_));
+                        if (tt::try_hash_insert_probe(seen, 1u)) {
+                            seen.insert(c);
+                            stack.push_back({ c, k, true, cf });
+                        } else {
+                            pixman_region32_fini(&k);
+                        }
+                    } else {
+                        pixman_region32_fini(&k);
+                    }
+                };
+                for (size_t i = extra.size(); i-- > 0; ) enqueue_child(extra[i]);
+                for (int i = nh; i-- > 0; ) enqueue_child(hits[i]);
+            }
+            if (!rgn) pixman_region32_fini(&cl);
+        } else if (children && (f & (RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_))) {
+            SmallWinList kids;
+            collect_visible_children(w, kids);
+            std::vector<tt_window *> tmp;
+            kids.each([&](tt_window *c) {
+                if (tt::try_vec_grow(tmp, tmp.size() + 1u)) tmp.push_back(c);
+            });
+            for (size_t i = tmp.size(); i-- > 0; ) {
+                tt_window *c = tmp[i];
+                if (seen.count(c)) continue;
+                if ((f & RDW_INTERNALPAINT_) && tt_window_is_unredirected_layered(c)) continue;
+                if (tt::try_vec_grow(stack, stack.size() + 1u) && tt::try_hash_insert_probe(seen, 1u)) {
+                    seen.insert(c);
+                    RedrawItem item{};
+                    item.w = c;
+                    item.has_rgn = false;
+                    item.f = f;
+                    stack.push_back(item);
+                }
+            }
         }
-        if (!rgn) pixman_region32_fini(&cl);
-    } else if (children && (f & (RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_))) {
-        SmallWinList kids;
-        collect_visible_children(w, kids);
-        kids.each([&](tt_window *c) {
-            if ((f & RDW_INTERNALPAINT_) && tt_window_is_unredirected_layered(c)) return;
-            redraw_rgn(c, nullptr, f, depth + 1);
-        });
+        if (rgn) pixman_region32_fini(&win);
+        if (cur.has_rgn) pixman_region32_fini(&cur.rgn);
     }
-    if (rgn) pixman_region32_fini(&win);
 }
 void tt_user32::redraw_locked(tt_window *w, const pixman_region32_t *rgn, UINT f)
 {
@@ -1630,24 +1699,39 @@ void tt_user32::redraw_parent_on_child_resize(tt_window *child, const RECT &old_
         redraw_locked(p, &new_g, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_NOCHILDREN_);
     pixman_region32_fini(&old_g); pixman_region32_fini(&new_g); pixman_region32_fini(&unc);
 }
-static void clip_update_locked(tt_window *w, int depth = 0)
+static void clip_update_locked(tt_window *root)
 {
-    if (!w || depth > 64) return;
-    if (w->update && pixman_region32_not_empty(w->update)) {
-        RECT vis = visible_client_bounds(w);
-        if (vis.right <= vis.left || vis.bottom <= vis.top) {
-            pixman_region32_clear(w->update);
-        } else {
-            pixman_region32_t c;
-            pixman_region32_init_rect(&c, vis.left, vis.top, (unsigned)(vis.right - vis.left), (unsigned)(vis.bottom - vis.top));
-            pixman_region32_intersect(w->update, w->update, &c);
-            pixman_region32_fini(&c);
+    if (!root) return;
+    std::vector<tt_window *> stack;
+    std::unordered_set<tt_window *> seen;
+    if (!tt::try_vec_grow(stack, 1u) || !tt::try_hash_insert_probe(seen, 1u)) return;
+    seen.insert(root);
+    stack.push_back(root);
+    while (!stack.empty()) {
+        tt_window *w = stack.back();
+        stack.pop_back();
+        if (w->update && pixman_region32_not_empty(w->update)) {
+            RECT vis = visible_client_bounds(w);
+            if (vis.right <= vis.left || vis.bottom <= vis.top) {
+                pixman_region32_clear(w->update);
+            } else {
+                pixman_region32_t c;
+                pixman_region32_init_rect(&c, vis.left, vis.top, (unsigned)(vis.right - vis.left), (unsigned)(vis.bottom - vis.top));
+                pixman_region32_intersect(w->update, w->update, &c);
+                pixman_region32_fini(&c);
+            }
+            upd_changed(w);
         }
-        upd_changed(w);
+        SmallWinList kids;
+        collect_visible_children(w, kids);
+        kids.each([&](tt_window *c) {
+            if (seen.count(c)) return;
+            if (tt::try_vec_grow(stack, stack.size() + 1u) && tt::try_hash_insert_probe(seen, 1u)) {
+                seen.insert(c);
+                stack.push_back(c);
+            }
+        });
     }
-    SmallWinList kids;
-    collect_visible_children(w, kids);
-    kids.each([&](tt_window *c) { clip_update_locked(c, depth + 1); });
 }
 void tt_user32::clip_update_tree(tt_window *w)
 {
@@ -2008,7 +2092,8 @@ static void destroy_children(HWND h, bool owned_only, bool destroy_owned = true,
                     if (fit != foreign_zlists.end()) first = fit->second.first;
                 }
                 for (tt_window *c = first; c; c = c->next_sib)
-                    if (!c->destroyed && !c->destroying && c->parent == h && !cross_queued->count(c->hwnd))
+                    if (!c->destroyed && !c->destroying && c->parent == h && !cross_queued->count(c->hwnd) &&
+                        tt::try_vec_grow(*todo.v, todo.v->size() + 1u))
                         todo.v->push_back(c->hwnd);
             }
             if (destroy_owned) {
@@ -2016,7 +2101,8 @@ static void destroy_children(HWND h, bool owned_only, bool destroy_owned = true,
                 for (tt_window *list : { top_zlist.first, msg_zlist.first }) {
                     for (tt_window *c = list; c; c = c->next_sib)
                         if (!c->destroyed && !c->destroying && c->owner == h && (!c->parent || c->parent == desk) &&
-                            !cross_queued->count(c->hwnd))
+                            !cross_queued->count(c->hwnd) &&
+                            tt::try_vec_grow(*todo.v, todo.v->size() + 1u))
                             todo.v->push_back(c->hwnd);
                 }
             }
@@ -2046,7 +2132,7 @@ void tt_user32::windows_thread_exit(tt_thread *t)
     if (!t->msgq || t->msgq == &dead_queue) return;   /* never made a window */
     std::vector<HWND> mine;
     pthread_mutex_lock(&win_lock);
-    FOR_WINDOWS(c) if (c->thread == t && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE)) mine.push_back(c->hwnd);
+    FOR_WINDOWS(c) if (c->thread == t && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && tt::try_vec_grow(mine, mine.size() + 1u)) mine.push_back(c->hwnd);
     pthread_mutex_unlock(&win_lock);
     for (HWND h : mine) {
         if (tt_window *c = tt_window_get(h); c && c->thread == t && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE))
@@ -2088,7 +2174,7 @@ static void clear_warp_lock(bool reset_clip)
     if (reset_clip) clip_cursor_reset();
     if (had) update_pointer_mode();
 }
-BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
+static WINAPI BOOL destroy_window_ms(tt_window *w, destroy_how how)
 {
     HWND h = w->hwnd;
     if (how == DESTROY_WITH_PARENT) {   /* as a child of the same process, which its parent's WM_DESTROY reached before */
@@ -2205,9 +2291,11 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
                 c->visible = false;
                 __atomic_and_fetch(&c->style.v, ~(DWORD)WS_VISIBLE, __ATOMIC_RELEASE);
                 c->destroy_sent = true;   /* Win11: thread exit sends WM_NCDESTROY (no WM_DESTROY) to cross-thread children */
-                xdestroy.push_back({ c->thread, c->hwnd, quiet });
+                if (tt::try_vec_grow(xdestroy, xdestroy.size() + 1u))
+                    xdestroy.push_back({ c->thread, c->hwnd, quiet });
             } else if (top_owner && c->owner == h && (!c->parent || c->parent == desk)) {
-                xdestroy.push_back({ c->thread, c->hwnd, false });
+                if (tt::try_vec_grow(xdestroy, xdestroy.size() + 1u))
+                    xdestroy.push_back({ c->thread, c->hwnd, false });
             }
         }
         pthread_mutex_unlock(&win_lock);
@@ -2390,7 +2478,11 @@ WINAPI BOOL tt_user32::tt_DestroyWindow(HWND h)
     /* another process's or another thread's window: Windows refuses (only its own thread may destroy it) */
     if (!w) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!w->thread || w->thread != tt_ensure_thread()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    return destroy_window(w, DESTROY_CALL);
+    return destroy_window_ms(w, DESTROY_CALL);
+}
+BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
+{
+    return destroy_window_ms(w, how);
 }
 
 static HWND any_parent(HWND h);
@@ -2530,7 +2622,7 @@ void tt_user32_modify_startup_flags(DWORD mask, DWORD flags)
     while (!__atomic_compare_exchange_n(&g_startup_flags, &cur, (cur & ~mask) | (flags & mask), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
 }
 }
-BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out, bool from_api)
+static WINAPI BOOL show_window_ms(HWND h, int cmd, bool from_swp, bool *size_needed_out, bool from_api = false)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {   /* another process's window: its thread shows it (bug: FALSE without an error) */
@@ -2914,7 +3006,11 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
 }
 WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd)
 {
-    return show_window(h, cmd, false, nullptr, true);
+    return show_window_ms(h, cmd, false, nullptr, true);
+}
+BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out, bool from_api)
+{
+    return show_window_ms(h, cmd, from_swp, size_needed_out, from_api);
 }
 static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
 {
@@ -3352,20 +3448,35 @@ void tt_user32::sorted_children(HWND parent, std::vector<HWND> &out, bool msg_on
     if (!zlist_endpoints_locked(parent, msg_only, &zp, &kind, &first, &last, false)) return;
     for (tt_window *c = *first; c; c = c->next_sib) {
         if (c->destroyed) continue;
-        if (parent ? c->parent == parent : (!c->parent && !tt_is_child(c) && c->message_only == msg_only))
-            out.push_back(c->hwnd);
+        if (parent ? c->parent == parent : (!c->parent && !tt_is_child(c) && c->message_only == msg_only)) {
+            if (tt::try_vec_grow(out, out.size() + 1u)) out.push_back(c->hwnd);
+        }
     }
-}
-static void descendants_rec(HWND parent, std::vector<HWND> &out, int depth)
-{
-    if (depth >= 64) return;
-    std::vector<HWND> kids;
-    sorted_children(parent, kids);
-    for (HWND k : kids) { out.push_back(k); descendants_rec(k, out, depth + 1); }
 }
 void tt_user32::descendants(HWND parent, std::vector<HWND> &out)   /* depth-first, parents before their children; win_lock held */
 {
-    descendants_rec(parent, out, 0);
+    std::vector<HWND> stack, kids;
+    std::unordered_set<HWND> seen;
+    if (!tt::try_vec_grow(stack, 1u) || !tt::try_hash_insert_probe(seen, 1u)) return;
+    seen.insert(parent);
+    stack.push_back(parent);
+    while (!stack.empty()) {
+        HWND cur = stack.back();
+        stack.pop_back();
+        if (cur != parent) {
+            if (!tt::try_vec_grow(out, out.size() + 1u)) break;
+            out.push_back(cur);
+        }
+        kids.clear();
+        sorted_children(cur, kids);
+        for (size_t i = kids.size(); i-- > 0; ) {
+            HWND k = kids[i];
+            if (seen.count(k)) continue;
+            if (!tt::try_vec_grow(stack, stack.size() + 1u) || !tt::try_hash_insert_probe(seen, 1u)) continue;
+            seen.insert(k);
+            stack.push_back(k);
+        }
+    }
 }
 static WINAPI __attribute__((noinline, cold)) HWND get_window_foreign(HWND h, UINT cmd)
 {
@@ -3535,31 +3646,64 @@ static void insert_above_locked(tt_window *w, tt_window *b)
 static HWND owner_root_locked(tt_window *c)
 {
     if (!c || !c->owner) return NULL;
-    tt_window *ow = tt_window_get(c->owner);
-    for (int d = 0; ow && ow->parent && d < 64; d++) ow = tt_window_get(ow->parent);
+    tt_window *ow = tt_window_get(c->owner), *hare = ow;
+    while (ow && ow->parent) {
+        ow = tt_window_get(ow->parent);
+        if (hare && hare->parent) hare = tt_window_get(hare->parent);
+        if (hare && hare->parent) hare = tt_window_get(hare->parent);
+        if (ow && ow == hare) break;
+    }
     return ow ? ow->hwnd : NULL;
 }
-static void set_owned_topmost_flags_locked(HWND owner, bool on, int depth = 0)
+static void set_owned_topmost_flags_locked(HWND root_owner, bool on)
 {
-    if (depth >= 32) return;
-    for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
-        if (c->destroyed || c->parent || tt_is_child(c) || c->message_only || c->hwnd == owner || owner_root_locked(c) != owner) continue;
-        if (on) c->exstyle |= 0x8u /* WS_EX_TOPMOST */;
-        else c->exstyle &= ~0x8u;
-        set_owned_topmost_flags_locked(c->hwnd, on, depth + 1);
+    std::vector<HWND> stack;
+    std::unordered_set<HWND> seen;
+    if (!tt::try_vec_grow(stack, 1u) || !tt::try_hash_insert_probe(seen, 1u)) return;
+    seen.insert(root_owner);
+    stack.push_back(root_owner);
+    while (!stack.empty()) {
+        HWND owner = stack.back();
+        stack.pop_back();
+        for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
+            if (c->destroyed || c->parent || tt_is_child(c) || c->message_only || c->hwnd == owner || owner_root_locked(c) != owner) continue;
+            if (seen.count(c->hwnd)) continue;
+            if (on) c->exstyle |= 0x8u /* WS_EX_TOPMOST */;
+            else c->exstyle &= ~0x8u;
+            if (tt::try_vec_grow(stack, stack.size() + 1u) && tt::try_hash_insert_probe(seen, 1u)) {
+                seen.insert(c->hwnd);
+                stack.push_back(c->hwnd);
+            }
+        }
     }
 }
-static void collect_owned_locked(tt_window *owner, std::vector<HWND> &out, int depth = 0)
+static void collect_owned_locked(tt_window *root_owner, std::vector<HWND> &out)
 {
-    if (depth >= 32) return;
-    std::vector<tt_window *> owned;
-    for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
-        if (c->destroyed || c->parent || tt_is_child(c) || c->message_only || c == owner || owner_root_locked(c) != owner->hwnd) continue;
-        owned.push_back(c);
-    }
-    for (tt_window *c : owned) {
-        out.push_back(c->hwnd);
-        collect_owned_locked(c, out, depth + 1);
+    if (!root_owner) return;
+    std::vector<tt_window *> stack, owned;
+    std::unordered_set<tt_window *> seen;
+    if (!tt::try_vec_grow(stack, 1u) || !tt::try_hash_insert_probe(seen, 1u)) return;
+    seen.insert(root_owner);
+    stack.push_back(root_owner);
+    while (!stack.empty()) {
+        tt_window *owner = stack.back();
+        stack.pop_back();
+        if (owner != root_owner) {
+            if (!tt::try_vec_grow(out, out.size() + 1u)) break;
+            out.push_back(owner->hwnd);
+        }
+        owned.clear();
+        for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
+            if (c->destroyed || c->parent || tt_is_child(c) || c->message_only || c == owner || owner_root_locked(c) != owner->hwnd) continue;
+            if (!seen.count(c) && tt::try_vec_grow(owned, owned.size() + 1u)) owned.push_back(c);
+        }
+        for (size_t i = owned.size(); i-- > 0; ) {
+            tt_window *c = owned[i];
+            if (seen.count(c)) continue;
+            if (!tt::try_vec_grow(stack, stack.size() + 1u) || !tt::try_hash_insert_probe(seen, 1u)) continue;
+            seen.insert(c);
+            stack.push_back(c);
+        }
     }
 }
 namespace tt_user32 {
@@ -3577,10 +3721,16 @@ bool promote_topmost_owner(tt_window *ow, tt_window *topmost)
         !ow->parent && !tt_is_child(ow) && !ow->message_only &&
         !topmost->parent && !tt_is_child(topmost) && !topmost->message_only) {
         auto owned_by_ow = [&](tt_window *c) {
-            for (int d = 0; c && d < 32; d++) {
+            tt_window *hare = c;
+            while (c) {
                 HWND r = owner_root_locked(c);
                 if (!r || r == ow->hwnd) return r != NULL;
                 c = tt_window_get(r);
+                for (int step = 0; step < 2 && hare; step++) {
+                    HWND hr = owner_root_locked(hare);
+                    hare = hr ? tt_window_get(hr) : nullptr;
+                }
+                if (c && c == hare) return false;
             }
             return false;
         };
@@ -3596,57 +3746,85 @@ bool promote_topmost_owner(tt_window *ow, tt_window *topmost)
             place_owned_above_locked(ow, nullptr);   /* its other owned popups stay above it (win.c:12224) */
             moved = true;
         }
-        promoted_owners.insert(ow->hwnd);
+        if (tt::try_hash_insert_probe(promoted_owners, 1u))
+            promoted_owners.insert(ow->hwnd);
     }
     pthread_mutex_unlock(&win_lock);
     return moved;
 }
 }
-static void place_owned_above_locked(tt_window *owner, std::vector<HWND> *notified, int depth)
+static void place_owned_above_locked(tt_window *root_owner, std::vector<HWND> *notified, int)
 {
-    if (depth >= 32) return;
-    std::vector<tt_window *> owned;
-    for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
-        if (c->destroyed || c->parent || tt_is_child(c) || c->message_only || c == owner || owner_root_locked(c) != owner->hwnd) continue;
-        owned.push_back(c);
-    }
-    if (notified) {
-        for (tt_window *c : owned) notified->push_back(c->hwnd);
-    }
-    /* Insert top-to-bottom directly above owner so each subsequent owned window lands below
-     * previously placed higher-z siblings, preserving their relative z-order above owner;
-     * do not pull a topmost owned window down into the non-topmost band. */
-    for (size_t i = 0; i < owned.size(); i++) {
-        if (!((owned[i]->exstyle & 0x8u) && !(owner->exstyle & 0x8u) && owned[i]->zorder < owner->zorder))
-            insert_above_locked(owned[i], owner);
-        place_owned_above_locked(owned[i], notified, depth + 1);
+    if (!root_owner) return;
+    std::vector<tt_window *> stack, owned;
+    std::unordered_set<tt_window *> seen;
+    if (!tt::try_vec_grow(stack, 1u) || !tt::try_hash_insert_probe(seen, 1u)) return;
+    seen.insert(root_owner);
+    stack.push_back(root_owner);
+    while (!stack.empty()) {
+        tt_window *owner = stack.back();
+        stack.pop_back();
+        owned.clear();
+        for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
+            if (c->destroyed || c->parent || tt_is_child(c) || c->message_only || c == owner || owner_root_locked(c) != owner->hwnd) continue;
+            if (!seen.count(c) && tt::try_vec_grow(owned, owned.size() + 1u)) owned.push_back(c);
+        }
+        if (notified) {
+            for (tt_window *c : owned) {
+                if (tt::try_vec_grow(*notified, notified->size() + 1u)) notified->push_back(c->hwnd);
+            }
+        }
+        /* Insert top-to-bottom directly above owner so each subsequent owned window lands below
+         * previously placed higher-z siblings, preserving their relative z-order above owner;
+         * do not pull a topmost owned window down into the non-topmost band. */
+        for (size_t i = 0; i < owned.size(); i++) {
+            if (!((owned[i]->exstyle & 0x8u) && !(owner->exstyle & 0x8u) && owned[i]->zorder < owner->zorder))
+                insert_above_locked(owned[i], owner);
+        }
+        for (size_t i = owned.size(); i-- > 0; ) {
+            tt_window *c = owned[i];
+            if (seen.count(c)) continue;
+            if (tt::try_vec_grow(stack, stack.size() + 1u) && tt::try_hash_insert_probe(seen, 1u)) {
+                seen.insert(c);
+                stack.push_back(c);
+            }
+        }
     }
 }
 static void unpromote_owners_locked(tt_window *w)
 {
     if (!w->owner || promoted_owners.empty()) return;
-    tt_window *o = w;
-    for (int d = 0; d < 32; d++) {
+    tt_window *o = w, *hare = w;
+    for (;;) {
         tt_window *ow = tt_window_get(owner_root_locked(o));
         if (!ow || ow == w || ow == o) break;
         if (promoted_owners.count(ow->hwnd)) {
             std::vector<HWND> owned;
-            collect_owned_locked(ow, owned, 0);
+            collect_owned_locked(ow, owned);
             bool tm = false;
             for (HWND x : owned) if (tt_window *c = tt_window_get(x); c && (c->exstyle & 0x8u)) { tm = true; break; }
             if (!tm) promoted_owners.erase(ow->hwnd);
         }
         o = ow;
+        for (int step = 0; step < 2 && hare; step++) {
+            HWND hr = owner_root_locked(hare);
+            hare = hr ? tt_window_get(hr) : nullptr;
+        }
+        if (hare && o == hare) break;
     }
 }
 static tt_window *owner_chain_root_locked(tt_window *w)
 {
-    tt_window *cur = w;
-    for (int d = 0; cur && d < 32 && cur->owner; d++) {
-        tt_window *ow = tt_window_get(cur->owner);
-        for (int k = 0; ow && ow->parent && k < 64; k++) ow = tt_window_get(ow->parent);
+    tt_window *cur = w, *hare = w;
+    while (cur && cur->owner) {
+        tt_window *ow = tt_window_get(owner_root_locked(cur));
         if (!ow || ow == cur || ow->destroyed) break;
         cur = ow;
+        for (int step = 0; step < 2 && hare && hare->owner; step++) {
+            tt_window *hw = tt_window_get(owner_root_locked(hare));
+            hare = (hw && hw != hare && !hw->destroyed) ? hw : nullptr;
+        }
+        if (hare && cur == hare) break;
     }
     return cur;
 }
@@ -4143,18 +4321,24 @@ static WINAPI BOOL tt_EnumChildWindows(HWND p, wndenum_fn fn, LPARAM lp)
     if (tt_window_get(p)) {
         pthread_mutex_lock(&win_lock); descendants(p, *list.v); pthread_mutex_unlock(&win_lock);
         /* children in other processes (SetParent across processes) and theirs: after our own */
-        std::vector<HWND> roots = *list.v; roots.insert(roots.begin(), p);
-        for (HWND r : roots) {
-            std::vector<HWND> xs; xchildren_of(r, xs);
+        const size_t nlocal = list.v->size();
+        std::vector<HWND> xs;
+        auto append_xkids = [&](HWND r) {
+            xs.clear();
+            xchildren_of(r, xs);
             for (HWND x : xs) {
-                list.v->push_back(x);
+                if (tt::try_vec_grow(*list.v, list.v->size() + 1u)) list.v->push_back(x);
                 std::vector<xm_win> sub; foreign_descendants(x, sub);
-                for (const xm_win &w : sub) list.v->push_back(w.hwnd);
+                for (const xm_win &w : sub)
+                    if (tt::try_vec_grow(*list.v, list.v->size() + 1u)) list.v->push_back(w.hwnd);
             }
-        }
+        };
+        append_xkids(p);
+        for (size_t i = 0; i < nlocal; i++) append_xkids((*list.v)[i]);
     } else if (tt_xwin_owner(p, NULL)) {
         std::vector<xm_win> sub; foreign_descendants(p, sub);
-        for (const xm_win &w : sub) list.v->push_back(w.hwnd);
+        for (const xm_win &w : sub)
+            if (tt::try_vec_grow(*list.v, list.v->size() + 1u)) list.v->push_back(w.hwnd);
     } else { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (list.v->empty()) return FALSE;   /* no children: FALSE, as Windows (user32:win:401) */
     for (HWND h : *list.v) {

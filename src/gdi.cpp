@@ -916,18 +916,16 @@ static WINAPI HGDIOBJ tt_CreatePalette(const LOGPALETTE_ *lp)
 {
     ensure_stock();
     if (!lp) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (!tt_mem_readable(lp, 4)) return nullptr;
-    WORD ver = 0, cnt = 0;
-    memcpy(&ver, &lp->palVersion, sizeof ver);
-    memcpy(&cnt, &lp->palNumEntries, sizeof cnt);
+    WORD hdr[2] = {};
+    if (!tt_probe_peek_copy(hdr, lp, sizeof hdr)) return nullptr;
+    WORD ver = hdr[0], cnt = hdr[1];
     if (ver != 0x0300 || cnt == 0) return nullptr;
-    if (!tt_mem_readable(lp->entries, (size_t)cnt * sizeof(DWORD))) return nullptr;
     gdi_palette *p = new (std::nothrow) gdi_palette();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->type = G_PAL;
     if (!tt::try_vec_grow(p->entries, cnt)) { delete p; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->entries.resize(cnt);
-    memcpy(p->entries.data(), lp->entries, (size_t)cnt * sizeof(DWORD));
+    if (!tt_probe_peek_copy(p->entries.data(), lp->entries, (size_t)cnt * sizeof(DWORD))) { delete p; return nullptr; }
     return gdi_add(p);
 }
 static WINAPI HGDIOBJ tt_CreateHalftonePalette(HDC dc)

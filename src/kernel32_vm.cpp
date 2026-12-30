@@ -997,9 +997,8 @@ static void non_elf_remember(uint64_t dev, uint64_t ino)
  * process after what it was started by (bug: "exe") */
 static void start_again(char **argv)
 {
-    static char self[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (n > 0) { self[n] = 0; execv(self, argv); }
+    std::string self;
+    if (tt_readlink_str("/proc/self/exe", self)) execv(self.c_str(), argv);
     execv("/proc/self/exe", argv);   /* (deleted or replaced meanwhile) */
 }
 tt_proc_page *tt_proc_page_ptr;
@@ -8349,7 +8348,6 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
     elf_refresh();
     FILE *f = fopen("/proc/self/maps", "re");
     if (!f) return false;
-    char line[512];
     uintptr_t page = (uintptr_t)a & ~(uintptr_t)0xFFF;
     uintptr_t top = tt_max_app_address() + 1;
     bool in_space = (uintptr_t)a < top;
@@ -8372,7 +8370,9 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
         if (hhi >= limit || hhi <= scan) { fclose(f); hole(limit); return found; }
         scan = hhi;
     }
-    while (fgets(line, sizeof line, f)) {
+    std::string line_s;
+    while (tt_getline_str(f, line_s)) {
+        const char *line = line_s.c_str();
         unsigned long long lo_, hi_, off_, ino = 0; unsigned ma, mi; int path_at = 0;
         if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu %n", &lo_, &hi_, perms, &off_, &ma, &mi, &ino, &path_at) < 7) continue;
         uintptr_t lo = (uintptr_t)lo_, hi = (uintptr_t)hi_;

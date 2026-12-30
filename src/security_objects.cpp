@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <new>
+#include <unordered_set>
 
 /* ---- files and directories */
 static std::string parent_dir(const std::string &p)
@@ -87,34 +88,89 @@ static void dir_cache_put(const std::string &p, const dir_id &id, const eff_dacl
     if (dir_cache->size() >= 128) dir_cache->erase(dir_cache->begin(), dir_cache->begin() + 64);
     dir_cache->push_back({ p, d, g, now_ms(), id });
 }
-static eff_dacl file_dacl(const std::string &path, bool container, const stored_t &st, const BYTE *owner, const BYTE *group, int depth);
-/* a directory's DACL as its children see it */
-static eff_dacl dir_dacl(const std::string &path, int depth)
+struct dev_ino_key {
+    uint64_t dev, ino;
+    bool operator==(const dev_ino_key &) const = default;
+};
+struct dev_ino_hash {
+    size_t operator()(const dev_ino_key &k) const noexcept {
+        uint64_t h = k.dev * 0x9E3779B97F4A7C15ULL ^ (k.ino + 0x9E3779B97F4A7C15ULL);
+        return (size_t)(h ^ (h >> 32));
+    }
+};
+/* a directory's DACL as its children see it: iterative ancestor walk with (dev, ino) cycle guard */
+static eff_dacl dir_dacl(const std::string &start_path)
 {
-    eff_dacl d;
-    dir_id id = dir_identity(path.c_str());
-    if (dir_cache_get(path, id, d)) return d;
-    uint64_t g = __atomic_load_n(&sd_gen, __ATOMIC_ACQUIRE);
+    struct dir_step {
+        std::string path;
+        dir_id id;
+        uint64_t gen;
+        stored_t st;
+    };
+    std::vector<dir_step> chain;
+    std::unordered_set<dev_ino_key, dev_ino_hash> seen;
+    eff_dacl base;
+    bool has_base = true;
+    std::string cur = start_path;
+    for (;;) {
+        dir_id id = dir_identity(cur.c_str());
+        if (dir_cache_get(cur, id, base)) break;
+        if (id.ino != 0) {
+            dev_ino_key key{ id.dev, id.ino };
+            if (seen.count(key) || !tt::try_hash_insert_probe(seen, 1u)) {
+                base = profile_root();
+                break;
+            }
+            seen.insert(key);
+        }
+        uint64_t g = __atomic_load_n(&sd_gen, __ATOMIC_ACQUIRE);
+        stored_t st = stored_sd(-1, cur.c_str());
+        const BYTE *dacl = nullptr; bool present = false; WORD ctrl = 0;
+        sd_view v;
+        if (!st.sd.empty() && view_sd((const SD_ *)st.sd.data(), st.sd.size(), v)) { ctrl = v.ctrl; present = ctrl & 4; dacl = v.part[3]; }
+        bool final_dacl = dacl_final(dacl, present, ctrl, st.dyn);
+        if (!tt::try_vec_grow(chain, chain.size() + 1u)) {
+            base = profile_root();
+            break;
+        }
+        chain.push_back({ cur, id, g, std::move(st) });
+        if (final_dacl) { has_base = false; break; }
+        std::string up = parent_dir(cur);
+        if (drive_root(cur) || up.empty()) { base = profile_root(); break; }
+        cur = std::move(up);
+    }
+    if (chain.empty()) return base;
     bool ovf = acl_overflow;
-    acl_overflow = false;
-    stored_t st = stored_sd(-1, path.c_str());
+    eff_dacl acc = std::move(base);
     sid_buf u = user_sid(), gr = none_group_sid();
-    const BYTE *owner = u.b, *group = gr.b;
-    sd_view v;
-    if (!st.sd.empty() && view_sd((const SD_ *)st.sd.data(), st.sd.size(), v)) { if (v.part[0]) owner = v.part[0]; if (v.part[1]) group = v.part[1]; }
-    d = file_dacl(path, true, st, owner, group, depth);
-    if (!acl_overflow) dir_cache_put(path, id, d, g);
-    acl_overflow |= ovf;
-    return d;
+    for (size_t i = chain.size(); i-- > 0; ) {
+        auto &s = chain[i];
+        acl_overflow = false;
+        const BYTE *owner = u.b, *group = gr.b, *dacl = nullptr;
+        bool present = false; WORD ctrl = 0;
+        sd_view v;
+        if (!s.st.sd.empty() && view_sd((const SD_ *)s.st.sd.data(), s.st.sd.size(), v)) {
+            if (v.part[0]) owner = v.part[0];
+            if (v.part[1]) group = v.part[1];
+            ctrl = v.ctrl; present = ctrl & 4; dacl = v.part[3];
+        }
+        const eff_dacl *parent_p = (i == chain.size() - 1u && !has_base) ? nullptr : &acc;
+        eff_dacl d = compose_dacl(dacl, present, ctrl, s.st.dyn, parent_p, true, owner, group, &file_mapping);
+        if (!acl_overflow) dir_cache_put(s.path, s.id, d, s.gen);
+        ovf |= acl_overflow;
+        acc = std::move(d);
+    }
+    acl_overflow = ovf;
+    return acc;
 }
-static eff_dacl file_dacl(const std::string &path, bool container, const stored_t &st, const BYTE *owner, const BYTE *group, int depth)
+static eff_dacl file_dacl(const std::string &path, bool container, const stored_t &st, const BYTE *owner, const BYTE *group)
 {
     const BYTE *dacl = nullptr; bool present = false; WORD ctrl = 0;
     sd_view v;
     if (!st.sd.empty() && view_sd((const SD_ *)st.sd.data(), st.sd.size(), v)) { ctrl = v.ctrl; present = ctrl & 4; dacl = v.part[3]; }
     if (dacl_final(dacl, present, ctrl, st.dyn)) return compose_dacl(dacl, present, ctrl, st.dyn, nullptr, container, owner, group, &file_mapping);
     std::string up = parent_dir(path);
-    eff_dacl parent = drive_root(path) || up.empty() || depth > 64 ? profile_root() : dir_dacl(up, depth + 1);
+    eff_dacl parent = drive_root(path) || up.empty() ? profile_root() : dir_dacl(up);
     return compose_dacl(dacl, present, ctrl, st.dyn, &parent, container, owner, group, &file_mapping);
 }
 /* the Unix path of an open file */
@@ -147,7 +203,7 @@ static std::vector<BYTE> file_sd_from_stored(int fd, const char *upath, const st
         while (path.size() > 1 && path.back() == '/') path.pop_back();
         struct stat sb;
         bool dir = is_dir >= 0 ? is_dir : fd >= 0 ? !fstat(fd, &sb) && S_ISDIR(sb.st_mode) : !stat(path.c_str(), &sb) && S_ISDIR(sb.st_mode);   /* known: no second stat */
-        d = file_dacl(path, dir, st, v.part[0], v.part[1], 0);
+        d = file_dacl(path, dir, st, v.part[0], v.part[1]);
         if (acl_overflow) { if (err) *err = 1336 /* ERROR_INVALID_ACL */; return {}; }
         v.part[3] = d.null ? NULL : d.acl.data();
         v.ctrl |= d.ctrl;
@@ -850,7 +906,7 @@ static DWORD file_created(int fd, const std::string &path, bool dir, const void 
     sd_snap in;
     if (path.empty() || !creation_sd(sa, in)) return 0;
     std::string up = parent_dir(path);
-    bool pi = (in.ctrl & 0xC) == 0xC && inherits_any(up.empty() ? profile_root() : dir_dacl(up, 0), dir);
+    bool pi = (in.ctrl & 0xC) == 0xC && inherits_any(up.empty() ? profile_root() : dir_dacl(up), dir);
     set_parts sp;
     if (!creation_parts(in, &file_mapping, pi, sp)) return 0;
     return write_sd(fd, fd >= 0 ? nullptr : path.c_str(), sp.v, sp.dyn);

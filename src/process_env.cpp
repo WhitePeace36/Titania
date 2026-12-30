@@ -3762,7 +3762,7 @@ static WINAPI BOOL tt_FreeEnvironmentStringsW(LPWSTR p)
  * up to count - 1 characters, a variable's value whole or not at all, with a NUL right after it (or
  * where it would start); an unknown %NAME% is copied verbatim, an unfinished one as text (Windows,
  * Wine's kernel32 environ tests) */
-static DWORD expand_env(const WCHAR *src, WCHAR *dst, DWORD count)
+static WINAPI DWORD expand_env(const WCHAR *src, WCHAR *dst, DWORD count)
 {
     size_t total = 1, src_len = src ? tt_wcslen(src) : 0;
     bool overflow = false;

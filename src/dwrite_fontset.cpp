@@ -258,19 +258,64 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
 
 /* ================================================================== IDWriteFontFaceReference */
 
-struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceReference1> {
+struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceReference1> {
+    LONG own_refs_ = 1;
     std::atomic<IDWriteFontFile *> file{ nullptr };
     std::string unix_path;
     UINT32 index = 0;
     int sims = 0;
     std::vector<DWRITE_FONT_AXIS_VALUE_> axis_values;
-    tt::ComPtr<tt::IUnknown> owner_factory;
+    tt::IUnknown *owner_factory = nullptr;
     std::atomic<bool> have_size{ false };
     std::atomic<unsigned long long> cached_size{ 0 };
 
-    ~FontFaceReference()
+    static tt::LiveSet<FontFaceReference, IDWriteFontFaceReference1> &live()
     {
-        if (IDWriteFontFile *f = file.load(std::memory_order_relaxed)) tt::com_release_safe(f);
+        alignas(tt::LiveSet<FontFaceReference, IDWriteFontFaceReference1>) static unsigned char storage[sizeof(tt::LiveSet<FontFaceReference, IDWriteFontFaceReference1>)];
+        static auto *s = new (storage) tt::LiveSet<FontFaceReference, IDWriteFontFaceReference1>();
+        return *s;
+    }
+    bool publish() { return live().add(this); }
+    void unreg() { live().remove(this); }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ~FontFaceReference() { unreg(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *r = static_cast<FontFaceReference *>(p);
+        if (!r) return;
+        r->unreg();
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(r, destroy, false, true);
+            if (IDWriteFontFile *f = r->file.exchange(nullptr, std::memory_order_acq_rel)) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(f);
+            }
+            if (tt::IUnknown *of = r->owner_factory) {
+                r->owner_factory = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(of);
+            }
+            retry.end();
+        } else {
+            r->file.store(nullptr, std::memory_order_relaxed);
+            r->owner_factory = nullptr;
+        }
+        delete r;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2052,7 +2097,7 @@ HRESULT dwrite_create_font_face_ref1(IDWriteFontFile *file, const std::string &u
     auto *r = new (std::nothrow) tt_dwrite_fontset::FontFaceReference();
     if (!r) return E_OUTOFMEMORY;
     if (file) { refs.give(file); r->file.store(file, std::memory_order_relaxed); }
-    if (owner_factory) { owner_factory->AddRef(); r->owner_factory = tt::ComPtr<tt::IUnknown>(owner_factory); }
+    if (owner_factory) { owner_factory->AddRef(); r->owner_factory = owner_factory; }
     r->unix_path = unix_path;
     r->index = index;
     r->sims = sims;

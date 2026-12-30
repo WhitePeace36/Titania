@@ -7,6 +7,8 @@
 #include "util/k32_alloc.h"
 #include "util/plain_lock.h"
 #include "util/proc_numbers.h"
+#include "util/readlink_str.h"
+#include "util/keep_last_error.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
@@ -5727,23 +5729,16 @@ struct RTL_HEAP_PARAMETERS_ {
     SIZE_T Reserved[2];
 };
 
-struct HeapKeepLastError {
-    bool ok;
-    DWORD e;
-    HeapKeepLastError() : ok(tt_thread_has_teb()), e(ok ? tt_get_last_error() : 0) {}
-    ~HeapKeepLastError() { if (ok) tt_set_last_error(e); }
-};
-
 static WINAPI DWORD tt_RtlGetProcessHeaps(DWORD n, HANDLE *hs)
 {
-    HeapKeepLastError keep;
+    tt::KeepLastError keep;
     return tt_GetProcessHeaps(n, hs);
 }
 
 static WINAPI HANDLE tt_RtlCreateHeap(ULONG flags, void *base, SIZE_T reserve, SIZE_T commit, void *lock, void *params)
 {
     (void)lock;
-    HeapKeepLastError keep;
+    tt::KeepLastError keep;
     xheap::commit_routine_t commit_fn = nullptr;
     if (params) {
         ULONG plen = 0;
@@ -5772,7 +5767,7 @@ static WINAPI HANDLE tt_RtlDestroyHeap(HANDLE h)
 {
     if (!h) return nullptr;
     if (is_process_heap_handle(h)) return h;
-    HeapKeepLastError keep;
+    tt::KeepLastError keep;
     if (!tt_HeapDestroy(h)) {
         uint8_t *peb = tt_current_peb();
         uint8_t bd = 0;
@@ -5804,8 +5799,8 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlUnlockHeap(HANDLE h)
     if (--x->locks) return TRUE;
     return (BOOLEAN)heap_unlock_slow(x);
 }
-static WINAPI ULONG tt_RtlCompactHeap(HANDLE h, ULONG f) { HeapKeepLastError keep; return (ULONG)tt_HeapCompact(h, f); }
-static WINAPI BOOLEAN tt_RtlValidateHeap(HANDLE h, ULONG f, const void *p) { HeapKeepLastError keep; return (BOOLEAN)tt_HeapValidate(h, f, p); }
+static WINAPI ULONG tt_RtlCompactHeap(HANDLE h, ULONG f) { tt::KeepLastError keep; return (ULONG)tt_HeapCompact(h, f); }
+static WINAPI BOOLEAN tt_RtlValidateHeap(HANDLE h, ULONG f, const void *p) { tt::KeepLastError keep; return (BOOLEAN)tt_HeapValidate(h, f, p); }
 
 static WINAPI NTSTATUS tt_RtlWalkHeap(HANDLE heap, void *entry_ptr)
 {
@@ -5924,7 +5919,7 @@ static void *mem_lookup_moveable_handle(const void *ptr);
 
 static WINAPI BOOLEAN tt_RtlGetUserInfoHeap(HANDLE h, ULONG f, void *ptr, void **user_val, ULONG *user_flags)
 {
-    HeapKeepLastError keep;
+    tt::KeepLastError keep;
     NTSTATUS pst = 0;
     if (user_flags) tt_probe_write_val(user_flags, (ULONG)0, &pst);
     if (!ptr || !tt_HeapValidate(h, f, ptr)) {
@@ -5954,7 +5949,7 @@ static WINAPI BOOLEAN tt_RtlGetUserInfoHeap(HANDLE h, ULONG f, void *ptr, void *
 
 static WINAPI BOOLEAN tt_RtlSetUserValueHeap(HANDLE h, ULONG f, void *ptr, void *user_val)
 {
-    HeapKeepLastError keep;
+    tt::KeepLastError keep;
     if (!ptr || !tt_HeapValidate(h, f, ptr)) return FALSE;
     void *mh = (!h || h == (HANDLE)process_heap()) ? mem_lookup_moveable_handle(ptr) : NULL;
     bool has_inline = false;
@@ -5983,7 +5978,7 @@ static WINAPI BOOLEAN tt_RtlSetUserValueHeap(HANDLE h, ULONG f, void *ptr, void 
 static WINAPI BOOLEAN tt_RtlSetUserFlagsHeap(HANDLE h, ULONG f, void *ptr, ULONG clear_flags, ULONG set_flags)
 {
     if ((clear_flags | set_flags) & ~0xE00u) return FALSE;
-    HeapKeepLastError keep;
+    tt::KeepLastError keep;
     if (!ptr || !tt_HeapValidate(h, f, ptr)) return FALSE;
     void *mh = (!h || h == (HANDLE)process_heap()) ? mem_lookup_moveable_handle(ptr) : NULL;
     {
@@ -6913,10 +6908,10 @@ static ULONGLONG mapped_bytes(uintptr_t lo, uintptr_t hi)
     if (!above) {
         uint64_t sum = 0;
         if (FILE *f = fopen("/proc/self/maps", "re")) {
-            char line[512];
-            while (fgets(line, sizeof line, f)) {
+            std::string line;
+            while (tt_getline_str(f, line)) {
                 unsigned long a, b;
-                if (sscanf(line, "%lx-%lx", &a, &b) != 2 || b <= hi) continue;
+                if (sscanf(line.c_str(), "%lx-%lx", &a, &b) != 2 || b <= hi) continue;
                 sum += b - (a > hi ? a : hi);
             }
             fclose(f);

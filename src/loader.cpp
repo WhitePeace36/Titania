@@ -27,6 +27,7 @@
 #include "util/code_ptr.h"
 #include "util/diag_ring.h"
 #include "util/guest_copy.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include <unordered_map>
@@ -5952,7 +5953,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
         uint32_t name_rva = 0;
         memcpy(&name_rva, base + L.dir_rva + offsetof(IMAGE_EXPORT_DIRECTORY, Name), sizeof name_rva);
         size_t nlen = strlen(restore_eat_name) + 1u;
-        if (name_rva >= L.dir_rva && name_rva + nlen <= L.dir_end &&
+        if (name_rva >= L.dir_rva && name_rva <= L.dir_end && nlen <= (size_t)(L.dir_end - name_rva) &&
             memcmp(base + name_rva, restore_eat_name, nlen) != 0 &&
             tt_ascii_ieq((const char *)(base + name_rva), restore_eat_name))
             memcpy(base + name_rva, restore_eat_name, nlen);
@@ -6233,7 +6234,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     size_t eat_name_len = restore_eat_name ? (strlen(restore_eat_name) + 1u) : 0u;
     if (restore_eat_name) {
         memcpy(&eat_name_rva, d.base + L.dir_rva + offsetof(IMAGE_EXPORT_DIRECTORY, Name), sizeof eat_name_rva);
-        if (eat_name_rva < L.dir_rva || eat_name_rva + eat_name_len > L.dir_end) eat_name_len = 0;
+        if (eat_name_rva < L.dir_rva || eat_name_rva > L.dir_end || eat_name_len > (size_t)(L.dir_end - eat_name_rva)) eat_name_len = 0;
     }
     bool same = true;
     static uint8_t buf[0x10000];   /* main PE thread only, once per process */
@@ -7833,17 +7834,37 @@ static const char *prefix_sys_dir(char *out, size_t n)
     static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
     static std::string cached, for_prefix;
     static bool valid;
-    pthread_mutex_lock(&lk);
-    if (!valid || !tt_prefix || for_prefix != tt_prefix) {
-        if (char *b = (char *)malloc(4096)) {
-            cached = tt_prefix_path(b, 4096, tt_prefix, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");
-            free(b);
-            for_prefix = tt_prefix ? tt_prefix : "";
-            struct stat st;
-            valid = !cached.empty() && lstat(cached.c_str(), &st) == 0;
+    std::string cur_prefix;
+    {
+        pthread_mutex_lock(&lk);
+        if (valid && tt_prefix && for_prefix == tt_prefix) {
+            snprintf(out, n, "%s", cached.c_str());
+            pthread_mutex_unlock(&lk);
+            return out;
         }
+        cur_prefix = tt_prefix ? tt_prefix : "";
+        pthread_mutex_unlock(&lk);
     }
-    snprintf(out, n, "%s", cached.c_str());
+    std::string resolved;
+    bool ok = false;
+    bool computed = false;
+    if (char *b = (char *)malloc(4096)) {
+        resolved = tt_prefix_path(b, 4096, cur_prefix.empty() ? nullptr : cur_prefix.c_str(),
+                                  TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");
+        free(b);
+        struct stat st;
+        ok = !resolved.empty() && lstat(resolved.c_str(), &st) == 0;
+        computed = true;
+    }
+    pthread_mutex_lock(&lk);
+    const char *live = tt_prefix ? tt_prefix : "";
+    const bool same_prefix = (cur_prefix == live);
+    if (computed && same_prefix && (!valid || for_prefix != cur_prefix)) {
+        cached = std::move(resolved);
+        for_prefix = std::move(cur_prefix);
+        valid = ok;
+    }
+    snprintf(out, n, "%s", (computed && !same_prefix) ? resolved.c_str() : cached.c_str());
     pthread_mutex_unlock(&lk);
     return out;
 }
@@ -9120,9 +9141,16 @@ struct FwdAttachGuard {
  * reference to c (Windows: freeing a unloads a, then c, then b; bug: b held c, so c went last) */
 static __thread tt_module *fwd_owner;
 __thread bool tt_fwd_loop_err;
+struct fwd_visit {
+    tt_module *m;
+    const char *name;
+    WORD ord;
+    const fwd_visit *prev;
+};
+static __thread const fwd_visit *fwd_visited;
 static void *resolve_forwarder_target(tt_module *m, const char *dll, const char *name, WORD ordinal, int depth)
 {
-    if (depth >= 32) { tt_fwd_loop_err = true; return NULL; }
+    if (tt_stack_ends(65536)) { tt_fwd_loop_err = true; return NULL; }
     tt_module *const owner = depth && fwd_owner ? fwd_owner : m;
     const char *orig_dll = dll;
     bool from_apiset = false;
@@ -9164,17 +9192,30 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
         }
     }
     if (!t) return NULL;
+    for (const fwd_visit *v = fwd_visited; v; v = v->prev) {
+        if (v->m == t && ((name && v->name && !strcmp(v->name, name)) || (!name && !v->name && v->ord == ordinal))) {
+            tt_fwd_loop_err = true;
+            return NULL;
+        }
+    }
+    tt::UnwindUndo fwd_u([]() -> void * { return const_cast<fwd_visit *>(fwd_visited); },
+                         [](void *p) { fwd_visited = static_cast<const fwd_visit *>(p); }, false, true);
+    fwd_visit cur{ t, name, ordinal, fwd_visited };
+    fwd_visited = &cur;
     tt_module *prev = fwd_owner;
     fwd_owner = owner;
     void *r = find_export(t, name, ordinal, depth + 1);
     fwd_owner = prev;
+    fwd_u.back();
+    fwd_u.end();
+    fwd_visited = cur.prev;
     return r;
 }
 static void *resolve_forwarder(tt_module *m, const char *fwd, int depth)
 {
     const char *dot = strrchr(fwd, '.');
     if (!dot || dot == fwd) return NULL;
-    if (depth >= 32) { tt_fwd_loop_err = true; return NULL; }
+    if (tt_stack_ends(65536)) { tt_fwd_loop_err = true; return NULL; }
     size_t dlen = (size_t)(dot - fwd);
     std::string dll(fwd, dlen);
     /* Dotted forwarder DLL names (e.g. foo.bar.Export) omit ".dll", while search_dll only appends

@@ -1001,7 +1001,7 @@ static void init_ntuser_pfn_once(void)
     pthread_once(&pfn_once, init_ntuser_pfn_body);
 }
 /* fixed: a system class's own kind (0 ANSI, 1 Unicode; -1: the procedure's) */
-ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, int fixed)
+static WINAPI ATOM register_class_ms(const WNDCLASSEXW *wc, bool unicode, bool dual = false, int fixed = -1)
 {
     init_ntuser_pfn_once();
     /* a procedure handle (GetWindowLongPtr of the other kind) names the procedure and its kind, which is
@@ -1072,9 +1072,13 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     pthread_mutex_unlock(&win_lock);
     return c->atom;
 }
+ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, int fixed)
+{
+    return register_class_ms(wc, unicode, dual, fixed);
+}
 extern void tt_gdi_class_destroyed(unsigned serial);
 namespace tt_user32 { void proc_handle_invalidate(WNDPROC p, bool unicode); }
-static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
+static WINAPI BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
 {
     class_key k(name, unicode, inst);
     if (k.too_long) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
@@ -1140,28 +1144,28 @@ static WINAPI ATOM tt_RegisterClassExW(const WNDCLASSEXW *wc)
     if (!wc || !tt_mem_readable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     WNDCLASSEXW local; memcpy(&local, wc, sizeof local);
     if (local.cbSize != sizeof(WNDCLASSEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    return register_class(&local, true);
+    return register_class_ms(&local, true);
 }
 static WINAPI ATOM tt_RegisterClassExA(const WNDCLASSEXW *wc)
 {
     if (!wc || !tt_mem_readable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     WNDCLASSEXW local; memcpy(&local, wc, sizeof local);
     if (local.cbSize != sizeof(WNDCLASSEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    return register_class(&local, false);
+    return register_class_ms(&local, false);
 }
 static WINAPI ATOM tt_RegisterClassW(const WNDCLASSW *w)
 {
     if (!w || !tt_mem_readable(w, sizeof *w)) { tt_set_last_error(w ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     WNDCLASSW lw; memcpy(&lw, w, sizeof lw);
     WNDCLASSEXW e = { sizeof e, lw.style, lw.lpfnWndProc, lw.cbClsExtra, lw.cbWndExtra, lw.hInstance, lw.hIcon, lw.hCursor, lw.hbrBackground, lw.lpszMenuName, lw.lpszClassName, NULL };
-    return register_class(&e, true);
+    return register_class_ms(&e, true);
 }
 static WINAPI ATOM tt_RegisterClassA(const WNDCLASSW *w)
 {
     if (!w || !tt_mem_readable(w, sizeof *w)) { tt_set_last_error(w ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     WNDCLASSW lw; memcpy(&lw, w, sizeof lw);
     WNDCLASSEXW e = { sizeof e, lw.style, lw.lpfnWndProc, lw.cbClsExtra, lw.cbWndExtra, lw.hInstance, lw.hIcon, lw.hCursor, lw.hbrBackground, lw.lpszMenuName, lw.lpszClassName, NULL };
-    return register_class(&e, false);
+    return register_class_ms(&e, false);
 }
 static WINAPI BOOL tt_UnregisterClassW(const void *n, HINSTANCE i) { return unregister_class(n, i, true); }
 static WINAPI BOOL tt_UnregisterClassA(const void *n, HINSTANCE i) { return unregister_class(n, i, false); }
@@ -1363,7 +1367,7 @@ static ULONG_PTR get_class_long(HWND h, int idx, int size, bool unicode = true)
         tt_set_last_error(1413); return 0;
     }
 }
-static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unicode = true)
+static WINAPI ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unicode = true)
 {
     tt_window *w;
     if (!class_field(h, idx, size, &w, true)) return 0;

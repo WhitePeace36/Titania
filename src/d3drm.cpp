@@ -32,6 +32,7 @@
 #include <new>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifndef SUCCEEDED
@@ -4844,17 +4845,52 @@ public:
         return D3DRM_OK_;
     }
 
-    HRESULT load_xnode(const XNode &node, D3DRMLOADTEXTURECALLBACK_ tex_cb, void *tex_ctx,
-                       std::vector<std::pair<std::string, tt::IUnknown *>> *named, int depth = 0)
+    struct LoadWork {
+        D3DRMFrame *parent;
+        D3DRMFrame *frame;
+        const XNode *node;
+        size_t idx;
+    };
+    static void drop_load_work(std::vector<LoadWork> *v)
     {
-        if (depth > 32) return D3DRMERR_BADFILE_;
+        while (!v->empty()) {
+            LoadWork &w = v->back();
+            D3DRMFrame *f = (w.parent && w.frame) ? w.frame : nullptr;
+            w.frame = nullptr;
+            v->pop_back();
+            if (f) f->release();
+        }
+    }
+    HRESULT load_xnode(const XNode &node, D3DRMLOADTEXTURECALLBACK_ tex_cb, void *tex_ctx,
+                       std::vector<std::pair<std::string, tt::IUnknown *>> *named)
+    {
+        tt::Box<std::vector<LoadWork>, drop_load_work> stack;
+        tt::Box<std::unordered_set<const XNode *>> seen;
+        if (!stack || !seen) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(*stack, 1u) || !tt::try_hash_insert_probe(*seen, 1u)) return E_OUTOFMEMORY;
+        seen->insert(&node);
         if (!node.name.empty()) st_.set_name(node.name.c_str());
-        for (const auto &ch : node.children) {
+        stack->push_back({ nullptr, this, &node, 0 });
+        while (!stack->empty()) {
+            LoadWork &top = stack->back();
+            if (top.idx >= top.node->children.size()) {
+                D3DRMFrame *p = top.parent;
+                D3DRMFrame *f = top.frame;
+                top.frame = nullptr;
+                stack->pop_back();
+                if (p && f) {
+                    p->add_child(&f->i2);
+                    f->release();
+                }
+                continue;
+            }
+            D3DRMFrame *cur_frame = top.frame;
+            const XNode &ch = top.node->children[top.idx++];
             if (ch.is_ref) {
                 if (named) {
                     for (const auto &kv : *named) {
                         if (strcasecmp(kv.first.c_str(), ch.name.c_str()) == 0) {
-                            add_visual(kv.second);
+                            cur_frame->add_visual(kv.second);
                             break;
                         }
                     }
@@ -4862,28 +4898,28 @@ public:
                 continue;
             }
             if (strcasecmp(ch.type.c_str(), "FrameTransformMatrix") == 0 && ch.nums.size() >= 16) {
-                tt::ScopedLock l(st_.mu);
+                tt::ScopedLock l(cur_frame->st_.mu);
                 for (int r = 0; r < 4; r++)
                     for (int c = 0; c < 4; c++)
-                        xform_[r][c] = (D3DVALUE)ch.nums[(size_t)(r * 4 + c)];
+                        cur_frame->xform_[r][c] = (D3DVALUE)ch.nums[(size_t)(r * 4 + c)];
             } else if (strcasecmp(ch.type.c_str(), "Mesh") == 0) {
                 auto *mb = new (std::nothrow) D3DRMMeshBuilder();
                 if (!mb) return E_OUTOFMEMORY;
                 tt::UnwindUndo mb_undo(mb, [](void *p) { static_cast<D3DRMMeshBuilder *>(p)->release(); });
                 HRESULT hr = mb->load_xnode(ch, tex_cb, tex_ctx);
-                if (SUCCEEDED(hr)) add_visual(&mb->i2);
+                if (SUCCEEDED(hr)) cur_frame->add_visual(&mb->i2);
                 mb_undo.end();
                 mb->release();
                 if (FAILED(hr)) return hr;
             } else if (strcasecmp(ch.type.c_str(), "Frame") == 0) {
+                if (seen->count(&ch)) return D3DRMERR_BADFILE_;
+                if (!tt::try_vec_grow(*stack, stack->size() + 1u)) return E_OUTOFMEMORY;
                 auto *cf = new (std::nothrow) D3DRMFrame();
                 if (!cf) return E_OUTOFMEMORY;
-                tt::UnwindUndo cf_undo(cf, [](void *p) { static_cast<D3DRMFrame *>(p)->release(); });
-                HRESULT hr = cf->load_xnode(ch, tex_cb, tex_ctx, named, depth + 1);
-                if (SUCCEEDED(hr)) add_child(&cf->i2);
-                cf_undo.end();
-                cf->release();
-                if (FAILED(hr)) return hr;
+                if (!ch.name.empty()) cf->st_.set_name(ch.name.c_str());
+                if (!tt::try_hash_insert_probe(*seen, 1u)) { cf->release(); return E_OUTOFMEMORY; }
+                seen->insert(&ch);
+                stack->push_back({ cur_frame, cf, &ch, 0 });
             }
         }
         return D3DRM_OK_;
@@ -6292,10 +6328,10 @@ public:
             auto pDdc = (ddc_t)tt_cached_builtin(&s_ddc, "ddraw", "DirectDrawCreate");
             if (pDdc && SUCCEEDED(pDdc(nullptr, (void **)&dd, nullptr)) && dd) {
                 refs.hold(dd, d3drm_rel_unk);
-                if (tt_probe_com_slots(dd, { 6, 20 })) {
-                    void **vt = *(void ***)dd;
-                    auto pSetCoop = (HRESULT (WINAPI *)(void *, HWND, DWORD))vt[20];
-                    auto pCreateSurf = (HRESULT (WINAPI *)(void *, D3DRM_DDSD1_ *, void **, void *))vt[6];
+                void *fnSetCoop = nullptr, *fnCreateSurf = nullptr;
+                if (tt_peek_com_slot(dd, 20, &fnSetCoop) && tt_peek_com_slot(dd, 6, &fnCreateSurf, false)) {
+                    auto pSetCoop = (HRESULT (WINAPI *)(void *, HWND, DWORD))fnSetCoop;
+                    auto pCreateSurf = (HRESULT (WINAPI *)(void *, D3DRM_DDSD1_ *, void **, void *))fnCreateSurf;
                     { tt::AppCall app; pSetCoop(dd, nullptr, 8 /* DDSCL_NORMAL */); }
                     D3DRM_DDSD1_ sd{};
                     sd.dwSize = D3DRM_SD1_SIZE;
@@ -6305,9 +6341,9 @@ public:
                     { tt::AppCall app; chr = pCreateSurf(dd, &sd, (void **)&prim, nullptr); }
                     if (SUCCEEDED(chr) && prim) {
                         refs.hold(prim, d3drm_rel_unk);
-                        if (tt_probe_com_slots(prim, { 28 })) {
-                            void **svt = *(void ***)prim;
-                            auto pSetClip = (HRESULT (WINAPI *)(void *, void *))svt[28];
+                        void *fnSetClip = nullptr;
+                        if (tt_peek_com_slot(prim, 28, &fnSetClip)) {
+                            auto pSetClip = (HRESULT (WINAPI *)(void *, void *))fnSetClip;
                             { tt::AppCall app; pSetClip(prim, clip); }
                         }
                     } else { prim = nullptr; }
@@ -6331,9 +6367,9 @@ public:
                         { tt::AppCall app; chr = pCreateSurf(dd, &zsd, (void **)&zbuf, nullptr); }
                         if (SUCCEEDED(chr) && zbuf) {
                             refs.hold(zbuf, d3drm_rel_unk);
-                            if (tt_probe_com_slots(rt, { 3 })) {
-                                void **rvt = *(void ***)rt;
-                                auto pAttach = (HRESULT (WINAPI *)(void *, void *))rvt[3]; /* IDirectDrawSurface::AddAttachedSurface */
+                            void *fnAttach = nullptr;
+                            if (tt_peek_com_slot(rt, 3, &fnAttach)) {
+                                auto pAttach = (HRESULT (WINAPI *)(void *, void *))fnAttach; /* IDirectDrawSurface::AddAttachedSurface */
                                 { tt::AppCall app; pAttach(rt, zbuf); }
                             }
                             refs.undo(zbuf);
@@ -6418,9 +6454,9 @@ public:
             sd.dwSize = D3DRM_SD1_SIZE;
             DWORD w = 0, h = 0;
             bool got_desc = false;
-            if (tt_probe_com_slots(surf, { 22 })) {
-                void **svt = *(void ***)surf;
-                auto pGetDesc = (HRESULT (WINAPI *)(void *, D3DRM_DDSD1_ *))svt[22]; /* IDirectDrawSurface::GetSurfaceDesc */
+            void *fnGetDesc = nullptr;
+            if (tt_peek_com_slot(surf, 22, &fnGetDesc)) {
+                auto pGetDesc = (HRESULT (WINAPI *)(void *, D3DRM_DDSD1_ *))fnGetDesc; /* IDirectDrawSurface::GetSurfaceDesc */
                 HRESULT ghr;
                 { tt::AppCall app; ghr = pGetDesc(surf, &sd); }
                 if (SUCCEEDED(ghr)) { w = sd.dwWidth; h = sd.dwHeight; got_desc = true; }
@@ -6429,18 +6465,18 @@ public:
             D3DRM_D3DDevice1 *dev1 = D3DRM_D3DDevice1::create(surf);
             if (!dev1) return E_OUTOFMEMORY;
             refs.hold(dev1, [](void *p) { static_cast<D3DRM_D3DDevice1 *>(p)->release(); });
-            if (tt_probe_com_slots(surf, { 12 })) {
-                void **svt = *(void ***)surf;
+            void *fnGetAtt = nullptr;
+            if (tt_peek_com_slot(surf, 12, &fnGetAtt)) {
                 DWORD zcaps[4] = { 0x00020000u /* DDSCAPS_ZBUFFER */, 0, 0, 0 };
                 tt::IUnknown *existing_z = nullptr;
-                auto pGetAtt = (HRESULT (WINAPI *)(void *, void *, void **))svt[12]; /* IDirectDrawSurface::GetAttachedSurface */
+                auto pGetAtt = (HRESULT (WINAPI *)(void *, void *, void **))fnGetAtt; /* IDirectDrawSurface::GetAttachedSurface */
                 HRESULT ahr;
                 { tt::AppCall app; ahr = pGetAtt(surf, zcaps, (void **)&existing_z); }
                 bool has_z = SUCCEEDED(ahr) && existing_z;
                 if (existing_z) tt::com_release_safe(existing_z);
-                if (!has_z && w && h && tt_probe_com_slots(dd, { 6 })) {
-                    void **ddvt = *(void ***)dd;
-                    auto pCreateSurf = (HRESULT (WINAPI *)(void *, D3DRM_DDSD1_ *, void **, void *))ddvt[6];
+                void *fnCreateSurf = nullptr;
+                if (!has_z && w && h && tt_peek_com_slot(dd, 6, &fnCreateSurf)) {
+                    auto pCreateSurf = (HRESULT (WINAPI *)(void *, D3DRM_DDSD1_ *, void **, void *))fnCreateSurf;
                     D3DRM_DDSD1_ zsd{};
                     zsd.dwSize = D3DRM_SD1_SIZE;
                     zsd.dwFlags = 1u | 2u | 4u | 0x00000040u /* DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_ZBUFFERBITDEPTH */;
@@ -6453,9 +6489,9 @@ public:
                     { tt::AppCall app; chr = pCreateSurf(dd, &zsd, (void **)&zbuf, nullptr); }
                     if (SUCCEEDED(chr) && zbuf) {
                         refs.hold(zbuf, d3drm_rel_unk);
-                        if (tt_probe_com_slots(surf, { 3 })) {
-                            void **svt2 = *(void ***)surf;
-                            auto pAttach = (HRESULT (WINAPI *)(void *, void *))svt2[3]; /* IDirectDrawSurface::AddAttachedSurface */
+                        void *fnAttach = nullptr;
+                        if (tt_peek_com_slot(surf, 3, &fnAttach)) {
+                            auto pAttach = (HRESULT (WINAPI *)(void *, void *))fnAttach; /* IDirectDrawSurface::AddAttachedSurface */
                             { tt::AppCall app; pAttach(surf, zbuf); }
                         }
                         refs.undo(zbuf);
@@ -7079,10 +7115,10 @@ public:
         if (!rt) return D3DRM_OK_;
         tt::CallRefs refs;
         refs.hold(rt, d3drm_rel_unk);
-        if (tt_probe_com_slots(rt, { 25, 32 })) {
-            void **svt = *(void ***)rt;
-            auto pLock = (HRESULT (WINAPI *)(void *, void *, D3DRM_DDSD1_ *, DWORD, HANDLE))svt[25];
-            auto pUnlock = (HRESULT (WINAPI *)(void *, void *))svt[32];
+        void *fnLock = nullptr, *fnUnlock = nullptr;
+        if (tt_peek_com_slot(rt, 25, &fnLock) && tt_peek_com_slot(rt, 32, &fnUnlock, false)) {
+            auto pLock = (HRESULT (WINAPI *)(void *, void *, D3DRM_DDSD1_ *, DWORD, HANDLE))fnLock;
+            auto pUnlock = (HRESULT (WINAPI *)(void *, void *))fnUnlock;
             D3DRM_DDSD1_ sd{};
             sd.dwSize = D3DRM_SD1_SIZE;
             HRESULT lhr;
@@ -7130,10 +7166,10 @@ public:
         HRESULT (WINAPI *pUnlock)(void *, void *) = nullptr;
         LONG vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
         DWORD bpp = 32u, rm = 0x00FF0000u, gm = 0x0000FF00u, bm = 0x000000FFu;
-        if (rt && tt_probe_com_slots(rt, { 25, 32 })) {
-            void **svt = *(void ***)rt;
-            auto pLock = (HRESULT (WINAPI *)(void *, void *, D3DRM_DDSD1_ *, DWORD, HANDLE))svt[25];
-            pUnlock = (HRESULT (WINAPI *)(void *, void *))svt[32];
+        void *fnLock = nullptr, *fnUnlock = nullptr;
+        if (rt && tt_peek_com_slot(rt, 25, &fnLock) && tt_peek_com_slot(rt, 32, &fnUnlock, false)) {
+            auto pLock = (HRESULT (WINAPI *)(void *, void *, D3DRM_DDSD1_ *, DWORD, HANDLE))fnLock;
+            pUnlock = (HRESULT (WINAPI *)(void *, void *))fnUnlock;
             HRESULT lhr;
             { tt::AppCall app; lhr = pLock(rt, nullptr, &sd, 1u /* DDLOCK_WAIT */, nullptr); }
             if (SUCCEEDED(lhr)) {

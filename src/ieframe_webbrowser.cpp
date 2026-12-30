@@ -58,13 +58,6 @@ HRESULT tt_mshtml_write_text(void *sa, std::u16string &out);   /* src/p2_web_msh
 
 namespace tt_ieframe_com {
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-    __attribute__((always_inline)) const GUID *ptr() const { return &g; }
-};
-
 /* ---- Dual-arch Win32 / OLE structs ---- */
 
 struct VAR_ie {
@@ -1607,8 +1600,10 @@ public:
         if (!inst || !tt_probe_com_iface(inst, 3, true)) return E_INVALIDARG;
         tt::CallRefs refs;
         IWebBrowser2_ie *wb = nullptr;
+        tt::StackGuid g_wb(IID_IWebBrowser2_ie);
+        if (!g_wb) return E_OUTOFMEMORY;
         HRESULT hr;
-        { tt::AppCall app; hr = static_cast<tt::IUnknown *>(inst)->QueryInterface(StackGuid(IID_IWebBrowser2_ie), (void **)&wb); }
+        { tt::AppCall app; hr = static_cast<tt::IUnknown *>(inst)->QueryInterface(g_wb, (void **)&wb); }
         if (FAILED(hr) || !wb) return FAILED(hr) ? hr : E_NOINTERFACE;
         refs.hold(wb, release_unk_safe);
         if (!tt_probe_com_iface(wb, 71, true)) return E_INVALIDARG;
@@ -3996,8 +3991,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             tt::SelfPin<InnerUnk> pin(&o->inner_);
             if (iid_ == IID_IPropertyNotifySink_ie) {
                 void *qi_out = nullptr;
+                tt::StackGuid g_pns(IID_IPropertyNotifySink_ie);
+                if (!g_pns) return E_OUTOFMEMORY;
                 HRESULT hr;
-                { tt::AppCall app; hr = pUnkSink->QueryInterface(StackGuid(IID_IPropertyNotifySink_ie), &qi_out); }
+                { tt::AppCall app; hr = pUnkSink->QueryInterface(g_pns, &qi_out); }
                 if (FAILED(hr) || !qi_out) return CONNECT_E_CANNOTCONNECT_ie;
                 SharedGuest<tt::IUnknown> ref = make_shared_guest(static_cast<tt::IUnknown *>(qi_out), false);
                 if (!ref) return E_OUTOFMEMORY;
@@ -4008,11 +4005,15 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 return S_OK;
             }
             void *qi_out = nullptr;
+            tt::StackGuid g_iid(iid_);
+            if (!g_iid) return E_OUTOFMEMORY;
             HRESULT hr;
-            { tt::AppCall app; hr = pUnkSink->QueryInterface(StackGuid(iid_), &qi_out); }
+            { tt::AppCall app; hr = pUnkSink->QueryInterface(g_iid, &qi_out); }
             if (FAILED(hr) || !qi_out) {
+                tt::StackGuid g_disp(IID_IDispatch_ie);
+                if (!g_disp) return E_OUTOFMEMORY;
                 tt::AppCall app;
-                hr = pUnkSink->QueryInterface(StackGuid(IID_IDispatch_ie), &qi_out);
+                hr = pUnkSink->QueryInterface(g_disp, &qi_out);
             }
             if (FAILED(hr) || !qi_out) return CONNECT_E_CANNOTCONNECT_ie;
             SharedGuest<IDispatch_ie> ref = make_shared_guest(static_cast<IDispatch_ie *>(qi_out), false);
@@ -4225,11 +4226,13 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         DISPPARAMS_ie dp{};
         dp.rgvarg = cArgs ? args : nullptr;
         dp.cArgs = cArgs;
+        tt::StackGuid g_null(GUID_NULL_ie);
+        if (!g_null) return;
         for (size_t i = 0; i < n; i++) {
             IDispatch_ie *s = arr[i];
             if (s && tt_probe_com_iface(s, 7, true)) {
                 tt::AppCall app;
-                s->Invoke(dispid, StackGuid(GUID_NULL_ie), 0, 1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
+                s->Invoke(dispid, g_null, 0, 1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
             }
         }
     }
@@ -4345,10 +4348,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         DISPPARAMS_ie dp{};
         VAR_ie res{};
         UINT arg_err = 0;
+        tt::StackGuid g_null(GUID_NULL_ie);
+        if (!g_null) return false;
         HRESULT hr;
         {
             tt::AppCall app;
-            hr = disp->Invoke(dispid, StackGuid(GUID_NULL_ie), 0, 2 /* DISPATCH_PROPERTYGET */, &dp, &res,
+            hr = disp->Invoke(dispid, g_null, 0, 2 /* DISPATCH_PROPERTYGET */, &dp, &res,
                               nullptr, pass_arg_err ? &arg_err : nullptr);
         }
         bool got_bool = SUCCEEDED(hr) && res.vt == VT_BOOL;
@@ -4512,8 +4517,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                     n_cont = hold_raw(raw_c, false);
                     if (tt_probe_com_iface(raw_c, 3, true)) {
                         void *ct_raw = nullptr;
-                        HRESULT qhr;
-                        { tt::AppCall app; qhr = raw_c->QueryInterface(StackGuid(IID_IOleCommandTarget_ie), &ct_raw); }
+                        tt::StackGuid g_ct(IID_IOleCommandTarget_ie);
+                        HRESULT qhr = E_OUTOFMEMORY;
+                        if (g_ct) { tt::AppCall app; qhr = raw_c->QueryInterface(g_ct, &ct_raw); }
                         if (SUCCEEDED(qhr) && ct_raw)
                             n_ct = hold_raw(static_cast<IOleCommandTarget_ie *>(ct_raw), false);
                     }
@@ -4522,9 +4528,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         }
 
         auto qi_site = [&](const GUID &iid) -> void * {
+            tt::StackGuid g_iid(iid);
+            if (!g_iid) return nullptr;
             void *p = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = pClientSite->QueryInterface(StackGuid(iid), &p); }
+            { tt::AppCall app; qhr = pClientSite->QueryInterface(g_iid, &p); }
             return SUCCEEDED(qhr) ? p : nullptr;
         };
 
@@ -5359,7 +5367,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             DWORD err = 0;
             HANDLE th = arg ? tt_thread_create_internal(0, nav_fetch_thread, arg, 0, nullptr, &err) : nullptr;
             if (th) {
-                tt_handle_close(th);
+                if (tt_object *tobj = tt_handle_get(th, TT_OBJ_THREAD)) {
+                    tt_handle_close_if(th, tobj);
+                    tt_object_release(tobj);
+                }
                 return;
             }
             delete arg;
@@ -5774,8 +5785,11 @@ public:
             self->nav_pending_ = false;
         });
         if (ct_p && tt_probe_com_iface(ct_p, 5, true)) {
-            tt::AppCall app;
-            ct_p->Exec(StackGuid(CGID_DocHostCmdHandler_ie).ptr(), 2300, 0, nullptr, nullptr);
+            tt::StackGuid g_cgid(CGID_DocHostCmdHandler_ie);
+            if (g_cgid) {
+                tt::AppCall app;
+                ct_p->Exec(g_cgid.ptr(), 2300, 0, nullptr, nullptr);
+            }
         }
         nav_undo.end();
         post_wb_msg(h, WM_WB_NAVIGATE_COMPLETE, (WPARAM)seq, 0);

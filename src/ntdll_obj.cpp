@@ -41,6 +41,7 @@
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/keep_last_error.h"
 #include "nt_internal.h"
 #include <cstddef>
 #include <cstdlib>
@@ -574,7 +575,7 @@ bool futex_wait_until(uint32_t *word, uint32_t val, obj_deadline &dl)
 }
 void futex_wake(uint32_t *word) { tt_wake_syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0); }
 /* Nt calls leave the thread's last error alone; the kernel32 calls underneath set it */
-struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+using tt::KeepLastError;
 
 } // namespace
 
@@ -1523,11 +1524,23 @@ static NTSTATUS probe_oa_open(const OA *oa, OA &oa_copy, std::u16string &name_ou
 /* internal: the walk reached a Device object; Windows hands the rest to the I/O manager's parse routine, which
  * fails a non-file open (no open packet) with STATUS_OBJECT_TYPE_MISMATCH. Never returned to callers. */
 static constexpr NTSTATUS ST_REACHED_DEVICE_ = (NTSTATUS)0xE0000024;
+struct ns_link_visit {
+    int dir;
+    const std::u16string *name;
+    const ns_link_visit *prev;
+};
+static bool ns_link_seen(const ns_link_visit *v, int dir, const std::u16string &name, bool ci)
+{
+    for (; v; v = v->prev)
+        if (v->dir == dir && u16_eq(*v->name, name, ci)) return true;
+    return false;
+}
 static NTSTATUS walk_namespace_raw(int start_dir, const std::u16string &path, bool ci, bool want_symlink,
                                    int *out_dir, std::u16string *out_target, int depth, int *out_link_id = nullptr,
-                                   int *out_static_parent = nullptr, std::u16string *out_static_name = nullptr)
+                                   int *out_static_parent = nullptr, std::u16string *out_static_name = nullptr,
+                                   const ns_link_visit *visited = nullptr)
 {
-    if (depth > 8) return ST_OBJECT_PATH_NOT_FOUND;
+    if (depth > 32) return ST_OBJECT_PATH_NOT_FOUND;
     int cur = start_dir;
     size_t pos = 0, len = path.size();
     while (pos < len) {
@@ -1545,8 +1558,10 @@ static NTSTATUS walk_namespace_raw(int start_dir, const std::u16string &path, bo
             /* e.g. \??\C:\ resolves C: -> \Device\HarddiskVolume1 (a Device object -> ST_REACHED_DEVICE_ -> TYPE_MISMATCH).
              * A directory or symlink-to-directory with trailing slash is ST_OBJECT_NAME_INVALID. */
             if (!want_symlink && hit->is_link() && hit->target.size() > 1 && hit->target[0] == u'\\') {
+                if (ns_link_seen(visited, cur, hit->name, ci)) return ST_OBJECT_PATH_NOT_FOUND;
+                ns_link_visit next_v{ cur, &hit->name, visited };
                 int tmp_dir = -99;
-                NTSTATUS lst = walk_namespace_raw(DIR_ROOT, hit->target.substr(1), ci, false, &tmp_dir, nullptr, depth + 1);
+                NTSTATUS lst = walk_namespace_raw(DIR_ROOT, hit->target.substr(1), ci, false, &tmp_dir, nullptr, depth + 1, nullptr, nullptr, nullptr, &next_v);
                 if (lst == ST_REACHED_DEVICE_) return ST_REACHED_DEVICE_;
             }
             return (hit->subdir != -99 || hit->is_link()) ? ST_OBJECT_NAME_INVALID : ST_OBJECT_PATH_NOT_FOUND;
@@ -1555,10 +1570,12 @@ static NTSTATUS walk_namespace_raw(int start_dir, const std::u16string &path, bo
             if (hit->subdir != -99) {
                 cur = hit->subdir;
             } else if (hit->to_dir()) {
+                if (ns_link_seen(visited, cur, hit->name, ci)) return ST_OBJECT_PATH_NOT_FOUND;
+                ns_link_visit next_v{ cur, &hit->name, visited };
                 int next_dir = -99;
                 std::u16string sub = hit->target.size() > 1 ? hit->target.substr(1) : std::u16string();
                 NTSTATUS st = sub.empty() ? (next_dir = DIR_ROOT, ST_SUCCESS)
-                                          : walk_namespace_raw(DIR_ROOT, sub, ci, false, &next_dir, nullptr, depth + 1);
+                                          : walk_namespace_raw(DIR_ROOT, sub, ci, false, &next_dir, nullptr, depth + 1, nullptr, nullptr, nullptr, &next_v);
                 if (st) return st == ST_OBJECT_TYPE_MISMATCH ? ST_OBJECT_PATH_NOT_FOUND : st;
                 cur = next_dir;
             } else {
@@ -1582,9 +1599,11 @@ static NTSTATUS walk_namespace_raw(int start_dir, const std::u16string &path, bo
         }
         if (hit->subdir != -99) { *out_dir = hit->subdir; return ST_SUCCESS; }
         if (hit->to_dir()) {
+            if (ns_link_seen(visited, cur, hit->name, ci)) return ST_OBJECT_PATH_NOT_FOUND;
+            ns_link_visit next_v{ cur, &hit->name, visited };
             std::u16string sub = hit->target.size() > 1 ? hit->target.substr(1) : std::u16string();
             if (sub.empty()) { *out_dir = DIR_ROOT; return ST_SUCCESS; }
-            return walk_namespace_raw(DIR_ROOT, sub, ci, false, out_dir, nullptr, depth + 1);
+            return walk_namespace_raw(DIR_ROOT, sub, ci, false, out_dir, nullptr, depth + 1, nullptr, nullptr, nullptr, &next_v);
         }
         return hit->type == u"Device" ? ST_REACHED_DEVICE_ : ST_OBJECT_TYPE_MISMATCH;
     }

@@ -706,8 +706,8 @@ struct GammaLut256 {
 static WINAPI BOOL tt_CheckColorsInGamut(HDC hdc, const void *lpRGBTriple, void *dlpBuffer, DWORD nCount)
 {
     {
-        gdi_guard g;
-        if (!gdi_get_dc(hdc)) {
+        gdi_shared_guard_ms g;
+        if (!(g ? gdi_get_shared(hdc, G_DC) : gdi_get_locked_raw(hdc, G_DC))) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
@@ -1923,8 +1923,8 @@ static WINAPI BOOL tt_PolyPatBlt(HDC hdc, DWORD rop, const POLYPATBLT_GDI_ *pPol
         return FALSE;
     }
     {
-        gdi_guard g;
-        if (!gdi_get_dc(hdc)) {
+        gdi_shared_guard_ms g;
+        if (!(g ? gdi_get_shared(hdc, G_DC) : gdi_get_locked_raw(hdc, G_DC))) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }

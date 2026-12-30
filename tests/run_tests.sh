@@ -10451,6 +10451,7 @@ run "test_h53_p2_uni5_com5_1440 (H53-UNI-05 + H53-PRF-08 dcomp/dbghelp/combase/m
 run "test_h53_tail_mshtml_net_1440 (Hunt 53 tail: H53-PRF-08 mshtml/netapi32 WINAPI XMM spillers + H53-COM-05 mshtml_doc SelfPin)" "TEST_H53_TAIL_MSHTML_NET_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h53_tail_mshtml_net_1440.exe
 run "test_h54_p0_dlk1_shell_1440 (Hunt 53+54 P0/P1 COM + Shell + MF + WinRT closure wave)" "TEST_H54_P0_DLK1_SHELL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h54_p0_dlk1_shell_1440.exe
 run "test_h54_p2_uni_misc_1440 (H54-UNI-01/03/04 + H54-AV-04/06 + H53-UNI-04 unification/OOM/depth-cap wave)" "TEST_H54_P2_UNI_MISC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h54_p2_uni_misc_1440.exe
+run "test_h54_p1_spawn_vm_uni_1440 (Hunt 53+54 Core/Loader/User32/D3DRM/Spawn/GDI/NTDLL/DWrite/Security closure)" "TEST_H54_P1_SPAWN_VM_UNI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h54_p1_spawn_vm_uni_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

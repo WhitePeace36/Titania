@@ -41,6 +41,8 @@
 #include "util/flock_ns.h"
 #include "util/filetime.h"
 #include "util/keep_errno.h"
+#include "util/keep_last_error.h"
+#include "util/readlink_str.h"
 #include "util/open_eintr.h"
 #include "util/poll_eintr.h"
 #include "util/run_dir.h"
@@ -442,7 +444,8 @@ void end_process(tt_object *o, uint32_t code, bool by_job = false)
 void process_object_list(tt_object *o)
 {
     tt::ScopedLock l(process_objects_lock);
-    process_objects.push_back(o);
+    if (tt::try_vec_grow(process_objects, process_objects.size() + 1u))
+        process_objects.push_back(o);
 }
 bool running(const tt_object *o) { return !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && o->u.process.pidfd >= 0 && !pidfd_readable(o->u.process.pidfd, 0); }
 /* the object of the running process pid (ended: of the one that had it, while a handle of ours is open) with a reference, or NULL */
@@ -531,8 +534,15 @@ static int proc_shared_fd_get(const tt_object *o)
 static void proc_shared_fd_put(const tt_object *o, int fd)
 {
     if (!o || fd < 0) return;
-    tt::ScopedLock l(process_objects_lock);
-    proc_shared_fds.push_back({ o, fd });
+    bool stored = false;
+    {
+        tt::ScopedLock l(process_objects_lock);
+        if (tt::try_vec_grow(proc_shared_fds, proc_shared_fds.size() + 1u)) {
+            proc_shared_fds.push_back({ o, fd });
+            stored = true;
+        }
+    }
+    if (!stored) close(fd);
 }
 static void proc_shared_fd_drop(const tt_object *o)
 {
@@ -1327,11 +1337,10 @@ void tt_spawn_child_init(void)
         /* the old form "<fd>" (a parent from an older runtime, e.g. a running game across a package upgrade): accepted
          * only when the descriptor is the page CreateProcess makes; else said once, not silently a top-level start
          * (review 88 L2) */
-        char lp[64], tgt[64];
+        char lp[64];
         snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
-        ssize_t tl = readlink(lp, tgt, sizeof tgt - 1);
-        if (tl > 0) tgt[tl] = 0;
-        if (tl > 0 && !strncmp(tgt, "/memfd:titania-spawn ", 21) && !fstat(fd, &st)) { ino = (unsigned long long)st.st_ino; ino_s = fd_s; }
+        std::string tgt;
+        if (tt_readlink_str(lp, tgt) && tgt.compare(0, 21, "/memfd:titania-spawn ") == 0 && !fstat(fd, &st)) { ino = (unsigned long long)st.st_ino; ino_s = fd_s; }
         else tt_log("TITANIA_SPAWN_FD=%s names no CreateProcess page (no inode): ignored, the program starts on its own\n", fd_s);
     }
     { extern void tt_unix_env_unset(const char *name); tt_unix_env_unset("TITANIA_SPAWN_FD"); }   /* not for our own children */
@@ -1825,12 +1834,17 @@ static void *rthread_watcher(void *arg)
         if (!told) tt_spawn_sync_obj(p);
         const bool process_ended = __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE);
         std::vector<tt_object *> mine;
+        bool any_live = false;
         {
             tt::ScopedLock l(rthreads_lock);
-            for (tt_object *t : rthreads_live) if (t->u.thread.proc == p) mine.push_back(t);   /* (only we take them out) */
-            if (mine.empty()) { std::erase(rthreads_procs, p); break; }
+            for (tt_object *t : rthreads_live) {
+                if (t->u.thread.proc != p) continue;
+                any_live = true;
+                if (tt::try_vec_grow(mine, mine.size() + 1u)) mine.push_back(t);   /* (only we take them out) */
+            }
+            if (!any_live) { std::erase(rthreads_procs, p); break; }
         }
-        bool again = !told || !tt_proclist_watch_told(seen), left = false;
+        bool again = !told || !tt_proclist_watch_told(seen), left = mine.empty();
         for (tt_object *t : mine) {
             DWORD code = 0;
             if (!rthread_over(t, e, process_ended, &code, &again)) { left = true; continue; }
@@ -1855,7 +1869,9 @@ static bool rthread_watch(tt_object *t)
     if (read_pid_stat_times(p->u.process.pid, &ut, &kt, &cft, t->u.thread.tid)) tt_spawn_note_times(t, cft, kt, ut);
     const tt_exit_ref e = rthread_page(p);
     tt::ScopedLock l(rthreads_lock);
+    if (!tt::try_vec_grow(rthreads_live, rthreads_live.size() + 1u)) return false;
     if (std::find(rthreads_procs.begin(), rthreads_procs.end(), p) == rthreads_procs.end()) {
+        if (!tt::try_vec_grow(rthreads_procs, rthreads_procs.size() + 1u)) return false;
         __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
         pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&a, 128 << 10);
@@ -5929,7 +5945,7 @@ void job_sync_limits_locked(job *j, const job_facts &f)
     j->ws[0] = (ULONG_PTR)f.ws[0]; j->ws[1] = (ULONG_PTR)f.ws[1];
     j->proc_time = f.proc_time; j->job_time = f.job_time;
 }
-NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
+WINAPI NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
 {
     tt::Ref jr; job *j; DWORD jrights;
     if (NTSTATUS st = job_ref(jh, jr, &j, &jrights)) return st;
@@ -5966,7 +5982,7 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
     return st;
 }
 /* jh NULL: any job */
-NTSTATUS job_contains(HANDLE ph, HANDLE jh)
+WINAPI NTSTATUS job_contains(HANDLE ph, HANDLE jh)
 {
     tt::Ref jr; job *j = NULL; DWORD jrights;
     if (jh) {
@@ -6058,7 +6074,7 @@ NTSTATUS job_port_set(job *j, tt_object *port, ULONG_PTR key, bool far = false, 
     if (old) tt_object_release(old);
     return J_SUCCESS;
 }
-NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
+WINAPI NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
 {
     if (cls == 0 || cls > 47) return J_INVALID_PARAMETER;   /* past MaxJobObjectInfoClass */
 #if !TT_64
@@ -6293,7 +6309,7 @@ void job_facts_of(job *j, ULONG cls, job_facts *f, std::vector<ULONG_PTR> &pids)
             job_facts_locked(c, cls, 0, f, &pids);
     }
 }
-NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool probe_ret = true)
+WINAPI NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool probe_ret = true)
 {
     NTSTATUS pst = J_ACCESS_VIOLATION;
     if (probe_ret && ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
@@ -6479,7 +6495,7 @@ bool job_end(tt_object *jo, job *j, UINT code)
     tt_obj_unlock(jo);
     return self;
 }
-NTSTATUS job_terminate(HANDLE jh, UINT code)
+WINAPI NTSTATUS job_terminate(HANDLE jh, UINT code)
 {
     tt::Ref jr; job *j; DWORD jrights;
     if (NTSTATUS st = job_ref(jh, jr, &j, &jrights)) return st;
@@ -6517,7 +6533,7 @@ DWORD job_error(NTSTATUS st)
     default: return ERROR_INVALID_PARAMETER;
     }
 }
-BOOL job_bool(NTSTATUS st)
+WINAPI BOOL job_bool(NTSTATUS st)
 {
     if (st) {
         if (tt_thread_has_teb()) {
@@ -7274,11 +7290,7 @@ static_assert(offsetof(UP_RUPP_, RuntimeData) == (TT_64 ? 0xE0 : 0x88), "UP_RUPP
 static_assert(offsetof(UP_RUPP_, EnvironmentSize) == (TT_64 ? 0x3F0 : 0x290), "UP_RUPP.EnvironmentSize");
 static_assert(sizeof(UP_RUPP_) == (TT_64 ? 0x410 : 0x2A4), "UP_RUPP size");
 
-struct KeepLastError {
-    DWORD e;
-    KeepLastError() : e(tt_get_last_error()) {}
-    ~KeepLastError() { tt_set_last_error(e); }
-};
+using tt::KeepLastError;
 
 bool istarts_ascii(const ws &s, const char *p)
 {
