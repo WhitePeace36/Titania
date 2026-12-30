@@ -692,7 +692,7 @@ struct MfPerfEventDesc_ {
     ULONGLONG Keyword;
 };
 
-void mfperf_emit_etw(USHORT event_id)
+[[gnu::noinline]] void WINAPI mfperf_emit_etw(USHORT event_id)
 {
     ULONGLONG reg = __atomic_load_n(&g_mfperf_reg, __ATOMIC_ACQUIRE);
     if (!reg && !__atomic_load_n(&g_mfperf_tried, __ATOMIC_ACQUIRE)) {

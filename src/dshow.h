@@ -887,7 +887,7 @@ public:
     tt::IUnknown *controlling_unknown() { return outer_ ? outer_ : static_cast<IBaseFilter_ *>(this); }
     tt::IUnknown *inner_unknown() { return &inner_; }
     ULONG inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG inner_release();
+    ULONG WINAPI inner_release();
     virtual HRESULT inner_qi(const GUID &iid, void **out);
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override

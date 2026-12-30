@@ -1637,7 +1637,7 @@ BaseFilter::~BaseFilter()
     pthread_mutex_destroy(&cond_mu_);
     pthread_mutex_destroy(&sink_lock_);
 }
-ULONG BaseFilter::inner_release()
+ULONG WINAPI BaseFilter::inner_release()
 {
     LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
     if (!r) {

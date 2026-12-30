@@ -285,7 +285,7 @@ inline bool disp_name_is(std::string_view part, const std::u16string &name)
 }
 
 /* The first name is the member, the others are arguments of it. */
-inline HRESULT disp_get_ids(const DispTable &t, WCHAR **names, UINT n, DISPID *ids)
+inline HRESULT WINAPI disp_get_ids(const DispTable &t, WCHAR **names, UINT n, DISPID *ids)
 {
     if (!n) return S_OK;
     if (!tt_probe_write_array(ids, n, sizeof *ids) || !tt_probe_read_array(names, n, sizeof *names)) return E_POINTER;
@@ -307,8 +307,8 @@ inline HRESULT disp_get_ids(const DispTable &t, WCHAR **names, UINT n, DISPID *i
     return hr;
 }
 
-inline HRESULT disp_invoke(const DispTable &t, void *self, DISPID id, LCID lcid, WORD flags, DISPPARAMS *params,
-                           VARIANT *res, EXCEPINFO *ei, UINT *argerr)
+inline HRESULT WINAPI disp_invoke(const DispTable &t, void *self, DISPID id, LCID lcid, WORD flags, DISPPARAMS *params,
+                                  VARIANT *res, EXCEPINFO *ei, UINT *argerr)
 {
     if ((res && !tt_probe_write_obj(res)) || (ei && !tt_probe_write_obj(ei)) || (argerr && !tt_probe_write_obj(argerr))) return E_POINTER;
     if (ei) memset(ei, 0, sizeof *ei);

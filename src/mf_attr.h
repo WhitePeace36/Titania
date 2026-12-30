@@ -33,7 +33,7 @@ struct UnkBox {
     tt::IUnknown *p;
     explicit UnkBox(tt::IUnknown *u) : p(u) {}
     void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void unpin()
+    void WINAPI unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             tt::IUnknown *u = p;

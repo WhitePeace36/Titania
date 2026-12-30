@@ -132,7 +132,7 @@ HRESULT WINAPI TT_NOSP __attribute__((noinline)) d2d_qi_ms(tt::IUnknown *self, c
     }
     return S_OK;
 }
-void pin_release(tt::IUnknown *u)
+void WINAPI pin_release(tt::IUnknown *u)
 {
     if (!u) return;
     if (__builtin_expect(t_flock_factory != nullptr, 0)) {

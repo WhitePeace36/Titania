@@ -23083,3 +23083,18 @@ src/user32_hooks.cpp                  ^test_h46_p2_apc08_12_spn_1440\b
 src/wldap32.cpp                       ^test_h46_p2_apc08_12_spn_1440\b
 src/user32_input.cpp                  ^test_h46_p2_apc08_12_spn_1440\b
 tests/test_h46_p2_apc08_12_spn_1440.c ^test_h46_p2_apc08_12_spn_1440\b
+# test_h44_p1_prf03_winrt_1440: H44-PRF-03 WINAPI WinRT/IDispatch/FTM/MF/D2D1/DShow/WebServices/mfperf helpers
+include/winrt.h                       ^test_h44_p1_prf03_winrt_1440\b
+src/winrt.cpp                         ^test_h44_p1_prf03_winrt_1440\b
+src/util/disp_table.h                 ^test_h44_p1_prf03_winrt_1440\b
+src/com_server.h                      ^test_h44_p1_prf03_winrt_1440\b
+src/marshal.cpp                       ^test_h44_p1_prf03_winrt_1440\b
+src/mf_attr.h                         ^test_h44_p1_prf03_winrt_1440\b
+src/webservices.cpp                   ^test_h44_p1_prf03_winrt_1440\b
+src/webservices_internal.h            ^test_h44_p1_prf03_winrt_1440\b
+src/d2d1.h                            ^test_h44_p1_prf03_winrt_1440\b
+src/d2d1.cpp                          ^test_h44_p1_prf03_winrt_1440\b
+src/dshow.h                           ^test_h44_p1_prf03_winrt_1440\b
+src/dshow_base.cpp                    ^test_h44_p1_prf03_winrt_1440\b
+src/media_mv2_dlls.cpp                ^test_h44_p1_prf03_winrt_1440\b
+tests/test_h44_p1_prf03_winrt_1440.c  ^test_h44_p1_prf03_winrt_1440\b

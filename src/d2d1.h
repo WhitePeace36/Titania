@@ -387,7 +387,7 @@ bool polys_contain(const std::vector<Poly> &polys, bool nonzero, Pt p, float tol
 /* Reference-counted COM base with lock-free CAS try_addref() for safe live-map pinning. */
 struct Factory;
 extern __thread Factory *t_flock_factory;
-void pin_release(tt::IUnknown *u);
+void WINAPI pin_release(tt::IUnknown *u);
 
 struct QiScope {
     QiScope *prev;

@@ -36,11 +36,16 @@ struct IActivationFactory : IInspectable {
 } // namespace tt
 
 /* HSTRINGs through combase's own functions (any thread with a TEB) */
-HRESULT tt_hstring_create(const char16_t *s, HSTRING *out);
-const WCHAR *tt_hstring_buffer(HSTRING h, uint32_t *len);
-void tt_hstring_delete(HSTRING h);
-/* GetIids' CoTaskMemAlloc'd list */
-HRESULT tt_winrt_iids(ULONG *count, GUID **out, std::initializer_list<const GUID *> iids);
+HRESULT WINAPI tt_hstring_create(const char16_t *s, HSTRING *out);
+const WCHAR *WINAPI tt_hstring_buffer(HSTRING h, uint32_t *len);
+void WINAPI tt_hstring_delete(HSTRING h);
+/* GetIids' CoTaskMemAlloc'd list. Pointer + count (one IID by value): an initializer_list by value, or a one-element backing
+ * array, is an address-taken stack object (stack canary -> SysV __stack_chk_fail -> XMM6-15 spills in every GetIids); a
+ * longer constant list's array lives in .rodata. */
+HRESULT WINAPI tt_winrt_iids_n(ULONG *count, GUID **out, const GUID *const *iids, size_t n);
+HRESULT WINAPI tt_winrt_iid1(ULONG *count, GUID **out, const GUID *iid);
+__attribute__((always_inline)) inline HRESULT tt_winrt_iids(ULONG *count, GUID **out, std::initializer_list<const GUID *> iids)
+{ return iids.size() == 1 ? tt_winrt_iid1(count, out, *iids.begin()) : tt_winrt_iids_n(count, out, iids.begin(), iids.size()); }
 
 typedef HRESULT (*tt_winrt_factory)(const GUID &iid, void **out);
 struct tt_winrt_class { const char16_t *name; tt_winrt_factory get; tt_winrt_class *next; };

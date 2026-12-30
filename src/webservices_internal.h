@@ -1801,8 +1801,8 @@ constexpr uint32_t MAGIC_SECCTX  = 0x57535343u; /* WSSC */
 void ws_obj_register(void *ptr, uint32_t magic);
 bool ws_obj_valid(const void *ptr, uint32_t magic);
 bool ws_obj_unregister(void *ptr, uint32_t magic);
-bool ws_obj_acquire(const void *ptr, uint32_t magic);
-bool ws_obj_release(const void *ptr, uint32_t magic);
+bool WINAPI ws_obj_acquire(const void *ptr, uint32_t magic);
+bool WINAPI ws_obj_release(const void *ptr, uint32_t magic);
 bool ws_obj_begin_free(const void *ptr, uint32_t magic, bool *destroyNow);
 bool ws_heap_add_xmlbuf(WS_HEAP *heap, WS_XML_BUFFER *buf);
 

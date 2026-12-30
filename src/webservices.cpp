@@ -282,7 +282,7 @@ bool ws_obj_unregister(void *ptr, uint32_t magic) {
 static void destroy_heap(WS_HEAP *heap);
 static void destroy_error(WS_ERROR *error);
 
-bool ws_obj_acquire(const void *ptr, uint32_t magic) {
+bool WINAPI ws_obj_acquire(const void *ptr, uint32_t magic) {
     if (!ptr) return false;
     tt::ScopedLock l(g_ws_obj_lock);
     auto it = g_ws_objs.find(ptr);
@@ -291,7 +291,7 @@ bool ws_obj_acquire(const void *ptr, uint32_t magic) {
     return true;
 }
 
-bool ws_obj_release(const void *ptr, uint32_t magic) {
+bool WINAPI ws_obj_release(const void *ptr, uint32_t magic) {
     if (!ptr) return false;
     tt::ScopedLock l(g_ws_obj_lock);
     auto it = g_ws_objs.find(ptr);

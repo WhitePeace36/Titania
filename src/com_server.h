@@ -6,7 +6,7 @@ HRESULT tt_dll_get_class_object(const GUID *clsid, const GUID *iid, void **out);
 HRESULT tt_co_create_inproc(const GUID &clsid, const GUID &iid, void **out);   /* also where Windows loads the server itself (MFT activation) */
 /* Reusable FTM tear-off QueryInterface helper (marshal.cpp): handles IID_IMarshal / IID_IMarshal2
  * (and IID_IAgileObject when with_agile is true) while preserving outer's canonical IUnknown identity. */
-HRESULT tt_com_qi_ftm(tt::IUnknown *outer, const GUID &iid, void **out, bool with_agile = false);
+HRESULT WINAPI tt_com_qi_ftm(tt::IUnknown *outer, const GUID &iid, void **out, bool with_agile = false);
 /* Wraps an STA-only object activated from an MTA thread in InprocProxyManager (marshal.cpp). */
 HRESULT tt_marshal_wrap_sta_proxy(tt::IUnknown *obj, const GUID &iid, void **out);
 /* Marshals/unmarshals an in-process object from `src_apt` into the calling apartment (marshal.cpp). */

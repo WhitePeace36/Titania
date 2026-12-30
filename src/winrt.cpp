@@ -48,7 +48,7 @@ struct tt_hstr_hdr_ {
 };
 static_assert(offsetof(tt_hstr_hdr_, buf) == 16 && sizeof(tt_hstr_hdr_) == (TT_64 ? 24 : 20), "HSTRING header layout");
 
-HRESULT tt_hstring_create(const char16_t *s, HSTRING *out)
+HRESULT WINAPI tt_hstring_create(const char16_t *s, HSTRING *out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
@@ -56,7 +56,7 @@ HRESULT tt_hstring_create(const char16_t *s, HSTRING *out)
     while (s[n]) n++;
     return api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString")((const WCHAR *)s, (uint32_t)n, out);
 }
-const WCHAR *tt_hstring_buffer(HSTRING h, uint32_t *len)
+const WCHAR *WINAPI tt_hstring_buffer(HSTRING h, uint32_t *len)
 {
     static const WCHAR empty_w[1] = { 0 };
     if (len && !tt_mem_writable(len, sizeof *len)) return nullptr;
@@ -86,22 +86,22 @@ const WCHAR *tt_hstring_buffer(HSTRING h, uint32_t *len)
     if (len) *len = hdr.len;
     return hdr.buf;
 }
-void tt_hstring_delete(HSTRING h) { if (h) api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(h); }
+void WINAPI tt_hstring_delete(HSTRING h) { if (h) api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(h); }
 
-HRESULT tt_winrt_iids(ULONG *count, GUID **out, std::initializer_list<const GUID *> iids)
+HRESULT WINAPI tt_winrt_iids_n(ULONG *count, GUID **out, const GUID *const *iids, size_t n)
 {
     if (!count || !out || !tt_mem_writable(count, sizeof *count) || !tt_mem_writable(out, sizeof *out))
         return E_POINTER;
     *count = 0;
     *out = nullptr;
-    GUID *g = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID) * (iids.size() ? iids.size() : 1));
+    GUID *g = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID) * (n ? n : 1));
     if (!g) return E_OUTOFMEMORY;
-    ULONG n = 0;
-    for (const GUID *i : iids) g[n++] = *i;
-    *count = n;
+    for (size_t i = 0; i < n; i++) g[i] = *iids[i];
+    *count = (ULONG)n;
     *out = g;
     return S_OK;
 }
+HRESULT WINAPI tt_winrt_iid1(ULONG *count, GUID **out, const GUID *iid) { return tt_winrt_iids_n(count, out, &iid, 1); }
 
 static tt_winrt_class *find_class_u16(const char16_t *s, uint32_t len)
 {

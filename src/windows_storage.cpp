@@ -189,12 +189,6 @@ static std::u16string ws_content_type_for_path(const std::u16string &path)
     return u"application/octet-stream";
 }
 
-static HRESULT ws_get_iids(ULONG *c, GUID **iids, std::initializer_list<const GUID *> list)
-{
-    if (!c || !tt_mem_writable(c, sizeof(*c)) || !iids || !tt_mem_writable(iids, sizeof(*iids))) return E_POINTER;
-    return tt_winrt_iids(c, iids, list);
-}
-
 static HRESULT ws_get_trust_level(int *l)
 {
     int z = 0;
@@ -211,12 +205,12 @@ static HRESULT ws_get_trust_level(int *l)
     HRESULT WINAPI GetTrustLevel(int *l) override { return (owner)->GetTrustLevel(l); }
 
 #define WS_INSPECTABLE_METHODS(cls_expr, ...) \
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { __VA_ARGS__ }); } \
+    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { __VA_ARGS__ }); } \
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create((cls_expr), n); } \
     HRESULT WINAPI GetTrustLevel(int *l) override { return ws_get_trust_level(l); }
 
 #define WS_FACTORY_INSPECTABLE_METHODS(...) \
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { __VA_ARGS__ }); } \
+    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { __VA_ARGS__ }); } \
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); } \
     HRESULT WINAPI GetTrustLevel(int *l) override { return ws_get_trust_level(l); }
 
@@ -2636,8 +2630,8 @@ struct StorageItemObj final : IStorageItem_ws {
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
     {
-        if (is_folder) return ws_get_iids(c, iids, { &IID_IStorageFolder_ws, &IID_IStorageItem_ });
-        return ws_get_iids(c, iids, { &IID_IStorageFile_ws, &IID_IStorageItem_ });
+        if (is_folder) return tt_winrt_iids(c, iids, { &IID_IStorageFolder_ws, &IID_IStorageItem_ });
+        return tt_winrt_iids(c, iids, { &IID_IStorageFile_ws, &IID_IStorageItem_ });
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
     {

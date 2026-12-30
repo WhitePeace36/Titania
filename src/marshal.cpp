@@ -3587,7 +3587,7 @@ HRESULT unmarshaller(const GUID &clsid, IMarshal_ **out)
 
 TT_COM_CLASS(InProcFreeMarshaler, CLSID_InProcFreeMarshaler_, create_ftm)
 
-HRESULT tt_com_qi_ftm(tt::IUnknown *outer, const GUID &iid, void **out, bool with_agile)
+HRESULT WINAPI tt_com_qi_ftm(tt::IUnknown *outer, const GUID &iid, void **out, bool with_agile)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
