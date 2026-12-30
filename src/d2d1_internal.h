@@ -15,6 +15,7 @@
 #include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
@@ -741,6 +742,7 @@ struct ID2D1Factory7 : ID2D1Factory6 { virtual HRESULT WINAPI CreateDevice6(tt::
 struct ID2D1Factory8 : ID2D1Factory7 { virtual HRESULT WINAPI CreateDevice7(tt::IUnknown *dxgi_device, ID2D1Device7 **out) = 0; };
 struct InternalD3dSlot;
 struct Factory final : tt::Com<Factory, ID2D1Factory8> {
+    LONG own_refs_ = 1;
     bool mt;
     pthread_mutex_t lock;
     InternalD3dSlot *d3d_slot = nullptr;   /* refcounted shared internal D3D11 device of HWND/DC/WIC targets */
@@ -762,6 +764,14 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
         pthread_mutexattr_destroy(&a);
     }
     ~Factory();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     HRESULT WINAPI ReloadSystemMetrics() override { return S_OK; }
     void WINAPI GetDesktopDpi(FLOAT *x, FLOAT *y) override;
@@ -1681,13 +1691,34 @@ struct Layer final : Com<Layer, ID2D1Layer> {
 static inline bool d2d_poke_ptr(void *dst, void *val) { return d2d_poke_ptr_ms(dst, val); }
 
 struct StateBlock final : Com<StateBlock, ID2D1DrawingStateBlock1> {
+    LONG own_refs_ = 1;
     Factory *factory;
     D2D1_DRAWING_STATE_DESCRIPTION1 d = { 0, 0, 0, 0, IDENTITY, 0, 0 };
     tt::ComBox<IDWriteRenderingParams> params;
     explicit StateBlock(Factory *f) : factory(f) { f->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1DrawingStateBlock1 *>(this), this, this, ObjKind::StateBlock); }
     void unpublish() { live_unreg(static_cast<ID2D1DrawingStateBlock1 *>(this)); }
-    ~StateBlock() { unpublish(); params.reset(); factory->Release(); }
+    ~StateBlock() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<StateBlock *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        if (self->params || self->factory) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *pn = self->params.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); pn->release(); }
+            if (Factory *f = self->factory) { self->factory = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); f->Release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1DrawingStateBlock, &IID_ID2D1DrawingStateBlock1 });

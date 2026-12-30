@@ -3750,8 +3750,78 @@ public:
     HRESULT WINAPI GetVideoService(HANDLE handle, const GUID &riid, void **service) override;
 };
 
-class EvrVideoPresenter final : public tt::AggCom<EvrVideoPresenter, IMFVideoPresenter_> {
+class EvrVideoPresenter final : public IMFVideoPresenter_ {
+    struct InnerUnk final : tt::IUnknown {
+        EvrVideoPresenter *self_;
+        explicit InnerUnk(EvrVideoPresenter *s) : self_(s) {}
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
+        {
+            GUID g{};
+            if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+            if (g == IID_IUnknown) {
+                self_->inner_addref();
+                return tt_com_qi_publish_ref(out, static_cast<tt::IUnknown *>(this), static_cast<tt::IUnknown *>(this));
+            }
+            return self_->inner_qi(g, out);
+        }
+        ULONG WINAPI TT_NOSP AddRef() override { return self_->inner_addref(); }
+        ULONG WINAPI TT_NOSP Release() override { return self_->inner_release(); }
+    };
+    LONG own_refs_ = 1;
+    tt::IUnknown *outer_ = nullptr;
+    InnerUnk inner_{ this };
 public:
+    void set_outer(tt::IUnknown *outer) { outer_ = outer; }
+    tt::IUnknown *outer() const { return outer_; }
+    tt::IUnknown *inner_unknown() { return &inner_; }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<EvrVideoPresenter *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->inner_dm_ || self->d3d9_mod_ || self->media_type_ || self->mixer_ || self->clock_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *dm = self->inner_dm_) { self->inner_dm_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); dm->unpin(); }
+            if (HMODULE mod = self->d3d9_mod_) {
+                self->d3d9_mod_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                static void *fl_slot;
+                auto pFreeLib = (BOOL (WINAPI *)(HMODULE))tt_cached_builtin(&fl_slot, "kernel32", "FreeLibrary");
+                if (pFreeLib) { tt::AppCall app; pFreeLib(mod); }
+            }
+            if (auto *mt = self->media_type_) { self->media_type_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); mt->unpin(); }
+            if (auto *mx = self->mixer_) { self->mixer_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); mx->unpin(); }
+            if (auto *ck = self->clock_) { self->clock_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(ck); }
+            retry.end();
+        }
+        delete self;
+    }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(EvrVideoPresenter *self) { destroy(self); }
+    ULONG __attribute__((always_inline)) inner_addref() { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG __attribute__((always_inline)) inner_release()
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        return (ULONG)r;
+    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
+    {
+        if (tt::IUnknown *o = outer_) return tt_com_outer_qi(o, tt_refiid_ptr(iid), out);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        return inner_qi(g, out);
+    }
+    ULONG WINAPI TT_NOSP AddRef() override
+    {
+        if (tt::IUnknown *o = outer_; __builtin_expect(o != nullptr, 0))
+            return agg_addref_outer_ms(o);
+        return inner_addref();
+    }
+    ULONG WINAPI TT_NOSP Release() override
+    {
+        if (tt::IUnknown *o = outer_; __builtin_expect(o != nullptr, 0))
+            return agg_release_outer_ms(o);
+        return inner_release();
+    }
     MfLock lock_;
     PresenterDeviceId dev_id_{ this };
     PresenterDisplay display_{ this };
@@ -3833,18 +3903,7 @@ public:
         }
     }
 
-    __attribute__((noinline, cold)) ~EvrVideoPresenter()
-    {
-        if (inner_dm_) inner_dm_->unpin();
-        if (d3d9_mod_) {
-            static void *fl_slot;
-            auto pFreeLib = (BOOL (WINAPI *)(HMODULE))tt_cached_builtin(&fl_slot, "kernel32", "FreeLibrary");
-            if (pFreeLib) { tt::AppCall app; pFreeLib(d3d9_mod_); }
-        }
-        if (media_type_) media_type_->unpin();
-        if (mixer_) mixer_->unpin();
-        if (clock_) tt::com_release_safe(clock_);
-    }
+    ~EvrVideoPresenter() = default;
     __attribute__((always_inline)) EvrComBox<IDirect3DDeviceManager9_evr> *ensure_dm()
     {
         {
@@ -3994,7 +4053,9 @@ public:
         if (guid_eq(g, IID_IMFQualityAdvise_evr)) return ret(&quality_advise_);
         if (guid_eq(g, IID_IMFQualityAdviseLimits_evr)) return ret(&quality_limits_);
         if (guid_eq(g, IID_IDirect3DDeviceManager9_evr)) return ret(&d3d_mgr_);
-        return qi(g, out, { &IID_IMFClockStateSink, &IID_IMFVideoPresenter_ });
+        if ((!outer() && guid_eq(g, IID_IUnknown)) || guid_eq(g, IID_IMFClockStateSink) || guid_eq(g, IID_IMFVideoPresenter_))
+            return ret(static_cast<IMFVideoPresenter_ *>(this));
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI TT_NOSP OnClockStart(LONGLONG, LONGLONG) override { MfGuard l(lock_); clock_state_ = MFCLOCK_STATE_RUNNING; return S_OK; }
     HRESULT WINAPI TT_NOSP OnClockStop(LONGLONG) override { MfGuard l(lock_); clock_state_ = MFCLOCK_STATE_STOPPED; return S_OK; }

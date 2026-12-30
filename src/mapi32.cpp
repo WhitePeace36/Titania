@@ -2025,6 +2025,28 @@ struct MapiMemoryStream final : IStream_ {
         return hr;
     }
 
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) {
+        auto *self = static_cast<MapiMemoryStream *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->rtf_backing_) {
+            tt::UnwindUndo retry(self, destroy);
+            RtfFlushCtx *flush_ctx = nullptr;
+            tt::ComBoxNode<IStream_> *back_node = nullptr;
+            if (self->rtf_dirty_) {
+                self->rtf_dirty_ = false;
+                flush_ctx = new (std::nothrow) RtfFlushCtx{ std::move(self->data_), std::move(self->rtf_backing_) };
+                if (!flush_ctx) back_node = self->rtf_backing_.detach();
+            } else {
+                back_node = self->rtf_backing_.detach();
+            }
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (flush_ctx) (void)flush_rtf_ctx(flush_ctx);
+            else if (back_node) back_node->release();
+            retry.end();
+        }
+        delete self;
+    }
+
     ~MapiMemoryStream() {
         if (fd_ >= 0) close(fd_);
         if (delete_on_close_ && !path_.empty()) unlink(path_.c_str());
@@ -2047,23 +2069,7 @@ struct MapiMemoryStream final : IStream_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD({
-            /* Move guest RTF backing out and destroy `this` before running any guest COM calls
-             * so SEH/longjmp unwinds in Seek/Write/SetSize/Release never leak `this` or `mu_`. */
-            RtfFlushCtx *flush_ctx = nullptr;
-            tt::ComBox<IStream_> drop_back;
-            if (rtf_backing_) {
-                if (rtf_dirty_) {
-                    flush_ctx = new (std::nothrow) RtfFlushCtx{ std::move(data_), std::move(rtf_backing_) };
-                    if (!flush_ctx) drop_back = std::move(rtf_backing_);
-                } else {
-                    drop_back = std::move(rtf_backing_);
-                }
-            }
-            delete this;
-            if (flush_ctx) (void)flush_rtf_ctx(flush_ctx);
-            else drop_back.reset();
-        });
+        if (r == 0) TT_COM_COLD(destroy(this));
         return r;
     }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
@@ -2442,6 +2448,18 @@ struct MapiProgressWrapper final : IMAPIProgress_ {
     ULONG flags_, min_, max_;
     MapiProgressWrapper(ULONG fl, tt::ComBox<IMAPIProgress_> in, ULONG mn, ULONG mx)
         : inner_(std::move(in)), flags_(fl), min_(mn), max_(mx) {}
+    ~MapiProgressWrapper() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) {
+        auto *self = static_cast<MapiProgressWrapper *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (auto *n = self->inner_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy);
+            n->release();
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
         *ppv = nullptr;
@@ -2456,7 +2474,7 @@ struct MapiProgressWrapper final : IMAPIProgress_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return r;
     }
     HRESULT WINAPI Progress(ULONG v, ULONG c, ULONG t) override {
@@ -2485,6 +2503,18 @@ struct MapiAdviseSinkWrapper final : IMAPIAdviseSink_ {
     std::atomic<ULONG> ref_{1};
     tt::ComBox<IMAPIAdviseSink_> inner_;
     explicit MapiAdviseSinkWrapper(tt::ComBox<IMAPIAdviseSink_> in) : inner_(std::move(in)) {}
+    ~MapiAdviseSinkWrapper() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) {
+        auto *self = static_cast<MapiAdviseSinkWrapper *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (auto *n = self->inner_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy);
+            n->release();
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
         *ppv = nullptr;
@@ -2499,7 +2529,7 @@ struct MapiAdviseSinkWrapper final : IMAPIAdviseSink_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return r;
     }
     ULONG WINAPI OnNotify(ULONG c, void *n) override {
@@ -3966,6 +3996,7 @@ struct MapiTableViewImpl final : IMAPITable_ {
 
     MapiTableViewImpl(MapiTableDataImpl *owner, std::vector<ULONG> &&cols, PFN_CALLERRELEASE cb, ULONG data);
     ~MapiTableViewImpl();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
@@ -3981,18 +4012,7 @@ struct MapiTableViewImpl final : IMAPITable_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1) - 1;
-        if (r == 0) TT_COM_COLD({
-            PFN_CALLERRELEASE cb = rel_cb_;
-            ULONG data = rel_data_;
-            MapiTableDataImpl *ow = owner_;
-            if (cb && tt_code_callable((const void *)cb)) {
-                ref_.store(1, std::memory_order_release); /* pin across guest callback */
-                tt::UnwindUndo undo(this, [](void *p) { delete static_cast<MapiTableViewImpl *>(p); });
-                { tt::AppCall app; cb(data, ow, static_cast<IMAPITable_ *>(this)); }
-                undo.end();
-            }
-            delete this;
-        });
+        if (r == 0) TT_COM_COLD(destroy(this));
         return r;
     }
     HRESULT WINAPI GetLastError(HRESULT hRes, ULONG, void **lppErr) override {
@@ -4415,8 +4435,39 @@ struct MapiTableDataImpl final : ITableData_ {
 MapiTableViewImpl::MapiTableViewImpl(MapiTableDataImpl *owner, std::vector<ULONG> &&cols, PFN_CALLERRELEASE cb, ULONG data)
     : owner_(owner), rel_cb_(cb), rel_data_(data), cols_(std::move(cols)) { if (owner_) owner_->AddRef(); }
 MapiTableViewImpl::~MapiTableViewImpl() {
-    if (owner_) owner_->Release();
     pthread_mutex_destroy(&mu_);
+}
+[[gnu::noinline, gnu::cold]] void MapiTableViewImpl::destroy(void *p) {
+    auto *self = static_cast<MapiTableViewImpl *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (self->rel_cb_ || !self->sinks_.empty() || self->owner_) {
+        tt::UnwindUndo retry(self, destroy);
+        if (PFN_CALLERRELEASE cb = self->rel_cb_) {
+            self->rel_cb_ = nullptr;
+            ULONG data = self->rel_data_;
+            MapiTableDataImpl *ow = self->owner_;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (tt_code_callable((const void *)cb)) {
+                self->ref_.store(1, std::memory_order_release); /* pin across guest callback */
+                tt::AppCall app;
+                cb(data, ow, static_cast<IMAPITable_ *>(self));
+            }
+        }
+        while (!self->sinks_.empty()) {
+            auto it = self->sinks_.begin();
+            auto *n = it->second.detach();
+            self->sinks_.erase(it);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        if (MapiTableDataImpl *ow = self->owner_) {
+            self->owner_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            ow->Release();
+        }
+        retry.end();
+    }
+    delete self;
 }
 HRESULT WINAPI MapiTableViewImpl::GetRowCount(ULONG, ULONG *lpCount) {
     if (!lpCount || !tt_mem_writable(lpCount, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER;
@@ -4669,20 +4720,26 @@ struct IMsgOnIStgImpl final : IMessage_ {
         }
         return E_NOINTERFACE;
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) {
+        auto *self = static_cast<IMsgOnIStgImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (PFN_MSGCALLRELEASE cb = self->rel_cb_) {
+            self->rel_cb_ = nullptr;
+            ULONG cd = self->caller_data_;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (tt_code_callable((const void *)cb)) {
+                self->ref_.store(1, std::memory_order_release);
+                tt::UnwindUndo retry(self, destroy);
+                { tt::AppCall app; cb(cd, static_cast<IMessage_ *>(self)); }
+                retry.end();
+            }
+        }
+        delete self;
+    }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1) - 1;
-        if (r == 0) TT_COM_COLD({
-            PFN_MSGCALLRELEASE cb = rel_cb_;
-            ULONG cd = caller_data_;
-            if (cb && tt_code_callable((const void *)cb)) {
-                ref_.store(1, std::memory_order_release);
-                tt::UnwindUndo undo(this, [](void *p) { delete static_cast<IMsgOnIStgImpl *>(p); });
-                { tt::AppCall app; cb(cd, static_cast<IMessage_ *>(this)); }
-                undo.end();
-            }
-            delete this;
-        });
+        if (r == 0) TT_COM_COLD(destroy(this));
         return r;
     }
     /* IMAPIProp delegation (slots 3..13) */
@@ -4813,6 +4870,17 @@ struct MapiTnefImpl final : ITnef_ {
     MapiTnefImpl(tt::ComBox<IStream_> s, tt::ComBox<IMAPIProp_> m, ULONG fl, WORD k)
         : stream_(std::move(s)), msg_(std::move(m)), flags_(fl), key_(k) {}
     ~MapiTnefImpl() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) {
+        auto *self = static_cast<MapiTnefImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->stream_ || self->msg_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *sn = self->stream_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); sn->release(); }
+            if (auto *mn = self->msg_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); mn->release(); }
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
         *ppv = nullptr;
@@ -4827,7 +4895,7 @@ struct MapiTnefImpl final : ITnef_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return r;
     }
     HRESULT WINAPI AddProps(ULONG, ULONG, LPVOID, SPropTagArray *lpPropList) override {

@@ -22,6 +22,7 @@
 #include "com_server.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -598,6 +599,7 @@ struct Event { LONG code; LONG_PTR p1, p2; };
 struct RenderResult { int ok = 0, failed = 0, failed_audio = 0, failed_video = 0; bool unsupported = false; };
 
 class EnumFilters final : public tt::Com<EnumFilters, IEnumFilters_> {
+    LONG own_refs_ = 1;
     Graph *g_;
     std::vector<FilterBox *> f_;
     LONG ver_;
@@ -609,7 +611,15 @@ class EnumFilters final : public tt::Com<EnumFilters, IEnumFilters_> {
     }
 public:
     EnumFilters(Graph *g, std::vector<FilterBox *> boxes, LONG ver, size_t pos);
-    ~EnumFilters();
+    ~EnumFilters() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumFilters }); }
     HRESULT WINAPI Next(ULONG n, IBaseFilter_ **out, ULONG *got) override;
     HRESULT WINAPI Skip(ULONG n) override;
@@ -707,8 +717,54 @@ public:
     }
 };
 
-class Graph final : public tt::AggCom<Graph, IFilterGraph2_> {
+class Graph final : public IFilterGraph2_ {
+    struct InnerUnk final : tt::IUnknown {
+        Graph *self_;
+        explicit InnerUnk(Graph *s) : self_(s) {}
+        HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
+        {
+            GUID g{};
+            if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+            if (g == IID_IUnknown) {
+                self_->inner_addref();
+                return tt_com_qi_publish_ref(out, static_cast<tt::IUnknown *>(this), static_cast<tt::IUnknown *>(this));
+            }
+            return self_->inner_qi(g, out);
+        }
+        ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return self_->inner_addref(); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return self_->inner_release(); }
+    };
+    LONG own_refs_ = 1;
+    tt::IUnknown *outer_ = nullptr;
+    InnerUnk inner_{ this };
+    bool destroying_ = false;
+    bool run_cancelled_ = false;
+    size_t disconnect_idx_ = 0;
 public:
+    void set_outer(tt::IUnknown *outer) { outer_ = outer; }
+    tt::IUnknown *outer() const { return outer_; }
+    tt::IUnknown *controlling_unknown() { return outer_ ? outer_ : static_cast<IFilterGraph2_ *>(this); }
+    tt::IUnknown *inner_unknown() { return &inner_; }
+    ULONG __attribute__((always_inline)) inner_addref() { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG __attribute__((always_inline)) inner_release()
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
+    HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
+    {
+        if (tt::IUnknown *o = outer_) return tt_com_outer_qi(o, tt_refiid_ptr(iid), out);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        return inner_qi(g, out);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override
+    {
+        if (tt::IUnknown *o = outer_; __builtin_expect(o != nullptr, 0))
+            return (ULONG)TT_COLD_CALL(tt::com_agg_cold<>::addref, o, 0);
+        return inner_addref();
+    }
     /* Recursive, and program code runs under it in places, so no no-suspend region: taken with tt::CallLock, or tt::UnwindLock
      * where the program is called (bug: a thread ended in Run or Pause left it locked for ever) */
     pthread_mutex_t lock_;
@@ -888,7 +944,8 @@ public:
             }
             if (drop) inner_release();   /* caller holds >= 1 ref, so this never reaches 0 */
         }
-        if (outer() || !in_sent_message()) return AggCom::Release();
+        if (tt::IUnknown *o = outer_) return tt::com_agg_cold<>::release(o);
+        if (!in_sent_message()) return inner_release();
         bool worker;
         {
             tt::ScopedLock al(async_lock_);
@@ -909,24 +966,34 @@ public:
         w32_load();
         ev_handle_ = w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
-    ~Graph()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        inner_addref();   /* a filter's AddRef and Release on the graph from here on do not reach 0 again (bug: it was deleted twice) */
-        HANDLE t;
+        auto *self = static_cast<Graph *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->destroying_) {
+            self->destroying_ = true;
+            self->inner_addref(); /* a filter's AddRef and Release on the graph from here on do not reach 0 again */
+        }
+        tt::UnwindUndo retry(self, destroy);
+        if (!self->run_cancelled_) {
+            self->run_cancelled_ = true;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            self->cancel_run(State_Stopped);
+            self->wait_starts();
+        }
+        HANDLE t = nullptr;
         AsyncGate *gate = nullptr;
-        cancel_run(State_Stopped);
-        wait_starts();
         {
-            tt::CallLock l(&lock_);
+            tt::CallLock l(&self->lock_);
             {
-                tt::ScopedLock al(async_lock_);
-                async_quit_ = true;
-                pthread_cond_broadcast(&async_cond_);
+                tt::ScopedLock al(self->async_lock_);
+                self->async_quit_ = true;
+                pthread_cond_broadcast(&self->async_cond_);
             }
-            t = async_thread_;
-            async_thread_ = nullptr;
-            gate = async_gate_;
-            async_gate_ = nullptr;
+            t = self->async_thread_;
+            self->async_thread_ = nullptr;
+            gate = self->async_gate_;
+            self->async_gate_ = nullptr;
         }
         thread_join(t);
         if (gate) {
@@ -934,30 +1001,71 @@ public:
                 tt::ScopedLock gl(gate->mu);
                 if (gate->g && !gate->cleaned) {
                     gate->cleaned = true;
-                    cleanup_dead_worker_locked();
+                    self->cleanup_dead_worker_locked();
                 }
                 gate->g = nullptr;
             }
             gate->drop();
         }
-        drain_abandoned_boxes();
-        if (state_ != State_Stopped) { stop_filters(); set_state(State_Stopped); }
-        { tt::ScopedLock el(ev_lock_); pthread_cond_broadcast(&ev_cond_); }
-        /* break connections on both sides first: external filters may hold refs on our pins */
-        std::vector<Entry> snap = std::move(filters_);
-        filters_.clear();
-        for (auto &e : snap) disconnect_all(e.f);
-        for (auto &e : snap) {
-            e.f->SetSyncSource(nullptr);
-            e.f->JoinFilterGraph(nullptr, nullptr);
-            if (e.seek) e.seek->unpin();
-            if (e.box) e.box->unpin();
+        for (;;) {
+            FilterBox *b = nullptr;
+            {
+                tt::ScopedLock al(self->async_lock_);
+                if (!self->abandoned_boxes_.empty()) {
+                    b = self->abandoned_boxes_.back();
+                    self->abandoned_boxes_.pop_back();
+                } else if (self->async_dead_ && !self->worker_boxes_.empty()) {
+                    b = self->worker_boxes_.back();
+                    self->worker_boxes_.pop_back();
+                }
+            }
+            if (!b) break;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            b->unpin();
         }
-        for (auto *cb : cached_filters_) if (cb) cb->unpin();
-        cached_filters_.clear();
-        if (mapper_unk_) mapper_unk_->Release();
-        if (site_) site_->unpin();
-        if (clock_) clock_->unpin();
+        if (self->state_ != State_Stopped) {
+            self->state_ = State_Stopped;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            self->stop_filters();
+            self->set_state(State_Stopped);
+        }
+        { tt::ScopedLock el(self->ev_lock_); pthread_cond_broadcast(&self->ev_cond_); }
+        /* break connections on both sides first: external filters may hold refs on our pins */
+        while (self->disconnect_idx_ < self->filters_.size()) {
+            IBaseFilter_ *f = self->filters_[self->disconnect_idx_++].f;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (f) self->disconnect_all(f);
+        }
+        while (!self->filters_.empty()) {
+            Entry &e = self->filters_.back();
+            if (!(e.flags & 0x100u)) {
+                e.flags |= 0x100u;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (e.f) e.f->SetSyncSource(nullptr);
+            }
+            if (!(e.flags & 0x200u)) {
+                e.flags |= 0x200u;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (e.f) e.f->JoinFilterGraph(nullptr, nullptr);
+            }
+            if (ComBoxQ *sk = e.seek) { e.seek = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); sk->unpin(); }
+            if (FilterBox *bx = e.box) { e.box = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); bx->unpin(); }
+            self->filters_.pop_back();
+        }
+        while (!self->cached_filters_.empty()) {
+            FilterBox *cb = self->cached_filters_.back();
+            self->cached_filters_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (cb) cb->unpin();
+        }
+        if (tt::IUnknown *m = self->mapper_unk_) { self->mapper_unk_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(m); }
+        if (ComBoxQ *s = self->site_) { self->site_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); s->unpin(); }
+        if (ComBoxQ *c = self->clock_) { self->clock_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); c->unpin(); }
+        retry.end();
+        delete self;
+    }
+    ~Graph()
+    {
         if (ev_handle_) w32.CloseHandle(ev_handle_);
         pthread_cond_destroy(&async_cond_);
         pthread_mutex_destroy(&async_lock_);
@@ -3435,10 +3543,26 @@ EnumFilters::EnumFilters(Graph *g, std::vector<FilterBox *> boxes, LONG ver, siz
 {
     if (g_) g_->AddRef();
 }
-EnumFilters::~EnumFilters()
+[[gnu::noinline, gnu::cold]] void EnumFilters::destroy(void *p)
 {
-    drop_boxes(f_);
-    if (g_) g_->Release();
+    auto *self = static_cast<EnumFilters *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (!self->f_.empty() || self->g_) {
+        tt::UnwindUndo retry(self, destroy);
+        while (!self->f_.empty()) {
+            FilterBox *b = self->f_.back();
+            self->f_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (b) b->unpin();
+        }
+        if (Graph *g = self->g_) {
+            self->g_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            g->Release();
+        }
+        retry.end();
+    }
+    delete self;
 }
 HRESULT WINAPI EnumFilters::Next(ULONG n, IBaseFilter_ **out, ULONG *got)
 {
@@ -4520,10 +4644,34 @@ public:
 };
 
 class AMCollectionImpl final : public tt::Com<AMCollectionImpl, IAMCollection_q> {
+    LONG own_refs_ = 1;
     std::vector<tt::IUnknown *> items_;
 public:
     explicit AMCollectionImpl(std::vector<tt::IUnknown *> items) : items_(std::move(items)) {}
-    ~AMCollectionImpl() { for (auto *u : items_) if (u) u->Release(); }
+    ~AMCollectionImpl() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AMCollectionImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->items_.empty()) {
+                tt::IUnknown *u = self->items_.back();
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (u) tt::com_release_safe(u);
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAMCollection_q, &IID_IDispatch_ }); }
     DS_GRAPH_DISPATCH(IID_IAMCollection_q, IAMCollection_q, kAMCollectionTable)
     HRESULT WINAPI get_Count(LONG *c) override
@@ -4554,11 +4702,35 @@ public:
 };
 
 class CacheEnumFilters final : public tt::Com<CacheEnumFilters, IEnumFilters_> {
+    LONG own_refs_ = 1;
     std::vector<FilterBox *> f_;
     size_t pos_;
 public:
     CacheEnumFilters(std::vector<FilterBox *> boxes, size_t pos) : f_(std::move(boxes)), pos_(pos) {}
-    ~CacheEnumFilters() { for (auto *b : f_) if (b) b->unpin(); }
+    ~CacheEnumFilters() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<CacheEnumFilters *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->f_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->f_.empty()) {
+                FilterBox *b = self->f_.back();
+                self->f_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->unpin();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumFilters }); }
     HRESULT WINAPI Next(ULONG n, IBaseFilter_ **out, ULONG *got) override
     {

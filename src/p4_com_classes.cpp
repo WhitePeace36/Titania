@@ -4682,13 +4682,13 @@ class SingleCPCTearOff final : public IConnectionPointContainer_ {
             pthread_mutex_lock(&cpc_->mu_);
             DWORD ck = cpc_->next_cookie_++;
             if (ck == 0) ck = cpc_->next_cookie_++;
-            cpc_->sinks_.push_back({ ck, std::move(box) });
+            cpc_->sinks_.push_back({ ck, box.detach() });
             pthread_mutex_unlock(&cpc_->mu_);
             if (!p4_poke(pdwCookie, ck)) {
                 ComBox<IUnknown> rollback;
                 pthread_mutex_lock(&cpc_->mu_);
                 for (auto it = cpc_->sinks_.begin(); it != cpc_->sinks_.end(); ++it) {
-                    if (it->first == ck) { rollback = std::move(it->second); cpc_->sinks_.erase(it); break; }
+                    if (it->first == ck) { rollback = ComBox<IUnknown>(it->second); cpc_->sinks_.erase(it); break; }
                 }
                 pthread_mutex_unlock(&cpc_->mu_);
                 return E_POINTER;
@@ -4703,7 +4703,7 @@ class SingleCPCTearOff final : public IConnectionPointContainer_ {
             bool found = false;
             for (auto it = cpc_->sinks_.begin(); it != cpc_->sinks_.end(); ++it) {
                 if (it->first == dwCookie) {
-                    drop = std::move(it->second);
+                    drop = ComBox<IUnknown>(it->second);
                     cpc_->sinks_.erase(it);
                     found = true;
                     break;
@@ -4715,9 +4715,17 @@ class SingleCPCTearOff final : public IConnectionPointContainer_ {
         HRESULT WINAPI EnumConnections(IEnumConnections_ **ppEnum) override
         {
             if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
+            std::vector<std::pair<DWORD, ComBox<IUnknown>>> snap;
             pthread_mutex_lock(&cpc_->mu_);
-            auto snap = cpc_->sinks_;
+            bool ok = tt::try_vec_grow(snap, cpc_->sinks_.size());
+            if (ok) {
+                for (const auto &kv : cpc_->sinks_) {
+                    if (kv.second) kv.second->pin();
+                    snap.push_back({ kv.first, ComBox<IUnknown>(kv.second) });
+                }
+            }
             pthread_mutex_unlock(&cpc_->mu_);
+            if (!ok) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
             auto *o = new (std::nothrow) SingleEnumConnectionsObj(std::move(snap));
             if (!o) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
             *ppEnum = o;
@@ -4726,7 +4734,7 @@ class SingleCPCTearOff final : public IConnectionPointContainer_ {
     };
 
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<std::pair<DWORD, ComBox<IUnknown>>> sinks_;
+    std::vector<std::pair<DWORD, tt::ComBoxNode<IUnknown> *>> sinks_;
     DWORD next_cookie_ = 1;
     CPTearOff cp_{ this };
 public:
@@ -4736,7 +4744,7 @@ public:
     void drain_com()
     {
         while (!sinks_.empty()) {
-            auto *n = sinks_.back().second.detach();
+            auto *n = sinks_.back().second;
             sinks_.pop_back();
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (n) n->release();

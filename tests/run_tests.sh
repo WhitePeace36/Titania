@@ -10514,6 +10514,7 @@ run "test_h56_p0_av1_av2_av3_1440 (Hunt 56 P0/P1 H56-UNW-01 + AV-01/02/03/05 + A
 run "test_h56_p1_perf_dlk45_1440 (Hunt 56 P1 H56-PRF-02/03, H56-UNI-01, H56-DLK-04/05, H56-AV-04)" "TEST_H56_P1_PERF_DLK45_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h56_p1_perf_dlk45_1440.exe
 run "test_h56_p0_dlk1_dlk2_uaf1_1440 (Hunt 56 P0/P1 H56-DLK-02, H56-DLK-03, H56-UAF-01: km_flush/poll_proc/ORPC/MTA/shared-state at_end + RefClockStub)" "TEST_H56_P0_DLK1_DLK2_UAF1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h56_p0_dlk1_dlk2_uaf1_1440.exe
 run "test_h56_p1_prf5_crt_vec_1440 (Hunt 56 P1/P2: H56-PRF-05 CRT WINAPI + d2d1_effect TT_NOSP, H56-PRF-06 subsys WINAPI, H56-PRF-08 locked vector swap-pop/compaction)" "TEST_H56_P1_PRF5_CRT_VEC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h56_p1_prf5_crt_vec_1440.exe
+run "test_h56_p1_d3d10_com1_1440 (Hunt 56 P1: H56-PRF-01 d3d10 invalid_* WINAPI + H56-COM-01 chained-SEH destroy across 7 files)" "TEST_H56_P1_D3D10_COM1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h56_p1_d3d10_com1_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

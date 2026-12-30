@@ -87,6 +87,24 @@ struct HeapVecPin {
 
 template <typename T> static ComBox<T> adopt_com(T *p) { return ComBox<T>::adopt(p); }
 template <typename T> static ComBox<T> retain_com(T *p) { return ComBox<T>::retain(p); }
+template <typename T>
+static void drain_combox(ComBox<T> &b)
+{
+    if (auto *n = b.detach()) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        n->release();
+    }
+}
+template <typename T>
+static void drain_combox_vec(std::vector<ComBox<T>> &v)
+{
+    while (!v.empty()) {
+        auto *n = v.back().detach();
+        v.pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (n) n->release();
+    }
+}
 
 static HRESULT d3drm_qi_safe(tt::IUnknown *p, const GUID &iid, void **out)
 {
@@ -503,27 +521,35 @@ struct ObjState {
         if (!cb) return D3DRMERR_BADVALUE_;
         tt::ScopedLock l(mu);
         if (!tt::try_vec_grow(destroy_cbs, destroy_cbs.size() + 1)) return E_OUTOFMEMORY;
-        destroy_cbs.insert(destroy_cbs.begin(), { cb, ctx });
+        destroy_cbs.push_back({ cb, ctx });
         return D3DRM_OK_;
     }
     [[gnu::noinline]] HRESULT WINAPI del_destroy_cb(D3DRMOBJECTCALLBACK_ cb, void *ctx)
     {
         if (!cb) return D3DRMERR_BADVALUE_;
         tt::ScopedLock l(mu);
-        for (auto it = destroy_cbs.begin(); it != destroy_cbs.end(); ++it) {
-            if (it->cb == cb && it->ctx == ctx) { destroy_cbs.erase(it); break; }
+        for (size_t i = destroy_cbs.size(); i-- > 0;) {
+            if (destroy_cbs[i].cb == cb && destroy_cbs[i].ctx == ctx) {
+                destroy_cbs.erase(destroy_cbs.begin() + (ptrdiff_t)i);
+                break;
+            }
         }
         return D3DRM_OK_;
     }
-    void fire_destroy_cbs(void *iface)
+    bool has_destroy_cbs() const noexcept { return !destroy_cbs.empty(); }
+    void drain_destroy_cbs(void *iface)
     {
-        auto *cbs = new (std::nothrow) std::vector<DestroyCb>();
-        if (!cbs) return;
-        { tt::ScopedLock l(mu); cbs->swap(destroy_cbs); }
-        tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<DestroyCb> *>(p); });
-        for (auto &c : *cbs) if (tt_code_callable((const void *)c.cb)) { tt::AppCall app; c.cb(iface, c.ctx); }
-        cbs_undo.end();
-        delete cbs;
+        for (;;) {
+            DestroyCb c{};
+            {
+                tt::ScopedLock l(mu);
+                if (destroy_cbs.empty()) break;
+                c = destroy_cbs.back();
+                destroy_cbs.pop_back();
+            }
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (tt_code_callable((const void *)c.cb)) { tt::AppCall app; c.cb(iface, c.ctx); }
+        }
     }
     [[gnu::noinline]] HRESULT WINAPI set_name(const char *s)
     {
@@ -598,14 +624,16 @@ public:
         g_dll_objects.fetch_add(1, std::memory_order_relaxed);
     }
     const std::vector<tt::IUnknown *> &items() const { return items_; }
-    static void destroy(void *q)
+    [[gnu::noinline, gnu::cold]] static void destroy(void *q)
     {
         auto *self = static_cast<D3DRMArray *>(q);
-        if (!tt_unwind_ending && !self->items_.empty()) {
-            tt::UnwindUndo retry(self, destroy, false, true);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
             while (!self->items_.empty()) {
                 tt::IUnknown *p = self->items_.back();
                 self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 if (p) tt::com_release_safe(p);
             }
             retry.end();
@@ -707,15 +735,16 @@ public:
         g_dll_objects.fetch_add(1, std::memory_order_relaxed);
     }
     const std::vector<D3DRMPickEntry> &entries() const { return entries_; }
-    static void destroy(void *q)
+    [[gnu::noinline, gnu::cold]] static void destroy(void *q)
     {
         auto *self = static_cast<D3DRMPickedArray *>(q);
-        if (!tt_unwind_ending && !self->entries_.empty()) {
-            tt::UnwindUndo retry(self, destroy, false, true);
+        if (!self || tt_unwind_ending) return;
+        if (!self->entries_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
             while (!self->entries_.empty()) {
                 auto &e = self->entries_.back();
-                if (tt::IUnknown *v = e.visual) { e.visual = nullptr; tt::com_release_safe(v); }
-                if (tt::IUnknown *f = e.frame) { e.frame = nullptr; tt::com_release_safe(f); }
+                if (tt::IUnknown *v = e.visual) { e.visual = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(v); }
+                if (tt::IUnknown *f = e.frame) { e.frame = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(f); }
                 self->entries_.pop_back();
             }
             retry.end();
@@ -828,12 +857,23 @@ public:
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMMaterial *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->st_.has_destroy_cbs()) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(self);
+            retry.end();
+        }
+        delete self;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
     void inc_ref() { st_.ref.fetch_add(1, std::memory_order_relaxed); }
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *outer, const GUID &iid, void **out) override
@@ -914,6 +954,18 @@ class D3DRMLight final : public ID3DRMLight {
 public:
     D3DRMLight(DWORD t = 0, D3DCOLOR c = 0xffffffffu) : type_(t), color_(c) {}
     ~D3DRMLight() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMLight *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->st_.has_destroy_cbs() || self->enable_frame_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(self);
+            drain_combox(self->enable_frame_);
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -928,7 +980,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *outer, const GUID &iid, void **out) override
@@ -1163,21 +1215,34 @@ public:
 
     D3DRMTexture() { i2.t = this; i3.t = this; }
     ~D3DRMTexture() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMTexture *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            self->detach_creator_locked();
+        }
+        if (self->st_.has_destroy_cbs() || self->surface_ || self->owner_ref_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(&self->i2);
+            drain_combox(self->surface_);
+            if (tt::IUnknown *o = self->owner_ref_) {
+                self->owner_ref_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(o);
+            }
+            retry.end();
+        }
+        delete self;
+    }
     ULONG AddRef() { return addref(); }
     ULONG Release() { return release(); }
     ULONG addref() { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG release()
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD({
-            {
-                tt::ScopedLock l(g_d3drm_lock);
-                detach_creator_locked();
-            }
-            st_.fire_destroy_cbs(&i2);
-            if (owner_ref_) { owner_ref_->Release(); owner_ref_ = nullptr; }
-            delete this;
-        });
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT qi(const GUID &iid, void **out)
@@ -1552,6 +1617,19 @@ class D3DRMFace final : public ID3DRMFace2 {
     ComBox<tt::IUnknown> tex_, mat_;
 public:
     ~D3DRMFace() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMFace *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->st_.has_destroy_cbs() || self->tex_ || self->mat_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(self);
+            drain_combox(self->tex_);
+            drain_combox(self->mat_);
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -1567,7 +1645,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *outer, const GUID &iid, void **out) override
@@ -1795,6 +1873,23 @@ class D3DRMMesh final : public ID3DRMMesh {
     std::vector<Group> groups_;
 public:
     ~D3DRMMesh() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMMesh *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->st_.has_destroy_cbs() || !self->groups_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(self);
+            while (!self->groups_.empty()) {
+                auto &g = self->groups_.back();
+                drain_combox(g.mat);
+                drain_combox(g.tex);
+                self->groups_.pop_back();
+            }
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -1810,7 +1905,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *outer, const GUID &iid, void **out) override
@@ -2754,12 +2849,27 @@ public:
     static void untrack_builder(D3DRMMeshBuilder *b);
     static D3DRMMeshBuilder *from_unknown(tt::IUnknown *u);
 
-    ~D3DRMMeshBuilder()
+    ~D3DRMMeshBuilder() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        faces_.clear();
-        for (auto &lm : loaded_mats_) { if (lm.mat) lm.mat->Release(); if (lm.tex) lm.tex->dec(); }
-        if (tex_) tex_->dec();
-        if (mat_) mat_->dec();
+        auto *self = static_cast<D3DRMMeshBuilder *>(p);
+        if (!self || tt_unwind_ending) return;
+        { tt::ScopedLock l(g_d3drm_lock); untrack_builder(self); }
+        if (self->st_.has_destroy_cbs() || !self->faces_.empty() || !self->loaded_mats_.empty() || self->tex_ || self->mat_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(&self->i2);
+            drain_combox_vec(self->faces_);
+            while (!self->loaded_mats_.empty()) {
+                auto &lm = self->loaded_mats_.back();
+                if (D3DRMMaterial *m = lm.mat) { lm.mat = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); m->Release(); }
+                if (RefBox *t = lm.tex) { lm.tex = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); t->dec(); }
+                self->loaded_mats_.pop_back();
+            }
+            if (RefBox *t = self->tex_) { self->tex_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); t->dec(); }
+            if (RefBox *m = self->mat_) { self->mat_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); m->dec(); }
+            retry.end();
+        }
+        delete self;
     }
     ULONG AddRef() { return addref(); }
     ULONG Release() { return release(); }
@@ -2767,11 +2877,7 @@ public:
     ULONG release()
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD({
-            { tt::ScopedLock l(g_d3drm_lock); untrack_builder(this); }
-            st_.fire_destroy_cbs(&i2);
-            delete this;
-        });
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT qi(const GUID &iid, void **out)
@@ -4483,24 +4589,44 @@ public:
 
     D3DRMFrame() { mat_identity(xform_); i2.f = this; i3.f = this; track_frame(this); }
     ~D3DRMFrame() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMFrame *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            untrack_frame(self);
+            for (auto *c : self->children_) if (c) c->parent_ = nullptr;
+        }
+        if (self->st_.has_destroy_cbs() || !self->children_.empty() || !self->visuals_.empty() ||
+            !self->lights_.empty() || self->tex_ || self->mat_ || self->bg_depth_ || self->bg_img_ ||
+            self->mat_override_tex_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(&self->i2);
+            while (!self->children_.empty()) {
+                D3DRMFrame *c = self->children_.back();
+                self->children_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (c) c->release();
+            }
+            drain_combox_vec(self->visuals_);
+            drain_combox_vec(self->lights_);
+            drain_combox(self->tex_);
+            drain_combox(self->mat_);
+            drain_combox(self->bg_depth_);
+            drain_combox(self->bg_img_);
+            drain_combox(self->mat_override_tex_);
+            retry.end();
+        }
+        delete self;
+    }
     ULONG AddRef() { return addref(); }
     ULONG Release() { return release(); }
     ULONG addref() { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG release()
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD({
-            std::vector<D3DRMFrame *> drop_kids;
-            {
-                tt::ScopedLock l(g_d3drm_lock);
-                untrack_frame(this);
-                drop_kids.swap(children_);
-                for (auto *c : drop_kids) c->parent_ = nullptr;
-            }
-            st_.fire_destroy_cbs(&i2);
-            for (auto *c : drop_kids) c->release();
-            delete this;
-        });
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT qi(const GUID &iid, void **out)
@@ -6064,10 +6190,27 @@ public:
     ULONG AddRef() { return addref(); }
     ULONG Release() { return release(); }
     ULONG addref() { return (ULONG)ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *q)
+    {
+        auto *self = static_cast<D3DRM_D3DDevice1 *>(q);
+        if (!self || tt_unwind_ending) return;
+        if (self->surf_ || self->cur_vp_ || !self->vps_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            if (SurfHolder *s = self->surf_) {
+                self->surf_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                s->drop();
+            }
+            drain_combox(self->cur_vp_);
+            drain_combox_vec(self->vps_);
+            retry.end();
+        }
+        delete self;
+    }
     ULONG release()
     {
         LONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 
@@ -6261,7 +6404,6 @@ public:
     }
     ~D3DRM_D3DDevice1()
     {
-        if (surf_) surf_->drop();
         pthread_mutex_destroy(&mu_);
     }
 };
@@ -6588,28 +6730,37 @@ public:
 
     D3DRMDevice() { i3.d = this; iwin.d = this; track_device(this); }
     ~D3DRMDevice() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMDevice *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            untrack_device(self);
+            self->detach_viewports_locked();
+            self->detach_owner_locked();
+        }
+        if (self->st_.has_destroy_cbs() || self->d3d_dev_ || self->target_ ||
+            self->primary_ || self->ddraw_ || self->clipper_ || self->owner_ref_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(&self->i3);
+            if (D3DRM_D3DDevice1 *dd = self->d3d_dev_) { self->d3d_dev_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); dd->release(); }
+            drain_combox(self->target_);
+            if (tt::IUnknown *u = self->primary_) { self->primary_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(u); }
+            if (tt::IUnknown *u = self->ddraw_) { self->ddraw_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(u); }
+            if (tt::IUnknown *u = self->clipper_) { self->clipper_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(u); }
+            if (tt::IUnknown *u = self->owner_ref_) { self->owner_ref_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(u); }
+            retry.end();
+        }
+        delete self;
+    }
     ULONG AddRef() { return addref(); }
     ULONG Release() { return release(); }
     ULONG addref() { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG release()
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD({
-            {
-                tt::ScopedLock l(g_d3drm_lock);
-                untrack_device(this);
-                detach_viewports_locked();
-                detach_owner_locked();
-            }
-            st_.fire_destroy_cbs(&i3);
-            if (d3d_dev_) { d3d_dev_->release(); d3d_dev_ = nullptr; }
-            target_.reset();
-            if (primary_) { tt::com_release_safe(primary_); primary_ = nullptr; }
-            if (ddraw_) { tt::com_release_safe(ddraw_); ddraw_ = nullptr; }
-            if (clipper_) { tt::com_release_safe(clipper_); clipper_ = nullptr; }
-            if (owner_ref_) { tt::com_release_safe(owner_ref_); owner_ref_ = nullptr; }
-            delete this;
-        });
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT qi(const GUID &iid, void **out)
@@ -6732,11 +6883,23 @@ public:
         }
         return E_NOINTERFACE;
     }
+    ~D3DViewportImpl() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DViewportImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->lights_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            drain_combox_vec(self->lights_);
+            retry.end();
+        }
+        delete self;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override
     {
         LONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI Initialize(tt::IUnknown *) override { return S_OK; }
@@ -7584,24 +7747,35 @@ public:
 
     D3DRMViewport() { i1.v = this; i2.v = this; }
     ~D3DRMViewport() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMViewport *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            if (self->dev_obj_) {
+                auto &v = self->dev_obj_->viewports_;
+                v.erase(std::remove(v.begin(), v.end(), self), v.end());
+                self->dev_obj_ = nullptr;
+            }
+        }
+        if (self->st_.has_destroy_cbs() || self->d3d_vp_ || self->camera_ || self->device_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(&self->i1);
+            drain_combox(self->d3d_vp_);
+            drain_combox(self->camera_);
+            drain_combox(self->device_);
+            retry.end();
+        }
+        delete self;
+    }
     ULONG AddRef() { return addref(); }
     ULONG Release() { return release(); }
     ULONG addref() { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG release()
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD({
-            {
-                tt::ScopedLock l(g_d3drm_lock);
-                if (dev_obj_) {
-                    auto &v = dev_obj_->viewports_;
-                    v.erase(std::remove(v.begin(), v.end(), this), v.end());
-                    dev_obj_ = nullptr;
-                }
-            }
-            st_.fire_destroy_cbs(&i1);
-            delete this;
-        });
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT qi(const GUID &iid, void **out)
@@ -7689,11 +7863,22 @@ public:
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMWrap *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->st_.has_destroy_cbs()) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(self);
+            retry.end();
+        }
+        delete self;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
@@ -7744,6 +7929,18 @@ class D3DRMAnimation final : public ID3DRMAnimation2 {
     std::vector<D3DRMANIMATIONKEY_> keys_;
 public:
     ~D3DRMAnimation() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMAnimation *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->st_.has_destroy_cbs() || self->frame_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(self);
+            drain_combox(self->frame_);
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -7759,7 +7956,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
@@ -7900,6 +8097,18 @@ class D3DRMAnimationSet final : public ID3DRMAnimationSet2 {
     std::vector<ComBox<tt::IUnknown>> anims_;
 public:
     ~D3DRMAnimationSet() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMAnimationSet *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->st_.has_destroy_cbs() || !self->anims_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(self);
+            drain_combox_vec(self->anims_);
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -7915,7 +8124,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
@@ -8026,8 +8235,22 @@ public:
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
+    ~D3DRMShadow() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMShadow *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->st_.has_destroy_cbs() || self->visual_ || self->light_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(self);
+            drain_combox(self->visual_);
+            drain_combox(self->light_);
+            retry.end();
+        }
+        delete self;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
-    ULONG WINAPI Release() override { LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
     {
         if (o) return CLASS_E_NOAGGREGATION;
@@ -8161,8 +8384,19 @@ public:
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMProgressiveMesh *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->st_.has_destroy_cbs()) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(self);
+            retry.end();
+        }
+        delete self;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
-    ULONG WINAPI Release() override { LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
     {
         if (o) return CLASS_E_NOAGGREGATION;
@@ -8225,8 +8459,21 @@ public:
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
+    ~D3DRMClippedVisual() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMClippedVisual *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->st_.has_destroy_cbs() || self->visual_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(self);
+            drain_combox(self->visual_);
+            retry.end();
+        }
+        delete self;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
-    ULONG WINAPI Release() override { LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
     {
         if (o) return CLASS_E_NOAGGREGATION;
@@ -8352,11 +8599,22 @@ public:
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3DRMUserVisual *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->st_.has_destroy_cbs()) {
+            tt::UnwindUndo retry(self, destroy);
+            self->st_.drain_destroy_cbs(self);
+            retry.end();
+        }
+        delete self;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override

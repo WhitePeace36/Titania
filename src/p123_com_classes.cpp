@@ -21,6 +21,7 @@
 #include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/code_ptr.h"
 #include "util/unwind_undo.h"
@@ -4347,8 +4348,20 @@ public:
     XmlDocumentObj() : persist_(this), persist_moniker_(this), xml_error_(this), doc2_(this) {}
     ~XmlDocumentObj()
     {
-        if (cur_moniker_) cur_moniker_->drop();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<XmlDocumentObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (GuestRef<IUnknown> *m = self->cur_moniker_) {
+            self->cur_moniker_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy);
+            m->drop();
+            retry.end();
+        }
+        delete self;
     }
 
     void set_cur_moniker(IUnknown *mk)
@@ -4545,7 +4558,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) tt_com_delete_ms(this);
+        if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 
@@ -6284,7 +6297,21 @@ class DNWithBinaryObj final : public IADsDNWithBinary_ {
     std::u16string dn_;
 public:
     DNWithBinaryObj() { tt_VariantInit(&bin_); }
-    ~DNWithBinaryObj() { tt_VariantClear(&bin_); pthread_mutex_destroy(&mu_); }
+    ~DNWithBinaryObj() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DNWithBinaryObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->bin_.vt != VT_EMPTY) {
+            VARIANT v = self->bin_;
+            tt_VariantInit(&self->bin_);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy);
+            tt_VariantClear(&v);
+            retry.end();
+        }
+        delete self;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -6294,7 +6321,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) tt_com_delete_ms(this);
+        if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     static const DispNameEntry *dn_bin_names(size_t *n)
@@ -7385,8 +7412,24 @@ public:
     ADsNamespaceObj() : ads_(this) {}
     ~ADsNamespaceObj()
     {
-        for (auto &kv : props_) kv.second->drop();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ADsNamespaceObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->props_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->props_.empty()) {
+                auto it = self->props_.begin();
+                auto *b = it->second;
+                self->props_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->drop();
+            }
+            retry.end();
+        }
+        delete self;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -7406,7 +7449,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) tt_com_delete_ms(this);
+        if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override
@@ -7641,7 +7684,20 @@ class DfMarshalObj final : public IMarshal_p123 {
     CfTearOff cf_;
 public:
     explicit DfMarshalObj(IMarshal_p123 *inner) : inner_(inner), cf_(this) {}
-    ~DfMarshalObj() { if (inner_) inner_->Release(); }
+    ~DfMarshalObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DfMarshalObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (IMarshal_p123 *in = self->inner_) {
+            self->inner_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy);
+            tt::com_release_safe(in);
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -7658,7 +7714,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) tt_com_delete_ms(this); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override { return inner_->GetUnmarshalClass(iid, pv, ctx, pvctx, flags, clsid); }
     HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override { return inner_->GetMarshalSizeMax(iid, pv, ctx, pvctx, flags, size); }
     HRESULT WINAPI MarshalInterface(void *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override { return inner_->MarshalInterface(st, iid, pv, ctx, pvctx, flags); }
@@ -8685,11 +8741,21 @@ public:
     StdOleLinkObj() : link_(this), persist_(this) {}
     ~StdOleLinkObj()
     {
-        if (adv_holder_) adv_holder_->drop();
-        if (site_) site_->drop();
-        if (bound_src_) bound_src_->drop();
-        if (src_moniker_) src_moniker_->drop();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<StdOleLinkObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->adv_holder_ || self->site_ || self->bound_src_ || self->src_moniker_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *a = self->adv_holder_) { self->adv_holder_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); a->drop(); }
+            if (auto *s = self->site_) { self->site_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); s->drop(); }
+            if (auto *b = self->bound_src_) { self->bound_src_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); b->drop(); }
+            if (auto *m = self->src_moniker_) { self->src_moniker_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); m->drop(); }
+            retry.end();
+        }
+        delete self;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -8712,7 +8778,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) tt_com_delete_ms(this);
+        if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI SetClientSite(IUnknown *s) override
@@ -8975,8 +9041,20 @@ public:
     explicit HolderObj(GuestRef<IDispenserDriver_> *drv_box) : driver_(drv_box) {}
     ~HolderObj()
     {
-        if (driver_) driver_->drop();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<HolderObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (auto *d = self->driver_) {
+            self->driver_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy);
+            d->drop();
+            retry.end();
+        }
+        delete self;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -8986,7 +9064,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) tt_com_delete_ms(this);
+        if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI AllocResource(DWORD_PTR typeid_, DWORD_PTR *resid) override
@@ -9698,8 +9776,11 @@ struct SharedVarBox {
     void drop()
     {
         if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) {
-            tt_VariantClear(&v);
+            VARIANT tmp = v;
+            tt_VariantInit(&v);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             delete this;
+            tt_VariantClear(&tmp);
         }
     }
 };
@@ -9712,8 +9793,20 @@ public:
     SharedPropertyObj() = default;
     ~SharedPropertyObj()
     {
-        if (box_) box_->drop();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SharedPropertyObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (SharedVarBox *b = self->box_) {
+            self->box_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy);
+            b->drop();
+            retry.end();
+        }
+        delete self;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -9725,7 +9818,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) tt_com_delete_ms(this);
+        if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     static const DispNameEntry *shprop_names(size_t *n)
@@ -9800,9 +9893,31 @@ public:
     SharedPropertyGroupObj() = default;
     ~SharedPropertyGroupObj()
     {
-        for (auto &kv : by_name_) kv.second->Release();
-        for (auto &kv : by_pos_) kv.second->Release();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SharedPropertyGroupObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->by_name_.empty() || !self->by_pos_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->by_name_.empty()) {
+                auto it = self->by_name_.begin();
+                SharedPropertyObj *o = it->second;
+                self->by_name_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (o) o->Release();
+            }
+            while (!self->by_pos_.empty()) {
+                auto it = self->by_pos_.begin();
+                SharedPropertyObj *o = it->second;
+                self->by_pos_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (o) o->Release();
+            }
+            retry.end();
+        }
+        delete self;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -9814,7 +9929,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) tt_com_delete_ms(this);
+        if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     static const DispNameEntry *shgrp_names(size_t *n)
@@ -10449,13 +10564,23 @@ public:
     PackageObj() : pstg_(this), pfile_(this) {}
     ~PackageObj()
     {
-        if (adv_holder_) adv_holder_->drop();
         if (!temp_file_.empty()) {
             auto del_f = api_fn<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
             if (del_f) del_f((const WCHAR *)temp_file_.c_str());
         }
-        if (site_) site_->drop();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<PackageObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->adv_holder_ || self->site_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *a = self->adv_holder_) { self->adv_holder_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); a->drop(); }
+            if (auto *s = self->site_) { self->site_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); s->drop(); }
+            retry.end();
+        }
+        delete self;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -10479,7 +10604,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) tt_com_delete_ms(this);
+        if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI SetClientSite(IUnknown *s) override

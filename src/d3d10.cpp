@@ -741,10 +741,10 @@ struct EffectPassImpl;
 struct EffectTechniqueImpl;
 struct EffectImpl;
 
-static EffectTypeImpl *invalid_type();
-static EffectVarImpl *invalid_var();
-static EffectPassImpl *invalid_pass();
-static EffectTechniqueImpl *invalid_technique();
+static WINAPI EffectTypeImpl *invalid_type();
+static WINAPI EffectVarImpl *invalid_var();
+static WINAPI EffectPassImpl *invalid_pass();
+static WINAPI EffectTechniqueImpl *invalid_technique();
 
 struct FxStr {
     char *p = nullptr;
@@ -1436,14 +1436,14 @@ struct EffectTechniqueImpl final : ID3D10EffectTechnique_ {
     }
 };
 
-static EffectTypeImpl *invalid_type() { static EffectTypeImpl s; return &s; }
-static EffectVarImpl *invalid_var()
+static WINAPI EffectTypeImpl *invalid_type() { static EffectTypeImpl s; return &s; }
+static WINAPI EffectVarImpl *invalid_var()
 {
     static EffectVarImpl s(false);
     return &s;
 }
-static EffectPassImpl *invalid_pass() { static EffectPassImpl s; return &s; }
-static EffectTechniqueImpl *invalid_technique() { static EffectTechniqueImpl s; return &s; }
+static WINAPI EffectPassImpl *invalid_pass() { static EffectPassImpl s; return &s; }
+static WINAPI EffectTechniqueImpl *invalid_technique() { static EffectTechniqueImpl s; return &s; }
 
 struct FxRdefBind {
     std::string name;

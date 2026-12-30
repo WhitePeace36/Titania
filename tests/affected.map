@@ -25645,3 +25645,14 @@ src/advapi32_lsa_efs_safer.cpp         ^test_h56_p1_prf5_crt_vec_1440\b
 src/xaudio2_voice.cpp                  ^test_h56_p1_prf5_crt_vec_1440\b
 src/ws2_32_sock.cpp                    ^test_h56_p1_prf5_crt_vec_1440\b
 tests/test_h56_p1_prf5_crt_vec_1440.c  ^test_h56_p1_prf5_crt_vec_1440\b
+# test_h56_p1_d3d10_com1_1440: Hunt 56 P1 H56-PRF-01 d3d10 invalid_* WINAPI + H56-COM-01 chained-SEH destroy
+src/d3d10.cpp                          ^test_h56_p1_d3d10_com1_1440\b
+src/d3drm.cpp                          ^test_h56_p1_d3d10_com1_1440\b
+src/mapi32.cpp                         ^test_h56_p1_d3d10_com1_1440\b
+src/d2d1.cpp                           ^test_h56_p1_d3d10_com1_1440\b
+src/d2d1_internal.h                    ^test_h56_p1_d3d10_com1_1440\b
+src/mfformat.cpp                       ^test_h56_p1_d3d10_com1_1440\b
+src/p123_com_classes.cpp               ^test_h56_p1_d3d10_com1_1440\b
+src/p4_com_classes.cpp                 ^test_h56_p1_d3d10_com1_1440\b
+src/quartz.cpp                         ^test_h56_p1_d3d10_com1_1440\b
+tests/test_h56_p1_d3d10_com1_1440.c    ^test_h56_p1_d3d10_com1_1440\b

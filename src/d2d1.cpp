@@ -268,13 +268,41 @@ static void internal_d3d_detach(InternalD3dSlot *slot, bool removed)
     }
 }
 
+[[gnu::noinline, gnu::cold]] void Factory::destroy(void *p)
+{
+    auto *self = static_cast<Factory *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (self->custom_effects || !self->effect_props.empty() || !self->dropped_faces.empty() || self->d3d_slot) {
+        tt::UnwindUndo retry(self, destroy);
+        if (void *ce = self->custom_effects) {
+            self->custom_effects = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            custom_effects_destroy(ce);
+        }
+        while (!self->effect_props.empty()) {
+            tt::IUnknown *ep = self->effect_props.back();
+            self->effect_props.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            d3d::release(ep);
+        }
+        while (!self->dropped_faces.empty()) {
+            tt::IUnknown *df = self->dropped_faces.back();
+            self->dropped_faces.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(df);
+        }
+        if (InternalD3dSlot *slot = self->d3d_slot) {
+            self->d3d_slot = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            internal_d3d_detach(slot, false);
+        }
+        retry.end();
+    }
+    delete self;
+}
+
 Factory::~Factory()
 {
-    custom_effects_destroy(custom_effects);
-    for (tt::IUnknown *p : effect_props) d3d::release(p);
-    for (tt::IUnknown *p : dropped_faces) tt::com_release_safe(p);
-    internal_d3d_detach(d3d_slot, false);
-    d3d_slot = nullptr;
     pthread_mutex_destroy(&lock);
 }
 
@@ -1387,6 +1415,7 @@ HRESULT WINAPI Factory::CreateDrawingStateBlock1(const D2D1_DRAWING_STATE_DESCRI
 
 /* ---- ID2D1SvgGlyphStyle ---- */
 struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
+    LONG own_refs_ = 1;
     Factory *factory;
     tt::ComBox<ID2D1Brush> fill;
     tt::ComBox<ID2D1Brush> stroke;
@@ -1396,7 +1425,28 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
     explicit SvgGlyphStyle(Factory *f) : factory(f) { f->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1SvgGlyphStyle *>(this), this, this, ObjKind::SvgGlyphStyle); }
     void unpublish() { live_unreg(static_cast<ID2D1SvgGlyphStyle *>(this)); }
-    ~SvgGlyphStyle() { unpublish(); fill.reset(); stroke.reset(); factory->Release(); }
+    ~SvgGlyphStyle() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SvgGlyphStyle *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        if (self->fill || self->stroke || self->factory) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *fn = self->fill.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); fn->release(); }
+            if (auto *sn = self->stroke.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); sn->release(); }
+            if (Factory *f = self->factory) { self->factory = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); f->Release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         static constexpr const GUID *const k_iids[] = { &IID_ID2D1Resource_, &IID_ID2D1SvgGlyphStyle };
@@ -1540,12 +1590,34 @@ HRESULT svg_glyph_style_check(tt::IUnknown *style, Factory *f, ID2D1Brush **fill
 
 /* ---- ID2D1GradientMesh ---- */
 struct GradientMesh final : Com<GradientMesh, ID2D1GradientMesh> {
+    LONG own_refs_ = 1;
     Device *dev;
     FallibleVec<D2D1_GRADIENT_MESH_PATCH> patches;
     GradientMesh(Device *d, FallibleVec<D2D1_GRADIENT_MESH_PATCH> &&p) : dev(d), patches(std::move(p)) { d->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1GradientMesh *>(this), this, this, ObjKind::GradientMesh); }
     void unpublish() { live_unreg(static_cast<ID2D1GradientMesh *>(this)); }
-    ~GradientMesh() { unpublish(); dev->Release(); }
+    ~GradientMesh() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<GradientMesh *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        if (Device *d = self->dev) {
+            self->dev = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy);
+            d->Release();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         static constexpr const GUID *const k_iids[] = { &IID_ID2D1Resource_, &IID_ID2D1GradientMesh };
@@ -1654,6 +1726,7 @@ struct D2DStream_ : tt::IUnknown {
     virtual HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *put) = 0;
 };
 struct GdiMetafile final : Com<GdiMetafile, ID2D1GdiMetafile1> {
+    LONG own_refs_ = 1;
     struct Rec { size_t off; DWORD type, size; };
     Factory *factory;
     FallibleVec<BYTE> data;
@@ -1664,7 +1737,28 @@ struct GdiMetafile final : Com<GdiMetafile, ID2D1GdiMetafile1> {
         : factory(f), data(std::move(d)), recs(std::move(r)), bounds(b), dpix(dx), dpiy(dy) { f->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1GdiMetafile1 *>(this), this, this, ObjKind::GdiMetafile); }
     void unpublish() { live_unreg(static_cast<ID2D1GdiMetafile1 *>(this)); }
-    ~GdiMetafile() { unpublish(); factory->Release(); }
+    ~GdiMetafile() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<GdiMetafile *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        if (Factory *f = self->factory) {
+            self->factory = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy);
+            f->Release();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         static constexpr const GUID *const k_iids[] = { &IID_ID2D1Resource_, &IID_ID2D1GdiMetafile, &IID_ID2D1GdiMetafile1 };
