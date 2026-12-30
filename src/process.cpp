@@ -2060,7 +2060,8 @@ extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp);
 extern void tt_io_thread_exit(tt_thread *), tt_undo_thread_ended(tt_thread *), tt_port_thread_exit(tt_thread *);
 extern void tt_gl_thread_exit(void), tt_gdi_thread_exit(void), tt_devenum_thread_exit(DWORD);
 extern void tt_fls_thread_gone(tt_thread *), tt_reg_thread_exit(tt_thread *), tt_afd_thread_exit(uint64_t);
-extern void tt_retire_obj_drain(void), tt_tp_drain_retired(void), tt_state_drain_retired(void), tt_temp_resume_drain_retired(void);
+extern WINAPI void tt_retire_obj_drain(void);
+extern void tt_tp_drain_retired(void), tt_state_drain_retired(void), tt_temp_resume_drain_retired(void);
 static void park_retire_defer_undo(void *p)
 {
     if (p) ::tt_retire_obj_defer_leave();

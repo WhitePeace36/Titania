@@ -1679,7 +1679,7 @@ TT_COM_CLASS_AGG(DSFX_ParamEq, GUID_DSFX_STANDARD_PARAMEQ, create_fx_com_agg<GUI
 TT_COM_CLASS_AGG(DSFX_I3DL2Reverb, GUID_DSFX_STANDARD_I3DL2REVERB, create_fx_com_agg<GUID_DSFX_STANDARD_I3DL2REVERB>)
 TT_COM_CLASS_AGG(DSFX_WavesReverb, GUID_DSFX_WAVES_REVERB, create_fx_com_agg<GUID_DSFX_WAVES_REVERB>)
 
-extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_dsdmo_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;

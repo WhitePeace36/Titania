@@ -135,7 +135,7 @@ struct INetworkConnectionEvents : IUnknown {
 }   // namespace nlm
 
 using namespace nlm;
-long tt_com_apartment(void);   /* misc.cpp */
+WINAPI long tt_com_apartment(void);   /* misc.cpp */
 
 namespace {
 
@@ -922,7 +922,7 @@ HRESULT create_manager(const GUID &iid, void **out)
 
 TT_COM_CLASS(NetworkListManager, CLSID_NetworkListManager, create_manager)
 
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_netprofm_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     if (!tt_probe_out_ptr(out)) return E_POINTER;

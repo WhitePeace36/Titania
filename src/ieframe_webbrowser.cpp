@@ -6204,7 +6204,7 @@ HRESULT tt_ieframe_dll_get_class_object_ext(const GUID *rclsid, const GUID *riid
     if (*rclsid == kInternetShortcut || *rclsid == CLSID_WebBrowser_ie ||
         *rclsid == CLSID_WebBrowser_V1_ie || *rclsid == CLSID_InternetExplorer_ie ||
         *rclsid == CLSID_InternetExplorerMgr_ie) {
-        HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+        WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
         HRESULT hr = tt_com_builtin_class_object(*rclsid, *riid, ppv);
         return (hr == REGDB_E_CLASSNOTREG) ? (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */ : hr;
     }

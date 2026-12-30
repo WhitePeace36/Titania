@@ -325,7 +325,7 @@ static __attribute__((noinline, cold)) void tls_free_objs_arm(void)
     if (__atomic_load_n(&tls_free_objs_key_ready, __ATOMIC_ACQUIRE))
         pthread_setspecific(tls_free_objs_key, (void *)1);
 }
-tt_object *tt_object_new(int type)
+WINAPI tt_object *tt_object_new(int type)
 {
     tt_object *o = tls_free_objs;
     if (__builtin_expect(o != nullptr, 1)) {
@@ -700,13 +700,13 @@ bool tt_object_handle_pin(tt_object *o)
             return true;
     }
 }
-void tt_object_handle_unpin(tt_object *o)
+WINAPI void tt_object_handle_unpin(tt_object *o)
 {
     if (!o) return;
     handle_count_drop(o);
     tt_object_release(o);
 }
-bool tt_handle_close_if(HANDLE h, tt_object *expect) { return expect && handle_close_impl(h, expect) == 0; }
+WINAPI TT_NOSP bool tt_handle_close_if(HANDLE h, tt_object *expect) { return expect && handle_close_impl(h, expect) == 0; }
 WINAPI TT_NOSP bool tt_handle_close_if_ms(HANDLE h, tt_object *expect) { return expect && handle_close_impl(h, expect) == 0; }
 bool tt_handle_close_if_force(HANDLE h, tt_object *expect) { return expect && handle_close_impl(h, expect, true) == 0; }
 NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect) { return expect ? handle_close_impl(h, expect) : (NTSTATUS)0xC0000008; }
@@ -2342,8 +2342,10 @@ static TT_AI void ounlock(tt_object *o)
         if (__builtin_expect(tt_suspend_pending != 0, 0)) ms_nosuspend_slow();
     }
 }
-void tt_obj_lock(tt_object *o) { olock(o); }
-void tt_obj_unlock(tt_object *o) { ounlock(o); }
+WINAPI TT_NOSP void tt_obj_lock(tt_object *o) { olock(o); }
+WINAPI TT_NOSP void tt_obj_unlock(tt_object *o) { ounlock(o); }
+WINAPI void tt_mutex_lock_ms(pthread_mutex_t *m) { tt_mutex_lock_ns(m); }
+WINAPI void tt_mutex_unlock_ms(pthread_mutex_t *m) { tt_mutex_unlock_ns(m); }
 
 /* shared pages (shobj.cpp is SysV code) */
 static WINAPI __attribute__((noinline)) void ms_page_lock(tt_object *o) { tt_shobj_lock(o); }
@@ -3130,7 +3132,7 @@ void tt_apc_drain_free(tt_thread *t)
     drop_apc_chain(a1);
     drop_apc_chain(a2);
 }
-void tt_alert_thread(tt_thread *t)
+WINAPI void tt_alert_thread(tt_thread *t)
 {
     __atomic_store_n(&t->user_alerted, 1, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -6420,7 +6422,7 @@ static WINAPI TT_NOSP bool timer_cancel_ms(tt_object *o)
     ounlock(o);
     return state;
 }
-bool tt_timer_cancel(tt_object *o) { return timer_cancel_ms(o); }
+WINAPI TT_NOSP bool tt_timer_cancel(tt_object *o) { return timer_cancel_ms(o); }
 static WINAPI TT_NOSP BOOL tt_CancelWaitableTimer(HANDLE h)
 {
     DWORD rights = 0;

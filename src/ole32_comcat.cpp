@@ -333,7 +333,7 @@ HRESULT create_reset_event(const GUID &iid, void **out)
 TT_COM_CLASS(StdComponentCategoriesMgr, CLSID_StdComponentCategoriesMgr, create_category_mgr)
 TT_COM_CLASS(ManualResetEvent, CLSID_ManualResetEvent, create_reset_event)
 
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 
 static WINAPI HRESULT tt_comcat_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_comcat_DllRegisterServer(void) { return S_OK; }

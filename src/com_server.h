@@ -33,7 +33,7 @@ bool tt_com_is_builtin(const GUID &clsid);   /* misc.cpp */
  * Windows components that hold it (Media Foundation, DirectSound, the installer). The program's own CoInitialize still
  * returns S_OK on them. */
 void tt_com_mta_usage(int d);   /* misc.cpp: one user more (1) or less (-1) */
-long tt_com_apartment(void);      /* misc.cpp: the calling thread's apartment; -1: none */
+WINAPI long tt_com_apartment(void);      /* misc.cpp: the calling thread's apartment; -1: none */
 struct tt_com_mta_hold {
     tt_com_mta_hold() { tt_com_mta_usage(1); }
     ~tt_com_mta_hold() { tt_com_mta_usage(-1); }

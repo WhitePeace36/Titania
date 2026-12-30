@@ -104,7 +104,7 @@ extern bool tt_process_is_shutting_down(void);
 #include <vector>
 
 extern void tt_com_register_progid(const char *progid, const GUID *clsid);
-extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 extern "C" volatile int tt_process_exiting;
 
 namespace tt_p4_com {

@@ -9,7 +9,7 @@ extern WINAPI tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out)
 extern tt_object *tt_handle_get_rights_flags(HANDLE h, int type, DWORD *access_out, uint8_t *flags_out);   /* sync.cpp */
 
 /* as tt_nt_ref; *rights: those of h, 0 for a pseudo handle (all rights) */
-static inline NTSTATUS tt_nt_ref_rights(HANDLE h, int want_type, tt::Ref &out, DWORD *rights)
+static inline __attribute__((always_inline)) NTSTATUS tt_nt_ref_rights(HANDLE h, int want_type, tt::Ref &out, DWORD *rights)
 {
     *rights = 0;
     if (tt_is_pseudo_handle(h)) return tt_nt_ref(h, want_type, out);
@@ -19,7 +19,7 @@ static inline NTSTATUS tt_nt_ref_rights(HANDLE h, int want_type, tt::Ref &out, D
     return 0;
 }
 /* as tt::handle; *rights as above */
-static inline tt::Ref tt_ref_rights(HANDLE h, int type, DWORD *rights)
+static inline __attribute__((always_inline)) tt::Ref tt_ref_rights(HANDLE h, int type, DWORD *rights)
 {
     *rights = 0;
     return tt::Ref(tt_handle_get_ms(h, type, rights));

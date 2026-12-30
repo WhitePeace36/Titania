@@ -11,12 +11,13 @@ struct tt_retire_obj_node {
     tt_retire_obj_node *next;
 };
 
-extern tt_retire_obj_node *tt_retire_obj_alloc(tt_object *o, HANDLE h = nullptr);
-extern void tt_retire_obj_free(tt_retire_obj_node *n);
+extern WINAPI tt_retire_obj_node *tt_retire_obj_alloc(tt_object *o, HANDLE h = nullptr);
+extern WINAPI void tt_retire_obj_free(tt_retire_obj_node *n);
+extern WINAPI void tt_retire_obj_push(tt_retire_obj_node *n);
 extern void tt_retire_obj_at_end(void *p);
 extern void tt_retire_obj_defer_enter(void);
 extern void tt_retire_obj_defer_leave(void);
-extern void tt_retire_obj_drain(void);
+extern WINAPI void tt_retire_obj_drain(void);
 
 namespace tt {
 /* The node is allocated+armed and ended+freed under tt_nosuspend: a TerminateThread between them leaked the node (H48-TER-04). */
@@ -97,7 +98,7 @@ public:
                 if (n_) { tt_retire_obj_free(n_); n_ = nullptr; }
                 o_ = nullptr;
             } else if (n_) {
-                tt_retire_obj_at_end(n_);
+                tt_retire_obj_push(n_);
                 n_ = nullptr;
                 o_ = nullptr;
                 last = true;
@@ -105,7 +106,7 @@ public:
         } else {
             u_.end();
             if (n_) {
-                tt_retire_obj_at_end(n_);
+                tt_retire_obj_push(n_);
                 n_ = nullptr;
                 o_ = nullptr;
                 last = true;

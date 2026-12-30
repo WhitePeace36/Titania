@@ -61,7 +61,7 @@ template <class T>
 #define ERROR_NOT_FOUND 1168u
 #endif
 using HKEY_ws = void *;
-long tt_com_apartment(void); /* src/misc.cpp */
+WINAPI long tt_com_apartment(void); /* src/misc.cpp */
 
 #define WS_FN(dll, name, ...) \
     using name##_t = __VA_ARGS__; \

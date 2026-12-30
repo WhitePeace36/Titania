@@ -25284,3 +25284,16 @@ src/uiautomation.cpp                   ^test_h54_p0_mf_wic_tail_1440\b
 src/winspool_ext.cpp                   ^test_h54_p0_mf_wic_tail_1440\b
 src/wmi.cpp                            ^test_h54_p0_mf_wic_tail_1440\b
 tests/test_h54_p0_mf_wic_tail_1440.c   ^test_h54_p0_mf_wic_tail_1440\b
+include/titania.h                     ^test_h54_p1_prf_mega_1440\b
+src/util/retire_obj.h                 ^test_h54_p1_prf_mega_1440\b
+src/util/guest_probe.h                ^test_h54_p1_prf_mega_1440\b
+src/util/handle_rights.h              ^test_h54_p1_prf_mega_1440\b
+src/file.cpp                          ^test_h54_p1_prf_mega_1440\b
+src/sync.cpp                          ^test_h54_p1_prf_mega_1440\b
+src/safe_util.cpp                     ^test_h54_p1_prf_mega_1440\b
+src/gdi.h                             ^test_h54_p1_prf_mega_1440\b
+src/gdi.cpp                           ^test_h54_p1_prf_mega_1440\b
+src/gdi_dc.cpp                        ^test_h54_p1_prf_mega_1440\b
+src/codepage.cpp                      ^test_h54_p1_prf_mega_1440\b
+src/misc.cpp                          ^test_h54_p1_prf_mega_1440\b
+tests/test_h54_p1_prf_mega_1440.c     ^test_h54_p1_prf_mega_1440\b

@@ -4504,7 +4504,7 @@ __attribute__((constructor)) static void wbemdisp_progids(void)
     tt_com_register_progid("WINMGMTS.1", &CLSID_WinMGMTS);
 }
 
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_wbemdisp_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;

@@ -224,9 +224,9 @@ struct gdi_dc : gdi_obj {
 };
 
 /* ---- handles */
-gdi_obj *gdi_get(HGDIOBJ h, int type = 0);   /* type 0 = any; G_DC also matches memory DCs */
+WINAPI gdi_obj *gdi_get(HGDIOBJ h, int type = 0);   /* type 0 = any; G_DC also matches memory DCs */
 HGDIOBJ gdi_add(gdi_obj *o);
-gdi_dc *gdi_get_dc(HDC h);
+WINAPI gdi_dc *gdi_get_dc(HDC h);
 gdi_dc *gdi_new_metadc(bool emf);              /* a DC for CreateMetaFile/CreateEnhMetaFile (not in the table yet) */
 void gdi_free_dc(gdi_dc *dc);
 void gdi_destroy_obj(gdi_obj *o);
@@ -275,8 +275,8 @@ void tt_mf_close_fh(HANDLE fh);
 /* EMR_GRADIENTFILL (vert: TRIVERTEX[nvert], idx: 2 or 3 indexes per mesh); false for an old-style metafile */
 bool tt_mf_gradient(gdi_dc *dc, const void *vert, ULONG nvert, const ULONG *idx, ULONG ngrad, ULONG mode);
 void tt_mf_grow(gdi_dc *dc, int x, int y);
-void gdi_lock(void);
-void gdi_unlock(void);
+WINAPI void gdi_lock(void);
+WINAPI void gdi_unlock(void);
 void gdi_unlock_unwind(void *);   /* the entry of gdi_guard: the fault handler knows it by its address (seh_diag.h) */
 int  gdi_unlock_all(void);
 void gdi_relock_all(int depth);
@@ -287,7 +287,10 @@ struct gdi_unlock_scope {
     gdi_unlock_scope(const gdi_unlock_scope &) = delete;
     gdi_unlock_scope &operator=(const gdi_unlock_scope &) = delete;
 };
-struct gdi_lock_hold { gdi_lock_hold() { gdi_lock(); } ~gdi_lock_hold() { gdi_unlock(); } };
+struct gdi_lock_hold {
+    __attribute__((always_inline)) gdi_lock_hold() { gdi_lock(); }
+    __attribute__((always_inline)) ~gdi_lock_hold() { gdi_unlock(); }
+};
 /* Many GDI functions read and write program memory under the lock (points, text, bitmap bits), and a fault there
  * reaches the program's __try: the unwind that leaves the function gives the lock back */
 struct gdi_guard {

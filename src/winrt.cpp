@@ -131,7 +131,7 @@ struct reg_factory { std::u16string name; get_factory_t get; void *cookie; long 
 static pthread_mutex_t reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<reg_factory> *registered;
 static std::atomic<size_t> reg_count{0};
-long tt_com_apartment(void);   /* src/misc.cpp: STA thread id, 0 for the MTA, -1 outside COM */
+WINAPI long tt_com_apartment(void);   /* src/misc.cpp: STA thread id, 0 for the MTA, -1 outside COM */
 extern "C" bool tt_com_ro_ensure_mta(void);
 
 namespace tt_winrt_com {

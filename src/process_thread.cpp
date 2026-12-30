@@ -1988,7 +1988,8 @@ static void rundown_owned(tt_thread *t)
 }
 extern void tt_undo_thread_ended(tt_thread *t);   /* seh_host_unwind.cpp */
 extern void tt_heap_thread_gone(uint64_t serial);   /* kernel32_heap.cpp: what it kept of the heaps */
-extern void tt_retire_obj_defer_enter(void), tt_retire_obj_defer_leave(void), tt_retire_obj_drain(void);   /* file.cpp */
+extern void tt_retire_obj_defer_enter(void), tt_retire_obj_defer_leave(void);   /* file.cpp */
+extern WINAPI void tt_retire_obj_drain(void);   /* file.cpp */
 extern void tt_tp_drain_retired(void);   /* threadpool.cpp */
 extern void tt_state_drain_retired(void);   /* kernelbase_state_ext.cpp */
 extern void tt_temp_resume_drain_retired(void);   /* process_suspend.cpp */

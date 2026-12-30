@@ -4013,7 +4013,7 @@ public:
 
 } // namespace
 
-extern long tt_com_apartment(void); /* src/misc.cpp */
+extern WINAPI long tt_com_apartment(void); /* src/misc.cpp */
 static WINAPI HRESULT tt_MFCreateSourceReaderFromMediaSource(tt::IUnknown *source, IMFAttributes_ *attrs, IMFSourceReader_ **out)
 {
     if (!source || !out) return E_INVALIDARG;

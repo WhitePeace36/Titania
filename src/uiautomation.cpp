@@ -10205,7 +10205,7 @@ static WINAPI HRESULT tt_WindowPattern_WaitForInputIdle(void *hobj, int millisec
     return hr;
 }
 
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 
 static WINAPI HRESULT tt_uia_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {

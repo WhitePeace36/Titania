@@ -59,7 +59,7 @@ extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include <deque>
-extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 uint64_t tt_reg_generation(void);   /* src/registry.cpp: moves with every write to the registry */
 #include <limits>
 #include <map>
@@ -14959,7 +14959,7 @@ static WINAPI HRESULT tt_CORPolicyProvider(void *prov_data)
     if (!prov_data || !tt_mem_readable(prov_data, sizeof(DWORD))) return E_INVALIDARG_;
     return S_OK;
 }
-extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static LONG g_urlmon_live_objs = 0;
 void tt_urlmon_obj_addref(void) { __atomic_add_fetch(&g_urlmon_live_objs, 1, __ATOMIC_RELAXED); }
 void tt_urlmon_obj_release(void) { __atomic_sub_fetch(&g_urlmon_live_objs, 1, __ATOMIC_RELEASE); }

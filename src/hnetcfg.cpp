@@ -3834,7 +3834,7 @@ __attribute__((constructor)) static void hnetcfg_progids(void)
     tt_com_register_progid("HNetCfg.NATUPnP.1",               &CLSID_UPnPNAT);
 }
 
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_hnetcfg_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     if (!tt_probe_write_obj(out)) return E_POINTER;

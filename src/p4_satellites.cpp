@@ -8432,7 +8432,7 @@ static uintptr_t g_devobj_next = 0x444F0001u;
 TT_COM_CLASS(Location,              tt_w21_sat::CLSID_Location_,          tt_w21_sat::create_location_obj)
 TT_COM_CLASS(PortableDeviceManager, tt_w21_sat::CLSID_PortableDeviceMgr_, tt_w21_sat::create_pda_mgr_obj)
 
-extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 
 static WINAPI HRESULT tt_locationapi_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {

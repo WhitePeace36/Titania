@@ -75,7 +75,7 @@ extern bool tt_process_only_exiter(void);
 #include <vector>
 
 extern void tt_com_register_progid(const char *progid, const GUID *clsid); /* misc.cpp */
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out); /* misc.cpp */
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out); /* misc.cpp */
 extern void tt_urlmon_obj_addref(void);
 extern void tt_urlmon_obj_release(void);
 extern bool tt_msxml_xslt_transform(const std::string &xml_bytes, const std::string &xsl_bytes, std::string *out_utf8); /* msxml.cpp */

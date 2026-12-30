@@ -4794,7 +4794,7 @@ static WINAPI HRESULT tt_MFCreateVideoPresenter(tt::IUnknown *owner, const GUID 
     return tt::finish_agg(new (std::nothrow) EvrVideoPresenter, owner, *riid, out);
 }
 
-extern long tt_com_apartment(void); /* src/misc.cpp */
+extern WINAPI long tt_com_apartment(void); /* src/misc.cpp */
 static WINAPI HRESULT tt_MFCreateVideoMixerAndPresenter(tt::IUnknown *mixer_owner, tt::IUnknown *presenter_owner,
                                                         const GUID *riid_mixer, void **out_mixer,
                                                         const GUID *riid_presenter, void **out_presenter)

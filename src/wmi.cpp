@@ -8445,7 +8445,7 @@ TT_COM_CLASS(WbemRefresher, CLSID_WbemRefresher, create_com<Refresher>)
 TT_COM_CLASS(UnsecuredApartment, CLSID_UnsecuredApartment, create_com<UnsecuredApartment>)
 TT_COM_CLASS(WbemClassObject, CLSID_WbemClassObject, create_empty_class_object)
 
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_wbemprox_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     void *nil = nullptr;

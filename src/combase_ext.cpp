@@ -34,7 +34,7 @@
 #include <unordered_map>
 #include <vector>
 
-long tt_com_apartment(void); /* misc.cpp */
+WINAPI long tt_com_apartment(void); /* misc.cpp */
 void *tt_ole_tls_alloc(void); /* misc.cpp */
 void tt_ole_tls_cleanup(void *tls); /* misc.cpp */
 

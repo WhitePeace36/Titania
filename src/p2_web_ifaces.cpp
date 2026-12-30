@@ -88,7 +88,7 @@ static inline double c_strtod(const char *s, char **end) noexcept
     return loc ? strtod_l(s, end, loc) : strtod(s, end);
 }
 }
-extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 extern HRESULT tt_msxml_read_stream(tt::IUnknown *u, std::string *out);
 
 namespace tt_p2_web_ifaces {

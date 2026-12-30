@@ -50,7 +50,7 @@ static inline HRESULT with_sg(const GUID &src, Fn &&fn)
 }
 }
 
-extern long tt_com_apartment(void); /* src/misc.cpp */
+extern WINAPI long tt_com_apartment(void); /* src/misc.cpp */
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp: a wait for another thread in DLL_PROCESS_DETACH is endless */
 
 constexpr HRESULT MF_E_NO_AUDIO_PLAYBACK_DEVICE = (HRESULT)0xC00D4E84, MF_E_STATE_TRANSITION_PENDING = (HRESULT)0xC00D36DC, E_ABORT_ = (HRESULT)0x80004004;

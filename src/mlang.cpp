@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 
 /* Named namespace for all COM interfaces that may be called on guest objects (GCC IPA). */
 namespace tt_mlang {

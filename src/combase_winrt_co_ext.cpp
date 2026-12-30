@@ -70,7 +70,7 @@ extern "C" void tt_com_safe_disconnect_object(void *);
 template <class T>
 [[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
 
-long tt_com_apartment(void);                /* src/misc.cpp */
+WINAPI long tt_com_apartment(void);                /* src/misc.cpp */
 void tt_ole_errorinfo_clear(bool allow);    /* src/oleaut32.cpp */
 
 /* ================================================================== Named COM namespace

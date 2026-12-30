@@ -68,7 +68,7 @@ enum tt_probe_str_status {
     TT_PROBE_STR_OOM,
 };
 
-static inline tt_probe_str_status tt_probe_user_strnlen(const void *p, size_t unit, size_t max_units, size_t *len_out)
+static inline WINAPI tt_probe_str_status tt_probe_user_strnlen(const void *p, size_t unit, size_t max_units, size_t *len_out)
 {
     if (!p) return TT_PROBE_STR_NULL;
     if (!max_units) return TT_PROBE_STR_TOO_LONG;
@@ -98,8 +98,8 @@ extern WINAPI bool tt_probe_com_iface_ms(const void *obj, size_t min_slots, bool
 
 /* Single-pass chunked fault-safe NUL-terminated string readers (defined in src/safe_util.cpp,
  * non-COMDAT .text): zero second-pass TOCTOU, zero embedded NULs, OOM-safe growth. */
-extern tt_probe_str_status tt_peek_cstr_u8(const char *p, std::string &out, size_t max_units, bool clamp_user);
-extern tt_probe_str_status tt_peek_cstr_u16(const WCHAR *p, std::u16string &out, size_t max_units, bool clamp_user);
+extern WINAPI tt_probe_str_status tt_peek_cstr_u8(const char *p, std::string &out, size_t max_units, bool clamp_user);
+extern WINAPI tt_probe_str_status tt_peek_cstr_u16(const WCHAR *p, std::u16string &out, size_t max_units, bool clamp_user);
 
 template <typename S>
 static inline bool tt_probe_try_resize_str(S &out, size_t n)
@@ -107,17 +107,17 @@ static inline bool tt_probe_try_resize_str(S &out, size_t n)
     return tt::try_str_reset_resize(out, n);
 }
 
-static inline bool tt_probe_copy_wstr(const WCHAR *p, std::u16string &out, size_t max_units = SIZE_MAX)
+static inline WINAPI bool tt_probe_copy_wstr(const WCHAR *p, std::u16string &out, size_t max_units = SIZE_MAX)
 {
     return tt_peek_cstr_u16(p, out, max_units, true) == TT_PROBE_STR_OK;
 }
 
-static inline bool tt_probe_copy_astr(const char *p, std::string &out, size_t max_units = SIZE_MAX)
+static inline WINAPI bool tt_probe_copy_astr(const char *p, std::string &out, size_t max_units = SIZE_MAX)
 {
     return tt_peek_cstr_u8(p, out, max_units, true) == TT_PROBE_STR_OK;
 }
 
-static inline bool tt_probe_copy_wstr_err(const WCHAR *p, std::u16string &out, size_t max_units,
+static inline WINAPI bool tt_probe_copy_wstr_err(const WCHAR *p, std::u16string &out, size_t max_units,
                                           DWORD *err, DWORD too_long_err = 87u /* ERROR_INVALID_PARAMETER */)
 {
     switch (tt_peek_cstr_u16(p, out, max_units, true)) {
@@ -139,7 +139,7 @@ static inline bool tt_probe_copy_wstr_err(const WCHAR *p, std::u16string &out, s
     return false;
 }
 
-static inline bool tt_probe_copy_astr_err(const char *p, std::string &out, size_t max_units,
+static inline WINAPI bool tt_probe_copy_astr_err(const char *p, std::string &out, size_t max_units,
                                           DWORD *err, DWORD too_long_err = 87u /* ERROR_INVALID_PARAMETER */)
 {
     switch (tt_peek_cstr_u8(p, out, max_units, true)) {
@@ -163,19 +163,19 @@ static inline bool tt_probe_copy_astr_err(const char *p, std::string &out, size_
 
 /* ---- general guest/host-safe string & memory probes (non-clamped, i386 host-stack safe) ---- */
 
-static inline bool tt_read_guest_wstr(const WCHAR *p, std::u16string &out, size_t max_units = SIZE_MAX, bool allow_null = false)
+static inline WINAPI bool tt_read_guest_wstr(const WCHAR *p, std::u16string &out, size_t max_units = SIZE_MAX, bool allow_null = false)
 {
     tt_probe_str_status st = tt_peek_cstr_u16(p, out, max_units, false);
     return st == TT_PROBE_STR_OK || (st == TT_PROBE_STR_NULL && allow_null);
 }
 
-static inline bool tt_read_guest_astr(const char *p, std::string &out, size_t max_units = SIZE_MAX, bool allow_null = false)
+static inline WINAPI bool tt_read_guest_astr(const char *p, std::string &out, size_t max_units = SIZE_MAX, bool allow_null = false)
 {
     tt_probe_str_status st = tt_peek_cstr_u8(p, out, max_units, false);
     return st == TT_PROBE_STR_OK || (st == TT_PROBE_STR_NULL && allow_null);
 }
 
-static inline bool tt_read_guest_wstr_n(const WCHAR *p, size_t n, std::u16string &out, size_t max_chars = SIZE_MAX)
+static inline WINAPI bool tt_read_guest_wstr_n(const WCHAR *p, size_t n, std::u16string &out, size_t max_chars = SIZE_MAX)
 {
     out.clear();
     if (n > max_chars) return false;
@@ -188,7 +188,7 @@ static inline bool tt_read_guest_wstr_n(const WCHAR *p, size_t n, std::u16string
 }
 
 /* Unbounded fault-safe guest string readers (non-COMDAT single-pass copy + OOM-safe reserve). */
-static inline bool tt_peek_guest_wstr(const WCHAR *p, std::u16string &out, bool allow_null = false, bool *oom = nullptr)
+static inline WINAPI bool tt_peek_guest_wstr(const WCHAR *p, std::u16string &out, bool allow_null = false, bool *oom = nullptr)
 {
     if (oom) *oom = false;
     tt_probe_str_status st = tt_peek_cstr_u16(p, out, SIZE_MAX, false);
@@ -198,7 +198,7 @@ static inline bool tt_peek_guest_wstr(const WCHAR *p, std::u16string &out, bool 
     return false;
 }
 
-static inline bool tt_peek_guest_astr(const char *p, std::string &out, bool allow_null = false, bool *oom = nullptr)
+static inline WINAPI bool tt_peek_guest_astr(const char *p, std::string &out, bool allow_null = false, bool *oom = nullptr)
 {
     if (oom) *oom = false;
     tt_probe_str_status st = tt_peek_cstr_u8(p, out, SIZE_MAX, false);
@@ -208,7 +208,7 @@ static inline bool tt_peek_guest_astr(const char *p, std::string &out, bool allo
     return false;
 }
 
-static inline bool tt_peek_guest_wstr_n(const WCHAR *p, size_t n, std::u16string &out, bool *oom = nullptr)
+static inline WINAPI bool tt_peek_guest_wstr_n(const WCHAR *p, size_t n, std::u16string &out, bool *oom = nullptr)
 {
     if (oom) *oom = false;
     out.clear();
@@ -223,7 +223,7 @@ static inline bool tt_peek_guest_wstr_n(const WCHAR *p, size_t n, std::u16string
     return true;
 }
 
-static inline bool tt_probe_read_array(const void *p, size_t count, size_t elem)
+static inline WINAPI bool tt_probe_read_array(const void *p, size_t count, size_t elem)
 {
     if (!count) return true;
     size_t bytes = 0;
@@ -231,7 +231,7 @@ static inline bool tt_probe_read_array(const void *p, size_t count, size_t elem)
     return tt_mem_readable(p, bytes);
 }
 
-static inline bool tt_probe_write_array(void *p, size_t count, size_t elem)
+static inline WINAPI bool tt_probe_write_array(void *p, size_t count, size_t elem)
 {
     if (!count) return true;
     size_t bytes = 0;

@@ -366,12 +366,12 @@ peek_cstr_impl(const void *p, StrT &out, size_t max_units, bool clamp_user)
     return clamped ? TT_PROBE_STR_FAULT : TT_PROBE_STR_TOO_LONG;
 }
 
-tt_probe_str_status tt_peek_cstr_u8(const char *p, std::string &out, size_t max_units, bool clamp_user)
+WINAPI tt_probe_str_status tt_peek_cstr_u8(const char *p, std::string &out, size_t max_units, bool clamp_user)
 {
     return peek_cstr_impl(p, out, max_units, clamp_user);
 }
 
-tt_probe_str_status tt_peek_cstr_u16(const WCHAR *p, std::u16string &out, size_t max_units, bool clamp_user)
+WINAPI tt_probe_str_status tt_peek_cstr_u16(const WCHAR *p, std::u16string &out, size_t max_units, bool clamp_user)
 {
     return peek_cstr_impl(p, out, max_units, clamp_user);
 }

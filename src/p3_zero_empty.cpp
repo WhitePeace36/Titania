@@ -48,7 +48,7 @@
 #include <unordered_set>
 #include <vector>
 
-extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 /* Named namespace for ALL COM interfaces/classes (prevents GCC IPA devirtualization). */

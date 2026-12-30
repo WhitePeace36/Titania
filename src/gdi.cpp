@@ -202,8 +202,8 @@ WINAPI __attribute__((noinline, noclone)) TT_NOSP void tt_gdi::gdi_unlock_ms(voi
     gdi_release();
     gdi_nosuspend_leave_ms();
 }
-void gdi_lock(void) { gdi_lock_ms(); }
-void gdi_unlock(void) { gdi_unlock_ms(); }
+WINAPI TT_NOSP void gdi_lock(void) { gdi_lock_ms(); }
+WINAPI TT_NOSP void gdi_unlock(void) { gdi_unlock_ms(); }
 void gdi_unlock_unwind(void *)
 {
     if (gdi_lock_depth <= 0) return;
@@ -504,12 +504,12 @@ HGDIOBJ gdi_add(gdi_obj *o)
     return nullptr;
 }
 static bool type_matches(int want, int have) { return gdi_type_matches(want, have); }
-gdi_obj *gdi_get(HGDIOBJ h, int type)
+WINAPI gdi_obj *gdi_get(HGDIOBJ h, int type)
 {
     gdi_lock_hold g;
     return gdi_get_locked(h, type);
 }
-gdi_dc *gdi_get_dc(HDC h) { return static_cast<gdi_dc *>(gdi_get(h, G_DC)); }
+WINAPI TT_NOSP gdi_dc *gdi_get_dc(HDC h) { return static_cast<gdi_dc *>(gdi_get(h, G_DC)); }
 static std::unordered_map<HGDIOBJ, gdi_buf<uint16_t>> dib_pal_brush_idx;
 static std::unordered_map<HGDIOBJ, ULONG_PTR> brush_orig_hatch;
 

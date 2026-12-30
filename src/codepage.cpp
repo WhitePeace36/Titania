@@ -1067,7 +1067,7 @@ static inline const cp_table *conv_table(unsigned cp)
     if (cp == tt_acp) return tt_acp_table;
     return cp == 65001 ? nullptr : tt_cp_find(cp);
 }
-int tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen)
+WINAPI int tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen)
 {
     if (cp <= 3) cp = tt_cp_resolve(cp);
     if (cp == 65000) {
@@ -1093,7 +1093,7 @@ int tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen)
     if (outlen <= 0) return -1;
     return tt_cp_mbstowcs(t, 0, s, n, out, outlen);
 }
-int tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen)
+WINAPI int tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen)
 {
     if (cp <= 3) cp = tt_cp_resolve(cp);
     if (cp == 65000) {

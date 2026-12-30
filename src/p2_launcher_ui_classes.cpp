@@ -89,7 +89,7 @@
 extern bool tt_session0;
 extern __thread bool tt_spawn_no_job, tt_spawn_deelevate, tt_spawn_session1;   /* spawn.cpp */
 
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp */
 int tt_file_operation_skip(void *op);        /* shell_fileop.cpp */
 

@@ -58,8 +58,8 @@ extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *)
 extern void tt_rot_clean_apartment(DWORD apt_id); /* com_runtime.cpp */
 #include <unistd.h>
 
-long tt_com_apartment(void); /* misc.cpp */
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out); /* misc.cpp */
+WINAPI long tt_com_apartment(void); /* misc.cpp */
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out); /* misc.cpp */
 tt::IUnknown *tt_com_switch_call_context(tt::IUnknown *new_obj); /* misc.cpp */
 
 using namespace tt_stg;

@@ -927,7 +927,7 @@ void tt_com_revoke_apartment(long apt);                   /* com_runtime.cpp */
 static __thread bool orpc_dispatcher_mta;
 void tt_com_set_dispatcher_mta(bool on) { orpc_dispatcher_mta = on; }
 bool tt_com_mta_alive(void) { return __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) > 0; }
-long tt_com_apartment(void)
+WINAPI long tt_com_apartment(void)
 {
     if (com_init && com_apt != APT_MTA) return (long)syscall(SYS_gettid);
     return com_init || orpc_dispatcher_mta || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) > 0 ? 0 : -1;
@@ -1961,7 +1961,7 @@ bool tt_com_is_builtin(const GUID &clsid)
     return com_find(clsid) != nullptr;
 }
 
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out)
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out)
 {
     for (custom_class_obj_entry *e = custom_class_objs; e; e = e->next)
         if (*e->clsid == clsid) return e->get_obj(iid, out);

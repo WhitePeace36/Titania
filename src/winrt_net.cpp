@@ -33,7 +33,7 @@
 #include <string>
 #include <vector>
 
-long tt_com_apartment(void); /* src/misc.cpp */
+WINAPI long tt_com_apartment(void); /* src/misc.cpp */
 bool tt_wlan_is_wireless(const char *ifname); /* src/wlanapi.cpp */
 bool tt_wlan_query_link(const char *ifname, std::string *ssid_out, int *rssi_out, uint32_t *quality_out, bool *secured_out); /* src/wlanapi.cpp */
 

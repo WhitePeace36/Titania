@@ -2905,7 +2905,7 @@ static WINAPI HRESULT tt_shdocvw_DllGetClassObject(const GUID *rclsid, const GUI
             if (SUCCEEDED(hr)) return hr;
         }
         if (clsid == CLSID_WebBrowser_ || clsid == CLSID_WebBrowser_V1_) {
-            HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+            WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
             void *obj = nullptr;
             HRESULT hr = tt_com_builtin_class_object(clsid, iid, &obj);
             if (hr < 0) return hr;

@@ -106,7 +106,7 @@ using namespace orpc;
 extern "C" void tt_extconn_acquire(tt::IUnknown *identity, const GUID &iid);
 extern "C" void tt_extconn_release(tt::IUnknown *identity, const GUID &iid);
 
-long tt_com_apartment(void);   /* misc.cpp */
+WINAPI long tt_com_apartment(void);   /* misc.cpp */
 bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
 void tt_orpc_put_byref_args(Wr &w, const void *dp, const Ctx &c);   /* orpc_types.cpp */
 void tt_orpc_get_byref_args(Rd &r, void *dp, const Ctx &c);

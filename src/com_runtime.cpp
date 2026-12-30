@@ -61,9 +61,9 @@ bool tt_pointer_moniker_is_null(void *mk);   /* ole32_moniker.cpp */
 #include <unistd.h>
 #include <vector>
 
-long tt_com_apartment(void);                                                       /* misc.cpp */
+WINAPI long tt_com_apartment(void);                                                       /* misc.cpp */
 bool tt_trace_budget(unsigned *n, const char *what);                               /* process.cpp */
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 HRESULT tt_com_builtin_create_instance(const GUID &clsid, tt::IUnknown *outer, const GUID &iid, void **out);
 
 #define CO_E_NOTINITIALIZED       ((HRESULT)0x800401F0)

@@ -502,7 +502,7 @@ static void retire_obj_push_list(tt_retire_obj_node *list)
     while (!__atomic_compare_exchange_n(&g_retire_obj_head, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
 
-tt_retire_obj_node *tt_retire_obj_alloc(tt_object *o, HANDLE h)
+WINAPI TT_NOSP tt_retire_obj_node *tt_retire_obj_alloc(tt_object *o, HANDLE h)
 {
     tt_retire_obj_node *n = nullptr;
     if (__builtin_expect(tls_retire_head != nullptr && !tt_unwind_ending, 1)) {
@@ -527,7 +527,7 @@ tt_retire_obj_node *tt_retire_obj_alloc(tt_object *o, HANDLE h)
     if (n) { n->obj = o; n->h = h; n->next = nullptr; }
     return n;
 }
-void tt_retire_obj_free(tt_retire_obj_node *n)
+WINAPI TT_NOSP void tt_retire_obj_free(tt_retire_obj_node *n)
 {
     if (!n) return;
     if (__builtin_expect(tls_retire_cnt < TLS_RETIRE_OBJ_CAP && tls_retire_state >= 0 && !tt_unwind_ending, 1)) {
@@ -560,15 +560,15 @@ void tt_retire_obj_free(tt_retire_obj_node *n)
     }
     delete n;
 }
-void tt_retire_obj_at_end(void *p)
+WINAPI TT_NOSP void tt_retire_obj_push(tt_retire_obj_node *n)
 {
-    auto *n = (tt_retire_obj_node *)p;
     if (!n) return;
     tt_retire_obj_node *head = __atomic_load_n(&g_retire_obj_head, __ATOMIC_RELAXED);
     do { n->next = head; }
     while (!__atomic_compare_exchange_n(&g_retire_obj_head, &head, n, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
-void tt_retire_obj_drain(void)
+void tt_retire_obj_at_end(void *p) { tt_retire_obj_push((tt_retire_obj_node *)p); }
+WINAPI void tt_retire_obj_drain(void)
 {
     bool has_teb = false;
     DWORD saved_err = 0;
@@ -3093,7 +3093,7 @@ static BOOL ex_ends(OVERLAPPED *ov, io_completion_t cb, NTSTATUS st, DWORD err, 
     tt_apc_let_go(th, a);
     return TRUE;
 }
-static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion_t cb, bool write)
+static WINAPI BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion_t cb, bool write)
 {
     if (!ov || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD ha = 0;
@@ -3225,7 +3225,7 @@ static WINAPI BOOL tt_WriteFileEx(HANDLE h, const void *b, DWORD n, OVERLAPPED *
  * unbuffered path reports it: pending with a packet. A read that starts at or after the end completes with
  * ERROR_HANDLE_EOF; one that reaches it returns the bytes up to it. */
 typedef union { uint64_t Buffer; uint64_t Alignment; } FILE_SEGMENT_ELEMENT_;
-static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD *reserved, OVERLAPPED *ov, bool write)
+static WINAPI BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD *reserved, OVERLAPPED *ov, bool write)
 {
     DWORD a = 0;
     tt::Ref o = file_handle(h, &a); int fd = o ? o->u.file.fd : -1;

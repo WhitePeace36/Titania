@@ -2875,7 +2875,7 @@ static WINAPI NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
     if (st) return st;
     if (r->u.timer.is_ir_timer) { extern NTSTATUS tt_timer_no_nt(tt_object *o); return tt_timer_no_nt(r.get()); }   /* sync.cpp */
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
-    extern bool tt_timer_cancel(tt_object *o);   /* sync.cpp */
+    extern WINAPI bool tt_timer_cancel(tt_object *o);   /* sync.cpp */
     BOOLEAN b = tt_timer_cancel(r.get()) ? 1 : 0;
     if (state && !tt_poke_copy(state, &b, sizeof b)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;

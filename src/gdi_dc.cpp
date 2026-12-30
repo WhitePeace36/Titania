@@ -956,6 +956,12 @@ static inline __attribute__((always_inline)) bool dc_fast_noop_val(HDC h, int fa
     static WINAPI TT_NOSP T tt_Set##name(HDC h, T v) { if (__builtin_expect(dc_fast_noop_val(h, fast_id, (uint32_t)v), 0)) return v; return set_##field##_slow(h, v); }
 DC_GETSET(TextColor, text, DC_FAST_TEXT, COLORREF, 0xFFFFFFFF)
 DC_GETSET(BkColor, bk, DC_FAST_BK, COLORREF, 0xFFFFFFFF)
+static WINAPI __attribute__((noinline, cold)) void dc_mf_dc_color_cold(gdi_dc *dc, bool pen, COLORREF c) { tt_mf_dc_color(dc, pen, c); }
+static WINAPI __attribute__((noinline, cold)) void dc_mf_layout_cold(gdi_dc *dc, DWORD v) { tt_mf_layout(dc, v); }
+static WINAPI __attribute__((noinline, cold)) void dc_mf_miter_cold(gdi_dc *dc, float l) { tt_mf_miter(dc, l); }
+static WINAPI __attribute__((noinline, cold)) void dc_mf_xform_cold(gdi_dc *dc, const float xf[6], DWORD mode, bool modify) { tt_mf_xform(dc, xf, mode, modify); }
+static WINAPI __attribute__((noinline, cold)) void dc_mf_int_cold(gdi_dc *dc, int kind, int val) { tt_mf_int(dc, kind, val); }
+static WINAPI __attribute__((noinline)) bool dc_get_vres_ms(HDC h, DWORD *vhr, DWORD *vvr, DWORD *vhs, DWORD *vvs) { return tt_gdi_get_virtual_resolution(h, vhr, vvr, vhs, vvs); }
 static WINAPI TT_NOSP COLORREF tt_GetDCBrushColor(HDC h) { return (COLORREF)dc_get_state_fast(h, DC_FAST_DC_BRUSH, 0xFFFFFFFFu, false); }
 static WINAPI COLORREF tt_SetDCBrushColor(HDC h, COLORREF v)
 {
@@ -963,7 +969,7 @@ static WINAPI COLORREF tt_SetDCBrushColor(HDC h, COLORREF v)
     if (!dc || dc->type == G_METADC) return 0xFFFFFFFFu;
     COLORREF o = dc->s.dc_brush; dc->s.dc_brush = v;
     dc_fast_publish(dc);
-    if (dc->mf && dc->type == G_ENHMETADC) tt_mf_dc_color(dc, false, v);
+    if (__builtin_expect(dc->mf && dc->type == G_ENHMETADC, 0)) dc_mf_dc_color_cold(dc, false, v);
     return o;
 }
 static WINAPI TT_NOSP COLORREF tt_GetDCPenColor(HDC h) { return (COLORREF)dc_get_state_fast(h, DC_FAST_DC_PEN, 0xFFFFFFFFu, false); }
@@ -973,7 +979,7 @@ static WINAPI COLORREF tt_SetDCPenColor(HDC h, COLORREF v)
     if (!dc || dc->type == G_METADC) return 0xFFFFFFFFu;
     COLORREF o = dc->s.dc_pen; dc->s.dc_pen = v;
     dc_fast_publish(dc);
-    if (dc->mf && dc->type == G_ENHMETADC) tt_mf_dc_color(dc, true, v);
+    if (__builtin_expect(dc->mf && dc->type == G_ENHMETADC, 0)) dc_mf_dc_color_cold(dc, true, v);
     return o;
 }
 /* Shared-lock reader for pure-read DC getters: acquires gdi_shared_guard_ms (or reuses an outer
@@ -1034,7 +1040,7 @@ static WINAPI DWORD tt_SetLayout(HDC h, DWORD v)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return 0xFFFFFFFFu;
-    if (dc->type == G_METADC) { if (dc->mf) tt_mf_layout(dc, v); return 1 /* LAYOUT_RTL */; }
+    if (dc->type == G_METADC) { if (dc->mf) dc_mf_layout_cold(dc, v); return 1 /* LAYOUT_RTL */; }
     DWORD o = dc->s.layout;
     dc->s.layout = v;
     if (v & 1 /* LAYOUT_RTL */) dc->s.mapmode = 8 /* MM_ANISOTROPIC */;
@@ -1071,8 +1077,7 @@ static WINAPI TT_NOSP int tt_SetROP2(HDC h, int r)
 }
 static WINAPI __attribute__((no_stack_protector)) int tt_GetPolyFillMode(HDC h) { return (int)dc_get_state_fast(h, DC_FAST_POLYFILL, 0u, true); }
 /* Win11 takes any mode, 0 included (7 returns the previous mode); fills treat all but WINDING (2) as ALTERNATE */
-static WINAPI int tt_SetPolyFillMode(HDC h, int m) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || m < 0) return 0; if (dc->mf) tt_mf_int(dc, MF_POLYFILL, m); if (dc->type == G_METADC) return 1; int o = dc->s.polyfill; dc->s.polyfill = m; dc_fast_publish(dc); return o; }
-static WINAPI __attribute__((noinline, cold)) void dc_mf_int_cold(gdi_dc *dc, int kind, int val) { tt_mf_int(dc, kind, val); }
+static WINAPI int tt_SetPolyFillMode(HDC h, int m) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || m < 0) return 0; if (__builtin_expect(dc->mf != nullptr, 0)) dc_mf_int_cold(dc, MF_POLYFILL, m); if (dc->type == G_METADC) return 1; int o = dc->s.polyfill; dc->s.polyfill = m; dc_fast_publish(dc); return o; }
 static WINAPI __attribute__((no_stack_protector)) int tt_GetStretchBltMode(HDC h) { return (int)dc_get_state_fast(h, DC_FAST_STRETCH, 0u, true); }
 static WINAPI TT_NOSP int tt_SetStretchBltMode(HDC h, int m)
 {
@@ -1125,7 +1130,7 @@ static WINAPI BOOL tt_SetMiterLimit(HDC h, float l, float *old)
     if (!(l >= 1.0f) || !std::isfinite(l)) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (old) tt_poke_struct(old, dc->s.miter);
     dc->s.miter = l;
-    if (dc->mf && dc->type == G_ENHMETADC) tt_mf_miter(dc, l);
+    if (__builtin_expect(dc->mf && dc->type == G_ENHMETADC, 0)) dc_mf_miter_cold(dc, l);
     return TRUE;
 }
 static WINAPI BOOL tt_GetMiterLimit(HDC h, float *l)
@@ -1456,8 +1461,8 @@ static WINAPI TT_NOSP BOOL tt_DPtoLP(HDC h, POINT *pts, int n)
     }
     return dptolp_slow(h, pts, n);
 }
-static int caps(gdi_dc *dc, int idx);
-static void fix_isotropic(gdi_dc *dc)
+static WINAPI int caps(gdi_dc *dc, int idx);
+static WINAPI void fix_isotropic(gdi_dc *dc)
 {
     gdi_dcstate &s = dc->s;
     if (s.mapmode != 7 || !s.wnd_ext.cx || !s.wnd_ext.cy) return;
@@ -1467,17 +1472,17 @@ static void fix_isotropic(gdi_dc *dc)
     else s.vp_ext.cx = mround(s.wnd_ext.cx * fabs(yr), s.vp_ext.cx);
 }
 static WINAPI __attribute__((no_stack_protector)) int tt_GetMapMode(HDC h) { return (int)dc_get_state_fast(h, DC_FAST_MAPMODE, 0u, false); }
-static WINAPI int tt_SetMapMode(HDC h, int m)
+static WINAPI TT_NOSP int tt_SetMapMode(HDC h, int m)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return 0;
-    if (dc->mf) tt_mf_int(dc, MF_MAPMODE, m);   /* recorded before it is checked: a bad mode fails at play time (Win11 26100) */
+    if (__builtin_expect(dc->mf != nullptr, 0)) dc_mf_int_cold(dc, MF_MAPMODE, m);   /* recorded before it is checked: a bad mode fails at play time (Win11 26100) */
     if (m < 1 || m > 8) return 0;
     int o = dc->s.mapmode;
     gdi_dcstate &s = dc->s;
     int hs = caps(dc, 4), vs = caps(dc, 6), hr = caps(dc, 8), vr = caps(dc, 10);
     DWORD vhr = 0, vvr = 0, vhs = 0, vvs = 0;
-    bool has_vres = tt_gdi_get_virtual_resolution(h, &vhr, &vvr, &vhs, &vvs);
+    bool has_vres = dc_get_vres_ms(h, &vhr, &vvr, &vhs, &vvs);
     if (has_vres) {
         hr = (int)vhr; vr = (int)vvr; hs = (int)vhs; vs = (int)vvs;
     }
@@ -1835,7 +1840,7 @@ static WINAPI TT_NOSP BOOL tt_GetTransform(HDC h, DWORD which, XFORM_ *x)
     }
     return tt_poke_struct(x, XFORM_{ (float)r.m11, (float)r.m12, (float)r.m21, (float)r.m22, (float)r.dx, (float)r.dy });
 }
-static bool valid_xform(const gdi_xform &m)
+static WINAPI bool valid_xform(const gdi_xform &m)
 {
     if (!std::isfinite(m.m11) || !std::isfinite(m.m12) || !std::isfinite(m.m21) ||
         !std::isfinite(m.m22) || !std::isfinite(m.dx) || !std::isfinite(m.dy)) return false;
@@ -1845,7 +1850,7 @@ static bool valid_xform(const gdi_xform &m)
     double det = prod(m.m11, m.m22) - prod(m.m12, m.m21);
     return std::isfinite(det) && det != 0;
 }
-static WINAPI BOOL tt_SetWorldTransform(HDC h, const XFORM_ *x)
+static WINAPI TT_NOSP BOOL tt_SetWorldTransform(HDC h, const XFORM_ *x)
 {
     float f[6];   /* the program's XFORM, read once */
     if (!x || !tt_peek_copy(f, x, sizeof f)) return FALSE;
@@ -1855,7 +1860,7 @@ static WINAPI BOOL tt_SetWorldTransform(HDC h, const XFORM_ *x)
     if (!valid_xform(t)) return FALSE;
     dc->s.world = t;
     dc_fast_publish(dc);
-    if (dc->mf && dc->type == G_ENHMETADC) tt_mf_xform(dc, f, 0, false);
+    if (__builtin_expect(dc->mf && dc->type == G_ENHMETADC, 0)) dc_mf_xform_cold(dc, f, 0, false);
     return TRUE;
 }
 /* an offset term: a zero offset adds nothing, even through an INF/NaN factor (Win11 CombineTransform) */
@@ -1873,7 +1878,7 @@ static inline gdi_xform mul(const gdi_xform &a, const gdi_xform &b)   /* a then 
     r.dx = off_term(a.dx, b.m11) + off_term(a.dy, b.m21) + b.dx; r.dy = off_term(a.dx, b.m12) + off_term(a.dy, b.m22) + b.dy;
     return r;
 }
-static WINAPI BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
+static WINAPI TT_NOSP BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
 {
     float f[6] = { 1, 0, 0, 1, 0, 0 };
     if (mode != 1 && (!x || !tt_peek_copy(f, x, sizeof f))) return FALSE;
@@ -1888,7 +1893,7 @@ static WINAPI BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
     default: return FALSE;
     }
     dc_fast_publish(dc);
-    if (dc->mf && dc->type == G_ENHMETADC) tt_mf_xform(dc, f, mode, true);
+    if (__builtin_expect(dc->mf && dc->type == G_ENHMETADC, 0)) dc_mf_xform_cold(dc, f, mode, true);
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_CombineTransform(XFORM_ *out, const XFORM_ *a, const XFORM_ *b)
@@ -1928,7 +1933,7 @@ static int print_caps(const tt_page_metrics &m, int idx)
     }
     return 0;
 }
-static int caps(gdi_dc *dc, int idx)
+static WINAPI int caps(gdi_dc *dc, int idx)
 {
     if (dc && dc->print) return print_caps(dc->print->m, idx);
     if (dc && dc->handle) {

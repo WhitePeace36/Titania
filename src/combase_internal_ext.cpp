@@ -50,7 +50,7 @@ extern "C" void tt_com_safe_release(void *);
 #include <unordered_set>
 #include <vector>
 
-long tt_com_apartment(void);                 /* src/misc.cpp */
+WINAPI long tt_com_apartment(void);                 /* src/misc.cpp */
 void *tt_ole_tls_alloc(void);                /* src/misc.cpp */
 bool tt_ole32_is_surrogate_registered(void); /* src/ole32_ext.cpp */
 

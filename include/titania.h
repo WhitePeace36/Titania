@@ -1653,8 +1653,8 @@ bool tt_named_section_unbundle(int sock, int *data_fd, int *hold, int *slot);
  * state; tt_obj_wake_locked(o); tt_shobj_unlock(o); tt_shobj_notify(o) if shared; tt_obj_unlock(o).
  * tt_obj_wake_locked hands the object to waiting threads directly (exact Windows wake
  * semantics). All of this is plain futex code: native threads without a TEB may call it. */
-void tt_obj_lock(tt_object *o);
-void tt_obj_unlock(tt_object *o);
+WINAPI void tt_obj_lock(tt_object *o);
+WINAPI void tt_obj_unlock(tt_object *o);
 void tt_file_canonicalize_path(tt_object *o);
 static inline char *tt_file_path_dup(tt_object *o)
 {
@@ -1685,7 +1685,7 @@ static inline bool tt_apc_closed(const tt_thread *t) { return !t || __atomic_loa
 bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr);   /* native threads too; false: out of memory or thread finished */
 bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr);
 void tt_apc_drain_free(tt_thread *t);
-void tt_alert_thread(tt_thread *t);                                             /* NtAlertResumeThread: user-mode alert */
+WINAPI void tt_alert_thread(tt_thread *t);                                             /* NtAlertResumeThread: user-mode alert */
 void tt_run_apcs(void);                                                         /* drain calling thread's queued user APCs without touching user_alerted */
 /* No-suspend regions. SuspendThread (and TerminateThread, which stops its target first) does not stop a
  * thread while it holds one of Titania's own locks: a thread parked for good, or killed, inside the handle
@@ -1753,6 +1753,8 @@ static inline __attribute__((always_inline)) int tt_mutex_unlock_ns(pthread_mute
     if (region && !r) tt_nosuspend_leave();
     return r;
 }
+WINAPI void tt_mutex_lock_ms(pthread_mutex_t *m);
+WINAPI void tt_mutex_unlock_ms(pthread_mutex_t *m);
 /* the plain functions, for a lock the program itself holds across calls (LdrLockLoaderLock) */
 static inline int tt_mutex_lock_plain(pthread_mutex_t *m) { return pthread_mutex_lock(m); }
 static inline int tt_mutex_trylock_plain(pthread_mutex_t *m) { return pthread_mutex_trylock(m); }
@@ -1904,10 +1906,10 @@ WINAPI tt_object *tt_handle_get(HANDLE h, int type);   /* type 0 = any; adds a r
 WINAPI void tt_object_release(tt_object *o);
 bool tt_object_try_ref(tt_object *o);   /* false: already being destroyed */
 bool tt_object_handle_pin(tt_object *o);   /* internal handle-count pin without allocating a guest handle slot */
-void tt_object_handle_unpin(tt_object *o);
-tt_object *tt_object_new(int type);
+WINAPI void tt_object_handle_unpin(tt_object *o);
+WINAPI tt_object *tt_object_new(int type);
 bool tt_handle_close(HANDLE h);
-bool tt_handle_close_if(HANDLE h, tt_object *expect);   /* only while h still refers to expect */
+WINAPI bool tt_handle_close_if(HANDLE h, tt_object *expect);   /* only while h still refers to expect */
 WINAPI bool tt_handle_close_if_ms(HANDLE h, tt_object *expect);
 NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect);   /* 0, STATUS_HANDLE_NOT_CLOSABLE, or STATUS_INVALID_HANDLE */
 bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts);
@@ -1928,6 +1930,7 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
 NTSTATUS tt_wcp_cancel(tt_object *wcp_obj, bool remove_signaled);
 HANDLE tt_timer2_create(void *sa, bool manual, LPCWSTR name, DWORD access);
 void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns);
+WINAPI bool tt_timer_cancel(tt_object *o);
 void tt_timer2_cancel(tt_object *o);
 HANDLE tt_std_handle(int fd);
 DWORD tt_wait(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable);
@@ -2335,8 +2338,8 @@ static inline __attribute__((always_inline)) bool tt_au_same(const char *s, unsi
     return (cp == 65001 || (cp == tt_acp && !tt_acp_table)) || ((cp == tt_acp ? tt_acp_ascii : tt_cp_ascii(cp)) && tt_str_ascii(s));
 }
 /* as tt_utf8_to_utf16 / tt_utf16_to_utf8 (slen -1: with the NUL; -1 back: out too small) in code page cp */
-int    tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen);
-int    tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen);
+WINAPI int tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen);
+WINAPI int tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen);
 WINAPI WCHAR *tt_a2w(const char *s, int len, unsigned cp);   /* code page -> malloc'd UTF-16 (len -1: NUL-terminated) */
 char  *tt_w2a(const WCHAR *w, int len, unsigned cp);  /* UTF-16 -> malloc'd code page */
 char  *tt_a2u(const char *s, int len, unsigned cp);   /* code page -> malloc'd UTF-8 */
@@ -2361,8 +2364,8 @@ const char *tt_cp_next_char(unsigned cp, const char *s);
 /* the ANSI code page's forms of the above */
 static inline WCHAR *tt_acp2w(const char *s, int len) { return tt_a2w(s, len, tt_acp); }
 static inline char *tt_w2acp(const WCHAR *w, int len) { return tt_w2a(w, len, tt_acp); }
-static inline int tt_acp_to_utf16(const char *s, int slen, WCHAR *out, int outlen) { return tt_mb_to_utf16(tt_acp, s, slen, out, outlen); }
-static inline int tt_utf16_to_acp(const WCHAR *w, int wlen, char *out, int outlen) { return tt_utf16_to_mb(tt_acp, w, wlen, out, outlen); }
+static inline WINAPI int tt_acp_to_utf16(const char *s, int slen, WCHAR *out, int outlen) { return tt_mb_to_utf16(tt_acp, s, slen, out, outlen); }
+static inline WINAPI int tt_utf16_to_acp(const WCHAR *w, int wlen, char *out, int outlen) { return tt_utf16_to_mb(tt_acp, w, wlen, out, outlen); }
 char  *tt_win_to_unix(const char *win);          /* malloc'd; resolves case-insensitively */
 /* Stack-buffer + stat-forwarding variant of tt_win_to_unix: returns sbo_buf if result fits, else malloc'd.
  * *out_state: 1 = exact lstat succeeded (*out_st valid), -1 = parent dir exists & settled negative miss, 0 = normal. */
@@ -2691,9 +2694,9 @@ public:
 class ScopedLock {
     pthread_mutex_t *m_;
 public:
-    explicit ScopedLock(pthread_mutex_t &m) : m_(&m) { pthread_mutex_lock(m_); }
-    ~ScopedLock() { if (m_) pthread_mutex_unlock(m_); }
-    void unlock() { if (m_) { pthread_mutex_unlock(m_); m_ = nullptr; } }
+    __attribute__((always_inline)) explicit ScopedLock(pthread_mutex_t &m) : m_(&m) { ::tt_mutex_lock_ms(m_); }
+    __attribute__((always_inline)) ~ScopedLock() { if (m_) ::tt_mutex_unlock_ms(m_); }
+    __attribute__((always_inline)) void unlock() { if (m_) { ::tt_mutex_unlock_ms(m_); m_ = nullptr; } }
     ScopedLock(const ScopedLock &) = delete;
     ScopedLock &operator=(const ScopedLock &) = delete;
 };
@@ -2794,9 +2797,9 @@ class Ref {
 public:
     Ref() : p_(nullptr) {}
     explicit Ref(tt_object *o) : p_(o) {}
-    ~Ref() { if (p_) tt_object_release(p_); }
+    __attribute__((always_inline)) ~Ref() { if (p_) tt_object_release(p_); }
     Ref(Ref &&o) noexcept : p_(o.p_) { o.p_ = nullptr; }
-    Ref &operator=(Ref &&o) noexcept { if (this != &o) { if (p_) tt_object_release(p_); p_ = o.p_; o.p_ = nullptr; } return *this; }
+    __attribute__((always_inline)) Ref &operator=(Ref &&o) noexcept { if (this != &o) { if (p_) tt_object_release(p_); p_ = o.p_; o.p_ = nullptr; } return *this; }
     Ref(const Ref &) = delete;
     Ref &operator=(const Ref &) = delete;
     tt_object *operator->() const { return p_; }
@@ -2816,7 +2819,7 @@ static inline bool tt_is_pseudo_handle(HANDLE h)
     LONG_PTR v = (LONG_PTR)h;
     return v == -1 || v == -2 || v == -4 || v == -5 || v == -6;
 }
-static inline NTSTATUS tt_nt_ref(HANDLE h, int want_type, tt::Ref &out)
+static inline WINAPI NTSTATUS tt_nt_ref(HANDLE h, int want_type, tt::Ref &out)
 {
     out = tt::Ref();
     LONG_PTR v = (LONG_PTR)h;

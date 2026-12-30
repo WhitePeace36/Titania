@@ -66,7 +66,7 @@ namespace {
 using tt::StackGuid;
 }
 
-extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 extern HRESULT tt_p123_create_dp8_threadpool(const GUID &iid, void **out);
 
 namespace tt_dplay {

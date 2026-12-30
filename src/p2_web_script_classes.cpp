@@ -93,7 +93,7 @@ bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp: a folder no rec
 
 extern void tt_com_register_progid(const char *progid, const GUID *clsid);
 extern void tt_com_register_class_object(const GUID *clsid, tt_com_factory get_obj);
-extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 extern HRESULT tt_msxml_read_stream(tt::IUnknown *u, std::string *out);
 extern HRESULT tt_p2_mshtml_create_xmlview(const GUID &iid, void **out);
 

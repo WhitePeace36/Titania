@@ -1277,7 +1277,7 @@ HRESULT create_wmiutils(const GUID &iid, void **out)
 TT_COM_CLASS(WbemDefPath, CLSID_WbemDefPath, create_wmiutils<WbemDefPath>)
 TT_COM_CLASS(WbemStatusCode, CLSID_WbemStatusCode, create_wmiutils<WbemStatusCodeText>)
 
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_wmiutils_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;

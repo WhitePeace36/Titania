@@ -91,7 +91,7 @@ template <class T>
 
 extern void tt_com_register_progid(const char *progid, const GUID *clsid);
 extern void tt_com_register_class_object(const GUID *clsid, tt_com_factory get_obj);
-extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 extern void tt_ddraw_enable_dd3(void *dd);
 
 namespace tt_p123_com {

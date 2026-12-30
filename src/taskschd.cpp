@@ -3271,7 +3271,7 @@ __attribute__((constructor)) static void taskschd_progids(void)
     tt_com_register_progid("Schedule.Service.1", &CLSID_TaskScheduler_);
 }
 
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_taskschd_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     if (!out_ok(out)) return E_POINTER;

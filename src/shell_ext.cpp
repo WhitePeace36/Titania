@@ -2772,7 +2772,7 @@ static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r)
     return hr < 0 ? hr : E_INVALIDARG_;
 }
 /* RoGetAgileReference: wraps an interface pointer for cross-apartment resolution via real COM marshaling. */
-long tt_com_apartment(void);   /* misc.cpp */
+WINAPI long tt_com_apartment(void);   /* misc.cpp */
 namespace tt_shell_ext_com {
 struct IAgileReference_ : tt::IUnknown { virtual HRESULT WINAPI Resolve(const GUID &, void **) = 0; };
 struct IContextCallback_s : tt::IUnknown {
@@ -7377,7 +7377,7 @@ static WINAPI HRESULT tt_GetCurrentProcessExplicitAppUserModelID(WCHAR **out)
 
 /* ================================================================== Win26100 SHELL32 Extensions (100) */
 
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 
 static WINAPI HRESULT tt_shell32_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_shell32_DllRegisterServer(void) { return S_OK; }
@@ -9381,7 +9381,7 @@ TT_EXPORTS("uxtheme", uxtheme,
     TT_X(IsThemeBackgroundPartiallyTransparent), TT_X(DrawThemeParentBackground), TT_X(EnableThemeDialogTexture), TT_X(GetWindowTheme),
     TT_X(IsCompositionActive), TT_X(GetCurrentThemeName))
 TT_EXPORTS("dwmapi", dwm_ext, TT_X(DwmDefWindowProc))
-HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_oleacc_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
