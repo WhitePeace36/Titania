@@ -376,7 +376,7 @@ bool db_used_safe(DBH *l, size_t *out)
         DWORD sz = 0;
         memcpy(&sz, p, 4);
         if (!sz) { *out = n; return true; }
-        if (sz < sizeof(DBH) || sz > 0x7fffff00u || !tt_mem_readable(p, sz)) return false;
+        if (sz < sizeof(DBH) || !tt_mem_readable(p, sz)) return false;
         DWORD sig = 0;
         memcpy(&sig, p + 4, 4);
         if (sig == DB_CONTAINER) {
@@ -385,7 +385,7 @@ bool db_used_safe(DBH *l, size_t *out)
             memcpy(&inner_sz, p + sizeof(DBH), 4);
             if (inner_sz < sizeof(DBH) || inner_sz > sz - sizeof(DBH)) return false;
         }
-        if (!tt::checked_add(n, (size_t)sz, &n) || n > 0x7fffffffu) return false;
+        if (!tt::checked_add(n, (size_t)sz, &n) || n > (size_t)SIZE_MAX - 4u) return false;
         p += sz;
     }
 }
@@ -420,14 +420,18 @@ static WINAPI BOOL tt_SHAddDataBlock(DBH **list, const DBH *item)
     DBH hdr;
     memcpy(&hdr, item, sizeof hdr);
     if (hdr.size < sizeof(DBH) || hdr.sig == DB_CONTAINER) return FALSE;
-    if (hdr.size > 0x7fffff00 || !tt_mem_readable(item, hdr.size)) return FALSE;   /* size math must not wrap */
-    DWORD size = hdr.size & 3 ? ((hdr.size + 3) & ~3u) + (DWORD)sizeof(DBH) : hdr.size;
+    DWORD size = hdr.size;
+    if (hdr.size & 3u) {
+        if (hdr.size > UINT32_MAX - 3u - (DWORD)sizeof(DBH)) return FALSE;
+        size = ((hdr.size + 3u) & ~3u) + (DWORD)sizeof(DBH);
+    }
+    if (!tt_mem_readable(item, hdr.size)) return FALSE;
     DBH *cur = nullptr;
     memcpy(&cur, list, sizeof cur);
     size_t used = 0;
     if (cur && !db_used_safe(cur, &used)) return FALSE;
     size_t total = 0;
-    if (!tt::checked_add(used, (size_t)size, &total) || !tt::checked_add(total, (size_t)4, &total) || total > 0xffffffffu)
+    if (!tt::checked_add(used, (size_t)size, &total) || !tt::checked_add(total, (size_t)4, &total))
         return FALSE;
     DBH *l = cur
         ? (DBH *)tt_LocalReAlloc(cur, total, 0x42 /* LMEM_MOVEABLE | LMEM_ZEROINIT */)
@@ -435,7 +439,7 @@ static WINAPI BOOL tt_SHAddDataBlock(DBH **list, const DBH *item)
     if (!l) return FALSE;
     memcpy(list, &l, sizeof l);
     DBH *at = (DBH *)((BYTE *)l + used), *dst = at;
-    memset(at, 0, size + 4);
+    memset(at, 0, (size_t)size + 4u);
     if (size != hdr.size) { at->size = size; at->sig = DB_CONTAINER; dst = at + 1; }
     memcpy(dst, item, hdr.size);
     dst->size = hdr.size;

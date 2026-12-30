@@ -1779,12 +1779,17 @@ static WINAPI char *tt_StrChrA_MB(const char *pszStart, WORD wMatch, DWORD dwFla
     unsigned target = (dbcs && tt_cp_lead(tbl, (BYTE)wMatch)) ? (wMatch & 0xFFFFu) : (wMatch & 0xFFu);
     if (target == 0) return nullptr;
 
-    for (size_t i = 0; i < 0x1000000u; ) {
+    size_t max_bytes = UINTPTR_MAX - (uintptr_t)pszStart;
+    for (size_t i = 0; ; ) {
         BYTE b0 = 0;
         NTSTATUS st = 0;
         if (!tt_probe_read_val((const BYTE *)pszStart + i, &b0, &st)) return nullptr;
         if (b0 == 0) return nullptr;
         if (dbcs && tt_cp_lead(tbl, b0)) {
+            if (i == max_bytes) {
+                if ((unsigned)b0 == target) return (char *)(pszStart + i);
+                return nullptr;
+            }
             BYTE b1 = 0;
             if (!tt_probe_read_val((const BYTE *)pszStart + i + 1, &b1, &st)) return nullptr;
             if (b1 == 0) {
@@ -1794,13 +1799,14 @@ static WINAPI char *tt_StrChrA_MB(const char *pszStart, WORD wMatch, DWORD dwFla
             /* Little-endian WORD packing: lead in low byte, trail in high byte. */
             unsigned ch = (unsigned)b0 | ((unsigned)b1 << 8);
             if (ch == target) return (char *)(pszStart + i);
+            if (max_bytes - i < 2u) return nullptr;
             i += 2;
         } else {
             if ((unsigned)b0 == target) return (char *)(pszStart + i);
+            if (i == max_bytes) return nullptr;
             i += 1;
         }
     }
-    return nullptr;
 }
 
 /* ============================================================================

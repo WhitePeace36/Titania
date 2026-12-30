@@ -854,18 +854,26 @@ static bool uaw_read_u16(const uint8_t *p, WCHAR *out)
     return true;
 }
 
+static inline size_t uaw_max_chars(const void *p)
+{
+    size_t avail = UINTPTR_MAX - (uintptr_t)p;
+    return avail >= 1u ? ((avail - 1u) / 2u + 1u) : 0u;
+}
+
 static bool uaw_read_str(const void *p, size_t max_chars, std::u16string &out)
 {
     if (!p) return false;
     const uint8_t *b = (const uint8_t *)p;
+    size_t lim = std::min(max_chars, uaw_max_chars(b));
     out.clear();
-    for (size_t i = 0; i < max_chars; i++) {
+    for (size_t i = 0; i < lim; i++) {
         WCHAR ch = 0;
-        if (!uaw_read_u16(b + i * 2, &ch)) return false;
+        if (!uaw_read_u16(b + i * 2u, &ch)) return false;
         if (ch == 0) return true;
+        if (out.size() == out.capacity() && !tt::try_str_reserve(out, out.size() + 1u)) return false;
         out.push_back((char16_t)ch);
     }
-    return true;
+    return false;
 }
 
 /* ==================================================================
@@ -1112,10 +1120,11 @@ static CDECL SIZE_T tt_uaw_wcslen(const void *String)
     SaveLastError sle;
     if (!String) return 0;
     const uint8_t *b = (const uint8_t *)String;
+    SIZE_T lim = (SIZE_T)uaw_max_chars(b);
     SIZE_T len = 0;
-    for (; len < 0x10000000u; len++) {
+    for (; len < lim; len++) {
         WCHAR ch = 0;
-        if (!uaw_read_u16(b + len * 2, &ch)) return 0;
+        if (!uaw_read_u16(b + len * 2u, &ch)) return 0;
         if (ch == 0) break;
     }
     return len;
@@ -2018,7 +2027,7 @@ static WINAPI int tt_uaw_lstrcmpW(const void *String1, const void *String2)
     if (!String1) return -1;
     if (!String2) return 1;
     std::u16string a, b;
-    if (!uaw_read_str(String1, 0x1000000u, a) || !uaw_read_str(String2, 0x1000000u, b)) return 0;
+    if (!uaw_read_str(String1, (size_t)INT_MAX, a) || !uaw_read_str(String2, (size_t)INT_MAX, b)) return 0;
     int r = tt_nls_compare(tt_nls_user(), 0, (const WCHAR *)a.data(), (int)a.size(),
                            (const WCHAR *)b.data(), (int)b.size());
     return r ? (r - 2) : 0;
@@ -2031,7 +2040,7 @@ static WINAPI int tt_uaw_lstrcmpiW(const void *String1, const void *String2)
     if (!String1) return -1;
     if (!String2) return 1;
     std::u16string a, b;
-    if (!uaw_read_str(String1, 0x1000000u, a) || !uaw_read_str(String2, 0x1000000u, b)) return 0;
+    if (!uaw_read_str(String1, (size_t)INT_MAX, a) || !uaw_read_str(String2, (size_t)INT_MAX, b)) return 0;
     int r = tt_nls_compare(tt_nls_user(), 1u /* NORM_IGNORECASE */, (const WCHAR *)a.data(), (int)a.size(),
                            (const WCHAR *)b.data(), (int)b.size());
     return r ? (r - 2) : 0;
@@ -2042,8 +2051,9 @@ static WINAPI int tt_uaw_lstrlenW(const void *String)
     SaveLastError sle;
     if (!String) return 0;
     const uint8_t *b = (const uint8_t *)String;
+    size_t lim = std::min((size_t)INT_MAX, uaw_max_chars(b));
     int len = 0;
-    for (; len < INT_MAX; len++) {
+    for (; (size_t)len < lim; len++) {
         WCHAR ch = 0;
         if (!uaw_read_u16(b + (size_t)len * 2u, &ch)) return 0;
         if (ch == 0) break;
@@ -2056,7 +2066,7 @@ static CDECL void *tt_uaw_wcschr(const void *String, WCHAR Character)
     SaveLastError sle;
     if (!String) return nullptr;
     const uint8_t *b = (const uint8_t *)String;
-    for (size_t i = 0; i < 0x10000000u; i++) {
+    for (size_t i = 0, lim = uaw_max_chars(b); i < lim; i++) {
         WCHAR ch = 0;
         if (!uaw_read_u16(b + i * 2u, &ch)) return nullptr;
         if (ch == Character) return (void *)(b + i * 2u);
@@ -2070,7 +2080,7 @@ static CDECL void *tt_uaw_wcscpy(void *Destination, const void *Source)
     SaveLastError sle;
     if (!Destination || !Source) return nullptr;
     std::u16string src;
-    if (!uaw_read_str(Source, 0x1000000u, src)) return nullptr;
+    if (!uaw_read_str(Source, SIZE_MAX / 2u - 1u, src)) return nullptr;
     size_t bytes = (src.size() + 1u) * 2u;
     if (!tt_probe_write(Destination, bytes)) return nullptr;
     uint8_t *d = (uint8_t *)Destination;
@@ -2088,7 +2098,7 @@ static CDECL int tt_uaw_wcsicmp(const void *String1, const void *String2)
     if (!String2) return 1;
     const uint8_t *a = (const uint8_t *)String1;
     const uint8_t *b = (const uint8_t *)String2;
-    for (size_t i = 0; i < 0x10000000u; i++) {
+    for (size_t i = 0, lim = std::min(uaw_max_chars(a), uaw_max_chars(b)); i < lim; i++) {
         WCHAR ca = 0, cb = 0;
         if (!uaw_read_u16(a + i * 2u, &ca) || !uaw_read_u16(b + i * 2u, &cb)) return 0;
         WCHAR la = fold_lower_u16(ca);
@@ -2105,7 +2115,7 @@ static CDECL void *tt_uaw_wcsrchr(const void *String, WCHAR Character)
     if (!String) return nullptr;
     const uint8_t *b = (const uint8_t *)String;
     void *last = nullptr;
-    for (size_t i = 0; i < 0x10000000u; i++) {
+    for (size_t i = 0, lim = uaw_max_chars(b); i < lim; i++) {
         WCHAR ch = 0;
         if (!uaw_read_u16(b + i * 2u, &ch)) return nullptr;
         if (ch == Character) last = (void *)(b + i * 2u);

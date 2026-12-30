@@ -9897,6 +9897,7 @@ run "test_h50_p1_abi5_av3_caps_1440 (Bug Hunt 50 P1s: H50-ABI-05/06/04/03, H50-A
 run "test_h50_p1_abi2_rem_1440 (Bug Hunt 50 H50-ABI-02/AV-08/UNI-07/AV-10/DLK-07/PRF-10 across 14 modules)" "TEST_H50_P1_ABI2_REM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h50_p1_abi2_rem_1440.exe
 run "test_h50_p1_uni3_selfpin_1440 (Bug Hunt 50 P1 H50-UNI-03 SelfPin+ComBoxNode, H50-UNI-04 IStream staging, H50-UNI-08 msxml/oleaut32 BSTR)" "TEST_H50_P1_UNI3_SELFPIN_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h50_p1_uni3_selfpin_1440.exe
 run "test_h50_p1_uni3_4_b_1440 (Bug Hunt 50 P1 H50-UNI-03/04/08/09: SelfPin batch B, guest IStream staging/partial loops, xml_esc.h, wic_codecs TIFF 4GiB)" "TEST_H50_P1_UNI3_4_B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h50_p1_uni3_4_b_1440.exe
+run "test_h50_p2_uni9_caps_1440 (Bug Hunt 50 H50-UNI-09 readlink/realpath & artificial caps + H50-UNI-08 BSTR helpers)" "TEST_H50_P2_UNI9_CAPS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h50_p2_uni9_caps_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

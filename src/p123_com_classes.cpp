@@ -33,6 +33,7 @@
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "util/k32_alloc.h"
+#include "util/oleaut_decl.h"
 #include "fingerprint.h"
 #include "com.h"
 #include "com_server.h"
@@ -468,13 +469,12 @@ static bool safe_read_bstr_utf8(BSTR b, std::string *out)
 
 static BSTR alloc_bstr_u16(const std::u16string &s)
 {
-    if (s.size() > (size_t)UINT32_MAX) return nullptr;
-    return tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+    return tt_alloc_bstr(s);
 }
 
 static BSTR alloc_bstr_utf8(const std::string &s)
 {
-    return alloc_bstr_u16(tt_utf8_to_u16(s));
+    return tt_alloc_bstr_utf8_len(s.data(), s.size());
 }
 
 static WCHAR *alloc_co_wstr(const std::u16string &s)

@@ -64,6 +64,7 @@
 #include "util/fnv1a.h"
 #include "util/open_eintr.h"
 #include "util/readdir.h"
+#include "util/readlink_str.h"
 #include "util/stale_temp.h"
 #include "util/vdf.h"
 #include <algorithm>
@@ -177,12 +178,10 @@ std::string tt_bundled_path(const char *sub)
 {
     static const std::string self = [] {   /* the runtime's directory: it does not move */
         const char *bin = tt_runtime_binary_path();
-        static char b[PATH_MAX];   /* once, under the static's guard: not on a small program thread stack */
+        std::string b;
         if (!strcmp(bin, "/proc/self/exe")) {
-            ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
-            if (n <= 0) return std::string();
-            b[n] = 0;
-            bin = b;
+            if (!tt_readlink_str("/proc/self/exe", b)) return std::string();
+            bin = b.c_str();
         }
         const char *sl = strrchr(bin, '/');
         return sl ? std::string(bin, (size_t)(sl - bin)) : std::string();
@@ -215,11 +214,10 @@ static void bundled_init(void)
         bundled_nvapi = tt_bundled_path(TT_64 ? "dxvk-nvapi/x64" : "dxvk-nvapi/x32");
         bundled_d7vk = tt_bundled_path(TT_64 ? "d7vk/x64" : "d7vk/x32");   /* d7vk 2.4 has no 64-bit build */
         bundled_ls = tt_bundled_path(TT_64 ? "lsteamclient/x86_64-windows" : "lsteamclient/i386-windows");
-        std::string ly = tt_bundled_path("dxvk-nvapi/layer");
-        char real[4096];   /* canonical: it goes into VK_ADD_IMPLICIT_LAYER_PATH and is looked for there again */
-        if (!ly.empty() && realpath(ly.c_str(), real)) bundled_nvapi_layer = real;
+        std::string ly = tt_bundled_path("dxvk-nvapi/layer"), real;
+        if (!ly.empty() && tt_realpath_str(ly.c_str(), real)) bundled_nvapi_layer = std::move(real);
         /* once, not for each DLL: the manifest names the files so */
-        for (std::string *d : { &bundled_dxvk, &bundled_vkd3d, &bundled_nvapi, &bundled_d7vk }) if (!d->empty() && realpath(d->c_str(), real)) *d = real;
+        for (std::string *d : { &bundled_dxvk, &bundled_vkd3d, &bundled_nvapi, &bundled_d7vk }) if (!d->empty() && tt_realpath_str(d->c_str(), real)) *d = std::move(real);
         if (!bundled_dxvk.empty()) TT_TRACE("bundled DXVK: %s\n", bundled_dxvk.c_str());
         if (!bundled_vkd3d.empty()) TT_TRACE("bundled VKD3D-Proton: %s\n", bundled_vkd3d.c_str());
         if (!bundled_nvapi.empty()) TT_TRACE("bundled dxvk-nvapi: %s\n", bundled_nvapi.c_str());
@@ -265,8 +263,8 @@ static void proton_init_impl(void)
         scan("/usr/share/steam/compatibilitytools.d", NULL, best, best_has_ls, best_t);
         proton_root = best;
     }
-    char real[PATH_MAX];   /* once, as above */
-    if (!proton_root.empty() && realpath(proton_root.c_str(), real)) proton_root = real;
+    std::string real;
+    if (!proton_root.empty() && tt_realpath_str(proton_root.c_str(), real)) proton_root = std::move(real);
     if (!proton_root.empty()) TT_TRACE("proton: using %s\n", proton_root.c_str());
 }
 static void proton_init(void) { pthread_once(&proton_init_once, proton_init_impl); }
@@ -556,34 +554,30 @@ static bool stage_reconcile_one(int dirfd, const char *dir_path, const std::stri
             std::erase_if(recs, named);
             dirty = true;
         } else if (exists && S_ISLNK(dst_st.st_mode) && is_legacy_link) {
-            char cur[4096];
-            ssize_t l = readlinkat(dirfd, actual.c_str(), cur, sizeof cur - 1);
-            if (l > 0) {
-                cur[l] = 0;
-                if (is_legacy_link(cur, dirfd, actual.c_str(), ctx)) unlinkat(dirfd, actual.c_str(), 0);
-            }
+            std::string cur;
+            if (tt_readlinkat_str(dirfd, actual.c_str(), cur) && is_legacy_link(cur.c_str(), dirfd, actual.c_str(), ctx))
+                unlinkat(dirfd, actual.c_str(), 0);
         }
         return false;
     }
 
     struct stat src_st;
     if (stat(src, &src_st) || !S_ISREG(src_st.st_mode)) return false;
-    char real_src[PATH_MAX];
+    std::string real_src;
     const char *canon_src = src;
 
     bool can_write = !exists;
     if (exists) {
         if (it != recs.end() && rec_matches_dst(*it, dst_st)) {
-            if (!rec_matches_src(*it, src, src_st) && realpath(src, real_src)) canon_src = real_src;
+            if (!rec_matches_src(*it, src, src_st) && tt_realpath_str(src, real_src)) canon_src = real_src.c_str();
             if (rec_matches_src(*it, canon_src, src_st)) {
                 if (actual_out) *actual_out = actual;
                 return true;
             }
             can_write = true;
         } else if (S_ISLNK(dst_st.st_mode) && is_legacy_link) {
-            char cur[4096];
-            ssize_t l = readlinkat(dirfd, actual.c_str(), cur, sizeof cur - 1);
-            if (l > 0) { cur[l] = 0; can_write = is_legacy_link(cur, dirfd, actual.c_str(), ctx); }
+            std::string cur;
+            if (tt_readlinkat_str(dirfd, actual.c_str(), cur)) can_write = is_legacy_link(cur.c_str(), dirfd, actual.c_str(), ctx);
         } else if (replace_builtin_stub && S_ISREG(dst_st.st_mode) && dir_path && *dir_path) {
             std::string full = std::string(dir_path) + "/" + actual;
             if (tt_builtin_stub_file(full.c_str())) can_write = true;
@@ -593,7 +587,7 @@ static bool stage_reconcile_one(int dirfd, const char *dir_path, const std::stri
          * future Proton/DXVK updates apply instead of leaving it frozen. */
         if (!can_write && S_ISREG(dst_st.st_mode) && (uint64_t)dst_st.st_size == (uint64_t)src_st.st_size &&
             files_equal_at(dirfd, actual.c_str(), src, (uint64_t)src_st.st_size)) {
-            if (canon_src == src && realpath(src, real_src)) canon_src = real_src;
+            if (canon_src == src && tt_realpath_str(src, real_src)) canon_src = real_src.c_str();
             StageRec nr;
             nr.name = actual; nr.src = canon_src;
             nr.src_size = (uint64_t)src_st.st_size; nr.src_sec = src_st.st_mtim.tv_sec; nr.src_nsec = src_st.st_mtim.tv_nsec;
@@ -616,7 +610,7 @@ static bool stage_reconcile_one(int dirfd, const char *dir_path, const std::stri
 
     struct stat new_src = {}, new_dst = {};
     char tmp[128];
-    if (canon_src == src && realpath(src, real_src)) canon_src = real_src;
+    if (canon_src == src && tt_realpath_str(src, real_src)) canon_src = real_src.c_str();
     if (!stage_copy_at(dirfd, canon_src, tmp, &new_src, &new_dst)) { if (copy_failed) *copy_failed = true; return false; }
     StageRec nr;
     nr.name = actual; nr.src = canon_src;
@@ -868,8 +862,8 @@ void tt_stage_files_at(int dirfd, const tt_stage_item *items, size_t count,
 static std::string bundled_ls_canon(void)
 {
     if (bundled_ls.empty()) return "";
-    char real[PATH_MAX];
-    return realpath(bundled_ls.c_str(), real) ? std::string(real) : bundled_ls;
+    std::string real;
+    return tt_realpath_str(bundled_ls.c_str(), real) ? real : bundled_ls;
 }
 static uint64_t proton_cfg_hash(void)
 {
@@ -1261,9 +1255,9 @@ static std::string nvidia_wine_dir(void)
 {
     auto has = [](const std::string &d) { struct stat st; return !d.empty() && !stat((d + "/nvngx.dll").c_str(), &st) && S_ISREG(st.st_mode); };
     if (const char *o = getenv("TITANIA_NVNGX_DIR"); o && *o) {   /* absolute (the links' targets), resolved */
-        char real[4096];
+        std::string real;
         if (!strcmp(o, "0")) return "";
-        if (*o != '/' || !realpath(o, real)) { tt_log("TITANIA_NVNGX_DIR=%s: not an absolute path to a directory\n", o); return ""; }
+        if (*o != '/' || !tt_realpath_str(o, real)) { tt_log("TITANIA_NVNGX_DIR=%s: not an absolute path to a directory\n", o); return ""; }
         return has(real) ? real : "";
     }
     std::vector<std::string> libs;
@@ -1274,12 +1268,11 @@ static std::string nvidia_wine_dir(void)
     for (const char *d : { "/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib", "/lib64", "/lib/x86_64-linux-gnu", "/run/opengl-driver/lib" }) libs.push_back(d);
     for (const std::string &d : libs) {
         for (const char *so : { "/libGLX_nvidia.so.0", "/libnvidia-ngx.so.1" }) {
-            std::string p = d + so;
-            char real[4096];
-            if (access(p.c_str(), F_OK) || !realpath(p.c_str(), real)) continue;
-            const char *slash = strrchr(real, '/');
-            if (!slash) continue;
-            std::string w = std::string(real, slash - real) + "/nvidia/wine";
+            std::string p = d + so, real;
+            if (access(p.c_str(), F_OK) || !tt_realpath_str(p.c_str(), real)) continue;
+            size_t slash = real.rfind('/');
+            if (slash == std::string::npos) continue;
+            std::string w = real.substr(0, slash) + "/nvidia/wine";
             if (has(w)) return w;
         }
     }

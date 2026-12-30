@@ -3488,9 +3488,12 @@ static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, 
     WCHAR *w = w_sbo;
     DWORD cap = 512;
     DWORD n = psapi_module_filename_w(p, h, w, cap);
-    while (n >= cap - 1 && cap <= len && cap <= 0x40000000u && (size_t)cap <= SIZE_MAX / (2 * sizeof(WCHAR))) {
-        DWORD next_cap = cap * 2;
-        if (len < 0xFFFFFFFFu && next_cap > len + 1) next_cap = len + 1;
+    while (n >= cap - 1 && cap <= len && cap < UINT32_MAX) {
+        DWORD next_cap = cap <= UINT32_MAX / 2u ? cap * 2u : UINT32_MAX;
+        if (len < UINT32_MAX && next_cap > len + 1u) next_cap = len + 1u;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)next_cap, sizeof(WCHAR), &bytes) || !tt::can_alloc_hw(bytes))
+            return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
         w_dyn.reset(new (std::nothrow) WCHAR[next_cap]);
         if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
         w = w_dyn.get();
@@ -3516,11 +3519,15 @@ static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, D
     WCHAR *w = w_sbo;
     DWORD cap = 512;
     DWORD n = psapi_module_filename_w(p, h, w, cap);
-    while (n >= cap - 1 && cap <= 0x40000000u && (size_t)cap <= SIZE_MAX / (2 * sizeof(WCHAR))) {
-        cap *= 2;
-        w_dyn.reset(new (std::nothrow) WCHAR[cap]);
+    while (n >= cap - 1 && cap < UINT32_MAX) {
+        DWORD next_cap = cap <= UINT32_MAX / 2u ? cap * 2u : UINT32_MAX;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)next_cap, sizeof(WCHAR), &bytes) || !tt::can_alloc_hw(bytes))
+            return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        w_dyn.reset(new (std::nothrow) WCHAR[next_cap]);
         if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
         w = w_dyn.get();
+        cap = next_cap;
         n = psapi_module_filename_w(p, h, w, cap);
     }
     if (!n) return 0;
@@ -3584,11 +3591,15 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameW(HANDLE p, WCHAR *buf, DWORD l
     WCHAR *w = w_sbo;
     DWORD cap = 512;
     DWORD n = psapi_module_filename_w(p, NULL, w, cap);
-    while (n >= cap - 1 && cap <= 0x40000000u && (size_t)cap <= SIZE_MAX / (2 * sizeof(WCHAR))) {
-        cap *= 2;
-        w_dyn.reset(new (std::nothrow) WCHAR[cap]);
+    while (n >= cap - 1 && cap < UINT32_MAX) {
+        DWORD next_cap = cap <= UINT32_MAX / 2u ? cap * 2u : UINT32_MAX;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)next_cap, sizeof(WCHAR), &bytes) || !tt::can_alloc_hw(bytes))
+            return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        w_dyn.reset(new (std::nothrow) WCHAR[next_cap]);
         if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
         w = w_dyn.get();
+        cap = next_cap;
         n = psapi_module_filename_w(p, NULL, w, cap);
     }
     if (!n) return 0;
@@ -3606,14 +3617,19 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameA(HANDLE p, char *buf, DWORD le
     WCHAR *w = w_sbo;
     DWORD cap = 512;
     DWORD n = tt_K32GetProcessImageFileNameW(p, w, cap);
-    while (!n && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER && cap <= 0x40000000u && (size_t)cap <= SIZE_MAX / (2 * sizeof(WCHAR))) {
-        cap *= 2;
-        WCHAR *nbuf = (WCHAR *)malloc((size_t)cap * sizeof(WCHAR));
+    while (!n && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER && cap < UINT32_MAX) {
+        DWORD next_cap = cap <= UINT32_MAX / 2u ? cap * 2u : UINT32_MAX;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)next_cap, sizeof(WCHAR), &bytes) || !tt::can_alloc_hw(bytes)) {
+            w_undo.end(); free(w_dyn); return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        }
+        WCHAR *nbuf = (WCHAR *)malloc(bytes);
         if (!nbuf) { w_undo.end(); free(w_dyn); return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0); }
         w_undo.held(nbuf);
         free(w_dyn);
         w_dyn = nbuf;
         w = w_dyn;
+        cap = next_cap;
         n = tt_K32GetProcessImageFileNameW(p, w, cap);
     }
     if (!n) { w_undo.end(); free(w_dyn); return 0; }
@@ -6711,11 +6727,15 @@ static WINAPI DWORD tt_K32GetMappedFileNameA(HANDLE p, void *addr, char *buf, DW
     WCHAR *w = w_sbo;
     DWORD cap = 512;
     DWORD n = tt_K32GetMappedFileNameW(p, addr, w, cap);
-    while (n == cap && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER && cap <= 0x40000000u && (size_t)cap <= SIZE_MAX / (2 * sizeof(WCHAR))) {
-        cap *= 2;
-        w_dyn.reset(new (std::nothrow) WCHAR[cap]);
+    while (n == cap && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER && cap < UINT32_MAX) {
+        DWORD next_cap = cap <= UINT32_MAX / 2u ? cap * 2u : UINT32_MAX;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)next_cap, sizeof(WCHAR), &bytes) || !tt::can_alloc_hw(bytes))
+            return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        w_dyn.reset(new (std::nothrow) WCHAR[next_cap]);
         if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
         w = w_dyn.get();
+        cap = next_cap;
         n = tt_K32GetMappedFileNameW(p, addr, w, cap);
     }
     if (!n) return 0;

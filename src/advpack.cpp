@@ -1354,15 +1354,18 @@ LONG file_save_restore_impl(const std::vector<ustr> *files, const ustr *dir, con
     if (files && !files->empty()) {
         targets = *files;
     } else {
-        size_t cap = 4096;
+        DWORD cap = 4096;
         std::unique_ptr<WCHAR[]> keys;
         DWORD n = 0;
         for (;;) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)cap, sizeof(WCHAR), &bytes) || !tt::can_alloc_hw(bytes))
+                return HR_E_OUTOFMEMORY;
             keys.reset(new (std::nothrow) WCHAR[cap]());
             if (!keys) return HR_E_OUTOFMEMORY;
-            n = get_ini((const WCHAR *)sec, nullptr, (const WCHAR *)u"", keys.get(), (DWORD)cap, wc(ini));
-            if (n < cap - 2 || cap >= 0x40000000u) break;
-            cap *= 2;
+            n = get_ini((const WCHAR *)sec, nullptr, (const WCHAR *)u"", keys.get(), cap, wc(ini));
+            if (n < cap - 2u || cap == UINT32_MAX) break;
+            cap = cap <= UINT32_MAX / 2u ? cap * 2u : UINT32_MAX;
         }
         size_t i = 0;
         while (i < n && keys[i]) {
@@ -1373,8 +1376,22 @@ LONG file_save_restore_impl(const std::vector<ustr> *files, const ustr *dir, con
     }
     LONG hr = HR_S_OK;
     for (const ustr &f : targets) {
-        WCHAR val[MAX_PATH_ * 2] = {};
-        DWORD n = get_ini((const WCHAR *)sec, wc(f), (const WCHAR *)u"", val, MAX_PATH_ * 2, wc(ini));
+        DWORD vcap = MAX_PATH_ * 2;
+        std::unique_ptr<WCHAR[]> val_dyn;
+        WCHAR val_sbo[MAX_PATH_ * 2] = {};
+        WCHAR *val = val_sbo;
+        DWORD n = get_ini((const WCHAR *)sec, wc(f), (const WCHAR *)u"", val, vcap, wc(ini));
+        while (n >= vcap - 1u && vcap < UINT32_MAX) {
+            DWORD next_cap = vcap <= UINT32_MAX / 2u ? vcap * 2u : UINT32_MAX;
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)next_cap, sizeof(WCHAR), &bytes) || !tt::can_alloc_hw(bytes))
+                return HR_E_OUTOFMEMORY;
+            val_dyn.reset(new (std::nothrow) WCHAR[next_cap]());
+            if (!val_dyn) return HR_E_OUTOFMEMORY;
+            val = val_dyn.get();
+            vcap = next_cap;
+            n = get_ini((const WCHAR *)sec, wc(f), (const WCHAR *)u"", val, vcap, wc(ini));
+        }
         if (!n) continue;
         ustr v = wz(val);
         bool entry_done = true;

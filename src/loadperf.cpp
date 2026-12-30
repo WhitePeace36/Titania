@@ -488,7 +488,7 @@ void parse_symbol_file(const std::string &unix_sym_path, std::map<std::string, D
         if (cmt != std::string::npos) val_s = trim(val_s.substr(0, cmt));
         if (val_s.empty()) continue;
         DWORD v = 0;
-        if (parse_u32_c_int(val_s, v) && v <= 0x100000u) {
+        if (parse_u32_c_int(val_s, v)) {
             std::string up = name;
             for (char &ch : up) if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
             symbols[up] = v;
@@ -581,14 +581,15 @@ DWORD load_perf_ini_locked(const ustr &ini_win_path, bool dry_parse_only)
     if (dry_parse_only) return LP_ERR_SUCCESS;
 
     /* Assign sequential even offsets for any symbol not defined in symbolfile */
-    DWORD next_auto = 0;
+    uint64_t next_auto = 0;
     for (const auto &kv : sym_offsets) {
-        if (kv.second >= next_auto) next_auto = kv.second + 2;
+        if ((uint64_t)kv.second >= next_auto) next_auto = (uint64_t)kv.second + 2u;
     }
     for (const std::string &sym : sym_order) {
         if (!sym_offsets.count(sym)) {
-            sym_offsets[sym] = next_auto;
-            next_auto += 2;
+            if (next_auto > (uint64_t)UINT32_MAX) return LP_ERR_INVALID_DATA;
+            sym_offsets[sym] = (DWORD)next_auto;
+            next_auto += 2u;
         }
     }
 

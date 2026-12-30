@@ -165,7 +165,7 @@ static bool probe_hstring(HSTRING h, const WCHAR **out_buf, uint32_t *out_len)
 
 inline BSTR alloc_bstr_u16(const std::u16string &s)
 {
-    return tt_SysAllocStringLen((const WCHAR *)s.c_str(), (UINT)s.size());
+    return tt_alloc_bstr(s);
 }
 
 inline std::u16string format_hr_desc(HRESULT hr)

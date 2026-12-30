@@ -12,6 +12,7 @@
 #include "seh_diag.h"
 #include "util/call_site.h"
 #include "util/fd_io.h"
+#include "util/readlink_str.h"
 #include "util/keep_errno.h"
 #include "util/own_symbols.h"
 #include "util/str_conv.h"
@@ -792,12 +793,17 @@ __attribute__((noinline)) const char *resolve_fd_library(const void *map_start, 
     snprintf(fd_copy, sizeof fd_copy, "%s", fd_num);
     bool resolved = resolve_map_path(map_start, path);
     if (!resolved) {
-        char link[1024];
-        ssize_t r = readlink(path, link, sizeof link - 1);
-        if (r > 0) {
-            link[r] = 0;
-            memcpy(path, link, (size_t)r + 1);
-            resolved = true;
+        std::string link;
+        if (tt_readlink_str(path, link)) {
+            constexpr char del[] = " (deleted)";
+            if (link.size() > sizeof del - 1 && !link.compare(link.size() - (sizeof del - 1), sizeof del - 1, del))
+                link.resize(link.size() - (sizeof del - 1));
+            size_t slash = link.rfind('/');
+            const char *base = slash != std::string::npos ? link.c_str() + slash + 1 : link.c_str();
+            if (!base[0]) { snprintf(path, sizeof path, "[fd %s]", fd_copy); return path; }
+            if (!strcmp(base, "memfd:")) return "memfd";
+            snprintf(path, sizeof path, "%s", base);
+            return path;
         }
     }
     if (!resolved) {

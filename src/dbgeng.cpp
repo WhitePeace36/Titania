@@ -501,8 +501,8 @@ static void refresh_modules_locked(DebugClientObj *o)
             if (path_buf.empty() && tt::try_vec_grow(path_buf, 1024u)) path_buf.resize(1024u);
             if (!path_buf.empty()) {
                 DWORD plen = pfname(o->proc_handle, mods[i], path_buf.data(), (DWORD)path_buf.size());
-                while (plen >= path_buf.size() - 1u && path_buf.size() <= 0x40000000u) {
-                    size_t next_cap = path_buf.size() * 2u;
+                while (plen >= path_buf.size() - 1u && path_buf.size() < (size_t)UINT32_MAX) {
+                    size_t next_cap = path_buf.size() <= (size_t)UINT32_MAX / 2u ? path_buf.size() * 2u : (size_t)UINT32_MAX;
                     if (!tt::try_vec_grow(path_buf, next_cap)) break;
                     path_buf.resize(next_cap);
                     plen = pfname(o->proc_handle, mods[i], path_buf.data(), (DWORD)path_buf.size());

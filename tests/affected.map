@@ -24037,3 +24037,24 @@ src/wevtapi.cpp                       ^test_h50_p1_uni3_4_b_1440\b
 src/opcservices.cpp                   ^test_h50_p1_uni3_4_b_1440\b
 src/util/ssdp_upnp.h                  ^test_h50_p1_uni3_4_b_1440\b
 tests/test_h50_p1_uni3_4_b_1440.c     ^test_h50_p1_uni3_4_b_1440\b
+
+# test_h50_p2_uni9_caps_1440: Bug Hunt 50 H50-UNI-09 readlink/realpath & artificial caps + H50-UNI-08 BSTR helpers
+src/util/readlink_str.h               ^test_h50_p2_uni9_caps_1440\b
+src/file_path.cpp                     ^test_h50_p2_uni9_caps_1440\b
+src/frame_trace.cpp                   ^test_h50_p2_uni9_caps_1440\b
+src/util/veh_common.h                 ^test_h50_p2_uni9_caps_1440\b
+src/proton.cpp                        ^test_h50_p2_uni9_caps_1440\b
+src/kernel32_nls_cal_ext.cpp          ^test_h50_p2_uni9_caps_1440\b
+src/kernelbase_nls_ext.cpp            ^test_h50_p2_uni9_caps_1440\b
+src/winusb.cpp                        ^test_h50_p2_uni9_caps_1440\b
+src/hid.cpp                           ^test_h50_p2_uni9_caps_1440\b
+src/loadperf.cpp                      ^test_h50_p2_uni9_caps_1440\b
+src/redist_dotnet.cpp                 ^test_h50_p2_uni9_caps_1440\b
+src/shlwapi_stream.cpp                ^test_h50_p2_uni9_caps_1440\b
+src/kernel32_ext.cpp                  ^test_h50_p2_uni9_caps_1440\b
+src/advpack.cpp                       ^test_h50_p2_uni9_caps_1440\b
+src/shell_ext.cpp                     ^test_h50_p2_uni9_caps_1440\b
+src/dbgeng.cpp                        ^test_h50_p2_uni9_caps_1440\b
+src/combase_winrt_co_ext.cpp          ^test_h50_p2_uni9_caps_1440\b
+src/p123_com_classes.cpp              ^test_h50_p2_uni9_caps_1440\b
+tests/test_h50_p2_uni9_caps_1440.c    ^test_h50_p2_uni9_caps_1440\b

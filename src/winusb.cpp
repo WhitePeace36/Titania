@@ -697,13 +697,16 @@ void read_sysfs_descriptors(const std::string &syspath, std::vector<uint8_t> &ou
     int fd;
     do { fd = open((syspath + "/descriptors").c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return;
-    constexpr size_t MAX_DESC = 65536;
     uint8_t buf[2048];
-    while (out.size() < MAX_DESC) {
-        size_t want = std::min<size_t>(sizeof buf, MAX_DESC - out.size());
+    for (;;) {
         ssize_t r;
-        do { r = read(fd, buf, want); } while (r < 0 && errno == EINTR);
+        do { r = read(fd, buf, sizeof buf); } while (r < 0 && errno == EINTR);
         if (r <= 0) break;
+        size_t need = 0;
+        if (__builtin_add_overflow(out.size(), (size_t)r, &need) || !tt::try_vec_grow(out, need)) {
+            out.clear();
+            break;
+        }
         out.insert(out.end(), buf, buf + r);
     }
     close(fd);

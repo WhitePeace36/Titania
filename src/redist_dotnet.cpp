@@ -233,7 +233,7 @@ int64_t pread_all(int fd, void *buf, size_t len, int64_t off)
     return (int64_t)tt_pread_some(fd, buf, len, (uint64_t)off);
 }
 
-bool read_small(const std::string &path, std::string &out, size_t max = 1 << 20)
+bool read_small(const std::string &path, std::string &out, size_t max = SIZE_MAX)
 {
     return tt_read_regular_file(path.c_str(), out, max);
 }

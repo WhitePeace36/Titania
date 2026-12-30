@@ -34,6 +34,7 @@
 #include "util/dos_device.h"
 #include "util/traced.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 #include "util/readdir.h"
 #include "util/unwind_undo.h"
 
@@ -1387,13 +1388,15 @@ static bool backup_stays(const char *ub, const char *ud, const char *us)
 /* p, or a link on the way from p to its file, is the entry b */
 static bool leads_to(std::string p, const char *b)
 {
-    std::unique_ptr<char[]> t(new (std::nothrow) char[PATH_MAX]);
-    if (!t) return false;
+    std::string t;
     for (int i = 0; i < 40 /* the kernel's limit */; i++) {
         if (tt_same_entry(p.c_str(), b)) return true;
-        ssize_t n = readlink(p.c_str(), t.get(), PATH_MAX);
-        if (n <= 0) return false;
-        p.replace(t[0] == '/' ? 0 : p.rfind('/') + 1, std::string::npos, t.get(), (size_t)n);
+        if (!tt_readlink_str(p.c_str(), t)) return false;
+        size_t sl = p.rfind('/');
+        size_t pos = t[0] == '/' ? 0 : (sl == std::string::npos ? 0 : sl + 1);
+        size_t need = 0;
+        if (__builtin_add_overflow(pos, t.size(), &need) || !tt::try_str_reserve(p, need)) return false;
+        p.replace(pos, std::string::npos, t);
     }
     return false;
 }
@@ -2668,11 +2671,10 @@ __attribute__((noinline)) bool tt_volume_root(LPCWSTR r, int *drive)   /* false:
                     return false;
                 }
                 char *lu = tt_win_to_unix(rp.substr(0, rp.size() - 1).c_str());
-                std::unique_ptr<char[]> lt(lu ? new (std::nothrow) char[PATH_MAX] : nullptr);
-                ssize_t ln = lt ? readlink(lu, lt.get(), PATH_MAX - 1) : -1;
-                if (ln <= 0) { free(lu); break; }
-                lt[ln] = 0;
-                std::string abs = lt[0] == '/' ? std::string(lt.get()) : std::string(lu).substr(0, std::string(lu).rfind('/') + 1) + lt.get();
+                std::string lt;
+                if (!lu || !tt_readlink_str(lu, lt)) { free(lu); break; }
+                size_t sl = std::string(lu).rfind('/');
+                std::string abs = lt[0] == '/' ? lt : std::string(lu, sl == std::string::npos ? 0 : sl + 1) + lt;
                 free(lu);
                 char *lw = tt_unix_to_win(abs.c_str());
                 if (!lw) break;
@@ -2758,11 +2760,9 @@ typedef struct {
  * a path through it still works). Only a symlink entry costs anything (readlink, and a stat of its target). */
 static bool case_alias_target(const char *full, const char *name)
 {
-    char t[256];
-    ssize_t n = readlink(full, t, sizeof t - 1);
-    if (n <= 0) return false;
-    t[n] = 0;
-    return !strchr(t, '/') && tt_name_eq(t, strlen(t), name, strlen(name)) && strcmp(t, name);
+    std::string t;
+    if (!tt_readlink_str(full, t)) return false;
+    return !strchr(t.c_str(), '/') && tt_name_eq(t.c_str(), t.size(), name, strlen(name)) && strcmp(t.c_str(), name);
 }
 bool tt_dir_case_alias(const char *dir, const struct dirent *e)
 {

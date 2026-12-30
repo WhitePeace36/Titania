@@ -31,6 +31,7 @@
 #include "util/leaf.h"
 #include "util/mem_block.h"
 #include "util/steam_input_filter.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -1544,13 +1545,16 @@ static tt_hid_dev *scan_one(const char *sysname, const tt_si_policy &pol)
     int fd;
     do { fd = open((dev + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
-        constexpr size_t MAX_REPORT_DESC = 65536;
-        uint8_t buf[1024]; ssize_t r;
-        while (desc.size() < MAX_REPORT_DESC) {
-            size_t want = std::min<size_t>(sizeof buf, MAX_REPORT_DESC - desc.size());
-            r = read(fd, buf, want);
+        uint8_t buf[1024];
+        for (;;) {
+            ssize_t r = read(fd, buf, sizeof buf);
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0) break;
+            size_t need = 0;
+            if (__builtin_add_overflow(desc.size(), (size_t)r, &need) || !tt::try_vec_grow(desc, need)) {
+                desc.clear();
+                break;
+            }
             desc.insert(desc.end(), buf, buf + r);
         }
         close(fd);

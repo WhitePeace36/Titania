@@ -889,19 +889,17 @@ static int shell_execute(SEIW *e, int depth = 0)
     if ((!fname || !*fname) && (e->fMask & SEE_MASK_IDLIST) && e->lpIDList) {
         if (auto path_of = TT_BUILTIN_FN("shell32", SHGetPathFromIDListEx, BOOL, const void *, WCHAR *, DWORD, int)) {
             for (DWORD cap = 512; ; ) {
-                size_t bytes = 0;
-                if (!tt::checked_mul((size_t)cap, sizeof(WCHAR), &bytes) || !tt::try_alloc_probe(bytes)) {
+                if (!tt::try_str_reset_resize(idpath, (size_t)cap)) {
                     idpath.clear();
                     break;
                 }
-                idpath.assign(cap, 0);
                 if (path_of(e->lpIDList, &idpath[0], cap, 0) && idpath[0]) {
                     idpath.resize(tt_wcslen(idpath.c_str()));
                     fname = idpath.c_str();
                     break;
                 }
-                if (!idpath[0] || cap > 0x40000000u) { idpath.clear(); break; }
-                cap *= 2;
+                if (!idpath[0] || cap == UINT32_MAX) { idpath.clear(); break; }
+                cap = cap <= UINT32_MAX / 2u ? cap * 2u : UINT32_MAX;
             }
         }
         wstr url;   /* an item ID list of a URL */

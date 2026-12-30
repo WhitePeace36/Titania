@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -956,10 +957,30 @@ static __attribute__((noinline, cold)) const char *tt_resolve_map_path_safe(cons
 static __attribute__((noinline, cold)) const char *tt_resolve_readlink_safe(const char *fd_path, char *out, size_t cap)
 {
     char tmp[512];
-    ssize_t r = readlink(fd_path, tmp, sizeof tmp - 1);
+    ssize_t r;
+    do { r = readlink(fd_path, tmp, sizeof tmp); } while (r < 0 && errno == EINTR);
     if (r <= 0) return nullptr;
-    tmp[r] = '\0';
-    return tt_extract_host_basename(tmp, /*must_copy=*/true, nullptr, out, cap);
+    if ((size_t)r < sizeof tmp) {
+        tmp[r] = '\0';
+        return tt_extract_host_basename(tmp, /*must_copy=*/true, nullptr, out, cap);
+    }
+    /* Async-signal-safe growth via mmap/munmap when symlink target >= 512 bytes. */
+    size_t sz = 4096;
+    for (;;) {
+        char *buf = (char *)mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (buf == MAP_FAILED) return nullptr;
+        do { r = readlink(fd_path, buf, sz); } while (r < 0 && errno == EINTR);
+        if (r <= 0) { munmap(buf, sz); return nullptr; }
+        if ((size_t)r < sz) {
+            buf[r] = '\0';
+            const char *res = tt_extract_host_basename(buf, /*must_copy=*/true, nullptr, out, cap);
+            munmap(buf, sz);
+            return res;
+        }
+        munmap(buf, sz);
+        if (sz > SIZE_MAX / 2) return nullptr;
+        sz *= 2;
+    }
 }
 
 static __attribute__((noinline, cold)) const char *tt_resolve_fd_name_safe(const char *fd_path, const char *fd_num,
