@@ -126,35 +126,6 @@ static void dw_sync_wait_cancel(void *cp)
     if (c->sio_on && c->sio_on->has_value()) tt_sio_on_unlink(&(**c->sio_on));
     if (c->sw) __atomic_fetch_or(&c->sw->state, 4u, __ATOMIC_RELEASE);
 }
-struct DwObjGuard {
-    tt_object *o = nullptr;
-    tt_retire_obj_node *rn = nullptr;
-    tt::UnwindUndo u;
-    [[gnu::always_inline]] DwObjGuard() : u((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true) {}
-    [[gnu::always_inline]] void adopt_under_nostop(tt::Ref &r)
-    {
-        o = r.release();
-        if (o) {
-            rn = tt_retire_obj_alloc(o);
-            u.held(rn);
-        }
-    }
-    [[gnu::always_inline]] ~DwObjGuard()
-    {
-        if (o || rn) {
-            tt::NoStop ns;
-            u.end();
-            if (rn) { tt_retire_obj_free(rn); rn = nullptr; }
-            if (o) { tt_object *drop = o; o = nullptr; tt_object_release(drop); }
-        }
-    }
-    tt_object *get() const { return o; }
-    tt_object *operator->() const { return o; }
-    explicit operator bool() const { return o != nullptr; }
-    DwObjGuard(const DwObjGuard &) = delete;
-    DwObjGuard &operator=(const DwObjGuard &) = delete;
-};
-
 struct dw_req {
     void *buf = nullptr;
     DWORD len = 0;
@@ -1708,7 +1679,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
     tt_retire_obj_drain();
     DWORD acc = 0;
-    DwObjGuard o;
+    tt::RetireObjPin o;
     {
         tt::NoStop ns;
         tt::Ref r = tt_ref_rights(h, TT_OBJ_FILE, &acc);
@@ -1838,7 +1809,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
     tt_retire_obj_drain();
     DWORD acc = 0;
-    DwObjGuard o;
+    tt::RetireObjPin o;
     {
         tt::NoStop ns;
         tt::Ref r = tt_ref_rights(h, 0, &acc);
@@ -1849,7 +1820,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     if (!o->u.file.is_dir) return (NTSTATUS)0xC000000D;
     if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) return (NTSTATUS)0xC0000022;
     if (!filter || (filter & ~0x17Fu)) return (NTSTATUS)0xC000000D;
-    DwObjGuard ev_ref;
+    tt::RetireObjPin ev_ref;
     if (event) {
         LONG_PTR evv = (LONG_PTR)event;
         if (evv == -1 || evv == -2 || evv == -4 || evv == -5 || evv == -6) return (NTSTATUS)0xC0000024;

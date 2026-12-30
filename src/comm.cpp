@@ -161,43 +161,6 @@ void comm_op_retire_async(comm_op *op)
     while (!__atomic_compare_exchange_n(&g_comm_op_retire, &head, op, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
 void comm_op_pre_unwind(void *p) { if (p) comm_op_retire_async((comm_op *)p); }
-/* Atomic at_end=true pin for tt_object* across blocking comm calls (no pre-arm/post-disarm window). */
-struct CommObjPin {
-    tt_object *o_ = nullptr;
-    tt_retire_obj_node *n_ = nullptr;
-    tt::UnwindUndo u_;
-    __attribute__((always_inline)) CommObjPin() : u_(nullptr, tt_retire_obj_at_end, /*at_end=*/true) {}
-    __attribute__((always_inline)) ~CommObjPin() { reset(); }
-    __attribute__((always_inline)) void take_locked(tt_object *o) {
-        if (!o) return;
-        o_ = o;
-        if ((n_ = tt_retire_obj_alloc(o))) u_.held(n_);
-    }
-    __attribute__((always_inline)) tt_object *get() const { return o_; }
-    __attribute__((always_inline)) void reset() {
-        if (!o_) return;
-        bool last = false;
-        {
-            tt::NoStop ns;
-            int r = __atomic_load_n(&o_->refs, __ATOMIC_RELAXED);
-            while (r > 1 && !__atomic_compare_exchange_n(&o_->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
-            u_.end();
-            if (r > 1) {
-                if (n_) { tt_retire_obj_free(n_); n_ = nullptr; }
-                o_ = nullptr;
-            } else if (n_) {
-                tt_retire_obj_at_end(n_);
-                n_ = nullptr;
-                o_ = nullptr;
-                last = true;
-            }
-        }
-        if (o_) { tt_object *drop = o_; o_ = nullptr; tt_object_release(drop); }
-        else if (last) tt_retire_obj_drain();
-    }
-    CommObjPin(const CommObjPin &) = delete;
-    CommObjPin &operator=(const CommObjPin &) = delete;
-};
 void comm_op_reap()
 {
     comm_op *list = __atomic_exchange_n(&g_comm_op_retire, (comm_op *)nullptr, __ATOMIC_ACQ_REL);
@@ -1336,7 +1299,7 @@ static WINAPI BOOL tt_SetCommMask(HANDLE h, DWORD mask)
 
 static WINAPI BOOL tt_WaitCommEvent(HANDLE h, DWORD *mask, OVL *ov)
 {
-    CommObjPin r;
+    tt::RetireObjPin r;
     tt_comm *c = nullptr;
     {
         tt::Ref tmp;
@@ -1376,7 +1339,7 @@ static WINAPI BOOL tt_WaitCommEvent(HANDLE h, DWORD *mask, OVL *ov)
 
 static WINAPI BOOL tt_TransmitCommChar(HANDLE h, char ch)
 {
-    CommObjPin r;
+    tt::RetireObjPin r;
     tt_comm *c = nullptr;
     {
         tt::Ref tmp;

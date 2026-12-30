@@ -22,6 +22,7 @@
 #include "nls.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/box_vec.h"
 #include "util/com_identity.h"
 #include "util/random.h"
 #include "util/guest_copy.h"
@@ -1176,6 +1177,25 @@ struct CtxPropEntry {
     DWORD flags;
     tt::ComBox<tt::IUnknown> unk;
 };
+struct CtxStagedUnk {
+    tt::IUnknown *p = nullptr;
+    CtxStagedUnk() = default;
+    explicit CtxStagedUnk(tt::IUnknown *u) : p(u) {}
+    CtxStagedUnk(CtxStagedUnk &&o) noexcept : p(o.p) { o.p = nullptr; }
+    CtxStagedUnk &operator=(CtxStagedUnk &&o) noexcept
+    {
+        if (this != &o) {
+            tt::IUnknown *old = p;
+            p = o.p;
+            o.p = nullptr;
+            if (old) tt::com_release_safe(old);
+        }
+        return *this;
+    }
+    ~CtxStagedUnk() { if (p) tt::com_release_safe(p); }
+    CtxStagedUnk(const CtxStagedUnk &) = delete;
+    CtxStagedUnk &operator=(const CtxStagedUnk &) = delete;
+};
 
 struct EnumContextPropsImpl final : IEnumContextProps_ {
     LONG refs = 1;
@@ -1185,7 +1205,31 @@ struct EnumContextPropsImpl final : IEnumContextProps_ {
 
     explicit EnumContextPropsImpl(std::vector<CtxPropEntry> &&v, size_t start = 0)
         : items(std::move(v)), idx(start) {}
-    ~EnumContextPropsImpl() { pthread_mutex_destroy(&mtx); }
+    ~EnumContextPropsImpl()
+    {
+        if (tt_unwind_ending) {
+            for (auto &e : items) (void)e.unk.detach();
+        }
+        pthread_mutex_destroy(&mtx);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<EnumContextPropsImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            if (!self->items.empty()) {
+                tt::UnwindUndo retry(self, destroy, false, true);
+                while (!self->items.empty()) {
+                    tt::ComBox<tt::IUnknown> cur = std::move(self->items.back().unk);
+                    self->items.pop_back();
+                }
+                retry.end();
+            }
+            delete self;
+        } else {
+            for (auto &e : self->items) (void)e.unk.detach();
+        }
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1204,50 +1248,48 @@ struct EnumContextPropsImpl final : IEnumContextProps_ {
     ULONG WINAPI Release() override
     {
         ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) destroy(this);
         return r;
     }
     HRESULT WINAPI Next(ULONG celt, ContextProperty_ *rgelt, ULONG *pceltFetched) override
     {
         if (celt > 1 && !pceltFetched) return E_INVALIDARG;
         if (pceltFetched) {
-            if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
-            *pceltFetched = 0;
+            if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched)) || !tt_poke(pceltFetched, (ULONG)0))
+                return E_POINTER;
         }
         if (celt == 0) return S_OK;
         size_t bytes = 0;
         if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(ContextProperty_), &bytes) || !tt_mem_writable(rgelt, bytes))
             return E_POINTER;
-        std::vector<CtxPropEntry> batch;
+        tt::BoxVec<CtxPropEntry> batch;
+        tt::BoxVec<CtxStagedUnk> staged;
+        if (!batch.v || !staged.v) return E_OUTOFMEMORY;
         {
             tt::ScopedLock lk(mtx);
             size_t avail = idx < items.size() ? std::min<size_t>(celt, items.size() - idx) : 0u;
             if (avail) {
-                if (!tt::try_vec_grow(batch, avail)) return E_OUTOFMEMORY;
-                for (size_t k = 0; k < avail; k++) batch.push_back(items[idx + k]);
+                if (!tt::try_vec_grow(*batch.v, avail) || !tt::try_vec_grow(*staged.v, avail))
+                    return E_OUTOFMEMORY;
+                for (size_t k = 0; k < avail; k++) batch.v->push_back(items[idx + k]);
                 idx += avail;
             }
         }
         ULONG done = 0;
-        for (auto &e : batch) {
+        for (auto &e : *batch.v) {
             tt::IUnknown *raw = e.unk.get();
-            if (raw && !tt::com_addref_safe(raw)) {
-                for (ULONG k = 0; k < done; k++) {
-                    if (tt::IUnknown *prev = batch[k].unk.get()) tt::com_release_safe(prev);
-                }
-                return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+            if (raw) {
+                if (!tt::com_addref_safe(raw)) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+                staged.v->emplace_back(raw);
             }
             ContextProperty_ cp{ e.id, e.flags, raw };
-            if (!tt_poke_copy(rgelt + done, &cp, sizeof(cp))) {
-                if (raw) tt::com_release_safe(raw);
-                for (ULONG k = 0; k < done; k++) {
-                    if (tt::IUnknown *prev = batch[k].unk.get()) tt::com_release_safe(prev);
-                }
-                return E_POINTER;
-            }
+            if (!tt_poke_copy(rgelt + done, &cp, sizeof(cp))) return E_POINTER;
             done++;
         }
-        if (pceltFetched) *pceltFetched = done;
+        if (pceltFetched && (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched)) || !tt_poke(pceltFetched, done)))
+            return E_POINTER;
+        for (auto &s : *staged.v) s.p = nullptr;
+        staged.v->clear();
         return done == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -1301,7 +1343,33 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
     pthread_mutex_t prop_mtx = PTHREAD_MUTEX_INITIALIZER;
     std::vector<CtxPropEntry> props;
     explicit ComContext(long a) : apt(a), refs(1), in_slot(true), frozen(true) {}
-    ~ComContext() { props.clear(); pthread_mutex_destroy(&prop_mtx); }
+    ~ComContext()
+    {
+        if (tt_unwind_ending) {
+            for (auto &e : props) (void)e.unk.detach();
+        } else {
+            props.clear();
+        }
+        pthread_mutex_destroy(&prop_mtx);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<ComContext *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            if (!self->props.empty()) {
+                tt::UnwindUndo retry(self, destroy, false, true);
+                while (!self->props.empty()) {
+                    tt::ComBox<tt::IUnknown> cur = std::move(self->props.back().unk);
+                    self->props.pop_back();
+                }
+                retry.end();
+            }
+            delete self;
+        } else {
+            for (auto &e : self->props) (void)e.unk.detach();
+        }
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1321,7 +1389,7 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
     {
         bool held = in_slot;
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) { if (apt) delete this; return 0; }   /* (a program's Release too many does not free the MTA's) */
+        if (!r) { if (apt) destroy(this); return 0; }   /* (a program's Release too many does not free the MTA's) */
         return (ULONG)r - held;
     }
     void leave_slot() { in_slot = false; Release(); }
@@ -1391,13 +1459,13 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
         if (!pid || !tt_mem_readable(pid, sizeof(GUID)) || !pFlags || !ppUnk) return E_POINTER;
         GUID g{};
         memcpy(&g, pid, sizeof(g));
-        tt::ComBox<tt::IUnknown> found_box;
+        tt::ComBoxPin<tt::IUnknown> found_box;
         DWORD found_flags = 0;
         {
             tt::ScopedLock lk(prop_mtx);
             for (const auto &e : props) {
                 if (tt_guid_eq(e.id, g)) {
-                    found_box = e.unk;
+                    if (auto *n = e.unk.node()) { n->pin(); found_box.set(n); }
                     found_flags = e.flags;
                     break;
                 }
@@ -1406,8 +1474,11 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
         if (!found_box) return S_OK;
         tt::IUnknown *raw = found_box.get();
         if (!tt::com_addref_safe(raw)) return E_FAIL;
-        *pFlags = found_flags;
-        *ppUnk = raw;
+        if (!tt_mem_writable(pFlags, sizeof(*pFlags)) || !tt_poke(pFlags, found_flags) ||
+            !tt_mem_writable(ppUnk, sizeof(*ppUnk)) || !tt_poke(ppUnk, raw)) {
+            tt::com_release_safe(raw);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI EnumContextProps(tt::IUnknown **out) override

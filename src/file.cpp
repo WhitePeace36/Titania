@@ -28,6 +28,7 @@
 #include "util/read_once.h"
 #include "util/retire_drain.h"
 #include "util/retire_obj.h"
+#include "util/host_io.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
 #include "util/share_map.h"
@@ -403,14 +404,23 @@ void tt_retire_obj_defer_leave(void) { __atomic_sub_fetch(&g_retire_obj_defer, 1
 void tt_retire_drain_register(tt_retire_drain_hook *h)
 {
     if (!h || !h->fn) return;
+    if (__atomic_load_n(&h->registered, __ATOMIC_ACQUIRE) == 2u) return;
+    const bool ending = tt_unwind_ending;
+    if (!ending) tt_nosuspend_enter();
     uint32_t z = 0;
-    if (__atomic_compare_exchange_n(&h->registered, &z, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    const bool won = __atomic_compare_exchange_n(&h->registered, &z, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (won) {
         tt_retire_drain_hook *head = __atomic_load_n(&g_retire_drain_head, __ATOMIC_RELAXED);
         do { h->next = head; }
         while (!__atomic_compare_exchange_n(&g_retire_drain_head, &head, h, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
         __atomic_store_n(&h->registered, 2u, __ATOMIC_RELEASE);
-    } else {
-        while (__atomic_load_n(&h->registered, __ATOMIC_ACQUIRE) != 2u) __builtin_ia32_pause();
+    }
+    if (!ending) tt_nosuspend_leave();
+    if (!won) {
+        for (unsigned spins = 0; __atomic_load_n(&h->registered, __ATOMIC_ACQUIRE) != 2u; spins++) {
+            if (spins < 32u) __builtin_ia32_pause();
+            else sched_yield();
+        }
     }
 }
 
@@ -506,6 +516,16 @@ void tt_retire_obj_at_end(void *p)
 }
 void tt_retire_obj_drain(void)
 {
+    bool has_teb = false;
+    DWORD saved_err = 0;
+    bool saved = false;
+    auto save_le = [&]() {
+        if (!saved) {
+            has_teb = tt_thread_has_teb();
+            if (has_teb) saved_err = tt_get_last_error();
+            saved = true;
+        }
+    };
     for (;;) {
         if (__builtin_expect(!__atomic_load_n(&g_retire_obj_head, __ATOMIC_ACQUIRE), 1)) break;
         if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || __atomic_load_n(&g_retire_obj_defer, __ATOMIC_ACQUIRE) != 0, 0)) return;
@@ -516,6 +536,7 @@ void tt_retire_obj_drain(void)
             if (__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) == 0) continue;
             return;
         }
+        save_le();
         while (list) {
             tt_retire_obj_node *n = list;
             list = n->next;
@@ -528,8 +549,11 @@ void tt_retire_obj_drain(void)
         }
         break;
     }
-    if (__builtin_expect(__atomic_load_n(&g_retire_drain_pending, __ATOMIC_ACQUIRE) != 0, 0))
+    if (__builtin_expect(__atomic_load_n(&g_retire_drain_pending, __ATOMIC_ACQUIRE) != 0, 0)) {
+        save_le();
         retire_drain_hooks_slow();
+    }
+    if (saved && has_teb) tt_set_last_error(saved_err);
 }
 
 void tt_file_last_close(tt_object *o)
@@ -2441,12 +2465,12 @@ static void file_ov_submit(tt_object *o, void *ov)
 /* key: NtReadFile's Key (0 for ReadFile): the transfer may enter exclusive locks its handle took with that key */
 bool tt_console_is_input_fd(int fd);                                  /* console_input.cpp */
 ssize_t tt_console_read_bytes(tt_object *o, void *buf, DWORD n, bool file);
-static BOOL file_read_obj(HANDLE h, tt::Ref o, DWORD ha, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov, ULONG key)
+static BOOL file_read_obj(HANDLE h, tt::Ref o, DWORD ha, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov, ULONG key, bool host_buf = false)
 {
     int fd = o ? o->u.file.fd : -1;
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     /* bad or partially unwritable buffer: ERROR_NOACCESS before touching the file (Win11 probes full range) */
-    if (__builtin_expect(o && n && (!buf || !tt_mem_writable(buf, n)), 0)) { file_ov_submit(o.get(), ov); if (nread) *nread = 0; set_file_win_err(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (__builtin_expect(o && n && (!buf || (!host_buf && !tt_mem_writable(buf, n))), 0)) { file_ov_submit(o.get(), ov); if (nread) *nread = 0; set_file_win_err(998 /* ERROR_NOACCESS */); return FALSE; }
     if (o && o->u.file.hid) { tt_retire_obj_drain(); tt::ObjRetireGuard og(o.get()); return tt_hid_read(o.get(), buf, n, nread, ov); }
     if (o && o->u.file.disk) { tt_ov_submit(ov); if (nread) *nread = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }   /* no data access (diskdev.cpp) */
     extern BOOL tt_comm_read(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov,
@@ -2621,7 +2645,7 @@ static __attribute__((noinline)) WINAPI BOOL rw_file_via_nt(void *fn, HANDLE h, 
     if (got) *got = (DWORD)sc->io.Information;
     return TRUE;
 }
-static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov, ULONG key)
+static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov, ULONG key, bool host_buf = false)
 {
     DWORD ha = 0;
     tt::Ref o = tt_ref_rights(h, TT_OBJ_FILE, &ha);
@@ -2632,7 +2656,12 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
         file_handle(h);   /* the error */
         return FALSE;
     }
-    return file_read_obj(h, std::move(o), ha, buf, n, nread, ov, key);
+    return file_read_obj(h, std::move(o), ha, buf, n, nread, ov, key, host_buf);
+}
+BOOL tt_file_read_host(HANDLE h, void *buf, DWORD n, DWORD *out_n, void *ov)
+{
+    if (out_n) *out_n = 0;
+    return file_read(h, buf, n, out_n, (OVERLAPPED *)ov, 0, true);
 }
 BOOL tt_file_read_obj(tt_object *raw, DWORD ha, void *buf, DWORD n, DWORD *nread, void *ov)
 {
@@ -2769,14 +2798,14 @@ static int64_t write_at_end(int fd, const void *buf, size_t n, bool move_pos)
     if (use_pwrite && move_pos) lseek(fd, at + total, SEEK_SET);
     return total;
 }
-static BOOL file_write_obj(HANDLE h, tt::Ref o, DWORD ha, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov, ULONG key)
+static BOOL file_write_obj(HANDLE h, tt::Ref o, DWORD ha, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov, ULONG key, bool host_buf = false)
 {
     int fd = o ? o->u.file.fd : -1;
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (o->u.file.hid) { tt_retire_obj_drain(); tt::ObjRetireGuard og(o.get()); return tt_hid_write(o.get(), buf, n, written, ov); }
     /* bad or partially unreadable buffer: ERROR_INVALID_USER_BUFFER at once (as NtWriteFile's STATUS_INVALID_USER_BUFFER); a named
      * pipe ERROR_NOACCESS (sweep411 q1440.sync.WriteFile.output_buffer_unreadable, q1440.over.*) */
-    if (__builtin_expect(n && (!buf || !tt_mem_readable(buf, n)), 0)) { file_ov_submit(o.get(), ov); if (written) *written = 0; set_file_win_err(o->u.file.pipe ? 998 /* ERROR_NOACCESS */ : 1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+    if (__builtin_expect(n && (!buf || (!host_buf && !tt_mem_readable(buf, n))), 0)) { file_ov_submit(o.get(), ov); if (written) *written = 0; set_file_win_err(o->u.file.pipe ? 998 /* ERROR_NOACCESS */ : 1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
     if (o->u.file.disk) { tt_ov_submit(ov); if (written) *written = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
     extern BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov,
                               void (WINAPI *apc)(DWORD, DWORD, void *) = nullptr, tt_thread *apc_th = nullptr);
@@ -2887,7 +2916,7 @@ static BOOL file_write_obj(HANDLE h, tt::Ref o, DWORD ha, const void *buf, DWORD
     if (pend) { if (written) *written = 0; tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
     return TRUE;
 }
-static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov, ULONG key)
+static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov, ULONG key, bool host_buf = false)
 {
     DWORD ha = 0;
     tt::Ref o = tt_ref_rights(h, TT_OBJ_FILE, &ha);
@@ -2898,7 +2927,12 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         file_handle(h);   /* the error */
         return FALSE;
     }
-    return file_write_obj(h, std::move(o), ha, buf, n, written, ov, key);
+    return file_write_obj(h, std::move(o), ha, buf, n, written, ov, key, host_buf);
+}
+BOOL tt_file_write_host(HANDLE h, const void *buf, DWORD n, DWORD *out_n, void *ov)
+{
+    if (out_n) *out_n = 0;
+    return file_write(h, buf, n, out_n, (OVERLAPPED *)ov, 0, true);
 }
 BOOL tt_file_write_obj(tt_object *raw, DWORD ha, const void *buf, DWORD n, DWORD *written, void *ov)
 {
@@ -3302,42 +3336,6 @@ static inline bool file_pseudo_handle(HANDLE h)
     LONG_PTR v = (LONG_PTR)h;
     return v == -1 || v == -2 || v == -4 || v == -5 || v == -6;
 }
-struct FileObjGuard {
-    tt_object *o = nullptr;
-    tt_retire_obj_node *rn = nullptr;
-    tt::UnwindUndo u;
-    [[gnu::always_inline]] explicit FileObjGuard(tt_object *obj = nullptr)
-        : o(obj), u((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true)
-    {
-        if (o) {
-            tt::NoStop ns;
-            rn = tt_retire_obj_alloc(o);
-            u.held(rn);
-        }
-    }
-    [[gnu::always_inline]] void adopt_under_nostop(tt::Ref &r)
-    {
-        o = r.release();
-        if (o) {
-            rn = tt_retire_obj_alloc(o);
-            u.held(rn);
-        }
-    }
-    [[gnu::always_inline]] ~FileObjGuard()
-    {
-        if (o || rn) {
-            tt::NoStop ns;
-            u.end();
-            if (rn) { tt_retire_obj_free(rn); rn = nullptr; }
-            if (o) { tt_object *drop = o; o = nullptr; tt_object_release(drop); }
-        }
-    }
-    tt_object *get() const { return o; }
-    tt_object *operator->() const { return o; }
-    explicit operator bool() const { return o != nullptr; }
-    FileObjGuard(const FileObjGuard &) = delete;
-    FileObjGuard &operator=(const FileObjGuard &) = delete;
-};
 struct file_nt_req_retire { tt_nt_req *q; file_nt_req_retire *next; };
 static file_nt_req_retire *g_file_nt_req_retired = nullptr;
 static void file_nt_req_drain(void)
@@ -3362,7 +3360,7 @@ static void file_nt_req_at_end(void *p)
     while (!__atomic_compare_exchange_n(&g_file_nt_req_retired, &h, n, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_file_nt_req_drain_hook);
 }
-static NTSTATUS nt_file_validate_event(HANDLE ev, FileObjGuard &eobj)
+static NTSTATUS nt_file_validate_event(HANDLE ev, tt::RetireObjPin &eobj)
 {
     if (!ev) return STATUS_SUCCESS;
     if (file_pseudo_handle(ev)) return (NTSTATUS)0xC0000024;
@@ -3418,7 +3416,7 @@ static void nt_sync_done(NTSTATUS st, tt_object *ev)
     if (ev && (((ULONG)st >> 30) != 3 || st == (NTSTATUS)0xC0000011 /* STATUS_END_OF_FILE */)) tt_event_set(ev);
 }
 extern bool tt_sock_synchronous(tt_object *o);   /* ws2_32.cpp */
-static bool nt_asynchronous(const FileObjGuard &f)
+static bool nt_asynchronous(const tt::RetireObjPin &f)
 { return f->type == TT_OBJ_FILE && f->u.file.overlapped && !(f->u.file.sock && tt_sock_synchronous(f.get())); }
 /* NtReadFile/NtWriteFile on a handle opened for asynchronous I/O */
 static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, void *io, void *buf, ULONG len,
@@ -3471,7 +3469,7 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
 }
 static WINAPI __attribute__((noinline)) NTSTATUS nt_write_reg_ms(tt_object *o, IO_STATUS_BLOCK_ *io, const void *buf, ULONG len)
 {
-    FileObjGuard hold(o);
+    tt::RetireObjPin hold(o);
     int fd = o->u.file.fd;
     DWORD first = len > 1 && sync_wfail_hook() ? len / 2 : len;
     int64_t r;
@@ -3494,7 +3492,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_write_reg_ms(tt_object *o, I
 static WINAPI __attribute__((noinline)) NTSTATUS nt_write_slow_ms(tt_object *raw_o, HANDLE h, HANDLE ev, void *apc, void *apc_ctx,
                                                                   IO_STATUS_BLOCK_ *io, const void *buf, ULONG len, LONGLONG *off, ULONG *key)
 {
-    FileObjGuard fobj(raw_o), eobj;
+    tt::RetireObjPin fobj(raw_o), eobj;
     bool ok_type = fobj->type == TT_OBJ_FILE || fobj->type == TT_OBJ_SOCKET ||
                    (fobj->type == TT_OBJ_CUSTOM && fobj->u.custom.kind == 0x43534231 /* CSB_KIND */);
     if (!ok_type) return (NTSTATUS)0xC0000024;
@@ -3607,7 +3605,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_large_nt_read(const tt_
 }
 static WINAPI __attribute__((noinline)) NTSTATUS nt_read_reg_ms(tt_object *o, IO_STATUS_BLOCK_ *io, void *buf, ULONG len)
 {
-    FileObjGuard hold(o);
+    tt::RetireObjPin hold(o);
     int fd = o->u.file.fd;
     DWORD first = len > 1 && sync_rshort_hook() ? len / 2 : len;
     int64_t r;
@@ -3630,7 +3628,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_read_reg_ms(tt_object *o, IO
 static WINAPI __attribute__((noinline)) NTSTATUS nt_read_slow_ms(tt_object *raw_o, HANDLE h, HANDLE ev, void *apc, void *apc_ctx,
                                                                  IO_STATUS_BLOCK_ *io, void *buf, ULONG len, LONGLONG *off, ULONG *key, const void *ra)
 {
-    FileObjGuard fobj(raw_o), eobj;
+    tt::RetireObjPin fobj(raw_o), eobj;
     bool ok_type = fobj->type == TT_OBJ_FILE || fobj->type == TT_OBJ_SOCKET;
     if (!ok_type) return (NTSTATUS)0xC0000024;
     NTSTATUS pst = 0;

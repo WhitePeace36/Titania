@@ -110,34 +110,6 @@ void fl_retire_at_end(void *p)
         tt_retire_drain_mark(&g_fl_drain_hook);
     }
 }
-struct FlObjGuard {
-    tt_object *o = nullptr;
-    tt_retire_obj_node *rn = nullptr;
-    tt::UnwindUndo u;
-    [[gnu::always_inline]] FlObjGuard() : u((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true) {}
-    [[gnu::always_inline]] void adopt_under_nostop(tt::Ref &r)
-    {
-        o = r.release();
-        if (o) {
-            rn = tt_retire_obj_alloc(o);
-            u.held(rn);
-        }
-    }
-    [[gnu::always_inline]] ~FlObjGuard()
-    {
-        if (o || rn) {
-            tt::NoStop ns;
-            u.end();
-            if (rn) { tt_retire_obj_free(rn); rn = nullptr; }
-            if (o) { tt_object *drop = o; o = nullptr; tt_object_release(drop); }
-        }
-    }
-    tt_object *get() const { return o; }
-    tt_object *operator->() const { return o; }
-    explicit operator bool() const { return o != nullptr; }
-    FlObjGuard(const FlObjGuard &) = delete;
-    FlObjGuard &operator=(const FlObjGuard &) = delete;
-};
 /* how a lock request completes: LockFileEx's OVERLAPPED, or NtLockFile's IO_STATUS_BLOCK, event, APC and context */
 struct lk_nt { IO_STATUS_BLOCK_ *io; tt_object *ev; void *apc; void *ctx; };
 /* a lock request that waits on an overlapped handle: a native thread grants it and completes it */
@@ -1086,7 +1058,7 @@ extern void tt_test_io_pause(int when);   /* iocp.cpp */
 static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wait, OVERLAPPED *ov, const lk_nt *nt = nullptr, ULONG key = 0)
 {
     tt_retire_obj_drain();
-    FlObjGuard o;
+    tt::RetireObjPin o;
     {
         tt::NoStop ns;
         tt::Ref r = lock_target(h);
@@ -1491,7 +1463,7 @@ static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, 
     if (!tt_probe_read_i64((const LONGLONG *)off, &off_val, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)len, &len_val, &pst)) return pst;
     if (apc) { tt::Ref f = tt::handle(h, TT_OBJ_FILE); if (f && __atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) return (NTSTATUS)0xC000000D; }   /* an APC and a port: STATUS_INVALID_PARAMETER */
-    FlObjGuard ev_ref;
+    tt::RetireObjPin ev_ref;
     if (ev) {
         if (lock_pseudo_handle(ev)) return (NTSTATUS)0xC0000024;
         DWORD ea = 0;

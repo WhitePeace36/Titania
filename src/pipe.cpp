@@ -3812,77 +3812,31 @@ void tt_pipe_peer_sync_end(PipePeerSync &s, bool wrote_any)
     tt_object *peer = s.peer;
     if (!peer) return;
     s.peer = nullptr;
-    tt::UnwindUndo u((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true);
-    tt_retire_obj_node *rn = nullptr;
-    if (wrote_any) {
-        {
-            tt::NoStop ns;
-            rn = tt_retire_obj_alloc(peer);
-            u.held(rn);
-        }
-        pipe_peer_sync_wait(peer, s.seq);
-    }
-    {
-        tt::NoStop ns;
-        u.end();
-        if (rn) tt_retire_obj_free(rn);
+    if (!wrote_any) {
         tt_object_release(peer);
+        return;
     }
+    tt::RetireObjPin pin(peer);
+    pipe_peer_sync_wait(peer, s.seq);
 }
-struct PipeObjGuard {
-    tt_object *o = nullptr;
-    tt_retire_obj_node *rn = nullptr;
-    tt::UnwindUndo u;
-    [[gnu::always_inline]] PipeObjGuard() : u((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true) {}
-    [[gnu::always_inline]] void adopt_under_nostop(tt::Ref &r)
-    {
-        o = r.release();
-        if (o) {
-            rn = tt_retire_obj_alloc(o);
-            u.held(rn);
-        }
-    }
-    [[gnu::always_inline]] ~PipeObjGuard()
-    {
-        if (o || rn) {
-            tt::NoStop ns;
-            u.end();
-            if (rn) { tt_retire_obj_free(rn); rn = nullptr; }
-            if (o) { tt_object *drop = o; o = nullptr; tt_object_release(drop); }
-        }
-    }
-    tt_object *get() const { return o; }
-    tt_object *operator->() const { return o; }
-    explicit operator bool() const { return o != nullptr; }
-    PipeObjGuard(const PipeObjGuard &) = delete;
-    PipeObjGuard &operator=(const PipeObjGuard &) = delete;
-};
 struct PipePeerSyncGuard {
     PipePeerSync s = { nullptr, 0 };
-    tt_retire_obj_node *rn = nullptr;
-    tt::UnwindUndo u;
+    tt::RetireObjPin pin;
     [[gnu::always_inline]] PipePeerSyncGuard(tt_object *o, bool enable = true)
-        : u((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true)
     {
         if (enable) {
             tt::NoStop ns;
             s = tt_pipe_peer_sync_begin(o);
-            if (s.peer) {
-                rn = tt_retire_obj_alloc(s.peer);
-                u.held(rn);
-            }
+            pin.take_locked(s.peer);
         }
     }
     [[gnu::always_inline]] void end(bool wrote_any)
     {
         if (!s.peer) return;
-        if (wrote_any) pipe_peer_sync_wait(s.peer, s.seq);
-        tt::NoStop ns;
-        u.end();
-        if (rn) { tt_retire_obj_free(rn); rn = nullptr; }
-        tt_object *drop = s.peer;
+        tt_object *peer = s.peer;
         s.peer = nullptr;
-        tt_object_release(drop);
+        if (wrote_any) pipe_peer_sync_wait(peer, s.seq);
+        pin.reset();
     }
     [[gnu::always_inline]] ~PipePeerSyncGuard() { end(false); }
     PipePeerSyncGuard(const PipePeerSyncGuard &) = delete;
@@ -6418,7 +6372,7 @@ static bool server_bind_listen_locked(tt_pipe *p)
 static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
 {
     tt_retire_obj_drain();
-    PipeObjGuard ref;
+    tt::RetireObjPin ref;
     tt_pipe *p = nullptr;
     {
         tt::NoStop ns;
@@ -7684,7 +7638,7 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
 {
     tt_retire_obj_drain();
     DWORD hacc = 0;
-    PipeObjGuard ref;
+    tt::RetireObjPin ref;
     tt_pipe *p = nullptr;
     {
         tt::NoStop ns;
@@ -7806,33 +7760,17 @@ static WINAPI BOOL tt_CallNamedPipeW(const WCHAR *name, void *in, DWORD in_len, 
         h = cf(name, 0xC0000000, 0, NULL, 3, 0, NULL);
     }
     tt_retire_obj_drain();
-    tt::UnwindUndo h_undo((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true);
-    tt_retire_obj_node *h_rn = nullptr;
-    tt_object *h_obj = nullptr;
+    tt::RetireObjPin h_pin;
     {
         tt::NoStop ns;
-        tt::Ref h_pin = tt::handle(h, TT_OBJ_FILE);
-        if (h_pin) {
-            h_obj = h_pin.release();
-            h_rn = tt_retire_obj_alloc(h_obj, h);
-            h_undo.held(h_rn);
-        }
+        tt::Ref r = tt::handle(h, TT_OBJ_FILE);
+        h_pin.adopt_under_nostop(r, h);
     }
     DWORD mode = 0x2;
     BOOL ok = tt_SetNamedPipeHandleState(h, &mode, NULL, NULL) && tt_TransactNamedPipe(h, in, in_len, out, out_len, read, NULL);
     DWORD e = tt_get_last_error();
-    {
-        tt::NoStop ns;
-        h_undo.end();
-        if (h_rn) { tt_retire_obj_free(h_rn); h_rn = nullptr; }
-        if (h_obj) {
-            tt_handle_close_if(h, h_obj);
-            tt_object_release(h_obj);
-            h_obj = nullptr;
-        } else {
-            ch(h);
-        }
-    }
+    if (h_pin) h_pin.reset();
+    else ch(h);
     tt_set_last_error(e);
     return ok;
 }

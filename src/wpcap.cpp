@@ -1432,12 +1432,12 @@ static void pcap_handle_close_host(PcapHandle *p)
     if (p->host && h.close_fn) { h.close_fn(p->host); p->host = nullptr; }
     if (p->fp) { fclose(p->fp); p->fp = nullptr; }
     if (p->owned_osfd) {
-        tt_handle_close_if(p->owned_osfd, p->owned_osfd_obj.get());
+        if (p->owned_osfd_obj) tt_handle_close_if(p->owned_osfd, p->owned_osfd_obj.get());
         p->owned_osfd = nullptr;
         p->owned_osfd_obj = tt::Ref();
     }
     if (p->event_handle) {
-        tt_handle_close_if(p->event_handle, p->event_obj.get());
+        if (p->event_obj) tt_handle_close_if(p->event_handle, p->event_obj.get());
         p->event_handle = nullptr;
         p->event_obj = tt::Ref();
     }
@@ -2177,7 +2177,7 @@ static CDECL void tt_pcap_dump_close(PcapDumper *d)
     { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_dumpers.erase(d)) return; }
     if (d->win_fp) close_guest_fp(d->win_fp);
     if (d->fp && d->fp != stdout) fclose(d->fp);
-    if (d->owned_osfd) tt_handle_close_if(d->owned_osfd, d->owned_osfd_obj.get());
+    if (d->owned_osfd && d->owned_osfd_obj) tt_handle_close_if(d->owned_osfd, d->owned_osfd_obj.get());
     delete d;
 }
 

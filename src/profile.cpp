@@ -28,6 +28,7 @@
 #include "timezones.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
+#include "util/host_io.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/rwlock.h"
@@ -231,7 +232,6 @@ static bool safe_list_a(const char *list, ws &out)
  * while size and change time stay. A write changes the file in place (identity, attributes, links stay). */
 namespace {
 typedef HANDLE (WINAPI *cf_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
 typedef BOOL (WINAPI *h_t)(HANDLE);
 enum { FILE_SHARE_RW_ = 3 };
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
@@ -651,11 +651,10 @@ static bool lock_and_read(ini_handle &fh, tt::TryBuf &old)
         return false;
     }
     size_t got = 0;
-    auto rf = k32<rf_t>("ReadFile");
     while (got < want) {
         DWORD take = (DWORD)std::min<size_t>(want - got, chunk_sz);
         DWORD n = 0;
-        if (!rf(fh.h, chunk, take, &n, nullptr)) { free(chunk); return false; }
+        if (!tt_file_read_host(fh.h, chunk, take, &n, nullptr)) { free(chunk); return false; }
         if (n == 0) break;
         if (!old.append(chunk, n)) { free(chunk); tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return false; }
         got += n;

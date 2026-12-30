@@ -718,8 +718,8 @@ void tt_object_handle_unpin(tt_object *o)
     handle_count_drop(o);
     tt_object_release(o);
 }
-bool tt_handle_close_if(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect) == 0; }
-WINAPI TT_NOSP bool tt_handle_close_if_ms(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect) == 0; }
+bool tt_handle_close_if(HANDLE h, tt_object *expect) { return expect && handle_close_impl(h, expect) == 0; }
+WINAPI TT_NOSP bool tt_handle_close_if_ms(HANDLE h, tt_object *expect) { return expect && handle_close_impl(h, expect) == 0; }
 bool tt_handle_close_if_force(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect, true) == 0; }
 NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect); }
 bool tt_handle_close(HANDLE h) { return handle_close_impl(h, nullptr) == 0; }

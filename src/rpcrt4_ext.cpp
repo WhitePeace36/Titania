@@ -4344,7 +4344,6 @@ static WINAPI LONG tt_I_RpcSetSystemHandle(void *handle, BYTE type, ULONG access
     }
     if (oom) {
         if (dup_hold) tt_handle_close_if(dup, dup_hold.get());
-        else tt_handle_close(dup);
         return RPC_S_OUT_OF_MEMORY_;
     }
     if (!tt_poke_copy(index, &idx, sizeof idx)) {
@@ -4363,7 +4362,6 @@ static WINAPI LONG tt_I_RpcSetSystemHandle(void *handle, BYTE type, ULONG access
         }
         if (erased) {
             if (dup_hold) tt_handle_close_if(dup, dup_hold.get());
-            else tt_handle_close(dup);
         }
         return RPC_S_INVALID_ARG;
     }
@@ -4392,7 +4390,6 @@ static WINAPI LONG tt_I_RpcGetSystemHandle(BYTE *pMem, BYTE type, ULONG access_m
     }
     if (!tt_poke_copy(pMem, &dup, sizeof dup)) {
         if (dup_hold) tt_handle_close_if(dup, dup_hold.get());
-        else tt_handle_close(dup);
         return RPC_S_INVALID_ARG;
     }
     return RPC_S_OK_LOCAL;

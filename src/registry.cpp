@@ -10155,7 +10155,7 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
         HANDLE own = ((ce_t)tt_builtin_lookup("kernel32", "CreateEventW"))(nullptr, TRUE, FALSE, nullptr);
         if (!own) return win32 | ERROR_NOT_ENOUGH_MEMORY;
         tt::Ref ev = tt::handle(own, TT_OBJ_EVENT);
-        if (!ev) { tt_handle_close_if(own, nullptr); return win32 | ERROR_NOT_ENOUGH_MEMORY; }
+        if (!ev) return win32 | ERROR_NOT_ENOUGH_MEMORY;
         __atomic_add_fetch(&ev.get()->refs, 1, __ATOMIC_ACQ_REL);
         tt::Ref own_hold(ev.get());
         sst = new (std::nothrow) SyncWatchState();

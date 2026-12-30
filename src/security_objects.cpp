@@ -957,7 +957,8 @@ void tt_self_thr_sd_adopt(const BYTE *data, size_t len)   /* of the calling thre
 }
 /* Default unlabeled object (Medium IL 0x2000 or default_label, mic_policy) + impersonation & default-DACL checks. */
 static DWORD unlabeled_mic_access_check(const GENERIC_MAPPING_ *m, DWORD desired, DWORD eff, int tok_mode,
-                                        DWORD *granted_out, DWORD default_label = 8192u, DWORD mic_policy = 1u)
+                                        DWORD *granted_out, DWORD default_label = 8192u, DWORD mic_policy = 1u,
+                                        bool check_default_dacl = true)
 {
     const bool max = (desired & 0x02000000u) != 0;
     const DWORD want = eff | (desired & 0x01000000u);
@@ -978,7 +979,7 @@ static DWORD unlabeled_mic_access_check(const GENERIC_MAPPING_ *m, DWORD desired
     DWORD level = 0;
     {
         tt::ScopedLock l(tok->lock);
-        need_dacl = tok->appcontainer || tok->nrestrict > 0 || (tok->kind & IMP_ANONYMOUS) != 0;
+        need_dacl = check_default_dacl && (tok->appcontainer || tok->nrestrict > 0 || (tok->kind & IMP_ANONYMOUS) != 0);
         level = (tok->kind & IMP_ANONYMOUS) ? 0u : token_effective_il_locked(tok.t);
     }
     if (need_dacl) {
@@ -1154,7 +1155,7 @@ DWORD tt_file_dev_xattr_access_check(int fd, const char *upath, dev_t dev, bool 
             if (granted_out) *granted_out = (desired & 0x02000000u) ? file_mapping.GenericAll : eff;
             return 0;
         }
-        return unlabeled_mic_access_check(&file_mapping, desired, eff, -6, granted_out);
+        return unlabeled_mic_access_check(&file_mapping, desired, eff, -6, granted_out, 8192u, 1u, false);
     };
     if (dev && tt_dev_is_no_xattr(dev)) return unlabeled();
     BYTE small[512];

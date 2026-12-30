@@ -1312,14 +1312,14 @@ UINT begin_tx_impl(const ustr &name, DWORD attrs, DWORD *ph_tx, HANDLE *ph_event
         ev_ref = tt::handle(ev, TT_OBJ_EVENT);
         HANDLE internal_ev = dup_event_handle(ev);
         if (!internal_ev) {
-            tt_handle_close_if(ev, ev_ref.get());
+            if (ev_ref) tt_handle_close_if(ev, ev_ref.get());
             return E_CREATE_FAILED;
         }
 
         Transaction *tx = new (std::nothrow) Transaction();
         if (!tx) {
             close_win_handle(internal_ev);
-            tt_handle_close_if(ev, ev_ref.get());
+            if (ev_ref) tt_handle_close_if(ev, ev_ref.get());
             return 14 /* ERROR_OUTOFMEMORY */;
         }
         created = Ptr<Transaction>(tx);
@@ -1349,7 +1349,7 @@ UINT begin_tx_impl(const ustr &name, DWORD attrs, DWORD *ph_tx, HANDLE *ph_event
         }
         if (drop) drop->release();
         handle_close(h);
-        tt_handle_close_if(ev, ev_ref.get());
+        if (ev_ref) tt_handle_close_if(ev, ev_ref.get());
         return ERROR_INVALID_PARAMETER;
     }
     return ERROR_SUCCESS;
@@ -1736,7 +1736,7 @@ static WINAPI UINT tt_MsiJoinTransaction(DWORD h_tx, DWORD attrs, HANDLE *ph_eve
         nev_ref = tt::handle(nev, TT_OBJ_EVENT);
         ndup = dup_event_handle(nev);
         if (!ndup) {
-            tt_handle_close_if(nev, nev_ref.get());
+            if (nev_ref) tt_handle_close_if(nev, nev_ref.get());
             return E_CREATE_FAILED;
         }
         old_ev = tx->owner_event;
@@ -1760,7 +1760,7 @@ static WINAPI UINT tt_MsiJoinTransaction(DWORD h_tx, DWORD attrs, HANDLE *ph_eve
             if (signal_old && set_ev) set_ev(old_ev);
             close_win_handle(old_ev);
         }
-        tt_handle_close_if(nev, nev_ref.get());
+        if (nev_ref) tt_handle_close_if(nev, nev_ref.get());
         return ERROR_INVALID_PARAMETER;
     }
     if (old_ev) {

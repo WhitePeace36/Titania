@@ -48,4 +48,80 @@ public:
     ObjRetireGuard(const ObjRetireGuard &) = delete;
     ObjRetireGuard &operator=(const ObjRetireGuard &) = delete;
 };
+
+/* Owning at_end=true pin for a tt_object* (and optional owned HANDLE) across blocking calls:
+ * CAS-decrements non-last refs inside tt_nosuspend and defers last-ref destroy / handle close
+ * outside tt_nosuspend via tt_retire_obj_drain() so object destructors never run under NoStop. */
+class RetireObjPin {
+    tt_object *o_ = nullptr;
+    HANDLE h_ = nullptr;
+    tt_retire_obj_node *n_ = nullptr;
+    UnwindUndo u_;
+public:
+    __attribute__((always_inline)) explicit RetireObjPin(tt_object *o = nullptr, HANDLE h = nullptr)
+        : u_(nullptr, tt_retire_obj_at_end, /*at_end=*/true)
+    {
+        if (o) {
+            tt_nosuspend_enter();
+            take_locked(o, h);
+            tt_nosuspend_leave();
+        }
+    }
+    __attribute__((always_inline)) ~RetireObjPin() { reset(); }
+    __attribute__((always_inline)) void take_locked(tt_object *o, HANDLE h = nullptr)
+    {
+        if (!o) return;
+        o_ = o;
+        h_ = h;
+        if ((n_ = tt_retire_obj_alloc(o, h))) u_.held(n_);
+    }
+    __attribute__((always_inline)) void adopt_under_nostop(Ref &r, HANDLE h = nullptr)
+    {
+        take_locked(r.release(), h);
+    }
+    __attribute__((always_inline)) tt_object *get() const { return o_; }
+    __attribute__((always_inline)) tt_object *operator->() const { return o_; }
+    __attribute__((always_inline)) explicit operator bool() const { return o_ != nullptr; }
+    __attribute__((always_inline)) void reset()
+    {
+        if (!o_) return;
+        bool last = false;
+        HANDLE h = h_;
+        h_ = nullptr;
+        tt_nosuspend_enter();
+        if (!h) {
+            int r = __atomic_load_n(&o_->refs, __ATOMIC_RELAXED);
+            while (r > 1 && !__atomic_compare_exchange_n(&o_->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+            u_.end();
+            if (r > 1) {
+                if (n_) { tt_retire_obj_free(n_); n_ = nullptr; }
+                o_ = nullptr;
+            } else if (n_) {
+                tt_retire_obj_at_end(n_);
+                n_ = nullptr;
+                o_ = nullptr;
+                last = true;
+            }
+        } else {
+            u_.end();
+            if (n_) {
+                tt_retire_obj_at_end(n_);
+                n_ = nullptr;
+                o_ = nullptr;
+                last = true;
+            }
+        }
+        tt_nosuspend_leave();
+        if (o_) {
+            tt_object *drop = o_;
+            o_ = nullptr;
+            if (h) tt_handle_close_if(h, drop);
+            tt_object_release(drop);
+        } else if (last) {
+            tt_retire_obj_drain();
+        }
+    }
+    RetireObjPin(const RetireObjPin &) = delete;
+    RetireObjPin &operator=(const RetireObjPin &) = delete;
+};
 }
