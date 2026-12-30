@@ -242,6 +242,7 @@ using ntdll_prctl_fn = int (*)(int, unsigned long, unsigned long, unsigned long,
 using ntdll_arch_prctl_fn = long (*)(int, unsigned long);
 using ntdll_sigaction_fn = int (*)(int, const struct sigaction *, struct sigaction *, void *);
 using ntdll_set_sigsys_fn = void (*)(void *);
+using ntdll_set_sig_fn = void (*)(int, void *);
 int shim_state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */
 void *shim_handle;                   /* dlopen handle for ntdll.so (under libs_lock) */
 ntdll_mmap_fn shim_mmap_fn;          /* __tt_ntdll_mmap resolved from shim_handle */
@@ -249,7 +250,8 @@ ntdll_prctl_fn shim_prctl_fn;        /* __tt_ntdll_prctl resolved from shim_hand
 ntdll_arch_prctl_fn shim_arch_prctl_fn; /* __tt_ntdll_arch_prctl resolved from shim_handle */
 ntdll_sigaction_fn shim_sigaction_fn;   /* __tt_ntdll_sigaction resolved from shim_handle */
 ntdll_set_sigsys_fn shim_set_sigsys_fn; /* __tt_set_sigsys_handler resolved from shim_handle */
-void *shim_sigsys_trampoline;        /* __tt_ntdll_sigsys_trampoline inside ntdll.so */
+ntdll_set_sig_fn shim_set_sig_fn;    /* __tt_set_sig_handler resolved from shim_handle */
+void *shim_sig_trampolines[5];       /* 0:sys 1:fault 2:trap 3:ctrl 4:usr1 inside ntdll.so */
 void *shim_syscall_dispatcher;       /* __wine_syscall_dispatcher inside ntdll.so */
 void record_shim(void *h)
 {
@@ -261,7 +263,14 @@ void record_shim(void *h)
 #ifdef __x86_64__
     __atomic_store_n(&shim_arch_prctl_fn, (ntdll_arch_prctl_fn)dlsym(h, "__tt_ntdll_arch_prctl"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_set_sigsys_fn, (ntdll_set_sigsys_fn)dlsym(h, "__tt_set_sigsys_handler"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_sigsys_trampoline, dlsym(h, "__tt_ntdll_sigsys_trampoline"), __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_set_sig_fn, (ntdll_set_sig_fn)dlsym(h, "__tt_set_sig_handler"), __ATOMIC_RELEASE);
+    static const char *const tramp_names[5] = {
+        "__tt_ntdll_sigsys_trampoline", "__tt_ntdll_sigfault_trampoline",
+        "__tt_ntdll_sigtrap_trampoline", "__tt_ntdll_sigctrl_trampoline",
+        "__tt_ntdll_sigusr1_trampoline"
+    };
+    for (int i = 0; i < 5; i++)
+        __atomic_store_n(&shim_sig_trampolines[i], dlsym(h, tramp_names[i]), __ATOMIC_RELEASE);
     if (auto set_disp = (void (*)(void *))dlsym(h, "__tt_set_syscall_dispatcher")) {
         set_disp((void *)tt_syscall_fast_dispatch);
         if (void *disp = dlsym(h, "__wine_syscall_dispatcher")) {
@@ -322,9 +331,24 @@ void (*tt_unixlib_set_sigsys_handler(void))(void *)
 {
     return __atomic_load_n(&shim_set_sigsys_fn, __ATOMIC_ACQUIRE);
 }
+void (*tt_unixlib_set_sig_handler(void))(int, void *)
+{
+    return __atomic_load_n(&shim_set_sig_fn, __ATOMIC_ACQUIRE);
+}
+void *tt_unixlib_sig_trampoline(int slot)
+{
+    return (slot >= 0 && slot < 5) ? __atomic_load_n(&shim_sig_trampolines[slot], __ATOMIC_ACQUIRE) : nullptr;
+}
 void *tt_unixlib_sigsys_trampoline(void)
 {
-    return __atomic_load_n(&shim_sigsys_trampoline, __ATOMIC_ACQUIRE);
+    return tt_unixlib_sig_trampoline(0);
+}
+bool tt_unixlib_is_sig_trampoline(const void *fn)
+{
+    if (!fn) return false;
+    for (int i = 0; i < 5; i++)
+        if (__atomic_load_n(&shim_sig_trampolines[i], __ATOMIC_ACQUIRE) == fn) return true;
+    return false;
 }
 void *tt_unixlib_syscall_dispatcher(void)
 {

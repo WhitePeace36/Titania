@@ -130,21 +130,53 @@ __asm__(
     ".size __wine_syscall_dispatcher, . - __wine_syscall_dispatcher\n"
     ".popsection\n"
 );
-static void uninit_sigsys_handler(int sig, siginfo_t *si, void *ucv) { (void)sig; (void)si; (void)ucv; }
-__attribute__((used, visibility("hidden"))) void *__tt_sigsys_target = (void *)uninit_sigsys_handler;
-void __tt_set_sigsys_handler(void *fn)
+static void uninit_sig_handler(int sig, siginfo_t *si, void *ucv) { (void)sig; (void)si; (void)ucv; }
+__attribute__((used, visibility("hidden"))) void *__tt_sig_targets[5] = {
+    (void *)uninit_sig_handler, (void *)uninit_sig_handler, (void *)uninit_sig_handler,
+    (void *)uninit_sig_handler, (void *)uninit_sig_handler
+};
+void __tt_set_sig_handler(int slot, void *fn)
 {
-    if (fn) __atomic_store_n(&__tt_sigsys_target, fn, __ATOMIC_RELEASE);
+    if (slot >= 0 && slot < 5 && fn) __atomic_store_n(&__tt_sig_targets[slot], fn, __ATOMIC_RELEASE);
 }
+void __tt_set_sigsys_handler(void *fn) { __tt_set_sig_handler(0, fn); }
 __asm__(
     ".pushsection .text\n"
     ".globl __tt_ntdll_sigsys_trampoline\n"
     ".type __tt_ntdll_sigsys_trampoline,@function\n"
     "__tt_ntdll_sigsys_trampoline:\n"
     "    .cfi_startproc\n"
-    "    jmpq *__tt_sigsys_target(%rip)\n"
+    "    jmpq *__tt_sig_targets+0(%rip)\n"
     "    .cfi_endproc\n"
     ".size __tt_ntdll_sigsys_trampoline, . - __tt_ntdll_sigsys_trampoline\n"
+    ".globl __tt_ntdll_sigfault_trampoline\n"
+    ".type __tt_ntdll_sigfault_trampoline,@function\n"
+    "__tt_ntdll_sigfault_trampoline:\n"
+    "    .cfi_startproc\n"
+    "    jmpq *__tt_sig_targets+8(%rip)\n"
+    "    .cfi_endproc\n"
+    ".size __tt_ntdll_sigfault_trampoline, . - __tt_ntdll_sigfault_trampoline\n"
+    ".globl __tt_ntdll_sigtrap_trampoline\n"
+    ".type __tt_ntdll_sigtrap_trampoline,@function\n"
+    "__tt_ntdll_sigtrap_trampoline:\n"
+    "    .cfi_startproc\n"
+    "    jmpq *__tt_sig_targets+16(%rip)\n"
+    "    .cfi_endproc\n"
+    ".size __tt_ntdll_sigtrap_trampoline, . - __tt_ntdll_sigtrap_trampoline\n"
+    ".globl __tt_ntdll_sigctrl_trampoline\n"
+    ".type __tt_ntdll_sigctrl_trampoline,@function\n"
+    "__tt_ntdll_sigctrl_trampoline:\n"
+    "    .cfi_startproc\n"
+    "    jmpq *__tt_sig_targets+24(%rip)\n"
+    "    .cfi_endproc\n"
+    ".size __tt_ntdll_sigctrl_trampoline, . - __tt_ntdll_sigctrl_trampoline\n"
+    ".globl __tt_ntdll_sigusr1_trampoline\n"
+    ".type __tt_ntdll_sigusr1_trampoline,@function\n"
+    "__tt_ntdll_sigusr1_trampoline:\n"
+    "    .cfi_startproc\n"
+    "    jmpq *__tt_sig_targets+32(%rip)\n"
+    "    .cfi_endproc\n"
+    ".size __tt_ntdll_sigusr1_trampoline, . - __tt_ntdll_sigusr1_trampoline\n"
     ".popsection\n"
 );
 #else

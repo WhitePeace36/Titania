@@ -4517,6 +4517,18 @@ __attribute__((visibility("hidden"))) __thread uintptr_t tt_trap_target;
 static_assert(offsetof(tt_sig_top, trap) == 56 && TT_SIG_STACK_SIZE == 0xffc0 && TT_SIG_TOP_MARK == 0x6B63615453676953ull && offsetof(ucontext_t, uc_link) == 8 &&
               offsetof(ucontext_t, uc_stack) == 16 && offsetof(ucontext_t, uc_mcontext) == 40 && offsetof(ucontext_t, uc_mcontext.fpregs) == 224, "in tt_trap_entry, tt_trap_go");
 static uint64_t fault_mask;   /* the signals that wait while a fault is handled */
+static bool eos_proton_sigs;  /* EOS Proton rt_sigaction mode: SA_RESTART|SA_ONSTACK|SA_SIGINFO (no SA_NODEFER), mask 0x10012a07 */
+static inline void eos_fault_apply_mask(const ucontext_t *uc)
+{
+    constexpr uint64_t sync_mask =
+        (1ull << (SIGSEGV - 1)) | (1ull << (SIGBUS - 1)) | (1ull << (SIGILL - 1)) |
+        (1ull << (SIGFPE - 1)) | (1ull << (SIGTRAP - 1)) | (1ull << (SIGABRT - 1)) |
+        (1ull << (SIGSYS - 1));
+    uint64_t m = 0;
+    memcpy(&m, &uc->uc_sigmask, sizeof m);
+    m = (m | fault_mask) & ~sync_mask;
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &m, NULL, sizeof m);
+}
 /* From here on signals are blocked in SIGTRAP's handler as in the others, and it ends with rt_sigreturn (uc_link, 0 from the kernel, says so) */
 [[gnu::no_stack_protector]] static void trap_block(void *ucv)
 {
@@ -4589,6 +4601,7 @@ static uint64_t fault_mask;   /* the signals that wait while a fault is handled 
 /* The usual end of SIGTRAP's handler: a jump to where uc leads instead of rt_sigreturn. Returns when that one has to do it */
 static __attribute__((noinline)) void trap_leave(ucontext_t *uc)
 {
+    if (__builtin_expect(__atomic_load_n(&eos_proton_sigs, __ATOMIC_RELAXED), 0)) return;
     extern __thread int tt_in_fault_handler;
     const greg_t *g = uc->uc_mcontext.gregs;
     tt_sig_top *const top = tt_sig_top_of(uc);
@@ -5149,6 +5162,7 @@ void tt_fault_gp(void *ucv, uint16_t err)
      * crash path below, which puts back the previous SIGSEGV action for the whole process (review 172 L3); it stays
      * a Linux system call */
     if (!tt_process::bound_thread || !read_gs_base()) return;
+    if (__builtin_expect(__atomic_load_n(&eos_proton_sigs, __ATOMIC_RELAXED), 0)) eos_fault_apply_mask(uc);
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
     bool known = is_known_code_signal(pc, false);
     if (!known) {
@@ -5175,6 +5189,7 @@ void tt_fault_exec(void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
     if (!tt_process::bound_thread || !read_gs_base()) return;
+    if (__builtin_expect(__atomic_load_n(&eos_proton_sigs, __ATOMIC_RELAXED), 0)) eos_fault_apply_mask(uc);
     siginfo_t si;
     memset(&si, 0, sizeof si);
     si.si_signo = SIGSEGV; si.si_code = SEGV_MAPERR;   /* (not ACCERR: no guard page or stack zone of the runtime's) */
@@ -5651,6 +5666,13 @@ static __attribute__((noinline, cold)) bool fs_stored(ucontext_t *uc, uintptr_t 
     tt_sig_top *const top = tt_sig_top_of(ucv);
     const uintptr_t *const tcb = top ? (const uintptr_t *)top->base : nullptr, now[2] = { tcb ? tcb[0] : 0, tcb ? tcb[2] : 0 };
     bool lost = tt_sig_segments(ucv);
+    if (__builtin_expect(__atomic_load_n(&eos_proton_sigs, __ATOMIC_RELAXED), 0)) {
+        eos_fault_apply_mask((const ucontext_t *)ucv);
+        if (sig == SIGTRAP) {
+            ((ucontext_t *)ucv)->uc_link = (ucontext_t *)ucv;
+            if (top) top->trap = 0;
+        }
+    }
     if (__builtin_expect(sig == SIGTRAP && si->si_code == 6 /* TRAP_PERF */ && top, 0)) {
         uintptr_t which;   /* si_perf_data: right after si_addr */
         memcpy(&which, (const char *)&si->si_addr + sizeof(void *), sizeof which);
@@ -5721,7 +5743,7 @@ void tt_seh_init(void)
         sd.sa_sigaction = tt_sig_entry<stackdump_handler>; sd.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;   /* not on a stack that may be at its end */
         sigemptyset(&sd.sa_mask);
         sigaddset(&sd.sa_mask, SIG_SUSPEND);
-        sigaction(SIG_STACKDUMP, &sd, NULL);
+        tt_eos_raw_sigaction(SIG_STACKDUMP, &sd, NULL);
     }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -5735,10 +5757,16 @@ void tt_seh_init(void)
     for (int s : sigs) sigdelset(&sa.sa_mask, s);
     sigdelset(&sa.sa_mask, SIGSYS);
     memcpy(&fault_mask, &sa.sa_mask, sizeof fault_mask);
-    for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, &prev_actions[sigs[i]]);
+    for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) tt_eos_raw_sigaction(sigs[i], &sa, &prev_actions[sigs[i]]);
     sa.sa_sigaction = tt_trap_entry;   /* int3 is frequent in some programs: nothing blocked, signals wait by tt_sig_wait */
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGTRAP, &sa, NULL);
+    tt_eos_raw_sigaction(SIGTRAP, &sa, NULL);
+}
+void tt_seh_eos_set_proton_sigs(void **fault_fn, void **trap_fn)
+{
+    __atomic_store_n(&eos_proton_sigs, true, __ATOMIC_RELEASE);
+    if (fault_fn) *fault_fn = (void *)fault_handler_entry;
+    if (trap_fn) *trap_fn = (void *)tt_trap_entry;
 }
 
 static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)

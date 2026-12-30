@@ -2212,6 +2212,14 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
             __atomic_compare_exchange_n(&t->susp_in, &in, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
         return;
     }
+    if (tt_sig_top *top = tt_sig_top_of(ucv);
+        top && UC_SP(ucv) - (uintptr_t)((ucontext_t *)ucv)->uc_stack.ss_sp < TT_SIG_STACK_SIZE) {
+        __atomic_add_fetch(&susp_busy_answers, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&t->susp_in, 3, __ATOMIC_RELEASE);
+        futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+        if (t->special_apcs) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);
+        return;
+    }
 #ifdef __x86_64__
     if (UC_PC(ucv) == (uintptr_t)tt_apc_code) {   /* on its way into a special APC, nothing done yet: back in the program, and led there again below */
         greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
@@ -2773,7 +2781,7 @@ void tt_suspend_init(void)
      * like an access violation of the program, and SuspendThread never got its answer. */
     sa.sa_sigaction = tt_sig_entry<suspend_handler>; sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
-    sigaction(SIG_SUSPEND, &sa, NULL);
+    tt_eos_raw_sigaction(SIG_SUSPEND, &sa, NULL);
 }
 /* the thread a handle names; ref keeps it (and its tt_thread) while the caller uses it. (Bug: the reference was
  * dropped on return: a handle closed by another thread meanwhile left the caller with a thread that could go.) */

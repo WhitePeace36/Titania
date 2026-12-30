@@ -1376,9 +1376,10 @@ __attribute__((constructor)) void ctrl_signals_init(void)
     ctrl_block(&sa.sa_mask);
     struct sigaction old;
     /* a signal the parent ignored (nohup, background jobs) stays ignored */
-    if (!sigaction(SIGINT, nullptr, &old) && old.sa_handler != SIG_IGN) sigaction(SIGINT, &sa, nullptr);
-    if (!sigaction(SIGQUIT, nullptr, &old) && old.sa_handler != SIG_IGN) sigaction(SIGQUIT, &sa, nullptr);
+    if (!tt_eos_raw_sigaction(SIGINT, nullptr, &old) && old.sa_handler != SIG_IGN) tt_eos_raw_sigaction(SIGINT, &sa, nullptr);
+    if (!tt_eos_raw_sigaction(SIGQUIT, nullptr, &old) && old.sa_handler != SIG_IGN) tt_eos_raw_sigaction(SIGQUIT, &sa, nullptr);
 }
+extern "C" void *tt_ctrl_signal_entry(void) { return (void *)tt_sig_entry<ctrl_signal>; }
 /* one event: the handlers in turn until one returns TRUE, else the default handler */
 WINAPI DWORD ctrl_event_thread(void *arg)
 {

@@ -897,7 +897,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
          * tt_unixlib_preload_shim() fallback BEFORE PRCTL #3, then run tt_builtin_file_back_base_dlls() and the two
          * failed dlopens after PRCTL #3, and restore everything before waking the main thread (never call
          * TEB-touching helpers while %gs is borrowed). */
-        bool gs_borrowed = false;
+        bool gs_borrowed = false, sigs_unblocked = false;
         std::string udir;
         sigset_t mask;
         ULONG_PTR saved_tid = 0, saved_real_tid = 0;
@@ -912,10 +912,10 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             udir = is_dir(rtd + "/lib/wine/x86_64-unix") ? (rtd + "/lib/wine/x86_64-unix")
                  : is_dir(rtd + "/wine/x86_64-unix")     ? (rtd + "/wine/x86_64-unix")
                                                          : (rtd + "/x86_64-unix");
-            /* Titania's handlers take gs != 0 for a PE thread: no async signal may run here as the main thread */
+            /* Block Proton's exact async mask (0x10012a07) until right after PRCTL #4. */
             sigset_t async;
-            sigfillset(&async);
-            for (int s : { SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP }) sigdelset(&async, s);
+            sigemptyset(&async);
+            for (int s : { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGCHLD, SIGIO }) sigaddset(&async, s);
             pthread_sigmask(SIG_BLOCK, &async, &mask);
             auto nt_arch = tt_unixlib_ntdll_arch_prctl();
             if ((nt_arch ? nt_arch(ARCH_SET_GS, (unsigned long)game_main_teb)
@@ -948,14 +948,17 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             tt_vm_release_eos_windows();
         }
         extern void tt_builtin_file_back_base_dlls_cb(void (*after_dll)(const char *, void *), void *ctx);   /* loader.cpp */
+        struct after_ctx { const std::string *dir; bool *sigs_unblocked; };
+        after_ctx actx = { &udir, &sigs_unblocked };
         auto after_core_dll = [](const char *n, void *ctx) {
+            const after_ctx *c = (const after_ctx *)ctx;
             if (!strcmp(n, "ntdll")) {
                 /* Match Proton's exact post-ntdll.dll sequence before kernel32.dll:
-                 * 1-page RW mmap(0x7FFE1000, 0x1000) via ntdll.so -> sigaction(SIGSYS) via ntdll.so ->
-                 * arch_prctl(ARCH_SET_GS, teb) via ntdll.so -> SUD prctl via ntdll.so. */
+                 * 1-page RW mmap(0x7FFE1000, 0x1000) via ntdll.so -> 9+SIGSYS rt_sigaction via ntdll.so ->
+                 * arch_prctl(ARCH_SET_GS, teb) via ntdll.so -> SUD prctl via ntdll.so -> sigprocmask(UNBLOCK, 0x10012a07). */
                 extern void tt_syscall_replay_eos_dispatcher_page(void);   /* syscall.cpp */
                 extern void tt_syscall_eos_register_sigsys(void);          /* syscall.cpp */
-                extern void tt_syscall_arm_eos_orig_thread(void);          /* syscall.cpp */
+                extern void tt_syscall_arm_eos_orig_thread(void *teb);     /* syscall.cpp */
                 tt_syscall_replay_eos_dispatcher_page();
                 tt_syscall_eos_register_sigsys();
                 if (game_main_teb) {
@@ -964,15 +967,20 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                     else
                         syscall(SYS_arch_prctl, ARCH_SET_GS, game_main_teb);
                 }
-                tt_syscall_arm_eos_orig_thread();
+                tt_syscall_arm_eos_orig_thread(game_main_teb);
+                sigset_t unb;
+                sigemptyset(&unb);
+                for (int s : { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGCHLD, SIGIO }) sigaddset(&unb, s);
+                pthread_sigmask(SIG_UNBLOCK, &unb, NULL);
+                if (c && c->sigs_unblocked) *c->sigs_unblocked = true;
                 return;
             }
-            const std::string *dir = (const std::string *)ctx;
+            const std::string *dir = c ? c->dir : nullptr;
             if (!dir || dir->empty()) return;
             std::string so = *dir + "/" + n + ".so";
             if (void *h = dlopen(so.c_str(), RTLD_NOW)) dlclose(h);
         };
-        tt_builtin_file_back_base_dlls_cb(gs_borrowed ? +after_core_dll : nullptr, &udir);
+        tt_builtin_file_back_base_dlls_cb(gs_borrowed ? +after_core_dll : nullptr, &actx);
         tt_ldr_eos_restore();
         if (gs_borrowed) {
             uint8_t *teb = (uint8_t *)game_main_teb;
@@ -981,7 +989,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             *(DWORD *)(teb + 0x7F4) = saved_gdi_tid;
             /* Keep GS = game_main_teb on parked host-only TID==PID (Proton never zeroes GS on orig thread;
              * bound_thread == NULL and tt_sud_sp == NULL keep TID==PID host-only). */
-            pthread_sigmask(SIG_SETMASK, &mask, NULL);
+            if (!sigs_unblocked) pthread_sigmask(SIG_SETMASK, &mask, NULL);
         }
         extern void tt_builtin_log_core_file_back_paths(void);   /* loader.cpp */
         tt_builtin_log_core_file_back_paths();

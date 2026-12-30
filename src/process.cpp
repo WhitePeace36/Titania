@@ -1515,6 +1515,8 @@ static uint8_t *eos_teb_slot_alloc(void)
 static void eos_teb_slot_free(uint8_t *teb)
 {
     if (!teb) return;
+    extern bool tt_syscall_is_eos_orig_teb(const void *teb);
+    if (tt_syscall_is_eos_orig_teb(teb)) return;   /* pinned for TID==PID SUD selector (TEB+0x340) */
     extern void tt_vm_gen_bump(void);
     uintptr_t a = (uintptr_t)teb;
     if (a >= EOS_TEB_ARENA_LO && a < EOS_TEB_SLOTS_HI && ((EOS_TEB_SLOTS_HI - a) % TEB_SIZE) == 0) {
@@ -1824,6 +1826,8 @@ static void thread_free_memory(tt_thread *t)
         t->ntb_stack = NULL;
         t->ntb_stack_size = 0;
     }
+    extern bool tt_syscall_is_eos_orig_teb(const void *teb);
+    if (!tt_eos_teb_arena_reserved && tt_syscall_is_eos_orig_teb(teb)) return;
 #endif
     dead_lock_enter();
     if (block_pool_n < (int)(sizeof block_pool / sizeof block_pool[0])) { block_pool[block_pool_n++] = blk; blk = NULL; }
@@ -3954,7 +3958,7 @@ static void sigterm_debug_init(void)
         __atomic_store_n(&debug_sig_dumping, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&debug_sig_ready, 1, __ATOMIC_RELEASE);
         struct sigaction prev_term = {};
-        if (!sigaction(SIGTERM, NULL, &prev_term) && prev_term.sa_handler == SIG_DFL) {
+        if (!tt_eos_raw_sigaction(SIGTERM, NULL, &prev_term) && prev_term.sa_handler == SIG_DFL) {
             struct sigaction sa = {};
             sa.sa_sigaction = tt_sig_entry<[](int, siginfo_t *, void *) {
                 tt_console_exit();   /* the terminal's mode */
@@ -3970,7 +3974,7 @@ static void sigterm_debug_init(void)
             }>;
             sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
             sigemptyset(&sa.sa_mask);
-            sigaction(SIGTERM, &sa, NULL);
+            tt_eos_raw_sigaction(SIGTERM, &sa, NULL);
         }
     }
 }
@@ -4677,7 +4681,12 @@ int main(int argc, char **argv, char **envp)
             close(any);
         }
     }
-    signal(SIGXFSZ, SIG_IGN);   /* a write past RLIMIT_FSIZE fails with an error (bug: it ended the process); host programs get the default back */
+    {
+        struct sigaction sa_xfsz = {};
+        sa_xfsz.sa_handler = SIG_IGN;
+        sigemptyset(&sa_xfsz.sa_mask);
+        tt_eos_raw_sigaction(SIGXFSZ, &sa_xfsz, NULL);   /* a write past RLIMIT_FSIZE fails with an error (bug: it ended the process); host programs get the default back */
+    }
     int ai = 1;
     while (ai < argc && argv[ai][0] == '-') {
         if (!strcmp(argv[ai], "--debug") || !strcmp(argv[ai], "-d")) tt_debug = 1;
@@ -5085,7 +5094,6 @@ int main(int argc, char **argv, char **envp)
     }
     { extern void tt_proclist_publish(void); tt_proclist_publish(); }   /* before anybody knows the id */
     tt_spawn_publish_tid_early((DWORD)early);
-    signal(SIGPIPE, SIG_IGN);   /* a write to a closed pipe or socket fails with an error, as on Windows */
     /* TITANIA_ABORT_AFTER=<seconds>: after that long, log every Windows thread's stack
      * (module+offset frames) and dump core (host stacks through coredumpctl; gdb cannot attach) */
     if (const char *s = getenv("TITANIA_ABORT_AFTER")) {
@@ -5107,16 +5115,26 @@ int main(int argc, char **argv, char **envp)
     /* other processes of this user may read our memory (ReadProcessMemory: crash reporters,
      * debuggers, anti-cheat-free tools), as same-user processes can on Windows; under Yama
      * ptrace_scope 1 that otherwise works only from an ancestor */
-    extern int (*tt_unixlib_ntdll_prctl(void))(int, unsigned long, unsigned long, unsigned long, unsigned long);
-    if (auto nt_prctl = tt_unixlib_ntdll_prctl())
-        nt_prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
-    else
-        prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+    {
+        extern bool tt_anticheat_eos_game(void);
+        const unsigned long ptracer = tt_anticheat_eos_game() ? (unsigned long)getppid() : (unsigned long)PR_SET_PTRACER_ANY;
+        extern int (*tt_unixlib_ntdll_prctl(void))(int, unsigned long, unsigned long, unsigned long, unsigned long);
+        if (auto nt_prctl = tt_unixlib_ntdll_prctl())
+            nt_prctl(PR_SET_PTRACER, ptracer, 0, 0, 0);
+        else
+            prctl(PR_SET_PTRACER, ptracer, 0, 0, 0);
+    }
+    {
+        struct sigaction sa_pipe = {};
+        sa_pipe.sa_handler = SIG_IGN;
+        sigemptyset(&sa_pipe.sa_mask);
+        sigaction(SIGPIPE, &sa_pipe, NULL);   /* a write to a closed pipe or socket fails with an error, as on Windows */
+    }
 #ifdef __x86_64__
     {
         extern bool tt_anticheat_eos_game(void);
         if (tt_anticheat_eos_game()) {
-            /* Match Proton [665]: install a signal altstack on TID==PID right after PRCTL #2 (SIGSYS uses SA_ONSTACK). */
+            /* Match Proton [665]: install a signal altstack on TID==PID right after PRCTL #2 -> SIGPIPE (SIGSYS uses SA_ONSTACK). */
             alignas(16) static unsigned char eos_orig_altstack[64 * 1024];
             stack_t ss = { eos_orig_altstack, 0, sizeof eos_orig_altstack };
             sigaltstack(&ss, NULL);

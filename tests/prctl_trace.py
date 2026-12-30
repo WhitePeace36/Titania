@@ -23,6 +23,14 @@ os.waitpid(pid, 0)   # the exec stop
 libc.ptrace(PTRACE_SETOPTIONS, pid, None, OPTS)
 buf = ctypes.create_string_buffer(88)
 prctls, names, sig, log, logged, maps1, maps2, cmd1, execs = [], [], 0, os.environ.get("TITANIA_LOG"), None, None, None, None, 0
+last_gs, nt_rx, ptracer_info, sud4_info, post_p3_sigs, post_p4_unb = 0, None, None, None, [], None
+pipe_seen, altstack_seen, disp_munmap, disp_mmap_fixed, saw_p2, saw_p3, saw_p4 = None, False, 0, 0, False, False, False
+def read_mem(addr, n):
+    with open("/proc/%d/mem" % pid, "rb") as m:
+        m.seek(addr)
+        return m.read(n)
+def parse_maps():
+    return open("/proc/%d/maps" % pid, errors="replace").read().splitlines()
 while True:
     libc.ptrace(PTRACE_SYSCALL, pid, None, sig)
     _, st = os.waitpid(pid, 0)
@@ -32,35 +40,85 @@ while True:
         execs += 1
     elif s == signal.SIGTRAP | 0x80:
         if libc.ptrace(PTRACE_GET_SYSCALL_INFO, pid, ctypes.c_void_p(88), buf) > 0:
-            op, arch, _, _, nr, a0, a1 = struct.unpack_from("<B3xIQQQQQ", buf.raw)
+            op, arch, _, _, nr, a0, a1, a2, a3, a4, a5 = struct.unpack_from("<B3xIQQQQQQQQQ", buf.raw)
+            if op == ENTRY and arch == X86_64:
+                if nr == 158 and a0 == 0x1001:   # arch_prctl(ARCH_SET_GS)
+                    last_gs = a1
+                elif nr == 13 and a1 != 0:       # rt_sigaction
+                    kh, kf, kr, km = struct.unpack("<QQQQ", read_mem(a1, 32))
+                    if a0 == 13 and pipe_seen is None and kh == 1:   # SIGPIPE SIG_IGN
+                        pipe_seen = (saw_p2, kf, km)
+                    if saw_p3 and not saw_p4:
+                        if nt_rx is None:
+                            for l in parse_maps():
+                                if "/ntdll.so" in l and len(l.split()) > 1 and l.split()[1].startswith("r-x"):
+                                    lo, hi = (int(x, 16) for x in l.split()[0].split("-"))
+                                    nt_rx = (lo, hi); break
+                        in_nt = bool(nt_rx and nt_rx[0] <= kh < nt_rx[1])
+                        post_p3_sigs.append((int(a0), kf, km, in_nt))
+                elif nr == 131 and saw_p2 and not altstack_seen:   # sigaltstack
+                    altstack_seen = (pipe_seen is not None)
+                elif nr == 14 and saw_p4 and post_p4_unb is None and a1 != 0:   # rt_sigprocmask
+                    (mval,) = struct.unpack("<Q", read_mem(a1, 8))
+                    post_p4_unb = (int(a0), mval)
+                elif nr == 11 and saw_p3 and a0 == 0x7ffe1000:   # munmap(0x7FFE1000)
+                    disp_munmap += 1
+                elif nr == 9 and saw_p3 and a0 == 0x7ffe1000 and a1 == 0x1000:   # mmap(0x7FFE1000)
+                    if (a2 == 3) and (a3 & 0x32) == 0x32: disp_mmap_fixed += 1
             if op == ENTRY and nr == (157 if arch == X86_64 else 172):
                 prctls.append(a0 & 0xffffffff)
                 if prctls[-1] == 15:   # PR_SET_NAME: the string (16 bytes at most) from the stopped thread's memory
-                    with open("/proc/%d/mem" % pid, "rb") as m: m.seek(a1); names.append(m.read(16).split(b"\0")[0].decode())
+                    names.append(read_mem(a1, 16).split(b"\0")[0].decode())
                     if maps1 is None:
-                        mtxt = open("/proc/%d/maps" % pid, errors="replace").read()
+                        lines = parse_maps()
                         ldr_name = "wine64" if arch == X86_64 else "wine"
-                        has_libc = int(any("/libc.so" in l or "/libc-" in l for l in mtxt.splitlines()))
-                        has_ldr = int(any(l.rstrip().endswith("/" + ldr_name) for l in mtxt.splitlines()))
-                        has_pre = int(any("-preloader" in l for l in mtxt.splitlines()))
+                        has_libc = int(any("/libc.so" in l or "/libc-" in l for l in lines))
+                        has_ldr = int(any(l.rstrip().endswith("/" + ldr_name) for l in lines))
+                        has_pre = int(any("-preloader" in l for l in lines))
                         maps1 = "libc=%d ldr=%d pre=%d" % (has_libc, has_ldr, has_pre)
                         raw_cmd = open("/proc/%d/cmdline" % pid, "rb").read()
                         cmd1 = raw_cmd.split(b"\0", 1)[0].decode(errors="replace")
+                    else:
+                        saw_p3 = True
                     if logged is None and log: logged = int("suspend: " in open(log, errors="replace").read())
                 elif prctls[-1] == 1499557217 and maps2 is None:   # PR_SET_PTRACER (PRCTL #2)
-                    mtxt = open("/proc/%d/maps" % pid, errors="replace").read()
-                    lines = mtxt.splitlines()
+                    saw_p2 = True
+                    ptracer_info = (a1, os.getpid())
+                    lines = parse_maps()
                     un = "/x86_64-unix/ntdll.so" if arch == X86_64 else "/i386-unix/ntdll.so"
                     has_ntso = 1 if any(un in l for l in lines) else (2 if any("/ntdll.so" in l for l in lines) else 0)
                     has_ntso_x = int(any("/ntdll.so" in l and len(l.split()) > 1 and l.split()[1].startswith("r-x") for l in lines))
                     has_pe = int(any(l.rstrip().lower().endswith(("/ntdll.dll", "/kernel32.dll", "/kernelbase.dll")) for l in lines))
                     maps2 = "ntso=%d ntso_x=%d pe=%d" % (has_ntso, has_ntso_x, has_pe)
+                elif arch == X86_64 and prctls[-1] == 59:   # PR_SET_SYSCALL_USER_DISPATCH (PRCTL #4)
+                    saw_p4 = True
+                    libc_lo, libc_hi, libc_rx_len = None, 0, 0
+                    for l in parse_maps():
+                        if "/libc.so" in l or "/libc-" in l:
+                            lo, hi = (int(x, 16) for x in l.split()[0].split("-"))
+                            if libc_lo is None or lo < libc_lo: libc_lo = lo
+                            if hi > libc_hi: libc_hi = hi
+                            if len(l.split()) > 1 and l.split()[1].startswith("r-x"): libc_rx_len = hi - lo
+                    gs_off = (a4 - last_gs) if (last_gs and a4 >= last_gs) else -1
+                    base_ok = int(libc_lo is not None and a2 == libc_lo)
+                    full_ok = int(libc_lo is not None and a2 + a3 >= libc_hi and a3 > libc_rx_len)
+                    sud4_info = "gs_off=%#x libc_base_ok=%d libc_full_ok=%d" % (gs_off, base_ok, full_ok)
     elif s != signal.SIGTRAP: sig = s   # a signal for the program: delivered (SIGTRAP alone: an event stop)
 print("PRCTLS " + " ".join(str(p) for p in prctls))
 print("NAMES " + " ".join(names))
 print("EXECS %d" % execs)
 if maps1 is not None: print("MAPS@NAME1 " + maps1)
 if maps2 is not None: print("MAPS@PTRACER " + maps2)
+if ptracer_info is not None and pipe_seen is not None:
+    print("PTRACER_ORDER pid_ok=%d pipe_after=%d pipe_flags=%#x pipe_mask=%#x alt_after=%d" % (
+        int(ptracer_info[0] == ptracer_info[1]), int(pipe_seen[0]), pipe_seen[1], pipe_seen[2], int(bool(altstack_seen))))
+if post_p3_sigs:
+    sigs_s = ",".join(str(x[0]) for x in post_p3_sigs)
+    all_ok = int(all(x[1] == 0x1c000004 and x[2] == 0x10012a07 and x[3] for x in post_p3_sigs))
+    print("POST_P3_SIGS %s ok=%d" % (sigs_s, all_ok))
+if sud4_info is not None: print("SUD4 " + sud4_info)
+if post_p4_unb is not None: print("POST_P4_UNBLOCK how=%d mask=%#x" % post_p4_unb)
+if saw_p3: print("DISP_PAGE munmap=%d mmap_fixed=%d" % (disp_munmap, disp_mmap_fixed))
 if cmd1 is not None: print("CMDLINE@NAME1 " + cmd1)
 if log: print("LOG@NAME1 %s" % logged)
 print("rc=%d" % (os.WEXITSTATUS(st) if os.WIFEXITED(st) else 128 + os.WTERMSIG(st)))

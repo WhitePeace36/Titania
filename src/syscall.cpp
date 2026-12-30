@@ -735,18 +735,12 @@ void tt_syscall_replay_eos_dispatcher_page(void)
     void *disp = tt_unixlib_syscall_dispatcher();
     if (!disp) disp = (void *)tt_syscall_fast_dispatch;
     pthread_mutex_lock(&table_lock);
-    bool unmapped = (syscall(SYS_munmap, (void *)TABLE_PAGE, 0x1000) == 0);
     void *p = nt_mmap((void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS | (unmapped ? MAP_FIXED_NOREPLACE : MAP_FIXED), -1, 0);
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (p != (void *)TABLE_PAGE) {
         if (p != MAP_FAILED) munmap(p, 0x1000);
-        p = nt_mmap((void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-        if (p != (void *)TABLE_PAGE) {
-            if (p != MAP_FAILED) munmap(p, 0x1000);
-            p = (void *)syscall(SYS_mmap, (void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE,
-                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0);
-        }
+        p = (void *)syscall(SYS_mmap, (void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0);
     }
     if (p == (void *)TABLE_PAGE) __atomic_store_n(&((void **)p)[0], disp, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&table_lock);
@@ -1121,6 +1115,9 @@ __asm__(".pushsection .text\n"
         ".popsection\n");
 
 static uintptr_t sud_lo, sud_len;     /* the range the kernel lets through: libc's code */
+static uintptr_t sud_eos_lo, sud_eos_len; /* full libc.so.6 PT_LOAD span for EOS PRCTL #4 */
+static uint8_t *eos_orig_sel;         /* TID==PID TEB+0x340 SUD selector when armed */
+static bool eos_proton_sigsys;        /* SIGSYS installed with Proton sa_mask 0x10012a07 */
 static uintptr_t vdso_lo, vdso_len;   /* the vDSO's code */
 static uintptr_t sud_restorer;        /* libc's __restore_rt */
 static struct sigaction prev_sigsys;
@@ -1423,9 +1420,8 @@ static bool owned_sig(int sig, const struct sigaction *k)
     bool first = sig == SIGSYS || sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP ||
                  sig == SIGRTMIN + 4 /* SIG_SUSPEND */ || sig == SIGRTMIN + 6 /* SIG_STACKDUMP */ || sig == SIGRTMIN + 7 /* SIG_SOCKWAKE */;
     void *h = act_fn(k);
-    extern void *tt_unixlib_sigsys_trampoline(void);
-    void *sigsys_tramp = (sig == SIGSYS) ? tt_unixlib_sigsys_trampoline() : nullptr;
-    return first && is_fn(h) && h != (void *)host_sig_entry && (own_code(h) || (sigsys_tramp && h == sigsys_tramp));
+    extern bool tt_unixlib_is_sig_trampoline(const void *fn);
+    return first && is_fn(h) && h != (void *)host_sig_entry && (own_code(h) || tt_unixlib_is_sig_trampoline(h));
 }
 /* (under hact_lock) the handler last: host_sig_entry reads it at any time */
 static void set_hact(int sig, const struct sigaction *a)
@@ -1772,6 +1768,12 @@ static bool in_pe_image(uintptr_t pc)
 extern "C" __attribute__((visibility("hidden"))) __thread int tt_unix_call_depth;   /* unixlib.cpp */
 static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
 {
+    if (__builtin_expect(__atomic_load_n(&eos_proton_sigsys, __ATOMIC_RELAXED), 0)) {
+        /* Proton sa_mask (0x10012a07) leaves other async/host signals unblocked while SIGSYS is blocked:
+         * mask everything except SIGSEGV here (matching sud_init) so no interrupting handler hits forced SIGSYS. */
+        constexpr uint64_t m = ~((1ull << (SIGSEGV - 1)) | (1ull << (SIGKILL - 1)) | (1ull << (SIGSTOP - 1)));
+        syscall(SYS_rt_sigprocmask, SIG_SETMASK, &m, NULL, sizeof m);
+    }
     ucontext_t *uc = (ucontext_t *)ucv;
     if (si->si_code != SYS_USER_DISPATCH) {   /* not ours (seccomp, kill): a host library's handler, or what was there before */
         if (tt_signal_host_chain(sig, si, ucv)) return;
@@ -1790,6 +1792,14 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
     }
     greg_t *g = uc->uc_mcontext.gregs;
     uintptr_t pc = (uintptr_t)g[REG_RIP];   /* after the instruction (2 bytes, either form) */
+    if (__builtin_expect(!tt_sud_sp, 0)) {   /* host-only TID==PID: recover if EAC scribbled TEB+0x340 */
+        if (uint8_t *sel = __atomic_load_n(&eos_orig_sel, __ATOMIC_ACQUIRE)) *(volatile uint8_t *)sel = 0;
+        else __atomic_store_n(&tt_sud_selector, (uint8_t)0, __ATOMIC_RELAXED);
+        if (g[REG_RAX] == SYS_rt_sigreturn && sud_restorer) { g[REG_RIP] = (greg_t)sud_restorer; tt_ucontext_force_cs64(ucv); return; }
+        if (g[REG_RAX] == SYS_clone || g[REG_RAX] == SYS_clone3 || g[REG_RAX] == SYS_vfork) { g[REG_RIP] = (greg_t)(pc - 2); return; }
+        sud_call_here(uc, pc);
+        return;
+    }
     /* a window's own system call at BLOCK: a host handler that interrupted it left by setcontext, swapcontext or a
      * longjmp inside itself and reset the selector. The window still holds its slot: ALLOW, and again (repeated
      * through the entry the int 0x80 form would jump to itself for ever) */
@@ -1852,8 +1862,8 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
     g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_host_entry;
     tt_ucontext_force_cs64(ucv);
 }
-/* the executable segment of the object that holds addr */
-struct seg_find { uintptr_t addr, lo, hi; };
+/* the executable segment of the object that holds addr, plus its full PT_LOAD span */
+struct seg_find { uintptr_t addr, lo, hi, full_lo, full_hi; };
 static int seg_cb(struct dl_phdr_info *info, size_t, void *arg)
 {
     seg_find *f = (seg_find *)arg;
@@ -1861,9 +1871,53 @@ static int seg_cb(struct dl_phdr_info *info, size_t, void *arg)
         const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
         if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
         uintptr_t lo = info->dlpi_addr + ph->p_vaddr, hi = lo + ph->p_memsz;
-        if (f->addr >= lo && f->addr < hi) { f->lo = lo; f->hi = hi; return 1; }
+        if (f->addr >= lo && f->addr < hi) {
+            f->lo = lo; f->hi = hi;
+            uintptr_t min_lo = UINTPTR_MAX, max_hi = 0;
+            for (int j = 0; j < info->dlpi_phnum; j++) {
+                const ElfW(Phdr) *p2 = &info->dlpi_phdr[j];
+                if (p2->p_type != PT_LOAD) continue;
+                uintptr_t p_lo = (info->dlpi_addr + p2->p_vaddr) & ~(uintptr_t)0xFFFu;
+                uintptr_t p_hi = (info->dlpi_addr + p2->p_vaddr + p2->p_memsz + 0xFFFu) & ~(uintptr_t)0xFFFu;
+                if (p_lo < min_lo) min_lo = p_lo;
+                if (p_hi > max_hi) max_hi = p_hi;
+            }
+            if (min_lo < max_hi) { f->full_lo = min_lo; f->full_hi = max_hi; }
+            return 1;
+        }
     }
     return 0;
+}
+#ifndef SA_RESTORER
+#define SA_RESTORER 0x04000000UL
+#endif
+struct tt_k_sigaction {
+    void *k_sa_handler;
+    unsigned long k_sa_flags;
+    void (*k_sa_restorer)(void);
+    uint64_t k_sa_mask;
+};
+extern "C" void tt_raw_restore_rt(void);
+__asm__(
+    ".pushsection .text\n"
+    ".hidden tt_raw_restore_rt\n"
+    ".type tt_raw_restore_rt,@function\n"
+    "tt_raw_restore_rt:\n"
+    "    movl $15, %eax\n"
+    "    syscall\n"
+    ".size tt_raw_restore_rt, . - tt_raw_restore_rt\n"
+    ".popsection\n"
+);
+static void (*find_libc_restorer(void))(void)
+{
+    for (int s : { 32, 33, SIGPIPE, SIGRTMIN + 4 }) {
+        tt_k_sigaction kref = {};
+        if (syscall(SYS_rt_sigaction, s, (const void *)nullptr, &kref, (size_t)8) == 0 &&
+            (kref.k_sa_flags & SA_RESTORER) && kref.k_sa_restorer &&
+            kref.k_sa_restorer != tt_raw_restore_rt)
+            return kref.k_sa_restorer;
+    }
+    return nullptr;
 }
 /* the vDSO's executable segment (its fallback system calls are host code) */
 static void vdso_range(void)
@@ -1906,25 +1960,23 @@ static void sud_init(const char *exe)
     /* On EOS game children, defer the libc!sigaction(SIGSYS) call until after PRCTL #3 + ntdll.dll
      * (tt_syscall_eos_register_sigsys, matching Proton) so EAC's live sigaction(SIGSYS) hook does not fire
      * 68 ms early; install the live handler here via raw SYS_rt_sigaction reusing libc's __restore_rt. */
-#ifndef SA_RESTORER
-#define SA_RESTORER 0x04000000UL
-#endif
-    struct k_sigaction {
-        void *k_sa_handler;
-        unsigned long k_sa_flags;
-        void (*k_sa_restorer)(void);
-        uint64_t k_sa_mask;
-    };
     bool raw_sigsys = false;
-    k_sigaction kprev = {};
-    seg_find f = { 0, 0, 0 };
+    tt_k_sigaction kprev = {};
+    seg_find f = {};
     if (tt_anticheat_eos_game()) {
-        k_sigaction kref = {};
-        if (syscall(SYS_rt_sigaction, SIGRTMIN + 4, (const void *)nullptr, &kref, (size_t)8) == 0 && kref.k_sa_restorer) {
-            k_sigaction ka = {};
+        if (auto rest = find_libc_restorer()) {
+            /* Upgrade SIG_SUSPEND restorer if it ran pre-pthread_create with tt_raw_restore_rt. */
+            tt_k_sigaction ksusp = {};
+            if (syscall(SYS_rt_sigaction, SIGRTMIN + 4, (const void *)nullptr, &ksusp, (size_t)8) == 0 &&
+                ksusp.k_sa_restorer == tt_raw_restore_rt) {
+                ksusp.k_sa_restorer = rest;
+                ksusp.k_sa_flags |= SA_RESTORER;
+                syscall(SYS_rt_sigaction, SIGRTMIN + 4, &ksusp, (void *)nullptr, (size_t)8);
+            }
+            tt_k_sigaction ka = {};
             ka.k_sa_handler = (void *)sa.sa_sigaction;
             ka.k_sa_flags = (unsigned long)sa.sa_flags | SA_RESTORER;
-            ka.k_sa_restorer = kref.k_sa_restorer;
+            ka.k_sa_restorer = rest;
             memcpy(&ka.k_sa_mask, &sa.sa_mask, sizeof ka.k_sa_mask);
             if (syscall(SYS_rt_sigaction, SIGSYS, &ka, &kprev, (size_t)8) != 0) return;
             memset(&prev_sigsys, 0, sizeof prev_sigsys);
@@ -1948,12 +2000,14 @@ static void sud_init(const char *exe)
         if (raw_sigsys) syscall(SYS_rt_sigaction, SIGSYS, &kprev, (void *)nullptr, (size_t)8);
         else do_sigact(SIGSYS, &prev_sigsys, NULL);
     };
-    seg_find g = { (uintptr_t)(void *)&syscall, 0, 0 };
+    seg_find g = {};
+    g.addr = (uintptr_t)(void *)&syscall;
     dl_iterate_phdr(seg_cb, &g);
     if (f.lo && g.lo != f.lo) {
         if (void *lc = dlopen("libc.so.6", RTLD_NOLOAD | RTLD_LAZY)) {
             if (void *ls = dlsym(lc, "syscall")) {
-                g = { (uintptr_t)ls, 0, 0 };
+                g = {};
+                g.addr = (uintptr_t)ls;
                 dl_iterate_phdr(seg_cb, &g);
             }
             dlclose(lc);
@@ -1965,6 +2019,7 @@ static void sud_init(const char *exe)
         return;
     }
     sud_lo = f.lo; sud_len = f.hi - f.lo; sud_restorer = f.addr;
+    if (f.full_hi > f.full_lo) { sud_eos_lo = f.full_lo; sud_eos_len = f.full_hi - f.full_lo; }
     vdso_range();
     if (int perr = sud_probe_prctl(sud_lo, sud_len)) {
         TT_TRACE("syscall: no Syscall User Dispatch (Linux 5.11+: %s): system calls the program makes itself run as Linux system calls\n", strerror(perr));
@@ -2004,41 +2059,86 @@ void tt_syscall_thread_init(size_t stack)
         if (!__atomic_exchange_n(&once, 1, __ATOMIC_RELAXED)) TT_TRACE("syscall: Syscall User Dispatch failed on a thread: %s\n", strerror(errno));
     }
 }
+static void eos_usr1_handler(int sig, siginfo_t *si, void *ucv)
+{
+    (void)tt_signal_host_chain(sig, si, ucv);
+}
+extern "C" void *tt_ctrl_signal_entry(void);                               /* kernel32_more.cpp */
 void tt_syscall_eos_register_sigsys(void)
 {
-    if (!sud_on) return;
     extern int (*tt_unixlib_ntdll_sigaction(void))(int, const struct sigaction *, struct sigaction *, void *);
-    extern void (*tt_unixlib_set_sigsys_handler(void))(void *);
-    extern void *tt_unixlib_sigsys_trampoline(void);
+    extern void (*tt_unixlib_set_sig_handler(void))(int, void *);
+    extern void *tt_unixlib_sig_trampoline(int slot);
+    extern void tt_seh_eos_set_proton_sigs(void **fault_fn, void **trap_fn);   /* seh.cpp */
     auto nt_sigact = tt_unixlib_ntdll_sigaction();
-    auto set_sigsys = tt_unixlib_set_sigsys_handler();
-    void *sigsys_tramp = tt_unixlib_sigsys_trampoline();
+    auto set_sig = tt_unixlib_set_sig_handler();
+    void *real_sa = real_ctx_fn(&real_sigact, "sigaction");
+    auto do_sa = [&](int sig, const struct sigaction *act) {
+        if (nt_sigact) nt_sigact(sig, act, nullptr, real_sa);
+        else real_sigaction(sig, act, nullptr);
+    };
+    void *fault_fn = nullptr, *trap_fn = nullptr;
+    tt_seh_eos_set_proton_sigs(&fault_fn, &trap_fn);
+    void *ctrl_fn = tt_ctrl_signal_entry();
+    void *usr1_fn = (void *)tt_sig_entry<eos_usr1_handler>;
+    void *sys_fn = (void *)tt_sig_entry<sigsys_handler>;
+    void *targets[5] = { sys_fn, fault_fn, trap_fn, ctrl_fn, usr1_fn };
+    void *tramps[5] = {};
+    for (int i = 0; i < 5; i++) {
+        void *tr = tt_unixlib_sig_trampoline(i);
+        if (set_sig && tr && targets[i]) {
+            set_sig(i, targets[i]);
+            tramps[i] = tr;
+        } else {
+            tramps[i] = targets[i];
+        }
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
-    if (set_sigsys && sigsys_tramp) {
-        set_sigsys((void *)tt_sig_entry<sigsys_handler>);
-        sa.sa_sigaction = (sa_fn)sigsys_tramp;
-    } else {
-        sa.sa_sigaction = tt_sig_entry<sigsys_handler>;
+    sa.sa_flags = SA_RESTART | SA_ONSTACK | SA_SIGINFO;   /* Proton 0x1c000004 (with SA_RESTORER), no SA_NODEFER */
+    sigemptyset(&sa.sa_mask);
+    for (int s : { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGCHLD, SIGIO }) sigaddset(&sa.sa_mask, s);   /* 0x10012a07 */
+    auto is_ignored = [](int sig) -> bool {
+        struct sigaction cur = {};
+        return tt_eos_raw_sigaction(sig, nullptr, &cur) == 0 && !(cur.sa_flags & SA_SIGINFO) && cur.sa_handler == SIG_IGN;
+    };
+    const struct { int sig; int slot; bool keep_ign; } table[] = {
+        { SIGINT, 3, true }, { SIGFPE, 1, false }, { SIGABRT, 1, false },
+        { SIGQUIT, 3, true }, { SIGUSR1, 4, false }, { SIGTRAP, 2, false },
+        { SIGSEGV, 1, false }, { SIGILL, 1, false }, { SIGBUS, 1, false },
+    };
+    for (const auto &e : table) {
+        if (e.keep_ign && is_ignored(e.sig)) continue;
+        if (!tramps[e.slot]) continue;
+        sa.sa_sigaction = (sa_fn)tramps[e.slot];
+        do_sa(e.sig, &sa);
     }
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
-    sigfillset(&sa.sa_mask);
-    sigdelset(&sa.sa_mask, SIGSEGV);
-    if (nt_sigact)
-        nt_sigact(SIGSYS, &sa, nullptr, real_ctx_fn(&real_sigact, "sigaction"));
-    else
-        real_sigaction(SIGSYS, &sa, nullptr);
+    if (!sud_on) return;
+    __atomic_store_n(&eos_proton_sigsys, true, __ATOMIC_RELEASE);
+    sa.sa_sigaction = (sa_fn)tramps[0];
+    do_sa(SIGSYS, &sa);
 }
-void tt_syscall_arm_eos_orig_thread(void)
+bool tt_syscall_is_eos_orig_teb(const void *teb)
+{
+    if (!teb) return false;
+    uint8_t *sel = __atomic_load_n(&eos_orig_sel, __ATOMIC_ACQUIRE);
+    return sel && sel == (const uint8_t *)teb + 0x340;
+}
+void tt_syscall_arm_eos_orig_thread(void *teb)
 {
     if (!sud_on) return;
     /* Keep tt_sud_sp NULL (host-only thread: sud_leave/host_sig_call must not treat TID==PID as a BLOCK-mode Windows thread). */
     tt_sud_selector = 0;   /* ALLOW: original thread stays in Unix/loader code (matches Proton #711) */
+    uint8_t *sel = teb ? ((uint8_t *)teb + 0x340) : &tt_sud_selector;
+    __atomic_store_n(sel, (uint8_t)0, __ATOMIC_RELEASE);
+    __atomic_store_n(&eos_orig_sel, teb ? sel : nullptr, __ATOMIC_RELEASE);
+    uintptr_t lo = sud_eos_len ? sud_eos_lo : sud_lo;
+    uintptr_t len = sud_eos_len ? sud_eos_len : sud_len;
     extern int (*tt_unixlib_ntdll_prctl(void))(int, unsigned long, unsigned long, unsigned long, unsigned long);
     if (auto nt_prctl = tt_unixlib_ntdll_prctl())
-        nt_prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)sud_lo, (unsigned long)sud_len, (unsigned long)&tt_sud_selector);
+        nt_prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)lo, (unsigned long)len, (unsigned long)sel);
     else
-        prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, sud_lo, sud_len, &tt_sud_selector);
+        prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, lo, len, sel);
 }
 bool tt_syscall_dispatch_active(void) { return sud_on; }
 /* Zero-SIGSYS, errno-preserving, ms_abi-safe host Linux syscall helpers for hot WINAPI fast paths
@@ -2909,6 +3009,38 @@ const void *tt_sud_unwrap_caller(const void *ra)
 /* (no longjmp of the executable's own on i386: libc's) */
 extern "C" void tt_real_siglongjmp(struct __jmp_buf_tag *env, int val) { siglongjmp(env, val); }
 #endif
+
+/* Safe even in __attribute__((constructor)) (before main/eos_on): raw SYS_rt_sigaction on EOS x64 games. */
+int tt_eos_raw_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
+{
+#ifdef __x86_64__
+    extern bool tt_eac_enabled(void);
+    if (!getenv("EAC_LAUNCHERDIR") || !tt_eac_enabled()) return real_sigaction(sig, act, old);
+    tt_k_sigaction ka = {}, kold = {};
+    if (act) {
+        ka.k_sa_handler = (act->sa_flags & SA_SIGINFO) ? (void *)act->sa_sigaction : (void *)act->sa_handler;
+        ka.k_sa_flags = (unsigned long)act->sa_flags;
+        memcpy(&ka.k_sa_mask, &act->sa_mask, sizeof ka.k_sa_mask);
+        if (ka.k_sa_handler != (void *)SIG_DFL && ka.k_sa_handler != (void *)SIG_IGN) {
+            auto rest = find_libc_restorer();
+            ka.k_sa_restorer = rest ? rest : tt_raw_restore_rt;
+            ka.k_sa_flags |= SA_RESTORER;
+        }
+    }
+    long r = syscall(SYS_rt_sigaction, sig, act ? &ka : nullptr, old ? &kold : nullptr, (size_t)8);
+    if (r == 0 && old) {
+        memset(old, 0, sizeof *old);
+        if (kold.k_sa_flags & SA_SIGINFO) old->sa_sigaction = (void (*)(int, siginfo_t *, void *))kold.k_sa_handler;
+        else old->sa_handler = (void (*)(int))kold.k_sa_handler;
+        old->sa_flags = (int)(kold.k_sa_flags & ~SA_RESTORER);
+        old->sa_restorer = kold.k_sa_restorer;
+        memcpy(&old->sa_mask, &kold.k_sa_mask, sizeof kold.k_sa_mask);
+    }
+    return (int)r;
+#else
+    return sigaction(sig, act, old);
+#endif
+}
 
 /* process start (main, before the first Windows thread binds), after KUSER_SHARED_DATA */
 void tt_syscall_init(const char *exe)

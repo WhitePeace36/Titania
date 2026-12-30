@@ -463,6 +463,24 @@ static void cmd_ntdll_so(int want)
     if (!ok) printf("FAIL ntdll-so: want=%d has_unix=%d has_any=%d\n", want, has_unix, has_any);
 }
 
+#ifdef _WIN64
+struct eos_exit_ctx { HANDLE main_h; void *main_teb; };
+static DWORD WINAPI eos_exit_probe_worker(void *arg) { (void)arg; return 0; }
+static DWORD WINAPI eos_exit_worker(void *arg)
+{
+    struct eos_exit_ctx *ctx = (struct eos_exit_ctx *)arg;
+    if (WaitForSingleObject(ctx->main_h, 5000) != WAIT_OBJECT_0) { printf("FAIL eos-exit-main: wait\n"); fflush(stdout); ExitProcess(1); }
+    CloseHandle(ctx->main_h);
+    /* Reap + reuse check: spawn a fresh thread, then read TEB+0x340 (must stay mapped RW & 0, not PROT_NONE). */
+    HANDLE p = CreateThread(NULL, 0, eos_exit_probe_worker, NULL, 0, NULL);
+    if (p) { WaitForSingleObject(p, 5000); CloseHandle(p); }
+    volatile unsigned char sel = *((volatile unsigned char *)ctx->main_teb + 0x340);
+    if (sel != 0) { printf("FAIL eos-exit-main: sel=%u\n", (unsigned)sel); fflush(stdout); ExitProcess(1); }
+    printf("ANTICHEAT OK\n");
+    fflush(stdout);
+    ExitProcess(0);
+}
+#endif
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
@@ -531,6 +549,16 @@ int main(int argc, char **argv)
             intptr_t fl = raw(NR_fcntl, 3, 1, 0, 0, 0, 0);
             if (fl != 0 && fl != 1) { printf("FAIL eos-game: descriptor 3 was closed (F_GETFD %ld)\n", (long)fl); ok = 0; }
             return ok ? 42 : 1;
+        }
+        else if (!strcmp(argv[i], "eos-exit-main")) {
+#ifdef _WIN64
+            static struct eos_exit_ctx ctx;
+            ctx.main_teb = NtCurrentTeb();
+            CHECK(DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &ctx.main_h, SYNCHRONIZE, FALSE, 0));
+            HANDLE w = CreateThread(NULL, 0, eos_exit_worker, &ctx, 0, NULL);
+            CHECK(w != NULL);
+            if (!fails) { CloseHandle(w); ExitThread(0); }
+#endif
         }
         else if (!strcmp(argv[i], "be-game")) {
             char orig[MAX_PATH] = "", self[MAX_PATH];
