@@ -970,6 +970,17 @@ struct RT {
             }
             break;
         }
+        int nx = dev->shelf_x, ny = dev->shelf_y, nh = dev->shelf_h;
+        if (have_mask) {
+            if (nx + mk.w > ATLAS_SIZE) { nx = 0; ny += nh; nh = 0; }
+            if (ny + mk.h > ATLAS_SIZE) {
+                /* full: the caller draws what it queued, empties the atlas and asks again (draws
+                 * already issued keep what they read: D3D11 orders the update after them) */
+                drop_ref();
+                *reset = true;
+                return false;
+            }
+        }
         const size_t add = took_ref ? 2u : 1u;
         size_t need = add * (sizeof(GlyphKey) + sizeof(GlyphSlot) + 4u * sizeof(void *));
         const size_t bc = dev->glyph_slots.bucket_count();
@@ -983,35 +994,45 @@ struct RT {
             }
             need += rehash_b;
         }
-        if ((took_ref && !tt::try_vec_grow(dev->faces, dev->faces.size() + 1)) ||
-            !tt::try_alloc_probe(need)) {
+        /* Reserve all vectors (faces, cmds, data) BEFORE probing glyph_slots so zero allocations occur between probe and emplace. */
+        if (took_ref && !tt::try_vec_grow(dev->faces, dev->faces.size() + 1)) {
+            drop_ref();
+            set_error(E_OUTOFMEMORY);
+            return false;
+        }
+        if (have_mask) {
+            size_t aligned_a = 0, data_need = 0;
+            if (mk.a.size() > SIZE_MAX - 15u ||
+                (aligned_a = (mk.a.size() + 15u) & ~(size_t)15u, !tt::checked_add(dev->data.size(), aligned_a, &data_need)) ||
+                !tt::try_vec_grow(dev->cmds, dev->cmds.size() + 1) ||
+                !tt::try_vec_grow(dev->data, data_need)) {
+                drop_ref();
+                set_error(E_OUTOFMEMORY);
+                return false;
+            }
+        }
+        if (!tt::try_alloc_probe(need)) {
             drop_ref();
             set_error(E_OUTOFMEMORY);
             return false;
         }
         GlyphSlot sl = {};
-        if (have_mask) {
-            if (dev->shelf_x + mk.w > ATLAS_SIZE) { dev->shelf_x = 0; dev->shelf_y += dev->shelf_h; dev->shelf_h = 0; }
-            if (dev->shelf_y + mk.h > ATLAS_SIZE) {
-                /* full: the caller draws what it queued, empties the atlas and asks again (draws
-                 * already issued keep what they read: D3D11 orders the update after them) */
-                drop_ref();
-                *reset = true;
-                return false;
-            }
-            sl = { (int16_t)mk.x0, (int16_t)mk.y0, (uint16_t)mk.w, (uint16_t)mk.h, (uint16_t)dev->shelf_x, (uint16_t)dev->shelf_y };
-            auto &u = dev->record(Device::C_UPDATE, dev->atlas);
-            u.x0 = sl.ax; u.y0 = sl.ay; u.x1 = sl.ax + mk.w; u.y1 = sl.ay + mk.h; u.inst = (UINT)mk.w;
-            u.off = dev->push_data(mk.a.data(), mk.a.size());
-            dev->shelf_x += mk.w + 1;
-            dev->shelf_h = std::max(dev->shelf_h, mk.h + 1);
-        }
+        if (have_mask)
+            sl = { (int16_t)mk.x0, (int16_t)mk.y0, (uint16_t)mk.w, (uint16_t)mk.h, (uint16_t)nx, (uint16_t)ny };
         if (took_ref) {
             dev->faces.push_back(face);
             dev->glyph_slots.emplace(fk, GlyphSlot{});
             took_ref = false;
         }
         dev->glyph_slots.emplace(k, sl);
+        if (have_mask) {
+            dev->shelf_x = nx + mk.w + 1;
+            dev->shelf_y = ny;
+            dev->shelf_h = std::max(nh, mk.h + 1);
+            auto &u = dev->record(Device::C_UPDATE, dev->atlas);
+            u.x0 = sl.ax; u.y0 = sl.ay; u.x1 = sl.ax + mk.w; u.y1 = sl.ay + mk.h; u.inst = (UINT)mk.w;
+            u.off = dev->push_data(mk.a.data(), mk.a.size());
+        }
         *out = sl;
         return true;
     }
@@ -4370,8 +4391,7 @@ HRESULT WINAPI DCFront::GetColorBitmapGlyphImage(UINT32 format, D2D1_POINT_2F or
                                                  const D2D1_MATRIX_3X2_F *world, FLOAT dpix, FLOAT dpiy, D2D1_MATRIX_3X2_F *glyph_xf, ID2D1Image **out)
 {
     (void)sideways;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!glyph_xf || !tt_mem_writable(glyph_xf, sizeof(*glyph_xf)) || !face || !(em > 0.0f)) return E_INVALIDARG;
     D2D1_MATRIX_3X2_F wm = IDENTITY;
     if (world && !tt_probe_peek_copy(&wm, world, sizeof wm)) return E_INVALIDARG;
@@ -4410,8 +4430,9 @@ HRESULT WINAPI DCFront::GetColorBitmapGlyphImage(UINT32 format, D2D1_POINT_2F or
                         hr = E_OUTOFMEMORY;
                     } else {
                         copy.resize(gdata.imageDataSize);
-                        memcpy(copy.data(), gdata.imageData, gdata.imageDataSize);
-                        if (SUCCEEDED(ws->InitializeFromMemory(copy.data(), gdata.imageDataSize))) {
+                        if (!tt_probe_peek_copy(copy.data(), gdata.imageData, gdata.imageDataSize)) {
+                            hr = (HRESULT)0x8898500Eu; /* DWRITE_E_NOCOLOR */
+                        } else if (SUCCEEDED(ws->InitializeFromMemory(copy.data(), gdata.imageDataSize))) {
                             TargetWicDecoder_ *dec = nullptr;
                             if (SUCCEEDED(wf->CreateDecoderFromStream(ws, nullptr, 0, &dec)) && dec) {
                                 IWICBitmapSource_ *fr = nullptr;
@@ -4439,16 +4460,18 @@ HRESULT WINAPI DCFront::GetColorBitmapGlyphImage(UINT32 format, D2D1_POINT_2F or
     if (world) m = mul(m, wm);
     release_glyph_image_data(ff4, ctx);
     if (FAILED(hr) || !bm) return FAILED(hr) ? hr : E_FAIL;
-    *glyph_xf = m;
-    *out = bm;
+    ID2D1Image *img_out = bm;
+    if (!tt_probe_poke_copy(glyph_xf, &m, sizeof m) || !tt_probe_poke_copy(out, &img_out, sizeof img_out)) {
+        bm->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT WINAPI DCFront::GetSvgGlyphImage(D2D1_POINT_2F origin, IDWriteFontFace *face, FLOAT em, UINT16 glyph, BOOL sideways, const D2D1_MATRIX_3X2_F *world,
                                          ID2D1Brush *b, tt::IUnknown *svg_style, UINT32 palette, D2D1_MATRIX_3X2_F *glyph_xf, ID2D1CommandList **out)
 {
     (void)sideways; (void)b; (void)palette;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     HRESULT shr = svg_glyph_style_check(svg_style, r->factory);
     if (FAILED(shr)) return shr;
     if (!glyph_xf || !tt_mem_writable(glyph_xf, sizeof(*glyph_xf)) || !face || !(em > 0.0f)) return E_INVALIDARG;
@@ -4494,8 +4517,10 @@ HRESULT WINAPI DCFront::GetSvgGlyphImage(D2D1_POINT_2F origin, IDWriteFontFace *
     if (FAILED(hr) || !cl) return FAILED(hr) ? hr : E_FAIL;
     Mat m = { scale, 0, 0, scale, origin.x, origin.y };
     if (world) m = mul(m, wm);
-    *glyph_xf = m;
-    *out = cl;
+    if (!tt_probe_poke_copy(glyph_xf, &m, sizeof m) || !tt_probe_poke_copy(out, &cl, sizeof cl)) {
+        cl->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT WINAPI DCFront::CreateSvgDocument(tt::IUnknown *xml, D2D1_SIZE_F viewport, tt::IUnknown **out)

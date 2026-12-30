@@ -22643,3 +22643,11 @@ src/cfgmgr32_ext.cpp                  ^test_p3_stack_bytes_w7_1440\b
 src/setupapi_inf.cpp                  ^test_p3_stack_bytes_w7_1440\b
 tools/stack_bytes_known.tsv           ^test_p3_stack_bytes_w7_1440\b
 tests/test_p3_stack_bytes_w7_1440.c   ^test_p3_stack_bytes_w7_1440\b
+# test_h47_p1_abi01_comdat_1440: Hunt 47 P1 H47-ABI-01 + H47-AV-02 (d2d1_target, scrollbar, xembed, dstorage, shell32_pidl, d3d10)
+src/d2d1_target.cpp                   ^test_h47_p1_abi01_comdat_1440\b
+src/scrollbar.cpp                     ^test_h47_p1_abi01_comdat_1440\b
+src/xembed.cpp                        ^test_h47_p1_abi01_comdat_1440\b
+src/dstorage.cpp                      ^test_h47_p1_abi01_comdat_1440\b
+src/shell32_pidl.cpp                  ^test_h47_p1_abi01_comdat_1440\b
+src/d3d10.cpp                         ^test_h47_p1_abi01_comdat_1440\b
+tests/test_h47_p1_abi01_comdat_1440.c ^test_h47_p1_abi01_comdat_1440\b

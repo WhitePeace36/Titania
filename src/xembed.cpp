@@ -20,6 +20,7 @@
 #include "xwindow.h"
 #include "util/open_eintr.h"
 #include "util/poll_eintr.h"
+#include "util/try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -102,6 +103,18 @@ void add_rect(RECT &u, bool &on, const RECT &r)
     u.left = std::min(u.left, r.left); u.top = std::min(u.top, r.top); u.right = std::max(u.right, r.right); u.bottom = std::max(u.bottom, r.bottom);
 }
 client *find_locked(HWND e) { for (client *c : clients) if (c->e == e && !c->closed) return c; return NULL; }
+bool xembed_map_probe(const std::unordered_map<uint32_t, tt_xp_msg> &m)
+{
+    size_t need = sizeof(std::pair<const uint32_t, tt_xp_msg>) + 4u * sizeof(void *);
+    const size_t bc = m.bucket_count();
+    if (m.size() >= bc || bc - m.size() <= 1u) {
+        size_t rb = 0;
+        size_t nb = bc > 16u ? bc : 16u;
+        if (__builtin_mul_overflow(nb, 3u * sizeof(void *), &rb) || need > SIZE_MAX - rb) return false;
+        need += rb;
+    }
+    return tt::try_alloc_probe(need);
+}
 ClientRef find(HWND e) { tt::ScopedLock l(clients_lock); client *c = find_locked(e); if (c) ref_client(c); return ClientRef(c); }
 bool send_now(client *c, const tt_xp_msg &m)
 {
@@ -125,7 +138,7 @@ bool send_locked(client *c, const tt_xp_msg &m, bool keep = false)
     if (c->closed) return false;
     if (flush_backlog(c) && send_now(c, m)) return true;
     if (!keep) return false;
-    if (c->backlog.size() >= 4096) { c->closed = true; c->backlog.clear(); shutdown(c->sock, SHUT_RDWR); return false; }   /* never read: given up */
+    if (c->backlog.size() >= 4096 || !tt::try_alloc_probe(16384)) { c->closed = true; c->backlog.clear(); shutdown(c->sock, SHUT_RDWR); return false; }   /* never read: given up */
     c->backlog.push_back(m);
     return true;
 }
@@ -308,7 +321,11 @@ ClientRef open_client(HWND e, HWND parent)
 {
     pid_t pid = tt_xwin_owner(parent, NULL);
     if (!pid) return ClientRef();
-    { tt::ScopedLock l(asking_lock); askings.push_back({ e, parent }); }
+    {
+        tt::ScopedLock l(asking_lock);
+        if (!tt::try_vec_grow(askings, askings.size() + 1)) return ClientRef();
+        askings.push_back({ e, parent });
+    }
     int s = tt_hbroker_window_embed(pid, (uint32_t)(uintptr_t)e, (uint32_t)(uintptr_t)parent);
     {
         tt::ScopedLock l(asking_lock);
@@ -336,9 +353,13 @@ ClientRef open_client(HWND e, HWND parent)
     bool ok;
     {
         tt::ScopedLock l(clients_lock);
-        c->refs = 3;   /* caller + clients vector + reader thread */
-        ok = pthread_create(&t, &at, reader, c) == 0;
-        if (ok) { clients.push_back(c); __atomic_store_n(&nclients, (int)clients.size(), __ATOMIC_RELEASE); }
+        if (!tt::try_vec_grow(clients, clients.size() + 1)) {
+            ok = false;
+        } else {
+            c->refs = 3;   /* caller + clients vector + reader thread */
+            ok = pthread_create(&t, &at, reader, c) == 0;
+            if (ok) { clients.push_back(c); __atomic_store_n(&nclients, (int)clients.size(), __ATOMIC_RELEASE); }
+        }
     }
     pthread_attr_destroy(&at);
     if (!ok) {
@@ -499,6 +520,7 @@ int tt_xembed_redirect(HWND child, HWND h, HWND root)
         if (it != c->subs.end()) {
             if (memcmp(&it->second, &m, sizeof m)) { it->second = m; send_locked(c.get(), m, true); }
         } else {
+            if (!xembed_map_probe(c->subs)) return -1;
             c->subs.emplace(m.id, m);
             __atomic_add_fetch(&nsubs, 1, __ATOMIC_RELAXED);
             send_locked(c.get(), m, true);   /* before the request: the host places the child with it */
@@ -513,7 +535,7 @@ void tt_xembed_subhosts_sync(void)
     std::vector<ClientRef> v;
     {
         tt::ScopedLock l(clients_lock);
-        v.reserve(clients.size());
+        if (!tt::try_vec_grow(v, clients.size())) return;
         for (client *c : clients) {
             if (c->closed) continue;
             ref_client(c);
@@ -525,12 +547,12 @@ void tt_xembed_subhosts_sync(void)
         {
             tt::ScopedLock l(c->lock);
             if (c->closed || c->subs.empty()) continue;
-            sub_ids.reserve(c->subs.size());
+            if (!tt::try_vec_grow(sub_ids, c->subs.size())) continue;
             for (const auto &kv : c->subs) sub_ids.push_back(kv.first);
         }
         struct SubUpd { tt_xp_msg m; bool alive; };
         std::vector<SubUpd> upds;
-        upds.reserve(sub_ids.size());
+        if (!tt::try_vec_grow(upds, sub_ids.size())) continue;
         for (uint32_t id : sub_ids) {
             tt_xp_msg m;
             bool alive = sub_msg((HWND)(uintptr_t)id, c->e, &m);   /* window lock: not under c->lock */
@@ -611,23 +633,36 @@ int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4])
         c->e = child; c->parent = parent; c->pid = getpid(); c->sock = sv[0];
         pixman_region32_init(&c->layers);
         pthread_mutex_init(&c->lock, NULL);
+        bool added_client = false;
         {
             tt::ScopedLock l(clients_lock);
-            clients.push_back(c);
-            __atomic_store_n(&nclients, (int)clients.size(), __ATOMIC_RELEASE);
+            if (tt::try_vec_grow(clients, clients.size() + 1)) {
+                clients.push_back(c);
+                __atomic_store_n(&nclients, (int)clients.size(), __ATOMIC_RELEASE);
+                added_client = true;
+            }
+        }
+        if (!added_client) {
+            c->refs = 1;
+            unref_client(c);
+            close(sv[1]);
+            return -1;
         }
         int64_t mask = 0;
         const int want = XEMBED_MAX_SUBS + 32;   /* 96 > old 64 cap */
         {
             tt::ScopedLock l(c->lock);
+            int added = 0;
             for (int i = 0; i < want; i++) {
+                if (!xembed_map_probe(c->subs)) break;
                 tt_xp_msg m = {};
                 m.op = XE_SUBCLIENT;
                 m.id = 0x70000000u + (uint32_t)i;   /* bogus HWND ids -> sub_msg returns false on sync */
                 m.flags = 1;
                 c->subs.emplace(m.id, m);
+                added++;
             }
-            __atomic_add_fetch(&nsubs, want, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&nsubs, added, __ATOMIC_RELAXED);
         }
         if ((int)c->subs.size() == want) mask |= 1;
         tt_xembed_subhosts_sync();   /* must prune all dead subhosts in O(S) without crashing */

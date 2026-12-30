@@ -102,6 +102,20 @@ pthread_rwlock_t sb_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<HWND, sb_win> sb_map;
 std::unordered_map<HWND, flat_sb> flat_map;
 
+template <typename M>
+bool sb_map_probe_insert(const M &m)
+{
+    size_t need = sizeof(typename M::value_type) + 4u * sizeof(void *);
+    const size_t bc = m.bucket_count();
+    if (m.size() >= bc || bc - m.size() <= 1u) {
+        size_t rb = 0;
+        size_t nb = bc > 16u ? bc : 16u;
+        if (__builtin_mul_overflow(nb, 3u * sizeof(void *), &rb) || need > SIZE_MAX - rb) return false;
+        need += rb;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 /* the bar being tracked (one mouse, one at a time) */
 struct tracking { HWND hwnd = nullptr; int bar = -1, hit = HIT_NOWHERE, val = 0; bool pressed = false; };
 tracking track;
@@ -150,7 +164,8 @@ sb_info *info_of(HWND h, int bar, bool alloc)   /* sb_lock held */
     if (bar == SB_CTL) return it != sb_map.end() && it->second.ctl ? &it->second.bar[SB_CTL] : nullptr;
     if (it != sb_map.end() && it->second.std) return &it->second.bar[bar];
     if (!alloc) return nullptr;
-    sb_win &w = sb_map[h];
+    if (it == sb_map.end() && !sb_map_probe_insert(sb_map)) return nullptr;
+    sb_win &w = it != sb_map.end() ? it->second : sb_map[h];
     w.std = true;
     w.bar[SB_HORZ] = w.bar[SB_VERT] = sb_info();
     sb_bloom_add_locked(h);
@@ -807,9 +822,8 @@ static WINAPI BOOL tt_GetScrollBarInfo(HWND h, LONG obj, SCROLLBARINFO_ *o)
     tt_window *w = tt_window_get(h);
     if (!w && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!o) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_readable(o, sizeof(DWORD)) || !tt_mem_writable(o, sizeof *o)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     DWORD cb = 0;
-    memcpy(&cb, o, sizeof cb);
+    if (!tt_peek_copy(&cb, o, sizeof cb)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (cb != sizeof *o) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!w) {
         SCROLLBARINFO_ got = {};
@@ -821,7 +835,8 @@ static WINAPI BOOL tt_GetScrollBarInfo(HWND h, LONG obj, SCROLLBARINFO_ *o)
     int bar = obj == (LONG)0xFFFFFFFB /* OBJID_VSCROLL */ ? SB_VERT : obj == (LONG)0xFFFFFFFA /* OBJID_HSCROLL */ ? SB_HORZ : obj == (LONG)0xFFFFFFFC /* OBJID_CLIENT */ ? SB_CTL : -1;
     if (bar < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (bar == SB_CTL) { tt::ScopedRdLock l(sb_lock); if (!info_of(h, SB_CTL, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } }
-    memset((char *)o + 4, 0, sizeof *o - 4);
+    SCROLLBARINFO_ out = {};
+    out.cbSize = sizeof out;
     RECT r; bool vert;
     bool has = bar_rect(h, bar, &r, &vert);
     sb_info s; geom g; tracking tr;
@@ -831,24 +846,25 @@ static WINAPI BOOL tt_GetScrollBarInfo(HWND h, LONG obj, SCROLLBARINFO_ *o)
     RECT wr; window_rect(h, &wr);
     POINT org = { wr.left, wr.top };
     if (bar == SB_CTL) { org = { 0, 0 }; client_to_screen(h, &org); }
-    o->rcScrollBar = { r.left + org.x, r.top + org.y, r.right + org.x, r.bottom + org.y };
-    o->dxyLineButton = g.arrow;
-    o->xyThumbTop = g.thumb_len ? g.thumb_pos : 0;
-    o->xyThumbBottom = g.thumb_len ? g.thumb_pos + g.thumb_len : 0;
+    out.rcScrollBar = { r.left + org.x, r.top + org.y, r.right + org.x, r.bottom + org.y };
+    out.dxyLineButton = g.arrow;
+    out.xyThumbTop = g.thumb_len ? g.thumb_pos : 0;
+    out.xyThumbBottom = g.thumb_len ? g.thumb_pos + g.thumb_len : 0;
     bool invisible = (bar == SB_HORZ && !(w->style & WS_HSCROLL_)) || (bar == SB_VERT && !(w->style & WS_VSCROLL_));
-    if (invisible) o->rgstate[0] |= 0x8000 /* STATE_SYSTEM_INVISIBLE */;
-    if (!scrollable(s) || (s.flags & ESB_DISABLE_BOTH) == ESB_DISABLE_BOTH) o->rgstate[0] |= invisible ? 0x10000 /* STATE_SYSTEM_OFFSCREEN */ : 0x1 /* STATE_SYSTEM_UNAVAILABLE */;
-    if (bar == SB_CTL && !w->enabled) o->rgstate[0] |= 0x1;
+    if (invisible) out.rgstate[0] |= 0x8000 /* STATE_SYSTEM_INVISIBLE */;
+    if (!scrollable(s) || (s.flags & ESB_DISABLE_BOTH) == ESB_DISABLE_BOTH) out.rgstate[0] |= invisible ? 0x10000 /* STATE_SYSTEM_OFFSCREEN */ : 0x1 /* STATE_SYSTEM_UNAVAILABLE */;
+    if (bar == SB_CTL && !w->enabled) out.rgstate[0] |= 0x1;
     bool tracked = tr.hwnd == h && tr.bar == bar && tr.pressed;
-    if (tracked && tr.hit == HIT_TOP_ARROW) o->rgstate[1] |= 0x8 /* STATE_SYSTEM_PRESSED */;
-    if (s.flags & ESB_DISABLE_LTUP) o->rgstate[1] |= 0x1;
-    if (s.pos == s.min) o->rgstate[2] |= 0x8000;
-    if (tracked && tr.hit == HIT_TOP_RECT) o->rgstate[2] |= 0x8;
-    if (tracked && tr.hit == HIT_THUMB) o->rgstate[3] |= 0x8;
-    if (s.pos >= max_pos(s)) o->rgstate[4] |= 0x8000;
-    if (tracked && tr.hit == HIT_BOTTOM_RECT) o->rgstate[4] |= 0x8;
-    if (tracked && tr.hit == HIT_BOTTOM_ARROW) o->rgstate[5] |= 0x8;
-    if (s.flags & ESB_DISABLE_RTDN) o->rgstate[5] |= 0x1;
+    if (tracked && tr.hit == HIT_TOP_ARROW) out.rgstate[1] |= 0x8 /* STATE_SYSTEM_PRESSED */;
+    if (s.flags & ESB_DISABLE_LTUP) out.rgstate[1] |= 0x1;
+    if (s.pos == s.min) out.rgstate[2] |= 0x8000;
+    if (tracked && tr.hit == HIT_TOP_RECT) out.rgstate[2] |= 0x8;
+    if (tracked && tr.hit == HIT_THUMB) out.rgstate[3] |= 0x8;
+    if (s.pos >= max_pos(s)) out.rgstate[4] |= 0x8000;
+    if (tracked && tr.hit == HIT_BOTTOM_RECT) out.rgstate[4] |= 0x8;
+    if (tracked && tr.hit == HIT_BOTTOM_ARROW) out.rgstate[5] |= 0x8;
+    if (s.flags & ESB_DISABLE_RTDN) out.rgstate[5] |= 0x1;
+    if (!tt_poke_copy(o, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
@@ -1025,7 +1041,8 @@ static WINAPI int tt_ScrollWindowEx(HWND h, int dx, int dy, const RECT *scroll, 
         std::vector<RECT> kids;
         for (HWND c = GetWindow_(h, 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */)) {
             tt_window *cw = tt_window_get(c);
-            if (cw && !cw->destroyed && (cw->style & 0x10000000u /* WS_VISIBLE */)) kids.push_back(tt_rect_load(&cw->rect));
+            if (cw && !cw->destroyed && (cw->style & 0x10000000u /* WS_VISIBLE */) && tt::try_vec_grow(kids, kids.size() + 1))
+                kids.push_back(tt_rect_load(&cw->rect));
         }
         if (!kids.empty()) {
             UI("gdi32", CreateRectRgn, HANDLE (WINAPI *)(int, int, int, int));
@@ -1284,7 +1301,9 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         bool has_cs = read_createstruct(lp, &cs);
         {
             tt::ScopedWrLock l(sb_lock);
-            sb_win &w = sb_map[h];
+            auto it = sb_map.find(h);
+            if (it == sb_map.end() && !sb_map_probe_insert(sb_map)) return FALSE;
+            sb_win &w = it != sb_map.end() ? it->second : sb_map[h];
             w = sb_win(); w.ctl = true; w.bar[SB_CTL].max = 0;
             if (has_cs && (cs.style & 0x08000000 /* WS_DISABLED */)) w.bar[SB_CTL].flags = ESB_DISABLE_BOTH;
             sb_bloom_add_locked(h);
@@ -1410,6 +1429,8 @@ static WINAPI BOOL tt_InitializeFlatSB(HWND h)
     tt::ScopedWrLock l(sb_lock);
     tt_window *tw = tt_window_get(h);
     if (!tw || __atomic_load_n(&tw->destroyed, __ATOMIC_ACQUIRE)) return FALSE;
+    if (flat_map.find(h) != flat_map.end()) return TRUE;
+    if (!sb_map_probe_insert(flat_map)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
     auto [it, inserted] = flat_map.emplace(h, f);
     (void)inserted;
     flat_bloom_add_locked(h);
@@ -1487,7 +1508,7 @@ static WINAPI BOOL tt_FlatSB_SetScrollProp(HWND h, UINT p, INT_PTR v, BOOL r)
 }
 static WINAPI BOOL tt_FlatSB_GetScrollPropPtr(HWND h, UINT p, INT_PTR *v)
 {
-    if (!v || !tt_mem_writable(v, sizeof(*v)) || !tt_window_get(h)) return FALSE;
+    if (!v || !tt_window_get(h)) return FALSE;
     if (!sb_bloom_may_match(__atomic_load_n(&flat_bloom, __ATOMIC_ACQUIRE), h)) return FALSE;
     flat_sb f;
     {
@@ -1496,29 +1517,30 @@ static WINAPI BOOL tt_FlatSB_GetScrollPropPtr(HWND h, UINT p, INT_PTR *v)
         if (it == flat_map.end()) return FALSE;
         f = it->second;
     }
+    INT_PTR val = 0;
     switch (p) {
-    case WSB_PROP_CYVSCROLL: *v = (INT_PTR)f.cyvscroll; return TRUE;
-    case WSB_PROP_CXHSCROLL: *v = (INT_PTR)f.cxhscroll; return TRUE;
-    case WSB_PROP_CYHSCROLL: *v = (INT_PTR)f.cyhscroll; return TRUE;
-    case WSB_PROP_CXVSCROLL: *v = (INT_PTR)f.cxvscroll; return TRUE;
-    case WSB_PROP_CXHTHUMB:  *v = (INT_PTR)f.cxhthumb;  return TRUE;
-    case WSB_PROP_CYVTHUMB:  *v = (INT_PTR)f.cyvthumb;  return TRUE;
-    case WSB_PROP_VBKGCOLOR: *v = (INT_PTR)f.vbkgcolor; return TRUE;
-    case WSB_PROP_HBKGCOLOR: *v = (INT_PTR)f.hbkgcolor; return TRUE;
-    case WSB_PROP_VSTYLE:    *v = (INT_PTR)f.vstyle;    return TRUE;
-    case WSB_PROP_HSTYLE:    *v = (INT_PTR)f.hstyle;    return TRUE;
-    case WSB_PROP_WINSTYLE:  *v = (INT_PTR)f.winstyle;  return TRUE;
-    case WSB_PROP_PALETTE:   *v = (INT_PTR)f.palette;   return TRUE;
+    case WSB_PROP_CYVSCROLL: val = (INT_PTR)f.cyvscroll; break;
+    case WSB_PROP_CXHSCROLL: val = (INT_PTR)f.cxhscroll; break;
+    case WSB_PROP_CYHSCROLL: val = (INT_PTR)f.cyhscroll; break;
+    case WSB_PROP_CXVSCROLL: val = (INT_PTR)f.cxvscroll; break;
+    case WSB_PROP_CXHTHUMB:  val = (INT_PTR)f.cxhthumb;  break;
+    case WSB_PROP_CYVTHUMB:  val = (INT_PTR)f.cyvthumb;  break;
+    case WSB_PROP_VBKGCOLOR: val = (INT_PTR)f.vbkgcolor; break;
+    case WSB_PROP_HBKGCOLOR: val = (INT_PTR)f.hbkgcolor; break;
+    case WSB_PROP_VSTYLE:    val = (INT_PTR)f.vstyle;    break;
+    case WSB_PROP_HSTYLE:    val = (INT_PTR)f.hstyle;    break;
+    case WSB_PROP_WINSTYLE:  val = (INT_PTR)f.winstyle;  break;
+    case WSB_PROP_PALETTE:   val = (INT_PTR)f.palette;   break;
     default: return FALSE;
     }
+    return tt_poke(v, val) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_FlatSB_GetScrollProp(HWND h, UINT p, int *v)
 {
-    if (!v || !tt_mem_writable(v, sizeof(*v))) return FALSE;
+    if (!v) return FALSE;
     INT_PTR val = 0;
     if (!tt_FlatSB_GetScrollPropPtr(h, p, &val)) return FALSE;
-    *v = (int)val;
-    return TRUE;
+    return tt_poke(v, (int)val) ? TRUE : FALSE;
 }
 
 TT_EXPORTS("user32", scrollbar,
