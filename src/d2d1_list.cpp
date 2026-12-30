@@ -16,15 +16,54 @@
 
 namespace d2d {
 
+static void cmdlist_drain(CommandList *self)
+{
+    if (!self->refs.empty()) {
+        FUnlock u(self->dev ? self->dev->factory : nullptr);
+        while (!self->refs.empty()) {
+            tt::IUnknown *o = self->refs.back();
+            self->refs.pop_back();
+            if (o) tt::com_release_safe(o);
+        }
+    }
+    while (!self->blocks.empty()) {
+        void *b = self->blocks.back();
+        self->blocks.pop_back();
+        free(b);
+    }
+    if (Device *d = self->dev) {
+        self->dev = nullptr;
+        d->Release();
+    }
+}
+
+static void cmdlist_unwind(void *p)
+{
+    auto *self = static_cast<CommandList *>(p);
+    if (!self) return;
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo retry(self, cmdlist_unwind);
+        cmdlist_drain(self);
+        retry.end();
+    }
+    delete self;
+}
+
 CommandList::~CommandList()
 {
-    live_unreg(static_cast<ID2D1CommandList *>(this));
-    {
-        FUnlock u(dev->factory);
-        for (tt::IUnknown *o : refs) tt::com_release_safe(o);
+    if (dev) {
+        live_unreg(static_cast<ID2D1CommandList *>(this));
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(this, cmdlist_unwind);
+            cmdlist_drain(this);
+            retry.end();
+        }
     }
-    for (void *b : blocks) free(b);
-    dev->Release();
+    while (!blocks.empty()) {
+        void *b = blocks.back();
+        blocks.pop_back();
+        free(b);
+    }
 }
 HRESULT WINAPI CommandList::Close()
 {

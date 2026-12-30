@@ -95,12 +95,7 @@ class ComTextRange final : public IUIAutomationTextRange2_ {
     bool is_v8_ = false;
     /* Adopts already-retained provider references (zero guest calls inside ctor). */
     ComTextRange(ITextRangeProvider_ *p, ITextRangeProvider2_ *p2, bool is_v8)
-        : prov_(p), prov2_(p2), is_v8_(is_v8)
-    {
-        pthread_mutex_lock(&g_uia_lock);
-        g_live_com_textranges.insert(this);
-        pthread_mutex_unlock(&g_uia_lock);
-    }
+        : prov_(p), prov2_(p2), is_v8_(is_v8) {}
 public:
     static ComTextRange *create(ITextRangeProvider_ *p, bool is_v8)
     {
@@ -118,6 +113,20 @@ public:
         }
         auto *obj = new (std::nothrow) ComTextRange(p1, p2, is_v8);
         if (!obj) return nullptr;
+        bool reg_ok = false;
+        {
+            tt::ScopedLock lk(g_uia_lock);
+            if (tt::try_hash_insert_probe(g_live_com_textranges)) {
+                g_live_com_textranges.insert(obj);
+                reg_ok = true;
+            }
+        }
+        if (!reg_ok) {
+            obj->prov_ = nullptr;
+            obj->prov2_ = nullptr;
+            delete obj;
+            return nullptr;
+        }
         if (p2) refs.give(p2);
         if (p1) refs.give(p1);
         return obj;
@@ -146,16 +155,13 @@ public:
         pthread_mutex_unlock(&g_uia_lock);
         if (r == 0) {
             delete this;
-            tt::com_release_safe(old_p2);
-            tt::com_release_safe(old_p);
+            tt::CallRefs refs;
+            if (old_p) refs.hold(old_p, uia_release_com);
+            if (old_p2) refs.hold(old_p2, uia_release_com);
         }
         return (ULONG)r;
     }
-    ~ComTextRange()
-    {
-        tt::com_release_safe(prov2_);
-        tt::com_release_safe(prov_);
-    }
+    ~ComTextRange() = default;
     ITextRangeProvider_ *provider() const { return prov_; }
 
     static ITextRangeProvider_ *extract_provider(IUIAutomationTextRange_ *tr)
@@ -2055,6 +2061,10 @@ public:
             pthread_mutex_unlock(&mu_);
             return E_INVALIDARG;
         }
+        if (!tt::try_vec_grow(entries_, entries_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         entries_.insert(entries_.begin() + (ptrdiff_t)before, slot);
         pthread_mutex_unlock(&mu_);
         refs.give(slot);
@@ -2109,7 +2119,7 @@ public:
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (r == 0) g_live_handler_groups.erase(this);
         pthread_mutex_unlock(&g_uia_lock);
-        if (r == 0) delete this;
+        if (r == 0) destroy_cold(this);
         return (ULONG)r;
     }
     struct EvItem { int eventId; int scope; IUIAutomationEventHandler_ *h; };
@@ -2129,21 +2139,54 @@ public:
     std::vector<NotifItem> notif_items;
     std::vector<ActiveTextItem> activetext_items;
 
-    ComEventHandlerGroup()
+private:
+    ComEventHandlerGroup() = default;
+public:
+    static ComEventHandlerGroup *create()
     {
-        pthread_mutex_lock(&g_uia_lock);
-        g_live_handler_groups.insert(this);
-        pthread_mutex_unlock(&g_uia_lock);
+        auto *obj = new (std::nothrow) ComEventHandlerGroup();
+        if (!obj) return nullptr;
+        bool reg_ok = false;
+        {
+            tt::ScopedLock lk(g_uia_lock);
+            if (tt::try_hash_insert_probe(g_live_handler_groups)) {
+                g_live_handler_groups.insert(obj);
+                reg_ok = true;
+            }
+        }
+        if (!reg_ok) {
+            delete obj;
+            return nullptr;
+        }
+        return obj;
     }
+    static void destroy_cb(void *x)
+    {
+        auto *self = static_cast<ComEventHandlerGroup *>(x);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            auto drain = [](auto &vec) {
+                while (!vec.empty()) {
+                    auto *h = vec.back().h;
+                    vec.pop_back();
+                    if (h) tt::com_release_safe(h);
+                }
+            };
+            drain(self->ev_items);
+            drain(self->prop_items);
+            drain(self->struct_items);
+            drain(self->textedit_items);
+            drain(self->changes_items);
+            drain(self->notif_items);
+            drain(self->activetext_items);
+            cont.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(ComEventHandlerGroup *p) { destroy_cb(p); }
     ~ComEventHandlerGroup()
     {
-        for (auto &x : ev_items) tt::com_release_safe(x.h);
-        for (auto &x : prop_items) tt::com_release_safe(x.h);
-        for (auto &x : struct_items) tt::com_release_safe(x.h);
-        for (auto &x : textedit_items) tt::com_release_safe(x.h);
-        for (auto &x : changes_items) tt::com_release_safe(x.h);
-        for (auto &x : notif_items) tt::com_release_safe(x.h);
-        for (auto &x : activetext_items) tt::com_release_safe(x.h);
         pthread_mutex_destroy(&mu);
     }
     static ComEventHandlerGroup *acquire_group(IUIAutomationEventHandlerGroup_ *g)
@@ -2177,9 +2220,14 @@ public:
         if (!h) return E_POINTER;
         UiaSelfPin<ComEventHandlerGroup> self_pin(this);
         if (!tt::com_addref_safe(h)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu);
-        activetext_items.push_back({ scope, h });
-        pthread_mutex_unlock(&mu);
+        tt::CallRefs refs;
+        refs.hold(h, uia_release_com);
+        {
+            tt::ScopedLock lk(mu);
+            if (!tt::try_vec_grow(activetext_items, activetext_items.size() + 1u)) return E_OUTOFMEMORY;
+            activetext_items.push_back({ scope, h });
+        }
+        refs.give(h);
         return S_OK;
     }
     HRESULT WINAPI AddAutomationEventHandler(int eventId, int scope, IUIAutomationCacheRequest_ *,
@@ -2189,9 +2237,14 @@ public:
         if (eventId == EVT_AutomationFocusChanged) return E_INVALIDARG;
         UiaSelfPin<ComEventHandlerGroup> self_pin(this);
         if (!tt::com_addref_safe(h)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu);
-        ev_items.push_back({ eventId, scope, h });
-        pthread_mutex_unlock(&mu);
+        tt::CallRefs refs;
+        refs.hold(h, uia_release_com);
+        {
+            tt::ScopedLock lk(mu);
+            if (!tt::try_vec_grow(ev_items, ev_items.size() + 1u)) return E_OUTOFMEMORY;
+            ev_items.push_back({ eventId, scope, h });
+        }
+        refs.give(h);
         return S_OK;
     }
     HRESULT WINAPI AddChangesEventHandler(int scope, int *changeTypes, int changesCount,
@@ -2203,19 +2256,21 @@ public:
         if (changesCount < 0 ||
             (changesCount > 0 && (__builtin_mul_overflow((size_t)changesCount, sizeof(int), &bytes) || !changeTypes || !tt_mem_readable(changeTypes, bytes))))
             return E_INVALIDARG;
-        if (changesCount > 0 && !tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
         UiaSelfPin<ComEventHandlerGroup> self_pin(this);
         if (!tt::com_addref_safe(h)) return E_INVALIDARG;
         tt::CallRefs refs;
         refs.hold(h, uia_release_com);
         std::vector<int> tv;
         if (changesCount > 0) {
+            if (!tt::try_vec_grow(tv, (size_t)changesCount)) return E_OUTOFMEMORY;
             tv.resize((size_t)changesCount);
             if (!tt_probe_peek_copy(tv.data(), changeTypes, bytes)) return E_INVALIDARG;
         }
-        pthread_mutex_lock(&mu);
-        changes_items.push_back({ scope, std::move(tv), h });
-        pthread_mutex_unlock(&mu);
+        {
+            tt::ScopedLock lk(mu);
+            if (!tt::try_vec_grow(changes_items, changes_items.size() + 1u)) return E_OUTOFMEMORY;
+            changes_items.push_back({ scope, std::move(tv), h });
+        }
         refs.give(h);
         return S_OK;
     }
@@ -2225,9 +2280,14 @@ public:
         if (!h) return E_POINTER;
         UiaSelfPin<ComEventHandlerGroup> self_pin(this);
         if (!tt::com_addref_safe(h)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu);
-        notif_items.push_back({ scope, h });
-        pthread_mutex_unlock(&mu);
+        tt::CallRefs refs;
+        refs.hold(h, uia_release_com);
+        {
+            tt::ScopedLock lk(mu);
+            if (!tt::try_vec_grow(notif_items, notif_items.size() + 1u)) return E_OUTOFMEMORY;
+            notif_items.push_back({ scope, h });
+        }
+        refs.give(h);
         return S_OK;
     }
     HRESULT WINAPI AddPropertyChangedEventHandler(int scope, IUIAutomationCacheRequest_ *,
@@ -2239,19 +2299,21 @@ public:
         if (cnt < 0 ||
             (cnt > 0 && (__builtin_mul_overflow((size_t)cnt, sizeof(int), &bytes) || !props || !tt_mem_readable(props, bytes))))
             return E_INVALIDARG;
-        if (cnt > 0 && !tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
         UiaSelfPin<ComEventHandlerGroup> self_pin(this);
         if (!tt::com_addref_safe(h)) return E_INVALIDARG;
         tt::CallRefs refs;
         refs.hold(h, uia_release_com);
         std::vector<int> pv;
         if (cnt > 0) {
+            if (!tt::try_vec_grow(pv, (size_t)cnt)) return E_OUTOFMEMORY;
             pv.resize((size_t)cnt);
             if (!tt_probe_peek_copy(pv.data(), props, bytes)) return E_INVALIDARG;
         }
-        pthread_mutex_lock(&mu);
-        prop_items.push_back({ scope, h, std::move(pv) });
-        pthread_mutex_unlock(&mu);
+        {
+            tt::ScopedLock lk(mu);
+            if (!tt::try_vec_grow(prop_items, prop_items.size() + 1u)) return E_OUTOFMEMORY;
+            prop_items.push_back({ scope, h, std::move(pv) });
+        }
         refs.give(h);
         return S_OK;
     }
@@ -2261,9 +2323,14 @@ public:
         if (!h) return E_POINTER;
         UiaSelfPin<ComEventHandlerGroup> self_pin(this);
         if (!tt::com_addref_safe(h)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu);
-        struct_items.push_back({ scope, h });
-        pthread_mutex_unlock(&mu);
+        tt::CallRefs refs;
+        refs.hold(h, uia_release_com);
+        {
+            tt::ScopedLock lk(mu);
+            if (!tt::try_vec_grow(struct_items, struct_items.size() + 1u)) return E_OUTOFMEMORY;
+            struct_items.push_back({ scope, h });
+        }
+        refs.give(h);
         return S_OK;
     }
     HRESULT WINAPI AddTextEditTextChangedEventHandler(int scope, int changeType, IUIAutomationCacheRequest_ *,
@@ -2272,16 +2339,22 @@ public:
         if (!h) return E_POINTER;
         UiaSelfPin<ComEventHandlerGroup> self_pin(this);
         if (!tt::com_addref_safe(h)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu);
-        textedit_items.push_back({ scope, changeType, h });
-        pthread_mutex_unlock(&mu);
+        tt::CallRefs refs;
+        refs.hold(h, uia_release_com);
+        {
+            tt::ScopedLock lk(mu);
+            if (!tt::try_vec_grow(textedit_items, textedit_items.size() + 1u)) return E_OUTOFMEMORY;
+            textedit_items.push_back({ scope, changeType, h });
+        }
+        refs.give(h);
         return S_OK;
     }
 };
 
 /* ---- Custom Pattern Instance (IUIAutomationPatternInstance) ---- */
 
-class ComPatternInstance final : public tt::Com<ComPatternInstance, IUIAutomationPatternInstance_> {
+class ComPatternInstance final : public IUIAutomationPatternInstance_ {
+    LONG refs_ = 1;
     IUnknown *target_ = nullptr;
     IUIAutomationPatternHandler_ *handler_ = nullptr;
     static size_t uia_type_size(int type)
@@ -2301,20 +2374,41 @@ class ComPatternInstance final : public tt::Com<ComPatternInstance, IUIAutomatio
 public:
     ComPatternInstance(IUnknown *target, IUIAutomationPatternHandler_ *handler)
     {
-        tt::UnwindUndo self_u(this, [](void *p) { delete static_cast<ComPatternInstance *>(p); });
+        tt::UnwindUndo self_u(this, destroy_cb);
         if (target && tt::com_addref_safe(target)) target_ = target;
         if (handler && tt::com_addref_safe(handler)) handler_ = handler;
         self_u.end();
     }
-    ~ComPatternInstance()
+    static void destroy_cb(void *x)
     {
-        tt::com_release_safe(handler_);
-        tt::com_release_safe(target_);
+        auto *self = static_cast<ComPatternInstance *>(x);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            if (auto *h = self->handler_) { self->handler_ = nullptr; tt::com_release_safe(h); }
+            if (auto *t = self->target_) { self->target_ = nullptr; tt::com_release_safe(t); }
+            cont.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(ComPatternInstance *p) { destroy_cb(p); }
+    ~ComPatternInstance() = default;
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_cold(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        HRESULT hr = qi(iid, out, { &IID_IUIAutomationPatternInstance_ });
+        HRESULT hr = tt_com_qi_check1(tt_refiid_ptr(iid), out, &IID_IUIAutomationPatternInstance_, true);
+        if (hr == S_OK) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IUIAutomationPatternInstance_ *>(this),
+                                         static_cast<IUIAutomationPatternInstance_ *>(this));
+        }
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
     HRESULT WINAPI GetProperty(UINT index, BOOL cached, int type, void *pPtr) override

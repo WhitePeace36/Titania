@@ -1861,7 +1861,8 @@ template <class T> struct UiaSelfPin {
     UiaSelfPin &operator=(const UiaSelfPin &) = delete;
 };
 
-class UiaIAccessibleProvider final : public tt::Com<UiaIAccessibleProvider, IRawElementProviderSimple_> {
+class UiaIAccessibleProvider final : public IRawElementProviderSimple_ {
+    LONG refs_ = 1;
 public:
     IAccessible_uia_ *acc_;
     LONG child_id_;
@@ -1875,16 +1876,32 @@ public:
     UiaIAccessibleProvider(IAccessible_uia_ *acc, LONG cid, IAccessible_uia_ *pacc = nullptr, LONG cidx = 0)
         : acc_(nullptr), child_id_(cid), parent_acc_(nullptr), child_index_(cidx)
     {
-        tt::UnwindUndo self_u(this, [](void *p) { delete static_cast<UiaIAccessibleProvider *>(p); });
+        tt::UnwindUndo self_u(this, destroy_cb);
         if (acc && tt::com_addref_safe(acc)) acc_ = acc;
         if (pacc && tt::com_addref_safe(pacc)) parent_acc_ = pacc;
         self_u.end();
     }
-    ~UiaIAccessibleProvider()
+    static void destroy_cb(void *x)
     {
-        tt::com_release_safe(pattern_);
-        tt::com_release_safe(parent_acc_);
-        tt::com_release_safe(acc_);
+        auto *self = static_cast<UiaIAccessibleProvider *>(x);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            if (auto *u = self->pattern_) { self->pattern_ = nullptr; tt::com_release_safe(u); }
+            if (auto *pa = self->parent_acc_) { self->parent_acc_ = nullptr; tt::com_release_safe(pa); }
+            if (auto *a = self->acc_) { self->acc_ = nullptr; tt::com_release_safe(a); }
+            cont.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(UiaIAccessibleProvider *p) { destroy_cb(p); }
+    ~UiaIAccessibleProvider() = default;
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_cold(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1912,7 +1929,11 @@ public:
             AddRef();
             return S_OK;
         }
-        return qi(*piid, out, { &IID_IRawElementProviderSimple_ });
+        HRESULT hr = tt_com_qi_check1(piid, out, &IID_IRawElementProviderSimple_, true);
+        if (hr != S_OK) return hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<IRawElementProviderSimple_ *>(this),
+                                     static_cast<IRawElementProviderSimple_ *>(this));
     }
     HRESULT WINAPI get_ProviderOptions(int *pRetVal) override
     {
@@ -6665,9 +6686,14 @@ public:
     /* IUIAutomation6 methods */
     HRESULT WINAPI CreateEventHandlerGroup(IUIAutomationEventHandlerGroup_ **group) override
     {
-        if (!group || !tt_mem_writable(group, sizeof *group)) return E_POINTER;
-        *group = new (std::nothrow) ComEventHandlerGroup();
-        return *group ? S_OK : E_OUTOFMEMORY;
+        if (!group || !tt_poke(group, (IUIAutomationEventHandlerGroup_ *)nullptr)) return E_POINTER;
+        auto *obj = ComEventHandlerGroup::create();
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_poke(group, static_cast<IUIAutomationEventHandlerGroup_ *>(obj))) {
+            obj->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI AddEventHandlerGroup(IUIAutomationElement_ *el, IUIAutomationEventHandlerGroup_ *group) override
     {

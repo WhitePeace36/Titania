@@ -996,9 +996,9 @@ HRESULT bind_sink(Node *n, IMFStreamSink_ **out)
     *out = nullptr;
     IMFActivate_ *act = nullptr;
     { tt::AppCall app; hr = obj->QueryInterface(StackGuid(IID_IMFActivate), (void **)&act); }
+    if (hr >= 0 && act) refs.hold(act, rel_unk);
     refs.undo(obj);
     if (hr < 0 || !act) return MF_E_TOPO_UNSUPPORTED;
-    refs.hold(act, rel_unk);
     if (!probe_activate(act)) return MF_E_TOPO_UNSUPPORTED;
     IMFMediaSink_ *sink = nullptr;
     { tt::AppCall app; hr = act->ActivateObject(StackGuid(IID_IMFMediaSink), (void **)&sink); }
@@ -1703,20 +1703,21 @@ public:
                 return MF_E_TOPO_UNSUPPORTED;
             }
             tt::CallRefs crefs;
-            crefs.hold(obj, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+            crefs.hold(obj, rel_unk);
             HRESULT hr;
             { tt::AppCall app; hr = obj->QueryInterface(StackGuid(IID_IMFStreamSink), (void **)&ss); }
+            if (hr >= 0 && ss) crefs.hold(ss, rel_unk);
             if (hr < 0 || !ss) {
                 IMFActivate_ *act = nullptr;
                 HRESULT ahr;
                 { tt::AppCall app; ahr = obj->QueryInterface(StackGuid(IID_IMFActivate), (void **)&act); }
                 hr = ahr >= 0 ? MF_E_TOPO_SINK_ACTIVATES_UNSUPPORTED : MF_E_TOPO_UNSUPPORTED;
-                if (ahr >= 0 && act) tt::com_release_safe(act);
+                if (ahr >= 0 && act) crefs.hold(act, rel_unk);
                 restore_optional_chain();
                 return hr;
             }
             crefs.undo(obj);
-            crefs.hold(ss, [](void *p) { tt::com_release_safe(static_cast<IMFStreamSink_ *>(p)); });
             if (!tt_probe_com_iface(ss, 13, true)) { restore_optional_chain(); return MF_E_TOPO_UNSUPPORTED; }
             bool is_evr = false;
             IMFGetService_ *gs = nullptr;
@@ -1746,9 +1747,9 @@ public:
             }
             IMFMediaTypeHandler_ *h = nullptr;
             { tt::AppCall app; hr = ss->GetMediaTypeHandler(&h); }
+            if (hr >= 0 && h) crefs.hold(h, rel_unk);
             crefs.undo(ss);
             if (hr < 0 || !h) { restore_optional_chain(); return hr < 0 ? hr : E_FAIL; }
-            crefs.hold(h, [](void *p) { tt::com_release_safe(static_cast<IMFMediaTypeHandler_ *>(p)); });
             if (!tt_probe_com_slots(h, { 3, 4, 5 })) { restore_optional_chain(); return MF_E_INVALIDMEDIATYPE; }
             HRESULT shhr;
             { tt::AppCall app; shhr = h->IsMediaTypeSupported(type, nullptr); }
@@ -2054,12 +2055,17 @@ public:
                         HRESULT shr = E_FAIL;
                         if (d3d11_aware) { tt::AppCall app; shr = gs->GetService(StackGuid(MR_VIDEO_ACCELERATION_SERVICE_), StackGuid(IID_IMFDXGIDeviceManager_), (void **)&dm); }
                         if (shr >= 0 && dm) {
+                            drefs.hold(dm, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                             is_d3d11 = true;
                         } else if (d3d9_aware) {
                             dm = nullptr;
                             { tt::AppCall app; shr = gs->GetService(StackGuid(MR_VIDEO_ACCELERATION_SERVICE_), StackGuid(IID_IDirect3DDeviceManager9_), (void **)&dm); }
-                            if (shr >= 0 && dm) is_d3d11 = false;
-                            else dm = nullptr;
+                            if (shr >= 0 && dm) {
+                                drefs.hold(dm, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+                                is_d3d11 = false;
+                            } else {
+                                dm = nullptr;
+                            }
                         } else {
                             dm = nullptr;
                         }
@@ -2069,7 +2075,6 @@ public:
             }
             drefs.undo(sobj);
             if (!dm) continue;
-            drefs.hold(dm, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
 
             /* Walk upstream from sink_node through contiguous D3D-aware transforms */
             std::vector<IMFTransform_ *> chain;
@@ -3592,10 +3597,65 @@ public:
     bool drain_tid_set_ = false;
 
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&srefs_, 1, __ATOMIC_ACQ_REL); }
+    static void destroy_cb(void *x)
+    {
+        auto *self = static_cast<Session *>(x);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            if (self->anchor_) {
+                { tt::ScopedLock l(self->anchor_->lock); self->anchor_->session = nullptr; }
+                self->shutdown_sinks();
+                SessionAnchor *a = self->anchor_;
+                self->anchor_ = nullptr;
+                a->release();
+            }
+            if (auto *c = self->clock_) { self->clock_ = nullptr; c->Release(); }
+            if (auto *a = self->attrs_) { self->attrs_ = nullptr; a->Release(); }
+            if (auto *cl = self->custom_loader_) { self->custom_loader_ = nullptr; tt::com_release_safe(cl); }
+            while (!self->pending_events_.empty()) {
+                auto ev = self->pending_events_.back();
+                self->pending_events_.pop_back();
+                tt::CallRefs erefs;
+                if (ev.l) erefs.hold(ev.l);
+                if (ev.e) erefs.hold(ev.e, [](void *p) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(p)); });
+            }
+            while (!self->commands_.empty()) {
+                auto cmd = std::move(self->commands_.back());
+                self->commands_.pop_back();
+                tt::CallRefs crefs;
+                if (cmd.topo) crefs.hold(cmd.topo);
+                prop_clear(&cmd.pos);
+            }
+            if (auto *q = self->queue_) {
+                self->queue_ = nullptr;
+                tt::CallRefs qref;
+                qref.hold(q);
+                q->Shutdown();
+            }
+            cont.end();
+        }
+        auto detach_boxes = [](auto &vec) {
+            for (auto &bx : vec) bx.detach();
+            vec.clear();
+        };
+        detach_boxes(self->sources_);
+        detach_boxes(self->sinks_);
+        detach_boxes(self->all_sinks_);
+        detach_boxes(self->all_acts_);
+        detach_boxes(self->all_transforms_);
+        for (auto &b : self->branches_) {
+            b.stream.detach();
+            detach_boxes(b.mft_evgen);
+        }
+        self->queue_ = nullptr;
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(Session *p) { destroy_cb(p); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&srefs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) destroy_cold(this);
         return (ULONG)r;
     }
     bool try_addref()
@@ -3632,18 +3692,9 @@ public:
     ~Session()
     {
         if (anchor_) {
-            {
-                tt::ScopedLock l(anchor_->lock);
-                anchor_->session = nullptr;
-            }
+            { tt::ScopedLock l(anchor_->lock); anchor_->session = nullptr; }
+            anchor_->release();
         }
-        shutdown_sinks();
-        if (anchor_) anchor_->release();
-        if (clock_) clock_->Release();
-        if (attrs_) attrs_->Release();
-        if (auto *cl = custom_loader_) { custom_loader_ = nullptr; tt::com_release_safe(cl); }
-        for (auto &ev : pending_events_) { if (ev.e) ev.e->Release(); ev.l->Release(); }
-        for (auto &c : commands_) { if (c.topo) c.topo->Release(); prop_clear(&c.pos); }
         tt_mf_ifaces::delete_session_ext_state(ext_);
         pthread_cond_destroy(&drain_cond_);
         pthread_mutex_destroy(&lock_);
@@ -3758,17 +3809,31 @@ public:
             }
             listeners_.clear();
         }
-        for (auto *l : drop) l->Release();
-        for (auto &b : branches_) {
-            b.reset();
-            b.mft_evgen.clear();
-            for (auto *t : b.transforms) t->Release();
-            b.stream.reset();
-            if (b.sink) b.sink->Release();
-            if (b.media_sink) b.media_sink->Release();
-            if (b.source) b.source->Release();
+        {
+            tt::CallRefs drop_refs;
+            for (auto *l : drop) if (l) drop_refs.hold(l);
+            drop.clear();
+            drop.shrink_to_fit();
         }
-        branches_.clear();
+        while (!branches_.empty()) {
+            Branch &b = branches_.back();
+            b.reset();
+            while (!b.mft_evgen.empty()) {
+                auto eg = std::move(b.mft_evgen.back());
+                b.mft_evgen.pop_back();
+                eg.reset();
+            }
+            while (!b.transforms.empty()) {
+                IMFTransform_ *t = b.transforms.back();
+                b.transforms.pop_back();
+                if (t) tt::com_release_safe(t);
+            }
+            b.stream.reset();
+            if (auto *sk = b.sink) { b.sink = nullptr; tt::com_release_safe(sk); }
+            if (auto *ms = b.media_sink) { b.media_sink = nullptr; tt::com_release_safe(ms); }
+            if (auto *sr = b.source) { b.source = nullptr; tt::com_release_safe(sr); }
+            branches_.pop_back();
+        }
         attached_ = false;
         sinks_clocked_ = false;
         sinks_listening_ = false;
@@ -7267,7 +7332,8 @@ public:
     HRESULT WINAPI OnClockSetRate(LONGLONG, float) override { return S_OK; }
 };
 
-class StandardQualityManager final : public tt::Com<StandardQualityManager, IMFQualityManager_> {
+class StandardQualityManager final : public IMFQualityManager_ {
+    LONG refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t clock_sync_cv_ = PTHREAD_COND_INITIALIZER;
     QualityClockSink sink_{ this };
@@ -7347,13 +7413,35 @@ class StandardQualityManager final : public tt::Com<StandardQualityManager, IMFQ
         Release();
     }
 public:
+    static void destroy_cb(void *x)
+    {
+        auto *self = static_cast<StandardQualityManager *>(x);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            while (!self->deferred_releases_.empty()) {
+                IMFPresentationClock_ *c = self->deferred_releases_.back();
+                self->deferred_releases_.pop_back();
+                if (c) tt::com_release_safe(c);
+            }
+            if (auto *c = self->clock_) { self->clock_ = nullptr; tt::com_release_safe(c); }
+            if (auto *t = self->topology_) { self->topology_ = nullptr; tt::com_release_safe(t); }
+            cont.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(StandardQualityManager *p) { destroy_cb(p); }
     ~StandardQualityManager()
     {
-        for (auto *c : deferred_releases_) if (c) { tt::AppCall app; c->Release(); }
-        if (clock_) { tt::AppCall app; clock_->Release(); }
-        if (topology_) { tt::AppCall app; topology_->Release(); }
         pthread_cond_destroy(&clock_sync_cv_);
         pthread_mutex_destroy(&lock_);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_cold(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -7362,7 +7450,11 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         if (guid_eq(*piid, IID_IMFClockStateSink)) { *out = static_cast<IMFClockStateSink_ *>(&sink_); AddRef(); return S_OK; }
-        return qi(*piid, out, { &IID_IMFQualityManager });
+        HRESULT hr = tt_com_qi_check1(piid, out, &IID_IMFQualityManager, true);
+        if (hr != S_OK) return hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<IMFQualityManager_ *>(this),
+                                     static_cast<IMFQualityManager_ *>(this));
     }
     HRESULT WINAPI NotifyTopology(IMFTopology_ *topo) override
     {

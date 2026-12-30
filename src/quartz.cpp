@@ -2299,9 +2299,9 @@ public:
         if (!tt_probe_com_iface(mk, 9, true)) return E_FAIL;
         IBaseFilter_ *flt = nullptr;
         { tt::AppCall ac; hr = mk->BindToObject(ctx, nullptr, StackGuid(IID_IBaseFilter), (void **)&flt); }
+        if (hr >= 0 && flt) refs.hold(flt, release_com_safe_undo);
         refs.undo(mk);
         if (hr < 0 || !flt) return hr < 0 ? hr : E_FAIL;
-        refs.hold(flt, release_com_safe_undo);
         if (!tt_probe_com_iface(flt)) return E_FAIL;
         hr = AddFilter(flt, name);
         if (hr < 0) return hr;

@@ -990,11 +990,31 @@ class MemoryPropertyStore final : public IPropertyStoreCache_ {
     InitStreamTearOff init_stream_iface_{ this };
     StoreFactoryTearOff factory_iface_{ this };
 
+    static void destroy_cb(void *x)
+    {
+        auto *self = static_cast<MemoryPropertyStore *>(x);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            if (auto *s = self->init_stream_) { self->init_stream_ = nullptr; tt::com_release_safe(s); }
+            while (!self->items_.empty()) {
+                PvBox *b = self->items_.back().val;
+                self->items_.pop_back();
+                if (b) b->unpin();
+            }
+            while (!self->named_.empty()) {
+                PvBox *b = self->named_.back().val;
+                self->named_.pop_back();
+                if (b) b->unpin();
+            }
+            cont.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(MemoryPropertyStore *p) { destroy_cb(p); }
+
     ~MemoryPropertyStore()
     {
-        if (init_stream_) tt::com_release_safe(init_stream_);
-        for (auto &e : items_) { PvBox *b = e.val; e.val = nullptr; if (b) b->unpin(); }
-        for (auto &n : named_) { PvBox *b = n.val; n.val = nullptr; if (b) b->unpin(); }
         pthread_mutex_destroy(&lock_);
     }
 
@@ -1065,7 +1085,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) destroy_cold(this);
         return (ULONG)r;
     }
 

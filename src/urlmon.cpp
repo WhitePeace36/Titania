@@ -7864,7 +7864,8 @@ static WORD mime_clipformat(const std::u16string &mime)
 }
 
 /* Protocol sink/bindinfo bridge for UrlMoniker::BindToStorage with RegisterNameSpace handlers */
-class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
+class NsBindSink final : public IInternetProtocolSink_um {
+    LONG refs_ = 1;
     enum TaskKind { TK_SWITCH, TK_PROGRESS, TK_DATA, TK_RESULT };
     struct Task {
         TaskKind kind;
@@ -8621,15 +8622,33 @@ public:
     const std::u16string &mime() const { return mime_; }
     const std::u16string &cache_file() const { return cache_file_; }
     std::shared_ptr<SpillBody> take_body() { return body_; }
+    static void destroy_cb(void *x)
+    {
+        auto *self = static_cast<NsBindSink *>(x);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            if (auto *o = self->obj_) { self->obj_ = nullptr; tt::com_release_safe(o); }
+            if (auto *sb = self->storage_bsc_) { self->storage_bsc_ = nullptr; tt::com_release_safe(sb); }
+            if (auto *pr = self->proto_) { self->proto_ = nullptr; tt::com_release_safe(pr); }
+            if (auto *b = self->bind_) { self->bind_ = nullptr; b->Release(); }
+            if (auto *bs = self->bsc_) { self->bsc_ = nullptr; tt::com_release_safe(bs); }
+            cont.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(NsBindSink *p) { destroy_cb(p); }
     ~NsBindSink()
     {
-        tt::com_release_safe(obj_);
-        tt::com_release_safe(storage_bsc_);
-        tt::com_release_safe(proto_);
-        if (bind_) bind_->Release();
-        tt::com_release_safe(bsc_);
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&mu_);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_cold(this);
+        return (ULONG)r;
     }
 
     IInternetBindInfo_um *bind_info() { return &bi_to_; }
@@ -9818,17 +9837,21 @@ public:
             if (!clsid_from_mime(wk->mime, &clsid)) {
                 if (bsc) {
                     IWindowForBindingUI_um *wui = nullptr;
-                    if (FAILED(um_qi_local(bsc, IID_IWindowForBindingUI_um, &wui)) || !wui) {
+                    if (SUCCEEDED(um_qi_local(bsc, IID_IWindowForBindingUI_um, &wui)) && wui) {
+                        refs.hold(wui, um_rel_unk);
+                    } else {
+                        wui = nullptr;
                         IServiceProvider_um *sp = nullptr;
                         if (SUCCEEDED(um_qi_local(bsc, IID_IServiceProvider_um, &sp)) && sp) {
                             refs.hold(sp, um_rel_unk);
-                            if (FAILED(um_qs_local(sp, IID_IWindowForBindingUI_um, IID_IWindowForBindingUI_um, &wui)))
+                            if (SUCCEEDED(um_qs_local(sp, IID_IWindowForBindingUI_um, IID_IWindowForBindingUI_um, &wui)) && wui)
+                                refs.hold(wui, um_rel_unk);
+                            else
                                 wui = nullptr;
                             refs.undo(sp);
                         }
                     }
                     if (wui) {
-                        refs.hold(wui, um_rel_unk);
                         HWND hwnd = nullptr;
                         GUID g_ci = IID_ICodeInstall_um;
                         if (tt_probe_com_slots(wui, { 3 }, false)) { tt::AppCall app; wui->GetWindow(g_ci, &hwnd); }
@@ -10560,11 +10583,11 @@ static HRESULT enum_atomic_url_moniker(ttcom::IEnumMoniker **ppenumMoniker)
             if (!tt_probe_com_iface(uc, 4, true)) return E_INVALIDARG_;
             HRESULT hr = E_FAIL;
             { tt::AppCall app; hr = uc->GetIUri(&st->other_uri); }
+            IUri_ *other_uri = SUCCEEDED(hr) ? st->other_uri : nullptr;
+            if (other_uri) refs.hold(other_uri, rel_unk);
             refs.undo(uc);
-            if (SUCCEEDED(hr) && st->other_uri) {
-                IUri_ *other_uri = st->other_uri;
+            if (other_uri) {
                 if (!tt_probe_com_iface(other_uri, 3, true)) return E_INVALIDARG_;
-                refs.hold(other_uri, rel_unk);
                 IUri_ *my_uri = get_uri_ref();
                 if (my_uri) {
                     refs.hold(my_uri, rel_unk);

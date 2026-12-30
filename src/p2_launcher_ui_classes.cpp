@@ -4342,12 +4342,33 @@ class AccPropServicesImpl final : public IAccPropServices_ {
         return S_OK;
     }
 
+    static void destroy_cb(void *x)
+    {
+        auto *self = static_cast<AccPropServicesImpl *>(x);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            while (!self->props_.empty()) {
+                auto it = self->props_.begin();
+                VARIANT v = it->second.val;
+                tt::IUnknown *srv = it->second.server;
+                if (v.vt != VT_EMPTY) {
+                    tt_VariantInit(&it->second.val);
+                    if (!srv) self->props_.erase(it);
+                    { tt::AppCall app; tt_VariantClear(&v); }
+                } else {
+                    self->props_.erase(it);
+                    if (srv) guest_release(srv);
+                }
+            }
+            cont.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(AccPropServicesImpl *p) { destroy_cb(p); }
+
     ~AccPropServicesImpl()
     {
-        for (auto &kv : props_) {
-            { tt::AppCall app; tt_VariantClear(&kv.second.val); }
-            if (kv.second.server) guest_release(kv.second.server);
-        }
         pthread_mutex_destroy(&mu_);
     }
 
@@ -4368,7 +4389,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) destroy_cold(this);
         return (ULONG)r;
     }
 

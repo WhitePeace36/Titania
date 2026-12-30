@@ -416,7 +416,8 @@ bool dup_medium_dnd(WORD cf, const STGMEDIUM_ &src, STGMEDIUM_ &dst)
     }
 }
 
-class OfferData final : public tt::Com<OfferData, IDataObject_> {
+class OfferData final : public IDataObject_ {
+    LONG refs_ = 1;
     struct StoredEntry {
         FORMATETC_ fe;
         bool has_bytes = false;
@@ -468,20 +469,54 @@ class OfferData final : public tt::Com<OfferData, IDataObject_> {
     }
 public:
     OfferData(uint64_t id, const std::vector<std::string> &mimes) : id_(id), formats_(tt_clip_formats_of_mimes(mimes)) {}
+    static void destroy_cb(void *x)
+    {
+        auto *self = static_cast<OfferData *>(x);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            auto rel = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium");
+            for (;;) {
+                STGMEDIUM_ m = {};
+                bool have = false;
+                {
+                    tt::ScopedLock l(self->lock_);
+                    while (!self->stored_.empty()) {
+                        StoredEntry e = std::move(self->stored_.back());
+                        self->stored_.pop_back();
+                        if (!e.has_bytes && e.med.tymed) {
+                            m = e.med;
+                            have = true;
+                            break;
+                        }
+                    }
+                }
+                if (!have) break;
+                if (rel) rel(&m);
+            }
+            cont.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(OfferData *p) { destroy_cb(p); }
     ~OfferData()
     {
-        std::vector<StoredEntry> doomed;
-        {
-            tt::ScopedLock l(lock_);
-            doomed.swap(stored_);
-        }
-        auto rel = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium");
-        for (auto &e : doomed) {
-            if (!e.has_bytes && e.med.tymed) rel(&e.med);
-        }
         pthread_mutex_destroy(&lock_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDataObject_ }); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_cold(this);
+        return (ULONG)r;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = tt_com_qi_check1(tt_refiid_ptr(iid), out, &IID_IDataObject_, true);
+        if (hr != S_OK) return hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<IDataObject_ *>(this), static_cast<IDataObject_ *>(this));
+    }
     HRESULT WINAPI QueryGetData(FORMATETC_ *f) override
     {
         FORMATETC_ fe = {};
@@ -731,10 +766,11 @@ public:
     HRESULT WINAPI EnumFormatEtc(DWORD dir, IEnumFORMATETC_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_poke(out, (IEnumFORMATETC_ *)nullptr)) return E_INVALIDARG;
         if (dir != 1 /* DATADIR_GET */ && dir != 2 /* DATADIR_SET */) return E_INVALIDARG;
         std::vector<FORMATETC_> list;
         if (dir == 1) {
+            if (!formats_.empty() && !tt::try_vec_grow(list, formats_.size())) return E_OUTOFMEMORY;
             for (const auto &x : formats_)
                 list.push_back({ (WORD)x.first, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL | TYMED_ISTREAM });
         }
@@ -749,11 +785,16 @@ public:
                         break;
                     }
                 }
-                if (!dup) list.push_back(s.fe);
+                if (!dup) {
+                    if (!tt::try_vec_grow(list, list.size() + 1u)) return E_OUTOFMEMORY;
+                    list.push_back(s.fe);
+                }
             }
         }
-        *out = new (std::nothrow) FormatEnum(std::move(list));
-        return *out ? S_OK : E_OUTOFMEMORY;
+        auto *en = new (std::nothrow) FormatEnum(std::move(list));
+        if (!en) return E_OUTOFMEMORY;
+        if (!tt_poke(out, static_cast<IEnumFORMATETC_ *>(en))) { en->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
     HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, void *, DWORD *) override { return OLE_E_ADVISENOTSUPPORTED; }
     HRESULT WINAPI DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
@@ -1321,13 +1362,17 @@ static WINAPI HRESULT tt_RegisterDragDrop(HWND h, tt::IUnknown *target)
     { tt::AppCall app; target->AddRef(); }
     DropBox *box = new (std::nothrow) DropBox((IDropTarget_ *)target);
     if (!box) { tt::com_release_safe(target); return E_OUTOFMEMORY; }
-    bool dup = false;
+    bool dup = false, oom = false;
     {
         tt::ScopedLock l(drop_lock);
         for (auto &d : drop_targets) if (d.first == h) { dup = true; break; }
-        if (!dup) drop_targets.push_back({ h, box });
+        if (!dup) {
+            if (!tt::try_vec_grow(drop_targets, drop_targets.size() + 1u)) oom = true;
+            else drop_targets.push_back({ h, box });
+        }
     }
     if (dup) { box->unpin(); return DRAGDROP_E_ALREADYREGISTERED; }
+    if (oom) { box->unpin(); return E_OUTOFMEMORY; }
     api<BOOL (WINAPI *)(HWND, const WCHAR *, HANDLE)>("user32", "SetPropW")(h, ole_drop_prop, (HANDLE)target);
     return S_OK;
 }

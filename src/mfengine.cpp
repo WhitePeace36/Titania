@@ -465,6 +465,7 @@ public:
         bool reserve(size_t need)
         {
             if (need <= cap_) return true;
+            if (!tt::can_alloc_hw(need)) return false;
             uint8_t *q = (uint8_t *)realloc(p_, need);
             if (!q) return false;
             p_ = q; cap_ = need;
@@ -2163,14 +2164,13 @@ public:
         double bx = (double)dl, by = (double)dt, bw = dw, bh = dh;
         if (dw / dh > aspect + 1e-6) { bw = floor(dh * aspect + 0.5); bx = dl + floor((dw - bw) / 2); }
         else if (dw / dh < aspect - 1e-6) { bh = floor(dw / aspect + 0.5); by = dt + floor((dh - bh) / 2); }
-        static constexpr UINT kMaxFrameDim = 16384;
-        size_t px_n = 0, img_bytes = 0;
-        if (!W || !H || W > kMaxFrameDim || H > kMaxFrameDim ||
+        size_t px_n = 0, img_bytes = 0, alloc_bytes = 0;
+        if (!W || !H || W > (UINT)INT_MAX / 4 || H > (UINT)INT_MAX ||
             !tt::checked_mul((size_t)W, (size_t)H, &px_n) ||
             !tt::checked_mul(px_n, (size_t)4, &img_bytes) ||
-            img_bytes > SIZE_MAX - TT_OVERREAD)
+            !tt::checked_add(img_bytes, (size_t)TT_OVERREAD, &alloc_bytes))
             return E_INVALIDARG;
-        if (!img_.reserve(img_bytes + TT_OVERREAD) || !img_.resize(img_bytes))   /* to_texture scales from it */
+        if (!tt::can_alloc_hw(alloc_bytes) || !img_.reserve(alloc_bytes) || !img_.resize(img_bytes))   /* to_texture scales from it */
             return E_OUTOFMEMORY;
         uint32_t *px = (uint32_t *)img_.data();
         long long vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
@@ -2366,16 +2366,15 @@ public:
                     HRESULT hr = S_OK;
                     {
                         tt::ScopedLock x(xfer_lock_);
-                        static constexpr UINT kMaxFrameDim = 16384;
                         size_t px_n = 0, nv12_bytes = 0;
-                        if (!d.Width || !d.Height || d.Width > kMaxFrameDim || d.Height > kMaxFrameDim ||
+                        if (!d.Width || !d.Height || d.Width > (UINT)INT_MAX || d.Height > (UINT)INT_MAX ||
                             !tt::checked_mul((size_t)d.Width, (size_t)d.Height, &px_n) ||
                             !tt::checked_add(px_n, px_n / 2, &nv12_bytes)) {
                             hr = E_INVALIDARG;
+                        } else if (!tt::can_alloc_hw(nv12_bytes) || !img2_.resize(nv12_bytes)) {
+                            hr = E_OUTOFMEMORY;
                         } else if (SwsContext *c = sws(sws_nv12_, sw, sh, AV_PIX_FMT_NV12, (int)d.Width, (int)d.Height, AV_PIX_FMT_NV12); !c) {
                             hr = E_FAIL;
-                        } else if (!img2_.resize(nv12_bytes)) {
-                            hr = E_OUTOFMEMORY;
                         } else {
                             const uint8_t *in[4] = {
                                 f->px + (size_t)sy * f->w + (size_t)sx,
@@ -2430,13 +2429,12 @@ public:
             if (!nv12) pic.swap(img_);
             else {
 #ifdef TT_HAVE_FFMPEG
-                static constexpr UINT kMaxFrameDim = 16384;
                 size_t px_n = 0, nv12_bytes = 0;
-                if (!d.Width || !d.Height || d.Width > kMaxFrameDim || d.Height > kMaxFrameDim ||
+                if (!d.Width || !d.Height || d.Width > (UINT)INT_MAX / 4 || d.Height > (UINT)INT_MAX ||
                     !tt::checked_mul((size_t)d.Width, (size_t)d.Height, &px_n) ||
                     !tt::checked_add(px_n, px_n / 2, &nv12_bytes))
                     return E_INVALIDARG;
-                if (!img2_.resize(nv12_bytes)) return E_OUTOFMEMORY;
+                if (!tt::can_alloc_hw(nv12_bytes) || !img2_.resize(nv12_bytes)) return E_OUTOFMEMORY;
                 SwsContext *c = sws(sws_nv12_, (int)d.Width, (int)d.Height, AV_PIX_FMT_BGRA, (int)d.Width, (int)d.Height, AV_PIX_FMT_NV12);
                 if (!c) return E_FAIL;
                 const uint8_t *in[4] = { img_.data(), nullptr, nullptr, nullptr };

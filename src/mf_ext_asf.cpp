@@ -3390,7 +3390,9 @@ public:
     HRESULT WINAPI Flush() override { return S_OK; }   /* samples are written as they come */
 };
 
-class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
+class AsfSink final : public IMFFinalizableMediaSink_ {
+    LONG refs_ = 1;
+    bool unreg_done_ = false;
     struct ClockSink final : IMFClockStateSink_ {
         AsfSink *owner;
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
@@ -3595,18 +3597,47 @@ public:
         }
     }
     bool init_ok() const { return ci_ != nullptr; }
+    static void destroy_cb(void *x)
+    {
+        auto *self = static_cast<AsfSink *>(x);
+        if (!self) return;
+        if (!self->unreg_done_) {
+            self->unreg_done_ = true;
+            if (self->ci_) {
+                tt::ScopedLock l(content_info_live_lock);
+                live_content_infos.erase(static_cast<IMFASFContentInfo_ *>(&self->ci_tearoff_));
+            }
+        }
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            while (!self->streams_.empty()) {
+                AsfStreamSink *s = self->streams_.back();
+                self->streams_.pop_back();
+                delete s;
+            }
+            if (auto *cl = self->clock_) { self->clock_ = nullptr; cl->drop(); }
+            if (auto *b = self->bs_) { self->bs_ = nullptr; tt::com_release_safe(b); }
+            if (auto *c = self->ci_) { self->ci_ = nullptr; c->Release(); }
+            cont.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(AsfSink *p) { destroy_cb(p); }
     ~AsfSink()
     {
-        if (ci_) {
+        if (!unreg_done_ && ci_) {
             tt::ScopedLock l(content_info_live_lock);
             live_content_infos.erase(static_cast<IMFASFContentInfo_ *>(&ci_tearoff_));
         }
-        for (AsfStreamSink *s : streams_) delete s;
-        if (clock_) clock_->drop();
-        tt::com_release_safe(bs_);
-        if (ci_) ci_->Release();
         pthread_cond_destroy(&idle_);
         pthread_mutex_destroy(&lock_);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_cold(this);
+        return (ULONG)r;
     }
     ContentInfo *content_info() { return ci_; }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
@@ -3621,7 +3652,12 @@ public:
             AddRef();
             return tt_com_qi_publish_ref(out, &ci_tearoff_, static_cast<IMFFinalizableMediaSink_ *>(this));
         }
-        return qi(g, out, { &IID_IMFMediaSink, &IID_IMFFinalizableMediaSink });
+        static const GUID *const kIids[] = { &IID_IMFMediaSink, &IID_IMFFinalizableMediaSink };
+        HRESULT hr = tt_com_qi_check(&g, out, kIids, 2, true);
+        if (hr != S_OK) return hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<IMFFinalizableMediaSink_ *>(this),
+                                     static_cast<IMFFinalizableMediaSink_ *>(this));
     }
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {

@@ -3052,14 +3052,16 @@ struct ReaderCommon {
     }
     static HRESULT set_selected(WmCore &c, WORD count, WORD *nums, int *sels)
     {
-        if (count && (!nums || !sels || !tt_mem_readable(nums, (size_t)count * sizeof(*nums)) ||
-                      !tt_mem_readable(sels, (size_t)count * sizeof(*sels))))
-            return E_INVALIDARG;
+        if (count && (!nums || !sels)) return E_INVALIDARG;
         std::vector<WORD> nsnap;
         std::vector<int> ssnap;
         if (count) {
-            nsnap.assign(nums, nums + count);
-            ssnap.assign(sels, sels + count);
+            if (!tt::try_vec_grow(nsnap, count) || !tt::try_vec_grow(ssnap, count)) return E_OUTOFMEMORY;
+            nsnap.resize(count);
+            ssnap.resize(count);
+            if (!tt_peek_copy(nsnap.data(), nums, (size_t)count * sizeof(*nums)) ||
+                !tt_peek_copy(ssnap.data(), sels, (size_t)count * sizeof(*sels)))
+                return E_INVALIDARG;
         }
         tt::UnwindLock l(c.lock);
         if (!c.is_open()) return NS_E_INVALID_REQUEST;
@@ -4350,80 +4352,98 @@ struct AsyncState {
         }
         r = RawSample();
     }
-    void run(tt::UnwindUndo &host_guard, tt::UnwindUndo &guest_guard)
+    void run()
     {
-        pthread_mutex_lock(&lock);
+        enum Action { ACT_NONE, ACT_OP, ACT_READ, ACT_DELIVER, ACT_ONTIME, ACT_BREAK };
         for (;;) {
-            if (!ops.empty()) {
-                Op op = ops.front();
-                ops.pop_front();
-                pthread_mutex_unlock(&lock);
-                bool more = handle(op);
-                pthread_mutex_lock(&lock);
-                if (!more) break;
-                continue;
-            }
-            if (running && !paused && !eof) {
-                if (!pending.smp) {
-                    pthread_mutex_unlock(&lock);
-                    RawSample r;
-                    HRESULT hr = E_FAIL;
-                    auto do_read = [&]() { tt::UnwindLock c(core.lock); hr = core.read(nullptr, &r); };
-                    if (!io_worker.call(do_read)) do_read();
-                    if (hr < 0) {
-                        status(WMT_END_OF_STREAMING, ctx);
-                        status(WMT_EOF, ctx);
-                        pthread_mutex_lock(&lock);
-                        eof = true;
+            Action act = ACT_NONE;
+            Op op{};
+            RawSample to_deliver;
+            LONGLONG ontime_t = 0;
+            void *ontime_ctx = nullptr;
+            {
+                tt::ScopedLock l(lock);
+                if (!ops.empty()) {
+                    op = ops.front();
+                    ops.pop_front();
+                    act = ACT_OP;
+                } else if (running && !paused && !eof) {
+                    if (!pending.smp) {
+                        act = ACT_READ;
                     } else {
-                        pthread_mutex_lock(&lock);
-                        pending = r;
+                        /* due at its presentation time on the real clock, or within DeliverTime's limit */
+                        double wait = 0;
+                        bool due;
+                        if (user_clock) due = pending.ts <= user_time;
+                        else {
+                            double at = (double)(pending.ts - start_pos) / 1e7 / rate;
+                            wait = at - (now_seconds() - clock_base);
+                            due = wait <= 0;
+                        }
+                        if (due) {
+                            to_deliver = pending;
+                            pending = RawSample();
+                            act = ACT_DELIVER;
+                        } else if (user_clock) {
+                            if (ontime_due && user_time >= 0) {
+                                ontime_due = false;
+                                ontime_t = user_time;
+                                ontime_ctx = ctx;
+                                act = ACT_ONTIME;
+                            } else if (tt_process_only_exiter()) {
+                                act = ACT_BREAK;
+                            } else {
+                                tt_cond_wait_look(&cond, &lock);
+                            }
+                        } else {
+                            struct timespec ts;
+                            clock_gettime(CLOCK_MONOTONIC, &ts);
+                            double clamped = std::min(wait, 1.0);
+                            int64_t add_ns = clamped > 0.0 ? (int64_t)(clamped * 1e9) : 0;
+                            int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec + add_ns;
+                            tt_cond_wait_look(&cond, &lock, deadline_ns);
+                        }
                     }
-                    continue;
-                }
-                /* due at its presentation time on the real clock, or within DeliverTime's limit */
-                double wait = 0;
-                bool due;
-                if (user_clock) due = pending.ts <= user_time;
-                else {
-                    double at = (double)(pending.ts - start_pos) / 1e7 / rate;
-                    wait = at - (now_seconds() - clock_base);
-                    due = wait <= 0;
-                }
-                if (due) {
-                    RawSample r = pending;
-                    pending = RawSample();
-                    pthread_mutex_unlock(&lock);
-                    deliver(r);
-                    pthread_mutex_lock(&lock);
-                    continue;
-                }
-                if (user_clock) {
-                    if (send_ontime()) continue;
-                    if (tt_process_only_exiter()) break;
-                    tt_cond_wait_look(&cond, &lock);
+                } else if (running && eof && user_clock && ontime_due && user_time >= 0) {
+                    ontime_due = false;
+                    ontime_t = user_time;
+                    ontime_ctx = ctx;
+                    act = ACT_ONTIME;
+                } else if (tt_process_only_exiter()) {
+                    act = ACT_BREAK;
                 } else {
-                    struct timespec ts;
-                    clock_gettime(CLOCK_MONOTONIC, &ts);
-                    double clamped = std::min(wait, 1.0);
-                    int64_t add_ns = clamped > 0.0 ? (int64_t)(clamped * 1e9) : 0;
-                    int64_t nsec = (int64_t)ts.tv_nsec + add_ns;
-                    ts.tv_sec += (time_t)(nsec / 1000000000LL);
-                    ts.tv_nsec = (long)(nsec % 1000000000LL);
-                    pthread_cond_clockwait(&cond, &lock, CLOCK_MONOTONIC, &ts);   /* (bug: a timedwait, on CLOCK_REALTIME: spun) */
+                    tt_cond_wait_look(&cond, &lock);
                 }
-                continue;
             }
-            if (running && eof && user_clock && send_ontime()) continue;
-            if (tt_process_only_exiter()) break;
-            tt_cond_wait_look(&cond, &lock);
+            if (act == ACT_BREAK) break;
+            if (act == ACT_OP) {
+                if (!handle(op)) break;
+            } else if (act == ACT_READ) {
+                RawSample r;
+                HRESULT hr = E_FAIL;
+                auto do_read = [&]() { tt::UnwindLock c(core.lock); hr = core.read(nullptr, &r); };
+                if (!io_worker.call(do_read)) do_read();
+                if (hr < 0) {
+                    status(WMT_END_OF_STREAMING, ctx);
+                    status(WMT_EOF, ctx);
+                    tt::ScopedLock l(lock);
+                    eof = true;
+                } else {
+                    tt::ScopedLock l(lock);
+                    pending = r;
+                }
+            } else if (act == ACT_DELIVER) {
+                deliver(to_deliver);
+            } else if (act == ACT_ONTIME) {
+                if (cba) { tt::AppCall app; cba->OnTime((QWORD)ontime_t, ontime_ctx); }
+            }
         }
         /* closed: stop helper threads and close core before releasing callbacks */
-        pthread_mutex_unlock(&lock);
         stop_out_workers();
         auto do_close = [&]() { tt::UnwindLock c(core.lock); if (core.is_open()) core.close(); };
         if (!io_worker.call(do_close)) do_close();
         io_worker.stop();
+        drop_pending();
         IWMReaderCallback_ *c1 = nullptr;
         IWMReaderCallbackAdvanced_ *c2 = nullptr;
         {
@@ -4438,24 +4458,6 @@ struct AsyncState {
             if (c2) cbrels.undo(c2);
             if (c1) cbrels.undo(c1);
         }
-        pthread_mutex_lock(&lock);
-        guest_guard.end();
-        host_guard.end();
-        thread = closing = false;
-        pthread_cond_broadcast(&cond);
-        pthread_mutex_unlock(&lock);
-    }
-    /* OnTime after DeliverTime once the samples up to its time are out (lock held; dropped around the call) */
-    bool send_ontime()
-    {
-        if (!ontime_due || user_time < 0) return false;
-        ontime_due = false;
-        LONGLONG t = user_time;
-        void *c = ctx;
-        pthread_mutex_unlock(&lock);
-        if (cba) { tt::AppCall app; cba->OnTime((QWORD)t, c); }
-        pthread_mutex_lock(&lock);
-        return true;
     }
     static void thread_end_host(void *p)
     {
@@ -4500,11 +4502,21 @@ struct AsyncState {
         tt::UnwindUndo host_guard(s, thread_end_host, /*at_end=*/true);
         tt::UnwindUndo guest_guard(s, thread_unwind_guest, /*at_end=*/false);
         tl_state = s;
-        s->run(host_guard, guest_guard);
-        guest_guard.end();
-        host_guard.end();
-        tl_state = nullptr;
-        s->unref();
+        s->run();
+        bool last = false;
+        {
+            tt::NoStop ns;
+            {
+                tt::PlainLock l(s->lock);
+                tl_state = nullptr;
+                guest_guard.end();
+                host_guard.end();
+                s->thread = s->closing = false;
+                last = (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0);
+                pthread_cond_broadcast(&s->cond);
+            }
+            if (last) delete s;
+        }
     }
     static __thread AsyncState *tl_state;   /* the delivery thread's reader (calls from callbacks) */
 };
@@ -6207,17 +6219,19 @@ class Writer final : public IWMWriter_ {
         static void sink_retired_drain_undo(void *p)
         {
             Writer *w = (Writer *)p;
-            if (!w) return;
-            std::vector<tt::IUnknown *> drain;
-            {
-                tt::UnwindLock l(w->core_.lock);
-                if (!w->sink_readers_) drain.swap(w->sink_retired_);
+            if (!w || tt_unwind_ending) return;
+            tt::UnwindUndo retry(w, sink_retired_drain_undo, /*at_end=*/false);
+            for (;;) {
+                tt::IUnknown *r = nullptr;
+                {
+                    tt::UnwindLock l(w->core_.lock);
+                    if (w->sink_readers_ || w->sink_retired_.empty()) break;
+                    r = w->sink_retired_.back();
+                    w->sink_retired_.pop_back();
+                }
+                if (r) tt::com_release_safe(r);
             }
-            if (!drain.empty()) {
-                tt::CallRefs rels;
-                for (tt::IUnknown *r : drain)
-                    if (r) rels.hold(r, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
-            }
+            retry.end();
         }
         HRESULT WINAPI GetSink(DWORD idx, tt::IUnknown **pp) override
         {
@@ -6236,21 +6250,22 @@ class Writer final : public IWMWriter_ {
                 drain_guard.held(w_);
                 reader_guard.held(w_);
             }
-            if (s) tt::com_addref_safe(s);
-            std::vector<tt::IUnknown *> drain;
+            tt::CallRefs sref;
+            if (s && tt::com_addref_safe(s))
+                sref.hold(s, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+            else
+                s = nullptr;
+            bool need_drain = false;
             {
                 tt::NoStop ns;
                 tt::UnwindLock l(w_->core_.lock);
                 reader_guard.end();
                 drain_guard.end();
-                if (!--w_->sink_readers_) drain.swap(w_->sink_retired_);
+                need_drain = (!--w_->sink_readers_) && !w_->sink_retired_.empty();
             }
-            if (!drain.empty()) {
-                tt::CallRefs rels;
-                for (tt::IUnknown *r : drain)
-                    if (r) rels.hold(r, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
-            }
-            if (!tt_poke(pp, s)) { if (s) tt::com_release_safe(s); return E_POINTER; }
+            if (need_drain) sink_retired_drain_undo(w_);
+            if (!tt_poke(pp, s)) return E_POINTER;
+            if (s) sref.give(s);
             return S_OK;
         }
         HRESULT WINAPI AddSink(tt::IUnknown *s) override
@@ -6260,26 +6275,51 @@ class Writer final : public IWMWriter_ {
             tt::CallRefs refs;
             { tt::AppCall app; s->AddRef(); }
             refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-            tt::UnwindLock l(w_->core_.lock);
-            if (!tt::try_vec_grow(w_->sinks_, w_->sinks_.size() + 1)) return E_OUTOFMEMORY;
-            w_->sinks_.push_back(s);
-            refs.give(s);
+            bool need_drain = false;
+            {
+                tt::UnwindLock l(w_->core_.lock);
+                if (!tt::try_vec_grow(w_->sinks_, w_->sinks_.size() + 1)) return E_OUTOFMEMORY;
+                w_->sinks_.push_back(s);
+                refs.give(s);
+                need_drain = !w_->sink_readers_ && !w_->sink_retired_.empty();
+            }
+            if (need_drain) sink_retired_drain_undo(w_);
             return S_OK;
         }
         HRESULT WINAPI RemoveSink(tt::IUnknown *s) override
         {
             if (!s) return E_INVALIDARG;
+            WriterPin self_pin(w_);
             tt::IUnknown *removed = nullptr;
             bool retired = false;
+            bool need_drain = false;
             {
                 tt::UnwindLock l(w_->core_.lock);
                 for (auto it = w_->sinks_.begin(); it != w_->sinks_.end(); ++it) {
-                    if (*it == s) { removed = *it; w_->sinks_.erase(it); break; }
+                    if (*it == s) {
+                        if (w_->sink_readers_) {
+                            if (!tt::try_vec_grow(w_->sink_retired_, w_->sink_retired_.size() + 1u))
+                                return E_OUTOFMEMORY;
+                            removed = *it;
+                            w_->sinks_.erase(it);
+                            w_->sink_retired_.push_back(removed);
+                            retired = true;
+                        } else {
+                            removed = *it;
+                            w_->sinks_.erase(it);
+                        }
+                        break;
+                    }
                 }
-                if (removed && w_->sink_readers_) { w_->sink_retired_.push_back(removed); retired = true; }
+                need_drain = !w_->sink_readers_ && !w_->sink_retired_.empty();
             }
-            if (!removed) return E_INVALIDARG;
-            if (!retired) tt::com_release_safe(removed);
+            if (!removed) {
+                if (need_drain) sink_retired_drain_undo(w_);
+                return E_INVALIDARG;
+            }
+            tt::CallRefs rels;
+            if (!retired) rels.hold(removed, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+            if (need_drain) sink_retired_drain_undo(w_);
             return S_OK;
         }
         HRESULT WINAPI WriteStreamSample(WORD snum, QWORD ts, DWORD, QWORD, DWORD flags, INSSBuffer_ *s) override
@@ -6416,10 +6456,41 @@ class Writer final : public IWMWriter_ {
 
 public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    static void destroy_cb(void *x)
+    {
+        auto *self = static_cast<Writer *>(x);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            for (;;) {
+                tt::IUnknown *s = nullptr;
+                tt::ComBoxNode<IWMProfile_> *prof = nullptr;
+                {
+                    tt::UnwindLock l(self->core_.lock);
+                    if (!self->sinks_.empty()) {
+                        s = self->sinks_.back();
+                        self->sinks_.pop_back();
+                    } else if (!self->sink_retired_.empty()) {
+                        s = self->sink_retired_.back();
+                        self->sink_retired_.pop_back();
+                    } else if (self->profile_) {
+                        prof = self->profile_;
+                        self->profile_ = nullptr;
+                    }
+                }
+                if (s) tt::com_release_safe(s);
+                else if (prof) prof->unpin();
+                else break;
+            }
+            cont.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(Writer *p) { destroy_cb(p); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) destroy_cold(this);
         return (ULONG)r;
     }
     bool unpin_if_shared()
@@ -6436,18 +6507,6 @@ public:
 #ifdef TT_HAVE_FFMPEG
         { tt::ScopedLock ml(mux_lock_); free_mux_locked(false, nullptr); }
 #endif
-        std::vector<tt::IUnknown *> old_sinks;
-        tt::ComBoxNode<IWMProfile_> *old_prof = nullptr;
-        {
-            tt::UnwindLock l(core_.lock);
-            old_sinks.swap(sinks_);
-            old_sinks.insert(old_sinks.end(), sink_retired_.begin(), sink_retired_.end());
-            sink_retired_.clear();
-            old_prof = profile_;
-            profile_ = nullptr;
-        }
-        for (tt::IUnknown *s : old_sinks) if (s) tt::com_release_safe(s);
-        if (old_prof) old_prof->unpin();
         pthread_mutex_destroy(&mux_lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -6738,11 +6797,9 @@ public:
         tt::CallRefs sink_refs;
         tt::BoxVec<tt::IUnknown *> sink_snap_b;
         tt::BoxVec<tt::IUnknown *> live_sinks_b;
-        tt::BoxVec<tt::IUnknown *> drain_b;
-        if (!sink_snap_b.v || !live_sinks_b.v || !drain_b.v) return E_OUTOFMEMORY;
+        if (!sink_snap_b.v || !live_sinks_b.v) return E_OUTOFMEMORY;
         auto &sink_snap = *sink_snap_b.v;
         auto &live_sinks = *live_sinks_b.v;
-        auto &drain = *drain_b.v;
         tt::UnwindUndo drain_guard((void *)nullptr, Advanced::sink_retired_drain_undo, /*at_end=*/false);
         tt::UnwindUndo reader_guard((void *)nullptr, Advanced::sink_reader_host_undo, /*at_end=*/true);
         {
@@ -6765,18 +6822,15 @@ public:
                     if (tt::try_vec_grow(live_sinks, live_sinks.size() + 1)) live_sinks.push_back(s);
                 }
             }
+            bool need_drain = false;
             {
                 tt::NoStop ns;
                 tt::UnwindLock l(core_.lock);
                 reader_guard.end();
                 drain_guard.end();
-                if (!--sink_readers_) drain.swap(sink_retired_);
+                need_drain = (!--sink_readers_) && !sink_retired_.empty();
             }
-            if (!drain.empty()) {
-                tt::CallRefs rels;
-                for (tt::IUnknown *r : drain)
-                    if (r) rels.hold(r, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
-            }
+            if (need_drain) Advanced::sink_retired_drain_undo(this);
         }
         bool io_err = false;
 #ifdef TT_HAVE_FFMPEG
@@ -7051,8 +7105,9 @@ static void wmv_raise_av(ULONG_PTR write, ULONG_PTR addr)
 static WINAPI HRESULT tt_WMCreateSyncReader(tt::IUnknown *, DWORD, IWMSyncReader_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) { wmv_raise_av(1, (ULONG_PTR)out); return E_POINTER; }
-    *out = new (std::nothrow) SyncReader;
-    if (!*out) return E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) SyncReader;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IWMSyncReader_ *>(obj))) { obj->Release(); wmv_raise_av(1, (ULONG_PTR)out); return E_POINTER; }
     tt_set_last_error(ERROR_SUCCESS);
     return S_OK;
 }
@@ -7064,7 +7119,7 @@ static WINAPI HRESULT tt_WMCreateReader(tt::IUnknown *, DWORD, IWMReader_ **out)
     if (!st) return E_OUTOFMEMORY;
     AsyncReader *r = new (std::nothrow) AsyncReader(st);
     if (!r) { st->unref(); return E_OUTOFMEMORY; }
-    *out = r;
+    if (!tt_poke(out, static_cast<IWMReader_ *>(r))) { r->Release(); return E_POINTER; }
     tt_set_last_error(ERROR_SUCCESS);
     return S_OK;
 }
@@ -7072,20 +7127,26 @@ static WINAPI HRESULT tt_WMCreateReaderPriv(IWMReader_ **out) { return tt_WMCrea
 static WINAPI HRESULT tt_WMCreateProfileManager(IWMProfileManager_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new (std::nothrow) ProfileManager;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    auto *obj = new (std::nothrow) ProfileManager;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IWMProfileManager_ *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateEditor(IWMMetadataEditor_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = new (std::nothrow) Editor;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) Editor;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IWMMetadataEditor_ *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateWriter(tt::IUnknown *, IWMWriter_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) { wmv_raise_av(1, (ULONG_PTR)out); return E_POINTER; }
-    *out = new (std::nothrow) Writer;
-    if (!*out) return E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) Writer;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IWMWriter_ *>(obj))) { obj->Release(); wmv_raise_av(1, (ULONG_PTR)out); return E_POINTER; }
     tt_set_last_error(ERROR_SUCCESS);
     return S_OK;
 }
@@ -7093,26 +7154,34 @@ static WINAPI HRESULT tt_WMCreateWriterPriv(IWMWriter_ **out) { return tt_WMCrea
 static WINAPI HRESULT tt_WMCreateIndexer(IWMIndexer_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = new (std::nothrow) Indexer;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) Indexer;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IWMIndexer_ *>(obj))) { obj->Release(); return E_INVALIDARG; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateWriterFileSink(IWMWriterFileSink_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED (Win11 26100) */
-    *out = new (std::nothrow) WriterFileSink;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) WriterFileSink;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IWMWriterFileSink_ *>(obj))) { obj->Release(); return (HRESULT)0x8000FFFFu; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateWriterNetworkSink(IWMWriterNetworkSink_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = new (std::nothrow) WriterNetworkSink;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) WriterNetworkSink;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IWMWriterNetworkSink_ *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateWriterPushSink(IWMWriterPushSink_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = new (std::nothrow) WriterPushSink;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) WriterPushSink;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IWMWriterPushSink_ *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateBackupRestorer(tt::IUnknown *, void **)
 {

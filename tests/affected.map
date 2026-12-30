@@ -23722,3 +23722,19 @@ src/dwrite_layout.cpp                  ^test_h49_p1_tail_abi_uni9_1440\b
 src/etw.cpp                            ^test_h49_p1_tail_abi_uni9_1440\b
 src/user32_internal.h                  ^test_h49_p1_tail_abi_uni9_1440\b
 tests/test_h49_p1_tail_abi_uni9_1440.c ^test_h49_p1_tail_abi_uni9_1440\b
+
+# test_h49_p1_tail_com5_uni9_1440: Bug Hunt 49 Tail Wave A (H49-COM-02/05, H49-AV-06/07, H49-UNI-08, H48-AV-05/06/08, H48-TER-08 #70, H48-DLK-09)
+src/d2d1_list.cpp                     ^test_h49_p1_tail_com5_uni9_1440\b
+src/wmvcore.cpp                       ^test_h49_p1_tail_com5_uni9_1440\b
+src/uia_patterns.inc                  ^test_h49_p1_tail_com5_uni9_1440\b
+src/uiautomation.cpp                  ^test_h49_p1_tail_com5_uni9_1440\b
+src/urlmon.cpp                        ^test_h49_p1_tail_com5_uni9_1440\b
+src/oledrag.cpp                       ^test_h49_p1_tail_com5_uni9_1440\b
+src/p2_launcher_ui_classes.cpp        ^test_h49_p1_tail_com5_uni9_1440\b
+src/propsys.cpp                       ^test_h49_p1_tail_com5_uni9_1440\b
+src/mfsession.cpp                     ^test_h49_p1_tail_com5_uni9_1440\b
+src/mf_ext_asf.cpp                    ^test_h49_p1_tail_com5_uni9_1440\b
+src/mfengine.cpp                      ^test_h49_p1_tail_com5_uni9_1440\b
+src/quartz.cpp                        ^test_h49_p1_tail_com5_uni9_1440\b
+src/com_runtime.cpp                   ^test_h49_p1_tail_com5_uni9_1440\b
+tests/test_h49_p1_tail_com5_uni9_1440.c ^test_h49_p1_tail_com5_uni9_1440\b
