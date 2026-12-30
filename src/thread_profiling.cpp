@@ -11,6 +11,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
+#include "util/try_alloc.h"
 
 #include <new>
 #include <stdio.h>
@@ -83,6 +84,7 @@ void prof_sweep()
         if (g_profs.size() < 256) return;
         for (auto it = g_profs.begin(); it != g_profs.end(); ) {
             if (__atomic_load_n(&it->first->finished, __ATOMIC_ACQUIRE)) {
+                if (!tt::try_vec_grow(dead, dead.size() + 1u)) break;
                 ThreadProf *s = it->second;
                 g_prof_handles.erase(s->h);
                 it = g_profs.erase(it);
@@ -161,6 +163,15 @@ WINAPI NTSTATUS tt_RtlEnableThreadProfiling(HANDLE thread, ULONG flags, ULONG64 
     HANDLE h;
     {
         tt::ScopedLock l(g_prof_lock);
+        size_t b1 = 0, b2 = 0, need = 0;
+        if (!tt::hash_insert_probe_bytes(g_profs, &b1) ||
+            !tt::hash_insert_probe_bytes(g_prof_handles, &b2) ||
+            !tt::checked_add(b1, b2, &need) ||
+            !tt::try_alloc_probe(need)) {
+            l.unlock();
+            prof_unref(s);
+            return ST_NO_MEMORY;
+        }
         if (!prof_own || g_prof_handles.count(prof_own)) {
             HANDLE cand;
             do {
@@ -171,8 +182,8 @@ WINAPI NTSTATUS tt_RtlEnableThreadProfiling(HANDLE thread, ULONG flags, ULONG64 
             prof_own = cand;
         }
         h = s->h = prof_own;
-        g_profs[me] = s;
-        g_prof_handles[h] = s;
+        g_profs.emplace(me, s);
+        g_prof_handles.emplace(h, s);
     }
     /* Windows writes the handle last: with NULL or another bad pointer the call raises (recorded), and the thread stays profiled (recorded for NULL) */
     if (tt_poke(out, h)) return 0;

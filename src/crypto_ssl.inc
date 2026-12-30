@@ -222,11 +222,13 @@ struct SslState {
 };
 SslState &ssl_state() { static SslState s; return s; }
 
-void ssl_register(ssl_obj *o)
+bool ssl_register(ssl_obj *o)
 {
     auto &st = ssl_state();
     tt::ScopedLock lk(st.lock);
+    if (!tt::try_alloc_probe(sizeof(void *) + 64u)) return false;
     st.handles.insert(o);
+    return true;
 }
 void ssl_put(ssl_obj *o)
 {
@@ -388,7 +390,7 @@ static WINAPI LONG tt_SslOpenProvider(ULONG_PTR *ph_prov, const WCHAR *prov_name
     }
     auto *p = new (std::nothrow) ssl_prov();
     if (!p) return NTE_NO_MEMORY__;
-    ssl_register(p);
+    if (!ssl_register(p)) { delete p; return NTE_NO_MEMORY__; }
     *ph_prov = (ULONG_PTR)p;
     return 0;
 }
@@ -703,7 +705,7 @@ static WINAPI LONG tt_SslCreateEphemeralKey(ULONG_PTR h_prov, ULONG_PTR *ph_key,
     k->is_gcm = s ? s->is_gcm : true;
     k->sha384_prf = s ? s->sha384_prf : false;
     k->pkey = pk;
-    ssl_register(k);
+    if (!ssl_register(k)) { delete k; return NTE_NO_MEMORY__; }
     *ph_key = (ULONG_PTR)k;
     return 0;
 }
@@ -729,7 +731,7 @@ static WINAPI LONG tt_SslCreateHandshakeHash(ULONG_PTR h_prov, ULONG_PTR *ph_has
     h->suite = suite;
     h->md = md;
     h->ctx = ctx;
-    ssl_register(h);
+    if (!ssl_register(h)) { delete h; return NTE_NO_MEMORY__; }
     *ph_hash = (ULONG_PTR)h;
     return 0;
 }
@@ -820,7 +822,7 @@ static WINAPI LONG tt_SslCreateClientAuthHash(ULONG_PTR h_prov, ULONG_PTR *ph_ha
     h->suite = suite;
     h->md = md;
     h->ctx = ctx;
-    ssl_register(h);
+    if (!ssl_register(h)) { delete h; return NTE_NO_MEMORY__; }
     *ph_hash = (ULONG_PTR)h;
     return 0;
 }
@@ -872,7 +874,7 @@ static WINAPI LONG tt_SslGeneratePreMasterKey(ULONG_PTR h_prov, ULONG_PTR *ph_pm
     k->sha384_prf = s ? s->sha384_prf : false;
     if (pms.size() <= 4096) k->secret.assign(pms.data(), pms.data() + pms.size());
     else k->big_secret = std::move(pms);
-    ssl_register(k);
+    if (!ssl_register(k)) { delete k; return NTE_NO_MEMORY__; }
     *ph_pmk = (ULONG_PTR)k;
     return 0;
 }
@@ -1028,17 +1030,17 @@ static WINAPI LONG tt_SslGenerateMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, U
     mk->is_gcm = s ? s->is_gcm : true;
     mk->sha384_prf = s ? s->sha384_prf : false;
     mk->secret.assign(master.data(), master.data() + master.size());
+    if (!ssl_register(mk)) { delete mk; return NTE_NO_MEMORY__; }
     if (!ct.empty()) {
         DWORD out_sz = (DWORD)ct.size();
         if (!tt_poke_copy(pb_out, ct.data(), ct.size()) || !tt_poke(pcb_res, out_sz)) {
-            delete mk;
+            ssl_close((ULONG_PTR)mk);
             return NTE_INVALID_PARAMETER__;
         }
     } else if (pcb_res && tt_mem_writable(pcb_res, sizeof(*pcb_res))) {
         DWORD zero = 0;
         tt_poke(pcb_res, zero);
     }
-    ssl_register(mk);
     if (!tt_poke(ph_master, (ULONG_PTR)mk)) {
         ssl_close((ULONG_PTR)mk);
         return NTE_INVALID_PARAMETER__;
@@ -1116,7 +1118,7 @@ static WINAPI LONG tt_SslImportMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, ULO
     mk->is_gcm = s ? s->is_gcm : true;
     mk->sha384_prf = s ? s->sha384_prf : false;
     mk->secret.assign(master.data(), master.data() + master.size());
-    ssl_register(mk);
+    if (!ssl_register(mk)) { delete mk; return NTE_NO_MEMORY__; }
     if (!tt_poke(ph_master, (ULONG_PTR)mk)) {
         ssl_close((ULONG_PTR)mk);
         return NTE_INVALID_PARAMETER__;
@@ -1171,7 +1173,7 @@ static WINAPI LONG tt_SslGenerateSessionKeys(ULONG_PTR h_prov, ULONG_PTR h_maste
         sk->secret.assign(kb.data() + k_off, kb.data() + k_off + key_len);
         if (mac_len) sk->mac_key.assign(kb.data() + m_off, kb.data() + m_off + mac_len);
         sk->iv.assign(kb.data() + i_off, kb.data() + i_off + iv_len);
-        ssl_register(sk);
+        if (!ssl_register(sk)) { delete sk; return nullptr; }
         return sk;
     };
     /* Client writes with client_write_key, reads with server_write_key; server is opposite */
@@ -1259,7 +1261,7 @@ static WINAPI LONG tt_SslImportKey(ULONG_PTR h_prov, ULONG_PTR *ph_key, const WC
             if (!k) { EVP_PKEY_free(pk); return NTE_NO_MEMORY__; }
             k->kind = SSLK_ASYM;
             k->pkey = pk;
-            ssl_register(k);
+            if (!ssl_register(k)) { delete k; return NTE_NO_MEMORY__; }
             *ph_key = (ULONG_PTR)k;
             return 0;
         }
@@ -1285,7 +1287,7 @@ static WINAPI LONG tt_SslImportKey(ULONG_PTR h_prov, ULONG_PTR *ph_key, const WC
             k->sha384_prf = s ? s->sha384_prf : false;
             k->iv.assign(pb_blob + off_iv, pb_blob + moff);
             if (moff < cb_blob) k->mac_key.assign(pb_blob + moff, pb_blob + cb_blob);
-            ssl_register(k);
+            if (!ssl_register(k)) { delete k; return NTE_NO_MEMORY__; }
             *ph_key = (ULONG_PTR)k;
             return 0;
         }

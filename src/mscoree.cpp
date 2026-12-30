@@ -14,6 +14,7 @@
  * wins over the builtin. Without the framework there is no .NET 2.0/3.5 runtime either (open).
  */
 #include "titania.h"
+#include "util/try_alloc.h"
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -202,7 +203,11 @@ static WINAPI LONG tt__CorValidateImage(void **image_base, const WCHAR *file)
     }
     {
         tt::ScopedLock lk(g_cor_images_lock);
-        g_cor_images.insert(base);
+        if (g_cor_images.find(base) == g_cor_images.end()) {
+            if (!tt::try_hash_insert_probe(g_cor_images))
+                return (LONG)0x8007000E; /* E_OUTOFMEMORY */
+            g_cor_images.insert(base);
+        }
     }
     return 0;
 }

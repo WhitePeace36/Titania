@@ -20,6 +20,7 @@
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -165,51 +166,52 @@ void wake_reaper(WinUsbAsync *a)
     }
 }
 
-void complete_done_locked(WinUsbAsync *a)
+void complete_op_unlocked(WinUsbAsync *a, WinUsbOp *op)
 {
-    if (a->done.empty()) return;
-    std::vector<WinUsbOp *> v;
-    v.swap(a->done);
+    DWORD st = 0;
+    DWORD win_err = 0;
+    ULONG bytes = 0;
+    if (op->cancelled) {
+        st = 0xC0000120u; /* STATUS_CANCELLED */
+        win_err = 995u; /* ERROR_OPERATION_ABORTED */
+    } else if (op->timed_out && op->urb.status != 0) {
+        st = 0xC00000B5u; /* STATUS_IO_TIMEOUT */
+        win_err = 121u; /* ERROR_SEM_TIMEOUT */
+    } else if (op->urb.status == 0) {
+        int act = op->urb.actual_length;
+        if (act < 0) act = 0;
+        bytes = (ULONG)std::min<uint64_t>((uint64_t)act, (uint64_t)op->guest_len);
+        if (op->is_in && bytes > 0) {
+            size_t off = op->is_ctrl ? 8 : 0;
+            if (off + bytes > op->data_len) bytes = op->data_len > off ? (ULONG)(op->data_len - off) : 0;
+            if (bytes > 0 && (!op->data || !tt_poke_copy(op->guest_buf, op->data.get() + off, bytes))) {
+                st = 0xC0000005u;
+                win_err = ERROR_NOACCESS;
+                bytes = 0;
+            }
+        }
+    } else {
+        int ue = op->urb.status < 0 ? -op->urb.status : op->urb.status;
+        win_err = tt_errno_to_win(ue);
+        if (ue == ENOENT || ue == ECONNRESET) st = 0xC0000120u;
+        else if (ue == ETIMEDOUT) st = 0xC00000B5u;
+        else if (ue == ENODEV || ue == ESHUTDOWN) st = 0xC000009Du;
+        else st = 0xC0000001u;
+    }
+    if (op->sync) {
+        op->sync->win_err = win_err;
+        op->sync->bytes = bytes;
+    } else {
+        tt_overlapped_complete(a->dev_obj, op->ov, st, bytes, false);
+    }
+}
+
+void complete_vec_locked(WinUsbAsync *a, std::vector<WinUsbOp *> &v)
+{
+    if (v.empty()) return;
     a->completing.begin();
     pthread_mutex_unlock(&a->mu);
-    for (WinUsbOp *op : v) {
-        DWORD st = 0;
-        DWORD win_err = 0;
-        ULONG bytes = 0;
-        if (op->cancelled) {
-            st = 0xC0000120u; /* STATUS_CANCELLED */
-            win_err = 995u; /* ERROR_OPERATION_ABORTED */
-        } else if (op->timed_out && op->urb.status != 0) {
-            st = 0xC00000B5u; /* STATUS_IO_TIMEOUT */
-            win_err = 121u; /* ERROR_SEM_TIMEOUT */
-        } else if (op->urb.status == 0) {
-            int act = op->urb.actual_length;
-            if (act < 0) act = 0;
-            bytes = (ULONG)std::min<uint64_t>((uint64_t)act, (uint64_t)op->guest_len);
-            if (op->is_in && bytes > 0) {
-                size_t off = op->is_ctrl ? 8 : 0;
-                if (off + bytes > op->data_len) bytes = op->data_len > off ? (ULONG)(op->data_len - off) : 0;
-                if (bytes > 0 && (!op->data || !tt_poke_copy(op->guest_buf, op->data.get() + off, bytes))) {
-                    st = 0xC0000005u;
-                    win_err = ERROR_NOACCESS;
-                    bytes = 0;
-                }
-            }
-        } else {
-            int ue = op->urb.status < 0 ? -op->urb.status : op->urb.status;
-            win_err = tt_errno_to_win(ue);
-            if (ue == ENOENT || ue == ECONNRESET) st = 0xC0000120u;
-            else if (ue == ETIMEDOUT) st = 0xC00000B5u;
-            else if (ue == ENODEV || ue == ESHUTDOWN) st = 0xC000009Du;
-            else st = 0xC0000001u;
-        }
-        if (op->sync) {
-            op->sync->win_err = win_err;
-            op->sync->bytes = bytes;
-        } else {
-            tt_overlapped_complete(a->dev_obj, op->ov, st, bytes, false);
-        }
-    }
+    for (WinUsbOp *op : v) complete_op_unlocked(a, op);
     pthread_mutex_lock(&a->mu);
     for (WinUsbOp *op : v) {
         if (op->sync) op->sync->done = true;
@@ -217,6 +219,26 @@ void complete_done_locked(WinUsbAsync *a)
     }
     a->completing.end(&a->cv);
     pthread_cond_broadcast(&a->cv);
+}
+
+void complete_one_locked(WinUsbAsync *a, WinUsbOp *op)
+{
+    a->completing.begin();
+    pthread_mutex_unlock(&a->mu);
+    complete_op_unlocked(a, op);
+    pthread_mutex_lock(&a->mu);
+    if (op->sync) op->sync->done = true;
+    delete op;
+    a->completing.end(&a->cv);
+    pthread_cond_broadcast(&a->cv);
+}
+
+void complete_done_locked(WinUsbAsync *a)
+{
+    if (a->done.empty()) return;
+    std::vector<WinUsbOp *> v;
+    v.swap(a->done);
+    complete_vec_locked(a, v);
 }
 
 void *winusb_reaper(void *arg)
@@ -270,7 +292,10 @@ void *winusb_reaper(void *arg)
                         if (a->ops[i] == hit) {
                             a->ops[i] = a->ops.back();
                             a->ops.pop_back();
-                            a->done.push_back(hit);
+                            if (tt::try_vec_grow(a->done, a->done.size() + 1u))
+                                a->done.push_back(hit);
+                            else
+                                complete_one_locked(a, hit);
                             break;
                         }
                     }
@@ -278,11 +303,10 @@ void *winusb_reaper(void *arg)
                 }
                 int e = errno;
                 if (e == ENODEV || e == ESHUTDOWN || e == EBADF) {
-                    for (WinUsbOp *op : a->ops) {
-                        op->urb.status = -e;
-                        a->done.push_back(op);
-                    }
-                    a->ops.clear();
+                    std::vector<WinUsbOp *> failed;
+                    failed.swap(a->ops);
+                    for (WinUsbOp *op : failed) op->urb.status = -e;
+                    complete_vec_locked(a, failed);
                 }
                 break;
             }
@@ -321,7 +345,9 @@ bool cancel_async_ops(WinUsbAsync *a, uint64_t iface_filter, int pipe_filter, vo
     };
     bool any = false;
     tt::ScopedLock lk(a->mu);
-    if (mark_closed && iface_filter) a->closed_ifaces.insert(iface_filter);
+    if (mark_closed && iface_filter &&
+        (a->closed_ifaces.count(iface_filter) || tt::try_hash_insert_probe(a->closed_ifaces)))
+        a->closed_ifaces.insert(iface_filter);
     for (WinUsbOp *op : a->ops) {
         if (!matches(op)) continue;
         any = true;
@@ -442,7 +468,7 @@ BOOL submit_sync_interrupt(void *iface, UCHAR pipe_id, bool is_in, UCHAR *buf, U
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
-        if (!start_reaper_locked(async.get())) {
+        if (!start_reaper_locked(async.get()) || !tt::try_vec_grow(async->ops, async->ops.size() + 1u)) {
             lk.unlock();
             delete op;
             tt_object_release(pin);
@@ -572,7 +598,7 @@ BOOL submit_async(void *iface, UCHAR pipe_id, bool is_in, bool is_ctrl, const WI
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    if (!start_reaper_locked(async.get())) {
+    if (!start_reaper_locked(async.get()) || !tt::try_vec_grow(async->ops, async->ops.size() + 1u)) {
         pthread_mutex_unlock(&async->mu);
         delete op;
         tt_object_release(pin);
@@ -609,7 +635,7 @@ BOOL submit_async(void *iface, UCHAR pipe_id, bool is_in, bool is_ctrl, const WI
     return FALSE;
 }
 
-void parse_pipes_for_alt(const std::vector<uint8_t> &config_desc, UCHAR iface_number, UCHAR alt_setting,
+bool parse_pipes_for_alt(const std::vector<uint8_t> &config_desc, UCHAR iface_number, UCHAR alt_setting,
                          std::vector<WINUSB_PIPE_INFORMATION> &pipes_out)
 {
     pipes_out.clear();
@@ -628,10 +654,12 @@ void parse_pipes_for_alt(const std::vector<uint8_t> &config_desc, UCHAR iface_nu
             memcpy(&mps, p + 4, 2);
             pi.MaximumPacketSize = (USHORT)(mps & 0x07FFu);
             pi.Interval = p[6];
+            if (!tt::try_vec_grow(pipes_out, pipes_out.size() + 1u)) return false;
             pipes_out.push_back(pi);
         }
         p += p[0];
     }
+    return true;
 }
 
 void parse_usb_descriptors(WinUsbInterface &ui, const std::vector<uint8_t> &raw)
@@ -759,11 +787,16 @@ HANDLE tt_winusb_open(const char *path, DWORD access, DWORD flags)
     o->u.file.fd = fd;
     o->u.file.path = strdup(path);
     o->u.file.overlapped = (flags & 0x40000000u /* FILE_FLAG_OVERLAPPED */) != 0;
+    bool tracked = false;
     {
         tt::ScopedLock lk(g_winusb_lock);
-        g_winusb_devs[o] = WinUsbDev{ vid, pid, bus, devnum, std::move(syspath), std::move(product) };
-        __atomic_add_fetch(&tt_winusb_dev_count, 1u, __ATOMIC_RELEASE);
+        if (g_winusb_devs.find(o) != g_winusb_devs.end() || tt::try_hash_insert_probe(g_winusb_devs)) {
+            g_winusb_devs[o] = WinUsbDev{ vid, pid, bus, devnum, std::move(syspath), std::move(product) };
+            __atomic_add_fetch(&tt_winusb_dev_count, 1u, __ATOMIC_RELEASE);
+            tracked = true;
+        }
     }
+    if (!tracked) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     tt_set_last_error(0);
@@ -789,7 +822,9 @@ void tt_winusb_thread_gone(tt_thread *t)
     {
         tt::ScopedLock lk(g_winusb_lock);
         for (auto &kv : g_winusb_devs) {
-            if (kv.second.async) snap.push_back(kv.second.async);
+            if (!kv.second.async) continue;
+            if (!tt::try_vec_grow(snap, snap.size() + 1u)) break;
+            snap.push_back(kv.second.async);
         }
     }
     for (auto &async : snap) cancel_async_ops(async.get(), 0, -1, nullptr, t);
@@ -834,11 +869,28 @@ static WINAPI BOOL tt_WinUsb_Initialize(HANDLE dev, void **iface)
         return FALSE;
     }
     WinUsbDev wdev;
-    bool found = false;
+    bool found = false, oom = false;
     {
         tt::ScopedLock lk(g_winusb_lock);
         auto it = g_winusb_devs.find(o.get());
-        if (it != g_winusb_devs.end()) { wdev = it->second; found = true; }
+        if (it != g_winusb_devs.end()) {
+            if (!tt::try_str_reserve(wdev.syspath, it->second.syspath.size()) ||
+                !tt::try_str_reserve(wdev.product, it->second.product.size())) {
+                oom = true;
+            } else {
+                wdev.vid = it->second.vid;
+                wdev.pid = it->second.pid;
+                wdev.bus = it->second.bus;
+                wdev.devnum = it->second.devnum;
+                wdev.syspath = it->second.syspath;
+                wdev.product = it->second.product;
+                found = true;
+            }
+        }
+    }
+    if (oom) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
     if (!found) {
         /* Not a WinUSB device: its driver rejects WinUSB's requests */
@@ -888,9 +940,22 @@ static WINAPI BOOL tt_WinUsb_Initialize(HANDLE dev, void **iface)
     }
     ui->dev_obj = o.get();
     void *key = ui.get();
+    bool inserted = false;
     {
         tt::ScopedLock lk(g_winusb_lock);
-        g_winusb_ifaces[key] = std::move(ui);
+        if (g_winusb_ifaces.find(key) != g_winusb_ifaces.end() || tt::try_hash_insert_probe(g_winusb_ifaces)) {
+            g_winusb_ifaces[key] = std::move(ui);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        if (ui->claimed && ui->fd >= 0) {
+            unsigned int ifnum = ui->iface_number;
+            (void)usbfs_ioctl(ui->fd, USBDEVFS_RELEASEINTERFACE, &ifnum);
+        }
+        tt_object_release(ui->dev_obj);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
     *iface = key;
     return TRUE;
@@ -975,7 +1040,10 @@ static WINAPI BOOL tt_WinUsb_GetDescriptor(void *iface, UCHAR desc_type, UCHAR i
         else if (desc_type == 2 /* USB_CONFIGURATION_DESCRIPTOR_TYPE */) src = &obj->config_desc;
         if (!src || src->empty()) { tt_set_last_error(ERR_GEN_FAILURE); return FALSE; }
         ULONG copy_len = (ULONG)std::min<size_t>(buf_len, src->size());
-        if (copy_len) staged.assign(src->begin(), src->begin() + copy_len);
+        if (copy_len) {
+            if (!tt::try_vec_grow(staged, copy_len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            staged.assign(src->begin(), src->begin() + copy_len);
+        }
     }
     ULONG copy_len = (ULONG)staged.size();
     if (copy_len && !tt_poke_copy(buf, staged.data(), copy_len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -1055,8 +1123,13 @@ static WINAPI BOOL tt_WinUsb_SetCurrentAlternateSetting(void *iface, UCHAR setti
             ifnum = obj->iface_number;
             pin = obj->dev_obj;
         } else {
+            std::vector<WINUSB_PIPE_INFORMATION> new_pipes;
+            if (!parse_pipes_for_alt(obj->config_desc, obj->iface_number, setting, new_pipes)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
             obj->alt_setting = setting;
-            parse_pipes_for_alt(obj->config_desc, obj->iface_number, setting, obj->pipes);
+            obj->pipes.swap(new_pipes);
             return TRUE;
         }
     }
@@ -1069,8 +1142,13 @@ static WINAPI BOOL tt_WinUsb_SetCurrentAlternateSetting(void *iface, UCHAR setti
         tt::ScopedLock lk(g_winusb_lock);
         WinUsbInterface *obj = find_iface_locked(iface);
         if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        std::vector<WINUSB_PIPE_INFORMATION> new_pipes;
+        if (!parse_pipes_for_alt(obj->config_desc, obj->iface_number, setting, new_pipes)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         obj->alt_setting = setting;
-        parse_pipes_for_alt(obj->config_desc, obj->iface_number, setting, obj->pipes);
+        obj->pipes.swap(new_pipes);
     }
     return TRUE;
 }
@@ -1111,7 +1189,10 @@ static WINAPI BOOL tt_WinUsb_QueryPipe(void *iface, UCHAR alt_setting, UCHAR pip
             staged = obj->pipes[pipe_index];
         } else {
             std::vector<WINUSB_PIPE_INFORMATION> alt_pipes;
-            parse_pipes_for_alt(obj->config_desc, obj->iface_number, alt_setting, alt_pipes);
+            if (!parse_pipes_for_alt(obj->config_desc, obj->iface_number, alt_setting, alt_pipes)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
             if (pipe_index >= alt_pipes.size()) {
                 tt_set_last_error(ERR_NO_MORE_ITEMS);
                 return FALSE;
@@ -1135,11 +1216,23 @@ static WINAPI BOOL tt_WinUsb_SetPipePolicy(void *iface, UCHAR pipe_id, ULONG pol
     }
     uint8_t staged[64];
     if (!tt_peek_copy(staged, val, val_len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    std::vector<uint8_t> v;
+    if (!tt::try_vec_grow(v, val_len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    v.assign(staged, staged + val_len);
     tt::ScopedLock lk(g_winusb_lock);
     WinUsbInterface *obj = find_iface_locked(iface);
     if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     uint64_t key = ((uint64_t)pipe_id << 32) | policy_type;
-    obj->pipe_policies[key].assign(staged, staged + val_len);
+    auto it = obj->pipe_policies.find(key);
+    if (it != obj->pipe_policies.end()) {
+        it->second.swap(v);
+    } else {
+        if (!tt::try_hash_insert_probe(obj->pipe_policies)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        obj->pipe_policies.emplace(key, std::move(v));
+    }
     return TRUE;
 }
 
@@ -1166,7 +1259,11 @@ static WINAPI BOOL tt_WinUsb_GetPipePolicy(void *iface, UCHAR pipe_id, ULONG pol
         if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         uint64_t key = ((uint64_t)pipe_id << 32) | policy_type;
         auto it = obj->pipe_policies.find(key);
-        if (it != obj->pipe_policies.end()) { data = it->second; has_data = true; }
+        if (it != obj->pipe_policies.end()) {
+            if (!tt::try_vec_grow(data, it->second.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            data = it->second;
+            has_data = true;
+        }
     }
     ULONG need = has_data ? (ULONG)data.size() : (ULONG)sizeof(ULONG);
     if (!val || cap < need) {
@@ -1405,10 +1502,22 @@ static WINAPI BOOL tt_WinUsb_SetPowerPolicy(void *iface, ULONG policy_type, ULON
     }
     uint8_t staged[64];
     if (!tt_peek_copy(staged, val, val_len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    std::vector<uint8_t> v;
+    if (!tt::try_vec_grow(v, val_len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    v.assign(staged, staged + val_len);
     tt::ScopedLock lk(g_winusb_lock);
     WinUsbInterface *obj = find_iface_locked(iface);
     if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    obj->power_policies[policy_type].assign(staged, staged + val_len);
+    auto it = obj->power_policies.find(policy_type);
+    if (it != obj->power_policies.end()) {
+        it->second.swap(v);
+    } else {
+        if (!tt::try_hash_insert_probe(obj->power_policies)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        obj->power_policies.emplace(policy_type, std::move(v));
+    }
     return TRUE;
 }
 
@@ -1434,7 +1543,11 @@ static WINAPI BOOL tt_WinUsb_GetPowerPolicy(void *iface, ULONG policy_type, ULON
         WinUsbInterface *obj = find_iface_locked(iface);
         if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         auto it = obj->power_policies.find(policy_type);
-        if (it != obj->power_policies.end()) { data = it->second; has_data = true; }
+        if (it != obj->power_policies.end()) {
+            if (!tt::try_vec_grow(data, it->second.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            data = it->second;
+            has_data = true;
+        }
     }
     ULONG need = has_data ? (ULONG)data.size()
                  : (policy_type == 0x81 ? (ULONG)sizeof(UCHAR) : (ULONG)sizeof(ULONG));

@@ -116,15 +116,43 @@ WCHAR ss_upcase(WCHAR c)
     return r <= 0xFFFF ? (WCHAR)r : c;
 }
 WCHAR upcase(WCHAR c) { return tt_upcase16(c); }
-/* the lookup key: type and upper-cased target name, as UTF-8 */
-std::string key_of(DWORD type, const wstr &target)
+bool try_str_append(std::string &s, const char *p, size_t n)
 {
-    wstr up(target.size());
+    size_t tot = 0;
+    if (!tt::checked_add(s.size(), n, &tot) || !tt::try_str_reserve(s, tot)) return false;
+    s.append(p, n);
+    return true;
+}
+bool try_str_append(std::string &s, const char *p) { return try_str_append(s, p, strlen(p)); }
+bool try_str_append(std::string &s, const std::string &o) { return try_str_append(s, o.data(), o.size()); }
+bool try_str_assign(std::string &s, const char *p, size_t n)
+{
+    s.clear();
+    return try_str_append(s, p, n);
+}
+bool try_str_assign(std::string &s, const char *p) { return try_str_assign(s, p, strlen(p)); }
+/* the lookup key: type and upper-cased target name, as UTF-8 */
+bool key_of(DWORD type, const wstr &target, std::string *out)
+{
+    wstr up;
+    if (!tt::try_vec_grow(up, target.size())) return false;
+    up.resize(target.size());
     for (size_t i = 0; i < target.size(); i++) up[i] = upcase(target[i]);
-    char *u = tt_w2u(up.data(), (int)up.size());
-    std::string k = std::to_string(type) + ":" + (u ? u : "");
+    char *u = up.empty() ? nullptr : tt_w2u(up.data(), (int)up.size());
+    if (!up.empty() && !u) return false;
+    char pfx[24];
+    int pn = snprintf(pfx, sizeof pfx, "%u:", (unsigned)type);
+    size_t ulen = u ? strlen(u) : 0;
+    size_t tot = 0;
+    out->clear();
+    if (pn < 0 || !tt::checked_add((size_t)pn, ulen, &tot) || !tt::try_str_reserve(*out, tot)) {
+        free(u);
+        return false;
+    }
+    out->append(pfx, (size_t)pn);
+    if (ulen) out->append(u, ulen);
     free(u);
-    return k;
+    return true;
 }
 bool target_eq(const wstr &a, const wstr &b)
 {
@@ -133,40 +161,51 @@ bool target_eq(const wstr &a, const wstr &b)
     return true;
 }
 
-std::string ss_key(const std::string &key)
+bool ss_key(const std::string &key, std::string *out)
 {
-    std::string r;
+    out->clear();
+    if (key.empty()) return true;
     WCHAR *w = tt_u2w(key.c_str(), -1);
-    for (WCHAR *p = w; p && *p; p++) *p = ss_upcase(*p);
-    if (char *u = w ? tt_w2u(w, -1) : NULL) { r = u; free(u); }
+    if (!w) return false;
+    for (WCHAR *p = w; *p; p++) *p = ss_upcase(*p);
+    char *u = tt_w2u(w, -1);
     free(w);
-    return r;
+    if (!u) return false;
+    bool ok = try_str_assign(*out, u);
+    free(u);
+    return ok;
 }
 
 /* serialisation: u32 fields, strings as u32 unit count (0xFFFFFFFF: NULL) + UTF-16LE units */
-void put32(std::string &o, uint32_t v) { o.append((const char *)&v, 4); }
-void put64(std::string &o, uint64_t v) { o.append((const char *)&v, 8); }
-void putw(std::string &o, const wstr &s) { put32(o, (uint32_t)s.size()); o.append((const char *)s.data(), s.size() * 2); }
-void puto(std::string &o, const ostr &s) { if (!s.set) put32(o, 0xFFFFFFFFu); else putw(o, s.s); }
-void putb(std::string &o, const std::string &b) { put32(o, (uint32_t)b.size()); o += b; }
-std::string serialize(const cred_rec &r)
+bool put32(tt::TryBuf &o, uint32_t v) { return o.append(&v, 4); }
+bool put64(tt::TryBuf &o, uint64_t v) { return o.append(&v, 8); }
+bool putw(tt::TryBuf &o, const wstr &s)
 {
-    std::string o;
-    put32(o, r.flags); put32(o, r.type); put32(o, r.persist); put64(o, r.written);
-    putw(o, r.target); puto(o, r.comment); puto(o, r.alias); puto(o, r.user); putb(o, r.blob);
-    put32(o, (uint32_t)r.attrs.size());
-    for (const cred_attr &a : r.attrs) { putw(o, a.keyword); put32(o, a.flags); putb(o, a.value); }
-    return o;
+    size_t bytes = 0;
+    return tt::checked_mul(s.size(), (size_t)2, &bytes) && put32(o, (uint32_t)s.size()) && o.append(s.data(), bytes);
+}
+bool puto(tt::TryBuf &o, const ostr &s) { return !s.set ? put32(o, 0xFFFFFFFFu) : putw(o, s.s); }
+bool putb(tt::TryBuf &o, const std::string &b) { return put32(o, (uint32_t)b.size()) && o.append(b.data(), b.size()); }
+bool serialize(const cred_rec &r, tt::TryBuf &o)
+{
+    o.clear();
+    if (!put32(o, r.flags) || !put32(o, r.type) || !put32(o, r.persist) || !put64(o, r.written) ||
+        !putw(o, r.target) || !puto(o, r.comment) || !puto(o, r.alias) || !puto(o, r.user) || !putb(o, r.blob) ||
+        !put32(o, (uint32_t)r.attrs.size()))
+        return false;
+    for (const cred_attr &a : r.attrs)
+        if (!putw(o, a.keyword) || !put32(o, a.flags) || !putb(o, a.value)) return false;
+    return true;
 }
 struct reader {
-    const char *p; size_t n; bool ok = true;
+    const char *p; size_t n; bool ok = true; bool oom = false;
     bool need(size_t k) { if (!ok || n < k) { ok = false; return false; } return true; }
     uint32_t u32() { uint32_t v = 0; if (need(4)) { memcpy(&v, p, 4); p += 4; n -= 4; } return v; }
     uint64_t u64() { uint64_t v = 0; if (need(8)) { memcpy(&v, p, 8); p += 8; n -= 8; } return v; }
     bool w(wstr *s, uint32_t len) {
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || !need(bytes)) { ok = false; return false; }
-        if (!tt::try_vec_grow(*s, len)) { ok = false; return false; }
+        if (!tt::try_vec_grow(*s, len)) { ok = false; oom = true; return false; }
         s->resize(len);
         if (bytes) memcpy(s->data(), p, bytes);
         p += bytes; n -= bytes;
@@ -177,20 +216,22 @@ struct reader {
     std::string b() {
         uint32_t len = u32(); std::string s;
         if (need(len)) {
-            if (!tt::try_str_reserve(s, len)) { ok = false; return s; }
+            if (!tt::try_str_reserve(s, len)) { ok = false; oom = true; return s; }
             s.assign(p, len); p += len; n -= len;
         }
         return s;
     }
 };
-bool deserialize(const char *p, size_t n, cred_rec *r)
+bool deserialize(const char *p, size_t n, cred_rec *r, bool *oom = nullptr)
 {
     reader rd{p, n};
     r->flags = rd.u32(); r->type = rd.u32(); r->persist = rd.u32(); r->written = rd.u64();
     r->target = rd.ws(); r->comment = rd.os(); r->alias = rd.os(); r->user = rd.os(); r->blob = rd.b();
     uint32_t na = rd.u32();
-    if (na > CRED_MAX_ATTRIBUTES) return false;
-    for (uint32_t i = 0; i < na && rd.ok; i++) { cred_attr a; a.keyword = rd.ws(); a.flags = rd.u32(); a.value = rd.b(); r->attrs.push_back(a); }
+    if (na > CRED_MAX_ATTRIBUTES) { if (oom && rd.oom) *oom = true; return false; }
+    if (!tt::try_vec_grow(r->attrs, na)) { if (oom) *oom = true; return false; }
+    for (uint32_t i = 0; i < na && rd.ok; i++) { cred_attr a; a.keyword = rd.ws(); a.flags = rd.u32(); a.value = rd.b(); r->attrs.push_back(std::move(a)); }
+    if (oom && rd.oom) *oom = true;
     return rd.ok;
 }
 
@@ -203,9 +244,17 @@ void file_set_aside(const std::string &path, const char *why)
 {
     char stamp[32]; time_t now = time(NULL); struct tm tm;
     strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", localtime_r(&now, &tm));
-    std::string bad = path + ".bad-" + stamp;
+    std::string bad;
+    auto build_bad = [&](int suffix) -> bool {
+        bad.clear();
+        char suf[24] = {};
+        if (suffix > 0) snprintf(suf, sizeof suf, "-%d", suffix);
+        return try_str_append(bad, path) && try_str_append(bad, ".bad-") &&
+               try_str_append(bad, stamp) && (!suffix || try_str_append(bad, suf));
+    };
+    if (!build_bad(0)) { bad.clear(); errno = ENOMEM; }
     bool hard_links = true;
-    for (int n = 1; n < 100; n++) {
+    for (int n = 1; n < 100 && !bad.empty(); n++) {
         if (hard_links) {
             if (!link(path.c_str(), bad.c_str())) { unlink(path.c_str()); break; }   /* (never over an earlier copy) */
             if (errno != EEXIST) hard_links = false;
@@ -215,16 +264,22 @@ void file_set_aside(const std::string &path, const char *why)
             if (errno == EINVAL && !rename(path.c_str(), bad.c_str())) break;
             if (errno != EEXIST) { bad.clear(); break; }
         }
-        bad = path + ".bad-" + stamp + "-" + std::to_string(n);
+        if (!build_bad(n)) { bad.clear(); errno = ENOMEM; break; }
     }
     if (bad.empty() || !access(path.c_str(), F_OK)) {
         /* cannot set it aside: leave it alone; writes then fail instead of destroying it. Said once per file (L8) */
         int e = errno;
         static std::vector<std::string> told;
         static pthread_mutex_t told_lock = PTHREAD_MUTEX_INITIALIZER;
-        tt::ScopedLock g(told_lock);
-        for (const std::string &t : told) if (t == path) return;
-        told.push_back(path);
+        std::string copy;
+        bool have_copy = tt::try_str_reserve(copy, path.size());
+        if (have_copy) copy = path;
+        {
+            tt::ScopedLock g(told_lock);
+            for (const std::string &t : told) if (t == path) return;
+            if (have_copy && tt::try_vec_grow(told, told.size() + 1u))
+                told.push_back(std::move(copy));
+        }
         fprintf(stderr, "titania: credentials: %s %s and cannot be moved aside (%s); it is left as it is\n", path.c_str(), why, strerror(e));
         return;
     }
@@ -233,17 +288,21 @@ void file_set_aside(const std::string &path, const char *why)
 }
 /* file: "TTCR" | nonce[12] | tag[16] | AES-256-GCM(u32 count, {u32 len, record}...), header authenticated.
  * false: the store cannot be used (no key, or an unreadable file that could not be set aside) */
-bool file_load(const std::string &path, std::vector<cred_rec> *out)
+bool file_load(const std::string &path, std::vector<cred_rec> *out, bool *oom = nullptr)
 {
     out->clear();
+    if (oom) *oom = false;
     int fd = tt_open_regular_ro(path.c_str());
     if (fd < 0) return errno == ENOENT;
-    std::string data; std::vector<char> buf(65536); ssize_t k;
+    tt::TryBuf data;
+    std::unique_ptr<char[]> buf(new (std::nothrow) char[65536]);
+    if (!buf) { close(fd); if (oom) *oom = true; return false; }
+    ssize_t k = 0;
     for (;;) {
-        k = read(fd, buf.data(), buf.size());
+        k = read(fd, buf.get(), 65536);
         if (k < 0 && errno == EINTR) continue;
         if (k <= 0) break;
-        data.append(buf.data(), (size_t)k);
+        if (!data.append(buf.get(), (size_t)k)) { close(fd); if (oom) *oom = true; return false; }
     }
     close(fd);
     if (k < 0) return false;   /* (not a damaged store to set aside) */
@@ -251,17 +310,18 @@ bool file_load(const std::string &path, std::vector<cred_rec> *out)
     if (data.size() < 32 || memcmp(data.data(), "TTCR", 4)) { file_set_aside(path, "is not a credential store"); return access(path.c_str(), F_OK) != 0; }
     const unsigned char *nonce = (const unsigned char *)data.data() + 4, *tag = nonce + 12, *ct = tag + 16;
     size_t clen = data.size() - 32;
-    std::string plain(clen, '\0');
+    tt::TryBuf plain;
+    if (!plain.resize(clen)) { if (oom) *oom = true; return false; }
     auto decrypt = [&](const unsigned char *key) {
         EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, l2 = 0;
-        int ok = EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_DecryptUpdate(c, NULL, &l, (const unsigned char *)data.data(), 4) &&
+        int ok = c && EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_DecryptUpdate(c, NULL, &l, (const unsigned char *)data.data(), 4) &&
                  EVP_DecryptUpdate(c, (unsigned char *)plain.data(), &l, ct, (int)clen) &&
                  EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, (void *)tag) && EVP_DecryptFinal_ex(c, (unsigned char *)plain.data() + l, &l2);
         EVP_CIPHER_CTX_free(c);
         return ok;
     };
     unsigned char key[32], fresh[32];
-    if (!tt_dpapi_key(key)) return false;
+    if (!tt_dpapi_key(key)) { if (plain.size()) OPENSSL_cleanse(plain.data(), plain.size()); return false; }
     int ok = decrypt(key);
     /* L7: our key may be stale (dpapi.key replaced while we ran, and the store rewritten with the new one): read it
      * again before calling the store unreadable, or two processes set each other's stores aside in turn */
@@ -269,46 +329,79 @@ bool file_load(const std::string &path, std::vector<cred_rec> *out)
     OPENSSL_cleanse(key, sizeof key); OPENSSL_cleanse(fresh, sizeof fresh);
     /* not ours (a file from an earlier prefix at the same place, a lost dpapi.key, or damaged): set aside, start over,
      * as an unreadable store must not make every later CredWrite fail */
-    if (!ok) { file_set_aside(path, "does not decrypt with this prefix's key (dpapi.key)"); return access(path.c_str(), F_OK) != 0; }
+    if (!ok) { if (plain.size()) OPENSSL_cleanse(plain.data(), plain.size()); file_set_aside(path, "does not decrypt with this prefix's key (dpapi.key)"); return access(path.c_str(), F_OK) != 0; }
     reader rd{plain.data(), plain.size()};
     uint32_t count = rd.u32();
+    bool loaded_ok = true;
     for (uint32_t i = 0; i < count && rd.ok; i++) {
         uint32_t len = rd.u32();
         if (!rd.need(len)) break;
         cred_rec r;
-        if (deserialize(rd.p, len, &r)) out->push_back(r);
+        bool d_oom = false;
+        if (deserialize(rd.p, len, &r, &d_oom)) {
+            if (!tt::try_vec_grow(*out, out->size() + 1u)) {
+                OPENSSL_cleanse(r.blob.data(), r.blob.size());
+                loaded_ok = false;
+                if (oom) *oom = true;
+                break;
+            }
+            out->push_back(std::move(r));
+        } else if (d_oom) {
+            OPENSSL_cleanse(r.blob.data(), r.blob.size());
+            loaded_ok = false;
+            if (oom) *oom = true;
+            break;
+        }
         rd.p += len; rd.n -= len;
     }
-    OPENSSL_cleanse(plain.data(), plain.size());
-    return true;
+    if (plain.size()) OPENSSL_cleanse(plain.data(), plain.size());
+    if (!loaded_ok) {
+        for (cred_rec &x : *out) OPENSSL_cleanse(x.blob.data(), x.blob.size());
+        out->clear();
+    }
+    return loaded_ok;
 }
 bool rand_bytes(void *buf, size_t len)
 {
     return tt_getrandom_full(buf, len);
 }
-bool file_save(const std::string &path, const std::vector<cred_rec> &recs)
+bool file_save(const std::string &path, const std::vector<cred_rec> &recs, const cred_rec *extra = nullptr)
 {
-    std::string plain;
-    put32(plain, (uint32_t)recs.size());
+    tt::TryBuf plain, s;
+    auto cleanse_plain = [&]() {
+        if (s.size()) OPENSSL_cleanse(s.data(), s.size());
+        if (plain.size()) OPENSSL_cleanse(plain.data(), plain.size());
+    };
+    auto append_rec = [&](const cred_rec &r) -> bool {
+        if (!serialize(r, s) || !put32(plain, (uint32_t)s.size()) || !plain.append(s.data(), s.size())) {
+            if (s.size()) OPENSSL_cleanse(s.data(), s.size());
+            return false;
+        }
+        if (s.size()) OPENSSL_cleanse(s.data(), s.size());
+        return true;
+    };
+    if (!put32(plain, (uint32_t)(recs.size() + (extra ? 1u : 0u)))) return false;
     for (const cred_rec &r : recs) {
-        std::string s = serialize(r);
-        put32(plain, (uint32_t)s.size());
-        plain += s;
-        OPENSSL_cleanse(s.data(), s.size());
+        if (!append_rec(r)) { cleanse_plain(); return false; }
     }
+    if (extra && !append_rec(*extra)) { cleanse_plain(); return false; }
     unsigned char key[32];
-    if (!tt_dpapi_key(key)) { OPENSSL_cleanse(plain.data(), plain.size()); return false; }
-    std::string out(32 + plain.size(), '\0');
+    if (!tt_dpapi_key(key)) { cleanse_plain(); return false; }
+    size_t out_sz = 0;
+    tt::TryBuf out;
+    if (!tt::checked_add((size_t)32, plain.size(), &out_sz) || !out.resize(out_sz)) {
+        OPENSSL_cleanse(key, sizeof key); cleanse_plain(); return false;
+    }
     memcpy(out.data(), "TTCR", 4);
     unsigned char *nonce = (unsigned char *)out.data() + 4, *tag = nonce + 12, *ct = tag + 16;
-    if (!rand_bytes(nonce, 12)) { OPENSSL_cleanse(key, sizeof key); OPENSSL_cleanse(plain.data(), plain.size()); return false; }
+    if (!rand_bytes(nonce, 12)) { OPENSSL_cleanse(key, sizeof key); cleanse_plain(); return false; }
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0;
-    int ok = EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_EncryptUpdate(c, NULL, &l, (const unsigned char *)out.data(), 4) &&
+    int ok = c && EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_EncryptUpdate(c, NULL, &l, (const unsigned char *)out.data(), 4) &&
              EVP_EncryptUpdate(c, ct, &l, (const unsigned char *)plain.data(), (int)plain.size()) && EVP_EncryptFinal_ex(c, ct + l, &l) &&
              EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, 16, tag);
     EVP_CIPHER_CTX_free(c);
     OPENSSL_cleanse(key, sizeof key);
-    OPENSSL_cleanse(plain.data(), plain.size());
+    cleanse_plain();
     if (!ok) return false;
     return tt_write_file_atomic(path.c_str(), out.data(), out.size(), 0600, true);
 }
@@ -340,7 +433,9 @@ struct file_lock {
     bool locked = false;
     explicit file_lock(const std::string &path)
     {
-        fd = open_reg_rw_eintr((path + ".lock").c_str(), 0600);
+        tt::TryBuf lp;
+        if (!lp.append(path.data(), path.size()) || !lp.append(".lock", 6)) { fd = -1; err = ENOMEM; return; }
+        fd = open_reg_rw_eintr(lp.data(), 0600);
         if (fd < 0) { err = errno; return; }
         if (tt_flock_lock_ns_for(fd, LOCK_EX, 1000) == 0) locked = true;
         else err = errno;
@@ -348,51 +443,60 @@ struct file_lock {
     ~file_lock() { if (fd >= 0) { if (locked) tt_flock_close_ns(fd); else close(fd); } }
 };
 
-std::string prefix_root()
+bool prefix_root(std::string *out)
 {
     char *rp = realpath(tt_prefix, NULL);
-    std::string s = rp ? rp : tt_prefix;
+    bool ok = try_str_assign(*out, rp ? rp : tt_prefix);
     free(rp);
-    return s;
+    return ok;
 }
-std::string persistent_file() { return std::string(tt_prefix) + "/credentials.dat"; }
-
-std::string session_dir()
+bool persistent_file(std::string *out)
 {
-    std::string dir;
+    return try_str_assign(*out, tt_prefix) && try_str_append(*out, "/credentials.dat");
+}
+
+bool session_dir(std::string *out)
+{
+    out->clear();
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (rt && *rt && tt_safe_parent_dir(rt)) {
-        std::string cand = std::string(rt) + "/titania-cred-" + std::to_string((unsigned)getuid());
-        if (tt_private_dir(cand.c_str()))
-            dir = std::move(cand);
+        char uid_buf[32];
+        snprintf(uid_buf, sizeof uid_buf, "/titania-cred-%u", (unsigned)getuid());
+        std::string cand;
+        if (!try_str_assign(cand, rt) || !try_str_append(cand, uid_buf)) return false;
+        if (tt_private_dir(cand.c_str())) {
+            *out = std::move(cand);
+            return true;
+        }
     }
-    if (dir.empty()) {
-        std::unique_ptr<char[]> t(new (std::nothrow) char[PATH_MAX]);
-        dir = (t && tt_tmp_private_dir("titania", t.get(), PATH_MAX)) ? std::string(t.get()) : "/nonexistent/titania";
-    }
-    return dir;
+    std::unique_ptr<char[]> t(new (std::nothrow) char[PATH_MAX]);
+    const char *fb = (t && tt_tmp_private_dir("titania", t.get(), PATH_MAX)) ? t.get() : "/nonexistent/titania";
+    return try_str_assign(*out, fb);
 }
 
-std::string prefix_hash_hex()
+bool prefix_hash_hex(std::string *out)
 {
-    std::string root = prefix_root();
+    std::string root;
+    if (!prefix_root(&root)) return false;
     uint64_t h = tt_fnv1a_64_seed(root.data(), root.size(), TT_FNV1A_64_LEGACY_OFFSET);
     char b[20];
     snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
-    return b;
+    return try_str_assign(*out, b);
 }
 
-std::string session_file()
+bool session_file(std::string *out)
 {
-    std::string dir = session_dir();
-    std::string ph = prefix_hash_hex();
+    std::string dir, ph;
+    if (!session_dir(&dir) || !prefix_hash_hex(&ph)) return false;
     unsigned char key[32];
     uint64_t kh = TT_FNV1A_64_LEGACY_OFFSET;
     if (tt_dpapi_key(key)) kh = tt_fnv1a_64_update(kh, key, sizeof key);
     OPENSSL_cleanse(key, sizeof key);
     char name[96];
     snprintf(name, sizeof name, "/titania-credentials-%s-%016llx", ph.c_str(), (unsigned long long)kh);
-    return dir + name;
+    if (!try_str_append(dir, name)) return false;
+    *out = std::move(dir);
+    return true;
 }
 
 /* Process-lifetime shared flock on "<session_dir>/titania-cred-<prefix_hash>.alive".
@@ -406,10 +510,14 @@ std::string g_session_alive_prefix;
 void session_alive_init_locked()
 {
     if (!tt_prefix || !*tt_prefix || getenv("TITANIA_SERVICE_LOCKFD") || getenv("TITANIA_SERVICE")) return;
-    std::string ph = prefix_hash_hex();
+    std::string ph;
+    if (!prefix_hash_hex(&ph)) return;
     if (g_session_alive_fd >= 0 && g_session_alive_prefix == ph) return;
-    std::string dir = session_dir();
-    std::string alive = dir + "/titania-cred-" + ph + ".alive";
+    std::string dir, alive;
+    if (!session_dir(&dir)) return;
+    if (!try_str_assign(alive, dir.data(), dir.size()) || !try_str_append(alive, "/titania-cred-") ||
+        !try_str_append(alive, ph) || !try_str_append(alive, ".alive"))
+        return;
     int fd = open_reg_rw_eintr(alive.c_str(), 0600);
     if (fd < 0) return;
     /* A child spawned by CreateProcess (TITANIA_SPAWN_FD / tt_spawn_info) inherits an active
@@ -424,16 +532,22 @@ void session_alive_init_locked()
         do { r = flock(fd, LOCK_EX | LOCK_NB); } while (r < 0 && errno == EINTR);
         if (r == 0) {
             /* Cold prefix start: no other live user process holds LOCK_SH; clear stale session files. */
-            std::string pfx = "titania-credentials-" + ph + "-";
-            if (DIR *d = opendir(dir.c_str())) {
-                while (dirent *de = readdir(d)) {
-                    size_t nl = strlen(de->d_name);
-                    if (nl > pfx.size() && strncmp(de->d_name, pfx.c_str(), pfx.size()) == 0) {
-                        if (nl <= 5 || strcmp(de->d_name + nl - 5, ".lock") != 0)
-                            unlink((dir + "/" + de->d_name).c_str());
+            std::string pfx;
+            if (try_str_assign(pfx, "titania-credentials-") && try_str_append(pfx, ph) && try_str_append(pfx, "-")) {
+                if (DIR *d = opendir(dir.c_str())) {
+                    tt::TryBuf ent;
+                    while (dirent *de = readdir(d)) {
+                        size_t nl = strlen(de->d_name);
+                        if (nl > pfx.size() && strncmp(de->d_name, pfx.c_str(), pfx.size()) == 0) {
+                            if (nl <= 5 || strcmp(de->d_name + nl - 5, ".lock") != 0) {
+                                ent.clear();
+                                if (ent.append(dir.data(), dir.size()) && ent.append("/", 1) && ent.append(de->d_name, nl + 1))
+                                    unlink(ent.data());
+                            }
+                        }
                     }
+                    closedir(d);
                 }
-                closedir(d);
             }
             if (tt_flock_lock_ns_for(fd, LOCK_SH, 1000) != 0) { close(fd); return; }
             tt_nosuspend_leave();
@@ -447,7 +561,7 @@ void session_alive_init_locked()
     }
     if (g_session_alive_fd >= 0) close(g_session_alive_fd);
     g_session_alive_fd = fd;
-    g_session_alive_prefix = ph;
+    g_session_alive_prefix = std::move(ph);
 }
 
 /* ------------------------------------------------------------------ Secret Service (libsecret) */
@@ -508,7 +622,9 @@ int choose_backend()
     bool force_ss = env && !strcmp(env, "secret-service");
     if (env && !strcmp(env, "file")) return backend = BK_FILE;
     const char *bus = getenv("DBUS_SESSION_BUS_ADDRESS"), *rt = getenv("XDG_RUNTIME_DIR");
-    bool have_bus = (bus && *bus) || (rt && *rt && access((std::string(rt) + "/bus").c_str(), F_OK) == 0);
+    tt::TryBuf bus_path;
+    bool have_rt_bus = rt && *rt && bus_path.append(rt, strlen(rt)) && bus_path.append("/bus", 5) && access(bus_path.data(), F_OK) == 0;
+    bool have_bus = (bus && *bus) || have_rt_bus;
     /* without a bus GLib would try X11 autolaunch (dbus-launch): never */
     if (have_bus && ss_load()) {
         GError_ *e = NULL;
@@ -518,21 +634,36 @@ int choose_backend()
         if (e) ss.error_free(e);
     }
     if (force_ss) { tt_log("credentials: TITANIA_CREDENTIALS=secret-service but no Secret Service answers\n"); return backend = BK_UNKNOWN; }
-    TT_TRACE("credentials: file store %s\n", persistent_file().c_str());
+    TT_TRACE("credentials: file store %s/credentials.dat\n", tt_prefix);
     return backend = BK_FILE;
 }
 struct attrs_table {
-    void *h; std::string prefix, key, target;
-    attrs_table() : h(ss.hash_new(ss.str_hash, ss.str_equal)), prefix(prefix_root()) { ss.hash_insert(h, (void *)"prefix", (void *)prefix.c_str()); }
-    ~attrs_table() { ss.hash_unref(h); }
-    void set_key(const std::string &k) { key = ss_key(k); ss.hash_insert(h, (void *)"key", (void *)key.c_str()); }
-    void set_target(const std::string &t) { target = t; ss.hash_insert(h, (void *)"target", (void *)target.c_str()); }
+    void *h = nullptr; std::string prefix, key, target;
+    bool init() {
+        if (!prefix_root(&prefix)) return false;
+        h = ss.hash_new(ss.str_hash, ss.str_equal);
+        if (!h) return false;
+        ss.hash_insert(h, (void *)"prefix", (void *)prefix.c_str());
+        return true;
+    }
+    ~attrs_table() { if (h) ss.hash_unref(h); }
+    bool set_key(const std::string &k) {
+        if (!ss_key(k, &key)) return false;
+        ss.hash_insert(h, (void *)"key", (void *)key.c_str());
+        return true;
+    }
+    bool set_target(const char *t) {
+        if (!try_str_assign(target, t ? t : "")) return false;
+        ss.hash_insert(h, (void *)"target", (void *)target.c_str());
+        return true;
+    }
 };
 /* false: the service failed (not: nothing found) */
-bool ss_list(const std::string *key, std::vector<cred_rec> *out)
+bool ss_list(const std::string *key, std::vector<cred_rec> *out, bool *oom = nullptr)
 {
+    if (oom) *oom = false;
     attrs_table a;
-    if (key) a.set_key(*key);
+    if (!a.init() || (key && !a.set_key(*key))) { if (oom) *oom = true; return false; }
     GError_ *e = NULL;
     GList_ *l = ss.searchv_sync(&schema, a.h, 1 | 2 | 4 /* ALL | UNLOCK | LOAD_SECRETS */, NULL, &e);
     if (e) { ss_error("search", e); if (l) ss.list_free_full(l, ss.object_unref); return false; }
@@ -542,32 +673,60 @@ bool ss_list(const std::string *key, std::vector<cred_rec> *out)
         if (!v) { ss_error("read", e2); continue; }
         size_t n = 0; const char *p = ss.value_get(v, &n);
         cred_rec r;
-        if (p && deserialize(p, n, &r)) out->push_back(r);
+        bool d_oom = false;
+        if (p && deserialize(p, n, &r, &d_oom)) {
+            if (!tt::try_vec_grow(*out, out->size() + 1u)) {
+                OPENSSL_cleanse(r.blob.data(), r.blob.size());
+                ss.value_unref(v);
+                if (l) ss.list_free_full(l, ss.object_unref);
+                for (cred_rec &x : *out) OPENSSL_cleanse(x.blob.data(), x.blob.size());
+                out->clear();
+                if (oom) *oom = true;
+                return false;
+            }
+            out->push_back(std::move(r));
+        } else if (d_oom) {
+            OPENSSL_cleanse(r.blob.data(), r.blob.size());
+            ss.value_unref(v);
+            if (l) ss.list_free_full(l, ss.object_unref);
+            for (cred_rec &x : *out) OPENSSL_cleanse(x.blob.data(), x.blob.size());
+            out->clear();
+            if (oom) *oom = true;
+            return false;
+        }
         ss.value_unref(v);
     }
     if (l) ss.list_free_full(l, ss.object_unref);
     return true;
 }
-bool ss_delete(const std::string &key)
+bool ss_delete(const std::string &key, bool *oom = nullptr)
 {
-    attrs_table a; a.set_key(key);
+    if (oom) *oom = false;
+    attrs_table a;
+    if (!a.init() || !a.set_key(key)) { if (oom) *oom = true; return false; }
     GError_ *e = NULL;
     ss.clearv_sync(&schema, a.h, NULL, &e);
     if (e) { ss_error("delete", e); return false; }
     return true;
 }
-bool ss_store(const cred_rec &r)
+bool ss_store(const cred_rec &r, bool *oom = nullptr)
 {
-    attrs_table a; a.set_key(key_of(r.type, r.target));
-    char *t = tt_w2u(r.target.data(), (int)r.target.size());
-    a.set_target(t ? t : ""); free(t);
-    std::string data = serialize(r);
+    if (oom) *oom = false;
+    attrs_table a;
+    std::string rk;
+    if (!a.init() || !key_of(r.type, r.target, &rk) || !a.set_key(rk)) { if (oom) *oom = true; return false; }
+    char *t = r.target.empty() ? nullptr : tt_w2u(r.target.data(), (int)r.target.size());
+    if ((!r.target.empty() && !t) || !a.set_target(t)) { free(t); if (oom) *oom = true; return false; }
+    free(t);
+    std::string label;
+    if (!try_str_assign(label, "Titania: ") || !try_str_append(label, a.target)) { if (oom) *oom = true; return false; }
+    tt::TryBuf data;
+    if (!serialize(r, data)) { if (data.size()) OPENSSL_cleanse(data.data(), data.size()); if (oom) *oom = true; return false; }
     void *v = ss.value_new(data.data(), (ssize_t)data.size(), "application/octet-stream");
-    std::string label = "Titania: " + a.target;
     GError_ *e = NULL;
-    int ok = ss.storev_binary_sync(&schema, a.h, NULL /* default collection */, label.c_str(), v, NULL, &e);
-    ss.value_unref(v);
-    OPENSSL_cleanse(data.data(), data.size());
+    int ok = v ? ss.storev_binary_sync(&schema, a.h, NULL /* default collection */, label.c_str(), v, NULL, &e) : 0;
+    if (v) ss.value_unref(v);
+    if (data.size()) OPENSSL_cleanse(data.data(), data.size());
     if (!ok) { ss_error("store", e); return false; }
     return true;
 }
@@ -581,37 +740,73 @@ bool store_list(const std::string *key, std::vector<cred_rec> *out, DWORD *err)
     out->clear();
     int b = choose_backend();
     if (b == BK_UNKNOWN) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
-    std::vector<cred_rec> s;
+    std::vector<cred_rec> s, p, q;
+    auto cleanse_all = [&]() {
+        for (std::vector<cred_rec> *cv : { &s, &q, &p, out })
+            for (cred_rec &x : *cv) OPENSSL_cleanse(x.blob.data(), x.blob.size());
+        out->clear();
+    };
     session_alive_init_locked();
-    std::string sf = session_file();
-    { file_lock fl(sf); if (!fl.locked && fl.err == EWOULDBLOCK) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; } if (fl.locked) file_load(sf, &s); }
-    std::string pf = persistent_file();
-    std::vector<cred_rec> p;
-    { file_lock fl(pf); if (!fl.locked && fl.err == EWOULDBLOCK) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; } if (fl.locked) file_load(pf, &p); }   /* also read with the Secret Service: credentials saved before it was available */
-    if (b == BK_SECRET) {
-        std::vector<cred_rec> q;
-        if (!ss_list(key, &q)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
-        p.insert(p.begin(), q.begin(), q.end());
+    std::string sf, pf;
+    if (!session_file(&sf) || !persistent_file(&pf)) { *err = ERROR_OUTOFMEMORY_; return false; }
+    {
+        file_lock fl(sf);
+        if (!fl.locked && fl.err == ENOMEM) { *err = ERROR_OUTOFMEMORY_; return false; }
+        if (!fl.locked && fl.err == EWOULDBLOCK) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
+        bool oom = false;
+        if (fl.locked && !file_load(sf, &s, &oom) && oom) { cleanse_all(); *err = ERROR_OUTOFMEMORY_; return false; }
     }
-    for (std::vector<cred_rec> *v : { &s, &p })
+    {
+        file_lock fl(pf);
+        if (!fl.locked && fl.err == ENOMEM) { cleanse_all(); *err = ERROR_OUTOFMEMORY_; return false; }
+        if (!fl.locked && fl.err == EWOULDBLOCK) { cleanse_all(); *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
+        bool oom = false;
+        if (fl.locked && !file_load(pf, &p, &oom) && oom) { cleanse_all(); *err = ERROR_OUTOFMEMORY_; return false; }   /* also read with the Secret Service: credentials saved before it was available */
+    }
+    if (b == BK_SECRET) {
+        bool oom = false;
+        if (!ss_list(key, &q, &oom)) { cleanse_all(); *err = oom ? ERROR_OUTOFMEMORY_ : ERROR_NO_SUCH_LOGON_SESSION_; return false; }
+    }
+    std::string rk;
+    for (std::vector<cred_rec> *v : { &s, &q, &p })
         for (cred_rec &r : *v) {
-            if (key && key_of(r.type, r.target) != *key) continue;
+            if (key) {
+                if (!key_of(r.type, r.target, &rk)) { cleanse_all(); *err = ERROR_OUTOFMEMORY_; return false; }
+                if (rk != *key) continue;
+            }
             bool dup = false;
             for (const cred_rec &o : *out) if (o.type == r.type && target_eq(o.target, r.target)) { dup = true; break; }
-            if (!dup) out->push_back(r);
+            if (!dup) {
+                if (!tt::try_vec_grow(*out, out->size() + 1u)) {
+                    cleanse_all();
+                    *err = ERROR_OUTOFMEMORY_;
+                    return false;
+                }
+                out->push_back(std::move(r));
+            }
         }
+    for (std::vector<cred_rec> *cv : { &s, &q, &p })
+        for (cred_rec &x : *cv) OPENSSL_cleanse(x.blob.data(), x.blob.size());
     return true;
 }
-bool file_remove(const std::string &path, const std::string &key, bool *found)
+bool file_remove(const std::string &path, const std::string &key, bool *found, bool *oom = nullptr)
 {
+    if (oom) *oom = false;
     file_lock fl(path);
-    if (!fl.locked) return fl.fd < 0 && fl.err == ENOENT;
+    if (!fl.locked) {
+        if (fl.err == ENOMEM) { if (oom) *oom = true; return false; }
+        return fl.fd < 0 && fl.err == ENOENT;
+    }
     std::vector<cred_rec> v;
-    if (!file_load(path, &v)) return false;
+    if (!file_load(path, &v, oom)) return false;
     size_t n = v.size();
-    for (size_t i = v.size(); i-- > 0;) if (key_of(v[i].type, v[i].target) == key) { OPENSSL_cleanse(v[i].blob.data(), v[i].blob.size()); v.erase(v.begin() + (long)i); }
+    std::string vk;
     bool ok = true;
-    if (v.size() != n) {
+    for (size_t i = v.size(); i-- > 0;) {
+        if (!key_of(v[i].type, v[i].target, &vk)) { if (oom) *oom = true; ok = false; break; }
+        if (vk == key) { OPENSSL_cleanse(v[i].blob.data(), v[i].blob.size()); v.erase(v.begin() + (long)i); }
+    }
+    if (ok && v.size() != n) {
         *found = true;
         ok = file_save(path, v);
     }
@@ -623,63 +818,70 @@ bool store_delete(const std::string &key, bool *found, DWORD *err)
     *found = false;
     int b = choose_backend();
     if (b == BK_UNKNOWN) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
+    bool oom = false;
     if (b == BK_SECRET) {
         std::vector<cred_rec> q;
-        if (!ss_list(&key, &q)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
+        if (!ss_list(&key, &q, &oom)) { *err = oom ? ERROR_OUTOFMEMORY_ : ERROR_NO_SUCH_LOGON_SESSION_; return false; }
         bool had = !q.empty();
         for (cred_rec &x : q) OPENSSL_cleanse(x.blob.data(), x.blob.size());
-        if (had) { if (!ss_delete(key)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; } *found = true; }
+        if (had) { if (!ss_delete(key, &oom)) { *err = oom ? ERROR_OUTOFMEMORY_ : ERROR_NO_SUCH_LOGON_SESSION_; return false; } *found = true; }
     }
     session_alive_init_locked();
-    std::string sf = session_file();
-    if (!file_remove(sf, key, found) || !file_remove(persistent_file(), key, found)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
+    std::string sf, pf;
+    if (!session_file(&sf) || !persistent_file(&pf)) { *err = ERROR_OUTOFMEMORY_; return false; }
+    if (!file_remove(sf, key, found, &oom) || !file_remove(pf, key, found, &oom)) { *err = oom ? ERROR_OUTOFMEMORY_ : ERROR_NO_SUCH_LOGON_SESSION_; return false; }
     return true;
 }
 bool store_put(const cred_rec &r, DWORD *err)
 {
     int b = choose_backend();
     if (b == BK_UNKNOWN) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
-    std::string key = key_of(r.type, r.target);
-    bool ok;
+    std::string key;
+    if (!key_of(r.type, r.target, &key)) { *err = ERROR_OUTOFMEMORY_; return false; }
+    bool ok = true, oom = false;
     session_alive_init_locked();
-    std::string sf = session_file();
+    std::string sf, pf;
+    if (!session_file(&sf) || !persistent_file(&pf)) { *err = ERROR_OUTOFMEMORY_; return false; }
     if (r.persist == CRED_PERSIST_SESSION || b == BK_FILE) {
-        std::string dst = r.persist == CRED_PERSIST_SESSION ? sf : persistent_file();
-        std::string other = r.persist == CRED_PERSIST_SESSION ? persistent_file() : sf;
+        const std::string &dst = r.persist == CRED_PERSIST_SESSION ? sf : pf;
+        const std::string &other = r.persist == CRED_PERSIST_SESSION ? pf : sf;
         /* replace+save atomically under one lock so a crash or concurrent reader never sees the credential vanish */
         {
             file_lock fl(dst);
+            if (!fl.locked && fl.err == ENOMEM) { ok = false; oom = true; }
             std::vector<cred_rec> v;
-            ok = fl.locked && file_load(dst, &v);   /* (an unreadable store that stays in place is never overwritten) */
+            if (ok) ok = fl.locked && file_load(dst, &v, &oom);   /* (an unreadable store that stays in place is never overwritten) */
             if (ok) {
-                for (size_t i = v.size(); i-- > 0;)
-                    if (key_of(v[i].type, v[i].target) == key) { OPENSSL_cleanse(v[i].blob.data(), v[i].blob.size()); v.erase(v.begin() + (long)i); }
-                v.push_back(r);
-                ok = file_save(dst, v);
+                std::string vk;
+                for (size_t i = v.size(); i-- > 0;) {
+                    if (!key_of(v[i].type, v[i].target, &vk)) { ok = false; oom = true; break; }
+                    if (vk == key) { OPENSSL_cleanse(v[i].blob.data(), v[i].blob.size()); v.erase(v.begin() + (long)i); }
+                }
+                if (ok) ok = file_save(dst, v, &r);
             }
             for (cred_rec &x : v) OPENSSL_cleanse(x.blob.data(), x.blob.size());
         }
         if (ok) {
             bool found = false;
-            if (!file_remove(other, key, &found)) ok = false;
+            if (!file_remove(other, key, &found, &oom)) ok = false;
             if (ok && b == BK_SECRET) {
                 std::vector<cred_rec> q;
-                if (!ss_list(&key, &q)) ok = false;
+                if (!ss_list(&key, &q, &oom)) ok = false;
                 else {
                     bool had = !q.empty();
                     for (cred_rec &x : q) OPENSSL_cleanse(x.blob.data(), x.blob.size());
-                    if (had && !ss_delete(key)) ok = false;
+                    if (had && !ss_delete(key, &oom)) ok = false;
                 }
             }
         }
     } else {
-        ok = ss_delete(key) && ss_store(r);
+        ok = ss_delete(key, &oom) && ss_store(r, &oom);
         if (ok) {
             bool found = false;
-            if (!file_remove(sf, key, &found) || !file_remove(persistent_file(), key, &found)) ok = false;
+            if (!file_remove(sf, key, &found, &oom) || !file_remove(pf, key, &found, &oom)) ok = false;
         }
     }
-    if (!ok) *err = ERROR_NO_SUCH_LOGON_SESSION_;
+    if (!ok) *err = oom ? ERROR_OUTOFMEMORY_ : ERROR_NO_SUCH_LOGON_SESSION_;
     return ok;
 }
 
@@ -870,14 +1072,19 @@ template <class C> BOOL cred_write(const CREDENTIAL_<C> *in, DWORD flags)
     /* the secret only past every check: each path from here cleanses it */
     if (snap.CredentialBlobSize) r.blob.assign((const char *)snap.CredentialBlob, snap.CredentialBlobSize);
     r.written = now_ft();
+    std::string key;
+    if ((flags & CRED_PRESERVE_CREDENTIAL_BLOB) && !key_of(r.type, r.target, &key)) {
+        OPENSSL_cleanse(r.blob.data(), r.blob.size());
+        tt_set_last_error(ERROR_OUTOFMEMORY_);
+        return FALSE;
+    }
     tt::ScopedLock l(cred_lock);
     DWORD err = 0;
     if (flags & CRED_PRESERVE_CREDENTIAL_BLOB) {
         std::vector<cred_rec> old;
-        std::string key = key_of(r.type, r.target);
         bool listed = store_list(&key, &old, &err);
         OPENSSL_cleanse(r.blob.data(), r.blob.size());   /* the caller's blob gives way to the stored one */
-        r.blob = listed && !old.empty() ? old[0].blob : std::string();
+        r.blob = listed && !old.empty() ? std::move(old[0].blob) : std::string();
         for (cred_rec &x : old) OPENSSL_cleanse(x.blob.data(), x.blob.size());
         if (!listed) { tt_set_last_error(err); return FALSE; }
     }
@@ -898,7 +1105,8 @@ template <class C> BOOL cred_read(const C *target, DWORD type, DWORD flags, CRED
     /* CRED_CACHE_TARGET_INFORMATION (1) is accepted (no target information cache to fill), and so is 0x80 (Win11 26100:
      * a missing target is ERROR_NOT_FOUND with it, not ERROR_INVALID_PARAMETER) */
     if (flags & ~0x81u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string key = key_of(type, in_str(target));
+    std::string key;
+    if (!key_of(type, in_str(target), &key)) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
     std::vector<cred_rec> v; DWORD err = 0;
     {
         tt::ScopedLock l(cred_lock);
@@ -935,7 +1143,8 @@ template <class C> BOOL cred_delete(const C *target, DWORD type, DWORD flags)
     if (!target[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!valid_type(type)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string key = key_of(type, in_str(target));
+    std::string key;
+    if (!key_of(type, in_str(target), &key)) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
     tt::ScopedLock l(cred_lock);
     bool found = false; DWORD err = 0;
     if (!store_delete(key, &found, &err)) { tt_set_last_error(err); return FALSE; }
@@ -1512,8 +1721,11 @@ BOOL cred_rename_u16(const WCHAR *old_target, size_t old_len, const WCHAR *new_t
     }
     wstr old_w(old_target, old_target + old_len);
     wstr new_w(new_target, new_target + new_len);
-    std::string old_key = key_of(type, old_w);
-    std::string new_key = key_of(type, new_w);
+    std::string old_key, new_key;
+    if (!key_of(type, old_w, &old_key) || !key_of(type, new_w, &new_key)) {
+        tt_set_last_error(ERROR_OUTOFMEMORY_);
+        return FALSE;
+    }
 
     tt::ScopedLock l(cred_lock);
     std::vector<cred_rec> existing;

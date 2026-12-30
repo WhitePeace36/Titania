@@ -23618,3 +23618,22 @@ src/kernel32_heap.cpp                 ^test_h49_p0_com1_nextp_1440\b
 src/kernel32_vm.cpp                   ^test_h49_p0_com1_nextp_1440\b
 src/audio.cpp                         ^test_h49_p0_com1_nextp_1440\b
 tests/test_h49_p0_com1_nextp_1440.c   ^test_h49_p0_com1_nextp_1440\b
+
+# test_h49_p1_av6_com4_5_1440: Bug Hunt 49 W6 H49-AV-06 locked STL OOM guards + H49-COM-05 mfdxgi D3D12Staging chained-SEH teardown
+src/winusb.cpp                        ^test_h49_p1_av6_com4_5_1440\b
+src/crypto_capi_rsa.inc               ^test_h49_p1_av6_com4_5_1440\b
+src/mssign32.cpp                      ^test_h49_p1_av6_com4_5_1440\b
+src/video_device_handles.cpp          ^test_h49_p1_av6_com4_5_1440\b
+src/credman.cpp                       ^test_h49_p1_av6_com4_5_1440\b
+src/crypto_ssl.inc                    ^test_h49_p1_av6_com4_5_1440\b
+src/ktm.cpp                           ^test_h49_p1_av6_com4_5_1440\b
+src/mfdxgi.cpp                        ^test_h49_p1_av6_com4_5_1440\b
+src/mm_drivers.cpp                    ^test_h49_p1_av6_com4_5_1440\b
+src/mscoree.cpp                       ^test_h49_p1_av6_com4_5_1440\b
+src/resutils.cpp                      ^test_h49_p1_av6_com4_5_1440\b
+src/shelllink.cpp                     ^test_h49_p1_av6_com4_5_1440\b
+src/shfileinfo.cpp                    ^test_h49_p1_av6_com4_5_1440\b
+src/shlwapi_misc.cpp                  ^test_h49_p1_av6_com4_5_1440\b
+src/thread_profiling.cpp              ^test_h49_p1_av6_com4_5_1440\b
+src/user32_mag_desk_ime_ext.cpp       ^test_h49_p1_av6_com4_5_1440\b
+tests/test_h49_p1_av6_com4_5_1440.c   ^test_h49_p1_av6_com4_5_1440\b

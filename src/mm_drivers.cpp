@@ -22,6 +22,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/mpeg_audio.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "acm.h"
 #ifdef TT_HAVE_FFMPEG
@@ -756,7 +757,8 @@ static MMRESULT_ acm_decode_packet(AcmDrvStream *st)
         size_t out_bytes = 0, new_sz = 0;
         size_t old_sz = st->pending_out.size();
         if (!tt::checked_mul((size_t)max_out, (size_t)st->dst.align, &out_bytes) ||
-            !tt::checked_add(old_sz, out_bytes, &new_sz) || new_sz > 64u * 1024u * 1024u)
+            !tt::checked_add(old_sz, out_bytes, &new_sz) ||
+            !tt::try_vec_grow(st->pending_out, new_sz))
             return MMSYSERR_NOMEM_;
         st->pending_out.resize(new_sz);
         uint8_t *out_ptrs[1] = { st->pending_out.data() + old_sz };
@@ -789,8 +791,9 @@ static MMRESULT_ acm_decode_mp3(AcmDrvStream *st, const BYTE *src, DWORD src_len
         if (*consumed == src_len) break;
         in.erase(in.begin(), in.begin() + (ptrdiff_t)pos);
         pos = 0;
-        size_t n = std::min<size_t>(src_len - *consumed, 4096), at = in.size();
-        in.resize(at + n);
+        size_t n = std::min<size_t>(src_len - *consumed, 4096), at = in.size(), need = 0;
+        if (!tt::checked_add(at, n, &need) || !tt::try_vec_grow(in, need)) return MMSYSERR_NOMEM_;
+        in.resize(need);
         if (!tt_peek_copy(&in[at], src + *consumed, n)) { in.resize(at); return MMSYSERR_INVALPARAM_; }
         *consumed += n;
     }
@@ -1024,10 +1027,15 @@ static MMRESULT_ acm_stream_open(AcmCodecKind k, LPARAM lp1)
     }
 
     DWORD_PTR id = (DWORD_PTR)g_acm_next_id.fetch_add(1, std::memory_order_relaxed);
+    bool tracked = false;
     {
         tt::ScopedLock l(g_acm_drv_mtx);
-        g_acm_streams[id] = std::move(st);
+        if (tt::try_alloc_probe(sizeof(decltype(g_acm_streams)::value_type) + 64u)) {
+            g_acm_streams.emplace(id, std::move(st));
+            tracked = true;
+        }
     }
+    if (!tracked) return MMSYSERR_NOMEM_;
     si.dwDriver = id;
     memcpy(psi, &si, sizeof(si));
     return MMSYSERR_NOERROR_;
@@ -1473,9 +1481,18 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         MMRESULT_ r = open_fn(&hmo, 0, desc.dwCallback, desc.dwInstance, (DWORD)dwParam2);
         if (r != MMSYSERR_NOERROR_) return r;
         DWORD_PTR id = (DWORD_PTR)g_midimap_next_id.fetch_add(1, std::memory_order_relaxed);
+        bool tracked = false;
         {
             tt::ScopedLock l(g_midimap_mtx);
-            g_midimap_handles[id] = MidimapStream{ hmo, desc.hMidi, desc.dwCallback, desc.dwInstance, (DWORD)dwParam2 };
+            if (tt::try_alloc_probe(sizeof(decltype(g_midimap_handles)::value_type) + 64u)) {
+                g_midimap_handles.emplace(id, MidimapStream{ hmo, desc.hMidi, desc.dwCallback, desc.dwInstance, (DWORD)dwParam2 });
+                tracked = true;
+            }
+        }
+        if (!tracked) {
+            auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("midiOutClose");
+            if (close_fn) close_fn(hmo);
+            return MMSYSERR_NOMEM_;
         }
         memcpy((void *)dwUser, &id, sizeof(id));
         return MMSYSERR_NOERROR_;
@@ -1672,9 +1689,18 @@ static DWORD WINAPI tt_wavemap_wodMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         MMRESULT_ r = open_fn(query ? nullptr : &hwo, WAVE_MAPPER_, desc.lpFormat, desc.dwCallback, desc.dwInstance, (DWORD)dwParam2);
         if (r != MMSYSERR_NOERROR_ || query) return r;
         DWORD_PTR id = (DWORD_PTR)g_wavemap_next_id.fetch_add(1, std::memory_order_relaxed);
+        bool tracked = false;
         {
             tt::ScopedLock l(g_wavemap_mtx);
-            g_wavemap_out[id] = hwo;
+            if (tt::try_alloc_probe(sizeof(decltype(g_wavemap_out)::value_type) + 64u)) {
+                g_wavemap_out.emplace(id, hwo);
+                tracked = true;
+            }
+        }
+        if (!tracked) {
+            auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveOutClose");
+            if (close_fn) close_fn(hwo);
+            return MMSYSERR_NOMEM_;
         }
         memcpy((void *)dwUser, &id, sizeof(id));
         return MMSYSERR_NOERROR_;
@@ -1799,9 +1825,18 @@ static DWORD WINAPI tt_wavemap_widMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         MMRESULT_ r = open_fn(query ? nullptr : &hwi, WAVE_MAPPER_, desc.lpFormat, desc.dwCallback, desc.dwInstance, (DWORD)dwParam2);
         if (r != MMSYSERR_NOERROR_ || query) return r;
         DWORD_PTR id = (DWORD_PTR)g_wavemap_next_id.fetch_add(1, std::memory_order_relaxed);
+        bool tracked = false;
         {
             tt::ScopedLock l(g_wavemap_mtx);
-            g_wavemap_in[id] = hwi;
+            if (tt::try_alloc_probe(sizeof(decltype(g_wavemap_in)::value_type) + 64u)) {
+                g_wavemap_in.emplace(id, hwi);
+                tracked = true;
+            }
+        }
+        if (!tracked) {
+            auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveInClose");
+            if (close_fn) close_fn(hwi);
+            return MMSYSERR_NOMEM_;
         }
         memcpy((void *)dwUser, &id, sizeof(id));
         return MMSYSERR_NOERROR_;
@@ -2000,10 +2035,15 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         MciAudioInst inst = {};
         inst.kind = kind;
         inst.dev_id = dev_id;
+        bool tracked = false;
         {
             tt::ScopedLock l(g_mci_audio_mtx);
-            g_mci_audio_insts[id] = inst;
+            if (tt::try_alloc_probe(sizeof(decltype(g_mci_audio_insts)::value_type) + 64u)) {
+                g_mci_audio_insts.emplace(id, inst);
+                tracked = true;
+            }
         }
+        if (!tracked) return 0;
         return (LRESULT)id;
     }
     case DRV_CLOSE_: {
@@ -2298,6 +2338,11 @@ static HRESULT WINAPI dmport_DownloadInstrument(EmulatedDMusicPort *self, void *
             auto *di = new (std::nothrow) EmulatedDownloadedInst();
             if (!di) return E_OUTOFMEMORY;
             di->vtbl = k_dmdown_vtbl;
+            if (!tt::try_vec_grow(self->downloaded, self->downloaded.size() + 1u)) {
+                l.unlock();
+                delete di;
+                return E_OUTOFMEMORY;
+            }
             self->downloaded.push_back({ pInst, di, 1 });
             dmdown_AddRef(di);
             ret = di;

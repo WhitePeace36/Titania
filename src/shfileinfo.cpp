@@ -308,7 +308,7 @@ int sys_index(const ustr &file, int index, LoadedMod *mod, UINT res = 32512 /* I
                 int is = ImageList_ReplaceIcon_(sys.small, -1, s ? s : stock);
                 if (is >= 0) {
                     int il = ImageList_ReplaceIcon_(sys.large, -1, g ? g : stock);
-                    if (il == is) {
+                    if (il == is && tt::try_hash_insert_probe(sys.key_map)) {
                         sys.key_map.emplace(std::move(key), is);
                         i = is;
                     } else {

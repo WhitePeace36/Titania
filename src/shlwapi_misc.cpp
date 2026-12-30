@@ -171,9 +171,19 @@ static WINAPI void *tt_SHLockShared(HANDLE m, DWORD pid)
     K32(CloseHandle, BOOL, HANDLE)(local);
     if (!h) return nullptr;
     void *user_ptr = (void *)(h + 1);
+    bool tracked = false;
     {
         tt::ScopedLock l(g_sh_views_lock);
-        g_sh_locked_views.insert(user_ptr);
+        if (g_sh_locked_views.find(user_ptr) != g_sh_locked_views.end() ||
+            tt::try_hash_insert_probe(g_sh_locked_views)) {
+            g_sh_locked_views.insert(user_ptr);
+            tracked = true;
+        }
+    }
+    if (!tracked) {
+        K32(UnmapViewOfFile, BOOL, const void *)(h);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
     return user_ptr;
 }

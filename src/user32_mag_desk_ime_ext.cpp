@@ -523,12 +523,10 @@ static void prune_tsf_dead_threads(void)
         tt::ScopedLock l(g_u32_ime_lock);
         size_t n = g_tsf_aware_threads.size();
         if (n <= g_tsf_prune_limit) return;
-        size_t bytes = 0;
-        if (!tt::checked_mul(n, sizeof(uint64_t), &bytes) || !tt::try_alloc_probe(bytes)) {
+        if (!tt::try_vec_grow(snap, n)) {
             g_tsf_prune_limit = next_prune_limit(n);
             return;
         }
-        snap.reserve(n);
         snap.assign(g_tsf_aware_threads.begin(), g_tsf_aware_threads.end());
     }
     size_t w = 0;
@@ -861,11 +859,16 @@ static WINAPI BOOL tt_SetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    if (!tt::try_alloc_probe((size_t)cbSize)) {
+    std::vector<BYTE> copy;
+    if (!tt::try_vec_grow(copy, (size_t)cbSize)) {
         tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    std::vector<BYTE> copy((const BYTE *)pBuffer, (const BYTE *)pBuffer + (size_t)cbSize);
+    copy.resize((size_t)cbSize);
+    if (!tt_peek_copy(copy.data(), pBuffer, (size_t)cbSize)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     if (dwInfoType == MAG_CTX_COLOREFFECT_) {
         MAGCOLOREFFECT_U32_ eff{};
         memcpy(&eff, copy.data(), sizeof(eff));
@@ -881,12 +884,31 @@ static WINAPI BOOL tt_SetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
             return FALSE;
         }
         prune_mag_dead_windows_locked();
-        auto &slot = g_mag_lens_ctx[w];
-        if (slot.find(dwInfoType) == slot.end() && !tt::try_alloc_probe(64)) {
-            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
-            return FALSE;
+        auto wit = g_mag_lens_ctx.find(w);
+        if (wit == g_mag_lens_ctx.end()) {
+            std::unordered_map<DWORD, std::vector<BYTE>> empty_inner;
+            size_t b_outer = 0, b_inner = 0, need = 0;
+            if (!tt::hash_insert_probe_bytes(g_mag_lens_ctx, &b_outer) ||
+                !tt::hash_insert_probe_bytes(empty_inner, &b_inner) ||
+                !tt::checked_add(b_outer, b_inner, &need) ||
+                !tt::try_alloc_probe(need)) {
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            wit = g_mag_lens_ctx.emplace(w, std::move(empty_inner)).first;
+            wit->second.emplace(dwInfoType, std::move(copy));
+        } else {
+            auto iit = wit->second.find(dwInfoType);
+            if (iit != wit->second.end()) {
+                iit->second = std::move(copy);
+            } else {
+                if (!tt::try_hash_insert_probe(wit->second)) {
+                    tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                wit->second.emplace(dwInfoType, std::move(copy));
+            }
         }
-        slot[dwInfoType] = std::move(copy);
     }
     return TRUE;
 }
@@ -947,8 +969,20 @@ static WINAPI BOOL tt_SetMirrorRendering(HWND hwnd, BOOL fMirror)
             return FALSE;
         }
         prune_mag_dead_windows_locked();
-        if (fMirror) g_mirror_rendering[w] = TRUE;
-        else g_mirror_rendering.erase(w);
+        if (fMirror) {
+            auto it = g_mirror_rendering.find(w);
+            if (it != g_mirror_rendering.end()) {
+                it->second = TRUE;
+            } else {
+                if (!tt::try_hash_insert_probe(g_mirror_rendering)) {
+                    tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                g_mirror_rendering.emplace(w, TRUE);
+            }
+        } else {
+            g_mirror_rendering.erase(w);
+        }
     }
     return TRUE;
 }
@@ -1006,9 +1040,19 @@ static WINAPI BOOL tt_BuildReasonArray(REASONDATA_U32_ *pData, BOOL bForUI, BOOL
         tracked_items.push_back((void *)item);
     }
 
+    bool tracked = false;
     {
         tt::ScopedLock l(g_u32_shutdown_lock);
-        g_reason_allocs[(void *)arr] = std::move(tracked_items);
+        if (tt::try_hash_insert_probe(g_reason_allocs)) {
+            g_reason_allocs.emplace((void *)arr, std::move(tracked_items));
+            tracked = true;
+        }
+    }
+    if (!tracked) {
+        for (void *prev : tracked_items) tt_LocalFree(prev);
+        tt_LocalFree(arr);
+        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
 
     REASONDATA_U32_ out_data{};
@@ -1336,8 +1380,12 @@ static bool get_desktop_id_internal(HANDLE hDesktop, ULONG_PTR *pDesktopId)
         if (it != g_desktop_ids.end()) {
             id = it->second;
         } else {
+            if (!tt::try_hash_insert_probe(g_desktop_ids)) {
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return false;
+            }
             id = g_next_desktop_id++;
-            g_desktop_ids[name] = id;
+            g_desktop_ids.emplace(std::move(name), id);
         }
     }
     memcpy(pDesktopId, &id, sizeof(id));
@@ -1420,7 +1468,11 @@ static WINAPI BOOL tt_LockWindowStation(HANDLE hWinSta)
         if (it != g_winsta_lock_counts.end()) {
             it->second++;
         } else {
-            g_winsta_lock_counts[ws_name] = 1u;
+            if (!tt::try_hash_insert_probe(g_winsta_lock_counts)) {
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_winsta_lock_counts.emplace(std::move(ws_name), 1u);
         }
     }
     return TRUE;
@@ -1853,8 +1905,18 @@ static WINAPI BOOL tt_IMPSetIMEW(HWND hWnd, const IMEPROW_U32_ *lpIme)
             return FALSE;
         }
         prune_ime_dead_windows_locked();
-        if (w) g_window_ime_profiles[w] = in;
-        else g_default_ime = in;
+        if (w) {
+            auto it = g_window_ime_profiles.find(w);
+            if (it != g_window_ime_profiles.end()) {
+                it->second = in;
+            } else {
+                if (!tt::try_hash_insert_probe(g_window_ime_profiles)) {
+                    tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                g_window_ime_profiles.emplace(w, in);
+            }
+        } else g_default_ime = in;
     }
     return TRUE;
 }
@@ -1888,8 +1950,18 @@ static WINAPI BOOL tt_IMPSetIMEA(HWND hWnd, const IMEPROA_U32_ *lpIme)
             return FALSE;
         }
         prune_ime_dead_windows_locked();
-        if (w) g_window_ime_profiles[w] = inw;
-        else g_default_ime = inw;
+        if (w) {
+            auto it = g_window_ime_profiles.find(w);
+            if (it != g_window_ime_profiles.end()) {
+                it->second = inw;
+            } else {
+                if (!tt::try_hash_insert_probe(g_window_ime_profiles)) {
+                    tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                g_window_ime_profiles.emplace(w, inw);
+            }
+        } else g_default_ime = inw;
     }
     return TRUE;
 }
@@ -2021,7 +2093,13 @@ static WINAPI BOOL tt_MakeThreadTSFEventAware(DWORD dwThreadId)
     prune_tsf_dead_threads();
     {
         tt::ScopedLock l(g_u32_ime_lock);
-        g_tsf_aware_threads.insert(ser);
+        if (g_tsf_aware_threads.find(ser) == g_tsf_aware_threads.end()) {
+            if (!tt::try_hash_insert_probe(g_tsf_aware_threads)) {
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_tsf_aware_threads.insert(ser);
+        }
     }
     return TRUE;
 }

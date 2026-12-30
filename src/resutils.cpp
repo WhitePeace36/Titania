@@ -526,9 +526,17 @@ static WINAPI DWORD tt_ClusWorkerCreate(CLUS_WORKER_ *lpWorker, PWORKER_START_RO
     static void *s_;
     auto ct = (ct_t)tt_cached_builtin(&s_, "kernel32", "CreateThread");
     if (!ct) { free(ctx); return ERROR_NOT_SUPPORTED; }
+    bool tracked = false;
     {
         tt::ScopedLock lk(g_worker_ctx_lock);
-        g_worker_ctxs.insert(ctx);
+        if (tt::try_alloc_probe(sizeof(WorkerStartCtx *) + 64u)) {
+            g_worker_ctxs.insert(ctx);
+            tracked = true;
+        }
+    }
+    if (!tracked) {
+        free(ctx);
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
     DWORD tid = 0;
     HANDLE h = ct(nullptr, 0, clus_worker_trampoline, ctx, 0, &tid);

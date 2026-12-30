@@ -200,18 +200,23 @@ static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD
     o->handles = 1;
 
     /* Register BEFORE publishing handle to guest (H1) */
+    DWORD reg_err = 0;
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
-        if (!reg_insert_locked(reg.txs, id, o)) {
-            o->handles = 0;
-            o->u.custom.destroy = nullptr;
-            o->u.custom.data = nullptr;
-            delete t;
-            tt_object_release(o);
-            tt_set_last_error(KTM_ERR_ALREADY_EXISTS);
-            return INVALID_HANDLE_VALUE;
-        }
+        if (reg.txs.find(guid_key(id)) == reg.txs.end() && !tt::try_hash_insert_probe(reg.txs))
+            reg_err = ERROR_NOT_ENOUGH_MEMORY;
+        else if (!reg_insert_locked(reg.txs, id, o))
+            reg_err = KTM_ERR_ALREADY_EXISTS;
+    }
+    if (reg_err) {
+        o->handles = 0;
+        o->u.custom.destroy = nullptr;
+        o->u.custom.data = nullptr;
+        delete t;
+        tt_object_release(o);
+        tt_set_last_error(reg_err);
+        return INVALID_HANDLE_VALUE;
     }
     HANDLE h = tt_handle_alloc_counted(o, tt_ktm::TX_ALL_ACCESS, tt_sa_inherit(sa_p), true);
     if (!h) {
@@ -262,6 +267,19 @@ static WINAPI BOOL tt_CommitTransaction(HANDLE h)
         tt::ScopedLock lk(reg.mu);
         if (t->state == 1) { tt_set_last_error(KTM_ERR_TRANSACTION_ALREADY_COMMITTED); return FALSE; }
         if (t->state == 2) { tt_set_last_error(KTM_ERR_TRANSACTION_ALREADY_ABORTED); return FALSE; }
+        size_t nnotifs = 0;
+        for (const auto &kv : reg.enlists) {
+            tt_object *eo = kv.second;
+            if (!eo || __atomic_load_n(&eo->refs, __ATOMIC_ACQUIRE) <= 0) continue;
+            auto *es = (enlist_state *)eo->u.custom.data;
+            if (!es || !tt_ktm::guid_eq(es->tx_id, t->id)) continue;
+            if (es->mask & (tt_ktm::NOTIFY_PREPREPARE | tt_ktm::NOTIFY_PREPARE | tt_ktm::NOTIFY_COMMIT))
+                nnotifs++;
+        }
+        if (nnotifs && !tt::try_vec_grow(pending_notifs, nnotifs)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         t->state = 1;
         tx_id = t->id;
         staged = std::move(t->staged_files);
@@ -356,7 +374,13 @@ static WINAPI BOOL tt_GetTransactionInformation(HANDLE h, DWORD *outcome, DWORD 
         iso_val = t->iso;
         isof_val = t->isof;
         to_val = t->timeout;
-        if (desc && n) desc_copy = t->desc;
+        if (desc && n) {
+            if (!tt::try_str_reserve(desc_copy, t->desc.size())) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            desc_copy = t->desc;
+        }
     }
     if (outcome) *outcome = st_val == 1 ? 2 : st_val == 2 ? 3 : 1;
     if (iso) *iso = iso_val;
@@ -440,10 +464,23 @@ static WINAPI HANDLE tt_CreateTransactionManager(void *sa, LPWSTR log_file_name,
     o->u.custom.destroy = tm_destroy;
     if (sa_p) tt_object_created(o, sa_p);   /* its descriptor, before it can be found */
     o->handles = 1;
+    bool inserted = false;
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
-        reg_insert_locked(reg.tms, m->id, o);
+        if (reg.tms.find(guid_key(m->id)) != reg.tms.end() || tt::try_hash_insert_probe(reg.tms)) {
+            reg_insert_locked(reg.tms, m->id, o);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        o->handles = 0;
+        o->u.custom.destroy = nullptr;
+        o->u.custom.data = nullptr;
+        delete m;
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
     }
     HANDLE h = tt_handle_alloc_counted(o, tt_ktm::TM_ALL_ACCESS, tt_sa_inherit(sa_p), true);
     if (!h) {
@@ -657,18 +694,23 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
     if (sa_p) tt_object_created(o, sa_p);   /* its descriptor, before it can be found */
     o->u.custom.last_close = tt_ktm::rm_last_close;
     o->handles = 1;
+    DWORD reg_err = 0;
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
-        if (!reg_insert_locked(reg.rms, id, o)) {
-            o->handles = 0;
-            o->u.custom.destroy = nullptr;
-            o->u.custom.data = nullptr;
-            delete r;
-            tt_object_release(o);
-            tt_set_last_error(KTM_ERR_ALREADY_EXISTS);
-            return INVALID_HANDLE_VALUE;
-        }
+        if (reg.rms.find(guid_key(id)) == reg.rms.end() && !tt::try_hash_insert_probe(reg.rms))
+            reg_err = ERROR_NOT_ENOUGH_MEMORY;
+        else if (!reg_insert_locked(reg.rms, id, o))
+            reg_err = KTM_ERR_ALREADY_EXISTS;
+    }
+    if (reg_err) {
+        o->handles = 0;
+        o->u.custom.destroy = nullptr;
+        o->u.custom.data = nullptr;
+        delete r;
+        tt_object_release(o);
+        tt_set_last_error(reg_err);
+        return INVALID_HANDLE_VALUE;
     }
     HANDLE h = tt_handle_alloc_counted(o, tt_ktm::RM_ALL_ACCESS, tt_sa_inherit(sa_p), true);
     if (!h) {
@@ -955,10 +997,23 @@ static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_h
     o->u.custom.destroy = enlist_destroy;
     if (sa_p) tt_object_created(o, sa_p);   /* its descriptor, before it can be found */
     o->handles = 1;
+    bool inserted = false;
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
-        reg_insert_locked(reg.enlists, e->id, o);
+        if (reg.enlists.find(guid_key(e->id)) != reg.enlists.end() || tt::try_hash_insert_probe(reg.enlists)) {
+            reg_insert_locked(reg.enlists, e->id, o);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        o->handles = 0;
+        o->u.custom.destroy = nullptr;
+        o->u.custom.data = nullptr;
+        delete e;
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
     }
     HANDLE h = tt_handle_alloc_counted(o, tt_ktm::EN_ALL_ACCESS, tt_sa_inherit(sa_p), true);
     if (!h) {

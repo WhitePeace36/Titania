@@ -203,8 +203,18 @@ void *alloc_tracked_local(size_t n)
 {
     void *p = tt_LocalAlloc(0x0040 /* LPTR */, n ? n : 1u);
     if (!p) return nullptr;
-    tt::ScopedLock l(g_sign_lock);
-    g_owned_local_ptrs.insert(p);
+    bool tracked = false;
+    {
+        tt::ScopedLock l(g_sign_lock);
+        if (tt::try_hash_insert_probe(g_owned_local_ptrs)) {
+            g_owned_local_ptrs.insert(p);
+            tracked = true;
+        }
+    }
+    if (!tracked) {
+        tt_LocalFree(p);
+        return nullptr;
+    }
     return p;
 }
 
@@ -1854,9 +1864,19 @@ static WINAPI HRESULT tt_SignerSignEx(
         ctx->cbSize = sizeof(SIGNER_CONTEXT_);
         ctx->cbBlob = (DWORD)pkcs7.size();
         ctx->pbBlob = blob;
+        bool tracked = false;
         {
             tt::ScopedLock l(g_sign_lock);
-            g_signer_contexts.insert(ctx);
+            if (tt::try_hash_insert_probe(g_signer_contexts)) {
+                g_signer_contexts.insert(ctx);
+                tracked = true;
+            }
+        }
+        if (!tracked) {
+            tt_heap_free(blob);
+            tt_heap_free(ctx);
+            cleanup_handle(); cleanup_prov(); cleanup_certs();
+            return E_OUTOFMEMORY_;
         }
         if (!tt_poke(ppSignerContext, ctx)) {
             bool erased = false;

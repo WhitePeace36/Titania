@@ -19,7 +19,6 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
-#include "util/locked_copy.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/file_save.h"
@@ -397,8 +396,11 @@ public:
         tt_wstr p, path_copy;
         {
             tt::ScopedLock g(lock);
+            const tt_wstr &psrc = (flags & SLGP_RAWPATH) && !l.env_target.empty() ? l.env_target : l.path;
+            if (!tt::try_str_reserve(path_copy, l.path.size()) || !tt::try_str_reserve(p, psrc.size()))
+                return E_OUTOFMEMORY;
             path_copy = l.path;
-            p = (flags & SLGP_RAWPATH) && !l.env_target.empty() ? l.env_target : l.path;
+            p = psrc;
         }
         if (fd) memset(fd, 0, sizeof *fd);
         copy_out(file, cch, p);
@@ -424,8 +426,12 @@ public:
         std::vector<uint8_t> idlist_copy;
         {
             tt::ScopedLock g(lock);
+            if (!tt::try_str_reserve(path_copy, l.path.size())) return E_OUTOFMEMORY;
             path_copy = l.path;
-            if (path_copy.empty()) idlist_copy = l.idlist;
+            if (path_copy.empty()) {
+                if (!tt::try_vec_grow(idlist_copy, l.idlist.size())) return E_OUTOFMEMORY;
+                idlist_copy = l.idlist;
+            }
         }
         void *res = nullptr;
         if (!path_copy.empty()) res = tt_pidl_from_path(path_copy.c_str());
@@ -452,11 +458,12 @@ public:
             idcopy.resize(sz);
             if (!tt_peek_copy(idcopy.data(), pidl, sz)) return E_INVALIDARG;
         }
+        tt_wstr fspath = fs ? tt_wstr(b) : tt_wstr();
         tt::ScopedLock g(lock);
         l.env_target.clear();
         l.idlist.clear();
         tt_lnk_new_target(l);
-        l.path = fs ? tt_wstr(b) : tt_wstr();
+        l.path = std::move(fspath);
         if (!fs) l.idlist = std::move(idcopy);
         dirty = true;
         return S_OK;
@@ -473,7 +480,11 @@ public:
     {
         if (!s || cch < 0 || (cch && !tt_mem_writable(s, (size_t)cch * sizeof(WCHAR)))) return E_INVALIDARG;
         tt_wstr v;
-        { tt::ScopedLock g(lock); v = f; }
+        {
+            tt::ScopedLock g(lock);
+            if (!tt::try_str_reserve(v, f.size())) return E_OUTOFMEMORY;
+            v = f;
+        }
         copy_out(s, cch, v);
         return S_OK;
     }
@@ -506,7 +517,9 @@ public:
         int idx_copy = 0;
         {
             tt::ScopedLock g(lock);
-            icon_copy = l.icon_env.empty() ? l.icon : l.icon_env;
+            const tt_wstr &isrc = l.icon_env.empty() ? l.icon : l.icon_env;
+            if (!tt::try_str_reserve(icon_copy, isrc.size())) return E_OUTOFMEMORY;
+            icon_copy = isrc;
             idx_copy = l.icon_index;
         }
         copy_out(s, cch, icon_copy);
@@ -528,13 +541,32 @@ public:
     HRESULT WINAPI SetRelativePath(const WCHAR *s, DWORD) override { return str_set(l.relpath, s, 0xFFFF); }
     HRESULT WINAPI Resolve(HWND, DWORD) override
     {
-        tt::ScopedLock g(lock);
-        if (l.path.empty() || exists(l.path) || l.relpath.empty() || cur_full.empty()) return S_OK;
+        tt_wstr orig_path, rel, base_full;
+        {
+            tt::ScopedLock g(lock);
+            if (l.path.empty() || l.relpath.empty() || cur_full.empty()) return S_OK;
+            if (!tt::try_str_reserve(orig_path, l.path.size()) ||
+                !tt::try_str_reserve(rel, l.relpath.size()) ||
+                !tt::try_str_reserve(base_full, cur_full.size()))
+                return E_OUTOFMEMORY;
+            orig_path = l.path;
+            rel = l.relpath;
+            base_full = cur_full;
+        }
+        if (exists(orig_path)) return S_OK;
         /* the target moved together with the link: try the relative path from the link's folder */
-        size_t sl = cur_full.rfind(u'\\');
+        size_t sl = base_full.rfind(u'\\');
         if (sl == tt_wstr::npos) return S_OK;
-        tt_wstr c = full_path(cur_full.substr(0, sl + 1) + l.relpath);
-        if (!c.empty() && exists(c)) { l.path = long_path(c); l.env_target.clear(); dirty = true; }
+        tt_wstr c = full_path(base_full.substr(0, sl + 1) + rel);
+        if (!c.empty() && exists(c)) {
+            tt_wstr lp = long_path(c);
+            tt::ScopedLock g(lock);
+            if (l.path == orig_path) {
+                l.path = std::move(lp);
+                l.env_target.clear();
+                dirty = true;
+            }
+        }
         return S_OK;
     }
     HRESULT WINAPI SetPath(const WCHAR *s) override
@@ -550,8 +582,9 @@ public:
         if (advertised) {
             tt_wstr d = p.substr(msi);
             size_t e = d.find((const WCHAR *)u"::");
+            tt_wstr dar = d.substr(0, e);
             tt::ScopedLock g(lock);
-            l.darwin = d.substr(0, e);
+            l.darwin = std::move(dar);
             dirty = true;
             return S_OK;
         }
@@ -580,8 +613,8 @@ public:
             if (r.size() >= 2 && r[1] == u':' && r[0] >= u'a' && r[0] <= u'z') r[0] = (WCHAR)(r[0] - u'a' + u'A');
         }
         tt::ScopedLock g(lock);
-        l.path = r;
-        l.env_target = env;
+        l.path = std::move(r);
+        l.env_target = std::move(env);
         l.idlist.clear();
         tt_lnk_new_target(l);
         l.darwin.clear();
@@ -590,15 +623,49 @@ public:
     }
 
     /* ---- serialisation ---- */
-    std::vector<uint8_t> image()
+    bool image(std::vector<uint8_t> *out)
     {
-        tt::ScopedLock g(lock);
-        FILE_ATTR_DATA d;
-        if (!l.path.empty() && get_attrs(l.path, d)) {
-            l.attrs = d.attrs; l.size = d.size_lo;
-            l.ctime = (uint64_t)d.ct.hi << 32 | d.ct.lo; l.atime = (uint64_t)d.at.hi << 32 | d.at.lo; l.wtime = (uint64_t)d.wt.hi << 32 | d.wt.lo;
+        tt_lnk snap;
+        {
+            tt::ScopedLock g(lock);
+            auto cp_str = [](const tt_wstr &src, tt_wstr &dst) -> bool {
+                if (!tt::try_str_reserve(dst, src.size())) return false;
+                dst = src;
+                return true;
+            };
+            if (!cp_str(l.path, snap.path) || !cp_str(l.env_target, snap.env_target) ||
+                !cp_str(l.desc, snap.desc) || !cp_str(l.relpath, snap.relpath) ||
+                !cp_str(l.workdir, snap.workdir) || !cp_str(l.args, snap.args) ||
+                !cp_str(l.icon, snap.icon) || !cp_str(l.icon_env, snap.icon_env) ||
+                !cp_str(l.darwin, snap.darwin) ||
+                !tt::try_vec_grow(snap.idlist, l.idlist.size()) ||
+                !tt::try_vec_grow(snap.blocks, l.blocks.size()))
+                return false;
+            snap.idlist = l.idlist;
+            for (const auto &blk : l.blocks) {
+                std::vector<uint8_t> bc;
+                if (!tt::try_vec_grow(bc, blk.size())) return false;
+                bc = blk;
+                snap.blocks.push_back(std::move(bc));
+            }
+            snap.icon_index = l.icon_index; snap.show = l.show; snap.hotkey = l.hotkey;
+            snap.attrs = l.attrs; snap.size = l.size; snap.extra_flags = l.extra_flags;
+            snap.ctime = l.ctime; snap.atime = l.atime; snap.wtime = l.wtime;
         }
-        return tt_lnk_build(l);
+        FILE_ATTR_DATA d;
+        if (!snap.path.empty() && get_attrs(snap.path, d)) {
+            snap.attrs = d.attrs; snap.size = d.size_lo;
+            snap.ctime = (uint64_t)d.ct.hi << 32 | d.ct.lo;
+            snap.atime = (uint64_t)d.at.hi << 32 | d.at.lo;
+            snap.wtime = (uint64_t)d.wt.hi << 32 | d.wt.lo;
+            tt::ScopedLock g(lock);
+            if (l.path == snap.path) {
+                l.attrs = snap.attrs; l.size = snap.size;
+                l.ctime = snap.ctime; l.atime = snap.atime; l.wtime = snap.wtime;
+            }
+        }
+        *out = tt_lnk_build(snap);
+        return true;
     }
     /* Windows reads the header straight into the link: a load that fails keeps what it read of it */
     void keep_header(const uint8_t *h, size_t n)
@@ -609,40 +676,87 @@ public:
         if (n >= 0x40) memcpy(&l.show, h + 0x3C, 4);
         if (n >= 0x42) memcpy(&l.hotkey, h + 0x40, 2);
     }
-    bool parse(const uint8_t *data, size_t n)
+    HRESULT parse(const uint8_t *data, size_t n)
     {
         tt_lnk nl;
-        if (!tt_lnk_parse(data, n, nl)) return false;
+        if (!tt_lnk_parse(data, n, nl)) return E_FAIL;
         if (!nl.env_target.empty()) nl.path = expand(nl.env_target);
         if (!nl.icon_env.empty()) nl.icon = expand(nl.icon_env);
-        IPropertyStore_sl *old;
+        tt_lnk old_l;
+        IPropertyStore_sl *old = nullptr;
         {
             tt::ScopedLock g(lock);
-            l = nl;
+            if (inner_props && props_readers && !tt::try_vec_grow(props_retired, props_retired.size() + 1u))
+                return E_OUTOFMEMORY;
+            old_l = std::move(l);
+            l = std::move(nl);
             dirty = false;
             old = inner_props;   /* the properties set before belong to the link loaded before */
             inner_props = nullptr;
             if (old && props_readers) { props_retired.push_back(old); old = nullptr; }
         }
         if (old) old->Release();
-        return true;
+        return S_OK;
     }
 };
 
+static bool copy_locked_wstr(pthread_mutex_t &lock, const tt_wstr &src, tt_wstr &dst)
+{
+    tt::ScopedLock g(lock);
+    if (!tt::try_str_reserve(dst, src.size())) return false;
+    dst = src;
+    return true;
+}
+static tt_wstr *lnk_env_field(tt_lnk &l, DWORD sig)
+{
+    return sig == 0xA0000001u ? &l.env_target : sig == 0xA0000007u ? &l.icon_env : sig == 0xA0000006u ? &l.darwin : nullptr;
+}
 template <class I> HRESULT WINAPI TearOff<I>::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
 HRESULT WINAPI DataList::AddDataBlock(void *block)
 {
     DWORD n = 0;
     if (!block || !tt_peek_copy(&n, block, 4)) return E_INVALIDARG;
-    if (n < 8 || !tt_mem_readable(block, n)) return E_INVALIDARG;
+    if (n < 8 || (uint64_t)n > (uint64_t)PTRDIFF_MAX || !tt_mem_readable(block, n)) return E_INVALIDARG;
     std::vector<uint8_t> b;
     if (!tt::try_vec_grow(b, n)) return E_OUTOFMEMORY;
     b.resize(n);
     if (!tt_peek_copy(b.data(), block, n)) return E_INVALIDARG;
     memcpy(b.data(), &n, 4);
-    tt::ScopedLock g(o->lock);
-    if (!tt_lnk_set_block(o->l, b.data(), n)) return E_FAIL;
-    o->dirty = true;
+    DWORD sig = 0;
+    memcpy(&sig, b.data() + 4, 4);
+    tt_lnk env_tmp;
+    if (tt_wstr *ev = lnk_env_field(env_tmp, sig)) {
+        if (!tt_lnk_set_block(env_tmp, b.data(), n)) return E_FAIL;
+        tt_wstr old_v;
+        {
+            tt::ScopedLock g(o->lock);
+            tt_wstr *dst = lnk_env_field(o->l, sig);
+            old_v = std::move(*dst);
+            *dst = std::move(*ev);
+            o->dirty = true;
+        }
+        return S_OK;
+    }
+    std::vector<uint8_t> old_blk;
+    {
+        tt::ScopedLock g(o->lock);
+        size_t found = o->l.blocks.size();
+        for (size_t i = 0; i < o->l.blocks.size(); i++) {
+            if (o->l.blocks[i].size() >= 8) {
+                DWORD bsig = 0;
+                memcpy(&bsig, o->l.blocks[i].data() + 4, 4);
+                if (bsig == sig) { found = i; break; }
+            }
+        }
+        if (found == o->l.blocks.size() && !tt::try_vec_grow(o->l.blocks, o->l.blocks.size() + 1u))
+            return E_OUTOFMEMORY;
+        if (found != o->l.blocks.size()) {
+            old_blk = std::move(o->l.blocks[found]);
+            o->l.blocks.erase(o->l.blocks.begin() + (ptrdiff_t)found);
+        }
+        o->l.blocks.push_back(std::move(b));
+        o->dirty = true;
+    }
     return S_OK;
 }
 HRESULT WINAPI DataList::CopyDataBlock(DWORD sig, void **block)
@@ -650,9 +764,30 @@ HRESULT WINAPI DataList::CopyDataBlock(DWORD sig, void **block)
     if (!block || !tt_mem_writable(block, sizeof *block)) return E_INVALIDARG;
     *block = nullptr;
     std::vector<uint8_t> b;
-    {
+    tt_lnk env_tmp;
+    if (tt_wstr *ev = lnk_env_field(env_tmp, sig)) {
+        {
+            tt::ScopedLock g(o->lock);
+            const tt_wstr *src = lnk_env_field(o->l, sig);
+            if (!src->empty()) {
+                if (!tt::try_str_reserve(*ev, src->size())) return E_OUTOFMEMORY;
+                *ev = *src;
+            }
+        }
+        if (!ev->empty()) b = tt_lnk_block(env_tmp, sig);
+    } else {
         tt::ScopedLock g(o->lock);
-        b = tt_lnk_block(o->l, sig);
+        for (const auto &blk : o->l.blocks) {
+            if (blk.size() >= 8) {
+                DWORD bsig = 0;
+                memcpy(&bsig, blk.data() + 4, 4);
+                if (bsig == sig) {
+                    if (!tt::try_vec_grow(b, blk.size())) return E_OUTOFMEMORY;
+                    b = blk;
+                    break;
+                }
+            }
+        }
     }
     if (b.empty()) return E_FAIL;
     void *p = tt_LocalAlloc(0, b.size());
@@ -720,7 +855,9 @@ HRESULT WINAPI LinkA::GetIDList(void **pidl) { return o->GetIDList(pidl); }
 HRESULT WINAPI LinkA::SetIDList(const void *pidl) { return o->SetIDList(pidl); }
 #define A_GET(m, field) HRESULT WINAPI LinkA::m(char *s, int cch) { \
     if (!s || cch < 0 || (cch && !tt_mem_writable(s, (size_t)cch))) return E_INVALIDARG; \
-    to_a(s, cch, tt::locked_copy(o->lock, o->l.field)); \
+    tt_wstr v; \
+    if (!copy_locked_wstr(o->lock, o->l.field, v)) return E_OUTOFMEMORY; \
+    to_a(s, cch, v); \
     return S_OK; \
 }
 #define A_SET(m) HRESULT WINAPI LinkA::m(const char *s) { if (!s) return o->m(nullptr); tt_wstr w = from_a(s); return o->m(w.c_str()); }
@@ -731,7 +868,9 @@ HRESULT WINAPI LinkA::GetArguments(char *s, int cch)
 {
     /* keep off-lock guest AV on unwritable s for Win11 parity (test_locked_reads_1440) */
     if (!s || cch < 0) return E_INVALIDARG;
-    to_a(s, cch, tt::locked_copy(o->lock, o->l.args));
+    tt_wstr v;
+    if (!copy_locked_wstr(o->lock, o->l.args, v)) return E_OUTOFMEMORY;
+    to_a(s, cch, v);
     return S_OK;
 }
 HRESULT WINAPI LinkA::GetHotkey(WORD *k) { return o->GetHotkey(k); }
@@ -813,7 +952,8 @@ HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
         if (!buf.append(chunk, got)) { close(h); return E_OUTOFMEMORY; }
     }
     close(h);
-    if (!o->parse(buf.size() ? (const uint8_t *)buf.data() : nullptr, buf.size())) return E_FAIL;
+    HRESULT phr = o->parse(buf.size() ? (const uint8_t *)buf.data() : nullptr, buf.size());
+    if (phr < 0) return phr;
     tt_wstr full = full_path(given);
     tt::ScopedLock g(o->lock);
     o->cur_file = std::move(given);   /* as given: GetCurFile answers just this */
@@ -824,14 +964,30 @@ HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
 HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
 {
     const tt_wstr given = name ? tt_wstr(name) : tt_wstr();   /* a bad pointer faults here, not under the lock */
-    tt_wstr target = name ? full_path(given) : tt::locked_copy(o->lock, o->cur_full);
+    tt_wstr target;
+    if (name) {
+        target = full_path(given);
+    } else if (!copy_locked_wstr(o->lock, o->cur_full, target)) {
+        return E_OUTOFMEMORY;
+    }
     if (name && target.empty()) target = given;
     if (target.empty()) return name ? E_INVALIDARG : S_OK;   /* a link without a file has nowhere to go: S_OK (Windows 7+) */
-    std::vector<uint8_t> img = o->image();
+    std::vector<uint8_t> img;
+    if (!o->image(&img)) return E_OUTOFMEMORY;
     if (DWORD err = tt_save_file(target.c_str(), img.data(), img.size(), 1 /* FILE_SHARE_READ */)) return HR_WIN32(err);
+    tt_wstr new_file, new_full;
+    if (name && remember) {
+        if (!tt::try_str_reserve(new_file, given.size()) || !tt::try_str_reserve(new_full, target.size()))
+            return E_OUTOFMEMORY;
+        new_file = given;
+        new_full = target;
+    }
     {
         tt::ScopedLock g(o->lock);
-        if (remember || !name) { if (name) { o->cur_file = given; o->cur_full = target; } o->dirty = false; }
+        if (remember || !name) {
+            if (name) { o->cur_file = std::move(new_file); o->cur_full = std::move(new_full); }
+            o->dirty = false;
+        }
     }
     tt_shortcuts_changed(target.c_str());
     set_error(0);
@@ -840,12 +996,14 @@ HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
 HRESULT WINAPI PersistFile::GetCurFile(WCHAR **name)
 {
     if (!name || !tt_mem_writable(name, sizeof(*name))) return E_POINTER;
+    *name = nullptr;
     std::basic_string<WCHAR> cur;
     {
         tt::ScopedLock g(o->lock);
+        if (!tt::try_str_reserve(cur, o->cur_file.size())) return E_OUTOFMEMORY;
         cur = o->cur_file;
     }
-    if (cur.empty()) { *name = nullptr; return S_FALSE; }
+    if (cur.empty()) return S_FALSE;
     *name = tt_co_wcsdup(cur.c_str());
     return *name ? S_OK : E_OUTOFMEMORY;
 }
@@ -986,8 +1144,8 @@ HRESULT WINAPI PersistStream::Load(IStream_ *s)
         if (bs < 4) break;
         if (!r.take(bs - 4)) return finish(r.hr);
     }
-    bool ok = o->parse(lb->data, lb->size);
-    return finish(ok ? S_OK : E_FAIL);
+    HRESULT phr = o->parse(lb->data, lb->size);
+    return finish(phr);
 }
 HRESULT WINAPI PersistStream::Save(IStream_ *s, BOOL clear_dirty)
 {
@@ -997,7 +1155,8 @@ HRESULT WINAPI PersistStream::Save(IStream_ *s, BOOL clear_dirty)
     size_t sz = 0;
     uint8_t *buf = nullptr;
     {
-        std::vector<uint8_t> img = o->image();
+        std::vector<uint8_t> img;
+        if (!o->image(&img)) return E_OUTOFMEMORY;
         sz = img.size();
         if (sz > UINT32_MAX) return E_FAIL;
         if (sz) {
@@ -1025,7 +1184,10 @@ HRESULT WINAPI PersistStream::Save(IStream_ *s, BOOL clear_dirty)
 HRESULT WINAPI PersistStream::GetSizeMax(uint64_t *size)
 {
     if (!size || !tt_mem_writable(size, sizeof(*size))) return E_POINTER;
-    *size = o->image().size();
+    *size = 0;
+    std::vector<uint8_t> img;
+    if (!o->image(&img)) return E_OUTOFMEMORY;
+    *size = img.size();
     return S_OK;
 }
 

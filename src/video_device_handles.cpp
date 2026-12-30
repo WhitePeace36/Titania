@@ -7,6 +7,7 @@
 #include "util/com_slots.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
+#include "util/try_alloc.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -69,6 +70,7 @@ HRESULT VideoDeviceHandles::open(HANDLE *h)
         for (size_t i = 0; i < handles_.size(); i++)
             if (!handles_[i].flags) { handles_[i] = { H_OPEN, nullptr, ++next_gen_, 0 }; res = (HANDLE)(uintptr_t)(i + 1); break; }
         if (!res) {
+            if (!tt::try_vec_grow(handles_, handles_.size() + 1u)) return E_OUTOFMEMORY;
             handles_.push_back({ H_OPEN, nullptr, ++next_gen_, 0 });
             res = (HANDLE)(uintptr_t)handles_.size();
         }
@@ -275,11 +277,18 @@ void VideoDeviceHandles::reset(tt::IUnknown *dev)
     if (dev && !nb) tt::com_release_safe(dev);
     DevBox *old = nullptr;
     std::vector<tt::IUnknown *> states;   /* saved for the old device: released with it */
+    bool more_states = false;
     {
         tt::ScopedLock l(lock_);
+        size_t nstates = 0;
+        for (auto &s : handles_) if (s.state) nstates++;
+        bool can_batch = !nstates || tt::try_vec_grow(states, nstates);
         for (auto &s : handles_) {
             if (s.flags) { s.flags |= H_INVALID; s.flags &= ~H_LOCKED; }
-            if (s.state) { states.push_back(s.state); s.state = nullptr; }
+            if (s.state) {
+                if (can_batch) { states.push_back(s.state); s.state = nullptr; }
+                else more_states = true;
+            }
         }
         locks_ = 0; locking_tid_ = 0;
         old = device_;
@@ -287,6 +296,19 @@ void VideoDeviceHandles::reset(tt::IUnknown *dev)
         pthread_cond_broadcast(&unlocked_);
     }
     tt::UnwindUndo old_u(old, [](void *p) { if (p) unpin_dev(static_cast<DevBox *>(p)); });
+    if (more_states) {
+        for (;;) {
+            tt::IUnknown *st = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                for (auto &s : handles_) {
+                    if ((s.flags & H_INVALID) && s.state) { st = s.state; s.state = nullptr; break; }
+                }
+            }
+            if (!st) break;
+            tt::com_release_safe(st);
+        }
+    }
     if (!states.empty()) {
         struct StatesClean {
             std::vector<tt::IUnknown *> v;
