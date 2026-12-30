@@ -1151,6 +1151,7 @@ static bool code_is_host_exec(const void *p)
 {
     uintptr_t a = (uintptr_t)p;
     if (a < 0x10000u) return false;
+    if (tt_code_is_titania(p)) return true;
     struct dl_find_object o;
     if (_dl_find_object((void *)a, &o) != 0) return false;
     uintptr_t map_lo = (uintptr_t)o.dlfo_map_start;

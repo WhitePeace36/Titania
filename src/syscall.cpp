@@ -160,7 +160,16 @@ __attribute__((visibility("hidden"))) extern const uint32_t tt_nt_syscall_count;
 const uint32_t tt_nt_syscall_count = NSYS;
 __attribute__((visibility("hidden"))) uint8_t tt_trace_syscalls;
 __attribute__((visibility("hidden"))) uint8_t tt_syscall_record;   /* tt_trace_syscalls || tt_debug */
+#ifdef __x86_64__
+__attribute__((visibility("hidden"))) uint8_t tt_sud_hooks_active; /* bit 0: tt_syscall_record, bit 1: tt_instr_callback != NULL */
+#endif
 }
+#ifdef __x86_64__
+void tt_sud_hooks_set_instr(bool on)
+{
+    __atomic_store_n(&tt_sud_hooks_active, (uint8_t)(tt_syscall_record | (on ? 2u : 0u)), __ATOMIC_SEQ_CST);
+}
+#endif
 /* the same for win32u's numbers (index = number - W32_BASE; the SUD entry indexes from W32_BASE, so its count is the end) */
 extern "C" {
 __attribute__((visibility("hidden"))) void *tt_w32_syscall_fn[NW32];
@@ -917,18 +926,9 @@ __asm__(".pushsection .text\n"
         "    movq %r10, %fs:tt_sud_last_guest_rsp@tpoff\n"
         "    movl %eax, %r10d\n"
         "    andl $0x1FFF, %r10d\n"              /* bit 12: the second table (win32k, win32u's numbers) */
-        "    movq tt_instr_callback(%rip), %r11\n"
-        "    cmpl $0x5A, %r10d\n"                /* NtQuerySystemTime is user-mode on Windows: no instr callback */
-        "    jne 15f\n"
-        "    xorl %r11d, %r11d\n"
-        "15: movq %r11, -0x40(%rbp)\n"           /* snapshot pre-syscall cb: NULL->non-NULL install does not invoke cb */
-        "    cmpb $0, tt_syscall_record(%rip)\n"
-        "    jz 11f\n"
-        "    movq %r10, -0x38(%rbp)\n"           /* sud_trace_rec.num */
-        "    movq %rcx, -0x30(%rbp)\n"           /* sud_trace_rec.a0 */
-        "    movq %rdx, -0x28(%rbp)\n"           /* sud_trace_rec.a1 */
-        "    movq %r8,  -0x20(%rbp)\n"           /* sud_trace_rec.a2 */
-        "    movq %r9,  -0x18(%rbp)\n"           /* sud_trace_rec.a3 */
+        "    movq $0, -0x40(%rbp)\n"             /* snapshot pre-syscall cb: NULL->non-NULL install does not invoke cb */
+        "    cmpb $0, tt_sud_hooks_active(%rip)\n"
+        "    jnz 17f\n"
         "11: cmpl $0x1000, %r10d\n"
         "    jae 8f\n"
         "    cmpl tt_nt_syscall_count(%rip), %r10d\n"
@@ -952,10 +952,24 @@ __asm__(".pushsection .text\n"
         "    jnz 1b\n"
         "    movq -8(%rbp), %rsi\n"
         "    jmp 5f\n"
-        "2:  subq $0x20, %rsp\n"
-        "    andq $-16, %rsp\n"
+        "2:  subq $0x20, %rsp\n"                 /* rsp is already frame - 0xB0 (16-byte aligned) */
         "5:  call *%r11\n"
         "    jmp 6f\n"
+        "17: movq tt_instr_callback(%rip), %r11\n"
+        "    testq %r11, %r11\n"
+        "    jz 15f\n"
+        "    cmpl $0x5A, %r10d\n"                /* NtQuerySystemTime is user-mode on Windows: no instr callback */
+        "    jne 15f\n"
+        "    xorl %r11d, %r11d\n"
+        "15: movq %r11, -0x40(%rbp)\n"
+        "    cmpb $0, tt_syscall_record(%rip)\n"
+        "    jz 11b\n"
+        "    movq %r10, -0x38(%rbp)\n"           /* sud_trace_rec.num */
+        "    movq %rcx, -0x30(%rbp)\n"           /* sud_trace_rec.a0 */
+        "    movq %rdx, -0x28(%rbp)\n"           /* sud_trace_rec.a1 */
+        "    movq %r8,  -0x20(%rbp)\n"           /* sud_trace_rec.a2 */
+        "    movq %r9,  -0x18(%rbp)\n"           /* sud_trace_rec.a3 */
+        "    jmp 11b\n"
         "8:  cmpl tt_w32_syscall_end(%rip), %r10d\n"   /* the arrays indexed from 0x1000 */
         "    jae 3f\n"
         "    leaq tt_w32_syscall_fn-0x8000(%rip), %r11\n"
@@ -965,17 +979,9 @@ __asm__(".pushsection .text\n"
         "    jmp 6f\n"
         "4:  movl %r10d, %ecx\n"
         "    subq $0x20, %rsp\n"
-        "    andq $-16, %rsp\n"
         "    call tt_syscall_unimplemented\n"
-        "6:  cmpb $0, tt_syscall_record(%rip)\n"
-        "    jz 12f\n"
-        "    movq %rax, -0x10(%rbp)\n"           /* sud_trace_rec.ret */
-        "    leaq -0x38(%rbp), %rcx\n"
-        "    movq 16(%rbp), %rdx\n"              /* resume_rip (caller) */
-        "    leaq -0xA8(%rbp), %rsp\n"           /* 16-byte aligned */
-        "    subq $0x20, %rsp\n"                 /* 32-byte Win64 shadow space */
-        "    call tt_syscall_trace_log\n"
-        "    movq -0x10(%rbp), %rax\n"           /* restore exact return value */
+        "6:  cmpb $0, tt_sud_hooks_active(%rip)\n"
+        "    jnz 18f\n"
         "12: movq 32(%rbp), %r10\n"              /* prev_sud_last_caller */
         "    movq %r10, %fs:tt_sud_last_caller@tpoff\n"
         "    movq 64(%rbp), %r10\n"              /* prev_sud_last_guest_rsp */
@@ -996,7 +1002,7 @@ __asm__(".pushsection .text\n"
          * r10 = return RIP, rcx = the callback, r11 = guest RFLAGS; without one (or if this syscall just
          * transitioned tt_instr_callback NULL -> non-NULL, matching Windows & Wine exception.c:6013-6014):
          * - syscall (is_int2e == 0): sysretq parity (rcx = return RIP, r11 = guest RFLAGS, scratch regs scrubbed,
-         *   RFLAGS restored on host stack before switching %rsp back to guest_rsp).
+         *   RFLAGS restored via OF+SAHF on the 99.99% TF=DF=NT=AC=0 path, or popfq slow path when any is set).
          * - int 0x2e (is_int2e != 0): iretq parity (original RCX & R11 preserved, scratch regs scrubbed, atomic
          *   iretq frame built on host stack so 0 bytes below guest_rsp are written). */
         "    testq %rdx, %rdx\n"
@@ -1008,6 +1014,26 @@ __asm__(".pushsection .text\n"
         "    jnz 10f\n"
         "    .cfi_remember_state\n"
         "    movq 8(%rsp), %rcx\n"               /* resume_rip */
+        "    testl $0x44500, %r11d\n"            /* TF | DF | NT | AC ? */
+        "    jnz 16f\n"
+        "    xorl %r8d, %r8d\n"
+        "    xorl %r9d, %r9d\n"
+        "    movq %rax, %r10\n"                  /* save NTSTATUS */
+        "    movl %r11d, %edx\n"
+        "    movb %dl, %ah\n"                    /* low 8 bits of RFLAGS into AH (no REX prefix) */
+        "    shrl $11, %edx\n"
+        "    andl $1, %edx\n"
+        "    addb $0x7f, %dl\n"                  /* OF = (r11 >> 11) & 1 */
+        "    sahf\n"                             /* restores SF, ZF, AF, PF, CF; preserves OF */
+        "    movq %r10, %rax\n"                  /* restore NTSTATUS */
+        "    movl $0, %edx\n"                    /* mov imm preserves all flags */
+        "    movl $0, %r10d\n"
+        "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
+        "    .cfi_def_cfa %rsp, 0\n"
+        "    .cfi_register %rip, %rcx\n"
+        "    jmp *%rcx\n"
+        "16: .cfi_restore_state\n"
+        "    .cfi_remember_state\n"
         "    xorl %edx, %edx\n"
         "    xorl %r8d, %r8d\n"
         "    xorl %r9d, %r9d\n"
@@ -1052,7 +1078,26 @@ __asm__(".pushsection .text\n"
         "    popfq\n"
         "13: iretq\n"
         "7:  .cfi_restore_state\n"
+        "    .cfi_remember_state\n"
         "    movq 8(%rsp), %r10\n"               /* resume_rip */
+        "    testl $0x44500, %r11d\n"            /* TF | DF | NT | AC ? */
+        "    jnz 19f\n"
+        "    xorl %r9d, %r9d\n"
+        "    movq %rax, %r8\n"                   /* save NTSTATUS */
+        "    movl %r11d, %edx\n"
+        "    movb %dl, %ah\n"
+        "    shrl $11, %edx\n"
+        "    andl $1, %edx\n"
+        "    addb $0x7f, %dl\n"                  /* OF = (r11 >> 11) & 1 */
+        "    sahf\n"
+        "    movq %r8, %rax\n"                   /* restore NTSTATUS */
+        "    movl $0, %edx\n"
+        "    movl $0, %r8d\n"
+        "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
+        "    .cfi_def_cfa %rsp, 0\n"
+        "    .cfi_register %rip, %r10\n"
+        "    jmp *%rcx\n"
+        "19: .cfi_restore_state\n"
         "    xorl %edx, %edx\n"
         "    xorl %r8d, %r8d\n"
         "    xorl %r9d, %r9d\n"
@@ -1065,6 +1110,17 @@ __asm__(".pushsection .text\n"
         "    .cfi_register %rip, %r10\n"
         "tt_sud_step_jmp2:\n"
         "    jmp *%rcx\n"
+        "18: .cfi_def_cfa %rbp, 24\n"            /* cold trace log before tt_sud_nt_leave */
+        "    cmpb $0, tt_syscall_record(%rip)\n"
+        "    jz 12b\n"
+        "    movq %rax, -0x10(%rbp)\n"           /* sud_trace_rec.ret */
+        "    leaq -0x38(%rbp), %rcx\n"
+        "    movq 16(%rbp), %rdx\n"              /* resume_rip (caller) */
+        "    leaq -0xA8(%rbp), %rsp\n"           /* 16-byte aligned */
+        "    subq $0x20, %rsp\n"                 /* 32-byte Win64 shadow space */
+        "    call tt_syscall_trace_log\n"
+        "    movq -0x10(%rbp), %rax\n"           /* restore exact return value */
+        "    jmp 12b\n"
         "    .cfi_endproc\n"
         ".globl tt_sud_nt_entry_end\n.hidden tt_sud_nt_entry_end\n.globl tt_sud_nt_leave\n.hidden tt_sud_nt_leave\n"
         "tt_sud_nt_entry_end:\n"
@@ -1572,11 +1628,12 @@ int tt_syscall_host_entry_pc(uintptr_t pc, uintptr_t *caller)
 }
 
 /* host code: an ELF object ld.so has loaded (Titania, libc, ld.so, host libraries; _dl_find_object takes no lock
- * and is async-signal-safe) or the vDSO. Anything else is the program's: its modules, builtin images (ntdll's
- * stubs), memory it allocated, the process heap, host memory it made executable. */
-static bool host_code(uintptr_t pc)
+ * and is async-signal-safe) or the vDSO. Kept cold/noinline so sigsys_handler carries no 64B struct or stack canary. */
+[[gnu::noinline, gnu::cold]] static bool host_code_slow(uintptr_t pc)
 {
+    extern char _end[];
     if (pc - vdso_lo < vdso_len) return true;
+    if (pc >= (uintptr_t)__ehdr_start && pc < (uintptr_t)_end) return true;
     struct dl_find_object o;
     return _dl_find_object((void *)pc, &o) == 0;
 }
@@ -1586,22 +1643,26 @@ static bool host_code(uintptr_t pc)
  * is_int2e=true (from seh.cpp int 0x2e): keeps arg 1 in RCX (no RCX=R10 clobber) and exits via iretq
  * preserving original RCX & R11 when no instrumentation callback is set. */
 extern "C" void tt_ucontext_force_cs64(void *ucv);
-void tt_syscall_redirect(void *ucv, uintptr_t resume, bool is_int2e)
+extern "C" __attribute__((visibility("hidden"))) uint16_t tt_host_cs64;   /* seh.cpp */
+[[gnu::noinline, gnu::cold]] static void syscall_relay_note_slow(uint64_t nr)
+{
+    extern void tt_relay_note(const char *name);
+    if (nr < NSYS) tt_relay_note(sc_list[nr].name);
+    else if (nr >= W32_BASE && nr - W32_BASE < NW32) tt_relay_note(w32_list[nr - W32_BASE].name);
+}
+template <bool IsInt2e>
+[[gnu::always_inline]] static inline void syscall_redirect_impl(void *ucv, uintptr_t resume)
 {
     greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
     /* TITANIA_RELAY=1: the program's own system calls in the ring; off, a flag load and nothing else (review 258 M1) */
-    extern void tt_relay_note(const char *name);
     extern int tt_relay_ring_on;
-    if (__builtin_expect(__atomic_load_n(&tt_relay_ring_on, __ATOMIC_RELAXED), 0)) {
-        uint64_t nr = (uint64_t)g[REG_RAX] & 0x1FFFull;
-        if (nr < NSYS) tt_relay_note(sc_list[nr].name);
-        else if (nr >= W32_BASE && nr - W32_BASE < NW32) tt_relay_note(w32_list[nr - W32_BASE].name);
-    }
+    if (__builtin_expect(__atomic_load_n(&tt_relay_ring_on, __ATOMIC_RELAXED), 0))
+        syscall_relay_note_slow((uint64_t)g[REG_RAX] & 0x1FFFull);
     uintptr_t guest_rsp = (uintptr_t)g[REG_RSP];
     uintptr_t sys_sp = tt_sys_stack_cur;
-    if (!sys_sp) {
+    if (__builtin_expect(!sys_sp, 0)) {
         sys_sp = (guest_rsp - 256u) & ~(uintptr_t)15u;
-    } else if (guest_rsp >= tt_sys_stack_lo && guest_rsp <= tt_sys_stack_top) {
+    } else if (__builtin_expect(guest_rsp >= tt_sys_stack_lo && guest_rsp <= tt_sys_stack_top, 0)) {
         uintptr_t cand = (guest_rsp - 256u) & ~(uintptr_t)15u;
         if (cand < sys_sp) sys_sp = cand;
     }
@@ -1611,15 +1672,25 @@ void tt_syscall_redirect(void *ucv, uintptr_t resume, bool is_int2e)
     frame[2] = (uintptr_t)g[REG_EFL];
     g[REG_EFL] &= ~(greg_t)0x100;   /* the trap flag steps the program, not the runtime: back on at the exit (tt_sud_nt_entry) */
     frame[3] = tt_sud_last_caller;
-    frame[4] = (uintptr_t)g[REG_RCX];
-    frame[5] = (uintptr_t)g[REG_R11];
-    frame[6] = is_int2e ? 1u : 0u;
+    if constexpr (IsInt2e) {
+        frame[4] = (uintptr_t)g[REG_RCX];
+        frame[5] = (uintptr_t)g[REG_R11];
+        frame[6] = 1u;
+    } else {
+        frame[6] = 0u;
+    }
     frame[7] = tt_sud_last_guest_rsp;
-    if (!is_int2e) g[REG_RCX] = g[REG_R10];   /* syscall stub's "mov r10, rcx"; int 0x2e already takes arg 1 in RCX */
+    if constexpr (!IsInt2e) g[REG_RCX] = g[REG_R10];   /* syscall stub's "mov r10, rcx"; int 0x2e already takes arg 1 in RCX */
     g[REG_RSP] = (greg_t)(uintptr_t)frame;
     g[REG_R11] = (greg_t)resume;
     g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_nt_entry;
-    tt_ucontext_force_cs64(ucv);
+    if (__builtin_expect((uint16_t)g[REG_CSGSFS] != tt_host_cs64, 0))
+        g[REG_CSGSFS] = (g[REG_CSGSFS] & ~(greg_t)0xffffu) | (greg_t)tt_host_cs64;
+}
+void tt_syscall_redirect(void *ucv, uintptr_t resume, bool is_int2e)
+{
+    if (is_int2e) syscall_redirect_impl<true>(ucv, resume);
+    else syscall_redirect_impl<false>(ucv, resume);
 }
 /* The fault handler's (seh.cpp) for a single-step trap outside the program's code.
  * tt_syscall_step_exit: at the last jump of a system call made with the trap flag set: the jump is made here, true,
@@ -1760,91 +1831,139 @@ static void sud_call_here(ucontext_t *uc, uintptr_t pc)
     g[REG_R11] = g[REG_EFL];
     g[REG_RIP] = (greg_t)pc;
 }
-static bool in_pe_image(uintptr_t pc)
+extern "C" bool tt_vm_is_guest_region_nowait(const void *addr);   /* kernel32_vm.cpp */
+struct pe_img_cache_t { uintptr_t lo, hi; unsigned seq; };
+static __thread pe_img_cache_t pe_img_cache;
+[[gnu::noinline, gnu::cold]] static bool in_pe_image_miss(uintptr_t pc)
 {
-    tt::ModListSignalRead ml;
-    return tt::find_module_by_addr_locked((const void *)pc) != NULL;
+    bool hit = false;
+    uintptr_t lo = 0, hi = 0;
+    unsigned cache_seq = 1u;   /* odd = do not cache */
+    {
+        tt::ModListSignalRead ml;
+        unsigned s0 = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+        tt_module *m = tt::find_module_by_addr_locked((const void *)pc);
+        if (m) {
+            hit = true;
+            lo = (uintptr_t)m->base;
+            hi = lo + m->size;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            unsigned s1 = __atomic_load_n(&tt_modtab_seq, __ATOMIC_RELAXED);
+            if (!(s0 & 1u) && s0 == s1 && __atomic_load_n(&tt_modtab_cur, __ATOMIC_RELAXED) != NULL)
+                cache_seq = s0;
+        }
+    }
+    if (hit && !(cache_seq & 1u)) {
+        __atomic_store_n(&pe_img_cache.seq, 1u, __ATOMIC_RELAXED);
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&pe_img_cache.lo, lo, __ATOMIC_RELAXED);
+        __atomic_store_n(&pe_img_cache.hi, hi, __ATOMIC_RELAXED);
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&pe_img_cache.seq, cache_seq, __ATOMIC_RELAXED);
+    }
+    return hit;
+}
+[[gnu::always_inline]] static inline bool in_pe_image_hit_only(uintptr_t pc)
+{
+    unsigned cur_seq = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+    unsigned cached_seq = __atomic_load_n(&pe_img_cache.seq, __ATOMIC_RELAXED);
+    if (__builtin_expect(!(cur_seq & 1u) && cur_seq == cached_seq &&
+                         __atomic_load_n(&tt_modtab_cur, __ATOMIC_RELAXED) != NULL, 1)) {
+        __atomic_signal_fence(__ATOMIC_ACQUIRE);
+        uintptr_t lo = __atomic_load_n(&pe_img_cache.lo, __ATOMIC_RELAXED);
+        uintptr_t hi = __atomic_load_n(&pe_img_cache.hi, __ATOMIC_RELAXED);
+        if (pc >= lo && pc < hi) return true;
+    }
+    return false;
+}
+[[gnu::always_inline]] static inline bool in_pe_image_cached(uintptr_t pc)
+{
+    return in_pe_image_hit_only(pc) || in_pe_image_miss(pc);
 }
 extern "C" __attribute__((visibility("hidden"))) __thread int tt_unix_call_depth;   /* unixlib.cpp */
-static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
+[[gnu::always_inline]] static inline bool is_guest_sud_pc(uintptr_t site)
 {
-    if (__builtin_expect(__atomic_load_n(&eos_proton_sigsys, __ATOMIC_RELAXED), 0)) {
-        /* Proton sa_mask (0x10012a07) leaves other async/host signals unblocked while SIGSYS is blocked:
-         * mask everything except SIGSEGV here (matching sud_init) so no interrupting handler hits forced SIGSYS. */
-        constexpr uint64_t m = ~((1ull << (SIGSEGV - 1)) | (1ull << (SIGKILL - 1)) | (1ull << (SIGSTOP - 1)));
-        syscall(SYS_rt_sigprocmask, SIG_SETMASK, &m, NULL, sizeof m);
-    }
-    ucontext_t *uc = (ucontext_t *)ucv;
-    if (si->si_code != SYS_USER_DISPATCH) {   /* not ours (seccomp, kill): a host library's handler, or what was there before */
-        if (tt_signal_host_chain(sig, si, ucv)) return;
-        if ((prev_sigsys.sa_flags & SA_SIGINFO) && prev_sigsys.sa_sigaction) { prev_sigsys.sa_sigaction(sig, si, ucv); return; }
-        if (prev_sigsys.sa_handler != SIG_DFL && prev_sigsys.sa_handler != SIG_IGN) { prev_sigsys.sa_handler(sig); return; }
-        if (prev_sigsys.sa_handler == SIG_IGN) return;
-        /* (libc's, not the exported signal: in this file GCC inlined it with the handler's return address, libc's
-         * __restore_rt, as a host library's caller. SIG_DFL was only recorded, and raise looped for ever.) */
-        struct sigaction d;
-        memset(&d, 0, sizeof d);
-        d.sa_handler = SIG_DFL;
-        real_sigaction(SIGSYS, &d, NULL);
-        tt_console_exit();   /* the terminal's mode */
-        raise(SIGSYS);
-        return;
-    }
+    if (__builtin_expect(tt_unix_call_depth > 0, 0)) return false;
+    if (__builtin_expect(eos_sud_passthrough, 0)) return in_pe_image_cached(site);
+    if (in_pe_image_hit_only(site)) return true;
+    if (__builtin_expect(tt_vm_is_guest_region_nowait((const void *)site), 1)) return true;
+    return in_pe_image_miss(site) || !host_code_slow(site);
+}
+[[gnu::noinline, gnu::cold]] static void eos_sigsys_mask_slow(void)
+{
+    /* Proton sa_mask (0x10012a07) leaves other async/host signals unblocked while SIGSYS is blocked:
+     * mask everything except SIGSEGV here (matching sud_init) so no interrupting handler hits forced SIGSYS. */
+    constexpr uint64_t m = ~((1ull << (SIGSEGV - 1)) | (1ull << (SIGKILL - 1)) | (1ull << (SIGSTOP - 1)));
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &m, NULL, sizeof m);
+}
+[[gnu::noinline, gnu::cold]] static void sigsys_non_sud_slow(int sig, siginfo_t *si, void *ucv)
+{
+    if (tt_signal_host_chain(sig, si, ucv)) return;
+    if ((prev_sigsys.sa_flags & SA_SIGINFO) && prev_sigsys.sa_sigaction) { prev_sigsys.sa_sigaction(sig, si, ucv); return; }
+    if (prev_sigsys.sa_handler != SIG_DFL && prev_sigsys.sa_handler != SIG_IGN) { prev_sigsys.sa_handler(sig); return; }
+    if (prev_sigsys.sa_handler == SIG_IGN) return;
+    /* (libc's, not the exported signal: in this file GCC inlined it with the handler's return address, libc's
+     * __restore_rt, as a host library's caller. SIG_DFL was only recorded, and raise looped for ever.) */
+    struct sigaction d;
+    memset(&d, 0, sizeof d);
+    d.sa_handler = SIG_DFL;
+    real_sigaction(SIGSYS, &d, NULL);
+    tt_console_exit();   /* the terminal's mode */
+    raise(SIGSYS);
+}
+[[gnu::noinline, gnu::cold]] static void sigsys_no_sp_slow(ucontext_t *uc, uintptr_t pc)
+{
     greg_t *g = uc->uc_mcontext.gregs;
-    uintptr_t pc = (uintptr_t)g[REG_RIP];   /* after the instruction (2 bytes, either form) */
-    if (__builtin_expect(!tt_sud_sp, 0)) {   /* host-only TID==PID: recover if EAC scribbled TEB+0x340 */
-        if (uint8_t *sel = __atomic_load_n(&eos_orig_sel, __ATOMIC_ACQUIRE)) *(volatile uint8_t *)sel = 0;
-        else __atomic_store_n(&tt_sud_selector, (uint8_t)0, __ATOMIC_RELAXED);
-        if (g[REG_RAX] == SYS_rt_sigreturn && sud_restorer) { g[REG_RIP] = (greg_t)sud_restorer; tt_ucontext_force_cs64(ucv); return; }
-        if (g[REG_RAX] == SYS_clone || g[REG_RAX] == SYS_clone3 || g[REG_RAX] == SYS_vfork) { g[REG_RIP] = (greg_t)(pc - 2); return; }
-        sud_call_here(uc, pc);
-        return;
-    }
-    /* a window's own system call at BLOCK: a host handler that interrupted it left by setcontext, swapcontext or a
-     * longjmp inside itself and reset the selector. The window still holds its slot: ALLOW, and again (repeated
-     * through the entry the int 0x80 form would jump to itself for ever) */
-    if (pc - 2 == (uintptr_t)tt_sud_host_syscall || pc - 2 == (uintptr_t)tt_sud_host_int80) {
-        /* the window never moves rsp: its rsp is the one its slot recorded. Anything else (the program jumped there
-         * with its own registers, two windows left out of order) never runs at ALLOW nor as host code's call: an
-         * execute access violation there, which the program gets when it called it (review 185 M2) */
-        uintptr_t rsp = (uintptr_t)g[REG_RSP];
-        bool held = pc - 2 == (uintptr_t)tt_sud_host_syscall
-            ? tt_sud_sp && tt_sud_sp > tt_sud_resume && tt_sud_rsp[tt_sud_sp - tt_sud_resume - 1] == rsp
-            : tt_sud_rsp32 && tt_sud_rsp32 == rsp;
+    if (uint8_t *sel = __atomic_load_n(&eos_orig_sel, __ATOMIC_ACQUIRE)) *(volatile uint8_t *)sel = 0;
+    else __atomic_store_n(&tt_sud_selector, (uint8_t)0, __ATOMIC_RELAXED);
+    if (g[REG_RAX] == SYS_rt_sigreturn && sud_restorer) { g[REG_RIP] = (greg_t)sud_restorer; tt_ucontext_force_cs64(uc); return; }
+    if (g[REG_RAX] == SYS_clone || g[REG_RAX] == SYS_clone3 || g[REG_RAX] == SYS_vfork) { g[REG_RIP] = (greg_t)(pc - 2); return; }
+    sud_call_here(uc, pc);
+}
+[[gnu::noinline, gnu::cold]] static void sigsys_host_slot_slow(void *ucv, uintptr_t pc)
+{
+    greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
+    /* the window never moves rsp: its rsp is the one its slot recorded. Anything else (the program jumped there
+     * with its own registers, two windows left out of order) never runs at ALLOW nor as host code's call: an
+     * execute access violation there, which the program gets when it called it (review 185 M2) */
+    uintptr_t rsp = (uintptr_t)g[REG_RSP];
+    bool held = pc - 2 == (uintptr_t)tt_sud_host_syscall
+        ? tt_sud_sp && tt_sud_sp > tt_sud_resume && tt_sud_rsp[tt_sud_sp - tt_sud_resume - 1] == rsp
+        : tt_sud_rsp32 && tt_sud_rsp32 == rsp;
+    g[REG_RIP] = (greg_t)(pc - 2);
+    if (held) { __atomic_store_n(&tt_sud_selector, 0, __ATOMIC_RELAXED); return; }
+    extern void tt_fault_exec(void *ucv);   /* seh.cpp */
+    tt_fault_exec(ucv);
+    if ((uintptr_t)g[REG_RIP] != pc - 2) return;
+    static const char msg[] = "titania: syscall: a host system call entry reached without its slot: abort\n";
+    sud_fatal_log(msg, sizeof msg - 1);
+    abort();
+}
+[[gnu::noinline, gnu::cold]] static void sigsys_int80_slow(void *ucv, uintptr_t pc)
+{
+    greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
+    /* in the program's code a #GP on Windows: the access violation (bug: it ran as a Linux system call). Host code's,
+     * an active __wine_unix_call Linux thunk, EOS anonymous shellcode, or a fault nobody takes: a Linux system call */
+    if (is_guest_sud_pc(pc - 2)) {
+        extern void tt_fault_gp(void *ucv, uint16_t err);   /* seh.cpp */
         g[REG_RIP] = (greg_t)(pc - 2);
-        if (held) { __atomic_store_n(&tt_sud_selector, 0, __ATOMIC_RELAXED); return; }
-        extern void tt_fault_exec(void *ucv);   /* seh.cpp */
-        tt_fault_exec(ucv);
+        tt_fault_gp(ucv, 0x80 << 3 | 2);
         if ((uintptr_t)g[REG_RIP] != pc - 2) return;
-        static const char msg[] = "titania: syscall: a host system call entry reached without its slot: abort\n";
-        sud_fatal_log(msg, sizeof msg - 1);
-        abort();
     }
-    if (si->si_arch != 0xC000003E) {        /* int 0x80 (AUDIT_ARCH_I386) */
-        /* in the program's code a #GP on Windows: the access violation (bug: it ran as a Linux system call). Host code's,
-         * an active __wine_unix_call Linux thunk, EOS anonymous shellcode, or a fault nobody takes: a Linux system call */
-        if (!host_code(pc - 2) && tt_unix_call_depth <= 0 && (!eos_sud_passthrough || in_pe_image(pc - 2))) {
-            extern void tt_fault_gp(void *ucv, uint16_t err);   /* seh.cpp */
-            g[REG_RIP] = (greg_t)(pc - 2);
-            tt_fault_gp(ucv, 0x80 << 3 | 2);
-            if ((uintptr_t)g[REG_RIP] != pc - 2) return;
-        }
-        tt_sud_resume32 = pc;
-        tt_sud_rsp32 = (uintptr_t)g[REG_RSP];
-        g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_host_entry32;
-        tt_ucontext_force_cs64(ucv);
-        return;
-    }
-    if (!host_code(pc - 2) && tt_unix_call_depth <= 0 && (!eos_sud_passthrough || in_pe_image(pc - 2))) {
-        tt_syscall_redirect(ucv, pc, false);
-        return;
-    }
+    tt_sud_resume32 = pc;
+    tt_sud_rsp32 = (uintptr_t)g[REG_RSP];
+    g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_host_entry32;
+    tt_ucontext_force_cs64(ucv);
+}
+[[gnu::noinline, gnu::cold]] static void sigsys_host_dispatch_slow(ucontext_t *uc, uintptr_t pc)
+{
+    greg_t *g = uc->uc_mcontext.gregs;
     /* a host signal handler's own return (its restorer outside libc): libc's, which is inside the range and
      * leaves the stack as it is (repeated in tt_sud_host_entry the call would never come back to reset the
      * selector) */
     if (g[REG_RAX] == SYS_rt_sigreturn && sud_restorer) {
         g[REG_RIP] = (greg_t)sud_restorer;
-        tt_ucontext_force_cs64(ucv);
+        tt_ucontext_force_cs64(uc);
         return;
     }
     uintptr_t *sp = tt_sud_sp;
@@ -1860,7 +1979,39 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
     tt_sud_rsp[sp - tt_sud_resume] = (uintptr_t)g[REG_RSP];
     tt_sud_sp = sp + 1;
     g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_host_entry;
-    tt_ucontext_force_cs64(ucv);
+    tt_ucontext_force_cs64(uc);
+}
+[[gnu::noinline, gnu::noipa]] static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
+{
+    if (__builtin_expect(__atomic_load_n(&eos_proton_sigsys, __ATOMIC_RELAXED), 0))
+        eos_sigsys_mask_slow();
+    if (__builtin_expect(si->si_code != SYS_USER_DISPATCH, 0)) {   /* not ours (seccomp, kill): a host library's handler, or what was there before */
+        sigsys_non_sud_slow(sig, si, ucv);
+        return;
+    }
+    ucontext_t *uc = (ucontext_t *)ucv;
+    greg_t *g = uc->uc_mcontext.gregs;
+    uintptr_t pc = (uintptr_t)g[REG_RIP];   /* after the instruction (2 bytes, either form) */
+    if (__builtin_expect(!tt_sud_sp, 0)) {   /* host-only TID==PID: recover if EAC scribbled TEB+0x340 */
+        sigsys_no_sp_slow(uc, pc);
+        return;
+    }
+    /* a window's own system call at BLOCK: a host handler that interrupted it left by setcontext, swapcontext or a
+     * longjmp inside itself and reset the selector. The window still holds its slot: ALLOW, and again (repeated
+     * through the entry the int 0x80 form would jump to itself for ever) */
+    if (__builtin_expect(pc - 2 == (uintptr_t)tt_sud_host_syscall || pc - 2 == (uintptr_t)tt_sud_host_int80, 0)) {
+        sigsys_host_slot_slow(ucv, pc);
+        return;
+    }
+    if (__builtin_expect(si->si_arch != 0xC000003E, 0)) {        /* int 0x80 (AUDIT_ARCH_I386) */
+        sigsys_int80_slow(ucv, pc);
+        return;
+    }
+    if (__builtin_expect(is_guest_sud_pc(pc - 2), 1)) {
+        syscall_redirect_impl<false>(ucv, pc);
+        return;
+    }
+    sigsys_host_dispatch_slow(uc, pc);
 }
 /* the executable segment of the object that holds addr, plus its full PT_LOAD span */
 struct seg_find { uintptr_t addr, lo, hi, full_lo, full_hi; };
@@ -1949,10 +2100,10 @@ static void sud_init(const char *exe)
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     if (set_sigsys && sigsys_tramp) {
-        set_sigsys((void *)tt_sig_entry<sigsys_handler>);
+        set_sigsys((void *)tt_sig_entry<sigsys_handler, true, true>);
         sa.sa_sigaction = (sa_fn)sigsys_tramp;
     } else {
-        sa.sa_sigaction = tt_sig_entry<sigsys_handler>;
+        sa.sa_sigaction = tt_sig_entry<sigsys_handler, true, true>;
     }
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;   /* SA_ONSTACK: stack may be at end; SA_RESTART matches Proton 0x1c000004 */
     sigfillset(&sa.sa_mask);                 /* nothing nests into the few instructions of the handler, */
@@ -2082,7 +2233,7 @@ void tt_syscall_eos_register_sigsys(void)
     tt_seh_eos_set_proton_sigs(&fault_fn, &trap_fn);
     void *ctrl_fn = tt_ctrl_signal_entry();
     void *usr1_fn = (void *)tt_sig_entry<eos_usr1_handler>;
-    void *sys_fn = (void *)tt_sig_entry<sigsys_handler>;
+    void *sys_fn = (void *)tt_sig_entry<sigsys_handler, true, true>;
     void *targets[5] = { sys_fn, fault_fn, trap_fn, ctrl_fn, usr1_fn };
     void *tramps[5] = {};
     for (int i = 0; i < 5; i++) {
@@ -3067,6 +3218,9 @@ void tt_syscall_init(const char *exe)
     const char *tr = getenv("TITANIA_TRACE_SYSCALLS");
     tt_trace_syscalls = (tr && tr[0] && strcmp(tr, "0") != 0) ? 1 : 0;
     tt_syscall_record = (tt_trace_syscalls || tt_debug) ? 1 : 0;
+#ifdef __x86_64__
+    tt_sud_hooks_set_instr(false);
+#endif
     if (tt_trace_syscalls) tt_trace_gate = 1;   /* (after tt_frame_trace_init) */
     table_init();
 #ifdef __x86_64__

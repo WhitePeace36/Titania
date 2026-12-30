@@ -1490,12 +1490,16 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
 }
 extern void *tt_ntdll_svc_thread_start(void);   /* loader.cpp */
 extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
+extern "C" bool tt_vm_is_guest_region_nowait(const void *addr);   /* kernel32_vm.cpp */
 /* true: pc is inside a host ELF object (Titania, libc, host libraries) or the Linux vDSO —
  * never a PE module, builtin image (ntdll), or VirtualAlloc JIT buffer (async-signal-safe). */
 static bool is_host_elf_pc(uintptr_t pc)
 {
     if (!pc) return false;
+    extern char __ehdr_start[], _end[];
+    if (pc >= (uintptr_t)__ehdr_start && pc < (uintptr_t)_end) return true;
     if (vdso_lo && pc >= vdso_lo && pc < vdso_hi) return true;
+    if (tt_vm_is_guest_region_nowait((const void *)pc)) return false;
     struct dl_find_object fo;
     return _dl_find_object((void *)pc, &fo) == 0;
 }
@@ -2178,7 +2182,7 @@ static bool susp_ret_disarm(void *ucv)
     tt_unwind_guard = outer;
     return restored;
 }
-static void suspend_handler(int sig, siginfo_t *si, void *ucv)
+[[gnu::noinline, gnu::noipa]] static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 {
 #if !TT_64
     /* Linux compat syscalls inside suspend_handler zero %r8-%r15; preserve them when interrupting 64-bit Heaven's Gate code. */
@@ -2783,7 +2787,7 @@ void tt_suspend_init(void)
      * own stack, and a thread within a signal frame (1-4 KiB) of the end of its stack (the zone without access
      * below StackLimit, kernel32.cpp) could not take it: the kernel killed the delivery with a SIGSEGV that looked
      * like an access violation of the program, and SuspendThread never got its answer. */
-    sa.sa_sigaction = tt_sig_entry<suspend_handler>; sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+    sa.sa_sigaction = tt_sig_entry<suspend_handler, false, true>; sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     tt_eos_raw_sigaction(SIG_SUSPEND, &sa, NULL);
 }

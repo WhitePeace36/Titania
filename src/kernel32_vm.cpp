@@ -3120,6 +3120,72 @@ static int vm_program_prot_impl(const void *addr, bool signal_safe)
 extern "C" int tt_vm_program_prot(const void *addr) { return vm_program_prot_impl(addr, false); }
 /* Lock-free async-signal-safe variant for SIG_SUSPEND: never takes mem_lock and excludes builtin synthetic PE images (flags & 4). */
 extern "C" int tt_vm_program_prot_signal(const void *addr) { return vm_program_prot_impl(addr, true); }
+[[gnu::noinline, gnu::cold]] static bool vm_is_guest_region_miss(uintptr_t a)
+{
+    int prot = -1;
+    uint16_t flags = 0;
+    uintptr_t lo = 0, hi = 0;
+    uint64_t g_snap = 0, gs_snap = 0;
+    bool is_st = false;
+    auto look = [&] {
+        g_snap = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
+        gs_snap = __atomic_load_n(&vm_static_gen, __ATOMIC_ACQUIRE);
+        region_node *n = region_find((const void *)a);
+        if (n) {
+            lo = (uintptr_t)rget(n->r.base);
+            hi = lo + rget(n->r.size);
+            flags = rget(n->r.flags);
+            DWORD st = rget(n->r.state);
+            DWORD rp = rget(n->r.prot);
+            DWORD rt = rget(n->r.type);
+            prot = st == MEM_COMMIT ? (int)rp : 0x01;
+            is_st = region_is_static(rt, st == MEM_COMMIT ? rp : 0u);
+        } else {
+            lo = hi = 0;
+            flags = 0;
+            prot = -1;
+            is_st = false;
+        }
+        return true;
+    };
+    if (!vm_read(look) || prot < 0) return false;
+    const uint64_t use_gen = is_st ? gs_snap : g_snap;
+    if (!(use_gen & 1) && lo < hi && a >= lo && a < hi &&
+        __atomic_load_n(is_st ? &vm_static_gen : &vm_region_gen, __ATOMIC_ACQUIRE) == use_gen && !vm_prot_cache.busy) {
+        vm_prot_cache.busy = true;
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        vm_prot_cache.gen = 0;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_prot_cache.lo = lo;
+        vm_prot_cache.hi = hi;
+        vm_prot_cache.prot = prot;
+        vm_prot_cache.flags = flags;
+        vm_prot_cache.is_static = is_st;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_prot_cache.gen = use_gen;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_prot_cache.busy = false;
+    }
+    return (flags & 16u) == 0;
+}
+/* Async-signal-safe, strictly non-blocking positive check that addr lies in a live guest VM region
+ * (VirtualAlloc, MapViewOfFile, PE images, stacks — never host ELF/vDSO). Zero sched_yield, zero mem_lock. */
+extern "C" TT_NOSP bool tt_vm_is_guest_region_nowait(const void *addr)
+{
+    if (__builtin_expect(mem_lock_held, 0)) return false;
+    const uintptr_t a = (uintptr_t)addr;
+    if (__builtin_expect(!vm_prot_cache.busy, 1)) {
+        vm_prot_cache.busy = true;
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        const uint64_t g0 = __atomic_load_n(vm_prot_cache.is_static ? &vm_static_gen : &vm_region_gen, __ATOMIC_ACQUIRE);
+        const bool hit = !(g0 & 1) && vm_prot_cache.gen == g0 && a >= vm_prot_cache.lo && a < vm_prot_cache.hi;
+        const uint16_t fl = vm_prot_cache.flags;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_prot_cache.busy = false;
+        if (__builtin_expect(hit, 1)) return (fl & 16u) == 0;
+    }
+    return vm_is_guest_region_miss(a);
+}
 /* The address lies in memory of the program's own or in its view of a section (MEM_PRIVATE, MEM_MAPPED): no image, thunk or code of the runtime */
 bool tt_vm_program_no_image(const void *addr)
 {

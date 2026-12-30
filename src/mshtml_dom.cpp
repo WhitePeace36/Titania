@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <link.h>
 #include <new>
 #include <pthread.h>
 #include <string_view>
@@ -92,13 +93,16 @@ static bool dom_unwrap_byref(const VARIANT &in, VARIANT *out) { return mshtml_un
 template <class Obj>
 using DomSelfPin = tt::SelfPin<Obj>;
 
-static void *mshtml_dom_own_fbase()
+struct DomOwnRange { uintptr_t lo, hi; };
+static DomOwnRange mshtml_dom_own_range()
 {
-    static void *base = []() -> void * {
-        Dl_info dl{};
-        return dladdr((void *)&mshtml_dom_own_fbase, &dl) ? dl.dli_fbase : nullptr;
+    static DomOwnRange r = []() -> DomOwnRange {
+        struct dl_find_object o{};
+        if (_dl_find_object((void *)&mshtml_dom_own_range, &o) == 0 && o.dlfo_map_end > o.dlfo_map_start)
+            return { (uintptr_t)o.dlfo_map_start, (uintptr_t)o.dlfo_map_end };
+        return { 0, 0 };
     }();
-    return base;
+    return r;
 }
 
 static void *g_dom_node_vtbl = nullptr;
@@ -110,12 +114,12 @@ static void *g_txt_range_vtbl = nullptr;
 static void *dom_downcast_qi(tt::IUnknown *u, const GUID &priv_iid, void *expected_vtbl)
 {
     if (!u || !expected_vtbl) return nullptr;
-    void *base = mshtml_dom_own_fbase();
-    if (!base) return nullptr;
+    const DomOwnRange own = mshtml_dom_own_range();
+    if (!own.lo) return nullptr;
     void *vtbl = nullptr;
     if (!tt_probe_peek_copy(&vtbl, u, sizeof(vtbl)) || !vtbl) return nullptr;
-    Dl_info dl{};
-    if (!dladdr(vtbl, &dl) || dl.dli_fbase != base) return nullptr;
+    const uintptr_t va = (uintptr_t)vtbl;
+    if (va < own.lo || va >= own.hi) return nullptr;
     if (!tt_probe_com_slots(u, {})) return nullptr;
     struct QiScratch { GUID g; void *raw; };
     auto *sc = static_cast<QiScratch *>(tt_heap_alloc(sizeof(QiScratch), true));

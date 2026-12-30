@@ -1249,6 +1249,7 @@ static bool program_return(DWORD64 ip)
     int prot = tt_vm_program_prot((const void *)ip);
     return prot > 0 && (prot & 0xF0);   /* PAGE_EXECUTE* */
 }
+extern "C" bool tt_vm_is_guest_region_nowait(const void *addr);   /* kernel32_vm.cpp */
 /* True only when pc lies in executable text of Titania or a host ELF object (never arbitrary data or popped registers). */
 static bool host_exec_code(DWORD64 pc)
 {
@@ -1256,6 +1257,18 @@ static bool host_exec_code(DWORD64 pc)
     extern char __executable_start[], etext[], _end[];
     if (pc >= (DWORD64)(uintptr_t)__executable_start && pc < (DWORD64)(uintptr_t)_end)
         return pc < (DWORD64)(uintptr_t)etext;
+    {
+        unsigned cur_seq = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+        unsigned cached_seq = __atomic_load_n(&known_mod_hit.seq, __ATOMIC_RELAXED);
+        if (__builtin_expect(!(cur_seq & 1u) && cur_seq == cached_seq &&
+                             __atomic_load_n(&tt_modtab_cur, __ATOMIC_RELAXED) != NULL, 1)) {
+            __atomic_signal_fence(__ATOMIC_ACQUIRE);
+            uintptr_t lo = __atomic_load_n(&known_mod_hit.lo, __ATOMIC_RELAXED);
+            uintptr_t hi = __atomic_load_n(&known_mod_hit.hi, __ATOMIC_RELAXED);
+            if ((uintptr_t)pc >= lo && (uintptr_t)pc < hi) return false;
+        }
+    }
+    if (tt_vm_is_guest_region_nowait((const void *)(uintptr_t)pc)) return false;
     struct dl_find_object o;
     if (_dl_find_object((void *)(uintptr_t)pc, &o) != 0) return false;
     if (!o.dlfo_map_start) return true;
@@ -3547,13 +3560,13 @@ extern "C" void __attribute__((noreturn)) tt_fastfail_dispatch(EXCEPTION_RECORD 
     tt_exit_process((int)0xC0000409);
 }
 
-static uint16_t host_cs64 = 0x33;
+extern "C" { __attribute__((visibility("hidden"))) uint16_t tt_host_cs64 = 0x33; }
 static inline void ucontext_set_cs(ucontext_t *uc, uint16_t cs)
 {
     greg_t *g = uc->uc_mcontext.gregs;
     g[REG_CSGSFS] = (g[REG_CSGSFS] & ~(greg_t)0xffffu) | (greg_t)cs;
 }
-extern "C" void tt_ucontext_force_cs64(void *ucv) { ucontext_set_cs((ucontext_t *)ucv, host_cs64); }
+extern "C" void tt_ucontext_force_cs64(void *ucv) { ucontext_set_cs((ucontext_t *)ucv, tt_host_cs64); }
 
 static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c);
 void tt_ucontext_to_context(const void *uc, CONTEXT *c) { ucontext_to_context((const ucontext_t *)uc, c); }
@@ -3575,7 +3588,7 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
         g[REG_RIP] = (greg_t)c->Rip;
         g[REG_RSP] = (greg_t)c->Rsp;
         g[REG_EFL] = (greg_t)((c->EFlags & 0x250fd5u) | 0x202u);
-        uint16_t cs = (c->SegCs == 0x23u && (c->Rip >> 32) == 0 && (c->Rsp >> 32) == 0) ? (uint16_t)0x23u : host_cs64;
+        uint16_t cs = (c->SegCs == 0x23u && (c->Rip >> 32) == 0 && (c->Rsp >> 32) == 0) ? (uint16_t)0x23u : tt_host_cs64;
         ucontext_set_cs(uc, cs);
     }
     if ((f & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
@@ -3611,7 +3624,7 @@ static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
     c->R12 = g[REG_R12]; c->R13 = g[REG_R13]; c->R14 = g[REG_R14]; c->R15 = g[REG_R15];
     c->Rip = g[REG_RIP]; c->EFlags = (DWORD)g[REG_EFL];
     uint16_t cs = (uint16_t)(g[REG_CSGSFS] & 0xffffu);
-    c->SegCs = cs ? cs : host_cs64;
+    c->SegCs = cs ? cs : tt_host_cs64;
     c->SegDs = 0x2b;
     c->SegEs = 0x2b;
     c->SegFs = 0x53;
@@ -4936,7 +4949,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
                 uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40500;
                 uc->uc_mcontext.gregs[REG_RSP] = (greg_t)&ff->ctx;
                 uc->uc_mcontext.gregs[REG_RIP] = (greg_t)tt_fastfail_trampoline;
-                ucontext_set_cs(uc, host_cs64);
+                ucontext_set_cs(uc, tt_host_cs64);
                 return;
             }
         }
@@ -5173,7 +5186,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     /* KiUserExceptionDispatcher and any instrumentation callback are 64-bit code (> 4 GiB):
      * if the guest faulted in 32-bit compatibility mode (CS = 0x23, Heaven's Gate), rt_sigreturn
      * MUST restore 64-bit __USER_CS or returning to kued/cb immediately #GP-faults. */
-    ucontext_set_cs(uc, host_cs64);
+    ucontext_set_cs(uc, tt_host_cs64);
     if (sig == SIGTRAP) trap_leave(uc);
 }
 /* syscall.cpp: "int N" that Windows refuses with a #GP (error code: the gate, N << 3 | 2) but Linux runs (int 0x80, a
@@ -5752,7 +5765,7 @@ void tt_seh_init(void)
     {
         uint16_t cs = 0;
         __asm__ volatile("mov %%cs, %0" : "=r"(cs));
-        if (cs) host_cs64 = cs;
+        if (cs) tt_host_cs64 = cs;
         alignas(16) uint8_t fx[512] = {};
         __asm__ volatile("fxsave %0" : "=m"(fx));
         uint32_t m = 0; memcpy(&m, fx + 28, 4);

@@ -76,12 +76,20 @@ extern unsigned tt_fs_watch_ms;
 extern int tt_fs_open_test;               /* TitaniaSehGuardTest 0x7E570009 */
 void tt_fs_watch_end(tt_sig_top *top);    /* the thread is gone, its memory goes next */
 extern "C" __attribute__((visibility("hidden"))) bool tt_has_fsgsbase;   /* seh.cpp */
-[[gnu::always_inline]] static inline uintptr_t tt_fs_base(void)
+[[gnu::noinline, gnu::cold, gnu::no_stack_protector]] static uintptr_t tt_fs_base_syscall(void)
 {
     uintptr_t v = 0;
-    if (__builtin_expect(tt_has_fsgsbase, 1)) __asm__ volatile("rdfsbase %0" : "=r"(v));
-    else syscall(SYS_arch_prctl, ARCH_GET_FS, &v);   /* (libc's syscall reads %fs only when the call fails) */
+    syscall(SYS_arch_prctl, ARCH_GET_FS, &v);   /* (libc's syscall reads %fs only when the call fails) */
     return v;
+}
+[[gnu::always_inline]] static inline uintptr_t tt_fs_base(void)
+{
+    if (__builtin_expect(tt_has_fsgsbase, 1)) {
+        uintptr_t v;
+        __asm__ volatile("rdfsbase %0" : "=r"(v));
+        return v;
+    }
+    return tt_fs_base_syscall();
 }
 #else
 #include <asm/ldt.h>
@@ -91,10 +99,14 @@ __attribute__((stdcall)) bool tt_thread_has_teb(void);
 #endif
 
 #ifdef __x86_64__
+[[gnu::noinline, gnu::cold, gnu::no_stack_protector]] static void tt_fs_base_set_syscall(uintptr_t v)
+{
+    syscall(SYS_arch_prctl, ARCH_SET_FS, v);
+}
 [[gnu::always_inline]] static inline void tt_fs_base_set(uintptr_t v)
 {
-    if (tt_has_fsgsbase) __asm__ volatile("wrfsbase %0" : : "r"(v) : "memory");   /* (the program still reads its selector) */
-    else syscall(SYS_arch_prctl, ARCH_SET_FS, v);
+    if (__builtin_expect(tt_has_fsgsbase, 1)) __asm__ volatile("wrfsbase %0" : : "r"(v) : "memory");   /* (the program still reads its selector) */
+    else tt_fs_base_set_syscall(v);
 }
 /* The thread's TEB as GS base again after a wrgsbase of the program's: an access violation and a thread switch do
  * that on Windows, a system call does not (recorded: q1440.gs.wrbase_own.*). Base 0 is fault_handler's, at the first access.
@@ -148,12 +160,13 @@ static inline void tt_sig_teb(const void *ucv)
  * (AI1-1). One that comes into it waits all the same: true, it is queued again and blocked until the handler is through. (seh.cpp) */
 bool tt_sig_wait(int sig, siginfo_t *si, void *ucv);
 #endif
-/* Ends: a watchdog that ends the process and never returns. It must not wait: the handler it would wait for may be what hangs (IWR-2) */
-template <void (*Handler)(int, siginfo_t *, void *), bool Ends = false>
-[[gnu::no_stack_protector]] void tt_sig_entry(int sig, siginfo_t *si, void *ucv)
+/* Slow path for tt_sig_entry: handles tt_sig_wait, non-fsgsbase / bad FS / TCB repair, and tt_fs_stored post-check.
+ * Kept out-of-line so the 99.999% host-FS NoWait+DirectNoInline hot path has zero non-tail calls, zero frame, and tail-jmps Handler. */
+template <void (*Handler)(int, siginfo_t *, void *), bool NoWait, bool DirectNoInline>
+[[gnu::noinline, gnu::cold, gnu::no_stack_protector]] void tt_sig_entry_slow(int sig, siginfo_t *si, void *ucv)
 {
 #ifdef __x86_64__
-    if (!Ends && tt_sig_wait(sig, si, ucv)) return;
+    if (!NoWait && __builtin_expect(sig != SIGSYS, 1) && tt_sig_wait(sig, si, ucv)) return;
 #endif
     tt_sig_segments(ucv);
 #ifdef __i386__
@@ -161,11 +174,80 @@ template <void (*Handler)(int, siginfo_t *, void *), bool Ends = false>
     greg_t &fs = ((ucontext_t *)ucv)->uc_mcontext.gregs[REG_FS];
     if (__builtin_expect(tt_teb_fs && (fs & 0xffff) != tt_teb_fs, 0) && tt_thread_has_teb()) fs = tt_teb_fs;
 #endif
-    auto h = Handler;
-    __asm__("" : "+r"(h));   /* never inlined: nothing of it may read the thread data before the line above */
-    h(sig, si, ucv);
+    if constexpr (DirectNoInline) {
+        __asm__ volatile("" ::: "memory");
+        Handler(sig, si, ucv);
+    } else {
+        auto h = Handler;
+        __asm__("" : "+r"(h));   /* never inlined: nothing of it may read the thread data before the line above */
+        h(sig, si, ucv);
+    }
 #ifdef __x86_64__
     tt_sig_fs_site(ucv);
+#endif
+}
+/* NoWait: watchdogs or SIGSYS that never wait on tt_sig_wait. DirectNoInline: Handler is [[gnu::noinline, gnu::noipa]],
+ * allowing a direct call / tail jmp without risking TLS hoist above tt_sig_segments. */
+template <void (*Handler)(int, siginfo_t *, void *), bool NoWait = false, bool DirectNoInline = false>
+[[gnu::no_stack_protector]] void tt_sig_entry(int sig, siginfo_t *si, void *ucv)
+{
+#ifdef __x86_64__
+    if constexpr (NoWait) {
+        if (tt_sig_top *top = tt_sig_top_of(ucv)) {
+            if (__builtin_expect(!tt_has_fsgsbase, 0)) {
+                tt_sig_entry_slow<Handler, NoWait, DirectNoInline>(sig, si, ucv);
+                return;
+            }
+            uintptr_t fs;
+            __asm__ volatile("rdfsbase %0" : "=r"(fs));
+            const uintptr_t base = top->base;
+            const uintptr_t *tcb = (const uintptr_t *)base;
+            if (__builtin_expect(fs != base || tcb[0] != base || tcb[2] != base || tcb[1] != top->dtv, 0)) {
+                tt_sig_entry_slow<Handler, NoWait, DirectNoInline>(sig, si, ucv);
+                return;
+            }
+        }
+        if (__builtin_expect(__atomic_load_n(&tt_fs_stored, __ATOMIC_RELAXED), 0)) {
+            tt_sig_entry_slow<Handler, NoWait, DirectNoInline>(sig, si, ucv);
+            return;
+        }
+        if constexpr (DirectNoInline) {
+            __asm__ volatile("" ::: "memory");
+            Handler(sig, si, ucv);
+        } else {
+            auto h = Handler;
+            __asm__("" : "+r"(h));
+            h(sig, si, ucv);
+        }
+        return;
+    }
+    if (__builtin_expect(sig != SIGSYS, 1) && tt_sig_wait(sig, si, ucv)) return;
+    tt_sig_segments(ucv);
+    if (__builtin_expect(!__atomic_load_n(&tt_fs_stored, __ATOMIC_RELAXED), 1)) {
+        if constexpr (DirectNoInline) {
+            __asm__ volatile("" ::: "memory");
+            Handler(sig, si, ucv);
+        } else {
+            auto h = Handler;
+            __asm__("" : "+r"(h));
+            h(sig, si, ucv);
+        }
+        return;
+    }
+    tt_sig_entry_slow<Handler, true, DirectNoInline>(sig, si, ucv);
+#else
+    tt_sig_segments(ucv);
+    /* the TEB again, for the program too: a thread switch does that on Windows (recorded: q1440.fs.mov_0.GetThreadContext.running, x86) */
+    greg_t &fs = ((ucontext_t *)ucv)->uc_mcontext.gregs[REG_FS];
+    if (__builtin_expect(tt_teb_fs && (fs & 0xffff) != tt_teb_fs, 0) && tt_thread_has_teb()) fs = tt_teb_fs;
+    if constexpr (DirectNoInline) {
+        __asm__ volatile("" ::: "memory");
+        Handler(sig, si, ucv);
+    } else {
+        auto h = Handler;
+        __asm__("" : "+r"(h));   /* never inlined: nothing of it may read the thread data before the line above */
+        h(sig, si, ucv);
+    }
 #endif
 }
 

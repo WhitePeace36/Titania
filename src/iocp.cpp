@@ -4311,7 +4311,7 @@ static WINAPI BOOL tt_CancelIo(HANDLE h)
 /* ------------------------------------------------------------------ synchronous I/O cancellation (tt::SyncIo, titania.h) */
 extern bool tt_signal_foreign(int sig, siginfo_t *si, void *ucv);   /* syscall.cpp: a host handler took a delivery from outside */
 extern void tt_ws2_iowake_on_reactor(void);                         /* ws2_32.cpp: clear reactor_kicked bit on SIG_SOCKWAKE delivery */
-static void iowake_handler(int sig, siginfo_t *si, void *ucv)
+[[gnu::noinline, gnu::noipa]] static void iowake_handler(int sig, siginfo_t *si, void *ucv)
 {
     if (tt_signal_foreign(sig, si, ucv)) return;
     tt_ws2_iowake_on_reactor();
@@ -4322,7 +4322,7 @@ static int iowake_ready;
 void tt_iowake_prepare(void)
 {
     if (__atomic_load_n(&iowake_ready, __ATOMIC_ACQUIRE)) return;   /* idempotent: a racing second sigaction installs the same */
-    struct sigaction sa = {}; sa.sa_sigaction = tt_sig_entry<iowake_handler>; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_SIGINFO | SA_ONSTACK;   /* no SA_RESTART */
+    struct sigaction sa = {}; sa.sa_sigaction = tt_sig_entry<iowake_handler, false, true>; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_SIGINFO | SA_ONSTACK;   /* no SA_RESTART */
     sigaction(SIG_IOWAKE, &sa, nullptr);
     __atomic_store_n(&iowake_ready, 1, __ATOMIC_RELEASE);
 }

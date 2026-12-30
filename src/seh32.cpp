@@ -82,6 +82,7 @@ extern "C" void tt__alloca_probe(void);
 extern "C" char tt__chkstk_p1[], tt__chkstk_p2[], tt__chkstk_p3[];
 extern "C" char tt__chkstk_u1[], tt__chkstk_u2[], tt__chkstk_u3[];
 extern "C" int tt_vm_program_prot(const void *addr);
+extern "C" bool tt_vm_is_guest_region_nowait(const void *addr);
 namespace tt_process { int tt_log_fd(void); int tt_log_fd_cached(void); void tt_log_flush_sync(void); }
 
 /* ------------------------------------------------------------------ vectored handlers */
@@ -1319,6 +1320,7 @@ static bool in_host_code(uintptr_t pc)
     if (mod_builtin >= 0) return mod_builtin != 0;
     if (titania_len && pc - titania_lo < titania_len) return true;
     if (vdso_len && pc - vdso_lo < vdso_len) return true;
+    if (tt_vm_is_guest_region_nowait((const void *)pc)) return false;
     struct dl_find_object o;
     return _dl_find_object((void *)pc, &o) == 0;   /* lock-free & async-signal-safe (never dladdr in SIGSEGV) */
 }
@@ -2516,8 +2518,6 @@ extern "C" bool tt_pc_is_guest_code(uintptr_t pc, tt_walk_module &in)
     if (!tt_peek_u8((const void *)pc, &b)) return false;
     if (in.find(pc)) return true;
     if ((titania_len && pc - titania_lo < titania_len) || (vdso_len && pc - vdso_lo < vdso_len)) return false;
-    struct dl_find_object o;
-    if (_dl_find_object((void *)pc, &o) == 0) return false;
     int prot = tt_vm_program_prot((const void *)pc);
     return prot > 0 && (prot & 0xF0);
 }

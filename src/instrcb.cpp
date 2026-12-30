@@ -271,8 +271,7 @@ __asm__(".pushsection .text\n"
         "    jnz 1b\n"
         "    movq -0x18(%rbp), %rsi\n"
         "    jmp 3f\n"
-        "2:  subq $0x20, %rsp\n"
-        "    andq $-16, %rsp\n"
+        "2:  subq $0x20, %rsp\n"                 /* rsp is already rbp - 0x80 (16-byte aligned) */
         "3:  testq %r11, %r11\n"
         "    jz 4f\n"
         "    call *%r11\n"
@@ -302,6 +301,23 @@ __asm__(".pushsection .text\n"
         "    movq tt_instr_callback(%rip), %rcx\n"
         "    testq %rcx, %rcx\n"
         "    jz 6f\n"
+        "    testl $0x44500, %r11d\n"            /* TF | DF | NT | AC ? */
+        "    jnz 13f\n"
+        "    xorl %r9d, %r9d\n"
+        "    movq %rax, %r8\n"                   /* save NTSTATUS */
+        "    movl %r11d, %edx\n"
+        "    movb %dl, %ah\n"                    /* low 8 bits of RFLAGS into AH (no REX prefix) */
+        "    shrl $11, %edx\n"
+        "    andl $1, %edx\n"
+        "    addb $0x7f, %dl\n"                  /* OF = (r11 >> 11) & 1 */
+        "    sahf\n"                             /* restores SF, ZF, AF, PF, CF; preserves OF */
+        "    movq %r8, %rax\n"                   /* restore NTSTATUS */
+        "    movl $0, %edx\n"
+        "    movl $0, %r8d\n"
+        "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
+        "    .cfi_def_cfa %rsp, 8\n"
+        "    jmp *%rcx\n"
+        "13: .cfi_escape 0x0f,0x05,0x77,0x00,0x06,0x23,0x08\n"
         "    xorl %edx, %edx\n"
         "    xorl %r8d, %r8d\n"
         "    xorl %r9d, %r9d\n"
@@ -312,12 +328,31 @@ __asm__(".pushsection .text\n"
         "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
         "    .cfi_def_cfa %rsp, 8\n"
         "    jmp *%rcx\n"
-        "9:  subq $0x1000, %r10\n"
+        "9:  .cfi_escape 0x0f,0x05,0x77,0x00,0x06,0x23,0x08\n"
+        "    subq $0x1000, %r10\n"
         "    shlq $5, %r10\n"
         "    addq tt_instr_w32_stub_base(%rip), %r10\n"
         "    jmp 10b\n"
         "6:  movq %r10, %rcx\n"                  /* sysretq parity: RCX = stub's post-syscall ret, R11 = RFLAGS */
         "    .cfi_escape 0x0f,0x05,0x77,0x00,0x06,0x23,0x08\n"
+        "    testl $0x44500, %r11d\n"            /* TF | DF | NT | AC ? */
+        "    jnz 14f\n"
+        "    xorl %r8d, %r8d\n"
+        "    xorl %r9d, %r9d\n"
+        "    movq %rax, %r10\n"                  /* save NTSTATUS */
+        "    movl %r11d, %edx\n"
+        "    movb %dl, %ah\n"
+        "    shrl $11, %edx\n"
+        "    andl $1, %edx\n"
+        "    addb $0x7f, %dl\n"                  /* OF = (r11 >> 11) & 1 */
+        "    sahf\n"
+        "    movq %r10, %rax\n"                  /* restore NTSTATUS */
+        "    movl $0, %edx\n"
+        "    movl $0, %r10d\n"
+        "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
+        "    .cfi_def_cfa %rsp, 8\n"
+        "    ret\n"
+        "14: .cfi_escape 0x0f,0x05,0x77,0x00,0x06,0x23,0x08\n"
         "    xorl %edx, %edx\n"
         "    xorl %r8d, %r8d\n"
         "    xorl %r9d, %r9d\n"
@@ -464,17 +499,21 @@ LONG tt_instr_set(void *cb)
 {
     extern uint8_t *tt_ntdll_stubs(void);
     extern bool tt_syscall_instrument(bool on);
+    extern void tt_sud_hooks_set_instr(bool on);
     uint8_t *stubs = tt_ntdll_stubs();
     if (!stubs) return (LONG)0xC00000BB;   /* STATUS_NOT_SUPPORTED */
     pthread_mutex_lock(&instr_lock);
     __atomic_store_n(&tt_instr_stub_base, stubs, __ATOMIC_RELEASE);
-    /* on: the callback before the table (a call the table sends to tt_instr_nt_entry finds it); off: the callback goes
-     * first, calls already in tt_instr_nt_entry return plainly */
+    /* on: hooks flag before callback before table; off: callback goes first, then hooks flag */
+    if (cb) tt_sud_hooks_set_instr(true);
     void *old = __atomic_exchange_n(&tt_instr_callback, cb, __ATOMIC_SEQ_CST);
     LONG st = 0;
     if (!old != !cb && !tt_syscall_instrument(cb != NULL)) {
         __atomic_store_n(&tt_instr_callback, old, __ATOMIC_SEQ_CST);
+        tt_sud_hooks_set_instr(old != NULL);
         st = (LONG)0xC00000BB;
+    } else if (!cb) {
+        tt_sud_hooks_set_instr(false);
     }
     pthread_mutex_unlock(&instr_lock);
     return st;

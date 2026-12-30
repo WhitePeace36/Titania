@@ -25732,3 +25732,14 @@ src/ntdll_vm.cpp                       ^test_arc_vm_hotpath_1440\b
 src/ntdll.cpp                          ^test_arc_vm_hotpath_1440\b
 src/amd_gpu.cpp                        ^test_arc_vm_hotpath_1440\b
 tests/test_arc_vm_hotpath_1440.c       ^test_arc_vm_hotpath_1440\b
+src/util/sig_entry.h                   ^test_arc_sigsys_fast_1440\b
+src/syscall.cpp                        ^test_arc_sigsys_fast_1440\b
+src/kernel32_vm.cpp                    ^test_arc_sigsys_fast_1440\b
+src/instrcb.cpp                        ^test_arc_sigsys_fast_1440\b
+src/process_suspend.cpp                ^test_arc_sigsys_fast_1440\b
+src/iocp.cpp                           ^test_arc_sigsys_fast_1440\b
+src/seh.cpp                            ^test_arc_sigsys_fast_1440\b
+src/seh32.cpp                          ^test_arc_sigsys_fast_1440\b
+src/loader.cpp                         ^test_arc_sigsys_fast_1440\b
+src/mshtml_dom.cpp                     ^test_arc_sigsys_fast_1440\b
+tests/test_arc_sigsys_fast_1440.c      ^test_arc_sigsys_fast_1440\b
