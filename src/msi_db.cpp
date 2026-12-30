@@ -712,13 +712,21 @@ void aux_on_swap_remove(TableAux &a, size_t idx, size_t last)
 bool aux_ensure_pos(const Table &t, TableAux &a)
 {
     if (a.pos_valid && aux_fresh(t, a)) return true;
-    size_t est = 0;
-    if (!tt::checked_mul(t.rows.size(), (size_t)48u, &est) || !tt::checked_add(est, (size_t)64u, &est) ||
+    const size_t n = t.rows.size();
+    size_t want = 0, buckets = 0, bkt_bytes = 0, node_bytes = 0, est = 0;
+    if (!tt::checked_mul(n, (size_t)2u, &want) || !tt::checked_add(want, (size_t)8u, &want))
+        return false;
+    size_t base_bkt = want < 16u ? 16u : want;
+    if (!tt::checked_mul(base_bkt, (size_t)3u, &buckets) ||
+        !tt::checked_mul(buckets, sizeof(void *), &bkt_bytes) ||
+        !tt::checked_mul(n, sizeof(decltype(a.row_pos)::value_type) + 32u, &node_bytes) ||
+        !tt::checked_add(bkt_bytes, node_bytes, &est) ||
+        !tt::checked_add(est, (size_t)64u, &est) ||
         !tt::try_alloc_probe(est))
         return false;
     a.row_pos.clear();
-    a.row_pos.reserve(t.rows.size() * 2 + 8);
-    for (size_t i = 0; i < t.rows.size(); i++) a.row_pos[t.rows[i].get()] = i;
+    a.row_pos.reserve(want);
+    for (size_t i = 0; i < n; i++) a.row_pos[t.rows[i].get()] = i;
     a.pos_valid = true;
     aux_stamp(t, a);
     return true;

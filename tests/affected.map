@@ -22704,3 +22704,24 @@ src/ntdll_so.c                        ^test_p0_bodycam_eac_p9_1440\b
 Makefile                              ^test_p0_bodycam_eac_p9_1440\b
 tests/anticheat_unix.c                ^test_p0_bodycam_eac_p9_1440\b
 tests/test_p0_bodycam_eac_p9_1440.c   ^test_p0_bodycam_eac_p9_1440\b
+
+# test_h46_p1_oom03_06_dd_1440: Hunt 46 P1 H46-PKO-10, H46-OOM-06, H46-OOM-03, H46-AV-03
+src/ddraw.cpp                         ^test_h46_p1_oom03_06_dd_1440\b
+src/msasn1.cpp                        ^test_h46_p1_oom03_06_dd_1440\b
+src/snmp_net_ext.cpp                  ^test_h46_p1_oom03_06_dd_1440\b
+src/p3_nobuiltin_c.cpp                ^test_h46_p1_oom03_06_dd_1440\b
+src/kernel32_heap.cpp                 ^test_h46_p1_oom03_06_dd_1440\b
+src/msvcrt.cpp                        ^test_h46_p1_oom03_06_dd_1440\b
+src/perflib.cpp                       ^test_h46_p1_oom03_06_dd_1440\b
+src/dhcpcsvc.cpp                      ^test_h46_p1_oom03_06_dd_1440\b
+src/msi_db.cpp                        ^test_h46_p1_oom03_06_dd_1440\b
+src/kernel32_nls_cal_ext.cpp          ^test_h46_p1_oom03_06_dd_1440\b
+src/spawn.cpp                         ^test_h46_p1_oom03_06_dd_1440\b
+src/writewatch.cpp                    ^test_h46_p1_oom03_06_dd_1440\b
+src/ws2_32_dns.cpp                    ^test_h46_p1_oom03_06_dd_1440\b
+src/ws2_32_ws1.cpp                    ^test_h46_p1_oom03_06_dd_1440\b
+src/mm_drivers.cpp                    ^test_h46_p1_oom03_06_dd_1440\b
+src/mmio.cpp                          ^test_h46_p1_oom03_06_dd_1440\b
+src/winmm_midi.cpp                    ^test_h46_p1_oom03_06_dd_1440\b
+src/winmm_wave.cpp                    ^test_h46_p1_oom03_06_dd_1440\b
+tests/test_h46_p1_oom03_06_dd_1440.c  ^test_h46_p1_oom03_06_dd_1440\b

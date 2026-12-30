@@ -4528,15 +4528,22 @@ void halve(RECT &r, POINT &p) { p.x /= 2; p.y /= 2; r.left /= 2; r.top /= 2; r.r
 HRESULT copy_rect(Surface *dst, POINT p, Surface *src, const RECT &r)
 {
     LONG sx = r.left, sy = r.top, w = r.right - r.left, h = r.bottom - r.top, dx = p.x, dy = p.y;
+    if (w <= 0 || h <= 0) return DD_OK;
     const bool any_client = src->st->client || dst->st->client;
     if (src->fmt.kind == K_PAL4) {
+        size_t slo = (size_t)sx >> 1, shi = (size_t)(sx + w + 1) >> 1, sn = shi - slo;
+        size_t dlo = (size_t)dx >> 1, dhi = (size_t)(dx + w + 1) >> 1, dn = dhi - dlo;
+        uintptr_t s_lo = (uintptr_t)src->st->bits + (size_t)sy * src->st->pitch + slo;
+        uintptr_t s_hi = (uintptr_t)src->st->bits + (size_t)(sy + h - 1) * src->st->pitch + shi;
+        uintptr_t d_lo = (uintptr_t)dst->st->bits + (size_t)dy * dst->st->pitch + dlo;
+        uintptr_t d_hi = (uintptr_t)dst->st->bits + (size_t)(dy + h - 1) * dst->st->pitch + dhi;
+        bool rev_y = (dst->st->bits == src->st->bits && dy > sy) || (s_lo < d_hi && d_lo < s_hi && d_lo > s_lo);
+        LONG y_start = rev_y ? h - 1 : 0, y_end = rev_y ? -1 : h, y_step = rev_y ? -1 : 1;
         if (any_client) {
-            size_t slo = (size_t)sx >> 1, shi = (size_t)(sx + w + 1) >> 1, sn = shi - slo;
-            size_t dlo = (size_t)dx >> 1, dhi = (size_t)(dx + w + 1) >> 1, dn = dhi - dlo;
             std::unique_ptr<uint8_t, decltype(&free)> sbuf((uint8_t *)malloc(sn ? sn : 1), free);
             std::unique_ptr<uint8_t, decltype(&free)> dbuf((uint8_t *)malloc(dn ? dn : 1), free);
             if (!sbuf || !dbuf) return DDERR_OUTOFMEMORY;
-            for (LONG y = 0; y < h; y++) {
+            for (LONG y = y_start; y != y_end; y += y_step) {
                 const uint8_t *sraw = src->st->bits + (size_t)(sy + y) * src->st->pitch + slo;
                 uint8_t *draw = dst->st->bits + (size_t)(dy + y) * dst->st->pitch + dlo;
                 if (!tt_peek_copy(sbuf.get(), sraw, sn)) return DDERR_INVALIDPARAMS;
@@ -4549,10 +4556,18 @@ HRESULT copy_rect(Surface *dst, POINT p, Surface *src, const RECT &r)
             dst->uniq++;
             return DD_OK;
         }
-        for (LONG y = 0; y < h; y++) {
+        for (LONG y = y_start; y != y_end; y += y_step) {
             const uint8_t *srow = src->st->bits + (size_t)(sy + y) * src->st->pitch;
             uint8_t *drow = dst->st->bits + (size_t)(dy + y) * dst->st->pitch;
-            for (LONG x = 0; x < w; x++) wr_pal4(drow, dx + x, rd_pal4(srow, sx + x));
+            uintptr_t rs_lo = (uintptr_t)srow + slo, rs_hi = (uintptr_t)srow + shi;
+            uintptr_t rd_lo = (uintptr_t)drow + dlo, rd_hi = (uintptr_t)drow + dhi;
+            bool rev_x = (rs_lo < rd_hi && rd_lo < rs_hi) &&
+                         (rd_lo > rs_lo || (rd_lo == rs_lo && (dx & 1) > (sx & 1)));
+            if (rev_x) {
+                for (LONG x = w - 1; x >= 0; x--) wr_pal4(drow, dx + x, rd_pal4(srow, sx + x));
+            } else {
+                for (LONG x = 0; x < w; x++) wr_pal4(drow, dx + x, rd_pal4(srow, sx + x));
+            }
         }
         dst->uniq++;
         return DD_OK;
@@ -4561,10 +4576,16 @@ HRESULT copy_rect(Surface *dst, POINT p, Surface *src, const RECT &r)
     if (src->fmt.kind == K_BLOCK) { bpx = src->fmt.bpp == 4 ? 8 : 16; sx /= 4; sy /= 4; dx /= 4; dy /= 4; w = (w + 3) / 4; h = (h + 3) / 4; }
     else bpx = (size_t)fmt_bytes(src->fmt);
     size_t nbytes = (size_t)w * bpx;
+    uintptr_t s_lo = (uintptr_t)src->st->bits + (size_t)sy * src->st->pitch + (size_t)sx * bpx;
+    uintptr_t s_hi = (uintptr_t)src->st->bits + (size_t)(sy + h - 1) * src->st->pitch + (size_t)sx * bpx + nbytes;
+    uintptr_t d_lo = (uintptr_t)dst->st->bits + (size_t)dy * dst->st->pitch + (size_t)dx * bpx;
+    uintptr_t d_hi = (uintptr_t)dst->st->bits + (size_t)(dy + h - 1) * dst->st->pitch + (size_t)dx * bpx + nbytes;
+    bool rev_y = (dst->st->bits == src->st->bits && dy > sy) || (s_lo < d_hi && d_lo < s_hi && d_lo > s_lo);
+    LONG y_start = rev_y ? h - 1 : 0, y_end = rev_y ? -1 : h, y_step = rev_y ? -1 : 1;
     if (any_client) {
         std::unique_ptr<uint8_t, decltype(&free)> row_buf((uint8_t *)malloc(nbytes ? nbytes : 1), free);
         if (!row_buf) return DDERR_OUTOFMEMORY;
-        for (LONG y = 0; y < h; y++) {
+        for (LONG y = y_start; y != y_end; y += y_step) {
             const uint8_t *sraw = src->st->bits + (size_t)(sy + y) * src->st->pitch + (size_t)sx * bpx;
             uint8_t *draw = dst->st->bits + (size_t)(dy + y) * dst->st->pitch + (size_t)dx * bpx;
             if (!tt_peek_copy(row_buf.get(), sraw, nbytes)) return DDERR_INVALIDPARAMS;
@@ -4573,7 +4594,7 @@ HRESULT copy_rect(Surface *dst, POINT p, Surface *src, const RECT &r)
         dst->uniq++;
         return DD_OK;
     }
-    for (LONG y = 0; y < h; y++)
+    for (LONG y = y_start; y != y_end; y += y_step)
         memmove(dst->st->bits + (size_t)(dy + y) * dst->st->pitch + (size_t)dx * bpx, src->st->bits + (size_t)(sy + y) * src->st->pitch + (size_t)sx * bpx,
                 nbytes);
     dst->uniq++;
@@ -7499,8 +7520,15 @@ static HRESULT WINAPI tt_D3DRealloc(void **p_return, size_t size)
         np = tt_heap_realloc(old_p, size, true);
         if (!np) return DDERR_OUTOFMEMORY;
         if (size > old_sz) memset((BYTE *)np + old_sz, 0, size - old_sz);
-        g_d3dim_allocs.erase(it);
-        g_d3dim_allocs[np] = size;
+        if (np != old_p) {
+            auto nh = g_d3dim_allocs.extract(it);
+            nh.key() = np;
+            nh.mapped() = size;
+            auto res = g_d3dim_allocs.insert(std::move(nh));
+            if (!res.inserted) res.position->second = size;
+        } else {
+            it->second = size;
+        }
     }
     *p_return = np;
     return DD_OK;

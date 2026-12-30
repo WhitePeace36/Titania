@@ -24,6 +24,7 @@
 #include "util/leaf.h"
 #include "util/mem_block.h"
 #include "util/page_scan.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include <limits.h>
 #include <sys/syscall.h>
@@ -640,8 +641,9 @@ static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
     onexit_table tab;
     if (!tt_peek_copy(&tab, t, sizeof tab)) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
     size_t alloc_cap = 0;
+    auto it = onexit_table_bufs.end();
     if (tab.first) {
-        auto it = onexit_table_bufs.find((uintptr_t)tab.first);
+        it = onexit_table_bufs.find((uintptr_t)tab.first);
         if (it == onexit_table_bufs.end()) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
         alloc_cap = it->second;
     }
@@ -654,12 +656,33 @@ static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
         vfn *old = tab.first;
         vfn *b = (vfn *)malloc(ncap * sizeof(vfn));
         if (!b) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
+        if (!old) {
+            size_t need = sizeof(decltype(onexit_table_bufs)::value_type) + 64u;
+            size_t bc = onexit_table_bufs.bucket_count(), next = 0;
+            if (!tt::checked_add(onexit_table_bufs.size(), (size_t)1u, &next)) { free(b); pthread_mutex_unlock(&onexit_table_lock); return -1; }
+            if (next >= bc) {
+                size_t base = bc < 16u ? 16u : bc, buckets = 0, bbytes = 0;
+                if (!tt::checked_mul(base, (size_t)3u, &buckets) ||
+                    !tt::checked_mul(buckets, sizeof(void *), &bbytes) ||
+                    !tt::checked_add(need, bbytes, &need)) {
+                    free(b); pthread_mutex_unlock(&onexit_table_lock); return -1;
+                }
+            }
+            if (!tt::try_alloc_probe(need)) { free(b); pthread_mutex_unlock(&onexit_table_lock); return -1; }
+        }
         if (used && !tt_peek_copy(b, old, used * sizeof(vfn))) { free(b); pthread_mutex_unlock(&onexit_table_lock); return -1; }
         b[used] = f;
         onexit_table ntab = { b, b + used + 1, b + ncap };
         if (!tt_poke_copy(t, &ntab, sizeof ntab)) { free(b); pthread_mutex_unlock(&onexit_table_lock); return -1; }
-        if (old) { onexit_table_bufs.erase((uintptr_t)old); free(old); }
-        onexit_table_bufs[(uintptr_t)b] = ncap;
+        if (old) {
+            auto nh = onexit_table_bufs.extract(it);
+            free(old);
+            nh.key() = (uintptr_t)b;
+            nh.mapped() = ncap;
+            onexit_table_bufs.insert(std::move(nh));
+        } else {
+            onexit_table_bufs[(uintptr_t)b] = ncap;
+        }
         pthread_mutex_unlock(&onexit_table_lock);
         return 0;
     }

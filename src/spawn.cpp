@@ -3716,11 +3716,11 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
             void *pp_v = nullptr;
             if (peb && tt_peek_ptr(peb + PEB_ProcessParameters, &pp_v) && pp_v) {
                 UNICODE_STRING di{};
-                if (tt_poke_copy(&di, &((RTL_USER_PROCESS_PARAMETERS *)pp_v)->DesktopInfo, sizeof di) && di.Buffer) {
+                if (tt_peek_copy(&di, &((RTL_USER_PROCESS_PARAMETERS *)pp_v)->DesktopInfo, sizeof di) && di.Buffer) {
                     size_t chars = di.Length / 2u;
                     if (chars <= 32767u) {
                         opt.si_desktop.resize(chars);
-                        if (!chars || tt_poke_copy(opt.si_desktop.data(), di.Buffer, chars * 2u))
+                        if (!chars || tt_peek_copy(opt.si_desktop.data(), di.Buffer, chars * 2u))
                             opt.has_desktop = true;
                         else
                             opt.si_desktop.clear();

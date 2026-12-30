@@ -3411,8 +3411,11 @@ static WINAPI void *tt_SnmpUtilMemReAlloc(void *pMem, UINT nBytes)
     if ((size_t)nBytes > old_sz)
         memset((BYTE *)np + old_sz, 0, (size_t)nBytes - old_sz);
     if (np != pMem) {
-        st.allocs.erase(it);
-        st.allocs[np] = (size_t)nBytes;
+        auto nh = st.allocs.extract(it);
+        nh.key() = np;
+        nh.mapped() = (size_t)nBytes;
+        auto res = st.allocs.insert(std::move(nh));
+        if (!res.inserted) res.position->second = (size_t)nBytes;
     } else {
         it->second = (size_t)nBytes;
     }
@@ -9488,7 +9491,7 @@ static DWORD mpr_info_rebuild(const RTR_INFO_BLOCK_HEADER_ *src, bool has_skip, 
     if (!src || !ppNew || !tt_mem_readable(src, MPR_INFO_HDR_MIN_) || !tt_mem_writable(ppNew, sizeof(*ppNew)))
         return ERROR_INVALID_PARAMETER;
     DWORD hdr_words[3];
-    if (!tt_poke_copy(hdr_words, src, MPR_INFO_HDR_MIN_)) return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_copy(hdr_words, src, MPR_INFO_HDR_MIN_)) return ERROR_INVALID_PARAMETER;
     const DWORD src_ver = hdr_words[0];
     const DWORD src_sz = hdr_words[1];
     const DWORD src_cnt = hdr_words[2];
@@ -9501,7 +9504,7 @@ static DWORD mpr_info_rebuild(const RTR_INFO_BLOCK_HEADER_ *src, bool has_skip, 
     std::vector<BYTE> snap;
     if (!tt::try_vec_grow(snap, src_sz)) return ERROR_NOT_ENOUGH_MEMORY;
     snap.resize(src_sz);
-    if (!tt_poke_copy(snap.data(), src, src_sz)) return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_copy(snap.data(), src, src_sz)) return ERROR_INVALID_PARAMETER;
 
     struct BlockRef { DWORD type, item_sz, count; bool from_add; size_t src_off, pbytes; };
     size_t max_blocks = 0;
@@ -9528,7 +9531,7 @@ static DWORD mpr_info_rebuild(const RTR_INFO_BLOCK_HEADER_ *src, bool has_skip, 
             if (!add_data || !tt_mem_readable(add_data, abytes)) return ERROR_INVALID_PARAMETER;
             if (!tt::try_vec_grow(add_buf, abytes)) return ERROR_NOT_ENOUGH_MEMORY;
             add_buf.resize(abytes);
-            if (!tt_poke_copy(add_buf.data(), add_data, abytes)) return ERROR_INVALID_PARAMETER;
+            if (!tt_peek_copy(add_buf.data(), add_data, abytes)) return ERROR_INVALID_PARAMETER;
         }
         blocks.push_back(BlockRef{ add_type, add_item_sz, add_count, true, 0u, abytes });
     }
@@ -9603,11 +9606,11 @@ static WINAPI DWORD tt_MprInfoDuplicate(void *pSrc, void **ppDst)
     if (!pSrc || !ppDst || !tt_mem_readable(pSrc, MPR_INFO_HDR_MIN_) || !tt_mem_writable(ppDst, sizeof(*ppDst)))
         return ERROR_INVALID_PARAMETER;
     DWORD sz = 0;
-    if (!tt_poke_copy(&sz, (const DWORD *)pSrc + 1, sizeof sz)) return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_copy(&sz, (const DWORD *)pSrc + 1, sizeof sz)) return ERROR_INVALID_PARAMETER;
     if (sz < MPR_INFO_HDR_MIN_ || !tt_mem_readable(pSrc, sz)) return ERROR_INVALID_PARAMETER;
     void *cp = mpr_alloc_buf(sz);
     if (!cp) return ERROR_NOT_ENOUGH_MEMORY;
-    if (!tt_poke_copy(cp, pSrc, sz)) { tt_MprAdminBufferFree(cp); return ERROR_INVALID_PARAMETER; }
+    if (!tt_peek_copy(cp, pSrc, sz)) { tt_MprAdminBufferFree(cp); return ERROR_INVALID_PARAMETER; }
     *ppDst = cp;
     return ERROR_SUCCESS;
 }
@@ -9628,7 +9631,7 @@ static WINAPI DWORD tt_MprInfoBlockFind(void *pHeader, DWORD dwInfoType, DWORD *
         (ppItemData && !tt_mem_writable(ppItemData, sizeof(*ppItemData))))
         return ERROR_INVALID_PARAMETER;
     DWORD hdr_words[3];
-    if (!tt_poke_copy(hdr_words, pHeader, MPR_INFO_HDR_MIN_)) return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_copy(hdr_words, pHeader, MPR_INFO_HDR_MIN_)) return ERROR_INVALID_PARAMETER;
     const DWORD src_sz = hdr_words[1];
     const DWORD src_cnt = hdr_words[2];
     size_t toc_bytes = 0, min_hdr = 0;
@@ -9641,7 +9644,7 @@ static WINAPI DWORD tt_MprInfoBlockFind(void *pHeader, DWORD dwInfoType, DWORD *
     if (src_cnt > 0) {
         if (!tt::try_vec_grow(toc, src_cnt)) return ERROR_NOT_ENOUGH_MEMORY;
         toc.resize(src_cnt);
-        if (!tt_poke_copy(toc.data(), (const BYTE *)pHeader + MPR_INFO_HDR_MIN_, toc_bytes))
+        if (!tt_peek_copy(toc.data(), (const BYTE *)pHeader + MPR_INFO_HDR_MIN_, toc_bytes))
             return ERROR_INVALID_PARAMETER;
     }
     for (DWORD i = 0; i < src_cnt; i++) {
@@ -9782,7 +9785,7 @@ static WINAPI DWORD tt_MprAdminServerSetCredentials(HANDLE hSrv, DWORD dwLevel, 
     if (dwLevel != 0u && dwLevel != 1u) return ERROR_INVALID_LEVEL;
     if (!pBuf || !tt_mem_readable(pBuf, sizeof(MPR_CREDENTIALSEX_0_))) return ERROR_INVALID_PARAMETER;
     MPR_CREDENTIALSEX_0_ snap{};
-    if (!tt_poke_copy(&snap, pBuf, sizeof snap)) return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_copy(&snap, pBuf, sizeof snap)) return ERROR_INVALID_PARAMETER;
     if (snap.dwSize > 0 && (!snap.lpbCredentialsInfo || !tt_mem_readable(snap.lpbCredentialsInfo, snap.dwSize)))
         return ERROR_INVALID_PARAMETER;
     std::vector<BYTE> v;
@@ -9790,7 +9793,7 @@ static WINAPI DWORD tt_MprAdminServerSetCredentials(HANDLE hSrv, DWORD dwLevel, 
     if (snap.dwSize > 0) {
         if (!tt::try_vec_grow(v, snap.dwSize)) return ERROR_NOT_ENOUGH_MEMORY;
         v.resize(snap.dwSize);
-        if (!tt_poke_copy(v.data(), snap.lpbCredentialsInfo, snap.dwSize)) return ERROR_INVALID_PARAMETER;
+        if (!tt_peek_copy(v.data(), snap.lpbCredentialsInfo, snap.dwSize)) return ERROR_INVALID_PARAMETER;
     }
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto it = st.servers.find(hSrv);
@@ -10449,7 +10452,7 @@ static WINAPI DWORD tt_MprAdminInterfaceSetCredentialsEx(HANDLE hSrv, HANDLE hIf
     if (dwLevel > 1u) return ERROR_INVALID_LEVEL;
     if (!pBuf || !tt_mem_readable(pBuf, sizeof(MPR_CREDENTIALSEX_0_))) return ERROR_INVALID_PARAMETER;
     MPR_CREDENTIALSEX_0_ snap{};
-    if (!tt_poke_copy(&snap, pBuf, sizeof snap)) return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_copy(&snap, pBuf, sizeof snap)) return ERROR_INVALID_PARAMETER;
     if (snap.dwSize > 0 && (!snap.lpbCredentialsInfo || !tt_mem_readable(snap.lpbCredentialsInfo, snap.dwSize)))
         return ERROR_INVALID_PARAMETER;
     std::vector<BYTE> v;
@@ -10457,7 +10460,7 @@ static WINAPI DWORD tt_MprAdminInterfaceSetCredentialsEx(HANDLE hSrv, HANDLE hIf
     if (snap.dwSize > 0) {
         if (!tt::try_vec_grow(v, snap.dwSize)) return ERROR_NOT_ENOUGH_MEMORY;
         v.resize(snap.dwSize);
-        if (!tt_poke_copy(v.data(), snap.lpbCredentialsInfo, snap.dwSize)) return ERROR_INVALID_PARAMETER;
+        if (!tt_peek_copy(v.data(), snap.lpbCredentialsInfo, snap.dwSize)) return ERROR_INVALID_PARAMETER;
     }
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
@@ -10530,7 +10533,7 @@ static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameCreate(const WCHAR *ma
     if (!read_wstr_u16(mach, m, 512) || !info || !tt_mem_readable(info, sizeof(*info)))
         return ERROR_INVALID_PARAMETER;
     MPR_IPINIP_INTERFACE_0_ copy{};
-    if (!tt_poke_copy(&copy, info, sizeof(copy))) return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_copy(&copy, info, sizeof(copy))) return ERROR_INVALID_PARAMETER;
     if (!read_wstr_u16(copy.wszFriendlyName, fn, 257) || fn.empty())
         return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
@@ -10545,7 +10548,7 @@ static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameDelete(const WCHAR *ma
     std::u16string m;
     if (!read_wstr_u16(mach, m, 512) || !guid || !tt_mem_readable(guid, 16)) return ERROR_INVALID_PARAMETER;
     BYTE g[16];
-    if (!tt_poke_copy(g, guid, sizeof(g))) return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_copy(g, guid, sizeof(g))) return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto old_sz = st.ipinip_names.size();
     st.ipinip_names.erase(std::remove_if(st.ipinip_names.begin(), st.ipinip_names.end(),

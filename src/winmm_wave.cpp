@@ -613,7 +613,7 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
                 if (ghr != S_OK) break;   /* lost: the next round notices */
                 /* samples the program has freed play as silence (inferred, Windows not recorded): the other headers and the
                  * completions keep their times */
-                bool ok = tt_poke_copy(dst, q.data + w->cur_off, (size_t)frames * w->fmt.nBlockAlign);
+                bool ok = tt_peek_copy(dst, q.data + w->cur_off, (size_t)frames * w->fmt.nBlockAlign);
                 if (w->render->ReleaseBuffer(frames, ok ? 0 : 2 /* AUDCLNT_BUFFERFLAGS_SILENT */) == tt::AUDIO_DEVICE_LOST) break;
                 w->cur_off += frames * w->fmt.nBlockAlign;
                 w->copied_bytes += (uint64_t)frames * w->ep_align;
@@ -631,7 +631,7 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
                 if (n >= unit) {
                     w->dec.resize((size_t)(block ? w->acm.spb : 1024) * w->acm.channels);
                     w->raw.resize(n);
-                    if (!tt_poke_copy(w->raw.data(), q.data + w->cur_off, n))   /* freed: silence */
+                    if (!tt_peek_copy(w->raw.data(), q.data + w->cur_off, n))   /* freed: silence */
                         memset(w->raw.data(), w->acm.tag == tt_acm::TAG_MULAW ? 0xFF : w->acm.tag == tt_acm::TAG_ALAW ? 0xD5 : 0, n);
                     w->dec_frames = tt_acm::decode(w->acm, w->raw.data(), n, w->dec.data());
                     w->cur_off += block ? n : w->dec_frames * w->acm.align;

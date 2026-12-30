@@ -663,7 +663,7 @@ static WINAPI TT_NOSP NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, v
         if (NTSTATUS st = ww_check_process_slow(process)) return st;
     }
     ULONG_PTR want = 0;
-    if (!tt_poke_copy(&want, count, sizeof want)) return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACC_VIOL;
+    if (!tt_peek_copy(&want, count, sizeof want)) return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACC_VIOL;
     if ((flags & ~1u /* WRITE_WATCH_FLAG_RESET */) || !size || !want) return ST_BAD_PARAM;
     if (want > SIZE_MAX / sizeof(void *)) return ST_ACC_VIOL;
     if (!tt_probe_write_range(addrs, want * sizeof(void *), &pst)) return pst;

@@ -5484,12 +5484,25 @@ static WINAPI void __attribute__((noinline, cold)) heap_user_info_move(const voi
     pthread_mutex_lock(&g_heap_meta_lock);
     auto it = g_heap_user_info.find(old_p);
     if (it != g_heap_user_info.end()) {
-        heap_user_info_ v = it->second;
-        v.has_inline = false;
-        v.inline_off = 0;
-        g_heap_user_info.erase(it);
-        g_heap_user_info[new_p] = v;
-        heap_user_info_bloom_rebuild_locked();
+        if (new_p == old_p) {
+            it->second.has_inline = false;
+            it->second.inline_off = 0;
+        } else {
+            auto dst_it = g_heap_user_info.find(new_p);
+            if (dst_it != g_heap_user_info.end()) {
+                dst_it->second = it->second;
+                dst_it->second.has_inline = false;
+                dst_it->second.inline_off = 0;
+                g_heap_user_info.erase(it);
+            } else {
+                auto nh = g_heap_user_info.extract(it);
+                nh.key() = new_p;
+                nh.mapped().has_inline = false;
+                nh.mapped().inline_off = 0;
+                g_heap_user_info.insert(std::move(nh));
+            }
+            heap_user_info_bloom_rebuild_locked();
+        }
     }
     pthread_mutex_unlock(&g_heap_meta_lock);
 }

@@ -219,8 +219,8 @@ static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWO
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
     DWORD min_al = r.s->family == AF_INET6 ? (DWORD)sizeof(sockaddr_in6) : (DWORD)sizeof(sockaddr_in);
     DWORD lcap = 0, rcap = 0;
-    if (llen) { if (!user_writable(llen, sizeof *llen) || !tt_poke_copy(&lcap, llen, sizeof lcap)) { set_wsa(WSAEFAULT); return FALSE; } }
-    if (rlen) { if (!user_writable(rlen, sizeof *rlen) || !tt_poke_copy(&rcap, rlen, sizeof rcap)) { set_wsa(WSAEFAULT); return FALSE; } }
+    if (llen) { if (!user_writable(llen, sizeof *llen) || !tt_peek_copy(&lcap, llen, sizeof lcap)) { set_wsa(WSAEFAULT); return FALSE; } }
+    if (rlen) { if (!user_writable(rlen, sizeof *rlen) || !tt_peek_copy(&rcap, rlen, sizeof rcap)) { set_wsa(WSAEFAULT); return FALSE; } }
     if ((laddr && llen && (lcap < min_al || !user_writable(laddr, min_al))) ||
         (raddr && rlen && (rcap < min_al || !user_writable(raddr, min_al)))) { set_wsa(WSAEFAULT); return FALSE; }
     addrinfo hints = {}, *res = nullptr;

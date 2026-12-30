@@ -535,8 +535,9 @@ void *tracked_realloc(void *ptr, size_t n)
     void *np = realloc(ptr, sz);
     if (!np) return nullptr;
     if (np != ptr) {
-        g_allocs.erase(it);
-        g_allocs.insert(np);
+        auto nh = g_allocs.extract(it);
+        nh.value() = np;
+        g_allocs.insert(std::move(nh));
     }
     return np;
 }

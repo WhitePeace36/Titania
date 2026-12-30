@@ -4284,32 +4284,30 @@ static void *mph_realloc_common(HANDLE hHeap, void *ptr, size_t size)
     auto h = get_mph(hHeap);
     if (!h) return nullptr;
     if (!ptr) return mph_alloc_common(hHeap, size);
-    size_t old_sz = 0;
-    {
-        tt::ScopedLock lk(h->mu);
-        if (h->destroyed) return nullptr;
-        auto it = h->allocs.find(ptr);
-        if (it == h->allocs.end()) return nullptr;
-        old_sz = it->second;
-        h->allocs.erase(it);
-        h->total_bytes = (h->total_bytes >= old_sz) ? (h->total_bytes - old_sz) : 0;
-    }
+    tt::UnwindLock lk(h->mu);
+    if (h->destroyed) return nullptr;
+    auto it = h->allocs.find(ptr);
+    if (it == h->allocs.end()) return nullptr;
+    size_t old_sz = it->second;
     void *np = tt_heap_realloc(ptr, size ? size : 1u, true);
-    bool dead = false;
-    {
-        tt::ScopedLock lk(h->mu);
-        if (h->destroyed) {
-            dead = true;
-        } else if (!np) {
-            h->allocs[ptr] = old_sz;
-            h->total_bytes += old_sz;
-            return nullptr;
+    if (!np) return nullptr;
+    size_t base = (h->total_bytes >= old_sz) ? (h->total_bytes - old_sz) : 0;
+    if (np == ptr) {
+        it->second = size;
+    } else {
+        auto dst = h->allocs.find(np);
+        if (dst != h->allocs.end()) {
+            base = (base >= dst->second) ? (base - dst->second) : 0;
+            dst->second = size;
+            h->allocs.erase(it);
         } else {
-            h->allocs[np] = size;
-            h->total_bytes += size;
+            auto nh = h->allocs.extract(it);
+            nh.key() = np;
+            nh.mapped() = size;
+            h->allocs.insert(std::move(nh));
         }
     }
-    if (dead) { tt_heap_free(np ? np : ptr); return nullptr; }
+    h->total_bytes = base + size;
     return np;
 }
 
@@ -6220,25 +6218,30 @@ static WINAPI void *tt_NmHeapReallocate(void *lpMem, DWORD dwBytes)
 {
     if (!lpMem) return tt_NmHeapAllocate(dwBytes);
     NppToolsState &s = npp_state();
-    size_t old_sz = 0;
-    {
-        tt::ScopedLock lk(s.mu);
-        auto it = s.heap_allocs.find(lpMem);
-        if (it == s.heap_allocs.end()) return nullptr;
-        old_sz = it->second;
-        size_t base = (s.heap_cur_size >= old_sz) ? (s.heap_cur_size - old_sz) : 0;
-        if (dwBytes > s.heap_max_size || base > s.heap_max_size - (size_t)dwBytes) return nullptr;
-        s.heap_allocs.erase(it);
-        s.heap_cur_size = base + dwBytes;
-    }
+    tt::UnwindLock lk(s.mu);
+    auto it = s.heap_allocs.find(lpMem);
+    if (it == s.heap_allocs.end()) return nullptr;
+    size_t old_sz = it->second;
+    size_t base = (s.heap_cur_size >= old_sz) ? (s.heap_cur_size - old_sz) : 0;
+    if (dwBytes > s.heap_max_size || base > s.heap_max_size - (size_t)dwBytes) return nullptr;
     void *np = tt_heap_realloc(lpMem, dwBytes ? dwBytes : 1u, true);
-    tt::ScopedLock lk(s.mu);
-    if (!np) {
-        s.heap_allocs[lpMem] = old_sz;
-        s.heap_cur_size = (s.heap_cur_size >= dwBytes ? s.heap_cur_size - dwBytes : 0) + old_sz;
-        return nullptr;
+    if (!np) return nullptr;
+    if (np == lpMem) {
+        it->second = dwBytes;
+    } else {
+        auto dst = s.heap_allocs.find(np);
+        if (dst != s.heap_allocs.end()) {
+            base = (base >= dst->second) ? (base - dst->second) : 0;
+            dst->second = dwBytes;
+            s.heap_allocs.erase(it);
+        } else {
+            auto nh = s.heap_allocs.extract(it);
+            nh.key() = np;
+            nh.mapped() = dwBytes;
+            s.heap_allocs.insert(std::move(nh));
+        }
     }
-    s.heap_allocs[np] = dwBytes;
+    s.heap_cur_size = base + dwBytes;
     return np;
 }
 

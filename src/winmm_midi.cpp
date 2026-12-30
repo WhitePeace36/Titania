@@ -1133,7 +1133,7 @@ DWORD WINAPI player(void *arg)
             } else if (type == MEVT_LONGMSG && whole) {
                 DWORD len = ev & 0xFFFFFF;
                 std::unique_ptr<uint8_t[]> tmp(len ? new (std::nothrow) uint8_t[len] : nullptr);
-                if ((len && !tmp) || !tt_poke_copy(tmp.get(), sb.data + at + 12, len)) {
+                if ((len && !tmp) || !tt_peek_copy(tmp.get(), sb.data + at + 12, len)) {
                     s->off = sb.len;
                 } else if (s->out->kind == PORT_SYNTH) {
                     tt::ScopedLock gl(g.lock);

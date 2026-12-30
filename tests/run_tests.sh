@@ -9758,6 +9758,7 @@ finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_P0_BODYCAM_EAC_P9_1440 OK")
 '
+run "test_h46_p1_oom03_06_dd_1440 (Hunt 46 P1 H46-PKO-10 ddraw copy_rect overlap, H46-OOM-06 extract re-key, H46-OOM-03 hash probes, H46-AV-03 tt_peek_copy)" "TEST_H46_P1_OOM03_06_DD_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h46_p1_oom03_06_dd_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

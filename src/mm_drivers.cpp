@@ -791,7 +791,7 @@ static MMRESULT_ acm_decode_mp3(AcmDrvStream *st, const BYTE *src, DWORD src_len
         pos = 0;
         size_t n = std::min<size_t>(src_len - *consumed, 4096), at = in.size();
         in.resize(at + n);
-        if (!tt_poke_copy(&in[at], src + *consumed, n)) { in.resize(at); return MMSYSERR_INVALPARAM_; }
+        if (!tt_peek_copy(&in[at], src + *consumed, n)) { in.resize(at); return MMSYSERR_INVALPARAM_; }
         *consumed += n;
     }
     in.erase(in.begin(), in.begin() + (ptrdiff_t)pos);
@@ -812,7 +812,7 @@ static MMRESULT_ acm_convert_ffmpeg_decode(AcmDrvStream *st, const BYTE *src, DW
     while (st->src.tag == TAG_GSM610_ && src_len - consumed >= 65u && st->pending_out.size() < dst_len) {
         av.av_packet_unref(st->av_pkt);
         if (av.av_new_packet(st->av_pkt, 65) < 0) return MMSYSERR_NOMEM_;
-        if (!tt_poke_copy(st->av_pkt->data, src + consumed, 65)) { av.av_packet_unref(st->av_pkt); return MMSYSERR_INVALPARAM_; }
+        if (!tt_peek_copy(st->av_pkt->data, src + consumed, 65)) { av.av_packet_unref(st->av_pkt); return MMSYSERR_INVALPARAM_; }
         consumed += 65;
         MMRESULT_ r = acm_decode_packet(st);
         if (r != MMSYSERR_NOERROR_) return r;

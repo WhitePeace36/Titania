@@ -2241,7 +2241,7 @@ static WINAPI BOOL tt_FreeVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer)
     bool overlaps = false;
     {
         tt::ScopedLock l(g_vbuf_lock);
-        if (!tt_poke_copy(&vb, Buffer, sizeof(vb))) {
+        if (!tt_peek_copy(&vb, Buffer, sizeof(vb))) {
             tt_set_last_error(ERR_NOACCESS_K2);
             return FALSE;
         }

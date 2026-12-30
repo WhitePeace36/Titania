@@ -1591,7 +1591,7 @@ static WINAPI int tt_GetAddrInfoExCancel(HANDLE *h)
     gai_drain_retired();
     if (!h) return 6 /* WSA_INVALID_HANDLE */;
     HANDLE hv = nullptr;
-    if (!tt_poke_copy(&hv, h, sizeof hv)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (!tt_peek_copy(&hv, h, sizeof hv)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     gai_req *found = nullptr;
     {
         tt::ScopedLock l(gai_lock);

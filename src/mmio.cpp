@@ -402,7 +402,7 @@ static bool flush_buf(mmio *m, bool locked = false)
         /* Copy out before dropping m->mu so a concurrent mmioSetBuffer cannot free pchBuffer mid-write. */
         char *tmp = (char *)tt_heap_alloc((size_t)n, false);
         if (!tmp) return false;
-        if (!tt_poke_copy(tmp, m->info.pchBuffer, (size_t)n)) { tt_heap_free(tmp); return false; }   /* the program's buffer: it may be gone */
+        if (!tt_peek_copy(tmp, m->info.pchBuffer, (size_t)n)) { tt_heap_free(tmp); return false; }   /* the program's buffer: it may be gone */
         m->info.dwFlags &= ~MMIO_DIRTY;
         tt::UnwindUndo tmp_undo(tmp, tt_heap_free, false, false);
         LONG wrote = dev_write(m, off, tmp, n, true, true);
