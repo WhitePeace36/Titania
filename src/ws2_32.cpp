@@ -2034,6 +2034,23 @@ static int udp_icmp_recv(tt_sock *s, int fd, int err)
     if (err == ECONNREFUSED || (u.cls & UE_RESET)) return __atomic_exchange_n(&s->udp_reset_pending, false, __ATOMIC_RELAXED) || __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED);
     return u.icmp_match && !u.local_match ? 0 : -1;
 }
+WINAPI __attribute__((noinline, cold)) int tt_ws2::udp_icmp_recv_ms(tt_sock *s, int fd, int err)
+{
+    return udp_icmp_recv(s, fd, err);
+}
+void tt_ws2::snd_fast_wait_slow(uint32_t *p)
+{
+    int saved_e = errno;
+    for (int i = 0; i < 32; i++) {
+        if ((__atomic_load_n(p, __ATOMIC_ACQUIRE) & 1u) == 0) return;
+        __builtin_ia32_pause();
+    }
+    for (;;) {
+        uint32_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        if ((v & 1u) == 0) { errno = saved_e; return; }
+        syscall(SYS_futex, p, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
+    }
+}
 /* NTSTATUS a failed receive completes with: Windows ends a UDP receive the ICMP port unreachable reset with
  * STATUS_PORT_UNREACHABLE (Win32 1234, CPython's proactor checks it), WSAECONNRESET through status_wsa */
 static DWORD recv_status(const tt_sock *s, int e) { return e == ECONNRESET && s->type == SOCK_DGRAM ? 0xC000023F : errno_status(e); }
@@ -3021,6 +3038,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
     reenable_locked(s, WS_FD_WRITE, true, false);
         return queued_unlock(s);
     }
+    SndSlowGuard sg(s);
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     size_t done = 0;
@@ -3213,6 +3231,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
         return queued_unlock(s);
     }
+    SndSlowGuard sg(s);
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     if (s->rq.empty()) {
@@ -3449,6 +3468,7 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
     WSAOV *ov = op->ov;
     if (!user_writable(ov, sizeof *ov)) { discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     struct ObjRelGuard { tt_object *o = nullptr; ~ObjRelGuard() { if (o) tt_object_release(o); } } old_ls;
+    SndSlowGuard sg(read_side ? nullptr : s);
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     if (op->kind == OP_ACCEPT && op->acc && op->acc->u.file.sock) {
@@ -4613,11 +4633,13 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                     if (int e = wait_queue(r, false, r.s->snd_ms, alertable)) { errno = e; return -1; }
                 }
             }
+            SndSlowGuard sg(r.s);
             pthread_mutex_lock(&r.s->m);
             if ((r.s->snd_buf && !drain_snd_buf_locked(r.s, r.fd)) || !r.s->wq.empty()) {
                 if (r.s->nonblock) {
                     reenable_locked(r.s, WS_FD_WRITE, true, true);
                     pthread_mutex_unlock(&r.s->m);
+                    sg.release();
                     if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_eagain_send(r.s, false);
                     errno = EAGAIN;
                     return -1;
@@ -4635,11 +4657,13 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                     if (r.s->nonblock) {
                         reenable_locked(r.s, WS_FD_WRITE, true, true);
                         pthread_mutex_unlock(&r.s->m);
+                        sg.release();
                         if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_eagain_send(r.s, false);
                         errno = EAGAIN;
                         return -1;
                     }
                     pthread_mutex_unlock(&r.s->m);
+                    sg.release();
                     if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_eagain_send(r.s, false);
                     if (!wait_fd(r, POLLOUT, r.s->snd_ms, alertable)) { if (sent) return (ssize_t)sent; return -1; }
                     continue;
@@ -4684,6 +4708,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                             free(tail);
                             if (!sent) {
                                 pthread_mutex_unlock(&r.s->m);
+                                sg.release();
                                 if (!afd_done.empty()) afd_finish(afd_done);
                                 errno = EFAULT;
                                 return -1;
@@ -4693,6 +4718,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                 }
             }
             pthread_mutex_unlock(&r.s->m);
+            sg.release();
             if (!afd_done.empty()) afd_finish(afd_done);
             if (sent >= total || r.s->nonblock) return (ssize_t)sent;
             if (r.until != INT64_MAX) r.until = 0;
@@ -4726,6 +4752,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
         if (r.s->type != SOCK_STREAM && vn > TT_IOV_MAX) {
             k = sendmsg_dgram_coalesce(r.fd, vp, vn, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB), r.s, false);
         } else {
+            SndSlowGuard sg(r.s);
             k = sendmsg_user(r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB));
             if (k < 0 && errno == EACCES && is_udp(r.s) && is_loopback_bcast(to, tl))
                 k = sendmsg_loopback_bcast(r.s, r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB), false);
@@ -4764,13 +4791,17 @@ void tt_sock_mark_shared(tt_object *o)
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     sref r; r.o = tt::Ref(o); r.s = o->u.file.sock;
     bool held = r.hold();
-    pthread_mutex_lock(&r.s->m);
-    __atomic_store_n(&r.s->dup_other_proc, true, __ATOMIC_RELEASE);
-    udp_peek_drop_locked(r.s, r.fd, true);
-    bool has_tail = (held && r.fd >= 0 && !r.s->closed && r.s->snd_buf != nullptr);
-    if (has_tail) setsockopt(r.fd, SOL_SOCKET, SO_LINGER, &r.s->snd_linger, sizeof r.s->snd_linger);   /* the other process reads and closes with the program's own */
-    if (has_tail && drain_snd_buf_locked(r.s, r.fd)) has_tail = false;
-    pthread_mutex_unlock(&r.s->m);
+    bool has_tail = false;
+    {
+        SndSlowGuard sg(r.s);
+        pthread_mutex_lock(&r.s->m);
+        __atomic_store_n(&r.s->dup_other_proc, true, __ATOMIC_RELEASE);
+        udp_peek_drop_locked(r.s, r.fd, true);
+        has_tail = (held && r.fd >= 0 && !r.s->closed && r.s->snd_buf != nullptr);
+        if (has_tail) setsockopt(r.fd, SOL_SOCKET, SO_LINGER, &r.s->snd_linger, sizeof r.s->snd_linger);   /* the other process reads and closes with the program's own */
+        if (has_tail && drain_snd_buf_locked(r.s, r.fd)) has_tail = false;
+        pthread_mutex_unlock(&r.s->m);
+    }
     if (has_tail) {
         int64_t end = mono_ns() + 2000LL * 1000000LL;
         for (;;) {

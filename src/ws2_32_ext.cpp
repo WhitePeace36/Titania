@@ -201,6 +201,7 @@ static int submit_pending(tt_sock *s, sock_op *op)
 {
     WSAOV *ov = op->ov;
     if (!user_writable(ov, sizeof *ov)) { discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    SndSlowGuard sg(s);
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     if (!s->wq.push_back(op)) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
@@ -218,15 +219,19 @@ static BOOL xmit_sync(sref &r, sock_op *op)
 {
     for (;;) {
         DWORD st = 0;
-        pthread_mutex_lock(&r.s->m);
-        if (r.s->closed) { pthread_mutex_unlock(&r.s->m); delete op; set_wsa(WSAENOTSOCK); return FALSE; }
-        bool wq_busy = !r.s->wq.empty();
+        bool wq_busy = false;
         int a = 0;
-        if (!wq_busy) {
-            tt::KeepErrno keep_errno;
-            a = attempt_xmit(r.s, op, &st);
+        {
+            SndSlowGuard sg(r.s);
+            pthread_mutex_lock(&r.s->m);
+            if (r.s->closed) { pthread_mutex_unlock(&r.s->m); delete op; set_wsa(WSAENOTSOCK); return FALSE; }
+            wq_busy = !r.s->wq.empty();
+            if (!wq_busy) {
+                tt::KeepErrno keep_errno;
+                a = attempt_xmit(r.s, op, &st);
+            }
+            pthread_mutex_unlock(&r.s->m);
         }
-        pthread_mutex_unlock(&r.s->m);
         if (a) {
             delete op;
             if (st) { set_wsa(status_wsa(st)); return FALSE; }
@@ -382,6 +387,7 @@ static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reser
         if (r.s->state != ST_CONNECTED && getpeername(r.fd, (sockaddr *)&ss, &l)) { set_wsa(WSAENOTCONN); return FALSE; }   /* bug: succeeded */
         sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : nullptr;
         if (ov && !op) { set_wsa(WSAENOBUFS); return FALSE; }
+        SndSlowGuard sg(r.s);
         pthread_mutex_lock(&r.s->m);
         if (r.s->closed) { pthread_mutex_unlock(&r.s->m); if (op) discard(op); set_wsa(WSAENOTSOCK); return FALSE; }
         if (r.s->snd_buf || !r.s->wq.empty()) {

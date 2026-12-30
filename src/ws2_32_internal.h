@@ -239,6 +239,7 @@ struct alignas(64) tt_sock {
 
     /* Isolated cache line for atomic sref fd pinning (contended across concurrent TX/RX threads) */
     alignas(64) int inflight = 0;              /* srefs using the fd now (atomic) */
+    uint32_t snd_fast = 0;                     /* bit 0: ws2_stream_send_fast active; bits 1..31: slow-path/shutdown barrier */
 
     /* Reactor / event-select / overlapped queue lock and state */
     alignas(64) pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
@@ -526,6 +527,8 @@ int submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, in
                    void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes, DWORD *out_flags = nullptr, bool cb_ex = false);
 udp_errs udp_errq_take(int fd, int match);
 WINAPI bool udp_icmp_send_ms(tt_sock *s, int fd, int err);
+WINAPI int udp_icmp_recv_ms(tt_sock *s, int fd, int err);
+void snd_fast_wait_slow(uint32_t *p);
 void udp_note(tt_sock *s, int cls);
 bool udp_poll_err(tt_sock *s, int fd);
 bool udp_readable_pending(const tt_sock *s);
@@ -635,6 +638,24 @@ struct pin_table { uint32_t n, cap; uintptr_t low; pin_rec r[]; };
  * inside the call, or unwound past it, never runs the destructor, and the record is dropped instead
  * (bug: the fd stayed open for good, so a closesocket after TerminateThread sent no FIN and a
  * listening port stayed bound). */
+struct SndSlowGuard {
+    uint32_t *p = nullptr;
+    explicit SndSlowGuard(tt_sock *s)
+    {
+        if (s && s->type == SOCK_STREAM) {
+            p = &s->snd_fast;
+            if (__builtin_expect((__atomic_fetch_add(p, 2u, __ATOMIC_ACQ_REL) & 1u) != 0, 0))
+                snd_fast_wait_slow(p);
+        }
+    }
+    void release()
+    {
+        if (p) { __atomic_fetch_sub(p, 2u, __ATOMIC_RELEASE); p = nullptr; }
+    }
+    ~SndSlowGuard() { release(); }
+    SndSlowGuard(const SndSlowGuard &) = delete;
+    SndSlowGuard &operator=(const SndSlowGuard &) = delete;
+};
 struct sref {
     tt::Ref o; tt_sock *s = nullptr; int fd = -1; tt_sock *pin = nullptr;
     tt_thread *owner = nullptr; int slot = -1; uintptr_t mark = 0;   /* mark: set by sref_array for heap srefs */

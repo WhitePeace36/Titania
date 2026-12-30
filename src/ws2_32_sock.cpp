@@ -30,6 +30,7 @@
 
 extern WINAPI tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out);
 extern WINAPI void tt_object_destroy_ms(tt_object *o);
+extern WINAPI uint8_t tt_handle_get_internal_flags_ms(HANDLE h);   /* sync.cpp */
 extern size_t tt_write_watch_count;
 
 #if TT_64
@@ -131,18 +132,139 @@ struct sref_fast {
         }
         s = nullptr; o = nullptr; fd = -1;
     }
+    void transfer_to(sref &dst)
+    {
+        dst.o = tt::Ref(o);
+        dst.s = s;
+        dst.fd = fd;
+        dst.pin = s;
+        dst.owner = owner;
+        dst.slot = slot;
+        dst.mark = mark;
+        o = nullptr; s = nullptr; fd = -1; owner = nullptr; slot = -1; mark = 0;
+    }
     __attribute__((always_inline)) ~sref_fast() { release(); }
 };
+static inline bool sref_take(sref &r, SOCKET h, sref_fast *rf)
+{
+    if (rf && rf->s) { rf->transfer_to(r); return true; }
+    return r.get(h);
+}
+static WINAPI __attribute__((noinline, cold)) void ws2_reenable_read_ms(tt_sock *s)
+{
+    reenable(s, WS_FD_READ | WS_FD_OOB, true);
+}
+static inline __attribute__((always_inline)) void ws2_fast_reenable_read(tt_sock *s)
+{
+    if (__builtin_expect((__atomic_load_n(&s->enabled, __ATOMIC_RELAXED) & (WS_FD_READ | WS_FD_OOB)) == (WS_FD_READ | WS_FD_OOB) &&
+                         !__atomic_load_n(&s->mask, __ATOMIC_RELAXED) &&
+                         !(__atomic_load_n(&s->recorded, __ATOMIC_RELAXED) & (WS_FD_READ | WS_FD_OOB)), 1))
+        return;
+    if (__builtin_expect((__atomic_load_n(&s->deferred_reenable, __ATOMIC_ACQUIRE) & (WS_FD_READ | WS_FD_OOB)) == (WS_FD_READ | WS_FD_OOB) &&
+                         !(__atomic_load_n(&s->recorded, __ATOMIC_RELAXED) & (WS_FD_READ | WS_FD_OOB)) &&
+                         !__atomic_load_n(&s->hwnd, __ATOMIC_RELAXED), 1))
+        return;
+    ws2_reenable_read_ms(s);
+}
+static WINAPI __attribute__((noinline, cold)) void ws2_snd_fast_wake_ms(uint32_t *p)
+{
+    tt::KeepErrno keep;
+    syscall(SYS_futex, p, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+}
+static inline __attribute__((always_inline)) void ws2_snd_fast_release(tt_sock *s)
+{
+    if (__builtin_expect(__atomic_fetch_and(&s->snd_fast, ~1u, __ATOMIC_RELEASE) > 1u, 0))
+        ws2_snd_fast_wake_ms(&s->snd_fast);
+    ws2_nosuspend_leave();
+}
 static WINAPI __attribute__((noinline, cold)) int stream_recv_err_slow(tt_sock *s, int e)
 {
     note_stream_rst(s, e);
     errno = e;
     return fail();
 }
+static WINAPI __attribute__((noinline, cold)) int stream_send_err_slow(tt_sock *s, int fd, int e)
+{
+    if (e == EPIPE) {
+        if (__atomic_load_n(&s->wr_shut, __ATOMIC_RELAXED)) e = ESHUTDOWN;
+        else if (__atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE) == ECONNABORTED) e = ECONNABORTED;
+        else if (__atomic_load_n(&s->state, __ATOMIC_RELAXED) != ST_CONNECTED) {
+            sockaddr_storage ss; socklen_t sl = sizeof ss;
+            if (getpeername(fd, (sockaddr *)&ss, &sl)) e = ENOTCONN;
+        }
+    }
+    note_stream_rst(s, e);
+    errno = e;
+    return fail();
+}
+static WINAPI __attribute__((noinline, cold)) int stream_send_partial_slow(sref_fast *rf, const char *b, size_t len, size_t sent, DWORD *out_sent)
+{
+    static constexpr size_t SND_BUF_MAX = 64u << 20;
+    sref r;
+    rf->transfer_to(r);
+    size_t rem = len - sent;
+    bool buffered = false;
+    if (rem <= SND_BUF_MAX && !__atomic_load_n(&r.s->dup_other_proc, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&r.s->m);
+        if (!r.s->closed && !r.s->snd_buf && r.s->wq.empty() && !__atomic_load_n(&r.s->dup_other_proc, __ATOMIC_ACQUIRE)) {
+            uint8_t *tail = (uint8_t *)malloc(rem);
+            if (tail) {
+                if (tt_poke_copy(tail, b + sent, rem)) {
+                    r.s->snd_buf = tail;
+                    r.s->snd_len = rem;
+                    r.s->snd_off = 0;
+                    __atomic_store_n(&r.s->snd_buf_len, rem, __ATOMIC_RELEASE);
+                    const linger reset = { 1, 0 }; socklen_t ll = sizeof r.s->snd_linger;
+                    if (getsockopt(r.fd, SOL_SOCKET, SO_LINGER, &r.s->snd_linger, &ll)) r.s->snd_linger = {};
+                    setsockopt(r.fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
+                    update_interest(r.s);
+                    sent = len;
+                    buffered = true;
+                } else {
+                    free(tail);
+                }
+            }
+        }
+        pthread_mutex_unlock(&r.s->m);
+    }
+    ws2_snd_fast_release(r.s);
+    if (!buffered && !r.s->nonblock && sent < len) {
+        iovec v = { (void *)(b + sent), len - sent };
+        ssize_t extra = do_sendmsg(r, &v, 1, nullptr, 0, 0);
+        if (extra > 0) sent += (size_t)extra;
+    }
+    if (out_sent) {
+        DWORD d = (DWORD)sent;
+        if (!tt_poke_copy(out_sent, &d, sizeof d)) return fault();
+        return wsa_ok(0);
+    }
+    return wsa_ok((int)sent);
+}
 static WINAPI __attribute__((noinline, cold)) int udp_send_fail_slow(int e)
 {
     errno = e;
     return fail();
+}
+static WINAPI __attribute__((noinline, cold)) int udp_recv_err_slow(tt_sock *s, int fd, int e)
+{
+    int u = udp_icmp_recv_ms(s, fd, e);
+    if (u == 0) return 0;   /* ignored ICMP error: fall through to slow path to retry receive */
+    if (u > 0) {
+        reenable(s, WS_FD_READ | WS_FD_OOB, true);
+        errno = ECONNRESET;
+        return fail();
+    }
+    errno = e;
+    return fail();
+}
+static WINAPI __attribute__((noinline, cold)) int udp_trunc_slow(void)
+{
+    set_wsa(WSAEMSGSIZE);
+    return SOCKET_ERROR;
+}
+static WINAPI __attribute__((noinline, cold)) void ws2_addr_out_cold(const sockaddr_storage *ss, socklen_t sslen, void *from, int *fromlen)
+{
+    addr_out(ss, sslen, from, fromlen);
 }
 static inline __attribute__((always_inline)) long ws2_stream_recv_fast(tt_sock *s, int fd, char *b, size_t len, int *err_out)
 {
@@ -153,8 +275,6 @@ static inline __attribute__((always_inline)) long ws2_stream_recv_fast(tt_sock *
                          __atomic_load_n(&s->oob_q_len, __ATOMIC_ACQUIRE) ||
                          (__atomic_load_n(&s->mask, __ATOMIC_RELAXED) & WS_FD_OOB) ||
                          __atomic_load_n(&s->rq_len, __ATOMIC_ACQUIRE) ||
-                         __atomic_load_n(&s->ev, __ATOMIC_ACQUIRE) != nullptr ||
-                         __atomic_load_n(&s->hwnd, __ATOMIC_ACQUIRE) != nullptr ||
                          __atomic_load_n(&s->notify, __ATOMIC_ACQUIRE) != nullptr ||
                          __atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0 ||
                          !tt_vm_known_as(b, len, TT_MEM_HOST), 0))
@@ -165,10 +285,42 @@ static inline __attribute__((always_inline)) long ws2_stream_recv_fast(tt_sock *
     if (__builtin_expect(k > 0, 1)) {
         if (__builtin_expect(__atomic_load_n(&s->oob_consumed, __ATOMIC_RELAXED), 0))
             __atomic_store_n(&s->oob_consumed, false, __ATOMIC_RELEASE);
+        ws2_fast_reenable_read(s);
         return k;
     }
     if (k == -EFAULT) { tt_vm_last.gen = 0; return -1; }
     if (k < 0 && k != -EAGAIN && k != -ENOTCONN) {
+        *err_out = (int)(-k);
+        return -2;
+    }
+    return -1;
+}
+static inline __attribute__((always_inline)) long ws2_stream_send_fast(tt_sock *s, int fd, const char *b, size_t len, int *err_out)
+{
+    if (__builtin_expect(s->type != SOCK_STREAM || !len, 0)) return -1;
+    tt_nosuspend_enter();
+    uint32_t expected = 0;
+    if (__builtin_expect(!__atomic_compare_exchange_n(&s->snd_fast, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED), 0)) {
+        ws2_nosuspend_leave();
+        return -1;
+    }
+    if (__builtin_expect(__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != ST_CONNECTED ||
+                         __atomic_load_n(&s->wr_shut, __ATOMIC_ACQUIRE) ||
+                         __atomic_load_n(&s->snd_buf_len, __ATOMIC_ACQUIRE) != 0 ||
+                         __atomic_load_n(&s->wq_len, __ATOMIC_ACQUIRE) != 0, 0)) {
+        ws2_snd_fast_release(s);
+        return -1;
+    }
+    long k;
+    do k = ws2_sys6(SYS_sendto, fd, (long)b, (long)len, MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0);
+    while (__builtin_expect(k == -EINTR, 0));
+    if (__builtin_expect(k == (long)len, 1)) {
+        ws2_snd_fast_release(s);
+        return k;
+    }
+    if (__builtin_expect(k > 0, 0)) return k;   /* partial: stream_send_partial_slow owns snd_fast + nosuspend until s->m unlocks */
+    ws2_snd_fast_release(s);
+    if (k < 0 && k != -EAGAIN && k != -EFAULT) {
         *err_out = (int)(-k);
         return -2;
     }
@@ -185,8 +337,8 @@ static inline __attribute__((always_inline)) long ws2_udp_send_fast(tt_sock *s, 
         if (__builtin_expect(__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != ST_CONNECTED, 0)) return -1;
         do k = ws2_sys6(SYS_sendto, fd, (long)b, (long)len, MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0);
         while (__builtin_expect(k == -EINTR, 0));
-    } else {
-        if (__builtin_expect(s->family != AF_INET || alen != (int)sizeof(sockaddr_in), 0)) return -1;
+    } else if (s->family == AF_INET) {
+        if (__builtin_expect(alen != (int)sizeof(sockaddr_in), 0)) return -1;
         int64_t w0 = 0, w1 = 0;
         if (__builtin_expect(!tt_peek_i64(a, &w0) || !tt_peek_i64((const char *)a + 8, &w1), 0)) return -1;
         sockaddr_in sin;
@@ -197,6 +349,26 @@ static inline __attribute__((always_inline)) long ws2_udp_send_fast(tt_sock *s, 
             return -1;
         do k = ws2_sys6(SYS_sendto, fd, (long)b, (long)len, MSG_NOSIGNAL | MSG_DONTWAIT, (long)&sin, (long)sizeof(sin));
         while (__builtin_expect(k == -EINTR, 0));
+    } else if (s->family == AF_INET6) {
+        if (__builtin_expect(alen != (int)sizeof(sockaddr_in6), 0)) return -1;
+        int64_t w0 = 0, w1 = 0, w2 = 0;
+        uint32_t w3 = 0;
+        if (__builtin_expect(!tt_peek_i64(a, &w0) || !tt_peek_i64((const char *)a + 8, &w1) ||
+                             !tt_peek_i64((const char *)a + 16, &w2) || !tt_peek_u32((const char *)a + 24, &w3), 0))
+            return -1;
+        sockaddr_in6 sin6;
+        memcpy(&sin6, &w0, 8);
+        memcpy((char *)&sin6 + 8, &w1, 8);
+        memcpy((char *)&sin6 + 16, &w2, 8);
+        memcpy((char *)&sin6 + 24, &w3, 4);
+        if (__builtin_expect(sin6.sin6_family != WS_AF_INET6 || sin6.sin6_port == 0 ||
+                             IN6_IS_ADDR_UNSPECIFIED(&sin6.sin6_addr), 0))
+            return -1;
+        sin6.sin6_family = AF_INET6;
+        do k = ws2_sys6(SYS_sendto, fd, (long)b, (long)len, MSG_NOSIGNAL | MSG_DONTWAIT, (long)&sin6, (long)sizeof(sin6));
+        while (__builtin_expect(k == -EINTR, 0));
+    } else {
+        return -1;
     }
     if (__builtin_expect(k >= 0, 1)) { mark_bound(s, fd); return k; }
     if (k < 0 && k != -EAGAIN && k != -EFAULT) {
@@ -208,6 +380,73 @@ static inline __attribute__((always_inline)) long ws2_udp_send_fast(tt_sock *s, 
     }
     return -1;
 }
+static inline __attribute__((always_inline)) long ws2_udp_recv_fast(
+    SOCKET h, tt_sock *s, int fd, char *b, size_t len, void *from, int *fromlen, bool *trunc_out, int *err_out)
+{
+    if (__builtin_expect(s->type != SOCK_DGRAM || !len ||
+                         __atomic_load_n(&s->rd_shut, __ATOMIC_ACQUIRE) ||
+                         __atomic_load_n(&s->bound_fd, __ATOMIC_ACQUIRE) != fd ||
+                         __atomic_load_n(&s->udp_peek_tracked, __ATOMIC_ACQUIRE) != 0 ||
+                         __atomic_load_n(&s->udp_reset_pending, __ATOMIC_RELAXED) ||
+                         __atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0 ||
+                         !tt_vm_known_as(b, len, TT_MEM_READY), 0))
+        return -1;
+    if (__builtin_expect((tt_handle_get_internal_flags_ms((HANDLE)h) & 8u) != 0, 0))
+        return -1;
+    int flen = 0;
+    if (from) {
+        int need = s->family == AF_INET6 ? (int)sizeof(sockaddr_in6)
+                 : s->family == AF_INET ? (int)sizeof(sockaddr_in) : -1;
+        uint32_t fu = 0;
+        if (__builtin_expect(need < 0 || !fromlen || !tt_peek_u32(fromlen, &fu), 0)) return -1;
+        flen = (int)fu;
+        if (__builtin_expect(flen < need || flen > 4096 ||
+                             !ws2_write_ok(fromlen, sizeof(int)) || !ws2_write_ok(from, (size_t)flen), 0))
+            return -1;
+    }
+    sockaddr_storage ss;
+    socklen_t sslen = sizeof(ss);
+    long k;
+    do k = ws2_sys6(SYS_recvfrom, fd, (long)b, (long)len, MSG_DONTWAIT | MSG_TRUNC,
+                    from ? (long)&ss : 0, from ? (long)&sslen : 0);
+    while (__builtin_expect(k == -EINTR, 0));
+    if (__builtin_expect(k >= 0, 1)) {
+        if (from && sslen >= 2) {
+            if (ss.ss_family == AF_INET && sslen == sizeof(sockaddr_in)) {
+                int64_t w0, w1;
+                memcpy(&w0, &ss, 8); memcpy(&w1, (const char *)&ss + 8, 8);
+                if (__builtin_expect(tt_poke((int64_t *)from, w0) && tt_poke((int64_t *)((char *)from + 8), w1), 1))
+                    tt_poke(fromlen, (int)sizeof(sockaddr_in));
+            } else if (ss.ss_family == AF_INET6 && sslen == sizeof(sockaddr_in6)) {
+                ss.ss_family = WS_AF_INET6;
+                int64_t w0, w1, w2; uint32_t w3;
+                memcpy(&w0, &ss, 8); memcpy(&w1, (const char *)&ss + 8, 8);
+                memcpy(&w2, (const char *)&ss + 16, 8); memcpy(&w3, (const char *)&ss + 24, 4);
+                if (__builtin_expect(tt_poke((int64_t *)from, w0) && tt_poke((int64_t *)((char *)from + 8), w1) &&
+                                     tt_poke((int64_t *)((char *)from + 16), w2) && tt_poke((uint32_t *)((char *)from + 24), w3), 1))
+                    tt_poke(fromlen, (int)sizeof(sockaddr_in6));
+            } else {
+                ws2_addr_out_cold(&ss, sslen, from, fromlen);
+            }
+        }
+        ws2_fast_reenable_read(s);
+        if (__builtin_expect((size_t)k > len, 0)) {
+            *trunc_out = true;
+            return (long)len;
+        }
+        *trunc_out = false;
+        return k;
+    }
+    if (k == -EFAULT) { tt_vm_last.gen = 0; return -1; }
+    if (k < 0 && k != -EAGAIN) {
+        *err_out = (int)(-k);
+        return -2;
+    }
+    return -1;
+}
+#else
+struct sref_fast {};
+static inline bool sref_take(sref &r, SOCKET h, sref_fast *) { return r.get(h); }
 #endif
 
 /* Dynamic per-listening-socket overflow queue for WSAAccept CF_DEFER connections.
@@ -1191,12 +1430,15 @@ static WINAPI int tt_shutdown(SOCKET h, int how)
          * already-queued overlapped WSARecv finish and keeping getpeername() valid. Calling Linux
          * shutdown(SHUT_RD) triggers false POLLHUP/FD_CLOSE and breaks getpeername() after SHUT_RDWR. */
         if (how != SHUT_RD) {
+            SndSlowGuard sg(r.s);
             bool defer_shut = false;
             {
                 tt::ScopedLock l(r.s->m);
                 if (r.s->snd_buf || !r.s->wq.empty()) { r.s->snd_shut_pending = true; defer_shut = true; }
             }
             if (!defer_shut && shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) return fail();
+            __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST);
+            qlen_wake(r.s, &r.s->wq_waiting);
         } else if (r.s->family != AF_UNIX) {
             tt::ScopedLock l(r.s->m);
             int n = 0;   /* data nobody will read any more: Windows ends the connection (sweep117 sockread.*.after_SD_RECEIVE_data) */
@@ -1755,9 +1997,9 @@ static __attribute__((noinline, cold)) void trace_data(const char *what, SOCKET 
     TT_TRACE("%s(%p) %ld: %s\n", what, (void *)h, n, out);
 }
 /* send, recv and WSASendTo: `traced` is a constant, so the way without logging keeps nothing for the lines (the test comes first) */
-static inline __attribute__((always_inline)) int send_work(SOCKET h, const char *b, int len, int flags, const bool traced)
+static inline __attribute__((always_inline)) int send_work(SOCKET h, const char *b, int len, int flags, const bool traced, sref_fast *rf)
 {
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    sref r; if (!sref_take(r, h, rf)) return SOCKET_ERROR;
     if (len < 0) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     iovec v = { (void *)b, (size_t)len };
@@ -1772,9 +2014,9 @@ static inline __attribute__((always_inline)) int send_work(SOCKET h, const char 
     }
     return k < 0 ? fail() : wsa_ok((int)k);
 }
-static TT_COLD_FN int traced_send(SOCKET h, const char *b, int len, int flags) { return send_work(h, b, len, flags, true); }
-static WINAPI __attribute__((noinline, cold)) int send_slow(SOCKET h, const char *b, int len, int flags)
-{ return __builtin_expect(tt_debug >= 2, 0) ? traced_send(h, b, len, flags) : send_work(h, b, len, flags, false); }
+static TT_COLD_FN int traced_send(SOCKET h, const char *b, int len, int flags, sref_fast *rf) { return send_work(h, b, len, flags, true, rf); }
+static WINAPI __attribute__((noinline, cold)) int send_slow(SOCKET h, const char *b, int len, int flags, sref_fast *rf)
+{ return __builtin_expect(tt_debug >= 2, 0) ? traced_send(h, b, len, flags, rf) : send_work(h, b, len, flags, false, rf); }
 static WINAPI TT_NOSP int tt_send(SOCKET h, const char *b, int len, int flags)
 {
 #if TT_64
@@ -1782,22 +2024,30 @@ static WINAPI TT_NOSP int tt_send(SOCKET h, const char *b, int len, int flags)
         sref_fast r;
         if (__builtin_expect(r.acquire(h), 1)) {
             int err = 0;
-            long k = ws2_udp_send_fast(r.s, r.fd, b, (size_t)len, nullptr, 0, &err);
-            if (k >= 0) return wsa_ok((int)k);
-            if (k == -2) return udp_send_fail_slow(err);
+            if (r.s->type == SOCK_STREAM) {
+                long k = ws2_stream_send_fast(r.s, r.fd, b, (size_t)len, &err);
+                if (__builtin_expect(k == (long)len, 1)) return wsa_ok((int)k);
+                if (__builtin_expect(k > 0, 0)) return stream_send_partial_slow(&r, b, (size_t)len, (size_t)k, nullptr);
+                if (__builtin_expect(k == -2, 0)) return stream_send_err_slow(r.s, r.fd, err);
+            } else if (r.s->type == SOCK_DGRAM) {
+                long k = ws2_udp_send_fast(r.s, r.fd, b, (size_t)len, nullptr, 0, &err);
+                if (__builtin_expect(k >= 0, 1)) return wsa_ok((int)k);
+                if (__builtin_expect(k == -2, 0)) return udp_send_fail_slow(err);
+            }
+            return send_slow(h, b, len, flags, &r);
         }
     }
 #endif
-    return send_slow(h, b, len, flags);
+    return send_slow(h, b, len, flags, nullptr);
 }
 int tt_ws2::host_rflags(int f) { return (f & 3) | ((f & 8) ? MSG_WAITALL : 0); }   /* MSG_OOB, MSG_PEEK, MSG_WAITALL */
 /* The count of a receive with MSG_WAITALL that ends before the buffer is full. When SO_RCVTIMEO ended it, bytes that were already
  * there when it began to wait count only if more came afterwards (late); they are gone in any case (Win11 26100 x64 and x86:
  * sweep216 waitall.*). */
 static size_t waitall_count(const sref &r, size_t got, bool late) { return errno == ETIMEDOUT && r.until && !late ? 0 : got; }
-static inline __attribute__((always_inline)) int recv_work(SOCKET h, char *b, int len, int flags, const bool traced)
+static inline __attribute__((always_inline)) int recv_work(SOCKET h, char *b, int len, int flags, const bool traced, sref_fast *rf)
 {
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    sref r; if (!sref_take(r, h, rf)) return SOCKET_ERROR;
     if (len < 0) {
         pthread_mutex_lock(&r.s->m);
         bool async_sel = r.s->hwnd != nullptr;
@@ -1829,9 +2079,9 @@ static inline __attribute__((always_inline)) int recv_work(SOCKET h, char *b, in
     }
     return wsa_ok((int)got);
 }
-static TT_COLD_FN int traced_recv(SOCKET h, char *b, int len, int flags) { return recv_work(h, b, len, flags, true); }
-static WINAPI __attribute__((noinline, cold)) int recv_slow(SOCKET h, char *b, int len, int flags)
-{ return __builtin_expect(tt_debug >= 2, 0) ? traced_recv(h, b, len, flags) : recv_work(h, b, len, flags, false); }
+static TT_COLD_FN int traced_recv(SOCKET h, char *b, int len, int flags, sref_fast *rf) { return recv_work(h, b, len, flags, true, rf); }
+static WINAPI __attribute__((noinline, cold)) int recv_slow(SOCKET h, char *b, int len, int flags, sref_fast *rf)
+{ return __builtin_expect(tt_debug >= 2, 0) ? traced_recv(h, b, len, flags, rf) : recv_work(h, b, len, flags, false, rf); }
 WINAPI TT_NOSP int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
 {
 #if TT_64
@@ -1839,17 +2089,28 @@ WINAPI TT_NOSP int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
         sref_fast r;
         if (__builtin_expect(r.acquire(h), 1)) {
             int err = 0;
-            long k = ws2_stream_recv_fast(r.s, r.fd, b, (size_t)len, &err);
-            if (__builtin_expect(k > 0, 1)) return wsa_ok((int)k);
-            if (__builtin_expect(k == -2, 0)) return stream_recv_err_slow(r.s, err);
+            if (r.s->type == SOCK_STREAM) {
+                long k = ws2_stream_recv_fast(r.s, r.fd, b, (size_t)len, &err);
+                if (__builtin_expect(k > 0, 1)) return wsa_ok((int)k);
+                if (__builtin_expect(k == -2, 0)) return stream_recv_err_slow(r.s, err);
+            } else if (r.s->type == SOCK_DGRAM) {
+                bool trunc = false;
+                long k = ws2_udp_recv_fast(h, r.s, r.fd, b, (size_t)len, nullptr, nullptr, &trunc, &err);
+                if (__builtin_expect(k >= 0, 1)) return __builtin_expect(trunc, 0) ? udp_trunc_slow() : wsa_ok((int)k);
+                if (__builtin_expect(k == -2, 0)) {
+                    int rc = udp_recv_err_slow(r.s, r.fd, err);
+                    if (rc == SOCKET_ERROR) return SOCKET_ERROR;
+                }
+            }
+            return recv_slow(h, b, len, flags, &r);
         }
     }
 #endif
-    return recv_slow(h, b, len, flags);
+    return recv_slow(h, b, len, flags, nullptr);
 }
-static WINAPI __attribute__((noinline, cold)) int sendto_slow(SOCKET h, const char *b, int len, int flags, const void *a, int alen)
+static WINAPI __attribute__((noinline, cold)) int sendto_slow(SOCKET h, const char *b, int len, int flags, const void *a, int alen, sref_fast *rf)
 {
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    sref r; if (!sref_take(r, h, rf)) return SOCKET_ERROR;
     if (len < 0) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     sockaddr_storage ss; socklen_t n = 0;
@@ -1865,18 +2126,26 @@ static WINAPI TT_NOSP int tt_sendto(SOCKET h, const char *b, int len, int flags,
         sref_fast r;
         if (__builtin_expect(r.acquire(h), 1)) {
             int err = 0;
-            long k = ws2_udp_send_fast(r.s, r.fd, b, (size_t)len, a, alen, &err);
-            if (__builtin_expect(k >= 0, 1)) return wsa_ok((int)k);
-            if (__builtin_expect(k == -2, 0)) return udp_send_fail_slow(err);
+            if (r.s->type == SOCK_DGRAM) {
+                long k = ws2_udp_send_fast(r.s, r.fd, b, (size_t)len, a, alen, &err);
+                if (__builtin_expect(k >= 0, 1)) return wsa_ok((int)k);
+                if (__builtin_expect(k == -2, 0)) return udp_send_fail_slow(err);
+            } else if (r.s->type == SOCK_STREAM && (!a || !alen)) {
+                long k = ws2_stream_send_fast(r.s, r.fd, b, (size_t)len, &err);
+                if (__builtin_expect(k == (long)len, 1)) return wsa_ok((int)k);
+                if (__builtin_expect(k > 0, 0)) return stream_send_partial_slow(&r, b, (size_t)len, (size_t)k, nullptr);
+                if (__builtin_expect(k == -2, 0)) return stream_send_err_slow(r.s, r.fd, err);
+            }
+            return sendto_slow(h, b, len, flags, a, alen, &r);
         }
     }
 #endif
-    return sendto_slow(h, b, len, flags, a, alen);
+    return sendto_slow(h, b, len, flags, a, alen, nullptr);
 }
 static bool from_ok(const tt_sock *s, void *from, int *fromlen);
-static WINAPI __attribute__((noinline, cold)) int recvfrom_slow(SOCKET h, char *b, int len, int flags, void *a, int *alen)
+static WINAPI __attribute__((noinline, cold)) int recvfrom_slow(SOCKET h, char *b, int len, int flags, void *a, int *alen, sref_fast *rf)
 {
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    sref r; if (!sref_take(r, h, rf)) return SOCKET_ERROR;
     if (!from_ok(r.s, a, alen)) return SOCKET_ERROR;
     if (len < 0) {
         pthread_mutex_lock(&r.s->m);
@@ -1913,13 +2182,24 @@ static WINAPI TT_NOSP int tt_recvfrom(SOCKET h, char *b, int len, int flags, voi
         sref_fast r;
         if (__builtin_expect(r.acquire(h), 1)) {
             int err = 0;
-            long k = ws2_stream_recv_fast(r.s, r.fd, b, (size_t)len, &err);
-            if (__builtin_expect(k > 0, 1)) return wsa_ok((int)k);
-            if (__builtin_expect(k == -2, 0)) return stream_recv_err_slow(r.s, err);
+            if (r.s->type == SOCK_DGRAM) {
+                bool trunc = false;
+                long k = ws2_udp_recv_fast(h, r.s, r.fd, b, (size_t)len, a, alen, &trunc, &err);
+                if (__builtin_expect(k >= 0, 1)) return __builtin_expect(trunc, 0) ? udp_trunc_slow() : wsa_ok((int)k);
+                if (__builtin_expect(k == -2, 0)) {
+                    int rc = udp_recv_err_slow(r.s, r.fd, err);
+                    if (rc == SOCKET_ERROR) return SOCKET_ERROR;
+                }
+            } else if (r.s->type == SOCK_STREAM) {
+                long k = ws2_stream_recv_fast(r.s, r.fd, b, (size_t)len, &err);
+                if (__builtin_expect(k > 0, 1)) return wsa_ok((int)k);
+                if (__builtin_expect(k == -2, 0)) return stream_recv_err_slow(r.s, err);
+            }
+            return recvfrom_slow(h, b, len, flags, a, alen, &r);
         }
     }
 #endif
-    return recvfrom_slow(h, b, len, flags, a, alen);
+    return recvfrom_slow(h, b, len, flags, a, alen, nullptr);
 }
 static bool unbound_addr(const sockaddr_storage *a)
 {
@@ -3624,9 +3904,9 @@ static __attribute__((noinline, cold)) void trace_wsa_send(SOCKET h, int fd, DWO
     errno = e;
 }
 
-static inline __attribute__((always_inline)) int wsa_send_to(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb, const bool dbg_send)
+static inline __attribute__((always_inline)) int wsa_send_to(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb, const bool dbg_send, sref_fast *rf)
 {
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    sref r; if (!sref_take(r, h, rf)) return SOCKET_ERROR;
     if ((!ov && !sent) || (sent && !user_writable(sent, sizeof *sent))) return fault();
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
@@ -3695,10 +3975,10 @@ static bool wsa_send_trace_due(unsigned n)
     clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
     return ((((unsigned)ts.tv_sec - n) & ~0x80000000u) >= 10);
 }
-static TT_COLD_FN int traced_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
-{ return wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, wsa_send_trace_due(wsa_send_trace_n)); }
-static WINAPI __attribute__((noinline, cold)) int wsa_sendto_slow(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
-{ return __builtin_expect(tt_debug >= 2, 0) ? traced_WSASendTo(h, bufs, n, sent, flags, to, tolen, ov, cb) : wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, false); }
+static TT_COLD_FN int traced_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb, sref_fast *rf)
+{ return wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, wsa_send_trace_due(wsa_send_trace_n), rf); }
+static WINAPI __attribute__((noinline, cold)) int wsa_sendto_slow(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb, sref_fast *rf)
+{ return __builtin_expect(tt_debug >= 2, 0) ? traced_WSASendTo(h, bufs, n, sent, flags, to, tolen, ov, cb, rf) : wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, false, rf); }
 static WINAPI TT_NOSP int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
 {
 #if TT_64
@@ -3710,17 +3990,29 @@ static WINAPI TT_NOSP int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *s
             if (__builtin_expect(tt_peek_u32(&bufs[0].len, &blen) && tt_peek_ptr(&bufs[0].buf, &bptr) &&
                                  blen > 0 && ws2_write_ok(sent, sizeof *sent), 1)) {
                 int err = 0;
-                long k = ws2_udp_send_fast(r.s, r.fd, (const char *)bptr, (size_t)blen, to, tolen, &err);
-                if (k >= 0) {
-                    if (__builtin_expect(tt_poke(sent, (DWORD)k), 1)) return wsa_ok(0);
-                    wsa_error = WSAEFAULT; tt_set_last_error(WSAEFAULT); return SOCKET_ERROR;
+                if (r.s->type == SOCK_STREAM && (!to || !tolen)) {
+                    long k = ws2_stream_send_fast(r.s, r.fd, (const char *)bptr, (size_t)blen, &err);
+                    if (__builtin_expect(k == (long)blen, 1)) {
+                        if (__builtin_expect(tt_poke(sent, (DWORD)k), 1)) return wsa_ok(0);
+                        wsa_error = WSAEFAULT; tt_set_last_error(WSAEFAULT); return SOCKET_ERROR;
+                    }
+                    if (__builtin_expect(k > 0, 0))
+                        return stream_send_partial_slow(&r, (const char *)bptr, (size_t)blen, (size_t)k, sent);
+                    if (__builtin_expect(k == -2, 0)) return stream_send_err_slow(r.s, r.fd, err);
+                } else if (r.s->type == SOCK_DGRAM) {
+                    long k = ws2_udp_send_fast(r.s, r.fd, (const char *)bptr, (size_t)blen, to, tolen, &err);
+                    if (__builtin_expect(k >= 0, 1)) {
+                        if (__builtin_expect(tt_poke(sent, (DWORD)k), 1)) return wsa_ok(0);
+                        wsa_error = WSAEFAULT; tt_set_last_error(WSAEFAULT); return SOCKET_ERROR;
+                    }
+                    if (__builtin_expect(k == -2, 0)) return udp_send_fail_slow(err);
                 }
-                if (__builtin_expect(k == -2, 0)) return udp_send_fail_slow(err);
             }
+            return wsa_sendto_slow(h, bufs, n, sent, flags, to, tolen, ov, cb, &r);
         }
     }
 #endif
-    return wsa_sendto_slow(h, bufs, n, sent, flags, to, tolen, ov, cb);
+    return wsa_sendto_slow(h, bufs, n, sent, flags, to, tolen, ov, cb, nullptr);
 }
 static WINAPI TT_NOSP int tt_WSASend(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, WSAOV *ov, void *cb)
 { return tt_WSASendTo(h, bufs, n, sent, flags, nullptr, 0, ov, cb); }
@@ -3733,9 +4025,9 @@ static TT_COLD_FN void trace_wsa_recv(SOCKET h, int fd, DWORD n, ssize_t k)
         TT_TRACE("WSARecv/WSARecvFrom(%p fd %d, %u bufs) -> %zd%s%s\n", (void *)h, fd, (unsigned)n, k, k < 0 ? " " : "", k < 0 ? strerror(e) : "");
     errno = e;
 }
-static int wsa_recv_from_impl(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWORD *flags, void *from, int *fromlen, WSAOV *ov, void *cb, bool is_from)
+static int wsa_recv_from_impl(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWORD *flags, void *from, int *fromlen, WSAOV *ov, void *cb, bool is_from, sref_fast *rf)
 {
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    sref r; if (!sref_take(r, h, rf)) return SOCKET_ERROR;
     if ((!ov && !recvd) || (recvd && !user_writable(recvd, sizeof *recvd))) return fault();
     if (!flags || !user_writable(flags, sizeof *flags)) return fault();
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
@@ -3817,56 +4109,55 @@ static int wsa_recv_from_impl(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWO
     if (trunc) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }
     return wsa_ok(0);
 }
-static WINAPI __attribute__((noinline, cold)) int wsa_recv_from_slow(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWORD *flags, void *from, int *fromlen, WSAOV *ov, void *cb, bool is_from)
-{ return wsa_recv_from_impl(h, bufs, n, recvd, flags, from, fromlen, ov, cb, is_from); }
+static WINAPI __attribute__((noinline, cold)) int wsa_recv_from_slow(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWORD *flags, void *from, int *fromlen, WSAOV *ov, void *cb, bool is_from, sref_fast *rf)
+{ return wsa_recv_from_impl(h, bufs, n, recvd, flags, from, fromlen, ov, cb, is_from, rf); }
+template <bool IS_FROM>
+static inline __attribute__((always_inline)) int wsa_recv_fast_entry(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWORD *flags, void *from, int *fromlen, WSAOV *ov, void *cb)
+{
+#if TT_64
+    if (__builtin_expect(tt_debug <= 1 && ov == nullptr && n == 1 && bufs != nullptr && recvd != nullptr && flags != nullptr, 1)) {
+        sref_fast r;
+        if (__builtin_expect(r.acquire(h), 1)) {
+            uint32_t in_f = 1, blen = 0;
+            void *bptr = nullptr;
+            if (__builtin_expect(tt_peek_u32(flags, &in_f) && in_f == 0 &&
+                                 tt_peek_u32(&bufs[0].len, &blen) && tt_peek_ptr(&bufs[0].buf, &bptr) &&
+                                 blen > 0 && ws2_write_ok(recvd, sizeof *recvd) && ws2_write_ok(flags, sizeof *flags), 1)) {
+                int err = 0;
+                if (r.s->type == SOCK_STREAM) {
+                    long k = ws2_stream_recv_fast(r.s, r.fd, (char *)bptr, (size_t)blen, &err);
+                    if (__builtin_expect(k > 0, 1)) {
+                        if (__builtin_expect(tt_poke(recvd, (DWORD)k) && tt_poke(flags, (DWORD)0), 1)) return wsa_ok(0);
+                        wsa_error = WSAEFAULT; tt_set_last_error(WSAEFAULT); return SOCKET_ERROR;
+                    }
+                    if (__builtin_expect(k == -2, 0)) return stream_recv_err_slow(r.s, err);
+                } else if (r.s->type == SOCK_DGRAM) {
+                    bool trunc = false;
+                    long k = ws2_udp_recv_fast(h, r.s, r.fd, (char *)bptr, (size_t)blen,
+                                               IS_FROM ? from : nullptr, IS_FROM ? fromlen : nullptr, &trunc, &err);
+                    if (__builtin_expect(k >= 0, 1)) {
+                        DWORD out_f = trunc ? 0x8000u : 0u;
+                        if (__builtin_expect(!tt_poke(recvd, (DWORD)k) || !tt_poke(flags, out_f), 0)) {
+                            wsa_error = WSAEFAULT; tt_set_last_error(WSAEFAULT); return SOCKET_ERROR;
+                        }
+                        return __builtin_expect(trunc, 0) ? udp_trunc_slow() : wsa_ok(0);
+                    }
+                    if (__builtin_expect(k == -2, 0)) {
+                        int rc = udp_recv_err_slow(r.s, r.fd, err);
+                        if (rc == SOCKET_ERROR) return SOCKET_ERROR;
+                    }
+                }
+            }
+            return wsa_recv_from_slow(h, bufs, n, recvd, flags, IS_FROM ? from : nullptr, IS_FROM ? fromlen : nullptr, ov, cb, IS_FROM, &r);
+        }
+    }
+#endif
+    return wsa_recv_from_slow(h, bufs, n, recvd, flags, IS_FROM ? from : nullptr, IS_FROM ? fromlen : nullptr, ov, cb, IS_FROM, nullptr);
+}
 static WINAPI TT_NOSP int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWORD *flags, void *from, int *fromlen, WSAOV *ov, void *cb)
-{
-#if TT_64
-    if (__builtin_expect(tt_debug <= 1 && ov == nullptr && n == 1 && bufs != nullptr && recvd != nullptr && flags != nullptr, 1)) {
-        sref_fast r;
-        if (__builtin_expect(r.acquire(h), 1)) {
-            uint32_t in_f = 1, blen = 0;
-            void *bptr = nullptr;
-            if (__builtin_expect(tt_peek_u32(flags, &in_f) && in_f == 0 &&
-                                 tt_peek_u32(&bufs[0].len, &blen) && tt_peek_ptr(&bufs[0].buf, &bptr) &&
-                                 blen > 0 && ws2_write_ok(recvd, sizeof *recvd) && ws2_write_ok(flags, sizeof *flags), 1)) {
-                int err = 0;
-                long k = ws2_stream_recv_fast(r.s, r.fd, (char *)bptr, (size_t)blen, &err);
-                if (__builtin_expect(k > 0, 1)) {
-                    if (__builtin_expect(tt_poke(recvd, (DWORD)k) && tt_poke(flags, (DWORD)0), 1)) return wsa_ok(0);
-                    wsa_error = WSAEFAULT; tt_set_last_error(WSAEFAULT); return SOCKET_ERROR;
-                }
-                if (__builtin_expect(k == -2, 0)) return stream_recv_err_slow(r.s, err);
-            }
-        }
-    }
-#endif
-    return wsa_recv_from_slow(h, bufs, n, recvd, flags, from, fromlen, ov, cb, true);
-}
+{ return wsa_recv_fast_entry<true>(h, bufs, n, recvd, flags, from, fromlen, ov, cb); }
 static WINAPI TT_NOSP int tt_WSARecv(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWORD *flags, WSAOV *ov, void *cb)
-{
-#if TT_64
-    if (__builtin_expect(tt_debug <= 1 && ov == nullptr && n == 1 && bufs != nullptr && recvd != nullptr && flags != nullptr, 1)) {
-        sref_fast r;
-        if (__builtin_expect(r.acquire(h), 1)) {
-            uint32_t in_f = 1, blen = 0;
-            void *bptr = nullptr;
-            if (__builtin_expect(tt_peek_u32(flags, &in_f) && in_f == 0 &&
-                                 tt_peek_u32(&bufs[0].len, &blen) && tt_peek_ptr(&bufs[0].buf, &bptr) &&
-                                 blen > 0 && ws2_write_ok(recvd, sizeof *recvd) && ws2_write_ok(flags, sizeof *flags), 1)) {
-                int err = 0;
-                long k = ws2_stream_recv_fast(r.s, r.fd, (char *)bptr, (size_t)blen, &err);
-                if (__builtin_expect(k > 0, 1)) {
-                    if (__builtin_expect(tt_poke(recvd, (DWORD)k) && tt_poke(flags, (DWORD)0), 1)) return wsa_ok(0);
-                    wsa_error = WSAEFAULT; tt_set_last_error(WSAEFAULT); return SOCKET_ERROR;
-                }
-                if (__builtin_expect(k == -2, 0)) return stream_recv_err_slow(r.s, err);
-            }
-        }
-    }
-#endif
-    return wsa_recv_from_slow(h, bufs, n, recvd, flags, nullptr, nullptr, ov, cb, false);
-}
+{ return wsa_recv_fast_entry<false>(h, bufs, n, recvd, flags, nullptr, nullptr, ov, cb); }
 
 /* WSARecvMsg: the datagram, its source and the control messages the options asked for (IP_PKTINFO,
  * IP_RECVTOS/ECN, IP_RECVTTL, their IPv6 forms, UDP coalescing); MSG_CTRUNC/MSG_TRUNC/MSG_BCAST/
@@ -3961,7 +4252,6 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     if (ov) complete_sync_ov(r.o.get(), ov, cb, 0, (DWORD)k);
     return wsa_ok(0);
 }
-extern WINAPI uint8_t tt_handle_get_internal_flags_ms(HANDLE h);   /* sync.cpp */
 static inline __attribute__((always_inline)) bool wsa_ov_readable_fast(const void *p, size_t n)
 {
     if (__builtin_expect(!p, 0)) return false;

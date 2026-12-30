@@ -5700,6 +5700,37 @@ inline __attribute__((always_inline)) LONG copy_out(const std::vector<uint8_t> &
     }
     return put_u32(len, need) ? r : ERROR_NOACCESS;
 }
+/* Zero-alloc, zero-XMM pure-ASCII UTF-16 -> ANSI copy_out for REG_SZ/REG_EXPAND_SZ/REG_MULTI_SZ.
+ * Streams through a 512-byte stack buffer (no artificial size cap); returns false on non-ASCII. */
+inline __attribute__((always_inline)) bool copy_out_ansi_ascii(const std::vector<uint8_t> &wdata, DWORD type, DWORD *ptype, BYTE *buf, DWORD *len, LONG *out_err)
+{
+    size_t n = wdata.size() / 2;
+    const uint16_t *wp = (const uint16_t *)wdata.data();
+    uint16_t or_all = 0;
+    for (size_t i = 0; i < n; i++) or_all |= wp[i];
+    if (__builtin_expect(or_all >= 0x80u, 0)) return false;
+    uint32_t room = 0, need = (uint32_t)n;
+    if (len && !tt_peek_u32(len, &room)) { *out_err = ERROR_NOACCESS; return true; }
+    if (!put_u32(ptype, type)) { *out_err = ERROR_NOACCESS; return true; }
+    if (!len) { *out_err = buf ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS; return true; }
+    LONG r = buf && room < need ? ERROR_MORE_DATA : ERROR_SUCCESS;
+    if (buf && !r) {
+        uint8_t sbuf[512];
+        for (size_t off = 0; off < n; ) {
+            size_t chunk = n - off;
+            if (chunk > sizeof sbuf) chunk = sizeof sbuf;
+            for (size_t i = 0; i < chunk; i++) sbuf[i] = (uint8_t)wp[off + i];
+            if (!copy_user(buf + off, sbuf, chunk)) { *out_err = ERROR_NOACCESS; return true; }
+            off += chunk;
+        }
+        if (room - need >= 1u && (need < 1u || wp[n - 1] != 0)) {
+            uint8_t z = 0;
+            copy_user(buf + need, &z, 1);
+        }
+    }
+    *out_err = put_u32(len, need) ? r : ERROR_NOACCESS;
+    return true;
+}
 
 bool is_predefined(HANDLE h) { return ((ULONG_PTR)predefined(h) & 0xFFFFFFF0u) == 0x80000000u && (ULONG_PTR)predefined(h) <= 0x80000006u; }
 
@@ -6520,7 +6551,11 @@ LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD 
                 if (__builtin_expect(k->raw_len != 0, 0)) { l.upgrade(); if (!k->deleted) ensure_values(k); }
                 if (!k->deleted) if (const Value *found = find_value(k, Cr{}, name)) {
                     const Value &v = *found;
-                    if (ansi && is_string_type(v.type)) return copy_out(to_ansi(v.data), v.type, type, data, len, true);
+                    if (ansi && is_string_type(v.type)) {
+                        LONG ar = 0;
+                        if (copy_out_ansi_ascii(v.data, v.type, type, data, len, &ar)) return ar;
+                        return copy_out(to_ansi(v.data), v.type, type, data, len, true);
+                    }
                     return copy_out(v.data, v.type, type, data, len, ansi);
                 }
             }
@@ -6537,7 +6572,11 @@ LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD 
     const Value *found = find_value(k, cr, name);
     if (!found) return none(ERROR_FILE_NOT_FOUND);
     const Value &v = *found;
-    if (ansi && is_string_type(v.type)) return copy_out(to_ansi(v.data), v.type, type, data, len, true);
+    if (ansi && is_string_type(v.type)) {
+        LONG ar = 0;
+        if (copy_out_ansi_ascii(v.data, v.type, type, data, len, &ar)) return ar;
+        return copy_out(to_ansi(v.data), v.type, type, data, len, true);
+    }
     return copy_out(v.data, v.type, type, data, len, ansi);
 }
 
@@ -8101,6 +8140,12 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     if ((sam & (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) == (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) return ERROR_INVALID_PARAMETER;
     DWORD want = sam & ~(DWORD)(KEY_WOW64_32KEY | KEY_WOW64_64KEY);
     if (tt_reg_depth > 0 && tt_reg_app) {
+        tt_thread *cur_t = tt_current();
+        if (__builtin_expect(cur_t && __atomic_load_n(&cur_t->imp_token, __ATOMIC_ACQUIRE) != nullptr, 0)) {
+            int imp = tt_thread_impersonation_level();
+            if (imp >= 0 && imp < 2 /* SecurityImpersonation */)
+                return imp == 0 ? 1347 /* ERROR_CANT_OPEN_ANONYMOUS */ : 1346 /* ERROR_BAD_IMPERSONATION_LEVEL */;
+        }
         if (!want || (want & 0x0CE0FC00u)) return ERROR_ACCESS_DENIED;
         if ((want & 0x01000000u) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
     }
@@ -9540,8 +9585,11 @@ static WINAPI TT_NOSP __attribute__((noinline)) bool reg_query_value_fast(bool a
             err = none(ERROR_FILE_NOT_FOUND);
         } else {
             const Value &v = *found;
-            if (ansi && is_string_type(v.type)) { unlock_and_pop(); return false; }
-            err = copy_out(v.data, v.type, t, d, l, ansi);
+            if (ansi && is_string_type(v.type)) {
+                if (!copy_out_ansi_ascii(v.data, v.type, t, d, l, &err)) { unlock_and_pop(); return false; }
+            } else {
+                err = copy_out(v.data, v.type, t, d, l, ansi);
+            }
         }
     }
     unlock_and_pop();

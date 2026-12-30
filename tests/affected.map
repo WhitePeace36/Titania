@@ -22666,3 +22666,11 @@ src/shlwapi.cpp                       ^test_h46_p1_nls_fastpath_1440\b
 src/user32_misc.cpp                   ^test_h46_p1_nls_fastpath_1440\b
 src/kernel32_ext.cpp                  ^test_h46_p1_nls_fastpath_1440\b
 tests/test_h46_p1_nls_fastpath_1440.c ^test_h46_p1_nls_fastpath_1440\b
+# test_h47_p1_prf_ws2_reg_1440: Hunt 47 P1/P2 perf ws2_32/registry/msvcrt_io + H46-SEC-04 load_app_key
+src/ws2_32_sock.cpp                   ^test_h47_p1_prf_ws2_reg_1440\b
+src/ws2_32.cpp                        ^test_h47_p1_prf_ws2_reg_1440\b
+src/ws2_32_ext.cpp                    ^test_h47_p1_prf_ws2_reg_1440\b
+src/ws2_32_internal.h                 ^test_h47_p1_prf_ws2_reg_1440\b
+src/registry.cpp                      ^test_h47_p1_prf_ws2_reg_1440\b
+src/msvcrt_io.cpp                     ^test_h47_p1_prf_ws2_reg_1440\b
+tests/test_h47_p1_prf_ws2_reg_1440.c  ^test_h47_p1_prf_ws2_reg_1440\b
