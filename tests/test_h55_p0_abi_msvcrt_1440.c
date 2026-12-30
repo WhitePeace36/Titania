@@ -44,9 +44,14 @@ static int is_low_user_ptr(const void *p)
 static void *g_jb[5];
 static volatile int g_armed;
 static volatile int g_got_av;
+static volatile int g_guard_hits;
 static LONG CALLBACK test_veh(EXCEPTION_POINTERS *ep)
 {
-    if (!g_armed || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION && g_armed == 2) {
+        g_guard_hits++;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (g_armed != 1 || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
         return EXCEPTION_CONTINUE_SEARCH;
     g_armed = 0;
     g_got_av = 1;
@@ -391,8 +396,39 @@ static void test_crt_dll(const char *dll_name, int is_ucrt)
         }
         /* Valid fopen_s + tmpfile_s */
         void *out = (void *)(uintptr_t)0x1234;
-        CHECK(p_fopen_s(&out, path, "w") == 0 && is_low_user_ptr(out), "%s fopen_s valid", dll_name);
-        if (out) p_fclose(out);
+        CHECK(p_fopen_s(&out, path, "wb+") == 0 && is_low_user_ptr(out), "%s fopen_s valid", dll_name);
+        if (out) {
+#ifndef _WIN64
+            /* Guest >= 2 GiB pointers MUST be rejected by binary _read/_write (never treated as trusted host buffers). */
+            int fd = p_fileno(out);
+            CHECK(p_write(fd, (const void *)(uintptr_t)0x80000000u, 16) == -1, "%s _write(>=2GiB) rejected", dll_name);
+            CHECK(p_read(fd, (void *)(uintptr_t)0x80000000u, 16) == -1, "%s _read(>=2GiB) rejected", dll_name);
+#endif
+            p_fclose(out);
+        }
+        /* PAGE_GUARD *out with continuing VEH must succeed and publish fp / pos without closing fp */
+        void *gp = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
+        if (gp) {
+            g_guard_hits = 0;
+            g_armed = 2;
+            int rc = p_fopen_s((void **)gp, path, "w+");
+            g_armed = 0;
+            void *gfp = *(void **)gp;
+            CHECK(rc == 0 && g_guard_hits >= 1 && is_low_user_ptr(gfp),
+                  "%s fopen_s(PAGE_GUARD) rc=%d hits=%d fp=%p", dll_name, rc, g_guard_hits, gfp);
+            if (gfp) {
+                DWORD oldp = 0;
+                VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+                g_guard_hits = 0;
+                g_armed = 2;
+                int grc = p_fgetpos(gfp, (int64_t *)gp);
+                g_armed = 0;
+                CHECK(grc == 0 && g_guard_hits >= 1 && *(int64_t *)gp == 0,
+                      "%s fgetpos(PAGE_GUARD) rc=%d hits=%d pos=%lld", dll_name, grc, g_guard_hits, (long long)*(int64_t *)gp);
+                p_fclose(gfp);
+            }
+            VirtualFree(gp, 0, MEM_RELEASE);
+        }
         out = (void *)(uintptr_t)0x1234;
         CHECK(p_tmpfile_s(&out) == 0 && is_low_user_ptr(out), "%s tmpfile_s valid", dll_name);
         if (out) p_fclose(out);
