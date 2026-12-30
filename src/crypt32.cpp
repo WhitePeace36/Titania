@@ -3134,10 +3134,11 @@ static WINAPI BOOL tt_CertSaveStore(void *h, DWORD enc, DWORD as, DWORD to, void
     case 2: {                                                                        /* MEMORY */
         if (!tt_mem_writable(para, sizeof(BLOB))) return fail(E_INVALIDARG_);
         BLOB *b = (BLOB *)para;
-        if (!b->pbData) { b->cbData = (DWORD)d.size(); return TRUE; }
+        BYTE *pb = __atomic_load_n(&b->pbData, __ATOMIC_RELAXED);   /* read once: another thread may change it under us */
+        if (!pb) { b->cbData = (DWORD)d.size(); return TRUE; }
         if (b->cbData < d.size()) { b->cbData = (DWORD)d.size(); return fail(ERROR_MORE_DATA); }
-        if (d.size() && !tt_mem_writable(b->pbData, d.size())) return fail(E_INVALIDARG_);
-        memcpy(b->pbData, d.data(), d.size()); b->cbData = (DWORD)d.size();
+        if (d.size() && !tt_poke_copy(pb, d.data(), d.size())) return fail(E_INVALIDARG_);
+        b->cbData = (DWORD)d.size();
         return TRUE;
     }
     case 3: case 4: {                                                                /* FILENAME_A / FILENAME_W */

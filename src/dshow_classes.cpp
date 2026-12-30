@@ -28,6 +28,14 @@
 /* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
 template <typename T>
 static inline bool ds_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
+/* a new object out through the program's pointer: E_OUTOFMEMORY without one, released when *out faults */
+template <typename T, typename O>
+static HRESULT ds_publish(T **out, O *o)
+{
+    if (!o) return E_OUTOFMEMORY;
+    if (!ds_poke(out, static_cast<T *>(o))) { o->Release(); return E_POINTER; }
+    return S_OK;
+}
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool ds_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
 #include "util/fnv1a.h"
@@ -1502,97 +1510,62 @@ static inline void patch_le32(std::vector<BYTE> &buf, size_t off, DWORD v)
 
 static HRESULT build_filter_data_blob(const REGFILTER2_ *prf2, std::vector<BYTE> *out)
 {
-    if (!prf2 || !out || !tt_mem_readable(prf2, sizeof(*prf2))) return E_POINTER;
+    REGFILTER2_ rf;   /* the program's structures are read once each: another thread may change them under us */
+    if (!prf2 || !out || !tt_peek_copy(&rf, prf2, sizeof rf)) return E_POINTER;
     out->clear();
-    if (prf2->dwVersion != 1 && prf2->dwVersion != 2) return E_INVALIDARG;
-    ULONG cPins = (prf2->dwVersion == 1) ? prf2->cPins : prf2->cPins2;
+    if (rf.dwVersion != 1 && rf.dwVersion != 2) return E_INVALIDARG;
+    ULONG cPins = (rf.dwVersion == 1) ? rf.cPins : rf.cPins2;
 
     struct PatchRef { size_t off; GUID g; };
     struct MedPatch { size_t off; REGPINMEDIUM_ m; };
     std::vector<PatchRef> guid_refs;
     std::vector<MedPatch> med_refs;
 
-    if (!push_le32(*out, 2) || !push_le32(*out, prf2->dwMerit) ||
+    if (!push_le32(*out, 2) || !push_le32(*out, rf.dwMerit) ||
         !push_le32(*out, cPins) || !push_le32(*out, 0))
         return E_OUTOFMEMORY;
 
-    if (prf2->dwVersion == 1 && cPins > 0) {
-        size_t pb = 0;
-        if (!prf2->rgPins || !tt::checked_mul((size_t)cPins, sizeof(REGFILTERPINS_), &pb) || !tt_mem_readable(prf2->rgPins, pb))
+    for (ULONG i = 0; i < cPins; ++i) {
+        REGFILTERPINS2_ p{};   /* a version 1 pin as the version 2 one it registers as */
+        if (rf.dwVersion == 1) {
+            REGFILTERPINS_ p1;
+            if (!tt_peek_copy(&p1, rf.rgPins + i, sizeof p1)) return E_POINTER;
+            p.dwFlags = (p1.bZero ? 1u : 0u) | (p1.bRendered ? 2u : 0u) | (p1.bMany ? 4u : 0u) | (p1.bOutput ? 8u : 0u);
+            p.nMediaTypes = p1.nMediaTypes;
+            p.lpMediaType = p1.lpMediaType;
+        } else if (!tt_peek_copy(&p, rf.rgPins2 + i, sizeof p)) {
             return E_POINTER;
-        for (ULONG i = 0; i < cPins; ++i) {
-            const REGFILTERPINS_ &p = prf2->rgPins[i];
-            DWORD flags = (p.bZero ? 1u : 0u) | (p.bRendered ? 2u : 0u) | (p.bMany ? 4u : 0u) | (p.bOutput ? 8u : 0u);
-            DWORD psig = (DWORD)((BYTE)('0' + (i % 10))) | ((DWORD)'p' << 8) | ((DWORD)'i' << 16) | ((DWORD)'3' << 24);
-            if (!push_le32(*out, psig) || !push_le32(*out, flags) || !push_le32(*out, 0) ||
-                !push_le32(*out, p.nMediaTypes) || !push_le32(*out, 0) || !push_le32(*out, 0))
-                return E_OUTOFMEMORY;
-            if (p.nMediaTypes > 0) {
-                size_t tb = 0;
-                if (!p.lpMediaType || !tt::checked_mul((size_t)p.nMediaTypes, sizeof(REGPINTYPES_), &tb) || !tt_mem_readable(p.lpMediaType, tb))
-                    return E_POINTER;
-                for (UINT j = 0; j < p.nMediaTypes; ++j) {
-                    DWORD tsig = (DWORD)((BYTE)('0' + (j % 10))) | ((DWORD)'t' << 8) | ((DWORD)'y' << 16) | ((DWORD)'3' << 24);
-                    if (!push_le32(*out, tsig) || !push_le32(*out, 0)) return E_OUTOFMEMORY;
-                    GUID maj = GUID_NULL_, min = GUID_NULL_;
-                    if (p.lpMediaType[j].clsMajorType && tt_mem_readable(p.lpMediaType[j].clsMajorType, sizeof(GUID)))
-                        memcpy(&maj, p.lpMediaType[j].clsMajorType, sizeof(GUID));
-                    if (p.lpMediaType[j].clsMinorType && tt_mem_readable(p.lpMediaType[j].clsMinorType, sizeof(GUID)))
-                        memcpy(&min, p.lpMediaType[j].clsMinorType, sizeof(GUID));
-                    if (!tt::try_vec_grow(guid_refs, guid_refs.size() + 2)) return E_OUTOFMEMORY;
-                    guid_refs.push_back({ out->size(), maj });
-                    if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
-                    guid_refs.push_back({ out->size(), min });
-                    if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
-                }
-            }
         }
-    } else if (prf2->dwVersion == 2 && cPins > 0) {
-        size_t pb = 0;
-        if (!prf2->rgPins2 || !tt::checked_mul((size_t)cPins, sizeof(REGFILTERPINS2_), &pb) || !tt_mem_readable(prf2->rgPins2, pb))
-            return E_POINTER;
-        for (ULONG i = 0; i < cPins; ++i) {
-            const REGFILTERPINS2_ &p = prf2->rgPins2[i];
-            DWORD psig = (DWORD)((BYTE)('0' + (i % 10))) | ((DWORD)'p' << 8) | ((DWORD)'i' << 16) | ((DWORD)'3' << 24);
-            if (!push_le32(*out, psig) || !push_le32(*out, p.dwFlags) || !push_le32(*out, p.cInstances) ||
-                !push_le32(*out, p.nMediaTypes) || !push_le32(*out, p.nMediums))
-                return E_OUTOFMEMORY;
-            if (p.clsPinCategory && tt_mem_readable(p.clsPinCategory, sizeof(GUID))) {
-                GUID cat{};
-                memcpy(&cat, p.clsPinCategory, sizeof(GUID));
-                if (!tt::try_vec_grow(guid_refs, guid_refs.size() + 1)) return E_OUTOFMEMORY;
-                guid_refs.push_back({ out->size(), cat });
-            }
+        DWORD psig = (DWORD)((BYTE)('0' + (i % 10))) | ((DWORD)'p' << 8) | ((DWORD)'i' << 16) | ((DWORD)'3' << 24);
+        if (!push_le32(*out, psig) || !push_le32(*out, p.dwFlags) || !push_le32(*out, p.cInstances) ||
+            !push_le32(*out, p.nMediaTypes) || !push_le32(*out, p.nMediums))
+            return E_OUTOFMEMORY;
+        GUID cat{};
+        if (p.clsPinCategory && tt_peek_copy(&cat, p.clsPinCategory, sizeof cat)) {
+            if (!tt::try_vec_grow(guid_refs, guid_refs.size() + 1)) return E_OUTOFMEMORY;
+            guid_refs.push_back({ out->size(), cat });
+        }
+        if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
+        for (UINT j = 0; j < p.nMediaTypes; ++j) {
+            REGPINTYPES_ t;
+            if (!tt_peek_copy(&t, p.lpMediaType + j, sizeof t)) return E_POINTER;
+            DWORD tsig = (DWORD)((BYTE)('0' + (j % 10))) | ((DWORD)'t' << 8) | ((DWORD)'y' << 16) | ((DWORD)'3' << 24);
+            if (!push_le32(*out, tsig) || !push_le32(*out, 0)) return E_OUTOFMEMORY;
+            GUID maj = GUID_NULL_, min = GUID_NULL_;
+            if (t.clsMajorType && !tt_peek_copy(&maj, t.clsMajorType, sizeof maj)) maj = GUID_NULL_;
+            if (t.clsMinorType && !tt_peek_copy(&min, t.clsMinorType, sizeof min)) min = GUID_NULL_;
+            if (!tt::try_vec_grow(guid_refs, guid_refs.size() + 2)) return E_OUTOFMEMORY;
+            guid_refs.push_back({ out->size(), maj });
             if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
-            if (p.nMediaTypes > 0) {
-                size_t tb = 0;
-                if (!p.lpMediaType || !tt::checked_mul((size_t)p.nMediaTypes, sizeof(REGPINTYPES_), &tb) || !tt_mem_readable(p.lpMediaType, tb))
-                    return E_POINTER;
-                for (UINT j = 0; j < p.nMediaTypes; ++j) {
-                    DWORD tsig = (DWORD)((BYTE)('0' + (j % 10))) | ((DWORD)'t' << 8) | ((DWORD)'y' << 16) | ((DWORD)'3' << 24);
-                    if (!push_le32(*out, tsig) || !push_le32(*out, 0)) return E_OUTOFMEMORY;
-                    GUID maj = GUID_NULL_, min = GUID_NULL_;
-                    if (p.lpMediaType[j].clsMajorType && tt_mem_readable(p.lpMediaType[j].clsMajorType, sizeof(GUID)))
-                        memcpy(&maj, p.lpMediaType[j].clsMajorType, sizeof(GUID));
-                    if (p.lpMediaType[j].clsMinorType && tt_mem_readable(p.lpMediaType[j].clsMinorType, sizeof(GUID)))
-                        memcpy(&min, p.lpMediaType[j].clsMinorType, sizeof(GUID));
-                    if (!tt::try_vec_grow(guid_refs, guid_refs.size() + 2)) return E_OUTOFMEMORY;
-                    guid_refs.push_back({ out->size(), maj });
-                    if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
-                    guid_refs.push_back({ out->size(), min });
-                    if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
-                }
-            }
-            if (p.nMediums > 0) {
-                size_t mb = 0;
-                if (!p.lpMedium || !tt::checked_mul((size_t)p.nMediums, sizeof(REGPINMEDIUM_), &mb) || !tt_mem_readable(p.lpMedium, mb))
-                    return E_POINTER;
-                for (UINT m = 0; m < p.nMediums; ++m) {
-                    if (!tt::try_vec_grow(med_refs, med_refs.size() + 1)) return E_OUTOFMEMORY;
-                    med_refs.push_back({ out->size(), p.lpMedium[m] });
-                    if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
-                }
-            }
+            guid_refs.push_back({ out->size(), min });
+            if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
+        }
+        for (UINT m = 0; m < p.nMediums; ++m) {
+            REGPINMEDIUM_ md;
+            if (!tt_peek_copy(&md, p.lpMedium + m, sizeof md)) return E_POINTER;
+            if (!tt::try_vec_grow(med_refs, med_refs.size() + 1)) return E_OUTOFMEMORY;
+            med_refs.push_back({ out->size(), md });
+            if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
         }
     }
 
@@ -8792,8 +8765,7 @@ public:
     HRESULT WINAPI GetICreateDevEnum(ICreateDevEnum_ **ppEnum) override
     {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(*ppEnum))) return E_POINTER;
-        *ppEnum = new (std::nothrow) SystemDeviceEnumImpl();
-        return *ppEnum ? S_OK : E_OUTOFMEMORY;
+        return ds_publish(ppEnum, new (std::nothrow) SystemDeviceEnumImpl());
     }
 };
 
@@ -8818,7 +8790,7 @@ HRESULT WINAPI FilterMapper1TearOff::RegisterPin(GUID Filter, const WCHAR *Name,
     if (!Name) return E_POINTER;
     std::u16string s;
     if (!safe_read_wstr(Name, 256, &s)) return E_POINTER;
-    pthread_mutex_lock(&g_reg_lock);
+    tt::ScopedLock lk(g_reg_lock);
     seed_builtin_filters_locked();
     for (auto &cur : g_reg_filters) {
         if (cur.clsid == Filter && cur.category == CLSID_LegacyAmFilterCategory) {
@@ -8826,7 +8798,10 @@ HRESULT WINAPI FilterMapper1TearOff::RegisterPin(GUID Filter, const WCHAR *Name,
             for (auto &rp : cur.reg_pins) {
                 if (rp.name == s) { rp.is_output = bOutput != 0; rp.is_renderer = bRendered != 0; found_pin = true; break; }
             }
-            if (!found_pin) cur.reg_pins.push_back({ s, bOutput != 0, bRendered != 0 });
+            if (!found_pin) {
+                if (!tt::try_vec_grow(cur.reg_pins, cur.reg_pins.size() + 1)) return E_OUTOFMEMORY;
+                cur.reg_pins.push_back({ std::move(s), bOutput != 0, bRendered != 0 });
+            }
             bool hi = false, ho = false, hr = false;
             for (const auto &rp : cur.reg_pins) {
                 if (rp.is_output) ho = true;
@@ -8838,7 +8813,6 @@ HRESULT WINAPI FilterMapper1TearOff::RegisterPin(GUID Filter, const WCHAR *Name,
             break;
         }
     }
-    pthread_mutex_unlock(&g_reg_lock);
     return S_OK;
 }
 HRESULT WINAPI FilterMapper1TearOff::RegisterPinType(GUID clsFilter, const WCHAR *strName, GUID clsMajorType, GUID clsSubType)
@@ -8900,23 +8874,28 @@ HRESULT WINAPI FilterMapper1TearOff::EnumMatchingFilters(IEnumRegFilters_ **ppEn
     if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(*ppEnum))) return E_POINTER;
     *ppEnum = nullptr;
     std::vector<FilterRegEntry> matched;
-    pthread_mutex_lock(&g_reg_lock);
-    seed_builtin_filters_locked();
-    for (const auto &e : g_reg_filters) {
-        if (e.merit < dwMerit) continue;
-        if (bInputNeeded && !e.has_input) continue;
-        if (bRender && !e.is_renderer) continue;
-        if (bOutputNeeded && !e.has_output) continue;
-        if (bInputNeeded && (!guid_matches(e.in_major, clsInMaj, false) || !guid_matches(e.in_sub, clsInSub, false))) continue;
-        if (bOutputNeeded && (!guid_matches(e.out_major, clsOutMaj, false) || !guid_matches(e.out_sub, clsOutSub, false))) continue;
-        matched.push_back(e);
+    {
+        tt::ScopedLock lk(g_reg_lock);
+        seed_builtin_filters_locked();
+        for (const auto &e : g_reg_filters) {
+            if (e.merit < dwMerit) continue;
+            if (bInputNeeded && !e.has_input) continue;
+            if (bRender && !e.is_renderer) continue;
+            if (bOutputNeeded && !e.has_output) continue;
+            if (bInputNeeded && (!guid_matches(e.in_major, clsInMaj, false) || !guid_matches(e.in_sub, clsInSub, false))) continue;
+            if (bOutputNeeded && (!guid_matches(e.out_major, clsOutMaj, false) || !guid_matches(e.out_sub, clsOutSub, false))) continue;
+            /* what EnumRegFiltersImpl reads, its allocations probed (it reads no pins) */
+            FilterRegEntry m{ e.clsid, e.category, {}, e.merit, e.has_input, e.has_output, e.is_renderer,
+                              e.in_major, e.in_sub, e.out_major, e.out_sub, e.legacy, {} };
+            if (!tt::try_vec_grow(matched, matched.size() + 1) || !tt::try_str_reserve(m.name, e.name.size())) return E_OUTOFMEMORY;
+            m.name = e.name;
+            matched.push_back(std::move(m));
+        }
     }
-    pthread_mutex_unlock(&g_reg_lock);
     std::sort(matched.begin(), matched.end(), [](const FilterRegEntry &a, const FilterRegEntry &b) {
         return a.merit > b.merit;
     });
-    *ppEnum = new (std::nothrow) EnumRegFiltersImpl(std::move(matched));
-    return *ppEnum ? S_OK : E_OUTOFMEMORY;
+    return ds_publish(ppEnum, new (std::nothrow) EnumRegFiltersImpl(std::move(matched)));
 }
 
 /* ================================================================== quartz: SeekingPassThru */
@@ -10127,8 +10106,7 @@ public:
     HRESULT WINAPI EnumMediaTypes(IEnumMediaTypes_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = new (std::nothrow) AMStreamEnumMT(this);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return ds_publish(out, new (std::nothrow) AMStreamEnumMT(this));
     }
     HRESULT WINAPI QueryInternalConnections(IPin_ **, ULONG *) override { return E_NOTIMPL; }
     HRESULT WINAPI EndOfStream() override
@@ -12475,8 +12453,7 @@ public:
             if (s && s->QueryInterface(StackGuid(IID_IPin), (void **)&p) >= 0 && p)
                 pins.push_back(make_com_shared(p, false));
         }
-        *out = new (std::nothrow) AMStreamEnumPins(std::move(pins));
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return ds_publish(out, new (std::nothrow) AMStreamEnumPins(std::move(pins)));
     }
     HRESULT WINAPI FindPin(const WCHAR *id, IPin_ **pin) override
     {
@@ -18046,8 +18023,7 @@ public:
     {
         if (!obj || !tt_mem_writable(obj, sizeof(*obj))) return E_POINTER;
         if (type != 1 && type != 2 && type != 4 && type != 8 && type != 16 && type != 128) return E_INVALIDARG;
-        *obj = new (std::nothrow) AMTimelineObjImpl(type, nullptr);
-        return *obj ? S_OK : E_OUTOFMEMORY;
+        return ds_publish(obj, new (std::nothrow) AMTimelineObjImpl(type, nullptr));
     }
     HRESULT WINAPI AddGroup(IAMTimelineObj_ *group) override
     {
@@ -19690,8 +19666,7 @@ public:
     HRESULT WINAPI GetTypeComp(ITypeComp **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-        *pp = new (std::nothrow) WmpTypeComp();
-        return *pp ? S_OK : E_OUTOFMEMORY;
+        return ds_publish(pp, new (std::nothrow) WmpTypeComp());
     }
     HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x8002802Bu /* TYPE_E_ELEMENTNOTFOUND */; }
     HRESULT WINAPI GetVarDesc(UINT, VARDESC **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x8002802Bu; }
@@ -21368,8 +21343,7 @@ public:
     HRESULT WINAPI getAttributeStringCollection(BSTR, BSTR, IWMPStringCollection_wmp **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-        *pp = new (std::nothrow) WmpStringCollectionImpl({});
-        return *pp ? S_OK : E_OUTOFMEMORY;
+        return ds_publish(pp, new (std::nothrow) WmpStringCollectionImpl({}));
     }
     HRESULT WINAPI getMediaAtom(BSTR name, LONG *atom) override
     {
@@ -21424,8 +21398,7 @@ public:
         pthread_mutex_lock(&lock_);
         snap = items_;
         pthread_mutex_unlock(&lock_);
-        *pp = new (std::nothrow) WmpPlaylistArrayImpl(std::move(snap));
-        return *pp ? S_OK : E_OUTOFMEMORY;
+        return ds_publish(pp, new (std::nothrow) WmpPlaylistArrayImpl(std::move(snap)));
     }
     HRESULT WINAPI getByName(BSTR name, IWMPPlaylistArray_wmp **pp) override
     {
@@ -21453,8 +21426,7 @@ public:
                 tt_SysFreeString(bn);
             }
         }
-        *pp = new (std::nothrow) WmpPlaylistArrayImpl(std::move(*match));
-        return *pp ? S_OK : E_OUTOFMEMORY;
+        return ds_publish(pp, new (std::nothrow) WmpPlaylistArrayImpl(std::move(*match)));
     }
     HRESULT WINAPI remove(IWMPPlaylist_ *pItem) override
     {
@@ -22152,8 +22124,7 @@ HRESULT WINAPI WmpOleObjectTearOff::EnumAdvise(void **o)
     pthread_mutex_lock(&owner_->lock_);
     snap = owner_->advises_;
     pthread_mutex_unlock(&owner_->lock_);
-    *o = new (std::nothrow) WmpEnumStatData(std::move(snap));
-    return *o ? S_OK : E_OUTOFMEMORY;
+    return ds_publish(o, new (std::nothrow) WmpEnumStatData(std::move(snap)));
 }
 HRESULT WINAPI WmpOleObjectTearOff::Close(DWORD)
 {

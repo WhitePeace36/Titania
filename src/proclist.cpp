@@ -872,7 +872,10 @@ std::vector<tt_procinfo> tt_proclist(void)
     tt::KeepErrno keep_errno;
     std::vector<tt_procinfo> r;
     tt_procinfo pi;
-    bool read = each_member([&](DWORD pid) { if (live_member(pid, pi)) r.push_back(pi); });
+    bool oom = false;
+    bool read = each_member([&](DWORD pid) {
+        if (live_member(pid, pi)) { if (tt::try_vec_grow(r, r.size() + 1)) r.push_back(pi); else oom = true; }
+    });
     tt::ScopedLock l(members_lock);
     if (!read) {   /* (no descriptor left: the ones that are kept) */
         const DWORD self = (DWORD)getpid();
@@ -881,11 +884,13 @@ std::vector<tt_procinfo> tt_proclist(void)
             if (member *m = kept(pid)) {
                 tt_procinfo cur = m->info;
                 if (pid == self) cur.session = live_peb_session_id();
+                if (!tt::try_vec_grow(r, r.size() + 1)) break;
                 r.push_back(std::move(cur));
             }
         }
         return r;
     }
+    if (oom) return r;   /* (a list short of live processes must not drop what is kept of them) */
     /* what is kept of processes that have ended goes */
     for (auto it = members.begin(); it != members.end(); ) {
         bool listed = false;

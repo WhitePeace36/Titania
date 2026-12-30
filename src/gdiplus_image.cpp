@@ -1694,14 +1694,15 @@ static WINAPI GpStatus tt_GdipSetEffectParameters(Effect *e, const void *params,
 /* the bitmap's pixels (rc, NULL: all of it) through the effect, in place */
 static WINAPI GpStatus tt_GdipBitmapApplyEffect(GpBitmap *b, Effect *e, const INT *roi, BOOL, void **aux, INT *auxsize)
 {
-    if (!b || !e) return InvalidParameter;
-    if (aux) *aux = nullptr;
-    if (auxsize) *auxsize = 0;
+    INT ri[4];
+    if (!b || !e || (aux && !tt_mem_writable(aux, sizeof(*aux))) || (auxsize && !tt_mem_writable(auxsize, sizeof(*auxsize))) ||
+        (roi && !tt_peek_copy(ri, roi, sizeof ri)) || (aux && !tt_poke(aux, (void *)nullptr)) || (auxsize && !tt_poke(auxsize, 0)))
+        return InvalidParameter;
     if (b->locked) return WrongState;
     GpRect rc{ 0, 0, (INT)b->w, (INT)b->h };
     if (roi) {
         /* a RECT: left, top, right, bottom, clipped to the bitmap */
-        INT l = std::max(roi[0], 0), t = std::max(roi[1], 0), r = std::min(roi[2], (INT)b->w), bt = std::min(roi[3], (INT)b->h);
+        INT l = std::max(ri[0], 0), t = std::max(ri[1], 0), r = std::min(ri[2], (INT)b->w), bt = std::min(ri[3], (INT)b->h);
         if (l >= r || t >= bt) return InvalidParameter;
         rc = GpRect{ l, t, r - l, bt - t };
     }
@@ -1716,13 +1717,15 @@ static WINAPI GpStatus tt_GdipBitmapApplyEffect(GpBitmap *b, Effect *e, const IN
 }
 static WINAPI GpStatus tt_GdipBitmapCreateApplyEffect(GpBitmap **inputs, INT n, Effect *e, const INT *roi, INT *outrc, GpBitmap **out, BOOL aux_flag, void **aux, INT *auxsize)
 {
-    if (!inputs || n != 1 || !tt_mem_readable(inputs, sizeof(*inputs)) || !inputs[0] || !e || !out ||
+    GpBitmap *src = nullptr;
+    INT ri[4];
+    if (!inputs || n != 1 || !tt_peek_copy(&src, inputs, sizeof src) || !src || !e || !out ||
         !tt_mem_writable(out, sizeof(*out)) || (outrc && !tt_mem_writable(outrc, 4 * sizeof(INT))) ||
-        (roi && !tt_mem_readable(roi, 4 * sizeof(INT)))) return InvalidParameter;
-    GpBitmap *src = inputs[0];
+        (aux && !tt_mem_writable(aux, sizeof(*aux))) || (auxsize && !tt_mem_writable(auxsize, sizeof(*auxsize))) ||
+        (roi && !tt_peek_copy(ri, roi, sizeof ri))) return InvalidParameter;
     GpRect rc{ 0, 0, (INT)src->w, (INT)src->h };
     if (roi) {
-        INT l = std::max(roi[0], 0), t = std::max(roi[1], 0), r = std::min(roi[2], (INT)src->w), bt = std::min(roi[3], (INT)src->h);
+        INT l = std::max(ri[0], 0), t = std::max(ri[1], 0), r = std::min(ri[2], (INT)src->w), bt = std::min(ri[3], (INT)src->h);
         if (l >= r || t >= bt) return InvalidParameter;
         rc = GpRect{ l, t, r - l, bt - t };
     }
@@ -1731,8 +1734,8 @@ static WINAPI GpStatus tt_GdipBitmapCreateApplyEffect(GpBitmap **inputs, INT n, 
     if (st != Ok) return st;
     st = tt_GdipBitmapApplyEffect(b, e, nullptr, aux_flag, aux, auxsize);
     if (st != Ok) { delete b; return st; }
-    if (outrc) { outrc[0] = rc.X; outrc[1] = rc.Y; outrc[2] = rc.X + rc.Width; outrc[3] = rc.Y + rc.Height; }
-    *out = b;
+    const INT orc[4] = { rc.X, rc.Y, rc.X + rc.Width, rc.Y + rc.Height };
+    if ((outrc && !tt_poke_copy(outrc, orc, sizeof orc)) || !tt_poke(out, b)) { delete b; return InvalidParameter; }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipDrawImageFX(GpGraphics *g, GpImage *img, GpRectF *src, GpMatrix *xform, Effect *e, void *attrs, INT unit)

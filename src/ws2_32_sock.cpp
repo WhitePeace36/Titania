@@ -483,7 +483,7 @@ bool deferred_push(tt_sock *s, int fd)
                                  sizeof(std::pair<const uint64_t, std::deque<int>>), 1024u))
             return false;
         it = g_deferred_q.emplace(s->serial, std::deque<int>{}).first;
-    } else if (!tt::try_alloc_probe(1024u)) {
+    } else if (!tt::try_deque_push_ok(it->second)) {
         return false;
     }
     it->second.push_back(fd);
@@ -915,12 +915,11 @@ static int tcp_bind_reserve(const tcp_bind_ent &b)
         return err;
     }
     auto bit = excl_binds_by_key.find(key);
+    size_t need = 0;   /* one probe for both maps: a second one after the first is freed may fail */
     bool key_ok = (bit != excl_binds_by_key.end())
         ? tt::try_vec_grow(bit->second, bit->second.size() + 1)
-        : sock_try_hash_probe(excl_binds_by_key.size(), excl_binds_by_key.bucket_count(),
-                              sizeof(std::pair<const uint32_t, std::vector<tcp_bind_ent>>), sizeof(tcp_bind_ent));
-    if (!key_ok || !sock_try_hash_probe(excl_bind_sock_key.size(), excl_bind_sock_key.bucket_count(),
-                                        sizeof(std::pair<tt_sock * const, uint32_t>))) {
+        : tt::hash_insert_probe_bytes(excl_binds_by_key, &need, sizeof(tcp_bind_ent));
+    if (!key_ok || !tt::hash_insert_probe_bytes(excl_bind_sock_key, &need, need) || !tt::try_alloc_probe(need)) {
         __atomic_store_n(&b.s->in_excl_binds, false, __ATOMIC_RELEASE);
         return WSAENOBUFS;
     }

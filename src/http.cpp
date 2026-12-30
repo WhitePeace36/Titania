@@ -16,6 +16,7 @@
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -4070,6 +4071,7 @@ static bool schedule_worker(tt_http_worker *w)
     CbPool &p = cb_pool();
     {
         tt::ScopedLock lk(p.mu);
+        if (!tt::try_deque_push_ok(p.q)) return false;
         p.q.push_back(w);
         if (p.idle > 0) {
             p.idle--;
@@ -4172,6 +4174,7 @@ bool tt_http_worker::post(std::function<void()> f)
     bool need_sched = false;
     {
         tt::ScopedLock lk(mu);
+        if (!tt::try_deque_push_ok(q)) return false;
         q.push_back(std::move(f));
         need_sched = !running;
         if (need_sched) running = true;

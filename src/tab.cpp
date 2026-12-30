@@ -19,6 +19,7 @@
  */
 #include "ui.h"
 #include "controls_ref.h"
+#include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include <algorithm>
 #include <cstddef>
@@ -432,15 +433,16 @@ void paint(tabctl *t, HDC dc)
 int insert(tabctl *t, int at, const TCITEM_ *ti, bool ansi)
 {
     if (!ti || at < 0 || !tt_mem_readable(ti, offsetof(TCITEM_, lParam))) return -1;
-    if ((ti->mask & TCIF_PARAM) && t->extra > 0 && !tt_mem_readable(&ti->lParam, t->extra)) return -1;
+    const UINT mask = __atomic_load_n(&ti->mask, __ATOMIC_RELAXED);
     if (at > (int)t->items.size()) at = (int)t->items.size();
     item it;
-    if (ti->mask & TCIF_TEXT) { it.text = text_in(ti->pszText, ansi); it.has_text = ti->pszText && ti->pszText != LPSTR_TEXTCALLBACK_; }
-    it.image = (ti->mask & TCIF_IMAGE) ? ti->iImage : -1;
+    if (mask & TCIF_TEXT) { it.text = text_in(ti->pszText, ansi); it.has_text = ti->pszText && ti->pszText != LPSTR_TEXTCALLBACK_; }
+    it.image = (mask & TCIF_IMAGE) ? ti->iImage : -1;
     if (t->extra > 0) {
         if (!tt::try_vec_grow(it.extra, t->extra)) return -1;
         it.extra.assign(t->extra, 0);
-        if (ti->mask & TCIF_PARAM) memcpy(it.extra.data(), &ti->lParam, t->extra);   /* the extra bytes follow iImage */
+        /* the extra bytes follow iImage; copied fault-safe, whatever another thread does to mask */
+        if ((mask & TCIF_PARAM) && !tt_peek_copy(it.extra.data(), &ti->lParam, t->extra)) return -1;
     }
     if (!tt::try_vec_grow(t->items, t->items.size() + 1)) return -1;
     t->items.insert(t->items.begin() + at, std::move(it));
@@ -463,34 +465,35 @@ int insert(tabctl *t, int at, const TCITEM_ *ti, bool ansi)
 LRESULT get_item(tabctl *t, int i, TCITEM_ *ti, bool ansi)
 {
     if (!ti || !tt_mem_writable(ti, offsetof(TCITEM_, lParam))) return FALSE;
+    const UINT mask = __atomic_load_n(&ti->mask, __ATOMIC_RELAXED);   /* once: the extra bytes are copied fault-safe */
     if (i < 0 || i >= (int)t->items.size()) {
-        if (ti->mask & TCIF_IMAGE) ti->iImage = 0;
-        if ((ti->mask & TCIF_PARAM) && t->extra > 0 && tt_mem_writable(&ti->lParam, t->extra))
-            memset(&ti->lParam, 0, t->extra);
-        if (ti->mask & TCIF_STATE) ti->dwState = 0;
+        if (mask & TCIF_IMAGE) ti->iImage = 0;
+        if ((mask & TCIF_PARAM) && t->extra > 0) tt_poke_zero(&ti->lParam, t->extra);
+        if (mask & TCIF_STATE) ti->dwState = 0;
         return FALSE;
     }
     item &it = t->items[(size_t)i];
-    if ((ti->mask & TCIF_PARAM) && !it.extra.empty() && !tt_mem_writable(&ti->lParam, it.extra.size()))
+    if ((mask & TCIF_PARAM) && !it.extra.empty() && !tt_mem_writable(&ti->lParam, it.extra.size()))
         return FALSE;
-    if (ti->mask & TCIF_TEXT) {
+    if (mask & TCIF_TEXT) {
         if (ti->pszText && ti->cchTextMax > 0) text_out(it.text, ti->pszText, ti->cchTextMax, ansi);
     }
-    if (ti->mask & TCIF_IMAGE) ti->iImage = it.image;
-    if ((ti->mask & TCIF_PARAM) && !it.extra.empty()) memcpy(&ti->lParam, it.extra.data(), it.extra.size());
-    if (ti->mask & TCIF_STATE) ti->dwState = it.state & ti->dwStateMask;
+    if (mask & TCIF_IMAGE) ti->iImage = it.image;
+    if ((mask & TCIF_PARAM) && !it.extra.empty() && !tt_poke_copy(&ti->lParam, it.extra.data(), it.extra.size())) return FALSE;
+    if (mask & TCIF_STATE) ti->dwState = it.state & ti->dwStateMask;
     return TRUE;
 }
 LRESULT set_item(tabctl *t, int i, const TCITEM_ *ti, bool ansi)
 {
     if (!ti || i < 0 || i >= (int)t->items.size() || !tt_mem_readable(ti, offsetof(TCITEM_, lParam))) return FALSE;
     item &it = t->items[(size_t)i];
-    if ((ti->mask & TCIF_PARAM) && !it.extra.empty() && !tt_mem_readable(&ti->lParam, it.extra.size()))
+    const UINT mask = __atomic_load_n(&ti->mask, __ATOMIC_RELAXED);   /* once: the extra bytes are copied fault-safe, first */
+    if ((mask & TCIF_PARAM) && !it.extra.empty() &&
+        (!tt_mem_readable(&ti->lParam, it.extra.size()) || !tt_peek_copy(it.extra.data(), &ti->lParam, it.extra.size())))
         return FALSE;
-    if (ti->mask & TCIF_TEXT) { it.text = text_in(ti->pszText, ansi); it.has_text = ti->pszText && ti->pszText != LPSTR_TEXTCALLBACK_; }
-    if (ti->mask & TCIF_IMAGE) it.image = ti->iImage;
-    if ((ti->mask & TCIF_PARAM) && !it.extra.empty()) memcpy(it.extra.data(), &ti->lParam, it.extra.size());
-    if (ti->mask & TCIF_STATE) it.state = (it.state & ~ti->dwStateMask) | (ti->dwState & ti->dwStateMask);
+    if (mask & TCIF_TEXT) { it.text = text_in(ti->pszText, ansi); it.has_text = ti->pszText && ti->pszText != LPSTR_TEXTCALLBACK_; }
+    if (mask & TCIF_IMAGE) it.image = ti->iImage;
+    if (mask & TCIF_STATE) it.state = (it.state & ~ti->dwStateMask) | (ti->dwState & ti->dwStateMask);
     set_bounds(t);
     if (!t->dead) redraw(t);
     return TRUE;

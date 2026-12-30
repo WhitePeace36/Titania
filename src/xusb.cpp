@@ -51,6 +51,7 @@
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/unwind_undo.h"
@@ -312,7 +313,7 @@ BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD
     tt_xusbh::sync *me = nullptr;
     {
         tt::ScopedLock l(xs.lock);
-        me = new (std::nothrow) tt_xusbh::sync{ h->obj, h, tt_issuer(), false, true, 2, nullptr };
+        me = tt::try_vec_grow(h->syncs, h->syncs.size() + 1) ? new (std::nothrow) tt_xusbh::sync{ h->obj, h, tt_issuer(), false, true, 2, nullptr } : nullptr;
         if (me) {
             __atomic_add_fetch(&h->obj->refs, 1, __ATOMIC_ACQ_REL);
             me->cancelled = tt_io_closed(h->obj);

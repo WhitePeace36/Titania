@@ -3124,13 +3124,9 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_create_multihash_ms(voi
     if (cbHashObject && (!pbHashObject || !tt_mem_writable(pbHashObject, cbHashObject))) return ST_INVALID_PARAMETER;
     if (cbSecret && (!pbSecret || !tt_mem_readable(pbSecret, cbSecret))) return ST_INVALID_PARAMETER;
 
-    size_t vec_bytes = 0;
-    if (!tt::checked_mul((size_t)nHashes, sizeof(void *), &vec_bytes)) return ST_NO_MEMORY;
-    if (!try_alloc_probe_local(vec_bytes)) return ST_NO_MEMORY;
     auto mh = tt::try_make_shared<cng_multihash>();
-    if (!mh) return ST_NO_MEMORY;
+    if (!mh || !tt::try_vec_grow(mh->hashes, nHashes)) return ST_NO_MEMORY;
     mh->hash_len = a->d->hash_len;
-    mh->hashes.reserve(nHashes);
     for (ULONG i = 0; i < nHashes; i++) {
         void *child = nullptr;
         NTSTATUS_ st = create_hash(a, &child, 0, nullptr, pbSecret, cbSecret, dwFlags);
@@ -3141,11 +3137,19 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_create_multihash_ms(voi
      * reject stale handles without dereferencing and freed handles never alias new allocations. */
     auto &t = mh_table();
     void *handle = (void *)((t.seq.fetch_add(1u, std::memory_order_relaxed) << 2) | 2u);
+    bool ok;
     {
         tt::ScopedLock lk(t.mu);
-        t.map.emplace(handle, std::move(mh));
+        if ((ok = tt::try_hash_insert_probe(t.map))) t.map.emplace(handle, std::move(mh));
     }
-    memcpy(out, &handle, sizeof handle);
+    if (!ok) return ST_NO_MEMORY;   /* (mh, and its children, go outside the lock) */
+    if (!tt_poke(out, handle)) {
+        std::shared_ptr<cng_multihash> drop;   /* (released after lk, outside the lock) */
+        tt::ScopedLock lk(t.mu);
+        auto it = t.map.find(handle);
+        if (it != t.map.end()) { drop = std::move(it->second); t.map.erase(it); }
+        return ST_INVALID_PARAMETER;
+    }
     return ST_OK;
 }
 static WINAPI TT_NOSP NTSTATUS_ tt_BCryptCreateMultiHash(void *alg, void **out, ULONG nHashes, BYTE *pbHashObject, ULONG cbHashObject,

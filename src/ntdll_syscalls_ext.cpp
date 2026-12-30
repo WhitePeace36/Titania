@@ -589,7 +589,12 @@ void port_disconnect_channel(const std::shared_ptr<PortChannel> &ch)
     for (auto &pw : pending_waiters) {
         if (pw.second.get() == ch.get()) continue;
         pthread_mutex_lock(&pw.second->mu);
-        if (pw.second->waiting_replies.count(pw.first)) pw.second->aborted_replies.insert(pw.first);   /* (nobody waits: it would stay) */
+        if (pw.second->waiting_replies.count(pw.first)) {
+            if (pw.second->aborted_replies.count(pw.first) || tt::try_hash_insert_probe(pw.second->aborted_replies))
+                pw.second->aborted_replies.insert(pw.first);   /* (nobody waits: it would stay) */
+            else
+                pw.second->waiting_replies.erase(pw.first);   /* (no memory: the waiter sees it waits for nothing) */
+        }
         pthread_cond_broadcast(&pw.second->cv);
         pthread_mutex_unlock(&pw.second->mu);
     }
@@ -1492,25 +1497,33 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
         void *mtok = tt_alpc::port_capture_for_channel(ws->ch.get());
         if (!mtok) return ST_NO_MEMORY;
         if (!tt_alpc::port_record_msg_token(ws->peer.get(), mid, m.hdr.ClientId, mtok)) return ST_NO_MEMORY;
-        tt::ScopedLock clk(ws->ch->mu);
-        ws->ch->waiting_replies.insert(mid);   /* before the request goes: the reply may come at once */
-        ws->reply_mid = mid;
+        bool ok;
+        {
+            tt::ScopedLock clk(ws->ch->mu);
+            if ((ok = tt::try_hash_insert_probe(ws->ch->waiting_replies))) {
+                ws->ch->waiting_replies.insert(mid);   /* before the request goes: the reply may come at once */
+                ws->reply_mid = mid;
+            }
+        }
+        if (!ok) { tt_alpc::port_erase_msg_token(ws->peer.get(), mid); return ST_NO_MEMORY; }
     }
-    bool gone = false;
+    bool gone = false, oom = false;
     {
         tt::ScopedLock tlk(ws->peer->mu);
         gone = ws->peer->disconnected;
-        if (!gone) {
+        size_t need = 0;
+        oom = !gone && !(tt::hash_insert_probe_bytes(ws->peer->pending_replies, &need) && tt::try_deque_push_ok(ws->peer->inbox, need));
+        if (!gone && !oom) {
             ws->peer->pending_replies[mid] = ws->ch;
             ws->peer->queue(std::move(m));
         }
     }
-    if (gone) {
+    if (gone || oom) {
         tt_alpc::port_erase_msg_token(ws->peer.get(), mid);
         tt::ScopedLock clk(ws->ch->mu);
         ws->ch->stop_waiting(mid);
         ws->reply_mid = 0;
-        return ST_PORT_DISCONNECTED;
+        return gone ? ST_PORT_DISCONNECTED : ST_NO_MEMORY;
     }
 
     tt::ScopedLock clk(ws->ch->mu);
@@ -1524,7 +1537,7 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
             return copy_port_msg_out(rep, reply_msg, nullptr);
         }
         /* the server closed its connection port with the request still queued (port_disconnect_channel) */
-        if (ws->ch->aborted_replies.count(mid) || ws->ch->disconnected || tt_process_only_exiter()) {
+        if (ws->ch->aborted_replies.count(mid) || !ws->ch->waiting_replies.count(mid) || ws->ch->disconnected || tt_process_only_exiter()) {
             ws->ch->stop_waiting(mid);
             clk.unlock();
             {
@@ -1985,14 +1998,23 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 if (!mtok) return ST_NO_MEMORY;
                 if (!tt_alpc::port_record_msg_token(tp, sent_mid, m.hdr.ClientId, mtok)) return ST_NO_MEMORY;
                 if (wait) {   /* before the request goes: the reply may come at once */
-                    tt::ScopedLock clk(ws->ch->mu);
-                    ws->ch->waiting_replies.insert(sent_mid);
-                    ws->reply_mid = sent_mid;
+                    bool ok;
+                    {
+                        tt::ScopedLock clk(ws->ch->mu);
+                        if ((ok = tt::try_hash_insert_probe(ws->ch->waiting_replies))) {
+                            ws->ch->waiting_replies.insert(sent_mid);
+                            ws->reply_mid = sent_mid;
+                        }
+                    }
+                    if (!ok) { tt_alpc::port_erase_msg_token(tp, sent_mid); return ST_NO_MEMORY; }
                 }
             }
             {
                 tt::ScopedLock tlk(tp->mu);
-                if (tp->disconnected) {
+                size_t need = 0;
+                NTSTATUS fst = tp->disconnected ? ST_PORT_DISCONNECTED
+                    : ((sync_req && !tt::hash_insert_probe_bytes(tp->pending_replies, &need)) || !tt::try_deque_push_ok(tp->inbox, need)) ? ST_NO_MEMORY : ST_OK;
+                if (fst) {
                     tlk.unlock();
                     tt_alpc::port_erase_msg_token(tp, sent_mid);
                     if (wait) {
@@ -2000,7 +2022,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                         ws->ch->stop_waiting(sent_mid);
                         ws->reply_mid = 0;
                     }
-                    return ST_PORT_DISCONNECTED;
+                    return fst;
                 }
                 if (sync_req) tp->pending_replies[sent_mid] = ws ? ws->ch : ch;
                 tp->queue(std::move(m));
@@ -2045,7 +2067,8 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 return cst;
             }
             /* the server closed its connection port with the request still queued (port_disconnect_channel) */
-            if (ws->ch->aborted_replies.count(sent_mid) || ws->ch->disconnected || tt_process_only_exiter()) {
+            if (ws->ch->aborted_replies.count(sent_mid) || !ws->ch->waiting_replies.count(sent_mid) || ws->ch->disconnected ||
+                tt_process_only_exiter()) {
                 ws->ch->stop_waiting(sent_mid);
                 clk.unlock();
                 if (ws->peer) {

@@ -17,6 +17,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -415,12 +416,14 @@ struct MesRef {
     MesHandle *operator->() const { return h; }
     MesHandle *get() const { return h; }
 };
-void register_mes(MesHandle *h)
+bool register_mes(MesHandle *h)
 {
     h->refs.store(1, std::memory_order_relaxed);
     h->closed.store(false, std::memory_order_relaxed);
     tt::ScopedLock l(g_ndr_handles_lock);
+    if (!tt::try_hash_insert_probe(g_live_mes)) return false;
     g_live_mes.insert(h);
+    return true;
 }
 
 /* ---- Stub buffer header (matching rpcproxy.cpp) ---- */
@@ -466,10 +469,11 @@ struct RPC_ASYNC_STATE_ {
 constexpr ULONG RPC_ASYNC_SIG = 0x43595341u; /* 'ASYC' */
 
 /* Bounds-checked 4-byte align + 20-byte context-handle wire check */
-bool ctx_buf_advance_check(MIDL_STUB_MESSAGE_ *m, uint8_t **aligned_out)
+bool ctx_buf_advance_check(MIDL_STUB_MESSAGE_ *m, uint8_t **aligned_out, uint8_t **cur_out = nullptr)
 {
-    if (!m || !m->Buffer) return false;
-    uintptr_t cur = (uintptr_t)m->Buffer;
+    uint8_t *buf = nullptr;   /* read once: another thread may move m->Buffer under us */
+    if (!m || !tt_peek_copy(&buf, &m->Buffer, sizeof buf) || !buf) return false;
+    uintptr_t cur = (uintptr_t)buf;
     uintptr_t al = (cur + 3u) & ~(uintptr_t)3u;
     if (al < cur || al > (~(uintptr_t)0) - 20u) return false;
     uint8_t *end = m->BufferEnd;
@@ -481,6 +485,7 @@ bool ctx_buf_advance_check(MIDL_STUB_MESSAGE_ *m, uint8_t **aligned_out)
     }
     if (end && (uint8_t *)(al + 20u) > end) return false;
     *aligned_out = (uint8_t *)al;
+    if (cur_out) *cur_out = buf;
     return true;
 }
 
@@ -1331,10 +1336,12 @@ static WINAPI void *tt_NdrFullPointerXlatInit(ULONG num_ptrs, ULONG xlat_side)
     t->next_ref_id = 1;
     t->xlat_side = xlat_side;
     t->magic = FPXLAT_MAGIC;
+    bool ok;
     {
         tt::ScopedLock l(g_ndr_handles_lock);
-        g_live_fpxlat.insert(t);
+        if ((ok = tt::try_hash_insert_probe(g_live_fpxlat))) g_live_fpxlat.insert(t);
     }
+    if (!ok) { delete t; return nullptr; }
     return t;
 }
 static WINAPI void tt_NdrFullPointerXlatFree(void *tables)
@@ -1356,6 +1363,7 @@ static WINAPI int tt_NdrFullPointerQueryPointer(void *tables, void *ptr, unsigne
     if (ref_id && !tt_mem_writable(ref_id, sizeof(*ref_id))) return 1;
     ULONG out_id = 0;
     int ret = 1;
+    bool oom = false;
     {
         tt::ScopedLock l(g_ndr_handles_lock);
         FullPtrXlatImpl *t = fpxlat_locked(tables);
@@ -1365,18 +1373,26 @@ static WINAPI int tt_NdrFullPointerQueryPointer(void *tables, void *ptr, unsigne
                 out_id = it->second.ref_id;
                 ret = (it->second.state & query_type) != 0;
                 it->second.state |= query_type;
-                t->by_id[it->second.ref_id].state = it->second.state;
+                auto jt = t->by_id.find(it->second.ref_id);
+                if (jt != t->by_id.end()) jt->second.state = it->second.state;
             } else {
-                ULONG id = t->next_ref_id++;
-                if (!id) id = t->next_ref_id++;
-                FullPtrEntry ent = { ptr, id, query_type };
-                t->by_ptr[ptr] = ent;
-                t->by_id[id] = ent;
-                out_id = id;
-                ret = 0;
+                size_t need = 0;
+                if (!tt::hash_insert_probe_bytes(t->by_ptr, &need) || !tt::hash_insert_probe_bytes(t->by_id, &need, need) ||
+                    !tt::try_alloc_probe(need)) {
+                    oom = true;
+                } else {
+                    ULONG id = t->next_ref_id++;
+                    if (!id) id = t->next_ref_id++;
+                    FullPtrEntry ent = { ptr, id, query_type };
+                    t->by_ptr[ptr] = ent;
+                    t->by_id[id] = ent;
+                    out_id = id;
+                    ret = 0;
+                }
             }
         }
     }
+    if (oom) raise_rpc(RPC_S_OUT_OF_MEMORY);
     if (ref_id) *ref_id = out_id;
     return ret;
 }
@@ -1385,6 +1401,7 @@ static WINAPI int tt_NdrFullPointerQueryRefId(void *tables, ULONG ref_id, unsign
     if (pp && !tt_mem_writable(pp, sizeof(*pp))) return 1;
     void *out_p = nullptr;
     int ret = 1;
+    bool oom = false;
     {
         tt::ScopedLock l(g_ndr_handles_lock);
         FullPtrXlatImpl *t = fpxlat_locked(tables);
@@ -1394,7 +1411,10 @@ static WINAPI int tt_NdrFullPointerQueryRefId(void *tables, ULONG ref_id, unsign
                 out_p = it->second.ptr;
                 ret = (it->second.state & query_type) != 0;
                 it->second.state |= query_type;
-                if (it->second.ptr) t->by_ptr[it->second.ptr].state = it->second.state;
+                auto jt = it->second.ptr ? t->by_ptr.find(it->second.ptr) : t->by_ptr.end();
+                if (jt != t->by_ptr.end()) jt->second.state = it->second.state;
+            } else if (!tt::try_hash_insert_probe(t->by_id)) {
+                oom = true;
             } else {
                 FullPtrEntry ent = { nullptr, ref_id, query_type };
                 t->by_id[ref_id] = ent;
@@ -1403,21 +1423,30 @@ static WINAPI int tt_NdrFullPointerQueryRefId(void *tables, ULONG ref_id, unsign
             }
         }
     }
+    if (oom) raise_rpc(RPC_S_OUT_OF_MEMORY);
     if (pp) *pp = out_p;
     return ret;
 }
 static WINAPI void tt_NdrFullPointerInsertRefId(void *tables, ULONG ref_id, void *ptr)
 {
-    tt::ScopedLock l(g_ndr_handles_lock);
-    FullPtrXlatImpl *t = fpxlat_locked(tables);
-    if (!t || !ref_id) return;
-    uint8_t st = 0;
-    auto it = t->by_id.find(ref_id);
-    if (it != t->by_id.end()) st = it->second.state;
-    FullPtrEntry ent = { ptr, ref_id, st };
-    t->by_id[ref_id] = ent;
-    if (ptr) t->by_ptr[ptr] = ent;
-    if (ref_id >= t->next_ref_id) t->next_ref_id = ref_id + 1;
+    {
+        tt::ScopedLock l(g_ndr_handles_lock);
+        FullPtrXlatImpl *t = fpxlat_locked(tables);
+        if (!t || !ref_id) return;
+        uint8_t st = 0;
+        auto it = t->by_id.find(ref_id);
+        if (it != t->by_id.end()) st = it->second.state;
+        size_t need = 0;
+        if (tt::hash_insert_probe_bytes(t->by_id, &need) && (!ptr || tt::hash_insert_probe_bytes(t->by_ptr, &need, need)) &&
+            tt::try_alloc_probe(need)) {
+            FullPtrEntry ent = { ptr, ref_id, st };
+            t->by_id[ref_id] = ent;
+            if (ptr) t->by_ptr[ptr] = ent;
+            if (ref_id >= t->next_ref_id) t->next_ref_id = ref_id + 1;
+            return;
+        }
+    }
+    raise_rpc(RPC_S_OUT_OF_MEMORY);
 }
 static WINAPI int tt_NdrFullPointerFree(void *tables, void *ptr)
 {
@@ -1428,7 +1457,8 @@ static WINAPI int tt_NdrFullPointerFree(void *tables, void *ptr)
     if (it == t->by_ptr.end()) return 1;
     if (it->second.state & 0x20 /* FULL_POINTER_FREED */) return 0;
     it->second.state |= 0x20;
-    t->by_id[it->second.ref_id].state |= 0x20;
+    auto jt = t->by_id.find(it->second.ref_id);
+    if (jt != t->by_id.end()) jt->second.state |= 0x20;
     return 1;
 }
 namespace ndr {
@@ -1514,9 +1544,9 @@ static WINAPI void tt_NdrClientContextMarshall(MIDL_STUB_MESSAGE_ *m, void *ctx,
 {
     if (!m || !tt_mem_writable(m, sizeof(*m))) { raise_rpc(RPC_S_INVALID_ARG); return; }
     if (fcheck && !ctx) { raise_rpc(RPC_X_SS_IN_NULL_CONTEXT); return; }
-    uint8_t *al = nullptr;
-    if (!ctx_buf_advance_check(m, &al) || !tt_mem_writable(m->Buffer, (size_t)(al - m->Buffer) + 20u)) { raise_rpc(RPC_X_BAD_STUB_DATA); return; }
-    if (al > m->Buffer) memset(m->Buffer, 0, (size_t)(al - m->Buffer));
+    uint8_t *al = nullptr, *cur = nullptr;
+    if (!ctx_buf_advance_check(m, &al, &cur) || !tt_mem_writable(cur, (size_t)(al - cur) + 20u)) { raise_rpc(RPC_X_BAD_STUB_DATA); return; }
+    if (al > cur) memset(cur, 0, (size_t)(al - cur));
     tt_rpc_cctx_marshal(ctx, al);
     m->Buffer = al + 20;
 }
@@ -1532,9 +1562,9 @@ static WINAPI void tt_NdrClientContextUnmarshall(MIDL_STUB_MESSAGE_ *m, void **p
 static WINAPI void tt_NdrServerContextMarshall(MIDL_STUB_MESSAGE_ *m, NDR_SCONTEXT_ *sctx, void (WINAPI *rundown)(void *))
 {
     if (!m || !tt_mem_writable(m, sizeof(*m))) { raise_rpc(RPC_S_INVALID_ARG); return; }
-    uint8_t *al = nullptr;
-    if (!ctx_buf_advance_check(m, &al) || !tt_mem_writable(m->Buffer, (size_t)(al - m->Buffer) + 20u)) { raise_rpc(RPC_X_BAD_STUB_DATA); return; }
-    if (al > m->Buffer) memset(m->Buffer, 0, (size_t)(al - m->Buffer));
+    uint8_t *al = nullptr, *cur = nullptr;
+    if (!ctx_buf_advance_check(m, &al, &cur) || !tt_mem_writable(cur, (size_t)(al - cur) + 20u)) { raise_rpc(RPC_X_BAD_STUB_DATA); return; }
+    if (al > cur) memset(cur, 0, (size_t)(al - cur));
     tt_NDRSContextMarshall(sctx, al, rundown);
     m->Buffer = al + 20;
 }
@@ -1575,7 +1605,7 @@ static WINAPI NDR_SCONTEXT_ *tt_NdrServerContextNewUnmarshall(MIDL_STUB_MESSAGE_
 static WINAPI LONG tt_MesHandleFree(void *handle);
 static LONG publish_mes(MesHandle *h, void **phandle)
 {
-    register_mes(h);
+    if (!register_mes(h)) { delete h; tt_poke(phandle, (void *)nullptr); return RPC_S_OUT_OF_MEMORY; }
     if (!tt_poke(phandle, (void *)h)) { tt_MesHandleFree(h); return RPC_S_INVALID_ARG; }
     return RPC_S_OK;
 }

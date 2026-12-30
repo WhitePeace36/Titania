@@ -3510,12 +3510,10 @@ ID3D10EffectVariable_ *WINAPI EffectVarImpl::GetElement(UINT i)
         owner->all_types.push_back(et);
         elem_type = et;
     }
-    if (!tt::try_hash_insert_probe(elements))
-        return invalid_var();
     auto *ev = new (std::nothrow) EffectVarImpl();
     if (!ev) return invalid_var();
     if (!try_copy_str(ev->name, name) || !try_copy_str(ev->semantic, semantic) ||
-        !tt::try_vec_grow(owner->all_vars, owner->all_vars.size() + 1u)) {
+        !tt::try_vec_grow(owner->all_vars, owner->all_vars.size() + 1u) || !tt::try_hash_insert_probe(elements)) {
         delete ev;
         return invalid_var();
     }

@@ -1290,8 +1290,8 @@ public:
                 ret = MF_E_SHUTDOWN;
             } else {
                 size_t cneed = 0;
-                if (!tt::try_deque_push_ok(events_) ||
-                    (waiting_ && (!tt::checked_add(completed_.size(), (size_t)1, &cneed) || !tt::try_vec_grow(completed_, cneed)))) {
+                if ((waiting_ && (!tt::checked_add(completed_.size(), (size_t)1, &cneed) || !tt::try_vec_grow(completed_, cneed))) ||
+                    !tt::try_deque_push_ok(events_)) {
                     ret = E_OUTOFMEMORY;
                 } else {
                     events_.push_back(ev);
