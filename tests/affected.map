@@ -23344,3 +23344,7 @@ src/etw.cpp                           ^test_h48_p1_uni02_05_av7_1440\b
 src/shlwapi_ext.cpp                   ^test_h48_p1_uni02_05_av7_1440\b
 src/ansi_compat.cpp                   ^test_h48_p1_uni02_05_av7_1440\b
 tests/test_h48_p1_uni02_05_av7_1440.c ^test_h48_p1_uni02_05_av7_1440\b
+
+# test_h48_p0_gcc_lra_flag_1440: H48-P0-GCC-LRA -maccumulate-outgoing-args + SetupDiGetSelectedDriverA/W
+src/devenum.cpp                       ^test_h48_p0_gcc_lra_flag_1440\b
+tests/test_h48_p0_gcc_lra_flag_1440.c ^test_h48_p0_gcc_lra_flag_1440\b
