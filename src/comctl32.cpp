@@ -178,6 +178,8 @@ std::string pager_w2a(const WCHAR *ws, size_t max_chars = 0)
     } else if (!tt_peek_guest_wstr(ws, tmp)) {
         return {};
     }
+    size_t nul = tmp.find(u'\0');
+    if (nul != std::u16string::npos) tmp.resize(nul);
     tt::A8 a((const WCHAR *)tmp.c_str());
     if (!a.c_str()) return {};
     std::string out;
@@ -2036,18 +2038,24 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1005: /* DTM_SETFORMATA */ {
         if (!lp) st->fmt.clear();
         else {
-            size_t n = 0;
-            if (!tt_safe_strnlen((const char *)lp, 1, 512, &n)) return FALSE;
-            if (!tt_acp_to_u16((const char *)lp, n, st->fmt)) return FALSE;
+            std::string raw;
+            if (!tt_peek_guest_astr((const char *)lp, raw)) return FALSE;
+            size_t nul = raw.find('\0');
+            if (nul != std::string::npos) raw.resize(nul);
+            std::u16string u16;
+            if (!tt_acp_to_u16(raw.c_str(), raw.size(), u16)) return FALSE;
+            st->fmt = std::move(u16);
         }
         return TRUE;   /* no EVENT_OBJECT_VALUECHANGE (Win11 26100) */
     }
     case 0x1032: /* DTM_SETFORMATW */ {
         if (!lp) st->fmt.clear();
         else {
-            size_t n = 0;
-            if (!tt_safe_wcsnlen((const WCHAR *)lp, 512, &n)) return FALSE;
-            st->fmt.assign((const char16_t *)lp, n);
+            std::u16string u16;
+            if (!tt_peek_guest_wstr((const WCHAR *)lp, u16)) return FALSE;
+            size_t nul = u16.find(u'\0');
+            if (nul != std::u16string::npos) u16.resize(nul);
+            st->fmt = std::move(u16);
         }
         return TRUE;   /* no EVENT_OBJECT_VALUECHANGE (Win11 26100) */
     }

@@ -7149,9 +7149,9 @@ static WINAPI HRESULT tt_profapi_GetBasicProfileFolderPath(ULONG folder_id, cons
     if (!path || !cch || cch > (SIZE_MAX / sizeof(WCHAR))) return (HRESULT)0x80070057u; /* E_INVALIDARG */
     std::u16string sid_str;
     if (sid) {
-        size_t slen = 0;
-        if (!tt_peek_len(sid, &slen)) return (HRESULT)0x80070057u;
-        if (slen && !tt_read_guest_wstr_n(sid, slen, sid_str)) return (HRESULT)0x80070057u;
+        if (!tt_peek_guest_wstr(sid, sid_str)) return (HRESULT)0x80070057u;
+        size_t nul = sid_str.find(u'\0');
+        if (nul != std::u16string::npos) sid_str.resize(nul);
     }
     auto get_env_u16 = [](const WCHAR *var, std::u16string &out) -> bool {
         typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);

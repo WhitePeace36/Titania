@@ -272,6 +272,8 @@ static bool read_guest_wstr(const WCHAR *s, int len_chars, std::u16string &out)
         if (len) {
             if (!tt::try_str_reset_resize(out, len)) return false;
             if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
+            size_t nul = out.find(u'\0');
+            if (nul != std::u16string::npos) out.resize(nul);
         }
         return true;
     }
@@ -297,6 +299,8 @@ static bool read_guest_astr(const char *s, int len_bytes, std::string &out)
         if (len) {
             if (!tt::try_str_reset_resize(out, len)) return false;
             if (!tt_peek_copy(&out[0], s, len)) { out.clear(); return false; }
+            size_t nul = out.find('\0');
+            if (nul != std::string::npos) out.resize(nul);
         }
         return true;
     }
@@ -324,6 +328,10 @@ static bool read_guest_multi_wstr(const WCHAR *s, std::vector<std::u16string> &o
         std::u16string item;
         if (!tt::try_str_reset_resize(item, n)) return false;
         if (!tt_peek_copy(&item[0], p, bytes)) return false;
+        size_t nul = item.find(u'\0');
+        if (nul != std::u16string::npos) item.resize(nul);
+        if (item.empty()) return true;
+        if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
         out.push_back(std::move(item));
         p += n + 1;
     }
@@ -341,8 +349,14 @@ static bool read_guest_multi_astr(const char *s, std::vector<std::u16string> &ou
         std::string item;
         if (!tt::try_str_reset_resize(item, n)) return false;
         if (!tt_peek_copy(&item[0], p, n)) return false;
-        tt::A16 w(item.c_str(), static_cast<int>(n));
-        if (w.c_str()) out.emplace_back(reinterpret_cast<const char16_t *>(w.c_str()));
+        size_t nul = item.find('\0');
+        if (nul != std::string::npos) item.resize(nul);
+        if (item.empty()) return true;
+        std::u16string w;
+        if (tt_acp_to_u16(item, w)) {
+            if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
+            out.push_back(std::move(w));
+        }
         p += n + 1;
     }
 }

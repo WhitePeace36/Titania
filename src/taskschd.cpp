@@ -496,7 +496,11 @@ bool read_bstr_u8(BSTR b, std::string *out, bool wipe = false)
     WCHAR *tmp = (WCHAR *)malloc(bytes);
     if (!tmp) return false;
     bool ok = tt_peek_copy(tmp, b, bytes);
-    if (ok) *out = tt_u16_to_utf8(tmp, len);
+    if (ok) {
+        size_t actual = 0;
+        while (actual < len && tmp[actual] != 0) actual++;
+        *out = tt_u16_to_utf8(tmp, actual);
+    }
     if (wipe) explicit_bzero(tmp, bytes);
     free(tmp);
     return ok;

@@ -571,7 +571,9 @@ bool sub_name(WCHAR (&buf)[260], const WCHAR *name, const WCHAR *suffix)
     size_t n = 0, s = tt_wcslen(suffix);
     if (!name || !tt_safe_cwcsnlen(name, 260, &n) || n + s >= 260) return false;
     if (n && !tt_probe_peek_copy(buf, name, n * sizeof(WCHAR))) return false;
-    memcpy(buf + n, suffix, (s + 1) * sizeof(WCHAR));
+    size_t actual = 0;
+    while (actual < n && buf[actual] != 0) actual++;
+    memcpy(buf + actual, suffix, (s + 1) * sizeof(WCHAR));
     return true;
 }
 HRESULT read_longs(void *bag, const WCHAR *name, const WCHAR *const *suffix, int n, LONG *out)
@@ -651,13 +653,15 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStr(IUnknown *bag, const WCHAR *name,
     HRESULT hr = bag_read(bag, name, &v, VT_BSTR);
     if (failed(hr)) return hr;
     tt::UnwindUndo free_bstr((void *)v.bstrVal, [](void *p) { if (p) tt_SysFreeString((BSTR)p); });
-    size_t n = 0;
     std::u16string tmp;
-    if (v.bstrVal && (!tt_safe_wcsnlen(v.bstrVal, (size_t)cch - 1, &n) || !tt_peek_guest_wstr_n(v.bstrVal, n, tmp))) hr = E_FAIL;
+    if (v.bstrVal && !tt_peek_guest_wstr(v.bstrVal, tmp)) hr = E_FAIL;
     else {
-        WCHAR nul = 0;
-        if ((n && !tt_probe_poke_copy(buf, tmp.data(), n * sizeof(WCHAR))) ||
-            !tt_probe_poke_copy(buf + n, &nul, sizeof(WCHAR)))
+        size_t nul = tmp.find(u'\0');
+        if (nul != std::u16string::npos) tmp.resize(nul);
+        size_t copy_n = std::min(tmp.size(), (size_t)cch - 1);
+        WCHAR nul_ch = 0;
+        if ((copy_n && !tt_probe_poke_copy(buf, tmp.data(), copy_n * sizeof(WCHAR))) ||
+            !tt_probe_poke_copy(buf + copy_n, &nul_ch, sizeof(WCHAR)))
             hr = E_FAIL;
     }
     free_bstr.end();
@@ -676,9 +680,13 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadBSTR(IUnknown *bag, const WCHAR *name
 }
 static WINAPI HRESULT tt_SHPropertyBag_WriteStr(IUnknown *bag, const WCHAR *name, const WCHAR *s)
 {
-    size_t n = 0;
-    if (!bag_ok(bag) || !name || !s || !tt_safe_cwcsnlen(s, 0x7ffffffe, &n)) return E_INVALIDARG;
-    return write_str(bag, name, s, n);
+    if (!bag_ok(bag) || !name || !s) return E_INVALIDARG;
+    std::u16string tmp;
+    if (!tt_peek_guest_wstr(s, tmp)) return E_INVALIDARG;
+    size_t nul = tmp.find(u'\0');
+    if (nul != std::u16string::npos) tmp.resize(nul);
+    if (tmp.size() > 0x7ffffffeu) return E_INVALIDARG;
+    return write_str(bag, name, (const WCHAR *)tmp.c_str(), tmp.size());
 }
 /* ReadGUID: a 16-byte (or longer) VT_UI1 array, or a "{...}" string */
 static WINAPI HRESULT tt_SHPropertyBag_ReadGUID(IUnknown *bag, const WCHAR *name, GUID *out)
@@ -703,9 +711,13 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadGUID(IUnknown *bag, const WCHAR *name
              sac.cDims == 1 && sac.rgsabound[0].cElements >= sizeof g && sac.pvData &&
              tt_mem_readable(sac.pvData, sizeof g) && tt_probe_peek_copy(&g, sac.pvData, sizeof g);
     } else if (hv->vt == VT_BSTR) {
-        size_t n = 0;
-        ok = hv->bstrVal && tt_safe_cwcsnlen(hv->bstrVal, 64, &n) &&
-             SHL_API("shlwapi", GUIDFromStringW, BOOL, const WCHAR *, GUID *)(hv->bstrVal, &g);
+        std::u16string gs;
+        if (hv->bstrVal && tt_peek_guest_wstr(hv->bstrVal, gs)) {
+            size_t nul = gs.find(u'\0');
+            if (nul != std::u16string::npos) gs.resize(nul);
+            ok = gs.size() < 64 &&
+                 SHL_API("shlwapi", GUIDFromStringW, BOOL, const WCHAR *, GUID *)((const WCHAR *)gs.c_str(), &g);
+        }
     }
     drop_hv.end();
     free_heap_variant(hv);

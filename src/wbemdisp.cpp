@@ -648,9 +648,11 @@ static bool disp_arg_bstr(const DispSnap &s, UINT idx, BSTR *out, bool *owned)
             b = (BSTR)p;
         }
         if (!b) return true;
-        size_t len = 0;
-        if (!tt_peek_len(b, &len) || len > (size_t)UINT_MAX) return false;
-        BSTR copy = tt_SysAllocStringLen(b, (UINT)len);
+        std::u16string snap;
+        if (!tt_peek_guest_wstr(b, snap) || snap.size() > (size_t)UINT_MAX) return false;
+        size_t nul = snap.find(u'\0');
+        if (nul != std::u16string::npos) snap.resize(nul);
+        BSTR copy = tt_SysAllocStringLen((const WCHAR *)snap.c_str(), (UINT)snap.size());
         if (!copy) return false;
         *out = copy;
         *owned = true;
@@ -1154,9 +1156,12 @@ public:
             *out = nullptr;
         }
         if (!priv_str) return WBEM_E_INVALID_PARAMETER;
-        size_t wlen = 0;
-        if (!tt_safe_cwcsnlen(priv_str, 256, &wlen) || !wlen) return WBEM_E_INVALID_PARAMETER;
-        const auto *d = find_priv_by_name(u8(priv_str));
+        std::u16string snap;
+        if (!tt_peek_guest_wstr(priv_str, snap)) return WBEM_E_INVALID_PARAMETER;
+        size_t nul = snap.find(u'\0');
+        if (nul != std::u16string::npos) snap.resize(nul);
+        if (snap.empty()) return WBEM_E_INVALID_PARAMETER;
+        const auto *d = find_priv_by_name(u8((const WCHAR *)snap.c_str()));
         if (!d) return WBEM_E_INVALID_PARAMETER;
         return Add(d->id, enabled, out);
     }
@@ -2451,6 +2456,8 @@ static bool probe_bstr_copy(BSTR b, std::u16string *out)
     }
     out->resize(len);
     if (!tt_peek_copy(out->data(), b, bytes)) { out->clear(); return false; }
+    size_t nul = out->find(u'\0');
+    if (nul != std::u16string::npos) out->resize(nul);
     return true;
 }
 

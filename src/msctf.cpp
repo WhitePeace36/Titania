@@ -1014,7 +1014,12 @@ static HRESULT ctf_copy_guest_wstr_z(const WCHAR *src, std::u16string &out)
     if (!src) return E_INVALIDARG;
     size_t len = 0;
     if (!tt_peek_len(src, &len)) return E_INVALIDARG;
-    return ctf_copy_guest_wstr_n(src, len, out);
+    HRESULT hr = ctf_copy_guest_wstr_n(src, len, out);
+    if (hr >= 0) {
+        size_t nul = out.find(u'\0');
+        if (nul != std::u16string::npos) out.resize(nul);
+    }
+    return hr;
 }
 
 struct SinkEntry {
@@ -9789,6 +9794,9 @@ static BOOL WINAPI tt_TF_CUASAppFix(LPCSTR pszApp)
     std::string app;
     if (!tt::try_str_reset_resize(app, len)) return FALSE;
     if (!tt_peek_copy(app.data(), pszApp, len)) return FALSE;
+    size_t nul = app.find('\0');
+    if (nul != std::string::npos) app.resize(nul);
+    if (app.empty()) return FALSE;
     for (char &c : app) {
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     }

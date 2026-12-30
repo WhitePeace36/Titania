@@ -387,7 +387,10 @@ HRESULT peek_locale_tags(const WCHAR *locale, UINT32 *tags /* [4] */, unsigned *
         dst = hbuf.get();
     }
     if (!tt_peek_copy(dst, locale, bytes)) return E_INVALIDARG;
-    *out_nl = language_tags_n(dst, len, tags);
+    size_t actual = 0;
+    while (actual < len && dst[actual] != 0) actual++;
+    if (!actual) return S_OK;
+    *out_nl = language_tags_n(dst, actual, tags);
     return S_OK;
 }
 

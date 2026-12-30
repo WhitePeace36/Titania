@@ -1076,14 +1076,19 @@ bool safe_to16(const void *s, int cs, std::u16string &out)
     if (cs == CS_UNICODE) {
         size_t n = 0, bytes = 0;
         if (!tt_peek_len((const WCHAR *)s, &n) || !tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
-        out.resize(n);
+        if (!tt::try_str_reset_resize(out, n)) return false;
         if (bytes && !tt_peek_copy(out.data(), s, bytes)) { out.clear(); return false; }
+        size_t nul = out.find(u'\0');
+        if (nul != std::u16string::npos) out.resize(nul);
         return true;
     }
     size_t n = 0;
     if (!tt_peek_len((const char *)s, &n) || n >= (size_t)INT_MAX) return false;
-    std::string tmp(n, '\0');
+    std::string tmp;
+    if (!tt::try_str_reset_resize(tmp, n)) return false;
     if (n && !tt_peek_copy(tmp.data(), s, n)) return false;
+    size_t nul = tmp.find('\0');
+    if (nul != std::string::npos) tmp.resize(nul);
     WCHAR *w = tt_a2w(tmp.c_str(), -1, cs == CS_UTF8 ? 65001 : tt_acp);
     if (!w) return false;
     out.assign((const char16_t *)w);
@@ -1703,9 +1708,12 @@ static WINAPI BOOL tt_DnsWriteQuestionToBuffer_W(void *buf, DWORD *size, const W
     if (!name || !tt_safe_wcsnlen(name, 1024, &wlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (wlen >= 1024) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return FALSE; }
     std::u16string u16;
-    if (!tt_read_guest_wstr_n(name, wlen, u16, 1024)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_peek_guest_wstr(name, u16)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t nul = u16.find(u'\0');
+    if (nul != std::u16string::npos) u16.resize(nul);
+    if (u16.size() >= 1024) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return FALSE; }
     BOOL ok = write_question((BYTE *)buf, size, to8(u16.c_str(), CS_UNICODE), type, xid, recurse);
-    if (ok && wlen == 0) tt_set_last_error(ERROR_INVALID_PARAMETER);
+    if (ok && u16.empty()) tt_set_last_error(ERROR_INVALID_PARAMETER);
     return ok;
 }
 static WINAPI BOOL tt_DnsWriteQuestionToBuffer_UTF8(void *buf, DWORD *size, const char *name, WORD type, WORD xid, BOOL recurse)
@@ -1714,10 +1722,13 @@ static WINAPI BOOL tt_DnsWriteQuestionToBuffer_UTF8(void *buf, DWORD *size, cons
     if (!name || !tt_safe_strnlen(name, 1, 1024, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (slen >= 1024) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return FALSE; }
     std::string s;
-    if (!tt::try_str_reset_resize(s, slen) || (slen && !tt_probe_peek_copy(&s[0], name, slen))) {
+    if (!tt_peek_guest_astr(name, s)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    size_t nul = s.find('\0');
+    if (nul != std::string::npos) s.resize(nul);
+    if (s.size() >= 1024) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return FALSE; }
     return write_question((BYTE *)buf, size, s, type, xid, recurse);
 }
 static WINAPI BOOL tt_DnsRecordCompare(DNS_RECORD_ *a, DNS_RECORD_ *b)
@@ -2281,6 +2292,8 @@ bool safe_read_wstr(const WCHAR *p, size_t max_chars, std::u16string &out)
     if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
     if (!tt::try_str_reset_resize(out, n)) return false;
     if (bytes && !tt_probe_peek_copy(out.data(), p, bytes)) { out.clear(); return false; }
+    size_t nul = out.find(u'\0');
+    if (nul != std::u16string::npos) out.resize(nul);
     return true;
 }
 
@@ -5499,8 +5512,10 @@ bool read_dns_input_str(const void *src, DWORD cch, int cs, std::u16string &out1
             if (!tt_safe_wcsnlen((const WCHAR *)src, cch, &n)) return false;
         }
         if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
-        out16.resize(n);
+        if (!tt::try_str_reset_resize(out16, n)) return false;
         if (bytes && !tt_peek_copy(out16.data(), src, bytes)) { out16.clear(); return false; }
+        size_t nul = out16.find(u'\0');
+        if (nul != std::u16string::npos) out16.resize(nul);
         return true;
     }
     size_t n = 0;
@@ -5511,9 +5526,13 @@ bool read_dns_input_str(const void *src, DWORD cch, int cs, std::u16string &out1
     }
     if (n == 0) return true;
     if (n > (size_t)INT_MAX) return false;
-    std::string raw(n, '\0');
+    std::string raw;
+    if (!tt::try_str_reset_resize(raw, n)) return false;
     if (!tt_peek_copy(raw.data(), src, n)) return false;
-    WCHAR *w = tt_a2w(raw.data(), (int)n, cs == CS_UTF8 ? 65001 : tt_acp);
+    size_t nul = raw.find('\0');
+    if (nul != std::string::npos) raw.resize(nul);
+    if (raw.empty()) return true;
+    WCHAR *w = tt_a2w(raw.data(), (int)raw.size(), cs == CS_UTF8 ? 65001 : tt_acp);
     if (!w) return false;
     out16.assign((const char16_t *)w);
     free(w);
@@ -7047,8 +7066,10 @@ bool dns26_wstr(const WCHAR *w, std::u16string &out, size_t max_c = 0)
     if (!w) { out.clear(); return true; }
     size_t n = 0, bytes = 0;
     if (!tt_peek_len(w, &n) || !tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
-    out.resize(n);
+    if (!tt::try_str_reset_resize(out, n)) return false;
     if (bytes && !tt_peek_copy(out.data(), w, bytes)) { out.clear(); return false; }
+    size_t nul = out.find(u'\0');
+    if (nul != std::u16string::npos) out.resize(nul);
     return true;
 }
 std::string dns26_u16_to_u8(const std::u16string &w)

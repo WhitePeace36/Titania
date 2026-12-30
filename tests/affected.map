@@ -23007,3 +23007,18 @@ src/ws2_32_internal.h                 ^test_h44_p1_hdr_xmm_cl_1440\b
 src/ws2_32.cpp                        ^test_h44_p1_hdr_xmm_cl_1440\b
 src/msvcrt.cpp                        ^test_h44_p1_hdr_xmm_cl_1440\b
 tests/test_h44_p1_hdr_xmm_cl_1440.c   ^test_h44_p1_hdr_xmm_cl_1440\b
+# test_h47_p0_str02_03_w2_1440: H47-STR-02 P0 (comctl32/mfsession) + H47-STR-03 P1 W2 (wer/shlwapi_com/dnsapi/kernel32_p3_ext/p4_doc_satellites/dwrite/odbc32/msctf/taskschd/wbemdisp)
+src/comctl32.cpp                      ^test_h47_p0_str02_03_w2_1440\b
+src/mfsession.cpp                     ^test_h47_p0_str02_03_w2_1440\b
+src/wer.cpp                           ^test_h47_p0_str02_03_w2_1440\b
+src/shlwapi_com.cpp                   ^test_h47_p0_str02_03_w2_1440\b
+src/dnsapi.cpp                        ^test_h47_p0_str02_03_w2_1440\b
+src/kernel32_p3_ext.cpp               ^test_h47_p0_str02_03_w2_1440\b
+src/p4_doc_satellites.cpp             ^test_h47_p0_str02_03_w2_1440\b
+src/dwrite_analysis.cpp               ^test_h47_p0_str02_03_w2_1440\b
+src/dwrite_text.cpp                   ^test_h47_p0_str02_03_w2_1440\b
+src/odbc32.cpp                        ^test_h47_p0_str02_03_w2_1440\b
+src/msctf.cpp                         ^test_h47_p0_str02_03_w2_1440\b
+src/taskschd.cpp                      ^test_h47_p0_str02_03_w2_1440\b
+src/wbemdisp.cpp                      ^test_h47_p0_str02_03_w2_1440\b
+tests/test_h47_p0_str02_03_w2_1440.c  ^test_h47_p0_str02_03_w2_1440\b

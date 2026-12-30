@@ -199,10 +199,13 @@ size_t locale_tag_at(IDWriteTextAnalysisSource *src, UINT32 pos, char *out, size
     if (!tt_safe_cwcsnlen(l, 256, &wlen) || !wlen) return 0;
     WCHAR wbuf[256];
     if (!tt_peek_copy(wbuf, l, wlen * sizeof(WCHAR))) return 0;
+    size_t actual = 0;
+    while (actual < wlen && wbuf[actual] != 0) actual++;
+    if (!actual) return 0;
     size_t o = 0;
-    for (size_t i = 0; i < wlen; i++) {
+    for (size_t i = 0; i < actual; i++) {
         if (wbuf[i] >= 0x80) {
-            std::u16string u(reinterpret_cast<const char16_t *>(wbuf), wlen);
+            std::u16string u(reinterpret_cast<const char16_t *>(wbuf), actual);
             std::string r;
             u16_to_utf8_into(u, r);
             if (r.size() >= cap) return 0;

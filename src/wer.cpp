@@ -303,7 +303,15 @@ bool read_guest_wstr(const WCHAR *s, size_t max_chars, std::u16string &out, bool
         if (exceeded) *exceeded = true;
         return false;
     }
-    return tt_peek_guest_wstr_n(s, len, out);
+    if (!tt_peek_guest_wstr(s, out)) return false;
+    size_t nul = out.find(u'\0');
+    if (nul != std::u16string::npos) out.resize(nul);
+    if (out.size() > max_chars) {
+        out.clear();
+        if (exceeded) *exceeded = true;
+        return false;
+    }
+    return true;
 }
 
 LONG hresult_from_win32(LONG err)
@@ -468,11 +476,9 @@ bool parse_report_wer(const std::string &path, std::unordered_map<std::string, s
 
 bool excluded_basename(const WCHAR *exe_name, std::u16string &out)
 {
-    if (!exe_name) return false;
-    size_t len = 0;
     /* MSDN: maximum length is MAX_PATH (260 WCHARs including NUL) */
-    if (!tt_safe_wcsnlen(exe_name, 260, &len) || len == 0 || len >= 260) return false;
-    std::u16string full((const char16_t *)exe_name, len);
+    std::u16string full;
+    if (!read_guest_wstr(exe_name, 259, full, nullptr) || full.empty()) return false;
     size_t pos = full.find_last_of(u"\\/");
     std::u16string base = (pos == std::u16string::npos) ? std::move(full) : full.substr(pos + 1);
     if (base.empty() || base == u"." || base == u"..") return false;
@@ -577,9 +583,9 @@ static WINAPI LONG tt_WerReportSetUIOption(HANDLE hReportHandle, int repUITypeID
 
     std::u16string val;
     if (pwzValue) {
-        size_t len = 0;
-        if (!tt_safe_wcsnlen(pwzValue, 1024, &len)) return WER_E_INVALIDARG;
-        val.assign((const char16_t *)pwzValue, len);
+        if (!tt_peek_guest_wstr(pwzValue, val)) return WER_E_INVALIDARG;
+        size_t nul = val.find(u'\0');
+        if (nul != std::u16string::npos) val.resize(nul);
     }
     pthread_mutex_lock(&rep->lock);
     rep->ui_options[repUITypeID] = std::move(val);
@@ -598,12 +604,11 @@ static WINAPI LONG tt_WerReportAddFile(HANDLE hReportHandle, const WCHAR *pwzPat
     if (repFileType < WER_FILE_TYPE_FIRST_ || repFileType >= WER_FILE_TYPE_MAX_) return WER_E_INVALIDARG;
     if (dwFileFlags & ~WER_FILE_ALLOWED_FLAGS) return WER_E_INVALIDARG;
 
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(pwzPath, 32768, &len)) return WER_E_INVALIDARG;
-    if (!len) return (LONG)0x8007007Bu;   /* HRESULT_FROM_WIN32(ERROR_INVALID_NAME) (Win11) */
-
     WerFileEntry entry;
-    entry.path.assign((const char16_t *)pwzPath, len);
+    if (!tt_peek_guest_wstr(pwzPath, entry.path)) return WER_E_INVALIDARG;
+    size_t nul = entry.path.find(u'\0');
+    if (nul != std::u16string::npos) entry.path.resize(nul);
+    if (entry.path.empty()) return (LONG)0x8007007Bu;   /* HRESULT_FROM_WIN32(ERROR_INVALID_NAME) (Win11) */
     entry.type = repFileType;
     entry.flags = dwFileFlags;
 

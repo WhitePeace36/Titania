@@ -43,37 +43,17 @@ using ::tt_read_guest_astr;
 
 static bool tt_read_guest_wstr(const WCHAR *ws, std::u16string &out, UnboundedStr, bool allow_null = true)
 {
-    out.clear();
-    if (!ws) return allow_null;
-    size_t len = 0;
-    if (!tt_peek_len(ws, &len)) return false;
-    if (len > out.max_size()) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (len > out.capacity()) {
-        std::u16string().swap(out);
-        size_t probe = 0;
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe)) return false;
-    }
-    out.resize(len);
-    if (bytes && !tt_peek_copy(out.data(), ws, bytes)) { std::u16string().swap(out); return false; }
+    if (!tt_peek_guest_wstr(ws, out, allow_null)) return false;
+    size_t nul = out.find(u'\0');
+    if (nul != std::u16string::npos) out.resize(nul);
     return true;
 }
 
 static bool tt_read_guest_astr(const char *s, std::string &out, UnboundedStr, bool allow_null = true)
 {
-    out.clear();
-    if (!s) return allow_null;
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
-    if (len > out.max_size()) return false;
-    if (len > out.capacity()) {
-        std::string().swap(out);
-        size_t probe = 0;
-        if (!tt::checked_add(len, (size_t)65u, &probe) || !tt::try_alloc_probe(probe)) return false;
-    }
-    out.resize(len);
-    if (len && !tt_peek_copy(out.data(), s, len)) { std::string().swap(out); return false; }
+    if (!tt_peek_guest_astr(s, out, allow_null)) return false;
+    size_t nul = out.find('\0');
+    if (nul != std::string::npos) out.resize(nul);
     return true;
 }
 
@@ -3014,14 +2994,16 @@ static WINAPI BOOL tt_RasEntryDlgW(WCHAR *lpszPhonebook, WCHAR *lpszEntry, RASEN
     }
     if (lpszEntry) {
         size_t elen = 0;
-        if (!tt_safe_cwcsnlen(lpszEntry, RAS_MAX_ENTRY_NAME_ + 1, &elen)) {
+        if (!tt_safe_cwcsnlen(lpszEntry, RAS_MAX_ENTRY_NAME_ + 1, &elen) ||
+            (elen && !tt_probe_peek_copy(info.szEntry, lpszEntry, elen * sizeof(WCHAR)))) {
             info.dwError = ERROR_INVALID_PARAMETER;
             memcpy(lpInfo, &info, sizeof(info));
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        memcpy(info.szEntry, lpszEntry, elen * sizeof(WCHAR));
-        info.szEntry[elen] = 0;
+        size_t actual = 0;
+        while (actual < elen && info.szEntry[actual] != 0) actual++;
+        info.szEntry[actual] = 0;
     }
     info.dwError = 0;
     memcpy(lpInfo, &info, sizeof(info));
@@ -3058,14 +3040,16 @@ static WINAPI BOOL tt_RasEntryDlgA(char *lpszPhonebook, char *lpszEntry, RASENTR
     }
     if (lpszEntry) {
         size_t elen = 0;
-        if (!tt_safe_cstrnlen(lpszEntry, RAS_MAX_ENTRY_NAME_ + 1, &elen)) {
+        if (!tt_safe_cstrnlen(lpszEntry, RAS_MAX_ENTRY_NAME_ + 1, &elen) ||
+            (elen && !tt_probe_peek_copy(info.szEntry, lpszEntry, elen))) {
             info.dwError = ERROR_INVALID_PARAMETER;
             memcpy(lpInfo, &info, sizeof(info));
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        memcpy(info.szEntry, lpszEntry, elen);
-        info.szEntry[elen] = '\0';
+        size_t actual = 0;
+        while (actual < elen && info.szEntry[actual] != '\0') actual++;
+        info.szEntry[actual] = '\0';
     }
     info.dwError = 0;
     memcpy(lpInfo, &info, sizeof(info));

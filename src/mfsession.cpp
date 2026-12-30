@@ -6525,10 +6525,12 @@ static WINAPI HRESULT tt_MFCreateDeviceSource(IMFAttributes_ *attrs, IMFMediaSou
         HRESULT shr;
         { tt::AppCall app; shr = attrs->GetAllocatedString(StackGuid(MF_DEVSOURCE_ATTR_VIDCAP_SYMLINK), &wsym, &wlen); }
         if (shr >= 0 && wsym) {
-            size_t actual = 0;
-            if (tt_safe_cwcsnlen(wsym, 4096, &actual)) {
-                size_t use_len = wlen < actual ? (size_t)wlen : actual;
-                want_sym = tt_u16_to_utf8((const char16_t *)wsym, use_len);
+            std::u16string snap;
+            if (tt_peek_guest_wstr(wsym, snap)) {
+                size_t nul = snap.find(u'\0');
+                if (nul != std::u16string::npos) snap.resize(nul);
+                size_t use_len = wlen < snap.size() ? (size_t)wlen : snap.size();
+                want_sym = tt_u16_to_utf8(snap.c_str(), use_len);
             }
             tt_CoTaskMemFree(wsym);
         }
@@ -8332,9 +8334,9 @@ class NamedPropertyStore final : public tt::Com<NamedPropertyStore, INamedProper
     }
     static bool copy_name(const WCHAR *pszName, std::u16string *out)
     {
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(pszName, 32768, &len)) return false;
-        out->assign((const char16_t *)pszName, len);
+        if (!tt_peek_guest_wstr(pszName, *out)) return false;
+        size_t nul = out->find(u'\0');
+        if (nul != std::u16string::npos) out->resize(nul);
         return true;
     }
 public:

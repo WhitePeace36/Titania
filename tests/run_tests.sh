@@ -9832,6 +9832,7 @@ print("TEST_P0_BODYCAM_EAC_P10_1440 OK")
 '
 run "test_h47_p1_av_rem_sec7_1440 (H46-SEC-07 SID/ACL/SD snapshots, H47-AV-03 httpapi/d2d1_effect, H47-AV-04 debugapi, H47-AV-05/H46-UNW-10 rtworkq/heap, H47-AV-07 netprofm/dbgeng)" "TEST_H47_P1_AV_REM_SEC7_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h47_p1_av_rem_sec7_1440.exe
 run "test_h44_p1_hdr_xmm_cl_1440 (H44-PRF-01/02, H46-RMW-01/04/10, H46-SIB-22: header WINAPI/always_inline XMM elimination, tt_object/tt_thread cache-line isolation, zero-RMW empty IOCP fast paths & signal fences)" "TEST_H44_P1_HDR_XMM_CL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h44_p1_hdr_xmm_cl_1440.exe
+run "test_h47_p0_str02_03_w2_1440 (H47-STR-02 P0 + H47-STR-03 P1 W2: fault-safe & embedded-NUL-safe guest string snapshots across comctl32/mfsession/wer/shlwapi_com/dnsapi/profapi/p4_doc_satellites/dwrite/odbc32/msctf/taskschd/wbemdisp)" "TEST_H47_P0_STR02_03_W2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h47_p0_str02_03_w2_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
