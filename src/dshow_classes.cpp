@@ -14770,58 +14770,93 @@ public:
         return hr;
     }
 
-    static HRESULT find_iface_dir(IBaseFilter_ *flt, PIN_DIRECTION dir, const GUID &g, void **ppint, int depth = 0)
+    static HRESULT find_iface_dir(IBaseFilter_ *flt, PIN_DIRECTION dir, const GUID &g, void **ppint)
     {
-        if (!flt || depth > 32 || !tt_probe_com_slots(flt, { 10 })) return E_FAIL;
+        if (!flt) return E_FAIL;
         auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
-        tt::CallRefs refs;
-        IEnumPins_ *ep = nullptr;
-        HRESULT ehr;
-        { tt::AppCall app; ehr = flt->EnumPins(&ep); }
-        if (ehr < 0 || !ep) return E_FAIL;
-        refs.hold(ep, rel_com);
-        if (!tt_probe_com_slots(ep, { 3 })) return E_FAIL;
-        for (;;) {
-            IPin_ *p = nullptr;
-            HRESULT nhr;
-            { tt::AppCall app; nhr = ep->Next(1, &p, nullptr); }
-            if (nhr != S_OK || !p) break;
-            refs.hold(p, rel_com);
-            if (!tt_probe_com_slots(p, { 6, 9 })) { refs.undo(p); continue; }
-            PIN_DIRECTION d = PINDIR_INPUT;
-            HRESULT dhr;
-            { tt::AppCall app; dhr = p->QueryDirection(&d); }
-            if (dhr >= 0 && d == dir) {
-                HRESULT qhr;
-                { tt::AppCall app; qhr = p->QueryInterface(g, ppint); }
-                if (qhr >= 0) return S_OK;
-                IPin_ *peer = nullptr;
-                HRESULT chr;
-                { tt::AppCall app; chr = p->ConnectedTo(&peer); }
-                if (chr >= 0 && peer) {
-                    refs.hold(peer, rel_com);
-                    if (tt_probe_com_slots(peer, { 8 })) {
-                        HRESULT pqhr;
-                        { tt::AppCall app; pqhr = peer->QueryInterface(g, ppint); }
-                        if (pqhr >= 0) return S_OK;
-                        PIN_INFO pi{};
-                        HRESULT pihr;
-                        { tt::AppCall app; pihr = peer->QueryPinInfo(&pi); }
-                        if (pihr >= 0 && pi.pFilter) {
-                            refs.hold(pi.pFilter, rel_com);
-                            HRESULT hr = E_FAIL;
-                            if (tt_probe_com_iface(pi.pFilter, 3, true)) {
-                                { tt::AppCall app; hr = pi.pFilter->QueryInterface(g, ppint); }
-                                if (hr < 0) hr = find_iface_dir(pi.pFilter, dir, g, ppint, depth + 1);
+        struct WalkState {
+            std::unordered_set<const void *> visited;
+            std::vector<std::pair<IBaseFilter_ *, bool>> work;
+            std::vector<IBaseFilter_ *> batch;
+        };
+        tt::CallRefs owned_refs;
+        tt::Box<WalkState> ws;
+        if (!ws) return E_OUTOFMEMORY;
+        if (!tt::try_hash_insert_probe(ws->visited) || !tt::try_vec_grow(ws->work, ws->work.size() + 1)) return E_OUTOFMEMORY;
+        ws->visited.insert(flt);
+        ws->work.push_back({ flt, false });
+        while (!ws->work.empty()) {
+            auto cur_ent = ws->work.back();
+            ws->work.pop_back();
+            IBaseFilter_ *cur = cur_ent.first;
+            bool cur_owned = cur_ent.second;
+            if (tt_probe_com_slots(cur, { 10 })) {
+                tt::CallRefs refs;
+                IEnumPins_ *ep = nullptr;
+                HRESULT ehr;
+                { tt::AppCall app; ehr = cur->EnumPins(&ep); }
+                if (ehr >= 0 && ep) {
+                    refs.hold(ep, rel_com);
+                    if (tt_probe_com_slots(ep, { 3 })) {
+                        ws->batch.clear();
+                        for (;;) {
+                            IPin_ *p = nullptr;
+                            HRESULT nhr;
+                            { tt::AppCall app; nhr = ep->Next(1, &p, nullptr); }
+                            if (nhr != S_OK || !p) break;
+                            refs.hold(p, rel_com);
+                            if (!tt_probe_com_slots(p, { 6, 9 })) { refs.undo(p); continue; }
+                            PIN_DIRECTION d = PINDIR_INPUT;
+                            HRESULT dhr;
+                            { tt::AppCall app; dhr = p->QueryDirection(&d); }
+                            if (dhr >= 0 && d == dir) {
+                                HRESULT qhr;
+                                { tt::AppCall app; qhr = p->QueryInterface(g, ppint); }
+                                if (qhr >= 0) return S_OK;
+                                IPin_ *peer = nullptr;
+                                HRESULT chr;
+                                { tt::AppCall app; chr = p->ConnectedTo(&peer); }
+                                if (chr >= 0 && peer) {
+                                    refs.hold(peer, rel_com);
+                                    if (tt_probe_com_slots(peer, { 8 })) {
+                                        HRESULT pqhr;
+                                        { tt::AppCall app; pqhr = peer->QueryInterface(g, ppint); }
+                                        if (pqhr >= 0) return S_OK;
+                                        PIN_INFO pi{};
+                                        HRESULT pihr;
+                                        { tt::AppCall app; pihr = peer->QueryPinInfo(&pi); }
+                                        if (pihr >= 0 && pi.pFilter) {
+                                            refs.hold(pi.pFilter, rel_com);
+                                            if (tt_probe_com_iface(pi.pFilter, 3, true)) {
+                                                HRESULT hr;
+                                                { tt::AppCall app; hr = pi.pFilter->QueryInterface(g, ppint); }
+                                                if (hr >= 0) return S_OK;
+                                                if (ws->visited.find(pi.pFilter) == ws->visited.end()) {
+                                                    if (tt::try_vec_grow(ws->batch, ws->batch.size() + 1) &&
+                                                        tt::try_hash_insert_probe(ws->visited)) {
+                                                        owned_refs.hold(pi.pFilter, rel_com);
+                                                        refs.give(pi.pFilter);
+                                                        ws->visited.insert(pi.pFilter);
+                                                        ws->batch.push_back(pi.pFilter);
+                                                    }
+                                                }
+                                            }
+                                            refs.undo(pi.pFilter);
+                                        }
+                                    }
+                                    refs.undo(peer);
+                                }
                             }
-                            refs.undo(pi.pFilter);
-                            if (hr >= 0) return S_OK;
+                            refs.undo(p);
+                        }
+                        if (!ws->batch.empty() && tt::try_vec_grow(ws->work, ws->work.size() + ws->batch.size())) {
+                            for (size_t i = ws->batch.size(); i-- > 0;)
+                                ws->work.push_back({ ws->batch[i], true });
                         }
                     }
-                    refs.undo(peer);
                 }
             }
-            refs.undo(p);
+            if (cur_owned) owned_refs.undo(cur);
         }
         return E_FAIL;
     }
@@ -14943,50 +14978,84 @@ public:
         return matched;
     }
 
-    HRESULT find_unconnected_downstream(IBaseFilter_ *flt, const GUID *pType, IPin_ **ppPin, int depth = 0)
+    HRESULT find_unconnected_downstream(IBaseFilter_ *flt, const GUID *pType, IPin_ **ppPin)
     {
-        if (!flt || depth > 32 || !tt_probe_com_slots(flt, { 10 })) return E_FAIL;
-        if (FindPin(flt, PINDIR_OUTPUT, nullptr, pType, TRUE, 0, ppPin) >= 0) return S_OK;
+        if (!flt) return E_FAIL;
         auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
-        tt::CallRefs refs;
-        IEnumPins_ *ep = nullptr;
-        HRESULT ehr;
-        { tt::AppCall app; ehr = flt->EnumPins(&ep); }
-        if (ehr < 0 || !ep) return E_FAIL;
-        refs.hold(ep, rel_com);
-        if (!tt_probe_com_slots(ep, { 3 })) return E_FAIL;
-        for (;;) {
-            IPin_ *p = nullptr;
-            HRESULT nhr;
-            { tt::AppCall app; nhr = ep->Next(1, &p, nullptr); }
-            if (nhr != S_OK || !p) break;
-            refs.hold(p, rel_com);
-            if (tt_probe_com_slots(p, { 6, 9 })) {
-                PIN_DIRECTION d = PINDIR_INPUT;
-                HRESULT qhr;
-                { tt::AppCall app; qhr = p->QueryDirection(&d); }
-                if (qhr >= 0 && d == PINDIR_OUTPUT) {
-                    IPin_ *peer = nullptr;
-                    HRESULT chr;
-                    { tt::AppCall app; chr = p->ConnectedTo(&peer); }
-                    if (chr >= 0 && peer) {
-                        refs.hold(peer, rel_com);
-                        if (tt_probe_com_slots(peer, { 8 })) {
-                            PIN_INFO pi{};
-                            HRESULT phr;
-                            { tt::AppCall app; phr = peer->QueryPinInfo(&pi); }
-                            if (phr >= 0 && pi.pFilter) {
-                                refs.hold(pi.pFilter, rel_com);
-                                HRESULT hr = find_unconnected_downstream(pi.pFilter, pType, ppPin, depth + 1);
-                                refs.undo(pi.pFilter);
-                                if (hr >= 0) return S_OK;
+        struct WalkState {
+            std::unordered_set<const void *> visited;
+            std::vector<std::pair<IBaseFilter_ *, bool>> work;
+            std::vector<IBaseFilter_ *> batch;
+        };
+        tt::CallRefs owned_refs;
+        tt::Box<WalkState> ws;
+        if (!ws) return E_OUTOFMEMORY;
+        if (!tt::try_hash_insert_probe(ws->visited) || !tt::try_vec_grow(ws->work, ws->work.size() + 1)) return E_OUTOFMEMORY;
+        ws->visited.insert(flt);
+        ws->work.push_back({ flt, false });
+        while (!ws->work.empty()) {
+            auto cur_ent = ws->work.back();
+            ws->work.pop_back();
+            IBaseFilter_ *cur = cur_ent.first;
+            bool cur_owned = cur_ent.second;
+            if (tt_probe_com_slots(cur, { 10 })) {
+                if (FindPin(cur, PINDIR_OUTPUT, nullptr, pType, TRUE, 0, ppPin) >= 0) return S_OK;
+                tt::CallRefs refs;
+                IEnumPins_ *ep = nullptr;
+                HRESULT ehr;
+                { tt::AppCall app; ehr = cur->EnumPins(&ep); }
+                if (ehr >= 0 && ep) {
+                    refs.hold(ep, rel_com);
+                    if (tt_probe_com_slots(ep, { 3 })) {
+                        ws->batch.clear();
+                        for (;;) {
+                            IPin_ *p = nullptr;
+                            HRESULT nhr;
+                            { tt::AppCall app; nhr = ep->Next(1, &p, nullptr); }
+                            if (nhr != S_OK || !p) break;
+                            refs.hold(p, rel_com);
+                            if (tt_probe_com_slots(p, { 6, 9 })) {
+                                PIN_DIRECTION d = PINDIR_INPUT;
+                                HRESULT qhr;
+                                { tt::AppCall app; qhr = p->QueryDirection(&d); }
+                                if (qhr >= 0 && d == PINDIR_OUTPUT) {
+                                    IPin_ *peer = nullptr;
+                                    HRESULT chr;
+                                    { tt::AppCall app; chr = p->ConnectedTo(&peer); }
+                                    if (chr >= 0 && peer) {
+                                        refs.hold(peer, rel_com);
+                                        if (tt_probe_com_slots(peer, { 8 })) {
+                                            PIN_INFO pi{};
+                                            HRESULT phr;
+                                            { tt::AppCall app; phr = peer->QueryPinInfo(&pi); }
+                                            if (phr >= 0 && pi.pFilter) {
+                                                refs.hold(pi.pFilter, rel_com);
+                                                if (ws->visited.find(pi.pFilter) == ws->visited.end()) {
+                                                    if (tt::try_vec_grow(ws->batch, ws->batch.size() + 1) &&
+                                                        tt::try_hash_insert_probe(ws->visited)) {
+                                                        owned_refs.hold(pi.pFilter, rel_com);
+                                                        refs.give(pi.pFilter);
+                                                        ws->visited.insert(pi.pFilter);
+                                                        ws->batch.push_back(pi.pFilter);
+                                                    }
+                                                }
+                                                refs.undo(pi.pFilter);
+                                            }
+                                        }
+                                        refs.undo(peer);
+                                    }
+                                }
                             }
+                            refs.undo(p);
                         }
-                        refs.undo(peer);
+                        if (!ws->batch.empty() && tt::try_vec_grow(ws->work, ws->work.size() + ws->batch.size())) {
+                            for (size_t i = ws->batch.size(); i-- > 0;)
+                                ws->work.push_back({ ws->batch[i], true });
+                        }
                     }
                 }
             }
-            refs.undo(p);
+            if (cur_owned) owned_refs.undo(cur);
         }
         return E_FAIL;
     }

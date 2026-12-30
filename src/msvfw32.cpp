@@ -2393,8 +2393,8 @@ static void teardown_dd(DrawDibState *dd, tt::UnwindUndo *handoff = nullptr)
     {
         tt::NoStop ns;
         undo_dd.end();
-        delete dd;
     }
+    delete dd;
     drain_retired_dds();
 }
 

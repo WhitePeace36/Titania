@@ -213,11 +213,23 @@ void *dns_heap_alloc(size_t n)
         if (!tt_code_callable((const void *)afn)) return nullptr;
         void *p = nullptr;
         { tt::AppCall app; p = afn((DWORD)sz); }
-        if (!p || !tt_mem_writable(p, sz)) return nullptr;
-        memset(p, 0, sz);
-        tt::ScopedLock l(dns_alloc_lock);
-        dns_custom_allocs[p] = blk;
-        g_dns_custom_count.store(dns_custom_allocs.size(), std::memory_order_release);
+        if (!p || !tt_mem_writable(p, sz) || !tt_poke_zero(p, sz)) {
+            if (p && blk.ffn && tt_code_callable((const void *)blk.ffn)) { tt::AppCall app; blk.ffn(p); }
+            return nullptr;
+        }
+        bool tracked = false;
+        {
+            tt::ScopedLock l(dns_alloc_lock);
+            if (dns_custom_allocs.find(p) != dns_custom_allocs.end() || tt::try_hash_insert_probe(dns_custom_allocs)) {
+                dns_custom_allocs[p] = blk;
+                g_dns_custom_count.store(dns_custom_allocs.size(), std::memory_order_release);
+                tracked = true;
+            }
+        }
+        if (!tracked) {
+            if (blk.ffn && tt_code_callable((const void *)blk.ffn)) { tt::AppCall app; blk.ffn(p); }
+            return nullptr;
+        }
         return p;
     }
     return tt_local_alloc(sz, true);
@@ -252,7 +264,19 @@ void dns_heap_free(void *p)
 void *dns_list_alloc(size_t n)
 {
     void *p = dns_heap_alloc(n);
-    if (p) { tt::ScopedLock l(dns_alloc_lock); dns_list_nodes.insert(p); }
+    if (!p) return nullptr;
+    bool ok = false;
+    {
+        tt::ScopedLock l(dns_alloc_lock);
+        if (tt::try_hash_insert_probe(dns_list_nodes)) {
+            dns_list_nodes.insert(p);
+            ok = true;
+        }
+    }
+    if (!ok) {
+        dns_heap_free(p);
+        return nullptr;
+    }
     return p;
 }
 
@@ -1468,10 +1492,26 @@ static WINAPI BOOL tt_DnsGetCacheDataTable(DNS_CACHE_ENTRY_ **out)
         free(w);
         c->pszName = name;
         c->wType = e.second; c->wDataLength = e.second == T_A_ ? 4 : 16;
-        { tt::ScopedLock l(dns_alloc_lock); dns_cache_nodes.insert(c); dns_cache_names.insert(name); }
+        bool tracked = false;
+        {
+            tt::ScopedLock l(dns_alloc_lock);
+            size_t b1 = 0, b2 = 0, tot = 0;
+            if (tt::hash_insert_probe_bytes(dns_cache_nodes, &b1) &&
+                tt::hash_insert_probe_bytes(dns_cache_names, &b2) &&
+                !__builtin_add_overflow(b1, b2, &tot) &&
+                tt::try_alloc_probe(tot)) {
+                dns_cache_nodes.insert(c);
+                dns_cache_names.insert(name);
+                tracked = true;
+            }
+        }
+        if (!tracked) { dns_heap_free(name); dns_heap_free(c); break; }
         *tail = c; tail = &c->pNext;
     }
-    *out = head;
+    if (!tt_poke(out, head)) {
+        free_list((DNS_RECORD_ *)head);
+        return FALSE;
+    }
     return TRUE;
 }
 /* DnsCharSetUnicode 1, Utf8 2, Ansi 3; Windows defaults unknown charset values rather than failing */
@@ -1802,7 +1842,19 @@ DWORD acquire_ctx(DWORD flags, const auth_identity *id, HANDLE *out, int cs)
             return ERROR_INVALID_PARAMETER;
         }
     }
-    { tt::ScopedLock l(dns_alloc_lock); dns_ctx_handles.insert(c); }
+    bool tracked = false;
+    {
+        tt::ScopedLock l(dns_alloc_lock);
+        if (tt::try_hash_insert_probe(dns_ctx_handles)) {
+            dns_ctx_handles.insert(c);
+            tracked = true;
+        }
+    }
+    if (!tracked) {
+        tt_wipe(c->password);
+        delete c;
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     if (!tt_poke(out, (HANDLE)c)) {
         { tt::ScopedLock l(dns_alloc_lock); dns_ctx_handles.erase(c); }
         tt_wipe(c->password);
@@ -8941,13 +8993,17 @@ static WINAPI void tt_Dns_FreeMsgBuf(DnsMsgBuf_ *m) { tt_DnsApiFree(m); }
 static WINAPI void tt_Dns_InitializeMsgBuf(DnsMsgBuf_ *m)
 {
     if (!m || !tt_mem_writable(m, offsetof(DnsMsgBuf_, MessageBody))) return;
-    m->MessageLength = 0; m->fSwapped = 0;
-    memset(m->MessageHead, 0, sizeof m->MessageHead);
+    WORD zero_len = 0;
+    BYTE zero_sw = 0;
+    (void)tt_probe_poke_copy(&m->MessageLength, &zero_len, sizeof zero_len);
+    (void)tt_probe_poke_copy(&m->fSwapped, &zero_sw, sizeof zero_sw);
+    (void)tt_poke_zero(m->MessageHead, sizeof m->MessageHead);
 }
 static WINAPI void tt_Dns_InitializeMsgRemoteSockaddr(DnsMsgBuf_ *m, const void *sa)
 {
-    if (!m || !sa || !tt_mem_writable(m->RemoteAddr, 32) || !tt_mem_readable(sa, 16)) return;
-    memcpy(m->RemoteAddr, sa, 16);
+    uint8_t sa_snap[16];
+    if (!m || !sa || !tt_mem_writable(m->RemoteAddr, 32) || !tt_probe_peek_copy(sa_snap, sa, sizeof sa_snap)) return;
+    (void)tt_probe_poke_copy(m->RemoteAddr, sa_snap, sizeof sa_snap);
 }
 /* a random transaction ID: a predictable one lets an off-path attacker forge answers (DNS spoofing) */
 static WINAPI WORD tt_Dns_GetRandomXid(void *arg)

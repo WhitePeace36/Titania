@@ -260,8 +260,6 @@ static int xcopy_one_file(const ws &src, const ws &dst, const FindData &fd, cons
     return 0;
 }
 
-static constexpr int MAX_WALK_DEPTH = 256;
-
 /* after a FindFirstFile that failed or the last FindNextFile: is there more in dir than was listed (bug: files were missing, and the exit code was 0) */
 static bool list_broke_off(const ws &dir)
 {
@@ -271,55 +269,61 @@ static bool list_broke_off(const ws &dir)
     return true;
 }
 static void copied_line(int copied) { out(num((unsigned long long)copied) + u" File(s) copied\n"); }   /* (with /Q too: q1440.prog.xcopy_*) */
-static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const XcopyOpt &opt,
-                      int &copied, bool &any_found, int depth = 0)
+static int xcopy_walk(const ws &root_src, const ws &pat, const ws &root_dst, const XcopyOpt &opt,
+                      int &copied, bool &any_found)
 {
-    if (depth > MAX_WALK_DEPTH) {
-        out(u"Insufficient memory or path too deep\n");
-        return 4;
-    }
-    if (!opt.list_only && list_denied(src_dir)) {   /* Win11 26100: q1440.prog.xcopy_*: /S leaves it out, /E ends there, /E /C goes on */
-        if (!opt.empty) return 0;
-        out(u"Access denied\nUnable to create directory - " + dst_dir.substr(0, dst_dir.size() - 1) + u"\n");
-        if (opt.cont_err) return 0;
-        copied_line(copied);
-        return 4;
-    }
-    if (opt.empty && !opt.list_only) ensure_dir_recursive(dst_dir);
-    FindData fd;
-    HANDLE h = FindFirstFileW_()(W(src_dir + pat), &fd);
-    if (h != BAD_H) {
+    struct Frame { ws src_dir, dst_dir; };
+    std::vector<Frame> stack;
+    if (!tt::try_vec_grow(stack, 1)) { out(u"Insufficient memory\n"); return 4; }
+    stack.push_back({ root_src, root_dst });
+    while (!stack.empty()) {
+        Frame cur = std::move(stack.back());
+        stack.pop_back();
+        const ws &src_dir = cur.src_dir, &dst_dir = cur.dst_dir;
+        if (!opt.list_only && list_denied(src_dir)) {   /* Win11 26100: q1440.prog.xcopy_*: /S leaves it out, /E ends there, /E /C goes on */
+            if (!opt.empty) continue;
+            out(u"Access denied\nUnable to create directory - " + dst_dir.substr(0, dst_dir.size() - 1) + u"\n");
+            if (opt.cont_err) continue;
+            copied_line(copied);
+            return 4;
+        }
+        if (opt.empty && !opt.list_only) ensure_dir_recursive(dst_dir);
+        FindData fd;
+        HANDLE h = FindFirstFileW_()(W(src_dir + pat), &fd);
+        if (h != BAD_H) {
+            do {
+                ws name((const char16_t *)fd.name);
+                if (!tt_is_safe_win_child_name(name)) continue;
+                if (fd.attr & 0x10u) continue;
+                any_found = true;
+                int rc = xcopy_one_file(src_dir + name, dst_dir + name, fd, opt, copied);
+                if (rc) { FindClose_()(h); return rc; }
+            } while (FindNextFileW_()(h, &fd));
+        }
+        if (!(opt.list_only && GetLastError_()() == 5 /* /L goes on */) && list_broke_off(src_dir) && !opt.cont_err) { if (h != BAD_H) FindClose_()(h); return 5; }
+        if (h != BAD_H) FindClose_()(h);
+        if (!opt.sub && !opt.empty) continue;
+        h = FindFirstFileW_()(W(src_dir + u"*"), &fd);
+        if (h == BAD_H) continue;   /* told above */
+        std::vector<ws> subs;
         do {
             ws name((const char16_t *)fd.name);
             if (!tt_is_safe_win_child_name(name)) continue;
-            if (fd.attr & 0x10u) continue;
-            any_found = true;
-            int rc = xcopy_one_file(src_dir + name, dst_dir + name, fd, opt, copied);
-            if (rc) { FindClose_()(h); return rc; }
+            if (!(fd.attr & 0x10u) || (fd.attr & 0x400u)) continue; /* skip non-dir and reparse */
+            if (!opt.hidden && (fd.attr & 0x06u)) continue;
+            if (!tt::try_vec_grow(subs, subs.size() + 1)) { FindClose_()(h); out(u"Insufficient memory\n"); return 4; }
+            subs.push_back(std::move(name));
         } while (FindNextFileW_()(h, &fd));
-    }
-    if (!(opt.list_only && GetLastError_()() == 5 /* /L goes on */) && list_broke_off(src_dir) && !opt.cont_err) { if (h != BAD_H) FindClose_()(h); return 5; }
-    if (h != BAD_H) FindClose_()(h);
-    if (!opt.sub && !opt.empty) return 0;
-    h = FindFirstFileW_()(W(src_dir + u"*"), &fd);
-    if (h == BAD_H) return 0;   /* told above */
-    std::vector<ws> subs;
-    do {
-        ws name((const char16_t *)fd.name);
-        if (!tt_is_safe_win_child_name(name)) continue;
-        if (!(fd.attr & 0x10u) || (fd.attr & 0x400u)) continue; /* skip non-dir and reparse */
-        if (!opt.hidden && (fd.attr & 0x06u)) continue;
-        subs.push_back(name);
-    } while (FindNextFileW_()(h, &fd));
-    FindClose_()(h);
-    for (const ws &sub : subs) {
-        ws ssub = src_dir + sub + u"\\", dsub = dst_dir + sub + u"\\";
-        if (is_cyclic_dir(ssub, dsub)) {
-            out(u"Cannot perform a cyclic copy\n");
-            return 4;
+        FindClose_()(h);
+        if (!tt::try_vec_grow(stack, stack.size() + subs.size())) { out(u"Insufficient memory\n"); return 4; }
+        for (size_t i = subs.size(); i-- > 0;) {
+            ws ssub = src_dir + subs[i] + u"\\", dsub = dst_dir + subs[i] + u"\\";
+            if (is_cyclic_dir(ssub, dsub)) {
+                out(u"Cannot perform a cyclic copy\n");
+                return 4;
+            }
+            stack.push_back({ std::move(ssub), std::move(dsub) });
         }
-        int rc = xcopy_walk(ssub, pat, dsub, opt, copied, any_found, depth + 1);
-        if (rc) return rc;
     }
     return 0;
 }
@@ -1095,28 +1099,43 @@ static int findstr_main()
 
     /* Collect target files (with wildcard & /S recursion) */
     std::vector<ws> targets;
-    auto collect_dir = [&](auto &self, const ws &dir, const ws &pat, int depth) -> void {
-        if (depth > MAX_WALK_DEPTH) return;
-        FindData fd;
-        HANDLE h = FindFirstFileW_()(W(dir + pat), &fd);
-        if (h != BAD_H) {
+    auto collect_dir = [&](const ws &root_dir, const ws &pat) -> void {
+        std::vector<ws> stack;
+        if (!tt::try_vec_grow(stack, 1)) return;
+        stack.push_back(root_dir);
+        while (!stack.empty()) {
+            ws dir = std::move(stack.back());
+            stack.pop_back();
+            FindData fd;
+            HANDLE h = FindFirstFileW_()(W(dir + pat), &fd);
+            if (h != BAD_H) {
+                do {
+                    ws n((const char16_t *)fd.name);
+                    if (!tt_is_safe_win_child_name(n)) continue;
+                    if (!(fd.attr & 0x10u)) {
+                        if (!tt::try_vec_grow(targets, targets.size() + 1)) { FindClose_()(h); return; }
+                        targets.push_back(dir + n);
+                    }
+                } while (FindNextFileW_()(h, &fd));
+                FindClose_()(h);
+            }
+            if (!opt_s) continue;
+            h = FindFirstFileW_()(W(dir + u"*"), &fd);
+            if (h == BAD_H) continue;
+            std::vector<ws> subs;
             do {
                 ws n((const char16_t *)fd.name);
-                if (!tt_is_safe_win_child_name(n)) continue;
-                if (!(fd.attr & 0x10u)) targets.push_back(dir + n);
+                if ((fd.attr & 0x10u) && !(fd.attr & 0x400u) && tt_is_safe_win_child_name(n)) {
+                    if (!tt::try_vec_grow(subs, subs.size() + 1)) { FindClose_()(h); return; }
+                    subs.push_back(dir + n + u"\\");
+                }
             } while (FindNextFileW_()(h, &fd));
             FindClose_()(h);
+            if (!subs.empty() && tt::try_vec_grow(stack, stack.size() + subs.size())) {
+                for (size_t i = subs.size(); i-- > 0;)
+                    stack.push_back(std::move(subs[i]));
+            }
         }
-        if (!opt_s) return;
-        h = FindFirstFileW_()(W(dir + u"*"), &fd);
-        if (h == BAD_H) return;
-        std::vector<ws> subs;
-        do {
-            ws n((const char16_t *)fd.name);
-            if ((fd.attr & 0x10u) && !(fd.attr & 0x400u) && tt_is_safe_win_child_name(n)) subs.push_back(dir + n + u"\\");
-        } while (FindNextFileW_()(h, &fd));
-        FindClose_()(h);
-        for (const ws &sd : subs) self(self, sd, pat, depth + 1);
     };
 
     auto add_spec = [&](const ws &base_dir, const ws &spec) {
@@ -1124,7 +1143,7 @@ static int findstr_main()
             size_t cut = spec.find_last_of(u"\\/");
             ws d = base_dir + (cut == ws::npos ? ws() : spec.substr(0, cut + 1));
             ws pat = (cut == ws::npos) ? spec : spec.substr(cut + 1);
-            collect_dir(collect_dir, d, pat, 0);
+            collect_dir(d, pat);
         } else {
             targets.push_back(base_dir + spec);
         }

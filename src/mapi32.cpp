@@ -3973,21 +3973,13 @@ struct MapiTableViewImpl final : IMAPITable_ {
         if (!lpCxn || !tt_mem_writable(lpCxn, sizeof(ULONG_PTR))) return MAPI_E_INVALID_PARAMETER;
         *lpCxn = 0;
         if (!tt_probe_com_iface(lpSink, 4, true)) return MAPI_E_INVALID_PARAMETER;
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this),
-                                 [](void *p) { static_cast<tt::IUnknown *>(p)->Release(); });
+        tt::SelfPin<MapiTableViewImpl> self_pin(this);
         auto box = tt::ComBox<IMAPIAdviseSink_>::retain((IMAPIAdviseSink_ *)lpSink);
-        if (!box) {
-            self_undo.end();
-            Release();
-            return MAPI_E_INVALID_PARAMETER;
-        }
+        if (!box) return MAPI_E_INVALID_PARAMETER;
         pthread_mutex_lock(&mu_);
         if (!tt::try_alloc_probe(sizeof(decltype(sinks_)::value_type) + 64u)) {
             pthread_mutex_unlock(&mu_);
             box.reset();
-            self_undo.end();
-            Release();
             return MAPI_E_NOT_ENOUGH_MEMORY;
         }
         ULONG_PTR id = next_cxn_++;
@@ -4000,12 +3992,8 @@ struct MapiTableViewImpl final : IMAPITable_ {
             if (it != sinks_.end()) { drop = std::move(it->second); sinks_.erase(it); }
             pthread_mutex_unlock(&mu_);
             drop.reset();
-            self_undo.end();
-            Release();
             return MAPI_E_INVALID_PARAMETER;
         }
-        self_undo.end();
-        Release();
         return S_OK;
     }
     HRESULT WINAPI Unadvise(ULONG_PTR cxn) override {
@@ -4554,12 +4542,9 @@ struct MapiCallbackAdviseSink final : IMAPIAdviseSink_ {
     }
     ULONG WINAPI OnNotify(ULONG cNotif, void *lpNotif) override {
         if (!cb_ || !tt_code_callable((const void *)cb_)) return 0;
-        AddRef();
-        tt::UnwindUndo undo(this, [](void *p) { static_cast<MapiCallbackAdviseSink *>(p)->Release(); });
+        tt::SelfPin<MapiCallbackAdviseSink> self_pin(this);
         ULONG ret;
         { tt::AppCall app; ret = (ULONG)cb_(ctx_, cNotif, (NOTIFICATION_ *)lpNotif); }
-        undo.end();
-        Release();
         return ret;
     }
 };
@@ -4870,8 +4855,7 @@ struct MapiTnefImpl final : ITnef_ {
     }
     HRESULT WINAPI Finish(ULONG, WORD *lpKey, SPropProblemArray **lpProblems) override {
         if (lpProblems && tt_mem_writable(lpProblems, sizeof(void *))) *lpProblems = nullptr;
-        AddRef();
-        tt::UnwindUndo undo(this, [](void *p) { static_cast<MapiTnefImpl *>(p)->Release(); });
+        tt::SelfPin<MapiTnefImpl> self_pin(this);
         WORD k_out = key_;
         if (stream_ && tt_probe_com_slots(stream_.get(), {4}, false)) {
             /* Write canonical TNEF signature (0x223E9F78) + 2-byte key + attOemCodepage (1252) */
@@ -4894,8 +4878,6 @@ struct MapiTnefImpl final : ITnef_ {
             (void)tt_istream_write_exact(stream_.get(), hdr, sizeof(hdr));
         }
         if (lpKey) (void)tt_probe_poke_copy(lpKey, &k_out, sizeof(k_out));
-        undo.end();
-        Release();
         return S_OK;
     }
     HRESULT WINAPI OpenTaggedBody(void *, ULONG, void **lppStream) override {

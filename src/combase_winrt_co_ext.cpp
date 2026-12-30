@@ -26,7 +26,9 @@
  *      ReleaseFuncDescs, SetCleanupFlag
  */
 #include "titania.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
+#include <set>
 #include "util/rwlock.h"
 #include "util/unwind_undo.h"
 #include "winrt.h"
@@ -1250,9 +1252,7 @@ bool same_com_identity(tt::IUnknown *a, tt::IUnknown *b)
     return (ha >= 0 && hb >= 0 && ia == ib);
 }
 
-/* ---- Hardened bounded-depth PROPVARIANT clearer (for FreePropVariantArrayWorker) ---- */
-
-constexpr int MAX_PV_DEPTH = 64;
+/* ---- Hardened cycle-safe iterative PROPVARIANT clearer (for FreePropVariantArrayWorker) ---- */
 
 size_t pv_elem_size(USHORT vt)
 {
@@ -1287,137 +1287,191 @@ void pv_safe_bstr_free(WCHAR *b)
     tt_SysFreeString(b);
 }
 
-HRESULT pv_clear_safe(PV_ *p, int depth, const void **active, int active_n)
+HRESULT pv_clear_safe(PV_ *root)
 {
-    if (!p) return S_OK;
-    if (depth >= MAX_PV_DEPTH) return DISP_E_BADVARTYPE_;
-    for (int k = 0; k < active_n; k++) {
-        if (active[k] == (const void *)p) return DISP_E_BADVARTYPE_; /* cyclic VT_VECTOR|VT_VARIANT */
-    }
+    if (!root) return S_OK;
 
-    NTSTATUS st = 0;
-    if (!tt_probe_write_range(p, sizeof(PV_), &st)) return E_INVALIDARG;
+    struct Frame {
+        uintptr_t pv_addr;
+        void *buf;
+        ULONG count;
+        ULONG next_idx;
+    };
+    struct State {
+        std::vector<Frame> frames;
+        std::set<uintptr_t> active;
+    };
+    tt::Box<State> st_box;
+    if (!st_box) return E_OUTOFMEMORY;
 
-    PV_ cur{};
-    memcpy(&cur, p, sizeof(cur));
-    memset(p, 0, sizeof(PV_)); /* Clear caller slot before guest Release/SafeArrayDestroy (SEH/re-entry UAF guard) */
-    USHORT vt = cur.vt;
-    if ((vt & 0x2000u /* VT_ARRAY */) && (vt & 0x1000u /* VT_VECTOR */)) {
-        return DISP_E_BADVARTYPE_;
-    }
-
-    active[active_n] = (const void *)p;
     HRESULT ret = S_OK;
+    auto record_err = [&](HRESULT hr) {
+        if (hr < 0 && ret >= 0) ret = hr;
+    };
 
-    if (vt & 0x1000u /* VT_VECTOR */) {
-        USHORT base = (USHORT)(vt & ~0x1000u);
-        size_t es = pv_elem_size(base);
-        if (!es) {
-            return DISP_E_BADVARTYPE_;
+    auto overlaps_active = [&](uintptr_t lo, uintptr_t hi) -> bool {
+        uintptr_t search_lo = (lo >= sizeof(PV_)) ? (lo - sizeof(PV_) + 1u) : 0u;
+        auto it = st_box->active.lower_bound(search_lo);
+        return it != st_box->active.end() && *it < hi;
+    };
+
+    auto process_one = [&](PV_ *p) {
+        if (!p) return;
+        uintptr_t p_lo = (uintptr_t)p;
+        if (st_box->active.find(p_lo) != st_box->active.end()) {
+            record_err(DISP_E_BADVARTYPE_);
+            return;
         }
-        if (cur.ca.n > 0) {
-            if (!cur.ca.p || (size_t)cur.ca.n > SIZE_MAX / es) {
-                return E_INVALIDARG;
+        NTSTATUS st = 0;
+        if (!tt_probe_write_range(p, sizeof(PV_), &st)) {
+            record_err(E_INVALIDARG);
+            return;
+        }
+
+        PV_ cur{};
+        memcpy(&cur, p, sizeof(cur));
+        memset(p, 0, sizeof(PV_)); /* Clear caller slot before guest Release/SafeArrayDestroy (SEH/re-entry UAF guard) */
+        USHORT vt = cur.vt;
+        if ((vt & 0x2000u /* VT_ARRAY */) && (vt & 0x1000u /* VT_VECTOR */)) {
+            record_err(DISP_E_BADVARTYPE_);
+            return;
+        }
+
+        if (vt & 0x1000u /* VT_VECTOR */) {
+            USHORT base = (USHORT)(vt & ~0x1000u);
+            size_t es = pv_elem_size(base);
+            if (!es) {
+                record_err(DISP_E_BADVARTYPE_);
+                return;
             }
-            size_t total = (size_t)cur.ca.n * es;
-            if (!tt_probe_write_range(cur.ca.p, total, &st)) {
-                return E_INVALIDARG;
+            if (cur.ca.n > 0) {
+                if (!cur.ca.p || (size_t)cur.ca.n > SIZE_MAX / es) {
+                    record_err(E_INVALIDARG);
+                    return;
+                }
+                size_t total = (size_t)cur.ca.n * es;
+                if (!tt_probe_write_range(cur.ca.p, total, &st)) {
+                    record_err(E_INVALIDARG);
+                    return;
+                }
+                /* Reject cyclic/overlapping vector buffers that alias p or any active ancestor PROPVARIANT
+                 * (prevents both infinite loops and calling CoTaskMemFree on a stack/parent PROPVARIANT) */
+                uintptr_t v_lo = (uintptr_t)cur.ca.p;
+                uintptr_t v_hi = v_lo + total;
+                uintptr_t p_hi = p_lo + sizeof(PV_);
+                if ((v_lo < p_hi && p_lo < v_hi) || overlaps_active(v_lo, v_hi)) {
+                    record_err(DISP_E_BADVARTYPE_);
+                    return;
+                }
+                if (base == 12 /* VT_VARIANT */) {
+                    if (!tt::try_vec_grow(st_box->frames, st_box->frames.size() + 1) ||
+                        !tt::try_alloc_probe(sizeof(uintptr_t) + 64u)) {
+                        record_err(E_OUTOFMEMORY);
+                        return;
+                    }
+                    st_box->active.insert(p_lo);
+                    st_box->frames.push_back({ p_lo, cur.ca.p, cur.ca.n, 0u });
+                    return;
+                }
+                for (ULONG i = 0; i < cur.ca.n; i++) {
+                    uint8_t *elem = (uint8_t *)cur.ca.p + (size_t)i * es;
+                    if (base == 30 /* VT_LPSTR */ || base == 31 /* VT_LPWSTR */) {
+                        void *sp = nullptr;
+                        memcpy(&sp, elem, sizeof(sp));
+                        pv_safe_co_free(sp);
+                    } else if (base == 8 /* VT_BSTR */) {
+                        WCHAR *bp = nullptr;
+                        memcpy(&bp, elem, sizeof(bp));
+                        pv_safe_bstr_free(bp);
+                    } else if (base == 71 /* VT_CF */) {
+                        CLIPDATA_PV cd{};
+                        memcpy(&cd, elem, sizeof(cd));
+                        pv_safe_co_free(cd.pClipData);
+                    }
+                }
+                pv_safe_co_free(cur.ca.p);
+            } else if (cur.ca.p) {
+                pv_safe_co_free(cur.ca.p);
             }
-            /* Reject cyclic/overlapping vector buffers that alias any active PROPVARIANT on the stack
-             * (prevents both infinite recursion and calling CoTaskMemFree on a stack/parent PROPVARIANT) */
-            uintptr_t v_lo = (uintptr_t)cur.ca.p;
-            uintptr_t v_hi = v_lo + total;
-            for (int k = 0; k <= active_n; k++) {
-                uintptr_t a_lo = (uintptr_t)active[k];
-                uintptr_t a_hi = a_lo + sizeof(PV_);
-                if (v_lo < a_hi && a_lo < v_hi) {
-                    return DISP_E_BADVARTYPE_;
+        } else if ((vt & 0x2000u /* VT_ARRAY */) && !(vt & 0x4000u /* VT_BYREF */)) {
+            if (cur.parray) {
+                if (!tt_probe_read_range(cur.parray, sizeof(void *), &st)) {
+                    record_err(E_INVALIDARG);
+                    return;
+                }
+                auto sa_fn = cb_api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy");
+                if (sa_fn) {
+                    HRESULT shr = sa_fn(cur.parray);
+                    if (shr < 0) record_err(shr);
                 }
             }
-            for (ULONG i = 0; i < cur.ca.n; i++) {
-                uint8_t *elem = (uint8_t *)cur.ca.p + (size_t)i * es;
-                if (base == 30 /* VT_LPSTR */ || base == 31 /* VT_LPWSTR */) {
-                    void *sp = nullptr;
-                    memcpy(&sp, elem, sizeof(sp));
-                    pv_safe_co_free(sp);
-                } else if (base == 8 /* VT_BSTR */) {
-                    WCHAR *bp = nullptr;
-                    memcpy(&bp, elem, sizeof(bp));
-                    pv_safe_bstr_free(bp);
-                } else if (base == 71 /* VT_CF */) {
+        } else {
+            switch (vt) {
+            case 30 /* VT_LPSTR */:
+            case 31 /* VT_LPWSTR */:
+                pv_safe_co_free(cur.pszVal);
+                break;
+            case 8 /* VT_BSTR */:
+                pv_safe_bstr_free(cur.pwszVal);
+                break;
+            case 72 /* VT_CLSID */:
+                pv_safe_co_free(cur.puuid);
+                break;
+            case 65 /* VT_BLOB */:
+            case 70 /* VT_BLOB_OBJECT */:
+                pv_safe_co_free(cur.blob.p);
+                break;
+            case 71 /* VT_CF */:
+                if (cur.pclipdata) {
                     CLIPDATA_PV cd{};
-                    memcpy(&cd, elem, sizeof(cd));
-                    pv_safe_co_free(cd.pClipData);
-                } else if (base == 12 /* VT_VARIANT */) {
-                    HRESULT ehr = pv_clear_safe((PV_ *)elem, depth + 1, active, active_n + 1);
-                    if (ehr < 0 && ret >= 0) ret = ehr;
+                    if (tt_probe_read_val(cur.pclipdata, &cd, &st)) {
+                        pv_safe_co_free(cd.pClipData);
+                        pv_safe_co_free(cur.pclipdata);
+                    } else {
+                        record_err(E_INVALIDARG);
+                    }
                 }
-            }
-            pv_safe_co_free(cur.ca.p);
-        } else if (cur.ca.p) {
-            pv_safe_co_free(cur.ca.p);
-        }
-    } else if ((vt & 0x2000u /* VT_ARRAY */) && !(vt & 0x4000u /* VT_BYREF */)) {
-        if (cur.parray) {
-            if (!tt_probe_read_range(cur.parray, sizeof(void *), &st)) {
-                return E_INVALIDARG;
-            }
-            auto sa_fn = cb_api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy");
-            if (sa_fn) {
-                HRESULT shr = sa_fn(cur.parray);
-                if (shr < 0) ret = shr;
-            }
-        }
-    } else {
-        switch (vt) {
-        case 30 /* VT_LPSTR */:
-        case 31 /* VT_LPWSTR */:
-            pv_safe_co_free(cur.pszVal);
-            break;
-        case 8 /* VT_BSTR */:
-            pv_safe_bstr_free(cur.pwszVal);
-            break;
-        case 72 /* VT_CLSID */:
-            pv_safe_co_free(cur.puuid);
-            break;
-        case 65 /* VT_BLOB */:
-        case 70 /* VT_BLOB_OBJECT */:
-            pv_safe_co_free(cur.blob.p);
-            break;
-        case 71 /* VT_CF */:
-            if (cur.pclipdata) {
-                CLIPDATA_PV cd{};
-                if (tt_probe_read_val(cur.pclipdata, &cd, &st)) {
-                    pv_safe_co_free(cd.pClipData);
-                    pv_safe_co_free(cur.pclipdata);
-                } else {
-                    ret = E_INVALIDARG;
+                break;
+            case 13 /* VT_UNKNOWN */:
+            case 9  /* VT_DISPATCH */:
+            case 66 /* VT_STREAM */:
+            case 67 /* VT_STORAGE */:
+            case 68 /* VT_STREAMED_OBJECT */:
+            case 69 /* VT_STORED_OBJECT */:
+                if (cur.punk) {
+                    if (probe_com_obj(cur.punk)) { tt::AppCall app; ((tt::IUnknown *)cur.punk)->Release(); }
+                    else record_err(E_INVALIDARG);
                 }
+                break;
+            case 0 /* VT_EMPTY */: case 1 /* VT_NULL */:
+            case 16 /* VT_I1 */: case 17 /* VT_UI1 */:
+            case 2 /* VT_I2 */: case 18 /* VT_UI2 */: case 11 /* VT_BOOL */:
+            case 3 /* VT_I4 */: case 19 /* VT_UI4 */: case 4 /* VT_R4 */:
+            case 10 /* VT_ERROR */: case 22 /* VT_INT */: case 23 /* VT_UINT */:
+            case 20 /* VT_I8 */: case 21 /* VT_UI8 */: case 5 /* VT_R8 */:
+            case 6 /* VT_CY */: case 7 /* VT_DATE */: case 64 /* VT_FILETIME */:
+            case 14 /* VT_DECIMAL */: case 25 /* VT_HRESULT */:
+                break;
+            default:
+                if (!(vt & 0x4000u /* VT_BYREF */)) record_err(DISP_E_BADVARTYPE_);
+                break;
             }
-            break;
-        case 13 /* VT_UNKNOWN */:
-        case 9  /* VT_DISPATCH */:
-        case 66 /* VT_STREAM */:
-        case 67 /* VT_STORAGE */:
-        case 68 /* VT_STREAMED_OBJECT */:
-        case 69 /* VT_STORED_OBJECT */:
-            if (cur.punk) {
-                if (probe_com_obj(cur.punk)) { tt::AppCall app; ((tt::IUnknown *)cur.punk)->Release(); }
-                else ret = E_INVALIDARG;
-            }
-            break;
-        case 0 /* VT_EMPTY */: case 1 /* VT_NULL */:
-        case 16 /* VT_I1 */: case 17 /* VT_UI1 */:
-        case 2 /* VT_I2 */: case 18 /* VT_UI2 */: case 11 /* VT_BOOL */:
-        case 3 /* VT_I4 */: case 19 /* VT_UI4 */: case 4 /* VT_R4 */:
-        case 10 /* VT_ERROR */: case 22 /* VT_INT */: case 23 /* VT_UINT */:
-        case 20 /* VT_I8 */: case 21 /* VT_UI8 */: case 5 /* VT_R8 */:
-        case 6 /* VT_CY */: case 7 /* VT_DATE */: case 64 /* VT_FILETIME */:
-        case 14 /* VT_DECIMAL */: case 25 /* VT_HRESULT */:
-            break;
-        default:
-            if (!(vt & 0x4000u /* VT_BYREF */)) ret = DISP_E_BADVARTYPE_;
-            break;
+        }
+    };
+
+    process_one(root);
+    while (!st_box->frames.empty()) {
+        Frame &top = st_box->frames.back();
+        if (top.next_idx < top.count) {
+            PV_ *elem = (PV_ *)((uint8_t *)top.buf + (size_t)top.next_idx * sizeof(PV_));
+            top.next_idx++;
+            process_one(elem);
+        } else {
+            uintptr_t addr = top.pv_addr;
+            void *buf = top.buf;
+            st_box->frames.pop_back();
+            st_box->active.erase(addr);
+            pv_safe_co_free(buf);
         }
     }
 
@@ -2776,9 +2830,8 @@ static WINAPI HRESULT tt_FreePropVariantArrayWorker(ULONG cVariants, void *rgvar
 
     PV_ *arr = (PV_ *)rgvars;
     HRESULT first_err = S_OK;
-    const void *active[MAX_PV_DEPTH];
     for (ULONG i = 0; i < cVariants; i++) {
-        HRESULT hr = pv_clear_safe(&arr[i], 0, active, 0);
+        HRESULT hr = pv_clear_safe(&arr[i]);
         if (hr < 0 && first_err >= 0) first_err = hr;
     }
     return first_err;

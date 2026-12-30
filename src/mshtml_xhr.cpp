@@ -1632,12 +1632,9 @@ public:
 
     void on_async_msg(WPARAM wp)
     {
-        tt::UnwindUndo self_u(this, [](void *p) { if (p && !tt_unwind_ending) static_cast<HtmlXhrObj *>(p)->Release(); });
-        if (wp == 1) {
-            self_u.end();
-            Release();
-            return;
-        }
+        tt::SelfPin<HtmlXhrObj> self_pin(this);
+        Release(); /* adopt message ref into self_pin (refs_ >= 2 here) */
+        if (wp == 1) return;
         if (wp == 2) {
             tt::ComBox<IDispatch> tmp;
             bool fire = false;
@@ -1649,12 +1646,8 @@ public:
                     fire = true;
                 }
             }
-            {
-                tt::ComBoxPin<IDispatch> hh(std::move(tmp));
-                if (fire && hh.get()) invoke_mshtml_event_handler(hh.get(), static_cast<IDispatch *>(this));
-            }
-            self_u.end();
-            Release();
+            tt::ComBoxPin<IDispatch> hh(std::move(tmp));
+            if (fire && hh.get()) invoke_mshtml_event_handler(hh.get(), static_cast<IDispatch *>(this));
             return;
         }
         for (;;) {
@@ -1668,8 +1661,6 @@ public:
             }
             fire_readystatechange_now();
         }
-        self_u.end();
-        Release();
     }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -2677,7 +2668,8 @@ public:
                 if (sniffed && ctmf) ctmf(sniffed);
             }
         }
-        tt::UnwindUndo self_u(this, [](void *p) { if (p && !tt_unwind_ending) static_cast<HtmlXdrObj *>(p)->Release(); });
+        tt::SelfPin<HtmlXdrObj> self_pin(this);
+        Release(); /* adopt message ref into self_pin (refs_ >= 2 here) */
         {
             tt::ComBox<IDispatch> tmp;
             bool still_live = false;
@@ -2693,8 +2685,6 @@ public:
             tt::ComBoxPin<IDispatch> hh(std::move(tmp));
             if (still_live && hh.get()) invoke_mshtml_event_handler(hh.get(), static_cast<IDispatch *>(this));
         }
-        self_u.end();
-        Release();
     }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override

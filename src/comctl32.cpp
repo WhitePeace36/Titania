@@ -456,7 +456,7 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         size_t txt_off = 8u, type_off = is64 ? 48u : 36u, flt_off = is64 ? 56u : 40u;
         if (!tt_mem_writable(hdr, nm_sz)) return 0;
         uint8_t *pitem = nullptr;
-        memcpy(&pitem, (uint8_t *)hdr + pitem_off, sizeof pitem);
+        if (!tt_probe_peek_copy(&pitem, (uint8_t *)hdr + pitem_off, sizeof pitem)) return 0;
         struct HdnUndo {
             char *atxt = nullptr, *aftxt = nullptr;
             uint8_t *ptxt = nullptr, *pfilt = nullptr;
@@ -472,31 +472,36 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         HdnUndo *u = new (std::nothrow) HdnUndo();
         if (!u) return 0;
         tt::UnwindUndo undo(u, HdnUndo::unwind);
-        if (pitem && tt_mem_writable(pitem, hdi_min)) {
-            UINT mask = tt_rd32_le(pitem);
+        uint8_t hdi_snap[64] = {};
+        if (pitem && tt_mem_writable(pitem, hdi_min) && tt_probe_peek_copy(hdi_snap, pitem, hdi_min)) {
+            UINT mask = tt_rd32_le(hdi_snap);
             WCHAR *txt_p = nullptr;
-            memcpy(&txt_p, pitem + txt_off, sizeof txt_p);
+            memcpy(&txt_p, hdi_snap + txt_off, sizeof txt_p);
             if ((mask & 2u /* HDI_TEXT */) && txt_p) {
-                u->ptxt = pitem + txt_off;
-                u->orig_txt = txt_p;
-                u->atxt = pager_guest_dup_a(pager_w2a(u->orig_txt));
-                if (u->atxt) memcpy(u->ptxt, &u->atxt, sizeof u->atxt);
+                u->atxt = pager_guest_dup_a(pager_w2a(txt_p));
+                if (u->atxt && tt_probe_poke_copy(pitem + txt_off, &u->atxt, sizeof u->atxt)) {
+                    u->ptxt = pitem + txt_off;
+                    u->orig_txt = txt_p;
+                }
             }
             if ((mask & 0x100u /* HDI_FILTER */) && tt_mem_writable(pitem, hdi_flt_sz) &&
-                ((tt_rd32_le(pitem + type_off) & 0x8003u) == 0)) {
-                memcpy(&u->pfilt, pitem + flt_off, sizeof u->pfilt);
-                if (u->pfilt && tt_mem_writable(u->pfilt, is64 ? 16u : 8u)) {
-                    WCHAR *ft_p = nullptr;
-                    memcpy(&ft_p, u->pfilt, sizeof ft_p);
-                    if (ft_p) {
+                tt_probe_peek_copy(hdi_snap + hdi_min, pitem + hdi_min, hdi_flt_sz - hdi_min) &&
+                ((tt_rd32_le(hdi_snap + type_off) & 0x8003u) == 0)) {
+                uint8_t *filt_p = nullptr;
+                memcpy(&filt_p, hdi_snap + flt_off, sizeof filt_p);
+                WCHAR *ft_p = nullptr;
+                if (filt_p && tt_mem_writable(filt_p, is64 ? 16u : 8u) &&
+                    tt_probe_peek_copy(&ft_p, filt_p, sizeof ft_p) && ft_p) {
+                    u->aftxt = pager_guest_dup_a(pager_w2a(ft_p));
+                    if (u->aftxt && tt_probe_poke_copy(filt_p, &u->aftxt, sizeof u->aftxt)) {
+                        u->pfilt = filt_p;
                         u->orig_ftxt = ft_p;
-                        u->aftxt = pager_guest_dup_a(pager_w2a(u->orig_ftxt));
-                        if (u->aftxt) memcpy(u->pfilt, &u->aftxt, sizeof u->aftxt);
                     }
                 }
             }
         }
-        hdr->code = code + 20u;
+        UINT acode = code + 20u;
+        (void)tt_probe_poke_copy(&hdr->code, &acode, sizeof acode);
         LRESULT res = pSm(parent, 0x004E, wp, (LPARAM)hdr);
         undo.end();
         if (u->orig_txt) (void)tt_poke_copy(u->ptxt, &u->orig_txt, sizeof u->orig_txt);

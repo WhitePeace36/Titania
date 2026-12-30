@@ -1885,8 +1885,7 @@ public:
         GUID gr{};
         memcpy(&gr, pr, sizeof(GUID));
         if (items_.size() == 1 && items_[0] && tt_probe_com_iface(items_[0], 3, true)) {
-            AddRef();
-            tt::UnwindUndo undo_self(this, [](void *x) { static_cast<ShellItemArrayImpl *>(x)->Release(); });
+            tt::SelfPin<ShellItemArrayImpl> self_pin(this);
             IShellItem2_s32 *si2 = nullptr;
             HRESULT hr = E_NOINTERFACE;
             GUID iid_si2 = IID_IShellItem2_s32;
@@ -1894,8 +1893,6 @@ public:
             if (hr >= 0 && si2) {
                 if (!tt_probe_com_iface(si2, 9, true)) {
                     tt::com_release_safe(si2);
-                    undo_self.end();
-                    Release();
                     return E_FAIL;
                 }
                 {
@@ -1904,12 +1901,8 @@ public:
                     undo_si2.end();
                 }
                 tt::com_release_safe(si2);
-                undo_self.end();
-                Release();
                 return hr;
             }
-            undo_self.end();
-            Release();
         }
         auto fn = TT_BUILTIN_FN("propsys", PSCreateMemoryPropertyStore, HRESULT, const GUID *, void **);
         return fn ? fn(&gr, ppv) : E_FAIL;

@@ -4195,7 +4195,7 @@ struct dev_ino_hash {
 };
 
 struct tree_search_state {
-    struct Frame { std::string unix_dir, win_dir; int depth; };
+    struct Frame { std::string unix_dir, win_dir; bool is_root; };
     std::string root, inp, unix_root, pattern, found_win_path;
     std::unordered_set<std::pair<uint64_t, uint64_t>, dev_ino_hash> visited;
     std::vector<Frame> stack;
@@ -4211,16 +4211,18 @@ struct tree_search_state {
 bool walk_dir_tree(tree_search_state &st)
 {
     st.stack.clear();
-    st.stack.push_back({ st.unix_root, st.root, 0 });
+    if (!tt::try_vec_grow(st.stack, 1)) return false;
+    st.stack.push_back({ st.unix_root, st.root, true });
     while (!st.stack.empty()) {
         st.cur = std::move(st.stack.back());
         st.stack.pop_back();
-        if (st.cur.depth > 64) continue;
         struct stat dst;
-        if ((st.cur.depth == 0 ? stat(st.cur.unix_dir.c_str(), &dst) : lstat(st.cur.unix_dir.c_str(), &dst)) != 0 || !S_ISDIR(dst.st_mode))
+        if ((st.cur.is_root ? stat(st.cur.unix_dir.c_str(), &dst) : lstat(st.cur.unix_dir.c_str(), &dst)) != 0 || !S_ISDIR(dst.st_mode))
             continue;
         std::pair<uint64_t, uint64_t> key = { (uint64_t)dst.st_dev, (uint64_t)dst.st_ino };
-        if (!st.visited.insert(key).second) continue;
+        if (st.visited.find(key) != st.visited.end()) continue;
+        if (!tt::try_hash_insert_probe(st.visited)) return false;
+        st.visited.insert(key);
 
         DIR *d = opendir(st.cur.unix_dir.c_str());
         if (!d) continue;
@@ -4228,6 +4230,7 @@ bool walk_dir_tree(tree_search_state &st)
         struct dirent *de;
         while ((de = readdir(d)) != nullptr) {
             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            if (!tt::try_vec_grow(st.names, st.names.size() + 1)) { closedir(d); return false; }
             st.names.emplace_back(de->d_name);
         }
         closedir(d);
@@ -4248,7 +4251,8 @@ bool walk_dir_tree(tree_search_state &st)
             if (S_ISLNK(cst.st_mode)) continue; /* symlink safety */
             st.wchild = st.win_prefix + st.names[ni];
             if (S_ISDIR(cst.st_mode)) {
-                st.stack.push_back({ std::move(st.uchild), std::move(st.wchild), st.cur.depth + 1 });
+                if (!tt::try_vec_grow(st.stack, st.stack.size() + 1)) return false;
+                st.stack.push_back({ std::move(st.uchild), std::move(st.wchild), false });
             } else if (S_ISREG(cst.st_mode)) {
                 if (wild_match(st.pattern.c_str(), st.names[ni].c_str())) {
                     if (!st.cb || st.cb(st.wchild, st, st.cb_ctx)) {

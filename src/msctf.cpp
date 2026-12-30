@@ -4994,21 +4994,16 @@ public:
         pthread_mutex_unlock(&lock_);
         if (old_sink && tt_probe_com_iface(old_sink.get(), 4, true)) {
             auto *sh = old_sink.detach();
-            AddRef();
+            tt::SelfPin<CompositionImpl> self_pin(this);
             {
-                tt::UnwindUndo self_guard(this, [](void *p) { static_cast<CompositionImpl *>(p)->Release(); });
+                tt::UnwindUndo sink_guard(sh, unref_com_holder<ITfCompositionSink_>);
                 {
-                    tt::UnwindUndo sink_guard(sh, unref_com_holder<ITfCompositionSink_>);
-                    {
-                        tt::AppCall app;
-                        sh->ptr->OnCompositionTerminated(ec, this);
-                    }
-                    sink_guard.end();
+                    tt::AppCall app;
+                    sh->ptr->OnCompositionTerminated(ec, this);
                 }
-                unref_com_holder<ITfCompositionSink_>(sh);
-                self_guard.end();
+                sink_guard.end();
             }
-            Release();
+            unref_com_holder<ITfCompositionSink_>(sh);
         }
         old_sink.reset();
     }
@@ -5035,23 +5030,17 @@ public:
             if (old_sink && tt_probe_com_iface(old_sink.get(), 4, true)) {
                 auto *sh = old_sink.detach();
                 tt::UnwindUndo sink_guard(sh, unref_com_holder<ITfCompositionSink_>);
-                AddRef();
-                tt::UnwindUndo self_guard(this, [](void *p) { static_cast<CompositionImpl *>(p)->Release(); });
                 {
+                    tt::SelfPin<CompositionImpl> self_pin(this);
                     tt::AppCall app;
                     sh->ptr->OnCompositionTerminated(ec, this);
                 }
-                self_guard.end();
-                Release();
                 sink_guard.end();
                 unref_com_holder<ITfCompositionSink_>(sh);
             }
             if (prev_ctx) {
-                AddRef();
-                tt::UnwindUndo self_guard(this, [](void *p) { static_cast<CompositionImpl *>(p)->Release(); });
+                tt::SelfPin<CompositionImpl> self_pin(this);
                 prev_ctx->notify_owner_end_comp(this);
-                self_guard.end();
-                Release();
             }
         }
         ctx_guard.end();
@@ -6385,22 +6374,22 @@ HRESULT WINAPI ContextImpl::CreateRangeBackup(TfEditCookie ec, ITfRange_ *pRange
     *ppBackup = nullptr;
     if (!is_valid_cookie(ec)) return TF_E_NOLOCK_;
     if (!pRange || !tt_probe_com_iface(pRange, 5, true)) return E_INVALIDARG;
-    AddRef();
-    tt::UnwindUndo self_guard(this, [](void *p) { static_cast<ContextImpl *>(p)->Release(); });
-    LONG s = 0, e = 0;
-    if (!range_get_acp_bounds(pRange, &s, &e)) { self_guard.end(); Release(); return E_INVALIDARG; }
-    WCHAR buf[256] = {};
-    ULONG got = 0;
+    RangeBackupImpl *bk = nullptr;
     {
-        tt::AppCall app;
-        pRange->GetText(ec, 0, buf, 255, &got);
+        tt::SelfPin<ContextImpl> self_pin(this);
+        LONG s = 0, e = 0;
+        if (!range_get_acp_bounds(pRange, &s, &e)) return E_INVALIDARG;
+        WCHAR buf[256] = {};
+        ULONG got = 0;
+        {
+            tt::AppCall app;
+            pRange->GetText(ec, 0, buf, 255, &got);
+        }
+        if (got > 255) got = 255;
+        std::u16string txt((const char16_t *)buf, got);
+        ComBox<ITfRange_> rbox = retain_com(pRange, 5);
+        bk = new (std::nothrow) RangeBackupImpl(this, std::move(rbox), s, e, std::move(txt));
     }
-    if (got > 255) got = 255;
-    std::u16string txt((const char16_t *)buf, got);
-    ComBox<ITfRange_> rbox = retain_com(pRange, 5);
-    auto *bk = new (std::nothrow) RangeBackupImpl(this, std::move(rbox), s, e, std::move(txt));
-    self_guard.end();
-    Release();
     if (!bk) return E_OUTOFMEMORY;
     ITfRangeBackup_ *out_bk = bk;
     if (!ctf_poke(ppBackup, out_bk)) { bk->Release(); return E_POINTER; }
@@ -6462,29 +6451,24 @@ HRESULT WINAPI RangeImpl::GetText(TfEditCookie ec, DWORD dwFlags, WCHAR *pchText
     if (!ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
     if (!tt_probe_com_slots(acp.get(), {10}, true)) return E_FAIL;
     auto *ah = acp.detach();
-    AddRef();
+    tt::SelfPin<RangeImpl> self_pin(this);
     ULONG ret = 0;
     LONG next_acp = start_;
     HRESULT hr = E_FAIL;
     {
-        tt::UnwindUndo self_guard(this, [](void *p) { static_cast<RangeImpl *>(p)->Release(); });
+        tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
         {
-            tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
-            {
-                tt::AppCall app;
-                hr = ah->ptr->GetText(start_, end_, pchText, cchMax, &ret, nullptr, 0, nullptr, &next_acp);
-            }
-            acp_guard.end();
+            tt::AppCall app;
+            hr = ah->ptr->GetText(start_, end_, pchText, cchMax, &ret, nullptr, 0, nullptr, &next_acp);
         }
-        unref_com_holder<ITextStoreACP_>(ah);
-        if (hr >= 0) {
-            if ((dwFlags & 1u /* TF_TF_MOVESTART */) && next_acp >= start_)
-                start_ = next_acp <= end_ ? next_acp : end_;
-            if (!ctf_poke(pcch, ret)) hr = E_POINTER;
-        }
-        self_guard.end();
+        acp_guard.end();
     }
-    Release();
+    unref_com_holder<ITextStoreACP_>(ah);
+    if (hr >= 0) {
+        if ((dwFlags & 1u /* TF_TF_MOVESTART */) && next_acp >= start_)
+            start_ = next_acp <= end_ ? next_acp : end_;
+        if (!ctf_poke(pcch, ret)) hr = E_POINTER;
+    }
     return hr;
 }
 
@@ -6513,24 +6497,19 @@ HRESULT WINAPI RangeImpl::SetText(TfEditCookie ec, DWORD dwFlags, const WCHAR *p
     if (!ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
     if (!tt_probe_com_slots(acp.get(), {11}, true)) return E_FAIL;
     auto *ah = acp.detach();
-    AddRef();
+    tt::SelfPin<RangeImpl> self_pin(this);
     TS_TEXTCHANGE_ tc{ start_, end_, ne };
     HRESULT hr = E_FAIL;
     {
-        tt::UnwindUndo self_guard(this, [](void *p) { static_cast<RangeImpl *>(p)->Release(); });
+        tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
         {
-            tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
-            {
-                tt::AppCall app;
-                hr = ah->ptr->SetText(dwFlags & 1u /* TS_ST_CORRECTION */, start_, end_, pchText, ucch, &tc);
-            }
-            acp_guard.end();
+            tt::AppCall app;
+            hr = ah->ptr->SetText(dwFlags & 1u /* TS_ST_CORRECTION */, start_, end_, pchText, ucch, &tc);
         }
-        unref_com_holder<ITextStoreACP_>(ah);
-        if (hr >= 0) end_ = tc.acpNewEnd >= start_ ? tc.acpNewEnd : start_;
-        self_guard.end();
+        acp_guard.end();
     }
-    Release();
+    unref_com_holder<ITextStoreACP_>(ah);
+    if (hr >= 0) end_ = tc.acpNewEnd >= start_ ? tc.acpNewEnd : start_;
     return hr;
 }
 
@@ -6847,24 +6826,19 @@ HRESULT WINAPI RangeImpl::InsertEmbedded(TfEditCookie ec, DWORD dwFlags, void *p
     ComBox<ITextStoreACP_> acp = ctx_->retain_text_store();
     if (!acp || !tt_probe_com_iface(acp.get(), 16, true)) return E_FAIL;
     auto *ah = acp.detach();
-    AddRef();
+    tt::SelfPin<RangeImpl> self_pin(this);
     TS_TEXTCHANGE_ tc{};
     HRESULT hr = E_FAIL;
     {
-        tt::UnwindUndo self_guard(this, [](void *p) { static_cast<RangeImpl *>(p)->Release(); });
+        tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
         {
-            tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
-            {
-                tt::AppCall app;
-                hr = ah->ptr->InsertEmbedded(dwFlags, start_, end_, pDataObject, &tc);
-            }
-            acp_guard.end();
+            tt::AppCall app;
+            hr = ah->ptr->InsertEmbedded(dwFlags, start_, end_, pDataObject, &tc);
         }
-        unref_com_holder<ITextStoreACP_>(ah);
-        if (hr >= 0) end_ = tc.acpNewEnd;
-        self_guard.end();
+        acp_guard.end();
     }
-    Release();
+    unref_com_holder<ITextStoreACP_>(ah);
+    if (hr >= 0) end_ = tc.acpNewEnd;
     return hr;
 }
 HRESULT WINAPI RangeImpl::GetContext(ITfContext_ **ppContext)

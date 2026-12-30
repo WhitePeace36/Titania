@@ -2022,29 +2022,28 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
             if (plSkipLen && !tt_mem_writable(plSkipLen, sizeof *plSkipLen)) return E_POINTER;
             if (!pSrcMLStr || lSrcPos < 0 || cMinColumns < 0 || cMaxColumns <= 0) return E_INVALIDARG;
             if (!tt_probe_com_slots(pSrcMLStr, { 0, 1, 2 })) return E_INVALIDARG;
-            o->AddRef();
-            tt::UnwindUndo self_u(o, [](void *p) { static_cast<MultiLanguageObj *>(p)->Release(); }, false);
+            tt::SelfPin<MultiLanguageObj> self_pin(o);
             IMLangStringWStr *sw = nullptr;
             HRESULT hr;
             { GUID giid = IID_IMLangStringWStr; asm volatile("" : "+m"(giid)); tt::AppCall app; hr = pSrcMLStr->QueryInterface(giid, (void **)&sw); }
-            if (hr < 0 || !sw) { self_u.end(); o->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
+            if (hr < 0 || !sw) return hr < 0 ? hr : E_NOINTERFACE;
             tt::UnwindUndo sw_u(sw, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
-            if (!tt_probe_com_slots(sw, { 9 })) { sw_u.end(); tt::com_release_safe(sw); self_u.end(); o->Release(); return E_INVALIDARG; }
+            if (!tt_probe_com_slots(sw, { 9 })) { sw_u.end(); tt::com_release_safe(sw); return E_INVALIDARG; }
             LONG need = 0;
             { tt::AppCall app; hr = sw->GetWStr(lSrcPos, lSrcLen, nullptr, 0, &need, nullptr); }
-            if (hr < 0 || need < 0) { sw_u.end(); tt::com_release_safe(sw); self_u.end(); o->Release(); return hr < 0 ? hr : E_FAIL; }
+            if (hr < 0 || need < 0) { sw_u.end(); tt::com_release_safe(sw); return hr < 0 ? hr : E_FAIL; }
             auto *buf = new (std::nothrow) mlang_buf<WCHAR>();
-            if (!buf) { sw_u.end(); tt::com_release_safe(sw); self_u.end(); o->Release(); return E_OUTOFMEMORY; }
+            if (!buf) { sw_u.end(); tt::com_release_safe(sw); return E_OUTOFMEMORY; }
             tt::UnwindUndo buf_u(buf, [](void *p) { delete static_cast<mlang_buf<WCHAR> *>(p); }, false);
             if (need > 0) {
                 if (!buf->resize((size_t)need)) {
-                    buf_u.end(); delete buf; sw_u.end(); tt::com_release_safe(sw); self_u.end(); o->Release();
+                    buf_u.end(); delete buf; sw_u.end(); tt::com_release_safe(sw);
                     return E_OUTOFMEMORY;
                 }
                 LONG got = 0;
                 { tt::AppCall app; hr = sw->GetWStr(lSrcPos, lSrcLen, buf->data(), need, &got, nullptr); }
                 if (hr < 0) {
-                    buf_u.end(); delete buf; sw_u.end(); tt::com_release_safe(sw); self_u.end(); o->Release();
+                    buf_u.end(); delete buf; sw_u.end(); tt::com_release_safe(sw);
                     return hr;
                 }
                 if (got < 0) got = 0;
@@ -2062,8 +2061,6 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
             hr = BreakLineW(loc, need ? buf->data() : &kEmpty, need, cMaxColumns, &line_len, &skip_len);
             buf_u.end();
             delete buf;
-            self_u.end();
-            o->Release();
             if (hr < 0) return hr;
             if (cMinColumns > 0 && line_len < cMinColumns && need >= cMinColumns) {
                 line_len = need < cMaxColumns ? need : cMaxColumns;
@@ -2338,16 +2335,13 @@ public:
         if (!tt_mem_writable(pnScores, sizeof *pnScores) || !tt_mem_writable(lpEncoding, sizeof *lpEncoding))
             return E_POINTER;
         if (*pnScores <= 0) return E_INVALIDARG;
-        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<MultiLanguageObj *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<MultiLanguageObj> self_pin(this);
         tt::TryBuf buf;
         HRESULT hr = tt_istream_read_all(pstmIn, buf, 65536u);
         if (hr >= 0) {
             int sz = (int)buf.size();
             hr = DetectInputCodepage(dwFlag, dwPrefWinCodePage, const_cast<char *>(buf.data()), &sz, lpEncoding, pnScores);
         }
-        self_undo.end();
-        Release();
         return hr;
     }
 
@@ -2498,8 +2492,7 @@ public:
         if (*pnDetectedCodePages == 0) return E_INVALIDARG;
         auto *raw = new (std::nothrow) tt::TryBuf();
         if (!raw) return E_OUTOFMEMORY;
-        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<MultiLanguageObj *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<MultiLanguageObj> self_pin(this);
         tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         /* Only call Read/Seek on pStrIn (Win11/guest streams may not implement Stat/AddRef/Release). */
         uint64_t orig_pos = 0;
@@ -2525,8 +2518,6 @@ public:
         }
         raw_undo.end();
         delete raw;
-        self_undo.end();
-        Release();
         return hr;
     }
 };

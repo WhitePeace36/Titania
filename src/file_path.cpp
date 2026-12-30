@@ -19,6 +19,7 @@
 #include "util/host_move.h"
 #include "util/keep_errno.h"
 #include "util/nosuspend.h"
+#include "util/readlink_str.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
 #include "util/volume.h"
@@ -1889,21 +1890,37 @@ static BOOL u8_SetCurrentDirectory(LPCSTR p)
     int err = errno;
     BOOL r = FALSE;
     if (fd >= 0 || (u && (err == EMFILE || err == ENFILE))) {
-        /* Bug: two threads left GetCurrentDirectory with the folder of one and relative names with that of the other; one that was
-         * suspended or ended in between did, too. The last caller wins for both; each publishes what is current then. */
-        tt::NoSuspend whole;
+        /* Bug: two threads left GetCurrentDirectory with the folder of one and relative names with that of the other;
+         * serialize fchdir/chdir + tt_cwd_set under set_cwd_lock, precomputing cw/host off-lock without NoSuspend. */
+        std::string cw = full;
+        if ((!strncmp(cw.c_str(), "\\\\?\\", 4) || !strncmp(cw.c_str(), "\\\\.\\", 4)) &&
+            cw.size() >= 6 && isalpha((unsigned char)cw[4]) && cw[5] == ':')
+            cw.erase(0, 4);
+        bool has_drive_cw = (cw.size() >= 2 && cw[1] == ':');
+        if (has_drive_cw) while (cw.size() > 3 && cw.back() == '\\') cw.pop_back();
+        std::string host_pre;
+        bool have_host = false;
+        if (fd >= 0 && has_drive_cw) {
+            char fd_link[64];
+            snprintf(fd_link, sizeof fd_link, "/proc/self/fd/%d", fd);
+            if (tt_readlink_str(fd_link, host_pre) && !host_pre.empty() && host_pre[0] == '/' &&
+                (host_pre.size() < 10 || host_pre.compare(host_pre.size() - 10, 10, " (deleted)") != 0))
+                have_host = true;
+        }
         {
             tt::ScopedLock l(set_cwd_lock);
             r = (fd >= 0 ? fchdir(fd) : chdir(u)) == 0;
             err = errno;
-            if (r) {
-                std::string cw = full;
-                if ((!strncmp(cw.c_str(), "\\\\?\\", 4) || !strncmp(cw.c_str(), "\\\\.\\", 4)) &&
-                    cw.size() >= 6 && isalpha((unsigned char)cw[4]) && cw[5] == ':')
-                    cw.erase(0, 4);
-                if (cw.size() >= 2 && cw[1] == ':') {
-                    while (cw.size() > 3 && cw.back() == '\\') cw.pop_back();
-                    if (char *host = getcwd(nullptr, 0)) { tt_cwd_set(cw.c_str(), host); free(host); }   /* also the same directory in another case (Win11 26100) */
+            if (r && has_drive_cw) {
+                if (have_host) {
+                    tt_cwd_set(cw.c_str(), host_pre.c_str());   /* also the same directory in another case (Win11 26100) */
+                } else {
+                    char host_sbo[4096];
+                    if (getcwd(host_sbo, sizeof host_sbo)) {
+                        tt_cwd_set(cw.c_str(), host_sbo);
+                    } else if (errno == ERANGE) {
+                        if (char *host = getcwd(nullptr, 0)) { tt_cwd_set(cw.c_str(), host); free(host); }
+                    }
                 }
             }
         }

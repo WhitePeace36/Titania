@@ -419,7 +419,7 @@ template <class T> IDCompFilterEffect *make_filter(Core *c)
     return o;
 }
 
-HRESULT core_filter_effect(Core *c, FilterKind kind, void **out)
+HRESULT WINAPI core_filter_effect(Core *c, FilterKind kind, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;

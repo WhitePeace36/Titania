@@ -25,6 +25,7 @@
 #include "com_server.h"
 #include "joystick.h"
 #include "util/code_ptr.h"
+#include "util/com_box.h"
 #include "util/crc32.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
@@ -1498,11 +1499,10 @@ public:
         if (!cb || !tt_code_callable((const void *)cb)) return DIERR_INVALIDPARAM;
         tt::GuestScratch<DIDEVICEOBJECTINSTANCE_T<C>> o;
         if (!o) return DIERR_OUTOFMEMORY;
-        this->AddRef();
-        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<DeviceT<C> *>(p)->Release(); });
+        tt::SelfPin<DeviceT<C>> self_pin(this);
         tt::UnwindUndo o_undo(o.heap ? (void *)o.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         auto *snapshot = new (std::nothrow) std::vector<dobj>();
-        if (!snapshot) { o_undo.end(); self_undo.end(); this->Release(); return DIERR_OUTOFMEMORY; }
+        if (!snapshot) { o_undo.end(); return DIERR_OUTOFMEMORY; }
         tt::UnwindUndo snap_undo(snapshot, [](void *p) { delete static_cast<std::vector<dobj> *>(p); });
         pthread_mutex_lock(&v_->lock); *snapshot = v_->objs; pthread_mutex_unlock(&v_->lock);
         HRESULT hr = DI_OK;
@@ -1522,8 +1522,6 @@ public:
         snap_undo.end();
         delete snapshot;
         o_undo.end();
-        self_undo.end();
-        this->Release();
         return hr;
     }
     /* property header validation and object lookup; returns the object index, -1 for the device, or an error via hr */
@@ -3567,8 +3565,7 @@ template <class C> HRESULT WINAPI DeviceT<C>::EnumEffects(enum_effects_cb<C> cb,
     if (!v_->d.ff) return DI_OK;
     tt::GuestScratch<DIEFFECTINFO_T<C>> info;
     if (!info) return DIERR_OUTOFMEMORY;
-    this->AddRef();
-    tt::UnwindUndo self_undo(this, [](void *p) { static_cast<DeviceT<C> *>(p)->Release(); });
+    tt::SelfPin<DeviceT<C>> self_pin(this);
     tt::UnwindUndo info_undo(info.heap ? (void *)info.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     DWORD want = type & 0xFF;
     HRESULT hr = DI_OK;
@@ -3582,8 +3579,6 @@ template <class C> HRESULT WINAPI DeviceT<C>::EnumEffects(enum_effects_cb<C> cb,
         if (cont == DIENUM_STOP) break;
     }
     info_undo.end();
-    self_undo.end();
-    this->Release();
     return hr;
 }
 template <class C> HRESULT WINAPI DeviceT<C>::GetEffectInfo(DIEFFECTINFO_T<C> *info, const GUID *g)
@@ -3781,11 +3776,10 @@ public:
         ensure_joy_listener();
         tt::GuestScratch<DIDEVICEINSTANCE_T<C>> inst;
         if (!inst) return DIERR_OUTOFMEMORY;
-        this->AddRef();
-        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<DInputBase *>(p)->Release(); });
+        tt::SelfPin<DInputBase> self_pin(this);
         tt::UnwindUndo inst_undo(inst.heap ? (void *)inst.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         auto *all = new (std::nothrow) std::vector<dev_desc>(all_devices());
-        if (!all) { inst_undo.end(); self_undo.end(); this->Release(); return DIERR_OUTOFMEMORY; }
+        if (!all) { inst_undo.end(); return DIERR_OUTOFMEMORY; }
         tt::UnwindUndo all_undo(all, [](void *p) { delete static_cast<std::vector<dev_desc> *>(p); });
         HRESULT hr = DI_OK;
         for (const dev_desc &d : *all) {
@@ -3801,8 +3795,6 @@ public:
         all_undo.end();
         delete all;
         inst_undo.end();
-        self_undo.end();
-        this->Release();
         return hr;
     }
     HRESULT device_status(const GUID *g)

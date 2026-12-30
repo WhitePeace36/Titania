@@ -2024,15 +2024,14 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
                         while (!__atomic_compare_exchange_n(&retired_conn_unwinds, &h, u, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
                         tt_retire_drain_mark(&g_ldap_conn_drain_hook);
                     }, true);
-                    ConnectUnwind *cu = nullptr;
-                    {
-                        tt::NoSuspend ns;
-                        cu = new (std::nothrow) ConnectUnwind{ s, self, connecting.outer, fd };
-                        if (cu) conn_undo.held(cu);
-                    }
+                    ConnectUnwind *cu = new (std::nothrow) ConnectUnwind{ s, self, connecting.outer, fd };
                     if (!cu) {
                         close(fd);
                         continue;
+                    }
+                    {
+                        tt::NoSuspend ns;
+                        conn_undo.held(cu);
                     }
                     ULONG tls_rc = session_tls_handshake_fd(fd, s, server_cert_cb, client_cert_cb, cst->h,
                                                             (int)std::max<int64_t>(rem, 1000),
@@ -2040,8 +2039,8 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
                     {
                         tt::NoSuspend ns;
                         conn_undo.end();
-                        delete cu;
                     }
+                    delete cu;
                     if (tls_rc != LDAP_SUCCESS) {
                         close(fd);
                         continue;

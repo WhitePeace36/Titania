@@ -2387,12 +2387,12 @@ enum FilterKind {
     F_TABLE_TRANSFER, F_COMPOSITE, F_BLEND, F_ARITHMETIC_COMPOSITE,
     F_AFFINE_TRANSFORM_2D
 };
-HRESULT core_animation(Core *c, void **out);
+HRESULT WINAPI core_animation(Core *c, void **out);
 std::shared_ptr<const Curve> curve_of(void *animation, Core *c);
-HRESULT core_effect_group(Core *c, void **out);
-HRESULT core_filter_effect(Core *c, FilterKind kind, void **out);
-HRESULT core_xform(Core *c, XKind kind, bool d3, void **out);
-HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out);
+HRESULT WINAPI core_effect_group(Core *c, void **out);
+HRESULT WINAPI core_filter_effect(Core *c, FilterKind kind, void **out);
+HRESULT WINAPI core_xform(Core *c, XKind kind, bool d3, void **out);
+HRESULT WINAPI core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out);
 
 #define TT_DEV2_COMMON \
     ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&core->refs, 1, __ATOMIC_ACQ_REL); } \
@@ -3877,58 +3877,86 @@ void sample(const Scene &s, Node &n, const Source &o, int64_t t)
     n.opacity = unit(o.opacity.at(t)) * unit(o.fade.at(t));
     for (int i = 0; i < 12; i++) n.clip[i] = i < 4 ? std::max(-8388608.0f, std::min(8388608.0f, o.clip[i].at(t))) : std::max(0.0f, o.clip[i].at(t));   /* (FLT_MAX as "no limit" would overflow) */
 }
-/* the tree under v as it is now (under the lock); id: this snapshot's number (Xform); false on OOM */
-bool snapshot(Scene &s, Visual *v, int parent, uint64_t id, Begin &begin, int depth,
-              std::vector<Visual *> &vis_order)
+/* the tree under root as it is now (under the lock); id: this snapshot's number (Xform); false on OOM */
+bool snapshot(Scene &s, Visual *root, uint64_t id, Begin &begin, std::vector<Visual *> &vis_order)
 {
-    if (depth > 256) return true;
-    Node n = {};
-    Source o = {};
-    o.node = (int)s.nodes.size();
-    n.parent = parent;
-    n.transform_parent = -1;
-    n.visible = v->visible;
-    n.has_clip = v->has_clip || v->clipobj;
-    n.content = v->content; n.content_sc = v->content_sc; n.content_handle = v->content_handle; n.content_sh = v->content_sh;
-    bool moves = false;
-    auto take = [&](Val &to, Val &from) { if (from.c) { from.start(begin.get()); moves = true; } to = from; };
-    take(o.ox, v->ox); take(o.oy, v->oy); take(o.opacity, v->opacity);
-    if (v->group) take(o.fade, v->group->opacity);
-    else o.fade.v = 1;
-    const Node *up = parent >= 0 ? &s.nodes[(size_t)parent] : NULL;
-    n.multiply = v->opacity_mode < 0 ? up && up->multiply : v->opacity_mode == 1;
-    n.hide_back = v->backface < 0 ? up && up->hide_back : v->backface == 1;
-    if (v->clipobj) for (int i = 0; i < 12; i++) take(o.clip[i], v->clipobj->v[i]);
-    else for (int i = 0; i < 4; i++) o.clip[i].v = (&v->clip.l)[i];
-    Xform *x[3] = { v->xf, v->group ? v->group->xf : v->effect, v->xf3 };
-    o.t[0].m = matrix44(v->m); o.t[1].m = ident44; o.t[2].m = v->m3;
-    for (int i = 0; i < 3; i++) {
-        o.t[i].xform = -1;
-        if (x[i]) {
-            o.t[i].m = x[i]->matrix(id);
-            if (x[i]->moves) {
-                int fi = x[i]->freeze(s.xforms, id, begin);
-                if (fi < 0) return false;
-                o.t[i].xform = fi;
-                moves = true;
+    struct Frame { Visual *v; int parent; };
+    Frame sbo[64];
+    std::vector<Frame> heap;
+    size_t sp = 0;
+    sbo[sp++] = { root, -1 };
+    while (sp > 0) {
+        Frame cur = (sp <= 64 && heap.empty()) ? sbo[--sp] : heap[--sp];
+        Visual *v = cur.v;
+        int parent = cur.parent;
+        Node n = {};
+        Source o = {};
+        o.node = (int)s.nodes.size();
+        n.parent = parent;
+        n.transform_parent = -1;
+        n.visible = v->visible;
+        n.has_clip = v->has_clip || v->clipobj;
+        n.content = v->content; n.content_sc = v->content_sc; n.content_handle = v->content_handle; n.content_sh = v->content_sh;
+        bool moves = false;
+        auto take = [&](Val &to, Val &from) { if (from.c) { from.start(begin.get()); moves = true; } to = from; };
+        take(o.ox, v->ox); take(o.oy, v->oy); take(o.opacity, v->opacity);
+        if (v->group) take(o.fade, v->group->opacity);
+        else o.fade.v = 1;
+        const Node *up = parent >= 0 ? &s.nodes[(size_t)parent] : NULL;
+        n.multiply = v->opacity_mode < 0 ? up && up->multiply : v->opacity_mode == 1;
+        n.hide_back = v->backface < 0 ? up && up->hide_back : v->backface == 1;
+        if (v->clipobj) for (int i = 0; i < 12; i++) take(o.clip[i], v->clipobj->v[i]);
+        else for (int i = 0; i < 4; i++) o.clip[i].v = (&v->clip.l)[i];
+        Xform *x[3] = { v->xf, v->group ? v->group->xf : v->effect, v->xf3 };
+        o.t[0].m = matrix44(v->m); o.t[1].m = ident44; o.t[2].m = v->m3;
+        for (int i = 0; i < 3; i++) {
+            o.t[i].xform = -1;
+            if (x[i]) {
+                o.t[i].m = x[i]->matrix(id);
+                if (x[i]->moves) {
+                    int fi = x[i]->freeze(s.xforms, id, begin);
+                    if (fi < 0) return false;
+                    o.t[i].xform = fi;
+                    moves = true;
+                }
+            }
+            bool is_ident = o.t[i].xform < 0;
+            for (int r = 0; is_ident && r < 4; r++)
+                for (int c = 0; c < 4; c++)
+                    if (!(o.t[i].m.m[r][c] == ident44.m[r][c])) { is_ident = false; break; }
+            o.t[i].ident = is_ident;
+        }
+        const size_t nkids = v->kids.size();
+        size_t need_sp = 0;
+        if (__builtin_add_overflow(sp, nkids, &need_sp)) return false;
+        if ((moves && !tt::try_vec_grow(s.sources, s.sources.size() + 1)) ||
+            !tt::try_vec_grow(s.nodes, s.nodes.size() + 1) ||
+            !tt::try_vec_grow(vis_order, vis_order.size() + 1))
+            return false;
+        if (nkids && (!heap.empty() || need_sp > 64)) {
+            if (heap.empty()) {
+                if (!tt::try_vec_grow(heap, need_sp)) return false;
+                heap.assign(sbo, sbo + sp);
+            } else if (!tt::try_vec_grow(heap, need_sp)) {
+                return false;
             }
         }
-        bool is_ident = o.t[i].xform < 0;
-        for (int r = 0; is_ident && r < 4; r++)
-            for (int c = 0; c < 4; c++)
-                if (!(o.t[i].m.m[r][c] == ident44.m[r][c])) { is_ident = false; break; }
-        o.t[i].ident = is_ident;
+        if (n.content) n.content->AddRef();
+        if (moves) { s.sources.push_back(o); s.next = begin.get(); }
+        else sample(s, n, o, 0);
+        s.nodes.push_back(n);
+        vis_order.push_back(v);
+        for (size_t i = nkids; i-- > 0;) {
+            Frame f = { v->kids[i], o.node };
+            if (!heap.empty()) {
+                if (sp < heap.size()) heap[sp] = f;
+                else heap.push_back(f);
+                sp++;
+            } else {
+                sbo[sp++] = f;
+            }
+        }
     }
-    if ((moves && !tt::try_vec_grow(s.sources, s.sources.size() + 1)) ||
-        !tt::try_vec_grow(s.nodes, s.nodes.size() + 1) ||
-        !tt::try_vec_grow(vis_order, vis_order.size() + 1))
-        return false;
-    if (n.content) n.content->AddRef();
-    if (moves) { s.sources.push_back(o); s.next = begin.get(); }
-    else sample(s, n, o, 0);
-    s.nodes.push_back(n);
-    vis_order.push_back(v);
-    for (Visual *k : v->kids) if (!snapshot(s, k, o.node, id, begin, depth + 1, vis_order)) return false;
     return true;
 }
 void resolve_transform_parents(Scene &s, const std::vector<Visual *> &vis_order)
@@ -5602,7 +5630,7 @@ HRESULT WINAPI TT_NOSP core_commit(Core *c)
                 t->commit_vis_order.clear();
                 bool snap_ok = true;
                 if (t->root) {
-                    snap_ok = snapshot(s, t->root, -1, ++snapshots, begin, 0, t->commit_vis_order);
+                    snap_ok = snapshot(s, t->root, ++snapshots, begin, t->commit_vis_order);
                     if (snap_ok) resolve_transform_parents(s, t->commit_vis_order);
                     t->commit_vis_order.clear();
                 }

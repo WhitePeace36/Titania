@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unordered_set>
 
 namespace cli_wsh {
 
@@ -146,10 +147,32 @@ static bool unwrap_wsh_var(const VARIANT *src, VARIANT &out)
     tt_VariantInit(&out);
     VARIANT cur;
     if (!src || !tt_probe_peek_copy(&cur, src, sizeof(VARIANT))) return false;
-    for (int depth = 0; cur.vt == (VT_VARIANT | VT_BYREF); depth++) {
-        if (depth >= 8 || !cur.pvarVal) return false;
+    const void *seen_sbo[16];
+    size_t seen_n = 0;
+    seen_sbo[seen_n++] = src;
+    std::unordered_set<const void *> seen_heap;
+    while (cur.vt == (VT_VARIANT | VT_BYREF)) {
+        const void *next = cur.pvarVal;
+        if (!next) return false;
+        if (seen_heap.empty()) {
+            for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == next) return false;
+            if (seen_n < 16) {
+                seen_sbo[seen_n++] = next;
+            } else {
+                for (size_t i = 0; i < seen_n; i++) {
+                    if (!tt::try_hash_insert_probe(seen_heap)) return false;
+                    seen_heap.insert(seen_sbo[i]);
+                }
+                if (!tt::try_hash_insert_probe(seen_heap)) return false;
+                seen_heap.insert(next);
+            }
+        } else {
+            if (seen_heap.find(next) != seen_heap.end()) return false;
+            if (!tt::try_hash_insert_probe(seen_heap)) return false;
+            seen_heap.insert(next);
+        }
         VARIANT inner;
-        if (!tt_probe_peek_copy(&inner, cur.pvarVal, sizeof(VARIANT))) return false;
+        if (!tt_probe_peek_copy(&inner, next, sizeof(VARIANT))) return false;
         cur = inner;
     }
     if (!(cur.vt & VT_BYREF)) {

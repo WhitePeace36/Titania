@@ -36,6 +36,7 @@
 #include <linux/ethtool.h>
 #include <linux/sockios.h>
 #include <map>
+#include <unordered_set>
 #include <algorithm>
 #include <cpuid.h>
 #include <strings.h>
@@ -199,23 +200,29 @@ static std::string mi_unescape(const std::string &f)
         else o += f[i];
     return o;
 }
-static std::string disk_of_block(std::string name, int depth)
+static std::string disk_of_block(std::string name)
 {
-    if (name.empty() || depth > 8) return name;
-    std::string cls = "/sys/class/block/" + name;
-    struct stat st;
-    if (!stat(host_path((cls + "/partition").c_str()).c_str(), &st)) {   /* a partition: its disk is the parent directory */
-        char *rp = realpath(host_path(cls.c_str()).c_str(), nullptr);
-        std::string r = rp ? rp : ""; free(rp);
-        size_t e = r.rfind('/'); if (e == std::string::npos) return name;
-        r.resize(e); size_t b = r.rfind('/');
-        return b == std::string::npos ? name : r.substr(b + 1);
-    }
-    if (DIR *d = opendir(host_path((cls + "/slaves").c_str()).c_str())) {   /* device-mapper: the first device below */
+    std::unordered_set<std::string> seen;
+    while (!name.empty()) {
+        if (seen.find(name) != seen.end()) return name;
+        if (!tt::try_hash_insert_probe(seen)) return name;
+        seen.insert(name);
+        std::string cls = "/sys/class/block/" + name;
+        struct stat st;
+        if (!stat(host_path((cls + "/partition").c_str()).c_str(), &st)) {   /* a partition: its disk is the parent directory */
+            char *rp = realpath(host_path(cls.c_str()).c_str(), nullptr);
+            std::string r = rp ? rp : ""; free(rp);
+            size_t e = r.rfind('/'); if (e == std::string::npos) return name;
+            r.resize(e); size_t b = r.rfind('/');
+            return b == std::string::npos ? name : r.substr(b + 1);
+        }
         std::string below;
-        while (dirent *e = readdir(d)) if (e->d_name[0] != '.') { below = e->d_name; break; }
-        closedir(d);
-        if (!below.empty()) return disk_of_block(below, depth + 1);
+        if (DIR *d = opendir(host_path((cls + "/slaves").c_str()).c_str())) {   /* device-mapper: the first device below */
+            while (dirent *e = readdir(d)) if (e->d_name[0] != '.') { below = e->d_name; break; }
+            closedir(d);
+        }
+        if (below.empty()) return name;
+        name = std::move(below);
     }
     return name;
 }
@@ -283,7 +290,7 @@ std::string system_disk()
     static const std::string disk = [] {
         std::string src, type;
         if (!mount_of(real(std::string(tt_prefix ? tt_prefix : "") + "/drive_c"), &src, &type, true)) return std::string();
-        return disk_of_block(block_of_source(src), 0);
+        return disk_of_block(block_of_source(src));
     }();
     return disk;
 }
@@ -405,7 +412,7 @@ int volume_extent(const std::string &unix_path, unsigned long long *start, unsig
     if (!mount_of(real(unix_path), &src, &type, true)) return -1;
     std::string blk = block_of_source(src);
     if (blk.empty()) return -1;
-    std::string disk_name = disk_of_block(blk, 0);
+    std::string disk_name = disk_of_block(blk);
     std::vector<disk> disks = physical_disks();
     int idx = -1;
     for (auto &dk : disks) if (dk.name == disk_name) idx = dk.number;

@@ -62,7 +62,30 @@ typedef LONG (WINAPI *close_t)(HKEY_);
 static void close_key(HKEY_ h) { api<close_t>("advapi32", "RegCloseKey")(h); }
 
 typedef tt_reg_item RegValue;
-struct RegTree { std::vector<RegValue> values; std::vector<std::pair<ustr, RegTree>> subkeys; bool link = false; };
+struct RegTree {
+    std::vector<RegValue> values;
+    std::vector<std::pair<ustr, RegTree>> subkeys;
+    bool link = false;
+    RegTree() = default;
+    RegTree(RegTree &&) noexcept = default;
+    RegTree &operator=(RegTree &&) noexcept = default;
+    RegTree(const RegTree &) = default;
+    RegTree &operator=(const RegTree &) = default;
+    ~RegTree() {
+        if (subkeys.empty()) return;
+        std::vector<std::pair<ustr, RegTree>> work;
+        work.swap(subkeys);
+        while (!work.empty()) {
+            auto cur = std::move(work.back());
+            work.pop_back();
+            for (auto &ch : cur.second.subkeys) {
+                if (!tt::try_vec_grow(work, work.size() + 1)) break;
+                work.push_back(std::move(ch));
+            }
+            cur.second.subkeys.clear();
+        }
+    }
+};
 struct SharedRegTree { std::atomic<uint32_t> refs{1}; RegTree tree; };
 
 class SharedRegTreeRef {
@@ -97,44 +120,91 @@ public:
 /* 0, or why the key or one in it cannot be read (a subkey that others delete meanwhile is no error). Two names led here again and
  * again: one that starts with a NUL (a C string for it is "", the key itself), and a link; the delete does not follow links in the
  * tree either, so the link is kept as one */
-static LONG read_tree(HKEY_ root, const ustr &key, DWORD view, RegTree &t, int depth = 0)
+static LONG read_tree(HKEY_ root, const ustr &root_key, DWORD view, RegTree &root_tree)
 {
-    HKEY_ h = nullptr;
-    std::vector<ustr> names;
-    if (depth > 512) return 1003 /* ERROR_CAN_NOT_COMPLETE: deeper than a registry gets */;
-    LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), depth ? 8 /* REG_OPTION_OPEN_LINK */ : 0, 0x20019 /* KEY_READ */ | view, &h);
-    if (e) return e;
-    e = tt_reg_list_values(h, t.values);
-    for (RegValue &v : t.values) tt_reg_counted_name(&v.name);
-    t.link = tt_reg_key_flags(h, nullptr) & 2;   /* (not by its value: any key may have one of that name and type) */
-    if (!e && !t.link) e = tt_reg_list_keys(h, names);
-    for (size_t i = 0; !e && i < names.size(); i++) {
-        tt_reg_counted_name(&names[i]);
-        t.subkeys.push_back({ names[i], RegTree() });
-        e = read_tree(h, names[i], view, t.subkeys.back().second, depth + 1);
-        if (tt_reg_gone(e)) { t.subkeys.pop_back(); e = 0; }
-    }
-    close_key(h);
-    return e;
-}
-static void write_tree(HKEY_ root, const ustr &key, const RegTree &t, DWORD view)
-{
-    if (t.link) {
-        SysWrite sys_;
-        HKEY_ h = nullptr;
-        LONG e = api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY_ *, DWORD *)>("advapi32", "RegCreateKeyExW")(root, wc(key), 0, nullptr, 2 /* REG_OPTION_CREATE_LINK */, 0xF003F | view, nullptr, &h, nullptr);
-        if (!e) {
-            for (auto &v : t.values) if (LONG r = api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD, const void *, DWORD)>("advapi32", "RegSetValueExW")(h, wc(v.name), 0, v.type, v.data.data(), (DWORD)v.data.size())) e = r;
-            close_key(h);
+    struct Frame { HKEY_ parent; ustr name; RegTree *dst; bool is_root; bool keep_parent; };
+    std::vector<Frame> stack;
+    if (!tt::try_vec_grow(stack, 1)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+    stack.push_back({ root, root_key, &root_tree, true, true });
+    LONG err = 0;
+    while (!stack.empty()) {
+        Frame cur = std::move(stack.back());
+        stack.pop_back();
+        if (err) {
+            if (!cur.keep_parent) close_key(cur.parent);
+            continue;
         }
-        if (e) rb_log("link %s could not be restored", u8(key).c_str());
-        return;
+        HKEY_ h = nullptr;
+        LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(cur.parent, wc(cur.name), cur.is_root ? 0 : 8 /* REG_OPTION_OPEN_LINK */, 0x20019 /* KEY_READ */ | view, &h);
+        if (!cur.keep_parent) close_key(cur.parent);
+        if (e) {
+            if (cur.is_root || !tt_reg_gone(e)) err = e;
+            continue;
+        }
+        e = tt_reg_list_values(h, cur.dst->values);
+        for (RegValue &v : cur.dst->values) tt_reg_counted_name(&v.name);
+        cur.dst->link = (tt_reg_key_flags(h, nullptr) & 2) != 0;   /* (not by its value: any key may have one of that name and type) */
+        std::vector<ustr> names;
+        if (!e && !cur.dst->link) e = tt_reg_list_keys(h, names);
+        if (e) {
+            close_key(h);
+            if (cur.is_root || !tt_reg_gone(e)) err = e;
+            continue;
+        }
+        if (names.empty()) {
+            close_key(h);
+            continue;
+        }
+        if (!tt::try_vec_grow(cur.dst->subkeys, names.size()) || !tt::try_vec_grow(stack, stack.size() + names.size())) {
+            close_key(h);
+            err = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+            continue;
+        }
+        cur.dst->subkeys.resize(names.size());
+        for (size_t i = 0; i < names.size(); i++) {
+            tt_reg_counted_name(&names[i]);
+            cur.dst->subkeys[i].first = names[i];
+        }
+        /* Open children lazily against a parent path or reopen per child? Keep h open only for last pushed child?
+         * Instead pass full subkey path relative to root so we never hold >1 HKEY open at deep nesting! */
+        close_key(h);
+        for (size_t i = names.size(); i-- > 0;) {
+            ustr child_path = cur.name.empty() ? cur.dst->subkeys[i].first : (cur.name + u"\\" + cur.dst->subkeys[i].first);
+            stack.push_back({ root, std::move(child_path), &cur.dst->subkeys[i].second, false, true });
+        }
     }
-    if (!reg_set(root, key, ustr(), 0, nullptr, (DWORD)-1, view)) rb_log("key %s could not be restored", u8(key).c_str());
-    for (auto &v : t.values)
-        if (!reg_set(root, key, v.name, v.type, v.data.data(), (DWORD)v.data.size(), view))
-            rb_log("value %s\\%s could not be restored", u8(key).c_str(), u8(v.name).c_str());
-    for (auto &s : t.subkeys) write_tree(root, key + u"\\" + s.first, s.second, view);
+    return err;
+}
+static void write_tree(HKEY_ root, const ustr &root_key, const RegTree &root_tree, DWORD view)
+{
+    struct Frame { ustr key; const RegTree *t; };
+    std::vector<Frame> stack;
+    if (!tt::try_vec_grow(stack, 1)) return;
+    stack.push_back({ root_key, &root_tree });
+    while (!stack.empty()) {
+        Frame cur = std::move(stack.back());
+        stack.pop_back();
+        const RegTree &t = *cur.t;
+        if (t.link) {
+            SysWrite sys_;
+            HKEY_ h = nullptr;
+            LONG e = api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY_ *, DWORD *)>("advapi32", "RegCreateKeyExW")(root, wc(cur.key), 0, nullptr, 2 /* REG_OPTION_CREATE_LINK */, 0xF003F | view, nullptr, &h, nullptr);
+            if (!e) {
+                for (auto &v : t.values) if (LONG r = api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD, const void *, DWORD)>("advapi32", "RegSetValueExW")(h, wc(v.name), 0, v.type, v.data.data(), (DWORD)v.data.size())) e = r;
+                close_key(h);
+            }
+            if (e) rb_log("link %s could not be restored", u8(cur.key).c_str());
+            continue;
+        }
+        if (!reg_set(root, cur.key, ustr(), 0, nullptr, (DWORD)-1, view)) rb_log("key %s could not be restored", u8(cur.key).c_str());
+        for (auto &v : t.values)
+            if (!reg_set(root, cur.key, v.name, v.type, v.data.data(), (DWORD)v.data.size(), view))
+                rb_log("value %s\\%s could not be restored", u8(cur.key).c_str(), u8(v.name).c_str());
+        if (!t.subkeys.empty() && tt::try_vec_grow(stack, stack.size() + t.subkeys.size())) {
+            for (size_t i = t.subkeys.size(); i-- > 0;)
+                stack.push_back({ cur.key + u"\\" + t.subkeys[i].first, &t.subkeys[i].second });
+        }
+    }
 }
 static void delete_key_if_empty(HKEY_ root, const ustr &key, DWORD view)
 {
@@ -168,19 +238,29 @@ static void mu_bytes(std::vector<uint8_t> &b, const void *d, size_t n)
     if (n) b.insert(b.end(), (const uint8_t *)d, (const uint8_t *)d + n);
 }
 static void mu_ustr(std::vector<uint8_t> &b, const ustr &s) { mu_bytes(b, s.data(), s.size() * 2); }
-static void mu_tree(std::vector<uint8_t> &b, const RegTree &t)
+static void mu_tree(std::vector<uint8_t> &b, const RegTree &root)
 {
-    b.push_back(t.link ? 1 : 0);
-    mu_u32(b, (uint32_t)t.values.size());
-    for (const auto &v : t.values) {
-        mu_ustr(b, v.name);
-        mu_u32(b, v.type);
-        mu_bytes(b, v.data.data(), v.data.size());
-    }
-    mu_u32(b, (uint32_t)t.subkeys.size());
-    for (const auto &s : t.subkeys) {
-        mu_ustr(b, s.first);
-        mu_tree(b, s.second);
+    struct Frame { const ustr *name; const RegTree *t; };
+    std::vector<Frame> stack;
+    if (!tt::try_vec_grow(stack, 1)) return;
+    stack.push_back({ nullptr, &root });
+    while (!stack.empty()) {
+        Frame cur = stack.back();
+        stack.pop_back();
+        if (cur.name) mu_ustr(b, *cur.name);
+        const RegTree &t = *cur.t;
+        b.push_back(t.link ? 1 : 0);
+        mu_u32(b, (uint32_t)t.values.size());
+        for (const auto &v : t.values) {
+            mu_ustr(b, v.name);
+            mu_u32(b, v.type);
+            mu_bytes(b, v.data.data(), v.data.size());
+        }
+        mu_u32(b, (uint32_t)t.subkeys.size());
+        if (!t.subkeys.empty() && tt::try_vec_grow(stack, stack.size() + t.subkeys.size())) {
+            for (size_t i = t.subkeys.size(); i-- > 0;)
+                stack.push_back({ &t.subkeys[i].first, &t.subkeys[i].second });
+        }
     }
 }
 
@@ -704,24 +784,35 @@ struct MuReader {
         pos += sz;
         return true;
     }
-    bool tree(RegTree &t, int depth = 0) {
-        if (depth > 512) return false;
-        uint8_t lnk = 0; uint32_t nv = 0, ns = 0;
-        if (!u8(lnk) || !u32(nv) || nv > (n - pos) / 12) return false;
-        t.link = lnk != 0;
-        t.values.clear();
-        for (uint32_t i = 0; i < nv; i++) {
-            RegValue v;
-            if (!u16s(v.name) || !u32(v.type) || !bytes(v.data)) return false;
-            t.values.push_back(std::move(v));
-        }
-        if (!u32(ns) || ns > (n - pos) / 13) return false;
-        t.subkeys.clear();
-        for (uint32_t i = 0; i < ns; i++) {
-            ustr sub;
-            RegTree child;
-            if (!u16s(sub) || !tree(child, depth + 1)) return false;
-            t.subkeys.emplace_back(std::move(sub), std::move(child));
+    bool tree(RegTree &root) {
+        struct Frame { std::pair<ustr, RegTree> *slot; RegTree *node; };
+        std::vector<Frame> stack;
+        if (!tt::try_vec_grow(stack, 1)) return false;
+        stack.push_back({ nullptr, &root });
+        while (!stack.empty()) {
+            Frame cur = stack.back();
+            stack.pop_back();
+            if (cur.slot && !u16s(cur.slot->first)) return false;
+            RegTree &t = *cur.node;
+            uint8_t lnk = 0; uint32_t nv = 0, ns = 0;
+            if (!u8(lnk) || !u32(nv) || nv > (n - pos) / 12) return false;
+            t.link = lnk != 0;
+            t.values.clear();
+            if (nv && !tt::try_vec_grow(t.values, nv)) return false;
+            for (uint32_t i = 0; i < nv; i++) {
+                RegValue v;
+                if (!u16s(v.name) || !u32(v.type) || !bytes(v.data)) return false;
+                t.values.push_back(std::move(v));
+            }
+            if (!u32(ns) || ns > (n - pos) / 13) return false;
+            t.subkeys.clear();
+            if (ns) {
+                if (!tt::try_vec_grow(t.subkeys, ns) || !tt::try_vec_grow(stack, stack.size() + ns))
+                    return false;
+                t.subkeys.resize(ns);
+                for (uint32_t i = ns; i-- > 0;)
+                    stack.push_back({ &t.subkeys[i], &t.subkeys[i].second });
+            }
         }
         return true;
     }

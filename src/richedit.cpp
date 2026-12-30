@@ -5811,8 +5811,7 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
         auto *disp = static_cast<tt_tom::IDispatch_ *>(inst);
         auto *gk = (GUID *)tt_heap_alloc(sizeof(GUID), true);
         if (!gk) return E_OUTOFMEMORY;
-        AddRef();
-        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<TomTypeInfo *>(p)->Release(); });
+        tt::SelfPin<TomTypeInfo> self_pin(this);
         HRESULT hr = E_FAIL;
         {
             tt::UnwindUndo gk_undo(gk, tt_heap_free);
@@ -5820,8 +5819,6 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
             hr = disp->Invoke(memid, *gk, 0, flags, dp, res, ei, argerr);
         }
         tt_heap_free(gk);
-        self_undo.end();
-        Release();
         return hr;
     }
     HRESULT WINAPI GetDocumentation(LONG memid, WCHAR **a, WCHAR **b, DWORD *c, WCHAR **d) override

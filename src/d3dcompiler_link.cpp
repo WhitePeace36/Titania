@@ -2394,9 +2394,9 @@ struct Module final : tt::LiveCom<Module, ID3D11Module_> {
 
 /* ---- Patch SHDR/SHEX resource operands and RDEF BindPoints according to ModuleInstance bindings ---- */
 bool patch_sm4_operand(uint32_t *dw, uint32_t &p, uint32_t end, uint32_t &inst_tok, bool has_ext_inst_tok,
-                       const SlotBindings &inst, int depth, std::string &err)
+                       const SlotBindings &inst, std::string &err)
 {
-    if (depth > 4 || p >= end) { err = "error: malformed shader operand\n"; return false; }
+    if (p >= end || tt_stack_ends(65536)) { err = "error: malformed shader operand\n"; return false; }
     uint32_t op_pos = p;
     uint32_t op = dw[p++];
     uint32_t num_comps = op & 3u;
@@ -2472,7 +2472,7 @@ bool patch_sm4_operand(uint32_t *dw, uint32_t &p, uint32_t end, uint32_t &inst_t
                 err = "error: cannot apply non-zero constant buffer offset to dynamically indexed cbuffer operand\n";
                 return false;
             }
-            if (!patch_sm4_operand(dw, p, end, inst_tok, has_ext_inst_tok, inst, depth + 1, err)) return false;
+            if (!patch_sm4_operand(dw, p, end, inst_tok, has_ext_inst_tok, inst, err)) return false;
         } else if (rep == 3 /* IMM32+REL */) {
             if (p >= end) { err = "error: truncated IMM32+REL index\n"; return false; }
             if (d == 0) {
@@ -2482,7 +2482,7 @@ bool patch_sm4_operand(uint32_t *dw, uint32_t &p, uint32_t end, uint32_t &inst_t
                 dw[p] += cb_off_vec4;
             }
             p++;
-            if (!patch_sm4_operand(dw, p, end, inst_tok, has_ext_inst_tok, inst, depth + 1, err)) return false;
+            if (!patch_sm4_operand(dw, p, end, inst_tok, has_ext_inst_tok, inst, err)) return false;
         } else if (rep == 4 /* IMM64+REL */) {
             if (end - p < 2) { err = "error: truncated IMM64+REL index\n"; return false; }
             if (d == 1 && op_type == 8 && cb_off_vec4) {
@@ -2490,7 +2490,7 @@ bool patch_sm4_operand(uint32_t *dw, uint32_t &p, uint32_t end, uint32_t &inst_t
                 return false;
             }
             p += 2;
-            if (!patch_sm4_operand(dw, p, end, inst_tok, has_ext_inst_tok, inst, depth + 1, err)) return false;
+            if (!patch_sm4_operand(dw, p, end, inst_tok, has_ext_inst_tok, inst, err)) return false;
         } else {
             err = "error: unsupported operand index representation\n";
             return false;
@@ -2589,7 +2589,7 @@ bool patch_shdr_bindings(std::vector<unsigned char> &shdr_buf, const SlotBinding
         } else if (!is_sm4_non_exec_opcode(opcode)) {
             uint32_t end = pos + len;
             while (p < end) {
-                if (!patch_sm4_operand(dw.data(), p, end, dw[pos], has_ext_inst_tok, inst, 0, err)) return false;
+                if (!patch_sm4_operand(dw.data(), p, end, dw[pos], has_ext_inst_tok, inst, err)) return false;
             }
         }
         pos += len;
@@ -2680,9 +2680,9 @@ static uint32_t sm4_dst_count(uint32_t opc)
     return (opc == 0x26 || opc == 0x4d || opc == 0x4e || opc == 0x51 || opc == 0x71 || opc == 0x82 || opc == 0x83) ? 2u : 1u;
 }
 
-static bool sm4_skip_operand(const uint32_t *dw, uint32_t &p, uint32_t end, int depth = 0)
+static bool sm4_skip_operand(const uint32_t *dw, uint32_t &p, uint32_t end)
 {
-    if (depth > 4 || p >= end) return false;
+    if (p >= end || tt_stack_ends(65536)) return false;
     uint32_t op = dw[p++];
     uint32_t num_comps = op & 3u;
     uint32_t op_type = (op >> 12) & 0xFFu;
@@ -2708,9 +2708,9 @@ static bool sm4_skip_operand(const uint32_t *dw, uint32_t &p, uint32_t end, int 
         uint32_t rep = (op >> (22 + d * 3)) & 7u;
         if (rep == 0) { if (p >= end) return false; p++; }
         else if (rep == 1) { if (end - p < 2) return false; p += 2; }
-        else if (rep == 2) { if (!sm4_skip_operand(dw, p, end, depth + 1)) return false; }
-        else if (rep == 3) { if (p >= end) return false; p++; if (!sm4_skip_operand(dw, p, end, depth + 1)) return false; }
-        else if (rep == 4) { if (end - p < 2) return false; p += 2; if (!sm4_skip_operand(dw, p, end, depth + 1)) return false; }
+        else if (rep == 2) { if (!sm4_skip_operand(dw, p, end)) return false; }
+        else if (rep == 3) { if (p >= end) return false; p++; if (!sm4_skip_operand(dw, p, end)) return false; }
+        else if (rep == 4) { if (end - p < 2) return false; p += 2; if (!sm4_skip_operand(dw, p, end)) return false; }
         else return false;
     }
     return true;

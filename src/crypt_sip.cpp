@@ -18,6 +18,7 @@
 #include "util/peek_len.h"
 #include "util/reg_list.h"
 #include "util/reg_set.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <cstring>
@@ -147,23 +148,32 @@ struct SipCacheEntry {
 pthread_mutex_t sip_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<SipCacheEntry> *g_sip_cache;
 
-/* Thread-local re-entrancy guard for custom SIP delegation (catches relay-trampoline self-recursion too) */
-__thread int tls_sip_depth = 0;
-constexpr int MAX_SIP_DEPTH = 4;
+/* Thread-local cycle & stack guard for custom SIP delegation (catches relay-trampoline self-recursion too) */
+struct SipFrame {
+    const void *op;
+    GUID_ guid;
+    SipFrame *prev;
+};
+__thread SipFrame *tls_sip_head = nullptr;
 struct SipDepthGuard {
     tt::UnwindUndo undo;
+    SipFrame frame;
     bool ok;
-    static void restore(void *v) { tls_sip_depth = (int)(intptr_t)v; }
-    __attribute__((always_inline)) SipDepthGuard()
-        : undo([]() { return (void *)(intptr_t)tls_sip_depth; }, restore),
-          ok(tls_sip_depth < MAX_SIP_DEPTH)
+    static void restore(void *v) { tls_sip_head = static_cast<SipFrame *>(v); }
+    __attribute__((always_inline)) SipDepthGuard(const void *op, const GUID_ &g)
+        : undo([]() -> void * { return tls_sip_head; }, restore),
+          frame{ op, g, tls_sip_head },
+          ok(!tt_stack_ends(65536))
     {
-        if (ok) tls_sip_depth++;
+        for (SipFrame *f = tls_sip_head; ok && f; f = f->prev) {
+            if (f->op == op && guid_eq(f->guid, g)) ok = false;
+        }
+        if (ok) tls_sip_head = &frame;
         else undo.end();
     }
     __attribute__((always_inline)) ~SipDepthGuard()
     {
-        if (ok) { undo.back(); tls_sip_depth--; }
+        if (ok) { undo.back(); tls_sip_head = frame.prev; }
     }
     SipDepthGuard(const SipDepthGuard &) = delete;
     SipDepthGuard &operator=(const SipDepthGuard &) = delete;
@@ -919,7 +929,7 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     /* Custom SIP provider delegation (avoid recursing into our own builtin) */
     GUID_ subj{};
     if (sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj) && !is_builtin_sip(subj)) {
-        SipDepthGuard guard;
+        SipDepthGuard guard((const void *)tt_CryptSIPGetSignedDataMsg, subj);
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(&subj, 0, &d) && d.pfGet && tt_code_callable((const void *)d.pfGet) &&
@@ -1043,7 +1053,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     GUID_ subj{};
     bool has_subj = sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj);
     if (has_subj && !is_builtin_sip(subj)) {
-        SipDepthGuard guard;
+        SipDepthGuard guard((const void *)tt_CryptSIPPutSignedDataMsg, subj);
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(&subj, 0, &d) && d.pfPut && tt_code_callable((const void *)d.pfPut) &&
@@ -1162,7 +1172,7 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
 
     GUID_ subj{};
     if (sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj) && !is_builtin_sip(subj)) {
-        SipDepthGuard guard;
+        SipDepthGuard guard((const void *)tt_CryptSIPRemoveSignedDataMsg, subj);
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(&subj, 0, &d) && d.pfRemove && tt_code_callable((const void *)d.pfRemove) &&
@@ -1231,7 +1241,7 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
 
     GUID_ subj{};
     if (sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj) && !is_builtin_sip(subj)) {
-        SipDepthGuard guard;
+        SipDepthGuard guard((const void *)tt_CryptSIPCreateIndirectData, subj);
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(&subj, 0, &d) && d.pfCreate && tt_code_callable((const void *)d.pfCreate) &&
@@ -1341,7 +1351,7 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
 
     GUID_ subj{};
     if (sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj) && !is_builtin_sip(subj)) {
-        SipDepthGuard guard;
+        SipDepthGuard guard((const void *)tt_CryptSIPVerifyIndirectData, subj);
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(&subj, 0, &d) && d.pfVerify && tt_code_callable((const void *)d.pfVerify) &&
@@ -1426,7 +1436,7 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
         if (!temp_mod) mod_undo.end();
         if (custom_caps && tt_code_callable((const void *)custom_caps) &&
             tt_builtin_thunk_target((const void *)custom_caps) != (const void *)tt_CryptSIPGetCaps) {
-            SipDepthGuard guard;
+            SipDepthGuard guard((const void *)tt_CryptSIPGetCaps, subj);
             if (!guard.ok) {
                 if (temp_mod) { mod_undo.end(); free_temp(temp_mod); }
                 return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
@@ -1525,7 +1535,7 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
         if (!temp_mod) mod_undo.end();
         if (custom_sealed && tt_code_callable((const void *)custom_sealed) &&
             tt_builtin_thunk_target((const void *)custom_sealed) != (const void *)tt_CryptSIPGetSealedDigest) {
-            SipDepthGuard guard;
+            SipDepthGuard guard((const void *)tt_CryptSIPGetSealedDigest, subj);
             if (!guard.ok) {
                 if (temp_mod) { mod_undo.end(); free_temp(temp_mod); }
                 return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);

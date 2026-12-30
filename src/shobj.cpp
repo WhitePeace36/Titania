@@ -902,53 +902,57 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
     *out = { -1, -1, 0, 0, 0, false };
     std::vector<BYTE> init_sd;
     bool have_sd = create && sa && tt_sa_build_sd_for_type(TT_OBJ_MAPPING, 0, sa, &init_sd);
-    NoSuspend region;
     const std::string dir = ns_dir();   /* checked once for the call */
-    std::string path = ns_path("s.", name, dir);
+    const std::string path = ns_path("s.", name, dir);
+    const std::string opath = ns_path("o.", name, dir);
     bool fresh;
     int lost = 0, gone = 0;
 again:
-    int fd = ns_open(path, create, &fresh, err, section_ready);
-    if (fd < 0 && *err == ERROR_FILE_NOT_FOUND && ns_held(ns_path("o.", name, dir))) *err = ERROR_INVALID_HANDLE;   /* another type's name */
-    if (fd < 0) return false;
-    if (fresh) {
-        if (ns_held(ns_path("o.", name, dir))) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_HANDLE; return false; }
-        struct own_data { int fd = -1; ~own_data() { if (fd >= 0) close(fd); } } own;
-        if (file_fd < 0 && size && (!section_in_dir(fd, size, prot) || (have_sd && !tt_sd_xattr_put(fd, init_sd)))) {
-            /* no room in this directory, no xattrs, or none this long: a record, whose tail has room for the descriptor, and the
-             * data in a file of its own, which the others reach as they reach a user's file */
-            own.fd = memfd_create("titania-mapping", MFD_CLOEXEC | ((prot & 0xFFu) >= 0x20u ? MFD_EXEC : MFD_NOEXEC_SEAL));
-            if (own.fd < 0 && errno == EINVAL) own.fd = memfd_create("titania-mapping", MFD_CLOEXEC);
-            if (own.fd < 0 || size > (uint64_t)INT64_MAX || tt_ftruncate_eintr(own.fd, (off_t)size) || tt_ftruncate_eintr(fd, 0)) { ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-            file_fd = own.fd;
-        }
-        if (file_fd < 0) {
-            if (!size) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_PARAMETER; return false; }
-            DWORD p = prot;
-            fsetxattr(fd, PROT_XATTR, &p, sizeof p, 0);   /* (no xattrs there: openers take PAGE_EXECUTE_READWRITE) */
+    int fd = -1;
+    {
+        NoSuspend region;
+        fd = ns_open(path, create, &fresh, err, section_ready);
+        if (fd < 0 && *err == ERROR_FILE_NOT_FOUND && ns_held(opath)) *err = ERROR_INVALID_HANDLE;   /* another type's name */
+        if (fd < 0) return false;
+        if (fresh) {
+            if (ns_held(opath)) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_HANDLE; return false; }
+            struct own_data { int fd = -1; ~own_data() { if (fd >= 0) close(fd); } } own;
+            if (file_fd < 0 && size && (!section_in_dir(fd, size, prot) || (have_sd && !tt_sd_xattr_put(fd, init_sd)))) {
+                /* no room in this directory, no xattrs, or none this long: a record, whose tail has room for the descriptor, and the
+                 * data in a file of its own, which the others reach as they reach a user's file */
+                own.fd = memfd_create("titania-mapping", MFD_CLOEXEC | ((prot & 0xFFu) >= 0x20u ? MFD_EXEC : MFD_NOEXEC_SEAL));
+                if (own.fd < 0 && errno == EINVAL) own.fd = memfd_create("titania-mapping", MFD_CLOEXEC);
+                if (own.fd < 0 || size > (uint64_t)INT64_MAX || tt_ftruncate_eintr(own.fd, (off_t)size) || tt_ftruncate_eintr(fd, 0)) { ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+                file_fd = own.fd;
+            }
+            if (file_fd < 0) {
+                if (!size) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_PARAMETER; return false; }
+                DWORD p = prot;
+                fsetxattr(fd, PROT_XATTR, &p, sizeof p, 0);   /* (no xattrs there: openers take PAGE_EXECUTE_READWRITE) */
+                tt_flock_eintr_blocked(fd, LOCK_SH);
+                out->fd = fd; out->size = size; out->prot = prot;
+                return true;
+            }
+            struct stat st;
+            int data = fcntl(file_fd, F_DUPFD_CLOEXEC, 0);
+            /* the record's mode before its size (section_ready: a 0640 file is ready only with its magic, written last) */
+            bool nomem = data < 0 || fstat(data, &st);
+            if (nomem || fchmod(fd, FSEC_MODE)) { if (data >= 0) close(data); ns_discard(fd, path); close(fd); *err = nomem ? ERROR_NOT_ENOUGH_MEMORY : ERROR_ACCESS_DENIED; return false; }
+            void *m = !tt_fd_fill(fd, PAGE_SIZE_) ? MAP_FAILED : mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (m == MAP_FAILED) { close(data); ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+            /* test hook (TITANIA_TEST_HOOKS=1): the creator of "TitaniaDieFsecInit" dies before the record's magic, after
+             * 500 ms in which openers block on its lock (tests/shared.c test_file_section_holders) */
+            if (test_hooks() && !strcmp(strip_namespace(name), "TitaniaDieFsecInit")) { usleep(500000); _exit(77); }
+            fsec_page *p = (fsec_page *)m;
+            p->prot = prot; p->size = size; p->dev = (uint64_t)st.st_dev; p->ino = (uint64_t)st.st_ino;
+            if (have_sd && !tt_sd_tail_put(fd, TT_SD_TAIL_OFF, init_sd)) { munmap(m, PAGE_SIZE_); close(data); ns_discard(fd, path); close(fd); *err = 1450; return false; }
+            __atomic_store_n(&p->magic, FSEC_MAGIC, __ATOMIC_RELEASE);
+            munmap(m, PAGE_SIZE_);
+            out->slot = fsec_add(fd, data);
             tt_flock_eintr_blocked(fd, LOCK_SH);
-            out->fd = fd; out->size = size; out->prot = prot;
+            out->fd = data; out->hold = fd; out->size = size; out->prot = prot;
             return true;
         }
-        struct stat st;
-        int data = fcntl(file_fd, F_DUPFD_CLOEXEC, 0);
-        /* the record's mode before its size (section_ready: a 0640 file is ready only with its magic, written last) */
-        bool nomem = data < 0 || fstat(data, &st);
-        if (nomem || fchmod(fd, FSEC_MODE)) { if (data >= 0) close(data); ns_discard(fd, path); close(fd); *err = nomem ? ERROR_NOT_ENOUGH_MEMORY : ERROR_ACCESS_DENIED; return false; }
-        void *m = !tt_fd_fill(fd, PAGE_SIZE_) ? MAP_FAILED : mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (m == MAP_FAILED) { close(data); ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-        /* test hook (TITANIA_TEST_HOOKS=1): the creator of "TitaniaDieFsecInit" dies before the record's magic, after
-         * 500 ms in which openers block on its lock (tests/shared.c test_file_section_holders) */
-        if (test_hooks() && !strcmp(strip_namespace(name), "TitaniaDieFsecInit")) { usleep(500000); _exit(77); }
-        fsec_page *p = (fsec_page *)m;
-        p->prot = prot; p->size = size; p->dev = (uint64_t)st.st_dev; p->ino = (uint64_t)st.st_ino;
-        if (have_sd && !tt_sd_tail_put(fd, TT_SD_TAIL_OFF, init_sd)) { munmap(m, PAGE_SIZE_); close(data); ns_discard(fd, path); close(fd); *err = 1450; return false; }
-        __atomic_store_n(&p->magic, FSEC_MAGIC, __ATOMIC_RELEASE);
-        munmap(m, PAGE_SIZE_);
-        out->slot = fsec_add(fd, data);
-        tt_flock_eintr_blocked(fd, LOCK_SH);
-        out->fd = data; out->hold = fd; out->size = size; out->prot = prot;
-        return true;
     }
     out->existed = true;
     if (!is_fsec(fd)) {   /* pagefile-backed */

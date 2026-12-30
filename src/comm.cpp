@@ -997,20 +997,17 @@ static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, b
         }
         return TRUE;
     }
+    comm_op *op = new (std::nothrow) comm_op{ write ? OP_WRITE : OP_READ, nullptr, (uint8_t *)buf, n };
+    if (!op) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    op->issuer = tt_issuer();
+    op->apc = apc;
+    op->apc_th = apc_th;
     tt::UnwindUndo op_u(nullptr, comm_op_pre_unwind, true);
-    comm_op *op = nullptr;
     {
         tt::NoStop ns;
-        op = new (std::nothrow) comm_op{ write ? OP_WRITE : OP_READ, nullptr, (uint8_t *)buf, n };
-        if (op) {
-            op->issuer = tt_issuer();
-            op->track_issuer();
-            op->apc = apc;
-            op->apc_th = apc_th;
-            op_u.held(op);
-        }
+        op->track_issuer();
+        op_u.held(op);
     }
-    if (!op) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     pthread_mutex_lock(&c->m);
     COMMTIMEOUTS_ to = c->to;
     pthread_mutex_unlock(&c->m);
@@ -1329,19 +1326,16 @@ static WINAPI BOOL tt_WaitCommEvent(HANDLE h, DWORD *mask, OVL *ov)
         if (!c->mask || c->wait) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     if (!tt_poke(mask, (DWORD)0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    comm_op *op = new (std::nothrow) comm_op{ OP_WAIT, nullptr, nullptr, 0 };
+    if (!op) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    op->mask_out = mask;
+    op->issuer = tt_issuer();
     tt::UnwindUndo op_u(nullptr, comm_op_pre_unwind, true);
-    comm_op *op = nullptr;
     {
         tt::NoStop ns;
-        op = new (std::nothrow) comm_op{ OP_WAIT, nullptr, nullptr, 0 };
-        if (op) {
-            op->mask_out = mask;
-            op->issuer = tt_issuer();
-            op->track_issuer();
-            op_u.held(op);
-        }
+        op->track_issuer();
+        op_u.held(op);
     }
-    if (!op) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD n;
     return submit(c, op, &n, ov, o->u.file.overlapped, &op_u);
 }

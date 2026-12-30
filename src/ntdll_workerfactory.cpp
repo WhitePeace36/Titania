@@ -578,21 +578,23 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_wait_wf_ms(HANDLE h, void *m
 
     tt_thread *me = tt_current();
     tt::UnwindUndo wait_undo(nullptr, wf_wait_undo, /*at_end=*/true);
-    wf_wait_guard *guard = nullptr;
+    wf_wait_guard *guard = new (std::nothrow) wf_wait_guard{ nullptr, nullptr, nullptr, me->tid, false, nullptr };
+    if (!guard) return ST_NO_MEMORY;
     worker_factory_obj *wf = nullptr;
+    NTSTATUS ref_err = ST_OK;
     {
         tt::NoSuspend ns;
-        guard = new (std::nothrow) wf_wait_guard{ nullptr, nullptr, nullptr, me->tid, false, nullptr };
-        if (!guard) return ST_NO_MEMORY;
-        wait_undo.held(guard);
         tt::Ref ref;
-        if (NTSTATUS err = wf_ref(h, WF_WAIT, ref, &wf)) {
-            wait_undo.end();
-            delete guard;
-            return err;
+        ref_err = wf_ref(h, WF_WAIT, ref, &wf);
+        if (!ref_err) {
+            guard->obj = ref.release();
+            guard->wf = wf;
+            wait_undo.held(guard);
         }
-        guard->obj = ref.release();
-        guard->wf = wf;
+    }
+    if (ref_err) {
+        delete guard;
+        return ref_err;
     }
 
     DWORD wait_ms = INFINITE;

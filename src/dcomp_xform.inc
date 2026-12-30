@@ -49,7 +49,7 @@ struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
     HRESULT WINAPI AddRepeat(double at, double duration) override { return add(Curve::REPEAT, at, duration); }
     HRESULT WINAPI End(double at, float value) override { return add(Curve::END, at, value); }
 };
-HRESULT core_animation(Core *c, void **out)
+HRESULT WINAPI core_animation(Core *c, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
@@ -302,7 +302,7 @@ struct EffectGroup final : Obj<IDCompEffectGroup, DCompKind::EffectGroup> {
         return S_OK;
     }
 };
-HRESULT core_effect_group(Core *c, void **out)
+HRESULT WINAPI core_effect_group(Core *c, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
@@ -327,7 +327,7 @@ template <class T> IDCompTransform *make_xform(Core *c)
     o->publish();
     return o;
 }
-HRESULT core_xform(Core *c, XKind kind, bool d3, void **out)
+HRESULT WINAPI core_xform(Core *c, XKind kind, bool d3, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
@@ -344,7 +344,7 @@ HRESULT core_xform(Core *c, XKind kind, bool d3, void **out)
     *out = x;
     return S_OK;
 }
-HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out)
+HRESULT WINAPI core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     *out = NULL;
