@@ -361,16 +361,16 @@ template <class T>
 struct ComRef {
     T *p = nullptr;
     ComRef() = default;
-    explicit ComRef(T *ptr, bool addref = false) : p(ptr) { if (p && addref && probe_vtable(p, 3)) { tt::AppCall app; p->AddRef(); } }
-    ComRef(const ComRef &o) : p(o.p) { if (p && probe_vtable(p, 3)) { tt::AppCall app; p->AddRef(); } }
+    explicit ComRef(T *ptr, bool addref = false) : p(ptr) { if (p && addref) tt::com_addref_safe(p); }
+    ComRef(const ComRef &o) : p(o.p) { if (p) tt::com_addref_safe(p); }
     ComRef(ComRef &&o) noexcept : p(o.p) { o.p = nullptr; }
     ComRef &operator=(const ComRef &o)
     {
         if (this != &o) {
             T *old = p;
             p = o.p;
-            if (p && probe_vtable(p, 3)) { tt::AppCall app; p->AddRef(); }
-            if (old && probe_vtable(old, 3)) { tt::AppCall app; old->Release(); }
+            if (p) tt::com_addref_safe(p);
+            if (old && !tt_unwind_ending) tt::com_release_safe(old);
         }
         return *this;
     }
@@ -380,17 +380,17 @@ struct ComRef {
             T *old = p;
             p = o.p;
             o.p = nullptr;
-            if (old && probe_vtable(old, 3)) { tt::AppCall app; old->Release(); }
+            if (old && !tt_unwind_ending) tt::com_release_safe(old);
         }
         return *this;
     }
-    ~ComRef() { if (p && probe_vtable(p, 3)) { tt::AppCall app; p->Release(); } }
+    ~ComRef() { T *old = p; p = nullptr; if (old && !tt_unwind_ending) tt::com_release_safe(old); }
     void reset(T *np = nullptr, bool addref = false)
     {
         T *old = p;
         p = np;
-        if (p && addref && probe_vtable(p, 3)) { tt::AppCall app; p->AddRef(); }
-        if (old && probe_vtable(old, 3)) { tt::AppCall app; old->Release(); }
+        if (p && addref) tt::com_addref_safe(p);
+        if (old && !tt_unwind_ending) tt::com_release_safe(old);
     }
     T *detach() { T *r = p; p = nullptr; return r; }
     void swap(ComRef &o) noexcept { std::swap(p, o.p); }

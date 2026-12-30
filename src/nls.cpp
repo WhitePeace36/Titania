@@ -2937,7 +2937,7 @@ static WINAPI __attribute__((noinline, cold)) int get_locale_info_a_slow(DWORD l
     if (an <= 0) return 0;
     if (!n) return an;
     if (n < an) {
-        if (b && n > 0 && tt_mem_writable(b, (size_t)n)) memcpy(b, ap, (size_t)n);
+        if (b && n > 0) (void)tt_poke_copy(b, ap, (size_t)n);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }

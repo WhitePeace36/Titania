@@ -4338,10 +4338,11 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
                     else
                         inner = u"file://" + tail;
                 }
-                if (pcchResult) *pcchResult = (DWORD)(inner.size() + 1);
+                DWORD out_len = (DWORD)(inner.size() + 1u);
+                if (pcchResult && !tt_probe_poke_copy(pcchResult, &out_len, sizeof(out_len))) return E_POINTER;
                 if (!pwzResult || cchResult <= inner.size()) return S_FALSE;
-                if (!tt_probe_write_array(pwzResult, inner.size() + 1u, sizeof(WCHAR))) return E_POINTER;
-                memcpy(pwzResult, inner.c_str(), (inner.size() + 1u) * sizeof(WCHAR));
+                size_t bytes = 0;
+                if (!tt::checked_mul(inner.size() + 1u, sizeof(WCHAR), &bytes) || !tt_probe_poke_copy(pwzResult, inner.c_str(), bytes)) return E_POINTER;
                 return S_OK;
             }
             return INET_E_USE_DEFAULT_PROTOCOLHANDLER_;
@@ -4351,7 +4352,8 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
             std::u16string base, rel;
             if (!sat_read_u16(pwzBaseUrl, base) || !sat_read_u16(pwzRelativeUrl, rel)) return E_INVALIDARG;
             if (!u16_starts_with_ci(base, "mhtml:")) {
-                if (pcchResult) *pcchResult = 0;
+                DWORD zero = 0;
+                if (pcchResult && !tt_probe_poke_copy(pcchResult, &zero, sizeof(zero))) return E_POINTER;
                 return E_FAIL;
             }
             std::u16string base_doc = u"mhtml:" + base.substr(6);
@@ -4368,12 +4370,14 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
                 res = base_doc + u"!x-usc:" + rel;
             }
             if (!pwzResult || cchResult <= res.size()) {
-                if (pcchResult) *pcchResult = 0;
+                DWORD zero = 0;
+                if (pcchResult && !tt_probe_poke_copy(pcchResult, &zero, sizeof(zero))) return E_POINTER;
                 return E_FAIL;
             }
-            if (!tt_probe_write_array(pwzResult, res.size() + 1u, sizeof(WCHAR))) return E_POINTER;
-            memcpy(pwzResult, res.c_str(), (res.size() + 1u) * sizeof(WCHAR));
-            if (pcchResult) *pcchResult = (DWORD)res.size();
+            size_t bytes = 0;
+            if (!tt::checked_mul(res.size() + 1u, sizeof(WCHAR), &bytes) || !tt_probe_poke_copy(pwzResult, res.c_str(), bytes)) return E_POINTER;
+            DWORD out_len = (DWORD)res.size();
+            if (pcchResult && !tt_probe_poke_copy(pcchResult, &out_len, sizeof(out_len))) return E_POINTER;
             return S_OK;
         }
         HRESULT WINAPI CompareUrl(LPCWSTR, LPCWSTR, DWORD) override { return INET_E_USE_DEFAULT_PROTOCOLHANDLER_; }

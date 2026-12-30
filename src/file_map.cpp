@@ -672,10 +672,8 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
         if (tt_nt_create_no_openif) { tt_object_handle_unpin(ex); tt_set_last_error(ERROR_ALREADY_EXISTS); return NULL; }
         DWORD check_acc = from_cfm ? (prot_to_section_access(prot) & ~TT_ACCESS_TRACKED_) : raw_access;
         DWORD granted_sd = 0;
-        if (check_acc) {
-            if (DWORD se = tt_object_access_check(ex, check_acc, false, &granted_sd)) {
-                tt_object_handle_unpin(ex); tt_set_last_error(se); return NULL;
-            }
+        if (DWORD se = tt_object_access_check(ex, check_acc, false, &granted_sd)) {
+            tt_object_handle_unpin(ex); tt_set_last_error(se); return NULL;
         }
         DWORD eff = from_cfm ? prot_to_section_access(ex->u.mapping.prot)
                              : (((raw_access & 0x02000000u) && granted_sd) ? (granted_sd | (raw_access & 0x01000000u) | TT_ACCESS_TRACKED_) : (access | (raw_access & 0x01000000u)));
@@ -693,10 +691,8 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
         if (tt_nt_create_no_openif) { tt_object_handle_unpin(o); tt_set_last_error(ERROR_ALREADY_EXISTS); return NULL; }
         DWORD check_acc = from_cfm ? (prot_to_section_access(prot) & ~TT_ACCESS_TRACKED_) : raw_access;
         DWORD granted_sd = 0;
-        if (check_acc) {
-            if (DWORD se = tt_object_access_check(o, check_acc, false, &granted_sd)) {
-                tt_object_handle_unpin(o); tt_set_last_error(se); return NULL;
-            }
+        if (DWORD se = tt_object_access_check(o, check_acc, false, &granted_sd)) {
+            tt_object_handle_unpin(o); tt_set_last_error(se); return NULL;
         }
         if (!from_cfm && (raw_access & 0x02000000u) && granted_sd) eff = granted_sd | (raw_access & 0x01000000u) | TT_ACCESS_TRACKED_;
     }

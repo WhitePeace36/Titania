@@ -1361,8 +1361,9 @@ static bool sa_take(SAFEARRAY *psa, SaTail *t, bool gone, const void *frame)
     __atomic_store_n(&t->mark_id, (uint64_t)0, __ATOMIC_RELEASE);
     size_t done = __atomic_exchange_n(&t->done, (size_t)0, __ATOMIC_ACQ_REL);
     bool rec_done = gone ? (__atomic_exchange_n(&t->rec_done, 0u, __ATOMIC_ACQ_REL) != 0) : false;
-    if (!gone && done && psa && psa->pvData == pv && tt_mem_writable(pv, done * sizeof(IUnknown *)))
-        memset(pv, 0, done * sizeof(IUnknown *));
+    size_t bytes = 0;
+    if (!gone && done && psa && psa->pvData == pv && tt::checked_mul(done, sizeof(IUnknown *), &bytes))
+        tt_poke_zero(pv, bytes);
     /* Notify m only if it is not below our own frame on this stack and both m->t and its unique 64-bit token still match. */
     const uintptr_t sp = (uintptr_t)frame;
     const uintptr_t hi = TEB_FIELD(uintptr_t, TEB_StackBase);

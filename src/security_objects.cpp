@@ -367,12 +367,14 @@ static const GENERIC_MAPPING_ *kobj_mapping_type(int type, int custom_kind)
         dbg = { 0x20001, 0x20002, 0x120000, 0x1F000F },
         wcp = { 0x20001, 0x20001, 0x20000, 0xF0001 },
         kmt = { 0x20001, 0x20002, 0x120000, 0x1F0003 },
-        wf  = { 0x20004, 0x2002B, 0x120010, 0x1F00FF },
-        part = { 0x20001, 0x20002, 0x20000, 0x1F0003 },
-        evpair = { 0x20000, 0x20000, 0x20000, 0x1F0000 },
+        wf  = { 0x20008, 0x20037, 0x20000, 0xF003F },
+        part = { 0x20001, 0x20002, 0x20000, 0xF0003 },
+        rw_sync = { 0x20001, 0x20002, 0x20000, 0x1F0003 },
+        evpair = { 0x20000, 0x20000, 0x120000, 0x1F0000 },
         prof = { 0x20001, 0x20001, 0x20001, 0xF0001 },
         sess = { 0x20001, 0x20002, 0x20000, 0xF0003 },
-        lpc  = { 0x20001, 0x20001, 0x20001, 0x1F0001 },
+        pact = { 0x20001, 0x20001, 0x20001, 0x1F0001 },
+        lpc  = { 0x20001, 0x10001, 0x0, 0x1F0001 },
         tx   = { tt_ktm::TX_GENERIC_READ, tt_ktm::TX_GENERIC_WRITE, tt_ktm::TX_GENERIC_EXECUTE, tt_ktm::TX_ALL_ACCESS },
         tm   = { tt_ktm::TM_GENERIC_READ, tt_ktm::TM_GENERIC_WRITE, tt_ktm::TM_GENERIC_EXECUTE, tt_ktm::TM_ALL_ACCESS },
         rm   = { tt_ktm::RM_GENERIC_READ, tt_ktm::RM_GENERIC_WRITE, tt_ktm::RM_GENERIC_EXECUTE, tt_ktm::RM_ALL_ACCESS },
@@ -383,18 +385,18 @@ static const GENERIC_MAPPING_ *kobj_mapping_type(int type, int custom_kind)
         switch (custom_kind) {
         case 0x4E544442 /* DBG_OBJ_KIND */: return &dbg;
         case TT_WCP_KIND: return &wcp;
-        case 0x50414354 /* PACT_KIND */: return &lpc;
+        case 0x50414354 /* PACT_KIND */: return &pact;
         case 0x4B4D5453 /* TT_KMT_NT_KIND */: return &kmt;
         case 0x57464143 /* WF_OBJ_KIND */: return &wf;
         case TT_CK_PARTITION:
+        case TT_CK_RESERVE: return &part;
         case TT_CK_PROC_STATE_CHANGE:
         case TT_CK_THR_STATE_CHANGE:
         case TT_CK_CPU_PARTITION:
         case TT_CK_IORING:
-        case TT_CK_RESERVE:
         case TT_CK_POWER_REQ:
         case TT_CK_DCOMP_SURF:
-        case TT_CK_DCOMP_BC: return &part;
+        case TT_CK_DCOMP_BC: return &rw_sync;
         case 0x45565052 /* EVENTPAIR_KIND */: return &evpair;
         case 0x50524F46 /* PROFILE_KIND */: return &prof;
         case 0x53455353 /* SESSION_KIND */: return &sess;
@@ -952,13 +954,14 @@ void tt_self_thr_sd_adopt(const BYTE *data, size_t len)   /* of the calling thre
     for (auto &e : self_thr_sds) if (e.serial == t->serial) { e.sd = std::move(b); return; }
     self_thr_sds.push_back({ t->serial, std::move(b) });
 }
-/* Default unlabeled object (Medium IL 0x2000 or default_label, NO_WRITE_UP) + impersonation-level check. */
+/* Default unlabeled object (Medium IL 0x2000 or default_label, mic_policy) + impersonation & default-DACL checks. */
 static DWORD unlabeled_mic_access_check(const GENERIC_MAPPING_ *m, DWORD desired, DWORD eff, int tok_mode,
-                                        DWORD *granted_out, DWORD default_label = 8192u)
+                                        DWORD *granted_out, DWORD default_label = 8192u, DWORD mic_policy = 1u)
 {
-    TokRef tok((HANDLE)(LONG_PTR)tok_mode);
     const bool max = (desired & 0x02000000u) != 0;
     const DWORD want = eff | (desired & 0x01000000u);
+    if (!want && !max) return ERROR_ACCESS_DENIED;
+    TokRef tok((HANDLE)(LONG_PTR)tok_mode);
     DWORD g = max ? (m->GenericAll | want) : want;
     if (!tok) {
         if (tok_mode != -5) return ERROR_ACCESS_DENIED;
@@ -970,13 +973,46 @@ static DWORD unlabeled_mic_access_check(const GENERIC_MAPPING_ *m, DWORD desired
     if ((desired & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) &&
         ((tok.t->kind & IMP_ANONYMOUS) || !token_priv_enabled(tok.t, 8 /* SeSecurityPrivilege */)))
         return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
-    DWORD level;
+    bool need_dacl = false;
+    DWORD level = 0;
     {
         tt::ScopedLock l(tok->lock);
+        need_dacl = tok->appcontainer || tok->nrestrict > 0 || (tok->kind & IMP_ANONYMOUS) != 0;
         level = (tok->kind & IMP_ANONYMOUS) ? 0u : token_effective_il_locked(tok.t);
     }
+    if (need_dacl) {
+        sid_buf own = user_sid(), grp = none_group_sid();
+        std::vector<BYTE> dd = token_default_dacl(process_token());
+        std::vector<BYTE> md = dd.empty() ? std::vector<BYTE>{} : mapped_acl((const ACL_ *)dd.data(), m);
+        BYTE lsacl[28];
+        sd_view v = {};
+        v.part[0] = own.b;
+        v.part[1] = grp.b;
+        v.part[3] = md.empty() ? NULL : md.data();
+        v.ctrl = 0x0004;
+        if (default_label != 8192u) {
+            memset(lsacl, 0, sizeof lsacl);
+            lsacl[0] = 2; tt_wr16_le(lsacl + 2, 28); tt_wr16_le(lsacl + 4, 1);
+            lsacl[8] = 0x11 /* SYSTEM_MANDATORY_LABEL_ACE_TYPE */;
+            tt_wr16_le(lsacl + 10, 20);
+            tt_wr32_le(lsacl + 12, mic_policy);
+            lsacl[16] = 1; lsacl[17] = 1; lsacl[23] = 16; /* S-1-16-<default_label> */
+            tt_wr32_le(lsacl + 24, default_label);
+            v.part[2] = lsacl;
+            v.ctrl |= 0x0010;
+        }
+        DWORD dg = 0;
+        if (DWORD e = object_access_tok(v, desired, m, &dg, tok_mode)) return e;
+        g = dg;
+        if (default_label == 8192u && mic_policy != 1u && default_label > level) {
+            g &= ~tt_mic_denied(mic_policy, m->GenericRead, m->GenericWrite, m->GenericExecute);
+            if ((want & ~g) || (max && !g)) return ERROR_ACCESS_DENIED;
+        }
+        if (granted_out) *granted_out = g;
+        return 0;
+    }
     if (default_label > level) {
-        g &= ~tt_mic_denied(1u /* NO_WRITE_UP */, m->GenericRead, m->GenericWrite, m->GenericExecute);
+        g &= ~tt_mic_denied(mic_policy, m->GenericRead, m->GenericWrite, m->GenericExecute);
         if ((want & ~g) || (max && !g)) return ERROR_ACCESS_DENIED;
     }
     if (granted_out) *granted_out = g;
@@ -987,15 +1023,6 @@ static DWORD sd_buf_access_check_tok(const std::vector<BYTE> &st, int obj_type, 
                                      DWORD *granted_out, DWORD default_label = 8192u)
 {
     if (granted_out) *granted_out = 0;
-    if (desired & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
-        TokRef t((HANDLE)(LONG_PTR)tok_mode);
-        if (t && token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u /* SecurityImpersonation */)
-            return ERROR_ACCESS_DENIED;
-        if (t && ((t.t->kind & IMP_ANONYMOUS) || !token_priv_enabled(t.t, 8 /* SeSecurityPrivilege */)))
-            return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
-        if (!t && tok_mode != -5)
-            return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
-    }
     const GENERIC_MAPPING_ *m = kobj_mapping_type(obj_type, custom_kind);
     DWORD valid = m->GenericAll;
     if (obj_type == TT_OBJ_MAPPING || obj_type == TT_OBJ_KEY ||
@@ -1009,8 +1036,19 @@ static DWORD sd_buf_access_check_tok(const std::vector<BYTE> &st, int obj_type, 
     if (desired & 0x20000000u) eff |= m->GenericExecute;
     if (desired & 0x10000000u) eff |= m->GenericAll;
     if (eff & ~valid) return ERROR_ACCESS_DENIED;
-    if (st.size() < 20)
-        return unlabeled_mic_access_check(m, desired, eff, tok_mode, granted_out, default_label);
+    if (desired & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
+        TokRef t((HANDLE)(LONG_PTR)tok_mode);
+        if (t && token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u /* SecurityImpersonation */)
+            return ERROR_ACCESS_DENIED;
+        if (t && ((t.t->kind & IMP_ANONYMOUS) || !token_priv_enabled(t.t, 8 /* SeSecurityPrivilege */)))
+            return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+        if (!t && tok_mode != -5)
+            return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+    }
+    if (st.size() < 20) {
+        const DWORD mic_policy = (obj_type == TT_OBJ_PROCESS || obj_type == TT_OBJ_THREAD) ? 3u : 1u;
+        return unlabeled_mic_access_check(m, desired, eff, tok_mode, granted_out, default_label, mic_policy);
+    }
     sd_view v;
     if (!view_sd((const SD_ *)st.data(), st.size(), v)) return ERROR_ACCESS_DENIED;   /* bug: a damaged descriptor allowed everything */
     DWORD granted = 0;
@@ -1108,8 +1146,13 @@ DWORD tt_file_dev_xattr_access_check(int fd, const char *upath, dev_t dev, bool 
     if (granted_out) *granted_out = 0;
     if ((fd < 0 && !upath) || !desired) return 0;
     auto unlabeled = [&]() -> DWORD {
-        if (!tt_access_limited() && !(desired & 0x01000000u)) return 0;
-        DWORD eff = map_generic(desired & ~0x02000000u, &file_mapping);
+        if (desired & ~0xF31FFFFFu) return ERROR_ACCESS_DENIED;
+        DWORD eff = map_generic(desired & ~0x03000000u, &file_mapping);
+        if (eff & ~file_mapping.GenericAll) return ERROR_ACCESS_DENIED;
+        if (!tt_access_limited() && !(desired & 0x01000000u)) {
+            if (granted_out) *granted_out = (desired & 0x02000000u) ? file_mapping.GenericAll : eff;
+            return 0;
+        }
         return unlabeled_mic_access_check(&file_mapping, desired, eff, -6, granted_out);
     };
     if (dev && tt_dev_is_no_xattr(dev)) return unlabeled();

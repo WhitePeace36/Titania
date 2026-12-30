@@ -23246,3 +23246,17 @@ src/d3dkmt.cpp                        ^test_h48_p1_prf01_06_gdi_1440\b
 src/gdiplus_draw.h                    ^test_h48_p1_prf01_06_gdi_1440\b
 src/gdiplus_draw.cpp                  ^test_h48_p1_prf01_06_gdi_1440\b
 tests/test_h48_p1_prf01_06_gdi_1440.c ^test_h48_p1_prf01_06_gdi_1440\b
+
+# test_h48_p0_va_w2_uni1_1440: Bug Hunt 48 P0/P1/P2 H48-VA W2, H48-UNI-01, H48-COM-06, H48-AV-03, H48-PRF-10
+src/security_objects.cpp              ^test_h48_p0_va_w2_uni1_1440\b
+src/file_map.cpp                      ^test_h48_p0_va_w2_uni1_1440\b
+src/services.cpp                      ^test_h48_p0_va_w2_uni1_1440\b
+src/winrt_classes_ext.cpp             ^test_h48_p0_va_w2_uni1_1440\b
+src/p2_web_ifaces.cpp                 ^test_h48_p0_va_w2_uni1_1440\b
+src/windows_storage.cpp               ^test_h48_p0_va_w2_uni1_1440\b
+src/oleaut32.cpp                      ^test_h48_p0_va_w2_uni1_1440\b
+src/nls.cpp                           ^test_h48_p0_va_w2_uni1_1440\b
+src/p4_satellites.cpp                 ^test_h48_p0_va_w2_uni1_1440\b
+src/setupapi_inf.cpp                  ^test_h48_p0_va_w2_uni1_1440\b
+src/actctx.cpp                        ^test_h48_p0_va_w2_uni1_1440\b
+tests/test_h48_p0_va_w2_uni1_1440.c   ^test_h48_p0_va_w2_uni1_1440\b

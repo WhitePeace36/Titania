@@ -1436,7 +1436,7 @@ static HANDLE open_scm(DWORD access)
     DWORD granted = 0;
     std::vector<BYTE> stored = scm_stored_sd();
     if (tt_scm_system || (stored.empty() && tt_caller_rights() == 2))
-        granted = (access & 0x00FFFFFF) | (access & MAX_ALLOWED ? SCM_ALL : 0) | (access & SYS_SEC);
+        granted = (access & SCM_ALL) | (access & MAX_ALLOWED ? SCM_ALL : 0) | (access & SYS_SEC);
     else if (!caller_access(stored.empty() ? sddl_bytes(SCM_SD) : stored, nullptr, scm_mapping, access & (0x00FFFFFF | MAX_ALLOWED | SYS_SEC), &granted)) {
         TT_TRACE("OpenSCManager(%#x): access denied\n", access);
         return NULL;

@@ -136,13 +136,15 @@ static inline act_state &act(void) { return act_cur ? *act_cur : act_own; }
 #define act_teb (act().teb)
 #define TEB_ACT_STACK (*(void **)(tt_teb() + (TT_64 ? 0x2c8 : 0x1a8)))   /* TEB.ActivationContextStackPointer */
 /* after every push and pop: the TEB's view follows act_stack */
-static void act_publish(void)
+__attribute__((always_inline)) static inline void act_publish(void)
 {
-    act_teb.ActiveFrame = act_depth ? act_stack[act_depth - 1].shown : nullptr;
-    act_teb.FrameListCache.Flink = act_teb.FrameListCache.Blink = &act_teb.FrameListCache;
-    TEB_ACT_STACK = &act_teb;
+    act_state &s = act();
+    s.teb.ActiveFrame = s.depth ? s.stack[s.depth - 1].shown : nullptr;
+    s.teb.FrameListCache.Flink = s.teb.FrameListCache.Blink = &s.teb.FrameListCache;
+    TEB_ACT_STACK = &s.teb;
 }
-static void ctx_release(actctx *c);
+static inline void ctx_release(actctx *c);
+[[gnu::noinline, gnu::cold]] static WINAPI bool act_push_grow(act_state *s, actctx *c);
 static constexpr int ACT_COOKIE_TYPE_SHIFT = (int)(sizeof(ULONG_PTR) * 8 - 4);
 static constexpr ULONG_PTR ACT_COOKIE_TYPE_MASK = (ULONG_PTR)0xFu << ACT_COOKIE_TYPE_SHIFT;
 static constexpr ULONG_PTR ACT_COOKIE_TYPE_NORMAL = (ULONG_PTR)1u << ACT_COOKIE_TYPE_SHIFT;
@@ -160,39 +162,11 @@ static const ULONG_PTR act_cookie_prefix = act_cookie_prefix_init();
 static ULONG_PTR next_cookie = 0x100;
 __thread bool tt_actctx_used;   /* false: no context is active on this thread (threadpool.cpp asks at a submit and after a callback) */
 /* pushes c (the frame takes its reference) on the running stack; its cookie, 0 when there is no room (c released) */
-static ULONG_PTR act_push(actctx *c)
+__attribute__((always_inline)) static inline ULONG_PTR act_push(actctx *c)
 {
     act_state &s = act();
-    if (s.depth == s.cap) {
-        int ncap = 0;
-        if (!s.cap) ncap = 16;
-        else if (s.cap <= INT_MAX / 2) ncap = s.cap * 2;
-        else if (s.cap < INT_MAX) ncap = INT_MAX;
-        else { ctx_release(c); return 0; }
-        size_t nbytes = 0;
-        act_frame *n = !tt::mul_overflow((size_t)ncap, sizeof *n, &nbytes) ? (act_frame *)malloc(nbytes) : nullptr;
-        if (!n && ncap > s.depth + 1) {
-            ncap = s.depth + 1;
-            if (!tt::mul_overflow((size_t)ncap, sizeof *n, &nbytes)) n = (act_frame *)malloc(nbytes);
-        }
-        if (!n) { ctx_release(c); return 0; }
-        /* the frames' own rtl move: rebase the chain's pointers to them (a caller's UnsafeFast frame stays, its Previous is rebased) */
-        uintptr_t lo = (uintptr_t)s.stack, hi = lo + (size_t)s.depth * sizeof *n;
-        auto rebase = [&](RTL_ACTCTX_FRAME_ *f) {
-            uintptr_t a = (uintptr_t)f;
-            return a >= lo && a < hi ? (RTL_ACTCTX_FRAME_ *)((uintptr_t)n + (a - lo)) : f;
-        };
-        for (int i = 0; i < s.depth; i++) {
-            n[i] = s.stack[i];
-            n[i].rtl.Previous = rebase(n[i].rtl.Previous);
-            RTL_ACTCTX_FRAME_ *own = rebase(n[i].shown), *prev = nullptr;
-            NTSTATUS st = 0;
-            if (own != n[i].shown) n[i].shown = own;
-            else if (tt_probe_read_val(&own->Previous, &prev, &st) && rebase(prev) != prev)   /* a caller's frame */
-                tt_probe_write_val(&own->Previous, rebase(prev), &st);
-        }
-        free(s.stack);
-        s.stack = n; s.cap = ncap;
+    if (__builtin_expect(s.depth == s.cap, 0)) {
+        if (!act_push_grow(&s, c)) return 0;
     }
     ULONG_PTR seq;
     while (!(seq = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED) & ACT_COOKIE_SEQ_MASK)) {}   /* 0: no cookie (a wrap on i386) */
@@ -398,7 +372,7 @@ static void ctx_publish(actctx *c, LONG handles = 1)   /* with one reference; 1:
  * Looking up and taking a reference are one step under the lock, and the count reaches zero only
  * under it: a handle released on another thread meanwhile is either still alive with our reference
  * or not found (bug: found, then freed by the releasing thread, then released again: a double free) */
-static actctx *ctx_ref(HANDLE h)
+static WINAPI actctx *ctx_ref(HANDLE h)
 {
     actctx *c = (actctx *)h;
     if (!c || c == (actctx *)INVALID_HANDLE_VALUE) return nullptr;
@@ -417,11 +391,8 @@ static inline actctx *ctx_ref_last(HANDLE h)
         if (__atomic_compare_exchange_n(&c->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return c;
     return nullptr;
 }
-static void ctx_release(actctx *c)
+[[gnu::noinline, gnu::cold]] static WINAPI void ctx_release_last(actctx *c)
 {
-    if (!c) return;
-    for (LONG r = __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE); r > 1; )   /* not the last: no lock */
-        if (__atomic_compare_exchange_n(&c->refs, &r, r - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     bool last = false;
     {
         tt::ScopedWrLock lk(live_lock);
@@ -429,6 +400,46 @@ static void ctx_release(actctx *c)
         if (last) live().erase(c);
     }
     if (last) ctx_free(c);
+}
+__attribute__((always_inline)) static inline void ctx_release(actctx *c)
+{
+    if (!c) return;
+    for (LONG r = __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE); r > 1; )   /* not the last: no lock */
+        if (__atomic_compare_exchange_n(&c->refs, &r, r - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    ctx_release_last(c);
+}
+[[gnu::noinline, gnu::cold]] static WINAPI bool act_push_grow(act_state *s, actctx *c)
+{
+    int ncap = 0;
+    if (!s->cap) ncap = 16;
+    else if (s->cap <= INT_MAX / 2) ncap = s->cap * 2;
+    else if (s->cap < INT_MAX) ncap = INT_MAX;
+    else { ctx_release(c); return false; }
+    size_t nbytes = 0;
+    act_frame *n = !tt::mul_overflow((size_t)ncap, sizeof *n, &nbytes) ? (act_frame *)malloc(nbytes) : nullptr;
+    if (!n && ncap > s->depth + 1) {
+        ncap = s->depth + 1;
+        if (!tt::mul_overflow((size_t)ncap, sizeof *n, &nbytes)) n = (act_frame *)malloc(nbytes);
+    }
+    if (!n) { ctx_release(c); return false; }
+    /* the frames' own rtl move: rebase the chain's pointers to them (a caller's UnsafeFast frame stays, its Previous is rebased) */
+    uintptr_t lo = (uintptr_t)s->stack, hi = lo + (size_t)s->depth * sizeof *n;
+    auto rebase = [&](RTL_ACTCTX_FRAME_ *f) {
+        uintptr_t a = (uintptr_t)f;
+        return a >= lo && a < hi ? (RTL_ACTCTX_FRAME_ *)((uintptr_t)n + (a - lo)) : f;
+    };
+    for (int i = 0; i < s->depth; i++) {
+        n[i] = s->stack[i];
+        n[i].rtl.Previous = rebase(n[i].rtl.Previous);
+        RTL_ACTCTX_FRAME_ *own = rebase(n[i].shown), *prev = nullptr;
+        NTSTATUS st = 0;
+        if (own != n[i].shown) n[i].shown = own;
+        else if (tt_probe_read_val(&own->Previous, &prev, &st) && rebase(prev) != prev)   /* a caller's frame */
+            tt_probe_write_val(&own->Previous, rebase(prev), &st);
+    }
+    free(s->stack);
+    s->stack = n; s->cap = ncap;
+    return true;
 }
 /* threadpool.cpp: the context of a callback environment (h NULL: the one that is active), held by its object (NULL: there is none), and
  * active around a callback */
@@ -2739,17 +2750,26 @@ static WINAPI BOOL tt_ZombifyActCtx(HANDLE h)
     ctx_release(c);
     return TRUE;
 }
+[[gnu::noinline, gnu::cold]] static WINAPI void act_pop_top_cold(void)
+{
+    act_state &s = act();
+    if (s.depth > 0) { s.depth--; ctx_release(s.stack[s.depth].ctx); act_publish(); }
+}
 static WINAPI BOOL tt_ActivateActCtx(HANDLE h, ULONG_PTR *cookie)
 {
-    if (!cookie) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(cookie, sizeof *cookie)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (__builtin_expect(!cookie, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (__builtin_expect(!tt_poke<false>(cookie, (ULONG_PTR)0), 0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     actctx *c = ctx_ref_last(h);   /* NULL activates the process default (no context); the frame's reference */
-    if (!c && h) c = act_last = ctx_ref(h);
-    if (h && !c) { *cookie = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (__builtin_expect(!c && h != nullptr, 0)) c = act_last = ctx_ref(h);
+    if (__builtin_expect(h && !c, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* a caller that ignores the FALSE and deactivates its cookie finds 0 there (a no-op), not stack garbage */
     ULONG_PTR k = act_push(c);
-    *cookie = k;
-    if (!k) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (__builtin_expect(!k, 0)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (__builtin_expect(!tt_poke<false>(cookie, k), 0)) {
+        act_pop_top_cold();
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);

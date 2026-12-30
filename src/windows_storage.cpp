@@ -454,13 +454,22 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         if (inner_ref) refs.give(inner_ref);
         return obj;
     }
-    ~RasWithContentTypeObj()
+    static void destroy_cb(void *p)
     {
-        tt::com_release_safe(inner_in);
-        tt::com_release_safe(inner_out);
-        tt::com_release_safe(inner_close);
-        tt::com_release_safe(inner);
+        auto *self = static_cast<RasWithContentTypeObj *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            if (auto *x = self->inner_in) { self->inner_in = nullptr; tt::com_release_safe(x); }
+            if (auto *x = self->inner_out) { self->inner_out = nullptr; tt::com_release_safe(x); }
+            if (auto *x = self->inner_close) { self->inner_close = nullptr; tt::com_release_safe(x); }
+            if (auto *x = self->inner) { self->inner = nullptr; tt::com_release_safe(x); }
+            cont.end();
+        }
+        delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(RasWithContentTypeObj *p) { destroy_cb(p); }
+    ~RasWithContentTypeObj() = default;
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -507,7 +516,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     ULONG WINAPI Release() override
     {
         ULONG r = --ref;
-        if (!r) tt_com_delete_ms(this);
+        if (!r) destroy_cold(this);
         return r;
     }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.Streams.RandomAccessStreamWithContentType",

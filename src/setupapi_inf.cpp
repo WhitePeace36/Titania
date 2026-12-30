@@ -10240,9 +10240,9 @@ static WINAPI BOOL tt_pSetupGetUniqueServiceName(const WCHAR *base, WCHAR *out, 
     (void)a4;
     ustr s;
     if (!base || !probe_wstr_in(base, s) || !out || out_cch == 0) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    DWORD need = (DWORD)s.size() + 1u;
-    if (out_cch < need || !tt_mem_writable(out, (size_t)need * sizeof(WCHAR))) { set_error(122u); return FALSE; }
-    memcpy(out, s.c_str(), (size_t)need * sizeof(WCHAR));
+    size_t need = s.size() + 1u;
+    size_t bytes = 0;
+    if (out_cch < need || !tt::checked_mul(need, sizeof(WCHAR), &bytes) || !tt_poke_copy(out, s.c_str(), bytes)) { set_error(122u); return FALSE; }
     set_error(0);
     return TRUE;
 }

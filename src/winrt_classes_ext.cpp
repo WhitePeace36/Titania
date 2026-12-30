@@ -177,27 +177,52 @@ class AgileComPtr {
         if (self->readers_ > 0) self->readers_--;
         tt_mutex_unlock_plain(&self->mu_);
     }
+    static void destroy_fields_cb(void *p)
+    {
+        auto *self = static_cast<AgileComPtr *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_fields_cb);
+            if (T *q = self->ptr_) {
+                self->ptr_ = nullptr;
+                tt::com_release_safe(q);
+            }
+            while (!self->retired_.empty()) {
+                T *q = self->retired_.back();
+                self->retired_.pop_back();
+                if (q) tt::com_release_safe(q);
+            }
+            cont.end();
+        } else {
+            self->ptr_ = nullptr;
+            self->retired_.clear();
+        }
+    }
 public:
     AgileComPtr() = default;
     ~AgileComPtr()
     {
-        if (ptr_) tt::com_release_safe(ptr_);
-        for (T *p : retired_) if (p) tt::com_release_safe(p);
         pthread_mutex_destroy(&mu_);
+        destroy_fields_cb(this);
     }
     void adopt(T *owned) noexcept { ptr_ = owned; }
     void set(tt::IUnknown *owner, T *incoming)
     {
         SelfPin self_pin(owner);
-        if (incoming) { tt::AppCall app; incoming->AddRef(); }
+        if (incoming && !tt::com_addref_safe(incoming)) return;
         T *to_rel = nullptr;
         {
             tt::ScopedLock l(mu_);
-            T *old = ptr_;
-            ptr_ = incoming;
-            if (old) {
-                if (readers_ > 0) retired_.push_back(old);
-                else to_rel = old;
+            if (ptr_ && readers_ > 0) {
+                if (!tt::try_vec_grow(retired_, retired_.size() + 1u)) {
+                    to_rel = incoming;
+                } else {
+                    retired_.push_back(ptr_);
+                    ptr_ = incoming;
+                }
+            } else {
+                to_rel = ptr_;
+                ptr_ = incoming;
             }
         }
         if (to_rel) tt::com_release_safe(to_rel);
@@ -216,8 +241,11 @@ public:
             }
         }
         if (!p) return nullptr;
-        tt::UnwindUndo p_undo(nullptr, [](void *x) { tt::com_release_safe(static_cast<T *>(x)); });
-        { tt::AppCall app; p->AddRef(); }
+        tt::UnwindUndo p_undo(nullptr, [](void *x) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<T *>(x)); });
+        if (!tt::com_addref_safe(p)) {
+            end_read_and_drain(&r_undo);
+            return nullptr;
+        }
         p_undo.held(p);
         end_read_and_drain(&r_undo);
         p_undo.end();
@@ -241,19 +269,25 @@ public:
         {
             tt::ScopedLock l(mu_);
             p = ptr_;
-            ptr_ = nullptr;
             if (p && readers_ > 0) {
+                if (!tt::try_vec_grow(retired_, retired_.size() + 1u))
+                    return nullptr;
+                ptr_ = nullptr;
                 /* Keep alive for in-flight readers; give caller a fresh ref outside lock. */
                 retired_.push_back(p);
                 readers_++;
                 r_undo.held(this);
             } else {
+                ptr_ = nullptr;
                 return p;
             }
         }
         /* Slow path when concurrent readers existed during detach: add ref for caller, then drain */
-        tt::UnwindUndo p_undo(nullptr, [](void *x) { tt::com_release_safe(static_cast<T *>(x)); });
-        { tt::AppCall app; p->AddRef(); }
+        tt::UnwindUndo p_undo(nullptr, [](void *x) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<T *>(x)); });
+        if (!tt::com_addref_safe(p)) {
+            end_read_and_drain(&r_undo);
+            return nullptr;
+        }
         p_undo.held(p);
         end_read_and_drain(&r_undo);
         p_undo.end();
@@ -5504,10 +5538,32 @@ class JsonObjectImpl final : public IJsonObject_ {
         *out = found;
         return S_OK;
     }
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<JsonObjectImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            while (!self->entries_.empty()) {
+                IJsonValue_ *v = self->entries_.back().second;
+                self->entries_.pop_back();
+                if (v) tt::com_release_safe(v);
+            }
+            while (!self->retired_.empty()) {
+                IJsonValue_ *v = self->retired_.back();
+                self->retired_.pop_back();
+                if (v) tt::com_release_safe(v);
+            }
+            cont.end();
+        } else {
+            self->entries_.clear();
+            self->retired_.clear();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(JsonObjectImpl *p) { destroy_cb(p); }
     ~JsonObjectImpl()
     {
-        for (auto &e : entries_) if (e.second) tt::com_release_safe(e.second);
-        for (auto *p : retired_) if (p) tt::com_release_safe(p);
         pthread_mutex_destroy(&mu_);
     }
 public:
@@ -5583,7 +5639,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IJsonObject_, &IID_IJsonValue_, &IID_IStringable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Data.Json.JsonObject", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -5602,24 +5658,37 @@ public:
         if (!read_hstring_u16(name, *k)) return E_INVALIDARG;
         if (v) { tt::AppCall app; v->AddRef(); }
         IJsonValue_ *to_rel = nullptr;
+        HRESULT hr = S_OK;
         {
             tt::ScopedLock l(mu_);
             auto it = index_.find(*k);
             if (it != index_.end()) {
                 IJsonValue_ *old = entries_[it->second].second;
-                entries_[it->second].second = v;
-                if (old) {
-                    if (readers_ > 0) retired_.push_back(old);
-                    else to_rel = old;
+                if (old && readers_ > 0) {
+                    if (!tt::try_vec_grow(retired_, retired_.size() + 1u)) {
+                        to_rel = v;
+                        hr = E_OUTOFMEMORY;
+                    } else {
+                        entries_[it->second].second = v;
+                        retired_.push_back(old);
+                    }
+                } else {
+                    entries_[it->second].second = v;
+                    to_rel = old;
                 }
             } else {
                 size_t idx = entries_.size();
-                entries_.push_back({ *k, v });
-                index_.emplace(std::move(*k), idx);
+                if (!tt::try_vec_grow(entries_, idx + 1u)) {
+                    to_rel = v;
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    entries_.push_back({ *k, v });
+                    index_.emplace(std::move(*k), idx);
+                }
             }
         }
         if (to_rel) tt::com_release_safe(to_rel);
-        return S_OK;
+        return hr;
     }
     /* Internal helper used by JSON parser; steals caller's ref on v */
     HRESULT set_u16_entry_steal(std::u16string k, IJsonValue_ *v)
@@ -17869,14 +17938,21 @@ struct MemoryBufferShared {
     }
     ~MemoryBufferShared()
     {
-        if (backing_buf) tt::com_release_safe(backing_buf);
         if (owned_data) tt_heap_free(owned_data);
         pthread_mutex_destroy(&mu);
     }
     uint8_t *ptr_locked() { return backing_buf ? backing_ptr : owned_data; }
     uint32_t cap_locked() const { return backing_buf ? backing_cap : owned_cap; }
     void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            IBuffer_ *b = backing_buf;
+            backing_buf = nullptr;
+            delete this;
+            if (b && !tt_unwind_ending) tt::com_release_safe(b);
+        }
+    }
 };
 
 class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
@@ -17958,10 +18034,34 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
             return S_OK;
         }
     } closable_;
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<MemoryBufferReferenceImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb);
+            while (!self->handlers_.empty()) {
+                auto *h = self->handlers_.back().second;
+                self->handlers_.pop_back();
+                if (h) h->release();
+            }
+            if (MemoryBufferShared *sh = self->shared_) {
+                self->shared_ = nullptr;
+                sh->release();
+            }
+            cont.end();
+        } else {
+            self->handlers_.clear();
+            if (MemoryBufferShared *sh = self->shared_) {
+                self->shared_ = nullptr;
+                sh->release();
+            }
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(MemoryBufferReferenceImpl *p) { destroy_cb(p); }
     ~MemoryBufferReferenceImpl()
     {
-        for (auto &kv : handlers_) if (kv.second) kv.second->release();
-        if (shared_) shared_->release();
         pthread_mutex_destroy(&mu_);
     }
 public:
@@ -17985,7 +18085,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IMemoryBufferReference_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.MemoryBufferReference", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -18085,7 +18185,14 @@ class MemoryBufferImpl final : public IMemoryBuffer_ {
             return S_OK;
         }
     } closable_;
-    ~MemoryBufferImpl() { if (shared_) shared_->release(); }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(MemoryBufferImpl *self)
+    {
+        MemoryBufferShared *sh = self->shared_;
+        self->shared_ = nullptr;
+        delete self;
+        if (sh) sh->release();
+    }
+    ~MemoryBufferImpl() = default;
 public:
     explicit MemoryBufferImpl(MemoryBufferShared *s) : shared_(s) { closable_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -18100,7 +18207,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IMemoryBuffer_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.MemoryBuffer", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -18385,7 +18492,7 @@ struct PropertySetTraits {
         out = box;
         return true;
     }
-    static void drop_stored(Stored &s) { if (s) { s->drop(); s = nullptr; } }
+    static void drop_stored(Stored &s) { Stored p = s; s = nullptr; if (p) p->drop(); }
     static Stored clone_stored(const Stored &s) { if (s) s->retain(); return s; }
     static HRESULT copy_to_out(const Stored &s, Val *out)
     {
