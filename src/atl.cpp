@@ -2126,9 +2126,12 @@ static WINAPI HRESULT tt_AtlModuleGetClassObject(ATL_MODULEW_ *pM, const GUID *r
                 (void)tt_peek_copy(&cur_cf, &e->pCF, sizeof(cur_cf));
                 if (!cur_cf) {
                     tt::StackGuid sg_unk(IID_IUnknown);
-                    if (!sg_unk) return E_OUTOFMEMORY;
-                    tt::AppCall app;
-                    hr = get_co((void *)e->pfnCreateInstance, sg_unk.ptr(), (void **)&e->pCF);
+                    if (!sg_unk) {
+                        hr = E_OUTOFMEMORY;
+                    } else {
+                        tt::AppCall app;
+                        hr = get_co((void *)e->pfnCreateInstance, sg_unk.ptr(), (void **)&e->pCF);
+                    }
                 }
                 if (!tt_peek_copy(&cf, &e->pCF, sizeof(cf))) cf = nullptr;
                 if (cf && tt::com_addref_safe(cf)) {

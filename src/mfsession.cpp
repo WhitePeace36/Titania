@@ -5205,14 +5205,14 @@ public:
         pending_ = P_START;
         pending_count_ = (int)sources_.size();
         for (const auto &s : sources_) {
+            tt::CallRefs pd_refs;
             IMFPresentationDescriptor_ *pd = nullptr;
             for (auto &b : branches_) if (b.source == s.get() && !pd) mfs_get_unknown(b.source_node, MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd);
+            if (pd) pd_refs.hold(pd, [](void *p) { tt::com_release_safe(static_cast<IMFPresentationDescriptor_ *>(p)); });
             tt::StackGuid null_fmt(GUID{});
             HRESULT hr = !null_fmt ? E_OUTOFMEMORY : MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR;
-            if (pd) {
-                if (null_fmt) { tt::AppCall app; hr = s.get()->Start(pd, null_fmt.ptr(), &pos); }
-                pd->Release();
-            }
+            if (pd && null_fmt) { tt::AppCall app; hr = s.get()->Start(pd, null_fmt.ptr(), &pos); }
+            pd_refs.undo(pd);
             if (hr < 0) {
                 pending_ = P_NONE;
                 if (hr == MF_E_SHUTDOWN) hr = seek_ ? S_OK : MF_E_INVALIDREQUEST;
