@@ -4027,6 +4027,11 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
     bool alive = mailslot_server_alive_fd(c->io_fd);
     bool async_pend = (nt && mh->async_server) || (!nt && win32_ov && o->u.file.overlapped);
     if (async_pend && alive) {
+        if (!tt::try_deque_push_ok(c->pending_reads)) {
+            mailslot_file_unlock(c);
+            pthread_mutex_unlock(&c->mu);
+            return (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
+        }
         void *ov_target = nt ? iosb_ptr : win32_ov;
         bool track_busy = nt ? (ev == nullptr) : true;
         bool pin_apc = false;

@@ -133,29 +133,12 @@ bool flush_backlog(client *c)
  * waits in the backlog and goes first with the next send or message from the parent's process (R4:
  * a lost XP_FREE left a buffer live there for good); frames and requests are made again (damage stays
  * pending). Under c->lock; true: sent or queued. */
-template <class D>
-static inline bool xembed_deque_can_push(const D &d, size_t add = 1u) noexcept
-{
-    using T = typename D::value_type;
-    if (!add) return true;
-    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
-    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
-    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
-    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
-    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
-        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
-        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
-        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
-        !tt::checked_add(chunk_total, map_bytes, &need))
-        return false;
-    return tt::try_alloc_probe(need);
-}
 bool send_locked(client *c, const tt_xp_msg &m, bool keep = false)
 {
     if (c->closed) return false;
     if (flush_backlog(c) && send_now(c, m)) return true;
     if (!keep) return false;
-    if (c->backlog.size() >= 4096 || !xembed_deque_can_push(c->backlog)) { c->closed = true; c->backlog.clear(); shutdown(c->sock, SHUT_RDWR); return false; }   /* never read: given up */
+    if (c->backlog.size() >= 4096 || !tt::try_deque_push_ok(c->backlog)) { c->closed = true; c->backlog.clear(); shutdown(c->sock, SHUT_RDWR); return false; }   /* never read: given up */
     c->backlog.push_back(m);
     return true;
 }

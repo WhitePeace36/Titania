@@ -6264,23 +6264,6 @@ struct km_pending {
     std::vector<submit_km_rel> rels;
     std::vector<submit_sw_sig> sw_sigs;
 };
-template <class D>
-static inline bool vk_deque_can_push(const D &d, size_t add = 1u) noexcept
-{
-    using T = typename D::value_type;
-    if (!add) return true;
-    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
-    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
-    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
-    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
-    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
-        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
-        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
-        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
-        !tt::checked_add(chunk_total, map_bytes, &need))
-        return false;
-    return tt::try_alloc_probe(need);
-}
 struct km_queue {
     VkQueue q;
     VkDevice dev;
@@ -6476,7 +6459,7 @@ static VkResult km_release_when_done(VkQueue q, VkDevice dev, VkFence f, PFN_vkQ
             {
                 tt::ScopedLock l(km_lock);
                 k = km_queue_find_locked(q, dev);
-                if (k && vk_deque_can_push(k->list)) {
+                if (k && tt::try_deque_push_ok(k->list)) {
                     for (const auto &m : rels) tt_kmt_vk_keyed_mutex_releasing(m.km);
                     k->list.push_back({ f, std::move(rels), std::move(sw_sigs) });
                     pthread_cond_signal(&k->cv);
@@ -6505,7 +6488,7 @@ static VkResult km_release_when_done(VkQueue q, VkDevice dev, VkFence f, PFN_vkQ
                         drop_cand = cand;
                     }
                 }
-                if (k && vk_deque_can_push(k->list)) {
+                if (k && tt::try_deque_push_ok(k->list)) {
                     for (const auto &m : rels) tt_kmt_vk_keyed_mutex_releasing(m.km);
                     k->list.push_back({ f, std::move(rels), std::move(sw_sigs) });
                     pthread_cond_signal(&k->cv);
@@ -7713,7 +7696,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
             for (auto &c : wsi_chains)
                 if (c.sc != WSI_PENDING && !tt_window_get(c.hwnd) && !(c.wls && tt_wl_vulkan_surface_dead(c.wls))) { slot = &c; evicted = c.gamma; slot_evicted = true; break; }
         if (!slot) {
-            if (!vk_deque_can_push(wsi_chains)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (!tt::try_deque_push_ok(wsi_chains)) return VK_ERROR_OUT_OF_HOST_MEMORY;
             wsi_chains.emplace_back();   /* std::deque never invalidates pointers to existing elements */
             slot = &wsi_chains.back();
         }
@@ -9061,7 +9044,7 @@ bool drain_nonblock(rswap *r, bool *got_any = NULL)
                 t.time_domain_id = (matched && pend.time_domain_id) ? pend.time_domain_id : 1;
                 t.presented = presented;
                 while (r->past_timings.size() >= r->timing_queue_cap) r->past_timings.pop_front();
-                if (vk_deque_can_push(r->past_timings)) r->past_timings.push_back(t);
+                if (tt::try_deque_push_ok(r->past_timings)) r->past_timings.push_back(t);
             }
         }
     }
@@ -9910,7 +9893,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
                 if (r->sync && !was_lost) pt = ++r->serial;
                 bool rec_timing = (r->timing_queue_cap > 0) && (!ti || ti->presentStageQueries != 0);
                 bool want_fb = (guest_pid != 0) || (ti != NULL && ti->presentStageQueries != 0) || (r->timing_queue_cap > 0);
-                if (want_fb && !was_lost && vk_deque_can_push(r->pending_timings)) {
+                if (want_fb && !was_lost && tt::try_deque_push_ok(r->pending_timings)) {
                     m.flags |= XPP_FEEDBACK;
                     m.modifier = guest_pid;
                     rpending p = {};
@@ -11079,7 +11062,7 @@ int tt_xp_test(HWND hwnd, int what)
         if (tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VK_NULL_HANDLE, sc, 4) == VK_SUCCESS) {
             {
                 tt::ScopedLock l(s->mu);
-                if (vk_deque_can_push(s->pending_timings, 2)) {
+                if (tt::try_deque_push_n_ok(s->pending_timings, 2)) {
                     s->pending_timings.push_back({ 20, 777000ull, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, 1, true });
                     s->pending_timings.push_back({ 21, 888000ull, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, 1, true });
                 }
@@ -11479,7 +11462,7 @@ int tt_xp_test(HWND hwnd, int what)
             tt::ScopedLock l(wsi_lock);
             for (size_t k = 0; k < wsi_chains.size(); k++)
                 if (!wsi_chains[k].sc) { wsi_chains[k] = {}; wsi_chains[k].sc = fake_sc; wsi_chains[k].dev = fake_dev; slot_i = (int)k; break; }
-            if (slot_i < 0 && vk_deque_can_push(wsi_chains)) {
+            if (slot_i < 0 && tt::try_deque_push_ok(wsi_chains)) {
                 wsi_chains.emplace_back();
                 slot_i = (int)wsi_chains.size() - 1;
                 wsi_chains[(size_t)slot_i].sc = fake_sc;

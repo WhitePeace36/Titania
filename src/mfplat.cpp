@@ -1021,18 +1021,6 @@ static void drain_event_vec(void *p)
     rearm.end();
     delete v;
 }
-template <typename D>
-static bool try_deque_push_ok(const D &d) noexcept
-{
-    constexpr size_t elem_sz = sizeof(typename D::value_type);
-    constexpr size_t node_bytes = elem_sz > 512u ? elem_sz : 512u;
-    constexpr size_t per_node = elem_sz > 512u ? 1u : (512u / elem_sz);
-    size_t nodes = d.size() / per_node + 8u;
-    size_t map_bytes = 0, total = 0;
-    return tt::checked_mul(nodes, 2u * sizeof(void *), &map_bytes) &&
-           tt::checked_add(map_bytes, node_bytes, &total) &&
-           tt::try_alloc_probe(total);
-}
 class MediaEvent final : public Attributes<MediaEvent, IMFMediaEvent_> {
 public:
     MediaEventType type; GUID ext; HRESULT status;
@@ -1247,7 +1235,7 @@ public:
                 ret = MF_E_SHUTDOWN;
             } else {
                 size_t cneed = 0;
-                if (!try_deque_push_ok(events_) ||
+                if (!tt::try_deque_push_ok(events_) ||
                     (waiting_ && (!tt::checked_add(completed_.size(), (size_t)1, &cneed) || !tt::try_vec_grow(completed_, cneed)))) {
                     ret = E_OUTOFMEMORY;
                 } else {

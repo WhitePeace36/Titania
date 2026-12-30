@@ -193,23 +193,6 @@ static inline bool inq_drain_overflow_locked(tt_console_shm *s)
     return moved;
 }
 static inline bool q_empty() { return q_size() == 0; }
-template <class D>
-static inline bool con_deque_can_push(const D &d, size_t add = 1u) noexcept
-{
-    using T = typename D::value_type;
-    if (!add) return true;
-    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
-    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
-    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
-    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
-    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
-        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
-        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
-        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
-        !tt::checked_add(chunk_total, map_bytes, &need))
-        return false;
-    return tt::try_alloc_probe(need);
-}
 static inline void q_push_back(INPUT_RECORD_ r)
 {
     if (push_pad) r.pad = push_pad;
@@ -224,7 +207,7 @@ static inline void q_push_back(INPUT_RECORD_ r)
                 memcpy(&s->inq.recs[idx], &r, sizeof r);
                 __atomic_store_n(&s->inq.count, s->inq.count + 1u, __ATOMIC_RELEASE);
                 pushed = true;
-            } else if (con_deque_can_push(priv_queue)) {
+            } else if (tt::try_deque_push_ok(priv_queue)) {
                 priv_queue.push_back(r);
             }
             if (pushed) inq_sync_locked(s);
@@ -232,7 +215,7 @@ static inline void q_push_back(INPUT_RECORD_ r)
         if (pushed) inq_wake(s);
         return;
     }
-    if (con_deque_can_push(priv_queue)) priv_queue.push_back(r);
+    if (tt::try_deque_push_ok(priv_queue)) priv_queue.push_back(r);
 }
 static inline void q_push_front(INPUT_RECORD_ r)
 {
@@ -242,7 +225,7 @@ static inline void q_push_front(INPUT_RECORD_ r)
         {
             InqLock il(&s->inq);
             if (s->inq.count == TT_CONSOLE_SHM_INQ_CAP) {
-                if (!con_deque_can_push(priv_queue)) return;
+                if (!tt::try_deque_push_ok(priv_queue)) return;
                 uint32_t last = (s->inq.head + s->inq.count - 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
                 INPUT_RECORD_ tail;
                 memcpy(&tail, &s->inq.recs[last], sizeof tail);
@@ -258,7 +241,7 @@ static inline void q_push_front(INPUT_RECORD_ r)
         if (pushed) inq_wake(s);
         return;
     }
-    if (con_deque_can_push(priv_queue)) priv_queue.push_front(r);
+    if (tt::try_deque_push_ok(priv_queue)) priv_queue.push_front(r);
 }
 static inline void q_clear()
 {
@@ -1191,12 +1174,12 @@ std::string to_bytes(unsigned cp, const WCHAR *w, int n)
 /* a record for an A function: one for each byte of its character in the input code page */
 void append_ansi(std::deque<INPUT_RECORD_> &out, INPUT_RECORD_ r)
 {
-    if (r.EventType != KEY_EVENT) { if (con_deque_can_push(out)) out.push_back(r); return; }
+    if (r.EventType != KEY_EVENT) { if (tt::try_deque_push_ok(out)) out.push_back(r); return; }
     const WCHAR c = r.Event.Key.uChar.UnicodeChar;
     for (char b : c < 0x80 ? std::string(1, (char)c) : to_bytes(tt_console_cp(false), &c, 1)) {
         r.Event.Key.uChar.UnicodeChar = 0;
         r.Event.Key.uChar.AsciiChar = b;
-        if (con_deque_can_push(out)) out.push_back(r);
+        if (tt::try_deque_push_ok(out)) out.push_back(r);
     }
 }
 /* records read: a few without an allocation */

@@ -467,25 +467,12 @@ struct AllocTracker {
 
 static AllocTracker g_allocs;
 
-template <typename M>
-static bool alloc_map_can_insert(const M &m, size_t node_bytes)
-{
-    size_t need = node_bytes;
-    if (m.size() + 1 >= m.bucket_count()) {
-        size_t rb = 0;
-        if (!tt::checked_mul(std::max<size_t>(16u, m.bucket_count()), 3u * sizeof(void *), &rb) ||
-            !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 template <typename T>
 static bool track_add(std::unordered_set<T> &set, T p)
 {
     if (!p) return false;
     tt::ScopedLock l(g_allocs.lock);
-    if (!alloc_map_can_insert(set, 64u)) return false;
+    if (!tt::try_hash_insert_probe(set)) return false;
     set.insert(p);
     return true;
 }
@@ -511,7 +498,7 @@ static bool track_vec_put(std::unordered_map<K, std::vector<E>> &map, K key, std
 {
     if (!key) return false;
     tt::ScopedLock l(g_allocs.lock);
-    if (!alloc_map_can_insert(map, 96u)) return false;
+    if (!tt::try_hash_insert_probe(map)) return false;
     map.emplace(key, std::move(children));
     return true;
 }
@@ -663,7 +650,7 @@ static BERVAL_ *alloc_berval(const void *data, size_t len)
     bool ok = false;
     {
         tt::ScopedLock l(g_allocs.lock);
-        if (alloc_map_can_insert(g_allocs.bervals, 64u)) {
+        if (tt::try_hash_insert_probe(g_allocs.bervals)) {
             g_allocs.bervals.emplace(bv, val);
             ok = true;
         }
@@ -749,7 +736,7 @@ static BerElement_ *ber_wrap(BerImpl *impl)
     bool ok = false;
     {
         tt::ScopedLock l(g_allocs.lock);
-        if (alloc_map_can_insert(g_allocs.bers, 64u)) {
+        if (tt::try_hash_insert_probe(g_allocs.bers)) {
             g_allocs.bers.emplace(b, impl);
             ok = true;
         }
@@ -3138,7 +3125,7 @@ static LDAPControlA_ *make_control_a(const std::string &oid, const std::vector<u
     bool ok = false;
     {
         tt::ScopedLock l(g_allocs.lock);
-        if (alloc_map_can_insert(g_allocs.ctrl_a, 64u)) {
+        if (tt::try_hash_insert_probe(g_allocs.ctrl_a)) {
             g_allocs.ctrl_a.emplace(c, OwnedCtrl{ oid_p, val_p });
             ok = true;
         }
@@ -3173,7 +3160,7 @@ static LDAPControlW_ *make_control_w(const std::string &oid, const std::vector<u
     bool ok = false;
     {
         tt::ScopedLock l(g_allocs.lock);
-        if (alloc_map_can_insert(g_allocs.ctrl_w, 64u)) {
+        if (tt::try_hash_insert_probe(g_allocs.ctrl_w)) {
             g_allocs.ctrl_w.emplace(c, OwnedCtrl{ oid_p, val_p });
             ok = true;
         }

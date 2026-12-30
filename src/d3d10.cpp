@@ -1429,17 +1429,6 @@ struct EffectPoolView final : ID3D10EffectPool_ {
     ID3D10Effect_ *WINAPI AsEffect() override;
 };
 
-template <class Map>
-static inline bool d3d10_map_insert_ok(const Map &m, size_t node_bytes = 64u) noexcept
-{
-    size_t bc = m.bucket_count();
-    size_t next_b = (m.size() + 1u >= bc) ? std::max<size_t>(bc, 16u) : 0u;
-    size_t rehash_b = 0, need = 0;
-    return tt::checked_mul(next_b, 3u * sizeof(void *), &rehash_b) &&
-           tt::checked_add(rehash_b, node_bytes, &need) &&
-           tt::try_alloc_probe(need);
-}
-
 struct EffectPoolLiveMap {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<const void *, EffectImpl *> map;
@@ -1483,7 +1472,7 @@ struct EffectImpl final : ID3D10Effect_ {
         if (!is_pool) return true;
         tt::ScopedLock l(live_effect_pools().lock);
         auto &m = live_effect_pools().map;
-        if (!d3d10_map_insert_ok(m)) return false;
+        if (!tt::try_hash_insert_probe(m)) return false;
         m[static_cast<const void *>(static_cast<ID3D10EffectPool_ *>(&pool_v))] = this;
         return true;
     }
@@ -2403,7 +2392,7 @@ static bool eval_fxlc(const EffectImpl *fx, const FxBuf &blob, uint32_t out_regs
                 if (it != r_regs_hi.end()) {
                     it->second = v;
                 } else {
-                    if (!d3d10_map_insert_ok(r_regs_hi))
+                    if (!tt::try_hash_insert_probe(r_regs_hi))
                         return false;
                     r_regs_hi.emplace(idx, v);
                 }
@@ -3227,7 +3216,7 @@ static EffectTypeImpl *parse_type(const FxReader &r, EffectImpl *fx, FxParseStat
             return PushRes::Fail;
         if (base_ty == 3 && (uint64_t)extra > (r.unstruct_len - off - 28u) / 16u)
             return PushRes::Fail;
-        if (!d3d10_map_insert_ok(st.types) || !tt::try_vec_grow(fx->all_types, fx->all_types.size() + 1u)) {
+        if (!tt::try_hash_insert_probe(st.types) || !tt::try_vec_grow(fx->all_types, fx->all_types.size() + 1u)) {
             st.oom = true;
             return PushRes::Fail;
         }
@@ -3460,7 +3449,7 @@ ID3D10EffectVariable_ *WINAPI EffectVarImpl::GetElement(UINT i)
         owner->all_types.push_back(et);
         elem_type = et;
     }
-    if (!d3d10_map_insert_ok(elements))
+    if (!tt::try_hash_insert_probe(elements))
         return invalid_var();
     auto *ev = new (std::nothrow) EffectVarImpl();
     if (!ev) return invalid_var();
@@ -4541,7 +4530,7 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
             return (const char *)it->second.first;
         }
         if (!tt::try_vec_grow(low_allocs, low_allocs.size() + 1u) ||
-            (it == low_ptrs.end() && !d3d10_fx::d3d10_map_insert_ok(low_ptrs))) {
+            (it == low_ptrs.end() && !tt::try_hash_insert_probe(low_ptrs))) {
             tt_heap_free(copy);
             return nullptr;
         }
@@ -4567,7 +4556,7 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
             return it->second.first;
         }
         if (!tt::try_vec_grow(low_allocs, low_allocs.size() + 1u) ||
-            (it == low_ptrs.end() && !d3d10_fx::d3d10_map_insert_ok(low_ptrs))) {
+            (it == low_ptrs.end() && !tt::try_hash_insert_probe(low_ptrs))) {
             tt_heap_free(copy);
             return nullptr;
         }
@@ -4582,7 +4571,7 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
         auto it = wrappers.find((void *)i);
         W *w = (it != wrappers.end()) ? (W *)it->second : nullptr;
         if (!w) {
-            if (!d3d10_fx::d3d10_map_insert_ok(wrappers)) return nullptr;
+            if (!tt::try_hash_insert_probe(wrappers, sizeof(W))) return nullptr;
             if ((w = new (std::nothrow) W())) {
                 w->owner = this;
                 w->in = i;

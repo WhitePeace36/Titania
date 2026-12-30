@@ -4232,8 +4232,21 @@ static HRESULT dp4_open_join_wire(DP4Obj *s, const DP4Obj::CachedSession &cs, co
 
     int csock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (csock < 0) {
-        tt::ScopedLock l(s->mtx);
-        for (int fd : peers) s->peer_fds.push_back(fd);
+        std::vector<int> drop_fds;
+        {
+            tt::ScopedLock l(s->mtx);
+            size_t total = 0;
+            if (s->peer_fds.empty()) {
+                s->peer_fds.swap(peers);
+            } else if (tt::checked_add(s->peer_fds.size(), peers.size(), &total) &&
+                       tt::try_vec_grow(s->peer_fds, total)) {
+                for (int fd : peers) s->peer_fds.push_back(fd);
+                peers.clear();
+            } else {
+                drop_fds.swap(peers);
+            }
+        }
+        for (int fd : drop_fds) if (fd >= 0) close(fd);
         return E_FAIL;
     }
     auto fail_cleanup = [&](HRESULT hr) -> HRESULT {

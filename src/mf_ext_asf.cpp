@@ -1297,10 +1297,12 @@ class ContentInfo final : public tt::Com<ContentInfo, IMFASFContentInfo_> {
     std::map<WORD, ObjRef<IPropertyStore_mfx> *> stores_;
 public:
     ContentInfo() = default;
-    void publish()
+    bool publish()
     {
         tt::ScopedLock l(content_info_live_lock);
+        if (!tt::try_hash_insert_probe(live_content_infos)) return false;
         live_content_infos[static_cast<IMFASFContentInfo_ *>(this)] = this;
+        return true;
     }
     void unreg()
     {
@@ -2088,9 +2090,10 @@ public:
         return hr;
     }
     Stream *find(WORD n) { for (Stream &s : streams) if (s.number == n) return &s; return nullptr; }
-    void close_packet()
+    bool close_packet()
     {
-        if (!open_) return;
+        if (!open_) return true;
+        if (!tt::try_deque_push_ok(ready)) return false;
         size_t pad = psize - pos_;
         uint8_t *h = cur_.data();
         h[0] = 0x82; h[1] = 0; h[2] = 0;   /* error correction: 2 bytes */
@@ -2105,6 +2108,7 @@ public:
         last_send = send_;
         packets++;
         open_ = false;
+        return true;
     }
     HRESULT add(const MuxSample &s)
     {
@@ -2125,8 +2129,10 @@ public:
         uint32_t total = (uint32_t)s.data.size(), done = 0;
         size_t need = PAYLOAD_HEADER + ext_len;
         do {
-            if (open_ && (payloads_ >= 63 || psize - pos_ < need + 1)) close_packet();
+            if (open_ && (payloads_ >= 63 || psize - pos_ < need + 1) && !close_packet())
+                return E_OUTOFMEMORY;
             if (!open_) {
+                if (!tt::try_vec_grow(cur_, psize)) return E_OUTOFMEMORY;
                 cur_.assign(psize, 0);
                 pos_ = PACKET_HEADER;
                 payloads_ = 0;
@@ -2155,7 +2161,7 @@ public:
         st->written++;
         return S_OK;
     }
-    void flush() { close_packet(); }
+    bool flush() { return close_packet(); }
     QWORD play_duration() const
     {
         QWORD base = (QWORD)(max_end > 0 ? max_end : 0), pr = ms_to_100ns_u(preroll_ms), res = 0;
@@ -2207,23 +2213,30 @@ class Splitter final : public tt::Com<Splitter, IMFASFSplitter_> {
     uint32_t last_send_ = 0;
 
     bool is_selected(WORD n) const { for (WORD w : selected_) if (w == n) return true; return false; }
-    void deliver(const Payload &p)
+    bool deliver(const Payload &p)
     {
-        if (!is_selected(p.stream)) return;
-        Assembly &a = asm_[p.stream];
+        if (!is_selected(p.stream)) return true;
+        auto it = asm_.find(p.stream);
+        if (it == asm_.end()) {
+            if (!tt::try_alloc_probe(sizeof(std::pair<const WORD, Assembly>) + 64u)) return false;
+            it = asm_.emplace(p.stream, Assembly{}).first;
+        }
+        Assembly &a = it->second;
         if (p.offset == 0) {   /* a new media object (an unfinished one is lost) */
             a.active = true; a.object = p.object; a.size = p.object_size; a.pres = p.pres_ms; a.key = p.key;
             a.data = tt::TryBuf();
-        } else if (!a.active || a.object != p.object || a.data.size() != p.offset) { a.active = false; a.data = tt::TryBuf(); return; }
-        if (p.len > a.size - a.data.size()) { a.active = false; a.data = tt::TryBuf(); return; }
-        if (p.len && !a.data.append(p.data, p.len)) { a.active = false; a.data = tt::TryBuf(); return; }
+        } else if (!a.active || a.object != p.object || a.data.size() != p.offset) { a.active = false; a.data = tt::TryBuf(); return true; }
+        if (p.len > a.size - a.data.size()) { a.active = false; a.data = tt::TryBuf(); return true; }
+        if (p.len && !a.data.append(p.data, p.len)) { a.active = false; a.data = tt::TryBuf(); return false; }
         if (a.data.size() == a.size) {
+            if (!tt::try_deque_push_ok(ready_)) { a.active = false; a.data = tt::TryBuf(); return false; }
             QWORD ms = a.pres > preroll_ ? a.pres - preroll_ : 0;
             ready_bytes_ += a.data.size();
             ready_.push_back({ p.stream, ms_to_100ns_s(ms), a.key, std::move(a.data) });
             a.active = false;
             a.data = tt::TryBuf();
         }
+        return true;
     }
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFASFSplitter }); }
@@ -2346,7 +2359,10 @@ public:
             uint32_t send = 0;
             if (parse_packet((const uint8_t *)pending_.data() + at, psize_, &payloads, &send)) {   /* a bad packet is skipped, as Windows' */
                 last_send_ = send;
-                for (const Payload &p : payloads) deliver(p);
+                for (const Payload &p : payloads) {
+                    if (!deliver(p)) { hr = E_OUTOFMEMORY; break; }
+                }
+                if (hr == E_OUTOFMEMORY) break;
             } else hr = MF_E_ASF_INVALIDDATA_;
             at += psize_;
         }
@@ -2472,8 +2488,7 @@ public:
     {
         AsfGuard l(lock_);
         if (!init_) return MF_E_NOT_INITIALIZED;
-        mux_.flush();
-        return S_OK;
+        return mux_.flush() ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI End(IMFASFContentInfo_ *ci) override
     {
@@ -2481,16 +2496,19 @@ public:
         if (!c) return E_INVALIDARG;
         QWORD packets, play, send;
         DWORD psize;
-        bool ok = false;
+        HRESULT hr = MF_E_NOT_INITIALIZED;
         {
             AsfGuard l(lock_);
             if (init_) {
-                ok = true;
-                mux_.flush();
-                packets = mux_.packets; play = mux_.play_duration(); send = (QWORD)mux_.last_send * 10000; psize = mux_.psize;
+                if (!mux_.flush()) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    hr = S_OK;
+                    packets = mux_.packets; play = mux_.play_duration(); send = (QWORD)mux_.last_send * 10000; psize = mux_.psize;
+                }
             }
         }
-        if (!ok) { c->Release(); return MF_E_NOT_INITIALIZED; }
+        if (hr < 0) { c->Release(); return hr; }
         c->set_stats(packets, play, send, psize, false);
         c->Release();
         return S_OK;
@@ -3432,17 +3450,23 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
             hr = t ? clone_type(t, &copy) : MF_E_INVALIDMEDIATYPE;
             if (t) t->Release();
             if (hr >= 0) {
-                AsfStreamSink *ss = new (std::nothrow) AsfStreamSink(this, n, copy);
-                if (!ss || !ss->init_ok()) {
-                    delete ss;
-                    if (!ss) copy->Release();
+                if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) {
+                    copy->Release();
                     hr = E_OUTOFMEMORY;
                 } else {
-                    streams_.push_back(ss);
+                    AsfStreamSink *ss = new (std::nothrow) AsfStreamSink(this, n, copy);
+                    if (!ss || !ss->init_ok()) {
+                        delete ss;
+                        if (!ss) copy->Release();
+                        hr = E_OUTOFMEMORY;
+                    } else {
+                        streams_.push_back(ss);
+                    }
                 }
             }
         }
         release_all(ss);
+        if (hr >= 0 && !tt::try_deque_push_ok(out_)) hr = E_OUTOFMEMORY;
         if (hr < 0) {
             for (AsfStreamSink *s : streams_) delete s;
             streams_.clear();
@@ -3538,7 +3562,16 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
         self_undo.end();
         Release();
     }
-    void take_packets_locked() { while (!mux_.ready.empty()) { out_.push_back(std::move(mux_.ready.front().bytes)); mux_.ready.pop_front(); } }
+    bool take_packets_locked()
+    {
+        if (mux_.ready.empty()) return true;
+        if (!tt::try_deque_push_n_ok(out_, mux_.ready.size())) return false;
+        while (!mux_.ready.empty()) {
+            out_.push_back(std::move(mux_.ready.front().bytes));
+            mux_.ready.pop_front();
+        }
+        return true;
+    }
 public:
     /* Takes an already-AddRef'd bs (no guest AppCall inside ctor). */
     AsfSink(IMFByteStream_ *bs, QWORD base, bool streaming) : ci_(new (std::nothrow) ContentInfo), bs_(bs), base_(base), streaming_(streaming)
@@ -3546,9 +3579,19 @@ public:
         clock_sink_.owner = this;
         ci_tearoff_.owner = this;
         if (ci_) {
-            ci_->publish();
-            tt::ScopedLock l(content_info_live_lock);
-            live_content_infos[static_cast<IMFASFContentInfo_ *>(&ci_tearoff_)] = ci_;
+            bool reg_ok = ci_->publish();
+            if (reg_ok) {
+                tt::ScopedLock l(content_info_live_lock);
+                if (!tt::try_hash_insert_probe(live_content_infos)) {
+                    reg_ok = false;
+                } else {
+                    live_content_infos[static_cast<IMFASFContentInfo_ *>(&ci_tearoff_)] = ci_;
+                }
+            }
+            if (!reg_ok) {
+                ci_->Release();
+                ci_ = nullptr;
+            }
         }
     }
     bool init_ok() const { return ci_ != nullptr; }
@@ -3805,9 +3848,10 @@ public:
             if (finalized_) { l.unlock(); self_undo.end(); Release(); return MF_E_INVALIDREQUEST; }
             HRESULT hr = ensure_locked();
             if (hr < 0) { l.unlock(); self_undo.end(); Release(); return hr; }
+            if (!mux_.flush() || !take_packets_locked()) {
+                l.unlock(); self_undo.end(); Release(); return E_OUTOFMEMORY;
+            }
             finalized_ = true;
-            mux_.flush();
-            take_packets_locked();
             packets = mux_.packets; play = mux_.play_duration(); send = (QWORD)mux_.last_send * 10000; psize = mux_.psize;
         }
         ci_->set_stats(packets, play, send, psize, streaming_);
@@ -3900,7 +3944,7 @@ public:
             if (shut_) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return MF_E_SHUTDOWN; }
             if (finalized_) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return MF_E_INVALIDREQUEST; }
             hr = mux_.add(work->s);
-            if (hr >= 0) take_packets_locked();
+            if (hr >= 0 && !take_packets_locked()) hr = E_OUTOFMEMORY;
             if (hr >= 0 && write_hr_ < 0) hr = write_hr_;
         }
         work_u.end();
@@ -4081,7 +4125,7 @@ static WINAPI HRESULT tt_MFCreateASFContentInfo(IMFASFContentInfo_ **out)
     if (!probe_out_ptr((void **)out)) return E_POINTER;
     ContentInfo *ci = new (std::nothrow) ContentInfo;
     if (!ci) return E_OUTOFMEMORY;
-    ci->publish();
+    if (!ci->publish()) { ci->Release(); return E_OUTOFMEMORY; }
     *out = ci;
     return S_OK;
 }

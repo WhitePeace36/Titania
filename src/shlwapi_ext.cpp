@@ -870,15 +870,30 @@ wstr hash_pidl_subkey(const void *pidl)
     uint64_t h = TT_FNV1A_64_OFFSET;
     const BYTE *p = (const BYTE *)pidl;
     size_t total = 0;
-    while (total < 65536) {
-        if (!tt_mem_readable(p, 2)) break;
+    BYTE seg[512];
+    for (;;) {
         WORD cb = 0;
-        memcpy(&cb, p, 2);
+        if (!tt_peek_copy(&cb, p, sizeof(cb))) break;
         if (cb == 0) break;
-        if (cb < 2 || total + cb > 65536 || !tt_mem_readable(p, cb)) break;
-        h = tt_fnv1a_64_update(h, p, cb);
-        p += cb;
-        total += cb;
+        size_t next = 0, with_term = 0;
+        uintptr_t next_p = 0;
+        if (cb < sizeof(cb) || !tt::checked_add(total, (size_t)cb, &next) ||
+            !tt::checked_add(next, sizeof(cb), &with_term) || with_term > UINT32_MAX ||
+            !tt::checked_add((uintptr_t)p, (size_t)cb, &next_p))
+            break;
+        uint64_t seg_h = h;
+        size_t off = 0;
+        bool ok = true;
+        while (off < cb) {
+            size_t chunk = (cb - off) > sizeof(seg) ? sizeof(seg) : (cb - off);
+            if (!tt_peek_copy(seg, p + off, chunk)) { ok = false; break; }
+            seg_h = tt_fnv1a_64_update(seg_h, seg, chunk);
+            off += chunk;
+        }
+        if (!ok) break;
+        h = seg_h;
+        p = (const BYTE *)next_p;
+        total = next;
     }
     if (!total) return W_("Desktop");
     static const WCHAR *const hex = W_("0123456789abcdef");

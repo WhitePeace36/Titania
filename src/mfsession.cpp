@@ -54,23 +54,6 @@ struct StackGuid {
     __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
     __attribute__((always_inline)) operator const GUID &() const { return g; }
 };
-template <class D>
-static inline bool mfs_deque_can_push(const D &d, size_t add = 1u) noexcept
-{
-    using T = typename D::value_type;
-    if (!add) return true;
-    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
-    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
-    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
-    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
-    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
-        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
-        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
-        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
-        !tt::checked_add(chunk_total, map_bytes, &need))
-        return false;
-    return tt::try_alloc_probe(need);
-}
 }
 
 /* private IIDs: Titania's own objects behind interface pointers */
@@ -3699,7 +3682,7 @@ public:
                         while (!p->parked_events.empty()) {
                             IMFMediaEvent_ *pe = p->parked_events.front();
                             p->parked_events.pop_front();
-                            if (!mfs_deque_can_push(pending_events_)) {
+                            if (!tt::try_deque_push_ok(pending_events_)) {
                                 if (n_drop_ev < 64) drop_ev[n_drop_ev++] = pe;
                                 continue;
                             }
@@ -4171,7 +4154,7 @@ public:
         }
         if (p == GOT && s) {
             for (size_t ci : parent.tee_children) {
-                if (!mfs_deque_can_push(branches_[ci].queued)) continue;
+                if (!tt::try_deque_push_ok(branches_[ci].queued)) continue;
                 { tt::AppCall app; s->AddRef(); }
                 branches_[ci].queued.push_back(s);
             }
@@ -4470,7 +4453,7 @@ public:
         {
             tt::ScopedLock lk(lock_);
             if (state_ != SHUTDOWN && !shutdown_requested_ && !l->is_stopped_or_stale(ev_gen) &&
-                mfs_deque_can_push(pending_events_)) {
+                tt::try_deque_push_ok(pending_events_)) {
                 seq = ++ev_seq_;
                 pending_events_.push_back({ l, ev_gen, nullptr, seq, false, false });
             }
@@ -4505,7 +4488,7 @@ public:
         {
             tt::ScopedLock lk(lock_);
             if (state_ == SHUTDOWN || shutdown_requested_ || l->is_stale_or_discarded(ev_gen) ||
-                !mfs_deque_can_push(pending_events_)) drop = true;
+                !tt::try_deque_push_ok(pending_events_)) drop = true;
             else {
                 pending_events_.push_back({ l, ev_gen, nullptr, ++ev_seq_, true, true });
                 kick = claim_drain_locked();
@@ -4638,13 +4621,13 @@ public:
             /* from before the seek, or from before a Stop (stopped, no start yet: every sample is old) */
             if (b && (b->await_start || (exec_state_ == STOPPED && pending_ != P_START && pending_ != P_PREROLL))) { if (s) tt::com_release_safe(s); break; }
             if (b && s && pending_ == P_START) {
-                if (mfs_deque_can_push(b->early)) b->early.push_back(s);
+                if (tt::try_deque_push_ok(b->early)) b->early.push_back(s);
                 else tt::com_release_safe(s);
                 break;
             }   /* the branch restarts first */
             if (b && s) {
                 if (b->source_pending) b->source_pending--;
-                if (mfs_deque_can_push(b->queued)) {
+                if (tt::try_deque_push_ok(b->queued)) {
                     b->queued.push_back(s);
                     pump(*b);
                 } else {
@@ -4759,7 +4742,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-            if (!mfs_deque_can_push(commands_)) return E_OUTOFMEMORY;
+            if (!tt::try_deque_push_ok(commands_)) return E_OUTOFMEMORY;
             commands_.push_back(c);
             kick = claim_drain_locked();
         }
@@ -5107,7 +5090,7 @@ public:
                 } else {
                     for (auto *x : early) {
                         if (b.source_pending) b.source_pending--;
-                        if (mfs_deque_can_push(b.queued)) b.queued.push_back(x);
+                        if (tt::try_deque_push_ok(b.queued)) b.queued.push_back(x);
                         else tt::com_release_safe(x);
                     }
                 }
@@ -5749,7 +5732,7 @@ HRESULT WINAPI EventListener::Invoke(IMFAsyncResult_ *r)
                 s = anchor->session;
                 ev_gen = generation;
             } else if (stopped && !discarded && kind == 2 && et == MEStreamSinkRequestSample && anchor->session &&
-                       parked_events.size() < 64 && mfs_deque_can_push(parked_events)) {
+                       parked_events.size() < 64 && tt::try_deque_push_ok(parked_events)) {
                 parked_events.push_back(e);
                 parked_keep = true;
             } else {

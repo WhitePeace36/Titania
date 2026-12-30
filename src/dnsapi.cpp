@@ -3638,23 +3638,9 @@ static bool try_umap_probe(const M &m, size_t extra = 0)
     return tt::try_alloc_probe(total);
 }
 
-template <typename D>
-static bool try_deque_probe(const D &d)
-{
-    using T = typename D::value_type;
-    constexpr size_t per_blk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
-    size_t blks = d.size() / per_blk;
-    size_t slots = 0, map_bytes = 0, total = 0;
-    if (!tt::checked_add(blks, (size_t)16u, &slots) ||
-        !tt::checked_mul(slots, sizeof(void *), &map_bytes) ||
-        !tt::checked_add(map_bytes, (size_t)1024u, &total))
-        return false;
-    return tt::try_alloc_probe(total);
-}
-
 void enqueue_browse_locked(browse_op *op, DWORD status, DNS_RECORD_ *recs, std::vector<browse_op *> &to_spawn, std::vector<DNS_RECORD_ *> &trash)
 {
-    if (!try_deque_probe(op->queue)) {
+    if (!tt::try_deque_push_ok(op->queue)) {
         if (recs && tt::try_vec_grow(trash, trash.size() + 1)) trash.push_back(recs);
         return;
     }
@@ -3784,7 +3770,7 @@ WINAPI DWORD mdns_query_worker_thread(void *p)
 void enqueue_query_locked(mdns_query_op *op, DNS_RECORD_ *recs, std::vector<mdns_query_op *> &to_spawn, std::vector<DNS_RECORD_ *> &trash)
 {
     if (!recs || op->cancelled) { if (recs && tt::try_vec_grow(trash, trash.size() + 1)) trash.push_back(recs); return; }
-    if (!try_deque_probe(op->queue) ||
+    if (!tt::try_deque_push_ok(op->queue) ||
         (!op->dispatching && !tt::try_vec_grow(to_spawn, to_spawn.size() + 1))) {
         if (tt::try_vec_grow(trash, trash.size() + 1)) trash.push_back(recs);
         return;

@@ -944,6 +944,7 @@ static WINAPI NTSTATUS tt_PcwSendNotification(HANDLE h_notifier, ULONG notif_id,
 
     {
         tt::ScopedLock lk(g_pcw_mu);
+        if (!tt::try_deque_push_ok(n->pending)) return ST_INSUFFICIENT_RESOURCES_;
         n->pending.push_back(std::move(pkt));
     }
     if (bytes_returned) *bytes_returned = 0u;

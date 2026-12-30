@@ -125,21 +125,6 @@ std::unordered_map<std::u16string, std::u16string> g_gm_policy_str;
 std::unordered_map<std::u16string, uint64_t> g_gm_policy_u64;
 std::unordered_map<std::u16string, std::u16string> g_gm_gcs_games;
 
-template <typename M>
-static bool gm_map_insert_oom_ok(const M &m)
-{
-    size_t node_sz = sizeof(typename M::value_type) + 2u * sizeof(void *);
-    if (!tt::try_alloc_probe(node_sz)) return false;
-    if (m.size() + 1u >= m.bucket_count()) {
-        size_t bc = m.bucket_count() < 16u ? 16u : m.bucket_count();
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(bc, 3u * sizeof(void *), &rehash_bytes) ||
-            !tt::try_alloc_probe(rehash_bytes))
-            return false;
-    }
-    return true;
-}
-
 WINAPI HRESULT tt_gm_RegisterGamingFullScreenExperienceChangeNotification(void *cb, void *ctx, void **reg)
 {
     if (!reg || !tt_probe_out_ptr(reg)) return E_POINTER;
@@ -147,7 +132,7 @@ WINAPI HRESULT tt_gm_RegisterGamingFullScreenExperienceChangeNotification(void *
     uintptr_t id = 0;
     {
         tt::ScopedLock lk(g_gm_lock);
-        if (!gm_map_insert_oom_ok(g_gm_notifs)) return E_OUTOFMEMORY;
+        if (!tt::try_hash_insert_probe(g_gm_notifs)) return E_OUTOFMEMORY;
         id = g_gm_next_notif;
         g_gm_next_notif += 4;
         if (g_gm_next_notif < 0x474D0001u) g_gm_next_notif = 0x474D0001u;
@@ -173,6 +158,8 @@ WINAPI HRESULT tt_gm_MsixvcAddGameToGCS(const WCHAR *aumid, const WCHAR *path)
     if (!aumid || !tt_read_guest_wstr(aumid, k) || k.empty()) return E_INVALIDARG;
     if (path && !tt_read_guest_wstr(path, v)) return E_INVALIDARG;
     tt::ScopedLock lk(g_gm_lock);
+    if (g_gm_gcs_games.find(k) == g_gm_gcs_games.end() && !tt::try_hash_insert_probe(g_gm_gcs_games))
+        return E_OUTOFMEMORY;
     g_gm_gcs_games[std::move(k)] = std::move(v);
     return S_OK;
 }
@@ -196,8 +183,13 @@ WINAPI HRESULT tt_gm_MsixvcUpdatePolicyString(const WCHAR *name, const WCHAR *va
     if (!name || !tt_read_guest_wstr(name, k) || k.empty()) return E_INVALIDARG;
     if (val && !tt_read_guest_wstr(val, v)) return E_INVALIDARG;
     tt::ScopedLock lk(g_gm_lock);
-    if (val) g_gm_policy_str[std::move(k)] = std::move(v);
-    else g_gm_policy_str.erase(k);
+    if (val) {
+        if (g_gm_policy_str.find(k) == g_gm_policy_str.end() && !tt::try_hash_insert_probe(g_gm_policy_str))
+            return E_OUTOFMEMORY;
+        g_gm_policy_str[std::move(k)] = std::move(v);
+    } else {
+        g_gm_policy_str.erase(k);
+    }
     return S_OK;
 }
 WINAPI HRESULT tt_gm_MsixvcUpdatePolicyUInt64(const WCHAR *name, uint64_t val)
@@ -205,6 +197,8 @@ WINAPI HRESULT tt_gm_MsixvcUpdatePolicyUInt64(const WCHAR *name, uint64_t val)
     std::u16string k;
     if (!name || !tt_read_guest_wstr(name, k) || k.empty()) return E_INVALIDARG;
     tt::ScopedLock lk(g_gm_lock);
+    if (g_gm_policy_u64.find(k) == g_gm_policy_u64.end() && !tt::try_hash_insert_probe(g_gm_policy_u64))
+        return E_OUTOFMEMORY;
     g_gm_policy_u64[std::move(k)] = val;
     return S_OK;
 }
@@ -275,8 +269,13 @@ WINAPI HRESULT tt_mdm_SetDeviceManagementConfigInfo(const WCHAR *prov, const WCH
     if (!prov || !tt_read_guest_wstr(prov, k) || k.empty()) return E_INVALIDARG;
     if (cfg && !tt_read_guest_wstr(cfg, v)) return E_INVALIDARG;
     tt::ScopedLock lk(g_mdm_lock);
-    if (cfg) g_mdm_configs[std::move(k)] = std::move(v);
-    else g_mdm_configs.erase(k);
+    if (cfg) {
+        if (g_mdm_configs.find(k) == g_mdm_configs.end() && !tt::try_hash_insert_probe(g_mdm_configs))
+            return E_OUTOFMEMORY;
+        g_mdm_configs[std::move(k)] = std::move(v);
+    } else {
+        g_mdm_configs.erase(k);
+    }
     return S_OK;
 }
 WINAPI HRESULT tt_mdm_DiscoverManagementService(const WCHAR *upn, void **pp)
@@ -455,6 +454,10 @@ WINAPI HANDLE tt_ds_OpenW(const WCHAR *sysroot, const WCHAR *boot, DWORD flags, 
     uintptr_t id = 0;
     {
         tt::ScopedLock l(g_ds_lock);
+        if (!tt::try_hash_insert_probe(g_ds_handles)) {
+            tt_set_last_error(14u /* ERROR_OUTOFMEMORY */);
+            return nullptr;
+        }
         id = g_ds_next;
         g_ds_next += 4;
         if (g_ds_next < 0x44530001u) g_ds_next = 0x44530001u;
@@ -553,6 +556,10 @@ WINAPI HANDLE tt_dp_OpenW(const WCHAR *inf, WORD, const WCHAR *, DWORD, void *)
     DpHandleObj dp;
     dp.inf_path = matched;
     tt::ScopedLock l(g_ds_lock);
+    if (!tt::try_hash_insert_probe(g_dp_handles)) {
+        tt_set_last_error(14u /* ERROR_OUTOFMEMORY */);
+        return nullptr;
+    }
     uintptr_t id = g_dp_next;
     g_dp_next += 4;
     if (g_dp_next < 0x44500001u) g_dp_next = 0x44500001u;

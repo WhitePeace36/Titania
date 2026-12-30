@@ -28,6 +28,7 @@
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/nosuspend.h"
+#include "util/try_alloc.h"
 #include "util/plain_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -6196,22 +6197,10 @@ public:
             }
         }
     }
-    template <typename D>
-    static bool try_deque_push_ok(const D &d) noexcept
-    {
-        constexpr size_t elem_sz = sizeof(typename D::value_type);
-        constexpr size_t node_bytes = elem_sz > 512u ? elem_sz : 512u;
-        constexpr size_t per_node = elem_sz > 512u ? 1u : (512u / elem_sz);
-        size_t nodes = d.size() / per_node + 8u;
-        size_t map_bytes = 0, total = 0;
-        return tt::checked_mul(nodes, 2u * sizeof(void *), &map_bytes) &&
-               tt::checked_add(map_bytes, node_bytes, &total) &&
-               tt::try_alloc_probe(total);
-    }
     void write_wo_staged(WAVEHDR_ *h, DWORD n)
     {
         reclaim(false);
-        if (!try_deque_push_ok(hdrs_)) { tt_heap_free(h); return; }
+        if (!tt::try_deque_push_ok(hdrs_)) { tt_heap_free(h); return; }
         if (mm_.waveOutPrepareHeader(wo_, h, sizeof *h)) { tt_heap_free(h); return; }
         if (mm_.waveOutWrite(wo_, h, sizeof *h)) {
             mm_.waveOutUnprepareHeader(wo_, h, sizeof *h);

@@ -461,23 +461,6 @@ static void output_release(struct wl_output *o)
     if (wl_output_get_version(o) >= WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(o);
     else wl_output_destroy(o);
 }
-template <class D>
-static inline bool wl_deque_can_push(const D &d, size_t add = 1u) noexcept
-{
-    using T = typename D::value_type;
-    if (!add) return true;
-    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
-    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
-    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
-    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
-    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
-        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
-        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
-        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
-        !tt::checked_add(chunk_total, map_bytes, &need))
-        return false;
-    return tt::try_alloc_probe(need);
-}
 /* dynamic deque pool: pointers stay stable across growth and KDE primary swaps for listener user_data, slots reused on unplug */
 static std::deque<wl_monitor> mon_pool;
 static std::vector<uint8_t> mon_pool_used;   /* (tt_wl_lock) */
@@ -490,7 +473,7 @@ static wl_monitor *mon_pool_alloc(void)
             return &mon_pool[i];
         }
     }
-    if (!tt::try_vec_grow(mon_pool_used, mon_pool_used.size() + 1u) || !wl_deque_can_push(mon_pool))
+    if (!tt::try_vec_grow(mon_pool_used, mon_pool_used.size() + 1u) || !tt::try_deque_push_ok(mon_pool))
         return nullptr;
     mon_pool.emplace_back();
     mon_pool_used.push_back(1);

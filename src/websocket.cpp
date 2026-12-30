@@ -642,24 +642,6 @@ uintptr_t alloc_action_token(WsHandle *h)
     return t;
 }
 
-template <class D>
-static inline bool ws_deque_can_push(const D &d, size_t add = 1u) noexcept
-{
-    using T = typename D::value_type;
-    if (!add) return true;
-    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
-    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
-    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
-    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
-    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
-        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
-        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
-        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
-        !tt::checked_add(chunk_total, map_bytes, &need))
-        return false;
-    return tt::try_alloc_probe(need);
-}
-
 HRESULT emit_send_action(WsHandle *h, WEB_SOCKET_BUFFER *bufs, ULONG *buf_count,
                          WEB_SOCKET_ACTION *action, WEB_SOCKET_BUFFER_TYPE *buf_type,
                          PVOID *app_ctx, PVOID *act_ctx)
@@ -675,7 +657,7 @@ HRESULT emit_send_action(WsHandle *h, WEB_SOCKET_BUFFER *bufs, ULONG *buf_count,
         pong.app_ctx = nullptr;
         pong.is_internal = true;
         if (built && pong.wire.size()) {
-            if (!ws_deque_can_push(h->send_queue)) return WS_E_OUTOFMEMORY;
+            if (!tt::try_deque_push_ok(h->send_queue)) return WS_E_OUTOFMEMORY;
             h->has_pending_pong = false;
             h->pending_pong_payload.clear();
             h->send_queue.push_front(std::move(pong));
@@ -1660,7 +1642,7 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
     item.app_ctx = Context;
     item.is_internal = false;
 
-    if (!ws_deque_can_push(h->send_queue))
+    if (!tt::try_deque_push_ok(h->send_queue))
         return WS_E_OUTOFMEMORY;
     h->tx_frag_op = next_frag;
     h->tx_utf8 = next_utf8;
@@ -1698,7 +1680,7 @@ static WINAPI HRESULT tt_WebSocketReceive(WEB_SOCKET_HANDLE hWebSocket,
         req.caller_len = bsnap.Data.ulBufferLength;
     }
     req.app_ctx = Context;
-    if (!ws_deque_can_push(h->recv_queue))
+    if (!tt::try_deque_push_ok(h->recv_queue))
         return WS_E_OUTOFMEMORY;
     h->recv_queue.push_back(req);
     return WS_S_OK;

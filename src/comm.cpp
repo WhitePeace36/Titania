@@ -594,24 +594,6 @@ void set_lines(tt_comm *c, int set, int clear)
     if (c->lines && clear && comm_ioctl(c->fd, TIOCMBIC, &clear, &err) < 0 && (err == ENOTTY || err == EINVAL)) c->lines = false;
 }
 
-template <class D>
-static inline bool comm_deque_can_push(const D &d, size_t add = 1u) noexcept
-{
-    using T = typename D::value_type;
-    if (!add) return true;
-    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
-    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
-    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
-    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
-    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
-        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
-        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
-        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
-        !tt::checked_add(chunk_total, map_bytes, &need))
-        return false;
-    return tt::try_alloc_probe(need);
-}
-
 /* the queued operation: completes now, pends (overlapped handles) or waits (synchronous ones) */
 BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
 {
@@ -632,8 +614,8 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if ((op->kind == OP_READ && !comm_deque_can_push(c->reads)) ||
-        (op->kind == OP_WRITE && !comm_deque_can_push(c->writes))) {
+    if ((op->kind == OP_READ && !tt::try_deque_push_ok(c->reads)) ||
+        (op->kind == OP_WRITE && !tt::try_deque_push_ok(c->writes))) {
         pthread_mutex_unlock(&c->m);
         delete op;
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);

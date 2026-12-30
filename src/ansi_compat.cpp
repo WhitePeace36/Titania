@@ -19,6 +19,7 @@
 #include "util/unwind_undo.h"
 #include "user.h"
 #include "lnk.h"
+#include "shell32_ns.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -693,20 +694,8 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
         target.resize(len);
         memcpy(target.data(), pv, len * sizeof(WCHAR));
     } else if (kind == 0x0001 /* SHARD_PIDL */) {
-        /* Probe entire PIDL chain up to the terminating 0-length SHITEMID before handing to shell32 */
-        const BYTE *p = (const BYTE *)pv;
-        size_t walked = 0;
-        bool pidl_ok = false;
-        while (walked + sizeof(USHORT) <= 65536) {
-            if (!tt_mem_readable(p, sizeof(USHORT))) break;
-            USHORT cb = 0;
-            memcpy(&cb, p, sizeof cb);
-            if (cb == 0) { pidl_ok = true; break; }
-            if (cb < sizeof(USHORT) || walked + cb > 65536 || !tt_mem_readable(p, cb)) break;
-            p += cb;
-            walked += cb;
-        }
-        if (!pidl_ok) return;
+        /* Validate entire PIDL chain via fault-safe tt_peek_copy walker before handing to shell32 */
+        if (!tt_shell::pidl_size(pv, UINT32_MAX)) return;
         auto get_name = api<LONG (WINAPI *)(const void *, DWORD, LPWSTR *)>("shell32", "SHGetNameFromIDList");
         auto co_free = api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
         LPWSTR wpath = nullptr;

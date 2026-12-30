@@ -11,6 +11,7 @@
  * without stripping PROT_EXEC from sibling thunks), or a 1-slot-per-page RW<->RX page.
  */
 #include "titania.h"
+#include "util/try_alloc.h"
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
@@ -118,6 +119,10 @@ static WINAPI void *tt_AtlThunk_AllocateData(void)
                 return slab.rx_base + s * THUNK_SLOT_SIZE;
             }
         }
+    }
+    if (!tt::try_vec_grow(g_slabs, g_slabs.size() + 1u)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
     ThunkSlab fresh;
     if (!alloc_slab(fresh)) {

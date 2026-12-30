@@ -3055,24 +3055,6 @@ static WINAPI HRESULT_W705 tt_SetIoRingCompletionEvent(HANDLE h, HANDLE hEvent)
     return 0;
 }
 
-template <class D>
-static inline bool ioring_deque_can_push(const D &d, size_t add = 1u) noexcept
-{
-    using T = typename D::value_type;
-    if (!add) return true;
-    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
-    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
-    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
-    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
-    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
-        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
-        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
-        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
-        !tt::checked_add(chunk_total, map_bytes, &need))
-        return false;
-    return tt::try_alloc_probe(need);
-}
-
 static HRESULT_W705 ioring_push_sqe(HANDLE h, IoRingSqe &&sqe)
 {
     auto o = ioring_get(h);
@@ -3082,7 +3064,7 @@ static HRESULT_W705 ioring_push_sqe(HANDLE h, IoRingSqe &&sqe)
         pthread_mutex_unlock(&o->mu);
         return (HRESULT_W705)0x80460002; /* IORING_E_SUBMISSION_QUEUE_FULL */
     }
-    if (!ioring_deque_can_push(o->sq)) {
+    if (!tt::try_deque_push_ok(o->sq)) {
         pthread_mutex_unlock(&o->mu);
         return (HRESULT_W705)0x8007000E; /* E_OUTOFMEMORY */
     }
@@ -3207,7 +3189,7 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
         if (take == o->sq.size()) {
             batch.swap(o->sq);
         } else {
-            if (!ioring_deque_can_push(batch, take)) {
+            if (!tt::try_deque_push_n_ok(batch, take)) {
                 pthread_mutex_unlock(&o->mu);
                 return (HRESULT_W705)0x8007000E; /* E_OUTOFMEMORY */
             }
@@ -3363,12 +3345,12 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
     size_t cq_space = o->cq.size() < o->cq_cap ? (o->cq_cap - o->cq.size()) : 0;
     size_t cq_take = done.size() < cq_space ? done.size() : cq_space;
     if (cq_take) {
-        if (ioring_deque_can_push(o->cq, cq_take)) {
+        if (tt::try_deque_push_n_ok(o->cq, cq_take)) {
             for (size_t i = 0; i < cq_take; i++) o->cq.push_back(done[i]);
             cq_pushed = true;
         } else {
             for (size_t i = 0; i < cq_take; i++) {
-                if (!ioring_deque_can_push(o->cq)) { cq_oom = true; break; }
+                if (!tt::try_deque_push_ok(o->cq)) { cq_oom = true; break; }
                 o->cq.push_back(done[i]);
                 cq_pushed = true;
             }

@@ -21,6 +21,7 @@
 #include "util/io_threads.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
+#include "util/try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
@@ -423,36 +424,6 @@ static inline void *com_vslot(const void *obj, size_t idx)
 [[gnu::noinline, gnu::noipa]] static bool ds_probe_read(const void *p, size_t n) { return tt_probe_read(p, n); }
 [[gnu::noinline, gnu::noipa]] static bool ds_probe_write(void *p, size_t n) { return tt_probe_write(p, n); }
 
-template <class D>
-static inline bool ds_deque_probe_bytes(const D &d, size_t add, size_t *out) noexcept
-{
-    using T = typename D::value_type;
-    if (!add) { *out = 0; return true; }
-    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
-    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
-    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
-    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0;
-    return tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) &&
-           tt::checked_add(chunks, (size_t)8u, &map_slots) &&
-           tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) &&
-           tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) &&
-           tt::checked_add(chunk_total, map_bytes, out);
-}
-
-template <class M>
-static inline bool ds_umap_probe_bytes(const M &m, size_t *out) noexcept
-{
-    size_t need = sizeof(typename M::value_type) + 64u;
-    if (m.size() + 1u >= m.bucket_count()) {
-        size_t bc = m.bucket_count() < 16u ? 16u : m.bucket_count();
-        size_t rb = 0;
-        if (!tt::checked_mul(bc, (size_t)(3u * sizeof(void *)), &rb) ||
-            !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    *out = need;
-    return true;
-}
 static inline bool ds_in_user_range(const void *p, size_t n)
 {
     if (!n) return true;
@@ -1187,8 +1158,8 @@ public:
         {
             tt::ScopedLock l(lock_);
             size_t map_need = 0, deq_need = 0, total_need = 0;
-            if (!ds_umap_probe_bytes(inflight_, &map_need) ||
-                !ds_deque_probe_bytes(pending_, 1u, &deq_need) ||
+            if (!tt::hash_insert_probe_bytes(inflight_, &map_need) ||
+                !tt::deque_push_probe_bytes(pending_, 1u, &deq_need) ||
                 !tt::checked_add(map_need, deq_need, &total_need) ||
                 !tt::try_alloc_probe(total_need)) {
                 l.unlock();

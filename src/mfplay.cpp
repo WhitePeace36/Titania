@@ -1074,20 +1074,24 @@ public:
         return true;
     }
 
-    /* Atomically check shutdown_ and enqueue (M2); releases c unlocked if already shut down. */
-    bool queue_cmd(Cmd &&c)
+    /* Atomically check shutdown_ and enqueue (M2); releases c unlocked if already shut down or OOM. */
+    HRESULT queue_cmd(Cmd &&c)
     {
-        bool ok = false;
+        HRESULT hr = MF_E_SHUTDOWN;
         {
             tt::ScopedLock l(lock_);
             if (!shutdown_) {
-                cmds_.push_back(std::move(c));
-                pthread_cond_broadcast(&cond_);
-                ok = true;
+                if (!tt::try_deque_push_ok(cmds_)) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    cmds_.push_back(std::move(c));
+                    pthread_cond_broadcast(&cond_);
+                    hr = S_OK;
+                }
             }
         }
-        if (!ok) release_cmd(c);
-        return ok;
+        if (hr < 0) release_cmd(c);
+        return hr;
     }
 
     /* the callback itself or a message to the creating thread */
@@ -1104,7 +1108,7 @@ public:
             q.ev.header.pMediaPlayer = this;
             q.ev.header.eState = state_;
             q.ev.header.pPropertyStore = nullptr;
-            if (event_wnd_ && !shutdown_ && callback_) {
+            if (event_wnd_ && !shutdown_ && callback_ && tt::try_deque_push_ok(events_)) {
                 events_.push_back(q);
                 sent = tt_post_native(event_wnd_, WM_MFP_EVENT, (WPARAM)this, 0);
                 if (!sent) events_.pop_back();   /* that thread has ended (or its queue is full): the event is lost */
@@ -1236,19 +1240,6 @@ public:
         tt::ComBoxNode<IMFPMediaPlayerCallback_> *box = nullptr;
         unsigned n = 0;
     };
-
-    template <typename D>
-    static bool try_deque_push_ok(const D &d) noexcept
-    {
-        constexpr size_t elem_sz = sizeof(typename D::value_type);
-        constexpr size_t node_bytes = elem_sz > 512u ? elem_sz : 512u;
-        constexpr size_t per_node = elem_sz > 512u ? 1u : (512u / elem_sz);
-        size_t nodes = d.size() / per_node + 8u;
-        size_t map_bytes = 0, total = 0;
-        return tt::checked_mul(nodes, 2u * sizeof(void *), &map_bytes) &&
-               tt::checked_add(map_bytes, node_bytes, &total) &&
-               tt::try_alloc_probe(total);
-    }
 
     static void drain_cmd_deque(void *p)
     {
@@ -2388,6 +2379,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         Cmd c; c.kind = C_PLAY;
         cmds_.push_back(std::move(c));
         pthread_cond_broadcast(&cond_);
@@ -2398,6 +2390,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         Cmd c; c.kind = C_PAUSE;
         cmds_.push_back(std::move(c));
         pthread_cond_broadcast(&cond_);
@@ -2408,6 +2401,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         Cmd c; c.kind = C_STOP;
         cmds_.push_back(std::move(c));
         pthread_cond_broadcast(&cond_);
@@ -2418,6 +2412,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         Cmd c; c.kind = C_FRAME_STEP;
         cmds_.push_back(std::move(c));
         pthread_cond_broadcast(&cond_);
@@ -2443,6 +2438,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         Cmd c; c.kind = C_SEEK; c.pos = target;
         cmds_.push_back(std::move(c));
         pthread_cond_broadcast(&cond_);
@@ -2514,6 +2510,7 @@ public:
         }
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         if (current_item_) rate_ = flRate;
         Cmd c; c.kind = C_RATE; c.rate = flRate;
         cmds_.push_back(std::move(c));
@@ -2585,7 +2582,7 @@ public:
         c.kind = C_CREATE_URL;
         c.url.assign((const char16_t *)pwszURL);
         c.user_data = dwUserData;
-        return queue_cmd(std::move(c)) ? S_OK : MF_E_SHUTDOWN;
+        return queue_cmd(std::move(c));
     }
     HRESULT WINAPI CreateMediaItemFromObject(tt::IUnknown *pIUnknownObj, BOOL fSync, DWORD_PTR dwUserData, IMFPMediaItem_ **ppMediaItem) override
     {
@@ -2610,7 +2607,7 @@ public:
         c.obj = pIUnknownObj;
         { tt::AppCall app; c.obj->AddRef(); }
         c.user_data = dwUserData;
-        return queue_cmd(std::move(c)) ? S_OK : MF_E_SHUTDOWN;
+        return queue_cmd(std::move(c));
     }
     HRESULT WINAPI SetMediaItem(IMFPMediaItem_ *pIMFPMediaItem) override
     {
@@ -2618,26 +2615,30 @@ public:
         MediaItem *item = MediaItem::unwrap(pIMFPMediaItem);
         if (!item) return E_INVALIDARG;
         if (item->player_ != this) { item->Release(); return E_INVALIDARG; }
-        bool ok = false;
+        HRESULT hr = MF_E_SHUTDOWN;
         {
             tt::ScopedLock l(lock_);
             if (!shutdown_) {
-                pending_set_count_++;
-                Cmd c;
-                c.kind = C_SET_ITEM;
-                c.item = item;
-                cmds_.push_back(std::move(c));
-                pthread_cond_broadcast(&cond_);
-                ok = true;
+                if (!tt::try_deque_push_ok(cmds_)) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    pending_set_count_++;
+                    Cmd c;
+                    c.kind = C_SET_ITEM;
+                    c.item = item;
+                    cmds_.push_back(std::move(c));
+                    pthread_cond_broadcast(&cond_);
+                    hr = S_OK;
+                }
             }
         }
-        if (!ok) { item->Release(); return MF_E_SHUTDOWN; }
+        if (hr < 0) { item->Release(); return hr; }
         return S_OK;
     }
     HRESULT WINAPI ClearMediaItem() override
     {
         Cmd c; c.kind = C_CLEAR_ITEM;
-        return queue_cmd(std::move(c)) ? S_OK : MF_E_SHUTDOWN;
+        return queue_cmd(std::move(c));
     }
     HRESULT WINAPI GetMediaItem(IMFPMediaItem_ **ppIMFPMediaItem) override
     {
@@ -2671,6 +2672,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (std::isnan(flVolume) || flVolume < 0.0f || flVolume > 1.0f) return E_INVALIDARG;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         volume_ = flVolume;
         Cmd c; c.kind = C_VOLUME;
         cmds_.push_back(std::move(c));
@@ -2694,6 +2696,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (std::isnan(flBalance) || flBalance < -1.0f || flBalance > 1.0f) return E_INVALIDARG;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         balance_ = flBalance;
         Cmd c; c.kind = C_VOLUME;
         cmds_.push_back(std::move(c));
@@ -2716,6 +2719,7 @@ public:
     {
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         mute_ = fMute ? TRUE : FALSE;
         Cmd c; c.kind = C_VOLUME;
         cmds_.push_back(std::move(c));
@@ -2805,6 +2809,7 @@ public:
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!hwnd_) return (HRESULT)0x80070578;
         if (!current_item_) return MF_E_INVALIDREQUEST;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         src_rect_ = rc;
         Cmd c; c.kind = C_VIDEO_CFG;
         cmds_.push_back(std::move(c));
@@ -2830,6 +2835,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_) return MF_E_INVALIDREQUEST;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         ar_mode_ = dwAspectRatioMode;
         Cmd c; c.kind = C_VIDEO_CFG;
         cmds_.push_back(std::move(c));
@@ -2877,6 +2883,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_) return MF_E_INVALIDREQUEST;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         border_color_ = Clr;
         Cmd c; c.kind = C_VIDEO_CFG;
         cmds_.push_back(std::move(c));
@@ -3007,7 +3014,7 @@ public:
                 else ev_oom = !events_.empty();
                 drop_cb.set(callback_.detach());   /* released on this thread; a call that runs holds its own reference */
                 if (worker_started_) {
-                    if (try_deque_push_ok(cmds_)) {
+                    if (tt::try_deque_push_ok(cmds_)) {
                         Cmd c; c.kind = C_SHUTDOWN;
                         cmds_.push_back(std::move(c));
                     }
@@ -3699,15 +3706,23 @@ static WINAPI HRESULT tt_MFPCreateMediaPlayer(const WCHAR *pwszURL, BOOL fStartP
         hr = player->create_item_sync(pwszURL, nullptr, 0, &item);
         if (hr < 0 || !item)
             return hr < 0 ? hr : E_FAIL;
+        bool queued = false;
         {
             tt::ScopedLock l(player->lock_);
-            player->pending_set_count_++;
-            Cmd c;
-            c.kind = C_SET_ITEM;
-            c.item = item;   /* takes ownership of initial ref */
-            c.auto_play = (fStartPlayback != FALSE);
-            player->cmds_.push_back(std::move(c));
-            pthread_cond_broadcast(&player->cond_);
+            if (tt::try_deque_push_ok(player->cmds_)) {
+                player->pending_set_count_++;
+                Cmd c;
+                c.kind = C_SET_ITEM;
+                c.item = item;   /* takes ownership of initial ref */
+                c.auto_play = (fStartPlayback != FALSE);
+                player->cmds_.push_back(std::move(c));
+                pthread_cond_broadcast(&player->cond_);
+                queued = true;
+            }
+        }
+        if (!queued) {
+            item->Release();
+            return E_OUTOFMEMORY;
         }
     }
 

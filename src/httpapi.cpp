@@ -1127,20 +1127,6 @@ enum class ChunkState { SizeLine, Data, DataCR, DataLF, Trailers, Done };
 enum HttpWait { WaitNone, WaitIdle, WaitHeader, WaitBody };
 constexpr USHORT HTTP_DEFAULT_LIMIT_S = 120;
 
-template <typename T>
-static inline bool try_deque_probe(const std::deque<T> &dq, size_t add = 1) noexcept {
-    if (!add) return true;
-    constexpr size_t chunk = sizeof(T) < 512u ? 512u : sizeof(T);
-    constexpr size_t per_chunk = chunk / sizeof(T) ? chunk / sizeof(T) : 1u;
-    size_t chunks = (add + per_chunk - 1u) / per_chunk + 1u;
-    size_t bytes = 0, map_bytes = 0, total = 0;
-    if (!tt::checked_mul(chunks, chunk, &bytes)) return false;
-    size_t map_slots = (dq.size() / per_chunk) + chunks + 8u;
-    if (!tt::checked_mul(map_slots, sizeof(void *) * 2u, &map_bytes)) return false;
-    if (!tt::checked_add(bytes, map_bytes, &total) || !tt::checked_add(total, (size_t)128u, &total)) return false;
-    return tt::try_alloc_probe(total);
-}
-
 struct TxSegment {
     tt::TryBuf mem;
     size_t mem_off = 0;
@@ -1280,7 +1266,7 @@ struct HttpConn {
         if (!n) return true;
         if (!tx_segs.empty() && tx_segs.back().fd < 0)
             return tx_segs.back().mem.append(p, n);
-        if (!try_deque_probe(tx_segs, 1)) return false;
+        if (!tt::try_deque_push_ok(tx_segs)) return false;
         TxSegment seg;
         if (!seg.mem.append(p, n)) return false;
         tx_segs.push_back(std::move(seg));
@@ -1676,7 +1662,7 @@ void sync_op_undo(void *p)
 
 bool enqueue_sync_op_locked(PendingOp *op, std::deque<PendingOp *> &list, tt::UnwindUndo &undo)
 {
-    if (!try_deque_probe(list, 1)) return false;
+    if (!tt::try_deque_push_ok(list)) return false;
     op->ov = nullptr;
     op->sync_listed = true;
     op->sync_list = &list;
@@ -3074,7 +3060,7 @@ void deliver_to_queue_locked(HttpConn *conn, HttpQueue *q, AsyncDoneList &done)
         complete_op_locked(op, err, nt, bytes, done);
         return;
     }
-    if (!try_deque_probe(q->queued_conns, 1)) {
+    if (!tt::try_deque_push_ok(q->queued_conns)) {
         send_simple_error_and_close_locked(conn, 503, "Service Unavailable", done);
         return;
     }
@@ -4470,7 +4456,7 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
                     TxSegment seg;
                     ULONG ae = trybuf_append_guest(seg.mem, ch.FromMemory.pBuffer, ch.FromMemory.BufferLength);
                     if (ae != NO_ERROR) return ae;
-                    if (!try_deque_probe(out_segs, 1))
+                    if (!tt::try_deque_push_ok(out_segs))
                         return ERR_NOT_ENOUGH_MEMORY;
                     out_segs.push_back(std::move(seg));
                 }
@@ -4516,7 +4502,7 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
                     seg.file_off = off + (uint64_t)got;
                     seg.file_rem = len - (uint64_t)got;
                 }
-                if (!try_deque_probe(out_segs, 1)) return ERR_NOT_ENOUGH_MEMORY;
+                if (!tt::try_deque_push_ok(out_segs)) return ERR_NOT_ENOUGH_MEMORY;
                 out_segs.push_back(std::move(seg));
             }
         } else if (ch.DataChunkType == ChunkFromFragmentCache || ch.DataChunkType == ChunkFromFragmentCacheEx) {
@@ -4584,7 +4570,7 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
             }
             if (ferr != NO_ERROR) return ferr;
             if (have_cached_seg) {
-                if (!try_deque_probe(out_segs, 1)) return ERR_NOT_ENOUGH_MEMORY;
+                if (!tt::try_deque_push_ok(out_segs)) return ERR_NOT_ENOUGH_MEMORY;
                 out_segs.push_back(std::move(cached_seg));
             }
         } else {
@@ -5992,13 +5978,11 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
     /* RequestId == HTTP_NULL_ID: check if a queued request is already waiting */
     if (!q->queued_conns.empty()) {
         HttpConn *conn = q->queued_conns.front();
-        q->queued_conns.pop_front();
         ULONG bytes = 0;
         ULONG err = pack_http_request_locked(conn, flags, req_buf, req_buf_len, bytes);
-        if (err == ERR_NOACCESS) {
-            q->queued_conns.push_front(conn);
+        if (err == ERR_NOACCESS)
             return ERR_NOACCESS;
-        }
+        q->queued_conns.pop_front();
         lk.unlock();
         if (bytes_returned && !tt_poke_copy(bytes_returned, &bytes, sizeof bytes)) return ERR_NOACCESS;
         if (ov) {
@@ -6015,9 +5999,12 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
 
     /* Nothing ready yet: pend (async) or block (sync) */
     if (ov) {
-        if (!try_deque_probe(q->recv_ops, 1)) return ERR_OUTOFMEMORY;
         auto *op = new (std::nothrow) PendingOp();
         if (!op) return ERR_OUTOFMEMORY;
+        if (!tt::try_deque_push_ok(q->recv_ops)) {
+            delete op;
+            return ERR_OUTOFMEMORY;
+        }
         if (!init_pending_ov_locked(ov)) {
             delete op;
             return ERR_NOACCESS;
@@ -6171,7 +6158,7 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
 
     /* Wait for more body bytes from the client socket (incremental FILL_BUFFER keeps pre_written, H2) */
     if (ov) {
-        if (!try_deque_probe(conn->body_ops, 1)) {
+        if (!tt::try_deque_push_ok(conn->body_ops)) {
             restore_consumed();
             wake_io_locked();
             unlock_and_flush_done(*lk, done);
@@ -6408,7 +6395,7 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
             return ERR_NOT_ENOUGH_MEMORY;
         total_wire = (ULONG)std::min<uint64_t>(total_wire64, UINT32_MAX);
     }
-    if (!try_deque_probe(conn->tx_segs, body_segs.size() + 1))
+    if (!tt::try_deque_push_n_ok(conn->tx_segs, body_segs.size() + 1))
         return ERR_NOT_ENOUGH_MEMORY;
     if (!conn->tx_append_mem(wire.data(), wire.size()))
         return ERR_NOT_ENOUGH_MEMORY;
@@ -6439,7 +6426,7 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
 
     /* Remaining bytes queued for POLLOUT on I/O thread */
     if (ov) {
-        if (!try_deque_probe(conn->tx_ops, 1)) {
+        if (!tt::try_deque_push_ok(conn->tx_ops)) {
             wake_io_locked();
             unlock_and_flush_done(*lk, done);
             return ERR_OUTOFMEMORY;
@@ -6537,7 +6524,7 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     if (!conn || conn->req_state != ReqState::SendingMore)
         return conn ? ERR_INVALID_PARAMETER : ERR_CONNECTION_INVALID;
 
-    if (!try_deque_probe(conn->tx_segs, body_segs.size()))
+    if (!tt::try_deque_push_n_ok(conn->tx_segs, body_segs.size()))
         return ERR_NOT_ENOUGH_MEMORY;
     if (disconnect) conn->disconnect_after_tx = true;
     if (!more_data) conn->req_state = ReqState::Finishing;
@@ -6563,7 +6550,7 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     }
 
     if (ov) {
-        if (!try_deque_probe(conn->tx_ops, 1)) {
+        if (!tt::try_deque_push_ok(conn->tx_ops)) {
             wake_io_locked();
             unlock_and_flush_done(*lk, done);
             return ERR_OUTOFMEMORY;
@@ -6878,9 +6865,12 @@ static WINAPI ULONG tt_HttpWaitForDemandStart(HANDLE queue, void *ov)
         return NO_ERROR;
     }
     if (ov) {
-        if (!try_deque_probe(q->demand_ops, 1)) return ERR_OUTOFMEMORY;
         auto *op = new (std::nothrow) PendingOp();
         if (!op) return ERR_OUTOFMEMORY;
+        if (!tt::try_deque_push_ok(q->demand_ops)) {
+            delete op;
+            return ERR_OUTOFMEMORY;
+        }
         if (!init_pending_ov_locked(ov)) {
             delete op;
             return ERR_NOACCESS;
@@ -6925,9 +6915,12 @@ static WINAPI ULONG tt_HttpWaitForDisconnectEx(HANDLE queue, uint64_t conn_id, U
     HttpConn *conn = (cit != g_conns.end() && cit->second && !cit->second->closing) ? cit->second : nullptr;
     if (!conn) return ERR_CONNECTION_INVALID;
     if (ov) {
-        if (!try_deque_probe(conn->disc_ops, 1)) return ERR_OUTOFMEMORY;
         auto *op = new (std::nothrow) PendingOp();
         if (!op) return ERR_OUTOFMEMORY;
+        if (!tt::try_deque_push_ok(conn->disc_ops)) {
+            delete op;
+            return ERR_OUTOFMEMORY;
+        }
         if (!init_pending_ov_locked(ov)) {
             delete op;
             return ERR_NOACCESS;

@@ -110,6 +110,66 @@ static inline bool try_str_reset_resize(S &s, size_t n) noexcept {
     return true;
 }
 
+/* Overflow-checked byte estimate for pushing `add` elements to a std::deque under -fno-exceptions
+ * (chunk = max(512, sizeof(T)), libstdc++ map reallocation slack = (chunks + 8) * 4 * sizeof(void*)). */
+template <typename D>
+static inline bool deque_push_probe_bytes(const D &dq, size_t add, size_t *out) noexcept {
+    using T = typename D::value_type;
+    if (!add) { *out = 0; return true; }
+    constexpr size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    constexpr size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
+    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0;
+    if (__builtin_add_overflow(new_chunks, (size_t)1u, &chunks) ||
+        __builtin_add_overflow(dq.size() / per_chunk, chunks, &chunks) ||
+        __builtin_add_overflow(chunks, (size_t)8u, &map_slots) ||
+        __builtin_mul_overflow(new_chunks, chunk_bytes, &chunk_total) ||
+        __builtin_mul_overflow(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
+        __builtin_add_overflow(chunk_total, map_bytes, out))
+        return false;
+    return true;
+}
+
+template <typename D>
+static inline bool try_deque_push_n_ok(const D &dq, size_t add, size_t extra_bytes = 0) noexcept {
+    size_t need = 0;
+    if (!deque_push_probe_bytes(dq, add, &need) ||
+        __builtin_add_overflow(need, extra_bytes, &need))
+        return false;
+    return !need || try_alloc_probe(need);
+}
+
+template <typename D>
+static inline bool try_deque_push_ok(const D &dq, size_t extra_bytes = 0) noexcept {
+    return try_deque_push_n_ok(dq, 1u, extra_bytes);
+}
+
+/* Overflow-checked single combined probe for inserting one entry into std::unordered_map/set
+ * (node + 64B slack + prime-rehash bucket table with bc >= 16 and 3*sizeof(void*) per bucket). */
+template <typename M>
+static inline bool hash_insert_probe_bytes(const M &m, size_t *out, size_t extra_bytes = 0) noexcept {
+    size_t next_sz = 0, need = 0;
+    if (__builtin_add_overflow(m.size(), (size_t)1u, &next_sz) ||
+        __builtin_add_overflow(sizeof(typename M::value_type), (size_t)64u, &need) ||
+        __builtin_add_overflow(need, extra_bytes, &need))
+        return false;
+    if (next_sz >= m.bucket_count()) {
+        size_t bc = m.bucket_count() < 16u ? 16u : m.bucket_count();
+        size_t rb = 0;
+        if (__builtin_mul_overflow(bc, (size_t)(3u * sizeof(void *)), &rb) ||
+            __builtin_add_overflow(need, rb, &need))
+            return false;
+    }
+    *out = need;
+    return true;
+}
+
+template <typename M>
+static inline bool try_hash_insert_probe(const M &m, size_t extra_bytes = 0) noexcept {
+    size_t need = 0;
+    return hash_insert_probe_bytes(m, &need, extra_bytes) && try_alloc_probe(need);
+}
+
 class TryBuf {
     char *p_ = nullptr;
     size_t n_ = 0, cap_ = 0;

@@ -2683,7 +2683,10 @@ static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size,
             if (!providers[i].tag) continue;
             bool dup = false;
             for (const auto &g : guids) if (g == providers[i].guid) { dup = true; break; }
-            if (!dup) guids.push_back(providers[i].guid);
+            if (!dup) {
+                if (!tt::try_vec_grow(guids, guids.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+                guids.push_back(providers[i].guid);
+            }
         }
         ULONG need = (ULONG)(guids.size() * sizeof(GUID));
         if (!tt_poke(ret, need)) return ERROR_INVALID_PARAMETER;
@@ -2710,6 +2713,7 @@ static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size,
                     ti.EnableProperty = e.enable_property;
                     ti.MatchAnyKeyword = e.match_any;
                     ti.MatchAllKeyword = e.match_all;
+                    if (!tt::try_vec_grow(enables, enables.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
                     enables.push_back(ti);
                 }
             }
