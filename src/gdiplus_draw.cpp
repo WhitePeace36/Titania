@@ -741,16 +741,31 @@ struct Paint {
 };
 
 /* ---------------------------------------------------------------- polygon fill */
-struct Edge { REAL x0, y0, x1, y1; int dir; };
+typedef GpEdge Edge;
 typedef std::vector<GpPointF> Poly;
 
 GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding, const GpBrush *brush)
 {
     GP_LOCK(g);
     REAL sh = centre_shift(g);
-    std::vector<Edge> edges;
+    struct ScratchGuard {
+        GpGraphics *g;
+        ~ScratchGuard() {
+            auto trim = [](auto &v) {
+                if (v.capacity() > 65536u) { typename std::remove_reference<decltype(v)>::type empty; v.swap(empty); }
+                else v.clear();
+            };
+            trim(g->sc_edges); trim(g->sc_cov); trim(g->sc_src); trim(g->sc_xs); trim(g->sc_active);
+        }
+    } sg{ g };
+    std::vector<Edge> &edges = g->sc_edges;
+    edges.clear();
     REAL minx = INFINITY, miny = INFINITY, maxx = -INFINITY, maxy = -INFINITY;
     for (const Poly &p : polys) {
+        if (!p.empty() && edges.capacity() - edges.size() < p.size()) {
+            size_t want = 0;
+            if (!tt::checked_add(edges.size(), p.size(), &want) || !tt::try_vec_grow(edges, want)) return OutOfMemory;
+        }
         for (size_t i = 0; i < p.size(); i++) {
             const GpPointF &a = p[i], &b = p[(i + 1) % p.size()];
             if (!isfinite(a.X) || !isfinite(a.Y)) return InvalidParameter;   /* Windows: an overflow, nothing drawn */
@@ -761,10 +776,9 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
     }
     if (edges.empty()) return Ok;
     auto clampi = [](REAL v) { return !(v > -1e8f) ? (INT)-100000000 : v > 1e8f ? (INT)100000000 : (INT)floorf(v); };
-    if (!g->bmp && g->hdc && brush && brush->type == BrushTypeSolidColor && (brush->color >> 24) == 0xff) {
+    if (!g->bmp && g->hdc && g->enhmeta && brush && brush->type == BrushTypeSolidColor && (brush->color >> 24) == 0xff) {
         const Gdi &f = gdi();
-        if (f.GetObjectType && f.GetObjectType(g->hdc) == 12 /* OBJ_ENHMETADC */ &&
-            f.BeginPath && f.EndPath && f.FillPath && f.PolyPolygon && f.CreateSolidBrush) {
+        if (f.BeginPath && f.EndPath && f.FillPath && f.PolyPolygon && f.CreateSolidBrush) {
             size_t total_pts = 0, total_cnts = 0;
             for (const Poly &p : polys) {
                 if (p.size() < 3) continue;
@@ -806,15 +820,20 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
     bool aa = antialias(g), copy = g->st.compositing == CompositingModeSourceCopy;
     Paint paint(brush, device_matrix(g), g->st.origin_x, g->st.origin_y, g->st.interp, 0.5f - centre_shift(g));
     INT w = x1 - x0;
-    std::vector<REAL> cov(w + 1);
-    std::vector<uint32_t> src(w);
-    std::vector<std::pair<REAL, int>> xs;
+    std::vector<REAL> &cov = g->sc_cov;
+    std::vector<uint32_t> &src = g->sc_src;
+    std::vector<std::pair<REAL, int>> &xs = g->sc_xs;
+    std::vector<const Edge *> &active = g->sc_active;
+    if (!tt::try_vec_grow(cov, (size_t)w + 1u) || !tt::try_vec_grow(src, (size_t)w)) return OutOfMemory;
+    cov.resize((size_t)w + 1u);
+    src.resize((size_t)w);
+    xs.clear();
+    active.clear();
     int nsub = !aa ? 1 : g->st.smoothing == 5 ? 8 : 4;
     REAL wsub = 1.0f / nsub;
     /* an active-edge list: the edges sorted by their top, entering when the sample line reaches it and leaving below
      * their bottom, so a scanline costs its crossing edges, not all of them (a long polyline's stroke has thousands) */
     std::sort(edges.begin(), edges.end(), [](const Edge &a, const Edge &b) { return a.y0 < b.y0; });
-    std::vector<const Edge *> active;
     size_t next = 0;
     for (INT y = y0; y < y1; y++) {
         tt::may_end();   /* (only pixels change in these loops) */
@@ -1430,6 +1449,31 @@ GpStatus gp::stroke_world(GpGraphics *g, const GpPen *pen, const GpPointF *pts, 
 {
     if (n < 0) return InvalidParameter;
     GpMatrix dm = device_matrix(g);
+    if (pen->compound.empty() && pen->align != 1) {
+        GpPointF spts[64];
+        std::vector<GpPointF> hpts;
+        GpPointF *dp = spts;
+        if (n > 64) {
+            if (!tt::try_vec_grow(hpts, (size_t)n)) return OutOfMemory;
+            hpts.resize((size_t)n);
+            dp = hpts.data();
+        }
+        for (INT i = 0; i < n; i++) dp[i] = xf(dm, pts[i].X, pts[i].Y);
+        REAL w = pen_width(g, pen, dm);
+        std::vector<REAL> pat;
+        dash_pattern(pen, w, pat);
+        INT r[4];
+        double cull[4] = { 0, 0, -1, -1 };
+        if (target_rect(g, r)) {
+            double grow = 2.0 * w + 2;
+            cull[0] = r[0] - grow; cull[1] = r[1] - grow; cull[2] = r[2] + grow; cull[3] = r[3] + grow;
+        }
+        size_t budget = DASH_BUDGET;
+        std::vector<Poly> quads;
+        if (!stroke_quads(quads, dp, n, closed, w, pat, pen, cull, budget)) return OutOfMemory;
+        if (quads.empty()) return Ok;
+        return fill_polys(g, quads, true, &pen->brush);
+    }
     std::vector<Poly> figs(1);
     if (!tt::try_vec_grow(figs[0], (size_t)n)) return OutOfMemory;
     figs[0].resize((size_t)n);
@@ -1463,6 +1507,7 @@ WINAPI TT_NOSP GpGraphics *new_hdc_graphics(HDC hdc)
     INT dx = f.GetDeviceCaps(hdc, 88 /* LOGPIXELSX */), dy = f.GetDeviceCaps(hdc, 90 /* LOGPIXELSY */);
     g->dpix = dx > 0 ? (REAL)dx : 96; g->dpiy = dy > 0 ? (REAL)dy : 96;
     g->printer = f.GetDeviceCaps(hdc, 2 /* TECHNOLOGY */) == 2 /* DT_RASPRINTER */;
+    g->enhmeta = f.GetObjectType && f.GetObjectType(hdc) == 12 /* OBJ_ENHMETADC */;
     if (f.GetCurrentObject) {
         HANDLE cur_bm = f.GetCurrentObject(hdc, 7 /* OBJ_BITMAP */);
         if (cur_bm) {
@@ -2286,10 +2331,160 @@ static WINAPI TT_NOSP GpStatus tt_GdipGraphicsClear(GpGraphics *g, ARGB c)
     }
     return surf_end(g, s);
 }
+/* Axis-aligned rectangle fast path: bit-for-bit identical coverage to fill_polys(),
+ * zero heap std::vector allocations, direct span blit for solid & texture/gradient/hatch brushes,
+ * and single surf_begin/surf_end batch for GdipFillRectangles(I). */
+static inline int solid_axis_rect_px(const GpMatrix &dm, REAL sh, bool aa, REAL x, REAL y, REAL w, REAL h, INT out[4])
+{
+    if (w <= 0 || h <= 0) { out[0] = out[1] = out[2] = out[3] = 0; return 1; }
+    REAL rx0 = x * dm.m[0] + dm.m[4], rx1 = (x + w) * dm.m[0] + dm.m[4];
+    REAL ry0 = y * dm.m[3] + dm.m[5], ry1 = (y + h) * dm.m[3] + dm.m[5];
+    if (!isfinite(rx0) || !isfinite(rx1) || !isfinite(ry0) || !isfinite(ry1)) return -1;
+    if (rx0 > rx1) std::swap(rx0, rx1);
+    if (ry0 > ry1) std::swap(ry0, ry1);
+    REAL fx0 = rx0 + sh, fx1 = rx1 + sh, fy0 = ry0 + sh, fy1 = ry1 + sh;
+    if (!isfinite(fx0) || !isfinite(fx1) || !isfinite(fy0) || !isfinite(fy1)) return -1;
+    auto clamp_f = [](REAL v) { return !(v > -1e8f) ? -1e8f : v > 1e8f ? 1e8f : v; };
+    if (aa) {
+        if (fx0 < -1e8f || fx1 > 1e8f || fy0 < -1e8f || fy1 > 1e8f) return 0;
+        if (fx0 != floorf(fx0) || fx1 != floorf(fx1) || fy0 != floorf(fy0) || fy1 != floorf(fy1)) return 0;
+        out[0] = (INT)fx0; out[1] = (INT)fy0; out[2] = (INT)fx1; out[3] = (INT)fy1;
+        return 1;
+    }
+    out[0] = ceil_i(clamp_f(fx0 - 0.5f));
+    out[1] = ceil_i(clamp_f(fy0 - 0.5f));
+    out[2] = ceil_i(clamp_f(fx1 - 0.5f));
+    out[3] = ceil_i(clamp_f(fy1 - 0.5f));
+    return 1;
+}
+static inline void fill_solid_span_rect(const Surf &s, ClipCursor &cc, INT x0, INT y0, INT x1, INT y1, uint32_t sp, bool copy)
+{
+    bool opaque = copy || (sp >> 24) == 255u;
+    for (INT y = y0; y < y1; y++) {
+        tt::may_end();
+        BYTE *row = s.p + (size_t)(y - s.y0) * s.stride;
+        cc.row(y, x0, x1, [&](INT ra, INT rb) {
+            if (opaque) {
+                uint32_t *dst = (uint32_t *)row;
+                for (INT px = ra - s.x0; px < rb - s.x0; px++) dst[px] = sp;
+            } else {
+                for (INT px = ra - s.x0; px < rb - s.x0; px++) blend(row + (size_t)px * 4, sp, 256, false);
+            }
+        });
+    }
+}
+static inline void fill_paint_span_rect(const Surf &s, ClipCursor &cc, INT x0, INT y0, INT x1, INT y1, const Paint &paint, uint32_t *src, bool copy)
+{
+    for (INT y = y0; y < y1; y++) {
+        tt::may_end();
+        BYTE *row = s.p + (size_t)(y - s.y0) * s.stride;
+        cc.row(y, x0, x1, [&](INT ra, INT rb) {
+            uint32_t *dst = (uint32_t *)row + (ra - s.x0);
+            INT len = rb - ra;
+            if (copy) {
+                paint.span(ra, rb, y, dst);
+                return;
+            }
+            paint.span(ra, rb, y, src);
+            for (INT k = 0; k < len; k++) {
+                uint32_t sp = src[k];
+                if ((sp >> 24) == 255u) dst[k] = sp;
+                else if (sp) blend((BYTE *)(dst + k), sp, 256, false);
+            }
+        });
+    }
+}
+template <class RectT>
+static bool fill_solid_rects_fast(GpGraphics *g, const GpBrush *b, const RectT *rects, INT n, GpStatus *out_st)
+{
+    if (g->enhmeta && b->type == BrushTypeSolidColor && (b->color >> 24) == 0xff) return false;
+    GpMatrix dm = device_matrix(g);
+    if (dm.m[1] != 0.0f || dm.m[2] != 0.0f) return false;
+    REAL sh = centre_shift(g);
+    bool aa = antialias(g);
+    INT ux0 = 100000000, uy0 = 100000000, ux1 = -100000000, uy1 = -100000000;
+    uint64_t sum_area = 0;
+    bool any = false;
+    for (INT i = 0; i < n; i++) {
+        INT pr[4];
+        int rc = solid_axis_rect_px(dm, sh, aa, (REAL)rects[i].X, (REAL)rects[i].Y, (REAL)rects[i].Width, (REAL)rects[i].Height, pr);
+        if (rc <= 0) return false;
+        if (pr[0] < pr[2] && pr[1] < pr[3]) {
+            if (pr[0] < ux0) ux0 = pr[0];
+            if (pr[1] < uy0) uy0 = pr[1];
+            if (pr[2] > ux1) ux1 = pr[2];
+            if (pr[3] > uy1) uy1 = pr[3];
+            uint64_t a = (uint64_t)(int64_t)(pr[2] - pr[0]) * (uint64_t)(int64_t)(pr[3] - pr[1]);
+            sum_area = (a > UINT64_MAX - sum_area) ? UINT64_MAX : (sum_area + a);
+            any = true;
+        }
+    }
+    if (!any) { *out_st = Ok; return true; }
+    ClipCursor cc;
+    if (!clip_rect(g, ux0, uy0, ux1, uy1, &cc)) { *out_st = Ok; return true; }
+    if (n > 1 && !(g->bmp && g->bmp->fmt == PF_32bppPARGB)) {
+        uint64_t union_area = (uint64_t)(int64_t)(ux1 - ux0) * (uint64_t)(int64_t)(uy1 - uy0);
+        if (union_area > 262144ULL && sum_area <= UINT64_MAX / 4ULL && union_area > 4ULL * sum_area)
+            return false;
+    }
+    Surf s;
+    GpStatus st = surf_begin(g, ux0, uy0, ux1, uy1, s);
+    if (st != Ok) { *out_st = st; return true; }
+    bool copy = g->st.compositing == CompositingModeSourceCopy;
+    if (b->type == BrushTypeSolidColor) {
+        uint32_t sp = premul(b->color);
+        if (n == 1) {
+            fill_solid_span_rect(s, cc, ux0, uy0, ux1, uy1, sp, copy);
+        } else {
+            for (INT i = 0; i < n; i++) {
+                INT pr[4];
+                if (solid_axis_rect_px(dm, sh, aa, (REAL)rects[i].X, (REAL)rects[i].Y, (REAL)rects[i].Width, (REAL)rects[i].Height, pr) <= 0)
+                    continue;
+                INT rx0 = std::max(pr[0], ux0), ry0 = std::max(pr[1], uy0);
+                INT rx1 = std::min(pr[2], ux1), ry1 = std::min(pr[3], uy1);
+                if (rx0 >= rx1 || ry0 >= ry1) continue;
+                cc.bi = 0;
+                fill_solid_span_rect(s, cc, rx0, ry0, rx1, ry1, sp, copy);
+            }
+        }
+    } else {
+        Paint paint(b, dm, g->st.origin_x, g->st.origin_y, g->st.interp, 0.5f - sh);
+        uint32_t *src_ptr = nullptr;
+        struct SrcTrim {
+            std::vector<uint32_t> &v;
+            ~SrcTrim() { if (v.capacity() > 65536u) { std::vector<uint32_t> empty; v.swap(empty); } else v.clear(); }
+        } strim{ g->sc_src };
+        if (!copy) {
+            INT w = ux1 - ux0;
+            if (!tt::try_vec_grow(g->sc_src, (size_t)w)) { *out_st = OutOfMemory; return true; }
+            g->sc_src.resize((size_t)w);
+            src_ptr = g->sc_src.data();
+        }
+        if (n == 1) {
+            fill_paint_span_rect(s, cc, ux0, uy0, ux1, uy1, paint, src_ptr, copy);
+        } else {
+            for (INT i = 0; i < n; i++) {
+                INT pr[4];
+                if (solid_axis_rect_px(dm, sh, aa, (REAL)rects[i].X, (REAL)rects[i].Y, (REAL)rects[i].Width, (REAL)rects[i].Height, pr) <= 0)
+                    continue;
+                INT rx0 = std::max(pr[0], ux0), ry0 = std::max(pr[1], uy0);
+                INT rx1 = std::min(pr[2], ux1), ry1 = std::min(pr[3], uy1);
+                if (rx0 >= rx1 || ry0 >= ry1) continue;
+                cc.bi = 0;
+                fill_paint_span_rect(s, cc, rx0, ry0, rx1, ry1, paint, src_ptr, copy);
+            }
+        }
+    }
+    *out_st = surf_end(g, s);
+    return true;
+}
 static WINAPI TT_NOSP GpStatus fill_rect_locked(GpGraphics *g, GpBrush *b, REAL x, REAL y, REAL w, REAL h)
 {
     if (w <= 0 || h <= 0) return Ok;   /* Windows draws nothing (and reports Ok) */
     if (gp_has_meta(g) && meta_is_recording(g)) { GpRectF r = { x, y, w, h }; meta_rec_fill_rects(g, b, &r, 1); return Ok; }
+    GpRectF r = { x, y, w, h };
+    GpStatus fst = Ok;
+    if (fill_solid_rects_fast(g, b, &r, 1, &fst)) return fst;
     return fill_polys(g, { rect_poly(device_matrix(g), x, y, w, h) }, false, b);
 }
 static WINAPI TT_NOSP GpStatus tt_GdipFillRectangle(GpGraphics *g, GpBrush *b, REAL x, REAL y, REAL w, REAL h)
@@ -2308,6 +2503,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipFillRectangles(GpGraphics *g, GpBrush *b, 
     if (!gp_valid(b, GP_KIND_BRUSH) || !r || n <= 0 ||
         !gp_probe_read_array(r, (size_t)n, sizeof(*r))) return InvalidParameter;
     if (gp_has_meta(g) && meta_is_recording(g)) { meta_rec_fill_rects(g, b, r, n); return Ok; }
+    if (fill_solid_rects_fast(g, b, r, n, &st)) return st;
     for (INT i = 0; i < n && st == Ok; i++) st = fill_rect_locked(g, b, r[i].X, r[i].Y, r[i].Width, r[i].Height);
     return st;
 }
@@ -2320,14 +2516,21 @@ static WINAPI TT_NOSP GpStatus tt_GdipFillRectanglesI(GpGraphics *g, GpBrush *b,
     if (!gp_valid(b, GP_KIND_BRUSH) || !r || n <= 0 ||
         !gp_probe_read_array(r, (size_t)n, sizeof(*r))) return InvalidParameter;
     if (gp_has_meta(g) && meta_is_recording(g)) {
-        size_t bytes = 0;
-        if (!tt::checked_mul((size_t)n, sizeof(GpRectF), &bytes)) return OutOfMemory;
-        std::unique_ptr<GpRectF[], decltype(&free)> rf((GpRectF *)malloc(bytes), &free);
-        if (!rf) return OutOfMemory;
+        GpRectF sbuf[64];
+        std::unique_ptr<GpRectF[], decltype(&free)> heap(nullptr, &free);
+        GpRectF *rf = sbuf;
+        if (n > 64) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)n, sizeof(GpRectF), &bytes)) return OutOfMemory;
+            heap.reset((GpRectF *)malloc(bytes));
+            if (!heap) return OutOfMemory;
+            rf = heap.get();
+        }
         for (INT i = 0; i < n; i++) rf[(size_t)i] = { (REAL)r[i].X, (REAL)r[i].Y, (REAL)r[i].Width, (REAL)r[i].Height };
-        meta_rec_fill_rects(g, b, rf.get(), n);
+        meta_rec_fill_rects(g, b, rf, n);
         return Ok;
     }
+    if (fill_solid_rects_fast(g, b, r, n, &st)) return st;
     for (INT i = 0; i < n && st == Ok; i++) st = fill_rect_locked(g, b, (REAL)r[i].X, (REAL)r[i].Y, (REAL)r[i].Width, (REAL)r[i].Height);
     return st;
 }
@@ -2362,12 +2565,18 @@ static WINAPI TT_NOSP GpStatus tt_GdipFillPolygonI(GpGraphics *g, GpBrush *b, co
     if (!p || n <= 0) return InvalidParameter;
     if ((uint64_t)(UINT)n * sizeof(GpPointF) > UINT32_MAX) return OutOfMemory;
     if (!gp_probe_read_array(p, (size_t)n, sizeof(*p))) return InvalidParameter;
-    size_t bytes = 0;
-    if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &bytes)) return OutOfMemory;
-    std::unique_ptr<GpPointF[], decltype(&free)> f((GpPointF *)malloc(bytes), &free);
-    if (!f) return OutOfMemory;
+    GpPointF sbuf[64];
+    std::unique_ptr<GpPointF[], decltype(&free)> heap(nullptr, &free);
+    GpPointF *f = sbuf;
+    if (n > 64) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &bytes)) return OutOfMemory;
+        heap.reset((GpPointF *)malloc(bytes));
+        if (!heap) return OutOfMemory;
+        f = heap.get();
+    }
     for (INT i = 0; i < n; i++) f[i] = { (REAL)p[i].X, (REAL)p[i].Y };
-    return tt_GdipFillPolygon(g, b, f.get(), n, mode);
+    return tt_GdipFillPolygon(g, b, f, n, mode);
 }
 static WINAPI GpStatus tt_GdipFillPolygon2(GpGraphics *g, GpBrush *b, const GpPointF *p, INT n) { return tt_GdipFillPolygon(g, b, p, n, FillModeAlternate); }
 static WINAPI GpStatus tt_GdipFillPolygon2I(GpGraphics *g, GpBrush *b, const GpPoint *p, INT n) { return tt_GdipFillPolygonI(g, b, p, n, FillModeAlternate); }
@@ -2386,12 +2595,18 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawLinesI(GpGraphics *g, GpPen *pen, cons
     if (!p || n < 2) return InvalidParameter;
     if ((uint64_t)(UINT)n * sizeof(GpPointF) > UINT32_MAX) return OutOfMemory;
     if (!gp_probe_read_array(p, (size_t)n, sizeof(*p))) return InvalidParameter;
-    size_t bytes = 0;
-    if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &bytes)) return OutOfMemory;
-    std::unique_ptr<GpPointF[], decltype(&free)> f((GpPointF *)malloc(bytes), &free);
-    if (!f) return OutOfMemory;
+    GpPointF sbuf[64];
+    std::unique_ptr<GpPointF[], decltype(&free)> heap(nullptr, &free);
+    GpPointF *f = sbuf;
+    if (n > 64) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &bytes)) return OutOfMemory;
+        heap.reset((GpPointF *)malloc(bytes));
+        if (!heap) return OutOfMemory;
+        f = heap.get();
+    }
     for (INT i = 0; i < n; i++) f[i] = { (REAL)p[i].X, (REAL)p[i].Y };
-    return tt_GdipDrawLines(g, pen, f.get(), n);
+    return tt_GdipDrawLines(g, pen, f, n);
 }
 static WINAPI TT_NOSP GpStatus tt_GdipDrawLine(GpGraphics *g, GpPen *pen, REAL x1, REAL y1, REAL x2, REAL y2)
 {
@@ -2414,12 +2629,18 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawPolygonI(GpGraphics *g, GpPen *pen, co
     if (!p || n < 2) return InvalidParameter;
     if ((uint64_t)(UINT)n * sizeof(GpPointF) > UINT32_MAX) return OutOfMemory;
     if (!gp_probe_read_array(p, (size_t)n, sizeof(*p))) return InvalidParameter;
-    size_t bytes = 0;
-    if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &bytes)) return OutOfMemory;
-    std::unique_ptr<GpPointF[], decltype(&free)> f((GpPointF *)malloc(bytes), &free);
-    if (!f) return OutOfMemory;
+    GpPointF sbuf[64];
+    std::unique_ptr<GpPointF[], decltype(&free)> heap(nullptr, &free);
+    GpPointF *f = sbuf;
+    if (n > 64) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &bytes)) return OutOfMemory;
+        heap.reset((GpPointF *)malloc(bytes));
+        if (!heap) return OutOfMemory;
+        f = heap.get();
+    }
     for (INT i = 0; i < n; i++) f[i] = { (REAL)p[i].X, (REAL)p[i].Y };
-    return tt_GdipDrawPolygon(g, pen, f.get(), n);
+    return tt_GdipDrawPolygon(g, pen, f, n);
 }
 static WINAPI TT_NOSP GpStatus draw_rect_locked(GpGraphics *g, GpPen *pen, REAL x, REAL y, REAL w, REAL h)
 {
@@ -2455,12 +2676,18 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawRectanglesI(GpGraphics *g, GpPen *pen,
     if (!gp_valid(pen, GP_KIND_PEN) || !r || n <= 0 ||
         !gp_probe_read_array(r, (size_t)n, sizeof(*r))) return InvalidParameter;
     if (gp_has_meta(g) && meta_is_recording(g)) {
-        size_t bytes = 0;
-        if (!tt::checked_mul((size_t)n, sizeof(GpRectF), &bytes)) return OutOfMemory;
-        std::unique_ptr<GpRectF[], decltype(&free)> rf((GpRectF *)malloc(bytes), &free);
-        if (!rf) return OutOfMemory;
+        GpRectF sbuf[64];
+        std::unique_ptr<GpRectF[], decltype(&free)> heap(nullptr, &free);
+        GpRectF *rf = sbuf;
+        if (n > 64) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)n, sizeof(GpRectF), &bytes)) return OutOfMemory;
+            heap.reset((GpRectF *)malloc(bytes));
+            if (!heap) return OutOfMemory;
+            rf = heap.get();
+        }
         for (INT i = 0; i < n; i++) rf[(size_t)i] = { (REAL)r[i].X, (REAL)r[i].Y, (REAL)r[i].Width, (REAL)r[i].Height };
-        meta_rec_draw_rects(g, pen, rf.get(), n);
+        meta_rec_draw_rects(g, pen, rf, n);
         return Ok;
     }
     for (INT i = 0; i < n && st == Ok; i++) st = draw_rect_locked(g, pen, (REAL)r[i].X, (REAL)r[i].Y, (REAL)r[i].Width, (REAL)r[i].Height);

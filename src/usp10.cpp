@@ -26,6 +26,7 @@
 #include "ui.h"
 #include "util/guest_array.h"
 #include "util/read_once.h"
+#include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include <dlfcn.h>
 #include <math.h>
@@ -957,6 +958,41 @@ constexpr size_t IDLE_MAX = 16;
 usp_cache *idle[IDLE_MAX];                /* caches nobody references, least recently released first (zero-alloc teardown) */
 size_t idle_n = 0;
 
+/* 64-stripe live cache table + lock-free per-stripe seqlock cache so hot get_cache(*psc != NULL)
+ * avoids the global caches_lock mutex completely (zero artificial cache limit).
+ * Lock order: caches_lock -> g_usp_live[s].lock (never reversed). */
+static constexpr unsigned USP_LIVE_STRIPES = 64u;
+static constexpr unsigned USP_LIVE_SLOTS = 16u;
+struct UspLiveSlot {
+    uint32_t seq;
+    uintptr_t ptr;
+};
+struct alignas(64) UspLiveStripe {
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    std::unordered_set<usp_cache *> *set = nullptr;
+    alignas(64) UspLiveSlot cache[USP_LIVE_SLOTS] = {};
+};
+static UspLiveStripe g_usp_live[USP_LIVE_STRIPES];
+
+static inline unsigned usp_live_hash(const void *p)
+{
+#if TT_64
+    uint64_t h = ((uint64_t)(uintptr_t)p >> 3) * 0x9e3779b97f4a7c15ull;
+    return (unsigned)(h >> 54);
+#else
+    uint32_t h = ((uint32_t)(uintptr_t)p >> 2) * 0x9e3779b9u;
+    return (unsigned)(h >> 22);
+#endif
+}
+static inline void usp_slot_write(UspLiveSlot &cs, uintptr_t val)
+{
+    uint32_t s = __atomic_load_n(&cs.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&cs.seq, s + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&cs.ptr, val, __ATOMIC_RELAXED);
+    __atomic_store_n(&cs.seq, s + 2u, __ATOMIC_RELEASE);
+}
+
 template <class C>
 inline bool usp_hash_insert_probe(const C &c, size_t extra = 0)
 {
@@ -973,6 +1009,139 @@ inline bool usp_hash_insert_probe(const C &c, size_t extra = 0)
     }
     return tt::try_alloc_probe(need);
 }
+
+static bool usp_live_reg(usp_cache *c)
+{
+    unsigned h = usp_live_hash(c);
+    UspLiveStripe &st = g_usp_live[h & (USP_LIVE_STRIPES - 1u)];
+    UspLiveSlot &cs = st.cache[(h >> 6) & (USP_LIVE_SLOTS - 1u)];
+    tt::ScopedWrLock l(st.lock);
+    if (!st.set) {
+        st.set = new (std::nothrow) std::unordered_set<usp_cache *>();
+        if (!st.set) return false;
+    }
+    if (!usp_hash_insert_probe(*st.set)) return false;
+    st.set->insert(c);
+    usp_slot_write(cs, (uintptr_t)c);
+    return true;
+}
+static void usp_live_publish(usp_cache *c)
+{
+    unsigned h = usp_live_hash(c);
+    UspLiveStripe &st = g_usp_live[h & (USP_LIVE_STRIPES - 1u)];
+    UspLiveSlot &cs = st.cache[(h >> 6) & (USP_LIVE_SLOTS - 1u)];
+    tt::ScopedWrLock l(st.lock);
+    usp_slot_write(cs, (uintptr_t)c);
+}
+static void usp_live_unpublish(usp_cache *c)
+{
+    unsigned h = usp_live_hash(c);
+    UspLiveStripe &st = g_usp_live[h & (USP_LIVE_STRIPES - 1u)];
+    UspLiveSlot &cs = st.cache[(h >> 6) & (USP_LIVE_SLOTS - 1u)];
+    tt::ScopedWrLock l(st.lock);
+    if (__atomic_load_n(&cs.ptr, __ATOMIC_RELAXED) == (uintptr_t)c)
+        usp_slot_write(cs, (uintptr_t)0);
+}
+static void usp_live_unreg(usp_cache *c)
+{
+    unsigned h = usp_live_hash(c);
+    UspLiveStripe &st = g_usp_live[h & (USP_LIVE_STRIPES - 1u)];
+    UspLiveSlot &cs = st.cache[(h >> 6) & (USP_LIVE_SLOTS - 1u)];
+    tt::ScopedWrLock l(st.lock);
+    if (st.set) st.set->erase(c);
+    if (__atomic_load_n(&cs.ptr, __ATOMIC_RELAXED) == (uintptr_t)c)
+        usp_slot_write(cs, (uintptr_t)0);
+}
+static WINAPI __attribute__((noinline, cold)) bool usp_live_valid_slow(usp_cache *c)
+{
+    unsigned h = usp_live_hash(c);
+    UspLiveStripe &st = g_usp_live[h & (USP_LIVE_STRIPES - 1u)];
+    tt::ScopedRdLock l(st.lock);
+    if (!st.set) return false;
+    auto it = st.set->find(c);
+    return it != st.set->end() && __atomic_load_n(&(*it)->refs, __ATOMIC_ACQUIRE) > 0;
+}
+static inline __attribute__((always_inline)) bool usp_live_valid_fast(usp_cache *c)
+{
+    unsigned h = usp_live_hash(c);
+    const UspLiveStripe &st = g_usp_live[h & (USP_LIVE_STRIPES - 1u)];
+    const UspLiveSlot &cs = st.cache[(h >> 6) & (USP_LIVE_SLOTS - 1u)];
+    uint32_t s1 = __atomic_load_n(&cs.seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((s1 & 1u) == 0u, 1)) {
+        uintptr_t cp = __atomic_load_n(&cs.ptr, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&cs.seq, __ATOMIC_RELAXED);
+        if (__builtin_expect(s1 == s2 && cp == (uintptr_t)c, 1))
+            return true;
+    }
+    return usp_live_valid_slow(c);
+}
+
+/* Stack-SBO buffer with OOM-guarded heap spill via tt::try_vec_grow (zero artificial cap). */
+template <class T, size_t N>
+struct UspSmallBuf {
+    T sbuf_[N];
+    std::vector<T> heap_;
+    size_t len_ = 0;
+    bool on_heap_ = false;
+    T *data() { return on_heap_ ? heap_.data() : sbuf_; }
+    const T *data() const { return on_heap_ ? heap_.data() : sbuf_; }
+    size_t size() const { return on_heap_ ? heap_.size() : len_; }
+    bool empty() const { return size() == 0; }
+    T &operator[](size_t i) { return data()[i]; }
+    const T &operator[](size_t i) const { return data()[i]; }
+    T &back() { return data()[size() - 1]; }
+    T *begin() { return data(); }
+    T *end() { return data() + size(); }
+    const T *begin() const { return data(); }
+    const T *end() const { return data() + size(); }
+    bool ensure_cap(size_t total)
+    {
+        if (!on_heap_) {
+            if (total <= N) return true;
+            if (!tt::try_vec_grow(heap_, total)) return false;
+            if (len_ > 0 && len_ <= N) heap_.assign(sbuf_, sbuf_ + len_);
+            on_heap_ = true;
+            return true;
+        }
+        return total <= heap_.capacity() || tt::try_vec_grow(heap_, total);
+    }
+    bool resize(size_t n)
+    {
+        if (!on_heap_ && len_ == 0 && n > N) {
+            if (!tt::try_vec_grow(heap_, n)) return false;
+            heap_.resize(n);
+            on_heap_ = true;
+            return true;
+        }
+        if (!ensure_cap(n)) return false;
+        if (on_heap_) heap_.resize(n);
+        else len_ = n;
+        return true;
+    }
+    bool fill(size_t n, const T &val)
+    {
+        if (!resize(n)) return false;
+        std::fill(data(), data() + n, val);
+        return true;
+    }
+    bool push_back(const T &v)
+    {
+        if (!on_heap_) {
+            if (len_ < N) { sbuf_[len_++] = v; return true; }
+            if (!ensure_cap(len_ + 1)) return false;
+        } else if (heap_.size() == heap_.capacity()) {
+            if (!tt::try_vec_grow(heap_, heap_.size() + 1)) return false;
+        }
+        heap_.push_back(v);
+        return true;
+    }
+    void clear()
+    {
+        if (on_heap_) heap_.clear();
+        else len_ = 0;
+    }
+};
 
 typedef HANDLE (WINAPI *GetCurrentObject_t)(HDC, UINT);
 typedef int (WINAPI *GetObjectW_t)(HANDLE, int, void *);
@@ -1289,10 +1458,9 @@ static WINAPI __attribute__((noinline)) HRESULT get_cache(HDC hdc, void **psc, u
     void *sc_val = nullptr;
     if (!tt_peek_ptr(psc, &sc_val)) return E_INVALIDARG;
     if (sc_val) {
-        tt::ScopedLock l(caches_lock);
-        auto it = caches.find((usp_cache *)sc_val);
-        if (it == caches.end() || (*it)->refs <= 0) { tt_set_last_error(0); return E_FAIL_; }
-        *out = *it;
+        usp_cache *c = (usp_cache *)sc_val;
+        if (__builtin_expect(!usp_live_valid_fast(c), 0)) { tt_set_last_error(0); return E_FAIL_; }
+        *out = c;
         return S_OK;
     }
     if (!hdc) return E_PENDING_;
@@ -1308,7 +1476,9 @@ static WINAPI __attribute__((noinline)) HRESULT get_cache(HDC hdc, void **psc, u
             && c->tm.tmMaxCharWidth == tm.tmMaxCharWidth && c->tm.tmWeight == tm.tmWeight && c->tm.tmInternalLeading == tm.tmInternalLeading;
     };
     auto take = [&](usp_cache *c) {   /* under caches_lock */
-        if (!c->refs++) {
+        int prev = c->refs;
+        __atomic_store_n(&c->refs, prev + 1, __ATOMIC_RELEASE);
+        if (!prev) {
             for (size_t i = 0; i < idle_n; i++) {
                 if (idle[i] == c) {
                     if (i + 1 < idle_n) memmove(&idle[i], &idle[i + 1], (idle_n - i - 1) * sizeof(idle[0]));
@@ -1317,6 +1487,7 @@ static WINAPI __attribute__((noinline)) HRESULT get_cache(HDC hdc, void **psc, u
                 }
             }
             c->life++;
+            usp_live_publish(c);
         }
     };
     usp_cache *picked = nullptr;
@@ -1339,7 +1510,7 @@ static WINAPI __attribute__((noinline)) HRESULT get_cache(HDC hdc, void **psc, u
                     break;
                 }
             if (!picked) {
-                if (!usp_hash_insert_probe(caches)) {
+                if (!usp_hash_insert_probe(caches) || !usp_live_reg(c)) {
                     insert_oom = true;
                 } else {
                     caches.insert(c);
@@ -1364,7 +1535,10 @@ static WINAPI __attribute__((noinline)) void release_cache(usp_cache *c)
     tt::ScopedLock l(caches_lock);
     auto it = caches.find(c);
     if (it == caches.end() || c->refs <= 0) return;
-    if (--c->refs) return;
+    int next = c->refs - 1;
+    __atomic_store_n(&c->refs, next, __ATOMIC_RELEASE);
+    if (next) return;
+    usp_live_unpublish(c);
     if (idle_n < IDLE_MAX) {
         idle[idle_n++] = c;
         return;
@@ -1373,6 +1547,7 @@ static WINAPI __attribute__((noinline)) void release_cache(usp_cache *c)
     memmove(&idle[0], &idle[1], (IDLE_MAX - 1) * sizeof(idle[0]));
     idle[IDLE_MAX - 1] = c;
     caches.erase(victim);
+    usp_live_unreg(victim);
     l.unlock();
     destroy_cache(victim);
 }
@@ -1387,9 +1562,10 @@ inline bool is_mark(uint32_t c) { int t = u_charType((UChar32)c); return t == U_
 
 /* one shaped glyph before the output conversion: logical order, cluster = first character */
 struct sglyph { WORD gid; int cluster; bool mark; int adv, du, dv, dadv; };
+using SglyphBuf = UspSmallBuf<sglyph, 256>;
 
 /* the shaping result -> Uniscribe's arrays (glyphs in visual order for RTL runs) */
-HRESULT emit(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const WCHAR *chars, int n, std::vector<sglyph> &gl, int max,
+HRESULT emit(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const WCHAR *chars, int n, SglyphBuf &gl, int max,
              WORD *out, WORD *logclust, SCRIPT_VISATTR_ *va, int *count)
 {
     int ng = (int)gl.size();
@@ -1398,17 +1574,17 @@ HRESULT emit(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const WCHAR *chars, int 
     bool rtl = psa->fRTL && !psa->fLogicalOrder;
     if (rtl) std::reverse(gl.begin(), gl.end());
     /* each character's cluster start, then the cluster's glyph range */
-    std::vector<int> start;
-    if (!usp_vec_fill(start, (size_t)n, 0)) return E_OUTOFMEMORY;
+    UspSmallBuf<int, 256> start;
+    if (!start.fill((size_t)n, 0)) return E_OUTOFMEMORY;
     {
-        std::vector<char> is_start;
-        if (!usp_vec_fill(is_start, (size_t)n, (char)0)) return E_OUTOFMEMORY;
+        UspSmallBuf<char, 256> is_start;
+        if (!is_start.fill((size_t)n, (char)0)) return E_OUTOFMEMORY;
         for (auto &g : gl) if (g.cluster >= 0 && g.cluster < n) is_start[g.cluster] = 1;
         int cur = 0;
         for (int i = 0; i < n; i++) { if (is_start[i]) cur = i; start[i] = cur; }
     }
-    std::vector<int> lo_of, hi_of;
-    if (!usp_vec_fill(lo_of, (size_t)n, -1) || !usp_vec_fill(hi_of, (size_t)n, -1)) return E_OUTOFMEMORY;
+    UspSmallBuf<int, 256> lo_of, hi_of;
+    if (!lo_of.fill((size_t)n, -1) || !hi_of.fill((size_t)n, -1)) return E_OUTOFMEMORY;
     for (int k = 0; k < ng; k++) {
         int cs = gl[k].cluster;
         if (cs < 0 || cs >= n) continue;
@@ -1461,43 +1637,47 @@ constexpr int USP_MAX_FEATURES = INT_MAX;
 struct range_features { int start, end; std::vector<OPENTYPE_FEATURE_RECORD_> recs; };
 
 /* the run's characters as they are shaped: digit substitution, mirroring (fallback shaper only) */
-bool prepare_chars(const SCRIPT_ANALYSIS_ *psa, const WCHAR *in, int n, std::vector<WCHAR> &out)
+bool prepare_chars(const SCRIPT_ANALYSIS_ *psa, const WCHAR *in, int n, UspSmallBuf<WCHAR, 256> &buf, const WCHAR *&out_ptr)
 {
-    if (!tt::try_vec_grow(out, (size_t)n)) return false;
-    out.assign(in, in + n);
-    if (psa->s.fDigitSubstitute && sc_numeric(psa->eScript))
-        if (WCHAR zero = native_zero(scripts[psa->eScript].langid))
-            for (WCHAR &ch : out) if (ch >= '0' && ch <= '9') ch = (WCHAR)(zero + (ch - '0'));
+    WCHAR zero = (psa->s.fDigitSubstitute && sc_numeric(psa->eScript)) ? native_zero(scripts[psa->eScript].langid) : 0;
+    if (!zero) { out_ptr = in; return true; }
+    if (!buf.resize((size_t)n)) return false;
+    WCHAR *p = buf.data();
+    for (int i = 0; i < n; i++) {
+        WCHAR ch = in[i];
+        p[i] = (ch >= '0' && ch <= '9') ? (WCHAR)(zero + (ch - '0')) : ch;
+    }
+    out_ptr = p;
     return true;
 }
 
 /* without HarfBuzz: the cmap, mirrored glyphs in RTL runs, Arabic presentation forms (ICU),
  * clusters for surrogate pairs and combining marks */
-HRESULT shape_simple(HDC hdc, usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const WCHAR *s, int n, std::vector<sglyph> &gl)
+HRESULT shape_simple(HDC hdc, usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const WCHAR *s, int n, SglyphBuf &gl)
 {
     int sc = psa->eScript;
     bool arabic = (sc == SC_ARABIC || sc == SC_PERSIAN || sc == SC_ARABIC_NUM) && !psa->s.fCharShape;
     /* Visual-LTR Arabic (!fRTL): reverse into logical order for ICU shaping, then reverse glyphs back (matches HarfBuzz). */
     bool rev_arabic = arabic && !psa->fRTL && n > 1;
-    std::vector<WCHAR> src;
-    if (!tt::try_vec_grow(src, (size_t)n)) return E_OUTOFMEMORY;
-    src.assign(s, s + n);
+    UspSmallBuf<WCHAR, 256> src;
+    if (!src.resize((size_t)n)) return E_OUTOFMEMORY;
+    if (n) memcpy(src.data(), s, (size_t)n * sizeof(WCHAR));
     if (rev_arabic) {
         std::reverse(src.begin(), src.end());
         for (int j = 0; j + 1 < n; j++)
             if (is_low(src[j]) && is_high(src[j + 1])) { std::swap(src[j], src[j + 1]); j++; }
     }
-    std::vector<WCHAR> shaped;
-    if (!tt::try_vec_grow(shaped, src.size())) return E_OUTOFMEMORY;
-    shaped = src;
+    UspSmallBuf<WCHAR, 256> shaped;
+    if (!shaped.resize((size_t)n)) return E_OUTOFMEMORY;
+    if (n) memcpy(shaped.data(), src.data(), (size_t)n * sizeof(WCHAR));
     if (arabic) {
         UErrorCode err = U_ZERO_ERROR;
-        std::vector<UChar> tmp;
-        if (!usp_vec_resize(tmp, (size_t)n)) return E_OUTOFMEMORY;
+        UspSmallBuf<UChar, 256> tmp;
+        if (!tmp.resize((size_t)n)) return E_OUTOFMEMORY;
         int r = u_shapeArabic((const UChar *)src.data(), n, tmp.data(), n, U_SHAPE_LETTERS_SHAPE | U_SHAPE_LENGTH_FIXED_SPACES_NEAR | U_SHAPE_TEXT_DIRECTION_LOGICAL, &err);
         if (U_SUCCESS(err) && r == n) for (int i = 0; i < n; i++) shaped[i] = (WCHAR)tmp[i];
     }
-    if (!tt::try_vec_grow(gl, (size_t)n)) return E_OUTOFMEMORY;
+    if (!gl.ensure_cap((size_t)n)) return E_OUTOFMEMORY;
     auto extend_tail_cluster = [&](int cl) {
         int base_cl = gl.back().cluster;
         for (size_t k = gl.size(); k > 0 && gl[k - 1].cluster == base_cl; k--) gl[k - 1].cluster = cl;
@@ -1528,7 +1708,7 @@ HRESULT shape_simple(HDC hdc, usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const W
             if (rev_arabic) extend_tail_cluster(cl);
             else sg.cluster = gl.back().cluster;
         }
-        gl.push_back(sg);
+        if (!gl.push_back(sg)) return E_OUTOFMEMORY;
         i += used;
     }
     if (rev_arabic) std::reverse(gl.begin(), gl.end());
@@ -1538,7 +1718,7 @@ HRESULT shape_simple(HDC hdc, usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const W
 /* the fallback shaper's standard ligatures (GSUB 'liga' and 'clig', ligature substitutions) for
  * scripts without complex shaping, as HarfBuzz and Uniscribe apply them: x86 without HarfBuzz lays
  * out Latin text like x86-64. The ligature keeps the first character's cluster. */
-void gsub_ligate(usp_cache *c, ULONG script, std::vector<sglyph> &gl)
+void gsub_ligate(usp_cache *c, ULONG script, SglyphBuf &gl)
 {
     const std::vector<uint8_t> *tp = layout_tables(c, 0);
     if (!tp || gl.size() < 2) return;
@@ -1552,8 +1732,8 @@ void gsub_ligate(usp_cache *c, ULONG script, std::vector<sglyph> &gl)
             if (be16(t, st) != 1) return true;
             size_t cov = off_add(st, be16(t, st + 2));
             unsigned nsets = be16(t, st + 4);
-            std::vector<sglyph> out;
-            out.reserve(gl.size());
+            SglyphBuf out;
+            if (!out.ensure_cap(gl.size())) return false;
             for (size_t i = 0; i < gl.size(); ) {
                 int ci = gl[i].mark ? -1 : coverage_index(t, cov, gl[i].gid);
                 bool done = false;
@@ -1569,23 +1749,59 @@ void gsub_ligate(usp_cache *c, ULONG script, std::vector<sglyph> &gl)
                         if (m < comps) continue;
                         sglyph g = gl[i];
                         g.gid = (WORD)be16(t, lig);
-                        out.push_back(g);
+                        if (!out.push_back(g)) return false;
                         i += comps; done = true;
                     }
                 }
-                if (!done) out.push_back(gl[i++]);
+                if (!done) { if (!out.push_back(gl[i++])) return false; }
             }
-            gl.swap(out);
+            if (!gl.resize(out.size())) return false;
+            if (!out.empty()) memcpy(gl.data(), out.data(), out.size() * sizeof(sglyph));
             return budget > 0;
         });
 }
 
 #ifdef USP_HB
+pthread_key_t usp_hb_buf_key;
+bool usp_hb_buf_key_ok = false;
+pthread_once_t usp_hb_buf_key_once = PTHREAD_ONCE_INIT;
+void usp_hb_buf_dtor(void *p)
+{
+    if (p && hbp) hb.buffer_destroy((hb_buffer_t *)p);
+}
+void usp_hb_buf_key_init(void)
+{
+    usp_hb_buf_key_ok = (pthread_key_create(&usp_hb_buf_key, usp_hb_buf_dtor) == 0);
+}
 inline hb_tag_t hbtag(ULONG t) { return __builtin_bswap32(t); }
 bool shape_hb(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULONG lang_tag, const WCHAR *s, int n,
-              const std::vector<range_features> &ranges, bool plain, std::vector<sglyph> &gl)
+              const std::vector<range_features> &ranges, bool plain, SglyphBuf &gl)
 {
-    hb_buffer_t *b = hb.buffer_create();
+    pthread_once(&usp_hb_buf_key_once, usp_hb_buf_key_init);
+    hb_buffer_t *b = nullptr;
+    if (usp_hb_buf_key_ok) {
+        b = (hb_buffer_t *)pthread_getspecific(usp_hb_buf_key);
+        if (b) {
+            pthread_setspecific(usp_hb_buf_key, nullptr);   /* clear TLS ptr before use/destroy */
+            hb.buffer_reset(b);
+        }
+    }
+    if (!b) {
+        b = hb.buffer_create();
+        if (!b) return false;
+    }
+    struct HbBufGuard {
+        hb_buffer_t *b;
+        bool cacheable;
+        ~HbBufGuard()
+        {
+            if (!b) return;
+            if (cacheable && usp_hb_buf_key_ok && !pthread_getspecific(usp_hb_buf_key)) {
+                if (pthread_setspecific(usp_hb_buf_key, b) == 0) return;
+            }
+            hb.buffer_destroy(b);
+        }
+    } bg{ b, n <= 4096 };
     hb.buffer_add_utf16(b, (const uint16_t *)s, n, 0, n);
     hb.buffer_set_cluster_level(b, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
     if (!script_tag) script_tag = scripts[psa->eScript].tag;
@@ -1593,28 +1809,29 @@ bool shape_hb(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULONG
     if (lang_tag) hb.buffer_set_language(b, hb.ot_tag_to_language(hbtag(lang_tag)));
     hb.buffer_guess_segment_properties(b);
     hb.buffer_set_direction(b, psa->fRTL ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
-    std::vector<hb_feature_t> feats;
+    UspSmallBuf<hb_feature_t, 32> feats;
     if (psa->s.fInhibitLigate) {
-        feats.push_back({ HB_TAG('l','i','g','a'), 0, 0, (unsigned)-1 });
-        feats.push_back({ HB_TAG('c','l','i','g'), 0, 0, (unsigned)-1 });
+        if (!feats.push_back({ HB_TAG('l','i','g','a'), 0, 0, (unsigned)-1 }) ||
+            !feats.push_back({ HB_TAG('c','l','i','g'), 0, 0, (unsigned)-1 })) return false;
     }
     if (plain) {
         /* scripts without complex shaping: Uniscribe's standard ligatures, but no kerning or
          * contextual alternates, so the advances are GDI's (GetTextExtentPoint) */
-        feats.push_back({ HB_TAG('k','e','r','n'), 0, 0, (unsigned)-1 });
-        feats.push_back({ HB_TAG('c','a','l','t'), 0, 0, (unsigned)-1 });
-        feats.push_back({ HB_TAG('r','c','l','t'), 0, 0, (unsigned)-1 });
+        if (!feats.push_back({ HB_TAG('k','e','r','n'), 0, 0, (unsigned)-1 }) ||
+            !feats.push_back({ HB_TAG('c','a','l','t'), 0, 0, (unsigned)-1 }) ||
+            !feats.push_back({ HB_TAG('r','c','l','t'), 0, 0, (unsigned)-1 })) return false;
     }
     for (const range_features &r : ranges)
         for (const OPENTYPE_FEATURE_RECORD_ &rec : r.recs) {
-            if (!tt::try_vec_grow(feats, feats.size() + 1)) { hb.buffer_destroy(b); return false; }
-            feats.push_back({ hbtag(rec.tagFeature), (uint32_t)rec.lParameter, (unsigned)r.start, (unsigned)r.end });
+            if (!feats.push_back({ hbtag(rec.tagFeature), (uint32_t)rec.lParameter, (unsigned)r.start, (unsigned)r.end }))
+                return false;
         }
-    hb.shape(c->font, b, feats.data(), (unsigned)feats.size());
+    hb.shape(c->font, b, feats.empty() ? nullptr : feats.data(), (unsigned)feats.size());
     unsigned cnt = 0, pcnt = 0;
     hb_glyph_info_t *info = hb.buffer_get_glyph_infos(b, &cnt);
     hb_glyph_position_t *pos = hb.buffer_get_glyph_positions(b, &pcnt);
-    if (!tt::try_vec_grow(gl, cnt)) { hb.buffer_destroy(b); return false; }
+    if (cnt > 4096u) bg.cacheable = false;
+    if (!gl.ensure_cap(cnt)) return false;
     for (unsigned k = 0; k < cnt; k++) {
         sglyph g;
         g.gid = (WORD)info[k].codepoint;
@@ -1625,9 +1842,8 @@ bool shape_hb(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULONG
         /* format controls in a text item: the font's own glyph, as GDI maps them */
         uint32_t ch = g.cluster >= 0 && g.cluster < n ? s[g.cluster] : 0;
         if (ch >= 0x200E && zero_width_char(ch) && psa->eScript != SC_CONTROL) { g.gid = cmap_lookup(c, ch); g.adv = g.du = g.dv = g.dadv = 0; }
-        gl.push_back(g);
+        if (!gl.push_back(g)) return false;
     }
-    hb.buffer_destroy(b);
     /* HarfBuzz returns RTL runs in visual order: back to logical, emit() reverses again */
     if (psa->fRTL) std::reverse(gl.begin(), gl.end());
     /* combining marks and the second half of a pair belong to the preceding cluster */
@@ -1667,32 +1883,33 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
     SCRIPT_ANALYSIS_ sa_local = {};
     tt_read_once(sa_local, psa);
     sa_local.eScript = (WORD)sc_clamp(sa_local.eScript);
-    std::vector<WORD> local_out, local_logclust;
-    std::vector<SCRIPT_VISATTR_> local_va;
+    UspSmallBuf<WORD, 256> local_out, local_logclust;
+    UspSmallBuf<SCRIPT_VISATTR_, 256> local_va;
     int ng = 0;
     {
         tt::ScopedLock l(c->lock);
         if (!c->sfnt && !sa_local.fNoGlyphIndex && !gdi.GetGlyphIndicesW) sa_local.fNoGlyphIndex = 1;
-        std::vector<WCHAR> s;
-        if (!prepare_chars(&sa_local, chars_local, n, s)) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
-        std::vector<sglyph> gl;
+        UspSmallBuf<WCHAR, 256> s_buf;
+        const WCHAR *s = chars_local;
+        if (!prepare_chars(&sa_local, chars_local, n, s_buf, s)) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
+        SglyphBuf gl;
         if (sa_local.fNoGlyphIndex) {
-            if (!tt::try_vec_grow(gl, (size_t)n)) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
+            if (!gl.ensure_cap((size_t)n)) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
             for (int i = 0; i < n; i++) {
                 WCHAR ch = s[i];
                 if (sa_local.fRTL && !sa_local.s.fInhibitSymSwap) ch = (WCHAR)u_charMirror(ch);
-                gl.push_back({ ch, i, false, 0, 0, 0, 0 });
+                if (!gl.push_back({ ch, i, false, 0, 0, 0, 0 })) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
             }
         } else {
             /* Latin, Greek, Cyrillic, CJK...: no kerning (HarfBuzz) and the same ligatures without HarfBuzz */
             bool plain = !sc_complex(sa_local.eScript);
 #ifdef USP_HB
             if (c->font) {
-                if (!shape_hb(c, &sa_local, script_tag, lang_tag, s.data(), n, ranges, plain, gl)) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
+                if (!shape_hb(c, &sa_local, script_tag, lang_tag, s, n, ranges, plain, gl)) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
             } else
 #endif
             {
-                if ((hr = shape_simple(hdc, c, &sa_local, s.data(), n, gl)) != S_OK) { l.unlock(); *psa = sa_local; return hr; }
+                if ((hr = shape_simple(hdc, c, &sa_local, s, n, gl)) != S_OK) { l.unlock(); *psa = sa_local; return hr; }
                 if (plain && c->sfnt && !sa_local.s.fInhibitLigate) gsub_ligate(c, script_tag ? script_tag : scripts[sa_local.eScript].tag, gl);
             }
             /* a complex script the font has no glyphs for: the caller falls back to another font */
@@ -1709,10 +1926,10 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
         }
         /* Win11 ABI: pwLogClust elements are 16-bit WORD glyph indices (0..65535); runs >65536 cannot be represented (tests/usp10.c). */
         if (gl.size() > 65536 || (int)gl.size() > max) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
-        if (!usp_vec_resize(local_out, gl.size()) || !usp_vec_resize(local_logclust, (size_t)n) || !usp_vec_resize(local_va, gl.size())) {
+        if (!local_out.resize(gl.size()) || !local_logclust.resize((size_t)n) || !local_va.resize(gl.size())) {
             l.unlock(); *psa = sa_local; return E_OUTOFMEMORY;
         }
-        hr = emit(c, &sa_local, s.data(), n, gl, max, local_out.data(), local_logclust.data(), local_va.data(), &ng);
+        hr = emit(c, &sa_local, s, n, gl, max, local_out.data(), local_logclust.data(), local_va.data(), &ng);
         if (hr != S_OK) { l.unlock(); *psa = sa_local; return hr; }
         /* remember the GPOS adjustments for ScriptPlace on these glyphs */
         bool pos = false;
@@ -1751,7 +1968,10 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
     if (ng) memcpy(out, local_out.data(), (size_t)ng * sizeof(WORD));
     if (n) memcpy(logclust, local_logclust.data(), (size_t)n * sizeof(WORD));
     if (va_guest && ng) memcpy(va_guest, local_va.data(), (size_t)ng * sizeof(*va_guest));
-    if (va_local_out) *va_local_out = std::move(local_va);
+    if (va_local_out) {
+        if (!usp_vec_resize(*va_local_out, (size_t)ng)) return E_OUTOFMEMORY;
+        if (ng) memcpy(va_local_out->data(), local_va.data(), (size_t)ng * sizeof(*va_guest));
+    }
     *count = ng;
     return S_OK;
 }

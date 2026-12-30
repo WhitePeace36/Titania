@@ -23,6 +23,7 @@ struct tt_hb_api {
     decltype(&hb_font_get_glyph_v_origin) font_get_glyph_v_origin;
     decltype(&hb_buffer_create) buffer_create;
     decltype(&hb_buffer_destroy) buffer_destroy;
+    decltype(&hb_buffer_reset) buffer_reset;
     decltype(&hb_buffer_add_utf16) buffer_add_utf16;
     decltype(&hb_buffer_set_direction) buffer_set_direction;
     decltype(&hb_buffer_set_script) buffer_set_script;

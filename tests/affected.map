@@ -23236,3 +23236,13 @@ src/wgi.cpp                           ^test_h48_p0_ter_core_p0_1440\b
 src/dshow_source.cpp                  ^test_h48_p0_ter_core_p0_1440\b
 src/mfreader.cpp                      ^test_h48_p0_ter_core_p0_1440\b
 tests/test_h48_p0_ter_core_p0_1440.c  ^test_h48_p0_ter_core_p0_1440\b
+src/gdi_internal.h                    ^test_h48_p1_prf01_06_gdi_1440\b
+src/gdi_region.cpp                    ^test_h48_p1_prf01_06_gdi_1440\b
+src/threadpool.cpp                    ^test_h48_p1_prf01_06_gdi_1440\b
+src/harfbuzz.h                        ^test_h48_p1_prf01_06_gdi_1440\b
+src/harfbuzz.cpp                      ^test_h48_p1_prf01_06_gdi_1440\b
+src/usp10.cpp                         ^test_h48_p1_prf01_06_gdi_1440\b
+src/d3dkmt.cpp                        ^test_h48_p1_prf01_06_gdi_1440\b
+src/gdiplus_draw.h                    ^test_h48_p1_prf01_06_gdi_1440\b
+src/gdiplus_draw.cpp                  ^test_h48_p1_prf01_06_gdi_1440\b
+tests/test_h48_p1_prf01_06_gdi_1440.c ^test_h48_p1_prf01_06_gdi_1440\b

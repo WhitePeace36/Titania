@@ -254,50 +254,6 @@ static WINAPI HGDIOBJ tt_CreatePolyPolygonRgn(const POINT *pts, const INT *count
     return gdi_add(g);
 }
 static WINAPI HGDIOBJ tt_CreatePolygonRgn(const POINT *pts, int n, int mode) { return tt_CreatePolyPolygonRgn(pts, &n, 1, mode); }
-static WINAPI int tt_CombineRgn(HGDIOBJ hd, HGDIOBJ ha, HGDIOBJ hb, int mode)
-{
-    if (mode < 1 || mode > 5) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    gdi_guard g;
-    gdi_region *d = get_region(hd), *a = get_region(ha), *b = get_region(hb);
-    if (!d || !a || (mode != 5 && !b)) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }   /* (win32k's error: WOW64 leaves it alone) */
-    switch (mode) {
-    case 1: pixman_region32_intersect(&d->r, &a->r, &b->r); break;   /* RGN_AND */
-    case 2: pixman_region32_union(&d->r, &a->r, &b->r); break;       /* RGN_OR */
-    case 3: {                                                        /* RGN_XOR */
-        pixman_region32_t u, i; pixman_region32_init(&u); pixman_region32_init(&i);
-        pixman_region32_union(&u, &a->r, &b->r); pixman_region32_intersect(&i, &a->r, &b->r);
-        pixman_region32_subtract(&d->r, &u, &i);
-        pixman_region32_fini(&u); pixman_region32_fini(&i);
-        break;
-    }
-    case 4: pixman_region32_subtract(&d->r, &a->r, &b->r); break;    /* RGN_DIFF */
-    case 5: if (d != a) pixman_region32_copy(&d->r, &a->r); break;   /* RGN_COPY */
-    default: if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;   /* (WOW64 leaves the error alone) */
-    }
-    return region_type(&d->r);
-}
-static WINAPI BOOL tt_SetRectRgn(HGDIOBJ h, int l, int t, int r, int b)
-{
-    gdi_guard g; gdi_region *rg = get_region(h);
-    if (!rg) return FALSE;
-    if (l > r) std::swap(l, r);
-    if (t > b) std::swap(t, b);
-    pixman_region32_fini(&rg->r);
-    if (r > l && b > t) pixman_region32_init_rect(&rg->r, l, t, (unsigned)(r - l), (unsigned)(b - t)); else pixman_region32_init(&rg->r);
-    return TRUE;
-}
-static WINAPI int tt_OffsetRgn(HGDIOBJ h, int x, int y)
-{
-    gdi_guard g; gdi_region *r = get_region(h);
-    if (!r) return 0;
-    /* Win11: GDI regions live in 28-bit signed coordinate space [-2^27, 2^27-1]; an overflow fails (ERROR) unchanged */
-    const pixman_box32_t *e = pixman_region32_extents(&r->r);
-    auto fits = [](int64_t v) { return v >= -(1LL << 27) && v <= (1LL << 27) - 1; };
-    if (pixman_region32_not_empty(&r->r) && !(fits((int64_t)e->x1 + x) && fits((int64_t)e->x2 + x) && fits((int64_t)e->y1 + y) && fits((int64_t)e->y2 + y)))
-        return 0;
-    pixman_region32_translate(&r->r, x, y);
-    return region_type(&r->r);
-}
 static inline __attribute__((always_inline)) long rgn_n_rects_fast(const pixman_region32_t *r)
 {
     return r->data ? r->data->numRects : 1;
@@ -317,6 +273,255 @@ static inline __attribute__((always_inline)) bool rgn_dc_identity(const gdi_dc *
            s.world.m12 == 0.0 && s.world.m21 == 0.0 &&
            s.world.dx == 0.0 && s.world.dy == 0.0;
 }
+/* Ordered per-object fast_mu locking under gdi_shared_guard_ms (ascending pointer order prevents deadlocks). */
+struct gdi_obj_lock_ordered {
+    gdi_obj *p[3] = {};
+    int n = 0;
+    __attribute__((always_inline)) void acquire(gdi_obj *a, gdi_obj *b = nullptr, gdi_obj *c = nullptr)
+    {
+        gdi_obj *v[3] = { a, b, c };
+        for (int i = 0; i < 3; i++) {
+            if (!v[i]) continue;
+            bool dup = false;
+            for (int j = 0; j < n; j++) if (p[j] == v[i]) { dup = true; break; }
+            if (!dup) p[n++] = v[i];
+        }
+        if (n >= 2 && p[0] > p[1]) { gdi_obj *t = p[0]; p[0] = p[1]; p[1] = t; }
+        if (n == 3) {
+            if (p[1] > p[2]) { gdi_obj *t = p[1]; p[1] = p[2]; p[2] = t; }
+            if (p[0] > p[1]) { gdi_obj *t = p[0]; p[0] = p[1]; p[1] = t; }
+        }
+        for (int i = 0; i < n; i++) gdi_obj_fast_lock(p[i]);
+    }
+    __attribute__((always_inline)) void release()
+    {
+        for (int i = n - 1; i >= 0; i--) gdi_obj_fast_unlock(p[i]);
+        n = 0;
+    }
+    __attribute__((always_inline)) ~gdi_obj_lock_ordered() { release(); }
+    gdi_obj_lock_ordered() = default;
+    gdi_obj_lock_ordered(const gdi_obj_lock_ordered &) = delete;
+    gdi_obj_lock_ordered &operator=(const gdi_obj_lock_ordered &) = delete;
+};
+struct rgn_shared_1 {
+    gdi_shared_guard_ms sg;
+    gdi_region *r = nullptr;
+    bool ok = false;
+    __attribute__((always_inline)) explicit rgn_shared_1(HGDIOBJ h)
+    {
+        if (__builtin_expect(!sg, 0)) return;
+        gdi_obj *o = gdi_get_shared(h, G_REGION);
+        ok = true;
+        if (o) {
+            gdi_obj_fast_lock(o);
+            r = static_cast<gdi_region *>(o);
+        }
+    }
+    __attribute__((always_inline)) ~rgn_shared_1() { if (r) gdi_obj_fast_unlock(r); }
+    rgn_shared_1(const rgn_shared_1 &) = delete;
+    rgn_shared_1 &operator=(const rgn_shared_1 &) = delete;
+};
+struct dc_shared_read {
+    gdi_shared_guard_ms sg;
+    gdi_dc *dc = nullptr;
+    bool locked = false;
+    bool ok = false;
+    __attribute__((always_inline)) explicit dc_shared_read(HDC h)
+    {
+        if (__builtin_expect(!sg, 0)) return;
+        gdi_obj *o = gdi_get_shared(h, G_DC);
+        if (!o) { ok = true; return; }
+        if (o->type == G_MEMDC) {
+            gdi_obj_fast_lock(o);
+            if (__builtin_expect(gdi_get_shared(h, G_DC) != o, 0)) {
+                gdi_obj_fast_unlock(o);
+                return;
+            }
+            locked = true;
+        }
+        dc = static_cast<gdi_dc *>(o);
+        ok = true;
+    }
+    __attribute__((always_inline)) ~dc_shared_read() { if (locked) gdi_obj_fast_unlock(dc); }
+    dc_shared_read(const dc_shared_read &) = delete;
+    dc_shared_read &operator=(const dc_shared_read &) = delete;
+};
+struct memdc_clip_shared {
+    gdi_shared_guard_ms sg;
+    gdi_dc *dc = nullptr;
+    bool ok = false;
+    __attribute__((always_inline)) explicit memdc_clip_shared(HDC h)
+    {
+        if (__builtin_expect(!sg, 0)) return;
+        gdi_obj *o = gdi_get_shared(h, G_DC);
+        if (!o) { ok = true; return; }
+        if (o->type != G_MEMDC) return;
+        gdi_obj_fast_lock(o);
+        gdi_dc *d = static_cast<gdi_dc *>(o);
+        if (__builtin_expect(gdi_get_shared(h, G_MEMDC) == o && d->kind == 0 && d->type == G_MEMDC && !d->mf && !d->print, 1)) {
+            dc = d;
+            ok = true;
+            return;
+        }
+        gdi_obj_fast_unlock(o);
+    }
+    __attribute__((always_inline)) ~memdc_clip_shared() { if (dc) gdi_obj_fast_unlock(dc); }
+    memdc_clip_shared(const memdc_clip_shared &) = delete;
+    memdc_clip_shared &operator=(const memdc_clip_shared &) = delete;
+};
+static inline __attribute__((always_inline)) bool rgn_dc_clip_rect_fast(const gdi_dc *dc, int64_t *ox0, int64_t *oy0, int64_t *ox1, int64_t *oy1)
+{
+    bool virtual_vis = dc->whole_window || dc->kind == 4 || (dc->kind == 6 && dc->print && !dc->print->in_page);
+    int sw = virtual_vis ? dc->origin.x + dc->vis.right : (dc->surface ? dc->surface->w : 0);
+    int sh = virtual_vis ? dc->origin.y + dc->vis.bottom : (dc->surface ? dc->surface->h : 0);
+    int x0 = virtual_vis ? dc->origin.x + dc->vis.left : (dc->origin.x + dc->vis.left > 0 ? dc->origin.x + dc->vis.left : 0);
+    int y0 = virtual_vis ? dc->origin.y + dc->vis.top : (dc->origin.y + dc->vis.top > 0 ? dc->origin.y + dc->vis.top : 0);
+    int x1 = sw < dc->origin.x + dc->vis.right ? sw : dc->origin.x + dc->vis.right;
+    int y1 = sh < dc->origin.y + dc->vis.bottom ? sh : dc->origin.y + dc->vis.bottom;
+    if (x0 >= x1 || y0 >= y1) return false;
+    if (dc->visrgn) {
+        if (rgn_n_rects_fast(dc->visrgn) == 0) return false;
+        const pixman_box32_t &ve = dc->visrgn->extents;
+        if (ve.x1 > x0) x0 = ve.x1;
+        if (ve.y1 > y0) y0 = ve.y1;
+        if (ve.x2 < x1) x1 = ve.x2;
+        if (ve.y2 < y1) y1 = ve.y2;
+        if (x0 >= x1 || y0 >= y1) return false;
+    }
+    int64_t lx0 = (int64_t)x0 - dc->origin.x, ly0 = (int64_t)y0 - dc->origin.y;
+    int64_t lx1 = (int64_t)x1 - dc->origin.x, ly1 = (int64_t)y1 - dc->origin.y;
+    if (dc->s.clip) {
+        if (rgn_n_rects_fast(&dc->s.clip->r) == 0) return false;
+        const pixman_box32_t &ce = dc->s.clip->r.extents;
+        if (ce.x1 > lx0) lx0 = ce.x1;
+        if (ce.y1 > ly0) ly0 = ce.y1;
+        if (ce.x2 < lx1) lx1 = ce.x2;
+        if (ce.y2 < ly1) ly1 = ce.y2;
+        if (lx0 >= lx1 || ly0 >= ly1) return false;
+    }
+    *ox0 = lx0; *oy0 = ly0; *ox1 = lx1; *oy1 = ly1;
+    return true;
+}
+
+static WINAPI __attribute__((noinline, cold)) int combine_rgn_locked_ms(gdi_region *d, gdi_region *a, gdi_region *b, int mode)
+{
+    switch (mode) {
+    case 1: pixman_region32_intersect(&d->r, &a->r, &b->r); break;   /* RGN_AND */
+    case 2: pixman_region32_union(&d->r, &a->r, &b->r); break;       /* RGN_OR */
+    case 3: {                                                        /* RGN_XOR */
+        pixman_region32_t u, i; pixman_region32_init(&u); pixman_region32_init(&i);
+        pixman_region32_union(&u, &a->r, &b->r); pixman_region32_intersect(&i, &a->r, &b->r);
+        pixman_region32_subtract(&d->r, &u, &i);
+        pixman_region32_fini(&u); pixman_region32_fini(&i);
+        break;
+    }
+    case 4: pixman_region32_subtract(&d->r, &a->r, &b->r); break;    /* RGN_DIFF */
+    case 5: if (d != a) pixman_region32_copy(&d->r, &a->r); break;   /* RGN_COPY */
+    default: if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;   /* (WOW64 leaves the error alone) */
+    }
+    return region_type(&d->r);
+}
+static WINAPI __attribute__((noinline, cold)) int combine_rgn_slow_ms(HGDIOBJ hd, HGDIOBJ ha, HGDIOBJ hb, int mode)
+{
+    gdi_guard g;
+    gdi_region *d = get_region(hd), *a = get_region(ha), *b = get_region(hb);
+    if (!d || !a || (mode != 5 && !b)) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    return combine_rgn_locked_ms(d, a, b, mode);
+}
+static WINAPI TT_NOSP int tt_CombineRgn(HGDIOBJ hd, HGDIOBJ ha, HGDIOBJ hb, int mode)
+{
+    if (__builtin_expect(mode < 1 || mode > 5, 0)) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    {
+        gdi_shared_guard_ms sg;
+        if (__builtin_expect(!!sg, 1)) {
+            gdi_region *d = static_cast<gdi_region *>(gdi_get_shared(hd, G_REGION));
+            gdi_region *a = static_cast<gdi_region *>(gdi_get_shared(ha, G_REGION));
+            gdi_region *b = mode != 5 ? static_cast<gdi_region *>(gdi_get_shared(hb, G_REGION)) : nullptr;
+            if (__builtin_expect(!d || !a || (mode != 5 && !b), 0)) {
+                if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            gdi_obj_lock_ordered lk;
+            lk.acquire(d, a, b);
+            if (mode == 5) {
+                if (d == a) return rgn_type_fast(&d->r);
+                if (!d->r.data && !a->r.data) { d->r.extents = a->r.extents; return 2; }
+            }
+            return combine_rgn_locked_ms(d, a, b, mode);
+        }
+    }
+    return combine_rgn_slow_ms(hd, ha, hb, mode);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL set_rect_rgn_locked_ms(gdi_region *rg, int l, int t, int r, int b)
+{
+    pixman_region32_fini(&rg->r);
+    if (r > l && b > t) pixman_region32_init_rect(&rg->r, l, t, (unsigned)(r - l), (unsigned)(b - t)); else pixman_region32_init(&rg->r);
+    return TRUE;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL set_rect_rgn_slow_ms(HGDIOBJ h, int l, int t, int r, int b)
+{
+    gdi_guard g; gdi_region *rg = get_region(h);
+    if (!rg) return FALSE;
+    return set_rect_rgn_locked_ms(rg, l, t, r, b);
+}
+static WINAPI TT_NOSP BOOL tt_SetRectRgn(HGDIOBJ h, int l, int t, int r, int b)
+{
+    if (l > r) { int tmp = l; l = r; r = tmp; }
+    if (t > b) { int tmp = t; t = b; b = tmp; }
+    {
+        rgn_shared_1 lk(h);
+        if (__builtin_expect(lk.ok, 1)) {
+            if (!lk.r) return FALSE;
+            if (__builtin_expect(!lk.r->r.data && r > l && b > t, 1)) {
+                lk.r->r.extents = { l, t, r, b };
+                return TRUE;
+            }
+            return set_rect_rgn_locked_ms(lk.r, l, t, r, b);
+        }
+    }
+    return set_rect_rgn_slow_ms(h, l, t, r, b);
+}
+static WINAPI __attribute__((noinline, cold)) int offset_rgn_locked_ms(gdi_region *r, int x, int y)
+{
+    /* Win11: GDI regions live in 28-bit signed coordinate space [-2^27, 2^27-1]; an overflow fails (ERROR) unchanged */
+    const pixman_box32_t *e = pixman_region32_extents(&r->r);
+    auto fits = [](int64_t v) { return v >= -(1LL << 27) && v <= (1LL << 27) - 1; };
+    if (pixman_region32_not_empty(&r->r) && !(fits((int64_t)e->x1 + x) && fits((int64_t)e->x2 + x) && fits((int64_t)e->y1 + y) && fits((int64_t)e->y2 + y)))
+        return 0;
+    pixman_region32_translate(&r->r, x, y);
+    return region_type(&r->r);
+}
+static WINAPI __attribute__((noinline, cold)) int offset_rgn_slow_ms(HGDIOBJ h, int x, int y)
+{
+    gdi_guard g; gdi_region *r = get_region(h);
+    if (!r) return 0;
+    return offset_rgn_locked_ms(r, x, y);
+}
+static WINAPI TT_NOSP int tt_OffsetRgn(HGDIOBJ h, int x, int y)
+{
+    {
+        rgn_shared_1 lk(h);
+        if (__builtin_expect(lk.ok, 1)) {
+            if (!lk.r) return 0;
+            long nr = rgn_n_rects_fast(&lk.r->r);
+            if (nr == 0) return 1;
+            if (__builtin_expect(nr == 1 && !lk.r->r.data, 1)) {
+                pixman_box32_t &e = lk.r->r.extents;
+                int64_t nx1 = (int64_t)e.x1 + x, nx2 = (int64_t)e.x2 + x;
+                int64_t ny1 = (int64_t)e.y1 + y, ny2 = (int64_t)e.y2 + y;
+                constexpr int64_t LO = -(1LL << 27), HI = (1LL << 27) - 1;
+                if (__builtin_expect(nx1 < LO || nx1 > HI || nx2 < LO || nx2 > HI ||
+                                     ny1 < LO || ny1 > HI || ny2 < LO || ny2 > HI, 0))
+                    return 0;
+                e.x1 = (int32_t)nx1; e.x2 = (int32_t)nx2;
+                e.y1 = (int32_t)ny1; e.y2 = (int32_t)ny2;
+                return 2;
+            }
+            return offset_rgn_locked_ms(lk.r, x, y);
+        }
+    }
+    return offset_rgn_slow_ms(h, x, y);
+}
 static WINAPI __attribute__((noinline, cold)) int get_rgn_box_slow(HGDIOBJ h, RECT *out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return 0;
@@ -330,36 +535,57 @@ static WINAPI TT_NOSP int tt_GetRgnBox(HGDIOBJ h, RECT *out)
 {
     if (__builtin_expect(!out || (((uintptr_t)out & 0xFFFu) > 0xFF0u), 0))
         return get_rgn_box_slow(h, out);
-    gdi_guard_ms g;
-    gdi_region *r = static_cast<gdi_region *>(gdi_get_locked_raw(h, G_REGION));
-    if (!r) return 0;
-    int t = rgn_type_fast(&r->r);
-    LONG x1 = t == 1 ? 0 : r->r.extents.x1;
-    LONG y1 = t == 1 ? 0 : r->r.extents.y1;
-    LONG x2 = t == 1 ? 0 : r->r.extents.x2;
-    LONG y2 = t == 1 ? 0 : r->r.extents.y2;
-    if (__builtin_expect(!tt_poke(&out->left, x1) || !tt_poke(&out->top, y1) ||
-                         !tt_poke(&out->right, x2) || !tt_poke(&out->bottom, y2), 0)) return 0;
-    return t;
+    {
+        rgn_shared_1 lk(h);
+        if (__builtin_expect(lk.ok, 1)) {
+            if (!lk.r) return 0;
+            int t = rgn_type_fast(&lk.r->r);
+            LONG x1 = t == 1 ? 0 : lk.r->r.extents.x1;
+            LONG y1 = t == 1 ? 0 : lk.r->r.extents.y1;
+            LONG x2 = t == 1 ? 0 : lk.r->r.extents.x2;
+            LONG y2 = t == 1 ? 0 : lk.r->r.extents.y2;
+            if (__builtin_expect(!tt_poke(&out->left, x1) || !tt_poke(&out->top, y1) ||
+                                 !tt_poke(&out->right, x2) || !tt_poke(&out->bottom, y2), 0)) return 0;
+            return t;
+        }
+    }
+    return get_rgn_box_slow(h, out);
 }
 static WINAPI __attribute__((noinline, cold)) BOOL pt_in_region_complex_cold(gdi_region *r, int x, int y)
 {
     return pixman_region32_contains_point(&r->r, x, y, nullptr);
 }
+static WINAPI __attribute__((noinline, cold)) BOOL pt_in_region_slow_ms(HGDIOBJ h, int x, int y)
+{
+    gdi_guard g; gdi_region *r = get_region(h);
+    if (!r) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return pixman_region32_contains_point(&r->r, x, y, nullptr);
+}
 static WINAPI TT_NOSP BOOL tt_PtInRegion(HGDIOBJ h, int x, int y)
 {
-    gdi_guard_ms g;
-    gdi_region *r = static_cast<gdi_region *>(gdi_get_locked_raw(h, G_REGION));
-    if (__builtin_expect(!r, 0)) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    long nr = rgn_n_rects_fast(&r->r);
-    if (nr == 0) return FALSE;
-    const pixman_box32_t &e = r->r.extents;
-    if (x < e.x1 || x >= e.x2 || y < e.y1 || y >= e.y2) return FALSE;
-    if (nr == 1) return TRUE;
-    return pt_in_region_complex_cold(r, x, y);
+    {
+        rgn_shared_1 lk(h);
+        if (__builtin_expect(lk.ok, 1)) {
+            if (__builtin_expect(!lk.r, 0)) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+            long nr = rgn_n_rects_fast(&lk.r->r);
+            if (nr == 0) return FALSE;
+            const pixman_box32_t &e = lk.r->r.extents;
+            if (x < e.x1 || x >= e.x2 || y < e.y1 || y >= e.y2) return FALSE;
+            if (nr == 1) return TRUE;
+            return pt_in_region_complex_cold(lk.r, x, y);
+        }
+    }
+    return pt_in_region_slow_ms(h, x, y);
 }
 static WINAPI __attribute__((noinline, cold)) BOOL rect_in_region_complex_cold(gdi_region *r, int x1, int y1, int x2, int y2)
 {
+    pixman_box32_t b = { x1, y1, x2, y2 };
+    return pixman_region32_contains_rectangle(&r->r, &b) != PIXMAN_REGION_OUT;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL rect_in_region_slow_ms(HGDIOBJ h, int x1, int y1, int x2, int y2)
+{
+    gdi_guard g; gdi_region *r = get_region(h);
+    if (!r) return FALSE;
     pixman_box32_t b = { x1, y1, x2, y2 };
     return pixman_region32_contains_rectangle(&r->r, &b) != PIXMAN_REGION_OUT;
 }
@@ -378,29 +604,56 @@ static WINAPI TT_NOSP BOOL tt_RectInRegion(HGDIOBJ h, const RECT *prc)
     /* Win32 RectInRegion treats zero-width/height rects as 1px so degenerate points inside the region match */
     if (x1 == x2 && x2 < INT_MAX) x2++;
     if (y1 == y2 && y2 < INT_MAX) y2++;
-    gdi_guard_ms g;
-    gdi_region *r = static_cast<gdi_region *>(gdi_get_locked_raw(h, G_REGION));
-    if (__builtin_expect(!r, 0)) return FALSE;
-    long nr = rgn_n_rects_fast(&r->r);
-    if (nr == 0) return FALSE;
-    const pixman_box32_t &e = r->r.extents;
-    if (x2 <= e.x1 || x1 >= e.x2 || y2 <= e.y1 || y1 >= e.y2) return FALSE;
-    if (nr == 1) return TRUE;
-    return rect_in_region_complex_cold(r, x1, y1, x2, y2);
+    {
+        rgn_shared_1 lk(h);
+        if (__builtin_expect(lk.ok, 1)) {
+            if (__builtin_expect(!lk.r, 0)) return FALSE;
+            long nr = rgn_n_rects_fast(&lk.r->r);
+            if (nr == 0) return FALSE;
+            const pixman_box32_t &e = lk.r->r.extents;
+            if (x2 <= e.x1 || x1 >= e.x2 || y2 <= e.y1 || y1 >= e.y2) return FALSE;
+            if (nr == 1) return TRUE;
+            return rect_in_region_complex_cold(lk.r, x1, y1, x2, y2);
+        }
+    }
+    return rect_in_region_slow_ms(h, x1, y1, x2, y2);
 }
-static WINAPI BOOL tt_EqualRgn(HGDIOBJ a, HGDIOBJ b)
+static WINAPI __attribute__((noinline, cold)) BOOL equal_rgn_complex_cold(gdi_region *x, gdi_region *y)
 {
-    gdi_guard g; gdi_region *x = get_region(a), *y = get_region(b);
-    if (!x || !y) return FALSE;
-    /* empty regions are equal whatever extents pixman left them (an empty RGN_AND keeps one) */
     bool ex = !pixman_region32_not_empty(&x->r), ey = !pixman_region32_not_empty(&y->r);
     return ex || ey ? ex && ey : pixman_region32_equal(&x->r, &y->r);
 }
-typedef struct { DWORD dwSize, iType, nCount, nRgnSize; RECT rcBound; } RGNDATAHEADER_;
-static WINAPI DWORD tt_GetRegionData(HGDIOBJ h, DWORD size, void *out)
+static WINAPI __attribute__((noinline, cold)) BOOL equal_rgn_slow_ms(HGDIOBJ a, HGDIOBJ b)
 {
-    gdi_guard g; gdi_region *r = get_region(h);
-    if (!r) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }   /* (WOW64 leaves the error alone) */
+    gdi_guard g; gdi_region *x = get_region(a), *y = get_region(b);
+    if (!x || !y) return FALSE;
+    return equal_rgn_complex_cold(x, y);
+}
+static WINAPI TT_NOSP BOOL tt_EqualRgn(HGDIOBJ a, HGDIOBJ b)
+{
+    {
+        gdi_shared_guard_ms sg;
+        if (__builtin_expect(!!sg, 1)) {
+            gdi_region *x = static_cast<gdi_region *>(gdi_get_shared(a, G_REGION));
+            gdi_region *y = static_cast<gdi_region *>(gdi_get_shared(b, G_REGION));
+            if (__builtin_expect(!x || !y, 0)) return FALSE;
+            if (x == y) return TRUE;
+            gdi_obj_lock_ordered lk;
+            lk.acquire(x, y);
+            long nx = rgn_n_rects_fast(&x->r), ny = rgn_n_rects_fast(&y->r);
+            if (nx == 0 || ny == 0) return nx == ny;
+            if (nx != ny) return FALSE;
+            const pixman_box32_t &ex = x->r.extents, &ey = y->r.extents;
+            if (ex.x1 != ey.x1 || ex.y1 != ey.y1 || ex.x2 != ey.x2 || ex.y2 != ey.y2) return FALSE;
+            if (nx == 1) return TRUE;
+            return equal_rgn_complex_cold(x, y);
+        }
+    }
+    return equal_rgn_slow_ms(a, b);
+}
+typedef struct { DWORD dwSize, iType, nCount, nRgnSize; RECT rcBound; } RGNDATAHEADER_;
+static WINAPI __attribute__((noinline, cold)) DWORD get_region_data_locked_ms(gdi_region *r, DWORD size, void *out)
+{
     int n; pixman_box32_t *b = pixman_region32_rectangles(&r->r, &n);
     DWORD need = (DWORD)(sizeof(RGNDATAHEADER_) + n * sizeof(RECT));
     if (!out) return need;
@@ -410,6 +663,27 @@ static WINAPI DWORD tt_GetRegionData(HGDIOBJ h, DWORD size, void *out)
     static_assert(sizeof(pixman_box32_t) == sizeof(RECT) && offsetof(pixman_box32_t, y1) == offsetof(RECT, top) && offsetof(pixman_box32_t, x2) == offsetof(RECT, right));
     if (!tt_mem_writable(out, need) || !tt_poke_copy(out, &hd, sizeof hd) || (n && !tt_poke_copy((RGNDATAHEADER_ *)out + 1, b, (size_t)n * sizeof(RECT)))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return need;
+}
+static WINAPI __attribute__((noinline, cold)) DWORD get_region_data_slow_ms(HGDIOBJ h, DWORD size, void *out)
+{
+    gdi_guard g; gdi_region *r = get_region(h);
+    if (!r) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    return get_region_data_locked_ms(r, size, out);
+}
+static WINAPI TT_NOSP DWORD tt_GetRegionData(HGDIOBJ h, DWORD size, void *out)
+{
+    {
+        rgn_shared_1 lk(h);
+        if (__builtin_expect(lk.ok, 1)) {
+            if (__builtin_expect(!lk.r, 0)) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+            long nr = rgn_n_rects_fast(&lk.r->r);
+            DWORD need = (DWORD)(sizeof(RGNDATAHEADER_) + (size_t)nr * sizeof(RECT));
+            if (!out) return need;
+            if (__builtin_expect(size < need, 0)) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+            return get_region_data_locked_ms(lk.r, size, out);
+        }
+    }
+    return get_region_data_slow_ms(h, size, out);
 }
 /* a transformed coordinate in Windows' 27-bit space (NaN from a hostile XFORM becomes 0) */
 static double xf_coord(double v) { return v == v ? std::max(-(double)(1 << 27), std::min((double)(1 << 27), v)) : 0; }
@@ -555,7 +829,11 @@ int gdi_select_clip_region(gdi_dc *dc, pixman_region32_t *in_rgn, int mode, bool
     dc_fast_publish(dc);
     return clip_type(dc);
 }
-static WINAPI int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
+static WINAPI __attribute__((noinline, cold)) int ext_select_clip_rgn_locked_ms(gdi_dc *dc, gdi_region *r, int mode)
+{
+    return gdi_select_clip_region(dc, r ? &r->r : nullptr, mode, true);
+}
+static WINAPI __attribute__((noinline, cold)) int ext_select_clip_rgn_slow_ms(HDC h, HGDIOBJ rgn, int mode)
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
@@ -565,12 +843,29 @@ static WINAPI int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
     if (dc->mf) tt_mf_clip_rgn(dc, r ? &r->r : nullptr, mode);
     return gdi_select_clip_region(dc, r ? &r->r : nullptr, mode, true);
 }
-WINAPI int tt_gdi::tt_SelectClipRgn(HDC h, HGDIOBJ rgn) { return tt_ExtSelectClipRgn(h, rgn, 5); }
-static int clip_rect_op(HDC h, int l, int t, int r, int b, bool exclude)
+static WINAPI TT_NOSP int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
 {
-    gdi_guard g;
-    gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    {
+        gdi_shared_guard_ms sg;
+        if (__builtin_expect(!!sg, 1)) {
+            gdi_obj *dc_obj = gdi_get_shared(h, G_DC);
+            if (__builtin_expect(!dc_obj, 0)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+            gdi_region *r = rgn ? static_cast<gdi_region *>(gdi_get_shared(rgn, G_REGION)) : nullptr;
+            if (__builtin_expect(rgn && !r, 0)) return 0;
+            if (dc_obj->type == G_MEMDC) {
+                gdi_obj_lock_ordered lk;
+                lk.acquire(dc_obj, r);
+                gdi_dc *dc = static_cast<gdi_dc *>(dc_obj);
+                if (__builtin_expect(gdi_get_shared(h, G_MEMDC) == dc_obj && dc->kind == 0 && dc->type == G_MEMDC && !dc->mf && !dc->print, 1))
+                    return ext_select_clip_rgn_locked_ms(dc, r, mode);
+            }
+        }
+    }
+    return ext_select_clip_rgn_slow_ms(h, rgn, mode);
+}
+WINAPI TT_NOSP int tt_gdi::tt_SelectClipRgn(HDC h, HGDIOBJ rgn) { return tt_ExtSelectClipRgn(h, rgn, 5); }
+static int clip_rect_op_locked(gdi_dc *dc, int l, int t, int r, int b, bool exclude)
+{
     if (dc->mf) tt_mf_rect(dc, exclude ? MF_EXCLUDE : MF_INTERSECT, l, t, r, b);
     RECT lr = { l, t, r, b }, d = gdi_rect_to_dev(dc, &lr);
     gdi_region tmp;
@@ -611,42 +906,60 @@ static int clip_rect_op(HDC h, int l, int t, int r, int b, bool exclude)
     if (type == 1 && !exclude && axis && was_rect) return 3;
     return type == 2 ? 3 : type;   /* Windows reports one rectangle as complex here */
 }
+static WINAPI __attribute__((noinline, cold)) int clip_rect_op_locked_ms(gdi_dc *dc, int l, int t, int r, int b, bool exclude)
+{
+    return clip_rect_op_locked(dc, l, t, r, b, exclude);
+}
 static WINAPI __attribute__((noinline, cold)) int clip_rect_op_slow(HDC h, int l, int t, int r, int b, bool exclude)
 {
-    return clip_rect_op(h, l, t, r, b, exclude);
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    return clip_rect_op_locked(dc, l, t, r, b, exclude);
 }
 static WINAPI TT_NOSP int tt_IntersectClipRect(HDC h, int l, int t, int r, int b)
 {
     {
-        gdi_guard_ms g;
-        gdi_dc *dc = gdi_get_dc_locked(h);
-        if (__builtin_expect(!dc, 0)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-        if (__builtin_expect(!dc->mf && rgn_dc_identity(dc) && dc->s.clip && !dc->s.clip->r.data, 1)) {
-            int64_t ox = (int64_t)dc->s.vp_org.x - (int64_t)dc->s.wnd_org.x;
-            int64_t oy = (int64_t)dc->s.vp_org.y - (int64_t)dc->s.wnd_org.y;
-            int64_t x0 = (int64_t)(l < r ? l : r) + ox, x1 = (int64_t)(l < r ? r : l) + ox;
-            int64_t y0 = (int64_t)(t < b ? t : b) + oy, y1 = (int64_t)(t < b ? b : t) + oy;
-            if (x0 >= INT_MIN && x1 <= INT_MAX && y0 >= INT_MIN && y1 <= INT_MAX) {
-                pixman_box32_t &e = dc->s.clip->r.extents;
-                int32_t nx1 = e.x1 > (int32_t)x0 ? e.x1 : (int32_t)x0;
-                int32_t ny1 = e.y1 > (int32_t)y0 ? e.y1 : (int32_t)y0;
-                int32_t nx2 = e.x2 < (int32_t)x1 ? e.x2 : (int32_t)x1;
-                int32_t ny2 = e.y2 < (int32_t)y1 ? e.y2 : (int32_t)y1;
-                if (nx1 < nx2 && ny1 < ny2) {
-                    e.x1 = nx1; e.y1 = ny1; e.x2 = nx2; e.y2 = ny2;
-                    dc_fast_publish(dc);
-                    return 3;   /* Win11 reports 1-rect clip as COMPLEXREGION here */
+        memdc_clip_shared lk(h);
+        if (__builtin_expect(lk.ok, 1)) {
+            if (__builtin_expect(!lk.dc, 0)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+            gdi_dc *dc = lk.dc;
+            if (__builtin_expect(rgn_dc_identity(dc) && dc->s.clip && !dc->s.clip->r.data, 1)) {
+                int64_t ox = (int64_t)dc->s.vp_org.x - (int64_t)dc->s.wnd_org.x;
+                int64_t oy = (int64_t)dc->s.vp_org.y - (int64_t)dc->s.wnd_org.y;
+                int64_t x0 = (int64_t)(l < r ? l : r) + ox, x1 = (int64_t)(l < r ? r : l) + ox;
+                int64_t y0 = (int64_t)(t < b ? t : b) + oy, y1 = (int64_t)(t < b ? b : t) + oy;
+                if (x0 >= INT_MIN && x1 <= INT_MAX && y0 >= INT_MIN && y1 <= INT_MAX) {
+                    pixman_box32_t &e = dc->s.clip->r.extents;
+                    int32_t nx1 = e.x1 > (int32_t)x0 ? e.x1 : (int32_t)x0;
+                    int32_t ny1 = e.y1 > (int32_t)y0 ? e.y1 : (int32_t)y0;
+                    int32_t nx2 = e.x2 < (int32_t)x1 ? e.x2 : (int32_t)x1;
+                    int32_t ny2 = e.y2 < (int32_t)y1 ? e.y2 : (int32_t)y1;
+                    if (nx1 < nx2 && ny1 < ny2) {
+                        e.x1 = nx1; e.y1 = ny1; e.x2 = nx2; e.y2 = ny2;
+                        dc_fast_publish(dc);
+                        return 3;   /* Win11 reports 1-rect clip as COMPLEXREGION here */
+                    }
                 }
             }
+            return clip_rect_op_locked_ms(dc, l, t, r, b, false);
         }
     }
     return clip_rect_op_slow(h, l, t, r, b, false);
 }
-static WINAPI int tt_ExcludeClipRect(HDC h, int l, int t, int r, int b) { return clip_rect_op(h, l, t, r, b, true); }
-static WINAPI int tt_OffsetClipRgn(HDC h, int x, int y)
+static WINAPI TT_NOSP int tt_ExcludeClipRect(HDC h, int l, int t, int r, int b)
 {
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return 0;
+    {
+        memdc_clip_shared lk(h);
+        if (__builtin_expect(lk.ok, 1)) {
+            if (__builtin_expect(!lk.dc, 0)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+            return clip_rect_op_locked_ms(lk.dc, l, t, r, b, true);
+        }
+    }
+    return clip_rect_op_slow(h, l, t, r, b, true);
+}
+static WINAPI __attribute__((noinline, cold)) int offset_clip_rgn_locked_ms(gdi_dc *dc, int x, int y)
+{
     if (dc->s.clip) {
         double x0, y0, x1, y1;
         gdi_lp_to_dp(dc, 0, 0, &x0, &y0);
@@ -657,11 +970,36 @@ static WINAPI int tt_OffsetClipRgn(HDC h, int x, int y)
     }
     return clip_type(dc);
 }
-static WINAPI __attribute__((noinline, cold)) int get_clip_box_slow(HDC h, RECT *out)
+static WINAPI __attribute__((noinline, cold)) int offset_clip_rgn_slow_ms(HDC h, int x, int y)
 {
-    if (out && !tt_mem_writable(out, sizeof *out)) return 0;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }   /* (WOW64 leaves the error alone) */
+    if (!dc) return 0;
+    return offset_clip_rgn_locked_ms(dc, x, y);
+}
+static WINAPI TT_NOSP int tt_OffsetClipRgn(HDC h, int x, int y)
+{
+    {
+        memdc_clip_shared lk(h);
+        if (__builtin_expect(lk.ok, 1)) {
+            if (__builtin_expect(!lk.dc, 0)) return 0;
+            gdi_dc *dc = lk.dc;
+            if (__builtin_expect(rgn_dc_identity(dc) && dc->s.clip && !dc->s.clip->r.data, 1)) {
+                pixman_box32_t &e = dc->s.clip->r.extents;
+                int64_t nx1 = (int64_t)e.x1 + x, nx2 = (int64_t)e.x2 + x;
+                int64_t ny1 = (int64_t)e.y1 + y, ny2 = (int64_t)e.y2 + y;
+                if (nx1 >= INT_MIN && nx2 <= INT_MAX && ny1 >= INT_MIN && ny2 <= INT_MAX) {
+                    e.x1 = (int32_t)nx1; e.x2 = (int32_t)nx2;
+                    e.y1 = (int32_t)ny1; e.y2 = (int32_t)ny2;
+                    return 2;
+                }
+            }
+            return offset_clip_rgn_locked_ms(dc, x, y);
+        }
+    }
+    return offset_clip_rgn_slow_ms(h, x, y);
+}
+static WINAPI __attribute__((noinline, cold)) int get_clip_box_locked_ms(gdi_dc *dc, RECT *out)
+{
     if (!out || dc->type == G_METADC) return 0;
     pixman_region32_t c; gdi_clip_region(dc, &c, !dc->whole_window);
     int t = region_type(&c);
@@ -687,85 +1025,66 @@ static WINAPI __attribute__((noinline, cold)) int get_clip_box_slow(HDC h, RECT 
     pixman_region32_fini(&c);
     return poke_rect(out, box) ? t : 0;
 }
+static WINAPI __attribute__((noinline, cold)) int get_clip_box_slow(HDC h, RECT *out)
+{
+    if (out && !tt_mem_writable(out, sizeof *out)) return 0;
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }   /* (WOW64 leaves the error alone) */
+    return get_clip_box_locked_ms(dc, out);
+}
 static WINAPI TT_NOSP int tt_GetClipBox(HDC h, RECT *out)
 {
     if (__builtin_expect(!out || (((uintptr_t)out & 0xFFFu) > 0xFF0u), 0))
         return get_clip_box_slow(h, out);
     {
-        gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
-        if (__builtin_expect(!dc, 0)) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-        if (__builtin_expect(dc->type == G_METADC, 0)) return 0;
-        if (__builtin_expect(!dc->s.meta && rgn_dc_identity(dc) &&
-                             (!dc->visrgn || rgn_n_rects_fast(dc->visrgn) <= 1) &&
-                             (!dc->s.clip || rgn_n_rects_fast(&dc->s.clip->r) <= 1), 1)) {
-            bool virtual_vis = dc->whole_window || dc->kind == 4 || (dc->kind == 6 && dc->print && !dc->print->in_page);
-            int sw = virtual_vis ? dc->origin.x + dc->vis.right : (dc->surface ? dc->surface->w : 0);
-            int sh = virtual_vis ? dc->origin.y + dc->vis.bottom : (dc->surface ? dc->surface->h : 0);
-            int x0 = virtual_vis ? dc->origin.x + dc->vis.left : (dc->origin.x + dc->vis.left > 0 ? dc->origin.x + dc->vis.left : 0);
-            int y0 = virtual_vis ? dc->origin.y + dc->vis.top : (dc->origin.y + dc->vis.top > 0 ? dc->origin.y + dc->vis.top : 0);
-            int x1 = sw < dc->origin.x + dc->vis.right ? sw : dc->origin.x + dc->vis.right;
-            int y1 = sh < dc->origin.y + dc->vis.bottom ? sh : dc->origin.y + dc->vis.bottom;
-            bool empty = (x0 >= x1 || y0 >= y1);
-            if (!empty && dc->visrgn) {
-                if (rgn_n_rects_fast(dc->visrgn) == 0) empty = true;
-                else {
-                    const pixman_box32_t &ve = dc->visrgn->extents;
-                    if (ve.x1 > x0) x0 = ve.x1;
-                    if (ve.y1 > y0) y0 = ve.y1;
-                    if (ve.x2 < x1) x1 = ve.x2;
-                    if (ve.y2 < y1) y1 = ve.y2;
-                    if (x0 >= x1 || y0 >= y1) empty = true;
+        dc_shared_read lk(h);
+        if (__builtin_expect(lk.ok, 1)) {
+            if (__builtin_expect(!lk.dc, 0)) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+            gdi_dc *dc = lk.dc;
+            if (__builtin_expect(dc->type == G_METADC, 0)) return 0;
+            if (__builtin_expect(!dc->s.meta && rgn_dc_identity(dc) &&
+                                 (!dc->visrgn || rgn_n_rects_fast(dc->visrgn) <= 1) &&
+                                 (!dc->s.clip || rgn_n_rects_fast(&dc->s.clip->r) <= 1), 1)) {
+                int64_t lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
+                bool non_empty = rgn_dc_clip_rect_fast(dc, &lx0, &ly0, &lx1, &ly1);
+                int t = non_empty ? 2 : 1;
+                LONG bl = 0, bt = 0, br = 0, bb = 0;
+                if (non_empty) {
+                    int64_t dx = (int64_t)dc->s.wnd_org.x - (int64_t)dc->s.vp_org.x;
+                    int64_t dy = (int64_t)dc->s.wnd_org.y - (int64_t)dc->s.vp_org.y;
+                    bl = (LONG)(lx0 + dx); bt = (LONG)(ly0 + dy);
+                    br = (LONG)(lx1 + dx); bb = (LONG)(ly1 + dy);
                 }
+                if (__builtin_expect(!tt_poke(&out->left, bl) || !tt_poke(&out->top, bt) ||
+                                     !tt_poke(&out->right, br) || !tt_poke(&out->bottom, bb), 0)) return 0;
+                return t;
             }
-            int64_t lx0 = (int64_t)x0 - dc->origin.x, ly0 = (int64_t)y0 - dc->origin.y;
-            int64_t lx1 = (int64_t)x1 - dc->origin.x, ly1 = (int64_t)y1 - dc->origin.y;
-            if (!empty && dc->s.clip) {
-                if (rgn_n_rects_fast(&dc->s.clip->r) == 0) empty = true;
-                else {
-                    const pixman_box32_t &ce = dc->s.clip->r.extents;
-                    if (ce.x1 > lx0) lx0 = ce.x1;
-                    if (ce.y1 > ly0) ly0 = ce.y1;
-                    if (ce.x2 < lx1) lx1 = ce.x2;
-                    if (ce.y2 < ly1) ly1 = ce.y2;
-                    if (lx0 >= lx1 || ly0 >= ly1) empty = true;
-                }
-            }
-            int t = empty ? 1 : 2;
-            LONG bl = 0, bt = 0, br = 0, bb = 0;
-            if (!empty) {
-                int64_t dx = (int64_t)dc->s.wnd_org.x - (int64_t)dc->s.vp_org.x;
-                int64_t dy = (int64_t)dc->s.wnd_org.y - (int64_t)dc->s.vp_org.y;
-                bl = (LONG)(lx0 + dx); bt = (LONG)(ly0 + dy);
-                br = (LONG)(lx1 + dx); bb = (LONG)(ly1 + dy);
-            }
-            if (__builtin_expect(!tt_poke(&out->left, bl) || !tt_poke(&out->top, bt) ||
-                                 !tt_poke(&out->right, br) || !tt_poke(&out->bottom, bb), 0)) return 0;
-            return t;
+            return get_clip_box_locked_ms(dc, out);
         }
     }
     return get_clip_box_slow(h, out);
 }
 static tt_window *toplevel_of(tt_window *w);
-static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)
+static WINAPI __attribute__((noinline, cold)) int get_random_rgn_locked_ms(gdi_dc *dc, gdi_region *r, INT which, bool mirror_rtl)
 {
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return -1; }
-    gdi_region *r = get_region(rgn);
-    if (!r) return -1;   /* Win11 26100: NULL/invalid target region returns -1 even without a clip region */
+    int ret = 0;
     switch (which) {
     case 1:   /* CLIPRGN */
         if (!dc->s.clip) return 0;
         pixman_region32_copy(&r->r, &dc->s.clip->r);
-        return 1;
+        ret = 1;
+        break;
     case 2:   /* METARGN */
         if (!dc->s.meta) return 0;
         pixman_region32_copy(&r->r, &dc->s.meta->r);
-        return 1;
+        ret = 1;
+        break;
     case 3:   /* APIRGN: intersection of clip and meta */
         if (!dc->s.clip && !dc->s.meta) return 0;
         if (dc->s.clip && dc->s.meta) pixman_region32_intersect(&r->r, &dc->s.clip->r, &dc->s.meta->r);
         else pixman_region32_copy(&r->r, dc->s.clip ? &dc->s.clip->r : &dc->s.meta->r);
-        return 1;
+        ret = 1;
+        break;
     case 4:   /* SYSRGN: the visible area in screen coordinates */
         pixman_region32_fini(&r->r);
         if (dc->visrgn) {
@@ -780,33 +1099,72 @@ static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)
         } else {
             pixman_region32_init_rect(&r->r, dc->vis.left, dc->vis.top, (unsigned)(dc->vis.right - dc->vis.left), (unsigned)(dc->vis.bottom - dc->vis.top));
         }
-        return 1;
+        ret = 1;
+        break;
     default:   /* an unknown code into a valid region: 0, the error untouched (Win11) */
-        return r ? 0 : -1;
+        return 0;
     }
-}
-static WINAPI int tt_GetClipRgn(HDC h, HGDIOBJ rgn)
-{
-    gdi_guard g;
-    int ret = tt_GetRandomRgn(h, rgn, 1);
-    if (ret == 1) {
-        gdi_dc *dc = gdi_get_dc(h);
-        gdi_region *r = get_region(rgn);
-        if (dc && r && (dc->s.layout & 1 /* LAYOUT_RTL */)) {
-            pixman_region32_t tmp;
-            pixman_region32_init(&tmp);
-            mirror_region_x(&tmp, &r->r, dc->vis.right - dc->vis.left);
-            pixman_region32_copy(&r->r, &tmp);
-            pixman_region32_fini(&tmp);
-        }
+    if (ret == 1 && mirror_rtl && (dc->s.layout & 1 /* LAYOUT_RTL */)) {
+        pixman_region32_t tmp;
+        pixman_region32_init(&tmp);
+        mirror_region_x(&tmp, &r->r, dc->vis.right - dc->vis.left);
+        pixman_region32_copy(&r->r, &tmp);
+        pixman_region32_fini(&tmp);
     }
     return ret;
 }
-static WINAPI int tt_GetMetaRgn(HDC h, HGDIOBJ rgn) { return tt_GetRandomRgn(h, rgn, 2); }
-static WINAPI int tt_SetMetaRgn(HDC h)
+static WINAPI __attribute__((noinline, cold)) int get_random_rgn_slow_ms(HDC h, HGDIOBJ rgn, INT which, bool mirror_rtl)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return 0;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return -1; }
+    gdi_region *r = get_region(rgn);
+    if (!r) return -1;
+    return get_random_rgn_locked_ms(dc, r, which, mirror_rtl);
+}
+static inline __attribute__((always_inline)) int get_random_rgn_fast(HDC h, HGDIOBJ rgn, INT which, bool mirror_rtl)
+{
+    {
+        gdi_shared_guard_ms sg;
+        if (__builtin_expect(!!sg, 1)) {
+            gdi_obj *dc_obj = gdi_get_shared(h, G_DC);
+            if (__builtin_expect(!dc_obj, 0)) { tt_set_last_error(ERROR_INVALID_HANDLE); return -1; }
+            gdi_region *r = static_cast<gdi_region *>(gdi_get_shared(rgn, G_REGION));
+            if (__builtin_expect(!r, 0)) return -1;
+            gdi_obj *dc_lock = dc_obj->type == G_MEMDC ? dc_obj : nullptr;
+            gdi_obj_lock_ordered lk;
+            lk.acquire(dc_lock, r);
+            if (__builtin_expect(dc_lock && gdi_get_shared(h, G_DC) != dc_obj, 0)) {
+                /* recycled concurrently: fall back to exclusive */
+            } else {
+                gdi_dc *dc = static_cast<gdi_dc *>(dc_obj);
+                if (which == 1) {
+                    if (!dc->s.clip) return 0;
+                    if (!(mirror_rtl && (dc->s.layout & 1)) && !dc->s.clip->r.data && !r->r.data) {
+                        r->r.extents = dc->s.clip->r.extents;
+                        return 1;
+                    }
+                } else if (which == 2) {
+                    if (!dc->s.meta) return 0;
+                    if (!dc->s.meta->r.data && !r->r.data) {
+                        r->r.extents = dc->s.meta->r.extents;
+                        return 1;
+                    }
+                } else if (which == 3) {
+                    if (!dc->s.clip && !dc->s.meta) return 0;
+                } else if (which != 4) {
+                    return 0;
+                }
+                return get_random_rgn_locked_ms(dc, r, which, mirror_rtl);
+            }
+        }
+    }
+    return get_random_rgn_slow_ms(h, rgn, which, mirror_rtl);
+}
+static WINAPI TT_NOSP int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which) { return get_random_rgn_fast(h, rgn, which, false); }
+static WINAPI TT_NOSP int tt_GetClipRgn(HDC h, HGDIOBJ rgn) { return get_random_rgn_fast(h, rgn, 1, true); }
+static WINAPI TT_NOSP int tt_GetMetaRgn(HDC h, HGDIOBJ rgn) { return get_random_rgn_fast(h, rgn, 2, false); }
+static WINAPI __attribute__((noinline, cold)) int set_meta_rgn_locked_ms(gdi_dc *dc)
+{
     if (dc->s.clip) {
         if (dc->s.meta) {
             pixman_region32_intersect(&dc->s.meta->r, &dc->s.meta->r, &dc->s.clip->r);
@@ -819,28 +1177,110 @@ static WINAPI int tt_SetMetaRgn(HDC h)
     }
     return clip_type(dc);
 }
-static WINAPI BOOL tt_PtVisible(HDC h, int x, int y)
+static WINAPI __attribute__((noinline, cold)) int set_meta_rgn_slow_ms(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return -1;
+    if (!dc) return 0;
+    return set_meta_rgn_locked_ms(dc);
+}
+static WINAPI TT_NOSP int tt_SetMetaRgn(HDC h)
+{
+    {
+        memdc_clip_shared lk(h);
+        if (__builtin_expect(lk.ok, 1)) {
+            if (__builtin_expect(!lk.dc, 0)) return 0;
+            return set_meta_rgn_locked_ms(lk.dc);
+        }
+    }
+    return set_meta_rgn_slow_ms(h);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL pt_visible_locked_ms(gdi_dc *dc, int x, int y)
+{
     double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
     pixman_region32_t c; gdi_clip_region(dc, &c, !dc->whole_window);
     BOOL in = pixman_region32_contains_point(&c, (int)rnd(dx) + dc->origin.x, (int)rnd(dy) + dc->origin.y, nullptr);
     pixman_region32_fini(&c);
     return in;
 }
-static WINAPI BOOL tt_RectVisible(HDC h, const RECT *lr)
+static WINAPI __attribute__((noinline, cold)) BOOL pt_visible_slow_ms(HDC h, int x, int y)
 {
-    RECT box;
-    if (!lr || !tt_peek_copy(&box, lr, sizeof box)) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
+    if (!dc) return -1;
+    return pt_visible_locked_ms(dc, x, y);
+}
+static WINAPI TT_NOSP BOOL tt_PtVisible(HDC h, int x, int y)
+{
+    {
+        dc_shared_read lk(h);
+        if (__builtin_expect(lk.ok, 1)) {
+            if (__builtin_expect(!lk.dc, 0)) return -1;
+            gdi_dc *dc = lk.dc;
+            if (__builtin_expect(!dc->s.meta && rgn_dc_identity(dc) &&
+                                 (!dc->visrgn || rgn_n_rects_fast(dc->visrgn) <= 1) &&
+                                 (!dc->s.clip || rgn_n_rects_fast(&dc->s.clip->r) <= 1), 1)) {
+                int64_t lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
+                if (!rgn_dc_clip_rect_fast(dc, &lx0, &ly0, &lx1, &ly1)) return FALSE;
+                int64_t px = (int64_t)x + (int64_t)dc->s.vp_org.x - (int64_t)dc->s.wnd_org.x;
+                int64_t py = (int64_t)y + (int64_t)dc->s.vp_org.y - (int64_t)dc->s.wnd_org.y;
+                if (px >= INT_MIN && px <= INT_MAX && py >= INT_MIN && py <= INT_MAX &&
+                    px + dc->origin.x >= INT_MIN && px + dc->origin.x <= INT_MAX &&
+                    py + dc->origin.y >= INT_MIN && py + dc->origin.y <= INT_MAX)
+                    return px >= lx0 && px < lx1 && py >= ly0 && py < ly1;
+            }
+            return pt_visible_locked_ms(dc, x, y);
+        }
+    }
+    return pt_visible_slow_ms(h, x, y);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL rect_visible_locked_ms(gdi_dc *dc, int32_t rl, int32_t rt, int32_t rr, int32_t rb)
+{
+    RECT box = { rl, rt, rr, rb };
     RECT d = gdi_rect_to_dev(dc, &box);
     pixman_box32_t b = { d.left + dc->origin.x, d.top + dc->origin.y, d.right + dc->origin.x, d.bottom + dc->origin.y };
     pixman_region32_t c; gdi_clip_region(dc, &c, !dc->whole_window);
     BOOL in = b.x2 > b.x1 && b.y2 > b.y1 && pixman_region32_contains_rectangle(&c, &b) != PIXMAN_REGION_OUT;
     pixman_region32_fini(&c);
     return in;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL rect_visible_slow_ms(HDC h, int32_t rl, int32_t rt, int32_t rr, int32_t rb)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    return rect_visible_locked_ms(dc, rl, rt, rr, rb);
+}
+static WINAPI TT_NOSP BOOL tt_RectVisible(HDC h, const RECT *lr)
+{
+    if (__builtin_expect(!lr, 0)) return FALSE;
+    uintptr_t a = (uintptr_t)lr;
+    if (__builtin_expect(a + sizeof(RECT) - 1u < a, 0)) return FALSE;
+    uint32_t ul, ut, ur, ub;
+    if (__builtin_expect(!tt_peek_u32(&lr->left, &ul) || !tt_peek_u32(&lr->top, &ut) ||
+                         !tt_peek_u32(&lr->right, &ur) || !tt_peek_u32(&lr->bottom, &ub), 0))
+        return FALSE;
+    int32_t rl = (int32_t)ul, rt = (int32_t)ut, rr = (int32_t)ur, rb = (int32_t)ub;
+    {
+        dc_shared_read lk(h);
+        if (__builtin_expect(lk.ok, 1)) {
+            if (__builtin_expect(!lk.dc, 0)) return FALSE;
+            gdi_dc *dc = lk.dc;
+            if (__builtin_expect(!dc->s.meta && rgn_dc_identity(dc) &&
+                                 (!dc->visrgn || rgn_n_rects_fast(dc->visrgn) <= 1) &&
+                                 (!dc->s.clip || rgn_n_rects_fast(&dc->s.clip->r) <= 1), 1)) {
+                int64_t lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
+                if (!rgn_dc_clip_rect_fast(dc, &lx0, &ly0, &lx1, &ly1)) return FALSE;
+                int64_t dx = (int64_t)dc->s.vp_org.x - (int64_t)dc->s.wnd_org.x;
+                int64_t dy = (int64_t)dc->s.vp_org.y - (int64_t)dc->s.wnd_org.y;
+                int64_t x0 = (int64_t)(rl < rr ? rl : rr) + dx, x1 = (int64_t)(rl < rr ? rr : rl) + dx;
+                int64_t y0 = (int64_t)(rt < rb ? rt : rb) + dy, y1 = (int64_t)(rt < rb ? rb : rt) + dy;
+                if (x0 >= INT_MIN && x1 <= INT_MAX && y0 >= INT_MIN && y1 <= INT_MAX &&
+                    x0 + dc->origin.x >= INT_MIN && x1 + dc->origin.x <= INT_MAX &&
+                    y0 + dc->origin.y >= INT_MIN && y1 + dc->origin.y <= INT_MAX)
+                    return x1 > x0 && y1 > y0 && x1 > lx0 && x0 < lx1 && y1 > ly0 && y0 < ly1;
+            }
+            return rect_visible_locked_ms(dc, rl, rt, rr, rb);
+        }
+    }
+    return rect_visible_slow_ms(h, rl, rt, rr, rb);
 }
 
 /* ------------------------------------------------------------------ window surfaces and window DCs */

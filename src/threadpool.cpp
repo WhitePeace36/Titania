@@ -121,28 +121,89 @@ static inline uint64_t tp_magic_val(const void *p, uint8_t kind)
     /* Both 32-bit halves forced non-zero so a torn i386 read during zeroing can never match. */
     return ((uint64_t)(uintptr_t)p ^ c ^ ((uint64_t)kind * 0x9e3779b97f4a7c15ULL)) | 0x0000000100000001ULL;
 }
-struct alignas(64) TpRegShard {
-    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+struct alignas(64) TpPinStripe {
+    uint32_t in_use = 0;
 };
-TpRegShard tp_reg_shards[64];
-static inline pthread_rwlock_t &tp_reg_shard(const void *p)
+TpPinStripe g_tp_pin_stripes[64];
+alignas(64) uint32_t g_tp_pin_excl = 0;
+uint32_t g_tp_pin_next = 0;
+__thread int g_tp_pin_stripe = -1;
+
+static WINAPI __attribute__((noinline, cold)) int tp_pin_enter_slow_ms(int s)
 {
-    uintptr_t h = (uintptr_t)p >> 4;
-    h ^= h >> 6;
-    return tp_reg_shards[h & 63].lock;
+    if (s < 0) {
+        s = (int)(__atomic_fetch_add(&g_tp_pin_next, 1u, __ATOMIC_RELAXED) & 63u);
+        g_tp_pin_stripe = s;
+    }
+    for (;;) {
+        uint32_t v;
+        while (__builtin_expect((v = __atomic_load_n(&g_tp_pin_excl, __ATOMIC_ACQUIRE)) != 0u, 0)) {
+            if (v == 1u) __atomic_compare_exchange_n(&g_tp_pin_excl, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&g_tp_pin_excl, __ATOMIC_ACQUIRE) == 2u)
+                tt_futex_wait(&g_tp_pin_excl, 2u, nullptr);
+        }
+        tt_nosuspend_enter();
+        __atomic_fetch_add(&g_tp_pin_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(__atomic_load_n(&g_tp_pin_excl, __ATOMIC_SEQ_CST) == 0u, 1))
+            return s;
+        __atomic_fetch_sub(&g_tp_pin_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);
+        tt_nosuspend_leave();
+    }
+}
+static inline __attribute__((always_inline)) int tp_pin_enter_ms(void)
+{
+    int s = g_tp_pin_stripe;
+    if (__builtin_expect(s >= 0 && __atomic_load_n(&g_tp_pin_excl, __ATOMIC_ACQUIRE) == 0u, 1)) {
+        tt_nosuspend_enter();
+        __atomic_fetch_add(&g_tp_pin_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(__atomic_load_n(&g_tp_pin_excl, __ATOMIC_SEQ_CST) == 0u, 1))
+            return s;
+        __atomic_fetch_sub(&g_tp_pin_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);
+        tt_nosuspend_leave();
+    }
+    return tp_pin_enter_slow_ms(s);
+}
+static inline __attribute__((always_inline)) void tp_pin_leave_ms(int s)
+{
+    __atomic_fetch_sub(&g_tp_pin_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);
+    tt_nosuspend_leave();
+}
+static void tp_pin_drain(bool plain = false)
+{
+    if (!plain) tt_nosuspend_enter();
+    uint32_t z = 0u;
+    while (!__atomic_compare_exchange_n(&g_tp_pin_excl, &z, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
+        if (z == 1u) {
+            if (!__atomic_compare_exchange_n(&g_tp_pin_excl, &z, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE))
+                continue;
+            z = 2u;
+        }
+        if (z == 2u) tt_futex_wait(&g_tp_pin_excl, 2u, nullptr);
+        z = 0u;
+    }
+    for (int k = 0; k < 64; k++) {
+        while (__atomic_load_n(&g_tp_pin_stripes[k].in_use, __ATOMIC_SEQ_CST) != 0u)
+            __builtin_ia32_pause();
+    }
+    if (__atomic_exchange_n(&g_tp_pin_excl, 0u, __ATOMIC_RELEASE) == 2u)
+        tt_futex_wake(&g_tp_pin_excl, INT_MAX);
+    if (!plain) tt_nosuspend_leave();
 }
 void tp_reg(void *p, uint8_t kind)
 {
     if (!p) return;
-    tt::ScopedWrLock l(tp_reg_shard(p));
     __atomic_store_n((uint64_t *)p, tp_magic_val(p, kind), __ATOMIC_RELEASE);
 }
-bool tp_valid_locked(const void *p, uint8_t kind)
+static inline __attribute__((always_inline)) bool tp_valid_ms(const void *p, uint8_t kind)
 {
     if (!p || (((uintptr_t)p & 7u) != 0)) return false;
     int64_t m = 0;
     if (!tt_peek_i64(p, &m)) return false;
-    return (uint64_t)m == tp_magic_val(p, kind);
+    return (uint64_t)m == tp_magic_val_ms(p, kind);
+}
+bool tp_valid_locked(const void *p, uint8_t kind)
+{
+    return tp_valid_ms(p, kind);
 }
 static inline void tp_signal_event(HANDLE h)
 {
@@ -154,17 +215,15 @@ bool tp_unreg(void *p, uint8_t kind, bool plain = false)
 {
     if (!p || (((uintptr_t)p & 7u) != 0)) return false;
     uint64_t expected = tp_magic_val(p, kind);
-    pthread_rwlock_t &lk = tp_reg_shard(p);
-    if (plain) pthread_rwlock_wrlock(&lk); else tt::tt_rwlock_wrlock_ns(&lk);
     int64_t m = 0;
     bool ok = tt_peek_i64(p, &m) && (uint64_t)m == expected &&
-              __atomic_compare_exchange_n((uint64_t *)p, &expected, (uint64_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    if (plain) pthread_rwlock_unlock(&lk); else tt::tt_rwlock_unlock_ns(&lk);
+              __atomic_compare_exchange_n((uint64_t *)p, &expected, (uint64_t)0, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE);
+    if (ok) tp_pin_drain(plain);
     return ok;
 }
 bool tp_valid(const void *p, uint8_t kind)
 {
-    return tp_valid_locked(p, kind);
+    return tp_valid_ms(p, kind);
 }
 
 struct disassoc_frame { struct cleanup_group *g; disassoc_frame *prev; };
@@ -203,7 +262,8 @@ struct instance {
 
 /* a pool (see "pools" below): its queue, workers and limits */
 struct item_owner;
-struct job { item_owner *owner; void *arg; int64_t queued_ns; };
+struct io_packet { void *ov; DWORD status; ULONG_PTR bytes; };
+struct job { item_owner *owner; void *arg; int64_t queued_ns; io_packet io; };
 /* a worker's entry in its pool's idle list. On the heap: a worker that an APC ends (ExitThread) while idle leaves it in
  * the list, where it only costs one job a late start (tt_thread memory stays valid: a late wake is harmless) */
 struct idle_worker { tt_thread *t; idle_worker *next; bool woken; };
@@ -310,15 +370,30 @@ inline void owner_unref(item_owner *o, bool plain = false)
         o->free_mem(o);
     }
 }
+static inline __attribute__((always_inline)) item_owner *tp_pin_owner_ms(void *p, uint8_t kind)
+{
+    if (__builtin_expect(!p || (((uintptr_t)p & 7u) != 0), 0)) return nullptr;
+    uint64_t expected = tp_magic_val_ms(p, kind);
+    int64_t m = 0;
+    if (__builtin_expect(!tt_peek_i64(p, &m) || (uint64_t)m != expected, 0)) return nullptr;
+    int s = tp_pin_enter_ms();
+    item_owner *o = nullptr;
+    if (__builtin_expect(tt_peek_i64(p, &m) && (uint64_t)m == expected, 1)) {
+        item_owner *cand = (item_owner *)p;
+        int cur = __atomic_load_n(&cand->refs, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&cand->refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                o = cand;
+                break;
+            }
+        }
+    }
+    tp_pin_leave_ms(s);
+    return o;
+}
 item_owner *tp_pin_owner(void *p, uint8_t kind)
 {
-    tt::ScopedRdLock l(tp_reg_shard(p));
-    item_owner *o = nullptr;
-    if (tp_valid_locked(p, kind)) {
-        o = (item_owner *)p;
-        owner_ref(o);
-    }
-    return o;
+    return tp_pin_owner_ms(p, kind);
 }
 /* the pool object whose callback this thread runs (Close* from inside it must not wait for itself) */
 __thread item_owner *tp_current;
@@ -436,16 +511,23 @@ static inline void pool_ref(tp_pool *p, int n = 1)
 }
 static tp_pool *tp_pin_pool(tp_pool *p)
 {
-    if (!tp_valid(p, TP_KIND_POOL)) return nullptr;
-    tt::ScopedRdLock l(tp_reg_shard(p));
-    if (!tp_valid_locked(p, TP_KIND_POOL)) return nullptr;
-    if (p->is_default) return p;
-    int cur = __atomic_load_n(&p->refs, __ATOMIC_ACQUIRE);
-    while (cur > 0) {
-        if (__atomic_compare_exchange_n(&p->refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return p;
+    if (!tp_valid_ms(p, TP_KIND_POOL)) return nullptr;
+    int s = tp_pin_enter_ms();
+    tp_pool *res = nullptr;
+    if (tp_valid_ms(p, TP_KIND_POOL)) {
+        if (p->is_default) res = p;
+        else {
+            int cur = __atomic_load_n(&p->refs, __ATOMIC_ACQUIRE);
+            while (cur > 0) {
+                if (__atomic_compare_exchange_n(&p->refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    res = p;
+                    break;
+                }
+            }
+        }
     }
-    return nullptr;
+    tp_pin_leave_ms(s);
+    return res;
 }
 /* Must be called WITHOUT p->lock or pools_lock held */
 static void pool_unref(tp_pool *p, int n, bool plain)
@@ -458,19 +540,10 @@ static void pool_unref(tp_pool *p, int n, bool plain)
                 return;
             continue;
         }
-        /* Unregister under shard write lock before ref reaches 0 so tp_pin_pool cannot pin a dying pool. */
-        {
-            pthread_rwlock_t &lk = tp_reg_shard(p);
-            if (plain) pthread_rwlock_wrlock(&lk); else tt::tt_rwlock_wrlock_ns(&lk);
-            old = __atomic_load_n(&p->refs, __ATOMIC_ACQUIRE);
-            if (old > n) {
-                if (plain) pthread_rwlock_unlock(&lk); else tt::tt_rwlock_unlock_ns(&lk);
-                continue;
-            }
-            __atomic_store_n(&p->refs, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&p->magic, (uint64_t)0, __ATOMIC_RELEASE);
-            if (plain) pthread_rwlock_unlock(&lk); else tt::tt_rwlock_unlock_ns(&lk);
-        }
+        if (!__atomic_compare_exchange_n(&p->refs, &old, 0, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+            continue;
+        __atomic_store_n(&p->magic, (uint64_t)0, __ATOMIC_SEQ_CST);
+        tp_pin_drain(plain);
         if (plain) tt_mutex_lock_plain(&pools_lock); else pthread_mutex_lock(&pools_lock);
         if (live_pools) for (auto it = live_pools->begin(); it != live_pools->end(); ++it)
             if (*it == p) { live_pools->erase(it); break; }
@@ -827,7 +900,7 @@ DWORD WINAPI worker_main(void *arg)
         last_owner = j.owner;
         int nwk = due_wakes_locked(p, wk);
         unlock_and_wake(p, wk, nwk);
-        bool long_run = run_counted(j.owner, j.arg, p);
+        bool long_run = run_counted(j.owner, j.owner->kind == 'I' ? (void *)&j.io : j.arg, p);
         pthread_mutex_lock(&p->lock);
         if (long_run) p->long_running--;
     }
@@ -959,7 +1032,7 @@ void injector_kick(bool plain)
     if (plain) tt_mutex_unlock_plain(&pools_lock); else pthread_mutex_unlock(&pools_lock);
 }
 /* counted: the caller counted the callback queued already (it pinned the object) */
-void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = false, bool plain = false)
+void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = false, bool plain = false, const io_packet *io = nullptr)
 {
     if (!counted) __atomic_fetch_add(&o->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
     tp_pool *p = pool ? pool : o->pool ? o->pool : default_pool_get();
@@ -986,7 +1059,7 @@ void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = fa
         qns = pool_now_ns();   /* saturated: the injector grows it while this job waits */
         kick = true;
     }
-    p->jobs.push_back({ o, arg, qns });
+    p->jobs.push_back({ o, arg, qns, io ? *io : io_packet{} });
     if (p->unwoken) { nwk = due_wakes_locked(p, wk); kick |= !nwk; }   /* (none signalled: the injector watches those on their way) */
     unlock_and_wake(p, wk, nwk, plain);
     if (kick) injector_kick(plain);
@@ -1156,13 +1229,19 @@ static void group_disassoc_done(cleanup_group *g, bool plain)
 }
 static cleanup_group *tp_pin_group(cleanup_group *g)
 {
-    if (!tp_valid(g, TP_KIND_GROUP)) return nullptr;
-    tt::ScopedRdLock l(tp_reg_shard(g));
+    if (!tp_valid_ms(g, TP_KIND_GROUP)) return nullptr;
+    int s = tp_pin_enter_ms();
     cleanup_group *res = nullptr;
-    if (tp_valid_locked(g, TP_KIND_GROUP)) {
-        res = g;
-        group_ref(res);
+    if (tp_valid_ms(g, TP_KIND_GROUP)) {
+        int cur = __atomic_load_n(&g->refs, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&g->refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                res = g;
+                break;
+            }
+        }
     }
+    tp_pin_leave_ms(s);
     return res;
 }
 void group_add(item_owner *o, cleanup_group *g)
@@ -1369,7 +1448,7 @@ void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t
         *set = t->is_set && (t->armed || due);
     }
     if (!armed || t->dead) {
-        t->armed = false; t->is_set = false; t->due_ft = 0;
+        t->armed = false; __atomic_store_n(&t->is_set, false, __ATOMIC_RELEASE); t->due_ft = 0;
         if (timers && t->heap_idx >= 0) theap_remove(*timers, t);
         pthread_mutex_unlock(&t_lock);
         if (queued) jobs_dropped(t->owner, queued);
@@ -1382,7 +1461,7 @@ void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t
         return;
     }
     int64_t old_root = timers->empty() ? INT64_MAX : (*timers)[0]->due_ns;
-    t->due_ns = due_ns; t->period_ms = period; t->armed = true; t->is_set = true; t->due_ft = due_ft;
+    t->due_ns = due_ns; t->period_ms = period; t->armed = true; __atomic_store_n(&t->is_set, true, __ATOMIC_RELEASE); t->due_ft = due_ft;
     /* absolute: converted again under t_lock, where timer_clock_set cannot miss it (a set between the caller's
      * conversion and here) */
     if (t->due_ft) t->due_ns = tt_due_mono_ns(tt_timer_left_100ns(t->due_ft), mono_ns());
@@ -1409,7 +1488,7 @@ void timer_forget(timer_entry *t, bool plain = false)
     if (plain) tt_mutex_lock_plain(&t_lock); else pthread_mutex_lock(&t_lock);
     t->dead = true;
     t->armed = false;
-    t->is_set = false;
+    __atomic_store_n(&t->is_set, false, __ATOMIC_RELEASE);
     t->due_ft = 0;
     if (timers && t->heap_idx >= 0) theap_remove(*timers, t);
     if (plain) tt_mutex_unlock_plain(&t_lock); else pthread_mutex_unlock(&t_lock);
@@ -2001,9 +2080,13 @@ static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx
     apply_env(o, env);
     return o;
 }
-static WINAPI __attribute__((noinline)) void submit_work_slow_ms(item_owner *w)
+static WINAPI __attribute__((noinline)) void submit_work_counted_ms(item_owner *o, tp_pool *p)
 {
-    item_owner *o = tp_pin_owner(w, TP_KIND_WORK);
+    submit(o, nullptr, p, /*counted=*/true);
+}
+static WINAPI __attribute__((noinline, cold)) void submit_work_slow_ms(item_owner *w)
+{
+    item_owner *o = tp_pin_owner_ms(w, TP_KIND_WORK);
     if (!o) return;
     HMODULE held = __builtin_expect(o->race_dll != nullptr, 0) ? race_take(o->race_dll) : nullptr;
     if (held != RACE_GONE) submit(o, held);   /* (its DLL is gone: never called) */
@@ -2011,10 +2094,32 @@ static WINAPI __attribute__((noinline)) void submit_work_slow_ms(item_owner *w)
 }
 static WINAPI __attribute__((no_stack_protector)) void tt_SubmitThreadpoolWork(item_owner *w)
 {
-    if (!w || (((uintptr_t)w & 7u) != 0)) return;
+    if (__builtin_expect(!w || (((uintptr_t)w & 7u) != 0), 0)) return;
+    uint64_t expected = tp_magic_val_ms(w, TP_KIND_WORK);
     int64_t m = 0;
-    if (!tt_peek_i64(w, &m) || (uint64_t)m != tp_magic_val_ms(w, TP_KIND_WORK)) return;
-    submit_work_slow_ms(w);
+    if (__builtin_expect(!tt_peek_i64(w, &m) || (uint64_t)m != expected, 0)) return;
+    int s = tp_pin_enter_ms();
+    item_owner *pinned = nullptr;
+    tp_pool *pool = nullptr;
+    bool slow = false;
+    if (__builtin_expect(tt_peek_i64(w, &m) && (uint64_t)m == expected, 1)) {
+        if (__builtin_expect(w->race_dll != nullptr, 0)) {
+            slow = true;
+        } else {
+            uint64_t cur = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
+            for (;;) {
+                if (__builtin_expect((cur & ST_CLOSED) != 0 || st_queued(cur) >= 0xFFFFF, 0)) { slow = true; break; }
+                if (__atomic_compare_exchange_n(&w->state, &cur, cur + ST_Q_ONE, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    pinned = w;
+                    pool = w->pool;
+                    break;
+                }
+            }
+        }
+    }
+    tp_pin_leave_ms(s);
+    if (__builtin_expect(pinned != nullptr, 1)) { submit_work_counted_ms(pinned, pool); return; }
+    if (__builtin_expect(slow, 0)) submit_work_slow_ms(w);
 }
 static WINAPI void tt_WaitForThreadpoolWorkCallbacks(item_owner *w, BOOL cancel)
 {
@@ -2025,12 +2130,15 @@ static WINAPI void tt_WaitForThreadpoolWorkCallbacks(item_owner *w, BOOL cancel)
 }
 /* asynchronous, as on Windows (bug: it waited for the outstanding callbacks): queued callbacks still
  * run, the object goes after the last one */
-static WINAPI void tt_CloseThreadpoolWork(item_owner *w)
+static WINAPI __attribute__((noinline)) void close_work_pinned_ms(item_owner *o)
 {
-    item_owner *o = tp_pin_owner(w, TP_KIND_WORK);
-    if (!o) return;
     close_async(o);
     owner_unref(o);
+}
+static WINAPI __attribute__((no_stack_protector)) void tt_CloseThreadpoolWork(item_owner *w)
+{
+    item_owner *o = tp_pin_owner_ms(w, TP_KIND_WORK);
+    if (__builtin_expect(o != nullptr, 1)) close_work_pinned_ms(o);
 }
 /* TrySubmitThreadpoolCallback and QueueUserWorkItem share one owner each; the callback travels with
  * the job. Set up before main (bug: a lazy init stored the "initialised" flag before the run pointer,
@@ -2273,28 +2381,37 @@ static WINAPI tp_timer *tt_CreateThreadpoolTimer(TP_TIMER_CALLBACK cb, void *ctx
     return t;
 }
 static WINAPI BOOL tt_IsThreadpoolTimerSet(tp_timer *t);
-static WINAPI BOOL tt_SetThreadpoolTimerEx(tp_timer *t, const int64_t *due, DWORD period, DWORD window)
+static WINAPI __attribute__((noinline)) BOOL set_timer_ex_pinned_ms(tp_timer *t, bool has_due, bool due_ok, int64_t at, DWORD period)
 {
-    (void)window;
-    if (!t) return FALSE;
-    item_owner *o = tp_pin_owner(t, TP_KIND_TIMER);
-    if (!o) return FALSE;
     bool was;
-    int64_t at;
-    if (!due) timer_arm(&t->entry, 0, 0, false, 0, &was);   /* cancels */
-    else if (tt_peek_i64(due, &at)) { int64_t ft; int64_t ns = due_from_filetime(&at, &ft); timer_arm(&t->entry, ns, period, true, ft, &was); }
-    else was = tt_IsThreadpoolTimerSet(t);
-    owner_unref(o);
+    if (!has_due) timer_arm(&t->entry, 0, 0, false, 0, &was);   /* cancels */
+    else if (due_ok) { int64_t ft; int64_t ns = due_from_filetime(&at, &ft); timer_arm(&t->entry, ns, period, true, ft, &was); }
+    else was = __atomic_load_n(&t->entry.is_set, __ATOMIC_ACQUIRE);
+    owner_unref(&t->owner);
     return was;
 }
-static WINAPI void tt_SetThreadpoolTimer(tp_timer *t, const int64_t *due, DWORD period, DWORD window) { tt_SetThreadpoolTimerEx(t, due, period, window); }
-static WINAPI BOOL tt_IsThreadpoolTimerSet(tp_timer *t)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_SetThreadpoolTimerEx(tp_timer *t, const int64_t *due, DWORD period, DWORD window)
 {
-    if (!t) return FALSE;
-    item_owner *o = tp_pin_owner(t, TP_KIND_TIMER);
-    if (!o) return FALSE;
-    pthread_mutex_lock(&t_lock); bool a = t->entry.is_set; pthread_mutex_unlock(&t_lock);
-    owner_unref(o);
+    (void)window;
+    item_owner *o = tp_pin_owner_ms(t, TP_KIND_TIMER);
+    if (__builtin_expect(!o, 0)) return FALSE;
+    int64_t at = 0;
+    bool has_due = due != nullptr;
+    bool due_ok = has_due && tt_peek_i64(due, &at);
+    return set_timer_ex_pinned_ms(t, has_due, due_ok, at, period);
+}
+static WINAPI __attribute__((no_stack_protector)) void tt_SetThreadpoolTimer(tp_timer *t, const int64_t *due, DWORD period, DWORD window) { tt_SetThreadpoolTimerEx(t, due, period, window); }
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_IsThreadpoolTimerSet(tp_timer *t)
+{
+    if (__builtin_expect(!t || (((uintptr_t)t & 7u) != 0), 0)) return FALSE;
+    uint64_t expected = tp_magic_val_ms(t, TP_KIND_TIMER);
+    int64_t m = 0;
+    if (__builtin_expect(!tt_peek_i64(t, &m) || (uint64_t)m != expected, 0)) return FALSE;
+    int s = tp_pin_enter_ms();
+    BOOL a = FALSE;
+    if (__builtin_expect(tt_peek_i64(t, &m) && (uint64_t)m == expected, 1))
+        a = __atomic_load_n(&t->entry.is_set, __ATOMIC_ACQUIRE) ? TRUE : FALSE;
+    tp_pin_leave_ms(s);
     return a;
 }
 ULONG tt_tp_timer_outstanding_callbacks(void *t)
@@ -2330,13 +2447,16 @@ static bool close_timer_async(tp_timer *t, int *others, bool *was = nullptr)
     timer_forget(&t->entry);
     return close_async(&t->owner, others);
 }
-static WINAPI void tt_CloseThreadpoolTimer(tp_timer *t)
+static WINAPI __attribute__((noinline)) void close_timer_pinned_ms(tp_timer *t)
 {
-    item_owner *o = tp_pin_owner(t, TP_KIND_TIMER);
-    if (!o) return;
     bool was;
     close_timer_async(t, nullptr, &was);   /* takes a queued expiry back, too (sweep440 timer.queued_behind_a_busy_pool.CloseThreadpoolTimer) */
-    owner_unref(o);
+    owner_unref(&t->owner);
+}
+static WINAPI __attribute__((no_stack_protector)) void tt_CloseThreadpoolTimer(tp_timer *t)
+{
+    item_owner *o = tp_pin_owner_ms(t, TP_KIND_TIMER);
+    if (__builtin_expect(o != nullptr, 1)) close_timer_pinned_ms(t);
 }
 
 /* ------------------------------------------------------------------ waits */
@@ -2485,15 +2605,19 @@ static WINAPI void tt_WaitForThreadpoolWaitCallbacks(wait_state *w, BOOL cancel)
 }
 /* asynchronous, as on Windows: disarmed now, the object goes once its outstanding callbacks are done */
 static void close_wait_async(wait_state *w, int *others) { wait_shutdown(w); close_async(&w->owner, others); }
-static WINAPI void tt_CloseThreadpoolWait(wait_state *w)
+static WINAPI __attribute__((noinline)) void close_wait_pinned_ms(wait_state *w)
 {
-    item_owner *o = tp_pin_owner(w, TP_KIND_WAIT);
-    if (!o) return;
+    item_owner *o = &w->owner;
     wait_shutdown(w);
     /* a queued callback does not come any more (sweep439 wait.queued_behind_a_busy_pool.CloseThreadpoolWait) */
     if (st_queued(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE))) { owner_drop(o); cancel_queued(o); }
     close_async(o);
     owner_unref(o);
+}
+static WINAPI __attribute__((no_stack_protector)) void tt_CloseThreadpoolWait(wait_state *w)
+{
+    item_owner *o = tp_pin_owner_ms(w, TP_KIND_WAIT);
+    if (__builtin_expect(o != nullptr, 1)) close_wait_pinned_ms(w);
 }
 
 /* ------------------------------------------------------------------ I/O (CreateThreadpoolIo, BindIoCompletionCallback)
@@ -2509,7 +2633,6 @@ static WINAPI void tt_CloseThreadpoolWait(wait_state *w)
  * operations (their completions are dropped when they come). */
 
 struct tp_io { item_owner owner; uint64_t id = 0; bool native = false; int pending_ops = 0; bool destroyed = false; };   /* native: TpAllocIoCompletion's callback */
-struct io_packet { void *ov; DWORD status; ULONG_PTR bytes; };
 struct io_binding { tp_io *io; void *legacy_fn; };   /* one of them */
 typedef void (WINAPI *TP_IO_CALLBACK)(instance *, void *, void *, ULONG, ULONG_PTR, tp_io *);
 /* ntdll's PTP_IO_CALLBACK: (instance, ctx, ApcContext, IO_STATUS_BLOCK *, io); kernel32 converts the IOSB to the above */
@@ -2536,10 +2659,9 @@ static DWORD io_error(DWORD status)   /* the Win32 error of an NTSTATUS (0 / STA
     if (!status || status == 0x103 /* STATUS_PENDING */) return 0;
     return tt_ntstatus_to_dos_error((NTSTATUS)status);
 }
-static void io_free_packet(void *arg) { delete (io_packet *)arg; }
 static void run_io(item_owner *o, instance *in, void *arg)
 {
-    io_packet pk = *(io_packet *)arg; delete (io_packet *)arg;
+    io_packet pk = *(const io_packet *)arg;
     tp_io *io = (tp_io *)o;
     if (io->native) {
         tp_iosb iosb = {};
@@ -2613,8 +2735,8 @@ static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
     pthread_mutex_unlock(&o->lock);
     if (need_erase) io_erase_if_drained(io);
     if (run) {
-        if (auto *pkt = new (std::nothrow) io_packet{ ov, status, bytes }) submit(o, pkt, nullptr, true);
-        else owner_done(o, DONE_QUEUED);
+        io_packet pk{ ov, status, bytes };
+        submit(o, nullptr, nullptr, true, false, &pk);
     }
     if (drop_op_ref) owner_unref(o);
     owner_unref(o);
@@ -2731,7 +2853,7 @@ static tp_io *io_alloc(HANDLE h, void *cb, bool native, void *ctx, const callbac
     tp_io *io = new (mem) tp_io();
     io->native = native;
     io->owner.kind = 'I'; io->owner.cb = (void *)cb; io->owner.ctx = ctx; io->owner.run = run_io;
-    io->owner.destroy = destroy_io; io->owner.free_mem = free_io; io->owner.free_arg = io_free_packet;
+    io->owner.destroy = destroy_io; io->owner.free_mem = free_io;
     if ((*err = io_bind(h, { io, nullptr }, &io->id))) { io->~tp_io(); tt_heap_free(io); return nullptr; }
     tp_reg(io, TP_KIND_IO);
     apply_env(&io->owner, env);
@@ -2744,25 +2866,23 @@ static WINAPI tp_io *tt_CreateThreadpoolIo(HANDLE h, TP_IO_CALLBACK cb, void *ct
     if (!io) tt_set_last_error(err);
     return io;
 }
-static WINAPI __attribute__((noinline)) void start_io_slow_ms(tp_io *io)
+static WINAPI __attribute__((noinline)) void start_io_pinned_ms(tp_io *io)
 {
-    item_owner *o = tp_pin_owner(io, TP_KIND_IO);
-    if (!o) return;
+    item_owner *o = &io->owner;
+    bool keep_ref = false;
     pthread_mutex_lock(&o->lock);
     if (!io->destroyed && !(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_CLOSED)) {
         io->pending_ops++;
-        owner_ref(o);
+        keep_ref = true;   /* transfer caller's pinned ref directly to pending_ops */
         __atomic_fetch_add(&o->state, ST_S_ONE, __ATOMIC_ACQ_REL);
     }
     pthread_mutex_unlock(&o->lock);
-    owner_unref(o);
+    if (!keep_ref) owner_unref(o);
 }
 static WINAPI __attribute__((no_stack_protector)) void tt_StartThreadpoolIo(tp_io *io)
 {
-    if (!io || (((uintptr_t)io & 7u) != 0)) return;
-    int64_t m = 0;
-    if (!tt_peek_i64(io, &m) || (uint64_t)m != tp_magic_val_ms(io, TP_KIND_IO)) return;
-    start_io_slow_ms(io);
+    item_owner *o = tp_pin_owner_ms(io, TP_KIND_IO);
+    if (__builtin_expect(o != nullptr, 1)) start_io_pinned_ms(io);
 }
 /* an operation StartThreadpoolIo counted will not complete to the port (it failed, or completed synchronously on a
  * FILE_SKIP_COMPLETION_PORT_ON_SUCCESS handle). Takes a started one; with none (a cancelling wait came
@@ -2834,12 +2954,15 @@ static WINAPI void tt_WaitForThreadpoolIoCallbacks(tp_io *io, BOOL cancel)
     owner_unref(o);
 }
 /* asynchronous: started operations still call back; the object goes after the last one */
-static WINAPI void tt_CloseThreadpoolIo(tp_io *io)
+static WINAPI __attribute__((noinline)) void close_io_pinned_ms(item_owner *o)
 {
-    item_owner *o = tp_pin_owner(io, TP_KIND_IO);
-    if (!o) return;
     close_async(o);
     owner_unref(o);
+}
+static WINAPI __attribute__((no_stack_protector)) void tt_CloseThreadpoolIo(tp_io *io)
+{
+    item_owner *o = tp_pin_owner_ms(io, TP_KIND_IO);
+    if (__builtin_expect(o != nullptr, 1)) close_io_pinned_ms(o);
 }
 
 /* the legacy pool: func(error, bytes, overlapped) for every completion of h; flags is reserved */
@@ -3395,23 +3518,25 @@ static inline void lt_ref(legacy_timer *l) { __atomic_add_fetch(&l->refs, 1, __A
 static inline void lt_unref(legacy_timer *l) { if (__atomic_sub_fetch(&l->refs, 1, __ATOMIC_ACQ_REL) == 0) delete l; }
 static timer_queue *tp_pin_tqueue(HANDLE queue)
 {
-    if (!tp_valid(queue, TP_KIND_TQUEUE)) return nullptr;
-    tt::ScopedRdLock l(tp_reg_shard(queue));
+    if (!tp_valid_ms(queue, TP_KIND_TQUEUE)) return nullptr;
+    int s = tp_pin_enter_ms();
     timer_queue *q = nullptr;
-    if (tp_valid_locked(queue, TP_KIND_TQUEUE)) { q = (timer_queue *)queue; tq_ref(q); }
+    if (tp_valid_ms(queue, TP_KIND_TQUEUE)) { q = (timer_queue *)queue; tq_ref(q); }
+    tp_pin_leave_ms(s);
     return q;
 }
 static legacy_timer *tp_pin_ltimer(HANDLE timer, timer_queue **q_out, tp_timer **tp_out)
 {
-    if (!tp_valid(timer, TP_KIND_LTIMER)) return nullptr;
-    tt::ScopedRdLock l(tp_reg_shard(timer));
+    if (!tp_valid_ms(timer, TP_KIND_LTIMER)) return nullptr;
+    int s = tp_pin_enter_ms();
     legacy_timer *l_res = nullptr;
-    if (tp_valid_locked(timer, TP_KIND_LTIMER)) {
+    if (tp_valid_ms(timer, TP_KIND_LTIMER)) {
         l_res = (legacy_timer *)timer;
         lt_ref(l_res);
         if (q_out) { *q_out = l_res->q; tq_ref(l_res->q); }
         if (tp_out) { *tp_out = l_res->tp; owner_ref(&l_res->tp->owner); }
     }
+    tp_pin_leave_ms(s);
     return l_res;
 }
 static bool legacy_claim(legacy_timer *l)

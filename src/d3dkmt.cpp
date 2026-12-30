@@ -9236,7 +9236,36 @@ KMT_OK_1(D3DKMTSetSyncRefreshCountWaitTarget)
 KMT_OK_1(D3DKMTSetVidPnSourceHwProtection)
 KMT_OK_1(D3DKMTSharedPrimaryLockNotification)
 KMT_OK_1(D3DKMTSharedPrimaryUnLockNotification)
-static NTSTATUS kmt_signal_sync_ctx_impl(UINT count, const UINT *handles, UINT flags, bool is_v2, UINT64 fence_val, HANDLE cpu_ev)
+static WINAPI __attribute__((noinline, cold)) void kmt_signal_wake_ctx_slow(kmt_state *st, UINT count, const UINT *handles)
+{
+    std::shared_ptr<kmt_sync_obj> objs[32];
+    UINT n = 0;
+    {
+        tt::ScopedRdLock l(st->lock);
+        for (UINT i = 0; i < count; i++) {
+            auto it = st->syncs.find(handles[i]);
+            if (it != st->syncs.end() && it->second.obj) objs[n++] = it->second.obj;
+        }
+    }
+    std::vector<tt_object *> to_signal, to_release;
+    bool need_sync_lock = (__atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST) != 0) ||
+                          (__atomic_load_n(&st->async_waiters_n, __ATOMIC_ACQUIRE) != 0);
+    for (UINT i = 0; !need_sync_lock && i < n; i++) {
+        if (__atomic_load_n(&objs[i]->multi_waiters, __ATOMIC_SEQ_CST) != 0) need_sync_lock = true;
+    }
+    if (need_sync_lock) {
+        tt::ScopedLock l(st->sync_lock);
+        if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
+        for (UINT i = 0; i < n; i++) kmt_wake_multi_locked(objs[i].get());
+    }
+    for (UINT i = 0; i < n; i++) {
+        kmt_sync_wake_single(objs[i].get());
+        if (objs[i]->shm) kmt_fence_shm_bump(objs[i]->shm->p);
+    }
+    for (tt_object *ev : to_signal) { tt_event_set(ev); tt_object_release(ev); }
+    for (tt_object *ev : to_release) tt_object_release(ev);
+}
+static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_signal_sync_ctx_impl(UINT count, const UINT *handles, UINT flags, bool is_v2, UINT64 fence_val, HANDLE cpu_ev)
 {
     const bool enqueue_ev = is_v2 && ((flags & 2u /* EnqueueCpuEvent */) != 0);
     if (count > 32u || (!count && !enqueue_ev)) return KMT_STATUS_INVALID_PARAMETER;
@@ -9261,19 +9290,27 @@ static NTSTATUS kmt_signal_sync_ctx_impl(UINT count, const UINT *handles, UINT f
     }
     std::vector<tt_object *> to_signal, to_release;
     if (count) {
-        tt::ScopedLock l(st->sync_lock);
         for (UINT i = 0; i < count; i++) {
             UINT64 *fv = objs[i]->fence();
             UINT ty = objs[i]->type;
             if (is_v2 && !enqueue_ev && (ty == KMT_SYNC_FENCE || ty == KMT_SYNC_MONITORED_FENCE || ty == KMT_SYNC_PERIODIC_MONITORED_FENCE)) {
-                UINT64 cur = __atomic_load_n(fv, __ATOMIC_RELAXED);
-                while (fence_val > cur && !__atomic_compare_exchange_n(fv, &cur, fence_val, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+                UINT64 cur = __atomic_load_n(fv, __ATOMIC_ACQUIRE);
+                while (fence_val > cur && !__atomic_compare_exchange_n(fv, &cur, fence_val, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {}
+                if (fence_val <= cur) __atomic_thread_fence(__ATOMIC_SEQ_CST);
             } else {
-                __atomic_add_fetch(fv, 1ULL, __ATOMIC_RELEASE);
+                __atomic_add_fetch(fv, 1ULL, __ATOMIC_SEQ_CST);
             }
         }
-        if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
-        for (UINT i = 0; i < count; i++) kmt_wake_multi_locked(objs[i].get());
+        bool need_sync_lock = (__atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST) != 0) ||
+                              (__atomic_load_n(&st->async_waiters_n, __ATOMIC_ACQUIRE) != 0);
+        for (UINT i = 0; !need_sync_lock && i < count; i++) {
+            if (__atomic_load_n(&objs[i]->multi_waiters, __ATOMIC_SEQ_CST) != 0) need_sync_lock = true;
+        }
+        if (need_sync_lock) {
+            tt::ScopedLock l(st->sync_lock);
+            if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
+            for (UINT i = 0; i < count; i++) kmt_wake_multi_locked(objs[i].get());
+        }
     }
     for (UINT i = 0; i < count; i++) {
         kmt_sync_wake_single(objs[i].get());
@@ -9284,18 +9321,79 @@ static NTSTATUS kmt_signal_sync_ctx_impl(UINT count, const UINT *handles, UINT f
     for (tt_object *ev : to_release) tt_object_release(ev);
     return KMT_STATUS_SUCCESS;
 }
-static WINAPI NTSTATUS tt_D3DKMTSignalSynchronizationObject(void *p)
+static inline __attribute__((always_inline)) NTSTATUS kmt_signal_sync_ctx_fast(UINT count, const UINT *handles, UINT flags, bool is_v2, UINT64 fence_val, HANDLE cpu_ev)
+{
+    const bool enqueue_ev = is_v2 && ((flags & 2u /* EnqueueCpuEvent */) != 0);
+    if (__builtin_expect(count > 32u || (!count && !enqueue_ev), 0)) return KMT_STATUS_INVALID_PARAMETER;
+    if (__builtin_expect(!enqueue_ev && count > 0u, 1)) {
+        kmt_state *st = __atomic_load_n(&g_kmt, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(st != nullptr, 1)) {
+            bool need_wake = false;
+            bool fallback = false;
+            {
+                KmtFastRdGuard l(st->fast_lock);
+                if (__builtin_expect(!st->fast_sync_overflow, 1)) {
+                    const kmt_fast_sync *fss[32];
+                    for (UINT i = 0; i < count; i++) {
+                        const kmt_fast_sync *fs = kmt_fast_find_sync(st, handles[i]);
+                        if (__builtin_expect(!fs || (fs->flags & KMT_SYNC_FLAG_NO_SIGNAL), 0))
+                            return KMT_STATUS_INVALID_PARAMETER;
+                        if (__builtin_expect(fs->is_shm, 0)) { fallback = true; break; }
+                        fss[i] = fs;
+                    }
+                    if (__builtin_expect(!fallback, 1)) {
+                        for (UINT i = 0; i < count; i++) {
+                            UINT64 *fv = fss[i]->fence;
+                            UINT ty = fss[i]->type;
+                            if (is_v2 && (ty == KMT_SYNC_FENCE || ty == KMT_SYNC_MONITORED_FENCE || ty == KMT_SYNC_PERIODIC_MONITORED_FENCE)) {
+                                UINT64 cur = __atomic_load_n(fv, __ATOMIC_ACQUIRE);
+                                while (fence_val > cur && !__atomic_compare_exchange_n(fv, &cur, fence_val, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {}
+                                if (fence_val <= cur) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                            } else {
+                                __atomic_add_fetch(fv, 1ULL, __ATOMIC_SEQ_CST);
+                            }
+                        }
+                        uint32_t w = __atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST)
+                                   | __atomic_load_n(&st->async_waiters_n, __ATOMIC_ACQUIRE);
+                        for (UINT i = 0; i < count; i++) {
+                            w |= __atomic_load_n(fss[i]->multi_waiters, __ATOMIC_SEQ_CST);
+                            w |= (__atomic_load_n(fss[i]->wake_seq, __ATOMIC_SEQ_CST) & 1u);
+                        }
+                        if (__builtin_expect(w == 0, 1)) return KMT_STATUS_SUCCESS;
+                        need_wake = true;
+                    }
+                } else {
+                    fallback = true;
+                }
+            }
+            if (need_wake) { kmt_signal_wake_ctx_slow(st, count, handles); return KMT_STATUS_SUCCESS; }
+            if (!fallback) return KMT_STATUS_SUCCESS;
+        }
+    }
+    return kmt_signal_sync_ctx_impl(count, handles, flags, is_v2, fence_val, cpu_ev);
+}
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTSignalSynchronizationObject(void *p)
 {
     struct KMT_SIGNALSYNC1 { UINT hContext; UINT ObjectCount; UINT ObjectHandleArray[32]; UINT Flags; };
-    static_assert(sizeof(KMT_SIGNALSYNC1) == 140, "D3DKMT_SIGNALSYNCHRONIZATIONOBJECT ABI");
-    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    static_assert(sizeof(KMT_SIGNALSYNC1) == 140 && offsetof(KMT_SIGNALSYNC1, ObjectCount) == 4 &&
+                  offsetof(KMT_SIGNALSYNC1, ObjectHandleArray) == 8 && offsetof(KMT_SIGNALSYNC1, Flags) == 136,
+                  "D3DKMT_SIGNALSYNCHRONIZATIONOBJECT ABI");
+    if (__builtin_expect(!p, 0)) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
-    if (!kmt_probe_read(p, sizeof(KMT_SIGNALSYNC1), &pst)) return pst;
-    KMT_SIGNALSYNC1 d;
-    memcpy(&d, p, sizeof d);
-    return kmt_signal_sync_ctx_impl(d.ObjectCount, d.ObjectHandleArray, d.Flags, false, 0, nullptr);
+    if (__builtin_expect(!kmt_probe_read(p, sizeof(KMT_SIGNALSYNC1), &pst), 0)) return pst;
+    const uint8_t *bp = (const uint8_t *)p;
+    uint32_t count = 0, flags = 0;
+    if (__builtin_expect(!tt_peek_u32(bp + 4, &count) || !tt_peek_u32(bp + 136, &flags), 0)) return KMT_STATUS_ACCESS_VIOLATION;
+    if (__builtin_expect(!count || count > 32u, 0)) return KMT_STATUS_INVALID_PARAMETER;
+    UINT handles[32];
+    for (UINT i = 0; i < count; i++) {
+        uint32_t h = 0;
+        if (__builtin_expect(!tt_peek_u32(bp + 8 + i * 4u, &h), 0)) return KMT_STATUS_ACCESS_VIOLATION;
+        handles[i] = h;
+    }
+    return kmt_signal_sync_ctx_fast(count, handles, flags, false, 0, nullptr);
 }
-static WINAPI NTSTATUS tt_D3DKMTSignalSynchronizationObject2(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTSignalSynchronizationObject2(void *p)
 {
     struct KMT_SIGNALSYNC2 {
         UINT hContext;
@@ -9306,13 +9404,25 @@ static WINAPI NTSTATUS tt_D3DKMTSignalSynchronizationObject2(void *p)
         UINT BroadcastContext[64];
         union { alignas(8) UINT64 FenceValue; HANDLE CpuEventHandle; UINT64 Reserved[8]; };
     };
-    static_assert(sizeof(KMT_SIGNALSYNC2) == 464 && offsetof(KMT_SIGNALSYNC2, FenceValue) == 400, "D3DKMT_SIGNALSYNCHRONIZATIONOBJECT2 ABI");
-    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    static_assert(sizeof(KMT_SIGNALSYNC2) == 464 && offsetof(KMT_SIGNALSYNC2, ObjectCount) == 4 &&
+                  offsetof(KMT_SIGNALSYNC2, ObjectHandleArray) == 8 && offsetof(KMT_SIGNALSYNC2, Flags) == 136 &&
+                  offsetof(KMT_SIGNALSYNC2, FenceValue) == 400, "D3DKMT_SIGNALSYNCHRONIZATIONOBJECT2 ABI");
+    if (__builtin_expect(!p, 0)) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
-    if (!kmt_probe_read(p, sizeof(KMT_SIGNALSYNC2), &pst)) return pst;
-    KMT_SIGNALSYNC2 d;
-    memcpy(&d, p, sizeof d);
-    return kmt_signal_sync_ctx_impl(d.ObjectCount, d.ObjectHandleArray, d.Flags, true, d.FenceValue, d.CpuEventHandle);
+    if (__builtin_expect(!kmt_probe_read(p, sizeof(KMT_SIGNALSYNC2), &pst), 0)) return pst;
+    const uint8_t *bp = (const uint8_t *)p;
+    uint32_t count = 0, flags = 0;
+    int64_t fval = 0;
+    if (__builtin_expect(!tt_peek_u32(bp + 4, &count) || !tt_peek_u32(bp + 136, &flags) || !tt_peek_i64(bp + 400, &fval), 0))
+        return KMT_STATUS_ACCESS_VIOLATION;
+    if (__builtin_expect(count > 32u || (!count && !(flags & 2u)), 0)) return KMT_STATUS_INVALID_PARAMETER;
+    UINT handles[32];
+    for (UINT i = 0; i < count; i++) {
+        uint32_t h = 0;
+        if (__builtin_expect(!tt_peek_u32(bp + 8 + i * 4u, &h), 0)) return KMT_STATUS_ACCESS_VIOLATION;
+        handles[i] = h;
+    }
+    return kmt_signal_sync_ctx_fast(count, handles, flags, true, (UINT64)fval, (HANDLE)(uintptr_t)(UINT64)fval);
 }
 KMT_OK_1(D3DKMTSignalSynchronizationObjectFromGpu)
 KMT_OK_1(D3DKMTSignalSynchronizationObjectFromGpu2)
@@ -9331,7 +9441,7 @@ KMT_OK_1(D3DKMTUnregisterTrimNotification)
 KMT_OK_1(D3DKMTUpdateAllocationProperty)
 KMT_OK_1(D3DKMTUpdateOverlay)
 KMT_OK_1(D3DKMTWaitForIdle)
-static NTSTATUS kmt_wait_sync_ctx_impl(UINT count, const UINT *handles, bool is_v2, UINT64 fence_val)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_ctx_impl(UINT count, const UINT *handles, bool is_v2, UINT64 fence_val)
 {
     if (!count || count > 32u) return KMT_STATUS_INVALID_PARAMETER;
     kmt_state *st = kmt();
@@ -9436,18 +9546,51 @@ static NTSTATUS kmt_wait_sync_ctx_impl(UINT count, const UINT *handles, bool is_
     delete mw;
     return ret;
 }
-static WINAPI NTSTATUS tt_D3DKMTWaitForSynchronizationObject(void *p)
+static inline __attribute__((always_inline)) NTSTATUS kmt_wait_sync_ctx_fast(UINT count, const UINT *handles, bool is_v2, UINT64 fence_val)
+{
+    if (__builtin_expect(!count || count > 32u, 0)) return KMT_STATUS_INVALID_PARAMETER;
+    kmt_state *st = __atomic_load_n(&g_kmt, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(st != nullptr, 1)) {
+        KmtFastRdGuard l(st->fast_lock);
+        if (__builtin_expect(!st->fast_sync_overflow, 1)) {
+            bool need_wait = false;
+            for (UINT i = 0; i < count; i++) {
+                const kmt_fast_sync *fs = kmt_fast_find_sync(st, handles[i]);
+                if (__builtin_expect(!fs || (fs->flags & KMT_SYNC_FLAG_NO_WAIT), 0))
+                    return KMT_STATUS_INVALID_PARAMETER;
+                if (is_v2 && !need_wait) {
+                    UINT ty = fs->type;
+                    if ((ty == KMT_SYNC_FENCE || ty == KMT_SYNC_MONITORED_FENCE || ty == KMT_SYNC_PERIODIC_MONITORED_FENCE) &&
+                        __atomic_load_n(fs->fence, __ATOMIC_ACQUIRE) < fence_val)
+                        need_wait = true;
+                }
+            }
+            if (__builtin_expect(!is_v2 || !need_wait, 1)) return KMT_STATUS_SUCCESS;
+        }
+    }
+    return kmt_wait_sync_ctx_impl(count, handles, is_v2, fence_val);
+}
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTWaitForSynchronizationObject(void *p)
 {
     struct KMT_WAITSYNC1 { UINT hContext; UINT ObjectCount; UINT ObjectHandleArray[32]; };
-    static_assert(sizeof(KMT_WAITSYNC1) == 136, "D3DKMT_WAITFORSYNCHRONIZATIONOBJECT ABI");
-    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    static_assert(sizeof(KMT_WAITSYNC1) == 136 && offsetof(KMT_WAITSYNC1, ObjectCount) == 4 &&
+                  offsetof(KMT_WAITSYNC1, ObjectHandleArray) == 8, "D3DKMT_WAITFORSYNCHRONIZATIONOBJECT ABI");
+    if (__builtin_expect(!p, 0)) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
-    if (!kmt_probe_read(p, sizeof(KMT_WAITSYNC1), &pst)) return pst;
-    KMT_WAITSYNC1 d;
-    memcpy(&d, p, sizeof d);
-    return kmt_wait_sync_ctx_impl(d.ObjectCount, d.ObjectHandleArray, false, 0);
+    if (__builtin_expect(!kmt_probe_read(p, sizeof(KMT_WAITSYNC1), &pst), 0)) return pst;
+    const uint8_t *bp = (const uint8_t *)p;
+    uint32_t count = 0;
+    if (__builtin_expect(!tt_peek_u32(bp + 4, &count), 0)) return KMT_STATUS_ACCESS_VIOLATION;
+    if (__builtin_expect(!count || count > 32u, 0)) return KMT_STATUS_INVALID_PARAMETER;
+    UINT handles[32];
+    for (UINT i = 0; i < count; i++) {
+        uint32_t h = 0;
+        if (__builtin_expect(!tt_peek_u32(bp + 8 + i * 4u, &h), 0)) return KMT_STATUS_ACCESS_VIOLATION;
+        handles[i] = h;
+    }
+    return kmt_wait_sync_ctx_fast(count, handles, false, 0);
 }
-static WINAPI NTSTATUS tt_D3DKMTWaitForSynchronizationObject2(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTWaitForSynchronizationObject2(void *p)
 {
     struct KMT_WAITSYNC2 {
         UINT hContext;
@@ -9455,13 +9598,25 @@ static WINAPI NTSTATUS tt_D3DKMTWaitForSynchronizationObject2(void *p)
         UINT ObjectHandleArray[32];
         union { struct { alignas(8) UINT64 FenceValue; } Fence; UINT64 Reserved[8]; };
     };
-    static_assert(sizeof(KMT_WAITSYNC2) == 200 && offsetof(KMT_WAITSYNC2, Fence.FenceValue) == 136, "D3DKMT_WAITFORSYNCHRONIZATIONOBJECT2 ABI");
-    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    static_assert(sizeof(KMT_WAITSYNC2) == 200 && offsetof(KMT_WAITSYNC2, ObjectCount) == 4 &&
+                  offsetof(KMT_WAITSYNC2, ObjectHandleArray) == 8 && offsetof(KMT_WAITSYNC2, Fence.FenceValue) == 136,
+                  "D3DKMT_WAITFORSYNCHRONIZATIONOBJECT2 ABI");
+    if (__builtin_expect(!p, 0)) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
-    if (!kmt_probe_read(p, sizeof(KMT_WAITSYNC2), &pst)) return pst;
-    KMT_WAITSYNC2 d;
-    memcpy(&d, p, sizeof d);
-    return kmt_wait_sync_ctx_impl(d.ObjectCount, d.ObjectHandleArray, true, d.Fence.FenceValue);
+    if (__builtin_expect(!kmt_probe_read(p, sizeof(KMT_WAITSYNC2), &pst), 0)) return pst;
+    const uint8_t *bp = (const uint8_t *)p;
+    uint32_t count = 0;
+    int64_t fval = 0;
+    if (__builtin_expect(!tt_peek_u32(bp + 4, &count) || !tt_peek_i64(bp + 136, &fval), 0))
+        return KMT_STATUS_ACCESS_VIOLATION;
+    if (__builtin_expect(!count || count > 32u, 0)) return KMT_STATUS_INVALID_PARAMETER;
+    UINT handles[32];
+    for (UINT i = 0; i < count; i++) {
+        uint32_t h = 0;
+        if (__builtin_expect(!tt_peek_u32(bp + 8 + i * 4u, &h), 0)) return KMT_STATUS_ACCESS_VIOLATION;
+        handles[i] = h;
+    }
+    return kmt_wait_sync_ctx_fast(count, handles, true, (UINT64)fval);
 }
 KMT_OK_1(D3DKMTWaitForSynchronizationObjectFromGpu)
 

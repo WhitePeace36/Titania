@@ -195,6 +195,8 @@ struct GpState {
     RTree base_clip;          /* the containers' clip (device space); NULL: none */
     INT origin_x = 0, origin_y = 0;
 };
+struct GpEdge { REAL x0, y0, x1, y1; int dir; };
+
 struct GpGraphics {
     HDC hdc = nullptr;
     HWND hwnd = nullptr;      /* GdipCreateFromHWND: hdc came from GetDC */
@@ -204,6 +206,7 @@ struct GpGraphics {
     std::vector<Saved> saved;
     REAL dpix = 96, dpiy = 96;
     bool printer = false;     /* GetDeviceCaps(TECHNOLOGY) == DT_RASPRINTER: UnitDisplay = 1/100 inch */
+    bool enhmeta = false;     /* GetObjectType(hdc) == OBJ_ENHMETADC (cached at GdipCreateFromHDC) */
     HANDLE hdc_dib = nullptr; /* DIB section selected in hdc at GdipCreateFromHDC */
     bool hdc_clip_valid = false;
     INT hdc_clip[4] = {};     /* initial HDC clip box in device coords cached at GdipCreateFromHDC */
@@ -227,6 +230,12 @@ struct GpGraphics {
     REAL clip_shift = 0;
     Bands clip_bands;
     INT clip_box[4] = {};     /* the bounding box of clip_bands (when not empty) */
+    /* Reusable scanline rasterizer scratch buffers (protected by GraphicsLock) */
+    std::vector<GpEdge> sc_edges;
+    std::vector<REAL> sc_cov;
+    std::vector<uint32_t> sc_src;
+    std::vector<std::pair<REAL, int>> sc_xs;
+    std::vector<const GpEdge *> sc_active;
 };
 
 namespace gp {

@@ -223,20 +223,20 @@ static WINAPI __attribute__((noinline, cold)) void gdi_obj_fast_wake(uint32_t *m
 {
     tt_futex_wake(mu, 1);
 }
-static inline void gdi_obj_fast_lock(gdi_obj *o)
+static inline __attribute__((always_inline)) void gdi_obj_fast_lock(gdi_obj *o)
 {
     uint32_t z = 0u;
     if (__builtin_expect(__atomic_load_n(&o->fast_mu, __ATOMIC_RELAXED) != 0u ||
                          !__atomic_compare_exchange_n(&o->fast_mu, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
         gdi_obj_fast_lock_slow(&o->fast_mu);
 }
-static inline bool gdi_obj_fast_trylock(gdi_obj *o)
+static inline __attribute__((always_inline)) bool gdi_obj_fast_trylock(gdi_obj *o)
 {
     if (__builtin_expect(__atomic_load_n(&o->fast_mu, __ATOMIC_RELAXED) != 0u, 0)) return false;
     uint32_t z = 0u;
     return __atomic_compare_exchange_n(&o->fast_mu, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
-static inline void gdi_obj_fast_unlock(gdi_obj *o)
+static inline __attribute__((always_inline)) void gdi_obj_fast_unlock(gdi_obj *o)
 {
     if (__builtin_expect(__atomic_exchange_n(&o->fast_mu, 0u, __ATOMIC_RELEASE) == 2u, 0))
         gdi_obj_fast_wake(&o->fast_mu);
