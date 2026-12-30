@@ -6821,7 +6821,7 @@ def check_loader_lock_hazard(files: Sequence[Tuple[str, str]], cache: "CodeCache
 # Check 46: Work that is done only for a log
 # ---------------------------------------------------------------------------
 
-_LOG_SWITCHES = frozenset(("tt_debug", "tt_trace_syscalls", "tt_syscall_record", "tt_frame_trace", "tt_trace_gate"))
+_LOG_SWITCHES = frozenset(("tt_debug", "tt_trace_syscalls", "tt_syscall_record", "tt_frame_trace", "tt_trace_gate", "tt_frame_late_active"))
 _LOG_WORDS = ("TT_TRACE", *_LOG_SWITCHES)
 _LOG_ATOM_RE = re.compile(r"^(\w+)\s*(?:(?:>=|>)\s*\d+|!=\s*0)?$")
 _LOG_OFF_RE = re.compile(r"^(\w+)\s*(?:<=?\s*\d+|==\s*0)$")

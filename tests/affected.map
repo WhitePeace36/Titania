@@ -25349,3 +25349,9 @@ src/shobj.cpp                          ^test_h54_tail_last_1440\b
 src/snmp_net_ext.cpp                   ^test_h54_tail_last_1440\b
 src/wgi.cpp                            ^test_h54_tail_last_1440\b
 tests/test_h54_tail_last_1440.c        ^test_h54_tail_last_1440\b
+# test_cod_ft_hot_1440: CoD Cold War + Frame-Trace hot-path sibling fixes (FT-HOT-1/2/3/4)
+src/frame_trace.h                      ^test_cod_ft_hot_1440\b
+src/frame_trace.cpp                    ^test_cod_ft_hot_1440\b
+src/sync.cpp                           ^test_cod_ft_hot_1440\b
+src/kernel32_vm.cpp                    ^test_cod_ft_hot_1440\b
+tests/test_cod_ft_hot_1440.c           ^test_cod_ft_hot_1440\b

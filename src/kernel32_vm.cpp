@@ -5918,11 +5918,6 @@ static __attribute__((noinline, cold)) void trace_valloc_fail(void *addr, SIZE_T
     TT_TRACE("VirtualAlloc(%p, %#zx, %#x, %#x) failed: err=%u from %s\n",
              addr, (size_t)size, (unsigned)type, (unsigned)prot, (unsigned)err, c);
 }
-static WINAPI __attribute__((noinline, cold)) void *frame_count_alloc_ms(void *a)
-{
-    tt_frame_count(TT_CALL_ALLOC);
-    return a;
-}
 /* Pure ms_abi fast path for single-region MEM_COMMIT on existing private reservations (<64 KiB,
  * plain protection): zero SysV calls and zero XMM6-15 spills even when TITANIA_FRAME_TRACE=1.
  * Takes no new address space, so host_reserve (i386) would pass it through unchanged too. */
@@ -5949,7 +5944,7 @@ WINAPI TT_NOSP void *tt_virtual_commit_fast_ms(void *addr, SIZE_T size, DWORD pr
             if (n->r.state == MEM_COMMIT && n->r.prot == sp) {
                 mem_lock_leave(false);
                 if (out_size) *out_size = len;
-                if (__builtin_expect(tt_frame_trace != 0, 0)) return frame_count_alloc_ms(a);
+                if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_ALLOC);
                 return a;
             }
             const int old_kprot = n->r.state == MEM_COMMIT ? win_to_prot_pure(n->r.prot, false) : PROT_NONE;
@@ -5975,7 +5970,7 @@ WINAPI TT_NOSP void *tt_virtual_commit_fast_ms(void *addr, SIZE_T size, DWORD pr
                     if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
                     mem_lock_leave(true);
                     if (out_size) *out_size = len;
-                    if (__builtin_expect(tt_frame_trace != 0, 0)) return frame_count_alloc_ms(a);
+                    if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_ALLOC);
                     return a;
                 }
             }
@@ -6020,7 +6015,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) void *tt_virtual_alloc_small_fas
                 if (__builtin_expect(ins != NULL, 1)) {
                     if (pinned) vm_busy_remove_locked(a, a + span);
                     mem_lock_leave(true);
-                    if (__builtin_expect(tt_frame_trace != 0, 0)) return frame_count_alloc_ms((void *)a);
+                    if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_ALLOC);
                     return (void *)a;
                 }
                 can_give = (vm_mprotect_raw((void *)a, len, PROT_NONE) == 0);
@@ -6655,11 +6650,6 @@ static WINAPI __attribute__((noinline)) BOOL virtual_free_slow_ms(void *addr, SI
     }
     return FALSE;
 }
-static WINAPI __attribute__((noinline, cold)) BOOL frame_count_free_ms(void)
-{
-    tt_frame_count(TT_CALL_FREE);
-    return TRUE;
-}
 /* Pure ms_abi fast path for single-region <64 KiB private MEM_DECOMMIT and pool MEM_RELEASE:
  * drops mem_lock under vm_busy across mmap(MAP_FIXED)/madvise with zero SysV calls and zero XMM6-15 spills. */
 static WINAPI TT_NOSP BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWORD type)
@@ -6690,7 +6680,7 @@ static WINAPI TT_NOSP BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWOR
                                      !vm_busy_overlaps_locked((uintptr_t)a, (uintptr_t)a + len), 1)) {
                     if (n->r.state == MEM_RESERVE) {
                         mem_lock_leave(false);
-                        if (__builtin_expect(tt_frame_trace != 0, 0)) return frame_count_free_ms();
+                        if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_FREE);
                         return TRUE;
                     }
                     const bool use_madv = (win_to_prot_pure(n->r.prot, false) == PROT_NONE) &&
@@ -6713,7 +6703,7 @@ static WINAPI TT_NOSP BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWOR
                             vm_unmap_gen++;
                             if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
                             mem_lock_leave(true);
-                            if (__builtin_expect(tt_frame_trace != 0, 0)) return frame_count_free_ms();
+                            if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_FREE);
                             return TRUE;
                         }
                     }
@@ -6745,7 +6735,7 @@ static WINAPI TT_NOSP BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWOR
                         vm_give(u_lo, u_hi);
                         vm_unmap_gen++;
                         mem_lock_leave(true);
-                        if (__builtin_expect(tt_frame_trace != 0, 0)) return frame_count_free_ms();
+                        if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_FREE);
                         return TRUE;
                     }
                     const bool use_madv = (win_to_prot_pure(n->r.prot, false) == PROT_NONE) &&
@@ -6772,7 +6762,7 @@ static WINAPI TT_NOSP BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWOR
                     }
                     if (pinned) vm_busy_remove_locked(u_lo, u_hi);
                     mem_lock_leave(!pinned || !ok);
-                    if (__builtin_expect(tt_frame_trace != 0, 0)) return frame_count_free_ms();
+                    if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_FREE);
                     return TRUE;
                 }
             }
@@ -8126,11 +8116,6 @@ static WINAPI __attribute__((noinline)) BOOL virtual_protect_slow_ms(void *addr,
     }
     return TRUE;
 }
-static WINAPI __attribute__((noinline, cold)) BOOL frame_count_protect_ms(void)
-{
-    tt_frame_count(TT_CALL_PROTECT);
-    return TRUE;
-}
 /* Pure ms_abi fast path for single-region committed private VirtualProtect (<64 KiB, plain prot):
  * drops mem_lock under vm_busy across mprotect with zero SysV calls and zero XMM6-15 spills end-to-end. */
 static WINAPI TT_NOSP __attribute__((noipa)) BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
@@ -8184,7 +8169,7 @@ static WINAPI TT_NOSP __attribute__((noipa)) BOOL tt_VirtualProtect(void *addr, 
                                 if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
                                 mem_lock_leave(true);
                                 tt_poke(old, old_prot);
-                                if (__builtin_expect(tt_frame_trace != 0, 0)) return frame_count_protect_ms();
+                                if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_PROTECT);
                                 return TRUE;
                             }
                             if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);

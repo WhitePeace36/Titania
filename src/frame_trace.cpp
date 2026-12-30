@@ -43,7 +43,8 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
-int tt_frame_trace, tt_trace_gate;
+int tt_frame_trace, tt_trace_gate, tt_frame_late_active;
+tt_frame_call_count tt_frame_call_counts[TT_CALLS];
 void *(*tt_virtual_alloc_call)(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err) = tt_virtual_alloc;
 extern long tt_kuser_wait(long nr, long a, long b, long c, long d, long e, long f);   /* kuser.cpp: and the page's clock goes on */
 long (*tt_wait_syscall)(long nr, ...) = (long (*)(long, ...))tt_kuser_wait, (*tt_present_wait_syscall)(long nr, ...) = (long (*)(long, ...))tt_kuser_wait,
@@ -99,8 +100,6 @@ struct chain {
     spent hitch[TT_FRAME_CAUSES];
     uint32_t calls[TT_CALLS];   /* the counters at its start */
 };
-struct alignas(64) call_count { uint32_t n; };   /* (a cache line each) */
-call_count call_counts[TT_CALLS];
 /* Per-thread cache-line-isolated exception counters (avoid 75k/s lock xadd contention while staying exact on read). */
 struct alignas(64) exc_bucket { uint32_t owner; uint32_t n; };
 exc_bucket exc_buckets[64];
@@ -148,6 +147,8 @@ constexpr size_t PAGE = 4096, RING = 4 * PAGE;
 constexpr unsigned RING_CACHE = 32;
 struct sampled { uint32_t tid, zero_sleeps; int fd; perf_event_mmap_page *ring; uint64_t from, to, faults[2]; uint32_t looks, handling, together; uint64_t base_head, head, starttime; uintptr_t block; } samples[48];   /* to: 0 while it goes on; faults: as it began, then how many (all ones: it has ended); handling: at how many looks its tt_exc_bt
  * had an exception; together: at how many another thread had the same `block`, where its newest sample since the last look was (0: in a module) */
+alignas(64) uint32_t sample_tids[48];   /* compact mirror of samples[i].tid (3 cache lines) for tt_frame_zero_sleep */
+uint32_t sample_hi;
 struct cached_ring { uint32_t tid; uint64_t starttime; int fd; perf_event_mmap_page *ring; uint64_t lru; } ring_cache[RING_CACHE];
 uint64_t ring_lru_gen;
 static_assert((RING & (RING - 1)) == 0);
@@ -228,7 +229,7 @@ uint64_t median(const uint32_t (&v)[USUAL], unsigned frames)
 }
 uint32_t read_call_count(int i)
 {
-    uint32_t k = __atomic_load_n(&call_counts[i].n, __ATOMIC_RELAXED);
+    uint32_t k = __atomic_load_n(&tt_frame_call_counts[i].n, __ATOMIC_RELAXED);
     if (i == TT_CALL_EXCEPTION)
         for (const exc_bucket &b : exc_buckets) k += __atomic_load_n(&b.n, __ATOMIC_RELAXED);
     return k;
@@ -449,7 +450,6 @@ struct nap { uintptr_t slot, call_at; int nr; uint32_t n; char in[40]; };
 struct napping { uint32_t tid, looks, asleep; nap at[NAP_SITES]; } naps[NAPS];   /* late_mu; the watcher alone writes them. tid 0: free */
 /* Active wait caller stashed by timed_wait / timed_vk* so look_at_naps reads the real caller instead of stale stack debris (DLL_THREAD_ATTACH) */
 struct alignas(64) active_wait { uint32_t tid, gen; uintptr_t sp, slot, pc; int nr; uint8_t known; } active_waits[SLOTS];
-bool late_active;   /* true while watch() is sampling a late or usual frame */
 bool late_hitch_active;   /* true only while watch() is sampling a real hitch (never on short usual frames) */
 bool gone(uint32_t id);
 void close_ring_slot(cached_ring &c)
@@ -505,6 +505,8 @@ bool cache_take_ring(uint32_t id, uint64_t starttime, int &fd_out, perf_event_mm
 }
 void forget_samples(void)
 {
+    __atomic_store_n(&sample_hi, 0u, __ATOMIC_RELEASE);
+    for (uint32_t &t : sample_tids) __atomic_store_n(&t, 0u, __ATOMIC_RELAXED);
     for (sampled &s : samples) {
         if (!s.ring) continue;
         const uint32_t id = s.tid;
@@ -775,6 +777,9 @@ void sample_busy(void)
         fresh.tid = 0;
         s = fresh;
         __atomic_store_n(&s.tid, pub_tid, __ATOMIC_RELEASE);
+        const uint32_t idx = (uint32_t)(&s - samples);
+        __atomic_store_n(&sample_tids[idx], pub_tid, __ATOMIC_RELEASE);
+        if (idx + 1u > sample_hi) __atomic_store_n(&sample_hi, idx + 1u, __ATOMIC_RELEASE);
     }
     if (task_d) closedir(task_d);
     memcpy(seen, all, n * sizeof *all);
@@ -1230,7 +1235,7 @@ void snap_late_part(late_part &b)
             r.has = wait_of(x.tid, b.frame, b.end, &r.w);
         }
     for (unsigned i = 0; i < b.all; i++)
-        for (const napping &x : naps) if (x.tid == b.rows[i].tid) b.rows[i].naps = x;
+        for (const napping &x : naps) if (x.tid == b.rows[i].tid) { b.rows[i].naps = x; break; }
     /* the one of the chain that computed, unless that was nothing to speak of: then the busiest of all */
     unsigned most = 0;
     for (unsigned i = 0; i < b.all; i++)
@@ -1239,7 +1244,7 @@ void snap_late_part(late_part &b)
         b.tid = b.rows[most].tid;
         b.in_chain = most < b.chained;
         b.error = no_samples;
-        for (const sampled &s : samples) if (s.ring && s.tid == b.tid) { b.error = 0; copy_samples(s, b); }
+        for (const sampled &s : samples) if (s.ring && s.tid == b.tid) { b.error = 0; copy_samples(s, b); break; }
     }
     b.has_late = b.tid || b.read[0] + b.read[1] >= SOME;
 }
@@ -1325,7 +1330,7 @@ void *watch(void *)
         if (frame) {
             forget_samples();
             const bool can_sample = __atomic_load_n(&refused, __ATOMIC_ACQUIRE) == 0;
-            __atomic_store_n(&late_active, can_sample, __ATOMIC_RELAXED);
+            __atomic_store_n(&tt_frame_late_active, can_sample ? 1 : 0, __ATOMIC_RELAXED);
             __atomic_store_n(&late_hitch_active, can_sample && !is_usual, __ATOMIC_RELAXED);
             uint64_t read[2];
             n_seen = read_clocks(seen);
@@ -1339,13 +1344,13 @@ void *watch(void *)
             late.frame = frame;
         } else {
             if (over) {
-                __atomic_store_n(&late_active, false, __ATOMIC_RELAXED);
+                __atomic_store_n(&tt_frame_late_active, 0, __ATOMIC_RELAXED);
                 __atomic_store_n(&late_hitch_active, false, __ATOMIC_RELAXED);
                 if (late.frame) forget_samples();
                 late.frame = 0;
                 look_again = 0;
             } else if (look_again && t >= late.at + SAMPLE_FOR) {
-                __atomic_store_n(&late_active, false, __ATOMIC_RELAXED);
+                __atomic_store_n(&tt_frame_late_active, 0, __ATOMIC_RELAXED);
                 __atomic_store_n(&late_hitch_active, false, __ATOMIC_RELAXED);
                 for (sampled &s : samples) stop_sampling(s);
                 look_again = 0;
@@ -1989,7 +1994,7 @@ __attribute__((noinline, cold)) void frame_count_exception_slow(void)
             {
                 tt::ScopedLock l(mu);
                 uint32_t v = __atomic_load_n(&b.n, __ATOMIC_RELAXED);
-                if (v) __atomic_fetch_add(&call_counts[TT_CALL_EXCEPTION].n, v, __ATOMIC_RELAXED);
+                if (v) __atomic_fetch_add(&tt_frame_call_counts[TT_CALL_EXCEPTION].n, v, __ATOMIC_RELAXED);
                 __atomic_store_n(&b.n, 1u, __ATOMIC_RELAXED);
             }
             __atomic_store_n(&b.owner, id, __ATOMIC_RELEASE);
@@ -1997,21 +2002,18 @@ __attribute__((noinline, cold)) void frame_count_exception_slow(void)
             return;
         }
     }
-    __atomic_fetch_add(&call_counts[TT_CALL_EXCEPTION].n, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&tt_frame_call_counts[TT_CALL_EXCEPTION].n, 1, __ATOMIC_RELAXED);
 }
+static WINAPI __attribute__((noinline, cold)) uint32_t tid_init_ms(void) { return tid(); }
 }
 
-__attribute__((noinline)) void tt_frame_count(tt_frame_call what)
+__attribute__((noinline)) void tt_frame_count_exception(void)
 {
-    if (what == TT_CALL_EXCEPTION) {
-        if (__builtin_expect(exc_counter != nullptr, 1)) {
-            __atomic_store_n(exc_counter, *exc_counter + 1u, __ATOMIC_RELAXED);
-            return;
-        }
-        frame_count_exception_slow();
+    if (__builtin_expect(exc_counter != nullptr, 1)) {
+        __atomic_store_n(exc_counter, *exc_counter + 1u, __ATOMIC_RELAXED);
         return;
     }
-    __atomic_fetch_add(&call_counts[what].n, 1, __ATOMIC_RELAXED);
+    frame_count_exception_slow();
 }
 void tt_frame_thread_exit(void)
 {
@@ -2031,17 +2033,24 @@ void tt_frame_thread_exit(void)
         tt::ScopedLock l(mu);
         uint32_t v = b->n;
         if (v) {
-            __atomic_fetch_add(&call_counts[TT_CALL_EXCEPTION].n, v, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&tt_frame_call_counts[TT_CALL_EXCEPTION].n, v, __ATOMIC_RELAXED);
             __atomic_store_n(&b->n, 0u, __ATOMIC_RELAXED);
         }
     }
     __atomic_store_n(&b->owner, 0u, __ATOMIC_RELEASE);
 }
-__attribute__((noinline, cold)) void tt_frame_zero_sleep(void)
+WINAPI __attribute__((noinline, cold)) void tt_frame_zero_sleep(void)
 {
-    if (!__atomic_load_n(&late_active, __ATOMIC_RELAXED)) return;
-    const uint32_t id = tid();
-    for (sampled &s : samples) if (__atomic_load_n(&s.tid, __ATOMIC_RELAXED) == id) __atomic_fetch_add(&s.zero_sleeps, 1, __ATOMIC_RELAXED);
+    const uint32_t hi = __atomic_load_n(&sample_hi, __ATOMIC_ACQUIRE);
+    if (!hi) return;
+    uint32_t id = my_tid;
+    if (__builtin_expect(!id, 0)) id = tid_init_ms();
+    for (uint32_t i = 0; i < hi; i++) {
+        if (__atomic_load_n(&sample_tids[i], __ATOMIC_ACQUIRE) == id) {
+            __atomic_fetch_add(&samples[i].zero_sleeps, 1u, __ATOMIC_RELAXED);
+            break;
+        }
+    }
 }
 void *tt_frame_vk(const char *name, void *fn) { return swapped(vk_swaps, name, fn); }
 void *tt_frame_gl(const char *name, void *fn) { return swapped(gl_swaps, name, fn); }

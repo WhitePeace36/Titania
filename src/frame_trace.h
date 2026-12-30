@@ -18,9 +18,17 @@ enum tt_frame_call { TT_CALL_ALLOC, TT_CALL_FREE, TT_CALL_PROTECT, TT_CALL_OPEN,
 
 extern __attribute__((visibility("hidden"))) int tt_frame_trace;       /* TITANIA_DEBUG, or TITANIA_FRAME_TRACE=1 alone; set before the first thread */
 extern __attribute__((visibility("hidden"))) int tt_trace_gate;        /* tt_debug, tt_frame_trace or tt_trace_syscalls: one test where a path both logs and counts */
+extern __attribute__((visibility("hidden"))) int tt_frame_late_active; /* non-zero only while watch() is sampling a late or usual frame */
+struct alignas(64) tt_frame_call_count { uint32_t n; };
+extern __attribute__((visibility("hidden"))) tt_frame_call_count tt_frame_call_counts[TT_CALLS];
 void tt_frame_trace_init(void);  /* after tt_debug is set */
-void tt_frame_count(tt_frame_call what);   /* only with tt_frame_trace set, or behind tt_trace_gate */
-void tt_frame_zero_sleep(void);            /* the same: a sleep of no time */
+void tt_frame_count_exception(void);
+static inline void tt_frame_count(tt_frame_call what)   /* only with tt_frame_trace set, or behind tt_trace_gate */
+{
+    if (what == TT_CALL_EXCEPTION) { tt_frame_count_exception(); return; }
+    __atomic_fetch_add(&tt_frame_call_counts[what].n, 1u, __ATOMIC_RELAXED);
+}
+WINAPI void tt_frame_zero_sleep(void);            /* the same: a sleep of no time */
 /* the timed version of a Vulkan command's thunk (WINAPI), of a host GL function, of eglSwapBuffers; or `fn` itself */
 void *tt_frame_vk(const char *name, void *fn);
 void *tt_frame_gl(const char *name, void *fn);

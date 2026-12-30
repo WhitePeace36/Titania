@@ -4663,7 +4663,6 @@ static __attribute__((cold)) tt_sleep_ring *sleep_ring_get_or_alloc(void)
 
 static WINAPI __attribute__((noinline, cold)) void trace_sleep_caller(const void *ra, DWORD ms)
 {
-    if (!ms && tt_frame_trace) tt_frame_zero_sleep();
     if (tt_debug < 1) return;
     const void *pc = tt_sud_unwrap_caller(ra);
     if (!pc || tt_code_is_titania(pc)) return;
@@ -4720,7 +4719,9 @@ size_t tt_recent_sleeps_copy(const void **pcs, uint32_t *ms, uint32_t *repeats, 
  * so the Sleep(0) fast path has zero stack-realign/frame/XMM6-15 spill overhead. */
 static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_cold_ms(DWORD ms, BOOL alertable, const void *ra)
 {
-    if (__builtin_expect(tt_trace_gate, 0))
+    if (__builtin_expect(!ms && __atomic_load_n(&tt_frame_late_active, __ATOMIC_RELAXED), 0))
+        tt_frame_zero_sleep();
+    if (__builtin_expect(tt_debug >= 1, 0))
         trace_sleep_caller(ra, ms);
     if (ms == 0) {
         tt_thread *me = tt_current();
@@ -4734,27 +4735,28 @@ static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_cold_ms(DWORD ms, B
 }
 static WINAPI __attribute__((noinline, noipa)) TT_NOSP DWORD tt_SleepEx(DWORD ms, BOOL alertable)
 {
-    if (__builtin_expect(!tt_frame_trace && ms == 0, 1)) {
+    if (__builtin_expect(!__atomic_load_n(&tt_frame_late_active, __ATOMIC_RELAXED) && tt_debug <= 0 && ms == 0, 1)) {
         tt_thread *me = tt_current();
         bool fast = !alertable
             ? (!me || !__builtin_expect(special_apc_pending(me), 0))
             : (me && !apc_pending(me) && !alert_pending(me) && !special_apc_pending(me));
         if (__builtin_expect(fast, 1)) {
 #ifdef __x86_64__
-            __asm__ __volatile__("call %P[fn]" : : [fn] "X"(ms_sched_yield)
-                                 : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11",
+            DWORD ret;
+            __asm__ __volatile__("call %P[fn]" : "=a"(ret) : [fn] "X"(ms_sched_yield)
+                                 : "rcx", "rdx", "r8", "r9", "r10", "r11",
                                    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "memory", "cc");
+            return ret;
 #else
-            ms_sched_yield();
+            return ms_sched_yield();
 #endif
-            return 0;
         }
     }
     return sleep_ex_cold_ms(ms, alertable, __builtin_return_address(0));
 }
 static WINAPI __attribute__((noinline, noipa)) TT_NOSP void tt_Sleep(DWORD ms)
 {
-    if (__builtin_expect(!tt_frame_trace && ms == 0, 1)) {
+    if (__builtin_expect(!__atomic_load_n(&tt_frame_late_active, __ATOMIC_RELAXED) && tt_debug <= 0 && ms == 0, 1)) {
         tt_thread *me = tt_current();
         if (!me || !__builtin_expect(special_apc_pending(me), 0)) {
 #ifdef __x86_64__
