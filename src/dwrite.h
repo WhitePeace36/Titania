@@ -906,10 +906,10 @@ struct FaceData {
         TableBuf() = default;
         TableBuf(uint8_t *d, UINT32 s) : data(d), size(s) {}
         TableBuf(TableBuf &&o) noexcept : data(o.data), size(o.size) { o.data = nullptr; o.size = 0; }
-        TableBuf &operator=(TableBuf &&o) noexcept { if (this != &o) { free(data); data = o.data; size = o.size; o.data = nullptr; o.size = 0; } return *this; }
+        TableBuf &operator=(TableBuf &&o) noexcept { if (this != &o) { if (data) tt_heap_free(data); data = o.data; size = o.size; o.data = nullptr; o.size = 0; } return *this; }
         TableBuf(const TableBuf &) = delete;
         TableBuf &operator=(const TableBuf &) = delete;
-        ~TableBuf() { free(data); }
+        ~TableBuf() { if (data) tt_heap_free(data); }
     };
     std::unordered_map<UINT32, TableBuf> tables;
     ~FaceData();

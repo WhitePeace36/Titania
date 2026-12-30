@@ -1002,7 +1002,10 @@ HRESULT WINAPI Bitmap::Map(UINT32 opts, D2D1_MAPPED_RECT *m)
         map_state = 0;
         return hr;
     }
-    D2D1_MAPPED_RECT out = { mp.RowPitch, (BYTE *)mp.pData };
+    D2D1_MAPPED_RECT out;
+    memset(&out, 0, sizeof out);
+    out.pitch = mp.RowPitch;
+    out.bits = (BYTE *)mp.pData;
     if (!tt_poke_copy(m, &out, sizeof out)) {
         { OwnCtxLock cl(dev); d3d::unmap(dev->ctx, tex); }
         map_undo.end();

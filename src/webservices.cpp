@@ -564,8 +564,12 @@ void error_set_string_utf8(WS_ERROR *error, const char *msg) {
     ErrorRef eref(error);
     if (!eref || !msg) return;
     std::u16string u16 = utf8_to_utf16(msg, strlen(msg));
+    if (u16.size() > UINT32_MAX) return;
+    WsErrorString entry;
+    if (!WsErrorString::make((const WCHAR *)u16.data(), (ULONG)u16.size(), entry)) return;
     pthread_mutex_lock(&error->lock);
-    error->strings.push_back(std::move(u16));
+    if (tt::try_alloc_probe(512u + sizeof(WsErrorString)))
+        error->strings.push_back(std::move(entry));
     pthread_mutex_unlock(&error->lock);
 }
 
@@ -782,13 +786,24 @@ HRESULT WINAPI WsCopyError(WS_ERROR *source, WS_ERROR *target) {
     pthread_mutex_lock(&first->lock);
     pthread_mutex_lock(&second->lock);
 
-    error_clear_locked(target);
-    target->originalErrorCode = source->originalErrorCode;
-    target->langId = source->langId;
-    target->strings = source->strings;
-
+    std::deque<WsErrorString> copied;
     HRESULT hr = S_OK;
-    if (source->hasFault || source->faultAction.length > 0 || source->faultHeader) {
+    for (const auto &s : source->strings) {
+        WsErrorString dup;
+        if (!WsErrorString::make(s.chars, s.length, dup) || !tt::try_alloc_probe(512u + sizeof(WsErrorString))) {
+            hr = E_OUTOFMEMORY;
+            break;
+        }
+        copied.push_back(std::move(dup));
+    }
+    if (SUCCEEDED(hr)) {
+        error_clear_locked(target);
+        target->originalErrorCode = source->originalErrorCode;
+        target->langId = source->langId;
+        target->strings = std::move(copied);
+    }
+
+    if (SUCCEEDED(hr) && (source->hasFault || source->faultAction.length > 0 || source->faultHeader)) {
         if (!ensure_fault_heap_locked(target)) {
             hr = E_OUTOFMEMORY;
         } else {
@@ -872,8 +887,8 @@ HRESULT WINAPI WsGetErrorString(WS_ERROR *error, ULONG index, WS_STRING *string)
         return E_INVALIDARG;
     }
     auto &s = error->strings[error->strings.size() - 1 - index];
-    out.length = (ULONG)s.size();
-    out.chars = (WCHAR *)s.c_str();
+    out.length = s.length;
+    out.chars = s.chars;
     pthread_mutex_unlock(&error->lock);
     return tt_poke_copy(string, &out, sizeof(out)) ? S_OK : E_INVALIDARG;
 }
@@ -883,15 +898,26 @@ HRESULT WINAPI WsAddErrorString(WS_ERROR *error, const WS_STRING *string) {
     if (!error || !snap_ws_string(string, snap)) return E_INVALIDARG;
     ErrorRef eref(error);
     if (!eref) return E_INVALIDARG;
-    std::u16string copy;
-    HRESULT hr = try_copy_ws_chars(snap, copy);
-    if (FAILED(hr)) return hr;
+    size_t alloc_chars = 0, alloc_bytes = 0;
+    if (!tt::checked_add((size_t)snap.length, (size_t)1u, &alloc_chars) ||
+        !tt::checked_mul(alloc_chars, sizeof(WCHAR), &alloc_bytes))
+        return E_OUTOFMEMORY;
+    WCHAR *buf = (WCHAR *)tt_heap_alloc(alloc_bytes, false);
+    if (!buf) return E_OUTOFMEMORY;
+    if (snap.length && !tt_peek_copy(buf, snap.chars, (size_t)snap.length * sizeof(WCHAR))) {
+        tt_heap_free(buf);
+        return E_INVALIDARG;
+    }
+    buf[snap.length] = 0;
+    WsErrorString entry;
+    entry.chars = buf;
+    entry.length = snap.length;
     pthread_mutex_lock(&error->lock);
-    if (!tt::try_alloc_probe(512u + sizeof(std::u16string))) {
+    if (!tt::try_alloc_probe(512u + sizeof(WsErrorString))) {
         pthread_mutex_unlock(&error->lock);
         return E_OUTOFMEMORY;
     }
-    error->strings.push_back(std::move(copy));
+    error->strings.push_back(std::move(entry));
     pthread_mutex_unlock(&error->lock);
     return S_OK;
 }
@@ -987,12 +1013,15 @@ HRESULT WINAPI WsSetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_
                     size_t need = 0;
                     std::u16string msg;
                     if (tt::checked_add((size_t)error->fault.reasons[0].text.length, kExtra, &need) &&
+                        need <= UINT32_MAX &&
                         tt::try_str_reserve(msg, need) &&
-                        tt::try_alloc_probe(512u + sizeof(std::u16string))) {
+                        tt::try_alloc_probe(512u + sizeof(WsErrorString))) {
                         msg.assign(kPre);
                         msg.append((const char16_t *)error->fault.reasons[0].text.chars, error->fault.reasons[0].text.length);
                         msg += kSuf;
-                        error->strings.push_back(std::move(msg));
+                        WsErrorString entry;
+                        if (WsErrorString::make((const WCHAR *)msg.data(), (ULONG)msg.size(), entry))
+                            error->strings.push_back(std::move(entry));
                     }
                 }
             }
@@ -1204,7 +1233,7 @@ HRESULT WINAPI WsCreateFaultFromError(WS_ERROR *error, HRESULT faultErrorCode,
             haveErrStrings = true;
             for (size_t i = 0; i < error->strings.size(); ++i) {
                 if (i > 0) reasonText.push_back(u' ');
-                reasonText += error->strings[i];
+                reasonText.append((const char16_t *)error->strings[i].chars, error->strings[i].length);
             }
         }
         pthread_mutex_unlock(&error->lock);

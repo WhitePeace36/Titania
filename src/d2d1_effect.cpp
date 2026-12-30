@@ -2070,15 +2070,16 @@ using NodePin = TransformGraphImpl::NodePin;
 
 class VertexBufferImpl final : public tt::Com<VertexBufferImpl, ID2D1VertexBuffer_> {
 public:
-    FallibleVec<BYTE> data_;
-    explicit VertexBufferImpl(FallibleVec<BYTE> d) : data_(std::move(d)) {}
+    BYTE *data_ = nullptr;
+    UINT32 size_ = 0;
+    VertexBufferImpl(BYTE *d, UINT32 sz) : data_(d), size_(sz) {}
+    ~VertexBufferImpl() { if (data_) tt_heap_free(data_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1VertexBuffer_ }); }
     HRESULT WINAPI Map(BYTE **out, UINT32 size) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        if (size > data_.size()) return E_INVALIDARG;
-        *out = data_.data();
-        return S_OK;
+        if (size > size_) return E_INVALIDARG;
+        return tt_probe_poke_copy(out, &data_, sizeof(*out)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI Unmap() override { return S_OK; }
 };
@@ -2347,11 +2348,14 @@ public:
             if (found) { *out = found; return S_OK; }
         }
         if (props.data && !tt_mem_readable(props.data, props.byteWidth)) return E_INVALIDARG;
-        FallibleVec<BYTE> buf;
-        if (props.data ? !buf.assign(static_cast<const BYTE *>(props.data), props.byteWidth) : !buf.resize_zero(props.byteWidth))
-            return E_OUTOFMEMORY;
-        auto *vb = new (std::nothrow) VertexBufferImpl(std::move(buf));
-        if (!vb) return E_OUTOFMEMORY;
+        BYTE *buf = static_cast<BYTE *>(tt_heap_alloc(props.byteWidth, props.data == nullptr));
+        if (!buf) return E_OUTOFMEMORY;
+        if (props.data && !tt_probe_peek_copy(buf, props.data, props.byteWidth)) {
+            tt_heap_free(buf);
+            return E_INVALIDARG;
+        }
+        auto *vb = new (std::nothrow) VertexBufferImpl(buf, props.byteWidth);
+        if (!vb) { tt_heap_free(buf); return E_OUTOFMEMORY; }
         if (has_id) {
             tt::IUnknown *existing = nullptr;
             {

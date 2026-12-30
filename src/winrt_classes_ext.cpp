@@ -696,7 +696,7 @@ static HRESULT read_ibuffer_bytes(IBuffer_ *buf, tt::TryBuf &out)
 /* Concrete WinRT IBuffer + IBufferByteAccess implementation */
 class BufferImpl final : public IBuffer_ {
     LONG refs_ = 1;
-    uint8_t *data_ = nullptr;   /* calloc'd: out of memory is E_OUTOFMEMORY, not std::terminate under -fno-exceptions (H3) */
+    uint8_t *data_ = nullptr;   /* tt_heap_alloc'd: <2 GiB on non-LAA i386, OOM -> E_OUTOFMEMORY */
     uint32_t cap_ = 0;
     uint32_t length_ = 0;
     struct ByteAccessTearOff final : IBufferByteAccess_ {
@@ -707,21 +707,21 @@ class BufferImpl final : public IBuffer_ {
         HRESULT WINAPI Buffer(uint8_t **value) override
         {
             if (!value || !tt_mem_writable(value, sizeof(uint8_t *))) return E_POINTER;
-            *value = outer->data_ ? outer->data_ : &outer->dummy_;
+            *value = outer->data_;
             return S_OK;
         }
     };
-    uint8_t dummy_ = 0;
     ByteAccessTearOff ba_;
-    ~BufferImpl() { free(data_); }
+    ~BufferImpl() { if (data_) tt_heap_free(data_); }
     BufferImpl() { ba_.outer = this; }
 public:
-    /* cap zeroed bytes, length len, the first len copied from src if given; nullptr when out of memory */
+    /* cap zeroed bytes (at least 1 byte allocated for valid non-null <2 GiB pointer), length len */
     static BufferImpl *make(uint32_t cap, const void *src = nullptr, uint32_t len = 0)
     {
-        uint8_t *d = cap ? (uint8_t *)calloc(1, cap) : nullptr;
-        BufferImpl *b = cap && !d ? nullptr : new (std::nothrow) BufferImpl();
-        if (!b) { free(d); return nullptr; }
+        uint8_t *d = (uint8_t *)tt_heap_alloc(cap ? cap : 1u, true);
+        if (!d) return nullptr;
+        BufferImpl *b = new (std::nothrow) BufferImpl();
+        if (!b) { tt_heap_free(d); return nullptr; }
         if (src && len) memcpy(d, src, len);
         b->data_ = d; b->cap_ = cap; b->length_ = len;
         return b;
@@ -17828,16 +17828,16 @@ struct MemoryBufferShared {
     {}
     static MemoryBufferShared *make(uint32_t cap)
     {
-        uint8_t *d = cap ? (uint8_t *)calloc(1, cap) : nullptr;
+        uint8_t *d = cap ? (uint8_t *)tt_heap_alloc(cap, true) : nullptr;
         if (cap && !d) return nullptr;
         auto *sh = new (std::nothrow) MemoryBufferShared(d, cap);
-        if (!sh) { free(d); return nullptr; }
+        if (!sh) { if (d) tt_heap_free(d); return nullptr; }
         return sh;
     }
     ~MemoryBufferShared()
     {
         if (backing_buf) tt::com_release_safe(backing_buf);
-        free(owned_data);
+        if (owned_data) tt_heap_free(owned_data);
         pthread_mutex_destroy(&mu);
     }
     uint8_t *ptr_locked() { return backing_buf ? backing_ptr : owned_data; }

@@ -257,7 +257,12 @@ bool absolute(const std::u16string &p) { return (p.size() > 1 && p[1] == u':') |
  * (the main file's directory for the first level), then in the current directory */
 struct std_include final : ID3DInclude_ {
     std::u16string base;
-    struct opened { tt::TryBuf data; std::u16string dir; bool empty_pad = false; };
+    struct opened {
+        void *buf = nullptr;
+        UINT len = 0;
+        std::u16string dir;
+        ~opened() { if (buf) tt_heap_free(buf); }
+    };
     std::vector<opened *> files;
     HRESULT WINAPI Open(int type, const char *name, const void *parent, const void **data, UINT *bytes) override
     {
@@ -265,36 +270,37 @@ struct std_include final : ID3DInclude_ {
         if (!name || !data || !bytes) return E_INVALIDARG_;
         /* #include "..." codepage inside HLSL source is unrecorded on Windows; keep main's UTF-8 decode. */
         std::u16string n = tt_utf8_to_u16(name), dir = base;
-        for (auto *f : files) if (parent && f->data.data() == parent) dir = f->dir;
-        opened *o = new (std::nothrow) opened();
-        if (!o) return (HRESULT)0x8007000Eu; /* E_OUTOFMEMORY */
+        for (auto *f : files) if (parent && f->buf == parent) dir = f->dir;
+        tt::TryBuf tmp;
         DWORD err = 0;
         bool abs_n = absolute(n);
         std::u16string path = abs_n ? n : dir + n;
         bool used_fallback = false;
-        if (!read_file(path, o->data, &err)) {
-            if (dir.size() && !abs_n && read_file(n, o->data, &err)) {
+        if (!read_file(path, tmp, &err)) {
+            if (dir.size() && !abs_n && read_file(n, tmp, &err)) {
                 used_fallback = true;
             } else {
-                delete o;
                 return hr_from_win32(err);
             }
         }
-        if (o->data.size() > UINT32_MAX) { delete o; return E_OUTOFMEMORY_; }
+        if (tmp.size() > UINT32_MAX) return E_OUTOFMEMORY_;
+        opened *o = new (std::nothrow) opened();
+        if (!o) return E_OUTOFMEMORY_;
+        size_t sz = tmp.size();
+        o->buf = tt_heap_alloc(sz ? sz : 1u, sz == 0);   /* non-null <2 GiB pointer even for empty files */
+        if (!o->buf) { delete o; return E_OUTOFMEMORY_; }
+        if (sz) memcpy(o->buf, tmp.data(), sz);
+        o->len = (UINT)sz;
         o->dir = dir_of((used_fallback || abs_n) ? n : path);
-        if (o->data.size() == 0) {
-            char z = 0;
-            if (!o->data.append(&z, 1)) { delete o; return E_OUTOFMEMORY_; }   /* a non-null pointer for an empty file */
-            o->empty_pad = true;
-        }
+        if (!tt::try_vec_grow(files, files.size() + 1)) { delete o; return E_OUTOFMEMORY_; }
         files.push_back(o);
-        *data = o->data.data();
-        *bytes = o->empty_pad ? 0u : (UINT)o->data.size();
+        *data = o->buf;
+        *bytes = o->len;
         return S_OK;
     }
     HRESULT WINAPI Close(const void *data) override
     {
-        for (size_t i = 0; i < files.size(); i++) if (files[i]->data.data() == data) { delete files[i]; files.erase(files.begin() + (long)i); return S_OK; }
+        for (size_t i = 0; i < files.size(); i++) if (files[i]->buf == data) { delete files[i]; files.erase(files.begin() + (long)i); return S_OK; }
         return E_FAIL_;
     }
     ~std_include() { for (auto *f : files) delete f; }

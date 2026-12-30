@@ -1265,7 +1265,21 @@ struct SwapChain final : IDXGISwapChain4_ {
     {
         if (!d || !tt_mem_writable(d, sizeof *d)) return E_INVALIDARG;
         SwapDesc out;
-        { Lock l; out = SwapDesc{ { desc.w, desc.h, { 0, 0 }, desc.format, 0, 0 }, desc.count_s, desc.quality_s, desc.usage, desc.buffers, NULL, TRUE, desc.effect, desc.flags }; }
+        memset(&out, 0, sizeof out);
+        {
+            Lock l;
+            out.mode.w = desc.w;
+            out.mode.h = desc.h;
+            out.mode.format = desc.format;
+            out.count_s = desc.count_s;
+            out.quality_s = desc.quality_s;
+            out.usage = desc.usage;
+            out.buffers = desc.buffers;
+            out.window = NULL;
+            out.windowed = TRUE;
+            out.effect = desc.effect;
+            out.flags = desc.flags;
+        }
         return tt_poke_copy(d, &out, sizeof out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI ResizeBuffers(UINT count, UINT w, UINT h, UINT fmt, UINT flags) override
@@ -5999,13 +6013,46 @@ constexpr GUID IID_IDCompEffectDesc_dc = { 0x64636564, 0x7469, 0x4100, { 0x80, 0
 pthread_mutex_t g_dcomp_eff_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<void *> g_dcomp_eff_objs;
 
+struct GuestBlobBuf {
+    uint8_t *p = nullptr;
+    size_t n = 0;
+    GuestBlobBuf() = default;
+    GuestBlobBuf(const GuestBlobBuf &) = delete;
+    GuestBlobBuf &operator=(const GuestBlobBuf &) = delete;
+    GuestBlobBuf(GuestBlobBuf &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+    GuestBlobBuf &operator=(GuestBlobBuf &&o) noexcept
+    {
+        if (this != &o) { if (p) tt_heap_free(p); p = o.p; n = o.n; o.p = nullptr; o.n = 0; }
+        return *this;
+    }
+    ~GuestBlobBuf() { if (p) tt_heap_free(p); }
+    bool alloc(size_t sz)
+    {
+        if (!sz) { if (p) tt_heap_free(p); p = nullptr; n = 0; return true; }
+        auto *q = (uint8_t *)tt_heap_alloc(sz, false);
+        if (!q) return false;
+        if (p) tt_heap_free(p);
+        p = q; n = sz;
+        return true;
+    }
+    bool assign(const void *src, size_t sz)
+    {
+        if (!alloc(sz)) return false;
+        if (sz) memcpy(p, src, sz);
+        return true;
+    }
+    uint8_t *data() const { return p; }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+};
+
 struct DCompEffectObj final : IDCompEffectBlob {
     LONG refs_ = 1;
-    const std::vector<uint8_t> hlsl_;
-    const std::vector<uint8_t> dxbc_;
+    const GuestBlobBuf hlsl_;
+    const GuestBlobBuf dxbc_;
     const uint32_t flags_ = 0; /* bit 0: compiled */
 
-    DCompEffectObj(std::vector<uint8_t> &&h, std::vector<uint8_t> &&d, uint32_t fl)
+    DCompEffectObj(GuestBlobBuf &&h, GuestBlobBuf &&d, uint32_t fl)
         : hlsl_(std::move(h)), dxbc_(std::move(d)), flags_(fl) {}
     bool register_live()
     {
@@ -6055,8 +6102,8 @@ struct DCompEffectObj final : IDCompEffectBlob {
     }
     void *WINAPI GetBufferPointer() override
     {
-        if (!dxbc_.empty()) return const_cast<uint8_t *>(dxbc_.data());
-        return hlsl_.empty() ? nullptr : const_cast<uint8_t *>(hlsl_.data());
+        if (!dxbc_.empty()) return dxbc_.data();
+        return hlsl_.empty() ? nullptr : hlsl_.data();
     }
     SIZE_T WINAPI GetBufferSize() override
     {
@@ -6066,9 +6113,9 @@ struct DCompEffectObj final : IDCompEffectBlob {
 
 struct DCompSerBlob final : IDCompEffectBlob {
     LONG refs_ = 1;
-    std::vector<uint8_t> data_;
+    GuestBlobBuf data_;
 
-    explicit DCompSerBlob(std::vector<uint8_t> &&d) : data_(std::move(d)) {}
+    explicit DCompSerBlob(GuestBlobBuf &&d) : data_(std::move(d)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
@@ -6107,15 +6154,13 @@ static WINAPI HRESULT tt_CreateEffectDescription(void *a1, void **ppOut)
 {
     if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut)) || !tt_poke(ppOut, (void *)nullptr)) return E_POINTER;
     static const char kDefaultHlsl[] = "float4 main(float4 pos : SV_POSITION) : SV_TARGET { return float4(1,1,1,1); }";
-    std::vector<uint8_t> src;
+    GuestBlobBuf src;
     if (!a1) {
-        if (!tt::try_vec_grow(src, sizeof(kDefaultHlsl) - 1)) return E_OUTOFMEMORY;
-        src.assign((const uint8_t *)kDefaultHlsl, (const uint8_t *)kDefaultHlsl + sizeof(kDefaultHlsl) - 1);
+        if (!src.assign(kDefaultHlsl, sizeof(kDefaultHlsl) - 1)) return E_OUTOFMEMORY;
     } else {
         size_t len = 0;
         if (!tt_peek_len((const char *)a1, &len) || len == 0) return E_INVALIDARG;
-        if (!tt::try_vec_grow(src, len)) return E_OUTOFMEMORY;
-        src.resize(len);
+        if (!src.alloc(len)) return E_OUTOFMEMORY;
         if (!tt_peek_copy(src.data(), a1, len)) return E_INVALIDARG;
     }
     auto *obj = new (std::nothrow) DCompEffectObj(std::move(src), {}, 0u);
@@ -6130,12 +6175,11 @@ static WINAPI HRESULT tt_CompileEffectDescription(void *a1, void **ppOut)
     DCompEffectObj *src_obj = dcomp_pin_effect(a1);
     if (!src_obj) return E_INVALIDARG;
     tt::CallRefs refs;
-    auto *hlsl = new (std::nothrow) std::vector<uint8_t>();
-    bool oom = !hlsl || !tt::try_vec_grow(*hlsl, src_obj->hlsl_.size());
-    if (!oom) *hlsl = src_obj->hlsl_;
+    auto *hlsl = new (std::nothrow) GuestBlobBuf();
+    bool oom = !hlsl || !hlsl->assign(src_obj->hlsl_.data(), src_obj->hlsl_.size());
     src_obj->drop();
     if (oom) { delete hlsl; return E_OUTOFMEMORY; }
-    refs.hold(hlsl, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
+    refs.hold(hlsl, [](void *p) { delete static_cast<GuestBlobBuf *>(p); });
     if (hlsl->empty()) return E_INVALIDARG;
 
     typedef HRESULT (WINAPI *d3dc_t)(const void *, SIZE_T, const char *, const void *, void *,
@@ -6171,11 +6215,9 @@ static WINAPI HRESULT tt_CompileEffectDescription(void *a1, void **ppOut)
         bsz = b->GetBufferSize();
     }
     if (!bp || !bsz || !tt_mem_readable(bp, bsz)) return E_FAIL;
-    auto *dxbc = new (std::nothrow) std::vector<uint8_t>();
-    if (!dxbc || !tt::try_vec_grow(*dxbc, bsz)) { delete dxbc; return E_OUTOFMEMORY; }
-    refs.hold(dxbc, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
-    dxbc->resize(bsz);
-    memcpy(dxbc->data(), bp, bsz);
+    auto *dxbc = new (std::nothrow) GuestBlobBuf();
+    if (!dxbc || !dxbc->assign(bp, bsz)) { delete dxbc; return E_OUTOFMEMORY; }
+    refs.hold(dxbc, [](void *p) { delete static_cast<GuestBlobBuf *>(p); });
     refs.undo(code_blob);
 
     auto *out_obj = new (std::nothrow) DCompEffectObj(std::move(*hlsl), std::move(*dxbc), 1u);
@@ -6189,27 +6231,25 @@ static WINAPI HRESULT tt_SerializeEffectDescription(void *a1, void **ppOut)
     if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut)) || !tt_poke(ppOut, (void *)nullptr)) return E_POINTER;
     DCompEffectObj *obj = dcomp_pin_effect(a1);
     if (!obj) return E_INVALIDARG;
-    std::vector<uint8_t> hlsl, dxbc;
+    size_t hlen = obj->hlsl_.size(), dlen = obj->dxbc_.size();
     uint32_t flags = obj->flags_;
-    bool oom = !tt::try_vec_grow(hlsl, obj->hlsl_.size()) || !tt::try_vec_grow(dxbc, obj->dxbc_.size());
-    if (!oom) { hlsl = obj->hlsl_; dxbc = obj->dxbc_; }
-    obj->drop();
-    if (oom || hlsl.size() > UINT32_MAX || dxbc.size() > UINT32_MAX) return E_OUTOFMEMORY;
-
     size_t total = 0;
-    if (!tt::checked_add((size_t)24u, hlsl.size(), &total) || !tt::checked_add(total, dxbc.size(), &total))
+    if (hlen > UINT32_MAX || dlen > UINT32_MAX ||
+        !tt::checked_add((size_t)24u, hlen, &total) || !tt::checked_add(total, dlen, &total)) {
+        obj->drop();
         return E_OUTOFMEMORY;
-    std::vector<uint8_t> wire;
-    if (!tt::try_vec_grow(wire, total)) return E_OUTOFMEMORY;
-    wire.resize(total);
+    }
+    GuestBlobBuf wire;
+    if (!wire.alloc(total)) { obj->drop(); return E_OUTOFMEMORY; }
     tt_wr32_le(wire.data() + 0, DCOMP_EFF_MAGIC);
     tt_wr32_le(wire.data() + 4, 1u);
     tt_wr32_le(wire.data() + 8, flags);
-    tt_wr32_le(wire.data() + 12, (uint32_t)hlsl.size());
-    tt_wr32_le(wire.data() + 16, (uint32_t)dxbc.size());
+    tt_wr32_le(wire.data() + 12, (uint32_t)hlen);
+    tt_wr32_le(wire.data() + 16, (uint32_t)dlen);
     tt_wr32_le(wire.data() + 20, 0u);
-    if (!hlsl.empty()) memcpy(wire.data() + 24u, hlsl.data(), hlsl.size());
-    if (!dxbc.empty()) memcpy(wire.data() + 24u + hlsl.size(), dxbc.data(), dxbc.size());
+    if (hlen) memcpy(wire.data() + 24u, obj->hlsl_.data(), hlen);
+    if (dlen) memcpy(wire.data() + 24u + hlen, obj->dxbc_.data(), dlen);
+    obj->drop();
     uint32_t crc = tt_crc32(wire.data(), wire.size());
     tt_wr32_le(wire.data() + 20, crc);
 
@@ -6252,11 +6292,10 @@ static WINAPI HRESULT tt_DeserializeEffectDescription(void *a1, void **ppOut)
     tt_wr32_le(wire.data() + 20, 0u);
     if (tt_crc32(wire.data(), wire.size()) != want_crc) return E_INVALIDARG;
 
-    std::vector<uint8_t> hlsl, dxbc;
-    if ((hlen && !tt::try_vec_grow(hlsl, hlen)) || (dlen && !tt::try_vec_grow(dxbc, dlen)))
+    GuestBlobBuf hlsl, dxbc;
+    if ((hlen && !hlsl.assign(wire.data() + 24u, hlen)) ||
+        (dlen && !dxbc.assign(wire.data() + 24u + hlen, dlen)))
         return E_OUTOFMEMORY;
-    if (hlen) hlsl.assign(wire.data() + 24u, wire.data() + 24u + hlen);
-    if (dlen) dxbc.assign(wire.data() + 24u + hlen, wire.data() + 24u + hlen + dlen);
     auto *obj = new (std::nothrow) DCompEffectObj(std::move(hlsl), std::move(dxbc), flags);
     if (!obj || !obj->register_live()) { if (obj) obj->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(ppOut, static_cast<void *>(static_cast<IDCompEffectBlob *>(obj)))) { obj->Release(); return E_POINTER; }

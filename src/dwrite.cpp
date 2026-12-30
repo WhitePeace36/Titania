@@ -1162,13 +1162,13 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
 LocalLoader local_loader;
 
 /* built-in memory loader for GDI AddFontMemResourceEx fonts opened via CreateFontFaceFromHdc */
-struct MemBlob {   /* checked malloc: GDI font data can be up to 2 GiB */
+struct MemBlob {   /* tt_heap_alloc: guest-accessible <2 GiB on non-LAA i386 */
     uint8_t *p = nullptr;
     size_t n = 0;
     MemBlob() = default;
     MemBlob(const MemBlob &) = delete;
     MemBlob &operator=(const MemBlob &) = delete;
-    ~MemBlob() { free(p); }
+    ~MemBlob() { if (p) tt_heap_free(p); }
     uint8_t *data() const { return p; }
     size_t size() const { return n; }
 };
@@ -1343,32 +1343,43 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
 }
 
 struct FontKey {
-    std::unique_ptr<uint8_t[]> p;
+    uint8_t *p = nullptr;
     size_t n = 0;
-    const uint8_t *data() const { return p.get(); }
-    uint8_t *mut_data() { return p.get(); }
+    FontKey() = default;
+    FontKey(const FontKey &) = delete;
+    FontKey &operator=(const FontKey &) = delete;
+    FontKey(FontKey &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+    FontKey &operator=(FontKey &&o) noexcept
+    {
+        if (this != &o) { if (p) tt_heap_free(p); p = o.p; n = o.n; o.p = nullptr; o.n = 0; }
+        return *this;
+    }
+    ~FontKey() { if (p) tt_heap_free(p); }
+    const uint8_t *data() const { return p; }
+    uint8_t *mut_data() { return p; }
     size_t size() const { return n; }
     bool empty() const { return n == 0; }
     bool alloc(size_t sz)
     {
-        if (!sz) { p.reset(); n = 0; return true; }
-        auto b = tt::try_make_unique<uint8_t[]>(sz);
+        if (!sz) { if (p) tt_heap_free(p); p = nullptr; n = 0; return true; }
+        auto *b = (uint8_t *)tt_heap_alloc(sz, false);
         if (!b) return false;
-        p = std::move(b);
+        if (p) tt_heap_free(p);
+        p = b;
         n = sz;
         return true;
     }
     bool copy_from(const void *src, size_t sz)
     {
         if (!alloc(sz)) return false;
-        if (sz) memcpy(p.get(), src, sz);
+        if (sz) memcpy(p, src, sz);
         return true;
     }
     bool peek_from(const void *src, size_t sz, bool *bad_mem)
     {
         *bad_mem = false;
         if (!alloc(sz)) return false;
-        if (sz && !tt_peek_copy(p.get(), src, sz)) { p.reset(); n = 0; *bad_mem = true; return false; }
+        if (sz && !tt_peek_copy(p, src, sz)) { tt_heap_free(p); p = nullptr; n = 0; *bad_mem = true; return false; }
         return true;
     }
 };
@@ -2037,11 +2048,11 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                 if (it == data->tables.end()) {
                     FT_ULong len = 0;
                     if (!FT_Load_Sfnt_Table(data->face, ft_tag, 0, NULL, &len) && len && len <= (FT_ULong)UINT32_MAX) {
-                        uint8_t *buf = (uint8_t *)malloc((size_t)len);
+                        uint8_t *buf = (uint8_t *)tt_heap_alloc((size_t)len, false);
                         if (!buf) {
                             oom = true;
                         } else if (FT_Load_Sfnt_Table(data->face, ft_tag, 0, buf, &len)) {
-                            free(buf);
+                            tt_heap_free(buf);
                         } else {
                             it = data->tables.emplace(tag, FaceData::TableBuf(buf, (UINT32)len)).first;
                         }
@@ -4477,7 +4488,7 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
             DWORD sz = g.GetFontData(dc, 0, 0, NULL, 0);
             if (sz != 0 && sz != 0xFFFFFFFFu && sz <= (DWORD)INT32_MAX) {
                 auto data = tt::try_make_shared<MemBlob>();
-                if (!data || !(data->p = (uint8_t *)malloc(sz))) return E_OUTOFMEMORY;
+                if (!data || !(data->p = (uint8_t *)tt_heap_alloc(sz, false))) return E_OUTOFMEMORY;
                 data->n = sz;
                 if (g.GetFontData(dc, 0, 0, data->p, sz) == sz) {
                     HRESULT fhr = S_OK;
@@ -5625,12 +5636,16 @@ HRESULT dwrite_create_collection_from_descs(std::vector<DWriteFontDesc> descs, I
 namespace tt_dwrite {
 
 struct InMemBuffer {
-    std::unique_ptr<uint8_t[], decltype(&free)> owned_ptr{ nullptr, free };
+    uint8_t *owned_ptr = nullptr;
     UINT32 owned_size = 0;
     const void *ext_ptr = nullptr;
     UINT32 ext_size = 0;
     CallOutPtr<tt::IUnknown> owner;
-    const uint8_t *data() const { return owner ? (const uint8_t *)ext_ptr : owned_ptr.get(); }
+    InMemBuffer() = default;
+    InMemBuffer(const InMemBuffer &) = delete;
+    InMemBuffer &operator=(const InMemBuffer &) = delete;
+    ~InMemBuffer() { if (owned_ptr) tt_heap_free(owned_ptr); }
+    const uint8_t *data() const { return owner ? (const uint8_t *)ext_ptr : owned_ptr; }
     UINT32 size() const { return owner ? ext_size : owned_size; }
 };
 
@@ -5697,10 +5712,10 @@ struct InMemoryFontFileLoader final : tt::Com<InMemoryFontFileLoader, IDWriteInM
             buf->ext_ptr = data;
             buf->ext_size = data_size;
         } else if (data_size) {
-            uint8_t *raw = (uint8_t *)malloc(data_size);
+            uint8_t *raw = (uint8_t *)tt_heap_alloc(data_size, false);
             if (!raw) return E_OUTOFMEMORY;
             memcpy(raw, data, data_size);
-            buf->owned_ptr.reset(raw);
+            buf->owned_ptr = raw;
             buf->owned_size = data_size;
         }
         uint32_t id = 0;
@@ -6037,11 +6052,11 @@ HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const voi
             if (need > UINT32_MAX || need > (uint64_t)SIZE_MAX) return DWRITE_E_FILEFORMAT;
         }
         (void)total_sfnt;
-        uint8_t *dst = (uint8_t *)calloc(1, (size_t)need);
+        uint8_t *dst = (uint8_t *)tt_heap_alloc((size_t)need, true);
         if (!dst) return E_OUTOFMEMORY;
         auto buf = tt::try_make_shared<tt_dwrite::InMemBuffer>();
-        if (!buf) { free(dst); return E_OUTOFMEMORY; }
-        buf->owned_ptr.reset(dst);
+        if (!buf) { tt_heap_free(dst); return E_OUTOFMEMORY; }
+        buf->owned_ptr = dst;
         buf->owned_size = (UINT32)need;
         uint16_t sr = 1, es = 0;
         while ((uint32_t)sr * 2u <= num_tables) { sr *= 2; es++; }

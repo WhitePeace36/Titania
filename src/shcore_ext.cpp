@@ -1618,7 +1618,8 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
 /* ------------------------------------------------------------------ StreamOverRandomAccessStream (for arbitrary guest RAS) */
 struct MemWinRtBuffer final : IBuffer_ {
     std::atomic<LONG> refs{1};
-    std::vector<BYTE> data;
+    BYTE *data = nullptr;
+    uint32_t cap = 0;
     uint32_t len = 0;
 
     struct ByteAccessTearOff final : IBufferByteAccess_ {
@@ -1630,12 +1631,24 @@ struct MemWinRtBuffer final : IBuffer_ {
         HRESULT WINAPI Buffer(BYTE **value) override
         {
             if (!value || !tt_mem_writable(value, sizeof(void *))) return E_POINTER;
-            *value = p->data.empty() ? nullptr : p->data.data();
+            *value = p->data;
             return S_OK;
         }
     } ba{this};
 
-    explicit MemWinRtBuffer(uint32_t cap) : data(cap ? cap : 1, 0) {}
+    MemWinRtBuffer() = default;
+    ~MemWinRtBuffer() { if (data) tt_heap_free(data); }
+    static MemWinRtBuffer *make(uint32_t capacity)
+    {
+        uint32_t alloc_cap = capacity ? capacity : 1u;
+        BYTE *d = (BYTE *)tt_heap_alloc(alloc_cap, true);
+        if (!d) return nullptr;
+        auto *b = new (std::nothrow) MemWinRtBuffer();
+        if (!b) { tt_heap_free(d); return nullptr; }
+        b->data = d;
+        b->cap = alloc_cap;
+        return b;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1662,9 +1675,9 @@ struct MemWinRtBuffer final : IBuffer_ {
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IBuffer }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create(u"Windows.Storage.Streams.Buffer", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
-    HRESULT WINAPI get_Capacity(uint32_t *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = (uint32_t)data.size(); return S_OK; }
+    HRESULT WINAPI get_Capacity(uint32_t *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = cap; return S_OK; }
     HRESULT WINAPI get_Length(uint32_t *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = len; return S_OK; }
-    HRESULT WINAPI put_Length(uint32_t v) override { if (v > data.size()) return E_INVALIDARG; len = v; return S_OK; }
+    HRESULT WINAPI put_Length(uint32_t v) override { if (v > cap) return E_INVALIDARG; len = v; return S_OK; }
 };
 
 struct SyncCompletedWaiter final : IAsyncCompletedHandler_ {
@@ -1799,7 +1812,7 @@ struct StreamOverRas final : tt::LiveCom<StreamOverRas, IStream_> {
         while (total < cb) {
             if (!tt_probe_com_slots(inp, { 6 })) { hr = (HRESULT)0x8000FFFF; break; }
             uint32_t step = (uint32_t)std::min<ULONG>(cb - total, 65536u);
-            auto *buf = new (std::nothrow) MemWinRtBuffer(step);
+            auto *buf = MemWinRtBuffer::make(step);
             if (!buf) { hr = E_OUTOFMEMORY; break; }
             refs.hold(buf);
             IAsyncOpProgBuf_ *op = nullptr;
@@ -1885,10 +1898,10 @@ struct StreamOverRas final : tt::LiveCom<StreamOverRas, IStream_> {
         while (total < cb) {
             if (!tt_probe_com_slots(outp, { 6 })) { hr = (HRESULT)0x8000FFFF; break; }
             uint32_t step = (uint32_t)std::min<ULONG>(cb - total, 65536u);
-            auto *buf = new (std::nothrow) MemWinRtBuffer(step);
+            auto *buf = MemWinRtBuffer::make(step);
             if (!buf) { hr = E_OUTOFMEMORY; break; }
             refs.hold(buf);
-            if (!tt_peek_copy(buf->data.data(), (const BYTE *)pv + total, step)) {
+            if (!tt_peek_copy(buf->data, (const BYTE *)pv + total, step)) {
                 hr = STG_E_INVALIDPOINTER_;
                 refs.undo(buf);
                 break;

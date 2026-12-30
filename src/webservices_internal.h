@@ -1850,12 +1850,40 @@ struct WS_HEAP {
 };
 
 /* ---- Internal Error ---- */
+struct WsErrorString {
+    WCHAR *chars = nullptr;
+    ULONG length = 0;
+    WsErrorString() = default;
+    WsErrorString(const WsErrorString &) = delete;
+    WsErrorString &operator=(const WsErrorString &) = delete;
+    WsErrorString(WsErrorString &&o) noexcept : chars(o.chars), length(o.length) { o.chars = nullptr; o.length = 0; }
+    WsErrorString &operator=(WsErrorString &&o) noexcept {
+        if (this != &o) { if (chars) tt_heap_free(chars); chars = o.chars; length = o.length; o.chars = nullptr; o.length = 0; }
+        return *this;
+    }
+    ~WsErrorString() { if (chars) tt_heap_free(chars); }
+    static bool make(const WCHAR *src, ULONG len, WsErrorString &out) {
+        size_t n = 0, bytes = 0;
+        if (!tt::checked_add((size_t)len, (size_t)1u, &n) ||
+            !tt::checked_mul(n, sizeof(WCHAR), &bytes))
+            return false;
+        WCHAR *p = (WCHAR *)tt_heap_alloc(bytes, false);
+        if (!p) return false;
+        if (len) memcpy(p, src, (size_t)len * sizeof(WCHAR));
+        p[len] = 0;
+        if (out.chars) tt_heap_free(out.chars);
+        out.chars = p;
+        out.length = len;
+        return true;
+    }
+};
+
 struct WS_ERROR {
     uint32_t magic = MAGIC_ERROR;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     HRESULT originalErrorCode = S_OK;
     WORD langId = 0x0409; /* MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US) */
-    std::deque<std::u16string> strings;
+    std::deque<WsErrorString> strings;
     bool hasFault = false;
     WS_FAULT fault{};
     WS_HEAP *faultHeap = nullptr;
