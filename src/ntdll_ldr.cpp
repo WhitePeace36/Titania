@@ -148,20 +148,37 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
     __atomic_add_fetch(&tt_loader::refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
     void *list_head = &ldr->InLoadOrderModuleList;
     void *cur = nullptr;
+    bool oom = false;
     if (tt_peek_ptr(&ldr->InLoadOrderModuleList.Flink, &cur)) {
-        for (int steps = 0; cur && cur != list_head && steps < 4096; steps++) {
+        void *slow = cur;
+        bool adv_slow = false;
+        while (cur && cur != list_head) {
             LDR_DATA_TABLE_ENTRY *d = (LDR_DATA_TABLE_ENTRY *)cur;
             void *next = nullptr, *dll_base = nullptr;
             if (!tt_peek_ptr(&((LIST_ENTRY *)cur)->Flink, &next) || !tt_peek_ptr(&d->DllBase, &dll_base)) break;
             tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : nullptr;
-            if (m && m->ldr == d && !m->builtin && !m->pinned && !m->unloading && m != tt_main_module && m->refcount > 0) { __atomic_add_fetch(&m->refcount, 1, __ATOMIC_SEQ_CST); w->pinned.push_back(m); }
+            bool pin = m && m->ldr == d && !m->builtin && !m->pinned && !m->unloading && m != tt_main_module && m->refcount > 0;
+            if ((pin && !tt::try_vec_grow(w->pinned, w->pinned.size() + 1)) ||
+                !tt::try_vec_grow(w->all, w->all.size() + 1)) {
+                oom = true;
+                break;
+            }
+            if (pin) { __atomic_add_fetch(&m->refcount, 1, __ATOMIC_SEQ_CST); w->pinned.push_back(m); }
             w->all.push_back(d);
             cur = next;
+            if (adv_slow) {
+                void *snext = nullptr;
+                if (!tt_peek_ptr(&((LIST_ENTRY *)slow)->Flink, &snext)) break;
+                slow = snext;
+            }
+            adv_slow = !adv_slow;
+            if (cur && cur == slow) break;
         }
     }
+    auto done = [](void *p) { walk *w = (walk *)p; tt_loader::release_snapshot(w->pinned, w->rel0); delete w; };
+    if (oom) { done(w); return ST_NO_MEMORY; }
     BOOLEAN stop = FALSE;
     NTSTATUS ret = ST_SUCCESS;
-    auto done = [](void *p) { walk *w = (walk *)p; tt_loader::release_snapshot(w->pinned, w->rel0); delete w; };
     {
         tt::UnwindUndo on_unwind(w, done);
         for (LDR_DATA_TABLE_ENTRY *d : w->all) {
@@ -186,6 +203,7 @@ static WINAPI NTSTATUS tt_LdrQueryProcessModuleInformation(void *info, ULONG siz
     if (size && info && !tt_probe_write_range(info, size, &pst)) return pst;
     const ULONG head = sizeof(void *), E = sizeof(RTL_PROCESS_MODULE_INFORMATION_);
     std::vector<RTL_PROCESS_MODULE_INFORMATION_> mods;
+    bool oom = false;
     {
         tt::ScopedLock l(tt_loader_lock);
         uint8_t *peb = tt_current_peb();
@@ -195,8 +213,10 @@ static WINAPI NTSTATUS tt_LdrQueryProcessModuleInformation(void *info, ULONG siz
             void *list_head = &ldr->InLoadOrderModuleList;
             void *cur = nullptr;
             if (tt_peek_ptr(&ldr->InLoadOrderModuleList.Flink, &cur)) {
+                void *slow = cur;
+                bool adv_slow = false;
                 USHORT i = 0;
-                for (int steps = 0; cur && cur != list_head && steps < 4096; steps++, i++) {
+                while (cur && cur != list_head) {
                     LDR_DATA_TABLE_ENTRY *d = (LDR_DATA_TABLE_ENTRY *)cur;
                     void *next = nullptr, *dll_base = nullptr, *name_buf = nullptr;
                     uint32_t img_sz = 0;
@@ -209,7 +229,7 @@ static WINAPI NTSTATUS tt_LdrQueryProcessModuleInformation(void *info, ULONG siz
                     RTL_PROCESS_MODULE_INFORMATION_ m = {};
                     m.MappedBaseAddress = m.ImageBaseAddress = dll_base;
                     m.ImageSize = img_sz;
-                    m.LoadOrderIndex = m.InitOrderIndex = i;
+                    m.LoadOrderIndex = m.InitOrderIndex = i++;
                     m.LoadCount = load_cnt;
                     if (tt_peek_ptr(&d->FullDllName.Buffer, &name_buf) && name_buf) {
                         size_t wlen = 0;
@@ -223,12 +243,21 @@ static WINAPI NTSTATUS tt_LdrQueryProcessModuleInformation(void *info, ULONG siz
                     /* by characters: the second byte of one can be a '\\' (932, 936) */
                     for (const char *c = m.FullPathName; *c; c = tt_cp_next_char(tt_acp, c))
                         if (*c == '\\') m.NameOffset = (USHORT)(c + 1 - m.FullPathName);
+                    if (!tt::try_vec_grow(mods, mods.size() + 1)) { oom = true; break; }
                     mods.push_back(m);
                     cur = next;
+                    if (adv_slow) {
+                        void *snext = nullptr;
+                        if (!tt_peek_ptr(&((LIST_ENTRY *)slow)->Flink, &snext)) break;
+                        slow = snext;
+                    }
+                    adv_slow = !adv_slow;
+                    if (cur && cur == slow) break;
                 }
             }
         }
     }
+    if (oom || mods.size() > ((size_t)UINT32_MAX - head) / E) return ST_NO_MEMORY;
     ULONG need = head + E * (ULONG)mods.size();
     if (ret) *ret = need;
     if (size < need) return ST_INFO_LENGTH_MISMATCH;

@@ -33,6 +33,7 @@ extern "C" { extern __attribute__((visibility("hidden"))) uint8_t tt_syscall_rec
 #include "util/guest_copy.h"
 #include "util/mem_block.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
@@ -5413,13 +5414,14 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
             }
             size_t rem = pending.size();
             if (FILE *f = fopen("/proc/self/maps", "re")) {
-                char line[512];
-                while (rem > 0 && fgets(line, sizeof line, f)) {
+                std::string line;
+                while (rem > 0 && tt_getline_str(f, line)) {
+                    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
                     unsigned long long s, e, off, mino;
                     unsigned maj, min;
                     char perms[8];
                     int npos = 0;
-                    if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu%n", &s, &e, perms, &off, &maj, &min, &mino, &npos) == 7 && mino) {
+                    if (sscanf(line.c_str(), "%llx-%llx %7s %llx %x:%x %llu%n", &s, &e, perms, &off, &maj, &min, &mino, &npos) == 7 && mino) {
                         auto it = std::upper_bound(max_end.begin(), max_end.end(), (uintptr_t)s);
                         size_t k = (size_t)(it - max_end.begin());
                         if (k >= pending.size() || (uintptr_t)pending[k].base >= (uintptr_t)e) continue;
@@ -5433,15 +5435,11 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
                             if ((uintptr_t)s < hi && (uintptr_t)e > lo) {
                                 if (!stat_done) {
                                     stat_done = true;
-                                    const char *path = line + npos;
+                                    const char *path = line.c_str() + npos;
                                     while (*path == ' ' || *path == '\t') path++;
-                                    size_t plen = strlen(path);
-                                    while (plen && (path[plen - 1] == '\n' || path[plen - 1] == '\r')) plen--;
-                                    if (plen > 0 && path[0] == '/' && plen < 512) {
-                                        char pbuf[512];
-                                        memcpy(pbuf, path, plen); pbuf[plen] = '\0';
+                                    if (path[0] == '/') {
                                         struct stat pst;
-                                        if (!stat(pbuf, &pst) && pst.st_ino == (ino_t)mino) {
+                                        if (!stat(path, &pst) && pst.st_ino == (ino_t)mino) {
                                             mdev = pst.st_dev;
                                             approx = false;
                                         }

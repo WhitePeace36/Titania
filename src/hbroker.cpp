@@ -31,6 +31,7 @@
 #include "util/runtime_exe.h"
 #include "util/proc_id.h"
 #include "util/open_eintr.h"
+#include "util/readlink_str.h"
 #include "util/keep_errno.h"
 extern bool tt_vm_page_is_private(const void *va);
 extern int tt_console_current_shm_fd(void);
@@ -1560,8 +1561,8 @@ bool proc_ours()
 {
     int m = __atomic_load_n(&proc_mode, __ATOMIC_RELAXED);
     if (!m) {
-        char buf[64]; ssize_t n = readlink("/proc/self", buf, sizeof buf - 1);
-        m = n > 0 && (buf[n] = 0, strtol(buf, NULL, 10) == getpid()) ? 1 : -1;
+        std::string self;
+        m = tt_readlink_str("/proc/self", self) && strtol(self.c_str(), NULL, 10) == getpid() ? 1 : -1;
         __atomic_store_n(&proc_mode, m, __ATOMIC_RELAXED);
     }
     return m > 0;

@@ -11,6 +11,8 @@
 #include "util/call_refs.h"
 #include "util/guid.h"
 #include "util/ascii.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/sized_read.h"
 #include "util/try_alloc.h"
 #include <stdarg.h>
@@ -109,16 +111,14 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
     std::u16string &short_type = *short_p;
     WCHAR *alloc_type = nullptr;
     if (lpszShortType) {
-        size_t n = 0;
-        if (tt_safe_strnlen(lpszShortType, 2, 256, &n)) short_type.assign((const char16_t *)lpszShortType, n);
+        (void)tt_peek_guest_wstr(lpszShortType, short_type);
     } else if (tt_probe_com_slots(lpOleObj, { 16 }, false)) {
         typedef HRESULT (WINAPI *get_ut_t)(void *, DWORD, WCHAR **);
         HRESULT ut_hr = E_FAIL;
         { tt::AppCall app; ut_hr = ((get_ut_t)ovt[16])(lpOleObj, 2 /* USERCLASSTYPE_SHORT */, &alloc_type); }
         if (ut_hr == S_OK && alloc_type) {
             refs.hold(alloc_type, [](void *p) { tt_CoTaskMemFree(p); });
-            size_t n = 0;
-            if (tt_safe_strnlen(alloc_type, 2, 256, &n)) short_type.assign((const char16_t *)alloc_type, n);
+            (void)tt_peek_guest_wstr(alloc_type, short_type);
         }
     }
     auto free_ut = [&]() { if (alloc_type) { refs.undo(alloc_type); alloc_type = nullptr; } };
@@ -153,18 +153,47 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
     {
         typedef HRESULT (WINAPI *next_t)(void *, ULONG, OLEVERB_ *, ULONG *);
         auto pNext = (next_t)evt[3];
-        for (int guard = 0; guard < 256; guard++) {
-            OLEVERB_ v{};
+        OLEVERB_ *gv = static_cast<OLEVERB_ *>(tt_heap_alloc(sizeof(OLEVERB_), true));
+        if (!gv) {
+            refs.undo(enum_v);
+            free_ut();
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        tt::UnwindUndo gv_undo(gv, tt_heap_free);
+        bool oom = false;
+        for (;;) {
+            memset(gv, 0, sizeof *gv);
             HRESULT nhr = S_FALSE;
-            { tt::AppCall app; nhr = pNext(enum_v, 1, &v, nullptr); }
+            { tt::AppCall app; nhr = pNext(enum_v, 1, gv, nullptr); }
             if (nhr != S_OK) break;
+            OLEVERB_ v{};
+            if (!tt_peek_copy(&v, gv, sizeof v)) break;
             if (v.lVerb >= 0 && (v.grfAttribs & 2u /* OLEVERBATTRIB_ONCONTAINERMENU */) && v.lpszVerbName) {
-                size_t n = 0;
-                if (tt_safe_strnlen(v.lpszVerbName, 2, 256, &n) && n > 0) {
-                    verbs.push_back({ v.lVerb, std::u16string((const char16_t *)v.lpszVerbName, n), v.fuFlags });
+                std::u16string vname;
+                bool name_oom = false;
+                if (tt_peek_guest_wstr(v.lpszVerbName, vname, false, &name_oom) && !vname.empty()) {
+                    if (!tt::try_vec_grow(verbs, verbs.size() + 1)) {
+                        oom = true;
+                        tt_CoTaskMemFree(v.lpszVerbName);
+                        break;
+                    }
+                    verbs.push_back({ v.lVerb, std::move(vname), v.fuFlags });
+                } else if (name_oom) {
+                    oom = true;
+                    tt_CoTaskMemFree(v.lpszVerbName);
+                    break;
                 }
             }
             if (v.lpszVerbName) tt_CoTaskMemFree(v.lpszVerbName);
+        }
+        gv_undo.end();
+        tt_heap_free(gv);
+        if (oom) {
+            refs.undo(enum_v);
+            free_ut();
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
         }
     }
     refs.undo(enum_v);
@@ -217,17 +246,24 @@ static WINAPI BOOL tt_OleUIAddVerbMenuA(void *lpOleObj, LPCSTR lpszShortType, HA
                                         UINT uPos, UINT uIDVerbMin, UINT uIDVerbMax,
                                         BOOL bAddConvert, UINT idConvert, HANDLE *lphMenu)
 {
-    std::vector<WCHAR> wtype;
+    std::u16string wtype;
     LPCWSTR wptr = NULL;
     if (lpszShortType) {
-        size_t n = 0;
-        if (tt_safe_strnlen(lpszShortType, 1, 256, &n)) {
-            int wn = n ? tt_acp_to_utf16(lpszShortType, (int)n, NULL, 0) : 0;
+        std::string atype;
+        bool oom = false;
+        if (tt_peek_guest_astr(lpszShortType, atype, false, &oom)) {
+            int wn = atype.empty() ? 0 : tt_acp_to_utf16(atype.c_str(), (int)atype.size(), NULL, 0);
             if (wn >= 0) {
-                wtype.resize((size_t)wn + 1, 0);
-                if (wn > 0) tt_acp_to_utf16(lpszShortType, (int)n, wtype.data(), wn);
-                wptr = wtype.data();
+                if (!tt::try_str_reset_resize(wtype, (size_t)wn)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                if (wn > 0) tt_acp_to_utf16(atype.c_str(), (int)atype.size(), (WCHAR *)&wtype[0], wn);
+                wptr = (LPCWSTR)wtype.c_str();
             }
+        } else if (oom) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
         }
     }
     return tt_OleUIAddVerbMenuW(lpOleObj, wptr, hMenu, uPos, uIDVerbMin, uIDVerbMax, bAddConvert, idConvert, lphMenu);

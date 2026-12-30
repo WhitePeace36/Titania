@@ -13,6 +13,7 @@
 #include "util/guest_copy.h"
 #include "util/keep_errno.h"
 #include "util/open_eintr.h"
+#include "util/readlink_str.h"
 #include "util/volume.h"
 #include <sys/mman.h>
 #include <atomic>
@@ -161,24 +162,6 @@ NTSTATUS errno_status(int e)
     default: return ST_INVALID_PARAMETER_;
     }
 }
-bool readlink_alloc(int dirfd, const char *path, std::unique_ptr<char[]> &out, ssize_t *len_out, int *err_out = nullptr)
-{
-    size_t cap = 512;
-    for (;;) {
-        std::unique_ptr<char[]> buf(new (std::nothrow) char[cap]);
-        if (!buf) { if (err_out) *err_out = ENOMEM; return false; }
-        ssize_t n = readlinkat(dirfd, path, buf.get(), cap);
-        if (n < 0) { if (err_out) *err_out = errno; return false; }
-        if ((size_t)n < cap) {
-            buf[n] = '\0';
-            out = std::move(buf);
-            if (len_out) *len_out = n;
-            return true;
-        }
-        if (cap > SIZE_MAX / 2) { if (err_out) *err_out = ENAMETOOLONG; return false; }
-        cap *= 2;
-    }
-}
 inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
 inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
 inline void wr16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
@@ -267,11 +250,10 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
     }
     if (o->u.file.link != TT_FILE_LINK) return ST_NOT_REPARSE;
     if (outl < 28) return ST_TOO_SMALL;   /* under sizeof(REPARSE_GUID_DATA_BUFFER) (Win11: < 28 bytes is too small) */
-    std::unique_ptr<char[]> tbuf;
-    ssize_t n = 0; int rerr = 0;
-    if (!readlink_alloc(o->u.file.fd, "", tbuf, &n, &rerr)) return errno_status(rerr);
-    if (n == 0) return ST_NOT_REPARSE;
-    char *t = tbuf.get();
+    std::string tbuf;
+    if (!tt_readlinkat_str(o->u.file.fd, "", tbuf)) return errno_status(errno);
+    if (tbuf.empty()) return ST_NOT_REPARSE;
+    char *t = tbuf.data();
     bool junction = tt_file_link_tag(o) == TAG_MOUNT_POINT;
     std::u16string print, sub;
     ULONG flags = 0;
@@ -575,14 +557,13 @@ NTSTATUS delete_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
     bool dir = (tt_file_link_stat(o, nullptr) & 0x10) != 0;
     if (dir) {   /* the link goes, an empty directory takes its name (rename cannot put a directory over a link; Linux has no
                   * inode-checked unlink, so a name swapped in after tt_handle_name's check would go: a short window) */
-        std::unique_ptr<char[]> tbuf;
-        ssize_t n = 0; int rerr = 0;
-        if (!readlink_alloc(o->u.file.fd, "", tbuf, &n, &rerr)) return errno_status(rerr);
-        if (n == 0) return ST_NOT_REPARSE;
+        std::string tbuf;
+        if (!tt_readlinkat_str(o->u.file.fd, "", tbuf)) return errno_status(errno);
+        if (tbuf.empty()) return ST_NOT_REPARSE;
         if (unlink(path.c_str())) return errno_status(errno);
         raw_reparse_del(ls.st_dev, ls.st_ino);
         tt_link_mark_drop(path.c_str(), &ls);
-        if (mkdir(path.c_str(), 0755)) { int e = errno; if (symlink(tbuf.get(), path.c_str())) {} return errno_status(e); }   /* the link back */
+        if (mkdir(path.c_str(), 0755)) { int e = errno; if (symlink(tbuf.c_str(), path.c_str())) {} return errno_status(e); }   /* the link back */
         (void)tt_sync_parent_dir(path.c_str());
         return rebind(o, path, (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)), false, true);
     }
@@ -889,11 +870,10 @@ bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out)
 bool tt_reparse_bad_target_status(const char *unix_path, NTSTATUS *st_out)
 {
     if (!unix_path) return false;
-    std::unique_ptr<char[]> t;
-    ssize_t n = 0;
-    if (!readlink_alloc(AT_FDCWD, unix_path, t, &n) || n <= 0) return false;
-    if (!strncmp(t.get(), ".tt-nt-bad/", 11) && n >= 19) {
-        unsigned long v = strtoul(t.get() + 11, nullptr, 16);
+    std::string t;
+    if (!tt_readlink_str(unix_path, t) || t.empty()) return false;
+    if (!t.compare(0, 11, ".tt-nt-bad/") && t.size() >= 19) {
+        unsigned long v = strtoul(t.c_str() + 11, nullptr, 16);
         if (st_out) *st_out = (NTSTATUS)v;
         return true;
     }
@@ -903,10 +883,9 @@ bool tt_reparse_bad_target_status(const char *unix_path, NTSTATUS *st_out)
 bool tt_reparse_dev_target(const char *unix_path, std::string &dev_out)
 {
     if (!unix_path) return false;
-    std::unique_ptr<char[]> t;
-    ssize_t n = 0;
-    if (!readlink_alloc(AT_FDCWD, unix_path, t, &n) || n <= 11 || strncmp(t.get(), ".tt-nt-dev/", 11) != 0) return false;
-    dev_out.assign(t.get() + 11);
+    std::string t;
+    if (!tt_readlink_str(unix_path, t) || t.size() <= 11 || t.compare(0, 11, ".tt-nt-dev/") != 0) return false;
+    dev_out.assign(t.c_str() + 11);
     return true;
 }
 

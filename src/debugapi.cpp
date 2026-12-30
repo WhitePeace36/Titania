@@ -1600,6 +1600,7 @@ target *find_target_locked(debug_object *d, DWORD pid)
 }
 target *add_target_locked(debug_object *d, DWORD pid, int fd, HANDLE hproc, bool only_this = false)
 {
+    if (!tt::try_vec_grow(d->t, d->t.size() + 1)) return NULL;
     target *t = new (std::nothrow) target();
     if (!t) return NULL;
     t->pid = pid; t->fd = fd; t->hproc = hproc; t->only_this = only_this;
@@ -1616,10 +1617,9 @@ target *add_target_locked(debug_object *d, DWORD pid, int fd, HANDLE hproc, bool
  * real port: never what the debuggee merely names (bug: any pid was taken, and the debugger then acted on an unrelated
  * process with its own rights; review 157 M2). The process has said on its port who created it: it is not asked, that took as
  * long as it liked, and the events of all others waited (DB-1). */
-#define MAX_TARGETS 256
 bool child_ok_locked(debug_object *d, target *t, DWORD pid, int fd)
 {
-    if (t->only_this || !pid || pid == (DWORD)getpid() || find_target_locked(d, pid) || d->t.size() >= MAX_TARGETS) return false;
+    if (t->only_this || !pid || pid == (DWORD)getpid() || find_target_locked(d, pid)) return false;
     int v = 0; socklen_t l = sizeof v;
     if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &l) || v != AF_UNIX) return false;
     l = sizeof v;

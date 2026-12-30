@@ -19,6 +19,7 @@
 #include "util/peek_len.h"
 #include "util/poll_eintr.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 #include "util/random.h"
 #include "util/str_conv.h"
 #include "util/sized_read.h"
@@ -1857,16 +1858,17 @@ std::vector<std::string> resolv_search_list()
     std::vector<std::string> out;
     FILE *f = fopen("/etc/resolv.conf", "re");
     if (!f) return out;
-    char line[512];
-    while (fgets(line, sizeof line, f)) {
-        char *h = strchr(line, '#'); if (h) *h = 0;
-        char *sc = strchr(line, ';'); if (sc) *sc = 0;
-        char *save = nullptr, *kw = strtok_r(line, " \t\r\n", &save);
+    std::string line;
+    while (tt_getline_str(f, line)) {
+        size_t cut = line.find_first_of("#;");
+        if (cut != std::string::npos) line.resize(cut);
+        char *save = nullptr, *kw = strtok_r(line.data(), " \t\r\n", &save);
         if (!kw) continue;
         if (!strcmp(kw, "search") || !strcmp(kw, "domain")) {
             out.clear();   /* last search/domain directive wins per resolv.conf(5) */
             for (char *tok; (tok = strtok_r(nullptr, " \t\r\n", &save)); ) {
-                if (out.size() < 64) out.emplace_back(tok);
+                if (!tt::try_vec_grow(out, out.size() + 1)) break;
+                out.emplace_back(tok);
                 if (!strcmp(kw, "domain")) break;
             }
         }
@@ -5753,13 +5755,13 @@ bool name_in_hosts_file(const std::string &canon_name)
 {
     FILE *f = fopen("/etc/hosts", "re");
     if (!f) return false;
-    char line[1024];
+    std::string line;
     bool found = false;
-    while (!found && fgets(line, sizeof line, f)) {
-        char *h = strchr(line, '#');
-        if (h) *h = 0;
+    while (!found && tt_getline_str(f, line)) {
+        size_t h = line.find('#');
+        if (h != std::string::npos) line.resize(h);
         char *save = nullptr;
-        if (!strtok_r(line, " \t\r\n", &save)) continue;
+        if (!strtok_r(line.data(), " \t\r\n", &save)) continue;
         for (char *tok; (tok = strtok_r(nullptr, " \t\r\n", &save)); ) {
             if (canon_dns_name(tok) == canon_name) { found = true; break; }
         }
@@ -9249,8 +9251,8 @@ static WINAPI BOOL tt_HostsFile_ReadLine(HostsFileCtx_ *ctx)
     }
     pthread_mutex_unlock(&g_dns26_mu);
     if (!e) return FALSE;
-    char line[512];
-    BOOL ok = fgets(line, sizeof line, e->fp) != nullptr ? TRUE : FALSE;
+    std::string line;
+    BOOL ok = tt_getline_str(e->fp, line) ? TRUE : FALSE;
     hosts_entry_release(e);
     return ok;
 }

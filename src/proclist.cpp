@@ -732,17 +732,12 @@ static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out, int *err)
     tt::KeepErrno keep_errno;
     std::string d = proc_dir();
     if (d.empty()) return false;
-    int fd = tt_open_eintr((d + "/" + entry_name(pid, tt_pidns_id(), start)).c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) { if (err) *err = errno; return false; }
-    struct stat st;
+    std::string path = d + "/" + entry_name(pid, tt_pidns_id(), start);
     std::string data;
-    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < (1 << 20)) {
-        data.resize((size_t)st.st_size);
-        ssize_t n;
-        do { n = read(fd, data.data(), data.size()); } while (n < 0 && errno == EINTR);
-        data.resize(n > 0 ? (size_t)n : 0);
+    if (!tt_read_regular_file_buf(path.c_str(), data, SIZE_MAX, true)) {
+        if (err) *err = errno;
+        return false;
     }
-    close(fd);
     out = tt_procinfo{ pid, 0, "", "" };
     for (size_t at = 0; at < data.size(); ) {
         size_t nl = data.find('\n', at), eq = data.find('=', at);

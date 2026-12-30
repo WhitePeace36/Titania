@@ -67,12 +67,11 @@ std::string read_line(const std::string &abs)
 {
     tt::KeepErrno ke;
     std::string p = fp_root() + abs;
-    char buf[512] = "";
     FILE *f = fopen(p.c_str(), "re");
     if (!f) return "";
-    if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
+    std::string s;
+    (void)tt_getline_str(f, s);
     fclose(f);
-    std::string s(buf);
     while (!s.empty() && (s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
     size_t i = 0; while (i < s.size() && s[i] == ' ') i++;
     return s.substr(i);
@@ -179,8 +178,8 @@ static std::string disk_serial(const std::string &n, udev_file *udev)
             std::string p = fp_root() + "/run/udev/data/b" + dev;
             *udev = { p, version_of(p) };
             if (FILE *f = fopen(p.c_str(), "re")) {
-                char line[512];
-                while (fgets(line, sizeof line, f)) if (!strncmp(line, "E:ID_SERIAL_SHORT=", 18)) { s = trim(line + 18); break; }
+                std::string line;
+                while (tt_getline_str(f, line)) if (!line.compare(0, 18, "E:ID_SERIAL_SHORT=")) { s = trim(line.c_str() + 18); break; }
                 fclose(f);
             }
         }
@@ -224,23 +223,35 @@ static std::string disk_of_block(std::string name, int depth)
  * (`fake`: TITANIA_FP_ROOT's, for the tests) */
 static bool mount_of(const std::string &target, std::string *src, std::string *type, bool fake)
 {
-    struct mbuf { char line[4096]; char mp[2048]; char s[1024]; };
-    tt::Malloc<mbuf> mb_own((mbuf *)malloc(sizeof(mbuf)));
-    if (!mb_own) return false;
-    mbuf *mb = mb_own.get();
     FILE *f = fopen(fake ? host_path("/proc/self/mountinfo").c_str() : "/proc/self/mountinfo", "re");
     if (!f) return false;
-    std::string best_mp; bool found = false;
-    while (fgets(mb->line, sizeof mb->line, f)) {
-        std::string l(mb->line);
+    auto nth_field = [](const std::string &s, size_t start, size_t end, int idx, std::string &out) -> bool {
+        size_t p = start;
+        for (int k = 0; k <= idx; k++) {
+            while (p < end && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n')) p++;
+            size_t b = p;
+            while (p < end && s[p] != ' ' && s[p] != '\t' && s[p] != '\r' && s[p] != '\n') p++;
+            if (b == p) return false;
+            if (k == idx) {
+                if (!tt::try_str_reset_resize(out, p - b)) return false;
+                memcpy(&out[0], s.data() + b, p - b);
+                return true;
+            }
+        }
+        return false;
+    };
+    std::string best_mp, l, mp_raw, fstype, src_raw;
+    bool found = false;
+    while (tt_getline_str(f, l)) {
         size_t sep = l.find(" - ");
         if (sep == std::string::npos) continue;
-        char fstype[64] = "";
-        mb->mp[0] = mb->s[0] = 0;
-        if (sscanf(l.c_str(), "%*s %*s %*s %*s %2047s", mb->mp) != 1 || sscanf(l.c_str() + sep + 3, "%63s %1023s", fstype, mb->s) != 2) continue;
-        std::string m = mi_unescape(mb->mp);
+        if (!nth_field(l, 0, sep, 4, mp_raw) ||
+            !nth_field(l, sep + 3, l.size(), 0, fstype) ||
+            !nth_field(l, sep + 3, l.size(), 1, src_raw))
+            continue;
+        std::string m = mi_unescape(mp_raw);
         bool under = m == "/" || target == m || (!target.compare(0, m.size(), m) && target[m.size()] == '/');
-        if (under && m.size() >= best_mp.size()) { best_mp = m; *src = mi_unescape(mb->s); *type = fstype; found = true; }
+        if (under && m.size() >= best_mp.size()) { best_mp = m; *src = mi_unescape(src_raw); *type = fstype; found = true; }
     }
     fclose(f);
     return found;
@@ -671,8 +682,8 @@ static bool fs_uuid(dev_t dev, std::string *out)
     }
     char p[64]; snprintf(p, sizeof p, "/run/udev/data/b%u:%u", major(dev), minor(dev));
     if (FILE *f = fopen(host_path(p).c_str(), "re")) {
-        char line[512]; bool found = false;
-        while (fgets(line, sizeof line, f)) if (!strncmp(line, "E:ID_FS_UUID=", 13)) { *out = trim(line + 13); found = !out->empty(); break; }
+        std::string line; bool found = false;
+        while (tt_getline_str(f, line)) if (!line.compare(0, 13, "E:ID_FS_UUID=")) { *out = trim(line.c_str() + 13); found = !out->empty(); break; }
         fclose(f);
         if (found) return true;
     }

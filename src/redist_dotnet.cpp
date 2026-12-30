@@ -324,9 +324,9 @@ int apphost_kind(const uint8_t *base, const std::string &path, std::string &rc)
             memcpy(&rc_off, h + loc, 8);
             memcpy(&rc_size, h + loc + 8, 8);
             /* rc_off + rc_size could overflow (review 135 F4) */
-            if (rc_off > 0 && rc_size > 0 && rc_size <= (1 << 20) && rc_off <= st.st_size - rc_size) {
-                rc.resize((size_t)rc_size);
-                if (pread_all(fd, rc.data(), rc.size(), rc_off) == (int64_t)rc.size()) kind = 2;
+            if (rc_off > 0 && rc_size > 0 && rc_size <= st.st_size && rc_off <= st.st_size - rc_size &&
+                (uint64_t)rc_size <= rc.max_size() && tt::try_str_reset_resize(rc, (size_t)rc_size)) {
+                if (pread_all(fd, &rc[0], rc.size(), rc_off) == (int64_t)rc.size()) kind = 2;
                 else rc.clear();
             }
         }

@@ -10085,6 +10085,7 @@ run "test_h51_p1_perf6_uni8_1440 (Bug Hunt 51 H51-PRF-06 XMM6-15 spill eliminati
 run "test_h51_p1_abi3_uni9_caps_1440 (Bug Hunt 51 H51-ABI-03/UNI-07/COM-07/TimedText/UNI-09 caps & staging across 14 files)" "TEST_H51_P1_ABI3_UNI9_CAPS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p1_abi3_uni9_caps_1440.exe
 run "test_h51_p0_mfattr_sibs_1440 (Bug Hunt 51 P0 H51-UNI-02 mf_attr ComBoxNode/ComBoxPin + #3703 storage/mf_ext siblings + H51-UNI-06/07/08/09 + H50-UNI-04 msxml_http)" "TEST_H51_P0_MFATTR_SIBS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p0_mfattr_sibs_1440.exe
 run "test_h51_p1_com9_av11_uni8_1440 (Bug Hunt 51 Tail: H51-COM-09/10, H51-AV-10/11, H51-UNI-07/08, H50-UNI-03/04)" "TEST_H51_P1_COM9_AV11_UNI8_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p1_com9_av11_uni8_1440.exe
+run "test_h52_p1_uni4_5_1440 (Bug Hunt 52 P1 H52-UNI-04 uncapped bounds + H52-UNI-05 tt_getline_str/tt_readlink_str/tt_ftruncate_eintr)" "TEST_H52_P1_UNI4_5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h52_p1_uni4_5_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

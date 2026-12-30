@@ -1628,8 +1628,9 @@ static bool safe_cab_relpath(const std::string &name)
 static FILELIST_ *flist_find(FILELIST_ *head, const char *name)
 {
     size_t name_len = strlen(name);
-    int guard = 0;
-    for (FILELIST_ *cur = head; cur && guard < 65536; guard++) {
+    FILELIST_ *slow = head;
+    bool adv_slow = false;
+    for (FILELIST_ *cur = head; cur; ) {
         FILELIST_ node{};
         if (!tt_peek_copy(&node, cur, sizeof node)) break;
         if (node.FileName) {
@@ -1639,6 +1640,13 @@ static FILELIST_ *flist_find(FILELIST_ *head, const char *name)
                 return cur;
         }
         cur = node.next;
+        if (adv_slow) {
+            FILELIST_ snode{};
+            if (!tt_peek_copy(&snode, slow, sizeof snode)) break;
+            slow = snode.next;
+        }
+        adv_slow = !adv_slow;
+        if (cur && cur == slow) break;
     }
     return nullptr;
 }
@@ -1914,16 +1922,47 @@ static WINAPI void tt_DeleteExtractedFiles(SESSION_ *ps)
     if (!ps || !tt_mem_writable(ps, sizeof(SESSION_))) return;
     std::string dst_win(ps->Destination, strnlen(ps->Destination, sizeof(ps->Destination)));
     FILELIST_ *cur = ps->FileList;
-    int guard = 0;
-    while (cur && guard < 65536) {
-        if (!tt_mem_readable(cur, sizeof(FILELIST_))) break;
-        FILELIST_ *next = cur->next;
-        BOOL was_extracted = !cur->DoExtract;
-        if (cur->FileName) {
+    /* Detect any cycle via Floyd before freeing nodes (avoids UAF on tortoise pointer). */
+    auto peek_next = [](FILELIST_ *p, FILELIST_ **out) -> bool {
+        FILELIST_ n{};
+        if (!p || !tt_peek_copy(&n, p, sizeof n)) return false;
+        *out = n.next;
+        return true;
+    };
+    FILELIST_ *stop_after = nullptr;
+    {
+        FILELIST_ *slow = cur, *fast = cur;
+        while (fast) {
+            FILELIST_ *f1 = nullptr, *f2 = nullptr, *s1 = nullptr;
+            if (!peek_next(fast, &f1) || !f1 || !peek_next(f1, &f2)) break;
+            if (!peek_next(slow, &s1)) break;
+            slow = s1;
+            fast = f2;
+            if (slow == fast) {
+                slow = cur;
+                while (slow != fast) {
+                    if (!peek_next(slow, &s1) || !peek_next(fast, &f1)) break;
+                    slow = s1;
+                    fast = f1;
+                }
+                if (slow == fast) {
+                    FILELIST_ *tail = slow, *tn = nullptr;
+                    while (peek_next(tail, &tn) && tn != slow) tail = tn;
+                    stop_after = tail;
+                }
+                break;
+            }
+        }
+    }
+    while (cur) {
+        FILELIST_ node{};
+        if (!tt_peek_copy(&node, cur, sizeof node)) break;
+        FILELIST_ *next = node.next;
+        BOOL was_extracted = !node.DoExtract;
+        if (node.FileName) {
             if (was_extracted) {
-                size_t len = 0;
-                if (tt_safe_strnlen(cur->FileName, 1, 1024, &len) && len > 0 && len < 1024) {
-                    std::string rel(cur->FileName, len);
+                std::string rel;
+                if (tt_peek_guest_astr(node.FileName, rel) && !rel.empty()) {
                     if (safe_cab_relpath(rel)) {
                         std::string full_win = dst_win;
                         if (!full_win.empty() && full_win.back() != '\\' && full_win.back() != '/')
@@ -1938,11 +1977,12 @@ static WINAPI void tt_DeleteExtractedFiles(SESSION_ *ps)
                     }
                 }
             }
-            tt_heap_free(cur->FileName);
+            tt_heap_free(node.FileName);
         }
+        bool done = (cur == stop_after);
         tt_heap_free(cur);
+        if (done) break;
         cur = next;
-        guard++;
     }
     ps->FileList = nullptr;
     ps->FileCount = 0;

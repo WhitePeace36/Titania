@@ -444,11 +444,18 @@ static void ci_events_locked(CiDirCache &c)
                     continue;
                 }
                 if (!(ev->mask & (IN_CREATE | IN_MOVED_TO))) { lw->second.dirty = true; continue; }
-                std::string name(ev->name);
-                if (name.ends_with('.') || name.ends_with(' ') || lw->second.added.size() >= 4096) {
+                size_t nlen = strlen(ev->name);
+                if ((nlen && (ev->name[nlen - 1] == '.' || ev->name[nlen - 1] == ' ')) ||
+                    !tt::try_vec_grow(lw->second.added, lw->second.added.size() + 1)) {
                     lw->second.dirty = true;
                     continue;
                 }
+                std::string name;
+                if (!tt::try_str_reserve(name, nlen)) {
+                    lw->second.dirty = true;
+                    continue;
+                }
+                name.assign(ev->name, nlen);
                 lw->second.added.push_back(std::move(name));
                 continue;
             }

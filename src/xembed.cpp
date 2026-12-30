@@ -704,7 +704,7 @@ int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4])
         if (fd3 >= 0 && tt_fd_fill(fd3, 16 * 16 * 4) &&
             fcntl(fd3, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0 && try_case(16, 16, fd3)) {
             c.bufs[0].px[0] = 0x11223344u;
-            if (c.bufs[0].live && ftruncate(c.bufs[0].fd, 0) < 0 && errno == EPERM) mask |= 8;
+            if (c.bufs[0].live && tt_ftruncate_eintr(c.bufs[0].fd, 0) < 0 && errno == EPERM) mask |= 8;
         }
         if (fd3 >= 0) close(fd3);
         if (c.bufs[0].live) free_buf(&c, c.bufs[0]);
@@ -793,7 +793,7 @@ int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4])
                 munmap(p, 40 * 30 * 4);
                 tt_xp_msg pr = {}; pr.op = XP_PRESENT; pr.id = 1; pr.w = 40; pr.h = 30;
                 send(s, &pr, sizeof pr, MSG_NOSIGNAL);
-                if (ftruncate(fd, 0) == 0) ret = -2;   /* sealed against shrinking */
+                if (tt_ftruncate_eintr(fd, 0) == 0) ret = -2;   /* sealed against shrinking */
             }
             close(fd);
             drain(s, 300, 0, NULL);

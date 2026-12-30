@@ -510,7 +510,7 @@ uint32_t pad_ks_bits(const XINPUT_GAMEPAD &g)
 void push_key(int slot, WORD vk, bool down)
 {
     auto &q = xi.keyq[slot];
-    if (q.size() >= 64) q.pop_front();
+    if (!tt::try_deque_push_ok(q)) return;
     q.push_back({ vk, 0, (WORD)(down ? 1 : 2), (BYTE)slot, 0 });
 }
 

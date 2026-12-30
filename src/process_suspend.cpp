@@ -23,6 +23,7 @@
 #include "util/vdso.h"
 #include "util/win_id.h"
 #include "util/open_eintr.h"
+#include "util/readlink_str.h"
 #include <spawn.h>
 #include <sys/random.h>
 #include <sys/wait.h>
@@ -3472,10 +3473,10 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         FILE *f = fopen("/proc/self/maps", "re");
         if (!f) return 0;
         uintptr_t hole = 0;
-        char line[512];
-        while (fgets(line, sizeof line, f)) {
+        std::string line;
+        while (tt_getline_str(f, line)) {
             char *end = NULL;
-            uintptr_t lo = strtoul(line, &end, 16);
+            uintptr_t lo = strtoul(line.c_str(), &end, 16);
             uintptr_t hi = (end && *end == '-') ? strtoul(end + 1, &end, 16) : 0;
             while (end && *end == ' ') end++;
             uintptr_t start = lo > (lim + 1) ? lo : (lim + 1);

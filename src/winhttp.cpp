@@ -39,6 +39,7 @@ int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, 
 #include "util/unwind_undo.h"
 #include "util/box_vec.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 #include "crypt_int.h"
 #include "util/tls_certs.h"
 #include "nt_io.h"
@@ -3813,9 +3814,9 @@ static bool detect_wpad_dns_a(std::string &url_out, tt::TryBuf *body_out)
     {
         tt::KeepErrno ke;
         if (FILE *f = fopen("/etc/resolv.conf", "re")) {
-            char line[512];
-            while (fgets(line, sizeof line, f)) {
-                const char *p = line;
+            std::string line;
+            while (tt_getline_str(f, line)) {
+                const char *p = line.c_str();
                 while (*p == ' ' || *p == '\t') p++;
                 if (!strncmp(p, "search", 6) && (p[6] == ' ' || p[6] == '\t')) p += 6;
                 else if (!strncmp(p, "domain", 6) && (p[6] == ' ' || p[6] == '\t')) p += 6;

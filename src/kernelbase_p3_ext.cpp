@@ -462,7 +462,7 @@ static WINAPI BOOL tt_QueryVirtualMemoryInformation(HANDLE process, const void *
 
     SIZE_T total_size = 0, commit_size = 0;
     uintptr_t cur = (uintptr_t)mbi->AllocationBase;
-    for (int guard = 0; guard < 4096; guard++) {
+    for (;;) {
         memset(sub.get(), 0, sizeof(*sub.get()));
         if (!pVQ(process, (const void *)cur, sub.get(), sizeof(*sub.get()))) break;
         if (sub->State == 0x10000u || sub->AllocationBase != mbi->AllocationBase || !sub->RegionSize) break;

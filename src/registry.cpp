@@ -39,6 +39,7 @@
 #include "util/guest_copy.h"
 #include "util/mb_tail.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 #include "util/display_guid.h"
 #include "util/gpu_name.h"
 #include "util/fd_io.h"
@@ -3232,15 +3233,7 @@ void seed_zone(Key *m, Key *tk)
     if (is_service_host() && has(tzk, u"TimeZoneKeyName") && has(tzk, u"ActiveTimeBias")) return;
     std::string src = env_source({ "TZ" });
     std::string zone;
-    for (size_t cap = 512;;) {
-        if (!tt::try_str_reserve(zone, cap)) { zone.clear(); break; }
-        zone.resize(cap);
-        ssize_t zl = readlink("/etc/localtime", &zone[0], cap);
-        if (zl < 0) { zone.clear(); break; }
-        if ((size_t)zl < cap) { zone.resize((size_t)zl); break; }
-        if (cap > SIZE_MAX / 2u) { zone.clear(); break; }
-        cap *= 2u;
-    }
+    tt_readlink_str("/etc/localtime", zone);
     struct stat st = {};
     if (stat("/etc/localtime", &st)) st = {};
     time_t now = time(nullptr); struct tm tm; localtime_r(&now, &tm);

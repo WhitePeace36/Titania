@@ -157,14 +157,14 @@ struct LogFile {
         do { fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
         if (fd < 0) { err = (errno == ENOENT || errno == ENOTDIR) ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED; return false; }
         struct stat st;
-        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30)) {
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > UINT32_MAX) {
             close();
             err = ERROR_ACCESS_DENIED;
             return false;
         }
         if (tt_flock_lock_ns_for(fd, LOCK_SH, 1000) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
         locked = true;
-        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30) ||
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > UINT32_MAX ||
             st.st_size < (off_t)(sizeof(ELFHDR) + sizeof(ELFEOF)) ||
             !pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) {
             close();
@@ -183,10 +183,10 @@ struct LogFile {
                 do { fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
                 if (fd >= 0) {
                     struct stat st, ps;
-                    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30)) { close(); err = ERROR_ACCESS_DENIED; return false; }
+                    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > UINT32_MAX) { close(); err = ERROR_ACCESS_DENIED; return false; }
                     if (tt_flock_lock_ns_for(fd, LOCK_SH, 1000) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
                     locked = true;
-                    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30) ||
+                    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > UINT32_MAX ||
                         lstat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
                     if (st.st_size > 0) {
                         if (!pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
@@ -201,10 +201,10 @@ struct LogFile {
             do { fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, 0600); } while (fd < 0 && errno == EINTR);
             if (fd < 0) { err = ERROR_ACCESS_DENIED; return false; }
             struct stat st, ps;
-            if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30)) { close(); err = ERROR_ACCESS_DENIED; return false; }
+            if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > UINT32_MAX) { close(); err = ERROR_ACCESS_DENIED; return false; }
             if (tt_flock_lock_ns_for(fd, LOCK_EX, 1000) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
             locked = true;
-            if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30) ||
+            if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > UINT32_MAX ||
                 lstat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }   /* put aside meanwhile: the new one */
             if (st.st_size == 0) {
                 ELFHDR init_h = { 48, LFLE, 1, 1, 48, 48, 1, 1, 0, 0, 0, 48 };   /* new: the first record will be number 1 */
@@ -248,7 +248,7 @@ struct LogFile {
                  * appended, cleared or put the file aside meanwhile, so the header is read again */
                 if (tt_flock_lock_ns_for(fd, LOCK_SH, 1000) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
                 tt_nosuspend_leave();
-                if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30) ||
+                if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > UINT32_MAX ||
                     lstat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
                 if (!pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
             }

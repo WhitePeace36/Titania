@@ -28,6 +28,7 @@
 #include "util/clock_sync.h"
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 #include <climits>
 #include <fcntl.h>
 #include <linux/ethtool.h>
@@ -270,11 +271,12 @@ std::vector<sockaddr_storage> tt_net::dns_servers()
     std::vector<sockaddr_storage> out;
     FILE *f = fopen("/etc/resolv.conf", "re");
     if (!f) return out;
-    char line[256];
-    while (fgets(line, sizeof line, f)) {
-        if (char *c = strpbrk(line, "#;")) *c = 0;
+    std::string line;
+    while (tt_getline_str(f, line)) {
+        size_t c = line.find_first_of("#;");
+        if (c != std::string::npos) line.resize(c);
         char addr[64];
-        if (sscanf(line, " nameserver %63s", addr) != 1) continue;
+        if (sscanf(line.c_str(), " nameserver %63s", addr) != 1) continue;
         sockaddr_storage s = {};
         if (inet_pton(AF_INET, addr, &((sockaddr_in *)&s)->sin_addr) == 1) s.ss_family = AF_INET;
         else {
@@ -296,6 +298,7 @@ std::vector<sockaddr_storage> tt_net::dns_servers()
                 s6->sin6_scope_id = scope;
             } else continue;
         }
+        if (!tt::try_vec_grow(out, out.size() + 1)) break;
         out.push_back(s);
     }
     fclose(f);
@@ -2200,14 +2203,13 @@ size_t socket_inodes(DWORD pid, std::vector<std::pair<unsigned long, DWORD>> &ou
     DIR *fd = opendir(path);
     if (!fd) return 0;
     size_t count = 0;
+    std::string target;
     while (dirent *x = readdir(fd)) {
-        char t[64];
-        ssize_t n = readlinkat(dirfd(fd), x->d_name, t, sizeof t - 1);
         count++;
-        if (n <= 8 || strncmp(t, "socket:[", 8)) continue;
-        t[n] = 0;
+        if (!tt_readlinkat_str(dirfd(fd), x->d_name, target)) continue;
+        if (target.size() <= 8 || target.compare(0, 8, "socket:[") != 0) continue;
         if (!tt::try_vec_grow(out, out.size() + 1)) break;
-        out.push_back({ strtoul(t + 8, nullptr, 10), pid });
+        out.push_back({ strtoul(target.c_str() + 8, nullptr, 10), pid });
     }
     closedir(fd);
     return count;
