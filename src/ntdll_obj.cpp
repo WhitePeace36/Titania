@@ -2346,9 +2346,9 @@ static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer
     ULONG used_count = 0, used_size = hdr_sz;
     bool more = false;
     for (size_t i = index; i < ents.size(); i++) {
-        ULONG entry_sz = hdr_sz + (ULONG)(ents[i].name.size() * 2) + 2 + (ULONG)(ents[i].type.size() * 2) + 2;
-        if (used_size + entry_sz > length) { more = true; break; }
-        used_size += entry_sz;
+        size_t entry_sz = (size_t)hdr_sz + ents[i].name.size() * 2 + 2 + ents[i].type.size() * 2 + 2;
+        if (used_size > length || entry_sz > (size_t)(length - used_size)) { more = true; break; }
+        used_size += (ULONG)entry_sz;
         used_count++;
     }
     if (used_count == 0 && more) {
@@ -3320,12 +3320,12 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
                 __atomic_store_n(&e->done, 1, __ATOMIC_SEQ_CST);
                 if (!peer) keyed_wake_non_teb_slow(&e->done);
                 if (u) u->end();
-                delete me;
                 keyed_bucket_unlock(b);
                 if (peer) {
                     wake_keyed_thread(peer);
                     keyed_nosuspend_leave();
                 }
+                delete me;
                 if (o) keyed_oref_drop_unguard(o, *o_undo);
                 return true;
             }
@@ -3368,20 +3368,17 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
         return res;
     }
     tt_undo_left_below();
-    tt::UnwindUndo undo(nullptr, keyed_undo, /*at_end=*/true);
-    tt_nosuspend_enter();
     keyed_entry *me = new (std::nothrow) keyed_entry{ nullptr, nullptr, nullptr, key, me_t, release, 0, me_t->serial };
-    if (me) undo.held(me);
-    keyed_nosuspend_leave();
     if (!me) { if (o) keyed_oref_drop_unguard(o, *o_undo); return ST_NO_MEMORY; }
+    tt::UnwindUndo undo(me, keyed_undo, /*at_end=*/true);
     keyed_bucket_lock(b);
     if (alertable) {
         bool got_alert = __atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) != 0;
         bool got_apc = !got_alert && tt_apc_due(me_t);
         if (got_alert || got_apc) {
             undo.end();
-            delete me;
             keyed_bucket_unlock(b);
+            delete me;
             if (o) keyed_oref_drop_unguard(o, *o_undo);
             if (got_alert) {
                 __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
@@ -3394,8 +3391,8 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
     if (match_peer_locked(&undo, me)) return ST_SUCCESS;
     if (has_timeout && tv == 0) {
         undo.end();
-        delete me;
         keyed_bucket_unlock(b);
+        delete me;
         if (o) keyed_oref_drop_unguard(o, *o_undo);
         return ST_TIMEOUT;
     }
@@ -3452,10 +3449,8 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
         __atomic_store_n(&me_t->wake_sleeping, 0, __ATOMIC_RELAXED);
         if (!ok) { res = unlink_if_unmatched() ? ST_SUCCESS : ST_TIMEOUT; break; }
     }
-    tt_nosuspend_enter();
     undo.end();
     delete me;
-    keyed_nosuspend_leave();
     if (o) keyed_oref_drop_unguard(o, *o_undo);
     if (do_apc) tt_run_apcs();
     return res;

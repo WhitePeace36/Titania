@@ -2866,24 +2866,18 @@ class PropertyValueImpl final : public IPropertyValue_ {
         if (hstr_) tt_hstring_delete(hstr_);
         for (uint32_t i = 0; i < hstr_count_; ++i) if (hstr_arr_[i]) tt_hstring_delete(hstr_arr_[i]);
         free(hstr_arr_);
-        if (!tt_unwind_ending) {
-            while (obj_count_ > 0) {
-                tt::IInspectable *o = obj_arr_[--obj_count_];
-                obj_arr_[obj_count_] = nullptr;
-                if (o) tt::com_release_safe(o);
-            }
-        }
         free(obj_arr_);
     }
     static void drop_self(void *q)
     {
         auto *p = static_cast<PropertyValueImpl *>(q);
-        if (!p) return;
-        if (!tt_unwind_ending && p->obj_count_ > 0) {
+        if (!p || tt_unwind_ending) return;
+        if (p->obj_count_ > 0) {
             tt::UnwindUndo retry(p, drop_self);
             while (p->obj_count_ > 0) {
                 tt::IInspectable *o = p->obj_arr_[--p->obj_count_];
                 p->obj_arr_[p->obj_count_] = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 if (o) tt::com_release_safe(o);
             }
             retry.end();
@@ -4707,21 +4701,34 @@ public:
     {
         interop_.outer = this;
     }
-    ~CoreComponentInputSourceImpl()
+    static void destroy(void *p)
     {
-        std::vector<std::pair<int64_t, tt::IUnknown *>> old_h;
-        tt::IUnknown *old_src = nullptr, *old_cw = nullptr;
-        {
-            tt::ScopedLock lk(mu_);
-            old_h.swap(handlers_);
-            old_src = input_source_; input_source_ = nullptr;
-            old_cw = core_window_; core_window_ = nullptr;
+        auto *self = static_cast<CoreComponentInputSourceImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->handlers_.empty() || self->input_source_ || self->core_window_) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->handlers_.empty()) {
+                tt::IUnknown *h = self->handlers_.back().second;
+                self->handlers_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (h) tt::com_release_safe(h);
+            }
+            if (tt::IUnknown *src = self->input_source_) {
+                self->input_source_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(src);
+            }
+            if (tt::IUnknown *cw = self->core_window_) {
+                self->core_window_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(cw);
+            }
+            retry.end();
         }
-        for (auto &kv : old_h) if (kv.second) { tt::AppCall app; kv.second->Release(); }
-        if (old_src) { tt::AppCall app; old_src->Release(); }
-        if (old_cw) { tt::AppCall app; old_cw->Release(); }
-        pthread_mutex_destroy(&mu_);
+        delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(CoreComponentInputSourceImpl *p) { destroy(p); }
+    ~CoreComponentInputSourceImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -4739,7 +4746,7 @@ public:
     ULONG WINAPI Release() override
     {
         ULONG r = (ULONG)__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) destroy_cold(this);
         return r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ICoreInputSourceBase_ }); }
@@ -6050,8 +6057,10 @@ struct JsonU16Parser {
             std::u16string str;
             HRESULT hr = parse_string(str);
             if (hr < 0) return hr;
-            *out = JsonValueImpl::make_str(std::move(str));
-            return *out ? S_OK : E_OUTOFMEMORY;
+            IJsonValue_ *v = JsonValueImpl::make_str(std::move(str));
+            if (!v) return E_OUTOFMEMORY;
+            *out = v;
+            return S_OK;
         }
         if (c == u'{') {
             if (tt_stack_ends(32768)) return WEB_E_INVALID_JSON_STRING_;
@@ -6124,18 +6133,24 @@ struct JsonU16Parser {
         }
         if (pos + 4 <= s.size() && s.compare(pos, 4, u"true") == 0) {
             pos += 4;
-            *out = JsonValueImpl::make_bool(1);
-            return *out ? S_OK : E_OUTOFMEMORY;
+            IJsonValue_ *v = JsonValueImpl::make_bool(1);
+            if (!v) return E_OUTOFMEMORY;
+            *out = v;
+            return S_OK;
         }
         if (pos + 5 <= s.size() && s.compare(pos, 5, u"false") == 0) {
             pos += 5;
-            *out = JsonValueImpl::make_bool(0);
-            return *out ? S_OK : E_OUTOFMEMORY;
+            IJsonValue_ *v = JsonValueImpl::make_bool(0);
+            if (!v) return E_OUTOFMEMORY;
+            *out = v;
+            return S_OK;
         }
         if (pos + 4 <= s.size() && s.compare(pos, 4, u"null") == 0) {
             pos += 4;
-            *out = JsonValueImpl::make_null();
-            return *out ? S_OK : E_OUTOFMEMORY;
+            IJsonValue_ *v = JsonValueImpl::make_null();
+            if (!v) return E_OUTOFMEMORY;
+            *out = v;
+            return S_OK;
         }
         /* Number (RFC 8259) */
         size_t start = pos;
@@ -6167,8 +6182,10 @@ struct JsonU16Parser {
         double d = c_num ? strtod_l(num_str.c_str(), &endp, c_num) : strtod(num_str.c_str(), &endp);
         if (!endp || *endp != '\0') return WEB_E_INVALID_JSON_STRING_;
         if (errno == ERANGE || !std::isfinite(d)) return WEB_E_INVALID_JSON_NUMBER_;
-        *out = JsonValueImpl::make_num(d);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        IJsonValue_ *v = JsonValueImpl::make_num(d);
+        if (!v) return E_OUTOFMEMORY;
+        *out = v;
+        return S_OK;
     }
 };
 
@@ -6241,23 +6258,29 @@ class JsonValueFactory final : public tt::IActivationFactory {
         HRESULT WINAPI CreateBooleanValue(uint8_t input, IJsonValue_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            *v = JsonValueImpl::make_bool(input);
-            return *v ? S_OK : E_OUTOFMEMORY;
+            IJsonValue_ *val = JsonValueImpl::make_bool(input);
+            if (!val) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(v, &val, sizeof val)) { val->Release(); return E_POINTER; }
+            return S_OK;
         }
         HRESULT WINAPI CreateNumberValue(double input, IJsonValue_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             if (!std::isfinite(input)) return E_INVALIDARG;
-            *v = JsonValueImpl::make_num(input);
-            return *v ? S_OK : E_OUTOFMEMORY;
+            IJsonValue_ *val = JsonValueImpl::make_num(input);
+            if (!val) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(v, &val, sizeof val)) { val->Release(); return E_POINTER; }
+            return S_OK;
         }
         HRESULT WINAPI CreateStringValue(HSTRING input, IJsonValue_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             std::u16string s;
             if (!read_hstring_u16(input, s)) return E_INVALIDARG;
-            *v = JsonValueImpl::make_str(std::move(s));
-            return *v ? S_OK : E_OUTOFMEMORY;
+            IJsonValue_ *val = JsonValueImpl::make_str(std::move(s));
+            if (!val) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(v, &val, sizeof val)) { val->Release(); return E_POINTER; }
+            return S_OK;
         }
     };
     StaticsTearOff statics_;
@@ -8633,8 +8656,16 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             while (!__atomic_compare_exchange_n(&retired_head, &h, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
         }
     };
+    static inline int32_t retired_mta_drops_ = 0;
+    static void drain_retired_all()
+    {
+        StartToken::drain_retired();
+        Core::drain_retired_cores();
+        int32_t n = __atomic_exchange_n(&retired_mta_drops_, 0, __ATOMIC_ACQ_REL);
+        while (n-- > 0) tt_com_mta_usage(-1);
+    }
     static inline tt_retire_drain_hook start_drain_hook_ = {
-        [] { StartToken::drain_retired(); }, nullptr, 0u, 0u
+        drain_retired_all, nullptr, 0u, 0u
     };
     static void abort_start_plain(void *p)
     {
@@ -8696,10 +8727,35 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     static DWORD WINAPI worker_proc(void *ctx)
     {
         Core *core = static_cast<Core *>(ctx);
-        tt::UnwindUndo core_undo(core, [](void *p) { static_cast<Core *>(p)->release(); });
-        tt::UnwindUndo mta_undo(nullptr, [](void *p) { if (p) tt_com_mta_usage(-1); });
-        tt_com_mta_usage(1);
-        mta_undo.held((void *)1);
+        tt::UnwindUndo core_undo(core, [](void *p) {
+            auto *c = static_cast<Core *>(p);
+            if (!c) return;
+            if (tt_unwind_ending) {
+                {
+                    tt::PlainLock l(c->mu);
+                    if (c->status == 1 || c->status == 2 || c->status == 3) c->status = 4; /* Stopped */
+                    pthread_cond_broadcast(&c->cv);
+                }
+                c->release_deferred();
+                tt_retire_drain_mark(&start_drain_hook_);
+            } else {
+                c->release();
+            }
+        }, /*at_end=*/true);
+        tt::UnwindUndo mta_undo(nullptr, [](void *p) {
+            if (!p) return;
+            if (tt_unwind_ending) {
+                __atomic_add_fetch(&retired_mta_drops_, 1, __ATOMIC_RELEASE);
+                tt_retire_drain_mark(&start_drain_hook_);
+            } else {
+                tt_com_mta_usage(-1);
+            }
+        }, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            tt_com_mta_usage(1);
+            mta_undo.held((void *)1);
+        }
 
         /* Wait for Start() to publish worker_thread/worker_tid before running callbacks */
         {
@@ -8767,10 +8823,19 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             fire_stop = !core->destroyed && !tt_process_only_exiter();
         }
         if (fire_stop) fire_with_self(core, &Core::stopped, nullptr);
-        mta_undo.end();
-        tt_com_mta_usage(-1);
-        core_undo.end();
-        core->release();
+        {
+            tt::NoStop ns;
+            mta_undo.end();
+            __atomic_add_fetch(&retired_mta_drops_, 1, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&start_drain_hook_);
+        }
+        {
+            tt::NoStop ns;
+            core_undo.end();
+            core->release_deferred();
+            tt_retire_drain_mark(&start_drain_hook_);
+        }
+        drain_retired_all();
         return 0;
     }
 
@@ -8912,8 +8977,7 @@ public:
     }
     HRESULT WINAPI Start() override
     {
-        StartToken::drain_retired();
-        Core::drain_retired_cores();
+        drain_retired_all();
         HANDLE prev_h = nullptr;
         DWORD prev_tid = 0;
         tt_retire_obj_node *prev_node = nullptr;
@@ -18912,7 +18976,11 @@ static HRESULT create_memory_buffer_over_ibuffer(IBuffer_ *input, tt::IInspectab
     if (!sh) { tt::com_release_safe(input); return E_OUTOFMEMORY; }
     auto *mb = new (std::nothrow) MemoryBufferImpl(sh);
     if (!mb) { sh->release(); return E_OUTOFMEMORY; }
-    *value = mb;
+    tt::IInspectable *res = mb;
+    if (!tt_poke_copy(value, &res, sizeof res)) {
+        mb->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 } // namespace tt_winrt_ext
@@ -19102,7 +19170,10 @@ struct PropertySetTraits {
     {
         Val p = s ? s->ptr : nullptr;
         if (p) { tt::AppCall app; p->AddRef(); }
-        *out = p;
+        if (!tt_poke_copy(out, &p, sizeof p)) {
+            if (p) tt::com_release_safe(p);
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -19131,7 +19202,24 @@ class KeyValuePairSImpl final : public IKeyValuePair_S_<typename Traits::Val> {
     LONG refs_ = 1;
     std::u16string key_;
     Stored val_;
-    ~KeyValuePairSImpl() { Traits::drop_stored(val_); }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<KeyValuePairSImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if constexpr (Traits::is_property_set) {
+            if (self->val_) {
+                tt::UnwindUndo retry(self, destroy);
+                Stored v = self->val_;
+                self->val_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                Traits::drop_stored(v);
+                retry.end();
+            }
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(KeyValuePairSImpl *p) { destroy(p); }
+    ~KeyValuePairSImpl() = default;
 public:
     KeyValuePairSImpl(std::u16string k, Stored v) : key_(std::move(k)), val_(std::move(v)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -19145,7 +19233,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &Traits::iid_kvp() }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IKeyValuePair", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -20683,8 +20771,10 @@ class XmlDomNodeListImpl final : public IXmlNodeList_dom_ {
             std::vector<tt::IInspectable *> raw;
             raw.reserve(outer->nodes_.size());
             for (auto *n : outer->nodes_) raw.push_back(n);
-            *first = InspectableVectorIteratorImpl::make(IID_IIterator_IXmlNode_dom_, raw);
-            return *first ? S_OK : E_OUTOFMEMORY;
+            IIterator_<tt::IInspectable *> *it = InspectableVectorIteratorImpl::make(IID_IIterator_IXmlNode_dom_, raw);
+            if (!it) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(first, &it, sizeof it)) { it->Release(); return E_POINTER; }
+            return S_OK;
         }
     } iter_;
     ~XmlDomNodeListImpl() { for (auto *n : nodes_) if (n) n->Release(); }

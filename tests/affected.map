@@ -25368,3 +25368,12 @@ src/rpcrt4_ext.cpp                    ^test_h55_p0_rpc_crypt_1440\b
 src/orpc.cpp                          ^test_h55_p0_rpc_crypt_1440\b
 src/crypt_cmsg_param.cpp              ^test_h55_p0_rpc_crypt_1440\b
 tests/test_h55_p0_rpc_crypt_1440.c    ^test_h55_p0_rpc_crypt_1440\b
+src/uiautomation.cpp                  ^test_h55_p0_uia_winrt_1440\b
+src/uia_patterns.inc                  ^test_h55_p0_uia_winrt_1440\b
+src/winrt_classes_ext.cpp             ^test_h55_p0_uia_winrt_1440\b
+src/windows_storage.cpp               ^test_h55_p0_uia_winrt_1440\b
+src/ddraw.cpp                         ^test_h55_p0_uia_winrt_1440\b
+src/propsheet.cpp                     ^test_h55_p0_uia_winrt_1440\b
+src/kernel32_p3_ext.cpp               ^test_h55_p0_uia_winrt_1440\b
+src/ntdll_obj.cpp                     ^test_h55_p0_uia_winrt_1440\b
+tests/test_h55_p0_uia_winrt_1440.c    ^test_h55_p0_uia_winrt_1440\b

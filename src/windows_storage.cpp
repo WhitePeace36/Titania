@@ -2112,8 +2112,7 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
         if (!item || !tt_mem_writable(item, sizeof(*item))) return E_POINTER;
         *item = nullptr;
         if (index >= items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
-        tt::UnwindUndo self_undo(static_cast<IVectorView_Inspectable_ws *>(this), [](void *p) { static_cast<IVectorView_Inspectable_ws *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<IVectorView_Inspectable_ws> self_pin(this);
         tt::IInspectable *elem = items[index];
         if (elem) { tt::AppCall app; elem->AddRef(); }
         HRESULT hr = S_OK;
@@ -2121,8 +2120,6 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
             if (elem) { tt::AppCall app; elem->Release(); }
             hr = E_POINTER;
         }
-        self_undo.end();
-        Release();
         return hr;
     }
     HRESULT WINAPI get_Size(uint32_t *sz) override
@@ -5302,8 +5299,13 @@ static WINAPI HRESULT tt_ws_STORAGE_SHGetPathFromMsUri(const WCHAR *pszUri, cons
         if (!full.empty() && full.back() != u'\\') full.push_back(u'\\');
         full += rel;
     }
-    *ppszPath = tt_windows_storage::cotask_dup(full);
-    return *ppszPath ? S_OK : E_OUTOFMEMORY;
+    WCHAR *out = tt_windows_storage::cotask_dup(full);
+    if (!out) return E_OUTOFMEMORY;
+    if (!tt_poke_copy(ppszPath, &out, sizeof out)) {
+        tt_windows_storage::cotask_free(out);
+        return E_POINTER;
+    }
+    return S_OK;
 }
 static WINAPI HRESULT tt_ws_StorageItemHelpers_IsSupportedRemovablePath(const WCHAR *pszPath, BOOL *pfSupported)
 {
@@ -5613,8 +5615,13 @@ static WINAPI HRESULT tt_ws_GetUserChoiceForUrl(const WCHAR *pszScheme, WCHAR **
     auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
     if (reg_gv && reg_gv((HKEY_ws)(uintptr_t)0x80000001u /* HKCU */, (const WCHAR *)sub.c_str(),
                          (const WCHAR *)u"ProgId", 2 /* RRF_RT_REG_SZ */, &type, buf, &cb) == 0 && buf[0]) {
-        *ppszProgId = tt_windows_storage::cotask_dup((const char16_t *)buf);
-        return *ppszProgId ? S_OK : E_OUTOFMEMORY;
+        WCHAR *out = tt_windows_storage::cotask_dup((const char16_t *)buf);
+        if (!out) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(ppszProgId, &out, sizeof out)) {
+            tt_windows_storage::cotask_free(out);
+            return E_POINTER;
+        }
+        return S_OK;
     }
     return tt_windows_storage::hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */);
 }

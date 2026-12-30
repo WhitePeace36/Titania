@@ -3583,7 +3583,7 @@ namespace {
 
 static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size, DWORD quota, int64_t read_timeout,
                                      bool async_server, bool from_nt_write, const void *sd, DWORD access, ULONG oa_attrs,
-                                     NTSTATUS *nt_err)
+                                     NTSTATUS *nt_err, tt_object **out_obj = nullptr)
 {
     std::vector<BYTE> own_sd;
     if (NTSTATUS st = tt_sd_for_new(sd, TT_OBJ_FILE, 0, &own_sd)) {
@@ -3756,13 +3756,16 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
         g_mailslot_objs[o] = mh;
         __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
     }
+    if (out_obj) tt_object_try_ref(o);
     HANDLE h = ::tt_handle_alloc_flags_access(o, (oa_attrs & 2u /* OBJ_INHERIT */) ? 1u : 0u, mapped | 0x00800000u);
     if (!h) {
+        if (out_obj) tt_object_release(o);
         tt_object_release(o);
         if (nt_err) *nt_err = (NTSTATUS)0xC0000017;
         else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
+    if (out_obj) *out_obj = o;
     return h;
 }
 
@@ -3777,14 +3780,19 @@ NTSTATUS tt_mailslot_create_nt(HANDLE *out, ULONG access, const std::u16string &
     bool async_server = (options & 0x30u /* FILE_SYNCHRONOUS_IO_ALERT | NONALERT */) == 0;
     bool from_nt_write = (access & (0x40000000u /* GENERIC_WRITE */ | 0x10000000u /* GENERIC_ALL */ | 0x2u /* FILE_WRITE_DATA */)) != 0;
     NTSTATUS nterr = 0;
+    tt_object *obj = nullptr;
     HANDLE h = create_mailslot_common(key, max_msg_size, quota, timeout, async_server, from_nt_write, sd,
-                                      access ? access : 0x00120089u, oa_attrs, &nterr);
+                                      access ? access : 0x00120089u, oa_attrs, &nterr, &obj);
     if (h == INVALID_HANDLE_VALUE) return nterr ? nterr : (NTSTATUS)0xC0000017;
     mailslot_iosb io = {};
     io.Status = 0;
     io.Information = 2; /* FILE_CREATED */
-    memcpy(iosb_ptr, &io, sizeof io);
-    memcpy(out, &h, sizeof h);
+    if (!tt_poke_copy(iosb_ptr, &io, sizeof io) || !tt_poke_copy(out, &h, sizeof h)) {
+        tt_handle_close_if(h, obj);
+        tt_object_release(obj);
+        return (NTSTATUS)0xC0000005u; /* STATUS_ACCESS_VIOLATION */
+    }
+    tt_object_release(obj);
     return 0;
 }
 

@@ -644,6 +644,29 @@ struct DdLockGuard {
 struct Guard : DdLockGuard {
     __attribute__((always_inline)) Guard() : DdLockGuard(&g_lock) {}
 };
+/* PlainLock equivalent for tt::CallMutex during at_end=true TerminateThread unwinds. */
+struct PlainDdLock {
+    tt::CallMutex *m;
+    explicit PlainDdLock(tt::CallMutex *mu) : m(mu)
+    {
+        if (!m->try_lock()) {
+            for (;;) {
+                uint32_t c = m->state.load(std::memory_order_relaxed);
+                if (!c || c == 4) {
+                    if (m->state.compare_exchange_strong(c, 2, std::memory_order_acquire, std::memory_order_relaxed)) break;
+                    continue;
+                }
+                if (c == 1 && !m->state.compare_exchange_strong(c, 2, std::memory_order_relaxed)) continue;
+                tt_futex_wait((uint32_t *)&m->state, 2, nullptr);
+            }
+            m->owner.store((uintptr_t)&tt_unwind_locks, std::memory_order_relaxed);
+            m->depth = 1;
+        }
+    }
+    ~PlainDdLock() { m->unlock(); }
+    PlainDdLock(const PlainDdLock &) = delete;
+    PlainDdLock &operator=(const PlainDdLock &) = delete;
+};
 
 int64_t now_ns() { return tt_vblank_now(); }
 bool rect_empty(const RECT &r) { return r.right <= r.left || r.bottom <= r.top; }
@@ -1498,8 +1521,13 @@ void current_mode(DirectDraw *, DWORD *w, DWORD *h, DWORD *bpp)
 static void apply_mode_undo_cb(void *p)
 {
     if (!p) return;
-    Guard g;
-    if (g_applying_mode > 0) g_applying_mode--;
+    if (tt_unwind_ending) {
+        PlainDdLock g(&g_lock);
+        if (g_applying_mode > 0) g_applying_mode--;
+    } else {
+        Guard g;
+        if (g_applying_mode > 0) g_applying_mode--;
+    }
 }
 bool apply_mode(DWORD w, DWORD h, DWORD bpp)   /* user32's emulation (0 width: the native mode); call OUTSIDE g_lock */
 {
@@ -1510,7 +1538,7 @@ bool apply_mode(DWORD w, DWORD h, DWORD bpp)   /* user32's emulation (0 width: t
         dm->dmFields = 0x40000 | 0x80000 | 0x100000;   /* DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT */
         dm->dmPelsWidth = w; dm->dmPelsHeight = h; dm->dmBitsPerPel = bpp;
     }
-    tt::UnwindUndo mode_undo((void *)nullptr, apply_mode_undo_cb);
+    tt::UnwindUndo mode_undo((void *)nullptr, apply_mode_undo_cb, /*at_end=*/true);
     {
         Guard g;
         g_applying_mode++;
@@ -1575,8 +1603,14 @@ static void subclass_scrub_dd_locked(DirectDraw *d)
 
 static void clear_focus_change_cb(void *vh)
 {
-    Guard g;
-    if (SubclassEntry *e = find_subclass_locked((HWND)vh)) e->in_focus_change = false;
+    if (!vh) return;
+    if (tt_unwind_ending) {
+        PlainDdLock g(&g_lock);
+        if (SubclassEntry *e = find_subclass_locked((HWND)vh)) e->in_focus_change = false;
+    } else {
+        Guard g;
+        if (SubclassEntry *e = find_subclass_locked((HWND)vh)) e->in_focus_change = false;
+    }
 }
 
 static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -1657,7 +1691,7 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 /* Window activated (not minimized): restore fullscreen rect if resized while exclusive */
                 bool do_resize = false;
                 DWORD sw = 0, sh = 0, sbpp = 32;
-                tt::UnwindUndo fc_undo(nullptr, clear_focus_change_cb);
+                tt::UnwindUndo fc_undo(nullptr, clear_focus_change_cb, /*at_end=*/true);
                 {
                     Guard g;
                     SubclassEntry *e = find_subclass_locked(h);
@@ -1674,8 +1708,9 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 if (do_resize) {
                     if (w32.SetWindowPos) w32.SetWindowPos(h, nullptr, 0, 0, (int)sw, (int)sh, SWP_NOZORDER_ | SWP_NOACTIVATE_);
+                    Guard g;
+                    if (SubclassEntry *e = find_subclass_locked(h)) e->in_focus_change = false;
                     fc_undo.end();
-                    clear_focus_change_cb((void *)h);
                 }
             }
         }
@@ -1686,7 +1721,7 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         LRESULT res = call_orig(msg, wp, lp);
         if (active && !no_win_chg) {
             bool do_min = false;
-            tt::UnwindUndo fc_undo(nullptr, clear_focus_change_cb);
+            tt::UnwindUndo fc_undo(nullptr, clear_focus_change_cb, /*at_end=*/true);
             {
                 Guard g;
                 if (SubclassEntry *e = find_subclass_locked(h)) {
@@ -1702,8 +1737,9 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (do_min) {
                 if (w32.ShowWindow) w32.ShowWindow(h, 2 /* SW_SHOWMINIMIZED */);
                 call_orig(0x1C /* WM_ACTIVATEAPP */, 0, 0);
+                Guard g;
+                if (SubclassEntry *e = find_subclass_locked(h)) e->in_focus_change = false;
                 fc_undo.end();
-                clear_focus_change_cb((void *)h);
             }
         }
         return res;
@@ -1714,7 +1750,7 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (!wp) {
                 /* Focus lost: minimize visible exclusive window if not already minimized by WM_KILLFOCUS */
                 bool do_min = false;
-                tt::UnwindUndo fc_undo(nullptr, clear_focus_change_cb);
+                tt::UnwindUndo fc_undo(nullptr, clear_focus_change_cb, /*at_end=*/true);
                 {
                     Guard g;
                     if (SubclassEntry *e = find_subclass_locked(h)) {
@@ -1729,15 +1765,16 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 if (do_min) {
                     if (w32.ShowWindow) w32.ShowWindow(h, 2 /* SW_SHOWMINIMIZED */);
+                    Guard g;
+                    if (SubclassEntry *e = find_subclass_locked(h)) e->in_focus_change = false;
                     fc_undo.end();
-                    clear_focus_change_cb((void *)h);
                 }
                 return call_orig(msg, wp, lp);
             } else {
                 /* Focus gained: resize to fullscreen (and re-apply suspended mode if any) without forcing topmost */
                 bool do_act = false, reapply = false;
                 DWORD sw = 0, sh = 0, sbpp = 32, srate = 0, apply_w = 0, apply_h = 0, apply_bpp = 0;
-                tt::UnwindUndo fc_undo(nullptr, clear_focus_change_cb);
+                tt::UnwindUndo fc_undo(nullptr, clear_focus_change_cb, /*at_end=*/true);
                 {
                     Guard g;
                     if (SubclassEntry *e = find_subclass_locked(h)) {
@@ -1772,8 +1809,9 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                         w32.SetWindowPos(h, nullptr, 0, 0, (int)sw, (int)sh,
                                          SWP_NOZORDER_ | SWP_NOACTIVATE_ | SWP_SHOWWINDOW_);
                     if (applied) deliver_or_drain_display_change(h, true, sw, sh, sbpp);
+                    Guard g;
+                    if (SubclassEntry *e = find_subclass_locked(h)) e->in_focus_change = false;
                     fc_undo.end();
-                    clear_focus_change_cb((void *)h);
                 }
                 return call_orig(msg, wp, lp);
             }
@@ -1829,7 +1867,7 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 if (is_restore) {
                     bool reapply = false;
                     DWORD sw = 0, sh = 0, sbpp = 32, srate = 0, apply_w = 0, apply_h = 0, apply_bpp = 0;
-                    tt::UnwindUndo fc_undo(nullptr, clear_focus_change_cb);
+                    tt::UnwindUndo fc_undo(nullptr, clear_focus_change_cb, /*at_end=*/true);
                     {
                         Guard g;
                         SubclassEntry *e = find_subclass_locked(h);
@@ -1863,8 +1901,9 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                             wp_s->x = 0; wp_s->y = 0; wp_s->cx = (int)sw; wp_s->cy = (int)sh;
                             wp_s->flags &= ~(UINT)(SWP_NOMOVE_ | SWP_NOSIZE_);
                         }
+                        Guard g;
+                        if (SubclassEntry *e = find_subclass_locked(h)) e->in_focus_change = false;
                         fc_undo.end();
-                        clear_focus_change_cb((void *)h);
                     }
                 }
             }

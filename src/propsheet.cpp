@@ -27,6 +27,8 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
@@ -423,9 +425,26 @@ struct sheet {
     HANDLE header_font = nullptr, watermark = nullptr, header_bmp = nullptr, icon = nullptr;
     std::vector<HWND> changed_pages;
     std::vector<page *> creating;   /* pages inside create_page_window: their own WM_INITDIALOG may ask for them again */
+    sheet *next_retired = nullptr;
 };
 pthread_mutex_t g_pending_sheets_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<sheet *> g_pending_sheets;
+pthread_mutex_t g_sheet_busy_lock = PTHREAD_MUTEX_INITIALIZER;
+sheet *g_retired_sheets = nullptr;
+void drain_retired_sheets()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_sheets, __ATOMIC_ACQUIRE), 1)) return;
+    sheet *list = __atomic_exchange_n(&g_retired_sheets, (sheet *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { sheet *n = list->next_retired; delete list; list = n; }
+}
+TT_RETIRE_DRAIN_HOOK(g_sheet_drain_hook, drain_retired_sheets)
+void retire_sheet(sheet *s)
+{
+    sheet *h = __atomic_load_n(&g_retired_sheets, __ATOMIC_RELAXED);
+    do { s->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_sheets, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_sheet_drain_hook);
+}
 
 void unpending_sheet(void *p)
 {
@@ -440,7 +459,19 @@ bool claim_pending_sheet(sheet *s)
 void undo_sheet_busy(void *p)
 {
     sheet *s = (sheet *)p;
-    if (s && !--s->busy && s->dead && s->modeless) delete s;
+    if (!s) return;
+    bool gone = false;
+    if (tt_unwind_ending) {
+        tt::PlainLock l(g_sheet_busy_lock);
+        gone = !--s->busy && s->dead && s->modeless;
+    } else {
+        tt::ScopedLock l(g_sheet_busy_lock);
+        gone = !--s->busy && s->dead && s->modeless;
+    }
+    if (gone) {
+        if (tt_unwind_ending) retire_sheet(s);
+        else delete s;
+    }
 }
 void undo_creating(void *p)
 {
@@ -474,10 +505,15 @@ void undo_propsheet_busy(void *p)
     sheet *s = (sheet *)p;
     if (!s) return;
     unpending_sheet(s);
-    if (!--s->busy) {
-        if (!s->hwnd || s->dead) cleanup_dead_sheet(s);
-        else s->modeless = true;   /* let WM_NCDESTROY free s when the window goes */
+    bool gone = false;
+    {
+        tt::ScopedLock l(g_sheet_busy_lock);
+        if (!--s->busy) {
+            if (!s->hwnd || s->dead) gone = true;
+            else s->modeless = true;   /* let WM_NCDESTROY free s when the window goes */
+        }
     }
+    if (gone) cleanup_dead_sheet(s);
 }
 void undo_free_tmpl(void *p)
 {
@@ -1159,7 +1195,10 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
         tt::BoxVec<sheet_page> pages;
         if (pages.v) pages.v->swap(s->pages);   /* empty before PSPCB_RELEASE callbacks run */
         s->active = -1;
-        s->dead = true;   /* sheet_proc frees a modeless sheet once no frame uses it */
+        {
+            tt::ScopedLock l(g_sheet_busy_lock);
+            s->dead = true;   /* sheet_proc frees a modeless sheet once no frame uses it */
+        }
         if (pages.v) for (sheet_page &sp : *pages.v) if (sp.own) destroy_page(sp.pg.get());
         return FALSE;
     }
@@ -1335,11 +1374,21 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         s = sheet_of(h);
     }
     if (!s) return sheet_msg(nullptr, h, m, wp, lp);
-    tt::UnwindUndo u_busy(s, undo_sheet_busy);
-    s->busy++;
+    drain_retired_sheets();
+    tt::UnwindUndo u_busy(nullptr, undo_sheet_busy, /*at_end=*/true);
+    {
+        tt::ScopedLock l(g_sheet_busy_lock);
+        s->busy++;
+        u_busy.held(s);
+    }
     INT_PTR r = sheet_msg(s, h, m, wp, lp);
-    u_busy.end();
-    if (!--s->busy && s->dead && s->modeless) delete s;
+    bool gone = false;
+    {
+        tt::ScopedLock l(g_sheet_busy_lock);
+        gone = !--s->busy && s->dead && s->modeless;
+        u_busy.end();
+    }
+    if (gone) delete s;
     return r;
 }
 /* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
@@ -1363,6 +1412,7 @@ struct tmpl {
 };
 INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
 {
+    drain_retired_sheets();
     static bool cctl_loaded;
     if (!__atomic_load_n(&cctl_loaded, __ATOMIC_ACQUIRE) && tt_load_library("comctl32.dll", nullptr))
         __atomic_store_n(&cctl_loaded, true, __ATOMIC_RELEASE);
@@ -1536,8 +1586,12 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     if (live(s) && s->pages[(size_t)s->active].hwnd) query_initial_focus(s, s->pages[(size_t)s->active].hwnd);
     if (s->modeless) {
         u_owner.end();
-        u_sheet.end();
-        bool gone = !--s->busy && s->dead;
+        bool gone = false;
+        {
+            tt::ScopedLock l(g_sheet_busy_lock);
+            u_sheet.end();
+            gone = !--s->busy && s->dead;
+        }
         if (gone) delete s;
         return (INT_PTR)h;
     }

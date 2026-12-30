@@ -27,6 +27,7 @@
 #include "util/oleaut_decl.h"
 #include "user.h"
 #include "util/box_vec.h"
+#include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -1390,6 +1391,7 @@ void snapshot_node_extra_providers(UiaNode *node, IRawElementProviderSimple_ **o
     if (out_parent_hwnd) *out_parent_hwnd = nullptr;
     if (out_parent_layer) *out_parent_layer = -1;
     if (!node) return;
+    tt::CallRefs refs;
     ProviderHolder *hn = nullptr, *hh = nullptr;
     pthread_mutex_lock(&g_uia_lock);
     if (!node->disconnected) {
@@ -1399,14 +1401,21 @@ void snapshot_node_extra_providers(UiaNode *node, IRawElementProviderSimple_ **o
     if (out_parent_hwnd) *out_parent_hwnd = node->nav_parent_hwnd;
     if (out_parent_layer) *out_parent_layer = node->nav_parent_layer;
     pthread_mutex_unlock(&g_uia_lock);
+    if (hn) refs.hold(hn, uia_unwind_holder);
+    if (hh) refs.hold(hh, uia_unwind_holder);
+    IRawElementProviderSimple_ *nc = nullptr, *hw = nullptr;
     if (hn) {
-        if (hn->prov && tt::com_addref_safe(hn->prov)) *out_nc = hn->prov;
-        hn->release();
+        IRawElementProviderSimple_ *p = hn->prov;
+        if (p && tt::com_addref_safe(p)) { nc = p; refs.hold(nc, uia_unwind_release); }
+        refs.undo(hn);
     }
     if (hh) {
-        if (hh->prov && tt::com_addref_safe(hh->prov)) *out_hw = hh->prov;
-        hh->release();
+        IRawElementProviderSimple_ *p = hh->prov;
+        if (p && tt::com_addref_safe(p)) { hw = p; refs.hold(hw, uia_unwind_release); }
+        refs.undo(hh);
     }
+    if (nc) { refs.give(nc); *out_nc = nc; }
+    if (hw) { refs.give(hw); *out_hw = hw; }
 }
 
 UiaNode *acquire_node(void *huianode)
@@ -1438,9 +1447,17 @@ bool snapshot_node_provider(UiaNode *node, IRawElementProviderSimple_ **out_prov
     }
     pthread_mutex_unlock(&g_uia_lock);
     if (h) {
+        tt::CallRefs refs;
+        refs.hold(h, uia_unwind_holder);
         IRawElementProviderSimple_ *p = h->prov;
-        if (p && tt::com_addref_safe(p)) *out_prov = p;
-        h->release();
+        if (p && tt::com_addref_safe(p)) {
+            refs.hold(p, uia_unwind_release);
+            refs.undo(h);
+            refs.give(p);
+            *out_prov = p;
+        } else {
+            refs.undo(h);
+        }
     }
     return !*out_disc;
 }
@@ -2759,10 +2776,17 @@ IRawElementProviderSimple_ *redeem_lres_token(LRESULT tok)
     pthread_mutex_unlock(&g_uia_lock);
     delete found;
     if (!h) return nullptr;
+    tt::CallRefs refs;
+    refs.hold(h, uia_unwind_holder);
     IRawElementProviderSimple_ *p = h->prov;
-    if (p && !tt::com_addref_safe(p)) p = nullptr;
-    h->release();
-    return p; /* ownership of ref transferred to caller */
+    if (p && tt::com_addref_safe(p)) {
+        refs.hold(p, uia_unwind_release);
+        refs.undo(h);
+        refs.give(p);
+        return p; /* ownership of ref transferred to caller */
+    }
+    refs.undo(h);
+    return nullptr;
 }
 
 IRawElementProviderSimple_ *query_hwnd_server_provider(HWND hwnd)
@@ -2812,7 +2836,10 @@ HRESULT get_provider_property(IRawElementProviderSimple_ *prov, HWND fallback_hw
                 tt::com_release_safe(host);
                 hv_u.end();
                 if (hr == S_OK && hv->vt != VT_EMPTY) {
-                    *out = *hv;
+                    if (!tt_poke_copy(out, hv, sizeof(VARIANT))) {
+                        uia_unwind_var(hv);
+                        return E_POINTER;
+                    }
                     tt_heap_free(hv);
                     return S_OK;
                 }

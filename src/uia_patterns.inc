@@ -332,11 +332,95 @@ static IUIAutomationTextRange_ *make_com_text_range(ITextRangeProvider_ *p, bool
     return p ? ComTextRange::create(p, is_v8) : nullptr;
 }
 
-class ComTextRangeArray final : public tt::Com<ComTextRangeArray, IUIAutomationTextRangeArray_> {
+/* Unwind-safe COM base for UIA pattern wrappers: Release() routes zero-ref
+ * teardown through Derived::destroy(void *) so guest Release() never runs in ~T(). */
+template <class Derived, class I>
+class UiaCom : public I {
+    LONG refs_ = 1;
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector, visibility("hidden"))) destroy_cold(uintptr_t self, uintptr_t)
+    {
+        Derived::destroy(static_cast<Derived *>(reinterpret_cast<UiaCom *>(self)));
+        return 0;
+    }
+public:
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+        return (ULONG)r;
+    }
+protected:
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        const GUID *piid = tt_refiid_ptr(iid);
+        HRESULT hr = iids.size() <= 1
+            ? tt_com_qi_check1(piid, out, iids.size() ? *iids.begin() : nullptr, true)
+            : tt_com_qi_check(piid, out, iids.begin(), iids.size(), true);
+        if (hr != S_OK) return hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<I *>(this), static_cast<I *>(this));
+    }
+};
+
+template <class T, auto M>
+static void uia_destroy_pat1(void *p)
+{
+    auto *self = static_cast<T *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (auto *pr = self->*M) {
+        tt::UnwindUndo retry(self, uia_destroy_pat1<T, M>);
+        self->*M = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt::com_release_safe(pr);
+        retry.end();
+    }
+    delete self;
+}
+
+template <class T, auto M1, auto M2>
+static void uia_destroy_pat2(void *p)
+{
+    auto *self = static_cast<T *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (self->*M2 || self->*M1) {
+        tt::UnwindUndo retry(self, uia_destroy_pat2<T, M1, M2>);
+        if (auto *p2 = self->*M2) {
+            self->*M2 = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(p2);
+        }
+        if (auto *p1 = self->*M1) {
+            self->*M1 = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(p1);
+        }
+        retry.end();
+    }
+    delete self;
+}
+
+class ComTextRangeArray final : public UiaCom<ComTextRangeArray, IUIAutomationTextRangeArray_> {
     std::vector<IUIAutomationTextRange_ *> items_;
 public:
     explicit ComTextRangeArray(std::vector<IUIAutomationTextRange_ *> items) : items_(std::move(items)) {}
-    ~ComTextRangeArray() { for (auto *r : items_) tt::com_release_safe(r); }
+    ~ComTextRangeArray() = default;
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<ComTextRangeArray *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->items_.empty()) {
+                auto *r = self->items_.back();
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(r);
+            }
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -494,11 +578,12 @@ static HRESULT uia_prov_sa_to_elem_array(SAFEARRAY *sa, bool is_v8, IUIAutomatio
     *(out) = (zero_val); \
     if (!prov_) return UIA_E_NOTSUPPORTED_;
 
-class ComInvokePattern final : public tt::Com<ComInvokePattern, IUIAutomationInvokePattern_> {
+class ComInvokePattern final : public UiaCom<ComInvokePattern, IUIAutomationInvokePattern_> {
     IInvokeProvider_ *prov_;
 public:
     explicit ComInvokePattern(IInvokeProvider_ *p) : prov_(p) {}
-    ~ComInvokePattern() { tt::com_release_safe(prov_); }
+    ~ComInvokePattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComInvokePattern, &ComInvokePattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -508,11 +593,12 @@ public:
     HRESULT WINAPI Invoke() override { return uia_prov_call(this, prov_, 3, [](auto *p) { return p->Invoke(); }); }
 };
 
-class ComDockPattern final : public tt::Com<ComDockPattern, IUIAutomationDockPattern_> {
+class ComDockPattern final : public UiaCom<ComDockPattern, IUIAutomationDockPattern_> {
     IDockProvider_ *prov_;
 public:
     explicit ComDockPattern(IDockProvider_ *p) : prov_(p) {}
-    ~ComDockPattern() { tt::com_release_safe(prov_); }
+    ~ComDockPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComDockPattern, &ComDockPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -524,11 +610,12 @@ public:
     HRESULT WINAPI get_CachedDockPosition(int *r) override { return get_CurrentDockPosition(r); }
 };
 
-class ComExpandCollapsePattern final : public tt::Com<ComExpandCollapsePattern, IUIAutomationExpandCollapsePattern_> {
+class ComExpandCollapsePattern final : public UiaCom<ComExpandCollapsePattern, IUIAutomationExpandCollapsePattern_> {
     IExpandCollapseProvider_ *prov_;
 public:
     explicit ComExpandCollapsePattern(IExpandCollapseProvider_ *p) : prov_(p) {}
-    ~ComExpandCollapsePattern() { tt::com_release_safe(prov_); }
+    ~ComExpandCollapsePattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComExpandCollapsePattern, &ComExpandCollapsePattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -541,12 +628,13 @@ public:
     HRESULT WINAPI get_CachedExpandCollapseState(int *r) override { return get_CurrentExpandCollapseState(r); }
 };
 
-class ComGridPattern final : public tt::Com<ComGridPattern, IUIAutomationGridPattern_> {
+class ComGridPattern final : public UiaCom<ComGridPattern, IUIAutomationGridPattern_> {
     IGridProvider_ *prov_;
     bool is_v8_;
 public:
     ComGridPattern(IGridProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComGridPattern() { tt::com_release_safe(prov_); }
+    ~ComGridPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComGridPattern, &ComGridPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -568,12 +656,13 @@ public:
     HRESULT WINAPI get_CachedColumnCount(int *r) override { return get_CurrentColumnCount(r); }
 };
 
-class ComGridItemPattern final : public tt::Com<ComGridItemPattern, IUIAutomationGridItemPattern_> {
+class ComGridItemPattern final : public UiaCom<ComGridItemPattern, IUIAutomationGridItemPattern_> {
     IGridItemProvider_ *prov_;
     bool is_v8_;
 public:
     ComGridItemPattern(IGridItemProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComGridItemPattern() { tt::com_release_safe(prov_); }
+    ~ComGridItemPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComGridItemPattern, &ComGridItemPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -600,11 +689,12 @@ public:
     HRESULT WINAPI get_CachedColumnSpan(int *r) override { return get_CurrentColumnSpan(r); }
 };
 
-class ComMultipleViewPattern final : public tt::Com<ComMultipleViewPattern, IUIAutomationMultipleViewPattern_> {
+class ComMultipleViewPattern final : public UiaCom<ComMultipleViewPattern, IUIAutomationMultipleViewPattern_> {
     IMultipleViewProvider_ *prov_;
 public:
     explicit ComMultipleViewPattern(IMultipleViewProvider_ *p) : prov_(p) {}
-    ~ComMultipleViewPattern() { tt::com_release_safe(prov_); }
+    ~ComMultipleViewPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComMultipleViewPattern, &ComMultipleViewPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -619,11 +709,12 @@ public:
     HRESULT WINAPI GetCachedSupportedViews(SAFEARRAY **r) override { return GetCurrentSupportedViews(r); }
 };
 
-class ComObjectModelPattern final : public tt::Com<ComObjectModelPattern, IUIAutomationObjectModelPattern_> {
+class ComObjectModelPattern final : public UiaCom<ComObjectModelPattern, IUIAutomationObjectModelPattern_> {
     IObjectModelProvider_ *prov_;
 public:
     explicit ComObjectModelPattern(IObjectModelProvider_ *p) : prov_(p) {}
-    ~ComObjectModelPattern() { tt::com_release_safe(prov_); }
+    ~ComObjectModelPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComObjectModelPattern, &ComObjectModelPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -633,11 +724,12 @@ public:
     HRESULT WINAPI GetUnderlyingObjectModel(IUnknown **r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->GetUnderlyingObjectModel(r); }); }
 };
 
-class ComRangeValuePattern final : public tt::Com<ComRangeValuePattern, IUIAutomationRangeValuePattern_> {
+class ComRangeValuePattern final : public UiaCom<ComRangeValuePattern, IUIAutomationRangeValuePattern_> {
     IRangeValueProvider_ *prov_;
 public:
     explicit ComRangeValuePattern(IRangeValueProvider_ *p) : prov_(p) {}
-    ~ComRangeValuePattern() { tt::com_release_safe(prov_); }
+    ~ComRangeValuePattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComRangeValuePattern, &ComRangeValuePattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -659,11 +751,12 @@ public:
     HRESULT WINAPI get_CachedSmallChange(double *r) override { return get_CurrentSmallChange(r); }
 };
 
-class ComScrollPattern final : public tt::Com<ComScrollPattern, IUIAutomationScrollPattern_> {
+class ComScrollPattern final : public UiaCom<ComScrollPattern, IUIAutomationScrollPattern_> {
     IScrollProvider_ *prov_;
 public:
     explicit ComScrollPattern(IScrollProvider_ *p) : prov_(p) {}
-    ~ComScrollPattern() { tt::com_release_safe(prov_); }
+    ~ComScrollPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComScrollPattern, &ComScrollPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -686,11 +779,12 @@ public:
     HRESULT WINAPI get_CachedVerticallyScrollable(BOOL *r) override { return get_CurrentVerticallyScrollable(r); }
 };
 
-class ComScrollItemPattern final : public tt::Com<ComScrollItemPattern, IUIAutomationScrollItemPattern_> {
+class ComScrollItemPattern final : public UiaCom<ComScrollItemPattern, IUIAutomationScrollItemPattern_> {
     IScrollItemProvider_ *prov_;
 public:
     explicit ComScrollItemPattern(IScrollItemProvider_ *p) : prov_(p) {}
-    ~ComScrollItemPattern() { tt::com_release_safe(prov_); }
+    ~ComScrollItemPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComScrollItemPattern, &ComScrollItemPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -700,12 +794,13 @@ public:
     HRESULT WINAPI ScrollIntoView() override { return uia_prov_call(this, prov_, 3, [](auto *p) { return p->ScrollIntoView(); }); }
 };
 
-class ComSelectionPattern final : public tt::Com<ComSelectionPattern, IUIAutomationSelectionPattern_> {
+class ComSelectionPattern final : public UiaCom<ComSelectionPattern, IUIAutomationSelectionPattern_> {
     ISelectionProvider_ *prov_;
     bool is_v8_;
 public:
     ComSelectionPattern(ISelectionProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComSelectionPattern() { tt::com_release_safe(prov_); }
+    ~ComSelectionPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComSelectionPattern, &ComSelectionPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -728,12 +823,13 @@ public:
     HRESULT WINAPI get_CachedIsSelectionRequired(BOOL *r) override { return get_CurrentIsSelectionRequired(r); }
 };
 
-class ComSelectionItemPattern final : public tt::Com<ComSelectionItemPattern, IUIAutomationSelectionItemPattern_> {
+class ComSelectionItemPattern final : public UiaCom<ComSelectionItemPattern, IUIAutomationSelectionItemPattern_> {
     ISelectionItemProvider_ *prov_;
     bool is_v8_;
 public:
     ComSelectionItemPattern(ISelectionItemProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComSelectionItemPattern() { tt::com_release_safe(prov_); }
+    ~ComSelectionItemPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComSelectionItemPattern, &ComSelectionItemPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -757,11 +853,12 @@ public:
     HRESULT WINAPI get_CachedSelectionContainer(IUIAutomationElement_ **r) override { return get_CurrentSelectionContainer(r); }
 };
 
-class ComSynchronizedInputPattern final : public tt::Com<ComSynchronizedInputPattern, IUIAutomationSynchronizedInputPattern_> {
+class ComSynchronizedInputPattern final : public UiaCom<ComSynchronizedInputPattern, IUIAutomationSynchronizedInputPattern_> {
     ISynchronizedInputProvider_ *prov_;
 public:
     explicit ComSynchronizedInputPattern(ISynchronizedInputProvider_ *p) : prov_(p) {}
-    ~ComSynchronizedInputPattern() { tt::com_release_safe(prov_); }
+    ~ComSynchronizedInputPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComSynchronizedInputPattern, &ComSynchronizedInputPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -772,12 +869,13 @@ public:
     HRESULT WINAPI Cancel() override { return uia_prov_call(this, prov_, 4, [](auto *p) { return p->Cancel(); }); }
 };
 
-class ComTablePattern final : public tt::Com<ComTablePattern, IUIAutomationTablePattern_> {
+class ComTablePattern final : public UiaCom<ComTablePattern, IUIAutomationTablePattern_> {
     ITableProvider_ *prov_;
     bool is_v8_;
 public:
     ComTablePattern(ITableProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComTablePattern() { tt::com_release_safe(prov_); }
+    ~ComTablePattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComTablePattern, &ComTablePattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -808,12 +906,13 @@ public:
     HRESULT WINAPI get_CachedRowOrColumnMajor(int *r) override { return get_CurrentRowOrColumnMajor(r); }
 };
 
-class ComTableItemPattern final : public tt::Com<ComTableItemPattern, IUIAutomationTableItemPattern_> {
+class ComTableItemPattern final : public UiaCom<ComTableItemPattern, IUIAutomationTableItemPattern_> {
     ITableItemProvider_ *prov_;
     bool is_v8_;
 public:
     ComTableItemPattern(ITableItemProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComTableItemPattern() { tt::com_release_safe(prov_); }
+    ~ComTableItemPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComTableItemPattern, &ComTableItemPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -842,11 +941,12 @@ public:
     HRESULT WINAPI GetCachedColumnHeaderItems(IUIAutomationElementArray_ **r) override { return GetCurrentColumnHeaderItems(r); }
 };
 
-class ComTogglePattern final : public tt::Com<ComTogglePattern, IUIAutomationTogglePattern_> {
+class ComTogglePattern final : public UiaCom<ComTogglePattern, IUIAutomationTogglePattern_> {
     IToggleProvider_ *prov_;
 public:
     explicit ComTogglePattern(IToggleProvider_ *p) : prov_(p) {}
-    ~ComTogglePattern() { tt::com_release_safe(prov_); }
+    ~ComTogglePattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComTogglePattern, &ComTogglePattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -858,14 +958,15 @@ public:
     HRESULT WINAPI get_CachedToggleState(int *r) override { return get_CurrentToggleState(r); }
 };
 
-class ComTransformPattern final : public tt::Com<ComTransformPattern, IUIAutomationTransformPattern2_> {
+class ComTransformPattern final : public UiaCom<ComTransformPattern, IUIAutomationTransformPattern2_> {
     ITransformProvider_ *prov_ = nullptr;
     ITransformProvider2_ *prov2_ = nullptr;
     bool expose_v2_ = false;
 public:
     ComTransformPattern(ITransformProvider_ *p, ITransformProvider2_ *p2, bool v2)
         : prov_(p), prov2_(p2), expose_v2_(v2 || p2 != nullptr) {}
-    ~ComTransformPattern() { tt::com_release_safe(prov2_); tt::com_release_safe(prov_); }
+    ~ComTransformPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat2<ComTransformPattern, &ComTransformPattern::prov_, &ComTransformPattern::prov2_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -916,11 +1017,12 @@ public:
     HRESULT WINAPI get_CachedZoomMaximum(double *r) override { return get_CurrentZoomMaximum(r); }
 };
 
-class ComValuePattern final : public tt::Com<ComValuePattern, IUIAutomationValuePattern_> {
+class ComValuePattern final : public UiaCom<ComValuePattern, IUIAutomationValuePattern_> {
     IValueProvider_ *prov_;
 public:
     explicit ComValuePattern(IValueProvider_ *p) : prov_(p) {}
-    ~ComValuePattern() { tt::com_release_safe(prov_); }
+    ~ComValuePattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComValuePattern, &ComValuePattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -938,11 +1040,12 @@ public:
     HRESULT WINAPI get_CachedIsReadOnly(BOOL *r) override { return get_CurrentIsReadOnly(r); }
 };
 
-class ComWindowPattern final : public tt::Com<ComWindowPattern, IUIAutomationWindowPattern_> {
+class ComWindowPattern final : public UiaCom<ComWindowPattern, IUIAutomationWindowPattern_> {
     IWindowProvider_ *prov_;
 public:
     explicit ComWindowPattern(IWindowProvider_ *p) : prov_(p) {}
-    ~ComWindowPattern() { tt::com_release_safe(prov_); }
+    ~ComWindowPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComWindowPattern, &ComWindowPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -966,7 +1069,7 @@ public:
     HRESULT WINAPI get_CachedWindowInteractionState(int *r) override { return get_CurrentWindowInteractionState(r); }
 };
 
-class ComTextPattern final : public tt::Com<ComTextPattern, IUIAutomationTextPattern2_> {
+class ComTextPattern final : public UiaCom<ComTextPattern, IUIAutomationTextPattern2_> {
     ITextProvider_ *prov_ = nullptr;
     ITextProvider2_ *prov2_ = nullptr;
     bool expose_v2_ = false;
@@ -974,7 +1077,8 @@ class ComTextPattern final : public tt::Com<ComTextPattern, IUIAutomationTextPat
 public:
     ComTextPattern(ITextProvider_ *p, ITextProvider2_ *p2, bool v2, bool is_v8)
         : prov_(p), prov2_(p2), expose_v2_(v2 || p2 != nullptr), is_v8_(is_v8) {}
-    ~ComTextPattern() { tt::com_release_safe(prov2_); tt::com_release_safe(prov_); }
+    ~ComTextPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat2<ComTextPattern, &ComTextPattern::prov_, &ComTextPattern::prov2_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1071,12 +1175,13 @@ public:
     }
 };
 
-class ComTextEditPattern final : public tt::Com<ComTextEditPattern, IUIAutomationTextEditPattern_> {
+class ComTextEditPattern final : public UiaCom<ComTextEditPattern, IUIAutomationTextEditPattern_> {
     ITextEditProvider_ *prov_;
     bool is_v8_;
 public:
     ComTextEditPattern(ITextEditProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComTextEditPattern() { tt::com_release_safe(prov_); }
+    ~ComTextEditPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComTextEditPattern, &ComTextEditPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1155,12 +1260,13 @@ public:
     }
 };
 
-class ComCustomNavigationPattern final : public tt::Com<ComCustomNavigationPattern, IUIAutomationCustomNavigationPattern_> {
+class ComCustomNavigationPattern final : public UiaCom<ComCustomNavigationPattern, IUIAutomationCustomNavigationPattern_> {
     ICustomNavigationProvider_ *prov_;
     bool is_v8_;
 public:
     ComCustomNavigationPattern(ICustomNavigationProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComCustomNavigationPattern() { tt::com_release_safe(prov_); }
+    ~ComCustomNavigationPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComCustomNavigationPattern, &ComCustomNavigationPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1178,12 +1284,13 @@ public:
     }
 };
 
-class ComLegacyIAccessiblePattern final : public tt::Com<ComLegacyIAccessiblePattern, IUIAutomationLegacyIAccessiblePattern_> {
+class ComLegacyIAccessiblePattern final : public UiaCom<ComLegacyIAccessiblePattern, IUIAutomationLegacyIAccessiblePattern_> {
     ILegacyIAccessibleProvider_ *prov_;
     bool is_v8_;
 public:
     ComLegacyIAccessiblePattern(ILegacyIAccessibleProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComLegacyIAccessiblePattern() { tt::com_release_safe(prov_); }
+    ~ComLegacyIAccessiblePattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComLegacyIAccessiblePattern, &ComLegacyIAccessiblePattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1228,12 +1335,13 @@ public:
     HRESULT WINAPI GetIAccessible(IAccessible_uia_ **r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 6, [&](auto *p) { return p->GetIAccessible(r); }); }
 };
 
-class ComItemContainerPattern final : public tt::Com<ComItemContainerPattern, IUIAutomationItemContainerPattern_> {
+class ComItemContainerPattern final : public UiaCom<ComItemContainerPattern, IUIAutomationItemContainerPattern_> {
     IItemContainerProvider_ *prov_;
     bool is_v8_;
 public:
     ComItemContainerPattern(IItemContainerProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComItemContainerPattern() { tt::com_release_safe(prov_); }
+    ~ComItemContainerPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComItemContainerPattern, &ComItemContainerPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1256,11 +1364,12 @@ public:
     }
 };
 
-class ComVirtualizedItemPattern final : public tt::Com<ComVirtualizedItemPattern, IUIAutomationVirtualizedItemPattern_> {
+class ComVirtualizedItemPattern final : public UiaCom<ComVirtualizedItemPattern, IUIAutomationVirtualizedItemPattern_> {
     IVirtualizedItemProvider_ *prov_;
 public:
     explicit ComVirtualizedItemPattern(IVirtualizedItemProvider_ *p) : prov_(p) {}
-    ~ComVirtualizedItemPattern() { tt::com_release_safe(prov_); }
+    ~ComVirtualizedItemPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComVirtualizedItemPattern, &ComVirtualizedItemPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1270,12 +1379,13 @@ public:
     HRESULT WINAPI Realize() override { return uia_prov_call(this, prov_, 3, [](auto *p) { return p->Realize(); }); }
 };
 
-class ComAnnotationPattern final : public tt::Com<ComAnnotationPattern, IUIAutomationAnnotationPattern_> {
+class ComAnnotationPattern final : public UiaCom<ComAnnotationPattern, IUIAutomationAnnotationPattern_> {
     IAnnotationProvider_ *prov_;
     bool is_v8_;
 public:
     ComAnnotationPattern(IAnnotationProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComAnnotationPattern() { tt::com_release_safe(prov_); }
+    ~ComAnnotationPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComAnnotationPattern, &ComAnnotationPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1302,11 +1412,12 @@ public:
     HRESULT WINAPI get_CachedTarget(IUIAutomationElement_ **r) override { return get_CurrentTarget(r); }
 };
 
-class ComStylesPattern final : public tt::Com<ComStylesPattern, IUIAutomationStylesPattern_> {
+class ComStylesPattern final : public UiaCom<ComStylesPattern, IUIAutomationStylesPattern_> {
     IStylesProvider_ *prov_;
 public:
     explicit ComStylesPattern(IStylesProvider_ *p) : prov_(p) {}
-    ~ComStylesPattern() { tt::com_release_safe(prov_); }
+    ~ComStylesPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComStylesPattern, &ComStylesPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1399,12 +1510,13 @@ public:
     HRESULT WINAPI GetCachedExtendedPropertiesAsArray(ExtendedProperty_ **arr, int *cnt) override { return GetCurrentExtendedPropertiesAsArray(arr, cnt); }
 };
 
-class ComSpreadsheetPattern final : public tt::Com<ComSpreadsheetPattern, IUIAutomationSpreadsheetPattern_> {
+class ComSpreadsheetPattern final : public UiaCom<ComSpreadsheetPattern, IUIAutomationSpreadsheetPattern_> {
     ISpreadsheetProvider_ *prov_;
     bool is_v8_;
 public:
     ComSpreadsheetPattern(ISpreadsheetProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComSpreadsheetPattern() { tt::com_release_safe(prov_); }
+    ~ComSpreadsheetPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComSpreadsheetPattern, &ComSpreadsheetPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1423,12 +1535,13 @@ public:
     }
 };
 
-class ComSpreadsheetItemPattern final : public tt::Com<ComSpreadsheetItemPattern, IUIAutomationSpreadsheetItemPattern_> {
+class ComSpreadsheetItemPattern final : public UiaCom<ComSpreadsheetItemPattern, IUIAutomationSpreadsheetItemPattern_> {
     ISpreadsheetItemProvider_ *prov_;
     bool is_v8_;
 public:
     ComSpreadsheetItemPattern(ISpreadsheetItemProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComSpreadsheetItemPattern() { tt::com_release_safe(prov_); }
+    ~ComSpreadsheetItemPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComSpreadsheetItemPattern, &ComSpreadsheetItemPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1451,12 +1564,13 @@ public:
     HRESULT WINAPI GetCachedAnnotationTypes(SAFEARRAY **r) override { return GetCurrentAnnotationTypes(r); }
 };
 
-class ComTextChildPattern final : public tt::Com<ComTextChildPattern, IUIAutomationTextChildPattern_> {
+class ComTextChildPattern final : public UiaCom<ComTextChildPattern, IUIAutomationTextChildPattern_> {
     ITextChildProvider_ *prov_;
     bool is_v8_;
 public:
     ComTextChildPattern(ITextChildProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComTextChildPattern() { tt::com_release_safe(prov_); }
+    ~ComTextChildPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComTextChildPattern, &ComTextChildPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1483,12 +1597,13 @@ public:
     }
 };
 
-class ComDragPattern final : public tt::Com<ComDragPattern, IUIAutomationDragPattern_> {
+class ComDragPattern final : public UiaCom<ComDragPattern, IUIAutomationDragPattern_> {
     IDragProvider_ *prov_;
     bool is_v8_;
 public:
     ComDragPattern(IDragProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
-    ~ComDragPattern() { tt::com_release_safe(prov_); }
+    ~ComDragPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComDragPattern, &ComDragPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1513,11 +1628,12 @@ public:
     HRESULT WINAPI GetCachedGrabbedItems(IUIAutomationElementArray_ **r) override { return GetCurrentGrabbedItems(r); }
 };
 
-class ComDropTargetPattern final : public tt::Com<ComDropTargetPattern, IUIAutomationDropTargetPattern_> {
+class ComDropTargetPattern final : public UiaCom<ComDropTargetPattern, IUIAutomationDropTargetPattern_> {
     IDropTargetProvider_ *prov_;
 public:
     explicit ComDropTargetPattern(IDropTargetProvider_ *p) : prov_(p) {}
-    ~ComDropTargetPattern() { tt::com_release_safe(prov_); }
+    ~ComDropTargetPattern() = default;
+    static void destroy(void *p) { uia_destroy_pat1<ComDropTargetPattern, &ComDropTargetPattern::prov_>(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
