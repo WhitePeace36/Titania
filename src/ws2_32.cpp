@@ -157,13 +157,9 @@ static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, i
         do pr = poll(&pf, 1, 0); while (pr < 0 && errno == EINTR);
         if (pr == 0) { errno = EAGAIN; return -1; }
     }
-    struct FreeGuard { char *p; ~FreeGuard() { free(p); } } fg{ nullptr };
-    char *buf = stk;
-    if (total > sizeof stk) {
-        buf = (char *)malloc(total);
-        if (!buf) { errno = ENOMEM; return -1; }
-        fg.p = buf;
-    }
+    tt::Malloc<char> heap_buf(total > sizeof stk ? (char *)malloc(total) : nullptr);
+    if (total > sizeof stk && !heap_buf) { errno = ENOMEM; return -1; }
+    char *buf = heap_buf ? heap_buf.get() : stk;
     msghdr bm = *m;
     iovec biov = { buf, total };
     bm.msg_iov = &biov;

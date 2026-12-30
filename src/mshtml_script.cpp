@@ -1280,7 +1280,7 @@ public:
         }
         if (snap.empty()) return kDispEUnknown_s;
 
-        BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(name.c_str()), (UINT)name.size());
+        BSTR bnm = tt_alloc_bstr(name);
         if (!bnm) return E_OUTOFMEMORY;
         tt::CallRefs refs;
         auto safe_rel = [](void *p) {

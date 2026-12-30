@@ -31,6 +31,8 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/guid_hash.h"
+#include "util/istream_read.h"
 #include "util/oleaut_decl.h"
 #include "util/try_alloc.h"
 #include "util/wire_buf.h"
@@ -526,49 +528,29 @@ public:
         if (!pstm || !tt_probe_com_iface(pstm, 5, true)) return E_INVALIDARG;
         tt::SelfPin<tt::IUnknown> pin(static_cast<IMoniker *>(this));
         /* the CLSID, the extra text's size in bytes and the text with its NUL */
-        struct { GUID clsid; ULONG bytes; } h;
+        struct { GUID clsid; ULONG bytes; } h{};
         static_assert(sizeof h == 20);
-        ULONG got = 0;
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = ((IStream *)pstm)->Read(&h, sizeof h, &got); }
-        if (hr < 0 || got != sizeof h || (h.bytes & 1)) return E_FAIL;
-        tt::TryBuf *acc = nullptr;
+        if (tt_istream_read_exact(pstm, &h, sizeof h, nullptr, E_FAIL, false, true) < 0 || (h.bytes & 1))
+            return E_FAIL;
+        tt::TryBuf acc;
         if (h.bytes) {
-            acc = new (std::nothrow) tt::TryBuf();
-            if (!acc) return E_OUTOFMEMORY;
-            tt::UnwindUndo acc_u(acc, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, false);
-            size_t cap = h.bytes < 65536u ? (size_t)h.bytes : 65536u;
-            BYTE *chunk = (BYTE *)tt_heap_alloc(cap, false);
-            if (!chunk) { acc_u.end(); delete acc; return E_OUTOFMEMORY; }
-            tt::UnwindUndo ch_u(chunk, tt_heap_free);
-            ULONG left = h.bytes;
-            HRESULT lhr = S_OK;
-            while (left > 0) {
-                ULONG want = left > (ULONG)cap ? (ULONG)cap : left;
-                got = 0;
-                { tt::AppCall app; hr = ((IStream *)pstm)->Read(chunk, want, &got); }
-                if (hr < 0 || got == 0 || got > want) { lhr = E_FAIL; break; }
-                if (!acc->append(chunk, got)) { lhr = E_OUTOFMEMORY; break; }
-                left -= got;
-            }
-            ch_u.end();
-            tt_heap_free(chunk);
-            acc_u.end();
-            if (lhr < 0) { delete acc; return lhr; }
+            HRESULT lhr = tt_istream_read_all(pstm, acc, h.bytes);
+            if (lhr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+            if (lhr < 0 || acc.size() != h.bytes) return E_FAIL;
         }
-        if (acc && acc->size()) {
-            size_t total_w = acc->size() / sizeof(WCHAR);
+        if (acc.size()) {
+            size_t total_w = acc.size() / sizeof(WCHAR);
             size_t wlen = total_w;
-            const WCHAR *wp = reinterpret_cast<const WCHAR *>(acc->data());
+            const WCHAR *wp = reinterpret_cast<const WCHAR *>(acc.data());
             while (wlen > 0 && wp[wlen - 1] == 0) wlen--;
-            if (wlen > UINT32_MAX / sizeof(WCHAR) - 1u) { delete acc; return E_FAIL; }
+            if (wlen > UINT32_MAX / sizeof(WCHAR) - 1u) return E_FAIL;
             if (wlen > 0 && wlen == total_w) {
                 WCHAR nul = 0;
-                if (!acc->append(&nul, sizeof(nul))) { delete acc; return E_OUTOFMEMORY; }
+                if (!acc.append(&nul, sizeof(nul))) return E_OUTOFMEMORY;
             }
             clsid_ = h.clsid;
             if (wlen > 0) {
-                data_buf_ = std::move(*acc);
+                data_buf_ = std::move(acc);
                 data_wlen_ = wlen;
             } else {
                 data_buf_ = tt::TryBuf();
@@ -579,7 +561,6 @@ public:
             data_buf_ = tt::TryBuf();
             data_wlen_ = 0;
         }
-        delete acc;
         return S_OK;
     }
     HRESULT WINAPI Save(void *pstm, BOOL clear_dirty) override
@@ -594,16 +575,12 @@ public:
             if (!snap) return E_OUTOFMEMORY;
         }
         tt::UnwindUndo snap_u(snap, tt_heap_free);
-        ULONG put = 0;
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = ((IStream *)pstm)->Write(&h, sizeof h, &put); }
-        if (hr < 0 || put != sizeof h) { snap_u.end(); if (snap) tt_heap_free(snap); return E_FAIL; }
-        if (h.bytes) {
-            { tt::AppCall app; hr = ((IStream *)pstm)->Write(snap, h.bytes, &put); }
-        }
+        HRESULT hr = tt_istream_write_exact(pstm, &h, sizeof h, nullptr, E_FAIL, false, true);
+        if (hr >= 0 && h.bytes)
+            hr = tt_istream_write_exact(pstm, snap, h.bytes, nullptr, E_FAIL, false, true);
         snap_u.end();
         if (snap) tt_heap_free(snap);
-        return !h.bytes || (hr >= 0 && put == h.bytes) ? S_OK : E_FAIL;
+        return hr >= 0 ? S_OK : (hr == E_OUTOFMEMORY ? E_OUTOFMEMORY : E_FAIL);
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override { if (!sz) return E_POINTER; *sz = sizeof(GUID) + 4 + data_bytes(); return S_OK; }
     HRESULT WINAPI BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
@@ -924,14 +901,13 @@ public:
         if (!tt::com_addref_safe(u)) return E_INVALIDARG;
         tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         IStream *stm = (IStream *)pstm;
-        ULONGLONG pos = 0;
-        HRESULT shr = E_FAIL;
-        { tt::AppCall app; shr = stm->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); }
+        uint64_t pos = 0;
+        HRESULT shr = tt_istream_seek(stm, 0, 1 /* STREAM_SEEK_CUR */, &pos, true);
         bool have_pos = shr >= 0;
         auto cm = api<HRESULT (WINAPI *)(IStream *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoMarshalInterface");
         HRESULT hr = cm(stm, &IID_IUnknown_e, u, 0 /* MSHCTX_LOCAL */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
         if (hr == (HRESULT)0x8007000E /* E_OUTOFMEMORY */ && have_pos) {
-            { tt::AppCall app; shr = stm->Seek((LONGLONG)pos, 0 /* STREAM_SEEK_SET */, nullptr); }
+            shr = tt_istream_seek(stm, (int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr, true);
             if (shr >= 0)
                 hr = cm(stm, &IID_IUnknown_e, u, 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
         }
@@ -3934,15 +3910,7 @@ int g_malloc_spy_in_use = 0;
 std::unordered_set<void *> g_malloc_spy_ptrs;
 tt::IUnknown *g_surrogate = nullptr;
 GUID g_surrogate_pid = {};
-struct GuidHash {
-    size_t operator()(const GUID &g) const noexcept {
-        uint64_t a, b;
-        memcpy(&a, &g, 8);
-        memcpy(&b, (const char *)&g + 8, 8);
-        return (size_t)(a ^ (b * 0x9e3779b97f4a7c15ull));
-    }
-};
-std::unordered_map<GUID, tt::IUnknown *, GuidHash> g_channel_hooks;
+std::unordered_map<GUID, tt::IUnknown *, tt::GuidHash> g_channel_hooks;
 bool g_debug_orpc_hook = false;
 
 /* ---- User-marshal alignment & bounds-checked wire helpers (shared in util/wire_buf.h) ---- */
@@ -4276,20 +4244,15 @@ static WINAPI BOOL tt_CoIsOle1Class(const GUID *clsid)
 static WINAPI HRESULT tt_CoMarshalHresult(IStream *stm, HRESULT hr_val)
 {
     if (!stm || !tt_probe_com_iface(stm, 5, true)) return E_INVALIDARG;
-    ULONG put = 0;
-    HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = stm->Write(&hr_val, sizeof hr_val, &put); }
-    return (hr >= 0 && put == sizeof hr_val) ? S_OK : (hr < 0 ? hr : E_FAIL);
+    return tt_istream_write_exact(stm, &hr_val, sizeof hr_val, nullptr, E_FAIL, false, true);
 }
 static WINAPI HRESULT tt_CoUnmarshalHresult(IStream *stm, HRESULT *out)
 {
     if (!stm || !out || !tt_mem_writable(out, sizeof *out) || !tt_probe_com_iface(stm, 5, true)) return E_INVALIDARG;
-    ULONG got = 0;
     HRESULT val = 0;
-    HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = stm->Read(&val, sizeof val, &got); }
-    if (hr >= 0 && got == sizeof val) { return tt_poke(out, val) ? S_OK : E_INVALIDARG; }
-    return hr < 0 ? hr : E_FAIL;
+    HRESULT hr = tt_istream_read_exact(stm, &val, sizeof val, nullptr, E_FAIL, false, true);
+    if (hr >= 0) return tt_poke(out, val) ? S_OK : E_INVALIDARG;
+    return hr;
 }
 
 static WINAPI HRESULT tt_CoQueryClientBlanket(DWORD *authn_svc, DWORD *authz_svc, WCHAR **princ, DWORD *authn_level,
@@ -5168,7 +5131,7 @@ static WINAPI HRESULT tt_OleConvertIStorageToOLESTREAM(IStorage *stg, OLESTREAM_
             });
             if (tt_probe_com_iface(nat, 13, true)) {
                 STATSTG st = {};
-                { tt::AppCall app; nat->Stat(&st, STATFLAG_NONAME); }
+                (void)tt_istream_stat(nat, &st, sizeof st, STATFLAG_NONAME, true);
                 if (st.cbSize > 0xFFFFFFFFull) {
                     nat_u.end();
                     { tt::AppCall app; nat->Release(); }
@@ -5176,37 +5139,13 @@ static WINAPI HRESULT tt_OleConvertIStorageToOLESTREAM(IStorage *stg, OLESTREAM_
                     delete payload;
                     return (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */;
                 }
-                uint64_t left = st.cbSize;
-                constexpr size_t kChunk = 65536u;
-                uint8_t *chunk = (uint8_t *)tt_heap_alloc(kChunk, false);
-                if (!chunk) {
+                if (st.cbSize > 0 && tt_istream_read_all(nat, *payload, st.cbSize) == E_OUTOFMEMORY) {
                     nat_u.end();
                     { tt::AppCall app; nat->Release(); }
                     pay_u.end();
                     delete payload;
                     return E_OUTOFMEMORY;
                 }
-                tt::UnwindUndo ch_u(chunk, tt_heap_free);
-                while (left) {
-                    ULONG want = left < kChunk ? (ULONG)left : (ULONG)kChunk;
-                    ULONG got = 0;
-                    HRESULT rhr = E_FAIL;
-                    { tt::AppCall app; rhr = nat->Read(chunk, want, &got); }
-                    if (rhr < 0 || !got) break;
-                    if (got > want) got = want;
-                    if (!payload->append(chunk, got)) {
-                        ch_u.end();
-                        tt_heap_free(chunk);
-                        nat_u.end();
-                        { tt::AppCall app; nat->Release(); }
-                        pay_u.end();
-                        delete payload;
-                        return E_OUTOFMEMORY;
-                    }
-                    left -= got;
-                }
-                ch_u.end();
-                tt_heap_free(chunk);
                 nat_u.end();
                 { tt::AppCall app; nat->Release(); }
             } else {
@@ -5308,9 +5247,8 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorage(OLESTREAM_ *os, IStorage 
         while (left > 0) {
             DWORD chunk = left > (DWORD)cap ? (DWORD)cap : left;
             if (olestm_get(os, get_fn, buf, chunk) != chunk) { ret = (HRESULT)0x800401C0; break; }
-            ULONG put = 0;
-            { tt::AppCall app; hr = nat->Write(buf, chunk, &put); }
-            if (hr < 0 || put != chunk) { ret = hr < 0 ? hr : (HRESULT)0x8003001D /* STG_E_WRITEFAULT */; break; }
+            hr = tt_istream_write_exact(nat, buf, chunk, nullptr, (HRESULT)0x8003001D /* STG_E_WRITEFAULT */, false, true);
+            if (hr < 0) { ret = hr; break; }
             left -= chunk;
         }
         nat_u.end();
@@ -7273,23 +7211,17 @@ static WINAPI HRESULT tt_ReadStringStream(IStream *pstm, WCHAR **ppsz)
     *ppsz = nullptr;
     if (!pstm || !tt_probe_com_iface(pstm, 5, true)) return E_INVALIDARG;
     DWORD cb = 0;
-    ULONG got = 0;
-    HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = pstm->Read(&cb, sizeof cb, &got); }
+    HRESULT hr = tt_istream_read_exact(pstm, &cb, sizeof cb, nullptr, (HRESULT)0x8003001E /* STG_E_READFAULT */, false, true);
     if (hr < 0) return hr;
-    if (got != sizeof cb) return (HRESULT)0x8003001E; /* STG_E_READFAULT */
     if (cb == 0) return S_OK;
     if (cb & 1) return (HRESULT)0x8003001E;
+    tt::TryBuf raw;
+    hr = tt_istream_read_all(pstm, raw, cb);
+    if (hr < 0) return hr;
+    if (raw.size() != cb) return (HRESULT)0x8003001E;
     WCHAR *s = (WCHAR *)co_alloc(cb);
     if (!s) return E_OUTOFMEMORY;
-    tt::UnwindUndo s_u(s, [](void *p) { tt_CoTaskMemFree(p); }, false);
-    got = 0;
-    { tt::AppCall app; hr = pstm->Read(s, cb, &got); }
-    s_u.end();
-    if (hr < 0 || got != cb) {
-        tt_CoTaskMemFree(s);
-        return hr < 0 ? hr : (HRESULT)0x8003001E;
-    }
+    memcpy(s, raw.data(), cb);
     s[cb / sizeof(WCHAR) - 1] = 0;
     if (!tt_poke(ppsz, s)) {
         tt_CoTaskMemFree(s);
@@ -7308,14 +7240,10 @@ static WINAPI HRESULT tt_WriteStringStream(IStream *pstm, const WCHAR *psz)
         if (bytes > (uint64_t)UINT32_MAX) return E_INVALIDARG;
         cb = (DWORD)bytes;
     }
-    ULONG put = 0;
-    HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = pstm->Write(&cb, sizeof cb, &put); }
-    if (hr < 0 || put != sizeof cb) return hr < 0 ? hr : (HRESULT)0x8003001D; /* STG_E_WRITEFAULT */
+    HRESULT hr = tt_istream_write_exact(pstm, &cb, sizeof cb, nullptr, (HRESULT)0x8003001D /* STG_E_WRITEFAULT */, false, true);
+    if (hr < 0) return hr;
     if (!cb) return S_OK;
-    put = 0;
-    { tt::AppCall app; hr = pstm->Write(psz, cb, &put); }
-    return (hr >= 0 && put == cb) ? S_OK : (hr < 0 ? hr : (HRESULT)0x8003001D);
+    return tt_istream_write_exact(pstm, psz, cb, nullptr, (HRESULT)0x8003001D, /*src_is_guest=*/true, true);
 }
 static WINAPI ULONG tt_StgPropertyLengthAsVariant(const SPV_ *pProp, ULONG cbProp, USHORT CodePage, BYTE bReserved)
 {

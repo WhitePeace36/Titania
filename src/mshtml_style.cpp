@@ -2044,7 +2044,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         }
         p->vt = VT_BSTR;
         if (!found) { p->bstrVal = nullptr; return S_OK; }
-        BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(val.c_str()), (UINT)val.size());
+        BSTR b = tt_alloc_bstr(val);
         if (!b) { p->vt = VT_EMPTY; return E_OUTOFMEMORY; }
         p->bstrVal = b;
         return S_OK;
@@ -2210,7 +2210,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         }
         val->vt = VT_BSTR;
         if (!found) { val->bstrVal = nullptr; return S_OK; }
-        BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(sval.c_str()), (UINT)sval.size());
+        BSTR b = tt_alloc_bstr(sval);
         if (!b) { val->vt = VT_EMPTY; return E_OUTOFMEMORY; }
         val->bstrVal = b;
         return S_OK;
@@ -2300,7 +2300,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 ||
                 !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, sizeof(VARIANT)))
                 return E_INVALIDARG;
-            BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
+            BSTR bnm = tt_alloc_bstr(nm);
             if (!bnm) return E_OUTOFMEMORY;
             tt::UnwindUndo bnm_u(bnm, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = core_set_attribute(bnm, pdp->rgvarg[0], 0);
@@ -2309,7 +2309,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             return hr;
         }
         if ((wFlags & 2) && pvarRes) {
-            BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
+            BSTR bnm = tt_alloc_bstr(nm);
             if (!bnm) return E_OUTOFMEMORY;
             tt::UnwindUndo bnm_u(bnm, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = core_get_attribute(bnm, 0, pvarRes);
@@ -2833,7 +2833,7 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
         }
         p->vt = VT_BSTR;
         if (!found) { p->bstrVal = nullptr; return S_OK; }
-        BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(val.c_str()), (UINT)val.size());
+        BSTR b = tt_alloc_bstr(val);
         if (!b) { p->vt = VT_EMPTY; return E_OUTOFMEMORY; }
         p->bstrVal = b;
         return S_OK;
@@ -2999,7 +2999,7 @@ public:
         bool found = resolve_cascaded_prop(bridge_, css, sval);
         val->vt = VT_BSTR;
         if (!found) { val->bstrVal = nullptr; return S_OK; }
-        BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(sval.c_str()), (UINT)sval.size());
+        BSTR b = tt_alloc_bstr(sval);
         if (!b) { val->vt = VT_EMPTY; return E_OUTOFMEMORY; }
         val->bstrVal = b;
         return S_OK;

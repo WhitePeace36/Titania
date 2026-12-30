@@ -1918,7 +1918,8 @@ struct PrintTagSink final : tt::Com<PrintTagSink, ID2D1CommandSink4> {
     HRESULT WINAPI DrawSpriteBatch(tt::IUnknown *, UINT32, UINT32, ID2D1Bitmap *, UINT32, UINT32) override { return S_OK; }
     HRESULT WINAPI SetPrimitiveBlend2(UINT32) override { return S_OK; }
 };
-struct PrintControl final : tt::Com<PrintControl, ID2D1PrintControl> {
+struct PrintControl final : ID2D1PrintControl {
+    LONG refs_ = 1;
     Device *dev;
     tt::IUnknown *wic = nullptr;
     tt::IUnknown *doc_target = nullptr;
@@ -1931,14 +1932,40 @@ struct PrintControl final : tt::Com<PrintControl, ID2D1PrintControl> {
         /* Adopts caller-AddRef'd w and t so constructor never runs guest AppCalls. */
         d->AddRef();
     }
-    ~PrintControl()
+    ~PrintControl() = default;
+    static void destroy(void *p)
     {
-        tt::CallRefs refs;
-        if (dev) refs.hold(dev, [](void *x) { static_cast<Device *>(x)->Release(); });
-        if (wic) refs.hold(wic, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
-        if (doc_target) tt::com_release_safe(doc_target);
+        auto *self = static_cast<PrintControl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            if (tt::IUnknown *t = self->doc_target) { self->doc_target = nullptr; tt::com_release_safe(t); }
+            if (tt::IUnknown *w = self->wic) { self->wic = nullptr; tt::com_release_safe(w); }
+            if (Device *d = self->dev) { self->dev = nullptr; d->Release(); }
+            rearm.end();
+        }
+        delete self;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1PrintControl }); }
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector, visibility("hidden"))) destroy_cold(uintptr_t self, uintptr_t)
+    {
+        destroy(reinterpret_cast<void *>(self));
+        return 0;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+        return (ULONG)r;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        const GUID *piid = tt_refiid_ptr(iid);
+        HRESULT hr = tt_com_qi_check1(piid, out, &IID_ID2D1PrintControl, true);
+        if (hr != S_OK) return hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<ID2D1PrintControl *>(this), static_cast<ID2D1PrintControl *>(this));
+    }
     HRESULT WINAPI AddPage(ID2D1CommandList *cl_iface, D2D1_SIZE_F page_size, tt::IUnknown *ticket, D2D1_TAG *tag1, D2D1_TAG *tag2) override;
     HRESULT WINAPI Close() override
     {

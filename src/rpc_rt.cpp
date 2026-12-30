@@ -28,6 +28,7 @@
 #include "util/random.h"
 #include "util/fnv1a.h"
 #include "util/guid.h"
+#include "util/guid_hash.h"
 #include "util/url_pct.h"
 #include "util/flock_ns.h"
 #include "util/poll_eintr.h"
@@ -110,7 +111,6 @@ static bool rpc_try_str_assign(std::string &dst, const std::string &src) noexcep
     return true;
 }
 static bool rpc_poke_ptr(void *dst, void *val) { return tt_poke((void **)dst, val); }
-struct GuidHash { size_t operator()(const GUID &g) const { return (size_t)tt_fnv1a_64(&g, sizeof(g)); } };
 struct GuidEq { bool operator()(const GUID &a, const GUID &b) const { return tt_guid_eq(a, b); } };
 
 constexpr DWORD RPC_S_DUPLICATE_ENDPOINT = 1740, RPC_S_SERVER_TOO_BUSY = 1723, RPC_S_ACCESS_DENIED = 5, RPC_S_INVALID_SECURITY_DESC = 1338,
@@ -592,7 +592,7 @@ struct Endpoint { Protseq ps; std::string protseq, name, path; int fd; };
 enum CtxHold : uint8_t { HOLD_NONE = 0, HOLD_SHARED = 1, HOLD_EXCL = 2 };
 struct SCtx { NDR_SCONTEXT_ h; GUID uuid; void (WINAPI *rundown)(void *); bool registered; int excl; int shared; int users; pthread_t owner; bool retired = false; SCtx *next_retired = nullptr; };
 struct CallCtx { SCtx *s; CtxHold hold; bool released; };
-struct Assoc { DWORD pid; uint64_t id; Protseq ps; int conns = 0; std::unordered_map<GUID, SCtx *, GuidHash, GuidEq> ctxs; };
+struct Assoc { DWORD pid; uint64_t id; Protseq ps; int conns = 0; std::unordered_map<GUID, SCtx *, tt::GuidHash, GuidEq> ctxs; };
 struct ServerCall {
     Binding binding;
     Assoc *assoc = nullptr;

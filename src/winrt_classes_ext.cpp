@@ -111,16 +111,7 @@ static inline F lookup_api(const char *dll, const char *name)
     return (F)tt_builtin_lookup(dll, name);
 }
 
-struct SelfPin {
-    tt::IUnknown *u;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
-        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
-    { if (u) u->AddRef(); }
-    __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
+using SelfPin = tt::SelfPin<tt::IUnknown>;
 
 /* Heap-backed RAII box freed on normal exit or SEH/longjmp unwind (never passes stack address to tt_undos). */
 template <class T> struct WinrtUnwindBox {
@@ -10709,6 +10700,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
 
     Direct3D11CaptureFramePoolImpl *next_retired_ = nullptr;
     static inline Direct3D11CaptureFramePoolImpl *retired_pools_ = nullptr;
+    static inline std::atomic<int> retired_mta_releases_{ 0 };
     static void drain_retired_list(void *p)
     {
         if (tt_unwind_ending) return;
@@ -10722,11 +10714,31 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             rest.end();
         }
     }
+    static void drain_retired_mta()
+    {
+        if (tt_unwind_ending || tt_nosuspend || !tt_thread_has_teb()) return;
+        int cur = retired_mta_releases_.load(std::memory_order_acquire);
+        while (cur > 0) {
+            if (retired_mta_releases_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                tt_com_mta_usage(-1);
+                cur = retired_mta_releases_.load(std::memory_order_acquire);
+            }
+        }
+    }
     static void drain_retired_pools()
     {
-        if (__builtin_expect(!__atomic_load_n(&retired_pools_, __ATOMIC_ACQUIRE), 1)) return;
-        Direct3D11CaptureFramePoolImpl *list = __atomic_exchange_n(&retired_pools_, (Direct3D11CaptureFramePoolImpl *)nullptr, __ATOMIC_ACQ_REL);
-        drain_retired_list(list);
+        if (tt_unwind_ending || tt_nosuspend || !tt_thread_has_teb()) return;
+        tt::UnwindUndo mta_drain_u((void *)1, [](void *) {
+            if (retired_mta_releases_.load(std::memory_order_acquire) > 0)
+                drain_retired_mta();
+        });
+        if (__atomic_load_n(&retired_pools_, __ATOMIC_ACQUIRE)) {
+            Direct3D11CaptureFramePoolImpl *list = __atomic_exchange_n(&retired_pools_, (Direct3D11CaptureFramePoolImpl *)nullptr, __ATOMIC_ACQ_REL);
+            drain_retired_list(list);
+        }
+        mta_drain_u.end();
+        if (__builtin_expect(retired_mta_releases_.load(std::memory_order_acquire) > 0, 0))
+            drain_retired_mta();
     }
     void add_life_ref() { life_refs_.fetch_add(1, std::memory_order_acq_rel); }
     void drop_life_ref()
@@ -10776,36 +10788,80 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     static DWORD WINAPI dispatch_worker_proc(void *arg)
     {
         auto *self = static_cast<Direct3D11CaptureFramePoolImpl *>(arg);
-        tt::UnwindUndo life_undo(self, [](void *p) { static_cast<Direct3D11CaptureFramePoolImpl *>(p)->drop_life_ref(); });
-        tt::UnwindUndo mta_undo(nullptr, [](void *p) { if (p) tt_com_mta_usage(-1); });
-        tt_com_mta_usage(1);
-        mta_undo.held((void *)1);
+        tt::UnwindUndo life_undo(self, [](void *p) {
+            auto *s = static_cast<Direct3D11CaptureFramePoolImpl *>(p);
+            if (!s) return;
+            if (tt_unwind_ending) s->drop_life_refs_deferred(1);
+            else s->drop_life_ref();
+        }, /*at_end=*/true);
+        tt::UnwindUndo mta_undo(nullptr, [](void *p) {
+            if (!p) return;
+            if (tt_unwind_ending) {
+                retired_mta_releases_.fetch_add(1, std::memory_order_acq_rel);
+            } else {
+                tt_com_mta_usage(-1);
+            }
+        }, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            tt_com_mta_usage(1);
+            mta_undo.held((void *)1);
+        }
         for (;;) {
+            tt::UnwindUndo ref_undo(nullptr, [](void *p) {
+                auto *s = static_cast<Direct3D11CaptureFramePoolImpl *>(p);
+                if (!s) return;
+                if (tt_unwind_ending) s->release_deferred();
+                else s->Release();
+            }, /*at_end=*/true);
             {
                 tt::ScopedLock l(self->mu_);
                 while ((!self->dispatch_pending_ || self->dispatch_starting_) && !self->dispatch_stop_ && !tt_process_only_exiter())
                     tt_cond_wait_look(&self->dispatch_cv_, &self->mu_);
                 if (self->dispatch_stop_ || tt_process_only_exiter()) break;
-                if (!self->try_grab()) break;
+                {
+                    tt::NoStop ns;
+                    if (!self->try_grab()) break;
+                    ref_undo.held(self);
+                }
                 self->dispatch_pending_ = false;
             }
-            {
-                tt::UnwindUndo ref_undo(self, [](void *p) { static_cast<Direct3D11CaptureFramePoolImpl *>(p)->Release(); });
-                self->dispatch_frame_arrived();
-                ref_undo.end();
-            }
+            self->dispatch_frame_arrived();
             bool stop = false;
             {
                 tt::ScopedLock l(self->mu_);
                 stop = self->dispatch_stop_;
             }
-            ULONG rem = self->Release();
+            ULONG rem = 0;
+            {
+                tt::NoStop ns;
+                ref_undo.end();
+                LONG r = __atomic_sub_fetch(&self->refs_, 1, __ATOMIC_ACQ_REL);
+                rem = (ULONG)r;
+                if (!r) {
+                    {
+                        tt::PlainLock l(self->mu_);
+                        self->closed_ = true;
+                        self->dispatch_stop_ = true;
+                        pthread_cond_broadcast(&self->dispatch_cv_);
+                    }
+                    self->drop_life_refs_deferred(1);
+                }
+            }
+            if (rem == 0) drain_retired_pools();
             if (stop || rem == 0) break;
         }
-        mta_undo.end();
-        tt_com_mta_usage(-1);
-        life_undo.end();
-        self->drop_life_ref();
+        {
+            tt::NoStop ns;
+            mta_undo.end();
+            retired_mta_releases_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        {
+            tt::NoStop ns;
+            life_undo.end();
+            self->drop_life_refs_deferred(1);
+        }
+        drain_retired_pools();
         return 0;
     }
 
@@ -12221,10 +12277,22 @@ class InspectableVectorIteratorImpl final : public IIterator_<tt::IInspectable *
     size_t idx_ = 0;
     ~InspectableVectorIteratorImpl()
     {
-        tt::CallRefs refs;
-        for (auto *p : items_) if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
-        items_.clear();
         pthread_mutex_destroy(&mu_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<InspectableVectorIteratorImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->items_.empty()) {
+                tt::IInspectable *cur = self->items_.back();
+                self->items_.pop_back();
+                if (cur) tt::com_release_safe(cur);
+            }
+            rearm.end();
+        }
+        delete self;
     }
     InspectableVectorIteratorImpl(const GUID &iid, std::vector<tt::IInspectable *> items)
         : iid_(iid), items_(std::move(items)) {}
@@ -12256,7 +12324,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &iid_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IIterator", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }

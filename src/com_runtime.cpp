@@ -97,21 +97,10 @@ using namespace ttcom;
 /* ------------------------------------------------------------------ registered class objects */
 
 namespace {
-struct GuidHash {
-    size_t operator()(const GUID &g) const noexcept
-    {
-        uint64_t a, b;
-        memcpy(&a, &g, 8);
-        memcpy(&b, (const char *)&g + 8, 8);
-        uint64_t h = a ^ (b * 0x9E3779B97F4A7C15ull);
-        h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
-        return (size_t)h;
-    }
-};
 struct reg_class { GUID clsid; tt::IUnknown *obj; DWORD ctx, flags, cookie; long apt; bool used; int in_use = 0; bool revoked = false; };
 pthread_rwlock_t classes_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<DWORD, reg_class> classes;
-std::unordered_map<GUID, std::vector<DWORD>, GuidHash> classes_by_clsid;
+std::unordered_map<GUID, std::vector<DWORD>, tt::GuidHash> classes_by_clsid;
 int classes_live_count;                                     /* atomic mirror of classes.size() for lock-free empty fast path */
 DWORD next_cookie;
 bool local_suspended;                                       /* CoSuspendClassObjects */

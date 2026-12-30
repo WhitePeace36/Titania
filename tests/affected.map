@@ -24529,3 +24529,20 @@ src/p4_com_classes.cpp                 ^test_h51_p0_mfattr_sibs_1440\b
 src/p4_tail_w4.cpp                     ^test_h51_p0_mfattr_sibs_1440\b
 src/msxml_http.cpp                     ^test_h51_p0_mfattr_sibs_1440\b
 tests/test_h51_p0_mfattr_sibs_1440.c   ^test_h51_p0_mfattr_sibs_1440\b
+
+# test_h51_p1_com9_av11_uni8_1440: Bug Hunt 51 Tail (H51-COM-09/10, H51-AV-10/11, H51-UNI-07/08, H50-UNI-03/04)
+src/winrt_classes_ext.cpp             ^test_h51_p1_com9_av11_uni8_1440\b
+src/d2d1.cpp                          ^test_h51_p1_com9_av11_uni8_1440\b
+src/mapi32.cpp                        ^test_h51_p1_com9_av11_uni8_1440\b
+src/winmm_mci.cpp                     ^test_h51_p1_com9_av11_uni8_1440\b
+src/hlink.cpp                         ^test_h51_p1_com9_av11_uni8_1440\b
+src/ole32_ext.cpp                     ^test_h51_p1_com9_av11_uni8_1440\b
+src/com_runtime.cpp                   ^test_h51_p1_com9_av11_uni8_1440\b
+src/rpc_rt.cpp                        ^test_h51_p1_com9_av11_uni8_1440\b
+src/rpcrt4_ext.cpp                    ^test_h51_p1_com9_av11_uni8_1440\b
+src/snmp_net_ext.cpp                  ^test_h51_p1_com9_av11_uni8_1440\b
+src/ws2_32.cpp                        ^test_h51_p1_com9_av11_uni8_1440\b
+src/mshtml_style.cpp                  ^test_h51_p1_com9_av11_uni8_1440\b
+src/mshtml_script.cpp                 ^test_h51_p1_com9_av11_uni8_1440\b
+src/mshtml_location.cpp               ^test_h51_p1_com9_av11_uni8_1440\b
+tests/test_h51_p1_com9_av11_uni8_1440.c ^test_h51_p1_com9_av11_uni8_1440\b

@@ -960,7 +960,7 @@ public:
             pvar->vt = VT_NULL;
             return S_OK;
         }
-        BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(val.c_str()), (UINT)val.size());
+        BSTR b = tt_alloc_bstr(val);
         if (!b) return E_OUTOFMEMORY;
         pvar->vt = VT_BSTR;
         pvar->bstrVal = b;
@@ -1735,7 +1735,7 @@ public:
                 }
                 close_cb();
                 if (found) {
-                    BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.c_str()), (UINT)out.size());
+                    BSTR b = tt_alloc_bstr(out);
                     if (!b) return E_OUTOFMEMORY;
                     VARIANT rv{}; tt_VariantInit(&rv);
                     rv.vt = VT_BSTR;
@@ -1764,7 +1764,7 @@ public:
             rv.vt = VT_NULL;
             return tt_probe_poke_copy(pvarRet, &rv, sizeof rv) ? S_OK : E_POINTER;
         }
-        BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(val.c_str()), (UINT)val.size());
+        BSTR b = tt_alloc_bstr(val);
         if (!b) return E_OUTOFMEMORY;
         VARIANT rv{}; tt_VariantInit(&rv);
         rv.vt = VT_BSTR;
@@ -3103,9 +3103,11 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             std::u16string code, lang;
             if (!variant_to_u16_win(args[sdp.cArgs - 1], code)) return E_INVALIDARG;
             if (sdp.cArgs >= 2) variant_to_u16_win(args[sdp.cArgs - 2], lang);
-            BSTR bc = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(code.c_str()), (UINT)code.size());
+            BSTR bc = tt_alloc_bstr(code);
+            if (!bc) return E_OUTOFMEMORY;
             tt::UnwindUndo bc_u(bc, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
-            BSTR bl = lang.empty() ? nullptr : tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(lang.c_str()), (UINT)lang.size());
+            BSTR bl = lang.empty() ? nullptr : tt_alloc_bstr(lang);
+            if (!lang.empty() && !bl) { bc_u.end(); tt_SysFreeString(bc); return E_OUTOFMEMORY; }
             tt::UnwindUndo bl_u(bl, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = execScript(bc, bl, res);
             bl_u.end(); if (bl) tt_SysFreeString(bl);
@@ -3150,7 +3152,8 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (mshtml_snapshot_dispparams(pdp, 1, &sdp, args)) {
                 std::u16string u;
                 if (variant_to_u16_win(args[sdp.cArgs - 1], u)) {
-                    BSTR bu = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u.c_str()), (UINT)u.size());
+                    BSTR bu = tt_alloc_bstr(u);
+                    if (!bu) return E_OUTOFMEMORY;
                     tt::UnwindUndo bu_u(bu, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
                     HRESULT hr = navigate(bu);
                     bu_u.end();
@@ -3172,7 +3175,8 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!variant_to_u16_win(args[sdp.cArgs - 1], type)) return E_INVALIDARG;
             IDispatch *cb = (args[sdp.cArgs - 2].vt == VT_DISPATCH) ? args[sdp.cArgs - 2].pdispVal : nullptr;
             VARIANT_BOOL cap = (sdp.cArgs >= 3 && args[sdp.cArgs - 3].vt == VT_BOOL) ? args[sdp.cArgs - 3].boolVal : VARIANT_FALSE;
-            BSTR bt = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(type.c_str()), (UINT)type.size());
+            BSTR bt = tt_alloc_bstr(type);
+            if (!bt) return E_OUTOFMEMORY;
             tt::UnwindUndo bt_u(bt, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = (id == 1194) ? event_target_.addEventListener(bt, cb, cap)
                                       : event_target_.removeEventListener(bt, cb, cap);
@@ -3186,7 +3190,8 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             std::u16string ev;
             if (!variant_to_u16_win(args[sdp.cArgs - 1], ev)) return E_INVALIDARG;
             IDispatch *cb = (args[sdp.cArgs - 2].vt == VT_DISPATCH) ? args[sdp.cArgs - 2].pdispVal : nullptr;
-            BSTR be = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
+            BSTR be = tt_alloc_bstr(ev);
+            if (!be) return E_OUTOFMEMORY;
             tt::UnwindUndo be_u(be, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
             VARIANT_BOOL ok_vb = VARIANT_FALSE;
             HRESULT hr = (id == 1197) ? win3_.attachEvent(be, cb, &ok_vb) : win3_.detachEvent(be, cb);
@@ -3227,7 +3232,8 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                     void *loc = nullptr;
                     if (get_location(&loc) >= 0 && loc) {
                         tt::UnwindUndo loc_u(loc, [](void *p) { static_cast<IHTMLLocation_m *>(p)->Release(); });
-                        BSTR bu = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u.c_str()), (UINT)u.size());
+                        BSTR bu = tt_alloc_bstr(u);
+                        if (!bu) { loc_u.end(); static_cast<IHTMLLocation_m *>(loc)->Release(); return E_OUTOFMEMORY; }
                         tt::UnwindUndo bu_u(bu, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
                         static_cast<IHTMLLocation_m *>(loc)->put_href(bu);
                         bu_u.end();

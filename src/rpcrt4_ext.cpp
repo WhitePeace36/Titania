@@ -17,6 +17,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/guid_hash.h"
 #include "util/io_threads.h"
 #include "util/nosuspend.h"
 #include "util/peek_len.h"
@@ -373,15 +374,7 @@ thread_local std::vector<EeRecord> t_ee_records;
 
 /* ---- Server auth / object types / mgmt state ---- */
 pthread_mutex_t g_rpc_ext_lock = PTHREAD_MUTEX_INITIALIZER;
-struct GuidHash {
-    size_t operator()(const GUID &g) const noexcept {
-        uint64_t a, b;
-        memcpy(&a, &g, 8);
-        memcpy(&b, (const char *)&g + 8, 8);
-        return (size_t)(a ^ (b * 0x9e3779b97f4a7c15ull));
-    }
-};
-std::unordered_map<GUID, GUID, GuidHash> g_obj_types;
+std::unordered_map<GUID, GUID, tt::GuidHash> g_obj_types;
 struct ServerAuthEntry { std::string princ; void *get_key_fn; void *arg; };
 std::unordered_map<ULONG, ServerAuthEntry> g_server_auth;
 void *g_authz_fn = nullptr;
@@ -1497,9 +1490,8 @@ static WINAPI LONG tt_TowerExplode(const TWR_ *tower, RPC_SYNTAX_IDENTIFIER_ *ob
         !tt_peek_copy(&tlen, &tower->tower_length, sizeof tlen) ||
         tlen < 2 || !tt_mem_readable(tower->tower_octet_string, tlen))
         return RPC_S_INVALID_ARG;
-    uint8_t *snap_buf = tt::can_alloc_hw(tlen) ? (uint8_t *)malloc(tlen) : nullptr;
+    tt::Malloc<uint8_t> snap_buf(tt::can_alloc_hw(tlen) ? (uint8_t *)malloc(tlen) : nullptr);
     if (!snap_buf) return RPC_S_OUT_OF_MEMORY_;
-    struct FreeGuard { void *p; ~FreeGuard() { free(p); } } snap_guard{ snap_buf };
     if (!tt_peek_copy(snap_buf, tower->tower_octet_string, tlen))
         return RPC_S_INVALID_ARG;
     const uint8_t *p = snap_buf, *end = p + tlen;

@@ -1343,7 +1343,7 @@ static DWORD calc_pcm_level(const BYTE *buf, DWORD bytes, const WAVEFORMATEX_ *f
     WORD ch = f->nChannels ? f->nChannels : 1;
     if (f->wBitsPerSample == 8) {
         DWORD max_l = 0, max_r = 0;
-        for (DWORD i = 0; i + ch <= bytes; i += ch) {
+        for (DWORD i = 0; (DWORD)ch <= bytes && i <= bytes - (DWORD)ch; i += ch) {
             DWORD l = (DWORD)abs((int)buf[i] - 128);
             if (l > max_l) max_l = l;
             if (ch >= 2) {
@@ -1356,7 +1356,7 @@ static DWORD calc_pcm_level(const BYTE *buf, DWORD bytes, const WAVEFORMATEX_ *f
     if (f->wBitsPerSample == 16) {
         DWORD max_l = 0, max_r = 0;
         DWORD step = (DWORD)ch * 2u;
-        for (DWORD i = 0; i + step <= bytes; i += step) {
+        for (DWORD i = 0; step <= bytes && i <= bytes - step; i += step) {
             int16_t s0 = (int16_t)tt_rd16_le(buf + i);
             DWORD l = (DWORD)(s0 == -32768 ? 32767 : abs((int)s0));
             if (l > max_l) max_l = l;

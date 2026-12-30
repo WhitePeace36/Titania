@@ -3098,7 +3098,7 @@ static WINAPI BOOL tt_FPropContainsProp(const SPropValue *lpDest, const SPropVal
         if (mode == FL_SUBSTRING) {
             if (sl == 0) return TRUE;
             if (sl > dl) return FALSE;
-            for (size_t i = 0; i + sl <= dl; i++) if (eq_n(d + i, s, sl)) return TRUE;
+            for (size_t i = 0; sl <= dl && i <= dl - sl; i++) if (eq_n(d + i, s, sl)) return TRUE;
             return FALSE;
         }
         return FALSE;
@@ -3121,7 +3121,7 @@ static WINAPI BOOL tt_FPropContainsProp(const SPropValue *lpDest, const SPropVal
         if (mode == FL_SUBSTRING) {
             if (sl == 0) return TRUE;
             if (sl > dl) return FALSE;
-            for (size_t i = 0; i + sl <= dl; i++) if (eq_n(d + i, s, sl)) return TRUE;
+            for (size_t i = 0; sl <= dl && i <= dl - sl; i++) if (eq_n(d + i, s, sl)) return TRUE;
             return FALSE;
         }
         return FALSE;
@@ -3136,7 +3136,7 @@ static WINAPI BOOL tt_FPropContainsProp(const SPropValue *lpDest, const SPropVal
         if (mode == FL_SUBSTRING) {
             if (sl == 0) return TRUE;
             if (sl > dl || !d || !s) return FALSE;
-            for (ULONG i = 0; i + sl <= dl; i++) if (memcmp(d + i, s, sl) == 0) return TRUE;
+            for (ULONG i = 0; sl <= dl && i <= dl - sl; i++) if (memcmp(d + i, s, sl) == 0) return TRUE;
             return FALSE;
         }
     }
@@ -4783,10 +4783,12 @@ struct MapiTnefImpl final : ITnef_ {
     tt::ComBox<IMAPIProp_> msg_;
     ULONG flags_;
     WORD key_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<ULONG> added_tags_;
 
     MapiTnefImpl(tt::ComBox<IStream_> s, tt::ComBox<IMAPIProp_> m, ULONG fl, WORD k)
         : stream_(std::move(s)), msg_(std::move(m)), flags_(fl), key_(k) {}
+    ~MapiTnefImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
         *ppv = nullptr;
@@ -4805,35 +4807,62 @@ struct MapiTnefImpl final : ITnef_ {
         return r;
     }
     HRESULT WINAPI AddProps(ULONG, ULONG, LPVOID, SPropTagArray *lpPropList) override {
-        if (lpPropList && tt_mem_readable(lpPropList, sizeof(ULONG))) {
-            ULONG c = lpPropList->cValues;
-            size_t bytes = 0;
-            if (checked_mul_sz(c, sizeof(ULONG), &bytes) && (!bytes || tt_mem_readable(lpPropList->aulPropTag, bytes))) {
-                for (ULONG i = 0; i < c; i++) added_tags_.push_back(lpPropList->aulPropTag[i]);
+        if (lpPropList) {
+            ULONG c = 0;
+            if (!tt_probe_peek_copy(&c, &lpPropList->cValues, sizeof c)) return MAPI_E_INVALID_PARAMETER;
+            if (c > 0) {
+                size_t bytes = 0;
+                if (!checked_mul_sz(c, sizeof(ULONG), &bytes) || !tt_mem_readable(lpPropList->aulPropTag, bytes))
+                    return MAPI_E_INVALID_PARAMETER;
+                tt::TryBuf snap;
+                if (!snap.resize(bytes)) return MAPI_E_NOT_ENOUGH_MEMORY;
+                if (!tt_probe_peek_copy(snap.data(), lpPropList->aulPropTag, bytes))
+                    return MAPI_E_INVALID_PARAMETER;
+                const ULONG *tags = reinterpret_cast<const ULONG *>(snap.data());
+                tt::ScopedLock lk(mu_);
+                size_t need = 0;
+                if (__builtin_add_overflow(added_tags_.size(), (size_t)c, &need) ||
+                    !tt::try_vec_grow(added_tags_, need))
+                    return MAPI_E_NOT_ENOUGH_MEMORY;
+                added_tags_.insert(added_tags_.end(), tags, tags + c);
             }
         }
         return S_OK;
     }
     HRESULT WINAPI ExtractProps(ULONG, SPropTagArray *lpPropList, SPropProblemArray **lpProblems) override {
-        if (lpProblems && !tt_mem_writable(lpProblems, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
-        if (lpProblems) *lpProblems = nullptr;
+        SPropProblemArray *nul_pa = nullptr;
+        if (lpProblems && (!tt_mem_writable(lpProblems, sizeof(void *)) || !tt_probe_poke_copy(lpProblems, &nul_pa, sizeof nul_pa)))
+            return MAPI_E_INVALID_PARAMETER;
         if (!stream_) return MAPI_E_INVALID_OBJECT;
-        if (lpPropList && !tt_mem_readable(lpPropList, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER;
-        if (lpPropList && lpProblems && lpPropList->cValues > 0) {
-            ULONG c = lpPropList->cValues;
-            size_t bytes = 0;
-            if (!checked_mul_sz(c, sizeof(ULONG), &bytes) || !tt_mem_readable(lpPropList->aulPropTag, bytes))
-                return MAPI_E_INVALID_PARAMETER;
-            for (ULONG i = 0; i < c; i++) {
-                if (!is_valid_prop_type(PROP_TYPE(lpPropList->aulPropTag[i]))) {
-                    LPVOID pbuf = nullptr;
-                    if (mapi_alloc_buffer(sizeof(SPropProblemArray), &pbuf) == S_OK) {
-                        SPropProblemArray *pa = (SPropProblemArray *)pbuf;
-                        pa->cProblem = 1;
-                        pa->aProblem[0] = { i, lpPropList->aulPropTag[i], MAPI_E_INVALID_PARAMETER };
-                        *lpProblems = pa;
+        if (lpPropList) {
+            ULONG c = 0;
+            if (!tt_probe_peek_copy(&c, &lpPropList->cValues, sizeof c)) return MAPI_E_INVALID_PARAMETER;
+            if (lpProblems && c > 0) {
+                size_t bytes = 0;
+                if (!checked_mul_sz(c, sizeof(ULONG), &bytes) || !tt_mem_readable(lpPropList->aulPropTag, bytes))
+                    return MAPI_E_INVALID_PARAMETER;
+                ULONG chunk[512];
+                for (ULONG off = 0; off < c; ) {
+                    ULONG n = (c - off) < 512u ? (c - off) : 512u;
+                    if (!tt_probe_peek_copy(chunk, lpPropList->aulPropTag + off, (size_t)n * sizeof(ULONG)))
+                        return MAPI_E_INVALID_PARAMETER;
+                    for (ULONG j = 0; j < n; j++) {
+                        ULONG tag = chunk[j];
+                        if (!is_valid_prop_type(PROP_TYPE(tag))) {
+                            LPVOID pbuf = nullptr;
+                            if (mapi_alloc_buffer(sizeof(SPropProblemArray), &pbuf) == S_OK) {
+                                SPropProblemArray *pa = (SPropProblemArray *)pbuf;
+                                pa->cProblem = 1;
+                                pa->aProblem[0] = { off + j, tag, MAPI_E_INVALID_PARAMETER };
+                                if (!tt_probe_poke_copy(lpProblems, &pa, sizeof pa)) {
+                                    mapi_free_buffer(pa);
+                                    return MAPI_E_INVALID_PARAMETER;
+                                }
+                            }
+                            return MAPI_W_ERRORS_RETURNED;
+                        }
                     }
-                    return MAPI_W_ERRORS_RETURNED;
+                    off += n;
                 }
             }
         }

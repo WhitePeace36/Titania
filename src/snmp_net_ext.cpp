@@ -16,6 +16,7 @@
 #include "nt_io.h"
 #include "util/ascii.h"
 #include "util/guid.h"
+#include "util/guid_hash.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
@@ -11366,14 +11367,6 @@ struct TcGuidKey {
     BYTE b[16];
     bool operator==(const TcGuidKey &o) const { return memcmp(b, o.b, 16) == 0; }
 };
-struct TcGuidHash {
-    size_t operator()(const TcGuidKey &k) const {
-        uint64_t h1 = 0, h2 = 0;
-        memcpy(&h1, k.b, 8);
-        memcpy(&h2, k.b + 8, 8);
-        return (size_t)(h1 ^ (h2 * 0x9E3779B97F4A7C15ull));
-    }
-};
 
 struct TcGenFilter_ {
     USHORT AddressType;
@@ -11405,7 +11398,7 @@ struct TcFlowRec {
     std::u16string name;
     std::vector<BYTE> gen_flow;
     std::vector<HANDLE> filters;
-    std::unordered_map<TcGuidKey, std::vector<BYTE>, TcGuidHash> params;
+    std::unordered_map<TcGuidKey, std::vector<BYTE>, tt::GuidHash> params;
 };
 
 struct TcIfcRec {
@@ -11413,7 +11406,7 @@ struct TcIfcRec {
     HANDLE ctx = nullptr;
     std::u16string name;
     std::vector<HANDLE> flows;
-    std::unordered_map<TcGuidKey, std::vector<BYTE>, TcGuidHash> params;
+    std::unordered_map<TcGuidKey, std::vector<BYTE>, tt::GuidHash> params;
 };
 
 struct TcFlowEnumRec {

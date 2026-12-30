@@ -1472,28 +1472,17 @@ static HRESULT write_len_str(IStream_hl *stm, const std::u16string &s)
 static HRESULT read_len_str(IStream_hl *stm, std::u16string &out)
 {
     DWORD len = 0;
-    ULONG rd = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = stm->Read(&len, sizeof len, &rd); }
-    if (FAILED(hr) || rd != sizeof len) return FAILED(hr) ? hr : E_FAIL_;
+    HRESULT hr = tt_istream_read_exact(stm, &len, sizeof len, nullptr, E_FAIL_);
+    if (FAILED(hr)) return hr;
     size_t bytes = 0;
     if (len == 0 || !tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || bytes > (size_t)UINT32_MAX)
         return E_FAIL_;
-    tt::CallRefs refs;
-    auto *raw = new (std::nothrow) tt::TryBuf();
-    if (!raw) return E_OUTOFMEMORY_;
-    refs.hold(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-    uint8_t chunk[2048];
-    while (raw->size() < bytes) {
-        size_t rem = bytes - raw->size();
-        ULONG want = (ULONG)(rem > sizeof(chunk) ? sizeof(chunk) : rem);
-        rd = 0;
-        { tt::AppCall app; hr = stm->Read(chunk, want, &rd); }
-        if (FAILED(hr) || rd == 0 || rd > want) return FAILED(hr) ? hr : E_FAIL_;
-        if (!raw->append(chunk, rd)) return E_OUTOFMEMORY_;
-    }
+    tt::TryBuf raw;
+    hr = tt_istream_read_all(stm, raw, bytes);
+    if (FAILED(hr)) return hr;
+    if (raw.size() != bytes) return E_FAIL_;
     if (!tt::try_str_reset_resize(out, len)) return E_OUTOFMEMORY_;
-    memcpy(&out[0], raw->data(), bytes);
+    memcpy(&out[0], raw.data(), bytes);
     while (!out.empty() && out.back() == 0) out.pop_back();
     return S_OK;
 }
@@ -1536,10 +1525,8 @@ HRESULT WINAPI StdHlinkPersist::Save(IStream_hl *pStm, BOOL fClearDirty)
     if (hf) flags |= 0x14;
     if (hfr) flags |= 0x80;
 
-    ULONG wr = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = pStm->Write(&ver, sizeof ver, &wr); }
-    if (SUCCEEDED(hr)) { tt::AppCall app; hr = pStm->Write(&flags, sizeof flags, &wr); }
+    HRESULT hr = tt_istream_write_exact(pStm, &ver, sizeof ver, nullptr, E_FAIL_);
+    if (SUCCEEDED(hr)) hr = tt_istream_write_exact(pStm, &flags, sizeof flags, nullptr, E_FAIL_);
     if (SUCCEEDED(hr) && hf) hr = write_len_str(pStm, strs->fn);
     if (SUCCEEDED(hr) && hfr) hr = write_len_str(pStm, strs->fr);
     if (SUCCEEDED(hr) && mk) hr = save(mk->ptr, pStm);
@@ -1554,12 +1541,9 @@ HRESULT WINAPI StdHlinkPersist::Load(IStream_hl *pStm)
     AddRef();
     refs.hold(this, [](void *p) { static_cast<StdHlinkPersist *>(p)->Release(); });
     DWORD ver = 0, flags = 0;
-    ULONG rd = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = pStm->Read(&ver, sizeof ver, &rd); }
-    if (FAILED(hr) || rd != sizeof ver) return E_FAIL_;
-    { tt::AppCall app; hr = pStm->Read(&flags, sizeof flags, &rd); }
-    if (FAILED(hr) || rd != sizeof flags) return E_FAIL_;
+    HRESULT hr = tt_istream_read_exact(pStm, &ver, sizeof ver, nullptr, E_FAIL_);
+    if (FAILED(hr)) return E_FAIL_;
+    if (FAILED(tt_istream_read_exact(pStm, &flags, sizeof flags, nullptr, E_FAIL_))) return E_FAIL_;
 
     struct LoadStrs { std::u16string fn, fr, loc; };
     auto *strs = new (std::nothrow) LoadStrs();
@@ -1794,13 +1778,9 @@ class StdHlinkBrowseContext final : public IHlinkBrowseContext_hl {
             refs.hold(owner_, [](void *p) { static_cast<StdHlinkBrowseContext *>(p)->Release(); });
             DWORD magic = 0, ver = 0, has_bw = 0, next_id = 1, count = 0;
             int32_t cur_idx = -1;
-            ULONG rd = 0;
             HRESULT hr;
             auto read_exact = [&](void *dst, ULONG sz) -> HRESULT {
-                rd = 0;
-                HRESULT rhr;
-                { tt::AppCall app; rhr = pStm->Read(dst, sz, &rd); }
-                return (SUCCEEDED(rhr) && rd == sz) ? S_OK : (FAILED(rhr) ? rhr : E_FAIL_);
+                return tt_istream_read_exact(pStm, dst, sz, nullptr, E_FAIL_);
             };
             if (FAILED(hr = read_exact(&magic, sizeof magic))) return hr;
             if (FAILED(hr = read_exact(&ver, sizeof ver))) return hr;
@@ -1873,10 +1853,7 @@ class StdHlinkBrowseContext final : public IHlinkBrowseContext_hl {
                 *snap = owner_->stack_;
             }
             auto write_exact = [&](const void *src, ULONG sz) -> HRESULT {
-                ULONG wr = 0;
-                HRESULT whr;
-                { tt::AppCall app; whr = pStm->Write(src, sz, &wr); }
-                return (SUCCEEDED(whr) && wr == sz) ? S_OK : (FAILED(whr) ? whr : E_FAIL_);
+                return tt_istream_write_exact(pStm, src, sz, nullptr, E_FAIL_);
             };
             DWORD magic = kBrowseMagic, ver = kBrowseVersion, bw_flag = has_bw ? 1u : 0u;
             DWORD count = (DWORD)snap->size();
@@ -2792,7 +2769,7 @@ static WINAPI HRESULT tt_HlinkClone(IHlink_hl *pihl, const GUID *riid, IHlinkSit
             if (SUCCEEDED(chr) && stm) {
                 hold_com_hl(refs, stm);
                 chr = save(mk, stm);
-                if (SUCCEEDED(chr)) { tt::AppCall app; chr = stm->Seek(0, 0, nullptr); }
+                if (SUCCEEDED(chr)) chr = tt_istream_seek(stm, 0, 0);
                 if (SUCCEEDED(chr)) chr = load(stm, &IID_IMoniker_hl, (void **)&clone_mk);
                 if (SUCCEEDED(chr) && clone_mk) hold_com_hl(refs, clone_mk);
                 refs.undo(stm);
@@ -3198,8 +3175,7 @@ static WINAPI HRESULT tt_OleSaveToStreamEx(tt::IUnknown *piunk, IStream_hl *pist
     GUID clsid{};
     { tt::AppCall app; hr = ps->GetClassID(&clsid); }
     if (SUCCEEDED(hr)) {
-        ULONG written = 0;
-        { tt::AppCall app; hr = pistm->Write(&clsid, sizeof(GUID), &written); }
+        hr = tt_istream_write_exact(pistm, &clsid, sizeof(GUID), nullptr, E_FAIL_);
         if (SUCCEEDED(hr)) { tt::AppCall app; hr = ps->Save(pistm, fClearDirty); }
     }
     return hr;
