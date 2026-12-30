@@ -103,23 +103,67 @@ const glu_error *find_error(GLenum code)
     return nullptr;
 }
 
+constexpr size_t kNumGluErrors = sizeof(errors) / sizeof(errors[0]);
+char *g_glu_err_str[kNumGluErrors] = {};
+WCHAR *g_glu_err_wstr[kNumGluErrors] = {};
+
+const char *glu_guest_cstr(char **slot, const char *lit)
+{
+    char *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    size_t len = strlen(lit) + 1u;
+    char *p = static_cast<char *>(tt_heap_alloc(len, false));
+    if (!p) return nullptr;
+    memcpy(p, lit, len);
+    char *expected = nullptr;
+    if (!__atomic_compare_exchange_n(slot, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return expected;
+    }
+    return p;
+}
+
+const WCHAR *glu_guest_wstr(WCHAR **slot, const char16_t *lit)
+{
+    WCHAR *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    size_t n = 0;
+    while (lit[n]) n++;
+    size_t bytes = (n + 1u) * sizeof(WCHAR);
+    WCHAR *p = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+    if (!p) return nullptr;
+    memcpy(p, lit, bytes);
+    WCHAR *expected = nullptr;
+    if (!__atomic_compare_exchange_n(slot, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return expected;
+    }
+    return p;
+}
+
 }  // namespace
 
 static WINAPI const GLubyte *tt_gluErrorString(GLenum code)
 {
     const glu_error *e = find_error(code);
-    return e ? (const GLubyte *)e->str : nullptr;
+    if (!e) return nullptr;
+    size_t idx = (size_t)(e - errors);
+    return (const GLubyte *)glu_guest_cstr(&g_glu_err_str[idx], e->str);
 }
 static WINAPI const WCHAR *tt_gluErrorUnicodeStringEXT(GLenum code)
 {
     const glu_error *e = find_error(code);
-    return e ? (const WCHAR *)e->wstr : nullptr;
+    if (!e) return nullptr;
+    size_t idx = (size_t)(e - errors);
+    return glu_guest_wstr(&g_glu_err_wstr[idx], e->wstr);
 }
 static WINAPI const GLubyte *tt_gluGetString(GLenum name)
 {
+    static char *s_ver = nullptr;
+    static char *s_ext = nullptr;
     switch (name) {
-    case 100800 /* GLU_VERSION */: return (const GLubyte *)"1.2.2.0 Microsoft Corporation";   /* Windows' string */
-    case 100801 /* GLU_EXTENSIONS */: return (const GLubyte *)"";   /* Wine's; Windows' value unverified */
+    case 100800 /* GLU_VERSION */: return (const GLubyte *)glu_guest_cstr(&s_ver, "1.2.2.0 Microsoft Corporation");   /* Windows' string */
+    case 100801 /* GLU_EXTENSIONS */: return (const GLubyte *)glu_guest_cstr(&s_ext, "");   /* Wine's; Windows' value unverified */
     }
     return nullptr;
 }

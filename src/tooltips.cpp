@@ -127,29 +127,33 @@ std::u16string text_of(tooltip *t, int i)
     LPARAM lparam = t->tools[(size_t)i].lparam;
     bool uni = t->tools[(size_t)i].unicode_notify;
     if (uni) {
-        NMTTDISPINFOW_ di = {};
-        di.hdr.hwndFrom = t->hwnd; di.hdr.idFrom = tid; di.hdr.code = (UINT)TTN_GETDISPINFOW;
-        di.lpszText = di.szText; di.hinst = hinst; di.uFlags = flags; di.lParam = lparam;
-        send(th, 0x004E, tid, (LPARAM)&di);
+        tt::GuestScratch<NMTTDISPINFOW_> di;
+        if (!di) return {};
+        tt::UnwindUndo di_u(di.heap ? (void *)di.get() : nullptr, tt_heap_free);
+        di->hdr.hwndFrom = t->hwnd; di->hdr.idFrom = tid; di->hdr.code = (UINT)TTN_GETDISPINFOW;
+        di->lpszText = di->szText; di->hinst = hinst; di->uFlags = flags; di->lParam = lparam;
+        send(th, 0x004E, tid, (LPARAM)di.get());
         if (t->dead) return {};
         std::u16string s;
-        if (is_res(di.lpszText)) s = load_res(di.hinst, (UINT)(ULONG_PTR)di.lpszText);
-        else if (di.lpszText && di.lpszText != LPSTR_TEXTCALLBACK_) s = text_in(di.lpszText, false);
-        if (di.uFlags & TTF_DI_SETITEM) {
+        if (is_res(di->lpszText)) s = load_res(di->hinst, (UINT)(ULONG_PTR)di->lpszText);
+        else if (di->lpszText && di->lpszText != LPSTR_TEXTCALLBACK_) s = text_in(di->lpszText, false);
+        if (di->uFlags & TTF_DI_SETITEM) {
             int idx = find_tool(t, th, tid);
             if (idx >= 0) { t->tools[(size_t)idx].res = nullptr; t->tools[(size_t)idx].text = s; }
         }
         return s;
     }
-    NMTTDISPINFOA_ di = {};
-    di.hdr.hwndFrom = t->hwnd; di.hdr.idFrom = tid; di.hdr.code = (UINT)TTN_GETDISPINFOA;
-    di.lpszText = di.szText; di.hinst = hinst; di.uFlags = flags; di.lParam = lparam;
-    send(th, 0x004E, tid, (LPARAM)&di);
+    tt::GuestScratch<NMTTDISPINFOA_> di;
+    if (!di) return {};
+    tt::UnwindUndo di_u(di.heap ? (void *)di.get() : nullptr, tt_heap_free);
+    di->hdr.hwndFrom = t->hwnd; di->hdr.idFrom = tid; di->hdr.code = (UINT)TTN_GETDISPINFOA;
+    di->lpszText = di->szText; di->hinst = hinst; di->uFlags = flags; di->lParam = lparam;
+    send(th, 0x004E, tid, (LPARAM)di.get());
     if (t->dead) return {};
     std::u16string s;
-    if (is_res(di.lpszText)) s = load_res(di.hinst, (UINT)(ULONG_PTR)di.lpszText);
-    else if (di.lpszText && di.lpszText != LPSTR_TEXTCALLBACK_) s = text_in(di.lpszText, true);
-    if (di.uFlags & TTF_DI_SETITEM) {
+    if (is_res(di->lpszText)) s = load_res(di->hinst, (UINT)(ULONG_PTR)di->lpszText);
+    else if (di->lpszText && di->lpszText != LPSTR_TEXTCALLBACK_) s = text_in(di->lpszText, true);
+    if (di->uFlags & TTF_DI_SETITEM) {
         int idx = find_tool(t, th, tid);
         if (idx >= 0) { t->tools[(size_t)idx].res = nullptr; t->tools[(size_t)idx].text = s; }
     }
@@ -197,7 +201,7 @@ void notify_tool(tooltip *t, int i, int code)
     HWND th = t->tools[(size_t)i].hwnd;
     UINT_PTR tid = t->tools[(size_t)i].id;
     NMHDR_ nm = {}; nm.hwndFrom = t->hwnd; nm.idFrom = tid; nm.code = (UINT)code;
-    send(th, 0x004E, nm.idFrom, (LPARAM)&nm);
+    send_struct(th, 0x004E, nm.idFrom, &nm);
 }
 
 RECT tool_screen_rect(tooltip *t, int i)
@@ -264,7 +268,7 @@ void show(tooltip *t, int i, bool track)
     sp.reset();
     UINT show_flag = was_shown ? 0u : 0x0040u /* SWP_SHOWWINDOW */;
     NMHDR_ nm = {}; nm.hwndFrom = t->hwnd; nm.idFrom = xid; nm.code = (UINT)TTN_SHOW;
-    LRESULT placed = send(xhwnd, 0x004E, xid, (LPARAM)&nm);
+    LRESULT placed = send_struct(xhwnd, 0x004E, xid, &nm);
     if (t->dead) return;
     if (placed) {   /* the owner placed it */
         RECT wr; window_rect(t->hwnd, &wr);
@@ -377,7 +381,7 @@ LRESULT WINAPI tool_subclass(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, 
     UI("comctl32", DefSubclassProc, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
     if ((m >= 0x0200 && m <= 0x0209) && win_alive((HWND)ref)) {
         MSG msg = {}; msg.hwnd = h; msg.message = m; msg.wParam = wp; msg.lParam = lp;
-        send((HWND)ref, 0x0400 + 7 /* TTM_RELAYEVENT */, 0, (LPARAM)&msg);
+        send_struct((HWND)ref, 0x0400 + 7 /* TTM_RELAYEVENT */, 0, &msg);
     }
     return DefSubclassProc_(h, m, wp, lp);
 }

@@ -893,8 +893,31 @@ NTSTATUS tt_nt_open_process_internal(HANDLE *out, DWORD access, const void *oa, 
 }
 
 /* Public Wine version exports in ntdll.dll (all callers, listed in ntdll EAT). */
-static CDECL const char *tt_wine_get_version(void) { return "10.0"; }
-static CDECL const char *tt_wine_get_build_id(void) { return "wine-10.0"; }
+static const char *proton_guest_cstr(char **slot, const char *lit)
+{
+    char *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    size_t len = strlen(lit) + 1u;
+    char *p = static_cast<char *>(tt_heap_alloc(len, false));
+    if (!p) return nullptr;
+    memcpy(p, lit, len);
+    char *expected = nullptr;
+    if (!__atomic_compare_exchange_n(slot, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return expected;
+    }
+    return p;
+}
+static CDECL const char *tt_wine_get_version(void)
+{
+    static char *s_ver = nullptr;
+    return proton_guest_cstr(&s_ver, "10.0");
+}
+static CDECL const char *tt_wine_get_build_id(void)
+{
+    static char *s_build = nullptr;
+    return proton_guest_cstr(&s_build, "wine-10.0");
+}
 static char host_release[sizeof(((struct utsname *)0)->release)] = "6.0.0";
 static pthread_once_t host_version_once = PTHREAD_ONCE_INIT;
 static void init_host_version(void)
@@ -908,12 +931,14 @@ static CDECL void tt_wine_get_host_version(const char **sysname, const char **re
     pthread_once(&host_version_once, init_host_version);
     NTSTATUS pst = 0;
     if (sysname && tt_probe_write_range(sysname, sizeof(*sysname), &pst)) {
-        const char *s = "Linux";
-        memcpy(sysname, &s, sizeof(s));
+        static char *s_sysname = nullptr;
+        const char *s = proton_guest_cstr(&s_sysname, "Linux");
+        (void)tt_poke_copy(sysname, &s, sizeof(s));
     }
     if (release && tt_probe_write_range(release, sizeof(*release), &pst)) {
-        const char *r = host_release;
-        memcpy(release, &r, sizeof(r));
+        static char *s_release = nullptr;
+        const char *r = proton_guest_cstr(&s_release, host_release);
+        (void)tt_poke_copy(release, &r, sizeof(r));
     }
 }
 TT_EXPORTS("ntdll", proton_ntdll,

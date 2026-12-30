@@ -1438,9 +1438,12 @@ SIZE measure_owner(HWND owner, UINT id, ULONG_PTR data)
 {
     UI("user32", GetDialogBaseUnits, LONG (WINAPI *)(void));
     UINT def_h = GetDialogBaseUnits_ ? (UINT)((DWORD)GetDialogBaseUnits_() >> 16) : 16u;
-    MEASUREITEMSTRUCT_ mis = { 1 /* ODT_MENU */, 0, id, 0, def_h, data };
-    if (owner) guarded_send(owner, 0x002C /* WM_MEASUREITEM */, 0, (LPARAM)&mis);
-    return { (LONG)mis.itemWidth, (LONG)mis.itemHeight };
+    tt::GuestScratch<MEASUREITEMSTRUCT_> mis;
+    if (!mis) return { 0, (LONG)def_h };
+    tt::UnwindUndo mis_u(mis.heap ? (void *)mis.get() : nullptr, tt_heap_free);
+    *mis.get() = { 1 /* ODT_MENU */, 0, id, 0, def_h, data };
+    if (owner) guarded_send(owner, 0x002C /* WM_MEASUREITEM */, 0, (LPARAM)mis.get());
+    return { (LONG)mis->itemWidth, (LONG)mis->itemHeight };
 }
 
 /* menu bar: item rectangles relative to the bar's top-left; the bar's height */
@@ -1573,20 +1576,22 @@ void draw_bitmap(HDC dc, HANDLE b, int x, int y, int w, int h)
 }
 void draw_owner(HWND owner, HDC dc, menu *m, const item &i, const RECT &r, bool sel)
 {
-    DRAWITEMSTRUCT_ dis = { 1 /* ODT_MENU */, 0, i.id, 1 /* ODA_DRAWENTIRE */, 0, (HWND)menu_handle(m), dc, r, i.data };
-    if (sel) dis.itemState |= 1;                         /* ODS_SELECTED */
-    if (i.state & 1) dis.itemState |= 2;                 /* ODS_GRAYED */
-    if (i.state & 2) dis.itemState |= 4;                 /* ODS_DISABLED */
-    if (i.state & MF_CHECKED_) dis.itemState |= 8;       /* ODS_CHECKED */
-    if (i.state & MFS_DEFAULT_) dis.itemState |= 0x20;   /* ODS_DEFAULT */
-    if (owner) {
-        /* Catch WM_DRAWITEM exceptions so TrackPopupMenuEx unwinds cur/menu_trackers cleanly (wave_999),
-         * while WM_INITMENUPOPUP and other menu notifications keep tt::KernelCallback (CBK-1). */
-        struct Arg { HWND h; LPARAM lp; } a = { owner, (LPARAM)&dis };
-        DWORD code = 0;
-        if (!tt_seh_guard([](void *p) { Arg *x = (Arg *)p; send(x->h, 0x002B /* WM_DRAWITEM */, 0, x->lp); }, &a, nullptr, nullptr, &code))
-            menu_mark_aborted();
-    }
+    if (!owner) return;
+    tt::GuestScratch<DRAWITEMSTRUCT_> dis;
+    if (!dis) return;
+    tt::UnwindUndo dis_u(dis.heap ? (void *)dis.get() : nullptr, tt_heap_free);
+    *dis.get() = { 1 /* ODT_MENU */, 0, i.id, 1 /* ODA_DRAWENTIRE */, 0, (HWND)menu_handle(m), dc, r, i.data };
+    if (sel) dis->itemState |= 1;                         /* ODS_SELECTED */
+    if (i.state & 1) dis->itemState |= 2;                 /* ODS_GRAYED */
+    if (i.state & 2) dis->itemState |= 4;                 /* ODS_DISABLED */
+    if (i.state & MF_CHECKED_) dis->itemState |= 8;       /* ODS_CHECKED */
+    if (i.state & MFS_DEFAULT_) dis->itemState |= 0x20;   /* ODS_DEFAULT */
+    /* Catch WM_DRAWITEM exceptions so TrackPopupMenuEx unwinds cur/menu_trackers cleanly (wave_999),
+     * while WM_INITMENUPOPUP and other menu notifications keep tt::KernelCallback (CBK-1). */
+    struct Arg { HWND h; LPARAM lp; } a = { owner, (LPARAM)dis.get() };
+    DWORD code = 0;
+    if (!tt_seh_guard([](void *p) { Arg *x = (Arg *)p; send(x->h, 0x002B /* WM_DRAWITEM */, 0, x->lp); }, &a, nullptr, nullptr, &code))
+        menu_mark_aborted();
 }
 /* text in an item: grey when disabled (embossed when not selected), highlight colors when selected */
 void draw_text(gdi &g, const std::u16string &s, RECT r, UINT fmt, bool sel, bool gray)

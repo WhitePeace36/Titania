@@ -66,7 +66,7 @@ void tip_rect(statusbar *s, int i)
 {
     if (!s->tips) return;
     TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = s->hwnd; ti.uId = (UINT_PTR)i; ti.rect = s->parts[(size_t)i].bound;
-    send(s->tips, 0x0400 + 52 /* TTM_NEWTOOLRECTW */, 0, (LPARAM)&ti);
+    send_struct(s->tips, 0x0400 + 52 /* TTM_NEWTOOLRECTW */, 0, &ti);
 }
 
 void layout(statusbar *s)
@@ -93,7 +93,7 @@ void draw_part(statusbar *s, HDC dc, part &p, int index)
     if (type & SBT_OWNERDRAW) {
         DRAWITEMSTRUCT_ di = {};
         di.CtlID = id_of(s->hwnd); di.itemID = (UINT)index; di.hwndItem = s->hwnd; di.hDC = dc; di.rcItem = r; di.itemData = (ULONG_PTR)p.owner_data;
-        send(s->notify, 0x002B /* WM_DRAWITEM */, di.CtlID, (LPARAM)&di);
+        send_struct(s->notify, 0x002B /* WM_DRAWITEM */, di.CtlID, &di);
         return;
     }
     r.left += 2; r.right -= 2; r.top += 1; r.bottom -= 1;
@@ -196,7 +196,7 @@ LRESULT mouse_notify(statusbar *s, int code, UINT m, WPARAM wp, LPARAM lp)
     nm.dwItemSpec = (DWORD_PTR)(LONG_PTR)hit_part(s, nm.pt);
     nm.dwHitInfo = 0x30000;
     nm.hdr.hwndFrom = s->hwnd; nm.hdr.idFrom = id_of(s->hwnd); nm.hdr.code = (UINT)code;
-    LRESULT r = send(s->notify, 0x004E, nm.hdr.idFrom, (LPARAM)&nm);
+    LRESULT r = send_struct(s->notify, 0x004E, nm.hdr.idFrom, &nm);
     if (s->dead) return 0;
     if (!r) return defproc(s->hwnd, m, wp, lp);
     return 0;
@@ -206,15 +206,19 @@ void relay_to_tip(statusbar *s, UINT m, WPARAM wp, LPARAM lp)
 {
     if (!s->tips) return;
     MSG msg = {}; msg.hwnd = s->hwnd; msg.message = m; msg.wParam = wp; msg.lParam = lp;
-    send(s->tips, 0x0400 + 7 /* TTM_RELAYEVENT */, 0, (LPARAM)&msg);
+    send_struct(s->tips, 0x0400 + 7 /* TTM_RELAYEVENT */, 0, &msg);
 }
 
 void sync_tools(statusbar *s, size_t old)
 {
     if (!s->tips) return;
-    TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = s->hwnd; ti.lpszText = (void *)u"";
-    for (size_t i = old; i < s->parts.size(); i++) { ti.uId = i; send(s->tips, 0x0400 + 50 /* TTM_ADDTOOLW */, 0, (LPARAM)&ti); if (s->dead) return; }
-    for (size_t i = old; i-- > s->parts.size();) { ti.uId = i; send(s->tips, 0x0400 + 51 /* TTM_DELTOOLW */, 0, (LPARAM)&ti); if (s->dead) return; }
+    struct ToolWithEmpty { TTTOOLINFOW_ ti; WCHAR empty; };
+    tt::GuestScratch<ToolWithEmpty> g;
+    if (!g) return;
+    tt::UnwindUndo g_u(g.heap ? (void *)g.get() : nullptr, tt_heap_free);
+    g->ti.cbSize = sizeof(g->ti); g->ti.hwnd = s->hwnd; g->ti.lpszText = &g->empty;
+    for (size_t i = old; i < s->parts.size(); i++) { g->ti.uId = i; send(s->tips, 0x0400 + 50 /* TTM_ADDTOOLW */, 0, (LPARAM)&g->ti); if (s->dead) return; }
+    for (size_t i = old; i-- > s->parts.size();) { g->ti.uId = i; send(s->tips, 0x0400 + 51 /* TTM_DELTOOLW */, 0, (LPARAM)&g->ti); if (s->dead) return; }
 }
 
 bool parent_size(statusbar *s, WPARAM how)
@@ -274,7 +278,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (s->tips) {
                 NMTOOLTIPSCREATED_ nm = {}; nm.hwndToolTips = s->tips;
                 nm.hdr.hwndFrom = h; nm.hdr.idFrom = id_of(h); nm.hdr.code = (UINT)NM_TOOLTIPSCREATED;
-                send(s->notify, 0x004E, nm.hdr.idFrom, (LPARAM)&nm);
+                send_struct(s->notify, 0x004E, nm.hdr.idFrom, &nm);
                 if (!ref.alive()) return -1;
                 sync_tools(s, 0);
             }
@@ -393,7 +397,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (s->simple == (wp != 0)) return 0;
         s->simple = wp != 0;
         NMHDR_ nm = {}; nm.hwndFrom = h; nm.idFrom = id_of(h); nm.code = (UINT)SBN_SIMPLEMODECHANGE;
-        send(s->notify, 0x004E, 0, (LPARAM)&nm);
+        send_struct(s->notify, 0x004E, 0, &nm);
         if (!ref.alive()) return 0;
         invalidate(h);
         return 0;
@@ -416,18 +420,23 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 16: case 0x0400 + 17: {   /* SB_SETTIPTEXTA/W */
         if (!s->tips) return 0;
         TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = h; ti.uId = wp; ti.lpszText = (void *)lp;
-        send(s->tips, m == 0x0410 ? 0x0400 + 12 /* TTM_UPDATETIPTEXTA */ : 0x0400 + 57 /* TTM_UPDATETIPTEXTW */, 0, (LPARAM)&ti);
+        send_struct(s->tips, m == 0x0410 ? 0x0400 + 12 /* TTM_UPDATETIPTEXTA */ : 0x0400 + 57 /* TTM_UPDATETIPTEXTW */, 0, &ti);
         return 0;
     }
     case 0x0400 + 18: case 0x0400 + 19: {   /* SB_GETTIPTEXTA/W: LOWORD part, HIWORD buffer size */
         int n = UI_HIWORD(wp);
         if (!lp || n <= 0) return 0;
-        WCHAR buf[1025]; buf[0] = buf[1024] = 0;   /* one more than asked for: the tooltip can be subclassed */
+        WCHAR *buf = static_cast<WCHAR *>(tt_heap_alloc(1025u * sizeof(WCHAR), true));
+        if (!buf) return 0;
+        tt::UnwindUndo buf_u(buf, tt_heap_free);
         if (s->tips) {
             TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = h; ti.uId = UI_LOWORD(wp); ti.lpszText = buf;
-            send(s->tips, 0x0400 + 56 /* TTM_GETTEXTW */, 1024, (LPARAM)&ti);
+            send_struct(s->tips, 0x0400 + 56 /* TTM_GETTEXTW */, 1024, &ti);
         }
+        buf[1024] = 0;
         std::u16string out((const char16_t *)buf);
+        buf_u.end();
+        tt_heap_free(buf);
         bool ansi = (m == 0x0412);
         size_t need = ansi ? (std::min<size_t>(strlen(tt::A8((const WCHAR *)out.c_str()).c_str()), (size_t)(n - 1)) + 1)
                            : (std::min<size_t>(out.size(), (size_t)(n - 1)) + 1) * sizeof(WCHAR);

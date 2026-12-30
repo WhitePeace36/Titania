@@ -3081,9 +3081,25 @@ namespace {
 template <class F> inline F gdi_fn(void **slot, const char *dll, const char *name)
 { return (F)tt_cached_builtin(slot, dll, name); }
 pthread_mutex_t g_lpk_ec_lock = PTHREAD_MUTEX_INITIALIZER;
-void *g_lpk_edit_control_table[16] = {};
-DWORD g_lpk_edit_control_size = sizeof(g_lpk_edit_control_table);
+constexpr size_t LPK_EC_TABLE_BYTES = 16u * sizeof(void *);
+void *g_lpk_edit_control_export[16] = {};
+void *g_lpk_edit_control_table = nullptr;
+DWORD g_lpk_edit_control_size = (DWORD)LPK_EC_TABLE_BYTES;
 DWORD g_lpk_init_flags = 0;
+
+static void *lpk_edit_control_table_get(void)
+{
+    void *cur = __atomic_load_n(&g_lpk_edit_control_table, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    tt::ScopedLock l(g_lpk_ec_lock);
+    cur = g_lpk_edit_control_table;
+    if (cur) return cur;
+    void *buf = tt_heap_alloc(LPK_EC_TABLE_BYTES, true);
+    if (!buf) return nullptr;
+    memcpy(buf, g_lpk_edit_control_export, LPK_EC_TABLE_BYTES);
+    __atomic_store_n(&g_lpk_edit_control_table, buf, __ATOMIC_RELEASE);
+    return buf;
+}
 } // namespace
 
 static WINAPI BOOL tt_LpkInitialize(DWORD flags)
@@ -3164,7 +3180,7 @@ static WINAPI DWORD tt_LpkUseGDIWidthCache(HDC hdc, const WCHAR *str, int count,
     return 1u;   /* allow standard GDI width cache */
 }
 
-static WINAPI void *tt_LpkGetEditControl(void) { return g_lpk_edit_control_table; }
+static WINAPI void *tt_LpkGetEditControl(void) { return lpk_edit_control_table_get(); }
 static WINAPI int tt_LpkpEditControlSize(void *ped, const WCHAR *str, int cch)
 {
     (void)ped;
@@ -3177,14 +3193,20 @@ static WINAPI BOOL tt_LpkpInitializeEditControl(void *pTable, DWORD cbSize)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    size_t n = cbSize < sizeof(g_lpk_edit_control_table) ? cbSize : sizeof(g_lpk_edit_control_table);
-    uint8_t tmp[sizeof(g_lpk_edit_control_table)];
+    size_t n = cbSize < LPK_EC_TABLE_BYTES ? cbSize : LPK_EC_TABLE_BYTES;
+    uint8_t tmp[LPK_EC_TABLE_BYTES];
     if (!tt_peek_copy(tmp, pTable, n)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    void *tbl = lpk_edit_control_table_get();
+    if (!tbl) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     tt::ScopedLock l(g_lpk_ec_lock);
-    memcpy(g_lpk_edit_control_table, tmp, n);
+    memcpy(g_lpk_edit_control_export, tmp, n);
+    memcpy(tbl, tmp, n);
     g_lpk_edit_control_size = (DWORD)n;
     return TRUE;
 }
@@ -3307,7 +3329,7 @@ TT_EXPORTS("gdi32", gdi32_font_emf_ext,
     TT_X(LpkGetEditControl),
     TT_X(LpkpInitializeEditControl),
     TT_X(ftsWordBreak),
-    { "LpkEditControl", (void *)g_lpk_edit_control_table },
+    { "LpkEditControl", (void *)g_lpk_edit_control_export },
     TT_X(LpkpEditControlSize),
     TT_X(cGetTTFFromFOT),
     TT_X(bInitSystemAndFontsDirectoriesW),

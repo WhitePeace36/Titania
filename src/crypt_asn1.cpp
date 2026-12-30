@@ -2803,14 +2803,9 @@ const EVP_MD *md_of_algid(DWORD a)
 namespace {
 struct OID_INFO_ { DWORD cbSize; const char *pszOID; const WCHAR *pwszName; DWORD dwGroupId; union { DWORD dwValue; DWORD Algid; DWORD dwLength; }; BLOB ExtraInfo;
                    const WCHAR *pwszCNGAlgid, *pwszCNGExtraAlgid; };
-struct oid_info_entry {
-    OID_INFO_ info;
-    std::string oid_str;
-    std::vector<WCHAR> name, cng, cng2;
-    DWORD extra[2] = {};
-};
+static_assert(sizeof(OID_INFO_) % alignof(DWORD) == 0, "OID_INFO_ alignment");
 pthread_rwlock_t oid_info_lock = PTHREAD_RWLOCK_INITIALIZER;   /* oid_infos: read-only after oid_init */
-std::vector<oid_info_entry *> *oid_infos;
+std::vector<OID_INFO_ *> *oid_infos;
 pthread_once_t oid_once = PTHREAD_ONCE_INIT;
 const char *cng_of(DWORD algid)
 {
@@ -2823,22 +2818,12 @@ const char *cng_of(DWORD algid)
 }
 void oid_init()
 {
-    oid_infos = new (std::nothrow) std::vector<oid_info_entry *>();
+    oid_infos = new (std::nothrow) std::vector<OID_INFO_ *>();
     if (!oid_infos) return;
     size_t n = sizeof oid_table / sizeof oid_table[0];
-    oid_infos->reserve(n);
+    if (!tt::try_vec_grow(*oid_infos, n)) return;
     for (size_t i = 0; i < n; i++) {
         const oid_info_row &r = oid_table[i];
-        auto *e = new (std::nothrow) oid_info_entry();
-        if (!e) break;
-        e->oid_str = r.oid;
-        e->name = u2w(r.name);
-        memset(&e->info, 0, sizeof e->info);
-        e->info.cbSize = sizeof e->info;
-        e->info.pszOID = e->oid_str.c_str();
-        e->info.pwszName = e->name.data();
-        e->info.dwGroupId = r.group;
-        e->info.Algid = r.algid;
         const char *cng = nullptr, *cng2 = nullptr;
         if (r.group == 4) {
             if (r.algid == 0xffffffff) {
@@ -2851,9 +2836,6 @@ void oid_init()
                 cng = cng_of(r.algid);
                 cng2 = cng_of(r.extra[0]);
             }
-            e->extra[0] = r.extra[0]; e->extra[1] = r.extra[1];
-            e->info.ExtraInfo.cbData = r.extra[0] == 0x2400 ? 4 : 8;   /* RSA: { CALG_RSA_SIGN } alone (Win11 26100) */
-            e->info.ExtraInfo.pbData = (BYTE *)e->extra;
         } else if (r.group <= 3) {
             if (r.algid == 0xfffffffe) { cng = "CryptOIDInfoECCParameters"; cng2 = ""; }
             else if (r.algid == 0xffffffff) {
@@ -2863,9 +2845,51 @@ void oid_init()
                 else if (!strcmp(r.oid, "2.16.840.1.101.3.4.2.3")) cng = "SHA512";
             } else cng = cng_of(r.algid);
         }
-        if (cng) { e->cng = u2w(cng); e->info.pwszCNGAlgid = e->cng.data(); }
-        if (cng2) { e->cng2 = u2w(cng2); e->info.pwszCNGExtraAlgid = e->cng2.data(); }
-        oid_infos->push_back(e);
+        std::vector<WCHAR> wname = u2w(r.name);
+        std::vector<WCHAR> wcng = cng ? u2w(cng) : std::vector<WCHAR>();
+        std::vector<WCHAR> wcng2 = cng2 ? u2w(cng2) : std::vector<WCHAR>();
+        size_t oid_bytes = strlen(r.oid) + 1u;
+        size_t extra_bytes = r.group == 4 ? 2u * sizeof(DWORD) : 0u;
+        size_t total = sizeof(OID_INFO_) + extra_bytes +
+                       wname.size() * sizeof(WCHAR) +
+                       wcng.size() * sizeof(WCHAR) +
+                       wcng2.size() * sizeof(WCHAR) +
+                       oid_bytes;
+        BYTE *blk = static_cast<BYTE *>(tt_heap_alloc(total, true));
+        if (!blk) break;
+        OID_INFO_ *info = reinterpret_cast<OID_INFO_ *>(blk);
+        BYTE *p = blk + sizeof(OID_INFO_);
+        info->cbSize = sizeof(*info);
+        info->dwGroupId = r.group;
+        info->Algid = r.algid;
+        if (r.group == 4) {
+            DWORD *extra_dst = reinterpret_cast<DWORD *>(p);
+            extra_dst[0] = r.extra[0];
+            extra_dst[1] = r.extra[1];
+            info->ExtraInfo.cbData = r.extra[0] == 0x2400 ? 4 : 8;   /* RSA: { CALG_RSA_SIGN } alone (Win11 26100) */
+            info->ExtraInfo.pbData = p;
+            p += extra_bytes;
+        }
+        WCHAR *name_dst = reinterpret_cast<WCHAR *>(p);
+        memcpy(name_dst, wname.data(), wname.size() * sizeof(WCHAR));
+        info->pwszName = name_dst;
+        p += wname.size() * sizeof(WCHAR);
+        if (cng) {
+            WCHAR *cng_dst = reinterpret_cast<WCHAR *>(p);
+            memcpy(cng_dst, wcng.data(), wcng.size() * sizeof(WCHAR));
+            info->pwszCNGAlgid = cng_dst;
+            p += wcng.size() * sizeof(WCHAR);
+        }
+        if (cng2) {
+            WCHAR *cng2_dst = reinterpret_cast<WCHAR *>(p);
+            memcpy(cng2_dst, wcng2.data(), wcng2.size() * sizeof(WCHAR));
+            info->pwszCNGExtraAlgid = cng2_dst;
+            p += wcng2.size() * sizeof(WCHAR);
+        }
+        char *oid_dst = reinterpret_cast<char *>(p);
+        memcpy(oid_dst, r.oid, oid_bytes);
+        info->pszOID = oid_dst;
+        oid_infos->push_back(info);
     }
 }
 }
@@ -2905,22 +2929,22 @@ static WINAPI const OID_INFO_ *tt_CryptFindOIDInfo(DWORD keytype, void *key, DWO
     if (!oid_infos) return nullptr;
     group &= 0xFFFF;   /* CRYPT_OID_INFO_OID_GROUP_BIT_LEN_MASK bits above */
     tt::ScopedRdLock lk(oid_info_lock);
-    for (oid_info_entry *ep : *oid_infos) {
-        const oid_info_entry &e = *ep;
-        if (group && e.info.dwGroupId != group) continue;
+    for (OID_INFO_ *ep : *oid_infos) {
+        const OID_INFO_ &info = *ep;
+        if (group && info.dwGroupId != group) continue;
         bool m = false;
         switch (keytype) {
-        case 1: m = e.info.pszOID && !strcmp(key_oid.c_str(), e.info.pszOID); break;                       /* CRYPT_OID_INFO_OID_KEY */
-        case 2: m = e.info.pwszName && !cr::wicmp((const WCHAR *)key_w.c_str(), e.info.pwszName); break;   /* NAME_KEY */
-        case 3: m = e.info.dwGroupId >= 1 && e.info.dwGroupId <= 4 && key_alg && key_alg != 0xffffffffu && key_alg != 0xfffffffeu && key_alg == e.info.Algid; break; /* ALGID_KEY */
-        case 4: m = key_sign[0] == e.info.Algid && e.info.ExtraInfo.cbData >= 4 &&
-                    memcmp(e.info.ExtraInfo.pbData, &key_sign[1], 4) == 0; break;                          /* SIGN_KEY */
-        case 5: m = e.info.pwszCNGAlgid && !cr::wicmp((const WCHAR *)key_w.c_str(), e.info.pwszCNGAlgid); break; /* CNG_ALGID_KEY */
-        case 6: m = e.info.pwszCNGAlgid && e.info.pwszCNGExtraAlgid &&
-                    !cr::wicmp((const WCHAR *)key_w.c_str(), e.info.pwszCNGAlgid) &&
-                    !cr::wicmp((const WCHAR *)key_w2.c_str(), e.info.pwszCNGExtraAlgid); break;            /* CNG_SIGN_KEY */
+        case 1: m = info.pszOID && !strcmp(key_oid.c_str(), info.pszOID); break;                       /* CRYPT_OID_INFO_OID_KEY */
+        case 2: m = info.pwszName && !cr::wicmp((const WCHAR *)key_w.c_str(), info.pwszName); break;   /* NAME_KEY */
+        case 3: m = info.dwGroupId >= 1 && info.dwGroupId <= 4 && key_alg && key_alg != 0xffffffffu && key_alg != 0xfffffffeu && key_alg == info.Algid; break; /* ALGID_KEY */
+        case 4: m = key_sign[0] == info.Algid && info.ExtraInfo.cbData >= 4 &&
+                    memcmp(info.ExtraInfo.pbData, &key_sign[1], 4) == 0; break;                        /* SIGN_KEY */
+        case 5: m = info.pwszCNGAlgid && !cr::wicmp((const WCHAR *)key_w.c_str(), info.pwszCNGAlgid); break; /* CNG_ALGID_KEY */
+        case 6: m = info.pwszCNGAlgid && info.pwszCNGExtraAlgid &&
+                    !cr::wicmp((const WCHAR *)key_w.c_str(), info.pwszCNGAlgid) &&
+                    !cr::wicmp((const WCHAR *)key_w2.c_str(), info.pwszCNGExtraAlgid); break;          /* CNG_SIGN_KEY */
         }
-        if (m) return &e.info;
+        if (m) return ep;
     }
     return nullptr;
 }
@@ -2937,9 +2961,9 @@ static WINAPI BOOL tt_CryptEnumOIDInfo(DWORD group, DWORD flags, void *arg, enum
     if (!snap) return fail(14 /* ERROR_OUTOFMEMORY */);
     {
         tt::ScopedRdLock lk(oid_info_lock);
-        snap->reserve(oid_infos->size());
-        for (oid_info_entry *ep : *oid_infos) {
-            if (!group || ep->info.dwGroupId == group) snap->push_back(&ep->info);
+        if (!tt::try_vec_grow(*snap, oid_infos->size())) return fail(14 /* ERROR_OUTOFMEMORY */);
+        for (OID_INFO_ *ep : *oid_infos) {
+            if (!group || ep->dwGroupId == group) snap->push_back(ep);
         }
     }
     tt::UnwindUndo snap_undo(snap.get(), [](void *p) { delete (std::vector<const OID_INFO_ *> *)p; });
@@ -3034,8 +3058,24 @@ static WINAPI const WCHAR *tt_CryptFindLocalizedName(const WCHAR *name)
         { u"TrustedPeople", u"Trusted People" },
         { u"AuthRoot", u"Third-Party Root Certification Authorities" },
     };
-    for (const auto &e : loc_names) {
-        if (!cr::wicmp(name, (const WCHAR *)e.key)) return (const WCHAR *)e.disp;
+    static WCHAR *loc_guest[sizeof(loc_names) / sizeof(loc_names[0])] = {};
+    for (size_t i = 0; i < sizeof(loc_names) / sizeof(loc_names[0]); i++) {
+        if (!cr::wicmp(name, (const WCHAR *)loc_names[i].key)) {
+            WCHAR *cur = __atomic_load_n(&loc_guest[i], __ATOMIC_ACQUIRE);
+            if (__builtin_expect(cur != nullptr, 1)) return cur;
+            size_t n = 0;
+            while (loc_names[i].disp[n]) n++;
+            size_t bytes = (n + 1u) * sizeof(WCHAR);
+            WCHAR *p = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+            if (!p) return nullptr;
+            memcpy(p, loc_names[i].disp, bytes);
+            WCHAR *expected = nullptr;
+            if (!__atomic_compare_exchange_n(&loc_guest[i], &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                tt_heap_free(p);
+                return expected;
+            }
+            return p;
+        }
     }
     return nullptr;
 }

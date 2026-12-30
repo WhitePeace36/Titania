@@ -421,7 +421,19 @@ static WINAPI LONG tt_DllGetVersion_cabinet(DLLVERSIONINFO_ *v)
 
 static WINAPI const char *tt_GetDllVersion(void)
 {
-    return "5.0.2147.1";
+    static char *s_ver = nullptr;
+    char *cur = __atomic_load_n(&s_ver, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    static const char lit[] = "5.0.2147.1";
+    char *p = static_cast<char *>(tt_heap_alloc(sizeof(lit), false));
+    if (!p) return nullptr;
+    memcpy(p, lit, sizeof(lit));
+    char *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&s_ver, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return expected;
+    }
+    return p;
 }
 
 /* ------------------------------------------------------------------ File Compression Interface (FCI) */

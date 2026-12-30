@@ -2277,21 +2277,36 @@ static WINAPI BOOL tt_TrustIsCertificateSelfSigned(const CERT_CONTEXT *c, DWORD 
     return TRUE;
 }
 
+static const WCHAR *wt_guest_empty_wstr(void)
+{
+    static WCHAR *s_empty = nullptr;
+    WCHAR *cur = __atomic_load_n(&s_empty, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    WCHAR *p = static_cast<WCHAR *>(tt_heap_alloc(sizeof(WCHAR), true));
+    if (!p) return nullptr;
+    WCHAR *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&s_empty, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return expected;
+    }
+    return p;
+}
+
 static WINAPI const WCHAR *tt_WTHelperGetFileName(WINTRUST_DATA_ *d)
 {
     if (!d || !tt_mem_readable(d, offsetof(WINTRUST_DATA_, pChoice) + sizeof(void *))) return nullptr;
-    if (!d->pChoice) return (const WCHAR *)u"";
+    if (!d->pChoice) return wt_guest_empty_wstr();
     if (d->dwUnionChoice == 1 /* WTD_CHOICE_FILE */) {
-        if (!tt_mem_readable(d->pChoice, offsetof(WINTRUST_FILE_INFO_, hFile))) return (const WCHAR *)u"";
+        if (!tt_mem_readable(d->pChoice, offsetof(WINTRUST_FILE_INFO_, hFile))) return wt_guest_empty_wstr();
         const WCHAR *p = ((WINTRUST_FILE_INFO_ *)d->pChoice)->pcwszFilePath;
-        return p ? p : (const WCHAR *)u"";
+        return p ? p : wt_guest_empty_wstr();
     }
     if (d->dwUnionChoice == 2 /* WTD_CHOICE_CATALOG */) {
-        if (!tt_mem_readable(d->pChoice, offsetof(WINTRUST_CATALOG_INFO_, hMemberFile))) return (const WCHAR *)u"";
+        if (!tt_mem_readable(d->pChoice, offsetof(WINTRUST_CATALOG_INFO_, hMemberFile))) return wt_guest_empty_wstr();
         const WCHAR *p = ((WINTRUST_CATALOG_INFO_ *)d->pChoice)->pcwszMemberFilePath;
-        return p ? p : (const WCHAR *)u"";
+        return p ? p : wt_guest_empty_wstr();
     }
-    return (const WCHAR *)u"";
+    return wt_guest_empty_wstr();
 }
 
 static WINAPI HANDLE tt_WTHelperGetFileHandle(WINTRUST_DATA_ *d)

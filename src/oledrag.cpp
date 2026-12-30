@@ -1582,7 +1582,13 @@ struct DragHelper final : tt::Com<DragHelper, IDragSourceHelper2_> {
         if (!h || !tt_window_get(h)) return E_FAIL;
         UINT msg = api<UINT (WINAPI *)(const WCHAR *)>("user32", "RegisterWindowMessageW")((const WCHAR *)u"ShellGetDragImage");
         SHDRAGIMAGE_ img = {};
-        if (!api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW")(h, msg, 0, (LPARAM)&img) || !img.bmp) return E_FAIL;
+        {
+            tt::GuestScratch<SHDRAGIMAGE_> g_img;
+            if (!g_img) return E_OUTOFMEMORY;
+            tt::UnwindUndo g_u(g_img.heap ? (void *)g_img.get() : nullptr, tt_heap_free);
+            if (!api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW")(h, msg, 0, (LPARAM)g_img.get()) || !g_img->bmp) return E_FAIL;
+            img = *g_img.get();
+        }
         tt::UnwindUndo bmp_u(img.bmp, [](void *p) { if (p) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(p); }, false);
         HRESULT hr = init_from_bitmap_impl(img, data, false);
         bmp_u.end();

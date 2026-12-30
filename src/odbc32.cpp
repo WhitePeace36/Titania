@@ -6344,7 +6344,7 @@ static WINAPI BOOL tt_SQLReadFileDSN(LPCSTR lpszFileName, LPCSTR lpszAppName, LP
 
 static HANDLE g_odbc_heap_malloc = nullptr;
 static DWORD g_odbc_try_wait_val = 60;
-static BYTE g_odbc_shared_data[64] = {};
+static BYTE *g_odbc_shared_data = nullptr;
 
 static WINAPI SQLRETURN tt_SQLCancelHandle(SQLSMALLINT handle_type, SQLHANDLE handle)
 {
@@ -6433,7 +6433,19 @@ static WINAPI SQLRETURN tt_CursorLibTransact(SQLHENV henv, SQLHDBC hdbc, SQLUSMA
 { return tt_SQLTransact(henv, hdbc, ftype); }
 static WINAPI BOOL tt_LockHandle(SQLSMALLINT type, SQLHANDLE h, void **out)
 { (void)type; if (out && tt_mem_writable(out, sizeof *out)) *out = h; return h != nullptr ? TRUE : FALSE; }
-static WINAPI void *tt_GetODBCSharedData(void) { return g_odbc_shared_data; }
+static WINAPI void *tt_GetODBCSharedData(void)
+{
+    BYTE *cur = __atomic_load_n(&g_odbc_shared_data, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    BYTE *buf = static_cast<BYTE *>(tt_heap_alloc(64, true));
+    if (!buf) return nullptr;
+    BYTE *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_odbc_shared_data, &expected, buf, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(buf);
+        return expected;
+    }
+    return buf;
+}
 
 static void post_component_error_common(void *err)
 {

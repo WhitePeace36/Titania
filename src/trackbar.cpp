@@ -153,7 +153,7 @@ void paint(trackbar *t, HDC dc)
         cd.dwDrawStage = 1 /* CDDS_PREPAINT */; cd.hdc = dc; cd.rc = c;
         if (t->focused) cd.uItemState |= 0x10 /* CDIS_FOCUS */;
         if (!enabled(hw)) cd.uItemState |= 0x4 /* CDIS_DISABLED */;
-        LRESULT cdr = notify(hw, &cd.hdr, (UINT)-12 /* NM_CUSTOMDRAW */);
+        LRESULT cdr = notify(hw, &cd, (UINT)-12 /* NM_CUSTOMDRAW */);
         if (t->dead || (cdr & 4 /* CDRF_SKIPDEFAULT */)) return;
     }
     g.edge(t->channel, 0x2 | 0x8 /* EDGE_SUNKEN */, 0xF);

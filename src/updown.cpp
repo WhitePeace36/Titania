@@ -65,11 +65,14 @@ bool has_buddy_border(updown *u) { return (ud_style(u) & (UDS_ALIGNLEFT | UDS_AL
 
 std::u16string buddy_text(HWND b)
 {
-    WCHAR buf[64] = {};
-    LRESULT n = send(b, 0x000D /* WM_GETTEXT */, 64, (LPARAM)buf);
+    struct Buf64 { WCHAR s[64]; };
+    tt::GuestScratch<Buf64> gb;
+    if (!gb) return {};
+    tt::UnwindUndo gb_u(gb.heap ? (void *)gb.get() : nullptr, tt_heap_free);
+    LRESULT n = send(b, 0x000D /* WM_GETTEXT */, 64, (LPARAM)gb->s);
     if (n <= 0) return {};
     if (n > 63) n = 63;
-    return std::u16string((const char16_t *)buf, (size_t)n);
+    return std::u16string((const char16_t *)gb->s, (size_t)n);
 }
 
 bool get_buddy_int(updown *u)
@@ -116,7 +119,15 @@ bool set_buddy_int(updown *u)
     } else for (int i = 0; i < len; i++) s += (char16_t)txt[i];
     if (ci_compare(buddy_text(u->buddy), s) == 0 || u->dead) return false;
     UI("user32", SetWindowTextW, BOOL (WINAPI *)(HWND, const WCHAR *));
-    return SetWindowTextW_(u->buddy, (const WCHAR *)s.c_str());
+    size_t bytes = (s.size() + 1u) * sizeof(WCHAR);
+    WCHAR *gs = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+    if (!gs) return false;
+    tt::UnwindUndo gs_u(gs, tt_heap_free);
+    memcpy(gs, s.c_str(), bytes);
+    BOOL ok = SetWindowTextW_(u->buddy, gs);
+    gs_u.end();
+    tt_heap_free(gs);
+    return ok != FALSE;
 }
 bool offset_val(updown *u, int delta)
 {
@@ -136,7 +147,7 @@ void do_action(updown *u, int delta, int action)
     NMUPDOWN_ nm = {};
     nm.iPos = u->cur; nm.iDelta = delta;
     nm.hdr.hwndFrom = u->hwnd; nm.hdr.idFrom = id_of(u->hwnd); nm.hdr.code = (UINT)UDN_DELTAPOS;
-    LRESULT veto = send(u->notify, 0x004E, nm.hdr.idFrom, (LPARAM)&nm);
+    LRESULT veto = send_struct(u->notify, 0x004E, nm.hdr.idFrom, &nm);
     if (u->dead) return;
     if (!veto && offset_val(u, nm.iDelta)) {
         set_buddy_int(u);

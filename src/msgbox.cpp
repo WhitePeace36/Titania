@@ -337,18 +337,21 @@ INT_PTR WINAPI box_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         int id = (int)(wp & 0xFFFF);
         if (!m) return FALSE;
         if (id == IDHELP_) {
-            HELPINFO_ hi = { sizeof hi, 1 /* HELPINFO_WINDOW */, IDHELP_, (HANDLE)GetDlgItem_(h, IDHELP_), m->p->dwContextHelpId, {} };
+            tt::GuestScratch<HELPINFO_> hi;
+            if (!hi) return TRUE;
+            tt::UnwindUndo hi_u(hi.heap ? (void *)hi.get() : nullptr, tt_heap_free);
+            *hi.get() = { sizeof(HELPINFO_), 1 /* HELPINFO_WINDOW */, IDHELP_, (HANDLE)GetDlgItem_(h, IDHELP_), m->p->dwContextHelpId, {} };
             UI("user32", GetCursorPos, BOOL (WINAPI *)(POINT *));
             {
                 tt::GuestScratch<POINT> pt;
-                if (GetCursorPos_ && pt && GetCursorPos_(pt.get())) hi.MousePos = *pt.get();
+                if (GetCursorPos_ && pt && GetCursorPos_(pt.get())) hi->MousePos = *pt.get();
             }
             if (m->p->lpfnMsgBoxCallback) {
                 if (tt_code_callable(m->p->lpfnMsgBoxCallback)) {
                     tt::AppCall app;
-                    ((void (WINAPI *)(HELPINFO_ *))m->p->lpfnMsgBoxCallback)(&hi);
+                    ((void (WINAPI *)(HELPINFO_ *))m->p->lpfnMsgBoxCallback)(hi.get());
                 }
-            } else if (m->p->hwndOwner) send(m->p->hwndOwner, WM_HELP_, 0, (LPARAM)&hi);
+            } else if (m->p->hwndOwner) send(m->p->hwndOwner, WM_HELP_, 0, (LPARAM)hi.get());
             return TRUE;
         }
         if (id == IDCANCEL_ && !m->has_cancel()) {   /* Escape or the close box */

@@ -5250,70 +5250,83 @@ static WINAPI INT tt_bcp_readfmtA(HANDLE hdbc, const char *szFormatFile)
     return tt_bcp_readfmtW(hdbc, reinterpret_cast<const WCHAR *>(w.c_str()));
 }
 
+struct dbprtype_entry { INT type; const char *a; const char16_t *w; };
+static const dbprtype_entry k_dbprtypes[] = {
+    { 34,  "image",            u"image" },
+    { 35,  "text",             u"text" },
+    { 36,  "uniqueidentifier", u"uniqueidentifier" },
+    { 37,  "varbinary",        u"varbinary" },
+    { 39,  "varchar",          u"varchar" },
+    { 45,  "binary",           u"binary" },
+    { 47,  "char",             u"char" },
+    { 48,  "tinyint",          u"tinyint" },
+    { 50,  "bit",              u"bit" },
+    { 52,  "smallint",         u"smallint" },
+    { 56,  "int",              u"int" },
+    { 58,  "smalldatetime",    u"smalldatetime" },
+    { 59,  "real",             u"real" },
+    { 60,  "money",            u"money" },
+    { 61,  "datetime",         u"datetime" },
+    { 62,  "float",            u"float" },
+    { 106, "decimal",          u"decimal" },
+    { 108, "numeric",          u"numeric" },
+    { 122, "smallmoney",       u"smallmoney" },
+    { 127, "bigint",           u"bigint" },
+    { 165, "varbinary",        u"varbinary" },
+    { 167, "varchar",          u"varchar" },
+    { 173, "binary",           u"binary" },
+    { 175, "char",             u"char" },
+    { 231, "nvarchar",         u"nvarchar" },
+    { 239, "nchar",            u"nchar" },
+    { -1,  "",                 u"" },
+};
+constexpr size_t k_dbprtype_count = sizeof(k_dbprtypes) / sizeof(k_dbprtypes[0]);
+static char *g_dbprtype_a_guest[k_dbprtype_count] = {};
+static WCHAR *g_dbprtype_w_guest[k_dbprtype_count] = {};
+
+static size_t dbprtype_index(INT nType)
+{
+    for (size_t i = 0; i + 1u < k_dbprtype_count; i++)
+        if (k_dbprtypes[i].type == nType) return i;
+    return k_dbprtype_count - 1u;
+}
+
 static WINAPI const char *tt_dbprtypeA(INT nType)
 {
-    switch (nType) {
-    case 34:  return "image";
-    case 35:  return "text";
-    case 36:  return "uniqueidentifier";
-    case 37:  return "varbinary";
-    case 39:  return "varchar";
-    case 45:  return "binary";
-    case 47:  return "char";
-    case 48:  return "tinyint";
-    case 50:  return "bit";
-    case 52:  return "smallint";
-    case 56:  return "int";
-    case 58:  return "smalldatetime";
-    case 59:  return "real";
-    case 60:  return "money";
-    case 61:  return "datetime";
-    case 62:  return "float";
-    case 106: return "decimal";
-    case 108: return "numeric";
-    case 122: return "smallmoney";
-    case 127: return "bigint";
-    case 165: return "varbinary";
-    case 167: return "varchar";
-    case 173: return "binary";
-    case 175: return "char";
-    case 231: return "nvarchar";
-    case 239: return "nchar";
-    default:  return "";
+    size_t idx = dbprtype_index(nType);
+    char *cur = __atomic_load_n(&g_dbprtype_a_guest[idx], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    const char *lit = k_dbprtypes[idx].a;
+    size_t bytes = strlen(lit) + 1u;
+    char *p = static_cast<char *>(tt_heap_alloc(bytes, false));
+    if (!p) return nullptr;
+    memcpy(p, lit, bytes);
+    char *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_dbprtype_a_guest[idx], &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return expected;
     }
+    return p;
 }
 
 static WINAPI const WCHAR *tt_dbprtypeW(INT nType)
 {
-    switch (nType) {
-    case 34:  return reinterpret_cast<const WCHAR *>(u"image");
-    case 35:  return reinterpret_cast<const WCHAR *>(u"text");
-    case 36:  return reinterpret_cast<const WCHAR *>(u"uniqueidentifier");
-    case 37:  return reinterpret_cast<const WCHAR *>(u"varbinary");
-    case 39:  return reinterpret_cast<const WCHAR *>(u"varchar");
-    case 45:  return reinterpret_cast<const WCHAR *>(u"binary");
-    case 47:  return reinterpret_cast<const WCHAR *>(u"char");
-    case 48:  return reinterpret_cast<const WCHAR *>(u"tinyint");
-    case 50:  return reinterpret_cast<const WCHAR *>(u"bit");
-    case 52:  return reinterpret_cast<const WCHAR *>(u"smallint");
-    case 56:  return reinterpret_cast<const WCHAR *>(u"int");
-    case 58:  return reinterpret_cast<const WCHAR *>(u"smalldatetime");
-    case 59:  return reinterpret_cast<const WCHAR *>(u"real");
-    case 60:  return reinterpret_cast<const WCHAR *>(u"money");
-    case 61:  return reinterpret_cast<const WCHAR *>(u"datetime");
-    case 62:  return reinterpret_cast<const WCHAR *>(u"float");
-    case 106: return reinterpret_cast<const WCHAR *>(u"decimal");
-    case 108: return reinterpret_cast<const WCHAR *>(u"numeric");
-    case 122: return reinterpret_cast<const WCHAR *>(u"smallmoney");
-    case 127: return reinterpret_cast<const WCHAR *>(u"bigint");
-    case 165: return reinterpret_cast<const WCHAR *>(u"varbinary");
-    case 167: return reinterpret_cast<const WCHAR *>(u"varchar");
-    case 173: return reinterpret_cast<const WCHAR *>(u"binary");
-    case 175: return reinterpret_cast<const WCHAR *>(u"char");
-    case 231: return reinterpret_cast<const WCHAR *>(u"nvarchar");
-    case 239: return reinterpret_cast<const WCHAR *>(u"nchar");
-    default:  return reinterpret_cast<const WCHAR *>(u"");
+    size_t idx = dbprtype_index(nType);
+    WCHAR *cur = __atomic_load_n(&g_dbprtype_w_guest[idx], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    const char16_t *lit = k_dbprtypes[idx].w;
+    size_t n = 0;
+    while (lit[n]) n++;
+    size_t bytes = (n + 1u) * sizeof(WCHAR);
+    WCHAR *p = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+    if (!p) return nullptr;
+    memcpy(p, lit, bytes);
+    WCHAR *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_dbprtype_w_guest[idx], &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return expected;
     }
+    return p;
 }
 
 } /* namespace */

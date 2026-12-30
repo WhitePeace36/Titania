@@ -3521,16 +3521,24 @@ static bool materialize_props(const std::vector<OwnedDevProp> &src, const DEVPRO
     *out_len = 0;
     *out_ptr = nullptr;
     if (src.empty()) return true;
-    auto *arr = (DEVPROPERTY_ *)calloc(src.size(), sizeof(DEVPROPERTY_));
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(src.size(), sizeof(DEVPROPERTY_), &arr_bytes)) return false;
+    auto *arr = (DEVPROPERTY_ *)tt_heap_alloc(arr_bytes, true);
     if (!arr) return false;
     for (size_t i = 0; i < src.size(); i++) {
         arr[i].CompKey.Key = src[i].key;
         arr[i].CompKey.Store = src[i].store;
         if (src[i].has_locale) {
-            WCHAR *loc = (WCHAR *)malloc((src[i].locale.size() + 1) * sizeof(WCHAR));
+            size_t loc_bytes = 0;
+            if (!tt::checked_mul(src[i].locale.size() + 1u, sizeof(WCHAR), &loc_bytes)) {
+                for (size_t j = 0; j < i; j++) { tt_heap_free((void *)arr[j].CompKey.LocaleName); tt_heap_free(arr[j].Buffer); }
+                tt_heap_free(arr);
+                return false;
+            }
+            WCHAR *loc = (WCHAR *)tt_heap_alloc(loc_bytes, false);
             if (!loc) {
-                for (size_t j = 0; j < i; j++) { free((void *)arr[j].CompKey.LocaleName); free(arr[j].Buffer); }
-                free(arr);
+                for (size_t j = 0; j < i; j++) { tt_heap_free((void *)arr[j].CompKey.LocaleName); tt_heap_free(arr[j].Buffer); }
+                tt_heap_free(arr);
                 return false;
             }
             memcpy(loc, src[i].locale.data(), src[i].locale.size() * sizeof(WCHAR));
@@ -3540,11 +3548,11 @@ static bool materialize_props(const std::vector<OwnedDevProp> &src, const DEVPRO
         arr[i].Type = src[i].type;
         arr[i].BufferSize = (ULONG)src[i].data.size();
         if (!src[i].data.empty()) {
-            void *b = malloc(src[i].data.size());
+            void *b = tt_heap_alloc(src[i].data.size(), false);
             if (!b) {
-                free((void *)arr[i].CompKey.LocaleName);
-                for (size_t j = 0; j < i; j++) { free((void *)arr[j].CompKey.LocaleName); free(arr[j].Buffer); }
-                free(arr);
+                tt_heap_free((void *)arr[i].CompKey.LocaleName);
+                for (size_t j = 0; j < i; j++) { tt_heap_free((void *)arr[j].CompKey.LocaleName); tt_heap_free(arr[j].Buffer); }
+                tt_heap_free(arr);
                 return false;
             }
             memcpy(b, src[i].data.data(), src[i].data.size());
@@ -3561,10 +3569,10 @@ static void free_materialized_props(ULONG len, const DEVPROPERTY_ *props)
     if (!props) return;
     auto *arr = (DEVPROPERTY_ *)props;
     for (ULONG i = 0; i < len; i++) {
-        free((void *)arr[i].CompKey.LocaleName);
-        free(arr[i].Buffer);
+        tt_heap_free((void *)arr[i].CompKey.LocaleName);
+        tt_heap_free(arr[i].Buffer);
     }
-    free(arr);
+    tt_heap_free(arr);
 }
 
 static bool collect_matching_objects(DWORD obj_type, ULONG flags, const std::vector<OwnedDevProp> &req_keys,
@@ -3623,23 +3631,31 @@ static WINAPI HRESULT tt_DevGetObjectsEx(DWORD type, ULONG flags, ULONG props_le
     collect_matching_objects(type, flags, req_keys, owned_filters, nullptr, found);
     if (found.empty()) return S_OK;
 
-    auto *arr = (DEV_OBJECT_ *)calloc(found.size(), sizeof(DEV_OBJECT_));
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(found.size(), sizeof(DEV_OBJECT_), &arr_bytes)) return E_OUTOFMEMORY;
+    auto *arr = (DEV_OBJECT_ *)tt_heap_alloc(arr_bytes, true);
     if (!arr) return E_OUTOFMEMORY;
     for (size_t i = 0; i < found.size(); i++) {
         arr[i].ObjectType = found[i].type;
-        WCHAR *idw = (WCHAR *)malloc((found[i].id.size() + 1) * sizeof(WCHAR));
+        size_t id_bytes = 0;
+        if (!tt::checked_mul(found[i].id.size() + 1u, sizeof(WCHAR), &id_bytes)) {
+            for (size_t j = 0; j < i; j++) { tt_heap_free((void *)arr[j].pszObjectId); free_materialized_props(arr[j].cPropertyCount, arr[j].pProperties); }
+            tt_heap_free(arr);
+            return E_OUTOFMEMORY;
+        }
+        WCHAR *idw = (WCHAR *)tt_heap_alloc(id_bytes, false);
         if (!idw) {
-            for (size_t j = 0; j < i; j++) { free((void *)arr[j].pszObjectId); free_materialized_props(arr[j].cPropertyCount, arr[j].pProperties); }
-            free(arr);
+            for (size_t j = 0; j < i; j++) { tt_heap_free((void *)arr[j].pszObjectId); free_materialized_props(arr[j].cPropertyCount, arr[j].pProperties); }
+            tt_heap_free(arr);
             return E_OUTOFMEMORY;
         }
         memcpy(idw, found[i].id.data(), found[i].id.size() * sizeof(WCHAR));
         idw[found[i].id.size()] = 0;
         arr[i].pszObjectId = idw;
         if (!materialize_props(found[i].props, &arr[i].pProperties, &arr[i].cPropertyCount)) {
-            free(idw);
-            for (size_t j = 0; j < i; j++) { free((void *)arr[j].pszObjectId); free_materialized_props(arr[j].cPropertyCount, arr[j].pProperties); }
-            free(arr);
+            tt_heap_free(idw);
+            for (size_t j = 0; j < i; j++) { tt_heap_free((void *)arr[j].pszObjectId); free_materialized_props(arr[j].cPropertyCount, arr[j].pProperties); }
+            tt_heap_free(arr);
             return E_OUTOFMEMORY;
         }
     }
@@ -3673,10 +3689,10 @@ static WINAPI void tt_DevFreeObjects(ULONG len, const DEV_OBJECT_ *objs)
     }
     auto *arr = (DEV_OBJECT_ *)objs;
     for (ULONG i = 0; i < real_len; i++) {
-        free((void *)arr[i].pszObjectId);
+        tt_heap_free((void *)arr[i].pszObjectId);
         free_materialized_props(arr[i].cPropertyCount, arr[i].pProperties);
     }
-    free(arr);
+    tt_heap_free(arr);
 }
 
 static WINAPI HRESULT tt_DevGetObjectPropertiesEx(DWORD type, const WCHAR *id, ULONG flags, ULONG props_len,
@@ -3921,16 +3937,30 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
                     ctx->active_props = props;
                     ctx->active_props_len = plen;
                 }
-                DEV_QUERY_RESULT_ACTION_DATA_ act{};
-                act.Action = DQ_ACTION_ADD;
-                act.Data.DeviceObject.ObjectType = obj.type;
-                act.Data.DeviceObject.pszObjectId = (const WCHAR *)obj.id.c_str();
-                act.Data.DeviceObject.cPropertyCount = plen;
-                act.Data.DeviceObject.pProperties = props;
-                if (tt_code_callable((const void *)ctx->callback)) {
-                    tt::AppCall ac;
-                    ctx->callback((HANDLE)ctx, ctx->user_data, &act);
+                size_t id_bytes = 0;
+                WCHAR *idw = nullptr;
+                if (tt::checked_mul(obj.id.size() + 1u, sizeof(WCHAR), &id_bytes)) {
+                    idw = (WCHAR *)tt_heap_alloc(id_bytes, false);
+                    if (idw) {
+                        memcpy(idw, obj.id.data(), obj.id.size() * sizeof(WCHAR));
+                        idw[obj.id.size()] = 0;
+                    }
                 }
+                if (idw && tt_code_callable((const void *)ctx->callback)) {
+                    tt::UnwindUndo idw_u(idw, tt_heap_free);
+                    tt::GuestScratch<DEV_QUERY_RESULT_ACTION_DATA_> act;
+                    if (act) {
+                        tt::UnwindUndo act_u(act.heap ? (void *)act.get() : nullptr, tt_heap_free);
+                        act->Action = DQ_ACTION_ADD;
+                        act->Data.DeviceObject.ObjectType = obj.type;
+                        act->Data.DeviceObject.pszObjectId = idw;
+                        act->Data.DeviceObject.cPropertyCount = plen;
+                        act->Data.DeviceObject.pProperties = props;
+                        tt::AppCall ac;
+                        ctx->callback((HANDLE)ctx, ctx->user_data, act.get());
+                    }
+                }
+                if (idw) tt_heap_free(idw);
                 {
                     tt::NoSuspend ns;
                     {
@@ -3951,11 +3981,14 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
         if (!closed) ctx->state = DQ_STATE_ENUM_COMPLETE;
     }
     if (!closed && tt_code_callable((const void *)ctx->callback)) {
-        DEV_QUERY_RESULT_ACTION_DATA_ act{};
-        act.Action = DQ_ACTION_STATE_CHANGE;
-        act.Data.State = DQ_STATE_ENUM_COMPLETE;
-        tt::AppCall ac;
-        ctx->callback((HANDLE)ctx, ctx->user_data, &act);
+        tt::GuestScratch<DEV_QUERY_RESULT_ACTION_DATA_> act;
+        if (act) {
+            tt::UnwindUndo act_u(act.heap ? (void *)act.get() : nullptr, tt_heap_free);
+            act->Action = DQ_ACTION_STATE_CHANGE;
+            act->Data.State = DQ_STATE_ENUM_COMPLETE;
+            tt::AppCall ac;
+            ctx->callback((HANDLE)ctx, ctx->user_data, act.get());
+        }
     }
     /* Re-check under ctx->mu whether DevCloseObjectQuery raced with (or ran inside) ENUM_COMPLETE.
      * Delivering DQ_STATE_CLOSED sequentially before setting worker_done guarantees exactly-once
@@ -3985,11 +4018,14 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
             return;
         }
         if (tt_code_callable((const void *)ctx->callback)) {
-            DEV_QUERY_RESULT_ACTION_DATA_ act{};
-            act.Action = DQ_ACTION_STATE_CHANGE;
-            act.Data.State = DQ_STATE_CLOSED;
-            tt::AppCall ac;
-            ctx->callback((HANDLE)ctx, ctx->user_data, &act);
+            tt::GuestScratch<DEV_QUERY_RESULT_ACTION_DATA_> act;
+            if (act) {
+                tt::UnwindUndo act_u(act.heap ? (void *)act.get() : nullptr, tt_heap_free);
+                act->Action = DQ_ACTION_STATE_CHANGE;
+                act->Data.State = DQ_STATE_CLOSED;
+                tt::AppCall ac;
+                ctx->callback((HANDLE)ctx, ctx->user_data, act.get());
+            }
         }
     }
 }
@@ -3999,12 +4035,15 @@ static void WINAPI dq_close_notify_cb(void *tp_instance, void *data)
     (void)tp_instance;
     auto *ctx = (DevQueryCtx *)data;
     tt::UnwindUndo undo(ctx, dq_close_notify_unwind);
-    DEV_QUERY_RESULT_ACTION_DATA_ act{};
-    act.Action = DQ_ACTION_STATE_CHANGE;
-    act.Data.State = DQ_STATE_CLOSED;
     if (tt_code_callable((const void *)ctx->callback)) {
-        tt::AppCall ac;
-        ctx->callback((HANDLE)ctx, ctx->user_data, &act);
+        tt::GuestScratch<DEV_QUERY_RESULT_ACTION_DATA_> act;
+        if (act) {
+            tt::UnwindUndo act_u(act.heap ? (void *)act.get() : nullptr, tt_heap_free);
+            act->Action = DQ_ACTION_STATE_CHANGE;
+            act->Data.State = DQ_STATE_CLOSED;
+            tt::AppCall ac;
+            ctx->callback((HANDLE)ctx, ctx->user_data, act.get());
+        }
     }
     {
         tt::NoSuspend ns;

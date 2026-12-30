@@ -939,12 +939,15 @@ void notify_cmd(re *e, UINT code)
     HWND p = e->parent;
     if (p) send(p, 0x0111, (WPARAM)(DWORD)UI_MAKELONG(id_of(e->hwnd), code), (LPARAM)e->hwnd);
 }
-LRESULT send_notify(re *e, NMHDR_ *nm, UINT code)
+template <class T>
+LRESULT send_notify(re *e, T *nm, UINT code)
 {
+    static_assert(sizeof(T) >= sizeof(NMHDR_), "WM_NOTIFY struct must start with NMHDR_");
     if (e->dead || e->windowless || !e->hwnd) return 0;
-    nm->hwndFrom = e->hwnd; nm->idFrom = id_of(e->hwnd); nm->code = code;
+    NMHDR_ *hdr = reinterpret_cast<NMHDR_ *>(nm);
+    hdr->hwndFrom = e->hwnd; hdr->idFrom = id_of(e->hwnd); hdr->code = code;
     HWND p = e->parent;
-    return p ? send(p, 0x004E /* WM_NOTIFY */, nm->idFrom, (LPARAM)nm) : 0;
+    return p ? send_struct(p, 0x004E /* WM_NOTIFY */, hdr->idFrom, nm) : 0;
 }
 void update_scrollbars(re *e, bool force_show_v = false)
 {
@@ -1205,7 +1208,7 @@ void paint(re *e, HDC dc)
     {
         tt::UnwindUndo on_unwind(e, [](void *p) { ((re *)p)->in_notify = false; });   /* an exception out of the parent's procedure */
         e->in_notify = true;
-        send_notify(e, &sc.hdr, EN_SELCHANGE);
+        send_notify(e, &sc, EN_SELCHANGE);
     }
     e->in_notify = false;
 }
@@ -1236,7 +1239,7 @@ void request_resize(re *e)
     RECT fr = format_rect(e);
     rr.rc = c;
     rr.rc.bottom = c.top + e->doc_h + (c.bottom - fr.bottom) + (fr.top - c.top);
-    send_notify(e, &rr.hdr, EN_REQUESTRESIZE);
+    send_notify(e, &rr, EN_REQUESTRESIZE);
 }
 /* EN_MSGFILTER: true when the parent swallows the message (it may also change it) */
 bool msg_filter(re *e, UINT *m, WPARAM *wp, LPARAM *lp)
@@ -1246,7 +1249,7 @@ bool msg_filter(re *e, UINT *m, WPARAM *wp, LPARAM *lp)
     if (!((key && (e->event_mask & ENM_KEYEVENTS)) || (mouse && (e->event_mask & ENM_MOUSEEVENTS)))) return false;
     MSGFILTER_ mf = {};
     mf.msg = *m; mf.wParam = *wp; mf.lParam = *lp;
-    if (send_notify(e, &mf.hdr, EN_MSGFILTER) || e->dead) return true;
+    if (send_notify(e, &mf, EN_MSGFILTER) || e->dead) return true;
     *m = mf.msg; *wp = mf.wParam; *lp = mf.lParam;
     return false;
 }
@@ -2657,7 +2660,7 @@ bool link_notify(re *e, UINT m, WPARAM wp, LPARAM lp, POINT pt)
     if (!link_at(e, pt, &r)) return false;
     ENLINK_ el = {};
     el.msg = m; el.wParam = wp; el.lParam = lp; el.chrg = r;
-    return send_notify(e, &el.hdr, EN_LINK) != 0 || e->dead;
+    return send_notify(e, &el, EN_LINK) != 0 || e->dead;
 }
 void mouse_down(re *e, POINT pt, bool dbl)
 {
@@ -2977,7 +2980,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
             if (e->event_mask & ENM_LINK) {
                 ENLINK_ el = {};
                 el.msg = m; el.wParam = 0; el.lParam = UI_MAKELONG((int16_t)pt.x, (int16_t)pt.y); el.chrg = r;
-                if (send_notify(e, &el.hdr, EN_LINK) || e->dead) return TRUE;
+                if (send_notify(e, &el, EN_LINK) || e->dead) return TRUE;
             }
             if (UI_LOWORD(lp) != 1 /* HTCLIENT */) return defproc(h, m, wp, lp);
             SetCursor_(LoadCursorW_(nullptr, (const WCHAR *)(ULONG_PTR)32649 /* IDC_HAND */));

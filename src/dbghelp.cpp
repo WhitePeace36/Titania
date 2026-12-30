@@ -9481,10 +9481,74 @@ static bool symsrv_store_supplement_impl(const std::string &sym_path, const std:
     return true;
 }
 
+struct SymSrvTls {
+    void *slots[6];
+    size_t caps[6];
+    bool armed;
+};
+static thread_local SymSrvTls g_symsrv_tls = {};
+static pthread_once_t g_symsrv_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_symsrv_tls_key;
+static bool g_symsrv_tls_key_ok = false;
+
+static void symsrv_tls_dtor(void *arg)
+{
+    auto *t = static_cast<SymSrvTls *>(arg);
+    for (size_t i = 0; i < 6; i++) {
+        if (t->slots[i]) { tt_heap_free(t->slots[i]); t->slots[i] = nullptr; }
+        t->caps[i] = 0;
+    }
+    t->armed = false;
+}
+static void symsrv_tls_key_init(void)
+{
+    g_symsrv_tls_key_ok = (pthread_key_create(&g_symsrv_tls_key, symsrv_tls_dtor) == 0);
+}
+static void *symsrv_tls_slot(unsigned idx, size_t need)
+{
+    if (!g_symsrv_tls.armed) {
+        pthread_once(&g_symsrv_tls_once, symsrv_tls_key_init);
+        if (!g_symsrv_tls_key_ok || pthread_setspecific(g_symsrv_tls_key, &g_symsrv_tls) != 0) {
+            tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+            return nullptr;
+        }
+        g_symsrv_tls.armed = true;
+    }
+    size_t alloc_sz = need ? need : 1u;
+    if (!g_symsrv_tls.slots[idx] || g_symsrv_tls.caps[idx] < alloc_sz) {
+        void *p = tt_heap_alloc(alloc_sz, false);
+        if (!p) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return nullptr; }
+        if (g_symsrv_tls.slots[idx]) tt_heap_free(g_symsrv_tls.slots[idx]);
+        g_symsrv_tls.slots[idx] = p;
+        g_symsrv_tls.caps[idx] = alloc_sz;
+    }
+    return g_symsrv_tls.slots[idx];
+}
+static const char *symsrv_tls_copy_a(unsigned idx, const char *s)
+{
+    const char *src = s ? s : "";
+    size_t bytes = strlen(src) + 1u;
+    char *dst = static_cast<char *>(symsrv_tls_slot(idx, bytes));
+    if (!dst) return nullptr;
+    memcpy(dst, src, bytes);
+    return dst;
+}
+static const WCHAR *symsrv_tls_copy_w(unsigned idx, const WCHAR *s)
+{
+    if (!s) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return nullptr; }
+    size_t n = 0;
+    while (s[n]) n++;
+    size_t bytes = 0;
+    if (!tt::checked_mul(n + 1u, sizeof(WCHAR), &bytes)) { tt_set_last_error(8); return nullptr; }
+    WCHAR *dst = static_cast<WCHAR *>(symsrv_tls_slot(idx, bytes));
+    if (!dst) return nullptr;
+    memcpy(dst, s, bytes);
+    return dst;
+}
+
 static WINAPI const char *tt_SymSrvGetSupplement(HANDLE process, const char *sym_path, const char *node, const char *file)
 {
     (void)process;
-    static thread_local std::string result;
     std::string sp, nd, fl, out;
     if (!read_guest_cstr(sym_path, 4096, sp) || !read_guest_cstr(node, 4096, nd) || !read_guest_cstr(file, 4096, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
@@ -9492,13 +9556,11 @@ static WINAPI const char *tt_SymSrvGetSupplement(HANDLE process, const char *sym
     }
     if (!symsrv_get_supplement_impl(sp, nd, fl, out)) return nullptr;
     tt::UA a(out.c_str(), tt_file_cp());
-    result = a.c_str() ? a.c_str() : "";
-    return result.c_str();
+    return symsrv_tls_copy_a(0, a.c_str());
 }
 static WINAPI const WCHAR *tt_SymSrvGetSupplementW(HANDLE process, const WCHAR *sym_path, const WCHAR *node, const WCHAR *file)
 {
     (void)process;
-    static thread_local std::u16string result;
     std::string sp, nd, fl, out;
     if (!read_guest_wstr(sym_path, 4096, sp) || !read_guest_wstr(node, 4096, nd) || !read_guest_wstr(file, 4096, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
@@ -9506,9 +9568,7 @@ static WINAPI const WCHAR *tt_SymSrvGetSupplementW(HANDLE process, const WCHAR *
     }
     if (!symsrv_get_supplement_impl(sp, nd, fl, out)) return nullptr;
     tt::U16 w(out.c_str());
-    if (!w.c_str()) { tt_set_last_error(8); return nullptr; }
-    result.assign((const char16_t *)w.c_str());
-    return (const WCHAR *)result.c_str();
+    return symsrv_tls_copy_w(1, w.c_str());
 }
 /* SymSrvStoreFile: copies, compresses (.ex_ CAB), or writes a file.ptr pointer into <store>\<name>\<index>\ */
 static bool symsrv_store_file(const std::string &srv, const std::string &file, DWORD flags, std::string &out)
@@ -9581,7 +9641,6 @@ static bool symsrv_store_file(const std::string &srv, const std::string &file, D
 static WINAPI const char *tt_SymSrvStoreFile(HANDLE process, const char *srv_path, const char *file, DWORD flags)
 {
     (void)process;
-    static thread_local std::string result;   /* the path lives until the thread's next call, as symsrv's */
     std::string sp, fl, out;
     if (!read_guest_cstr(srv_path, 4096, sp) || !read_guest_cstr(file, 4096, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
@@ -9589,13 +9648,11 @@ static WINAPI const char *tt_SymSrvStoreFile(HANDLE process, const char *srv_pat
     }
     if (!symsrv_store_file(sp, fl, flags, out)) return nullptr;
     tt::UA a(out.c_str(), tt_file_cp());
-    result = a.c_str() ? a.c_str() : "";
-    return result.c_str();
+    return symsrv_tls_copy_a(2, a.c_str());
 }
 static WINAPI const WCHAR *tt_SymSrvStoreFileW(HANDLE process, const WCHAR *srv_path, const WCHAR *file, DWORD flags)
 {
     (void)process;
-    static thread_local std::u16string result;
     std::string sp, fl, out;
     if (!read_guest_wstr(srv_path, 4096, sp) || !read_guest_wstr(file, 4096, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
@@ -9603,14 +9660,11 @@ static WINAPI const WCHAR *tt_SymSrvStoreFileW(HANDLE process, const WCHAR *srv_
     }
     if (!symsrv_store_file(sp, fl, flags, out)) return nullptr;
     tt::U16 w(out.c_str());
-    if (!w.c_str()) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return nullptr; }
-    result.assign((const char16_t *)w.c_str());
-    return (const WCHAR *)result.c_str();
+    return symsrv_tls_copy_w(3, w.c_str());
 }
 static WINAPI const char *tt_SymSrvStoreSupplement(HANDLE process, const char *sym_path, const char *node, const char *file, DWORD flags)
 {
     (void)process;
-    static thread_local std::string result;
     std::string sp, nd, fl, out;
     if (!read_guest_cstr(sym_path, 4096, sp) || !read_guest_cstr(node, 4096, nd) || !read_guest_cstr(file, 4096, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
@@ -9618,13 +9672,11 @@ static WINAPI const char *tt_SymSrvStoreSupplement(HANDLE process, const char *s
     }
     if (!symsrv_store_supplement_impl(sp, nd, fl, flags, out)) return nullptr;
     tt::UA a(out.c_str(), tt_file_cp());
-    result = a.c_str() ? a.c_str() : "";
-    return result.c_str();
+    return symsrv_tls_copy_a(4, a.c_str());
 }
 static WINAPI const WCHAR *tt_SymSrvStoreSupplementW(HANDLE process, const WCHAR *sym_path, const WCHAR *node, const WCHAR *file, DWORD flags)
 {
     (void)process;
-    static thread_local std::u16string result;
     std::string sp, nd, fl, out;
     if (!read_guest_wstr(sym_path, 4096, sp) || !read_guest_wstr(node, 4096, nd) || !read_guest_wstr(file, 4096, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
@@ -9632,9 +9684,7 @@ static WINAPI const WCHAR *tt_SymSrvStoreSupplementW(HANDLE process, const WCHAR
     }
     if (!symsrv_store_supplement_impl(sp, nd, fl, flags, out)) return nullptr;
     tt::U16 w(out.c_str());
-    if (!w.c_str()) { tt_set_last_error(8); return nullptr; }
-    result.assign((const char16_t *)w.c_str());
-    return (const WCHAR *)result.c_str();
+    return symsrv_tls_copy_w(5, w.c_str());
 }
 
 /* WinDbg debugger extension command entry points exported by dbghelp.dll */

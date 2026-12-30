@@ -218,7 +218,7 @@ bool notify_ctlcolor_and_cd(syslink *s, HDC dc, const RECT &c, bool fill_bg)
     }
     struct { NMHDR_ hdr; DWORD dwDrawStage; HDC hdc; RECT rc; DWORD_PTR dwItemSpec; UINT uItemState; LPARAM lItemlParam; } cd = {};
     cd.dwDrawStage = 1 /* CDDS_PREPAINT */; cd.hdc = dc; cd.rc = c;
-    notify(h, &cd.hdr, (UINT)-12 /* NM_CUSTOMDRAW */);
+    notify(h, &cd, (UINT)-12 /* NM_CUSTOMDRAW */);
     return !s->dead;
 }
 
@@ -255,15 +255,21 @@ void fill_item(syslink *s, int i, LITEM_ *it)
 }
 void send_notify(syslink *s, int i, int code)
 {
-    std::unique_ptr<NMLINK_> nm(new (std::nothrow) NMLINK_{});
+    NMLINK_ *nm = static_cast<NMLINK_ *>(tt_heap_alloc(sizeof(NMLINK_), true));
     if (!nm) return;
+    tt::UnwindUndo nm_u(nm, tt_heap_free);
+    bool ok = false;
     {
         tt::ScopedLock lk(s->mu);
-        if (i < 0 || i >= (int)s->links.size()) return;
-        nm->item.mask = LIF_ITEMINDEX | LIF_STATE | LIF_ITEMID | LIF_URL;
-        fill_item(s, i, &nm->item);
+        if (i >= 0 && i < (int)s->links.size()) {
+            nm->item.mask = LIF_ITEMINDEX | LIF_STATE | LIF_ITEMID | LIF_URL;
+            fill_item(s, i, &nm->item);
+            ok = true;
+        }
     }
-    notify(s->hwnd, &nm->hdr, (UINT)code);
+    if (ok) notify(s->hwnd, nm, (UINT)code);
+    nm_u.end();
+    tt_heap_free(nm);
 }
 /* the link an LITEM names: by index, else by id */
 int find(syslink *s, const LITEM_ *it)

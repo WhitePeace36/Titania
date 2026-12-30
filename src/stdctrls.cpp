@@ -297,14 +297,16 @@ LRESULT button_customdraw(HWND h, button *b, HDC dc, const RECT &r, DWORD stage,
     if (!par) return 0;
     struct NmHdr { HWND hwndFrom; UINT_PTR idFrom; UINT code; };
     struct NmCustomDraw { NmHdr hdr; DWORD dwDrawStage; HDC hdc; RECT rc; DWORD_PTR dwItemSpec; UINT uItemState; LPARAM lItemlParam; };
-    NmCustomDraw cd = {};
-    cd.hdr.hwndFrom = h; cd.hdr.idFrom = id_of(h); cd.hdr.code = (UINT)-12 /* NM_CUSTOMDRAW */;
-    cd.dwDrawStage = stage; cd.hdc = dc; cd.rc = r;
-    if (b->state & BST_PUSHED) cd.uItemState |= 0x1 /* CDIS_SELECTED */;
-    if (dis) cd.uItemState |= 0x4 /* CDIS_DISABLED */;
-    if (b->state & BST_FOCUS) cd.uItemState |= 0x10 /* CDIS_FOCUS */;
-    if (b->hot) cd.uItemState |= 0x40 /* CDIS_HOT */;
-    return send(par, 0x004E /* WM_NOTIFY */, cd.hdr.idFrom, (LPARAM)&cd);
+    tt::GuestScratch<NmCustomDraw> cd;
+    if (!cd) return 0;
+    tt::UnwindUndo cd_u(cd.heap ? (void *)cd.get() : nullptr, tt_heap_free);
+    cd->hdr.hwndFrom = h; cd->hdr.idFrom = id_of(h); cd->hdr.code = (UINT)-12 /* NM_CUSTOMDRAW */;
+    cd->dwDrawStage = stage; cd->hdc = dc; cd->rc = r;
+    if (b->state & BST_PUSHED) cd->uItemState |= 0x1 /* CDIS_SELECTED */;
+    if (dis) cd->uItemState |= 0x4 /* CDIS_DISABLED */;
+    if (b->state & BST_FOCUS) cd->uItemState |= 0x10 /* CDIS_FOCUS */;
+    if (b->hot) cd->uItemState |= 0x40 /* CDIS_HOT */;
+    return send(par, 0x004E /* WM_NOTIFY */, cd->hdr.idFrom, (LPARAM)cd.get());
 }
 void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr, UINT od_action = 1 /* ODA_DRAWENTIRE */)
 {
@@ -345,9 +347,15 @@ void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr, UINT
     if (t == BS_OWNERDRAW) {
         ctl_brush(h, p.dc, WM_CTLCOLORBTN_, COLOR_BTNFACE);
         if (b->dead) return;
-        DRAWITEMSTRUCT_ di = { 4 /* ODT_BUTTON */, id_of(h), 0, od_action,
-                               (UINT)(((b->state & BST_PUSHED) ? 1 : 0) | ((b->state & BST_FOCUS) ? 0x10 : 0) | (dis ? 4 : 0)), h, p.dc, r, 0 };
-        if (HWND par = parent_of(h)) send(par, WM_DRAWITEM_, id_of(h), (LPARAM)&di);
+        if (HWND par = parent_of(h)) {
+            tt::GuestScratch<DRAWITEMSTRUCT_> di;
+            if (di) {
+                tt::UnwindUndo di_u(di.heap ? (void *)di.get() : nullptr, tt_heap_free);
+                *di.get() = { 4 /* ODT_BUTTON */, id_of(h), 0, od_action,
+                              (UINT)(((b->state & BST_PUSHED) ? 1 : 0) | ((b->state & BST_FOCUS) ? 0x10 : 0) | (dis ? 4 : 0)), h, p.dc, r, 0 };
+                send(par, WM_DRAWITEM_, id_of(h), (LPARAM)di.get());
+            }
+        }
     } else if (t == BS_USERBUTTON && !b->v6) {
         HANDLE br = ctl_brush(h, p.dc, WM_CTLCOLORBTN_, COLOR_BTNFACE);
         if (b->dead) return;
@@ -590,10 +598,13 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 struct NmHdr { HWND hwndFrom; UINT_PTR idFrom; UINT code; };
                 struct NmBcDropDown { NmHdr hdr; RECT rcButton; };
                 static_assert(sizeof(NmBcDropDown) == (TT_64 ? 40 : 28), "NMBCDROPDOWN ABI");
-                NmBcDropDown nm = {};
-                nm.hdr.hwndFrom = h; nm.hdr.idFrom = id_of(h); nm.hdr.code = (UINT)-1248 /* BCN_DROPDOWN */;
-                client(h, &nm.rcButton);
-                send(par, 0x004E /* WM_NOTIFY */, nm.hdr.idFrom, (LPARAM)&nm);
+                tt::GuestScratch<NmBcDropDown> nm;
+                if (nm) {
+                    tt::UnwindUndo nm_u(nm.heap ? (void *)nm.get() : nullptr, tt_heap_free);
+                    nm->hdr.hwndFrom = h; nm->hdr.idFrom = id_of(h); nm->hdr.code = (UINT)-1248 /* BCN_DROPDOWN */;
+                    client(h, &nm->rcButton);
+                    send(par, 0x004E /* WM_NOTIFY */, nm->hdr.idFrom, (LPARAM)nm.get());
+                }
             }
             if (!b->dead) send(h, 0x1606 /* BCM_SETDROPDOWNSTATE */, FALSE, 0);
         }
@@ -1016,8 +1027,14 @@ void static_paint(HWND h, stat_ *s)
     case SS_ETCHEDVERT: g.edge(r, 0x2 | 0x4, 0x1 /* BF_LEFT */); break;
     case SS_ETCHEDFRAME: g.edge(r, 0x2 | 0x4, 0xF); break;
     case SS_OWNERDRAW: {
-        DRAWITEMSTRUCT_ di = { 5 /* ODT_STATIC */, id_of(h), 0, 1, (UINT)(dis ? 4 : 0), h, p.dc, r, 0 };
-        if (HWND par = parent_of(h)) send(par, WM_DRAWITEM_, id_of(h), (LPARAM)&di);
+        if (HWND par = parent_of(h)) {
+            tt::GuestScratch<DRAWITEMSTRUCT_> di;
+            if (di) {
+                tt::UnwindUndo di_u(di.heap ? (void *)di.get() : nullptr, tt_heap_free);
+                *di.get() = { 5 /* ODT_STATIC */, id_of(h), 0, 1, (UINT)(dis ? 4 : 0), h, p.dc, r, 0 };
+                send(par, WM_DRAWITEM_, id_of(h), (LPARAM)di.get());
+            }
+        }
         break;
     }
     case SS_ICON:

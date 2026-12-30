@@ -75,12 +75,39 @@ inline bool pt_in(const RECT &r, POINT p) { return p.x >= r.left && p.x < r.righ
 inline bool rect_empty(const RECT &r) { return r.right <= r.left || r.bottom <= r.top; }
 inline int muldiv(int a, int b, int c) { return c ? (int)(((long long)a * b + (c > 0 ? c / 2 : -c / 2)) / c) : -1; }
 inline std::u16string window_text(HWND h) { tt_window *w = tt_window_get(h); return w && w->title ? std::u16string((const char16_t *)w->title) : std::u16string(); }
-/* WM_NOTIFY to the parent; the codes are negative */
-inline LRESULT notify(HWND h, NMHDR_ *nm, UINT code)
+/* Stage a struct on <2 GiB guest-addressable scratch when s is on a host stack or >= tt_probe_user_max(),
+ * copying caller mutations back into *s on return. */
+template <class T>
+inline LRESULT send_struct(HWND h, UINT m, WPARAM w, T *s)
 {
-    nm->hwndFrom = h; nm->idFrom = id_of(h); nm->code = code;
+    if (!h) return 0;
+    if (!s) return send(h, m, w, 0);
+    uintptr_t umax = tt_probe_user_max();
+    uintptr_t a = (uintptr_t)s;
+    bool on_host = false;
+#ifdef __x86_64__
+    on_host = tt::tt_ntb_on_stack_fn(a) || ::tt_syscall_on_stack(a);
+#endif
+    if (!on_host && a <= umax && umax - a >= sizeof(T) - 1u)
+        return send(h, m, w, (LPARAM)s);
+    tt::GuestScratch<T> gs;
+    if (!gs) return 0;
+    tt::UnwindUndo gs_u(gs.heap ? (void *)gs.get() : nullptr, tt_heap_free);
+    memcpy(gs.get(), s, sizeof(T));
+    LRESULT r = send(h, m, w, (LPARAM)gs.get());
+    memcpy(s, gs.get(), sizeof(T));
+    return r;
+}
+
+/* WM_NOTIFY to the parent; the codes are negative */
+template <class T>
+inline LRESULT notify(HWND h, T *nm, UINT code)
+{
+    static_assert(sizeof(T) >= sizeof(NMHDR_), "WM_NOTIFY struct must start with NMHDR_");
+    NMHDR_ *hdr = reinterpret_cast<NMHDR_ *>(nm);
+    hdr->hwndFrom = h; hdr->idFrom = id_of(h); hdr->code = code;
     HWND p = notify_target(h);
-    return p ? send(p, 0x004E /* WM_NOTIFY */, nm->idFrom, (LPARAM)nm) : 0;
+    return p ? send_struct(p, 0x004E /* WM_NOTIFY */, hdr->idFrom, nm) : 0;
 }
 
 /* GDI through the builtin exports */

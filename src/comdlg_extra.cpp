@@ -758,6 +758,23 @@ static bool cf_ieq(const WCHAR *a, const char *b)
     return *a == 0 && *b == 0;
 }
 
+static LRESULT dlg_send_wstr(HWND d, int id, UINT m, WPARAM w, const WCHAR *s)
+{
+    if (!s) return dlg_send(d, id, m, w, 0);
+    size_t len = 0;
+    while (s[len]) len++;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len + 1u, sizeof(WCHAR), &bytes)) return 0;
+    WCHAR *g = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+    if (!g) return 0;
+    tt::UnwindUndo u(g, tt_heap_free);
+    memcpy(g, s, bytes);
+    LRESULT r = dlg_send(d, id, m, w, (LPARAM)g);
+    u.end();
+    tt_heap_free(g);
+    return r;
+}
+
 static int WINAPI enum_font_cb(const void *elf, const void *ntm, DWORD font_type, LPARAM lp)
 {
     (void)ntm; (void)font_type;
@@ -772,8 +789,8 @@ static int WINAPI enum_font_cb(const void *elf, const void *ntm, DWORD font_type
             }
             if (!seen) s->face_charsets.push_back({ std::move(fn), lf->lfCharSet });
         }
-        if (dlg_send(d, cmb1, 0x0158 /* CB_FINDSTRINGEXACT */, (WPARAM)-1, (LPARAM)lf->lfFaceName) == -1)
-            dlg_send(d, cmb1, 0x0143 /* CB_ADDSTRING */, 0, (LPARAM)lf->lfFaceName);
+        if (dlg_send_wstr(d, cmb1, 0x0158 /* CB_FINDSTRINGEXACT */, (WPARAM)-1, lf->lfFaceName) == -1)
+            dlg_send_wstr(d, cmb1, 0x0143 /* CB_ADDSTRING */, 0, lf->lfFaceName);
     }
     return 1;
 }
@@ -804,7 +821,7 @@ INT_PTR WINAPI cf_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         else dlg_send(d, cmb1, 0x014E /* CB_SETCURSEL */, 0, 0);
 
         static const char16_t *const styles[] = { u"Regular", u"Italic", u"Bold", u"Bold Italic" };
-        for (const char16_t *st : styles) dlg_send(d, cmb2, 0x0143, 0, (LPARAM)st);
+        for (const char16_t *st : styles) dlg_send_wstr(d, cmb2, 0x0143, 0, (const WCHAR *)st);
         int st_idx = (s->lf.lfWeight >= 600 ? 2 : 0) | (s->lf.lfItalic ? 1 : 0);
         dlg_send(d, cmb2, 0x014E, (WPARAM)st_idx, 0);
 
@@ -813,7 +830,7 @@ INT_PTR WINAPI cf_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         for (int i = 0; i < (int)(sizeof(sizes) / sizeof(sizes[0])); i++) {
             char b[16]; snprintf(b, sizeof b, "%d", sizes[i]);
             cd_wstr ws = from_acp(b);
-            dlg_send(d, cmb3, 0x0143, 0, (LPARAM)ws.c_str());
+            dlg_send_wstr(d, cmb3, 0x0143, 0, ws.c_str());
             if (sizes[i] * 10 == s->point_size) sz_sel = i;
         }
         dlg_send(d, cmb3, 0x014E, (WPARAM)sz_sel, 0);

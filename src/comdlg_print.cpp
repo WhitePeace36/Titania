@@ -365,6 +365,23 @@ const void *load_custom_template(HINSTANCE hinst, const void *name, HANDLE htmpl
     return nullptr;
 }
 
+static LRESULT dlg_send_wstr(HWND d, int id, UINT m, WPARAM w, const WCHAR *s)
+{
+    if (!s) return dlg_send(d, id, m, w, 0);
+    size_t len = 0;
+    while (s[len]) len++;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len + 1u, sizeof(WCHAR), &bytes)) return 0;
+    WCHAR *g = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+    if (!g) return 0;
+    tt::UnwindUndo u(g, tt_heap_free);
+    memcpy(g, s, bytes);
+    LRESULT r = dlg_send(d, id, m, w, (LPARAM)g);
+    u.end();
+    tt_heap_free(g);
+    return r;
+}
+
 /* ---- the paper / orientation part (properties, print setup, page setup) */
 void fill_papers(HWND d, const tt_devmodew &dm)
 {
@@ -372,7 +389,7 @@ void fill_papers(HWND d, const tt_devmodew &dm)
     int n; const tt_form *f = tt_forms(&n);
     int sel = -1;
     for (int i = 0; i < n; i++) {
-        LRESULT k = dlg_send(d, cmb2, 0x143 /* CB_ADDSTRING */, 0, (LPARAM)f[i].name);
+        LRESULT k = dlg_send_wstr(d, cmb2, 0x143 /* CB_ADDSTRING */, 0, (const WCHAR *)f[i].name);
         dlg_send(d, cmb2, 0x151 /* CB_SETITEMDATA */, (WPARAM)k, f[i].id);
         if (f[i].id == dm.dmPaperSize) sel = (int)k;
     }
@@ -399,7 +416,7 @@ void fill_printers(HWND d, int id, const tt_wstr &cur)
     dlg_send(d, id, 0x14B, 0, 0);
     int sel = 0, i = 0;
     for (const tt_printer_desc &p : tt_printers()) {
-        dlg_send(d, id, 0x143, 0, (LPARAM)p.name.c_str());
+        dlg_send_wstr(d, id, 0x143, 0, p.name.c_str());
         if (p.name == cur) sel = i;
         i++;
     }
