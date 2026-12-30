@@ -907,13 +907,14 @@ public:
                     return E_OUTOFMEMORY;
                 }
             }
-            size_t sample_bufs = 0, per_sample = 0, total_bytes = 0, refs_bytes = 0, ptrs_bytes = 0;
+            size_t sample_bufs = 0, per_sample = 0, total_bytes = 0, refs_bytes = 0, ptrs_bytes = 0, probe_bytes = 0;
             if (__builtin_mul_overflow((size_t)cfg.buffers, per_buf, &sample_bufs) ||
                 __builtin_add_overflow(sample_bufs, sizeof(IMFSample_ *) + 2u * sizeof(void *), &per_sample) ||
                 __builtin_mul_overflow((size_t)initial, per_sample, &total_bytes) ||
                 __builtin_mul_overflow((size_t)initial, 2u * sizeof(void *), &refs_bytes) ||
                 __builtin_mul_overflow((size_t)cfg.buffers, sizeof(IMFMediaBuffer_ *), &ptrs_bytes) ||
-                !tt::can_alloc_hw(total_bytes) || !tt::try_alloc_probe(refs_bytes) || !tt::try_alloc_probe(ptrs_bytes)) {
+                __builtin_add_overflow(refs_bytes, ptrs_bytes, &probe_bytes) ||
+                !tt::can_alloc_hw(total_bytes) || !tt::try_alloc_probe(probe_bytes)) {
                 pthread_mutex_unlock(&lock_);
                 return E_OUTOFMEMORY;
             }

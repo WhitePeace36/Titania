@@ -22824,3 +22824,30 @@ src/dwrite_analysis.cpp               ^test_h47_p1_uni06_dpa_dw_1440\b
 src/advapi32_sec_audit_ext.cpp        ^test_h47_p1_uni06_dpa_dw_1440\b
 src/ntmarta.cpp                       ^test_h47_p1_uni06_dpa_dw_1440\b
 tests/test_h47_p1_uni06_dpa_dw_1440.c ^test_h47_p1_uni06_dpa_dw_1440\b
+
+# test_h46_p1_oom01_02_04_05_1440: Hunt 46 P1 H46-OOM-01/02/04/05 map/deque/dual-container OOM probes
+src/dcomp.cpp                         ^test_h46_p1_oom01_02_04_05_1440\b
+src/dcomp_effects.inc                 ^test_h46_p1_oom01_02_04_05_1440\b
+src/process_thread.cpp                ^test_h46_p1_oom01_02_04_05_1440\b
+src/xwindow.cpp                       ^test_h46_p1_oom01_02_04_05_1440\b
+src/webservices_channel.cpp           ^test_h46_p1_oom01_02_04_05_1440\b
+src/util/ldr_walk.h                   ^test_h46_p1_oom01_02_04_05_1440\b
+src/ole32_storage.cpp                 ^test_h46_p1_oom01_02_04_05_1440\b
+src/crypto_ncrypt.inc                 ^test_h46_p1_oom01_02_04_05_1440\b
+src/iphlpapi.cpp                      ^test_h46_p1_oom01_02_04_05_1440\b
+src/kernel32_p3_ext.cpp               ^test_h46_p1_oom01_02_04_05_1440\b
+src/mshtml_location.cpp               ^test_h46_p1_oom01_02_04_05_1440\b
+src/winhttp.cpp                       ^test_h46_p1_oom01_02_04_05_1440\b
+src/rpc_rt.cpp                        ^test_h46_p1_oom01_02_04_05_1440\b
+src/mfplay.cpp                        ^test_h46_p1_oom01_02_04_05_1440\b
+src/netapi32.cpp                      ^test_h46_p1_oom01_02_04_05_1440\b
+src/netapi32_ext.cpp                  ^test_h46_p1_oom01_02_04_05_1440\b
+src/imm.cpp                           ^test_h46_p1_oom01_02_04_05_1440\b
+src/dxcore.cpp                        ^test_h46_p1_oom01_02_04_05_1440\b
+src/p3_adsldpc.cpp                    ^test_h46_p1_oom01_02_04_05_1440\b
+src/mscms.cpp                         ^test_h46_p1_oom01_02_04_05_1440\b
+src/mshtml_doc.cpp                    ^test_h46_p1_oom01_02_04_05_1440\b
+src/wininet.cpp                       ^test_h46_p1_oom01_02_04_05_1440\b
+src/mfbuffer.cpp                      ^test_h46_p1_oom01_02_04_05_1440\b
+src/comctl32.cpp                      ^test_h46_p1_oom01_02_04_05_1440\b
+tests/test_h46_p1_oom01_02_04_05_1440.c ^test_h46_p1_oom01_02_04_05_1440\b

@@ -542,19 +542,28 @@ public:
 };
 
 template <class C>
-static bool dxcore_hash_insert_oom_ok(const C &c, size_t extra = 0) noexcept
+static bool dxcore_hash_probe_bytes(const C &c, size_t extra, size_t *out) noexcept
 {
     size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
     if (extra && !tt::checked_add(need, extra, &need)) return false;
     if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
+    size_t bc = c.bucket_count();
+    if (bc == 0 || next_sz >= bc) {
+        size_t base = bc >= 16u ? bc : (size_t)16u;
         size_t rehash_bytes = 0;
         if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
             !tt::checked_add(need, rehash_bytes, &need))
             return false;
     }
-    return tt::try_alloc_probe(need);
+    *out = need;
+    return true;
+}
+
+template <class C>
+static bool dxcore_hash_insert_oom_ok(const C &c, size_t extra = 0) noexcept
+{
+    size_t need = 0;
+    return dxcore_hash_probe_bytes(c, extra, &need) && tt::try_alloc_probe(need);
 }
 
 static inline uint64_t dxcore_luid_key(DWORD lo, LONG hi) noexcept
@@ -602,8 +611,11 @@ class DXCoreAdapterFactoryImpl final : public dxcore_ifaces::IDXCoreAdapterFacto
         }
         DXCoreAdapterImpl *obj = new (std::nothrow) DXCoreAdapterImpl(ad);
         if (!obj) return nullptr;
-        if (!dxcore_hash_insert_oom_ok(live_adapters_by_luid_) ||
-            !dxcore_hash_insert_oom_ok(live_adapter_objs_)) {
+        size_t b1 = 0, b2 = 0, total = 0;
+        if (!dxcore_hash_probe_bytes(live_adapters_by_luid_, 0, &b1) ||
+            !dxcore_hash_probe_bytes(live_adapter_objs_, 0, &b2) ||
+            !tt::checked_add(b1, b2, &total) ||
+            !tt::try_alloc_probe(total)) {
             delete obj;
             return nullptr;
         }
@@ -856,18 +868,28 @@ public:
                 if (notifs_by_cookie_.find(c) == notifs_by_cookie_.end()) { cookie = c; break; }
             }
             if (!cookie) return E_OUTOFMEMORY;
-            if (!dxcore_hash_insert_oom_ok(notifs_by_cookie_)) return E_OUTOFMEMORY;
             auto oit = notifs_by_obj_.find(dxCoreObject);
+            size_t oidx = 0;
             if (oit == notifs_by_obj_.end()) {
-                if (!dxcore_hash_insert_oom_ok(notifs_by_obj_)) return E_OUTOFMEMORY;
-                oit = notifs_by_obj_.emplace(dxCoreObject, std::vector<uint32_t>{}).first;
+                std::vector<uint32_t> nv;
+                size_t b1 = 0, b2 = 0, total = 0;
+                if (!tt::try_vec_grow(nv, 1) ||
+                    !dxcore_hash_probe_bytes(notifs_by_cookie_, 0, &b1) ||
+                    !dxcore_hash_probe_bytes(notifs_by_obj_, 0, &b2) ||
+                    !tt::checked_add(b1, b2, &total) ||
+                    !tt::try_alloc_probe(total))
+                    return E_OUTOFMEMORY;
+                nv.push_back(cookie);
+                notifs_by_obj_.emplace(dxCoreObject, std::move(nv));
+            } else {
+                size_t next_v = 0;
+                if (!tt::checked_add(oit->second.size(), (size_t)1u, &next_v) ||
+                    !tt::try_vec_grow(oit->second, next_v) ||
+                    !dxcore_hash_insert_oom_ok(notifs_by_cookie_))
+                    return E_OUTOFMEMORY;
+                oidx = oit->second.size();
+                oit->second.push_back(cookie);
             }
-            if (!tt::try_vec_grow(oit->second, oit->second.size() + 1)) {
-                if (oit->second.empty()) notifs_by_obj_.erase(oit);
-                return E_OUTOFMEMORY;
-            }
-            size_t oidx = oit->second.size();
-            oit->second.push_back(cookie);
             notifs_by_cookie_.emplace(cookie, NotifEntry{ dxCoreObject, notificationType, callbackFunction, callbackContext, oidx });
         }
         memcpy(eventCookie, &cookie, sizeof cookie);

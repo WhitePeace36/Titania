@@ -6057,9 +6057,16 @@ struct DCompEffectObj final : IDCompEffectBlob {
     bool register_live()
     {
         tt::ScopedLock l(g_dcomp_eff_mu);
+        size_t need = sizeof(void *) + 64u, next_sz = 0;
+        if (!tt::checked_add(g_dcomp_eff_objs.size(), (size_t)1u, &next_sz)) return false;
         size_t bc = g_dcomp_eff_objs.bucket_count();
-        size_t probe = (g_dcomp_eff_objs.size() + 1 >= bc) ? ((bc ? bc * 2 : 16) * sizeof(void *) + 64u) : 64u;
-        if (!tt::try_alloc_probe(probe)) return false;
+        if (bc == 0 || next_sz >= bc) {
+            size_t rb = 0;
+            if (!tt::checked_mul(bc >= 16u ? bc : (size_t)16u, (size_t)3u * sizeof(void *), &rb) ||
+                !tt::checked_add(need, rb, &need))
+                return false;
+        }
+        if (!tt::try_alloc_probe(need)) return false;
         g_dcomp_eff_objs.insert(static_cast<IDCompEffectBlob *>(this));
         return true;
     }

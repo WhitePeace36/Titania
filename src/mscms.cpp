@@ -354,18 +354,27 @@ DWORD current_selected_cmm()
 }
 
 template <class Map>
-bool cms_map_insert_oom_ok(const Map &m, size_t extra_bytes = 0)
+bool cms_map_probe_bytes(const Map &m, size_t extra_bytes, size_t *out)
 {
     size_t need = sizeof(typename Map::value_type) + 64u, next_sz = 0;
     if (!tt::checked_add(need, extra_bytes, &need) || !tt::checked_add(m.size(), (size_t)1u, &next_sz))
         return false;
-    if (next_sz >= m.bucket_count()) {
-        size_t base = m.bucket_count() > (size_t)16u ? m.bucket_count() : (size_t)16u;
+    size_t bc = m.bucket_count();
+    if (bc == 0 || next_sz >= bc) {
+        size_t base = bc >= 16u ? bc : (size_t)16u;
         size_t bbytes = 0;
         if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
             return false;
     }
-    return tt::try_alloc_probe(need);
+    *out = need;
+    return true;
+}
+
+template <class Map>
+bool cms_map_insert_oom_ok(const Map &m, size_t extra_bytes = 0)
+{
+    size_t need = 0;
+    return cms_map_probe_bytes(m, extra_bytes, &need) && tt::try_alloc_probe(need);
 }
 
 bool cms_copy_u16_vec(const std::vector<std::u16string> &src, std::vector<std::u16string> &dst)
@@ -3955,10 +3964,21 @@ static WINAPI HRESULT tt_ColorCplSaveAssociationList(DWORD scope, LPCWSTR device
     std::vector<std::u16string> copy;
     if (!cms_copy_u16_vec(it->second, copy)) return E_OUTOFMEMORY;
     auto sit = g_colorcpl_saved_lists.find(sk);
-    if (sit == g_colorcpl_saved_lists.end() && !cms_map_insert_oom_ok(g_colorcpl_saved_lists, sk.size() + 1u))
-        return E_OUTOFMEMORY;
     auto cit = (scope == 0) ? g_colorcpl_sys_changed.find(base) : g_colorcpl_sys_changed.end();
-    if (scope == 0 && cit == g_colorcpl_sys_changed.end() && !cms_map_insert_oom_ok(g_colorcpl_sys_changed, base.size() + 1u))
+    size_t probe_total = 0;
+    if (sit == g_colorcpl_saved_lists.end()) {
+        size_t b = 0;
+        if (!cms_map_probe_bytes(g_colorcpl_saved_lists, sk.size() + 1u, &b) ||
+            !tt::checked_add(probe_total, b, &probe_total))
+            return E_OUTOFMEMORY;
+    }
+    if (scope == 0 && cit == g_colorcpl_sys_changed.end()) {
+        size_t b = 0;
+        if (!cms_map_probe_bytes(g_colorcpl_sys_changed, base.size() + 1u, &b) ||
+            !tt::checked_add(probe_total, b, &probe_total))
+            return E_OUTOFMEMORY;
+    }
+    if (probe_total && !tt::try_alloc_probe(probe_total))
         return E_OUTOFMEMORY;
     if (sit != g_colorcpl_saved_lists.end()) sit->second = std::move(copy);
     else g_colorcpl_saved_lists.emplace(std::move(sk), std::move(copy));
@@ -4010,11 +4030,22 @@ static WINAPI HRESULT tt_ColorCplOverwritePerUserAssociationList(LPCWSTR device,
     auto uit = g_colorcpl_saved_lists.find(usr_k);
     if (it != g_colorcpl_saved_lists.end()) {
         if (!cms_copy_u16_vec(it->second, copy)) return E_OUTOFMEMORY;
-        if (uit == g_colorcpl_saved_lists.end() && !cms_map_insert_oom_ok(g_colorcpl_saved_lists, usr_k.size() + 1u))
-            return E_OUTOFMEMORY;
     }
     auto cit = g_colorcpl_sys_changed.find(base);
-    if (cit == g_colorcpl_sys_changed.end() && !cms_map_insert_oom_ok(g_colorcpl_sys_changed, base.size() + 1u))
+    size_t probe_total = 0;
+    if (it != g_colorcpl_saved_lists.end() && uit == g_colorcpl_saved_lists.end()) {
+        size_t b = 0;
+        if (!cms_map_probe_bytes(g_colorcpl_saved_lists, usr_k.size() + 1u, &b) ||
+            !tt::checked_add(probe_total, b, &probe_total))
+            return E_OUTOFMEMORY;
+    }
+    if (cit == g_colorcpl_sys_changed.end()) {
+        size_t b = 0;
+        if (!cms_map_probe_bytes(g_colorcpl_sys_changed, base.size() + 1u, &b) ||
+            !tt::checked_add(probe_total, b, &probe_total))
+            return E_OUTOFMEMORY;
+    }
+    if (probe_total && !tt::try_alloc_probe(probe_total))
         return E_OUTOFMEMORY;
     if (it != g_colorcpl_saved_lists.end()) {
         if (uit != g_colorcpl_saved_lists.end()) uit->second = std::move(copy);

@@ -5234,8 +5234,19 @@ static HRESULT read_message_start(ChannelCall &io, WS_CHANNEL *channel, WS_MESSA
                     channel->state = WS_CHANNEL_STATE_FAULTED;
                     return WS_E_QUOTA_EXCEEDED;
                 }
-                if (!tt::try_alloc_probe(slen + 64u) ||
-                    !tt::try_vec_grow(channel->sessionDictEntries, channel->sessionDictEntries.size() + 1)) {
+                size_t nextEntries = 0, sbytes = 0, dmapBytes = 0, dneed = 0;
+                const size_t dchunk = sizeof(std::string) > 512u ? sizeof(std::string) : 512u;
+                const size_t dper = sizeof(std::string) < 512u ? (512u / sizeof(std::string)) : 1u;
+                const size_t dchunks = channel->sessionDictStorage.size() / dper + 2u;
+                if (!tt::checked_add(channel->sessionDictEntries.size(), (size_t)1u, &nextEntries) ||
+                    !tt::checked_add((size_t)slen, (size_t)1u, &sbytes) ||
+                    !tt::checked_add(dchunks, (size_t)8u, &dmapBytes) ||
+                    !tt::checked_mul(dmapBytes, (size_t)4u * sizeof(void *), &dmapBytes) ||
+                    !tt::checked_add(dchunk, dmapBytes, &dneed) ||
+                    !tt::checked_add(dneed, sbytes, &dneed) ||
+                    !tt::checked_add(dneed, (size_t)128u, &dneed) ||
+                    !tt::try_vec_grow(channel->sessionDictEntries, nextEntries) ||
+                    !tt::try_alloc_probe(dneed)) {
                     channel->state = WS_CHANNEL_STATE_FAULTED;
                     return E_OUTOFMEMORY;
                 }
@@ -6564,13 +6575,14 @@ HRESULT WINAPI WsAbandonCall(WS_SERVICE_PROXY *serviceProxy, ULONG callId, WS_ER
     if (!pref) return E_INVALIDARG;
     tt::ScopedLock l(serviceProxy->lock);
     if (serviceProxy->abandonedCalls.count(callId)) return S_OK;
-    size_t next = serviceProxy->abandonedCalls.size() + 1;
+    size_t next = 0, probeBytes = sizeof(ULONG) + 64u;
+    if (!tt::checked_add(serviceProxy->abandonedCalls.size(), (size_t)1u, &next)) return E_OUTOFMEMORY;
     size_t bc = serviceProxy->abandonedCalls.bucket_count();
-    size_t probeBytes = 64u;
-    if (next > bc) {
-        size_t nb = std::max<size_t>(bc * 2 + 16u, 32u);
+    if (bc == 0 || next >= bc) {
+        size_t base = bc >= 16u ? bc : 16u;
         size_t bbytes = 0;
-        if (!tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(bbytes, (size_t)64u, &probeBytes))
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bbytes) ||
+            !tt::checked_add(probeBytes, bbytes, &probeBytes))
             return E_OUTOFMEMORY;
     }
     if (!tt::try_alloc_probe(probeBytes)) return E_OUTOFMEMORY;

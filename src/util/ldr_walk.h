@@ -46,12 +46,14 @@ static inline bool tt_ldr_try_push(std::vector<T> &v, U &&val)
 
 static inline bool tt_ldr_set_oom_ok(const std::unordered_set<uint64_t> &s)
 {
-    size_t need = sizeof(uint64_t) + 64u;
-    if (s.size() + 1u >= s.bucket_count()) {
-        size_t nb = s.bucket_count() ? s.bucket_count() : 16u;
+    size_t need = sizeof(uint64_t) + 64u, next_sz = 0;
+    if (__builtin_add_overflow(s.size(), (size_t)1u, &next_sz)) return false;
+    size_t bc = s.bucket_count();
+    if (bc == 0 || next_sz >= bc) {
+        size_t base = bc >= 16u ? bc : 16u;
         size_t bbytes = 0;
-        if (__builtin_mul_overflow(nb, (size_t)3u, &nb) || __builtin_add_overflow(nb, (size_t)32u, &nb) ||
-            __builtin_mul_overflow(nb, sizeof(void *), &bbytes) || __builtin_add_overflow(need, bbytes, &need))
+        if (__builtin_mul_overflow(base, (size_t)3u * sizeof(void *), &bbytes) ||
+            __builtin_add_overflow(need, bbytes, &need))
             return false;
     }
     return tt::try_alloc_probe(need);

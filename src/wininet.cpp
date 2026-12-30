@@ -8325,15 +8325,17 @@ void ensure_cache_init_locked(std::optional<tt::ScopedLock> &lk)
     g_cache_loaded = true;
 
     g_cache_dir_win = resolve_cache_dir_win();
-    if (g_cache_containers->empty() &&
-        tt::try_alloc_probe(g_cache_dir_win.size() + 64u) &&
-        map_insert_oom_ok(*g_cache_containers, 64u)) {
-        CacheContainer def;
-        def.name = "Content";
-        def.prefix = "";
-        def.path_win = g_cache_dir_win + "\\Content";
-        def.kb_limit = g_cache_quota_kb;
-        (*g_cache_containers)["Content"] = std::move(def);
+    if (g_cache_containers->empty()) {
+        size_t extra = 0;
+        if (tt::checked_add(g_cache_dir_win.size(), (size_t)128u, &extra) &&
+            map_insert_oom_ok(*g_cache_containers, extra)) {
+            CacheContainer def;
+            def.name = "Content";
+            def.prefix = "";
+            def.path_win = g_cache_dir_win + "\\Content";
+            def.kb_limit = g_cache_quota_kb;
+            (*g_cache_containers)["Content"] = std::move(def);
+        }
     }
     char *u = tt_win_to_unix(g_cache_dir_win.c_str());
     if (u) {

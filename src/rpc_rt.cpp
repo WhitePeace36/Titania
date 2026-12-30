@@ -110,11 +110,16 @@ static bool rpc_try_str_assign(std::string &dst, const std::string &src) noexcep
 template <typename C>
 static bool rpc_hash_can_insert(const C &c, size_t extra = 0) noexcept
 {
-    size_t node = sizeof(typename C::value_type) + 4u * sizeof(void *);
-    size_t bc_bytes = 0, total = 0;
-    if (!tt::checked_mul(c.bucket_count() * 2u + 16u, sizeof(void *), &bc_bytes)) return false;
-    if (!tt::checked_add(node, bc_bytes, &total)) return false;
+    size_t total = sizeof(typename C::value_type) + 64u, next_sz = 0;
     if (extra && !tt::checked_add(total, extra, &total)) return false;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    size_t bc = c.bucket_count();
+    if (bc == 0 || next_sz >= bc) {
+        size_t rb = 0;
+        if (!tt::checked_mul(bc >= 16u ? bc : (size_t)16u, (size_t)3u * sizeof(void *), &rb) ||
+            !tt::checked_add(total, rb, &total))
+            return false;
+    }
     return tt::try_alloc_probe(total);
 }
 static bool rpc_poke_ptr(void *dst, void *val) { return tt_poke((void **)dst, val); }

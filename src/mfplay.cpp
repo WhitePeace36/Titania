@@ -779,17 +779,20 @@ static pthread_rwlock_t media_item_live_lock = PTHREAD_RWLOCK_INITIALIZER;
 static std::unordered_set<const void *> live_media_items;
 
 template <class C>
-static bool mfplay_hash_insert_ok(const C &c, size_t node_bytes = 64) noexcept
+static bool mfplay_hash_insert_ok(const C &c, size_t extra = 0) noexcept
 {
-    size_t next_sz = 0;
-    if (!tt::checked_add(c.size(), (size_t)1, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t bc = c.bucket_count() > 16 ? c.bucket_count() : 16;
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (extra && !tt::checked_add(need, extra, &need)) return false;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    size_t bc = c.bucket_count();
+    if (bc == 0 || next_sz >= bc) {
+        size_t base = bc >= 16u ? bc : (size_t)16u;
         size_t bytes = 0;
-        if (!tt::checked_mul(bc, (size_t)3 * sizeof(void *), &bytes) || !tt::try_alloc_probe(bytes))
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bytes) ||
+            !tt::checked_add(need, bytes, &need))
             return false;
     }
-    return tt::try_alloc_probe(node_bytes);
+    return tt::try_alloc_probe(need);
 }
 
 class MediaItem final : public tt::Com<MediaItem, IMFPMediaItem_> {

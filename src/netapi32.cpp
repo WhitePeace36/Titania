@@ -712,6 +712,23 @@ static void net_resume_drop(uint8_t tag, DWORD_PTR raw_h)
     if (it != g_net_resume.end()) g_net_resume.erase(it);
 }
 
+template <class D>
+static bool net_deque_push_probe(const D &d, size_t extra = 0) noexcept
+{
+    using T = typename D::value_type;
+    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+    const size_t chunks = d.size() / per_chunk + 2u;
+    size_t map_bytes = 0, need = 0;
+    if (!tt::checked_add(chunks, (size_t)8u, &map_bytes) ||
+        !tt::checked_mul(map_bytes, (size_t)4u * sizeof(void *), &map_bytes) ||
+        !tt::checked_add(chunk_bytes, map_bytes, &need) ||
+        !tt::checked_add(need, extra, &need) ||
+        !tt::checked_add(need, (size_t)128u, &need))
+        return false;
+    return tt::try_alloc_probe(need);
+}
+
 static DWORD net_resume_save(uint8_t tag, DWORD_PTR prev_raw_h, DWORD pos, const std::u16string &last_key)
 {
     tt::ScopedLock lk(g_net_resume_mu);
@@ -735,7 +752,10 @@ static DWORD net_resume_save(uint8_t tag, DWORD_PTR prev_raw_h, DWORD pos, const
         if (find_h(cand) == g_net_resume.end()) { h = cand; free_slot = true; break; }
     }
     if (!free_slot) return lo ? lo : 0x10000u;
-    if (!tt::try_alloc_probe(sizeof(NetResumeEntry) + (last_key.size() + 1) * sizeof(char16_t) + 64))
+    size_t key_chars = 0, key_bytes = 0;
+    if (!tt::checked_add(last_key.size(), (size_t)1u, &key_chars) ||
+        !tt::checked_mul(key_chars, sizeof(char16_t), &key_bytes) ||
+        !net_deque_push_probe(g_net_resume, key_bytes))
         return h;
     g_net_resume.push_back({ tag, h, last_key });
     return h;

@@ -511,16 +511,25 @@ struct LexerSideState {
     bool fslash_dis = false;
 };
 template <class M>
-static bool ads_map_can_insert(const M &m, size_t node_bytes)
+static bool ads_map_probe_bytes(const M &m, size_t node_bytes, size_t *out)
 {
-    size_t need = node_bytes;
-    if (m.size() + 1 >= m.bucket_count()) {
+    size_t need = node_bytes, next_sz = 0;
+    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
+    size_t bc = m.bucket_count();
+    if (bc == 0 || next_sz >= bc) {
         size_t rb = 0;
-        if (!tt::checked_mul(std::max<size_t>(16u, m.bucket_count()), 3u * sizeof(void *), &rb) ||
+        if (!tt::checked_mul(bc >= 16u ? bc : (size_t)16u, (size_t)3u * sizeof(void *), &rb) ||
             !tt::checked_add(need, rb, &need))
             return false;
     }
-    return tt::try_alloc_probe(need);
+    *out = need;
+    return true;
+}
+template <class M>
+static bool ads_map_can_insert(const M &m, size_t node_bytes)
+{
+    size_t need = 0;
+    return ads_map_probe_bytes(m, node_bytes, &need) && tt::try_alloc_probe(need);
 }
 
 static std::unordered_map<void *, LexerSideState> g_lexers;
@@ -3617,17 +3626,25 @@ static std::shared_ptr<SchemaCacheObj> get_or_create_schema(const std::u16string
         pthread_mutex_unlock(&g_schema_mu);
         return sp;
     }
-    size_t kb = 0, node_b = 0;
+    size_t kb = 0, node_b = 0, b1 = 0, b2 = 0, total = 0;
     if (!tt::checked_mul(key.size(), sizeof(char16_t), &kb) ||
-        !tt::checked_add(kb, (size_t)128u, &node_b) ||
-        !ads_map_can_insert(g_schemas_by_server, node_b) ||
-        !ads_map_can_insert(g_schemas, 128u)) {
+        !tt::checked_add(kb, (size_t)128u, &node_b)) {
         pthread_mutex_unlock(&g_schema_mu);
         return nullptr;
     }
     auto sp = tt::try_make_shared<SchemaCacheObj>();
-    if (!sp) { pthread_mutex_unlock(&g_schema_mu); return nullptr; }
-    sp->server = key;
+    if (!sp || !tt::try_str_reserve(sp->server, key.size())) {
+        pthread_mutex_unlock(&g_schema_mu);
+        return nullptr;
+    }
+    sp->server.assign(key);
+    if (!ads_map_probe_bytes(g_schemas_by_server, node_b, &b1) ||
+        !ads_map_probe_bytes(g_schemas, 128u, &b2) ||
+        !tt::checked_add(b1, b2, &total) ||
+        !tt::try_alloc_probe(total)) {
+        pthread_mutex_unlock(&g_schema_mu);
+        return nullptr;
+    }
     g_schemas_by_server.emplace(std::move(key), sp);
     g_schemas.emplace(sp.get(), sp);
     pthread_mutex_unlock(&g_schema_mu);

@@ -5177,13 +5177,18 @@ static bool td_populate_state(td_state &st, const TASKDIALOGCONFIG_ *c)
         return false;
     if (cfg.cRadioButtons && (!cfg.radio_buttons || !tt::checked_mul((size_t)cfg.cRadioButtons, sizeof(TASKDIALOG_BUTTON_), &radio_bytes) || !tt_mem_readable(cfg.radio_buttons, radio_bytes)))
         return false;
-    size_t total_btns = 0, b_vec = 0, r_vec = 0;
+    size_t total_btns = 0, b_vec = 0, r_vec = 0, vec_probe = 0;
     if (!tt::checked_add((size_t)cfg.cButtons, (size_t)7, &total_btns) ||
         !tt::checked_mul(total_btns, sizeof(td_btn), &b_vec) ||
-        !tt::checked_mul((size_t)cfg.cRadioButtons, sizeof(td_btn), &r_vec) ||
-        (cfg.cButtons && !tt::try_alloc_probe(b_vec)) ||
-        (cfg.cRadioButtons && !tt::try_alloc_probe(r_vec)))
+        (cfg.cRadioButtons && !tt::checked_mul((size_t)cfg.cRadioButtons, sizeof(td_btn), &r_vec)) ||
+        !tt::checked_add(b_vec, r_vec, &vec_probe) ||
+        !tt::try_alloc_probe(vec_probe))
         return false;
+
+    st.btns.clear();
+    st.radios.clear();
+    st.btns.reserve(total_btns);
+    if (cfg.cRadioButtons) st.radios.reserve(cfg.cRadioButtons);
 
     st.cfg = cfg;
     st.title = td_load_str(st.cfg.inst, st.cfg.title);
@@ -5199,10 +5204,6 @@ static bool td_populate_state(td_state &st, const TASKDIALOGCONFIG_ *c)
     st.pb_hi = 100;
     st.pb_pos = 0;
     st.pb_marquee = (st.cfg.flags & TD_TDF_SHOW_MARQUEE_PROGRESS_BAR) != 0;
-    st.btns.clear();
-    st.radios.clear();
-    if (cfg.cButtons) st.btns.reserve(total_btns);
-    if (cfg.cRadioButtons) st.radios.reserve(cfg.cRadioButtons);
     st.selected_radio_idx = -1;
     st.result_radio = 0;
 

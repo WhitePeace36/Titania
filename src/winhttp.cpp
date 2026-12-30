@@ -297,12 +297,16 @@ href create(int kind, whandle *parent)
 template <typename M>
 bool try_map_insert_probe(const M &m) noexcept
 {
-    size_t node_sz = sizeof(typename M::value_type) + 64u;
-    size_t buckets = (m.size() == 0 || m.size() + 1u >= m.bucket_count()) ? (m.bucket_count() * 2u + 16u) : 0u;
-    size_t bbytes = 0;
-    if (buckets && !tt::checked_mul(buckets, sizeof(void *), &bbytes)) return false;
-    size_t need = 0;
-    return tt::checked_add(node_sz, bbytes, &need) && tt::try_alloc_probe(need);
+    size_t need = sizeof(typename M::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
+    size_t bc = m.bucket_count();
+    if (bc == 0 || next_sz >= bc) {
+        size_t rb = 0;
+        if (!tt::checked_mul(bc >= 16u ? bc : (size_t)16u, (size_t)3u * sizeof(void *), &rb) ||
+            !tt::checked_add(need, rb, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
 }
 bool assign_str_safe(std::string &dst, const std::string &src) noexcept
 {

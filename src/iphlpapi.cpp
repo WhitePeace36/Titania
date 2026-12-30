@@ -3887,10 +3887,15 @@ static HANDLE icmp_create(int fam)
     bool inserted = false;
     {
         tt::ScopedLock gl(g_icmp_lock);
-        size_t probe = (g_icmp_handles.size() + 1 >= g_icmp_handles.bucket_count())
-                           ? (g_icmp_handles.bucket_count() * 2u + 16u) * sizeof(void *) + 64u
-                           : 64u;
-        if (tt::try_alloc_probe(probe)) {
+        size_t next_sz = 0, need = sizeof(icmp_h *) + 64u;
+        bool ok = tt::checked_add(g_icmp_handles.size(), (size_t)1u, &next_sz);
+        size_t bc = g_icmp_handles.bucket_count();
+        if (ok && (bc == 0 || next_sz >= bc)) {
+            size_t rb = 0;
+            ok = tt::checked_mul(bc >= 16u ? bc : (size_t)16u, (size_t)3u * sizeof(void *), &rb) &&
+                 tt::checked_add(need, rb, &need);
+        }
+        if (ok && tt::try_alloc_probe(need)) {
             g_icmp_handles.insert(h);
             inserted = true;
         }
