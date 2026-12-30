@@ -17,6 +17,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
+#include "util/host_io.h"
 #include "util/fd_io.h"
 #include "util/istream_read.h"
 #include "util/try_alloc.h"
@@ -2758,13 +2759,42 @@ class WicFastMetadataEncoder final : public tt::Com<WicFastMetadataEncoder, IWIC
         items->v.clear();
         return S_OK;
     }
+    LONG own_refs_ = 1;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *e = static_cast<WicFastMetadataEncoder *>(p);
+        if (!e) return;
+        if (!tt_unwind_ending && (e->qw_ || e->stream_)) {
+            tt::UnwindUndo retry(e, destroy);
+            if (e->qw_) {
+                IWICMetadataQueryWriter_ *qw = e->qw_;
+                e->qw_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(qw);
+            }
+            if (e->stream_) {
+                IStream_ *s = e->stream_;
+                e->stream_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(s);
+            }
+            retry.end();
+        }
+        delete e;
+    }
 public:
     WicFastMetadataEncoder(IWICMetadataQueryWriter_ *qw, IStream_ *s) : qw_(qw), stream_(s) {}
     HRESULT init() { return snapshot_sig(qw_, init_sig_); }
-    ~WicFastMetadataEncoder()
+    ~WicFastMetadataEncoder() = default;
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override
     {
-        if (qw_) qw_->Release();
-        if (stream_) tt::com_release_safe(stream_);
+        return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy(this); return 0; }
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
@@ -2970,7 +3000,6 @@ public:
     HRESULT WINAPI CreateDecoderFromFileHandle(ULONG_PTR h, const GUID *vendor, DWORD opt, IWICBitmapDecoder_ **d) override
     {
         if (!tt_probe_out_ptr((void **)d)) return E_INVALIDARG;
-        static void *rf_slot_; readfile_fn const rf = (readfile_fn)tt_cached_builtin(&rf_slot_, "kernel32", "ReadFile");
         static void *sfp_slot_; setfp_fn const sfp = (setfp_fn)tt_cached_builtin(&sfp_slot_, "kernel32", "SetFilePointerEx");
         static void *gfs_slot_; getfs_fn const gfs = (getfs_fn)tt_cached_builtin(&gfs_slot_, "kernel32", "GetFileSizeEx");
         int64_t size = 0, pos;
@@ -3000,7 +3029,7 @@ public:
             while (total < (size_t)size) {
                 DWORD chunk = (DWORD)std::min<size_t>((size_t)size - total, 16u << 20);
                 DWORD got = 0;
-                if (!rf((HANDLE)h, buf + total, chunk, &got, nullptr)) {
+                if (!tt_file_read_host((HANDLE)h, buf + total, chunk, &got, nullptr)) {
                     DWORD err = tt_get_last_error();
                     free(buf);
                     return WIC_HR_WIN32(err);

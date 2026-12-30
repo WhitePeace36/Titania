@@ -458,7 +458,7 @@ DWORD validate_driver_pe(const std::string &unix_path)
     }
     uint32_t pe_off = 0;
     memcpy(&pe_off, dos + 0x3C, 4);
-    if (pe_off < 0x40 || pe_off > (1u << 28) || fsz < 26u || pe_off > fsz - 26u) {
+    if (pe_off < 0x40 || pe_off > (uint32_t)INT32_MAX || fsz < 26u || (uint64_t)pe_off > fsz - 26u) {
         close(fd);
         return ERROR_BAD_EXE_FORMAT_;
     }

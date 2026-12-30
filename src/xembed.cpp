@@ -126,7 +126,7 @@ bool send_locked(client *c, const tt_xp_msg &m, bool keep = false)
     if (c->closed) return false;
     if (flush_backlog(c) && send_now(c, m)) return true;
     if (!keep) return false;
-    if (c->backlog.size() >= 4096 || !tt::try_deque_push_ok(c->backlog)) { c->closed = true; c->backlog.clear(); shutdown(c->sock, SHUT_RDWR); return false; }   /* never read: given up */
+    if (!tt::try_deque_push_ok(c->backlog)) { c->closed = true; c->backlog.clear(); shutdown(c->sock, SHUT_RDWR); return false; }
     c->backlog.push_back(m);
     return true;
 }

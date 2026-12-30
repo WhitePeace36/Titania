@@ -11437,14 +11437,21 @@ static WINAPI DWORD tt_AppCacheGetDownloadList(void *h, AppCacheDownloadList_ *l
 }
 static WINAPI void tt_AppCacheFreeDownloadList(AppCacheDownloadList_ *list)
 {
-    if (!list || !tt_mem_writable(list, sizeof *list)) return;
-    if (list->entries) {
+    AppCacheDownloadList_ snap{};
+    if (!list || !tt_mem_writable(list, sizeof *list) || !tt_peek_copy(&snap, list, sizeof snap)) return;
+    if (snap.entries) {
         size_t bytes = 0;
-        if (list->count && !__builtin_mul_overflow((size_t)list->count, sizeof(AppCacheDownloadEntry_), &bytes) && tt_mem_readable(list->entries, bytes))
-            for (DWORD i = 0; i < list->count; i++) inet_heap_free(list->entries[i].url);
-        inet_heap_free(list->entries);
+        if (snap.count && !__builtin_mul_overflow((size_t)snap.count, sizeof(AppCacheDownloadEntry_), &bytes) && tt_mem_readable(snap.entries, bytes)) {
+            for (DWORD i = 0; i < snap.count; i++) {
+                AppCacheDownloadEntry_ e{};
+                if (!tt_peek_copy(&e, snap.entries + i, sizeof e)) break;
+                inet_heap_free(e.url);
+            }
+        }
+        inet_heap_free(snap.entries);
     }
-    list->count = 0; list->entries = nullptr;
+    AppCacheDownloadList_ zero{};
+    tt_poke_copy(list, &zero, sizeof zero);
 }
 static WINAPI DWORD tt_AppCacheGetInfo(void *h, AppCacheGroupInfo_ *info)
 {
@@ -11552,14 +11559,21 @@ static WINAPI DWORD tt_AppCacheGetGroupList(AppCacheGroupList_ *list)
 static WINAPI DWORD tt_AppCacheGetIEGroupList(AppCacheGroupList_ *list) { return tt_AppCacheGetGroupList(list); }
 static WINAPI void tt_AppCacheFreeGroupList(AppCacheGroupList_ *list)
 {
-    if (!list || !tt_mem_writable(list, sizeof *list)) return;
-    if (list->groups) {
+    AppCacheGroupList_ snap{};
+    if (!list || !tt_mem_writable(list, sizeof *list) || !tt_peek_copy(&snap, list, sizeof snap)) return;
+    if (snap.groups) {
         size_t bytes = 0;
-        if (list->count && !__builtin_mul_overflow((size_t)list->count, sizeof(AppCacheGroupInfo_), &bytes) && tt_mem_readable(list->groups, bytes))
-            for (DWORD i = 0; i < list->count; i++) inet_heap_free(list->groups[i].manifest_url);
-        inet_heap_free(list->groups);
+        if (snap.count && !__builtin_mul_overflow((size_t)snap.count, sizeof(AppCacheGroupInfo_), &bytes) && tt_mem_readable(snap.groups, bytes)) {
+            for (DWORD i = 0; i < snap.count; i++) {
+                AppCacheGroupInfo_ e{};
+                if (!tt_peek_copy(&e, snap.groups + i, sizeof e)) break;
+                inet_heap_free(e.manifest_url);
+            }
+        }
+        inet_heap_free(snap.groups);
     }
-    list->count = 0; list->groups = nullptr;
+    AppCacheGroupList_ zero{};
+    tt_poke_copy(list, &zero, sizeof zero);
 }
 static WINAPI DWORD tt_AppCacheDeleteGroup(const WCHAR *manifest_url)
 {

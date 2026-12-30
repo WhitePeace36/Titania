@@ -2018,22 +2018,39 @@ class ProfileImpl {
     }
 public:
     explicit ProfileImpl(tt::IUnknown *self, WmCore *c, int ver = 0x90000) : self_(self), c_(c), version_(ver) {}
+    bool has_com_refs() const
+    {
+        return !extra_streams_.empty() || !mutexes_.empty() || !bw_shares_.empty() || prio_ != nullptr;
+    }
+    void drain_com_refs()
+    {
+        while (!extra_streams_.empty()) {
+            auto *b = extra_streams_.back();
+            extra_streams_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (b) b->unpin();
+        }
+        while (!mutexes_.empty()) {
+            auto *b = mutexes_.back();
+            mutexes_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (b) b->unpin();
+        }
+        while (!bw_shares_.empty()) {
+            auto *b = bw_shares_.back();
+            bw_shares_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (b) b->unpin();
+        }
+        if (prio_) {
+            auto *b = prio_;
+            prio_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            b->unpin();
+        }
+    }
     ~ProfileImpl()
     {
-        std::vector<tt::ComBoxNode<IWMStreamConfig_> *> ds;
-        std::vector<tt::ComBoxNode<tt::IUnknown> *> dm, db;
-        tt::ComBoxNode<tt::IUnknown> *dp = nullptr;
-        {
-            tt::ScopedLock l(plock_);
-            ds.swap(extra_streams_);
-            dm.swap(mutexes_);
-            db.swap(bw_shares_);
-            dp = prio_; prio_ = nullptr;
-        }
-        for (auto *b : ds) b->unpin();
-        for (auto *b : dm) b->unpin();
-        for (auto *b : db) b->unpin();
-        if (dp) dp->unpin();
         pthread_mutex_destroy(&plock_);
     }
     void set_meta(int ver, int sf, const std::string &name, const std::string &desc)
@@ -2452,6 +2469,8 @@ class Profile final : public TearOff<IWMProfile3_> {
     ProfileImpl impl_;
 public:
     Profile(tt::IUnknown *o, WmCore *c) : TearOff(o), impl_(o, c) {}
+    bool has_com_refs() const { return impl_.has_com_refs(); }
+    void drain_com_refs() { impl_.drain_com_refs(); }
     HRESULT WINAPI GetVersion(int *v) override { return impl_.get_version(v); }
     HRESULT WINAPI GetName(WCHAR *name, DWORD *len) override { return impl_.get_name(name, len); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return impl_.set_name(name); }
@@ -2486,9 +2505,28 @@ public:
 };
 
 class StandaloneProfile final : public tt::Com<StandaloneProfile, IWMProfile3_> {
+    LONG own_refs_ = 1;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *sp = static_cast<StandaloneProfile *>(p);
+        if (!sp) return;
+        if (!tt_unwind_ending && sp->impl_.has_com_refs()) {
+            tt::UnwindUndo retry(sp, destroy);
+            sp->impl_.drain_com_refs();
+            retry.end();
+        }
+        delete sp;
+    }
 public:
     ProfileImpl impl_;
     explicit StandaloneProfile(int ver = 0x90000) : impl_(this, nullptr, ver) {}
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy(this); return 0; }
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMProfile, &IID_IWMProfile2, &IID_IWMProfile3 }); }
     HRESULT WINAPI GetVersion(int *v) override { return impl_.get_version(v); }
     HRESULT WINAPI GetName(WCHAR *name, DWORD *len) override { return impl_.get_name(name, len); }
@@ -3741,6 +3779,7 @@ public:
 /* ================================================================== IWMSyncReader2 */
 
 class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
+    LONG own_refs_ = 1;
     WmCore core_;
     Profile profile_{ this, &core_ };
     HeaderInfo header_{ this, &core_ };
@@ -3748,6 +3787,18 @@ class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
     PacketSizeStub pkt_size_{ this };
     PlaylistBurnStub burn_{ this };
     TimecodeStub timecode_{ this };
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *r = static_cast<SyncReader *>(p);
+        if (!r) return;
+        if (!tt_unwind_ending && r->profile_.has_com_refs()) {
+            tt::UnwindUndo retry(r, destroy);
+            r->profile_.drain_com_refs();
+            retry.end();
+        }
+        delete r;
+    }
 
     static HRESULT alloc(void *ctx, const OutFmt &f, const RawSample &, DWORD size, INSSBuffer_ **out)
     {
@@ -3773,6 +3824,13 @@ class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
         return core_.open(path ? url_s.c_str() : nullptr, stm, true);
     }
 public:
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy(this); return 0; }
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -4206,16 +4264,38 @@ struct AsyncState {
         pthread_condattr_destroy(&a);
         core.async = true;
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *s = static_cast<AsyncState *>(p);
+        if (!s) return;
+        s->stop_out_workers();
+        s->io_worker.stop();
+        if (!tt_unwind_ending && (s->pending.smp || s->cb || s->cba)) {
+            tt::UnwindUndo retry(s, destroy);
+            if (s->pending.smp) {
+                auto *smp = s->pending.smp;
+                s->pending = RawSample();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(smp);
+            }
+            if (s->cb) {
+                auto *c = s->cb;
+                s->cb = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(c);
+            }
+            if (s->cba) {
+                auto *ca = s->cba;
+                s->cba = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(ca);
+            }
+            retry.end();
+        }
+        delete s;
+    }
     ~AsyncState()
     {
-        stop_out_workers();
-        io_worker.stop();
-        drop_pending();
-        {
-            tt::CallRefs cbrels;
-            if (cb) { cbrels.hold(cb, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallback_ *>(p)); }); cb = nullptr; }
-            if (cba) { cbrels.hold(cba, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallbackAdvanced_ *>(p)); }); cba = nullptr; }
-        }
         pthread_cond_destroy(&cond);
         pthread_mutex_destroy(&lock);
     }
@@ -4238,7 +4318,7 @@ struct AsyncState {
         return out_workers[out_num];
     }
     void ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void unref() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) delete this; }
+    void unref() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) destroy(this); }
     void drop_pending()
     {
         auto *smp = pending.smp;
@@ -4523,6 +4603,7 @@ struct AsyncState {
 __thread AsyncState *AsyncState::tl_state;
 
 class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
+    LONG own_refs_ = 1;
     AsyncState *st_;
     class Advanced final : public TearOff<IWMReaderAdvanced6_> {
         AsyncState *s_;
@@ -5028,10 +5109,39 @@ public:
         st->unref();
         return again ? NS_E_INVALID_REQUEST : S_OK;
     }
-    ~AsyncReader()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        close();
-        st_->unref();
+        auto *r = static_cast<AsyncReader *>(p);
+        if (!r) return;
+        if (!tt_unwind_ending && r->profile_.has_com_refs()) {
+            tt::UnwindUndo retry(r, destroy);
+            r->profile_.drain_com_refs();
+            retry.end();
+        }
+        if (r->st_) {
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo retry(r, destroy);
+                r->close();
+                AsyncState *st = r->st_;
+                r->st_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                st->unref();
+                retry.end();
+            } else {
+                AsyncState *st = r->st_;
+                r->st_ = nullptr;
+                st->unref();
+            }
+        }
+        delete r;
+    }
+    ~AsyncReader() = default;
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy(this); return 0; }
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

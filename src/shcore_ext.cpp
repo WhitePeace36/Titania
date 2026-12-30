@@ -19,6 +19,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/com_box.h"
+#include "util/istream_read.h"
 #include "util/call_refs.h"
 #include "util/live_com.h"
 #include "util/stream_copy.h"
@@ -796,6 +797,19 @@ struct SharedMutex {
     SharedMutex &operator=(const SharedMutex &) = delete;
 };
 
+struct SharedIoLock {
+    tt::CallMutex *m;
+    tt::CallEntry entry;
+    __attribute__((always_inline)) explicit SharedIoLock(tt::CallMutex *x)
+        : m(x), entry([](void *v) { tt::unlock_held(static_cast<tt::CallMutex *>(v)); })
+    {
+        entry.lock(x, x, false);
+    }
+    __attribute__((always_inline)) ~SharedIoLock() { entry.unlock(m); }
+    SharedIoLock(const SharedIoLock &) = delete;
+    SharedIoLock &operator=(const SharedIoLock &) = delete;
+};
+
 struct PositionedInputStream final : IInputStream_ {
     std::atomic<LONG> refs{1};
     ComSlot<IStream_> stm;
@@ -902,16 +916,19 @@ struct PositionedInputStream final : IInputStream_ {
             } else if (count > 0 && (!dst || !tt_mem_writable(dst, count))) {
                 hr = E_POINTER;
             } else if (shared_io_mu) {
-                tt::CallLock<tt::CallMutex> ig(&shared_io_mu->mu);
+                SharedIoLock ig(&shared_io_mu->mu);
                 uint64_t saved = 0;
-                bool have_saved = false;
-                { tt::CallOut out; have_saved = (s->Seek(0, 1 /* STREAM_SEEK_CUR */, &saved) >= 0); }
-                { tt::CallOut out; hr = s->Seek((int64_t)cur_pos, 0 /* STREAM_SEEK_SET */, nullptr); }
-                if (hr >= 0) { tt::CallOut out; hr = s->Read(dst, count, &got); }
-                if (have_saved && saved <= (uint64_t)INT64_MAX) { tt::CallOut out; s->Seek((int64_t)saved, 0, nullptr); }
+                bool have_saved = (tt_istream_seek(s, 0, 1 /* STREAM_SEEK_CUR */, &saved) >= 0);
+                hr = tt_istream_seek(s, (int64_t)cur_pos, 0 /* STREAM_SEEK_SET */);
+                size_t got_sz = 0;
+                if (hr >= 0) hr = tt_istream_read_exact(s, dst, count, &got_sz, S_OK, true, false, true);
+                got = (ULONG)got_sz;
+                if (have_saved && saved <= (uint64_t)INT64_MAX) (void)tt_istream_seek(s, (int64_t)saved, 0);
             } else {
-                { tt::AppCall app; hr = s->Seek((int64_t)cur_pos, 0 /* STREAM_SEEK_SET */, nullptr); }
-                if (hr >= 0) { tt::AppCall app; hr = s->Read(dst, count, &got); }
+                hr = tt_istream_seek(s, (int64_t)cur_pos, 0 /* STREAM_SEEK_SET */);
+                size_t got_sz = 0;
+                if (hr >= 0) hr = tt_istream_read_exact(s, dst, count, &got_sz, S_OK, true, false, true);
+                got = (ULONG)got_sz;
             }
             if (hr >= 0 && got > count) got = count;
             if (hr >= 0) { tt::AppCall app; hr = buffer->put_Length(got); }
@@ -1043,16 +1060,19 @@ struct PositionedOutputStream final : IOutputStream_ {
             } else if (!src || !tt_mem_readable(src, len)) {
                 hr = E_POINTER;
             } else if (shared_io_mu) {
-                tt::CallLock<tt::CallMutex> ig(&shared_io_mu->mu);
+                SharedIoLock ig(&shared_io_mu->mu);
                 uint64_t saved = 0;
-                bool have_saved = false;
-                { tt::CallOut out; have_saved = (s->Seek(0, 1 /* STREAM_SEEK_CUR */, &saved) >= 0); }
-                { tt::CallOut out; hr = s->Seek((int64_t)cur_pos, 0, nullptr); }
-                if (hr >= 0) { tt::CallOut out; hr = s->Write(src, len, &written); }
-                if (have_saved && saved <= (uint64_t)INT64_MAX) { tt::CallOut out; s->Seek((int64_t)saved, 0, nullptr); }
+                bool have_saved = (tt_istream_seek(s, 0, 1 /* STREAM_SEEK_CUR */, &saved) >= 0);
+                hr = tt_istream_seek(s, (int64_t)cur_pos, 0);
+                size_t wr_sz = 0;
+                if (hr >= 0) hr = tt_istream_write_exact(s, src, len, &wr_sz, E_FAIL, true, false);
+                written = (ULONG)wr_sz;
+                if (have_saved && saved <= (uint64_t)INT64_MAX) (void)tt_istream_seek(s, (int64_t)saved, 0);
             } else {
-                { tt::AppCall app; hr = s->Seek((int64_t)cur_pos, 0, nullptr); }
-                if (hr >= 0) { tt::AppCall app; hr = s->Write(src, len, &written); }
+                hr = tt_istream_seek(s, (int64_t)cur_pos, 0);
+                size_t wr_sz = 0;
+                if (hr >= 0) hr = tt_istream_write_exact(s, src, len, &wr_sz, E_FAIL, true, false);
+                written = (ULONG)wr_sz;
             }
             if (hr >= 0 && written > len) written = len;
         }
@@ -1183,8 +1203,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         bool cr = init_cr, cw = init_cw;
         if (query_stat && tt_probe_com_slots(s, { 12 }, false)) {
             STATSTG_ st{};
-            HRESULT shr = E_FAIL;
-            { tt::AppCall app; shr = s->Stat(&st, 1 /* STATFLAG_NONAME */); }
+            HRESULT shr = tt_istream_stat(s, &st, sizeof(st), 1 /* STATFLAG_NONAME */);
             if (shr >= 0 && st.grfMode != 0) {
                 DWORD rw = st.grfMode & 3u;
                 cr = (rw != 1u /* STGM_WRITE */);
@@ -1300,8 +1319,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         refs.hold(s, sh_com_rel);
         if (!tt_probe_com_slots(s, { 12 })) return (HRESULT)0x8000FFFF;
         STATSTG_ st{};
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = s->Stat(&st, 1); }
+        HRESULT hr = tt_istream_stat(s, &st, sizeof(st), 1);
         refs.undo(s);
         if (hr >= 0 && !tt_poke_copy(value, &st.cbSize, sizeof st.cbSize)) return E_POINTER;
         return hr;
@@ -1418,9 +1436,8 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         uint64_t cur = 0;
         HRESULT hr = E_FAIL;
         {
-            tt::CallLock<tt::CallMutex> ig(&io_mu->mu);
-            tt::CallOut out;
-            hr = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &cur);
+            SharedIoLock ig(&io_mu->mu);
+            hr = tt_istream_seek(s, 0, 1 /* STREAM_SEEK_CUR */, &cur);
         }
         refs.undo(s);
         if (hr >= 0 && !tt_poke_copy(value, &cur, sizeof cur)) return E_POINTER;
@@ -1438,9 +1455,8 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (!tt_probe_com_slots(s, { 5 })) return (HRESULT)0x8000FFFF;
         HRESULT hr = E_FAIL;
         {
-            tt::CallLock<tt::CallMutex> ig(&io_mu->mu);
-            tt::CallOut out;
-            hr = s->Seek((int64_t)position, 0 /* STREAM_SEEK_SET */, nullptr);
+            SharedIoLock ig(&io_mu->mu);
+            hr = tt_istream_seek(s, (int64_t)position, 0 /* STREAM_SEEK_SET */);
         }
         refs.undo(s);
         return hr;
@@ -1527,12 +1543,12 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
             if (count > 0 && (!dst || !tt_mem_writable(dst, count))) {
                 hr = E_POINTER;
             } else {
-                ULONG got = 0;
+                size_t got_sz = 0;
                 {
-                    tt::CallLock<tt::CallMutex> ig(&io_mu->mu);
-                    tt::CallOut out;
-                    hr = s->Read(dst, count, &got);
+                    SharedIoLock ig(&io_mu->mu);
+                    hr = tt_istream_read_exact(s, dst, count, &got_sz, S_OK, true, false, true);
                 }
+                ULONG got = (ULONG)got_sz;
                 if (hr >= 0 && got > count) got = count;
                 if (hr >= 0) { tt::AppCall app; hr = buffer->put_Length(got); }
             }
@@ -1583,9 +1599,12 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
                 /* 0-byte write must not extend stream size past EOF (Win11 InMemoryRandomAccessStream). */
             } else if (!src || !tt_mem_readable(src, len)) hr = E_POINTER;
             else {
-                tt::CallLock<tt::CallMutex> ig(&io_mu->mu);
-                tt::CallOut out;
-                hr = s->Write(src, len, &written);
+                size_t wr_sz = 0;
+                {
+                    SharedIoLock ig(&io_mu->mu);
+                    hr = tt_istream_write_exact(s, src, len, &wr_sz, E_FAIL, true, false);
+                }
+                written = (ULONG)wr_sz;
             }
             if (hr >= 0 && written > len) written = len;
         }
@@ -2033,9 +2052,10 @@ struct StreamOverRas final : tt::LiveCom<StreamOverRas, IStream_> {
             if (hr < 0 || got == 0) break;
             total_rd += got;
             if (!tt_probe_com_slots(pstm, { 4 })) { hr = (HRESULT)0x8000FFFF; break; }
-            { tt::AppCall app; hr = pstm->Write(tmp, got, &wr); }
-            total_wr += wr;
-            if (hr < 0 || wr < got) break;
+            size_t wr_sz = 0;
+            hr = tt_istream_write_exact(pstm, tmp, got, &wr_sz, E_FAIL, false, false);
+            total_wr += wr_sz;
+            if (hr < 0 || wr_sz < got) break;
         }
         if (pcbRead && !tt_poke_copy(pcbRead, &total_rd, sizeof total_rd)) return STG_E_INVALIDPOINTER_;
         if (pcbWritten && !tt_poke_copy(pcbWritten, &total_wr, sizeof total_wr)) return STG_E_INVALIDPOINTER_;

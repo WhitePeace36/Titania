@@ -1289,28 +1289,44 @@ static WINAPI const CERT_CONTEXT *tt_CertGetSubjectCertificateFromStore(void *s,
     if ((enc & 0xFFFF) != 1 || !id) return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
     return tt_CertFindCertificateInStore(s, enc, 0, 11u << 16, id, nullptr);
 }
+static bool verify_signed_guest_blob(const BYTE *pb, DWORD cb, const SPKI *spki, DWORD *err)
+{
+    if (!pb || !cb) return false;
+    std::vector<BYTE> enc;
+    if (!tt::try_vec_grow(enc, cb)) return false;
+    enc.resize(cb);
+    if (!tt_peek_copy(enc.data(), pb, cb)) return false;
+    return verify_signed_blob(enc.data(), enc.size(), spki, err);
+}
 /* the CERT_STORE_*_FLAG checks of CertGetIssuerCertificateFromStore / CertVerifySubjectCertificateContext:
  * passed checks clear their bit; CERT_STORE_NO_CRL_FLAG is set when no CRL was found */
 static BOOL verify_subject(const CERT_CONTEXT *subject, const CERT_CONTEXT *issuer, DWORD *flags)
 {
     if (*flags & ~0x30007u) return fail(E_INVALIDARG_);
-    if (!subject || !tt_mem_readable(subject, sizeof *subject) || !subject->pCertInfo ||
-        !tt_mem_readable(subject->pCertInfo, sizeof *subject->pCertInfo)) return fail(E_INVALIDARG_);
-    if (issuer && (!tt_mem_readable(issuer, sizeof *issuer) || !issuer->pCertInfo ||
-                   !tt_mem_readable(issuer->pCertInfo, sizeof *issuer->pCertInfo))) return fail(E_INVALIDARG_);
+    CERT_CONTEXT sub_ctx{};
+    CERT_INFO sub_info{};
+    if (!subject || !tt_peek_copy(&sub_ctx, subject, sizeof sub_ctx) || !sub_ctx.pCertInfo ||
+        !tt_peek_copy(&sub_info, sub_ctx.pCertInfo, sizeof sub_info)) return fail(E_INVALIDARG_);
+    CERT_CONTEXT iss_ctx{};
+    CERT_INFO iss_info{};
+    if (issuer && (!tt_peek_copy(&iss_ctx, issuer, sizeof iss_ctx) || !iss_ctx.pCertInfo ||
+                   !tt_peek_copy(&iss_info, iss_ctx.pCertInfo, sizeof iss_info))) return fail(E_INVALIDARG_);
     if (*flags & 1) {   /* SIGNATURE */
         DWORD err;
-        if (issuer && subject->pbCertEncoded && tt_mem_readable(subject->pbCertEncoded, subject->cbCertEncoded) &&
-            verify_signed_blob(subject->pbCertEncoded, subject->cbCertEncoded, &issuer->pCertInfo->SubjectPublicKeyInfo, &err)) *flags &= ~1u;
+        if (issuer && verify_signed_guest_blob(sub_ctx.pbCertEncoded, sub_ctx.cbCertEncoded, &iss_info.SubjectPublicKeyInfo, &err))
+            *flags &= ~1u;
     }
-    if (*flags & 2) { if (tt_CertVerifyTimeValidity(nullptr, subject->pCertInfo) == 0) *flags &= ~2u; }
+    if (*flags & 2) {
+        uint64_t now = now_ft();
+        if (now >= ft64(sub_info.NotBefore) && now <= ft64(sub_info.NotAfter)) *flags &= ~2u;
+    }
     if (*flags & 4) {   /* REVOCATION: the issuer's CRLs in the issuer's store */
         bool any = false, revoked = false;
-        if (issuer && issuer->hCertStore)
-            for (const CRL_CONTEXT *crl : store_crls(issuer->hCertStore)) {
-                if (crl && crl->pCrlInfo && name_eq(crl->pCrlInfo->Issuer, issuer->pCertInfo->Subject)) {
+        if (issuer && iss_ctx.hCertStore)
+            for (const CRL_CONTEXT *crl : store_crls(iss_ctx.hCertStore)) {
+                if (crl && crl->pCrlInfo && name_eq(crl->pCrlInfo->Issuer, iss_info.Subject)) {
                     any = true;
-                    for (DWORD i = 0; i < crl->pCrlInfo->cCRLEntry; i++) if (int_eq(crl->pCrlInfo->rgCRLEntry[i].SerialNumber, subject->pCertInfo->SerialNumber)) revoked = true;
+                    for (DWORD i = 0; i < crl->pCrlInfo->cCRLEntry; i++) if (int_eq(crl->pCrlInfo->rgCRLEntry[i].SerialNumber, sub_info.SerialNumber)) revoked = true;
                 }
                 crl_free(crl);
             }
@@ -1321,33 +1337,37 @@ static BOOL verify_subject(const CERT_CONTEXT *subject, const CERT_CONTEXT *issu
 }
 static WINAPI BOOL tt_CertVerifySubjectCertificateContext(const CERT_CONTEXT *subject, const CERT_CONTEXT *issuer, DWORD *flags)
 {
-    if (!flags || !tt_mem_writable(flags, sizeof *flags) || (*flags & ~7u)) return fail(E_INVALIDARG_);
-    if (!*flags) return TRUE;
+    DWORD f = 0;
+    if (!flags || !tt_mem_writable(flags, sizeof *flags) || !tt_peek_copy(&f, flags, sizeof f) || (f & ~7u)) return fail(E_INVALIDARG_);
+    if (!f) return TRUE;
     if (!subject) return fail(E_INVALIDARG_);
-    if ((*flags & 1) && !issuer) return fail(E_INVALIDARG_);
-    return verify_subject(subject, issuer, flags);
+    if ((f & 1) && !issuer) return fail(E_INVALIDARG_);
+    if (!verify_subject(subject, issuer, &f)) return FALSE;
+    if (!tt_poke_copy(flags, &f, sizeof f)) return fail(E_INVALIDARG_);
+    return TRUE;
 }
 static WINAPI const CERT_CONTEXT *tt_CertGetIssuerCertificateFromStore(void *s, const CERT_CONTEXT *subject, const CERT_CONTEXT *prev, DWORD *flags)
 {
-    if (!subject || !flags || !tt_mem_writable(flags, sizeof *flags) || (*flags & ~7u) ||
-        !tt_mem_readable(subject, sizeof *subject) || !subject->pCertInfo ||
-        !tt_mem_readable(subject->pCertInfo, sizeof *subject->pCertInfo)) {
+    DWORD f = 0;
+    CERT_CONTEXT sub_ctx{};
+    CERT_INFO sub_info{};
+    if (!subject || !flags || !tt_mem_writable(flags, sizeof *flags) || !tt_peek_copy(&f, flags, sizeof f) || (f & ~7u) ||
+        !tt_peek_copy(&sub_ctx, subject, sizeof sub_ctx) || !sub_ctx.pCertInfo ||
+        !tt_peek_copy(&sub_info, sub_ctx.pCertInfo, sizeof sub_info)) {
         if (prev) cert_free(prev);
         return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
     }
     if (!s) { if (prev) cert_free(prev); return (const CERT_CONTEXT *)(intptr_t)fail(E_NOT_FOUND); }
-    if (name_eq(subject->pCertInfo->Subject, subject->pCertInfo->Issuer) && !prev) {
+    if (name_eq(sub_info.Subject, sub_info.Issuer) && !prev) {
         /* self-signed: no issuer to find */
         DWORD err;
-        if (subject->pbCertEncoded && tt_mem_readable(subject->pbCertEncoded, subject->cbCertEncoded) &&
-            verify_signed_blob(subject->pbCertEncoded, subject->cbCertEncoded, &subject->pCertInfo->SubjectPublicKeyInfo, &err))
+        if (verify_signed_guest_blob(sub_ctx.pbCertEncoded, sub_ctx.cbCertEncoded, &sub_info.SubjectPublicKeyInfo, &err))
             return (const CERT_CONTEXT *)(intptr_t)fail(E_SELF_SIGNED);
     }
     const CERT_CONTEXT *c = tt_CertFindCertificateInStore(s, 1, 0, 12u << 16 /* CERT_FIND_ISSUER_OF */, subject, prev);
     if (!c) return nullptr;
-    DWORD f = *flags;
     verify_subject(subject, c, &f);
-    *flags = f;
+    tt_poke_copy(flags, &f, sizeof f);
     return c;
 }
 

@@ -3671,9 +3671,13 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         }
         struct attr_entry_ { DWORD_PTR attr; SIZE_T size; void *value; };
         struct attr_list_ { DWORD mask, size, count, pad; DWORD_PTR unk; attr_entry_ a[1]; };
-        const attr_list_ *al = *(attr_list_ *const *)((const BYTE *)si + sizeof(STARTUPINFOW_));   /* STARTUPINFOEX.lpAttributeList */
-        if (al && tt_mem_readable(al, offsetof(attr_list_, a))) {
-            DWORD used = al->count;
+        const attr_list_ *al = nullptr;
+        if (!tt_peek_copy(&al, (const BYTE *)si + sizeof(STARTUPINFOW_), sizeof al)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        DWORD used = 0;
+        if (al && tt_mem_readable(al, offsetof(attr_list_, a)) && tt_peek_copy(&used, &al->count, sizeof used)) {
             if (used <= 64 && (!used || tt_mem_readable(al->a, used * sizeof(attr_entry_)))) {
                 auto append_guest_handles = [](tt::TryBuf &dst, const void *src, SIZE_T bytes) -> DWORD {
                     HANDLE chunk[64]; /* <= 512 B on x64 */
@@ -3687,48 +3691,54 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
                     return 0;
                 };
                 for (DWORD i = 0; i < used; i++) {
-                    if (al->a[i].attr == 0x20002 /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST */) {
+                    attr_entry_ ae{};
+                    if (!tt_peek_copy(&ae, &al->a[i], sizeof ae)) {
+                        tt_set_last_error(ERROR_NOACCESS);
+                        return FALSE;
+                    }
+                    if (ae.attr == 0x20002 /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST */) {
                         if (!inherit) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
                         opt.has_handle_list = true;
-                        SIZE_T cnt = al->a[i].size / sizeof(HANDLE);
-                        if (!cnt || (al->a[i].size % sizeof(HANDLE)) != 0 || !al->a[i].value || !tt_mem_readable(al->a[i].value, cnt * sizeof(HANDLE))) {
+                        SIZE_T cnt = ae.size / sizeof(HANDLE);
+                        if (!cnt || (ae.size % sizeof(HANDLE)) != 0 || !ae.value || !tt_mem_readable(ae.value, cnt * sizeof(HANDLE))) {
                             tt_set_last_error(ERROR_INVALID_PARAMETER);
                             return FALSE;
                         }
-                        if (DWORD ae = append_guest_handles(opt.handle_list, al->a[i].value, cnt * sizeof(HANDLE))) {
-                            tt_set_last_error(ae);
+                        if (DWORD err = append_guest_handles(opt.handle_list, ae.value, cnt * sizeof(HANDLE))) {
+                            tt_set_last_error(err);
                             return FALSE;
                         }
-                    } else if (al->a[i].attr == 0x20000 /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS */) {
-                        HANDLE ph;
-                        if (al->a[i].size != sizeof ph || !al->a[i].value || !tt_mem_readable(al->a[i].value, sizeof ph)) {
+                    } else if (ae.attr == 0x20000 /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS */) {
+                        HANDLE ph = nullptr;
+                        if (ae.size != sizeof ph || !ae.value || !tt_peek_copy(&ph, ae.value, sizeof ph)) {
                             tt_set_last_error(ERROR_INVALID_PARAMETER);
                             return FALSE;
                         }
-                        memcpy(&ph, al->a[i].value, sizeof ph);
                         if (NTSTATUS st = parent_attr_pid(ph, &opt.attr_ppid)) { tt_set_last_nt_error(st); return FALSE; }
-                    } else if (al->a[i].attr == 0x2000D /* PROC_THREAD_ATTRIBUTE_JOB_LIST */) {
-                        SIZE_T cnt = al->a[i].size / sizeof(HANDLE);
-                        if (cnt && (al->a[i].size % sizeof(HANDLE)) == 0 && al->a[i].value && tt_mem_readable(al->a[i].value, cnt * sizeof(HANDLE))) {
-                            if (DWORD ae = append_guest_handles(job_list, al->a[i].value, cnt * sizeof(HANDLE))) {
-                                tt_set_last_error(ae);
+                    } else if (ae.attr == 0x2000D /* PROC_THREAD_ATTRIBUTE_JOB_LIST */) {
+                        SIZE_T cnt = ae.size / sizeof(HANDLE);
+                        if (cnt && (ae.size % sizeof(HANDLE)) == 0 && ae.value && tt_mem_readable(ae.value, cnt * sizeof(HANDLE))) {
+                            if (DWORD err = append_guest_handles(job_list, ae.value, cnt * sizeof(HANDLE))) {
+                                tt_set_last_error(err);
                                 return FALSE;
                             }
                         }
-                    } else if (al->a[i].attr == 0x20007u /* PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY */) {
-                        if ((al->a[i].size == 4 || al->a[i].size == 8 || al->a[i].size == 16) &&
-                            al->a[i].value && tt_mem_readable(al->a[i].value, al->a[i].size)) {
-                            memset(opt.mit, 0, sizeof opt.mit);
-                            memcpy(opt.mit, al->a[i].value, al->a[i].size);
+                    } else if (ae.attr == 0x20007u /* PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY */) {
+                        if ((ae.size == 4 || ae.size == 8 || ae.size == 16) && ae.value) {
+                            uint8_t mit_tmp[16] = {};
+                            if (tt_peek_copy(mit_tmp, ae.value, ae.size)) {
+                                memcpy(opt.mit, mit_tmp, sizeof opt.mit);
+                                opt.has_mit = true;
+                            }
+                        }
+                    } else if (ae.attr == 0x2000Eu /* PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY */) {
+                        DWORD cp = 0;
+                        if (ae.size == sizeof(DWORD) && ae.value && tt_peek_copy(&cp, ae.value, sizeof cp)) {
+                            opt.child_policy = cp;
                             opt.has_mit = true;
                         }
-                    } else if (al->a[i].attr == 0x2000Eu /* PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY */) {
-                        if (al->a[i].size == sizeof(DWORD) && al->a[i].value && tt_mem_readable(al->a[i].value, sizeof(DWORD))) {
-                            memcpy(&opt.child_policy, al->a[i].value, sizeof(DWORD));
-                            opt.has_mit = true;
-                        }
-                    } else if (al->a[i].attr == 0x20016 /* PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE */) {
-                        void *hpcon = al->a[i].value;
+                    } else if (ae.attr == 0x20016 /* PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE */) {
+                        void *hpcon = ae.value;
                         SHORT cols = 0, rows = 0;
                         int pin = -1, pout = -1;
                         if (hpcon && tt_pseudoconsole_export_fds(hpcon, &cols, &rows, &pin, &pout)) {

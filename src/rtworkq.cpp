@@ -435,20 +435,7 @@ TT_FAR_FN uintptr_t AsyncResult::destroy_self(uintptr_t p, uintptr_t)
     return 0;
 }
 __thread int in_platform_transition = 0;
-struct PlatformEvBox {
-    LONG refs = 1;
-    IRtwqPlatformEvents_ *p;
-    explicit PlatformEvBox(IRtwqPlatformEvents_ *e) : p(e) {}
-    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
-    void unpin()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            IRtwqPlatformEvents_ *ev = p;
-            delete this;
-            if (ev && tt_probe_com_slots(ev, { 2 }, false)) { tt::AppCall app; ev->Release(); }
-        }
-    }
-};
+using PlatformEvBox = tt::ComBoxNode<IRtwqPlatformEvents_>;
 std::vector<PlatformEvBox *> platform_events;
 
 inline bool platform_active(void)
@@ -1058,7 +1045,9 @@ bool start_window_thread(UserQueue *q)
     ensure_handover_helper();
     DWORD err;
     HANDLE t = tt_thread_create_internal(0, window_thread, q, 0, nullptr, &err);
-    if (t) tt_handle_close(t);
+    if (t) {
+        if (tt::Ref ho = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, ho.get());
+    }
     return t != nullptr;
 }
 
@@ -1773,6 +1762,7 @@ MmcssInfo *queue_mmcss_locked(DWORD queue, bool follow_serial)
 
 void unpin_platform_events(std::vector<PlatformEvBox *> *v)
 {
+    if (tt_unwind_ending) return;
     for (size_t i = 0; i < v->size(); i++) {
         PlatformEvBox *ev = (*v)[i];
         if (!ev) continue;
@@ -1839,10 +1829,9 @@ HRESULT tt_rtwq_startup(void)
         in_platform_transition++;
         if (listeners) {
             for (size_t i = 0; i < listeners->size(); i++) {
-                PlatformEvBox *ev = (*listeners)[i];
-                if (tt_probe_com_slots(ev->p, { 3 }, false)) { tt::AppCall app; ev->p->InitializationComplete(); }
+                tt::ComBoxPin<IRtwqPlatformEvents_> ev((*listeners)[i]);
                 (*listeners)[i] = nullptr;
-                ev->unpin();
+                if (ev && tt_probe_com_slots(ev.get(), { 3 }, false)) { tt::AppCall app; ev->InitializationComplete(); }
             }
         }
         tr_undo.back();
@@ -1902,7 +1891,7 @@ HRESULT tt_rtwq_shutdown(void)
         in_platform_transition++;
         if (listeners) {
             for (auto *ev : *listeners)
-                if (tt_probe_com_slots(ev->p, { 4 }, false)) { tt::AppCall app; ev->p->ShutdownStart(); }
+                if (ev && tt_probe_com_slots(ev->ptr, { 4 }, false)) { tt::AppCall app; ev->ptr->ShutdownStart(); }
         }
         bool still_down = false;
         {
@@ -1954,10 +1943,9 @@ HRESULT tt_rtwq_shutdown(void)
         }
         if (listeners) {
             for (size_t i = 0; i < listeners->size(); i++) {
-                PlatformEvBox *ev = (*listeners)[i];
-                if (tt_probe_com_slots(ev->p, { 5 }, false)) { tt::AppCall app; ev->p->ShutdownComplete(); }
+                tt::ComBoxPin<IRtwqPlatformEvents_> ev((*listeners)[i]);
                 (*listeners)[i] = nullptr;
-                ev->unpin();
+                if (ev && tt_probe_com_slots(ev.get(), { 5 }, false)) { tt::AppCall app; ev->ShutdownComplete(); }
             }
         }
         tr_undo.back();
@@ -2682,12 +2670,8 @@ HRESULT tt_rtwq_register_platform_events(IRtwqPlatformEvents_ *events)
         if (startup_count > 0) return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED: platform already started */
     }
     if (!tt_probe_com_slots(events, { 1, 2, 3, 4, 5 }, false)) return E_INVALIDARG;
-    tt::CallRefs ev_ref;
-    { tt::AppCall app; events->AddRef(); }
-    ev_ref.hold(events, [](void *p) { tt::com_release_safe(static_cast<IRtwqPlatformEvents_ *>(p)); });
-    PlatformEvBox *box = new (std::nothrow) PlatformEvBox(events);
+    PlatformEvBox *box = PlatformEvBox::retain(events);
     if (!box) return E_OUTOFMEMORY;
-    ev_ref.give(events);
     bool dup = false;
     bool started = false;
     bool oom = false;
@@ -2696,7 +2680,7 @@ HRESULT tt_rtwq_register_platform_events(IRtwqPlatformEvents_ *events)
         if (startup_count > 0) {
             started = true;
         } else {
-            for (auto *e : platform_events) if (e->p == events) { dup = true; break; }
+            for (auto *e : platform_events) if (e->ptr == events) { dup = true; break; }
             if (!dup) {
                 if (!tt::try_vec_grow(platform_events, platform_events.size() + 1)) oom = true;
                 else platform_events.push_back(box);
@@ -2716,7 +2700,7 @@ HRESULT tt_rtwq_unregister_platform_events(IRtwqPlatformEvents_ *events)
     {
         tt::ScopedLock l(platform_lock_m);
         for (size_t i = 0; i < platform_events.size(); i++) {
-            if (platform_events[i]->p == events) {
+            if (platform_events[i]->ptr == events) {
                 drop = platform_events[i];
                 platform_events.erase(platform_events.begin() + (long)i);
                 break;

@@ -367,28 +367,50 @@ static void test_loader_api_lfanew(void)
     CHECK(fn != NULL, "RtlImageNtHeaderEx export");
     if (!fn) return;
 
-    /* Reserve 256 MiB + 64 KiB and commit only DOS page + PE page at +0x10001000 (> 256 MiB). */
-    const SIZE_T pe_off = 0x10001000u;
-    const SIZE_T span = pe_off + 0x10000u;
+    /* Reserve 256 MiB + 64 KiB and commit DOS page + PE pages at 17 MiB, 256 MiB, and 256 MiB + 4 KiB. */
+    const SIZE_T ok_off = 0x01100000u;
+    const SIZE_T lim_off = 0x10000000u;
+    const SIZE_T over_off = 0x10001000u;
+    const SIZE_T span = over_off + 0x10000u;
     BYTE *base = (BYTE *)VirtualAlloc(NULL, span, MEM_RESERVE, PAGE_NOACCESS);
     CHECK(base != NULL, "VirtualAlloc reserve >256MiB");
     if (!base) return;
 
     void *p0 = VirtualAlloc(base, 0x1000, MEM_COMMIT, PAGE_READWRITE);
-    void *p1 = VirtualAlloc(base + pe_off, 0x1000, MEM_COMMIT, PAGE_READWRITE);
-    CHECK(p0 == base && p1 == base + pe_off, "VirtualAlloc commit DOS & PE pages");
-    if (p0 && p1) {
+    void *p1 = VirtualAlloc(base + ok_off, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+    void *p2 = VirtualAlloc(base + lim_off, 0x2000, MEM_COMMIT, PAGE_READWRITE);
+    CHECK(p0 == base && p1 == base + ok_off && p2 == base + lim_off, "VirtualAlloc commit DOS & PE pages");
+    if (p0 && p1 && p2) {
         base[0] = 'M'; base[1] = 'Z';
-        *(DWORD *)(base + 0x3C) = (DWORD)pe_off;
-        BYTE *pe = base + pe_off;
-        pe[0] = 'P'; pe[1] = 'E'; pe[2] = 0; pe[3] = 0;
-        *(WORD *)(pe + 4) = 0x8664;
-        *(WORD *)(pe + 24) = 0x020B;
+        const SIZE_T offs[3] = { ok_off, lim_off, over_off };
+        for (int i = 0; i < 3; i++) {
+            BYTE *pe = base + offs[i];
+            pe[0] = 'P'; pe[1] = 'E'; pe[2] = 0; pe[3] = 0;
+            *(WORD *)(pe + 4) = 0x8664;
+            *(WORD *)(pe + 24) = 0x020B;
+        }
 
-        void *out = NULL;
-        LONG st = fn(1 /* RTL_IMAGE_NT_HEADER_EX_FLAG_NO_RANGE_CHECK */, base, 0, &out);
-        CHECK(st == 0 && out == (void *)pe, "RtlImageNtHeaderEx(e_lfanew >256MiB) st=%#lx out=%p want=%p",
-              (unsigned long)st, out, (void *)pe);
+        /* 17 MiB (< 256 MiB) must succeed for both flags=0 and flags=1. */
+        *(DWORD *)(base + 0x3C) = (DWORD)ok_off;
+        for (ULONG fl = 0; fl <= 1; fl++) {
+            void *out = (void *)(uintptr_t)0xdeadbeefu;
+            LONG st = fn(fl, base, fl ? 0 : span, &out);
+            CHECK(st == 0 && out == (void *)(base + ok_off),
+                  "RtlImageNtHeaderEx(17MiB, fl=%lu) st=%#lx out=%p want=%p",
+                  (unsigned long)fl, (unsigned long)st, out, (void *)(base + ok_off));
+        }
+
+        /* 256 MiB and 256 MiB + 4 KiB must fail with STATUS_INVALID_IMAGE_FORMAT (0xC000007B) and out == NULL. */
+        for (int i = 1; i < 3; i++) {
+            *(DWORD *)(base + 0x3C) = (DWORD)offs[i];
+            for (ULONG fl = 0; fl <= 1; fl++) {
+                void *out = (void *)(uintptr_t)0xdeadbeefu;
+                LONG st = fn(fl, base, fl ? 0 : span, &out);
+                CHECK((DWORD)st == 0xC000007Bu && out == NULL,
+                      "RtlImageNtHeaderEx(%#lx, fl=%lu) st=%#lx out=%p",
+                      (unsigned long)offs[i], (unsigned long)fl, (unsigned long)st, out);
+            }
+        }
     }
     VirtualFree(base, 0, MEM_RELEASE);
 }

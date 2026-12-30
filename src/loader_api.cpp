@@ -3334,7 +3334,7 @@ static WINAPI __attribute__((no_stack_protector)) NTSTATUS rtl_image_nt_header_e
     if (!tt_peek_u32((const uint8_t *)base + offsetof(IMAGE_DOS_HEADER, e_lfanew), &raw_lfanew))
         return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001u : STATUS_ACCESS_VIOLATION;
     int32_t lfanew = (int32_t)raw_lfanew;
-    if (lfanew <= 0) return ST_INVALID_IMAGE;
+    if (lfanew <= 0 || (uint32_t)lfanew >= 0x10000000u) return ST_INVALID_IMAGE; /* Win11 user-mode ntdll!RtlImageNtHeaderEx 256 MiB limit */
 
     uint64_t off = (uint64_t)(uint32_t)lfanew;
     if (range_check) {

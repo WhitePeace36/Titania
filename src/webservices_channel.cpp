@@ -1668,6 +1668,26 @@ static std::u16string netpipe_win32_name(const std::string &host, const std::str
     return utf8_to_utf16(full.data(), full.size());
 }
 
+struct PipeIoStage {
+    HANDLE hPipe;
+    WsOverlapped ov;
+    DWORD done;
+    bool pending;
+    BYTE buf[1];
+};
+
+static void pipe_io_stage_cleanup(void *raw) {
+    auto *st = static_cast<PipeIoStage *>(raw);
+    if (!st) return;
+    if (st->pending) {
+        const auto &k = ws_k32();
+        if (k.CancelIoEx) k.CancelIoEx(st->hPipe, &st->ov);
+        if (k.GetOverlappedResult) k.GetOverlappedResult(st->hPipe, &st->ov, &st->done, TRUE);
+        st->pending = false;
+    }
+    tt_heap_free(st);
+}
+
 static bool pipe_wait_ov(HANDLE hPipe, WsOverlapped *ov, HANDLE opEv, HANDLE wakeEv, int64_t deadline,
                          DWORD *xfer, bool *timedOut) {
     const auto &k = ws_k32();
@@ -1683,8 +1703,7 @@ static bool pipe_wait_ov(HANDLE hPipe, WsOverlapped *ov, HANDLE opEv, HANDLE wak
     }
     if (wr == 258u /* WAIT_TIMEOUT */ && timedOut) *timedOut = true;
     if (k.CancelIoEx) k.CancelIoEx(hPipe, ov);
-    DWORD dummy = 0;
-    k.GetOverlappedResult(hPipe, ov, &dummy, TRUE);
+    k.GetOverlappedResult(hPipe, ov, xfer, TRUE);
     return false;
 }
 
@@ -1692,24 +1711,39 @@ static bool pipe_write_all(HANDLE hPipe, HANDLE wEv, HANDLE wakeEv, const BYTE *
     const auto &k = ws_k32();
     if (!hPipe || !wEv || !k.WriteFile || !k.ResetEvent || !k.WaitForMultipleObjects || !k.GetOverlappedResult)
         return false;
+    if (len == 0) return true;
+    const size_t stage_cap = std::min<size_t>(len, 65536u);
+    auto *st = static_cast<PipeIoStage *>(tt_heap_alloc(offsetof(PipeIoStage, buf) + stage_cap, false));
+    if (!st) return false;
+    st->hPipe = hPipe;
+    st->pending = false;
+    tt::UnwindUndo st_undo(st, pipe_io_stage_cleanup);
     size_t sent = 0;
+    bool res = true;
     while (sent < len) {
-        if (ws_remaining_ms(deadline) == 0) return false;
+        if (ws_remaining_ms(deadline) == 0) { res = false; break; }
         k.ResetEvent(wEv);
-        WsOverlapped ov{};
-        ov.hEvent = wEv;
-        DWORD chunk = (DWORD)std::min<size_t>(len - sent, 65536u);
-        DWORD done = 0;
-        BOOL ok = k.WriteFile(hPipe, data + sent, chunk, &done, &ov);
+        st->ov = {};
+        st->ov.hEvent = wEv;
+        st->done = 0;
+        DWORD chunk = (DWORD)std::min<size_t>(len - sent, stage_cap);
+        memcpy(st->buf, data + sent, chunk);
+        BOOL ok = k.WriteFile(hPipe, st->buf, chunk, &st->done, &st->ov);
         if (!ok) {
             DWORD err = k.GetLastError ? k.GetLastError() : 0;
-            if (err != 997u /* ERROR_IO_PENDING */) return false;
-            if (!pipe_wait_ov(hPipe, &ov, wEv, wakeEv, deadline, &done, nullptr)) return false;
+            if (err != 997u /* ERROR_IO_PENDING */) { res = false; break; }
+            st->pending = true;
+            bool wok = pipe_wait_ov(hPipe, &st->ov, wEv, wakeEv, deadline, &st->done, nullptr);
+            st->pending = false;
+            if (!wok) { res = false; break; }
         }
-        if (done == 0) return false;
+        DWORD done = st->done;
+        if (done == 0 || done > chunk) { res = false; break; }
         sent += done;
     }
-    return true;
+    st_undo.end();
+    tt_heap_free(st);
+    return res;
 }
 
 static ssize_t pipe_read_some(HANDLE hPipe, HANDLE rEv, HANDLE wakeEv, BYTE *buf, size_t maxLen, int64_t deadline) {
@@ -1717,25 +1751,52 @@ static ssize_t pipe_read_some(HANDLE hPipe, HANDLE rEv, HANDLE wakeEv, BYTE *buf
     if (!hPipe || !rEv || !k.ReadFile || !k.ResetEvent || !k.WaitForMultipleObjects || !k.GetOverlappedResult)
         return -1;
     if (ws_remaining_ms(deadline) == 0) return -2;
-    k.ResetEvent(rEv);
-    WsOverlapped ov{};
-    ov.hEvent = rEv;
     DWORD chunk = (DWORD)std::min<size_t>(maxLen, 65536u);
-    DWORD done = 0;
-    BOOL ok = k.ReadFile(hPipe, buf, chunk, &done, &ov);
+    const size_t stage_cap = chunk ? (size_t)chunk : 1u;
+    auto *st = static_cast<PipeIoStage *>(tt_heap_alloc(offsetof(PipeIoStage, buf) + stage_cap, false));
+    if (!st) return -1;
+    st->hPipe = hPipe;
+    st->pending = false;
+    tt::UnwindUndo st_undo(st, pipe_io_stage_cleanup);
+    k.ResetEvent(rEv);
+    st->ov = {};
+    st->ov.hEvent = rEv;
+    st->done = 0;
+    ssize_t ret = 0;
+    BOOL ok = k.ReadFile(hPipe, st->buf, chunk, &st->done, &st->ov);
     if (!ok) {
         DWORD err = k.GetLastError ? k.GetLastError() : 0;
-        if (err == 109u /* ERROR_BROKEN_PIPE */ || err == 38u /* ERROR_HANDLE_EOF */) return 0;
-        if (err != 997u /* ERROR_IO_PENDING */) return -1;
-        bool to = false;
-        if (!pipe_wait_ov(hPipe, &ov, rEv, wakeEv, deadline, &done, &to)) {
-            if (to) return -2;
-            DWORD gerr = k.GetLastError ? k.GetLastError() : 0;
-            if (gerr == 109u || gerr == 38u) return 0;
-            return -1;
+        if (err == 109u /* ERROR_BROKEN_PIPE */ || err == 38u /* ERROR_HANDLE_EOF */) {
+            ret = 0;
+        } else if (err != 997u /* ERROR_IO_PENDING */) {
+            ret = -1;
+        } else {
+            bool to = false;
+            st->pending = true;
+            bool rok = pipe_wait_ov(hPipe, &st->ov, rEv, wakeEv, deadline, &st->done, &to);
+            st->pending = false;
+            if (!rok) {
+                if (to) ret = -2;
+                else {
+                    DWORD gerr = k.GetLastError ? k.GetLastError() : 0;
+                    ret = (gerr == 109u || gerr == 38u) ? 0 : -1;
+                }
+            } else {
+                DWORD done = st->done;
+                if (done > chunk) done = chunk;
+                if (done) memcpy(buf, st->buf, done);
+                ret = (ssize_t)done;
+            }
         }
+    } else {
+        DWORD done = st->done;
+        if (done > chunk) done = chunk;
+        if (done) memcpy(buf, st->buf, done);
+        ret = (ssize_t)done;
     }
-    return (ssize_t)done;
+    st_undo.end();
+    tt_heap_free(st);
+    return ret;
 }
 
 struct WsNmfIo {

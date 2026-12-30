@@ -2301,7 +2301,9 @@ void init()
             tt_com_mta_usage(-1);
             return 0;
         }, ev, 0, nullptr, &err);
-    if (t) tt_handle_close(t);
+    if (t) {
+        if (tt::Ref ho = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, ho.get());
+    }
 }
 
 View *list_view(int k)

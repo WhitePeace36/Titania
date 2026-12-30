@@ -2878,21 +2878,23 @@ void tt_ws_free(tt_ws_conn *c)
     delete c;
 }
 
-static bool ws_read_exact(tt_ws_conn *c, void *p, size_t n)
+static DWORD ws_read_exact(tt_ws_conn *c, void *p, size_t n)
 {
     char *o = (char *)p;
     while (n) {
         if (c->rpos == c->rbuf.size()) {
-            c->rbuf.resize(16384); c->rpos = 0;
+            c->rbuf.clear(); c->rpos = 0;
+            if (!tt::try_vec_grow(c->rbuf, 16384)) return ERROR_NOT_ENOUGH_MEMORY;
+            c->rbuf.resize(16384);
             long k = tt_ws_recv_some(c, &c->rbuf[0], c->rbuf.size());
-            if (k <= 0) { c->rbuf.clear(); return false; }
+            if (k <= 0) { c->rbuf.clear(); return WS_ERR_CONN_; }
             c->rbuf.resize((size_t)k);
         }
         size_t k = std::min(n, c->rbuf.size() - c->rpos);
         memcpy(o, c->rbuf.data() + c->rpos, k);
         c->rpos += k; o += k; n -= k;
     }
-    return true;
+    return 0;
 }
 static char *tt_ws_build_frame(int op, bool fin, const void *p, size_t n, size_t *flen)
 {
@@ -3047,16 +3049,16 @@ DWORD tt_ws_recv_frame(tt_ws_conn *c, void *buf, DWORD len, DWORD *got, DWORD *t
     auto bad = [c] { return c->proto_err = WS_ERR_PROTO_; };
     while (!c->frame_left) {
         BYTE h[2];
-        if (!ws_read_exact(c, h, 2)) return WS_ERR_CONN_;
+        if (DWORD re = ws_read_exact(c, h, 2)) return re;
         int op = h[0] & 15; bool fin = h[0] & 0x80;
         if ((h[0] & 0x70) || (h[1] & 0x80)) return bad();
         uint64_t n = h[1] & 127;
-        if (n == 126) { BYTE e[2]; if (!ws_read_exact(c, e, 2)) return WS_ERR_CONN_; n = (uint64_t)e[0] << 8 | e[1]; }
-        else if (n == 127) { BYTE e[8]; if (!ws_read_exact(c, e, 8)) return WS_ERR_CONN_; if (e[0] & 0x80) return bad(); n = 0; for (BYTE ch : e) n = n << 8 | ch; }
+        if (n == 126) { BYTE e[2]; if (DWORD re = ws_read_exact(c, e, 2)) return re; n = (uint64_t)e[0] << 8 | e[1]; }
+        else if (n == 127) { BYTE e[8]; if (DWORD re = ws_read_exact(c, e, 8)) return re; if (e[0] & 0x80) return bad(); n = 0; for (BYTE ch : e) n = n << 8 | ch; }
         if (op >= 8) {
             if (n > 125 || !fin) return bad();
             BYTE pl[125];
-            if (!ws_read_exact(c, pl, (size_t)n)) return WS_ERR_CONN_;
+            if (DWORD re = ws_read_exact(c, pl, (size_t)n)) return re;
             if (op == WS_OP_PING_) { if (c->state.load() == WS_ST_OPEN_ || !c->close_received) ws_send_frame_(c, WS_OP_PONG_, true, pl, (size_t)n); continue; }
             if (op == WS_OP_PONG_) continue;
             if (op != WS_OP_CLOSE_) return bad();
@@ -3085,7 +3087,7 @@ DWORD tt_ws_recv_frame(tt_ws_conn *c, void *buf, DWORD len, DWORD *got, DWORD *t
             DWORD off = 0;
             while (off < k) {
                 DWORD n = std::min<DWORD>(k - off, (DWORD)sizeof chunk);
-                if (!ws_read_exact(c, chunk, n)) return WS_ERR_CONN_;
+                if (DWORD re = ws_read_exact(c, chunk, n)) return re;
                 c->frame_left -= n;
                 if (!tt_poke_copy((BYTE *)buf + off, chunk, n)) {
                     if (c->frame_fin && !c->frame_left) c->msg_op = 0;
@@ -3094,7 +3096,7 @@ DWORD tt_ws_recv_frame(tt_ws_conn *c, void *buf, DWORD len, DWORD *got, DWORD *t
                 off += n;
             }
         } else {
-            if (!ws_read_exact(c, buf, k)) return WS_ERR_CONN_;
+            if (DWORD re = ws_read_exact(c, buf, k)) return re;
             c->frame_left -= k;
         }
     }
@@ -3798,7 +3800,7 @@ static bool cb_spawn_pool_thread(void)
     DWORD err = 0;
     HANDLE t = tt_thread_create_internal(0, cb_worker_main, nullptr, 0, nullptr, &err);
     if (!t) return false;
-    tt_handle_close(t);
+    if (tt::Ref ho = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, ho.get());
     return true;
 }
 

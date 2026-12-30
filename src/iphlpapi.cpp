@@ -1505,7 +1505,10 @@ void *monitor_ho_thread(void *)
         if (!tt_process_is_terminating()) {
             DWORD err;
             HANDLE th = tt_thread_create_internal(64 << 10, monitor, ms, 0, nullptr, &err);
-            if (th) { tt_handle_close(th); ok = true; }
+            if (th) {
+                if (tt::Ref ho = tt::handle(th, TT_OBJ_THREAD)) tt_handle_close_if(th, ho.get());
+                ok = true;
+            }
         }
         if (!ok) {
             if (ms->fd >= 0) close(ms->fd);
@@ -1741,48 +1744,53 @@ void start_monitor()
     tt::KeepErrno keep_errno;
     drain_retired_note();
     ensure_monitor_handover();
-    struct unstoppable { bool on = false; ~unstoppable() { if (on) tt_nosuspend_leave(); } } starting;
+    HANDLE th = nullptr;
+    tt::Ref ho;
     {
-        tt::ScopedLock l(note_lock);
-        while (monitor_state == 1 && !tt_process_only_exiter()) tt_cond_wait_look(&note_cond, &note_lock);
-        if (monitor_state == 2 || tt_process_only_exiter()) return;
-        monitor_state = 1;
-        starting.on = true;   /* (bug: a caller terminated before it started the monitor left all later ones waiting for it) */
-        tt_nosuspend_enter();
+        struct unstoppable { bool on = false; ~unstoppable() { if (on) tt_nosuspend_leave(); } } starting;
+        {
+            tt::ScopedLock l(note_lock);
+            while (monitor_state == 1 && !tt_process_only_exiter()) tt_cond_wait_look(&note_cond, &note_lock);
+            if (monitor_state == 2 || tt_process_only_exiter()) return;
+            monitor_state = 1;
+            starting.on = true;   /* (bug: a caller terminated before it started the monitor left all later ones waiting for it) */
+            tt_nosuspend_enter();
+        }
+        /* On the caller's thread: a change after the caller returns is in the socket's queue, whenever the thread gets to run
+         * (bug: the thread did this, so a change before it was never reported). Nothing waits for the thread: the caller may
+         * hold the loader lock, which a new thread needs. */
+        monitor_start *ms = new (std::nothrow) monitor_start{ socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE), {}, {}, {} };
+        if (!ms) {
+            tt::ScopedLock l(note_lock);
+            monitor_state = 0;
+            pthread_cond_broadcast(&note_cond);
+            return;
+        }
+        sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
+        sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
+        bool bound = ms->fd >= 0 && !bind(ms->fd, (sockaddr *)&sa, sizeof sa);
+        if (bound) {
+            ifc_cache_invalidate();      /* not a snapshot from before the bind */
+            ms->list = interfaces();     /* after bind: no change is lost between the two */
+            for (const ifc &i : ms->list) ms->state[i.index] = i.flags & (IFF_UP | IFF_RUNNING);
+            known_addrs(ms->list, ms->known);
+        }
+        DWORD err;   /* (not CreateThread: it calls a program's hook on ntdll!NtCreateThreadEx, which must not run in here) */
+        th = bound ? tt_thread_create_internal(64 << 10, monitor, ms, 0, nullptr, &err) : NULL;
+        if (th) {
+            ho = tt::handle(th, TT_OBJ_THREAD);
+            tt::ScopedLock l(note_lock);
+            if (monitor_state == 1) monitor_state = 2;   /* (0: ended already, no successor) */
+            pthread_cond_broadcast(&note_cond);
+        } else {
+            if (ms->fd >= 0) close(ms->fd);
+            delete ms;
+            tt::ScopedLock l(note_lock);
+            monitor_state = 0;   /* (no socket, or the handle table full: no thread started) the next call tries again */
+            pthread_cond_broadcast(&note_cond);
+        }
     }
-    /* On the caller's thread: a change after the caller returns is in the socket's queue, whenever the thread gets to run
-     * (bug: the thread did this, so a change before it was never reported). Nothing waits for the thread: the caller may
-     * hold the loader lock, which a new thread needs. */
-    monitor_start *ms = new (std::nothrow) monitor_start{ socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE), {}, {}, {} };
-    if (!ms) {
-        tt::ScopedLock l(note_lock);
-        monitor_state = 0;
-        pthread_cond_broadcast(&note_cond);
-        return;
-    }
-    sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
-    sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
-    bool bound = ms->fd >= 0 && !bind(ms->fd, (sockaddr *)&sa, sizeof sa);
-    if (bound) {
-        ifc_cache_invalidate();      /* not a snapshot from before the bind */
-        ms->list = interfaces();     /* after bind: no change is lost between the two */
-        for (const ifc &i : ms->list) ms->state[i.index] = i.flags & (IFF_UP | IFF_RUNNING);
-        known_addrs(ms->list, ms->known);
-    }
-    DWORD err;   /* (not CreateThread: it calls a program's hook on ntdll!NtCreateThreadEx, which must not run in here) */
-    HANDLE th = bound ? tt_thread_create_internal(64 << 10, monitor, ms, 0, nullptr, &err) : NULL;
-    if (th) {
-        tt_handle_close(th);
-        tt::ScopedLock l(note_lock);
-        if (monitor_state == 1) monitor_state = 2;   /* (0: ended already, no successor) */
-        pthread_cond_broadcast(&note_cond);
-    } else {
-        if (ms->fd >= 0) close(ms->fd);
-        delete ms;
-        tt::ScopedLock l(note_lock);
-        monitor_state = 0;   /* (no socket, or the handle table full: no thread started) the next call tries again */
-        pthread_cond_broadcast(&note_cond);
-    }
+    if (th && ho) tt_handle_close_if(th, ho.get());
 }
 HANDLE notify_handle()   /* the handle NotifyAddrChange hands out: a manual-reset event nobody signals */
 {

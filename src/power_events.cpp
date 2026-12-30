@@ -135,20 +135,26 @@ WINAPI DWORD tell(void *)
 }
 uint32_t queue(ULONG pbt, uint32_t only, const uint8_t *guid)
 {
-    tt::NoSuspend region;
     Event ev = { pbt, 0, only, {} };
     if (guid) memcpy(ev.guid, guid, 16);
+    HANDLE t = nullptr;
+    tt::Ref ho;
     {
-        tt::ScopedLock l(lock);
-        if (!tt::try_vec_grow(events, events.size() + 1u)) return 0;
-        ev.number = ++last_number;
-        events.push_back(ev);
-        if (teller_on) return ev.number;
-        teller_on = true;
+        tt::NoSuspend region;
+        {
+            tt::ScopedLock l(lock);
+            if (!tt::try_vec_grow(events, events.size() + 1u)) return 0;
+            ev.number = ++last_number;
+            events.push_back(ev);
+            if (teller_on) return ev.number;
+            teller_on = true;
+        }
+        DWORD err;
+        t = tt_thread_create_internal(64 << 10, tell, nullptr, 0, nullptr, &err);
+        if (t) ho = tt::handle(t, TT_OBJ_THREAD);
+        else { tt::ScopedLock l(lock); teller_on = false; }   /* (the next event tells this one too) */
     }
-    DWORD err;
-    if (HANDLE t = tt_thread_create_internal(64 << 10, tell, nullptr, 0, nullptr, &err)) tt_handle_close(t);
-    else { tt::ScopedLock l(lock); teller_on = false; }   /* (the next event tells this one too) */
+    if (t && ho) tt_handle_close_if(t, ho.get());
     return ev.number;
 }
 bool is_supply(const void *guid) { return !memcmp(guid, ACDC, 16) || !memcmp(guid, LEVEL, 16); }

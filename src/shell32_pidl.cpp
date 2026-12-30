@@ -613,35 +613,8 @@ static const GUID IID_ITransferSource_s32 = { 0x00adb003, 0xbde9, 0x45c6, { 0x8e
 static const GUID IID_ITransferDestination_s32 = { 0x48addd32, 0x3ca5, 0x4124, { 0xab, 0xe3, 0xb5, 0xa7, 0x25, 0x31, 0xb2, 0x07 } };
 
 class TransferStub_s32 final : public ITransferSource_s32, public ITransferDestination_s32 {
-    struct SinkBox {
-        LONG refs = 1;
-        ITransferAdviseSink *ptr;
-        explicit SinkBox(ITransferAdviseSink *p) : ptr(p) {}
-        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
-        void unpin()
-        {
-            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                ITransferAdviseSink *p = ptr;
-                delete this;
-                tt::com_release_safe(p);
-            }
-        }
-    };
-
-    struct UnkBox {
-        LONG refs = 1;
-        tt::IUnknown *ptr;
-        explicit UnkBox(tt::IUnknown *p) : ptr(p) {}
-        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
-        void unpin()
-        {
-            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                tt::IUnknown *p = ptr;
-                delete this;
-                tt::com_release_safe(p);
-            }
-        }
-    };
+    using SinkBox = tt::ComBoxNode<ITransferAdviseSink>;
+    using UnkBox = tt::ComBoxNode<tt::IUnknown>;
 
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -654,6 +627,9 @@ class TransferStub_s32 final : public ITransferSource_s32, public ITransferDesti
     {
         std::vector<SinkBox *> out;
         tt::ScopedLock lk(mu_);
+        size_t n = 0;
+        for (auto &kv : sinks_) if (kv.second) n++;
+        if (!n || !tt::try_vec_grow(out, n)) return out;
         for (auto &kv : sinks_) {
             if (kv.second) { kv.second->pin(); out.push_back(kv.second); }
         }
@@ -727,10 +703,31 @@ class TransferStub_s32 final : public ITransferSource_s32, public ITransferDesti
         return e ? (HRESULT)(0x80070000u | (e & 0xFFFFu)) : E_FAIL;
     }
 
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TransferStub_s32 *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && (!self->sinks_.empty() || self->props_)) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->sinks_.empty()) {
+                SinkBox *b = self->sinks_.back().second;
+                self->sinks_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->unpin();
+            }
+            if (self->props_) {
+                UnkBox *u = self->props_;
+                self->props_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                u->unpin();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+
     ~TransferStub_s32()
     {
-        for (auto &kv : sinks_) if (kv.second) kv.second->unpin();
-        if (props_) props_->unpin();
         pthread_mutex_destroy(&mu_);
     }
 public:
@@ -760,7 +757,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) destroy(this);
         return (ULONG)r;
     }
     using SelfPin = tt::SelfPin<TransferStub_s32>;
@@ -782,14 +779,20 @@ public:
             tt::com_release_safe(sink);
             return E_INVALIDARG;
         }
-        SinkBox *box = new (std::nothrow) SinkBox(sink);
-        if (!box) { tt::com_release_safe(sink); return E_OUTOFMEMORY; }
+        SinkBox *box = SinkBox::adopt(sink);
+        if (!box) return E_OUTOFMEMORY;
         DWORD c = 0;
+        bool oom = false;
         {
             tt::ScopedLock lk(mu_);
-            c = next_cookie_++;
-            sinks_.push_back({ c, box });
+            if (!tt::try_vec_grow(sinks_, sinks_.size() + 1)) {
+                oom = true;
+            } else {
+                c = next_cookie_++;
+                sinks_.push_back({ c, box });
+            }
         }
+        if (oom) { box->unpin(); return E_OUTOFMEMORY; }
         if (!tt_mem_writable(pdwCookie, sizeof(*pdwCookie)) || !tt_probe_poke_copy(pdwCookie, &c, sizeof(c))) {
             SinkBox *drop = nullptr;
             {
@@ -830,10 +833,8 @@ public:
         SelfPin pin(this);
         UnkBox *nbox = nullptr;
         if (pproparray) {
-            tt::IUnknown *next = static_cast<tt::IUnknown *>(pproparray);
-            { tt::AppCall app; next->AddRef(); }
-            nbox = new (std::nothrow) UnkBox(next);
-            if (!nbox) { tt::com_release_safe(next); return E_OUTOFMEMORY; }
+            nbox = UnkBox::retain(static_cast<tt::IUnknown *>(pproparray));
+            if (!nbox) return E_OUTOFMEMORY;
         }
         UnkBox *old = nullptr;
         {
@@ -993,21 +994,19 @@ public:
         *p = nullptr;
         if (!psiSource || !tt_probe_com_iface(psiSource, 6, true)) return E_INVALIDARG;
         SelfPin pin(this);
-        UnkBox *pr = nullptr;
+        tt::ComBoxPin<tt::IUnknown> pr;
         {
             tt::ScopedLock lk(mu_);
-            pr = props_;
-            if (pr) pr->pin();
+            if (props_) { props_->pin(); pr.set(props_); }
         }
         GUID iid_ps = IID_IPropertyStore_s32;
         GUID iid_si2 = IID_IShellItem2_s32;
         GUID iid_si = IID_IShellItem_s32;
         if (pr) {
             tt::CallRefs refs;
-            refs.hold(pr, [](void *x) { static_cast<UnkBox *>(x)->unpin(); });
             IPropertyStore_s32 *src_ps = nullptr;
             HRESULT qhr = E_NOINTERFACE;
-            if (tt_probe_com_iface(pr->ptr, 3, true)) { tt::AppCall app; qhr = pr->ptr->QueryInterface(iid_ps, (void **)&src_ps); }
+            if (tt_probe_com_iface(pr.get(), 3, true)) { tt::AppCall app; qhr = pr->QueryInterface(iid_ps, (void **)&src_ps); }
             if (qhr >= 0 && src_ps) {
                 refs.hold(src_ps, rel_com_safe);
                 if (tt_probe_com_iface(src_ps, 8, true)) {
@@ -1091,14 +1090,9 @@ public:
         if (!ss) return;
         tt::UnwindUndo undo_ss(ss, drop_sink_vec);
         while (!ss->empty()) {
-            SinkBox *b = ss->back();
+            tt::ComBoxPin<ITransferAdviseSink> b(ss->back());
             ss->pop_back();
-            {
-                tt::UnwindUndo undo_b(b, [](void *x) { if (!tt_unwind_ending) static_cast<SinkBox *>(x)->unpin(); });
-                if (tt_probe_com_iface(b->ptr, 5, true)) { tt::AppCall app; b->ptr->UpdateTransferState(state); }
-                undo_b.end();
-            }
-            b->unpin();
+            if (b && tt_probe_com_iface(b.get(), 5, true)) { tt::AppCall app; b->UpdateTransferState(state); }
         }
         undo_ss.end();
         delete ss;
