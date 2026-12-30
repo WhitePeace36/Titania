@@ -5172,10 +5172,16 @@ static bool serialize_tls_params(const std::vector<cred_tls_param> &params, std:
     };
     auto push_u16 = [&](uint16_t v) -> bool { uint8_t b[2]; wr_le16(b, v); return push_bytes(b, 2); };
     auto push_u32 = [&](uint32_t v) -> bool { uint8_t b[4]; wr_le32(b, v); return push_bytes(b, 4); };
+    if constexpr (sizeof(size_t) > 4) {
+        if (params.size() > (size_t)UINT32_MAX) return false;
+    }
     if (!push_u32((uint32_t)params.size())) return false;
     for (const auto &tp : params) {
         uint8_t lf = (tp.limits.no_aes ? 1u : 0u) | (tp.limits.no_gcm ? 2u : 0u) |
                      (tp.limits.no_cbc ? 4u : 0u) | (tp.limits.no_chacha ? 8u : 0u);
+        if constexpr (sizeof(size_t) > 4) {
+            if (tp.alpn_ids.size() > (size_t)UINT32_MAX) return false;
+        }
         if (!push_u32(tp.disabled_protocols) || !push_u32(tp.flags) ||
             !push_u32(tp.limits.min_bits) || !push_u32(tp.limits.max_bits) ||
             !push_bytes(&lf, 1) || !push_u32((uint32_t)tp.alpn_ids.size()))
@@ -5196,14 +5202,14 @@ static bool deserialize_tls_params(const uint8_t *p, size_t len, std::vector<cre
     auto rd32 = [&](uint32_t &v) -> bool { if (len - off < 4) return false; v = rd_le32(p + off); off += 4; return true; };
     auto rd16 = [&](uint16_t &v) -> bool { if (len - off < 2) return false; v = rd_le16(p + off); off += 2; return true; };
     uint32_t count = 0;
-    if (!rd32(count) || count > 64u) return false;
-    out.reserve(count);
+    if (!rd32(count) || (size_t)count > (len - off) / 21u) return false;
+    if (count && !tt::try_vec_grow(out, (size_t)count)) return false;
     for (uint32_t i = 0; i < count; i++) {
         cred_tls_param tp{};
         uint32_t dp = 0, fl = 0, mn = 0, mx = 0, ac = 0;
         if (!rd32(dp) || !rd32(fl) || !rd32(mn) || !rd32(mx) || len - off < 1) return false;
         uint8_t lf = p[off++];
-        if (!rd32(ac) || ac > 64u) return false;
+        if (!rd32(ac) || (size_t)ac > (len - off) / 2u) return false;
         tp.disabled_protocols = dp;
         tp.flags = fl;
         tp.limits.min_bits = mn;
@@ -5212,9 +5218,11 @@ static bool deserialize_tls_params(const uint8_t *p, size_t len, std::vector<cre
         tp.limits.no_gcm = (lf & 2u) != 0;
         tp.limits.no_cbc = (lf & 4u) != 0;
         tp.limits.no_chacha = (lf & 8u) != 0;
+        if (ac && !tt::try_vec_grow(tp.alpn_ids, (size_t)ac)) return false;
         for (uint32_t a = 0; a < ac; a++) {
             uint16_t al = 0;
             if (!rd16(al) || al > 255u || len - off < al) return false;
+            if (al > 15u && !tt::try_alloc_probe((size_t)al + 64u)) return false;
             tp.alpn_ids.emplace_back((const char *)(p + off), al);
             off += al;
         }

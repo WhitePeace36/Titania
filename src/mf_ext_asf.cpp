@@ -2807,15 +2807,26 @@ public:
         Out o;
         for (Index &ix : idx_) {
             if (!ix.generate) continue;
+            if (!ix.interval) return E_INVALIDARG;
             QWORD last = play_;
             for (auto &k : ix.keys) if (k.time > last) last = k.time;
-            if (last / ix.interval >= (1u << 20)) return E_OUTOFMEMORY;
-            QWORD count = last / ix.interval + 1;
+            QWORD q = last / ix.interval;
+            if (q >= (QWORD)UINT32_MAX || q + 1 > (QWORD)SIZE_MAX) return E_OUTOFMEMORY;
+            size_t count = (size_t)(q + 1);
+            size_t obj_bytes = 0, out_need = 0;
+            if (!tt::checked_mul(count, (size_t)6u, &obj_bytes) ||
+                !tt::checked_add(obj_bytes, (size_t)56u, &obj_bytes) ||
+                !tt::checked_add(o.v.size(), obj_bytes, &out_need))
+                return E_OUTOFMEMORY;
             ix.entries.clear();
+            if (!tt::try_vec_grow(ix.entries, count) || !tt::try_vec_grow(o.v, out_need)) {
+                std::vector<std::pair<uint32_t, uint16_t>>().swap(ix.entries);
+                return E_OUTOFMEMORY;
+            }
             size_t k = 0;
             uint32_t pkt = ix.keys.empty() ? 0 : ix.keys[0].pkt;
-            for (QWORD i = 0; i < count; i++) {   /* the last key frame at or before each interval mark */
-                while (k < ix.keys.size() && ix.keys[k].time <= i * ix.interval) pkt = ix.keys[k++].pkt;
+            for (size_t i = 0; i < count; i++) {   /* the last key frame at or before each interval mark */
+                while (k < ix.keys.size() && ix.keys[k].time <= (QWORD)i * ix.interval) pkt = ix.keys[k++].pkt;
                 ix.entries.emplace_back(pkt, 1);
             }
             size_t at = o.begin_object(ASF_Simple_Index_Object);

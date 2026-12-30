@@ -462,20 +462,6 @@ static bool find_entry_ci(int dir_fd, const std::string &want, std::string &actu
     return found;
 }
 
-static inline int open_eintr(const char *path, int flags, mode_t mode = 0)
-{
-    int fd;
-    do { fd = open(path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
-    return fd;
-}
-
-static inline int openat_eintr(int dirfd, const char *path, int flags, mode_t mode = 0)
-{
-    int fd;
-    do { fd = openat(dirfd, path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
-    return fd;
-}
-
 /* Open or create a direct child directory inside parent_fd with O_NOFOLLOW (never follows symlinks,
  * reuses case-insensitively matched directory on ext4 to avoid case duplicates). */
 static int ensure_child_dir_ci(int parent_fd, const std::string &want, std::string &actual_name, bool &created)
@@ -485,7 +471,7 @@ static int ensure_child_dir_ci(int parent_fd, const std::string &want, std::stri
 
     std::string existing;
     if (find_entry_ci(parent_fd, want, existing)) {
-        int fd = openat_eintr(parent_fd, existing.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int fd = tt_openat_eintr(parent_fd, existing.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (fd >= 0) {
             actual_name = existing;
             return fd;
@@ -494,7 +480,7 @@ static int ensure_child_dir_ci(int parent_fd, const std::string &want, std::stri
     }
 
     if (mkdirat(parent_fd, want.c_str(), 0755) == 0) {
-        int fd = openat_eintr(parent_fd, want.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int fd = tt_openat_eintr(parent_fd, want.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (fd >= 0) {
             actual_name = want;
             created = true;
@@ -505,7 +491,7 @@ static int ensure_child_dir_ci(int parent_fd, const std::string &want, std::stri
     }
     if (errno == EEXIST) {
         if (find_entry_ci(parent_fd, want, existing)) {
-            int fd = openat_eintr(parent_fd, existing.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            int fd = tt_openat_eintr(parent_fd, existing.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (fd >= 0) {
                 actual_name = existing;
                 return fd;
@@ -542,15 +528,15 @@ static bool mkdir_p_unix(const std::string &path)
     size_t dc = path.find("/drive_c/");
     if (dc != std::string::npos) {
         std::string anchor = path.substr(0, dc + 8);
-        dirfd = open_eintr(anchor.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        dirfd = tt_open_eintr(anchor.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (dirfd < 0) return false;
         pos = dc + 9;
     } else if (path[0] == '/') {
-        dirfd = open_eintr("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        dirfd = tt_open_eintr("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (dirfd < 0) return false;
         pos = 1;
     } else {
-        dirfd = open_eintr(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        dirfd = tt_open_eintr(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (dirfd < 0) return false;
     }
     while (pos < path.size()) {
@@ -561,11 +547,11 @@ static bool mkdir_p_unix(const std::string &path)
         pos = (slash == std::string::npos) ? path.size() : slash + 1;
         if (comp.empty() || comp == ".") continue;
         if (comp == "..") { close(dirfd); return false; }
-        int next = openat_eintr(dirfd, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int next = tt_openat_eintr(dirfd, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (next < 0) {
             if (errno != ENOENT) { close(dirfd); return false; }
             if (mkdirat(dirfd, comp.c_str(), 0755) != 0 && errno != EEXIST) { close(dirfd); return false; }
-            next = openat_eintr(dirfd, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            next = tt_openat_eintr(dirfd, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (next < 0) { close(dirfd); return false; }
         }
         close(dirfd);
@@ -578,7 +564,7 @@ static bool mkdir_p_unix(const std::string &path)
 static int openat_dir_ci_nofollow(int parent_fd, const char *name)
 {
     if (parent_fd < 0 || !name || !*name) return -1;
-    int fd = openat_eintr(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = tt_openat_eintr(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd >= 0 || errno != ENOENT) return fd;
     int dup_fd = fcntl(parent_fd, F_DUPFD_CLOEXEC, 0);
     if (dup_fd < 0) return -1;
@@ -594,7 +580,7 @@ static int openat_dir_ci_nofollow(int parent_fd, const char *name)
     }
     closedir(d);
     if (matched.empty()) return -1;
-    return openat_eintr(parent_fd, matched.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    return tt_openat_eintr(parent_fd, matched.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
 /* ------------------------------------------------------------------ path helpers */
@@ -2997,7 +2983,7 @@ static HRESULT parse_clr_assembly_file(const std::string &unix_path, ParsedAssem
 static bool copy_fd_to_temp_in_dir(int in_fd, int dst_dir_fd, const std::string &tmp_name)
 {
     if (lseek(in_fd, 0, SEEK_SET) < 0) return false;
-    int out_fd = openat_eintr(dst_dir_fd, tmp_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int out_fd = tt_openat_eintr(dst_dir_fd, tmp_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (out_fd < 0) return false;
 
     uint8_t buf[2048];
@@ -3491,9 +3477,7 @@ public:
         if (sz > (uint64_t)INT64_MAX) return E_INVALIDARG;
         tt::ScopedLock l(lock_);
         if (!box_ || box_->fd < 0) return E_FAIL;
-        int r;
-        do { r = ftruncate(box_->fd, (off_t)sz); } while (r < 0 && errno == EINTR);
-        return r == 0 ? S_OK : E_FAIL;
+        return tt_ftruncate_eintr(box_->fd, (off_t)sz) == 0 ? S_OK : E_FAIL;
     }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) override
     {
@@ -3665,7 +3649,7 @@ public:
                 free(unix_dir);
             }
             std::string file_unix = stage_dir_unix_ + "/" + name_u8;
-            fd = open_eintr(file_unix.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+            fd = tt_open_eintr(file_unix.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
             if (fd < 0) return E_FAIL;
             if (!tt::try_vec_grow(staged_files_unix_, staged_files_unix_.size() + 1)) {
                 close(fd);
@@ -3805,11 +3789,11 @@ static bool delete_gac_entry_files(const std::u16string &gac_path_u16)
                 std::string gac_dir = ver_dir.substr(0, s3);
                 std::string asm_name = ver_dir.substr(s3 + 1, s2 - s3 - 1);
                 std::string ver_name = ver_dir.substr(s2 + 1);
-                int gac_fd = open_eintr(gac_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                int gac_fd = tt_open_eintr(gac_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                 if (gac_fd >= 0) {
-                    int asm_fd = openat_eintr(gac_fd, asm_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                    int asm_fd = tt_openat_eintr(gac_fd, asm_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                     if (asm_fd >= 0) {
-                        int ver_fd = openat_eintr(asm_fd, ver_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                        int ver_fd = tt_openat_eintr(asm_fd, ver_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                         if (ver_fd >= 0) {
                             if (unlinkat(ver_fd, leaf.c_str(), 0) == 0) {
                                 deleted = true;
@@ -4166,7 +4150,7 @@ public:
             pthread_mutex_unlock(&g_fusion_lock);
             return E_FAIL;
         }
-        int gac_root_fd = open_eintr(gac_root_unix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int gac_root_fd = tt_open_eintr(gac_root_unix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         free(gac_root_unix);
         if (gac_root_fd < 0) {
             close(main_src_fd);
@@ -4246,7 +4230,7 @@ public:
                     return S_OK;
                 /* REFRESH (without FORCE_REFRESH): skip if target is byte-identical. */
                 if (dwFlags == IASSEMBLYCACHE_INSTALL_FLAG_REFRESH_) {
-                    int dst_fd = openat_eintr(ver_dir_fd, exist_ci.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                    int dst_fd = tt_openat_eintr(ver_dir_fd, exist_ci.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
                     if (dst_fd >= 0) {
                         struct stat dst_fd_st{};
                         bool same = fstat(dst_fd, &dst_fd_st) == 0 && S_ISREG(dst_fd_st.st_mode) && files_equal_fd(in_fd, dst_fd);
@@ -4270,7 +4254,7 @@ public:
         main_src_fd = -1;
 
         if (hr_ok(fail_hr) && !meta.external_files.empty()) {
-            int src_dir_fd = open_eintr(src_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            int src_dir_fd = tt_open_eintr(src_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (src_dir_fd < 0) {
                 fail_hr = HR_FILE_NOT_FOUND;
             } else {
@@ -4290,7 +4274,7 @@ public:
                         break;
                     }
                     /* Open strictly inside src_dir_fd with O_NOFOLLOW to prevent symlink escape. */
-                    int ext_fd = openat_eintr(src_dir_fd, actual_ext.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                    int ext_fd = tt_openat_eintr(src_dir_fd, actual_ext.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
                     if (ext_fd < 0) {
                         fail_hr = (errno == ELOOP) ? FUSION_E_INVALID_NAME_ : HR_FILE_NOT_FOUND;
                         break;
@@ -4455,7 +4439,7 @@ static WINAPI HRESULT tt_ClearDownloadCache(void)
         return S_OK;
     char *u_base = tt_win_to_unix(base.c_str());
     if (!u_base) return S_OK;
-    int base_fd = open_eintr(u_base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int base_fd = tt_open_eintr(u_base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     free(u_base);
     if (base_fd < 0) return S_OK;
     int asm_fd = openat_dir_ci_nofollow(base_fd, "assembly");

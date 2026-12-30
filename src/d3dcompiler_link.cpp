@@ -3052,7 +3052,7 @@ static bool translate_shex_to_hlsl_func(const std::string &mangled_name, const F
     dw.resize(total_dw);
     memcpy(dw.data(), sh_buf.data(), dw_bytes);
 
-    if (call.params.size() > 64u || fn->params.size() > 64u) {
+    if ((uint64_t)call.params.size() >= (uint64_t)UINT32_MAX || (uint64_t)fn->params.size() >= (uint64_t)UINT32_MAX) {
         err = "error: library function parameter count out of range\n";
         return false;
     }
@@ -3060,17 +3060,17 @@ static bool translate_shex_to_hlsl_func(const std::string &mangled_name, const F
     auto param_reg = [](UINT r, uint32_t def) -> uint32_t { return (r == 0xFFFFFFFFu) ? def : r; };
     for (size_t i = 0; i < fn->params.size(); i++) {
         uint32_t ir = param_reg(fn->params[i].desc.FirstInRegister, (uint32_t)i);
-        if (ir >= 64u) { err = "error: library input register out of range\n"; return false; }
+        if (ir == UINT32_MAX) { err = "error: library input register out of range\n"; return false; }
         if (ir + 1u > max_in) max_in = ir + 1u;
         if (fn->params[i].desc.Flags & 2u /* OUT */) {
             uint32_t or_ = param_reg(fn->params[i].desc.FirstOutRegister, (uint32_t)i);
-            if (or_ >= 64u) { err = "error: library output register out of range\n"; return false; }
+            if (or_ == UINT32_MAX) { err = "error: library output register out of range\n"; return false; }
             if (or_ + 1u > max_out) max_out = or_ + 1u;
         }
     }
     uint32_t ret_reg = fn->has_return ? param_reg(fn->ret_param.desc.FirstOutRegister, 0u) : 0u;
     if (fn->has_return) {
-        if (ret_reg >= 64u) { err = "error: library return register out of range\n"; return false; }
+        if (ret_reg == UINT32_MAX) { err = "error: library return register out of range\n"; return false; }
         if (ret_reg + 1u > max_out) max_out = ret_reg + 1u;
     }
 
@@ -3161,8 +3161,8 @@ static bool translate_shex_to_hlsl_func(const std::string &mangled_name, const F
             else p++;
         }
         if (o.type == 0) { if (o.reg >= 4096u) return false; if (o.reg + 1u > max_tmp) max_tmp = o.reg + 1u; }
-        if (o.type == 1) { if (o.reg >= 64u) return false; if (o.reg + 1u > max_in) max_in = o.reg + 1u; }
-        if (o.type == 2) { if (o.reg >= 64u) return false; if (o.reg + 1u > max_out) max_out = o.reg + 1u; }
+        if (o.type == 1) { if (o.reg == UINT32_MAX) return false; if (o.reg + 1u > max_in) max_in = o.reg + 1u; }
+        if (o.type == 2) { if (o.reg == UINT32_MAX) return false; if (o.reg + 1u > max_out) max_out = o.reg + 1u; }
         if (o.type == 8) { if (o.reg >= 14u || o.cb_idx >= 4096u) return false; if (cb_sizes[o.reg] < o.cb_idx + 1u) cb_sizes[o.reg] = o.cb_idx + 1u; }
         return true;
     };

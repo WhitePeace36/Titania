@@ -39,12 +39,6 @@
 
 namespace msi {
 
-static inline void ftruncate_eintr(int fd, off_t len)
-{
-    int rc;
-    do { rc = ftruncate(fd, len); } while (rc < 0 && errno == EINTR);
-}
-
 __thread Journal *journal;
 static __thread Package *replaying;          /* whose log an undo step's failure goes to */
 
@@ -485,7 +479,7 @@ static void note(int list, const std::string &b, const ustr &win)
     if (list < 0) return;
     const std::string t = b + " " + u8(win) + "\r\n";
     const off_t end = lseek(list, 0, SEEK_END);
-    if (end >= 0 && !tt_write_all_fd(list, t.data(), t.size())) ftruncate_eintr(list, end);
+    if (end >= 0 && !tt_write_all_fd(list, t.data(), t.size())) (void)tt_ftruncate_eintr(list, end);
 }
 
 static __thread bool refused;
@@ -598,7 +592,7 @@ static void meta_record(Journal *j, uint8_t tag, const std::vector<uint8_t> &pay
         (!tt_write_all_fd(fd, hdr, sizeof hdr) ||
          (!payload.empty() && !tt_write_all_fd(fd, payload.data(), payload.size())) ||
          !tt_write_all_fd(fd, trl, sizeof trl)))
-        ftruncate_eintr(fd, end);
+        (void)tt_ftruncate_eintr(fd, end);
 }
 
 void rb_note_registered(Journal *j)

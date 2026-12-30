@@ -1345,7 +1345,7 @@ bool read_file(const WCHAR *file, bytes *out)
     int fd = tt_open_regular_ro(p, &st);
     free(p);
     if (fd < 0) return false;
-    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)INT32_MAX || (uint64_t)st.st_size > SIZE_MAX) {
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)UINT32_MAX || (uint64_t)st.st_size > SIZE_MAX) {
         close(fd);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
@@ -1357,7 +1357,13 @@ bool read_file(const WCHAR *file, bytes *out)
         ssize_t r = tt_read_some_fd(fd, buf, sizeof buf);
         if (r < 0) { close(fd); out->clear(); return false; }
         if (r == 0) break;
-        if ((uint64_t)out->size() + (uint64_t)r > (uint64_t)INT32_MAX || !room(*out, (size_t)r)) {
+        if ((uint64_t)out->size() + (uint64_t)r > (uint64_t)UINT32_MAX) {
+            close(fd);
+            out->clear();
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
+        if (!room(*out, (size_t)r)) {
             close(fd);
             out->clear();
             return false;

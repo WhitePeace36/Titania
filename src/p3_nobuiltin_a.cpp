@@ -963,12 +963,17 @@ static WINAPI void *tt_WdsUnpackCollection(const void *pData)
         return true;
     };
     DWORD magic = 0, count = 0;
-    if (!read_u32(&magic) || magic != 0x43534457u || !read_u32(&count) || count > 65536u) {
+    if (!read_u32(&magic) || magic != 0x43534457u || !read_u32(&count) || (size_t)count > (raw.size() - pos) / 16u) {
         tt_set_last_error(kErrInvalidParameter);
         return nullptr;
     }
     auto *c = new (std::nothrow) WdsCollection();
     if (!c) { tt_set_last_error(kErrNotEnoughMemory); return nullptr; }
+    if (count && !tt::try_vec_grow(c->items, (size_t)count)) {
+        delete c;
+        tt_set_last_error(kErrNotEnoughMemory);
+        return nullptr;
+    }
     for (DWORD i = 0; i < count; i++) {
         WdsDataStored item;
         DWORD blen = 0;
@@ -978,6 +983,11 @@ static WINAPI void *tt_WdsUnpackCollection(const void *pData)
             return nullptr;
         }
         if (blen > 0) {
+            if (!tt::try_vec_grow(item.bytes, blen)) {
+                delete c;
+                tt_set_last_error(kErrNotEnoughMemory);
+                return nullptr;
+            }
             item.bytes.assign(raw.begin() + (ptrdiff_t)pos, raw.begin() + (ptrdiff_t)(pos + blen));
             pos += blen;
         }

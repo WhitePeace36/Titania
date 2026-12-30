@@ -989,6 +989,7 @@ void tt_loader::module_free(tt_module *m)
 /* after the detach: the module leaves the lists, gives back its TLS slot and is unmapped, then releases what it held
  * outside its unit (the members are going too, possibly freed already) */
 extern "C" void tt_sxs_module_unloaded(const void *base);
+extern "C" void tt_winsqlite3_module_unloaded(const void *base, size_t size);
 void tt_actctx_release(void *h);   /* src/actctx.cpp */
 static void finish_unload(tt_module *m, tt_module *const *unit, size_t nunit)
 {
@@ -1045,6 +1046,7 @@ static void finish_unload(tt_module *m, tt_module *const *unit, size_t nunit)
     extern bool tt_unmap_view_local(const void *p, bool exact_base);
     tt_sxs_module_unloaded(c.base);
     tt_alt_res_unload((HMODULE)c.base);
+    tt_winsqlite3_module_unloaded(c.base, c.size);
     { tt::KeepErrno keep_errno; tt_unmap_view_local(c.base, true); }
     if (c.ldr) {
         tt_actctx_release(c.ldr->EntryPointActivationContext);   /* (NULL: it has none) */

@@ -960,17 +960,10 @@ bool write_all_fd(int fd, const void *buf, size_t n)
     return tt_write_all_fd(fd, buf, n);
 }
 
-int ftruncate_eintr(int fd, off_t len)
-{
-    int r;
-    do r = ftruncate(fd, len); while (r < 0 && errno == EINTR);
-    return r;
-}
-
 /* the file's new contents (locked). It stays as long as its header meanwhile: clip_shm_page of any process */
 bool rewrite_clip_shm(int fd, const void *buf, size_t n)
 {
-    return lseek(fd, 0, SEEK_SET) == 0 && ftruncate_eintr(fd, sizeof(ShmClipHdr)) == 0 && write_all_fd(fd, buf, n);
+    return lseek(fd, 0, SEEK_SET) == 0 && tt_ftruncate_eintr(fd, sizeof(ShmClipHdr)) == 0 && write_all_fd(fd, buf, n);
 }
 
 bool shm_read_hdr(ShmClipHdr *out)
@@ -1074,7 +1067,7 @@ bool shm_update_listeners(Fn fn)
         ShmLstHdr nh{ CLIP_LST_MAGIC, (uint32_t)std::min<size_t>(lst.size(), UINT32_MAX) };
         size_t bytes = (size_t)nh.count * sizeof(uint32_t);
         if (buf.append(&nh, sizeof nh) && (!bytes || buf.append(lst.data(), bytes))) {
-            ok = lseek(fd, 0, SEEK_SET) == 0 && ftruncate_eintr(fd, 0) == 0 && write_all_fd(fd, buf.data, buf.size);
+            ok = lseek(fd, 0, SEEK_SET) == 0 && tt_ftruncate_eintr(fd, 0) == 0 && write_all_fd(fd, buf.data, buf.size);
         }
         lock_clip_shm(fd, F_UNLCK);
     }

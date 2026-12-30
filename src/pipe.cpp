@@ -180,12 +180,6 @@ static_assert(sizeof(dir_stream) == 320 && (sizeof(dir_stream) % 64) == 0 &&
               sizeof(ns_slab) == NSLOTS * 112 + NSLOTS * 2 * sizeof(dir_stream) + NSLOTS * 16,
               "one layout for 32- and 64-bit processes");
 constexpr uint32_t NS_MAGIC = 0x54504E38;   /* "TPN8" (64B-aligned dir_stream with per-dir qw_bytes) */
-static inline int ftruncate_eintr(int fd, off_t len)
-{
-    int r;
-    do r = ftruncate(fd, len); while (r < 0 && errno == EINTR);
-    return r;
-}
 constexpr uint32_t SQOS_STATIC = 0x100;   /* c_sqos: static context tracking, captured at open */
 constexpr uint32_t SQOS_EFFECTIVE_ONLY = 0x200;   /* c_sqos: strip disabled privileges */
 /* c_sqos: two bits each, the server's end and (<< 1) the client's (end_bit). A new client clears all but SHARED_END of the server */
@@ -789,7 +783,7 @@ ns *ns_open(const std::string &base, bool create)
             continue;
         }
         if ((!create && (size_t)a.st_size < sizeof(ns_page)) || !tt_fd_fill(fd, sizeof(ns_page_ext))) {   /* (the size alone: its maker was killed) */
-            if ((size_t)a.st_size < sizeof(ns_page)) (void)!ftruncate_eintr(fd, a.st_size);   /* (nobody has it mapped. Bug: tt_pipe_enum did, by the size, and died) */
+            if ((size_t)a.st_size < sizeof(ns_page)) (void)!tt_ftruncate_eintr(fd, a.st_size);   /* (nobody has it mapped. Bug: tt_pipe_enum did, by the size, and died) */
             lk(fd, F_OFD_SETLK, F_UNLCK, 0);
             tt_nosuspend_leave();
             close(fd);
@@ -1619,7 +1613,7 @@ template <class F> ssize_t spill_put(tt_pipe *p, const void *buf, size_t n, bool
         ok = tt_pwrite_all(sfd, &h, sizeof h, 0);
         if (!ok) we = errno;
     }
-    if (!ok && !fresh) (void)!ftruncate_eintr(sfd, st.st_size);
+    if (!ok && !fresh) (void)!tt_ftruncate_eintr(sfd, st.st_size);
     close(sfd);
     if (!ok && fresh) unlink(path.c_str());
     if (ok) __atomic_or_fetch(&sl->c_sqos, sp_bit, __ATOMIC_SEQ_CST);
@@ -1730,7 +1724,7 @@ NTSTATUS spill_read(tt_pipe *p, char *buf, DWORD n, DWORD *got, bool msg_mode)
                 h.head = sizeof(spill_hdr);
                 h.tail = sizeof(spill_hdr) + rem;
                 (void)tt_pwrite_all(sfd, &h, sizeof h, 0);
-                (void)!ftruncate_eintr(sfd, (off_t)h.tail);
+                (void)!tt_ftruncate_eintr(sfd, (off_t)h.tail);
             } else {
                 (void)tt_pwrite_all(sfd, &h, sizeof h, 0);
             }
@@ -1886,7 +1880,7 @@ struct long_msg {
     bool take_back(tt_pipe *p)
     {
         if (!sent) return true;
-        if (told < 0 || ftruncate_eintr(mem, 0)) return false;
+        if (told < 0 || tt_ftruncate_eintr(mem, 0)) return false;
         const uint64_t unread = n - (uint64_t)lseek(mem, 0, SEEK_CUR);
         ns_slot *sl = slot_of(p);
         if (!sl || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != gen) return true;

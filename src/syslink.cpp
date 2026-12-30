@@ -538,10 +538,7 @@ TT_GUID(IID_IDispatch_sl, 0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x
 TT_GUID(IID_IAccessible_sl, 0x618736E0, 0x3C3D, 0x11CF, 0x81, 0x0C, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
 TT_GUID(IID_IOleWindow_sl, 0x00000114, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
-static WCHAR *alloc_bstr(const std::u16string &s)
-{
-    return tt_SysAllocStringLen((const WCHAR *)s.c_str(), (UINT)s.size());
-}
+static WCHAR *alloc_bstr(const std::u16string &s) { return tt_alloc_bstr(s); }
 
 class SysLinkAccessible final : public IAccessible_sl, public IOleWindow_sl {
     std::atomic<LONG> ref_{1};

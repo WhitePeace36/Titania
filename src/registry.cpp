@@ -2146,18 +2146,6 @@ int log_epoch(const std::string &path, uint64_t *epoch)
     if (n > 0 && !parse_log_header(head, epoch, &boot)) *epoch = UINT64_MAX;
     return err;
 }
-/* CRS-1: make a completed rename durable in its parent directory */
-int sync_parent_dir(const std::string &path)
-{
-    tt::KeepErrno keep_errno;
-    size_t sl = path.rfind('/');
-    std::string dir = sl != std::string::npos ? path.substr(0, sl ? sl : 1) : ".";
-    int dfd = (int)TEMP_FAILURE_RETRY(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (dfd < 0) return 0;
-    int e = tt_fd_sync(dfd, false);
-    close(dfd);
-    return e && e != EROFS ? e : 0;
-}
 /* the second rename of a compaction that died before it (exclusive lock held); 0 or errno */
 int finish_compaction(int hive)
 {
@@ -2169,7 +2157,7 @@ int finish_compaction(int hive)
     if (int e = log_epoch(path + ".new", &next)) return e;
     if (next != snap) return 0;
     if (rename((path + ".new").c_str(), path.c_str())) return errno;
-    return sync_parent_dir(path);
+    return tt_sync_parent_dir(path.c_str());
 }
 
 /* the lock file's descriptor, or -1 with errno: why it could not be opened or made. *none: there is no lock file, and this
@@ -2928,7 +2916,7 @@ bool compact(int hive)
         else { err = errno; unlink(next.c_str()); }
     }
     int log_err = ok && rename(next.c_str(), lpath.c_str()) ? errno : 0;
-    if (ok && !log_err) log_err = sync_parent_dir(lpath);
+    if (ok && !log_err) log_err = tt_sync_parent_dir(lpath.c_str());
     free(sbuf);
     if (number) __atomic_store_n(&reg.gen[5 + hive], number + 1, __ATOMIC_SEQ_CST);
 

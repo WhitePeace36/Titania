@@ -93,26 +93,7 @@ bool mkdirs(const std::string &p)
 }
 bool read_file(const std::string &p, std::string &out)
 {
-    int fd = tt_open_regular_ro(p.c_str());
-    if (fd < 0) return false;
-    out.clear();
-    std::unique_ptr<char[]> b(new (std::nothrow) char[65536]);
-    if (!b) { close(fd); return false; }
-    tt::TryBuf tb;
-    ssize_t n;
-    for (;;) {
-        n = read(fd, b.get(), 65536);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        if (!tb.append(b.get(), (size_t)n)) { close(fd); return false; }
-    }
-    close(fd);
-    if (n < 0) return false;
-    if (tb.size()) {
-        if (!tt::try_alloc_probe(tb.size() + 1)) return false;
-        out.assign(tb.data(), tb.size());
-    }
-    return true;
+    return tt_read_regular_file(p.c_str(), out, SIZE_MAX);
 }
 /* write via a unique O_EXCL|O_NOFOLLOW temporary file, fsync, rename, and parent-dir sync; unchanged content is left alone */
 bool write_file(const std::string &p, const std::string &data, mode_t mode = 0644)
@@ -121,13 +102,7 @@ bool write_file(const std::string &p, const std::string &data, mode_t mode = 064
     if (read_file(p, old) && old == data) return true;
     if (!tt_write_file_atomic(p.c_str(), data.data(), data.size(), static_cast<unsigned>(mode), true))
         return false;
-    size_t sl = p.rfind('/');
-    std::string dir = (sl == std::string::npos) ? "." : (sl == 0 ? "/" : p.substr(0, sl));
-    int dfd = tt_open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) {
-        (void)tt_fd_sync(dfd, false);
-        close(dfd);
-    }
+    (void)tt_sync_parent_dir(p.c_str());
     return true;
 }
 uint64_t fnv1a(const std::string &s)

@@ -1090,11 +1090,21 @@ static WINAPI HRESULT tt_MFCreateURLFromPath(const WCHAR *path, WCHAR **url)
     typedef HRESULT (WINAPI *ucfp_t)(const WCHAR *, WCHAR *, DWORD *, DWORD);
     static const ucfp_t ucfp = (ucfp_t)tt_mfx_fn("shlwapi", "UrlCreateFromPathW");
     if (!ucfp) return E_FAIL;
-    std::vector<WCHAR> buf(len * 3 + 16);
+    std::vector<WCHAR> buf;
+    size_t init_n = len * 3 + 16;
+    if (!tt::try_vec_grow(buf, init_n)) return E_OUTOFMEMORY;
+    buf.resize(init_n);
     DWORD cch = (DWORD)buf.size();
     HRESULT hr = ucfp(path, buf.data(), &cch, 0);
-    if (hr == E_POINTER && cch > buf.size() && cch < 0x100000) {
-        buf.resize((size_t)cch + 1);
+    if (hr == E_POINTER && (size_t)cch >= buf.size()) {
+        size_t need = 0;
+        if (!tt::checked_add((size_t)cch, (size_t)1, &need)) return E_OUTOFMEMORY;
+        if constexpr (sizeof(size_t) > 4) {
+            if (need > (size_t)UINT32_MAX) return E_OUTOFMEMORY;
+        }
+        if (!tt::try_vec_grow(buf, need))
+            return E_OUTOFMEMORY;
+        buf.resize(need);
         cch = (DWORD)buf.size();
         hr = ucfp(path, buf.data(), &cch, 0);
     }

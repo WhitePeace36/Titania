@@ -1095,10 +1095,7 @@ static void drop_guest_box(void *p)
 static void release_unk_safe(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 static void free_bstr_ie(void *p) { tt_SysFreeString(static_cast<WCHAR *>(p)); }
 
-static WCHAR *alloc_bstr(const std::u16string &s)
-{
-    return tt_SysAllocStringLen((const WCHAR *)s.c_str(), (UINT)s.size());
-}
+static WCHAR *alloc_bstr(const std::u16string &s) { return tt_alloc_bstr(s); }
 
 static bool read_guest_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 32768)
 {

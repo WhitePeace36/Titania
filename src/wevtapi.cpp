@@ -1452,24 +1452,6 @@ std::string classic_evt_path(const std::u16string &canonical)
     return std::string(tt_prefix) + "/eventlog/" + fname + ".evt";
 }
 
-int open_eintr(const char *path, int flags, mode_t mode = 0)
-{
-    int fd;
-    do { fd = ::open(path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
-    return fd;
-}
-
-void sync_parent_dir(const char *path)
-{
-    const char *sl = strrchr(path, '/');
-    std::string dir = !sl ? "." : (sl == path ? "/" : std::string(path, (size_t)(sl - path)));
-    int dfd = open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) {
-        (void)tt_fd_sync(dfd, false);
-        ::close(dfd);
-    }
-}
-
 DWORD write_empty_evtx_file(const std::u16string &win_path)
 {
     std::string u8 = u16_to_utf8(win_path);
@@ -1505,7 +1487,7 @@ DWORD write_empty_evtx_file(const std::u16string &win_path)
                  (unsigned long long)__atomic_add_fetch(&evtx_tmp_seq, 1, __ATOMIC_RELAXED));
         if (base_len <= 200) tmp = std::string(up) + sfx;
         else tmp = std::string(up, dir_len) + sfx;
-        fd = open_eintr(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        fd = tt_open_eintr(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) break;
         open_err = errno;
         if (open_err != EEXIST) break;
@@ -1542,7 +1524,7 @@ DWORD write_empty_evtx_file(const std::u16string &win_path)
         if (place_err == ENOENT || place_err == ENOTDIR) return ERROR_PATH_NOT_FOUND;
         return ERROR_ACCESS_DENIED;
     }
-    sync_parent_dir(up);
+    (void)tt_sync_parent_dir(up);
     free(up);
     return ERROR_SUCCESS;
 }
@@ -1564,7 +1546,7 @@ DWORD inspect_evtx_file(const std::u16string &win_path, LogInfoData &info)
     if (u8.empty()) return ERROR_INVALID_PARAMETER;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return ERROR_PATH_NOT_FOUND;
-    tt::ScopedFlockFd lk(open_eintr(up, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    tt::ScopedFlockFd lk(tt_open_eintr(up, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     int open_err = errno;
     free(up);
     if (lk.fd() < 0) {
@@ -1629,7 +1611,7 @@ void inspect_channel_log(const std::u16string &canonical, LogInfoData &info)
     /* If classic eventlog.cpp has a backing .evt file for this channel, reflect its live metadata. */
     std::string path = classic_evt_path(canonical);
     for (int tries = 0; tries < 8; tries++) {
-        tt::ScopedFlockFd lk(open_eintr(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        tt::ScopedFlockFd lk(tt_open_eintr(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
         if (lk.fd() < 0) return;
         if (lk.lock(LOCK_SH) != 0) return;
         struct stat st = {}, ps = {};
@@ -1657,7 +1639,7 @@ DWORD clear_classic_evt_log(const std::u16string &canonical)
 {
     std::string path = classic_evt_path(canonical);
     for (int tries = 0; tries < 8; tries++) {
-        tt::ScopedFlockFd lk(open_eintr(path.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        tt::ScopedFlockFd lk(tt_open_eintr(path.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
         if (lk.fd() < 0) {
             if (errno == ENOENT) return ERROR_SUCCESS;
             return ERROR_ACCESS_DENIED;
@@ -1678,11 +1660,7 @@ DWORD clear_classic_evt_log(const std::u16string &canonical)
                                  48, 48, cur_rec, cur_rec, 40 };
             bool ok = pwrite_all(lk.fd(), hdr, sizeof(hdr), 0) &&
                       pwrite_all(lk.fd(), eof, sizeof(eof), 48);
-            if (ok) {
-                int tr;
-                do { tr = ftruncate(lk.fd(), 88); } while (tr < 0 && errno == EINTR);
-                ok = (tr == 0) && tt_fd_sync(lk.fd(), false) == 0;
-            }
+            if (ok) ok = (tt_ftruncate_eintr(lk.fd(), 88) == 0) && tt_fd_sync(lk.fd(), false) == 0;
             return ok ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
         }
         return ERROR_SUCCESS;
@@ -2495,7 +2473,7 @@ void load_local_evtx_records(const std::u16string &win_path, bool reverse, std::
     if (u8.empty()) return;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return;
-    tt::ScopedFlockFd lk(open_eintr(up, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    tt::ScopedFlockFd lk(tt_open_eintr(up, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     free(up);
     if (lk.fd() < 0) return;
     (void)lk.lock(LOCK_SH);
@@ -2667,7 +2645,7 @@ void load_classic_evt_records(const std::u16string &canonical, bool reverse, std
     tt::ScopedFlockFd lk;
     struct stat st = {};
     for (int tries = 0; tries < 8; tries++) {
-        lk.reset(open_eintr(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        lk.reset(tt_open_eintr(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
         if (lk.fd() < 0) return;
         if (lk.lock(LOCK_SH) != 0) return;
         struct stat ps = {};
@@ -5104,7 +5082,7 @@ static WINAPI BOOL tt_EvtIntWriteXmlEventToLocalLogfile(HANDLE logfile, const WC
         if (!up) {
             io_err = ERROR_PATH_NOT_FOUND;
         } else {
-            int fd = open_eintr(up, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            int fd = tt_open_eintr(up, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
             int open_errno = errno;
             free(up);
             if (fd < 0) {
@@ -5125,8 +5103,7 @@ static WINAPI BOOL tt_EvtIntWriteXmlEventToLocalLogfile(HANDLE logfile, const WC
                     size_t nbytes = s.size() * sizeof(char16_t);
                     if (!pwrite_all(fd, rec_hdr, sizeof rec_hdr, pos) ||
                         (nbytes && !pwrite_all(fd, s.data(), nbytes, pos + 8))) {
-                        int tr;
-                        do { tr = ::ftruncate(fd, pos); } while (tr < 0 && errno == EINTR);
+                        (void)tt_ftruncate_eintr(fd, pos);
                         io_err = 29u /* ERROR_WRITE_FAULT */;
                     } else {
                         uint8_t new_hdr[128];
@@ -5143,8 +5120,7 @@ static WINAPI BOOL tt_EvtIntWriteXmlEventToLocalLogfile(HANDLE logfile, const WC
                         memcpy(new_hdr + 124, &crc, 4);
                         if (!pwrite_all(fd, new_hdr, sizeof new_hdr, 0) || tt_fd_sync(fd, false) != 0) {
                             (void)pwrite_all(fd, hdr, sizeof hdr, 0);
-                            int tr;
-                            do { tr = ::ftruncate(fd, pos); } while (tr < 0 && errno == EINTR);
+                            (void)tt_ftruncate_eintr(fd, pos);
                             (void)tt_fd_sync(fd, false);
                             io_err = 29u /* ERROR_WRITE_FAULT */;
                         }

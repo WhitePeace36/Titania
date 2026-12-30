@@ -1,11 +1,15 @@
 #pragma once
 /* EINTR-safe, short-I/O-safe, off_t-overflow-checked POSIX fd I/O helpers. */
+#include "fd_sync.h"
+#include "keep_errno.h"
+#include "open_eintr.h"
 #include "try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -118,8 +122,7 @@ static inline int tt_open_regular_ro(const char *path, struct stat *st_out = nul
 {
     if (!path) { errno = EINVAL; return -1; }
     int flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0);
-    int fd;
-    do { fd = ::open(path, flags); } while (fd < 0 && errno == EINTR);
+    int fd = tt_open_eintr(path, flags);
     if (fd < 0) return -1;
     struct stat st;
     if (::fstat(fd, &st) != 0) { int e = errno; ::close(fd); errno = e; return -1; }
@@ -210,4 +213,39 @@ static inline bool tt_read_regular_file(const char *path, std::vector<uint8_t> &
 static inline bool tt_read_regular_file(const char *path, std::string &out, size_t max_bytes, bool nofollow = false)
 {
     return tt_read_regular_file_buf(path, out, max_bytes, nofollow);
+}
+
+/* Sync parent directory of `path` (stripping trailing '/' and preserving caller errno).
+ * Returns 0 on success (or EROFS/EACCES/EPERM/EINVAL/ENOTSUP), or the open/sync errno. */
+static inline int tt_sync_parent_dir(const char *path)
+{
+    tt::KeepErrno keep_errno;
+    if (!path || !*path) return 0;
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') len--;
+    size_t sl = len;
+    while (sl > 0 && path[sl - 1] != '/') sl--;
+    char sbuf[512];
+    std::string hbuf;
+    const char *dir = ".";
+    if (sl > 0) {
+        size_t dlen = sl - 1;
+        while (dlen > 0 && path[dlen - 1] == '/') dlen--;
+        if (dlen == 0) {
+            dir = "/";
+        } else if (dlen < sizeof(sbuf)) {
+            memcpy(sbuf, path, dlen);
+            sbuf[dlen] = '\0';
+            dir = sbuf;
+        } else {
+            if (!tt::try_str_reset_resize(hbuf, dlen)) return ENOMEM;
+            memcpy(&hbuf[0], path, dlen);
+            dir = hbuf.c_str();
+        }
+    }
+    int dfd = tt_open_eintr(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return (errno == EACCES || errno == EPERM) ? 0 : errno;
+    int e = tt_fd_sync(dfd, false);
+    ::close(dfd);
+    return (e && e != EROFS) ? e : 0;
 }

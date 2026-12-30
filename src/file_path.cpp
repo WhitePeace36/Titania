@@ -345,17 +345,11 @@ bool tt_any_stream(const char *base, bool (*fn)(const char *path))
  * left. shortcut: the empty file has another file id and creation time, and another hard link of src keeps the data; NTFS keeps both and changes the file
  * for all its names (RH-34). Without RENAME_EXCHANGE src is missing between two renames (a kill there leaves the data as "to" and the empty file as
  * <src>.wine). */
-static inline int open_eintr(const char *p, int fl, mode_t m = 0)
-{
-    int fd;
-    do { fd = open(p, fl | O_CLOEXEC, m); } while (fd < 0 && errno == EINTR);
-    return fd;
-}
 static int main_to_stream(const char *src, const struct stat &st, const char *to)
 {
     int in = tt_open_regular_ro(src, nullptr, /*nofollow=*/true);
     if (in < 0) return -1;
-    tt::ScopedFlockFd file(open_eintr(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    tt::ScopedFlockFd file(tt_open_eintr(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     const int out = file.fd();
     int e = out < 0 ? errno : 0;
     struct stat now;
@@ -917,11 +911,11 @@ static BOOL u8_CreateDirectoryEx(LPCSTR t, LPCSTR p, const void *sa)
         tt_dos_attrib nd{ (td.attrs & ~0x00000410u /* ~REPARSE_POINT & ~DIRECTORY */) | 0x10u, 0 };
         tt_dos_attrib_set(du.c_str(), nd);
     }
-    int tfd = open_eintr(tu, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int tfd = tt_open_eintr(tu, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (tfd >= 0) {
         int tfl = 0;
         if (!ioctl(tfd, FS_IOC_GETFLAGS, &tfl) && (tfl & FS_COMPR_FL)) {
-            int dfd = open_eintr(du.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            int dfd = tt_open_eintr(du.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (dfd >= 0) {
                 int dfl = 0;
                 if (!ioctl(dfd, FS_IOC_GETFLAGS, &dfl)) {
@@ -1547,9 +1541,9 @@ static_assert(offsetof(copy2_message, v) == 16 + 2 * sizeof(void *) && sizeof(co
  * deleted), a move is refused; when that hurts, streams need a store outside of the file's name */
 static int new_stream(const char *path, bool move, DWORD *err)
 {
-    int fd = open_eintr(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), e = errno;   /* (tt_ads_sidecar_ours changes errno: bug, DATA LOSS) */
+    int fd = tt_open_eintr(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), e = errno;   /* (tt_ads_sidecar_ours changes errno: bug, DATA LOSS) */
     if (fd < 0 && e == EEXIST && tt_ads_sidecar_ours(path) && !unlink(path))   /* left by a file that is gone */
-        fd = open_eintr(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), e = errno;
+        fd = tt_open_eintr(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), e = errno;
     if (fd < 0) { *err = (move ? e != EINVAL && e != ENOTSUP : e == ENOSPC || e == EDQUOT || e == EIO) ? tt_errno_to_win(e) : 0; return -1; }
     if (tt_set_mark(fd, "user.titania.ads")) *err = tt_errno_to_win(errno);
     if (!*err && tt_ads_sidecar_ours(path)) return fd;
@@ -1898,7 +1892,7 @@ static BOOL u8_SetCurrentDirectory(LPCSTR p)
     } else {
         u = tt_win_to_unix(full.empty() ? p : full.c_str());
     }
-    const int fd = u ? open_eintr(u, O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;   /* a slow network folder is waited for here, without the lock */
+    const int fd = u ? tt_open_eintr(u, O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;   /* a slow network folder is waited for here, without the lock */
     int err = errno;
     BOOL r = FALSE;
     if (fd >= 0 || (u && (err == EMFILE || err == ENFILE))) {
@@ -2438,7 +2432,7 @@ static UINT unix_drive_type(const char *u)
     char sys[96], val[8] = "";
     for (int up = 0; up < 2; up++) {   /* a partition's flag is on its disk */
         snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u/%sremovable", major(st.st_dev), minor(st.st_dev), up ? "../" : "");
-        int fd = open_eintr(sys, O_RDONLY | O_CLOEXEC);
+        int fd = tt_open_eintr(sys, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
         ssize_t n;
         do { n = read(fd, val, sizeof val - 1); } while (n < 0 && errno == EINTR);

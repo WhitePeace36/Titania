@@ -50,6 +50,7 @@ static inline bool p2w_peek(T *dst, const T *src) { return dst && src && tt_prob
 #include "util/com_alloc.h"
 #include "oaidl.h"
 #include "oleauto.h"
+#include "util/oleaut_decl.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <libxml/hash.h>
@@ -171,15 +172,9 @@ static std::u16string utf8_to_u16(const char *s, int len = -1)
 }
 static std::string u16_to_utf8(const std::u16string &s) { return tt_u16_to_utf8(s); }
 
-static BSTR alloc_bstr(const std::u16string &s)
-{
-    return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(s.data()), (UINT)s.size());
-}
+static BSTR alloc_bstr(const std::u16string &s) { return tt_alloc_bstr(s); }
 
-static BSTR alloc_bstr_utf8(const std::string &s)
-{
-    return alloc_bstr(utf8_to_u16(s.c_str(), (int)s.size()));
-}
+static BSTR alloc_bstr_utf8(const std::string &s) { return tt_alloc_bstr_utf8_len(s.data(), s.size()); }
 
 static WCHAR *alloc_cotask_wstr(const std::u16string &s)
 {
@@ -203,7 +198,11 @@ static HRESULT out_bstr(BSTR *out, const std::u16string &s)
 
 static HRESULT out_bstr_utf8(BSTR *out, const std::string &s)
 {
-    return out_bstr(out, utf8_to_u16(s.c_str(), (int)s.size()));
+    if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER_;
+    BSTR b = alloc_bstr_utf8(s);
+    if (!b) return E_OUTOFMEMORY_;
+    *out = b;
+    return S_OK;
 }
 
 static HRESULT out_bstr_optional(BSTR *out, const std::string &s, bool present)

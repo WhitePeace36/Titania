@@ -937,26 +937,8 @@ static bool safe_read_wstr_len(const WCHAR *s, int n, std::u16string *out)
     return true;
 }
 
-static BSTR alloc_bstr(const std::u16string &w)
-{
-    if (w.size() > UINT32_MAX) return nullptr;
-    return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(w.data()), (UINT)w.size());
-}
-
-static BSTR alloc_bstr_utf8_len(const char *s, size_t n)
-{
-    if (!n) return tt_SysAllocStringLen(nullptr, 0);
-    if (!s || n > (size_t)INT_MAX) return nullptr;
-    int need = tt_utf8_to_utf16(s, (int)n, nullptr, 0);
-    if (need < 0) return nullptr;
-    BSTR b = tt_SysAllocStringLen(nullptr, (UINT)need);
-    if (!b) return nullptr;
-    if (need > 0 && tt_utf8_to_utf16(s, (int)n, b, need) < 0) {
-        tt_SysFreeString(b);
-        return nullptr;
-    }
-    return b;
-}
+static BSTR alloc_bstr(const std::u16string &w) { return tt_alloc_bstr(w); }
+static BSTR alloc_bstr_utf8_len(const char *s, size_t n) { return tt_alloc_bstr_utf8_len(s, n); }
 
 static HRESULT alloc_bstr_or_null(const std::u16string &w, BSTR *out)
 {

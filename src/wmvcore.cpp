@@ -621,26 +621,18 @@ template <class N> HRESULT copy_wstr(const std::string &s, WCHAR *buf, N *len)
     return S_OK;
 }
 
-static int wmv_ftruncate_eintr(int fd, off_t len)
-{
-    int r;
-    do { r = ftruncate(fd, len); } while (r < 0 && errno == EINTR);
-    return r;
-}
-
 static int wmv_open_regular_out(const char *path, int flags, mode_t mode)
 {
     bool trunc = (flags & O_TRUNC) != 0;
     int oflags = (flags & ~O_TRUNC) | O_NONBLOCK | O_CLOEXEC;
-    int fd;
-    do { fd = ::open(path, oflags, mode); } while (fd < 0 && errno == EINTR);
+    int fd = tt_open_eintr(path, oflags, mode);
     if (fd < 0) return -1;
     struct stat st{};
     if (fstat(fd, &st) != 0) { int e = errno; ::close(fd); errno = e; return -1; }
     if (!S_ISREG(st.st_mode)) { ::close(fd); errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL; return -1; }
     int fl = fcntl(fd, F_GETFL);
     if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-    if (trunc && wmv_ftruncate_eintr(fd, 0) != 0) { int e = errno; ::close(fd); errno = e; return -1; }
+    if (trunc && tt_ftruncate_eintr(fd, 0) != 0) { int e = errno; ::close(fd); errno = e; return -1; }
     return fd;
 }
 
@@ -4671,7 +4663,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
             HRESULT hr = S_OK;
             /* the space first: a full disk leaves the file that is there */
             if (fstat(out_fd, &dst_st) || tt_file_grow(out_fd, (uint64_t)dst_st.st_size, (uint64_t)in_st.st_size)) {
-                if (wmv_ftruncate_eintr(out_fd, dst_st.st_size) != 0) {}
+                if (tt_ftruncate_eintr(out_fd, dst_st.st_size) != 0) {}
                 hr = E_FAIL;
             }
             uint64_t total = 0;
@@ -4689,7 +4681,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
                 }
                 total += (uint64_t)r;
             }
-            if (hr >= 0 && wmv_ftruncate_eintr(out_fd, (off_t)total) != 0) hr = E_FAIL;
+            if (hr >= 0 && tt_ftruncate_eintr(out_fd, (off_t)total) != 0) hr = E_FAIL;
             if (tt_fd_close_error(out_fd) && hr >= 0) hr = E_FAIL;
             ::close(out_fd);
             ::close(in_fd);

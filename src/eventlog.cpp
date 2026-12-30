@@ -123,23 +123,6 @@ std::string path_of(const std::string &log)
 }
 bool pread_all(int fd, void *p, size_t n, uint64_t at) { return tt_pread_all(fd, p, n, at); }
 bool pwrite_all(int fd, const void *p, size_t n, uint64_t at) { return tt_pwrite_all(fd, p, n, at); }
-int ftruncate_eintr(int fd, off_t sz)
-{
-    int r;
-    do { r = ftruncate(fd, sz); } while (r < 0 && errno == EINTR);
-    return r;
-}
-int sync_parent_dir(const std::string &path)
-{
-    size_t sl = path.rfind('/');
-    std::string dir = (sl != std::string::npos) ? (sl ? path.substr(0, sl) : std::string("/")) : std::string(".");
-    int dfd;
-    do { dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (dfd < 0 && errno == EINTR);
-    if (dfd < 0) return errno;
-    int e = tt_fd_sync(dfd, false);
-    ::close(dfd);
-    return (e && e != EROFS) ? e : 0;
-}
 ELFEOF eof_of(const ELFHDR &h) { return { 40, 0x11111111, 0x22222222, 0x33333333, 0x44444444, h.StartOffset, h.EndOffset, h.CurrentRecordNumber, h.OldestRecordNumber, 40 }; }
 const DWORD MAX_RECORD = 0x40000;   /* one record at most (the strings' 31,839-character limit allows ~64 KiB each) */
 enum { ERROR_EVENTLOG_FILE_CORRUPT_ = 1500, ERROR_LOG_FILE_FULL_ = 1502 };
@@ -163,7 +146,7 @@ struct LogFile {
         std::string path = path_of(log);
         TT_TRACE("event log %s: the file is damaged; kept as %s.corrupt, a new log starts\n", log.c_str(), path.c_str());
         bool ok = !rename(path.c_str(), (path + ".corrupt").c_str());
-        if (ok) (void)sync_parent_dir(path);
+        if (ok) (void)tt_sync_parent_dir(path.c_str());
         close();
         return ok;
     }
@@ -226,8 +209,8 @@ struct LogFile {
                 ELFEOF e = eof_of(init_h);
                 if (!pwrite_all(fd, &e, sizeof e, 48) || tt_fd_sync(fd, true) != 0 ||
                     !pwrite_all(fd, &init_h, sizeof init_h, 0) || tt_fd_sync(fd, false) != 0 ||
-                    tt_fd_close_error(fd) != 0 || sync_parent_dir(path) != 0) {
-                    (void)ftruncate_eintr(fd, 0);
+                    tt_fd_close_error(fd) != 0 || tt_sync_parent_dir(path.c_str()) != 0) {
+                    (void)tt_ftruncate_eintr(fd, 0);
                     close();
                     err = ERROR_ACCESS_DENIED;
                     return false;
@@ -373,7 +356,7 @@ struct LogFile {
             unlink(tmp.c_str());
             return false;
         }
-        int dsync = sync_parent_dir(path);
+        int dsync = tt_sync_parent_dir(path.c_str());
         int old_fd = fd;
         fd = tfd;
         if (old_fd >= 0) {
@@ -426,12 +409,12 @@ struct LogFile {
             tt_fd_sync(fd, true) != 0) {
             ELFEOF old_eof = eof_of(h);
             (void)pwrite_all(fd, &old_eof, sizeof old_eof, h.EndOffset);
-            (void)ftruncate_eintr(fd, (off_t)h.EndOffset + (off_t)sizeof(ELFEOF));
+            (void)tt_ftruncate_eintr(fd, (off_t)h.EndOffset + (off_t)sizeof(ELFEOF));
             (void)tt_fd_sync(fd, false);
             return ERROR_LOG_FILE_FULL_;
         }
         if (!pwrite_all(fd, &n, sizeof n, 0) ||
-            ftruncate_eintr(fd, (off_t)n.EndOffset + (off_t)sizeof(ELFEOF)) != 0 ||
+            tt_ftruncate_eintr(fd, (off_t)n.EndOffset + (off_t)sizeof(ELFEOF)) != 0 ||
             tt_fd_sync(fd, false) != 0 ||
             tt_fd_close_error(fd) != 0)
             return ERROR_LOG_FILE_FULL_;

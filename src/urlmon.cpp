@@ -2711,7 +2711,6 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             { tt::AppCall app; hr = s->Read(gtmp.p, sizeof(prop_count), &rd); }
             if (FAILED(hr) || rd != sizeof(prop_count)) return FAILED(hr) ? hr : E_FAIL_;
             memcpy(&prop_count, gtmp.p, sizeof(prop_count));
-            if (prop_count > 32) return E_FAIL_;
             size_t raw_n = 0;
             bool have_raw = false;
             for (DWORD i = 0; i < prop_count; i++) {
@@ -2738,7 +2737,9 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
                 }
             }
             if (!have_raw) return E_FAIL_;
-            std::u16string raw(reinterpret_cast<const char16_t *>(graw.w()), raw_n);
+            std::u16string raw;
+            if (!tt::try_str_reset_resize(raw, raw_n)) return E_OUTOFMEMORY_;
+            if (raw_n) memcpy(&raw[0], graw.w(), raw_n * sizeof(char16_t));
             graw.reset();
             gtmp.reset();
             ParsedUri parsed;

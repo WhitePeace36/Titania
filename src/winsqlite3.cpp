@@ -747,57 +747,134 @@ static std::string translate_sqlite_path_utf8(const char *in)
 
 /* ---- Dynamic W^X SysV->WINAPI trampoline allocator (RX code page + adjacent RW data page, 128 slots/pair) ---- */
 struct SqliteTrampSlot { void *dispatch; void *ctx; };
+static size_t g_tramp_live = 0;
+static size_t g_auto_ext_open_inflight = 0;
+
+static void auto_ext_open_dec(void *)
+{
+    __atomic_sub_fetch(&g_auto_ext_open_inflight, 1u, __ATOMIC_SEQ_CST);
+}
+
+struct AutoExtOpenGuard {
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) AutoExtOpenGuard()
+        : undo((__atomic_add_fetch(&g_auto_ext_open_inflight, 1u, __ATOMIC_SEQ_CST), &g_auto_ext_open_inflight),
+               auto_ext_open_dec, false) {}
+    __attribute__((always_inline)) ~AutoExtOpenGuard()
+    {
+        undo.end();
+        auto_ext_open_dec(nullptr);
+    }
+    AutoExtOpenGuard(const AutoExtOpenGuard &) = delete;
+    AutoExtOpenGuard &operator=(const AutoExtOpenGuard &) = delete;
+};
+
+template <class C>
+static bool sq_hash_insert_ok(const C &c)
+{
+    size_t b = c.bucket_count();
+    if (b < 16u) b = 16u;
+    size_t rehash = 0, need = 0;
+    if (!tt::checked_mul(b, (size_t)(3u * sizeof(void *)), &rehash) ||
+        !tt::checked_add(rehash, sizeof(typename C::value_type) + 64u, &need))
+        return false;
+    return tt::try_alloc_probe(need);
+}
+
 struct SqliteTrampPool {
-    uint8_t *code = nullptr;
-    SqliteTrampSlot *data = nullptr;
-    size_t used = 128;
+    struct Page {
+        uint8_t *base;
+        uint64_t used_mask[2];    /* 128 slots per 8 KiB RX+RW pair */
+        uint64_t retired_mask[2]; /* slots deferred while sqlite3_open* is in-flight */
+    };
+    std::vector<Page> pages;
+    void drain_retired() noexcept
+    {
+        for (Page &pg : pages) {
+            for (size_t w = 0; w < 2; ++w) {
+                pg.used_mask[w] &= ~pg.retired_mask[w];
+                pg.retired_mask[w] = 0;
+            }
+        }
+    }
     void *alloc(void *dispatch, void *ctx, int nargs)
     {
-        if (used >= 128) {
-            uint8_t *base = (uint8_t *)mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (base == MAP_FAILED) return nullptr;
-            memset(base, 0xCC, 4096);
-            for (size_t i = 0; i < 128; ++i) {
-                uint8_t *s = base + i * 32u;
-#ifdef __x86_64__
-                int32_t disp_ctx  = (int32_t)((0x1000 + i * sizeof(SqliteTrampSlot) + offsetof(SqliteTrampSlot, ctx)) - (i * 32u + 7u));
-                int32_t disp_fn   = (int32_t)((0x1000 + i * sizeof(SqliteTrampSlot)) - (i * 32u + 13u));
-                s[0] = 0x48; s[1] = 0x8B; s[2] = (nargs == 3) ? 0x0D : 0x35; /* mov rcx/rsi, [rip+disp] */
-                memcpy(s + 3, &disp_ctx, 4);
-                s[7] = 0xFF; s[8] = 0x25; /* jmp [rip+disp] */
-                memcpy(s + 9, &disp_fn, 4);
-#else
-                uint32_t addr_fn  = (uint32_t)(uintptr_t)(base + 0x1000 + i * sizeof(SqliteTrampSlot));
-                uint32_t addr_ctx = addr_fn + (uint32_t)offsetof(SqliteTrampSlot, ctx);
-                if (nargs == 3) {
-                    s[0] = 0x83; s[1] = 0xEC; s[2] = 0x0C;             /* sub esp, 12 */
-                    s[3] = 0xFF; s[4] = 0x35; memcpy(s + 5, &addr_ctx, 4); /* push [addr_ctx] */
-                    s[9]  = 0xFF; s[10] = 0x74; s[11] = 0x24; s[12] = 0x1C; /* push [esp+28] (a2) */
-                    s[13] = 0xFF; s[14] = 0x74; s[15] = 0x24; s[16] = 0x1C; /* push [esp+28] (a1) */
-                    s[17] = 0xFF; s[18] = 0x74; s[19] = 0x24; s[20] = 0x1C; /* push [esp+28] (a0) */
-                    s[21] = 0xFF; s[22] = 0x15; memcpy(s + 23, &addr_fn, 4); /* call [addr_fn] */
-                    s[27] = 0x83; s[28] = 0xC4; s[29] = 0x1C;           /* add esp, 28 */
-                    s[30] = 0xC3;                                       /* ret */
-                } else {
-                    s[0] = 0x83; s[1] = 0xEC; s[2] = 0x04;             /* sub esp, 4 */
-                    s[3] = 0xFF; s[4] = 0x35; memcpy(s + 5, &addr_ctx, 4); /* push [addr_ctx] */
-                    s[9] = 0xFF; s[10] = 0x74; s[11] = 0x24; s[12] = 0x0C; /* push [esp+12] (a0) */
-                    s[13] = 0xFF; s[14] = 0x15; memcpy(s + 15, &addr_fn, 4); /* call [addr_fn] */
-                    s[19] = 0x83; s[20] = 0xC4; s[21] = 0x0C;           /* add esp, 12 */
-                    s[22] = 0xC3;                                       /* ret */
+        for (Page &pg : pages) {
+            for (size_t w = 0; w < 2; ++w) {
+                uint64_t avail = ~pg.used_mask[w];
+                if (avail) {
+                    size_t bit = (size_t)__builtin_ctzll(avail);
+                    size_t idx = w * 64u + bit;
+                    pg.used_mask[w] |= (1ull << bit);
+                    auto *data = reinterpret_cast<SqliteTrampSlot *>(pg.base + 4096);
+                    __atomic_store_n(&data[idx].ctx, ctx, __ATOMIC_RELEASE);
+                    __atomic_store_n(&data[idx].dispatch, dispatch, __ATOMIC_RELEASE);
+                    return pg.base + idx * 32u;
                 }
-#endif
             }
-            if (mprotect(base, 4096, PROT_READ | PROT_EXEC) != 0) { munmap(base, 8192); return nullptr; }
-            tt_vm_hide_range(base, 8192);
-            code = base;
-            data = reinterpret_cast<SqliteTrampSlot *>(base + 4096);
-            used = 0;
         }
-        size_t idx = used++;
-        __atomic_store_n(&data[idx].ctx, ctx, __ATOMIC_RELEASE);
-        __atomic_store_n(&data[idx].dispatch, dispatch, __ATOMIC_RELEASE);
-        return code + idx * 32u;
+        if (!tt::try_vec_grow(pages, pages.size() + 1u)) return nullptr;
+        uint8_t *base = (uint8_t *)mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) return nullptr;
+        memset(base, 0xCC, 4096);
+        for (size_t i = 0; i < 128; ++i) {
+            uint8_t *s = base + i * 32u;
+#ifdef __x86_64__
+            int32_t disp_ctx  = (int32_t)((0x1000 + i * sizeof(SqliteTrampSlot) + offsetof(SqliteTrampSlot, ctx)) - (i * 32u + 7u));
+            int32_t disp_fn   = (int32_t)((0x1000 + i * sizeof(SqliteTrampSlot)) - (i * 32u + 13u));
+            s[0] = 0x48; s[1] = 0x8B; s[2] = (nargs == 3) ? 0x0D : 0x35; /* mov rcx/rsi, [rip+disp] */
+            memcpy(s + 3, &disp_ctx, 4);
+            s[7] = 0xFF; s[8] = 0x25; /* jmp [rip+disp] */
+            memcpy(s + 9, &disp_fn, 4);
+#else
+            uint32_t addr_fn  = (uint32_t)(uintptr_t)(base + 0x1000 + i * sizeof(SqliteTrampSlot));
+            uint32_t addr_ctx = addr_fn + (uint32_t)offsetof(SqliteTrampSlot, ctx);
+            if (nargs == 3) {
+                s[0] = 0x83; s[1] = 0xEC; s[2] = 0x0C;             /* sub esp, 12 */
+                s[3] = 0xFF; s[4] = 0x35; memcpy(s + 5, &addr_ctx, 4); /* push [addr_ctx] */
+                s[9]  = 0xFF; s[10] = 0x74; s[11] = 0x24; s[12] = 0x1C; /* push [esp+28] (a2) */
+                s[13] = 0xFF; s[14] = 0x74; s[15] = 0x24; s[16] = 0x1C; /* push [esp+28] (a1) */
+                s[17] = 0xFF; s[18] = 0x74; s[19] = 0x24; s[20] = 0x1C; /* push [esp+28] (a0) */
+                s[21] = 0xFF; s[22] = 0x15; memcpy(s + 23, &addr_fn, 4); /* call [addr_fn] */
+                s[27] = 0x83; s[28] = 0xC4; s[29] = 0x1C;           /* add esp, 28 */
+                s[30] = 0xC3;                                       /* ret */
+            } else {
+                s[0] = 0x83; s[1] = 0xEC; s[2] = 0x04;             /* sub esp, 4 */
+                s[3] = 0xFF; s[4] = 0x35; memcpy(s + 5, &addr_ctx, 4); /* push [addr_ctx] */
+                s[9] = 0xFF; s[10] = 0x74; s[11] = 0x24; s[12] = 0x0C; /* push [esp+12] (a0) */
+                s[13] = 0xFF; s[14] = 0x15; memcpy(s + 15, &addr_fn, 4); /* call [addr_fn] */
+                s[19] = 0x83; s[20] = 0xC4; s[21] = 0x0C;           /* add esp, 12 */
+                s[22] = 0xC3;                                       /* ret */
+            }
+#endif
+        }
+        if (mprotect(base, 4096, PROT_READ | PROT_EXEC) != 0) { munmap(base, 8192); return nullptr; }
+        tt_vm_hide_range(base, 8192);
+        pages.push_back(Page{ base, { 1ull, 0ull }, { 0ull, 0ull } });
+        auto *data = reinterpret_cast<SqliteTrampSlot *>(base + 4096);
+        __atomic_store_n(&data[0].ctx, ctx, __ATOMIC_RELEASE);
+        __atomic_store_n(&data[0].dispatch, dispatch, __ATOMIC_RELEASE);
+        return base;
+    }
+    void release(void *tramp, bool defer = false) noexcept
+    {
+        uintptr_t addr = reinterpret_cast<uintptr_t>(tramp);
+        for (Page &pg : pages) {
+            uintptr_t base = reinterpret_cast<uintptr_t>(pg.base);
+            if (addr >= base && addr < base + 4096u && ((addr - base) & 31u) == 0) {
+                size_t idx = (size_t)(addr - base) / 32u;
+                auto *data = reinterpret_cast<SqliteTrampSlot *>(pg.base + 4096);
+                __atomic_store_n(&data[idx].ctx, nullptr, __ATOMIC_RELEASE);
+                uint64_t mask = 1ull << (idx % 64u);
+                if (defer) {
+                    pg.retired_mask[idx / 64u] |= mask;
+                } else {
+                    pg.used_mask[idx / 64u] &= ~mask;
+                    pg.retired_mask[idx / 64u] &= ~mask;
+                }
+                return;
+            }
+        }
     }
 };
 
@@ -843,11 +920,13 @@ static int resolve_destructor(GuestDestructor xDel, HostDestructor &out_hd)
         out_hd = it->second;
         return SQLITE_OK_;
     }
+    if (!sq_hash_insert_ok(g_dtor_map) || !sq_hash_insert_ok(g_dtor_tramp_set)) return SQLITE_NOMEM_;
     void *tramp = g_dtor_pool.alloc(reinterpret_cast<void *>(&sysv_dtor_dispatch), reinterpret_cast<void *>(xDel), 1);
     if (!tramp) return SQLITE_NOMEM_;
     auto hd = reinterpret_cast<HostDestructor>(tramp);
     g_dtor_map.emplace(xDel, hd);
     g_dtor_tramp_set.insert(hd);
+    __atomic_add_fetch(&g_tramp_live, 1u, __ATOMIC_RELEASE);
     out_hd = hd;
     return SQLITE_OK_;
 }
@@ -1363,10 +1442,12 @@ static HostShadowNameCb alloc_shadow_tramp(GuestShadowNameCb fn)
     tt::ScopedLock lk(g_shadow_mutex);
     auto it = g_shadow_map.find(fn);
     if (it != g_shadow_map.end()) return it->second;
+    if (!sq_hash_insert_ok(g_shadow_map)) return nullptr;
     void *tramp = g_shadow_pool.alloc(reinterpret_cast<void *>(&sysv_shadow_dispatch), reinterpret_cast<void *>(fn), 1);
     if (!tramp) return nullptr;
     auto hs = reinterpret_cast<HostShadowNameCb>(tramp);
     g_shadow_map.emplace(fn, hs);
+    __atomic_add_fetch(&g_tramp_live, 1u, __ATOMIC_RELEASE);
     return hs;
 }
 
@@ -1671,20 +1752,14 @@ std::unordered_set<sqlite3_vfs *> g_host_vfs_set;
 
 /* ---- Global auto_extension / memory_alarm / config_log trampolines ---- */
 using HostAutoExtEntry = void (*)(void);
-struct AutoExtSlot { GuestAutoExtCb fn; HostAutoExtEntry tramp; };
 pthread_mutex_t g_global_cb_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_auto_ext_op_mutex = PTHREAD_MUTEX_INITIALIZER;
 SqliteTrampPool g_auto_ext_pool;
-std::vector<AutoExtSlot *> g_auto_ext_slots;
+std::unordered_map<GuestAutoExtCb, HostAutoExtEntry> g_auto_ext_map;
 
 static int sysv_auto_ext_dispatch(sqlite3 *db, char **pzErr, const sqlite3_api_routines *pApi, void *ctx)
 {
-    auto *slot = static_cast<AutoExtSlot *>(ctx);
-    GuestAutoExtCb fn = nullptr;
-    {
-        tt::ScopedLock lk(g_global_cb_mutex);
-        fn = slot ? slot->fn : nullptr;
-    }
+    auto fn = reinterpret_cast<GuestAutoExtCb>(ctx);
     if (!fn) return SQLITE_OK_;
     tt::AppCall app;
     return fn(db, pzErr, pApi);
@@ -2048,29 +2123,28 @@ static WINAPI int tt_sqlite3_auto_extension(void (WINAPI *xEntryPoint)(void))
     if (!xEntryPoint || !cb_fn_ok(xEntryPoint)) return SQLITE_MISUSE_;
     auto fn = reinterpret_cast<GuestAutoExtCb>(xEntryPoint);
     tt::ScopedLock op_lk(g_auto_ext_op_mutex);
-    AutoExtSlot *slot = nullptr;
+    HostAutoExtEntry tramp = nullptr;
     {
         tt::ScopedLock lk(g_global_cb_mutex);
-        for (AutoExtSlot *s : g_auto_ext_slots) {
-            if (s->fn == fn) return SQLITE_OK_;
-        }
-        for (AutoExtSlot *s : g_auto_ext_slots) {
-            if (!s->fn) { s->fn = fn; slot = s; break; }
-        }
-        if (!slot) {
-            auto *ns = new (std::nothrow) AutoExtSlot{ fn, nullptr };
-            if (!ns) return SQLITE_NOMEM_;
-            void *tramp = g_auto_ext_pool.alloc(reinterpret_cast<void *>(&sysv_auto_ext_dispatch), ns, 3);
-            if (!tramp) { delete ns; return SQLITE_NOMEM_; }
-            ns->tramp = reinterpret_cast<HostAutoExtEntry>(tramp);
-            g_auto_ext_slots.push_back(ns);
-            slot = ns;
-        }
+        if (__atomic_load_n(&g_auto_ext_open_inflight, __ATOMIC_SEQ_CST) == 0)
+            g_auto_ext_pool.drain_retired();
+        if (g_auto_ext_map.find(fn) != g_auto_ext_map.end()) return SQLITE_OK_;
+        if (!sq_hash_insert_ok(g_auto_ext_map)) return SQLITE_NOMEM_;
+        void *raw = g_auto_ext_pool.alloc(reinterpret_cast<void *>(&sysv_auto_ext_dispatch), reinterpret_cast<void *>(fn), 3);
+        if (!raw) return SQLITE_NOMEM_;
+        tramp = reinterpret_cast<HostAutoExtEntry>(raw);
+        g_auto_ext_map.emplace(fn, tramp);
+        __atomic_add_fetch(&g_tramp_live, 1u, __ATOMIC_RELEASE);
     }
-    int r = h->auto_extension(slot->tramp);
+    int r = h->auto_extension(tramp);
     if (r != SQLITE_OK_) {
         tt::ScopedLock lk(g_global_cb_mutex);
-        slot->fn = nullptr;
+        auto it = g_auto_ext_map.find(fn);
+        if (it != g_auto_ext_map.end() && it->second == tramp) {
+            g_auto_ext_map.erase(it);
+            __atomic_sub_fetch(&g_tramp_live, 1u, __ATOMIC_RELAXED);
+        }
+        g_auto_ext_pool.release(reinterpret_cast<void *>(tramp));
     }
     return r;
 }
@@ -2327,18 +2401,21 @@ static WINAPI int tt_sqlite3_cancel_auto_extension(void (WINAPI *xEntryPoint)(vo
     if (!h->cancel_auto_extension || !xEntryPoint) return 0;
     auto fn = reinterpret_cast<GuestAutoExtCb>(xEntryPoint);
     tt::ScopedLock op_lk(g_auto_ext_op_mutex);
-    AutoExtSlot *slot = nullptr;
+    HostAutoExtEntry tramp = nullptr;
     {
         tt::ScopedLock lk(g_global_cb_mutex);
-        for (AutoExtSlot *s : g_auto_ext_slots) {
-            if (s->fn == fn) { slot = s; break; }
-        }
+        auto it = g_auto_ext_map.find(fn);
+        if (it == g_auto_ext_map.end()) return 0;
+        tramp = it->second;
+        g_auto_ext_map.erase(it);
+        __atomic_sub_fetch(&g_tramp_live, 1u, __ATOMIC_RELAXED);
     }
-    if (!slot) return 0;
-    int r = h->cancel_auto_extension(slot->tramp);
+    int r = h->cancel_auto_extension(tramp);
     {
         tt::ScopedLock lk(g_global_cb_mutex);
-        slot->fn = nullptr;
+        bool busy = __atomic_load_n(&g_auto_ext_open_inflight, __ATOMIC_SEQ_CST) != 0;
+        g_auto_ext_pool.release(reinterpret_cast<void *>(tramp), busy);
+        if (!busy) g_auto_ext_pool.drain_retired();
     }
     return r;
 }
@@ -3160,6 +3237,7 @@ static WINAPI int tt_sqlite3_open(const char *filename, sqlite3 **ppDb)
     if (!h->open) return SQLITE_ERROR_;
     if (filename && !probe_cstr_opt(filename)) return SQLITE_MISUSE_;
     std::string path = filename ? translate_sqlite_path_utf8(filename) : std::string();
+    AutoExtOpenGuard open_guard;
     int r = h->open(filename ? path.c_str() : nullptr, ppDb);
     if (*ppDb) sq_reg(*ppDb, SQ_KIND_DB);
     return r;
@@ -3173,6 +3251,7 @@ static WINAPI int tt_sqlite3_open16(const void *filename, sqlite3 **ppDb)
     if (!h->open16) return SQLITE_ERROR_;
     if (filename && !probe_wstr_opt(filename)) return SQLITE_MISUSE_;
     if (!filename) {
+        AutoExtOpenGuard open_guard;
         int r = h->open16(nullptr, ppDb);
         if (*ppDb) sq_reg(*ppDb, SQ_KIND_DB);
         return r;
@@ -3182,6 +3261,7 @@ static WINAPI int tt_sqlite3_open16(const void *filename, sqlite3 **ppDb)
     std::string unix_path = translate_sqlite_path_utf8(u8.c_str());
     tt::U16 w16(unix_path.c_str());
     if (!w16.c_str()) return SQLITE_NOMEM_;
+    AutoExtOpenGuard open_guard;
     int r = h->open16(w16.c_str(), ppDb);
     if (*ppDb) sq_reg(*ppDb, SQ_KIND_DB);
     return r;
@@ -3198,6 +3278,7 @@ static WINAPI int tt_sqlite3_open_v2(const char *filename, sqlite3 **ppDb, int f
     /* Translate Windows default VFS names to default host VFS */
     const char *vfs = zVfs;
     if (vfs && (strcmp(vfs, "win32") == 0 || strcmp(vfs, "win32-longpath") == 0)) vfs = nullptr;
+    AutoExtOpenGuard open_guard;
     int r = h->open_v2(filename ? path.c_str() : nullptr, ppDb, flags, vfs);
     if (*ppDb) sq_reg(*ppDb, SQ_KIND_DB);
     return r;
@@ -3348,7 +3429,13 @@ static WINAPI void tt_sqlite3_reset_auto_extension(void)
     if (h->reset_auto_extension) h->reset_auto_extension();
     {
         tt::ScopedLock lk(g_global_cb_mutex);
-        for (AutoExtSlot *s : g_auto_ext_slots) s->fn = nullptr;
+        bool busy = __atomic_load_n(&g_auto_ext_open_inflight, __ATOMIC_SEQ_CST) != 0;
+        size_t n = g_auto_ext_map.size();
+        for (const auto &kv : g_auto_ext_map)
+            g_auto_ext_pool.release(reinterpret_cast<void *>(kv.second), busy);
+        g_auto_ext_map.clear();
+        if (!busy) g_auto_ext_pool.drain_retired();
+        if (n) __atomic_sub_fetch(&g_tramp_live, n, __ATOMIC_RELAXED);
     }
 }
 
@@ -4221,6 +4308,67 @@ static WINAPI void tt_sqlite3_win32_write_debug(const char *zBuf, int nBuf)
 /* builtin_module, before a program can see winsqlite3.dll: its data export sqlite3_version says the host library's version.
  * (Was a constructor: every program start opened libsqlite3 and looked up 300 names in it) */
 void tt_winsqlite3_init(void) { sq(); }
+
+/* Reclaim SqliteTrampPool slots & stale callback-pointer keys belonging to an unloaded guest module. */
+extern "C" void tt_winsqlite3_module_unloaded(const void *base, size_t size)
+{
+    if (!base || !size || !__atomic_load_n(&g_tramp_live, __ATOMIC_ACQUIRE)) return;
+    uintptr_t lo = reinterpret_cast<uintptr_t>(base);
+    uintptr_t hi = (size > UINTPTR_MAX - lo) ? UINTPTR_MAX : lo + size;
+    {
+        tt::ScopedLock lk(g_dtor_mutex);
+        for (auto it = g_dtor_map.begin(); it != g_dtor_map.end(); ) {
+            uintptr_t addr = reinterpret_cast<uintptr_t>(it->first);
+            if (addr >= lo && addr < hi) {
+                g_dtor_tramp_set.erase(it->second);
+                g_dtor_pool.release(reinterpret_cast<void *>(it->second));
+                it = g_dtor_map.erase(it);
+                __atomic_sub_fetch(&g_tramp_live, 1u, __ATOMIC_RELAXED);
+            } else {
+                ++it;
+            }
+        }
+    }
+    {
+        tt::ScopedLock lk(g_shadow_mutex);
+        for (auto it = g_shadow_map.begin(); it != g_shadow_map.end(); ) {
+            uintptr_t addr = reinterpret_cast<uintptr_t>(it->first);
+            if (addr >= lo && addr < hi) {
+                g_shadow_pool.release(reinterpret_cast<void *>(it->second));
+                it = g_shadow_map.erase(it);
+                __atomic_sub_fetch(&g_tramp_live, 1u, __ATOMIC_RELAXED);
+            } else {
+                ++it;
+            }
+        }
+    }
+    {
+        tt::ScopedLock op_lk(g_auto_ext_op_mutex);
+        for (;;) {
+            HostAutoExtEntry tramp = nullptr;
+            {
+                tt::ScopedLock lk(g_global_cb_mutex);
+                for (auto it = g_auto_ext_map.begin(); it != g_auto_ext_map.end(); ++it) {
+                    uintptr_t addr = reinterpret_cast<uintptr_t>(it->first);
+                    if (addr >= lo && addr < hi) {
+                        tramp = it->second;
+                        g_auto_ext_map.erase(it);
+                        __atomic_sub_fetch(&g_tramp_live, 1u, __ATOMIC_RELAXED);
+                        break;
+                    }
+                }
+            }
+            if (!tramp) break;
+            if (g_sq.cancel_auto_extension) g_sq.cancel_auto_extension(tramp);
+            {
+                tt::ScopedLock lk(g_global_cb_mutex);
+                bool busy = __atomic_load_n(&g_auto_ext_open_inflight, __ATOMIC_SEQ_CST) != 0;
+                g_auto_ext_pool.release(reinterpret_cast<void *>(tramp), busy);
+                if (!busy) g_auto_ext_pool.drain_retired();
+            }
+        }
+    }
+}
 
 /* ==========================================================================
  * Export table: all 294 REAL-Wine exports of winsqlite3.dll

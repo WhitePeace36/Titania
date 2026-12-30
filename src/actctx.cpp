@@ -696,26 +696,7 @@ static std::string child_ci(const std::string &dir, const std::string &name)
 static bool read_file(const std::string &path, std::string &out)
 {
     reads_from(path);
-    struct stat st = {};
-    int fd = open_reg_ro_nb(path.c_str(), &st);
-    if (fd < 0) return false;
-    if (st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) { close(fd); return false; }
-    out.clear();
-    if (!tt::try_str_reserve(out, (size_t)st.st_size)) { close(fd); return false; }
-    char buf[2048];
-    for (;;) {
-        ssize_t n;
-        do { n = read(fd, buf, sizeof buf); } while (n < 0 && errno == EINTR);
-        if (n < 0) { close(fd); out.clear(); return false; }
-        if (n == 0) break;
-        size_t need = 0;
-        if (!tt::checked_add(out.size(), (size_t)n, &need) || !tt::try_str_reserve(out, need)) {
-            close(fd); out.clear(); return false;
-        }
-        out.append(buf, (size_t)n);
-    }
-    close(fd);
-    return !out.empty();
+    return tt_read_regular_file(path.c_str(), out, SIZE_MAX) && !out.empty();
 }
 static bool parse_version(const char *v, uint64_t *out)
 {

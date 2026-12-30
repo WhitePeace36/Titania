@@ -37,20 +37,6 @@ constexpr NTSTATUS ST_OK = 0, ST_OVERFLOW = (NTSTATUS)0x80000005, ST_TOO_SMALL =
 constexpr ULONG TAG_MOUNT_POINT = 0xA0000003u, TAG_SYMLINK = TT_REPARSE_TAG_SYMLINK;
 constexpr ULONG FSCTL_SET = 0x900A4, FSCTL_GET = 0x900A8, FSCTL_DELETE = 0x900AC;
 
-/* CRS-1: sync parent directory so rename()/mkdir() mutations are crash-durable. */
-void sync_parent_dir(const std::string &path)
-{
-    tt::KeepErrno keep_errno;
-    size_t sl = path.find_last_of('/');
-    while (sl != std::string::npos && sl > 0 && path[sl - 1] == '/') sl--;
-    std::string dir = (sl == std::string::npos) ? std::string(".") : (sl == 0 ? std::string("/") : path.substr(0, sl));
-    int dfd = tt_open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) {
-        (void)tt_fd_sync(dfd, false);
-        close(dfd);
-    }
-}
-
 struct InodeKey {
     dev_t dev; ino_t ino;
     bool operator<(const InodeKey &o) const { return dev < o.dev || (dev == o.dev && ino < o.ino); }
@@ -93,11 +79,7 @@ struct ReparseData {
         if (want > (uint64_t)INT64_MAX) return false;
         if (want == size()) return true;
         if (fd < 0 && want > INLINE_MAX && !promote_to_fd()) return false;
-        if (fd >= 0) {
-            int r;
-            do { r = ftruncate(fd, (off_t)want); } while (r < 0 && errno == EINTR);
-            return r == 0;
-        }
+        if (fd >= 0) return tt_ftruncate_eintr(fd, (off_t)want) == 0;
         if (!want) { free(p); p = nullptr; n = 0; return true; }
         uint8_t *q = (uint8_t *)realloc(p, (size_t)want);
         if (!q) return false;
@@ -530,7 +512,7 @@ NTSTATUS set_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
         unlink(tmp.c_str());
         return errno_status(e);
     }
-    sync_parent_dir(path);
+    (void)tt_sync_parent_dir(path.c_str());
     if (link) { raw_reparse_del(st.st_dev, st.st_ino); tt_link_mark_drop(path.c_str(), &st); }
     tt_link_mark_set(path.c_str(), tag, dir);
     if (save_rt) tt_link_rtarget_set(path.c_str(), rt_flags, rt_sub, rt_print);
@@ -601,7 +583,7 @@ NTSTATUS delete_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
         raw_reparse_del(ls.st_dev, ls.st_ino);
         tt_link_mark_drop(path.c_str(), &ls);
         if (mkdir(path.c_str(), 0755)) { int e = errno; if (symlink(tbuf.get(), path.c_str())) {} return errno_status(e); }   /* the link back */
-        sync_parent_dir(path);
+        (void)tt_sync_parent_dir(path.c_str());
         return rebind(o, path, (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)), false, true);
     }
     std::string tmp = temp_name(path);
@@ -667,9 +649,7 @@ NTSTATUS delete_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
             if (off < saved_len) off = end;
         }
         close(saved_fd);
-        int tr;
-        do { tr = ftruncate(fd, (off_t)saved_len); } while (tr < 0 && errno == EINTR);
-        if (tr < 0 || lseek(fd, 0, SEEK_SET) < 0) {
+        if (tt_ftruncate_eintr(fd, (off_t)saved_len) < 0 || lseek(fd, 0, SEEK_SET) < 0) {
             int e = errno; close(fd); unlink(tmp.c_str()); return errno_status(e);
         }
     } else if (saved_len) {
@@ -679,7 +659,7 @@ NTSTATUS delete_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
     }
     if (int se = tt_fd_sync(fd, false)) { close(fd); unlink(tmp.c_str()); return errno_status(se); }
     if (rename(tmp.c_str(), path.c_str())) { int e = errno; close(fd); unlink(tmp.c_str()); return errno_status(e); }
-    sync_parent_dir(path);
+    (void)tt_sync_parent_dir(path.c_str());
     if (reparse_data_cnt.load(std::memory_order_acquire) || reparse_pos_cnt.load(std::memory_order_acquire)) {
         tt::ScopedLock l(raw_reparse_lock);
         if (reparse_data_map.erase({ ls.st_dev, ls.st_ino }))

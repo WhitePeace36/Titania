@@ -110,16 +110,10 @@ uint64_t tt_pidns_id(void);          /* hbroker.cpp */
 uint64_t tt_ns_cookie(void);         /* hbroker.cpp: boot + pid1 start time, 0 = unknown */
 static DWORD shared_host_pid(const char *group_cmd, bool wait);
 static DWORD host_pid(int g, bool wait);   /* -1: services.exe */
-static int open_eintr(const char *path, int flags, mode_t mode = 0)
-{
-    int fd;
-    do { fd = open(path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
-    return fd;
-}
 /* Non-blocking regular-file open: avoids FIFO hangs under locks (H20-S5-15). */
 static int open_reg_eintr(const char *path, int flags, mode_t mode = 0)
 {
-    int fd = open_eintr(path, flags | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, mode);
+    int fd = tt_open_eintr(path, flags | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, mode);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -441,7 +435,7 @@ bool resolve_driver_unix_path(const std::string &raw, std::string &out_unix, DWO
  * Returns 0 if valid PE32+ x64 image, else Win32 error (ERROR_BAD_EXE_FORMAT / ERROR_ACCESS_DENIED). */
 DWORD validate_driver_pe(const std::string &unix_path)
 {
-    int fd = open_eintr(unix_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = tt_open_eintr(unix_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return errno == EACCES ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return ERROR_ACCESS_DENIED; }
@@ -606,23 +600,13 @@ std::string state_path(const std::string &n) { return valid_svc_filename(n) ? di
 std::string args_path(const std::string &n) { return valid_svc_filename(n) ? dir() + "/" + lower(n) + ".args" : std::string(); }
 /* a standard service's stored descriptor (SetServiceObjectSecurity; it has no .conf), as the SCM's scm.sd */
 std::string sd_path(const std::string &n) { return valid_svc_filename(n) ? dir() + "/" + lower(n) + ".sd" : std::string(); }
-void sync_parent_dir(const std::string &path)
-{
-    size_t slash = path.rfind('/');
-    std::string d = (slash == std::string::npos) ? std::string(".") : (slash == 0 ? std::string("/") : path.substr(0, slash));
-    int dfd = open_eintr(d.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-    if (dfd >= 0) {
-        (void)tt_fd_sync(dfd, false);
-        close(dfd);
-    }
-}
 /* 0, or the Windows error (a full disk: ERROR_DISK_FULL), the old file untouched */
 DWORD write_atomic(const std::string &path, const void *data, size_t len, bool do_fsync = true)
 {
     if (path.empty()) return ERROR_INVALID_NAME_;
     if (in_dir([&] { return tt_write_file_atomic(path.c_str(), data, len, 0644, do_fsync) ? 0 : -1; }))
         return tt_errno_to_win(errno);
-    if (do_fsync) sync_parent_dir(path);
+    if (do_fsync) (void)tt_sync_parent_dir(path.c_str());
     return 0;
 }
 DWORD write_atomic(const std::string &path, const std::string &data, bool do_fsync = true)
@@ -661,7 +645,7 @@ struct db_lock {
     bool ok;
     db_lock()
     {
-        int fd = in_dir([] { return open_eintr((dir() + "/scm.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); });
+        int fd = in_dir([] { return tt_open_eintr((dir() + "/scm.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); });
         f.reset(fd);
         ok = fd >= 0 && !f.lock_for(LOCK_EX, (unsigned)std::min(answer_ms(), 5000));
         if (!ok) tt_set_last_error(errno == EWOULDBLOCK ? ERROR_SERVICE_DATABASE_LOCKED : tt_errno_to_win(errno));
@@ -1149,7 +1133,7 @@ DWORD store_config(const config &c, const config *old, DWORD level, bool write_s
     bool made = false;
     DWORD e = registry_write(c, level, &made, write_start);
     if (!e && rename(tmp.c_str(), p.c_str())) e = tt_errno_to_win(errno);
-    if (!e) { sync_parent_dir(p); return 0; }
+    if (!e) { (void)tt_sync_parent_dir(p.c_str()); return 0; }
     unlink(tmp.c_str());
     if (old) registry_write(*old, level, nullptr, write_start);
     else if (made) registry_delete(c.name);
@@ -1169,7 +1153,7 @@ void cancel_svc_watches_locked(svc_handle *sh);
 void kick_watches(void);   /* something NotifyServiceStatusChange reports may have changed in this process */
 /* Which services some program has a handle to: each process holds the byte at the name's place in <prefix>/services/handles.lock
  * shared while it has one, so that a program that ends without CloseServiceHandle counts no longer */
-int open_handles_lock(void) { return in_dir([] { return open_eintr((dir() + "/handles.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); }); }
+int open_handles_lock(void) { return in_dir([] { return tt_open_eintr((dir() + "/handles.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); }); }
 off_t handles_at(const std::string &key) { return (off_t)(tt_fnv1a_64(key.data(), key.size()) >> 2); }
 int handles_fd(void) { static const int fd = open_handles_lock(); return fd; }
 /* a new handle to `name`; false: the service has just been removed */
@@ -2166,7 +2150,7 @@ static bool keep_env(const char *e)
 /* dir()/name opened for flock, at fd 10 or above (never a child's 0-4), close-on-exec; -1 */
 static int open_lock(const std::string &name)
 {
-    int fd = in_dir([&] { return open_eintr((dir() + "/" + name).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); });
+    int fd = in_dir([&] { return tt_open_eintr((dir() + "/" + name).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); });
     if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }
     return fd;
 }
@@ -2451,7 +2435,7 @@ bool tt_is_passive_explorer(const tt_procinfo &p)
  * versions replace it with a new one, never a link */
 static void list_host(const std::string &name, pid_t child)
 {
-    const int fd = in_dir([&] { return open_eintr((dir() + "/" + name + ".pid").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644); });
+    const int fd = in_dir([&] { return tt_open_eintr((dir() + "/" + name + ".pid").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644); });
     if (fd < 0) return;
     char e[64];
     const int n = snprintf(e, sizeof e, "%-10u %-20llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
@@ -2866,7 +2850,7 @@ extern bool tt_prefix_live_try(int fd);
 static bool session_starting(void)
 {
     const char *rd = tt_prefix_run_dir();
-    const int fd = rd && *rd ? open_eintr((std::string(rd) + "/prefix-live.lock").c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW) : -1;
+    const int fd = rd && *rd ? tt_open_eintr((std::string(rd) + "/prefix-live.lock").c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW) : -1;
     if (fd < 0) return false;
     const bool none = tt_prefix_live_try(fd);
     if (none) tt_flock_close_ns(fd);
