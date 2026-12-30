@@ -23654,3 +23654,19 @@ src/directml.cpp                      ^test_h49_p1_uni4_com5_rem_1440\b
 src/dbgeng.cpp                        ^test_h49_p1_uni4_com5_rem_1440\b
 src/dmusic.cpp                        ^test_h49_p1_uni4_com5_rem_1440\b
 tests/test_h49_p1_uni4_com5_rem_1440.c ^test_h49_p1_uni4_com5_rem_1440\b
+
+# test_h49_p1_prf7_com2_4_1440: Bug Hunt 49 Wave 8 (H49-PRF-07, H49-COM-02/03/05, H49-UNI-03/04)
+src/ws2_32_sock.cpp                   ^test_h49_p1_prf7_com2_4_1440\b
+src/user32_misc.cpp                   ^test_h49_p1_prf7_com2_4_1440\b
+src/user32_input.cpp                  ^test_h49_p1_prf7_com2_4_1440\b
+src/winmm_wave.cpp                    ^test_h49_p1_prf7_com2_4_1440\b
+src/combase_winrt_co_ext.cpp          ^test_h49_p1_prf7_com2_4_1440\b
+src/p123_com_classes.cpp              ^test_h49_p1_prf7_com2_4_1440\b
+src/shcore_ext.cpp                    ^test_h49_p1_prf7_com2_4_1440\b
+src/wmi.cpp                           ^test_h49_p1_prf7_com2_4_1440\b
+src/mfplay.cpp                        ^test_h49_p1_prf7_com2_4_1440\b
+src/mfreader.cpp                      ^test_h49_p1_prf7_com2_4_1440\b
+src/mfsource.cpp                      ^test_h49_p1_prf7_com2_4_1440\b
+src/mfwriter.cpp                      ^test_h49_p1_prf7_com2_4_1440\b
+src/mfplat.cpp                        ^test_h49_p1_prf7_com2_4_1440\b
+tests/test_h49_p1_prf7_com2_4_1440.c  ^test_h49_p1_prf7_com2_4_1440\b

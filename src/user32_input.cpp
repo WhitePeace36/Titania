@@ -1554,8 +1554,9 @@ static RECT virtual_screen_rect(void)
     return v;
 }
 static BOOL set_cursor_pos_impl(int x, int y, RECT v, uint32_t topo = 0, uint32_t tctx = 0, uint32_t pctx = 0);
-static WINAPI BOOL tt_SetPhysicalCursorPos(int x, int y)
+static WINAPI __attribute__((noinline, cold)) BOOL set_physical_cursor_pos_slow(int x, int y)
 {
+    if (proc_dpi_aware() == 2) __atomic_store_n(&g_phys_eq_pm, true, __ATOMIC_RELEASE);
     int mi = monitor_from_phys_point(x, y);
     uint32_t saved_ctx = thread_dpi_ctx;
     thread_dpi_ctx = 0;
@@ -1570,6 +1571,12 @@ static WINAPI BOOL tt_SetPhysicalCursorPos(int x, int y)
         ly = ph > 0 ? lr.top + MulDiv_(y - pr.top, lh, ph) : lr.top + (y - pr.top);
     }
     return set_cursor_pos_impl(lx, ly, v);
+}
+static WINAPI TT_NOSP BOOL tt_SetPhysicalCursorPos(int x, int y)
+{
+    if (__builtin_expect(__atomic_load_n(&g_phys_eq_pm, __ATOMIC_ACQUIRE) && !thread_dpi_ctx, 1))
+        return tt_user32::tt_SetCursorPos(x, y);
+    return set_physical_cursor_pos_slow(x, y);
 }
 /* Update GetCursorPos() from compositor logical desktop coordinates (e.g. StatusNotifierItem tray clicks)
  * without warping the Wayland pointer or posting synthetic WM_MOUSEMOVE. Safe from native threads (no TEB). */

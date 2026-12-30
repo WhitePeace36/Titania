@@ -108,8 +108,36 @@ class MediaType final : public Attributes<MediaType, IMFFormatMediaType_> {
     /* GetFormat results stay valid until the type is released: a pointer handed out is never freed
        while the type lives; an unchanged format returns the same block */
     std::vector<std::pair<void *, UINT>> formats_;
+    LONG mt_refs_ = 1;
 public:
-    ~MediaType() { for (auto &f : formats_) tt_CoTaskMemFree(f.first); }
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<MediaType *>(p);
+        if (!self) return;
+        if (tt_unwind_ending) return;
+        tt::UnwindUndo cont(self, destroy_cb, false, true);
+        while (!self->formats_.empty()) {
+            void *ptr = self->formats_.back().first;
+            self->formats_.pop_back();
+            tt_CoTaskMemFree(ptr);
+        }
+        while (!self->items_.empty()) {
+            auto it = std::move(self->items_.back());
+            self->items_.pop_back();
+            (void)it;
+        }
+        cont.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(MediaType *p) { destroy_cb(p); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&mt_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&mt_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
+        return (ULONG)r;
+    }
+    ~MediaType() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -1071,11 +1099,38 @@ class EventQueue final : public tt::Com<EventQueue, IMFMediaEventQueue_> {
         return r;
     }
 public:
+    LONG eq_refs_ = 1;
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<EventQueue *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb, false, true);
+            while (!self->events_.empty()) {
+                IMFMediaEvent_ *e = self->events_.back();
+                self->events_.pop_back();
+                tt::com_release_safe(e);
+            }
+            while (!self->completed_.empty()) {
+                IMFMediaEvent_ *e = self->completed_.back().second;
+                self->completed_.pop_back();
+                tt::com_release_safe(e);
+            }
+            if (auto *x = self->waiting_) { self->waiting_ = nullptr; tt::com_release_safe(x); }
+            cont.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(EventQueue *p) { destroy_cb(p); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&eq_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&eq_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
+        return (ULONG)r;
+    }
     ~EventQueue()
     {
-        for (auto *e : events_) tt::com_release_safe(e);
-        for (auto &p : completed_) tt::com_release_safe(p.second);
-        tt::com_release_safe(waiting_);
         pthread_cond_destroy(&c_);
         pthread_mutex_destroy(&m_);
     }
@@ -3054,13 +3109,32 @@ public:
     UINT64 release_next_ = 0;
     bool ready_enqueued_ = false;
 
+    LONG dso_refs_ = 1;
     D3D12SyncObject(void *dev, void *ready_fence, void *release_fence)
         : dev_(dev), ready_fence_(ready_fence), release_fence_(release_fence) {}
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<D3D12SyncObject *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb, false, true);
+            if (auto *x = self->ready_fence_) { self->ready_fence_ = nullptr; tt::com_release_safe(tt_d3d::unk(x)); }
+            if (auto *x = self->release_fence_) { self->release_fence_ = nullptr; tt::com_release_safe(tt_d3d::unk(x)); }
+            if (auto *x = self->dev_) { self->dev_ = nullptr; tt::com_release_safe(tt_d3d::unk(x)); }
+            cont.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(D3D12SyncObject *p) { destroy_cb(p); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&dso_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&dso_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
+        return (ULONG)r;
+    }
     ~D3D12SyncObject()
     {
-        if (ready_fence_) tt::com_release_safe(tt_d3d::unk(ready_fence_));
-        if (release_fence_) tt::com_release_safe(tt_d3d::unk(release_fence_));
-        if (dev_) tt::com_release_safe(tt_d3d::unk(dev_));
         pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

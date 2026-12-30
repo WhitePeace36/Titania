@@ -557,8 +557,9 @@ struct MftBox {
     void drop()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            IMFTransform_ *m = p;
             delete this;
+            if (m && !tt_unwind_ending) tt::com_release_safe(m);
         }
     }
 };
@@ -606,16 +607,27 @@ struct Stream {
         next_apts = last_vpts = AV_NOPTS_VALUE;
         mode = NONE;
     }
+    void drain_guest()
+    {
+        close_codec();
+        while (!mfts.empty()) {
+            MftBox *b = mfts.back().box;
+            mfts.pop_back();
+            if (b) b->drop();
+        }
+        while (!out.empty()) {
+            IMFSample_ *x = out.back();
+            out.pop_back();
+            tt::com_release_safe(x);
+        }
+        if (auto *x = target) { target = nullptr; tt::com_release_safe(x); }
+        if (auto *x = input) { input = nullptr; tt::com_release_safe(x); }
+        if (auto *x = params) { params = nullptr; tt::com_release_safe(x); }
+        if (auto *x = sink) { sink = nullptr; tt::com_release_safe(x); }
+    }
     ~Stream()
     {
         close_codec();
-        for (auto &e : mfts) if (e.box) e.box->drop();
-        mfts.clear();
-        for (auto *s : out) s->Release();
-        if (target) target->Release();
-        if (input) input->Release();
-        if (params) params->Release();
-        if (sink) sink->Release();
         pthread_cond_destroy(&throttle_cond);
     }
 };
@@ -677,9 +689,10 @@ public:
     /* media sink */
     IMFMediaSink_ *sink_ = nullptr;
     IMFPresentationClock_ *clock_ = nullptr;
+    bool clock_stopped_ = false;
 
     void ref() { __atomic_add_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL); }
-    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) destroy_cb(this); }
     bool is_quit() { tt::ScopedLock l(lock_); return quit_; }
 
     void wake_throttled_all_locked()
@@ -712,17 +725,54 @@ public:
         return (ULONG)r;
     }
 
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<Writer *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb, false, true);
+            while (!self->ops_.empty()) {
+                IMFSample_ *x = self->ops_.back().sample;
+                self->ops_.pop_back();
+                tt::com_release_safe(x);
+            }
+            while (!self->streams_.empty()) {
+                Stream *s = self->streams_.back();
+                if (auto *ev = s->events) { s->events = nullptr; ev->detach(); ev->Release(); }
+                s->drain_guest();
+                self->streams_.pop_back();
+                delete s;
+            }
+            if (self->fmt_) { av.avformat_free_context(self->fmt_); self->fmt_ = nullptr; }
+            if (self->io_) { av.av_free(self->io_->buffer); av.avio_context_free(&self->io_); }
+            if (self->bs_ && self->own_bs_) {
+                self->own_bs_ = false;
+                if (tt_probe_com_iface(self->bs_, 15, true)) { tt::AppCall app; self->bs_->Close(); }
+            }
+            if (auto *x = self->bs_) { self->bs_ = nullptr; tt::com_release_safe(x); }
+            if (self->clock_ && !self->clock_stopped_) {
+                self->clock_stopped_ = true;
+                self->clock_->Stop();
+            }
+            if (auto *x = self->clock_) { self->clock_ = nullptr; x->Release(); }
+            if (auto *x = self->sink_) { self->sink_ = nullptr; tt::com_release_safe(x); }
+            if (auto *x = self->callback2_) { self->callback2_ = nullptr; tt::com_release_safe(x); }
+            if (auto *x = self->callback_) { self->callback_ = nullptr; tt::com_release_safe(x); }
+            cont.end();
+        } else {
+            while (!self->streams_.empty()) {
+                Stream *s = self->streams_.back();
+                self->streams_.pop_back();
+                delete s;
+            }
+            if (self->fmt_) { av.avformat_free_context(self->fmt_); self->fmt_ = nullptr; }
+            if (self->io_) { av.av_free(self->io_->buffer); av.avio_context_free(&self->io_); }
+        }
+        delete self;
+    }
+
     ~Writer()
     {
-        for (auto &op : ops_) tt::com_release_safe(op.sample);
-        for (auto *s : streams_) { if (s->events) { s->events->detach(); s->events->Release(); } delete s; }
-        if (fmt_) av.avformat_free_context(fmt_);
-        if (io_) { av.av_free(io_->buffer); av.avio_context_free(&io_); }
-        if (bs_) { if (own_bs_) { tt::AppCall app; bs_->Close(); } tt::com_release_safe(bs_); }
-        if (clock_) { clock_->Stop(); clock_->Release(); }
-        tt::com_release_safe(sink_);
-        tt::com_release_safe(callback2_);
-        tt::com_release_safe(callback_);
         pthread_cond_destroy(&worker_cond_);
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);

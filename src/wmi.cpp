@@ -7808,9 +7808,9 @@ public:
         IWbemClassObject *co = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = ns->GetObject(bp, 0, ctx, &co, nullptr); }
+        if (SUCCEEDED(hr) && co) refs.hold(co, [](void *p) { tt::com_release_safe(static_cast<IWbemClassObject *>(p)); });
         if (bp) refs.undo(bp);
         if (FAILED(hr) || !co) return FAILED(hr) ? hr : WBEM_E_NOT_FOUND;
-        refs.hold(co, [](void *p) { tt::com_release_safe(static_cast<IWbemClassObject *>(p)); });
         if (!tt_probe_com_iface(co, 6, true)) return WBEM_E_FAILED;
         auto *ns_box = WmiBox<IWbemServices>::make(ns);
         if (!ns_box) return E_OUTOFMEMORY;

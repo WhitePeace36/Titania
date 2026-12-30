@@ -467,6 +467,7 @@ std::vector<uint32_t> user_handle_free_slots;
 uint64_t user_handle_gen_seq = 2;
 pthread_rwlock_t user_objects_lock = PTHREAD_RWLOCK_INITIALIZER;
 pthread_once_t user_objects_once = PTHREAD_ONCE_INIT;
+bool user_objects_inited = false;
 HANDLE process_winsta = (HANDLE)(uintptr_t)0x4E00;   /* cannot be closed: its object stays */
 bool process_winsta_interactive;   /* atomic: that object's, for every question about a monitor (is_interactive_winsta) */
 HANDLE input_desktop_handle = (HANDLE)(uintptr_t)0x4E01;
@@ -516,9 +517,18 @@ void user_objects_init_once(void)
         }
     }
     process_winsta_interactive = user_objects[0].interactive;
+    __atomic_store_n(&user_objects_inited, true, __ATOMIC_RELEASE);
     tt_set_last_error(saved_le);
 }
-void ensure_user_objects_init(void) { pthread_once(&user_objects_once, user_objects_init_once); }
+static WINAPI __attribute__((noinline, cold)) void ensure_user_objects_init_slow_ms(void)
+{
+    pthread_once(&user_objects_once, user_objects_init_once);
+}
+static inline __attribute__((always_inline)) void ensure_user_objects_init(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&user_objects_inited, __ATOMIC_ACQUIRE), 0))
+        ensure_user_objects_init_slow_ms();
+}
 
 void service_winsta_name(char *out, size_t n)
 {
@@ -912,11 +922,10 @@ bool tt_user_object_name(HANDLE h, bool *desktop, char *name, size_t n, DWORD *a
     snprintf(name, n, "%s", o->name);
     return true;
 }
-static WINAPI HANDLE tt_GetProcessWindowStation(void)
+static WINAPI TT_NOSP HANDLE tt_GetProcessWindowStation(void)
 {
     ensure_user_objects_init();
-    tt::ScopedRdLock l(user_objects_lock);
-    return process_winsta;
+    return __atomic_load_n(&process_winsta, __ATOMIC_ACQUIRE);
 }
 static WINAPI BOOL tt_SetProcessWindowStation(HANDLE h)
 {
@@ -924,7 +933,7 @@ static WINAPI BOOL tt_SetProcessWindowStation(HANDLE h)
     tt::ScopedWrLock l(user_objects_lock);
     user_object *o = user_obj_locked(h);
     if (!o || o->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    process_winsta = h;
+    __atomic_store_n(&process_winsta, h, __ATOMIC_RELEASE);
     __atomic_store_n(&process_winsta_interactive, o->interactive, __ATOMIC_RELEASE);
     return TRUE;
 }

@@ -1381,19 +1381,32 @@ public:
     WrapPropStore wrap_propstore_{ this };
     bool closed_ = false;
 
+    LONG bsw_refs_ = 1;
     ByteStreamWrapper(IMFByteStream_ *s, IMFAttributes_ *a, IMFMediaEventGenerator_ *e, IPropertyStore_bs *p)
         : stream_(s), attrs_(a), events_(e), propstore_(p) {}
-    ~ByteStreamWrapper()
+    static void destroy_cb(void *p)
     {
-        auto *a = attrs_; attrs_ = nullptr;
-        auto *e = events_; events_ = nullptr;
-        auto *p = propstore_; propstore_ = nullptr;
-        auto *s = stream_; stream_ = nullptr;
-        if (a && probe_com_slot(a, 2)) tt::com_release_safe(a);
-        if (e && probe_com_slot(e, 2)) tt::com_release_safe(e);
-        if (p && probe_com_slot(p, 2)) tt::com_release_safe(p);
-        if (s && probe_com_slot(s, 2)) tt::com_release_safe(s);
+        auto *self = static_cast<ByteStreamWrapper *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb, false, true);
+            if (auto *a = self->attrs_) { self->attrs_ = nullptr; if (probe_com_slot(a, 2)) tt::com_release_safe(a); }
+            if (auto *e = self->events_) { self->events_ = nullptr; if (probe_com_slot(e, 2)) tt::com_release_safe(e); }
+            if (auto *pr = self->propstore_) { self->propstore_ = nullptr; if (probe_com_slot(pr, 2)) tt::com_release_safe(pr); }
+            if (auto *s = self->stream_) { self->stream_ = nullptr; if (probe_com_slot(s, 2)) tt::com_release_safe(s); }
+            cont.end();
+        }
+        delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(ByteStreamWrapper *p) { destroy_cb(p); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&bsw_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&bsw_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
+        return (ULONG)r;
+    }
+    ~ByteStreamWrapper() = default;
     bool is_closed() const { return __atomic_load_n(&closed_, __ATOMIC_ACQUIRE); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

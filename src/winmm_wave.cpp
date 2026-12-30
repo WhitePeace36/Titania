@@ -261,10 +261,14 @@ struct wave_out {
     wave_out &operator=(const wave_out &) = delete;
 };
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 pthread_mutex_t handles_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t handles_idle = PTHREAD_COND_INITIALIZER;
 constexpr uint32_t WAVE_SLOT_CLOSING = 0x80000000u;
-template <class T> struct WaveSlot {
+template <class T> struct alignas(64) WaveSlot {
     T *w = nullptr;
     uint32_t refs = 0;   /* low 31 bits: active users; bit 31: WAVE_SLOT_CLOSING */
 };
@@ -276,14 +280,33 @@ template <class T> struct WaveChunk {
 template <class T> struct WaveTable {
     WaveChunk<T> first;
 };
+static WINAPI __attribute__((noinline, cold)) void wave_slot_wake_ms(void)
+{
+    tt::ScopedLock l(handles_lock);
+    pthread_cond_broadcast(&handles_idle);
+}
+template <class T> static inline __attribute__((always_inline)) void wave_slot_release_inline(WaveSlot<T> *s)
+{
+    uint32_t prev = __atomic_fetch_sub(&s->refs, 1u, __ATOMIC_ACQ_REL);
+    if (__builtin_expect(prev == (WAVE_SLOT_CLOSING | 1u), 0)) wave_slot_wake_ms();
+}
 template <class T> void wave_slot_release(void *p)
 {
     if (!p) return;
-    auto *s = (WaveSlot<T> *)p;
-    uint32_t prev = __atomic_fetch_sub(&s->refs, 1u, __ATOMIC_ACQ_REL);
-    if (__builtin_expect(prev == (WAVE_SLOT_CLOSING | 1u), 0)) {
-        tt::ScopedLock l(handles_lock);
-        pthread_cond_broadcast(&handles_idle);
+    wave_slot_release_inline((WaveSlot<T> *)p);
+}
+static WINAPI __attribute__((noinline, cold)) void wave_raise_write_fault_ms(void)
+{
+    tt_raise_guest_fault(true);
+}
+static inline __attribute__((always_inline)) void wave_touch_hdr(WAVEHDR_ *hdr)
+{
+    uintptr_t a = (uintptr_t)hdr, last = a + sizeof(WAVEHDR_) - 1;
+    if (__builtin_expect(last < a, 0)) last = ~(uintptr_t)0;
+    while (__builtin_expect(!tt_touch_write_byte((void *)a), 0)) wave_raise_write_fault_ms();
+    if (__builtin_expect((a | 4095u) < last, 0)) {
+        uintptr_t p2 = (a | 4095u) + 1;
+        while (__builtin_expect(!tt_touch_write_byte((void *)p2), 0)) wave_raise_write_fault_ms();
     }
 }
 template <class T> bool wave_table_insert_locked(WaveTable<T> &tab, T *w)
@@ -344,7 +367,7 @@ public:
                     if (__atomic_compare_exchange_n(&s.refs, &r, r + 1u, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
                 }
                 if (__atomic_load_n(&s.w, __ATOMIC_ACQUIRE) != (T *)h) {
-                    wave_slot_release<T>(&s);
+                    wave_slot_release_inline(&s);
                     return;
                 }
                 slot_ = &s;
@@ -354,12 +377,12 @@ public:
             }
         }
     }
-    ~WaveUse()
+    __attribute__((always_inline)) ~WaveUse()
     {
         if (!slot_) return;
         tt::NoStop ns;
         entry_.pop();
-        wave_slot_release<T>(slot_);
+        wave_slot_release_inline(slot_);
     }
     WaveUse(const WaveUse &) = delete;
     WaveUse &operator=(const WaveUse &) = delete;
@@ -1019,10 +1042,10 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
     fire_cb(cb, WOM_CLOSE, 0);
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_waveOutPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_waveOutPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
     if (!hdr || size < sizeof(WAVEHDR_)) return MMSYSERR_INVALPARAM;
-    tt_guest_touch(hdr, sizeof(WAVEHDR_));
+    wave_touch_hdr(hdr);
     WaveOutUse u(h);
     if (!u.get()) return MMSYSERR_INVALHANDLE;
     return prepare(hdr);
@@ -1244,13 +1267,15 @@ static WINAPI MMRESULT tt_waveOutSetVolume(HANDLE h, DWORD vol)
 }
 /* a handle opened on WAVE_MAPPER reports WAVE_MAPPER (Windows; Wine's wave.c; bug: the default
  * device's ID) */
-static WINAPI MMRESULT tt_waveOutGetID(HANDLE h, UINT *id)
+static WINAPI TT_NOSP MMRESULT tt_waveOutGetID(HANDLE h, UINT *id)
 {
-    if (!id || !tt_mem_writable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
+    if (__builtin_expect(!id || !tt_touch_write_byte(id) ||
+                         !tt_touch_write_byte((char *)id + sizeof(*id) - 1), 0))
+        return MMSYSERR_INVALPARAM;
     WaveOutUse u(h);
     wave_out *w = u.get();
-    if (!w) return MMSYSERR_INVALHANDLE;
-    *id = w->dev;
+    if (__builtin_expect(!w, 0)) return MMSYSERR_INVALHANDLE;
+    if (__builtin_expect(!tt_poke(id, w->dev), 0)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 /* waveOutMessage/waveInMessage on a device ID, WAVE_MAPPER or a handle: the driver messages programs
@@ -1299,10 +1324,10 @@ MMRESULT dev_message(int flow, UINT dev, UINT m, DWORD_PTR a, DWORD_PTR b)
     }
     return MMSYSERR_NOTSUPPORTED;
 }
-static WINAPI MMRESULT tt_waveOutGetPitch(HANDLE h, DWORD *p) { if (!p) return MMSYSERR_INVALPARAM; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_waveOutSetPitch(HANDLE h, DWORD p) { (void)p; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_waveOutGetPlaybackRate(HANDLE h, DWORD *p) { if (!p) return MMSYSERR_INVALPARAM; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_waveOutSetPlaybackRate(HANDLE h, DWORD p) { (void)p; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
+static WINAPI TT_NOSP MMRESULT tt_waveOutGetPitch(HANDLE h, DWORD *p) { if (!p) return MMSYSERR_INVALPARAM; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
+static WINAPI TT_NOSP MMRESULT tt_waveOutSetPitch(HANDLE h, DWORD p) { (void)p; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
+static WINAPI TT_NOSP MMRESULT tt_waveOutGetPlaybackRate(HANDLE h, DWORD *p) { if (!p) return MMSYSERR_INVALPARAM; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
+static WINAPI TT_NOSP MMRESULT tt_waveOutSetPlaybackRate(HANDLE h, DWORD p) { (void)p; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
 static WINAPI MMRESULT tt_waveOutMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b)
 {
     UINT dev;
@@ -1686,10 +1711,10 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
     fire_cb(cb, WIM_CLOSE, 0);
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_waveInPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_waveInPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
     if (!hdr || size < sizeof(WAVEHDR_)) return MMSYSERR_INVALPARAM;
-    tt_guest_touch(hdr, sizeof(WAVEHDR_));
+    wave_touch_hdr(hdr);
     WaveInUse u(h);
     if (!u.get()) return MMSYSERR_INVALHANDLE;
     return prepare(hdr);
@@ -1815,13 +1840,15 @@ static WINAPI MMRESULT tt_waveInGetPosition(HANDLE h, MMTIME_ *t, UINT size)
     }
     return fill_position(t, size, bytes, w->fmt);
 }
-static WINAPI MMRESULT tt_waveInGetID(HANDLE h, UINT *id)
+static WINAPI TT_NOSP MMRESULT tt_waveInGetID(HANDLE h, UINT *id)
 {
-    if (!id || !tt_mem_writable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
+    if (__builtin_expect(!id || !tt_touch_write_byte(id) ||
+                         !tt_touch_write_byte((char *)id + sizeof(*id) - 1), 0))
+        return MMSYSERR_INVALPARAM;
     WaveInUse u(h);
     wave_in *w = u.get();
-    if (!w) return MMSYSERR_INVALHANDLE;
-    *id = w->dev;   /* WAVE_MAPPER for a handle opened on it, as waveOutGetID */
+    if (__builtin_expect(!w, 0)) return MMSYSERR_INVALHANDLE;
+    if (__builtin_expect(!tt_poke(id, w->dev), 0)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b)

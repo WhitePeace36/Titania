@@ -2008,9 +2008,9 @@ static WINAPI HRESULT tt_CoCancelCall(DWORD dwThreadId, ULONG ulTimeout)
     GUID giid_cmc = IID_ICancelMethodCalls_;
     HRESULT hr;
     { tt::AppCall app; hr = obj->QueryInterface(giid_cmc, (void **)&cmc); }
-    refs.undo(obj);
     if (hr >= 0 && tt_probe_com_iface(cmc, 3, true))
         refs.hold(cmc, [](void *p) { tt_com_safe_release(p); });
+    refs.undo(obj);
     if (hr < 0 || !tt_probe_com_iface(cmc, 5, true)) return E_NOINTERFACE;
 
     { tt::AppCall app; hr = cmc->Cancel(ulTimeout); }
@@ -2043,9 +2043,9 @@ static WINAPI HRESULT tt_CoTestCancel(void)
         GUID giid_cmc = IID_ICancelMethodCalls_;
         HRESULT hr;
         { tt::AppCall app; hr = obj->QueryInterface(giid_cmc, (void **)&cmc); }
-        refs.undo(obj);
         if (hr >= 0 && tt_probe_com_iface(cmc, 3, true))
             refs.hold(cmc, [](void *p) { tt_com_safe_release(p); });
+        refs.undo(obj);
         if (hr >= 0 && tt_probe_com_iface(cmc, 5, true)) {
             tt::AppCall app;
             return cmc->TestCancel();
@@ -2063,16 +2063,42 @@ static WINAPI HRESULT tt_CoDisconnectContext(DWORD dwTimeout)
         std::vector<tt::IUnknown *> objs;
         size_t idx = 0;
         tt::IUnknown *cur = nullptr;
+        static void drain(void *p) {
+            auto *b = static_cast<DisconnectBatch *>(p);
+            if (!b) return;
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo retry(b, drain, false, true);
+                if (tt::IUnknown *c = b->cur) {
+                    b->cur = nullptr;
+                    tt_com_safe_release(c);
+                }
+                while (b->idx < b->objs.size()) {
+                    tt::IUnknown *o = b->objs[b->idx++];
+                    b->cur = o;
+                    tt_com_safe_disconnect_object(o);
+                    b->cur = nullptr;
+                    tt_com_safe_release(o);
+                }
+                retry.end();
+            }
+            delete b;
+        }
     };
     auto *batch = new (std::nothrow) DisconnectBatch();
     if (!batch) {
-        std::vector<tt::IUnknown *> to_disconnect;
-        {
-            tt::ScopedLock l(g_state_lock);
-            to_disconnect.swap(g_context_objects);
-        }
-        for (tt::IUnknown *o : to_disconnect) {
+        for (;;) {
+            tt::IUnknown *o = nullptr;
+            {
+                tt::ScopedLock l(g_state_lock);
+                if (g_context_objects.empty()) break;
+                o = g_context_objects.back();
+                g_context_objects.pop_back();
+            }
+            tt::UnwindUndo o_undo(o, [](void *p) {
+                if (!tt_unwind_ending) tt_com_safe_release(p);
+            }, false, true);
             tt_com_safe_disconnect_object(o);
+            o_undo.end();
             tt_com_safe_release(o);
         }
         return S_OK;
@@ -2082,21 +2108,7 @@ static WINAPI HRESULT tt_CoDisconnectContext(DWORD dwTimeout)
         batch->objs.swap(g_context_objects);
     }
     if (batch->objs.empty()) { delete batch; return S_OK; }
-    tt::UnwindUndo batch_undo(batch, [](void *p) {
-        auto *b = static_cast<DisconnectBatch *>(p);
-        if (tt::IUnknown *c = b->cur) {
-            b->cur = nullptr;
-            tt_com_safe_release(c);
-        }
-        while (b->idx < b->objs.size()) {
-            tt::IUnknown *o = b->objs[b->idx++];
-            b->cur = o;
-            tt_com_safe_disconnect_object(o);
-            b->cur = nullptr;
-            tt_com_safe_release(o);
-        }
-        delete b;
-    });
+    tt::UnwindUndo batch_undo(batch, DisconnectBatch::drain, false, true);
     while (batch->idx < batch->objs.size()) {
         tt::IUnknown *o = batch->objs[batch->idx++];
         batch->cur = o;
@@ -2647,17 +2659,12 @@ static WINAPI HRESULT tt_CLSIDFromOle1Class(const WCHAR *lpsz, GUID *lpclsid, BO
         if (it != g_ole1_clsids.end()) {
             gen = it->second;
         } else {
-            size_t probe = 128u, key_bytes = 0, rehash_bytes = 0;
-            bool ok = tt::checked_mul(key.size() + 1u, sizeof(char16_t), &key_bytes) &&
-                      tt::checked_add(probe, key_bytes, &probe);
-            if (ok && g_ole1_clsids.size() + 1u >= g_ole1_clsids.bucket_count()) {
-                size_t bc = g_ole1_clsids.bucket_count();
-                size_t nb = bc > 16u ? bc : 16u;
-                ok = tt::checked_mul(nb, (size_t)3u * sizeof(void *), &rehash_bytes) &&
-                     tt::checked_add(probe, rehash_bytes, &probe);
-            }
-            if (!ok || !tt::try_alloc_probe(probe)) inserted = false;
-            else g_ole1_clsids.emplace(key, gen);
+            size_t key_bytes = 0;
+            if (!tt::checked_mul(key.size() + 1u, sizeof(char16_t), &key_bytes) ||
+                !tt::try_hash_insert_probe(g_ole1_clsids, key_bytes))
+                inserted = false;
+            else
+                g_ole1_clsids.emplace(key, gen);
         }
     }
     if (!inserted) return E_OUTOFMEMORY;

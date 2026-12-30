@@ -1180,12 +1180,23 @@ public:
     VariantEnumObj() = default;
     ~VariantEnumObj()
     {
-        while (!items_.empty()) {
-            VARIANT tv = items_.back();
-            items_.pop_back();
-            tt_VariantClear(&tv);
-        }
+        if (!tt_unwind_ending) drain_var_vec_elems(items_);
         pthread_mutex_destroy(&mu_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<VariantEnumObj *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            drain_var_vec_elems(self->items_);
+            retry.end();
+        }
+        delete self;
+    }
+    static WINAPI __attribute__((noinline, cold)) void release_destroy_ms(VariantEnumObj *self)
+    {
+        destroy(self);
     }
     void push_bstr(const std::u16string &s)
     {
@@ -1212,7 +1223,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) tt_com_delete_ms(this);
+        if (!r) release_destroy_ms(this);
         return (ULONG)r;
     }
     static void drain_var_vec_elems(std::vector<VARIANT> &v)
@@ -4041,8 +4052,13 @@ class XmlDocumentObj final : public IXMLDocument_ {
                 return E_INVALIDARG;
             }
             IUnknown *stm = nullptr;
+            tt::UnwindUndo stm_undo(nullptr, [](void *p) {
+                if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<IUnknown *>(p));
+            });
             {
-                tt::UnwindUndo mk_undo(mk, [](void *p) { tt::com_release_safe(static_cast<IMonikerBind_p123_ *>(p)); });
+                tt::UnwindUndo mk_undo(mk, [](void *p) {
+                    if (!tt_unwind_ending) tt::com_release_safe(static_cast<IMonikerBind_p123_ *>(p));
+                });
                 struct BindStage { GUID iid; void *out; };
                 auto *bs = (BindStage *)tt_heap_alloc(sizeof(BindStage), true);
                 if (!bs) { mk_undo.end(); tt::com_release_safe(mk); return E_OUTOFMEMORY; }
@@ -4050,18 +4066,19 @@ class XmlDocumentObj final : public IXMLDocument_ {
                 bs->iid = IID_IStream_;
                 { tt::AppCall app; hr = mk->BindToStorage(pibc, nullptr, bs->iid, &bs->out); }
                 stm = static_cast<IUnknown *>(bs->out);
+                if (hr >= 0 && stm) stm_undo.held(stm);
                 bs_undo.end();
                 tt_heap_free(bs);
                 mk_undo.end();
                 tt::com_release_safe(mk);
             }
-            if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
-            {
-                tt::UnwindUndo stm_undo(stm, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
-                hr = o_->load_from_stream(stm);
+            if (hr < 0 || !stm) {
                 stm_undo.end();
-                tt::com_release_safe(stm);
+                return hr < 0 ? hr : E_FAIL;
             }
+            hr = o_->load_from_stream(stm);
+            stm_undo.end();
+            tt::com_release_safe(stm);
             if (hr >= 0) o_->set_cur_moniker(pimkName);
             return hr;
         }
@@ -4086,8 +4103,13 @@ class XmlDocumentObj final : public IXMLDocument_ {
                 return E_INVALIDARG;
             }
             IUnknown *stm = nullptr;
+            tt::UnwindUndo stm_undo(nullptr, [](void *p) {
+                if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<IUnknown *>(p));
+            });
             {
-                tt::UnwindUndo mk_undo(mk, [](void *p) { tt::com_release_safe(static_cast<IMonikerBind_p123_ *>(p)); });
+                tt::UnwindUndo mk_undo(mk, [](void *p) {
+                    if (!tt_unwind_ending) tt::com_release_safe(static_cast<IMonikerBind_p123_ *>(p));
+                });
                 struct BindStage { GUID iid; void *out; };
                 auto *bs = (BindStage *)tt_heap_alloc(sizeof(BindStage), true);
                 if (!bs) { mk_undo.end(); tt::com_release_safe(mk); return E_OUTOFMEMORY; }
@@ -4095,18 +4117,19 @@ class XmlDocumentObj final : public IXMLDocument_ {
                 bs->iid = IID_IStream_;
                 { tt::AppCall app; hr = mk->BindToStorage(pbc, nullptr, bs->iid, &bs->out); }
                 stm = static_cast<IUnknown *>(bs->out);
+                if (hr >= 0 && stm) stm_undo.held(stm);
                 bs_undo.end();
                 tt_heap_free(bs);
                 mk_undo.end();
                 tt::com_release_safe(mk);
             }
-            if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
-            {
-                tt::UnwindUndo stm_undo(stm, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
-                hr = o_->save_to_stream(stm);
+            if (hr < 0 || !stm) {
                 stm_undo.end();
-                tt::com_release_safe(stm);
+                return hr < 0 ? hr : E_FAIL;
             }
+            hr = o_->save_to_stream(stm);
+            stm_undo.end();
+            tt::com_release_safe(stm);
             if (hr >= 0 && fRemember && pimkName) o_->set_cur_moniker(pimkName);
             return hr;
         }
@@ -8368,7 +8391,12 @@ class StdOleLinkObj final : public IOleObject_ {
             HRESULT hr = p123_qi_guest(pStg, IID_IStorage_, &stg);
             if (hr < 0 || !stg) return hr < 0 ? hr : E_NOINTERFACE;
             if (!tt_probe_com_iface(stg, 5, true)) { tt::com_release_safe(stg); return E_INVALIDARG; }
-            tt::UnwindUndo stg_undo(stg, [](void *p) { tt::com_release_safe(static_cast<IStorage_Pkg_ *>(p)); });
+            tt::UnwindUndo stm_undo(nullptr, [](void *p) {
+                if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<ISequentialStream_ *>(p));
+            });
+            tt::UnwindUndo stg_undo(stg, [](void *p) {
+                if (!tt_unwind_ending) tt::com_release_safe(static_cast<IStorage_Pkg_ *>(p));
+            });
 
             static const WCHAR kOleStream[] = { 1, 'O', 'l', 'e', 0 };
             struct OpenStage { WCHAR name[8]; void *stm_raw; };
@@ -8382,17 +8410,22 @@ class StdOleLinkObj final : public IOleObject_ {
                 os_undo.end();
             }
             void *stm_raw = os->stm_raw;
+            if (hr >= 0 && stm_raw) stm_undo.held(stm_raw);
             tt_heap_free(os);
             stg_undo.end();
             tt::com_release_safe(stg);
             if (hr < 0 || !stm_raw) {
+                stm_undo.end();
                 tt::ScopedLock lk(owner_->mu_);
                 owner_->initialized_ = true;
                 return S_OK; /* empty storage without \1Ole */
             }
-            if (!tt_probe_com_iface(stm_raw, 5, true)) { tt::com_release_safe(reinterpret_cast<IUnknown *>(stm_raw)); return E_INVALIDARG; }
+            if (!tt_probe_com_iface(stm_raw, 5, true)) {
+                stm_undo.end();
+                tt::com_release_safe(reinterpret_cast<IUnknown *>(stm_raw));
+                return E_INVALIDARG;
+            }
             auto *stm = reinterpret_cast<ISequentialStream_ *>(stm_raw);
-            tt::UnwindUndo stm_undo(static_cast<void *>(stm), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
 
             struct OleLinkHdr {
                 uint32_t ver, flags, upd, res0, res1;
@@ -9291,34 +9324,27 @@ public:
     {
         if (!tt_probe_com_slots(pStm, {3})) return E_INVALIDARG;
         tt::SelfPin pin(this);
-        auto *ss = reinterpret_cast<ISequentialStream_ *>(pStm);
         GUID g = CLSID_NULL_;
-        ULONG got = 0;
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = ss->Read(&g, sizeof(g), &got); }
-        if (hr < 0 || got != sizeof(g)) return E_FAIL;
+        HRESULT hr = tt_istream_read_exact(pStm, &g, sizeof(g), nullptr, E_FAIL);
+        if (hr < 0) return E_FAIL;
         DWORD plen = 0;
-        { tt::AppCall app; hr = ss->Read(&plen, sizeof(plen), &got); }
-        if (hr < 0 || got != sizeof(plen)) return E_FAIL;
-        if (plen > 8192 || (plen & 1u)) return E_FAIL;
-        void *gbuf = nullptr;
+        hr = tt_istream_read_exact(pStm, &plen, sizeof(plen), nullptr, E_FAIL);
+        if (hr < 0) return E_FAIL;
+        if (plen & 1u) return E_FAIL;
+        tt::Box<tt::TryBuf> pbuf;
+        if (!pbuf) return E_OUTOFMEMORY;
         if (plen) {
-            gbuf = tt_heap_alloc(plen, false);
-            if (!gbuf) return E_OUTOFMEMORY;
-        }
-        tt::UnwindUndo gbuf_undo(gbuf, [](void *ptr) { if (ptr) tt_heap_free(ptr); });
-        if (plen) {
-            { tt::AppCall app; hr = ss->Read(gbuf, plen, &got); }
-            if (hr < 0 || got != plen) { gbuf_undo.end(); tt_heap_free(gbuf); return E_FAIL; }
+            hr = tt_istream_read_all(pStm, *pbuf, plen);
+            if (hr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+            if (hr < 0 || pbuf->size() != plen) return E_FAIL;
         }
         DWORD term = 0;
-        { tt::AppCall app; hr = ss->Read(&term, sizeof(term), &got); }
-        gbuf_undo.end();
-        if (hr < 0 || got != sizeof(term)) { if (gbuf) tt_heap_free(gbuf); return E_FAIL; }
+        hr = tt_istream_read_exact(pStm, &term, sizeof(term), nullptr, E_FAIL);
+        if (hr < 0) return E_FAIL;
         std::u16string p;
         if (plen) {
-            p.assign(static_cast<const char16_t *>(gbuf), plen / 2);
-            tt_heap_free(gbuf);
+            if (!tt::try_str_reserve(p, plen / 2)) return E_OUTOFMEMORY;
+            p.assign(reinterpret_cast<const char16_t *>(pbuf->data()), plen / 2);
         }
         tt::ScopedLock lk(mu_);
         target_clsid_ = g;
@@ -9328,33 +9354,25 @@ public:
     HRESULT WINAPI Save(IUnknown *pStm, BOOL) override
     {
         if (!tt_probe_com_slots(pStm, {4})) return E_INVALIDARG;
-        auto *ss = reinterpret_cast<ISequentialStream_ *>(pStm);
+        tt::SelfPin pin(this);
         GUID g = CLSID_NULL_;
-        void *gbuf = nullptr;
-        DWORD plen = 0;
+        tt::Box<std::u16string> pbox;
+        if (!pbox) return E_OUTOFMEMORY;
         {
-            std::u16string p;
-            { tt::ScopedLock lk(mu_); g = target_clsid_; p = progid_; }
-            plen = (DWORD)(p.size() * sizeof(WCHAR));
-            if (plen) {
-                gbuf = tt_heap_alloc(plen, false);
-                if (!gbuf) return E_OUTOFMEMORY;
-                memcpy(gbuf, p.data(), plen);
-            }
+            tt::ScopedLock lk(mu_);
+            g = target_clsid_;
+            if (!tt::try_str_reserve(*pbox, progid_.size())) return E_OUTOFMEMORY;
+            *pbox = progid_;
         }
-        tt::UnwindUndo gbuf_undo(gbuf, [](void *ptr) { if (ptr) tt_heap_free(ptr); });
+        size_t plen_sz = 0;
+        if (!tt::checked_mul(pbox->size(), sizeof(WCHAR), &plen_sz) || plen_sz > UINT32_MAX)
+            return E_OUTOFMEMORY;
+        DWORD plen = (DWORD)plen_sz;
         DWORD term = 0;
-        ULONG wr = 0;
-        HRESULT hr = E_FAIL;
-        {
-            tt::AppCall app;
-            hr = ss->Write(&g, sizeof(g), &wr);
-            if (hr >= 0) hr = ss->Write(&plen, sizeof(plen), &wr);
-            if (hr >= 0 && plen) hr = ss->Write(gbuf, plen, &wr);
-            if (hr >= 0) hr = ss->Write(&term, sizeof(term), &wr);
-        }
-        gbuf_undo.end();
-        if (gbuf) tt_heap_free(gbuf);
+        HRESULT hr = tt_istream_write_exact(pStm, &g, sizeof(g));
+        if (hr >= 0) hr = tt_istream_write_exact(pStm, &plen, sizeof(plen));
+        if (hr >= 0 && plen) hr = tt_istream_write_exact(pStm, pbox->data(), plen);
+        if (hr >= 0) hr = tt_istream_write_exact(pStm, &term, sizeof(term));
         return hr;
     }
     HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override

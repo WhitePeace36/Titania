@@ -1471,9 +1471,9 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         IStream_ *cloned = nullptr;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = s->Clone(&cloned); }
+        if (hr >= 0 && cloned) refs.hold(cloned, sh_com_rel);
         refs.undo(s);
         if (hr < 0 || !cloned) return hr < 0 ? hr : E_FAIL;
-        refs.hold(cloned, sh_com_rel);
         auto *obj = RandomAccessStreamObj::create(cloned, false, cr, cw);
         if (obj) refs.hold(obj);
         refs.undo(cloned);

@@ -824,16 +824,20 @@ public:
         }
         return false;
     }
+    bool unreg_done_ = false;
+    bool source_shutdown_done_ = false;
     void unreg()
     {
         tt::ScopedWrLock l(media_item_live_lock);
         live_media_items.erase(static_cast<IMFPMediaItem_ *>(this));
     }
+    static void destroy_cb(void *p);
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(MediaItem *p) { destroy_cb(p); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) { unreg(); delete this; }
+        if (!r) destroy_cold(this);
         return (ULONG)r;
     }
     void grab_ref() { AddRef(); }
@@ -1009,26 +1013,53 @@ public:
         tt::ScopedLock l(live_players_lock);
         live_players.insert(this);
     }
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<MediaPlayer *>(p);
+        if (!self) return;
+        if (tt_unwind_ending) return;
+        tt::UnwindUndo cont(self, destroy_cb, false, true);
+        { tt::ScopedLock l(self->lock_); }   /* the worker is out of its unlock */
+        while (!self->cmds_.empty()) {
+            release_cmd(self->cmds_.front());
+            self->cmds_.pop_front();
+        }
+        while (!self->events_.empty()) {
+            IMFPMediaItem_ *it = self->events_.front().item;
+            self->events_.pop_front();
+            tt::com_release_safe(it);
+        }
+        while (!self->effects_.empty()) {
+            tt::IUnknown *ef = self->effects_.back().effect;
+            self->effects_.pop_back();
+            tt::com_release_safe(ef);
+        }
+        if (auto *ci = self->current_item_) { self->current_item_ = nullptr; ci->Release(); }
+        if (self->vol_) self->vol_.reset();
+        if (self->stream_vol_) self->stream_vol_.reset();
+        if (self->ratectl_) self->ratectl_.reset();
+        if (self->ratesup_) self->ratesup_.reset();
+        if (self->vdc_) self->vdc_.reset();
+        if (self->clock_) self->clock_.reset();
+        if (self->session_) self->session_.reset();
+        if (self->props_) self->props_.reset();
+        if (self->callback_) self->callback_.reset();
+        self->drain_worker_cb();
+        if (self->mf_started_) {
+            self->mf_started_ = false;
+            mfapi<HRESULT (WINAPI *)(void)>("mfplat", "MFShutdown")();
+        }
+        cont.end();
+        delete self;
+    }
     ~MediaPlayer()
     {
-        { tt::ScopedLock l(lock_); }   /* the worker is out of its unlock */
-        std::deque<Cmd> cmds;
-        cmds.swap(cmds_);
-        for (auto &c : cmds) release_cmd(c);
-        std::vector<EffectEntry> fx;
-        fx.swap(effects_);
-        for (auto &e : fx) tt::com_release_safe(e.effect);
-        if (auto *ci = current_item_) { current_item_ = nullptr; ci->Release(); }
-        props_.reset();
-        callback_.reset();
-        drain_worker_cb();
-        if (mf_started_) mfapi<HRESULT (WINAPI *)(void)>("mfplat", "MFShutdown")();
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);
     }
 
     void ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    void unref() { if (!__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    void unref() { if (!__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL)) destroy_cb(this); }
 
     /* CAS weak-to-strong pin for external COM refs: never resurrects app_refs_ from 0 -> 1 (C1). */
     bool try_add_app_ref()
@@ -1449,7 +1480,7 @@ public:
             ref_undo.end();
             last = !__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         }
-        if (last) delete this;
+        if (last) destroy_cb(this);
     }
 
     /* ---- Source resolution (unlocked) ---- */
@@ -1834,6 +1865,17 @@ public:
         if (hr >= 0 && !connected) hr = MF_E_TOPO_UNSUPPORTED;
         if (hr >= 0) hr = mfapi<HRESULT (WINAPI *)(IMFAttributes_ *, IMFMediaSession_ **)>("mf", "MFCreateMediaSession")(nullptr, &s);
         if (hr >= 0 && s) {
+            refs.hold(s, [](void *p) {
+                auto *ms = static_cast<IMFMediaSession_ *>(p);
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rel_u(ms, [](void *q) {
+                        if (q && !tt_unwind_ending) tt::com_release_safe(static_cast<IMFMediaSession_ *>(q));
+                    });
+                    ms->Shutdown();
+                    rel_u.end();
+                    tt::com_release_safe(ms);
+                }
+            });
             SessionCallback *scb = new (std::nothrow) SessionCallback(this, s, gen);
             if (!scb) hr = E_OUTOFMEMORY;
             else { hr = s->BeginGetEvent(scb, nullptr); scb->Release(); }
@@ -1842,30 +1884,34 @@ public:
         if (hr >= 0 && s) {
             IMFClock_ *clk = nullptr;
             if (s->GetClock(&clk) >= 0 && clk) {
-                clk->QueryInterface(IID_IMFPresentationClock, (void **)&pc);
-                clk->Release();
+                refs.hold(clk, [](void *p) { tt::com_release_safe(static_cast<IMFClock_ *>(p)); });
+                if (tt_probe_com_iface(clk, 3, true)) {
+                    HRESULT qhr;
+                    { tt::AppCall app; qhr = clk->QueryInterface(StackGuid(IID_IMFPresentationClock), (void **)&pc); }
+                    if (qhr >= 0 && pc)
+                        refs.hold(pc, [](void *p) { tt::com_release_safe(static_cast<IMFPresentationClock_ *>(p)); });
+                    else
+                        pc = nullptr;
+                }
+                refs.undo(clk);
             }
         }
         if (topo) refs.undo(topo);
         pd.reset();
         src.reset();
-        if (hr < 0) {
-            if (pc) pc->Release();
-            if (s) { s->Shutdown(); s->Release(); }
-            return hr;
-        }
+        if (hr < 0) return hr;
         tt::ComBox<IMFMediaSession_> s_ref, old_s;
         tt::ComBox<IMFPresentationClock_> pc_ref, old_pc;
-        if (!tt::ComBox<IMFMediaSession_>::retain(s, s_ref)) {
-            if (pc) pc->Release();
-            if (s) { s->Shutdown(); s->Release(); }
-            return E_OUTOFMEMORY;
-        }
+        if (!tt::ComBox<IMFMediaSession_>::retain(s, s_ref)) return E_OUTOFMEMORY;
         tt::ComBoxPin<IMFMediaSession_> s_pin(std::move(s_ref));
-        if (s) s->Release();
-        if (pc && !tt::ComBox<IMFPresentationClock_>::adopt(pc, pc_ref)) {
-            if (s_pin) s_pin.get()->Shutdown();
-            return E_OUTOFMEMORY;
+        if (s) { refs.give(s); tt::com_release_safe(s); }
+        if (pc) {
+            if (!tt::ComBox<IMFPresentationClock_>::adopt(pc, pc_ref)) {
+                refs.give(pc); /* adopt already released pc on OOM */
+                if (s_pin) s_pin.get()->Shutdown();
+                return E_OUTOFMEMORY;
+            }
+            refs.give(pc);
         }
         tt::ComBoxPin<IMFPresentationClock_> pc_pin(std::move(pc_ref));
         bool shut = false;
@@ -3292,30 +3338,53 @@ bool MediaItem::init(tt::IUnknown *orig_obj, IMFMediaSource_ *src, IMFPresentati
     return true;
 }
 
-MediaItem::~MediaItem()
+void MediaItem::destroy_cb(void *p)
 {
-    unreg();
-    stream_sinks_.clear();
-    stream_sink_count_ = 0;
-    metadata_.reset();
-    pd_.reset();
-    if (source_) {
+    auto *self = static_cast<MediaItem *>(p);
+    if (!self) return;
+    if (!self->unreg_done_) { self->unreg_done_ = true; self->unreg(); }
+    if (tt_unwind_ending) {
+        if (MediaPlayer *pl = self->player_) { self->player_ = nullptr; pl->unref(); }
+        return;
+    }
+    tt::UnwindUndo cont(self, destroy_cb, false, true);
+    while (!self->stream_sinks_.empty()) {
+        auto it = self->stream_sinks_.begin();
+        tt::ComBox<tt::IUnknown> sink = std::move(it->second);
+        self->stream_sinks_.erase(it);
+        sink.reset();
+    }
+    self->stream_sink_count_ = 0;
+    self->metadata_.reset();
+    self->pd_.reset();
+    if (self->source_ && !self->source_shutdown_done_) {
+        self->source_shutdown_done_ = true;
         /* Only shut down sources we created internally (not caller-owned IMFMediaSource objects) */
         bool caller_source = false;
-        if (orig_obj_) {
+        if (self->orig_obj_ && tt_probe_com_iface(self->orig_obj_.get(), 3, true)) {
             IMFMediaSource_ *ms = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = orig_obj_.get()->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)&ms); }
+            { tt::AppCall app; qhr = self->orig_obj_.get()->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)&ms); }
             if (qhr >= 0 && ms) {
-                caller_source = (ms == source_.get());
+                caller_source = (ms == self->source_.get());
                 tt::com_release_safe(ms);
             }
         }
-        if (!caller_source) { tt::AppCall app; source_.get()->Shutdown(); }
-        source_.reset();
+        if (!caller_source && tt_probe_com_iface(self->source_.get(), 11, true)) {
+            tt::AppCall app;
+            self->source_.get()->Shutdown();
+        }
     }
-    orig_obj_.reset();
-    player_->unref();
+    if (self->source_) self->source_.reset();
+    if (self->orig_obj_) self->orig_obj_.reset();
+    if (MediaPlayer *pl = self->player_) { self->player_ = nullptr; pl->unref(); }
+    cont.end();
+    delete self;
+}
+
+MediaItem::~MediaItem()
+{
+    if (!unreg_done_) unreg();
     pthread_mutex_destroy(&lock_);
 }
 

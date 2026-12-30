@@ -683,27 +683,61 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     template <class R> friend bool async_kick_locked(R *);
 
 public:
+    LONG sr_refs_ = 1;
     AVFormatContext *format() const { return fmt_; }
     AVStream *av_stream(DWORD i) const { return i < streams_.size() ? streams_[i].st : nullptr; }
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<SourceReader *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb, false, true);
+            while (!self->streams_.empty()) {
+                auto &s = self->streams_.back();
+                self->clear_packets(s);
+                if (s.dec) av.avcodec_free_context(&s.dec);
+                if (auto *o = s.out) { s.out = nullptr; delete o; }
+                if (auto *x = s.native) { s.native = nullptr; tt::com_release_safe(x); }
+                if (auto *x = s.current) { s.current = nullptr; tt::com_release_safe(x); }
+                if (auto *x = s.dec_mft) { s.dec_mft = nullptr; x->drop(); }
+                while (!s.transforms.empty()) {
+                    auto *t = s.transforms.back();
+                    s.transforms.pop_back();
+                    if (t) t->drop();
+                }
+                self->streams_.pop_back();
+            }
+            tt_av_close(&self->fmt_, &self->io_);
+            if (self->frame_) av.av_frame_free(&self->frame_);
+            if (auto *x = self->bytes_) { self->bytes_ = nullptr; tt::com_release_safe(x); }
+            if (auto *x = self->attrs_) { self->attrs_ = nullptr; tt::com_release_safe(x); }
+            if (auto *x = self->callback2_) { self->callback2_ = nullptr; tt::com_release_safe(x); }
+            if (auto *x = self->callback_) { self->callback_ = nullptr; tt::com_release_safe(x); }
+            if (auto *x = self->pool_) { self->pool_ = nullptr; tt_mf_texture_pool_release(x); }
+            if (auto *x = self->dxgi_) { self->dxgi_ = nullptr; tt::com_release_safe(x); }
+            cont.end();
+        } else {
+            for (auto &s : self->streams_) {
+                self->clear_packets(s);
+                if (s.dec) av.avcodec_free_context(&s.dec);
+                delete s.out;
+                s.out = nullptr;
+            }
+            tt_av_close(&self->fmt_, &self->io_);
+            if (self->frame_) av.av_frame_free(&self->frame_);
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(SourceReader *p) { destroy_cb(p); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&sr_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&sr_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
+        return (ULONG)r;
+    }
     ~SourceReader()
     {
-        for (auto &s : streams_) {
-            clear_packets(s);
-            if (s.dec) av.avcodec_free_context(&s.dec);
-            delete s.out;
-            if (s.native) s.native->Release();
-            if (s.current) s.current->Release();
-            if (s.dec_mft) s.dec_mft->drop();
-            for (auto *t : s.transforms) t->drop();
-        }
-        tt_av_close(&fmt_, &io_);
-        if (frame_) av.av_frame_free(&frame_);
-        tt::com_release_safe(bytes_);
-        tt::com_release_safe(attrs_);
-        tt::com_release_safe(callback2_);
-        tt::com_release_safe(callback_);
-        tt_mf_texture_pool_release(pool_);
-        tt::com_release_safe(dxgi_);
         pthread_mutex_destroy(&tex_lock_);
     }
     HRESULT open(const char *url, IMFByteStream_ *bs, IMFAttributes_ *attrs)
@@ -2438,25 +2472,47 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     }
 
 public:
+    LONG gsr_refs_ = 1;
     GenericSourceReader() = default;
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<GenericSourceReader *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(self, destroy_cb, false, true);
+            while (!self->streams_.empty()) {
+                auto &s = self->streams_.back();
+                if (auto *x = s.stream) { s.stream = nullptr; x->unpin(); }
+                if (auto *x = s.current) { s.current = nullptr; x->unpin(); }
+                if (auto *x = s.dec_mft) { s.dec_mft = nullptr; x->drop(); }
+                if (auto *x = s.vp_mft) { s.vp_mft = nullptr; x->drop(); }
+                if (auto *x = s.native) { s.native = nullptr; tt::com_release_safe(x); }
+                if (auto *x = s.sd) { s.sd = nullptr; tt::com_release_safe(x); }
+                self->streams_.pop_back();
+            }
+            if (auto *x = self->callback_) { self->callback_ = nullptr; tt::com_release_safe(x); }
+            if (auto *x = self->d3d_mgr_) { self->d3d_mgr_ = nullptr; tt::com_release_safe(x); }
+            if (auto *x = self->attrs_) { self->attrs_ = nullptr; tt::com_release_safe(x); }
+            if (auto *x = self->pd_) { self->pd_ = nullptr; tt::com_release_safe(x); }
+            if (self->source_ && self->shutdown_src_) {
+                self->shutdown_src_ = false;
+                if (tt_probe_com_iface(self->source_, 11, true)) { tt::AppCall app; self->source_->Shutdown(); }
+            }
+            if (auto *x = self->source_) { self->source_ = nullptr; tt::com_release_safe(x); }
+            cont.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(GenericSourceReader *p) { destroy_cb(p); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&gsr_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&gsr_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
+        return (ULONG)r;
+    }
     ~GenericSourceReader()
     {
-        for (auto &s : streams_) {
-            if (s.stream) s.stream->unpin();
-            if (s.current) s.current->unpin();
-            if (s.dec_mft) s.dec_mft->drop();
-            if (s.vp_mft) s.vp_mft->drop();
-            tt::com_release_safe(s.native);
-            tt::com_release_safe(s.sd);
-        }
-        tt::com_release_safe(callback_);
-        tt::com_release_safe(d3d_mgr_);
-        tt::com_release_safe(attrs_);
-        tt::com_release_safe(pd_);
-        if (source_) {
-            if (shutdown_src_) { tt::AppCall app; source_->Shutdown(); }
-            tt::com_release_safe(source_);
-        }
         pthread_cond_destroy(&start_cv_);
         pthread_mutex_destroy(&start_lock_);
         pthread_mutex_destroy(&lock_);
@@ -3351,11 +3407,11 @@ public:
                     HRESULT qhr = E_FAIL;
                     GUID sample_iid = IID_IMFSample;
                     if (tt_probe_com_slots(u, { 0 })) { tt::AppCall app; qhr = u->QueryInterface(sample_iid, (void **)&smp); }
-                    if (qhr < 0) smp = nullptr;
+                    if (qhr >= 0 && smp) refs.hold(smp, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
+                    else smp = nullptr;
                     refs.undo(u);
                 }
                 refs.undo(ev);
-                if (smp) refs.hold(smp, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
                 tt_mf_ifaces::ComRef<IMFTransform_> *mft_ref = nullptr;
                 tt_mf_ifaces::ComRef<IMFTransform_> *vp_ref = nullptr;
                 {

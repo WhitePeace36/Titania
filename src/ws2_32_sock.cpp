@@ -2208,9 +2208,9 @@ static bool unbound_addr(const sockaddr_storage *a)
     if (a->ss_family == AF_INET6) return !((const sockaddr_in6 *)a)->sin6_port;
     return true;
 }
-static WINAPI int tt_getsockname(SOCKET h, void *a, int *len)
+static WINAPI __attribute__((noinline, cold)) int getsockname_slow(SOCKET h, void *a, int *len, sref_fast *rf)
 {
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    sref r; if (!sref_take(r, h, rf)) return SOCKET_ERROR;
     sockaddr_storage ss = {}; socklen_t n = sizeof ss;
     if (!tcp_bind_get_deferred(r.s, &ss, &n)) {
         if (getsockname(r.fd, (sockaddr *)&ss, &n)) return fail();
@@ -2232,9 +2232,71 @@ static WINAPI int tt_getsockname(SOCKET h, void *a, int *len)
     addr_out(&ss, n, a, len, &r.s->un_name);
     return wsa_ok(0);
 }
-static WINAPI int tt_getpeername(SOCKET h, void *a, int *len)
+static WINAPI TT_NOSP int tt_getsockname(SOCKET h, void *a, int *len)
 {
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
+#if TT_64
+    sref_fast r;
+    if (__builtin_expect(r.acquire(h), 1)) {
+        if (__builtin_expect(!__atomic_load_n(&r.s->in_excl_binds, __ATOMIC_ACQUIRE) &&
+                             (r.s->family == AF_INET || r.s->family == AF_INET6), 1)) {
+            sockaddr_storage ss;
+            socklen_t n = sizeof ss;
+            if (__builtin_expect(ws2_sys6(SYS_getsockname, r.fd, (long)&ss, (long)&n, 0, 0, 0) == 0, 1)) {
+                const int need = r.s->family == AF_INET6 ? (int)sizeof(sockaddr_in6) : (int)sizeof(sockaddr_in);
+                const bool ip4 = ss.ss_family == AF_INET && n == sizeof(sockaddr_in) &&
+                                 ((const sockaddr_in *)&ss)->sin_port != 0;
+                const bool ip6 = ss.ss_family == AF_INET6 && n == sizeof(sockaddr_in6) &&
+                                 ((const sockaddr_in6 *)&ss)->sin6_port != 0;
+                if (__builtin_expect(ip4 || ip6, 1)) {
+                    uint32_t lu = 0;
+                    if (__builtin_expect(!a || !len || !tt_peek_u32(len, &lu) || (int)lu < need, 0)) {
+                        wsa_error = WSAEFAULT;
+                        tt_set_last_error(WSAEFAULT);
+                        return SOCKET_ERROR;
+                    }
+                    if (__builtin_expect((int)lu <= 4096, 1)) {
+                        if (__builtin_expect(!ws2_write_ok(len, sizeof(int)) || !ws2_write_ok(a, (size_t)lu), 0)) {
+                            wsa_error = WSAEFAULT;
+                            tt_set_last_error(WSAEFAULT);
+                            return SOCKET_ERROR;
+                        }
+                        if (ip4) {
+                            int64_t w0, w1;
+                            memcpy(&w0, &ss, 8); memcpy(&w1, (const char *)&ss + 8, 8);
+                            if (__builtin_expect(tt_poke((int64_t *)a, w0) && tt_poke((int64_t *)((char *)a + 8), w1) &&
+                                                 tt_poke(len, (int)sizeof(sockaddr_in)), 1)) {
+                                wsa_error = 0;
+                                tt_set_last_error(0);
+                                return 0;
+                            }
+                        } else {
+                            ss.ss_family = WS_AF_INET6;
+                            int64_t w0, w1, w2; uint32_t w3;
+                            memcpy(&w0, &ss, 8); memcpy(&w1, (const char *)&ss + 8, 8);
+                            memcpy(&w2, (const char *)&ss + 16, 8); memcpy(&w3, (const char *)&ss + 24, 4);
+                            if (__builtin_expect(tt_poke((int64_t *)a, w0) && tt_poke((int64_t *)((char *)a + 8), w1) &&
+                                                 tt_poke((int64_t *)((char *)a + 16), w2) && tt_poke((uint32_t *)((char *)a + 24), w3) &&
+                                                 tt_poke(len, (int)sizeof(sockaddr_in6)), 1)) {
+                                wsa_error = 0;
+                                tt_set_last_error(0);
+                                return 0;
+                            }
+                        }
+                        wsa_error = WSAEFAULT;
+                        tt_set_last_error(WSAEFAULT);
+                        return SOCKET_ERROR;
+                    }
+                }
+            }
+        }
+        return getsockname_slow(h, a, len, &r);
+    }
+#endif
+    return getsockname_slow(h, a, len, nullptr);
+}
+static WINAPI __attribute__((noinline, cold)) int getpeername_slow(SOCKET h, void *a, int *len, sref_fast *rf)
+{
+    sref r; if (!sref_take(r, h, rf)) return SOCKET_ERROR;
     if (__atomic_load_n(&r.s->ctx_stale, __ATOMIC_RELAXED)) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }   /* AcceptEx/ConnectEx before SO_UPDATE_*_CONTEXT */
     sockaddr_storage ss = {}; socklen_t n = sizeof ss;
     if (getpeername(r.fd, (sockaddr *)&ss, &n)) {
@@ -2252,6 +2314,66 @@ static WINAPI int tt_getpeername(SOCKET h, void *a, int *len)
     if (ss.ss_family == AF_UNIX) n = sizeof(sockaddr_un);   /* Windows reports the whole structure */
     addr_out(&ss, n, a, len, &r.s->un_peer, true);
     return wsa_ok(0);
+}
+static WINAPI TT_NOSP int tt_getpeername(SOCKET h, void *a, int *len)
+{
+#if TT_64
+    sref_fast r;
+    if (__builtin_expect(r.acquire(h), 1)) {
+        if (__builtin_expect(!__atomic_load_n(&r.s->ctx_stale, __ATOMIC_RELAXED) &&
+                             (r.s->family == AF_INET || r.s->family == AF_INET6), 1)) {
+            sockaddr_storage ss;
+            socklen_t n = sizeof ss;
+            if (__builtin_expect(ws2_sys6(SYS_getpeername, r.fd, (long)&ss, (long)&n, 0, 0, 0) == 0, 1)) {
+                const int need = r.s->family == AF_INET6 ? (int)sizeof(sockaddr_in6) : (int)sizeof(sockaddr_in);
+                const bool ip4 = ss.ss_family == AF_INET && n == sizeof(sockaddr_in);
+                const bool ip6 = ss.ss_family == AF_INET6 && n == sizeof(sockaddr_in6);
+                if (__builtin_expect(ip4 || ip6, 1)) {
+                    uint32_t lu = 0;
+                    if (__builtin_expect(!a || !len || !tt_peek_u32(len, &lu) || (int)lu < need, 0)) {
+                        wsa_error = WSAEFAULT;
+                        tt_set_last_error(WSAEFAULT);
+                        return SOCKET_ERROR;
+                    }
+                    if (__builtin_expect((int)lu <= 4096, 1)) {
+                        if (__builtin_expect(!ws2_write_ok(len, sizeof(int)) || !ws2_write_ok(a, (size_t)lu), 0)) {
+                            wsa_error = WSAEFAULT;
+                            tt_set_last_error(WSAEFAULT);
+                            return SOCKET_ERROR;
+                        }
+                        if (ip4) {
+                            int64_t w0, w1;
+                            memcpy(&w0, &ss, 8); memcpy(&w1, (const char *)&ss + 8, 8);
+                            if (__builtin_expect(tt_poke((int64_t *)a, w0) && tt_poke((int64_t *)((char *)a + 8), w1) &&
+                                                 tt_poke(len, (int)sizeof(sockaddr_in)), 1)) {
+                                wsa_error = 0;
+                                tt_set_last_error(0);
+                                return 0;
+                            }
+                        } else {
+                            ss.ss_family = WS_AF_INET6;
+                            int64_t w0, w1, w2; uint32_t w3;
+                            memcpy(&w0, &ss, 8); memcpy(&w1, (const char *)&ss + 8, 8);
+                            memcpy(&w2, (const char *)&ss + 16, 8); memcpy(&w3, (const char *)&ss + 24, 4);
+                            if (__builtin_expect(tt_poke((int64_t *)a, w0) && tt_poke((int64_t *)((char *)a + 8), w1) &&
+                                                 tt_poke((int64_t *)((char *)a + 16), w2) && tt_poke((uint32_t *)((char *)a + 24), w3) &&
+                                                 tt_poke(len, (int)sizeof(sockaddr_in6)), 1)) {
+                                wsa_error = 0;
+                                tt_set_last_error(0);
+                                return 0;
+                            }
+                        }
+                        wsa_error = WSAEFAULT;
+                        tt_set_last_error(WSAEFAULT);
+                        return SOCKET_ERROR;
+                    }
+                }
+            }
+        }
+        return getpeername_slow(h, a, len, &r);
+    }
+#endif
+    return getpeername_slow(h, a, len, nullptr);
 }
 
 /* ------------------------------------------------------------------ options
