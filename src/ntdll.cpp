@@ -105,6 +105,9 @@ ULONG tt_file_link_tag(tt_object *o);   /* file.cpp: a TT_FILE_LINK handle's tag
 DWORD tt_link_reparse(const char *path, const struct stat *ls, int kind, struct stat *st, ULONG *tag);   /* file_path.cpp */
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path, tt_btime *birth);   /* file.cpp */
 extern "C" DWORD tt_file_get_mode_flags(tt_object *o);   /* file.cpp */
+extern "C" WINAPI DWORD tt_file_get_mode_flags_ms(tt_object *o);   /* file.cpp */
+extern WINAPI tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out);   /* sync.cpp */
+extern WINAPI void tt_object_destroy_ms(tt_object *o);   /* sync.cpp */
 extern "C" void tt_file_set_mode_extra(tt_object *o, DWORD extra);   /* file.cpp */
 extern void tt_file_update_mode_flags(tt_object *o, DWORD mode);   /* file.cpp */
 extern bool tt_fd_path(int fd, std::string *out);   /* share.cpp */
@@ -2156,9 +2159,52 @@ static __attribute__((noinline, cold)) void trace_query_info_file(NTSTATUS_ st, 
     tt_log("NtQueryInformationFile(h=%p, cls=%d) -> 0x%x info=%zu from %s\n", h, cls, (unsigned)st, (size_t)info, c);
     tt_set_last_error(saved_err);
 }
-static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS_ traced_query_info_file_ms(HANDLE h, IOSB *io, void *buf, ULONG len, int cls, const void *ra)
 {
-    return TT_TRACED(nt_query_info_file_impl, trace_query_info_file, h, io, buf, len, cls, true);
+    NTSTATUS_ st = nt_query_info_file_impl(h, io, buf, len, cls, true);
+    trace_query_info_file(st, ra, h, io, buf, len, cls, true);
+    return st;
+}
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_info_file_slow_ms(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
+{
+    return nt_query_info_file_impl(h, io, buf, len, cls, true);
+}
+static WINAPI TT_NOSP NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
+{
+    if (__builtin_expect(tt_syscall_record, 0))
+        return traced_query_info_file_ms(h, io, buf, len, cls, __builtin_return_address(0));
+    /* 0-spill fast path for non-stat file info classes (Access=8, Mode=16, CompletionNotify=41, IoPriority=43, IsRemote=51). */
+    if (cls == 8 || cls == 16 || cls == 41 || cls == 43 || cls == 51) {
+        NTSTATUS pst = 0;
+        if (__builtin_expect(!tt_probe_write_iosb(io, &pst), 0)) return (NTSTATUS_)pst;
+        ULONG min_len = cls == 51 ? 1u : 4u;
+        if (__builtin_expect(len < min_len, 0)) return ST_INFO_LENGTH_MISMATCH;
+        if (__builtin_expect(!tt_probe_write_aligned(buf, len, min_len, &pst), 0)) return (NTSTATUS_)pst;
+        DWORD rights = 0;
+        tt_object *o = tt_handle_get_ms(h, 0, &rights);
+        if (__builtin_expect(o && o->type == TT_OBJ_FILE && !o->u.file.comm &&
+                             (o->u.file.pipe != nullptr ||
+                              __atomic_load_n(&o->u.file.ftype, __ATOMIC_RELAXED) == 1u ||
+                              __atomic_load_n(&o->u.file.ftype, __ATOMIC_RELAXED) == 3u) &&
+                             (cls != 8 || rights != 0), 1)) {
+            ULONG val = 0;
+            if (cls == 8) val = rights & ~0x00800000u;
+            else if (cls == 16) val = tt_file_get_mode_flags_ms(o);
+            else if (cls == 41) {
+                uint8_t pf = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE);
+                val = (pf & 3u) | ((pf & 0x10u) ? 4u : 0u);
+            } else if (cls == 43) val = 2u;
+            if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) tt_object_destroy_ms(o);
+            if (__builtin_expect(!tt_poke(&io->Information, (ULONG_PTR)0), 0)) return ST_ACCESS_VIOLATION;
+            bool ok = cls == 51 ? tt_poke_zero(buf, 1) : tt_poke((ULONG *)buf, val);
+            if (__builtin_expect(!ok, 0)) return ST_ACCESS_VIOLATION;
+            if (__builtin_expect(!tt_poke(&io->Information, (ULONG_PTR)min_len) || !tt_poke(&io->Status, ST_SUCCESS), 0))
+                return ST_ACCESS_VIOLATION;
+            return ST_SUCCESS;
+        }
+        if (o && __builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) tt_object_destroy_ms(o);
+    }
+    return nt_query_info_file_slow_ms(h, io, buf, len, cls);
 }
 static WINAPI __attribute__((noinline)) NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULONG len, int cls, bool probe_guest)
 {

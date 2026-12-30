@@ -11,7 +11,7 @@
 #pragma once
 #include "titania.h"
 
-bool tt_code_callable(const void *p);   /* loader.cpp */
+WINAPI bool tt_code_callable(const void *p);   /* loader.cpp */
 
 typedef LONG HRESULT;
 typedef LONGLONG REFERENCE_TIME;

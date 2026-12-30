@@ -310,7 +310,7 @@ WINAPI bool tt_cp_ascii(unsigned cp)
     return t && t->ascii;
 }
 /* no_sanitize_address/thread: the aligned loads read past the terminator on purpose (make asan/tsan) */
-__attribute__((no_sanitize_address, no_sanitize_thread)) bool tt_str_ascii(const char *s)
+__attribute__((no_sanitize_address, no_sanitize_thread, no_stack_protector)) WINAPI bool tt_str_ascii(const char *s)
 {
     /* aligned 16-byte loads never cross into an unmapped page; bytes before s are masked off */
     uintptr_t a = (uintptr_t)s & ~(uintptr_t)15;

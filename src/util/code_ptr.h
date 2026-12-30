@@ -10,4 +10,4 @@ static inline bool tt_code_executable(const void *p)
 }
 
 /* Guest, Titania builtin, or loaded host DSO (e.g. dlopen'd libvkd3d-utils) executable code check. */
-bool tt_code_callable(const void *p);   /* loader.cpp */
+WINAPI bool tt_code_callable(const void *p);   /* loader.cpp */

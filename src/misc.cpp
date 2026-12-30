@@ -2084,10 +2084,30 @@ static WINAPI LONG tt_CoCreateGuid(GUID *g)
     g->d4[0] = (BYTE)((g->d4[0] & 0x3F) | 0x80);
     return S_OK;
 }
-static WINAPI int tt_StringFromGUID2(const GUID *g, LPWSTR s, int n)
+static WINAPI __attribute__((no_stack_protector)) int tt_StringFromGUID2(const GUID *g, LPWSTR s, int n)
 {
     if (!g || !s || n < 39) return 0;
-    tt_guid_format_w(*g, s, (size_t)n, true, true);
+    static constexpr char hex[17] = "0123456789ABCDEF";
+    DWORD d1 = g->d1;
+    WORD d2 = g->d2, d3 = g->d3;
+    const BYTE *d4 = g->d4;
+    s[0] = '{';
+    for (int i = 0; i < 8; i++) s[1 + i] = (WCHAR)hex[(d1 >> (28 - i * 4)) & 0xFu];
+    s[9] = '-';
+    for (int i = 0; i < 4; i++) s[10 + i] = (WCHAR)hex[(d2 >> (12 - i * 4)) & 0xFu];
+    s[14] = '-';
+    for (int i = 0; i < 4; i++) s[15 + i] = (WCHAR)hex[(d3 >> (12 - i * 4)) & 0xFu];
+    s[19] = '-';
+    s[20] = (WCHAR)hex[d4[0] >> 4]; s[21] = (WCHAR)hex[d4[0] & 0xFu];
+    s[22] = (WCHAR)hex[d4[1] >> 4]; s[23] = (WCHAR)hex[d4[1] & 0xFu];
+    s[24] = '-';
+    for (int i = 0; i < 6; i++) {
+        BYTE b = d4[2 + i];
+        s[25 + i * 2] = (WCHAR)hex[b >> 4];
+        s[26 + i * 2] = (WCHAR)hex[b & 0xFu];
+    }
+    s[37] = '}';
+    s[38] = 0;
     return 39;
 }
 static int guid_hex(WCHAR c)

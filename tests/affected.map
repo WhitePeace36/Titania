@@ -23759,3 +23759,17 @@ src/p3_com_sat.cpp                    ^test_h47_p1_str_custom_c_1440\b
 src/p3_nobuiltin_b.cpp                ^test_h47_p1_str_custom_c_1440\b
 src/p4_tail_w1.cpp                    ^test_h47_p1_str_custom_c_1440\b
 tests/test_h47_p1_str_custom_c_1440.c ^test_h47_p1_str_custom_c_1440\b
+# test_h48_p1_prf07_codeptr_1440: Bug Hunt 48 P1 H48-PRF-07 + P2 H48-PRF-09 (registry.cpp)
+src/util/code_ptr.h                   ^test_h48_p1_prf07_codeptr_1440\b
+include/com.h                         ^test_h48_p1_prf07_codeptr_1440\b
+include/titania.h                     ^test_h48_p1_prf07_codeptr_1440\b
+src/loader.cpp                        ^test_h48_p1_prf07_codeptr_1440\b
+src/codepage.cpp                      ^test_h48_p1_prf07_codeptr_1440\b
+src/rasapi32.cpp                      ^test_h48_p1_prf07_codeptr_1440\b
+src/sync.cpp                          ^test_h48_p1_prf07_codeptr_1440\b
+src/misc.cpp                          ^test_h48_p1_prf07_codeptr_1440\b
+src/file.cpp                          ^test_h48_p1_prf07_codeptr_1440\b
+src/file_path.cpp                     ^test_h48_p1_prf07_codeptr_1440\b
+src/ntdll.cpp                         ^test_h48_p1_prf07_codeptr_1440\b
+src/registry.cpp                      ^test_h48_p1_prf07_codeptr_1440\b
+tests/test_h48_p1_prf07_codeptr_1440.c ^test_h48_p1_prf07_codeptr_1440\b

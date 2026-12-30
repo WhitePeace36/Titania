@@ -1115,9 +1115,15 @@ static bool code_is_host_exec(const void *p)
     }
     return false;
 }
-bool tt_code_callable(const void *p)
+static WINAPI __attribute__((noinline, cold)) bool code_callable_non_titania(const void *p)
 {
-    return p && (tt_code_is_titania(p) || tt_vm_code_executable(p) || code_is_host_exec(p));
+    return tt_vm_code_executable(p) || code_is_host_exec(p);
+}
+WINAPI __attribute__((no_stack_protector)) bool tt_code_callable(const void *p)
+{
+    if (!p) return false;
+    if ((const char *)p >= __executable_start && (const char *)p < etext) return true;
+    return code_callable_non_titania(p);
 }
 static bool addr_in_titania(const void *p)
 {

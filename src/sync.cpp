@@ -719,6 +719,7 @@ void tt_object_handle_unpin(tt_object *o)
     tt_object_release(o);
 }
 bool tt_handle_close_if(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect) == 0; }
+WINAPI TT_NOSP bool tt_handle_close_if_ms(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect) == 0; }
 bool tt_handle_close_if_force(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect, true) == 0; }
 NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect); }
 bool tt_handle_close(HANDLE h) { return handle_close_impl(h, nullptr) == 0; }
@@ -1955,10 +1956,9 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetHandleInformation(H
     *f = fl;
     return TRUE;
 }
-static WINAPI BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
+static WINAPI __attribute__((noinline, cold)) BOOL set_handle_info_slow(HANDLE h, DWORD m, DWORD f)
 {
     if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) { tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */); return FALSE; }
-    /* H44-SCW-05: validate slot and update flags atomically under one hstripe_lock to eliminate handle-slot ABA. */
     uintptr_t v = (uintptr_t)h;
     if (v >= 4) {
         const HandleSlot e = slot_at(v / 4);
@@ -1977,6 +1977,23 @@ static WINAPI BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
     if (is_user_object_handle_val(v) && tt_user_object_set_flags(h, (uint8_t)(m & 3u), (uint8_t)(f & 3u))) return TRUE;
     tt_set_last_nt_error((NTSTATUS)0xC0000008);
     return FALSE;
+}
+static WINAPI TT_NOSP BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
+{
+    /* H44-SCW-05: validate slot and update flags atomically under one hstripe_lock to eliminate handle-slot ABA. */
+    uintptr_t v = (uintptr_t)h;
+    if (__builtin_expect(v < 4 || v / 4 >= MAX_HANDLES, 0)) return set_handle_info_slow(h, m, f);
+    uint32_t idx = (uint32_t)(v / 4);
+    uint32_t s = hstripe_of(idx);
+    hstripe_lock(s);
+    bool ok = (handles[idx] != nullptr);
+    if (__builtin_expect(ok, 1)) {
+        uint8_t mask = (uint8_t)(m & 3u);
+        if (mask) __atomic_store_n(&handle_flags[idx], (uint8_t)((handle_flags[idx] & ~mask) | ((uint8_t)f & mask)), __ATOMIC_RELAXED);
+    }
+    hstripe_unlock(s);
+    if (__builtin_expect(ok, 1)) return TRUE;
+    return set_handle_info_slow(h, m, f);
 }
 
 /* named objects: an index of this process's named objects (the shared namespace behind it is

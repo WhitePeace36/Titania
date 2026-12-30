@@ -1482,7 +1482,8 @@ typedef struct alignas(64) tt_object {
                  uint8_t waits; /* file.cpp: 0 not known yet, 1 transfers can wait (FIFO, terminal, device, socket), 2 they never do; | SyncIo::NO_NOWAIT */
                  uint8_t share_bits; /* share.cpp: packed (acc & 7) | ((deny & 7) << 3) */
                  uint8_t path_raw;   /* file.cpp: lazy canonical_prefix_path pending on tt_file_path_dup */
-                 bool ksecdd; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp);
+                 bool ksecdd;
+                 uint8_t ftype;      /* file.cpp: cached GetFileType (1=disk, 2=char, 3=pipe; 0=unknown) */ } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp);
                  disk: 0x100 | N for \\.\PhysicalDriveN, 'A'..'Z' for the volume \\.\X: (diskdev.cpp);
                  share: CreateFile share mode and delete state (share.cpp); access: granted FILE_* rights (0: not opened by CreateFile); lk_hint: byte-range lock hint counter (file.cpp), 0 unknown */
         struct tt_event_state event;
@@ -1864,6 +1865,7 @@ void tt_object_handle_unpin(tt_object *o);
 tt_object *tt_object_new(int type);
 bool tt_handle_close(HANDLE h);
 bool tt_handle_close_if(HANDLE h, tt_object *expect);   /* only while h still refers to expect */
+WINAPI bool tt_handle_close_if_ms(HANDLE h, tt_object *expect);
 NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect);   /* 0, STATUS_HANDLE_NOT_CLOSABLE, or STATUS_INVALID_HANDLE */
 bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts);
 NTSTATUS tt_dup_error_status(DWORD err);   /* the NTSTATUS of the failure tt_duplicate_handle_internal just set */
@@ -2268,7 +2270,7 @@ extern bool tt_file_apis_oem;                     /* SetFileApisToOEM */
 /* slow path for CP_THREAD_ACP (3); ms_abi so inlining tt_cp_resolve into WINAPI hot paths spills no xmm6-15 */
 WINAPI unsigned tt_thread_acp(void);
 /* CP_ACP, CP_OEMCP, CP_MACCP, CP_THREAD_ACP -> the numeric code page they stand for */
-static inline unsigned tt_cp_resolve(unsigned cp)
+static inline __attribute__((always_inline)) unsigned tt_cp_resolve(unsigned cp)
 {
     switch (cp) {
     case 0: return tt_acp;                        /* CP_ACP */
@@ -2278,13 +2280,13 @@ static inline unsigned tt_cp_resolve(unsigned cp)
     }
     return cp;
 }
-static inline unsigned tt_file_cp(void) { return tt_file_apis_oem ? tt_oemcp : tt_acp; }
-static inline bool tt_cp_is_utf8(unsigned cp) { if (cp <= 3) cp = tt_cp_resolve(cp); return cp == 65001 || (cp == tt_acp && !tt_acp_table); }
+static inline __attribute__((always_inline)) unsigned tt_file_cp(void) { return tt_file_apis_oem ? tt_oemcp : tt_acp; }
+static inline __attribute__((always_inline)) bool tt_cp_is_utf8(unsigned cp) { if (cp <= 3) cp = tt_cp_resolve(cp); return cp == 65001 || (cp == tt_acp && !tt_acp_table); }
 extern bool tt_acp_ascii;                          /* the ANSI code page maps 0x00-0x7F to themselves */
 WINAPI bool tt_cp_ascii(unsigned cp);              /* the same for any code page (UTF-8 too) */
-bool tt_str_ascii(const char *s);                  /* no byte >= 0x80 before the NUL (16 bytes at a time) */
+WINAPI bool tt_str_ascii(const char *s);           /* no byte >= 0x80 before the NUL (16 bytes at a time) */
 /* AU/UA need no copy: the code page is UTF-8, or s is ASCII and the code page keeps ASCII */
-static inline bool tt_au_same(const char *s, unsigned cp)
+static inline __attribute__((always_inline)) bool tt_au_same(const char *s, unsigned cp)
 {
     if (cp <= 3) cp = tt_cp_resolve(cp);
     return (cp == 65001 || (cp == tt_acp && !tt_acp_table)) || ((cp == tt_acp ? tt_acp_ascii : tt_cp_ascii(cp)) && tt_str_ascii(s));

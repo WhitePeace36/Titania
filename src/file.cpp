@@ -7,6 +7,7 @@
  * Paths are translated by tt_win_to_unix (drive mapping + case-insensitive resolution).
  */
 #include "nt_io.h"
+#include "console_session.h"
 #include "frame_trace.h"
 #include "util/apc_hold.h"
 #include "util/code_ptr.h"
@@ -294,14 +295,25 @@ DWORD tt_file_mode_extra(tt_object *o)   /* for another process that gets the ha
     auto it = mode_extra_map ? mode_extra_map->find(o) : decltype(mode_extra_map->end()){};
     return mode_extra_map && it != mode_extra_map->end() ? it->second : 0;
 }
-extern "C" DWORD tt_file_get_mode_flags(tt_object *o)
+static WINAPI __attribute__((noinline, cold)) DWORD file_mode_extra_ms(tt_object *o)
+{
+    return tt_file_mode_extra(o);
+}
+extern "C" WINAPI TT_NOSP DWORD tt_file_get_mode_flags_ms(tt_object *o)
 {
     if (!o) return 0x20u;
     DWORD m = (o->u.file.overlapped ? 0u : 0x20u /* FILE_SYNCHRONOUS_IO_NONALERT */) |
               (o->u.file.unbuffered ? 0x08u /* FILE_NO_INTERMEDIATE_BUFFERING */ : 0u);
-    DWORD x = tt_file_mode_extra(o);
-    if (x & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) m &= ~0x20u;
-    return m | x;
+    if (__builtin_expect(__atomic_load_n(&mode_extra_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+        DWORD x = file_mode_extra_ms(o);
+        if (x & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) m &= ~0x20u;
+        m |= x;
+    }
+    return m;
+}
+extern "C" DWORD tt_file_get_mode_flags(tt_object *o)
+{
+    return tt_file_get_mode_flags_ms(o);
 }
 extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t cap);
 extern bool tt_mailslot_any(void);
@@ -1124,6 +1136,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         o->u.file.access = tt_file_access(acc);
         o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
         o->u.file.waits |= (3u << 3);   /* FILE_SEEK_NULL: /dev/null cached without fstat per read */
+        o->u.file.ftype = 2u;           /* FILE_TYPE_CHAR */
         extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
         HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, o->u.file.access | TT_FILE_ACCESS_TRACKED);
         if (!h) { tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
@@ -1673,6 +1686,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (defer_canon) o->u.file.path_raw = 1;
     o->u.file.access = rights;
     if (have_fst && S_ISREG(fst.st_mode)) o->u.file.waits = 2u;   /* regular file: sync_waits never needs fstat on first ReadFile */
+    if (have_fst && (S_ISREG(fst.st_mode) || S_ISDIR(fst.st_mode))) o->u.file.ftype = 1u;   /* FILE_TYPE_DISK */
     if (link == TT_LINK_FILE || link == TT_LINK_DIR) o->u.file.link = TT_FILE_VIA_LINK;   /* (a dangling link the open followed made a new file there) */
     if (DWORD e = tt_share_open_st(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE, have_fst ? &fst : nullptr)) {
         TT_TRACE("CreateFile(%s): share conflict %u\n", wpath, e);
@@ -4143,7 +4157,24 @@ static __attribute__((noinline)) WINAPI DWORD get_ftype_via_nt(void *fn, HANDLE 
     default: return 1;
     }
 }
-static WINAPI DWORD tt_GetFileType(HANDLE h)
+static WINAPI __attribute__((noinline, cold)) DWORD get_file_type_miss_ms(HANDLE h)
+{
+    file_handle_set_err(h);
+    return 0;
+}
+static WINAPI __attribute__((noinline, cold)) DWORD get_file_type_fstat_ms(tt_object *o)
+{
+    tt::Ref hold(o);
+    int fd = o->u.file.fd;
+    struct stat st = {};
+    if (fstat(fd, &st) != 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    DWORD ft = S_ISCHR(st.st_mode) ? 2u
+             : (S_ISFIFO(st.st_mode) || (S_ISSOCK(st.st_mode) && !o->u.file.path)) ? 3u
+             : 1u;
+    if (fd > 2) __atomic_store_n(&o->u.file.ftype, (uint8_t)ft, __ATOMIC_RELAXED);
+    return ft;
+}
+static WINAPI __attribute__((noinline, cold)) DWORD get_file_type_slow_ms(HANDLE h)
 {
     uintptr_t hv = (uintptr_t)h;
     if (hv == (uintptr_t)(LONG_PTR)-10 || hv == (uintptr_t)(DWORD)-10) h = tt_std_handle(0);
@@ -4161,9 +4192,41 @@ static WINAPI DWORD tt_GetFileType(HANDLE h)
     if (fd < 0) { if (o) tt_set_last_error(0); return 0; }
     struct stat st = {};
     if (fstat(fd, &st) != 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    if (S_ISCHR(st.st_mode)) return 2;   /* FILE_TYPE_CHAR */
-    if (S_ISFIFO(st.st_mode) || (S_ISSOCK(st.st_mode) && !o->u.file.path)) return 3;
-    return 1;
+    DWORD ft = S_ISCHR(st.st_mode) ? 2u
+             : (S_ISFIFO(st.st_mode) || (S_ISSOCK(st.st_mode) && !o->u.file.path)) ? 3u
+             : 1u;
+    if (fd > 2) __atomic_store_n(&o->u.file.ftype, (uint8_t)ft, __ATOMIC_RELAXED);
+    return ft;
+}
+static WINAPI TT_NOSP DWORD tt_GetFileType(HANDLE h)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE) != 0, 0))
+        return get_file_type_slow_ms(h);
+    uintptr_t hv = (uintptr_t)h;
+    if (__builtin_expect(hv == (uintptr_t)(LONG_PTR)-10 || hv == (uintptr_t)(DWORD)-10 ||
+                         hv == (uintptr_t)(LONG_PTR)-11 || hv == (uintptr_t)(DWORD)-11 ||
+                         hv == (uintptr_t)(LONG_PTR)-12 || hv == (uintptr_t)(DWORD)-12, 0))
+        return get_file_type_slow_ms(h);
+    tt_object *o = tt_handle_get_ms(h, 0, nullptr);
+    if (__builtin_expect(!o, 0)) return get_file_type_miss_ms(h);
+    if (__builtin_expect(o->type == TT_OBJ_FILE, 1)) {
+        if (__builtin_expect(o->u.file.pipe != nullptr, 0)) { file_oref_drop(o); return 3; }
+        if (__builtin_expect(o->u.file.disk != 0, 0)) { file_oref_drop(o); return 1; }
+        if (__builtin_expect(o->u.file.fd < 0, 0)) { file_oref_drop(o); tt_set_last_error(0); return 0; }
+        uint8_t ft = __atomic_load_n(&o->u.file.ftype, __ATOMIC_RELAXED);
+        if (__builtin_expect(ft != 0, 1)) { file_oref_drop(o); return ft; }
+        return get_file_type_fstat_ms(o);
+    }
+    if (o->type == TT_OBJ_CUSTOM) {
+        int k = o->u.custom.kind;
+        if (k == TT_CSB_KIND || k == TT_CONDRV_OUT_KIND || k == TT_CIB_KIND || k == TT_CONDRV_IN_KIND) {
+            file_oref_drop(o);
+            tt_set_last_error(0);
+            return 2;
+        }
+    }
+    file_oref_drop(o);
+    return get_file_type_miss_ms(h);
 }
 static __attribute__((noinline)) WINAPI BOOL flush_via_nt(void *fn, HANDLE h)
 {

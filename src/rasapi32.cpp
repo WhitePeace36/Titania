@@ -2792,7 +2792,7 @@ static WINAPI DWORD tt_RasNQMStateEnteredNotification(DWORD state)
     __atomic_store_n(&g_ras_nqm_state, state, __ATOMIC_RELEASE);
     return 0;
 }
-bool tt_code_callable(const void *p);             /* loader.cpp */
+WINAPI bool tt_code_callable(const void *p);             /* loader.cpp */
 void tt_threadpool_wait_quiet(void *w, HANDLE h); /* threadpool.cpp */
 static RasNotifCtx *g_retired_ras_notifs = nullptr;
 static void ras_notif_free_one(RasNotifCtx *ctx)

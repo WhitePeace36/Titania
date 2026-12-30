@@ -6999,22 +6999,59 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     if (t == REG_EXPAND_SZ && !(flags & 0x10000000)) {
         /* expand %VAR% (RRF_NOEXPAND not set); RegGetValueA too (bug: it returned the raw string) */
         if (!ansi) {
-            DWORD (WINAPI *exp)(LPCWSTR, LPWSTR, DWORD) = (DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD))tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
-            DWORD need = exp((LPCWSTR)vptr, nullptr, 0);
-            std::vector<WCHAR> tmp(need ? need : 1);
-            need = exp((LPCWSTR)vptr, tmp.data(), (DWORD)tmp.size());
-            if (need <= tmp.size()) {
-                hbuf.assign((uint8_t *)tmp.data(), (uint8_t *)(tmp.data() + need));
-                vptr = hbuf.data(); vlen = hbuf.size(); using_heap = true; t = REG_SZ;
+            auto exp = TT_BUILTIN_FN("kernel32", ExpandEnvironmentStringsW, DWORD, LPCWSTR, LPWSTR, DWORD);
+            if (exp) {
+                WCHAR sexp[258];
+                DWORD cap = (DWORD)(sizeof sexp / sizeof *sexp);
+                DWORD need = exp((LPCWSTR)vptr, sexp, cap);
+                if (need > 0 && need <= cap) {
+                    size_t bytes = (size_t)need * sizeof(WCHAR);
+                    memcpy(sbuf, sexp, bytes);
+                    vptr = sbuf; vlen = bytes; using_heap = false; t = REG_SZ;
+                } else if (need > cap) {
+                    for (;;) {
+                        if (need > SIZE_MAX / sizeof(WCHAR)) break;
+                        size_t bytes = (size_t)need * sizeof(WCHAR);
+                        std::vector<uint8_t> tmp;
+                        if (!tt::try_vec_grow(tmp, bytes)) break;
+                        tmp.resize(bytes);
+                        DWORD got = exp((LPCWSTR)vptr, (LPWSTR)tmp.data(), need);
+                        if (!got) break;
+                        if (got <= need) {
+                            tmp.resize((size_t)got * sizeof(WCHAR));
+                            hbuf.swap(tmp);
+                            vptr = hbuf.data(); vlen = hbuf.size(); using_heap = true; t = REG_SZ;
+                            break;
+                        }
+                        need = got;
+                    }
+                }
             }
         } else {
-            DWORD (WINAPI *exp)(LPCSTR, LPSTR, DWORD) = (DWORD (WINAPI *)(LPCSTR, LPSTR, DWORD))tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsA");
-            DWORD need = exp((LPCSTR)vptr, nullptr, 0);
-            std::vector<char> tmp(need ? need : 1);
-            need = exp((LPCSTR)vptr, tmp.data(), (DWORD)tmp.size());
-            if (need <= tmp.size()) {
-                hbuf.assign((uint8_t *)tmp.data(), (uint8_t *)(tmp.data() + need));
-                vptr = hbuf.data(); vlen = hbuf.size(); using_heap = true; t = REG_SZ;
+            auto exp = TT_BUILTIN_FN("kernel32", ExpandEnvironmentStringsA, DWORD, LPCSTR, LPSTR, DWORD);
+            if (exp) {
+                char sexp[516];
+                DWORD cap = (DWORD)sizeof sexp;
+                DWORD need = exp((LPCSTR)vptr, sexp, cap);
+                if (need > 0 && need <= cap) {
+                    memcpy(sbuf, sexp, need);
+                    vptr = sbuf; vlen = need; using_heap = false; t = REG_SZ;
+                } else if (need > cap) {
+                    for (;;) {
+                        std::vector<uint8_t> tmp;
+                        if (!tt::try_vec_grow(tmp, need)) break;
+                        tmp.resize(need);
+                        DWORD got = exp((LPCSTR)vptr, (LPSTR)tmp.data(), need);
+                        if (!got) break;
+                        if (got <= need) {
+                            tmp.resize(got);
+                            hbuf.swap(tmp);
+                            vptr = hbuf.data(); vlen = hbuf.size(); using_heap = true; t = REG_SZ;
+                            break;
+                        }
+                        need = got;
+                    }
+                }
             }
         }
     }

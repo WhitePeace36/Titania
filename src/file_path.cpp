@@ -3710,16 +3710,23 @@ static WINAPI BOOL tt_FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd)
     fill_find_w(fd, name, &st, fm);
     return TRUE;
 }
-static WINAPI BOOL tt_FindClose(HANDLE h)
+extern WINAPI tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out);   /* sync.cpp */
+extern WINAPI void tt_object_destroy_ms(tt_object *o);                              /* sync.cpp */
+static WINAPI __attribute__((noinline, cold)) BOOL find_close_fail_ms(HANDLE h, bool had_obj)
 {
-    if (h == FIND_DEVICE_HANDLE) return TRUE;
-    tt::Ref o = tt::handle(h, TT_OBJ_FIND);
-    if (!o || !tt_handle_close_if(h, o.get())) {
-        /* Windows FindClose checks INVALID_HANDLE_VALUE -> ERROR_INVALID_HANDLE and dereferences the find pointer under SEH -> ERROR_NOACCESS */
-        bool inv = h == INVALID_HANDLE_VALUE || (bool)o || (bool)tt::handle(h, 0);
-        tt_set_last_error(inv ? ERROR_INVALID_HANDLE : ERROR_NOACCESS);
-        return FALSE;
-    }
+    /* Windows FindClose checks INVALID_HANDLE_VALUE -> ERROR_INVALID_HANDLE and dereferences the find pointer under SEH -> ERROR_NOACCESS */
+    bool inv = h == INVALID_HANDLE_VALUE || had_obj || (bool)tt::handle(h, 0);
+    tt_set_last_error(inv ? ERROR_INVALID_HANDLE : ERROR_NOACCESS);
+    return FALSE;
+}
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_FindClose(HANDLE h)
+{
+    if (__builtin_expect(h == FIND_DEVICE_HANDLE, 0)) return TRUE;
+    tt_object *o = tt_handle_get_ms(h, TT_OBJ_FIND, nullptr);
+    if (__builtin_expect(!o, 0)) return find_close_fail_ms(h, false);
+    bool closed = tt_handle_close_if_ms(h, o);
+    if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) tt_object_destroy_ms(o);
+    if (__builtin_expect(!closed, 0)) return find_close_fail_ms(h, true);
     return TRUE;
 }
 
