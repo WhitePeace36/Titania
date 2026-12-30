@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <new>
 #include <string_view>
+#include <openssl/cms.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/pkcs7.h>
@@ -1115,17 +1116,105 @@ static WINAPI BOOL tt_CryptUnprotectMemory(void *p, DWORD n, DWORD flags) { retu
  * at (validity periods aside). CryptQueryObject and CryptMsgGetParam expose the signature the way
  * programs read the publisher (signer info, certificates). */
 namespace {
-/* a PKCS #7 signature as OpenSSL reads it (the Authenticode checks below) */
-struct p7msg { PKCS7 *p7 = nullptr; };
+/* a PKCS #7 or CMS v3 SignedData message as OpenSSL reads it (the Authenticode/catalog checks below) */
+struct p7msg {
+    PKCS7 *p7 = nullptr;
+    CMS_ContentInfo *cms = nullptr;
+    STACK_OF(X509) *cms_certs = nullptr;
+    STACK_OF(X509_CRL) *cms_crls = nullptr;
+    p7msg() = default;
+    p7msg(const p7msg &) = delete;
+    p7msg &operator=(const p7msg &) = delete;
+    ~p7msg() {
+        PKCS7_free(p7);
+        sk_X509_pop_free(cms_certs, X509_free);
+        sk_X509_CRL_pop_free(cms_crls, X509_CRL_free);
+        CMS_ContentInfo_free(cms);
+    }
+    STACK_OF(X509) *certs() const { return p7 ? p7->d.sign->cert : cms_certs; }
+    STACK_OF(X509_CRL) *crls() const { return p7 ? p7->d.sign->crl : cms_crls; }
+    int unauth_count() const {
+        if (p7) {
+            STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
+            PKCS7_SIGNER_INFO *si = (sis && sk_PKCS7_SIGNER_INFO_num(sis) >= 1) ? sk_PKCS7_SIGNER_INFO_value(sis, 0) : nullptr;
+            return (si && si->unauth_attr) ? sk_X509_ATTRIBUTE_num(si->unauth_attr) : 0;
+        }
+        if (cms) {
+            STACK_OF(CMS_SignerInfo) *sis = CMS_get0_SignerInfos(cms);
+            CMS_SignerInfo *si = (sis && sk_CMS_SignerInfo_num(sis) >= 1) ? sk_CMS_SignerInfo_value(sis, 0) : nullptr;
+            int n = si ? CMS_unsigned_get_attr_count(si) : 0;
+            return n > 0 ? n : 0;
+        }
+        return 0;
+    }
+    X509_ATTRIBUTE *unauth_attr(int i) const {
+        if (p7) {
+            STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
+            PKCS7_SIGNER_INFO *si = (sis && sk_PKCS7_SIGNER_INFO_num(sis) >= 1) ? sk_PKCS7_SIGNER_INFO_value(sis, 0) : nullptr;
+            return (si && si->unauth_attr) ? sk_X509_ATTRIBUTE_value(si->unauth_attr, i) : nullptr;
+        }
+        if (cms) {
+            STACK_OF(CMS_SignerInfo) *sis = CMS_get0_SignerInfos(cms);
+            CMS_SignerInfo *si = (sis && sk_CMS_SignerInfo_num(sis) >= 1) ? sk_CMS_SignerInfo_value(sis, 0) : nullptr;
+            return si ? CMS_unsigned_get_attr(si, i) : nullptr;
+        }
+        return nullptr;
+    }
+    const ASN1_OCTET_STRING *signer0_sig() const {
+        if (p7) {
+            STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
+            PKCS7_SIGNER_INFO *si = (sis && sk_PKCS7_SIGNER_INFO_num(sis) >= 1) ? sk_PKCS7_SIGNER_INFO_value(sis, 0) : nullptr;
+            return si ? si->enc_digest : nullptr;
+        }
+        if (cms) {
+            STACK_OF(CMS_SignerInfo) *sis = CMS_get0_SignerInfos(cms);
+            CMS_SignerInfo *si = (sis && sk_CMS_SignerInfo_num(sis) >= 1) ? sk_CMS_SignerInfo_value(sis, 0) : nullptr;
+            return si ? CMS_SignerInfo_get0_signature(si) : nullptr;
+        }
+        return nullptr;
+    }
+    X509 *signer0_cert() const {
+        if (p7) {
+            STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
+            PKCS7_SIGNER_INFO *si = (sis && sk_PKCS7_SIGNER_INFO_num(sis) >= 1) ? sk_PKCS7_SIGNER_INFO_value(sis, 0) : nullptr;
+            return (si && si->issuer_and_serial && si->issuer_and_serial->issuer && si->issuer_and_serial->serial)
+                ? X509_find_by_issuer_and_serial(p7->d.sign->cert, si->issuer_and_serial->issuer, si->issuer_and_serial->serial)
+                : nullptr;
+        }
+        if (cms) {
+            STACK_OF(CMS_SignerInfo) *sis = CMS_get0_SignerInfos(cms);
+            CMS_SignerInfo *si = (sis && sk_CMS_SignerInfo_num(sis) >= 1) ? sk_CMS_SignerInfo_value(sis, 0) : nullptr;
+            for (int i = 0; si && cms_certs && i < sk_X509_num(cms_certs); i++) {
+                X509 *x = sk_X509_value(cms_certs, i);
+                if (x && CMS_SignerInfo_cert_cmp(si, x) == 0) return x;
+            }
+        }
+        return nullptr;
+    }
+};
 p7msg *msg_from_der(const unsigned char *d, size_t n)
 {
+    if (!d || !n || n > (size_t)LONG_MAX) return nullptr;
     const unsigned char *p = d;
+    /* Try PKCS#7 first (preserves bare-SEQUENCE Authenticode SpcIndirectDataContent & non-CMS .cat CTLs). */
     PKCS7 *p7 = d2i_PKCS7(NULL, &p, (long)n);
-    if (!p7) return nullptr;
-    if (!PKCS7_type_is_signed(p7)) { PKCS7_free(p7); return nullptr; }
+    if (p7) {
+        if (!PKCS7_type_is_signed(p7) || !p7->d.sign) { PKCS7_free(p7); return nullptr; }
+        p7msg *m = new (std::nothrow) p7msg;
+        if (!m) { PKCS7_free(p7); return nullptr; }
+        m->p7 = p7;
+        return m;
+    }
+    ERR_clear_error();
+    p = d;
+    CMS_ContentInfo *cms = d2i_CMS_ContentInfo(NULL, &p, (long)n);
+    if (!cms) return nullptr;
+    if (OBJ_obj2nid(CMS_get0_type(cms)) != NID_pkcs7_signed) { CMS_ContentInfo_free(cms); return nullptr; }
     p7msg *m = new (std::nothrow) p7msg;
-    if (!m) { PKCS7_free(p7); return nullptr; }
-    m->p7 = p7;
+    if (!m) { CMS_ContentInfo_free(cms); return nullptr; }
+    m->cms = cms;
+    m->cms_certs = CMS_get1_certs(cms);
+    m->cms_crls = CMS_get1_crls(cms);
     return m;
 }
 /* the message's certificates as a store (CERT_STORE_PROV_MSG) */
@@ -1751,11 +1840,22 @@ std::vector<unsigned char> file_hash_auth_fd(int fd, uint64_t fsize, const EVP_M
 } // namespace cr
 namespace {
 /* the signed content: DER of SpcIndirectDataContent (Authenticode) or the data octets */
-bool signed_content(PKCS7 *p7, std::vector<unsigned char> &der, bool *whole = nullptr)
+bool signed_content(const p7msg *m, std::vector<unsigned char> &der, bool *whole = nullptr)
 {
-    PKCS7 *c = p7->d.sign->contents;
-    if (!c) return false;
+    if (!m) return false;
     if (whole) *whole = true;   /* digest over all the bytes (CMS: an OCTET STRING), or over the SEQUENCE's value (Authenticode) */
+    if (m->cms) {
+        ASN1_OCTET_STRING **pos = CMS_get0_content(m->cms);
+        if (!pos || !*pos) return false;
+        const unsigned char *s = ASN1_STRING_get0_data(*pos);
+        int len = asn1_len(*pos);
+        if (len < 0 || (len > 0 && !s)) return false;
+        if (len > 0) der.assign(s, s + len); else der.clear();
+        return true;
+    }
+    if (!m->p7 || !m->p7->d.sign) return false;
+    PKCS7 *c = m->p7->d.sign->contents;
+    if (!c) return false;
     if (c->d.other && c->d.other->type == V_ASN1_OCTET_STRING && !PKCS7_type_is_data(c)) {
         ASN1_STRING *o = c->d.other->value.octet_string;
         der.assign(ASN1_STRING_get0_data(o), ASN1_STRING_get0_data(o) + asn1_len(o));
@@ -1884,8 +1984,35 @@ bool verify_signer_sig(const PKCS7_SIGNER_INFO *si, X509 *signer, const EVP_MD *
     return ok;
 }
 /* the signer's checks: messageDigest over the content's value bytes, signature over the attributes */
-LONG verify_signer(PKCS7 *p7, const std::vector<unsigned char> &content, bool whole, X509 **signer_out)
+LONG verify_signer(const p7msg *m, const std::vector<unsigned char> &content, bool whole, X509 **signer_out)
 {
+    if (!m) return (LONG)0x800B0100;
+    if (m->cms) {
+        STACK_OF(CMS_SignerInfo) *sis = CMS_get0_SignerInfos(m->cms);
+        if (!sis || sk_CMS_SignerInfo_num(sis) < 1) return (LONG)0x800B0100;   /* TRUST_E_NOSIGNATURE */
+        CMS_SignerInfo *si = sk_CMS_SignerInfo_value(sis, 0);
+        X509 *signer = m->signer0_cert();
+        if (!si || !signer) return (LONG)0x800B0100;
+        if (signer_out) *signer_out = signer;
+        X509_ALGOR *dig_alg = nullptr;
+        CMS_SignerInfo_get0_algs(si, nullptr, nullptr, &dig_alg, nullptr);
+        const EVP_MD *md = (dig_alg && dig_alg->algorithm) ? EVP_get_digestbyobj(dig_alg->algorithm) : nullptr;
+        if (!md) return (LONG)0x80096010;
+        const unsigned char *p = content.data(); long l = (long)content.size(); int tag, cls;
+        if (!whole && (ASN1_get_object(&p, &l, &tag, &cls, (long)content.size()) & 0x80)) return (LONG)0x80096010;
+        if (l < 0 || (l > 0 && !p) || p < content.data() || (size_t)(p - content.data()) + (size_t)l > content.size()) return (LONG)0x80096010;
+        unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+        if (EVP_Digest(l ? p : (const unsigned char *)"", (size_t)l, h, &hl, md, NULL) != 1) return (LONG)0x80096010;
+        /* CMS_SignerInfo_verify() does NOT check messageDigest; verify it explicitly against the content hash. */
+        const ASN1_OCTET_STRING *want = (const ASN1_OCTET_STRING *)CMS_signed_get0_data_by_OBJ(
+            si, OBJ_nid2obj(NID_pkcs9_messageDigest), -3, V_ASN1_OCTET_STRING);
+        if (!want || !ASN1_STRING_get0_data(want) || (unsigned)asn1_len(want) != hl ||
+            memcmp(ASN1_STRING_get0_data(want), h, hl))
+            return (LONG)0x80096010;   /* TRUST_E_BAD_DIGEST */
+        CMS_SignerInfo_set1_signer_cert(si, signer);
+        return CMS_SignerInfo_verify(si) == 1 ? 0 : (LONG)0x80096010;
+    }
+    PKCS7 *p7 = m->p7;
     if (!p7 || !PKCS7_type_is_signed(p7) || !p7->d.sign) return (LONG)0x800B0100;
     STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
     if (!sis || sk_PKCS7_SIGNER_INFO_num(sis) < 1) return (LONG)0x800B0100;   /* TRUST_E_NOSIGNATURE */
@@ -2286,18 +2413,17 @@ uint64_t asn1_time_ft(const ASN1_TIME *t)
  * (unsigned attribute 1.3.6.1.4.1.311.3.3.1) whose messageImprint is the hash of the signer's signature,
  * or an Authenticode countersignature (1.2.840.113549.1.9.6) whose messageDigest is (its signingTime);
  * either signed correctly by a certificate whose chain is trusted for time stamping */
-uint64_t timestamp_ft(PKCS7 *p7, DWORD flags)
+uint64_t timestamp_ft(const p7msg *m, DWORD flags)
 {
-    if (!p7 || !PKCS7_type_is_signed(p7) || !p7->d.sign) return 0;
-    STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
-    if (!sis || sk_PKCS7_SIGNER_INFO_num(sis) < 1) return 0;
-    PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
-    if (!si || !si->enc_digest) return 0;
-    const unsigned char *sv = ASN1_STRING_get0_data(si->enc_digest); int sn_i = asn1_len(si->enc_digest);
+    if (!m) return 0;
+    const ASN1_OCTET_STRING *sig = m->signer0_sig();
+    if (!sig) return 0;
+    const unsigned char *sv = ASN1_STRING_get0_data(sig); int sn_i = asn1_len(sig);
     if (!sv || sn_i <= 0) return 0;
     size_t sn = (size_t)sn_i;
-    for (int i = 0; si->unauth_attr && i < sk_X509_ATTRIBUTE_num(si->unauth_attr); i++) {
-        X509_ATTRIBUTE *a = sk_X509_ATTRIBUTE_value(si->unauth_attr, i);
+    int na = m->unauth_count();
+    for (int i = 0; i < na; i++) {
+        X509_ATTRIBUTE *a = m->unauth_attr(i);
         if (!a) continue;
         const ASN1_OBJECT *aobj = X509_ATTRIBUTE_get0_object(a);
         if (!aobj) continue;
@@ -2310,34 +2436,44 @@ uint64_t timestamp_ft(PKCS7 *p7, DWORD flags)
             if (!p || n <= 0) continue;
             uint64_t ft = 0;
             if (!strcmp(o, "1.3.6.1.4.1.311.3.3.1")) {
-                std::vector<unsigned char> tst;
-                PKCS7 *t = d2i_PKCS7(NULL, &p, n);
-                bool whole = true; X509 *tsa = nullptr;
-                if (t && PKCS7_type_is_signed(t) && t->d.sign && signed_content(t, tst, &whole) && whole && !verify_signer(t, tst, true, &tsa)) {
-                    const unsigned char *q = tst.data();
-                    if (TS_TST_INFO *ti = d2i_TS_TST_INFO(NULL, &q, (long)tst.size())) {
-                        TS_MSG_IMPRINT *mi = TS_TST_INFO_get_msg_imprint(ti);
-                        X509_ALGOR *malg = mi ? TS_MSG_IMPRINT_get_algo(mi) : nullptr;
-                        const EVP_MD *md = (malg && malg->algorithm) ? EVP_get_digestbyobj(malg->algorithm) : nullptr;
-                        ASN1_OCTET_STRING *want = mi ? TS_MSG_IMPRINT_get_msg(mi) : nullptr;
-                        unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
-                        if (md && want && ASN1_STRING_get0_data(want) && EVP_Digest(sv, sn, h, &hl, md, NULL) &&
-                            (unsigned)asn1_len(want) == hl && !memcmp(ASN1_STRING_get0_data(want), h, hl))
-                            ft = asn1_time_ft(TS_TST_INFO_get_time(ti));
-                        TS_TST_INFO_free(ti);
+                /* RFC 3161 TSA tokens use CMS SignedData (often v3 with [1..3] CertificateChoices /
+                 * [1] RevocationInfoChoices that legacy d2i_PKCS7 rejects). */
+                const unsigned char *tp = p;
+                CMS_ContentInfo *cms = d2i_CMS_ContentInfo(NULL, &tp, n);
+                if (cms && OBJ_obj2nid(CMS_get0_type(cms)) == NID_pkcs7_signed) {
+                    p7msg tm;
+                    tm.cms = cms;
+                    tm.cms_certs = CMS_get1_certs(cms);
+                    tm.cms_crls = CMS_get1_crls(cms);
+                    std::vector<unsigned char> tst;
+                    bool whole = true; X509 *tsa = nullptr;
+                    if (signed_content(&tm, tst, &whole) && whole && !verify_signer(&tm, tst, true, &tsa)) {
+                        const unsigned char *q = tst.data();
+                        if (TS_TST_INFO *ti = d2i_TS_TST_INFO(NULL, &q, (long)tst.size())) {
+                            TS_MSG_IMPRINT *mi = TS_TST_INFO_get_msg_imprint(ti);
+                            X509_ALGOR *malg = mi ? TS_MSG_IMPRINT_get_algo(mi) : nullptr;
+                            const EVP_MD *md = (malg && malg->algorithm) ? EVP_get_digestbyobj(malg->algorithm) : nullptr;
+                            ASN1_OCTET_STRING *want = mi ? TS_MSG_IMPRINT_get_msg(mi) : nullptr;
+                            unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+                            if (md && want && ASN1_STRING_get0_data(want) && EVP_Digest(sv, sn, h, &hl, md, NULL) &&
+                                (unsigned)asn1_len(want) == hl && !memcmp(ASN1_STRING_get0_data(want), h, hl))
+                                ft = asn1_time_ft(TS_TST_INFO_get_time(ti));
+                            TS_TST_INFO_free(ti);
+                        }
+                        if (ft && (!tsa_eku_ok(tsa) || chain_verdict(tsa, tm.certs(), tm.crls(), "1.3.6.1.5.5.7.3.8", ft, flags))) ft = 0;
                     }
-                    if (ft && (!tsa_eku_ok(tsa) || chain_verdict(tsa, t->d.sign->cert, t->d.sign->crl, "1.3.6.1.5.5.7.3.8", ft, flags))) ft = 0;
+                } else {
+                    CMS_ContentInfo_free(cms);
                 }
-                PKCS7_free(t);
             } else if (!strcmp(o, "1.2.840.113549.1.9.6")) {
                 PKCS7_SIGNER_INFO *cs = d2i_PKCS7_SIGNER_INFO(NULL, &p, n);
                 X509 *x = (cs && cs->issuer_and_serial && cs->issuer_and_serial->issuer && cs->issuer_and_serial->serial)
-                    ? X509_find_by_issuer_and_serial(p7->d.sign->cert, cs->issuer_and_serial->issuer, cs->issuer_and_serial->serial)
+                    ? X509_find_by_issuer_and_serial(m->certs(), cs->issuer_and_serial->issuer, cs->issuer_and_serial->serial)
                     : nullptr;
                 if (x && tsa_eku_ok(x) && signer_attrs_ok(cs, x, sv, sn)) {
                     const ASN1_TYPE *st = PKCS7_get_signed_attribute(cs, NID_pkcs9_signingTime);
                     if (st && (st->type == V_ASN1_UTCTIME || st->type == V_ASN1_GENERALIZEDTIME)) ft = asn1_time_ft(st->value.utctime);
-                    if (ft && chain_verdict(x, p7->d.sign->cert, p7->d.sign->crl, "1.3.6.1.5.5.7.3.8", ft, flags)) ft = 0;
+                    if (ft && chain_verdict(x, m->certs(), m->crls(), "1.3.6.1.5.5.7.3.8", ft, flags)) ft = 0;
                 }
                 PKCS7_SIGNER_INFO_free(cs);
             }
@@ -2401,44 +2537,35 @@ void verdict_remember(const unsigned char key[32], unsigned g, uint64_t ts)
     verdict_entry v; memcpy(v.key, key, 32); v.gen = g; v.at = now; v.ts = ts;
     verdicts->push_back(v);
 }
-/* Extract nested Authenticode signatures (szOID_NESTED_SIGNATURE = 1.3.6.1.4.1.311.2.4.1) from a primary PKCS#7 */
+/* Extract nested Authenticode signatures (szOID_NESTED_SIGNATURE = 1.3.6.1.4.1.311.2.4.1) from a primary PKCS#7/CMS */
 void extract_nested_sigs(Bytes primary_sig, std::vector<std::vector<unsigned char>> &out)
 {
     out.clear();
     if (primary_sig.empty()) return;
     p7msg *m = msg_from_der(primary_sig.data(), primary_sig.size());
     if (!m) return;
-    if (m->p7 && PKCS7_type_is_signed(m->p7)) {
-        STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(m->p7);
-        if (sis && sk_PKCS7_SIGNER_INFO_num(sis) >= 1) {
-            PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
-            for (int i = 0; si && si->unauth_attr && i < sk_X509_ATTRIBUTE_num(si->unauth_attr); i++) {
-                X509_ATTRIBUTE *a = sk_X509_ATTRIBUTE_value(si->unauth_attr, i);
-                if (!a) continue;
-                const ASN1_OBJECT *aobj = X509_ATTRIBUTE_get0_object(a);
-                if (!aobj) continue;
-                char o[64];
-                OBJ_obj2txt(o, sizeof o, aobj, 1);
-                if (strcmp(o, "1.3.6.1.4.1.311.2.4.1")) continue;
-                int nval = X509_ATTRIBUTE_count(a);
-                for (int j = 0; j < nval && out.size() < 64; j++) {
-                    const ASN1_TYPE *v = X509_ATTRIBUTE_get0_type(a, j);
-                    if (!v || v->type != V_ASN1_SEQUENCE || !v->value.sequence) continue;
-                    const unsigned char *p = ASN1_STRING_get0_data(v->value.sequence);
-                    long n = asn1_len(v->value.sequence);
-                    if (!p || n <= 0) continue;
-                    if (p && n > 0) {
-                        if (p7msg *nm = msg_from_der(p, (size_t)n)) {
-                            PKCS7_free(nm->p7);
-                            delete nm;
-                            out.emplace_back(p, p + n);
-                        }
-                    }
-                }
+    int na = m->unauth_count();
+    for (int i = 0; i < na; i++) {
+        X509_ATTRIBUTE *a = m->unauth_attr(i);
+        if (!a) continue;
+        const ASN1_OBJECT *aobj = X509_ATTRIBUTE_get0_object(a);
+        if (!aobj) continue;
+        char o[64];
+        OBJ_obj2txt(o, sizeof o, aobj, 1);
+        if (strcmp(o, "1.3.6.1.4.1.311.2.4.1")) continue;
+        int nval = X509_ATTRIBUTE_count(a);
+        for (int j = 0; j < nval && out.size() < 64; j++) {
+            const ASN1_TYPE *v = X509_ATTRIBUTE_get0_type(a, j);
+            if (!v || v->type != V_ASN1_SEQUENCE || !v->value.sequence) continue;
+            const unsigned char *p = ASN1_STRING_get0_data(v->value.sequence);
+            long n = asn1_len(v->value.sequence);
+            if (!p || n <= 0) continue;
+            if (p7msg *nm = msg_from_der(p, (size_t)n)) {
+                delete nm;
+                out.emplace_back(p, p + n);
             }
         }
     }
-    PKCS7_free(m->p7);
     delete m;
 }
 /* WinVerifyTrust on one file with a specific PKCS#7 signature blob (streaming PE fd or mapped Bytes) */
@@ -2454,12 +2581,12 @@ LONG verify_pe_sig_impl(const SubjectFd *pe_sf, Bytes f, Bytes sig, const std::s
     const EVP_MD *md = nullptr;
     LONG r = 0;
     bool whole = true;
-    if (!signed_content(m->p7, content, &whole) || !indirect_digest(content, &md, want)) r = (LONG)0x80096010;
+    if (!signed_content(m, content, &whole) || !indirect_digest(content, &md, want)) r = (LONG)0x80096010;
     else if (!(pe_sf ? pe_image_hash_fd(pe_sf->fd, pe_sf->size, md, have, true) : file_image_hash(f, md, have)) || have != want)
         r = (LONG)0x80096010;   /* the file was changed after signing */
     if (hash_only && r == (LONG)0x80096010) r = (LONG)0x800B0100;   /* WTD_HASH_ONLY_FLAG: bad digest reports TRUST_E_NOSIGNATURE */
     X509 *signer = nullptr;
-    if (!r) r = verify_signer(m->p7, content, whole, &signer);
+    if (!r) r = verify_signer(m, content, whole, &signer);
     if (signer && verified_signer_der) {
         unsigned char *der = nullptr;
         int dl = i2d_X509(signer, &der);
@@ -2480,9 +2607,9 @@ LONG verify_pe_sig_impl(const SubjectFd *pe_sf, Bytes f, Bytes sig, const std::s
         if (have_key && verdict_cached(key, gen, &ts)) {
             if (verified_ts) *verified_ts = ts;
         } else {
-            ts = (lifetime_signing || signer_has_lifetime_eku(signer)) ? 0 : timestamp_ft(m->p7, chain_flags);
+            ts = (lifetime_signing || signer_has_lifetime_eku(signer)) ? 0 : timestamp_ft(m, chain_flags);
             if (verified_ts) *verified_ts = ts;
-            r = chain_verdict(signer, m->p7->d.sign->cert, m->p7->d.sign->crl, "1.3.6.1.5.5.7.3.3",
+            r = chain_verdict(signer, m->certs(), m->crls(), "1.3.6.1.5.5.7.3.3",
                               ts, chain_flags, lifetime_signing);
             if (!r && have_key) verdict_remember(key, gen, ts);
         }
@@ -2494,7 +2621,7 @@ LONG verify_pe_sig_impl(const SubjectFd *pe_sf, Bytes f, Bytes sig, const std::s
             void *root = system_store_open("Root");
             for (const CERT_CONTEXT *c : store_certs(root)) { if (X509 *x = cert_x509(c)) X509_STORE_add_cert(trust, x); cert_free(c); }
             store_close(root);
-            if (X509_STORE_CTX_init(ctx, trust, signer, m->p7->d.sign->cert) == 1) {
+            if (X509_STORE_CTX_init(ctx, trust, signer, m->certs()) == 1) {
                 X509_STORE_CTX_set_purpose(ctx, X509_PURPOSE_ANY);
                 X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(ctx), X509_V_FLAG_NO_CHECK_TIME);
                 int ok = X509_verify_cert(ctx);
@@ -2505,7 +2632,7 @@ LONG verify_pe_sig_impl(const SubjectFd *pe_sf, Bytes f, Bytes sig, const std::s
         X509_STORE_CTX_free(ctx); X509_STORE_free(trust);
     }
     if (r) TT_TRACE("WinVerifyTrust(%s): %#x\n", name.c_str(), (unsigned)(DWORD)r);
-    PKCS7_free(m->p7); delete m;
+    delete m;
     return r;
 }
 /* WinVerifyTrust on one file (a PE image, a Windows Installer package or a cabinet): 0 or a TRUST_E_* code */
@@ -2558,27 +2685,23 @@ LONG tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
     }
     if (r) return r;
     p7msg *m = msg_from_der(sig.data(), sig.size());
-    if (!m || !m->p7 || !PKCS7_type_is_signed(m->p7) || !m->p7->d.sign) { if (m) { PKCS7_free(m->p7); delete m; } return (LONG)0x8009200D; }
-    STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(m->p7);
-    PKCS7_SIGNER_INFO *si = (sis && sk_PKCS7_SIGNER_INFO_num(sis) >= 1) ? sk_PKCS7_SIGNER_INFO_value(sis, 0) : nullptr;
-    X509 *signer = (si && si->issuer_and_serial && si->issuer_and_serial->issuer && si->issuer_and_serial->serial)
-        ? X509_find_by_issuer_and_serial(m->p7->d.sign->cert, si->issuer_and_serial->issuer, si->issuer_and_serial->serial)
-        : nullptr;
-    if (!signer) { PKCS7_free(m->p7); delete m; return (LONG)0x800B0100; }
+    if (!m) return (LONG)0x8009200D;
+    X509 *signer = m->signer0_cert();
+    if (!signer) { delete m; return (LONG)0x800B0100; }
     X509_STORE *trust = X509_STORE_new();
     X509_STORE_CTX *ctx = trust ? X509_STORE_CTX_new() : nullptr;
     if (!trust || !ctx) {
         X509_STORE_CTX_free(ctx); X509_STORE_free(trust);
-        PKCS7_free(m->p7); delete m;
+        delete m;
         return (LONG)0x8007000E; /* E_OUTOFMEMORY */
     }
     for (int i = 0; i < nroots; i++) {
         const unsigned char *p = roots[i];
         if (X509 *x = d2i_X509(NULL, &p, (long)root_lens[i])) { X509_STORE_add_cert(trust, x); X509_free(x); }
     }
-    if (X509_STORE_CTX_init(ctx, trust, signer, m->p7->d.sign->cert) != 1) {
+    if (X509_STORE_CTX_init(ctx, trust, signer, m->certs()) != 1) {
         X509_STORE_CTX_free(ctx); X509_STORE_free(trust);
-        PKCS7_free(m->p7); delete m;
+        delete m;
         return (LONG)0x8007000E; /* E_OUTOFMEMORY */
     }
     X509_STORE_CTX_set_purpose(ctx, X509_PURPOSE_ANY);
@@ -2610,7 +2733,7 @@ LONG tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
     one(NID_organizationName, org);
     one(NID_commonName, cn);
     X509_STORE_CTX_free(ctx); X509_STORE_free(trust);
-    PKCS7_free(m->p7); delete m;
+    delete m;
     return r;
 }
 
@@ -3426,8 +3549,8 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
                 X509 *signer = nullptr;
                 LONG cr = 0;
                 std::vector<unsigned char> sder;
-                if (!signed_content(m->p7, content, &whole)) cr = (LONG)0x80096010;
-                else cr = verify_signer(m->p7, content, whole, &signer);
+                if (!signed_content(m, content, &whole)) cr = (LONG)0x80096010;
+                else cr = verify_signer(m, content, whole, &signer);
                 if (signer) {
                     unsigned char *der = nullptr;
                     int dl = i2d_X509(signer, &der);
@@ -3436,11 +3559,11 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
                 }
                 uint64_t cts = 0;
                 if (!cr) {
-                    cts = (lifetime_signing || signer_has_lifetime_eku(signer)) ? 0 : timestamp_ft(m->p7, cf);
-                    cr = chain_verdict(signer, m->p7->d.sign->cert, m->p7->d.sign->crl, "1.3.6.1.5.5.7.3.3",
+                    cts = (lifetime_signing || signer_has_lifetime_eku(signer)) ? 0 : timestamp_ft(m, cf);
+                    cr = chain_verdict(signer, m->certs(), m->crls(), "1.3.6.1.5.5.7.3.3",
                                        cts, cf, lifetime_signing);
                 }
-                PKCS7_free(m->p7); delete m;
+                delete m;
                 if (idx == 0 || cr == 0) {
                     r = cr;
                     verified_signer_der = std::move(sder);

@@ -356,19 +356,25 @@ void decode_get_param(msg_t *m, DWORD type, DWORD index, bool want_copy, DWORD c
             r.set_bytes(m->content.data(), m->content.size(), want_copy, cap); return;
         case P_INNER: r.set_bytes(m->inner.c_str(), m->inner.size() + 1, want_copy, cap); return;
         case P_SIGNER_COUNT: r.set_dword((DWORD)m->signers.size(), want_copy, cap); return;
-        case P_CERT_COUNT: { DWORD c = 0; for (auto &x : m->certs) if (x[0] == 0x30) c++; r.set_dword(c, want_copy, cap); return; }
-        case P_CRL_COUNT: r.set_dword((DWORD)m->crls.size(), want_copy, cap); return;
-        case P_ATTR_CERT_COUNT: { DWORD c = 0; for (auto &x : m->certs) if (x[0] != 0x30) c++; r.set_dword(c, want_copy, cap); return; }
+        case P_CERT_COUNT: { DWORD c = 0; for (auto &x : m->certs) if (!x.empty() && x[0] == 0x30) c++; r.set_dword(c, want_copy, cap); return; }
+        case P_CRL_COUNT: { DWORD c = 0; for (auto &x : m->crls) if (!x.empty() && x[0] == 0x30) c++; r.set_dword(c, want_copy, cap); return; }
+        case P_ATTR_CERT_COUNT: { DWORD c = 0; for (auto &x : m->certs) if (!x.empty() && x[0] != 0x30) c++; r.set_dword(c, want_copy, cap); return; }
         case P_VERSION: r.set_dword(m->version, want_copy, cap); return;
         case P_CERT: case P_ATTR_CERT: {
             DWORD k = 0;
-            for (auto &x : m->certs) if ((x[0] == 0x30) == (type == P_CERT) && k++ == index) {
+            for (auto &x : m->certs) if (!x.empty() && (x[0] == 0x30) == (type == P_CERT) && k++ == index) {
                 if (type == P_CERT) { r.set_bytes(x.data(), x.size(), want_copy, cap); return; }
                 bytes c = x; c[0] = 0x30; r.set_bytes(c.data(), c.size(), want_copy, cap); return;
             }
             r.set_err(E_INVALID_INDEX); return;
         }
-        case P_CRL: if (index >= m->crls.size()) { r.set_err(E_INVALID_INDEX); return; } r.set_bytes(m->crls[index].data(), m->crls[index].size(), want_copy, cap); return;
+        case P_CRL: {
+            DWORD k = 0;
+            for (auto &x : m->crls) if (!x.empty() && x[0] == 0x30 && k++ == index) {
+                r.set_bytes(x.data(), x.size(), want_copy, cap); return;
+            }
+            r.set_err(E_INVALID_INDEX); return;
+        }
         }
         if (type == P_SIGNER_INFO || type == P_SIGNER_CERT_INFO || type == P_SIGNER_HASH_ALG || type == P_SIGNER_AUTH || type == P_SIGNER_UNAUTH ||
             type == P_COMPUTED_HASH || type == P_ENCRYPTED_DIGEST || type == P_ENCODED_SIGNER || type == P_SIGNER_CERT_ID || type == P_CMS_SIGNER_INFO) {
@@ -418,10 +424,22 @@ void decode_get_param(msg_t *m, DWORD type, DWORD index, bool want_copy, DWORD c
             if (index >= m->recipients.size()) { r.set_err(E_INVALID_INDEX); return; }
             r.set_recipient(m->recipients[index]); return;
         case P_UNPROTECTED_ATTR: r.set_attrs(m->unprotected); return;
-        case P_CERT_COUNT: r.set_dword((DWORD)m->certs.size(), want_copy, cap); return;
-        case P_CRL_COUNT: r.set_dword((DWORD)m->crls.size(), want_copy, cap); return;
-        case P_CERT: if (index >= m->certs.size()) { r.set_err(E_INVALID_INDEX); return; } r.set_bytes(m->certs[index].data(), m->certs[index].size(), want_copy, cap); return;
-        case P_CRL: if (index >= m->crls.size()) { r.set_err(E_INVALID_INDEX); return; } r.set_bytes(m->crls[index].data(), m->crls[index].size(), want_copy, cap); return;
+        case P_CERT_COUNT: { DWORD c = 0; for (auto &x : m->certs) if (!x.empty() && x[0] == 0x30) c++; r.set_dword(c, want_copy, cap); return; }
+        case P_CRL_COUNT: { DWORD c = 0; for (auto &x : m->crls) if (!x.empty() && x[0] == 0x30) c++; r.set_dword(c, want_copy, cap); return; }
+        case P_CERT: {
+            DWORD k = 0;
+            for (auto &x : m->certs) if (!x.empty() && x[0] == 0x30 && k++ == index) {
+                r.set_bytes(x.data(), x.size(), want_copy, cap); return;
+            }
+            r.set_err(E_INVALID_INDEX); return;
+        }
+        case P_CRL: {
+            DWORD k = 0;
+            for (auto &x : m->crls) if (!x.empty() && x[0] == 0x30 && k++ == index) {
+                r.set_bytes(x.data(), x.size(), want_copy, cap); return;
+            }
+            r.set_err(E_INVALID_INDEX); return;
+        }
         }
         break;
     }

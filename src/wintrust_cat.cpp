@@ -31,7 +31,6 @@
 #include <memory>
 #include <new>
 #include <openssl/err.h>
-#include <openssl/pkcs7.h>
 #include <openssl/rand.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -475,15 +474,6 @@ std::string cdf_join_path(const std::string &dir, const std::string &name)
     return dir + "\\" + name;
 }
 
-int asn1_len(const ASN1_STRING *a)
-{
-#if OPENSSL_VERSION_NUMBER >= 0x40100000L
-    return (int)ASN1_STRING_get_length(a);
-#else
-    return ASN1_STRING_length(a);
-#endif
-}
-
 bool parse_braced_guid(const std::string &s, GUID_ &g)
 {
     return tt_guid_parse_a(s.data(), s.size(), &g, TT_GUID_BRACES_OPT);
@@ -667,35 +657,28 @@ bool decode_spc_indirect(const BYTE *d, size_t n, OwnedIndirectData &out)
     return true;
 }
 
-/* Extract and decode the CertificateTrustList (CTL_INFO) from a DER PKCS#7 SignedData (.cat).
+/* Extract and decode the CertificateTrustList (CTL_INFO) from a DER PKCS#7 / CMS SignedData (.cat).
  * Caller frees the returned block with tt_heap_free(). */
 CTL_INFO *decode_ctl_from_cat(Bytes f)
 {
-    if (f.size() < 16 || f.size() > (size_t)LONG_MAX || f[0] != 0x30) return nullptr;   /* (d2i takes a long) */
-    const unsigned char *p = f.data();
-    PKCS7 *p7 = d2i_PKCS7(nullptr, &p, (long)f.size());
-    if (!p7) return nullptr;
-    std::vector<unsigned char> ctl_der;
-    bool ok = false;
-    if (PKCS7_type_is_signed(p7) && p7->d.sign && p7->d.sign->contents && p7->d.sign->contents->type) {
-        char oid[64] = {};
-        OBJ_obj2txt(oid, sizeof oid, p7->d.sign->contents->type, 1);
-        if (!strcmp(oid, OID_CTL)) {
-            ASN1_TYPE *other = p7->d.sign->contents->d.other;
-            if (other && other->type == V_ASN1_SEQUENCE && other->value.sequence) {
-                const unsigned char *s = ASN1_STRING_get0_data(other->value.sequence);
-                int sl = asn1_len(other->value.sequence);
-                if (s && sl > 0) { ctl_der.assign(s, s + sl); ok = true; }
-            } else if (other && other->type == V_ASN1_OCTET_STRING && other->value.octet_string) {
-                const unsigned char *s = ASN1_STRING_get0_data(other->value.octet_string);
-                int sl = asn1_len(other->value.octet_string);
-                if (s && sl > 0) { ctl_der.assign(s, s + sl); ok = true; }
-            }
-        }
-    }
-    PKCS7_free(p7);
-    if (!ok) return nullptr;
+    if (f.size() < 16 || f.size() > 0xFFFFFFFFu || f[0] != 0x30) return nullptr;
     DWORD err = 0;
+    void *m = msg_decode(f.data(), f.size(), true, &err);
+    if (!m) return nullptr;
+    char oid[64] = {};
+    DWORD ol = sizeof oid, len = 0;
+    bool ok = msg_get_param(m, 4 /* CMSG_INNER_CONTENT_TYPE_PARAM */, 0, oid, &ol) &&
+              !strcmp(oid, OID_CTL) &&
+              msg_get_param(m, 2 /* CMSG_CONTENT_PARAM */, 0, nullptr, &len) &&
+              len > 0 && tt::try_alloc_probe(len);
+    std::vector<unsigned char> ctl_der;
+    if (ok) {
+        ctl_der.resize(len);
+        ok = msg_get_param(m, 2 /* CMSG_CONTENT_PARAM */, 0, ctl_der.data(), &len) != 0 && len > 0;
+        if (ok) ctl_der.resize(len);
+    }
+    msg_close(m);
+    if (!ok) return nullptr;
     return (CTL_INFO *)decode_alloc(x509_type(PKCS_CTL_ID), ctl_der.data(), ctl_der.size(), &err);
 }
 

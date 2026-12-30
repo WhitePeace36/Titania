@@ -10463,6 +10463,7 @@ run "test_h55_p0_uia_winrt_1440 (Hunt 55 P0/P1 Wave 4: UIA 33 patterns + WinRT +
 run "test_h55_p0_abi_msvcrt_1440 (Hunt 55 P0 Wave 1: i386 <2GiB MSVCRT/UCRT stdio & buffers, WriteConsoleW GuestScratch, H55-AV-05 *out rollback, H55-ABI-02 DispTable/WinRtTxStream com_qi_guest)" "TEST_H55_P0_ABI_MSVCRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p0_abi_msvcrt_1440.exe
 run "test_h55_p0_dlk1_com1_1440 (Hunt 55 P0 Wave 3: TerminateThread pins + post-AppCall COM + FLS/Comm/MMIO)" "TEST_H55_P0_DLK1_COM1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p0_dlk1_com1_1440.exe
 run "test_h55_p1_mshtml_stl_1440 (Hunt 55 Wave 5: MSHTML TOCTOU/limits, WebScript BSTR/*out/SEH, locked STL OOM)" "TEST_H55_P1_MSHTML_STL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p1_mshtml_stl_1440.exe
+run "test_wwm_cms_v3_1440 (WWM WinVerifyTrust CMS v3 RFC 3161 timestamp + 5 sib-cms-v3-pkcs7 siblings)" "TEST_WWM_CMS_V3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_wwm_cms_v3_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

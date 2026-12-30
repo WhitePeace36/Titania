@@ -25416,3 +25416,8 @@ src/cabinet.cpp                       ^test_h55_p1_mshtml_stl_1440\b
 src/cfgmgr32_ext.cpp                  ^test_h55_p1_mshtml_stl_1440\b
 src/wlanapi.cpp                       ^test_h55_p1_mshtml_stl_1440\b
 tests/test_h55_p1_mshtml_stl_1440.c   ^test_h55_p1_mshtml_stl_1440\b
+src/crypt_msg.cpp                      ^test_wwm_cms_v3_1440\b
+src/mssign32.cpp                       ^test_wwm_cms_v3_1440\b
+src/wintrust_cat.cpp                   ^test_wwm_cms_v3_1440\b
+src/crypt_cmsg_param.cpp               ^test_wwm_cms_v3_1440\b
+tests/test_wwm_cms_v3_1440.c           ^test_wwm_cms_v3_1440\b

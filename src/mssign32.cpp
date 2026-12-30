@@ -32,6 +32,7 @@ extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *)
 #include <cstring>
 #include <errno.h>
 #include <fcntl.h>
+#include <openssl/cms.h>
 #include <openssl/evp.h>
 #include <openssl/pkcs7.h>
 #include <openssl/rand.h>
@@ -2020,27 +2021,29 @@ static WINAPI HRESULT tt_SignerCreateTimeStampRequest(
         return (HRESULT)E_INVALIDARG_;
     }
 
-    const unsigned char *p = sig_ptr;
-    PKCS7 *p7 = d2i_PKCS7(nullptr, &p, (long)sig_len);
-    if (!p7 || !PKCS7_type_is_signed(p7)) { PKCS7_free(p7); return TRUST_E_NOSIGNATURE_HR; }
-    STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
-    if (!sis || sk_PKCS7_SIGNER_INFO_num(sis) < 1) { PKCS7_free(p7); return TRUST_E_NOSIGNATURE_HR; }
-    PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
-#if OPENSSL_VERSION_NUMBER >= 0x40100000L
-    int enc_len = si && si->enc_digest ? (int)ASN1_STRING_get_length(si->enc_digest) : 0;
-#else
-    int enc_len = si && si->enc_digest ? ASN1_STRING_length(si->enc_digest) : 0;
-#endif
-    if (enc_len <= 0) {
-        PKCS7_free(p7);
+    DWORD derr = 0;
+    void *m = sig_len <= 0xFFFFFFFFu ? cr::msg_decode(sig_ptr, sig_len, true, &derr) : nullptr;
+    if (!m) return TRUST_E_NOSIGNATURE_HR;
+    DWORD enc_len = 0;
+    if (!cr::msg_get_param(m, 27 /* CMSG_ENCRYPTED_DIGEST */, 0, nullptr, &enc_len) || enc_len == 0) {
+        cr::msg_close(m);
         return TRUST_E_NOSIGNATURE_HR;
     }
+    if (!tt::try_alloc_probe(enc_len)) {
+        cr::msg_close(m);
+        return E_OUTOFMEMORY_;
+    }
+    std::vector<uint8_t> enc_digest(enc_len);
+    if (!cr::msg_get_param(m, 27 /* CMSG_ENCRYPTED_DIGEST */, 0, enc_digest.data(), &enc_len) || enc_len == 0) {
+        cr::msg_close(m);
+        return TRUST_E_NOSIGNATURE_HR;
+    }
+    cr::msg_close(m);
 
     /* Build Authenticode TimeStampRequest:
      * SEQUENCE { OID 1.3.6.1.4.1.311.3.2.1, SEQUENCE { OID 1.2.840.113549.1.7.1, [0] EXPLICIT OCTET STRING enc_digest } } */
     std::vector<uint8_t> inner_os;
-    der_put(inner_os, 0x04u, ASN1_STRING_get0_data(si->enc_digest), (size_t)enc_len);
-    PKCS7_free(p7);
+    der_put(inner_os, 0x04u, enc_digest.data(), (size_t)enc_len);
 
     std::vector<uint8_t> content_info;
     append(content_info, der_oid("1.2.840.113549.1.7.1"));
@@ -2084,8 +2087,14 @@ static WINAPI HRESULT tt_SignerAddTimeStampResponseEx(
     }
     const unsigned char *p = pbTimeStampResponse;
     PKCS7 *ts = d2i_PKCS7(nullptr, &p, (long)cbTimeStampResponse);
-    if (!ts) return (HRESULT)E_BAD_ENCODE;
-    PKCS7_free(ts);
+    if (ts) {
+        PKCS7_free(ts);
+    } else {
+        p = pbTimeStampResponse;
+        CMS_ContentInfo *cms = d2i_CMS_ContentInfo(nullptr, &p, (long)cbTimeStampResponse);
+        if (!cms) return (HRESULT)E_BAD_ENCODE;
+        CMS_ContentInfo_free(cms);
+    }
     return (HRESULT)E_NOTIMPL_;
 }
 
