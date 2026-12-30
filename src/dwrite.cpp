@@ -115,6 +115,14 @@ static TT_COLD_FN uintptr_t dwrite_raise_fault_cold(uintptr_t write, uintptr_t)
     tt_raise_guest_fault(write != 0);
     return 0;
 }
+static WINAPI __attribute__((noinline)) void dwrite_guest_read(void *dst, const void *src, size_t n)
+{
+    while (__builtin_expect(!tt_peek_copy(dst, src, n), 0)) TT_COLD_CALL(dwrite_raise_fault_cold, 0, 0);
+}
+static WINAPI __attribute__((noinline)) void dwrite_guest_write(void *dst, const void *src, size_t n)
+{
+    while (__builtin_expect(!tt_poke_copy(dst, src, n), 0)) TT_COLD_CALL(dwrite_raise_fault_cold, 1, 0);
+}
 template <class M>
 bool rcache_can_insert(const M &m, size_t node_bytes)
 {
@@ -1862,7 +1870,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         bool hit[CHUNK];
         for (UINT32 off = 0, k = 0; off < n; off += k) {
             k = std::min(CHUNK, n - off);
-            memcpy(gin, glyphs + off, (size_t)k * sizeof(UINT16));
+            dwrite_guest_read(gin, glyphs + off, (size_t)k * sizeof(UINT16));
             bool any_miss = false;
             if (rcache) {
                 tt::ScopedRdLock rl(rcache->rw);
@@ -1911,7 +1919,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                     }
                 }
             }
-            memcpy(m + off, mout, (size_t)k * sizeof(DWRITE_GLYPH_METRICS_));
+            dwrite_guest_write(m + off, mout, (size_t)k * sizeof(DWRITE_GLYPH_METRICS_));
         }
         return S_OK;
     }
@@ -1925,8 +1933,8 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     static TT_COLD_FN uintptr_t zero_glyphs_cold(uintptr_t g_ptr, uintptr_t n_val)
     {
         size_t cb = 0;
-        if (tt::checked_mul((size_t)n_val, sizeof(UINT16), &cb) && tt_mem_writable((void *)g_ptr, cb))
-            memset((void *)g_ptr, 0, cb);
+        if (tt::checked_mul((size_t)n_val, sizeof(UINT16), &cb) && cb)
+            tt_poke_zero((void *)g_ptr, cb);
         return 0;
     }
     template <UINT32 CHUNK>
@@ -1938,7 +1946,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         bool hit[CHUNK];
         for (UINT32 off = 0, k = 0; off < n; off += k) {
             k = std::min(CHUNK, n - off);
-            memcpy(cpin, cps + off, (size_t)k * sizeof(UINT32));
+            dwrite_guest_read(cpin, cps + off, (size_t)k * sizeof(UINT32));
             bool any_miss = false;
             if (rcache) {
                 tt::ScopedRdLock rl(rcache->rw);
@@ -1984,7 +1992,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                     }
                 }
             }
-            memcpy(glyphs + off, gout, (size_t)k * sizeof(UINT16));
+            dwrite_guest_write(glyphs + off, gout, (size_t)k * sizeof(UINT16));
         }
         return S_OK;
     }
@@ -2192,7 +2200,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         INT32 aout[CHUNK];
         for (UINT32 off = 0, k = 0; off < n; off += k) {
             k = std::min(CHUNK, n - off);
-            memcpy(gin, glyphs + off, (size_t)k * sizeof(UINT16));
+            dwrite_guest_read(gin, glyphs + off, (size_t)k * sizeof(UINT16));
             {
                 tt::ScopedLock l(data->lock);
                 for (UINT32 i = 0; i < k; i++) {
@@ -2203,7 +2211,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                                                   (sideways ? FT_LOAD_VERTICAL_LAYOUT : 0), &a) ? 0 : (INT32)a;
                 }
             }
-            memcpy(advances + off, aout, (size_t)k * sizeof(INT32));
+            dwrite_guest_write(advances + off, aout, (size_t)k * sizeof(INT32));
         }
         return S_OK;
     }
@@ -2230,7 +2238,10 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     {
         if (!n) return S_OK;
         if (!adjustments || !dwrite_touch_array(adjustments, n, sizeof(INT32))) return E_INVALIDARG;
-        if (!glyphs) { memset(adjustments, 0, (size_t)n * sizeof(INT32)); return E_INVALIDARG; }
+        if (!glyphs) {
+            while (__builtin_expect(!tt_poke_zero(adjustments, (size_t)n * sizeof(INT32)), 0)) tt_raise_guest_fault(true);
+            return E_INVALIDARG;
+        }
         if (!dwrite_need_array(glyphs, n, sizeof(UINT16))) return E_INVALIDARG;
         dwrite_kerning(data.get(), glyphs, n, adjustments);
         return S_OK;

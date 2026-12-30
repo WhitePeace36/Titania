@@ -3082,7 +3082,7 @@ void drain_retired_calls()
     StaCall *sl = nullptr;
     MtaCall *ml = nullptr;
     {
-        tt::PlainLock l(retired_call_lock);
+        tt::ScopedLock l(retired_call_lock);
         sl = retired_sta_head; __atomic_store_n(&retired_sta_head, (StaCall *)nullptr, __ATOMIC_RELEASE);
         ml = retired_mta_head; __atomic_store_n(&retired_mta_head, (MtaCall *)nullptr, __ATOMIC_RELEASE);
     }

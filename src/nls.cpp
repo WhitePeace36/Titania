@@ -127,6 +127,10 @@ ustr widen(const char *s) { ustr r; for (; *s; s++) r += (char16_t)(unsigned cha
 
 static constexpr int NAME_CACHE_SZ = 8;
 __thread tt_nls_locale *name_cache[NAME_CACHE_SZ];
+static constexpr int NEG_NAME_CACHE_SZ = 8;
+struct NegNameSlot { WCHAR key[86]; };
+__thread NegNameSlot neg_name_cache[NEG_NAME_CACHE_SZ];
+__thread uint8_t neg_name_next;
 
 static constexpr int NAME_ALIAS_CAP = 64;
 struct NameAlias {
@@ -205,6 +209,25 @@ __attribute__((noinline)) tt_nls_locale *lookup_name_do(const WCHAR *name, bool 
     return nullptr;
 }
 tt_nls_locale *lookup_name(const WCHAR *name, bool allow_transient = false) { tt_tls_pointer_check(); return lookup_name_do(name, allow_transient); }
+__attribute__((noinline)) bool lookup_neg_name_do(const WCHAR *name)
+{
+    for (int i = 0; i < NEG_NAME_CACHE_SZ; i++)
+        if (neg_name_cache[i].key[0] && ieq(neg_name_cache[i].key, name)) return true;
+    return false;
+}
+static bool lookup_neg_name(const WCHAR *name) { tt_tls_pointer_check(); return lookup_neg_name_do(name); }
+__attribute__((noinline)) void record_neg_name_do(const WCHAR *name)
+{
+    size_t len = 0;
+    while (name[len] && len < 86) len++;
+    if (!len || len >= 86) return;
+    for (int i = 0; i < NEG_NAME_CACHE_SZ; i++)
+        if (neg_name_cache[i].key[0] && ieq(neg_name_cache[i].key, name)) return;
+    uint8_t idx = (uint8_t)(neg_name_next++ & (NEG_NAME_CACHE_SZ - 1));
+    for (size_t i = 0; i < len; i++) neg_name_cache[idx].key[i] = name[i];
+    neg_name_cache[idx].key[len] = 0;
+}
+static void record_neg_name(const WCHAR *name) { tt_tls_pointer_check(); record_neg_name_do(name); }
 tt_nls_locale *lookup_lcid(DWORD lcid)
 {
     for (LocChunk *c = &locs_head; c; c = c->next.load(std::memory_order_acquire)) {
@@ -406,7 +429,35 @@ const tt_nls_locale *env_locale(std::initializer_list<const char *> vars)
 
 __thread DWORD thread_lcid;
 __thread unsigned thread_acp_cache;
-__thread struct { DWORD lcid; const tt_nls_locale *l; } lcid_cache;
+static constexpr int LCID_CACHE_SZ = 8;
+struct LcidCacheSlot { DWORD lcid; const tt_nls_locale *l; };
+__thread LcidCacheSlot lcid_cache[LCID_CACHE_SZ];
+
+__attribute__((noinline)) const tt_nls_locale *lcid_cache_lookup_do(DWORD lcid)
+{
+    for (int i = 0; i < LCID_CACHE_SZ; i++) {
+        if (lcid_cache[i].lcid == lcid && lcid_cache[i].l) {
+            const tt_nls_locale *r = lcid_cache[i].l;
+            if (i > 0) {
+                for (int j = i; j > 0; j--) lcid_cache[j] = lcid_cache[j - 1];
+                lcid_cache[0] = { lcid, r };
+            }
+            return r;
+        }
+    }
+    return nullptr;
+}
+static const tt_nls_locale *lcid_cache_lookup(DWORD lcid) { tt_tls_pointer_check(); return lcid_cache_lookup_do(lcid); }
+__attribute__((noinline)) void lcid_cache_put_do(DWORD lcid, const tt_nls_locale *l)
+{
+    if (!l || (lcid_cache[0].lcid == lcid && lcid_cache[0].l == l)) return;
+    int pos = LCID_CACHE_SZ - 1;
+    for (int i = 1; i < LCID_CACHE_SZ; i++)
+        if (lcid_cache[i].lcid == lcid) { pos = i; break; }
+    for (int i = pos; i > 0; i--) lcid_cache[i] = lcid_cache[i - 1];
+    lcid_cache[0] = { lcid, l };
+}
+static void lcid_cache_put(DWORD lcid, const tt_nls_locale *l) { tt_tls_pointer_check(); lcid_cache_put_do(lcid, l); }
 }
 
 static WINAPI __attribute__((noinline, cold)) const tt_nls_locale *nls_user_slow(void)
@@ -450,7 +501,7 @@ const tt_nls_locale *tt_nls_from_lcid(DWORD lcid)
     case 0x0001007F: return tt_nls_invariant_mathan();
     case 0x1000: return nullptr;
     }
-    if (lcid_cache.lcid == lcid && lcid_cache.l) return lcid_cache.l;
+    if (const tt_nls_locale *c = lcid_cache_lookup(lcid)) return c;
     const tt_nls_locale *l = lookup_lcid(lcid);
     if (!l) {
         if (lcid >> 20) return nullptr;    /* reserved bits */
@@ -460,7 +511,7 @@ const tt_nls_locale *tt_nls_from_lcid(DWORD lcid)
         l = from_icu(icu, lcid);
         if (!l) return nullptr;
     }
-    lcid_cache.lcid = lcid; lcid_cache.l = l;
+    lcid_cache_put(lcid, l);
     return l;
 }
 
@@ -469,6 +520,8 @@ const tt_nls_locale *tt_nls_from_name(const WCHAR *name)
     if (!name) return tt_nls_user();
     if (!name[0]) return tt_nls_invariant();
     if (fast_loc_name && !fast_loc_ptr->transient && ieq(fast_loc_name, name)) return fast_loc_ptr;
+    if (tt_nls_locale *l = lookup_name(name)) { fast_loc_remember(l->name, l); return l; }
+    if (const NameAlias *a = lookup_name_alias(name)) { fast_loc_remember(a->key, a->loc); return a->loc; }
     if (name[0] == 'x' || name[0] == 'X' || name[0] == '!') {
         static const WCHAR iv_mathan[] = { 'x', '-', 'i', 'v', '_', 'm', 'a', 't', 'h', 'a', 'n', 0 };
         static const WCHAR iv_mathan_h[] = { 'x', '-', 'i', 'v', '-', 'm', 'a', 't', 'h', 'a', 'n', 0 };
@@ -477,12 +530,12 @@ const tt_nls_locale *tt_nls_from_name(const WCHAR *name)
         static const WCHAR sysdef[] = { '!', 'x', '-', 's', 'y', 's', '-', 'd', 'e', 'f', 'a', 'u', 'l', 't', '-', 'l', 'o', 'c', 'a', 'l', 'e', 0 };
         if (ieq(name, sysdef)) { const tt_nls_locale *u = tt_nls_user(); fast_loc_remember(sysdef, u); return u; }
     }
-    if (tt_nls_locale *l = lookup_name(name)) { fast_loc_remember(l->name, l); return l; }
-    if (const NameAlias *a = lookup_name_alias(name)) { fast_loc_remember(a->key, a->loc); return a->loc; }
+    if (lookup_neg_name(name)) return nullptr;
+    auto fail = [&]() -> const tt_nls_locale * { record_neg_name(name); return nullptr; };
     char tag[100]; WCHAR orig[86]; size_t n = 0;
     for (; name[n]; n++) {
         WCHAR c = name[n];
-        if (c > 0x7F || n + 1 >= sizeof tag) return nullptr;
+        if (c > 0x7F || n + 1 >= sizeof tag) return fail();
         tag[n] = (char)c;
         if (n < 85) orig[n] = c;
     }
@@ -498,25 +551,26 @@ const tt_nls_locale *tt_nls_from_name(const WCHAR *name)
             break;
         }
     }
-    if (strchr(tag, '_')) return nullptr;
+    if (strchr(tag, '_')) return fail();
     char icu[100]; int32_t parsed = 0; UErrorCode e = U_ZERO_ERROR;
     uloc_forLanguageTag(tag, icu, sizeof icu, &parsed, &e);
-    if (U_FAILURE(e) || parsed != (int32_t)len || !icu[0]) return nullptr;
+    if (U_FAILURE(e) || parsed != (int32_t)len || !icu[0]) return fail();
     char lang[16], script[16], region[16], base[64];
     e = U_ZERO_ERROR; uloc_getLanguage(icu, lang, sizeof lang, &e);
     e = U_ZERO_ERROR; uloc_getScript(icu, script, sizeof script, &e);
     e = U_ZERO_ERROR; uloc_getCountry(icu, region, sizeof region, &e);
-    if (!lang[0] || strchr(icu, '@')) return nullptr;          /* no extensions in Windows names */
+    if (!lang[0] || strchr(icu, '@')) return fail();          /* no extensions in Windows names */
     snprintf(base, sizeof base, "%s%s%s", lang, script[0] ? "_" : "", script);
-    if (script[0] && u_getPropertyValueEnum(UCHAR_SCRIPT, script) == UCHAR_INVALID_CODE) return nullptr;
-    if (!is_available(base) && !is_available(lang)) return nullptr;
+    if (script[0] && u_getPropertyValueEnum(UCHAR_SCRIPT, script) == UCHAR_INVALID_CODE) return fail();
+    if (!is_available(base) && !is_available(lang)) return fail();
     if (region[0]) {
         bool m49_ok = strlen(region) == 3 && (!strcmp(region, "001") || !strcmp(region, "029") || !strcmp(region, "150") || !strcmp(region, "419"));
-        if (!m49_ok && (!uloc_getISO3Country(icu)[0] || strlen(region) != 2)) return nullptr;
+        if (!m49_ok && (!uloc_getISO3Country(icu)[0] || strlen(region) != 2)) return fail();
     }
     if (coll) { size_t l = strlen(icu); snprintf(icu + l, sizeof icu - l, "@collation=%s", coll); }
     const tt_nls_locale *r = from_icu(icu, 0);
-    if (r && orig_ok) {
+    if (!r) return fail();
+    if (orig_ok) {
         if (ieq(r->name, orig)) {
             name_cache_promote(const_cast<tt_nls_locale *>(r));
             fast_loc_remember(r->name, r);
@@ -1246,8 +1300,9 @@ pthread_mutex_t coll_lock = PTHREAD_MUTEX_INITIALIZER;
  * characters made completely ignorable, so CompareString can hand both strings to ICU as they are.
  * shortcut: NULL (ICU's own punctuation order) when the locale's rules are too large to recompile at first use (ja, zh, ko);
  * a tailoring compiled at build time if their punctuation order matters. */
-UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic, bool romansh)
+UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic, bool romansh, uint8_t **bin_out)
 {
+    *bin_out = nullptr;
     int32_t n = 0;
     const UChar *rules = ucol_getRules(base, &n);
     if (n > 8192) return nullptr;
@@ -1284,7 +1339,7 @@ UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic, bo
         if (uint8_t *bin = root ? (uint8_t *)malloc(size) : nullptr) {   /* the collator goes on reading it: never freed, as the collator */
             memcpy(bin, file.data() + sizeof(tt_cache_head), size);
             UCollator *c = ucol_openBinary(bin, (int32_t)size, root, &e);
-            if (U_SUCCESS(e)) return c;
+            if (U_SUCCESS(e)) { *bin_out = bin; return c; }
             free(bin);
             e = U_ZERO_ERROR;
         }
@@ -1313,18 +1368,18 @@ UCollator *collator(const tt_nls_locale *Lc, DWORD flags, bool *native_ws)
     tt_nls_locale *L = const_cast<tt_nls_locale *>(Lc);
     DWORD key = coll_key(flags);
     int n = L->ncoll.load(std::memory_order_acquire);
-    for (int i = 0; i < n; i++) if ((L->coll[i].key & ~NATIVE_WS) == key) { *native_ws = L->coll[i].key & NATIVE_WS; return L->coll[i].c; }
-    tt::ScopedLock l(coll_lock);
-    n = L->ncoll.load(std::memory_order_relaxed);
-    for (int i = 0; i < n; i++) if ((L->coll[i].key & ~NATIVE_WS) == key) { *native_ws = L->coll[i].key & NATIVE_WS; return L->coll[i].c; }
+    for (int i = 0; i < n; i++) if ((L->coll[i].key & ~NATIVE_WS) == key) { *native_ws = (L->coll[i].key & NATIVE_WS) != 0; return L->coll[i].c; }
     UErrorCode e = U_ZERO_ERROR;
     /* Turkic dotted/dotless-I collation applies on Windows only with NORM_LINGUISTIC_CASING, while Ö/Ü stay tailored. */
     bool non_ling_turkic = turkic(L) && !(key & 32);
     const char *icu_id = L->invariant ? "" : L->icu;
     UCollator *c = ucol_open(icu_id, &e);
     if (U_FAILURE(e)) return nullptr;
-    *native_ws = false;
-    if (UCollator *w = windows_collator(c, key & 16, non_ling_turkic, is_romansh(L))) { ucol_close(c); c = w; *native_ws = key & 16; }
+    bool nws = false;
+    uint8_t *bin_owned = nullptr;
+    if (UCollator *w = windows_collator(c, key & 16, non_ling_turkic, is_romansh(L), &bin_owned)) {
+        ucol_close(c); c = w; nws = (key & 16) != 0;
+    }
     e = U_ZERO_ERROR;
     ucol_setAttribute(c, UCOL_NORMALIZATION_MODE, UCOL_ON, &e);
     if (is_french(L)) ucol_setAttribute(c, UCOL_FRENCH_COLLATION, UCOL_ON, &e);
@@ -1333,10 +1388,30 @@ UCollator *collator(const tt_nls_locale *Lc, DWORD flags, bool *native_ws)
     if ((key & 3) == 2) ucol_setAttribute(c, UCOL_CASE_LEVEL, UCOL_ON, &e);
     if (key & 4) { ucol_setAttribute(c, UCOL_ALTERNATE_HANDLING, UCOL_SHIFTED, &e); ucol_setMaxVariable(c, UCOL_REORDER_CODE_CURRENCY, &e); }
     if (key & 8) ucol_setAttribute(c, UCOL_NUMERIC_COLLATION, UCOL_ON, &e);
-    if (n >= (int)(sizeof L->coll / sizeof L->coll[0])) return c;     /* cannot happen: 64 keys at most */
-    L->coll[n].key = key | (*native_ws ? NATIVE_WS : 0); L->coll[n].c = c;
-    L->ncoll.store(n + 1, std::memory_order_release);
-    return c;
+    UCollator *pub = nullptr;
+    {
+        tt::ScopedLock l(coll_lock);
+        n = L->ncoll.load(std::memory_order_relaxed);
+        for (int i = 0; i < n; i++) {
+            if ((L->coll[i].key & ~NATIVE_WS) == key) {
+                *native_ws = (L->coll[i].key & NATIVE_WS) != 0;
+                pub = L->coll[i].c;
+                break;
+            }
+        }
+        if (!pub) {
+            if (n < (int)(sizeof L->coll / sizeof L->coll[0])) {
+                L->coll[n].key = key | (nws ? NATIVE_WS : 0);
+                L->coll[n].c = c;
+                L->ncoll.store(n + 1, std::memory_order_release);
+            }
+            *native_ws = nws;
+            return c;
+        }
+    }
+    ucol_close(c);
+    free(bin_owned);
+    return pub;
 }
 
 /* Fold half-width katakana/Hangul and full-width katakana -> canonical form so Windows' kana/width tie-breakers
@@ -2570,7 +2645,11 @@ static WINAPI DWORD tt_GetThreadLocale(void)
 static WINAPI BOOL tt_SetThreadLocale(DWORD lcid)
 {
     if (lcid == 0x7F) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (lcid != 0 && lcid != 0x400 && lcid != 0x800 && !(lcid_cache.lcid == lcid && lcid_cache.l)) {
+    if (lcid != 0 && lcid != 0x400 && lcid != 0x800 &&
+        !(lcid_cache[0].lcid == lcid && lcid_cache[0].l) &&
+        !(lcid_cache[1].lcid == lcid && lcid_cache[1].l) &&
+        !(lcid_cache[2].lcid == lcid && lcid_cache[2].l) &&
+        !(lcid_cache[3].lcid == lcid && lcid_cache[3].l)) {
         if (!nls_from_lcid_ms(lcid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     thread_lcid = (lcid == 0x400 || lcid == 0x800 || lcid == 0) ? 0 : lcid;
@@ -2646,7 +2725,10 @@ static inline __attribute__((always_inline)) const tt_nls_locale *nls_lcid_fast(
     if (lcid == 0 || lcid == 0x400 || lcid == 0x800 || lcid == 0xC00 || lcid == 0x1400)
         return user_loc.load(std::memory_order_acquire);
     if (lcid == 0x7F) return invariant_loc.load(std::memory_order_acquire);
-    if (lcid_cache.lcid == lcid && lcid_cache.l) return lcid_cache.l;
+    if (lcid_cache[0].lcid == lcid && lcid_cache[0].l) return lcid_cache[0].l;
+    if (lcid_cache[1].lcid == lcid && lcid_cache[1].l) return lcid_cache[1].l;
+    if (lcid_cache[2].lcid == lcid && lcid_cache[2].l) return lcid_cache[2].l;
+    if (lcid_cache[3].lcid == lcid && lcid_cache[3].l) return lcid_cache[3].l;
     return nullptr;
 }
 static inline __attribute__((always_inline)) const tt_nls_locale *nls_loc_fast(const WCHAR *loc)
@@ -4144,8 +4226,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL get_string_type_ex_w_lcid_ms(
 }
 static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetStringTypeExW(DWORD lcid, DWORD type, const WCHAR *s, int n, WORD *out)
 {
-    if (__builtin_expect(lcid != 0 && lcid != 0x400 && lcid != 0x800 && lcid != 0xC00 && lcid != 0x1400 && lcid != 0x7F &&
-                         !(lcid_cache.lcid == lcid && lcid_cache.l), 0)) {
+    if (__builtin_expect(!nls_lcid_fast(lcid), 0)) {
         if (!get_string_type_ex_w_lcid_ms(lcid)) return FALSE;
     }
     return tt_GetStringTypeW(type, s, n, out);

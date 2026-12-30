@@ -756,12 +756,37 @@ static DWORD user_obj_init_sd(const std::vector<BYTE> &in_blob, bool desktop, st
 }
 static DWORD user_obj_check_access(const std::vector<BYTE> &stored, bool desktop, DWORD desired, DWORD default_mapped, DWORD *granted_out)
 {
-    if ((desired & 0x01000000u) && !priv_enabled(8 /* SeSecurityPrivilege */))
-        return ERROR_PRIVILEGE_NOT_HELD;
     DWORD sacl_bit = desired & 0x01000000u;
     if (stored.empty()) {
-        *granted_out = default_mapped | sacl_bit;
+        TokRef tok((HANDLE)(LONG_PTR)-6);
+        if (!tok) return ERROR_ACCESS_DENIED;
+        if (token_type_imp(tok.t) && (tok.t->kind & 0xFFu) < 2u /* SecurityImpersonation */)
+            return ERROR_ACCESS_DENIED;
+        if (sacl_bit && ((tok.t->kind & IMP_ANONYMOUS) || !token_priv_enabled(tok.t, 8 /* SeSecurityPrivilege */)))
+            return ERROR_PRIVILEGE_NOT_HELD;
+        const GENERIC_MAPPING_ *m = user_obj_mapping(desktop);
+        const bool max = (desired & 0x02000000u) != 0;
+        DWORD req = map_generic(desired & ~0x03000000u, m);
+        DWORD g = max ? (m->GenericAll | req | sacl_bit) : (default_mapped | sacl_bit);
+        DWORD level;
+        {
+            tt::ScopedLock l(tok->lock);
+            level = (tok->kind & IMP_ANONYMOUS) ? 0u : token_effective_il_locked(tok.t);
+        }
+        if (8192u /* Medium IL */ > level) {
+            g &= ~tt_mic_denied(1u /* NO_WRITE_UP */, m->GenericRead, m->GenericWrite, m->GenericExecute);
+            if (((req | sacl_bit) & ~g) || (max && !g))
+                return ERROR_ACCESS_DENIED;
+        }
+        *granted_out = g;
         return 0;
+    }
+    if (sacl_bit) {
+        TokRef tok((HANDLE)(LONG_PTR)-6);
+        if (tok && token_type_imp(tok.t) && (tok.t->kind & 0xFFu) < 2u)
+            return ERROR_ACCESS_DENIED;
+        if (!tok || (tok.t->kind & IMP_ANONYMOUS) || !token_priv_enabled(tok.t, 8 /* SeSecurityPrivilege */))
+            return ERROR_PRIVILEGE_NOT_HELD;
     }
     DWORD g = 0;
     DWORD e = object_access((const SD_ *)stored.data(), desired & ~0x01000000u, user_obj_mapping(desktop), &g);
@@ -834,10 +859,8 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
             std::vector<BYTE> sd_copy = user_object_sds[i];
             DWORD check_req = (desktop && !create && access == 0) ? 0x0081u : access;
             DWORD granted = mapped | (access & 0x01000000u);
-            if (!sd_copy.empty()) {
-                DWORD e = user_obj_check_access(sd_copy, desktop, check_req, mapped, &granted);
-                if (e) { free(n); tt_set_last_error(e); return NULL; }
-            }
+            DWORD e = user_obj_check_access(sd_copy, desktop, check_req, mapped, &granted);
+            if (e) { free(n); tt_set_last_error(e); return NULL; }
             HANDLE h = alloc_user_handle_locked((int)i, (uint8_t)(inherit ? 1u : 0u), granted);
             free(n);
             if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
@@ -1136,11 +1159,9 @@ static WINAPI HANDLE tt_OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access
     if (!user_obj_valid_locked(input_desktop_obj) || !user_objects[input_desktop_obj].desktop)
         input_desktop_obj = 1;
     DWORD granted = mapped | (access & 0x01000000u);
-    if (!user_object_sds[input_desktop_obj].empty()) {
-        DWORD check_req = access == 0 ? 0x0081u : access;
-        DWORD e = user_obj_check_access(user_object_sds[input_desktop_obj], true, check_req, mapped, &granted);
-        if (e) { tt_set_last_error(e); return NULL; }
-    }
+    DWORD check_req = access == 0 ? 0x0081u : access;
+    DWORD e = user_obj_check_access(user_object_sds[input_desktop_obj], true, check_req, mapped, &granted);
+    if (e) { tt_set_last_error(e); return NULL; }
     HANDLE h = alloc_user_handle_locked(input_desktop_obj, (uint8_t)(inherit ? 1u : 0u), granted);
     if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     return h;
@@ -1550,18 +1571,14 @@ DWORD user_obj_dup_access(bool desk, DWORD src_acc, const std::vector<BYTE> &sd,
             return ERROR_ACCESS_DENIED;
         if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
             DWORD explicit_req = desk ? map_desktop_access(access & ~0x02000000u) : map_winsta_access(access & ~0x02000000u);
-            if (!sd.empty()) {
-                DWORD granted_sd = 0;
-                DWORD e = user_obj_check_access(sd, desk, access & ~0x01000000u, mapped, &granted_sd);
-                if (!e) want_acc = granted_sd | src_acc | sacl_bit;
-                else if (!(explicit_req & ~src_acc) && src_acc) want_acc = src_acc | sacl_bit;
-                else return e;
-            } else {
-                want_acc = mapped | src_acc | sacl_bit;
-            }
+            DWORD granted_sd = 0;
+            DWORD e = user_obj_check_access(sd, desk, access & ~0x01000000u, mapped, &granted_sd);
+            if (!e) want_acc = granted_sd | src_acc | sacl_bit;
+            else if (!(explicit_req & ~src_acc) && src_acc) want_acc = src_acc | sacl_bit;
+            else return e;
         } else {
             want_acc = mapped | sacl_bit;
-            if ((mapped & ~src_acc) && !sd.empty()) {
+            if (mapped & ~src_acc) {
                 DWORD granted_sd = 0;
                 DWORD e = user_obj_check_access(sd, desk, access & ~0x01000000u, mapped, &granted_sd);
                 if (e) return e;
@@ -4116,34 +4133,60 @@ static size_t attached_queue_bfs_locked(DWORD tid, DWORD *sbo, size_t cap,
     if (found) *found = false;
     if (!tid) return 0;
     size_t n = 0;
-    std::unordered_set<DWORD> visited;
-    bool use_visited = false;
+    std::vector<DWORD> htab;
+    bool htab_oom = false;
+    auto hput = [](std::vector<DWORD> &t, DWORD x) {
+        size_t mask = t.size() - 1;
+        size_t idx = (size_t)(x * 2654435761u) & mask;
+        while (t[idx] && t[idx] != x) idx = (idx + 1) & mask;
+        t[idx] = x;
+    };
+    auto htab_rehash = [&](size_t need) {
+        if (htab_oom) return;
+        size_t nc = htab.empty() ? 128u : htab.size();
+        while (nc < need * 2u) {
+            if (nc > (SIZE_MAX / 2u)) { htab.clear(); htab_oom = true; return; }
+            nc *= 2u;
+        }
+        std::vector<DWORD> next;
+        if (!tt::try_vec_grow(next, nc)) { htab.clear(); htab_oom = true; return; }
+        next.assign(nc, 0);
+        const DWORD *arr = (overflow && !overflow->empty()) ? overflow->data() : sbo;
+        for (size_t i = 0; i < n; i++) if (arr[i]) hput(next, arr[i]);
+        htab.swap(next);
+    };
     auto push = [&](DWORD x) -> bool {
         if (n < cap) {
             sbo[n++] = x;
-            if (use_visited) visited.insert(x);
             return true;
         }
         if (!overflow) return false;
         if (overflow->empty()) {
             if (!tt::try_vec_grow(*overflow, n + 1)) return false;
             overflow->assign(sbo, sbo + n);
-            if (!use_visited) {
-                visited.reserve(n + 16);
-                for (size_t i = 0; i < n; i++) visited.insert(sbo[i]);
-                use_visited = true;
-            }
         } else if (overflow->size() == overflow->capacity()) {
             if (!tt::try_vec_grow(*overflow, overflow->size() + 1)) return false;
         }
         overflow->push_back(x);
-        if (use_visited) visited.insert(x);
         n++;
+        if (x && !htab_oom) {
+            if (htab.empty() || n * 2u > htab.size()) htab_rehash(n + 16u);
+            else hput(htab, x);
+        }
         return true;
     };
     auto contains = [&](DWORD x) -> bool {
-        if (use_visited) return visited.find(x) != visited.end();
-        for (size_t i = 0; i < n; i++) if (sbo[i] == x) return true;
+        if (!htab.empty() && x) {
+            size_t mask = htab.size() - 1;
+            size_t idx = (size_t)(x * 2654435761u) & mask;
+            while (htab[idx]) {
+                if (htab[idx] == x) return true;
+                idx = (idx + 1) & mask;
+            }
+            return false;
+        }
+        const DWORD *arr = (overflow && !overflow->empty()) ? overflow->data() : sbo;
+        for (size_t i = 0; i < n; i++) if (arr[i] == x) return true;
         return false;
     };
     auto at = [&](size_t idx) -> DWORD {

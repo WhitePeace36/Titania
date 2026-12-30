@@ -115,7 +115,9 @@ bool read_wstr(const WCHAR *s, ws &out, bool *oom = nullptr)
     if (oom) *oom = false;
     out.clear();
     if (!s) return true;
-    return tt_peek_guest_wstr(s, out, false, oom);
+    if (!tt_peek_guest_wstr(s, out, false, oom)) return false;
+    out.resize(std::char_traits<char16_t>::length(out.c_str()));   /* guest may write NUL between count and copy */
+    return true;
 }
 /* a locale name of the program in lower case, each character read once. false: Windows 11 refuses it (q1440.locale.*): parts of 1
  * to 8 letters or digits with one - or _ between them, the first of letters; as many as wanted, or none */
@@ -124,6 +126,7 @@ bool read_locale(const WCHAR *s, ws &out, bool *oom = nullptr)
     if (oom) *oom = false;
     out.clear();
     if (!s || !tt_peek_guest_wstr(s, out, false, oom)) return false;
+    out.resize(std::char_traits<char16_t>::length(out.c_str()));   /* guest may write NUL between count and copy */
     size_t part = 0;
     bool first = true;
     for (char16_t &ch : out) {
