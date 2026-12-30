@@ -323,7 +323,7 @@ static HRESULT wb_poke_bstr(BSTR *dst, BSTR b, HRESULT bad = E_POINTER)
     return S_OK;
 }
 
-static HRESULT lookup_dispid(const disp_entry *tab, size_t n, WCHAR **names, UINT count, DISPID *ids)
+static WINAPI HRESULT lookup_dispid(const disp_entry *tab, size_t n, WCHAR **names, UINT count, DISPID *ids)
 {
     if (!names || !count || !ids) return E_INVALIDARG;
     if (!tt_probe_read_array(names, count, sizeof(WCHAR *)) || !tt_probe_write_array(ids, count, sizeof(DISPID)))
@@ -511,7 +511,7 @@ public:
     void WINAPI ReleaseVarDesc(VARDESC *p) override { if (p) tt_heap_free(p); }
 };
 
-static HRESULT make_wbem_typeinfo(UINT iTInfo, const GUID &iid, const char *name, const disp_entry *tab, size_t n, ITypeInfo **ti)
+static WINAPI HRESULT make_wbem_typeinfo(UINT iTInfo, const GUID &iid, const char *name, const disp_entry *tab, size_t n, ITypeInfo **ti)
 {
     if (!wb_poke(ti, (ITypeInfo *)nullptr)) return E_POINTER;
     if (iTInfo != 0) return DISP_E_BADINDEX_;

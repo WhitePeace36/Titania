@@ -154,6 +154,7 @@ class Renderer {
 public:
     Sink *sink = nullptr;
     virtual ~Renderer() {}
+    virtual void release_com_refs() {}
     virtual bool supports(IMFMediaType_ *type) = 0;
     virtual DWORD type_count() = 0;
     virtual void type_at(DWORD i, IMFMediaType_ *t) = 0;
@@ -536,6 +537,7 @@ public:
         }
         self->stream_.drain_queue();
         self->events_.drain_queue();
+        if (self->r_) self->r_->release_com_refs();
         retry.end();
         delete self;
     }
@@ -2088,7 +2090,25 @@ public:
         : type_(t), cb_(tt::ComBox<IMFSampleGrabberSinkCallback_>(cb_box)),
           cb2_(tt::ComBox<IMFSampleGrabberSinkCallback2_>(cb2_box)),
           ignore_clock_(ignore_clock), offset_(offset), major_(major) {}
-    ~Grabber() { tt::com_release_safe(type_); cb_.reset(); cb2_.reset(); pthread_mutex_destroy(&cb_lock_); }
+    ~Grabber() { pthread_mutex_destroy(&cb_lock_); }
+    void release_com_refs() override
+    {
+        if (tt_unwind_ending) return;
+        if (auto *t = type_) { type_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(t); }
+        if (auto *n1 = cb_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n1->release(); }
+        if (auto *n2 = cb2_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n2->release(); }
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Grabber *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            self->release_com_refs();
+            rearm.end();
+        }
+        delete self;
+    }
     tt::ComBox<IMFSampleGrabberSinkCallback_> acquire_cb()
     {
         tt::ScopedLock l(cb_lock_);
@@ -2270,7 +2290,7 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     if (b1) refs.give(b1);
     refs.give(raw_t);
     Sink *s = new (std::nothrow) Sink(g);
-    if (!s) { delete g; return E_OUTOFMEMORY; }
+    if (!s) { Grabber::destroy(g); return E_OUTOFMEMORY; }
     s->current_ = tt::ComBox<IMFMediaType_>(t_box);
     refs.give(t_box);
     *out = s;

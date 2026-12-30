@@ -1045,7 +1045,8 @@ ff_stops Device::unacquire_locked()
     for (uint32_t i = 0; i < MAX_REL_AXES; i++) __atomic_store_n(&rel_axes[i].delta, 0, __ATOMIC_RELAXED);
     publish_snap_locked();
     for (size_t i = 0; i < acquired.size(); i++) if (acquired[i] == this) {
-        acquired.erase(acquired.begin() + (long)i);
+        acquired[i] = acquired.back();
+        acquired.pop_back();
         if (d.kind == KBD) __atomic_sub_fetch(&g_di_kbd_count, 1, __ATOMIC_RELEASE);
         else if (d.kind == MOUSE) __atomic_sub_fetch(&g_di_mouse_count, 1, __ATOMIC_RELEASE);
         else if (d.kind == JOY) __atomic_sub_fetch(&g_di_joy_count, 1, __ATOMIC_RELEASE);
@@ -3139,7 +3140,7 @@ ULONG WINAPI Effect::Release()
                 continue;
             }
             for (size_t i = 0; i < dev->effects.size(); i++)
-                if (dev->effects[i] == this) { dev->effects.erase(dev->effects.begin() + (long)i); break; }
+                if (dev->effects[i] == this) { dev->effects[i] = dev->effects.back(); dev->effects.pop_back(); break; }
             pthread_mutex_unlock(&dev->lock);
             delete this;
             return 0;

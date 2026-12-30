@@ -532,7 +532,7 @@ HRESULT pv_clear(PROPVARIANT *p) { return tt_PropVariantClear(p); }
 
 HRESULT pv_copy(PROPVARIANT *dst, const PROPVARIANT *src) { return tt_PropVariantCopy(dst, src); }
 
-WCHAR *bstr_alloc_len(const WCHAR *s, UINT len) { return tt_SysAllocStringLen(s, len); }
+constexpr size_t kMaxBstrChars = (UINT32_MAX - 6u) / 2u;
 
 static bool safe_read_bstr_len(const WCHAR *s, UINT &out_chars)
 {
@@ -1401,7 +1401,7 @@ public:
         }
         if (oom) return E_OUTOFMEMORY_;
         if (!found) return E_INVALIDARG_;
-        WCHAR *b = bstr_alloc_len((const WCHAR *)s.c_str(), (UINT)s.size());
+        WCHAR *b = tt_alloc_bstr(s);
         if (!b) return E_OUTOFMEMORY_;
         if (!tt_poke(pbstrName, b)) { tt_SysFreeString(b); return E_POINTER_; }
         return S_OK;
@@ -2405,7 +2405,7 @@ static WINAPI HRESULT tt_InitVariantFromGUIDAsString(const GUID *guid, void *pva
     if (!try_read_guid(guid, &g)) return E_POINTER_;
     WCHAR gw[39];
     format_guid_w(g, gw);
-    WCHAR *b = bstr_alloc_len(gw, 38);
+    WCHAR *b = tt_alloc_bstr(gw, 38);
     if (!b) return E_OUTOFMEMORY_;
     v.vt = VT_BSTR;
     v.bstrVal = b;
@@ -3198,7 +3198,7 @@ static WINAPI HRESULT tt_PropVariantToBSTR(const PROPVARIANT *ppropvar, WCHAR **
     PV v = {};
     if (!try_read_pv(ppropvar, &v)) return E_POINTER_;
     if (v.vt == VT_EMPTY || v.vt == VT_NULL) {
-        WCHAR *b = bstr_alloc_len((const WCHAR *)u"", 0);
+        WCHAR *b = tt_alloc_bstr((const WCHAR *)u"", 0);
         if (!b) return E_OUTOFMEMORY_;
         if (!tt_poke(pbstrOut, b)) { tt_SysFreeString(b); return E_POINTER_; }
         tt_set_last_error(0);
@@ -3208,7 +3208,7 @@ static WINAPI HRESULT tt_PropVariantToBSTR(const PROPVARIANT *ppropvar, WCHAR **
         size_t slen = 0;
         if (v.pwszVal && !tt_safe_cwcsnlen(v.pwszVal, 32u * 1024u * 1024u, &slen)) return E_POINTER_;
         const WCHAR *s = v.pwszVal ? v.pwszVal : (const WCHAR *)u"";
-        WCHAR *b = bstr_alloc_len(s, (UINT)slen);
+        WCHAR *b = slen <= kMaxBstrChars ? tt_alloc_bstr(s, slen) : nullptr;
         if (!b) return E_OUTOFMEMORY_;
         if (!tt_poke(pbstrOut, b)) { tt_SysFreeString(b); return E_POINTER_; }
         tt_set_last_error(0);
@@ -3216,7 +3216,7 @@ static WINAPI HRESULT tt_PropVariantToBSTR(const PROPVARIANT *ppropvar, WCHAR **
     }
     if (v.vt == VT_BOOL) {
         const WCHAR *s = v.boolVal ? (const WCHAR *)u"1" : (const WCHAR *)u"0";
-        WCHAR *b = bstr_alloc_len(s, 1);
+        WCHAR *b = tt_alloc_bstr(s, 1);
         if (!b) return E_OUTOFMEMORY_;
         if (!tt_poke(pbstrOut, b)) { tt_SysFreeString(b); return E_POINTER_; }
         tt_set_last_error(0);
@@ -3225,7 +3225,7 @@ static WINAPI HRESULT tt_PropVariantToBSTR(const PROPVARIANT *ppropvar, WCHAR **
     bool ok = false;
     std::u16string s = pv_to_u16(v, &ok);
     if (!ok) return DISP_E_TYPEMISMATCH_;
-    WCHAR *b = bstr_alloc_len((const WCHAR *)s.c_str(), (UINT)s.size());
+    WCHAR *b = tt_alloc_bstr(s);
     if (!b) return E_OUTOFMEMORY_;
     if (!tt_poke(pbstrOut, b)) { tt_SysFreeString(b); return E_POINTER_; }
     tt_set_last_error(0);
@@ -3291,17 +3291,17 @@ static size_t scalar_elem_size(USHORT vt)
 
 static WCHAR *lpstr_to_bstr(const char *s, size_t len)
 {
-    if (!s || len == 0) return bstr_alloc_len((const WCHAR *)u"", 0);
+    if (!s || len == 0) return tt_alloc_bstr((const WCHAR *)u"", 0);
     if (len > (size_t)INT_MAX) return nullptr;
     int need = tt_acp_to_utf16(s, (int)len, nullptr, 0);
     if (need < 0) return nullptr;
-    if (need == 0) return bstr_alloc_len((const WCHAR *)u"", 0);
-    WCHAR *b = bstr_alloc_len(nullptr, (UINT)need);
+    if (need == 0) return tt_alloc_bstr((const WCHAR *)u"", 0);
+    WCHAR *b = (size_t)need <= kMaxBstrChars ? tt_alloc_bstr(nullptr, (size_t)need) : nullptr;
     if (!b) return nullptr;
     int got = tt_acp_to_utf16(s, (int)len, b, need);
     if (got < 0) { tt_SysFreeString(b); return nullptr; }
     if (got != need) {
-        WCHAR *b2 = bstr_alloc_len(b, (UINT)got);
+        WCHAR *b2 = tt_alloc_bstr(b, (size_t)got);
         tt_SysFreeString(b);
         return b2;
     }
@@ -3338,7 +3338,7 @@ static WINAPI HRESULT tt_PropVariantToVariant(const PROPVARIANT *pPropVar, void 
     case VT_BSTR: {
         UINT len = 0;
         if (!safe_read_bstr_len(v.pwszVal, len)) return E_INVALIDARG_;
-        WCHAR *b = bstr_alloc_len(v.pwszVal ? v.pwszVal : (const WCHAR *)u"", len);
+        WCHAR *b = tt_alloc_bstr(v.pwszVal ? v.pwszVal : (const WCHAR *)u"", len);
         if (!b) return E_OUTOFMEMORY_;
         out.vt = VT_BSTR; out.bstrVal = b;
         memcpy(pVar, &out, sizeof out);
@@ -3349,7 +3349,7 @@ static WINAPI HRESULT tt_PropVariantToVariant(const PROPVARIANT *pPropVar, void 
         if (v.pwszVal && !tt_peek_len(v.pwszVal, &len)) return E_INVALIDARG_;
         if (len > (size_t)UINT_MAX) return E_OUTOFMEMORY_;
         const WCHAR *s = v.pwszVal ? v.pwszVal : (const WCHAR *)u"";
-        WCHAR *b = bstr_alloc_len(s, (UINT)len);
+        WCHAR *b = len <= kMaxBstrChars ? tt_alloc_bstr(s, len) : nullptr;
         if (!b) return E_OUTOFMEMORY_;
         out.vt = VT_BSTR; out.bstrVal = b;
         memcpy(pVar, &out, sizeof out);
@@ -3444,13 +3444,13 @@ static WINAPI HRESULT tt_PropVariantToVariant(const PROPVARIANT *pPropVar, void 
                         const WCHAR *s = ((WCHAR *const *)v.ca.pElems)[i];
                         size_t slen = 0;
                         if (s && !tt_peek_len(s, &slen)) { sa_unaccess(psa); sa_destroy(psa); return E_INVALIDARG_; }
-                        if (slen > (size_t)UINT_MAX) { sa_unaccess(psa); sa_destroy(psa); return E_OUTOFMEMORY_; }
-                        b = bstr_alloc_len(s ? s : (const WCHAR *)u"", (UINT)slen);
+                        if (slen > kMaxBstrChars) { sa_unaccess(psa); sa_destroy(psa); return E_OUTOFMEMORY_; }
+                        b = tt_alloc_bstr(s ? s : (const WCHAR *)u"", slen);
                     } else if (elem_vt == VT_BSTR) {
                         const WCHAR *s = ((WCHAR *const *)v.ca.pElems)[i];
                         UINT blen = 0;
                         if (!safe_read_bstr_len(s, blen)) { sa_unaccess(psa); sa_destroy(psa); return E_INVALIDARG_; }
-                        b = bstr_alloc_len(s ? s : (const WCHAR *)u"", blen);
+                        b = tt_alloc_bstr(s ? s : (const WCHAR *)u"", blen);
                     } else if (elem_vt == VT_LPSTR) {
                         const char *s = ((char *const *)v.ca.pElems)[i];
                         size_t slen = 0;
@@ -3459,7 +3459,7 @@ static WINAPI HRESULT tt_PropVariantToVariant(const PROPVARIANT *pPropVar, void 
                     } else {
                         WCHAR gw[39];
                         format_guid_w(((const GUID *)v.ca.pElems)[i], gw);
-                        b = bstr_alloc_len(gw, 38);
+                        b = tt_alloc_bstr(gw, 38);
                     }
                     if (!b) { sa_unaccess(psa); sa_destroy(psa); return E_OUTOFMEMORY_; }
                     dst[i] = b;
@@ -3549,7 +3549,7 @@ static WINAPI HRESULT tt_VariantToPropVariant(const void *pVar, PROPVARIANT *pPr
     case VT_BSTR: {
         UINT len = 0;
         if (!safe_read_bstr_len(src.bstrVal, len)) { hr = E_INVALIDARG_; break; }
-        WCHAR *b = bstr_alloc_len(src.bstrVal ? src.bstrVal : (const WCHAR *)u"", len);
+        WCHAR *b = tt_alloc_bstr(src.bstrVal ? src.bstrVal : (const WCHAR *)u"", len);
         if (!b) { hr = E_OUTOFMEMORY_; break; }
         out.vt = VT_BSTR;
         out.pwszVal = b;
@@ -5974,7 +5974,7 @@ static WINAPI HRESULT tt_InitPropVariantFromPropVariantVectorElem(const PROPVARI
             memcpy(&s, slot, sizeof(s));
             UINT blen = 0;
             if (!safe_read_bstr_len(s, blen)) return E_INVALIDARG_;
-            WCHAR *b = bstr_alloc_len(s ? s : (const WCHAR *)u"", blen);
+            WCHAR *b = tt_alloc_bstr(s ? s : (const WCHAR *)u"", blen);
             if (!b) return E_OUTOFMEMORY_;
             empty.vt = VT_BSTR; empty.pwszVal = b;
             write_pv(out, empty);
@@ -6011,7 +6011,7 @@ static WINAPI HRESULT tt_InitPropVariantFromPropVariantVectorElem(const PROPVARI
         if (!safe_read_bstr_len(s, blen)) {
             hr = E_INVALIDARG_;
         } else {
-            WCHAR *b = bstr_alloc_len(s ? s : (const WCHAR *)u"", blen);
+            WCHAR *b = tt_alloc_bstr(s ? s : (const WCHAR *)u"", blen);
             if (!b) {
                 hr = E_OUTOFMEMORY_;
             } else {
@@ -6170,7 +6170,7 @@ static WINAPI HRESULT tt_InitVariantFromStringArray(const WCHAR *const *strs, UL
             const WCHAR *s = strs[i];
             size_t len = 0;
             if (s && !tt_safe_cwcsnlen(s, 0x3FFFFFFF, &len)) { sa_unaccess(psa); sa_destroy(psa); return E_INVALIDARG_; }
-            dst[i] = bstr_alloc_len(s ? s : (const WCHAR *)u"", (UINT)len);
+            dst[i] = len <= kMaxBstrChars ? tt_alloc_bstr(s ? s : (const WCHAR *)u"", len) : nullptr;
             if (!dst[i]) { sa_unaccess(psa); sa_destroy(psa); return E_OUTOFMEMORY_; }
         }
         sa_unaccess(psa);
@@ -7320,8 +7320,8 @@ static WINAPI HRESULT tt_PSPropertyBag_WriteStr(IPropertyBag_ps *bag, const WCHA
     if (val) {
         size_t len = 0;
         if (!tt_peek_len(val, &len)) return E_INVALIDARG;
-        if (len > 0x7FFFFFFFu) return E_OUTOFMEMORY;
-        b = tt_SysAllocStringLen(val, (UINT)len);
+        if (len > kMaxBstrChars) return E_OUTOFMEMORY;
+        b = tt_alloc_bstr(val, len);
         if (!b) return E_OUTOFMEMORY;
     }
     tt::UnwindUndo b_undo(b, [](void *p) { if (p) tt_SysFreeString(static_cast<WCHAR *>(p)); });

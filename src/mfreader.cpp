@@ -1531,12 +1531,33 @@ class WavSourceReader final : public tt::Com<WavSourceReader, IMFSourceReader_> 
     bool thin_ = false;
     friend class ReaderRateControl<WavSourceReader>;
     friend class ReaderRateSupport<WavSourceReader>;
+    LONG own_refs_ = 1;
 public:
-    ~WavSourceReader()
+    ~WavSourceReader() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (native_) native_->Release();
-        if (current_) current_->Release();
-        tt::com_release_safe(bs_);
+        auto *self = static_cast<WavSourceReader *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            if (auto *n = self->native_) { self->native_ = nullptr; tt::com_release_safe(n); }
+            if (auto *c = self->current_) { self->current_ = nullptr; tt::com_release_safe(c); }
+            if (auto *b = self->bs_) { self->bs_ = nullptr; tt::com_release_safe(b); }
+            rearm.end();
+        }
+        delete self;
+    }
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector)) destroy_cold(uintptr_t p, uintptr_t)
+    {
+        destroy(reinterpret_cast<void *>(p));
+        return 0;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+        return (ULONG)r;
     }
     bool open(const char *url, IMFByteStream_ *bs)
     {
@@ -1790,15 +1811,25 @@ public:
     HRESULT WINAPI ReadSample(DWORD idx, DWORD flags, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample) override
     {
         if (!sflags || (!sample && !(flags & 1u /* MF_SOURCE_READER_CONTROLF_DRAIN */))) return E_POINTER;
-        if (actual) *actual = idx;
-        *sflags = 0;
-        if (ts) *ts = 0;
-        if (sample) *sample = nullptr;
-        if (idx != ALL_STREAMS && !match_stream(idx)) { *sflags = RF_ERROR; return MF_E_INVALIDSTREAMNUMBER; }
+        if ((actual && !tt_probe_write_obj(actual)) ||
+            !tt_probe_write_obj(sflags) ||
+            (ts && !tt_probe_write_obj(ts)) ||
+            (sample && !tt_probe_out_ptr((void **)sample)))
+            return E_POINTER;
+        if (actual) (void)tt_poke(actual, idx);
+        (void)tt_poke(sflags, (DWORD)0);
+        if (ts) (void)tt_poke_zero(ts, sizeof(*ts));
+        if (sample) (void)tt_poke_zero(sample, sizeof(*sample));
+        if (idx != ALL_STREAMS && !match_stream(idx)) {
+            if (!tt_poke(sflags, (DWORD)RF_ERROR)) return E_POINTER;
+            return MF_E_INVALIDSTREAMNUMBER;
+        }
         if ((flags & 1u /* MF_SOURCE_READER_CONTROLF_DRAIN */) && !sample) {
-            if (!tt::locked_copy(lock_, selected_)) { *sflags = RF_ERROR; return MF_E_INVALIDREQUEST; }
-            if (actual) *actual = 0;
-            *sflags = RF_ENDOFSTREAM;
+            if (!tt::locked_copy(lock_, selected_)) {
+                if (!tt_poke(sflags, (DWORD)RF_ERROR)) return E_POINTER;
+                return MF_E_INVALIDREQUEST;
+            }
+            if ((actual && !tt_poke(actual, (DWORD)0)) || !tt_poke(sflags, (DWORD)RF_ENDOFSTREAM)) return E_POINTER;
             return S_OK;
         }
         size_t off = 0, chunk = 0;
@@ -1836,12 +1867,12 @@ public:
                 }
             }
         }
-        if (!selected) { *sflags = RF_ERROR; return MF_E_INVALIDREQUEST; }
-        if (actual) *actual = 0;
+        if (!selected) { if (!tt_poke(sflags, (DWORD)RF_ERROR)) return E_POINTER; return MF_E_INVALIDREQUEST; }
+        if (actual && !tt_poke(actual, (DWORD)0)) return E_POINTER;
         if (!conv) {
-            if (!chunk) { *sflags = RF_ENDOFSTREAM; return S_OK; }
+            if (!chunk) { if (!tt_poke(sflags, (DWORD)RF_ENDOFSTREAM)) return E_POINTER; return S_OK; }
             LONGLONG t = (LONGLONG)((uint64_t)off * 10000000ull / avg_bps_);
-            if (ts) *ts = t;
+            if (ts && !tt_poke_copy(ts, &t, sizeof(t))) return E_POINTER;
             if (!sample) return S_OK;
             IMFSample_ *smp = nullptr;
             IMFMediaBuffer_ *mb = nullptr;
@@ -1860,14 +1891,14 @@ public:
             mb->Release();
             smp->SetSampleTime(t);
             smp->SetSampleDuration(d);
-            *sample = smp;
+            if (!tt_poke(sample, smp)) { smp->Release(); return E_POINTER; }
             return S_OK;
         }
-        if (!chunk_out_frames) { *sflags = RF_ENDOFSTREAM; return S_OK; }
+        if (!chunk_out_frames) { if (!tt_poke(sflags, (DWORD)RF_ENDOFSTREAM)) return E_POINTER; return S_OK; }
         uint64_t out_bytes64 = chunk_out_frames * oba;
         if (!out_bytes64 || out_bytes64 > UINT32_MAX) return E_OUTOFMEMORY;
         LONGLONG t = (LONGLONG)(start_out_frame * 10000000ull / orate);
-        if (ts) *ts = t;
+        if (ts && !tt_poke_copy(ts, &t, sizeof(t))) return E_POINTER;
         if (!sample) return S_OK;
         IMFSample_ *smp = nullptr;
         IMFMediaBuffer_ *mb = nullptr;
@@ -1919,7 +1950,7 @@ public:
         mb->Release();
         smp->SetSampleTime(t);
         smp->SetSampleDuration(d);
-        *sample = smp;
+        if (!tt_poke(sample, smp)) { smp->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Flush(DWORD idx) override
@@ -1928,11 +1959,36 @@ public:
         return S_OK;
     }
     class WavMediaSource final : public tt::Com<WavMediaSource, IMFMediaSource_> {
+        LONG own_refs_ = 1;
         WavSourceReader *r_;
         IMFMediaEventQueue_ *q_ = nullptr;
     public:
         explicit WavMediaSource(WavSourceReader *r) : r_(r) { r_->AddRef(); tt_mf_create_event_queue(&q_); }
-        ~WavMediaSource() { if (q_) { q_->Shutdown(); q_->Release(); } r_->Release(); }
+        ~WavMediaSource() = default;
+        [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+        {
+            auto *self = static_cast<WavMediaSource *>(p);
+            if (!self || tt_unwind_ending) return;
+            {
+                tt::UnwindUndo rearm(self, destroy);
+                if (auto *q = self->q_) { self->q_ = nullptr; q->Shutdown(); q->Release(); }
+                if (auto *r = self->r_) { self->r_ = nullptr; r->Release(); }
+                rearm.end();
+            }
+            delete self;
+        }
+        static uintptr_t TT_COLD_FN __attribute__((no_stack_protector)) destroy_cold(uintptr_t p, uintptr_t)
+        {
+            destroy(reinterpret_cast<void *>(p));
+            return 0;
+        }
+        ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+        {
+            LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+            return (ULONG)r;
+        }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
             if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -3222,6 +3278,7 @@ public:
         tt::ScopedLock l(lock_);
         if (idx < streams_.size()) streams_[idx].eos = true;
     }
+    /* Out-params are always host-stack locals from ReadSample (probed/poked at boundary) or async_worker. */
     HRESULT read_one(DWORD index, DWORD flags, DWORD *actual, DWORD *stream_flags, LONGLONG *ts, IMFSample_ **sample)
     {
         if (actual) *actual = 0;

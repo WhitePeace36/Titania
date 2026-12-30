@@ -1346,14 +1346,46 @@ public:
         if (p) static_cast<D3D9SurfaceBuffer *>(p)->Release();
     }
 
+    LONG own_refs_ = 1;
     explicit D3D9SurfaceBuffer(IDirect3DSurface9_ *s) : surface_(s) {}
     ~D3D9SurfaceBuffer()
     {
-        if (locks_ && !linear_ && tt_probe_com_slots(surface_, { 14 })) { tt::AppCall app; surface_->UnlockRect(); }
         free(linear_);
-        tt::com_release_safe(surface_);
         pthread_cond_destroy(&map_cv_);
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D3D9SurfaceBuffer *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            if (self->locks_ && !self->linear_) {
+                self->locks_ = 0;
+                if (self->surface_ && tt_probe_com_slots(self->surface_, { 14 })) {
+                    tt::AppCall app;
+                    self->surface_->UnlockRect();
+                }
+            }
+            if (auto *s = self->surface_) {
+                self->surface_ = nullptr;
+                tt::com_release_safe(s);
+            }
+            rearm.end();
+        }
+        delete self;
+    }
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector)) destroy_cold(uintptr_t p, uintptr_t)
+    {
+        destroy(reinterpret_cast<void *>(p));
+        return 0;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+        return (ULONG)r;
     }
     uint64_t buffer_bytes64(UINT pitch) const
     {

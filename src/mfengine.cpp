@@ -595,9 +595,16 @@ public:
     /* ---- worker ---- */
     void queue(CmdKind k, LONGLONG arg = 0, IMFMediaEvent_ *ev = nullptr, unsigned gen = 0)
     {
-        tt::ScopedLock l(lock_);
-        cmds_.push_back({ k, gen ? gen : gen_, arg, ev });
-        pthread_cond_signal(&cond_);
+        bool pushed = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (tt::try_deque_push_ok(cmds_)) {
+                cmds_.push_back({ k, gen ? gen : gen_, arg, ev });
+                pthread_cond_signal(&cond_);
+                pushed = true;
+            }
+        }
+        if (!pushed && ev) tt::com_release_safe(ev);
     }
     void drain_worker_notify()
     {
@@ -725,8 +732,13 @@ public:
                 if (scrub_wait) {
                     struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
                     if (now.tv_sec > scrub_deadline_.tv_sec || (now.tv_sec == scrub_deadline_.tv_sec && now.tv_nsec >= scrub_deadline_.tv_nsec)) {
-                        cmds_.push_back({ C_SCRUB_TIMEOUT, gen_, (LONGLONG)scrub_seq_, nullptr });
-                        continue;
+                        if (tt::try_deque_push_ok(cmds_)) {
+                            cmds_.push_back({ C_SCRUB_TIMEOUT, gen_, (LONGLONG)scrub_seq_, nullptr });
+                            continue;
+                        }
+                        scrub_ = false;
+                        scrub_done_ = true;
+                        scrub_wait = false;
                     }
                     if (!has_ts || scrub_deadline_.tv_sec < ts.tv_sec || (scrub_deadline_.tv_sec == ts.tv_sec && scrub_deadline_.tv_nsec < ts.tv_nsec)) ts = scrub_deadline_;
                 }
@@ -1790,6 +1802,7 @@ public:
         }
         tt::ScopedLock l(lock_);   /* nothing playable: the "no source" error */
         if (shutdown_) return MF_E_SHUTDOWN;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         net_ = NET_NO_SOURCE; err_code_ = ERR_SRC_NOT_SUPPORTED; err_ext_ = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
         cmds_.push_back({ C_LOAD, ++gen_, 0, nullptr });   /* reports the error from the worker */
         url_.clear(); have_url_ = false;
@@ -1813,6 +1826,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) { drop = next; res = MF_E_SHUTDOWN; }
+            else if (!tt::try_deque_push_ok(cmds_)) { drop = next; res = E_OUTOFMEMORY; }
             else {
                 drop = bytes_;
                 bytes_ = next;
@@ -1869,6 +1883,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!have_url_) { net_ = NET_NO_SOURCE; return S_OK; }
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         cmds_.push_back({ C_LOAD, ++gen_, 0, nullptr });
         net_ = NET_LOADING;
         pthread_cond_signal(&cond_);
@@ -1980,6 +1995,7 @@ public:
             tt::ScopedLock l(lock_);
             paused = paused_;
             if (!loaded_) { l.unlock(); notify(EV_SEEKED); notify(EV_TIMEUPDATE); return S_OK; }
+            if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
             if (!paused && !step) seeking_ = true;
             cmds_.push_back({ step ? C_FRAMESTEP : C_SEEK, gen_, pos_, nullptr });
             pthread_cond_signal(&cond_);
@@ -1997,6 +2013,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (r == default_rate_) return S_OK;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         default_rate_ = r;
         cmds_.push_back({ C_DEFRATE, gen_, 0, nullptr });
         pthread_cond_signal(&cond_);
@@ -2008,6 +2025,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (r == rate_) return S_OK;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         rate_ = r;
         cmds_.push_back({ C_RATE, gen_, 0, nullptr });
         pthread_cond_signal(&cond_);
@@ -2031,6 +2049,7 @@ public:
         if (shutdown_) return MF_E_SHUTDOWN;
         if (ended_) { ended_ = false; pos_ = 0; pos_gen_++; if (ss_ == SS_PAUSED) ss_ = SS_STOPPED; }
         if (!paused_) return S_OK;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         paused_ = false;
         cmds_.push_back({ C_PLAY, gen_, 0, nullptr });
         pthread_cond_signal(&cond_);
@@ -2044,6 +2063,7 @@ public:
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (paused_) return S_OK;
+            if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
             paused_ = true;
             play_pending_ = false;
             pgen = pos_gen_;
@@ -2067,6 +2087,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (muted_ == (v != 0)) return S_OK;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         muted_ = v != 0;
         cmds_.push_back({ C_VOLUME, gen_, 0, nullptr });
         pthread_cond_signal(&cond_);
@@ -2079,6 +2100,7 @@ public:
         if (shutdown_) return MF_E_SHUTDOWN;
         if (isnan(v)) return E_INVALIDARG;
         if (v == volume_) return S_OK;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         volume_ = v;
         cmds_.push_back({ C_VOLUME, gen_, 0, nullptr });
         pthread_cond_signal(&cond_);
@@ -2147,7 +2169,7 @@ public:
             n = notify_;
             notify_ = nullptr;
             gen_++;
-            cmds_.push_back({ C_SHUTDOWN, gen_, 0, nullptr });
+            if (tt::try_deque_push_ok(cmds_)) cmds_.push_back({ C_SHUTDOWN, gen_, 0, nullptr });
             pthread_cond_broadcast(&cond_);
             self_undo.held(this);
             end_self_undo.held(this);
@@ -2198,16 +2220,18 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (gen == gen_ && !shutdown_ && !first_frame_sent_ && (!scrub || mark)) {
-                first_frame_sent_ = true;
-                cmds_.push_back({ C_FIRST_FRAME, gen_, 0, nullptr });
-                pthread_cond_signal(&cond_);
+                if (tt::try_deque_push_ok(cmds_)) {
+                    first_frame_sent_ = true;
+                    cmds_.push_back({ C_FIRST_FRAME, gen_, 0, nullptr });
+                    pthread_cond_signal(&cond_);
+                }
             }
         }
         if (!mark) return;
         tt::ScopedLock l(lock_);
         if (!scrub_ || seq != scrub_seq_ || scrub_done_) return;
         scrub_done_ = true;
-        if (scrub_started_) { cmds_.push_back({ C_SCRUB_DONE, gen_, (LONGLONG)seq, nullptr }); pthread_cond_signal(&cond_); }
+        if (scrub_started_ && tt::try_deque_push_ok(cmds_)) { cmds_.push_back({ C_SCRUB_DONE, gen_, (LONGLONG)seq, nullptr }); pthread_cond_signal(&cond_); }
     }
     HRESULT WINAPI OnVideoStreamTick(LONGLONG *pts) override
     {
@@ -2721,6 +2745,7 @@ public:
         if (shutdown_) return MF_E_SHUTDOWN;
         if (isnan(b)) return E_INVALIDARG;
         if (b == balance_) return S_OK;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         balance_ = b;
         cmds_.push_back({ C_BALANCE, gen_, 0, nullptr });
         pthread_cond_signal(&cond_);
@@ -2845,6 +2870,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (not_loaded()) return E_FAIL;
+        if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         cmds_.push_back({ C_APPLY_STREAMS, gen_, 0, nullptr });
         pthread_cond_signal(&cond_);
         return S_OK;

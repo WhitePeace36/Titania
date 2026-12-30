@@ -1769,7 +1769,7 @@ public:
         {
             tt::ScopedLock cl(g_clients_lock);
             for (size_t i = 0; i < g_clients.size(); i++)
-                if (g_clients[i] == this) { g_clients.erase(g_clients.begin() + (long)i); break; }
+                if (g_clients[i] == this) { g_clients[i] = g_clients.back(); g_clients.pop_back(); break; }
         }
         if (thread_started_) {
             lock_.lock();
@@ -2420,7 +2420,7 @@ private:
                 __atomic_add_fetch(&sess_gen_, 1, __ATOMIC_RELEASE);
                 if (drop)
                     for (size_t i = 0; i < drop->clients.size(); i++)
-                        if (drop->clients[i] == this) { drop->clients.erase(drop->clients.begin() + (long)i); break; }
+                        if (drop->clients[i] == this) { drop->clients[i] = drop->clients.back(); drop->clients.pop_back(); break; }
             }
             session_release(drop);
             tt_audio_be::Stream *st;
@@ -2454,7 +2454,7 @@ private:
             session_addref(s);
             if (leaving) {
                 for (size_t i = 0; i < s->clients.size(); i++)
-                    if (s->clients[i] == this) { s->clients.erase(s->clients.begin() + (long)i); break; }
+                    if (s->clients[i] == this) { s->clients[i] = s->clients.back(); s->clients.pop_back(); break; }
                 drop = session_;
                 session_ = nullptr;
                 __atomic_add_fetch(&sess_gen_, 1, __ATOMIC_RELEASE);
@@ -4969,7 +4969,8 @@ public:
             if (registered_) {
                 for (size_t i = 0; i < st_->objects.size(); i++) {
                     if (st_->objects[i] == this) {
-                        st_->objects.erase(st_->objects.begin() + (long)i);
+                        st_->objects[i] = st_->objects.back();
+                        st_->objects.pop_back();
                         break;
                     }
                 }

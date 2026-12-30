@@ -1017,8 +1017,13 @@ public:
     {
         tt::ComBox<IMFPMediaPlayerCallback_>::adopt(cb, callback_);
         if (callback_ && !(opts & MFP_OPTION_FREE_THREADED_CALLBACK_)) event_wnd_ = thread_event_window();
+    }
+    bool register_live()
+    {
         tt::ScopedLock l(live_players_lock);
+        if (!tt::try_hash_insert_probe(live_players)) return false;
         live_players.insert(this);
+        return true;
     }
     static void destroy_cb(void *p)
     {
@@ -3772,7 +3777,7 @@ static WINAPI HRESULT tt_MFPCreateMediaPlayer(const WCHAR *pwszURL, BOOL fStartP
         return E_OUTOFMEMORY;
     }
     refs.hold(player, [](void *p) { static_cast<MediaPlayer *>(p)->Release(); });
-    if ((pCallback && !player->callback_) || !player->start_worker())
+    if ((pCallback && !player->callback_) || !player->register_live() || !player->start_worker())
         return E_OUTOFMEMORY;
 
     if (pwszURL) {

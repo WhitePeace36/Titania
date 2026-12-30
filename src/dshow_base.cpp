@@ -180,12 +180,22 @@ void weak_drain(const void *key)
 {
     tt_undo_left();
     WeakStripe *st = weak_stripe(key);
-    tt::ScopedLock l(st->mu);
-    uint32_t own = tt_pin_count(st);
-    st->waiters++;
-    while (st->count > own && !tt_process_only_exiter())
-        tt_cond_wait_look(&st->cv, &st->mu);
-    st->waiters--;
+    tt::UnwindUndo wait_undo(nullptr, [](void *p) {
+        if (!p) return;
+        auto *s = static_cast<WeakStripe *>(p);
+        tt::PlainLock pl(s->mu);
+        if (s->waiters) s->waiters--;
+    }, /*at_end=*/true);
+    {
+        tt::ScopedLock l(st->mu);
+        uint32_t own = tt_pin_count(st);
+        st->waiters++;
+        wait_undo.held(st);
+        while (st->count > own && !tt_process_only_exiter())
+            tt_cond_wait_look(&st->cv, &st->mu);
+        st->waiters--;
+        wait_undo.end();
+    }
 }
 
 /* ================================================================== helpers */

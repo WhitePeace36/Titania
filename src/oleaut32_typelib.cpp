@@ -28,6 +28,7 @@
 #include "util/oleaut_decl.h"
 #include "util/com_box.h"
 #include "util/box_vec.h"
+#include "util/stack_room.h"
 #include "util/call_refs.h"
 #include "util/com_slots.h"
 #include "util/code_ptr.h"
@@ -3563,15 +3564,34 @@ static HRESULT psoa_load_typeinfo_by_iid(const GUID &iid, ITypeInfo **ti_out)
     return S_OK;
 }
 
-static void psoa_resolve_tdesc(ITypeInfo *ti, const TYPEDESC &td, PsoaParam &out, int depth = 0)
+struct PsoaTdFrame {
+    const TYPEDESC *td_ptr;
+    const ITypeInfo *ti;
+    HREFTYPE href;
+    const PsoaTdFrame *prev;
+};
+
+static bool psoa_td_seen(const PsoaTdFrame *f, const TYPEDESC *td_ptr, const ITypeInfo *ti, HREFTYPE href)
 {
-    if (depth > 8) { out.vt = VT_I4; return; }
+    for (; f; f = f->prev) {
+        if (td_ptr && f->td_ptr == td_ptr) return true;
+        if (ti && f->ti == ti && f->href == href) return true;
+    }
+    return false;
+}
+
+static void psoa_resolve_tdesc(ITypeInfo *ti, const TYPEDESC &td, PsoaParam &out, const PsoaTdFrame *seen = nullptr)
+{
+    if (tt_stack_ends(65536)) { out.vt = VT_I4; return; }
     if (td.vt == VT_PTR && td.lptdesc) {
+        if (psoa_td_seen(seen, td.lptdesc, nullptr, 0)) { out.vt = VT_I4; return; }
+        PsoaTdFrame next{ td.lptdesc, nullptr, 0, seen };
         TYPEDESC sub{};
         if (!tt_peek_copy(&sub, td.lptdesc, sizeof(sub))) { out.vt = VT_I4; return; }
         if (!out.is_ptr) {
             /* Single pointer level: check if pointee is an interface (USERDEFINED/DISPATCH/UNKNOWN) */
             if (sub.vt == VT_USERDEFINED && ti && tt_probe_com_slots(ti, { 14 }, false)) {
+                if (psoa_td_seen(&next, nullptr, ti, sub.hreftype)) { out.vt = VT_I4; return; }
                 ITypeInfo *rti = nullptr;
                 HRESULT hr;
                 { tt::AppCall app; hr = ti->GetRefTypeInfo(sub.hreftype, &rti); }
@@ -3599,8 +3619,9 @@ static void psoa_resolve_tdesc(ITypeInfo *ti, const TYPEDESC &td, PsoaParam &out
                                 return;
                             }
                             if (ta_copy.typekind == TKIND_ALIAS) {
+                                PsoaTdFrame af{ nullptr, ti, sub.hreftype, &next };
                                 out.is_ptr = true;
-                                psoa_resolve_tdesc(rti, ta_copy.tdescAlias, out, depth + 1);
+                                psoa_resolve_tdesc(rti, ta_copy.tdescAlias, out, &af);
                                 return;
                             }
                         }
@@ -3608,25 +3629,28 @@ static void psoa_resolve_tdesc(ITypeInfo *ti, const TYPEDESC &td, PsoaParam &out
                 }
             }
             out.is_ptr = true;
-            psoa_resolve_tdesc(ti, sub, out, depth + 1);
+            psoa_resolve_tdesc(ti, sub, out, &next);
             return;
         }
         /* Pointer to interface pointer (e.g. IFoo** [out]) */
         PsoaParam inner{};
-        psoa_resolve_tdesc(ti, sub, inner, depth + 1);
+        psoa_resolve_tdesc(ti, sub, inner, &next);
         out.vt = inner.vt;
         out.iface_iid = inner.iface_iid;
         return;
     }
     if (td.vt == VT_SAFEARRAY && td.lptdesc) {
+        if (psoa_td_seen(seen, td.lptdesc, nullptr, 0)) { out.vt = VT_I4; return; }
+        PsoaTdFrame next{ td.lptdesc, nullptr, 0, seen };
         TYPEDESC sub{};
         if (!tt_peek_copy(&sub, td.lptdesc, sizeof(sub))) { out.vt = VT_I4; return; }
         PsoaParam elem{};
-        psoa_resolve_tdesc(ti, sub, elem, depth + 1);
+        psoa_resolve_tdesc(ti, sub, elem, &next);
         out.vt = (VARTYPE)(VT_ARRAY | (elem.vt & 0x0FFFu));
         return;
     }
     if (td.vt == VT_USERDEFINED && ti && tt_probe_com_slots(ti, { 14 }, false)) {
+        if (psoa_td_seen(seen, nullptr, ti, td.hreftype)) { out.vt = VT_I4; return; }
         ITypeInfo *rti = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = ti->GetRefTypeInfo(td.hreftype, &rti); }
@@ -3646,7 +3670,8 @@ static void psoa_resolve_tdesc(ITypeInfo *ti, const TYPEDESC &td, PsoaParam &out
                 if (ta_ok) {
                     if (ta_copy.typekind == TKIND_ENUM) out.vt = VT_I4;
                     else if (ta_copy.typekind == TKIND_ALIAS) {
-                        psoa_resolve_tdesc(rti, ta_copy.tdescAlias, out, depth + 1);
+                        PsoaTdFrame af{ nullptr, ti, td.hreftype, seen };
+                        psoa_resolve_tdesc(rti, ta_copy.tdescAlias, out, &af);
                         return;
                     } else if (ta_copy.typekind == TKIND_INTERFACE || ta_copy.typekind == TKIND_DISPATCH) {
                         out.vt = (ta_copy.typekind == TKIND_DISPATCH) ? VT_DISPATCH : VT_UNKNOWN;
@@ -3662,9 +3687,17 @@ static void psoa_resolve_tdesc(ITypeInfo *ti, const TYPEDESC &td, PsoaParam &out
     out.vt = td.vt;
 }
 
-static HRESULT psoa_collect_iface(ITypeInfo *ti, PsoaIfaceInfo &info, int depth = 0)
+struct PsoaIfaceFrame {
+    const ITypeInfo *ti;
+    int kind;
+    GUID guid;
+    const PsoaIfaceFrame *prev;
+};
+
+static HRESULT psoa_collect_iface(ITypeInfo *ti, PsoaIfaceInfo &info, const PsoaIfaceFrame *seen = nullptr)
 {
-    if (!ti || depth > 16) return S_OK;
+    if (!ti || tt_stack_ends(65536)) return S_OK;
+    for (const PsoaIfaceFrame *f = seen; f; f = f->prev) if (f->ti == ti) return S_OK;
     if (!tt_probe_com_slots(ti, { 3 }, false)) return E_FAIL;
     TYPEATTR *ta = nullptr;
     HRESULT hr;
@@ -3674,6 +3707,11 @@ static HRESULT psoa_collect_iface(ITypeInfo *ti, PsoaIfaceInfo &info, int depth 
     bool ta_ok = tt_peek_copy(&ta_copy, ta, sizeof(ta_copy));
     if (tt_probe_com_slots(ti, { 19 }, false)) { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
     if (!ta_ok) return E_FAIL;
+    if (ta_copy.guid != GUID{}) {
+        for (const PsoaIfaceFrame *f = seen; f; f = f->prev)
+            if (f->kind == ta_copy.typekind && f->guid == ta_copy.guid) return S_OK;
+    }
+    PsoaIfaceFrame frame{ ti, ta_copy.typekind, ta_copy.guid, seen };
     if (ta_copy.guid == IID_IUnknown) return S_OK;
     if (ta_copy.guid == IID_IDispatch_) {
         info.is_dispatch_based = true;
@@ -3690,7 +3728,7 @@ static HRESULT psoa_collect_iface(ITypeInfo *ti, PsoaIfaceInfo &info, int depth 
             if (hr >= 0 && iti) {
                 tt::CallRefs refs;
                 refs.hold(iti, psoa_safe_release);
-                return psoa_collect_iface(iti, info, depth + 1);
+                return psoa_collect_iface(iti, info, &frame);
             }
         }
         info.is_dispatch_based = true;
@@ -3717,7 +3755,7 @@ static HRESULT psoa_collect_iface(ITypeInfo *ti, PsoaIfaceInfo &info, int depth 
             { tt::AppCall app; hr = ti->GetRefTypeInfo(href, &bti); }
             if (hr >= 0 && bti) {
                 refs.hold(bti, psoa_safe_release);
-                psoa_collect_iface(bti, info, depth + 1);
+                psoa_collect_iface(bti, info, &frame);
                 refs.undo(bti);
             }
         }
@@ -3868,9 +3906,17 @@ struct PsoaWr {
         bytes(p, (size_t)sz);
         tt_GlobalUnlock(hg);
     }
-    void safearray(SAFEARRAY *sa, int depth)
+    struct SerFrame { const void *ptr; const SerFrame *prev; };
+    static bool ser_seen(const SerFrame *f, const void *p)
     {
-        if (!sa || depth > 8) { u8(0); return; }
+        for (; f; f = f->prev) if (f->ptr == p) return true;
+        return false;
+    }
+    void safearray(SAFEARRAY *sa, const SerFrame *seen = nullptr)
+    {
+        if (!sa) { u8(0); return; }
+        if (ser_seen(seen, sa) || tt_stack_ends(65536)) { ok = false; return; }
+        SerFrame frame{ sa, seen };
         if (!tt_mem_readable(sa, sizeof(SAFEARRAY))) { ok = false; return; }
         USHORT dims = sa->cDims;
         USHORT feat = sa->fFeatures;
@@ -3898,7 +3944,7 @@ struct PsoaWr {
             for (size_t i = 0; i < total && ok; i++) bstr(arr[i]);
         } else if (feat & FADF_VARIANT) {
             auto *arr = static_cast<VARIANT *>(sa->pvData);
-            for (size_t i = 0; i < total && ok; i++) variant(arr[i], depth + 1);
+            for (size_t i = 0; i < total && ok; i++) variant(arr[i], &frame);
         } else if (feat & (FADF_UNKNOWN | FADF_DISPATCH)) {
             auto *arr = static_cast<tt::IUnknown **>(sa->pvData);
             GUID giid = (feat & FADF_DISPATCH) ? IID_IDispatch_ : IID_IUnknown;
@@ -3907,9 +3953,9 @@ struct PsoaWr {
             bytes(sa->pvData, data_bytes);
         }
     }
-    void variant(const VARIANT &v, int depth = 0)
+    void variant(const VARIANT &v, const SerFrame *seen = nullptr)
     {
-        if (depth > 16) { ok = false; return; }
+        if (tt_stack_ends(65536)) { ok = false; return; }
         VARTYPE vt = v.vt;
         u16(vt);
         if (vt & VT_BYREF) {
@@ -3917,15 +3963,17 @@ struct PsoaWr {
             if (!v.byref) { u8(0); return; }
             u8(1);
             if (base == VT_VARIANT) {
+                if (ser_seen(seen, v.pvarVal)) { ok = false; return; }
+                SerFrame frame{ v.pvarVal, seen };
                 VARIANT inner{};
                 if (!tt_peek_copy(&inner, v.pvarVal, sizeof inner)) { ok = false; return; }
-                variant(inner, depth + 1);
+                variant(inner, &frame);
                 return;
             }
             if (base & VT_ARRAY) {
                 SAFEARRAY *sa = nullptr;
                 if (!tt_peek_copy(&sa, v.byref, sizeof sa)) { ok = false; return; }
-                safearray(sa, depth + 1);
+                safearray(sa, seen);
                 return;
             }
             VARIANT tmp{};
@@ -3936,15 +3984,15 @@ struct PsoaWr {
             } else if (psz <= 8) {
                 if (!tt_peek_copy(&tmp.llVal, v.byref, psz)) { ok = false; return; }
             } else { ok = false; return; }
-            variant_payload(tmp, depth + 1);
+            variant_payload(tmp, seen);
             return;
         }
-        variant_payload(v, depth);
+        variant_payload(v, seen);
     }
-    void variant_payload(const VARIANT &v, int depth)
+    void variant_payload(const VARIANT &v, const SerFrame *seen)
     {
         VARTYPE vt = v.vt;
-        if (vt & VT_ARRAY) { safearray(v.parray, depth + 1); return; }
+        if (vt & VT_ARRAY) { safearray(v.parray, seen); return; }
         switch (vt) {
         case VT_EMPTY: case VT_NULL: break;
         case VT_I1: case VT_UI1: u8(v.bVal); break;
@@ -4052,10 +4100,11 @@ struct PsoaRd {
         if (hr < 0) { ok = false; return nullptr; }
         return static_cast<tt::IUnknown *>(obj);
     }
-    SAFEARRAY *safearray(int depth)
+    SAFEARRAY *safearray()
     {
+        if (tt_stack_ends(65536)) { ok = false; return nullptr; }
         uint8_t pres = u8();
-        if (!ok || !pres || depth > 8) return nullptr;
+        if (!ok || !pres) return nullptr;
         USHORT dims = u16(), feat = u16();
         VARTYPE elem_vt = u16();
         ULONG cb = u32();
@@ -4088,7 +4137,7 @@ struct PsoaRd {
                 for (size_t i = 0; i < total && ok; i++) arr[i] = bstr();
             } else if (sa->fFeatures & FADF_VARIANT) {
                 auto *arr = static_cast<VARIANT *>(sa->pvData);
-                for (size_t i = 0; i < total && ok; i++) variant(arr[i], depth + 1);
+                for (size_t i = 0; i < total && ok; i++) variant(arr[i]);
             } else if (sa->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH)) {
                 auto *arr = static_cast<tt::IUnknown **>(sa->pvData);
                 GUID giid = (sa->fFeatures & FADF_DISPATCH) ? IID_IDispatch_ : IID_IUnknown;
@@ -4101,10 +4150,10 @@ struct PsoaRd {
         if (!ok) { sad(sa); return nullptr; }
         return sa;
     }
-    void variant(VARIANT &v, int depth = 0)
+    void variant(VARIANT &v)
     {
         tt_VariantInit(&v);
-        if (depth > 16) { ok = false; return; }
+        if (tt_stack_ends(65536)) { ok = false; return; }
         VARTYPE vt = u16();
         if (!ok) return;
         if (vt & VT_BYREF) {
@@ -4112,18 +4161,18 @@ struct PsoaRd {
             VARTYPE base = (VARTYPE)(vt & ~VT_BYREF);
             uint8_t pres = u8();
             if (!ok || !pres) { v.vt = VT_EMPTY; return; }
-            if (base == VT_VARIANT) { variant(v, depth + 1); return; }
+            if (base == VT_VARIANT) { variant(v); return; }
             v.vt = base;
-            variant_payload(v, depth + 1);
+            variant_payload(v);
             return;
         }
         v.vt = vt;
-        variant_payload(v, depth);
+        variant_payload(v);
     }
-    void variant_payload(VARIANT &v, int depth)
+    void variant_payload(VARIANT &v)
     {
         VARTYPE vt = v.vt;
-        if (vt & VT_ARRAY) { v.parray = safearray(depth + 1); return; }
+        if (vt & VT_ARRAY) { v.parray = safearray(); return; }
         switch (vt) {
         case VT_EMPTY: case VT_NULL: break;
         case VT_I1: case VT_UI1: v.bVal = u8(); break;
@@ -4142,7 +4191,7 @@ struct PsoaRd {
 static void psoa_marshal_val(PsoaWr &w, VARTYPE vt, const GUID &iid, const void *ptr)
 {
     if (!ptr) { w.ok = false; return; }
-    if (vt & VT_ARRAY) { SAFEARRAY *sa = nullptr; memcpy(&sa, ptr, sizeof sa); w.safearray(sa, 0); return; }
+    if (vt & VT_ARRAY) { SAFEARRAY *sa = nullptr; memcpy(&sa, ptr, sizeof sa); w.safearray(sa); return; }
     switch (vt) {
     case VT_I1: case VT_UI1: { uint8_t v = 0; memcpy(&v, ptr, 1); w.u8(v); break; }
     case VT_I2: case VT_UI2: case VT_BOOL: { uint16_t v = 0; memcpy(&v, ptr, 2); w.u16(v); break; }
@@ -4165,7 +4214,7 @@ static void psoa_marshal_val(PsoaWr &w, VARTYPE vt, const GUID &iid, const void 
 static void psoa_unmarshal_val(PsoaRd &r, VARTYPE vt, const GUID &iid, void *dst)
 {
     if (!dst) { r.ok = false; return; }
-    if (vt & VT_ARRAY) { SAFEARRAY *sa = r.safearray(0); if (r.ok) memcpy(dst, &sa, sizeof sa); return; }
+    if (vt & VT_ARRAY) { SAFEARRAY *sa = r.safearray(); if (r.ok) memcpy(dst, &sa, sizeof sa); return; }
     switch (vt) {
     case VT_I1: case VT_UI1: { uint8_t v = r.u8(); if (r.ok) memcpy(dst, &v, 1); break; }
     case VT_I2: case VT_UI2: case VT_BOOL: { uint16_t v = r.u16(); if (r.ok) memcpy(dst, &v, 2); break; }

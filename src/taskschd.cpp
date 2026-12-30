@@ -924,7 +924,7 @@ PartGuard acquire_part(tt::IUnknown *u)
     return {};
 }
 /* replace the element `elem` below dst's part by a copy of src's */
-HRESULT copy_part(tt::IUnknown *src, Node *dst_root, const char *elem)
+WINAPI HRESULT copy_part(tt::IUnknown *src, Node *dst_root, const char *elem)
 {
     if (!src) return E_POINTER;
     PartGuard sp = acquire_part(src);

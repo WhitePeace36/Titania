@@ -28,6 +28,7 @@
 #include "util/try_alloc.h"
 #include "util/k32_alloc.h"
 #include "util/call_refs.h"
+#include "util/stack_room.h"
 #include "util/try_shared.h"
 #include "util/box_vec.h"
 #include "util/unwind_undo.h"
@@ -3979,53 +3980,122 @@ struct CtlTypeDesc {
     std::vector<CtlTypeDesc> inner; /* 1 element for VT_PTR / VT_SAFEARRAY / VT_CARRAY */
     std::vector<SAFEARRAYBOUND> bounds; /* dimensions for VT_CARRAY */
 
-    static bool from_td(const TYPEDESC *td, CtlTypeDesc &out, int depth = 0)
+    CtlTypeDesc() = default;
+    ~CtlTypeDesc()
+    {
+        while (!inner.empty()) {
+            std::vector<CtlTypeDesc> next = std::move(inner[0].inner);
+            inner = std::move(next);
+        }
+    }
+    CtlTypeDesc(CtlTypeDesc &&) noexcept = default;
+    CtlTypeDesc &operator=(CtlTypeDesc &&o) noexcept
+    {
+        if (this != &o) {
+            while (!inner.empty()) {
+                std::vector<CtlTypeDesc> next = std::move(inner[0].inner);
+                inner = std::move(next);
+            }
+            vt = o.vt;
+            hreftype = o.hreftype;
+            inner = std::move(o.inner);
+            bounds = std::move(o.bounds);
+        }
+        return *this;
+    }
+    CtlTypeDesc(const CtlTypeDesc &o) : vt(o.vt), hreftype(o.hreftype), bounds(o.bounds)
+    {
+        const CtlTypeDesc *src = &o;
+        CtlTypeDesc *dst = this;
+        while (!src->inner.empty()) {
+            const CtlTypeDesc &snext = src->inner[0];
+            dst->inner.emplace_back();
+            CtlTypeDesc &dnext = dst->inner[0];
+            dnext.vt = snext.vt;
+            dnext.hreftype = snext.hreftype;
+            dnext.bounds = snext.bounds;
+            src = &snext;
+            dst = &dnext;
+        }
+    }
+    CtlTypeDesc &operator=(const CtlTypeDesc &o)
+    {
+        if (this != &o) {
+            CtlTypeDesc copy(o);
+            *this = std::move(copy);
+        }
+        return *this;
+    }
+
+    static bool from_td(const TYPEDESC *td, CtlTypeDesc &out)
     {
         out = CtlTypeDesc{};
-        if (!td || depth > 16) {
+        if (!td) {
             out.vt = VT_VOID;
             return true;
         }
-        if (!tt_mem_readable(td, sizeof(*td))) return false;
-        TYPEDESC local{};
-        memcpy(&local, td, sizeof(local));
-        out.vt = (VARTYPE)(local.vt & VT_TYPEMASK);
-        if (out.vt == VT_PTR || out.vt == VT_SAFEARRAY) {
-            if (local.lptdesc) {
-                CtlTypeDesc sub;
-                if (!from_td(local.lptdesc, sub, depth + 1)) return false;
-                out.inner.push_back(std::move(sub));
-            } else {
+        std::vector<CtlTypeDesc> chain;
+        std::unordered_set<const TYPEDESC *> seen;
+        const TYPEDESC *cur = td;
+        for (;;) {
+            if (!tt::try_vec_grow(chain, chain.size() + 1)) return false;
+            if (!cur) {
                 CtlTypeDesc v;
                 v.vt = VT_VOID;
-                out.inner.push_back(v);
+                chain.push_back(std::move(v));
+                break;
             }
-        } else if (out.vt == VT_USERDEFINED) {
-            out.hreftype = local.hreftype;
-        } else if (out.vt == VT_CARRAY) {
-            if (local.lpadesc) {
-                if (!tt_mem_readable(local.lpadesc, sizeof(ARRAYDESC))) return false;
-                USHORT cdims = local.lpadesc->cDims;
-                if (cdims > 0) {
-                    if (!tt_probe_read_array(local.lpadesc->rgbounds, cdims, sizeof(SAFEARRAYBOUND))) return false;
-                    CtlTypeDesc elem;
-                    if (!from_td(&local.lpadesc->tdescElem, elem, depth + 1)) return false;
-                    if (!tt::try_vec_grow(out.bounds, cdims)) return false;
-                    out.inner.push_back(std::move(elem));
-                    out.bounds.assign(local.lpadesc->rgbounds, local.lpadesc->rgbounds + cdims);
-                } else {
-                    CtlTypeDesc v;
-                    v.vt = VT_VOID;
-                    out.inner.push_back(v);
-                    out.bounds.push_back(SAFEARRAYBOUND{ 1, 0 });
+            if (!tt::try_hash_insert_probe(seen)) return false;
+            if (!seen.insert(cur).second) {
+                CtlTypeDesc v;
+                v.vt = VT_VOID;
+                chain.push_back(std::move(v));
+                break;
+            }
+            TYPEDESC local{};
+            if (!tt_probe_peek_copy(&local, cur, sizeof(local))) return false;
+            CtlTypeDesc node;
+            node.vt = (VARTYPE)(local.vt & VT_TYPEMASK);
+            if (node.vt == VT_PTR || node.vt == VT_SAFEARRAY) {
+                chain.push_back(std::move(node));
+                cur = local.lptdesc;
+                continue;
+            }
+            if (node.vt == VT_USERDEFINED) {
+                node.hreftype = local.hreftype;
+                chain.push_back(std::move(node));
+                break;
+            }
+            if (node.vt == VT_CARRAY) {
+                if (local.lpadesc) {
+                    ARRAYDESC ad{};
+                    if (!tt_probe_peek_copy(&ad, local.lpadesc, sizeof(ad))) return false;
+                    USHORT cdims = ad.cDims;
+                    if (cdims > 0) {
+                        size_t bbytes = 0;
+                        if (!tt::checked_mul((size_t)cdims, sizeof(SAFEARRAYBOUND), &bbytes)) return false;
+                        if (!tt::try_vec_grow(node.bounds, cdims)) return false;
+                        node.bounds.resize(cdims);
+                        if (!tt_probe_peek_copy(node.bounds.data(), local.lpadesc->rgbounds, bbytes)) return false;
+                        chain.push_back(std::move(node));
+                        cur = &local.lpadesc->tdescElem;
+                        continue;
+                    }
                 }
-            } else {
-                CtlTypeDesc v;
-                v.vt = VT_VOID;
-                out.inner.push_back(v);
-                out.bounds.push_back(SAFEARRAYBOUND{ 1, 0 });
+                if (!tt::try_vec_grow(node.bounds, node.bounds.size() + 1)) return false;
+                node.bounds.push_back(SAFEARRAYBOUND{ 1, 0 });
+                chain.push_back(std::move(node));
+                cur = nullptr;
+                continue;
             }
+            chain.push_back(std::move(node));
+            break;
         }
+        for (size_t i = chain.size(); i-- > 1; ) {
+            if (!tt::try_vec_grow(chain[i - 1].inner, chain[i - 1].inner.size() + 1)) return false;
+            chain[i - 1].inner.push_back(std::move(chain[i]));
+        }
+        out = std::move(chain[0]);
         return true;
     }
 };
@@ -4082,46 +4152,64 @@ static bool ctl_ieq_wstr(const std::basic_string<WCHAR> &a, const WCHAR *b)
 {
     return ctl_ieq_wstr_n(a.data(), a.size(), b);
 }
-static bool ctl_build_td(const CtlTypeDesc &src, TYPEDESC *dst, int depth = 0)
+static bool ctl_build_td(const CtlTypeDesc &src, TYPEDESC *dst)
 {
-    memset(dst, 0, sizeof(*dst));
-    dst->vt = src.vt;
-    if (depth > 16) { dst->vt = VT_VOID; return true; }
-    if (src.vt == VT_PTR || src.vt == VT_SAFEARRAY) {
-        TYPEDESC *sub = (TYPEDESC *)tt_heap_alloc(sizeof(TYPEDESC), true);
-        if (!sub) return false;
-        dst->lptdesc = sub;
-        if (!src.inner.empty()) return ctl_build_td(src.inner[0], sub, depth + 1);
-        sub->vt = VT_VOID;
+    const CtlTypeDesc *cur_src = &src;
+    TYPEDESC *cur_dst = dst;
+    for (;;) {
+        memset(cur_dst, 0, sizeof(*cur_dst));
+        cur_dst->vt = cur_src->vt;
+        if (cur_src->vt == VT_PTR || cur_src->vt == VT_SAFEARRAY) {
+            TYPEDESC *sub = (TYPEDESC *)tt_heap_alloc(sizeof(TYPEDESC), true);
+            if (!sub) return false;
+            cur_dst->lptdesc = sub;
+            if (!cur_src->inner.empty()) {
+                cur_src = &cur_src->inner[0];
+                cur_dst = sub;
+                continue;
+            }
+            sub->vt = VT_VOID;
+            return true;
+        }
+        if (cur_src->vt == VT_CARRAY) {
+            size_t nd = cur_src->bounds.empty() ? 1 : cur_src->bounds.size();
+            size_t sz = sizeof(ARRAYDESC) + (nd - 1) * sizeof(SAFEARRAYBOUND);
+            ARRAYDESC *ad = (ARRAYDESC *)tt_heap_alloc(sz, true);
+            if (!ad) return false;
+            cur_dst->lpadesc = ad;
+            ad->cDims = (USHORT)nd;
+            if (!cur_src->bounds.empty()) memcpy(ad->rgbounds, cur_src->bounds.data(), nd * sizeof(SAFEARRAYBOUND));
+            else ad->rgbounds[0] = SAFEARRAYBOUND{ 1, 0 };
+            if (!cur_src->inner.empty()) {
+                cur_src = &cur_src->inner[0];
+                cur_dst = &ad->tdescElem;
+                continue;
+            }
+            ad->tdescElem.vt = VT_VOID;
+            return true;
+        }
+        if (cur_src->vt == VT_USERDEFINED) cur_dst->hreftype = cur_src->hreftype;
         return true;
     }
-    if (src.vt == VT_CARRAY) {
-        size_t nd = src.bounds.empty() ? 1 : src.bounds.size();
-        size_t sz = sizeof(ARRAYDESC) + (nd - 1) * sizeof(SAFEARRAYBOUND);
-        ARRAYDESC *ad = (ARRAYDESC *)tt_heap_alloc(sz, true);
-        if (!ad) return false;
-        dst->lpadesc = ad;
-        ad->cDims = (USHORT)nd;
-        if (!src.bounds.empty()) memcpy(ad->rgbounds, src.bounds.data(), nd * sizeof(SAFEARRAYBOUND));
-        else ad->rgbounds[0] = SAFEARRAYBOUND{ 1, 0 };
-        if (!src.inner.empty()) return ctl_build_td(src.inner[0], &ad->tdescElem, depth + 1);
-        ad->tdescElem.vt = VT_VOID;
-        return true;
-    }
-    if (src.vt == VT_USERDEFINED) dst->hreftype = src.hreftype;
-    return true;
 }
-static void ctl_free_td(TYPEDESC *td, int depth = 0)
+static void ctl_free_td(TYPEDESC *td)
 {
-    if (!td || depth > 16) return;
-    if ((td->vt == VT_PTR || td->vt == VT_SAFEARRAY) && td->lptdesc) {
-        ctl_free_td(td->lptdesc, depth + 1);
-        tt_heap_free(td->lptdesc);
-        td->lptdesc = nullptr;
-    } else if (td->vt == VT_CARRAY && td->lpadesc) {
-        ctl_free_td(&td->lpadesc->tdescElem, depth + 1);
-        tt_heap_free(td->lpadesc);
-        td->lpadesc = nullptr;
+    if (!td) return;
+    TYPEDESC cur = *td;
+    if (td->vt == VT_PTR || td->vt == VT_SAFEARRAY) td->lptdesc = nullptr;
+    else if (td->vt == VT_CARRAY) td->lpadesc = nullptr;
+    for (;;) {
+        if ((cur.vt == VT_PTR || cur.vt == VT_SAFEARRAY) && cur.lptdesc) {
+            TYPEDESC *p = cur.lptdesc;
+            cur = *p;
+            tt_heap_free(p);
+        } else if (cur.vt == VT_CARRAY && cur.lpadesc) {
+            ARRAYDESC *a = cur.lpadesc;
+            cur = a->tdescElem;
+            tt_heap_free(a);
+        } else {
+            break;
+        }
     }
 }
 struct CtlVar {
@@ -4148,54 +4236,72 @@ static void ctl_put16(std::vector<uint8_t> &v, uint16_t x)
     v.resize(p + 2);
     memcpy(v.data() + p, &x, 2);
 }
-static int32_t ctl_encode_td(std::vector<uint8_t> &seg_td, std::vector<uint8_t> &seg_arr, const CtlTypeDesc &td, int depth = 0)
+static int32_t ctl_encode_td(std::vector<uint8_t> &seg_td, std::vector<uint8_t> &seg_arr, const CtlTypeDesc &td)
 {
-    VARTYPE b = (VARTYPE)(td.vt & VT_TYPEMASK);
-    if (depth > 16) return (int32_t)(0x80000000u | (uint32_t)VT_VOID);
-    if (b == VT_PTR || b == VT_SAFEARRAY) {
-        int32_t sub = !td.inner.empty() ? ctl_encode_td(seg_td, seg_arr, td.inner[0], depth + 1)
-                                        : (int32_t)(0x80000000u | (uint32_t)VT_VOID);
-        int32_t off = (int32_t)seg_td.size();
-        ctl_put16(seg_td, b);
-        ctl_put16(seg_td, 0);
-        ctl_put32(seg_td, sub);
-        return off;
-    }
-    if (b == VT_USERDEFINED) {
-        int32_t off = (int32_t)seg_td.size();
-        ctl_put16(seg_td, VT_USERDEFINED);
-        ctl_put16(seg_td, 0);
-        ctl_put32(seg_td, (int32_t)td.hreftype);
-        return off;
-    }
-    if (b == VT_CARRAY) {
-        int32_t elem = !td.inner.empty() ? ctl_encode_td(seg_td, seg_arr, td.inner[0], depth + 1)
-                                         : (int32_t)(0x80000000u | (uint32_t)VT_VOID);
-        constexpr size_t kMaxMsftArrayDims = UINT16_MAX / 8u; /* 8191: uint16_t cbBounds = nd * 8 */
-        USHORT nd = td.bounds.empty() ? 1 : (USHORT)(td.bounds.size() > kMaxMsftArrayDims ? kMaxMsftArrayDims : td.bounds.size());
-        size_t need_arr = 8u + (size_t)nd * 8u;
-        if (!tt::try_vec_grow(seg_arr, seg_arr.size() + need_arr) || !tt::try_vec_grow(seg_td, seg_td.size() + 8u))
+    std::vector<const CtlTypeDesc *> chain;
+    const CtlTypeDesc *cur = &td;
+    for (;;) {
+        if (!tt::try_vec_grow(chain, chain.size() + 1))
             return (int32_t)(0x80000000u | (uint32_t)VT_VOID);
-        int32_t aoff = (int32_t)seg_arr.size();
-        ctl_put32(seg_arr, elem);
-        ctl_put16(seg_arr, nd);
-        ctl_put16(seg_arr, (uint16_t)(nd * 8u));
-        if (td.bounds.empty()) {
-            ctl_put32(seg_arr, 1);
-            ctl_put32(seg_arr, 0);
-        } else {
-            for (USHORT k = 0; k < nd; k++) {
-                ctl_put32(seg_arr, (int32_t)td.bounds[k].cElements);
-                ctl_put32(seg_arr, (int32_t)td.bounds[k].lLbound);
-            }
+        chain.push_back(cur);
+        VARTYPE b = (VARTYPE)(cur->vt & VT_TYPEMASK);
+        if ((b == VT_PTR || b == VT_SAFEARRAY || b == VT_CARRAY) && !cur->inner.empty()) {
+            cur = &cur->inner[0];
+            continue;
         }
-        int32_t off = (int32_t)seg_td.size();
-        ctl_put16(seg_td, VT_CARRAY);
-        ctl_put16(seg_td, 0);
-        ctl_put32(seg_td, aoff);
-        return off;
+        break;
     }
-    return (int32_t)(0x80000000u | (uint32_t)b);
+    int32_t cur_enc = (int32_t)(0x80000000u | (uint32_t)VT_VOID);
+    for (size_t i = chain.size(); i-- > 0; ) {
+        const CtlTypeDesc &n = *chain[i];
+        VARTYPE b = (VARTYPE)(n.vt & VT_TYPEMASK);
+        if (b == VT_PTR || b == VT_SAFEARRAY) {
+            int32_t sub = !n.inner.empty() ? cur_enc : (int32_t)(0x80000000u | (uint32_t)VT_VOID);
+            if (!tt::try_vec_grow(seg_td, seg_td.size() + 8u))
+                return (int32_t)(0x80000000u | (uint32_t)VT_VOID);
+            int32_t off = (int32_t)seg_td.size();
+            ctl_put16(seg_td, b);
+            ctl_put16(seg_td, 0);
+            ctl_put32(seg_td, sub);
+            cur_enc = off;
+        } else if (b == VT_USERDEFINED) {
+            if (!tt::try_vec_grow(seg_td, seg_td.size() + 8u))
+                return (int32_t)(0x80000000u | (uint32_t)VT_VOID);
+            int32_t off = (int32_t)seg_td.size();
+            ctl_put16(seg_td, VT_USERDEFINED);
+            ctl_put16(seg_td, 0);
+            ctl_put32(seg_td, (int32_t)n.hreftype);
+            cur_enc = off;
+        } else if (b == VT_CARRAY) {
+            int32_t elem = !n.inner.empty() ? cur_enc : (int32_t)(0x80000000u | (uint32_t)VT_VOID);
+            constexpr size_t kMaxMsftArrayDims = UINT16_MAX / 8u; /* 8191: uint16_t cbBounds = nd * 8 */
+            USHORT nd = n.bounds.empty() ? 1 : (USHORT)(n.bounds.size() > kMaxMsftArrayDims ? kMaxMsftArrayDims : n.bounds.size());
+            size_t need_arr = 8u + (size_t)nd * 8u;
+            if (!tt::try_vec_grow(seg_arr, seg_arr.size() + need_arr) || !tt::try_vec_grow(seg_td, seg_td.size() + 8u))
+                return (int32_t)(0x80000000u | (uint32_t)VT_VOID);
+            int32_t aoff = (int32_t)seg_arr.size();
+            ctl_put32(seg_arr, elem);
+            ctl_put16(seg_arr, nd);
+            ctl_put16(seg_arr, (uint16_t)(nd * 8u));
+            if (n.bounds.empty()) {
+                ctl_put32(seg_arr, 1);
+                ctl_put32(seg_arr, 0);
+            } else {
+                for (USHORT k = 0; k < nd; k++) {
+                    ctl_put32(seg_arr, (int32_t)n.bounds[k].cElements);
+                    ctl_put32(seg_arr, (int32_t)n.bounds[k].lLbound);
+                }
+            }
+            int32_t off = (int32_t)seg_td.size();
+            ctl_put16(seg_td, VT_CARRAY);
+            ctl_put16(seg_td, 0);
+            ctl_put32(seg_td, aoff);
+            cur_enc = off;
+        } else {
+            cur_enc = (int32_t)(0x80000000u | (uint32_t)b);
+        }
+    }
+    return cur_enc;
 }
 
 static bool ctl_read_wstr(const WCHAR *p, std::basic_string<WCHAR> &out, bool allow_null = false)
@@ -5109,60 +5215,61 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
 HRESULT WINAPI CreateTypeInfoView::QueryInterface(const GUID &iid, void **out) { return parent->QueryInterface(iid, out); }
 ULONG WINAPI CreateTypeInfoView::AddRef() { return parent->AddRef(); }
 ULONG WINAPI CreateTypeInfoView::Release() { return parent->Release(); }
-[[gnu::noinline]] static void ctl_td_layout(CreateTypeInfoView *view, int syskind, const CtlTypeDesc &td, ULONG *out_size, WORD *out_align, int depth = 0)
+[[gnu::noinline]] static void ctl_td_layout(CreateTypeInfoView *view, int syskind, const CtlTypeDesc &td, ULONG *out_size, WORD *out_align)
 {
     ULONG ptr_sz = (syskind == 3 /* SYS_WIN64 */) ? 8u : 4u;
     *out_size = 0; *out_align = 0;
-    if (depth > 16) return;
-    switch (td.vt & VT_TYPEMASK) {
-    case VT_I1: case VT_UI1: *out_size = 1; *out_align = 1; break;
-    case VT_I2: case VT_UI2: case VT_BOOL: *out_size = 2; *out_align = 2; break;
-    case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: case VT_HRESULT:
-        *out_size = 4; *out_align = 4; break;
-    case VT_R8: case VT_CY: case VT_DATE: case VT_I8: case VT_UI8:
-        *out_size = 8; *out_align = 4; break;
-    case VT_DECIMAL: *out_size = 16; *out_align = 4; break;
-    case VT_VARIANT: *out_size = (ptr_sz == 8u) ? 24u : 16u; *out_align = 4; break;
-    case VT_BSTR: case VT_DISPATCH: case VT_UNKNOWN: case VT_PTR: case VT_SAFEARRAY: case VT_LPSTR: case VT_LPWSTR:
-        *out_size = ptr_sz; *out_align = 4; break;
-    case VT_VOID: *out_size = 0; *out_align = 0; break;
-    case VT_CARRAY: {
-        ULONG es = 0; WORD ea = 0;
-        if (!td.inner.empty()) ctl_td_layout(view, syskind, td.inner[0], &es, &ea, depth + 1);
-        uint64_t total = es;
-        for (const SAFEARRAYBOUND &b : td.bounds) {
-            if (b.cElements > 0 && total > 0xFFFFFFFFull / b.cElements) { total = 0; break; }
-            total *= b.cElements;
+    const CtlTypeDesc *cur = &td;
+    uint64_t array_mult = 1;
+    bool array_overflow = false;
+    while ((cur->vt & VT_TYPEMASK) == VT_CARRAY) {
+        for (const SAFEARRAYBOUND &b : cur->bounds) {
+            if (b.cElements == 0) { array_mult = 0; break; }
+            if (array_mult > 0xFFFFFFFFull / b.cElements) { array_overflow = true; array_mult = 0; break; }
+            array_mult *= b.cElements;
         }
-        *out_size = (ULONG)total;
-        *out_align = ea;
-        break;
+        if (cur->inner.empty()) { *out_size = 0; *out_align = 0; return; }
+        cur = &cur->inner[0];
     }
+    ULONG base_size = 0;
+    WORD base_align = 0;
+    switch (cur->vt & VT_TYPEMASK) {
+    case VT_I1: case VT_UI1: base_size = 1; base_align = 1; break;
+    case VT_I2: case VT_UI2: case VT_BOOL: base_size = 2; base_align = 2; break;
+    case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: case VT_HRESULT:
+        base_size = 4; base_align = 4; break;
+    case VT_R8: case VT_CY: case VT_DATE: case VT_I8: case VT_UI8:
+        base_size = 8; base_align = 4; break;
+    case VT_DECIMAL: base_size = 16; base_align = 4; break;
+    case VT_VARIANT: base_size = (ptr_sz == 8u) ? 24u : 16u; base_align = 4; break;
+    case VT_BSTR: case VT_DISPATCH: case VT_UNKNOWN: case VT_PTR: case VT_SAFEARRAY: case VT_LPSTR: case VT_LPWSTR:
+        base_size = ptr_sz; base_align = 4; break;
+    case VT_VOID: base_size = 0; base_align = 0; break;
     case VT_USERDEFINED: {
-        static __thread int alias_depth = 0;
-        if (view) {
+        struct LayoutFrame { const void *view; HREFTYPE href; LayoutFrame *prev; };
+        static __thread LayoutFrame *g_layout_top = nullptr;
+        if (view && !tt_stack_ends(65536)) {
             tt_undo_left();
-            if (alias_depth < 16) {
-                int saved_depth = 0;
-                tt::UnwindUndo depth_undo(
-                    [&] { return (void *)(uintptr_t)(saved_depth = alias_depth); },
-                    [](void *p) { alias_depth = (int)(uintptr_t)p; });
-                struct AliasDepthGuard {
-                    int &d; int saved; tt::UnwindUndo &u;
-                    AliasDepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { d++; }
-                    ~AliasDepthGuard() { u.back(); d = saved; }
-                } dg(alias_depth, saved_depth, depth_undo);
+            bool cyclic = false;
+            for (LayoutFrame *f = g_layout_top; f; f = f->prev) {
+                if (f->view == view && f->href == cur->hreftype) { cyclic = true; break; }
+            }
+            if (!cyclic) {
+                LayoutFrame frame{ view, cur->hreftype, g_layout_top };
+                tt::UnwindUndo frame_undo(frame.prev, [](void *p) { g_layout_top = static_cast<LayoutFrame *>(p); });
+                g_layout_top = &frame;
                 ITypeInfo *ref = nullptr;
-                if (view->GetRefTypeInfo(td.hreftype, &ref) >= 0 && ref) {
+                if (view->GetRefTypeInfo(cur->hreftype, &ref) >= 0 && ref) {
                     tt::UnwindUndo ref_undo(static_cast<void *>(ref), [](void *p) { tt::com_release_safe(static_cast<ITypeInfo *>(p)); });
                     if (tt_probe_com_slots(ref, { 3, 19 })) {
                         TYPEATTR *ra = nullptr;
                         HRESULT ghr;
                         { tt::AppCall app; ghr = ref->GetTypeAttr(&ra); }
                         if (ghr >= 0 && ra) {
-                            if (tt_mem_readable(ra, sizeof(TYPEATTR))) {
-                                *out_size = ra->cbSizeInstance;
-                                *out_align = ra->cbAlignment;
+                            TYPEATTR ra_copy{};
+                            if (tt_probe_peek_copy(&ra_copy, ra, sizeof(ra_copy))) {
+                                base_size = ra_copy.cbSizeInstance;
+                                base_align = ra_copy.cbAlignment;
                             }
                             { tt::AppCall app; ref->ReleaseTypeAttr(ra); }
                         }
@@ -5170,12 +5277,20 @@ ULONG WINAPI CreateTypeInfoView::Release() { return parent->Release(); }
                     ref_undo.end();
                     tt::com_release_safe(ref);
                 }
+                frame_undo.back();
+                frame_undo.end();
+                g_layout_top = frame.prev;
             }
         }
         break;
     }
     default: break;
     }
+    if (array_overflow || (array_mult > 0 && base_size > 0 && array_mult > 0xFFFFFFFFull / base_size))
+        *out_size = 0;
+    else
+        *out_size = (ULONG)(array_mult * base_size);
+    *out_align = base_align;
 }
 static bool ctl_try_set_insert(std::unordered_set<void *> &s, void *p)
 {

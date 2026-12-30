@@ -5617,11 +5617,17 @@ static HRESULT WINAPI dpv_Create3DBuf(DPVObj *s, DWORD dvid, void *lpdsSrc, DWOR
         void *ds_raw = nullptr;
         HRESULT hr = pDSC8(nullptr, &ds_raw, nullptr);
         if (hr < 0 || !ds_raw) return hr < 0 ? hr : E_FAIL;
+        tt::UnwindUndo ds_undo(ds_raw, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         typedef HRESULT (WINAPI *scl_t)(void *, HWND, DWORD);
         typedef HWND (WINAPI *gdw_t)(void);
         auto pGDW = (gdw_t)tt_builtin_lookup("user32", "GetDesktopWindow");
-        void **vt = *(void ***)ds_raw;
-        ((scl_t)vt[6])(ds_raw, pGDW ? pGDW() : nullptr, 2 /* DSSCL_PRIORITY */);
+        void *scl_fn = nullptr;
+        if (tt_peek_com_slot(ds_raw, 6, &scl_fn) && tt_code_callable(scl_fn)) {
+            HWND hw = pGDW ? pGDW() : nullptr;
+            tt::AppCall app;
+            ((scl_t)scl_fn)(ds_raw, hw, 2 /* DSSCL_PRIORITY */);
+        }
+        ds_undo.end();
         auto box = tt::ComBox<tt::IUnknown>::adopt(static_cast<tt::IUnknown *>(ds_raw));
         if (!box) return E_OUTOFMEMORY;
         {
@@ -5636,9 +5642,14 @@ static HRESULT WINAPI dpv_Create3DBuf(DPVObj *s, DWORD dvid, void *lpdsSrc, DWOR
     WFEX_ wf = { 1 /* PCM */, 1, 22050, 44100, 2, 16, 0 };
     DSBD_ bd = { sizeof(DSBD_), 0x00008010u /* DSBCAPS_GLOBALFOCUS|DSBCAPS_CTRL3D */, 44100, 0, &wf, {} };
     typedef HRESULT (WINAPI *csb_t)(void *, const DSBD_ *, void **, void *);
-    void **vt = *(void ***)ds;
+    void *csb_fn = nullptr;
+    if (!tt_peek_com_slot(ds, 3, &csb_fn) || !tt_code_callable(csb_fn)) {
+        ds_holder.reset();
+        return E_FAIL;
+    }
     void *sb = nullptr;
-    HRESULT hr = ((csb_t)vt[3])(ds, &bd, &sb, nullptr);
+    HRESULT hr;
+    { tt::AppCall app; hr = ((csb_t)csb_fn)(ds, &bd, &sb, nullptr); }
     ds_holder.reset();
     if (hr < 0 || !sb) return hr < 0 ? hr : E_FAIL;
     StackGuid sg(IID_IDirectSound3DBuffer_);
@@ -5660,7 +5671,10 @@ static HRESULT WINAPI dpv_Create3DBuf(DPVObj *s, DWORD dvid, void *lpdsSrc, DWOR
         s->bufs_3d[dvid] = b3d;
     }
     if (old && tt_probe_com_slots(old, { 2 }, false)) { tt::AppCall app; static_cast<tt::IUnknown *>(old)->Release(); }
-    *pp = b3d;
+    if (!tt_poke(pp, b3d)) {
+        tt::com_release_safe(static_cast<tt::IUnknown *>(b3d));
+        return E_POINTER;
+    }
     return DV_OK_;
 }
 static HRESULT WINAPI dpv_Delete3DBuf(DPVObj *s, DWORD dvid, void **pp)

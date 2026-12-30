@@ -2192,7 +2192,7 @@ protected:
         return k == CtrlKind::OpenDropDown || k == CtrlKind::Menu || k == CtrlKind::ComboBox || k == CtrlKind::RadioButtonList;
     }
 
-    HRESULT add_ctrl(DWORD id, CtrlKind kind, const WCHAR *label, const WCHAR *text = nullptr, BOOL checked = FALSE)
+    WINAPI HRESULT add_ctrl(DWORD id, CtrlKind kind, const WCHAR *label, const WCHAR *text = nullptr, BOOL checked = FALSE)
     {
         if (ctrls_.count(id)) return E_UNEXPECTED;
         CustomCtrl c;
@@ -2203,7 +2203,7 @@ protected:
         return S_OK;
     }
 
-    HRESULT qi_common(const GUID &iid, void **out, const GUID &primary_iid)
+    WINAPI HRESULT qi_common(const GUID &iid, void **out, const GUID &primary_iid)
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;

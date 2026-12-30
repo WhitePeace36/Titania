@@ -1642,16 +1642,23 @@ static WINAPI HRESULT tt_MFEndGetHostByName(IMFAsyncResult_ *result, void *addr,
     { tt::AppCall ac; hr = result->GetObject(&obj); }
     if (hr < 0) return hr;
     if (!obj) return E_INVALIDARG;
+    tt::CallRefs refs;
+    refs.hold(obj, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     HostLookup *l = acquire_own_host_lookup(obj);
-    if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall ac; obj->Release(); }
+    if (l) refs.hold(l, [](void *p) { static_cast<HostLookup *>(p)->Release(); });
+    refs.undo(obj);
     if (!l) return E_INVALIDARG;
     hr = __atomic_load_n(&l->status, __ATOMIC_ACQUIRE);
     if (hr >= 0) {
-        if (*cb < l->size) { *cb = (DWORD)l->size; hr = E_NOT_SUFFICIENT_BUFFER; }
-        else if (!tt_mem_writable(addr, l->size)) hr = E_INVALIDARG;
-        else { memcpy(addr, l->addr, l->size); *cb = (DWORD)l->size; }
+        DWORD have = 0;
+        if (!tt_peek_copy(&have, cb, sizeof(have))) return E_INVALIDARG;
+        if (have < l->size) {
+            if (!tt_poke(cb, (DWORD)l->size)) return E_INVALIDARG;
+            hr = E_NOT_SUFFICIENT_BUFFER;
+        } else if (!tt_poke_copy(addr, l->addr, l->size) || !tt_poke(cb, (DWORD)l->size)) {
+            hr = E_INVALIDARG;
+        }
     }
-    l->Release();
     return hr;
 }
 

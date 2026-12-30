@@ -595,13 +595,15 @@ static inline void safe_guest_release_dc(tt::IUnknown *u)
 struct UnwindHostPinDc {
     IMshtmlDocumentHost *h_;
     tt::UnwindUndo undo_;
+    static void drop(void *p) { if (p && !tt_unwind_ending) static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); }
     __attribute__((always_inline)) explicit UnwindHostPinDc(IMshtmlDocumentHost *h)
-        : h_(h), undo_(h, [](void *p) { if (p) static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); })
+        : h_(h), undo_(nullptr, drop, /*at_end=*/false)
     {
-        if (h_) h_->host_addref_inner();
+        if (h_) { h_->host_addref_inner(); undo_.held(h_); }
     }
     __attribute__((always_inline)) ~UnwindHostPinDc()
     {
+        undo_.back();
         undo_.end();
         if (h_) h_->host_release_inner();
     }
