@@ -24,6 +24,7 @@
 #include "com_server.h"
 #include "orpc.h"
 #include "oleauto.h"
+#include "util/oleaut_decl.h"
 #include "p2_web_ifaces.h"
 #include "com_moniker.h"
 #include "util/ascii.h"
@@ -3137,7 +3138,7 @@ public:
             return S_FALSE;
         }
         std::u16string val = get_str_val(uriProp, dwFlags);
-        BSTR b = tt_SysAllocStringLen((const WCHAR *)val.data(), (UINT)val.size());
+        BSTR b = tt_alloc_bstr(val);
         if (!b) return E_OUTOFMEMORY_;
         *pbstrProperty = b;
         return S_OK;

@@ -21413,7 +21413,7 @@ public:
     }
     HRESULT getByAttrLiteral(const char16_t *lit, size_t len, BSTR v, IWMPPlaylist_ **pp)
     {
-        BSTR b = tt_SysAllocStringLen((const WCHAR *)lit, (UINT)len);
+        BSTR b = tt_alloc_bstr((const WCHAR *)lit, len);
         if (!b) return E_OUTOFMEMORY;
         tt::UnwindUndo fb(b, [](void *p) { tt_SysFreeString((BSTR)p); });
         HRESULT hr = getByAttribute(b, v, pp);

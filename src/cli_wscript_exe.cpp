@@ -297,7 +297,7 @@ struct WshTextStream : IDispatch {
             UINT cp = cli::GetConsoleCP_()();
             int n = cli::MultiByteToWideChar_()(cp, 0, raw.data(), (int)raw.size(), nullptr, 0);
             if (n <= 0) return tt_SysAllocStringLen(nullptr, 0);
-            BSTR b = tt_SysAllocStringLen(nullptr, (UINT)n);
+            BSTR b = tt_alloc_bstr(nullptr, (size_t)n);
             if (b) cli::MultiByteToWideChar_()(cp, 0, raw.data(), (int)raw.size(), b, n);
             return b;
         };

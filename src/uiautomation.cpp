@@ -24,6 +24,7 @@
 #include "com.h"
 #include "com_server.h"
 #include "oleauto.h"
+#include "util/oleaut_decl.h"
 #include "user.h"
 #include "util/box_vec.h"
 #include "util/code_ptr.h"
@@ -766,7 +767,7 @@ static BSTR format_provider_description(HWND hwnd, const WCHAR *raw_desc,
     std::u16string desc = clean_desc(raw_desc, u"Provider");
     if (desc.size() >= 5 && desc.compare(0, 5, u"[pid:") == 0) {
         if (!raw_nc && !raw_hwnd)
-            return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(desc.data()), (UINT)desc.size());
+            return tt_alloc_bstr(desc);
         desc = u"Hwnd";
     }
     DWORD pid = 0;
@@ -808,7 +809,7 @@ static BSTR format_provider_description(HWND hwnd, const WCHAR *raw_desc,
         out += desc;
         out += u" (unmanaged:titania)]";
     }
-    return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)out.size());
+    return tt_alloc_bstr(out);
 }
 
 SAFEARRAY *sa_create(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds)
@@ -1015,7 +1016,7 @@ BOOL is_window_visible(HWND h)
 BSTR get_window_text_bstr(HWND h)
 {
     std::u16string s = tt::window_text(h);
-    return tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+    return tt_alloc_bstr(s);
 }
 BSTR get_class_name_bstr(HWND h)
 {
@@ -1024,7 +1025,7 @@ BSTR get_class_name_bstr(HWND h)
     auto pCls = (cls_t)tt_cached_builtin(&s_, "user32", "GetClassNameW");
     WCHAR buf[256] = {};
     int got = pCls ? pCls(h, buf, 256) : 0;
-    return tt_SysAllocStringLen(buf, (UINT)(got > 0 ? got : 0));
+    return tt_alloc_bstr(buf, (size_t)(got > 0 ? got : 0));
 }
 SAFEARRAY *make_int_safearray(const int *vals, size_t n)
 {
@@ -2139,7 +2140,7 @@ HRESULT WINAPI LegacyAccTearOff::SetValue(const WCHAR *szValue)
     if (szValue) {
         size_t len = 0;
         if (!tt_peek_len(szValue, &len) || len > (size_t)UINT_MAX) return E_INVALIDARG;
-        b = tt_SysAllocStringLen(nullptr, (UINT)len);
+        b = tt_alloc_bstr(nullptr, len);
         if (!b) return E_OUTOFMEMORY;
         if (len > 0 && !tt_peek_copy(b, szValue, len * sizeof(WCHAR))) {
             tt_SysFreeString(b);
@@ -3387,7 +3388,7 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
     }
     if (hr < 0) return hr;
 
-    BSTR ts_bstr = tt_SysAllocStringLen((const WCHAR *)st->ts.c_str(), (UINT)st->ts.size());
+    BSTR ts_bstr = tt_alloc_bstr(st->ts);
     if (!ts_bstr) return E_OUTOFMEMORY;
     st->sa = nullptr;
     if (!out_req || !tree_struct ||

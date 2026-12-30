@@ -782,7 +782,7 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             pvar->vt = VT_EMPTY_;
             return FALSE;
         }
-        pvar->pwszVal = tt_SysAllocStringLen(tmp, (UINT)wn);
+        pvar->pwszVal = tt_alloc_bstr(tmp, (size_t)wn);
         free(tmp);
         if (!pvar->pwszVal) { pvar->vt = VT_EMPTY_; return FALSE; }
         return TRUE;
@@ -1356,7 +1356,7 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
                 break;
             case VT_BSTR_:
                 if (s.has_ptr) {
-                    out.pwszVal = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(s.wstr.data()), (UINT)s.wstr.size());
+                    out.pwszVal = tt_alloc_bstr(s.wstr);
                     if (!out.pwszVal) ok = false;
                 }
                 break;

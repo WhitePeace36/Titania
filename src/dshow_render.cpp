@@ -17,6 +17,7 @@
  * Audio renderers write PCM ahead of its time (200 ms) into a streaming buffer that plays from Run.
  */
 #include "dshow.h"
+#include "util/oleaut_decl.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -3375,7 +3376,7 @@ HRESULT VideoWindowImpl::get_Caption(BSTR *v)
     WCHAR sbuf[256];
     int n = w32.GetWindowTextW(r->hwnd_, sbuf, 256);
     if (n < 255) {
-        BSTR b = tt_SysAllocStringLen(sbuf, (UINT)(n > 0 ? n : 0));
+        BSTR b = tt_alloc_bstr(sbuf, (size_t)(n > 0 ? n : 0));
         if (!b) return E_OUTOFMEMORY;
         if (!tt_poke_copy(v, &b, sizeof b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
@@ -3389,8 +3390,8 @@ HRESULT VideoWindowImpl::get_Caption(BSTR *v)
         if (n < (int)cap - 1 || cap >= (size_t)INT_MAX) break;
         cap = cap <= (size_t)INT_MAX / 2 ? cap * 2 : (size_t)INT_MAX;
     }
-    UINT len = (UINT)(n > 0 ? ((size_t)n < cap - 1 ? (size_t)n : cap - 1) : 0);
-    BSTR b = tt_SysAllocStringLen(dbuf.data(), len);
+    size_t len = n > 0 ? ((size_t)n < cap - 1 ? (size_t)n : cap - 1) : 0;
+    BSTR b = tt_alloc_bstr(dbuf.data(), len);
     if (!b) return E_OUTOFMEMORY;
     if (!tt_poke_copy(v, &b, sizeof b)) { tt_SysFreeString(b); return E_POINTER; }
     return S_OK;

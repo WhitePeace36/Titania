@@ -499,8 +499,7 @@ public:
         if (!found) return E_INVALIDARG; /* Must NOT modify *pVar when missing */
 
         VARTYPE want_vt = pVar->vt;
-        BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(found->value.c_str()),
-                                      (UINT)found->value.size());
+        BSTR b = tt_alloc_bstr(found->value);
         if (!b) return E_OUTOFMEMORY;
 
         if (want_vt == VT_EMPTY || want_vt == VT_BSTR) {
@@ -1887,7 +1886,7 @@ public:
         auto &c = *ch;
         if (!c || !c->disp) return kDispEUnknown_ax;
 
-        BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(name.c_str()), (UINT)name.size());
+        BSTR bnm = tt_alloc_bstr(name);
         if (!bnm) return E_OUTOFMEMORY;
         refs.hold(bnm, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
         DISPID inner = -1;

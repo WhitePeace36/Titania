@@ -26,6 +26,7 @@
 #include "nls.h"
 #include "com.h"
 #include "oleauto.h"
+#include "util/oleaut_decl.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -3908,7 +3909,7 @@ static WINAPI JsErrorCode tt_JsValueToVariant(JsValueRef object, VARIANT *varian
     case JsBoolean:   out_v.vt = VT_BOOL;  out_v.boolVal = v->bool_val ? VARIANT_TRUE : VARIANT_FALSE; break;
     case JsNumber:    out_v.vt = VT_R8;    out_v.dblVal = v->num_val; break;
     case JsString: {
-        BSTR b = tt_SysAllocStringLen((const WCHAR *)v->str_val.data(), (UINT)v->str_val.size());
+        BSTR b = tt_alloc_bstr(v->str_val);
         if (!b && !v->str_val.empty()) return JsErrorOutOfMemory;
         out_v.vt = VT_BSTR;
         out_v.bstrVal = b;

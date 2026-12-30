@@ -303,7 +303,7 @@ struct Reader {
             if (!seg(S_CUSTDATA, (int64_t)v + 6, len)) return false;
             /* converted here, not kept: value() also runs on a shared library from any thread (review 110-2 F8) */
             std::basic_string<WCHAR> w = widen((const char *)(bytes() + at + 6), (size_t)len);
-            out->bstrVal = tt_SysAllocStringLen(w.c_str(), (UINT)tt_wcslen(w.c_str()));
+            out->bstrVal = tt_alloc_bstr(w.c_str(), tt_wcslen(w.c_str()));
             return true;
         }
         default: return false;
@@ -620,7 +620,7 @@ public:
     {
         if (!m || !tt_mem_writable(m, sizeof(BSTR))) return E_INVALIDARG;
         if (!t->mops.empty()) {
-            *m = tt_SysAllocStringLen((const WCHAR *)t->mops.c_str(), (UINT)t->mops.size());
+            *m = tt_alloc_bstr(t->mops);
             return *m ? S_OK : E_OUTOFMEMORY;
         }
         *m = nullptr;
@@ -2096,7 +2096,7 @@ HRESULT automation_string(VARIANT *v)
     else if (p) {
         auto a2w = fn<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
         int n = a2w(0 /* CP_ACP */, 0, (const char *)p, -1, nullptr, 0);
-        if (n > 0 && (b = tt_SysAllocStringLen(nullptr, (UINT)(n - 1)))) a2w(0, 0, (const char *)p, -1, b, n);
+        if (n > 0 && (b = tt_alloc_bstr(nullptr, (size_t)(n - 1)))) a2w(0, 0, (const char *)p, -1, b, n);
     }
     tt_CoTaskMemFree(p);
     v->vt = VT_BSTR; v->bstrVal = b;

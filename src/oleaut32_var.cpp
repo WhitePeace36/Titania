@@ -11,6 +11,7 @@
  */
 #include "oaidl.h"
 #include "nls.h"
+#include "util/oleaut_decl.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/fp_mask.h"
@@ -622,7 +623,7 @@ WINAPI TT_NOSP BSTR bstr_from_ascii_num(const char *buf, LCID lcid)
     WCHAR ds = get_locale_char(lcid, 0x0E /* LOCALE_SDECIMAL */, '.');
     size_t len = 0;
     while (buf[len]) len++;
-    BSTR b = tt_SysAllocStringLen(nullptr, (UINT)len);
+    BSTR b = tt_alloc_bstr(nullptr, len);
     if (!b) return nullptr;
     for (size_t i = 0; i < len; i++) {
         b[i] = (buf[i] == '.') ? ds : (WCHAR)(unsigned char)buf[i];
@@ -638,7 +639,7 @@ WINAPI TT_NOSP BSTR bstr_from_u64(uint64_t mag, bool neg)
     do { tmp[n++] = (WCHAR)('0' + (mag % 10u)); mag /= 10u; } while (mag);
     if (neg) out[o++] = '-';
     while (n > 0) out[o++] = tmp[--n];
-    return tt_SysAllocStringLen(out, (UINT)o);
+    return tt_alloc_bstr(out, (size_t)o);
 }
 
 /* An operator's operand as a plain value in *out: VT_DISPATCH through its default member, arrays and every type flag

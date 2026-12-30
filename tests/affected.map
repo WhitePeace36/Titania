@@ -24546,3 +24546,30 @@ src/mshtml_style.cpp                  ^test_h51_p1_com9_av11_uni8_1440\b
 src/mshtml_script.cpp                 ^test_h51_p1_com9_av11_uni8_1440\b
 src/mshtml_location.cpp               ^test_h51_p1_com9_av11_uni8_1440\b
 tests/test_h51_p1_com9_av11_uni8_1440.c ^test_h51_p1_com9_av11_uni8_1440\b
+
+# test_h51_p1_uni7_bstr_rem_1440: H51-UNI-07 canonical checked tt_alloc_bstr migration across 23 modules + oleaut_decl.h overload
+src/util/oleaut_decl.h                ^test_h51_p1_uni7_bstr_rem_1440\b
+src/wbemdisp.cpp                      ^test_h51_p1_uni7_bstr_rem_1440\b
+src/p2_launcher_ui_classes.cpp        ^test_h51_p1_uni7_bstr_rem_1440\b
+src/msctf.cpp                         ^test_h51_p1_uni7_bstr_rem_1440\b
+src/uiautomation.cpp                  ^test_h51_p1_uni7_bstr_rem_1440\b
+src/oleaut32_ext.cpp                  ^test_h51_p1_uni7_bstr_rem_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h51_p1_uni7_bstr_rem_1440\b
+src/msxml.cpp                         ^test_h51_p1_uni7_bstr_rem_1440\b
+src/oleaut32_typelib.cpp              ^test_h51_p1_uni7_bstr_rem_1440\b
+src/quartz.cpp                        ^test_h51_p1_uni7_bstr_rem_1440\b
+src/oleaut32_var.cpp                  ^test_h51_p1_uni7_bstr_rem_1440\b
+src/oleaut32_num.cpp                  ^test_h51_p1_uni7_bstr_rem_1440\b
+src/oleaut32.cpp                      ^test_h51_p1_uni7_bstr_rem_1440\b
+src/ntdll_propset.cpp                 ^test_h51_p1_uni7_bstr_rem_1440\b
+src/winrt.cpp                         ^test_h51_p1_uni7_bstr_rem_1440\b
+src/urlmon.cpp                        ^test_h51_p1_uni7_bstr_rem_1440\b
+src/shlwapi_com.cpp                   ^test_h51_p1_uni7_bstr_rem_1440\b
+src/p3_nobuiltin_c.cpp                ^test_h51_p1_uni7_bstr_rem_1440\b
+src/p123_com_classes.cpp              ^test_h51_p1_uni7_bstr_rem_1440\b
+src/opcservices.cpp                   ^test_h51_p1_uni7_bstr_rem_1440\b
+src/mshtml_activex.cpp                ^test_h51_p1_uni7_bstr_rem_1440\b
+src/dshow_render.cpp                  ^test_h51_p1_uni7_bstr_rem_1440\b
+src/dshow_classes.cpp                 ^test_h51_p1_uni7_bstr_rem_1440\b
+src/cli_wscript_exe.cpp               ^test_h51_p1_uni7_bstr_rem_1440\b
+tests/test_h51_p1_uni7_bstr_rem_1440.c ^test_h51_p1_uni7_bstr_rem_1440\b

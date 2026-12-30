@@ -4262,7 +4262,7 @@ public:
         if (v) {
             size_t len = 0;
             bool ok = tt_safe_cwcsnlen(v, 65536, &len);
-            if (ok) b = tt_SysAllocStringLen(v, (UINT)len);
+            if (ok) b = tt_alloc_bstr(v, len);
             tt_CoTaskMemFree(v);
             if (!ok) return E_POINTER;
         } else {
@@ -4321,7 +4321,7 @@ public:
         if (fn) {
             size_t len = 0;
             bool ok = tt_safe_cwcsnlen(fn, 65536, &len);
-            if (ok) b = tt_SysAllocStringLen(fn, (UINT)len);
+            if (ok) b = tt_alloc_bstr(fn, len);
             tt_CoTaskMemFree(fn);
             if (!ok) return E_POINTER;
         } else {

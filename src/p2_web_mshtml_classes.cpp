@@ -605,7 +605,7 @@ inline HRESULT alloc_bstr_out(const std::u16string &s, BSTR *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
     *out = nullptr;
-    BSTR b = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+    BSTR b = tt_alloc_bstr(s);
     if (!b) return E_OUTOFMEMORY;
     *out = b;
     return S_OK;
@@ -2671,7 +2671,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         if (pvaOut) {
                             tt::ScopedLock lk2(o_->mu_); std::u16string fn = o_->edit_fontname_; lk2.unlock();
                             pvaOut->vt = VT_BSTR;
-                            pvaOut->bstrVal = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(fn.c_str()), (UINT)fn.size());
+                            pvaOut->bstrVal = tt_alloc_bstr(fn);
                         }
                         if (changed && o_->doc_ext_) o_->doc_ext_->post_update_ui();
                         return S_OK;
@@ -3503,7 +3503,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         VARIANT vuri{}, vflags{};
                         tt_VariantInit(&vuri);
                         vuri.vt = VT_BSTR;
-                        vuri.bstrVal = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(cur_url_box->c_str()), (UINT)cur_url_box->size());
+                        vuri.bstrVal = tt_alloc_bstr(*cur_url_box);
                         refs.undo(cur_url_box);
                         cur_url_box = nullptr;
                         if (vuri.bstrVal) refs.hold(vuri.bstrVal, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
@@ -3785,7 +3785,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     } else {
                         std::u16string t = tt_mshtml::tt_mshtml_dom_get_title(o_->dom_tree_);
                         VARIANT tv{}; tt_VariantInit(&tv);
-                        BSTR tb = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(t.c_str()), (UINT)t.size());
+                        BSTR tb = tt_alloc_bstr(t);
                         std::u16string().swap(t);
                         if (tb) refs.hold(tb, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
                         tv.vt = VT_BSTR; tv.bstrVal = tb;

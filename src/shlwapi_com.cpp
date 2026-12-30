@@ -8,6 +8,7 @@
  */
 #include "shlwapi_int.h"
 #include "oleauto.h"
+#include "util/oleaut_decl.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/com_slots.h"
@@ -557,7 +558,7 @@ HRESULT write_str(void *bag, const WCHAR *name, const WCHAR *s, size_t n)
     VARIANT v;
     memset(&v, 0, sizeof v);
     v.vt = VT_BSTR;
-    if (!(v.bstrVal = tt_SysAllocStringLen(s, (UINT)n))) return E_OUTOFMEMORY;
+    if (!(v.bstrVal = tt_alloc_bstr(s, n))) return E_OUTOFMEMORY;
     tt::UnwindUndo free_bstr((void *)v.bstrVal, [](void *p) { tt_SysFreeString((BSTR)p); });
     HRESULT hr = bag_write(bag, name, &v);
     free_bstr.end();

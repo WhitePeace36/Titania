@@ -156,7 +156,7 @@ extern "C" WINAPI BSTR tt_SysAllocString(const WCHAR *s)
     if (!s) return NULL;
     size_t n = 0;
     while (s[n]) n++;
-    return tt_SysAllocStringLen(s, (UINT)n);
+    return tt_alloc_bstr(s, n);
 }
 /* SysAddRefString pins: a pinned string's SysFreeString is deferred to the SysReleaseString that unpins it
  * (Windows 10+). The count of pinned strings keeps SysFreeString at one load when nothing is pinned. */
@@ -237,6 +237,7 @@ static WINAPI INT tt_SysReAllocString(BSTR *old, const WCHAR *s)
     }
     size_t n = 0;
     while (s[n]) n++;
+    if (n > (size_t)0x7FFFFFFFu) return FALSE;
     return tt_SysReAllocStringLen(old, s, (UINT)n);
 }
 static WINAPI HRESULT tt_SysAddRefString(BSTR s)
@@ -744,7 +745,7 @@ static BSTR num_to_bstr(const num &n, VARTYPE src_vt, LCID lcid = 0x409)
             if (len >= 64) len = 63;
             for (size_t i = 0; i < len; i++) wbuf[i] = (buf[i] == '.') ? dec : (WCHAR)(unsigned char)buf[i];
             wbuf[len] = 0;
-            return tt_SysAllocStringLen(wbuf, (UINT)len);
+            return tt_alloc_bstr(wbuf, len);
         }
     }
     return bstr_from_utf8(buf);

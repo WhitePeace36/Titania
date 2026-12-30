@@ -23,6 +23,7 @@
 #include "tsf_ime_bridge.h"
 #include "com.h"
 #include "oleauto.h"
+#include "util/oleaut_decl.h"
 #include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -3228,7 +3229,7 @@ public:
     HRESULT WINAPI GetString(BSTR *pbstr) override
     {
         if (!pbstr || !tt_mem_writable(pbstr, sizeof(BSTR))) return E_INVALIDARG;
-        *pbstr = tt_SysAllocStringLen((const WCHAR *)text_.c_str(), (UINT)text_.size());
+        *pbstr = tt_alloc_bstr(text_);
         return *pbstr ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIndex(ULONG *pnIndex) override
@@ -3710,7 +3711,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             }
             pthread_mutex_unlock(&o_->lock_);
             if (!found) return E_FAIL;
-            *pbstrDesc = tt_SysAllocStringLen((const WCHAR *)desc.data(), (UINT)desc.size());
+            *pbstrDesc = tt_alloc_bstr(desc);
             return *pbstrDesc ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI SimulatePreservedKey(ITfContext_ *pic, const GUID &rguid, BOOL *pfEaten) override
@@ -8226,7 +8227,7 @@ public:
         }
         pthread_mutex_unlock(&g_ipp_lock);
         if (!found) return E_FAIL;
-        *pbstrProfile = tt_SysAllocStringLen((const WCHAR *)desc.data(), (UINT)desc.size());
+        *pbstrProfile = tt_alloc_bstr(desc);
         return *pbstrProfile ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -8577,7 +8578,7 @@ public:
         if (it != g_guid_descs.end()) { s = it->second; found = true; }
         pthread_mutex_unlock(&g_cat_lock);
         if (!found) return E_FAIL;
-        *pbstrDesc = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+        *pbstrDesc = tt_alloc_bstr(s);
         return *pbstrDesc ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -9450,7 +9451,7 @@ public:
         if (!arr) return E_OUTOFMEMORY;
         memset(arr, 0, bytes);
         for (size_t i = 0; i < phrases.size(); i++) {
-            arr[i] = tt_SysAllocStringLen((const WCHAR *)phrases[i].data(), (UINT)phrases[i].size());
+            arr[i] = tt_alloc_bstr(phrases[i]);
             if (!arr[i]) {
                 for (size_t j = 0; j < i; j++) tt_SysFreeString(arr[j]);
                 tt_CoTaskMemFree(arr);
@@ -9467,7 +9468,7 @@ public:
         if (!pbstrRegExp || !tt_mem_writable(pbstrRegExp, sizeof(BSTR))) return E_INVALIDARG;
         *pbstrRegExp = nullptr;
         if (!d().has_regexp) return S_FALSE;
-        *pbstrRegExp = tt_SysAllocStringLen((const WCHAR *)d().regexp.data(), (UINT)d().regexp.size());
+        *pbstrRegExp = tt_alloc_bstr(d().regexp);
         return *pbstrRegExp ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -9476,7 +9477,7 @@ public:
         if (!pbstrSRGS || !tt_mem_writable(pbstrSRGS, sizeof(BSTR))) return E_INVALIDARG;
         *pbstrSRGS = nullptr;
         if (!d().has_srgs) return S_FALSE;
-        *pbstrSRGS = tt_SysAllocStringLen((const WCHAR *)d().srgs.data(), (UINT)d().srgs.size());
+        *pbstrSRGS = tt_alloc_bstr(d().srgs);
         return *pbstrSRGS ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -9485,7 +9486,7 @@ public:
         if (!pbstrXML || !tt_mem_writable(pbstrXML, sizeof(BSTR))) return E_INVALIDARG;
         *pbstrXML = nullptr;
         if (!d().has_xml) return S_FALSE;
-        *pbstrXML = tt_SysAllocStringLen((const WCHAR *)d().xml.data(), (UINT)d().xml.size());
+        *pbstrXML = tt_alloc_bstr(d().xml);
         return *pbstrXML ? S_OK : E_OUTOFMEMORY;
     }
 };

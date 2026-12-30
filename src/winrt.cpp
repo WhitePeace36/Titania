@@ -657,7 +657,7 @@ namespace {
 using tt_winrt_com::IErrorInfo_;
 BSTR_ bstr(const std::u16string &s)
 {
-    return tt_SysAllocStringLen((const WCHAR *)s.c_str(), (UINT)s.size());
+    return tt_alloc_bstr(s);
 }
 /* the system text for an HRESULT (FormatMessage), as Windows puts in the description (keeps trailing CRLF) */
 std::u16string system_text(HRESULT hr)

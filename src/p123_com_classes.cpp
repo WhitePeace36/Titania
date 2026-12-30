@@ -5688,7 +5688,7 @@ class MsiInstallerObj final : public IDispatch {
                 size_t wc = cb2 / 2;
                 const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.get());
                 while (wc > 0 && ws[wc - 1] == 0) wc--;
-                BSTR b = tt_SysAllocStringLen(ws, (UINT)wc);
+                BSTR b = tt_alloc_bstr(ws, wc);
                 return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
             }
             case 2 /* REG_EXPAND_SZ */: {

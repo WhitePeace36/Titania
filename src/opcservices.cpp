@@ -576,7 +576,7 @@ public:
     HRESULT WINAPI GetRawUri(BSTR_ *s) override
     {
         if (!probe_out(s)) return E_POINTER;
-        BSTR_ b = tt_SysAllocStringLen((const WCHAR *)raw_.c_str(), (UINT)raw_.size());
+        BSTR_ b = tt_alloc_bstr(raw_);
         if (!b) return E_OUTOFMEMORY;
         *s = b;
         return S_OK;

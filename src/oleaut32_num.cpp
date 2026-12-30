@@ -9,6 +9,7 @@
  */
 #include "oleauto.h"
 #include "nls.h"
+#include "util/oleaut_decl.h"
 #include "util/filetime.h"
 #include <locale.h>
 #include <math.h>
@@ -200,7 +201,7 @@ WINAPI TT_NOSP BSTR dec_to_bstr(const dec &d, LCID lcid)
         out[out_n++] = dec_sep(lcid);
         for (int i = d.scale - 1; i >= last; i--) out[out_n++] = (WCHAR)(unsigned char)buf[i];
     }
-    return tt_SysAllocStringLen(out, (UINT)out_n);
+    return tt_alloc_bstr(out, (size_t)out_n);
 }
 dec from_decimal(const DECIMAL_ &x) { dec d; d.m = u128::make(x.Hi32, x.Lo64); d.scale = x.scale; d.neg = (x.sign & 0x80) != 0; return d; }
 HRESULT to_decimal(const dec &d, DECIMAL_ *x)
@@ -515,7 +516,7 @@ static WINAPI TT_NOSP HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags,
         if (k <= 0) return E_INVALIDARG;
         n += k - 1;
     }
-    *out = tt_SysAllocStringLen(b, (UINT)n);
+    *out = tt_alloc_bstr(b, (size_t)n);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 

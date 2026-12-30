@@ -541,7 +541,7 @@ struct MsxTypeInfo final : ITypeInfo {
         if (!s) return tt_SysAllocString((const WCHAR *)u"");
         std::u16string u;
         for (const char *p = s; *p; ++p) u.push_back((unsigned char)*p);
-        return tt_SysAllocStringLen((const WCHAR *)u.c_str(), (UINT)u.size());
+        return tt_alloc_bstr(u);
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override
     {
@@ -3734,7 +3734,7 @@ static void rebind_subtree(xmlNodePtr root, Document *new_doc, std::vector<Docum
 template <class I> struct CharDataImpl : NodeImpl<I> {
     using NodeImpl<I>::NodeImpl;
     std::u16string data16() { BSTR b = bstr8n(content(this->node)); std::u16string s((const char16_t *)b, tt_SysStringLen(b)); tt_SysFreeString(b); return s; }
-    void set16(const std::u16string &s) { BSTR b = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); std::string u = normalize_xml_lf(utf8(b)); tt_SysFreeString(b); xmlNodeSetContent(this->node, X(u)); }
+    void set16(const std::u16string &s) { BSTR b = tt_alloc_bstr(s); std::string u = normalize_xml_lf(utf8(b)); tt_SysFreeString(b); xmlNodeSetContent(this->node, X(u)); }
     HRESULT WINAPI get_data(BSTR *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
@@ -3772,8 +3772,8 @@ template <class I> struct CharDataImpl : NodeImpl<I> {
             if (!cnt || (size_t)off >= s.size()) return S_FALSE;   /* nothing to return (Windows: S_FALSE, NULL) */
             r = s.substr((size_t)off, (size_t)cnt);
         }
-        *out = tt_SysAllocStringLen((const WCHAR *)r.data(), (UINT)r.size());
-        return S_OK;
+        *out = tt_alloc_bstr(r);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI appendData(BSTR d) override
     {
@@ -3832,7 +3832,7 @@ template <class I> struct TextImpl : CharDataImpl<I> {
         if ((size_t)off == s.size()) return S_FALSE;
         std::u16string tail = s.substr((size_t)off);
         this->set16(s.substr(0, (size_t)off));
-        BSTR b = tt_SysAllocStringLen((const WCHAR *)tail.data(), (UINT)tail.size());
+        BSTR b = tt_alloc_bstr(tail);
         xmlNodePtr n = this->node->type == XML_CDATA_SECTION_NODE ? xmlNewCDataBlock(this->node->doc, X(utf8(b)), (int)utf8(b).size()) : xmlNewDocText(this->node->doc, X(utf8(b)));
         tt_SysFreeString(b);
         if (this->node->parent) { link_after(this->node, n); if (this->cur_doc()) this->cur_doc()->dom_gen++; } else this->track_detached(n);

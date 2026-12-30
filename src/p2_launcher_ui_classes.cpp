@@ -4433,7 +4433,7 @@ public:
         VARIANT v;
         tt_VariantInit(&v);
         v.vt = VT_BSTR;
-        v.bstrVal = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+        v.bstrVal = tt_alloc_bstr(s);
         if (!v.bstrVal) return E_OUTOFMEMORY;
         HRESULT hr = store_value(make_hwnd_id(hwnd, idObject, idChild), idProp, v);
         tt_VariantClear(&v);
@@ -4486,7 +4486,7 @@ public:
         VARIANT v;
         tt_VariantInit(&v);
         v.vt = VT_BSTR;
-        v.bstrVal = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+        v.bstrVal = tt_alloc_bstr(s);
         if (!v.bstrVal) return E_OUTOFMEMORY;
         HRESULT hr = store_value(make_hmenu_id(hmenu, idChild), idProp, v);
         tt_VariantClear(&v);
@@ -7723,7 +7723,7 @@ class SearchAssistantOCImpl final : public ISearchAssistantOC_ {
             pthread_mutex_lock(&owner_->mu_);
             std::u16string s = owner_->search_url_;
             pthread_mutex_unlock(&owner_->mu_);
-            *pbstrSearchUrl = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+            *pbstrSearchUrl = tt_alloc_bstr(s);
             return *pbstrSearchUrl ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI GetSearchText(BSTR *pbstrSearchText) override
@@ -7732,7 +7732,7 @@ class SearchAssistantOCImpl final : public ISearchAssistantOC_ {
             pthread_mutex_lock(&owner_->mu_);
             std::u16string s = owner_->find_text_;
             pthread_mutex_unlock(&owner_->mu_);
-            *pbstrSearchText = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+            *pbstrSearchText = tt_alloc_bstr(s);
             return *pbstrSearchText ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI GetSearchStyle(DWORD *pdwSearchStyle) override
@@ -7807,7 +7807,7 @@ public:
         virtual HRESULT WINAPI get_Default(BSTR *pbstrDefault)
         {
             if (!tt_probe_out_ptr((void **)pbstrDefault)) return E_POINTER;
-            *pbstrDefault = tt_SysAllocStringLen((const WCHAR *)def_id_.data(), (UINT)def_id_.size());
+            *pbstrDefault = tt_alloc_bstr(def_id_);
             return *pbstrDefault ? S_OK : E_OUTOFMEMORY;
         }
         virtual HRESULT WINAPI Item(VARIANT, IDispatch **ppid)
@@ -7850,7 +7850,7 @@ public:
         auto it = props_.find(k);
         if (it != props_.end()) v = it->second;
         pthread_mutex_unlock(&mu_);
-        *out = tt_SysAllocStringLen((const WCHAR *)v.data(), (UINT)v.size());
+        *out = tt_alloc_bstr(v);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI put_EventHandled(VARIANT_BOOL) override { return S_OK; }
@@ -7878,7 +7878,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         pthread_mutex_lock(&mu_); std::u16string s = provider_; pthread_mutex_unlock(&mu_);
-        *out = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+        *out = tt_alloc_bstr(s);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI put_ASSetting(int32_t s) override { pthread_mutex_lock(&mu_); as_setting_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -7897,7 +7897,7 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         std::u16string s;
         if (val && !tt_read_guest_wstr(val, s)) return E_INVALIDARG;
-        *out = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+        *out = tt_alloc_bstr(s);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -8004,7 +8004,7 @@ public:
     HRESULT WINAPI put_Width(LONG v) override { pthread_mutex_lock(&mu_); width_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_Height(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); LONG v = height_; pthread_mutex_unlock(&mu_); *p = v; return S_OK; }
     HRESULT WINAPI put_Height(LONG v) override { pthread_mutex_lock(&mu_); height_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_LocationName(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = url_; pthread_mutex_unlock(&mu_); *p = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_LocationName(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = url_; pthread_mutex_unlock(&mu_); *p = tt_alloc_bstr(s); return *p ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI get_LocationURL(BSTR *p) override { return get_LocationName(p); }
     HRESULT WINAPI get_Busy(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI Quit() override { return S_OK; }
@@ -8067,7 +8067,7 @@ public:
     HRESULT WINAPI put_Visible(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); visible_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_StatusBar(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); VARIANT_BOOL v = statusbar_; pthread_mutex_unlock(&mu_); *p = v; return S_OK; }
     HRESULT WINAPI put_StatusBar(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); statusbar_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_StatusText(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = status_text_; pthread_mutex_unlock(&mu_); *p = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_StatusText(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = status_text_; pthread_mutex_unlock(&mu_); *p = tt_alloc_bstr(s); return *p ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI put_StatusText(BSTR s) override { std::u16string tmp; if (s && !tt_read_guest_wstr(s, tmp)) return E_INVALIDARG; pthread_mutex_lock(&mu_); status_text_ = std::move(tmp); pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_ToolBar(int32_t *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); int32_t v = toolbar_; pthread_mutex_unlock(&mu_); *p = v; return S_OK; }
     HRESULT WINAPI put_ToolBar(int32_t v) override { pthread_mutex_lock(&mu_); toolbar_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -8148,7 +8148,7 @@ public:
         if (path && !tt_read_guest_wstr(path, s)) return E_INVALIDARG;
         VARIANT nv; tt_VariantInit(&nv);
         nv.vt = VT_BSTR;
-        nv.bstrVal = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+        nv.bstrVal = tt_alloc_bstr(s);
         if (!nv.bstrVal) return E_OUTOFMEMORY;
         VariantBox *nb = new (std::nothrow) VariantBox(nv);
         if (!nb) { tt_VariantClear(&nv); return E_OUTOFMEMORY; }
@@ -8200,7 +8200,7 @@ public:
     HRESULT WINAPI put_Flags(ULONG v) override { pthread_mutex_lock(&mu_); flags_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_TVFlags(ULONG v) override { pthread_mutex_lock(&mu_); tv_flags_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_TVFlags(ULONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); ULONG v = tv_flags_; pthread_mutex_unlock(&mu_); *p = v; return S_OK; }
-    HRESULT WINAPI get_Columns(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = cols_; pthread_mutex_unlock(&mu_); *p = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_Columns(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = cols_; pthread_mutex_unlock(&mu_); *p = tt_alloc_bstr(s); return *p ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI put_Columns(BSTR s) override { std::u16string tmp; if (s && !tt_read_guest_wstr(s, tmp)) return E_INVALIDARG; pthread_mutex_lock(&mu_); cols_ = std::move(tmp); pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_CountViewTypes(int32_t *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI SetViewType(int32_t) override { return S_OK; }
@@ -13795,7 +13795,7 @@ public:
     HRESULT WINAPI get_Name(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        *pbs = tt_SysAllocStringLen((const WCHAR *)v_.text.data(), (UINT)v_.text.size());
+        *pbs = tt_alloc_bstr(v_.text);
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
     /* the empty verb that ends the list does nothing */
@@ -14003,7 +14003,7 @@ public:
         pthread_mutex_lock(&mu_);
         nm = name_;
         pthread_mutex_unlock(&mu_);
-        *pbs = tt_SysAllocStringLen((const WCHAR *)nm.data(), (UINT)nm.size());
+        *pbs = tt_alloc_bstr(nm);
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI put_Name(BSTR bs) override
@@ -14019,7 +14019,7 @@ public:
     HRESULT WINAPI get_Path(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        *pbs = tt_SysAllocStringLen((const WCHAR *)path_.data(), (UINT)path_.size());
+        *pbs = tt_alloc_bstr(path_);
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_GetLink(IDispatch **ppid) override
@@ -14416,7 +14416,7 @@ public:
     HRESULT WINAPI get_Title(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        *pbs = tt_SysAllocStringLen((const WCHAR *)title_.data(), (UINT)title_.size());
+        *pbs = tt_alloc_bstr(title_);
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Application(IDispatch **ppid) override
@@ -15008,7 +15008,7 @@ public:
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
         pthread_mutex_lock(&mu_); std::u16string s = group_by_; pthread_mutex_unlock(&mu_);
         if (s.empty()) return S_FALSE;
-        *p = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+        *p = tt_alloc_bstr(s);
         return *p ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI put_GroupBy(BSTR bs) override
@@ -15034,7 +15034,7 @@ public:
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
         pthread_mutex_lock(&mu_); std::u16string s = sort_cols_; pthread_mutex_unlock(&mu_);
         if (s.empty()) return S_FALSE;
-        *p = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+        *p = tt_alloc_bstr(s);
         return *p ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI put_SortColumns(BSTR bs) override

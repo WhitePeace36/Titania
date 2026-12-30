@@ -22,12 +22,15 @@ WINAPI LONG tt_VariantCopyInd(VARIANT *dst, const VARIANT *src);
 #include <stdint.h>
 #include <string>
 
+static inline WCHAR *tt_alloc_bstr(const WCHAR *s, size_t n)
+{
+    if (n > (size_t)0x7FFFFFFFu) return nullptr;
+    return tt_SysAllocStringLen(s, (UINT)n);
+}
+
 static inline WCHAR *tt_alloc_bstr(const std::u16string &w)
 {
-    if constexpr (sizeof(size_t) > 4) {
-        if (w.size() > (size_t)UINT32_MAX) return nullptr;
-    }
-    return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(w.data()), (UINT)w.size());
+    return tt_alloc_bstr(reinterpret_cast<const WCHAR *>(w.data()), w.size());
 }
 
 static inline WCHAR *tt_alloc_bstr_utf8_len(const char *s, size_t n)

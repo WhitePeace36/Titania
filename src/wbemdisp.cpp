@@ -358,7 +358,7 @@ class SWbemTypeInfo final : public tt::Com<SWbemTypeInfo, ITypeInfo> {
     {
         if (!s) return tt_SysAllocString((const WCHAR *)u"");
         size_t len = strlen(s);
-        BSTR b = tt_SysAllocStringLen(nullptr, (UINT)len);
+        BSTR b = tt_alloc_bstr(nullptr, len);
         if (!b) return nullptr;
         for (size_t i = 0; i < len; i++) b[i] = (WCHAR)(unsigned char)s[i];
         return b;
@@ -665,7 +665,7 @@ static bool disp_arg_bstr(const DispSnap &s, UINT idx, BSTR *out, bool *owned)
         if (!tt_peek_guest_wstr(b, snap) || snap.size() > (size_t)UINT_MAX) return false;
         size_t nul = snap.find(u'\0');
         if (nul != std::u16string::npos) snap.resize(nul);
-        BSTR copy = tt_SysAllocStringLen((const WCHAR *)snap.c_str(), (UINT)snap.size());
+        BSTR copy = tt_alloc_bstr(snap);
         if (!copy) return false;
         *out = copy;
         *owned = true;
@@ -982,7 +982,7 @@ class SWbemPrivilege final : public tt::Com<SWbemPrivilege, ISWbemPrivilege> {
     {
         std::u16string u;
         for (const char *p = s; p && *p; ++p) u.push_back((unsigned char)*p);
-        return tt_SysAllocStringLen((const WCHAR *)u.c_str(), (UINT)u.size());
+        return tt_alloc_bstr(u);
     }
 public:
     explicit SWbemPrivilege(std::shared_ptr<WbemPrivState> st) : st_(std::move(st)) {}
@@ -2504,8 +2504,7 @@ static HRESULT build_assoc_wql(BSTR path, BSTR assoc_cls, BSTR res_cls, BSTR res
         const char16_t *s = has_where ? u" SchemaOnly" : u" WHERE SchemaOnly";
         if (!wql_append(q, s, has_where ? 11 : 17)) return E_OUTOFMEMORY;
     }
-    if (q.size() > (size_t)UINT_MAX) return E_OUTOFMEMORY;
-    *out_bstr = tt_SysAllocStringLen((const WCHAR *)q.c_str(), (UINT)q.size());
+    *out_bstr = tt_alloc_bstr(q);
     return *out_bstr ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -2545,8 +2544,7 @@ static HRESULT build_refs_wql(BSTR path, BSTR res_cls, BSTR role,
         const char16_t *s = has_where ? u" SchemaOnly" : u" WHERE SchemaOnly";
         if (!wql_append(q, s, has_where ? 11 : 17)) return E_OUTOFMEMORY;
     }
-    if (q.size() > (size_t)UINT_MAX) return E_OUTOFMEMORY;
-    *out_bstr = tt_SysAllocStringLen((const WCHAR *)q.c_str(), (UINT)q.size());
+    *out_bstr = tt_alloc_bstr(q);
     return *out_bstr ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -2780,7 +2778,7 @@ public:
                 if (!tt::try_str_reserve(tmp, dyn_props_[idx].size())) { pthread_mutex_unlock(&dyn_lock_); return E_OUTOFMEMORY; }
                 tmp = dyn_props_[idx];
                 pthread_mutex_unlock(&dyn_lock_);
-                pn_raw = tt_SysAllocStringLen((const WCHAR *)tmp.c_str(), (UINT)tmp.size());
+                pn_raw = tt_alloc_bstr(tmp);
             }
             if (!pn_raw) return E_OUTOFMEMORY;
             BstrGuard pn(pn_raw);
@@ -2812,7 +2810,7 @@ public:
                 if (!tt::try_str_reserve(mn, dyn_methods_[idx].size())) { pthread_mutex_unlock(&dyn_lock_); return E_OUTOFMEMORY; }
                 mn = dyn_methods_[idx];
                 pthread_mutex_unlock(&dyn_lock_);
-                m_raw = tt_SysAllocStringLen((const WCHAR *)mn.c_str(), (UINT)mn.size());
+                m_raw = tt_alloc_bstr(mn);
             }
             if (!m_raw) return E_OUTOFMEMORY;
             BstrGuard m(m_raw);
@@ -3565,7 +3563,7 @@ public:
         if (!obj || !tt_poke_zero(obj, sizeof(*obj))) return E_POINTER;
         std::u16string sp;
         if (!probe_bstr_copy(path, &sp)) return WBEM_E_INVALID_PARAMETER;
-        BSTR p_safe = path ? tt_SysAllocStringLen((const WCHAR *)sp.c_str(), (UINT)sp.size()) : nullptr;
+        BSTR p_safe = path ? tt_alloc_bstr(sp) : nullptr;
         if (path && !p_safe) return E_OUTOFMEMORY;
         CtxGuard ctx(nvs);
         IWbemClassObject *co = nullptr;
@@ -3582,7 +3580,7 @@ public:
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string sp;
         if (!probe_bstr_copy(path, &sp)) return WBEM_E_INVALID_PARAMETER;
-        BSTR p_safe = path ? tt_SysAllocStringLen((const WCHAR *)sp.c_str(), (UINT)sp.size()) : nullptr;
+        BSTR p_safe = path ? tt_alloc_bstr(sp) : nullptr;
         if (path && !p_safe) return E_OUTOFMEMORY;
         auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
         if (!br) { tt_SysFreeString(p_safe); return E_OUTOFMEMORY; }
@@ -3597,7 +3595,7 @@ public:
         tt::SelfPin<SWbemServices> self_pin(this);
         std::u16string sp;
         if (!probe_bstr_copy(path, &sp)) return WBEM_E_INVALID_PARAMETER;
-        BSTR p_safe = path ? tt_SysAllocStringLen((const WCHAR *)sp.c_str(), (UINT)sp.size()) : nullptr;
+        BSTR p_safe = path ? tt_alloc_bstr(sp) : nullptr;
         if (path && !p_safe) return E_OUTOFMEMORY;
         CtxGuard ctx(nvs);
         HRESULT hr = svc_->DeleteInstance(p_safe, flags, ctx.p, nullptr);
@@ -3610,7 +3608,7 @@ public:
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string sp;
         if (!probe_bstr_copy(path, &sp)) return WBEM_E_INVALID_PARAMETER;
-        BSTR p_safe = path ? tt_SysAllocStringLen((const WCHAR *)sp.c_str(), (UINT)sp.size()) : nullptr;
+        BSTR p_safe = path ? tt_alloc_bstr(sp) : nullptr;
         if (path && !p_safe) return E_OUTOFMEMORY;
         auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
         if (!br) { tt_SysFreeString(p_safe); return E_OUTOFMEMORY; }
@@ -3626,7 +3624,7 @@ public:
         if (!set || !tt_poke_zero(set, sizeof(*set))) return E_POINTER;
         std::u16string sc;
         if (!probe_bstr_copy(cls, &sc)) return WBEM_E_INVALID_PARAMETER;
-        BSTR c_safe = cls ? tt_SysAllocStringLen((const WCHAR *)sc.c_str(), (UINT)sc.size()) : nullptr;
+        BSTR c_safe = cls ? tt_alloc_bstr(sc) : nullptr;
         if (cls && !c_safe) return E_OUTOFMEMORY;
         CtxGuard ctx(nvs);
         IEnumWbemClassObject *en = nullptr;
@@ -3643,7 +3641,7 @@ public:
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string sc;
         if (!probe_bstr_copy(cls, &sc)) return WBEM_E_INVALID_PARAMETER;
-        BSTR c_safe = cls ? tt_SysAllocStringLen((const WCHAR *)sc.c_str(), (UINT)sc.size()) : nullptr;
+        BSTR c_safe = cls ? tt_alloc_bstr(sc) : nullptr;
         if (cls && !c_safe) return E_OUTOFMEMORY;
         auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
         if (!br) { tt_SysFreeString(c_safe); return E_OUTOFMEMORY; }
@@ -3659,7 +3657,7 @@ public:
         if (!set || !tt_poke_zero(set, sizeof(*set))) return E_POINTER;
         std::u16string ss;
         if (!probe_bstr_copy(sup, &ss)) return WBEM_E_INVALID_PARAMETER;
-        BSTR s_safe = sup ? tt_SysAllocStringLen((const WCHAR *)ss.c_str(), (UINT)ss.size()) : nullptr;
+        BSTR s_safe = sup ? tt_alloc_bstr(ss) : nullptr;
         if (sup && !s_safe) return E_OUTOFMEMORY;
         CtxGuard ctx(nvs);
         IEnumWbemClassObject *en = nullptr;
@@ -3676,7 +3674,7 @@ public:
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string ss;
         if (!probe_bstr_copy(sup, &ss)) return WBEM_E_INVALID_PARAMETER;
-        BSTR s_safe = sup ? tt_SysAllocStringLen((const WCHAR *)ss.c_str(), (UINT)ss.size()) : nullptr;
+        BSTR s_safe = sup ? tt_alloc_bstr(ss) : nullptr;
         if (sup && !s_safe) return E_OUTOFMEMORY;
         auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
         if (!br) { tt_SysFreeString(s_safe); return E_OUTOFMEMORY; }
@@ -3694,9 +3692,9 @@ public:
         std::u16string sq, sl;
         if (!query || !probe_bstr_copy(query, &sq) || !probe_bstr_copy(lang, &sl))
             return WBEM_E_INVALID_PARAMETER;
-        BSTR q_safe = tt_SysAllocStringLen((const WCHAR *)sq.c_str(), (UINT)sq.size());
+        BSTR q_safe = tt_alloc_bstr(sq);
         BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
-                              : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
+                              : tt_alloc_bstr(sl);
         if (!q_safe || !wql) { tt_SysFreeString(q_safe); tt_SysFreeString(wql); return E_OUTOFMEMORY; }
         CtxGuard ctx(nvs);
         IEnumWbemClassObject *en = nullptr;
@@ -3715,9 +3713,9 @@ public:
         std::u16string sq, sl;
         if (!query || !probe_bstr_copy(query, &sq) || !probe_bstr_copy(lang, &sl))
             return WBEM_E_INVALID_PARAMETER;
-        BSTR q_safe = tt_SysAllocStringLen((const WCHAR *)sq.c_str(), (UINT)sq.size());
+        BSTR q_safe = tt_alloc_bstr(sq);
         BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
-                              : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
+                              : tt_alloc_bstr(sl);
         if (!q_safe || !wql) { tt_SysFreeString(q_safe); tt_SysFreeString(wql); return E_OUTOFMEMORY; }
         auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
         if (!br) { tt_SysFreeString(wql); tt_SysFreeString(q_safe); return E_OUTOFMEMORY; }
@@ -3796,9 +3794,9 @@ public:
         std::u16string sq, sl;
         if (!q || !probe_bstr_copy(q, &sq) || !probe_bstr_copy(lang, &sl))
             return WBEM_E_INVALID_PARAMETER;
-        BSTR q_safe = tt_SysAllocStringLen((const WCHAR *)sq.c_str(), (UINT)sq.size());
+        BSTR q_safe = tt_alloc_bstr(sq);
         BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
-                              : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
+                              : tt_alloc_bstr(sl);
         if (!q_safe || !wql) { tt_SysFreeString(q_safe); tt_SysFreeString(wql); return E_OUTOFMEMORY; }
         auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
         if (!br) { tt_SysFreeString(wql); tt_SysFreeString(q_safe); return E_OUTOFMEMORY; }
@@ -3816,8 +3814,8 @@ public:
         std::u16string sp, sm;
         if (!path || !method || !probe_bstr_copy(path, &sp) || !probe_bstr_copy(method, &sm) || sp.empty() || sm.empty())
             return WBEM_E_INVALID_PARAMETER;
-        BSTR p_safe = tt_SysAllocStringLen((const WCHAR *)sp.c_str(), (UINT)sp.size());
-        BSTR m_safe = tt_SysAllocStringLen((const WCHAR *)sm.c_str(), (UINT)sm.size());
+        BSTR p_safe = tt_alloc_bstr(sp);
+        BSTR m_safe = tt_alloc_bstr(sm);
         if (!p_safe || !m_safe) { tt_SysFreeString(p_safe); tt_SysFreeString(m_safe); return E_OUTOFMEMORY; }
         CtxGuard ctx(nvs);
         IWbemClassObject *in_co = nullptr;
@@ -3842,8 +3840,8 @@ public:
         if (!sink || !tt_probe_com_iface(sink, 7, true) || !path || !method ||
             !probe_bstr_copy(path, &sp) || !probe_bstr_copy(method, &sm))
             return WBEM_E_INVALID_PARAMETER;
-        BSTR p_safe = tt_SysAllocStringLen((const WCHAR *)sp.c_str(), (UINT)sp.size());
-        BSTR m_safe = tt_SysAllocStringLen((const WCHAR *)sm.c_str(), (UINT)sm.size());
+        BSTR p_safe = tt_alloc_bstr(sp);
+        BSTR m_safe = tt_alloc_bstr(sm);
         if (!p_safe || !m_safe) { tt_SysFreeString(p_safe); tt_SysFreeString(m_safe); return E_OUTOFMEMORY; }
         auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
         if (!br) { tt_SysFreeString(p_safe); tt_SysFreeString(m_safe); return E_OUTOFMEMORY; }
@@ -3929,9 +3927,9 @@ HRESULT WINAPI SWbemServices::ExecNotificationQuery(BSTR q, BSTR lang, LONG flag
         return WBEM_E_INVALID_PARAMETER;
     if (!q || sq.empty())
         return (HRESULT)0x80041058u; /* WBEM_E_UNPARSABLE_QUERY */
-    BSTR q_safe = tt_SysAllocStringLen((const WCHAR *)sq.c_str(), (UINT)sq.size());
+    BSTR q_safe = tt_alloc_bstr(sq);
     BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
-                          : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
+                          : tt_alloc_bstr(sl);
     if (!q_safe || !wql) { tt_SysFreeString(q_safe); tt_SysFreeString(wql); return E_OUTOFMEMORY; }
     CtxGuard ctx(nvs);
     IEnumWbemClassObject *en = nullptr;
@@ -4190,7 +4188,7 @@ HRESULT WINAPI SWbemObject::ExecMethod_(BSTR method, IDispatch *in, LONG flags, 
     if (!svc_) return WBEM_E_METHOD_NOT_IMPLEMENTED;
     BSTR p = self_path_or_class();
     if (!p) return WBEM_E_FAILED;
-    BSTR m_safe = tt_SysAllocStringLen((const WCHAR *)sm.c_str(), (UINT)sm.size());
+    BSTR m_safe = tt_alloc_bstr(sm);
     if (!m_safe) { tt_SysFreeString(p); return E_OUTOFMEMORY; }
     CtxGuard ctx(nvs);
     IWbemClassObject *in_co = nullptr;
@@ -4218,7 +4216,7 @@ HRESULT WINAPI SWbemObject::ExecMethodAsync_(IDispatch *sink, BSTR method, IDisp
     if (!svc_) return WBEM_E_METHOD_NOT_IMPLEMENTED;
     BSTR p = self_path_or_class();
     if (!p) return WBEM_E_FAILED;
-    BSTR m_safe = tt_SysAllocStringLen((const WCHAR *)sm.c_str(), (UINT)sm.size());
+    BSTR m_safe = tt_alloc_bstr(sm);
     if (!m_safe) { tt_SysFreeString(p); return E_OUTOFMEMORY; }
     auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
     if (!br) { tt_SysFreeString(m_safe); tt_SysFreeString(p); return E_OUTOFMEMORY; }

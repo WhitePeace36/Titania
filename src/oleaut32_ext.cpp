@@ -1623,7 +1623,7 @@ struct OleFontImpl final : IFont_ {
             tt::ScopedLock l(lock);
             nm = name;
         }
-        *pname = tt_SysAllocStringLen(nm.c_str(), (UINT)nm.size());
+        *pname = tt_alloc_bstr(nm.data(), nm.size());
         return *pname ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI put_Name(BSTR nm) override
@@ -2964,7 +2964,7 @@ HRESULT WINAPI OleFontPropBagTearOff::Save(tt::IUnknown *pPropBag, BOOL, BOOL)
     HRESULT hr = S_OK;
     {
         tt::ScopedLock l(o->lock);
-        v[0].bstrVal = tt_SysAllocStringLen(o->name.data(), (UINT)o->name.size());
+        v[0].bstrVal = tt_alloc_bstr(o->name.data(), o->name.size());
         if (!v[0].bstrVal) hr = E_OUTOFMEMORY;
         v[1].cyVal = o->size;
         v[2].iVal = o->charset;
@@ -3844,7 +3844,7 @@ struct DispTypeInfoImpl final : ITypeInfo {
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
         if (iface) return iface->GetMops(memid, out);
         if (!mops.empty()) {
-            *out = tt_SysAllocStringLen(mops.c_str(), (UINT)mops.size());
+            *out = tt_alloc_bstr(mops.data(), mops.size());
             return *out ? S_OK : E_OUTOFMEMORY;
         }
         *out = nullptr;
@@ -5766,7 +5766,7 @@ HRESULT WINAPI CreateTypeInfoView::GetNames(MEMBERID memid, BSTR *rgBstrNames, U
     std::vector<BSTR> out;
     if (!tt::try_vec_grow(out, limit)) return E_OUTOFMEMORY;
     for (UINT i = 0; i < limit; i++) {
-        BSTR b = tt_SysAllocStringLen(names[i].c_str(), (UINT)names[i].size());
+        BSTR b = tt_alloc_bstr(names[i].data(), names[i].size());
         if (!b) {
             for (BSTR s : out) tt_SysFreeString(s);
             return E_OUTOFMEMORY;
@@ -6047,7 +6047,7 @@ HRESULT WINAPI CreateTypeInfoView::GetMops(MEMBERID memid, BSTR *out)
         if (it != parent->mops.end()) s = it->second;
     }
     if (!s.empty()) {
-        *out = tt_SysAllocStringLen(s.c_str(), (UINT)s.size());
+        *out = tt_alloc_bstr(s.data(), s.size());
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     return S_OK;
