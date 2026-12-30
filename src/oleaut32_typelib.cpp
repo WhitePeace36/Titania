@@ -2273,41 +2273,60 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         SAFEARRAY *vararg_sa = nullptr;
         IRecordInfo *rv_rec = nullptr;
         void *rv_rec_mem = nullptr;
-    };
-    auto cleanup_invoke = [](void *p) {
-        auto *ist = (InvokeState *)p;
-        if (!ist) return;
-        if (ist->rv_rec) {   /* not handed out: the (cleared) record goes */
-            IRecordInfo *rec = ist->rv_rec;
-            void *mem = ist->rv_rec_mem;
-            ist->rv_rec = nullptr;
-            ist->rv_rec_mem = nullptr;
-            rec->RecordDestroy(mem);   /* review 164 F6: what a failed callee left in it, too */
-            rec->Release();
+        static void cleanup(void *p)
+        {
+            auto *ist = static_cast<InvokeState *>(p);
+            if (!ist) return;
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo cont(ist, cleanup);
+                if (ist->rv_rec_mem && ist->rv_rec) {
+                    void *mem = ist->rv_rec_mem;
+                    ist->rv_rec_mem = nullptr;
+                    ist->rv_rec->RecordDestroy(mem);   /* review 164 F6: what a failed callee left in it, too */
+                }
+                if (ist->rv_rec) {
+                    IRecordInfo *rec = ist->rv_rec;
+                    ist->rv_rec = nullptr;
+                    tt::com_release_safe(rec);
+                }
+                while (!ist->sl.empty()) {
+                    Slot &s = ist->sl.back();
+                    if (s.tmp.vt != VT_EMPTY) {
+                        VARIANT tmp = s.tmp;
+                        tt_VariantInit(&s.tmp);
+                        tt_VariantClear(&tmp);
+                    }
+                    if (s.qi) {
+                        tt::IUnknown *q = s.qi;
+                        s.qi = nullptr;
+                        tt::com_release_safe(q);
+                    }
+                    if (s.iface_in) {
+                        tt::IUnknown *in = s.iface_in;
+                        s.iface_in = nullptr;
+                        tt::com_release_safe(in);
+                    }
+                    ist->sl.pop_back();
+                }
+                if (ist->vararg_sa) {
+                    SAFEARRAY *sa = ist->vararg_sa;
+                    ist->vararg_sa = nullptr;
+                    if (auto sad = fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy"))
+                        sad(sa);
+                }
+                cont.end();
+            }
+            delete ist;
         }
-        for (Slot &s : ist->sl) {
-            tt_VariantClear(&s.tmp);
-            tt::IUnknown *q = s.qi; s.qi = nullptr;
-            tt::com_release_safe(q);
-            tt::IUnknown *in = s.iface_in; s.iface_in = nullptr;
-            tt::com_release_safe(in);
-        }
-        if (ist->vararg_sa) {
-            SAFEARRAY *sa = ist->vararg_sa;
-            ist->vararg_sa = nullptr;
-            fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy")(sa);
-        }
-        delete ist;
     };
     InvokeState *ist = new (std::nothrow) InvokeState();
     if (!ist) return E_OUTOFMEMORY;
-    tt::UnwindUndo ist_undo(ist, cleanup_invoke);
+    tt::UnwindUndo ist_undo(ist, InvokeState::cleanup);
     struct InvokeClean {
         InvokeState *st;
         tt::UnwindUndo *u;
-        void (*cb)(void *);
-        ~InvokeClean() { if (st) { u->end(); cb(st); } }
-    } invoke_clean{ ist, &ist_undo, cleanup_invoke };
+        ~InvokeClean() { if (st) { u->end(); InvokeState::cleanup(st); } }
+    } invoke_clean{ ist, &ist_undo };
 
     ist->src.assign(np, -1);   /* the rgvarg index of each parameter */
     std::vector<int> &src = ist->src;

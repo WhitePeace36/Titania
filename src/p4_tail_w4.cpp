@@ -6521,8 +6521,12 @@ static WINAPI HRESULT tt_HrAttachDataFromBodyPart(IMimeMessageTree_w4 *pMsg, HAN
     tt::CallRefs refs;
     refs.hold(ad, [](void *p) {
         auto *a = static_cast<AttachData_ *>(p);
-        if (a->stream && tt_probe_com_slots(a->stream, {2}, false)) tt::com_release_safe(a->stream);
+        if (!a) return;
+        IStream_w4 *stm = a->stream;
+        a->stream = nullptr;
         delete a;
+        if (!tt_unwind_ending && stm && tt_probe_com_slots(stm, {2}, false))
+            tt::com_release_safe(stm);
     });
     IMimeBody_w4 *body = nullptr;
     HRESULT bhr = E_FAIL;

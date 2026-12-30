@@ -6016,8 +6016,11 @@ void tt_p2_web_sax_report_vb_error(tt::IUnknown *vb_err_handler, int32_t line, i
     }
     refs.hold(bm, [](void *p) {
         auto *s = static_cast<BSTR *>(p);
-        if (*s) tt_SysFreeString(*s);
+        if (!s) return;
+        BSTR b = *s;
+        *s = nullptr;
         tt_heap_free(s);
+        if (!tt_unwind_ending && b) tt_SysFreeString(b);
     });
     { tt::AppCall app; eh->fatalError(vb_loc, bm, (LONG)code); }
 }

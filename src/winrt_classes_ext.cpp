@@ -139,11 +139,13 @@ class AgileComPtr {
         auto *v = static_cast<std::vector<T *> *>(p);
         if (!v) return;
         if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(v, drop_drain);
             while (!v->empty()) {
                 T *q = v->back();
                 v->pop_back();
                 if (q) tt::com_release_safe(q);
             }
+            cont.end();
         }
         delete v;
     }
@@ -159,16 +161,7 @@ class AgileComPtr {
                 if (drain) drain->swap(retired_);
             }
         }
-        if (drain) {
-            tt::UnwindUndo d_undo(drain, drop_drain, false);
-            while (!drain->empty()) {
-                T *q = drain->back();
-                drain->pop_back();
-                if (q) tt::com_release_safe(q);
-            }
-            d_undo.end();
-            delete drain;
-        }
+        if (drain) drop_drain(drain);
     }
     static void end_read_cb(void *arg)
     {
@@ -5440,11 +5433,13 @@ class JsonObjectImpl final : public IJsonObject_ {
         auto *v = static_cast<std::vector<IJsonValue_ *> *>(p);
         if (!v) return;
         if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(v, drop_json_drain);
             while (!v->empty()) {
                 IJsonValue_ *q = v->back();
                 v->pop_back();
                 if (q) tt::com_release_safe(q);
             }
+            cont.end();
         }
         delete v;
     }
@@ -5460,16 +5455,7 @@ class JsonObjectImpl final : public IJsonObject_ {
                 if (drain) drain->swap(retired_);
             }
         }
-        if (drain) {
-            tt::UnwindUndo d_undo(drain, drop_json_drain, false);
-            while (!drain->empty()) {
-                IJsonValue_ *q = drain->back();
-                drain->pop_back();
-                if (q) tt::com_release_safe(q);
-            }
-            d_undo.end();
-            delete drain;
-        }
+        if (drain) drop_json_drain(drain);
     }
     /* Returns an AddRef'd value (caller must Release), never calling AddRef/Release under mu_ */
     static void end_read_cb(void *p)
@@ -8077,14 +8063,21 @@ static HRESULT validate_additional_props(tt::IInspectable *props_unk, std::vecto
         return E_INVALIDARG;
     }
     IIterator_<HSTRING> *it = nullptr;
+    tt::UnwindUndo it_undo((void *)nullptr, [](void *p) {
+        if (!tt_unwind_ending && p) tt::com_release_safe(static_cast<IIterator_<HSTRING> *>(p));
+    });
     {
-        tt::UnwindUndo iter_undo(iterable, [](void *p) { tt::com_release_safe(static_cast<IIterable_<HSTRING> *>(p)); });
+        tt::UnwindUndo iter_undo(iterable, [](void *p) {
+            if (!tt_unwind_ending && p) tt::com_release_safe(static_cast<IIterable_<HSTRING> *>(p));
+        });
         { tt::AppCall app; hr = iterable->First(&it); }
+        if (hr >= 0 && it) it_undo.held(it);
         iter_undo.end();
     }
     tt::com_release_safe(iterable);
-    if (hr < 0 || !it) return hr < 0 ? hr : E_INVALIDARG;
+    if (hr < 0 || !it) { it_undo.end(); return hr < 0 ? hr : E_INVALIDARG; }
     if (!tt_probe_com_iface(it, 9, true)) {
+        it_undo.end();
         tt::com_release_safe(it);
         return E_INVALIDARG;
     }
@@ -8096,7 +8089,6 @@ static HRESULT validate_additional_props(tt::IInspectable *props_unk, std::vecto
     auto pFromStr  = (pk_str_fn)tt_builtin_lookup("propsys", "PSPropertyKeyFromString");
     auto pToName   = (name_pk_fn)tt_builtin_lookup("propsys", "PSGetNameFromPropertyKey");
 
-    tt::UnwindUndo it_undo(it, [](void *p) { tt::com_release_safe(static_cast<IIterator_<HSTRING> *>(p)); });
     uint8_t has = 0;
     { tt::AppCall app; hr = it->get_HasCurrent(&has); }
     size_t iters = 0;
@@ -13671,6 +13663,20 @@ public:
     HRESULT WINAPI AddAudioEffectWithSettings(HSTRING id, uint8_t req, tt::IInspectable *cfg) override { return add_effect(audio_effects_, id, req, cfg); }
     HRESULT WINAPI AddVideoEffect(HSTRING id) override { return add_effect(video_effects_, id, 1, nullptr); }
     HRESULT WINAPI AddVideoEffectWithSettings(HSTRING id, uint8_t req, tt::IInspectable *cfg) override { return add_effect(video_effects_, id, req, cfg); }
+    static void drain_effects_cb(void *p)
+    {
+        auto *v = static_cast<std::vector<EffectDef> *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(v, drain_effects_cb);
+            while (!v->empty()) {
+                tt::IInspectable *cfg = v->back().cfg;
+                v->pop_back();
+                if (cfg) tt::com_release_safe(cfg);
+            }
+            cont.end();
+        }
+    }
     HRESULT WINAPI ClearEffects() override
     {
         {
@@ -13679,27 +13685,18 @@ public:
         }
         tt::BoxVec<EffectDef> da, dv;
         if (!da.v || !dv.v) return E_OUTOFMEMORY;
-        auto drain_effects = [](void *p) {
-            auto *v = static_cast<std::vector<EffectDef> *>(p);
-            if (!v) return;
-            while (!v->empty()) {
-                tt::IInspectable *cfg = v->back().cfg;
-                v->pop_back();
-                if (cfg) tt::com_release_safe(cfg);
-            }
-        };
         tt::CallRefs refs;
-        refs.hold(dv.v, drain_effects);
-        refs.hold(da.v, drain_effects);
+        refs.hold(dv.v, drain_effects_cb);
+        refs.hold(da.v, drain_effects_cb);
         {
             tt::ScopedLock l(mu_);
             da.v->swap(audio_effects_);
             dv.v->swap(video_effects_);
         }
-        drain_effects(da.v);
         refs.give(da.v);
-        drain_effects(dv.v);
+        drain_effects_cb(da.v);
         refs.give(dv.v);
+        drain_effects_cb(dv.v);
         return S_OK;
     }
     HRESULT WINAPI PrepareFileTranscodeAsync(tt::IInspectable *src, tt::IInspectable *dst, tt::IInspectable *prof, tt::IInspectable **op) override
@@ -14862,8 +14859,18 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
     std::vector<tt::IInspectable *> retired_;
     ~ConstraintVectorImpl()
     {
-        for (auto *p : items_) if (p) { tt::AppCall app; p->Release(); }
-        for (auto *p : retired_) if (p) { tt::AppCall app; p->Release(); }
+        if (!tt_unwind_ending) {
+            while (!items_.empty()) {
+                tt::IInspectable *q = items_.back();
+                items_.pop_back();
+                if (q) tt::com_release_safe(q);
+            }
+            while (!retired_.empty()) {
+                tt::IInspectable *q = retired_.back();
+                retired_.pop_back();
+                if (q) tt::com_release_safe(q);
+            }
+        }
         pthread_mutex_destroy(&mu_);
     }
     /* under mu_: true if p was retired (the caller must not release it) */
@@ -14873,11 +14880,13 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
         auto *v = static_cast<std::vector<tt::IInspectable *> *>(p);
         if (!v) return;
         if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(v, drop_drain);
             while (!v->empty()) {
                 tt::IInspectable *q = v->back();
                 v->pop_back();
                 if (q) tt::com_release_safe(q);
             }
+            cont.end();
         }
         delete v;
     }
@@ -14893,16 +14902,7 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
                 if (drain) drain->swap(retired_);
             }
         }
-        if (drain) {
-            tt::UnwindUndo d_undo(drain, drop_drain, false);
-            while (!drain->empty()) {
-                tt::IInspectable *q = drain->back();
-                drain->pop_back();
-                if (q) tt::com_release_safe(q);
-            }
-            d_undo.end();
-            delete drain;
-        }
+        if (drain) drop_drain(drain);
     }
     static void end_read_cb(void *arg)
     {
@@ -14949,7 +14949,22 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            auto *d1 = items_.empty() ? nullptr : new (std::nothrow) std::vector<tt::IInspectable *>();
+            auto *d2 = retired_.empty() ? nullptr : new (std::nothrow) std::vector<tt::IInspectable *>();
+            if (d1) d1->swap(items_);
+            if (d2) d2->swap(retired_);
+            delete this;
+            tt::UnwindUndo u2(d2, drop_drain);
+            drop_drain(d1);
+            u2.end();
+            drop_drain(d2);
+        }
+        return (ULONG)r;
+    }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IVector_SpeechRecConstraint_, &IID_IIterable_SpeechRecConstraint_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IVector", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }

@@ -371,6 +371,23 @@ public:
         if (!tt_probe_poke_copy(ppService, &svc, sizeof(svc))) { svc->Release(); return E_POINTER; }
         return S_OK;
     }
+    static void free_rt_arr(void *p)
+    {
+        if (!p) return;
+        void **a = static_cast<void **>(p);
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(a, free_rt_arr);
+            UINT end = 0;
+            while (a[end]) end++;
+            while (end > 0) {
+                void *obj = a[--end];
+                a[end] = nullptr;
+                tt::com_release_safe(tt_d3d::unk(obj));
+            }
+            cont.end();
+            tt_CoTaskMemFree(a);
+        }
+    }
     HRESULT WINAPI GetCreationParameters(GUID *pDeviceGuid, DXVA2_VideoDesc_ *pVideoDesc,
                                          DXVA2_ConfigPictureDecode_ *pConfig,
                                          void ***pDecoderRenderTargets, UINT *pNumSurfaces) override
@@ -388,19 +405,7 @@ public:
         tt::CallRefs self; AddRef(); self.hold(this);
         void **arr = nullptr;
         UINT n = rts_ ? rts_->count : 0;
-        auto free_arr = [](void *p) {
-            if (!p) return;
-            void **a = static_cast<void **>(p);
-            UINT end = 0;
-            while (a[end]) end++;
-            while (end > 0) {
-                void *obj = a[--end];
-                a[end] = nullptr;
-                tt::com_release_safe(tt_d3d::unk(obj));
-            }
-            tt_CoTaskMemFree(a);
-        };
-        tt::UnwindUndo undo((void *)nullptr, free_arr);
+        tt::UnwindUndo undo((void *)nullptr, free_rt_arr);
         if (pDecoderRenderTargets && n > 0) {
             /* Zero-terminated sentinel (n + 1 slots) so free_arr stops cleanly even when all n slots are populated. */
             size_t n1 = 0, alloc_bytes = 0;
@@ -429,19 +434,8 @@ public:
             if (pDecoderRenderTargets) ok = ok && tt_probe_poke_copy(pDecoderRenderTargets, &arr, sizeof(arr));
         }
         if (!ok) {
-            if (arr) {
-                UINT end = 0;
-                while (arr[end]) end++;
-                while (end > 0) {
-                    void *obj = arr[--end];
-                    arr[end] = nullptr;
-                    tt::com_release_safe(tt_d3d::unk(obj));
-                }
-                undo.end();
-                tt_CoTaskMemFree(arr);
-            } else {
-                undo.end();
-            }
+            undo.end();
+            free_rt_arr(arr);
             return E_POINTER;
         }
         undo.end();

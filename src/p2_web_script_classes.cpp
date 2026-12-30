@@ -826,13 +826,20 @@ struct GuestVarSlice {
     {
         auto *s = static_cast<GuestVarSlice *>(raw);
         if (!s) return;
-        VARIANT *arr = s->p;
-        UINT cnt = s->n;
-        delete s;
-        if (arr) {
-            for (UINT i = 0; i < cnt; i++) { tt::AppCall app; tt_VariantClear(&arr[i]); }
-            tt_heap_free(arr);
+        if (!tt_unwind_ending && s->p) {
+            tt::UnwindUndo cont(s, destroy);
+            while (s->n > 0) {
+                UINT idx = --s->n;
+                VARIANT v = s->p[idx];
+                tt_VariantInit(&s->p[idx]);
+                { tt::AppCall app; tt_VariantClear(&v); }
+            }
+            cont.end();
         }
+        VARIANT *arr = s->p;
+        s->p = nullptr;
+        delete s;
+        if (arr) tt_heap_free(arr);
     }
 };
 
@@ -840,12 +847,36 @@ struct OwnedVarVec {
     std::vector<VARIANT> v;
     static void destroy(void *p)
     {
-        if (!p) return;
         auto *s = static_cast<OwnedVarVec *>(p);
-        for (auto &a : s->v) tt_VariantClear(&a);
+        if (!s) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(s, destroy);
+            while (!s->v.empty()) {
+                VARIANT a = s->v.back();
+                s->v.pop_back();
+                tt_VariantClear(&a);
+            }
+            cont.end();
+        }
         delete s;
     }
 };
+
+static void destroy_var_vec(void *p)
+{
+    auto *v = static_cast<std::vector<VARIANT> *>(p);
+    if (!v) return;
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo cont(v, destroy_var_vec);
+        while (!v->empty()) {
+            VARIANT x = v->back();
+            v->pop_back();
+            { tt::AppCall app; tt_VariantClear(&x); }
+        }
+        cont.end();
+    }
+    delete v;
+}
 static const std::vector<VARIANT> kScriptEmptyArgs;
 
 static inline bool probe_qi_args(const GUID *p, void **out, HRESULT *fail_hr)
@@ -31044,11 +31075,7 @@ public:
         if (!gpn) return E_OUTOFMEMORY;
         auto *rev_args = new (std::nothrow) std::vector<VARIANT>();
         if (!rev_args) return E_OUTOFMEMORY;
-        refs.hold(rev_args, [](void *p) {
-            auto *v = static_cast<std::vector<VARIANT> *>(p);
-            for (auto &x : *v) { tt::AppCall app; tt_VariantClear(&x); }
-            delete v;
-        });
+        refs.hold(rev_args, destroy_var_vec);
         HRESULT hr = script_extract_run_args(sa, *rev_args);
         if (FAILED(hr)) return hr;
         VARIANT *gargs = nullptr;
@@ -32012,15 +32039,16 @@ class ScriptConnPointObj final : public IConnectionPoint_SC_ {
         virtual HRESULT WINAPI Reset() { pos_ = 0; return S_OK; }
         virtual HRESULT WINAPI Clone(void **pp)
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+            if (!tt_probe_out_ptr(pp)) return E_POINTER;
             std::vector<ConnEntry> copy;
-            copy.reserve(items_.size());
+            if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
             for (const auto &e : items_) {
                 if (e.sink) e.sink->grab();
                 copy.push_back(e);
             }
-            *pp = new (std::nothrow) EnumConnsObj(std::move(copy), pos_);
-            if (!*pp) { for (auto &e : copy) if (e.sink) e.sink->drop(); return E_OUTOFMEMORY; }
+            auto *obj = new (std::nothrow) EnumConnsObj(std::move(copy), pos_);
+            if (!obj) { for (auto &e : copy) if (e.sink) e.sink->drop(); return E_OUTOFMEMORY; }
+            if (!p2s_poke(pp, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
             return S_OK;
         }
     };

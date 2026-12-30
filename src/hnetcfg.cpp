@@ -904,6 +904,15 @@ static constexpr tt::DispMember kIUPnPNAT[] = {
         return tt::disp_invoke({ k##I, std::size(k##I) }, static_cast<I *>(this), id, lcid, flags, dp, res, ei, ae);         \
     }
 
+template <class I, class T>
+static inline HRESULT hnet_poke_new(I **out, T *obj)
+{
+    if (!obj) return E_OUTOFMEMORY;
+    I *iface = obj;
+    if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { obj->Release(); return E_POINTER; }
+    return S_OK;
+}
+
 /* ---- snapshot IEnumVARIANT over IDispatch* items ---- */
 class DispatchEnum final : public tt::Com<DispatchEnum, IEnumVARIANT> {
     std::vector<IDispatch *> items_;
@@ -943,11 +952,19 @@ public:
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumVARIANT **out) override
     {
-        if (!tt_probe_write_obj(out)) return E_POINTER;
-        *out = new (std::nothrow) DispatchEnum(items_, pos_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        return hnet_poke_new(out, new (std::nothrow) DispatchEnum(items_, pos_));
     }
 };
+
+static inline HRESULT hnet_poke_enum(IUnknown **out, std::vector<IDispatch *> &items)
+{
+    auto *en = new (std::nothrow) DispatchEnum(std::move(items));
+    if (!en) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
+    IUnknown *iface = en;
+    if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { en->Release(); return E_POINTER; }
+    return S_OK;
+}
 
 /* ---- Data records stored in prefix state ---- */
 struct RuleData {
@@ -2153,8 +2170,7 @@ public:
     }
     HRESULT WINAPI Item(BSTR name, INetFwRule **rule) override
     {
-        if (!tt_probe_write_obj(rule)) return E_POINTER;
-        *rule = nullptr;
+        if (!tt_probe_out_ptr((void **)rule)) return E_POINTER;
         std::u16string target;
         if (!name || !read_bstr_u16(name, target) || target.empty()) return E_INVALIDARG;
         FwState &st = fw_state();
@@ -2168,13 +2184,11 @@ public:
             }
         }
         if (!found) return HR_FILE_NOT_FOUND;
-        *rule = new (std::nothrow) FwRule(std::move(snap), true, is_restriction_);
-        return *rule ? S_OK : E_OUTOFMEMORY;
+        return hnet_poke_new(rule, new (std::nothrow) FwRule(std::move(snap), true, is_restriction_));
     }
     HRESULT WINAPI get__NewEnum(IUnknown **newEnum) override
     {
-        if (!tt_probe_write_obj(newEnum)) return E_POINTER;
-        *newEnum = nullptr;
+        if (!tt_probe_out_ptr((void **)newEnum)) return E_POINTER;
         FwState &st = fw_state();
         st.ensure_loaded();
         std::vector<RuleData> snap = locked(st.lock, [&] { return vec_locked(st); });
@@ -2185,9 +2199,7 @@ public:
             if (!o) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
             items.push_back(o);
         }
-        *newEnum = new (std::nothrow) DispatchEnum(std::move(items));
-        if (!*newEnum) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
-        return S_OK;
+        return hnet_poke_enum(newEnum, items);
     }
 };
 
@@ -2239,10 +2251,9 @@ public:
     }
     HRESULT WINAPI get_Rules(INetFwRules **rules) override
     {
-        if (!tt_probe_write_obj(rules)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)rules)) return E_POINTER;
         rules_->AddRef();
-        *rules = rules_.get();
-        return S_OK;
+        return hnet_poke_new(rules, rules_.get());
     }
 };
 
@@ -2363,21 +2374,18 @@ public:
     }
     HRESULT WINAPI get_Rules(INetFwRules **rules) override
     {
-        if (!tt_probe_write_obj(rules)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)rules)) return E_POINTER;
         rules_->AddRef();
-        *rules = rules_.get();
-        return S_OK;
+        return hnet_poke_new(rules, rules_.get());
     }
     HRESULT WINAPI get_ServiceRestriction(INetFwServiceRestriction **out) override
     {
-        if (!tt_probe_write_obj(out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         FwRules *r = new (std::nothrow) FwRules(true);
         if (!r) return E_OUTOFMEMORY;
         auto *sr = new (std::nothrow) FwServiceRestriction(r);
         if (!sr) { r->Release(); return E_OUTOFMEMORY; }
-        *out = sr;
-        return S_OK;
+        return hnet_poke_new(out, sr);
     }
     HRESULT WINAPI EnableRuleGroup(LONG bitmask, BSTR group, VARIANT_BOOL enable) override
     {
@@ -2611,8 +2619,7 @@ public:
     }
     HRESULT WINAPI Item(LONG portNumber, NET_FW_IP_PROTOCOL proto, INetFwOpenPort **openPort) override
     {
-        if (!tt_probe_write_obj(openPort)) return E_POINTER;
-        *openPort = nullptr;
+        if (!tt_probe_out_ptr((void **)openPort)) return E_POINTER;
         if (portNumber <= 0 || portNumber > 65535) return E_INVALIDARG;
         if (proto != NET_FW_IP_PROTOCOL_TCP && proto != NET_FW_IP_PROTOCOL_UDP) return E_INVALIDARG;
         FwState &st = fw_state();
@@ -2624,13 +2631,11 @@ public:
             return false;
         });
         if (!found) return HR_FILE_NOT_FOUND;
-        *openPort = new (std::nothrow) FwOpenPort(std::move(snap));
-        return *openPort ? S_OK : E_OUTOFMEMORY;
+        return hnet_poke_new(openPort, new (std::nothrow) FwOpenPort(std::move(snap)));
     }
     HRESULT WINAPI get__NewEnum(IUnknown **newEnum) override
     {
-        if (!tt_probe_write_obj(newEnum)) return E_POINTER;
-        *newEnum = nullptr;
+        if (!tt_probe_out_ptr((void **)newEnum)) return E_POINTER;
         FwState &st = fw_state();
         st.ensure_loaded();
         std::vector<OpenPortData> snap = locked(st.lock, [&] { return vec_locked(st); });
@@ -2641,9 +2646,7 @@ public:
             if (!o) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
             items.push_back(o);
         }
-        *newEnum = new (std::nothrow) DispatchEnum(std::move(items));
-        if (!*newEnum) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
-        return S_OK;
+        return hnet_poke_enum(newEnum, items);
     }
 };
 
@@ -2787,8 +2790,7 @@ public:
     }
     HRESULT WINAPI Item(BSTR imageFileName, INetFwAuthorizedApplication **app) override
     {
-        if (!tt_probe_write_obj(app)) return E_POINTER;
-        *app = nullptr;
+        if (!tt_probe_out_ptr((void **)app)) return E_POINTER;
         std::u16string raw;
         if (!imageFileName || !read_bstr_u16(imageFileName, raw) || raw.empty()) return E_INVALIDARG;
         std::u16string norm = normalize_image_path(raw);
@@ -2801,13 +2803,11 @@ public:
             return false;
         });
         if (!found) return HR_FILE_NOT_FOUND;
-        *app = new (std::nothrow) FwAuthApp(std::move(snap));
-        return *app ? S_OK : E_OUTOFMEMORY;
+        return hnet_poke_new(app, new (std::nothrow) FwAuthApp(std::move(snap)));
     }
     HRESULT WINAPI get__NewEnum(IUnknown **newEnum) override
     {
-        if (!tt_probe_write_obj(newEnum)) return E_POINTER;
-        *newEnum = nullptr;
+        if (!tt_probe_out_ptr((void **)newEnum)) return E_POINTER;
         FwState &st = fw_state();
         st.ensure_loaded();
         std::vector<AuthAppData> snap = locked(st.lock, [&] { return st.profiles[prof_idx_].auth_apps; });
@@ -2818,9 +2818,7 @@ public:
             if (!o) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
             items.push_back(o);
         }
-        *newEnum = new (std::nothrow) DispatchEnum(std::move(items));
-        if (!*newEnum) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
-        return S_OK;
+        return hnet_poke_enum(newEnum, items);
     }
 };
 
@@ -3027,9 +3025,8 @@ public:
     }
     HRESULT WINAPI get_GloballyOpenPorts(INetFwOpenPorts **out) override
     {
-        if (!tt_probe_write_obj(out)) return E_POINTER;
-        *out = new (std::nothrow) FwOpenPorts(prof_idx_, svc_idx_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        return hnet_poke_new(out, new (std::nothrow) FwOpenPorts(prof_idx_, svc_idx_));
     }
 };
 
@@ -3043,25 +3040,20 @@ public:
     HRESULT WINAPI get_Count(LONG *count) override { if (!tt_probe_write_obj(count)) return E_POINTER; *count = 3; return S_OK; }
     HRESULT WINAPI Item(NET_FW_SERVICE_TYPE svcType, INetFwService **service) override
     {
-        if (!tt_probe_write_obj(service)) return E_POINTER;
-        *service = nullptr;
+        if (!tt_probe_out_ptr((void **)service)) return E_POINTER;
         if (svcType < NET_FW_SERVICE_FILE_AND_PRINT || svcType > NET_FW_SERVICE_REMOTE_DESKTOP) return HR_FILE_NOT_FOUND;
-        *service = new (std::nothrow) FwService(prof_idx_, (int)svcType);
-        return *service ? S_OK : E_OUTOFMEMORY;
+        return hnet_poke_new(service, new (std::nothrow) FwService(prof_idx_, (int)svcType));
     }
     HRESULT WINAPI get__NewEnum(IUnknown **newEnum) override
     {
-        if (!tt_probe_write_obj(newEnum)) return E_POINTER;
-        *newEnum = nullptr;
+        if (!tt_probe_out_ptr((void **)newEnum)) return E_POINTER;
         std::vector<IDispatch *> items;
         for (int i = 0; i < 3; i++) {
             auto *o = new (std::nothrow) FwService(prof_idx_, i);
             if (!o) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
             items.push_back(o);
         }
-        *newEnum = new (std::nothrow) DispatchEnum(std::move(items));
-        if (!*newEnum) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
-        return S_OK;
+        return hnet_poke_enum(newEnum, items);
     }
 };
 
@@ -3110,33 +3102,28 @@ public:
     }
     HRESULT WINAPI get_RemoteAdminSettings(INetFwRemoteAdminSettings **out) override
     {
-        if (!tt_probe_write_obj(out)) return E_POINTER;
-        *out = new (std::nothrow) FwRemoteAdminSettings(prof_idx_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        return hnet_poke_new(out, new (std::nothrow) FwRemoteAdminSettings(prof_idx_));
     }
     HRESULT WINAPI get_IcmpSettings(INetFwIcmpSettings **out) override
     {
-        if (!tt_probe_write_obj(out)) return E_POINTER;
-        *out = new (std::nothrow) FwIcmpSettings(prof_idx_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        return hnet_poke_new(out, new (std::nothrow) FwIcmpSettings(prof_idx_));
     }
     HRESULT WINAPI get_GloballyOpenPorts(INetFwOpenPorts **out) override
     {
-        if (!tt_probe_write_obj(out)) return E_POINTER;
-        *out = new (std::nothrow) FwOpenPorts(prof_idx_, -1);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        return hnet_poke_new(out, new (std::nothrow) FwOpenPorts(prof_idx_, -1));
     }
     HRESULT WINAPI get_Services(INetFwServices **out) override
     {
-        if (!tt_probe_write_obj(out)) return E_POINTER;
-        *out = new (std::nothrow) FwServices(prof_idx_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        return hnet_poke_new(out, new (std::nothrow) FwServices(prof_idx_));
     }
     HRESULT WINAPI get_AuthorizedApplications(INetFwAuthorizedApplications **out) override
     {
-        if (!tt_probe_write_obj(out)) return E_POINTER;
-        *out = new (std::nothrow) FwAuthApps(prof_idx_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        return hnet_poke_new(out, new (std::nothrow) FwAuthApps(prof_idx_));
     }
 };
 
@@ -3147,19 +3134,16 @@ public:
 
     HRESULT WINAPI get_CurrentProfile(INetFwProfile **profile) override
     {
-        if (!tt_probe_write_obj(profile)) return E_POINTER;
-        *profile = new (std::nothrow) FwProfile(1, NET_FW_PROFILE_STANDARD);
-        return *profile ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_out_ptr((void **)profile)) return E_POINTER;
+        return hnet_poke_new(profile, new (std::nothrow) FwProfile(1, NET_FW_PROFILE_STANDARD));
     }
     HRESULT WINAPI GetProfileByType(NET_FW_PROFILE_TYPE pt, INetFwProfile **profile) override
     {
-        if (!tt_probe_write_obj(profile)) return E_POINTER;
-        *profile = nullptr;
+        if (!tt_probe_out_ptr((void **)profile)) return E_POINTER;
         int idx = profile1_to_idx(pt);
         if (idx < 0) return E_INVALIDARG;
         NET_FW_PROFILE_TYPE actual = (pt == NET_FW_PROFILE_CURRENT) ? NET_FW_PROFILE_STANDARD : pt;
-        *profile = new (std::nothrow) FwProfile(idx, actual);
-        return *profile ? S_OK : E_OUTOFMEMORY;
+        return hnet_poke_new(profile, new (std::nothrow) FwProfile(idx, actual));
     }
 };
 
@@ -3191,9 +3175,8 @@ public:
 
     HRESULT WINAPI get_LocalPolicy(INetFwPolicy **localPolicy) override
     {
-        if (!tt_probe_write_obj(localPolicy)) return E_POINTER;
-        *localPolicy = new (std::nothrow) FwPolicy();
-        return *localPolicy ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_out_ptr((void **)localPolicy)) return E_POINTER;
+        return hnet_poke_new(localPolicy, new (std::nothrow) FwPolicy());
     }
     HRESULT WINAPI get_CurrentProfileType(NET_FW_PROFILE_TYPE *profileType) override
     {
@@ -3359,8 +3342,7 @@ public:
     }
     HRESULT WINAPI Register(INetFwProduct *product, IUnknown **registration) override
     {
-        if (!tt_probe_write_obj(registration)) return E_POINTER;
-        *registration = nullptr;
+        if (!tt_probe_out_ptr((void **)registration)) return E_POINTER;
         if (!product) return E_POINTER;
         if (!tt_probe_com_slots(product, { 7, 9 })) return E_INVALIDARG;
         FwUnwindBox<ProductEntry> entry_box;
@@ -3398,17 +3380,11 @@ public:
             tt::ScopedLock g(st.lock);
             st.products.push_back(std::move(entry));
         }
-        IUnknown *out_reg = reg;
-        if (!tt_poke_copy(registration, &out_reg, sizeof out_reg)) {
-            reg->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return hnet_poke_new(registration, reg);
     }
     HRESULT WINAPI Item(LONG index, INetFwProduct **product) override
     {
-        if (!tt_probe_write_obj(product)) return E_POINTER;
-        *product = nullptr;
+        if (!tt_probe_out_ptr((void **)product)) return E_POINTER;
         FwState &st = fw_state();
         ProductEntry snap;
         bool found = locked(st.lock, [&] {
@@ -3421,13 +3397,11 @@ public:
             return true;
         });
         if (!found) return E_INVALIDARG;
-        *product = new (std::nothrow) FwProduct(std::move(snap));
-        return *product ? S_OK : E_OUTOFMEMORY;
+        return hnet_poke_new(product, new (std::nothrow) FwProduct(std::move(snap)));
     }
     HRESULT WINAPI get__NewEnum(IUnknown **newEnum) override
     {
-        if (!tt_probe_write_obj(newEnum)) return E_POINTER;
-        *newEnum = nullptr;
+        if (!tt_probe_out_ptr((void **)newEnum)) return E_POINTER;
         FwState &st = fw_state();
         std::vector<ProductEntry> snap = locked(st.lock, [&] { return st.products; });
         std::vector<IDispatch *> items;
@@ -3437,9 +3411,7 @@ public:
             if (!o) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
             items.push_back(o);
         }
-        *newEnum = new (std::nothrow) DispatchEnum(std::move(items));
-        if (!*newEnum) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
-        return S_OK;
+        return hnet_poke_enum(newEnum, items);
     }
 };
 
@@ -3602,7 +3574,6 @@ public:
     HRESULT WINAPI get__NewEnum(IUnknown **value) override
     {
         if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
-        *value = nullptr;
         std::vector<StaticPortMappingData> snap = enumerate_live();
         std::vector<IDispatch *> items;
         for (const auto &e : snap) {
@@ -3610,14 +3581,11 @@ public:
             if (!o) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
             items.push_back(o);
         }
-        *value = new (std::nothrow) DispatchEnum(std::move(items));
-        if (!*value) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
-        return S_OK;
+        return hnet_poke_enum(value, items);
     }
     HRESULT WINAPI get_Item(LONG port, BSTR protocol, IStaticPortMapping **mapping) override
     {
         if (!tt_probe_out_ptr((void **)mapping)) return E_POINTER;
-        *mapping = nullptr;
         std::u16string proto;
         if (port < 0 || port > 65535 || !probe_valid_proto(protocol, proto)) return E_INVALIDARG;
         StaticPortMappingData snap;
@@ -3634,8 +3602,7 @@ public:
             });
             if (!found) return HR_FILE_NOT_FOUND;
         }
-        *mapping = new (std::nothrow) StaticPortMapping(snap, igd_);
-        return *mapping ? S_OK : E_OUTOFMEMORY;
+        return hnet_poke_new(mapping, new (std::nothrow) StaticPortMapping(snap, igd_));
     }
     HRESULT WINAPI get_Count(LONG *value) override
     {
@@ -3660,7 +3627,6 @@ public:
                        VARIANT_BOOL enabled, BSTR description, IStaticPortMapping **mapping) override
     {
         if (!tt_probe_out_ptr((void **)mapping)) return E_POINTER;
-        *mapping = nullptr;
         std::u16string proto;
         OptStr cl_s, desc_s;
         if (external <= 0 || external > 65535 || internal <= 0 || internal > 65535 ||
@@ -3692,8 +3658,7 @@ public:
             }
             if (!replaced) entries_.push_back(d);
         }
-        *mapping = m;
-        return S_OK;
+        return hnet_poke_new(mapping, m);
     }
 };
 
@@ -3759,11 +3724,9 @@ public:
     HRESULT WINAPI get_StaticPortMappingCollection(IStaticPortMappingCollection **collection) override
     {
         if (!tt_probe_out_ptr((void **)collection)) return E_POINTER;
-        *collection = nullptr;
         if (IStaticPortMappingCollection *cur = static_coll_.load(std::memory_order_acquire)) {
             cur->AddRef();
-            *collection = cur;
-            return S_OK;
+            return hnet_poke_new(collection, cur);
         }
         tt_upnp_igd igd;
         if (!tt_upnp_igd_discover(igd)) return S_OK;
@@ -3773,26 +3736,23 @@ public:
         if (!static_coll_.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
             fresh->Release();
             expected->AddRef();
-            *collection = expected;
-            return S_OK;
+            return hnet_poke_new(collection, expected);
         }
         fresh->AddRef();
-        *collection = fresh;
-        return S_OK;
+        return hnet_poke_new(collection, fresh);
     }
     HRESULT WINAPI get_DynamicPortMappingCollection(IDynamicPortMappingCollection **collection) override
     {
         if (!tt_probe_out_ptr((void **)collection)) return E_POINTER;
         IDynamicPortMappingCollection *cur = dyn_coll_.load(std::memory_order_acquire);
-        if (cur) cur->AddRef();
-        *collection = cur;
-        return S_OK;
+        if (!cur) return S_OK;
+        cur->AddRef();
+        return hnet_poke_new(collection, cur);
     }
     HRESULT WINAPI get_NATEventManager(INATEventManager **manager) override
     {
         if (!tt_probe_out_ptr((void **)manager)) return E_POINTER;
-        *manager = new (std::nothrow) NATEventManager();
-        return *manager ? S_OK : E_OUTOFMEMORY;
+        return hnet_poke_new(manager, new (std::nothrow) NATEventManager());
     }
 };
 

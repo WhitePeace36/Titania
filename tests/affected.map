@@ -22851,3 +22851,14 @@ src/wininet.cpp                       ^test_h46_p1_oom01_02_04_05_1440\b
 src/mfbuffer.cpp                      ^test_h46_p1_oom01_02_04_05_1440\b
 src/comctl32.cpp                      ^test_h46_p1_oom01_02_04_05_1440\b
 tests/test_h46_p1_oom01_02_04_05_1440.c ^test_h46_p1_oom01_02_04_05_1440\b
+
+# test_h47_p1_com02_03_06_08_1440: Hunt 47 P1/P0 H47-COM-02/03/06/08 + H47-AV-01
+src/winrt_classes_ext.cpp             ^test_h47_p1_com02_03_06_08_1440\b
+src/oleaut32_typelib.cpp              ^test_h47_p1_com02_03_06_08_1440\b
+src/dxva2.cpp                         ^test_h47_p1_com02_03_06_08_1440\b
+src/p2_web_script_classes.cpp         ^test_h47_p1_com02_03_06_08_1440\b
+src/urlmon.cpp                        ^test_h47_p1_com02_03_06_08_1440\b
+src/p4_tail_w4.cpp                    ^test_h47_p1_com02_03_06_08_1440\b
+src/p2_web_ifaces.cpp                 ^test_h47_p1_com02_03_06_08_1440\b
+src/hnetcfg.cpp                       ^test_h47_p1_com02_03_06_08_1440\b
+tests/test_h47_p1_com02_03_06_08_1440.c ^test_h47_p1_com02_03_06_08_1440\b

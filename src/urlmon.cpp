@@ -14920,6 +14920,33 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
         return tt_co_wcsdup_alloc((const WCHAR *)tmp.c_str());
     }
 
+    static void free_stub_bi(void *p)
+    {
+        auto *b = static_cast<BINDINFO_ *>(p);
+        if (!b) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(b, free_stub_bi);
+            if (b->szExtraInfo) {
+                WCHAR *s = b->szExtraInfo;
+                b->szExtraInfo = nullptr;
+                tt_CoTaskMemFree(s);
+            }
+            if (b->szCustomVerb) {
+                WCHAR *s = b->szCustomVerb;
+                b->szCustomVerb = nullptr;
+                tt_CoTaskMemFree(s);
+            }
+            if (b->stgmedData.tymed != TYMED_NULL_) {
+                STGMEDIUM_ med = b->stgmedData;
+                b->stgmedData = {};
+                if (auto rsm = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium"))
+                    rsm(&med);
+            }
+            cont.end();
+        }
+        tt_heap_free(b);
+    }
+
     HRESULT call_get_bind_info(bool is_ex, DWORD *grfBINDF, BINDINFO_ *pbindinfo, DWORD *grfBINDF2, DWORD *pdwReserved)
     {
         if (!grfBINDF || !pbindinfo || !tt_mem_writable(grfBINDF, sizeof(DWORD))) return E_INVALIDARG_;
@@ -14941,17 +14968,7 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
         refs.hold(this);
         auto *stub_bi = static_cast<BINDINFO_ *>(tt_heap_alloc(sizeof(BINDINFO_), true));
         if (!stub_bi) return E_OUTOFMEMORY_;
-        refs.hold(stub_bi, [](void *p) {
-            auto *b = static_cast<BINDINFO_ *>(p);
-            STGMEDIUM_ med = b->stgmedData;
-            if (b->szExtraInfo) tt_CoTaskMemFree(b->szExtraInfo);
-            if (b->szCustomVerb) tt_CoTaskMemFree(b->szCustomVerb);
-            tt_heap_free(b);
-            if (med.tymed != TYMED_NULL_) {
-                if (auto rsm = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium"))
-                    rsm(&med);
-            }
-        });
+        refs.hold(stub_bi, free_stub_bi);
         stub_bi->cbSize = sizeof(BINDINFO_);
         stub_bi->szExtraInfo  = has_extra ? dup_co_wstr_safe(orig.szExtraInfo) : nullptr;
         stub_bi->grfBindInfoF = orig.grfBindInfoF;
