@@ -792,20 +792,20 @@ static void test_ktm_and_txf_handles(void)
         CHECK(fnGetTMId(hTM, &tm_id), "GetTransactionManagerId");
         CHECK(fnNtRecTM(hTM) == 0, "NtRecoverTransactionManager");
 
-        HANDLE hTM2 = fnOpenTM(logname, 0x001F003Fu, 0);
+        HANDLE hTM2 = fnOpenTM(logname, 0x000F003Fu, 0);
         CHECK(hTM2 != INVALID_HANDLE_VALUE, "OpenTransactionManager by logname");
         if (hTM2 != INVALID_HANDLE_VALUE) CloseHandle(hTM2);
 
-        HANDLE hTM3 = fnOpenTMById(&tm_id, 0x001F003Fu, 0);
+        HANDLE hTM3 = fnOpenTMById(&tm_id, 0x000F003Fu, 0);
         CHECK(hTM3 != INVALID_HANDLE_VALUE, "OpenTransactionManagerById");
         if (hTM3 != INVALID_HANDLE_VALUE) CloseHandle(hTM3);
 
         HANDLE hTM4 = NULL;
         US_T us_log = { (USHORT)(wcslen(logname) * 2), (USHORT)((wcslen(logname) + 1) * 2), logname };
-        CHECK(fnNtOpenTM(&hTM4, 0x001F003Fu, NULL, &us_log, NULL, 0) == 0 && hTM4, "NtOpenTransactionManager by logname");
+        CHECK(fnNtOpenTM(&hTM4, 0x000F003Fu, NULL, &us_log, NULL, 0) == 0 && hTM4, "NtOpenTransactionManager by logname");
         if (hTM4) CloseHandle(hTM4);
         hTM4 = NULL;
-        CHECK(fnNtOpenTM(&hTM4, 0x001F003Fu, NULL, NULL, &tm_id, 0) == 0 && hTM4, "NtOpenTransactionManager by GUID");
+        CHECK(fnNtOpenTM(&hTM4, 0x000F003Fu, NULL, NULL, &tm_id, 0) == 0 && hTM4, "NtOpenTransactionManager by GUID");
         if (hTM4) CloseHandle(hTM4);
 
         GUID rm_id = { 0x17170001, 0x1440, 0x4000, { 0x80, 1, 2, 3, 4, 5, 6, 7 } };
@@ -833,11 +833,11 @@ static void test_ktm_and_txf_handles(void)
         CHECK(hEn != INVALID_HANDLE_VALUE, "CreateEnlistment");
         GUID en_id = {0};
         CHECK(fnGetEnId(hEn, &en_id), "GetEnlistmentId");
-        HANDLE hEn2 = fnOpenEn(0x001F001Fu, hRM, &en_id);
+        HANDLE hEn2 = fnOpenEn(0x000F001Fu, hRM, &en_id);
         CHECK(hEn2 != INVALID_HANDLE_VALUE, "OpenEnlistment");
         if (hEn2 != INVALID_HANDLE_VALUE) CloseHandle(hEn2);
         HANDLE hEn3 = NULL;
-        CHECK(fnNtOpenEn(&hEn3, 0x001F001Fu, hRM, &en_id, NULL) == 0 && hEn3, "NtOpenEnlistment by GUID");
+        CHECK(fnNtOpenEn(&hEn3, 0x000F001Fu, hRM, &en_id, NULL) == 0 && hEn3, "NtOpenEnlistment by GUID");
         if (hEn3) CloseHandle(hEn3);
 
         /* Close all and verify none can be reopened */
@@ -847,8 +847,8 @@ static void test_ktm_and_txf_handles(void)
         CloseHandle(hTM);
 
         CHECK(fnOpenTx(0x001F003Fu, &tx_id) == INVALID_HANDLE_VALUE, "closed tx cannot reopen");
-        CHECK(fnOpenTMById(&tm_id, 0x001F003Fu, 0) == INVALID_HANDLE_VALUE, "closed tm cannot reopen by id");
-        CHECK(fnOpenTM(logname, 0x001F003Fu, 0) == INVALID_HANDLE_VALUE, "closed tm cannot reopen by log");
+        CHECK(fnOpenTMById(&tm_id, 0x000F003Fu, 0) == INVALID_HANDLE_VALUE, "closed tm cannot reopen by id");
+        CHECK(fnOpenTM(logname, 0x000F003Fu, 0) == INVALID_HANDLE_VALUE, "closed tm cannot reopen by log");
     }
 
     /* 2. Named KTM object create (OBJ_OPENIF collision & clean close) */
@@ -857,20 +857,20 @@ static void test_ktm_and_txf_handles(void)
         US_T us_nm = { (USHORT)(wcslen(tm_nm) * 2), (USHORT)((wcslen(tm_nm) + 1) * 2), tm_nm };
         OA_T oa = { sizeof(oa), NULL, &us_nm, 0x40 /* OBJ_CASE_INSENSITIVE */, NULL, NULL };
         HANDLE h1 = NULL, h2 = NULL;
-        CHECK(fnNtCreateTM(&h1, 0x001F003Fu, &oa, NULL, 1 /* VOLATILE */, 0) == 0 && h1, "NtCreateTransactionManager named");
+        CHECK(fnNtCreateTM(&h1, 0x000F003Fu, &oa, NULL, 1 /* VOLATILE */, 0) == 0 && h1, "NtCreateTransactionManager named");
         oa.Attributes = 0x40 | 0x80 /* OBJ_OPENIF */;
-        LONG st_ex = fnNtCreateTM(&h2, 0x001F003Fu, &oa, NULL, 1, 0);
+        LONG st_ex = fnNtCreateTM(&h2, 0x000F003Fu, &oa, NULL, 1, 0);
         CHECK(st_ex == 0x40000000 /* STATUS_OBJECT_NAME_EXISTS */ && h2, "NtCreateTransactionManager OBJ_OPENIF st=0x%lx", (unsigned long)st_ex);
         if (h2) CloseHandle(h2);
         if (h1) CloseHandle(h1);
         h2 = NULL;
-        CHECK(fnNtOpenTM(&h2, 0x001F003Fu, &oa, NULL, NULL, 0) != 0, "named TM evicted after last close");
+        CHECK(fnNtOpenTM(&h2, 0x000F003Fu, &oa, NULL, NULL, 0) != 0, "named TM evicted after last close");
     }
 
     /* 3. SIB-H17HR-2 KTM RM close vs open resurrection race */
     {
         HANDLE hTM = NULL;
-        CHECK(fnNtCreateTM(&hTM, 0x001F003Fu, NULL, NULL, 1 /* VOLATILE */, 0) == 0 && hTM, "race TM");
+        CHECK(fnNtCreateTM(&hTM, 0x000F003Fu, NULL, NULL, 1 /* VOLATILE */, 0) == 0 && hTM, "race TM");
         fnNtRecTM(hTM);
 
         KtmRaceCtx rc;

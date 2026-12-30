@@ -448,7 +448,7 @@ static void part_audio_samples(void)
     CHECK(hr == S_OK, "ReceiveConnection %#lx", hr);
     IPin_QueryInterface(in, &IID_IMemInputPin, (void **)&mem);
     IBaseFilter_Run(f, 0);
-    RAISES(IMemInputPin_Receive(mem, &s.s));
+    CHECK((hr = IMemInputPin_Receive(mem, &s.s)) == S_OK, "bad sample buffer %#lx", hr);
     THROUGH(stop_filter, f);
     IBaseFilter_Run(f, 0);
     s.raise_pointer = TRUE;
@@ -654,7 +654,7 @@ static void part_async_reader(void)
     out = first_pin(f);
     IPin_QueryInterface(out, &IID_IAsyncReader, (void **)&r);
     CHECK(r != NULL, "no IAsyncReader");
-    RAISES(IAsyncReader_Length(r, &len, BAD(LONGLONG)));
+    CHECK(IAsyncReader_Length(r, &len, BAD(LONGLONG)) == E_POINTER, "bad pointer");
     THROUGH(reader_length, r);
     IAsyncReader_Release(r);
     IPin_Release(out);

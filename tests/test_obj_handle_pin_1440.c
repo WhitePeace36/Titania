@@ -146,9 +146,9 @@ static DWORD WINAPI tm_tx_opener_thread(void *arg)
         GUID tmg = c->tm_guids[ts];
         HANDLE hm = NULL;
         if ((flip & 1) == 0) {
-            if (c->fnNtOpenTM(&hm, 0x001F003Fu, NULL, NULL, &tmg, 0) != 0) hm = NULL;
+            if (c->fnNtOpenTM(&hm, 0x000F003Fu, NULL, NULL, &tmg, 0) != 0) hm = NULL;
         } else {
-            hm = c->fnOpenTMById(&tmg, 0x001F003Fu, 0);
+            hm = c->fnOpenTMById(&tmg, 0x000F003Fu, 0);
             if (hm == INVALID_HANDLE_VALUE) hm = NULL;
         }
         if (hm) {
@@ -223,7 +223,7 @@ static void run_ktm_rm_race(HMODULE nt, HMODULE ktm)
     if (!fnNtCreateTM || !fnNtOpenRM || !fnOpenRM) return;
 
     HANDLE hTM = NULL;
-    CHECK(fnNtCreateTM(&hTM, 0x001F003Fu, NULL, NULL, 1 /* VOLATILE */, 0) == 0 && hTM, "create RM race TM");
+    CHECK(fnNtCreateTM(&hTM, 0x000F003Fu, NULL, NULL, 1 /* VOLATILE */, 0) == 0 && hTM, "create RM race TM");
     if (!hTM) return;
     fnNtRecTM(hTM);
 
@@ -304,7 +304,7 @@ static void run_ktm_tm_tx_race(HMODULE nt, HMODULE ktm)
         int next = (int)((ctx.tm_slot + 1) & 1);
         HANDLE hTM = NULL;
         GUID tm_id = {0};
-        if (fnNtCreateTM(&hTM, 0x001F003Fu, NULL, NULL, 1 /* VOLATILE */, 0) == 0 && hTM) {
+        if (fnNtCreateTM(&hTM, 0x000F003Fu, NULL, NULL, 1 /* VOLATILE */, 0) == 0 && hTM) {
             if (fnGetTMId(hTM, &tm_id)) {
                 ctx.tm_guids[next] = tm_id;
                 InterlockedExchange(&ctx.tm_slot, next);

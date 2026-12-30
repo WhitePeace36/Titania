@@ -365,7 +365,8 @@ static const GENERIC_MAPPING_ *kobj_mapping_type(int type, int custom_kind)
 {
     static const GENERIC_MAPPING_
         dbg = { 0x20001, 0x20002, 0x120000, 0x1F000F },
-        wcp = { 0x20001, 0x20002, 0x120000, 0x1F0003 },
+        wcp = { 0x20001, 0x20001, 0x20000, 0xF0001 },
+        kmt = { 0x20001, 0x20002, 0x120000, 0x1F0003 },
         wf  = { 0x20004, 0x2002B, 0x120010, 0x1F00FF },
         part = { 0x20001, 0x20002, 0x20000, 0x1F0003 },
         evpair = { 0x20000, 0x20000, 0x20000, 0x1F0000 },
@@ -381,9 +382,9 @@ static const GENERIC_MAPPING_ *kobj_mapping_type(int type, int custom_kind)
     if (type == TT_OBJ_CUSTOM) {
         switch (custom_kind) {
         case 0x4E544442 /* DBG_OBJ_KIND */: return &dbg;
-        case TT_WCP_KIND:
-        case 0x50414354 /* PACT_KIND */:
-        case 0x4B4D5453 /* TT_KMT_NT_KIND */: return &wcp;
+        case TT_WCP_KIND: return &wcp;
+        case 0x50414354 /* PACT_KIND */: return &lpc;
+        case 0x4B4D5453 /* TT_KMT_NT_KIND */: return &kmt;
         case 0x57464143 /* WF_OBJ_KIND */: return &wf;
         case TT_CK_PARTITION:
         case TT_CK_PROC_STATE_CHANGE:
@@ -998,7 +999,8 @@ static DWORD sd_buf_access_check_tok(const std::vector<BYTE> &st, int obj_type, 
     const GENERIC_MAPPING_ *m = kobj_mapping_type(obj_type, custom_kind);
     DWORD valid = m->GenericAll;
     if (obj_type == TT_OBJ_MAPPING || obj_type == TT_OBJ_KEY ||
-        (obj_type == TT_OBJ_CUSTOM && (custom_kind == 'K' || custom_kind == TT_CK_TOOLHELP || custom_kind == TT_CK_PSS_SNAP)))
+        (obj_type == TT_OBJ_CUSTOM && (custom_kind == 'K' || custom_kind == TT_CK_TOOLHELP || custom_kind == TT_CK_PSS_SNAP ||
+                                       custom_kind == TT_CK_KEYED_EVENT || custom_kind == TT_WCP_KIND)))
         valid |= 0x00100000u;
     if (desired & ~0xF31FFFFFu) return ERROR_ACCESS_DENIED;
     DWORD eff = desired & 0x001FFFFFu;

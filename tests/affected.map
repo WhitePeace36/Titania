@@ -23145,3 +23145,7 @@ src/proclist.cpp                      ^test_h46_p1_apc01_05_07_1440\b
 src/proclist.h                        ^test_h46_p1_apc01_05_07_1440\b
 src/crt_locale.cpp                    ^test_h46_p1_apc01_05_07_1440\b
 tests/test_h46_p1_apc01_05_07_1440.c  ^test_h46_p1_apc01_05_07_1440\b
+# test_h47_p1_secobj_tests_1440: KeyedEvent/WaitCompletionPacket ValidAccessMask & GenericAll + KTM masks
+src/security_objects.cpp              ^test_h47_p1_secobj_tests_1440\b
+src/security_sd.cpp                   ^test_h47_p1_secobj_tests_1440\b
+tests/test_h47_p1_secobj_tests_1440.c ^test_h47_p1_secobj_tests_1440\b

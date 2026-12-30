@@ -141,7 +141,7 @@ static void test_ktmw32(void)
     CHECK(pGetTMId(hTM, &tmId), "GetTransactionManagerId");
     CHECK(!pGetTMId(hTM, (GUID *)(uintptr_t)0x10), "GetTransactionManagerId bad ptr");
 
-    HANDLE hTM2 = pOpenTMId(&tmId, 0x001F003F, 0);
+    HANDLE hTM2 = pOpenTMId(&tmId, 0x000F003F, 0);
     CHECK(hTM2 != INVALID_HANDLE_VALUE && hTM2 != NULL, "OpenTransactionManagerById");
     CloseHandle(hTM2);
 
@@ -201,7 +201,7 @@ static void test_ktmw32(void)
     gnrm_t   pGetNot  = (gnrm_t)GetProcAddress(m, "GetNotificationResourceManager");
     gnrma_t  pGetNotA = (gnrma_t)GetProcAddress(m, "GetNotificationResourceManagerAsync");
     CHECK(pRenTM((LPWSTR)L"C:\\ktm_log_468.blf", &tmId), "RenameTransactionManager");
-    HANDLE hTMByName = pOpenTM((LPWSTR)L"C:\\ktm_log_468.blf", 0x001F003F, 0);
+    HANDLE hTMByName = pOpenTM((LPWSTR)L"C:\\ktm_log_468.blf", 0x000F003F, 0);
     CHECK(hTMByName != INVALID_HANDLE_VALUE && hTMByName != NULL, "OpenTransactionManager after rename");
     CloseHandle(hTMByName);
 

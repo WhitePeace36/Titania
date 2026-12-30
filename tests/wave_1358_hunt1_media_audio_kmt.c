@@ -771,9 +771,9 @@ static void test_h1a8_scoped_lock_avs(void)
         if (((PFN_GetDef)vt[4])(en, 0, 0, &dev) == S_OK && dev) {
             void **dvt = *(void ***)dev;
             typedef HRESULT (WINAPI *PFN_GetState)(void *, DWORD *);
-            EXPECT_AV("audio IMMDevice::GetState", ((PFN_GetState)dvt[6])(dev, (DWORD *)g_noaccess));
+            CHECK(((PFN_GetState)dvt[6])(dev, (DWORD *)g_noaccess) == E_POINTER, "audio IMMDevice::GetState(noaccess) -> E_POINTER");
             DWORD st = 0;
-            CHECK(((PFN_GetState)dvt[6])(dev, &st) == S_OK && st != 0, "audio IMMDevice::GetState after AV");
+            CHECK(((PFN_GetState)dvt[6])(dev, &st) == S_OK && st != 0, "audio IMMDevice::GetState after E_POINTER");
 
             /* ChannelVolume::SetAllVolumes must reject wrong count BEFORE reading v[0..n-1] near guard page */
             static const GUID IID_IASM_t = { 0xBFA971F1, 0x4D5E, 0x40BB, { 0x93, 0x5E, 0x96, 0x70, 0x39, 0xBF, 0xBE, 0xE4 } };

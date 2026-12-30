@@ -288,7 +288,7 @@ static DWORD WINAPI heap_realloc_worker(LPVOID arg)
     for (int i = 0; i < 300; i++) {
         SIZE_T sz = (i & 1) ? 4096u : 32u;
         HGLOBAL r = GlobalReAlloc(h, sz, GMEM_MOVEABLE | GMEM_ZEROINIT);
-        if (!r) InterlockedIncrement(&g_fails);
+        CHECK(r != NULL, "GlobalReAlloc idx=%d i=%d sz=%u gle=%lu", idx, i, (unsigned)sz, GetLastError());
     }
     return 0;
 }
@@ -301,7 +301,7 @@ static DWORD WINAPI heap_lock_worker(LPVOID arg)
         void *p = GlobalLock(h);
         if (p) {
             SIZE_T sz = GlobalSize(h);
-            if (sz != 32u && sz != 4096u) InterlockedIncrement(&g_fails);
+            CHECK(sz == 32u || sz == 4096u, "GlobalSize idx=%d sz=%u gle=%lu", idx, (unsigned)sz, GetLastError());
             GlobalUnlock(h);
         }
     }
@@ -355,7 +355,7 @@ static DWORD WINAPI marshal_mta_worker(LPVOID p)
         }
         proxy->lpVtbl->Release(proxy);
     } else {
-        InterlockedIncrement(&g_fails);
+        CHECK(SUCCEEDED(hr) && proxy != NULL, "CoGetInterfaceAndReleaseStream hr=%#lx proxy=%p", (unsigned long)hr, proxy);
     }
     CoUninitialize();
     return 0;
@@ -370,7 +370,7 @@ static int run_lpf9(void)
     }
     /* Zero-waiter fast loop */
     for (int i = 0; i < 200; i++) {
-        HGLOBAL r = GlobalReAlloc(g_handles[0], (i & 1) ? 2048 : 32, GMEM_MOVEABLE);
+        HGLOBAL r = GlobalReAlloc(g_handles[0], (i & 1) ? 32 : 2048, GMEM_MOVEABLE);
         CHECK(r == g_handles[0], "zero-waiter GlobalReAlloc");
     }
     /* Contended loop hitting mem_from_handle_idle -> mem_idle_waiters > 0 -> wake */
