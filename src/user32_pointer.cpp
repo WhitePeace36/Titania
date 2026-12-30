@@ -914,7 +914,7 @@ static WINAPI TT_NOSP BOOL query_single_pointer(UINT32 id, DWORD query_type, voi
     return query_single_pointer_body(id, query_type, out);
 }
 
-static BOOL query_pointer_history(UINT32 id, DWORD query_type, UINT32 *entriesCount, void *out)
+static WINAPI BOOL query_pointer_history(UINT32 id, DWORD query_type, UINT32 *entriesCount, void *out)
 {
     if (!id || !entriesCount) return no_pointer();
     if (!tt_mem_writable(entriesCount, sizeof *entriesCount)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -947,7 +947,7 @@ static BOOL query_pointer_history(UINT32 id, DWORD query_type, UINT32 *entriesCo
     return TRUE;
 }
 
-static BOOL query_pointer_frame(UINT32 id, DWORD query_type, UINT32 *pointerCount, void *out)
+static WINAPI BOOL query_pointer_frame(UINT32 id, DWORD query_type, UINT32 *pointerCount, void *out)
 {
     if (!id || !pointerCount) return no_pointer();
     if (!tt_mem_writable(pointerCount, sizeof *pointerCount)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }

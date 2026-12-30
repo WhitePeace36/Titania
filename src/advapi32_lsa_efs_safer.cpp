@@ -3265,7 +3265,7 @@ static WINAPI LONG tt_LsaConfigureAutoLogonCredentials(const WCHAR *user, const 
     return ST_SUCCESS_;
 }
 
-static LONG lsa_set_user_arso(const void *sid, bool enable)
+static WINAPI LONG lsa_set_user_arso(const void *sid, bool enable)
 {
     SaveLastError save_le;
     std::vector<BYTE> key; LONG st = 0;

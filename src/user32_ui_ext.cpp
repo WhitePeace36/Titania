@@ -82,7 +82,7 @@ std::unordered_map<std::u16string, winsta_user_rec> g_winsta_users;
 uint32_t g_uext_hwnd_live = 0;
 uint32_t g_uext_tid_live = 0;
 
-void uext_sync_hwnd_live_locked()
+WINAPI void uext_sync_hwnd_live_locked()
 {
     uint32_t live = (!g_shell_hooks.empty() || !g_sys_menus.empty() || !g_winnls_enabled.empty() ||
                      !g_delegated_input.empty() || !g_print_redirected.empty() ||
@@ -93,7 +93,7 @@ void uext_sync_hwnd_live_locked()
     __atomic_store_n(&g_uext_hwnd_live, live, __ATOMIC_RELEASE);
 }
 
-void uext_sync_tid_live_locked()
+WINAPI void uext_sync_tid_live_locked()
 {
     uint32_t live = (!g_sys_thread_flags.empty() || !g_msg_queue_size.empty() ||
                      !g_touchpad_threads.empty() || !g_legacy_hooks.empty()) ? 1u : 0u;
@@ -349,7 +349,7 @@ void collect_arrange_kids(HWND parent, UINT wHow, UINT cKids, const HWND *lpKids
     }, (LPARAM)&all);
     for (HWND h : all) take(h);
 }
-bool arrange_target(HWND &parent, const RECT *lpRect, RECT *rc)
+WINAPI bool arrange_target(HWND &parent, const RECT *lpRect, RECT *rc)
 {
     typedef HWND (WINAPI *gdw_t)(void);
     typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
@@ -441,7 +441,7 @@ struct BSMINFO_ {
     struct { DWORD LowPart; LONG HighPart; } luid;
 };
 
-LONG broadcast_sys_msg(DWORD flags, DWORD *lpInfo, UINT msg, WPARAM wp, LPARAM lp, BSMINFO_ *pbsm, bool wide)
+WINAPI LONG broadcast_sys_msg(DWORD flags, DWORD *lpInfo, UINT msg, WPARAM wp, LPARAM lp, BSMINFO_ *pbsm, bool wide)
 {
     if (flags & ~0x000007FFu) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -2173,7 +2173,7 @@ static WINAPI BOOL tt_SetWindowStationUser(HANDLE hwinsta, void *luid, void *psi
 }
 
 namespace {
-HANDLE set_windows_hook_impl(int idHook, void *lpfn, bool wide)
+WINAPI HANDLE set_windows_hook_impl(int idHook, void *lpfn, bool wide)
 {
     typedef HANDLE (WINAPI *swh_t)(int, void *, HINSTANCE, DWORD);
     typedef DWORD (WINAPI *gtid_t)(void);

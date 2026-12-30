@@ -1696,7 +1696,7 @@ static inline void cotask_free(void *p)
     if (p) tt_CoTaskMemFree(p);
 }
 
-static HRESULT ws_cocreate(const GUID &clsid, tt::IUnknown *outer, const GUID *riid, void **ppv)
+static WINAPI HRESULT ws_cocreate(const GUID &clsid, tt::IUnknown *outer, const GUID *riid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
@@ -2330,7 +2330,7 @@ struct StorageItemObj final : IStorageItem_ws {
             { tt::IInspectable *out_op = res; if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; } }
             return S_OK;
         }
-        HRESULT copy_or_move(IStorageFolder_ws *dst, HSTRING newName, int32_t option, bool is_move, tt::IInspectable **op)
+        WINAPI HRESULT copy_or_move(IStorageFolder_ws *dst, HSTRING newName, int32_t option, bool is_move, tt::IInspectable **op)
         {
             if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
             *op = nullptr;
@@ -2521,7 +2521,7 @@ struct StorageItemObj final : IStorageItem_ws {
             nf->Release();
             return ws_publish_com(op, res_op);
         }
-        HRESULT get_child_async(HSTRING name, int want_kind, tt::IInspectable **op)
+        WINAPI HRESULT get_child_async(HSTRING name, int want_kind, tt::IInspectable **op)
         {
             if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
             *op = nullptr;
@@ -2559,7 +2559,7 @@ struct StorageItemObj final : IStorageItem_ws {
             obj->Release();
             return ws_publish_com(op, res_op);
         }
-        HRESULT enum_children_async(int kind, tt::IInspectable **op)
+        WINAPI HRESULT enum_children_async(int kind, tt::IInspectable **op)
         {
             if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
             *op = nullptr;
@@ -3044,7 +3044,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         const WCHAR *buf = tt_hstring_buffer(h, &len);
         return (buf && len) ? std::u16string((const char16_t *)buf, len) : std::u16string();
     }
-    HRESULT get_item_async_impl(HSTRING token, int want_kind, tt::IInspectable **op)
+    WINAPI HRESULT get_item_async_impl(HSTRING token, int want_kind, tt::IInspectable **op)
     {
         if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
         *op = nullptr;
@@ -3690,7 +3690,7 @@ static DWORD *ensure_ws_tls_slot(DWORD *slot)
     return slot;
 }
 
-static HRESULT create_storage_item_from_path_impl(const WCHAR *pszPath, const GUID *riid, void **ppv)
+static WINAPI HRESULT create_storage_item_from_path_impl(const WCHAR *pszPath, const GUID *riid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
@@ -3712,7 +3712,7 @@ static HRESULT create_storage_item_from_path_impl(const WCHAR *pszPath, const GU
     return hr;
 }
 
-static HRESULT create_storage_item_from_shell_item_impl(IShellItem_ws *psi, const GUID *riid, void **ppv)
+static WINAPI HRESULT create_storage_item_from_shell_item_impl(IShellItem_ws *psi, const GUID *riid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;

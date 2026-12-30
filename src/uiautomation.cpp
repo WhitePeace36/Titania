@@ -944,7 +944,7 @@ static inline bool sa_validate_1d(SAFEARRAY *sa, ULONG elem_size, VARTYPE req_vt
     return sa_validate_1d(sa, elem_size, req_vt, require_com_iface, SIZE_MAX, out_count, out_bytes);
 }
 
-HWND get_desktop_hwnd()
+WINAPI HWND get_desktop_hwnd()
 {
     typedef HWND (WINAPI *fn_t)(void);
     static void *s_;
@@ -5156,7 +5156,7 @@ public:
     HRESULT WINAPI get_CurrentAriaRole(BSTR *r) override { return get_bstr_prop(PROP_AriaRole, r); }
     HRESULT WINAPI get_CurrentAriaProperties(BSTR *r) override { return get_bstr_prop(PROP_AriaProperties, r); }
     HRESULT WINAPI get_CurrentIsDataValidForForm(BOOL *r) override { return get_bool_prop(PROP_IsDataValidForForm, r, TRUE); }
-    HRESULT get_elem_array_prop(int pid, IUIAutomationElementArray_ **r)
+    WINAPI HRESULT get_elem_array_prop(int pid, IUIAutomationElementArray_ **r)
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
         *r = nullptr;
@@ -5477,7 +5477,7 @@ namespace {
 class ComTreeWalker final : public tt::Com<ComTreeWalker, IUIAutomationTreeWalker_> {
     IUIAutomationCondition_ *cond_;
     bool is_v8_ = false;
-    HRESULT nav_dir(IUIAutomationElement_ *el, int dir, IUIAutomationElement_ **out)
+    WINAPI HRESULT nav_dir(IUIAutomationElement_ *el, int dir, IUIAutomationElement_ **out)
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;

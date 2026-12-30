@@ -232,7 +232,7 @@ extern "C" int tt_gdi_lock_depth(void) { return gdi_lock_depth; }
 
 /* A writer can stay for seconds (a font enumeration, a long string): sleep until it is gone, then go on as a reader. Taking
  * gdi_lock() instead would make every waiting reader a writer that the others wait for, and the parallel run would not come back. */
-static __attribute__((noinline)) void gdi_wait_writer(void)
+static WINAPI __attribute__((noinline)) void gdi_wait_writer(void)
 {
     uint32_t v = 1u;
     if (__atomic_compare_exchange_n(&g_gdi_excl, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE) || v == 2u)
@@ -487,7 +487,7 @@ static inline void gdi_ensure_gui_thread(void)
         tt_user_ensure_gui_thread();
 }
 /* the object gets a handle; with the table full it is freed (every caller would leak it) and NULL comes back */
-HGDIOBJ gdi_add(gdi_obj *o)
+static WINAPI HGDIOBJ gdi_add_ms(gdi_obj *o)
 {
     if (!o) return nullptr;
     gdi_ensure_gui_thread();
@@ -503,6 +503,7 @@ HGDIOBJ gdi_add(gdi_obj *o)
     tt_mf_close_fh(fh);
     return nullptr;
 }
+HGDIOBJ gdi_add(gdi_obj *o) { return gdi_add_ms(o); }
 static bool type_matches(int want, int have) { return gdi_type_matches(want, have); }
 WINAPI gdi_obj *gdi_get(HGDIOBJ h, int type)
 {
@@ -654,14 +655,14 @@ HGDIOBJ tt_gdi::stock[22];
 gdi_bitmap *tt_gdi::default_bitmap;
 static pthread_once_t stock_once = PTHREAD_ONCE_INIT;
 int tt_gdi::stock_ready = 0;
-static gdi_brush *new_brush(int style, COLORREF c, int hatch)
+static WINAPI gdi_brush *new_brush(int style, COLORREF c, int hatch)
 {
     gdi_brush *b = new (std::nothrow) gdi_brush();
     if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     b->type = G_BRUSH; b->style = style; b->color = c; b->hatch = hatch;
     return b;
 }
-static gdi_pen *new_pen(int style, int width, COLORREF c)
+static WINAPI gdi_pen *new_pen(int style, int width, COLORREF c)
 {
     gdi_pen *p = new (std::nothrow) gdi_pen();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
@@ -729,7 +730,7 @@ static WINAPI HGDIOBJ tt_CreatePen(int style, int width, COLORREF c)
     if (style < 0 || style > 6 /* PS_INSIDEFRAME */) style = 0;   /* gdi32 turns unknown styles into PS_SOLID */
     if (style == 5 /* PS_NULL */) return stock[8];
     gdi_pen *p = new_pen(style, width < 0 ? (int)(0u - (unsigned)width) : width, c);   /* the width's magnitude */
-    return p ? gdi_add(p) : nullptr;
+    return p ? gdi_add_ms(p) : nullptr;
 }
 static WINAPI HGDIOBJ tt_CreatePenIndirect(const LOGPEN_ *lp)
 {
@@ -774,15 +775,15 @@ static WINAPI HGDIOBJ tt_ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH_ 
     p->brush_style = lb->lbStyle == 5 ? 6 /* BS_DIBPATTERNPT */ : (int)lb->lbStyle;
     p->hatch = lb->lbHatch;
     if ((style & 0xF) == 7) p->user_style.assign(ustyle, ustyle + nstyle);
-    return gdi_add(p);
+    return gdi_add_ms(p);
 }
-WINAPI HGDIOBJ tt_gdi::tt_CreateSolidBrush(COLORREF c) { ensure_stock(); gdi_brush *b = new_brush(0, c, 0); return b ? gdi_add(b) : nullptr; }
+WINAPI HGDIOBJ tt_gdi::tt_CreateSolidBrush(COLORREF c) { ensure_stock(); gdi_brush *b = new_brush(0, c, 0); return b ? gdi_add_ms(b) : nullptr; }
 static WINAPI HGDIOBJ tt_CreateHatchBrush(int hatch, COLORREF c)
 {
     ensure_stock();
     if (hatch < 0 || hatch >= 12 /* HS_API_MAX */) return nullptr;
     gdi_brush *b = hatch <= 5 ? new_brush(2, c, hatch) : new_brush(0, c, 0);
-    return b ? gdi_add(b) : nullptr;
+    return b ? gdi_add_ms(b) : nullptr;
 }
 static WINAPI HGDIOBJ tt_CreatePatternBrush(HGDIOBJ hb)
 {
@@ -839,7 +840,7 @@ static WINAPI HGDIOBJ tt_CreatePatternBrush(HGDIOBJ hb)
         }
         br->dib_usage = 0;
     }
-    HGDIOBJ h = gdi_add(br);
+    HGDIOBJ h = gdi_add_ms(br);
     if (h) brush_orig_hatch[h] = (ULONG_PTR)hb;
     return h;
 }
@@ -926,7 +927,7 @@ static WINAPI HGDIOBJ tt_CreatePalette(const LOGPALETTE_ *lp)
     if (!tt::try_vec_grow(p->entries, cnt)) { delete p; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->entries.resize(cnt);
     if (!tt_probe_peek_copy(p->entries.data(), lp->entries, (size_t)cnt * sizeof(DWORD))) { delete p; return nullptr; }
-    return gdi_add(p);
+    return gdi_add_ms(p);
 }
 static WINAPI HGDIOBJ tt_CreateHalftonePalette(HDC dc)
 {
@@ -943,7 +944,7 @@ static WINAPI HGDIOBJ tt_CreateHalftonePalette(HDC dc)
         p->entries[idx++] = (uint32_t)(r * 51) | ((uint32_t)(g * 51) << 8) | ((uint32_t)(b * 51) << 16);
     for (int i = 0; i < 20; i++) { uint32_t v = (uint32_t)((i + 1) * 12); p->entries[226 + i] = v | (v << 8) | (v << 16); }
     for (int i = 0; i < 10; i++) p->entries[246 + i] = sys20[10 + i];
-    return gdi_add(p);
+    return gdi_add_ms(p);
 }
 static inline __attribute__((always_inline)) bool gdi_writable_inline(void *p, size_t n);
 static inline __attribute__((always_inline)) bool gdi_poke_copy_inline(void *dst, const void *src, size_t n);
@@ -1368,7 +1369,7 @@ static WINAPI HGDIOBJ tt_CreateBitmap(int w, int h, UINT planes, UINT bpp, const
         if (src_bpp == b) for (int y = 0; y < h; y++)
             if (!tt_copy_short(bm->top + (long)y * bm->pitch, (const uint8_t *)bits + (long)y * src_stride, (size_t)std::min(src_stride, (long)bm->stride))) break;
     }
-    return gdi_add(bm);
+    return gdi_add_ms(bm);
 }
 static WINAPI HGDIOBJ tt_CreateBitmapIndirect(const BITMAP_ *b)
 {
@@ -1419,12 +1420,12 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
         memcpy(b->pal, dib_pal, sizeof b->pal); b->ncolors = dib_ncolors;
         memcpy(b->masks, dib_masks, sizeof b->masks); b->bitfields = dib_bitfields;
         b->pal_id = gdi_new_pal_id();
-        return gdi_add(b);
+        return gdi_add_ms(b);
     }
     int stride; size_t size;
     if (!bitmap_size(w, h, mono ? 1 : 32, &stride, &size)) return nullptr;   /* the last error stays (own test gdi.c:859 on Windows) */
     gdi_bitmap *b = new_bitmap(w, h, mono ? 1 : 32);
-    return b ? gdi_add(b) : nullptr;
+    return b ? gdi_add_ms(b) : nullptr;
 }
 static WINAPI HGDIOBJ tt_CreateDiscardableBitmap(HDC dc, int w, int h) { return tt_CreateCompatibleBitmap(dc, w, h); }
 /* Get/SetBitmapBits copy more than this without gdi_lock(), as SetDIBits does (bug: 32 MB held up the other threads for 4 ms) */
@@ -1797,7 +1798,7 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     memcpy(b->pal, d.pal, sizeof b->pal); b->ncolors = d.ncolors;
     memcpy(b->masks, d.masks, sizeof b->masks); b->bitfields = d.bitfields;
     b->pal_id = gdi_new_pal_id();
-    HGDIOBJ h = gdi_add(b);   /* (frees b and its memory when it fails) */
+    HGDIOBJ h = gdi_add_ms(b);   /* (frees b and its memory when it fails) */
     if (h && bits) tt_poke(bits, (void *)mem);
     return h;
 }
@@ -2300,7 +2301,7 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
     }
     view.top = nullptr;
     gdi_guard g;
-    HGDIOBJ h = gdi_add(br);
+    HGDIOBJ h = gdi_add_ms(br);
     if (h) {
         brush_orig_hatch[h] = (ULONG_PTR)packed;
         if (!pal_idxs.empty()) dib_pal_brush_idx[h] = std::move(pal_idxs);

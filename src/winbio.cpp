@@ -228,7 +228,7 @@ struct WbState {
     ~WbState() { for (auto &kv : creds) tt_wipe(kv.second); }
 };
 
-static WbState &wb_state()
+static WINAPI WbState &wb_state()
 {
     static WbState s;
     return s;

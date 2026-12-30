@@ -1482,7 +1482,7 @@ doc plain_doc(const std::u16string &s, const CF &cf, uint16_t pfi_src, const doc
     return o;
 }
 /* the paragraph format index in effect at position p */
-uint16_t pf_at(re *e, int p)
+WINAPI uint16_t pf_at(re *e, int p)
 {
     int ps, pe;
     e->d.para_of(p, &ps, &pe);
@@ -4529,7 +4529,7 @@ ULONG re_unk_checked_release(re_IUnknown *u, const void *vt)
     return (ULONG)next;
 }
 
-HRESULT re_outer_qi(re_IUnknown *u, const GUID *iid, void **out)
+WINAPI HRESULT re_outer_qi(re_IUnknown *u, const GUID *iid, void **out)
 {
     void *vt = nullptr;
     if (!u || !tt_peek_ptr(u, &vt) || !vt) {
@@ -4559,7 +4559,7 @@ HRESULT re_outer_qi(re_IUnknown *u, const GUID *iid, void **out)
     return fn(u, iid, out);
 }
 
-bool re_outer_addref_checked(re_IUnknown *u, ULONG *ret_out = nullptr)
+WINAPI bool re_outer_addref_checked(re_IUnknown *u, ULONG *ret_out = nullptr)
 {
     void *vt = nullptr;
     if (!u || !tt_peek_ptr(u, &vt) || !vt) return false;
@@ -4579,7 +4579,7 @@ ULONG re_outer_addref(re_IUnknown *u)
     return re_outer_addref_checked(u, &r) ? r : 0;
 }
 
-ULONG re_outer_release(re_IUnknown *u)
+WINAPI ULONG re_outer_release(re_IUnknown *u)
 {
     void *vt = nullptr;
     if (!u || !tt_peek_ptr(u, &vt) || !vt) return 0;
@@ -5490,7 +5490,7 @@ static constexpr HRESULT E_CO_RELEASED = (HRESULT)0x800401FF; /* CO_E_RELEASED *
 static constexpr HRESULT E_ACCESS_DENIED_ = (HRESULT)0x80070005;
 static constexpr HRESULT E_DISP_UNKNOWNNAME = (HRESULT)0x80020006;
 
-static void re_tom_reg(re *e, void *child) { if (e && child) e->tom_children.push_back(child); }
+static WINAPI void re_tom_reg(re *e, void *child) { if (e && child) e->tom_children.push_back(child); }
 static void re_tom_unreg(re *e, void *child)
 {
     if (!e) return;
@@ -6057,7 +6057,7 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (parent_range) { TomRange *pr = parent_range; parent_range = nullptr; tom_range_release(pr); }
     }
     bool live() const { return detached || ed != nullptr; }
-    void snapshot_live(CF &out_cf, uint32_t &out_def) const
+    WINAPI void snapshot_live(CF &out_cf, uint32_t &out_def) const
     {
         if (detached || !ed || !parent_range || caching || apply_later) {
             out_cf = cf;
@@ -6101,7 +6101,7 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!out_cf.face) out_cf.face = intern(u"System");
         if (out_cf.lcid == 0x409) out_cf.lcid = tom_sys_lcid();
     }
-    void commit(uint32_t mask)
+    WINAPI void commit(uint32_t mask)
     {
         defined_mask |= mask;
         if (detached || !ed || !parent_range) return;
@@ -6608,7 +6608,7 @@ struct TomPara final : tt::Com<TomPara, tt_tom::ITextPara_>, TomChild {
         tom_range_bounds(parent_range, lo, hi, is_sel);
         return ed->d.pfs[pf_at(ed, (int)lo)];
     }
-    void commit(DWORD mask)
+    WINAPI void commit(DWORD mask)
     {
         if (detached || !ed) return;
         LONG lo = 0, hi = 0; bool is_sel = false;
@@ -6772,7 +6772,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (e && !sel) set_bounds(a, b);
     }
     int story_len() const { return ed ? len(ed) + 1 : 0; }
-    void get_bounds(LONG &lo, LONG &hi) const
+    WINAPI void get_bounds(LONG &lo, LONG &hi) const
     {
         if (!ed) { lo = hi = 0; return; }
         if (is_sel) { lo = sel_lo(ed); hi = sel_hi(ed); }
@@ -6782,7 +6782,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
             hi = std::clamp<LONG>(end_cp, lo, lim);
         }
     }
-    void set_bounds(LONG a, LONG b)
+    WINAPI void set_bounds(LONG a, LONG b)
     {
         if (!ed) return;
         LONG lim = story_len();
@@ -7465,7 +7465,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         else if (ch < 0x80 && !(mask & (0x0100 | 0x0004))) mask |= 0x0010;
         return (mask & (WORD)ctype) != 0;
     }
-    HRESULT move_cset(PROPVARIANT *cset, LONG count, LONG *delta, bool is_until, int which /* 0=Move, 1=Start, 2=End */)
+    WINAPI HRESULT move_cset(PROPVARIANT *cset, LONG count, LONG *delta, bool is_until, int which /* 0=Move, 1=Start, 2=End */)
     {
         if (delta) {
             LONG z = 0;

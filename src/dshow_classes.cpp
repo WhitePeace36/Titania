@@ -3823,7 +3823,7 @@ static_assert(sizeof(AM_STREAM_INFO_DS) == 32, "AM_STREAM_INFO layout");
 
 struct StreamCtrlState {
     AM_STREAM_INFO_DS info_{ 0, 0, 0, 0, 0 };
-    HRESULT start_at(pthread_mutex_t &lk, const REFERENCE_TIME *ptStart, DWORD dwCookie)
+    WINAPI HRESULT start_at(pthread_mutex_t &lk, const REFERENCE_TIME *ptStart, DWORD dwCookie)
     {
         REFERENCE_TIME start_val = 0;
         if (ptStart && (!tt_mem_readable(ptStart, sizeof(*ptStart)) || !tt_probe_peek_copy(&start_val, ptStart, sizeof(start_val))))
@@ -3846,7 +3846,7 @@ struct StreamCtrlState {
         }
         return S_OK;
     }
-    HRESULT stop_at(pthread_mutex_t &lk, const REFERENCE_TIME *ptStop, BOOL bSendExtra, DWORD dwCookie)
+    WINAPI HRESULT stop_at(pthread_mutex_t &lk, const REFERENCE_TIME *ptStop, BOOL bSendExtra, DWORD dwCookie)
     {
         REFERENCE_TIME stop_val = 0;
         if (ptStop && (!tt_mem_readable(ptStop, sizeof(*ptStop)) || !tt_probe_peek_copy(&stop_val, ptStop, sizeof(stop_val))))
@@ -8939,7 +8939,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    IMediaSeeking_ *upstream();
+    WINAPI IMediaSeeking_ *upstream();
     HRESULT WINAPI GetCapabilities(DWORD *c) override;
     HRESULT WINAPI CheckCapabilities(DWORD *c) override;
     HRESULT WINAPI IsFormatSupported(const GUID *f) override;
@@ -9038,7 +9038,7 @@ public:
 HRESULT WINAPI SeekingPassThruSeeking::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI SeekingPassThruSeeking::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI SeekingPassThruSeeking::Release() { return owner_->Release(); }
-IMediaSeeking_ *SeekingPassThruSeeking::upstream()
+WINAPI IMediaSeeking_ *SeekingPassThruSeeking::upstream()
 {
     std::shared_ptr<IPin_> p;
     pthread_mutex_lock(&owner_->lock_);
@@ -9667,7 +9667,7 @@ public:
         recvs_.clear();
     }
     static void release_all(std::vector<IMediaSample_ *> &rel) { for (auto *m : rel) m->Release(); }
-    HRESULT update(AMQueuedSample *s, DWORD flags, HANDLE ev, void *apc, DWORD apc_data = 0)
+    WINAPI HRESULT update(AMQueuedSample *s, DWORD flags, HANDLE ev, void *apc, DWORD apc_data = 0)
     {
         BYTE *buf = nullptr;
         DWORD len = 0;
@@ -9718,7 +9718,7 @@ public:
         release_all(rel);
         return hr;
     }
-    HRESULT completion_status(AMQueuedSample *s, DWORD flags, DWORD ms)
+    WINAPI HRESULT completion_status(AMQueuedSample *s, DWORD flags, DWORD ms)
     {
         pthread_mutex_lock(lock_);
         if (s->pending_) {
@@ -12122,7 +12122,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    IMediaSeeking_ *upstream();
+    WINAPI IMediaSeeking_ *upstream();
     template <class Fn>
     HRESULT fwd(size_t slot, Fn &&fn)
     {
@@ -12905,7 +12905,7 @@ public:
 HRESULT WINAPI MediaStreamFilterSeeking::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI MediaStreamFilterSeeking::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI MediaStreamFilterSeeking::Release() { return owner_->Release(); }
-IMediaSeeking_ *MediaStreamFilterSeeking::upstream()
+WINAPI IMediaSeeking_ *MediaStreamFilterSeeking::upstream()
 {
     tt::CallRefs ms_ref;
     IMediaSeeking_ *ms = nullptr;
@@ -21359,7 +21359,7 @@ public:
         return E_NOINTERFACE;
     }
     WMP_DISPATCH_BY_NAME(IWMPClosedCaption_wmp, kWmpClosedCaptionTable)
-    HRESULT get_str(const std::u16string &src, BSTR *out)
+    WINAPI HRESULT get_str(const std::u16string &src, BSTR *out)
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         pthread_mutex_lock(&lock_);
@@ -21368,7 +21368,7 @@ public:
         *out = alloc_bstr_u16(s);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT put_str(std::u16string &dst, BSTR v)
+    WINAPI HRESULT put_str(std::u16string &dst, BSTR v)
     {
         std::u16string s;
         if (v && !safe_read_wstr(v, 4096, &s)) return E_POINTER;
@@ -22840,7 +22840,7 @@ struct DllClassEntry {
     tt_com_agg_factory create;
 };
 
-static HRESULT dll_gco_from_table(const DllClassEntry *tbl, size_t n, const GUID *clsid, const GUID *iid, void **out)
+static WINAPI HRESULT dll_gco_from_table(const DllClassEntry *tbl, size_t n, const GUID *clsid, const GUID *iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;

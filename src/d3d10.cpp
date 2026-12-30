@@ -161,7 +161,7 @@ static void *native(const char *dll, const char *fn)
 }
 
 /* the device (ID3D10Device or, for the *1 variants, ID3D10Device1) and optionally a swap chain */
-static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, UINT sdk, void *sc_desc, tt::IUnknown **sc, bool v1, void **out)
+static WINAPI HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, UINT sdk, void *sc_desc, tt::IUnknown **sc, bool v1, void **out)
 {
     if (out && !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     if (sc && !tt_mem_writable(sc, sizeof(*sc))) return E_INVALIDARG;
@@ -368,7 +368,7 @@ static bool mask_capture_local(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start
     return true;
 }
 
-static HRESULT mask_capture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start, UINT count, bool on)
+static WINAPI HRESULT mask_capture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start, UINT count, bool on)
 {
     size_t foff = 0;
     UINT bits = 0;
@@ -390,7 +390,7 @@ static HRESULT mask_capture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start, U
 }
 
 enum mask_op { MASK_XOR, MASK_AND, MASK_OR };
-static HRESULT mask_combine(const D3D10_STATE_BLOCK_MASK_ *x, const D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r, mask_op op)
+static WINAPI HRESULT mask_combine(const D3D10_STATE_BLOCK_MASK_ *x, const D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r, mask_op op)
 {
     if (!x || !y || !r) return E_INVALIDARG;
     if (!tt_mem_readable(x, sizeof(*x)) || !tt_mem_readable(y, sizeof(*y)) || !tt_mem_writable(r, sizeof(*r)))
@@ -1202,7 +1202,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
         for (auto *a : annotations) if (a->name == key) return a;
         return invalid_var();
     }
-    EffectVarImpl *get_struct_member(UINT i);
+    WINAPI EffectVarImpl *get_struct_member(UINT i);
     ID3D10EffectVariable_ *WINAPI GetMemberByIndex(UINT i) override
     {
         if (!valid) return invalid_var();
@@ -1832,7 +1832,7 @@ static WINAPI HRESULT fx_vec_xfer(EffectVarImpl *v, bool ok, void *d, UINT calle
     return S_OK;
 }
 
-static HRESULT fx_matrix_xfer(EffectVarImpl *v, bool ok, float *d, UINT off, UINT n, bool write, bool transpose)
+static WINAPI HRESULT fx_matrix_xfer(EffectVarImpl *v, bool ok, float *d, UINT off, UINT n, bool write, bool transpose)
 {
     if (!ok || !v->valid || !v->type) return E_FAIL;
     if (n == 0) return S_OK;
@@ -1975,7 +1975,7 @@ struct ResStage {
         delete st;
     }
 };
-static HRESULT set_res_arr(EffectVarImpl *v, void **in, UINT off, UINT n)
+static WINAPI HRESULT set_res_arr(EffectVarImpl *v, void **in, UINT off, UINT n)
 {
     if (v->res_owner) {
         if (off > 0xffffffffu - v->res_index) return E_INVALIDARG;
@@ -3497,7 +3497,7 @@ static void unpack_default_value(const EffectTypeImpl *ty, const BYTE *&src, con
     src += nb;
 }
 
-EffectVarImpl *EffectVarImpl::get_struct_member(UINT i)
+WINAPI EffectVarImpl *EffectVarImpl::get_struct_member(UINT i)
 {
     if (!valid || !owner || !type || type->cls != 5 || type->elements != 0 || i >= type->members.size())
         return invalid_var();
@@ -4205,7 +4205,7 @@ static tt::ComPtr<EffectImpl> acquire_pool(const void *pool)
 
 } /* namespace d3d10_fx */
 
-static HRESULT create_effect_common(void *data, SIZE_T len, UINT fx_flags, void *dev, void *pool, bool allow_fx41_blend, void **out)
+static WINAPI HRESULT create_effect_common(void *data, SIZE_T len, UINT fx_flags, void *dev, void *pool, bool allow_fx41_blend, void **out)
 {
     void *nullp = nullptr;
     if (out && !tt_poke_copy(out, &nullp, sizeof(nullp))) return E_POINTER;
@@ -4238,7 +4238,7 @@ static WINAPI HRESULT tt_D3D10CreateEffectFromMemory(void *data, SIZE_T len, UIN
 { return create_effect_common(data, len, fx_flags, dev, pool, false, out); }
 static WINAPI HRESULT tt_D3D10CreateEffectFromMemory1(void *data, SIZE_T len, UINT fx_flags, void *dev, void *pool, void **out)
 { return create_effect_common(data, len, fx_flags, dev, pool, true, out); }
-static HRESULT create_effect_pool_common(void *data, SIZE_T len, UINT fx_flags, void *dev, bool allow_fx41_blend, void **out)
+static WINAPI HRESULT create_effect_pool_common(void *data, SIZE_T len, UINT fx_flags, void *dev, bool allow_fx41_blend, void **out)
 {
     (void)fx_flags;
     void *nullp = nullptr;
@@ -4637,7 +4637,7 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
         pthread_mutex_destroy(&lock);
         in->Release();
     }
-    const char *mirror_str(const char *s)
+    WINAPI const char *mirror_str(const char *s)
     {
         if (!s) return nullptr;
         size_t len = strlen(s);

@@ -1575,7 +1575,7 @@ uint32_t next_char(const WCHAR *s, int n, int *i)
 /* per-character device advances (one entry per UTF-16 unit; the second half of a pair gets 0) */
 }
 static UINT font_cp_from_charset(BYTE cs);
-static UINT cp_char_to_u16(UINT cp, UINT c);
+static WINAPI UINT cp_char_to_u16(UINT cp, UINT c);
 namespace {
 /* A text call runs under the exclusive GDI lock, which fills the caches (dropping the lock to rasterize when unlocked is
  * given), or 'shared' (text_shared below): next to other threads' calls, only reading them. */
@@ -2103,7 +2103,7 @@ static WINAPI int tt_GetTextFaceA(HDC h, int n, LPSTR out)
     memcpy(out, b, (size_t)c); out[c] = 0;
     return c;
 }
-static bool gdi_has_dc(HDC h, bool set_inv_handle)
+static WINAPI bool gdi_has_dc(HDC h, bool set_inv_handle)
 {
     {
         gdi_shared_guard_ms sg;
@@ -2411,7 +2411,7 @@ static BOOL get_char_width32_w_host(HDC h, UINT first, UINT last, int *out, bool
     for (size_t i = 0; i < n; i++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, first + (UINT)i, &gi, true); int adv = render(*fi, gi, f).adv; out[i] = (int)lround(sx ? adv / sx : adv); }
     return TRUE;
 }
-static BOOL get_char_width32_w(HDC h, UINT first, UINT last, int *out)
+static WINAPI BOOL get_char_width32_w(HDC h, UINT first, UINT last, int *out)
 {
     const size_t n = out && last >= first && last <= 0xFFFF ? (size_t)(last - first) + 1 : 0;
     tt::guest_array<int> w(n);
@@ -2448,7 +2448,7 @@ static UINT font_cp_from_charset(BYTE cs)
     default:  return tt_acp;
     }
 }
-static UINT font_cp_of(HDC h)
+static WINAPI UINT font_cp_of(HDC h)
 {
     {
         gdi_shared_guard_ms sg;
@@ -2471,7 +2471,7 @@ static UINT font_cp_of(HDC h)
     return font_cp_from_charset(font->lf.lfCharSet);
 }
 static bool cp_is_dbcs(UINT cp) { return cp == 932 || cp == 936 || cp == 949 || cp == 950 || cp == 1361; }
-static UINT cp_char_to_u16(UINT cp, UINT c)
+static WINAPI UINT cp_char_to_u16(UINT cp, UINT c)
 {
     c &= 0xFFFFu;
     char b[2]; int n = 0;
@@ -2634,7 +2634,7 @@ static BOOL get_char_width_float_w_host(HDC h, UINT first, UINT last, float *out
     for (size_t i = 0; i < n; i++) out[i] = (float)w.p[i] / 16.0f;
     return TRUE;
 }
-static BOOL get_char_width_float_w(HDC h, UINT first, UINT last, float *out)
+static WINAPI BOOL get_char_width_float_w(HDC h, UINT first, UINT last, float *out)
 {
     if (!out || last < first || last > 0xFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const size_t n = (size_t)(last - first) + 1;
@@ -2725,7 +2725,7 @@ static BOOL get_char_abc_widths_w_host(HDC h, UINT first, UINT last, ABC_ *out, 
     for (size_t i = 0; i < n; i++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, first + (UINT)i, &gi, true); abc_of(sx, f, *fi, gi, &out[i]); }
     return TRUE;
 }
-static BOOL get_char_abc_widths_w(HDC h, UINT first, UINT last, ABC_ *out)
+static WINAPI BOOL get_char_abc_widths_w(HDC h, UINT first, UINT last, ABC_ *out)
 {
     const size_t n = out && last >= first && last <= 0xFFFF ? (size_t)(last - first) + 1 : 0;
     tt::guest_array<ABC_> w(n);
@@ -2802,7 +2802,7 @@ static BOOL get_char_abc_widths_float_w_host(HDC h, UINT first, UINT last, ABCFL
     for (size_t i = 0; i < n; i++) out[i] = { (float)a.p[i].abcA, (float)a.p[i].abcB, (float)a.p[i].abcC };
     return TRUE;
 }
-static BOOL get_char_abc_widths_float_w(HDC h, UINT first, UINT last, ABCFLOAT_ *out)
+static WINAPI BOOL get_char_abc_widths_float_w(HDC h, UINT first, UINT last, ABCFLOAT_ *out)
 {
     if (!out || last < first || last > 0xFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const size_t n = (size_t)(last - first) + 1;
@@ -2813,7 +2813,7 @@ static BOOL get_char_abc_widths_float_w(HDC h, UINT first, UINT last, ABCFLOAT_ 
 }
 static WINAPI BOOL tt_GetCharABCWidthsFloatW(HDC h, UINT first, UINT last, ABCFLOAT_ *out) { return get_char_abc_widths_float_w(h, first, last, out); }
 static bool glyph_indices(HDC h, const WCHAR *s, int n, WORD *out, DWORD flags);
-static DWORD get_glyph_indices_w(HDC h, LPCWSTR s, int n, WORD *out, DWORD flags)
+static WINAPI DWORD get_glyph_indices_w(HDC h, LPCWSTR s, int n, WORD *out, DWORD flags)
 {
     if (!s || !out || n <= 0) return 0xFFFFFFFF;
     size_t bytes = 0;
@@ -3080,7 +3080,7 @@ static WINAPI BOOL tt_GetFontRealizationInfo(HDC h, void *info)
     return TRUE;
 }
 /* the open font file GetFontRealizationInfo named; NULL: the last error is set. GDI lock (shared or exclusive) held */
-static ft_file *instance_file(DWORD id)
+static WINAPI ft_file *instance_file(DWORD id)
 {
     auto it = files_by_id.find(id);
     if (it != files_by_id.end()) return it->second;
@@ -3133,7 +3133,7 @@ static WINAPI BOOL tt_GetFontFileInfo(DWORD id, DWORD, void *info, SIZE_T size, 
     free(w);
     return fits;
 }
-static BOOL font_file_data_locked(ft_file *f, uint64_t offset, void *out, SIZE_T n)
+static WINAPI BOOL font_file_data_locked(ft_file *f, uint64_t offset, void *out, SIZE_T n)
 {
     tt::ScopedLock fl(f->mu);
     FT_ULong size = 0;   /* table 0: the whole file */
@@ -3265,7 +3265,7 @@ static void kerning_pairs(gdi_face_impl &m, std::vector<KERNINGPAIR_> &out)
         at += sublen;
     }
 }
-static DWORD get_kerning_pairs_w(HDC h, DWORD n, void *pairs, bool host_out)
+static WINAPI DWORD get_kerning_pairs_w(HDC h, DWORD n, void *pairs, bool host_out)
 {
     if (!n && pairs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     std::vector<KERNINGPAIR_> all;
@@ -3542,7 +3542,7 @@ static UINT fill_outline_text_metrics_locked(gdi_dc *dc, gdi_font *font, gdi_fac
     *o_out = o;
     return need;
 }
-static UINT get_outline_text_metrics_w(HDC h, UINT n, OTM_ *out, bool host_out)
+static WINAPI UINT get_outline_text_metrics_w(HDC h, UINT n, OTM_ *out, bool host_out)
 {
     /* sweep112: a bad buffer is 0 with the last error as it was, in a 32-bit program (UINT)-1 with 998 */
     auto unwritable = [] {
@@ -5359,7 +5359,7 @@ static WINAPI int a_thunk(const ENUMLOGFONTEXW_ *e, const NEWTEXTMETRICEXW_ *tm,
     tt::AppCall app;
     return ((int (WINAPI *)(const void *, const void *, DWORD, LPARAM))c->fn)(&ea, tma, type, c->l);
 }
-static int enum_fonts_a(HDC h, const LOGFONTA_ *lf, void *fn, LPARAM l, bool ex)
+static WINAPI int enum_fonts_a(HDC h, const LOGFONTA_ *lf, void *fn, LPARAM l, bool ex)
 {
     if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!fn || !tt_code_callable(fn)) return 0;

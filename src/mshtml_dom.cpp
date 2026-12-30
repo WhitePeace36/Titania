@@ -4377,7 +4377,7 @@ public:
     }
 
     /* Core IHTMLElement attribute methods */
-    HRESULT elem_set_attribute(BSTR name, VARIANT val, LONG flags)
+    WINAPI HRESULT elem_set_attribute(BSTR name, VARIANT val, LONG flags)
     {
         DomSelfPin<DomNode> self_pin(this);
         std::u16string nm;
@@ -4399,7 +4399,7 @@ public:
             trigger_img_load(v);
         return S_OK;
     }
-    HRESULT elem_get_attribute(BSTR name, LONG flags, VARIANT *out)
+    WINAPI HRESULT elem_get_attribute(BSTR name, LONG flags, VARIANT *out)
     {
         if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(out);
@@ -4487,7 +4487,7 @@ public:
         return false;
     }
 
-    HRESULT get_attr_node(BSTR name, IHTMLDOMAttribute_d **out, bool specified_only = false)
+    WINAPI HRESULT get_attr_node(BSTR name, IHTMLDOMAttribute_d **out, bool specified_only = false)
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -4506,7 +4506,7 @@ public:
         if (got && !dom_poke(out, static_cast<IHTMLDOMAttribute_d *>(got))) { got->Release(); return E_POINTER; }
         return S_OK;
     }
-    HRESULT set_attr_node(IHTMLDOMAttribute_d *pattr, IHTMLDOMAttribute_d **out)
+    WINAPI HRESULT set_attr_node(IHTMLDOMAttribute_d *pattr, IHTMLDOMAttribute_d **out)
     {
         if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
         DomSelfPin<DomNode> self_pin(this);
@@ -4538,7 +4538,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT remove_attr_node(IHTMLDOMAttribute_d *pattr, IHTMLDOMAttribute_d **out)
+    WINAPI HRESULT remove_attr_node(IHTMLDOMAttribute_d *pattr, IHTMLDOMAttribute_d **out)
     {
         if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
         DomSelfPin<DomNode> self_pin(this);
@@ -4571,7 +4571,7 @@ public:
     }
 
     /* innerHTML / outerHTML / innerText / insertAdjacent* */
-    HRESULT elem_put_inner_html(BSTR v)
+    WINAPI HRESULT elem_put_inner_html(BSTR v)
     {
         std::u16string s;
         if (!read_bstr_d(v, s)) return E_INVALIDARG;
@@ -4586,7 +4586,7 @@ public:
         for (DomNode *ch : drop) ch->Release();
         return S_OK;
     }
-    HRESULT elem_get_inner_html(BSTR *p)
+    WINAPI HRESULT elem_get_inner_html(BSTR *p)
     {
         if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
         *p = nullptr;
@@ -4602,7 +4602,7 @@ public:
         if (!ok) return E_OUTOFMEMORY;
         return mshtml_alloc_bstr_opt(s, !s.empty(), p);
     }
-    HRESULT elem_put_inner_text(BSTR v)
+    WINAPI HRESULT elem_put_inner_text(BSTR v)
     {
         std::u16string s;
         if (!read_bstr_d(v, s)) return E_INVALIDARG;
@@ -4628,7 +4628,7 @@ public:
         _tlk.unlock();
         return mshtml_alloc_bstr_opt(s, !s.empty(), p);
     }
-    HRESULT elem_put_outer_html(BSTR v)
+    WINAPI HRESULT elem_put_outer_html(BSTR v)
     {
         std::u16string s;
         if (!read_bstr_d(v, s)) return E_INVALIDARG;
@@ -4899,7 +4899,7 @@ public:
         el->Release();
         return hr;
     }
-    HRESULT elem_replace_adjacent_text(BSTR where, BSTR newText, BSTR *out)
+    WINAPI HRESULT elem_replace_adjacent_text(BSTR where, BSTR newText, BSTR *out)
     {
         if (out) { if (!tt_mem_writable(out, sizeof(BSTR))) return E_POINTER; *out = nullptr; }
         std::u16string w, nt;
@@ -4945,7 +4945,7 @@ public:
         _tlk.unlock();
         return out ? mshtml_alloc_bstr(old_s, out) : S_OK;
     }
-    HRESULT elem_get_adjacent_text(BSTR where, BSTR *out)
+    WINAPI HRESULT elem_get_adjacent_text(BSTR where, BSTR *out)
     {
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
         *out = nullptr;
@@ -11590,7 +11590,7 @@ struct HtmlFrameSub final : ITypedElemSub {
         return hr;
     }
 
-    HRESULT ensure_content_doc(IDispatch **out)
+    WINAPI HRESULT ensure_content_doc(IDispatch **out)
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -12684,7 +12684,7 @@ void tt_mshtml_dom_set_title(const std::shared_ptr<DomTree> &tree, const std::u1
     for (DomNode *d : drop) d->Release();
 }
 
-float tt_mshtml_dom_get_document_mode(const std::shared_ptr<DomTree> &tree)
+WINAPI float tt_mshtml_dom_get_document_mode(const std::shared_ptr<DomTree> &tree)
 {
     if (!tree) return 11.0f;
     pthread_mutex_lock(&tree->mu_);
@@ -12963,7 +12963,7 @@ HRESULT tt_mshtml_dom_get_elements_by_class(const std::shared_ptr<DomTree> &tree
     return create_elem_collection(tree, nullptr, 104, cls, ppv);
 }
 
-HRESULT tt_mshtml_dom_get_collection(const std::shared_ptr<DomTree> &tree, DomCollectionKind kind, void **ppv)
+WINAPI HRESULT tt_mshtml_dom_get_collection(const std::shared_ptr<DomTree> &tree, DomCollectionKind kind, void **ppv)
 {
     return create_elem_collection(tree, nullptr, (int)kind, {}, ppv);
 }

@@ -547,7 +547,7 @@ public:
     VideoWindow(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
     DS_GRAPH_DISPATCH(IID_IVideoWindow, IVideoWindow_, kVideoWindowTable)
-    bool in_fs() const;
+    WINAPI bool in_fs() const;
 #define F(name, decl, args) HRESULT WINAPI name decl override { if (in_fs()) return (HRESULT)0x8004023B; IVideoWindow_ *i = find_iface<IVideoWindow_>(g, IID_IVideoWindow); if (!i) return E_NOINTERFACE; HRESULT hr = i->name args; i->Release(); return hr; }
 #define P(name, T) F(put_##name, (T v), (v)) F(get_##name, (T *v), (v))
     P(Caption, BSTR) P(WindowStyle, LONG) P(WindowStyleEx, LONG) P(AutoShow, LONG) P(WindowState, LONG) P(BackgroundPalette, LONG)
@@ -2567,7 +2567,7 @@ public:
         pause_stream_ = std::max(t - st, told_);
         __atomic_store_n(&settled_, true, __ATOMIC_RELEASE);
     }
-    HRESULT pause()
+    WINAPI HRESULT pause()
     {
         Pin pin(this);
         Changing here(this);   /* before the state is looked at (bug: a Pause during another thread's seek or Run was lost) */
@@ -3156,7 +3156,7 @@ public:
         return state_ == State_Running && want_ == State_Running;
     }
     /* IMediaControl::Run: pause first; while a filter is still cueing, S_FALSE and the filters run later */
-    HRESULT run()
+    WINAPI HRESULT run()
     {
         Pin pin(this);
         bool was_stopped = false;
@@ -3227,7 +3227,7 @@ public:
         return res;
     }
     /* to stopped: running filters pause first, downstream first */
-    HRESULT stop()
+    WINAPI HRESULT stop()
     {
         Pin pin(this);
         {
@@ -3265,7 +3265,7 @@ public:
         ms_.SetPositions(&pos, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning);
         return hr;
     }
-    HRESULT get_state(DWORD ms, FILTER_STATE *st)
+    WINAPI HRESULT get_state(DWORD ms, FILTER_STATE *st)
     {
         if (!st) return E_POINTER;
         Pin pin(this);
@@ -3796,7 +3796,7 @@ HRESULT Seeking::SetTimeFormat(const GUID *fmt)
 }
 /* GetDuration/GetStopPosition: the longest of the renderers'; E_NOTIMPL from one is skipped, any other failure
  * is the result (Windows) */
-static HRESULT seek_longest(Graph *g, LONGLONG *out, HRESULT (*get)(IMediaSeeking_ *, LONGLONG *))
+static WINAPI HRESULT seek_longest(Graph *g, LONGLONG *out, HRESULT (*get)(IMediaSeeking_ *, LONGLONG *))
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = 0;   /* Windows zeroes it even when no filter can answer (wave_982) */
@@ -4114,7 +4114,7 @@ HRESULT Position::CanSeekBackward(LONG *v)
     return S_OK;
 }
 
-bool VideoWindow::in_fs() const
+WINAPI bool VideoWindow::in_fs() const
 {
     tt::CallLock l(&g->lock_);
     return g->fs_.active;

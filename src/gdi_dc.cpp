@@ -19,7 +19,7 @@ RECT tt_user_monitor_rect(int i);   /* user32.cpp */
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
-static inline TT_NOSP bool poke_pt(POINT *p, POINT v) { return tt_poke(&p->x, v.x) && tt_poke(&p->y, v.y); }
+static inline __attribute__((always_inline)) TT_NOSP bool poke_pt(POINT *p, POINT v) { return tt_poke(&p->x, v.x) && tt_poke(&p->y, v.y); }
 static inline TT_NOSP bool poke_sz(SIZE *p, SIZE v) { return tt_poke(&p->cx, v.cx) && tt_poke(&p->cy, v.cy); }
 
 /* ------------------------------------------------------------------ device contexts */
@@ -340,7 +340,7 @@ void tt_gdi::print_set_vis(gdi_dc *dc)
     if (dc->handle) dc_fast_publish(dc);
 }
 extern void tt_user_ensure_gui_thread(void);
-static HDC create_dc(LPCWSTR driver, LPCWSTR device, const void *dm, bool wide, bool ic = false)
+static WINAPI HDC create_dc(LPCWSTR driver, LPCWSTR device, const void *dm, bool wide, bool ic = false)
 {
     if (__builtin_expect(tt_thread_has_teb(), 1)) {
         tt_thread *me = tt_current();
@@ -749,7 +749,7 @@ static __attribute__((noinline)) BOOL delete_dc(HDC h)
 static WINAPI BOOL tt_DeleteDC(HDC h) { tt_tls_pointer_check(); return delete_dc(h); }
 /* a printer DC takes the new DEVMODE (the printer's defaults where it sets nothing) from the next page on;
  * not during a page (NULL, as on Windows). The DEVMODE is resolved (CUPS) outside the GDI lock */
-static HDC reset_dc(HDC h, const void *dm, bool wide)
+static WINAPI HDC reset_dc(HDC h, const void *dm, bool wide)
 {
     tt_wstr printer;
     {
@@ -2227,7 +2227,7 @@ void gdi_paint_pixel(gdi_view *v, pixman_region32_t *clip, const gdi_paint *p, i
 
 /* ------------------------------------------------------------------ SelectObject */
 
-static void dc_fast_publish_blt_only(const gdi_dc *dc)
+static WINAPI void dc_fast_publish_blt_only(const gdi_dc *dc)
 {
     if (!dc || !dc->handle) return;
     uint32_t v = (uint32_t)(uintptr_t)dc->handle;
@@ -2273,9 +2273,9 @@ static void attach_bitmap(gdi_dc *dc, gdi_bitmap *b, gdi_late_bits *late)
 }
 /* Parallel SelectObject(memdc, bitmap) under gdi_shared_guard + dc->fast_mu (no gdi_lock).
  * Returns true if handled (with *out_old set); false to fall back to select_object_slow. */
-static bool select_bitmap_shared(HDC h, HGDIOBJ obj, HGDIOBJ *out_old)
+static WINAPI bool select_bitmap_shared(HDC h, HGDIOBJ obj, HGDIOBJ *out_old)
 {
-    gdi_shared_guard sg;
+    gdi_shared_guard_ms sg;
     if (!sg) return false;
     uint32_t dv = (uint32_t)(uintptr_t)h, di = dv & 0xFFFFu;
     uint32_t bv = (uint32_t)(uintptr_t)obj, bi = bv & 0xFFFFu;

@@ -74,7 +74,7 @@ static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWOR
 }
 /* An address block is { int length; sockaddr } (put_addr_block). A block too small to hold one leaves its outputs
  * untouched, as Windows (bug: both were zeroed first and a zero local size dropped the remote address too). */
-static void accept_addr_block(char *p, DWORD space, void **addr, int *addr_len)
+static WINAPI void accept_addr_block(char *p, DWORD space, void **addr, int *addr_len)
 {
     int n = 0;
     if (space < 4 + 2 || !user_readable(p, 4)) return;

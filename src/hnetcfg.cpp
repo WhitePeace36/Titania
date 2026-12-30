@@ -1490,7 +1490,7 @@ struct FwState {
     }
 
     /* Loads the persisted policy once (registry read with no state lock held, then merged under it) */
-    void ensure_loaded()
+    WINAPI void ensure_loaded()
     {
         if (loaded.load(std::memory_order_acquire)) return;
         tt::ScopedLock io(reg_io_lock);
@@ -1566,9 +1566,10 @@ struct FwState {
     }
 };
 
-FwState &fw_state()
+WINAPI FwState &fw_state()
 {
-    static FwState *s = new FwState();
+    alignas(FwState) static unsigned char buf[sizeof(FwState)];
+    static FwState *s = new (buf) FwState();
     return *s;
 }
 

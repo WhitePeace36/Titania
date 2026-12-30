@@ -5637,7 +5637,7 @@ class JsonObjectImpl final : public IJsonObject_ {
     }
 public:
     JsonObjectImpl() { val_.outer = this; strable_.outer = this; }
-    HRESULT stringify_impl(HSTRING *v)
+    WINAPI HRESULT stringify_impl(HSTRING *v)
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
         *v = nullptr;
@@ -5921,7 +5921,7 @@ class JsonArrayImpl final : public IJsonArray_ {
     }
 public:
     JsonArrayImpl() { val_.outer = this; strable_.outer = this; }
-    HRESULT stringify_impl(HSTRING *v)
+    WINAPI HRESULT stringify_impl(HSTRING *v)
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
         *v = nullptr;
@@ -7016,7 +7016,7 @@ class CoreTextEditContextImpl final : public ICoreTextEditContext_ {
     CoreTextRange_ selection_ = { 0, 0 };
     int32_t text_len_ = 0;
     std::vector<std::pair<int64_t, tt::IUnknown *>> handlers_;
-    HRESULT add_handler(tt::IUnknown *h, EventRegistrationToken *t)
+    WINAPI HRESULT add_handler(tt::IUnknown *h, EventRegistrationToken *t)
     {
         if (!tt_probe_write_obj(t)) return E_POINTER;
         int64_t tok = next_event_token();
@@ -8551,7 +8551,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         if (pCH) pCH(h);
     }
 
-    static HRESULT add_handler(Core *c, std::vector<HandlerEntry> &list, IDevWatcherHandler_ *h, EventRegistrationToken *tok)
+    static WINAPI HRESULT add_handler(Core *c, std::vector<HandlerEntry> &list, IDevWatcherHandler_ *h, EventRegistrationToken *tok)
     {
         c->retain();
         tt::UnwindUndo c_undo(c, [](void *p) { static_cast<Core *>(p)->release(); });
@@ -9143,7 +9143,7 @@ class DeviceInformationFactory final : public tt::IActivationFactory {
         *op = a;
         return S_OK;
     }
-    static HRESULT create_watcher_impl(HSTRING filter, tt::IInspectable *props, int32_t kind, IDeviceWatcher_ **w)
+    static WINAPI HRESULT create_watcher_impl(HSTRING filter, tt::IInspectable *props, int32_t kind, IDeviceWatcher_ **w)
     {
         if (!tt_probe_out_ptr((void **)w)) return E_POINTER;
         std::u16string fstr;
@@ -12688,7 +12688,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
         HRESULT WINAPI IsOfType(uint32_t type, uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = (type == 1 /* File */) ? 1 : 0; return S_OK; }
     } item_;
     ~StorageFileItemImpl() { pthread_mutex_destroy(&mu_); }
-    HRESULT copy_or_move(IStorageFolder_pm_ *dst, HSTRING newName, int32_t option, bool is_move, tt::IInspectable **op)
+    WINAPI HRESULT copy_or_move(IStorageFolder_pm_ *dst, HSTRING newName, int32_t option, bool is_move, tt::IInspectable **op)
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
         if (!dst || !tt_probe_com_iface(dst, 3, true) || option < 0 || option > 2) return E_INVALIDARG;
@@ -12942,7 +12942,7 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
     ItemTearOff item_;
     ~StorageFolderItemImpl() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT enum_children_async(int kind /* 1=files, 2=folders, 3=both */, tt::IInspectable **op)
+    WINAPI HRESULT enum_children_async(int kind /* 1=files, 2=folders, 3=both */, tt::IInspectable **op)
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
         std::u16string dir;
@@ -12992,7 +12992,7 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
         return wr_publish(op, pub_o);
     }
 
-    HRESULT get_child_async(HSTRING name, int want_kind /* 0=any, 1=file, 2=folder */, tt::IInspectable **op)
+    WINAPI HRESULT get_child_async(HSTRING name, int want_kind /* 0=any, 1=file, 2=folder */, tt::IInspectable **op)
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
         std::u16string child;
@@ -14295,7 +14295,7 @@ class MediaTranscoderImpl final : public IMediaTranscoder_ {
     uint8_t reencode_ = 0, hwaccel_ = 1;
     struct EffectDef { std::u16string id; uint8_t req = 0; tt::IInspectable *cfg = nullptr; };
     std::vector<EffectDef> audio_effects_, video_effects_;
-    HRESULT add_effect(std::vector<EffectDef> &vec, HSTRING id, uint8_t req, tt::IInspectable *cfg)
+    WINAPI HRESULT add_effect(std::vector<EffectDef> &vec, HSTRING id, uint8_t req, tt::IInspectable *cfg)
     {
         SelfPin self_pin(static_cast<IMediaTranscoder_ *>(this));
         tt::Box<std::u16string> s;
@@ -14884,7 +14884,7 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
     double rate_ = 1.0, volume_ = 1.0;
     SystemMediaTransportControlsImpl *smtc_ = nullptr;
     WeakRefSourceTearOff weak_;
-    HRESULT add_mp_handler(std::vector<std::pair<int64_t, MpHandlerBox *>> &vec, tt::IUnknown *h, EventRegistrationToken *t)
+    WINAPI HRESULT add_mp_handler(std::vector<std::pair<int64_t, MpHandlerBox *>> &vec, tt::IUnknown *h, EventRegistrationToken *t)
     {
         if (!tt_probe_write_obj(t)) return E_POINTER;
         int64_t tok = next_event_token();
@@ -23654,7 +23654,7 @@ struct AppxDeployState {
 static pthread_mutex_t g_appx_mu = PTHREAD_MUTEX_INITIALIZER;
 static AppxDeployState *g_appx_state = nullptr;
 
-static AppxDeployState *ensure_appx_state_locked()
+static WINAPI AppxDeployState *ensure_appx_state_locked()
 {
     if (!g_appx_state) g_appx_state = new (std::nothrow) AppxDeployState();
     return g_appx_state;

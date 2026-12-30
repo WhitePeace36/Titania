@@ -785,7 +785,7 @@ static void mirror_region_x(pixman_region32_t *dst, const pixman_region32_t *src
     if (!out.empty()) pixman_region32_init_rects(dst, out.data(), (int)out.size());
     else pixman_region32_init(dst);
 }
-int gdi_select_clip_region(gdi_dc *dc, pixman_region32_t *in_rgn, int mode, bool mirror_rtl)
+static WINAPI int gdi_select_clip_region_ms(gdi_dc *dc, pixman_region32_t *in_rgn, int mode, bool mirror_rtl)
 {
     if (!in_rgn) {
         if (mode != 5 /* RGN_COPY */) return 0;
@@ -829,9 +829,13 @@ int gdi_select_clip_region(gdi_dc *dc, pixman_region32_t *in_rgn, int mode, bool
     dc_fast_publish(dc);
     return clip_type(dc);
 }
+int gdi_select_clip_region(gdi_dc *dc, pixman_region32_t *in_rgn, int mode, bool mirror_rtl)
+{
+    return gdi_select_clip_region_ms(dc, in_rgn, mode, mirror_rtl);
+}
 static WINAPI __attribute__((noinline, cold)) int ext_select_clip_rgn_locked_ms(gdi_dc *dc, gdi_region *r, int mode)
 {
-    return gdi_select_clip_region(dc, r ? &r->r : nullptr, mode, true);
+    return gdi_select_clip_region_ms(dc, r ? &r->r : nullptr, mode, true);
 }
 static WINAPI __attribute__((noinline, cold)) int ext_select_clip_rgn_slow_ms(HDC h, HGDIOBJ rgn, int mode)
 {
@@ -841,7 +845,7 @@ static WINAPI __attribute__((noinline, cold)) int ext_select_clip_rgn_slow_ms(HD
     gdi_region *r = rgn ? get_region(rgn) : nullptr;
     if (rgn && !r) return 0;
     if (dc->mf) tt_mf_clip_rgn(dc, r ? &r->r : nullptr, mode);
-    return gdi_select_clip_region(dc, r ? &r->r : nullptr, mode, true);
+    return gdi_select_clip_region_ms(dc, r ? &r->r : nullptr, mode, true);
 }
 static WINAPI TT_NOSP int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
 {
@@ -864,7 +868,7 @@ static WINAPI TT_NOSP int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
     return ext_select_clip_rgn_slow_ms(h, rgn, mode);
 }
 WINAPI TT_NOSP int tt_gdi::tt_SelectClipRgn(HDC h, HGDIOBJ rgn) { return tt_ExtSelectClipRgn(h, rgn, 5); }
-static int clip_rect_op_locked(gdi_dc *dc, int l, int t, int r, int b, bool exclude)
+static WINAPI int clip_rect_op_locked(gdi_dc *dc, int l, int t, int r, int b, bool exclude)
 {
     if (dc->mf) tt_mf_rect(dc, exclude ? MF_EXCLUDE : MF_INTERSECT, l, t, r, b);
     RECT lr = { l, t, r, b }, d = gdi_rect_to_dev(dc, &lr);

@@ -241,7 +241,7 @@ static void w32_init()
 #undef U
 #undef G
 }
-void w32_load(void) { pthread_once(&w32_once, w32_init); }
+WINAPI void w32_load(void) { pthread_once(&w32_once, w32_init); }
 
 namespace {
 struct ThreadStart { void (*fn)(void *); void *ctx; };
@@ -367,7 +367,7 @@ AM_MEDIA_TYPE *mt_dup(const AM_MEDIA_TYPE *src)
     if (m && mt_copy(m, src) < 0) { tt_CoTaskMemFree(m); m = nullptr; }
     return m;
 }
-void mt_delete(AM_MEDIA_TYPE *mt)
+WINAPI void mt_delete(AM_MEDIA_TYPE *mt)
 {
     if (!mt || !tt_mem_writable(mt, sizeof *mt)) return;
     tt::CallRefs refs;
@@ -1954,7 +1954,7 @@ void BaseFilter::notify(LONG code, LONG_PTR p1, LONG_PTR p2)
     s->Notify(code, p1, p2);
 }
 
-IMediaSeeking_ *PassThruSeeking::up()
+WINAPI IMediaSeeking_ *PassThruSeeking::up()
 {
     if (!pin_) return nullptr;
     IPin_ *peer = nullptr;

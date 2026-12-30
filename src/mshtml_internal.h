@@ -265,7 +265,7 @@ void tt_mshtml_dom_ingest_html(const std::shared_ptr<DomTree> &tree, const std::
 std::u16string tt_mshtml_dom_serialize_html(const std::shared_ptr<DomTree> &tree);
 std::u16string tt_mshtml_dom_get_title(const std::shared_ptr<DomTree> &tree);
 void tt_mshtml_dom_set_title(const std::shared_ptr<DomTree> &tree, const std::u16string &title);
-float tt_mshtml_dom_get_document_mode(const std::shared_ptr<DomTree> &tree);
+WINAPI float tt_mshtml_dom_get_document_mode(const std::shared_ptr<DomTree> &tree);
 void tt_mshtml_dom_set_document_mode(const std::shared_ptr<DomTree> &tree, float mode, bool locked);
 bool tt_mshtml_dom_is_standards_mode(const std::shared_ptr<DomTree> &tree);
 bool tt_mshtml_dom_has_explicit_mode(const std::shared_ptr<DomTree> &tree);
@@ -288,7 +288,7 @@ HRESULT tt_mshtml_dom_get_element_by_id(const std::shared_ptr<DomTree> &tree, co
 HRESULT tt_mshtml_dom_get_elements_by_tag(const std::shared_ptr<DomTree> &tree, const std::u16string &tag, void **ppv);
 HRESULT tt_mshtml_dom_get_elements_by_name(const std::shared_ptr<DomTree> &tree, const std::u16string &name, void **ppv);
 HRESULT tt_mshtml_dom_get_elements_by_class(const std::shared_ptr<DomTree> &tree, const std::u16string &cls, void **ppv);
-HRESULT tt_mshtml_dom_get_collection(const std::shared_ptr<DomTree> &tree, DomCollectionKind kind, void **ppv);
+WINAPI HRESULT tt_mshtml_dom_get_collection(const std::shared_ptr<DomTree> &tree, DomCollectionKind kind, void **ppv);
 HRESULT tt_mshtml_dom_get_doc_child_nodes(const std::shared_ptr<DomTree> &tree, void **ppv);
 HRESULT tt_mshtml_dom_get_implementation(const std::shared_ptr<DomTree> &tree, void **ppv);
 HRESULT tt_mshtml_dom_create_range(const std::shared_ptr<DomTree> &tree, void **ppv);

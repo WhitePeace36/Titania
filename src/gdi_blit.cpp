@@ -244,7 +244,7 @@ int tt_gdi::tt_FillRect(HDC h, const RECT *r, HGDIOBJ hb)
     }
     return fill_rect_slow(h, rc.left, rc.top, rc.right, rc.bottom, hb);
 }
-static inline bool paint_for_brush_shared(gdi_dc *dc, HGDIOBJ hb, gdi_paint *p, bool *paint_ok)
+static inline WINAPI bool paint_for_brush_shared(gdi_dc *dc, HGDIOBJ hb, gdi_paint *p, bool *paint_ok)
 {
     bool syscol = (uintptr_t)hb <= 31 && hb != nullptr;
     gdi_obj *cur = syscol ? nullptr : gdi_get_shared(dc->s.brush);
@@ -386,7 +386,7 @@ static BOOL fill_rgn_locked(gdi_dc *dc, gdi_region *r, HGDIOBJ hb)
     p.rop2 = dc->s.rop2;
     return fill_region_logical(dc, &r->r, &p);   /* region coordinates are logical units */
 }
-static BOOL fill_rgn_shared(gdi_dc *dc, HGDIOBJ rgn, HGDIOBJ hb, BOOL *res_out)
+static WINAPI BOOL fill_rgn_shared(gdi_dc *dc, HGDIOBJ rgn, HGDIOBJ hb, BOOL *res_out)
 {
     gdi_region *r = static_cast<gdi_region *>(gdi_get_shared(rgn, G_REGION));
     if (!r) { *res_out = FALSE; return TRUE; }
@@ -734,7 +734,7 @@ static bool blit_area(gdi_dc *dc, long long ox, long long oy, long long dw, long
     return true;
 }
 /* a destination rectangle (x + w may not overflow) */
-static RECT blit_rect(int x, int y, int w, int h)
+static inline __attribute__((always_inline)) RECT blit_rect(int x, int y, int w, int h)
 {
     auto sat = [](long long v) { return (LONG)std::max<long long>(INT_MIN, std::min<long long>(INT_MAX, v)); };
     return { x, y, sat((long long)x + w), sat((long long)y + h) };

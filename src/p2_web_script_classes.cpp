@@ -28847,7 +28847,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         return hr;
     }
 
-    HRESULT do_parse_text(const WCHAR *code, const WCHAR *item_name_w, bool has_delim, DWORD flags, VARIANT *pvarResult,
+    WINAPI HRESULT do_parse_text(const WCHAR *code, const WCHAR *item_name_w, bool has_delim, DWORD flags, VARIANT *pvarResult,
                           DWORD src_ctx = 0, ULONG start_line = 0)
     {
         if (pvarResult) {
@@ -31994,7 +31994,7 @@ class ScriptErrorObj final : public IScriptError_ {
         pthread_mutex_destroy(&mu_);
     }
 public:
-    void set_active_error(IActiveScriptError_ *ase)
+    WINAPI void set_active_error(IActiveScriptError_ *ase)
     {
         tt::SelfPin<ScriptErrorObj> self_pin(this);
         GuestRef<IActiveScriptError_> *na = nullptr;
@@ -37086,7 +37086,7 @@ class MXWriterObj final : public IMXWriter_ {
         }
     }
 
-    HRESULT flush_internal(bool force)
+    WINAPI HRESULT flush_internal(bool force)
     {
         tt::SelfPin<MXWriterObj> self_pin(this);
         tt::CallRefs refs;
@@ -37134,7 +37134,7 @@ class MXWriterObj final : public IMXWriter_ {
         return S_OK;
     }
 
-    HRESULT on_start_doc()
+    WINAPI HRESULT on_start_doc()
     {
         tt::SelfPin<MXWriterObj> self_pin(this);
         ComBox<IUnknown> dom;
@@ -37190,7 +37190,7 @@ class MXWriterObj final : public IMXWriter_ {
         return S_OK;
     }
 
-    HRESULT on_end_doc()
+    WINAPI HRESULT on_end_doc()
     {
         tt::SelfPin<MXWriterObj> self_pin(this);
         ComBox<IUnknown> dom;
@@ -37209,7 +37209,7 @@ class MXWriterObj final : public IMXWriter_ {
         return flush_internal(true);
     }
 
-    HRESULT on_start_elem(const WCHAR *uri, int32_t nUri, const WCHAR *ln, int32_t nLn,
+    WINAPI HRESULT on_start_elem(const WCHAR *uri, int32_t nUri, const WCHAR *ln, int32_t nLn,
                           const WCHAR *qn, int32_t nQn, ISAXAttributes_ *pAttr)
     {
         tt::SelfPin<MXWriterObj> self_pin(this);
@@ -37332,7 +37332,7 @@ class MXWriterObj final : public IMXWriter_ {
         return flush_internal(false);
     }
 
-    HRESULT on_chars(const WCHAR *c, int32_t n, bool raw_no_norm, bool allow_null_in_v3 = true)
+    WINAPI HRESULT on_chars(const WCHAR *c, int32_t n, bool raw_no_norm, bool allow_null_in_v3 = true)
     {
         {
             std::u16string s;
@@ -37435,7 +37435,7 @@ class MXWriterObj final : public IMXWriter_ {
         return S_OK;
     }
 
-    HRESULT on_start_dtd(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
+    WINAPI HRESULT on_start_dtd(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
                          const WCHAR *sys, int32_t nsys)
     {
         std::u16string name, pub_s, sys_s;
@@ -37489,7 +37489,7 @@ class MXWriterObj final : public IMXWriter_ {
         return S_OK;
     }
 
-    HRESULT on_attr_decl(const WCHAR *en, int32_t nen, const WCHAR *an, int32_t nan,
+    WINAPI HRESULT on_attr_decl(const WCHAR *en, int32_t nen, const WCHAR *an, int32_t nan,
                          const WCHAR *ty, int32_t nty, const WCHAR *vd, int32_t nvd,
                          const WCHAR *v, int32_t nv)
     {
@@ -37529,7 +37529,7 @@ class MXWriterObj final : public IMXWriter_ {
         return S_OK;
     }
 
-    HRESULT on_external_entity_decl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
+    WINAPI HRESULT on_external_entity_decl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
                                     const WCHAR *sys, int32_t nsys)
     {
         std::u16string name, pub_s, sys_s;
@@ -37570,7 +37570,7 @@ class MXWriterObj final : public IMXWriter_ {
         return S_OK;
     }
 
-    HRESULT on_notation_decl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
+    WINAPI HRESULT on_notation_decl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
                              const WCHAR *sys, int32_t nsys)
     {
         std::u16string name, pub_s, sys_s;
@@ -37603,7 +37603,7 @@ class MXWriterObj final : public IMXWriter_ {
         return S_OK;
     }
 
-    HRESULT on_unparsed_entity_decl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
+    WINAPI HRESULT on_unparsed_entity_decl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
                                     const WCHAR *sys, int32_t nsys, const WCHAR *notn, int32_t nnotn)
     {
         std::u16string name, pub_s, sys_s, not_s;
@@ -41641,7 +41641,7 @@ static HRESULT create_sax_reader(const GUID &iid, void **out)
     return hr;
 }
 
-static HRESULT dll_get_class_object_checked(const GUID *const *list, size_t n,
+static WINAPI HRESULT dll_get_class_object_checked(const GUID *const *list, size_t n,
                                             const GUID *rclsid, const GUID *riid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;

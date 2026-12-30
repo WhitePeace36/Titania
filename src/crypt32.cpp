@@ -253,7 +253,7 @@ context *ctx_addref(context *c)
 /* a store's context: the last reference drops under the store lock, so that a concurrent delete or
  * RESYNC (which free contexts without references, under the same lock) and this release never both
  * free it (bug: the unlocked decrement let both see "no references") */
-void ctx_release(context *c)
+WINAPI void ctx_release(context *c)
 {
     if (!c) return;
     store *s = c->st;
@@ -832,7 +832,7 @@ BOOL store_add(store *s, cdata *d, cprops *src_props, context *link_to, DWORD di
     return r;
 }
 /* remove one context from its store; the caller still holds its reference */
-BOOL store_remove(context *c)
+WINAPI BOOL store_remove(context *c)
 {
     store *s = c->st;
     if (!s || s == world()) return TRUE;
@@ -2442,7 +2442,7 @@ static WINAPI BOOL tt_CertGetStoreProperty(void *h, DWORD id, void *out, DWORD *
 }
 
 /* ================================================================== context creation, add, enum, delete */
-static const void *create_ctx(ctype t, DWORD enc, const BYTE *der, DWORD n)
+static WINAPI const void *create_ctx(ctype t, DWORD enc, const BYTE *der, DWORD n)
 {
     if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u)\n", (int)t, (unsigned)enc, (unsigned)n);
     if (n > 0 && (!der || !tt_mem_readable(der, n))) {
@@ -2480,7 +2480,7 @@ static WINAPI const void *tt_CertCreateContext(DWORD type, DWORD enc, const BYTE
     if (type < 1 || type > 3) return (void *)(intptr_t)fail(E_INVALIDARG_);
     return create_ctx((ctype)(type - 1), enc, der, n);
 }
-static BOOL add_encoded(ctype t, void *h, DWORD enc, const BYTE *der, DWORD n, DWORD disp, const void **out)
+static WINAPI BOOL add_encoded(ctype t, void *h, DWORD enc, const BYTE *der, DWORD n, DWORD disp, const void **out)
 {
     if (out) {
         if (!tt_mem_writable(out, sizeof(*out))) return fail(E_INVALIDARG_);
@@ -2532,7 +2532,7 @@ static BOOL add_encoded(ctype t, void *h, DWORD enc, const BYTE *der, DWORD n, D
 static WINAPI BOOL tt_CertAddEncodedCertificateToStore(void *s, DWORD enc, const BYTE *der, DWORD n, DWORD disp, const CERT_CONTEXT **out) { return add_encoded(CT_CERT, s, enc, der, n, disp, (const void **)out); }
 static WINAPI BOOL tt_CertAddEncodedCRLToStore(void *s, DWORD enc, const BYTE *der, DWORD n, DWORD disp, const CRL_CONTEXT **out) { return add_encoded(CT_CRL, s, enc, der, n, disp, (const void **)out); }
 static WINAPI BOOL tt_CertAddEncodedCTLToStore(void *s, DWORD enc, const BYTE *der, DWORD n, DWORD disp, const CTL_CONTEXT **out) { return add_encoded(CT_CTL, s, enc, der, n, disp, (const void **)out); }
-static BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, const void **out, bool link)
+static WINAPI BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, const void **out, bool link)
 {
     if (out) {
         if (!tt_mem_writable(out, sizeof(*out))) return fail(E_INVALIDARG_);
@@ -2593,7 +2593,7 @@ static WINAPI BOOL tt_CertAddCertificateLinkToStore(void *s, const CERT_CONTEXT 
 static WINAPI BOOL tt_CertAddCRLLinkToStore(void *s, const CRL_CONTEXT *c, DWORD disp, const CRL_CONTEXT **out) { return add_context(CT_CRL, s, c, disp, (const void **)out, true); }
 static WINAPI BOOL tt_CertAddCTLLinkToStore(void *s, const CTL_CONTEXT *c, DWORD disp, const CTL_CONTEXT **out) { return add_context(CT_CTL, s, c, disp, (const void **)out, true); }
 
-static const void *enum_ctx(ctype t, void *h, const void *prev_pub)
+static WINAPI const void *enum_ctx(ctype t, void *h, const void *prev_pub)
 {
     context *prev = prev_pub ? as_ctx(prev_pub) : nullptr;
     if (prev_pub && (!prev || prev->d->type != t)) return (void *)(intptr_t)fail(E_INVALIDARG_);
@@ -2870,7 +2870,7 @@ bool computed_prop(context *c, DWORD id, std::vector<BYTE> &v, DWORD *err_out)
     }
     return true;
 }
-BOOL get_prop(context *c0, DWORD id, void *out, DWORD *len)
+WINAPI BOOL get_prop(context *c0, DWORD id, void *out, DWORD *len)
 {
     if (!len || !tt_mem_writable(len, sizeof *len)) return fail(E_INVALIDARG_);
     auto fail_prop = [&](DWORD e) { *len = 0; return fail(e); };
@@ -2942,7 +2942,7 @@ bool persists_read_only(context *c)
     }
     return false;
 }
-BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
+WINAPI BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
 {
     cprops *p = c->p;
     switch (id) {
@@ -3111,7 +3111,7 @@ PROP_FNS(CRL, CRL_CONTEXT, CT_CRL)
 PROP_FNS(CTL, CTL_CONTEXT, CT_CTL)
 
 /* ================================================================== serialization APIs, CertSaveStore */
-static BOOL serialize_elem(ctype t, const void *pub, DWORD flags, BYTE *out, DWORD *len)
+static WINAPI BOOL serialize_elem(ctype t, const void *pub, DWORD flags, BYTE *out, DWORD *len)
 {
     context *c = as_ctx(pub);
     if (!c || c->d->type != t || !len) return fail(E_INVALIDARG_);

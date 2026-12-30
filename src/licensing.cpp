@@ -365,7 +365,7 @@ bool is_valid_event_handle(HANDLE h)
     return (bool)tt::handle(h, TT_OBJ_EVENT);
 }
 
-bool sl_valid_handle(HSLC h)
+WINAPI __attribute__((no_stack_protector)) bool sl_valid_handle(HSLC h)
 {
     if (!h) return false;
     pthread_mutex_lock(&sl_lock);
@@ -417,7 +417,7 @@ std::u16string sl_format_offline_iid(const SLID &sku)
 
 /* Helper to allocate a LocalAlloc buffer (freed by caller via LocalFree) and copy payload.
  * Callers must validate peDataType/pcbValue/ppbValue with tt_mem_writable upfront. */
-HRESULT sl_return_blob(SLDATATYPE type, const void *data, UINT size, SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
+WINAPI HRESULT sl_return_blob(SLDATATYPE type, const void *data, UINT size, SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
 {
     if (size && !tt::can_alloc_hw(size)) return E_OUTOFMEMORY;
     BYTE *buf = (BYTE *)tt_local_alloc(size ? size : 1, false);
@@ -429,7 +429,7 @@ HRESULT sl_return_blob(SLDATATYPE type, const void *data, UINT size, SLDATATYPE 
     return S_OK;
 }
 
-HRESULT sl_return_sz(const char16_t *s, SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
+WINAPI HRESULT sl_return_sz(const char16_t *s, SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
 {
     size_t len = 0;
     while (s[len]) len++;
@@ -440,7 +440,7 @@ HRESULT sl_return_sz(const char16_t *s, SLDATATYPE *peDataType, UINT *pcbValue, 
     return sl_return_blob(SL_DATA_SZ, s, (UINT)bytes, peDataType, pcbValue, ppbValue);
 }
 
-HRESULT sl_return_dword(DWORD v, SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
+WINAPI HRESULT sl_return_dword(DWORD v, SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
 {
     return sl_return_blob(SL_DATA_DWORD, &v, sizeof(v), peDataType, pcbValue, ppbValue);
 }
@@ -937,7 +937,7 @@ static WINAPI HRESULT tt_SLGetLicenseInformation(HSLC hSLC, const SLID *pSllId, 
 
 /* ---- Proof of Purchase / Product Keys ---- */
 
-static HRESULT sl_install_pkey_impl(HSLC hSLC, const SLID *pApplicationId, const SLID *pProductSkuId,
+static WINAPI HRESULT sl_install_pkey_impl(HSLC hSLC, const SLID *pApplicationId, const SLID *pProductSkuId,
                                     LPCWSTR pwszPKeyAlgorithm, LPCWSTR pwszPKeyString,
                                     UINT cbPKeySpecificData, const BYTE *pbPKeySpecificData, SLID *pPkeyId)
 {
@@ -1466,7 +1466,7 @@ static WINAPI HRESULT tt_SLDepositStoreToken(HSLC hSLC, UINT cbValue, const BYTE
 
 /* ---- Event Registration & Firing ---- */
 
-static HRESULT sl_register_event_impl(HSLC hSLC, LPCWSTR pwszEventId, const SLID *pApplicationId, HANDLE hEvent)
+static WINAPI HRESULT sl_register_event_impl(HSLC hSLC, LPCWSTR pwszEventId, const SLID *pApplicationId, HANDLE hEvent)
 {
     if (hSLC && !sl_valid_handle(hSLC)) return E_INVALIDARG;
     if (!pwszEventId || !pApplicationId || !hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;
@@ -1507,7 +1507,7 @@ static HRESULT sl_register_event_impl(HSLC hSLC, LPCWSTR pwszEventId, const SLID
     return hr;
 }
 
-static HRESULT sl_unregister_event_impl(HSLC hSLC, LPCWSTR pwszEventId, const SLID *pApplicationId, HANDLE hEvent)
+static WINAPI HRESULT sl_unregister_event_impl(HSLC hSLC, LPCWSTR pwszEventId, const SLID *pApplicationId, HANDLE hEvent)
 {
     if (hSLC && !sl_valid_handle(hSLC)) return E_INVALIDARG;
     if (!pwszEventId || !pApplicationId || !hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;

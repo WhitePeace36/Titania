@@ -289,7 +289,7 @@ public:
         return S_OK;
     }
 };
-HRESULT complete(IAsyncOp **op, bool is_bool, int32_t value, HRESULT error = S_OK)
+WINAPI HRESULT complete(IAsyncOp **op, bool is_bool, int32_t value, HRESULT error = S_OK)
 {
     if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
     AsyncOp *o = new (std::nothrow) AsyncOp(is_bool, value, error);
@@ -534,7 +534,7 @@ public:
     uint64_t paused_at = 0;   /* 100 ns QPC timestamp when paused, 0 when running/stopped (under lock) */
     bool over_at(uint64_t now) const { uint64_t t = total(); return t && now >= started && now - started >= t; }
     bool over() const { return over_at(tt_qpc_fast_100ns()); }   /* the last start's time is up */
-    HRESULT upload_locked();   /* a loaded effect's new parameters into its slot */
+    WINAPI HRESULT upload_locked();   /* a loaded effect's new parameters into its slot */
     HRESULT set(const Params &n) { tt::ScopedLock l(lock); p = n; return upload_locked(); }
 
     HRESULT WINAPI get_Gain(DOUBLE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = tt::locked_copy(lock, gain); return S_OK; }
@@ -836,7 +836,7 @@ public:
 static_assert(alignof(Motor) >= 8 && (offsetof(Motor, master) % 8) == 0 && (offsetof(Motor, paused_at) % 8) == 0, "Motor atomic fields 8-byte aligned");
 #pragma GCC diagnostic pop
 
-HRESULT Effect::upload_locked()
+WINAPI HRESULT Effect::upload_locked()
 {
     if (!motor) return S_OK;   /* parameters of an unloaded effect apply when it is loaded */
     struct ff_effect fe;

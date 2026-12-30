@@ -127,7 +127,7 @@ struct BufferEndGuard {
 
 /* ---- error-returning helpers into ndr::Eng (so C++ destructors run BEFORE SEH raise_rpc) ---- */
 
-DWORD eng_marshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *fmt, bool is_ptr_val, bool is_iface_val)
+WINAPI DWORD eng_marshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *fmt, bool is_ptr_val, bool is_iface_val)
 {
     if (!m || !fmt || !tt_mem_writable(m, sizeof(*m)) || !tt_mem_readable(fmt, 1) || !m->Buffer) return RPC_S_INVALID_ARG;
     BufferEndGuard bg(m);
@@ -154,7 +154,7 @@ unsigned char *eng_marshal(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint
     return nullptr;
 }
 
-DWORD eng_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **ppmem, const uint8_t *fmt, unsigned char must_alloc, bool is_ptr_val, bool is_iface_val)
+WINAPI DWORD eng_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **ppmem, const uint8_t *fmt, unsigned char must_alloc, bool is_ptr_val, bool is_iface_val)
 {
     if (!m || !ppmem || !fmt || !tt_mem_writable(m, sizeof(*m)) || !tt_mem_writable(ppmem, sizeof(*ppmem)) ||
         !tt_mem_readable(fmt, 1) || !m->Buffer) return RPC_S_INVALID_ARG;
@@ -202,7 +202,7 @@ unsigned char *eng_unmarshal(MIDL_STUB_MESSAGE_ *m, unsigned char **ppmem, const
     return nullptr;
 }
 
-DWORD eng_buffersize_err(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *fmt, bool is_ptr_val, bool is_iface_val)
+WINAPI DWORD eng_buffersize_err(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *fmt, bool is_ptr_val, bool is_iface_val)
 {
     if (!m || !fmt || !tt_mem_writable(m, sizeof(*m)) || !tt_mem_readable(fmt, 1)) return RPC_S_INVALID_ARG;
     Eng e(m, M_MARSHAL);
@@ -258,7 +258,7 @@ static DWORD skip_value(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, size_t sz, ui
     if (err) m->Buffer = start;
     return err == ERR_TRIAL_UNKNOWN ? 0 : err;
 }
-DWORD eng_memsize_err(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, ULONG *out_sz)
+WINAPI DWORD eng_memsize_err(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, ULONG *out_sz)
 {
     if (!m || !fmt || !tt_mem_writable(m, sizeof(*m)) || !tt_mem_readable(fmt, 1) || !m->Buffer) return RPC_S_INVALID_ARG;
     BufferEndGuard bg(m);
@@ -471,7 +471,7 @@ struct RPC_ASYNC_STATE_ {
 constexpr ULONG RPC_ASYNC_SIG = 0x43595341u; /* 'ASYC' */
 
 /* Bounds-checked 4-byte align + 20-byte context-handle wire check */
-bool ctx_buf_advance_check(MIDL_STUB_MESSAGE_ *m, uint8_t **aligned_out, uint8_t **cur_out = nullptr)
+WINAPI bool ctx_buf_advance_check(MIDL_STUB_MESSAGE_ *m, uint8_t **aligned_out, uint8_t **cur_out = nullptr)
 {
     uint8_t *buf = nullptr;   /* read once: another thread may move m->Buffer under us */
     if (!m || !tt_peek_copy(&buf, &m->Buffer, sizeof buf) || !buf) return false;
@@ -1804,7 +1804,7 @@ static void unwind_free_mes_dyn(void *p)
     delete u;
 }
 
-static DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, const void *obj)
+static WINAPI DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, const void *obj)
 {
     MIDL_STUB_MESSAGE_ sm;
     RPC_MESSAGE_ rm;
@@ -1980,7 +1980,7 @@ static DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
     return 0;
 }
 
-static DWORD mes_decode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, void *obj)
+static WINAPI DWORD mes_decode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, void *obj)
 {
     MIDL_STUB_MESSAGE_ sm;
     RPC_MESSAGE_ rm;
@@ -2206,7 +2206,7 @@ static WINAPI void tt_NdrMesTypeDecode(void *handle, const MIDL_STUB_DESC_ *desc
     tt_NdrMesTypeDecode2(handle, nullptr, desc, fmt, obj);
 }
 
-static DWORD mes_proc_encode_decode(void *handle, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, uint8_t *frame);
+static WINAPI DWORD mes_proc_encode_decode(void *handle, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, uint8_t *frame);
 #if TT_64
 static WINAPI LONG_PTR tt_NdrMesProcEncodeDecode2(void *handle, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, ...)
 {
@@ -2233,7 +2233,7 @@ static __attribute__((cdecl)) LONG_PTR tt_NdrMesProcEncodeDecode2(void *handle, 
 
 /* Procedure-level pickling: parses MIDL /Oicf proc header + params when fmt starts with a proc handle byte,
  * or falls back to single type format string when raw type format byte is supplied. */
-static DWORD mes_proc_encode_decode(void *handle, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, uint8_t *frame)
+static WINAPI DWORD mes_proc_encode_decode(void *handle, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, uint8_t *frame)
 {
     MesRef h(handle);
     if (!h || !desc || !fmt || !frame) return RPC_S_INVALID_ARG;

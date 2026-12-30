@@ -102,7 +102,7 @@ IMMDeviceEnumerator_ *enumerator()
     tt_com_create(CLSID_MMDeviceEnumerator_, IID_IMMDeviceEnumerator_, (void **)&en);
     return en;
 }
-UINT num_devs(int flow)
+WINAPI UINT num_devs(int flow)
 {
     IMMDeviceEnumerator_ *en = enumerator();
     IMMDeviceCollection_ *col = nullptr;
@@ -1290,7 +1290,7 @@ static WINAPI TT_NOSP MMRESULT tt_waveOutGetID(HANDLE h, UINT *id)
  *   DRV_QUERYFUNCTIONINSTANCEID(SIZE): the MMDevice endpoint ID (how programs and DirectSound match
  *   a winmm device to an IMMDevice); DRV_QUERYDEVICEINTERFACE(SIZE): its device interface path;
  *   DRV_QUERYMAPPABLE: yes. */
-MMRESULT dev_message(int flow, UINT dev, UINT m, DWORD_PTR a, DWORD_PTR b)
+WINAPI MMRESULT dev_message(int flow, UINT dev, UINT m, DWORD_PTR a, DWORD_PTR b)
 {
     constexpr UINT DRV_QUERYMAPPABLE = 0x805, DRV_QUERYDEVICEINTERFACE = 0x80C, DRV_QUERYDEVICEINTERFACESIZE = 0x80D,
         DRV_QUERYFUNCTIONINSTANCEID = 0x811, DRV_QUERYFUNCTIONINSTANCEIDSIZE = 0x812,
@@ -2437,7 +2437,7 @@ void ps_spawn_unwind(void *arg)
     pthread_cond_broadcast(&ps_cv);
 }
 /* plays p to the end (or until stopped) on the calling thread, then frees it */
-BOOL play(player *p, tt::UnwindUndo *handoff = nullptr)
+WINAPI BOOL play(player *p, tt::UnwindUndo *handoff = nullptr)
 {
     tt::UnwindUndo exit_undo(nullptr, ps_play_unwind, /*at_end=*/true);
     tt_nosuspend_enter();
@@ -2642,7 +2642,7 @@ static_assert(sizeof(MIXERCONTROLW_) == 228 && sizeof(MIXERCONTROLA_) == 148);
 static_assert(sizeof(MIXERLINEW_) == 276 + sizeof(void *) && sizeof(MIXERLINEA_) == 164 + sizeof(void *));
 static_assert(sizeof(MIXERLINECONTROLSW_) == 20 + sizeof(void *) && sizeof(MIXERCONTROLDETAILS_) == 16 + 2 * sizeof(void *));
 
-void mixer_notify(DWORD type, DWORD_PTR cb, HANDLE hmx, DWORD control)
+WINAPI void mixer_notify(DWORD type, DWORD_PTR cb, HANDLE hmx, DWORD control)
 {
     switch (type) {
     case CALLBACK_WINDOW: u32_post_msg((HANDLE)cb, MM_MIXM_CONTROL_CHANGE, (WPARAM)hmx, control); break;

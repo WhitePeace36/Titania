@@ -892,14 +892,14 @@ static const char *pcap_guest_const_str(const char *lit)
     return copy;
 }
 
-static bool is_live_pcap(PcapHandle *p)
+static WINAPI __attribute__((no_stack_protector)) bool is_live_pcap(PcapHandle *p)
 {
     if (!p) return false;
     tt::ScopedLock l(g_pcap_lock);
     return g_pcap_handles.count(p) != 0;
 }
 
-static bool is_live_dumper(PcapDumper *d)
+static WINAPI __attribute__((no_stack_protector)) bool is_live_dumper(PcapDumper *d)
 {
     if (!d) return false;
     tt::ScopedLock l(g_pcap_lock);
@@ -1045,7 +1045,7 @@ static const win_eproto tt_eproto_db[] = {
 
 static const char tt_pcap_version[] = "Npcap version 1.79, based on libpcap version 1.10.4";
 
-static void free_win_if_list(win_pcap_if *head)
+static WINAPI void free_win_if_list(win_pcap_if *head)
 {
     while (head) {
         { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_if_nodes.erase(head)) break; }

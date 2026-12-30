@@ -504,7 +504,7 @@ HRESULT null_arg_fault(ULONG_PTR write);
 void mt_free(AM_MEDIA_TYPE *mt);                                   /* FreeMediaType */
 HRESULT mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src);     /* CopyMediaType into an empty dst */
 AM_MEDIA_TYPE *mt_dup(const AM_MEDIA_TYPE *src);                   /* CreateMediaType (CoTaskMemAlloc'd struct) */
-void mt_delete(AM_MEDIA_TYPE *mt);                                 /* DeleteMediaType */
+WINAPI void mt_delete(AM_MEDIA_TYPE *mt);                                 /* DeleteMediaType */
 bool mt_match(const AM_MEDIA_TYPE *partial, const AM_MEDIA_TYPE *full);   /* GUID_NULL fields match anything */
 HRESULT mt_set_format(AM_MEDIA_TYPE *mt, const GUID &fmt, const void *data, ULONG size);   /* E_OUTOFMEMORY: format left empty */
 /* the BITMAPINFOHEADER of a VideoInfo/VideoInfo2 type (nullptr: neither) */
@@ -571,7 +571,7 @@ struct Win32 {
     DWORD (WINAPI *timeGetTime)(void);
 };
 extern Win32 w32;
-void w32_load(void);
+WINAPI void w32_load(void);
 
 /* a Windows thread that can be joined (filters' streaming threads call into application objects) */
 HANDLE thread_start(void (*fn)(void *), void *ctx);
@@ -1103,7 +1103,7 @@ public:
     Renderer *renderer_ = nullptr;
     PassThruSeeking(tt::IUnknown *outer, BasePin *in, Renderer *r = nullptr) : outer_(outer), pin_(in), renderer_(r) {}
     DS_DELEGATE_UNKNOWN(outer_)
-    IMediaSeeking_ *up();
+    WINAPI IMediaSeeking_ *up();
 #define DS_FWD(call) { IMediaSeeking_ *s = up(); if (!s) return E_NOTIMPL; HRESULT hr = s->call; s->Release(); return hr; }
     HRESULT WINAPI GetCapabilities(DWORD *c) override DS_FWD(GetCapabilities(c))
     HRESULT WINAPI CheckCapabilities(DWORD *c) override DS_FWD(CheckCapabilities(c))
