@@ -51,6 +51,7 @@
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
+#include "util/unwind_lock.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/unwind_undo.h"
 #include <pthread.h>
@@ -307,16 +308,19 @@ void sync_undo(void *p)
 }
 BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD *ret)
 {
-    auto *me = new (std::nothrow) tt_xusbh::sync{ h->obj, h, tt_issuer(), false, true, 2, nullptr };
-    if (!me) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    tt::UnwindUndo undo(nullptr, sync_undo, true);
+    tt::UnwindUndo undo((void *)nullptr, sync_undo, true);
+    tt_xusbh::sync *me = nullptr;
     {
         tt::ScopedLock l(xs.lock);
-        __atomic_add_fetch(&h->obj->refs, 1, __ATOMIC_ACQ_REL);
-        me->cancelled = tt_io_closed(h->obj);
-        h->syncs.push_back(me);
-        undo.held(me);
+        me = new (std::nothrow) tt_xusbh::sync{ h->obj, h, tt_issuer(), false, true, 2, nullptr };
+        if (me) {
+            __atomic_add_fetch(&h->obj->refs, 1, __ATOMIC_ACQ_REL);
+            me->cancelled = tt_io_closed(h->obj);
+            h->syncs.push_back(me);
+            undo.held(me);
+        }
     }
+    if (!me) return fail(ERROR_NOT_ENOUGH_MEMORY);
     for (;;) {
         uint64_t g;
         {
@@ -325,27 +329,30 @@ BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD
         }
         tt_joy_pad s;
         bool ok = tt_joy_gamepad(h->joy, &s);
-        tt_object *drop = nullptr;
         bool cancelled = false, done = false;
         {
-            tt::ScopedLock l(xs.lock);
-            cancelled = me->cancelled || tt_process_only_exiter();
-            done = cancelled || wait_done(h, w, ok, s);
-            if (done && !cancelled && ok && w == W_INPUT) { h->have_last = true; h->last = s.packet; }
-            if (done) {
-                if (me->linked) {
-                    unlist_sync(h, me);
-                    me->linked = false;
-                    me->refs--;
-                }
-                undo.end();
-                if (--me->refs == 0) {
-                    drop = me->obj;
-                    delete me;
+            tt::NoStop ns;
+            tt_object *drop = nullptr;
+            {
+                tt::ScopedLock l(xs.lock);
+                cancelled = me->cancelled || tt_process_only_exiter();
+                done = cancelled || wait_done(h, w, ok, s);
+                if (done && !cancelled && ok && w == W_INPUT) { h->have_last = true; h->last = s.packet; }
+                if (done) {
+                    if (me->linked) {
+                        unlist_sync(h, me);
+                        me->linked = false;
+                        me->refs--;
+                    }
+                    undo.end();
+                    if (--me->refs == 0) {
+                        drop = me->obj;
+                        delete me;
+                    }
                 }
             }
+            if (drop) tt_object_release(drop);
         }
-        if (drop) tt_object_release(drop);
         if (done) {
             if (cancelled) return fail(995 /* ERROR_OPERATION_ABORTED */);
             if (!ok) return fail(ERROR_DEVICE_NOT_CONNECTED_);

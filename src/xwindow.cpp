@@ -26,6 +26,8 @@
 #include "util/poll_eintr.h"
 #include "util/fd_pass.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <new>
@@ -431,7 +433,7 @@ pthread_mutex_t xm_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 constexpr size_t XM_POOL_MAX_IDLE = 32;
 constexpr size_t XM_POOL_PEER_IDLE = 16;
 
-int xm_pool_take_idle(pid_t pid)
+int xm_pool_take_idle(pid_t pid, tt::UnwindUndo *on_fd = nullptr)
 {
     int stale[XM_POOL_MAX_IDLE + 8];
     size_t nstale = 0;
@@ -452,6 +454,7 @@ int xm_pool_take_idle(pid_t pid)
                 c.busy = true;
                 c.used = ++xm_pool_clock;
                 got = c.fd;
+                if (on_fd) on_fd->held((void *)(intptr_t)(got + 1));
                 break;
             }
         }
@@ -499,25 +502,29 @@ void tt_xm_unreachable(pid_t pid)
     *slot = { pid, xm_now_ms() + 3000 };
 }
 
-int tt_xm_acquire(pid_t pid, bool enumerate, int *err)
+int tt_xm_acquire(pid_t pid, bool enumerate, int *err, tt::UnwindUndo *on_fd)
 {
     *err = 0;
-    if (int fd = xm_pool_take_idle(pid); fd >= 0) return fd;
+    if (int fd = xm_pool_take_idle(pid, on_fd); fd >= 0) return fd;
     /* enumeration: skips a process that did not answer lately, and keeps no connection (a process with many
      * threads that each listed windows once would hold that many connections at the owner, up to its limit) */
     if (enumerate && xm_skipped(pid)) { *err = 1460; return -1; }
     int fd = tt_hbroker_window_messages(pid, enumerate, err);
     if (fd < 0) {
         if (*err == 1816) {
-            if (int reuse = xm_pool_take_idle(pid); reuse >= 0) { *err = 0; return reuse; }
+            if (int reuse = xm_pool_take_idle(pid, on_fd); reuse >= 0) { *err = 0; return reuse; }
         }
         if (enumerate && *err != 1816) tt_xm_unreachable(pid);
         return -1;   /* (the limit: not unreachable) */
     }
-    if (enumerate) return fd;
+    if (enumerate) {
+        if (on_fd) { tt::NoStop ns; on_fd->held((void *)(intptr_t)(fd + 1)); }
+        return fd;
+    }
     tt::ScopedLock l(xm_pool_lock);
     if (!xm_pool) xm_pool = new (std::nothrow) std::vector<xm_conn>();
     if (xm_pool) xm_pool->push_back({ pid, fd, true, ++xm_pool_clock });
+    if (on_fd) on_fd->held((void *)(intptr_t)(fd + 1));
     return fd;
 }
 void tt_xm_release(int fd, bool ok)

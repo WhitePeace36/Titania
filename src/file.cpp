@@ -33,6 +33,7 @@
 #include "util/sd_tail.h"
 #include "util/open_eintr.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/wow64_mirror.h"
 #include "file_internal.h"
 #include "util/dos_attrib.h"
@@ -3287,12 +3288,76 @@ static inline bool file_pseudo_handle(HANDLE h)
     LONG_PTR v = (LONG_PTR)h;
     return v == -1 || v == -2 || v == -4 || v == -5 || v == -6;
 }
-static NTSTATUS nt_file_validate_event(HANDLE ev, tt::Ref &eobj)
+struct FileObjGuard {
+    tt_object *o = nullptr;
+    tt_retire_obj_node *rn = nullptr;
+    tt::UnwindUndo u;
+    [[gnu::always_inline]] explicit FileObjGuard(tt_object *obj = nullptr)
+        : o(obj), u((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true)
+    {
+        if (o) {
+            tt::NoStop ns;
+            rn = tt_retire_obj_alloc(o);
+            u.held(rn);
+        }
+    }
+    [[gnu::always_inline]] void adopt_under_nostop(tt::Ref &r)
+    {
+        o = r.release();
+        if (o) {
+            rn = tt_retire_obj_alloc(o);
+            u.held(rn);
+        }
+    }
+    [[gnu::always_inline]] ~FileObjGuard()
+    {
+        if (o || rn) {
+            tt::NoStop ns;
+            u.end();
+            if (rn) { tt_retire_obj_free(rn); rn = nullptr; }
+            if (o) { tt_object *drop = o; o = nullptr; tt_object_release(drop); }
+        }
+    }
+    tt_object *get() const { return o; }
+    tt_object *operator->() const { return o; }
+    explicit operator bool() const { return o != nullptr; }
+    FileObjGuard(const FileObjGuard &) = delete;
+    FileObjGuard &operator=(const FileObjGuard &) = delete;
+};
+struct file_nt_req_retire { tt_nt_req *q; file_nt_req_retire *next; };
+static file_nt_req_retire *g_file_nt_req_retired = nullptr;
+static void file_nt_req_drain(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_file_nt_req_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    file_nt_req_retire *list = __atomic_exchange_n(&g_file_nt_req_retired, (file_nt_req_retire *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        file_nt_req_retire *nx = list->next;
+        tt_nt_req_unpin(list->q);
+        delete list;
+        list = nx;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_file_nt_req_drain_hook, file_nt_req_drain)
+static void file_nt_req_at_end(void *p)
+{
+    auto *n = (file_nt_req_retire *)p;
+    if (!n) return;
+    file_nt_req_retire *h = __atomic_load_n(&g_file_nt_req_retired, __ATOMIC_RELAXED);
+    do { n->next = h; }
+    while (!__atomic_compare_exchange_n(&g_file_nt_req_retired, &h, n, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_file_nt_req_drain_hook);
+}
+static NTSTATUS nt_file_validate_event(HANDLE ev, FileObjGuard &eobj)
 {
     if (!ev) return STATUS_SUCCESS;
     if (file_pseudo_handle(ev)) return (NTSTATUS)0xC0000024;
     DWORD ea = 0;
-    eobj = tt_ref_rights(ev, 0, &ea);
+    {
+        tt::NoStop ns;
+        tt::Ref er = tt_ref_rights(ev, 0, &ea);
+        eobj.adopt_under_nostop(er);
+    }
     if (!eobj) return (NTSTATUS)0xC0000008;
     if (eobj->type != TT_OBJ_EVENT) return (NTSTATUS)0xC0000024;
     if (ea && !(ea & 0x2 /* EVENT_MODIFY_STATE */)) return (NTSTATUS)0xC0000022;
@@ -3339,7 +3404,7 @@ static void nt_sync_done(NTSTATUS st, tt_object *ev)
     if (ev && (((ULONG)st >> 30) != 3 || st == (NTSTATUS)0xC0000011 /* STATUS_END_OF_FILE */)) tt_event_set(ev);
 }
 extern bool tt_sock_synchronous(tt_object *o);   /* ws2_32.cpp */
-static bool nt_asynchronous(const tt::Ref &f)
+static bool nt_asynchronous(const FileObjGuard &f)
 { return f->type == TT_OBJ_FILE && f->u.file.overlapped && !(f->u.file.sock && tt_sock_synchronous(f.get())); }
 /* NtReadFile/NtWriteFile on a handle opened for asynchronous I/O */
 static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, void *io, void *buf, ULONG len,
@@ -3353,6 +3418,7 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
         if (!has_off || (off < 0 && !(write && off == -1))) return (NTSTATUS)0xC000000D;
         if (o->u.file.sock || o->u.file.comm) off = 0;
     } else off = 0;
+    file_nt_req_drain();
     tt_nt_req *q = tt_nt_req_begin(o, io, ev, apc, ctx, off);
     if (!q) return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
     DWORD saved = tt_get_last_error(), done = 0;
@@ -3362,7 +3428,14 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
     /* Win11 (ARC Raiders): buffered regular-file NtReadFile/NtWriteFile with no Event, no APC, and no
      * IOCP completion key (port && ctx) completes synchronously for full-length success, while zero-length
      * reads, short EOF reads, and error completions (STATUS_END_OF_FILE) report STATUS_PENDING (ntdll:file). */
+    tt::UnwindUndo q_undo((void *)nullptr, file_nt_req_at_end, /*at_end=*/true);
+    file_nt_req_retire *qn = nullptr;
     if (!ok && e == 997 && reg && !o->u.file.unbuffered && !ev && !apc && !(o->port && ctx)) {
+        {
+            tt::NoStop ns;
+            qn = new (std::nothrow) file_nt_req_retire{ q, nullptr };
+            if (qn) q_undo.held(qn);
+        }
         tt_ov_wait_sync(&q->ov);
         NTSTATUS cst = (NTSTATUS)__atomic_load_n(&q->ov.Internal, __ATOMIC_ACQUIRE);
         if (cst == 0 && (write || (len > 0 && (ULONG)q->ov.InternalHigh == len))) { st = 0; ok = TRUE; e = 0; }
@@ -3373,13 +3446,18 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
     }
     /* the few devices that do not know OVERLAPPED (/dev/null): done */
     if (ok && !__atomic_load_n(&q->completed, __ATOMIC_ACQUIRE)) tt_nt_req_complete(o, q, 0, done, true);
-    st = tt_nt_req_end(q, ok, e, st);
+    {
+        tt::NoStop ns;
+        q_undo.end();
+        delete qn;
+        st = tt_nt_req_end(q, ok, e, st);
+    }
     tt_set_last_error(saved);
     return st;
 }
 static WINAPI __attribute__((noinline)) NTSTATUS nt_write_reg_ms(tt_object *o, IO_STATUS_BLOCK_ *io, const void *buf, ULONG len)
 {
-    tt::Ref hold(o);
+    FileObjGuard hold(o);
     int fd = o->u.file.fd;
     DWORD first = len > 1 && sync_wfail_hook() ? len / 2 : len;
     int64_t r;
@@ -3402,7 +3480,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_write_reg_ms(tt_object *o, I
 static WINAPI __attribute__((noinline)) NTSTATUS nt_write_slow_ms(tt_object *raw_o, HANDLE h, HANDLE ev, void *apc, void *apc_ctx,
                                                                   IO_STATUS_BLOCK_ *io, const void *buf, ULONG len, LONGLONG *off, ULONG *key)
 {
-    tt::Ref fobj(raw_o), eobj;
+    FileObjGuard fobj(raw_o), eobj;
     bool ok_type = fobj->type == TT_OBJ_FILE || fobj->type == TT_OBJ_SOCKET ||
                    (fobj->type == TT_OBJ_CUSTOM && fobj->u.custom.kind == 0x43534231 /* CSB_KIND */);
     if (!ok_type) return (NTSTATUS)0xC0000024;
@@ -3515,7 +3593,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_large_nt_read(const tt_
 }
 static WINAPI __attribute__((noinline)) NTSTATUS nt_read_reg_ms(tt_object *o, IO_STATUS_BLOCK_ *io, void *buf, ULONG len)
 {
-    tt::Ref hold(o);
+    FileObjGuard hold(o);
     int fd = o->u.file.fd;
     DWORD first = len > 1 && sync_rshort_hook() ? len / 2 : len;
     int64_t r;
@@ -3538,7 +3616,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_read_reg_ms(tt_object *o, IO
 static WINAPI __attribute__((noinline)) NTSTATUS nt_read_slow_ms(tt_object *raw_o, HANDLE h, HANDLE ev, void *apc, void *apc_ctx,
                                                                  IO_STATUS_BLOCK_ *io, void *buf, ULONG len, LONGLONG *off, ULONG *key, const void *ra)
 {
-    tt::Ref fobj(raw_o), eobj;
+    FileObjGuard fobj(raw_o), eobj;
     bool ok_type = fobj->type == TT_OBJ_FILE || fobj->type == TT_OBJ_SOCKET;
     if (!ok_type) return (NTSTATUS)0xC0000024;
     NTSTATUS pst = 0;

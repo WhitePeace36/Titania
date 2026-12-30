@@ -23415,3 +23415,22 @@ src/mmdevapi.cpp                      ^test_h48_p1_ter08_com_w2_1440\b
 src/mmio.cpp                          ^test_h48_p1_ter08_com_w2_1440\b
 src/winmm_driver.cpp                  ^test_h48_p1_ter08_com_w2_1440\b
 tests/test_h48_p1_ter08_com_w2_1440.c ^test_h48_p1_ter08_com_w2_1440\b
+
+# test_h48_p1_ter08_io_w1_1440: H48-TER-08 Wave 1 pre-arm/post-disarm TerminateThread leak fixes across 14 I/O & IPC files
+src/file.cpp                           ^test_h48_p1_ter08_io_w1_1440\b
+src/ws2_32_afd.cpp                     ^test_h48_p1_ter08_io_w1_1440\b
+src/ws2_32_internal.h                  ^test_h48_p1_ter08_io_w1_1440\b
+src/file_lock.cpp                      ^test_h48_p1_ter08_io_w1_1440\b
+src/dirwatch.cpp                       ^test_h48_p1_ter08_io_w1_1440\b
+src/pipe.cpp                           ^test_h48_p1_ter08_io_w1_1440\b
+src/xusb.cpp                           ^test_h48_p1_ter08_io_w1_1440\b
+src/xwindow.cpp                        ^test_h48_p1_ter08_io_w1_1440\b
+include/xwindow.h                      ^test_h48_p1_ter08_io_w1_1440\b
+src/user32_xproc.cpp                   ^test_h48_p1_ter08_io_w1_1440\b
+src/user32_hooks.cpp                   ^test_h48_p1_ter08_io_w1_1440\b
+src/user32_display.cpp                 ^test_h48_p1_ter08_io_w1_1440\b
+src/rpcrt4_ext.cpp                     ^test_h48_p1_ter08_io_w1_1440\b
+src/rasapi32.cpp                       ^test_h48_p1_ter08_io_w1_1440\b
+src/schannel.cpp                       ^test_h48_p1_ter08_io_w1_1440\b
+src/ws2_32_dns.cpp                     ^test_h48_p1_ter08_io_w1_1440\b
+tests/test_h48_p1_ter08_io_w1_1440.c   ^test_h48_p1_ter08_io_w1_1440\b

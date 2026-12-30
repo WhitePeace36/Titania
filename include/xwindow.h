@@ -343,7 +343,8 @@ static_assert(sizeof(tt_xm_hdr) == 72, "one layout for 32- and 64-bit processes"
  * none is free: a procedure run while the thread waits may talk to the same process), -1 when the
  * process is not reachable; given back with tt_xm_release (ok false: it is closed, after a timeout
  * or an error) */
-int  tt_xm_acquire(pid_t pid, bool enumerate, int *err);   /* *err: 1460 try again, 1816 at the owner's limit, else unreachable */
+namespace tt { class TryBuf; class UnwindUndo; }
+int  tt_xm_acquire(pid_t pid, bool enumerate, int *err, tt::UnwindUndo *on_fd = nullptr);   /* *err: 1460 try again, 1816 at the owner's limit, else unreachable */
 void tt_xm_release(int fd, bool ok);
 void tt_xm_thread_exit(void);               /* closes all of the calling thread's */
 /* the live processes (not this one) that own windows in the session's table */
@@ -355,7 +356,6 @@ int  tt_xm_send(int fd, const tt_xm_hdr *h, const void *data, size_t n, bool non
 void tt_xm_unreachable(pid_t pid);          /* pid did not answer: skipped for a few seconds */
 int  tt_xm_live_connections(void);
 /* one packet; payload into *out. false: EOF or error */
-namespace tt { class TryBuf; }
 bool tt_xm_read(int fd, tt_xm_hdr *h, tt::TryBuf *out);
 bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out);
 /* WinEvent hooks of the session (xwindow.cpp): a hook of ours in the shared table (its slot, -1: none: it

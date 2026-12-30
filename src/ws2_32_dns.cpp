@@ -10,7 +10,9 @@
 #include "util/io_threads.h"
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
@@ -1282,16 +1284,6 @@ void gai_unlink_locked(gai_req *q)
     for (size_t i = 0; i < gai_pending.size(); i++)
         if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; }
 }
-void gai_retire_locked(gai_req *q, int n)
-{
-    if (n <= 0) return;
-    q->retired_refs += n;
-    if (!q->retire_queued) {
-        q->retire_queued = true;
-        q->next_retire = gai_retired;
-        __atomic_store_n(&gai_retired, q, __ATOMIC_RELEASE);
-    }
-}
 void gai_drain_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&gai_retired, __ATOMIC_ACQUIRE), 1)) return;
@@ -1309,6 +1301,18 @@ void gai_drain_retired()
             q->retired_refs = 0;
         }
         if (n > 0 && !__atomic_sub_fetch(&q->refs, n, __ATOMIC_ACQ_REL)) delete q;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_gai_drain_hook, gai_drain_retired)
+void gai_retire_locked(gai_req *q, int n)
+{
+    if (n <= 0) return;
+    q->retired_refs += n;
+    if (!q->retire_queued) {
+        q->retire_queued = true;
+        q->next_retire = gai_retired;
+        __atomic_store_n(&gai_retired, q, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_gai_drain_hook);
     }
 }
 void gai_worker_unwind(void *p)
@@ -1398,6 +1402,7 @@ static WINAPI DWORD gai_thread(void *p)
             if (q->ov_done) {
                 aborted = true;
                 q_undo.end();
+                tt_nosuspend_enter();
             } else {
                 q->worker_started = true;
                 for (;;) {
@@ -1416,7 +1421,7 @@ static WINAPI DWORD gai_thread(void *p)
                 }
             }
         }
-        if (aborted) { gai_unref(q); return 0; }
+        if (aborted) { gai_unref(q); tt_nosuspend_leave(); return 0; }
         /* Fault-safe guest writes + completion fence under tt_nosuspend (entered before dropping q->m):
          * keep q in gai_pending until ov_done is set so concurrent GetAddrInfoExCancel waits for completion. */
         if (!tt_poke(q->result, res) && res) drop = res;
@@ -1444,9 +1449,9 @@ static WINAPI DWORD gai_thread(void *p)
             gai_unlink_locked(q);
         }
         q_undo.end();
-        tt_nosuspend_leave();
         gai_unref(q);
         if (drop) tt_FreeAddrInfoExW(drop);
+        tt_nosuspend_leave();
     }
     if (cb && tt_code_callable((const void *)cb)) { tt::AppCall app; cb((DWORD)r, 0, ov); }
     return 0;
@@ -1510,34 +1515,49 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     /* Prime cached host/computer names on this Windows thread before publishing q so gai_lookup
      * (native pthread, no TEB) never triggers first-time registry access / token_of(-6) -> tt_teb(). */
     (void)tt_fp::dns_host_name(); (void)tt_fp::computer_name();
+    tt::UnwindUndo spawn_undo((void *)nullptr, gai_spawn_unwind, /*at_end=*/true);
+    gai_req *q = nullptr;
+    int fail_err = 0;
+    {
+        tt::NoStop ns;
+        q = new (std::nothrow) gai_req();
+        if (!q) {
+            free(name_snap); free(serv_snap);
+            fail_err = ERROR_NOT_ENOUGH_MEMORY;
+        } else {
+            q->name = name_snap; q->name_len = nlen; q->service = serv_snap; q->has_hints = hints;
+            if (hints) q->hints = hints_snap;
+            q->result = result; q->ov = ov; q->cb = cb;
+            q->timeout_ms = timeout ? (int64_t)to_snap.tv_sec * 1000 + to_snap.tv_usec / 1000 : -1;
+            tt::ScopedLock l(gai_lock);
+            if (tt::try_vec_grow(gai_pending, gai_pending.size() + 1)) {
+                q->id = gai_next++;
+                gai_pending.push_back(q);
+                spawn_undo.held(q);
+            } else {
+                delete q;
+                q = nullptr;
+                fail_err = WSAENOBUFS;
+            }
+        }
+    }
+    if (fail_err) {
+        if (fail_err == ERROR_NOT_ENOUGH_MEMORY) {
+            *result = nullptr;
+        } else {
+            ov->Pointer = result;
+            *result = nullptr;
+            if (!cb) tt_overlapped_start(ov);
+            tt_poke<true>(&ov->Internal, (ULONG_PTR)WSAENOBUFS);
+            tt_ov_wake_if_needed(ov);
+        }
+        set_wsa(fail_err);
+        return fail_err;
+    }
     ov->Pointer = result;   /* as Windows leaves it */
-    gai_req *q = new (std::nothrow) gai_req();
-    if (!q) { free(name_snap); free(serv_snap); *result = nullptr; set_wsa(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
-    q->name = name_snap; q->name_len = nlen; q->service = serv_snap; q->has_hints = hints;
-    if (hints) q->hints = hints_snap;
-    q->result = result; q->ov = ov; q->cb = cb;
-    q->timeout_ms = timeout ? (int64_t)to_snap.tv_sec * 1000 + to_snap.tv_usec / 1000 : -1;
     *result = nullptr;
     if (!cb) tt_overlapped_start(ov);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAEINPROGRESS, __ATOMIC_RELEASE);
-    tt::UnwindUndo spawn_undo((void *)nullptr, gai_spawn_unwind, /*at_end=*/true);
-    bool pushed = false;
-    {
-        tt::ScopedLock l(gai_lock);
-        if (tt::try_vec_grow(gai_pending, gai_pending.size() + 1)) {
-            q->id = gai_next++;
-            gai_pending.push_back(q);
-            spawn_undo.held(q);
-            pushed = true;
-        }
-    }
-    if (!pushed) {
-        tt_poke<true>(&ov->Internal, (ULONG_PTR)WSAENOBUFS);
-        tt_ov_wake_if_needed(ov);
-        delete q;
-        set_wsa(WSAENOBUFS);
-        return WSAENOBUFS;
-    }
     if (cancel) *cancel = (HANDLE)q->id;
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     tt_nosuspend_enter();
@@ -1563,10 +1583,10 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
             gai_unlink_locked(q);
         }
         spawn_undo.end();
-        tt_nosuspend_leave();
         if (pr) gai_unref(q);
         gai_unref(q);
         gai_unref(q);
+        tt_nosuspend_leave();
         set_wsa(WSAENOBUFS);
         return WSAENOBUFS;
     }

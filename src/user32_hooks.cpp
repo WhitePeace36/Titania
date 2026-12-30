@@ -155,14 +155,15 @@ static void hooks_reap(void)
         free(h);
     }
 }
-static void hook_put(tt_hook *h)
+static void hook_put_disarm(tt_hook *h, tt::UnwindUndo *u)
 {
-    if (__atomic_sub_fetch(&h->state, 1u, __ATOMIC_SEQ_CST) == HOOK_DEAD) hooks_reap();
-}
-/* at_end=true UnwindUndo callback: atomic decrement avoids lock/TLS teardown hazards */
-static void hook_put_plain(void *p)
-{
-    __atomic_sub_fetch(&((tt_hook *)p)->state, 1u, __ATOMIC_SEQ_CST);
+    bool reap;
+    {
+        tt::NoStop ns;
+        if (u) u->end();
+        reap = (__atomic_sub_fetch(&h->state, 1u, __ATOMIC_SEQ_CST) == HOOK_DEAD);
+    }
+    if (reap) hooks_reap();
 }
 
 /* The hooks running on this thread, the innermost last. A hook may leave by an exception or a longjmp, past hook_invoke:
@@ -176,6 +177,7 @@ struct hook_frame {
     const volatile uintptr_t *mark;
     uintptr_t serial;
     tt_hook *hook;
+    tt::UnwindUndo *undo;
     bool unicode; /* the kind its parameters are in */
     const void *cwp_src;
     size_t cwp_sz;
@@ -187,6 +189,25 @@ static pthread_once_t hook_frames_once = PTHREAD_ONCE_INIT;
 static __thread hook_frame *frames;
 static __thread int nframes;
 static __thread uintptr_t frame_serial;
+/* at_end=true UnwindUndo callback: atomic decrement avoids lock/TLS teardown hazards.
+ * On same-thread SEH/RtlUnwind (!tt_unwind_ending), pop the topmost matching frames[] slot
+ * so a later frames_unwound(sp) cannot double-unref h; on TerminateThread (tt_unwind_ending),
+ * never touch victim TLS frames[]. */
+static void hook_put_plain(void *p)
+{
+    if (!p) return;
+    tt_hook *h = (tt_hook *)p;
+    if (!tt_unwind_ending && frames) {
+        for (int i = nframes - 1; i >= 0; i--) {
+            if (frames[i].hook == h) {
+                nframes--;
+                memmove(&frames[i], &frames[i + 1], (size_t)(nframes - i) * sizeof frames[0]);
+                break;
+            }
+        }
+    }
+    __atomic_sub_fetch(&h->state, 1u, __ATOMIC_SEQ_CST);
+}
 static void hook_frames_dtor(void *p) { frames = NULL; free(p); }
 static void hook_frames_init(void) { hook_frames_key_ok = pthread_key_create(&hook_frames_key, hook_frames_dtor) == 0; }
 static hook_frame *ensure_frames(void)
@@ -210,10 +231,17 @@ static inline bool on_stack(uintptr_t sp)
 }
 static void frame_drop(int i)   /* and the hook's hold */
 {
-    tt_hook *h = frames[i].hook;
-    nframes--;
-    memmove(&frames[i], &frames[i + 1], (size_t)(nframes - i) * sizeof frames[0]);
-    hook_put(h);
+    bool reap;
+    {
+        tt::NoStop ns;
+        tt_hook *h = frames[i].hook;
+        tt::UnwindUndo *u = frames[i].undo;
+        nframes--;
+        memmove(&frames[i], &frames[i + 1], (size_t)(nframes - i) * sizeof frames[0]);
+        if (u) u->end();
+        reap = (__atomic_sub_fetch(&h->state, 1u, __ATOMIC_SEQ_CST) == HOOK_DEAD);
+    }
+    if (reap) hooks_reap();
 }
 static WINAPI __attribute__((noinline, cold)) void frame_drop_cold(int i)
 {
@@ -250,22 +278,24 @@ static LRESULT call_create_hook(tt_hook *h, int code, WPARAM wp, LPARAM lp)
 }
 /* calls a held hook and lets it go. Beyond HOOK_DEPTH nested calls it is skipped, as on Windows */
 static __attribute__((noinline)) LRESULT hook_invoke(tt_hook *h, int code, WPARAM wp, LPARAM lp, bool unicode,
-                           const void *cwp_src = nullptr, size_t cwp_sz = 0, bool cwp_copydata = false)
+                           const void *cwp_src = nullptr, size_t cwp_sz = 0, bool cwp_copydata = false,
+                           tt::UnwindUndo *h_undo = nullptr)
 {
     if (__builtin_expect(hooked(WH_DEBUG_), 0) && h->id != WH_DEBUG_) {
         tt_thread *me = tt_ensure_thread();
         DEBUGHOOKINFO_ dhi = { tt_win_id(me->tid), h->owner ? tt_win_id(h->owner->tid) : 0, lp, wp, code };
-        tt::UnwindUndo h_undo(h, hook_put_plain, true);
         LRESULT dbg_r = call_hooks(WH_DEBUG_, 0 /* HC_ACTION */, (WPARAM)h->id, (LPARAM)&dhi, true);
-        h_undo.end();
-        if (dbg_r != 0) { hook_put(h); return 0; }
+        if (dbg_r != 0) { hook_put_disarm(h, h_undo); return 0; }
     }
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
     frames_unwound(sp);
-    if (nframes == HOOK_DEPTH || !ensure_frames()) { hook_put(h); return 0; }
+    if (nframes == HOOK_DEPTH || !ensure_frames()) { hook_put_disarm(h, h_undo); return 0; }
     bool create = h->id == WH_CBT_ && code == HCBT_CREATEWND_ && lp;
     volatile uintptr_t mark = (uintptr_t)0x9E3779B97F4A7C15ull * ++frame_serial;   /* no value a stack is likely to hold */
-    frames[nframes++] = { sp, &mark, mark, h, create ? h->unicode : unicode, cwp_src, cwp_sz, cwp_copydata };
+    {
+        tt::NoStop ns;
+        frames[nframes++] = { sp, &mark, mark, h, h_undo, create ? h->unicode : unicode, cwp_src, cwp_sz, cwp_copydata };
+    }
     LRESULT r;
     { tt::KernelCallback kernel; r = create && h->unicode != unicode ? call_create_hook(h, code, wp, lp) : h->fn(code, wp, lp); }
     for (int i = nframes - 1; i >= 0; i--) if (frames[i].sp == sp) { frame_drop(i); break; }
@@ -277,24 +307,28 @@ static LRESULT call_hooks_cwp(int id, int code, WPARAM wp, LPARAM lp, bool unico
     if (!hooked(id)) return 0;
     tt_thread *me = tt_ensure_thread();
     if (!(thread_mask_for_self(me) & HOOK_BIT(id))) return 0;
+    tt::UnwindUndo h_undo((void *)nullptr, hook_put_plain, /*at_end=*/true);
     tt_hook *h;
     {
         tt::ScopedRdLock rlk(hook_rw);
         h = hook_hold_locked(hook_list, id, me);
+        if (h) h_undo.held(h);
     }
-    return h ? hook_invoke(h, code, wp, lp, unicode, cwp_src, cwp_sz, cwp_copydata) : 0;
+    return h ? hook_invoke(h, code, wp, lp, unicode, cwp_src, cwp_sz, cwp_copydata, &h_undo) : 0;
 }
 __attribute__((noinline)) LRESULT tt_user32::call_hooks(int id, int code, WPARAM wp, LPARAM lp, bool unicode)
 {
     if (!hooked(id)) return 0;
     tt_thread *me = tt_ensure_thread();
     if (!(thread_mask_for_self(me) & HOOK_BIT(id))) return 0;
+    tt::UnwindUndo h_undo((void *)nullptr, hook_put_plain, /*at_end=*/true);
     tt_hook *h;
     {
         tt::ScopedRdLock rlk(hook_rw);
         h = hook_hold_locked(hook_list, id, me);
+        if (h) h_undo.held(h);
     }
-    return h ? hook_invoke(h, code, wp, lp, unicode) : 0;
+    return h ? hook_invoke(h, code, wp, lp, unicode, nullptr, 0, false, &h_undo) : 0;
 }
 
 /* ------------------------------------------------------------------ low-level hooks
@@ -317,14 +351,15 @@ TT_RETIRE_DRAIN_HOOK(g_ll_sent_drain_hook, ll_sent_drain_retired)
 /* on the installing thread (process_sent). The hook is looked up again: it may be gone since */
 static LRESULT ll_run(tt_sent *s)
 {
+    tt::UnwindUndo h_undo((void *)nullptr, hook_put_plain, /*at_end=*/true);
     tt_hook *h = NULL;
     {
         tt::ScopedRdLock rlk(hook_rw);
         h = hook_list;
         while (h && (h->handle != (HANDLE)s->cb_data || (__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) & HOOK_DEAD))) h = h->next;
-        if (h) { __atomic_add_fetch(&h->state, 1u, __ATOMIC_ACQ_REL); __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELEASE); }   /* (before the call: it may not return) */
+        if (h) { __atomic_add_fetch(&h->state, 1u, __ATOMIC_ACQ_REL); __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELEASE); h_undo.held(h); }   /* (before the call: it may not return) */
     }
-    return h ? hook_invoke(h, (int)s->msg, s->w, (LPARAM)&((ll_sent *)s)->d, true) : 0;
+    return h ? hook_invoke(h, (int)s->msg, s->w, (LPARAM)&((ll_sent *)s)->d, true, nullptr, 0, false, &h_undo) : 0;
 }
 /* A thread of the program (SendInput) sleeps until the hook's answer, handling the messages sent to it meanwhile as in SendMessage, or
  * until the time limit (bug: it looked every 5 ms) */
@@ -351,54 +386,83 @@ static int ll_wait_answering(tt_thread *me, tt_sent *s, uint64_t end)
     __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     return d;
 }
-static LRESULT ll_invoke_body(tt_hook *h, tt_thread *me, int code, WPARAM wp, const void *data)   /* h held; lets it go */
+static void ll_sent_at_end(void *p)
 {
-    if (h->owner == me) return hook_invoke(h, code, wp, (LPARAM)data, true);
+    ll_sent *ls = (ll_sent *)p;
+    if (!ls) return;
+    if (!sent_abandon(&ls->s)) {
+        ll_sent *hd = __atomic_load_n(&retired_ll_sent, __ATOMIC_RELAXED);
+        do { ls->next_retired = hd; }
+        while (!__atomic_compare_exchange_n(&retired_ll_sent, &hd, ls, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_ll_sent_drain_hook);
+    }
+}
+static LRESULT ll_invoke_body(tt_hook *h, tt_thread *me, int code, WPARAM wp, const void *data, tt::UnwindUndo *on_hook)   /* h held; lets it go */
+{
+    if (h->owner == me) return hook_invoke(h, code, wp, (LPARAM)data, true, nullptr, 0, false, on_hook);
     /* a thread that let an event time out and still has not come to it: the next ones do not wait for it, or each key and
      * motion would take LL_TIMEOUT_MS while it loads a level (Windows drops such a hook for good after a few) */
-    if (__atomic_load_n(&h->ll_pending, __ATOMIC_ACQUIRE)) { if (__atomic_load_n(&h->ll_late, __ATOMIC_RELAXED)) { hook_put(h); return 0; } }
+    if (__atomic_load_n(&h->ll_pending, __ATOMIC_ACQUIRE)) { if (__atomic_load_n(&h->ll_late, __ATOMIC_RELAXED)) { hook_put_disarm(h, on_hook); return 0; } }
     else __atomic_store_n(&h->ll_late, false, __ATOMIC_RELAXED);
-    ll_sent *s = (ll_sent *)calloc(1, sizeof *s);
-    if (!s) { hook_put(h); return 0; }
-    s->s.kind = SENT_WAIT; s->s.run = ll_run; s->s.msg = (UINT)code; s->s.w = wp; s->s.cb_data = (ULONG_PTR)h->handle;
-    memcpy(&s->d, data, h->id == WH_KEYBOARD_LL_ ? sizeof s->d.kb : sizeof s->d.ms);
-    __atomic_add_fetch(&h->ll_pending, 1, __ATOMIC_RELAXED);
-    if (!queue_sent(h->owner, &s->s)) { __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELAXED); free(s); hook_put(h); return 0; }
-    int d;
-    uint64_t end = awake_ms() + LL_TIMEOUT_MS;
-    if (me) {
-        tt::UnwindUndo on_reap(nullptr, [](void *) { hooks_reap(); });   /* at_end=false: runs outside tt_nosuspend on SEH/longjmp only */
-        tt::UnwindUndo on_hook(h, hook_put_plain, true);
-        tt::UnwindUndo on_sent(s, [](void *p) {
-            ll_sent *ls = (ll_sent *)p;
-            if (!sent_abandon(&ls->s)) {
-                ll_sent *h = __atomic_load_n(&retired_ll_sent, __ATOMIC_RELAXED);
-                do { ls->next_retired = h; }
-                while (!__atomic_compare_exchange_n(&retired_ll_sent, &h, ls, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-                tt_retire_drain_mark(&g_ll_sent_drain_hook);
+    auto run_ll = [&](tt::UnwindUndo *on_sent) -> LRESULT {
+        ll_sent *s = nullptr;
+        bool queued = false;
+        {
+            tt::NoStop ns;
+            s = (ll_sent *)calloc(1, sizeof *s);
+            if (s) {
+                s->s.kind = SENT_WAIT; s->s.run = ll_run; s->s.msg = (UINT)code; s->s.w = wp; s->s.cb_data = (ULONG_PTR)h->handle;
+                memcpy(&s->d, data, h->id == WH_KEYBOARD_LL_ ? sizeof s->d.kb : sizeof s->d.ms);
+                __atomic_add_fetch(&h->ll_pending, 1, __ATOMIC_RELAXED);
+                if (queue_sent(h->owner, &s->s)) {
+                    if (on_sent) on_sent->held(s);
+                    queued = true;
+                } else {
+                    __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELAXED);
+                    free(s);
+                    s = nullptr;
+                }
             }
-        }, true);
-        d = ll_wait_answering(me, &s->s, end);
+        }
+        if (!queued) { hook_put_disarm(h, on_hook); return 0; }
+        int d;
+        uint64_t end = awake_ms() + LL_TIMEOUT_MS;
+        if (me) {
+            d = ll_wait_answering(me, &s->s, end);
+        } else while (!(d = __atomic_load_n(&s->s.done, __ATOMIC_ACQUIRE))) {
+            uint64_t now = awake_ms();
+            if (now >= end) break;
+            struct timespec ts = { 0, (long)(end - now) * 1000000L };
+            tt_futex_wait((uint32_t *)&s->s.done, 0, &ts);
+        }
+        bool abandoned = false;
+        LRESULT r = 0;
+        bool reap = false;
+        {
+            tt::NoStop ns;
+            if (on_sent) on_sent->end();
+            if (!d && sent_abandon(&s->s)) {   /* the hook's thread runs it late and frees it */
+                abandoned = true;
+                __atomic_store_n(&h->ll_late, true, __ATOMIC_RELAXED);
+            } else {
+                r = __atomic_load_n(&s->s.done, __ATOMIC_ACQUIRE) == 1 ? s->s.result : 0;   /* (4: its thread ended) */
+                free(s);
+            }
+            if (on_hook) on_hook->end();
+            reap = (__atomic_sub_fetch(&h->state, 1u, __ATOMIC_SEQ_CST) == HOOK_DEAD);
+        }
+        if (abandoned) TT_TRACE("low-level hook %p: no answer within %d ms\n", h->handle, LL_TIMEOUT_MS);
+        if (reap) hooks_reap();
+        return abandoned ? 0 : r;
+    };
+    if (me) {
+        tt::UnwindUndo on_sent((void *)nullptr, ll_sent_at_end, /*at_end=*/true);
+        return run_ll(&on_sent);
     }
-    else while (!(d = __atomic_load_n(&s->s.done, __ATOMIC_ACQUIRE))) {
-        uint64_t now = awake_ms();
-        if (now >= end) break;
-        struct timespec ts = { 0, (long)(end - now) * 1000000L };
-        tt_futex_wait((uint32_t *)&s->s.done, 0, &ts);
-    }
-    if (!d && sent_abandon(&s->s)) {   /* the hook's thread runs it late and frees it */
-        __atomic_store_n(&h->ll_late, true, __ATOMIC_RELAXED);
-        TT_TRACE("low-level hook %p: no answer within %d ms\n", h->handle, LL_TIMEOUT_MS);
-        hook_put(h);
-        return 0;
-    }
-    LRESULT r = __atomic_load_n(&s->s.done, __ATOMIC_ACQUIRE) == 1 ? s->s.result : 0;   /* (4: its thread ended) */
-    free(s);
-    hook_put(h);
-    return r;
+    return run_ll(nullptr);
 }
 /* what runs while SendInput waits for a hook, the hook included, is not itself injected */
-static LRESULT ll_invoke(tt_hook *h, int code, WPARAM wp, const void *data)   /* h held; lets it go */
+static LRESULT ll_invoke(tt_hook *h, int code, WPARAM wp, const void *data, tt::UnwindUndo *on_hook)   /* h held; lets it go */
 {
     tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
     if (!me) {
@@ -406,7 +470,7 @@ static LRESULT ll_invoke(tt_hook *h, int code, WPARAM wp, const void *data)   /*
         ULONG_PTR prev_extra = injected_extra;
         in_send_input = false;
         injected_extra = 0;
-        LRESULT r = ll_invoke_body(h, NULL, code, wp, data);
+        LRESULT r = ll_invoke_body(h, NULL, code, wp, data, on_hook);
         in_send_input = prev_in;
         injected_extra = prev_extra;
         return r;
@@ -423,16 +487,27 @@ static LRESULT ll_invoke(tt_hook *h, int code, WPARAM wp, const void *data)   /*
                          [](void *p) { injected_extra = (ULONG_PTR)p; });
     in_send_input = false;
     injected_extra = 0;
-    return ll_invoke_body(h, me, code, wp, data);
+    return ll_invoke_body(h, me, code, wp, data, on_hook);
 }
 static bool ll_call(int id, UINT msg, const void *data)
 {
+    if (tt_thread_has_teb()) {
+        tt::UnwindUndo on_reap(nullptr, [](void *) { hooks_reap(); });   /* outer of h_undo: runs after h_undo drops h->state on SEH/longjmp */
+        tt::UnwindUndo h_undo((void *)nullptr, hook_put_plain, /*at_end=*/true);
+        tt_hook *h;
+        {
+            tt::ScopedRdLock rlk(hook_rw);
+            h = hook_hold_locked(hook_list, id, NULL);
+            if (h) h_undo.held(h);
+        }
+        return h && ll_invoke(h, 0 /* HC_ACTION */, msg, data, &h_undo) != 0;
+    }
     tt_hook *h;
     {
         tt::ScopedRdLock rlk(hook_rw);
         h = hook_hold_locked(hook_list, id, NULL);
     }
-    return h && ll_invoke(h, 0 /* HC_ACTION */, msg, data) != 0;
+    return h && ll_invoke(h, 0 /* HC_ACTION */, msg, data, nullptr) != 0;
 }
 __attribute__((noinline)) TT_NOSP bool tt_user32::ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt)
 {
@@ -604,7 +679,11 @@ void tt_user32::hooks_thread_exit(tt_thread *t)
     if (!nframes && !(__atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE) & ~HOOK_LL_BUSY)) return;
     tt_shm_ensure_init();
     tt::ScopedWrLock wl(hook_rw);
-    while (nframes) __atomic_sub_fetch(&frames[--nframes].hook->state, 1u, __ATOMIC_SEQ_CST);   /* ended inside a hook, or hooks that never returned */
+    while (nframes) {
+        hook_frame &f = frames[--nframes];
+        if (f.undo) f.undo->end();
+        __atomic_sub_fetch(&f.hook->state, 1u, __ATOMIC_SEQ_CST);   /* ended inside a hook, or hooks that never returned */
+    }
     bool changed = false;
     for (tt_hook *h = hook_list; h; h = h->next) {
         if ((h->target ? h->target : h->owner) == t && !(__atomic_load_n(&h->state, __ATOMIC_RELAXED) & HOOK_DEAD)) {
@@ -617,10 +696,11 @@ void tt_user32::hooks_thread_exit(tt_thread *t)
 /* the next hook behind the one running on this thread, whatever the handle says (NULL too), as on Windows */
 constexpr size_t CWP_BUF_SZ = 2560;
 static __attribute__((noinline)) LRESULT call_next_cwp(tt_hook *n, int code, WPARAM wp, LPARAM lp,
-                                                       bool unicode, const void *src, size_t sz, bool is_copydata)
+                                                       bool unicode, const void *src, size_t sz, bool is_copydata,
+                                                       tt::UnwindUndo *h_undo)
 {
     size_t csz = (n->id == WH_CALLWNDPROC_) ? sizeof(CWPSTRUCT_) : sizeof(CWPRETSTRUCT_);
-    if (!tt_mem_readable((const void *)lp, csz)) return hook_invoke(n, code, wp, lp, unicode);
+    if (!tt_mem_readable((const void *)lp, csz)) return hook_invoke(n, code, wp, lp, unicode, nullptr, 0, false, h_undo);
     alignas(16) uint8_t next_buf[CWP_BUF_SZ];
     memcpy(next_buf, src, sz);
     if (is_copydata && sz >= sizeof(COPYDATASTRUCT_)) {
@@ -630,30 +710,33 @@ static __attribute__((noinline)) LRESULT call_next_cwp(tt_hook *n, int code, WPA
     if (n->id == WH_CALLWNDPROC_) {
         CWPSTRUCT_ c; memcpy(&c, (const void *)lp, sizeof c);
         c.lParam = (LPARAM)next_buf;
-        return hook_invoke(n, code, wp, (LPARAM)&c, unicode, src, sz, is_copydata);
+        return hook_invoke(n, code, wp, (LPARAM)&c, unicode, src, sz, is_copydata, h_undo);
     }
     CWPRETSTRUCT_ c; memcpy(&c, (const void *)lp, sizeof c);
     c.lParam = (LPARAM)next_buf;
-    return hook_invoke(n, code, wp, (LPARAM)&c, unicode, src, sz, is_copydata);
+    return hook_invoke(n, code, wp, (LPARAM)&c, unicode, src, sz, is_copydata, h_undo);
 }
 static WINAPI __attribute__((noinline)) LRESULT call_next_hook_chain(const hook_frame *f, int code, WPARAM wp, LPARAM lp)
 {
     tt_hook *cur = f->hook;
     tt_thread *me = tt_ensure_thread();
+    tt::UnwindUndo on_reap(nullptr, [](void *) { hooks_reap(); });   /* outer of h_undo: runs after h_undo drops h->state on SEH/longjmp */
+    tt::UnwindUndo h_undo((void *)nullptr, hook_put_plain, /*at_end=*/true);
     tt_hook *n;
     {
         tt::ScopedRdLock rlk(hook_rw);
         n = hook_hold_locked(cur->next, cur->id, me);
+        if (n) h_undo.held(n);
     }
     if (!n) return 0;
     if (!is_ll(n->id)) {
         if (f->cwp_src && f->cwp_sz && f->cwp_sz <= CWP_BUF_SZ && lp &&
             (n->id == WH_CALLWNDPROC_ || n->id == WH_CALLWNDPROCRET_))
-            return call_next_cwp(n, code, wp, lp, f->unicode, f->cwp_src, f->cwp_sz, f->cwp_copydata);
-        return hook_invoke(n, code, wp, lp, f->unicode);
+            return call_next_cwp(n, code, wp, lp, f->unicode, f->cwp_src, f->cwp_sz, f->cwp_copydata, &h_undo);
+        return hook_invoke(n, code, wp, lp, f->unicode, nullptr, 0, false, &h_undo);
     }
-    if (n->owner != me && !tt_mem_readable((const void *)lp, n->id == WH_KEYBOARD_LL_ ? sizeof(KBDLLHOOKSTRUCT_) : sizeof(MSLLHOOKSTRUCT_))) { hook_put(n); return 0; }
-    return ll_invoke(n, code, wp, (const void *)lp);
+    if (n->owner != me && !tt_mem_readable((const void *)lp, n->id == WH_KEYBOARD_LL_ ? sizeof(KBDLLHOOKSTRUCT_) : sizeof(MSLLHOOKSTRUCT_))) { hook_put_disarm(n, &h_undo); return 0; }
+    return ll_invoke(n, code, wp, (const void *)lp, &h_undo);
 }
 static WINAPI TT_NOSP LRESULT tt_CallNextHookEx(HANDLE hh, int code, WPARAM wp, LPARAM lp)
 {

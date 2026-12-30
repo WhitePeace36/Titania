@@ -19,6 +19,9 @@
 #include "util/filetime.h"
 #include "util/nosuspend.h"
 #include "util/open_eintr.h"
+#include "util/retire_drain.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "nt_due.h"
 #include "nt_io.h"
 #include <poll.h>
@@ -32,6 +35,30 @@ struct poll_params { int64_t timeout; ULONG count; BYTE exclusive, pad[3]; };
 #pragma pack(pop)
 static_assert(sizeof(poll_params) == 16 && sizeof(poll_sock) == sizeof(ULONG_PTR) + 8);
 constexpr NTSTATUS STATUS_INVALID_PARAMETER = (NTSTATUS)0xC000000D;
+struct afd_nt_req_retire { tt_nt_req *q; afd_nt_req_retire *next; };
+afd_nt_req_retire *g_afd_nt_req_retired = nullptr;
+void afd_nt_req_drain(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_afd_nt_req_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    afd_nt_req_retire *list = __atomic_exchange_n(&g_afd_nt_req_retired, (afd_nt_req_retire *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        afd_nt_req_retire *nx = list->next;
+        tt_nt_req_unpin(list->q);
+        delete list;
+        list = nx;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_afd_nt_req_drain_hook, afd_nt_req_drain)
+void afd_nt_req_at_end(void *p)
+{
+    auto *n = (afd_nt_req_retire *)p;
+    if (!n) return;
+    afd_nt_req_retire *h = __atomic_load_n(&g_afd_nt_req_retired, __ATOMIC_RELAXED);
+    do { n->next = h; }
+    while (!__atomic_compare_exchange_n(&g_afd_nt_req_retired, &h, n, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_afd_nt_req_drain_hook);
+}
 }
 struct tt_ws2::afd_ent { tt_ws2::afd_poll *p; tt_object *o; ULONG_PTR h; int mask, flags, status; afd_ent *next; bool in_sock; bool detached; };
 struct tt_ws2::afd_poll {
@@ -935,6 +962,14 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
     }
     bool sync_handle = o->u.file.sock->sync_io || !o->u.file.overlapped;
     if (sync_handle && err == 997) {
+        afd_nt_req_drain();
+        tt::UnwindUndo q_undo((void *)nullptr, afd_nt_req_at_end, /*at_end=*/true);
+        afd_nt_req_retire *qn = nullptr;
+        {
+            tt::NoStop ns;
+            qn = new (std::nothrow) afd_nt_req_retire{ q, nullptr };
+            if (qn) q_undo.held(qn);
+        }
         tt_ov_wait_sync(&q->ov);
         /* Ensure tt_nt_req_complete has finished signaling ev/APC/IOCP before returning synchronously. */
         for (unsigned spin = 0; __atomic_load_n(&q->refs, __ATOMIC_ACQUIRE) > 1; spin++) {
@@ -943,7 +978,12 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
             else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, nullptr); }
         }
         st = (NTSTATUS)__atomic_load_n(&q->ov.Internal, __ATOMIC_ACQUIRE);
-        *res = tt_nt_req_end(q, st == 0, 0, st);
+        {
+            tt::NoStop ns;
+            q_undo.end();
+            delete qn;
+            *res = tt_nt_req_end(q, st == 0, 0, st);
+        }
         tt_set_last_error(saved);
         return true;
     }

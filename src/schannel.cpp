@@ -23,8 +23,10 @@
 #include "util/guest_array.h"
 #include "util/guest_raise.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/tls_certs.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/io_threads.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -3642,16 +3644,6 @@ TT_NOSP WINAPI __attribute__((noinline)) bool tls_ready(const SecHandle &h, bool
     }
     return tls_ready_slow(c.get(), seal, t);
 }
-static void tls_scratch_wipe_retire(void *p)
-{
-    RecScratch *rs = (RecScratch *)p;
-    if (!rs) return;
-    explicit_bzero(rs->data, rs->cap);
-    RecScratch *head = g_retired_scratch.load(std::memory_order_relaxed);
-    do {
-        rs->retired_next = head;
-    } while (!g_retired_scratch.compare_exchange_weak(head, rs, std::memory_order_release, std::memory_order_relaxed));
-}
 WINAPI __attribute__((noinline, cold)) void tls_scratch_drain_retired()
 {
     if (__builtin_expect(tt_unwind_ending || tt_nosuspend, 0)) return;
@@ -3661,6 +3653,19 @@ WINAPI __attribute__((noinline, cold)) void tls_scratch_drain_retired()
         free(list);
         list = next;
     }
+}
+static void tls_scratch_drain_hook(void) { tls_scratch_drain_retired(); }
+TT_RETIRE_DRAIN_HOOK(g_tls_scratch_drain_hook, tls_scratch_drain_hook)
+static void tls_scratch_wipe_retire(void *p)
+{
+    RecScratch *rs = (RecScratch *)p;
+    if (!rs) return;
+    explicit_bzero(rs->data, rs->cap);
+    RecScratch *head = g_retired_scratch.load(std::memory_order_relaxed);
+    do {
+        rs->retired_next = head;
+    } while (!g_retired_scratch.compare_exchange_weak(head, rs, std::memory_order_release, std::memory_order_relaxed));
+    tt_retire_drain_mark(&g_tls_scratch_drain_hook);
 }
 static void tls_scratch_wipe_free(void *p)
 {
@@ -3814,12 +3819,19 @@ TT_NOSP WINAPI __attribute__((noinline)) SECURITY_STATUS tls_encrypt(const SecHa
     ULONG hdr = 0, trl = 0;
     if (db.cbBuffer) {
         const size_t need = std::max<size_t>(16384u + 512u, (size_t)db.cbBuffer + 512u);
-        RecScratch *rs = tls_scratch_take(h, true, need);
+        if (__builtin_expect(g_retired_scratch.load(std::memory_order_relaxed) != nullptr, 0))
+            tls_scratch_drain_retired();
+        tt::UnwindUndo rec_undo((void *)nullptr, tls_scratch_wipe_retire, /*at_end=*/true);
+        RecScratch *rs = nullptr;
+        {
+            tt::NoStop ns;
+            rs = tls_scratch_take(h, true, need);
+            if (rs) rec_undo.held(rs);
+        }
         if (!rs) return SEC_E_INSUFFICIENT_MEMORY;
-        tt::UnwindUndo rec_undo(rs, tls_scratch_wipe_retire, /*at_end=*/true);
         struct ScratchPut {
             const SecHandle &h; RecScratch *rs; tt::UnwindUndo &undo;
-            ~ScratchPut() { undo.end(); tls_scratch_put(h, true, rs); }
+            ~ScratchPut() { tt::NoStop ns; undo.end(); tls_scratch_put(h, true, rs); }
         } put_guard{ h, rs, rec_undo };
         uint8_t *rec = rs->data;
         const size_t rec_cap = rs->cap;
@@ -3861,12 +3873,19 @@ TT_NOSP WINAPI __attribute__((noinline)) SECURITY_STATUS tls_decrypt(const SecHa
     if (s.count < 4) return SEC_E_INVALID_TOKEN;   /* header, data, trailer, extra */
     constexpr size_t REC_INIT = 16384u + 2048u + 13u;
     const size_t scratch_need = std::max<size_t>(len, REC_INIT);
-    RecScratch *rs = tls_scratch_take(h, false, scratch_need);
+    if (__builtin_expect(g_retired_scratch.load(std::memory_order_relaxed) != nullptr, 0))
+        tls_scratch_drain_retired();
+    tt::UnwindUndo rec_undo((void *)nullptr, tls_scratch_wipe_retire, /*at_end=*/true);
+    RecScratch *rs = nullptr;
+    {
+        tt::NoStop ns;
+        rs = tls_scratch_take(h, false, scratch_need);
+        if (rs) rec_undo.held(rs);
+    }
     if (!rs) return SEC_E_INSUFFICIENT_MEMORY;
-    tt::UnwindUndo rec_undo(rs, tls_scratch_wipe_retire, /*at_end=*/true);
     struct ScratchPut {
         const SecHandle &h; RecScratch *rs; tt::UnwindUndo &undo;
-        ~ScratchPut() { undo.end(); tls_scratch_put(h, false, rs); }
+        ~ScratchPut() { tt::NoStop ns; undo.end(); tls_scratch_put(h, false, rs); }
     } put_guard{ h, rs, rec_undo };
     uint8_t *rec = rs->data;
     const size_t rec_cap = rs->cap;

@@ -662,8 +662,8 @@ struct sref {
     int64_t until = 0;   /* when this call's SO_RCVTIMEO or SO_SNDTIMEO runs out: call_end (INT64_MAX: never) */
     sref() = default;
     sref(const sref &) = delete; sref &operator=(const sref &) = delete;
-    ~sref() { if (pin) unpin(); }
-    void unpin()
+    ~sref() { if (pin) unpin(true); }
+    void unpin(bool drop_o = false)
     {
         tt_nosuspend_enter();
         bool mine = true;
@@ -673,9 +673,12 @@ struct sref {
             else mine = false;   /* dropped with its reference already (never for a live frame): leak rather than drop twice */
         }
         if (mine) pin_drop(pin);
-        tt_nosuspend_leave();
+        tt_object *drop = nullptr;
         if (!mine) o.release();
+        else if (drop_o) drop = o.release();
         pin = nullptr;
+        if (drop) tt_object_release(drop);
+        tt_nosuspend_leave();
     }
     /* o and s set: take the fd */
     bool hold()
@@ -688,20 +691,40 @@ struct sref {
         tt_nosuspend_enter();
         __atomic_add_fetch(&s->inflight, 1, __ATOMIC_SEQ_CST);
         if (owner) slot = pins_add(owner, s, o.get(), mark);
-        tt_nosuspend_leave();
         fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
+        tt_nosuspend_leave();
         return fd >= 0;
     }
     bool get(SOCKET h)
     {
         if (not_started()) return false;
         if (in_blocking) { set_wsa(WSAEINPROGRESS); return false; }   /* a blocking hook called back into Winsock 1.1 */
+        owner = sock_thread();
+        if (!mark) mark = (uintptr_t)this;
+        if (owner) if (pin_table *pt = (pin_table *)owner->sock_pins; pt && pt->n && pt->low < cur_sp())
+            pins_drop_below(owner, cur_sp(), false);   /* frames left behind by an unwind no hook saw */
+        tt_nosuspend_enter();
         o = tt::handle((HANDLE)h, TT_OBJ_FILE);
         if (o) {
             if (tt_sock *ex = __atomic_load_n(&o->u.file.sock, __ATOMIC_ACQUIRE)) s = ex;
             else if ((s = adopt(o.get())) != nullptr) wsa_handle_register(h);
         }
-        if (!s || !hold()) { set_wsa(WSAENOTSOCK); return false; }
+        if (!s) {
+            o = tt::Ref();
+            tt_nosuspend_leave();
+            set_wsa(WSAENOTSOCK);
+            return false;
+        }
+        pin = s;
+        __atomic_add_fetch(&s->inflight, 1, __ATOMIC_SEQ_CST);
+        if (owner) slot = pins_add(owner, s, o.get(), mark);
+        fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
+        tt_nosuspend_leave();
+        if (fd < 0) {
+            unpin(true);
+            set_wsa(WSAENOTSOCK);
+            return false;
+        }
         return true;
     }
 };

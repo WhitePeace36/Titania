@@ -5,6 +5,7 @@
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include <limits.h>
 
 extern void tt_xm_release_plain(int fd);   /* xwindow.cpp */
@@ -305,41 +306,50 @@ static bool xm_call_try(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_x
     /* A window that is there is waited for, as Windows waits (R1: a busy broker or a loaded host gave
      * ERROR_INVALID_WINDOW_HANDLE for a live window): the connection is tried again while the window exists,
      * within the caller's timeout; only an owner that cannot be reached at all (no broker) fails at once */
-    int fd = -1, broken = 0;
-    uint64_t t0 = awake_ms();
-    uint32_t delay_us = 250;
-    for (;;) {
-        int err;
-        fd = tt_xm_acquire(pid, false, &err);
-        if (fd >= 0) {
-            if (tt_xm_write(fd, req, data, n)) break;
-            tt_xm_release(fd, false); fd = -1;   /* a kept connection whose owner went: a new one */
-            if (++broken > 2) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
-            continue;
+    auto run_xm = [&](tt::UnwindUndo *on_fd) -> bool {
+        int fd = -1, broken = 0;
+        uint64_t t0 = awake_ms();
+        uint32_t delay_us = 250;
+        for (;;) {
+            int err;
+            fd = tt_xm_acquire(pid, false, &err, on_fd);
+            if (fd >= 0) {
+                if (tt_xm_write(fd, req, data, n)) break;
+                {
+                    tt::NoStop ns;
+                    if (on_fd) on_fd->held(nullptr);
+                    tt_xm_release(fd, false);
+                    fd = -1;   /* a kept connection whose owner went: a new one */
+                }
+                if (++broken > 2) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+                continue;
+            }
+            if ((err != 1460 && err != 1816) || tt_xwin_owner(h, NULL) != pid) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+            uint64_t el = timeout != XM_NO_TIMEOUT ? awake_ms() - t0 : 0;
+            if (timeout != XM_NO_TIMEOUT && el >= timeout) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); return false; }
+            uint32_t sleep_us = delay_us;
+            if (timeout != XM_NO_TIMEOUT) {
+                uint64_t rem_us = ((uint64_t)timeout - el) * 1000ull;
+                if (rem_us < sleep_us) sleep_us = (uint32_t)rem_us;
+            }
+            struct timespec ts = { (time_t)(sleep_us / 1000000u), (long)((sleep_us % 1000000u) * 1000u) };
+            nanosleep(&ts, NULL);
+            if (delay_us < 16000) delay_us = delay_us * 2 > 16000 ? 16000 : delay_us * 2;
         }
-        if ((err != 1460 && err != 1816) || tt_xwin_owner(h, NULL) != pid) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
-        uint64_t el = timeout != XM_NO_TIMEOUT ? awake_ms() - t0 : 0;
-        if (timeout != XM_NO_TIMEOUT && el >= timeout) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); return false; }
-        uint32_t sleep_us = delay_us;
-        if (timeout != XM_NO_TIMEOUT) {
-            uint64_t rem_us = ((uint64_t)timeout - el) * 1000ull;
-            if (rem_us < sleep_us) sleep_us = (uint32_t)rem_us;
+        bool ok = xm_wait_reply(fd, flags, timeout, rep, out);
+        {
+            tt::NoStop ns;
+            if (on_fd) on_fd->end();
+            tt_xm_release(fd, ok);   /* after a timeout the reply would come late: the connection goes */
         }
-        struct timespec ts = { (time_t)(sleep_us / 1000000u), (long)((sleep_us % 1000000u) * 1000u) };
-        nanosleep(&ts, NULL);
-        if (delay_us < 16000) delay_us = delay_us * 2 > 16000 ? 16000 : delay_us * 2;
-    }
+        return ok;
+    };
     bool ok;
     if (tt_thread_has_teb()) {
-        tt::UnwindUndo on_fd((void *)(intptr_t)(fd + 1), [](void *p) { tt_xm_release_plain((int)(intptr_t)p - 1); }, true);
-        ok = xm_wait_reply(fd, flags, timeout, rep, out);
-        tt_nosuspend_enter();
-        on_fd.end();
-        tt_xm_release(fd, ok);   /* after a timeout the reply would come late: the connection goes */
-        tt_nosuspend_leave();
+        tt::UnwindUndo on_fd((void *)nullptr, [](void *p) { if (p) tt_xm_release_plain((int)(intptr_t)p - 1); }, true);
+        ok = run_xm(&on_fd);
     } else {
-        ok = xm_wait_reply(fd, flags, timeout, rep, out);
-        tt_xm_release(fd, ok);
+        ok = run_xm(nullptr);
     }
     if (ok && rep->status) { tt_set_last_error(rep->status); return false; }
     if (ok && dde_exec_local && dde_exec_erase(dde_exec_local))
@@ -1242,67 +1252,72 @@ static bool xm_send_one_peer(pid_t pid, const tt_xm_hdr &req, const void *payloa
                              uint64_t *rep_wp, bool keep_conn = true, int timeout_ms = 200)
 {
     if (keep_conn && xpeer_is_skipped(pid)) return false;
-    for (int attempt = 0; attempt < (keep_conn ? 2 : 1); attempt++) {
-        if (keep_conn && !xpeer_is_warm(pid) && tt_proc_stopped(pid)) {
-            xpeer_mark_skipped(pid);
+    auto run_peer = [&](tt::UnwindUndo *on_fd) -> bool {
+        for (int attempt = 0; attempt < (keep_conn ? 2 : 1); attempt++) {
+            if (keep_conn && !xpeer_is_warm(pid) && tt_proc_stopped(pid)) {
+                xpeer_mark_skipped(pid);
+                return false;
+            }
+            int err = 0;
+            int fd = tt_xm_acquire(pid, !keep_conn, &err, on_fd);
+            if (fd < 0) { if (keep_conn && err != 1816) xpeer_mark_skipped(pid); return false; }
+            bool wrote = tt_xm_write(fd, &req, payload, plen);
+            tt_xm_hdr rep = {};
+            bool ok = false;
+            bool stale_eof = false;
+            if (wrote) {
+                tt::Box<tt::TryBuf> dummy_box;
+                if (!dummy_box.p) {
+                    stale_eof = true;
+                } else if (on_fd) {
+                    /* Pump mq->sent while waiting so a peer calling back into our LL hook never deadlocks 300 ms */
+                    bool prev_in = false;
+                    ULONG_PTR prev_ex = 0;
+                    tt::UnwindUndo on_in([&] { return (void *)(uintptr_t)(prev_in = in_send_input); }, [](void *p) { in_send_input = p != nullptr; });
+                    tt::UnwindUndo on_ex([&] { return (void *)(prev_ex = injected_extra); }, [](void *p) { injected_extra = (ULONG_PTR)p; });
+                    in_send_input = false;
+                    injected_extra = 0;
+                    tt_set_last_error(0);
+                    bool rd = xm_wait_reply(fd, 0, (UINT)timeout_ms, &rep, dummy_box.p);
+                    DWORD werr = tt_get_last_error();
+                    in_send_input = prev_in;
+                    injected_extra = prev_ex;
+                    ok = rd && rep.op == req.op;
+                    if (!ok && werr != 1460 /* ERROR_TIMEOUT */) stale_eof = true;
+                } else {
+                    pollfd p = { fd, POLLIN, 0 };
+                    int pr = tt_poll_eintr(&p, 1, timeout_ms);
+                    if (pr > 0) {
+                        ok = tt_xm_read(fd, &rep, dummy_box.p) && rep.op == req.op;
+                        if (!ok) stale_eof = true;
+                    }
+                }
+            } else {
+                stale_eof = true;
+            }
+            {
+                tt::NoStop ns;
+                if (on_fd) on_fd->held(nullptr);
+                tt_xm_release(fd, ok);
+            }
+            if (ok) {
+                if (keep_conn) xpeer_set_warm(pid, true);
+                if (rep_wp) *rep_wp = rep.wp;
+                return true;
+            }
+            if (keep_conn) xpeer_set_warm(pid, false);
+            if (keep_conn && stale_eof && attempt == 0) continue;   /* retry once on stale cached socket */
+            if (keep_conn) xpeer_mark_skipped(pid);
+            else tt_xm_unreachable(pid);
             return false;
         }
-        int err = 0;
-        int fd = tt_xm_acquire(pid, !keep_conn, &err);
-        if (fd < 0) { if (keep_conn && err != 1816) xpeer_mark_skipped(pid); return false; }
-        bool wrote = tt_xm_write(fd, &req, payload, plen);
-        tt_xm_hdr rep = {};
-        bool ok = false;
-        bool stale_eof = false;
-        if (wrote) {
-            tt::Box<tt::TryBuf> dummy_box;
-            if (!dummy_box.p) {
-                stale_eof = true;
-            } else if (tt_thread_has_teb()) {
-                /* Pump mq->sent while waiting so a peer calling back into our LL hook never deadlocks 300 ms */
-                tt::UnwindUndo on_fd((void *)(intptr_t)(fd + 1), [](void *p) { tt_xm_release_plain((int)(intptr_t)p - 1); }, true);
-                bool prev_in = false;
-                ULONG_PTR prev_ex = 0;
-                tt::UnwindUndo on_in([&] { return (void *)(uintptr_t)(prev_in = in_send_input); }, [](void *p) { in_send_input = p != nullptr; });
-                tt::UnwindUndo on_ex([&] { return (void *)(prev_ex = injected_extra); }, [](void *p) { injected_extra = (ULONG_PTR)p; });
-                in_send_input = false;
-                injected_extra = 0;
-                tt_set_last_error(0);
-                bool rd = xm_wait_reply(fd, 0, (UINT)timeout_ms, &rep, dummy_box.p);
-                DWORD werr = tt_get_last_error();
-                in_send_input = prev_in;
-                injected_extra = prev_ex;
-                ok = rd && rep.op == req.op;
-                if (!ok && werr != 1460 /* ERROR_TIMEOUT */) stale_eof = true;
-                tt_nosuspend_enter();
-                on_fd.end();
-                tt_xm_release(fd, ok);
-                tt_nosuspend_leave();
-                fd = -1;
-            } else {
-                pollfd p = { fd, POLLIN, 0 };
-                int pr = tt_poll_eintr(&p, 1, timeout_ms);
-                if (pr > 0) {
-                    ok = tt_xm_read(fd, &rep, dummy_box.p) && rep.op == req.op;
-                    if (!ok) stale_eof = true;
-                }
-            }
-        } else {
-            stale_eof = true;
-        }
-        if (fd >= 0) tt_xm_release(fd, ok);
-        if (ok) {
-            if (keep_conn) xpeer_set_warm(pid, true);
-            if (rep_wp) *rep_wp = rep.wp;
-            return true;
-        }
-        if (keep_conn) xpeer_set_warm(pid, false);
-        if (keep_conn && stale_eof && attempt == 0) continue;   /* retry once on stale cached socket */
-        if (keep_conn) xpeer_mark_skipped(pid);
-        else tt_xm_unreachable(pid);
         return false;
+    };
+    if (tt_thread_has_teb()) {
+        tt::UnwindUndo on_fd((void *)nullptr, [](void *p) { if (p) tt_xm_release_plain((int)(intptr_t)p - 1); }, true);
+        return run_peer(&on_fd);
     }
-    return false;
+    return run_peer(nullptr);
 }
 
 static void collect_watch_peers(int kind, std::vector<pid_t> *out)

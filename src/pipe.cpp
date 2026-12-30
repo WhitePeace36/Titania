@@ -33,6 +33,7 @@
 #include "util/keep_errno.h"
 #include "util/nosuspend.h"
 #include "util/retire_obj.h"
+#include "util/unwind_lock.h"
 #include "util/sd_tail.h"
 #include "util/completing.h"
 #include "util/poll_eintr.h"
@@ -2280,15 +2281,20 @@ pthread_mutex_t hold_lock = PTHREAD_MUTEX_INITIALIZER;
 pipe_hold *hold_head;   /* hold_lock; read without it for NULL */
 template <class F> struct PipeHold : pipe_hold {
     F &undo;
-    explicit PipeHold(F &f) : pipe_hold{ tt_issuer(), nullptr, nullptr, [](pipe_hold *h) { static_cast<PipeHold *>(h)->undo(); } }, undo(f)
+    explicit PipeHold(F &f, bool defer = false) : pipe_hold{ 0, nullptr, nullptr, [](pipe_hold *h) { static_cast<PipeHold *>(h)->undo(); } }, undo(f)
     {
+        if (!defer) arm();
+    }
+    void arm()
+    {
+        thread = tt_issuer();
         if (!thread) return;
         tt::ScopedLock l(hold_lock);
         next = hold_head;
         if (next) next->prev = this;
         __atomic_store_n(&hold_head, (pipe_hold *)this, __ATOMIC_RELEASE);
     }
-    ~PipeHold()
+    void disarm()
     {
         if (!thread) return;
         tt::ScopedLock l(hold_lock);
@@ -2298,6 +2304,7 @@ template <class F> struct PipeHold : pipe_hold {
         prev = next = nullptr;
         thread = 0;
     }
+    ~PipeHold() { disarm(); }
     PipeHold(const PipeHold &) = delete;
     PipeHold &operator=(const PipeHold &) = delete;
 };
@@ -3731,28 +3738,101 @@ PipePeerSync tt_pipe_peer_sync_begin(tt_object *o)
     }
     return { nullptr, 0 };
 }
+static void pipe_peer_sync_wait(tt_object *peer, uint32_t seq)
+{
+    tt_pipe *cp = peer->u.file.pipe;
+    if (!cp) return;
+    struct timespec ts = { 0, 50 * 1000000 };   /* 50 ms safety cap; normally wakes in ~10 us */
+    if (__atomic_load_n(&cp->read_seq, __ATOMIC_ACQUIRE) == seq &&
+        __atomic_load_n(&cp->pend_reads, __ATOMIC_ACQUIRE) > 0) {
+        tt_sleep_flag_set(&cp->read_waiters);
+        if (__atomic_load_n(&cp->read_seq, __ATOMIC_SEQ_CST) == seq &&
+            __atomic_load_n(&cp->pend_reads, __ATOMIC_ACQUIRE) > 0) {
+            tt_futex_wait(&cp->read_seq, seq, &ts);
+        }
+    }
+}
 void tt_pipe_peer_sync_end(PipePeerSync &s, bool wrote_any)
 {
     tt_object *peer = s.peer;
     if (!peer) return;
     s.peer = nullptr;
+    tt::UnwindUndo u((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true);
+    tt_retire_obj_node *rn = nullptr;
     if (wrote_any) {
-        tt::ObjRetireGuard peer_guard(peer);
-        tt_pipe *cp = peer->u.file.pipe;
-        if (cp) {
-            struct timespec ts = { 0, 50 * 1000000 };   /* 50 ms safety cap; normally wakes in ~10 us */
-            if (__atomic_load_n(&cp->read_seq, __ATOMIC_ACQUIRE) == s.seq &&
-                __atomic_load_n(&cp->pend_reads, __ATOMIC_ACQUIRE) > 0) {
-                tt_sleep_flag_set(&cp->read_waiters);
-                if (__atomic_load_n(&cp->read_seq, __ATOMIC_SEQ_CST) == s.seq &&
-                    __atomic_load_n(&cp->pend_reads, __ATOMIC_ACQUIRE) > 0) {
-                    tt_futex_wait(&cp->read_seq, s.seq, &ts);
-                }
+        {
+            tt::NoStop ns;
+            rn = tt_retire_obj_alloc(peer);
+            u.held(rn);
+        }
+        pipe_peer_sync_wait(peer, s.seq);
+    }
+    {
+        tt::NoStop ns;
+        u.end();
+        if (rn) tt_retire_obj_free(rn);
+        tt_object_release(peer);
+    }
+}
+struct PipeObjGuard {
+    tt_object *o = nullptr;
+    tt_retire_obj_node *rn = nullptr;
+    tt::UnwindUndo u;
+    [[gnu::always_inline]] PipeObjGuard() : u((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true) {}
+    [[gnu::always_inline]] void adopt_under_nostop(tt::Ref &r)
+    {
+        o = r.release();
+        if (o) {
+            rn = tt_retire_obj_alloc(o);
+            u.held(rn);
+        }
+    }
+    [[gnu::always_inline]] ~PipeObjGuard()
+    {
+        if (o || rn) {
+            tt::NoStop ns;
+            u.end();
+            if (rn) { tt_retire_obj_free(rn); rn = nullptr; }
+            if (o) { tt_object *drop = o; o = nullptr; tt_object_release(drop); }
+        }
+    }
+    tt_object *get() const { return o; }
+    tt_object *operator->() const { return o; }
+    explicit operator bool() const { return o != nullptr; }
+    PipeObjGuard(const PipeObjGuard &) = delete;
+    PipeObjGuard &operator=(const PipeObjGuard &) = delete;
+};
+struct PipePeerSyncGuard {
+    PipePeerSync s = { nullptr, 0 };
+    tt_retire_obj_node *rn = nullptr;
+    tt::UnwindUndo u;
+    [[gnu::always_inline]] PipePeerSyncGuard(tt_object *o, bool enable = true)
+        : u((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true)
+    {
+        if (enable) {
+            tt::NoStop ns;
+            s = tt_pipe_peer_sync_begin(o);
+            if (s.peer) {
+                rn = tt_retire_obj_alloc(s.peer);
+                u.held(rn);
             }
         }
     }
-    tt_object_release(peer);
-}
+    [[gnu::always_inline]] void end(bool wrote_any)
+    {
+        if (!s.peer) return;
+        if (wrote_any) pipe_peer_sync_wait(s.peer, s.seq);
+        tt::NoStop ns;
+        u.end();
+        if (rn) { tt_retire_obj_free(rn); rn = nullptr; }
+        tt_object *drop = s.peer;
+        s.peer = nullptr;
+        tt_object_release(drop);
+    }
+    [[gnu::always_inline]] ~PipePeerSyncGuard() { end(false); }
+    PipePeerSyncGuard(const PipePeerSyncGuard &) = delete;
+    PipePeerSyncGuard &operator=(const PipePeerSyncGuard &) = delete;
+};
 
 /* In-process NPFS pending-write quota & FIFO pending-read coordinator (for same-process pipe pairs)
  * plus cross-process pending-write sidecar (F_OFD_SETLK auto-releases on writer process termination). */
@@ -4875,7 +4955,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         DWORD out_bytes = 0;
         bool pushed_to_sock = false;
         pipe_pw *sync_pw = nullptr;
-        PipePeerSync psync = tt_pipe_peer_sync_begin(o);
+        PipePeerSyncGuard psync(o);
         {
             tt::ScopedLock l(c->mu);
             if (__atomic_load_n(&c->shared, __ATOMIC_ACQUIRE)) {
@@ -5104,7 +5184,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             done.mark_locked();
         }
         if (action == 4) {
-            tt_pipe_peer_sync_end(psync, false);
+            psync.end(false);
             done.flush();
             tt_sio_on sio_on_g(o);
             tt::SyncIo sio(!o->u.file.overlapped);
@@ -5232,7 +5312,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             return finish_self(wst, wst ? 0 : n);
         }
         if (action == 3) {
-            tt_pipe_peer_sync_end(psync, false);
+            psync.end(false);
             done.flush();
             tt_sio_on sio_on_g(o);
             tt::SyncIo sio(true);
@@ -5377,10 +5457,10 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         }
         if (action == 1) {
             int r = finish_self(out_st, out_bytes);
-            tt_pipe_peer_sync_end(psync, pushed_to_sock);
+            psync.end(pushed_to_sock);
             return r;
         }
-        tt_pipe_peer_sync_end(psync, false);
+        psync.end(false);
         done.flush();
         conn_unref(c);
         if (action == 2) {
@@ -6281,7 +6361,15 @@ static bool server_bind_listen_locked(tt_pipe *p)
 }
 static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
 {
-    tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
+    tt_retire_obj_drain();
+    PipeObjGuard ref;
+    tt_pipe *p = nullptr;
+    {
+        tt::NoStop ns;
+        tt::Ref r;
+        p = pipe_of(h, r);
+        ref.adopt_under_nostop(r);
+    }
     auto trace_ret = [&](BOOL r) -> BOOL {
         if (__builtin_expect(tt_debug >= 2, 0)) {
             DWORD se_err = tt_get_last_error();
@@ -6297,7 +6385,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         }
         return r;
     };
-    if (!p) { tt_set_last_error(not_pipe_error(ref)); return trace_ret(FALSE); }
+    if (!p) { tt_set_last_error(ref && !anon_pipe(ref.get()) ? 1 /* ERROR_INVALID_FUNCTION */ : ERROR_INVALID_HANDLE); return trace_ret(FALSE); }
     if (!p->server || !p->n) { tt_set_last_error(ERROR_INVALID_FUNCTION_); return trace_ret(FALSE); }
     guard(p->n);
     if (__atomic_load_n(&p->released, __ATOMIC_ACQUIRE)) { unguard(p->n); tt_set_last_error(ERROR_INVALID_HANDLE); return trace_ret(FALSE); }
@@ -6364,20 +6452,25 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         tt_set_last_error(ERROR_IO_PENDING);
         return FALSE;
     }
-    tt_retire_obj_drain();
-    tt::ObjRetireGuard ref_guard(ref.get());
     tt_sio_on on(ref->u.file.overlapped ? nullptr : ref.get());   /* and CancelIoEx(h, NULL) */
     tt::SyncIo sio(!ref->u.file.overlapped);   /* a synchronous handle's wait: CancelSynchronousIo ends it */
+    tt_object *ref_o = ref.get();
+    auto undo = [&]() { pipe_idle_wake(ref_o, &p->sync_connects); };
     struct Busy {   /* the handle is not signaled while this thread waits here (tt_pipe_busy) */
         tt_object *o; tt_pipe *p;
-        Busy(tt_object *o_, tt_pipe *p_) : o(o_), p(p_) {
+        PipeHold<decltype(undo)> hold;
+        Busy(tt_object *o_, tt_pipe *p_, decltype(undo) &u) : o(o_), p(p_), hold(u, /*defer=*/true) {
+            tt::NoStop ns;
             __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
             __atomic_add_fetch(&p->sync_connects, 1, __ATOMIC_ACQ_REL);
+            hold.arm();
         }
-        ~Busy() { pipe_idle_wake(o, &p->sync_connects); }
-    } busy(ref.get(), p);
-    auto undo = [&]() { pipe_idle_wake(ref.get(), &p->sync_connects); };
-    PipeHold hold(undo);
+        ~Busy() {
+            tt::NoStop ns;
+            hold.disarm();
+            pipe_idle_wake(o, &p->sync_connects);
+        }
+    } busy(ref_o, p, undo);
     for (;;) {
         struct pollfd pf = { p->listen_fd, POLLIN, 0 };
         if (pipe_sio_poll(sio, !ref->u.file.overlapped && p->alertable, &pf, -1) < 0) {
@@ -6836,22 +6929,20 @@ BOOL tt_pipe_io_ex(HANDLE h, tt_object *o, void *buf, DWORD n, void *ovp, void (
     }
     DWORD got = 0;
     bool sio = !o->u.file.overlapped;
-    PipePeerSync psync = write ? tt_pipe_peer_sync_begin(o) : PipePeerSync{ nullptr, 0 };
-    tt::ObjRetireGuard psync_guard(psync.peer);
+    PipePeerSyncGuard psync(o, write);
     st = write ? pipe_send(p, pin.fd, (const char *)buf + sync_woff, n - sync_woff, !p->nowait, &got, sio, o)
                : pipe_recv(p, pin.fd, buf, n, !p->nowait, &got, sio, o);
     if (write && sync_woff > 0) got += sync_woff;
     if (st == ST_PENDING) st = write ? 0 : ST_PIPE_EMPTY;
     if (st && st != ST_BUFFER_OVERFLOW) {
-        psync_guard.disarm();
-        tt_pipe_peer_sync_end(psync, false);
+        psync.end(false);
         tt_set_last_nt_error(st);
         if (write && st == ST_PIPE_CLOSING) tt_set_last_error(ERROR_NO_DATA_);
         return FALSE;
     }
     pipe_complete_apc(ov, st, got, cb, tt_current(), write);
     tt_pipe_transfer_done(o);
-    if (write) { psync_guard.disarm(); tt_pipe_peer_sync_end(psync, !st && got > 0); }
+    if (write) psync.end(!st && got > 0);
     tt_set_last_error(saved_last);
     return TRUE;
 }
@@ -6886,15 +6977,13 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
         }
     }
     bool sio = !o->u.file.overlapped;   /* CancelSynchronousIo reaches a synchronous handle's wait */
-    PipePeerSync psync = write ? tt_pipe_peer_sync_begin(o) : PipePeerSync{ nullptr, 0 };
-    tt::ObjRetireGuard psync_guard(psync.peer);
+    PipePeerSyncGuard psync(o, write);
     st = write ? pipe_send(p, fd, (const char *)buf + sync_woff, n - sync_woff, !p->nowait, &got, sio, o)
                : pipe_recv(p, fd, buf, n, !p->nowait, &got, sio, o);
     if (write && sync_woff > 0) got += sync_woff;
     if (st == ST_PENDING) st = write ? 0 : ST_PIPE_EMPTY;   /* PIPE_NOWAIT: nothing to read is ERROR_NO_DATA */
     if (st && st != ST_BUFFER_OVERFLOW) {
-        psync_guard.disarm();
-        tt_pipe_peer_sync_end(psync, false);
+        psync.end(false);
         if (ov) {
             (void)tt_poke(&ov->InternalHigh, (ULONG_PTR)0);
             if (tt_poke<true>(&ov->Internal, (ULONG_PTR)(DWORD)st))
@@ -6907,7 +6996,7 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
     bool skip_done = ov_skip_pipe_done(ov);
     if (ov) tt_overlapped_complete(o, ov, (DWORD)st, got, !st);
     if (!skip_done) tt_pipe_transfer_done(o);
-    if (write) { psync_guard.disarm(); tt_pipe_peer_sync_end(psync, !st && got > 0); }
+    if (write) psync.end(!st && got > 0);
     if (done) {
         DWORD val = ov && st ? 0 : got;
         if (!tt_poke_copy(done, &val, sizeof val)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -7537,8 +7626,16 @@ static WINAPI TT_NOSP BOOL tt_PeekNamedPipe(HANDLE h, void *buf, DWORD n, DWORD 
 typedef BOOL (WINAPI *rw_t)(HANDLE, void *, DWORD, DWORD *, void *);
 static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *read, void *ov)
 {
+    tt_retire_obj_drain();
     DWORD hacc = 0;
-    tt::Ref ref; tt_pipe *p = pipe_of(h, ref, &hacc);
+    PipeObjGuard ref;
+    tt_pipe *p = nullptr;
+    {
+        tt::NoStop ns;
+        tt::Ref r;
+        p = pipe_of(h, r, &hacc);
+        ref.adopt_under_nostop(r);
+    }
     auto fail_trace = [&]() -> BOOL {
         if (__builtin_expect(tt_debug >= 2, 0)) {
             DWORD se_err = tt_get_last_error();
@@ -7550,7 +7647,7 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
         }
         return FALSE;
     };
-    if (!p) { tt_set_last_error(not_pipe_error(ref)); return fail_trace(); }
+    if (!p) { tt_set_last_error(ref && !anon_pipe(ref.get()) ? 1 /* ERROR_INVALID_FUNCTION */ : ERROR_INVALID_HANDLE); return fail_trace(); }
     if (ref->u.file.overlapped && !ov) { tt_set_last_error(ERROR_INVALID_PARAMETER); return fail_trace(); }
     /* FSCTL_PIPE_TRANSCEIVE wants FILE_READ_DATA and FILE_WRITE_DATA, before anything is written (bug: a handle without
      * the read right sent the question, then failed); the I/O manager checks that before the pipe looks at its read mode
@@ -7591,18 +7688,14 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
     }
     if (!busy && conn_pending_write_bytes(ref.get(), p) > 0) busy = true;
     if (busy) return refuse((NTSTATUS)0xC00000AE /* STATUS_PIPE_BUSY */);   /* completes outside the read lock */
-    tt_retire_obj_drain();
-    tt::ObjRetireGuard ref_guard(ref.get());
     DWORD w = 0;
     NTSTATUS tst = 0;
     int tcr = conn_try_io(ref.get(), p, fd, in, in_len, &w, nullptr, true, true, nullptr, nullptr, nullptr, &tst);
     if (tcr == 0) return refuse(tst == ST_PIPE_CLOSING ? (NTSTATUS)0xC00000AD : (tst ? tst : ST_PIPE_CLOSING));
     if (tcr < 0) {
-        PipePeerSync psync = tt_pipe_peer_sync_begin(ref.get());
-        tt::ObjRetireGuard psync_guard(psync.peer);
+        PipePeerSyncGuard psync(ref.get());
         st = pipe_send(p, fd, in, in_len, true, &w, !ref->u.file.overlapped, ref.get());
-        psync_guard.disarm();
-        tt_pipe_peer_sync_end(psync, !st);
+        psync.end(!st);
         if (st) return refuse(st == ST_PIPE_CLOSING ? (NTSTATUS)0xC00000AD : st);
     }
     /* the read is part of the transaction, pending from the write on (Windows' FSCTL_PIPE_TRANSCEIVE): the answer is
@@ -7657,14 +7750,33 @@ static WINAPI BOOL tt_CallNamedPipeW(const WCHAR *name, void *in, DWORD in_len, 
         h = cf(name, 0xC0000000, 0, NULL, 3, 0, NULL);
     }
     tt_retire_obj_drain();
-    tt::Ref h_pin = tt::handle(h, TT_OBJ_FILE);
-    tt::ObjRetireGuard h_guard(h_pin.get(), h);
+    tt::UnwindUndo h_undo((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true);
+    tt_retire_obj_node *h_rn = nullptr;
+    tt_object *h_obj = nullptr;
+    {
+        tt::NoStop ns;
+        tt::Ref h_pin = tt::handle(h, TT_OBJ_FILE);
+        if (h_pin) {
+            h_obj = h_pin.release();
+            h_rn = tt_retire_obj_alloc(h_obj, h);
+            h_undo.held(h_rn);
+        }
+    }
     DWORD mode = 0x2;
     BOOL ok = tt_SetNamedPipeHandleState(h, &mode, NULL, NULL) && tt_TransactNamedPipe(h, in, in_len, out, out_len, read, NULL);
     DWORD e = tt_get_last_error();
-    h_guard.disarm();
-    h_pin = tt::Ref();
-    ch(h);
+    {
+        tt::NoStop ns;
+        h_undo.end();
+        if (h_rn) { tt_retire_obj_free(h_rn); h_rn = nullptr; }
+        if (h_obj) {
+            tt_handle_close_if(h, h_obj);
+            tt_object_release(h_obj);
+            h_obj = nullptr;
+        } else {
+            ch(h);
+        }
+    }
     tt_set_last_error(e);
     return ok;
 }

@@ -30,8 +30,11 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/open_eintr.h"
+#include "util/retire_drain.h"
 #include "util/retire_obj.h"
 #include "util/try_shared.h"
+#include "util/unwind_lock.h"
+#include <optional>
 #include "frame_trace.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -82,7 +85,7 @@ extern void tt_sio_on_unlink(tt_sio_on *s);
 /* Heap-allocated refcounted sync wait state (SIB-H16W-2): watcher never writes into a redirected thread's stack. */
 struct dw_sync {
     uint32_t done = 0;
-    uint32_t state = 0;   /* bit 0 (1): watcher done; bit 1 (2): caller gone; bit 2 (4): abandoned */
+    uint32_t state = 1u;   /* bit 0 (1): watcher done (or not yet queued); bit 1 (2): caller gone; bit 2 (4): abandoned */
     DWORD bytes = 0;
     NTSTATUS status = 0;
     dw_sync *next_free = nullptr;
@@ -97,6 +100,7 @@ static void dw_sync_reap()
         list = nx;
     }
 }
+TT_RETIRE_DRAIN_HOOK(g_dw_sync_drain_hook, dw_sync_reap)
 static void dw_sync_drop(dw_sync *sw, uint32_t bit)
 {
     if (!sw) return;
@@ -111,15 +115,45 @@ static void dw_sync_abandon_async(dw_sync *sw)
         dw_sync *head = __atomic_load_n(&g_dw_sync_retire, __ATOMIC_RELAXED);
         do { sw->next_free = head; }
         while (!__atomic_compare_exchange_n(&g_dw_sync_retire, &head, sw, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_dw_sync_drain_hook);
     }
 }
-struct dw_sync_cancel_ctx { dw_sync *sw; tt_sio_on *sio_on; };
+static void dw_sync_at_end(void *p) { dw_sync_abandon_async((dw_sync *)p); }
+struct dw_sync_cancel_ctx { dw_sync *sw; std::optional<tt_sio_on> *sio_on; };
 static void dw_sync_wait_cancel(void *cp)
 {
     auto *c = (dw_sync_cancel_ctx *)cp;
-    if (c->sio_on) tt_sio_on_unlink(c->sio_on);
-    dw_sync_abandon_async(c->sw);
+    if (c->sio_on && c->sio_on->has_value()) tt_sio_on_unlink(&(**c->sio_on));
+    if (c->sw) __atomic_fetch_or(&c->sw->state, 4u, __ATOMIC_RELEASE);
 }
+struct DwObjGuard {
+    tt_object *o = nullptr;
+    tt_retire_obj_node *rn = nullptr;
+    tt::UnwindUndo u;
+    [[gnu::always_inline]] DwObjGuard() : u((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true) {}
+    [[gnu::always_inline]] void adopt_under_nostop(tt::Ref &r)
+    {
+        o = r.release();
+        if (o) {
+            rn = tt_retire_obj_alloc(o);
+            u.held(rn);
+        }
+    }
+    [[gnu::always_inline]] ~DwObjGuard()
+    {
+        if (o || rn) {
+            tt::NoStop ns;
+            u.end();
+            if (rn) { tt_retire_obj_free(rn); rn = nullptr; }
+            if (o) { tt_object *drop = o; o = nullptr; tt_object_release(drop); }
+        }
+    }
+    tt_object *get() const { return o; }
+    tt_object *operator->() const { return o; }
+    explicit operator bool() const { return o != nullptr; }
+    DwObjGuard(const DwObjGuard &) = delete;
+    DwObjGuard &operator=(const DwObjGuard &) = delete;
+};
 
 struct dw_req {
     void *buf = nullptr;
@@ -1671,30 +1705,51 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     }
     if (len && (!buf || !tt_mem_writable(buf, len))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!ov && ret && !tt_mem_writable(ret, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
+    tt_retire_obj_drain();
     DWORD acc = 0;
-    tt::Ref o = tt_ref_rights(h, TT_OBJ_FILE, &acc);
+    DwObjGuard o;
+    {
+        tt::NoStop ns;
+        tt::Ref r = tt_ref_rights(h, TT_OBJ_FILE, &acc);
+        o.adopt_under_nostop(r);
+    }
     if (!o || o->u.file.fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* a file: STATUS_INVALID_PARAMETER (Win11 26100) */
     if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (ov && cb && !tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
-    tt_retire_obj_drain();
-    tt::ObjRetireGuard o_guard(!ov ? o.get() : nullptr);
+    tt::UnwindUndo sw_undo((void *)nullptr, dw_sync_at_end, /*at_end=*/true);
     dw_sync *sw = nullptr;
+    std::optional<tt_sio_on> sio_on;
+    tt_wait_q_hook wait_hook;
+    dw_sync_cancel_ctx wait_ctx = { nullptr, nullptr };
     if (!ov) {
+        tt::NoStop ns;
         sw = new (std::nothrow) dw_sync();
         if (!sw) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        sw_undo.held(sw);
+        if (!o->u.file.overlapped) sio_on.emplace(o.get());
+        wait_ctx = { sw, !o->u.file.overlapped ? &sio_on : nullptr };
+        tt_wait_q_push(&wait_hook, dw_sync_wait_cancel, &wait_ctx);
     }
-    tt_sio_on sio_on(!ov && !o->u.file.overlapped ? o.get() : nullptr);
-    tt_wait_q_hook wait_hook;
-    dw_sync_cancel_ctx wait_ctx = { sw, !ov && !o->u.file.overlapped ? &sio_on : nullptr };
     std::vector<dw_completion> comps;
     tt_dirwatch *discard = nullptr;
     catch_up(o.get());
     if (!__atomic_load_n(&o->u.file.watch, __ATOMIC_ACQUIRE)) {
         std::string root = dir_path(o.get());
         tt_dirwatch *nw = watch_build(root.c_str(), o->u.file.fd, subtree, filter);
-        if (!nw) { delete sw; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!nw) {
+            if (sw) {
+                tt::NoStop ns;
+                tt_wait_q_pop(&wait_hook);
+                sio_on.reset();
+                sw_undo.end();
+                delete sw;
+                sw = nullptr;
+            }
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         pthread_mutex_lock(&dw_lock);
         if (!o->u.file.watch) {
             nw->owner = o.get();
@@ -1727,8 +1782,8 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     dw_req r;
     r.buf = buf; r.len = len; r.zero_buf = (len == 0); r.ov = ov; r.issuer = tt_issuer();
     if (!ov) {
+        __atomic_and_fetch(&sw->state, ~1u, __ATOMIC_RELEASE);
         r.sync = sw;
-        tt_wait_q_push(&wait_hook, dw_sync_wait_cancel, &wait_ctx);
     } else {
         if (!cb && !ov_ev) {
             if (++w->nt_gen == 0) w->nt_gen = 1;
@@ -1751,10 +1806,18 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     if (ov) return TRUE;   /* pending or already completed: the result arrives through the OVERLAPPED */
     while (!__atomic_load_n(&sw->done, __ATOMIC_ACQUIRE))
         tt_wait_syscall(SYS_futex, &sw->done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
-    tt_wait_q_pop(&wait_hook);
-    DWORD sbytes = sw->bytes;
-    NTSTATUS sstatus = sw->status;
-    dw_sync_drop(sw, 2u);
+    DWORD sbytes;
+    NTSTATUS sstatus;
+    {
+        tt::NoStop ns;
+        tt_wait_q_pop(&wait_hook);
+        sio_on.reset();
+        sbytes = sw->bytes;
+        sstatus = sw->status;
+        sw_undo.end();
+        dw_sync_drop(sw, 2u);
+        sw = nullptr;
+    }
     if ((LONG)sstatus < 0) { tt_set_last_nt_error(sstatus); return FALSE; }   /* 995, 5 (deleted) */
     if (ret) tt_poke(ret, sbytes);
     return TRUE;
@@ -1772,38 +1835,51 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     if (len && ((uintptr_t)buf & 3)) return (NTSTATUS)0x80000002;   /* STATUS_DATATYPE_MISALIGNMENT: the probe's (ReadDirectoryChangesW: 998) */
     LONG_PTR hv = (LONG_PTR)h;
     if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return (NTSTATUS)0xC0000024;
+    if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
+    tt_retire_obj_drain();
     DWORD acc = 0;
-    tt::Ref o = tt_ref_rights(h, 0, &acc);
+    DwObjGuard o;
+    {
+        tt::NoStop ns;
+        tt::Ref r = tt_ref_rights(h, 0, &acc);
+        o.adopt_under_nostop(r);
+    }
     if (!o) return (NTSTATUS)0xC0000008;
     if (o->type != TT_OBJ_FILE || o->u.file.fd < 0) return (NTSTATUS)0xC0000024;
     if (!o->u.file.is_dir) return (NTSTATUS)0xC000000D;
     if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) return (NTSTATUS)0xC0000022;
     if (!filter || (filter & ~0x17Fu)) return (NTSTATUS)0xC000000D;
-    tt::Ref ev_ref;
+    DwObjGuard ev_ref;
     if (event) {
         LONG_PTR evv = (LONG_PTR)event;
         if (evv == -1 || evv == -2 || evv == -4 || evv == -5 || evv == -6) return (NTSTATUS)0xC0000024;
         DWORD ea = 0;
-        ev_ref = tt_ref_rights(event, 0, &ea);
+        {
+            tt::NoStop ns;
+            tt::Ref er = tt_ref_rights(event, 0, &ea);
+            ev_ref.adopt_under_nostop(er);
+        }
         if (!ev_ref) return (NTSTATUS)0xC0000008;
         if (ev_ref->type != TT_OBJ_EVENT) return (NTSTATUS)0xC0000024;
         if (ea && !(ea & 0x2 /* EVENT_MODIFY_STATE */)) return (NTSTATUS)0xC0000022;
     }
 
     if (apc && (!tt_code_callable(apc) || __atomic_load_n(&o->port, __ATOMIC_ACQUIRE))) return (NTSTATUS)0xC000000D;
-    if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
-    tt_retire_obj_drain();
     bool async = o->u.file.overlapped;
-    tt::ObjRetireGuard o_guard(!async ? o.get() : nullptr);
-    tt::ObjRetireGuard ev_guard(!async ? ev_ref.get() : nullptr);
+    tt::UnwindUndo sw_undo((void *)nullptr, dw_sync_at_end, /*at_end=*/true);
     dw_sync *sw = nullptr;
+    std::optional<tt_sio_on> sio_on;
+    tt_wait_q_hook wait_hook;
+    dw_sync_cancel_ctx wait_ctx = { nullptr, nullptr };
     if (!async) {
+        tt::NoStop ns;
         sw = new (std::nothrow) dw_sync();
         if (!sw) return (NTSTATUS)0xC000009A;
+        sw_undo.held(sw);
+        sio_on.emplace(o.get());
+        wait_ctx = { sw, &sio_on };
+        tt_wait_q_push(&wait_hook, dw_sync_wait_cancel, &wait_ctx);
     }
-    tt_sio_on sio_on(!async ? o.get() : nullptr);
-    tt_wait_q_hook wait_hook;
-    dw_sync_cancel_ctx wait_ctx = { sw, !async ? &sio_on : nullptr };
     std::vector<dw_completion> comps;
     tt_dirwatch *discard = nullptr;
     catch_up(o.get());
@@ -1813,7 +1889,17 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         pthread_mutex_unlock(&dw_lock);
         std::string root = dir_path(o.get());
         tt_dirwatch *nw = watch_build(root.c_str(), o->u.file.fd, subtree != 0, filter);
-        if (!nw) { delete sw; return (NTSTATUS)0xC0000017; }
+        if (!nw) {
+            if (sw) {
+                tt::NoStop ns;
+                tt_wait_q_pop(&wait_hook);
+                sio_on.reset();
+                sw_undo.end();
+                delete sw;
+                sw = nullptr;
+            }
+            return (NTSTATUS)0xC0000017;
+        }
         pthread_mutex_lock(&dw_lock);
         w = o->u.file.watch;
         if (!w) {
@@ -1831,8 +1917,8 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     r.buf = buf; r.len = len; r.zero_buf = (len == 0); r.issuer = tt_issuer();
     if (!async) {
         if (ev_ref) tt_event_reset(ev_ref.get());
+        __atomic_and_fetch(&sw->state, ~1u, __ATOMIC_RELEASE);
         r.sync = sw;
-        tt_wait_q_push(&wait_hook, dw_sync_wait_cancel, &wait_ctx);
     } else {
         /* Windows resets FileObject->Event on every async NT I/O start; it is only re-signaled on
          * completion when no caller Event was supplied and no newer async notify superseded it. */
@@ -1869,10 +1955,18 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     }
     while (!__atomic_load_n(&sw->done, __ATOMIC_ACQUIRE))
         tt_wait_syscall(SYS_futex, &sw->done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
-    tt_wait_q_pop(&wait_hook);
-    DWORD sbytes = sw->bytes;
-    NTSTATUS sstatus = sw->status;
-    dw_sync_drop(sw, 2u);
+    DWORD sbytes;
+    NTSTATUS sstatus;
+    {
+        tt::NoStop ns;
+        tt_wait_q_pop(&wait_hook);
+        sio_on.reset();
+        sbytes = sw->bytes;
+        sstatus = sw->status;
+        sw_undo.end();
+        dw_sync_drop(sw, 2u);
+        sw = nullptr;
+    }
     if (tt_mem_writable(iosb, sizeof(NT_IOSB_))) {
         tt_ov_store(iosb, (DWORD)sstatus, sbytes);
         tt_ov_wake_if_needed(iosb);

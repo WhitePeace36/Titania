@@ -2855,16 +2855,21 @@ static WINAPI void ras_notif_tp_cb(void *, void *ctx_raw, void *wait, DWORD)
         reinterpret_cast<fn_ras_cb>(cb)(pv);
     }
     {
-        tt::ScopedLock lk(c->lock);
-        c->in_cb = false;
-        cb_undo.end();
-        /* Re-arm after callback (auto-reset event retains any signal during cb) only if h_event still names ev_obj. */
-        if (!c->cancelled && c->h_event && c->ev_obj) {
-            if (tt::Ref cur = tt::handle(c->h_event, TT_OBJ_EVENT); cur.get() == c->ev_obj)
-                tt_threadpool_wait_quiet(wait, c->h_event);
+        tt::NoStop ns;
+        bool last = false;
+        {
+            tt::ScopedLock lk(c->lock);
+            c->in_cb = false;
+            /* Re-arm after callback (auto-reset event retains any signal during cb) only if h_event still names ev_obj. */
+            if (!c->cancelled && c->h_event && c->ev_obj) {
+                if (tt::Ref cur = tt::handle(c->h_event, TT_OBJ_EVENT); cur.get() == c->ev_obj)
+                    tt_threadpool_wait_quiet(wait, c->h_event);
+            }
+            cb_undo.end();
+            last = (c->refs.fetch_sub(1, std::memory_order_acq_rel) == 1);
         }
+        if (last) ras_notif_free_one(c);
     }
-    ras_notif_unref(c);
 }
 static void ras_notif_destroy(RasNotifCtx *ctx)
 {

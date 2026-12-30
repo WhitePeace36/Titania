@@ -9,6 +9,10 @@
 #include "util/handle_rights.h"
 #include "util/apc_hold.h"
 #include "util/keep_errno.h"
+#include "util/retire_drain.h"
+#include "util/retire_obj.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <sys/resource.h>
 #include <sys/vfs.h>
 #include <limits>
@@ -95,6 +99,45 @@ void fl_reap_retired()
         list = nx;
     }
 }
+TT_RETIRE_DRAIN_HOOK(g_fl_drain_hook, fl_reap_retired)
+void fl_retire_at_end(void *p)
+{
+    auto *l = (tt_flocks *)p;
+    if (l && __atomic_sub_fetch(&l->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        tt_flocks *head = __atomic_load_n(&g_fl_retire, __ATOMIC_RELAXED);
+        do { l->next_free = head; }
+        while (!__atomic_compare_exchange_n(&g_fl_retire, &head, l, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_fl_drain_hook);
+    }
+}
+struct FlObjGuard {
+    tt_object *o = nullptr;
+    tt_retire_obj_node *rn = nullptr;
+    tt::UnwindUndo u;
+    [[gnu::always_inline]] FlObjGuard() : u((void *)nullptr, tt_retire_obj_at_end, /*at_end=*/true) {}
+    [[gnu::always_inline]] void adopt_under_nostop(tt::Ref &r)
+    {
+        o = r.release();
+        if (o) {
+            rn = tt_retire_obj_alloc(o);
+            u.held(rn);
+        }
+    }
+    [[gnu::always_inline]] ~FlObjGuard()
+    {
+        if (o || rn) {
+            tt::NoStop ns;
+            u.end();
+            if (rn) { tt_retire_obj_free(rn); rn = nullptr; }
+            if (o) { tt_object *drop = o; o = nullptr; tt_object_release(drop); }
+        }
+    }
+    tt_object *get() const { return o; }
+    tt_object *operator->() const { return o; }
+    explicit operator bool() const { return o != nullptr; }
+    FlObjGuard(const FlObjGuard &) = delete;
+    FlObjGuard &operator=(const FlObjGuard &) = delete;
+};
 /* how a lock request completes: LockFileEx's OVERLAPPED, or NtLockFile's IO_STATUS_BLOCK, event, APC and context */
 struct lk_nt { IO_STATUS_BLOCK_ *io; tt_object *ev; void *apc; void *ctx; };
 /* a lock request that waits on an overlapped handle: a native thread grants it and completes it */
@@ -1042,7 +1085,13 @@ static tt::Ref lock_target(HANDLE h)
 extern void tt_test_io_pause(int when);   /* iocp.cpp */
 static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wait, OVERLAPPED *ov, const lk_nt *nt = nullptr, ULONG key = 0)
 {
-    tt::Ref o = lock_target(h);
+    tt_retire_obj_drain();
+    FlObjGuard o;
+    {
+        tt::NoStop ns;
+        tt::Ref r = lock_target(h);
+        o.adopt_under_nostop(r);
+    }
     if (!o) return FALSE;
     if (off && len > 0 - off) { tt_set_last_nt_error((NTSTATUS)0xC00001A1 /* STATUS_INVALID_LOCK_RANGE */); return FALSE; }   /* wraps around */
     if (ov && !tt_mem_writable(ov, sizeof(*ov))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -1057,6 +1106,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
     }
     hint_ensure_init();
     tt_test_io_pause(2);
+    tt::UnwindUndo l_undo((void *)nullptr, fl_retire_at_end, /*at_end=*/true);
     pthread_mutex_lock(&flocks_map_m);
     tt_flocks *l = o->u.file.locks;
     if (!l) {
@@ -1097,8 +1147,12 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
         }
     }
     fl_ref(l);
+    l_undo.held(l);
     pthread_mutex_unlock(&flocks_map_m);
-    struct FlRef { tt_flocks *p; ~FlRef() { fl_unref(p); } } l_guard{ l };
+    struct FlRef {
+        tt_flocks *p; tt::UnwindUndo &u;
+        [[gnu::always_inline]] ~FlRef() { tt::NoStop ns; u.end(); fl_unref(p); }
+    } l_guard{ l, l_undo };
     if (__atomic_load_n(&g_fl_retire, __ATOMIC_ACQUIRE)) fl_reap_retired();
     int hint_retries = 0;
     sync_lk_wait sw = { l, o.get(), tt_issuer(), false, {} };
@@ -1141,20 +1195,19 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             }
         }
         if (c->on && c->on->has_value()) tt_sio_on_unlink(&(**c->on));
-        if (removed && w->l && __atomic_sub_fetch(&w->l->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            tt_flocks *head = __atomic_load_n(&g_fl_retire, __ATOMIC_RELAXED);
-            do { w->l->next_free = head; }
-            while (!__atomic_compare_exchange_n(&g_fl_retire, &head, w->l, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        }
     };
     auto sw_unlist = [&]() {       /* outside l->mu */
-        if (!sw_listed) return;
-        tt::ScopedLock wg(flocks_wait_m);
-        tt_wait_q_pop(&wait_hook);
-        sw_listed = false;
-        for (size_t i = 0; i < flocks_sync_waits.size(); i++)
-            if (flocks_sync_waits[i] == &sw) { flocks_sync_waits.erase(flocks_sync_waits.begin() + (long)i); break; }
-        fl_update_nwaits();
+        if (!sw_listed && !on.has_value()) return;
+        tt::NoStop ns;
+        if (sw_listed) {
+            tt::ScopedLock wg(flocks_wait_m);
+            tt_wait_q_pop(&wait_hook);
+            sw_listed = false;
+            for (size_t i = 0; i < flocks_sync_waits.size(); i++)
+                if (flocks_sync_waits[i] == &sw) { flocks_sync_waits.erase(flocks_sync_waits.begin() + (long)i); break; }
+            fl_update_nwaits();
+        }
+        on.reset();
     };
     fl_lock(l);
     for (;;) {
@@ -1438,11 +1491,15 @@ static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, 
     if (!tt_probe_read_i64((const LONGLONG *)off, &off_val, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)len, &len_val, &pst)) return pst;
     if (apc) { tt::Ref f = tt::handle(h, TT_OBJ_FILE); if (f && __atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) return (NTSTATUS)0xC000000D; }   /* an APC and a port: STATUS_INVALID_PARAMETER */
-    tt::Ref ev_ref;
+    FlObjGuard ev_ref;
     if (ev) {
         if (lock_pseudo_handle(ev)) return (NTSTATUS)0xC0000024;
         DWORD ea = 0;
-        ev_ref = tt_ref_rights(ev, 0, &ea);
+        {
+            tt::NoStop ns;
+            tt::Ref er = tt_ref_rights(ev, 0, &ea);
+            ev_ref.adopt_under_nostop(er);
+        }
         if (!ev_ref) return (NTSTATUS)0xC0000008;
         if (ev_ref->type != TT_OBJ_EVENT) return (NTSTATUS)0xC0000024;
         if (ea && !(ea & 0x2 /* EVENT_MODIFY_STATE */)) return (NTSTATUS)0xC0000022;
