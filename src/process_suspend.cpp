@@ -4197,7 +4197,6 @@ static WINAPI void __attribute__((noreturn)) tt_FreeLibraryAndExitThread(HMODULE
     tt_ExitThread_program(code);
 }
 
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 static tt_object *const *g_ht_handles;
 static const DWORD *g_ht_access;

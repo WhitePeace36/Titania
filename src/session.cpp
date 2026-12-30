@@ -29,7 +29,6 @@
 #include <vector>
 #include <new>
 
-extern uint8_t *tt_current_peb(void);
 static DWORD live_peb_session_id(void)
 {
     DWORD sid = tt_session_id();

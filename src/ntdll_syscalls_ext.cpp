@@ -91,7 +91,6 @@ extern bool tt_alpc_cl_enqueue(void *chan, const void *hdr, size_t hdr_sz, const
 extern bool tt_wl_available(void);
 extern void tt_wl_idle_inhibit(bool on);
 extern void tt_portal_idle_inhibit(bool display, bool system);
-extern bool tt_privilege_enabled(DWORD luid);
 extern void *tt_sec_capture_pipe_token(int level, bool effective_only);   /* security.cpp */
 extern void tt_sec_ref_pipe_token(void *tok);
 extern void tt_sec_release_pipe_token(void *tok);

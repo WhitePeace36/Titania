@@ -36,7 +36,6 @@ void tt_relay_dump(int n);   /* TITANIA_RELAY: the calls that led to a message b
 void tt_log_stack_callers(const char *what);   /* src/loader.cpp */
 void tt_diag_dump_open_files(const char *reason);   /* src/file.cpp */
 void tt_wine_dbg_flush(void);   /* unixlib.cpp: the thread's unfinished __wine_dbg_output line */
-extern uint8_t *tt_current_peb(void);
 extern "C" void tt_user32_modify_startup_flags(DWORD clear_mask, DWORD set_mask);
 
 /* the button texts by ID - 1 (IDOK .. IDCONTINUE): the dialog's, MB_GetString's and user32's string bundle 51 */

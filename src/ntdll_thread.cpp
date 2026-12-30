@@ -590,7 +590,6 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
         have_prev = true;
     }
     if (!access) return ST_NO_MORE_ENTRIES;
-    extern bool tt_privilege_enabled(DWORD luid);
     extern DWORD tt_object_open_check(tt_object *o, DWORD desired, DWORD *granted_out);
     extern DWORD tt_rthread_open_check(HANDLE h, DWORD desired, DWORD *rights);
     extern bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights);
@@ -700,7 +699,6 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
         have_prev = true;
     }
     if (!access) return ST_NO_MORE_ENTRIES;
-    extern bool tt_privilege_enabled(DWORD luid);
     extern bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights);
     if (access & 0x0CE00000u) return ST_ACCESS_DENIED;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))

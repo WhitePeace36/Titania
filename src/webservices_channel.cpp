@@ -49,7 +49,6 @@
 #include <unordered_set>
 #include <utility>
 
-extern tt_thread *tt_ensure_thread(void);
 bool tt_tls_has_disallowed(void);                                    /* src/crypt32.cpp */
 bool tt_tls_is_disallowed_der(const unsigned char *der, size_t len); /* src/crypt32.cpp */
 DWORD tt_tls_revocation(const std::vector<std::string> &ders);       /* src/crypt_chain.cpp */

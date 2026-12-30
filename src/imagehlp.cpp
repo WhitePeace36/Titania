@@ -17,7 +17,6 @@
 #include "util/pe_view.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
 
 #include <algorithm>
 #include <memory>

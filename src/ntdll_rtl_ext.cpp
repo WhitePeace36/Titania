@@ -3057,7 +3057,6 @@ struct INITIAL_TEB_ {
     void *DeallocationStack;
 };
 
-extern uint8_t *tt_current_peb(void);
 static void main_image_stack_defaults(SIZE_T *def_reserve, SIZE_T *def_commit)
 {
     *def_reserve = 0x100000;

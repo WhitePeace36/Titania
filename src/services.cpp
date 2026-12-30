@@ -1366,7 +1366,6 @@ std::vector<BYTE> service_sd(const svc_handle &h, bool use_stored = true)
 } // namespace
 __thread bool tt_scm_system;   /* orpc.cpp: the SCM acts for RPCSS (a LocalService COM server's start) */
 extern int tt_caller_rights(void);              /* security.cpp */
-extern bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
 namespace {
 /* AccessCheck of the caller's token against `sd` (then `fallback`, a descriptor AccessCheck cannot use: no owner, as
  * an older Titania stored it); false: ERROR_ACCESS_DENIED (or AccessCheck's error: ERROR_PRIVILEGE_NOT_HELD) */

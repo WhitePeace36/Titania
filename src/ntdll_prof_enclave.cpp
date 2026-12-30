@@ -23,7 +23,6 @@
 #include <unordered_map>
 #include <vector>
 
-extern bool tt_privilege_enabled(DWORD luid);
 
 namespace {
 

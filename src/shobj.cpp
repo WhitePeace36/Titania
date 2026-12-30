@@ -1372,7 +1372,6 @@ bool tt_pns_set_sd(tt_object *o, const std::vector<BYTE> &sd)
  * in the global directory, so a client's "Global\x" meets a service's "x". "Session\<n>\" of a session that does not exist (here: all but 0 and 1) is
  * ERROR_PATH_NOT_FOUND. Names and prefixes are case-sensitive (kernel32 sets no OBJ_CASE_INSENSITIVE).
  * Bug (topic 265): every prefix was one namespace, so OpenMutex("Global\x") opened the program's own "x". */
-extern uint8_t *tt_current_peb(void);
 
 static inline bool is_session0()
 {

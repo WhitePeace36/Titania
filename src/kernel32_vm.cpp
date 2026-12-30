@@ -5813,7 +5813,6 @@ static __attribute__((noinline, cold)) void trace_valloc_fail(void *addr, SIZE_T
     TT_TRACE("VirtualAlloc(%p, %#zx, %#x, %#x) failed: err=%u from %s\n",
              addr, (size_t)size, (unsigned)type, (unsigned)prot, (unsigned)err, c);
 }
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static WINAPI __attribute__((noinline, cold)) void *frame_count_alloc_ms(void *a)
 {
     tt_frame_count(TT_CALL_ALLOC);

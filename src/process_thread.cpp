@@ -1401,7 +1401,6 @@ int tt_process_is_32bit(HANDLE h)
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     return tt_process_obj_is_32bit(o.get());
 }
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static __attribute__((noinline)) BOOL is_wow64_proc_via_nt(void *fn, HANDLE h, BOOL *w)
 {
     tt::GuestScratch<ULONG_PTR> peb32;
@@ -2565,7 +2564,6 @@ static WINAPI BOOL tt_GetProcessPriorityBoost(HANDLE h, BOOL *disabled)
 /* NtQuery/NtSetInformationProcess's scheduling classes (ntdll.cpp checked the handle and its access):
  * ProcessPriorityClass (18), ProcessAffinityMask (21), ProcessPriorityBoost (22), ProcessIoPriority (33).
  * Returns an NTSTATUS. Another process's are set and read there (tt_process_info_remote). */
-extern bool tt_privilege_enabled(DWORD luid);
 LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     const LONG ok = 0, bad_len = (LONG)0xC0000004, bad_param = (LONG)0xC000000D, denied = (LONG)0xC0000022, no_priv = (LONG)0xC0000061;

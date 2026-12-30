@@ -132,7 +132,6 @@ static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABL
     return ldr_find_entry_for_address_internal(addr, out);
 }
 /* callback(entry, context, &stop) for each module in load order, the loader lock held (Windows) */
-extern uint8_t *tt_current_peb(void);
 static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI *cb)(LDR_DATA_TABLE_ENTRY *, void *, BOOLEAN *), void *ctx)
 {
     if (reserved || !cb) return ST_INVALID_PARAMETER;

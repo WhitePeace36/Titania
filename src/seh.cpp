@@ -6156,7 +6156,6 @@ static WINAPI NTSTATUS tt_KiRaiseUserExceptionDispatcher(void)
 static WINAPI NTSTATUS tt_KiUserCallbackDispatcher(ULONG id, void *args, ULONG len)
 {
     typedef NTSTATUS (WINAPI *kcb_t)(void *, ULONG);
-    extern uint8_t *tt_current_peb(void);
     uint8_t *peb = tt_current_peb();
     void *table_raw = nullptr;
     if (!peb || !tt_peek_ptr(peb + PEB_KernelCallbackTable, &table_raw) || !table_raw)

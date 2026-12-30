@@ -25,6 +25,7 @@
 #include <condition_variable>
 #include <shared_mutex>
 #include <string>
+#include <type_traits>
 #endif
 
 #ifdef __x86_64__
@@ -99,6 +100,12 @@ typedef const void *LPCVOID;
 typedef char    *LPSTR;  typedef const char *LPCSTR;
 typedef WCHAR   *LPWSTR; typedef const WCHAR *LPCWSTR;
 typedef LONG     NTSTATUS;
+typedef LONG     HRESULT;
+/* Windows HRESULT_FROM_WIN32(e): pass through <= 0 (S_OK and existing HRESULTs); map positive Win32 errors to FACILITY_WIN32. */
+static inline HRESULT tt_hr_from_win32(DWORD e)
+{
+    return (LONG)e <= 0 ? (HRESULT)e : (HRESULT)((e & 0xFFFFu) | 0x80070000u);
+}
 typedef ULONG_PTR WPARAM; typedef LONG_PTR LPARAM, LRESULT;
 
 #define TRUE  1
@@ -735,7 +742,7 @@ void tt_thread_ref(tt_thread *t);
 void tt_thread_unref(tt_thread *t);
 WINAPI void tt_thread_pin_slow(tt_thread *t) __attribute__((noinline, cold));
 static inline __attribute__((always_inline)) void tt_thread_pin(tt_thread *t) { if (t && __builtin_expect(!__atomic_load_n(&t->pinned, __ATOMIC_RELAXED), 0)) tt_thread_pin_slow(t); }
-bool tt_thread_has_teb(void);   /* async-signal-safe */
+WINAPI bool tt_thread_has_teb(void);   /* async-signal-safe */
 /* the calling thread, for "issued by this thread" comparisons (CancelIo); 0 on a host thread without a TEB */
 static inline uint64_t tt_issuer(void) { return tt_thread_has_teb() ? tt_current()->serial : 0; }
 
@@ -967,6 +974,12 @@ static inline __attribute__((always_inline)) bool tt_probe_write_iosb(void *p, N
 #include "../src/util/try_alloc.h"
 extern WINAPI bool tt_probe_peek_copy(void *dst, const void *src, size_t n);
 extern WINAPI bool tt_probe_poke_copy(void *dst, const void *src, size_t n);
+extern "C" {
+WINAPI bool tt_probe_poke_u8(void *dst, uint8_t v);
+WINAPI bool tt_probe_poke_u16(void *dst, uint16_t v);
+WINAPI bool tt_probe_poke_u32(void *dst, uint32_t v);
+WINAPI bool tt_probe_poke_u64(void *dst, uint64_t v);
+}
 template <typename T>
 static inline bool tt_probe_read_val(const T *p, T *out, NTSTATUS *status)
 {
@@ -985,7 +998,7 @@ static inline bool tt_probe_read_val(const T *p, T *out, NTSTATUS *status)
     return true;
 }
 template <typename T>
-static inline bool tt_probe_write_val(T *p, const T &v, NTSTATUS *status)
+static inline __attribute__((always_inline)) bool tt_probe_write_val(T *p, const T &v, NTSTATUS *status)
 {
     uintptr_t a = (uintptr_t)p;
     uintptr_t max = tt_probe_user_max();
@@ -995,7 +1008,27 @@ static inline bool tt_probe_write_val(T *p, const T &v, NTSTATUS *status)
         return false;
     }
     tt_peek_fault_vm = 0;
-    if (!tt_probe_poke_copy(p, &v, sizeof(T))) {
+    bool ok;
+    if constexpr (std::is_trivially_copyable_v<T> && sizeof(T) == 1) {
+        uint8_t raw;
+        memcpy(&raw, &v, 1);
+        ok = tt_probe_poke_u8(p, raw);
+    } else if constexpr (std::is_trivially_copyable_v<T> && sizeof(T) == 2) {
+        uint16_t raw;
+        memcpy(&raw, &v, 2);
+        ok = tt_probe_poke_u16(p, raw);
+    } else if constexpr (std::is_trivially_copyable_v<T> && sizeof(T) == 4) {
+        uint32_t raw;
+        memcpy(&raw, &v, 4);
+        ok = tt_probe_poke_u32(p, raw);
+    } else if constexpr (std::is_trivially_copyable_v<T> && sizeof(T) == 8) {
+        uint64_t raw;
+        memcpy(&raw, &v, 8);
+        ok = tt_probe_poke_u64(p, raw);
+    } else {
+        ok = tt_probe_poke_copy(p, &v, sizeof(T));
+    }
+    if (!ok) {
         if (status) *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : STATUS_ACCESS_VIOLATION;
         return false;
     }
@@ -1091,7 +1124,7 @@ WINAPI bool tt_mem_readable(const void *p, size_t n);   /* probes without faulti
 WINAPI bool tt_mem_writable(void *p, size_t n);         /* the same for writing (zero-syscall tt_touch_write_byte per page; kernel32_ext.cpp) */
 /* page-wise guest string probing (1 tt_mem_readable call per 4 KiB page; safe_util.cpp):
  * unit is 1 (char) or 2 (WCHAR); writes the length in units (at most max) to *len if non-NULL */
-bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);
+WINAPI bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);
 static inline bool tt_safe_wcsnlen(const WCHAR *p, size_t max, size_t *len) { return tt_safe_strnlen(p, sizeof(WCHAR), max, len); }
 /* NUL-terminated variants: return true ONLY when a NUL terminator is strictly found
  * (*len < max_chars), preventing callers from passing unterminated guest strings into
@@ -1307,10 +1340,12 @@ BOOL tt_free_library(HMODULE h);
  * malloc all allocate here, so mixing them works as on Windows */
 HANDLE tt_get_process_heap(void);
 void tt_heap_compact_process(void);
-void *tt_heap_alloc(size_t n, bool zero);
+WINAPI void *tt_heap_alloc(size_t n, bool zero);
 void *tt_heap_realloc(void *p, size_t n, bool zero_new);
 bool tt_heap_resize_in_place(void *p, size_t n);        /* without moving it; false when it would have to */
-void tt_heap_free(void *p);
+void tt_heap_free(void *p);                              /* SysV symbol for UnwindUndo/pthread_key_create fn-ptrs */
+WINAPI void tt_heap_free_ms(void *p);
+#define tt_heap_free(p) tt_heap_free_ms(p)
 size_t tt_heap_size(const void *p);                 /* FreeLibrary: drop one reference */
 /* global memory by handle (GlobalAlloc & co.): a GMEM_MOVEABLE handle is not a pointer, lock it */
 void *tt_global_alloc(unsigned flags, size_t n);
@@ -1326,7 +1361,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason);
 void tt_actctx_thread_init(void);   /* actctx.cpp: TEB.ActivationContextStackPointer for the calling thread, at its start */
 void tt_actctx_thread_exit(void);
 void tt_tls_alloc_for_thread(tt_thread *t);
-void *tt_builtin_lookup(const char *dll, const char *func);
+WINAPI void *tt_builtin_lookup(const char *dll, const char *func);
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -1393,6 +1428,7 @@ static inline void *tt_cached_builtin(void **slot, const char *dll, const char *
 
 /* ---- threads / process ---- */
 extern uint8_t *tt_peb;
+WINAPI uint8_t *tt_current_peb(void);
 extern void **tt_u32_kcb_table;      /* default user32 PEB->KernelCallbackTable (loader.cpp) */
 enum : size_t { TT_U32_KCB_COUNT = 0x500u / sizeof(void *) };
 void tt_loader_publish_lock(void);   /* PEB.LoaderLock -> mirror of the loader lock (RTL_CRITICAL_SECTION) */
@@ -1424,8 +1460,15 @@ bool tt_redist_has_clsid(const void *guid16);
 void tt_redist_key_missing(const char *path);   /* a registry key a program opened is not there (src/redist.cpp) */
 extern bool tt_list_imports;   /* --imports: report unresolved imports and exit before running */
 tt_thread *tt_thread_setup(void *stack_base, void *stack_limit);  /* alloc TEB and set GS for the calling host thread */
-tt_thread *tt_ensure_thread(void);
-bool tt_thread_has_teb(void);   /* async-signal-safe */                                /* for foreign host threads calling into PE code */
+#ifdef __cplusplus
+WINAPI tt_thread *tt_ensure_thread_slow(void) __attribute__((noinline, cold));
+inline WINAPI tt_thread *tt_ensure_thread(void)
+{
+    return __builtin_expect(tt_thread_has_teb(), 1) ? tt_current() : tt_ensure_thread_slow();
+}
+#else
+WINAPI tt_thread *tt_ensure_thread(void);
+#endif
 void tt_thread_list_add(tt_thread *t);
 extern tt_thread *tt_threads;
 extern pthread_rwlock_t tt_threads_lock;
@@ -1857,8 +1900,8 @@ void tt_object_created(tt_object *o, const void *sa);
 void tt_file_created(HANDLE h, const void *sa);
 void tt_dir_created(const char *unix_path, const void *sa);
 void tt_key_created(HANDLE k, const void *sa);
-tt_object *tt_handle_get(HANDLE h, int type);   /* type 0 = any; adds a reference */
-void tt_object_release(tt_object *o);
+WINAPI tt_object *tt_handle_get(HANDLE h, int type);   /* type 0 = any; adds a reference */
+WINAPI void tt_object_release(tt_object *o);
 bool tt_object_try_ref(tt_object *o);   /* false: already being destroyed */
 bool tt_object_handle_pin(tt_object *o);   /* internal handle-count pin without allocating a guest handle slot */
 void tt_object_handle_unpin(tt_object *o);
@@ -2068,7 +2111,7 @@ extern bool tt_elevated;
  * filtered token, restricted or lowered-integrity tokens and once a thread impersonates (security.cpp) */
 extern bool tt_sec_limited;
 static inline bool tt_access_limited(void) { return !tt_elevated || tt_sec_limited; }
-bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
+WINAPI bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
 /* registry calls of the program: every Reg* and Nt*Key export is checked (Titania's wrappers that act for the program,
  * SHSetValue, setupapi, msi's queries, are its calls too). Titania's own lookups that stand for the kernel and the
  * system's services (fonts, COM activation, time zones, the SCM, the msi service) opt out with a scoped tt_reg_system
@@ -2556,7 +2599,7 @@ void tt_memory_unregister(void *base);
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);
 void tt_vm_unmap(void *addr, size_t size);
 int  tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel);
-int  tt_futex_wake(uint32_t *addr, int n);
+WINAPI int tt_futex_wake(uint32_t *addr, int n);
 
 /* SEH entry points used from host code */
 void tt_raise_status(NTSTATUS code, DWORD flags);
@@ -3005,7 +3048,7 @@ struct GuestScratch {
 } /* namespace tt */
 
 DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
-DWORD tt_set_last_nt_error(NTSTATUS s);
+WINAPI DWORD tt_set_last_nt_error(NTSTATUS s);
 
 /* Hook-detected ntdll forwarding (loader.cpp): zero overhead when ntdll is unpatched; routes Win32 file/handle APIs
  * through guest-hooked in-image ntdll exports (e.g. Denuvo VFS hooks on NtCreateFile/NtReadFile/NtQueryInformationFile). */

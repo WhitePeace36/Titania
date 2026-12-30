@@ -1297,7 +1297,6 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         }
     }
     if (acc & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
-        extern bool tt_privilege_enabled(DWORD luid);
         if (!tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
             set_file_err(1314 /* ERROR_PRIVILEGE_NOT_HELD */, (NTSTATUS)0xC0000061);
             return INVALID_HANDLE_VALUE;
@@ -1955,7 +1954,6 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         sa_inh = own.own.inherit != 0;
     }
     if (acc & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
-        extern bool tt_privilege_enabled(DWORD luid);
         if (!tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
             set_file_err(1314 /* ERROR_PRIVILEGE_NOT_HELD */, (NTSTATUS)0xC0000061);
             return INVALID_HANDLE_VALUE;

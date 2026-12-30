@@ -22,7 +22,6 @@ struct tt_sa_copy {
 };
 /* e, from check() or tt_sa_check, is about an empty SACL or a foreign owner: it refuses a new object, but one that
  * exists is opened (sweep190, q1440.exists.*; a NULL or audit SACL refuses both without SeSecurityPrivilege). */
-extern bool tt_privilege_enabled(DWORD luid);
 static inline bool tt_sa_refuses_new(DWORD e, const void *sa)
 {
     if (e == 1307 /* ERROR_INVALID_OWNER */) {

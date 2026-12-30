@@ -200,7 +200,6 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_IsProcessorFeaturePres
 
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; char szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXA;
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; WCHAR szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXW;
-extern uint8_t *tt_current_peb(void);
 static bool read_peb_version(DWORD *maj, DWORD *min, DWORD *bld, DWORD *plat, USHORT *csd)
 {
     uint8_t *peb = tt_current_peb();

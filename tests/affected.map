@@ -24635,3 +24635,16 @@ src/p3_kernel_sat.cpp                  ^test_h52_p0_av1_3_1440\b
 src/ntdll_obj.cpp                      ^test_h52_p0_av1_3_1440\b
 src/shobj.cpp                          ^test_h52_p0_av1_3_1440\b
 tests/test_h52_p0_av1_3_1440.c         ^test_h52_p0_av1_3_1440\b
+
+# test_h51_p1_perf2_core_1440: Bug Hunt 51 Core Perf & Header Unification (H51-PRF-02/06, H51-UNI-06/08/09, H48-UNI-04)
+include/titania.h                      ^test_h51_p1_perf2_core_1440\b
+include/com.h                          ^test_h51_p1_perf2_core_1440\b
+src/loader_builtin.cpp                 ^test_h51_p1_perf2_core_1440\b
+src/kernel32_heap.cpp                  ^test_h51_p1_perf2_core_1440\b
+src/safe_util.cpp                      ^test_h51_p1_perf2_core_1440\b
+src/sync.cpp                           ^test_h51_p1_perf2_core_1440\b
+src/process.cpp                        ^test_h51_p1_perf2_core_1440\b
+src/kernel32.cpp                       ^test_h51_p1_perf2_core_1440\b
+src/security.cpp                       ^test_h51_p1_perf2_core_1440\b
+src/ntdll.cpp                          ^test_h51_p1_perf2_core_1440\b
+tests/test_h51_p1_perf2_core_1440.c    ^test_h51_p1_perf2_core_1440\b

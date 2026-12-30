@@ -7001,7 +7001,6 @@ static WINAPI HRESULT tt_UiaProviderFromIAccessible(IAccessible_uia_ *acc, LONG 
     return S_OK;
 }
 
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static WINAPI BOOL tt_UiaHasServerSideProvider(HWND hwnd)
 {
     if (!hwnd || !tt_window_get(hwnd)) {

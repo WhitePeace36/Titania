@@ -801,7 +801,6 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformation(HANDLE port_h, ULONG info_class
         if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) return ST_ACCESS_VIOLATION;
         if (len < need) return ST_INFO_LENGTH_MISMATCH;
         ALPC_SERVER_SESSION_INFORMATION_ ssi{};
-        extern uint8_t *tt_current_peb(void);
         ULONG sid = tt_session_id();
         if (uint8_t *peb = tt_current_peb()) (void)tt_peek_u32(peb + PEB_SessionId, &sid);
         ssi.SessionId = sid;

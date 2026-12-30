@@ -2472,7 +2472,6 @@ int tt_spawn_ctrl_signal(DWORD group, int sig)
 
 bool tt_spawn_terminate(HANDLE h, UINT code);
 extern NTSTATUS tt_dbg_validate_port(HANDLE h);
-extern bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
 extern bool tt_dbg_created_port(DWORD pid, HANDLE hproc, HANDLE dbg_handle, bool only_this);
 extern NTSTATUS tt_spawn_token_enter(HANDLE tok, void **saved, void **held);
 extern void tt_spawn_token_leave(void *saved, void *held);
@@ -3566,7 +3565,6 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     return 0;
 }
 
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static NTSTATUS spawn_validate_jobs(const tt::TryBuf &job_list, bool breakaway, DWORD parent);
 static NTSTATUS spawn_assign_jobs(HANDLE hproc, const tt::TryBuf &job_list, bool breakaway, DWORD parent);
 static DWORD spawn_job_error(NTSTATUS st);

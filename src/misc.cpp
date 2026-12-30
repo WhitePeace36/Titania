@@ -3610,7 +3610,6 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
         return NULL;
     };
     pid = tt_linux_id(pid);
-    extern bool tt_privilege_enabled(DWORD luid);
     if ((a & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
         tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
         return fail();
@@ -3762,7 +3761,6 @@ static CDECL uintptr_t ucrt__beginthread(void (WINAPI *fn)(void *), unsigned sta
     return h ? h : (uintptr_t)-1;
 }
 static CDECL void tt__endthread(void) { tt_crt_close_own(tt_thread_has_teb() ? tt_current() : NULL); tt__endthreadex(0); }
-extern void *tt_builtin_lookup(const char *, const char *);
 
 /* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
 TT_NT_BRIDGE(DeviceIoControl)

@@ -2176,7 +2176,7 @@ std::string tt_process_user_sid(void)
     return std::string((const char *)s.b, sid_len(s.b));
 }
 /* is a privilege (by LUID) held and enabled in the effective token (the thread's, else the process's) */
-bool tt_privilege_enabled(DWORD luid)
+WINAPI bool tt_privilege_enabled(DWORD luid)
 {
     TokRef t((HANDLE)(LONG_PTR)-6);
     if (!t) return false;

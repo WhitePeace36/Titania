@@ -153,7 +153,6 @@ static WINAPI __attribute__((no_stack_protector)) void tt_GetCurrentThreadStackL
     }
     get_thread_stack_limits_slow(low, high);
 }
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 /* the stack kept for the handlers of an overflow (kernel32_vm.cpp stack_room): it only grows */
 static WINAPI BOOL tt_SetThreadStackGuarantee(ULONG *size)
@@ -2467,7 +2466,6 @@ static bool peek_ldr_ustr(const UNICODE_STRING *us, std::u16string &out)
 }
 static void *live_peb_image_base(void)
 {
-    extern uint8_t *tt_current_peb(void);
     uint8_t *peb = tt_current_peb();
     void *img = nullptr;
     return (peb && tt_peek_ptr(peb + PEB_ImageBaseAddress, &img) && img) ? img : nullptr;
@@ -3010,7 +3008,6 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
     extern DWORD tt_object_open_check(tt_object *o, DWORD desired, DWORD *granted_out);
     extern DWORD tt_rthread_open_check(HANDLE h, DWORD desired, DWORD *rights);
     extern bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights);
-    extern bool tt_privilege_enabled(DWORD luid);
     tid = tt_linux_id(tid);
     tt_object *obj = tt_thread_object_by_id(tid);
     if (!obj) {

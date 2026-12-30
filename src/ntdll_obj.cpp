@@ -72,7 +72,6 @@ struct dir_obj;
 static int dir_of(const tt_object *o);
 
 extern void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out);
-extern bool tt_privilege_enabled(DWORD luid);
 extern WINAPI NTSTATUS tt_nt_event_op(HANDLE h, int op, LONG *prev);
 extern WINAPI NTSTATUS tt_nt_release_mutant(HANDLE h, LONG *prev);
 extern WINAPI NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev);
@@ -2480,7 +2479,6 @@ static WINAPI NTSTATUS tt_NtSetInformationSymbolicLink(HANDLE link_handle, ULONG
         return (NTSTATUS)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
     }
 }
-extern uint8_t *tt_current_peb(void);
 
 /* kernel32: the session's \Sessions\<n>\BaseNamedObjects directory (a service's: \BaseNamedObjects) */
 static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)

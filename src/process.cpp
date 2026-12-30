@@ -32,6 +32,7 @@
 #include "util/win_id.h"
 #include "util/plain_lock.h"
 #include "util/retire_obj.h"
+#include "util/readlink_str.h"
 #include "util/unwind_undo.h"
 #include "proclist.h"
 #include "thread_times.h"
@@ -417,7 +418,7 @@ int tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel)
 {
     return (int)tt_wait_syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, val, rel, NULL, 0);
 }
-int tt_futex_wake(uint32_t *addr, int n) { return (int)tt_wake_syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
+WINAPI __attribute__((no_stack_protector)) int tt_futex_wake(uint32_t *addr, int n) { return (int)tt_wake_syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
 
 __attribute__((no_stack_protector)) uint64_t tt_monotonic_100ns(void) { return tt_host_monotonic_100ns(); }
 int32_t tt_suspend_test_ms;   /* kuser.cpp: TITANIA_TEST_SUSPEND_OFFSET_MS; written once, by one thread */
@@ -617,7 +618,7 @@ WINAPI WCHAR *tt_u2w(const char *s, int len)
  * arch_prctl and gettid, on every tt_ensure_thread: ~110 of PeekMessage's ~150 ns). Async-signal-safe
  * (local-exec TLS of the executable). */
 __thread tt_thread *tt_process::bound_thread;
-bool tt_thread_has_teb(void) { return bound_thread != NULL; }
+WINAPI __attribute__((no_stack_protector)) bool tt_thread_has_teb(void) { return bound_thread != NULL; }
 #ifdef __x86_64__
 static void set_gs(void *teb)
 {
@@ -2047,7 +2048,7 @@ static inline void reset_win_fpu(void)
     __asm__ __volatile__("fninit\n\tfldcw %0\n\tldmxcsr %1" : : "m"(fcw), "m"(mxcsr));
 }
 
-tt_thread *tt_ensure_thread(void)
+WINAPI __attribute__((noinline, cold)) tt_thread *tt_ensure_thread_slow(void)
 {
     if (tt_thread_has_teb()) return tt_current();
     tt_thread *t = tt_thread_setup(NULL, NULL);
@@ -3732,13 +3733,12 @@ static const char *resolve_spawn_exe_path(const char *cur)
     if (spawn_exe_fd < 0) return cur;
     struct stat st;
     if (cur && !stat(cur, &st) && st.st_dev == spawn_exe_dev && st.st_ino == spawn_exe_ino) return cur;
-    char fd_link[64], target[PATH_MAX];
+    char fd_link[64];
     snprintf(fd_link, sizeof fd_link, "/proc/self/fd/%d", spawn_exe_fd);
-    ssize_t n = readlink(fd_link, target, sizeof target - 1);
-    if (n > 0) {
-        target[n] = 0;
-        if (!stat(target, &st) && st.st_dev == spawn_exe_dev && st.st_ino == spawn_exe_ino)
-            if (char *dup = strdup(target)) return dup;
+    std::string target;
+    if (tt_readlink_str(fd_link, target)) {
+        if (!stat(target.c_str(), &st) && st.st_dev == spawn_exe_dev && st.st_ino == spawn_exe_ino)
+            if (char *dup = strdup(target.c_str())) return dup;
     }
     return cur;
 }
@@ -4236,39 +4236,57 @@ static bool same_bytes(int fd, const struct stat &st, const struct stat &me)
 /* Verify fd is our static -nostdlib wine*-preloader ELF for this arch (no PT_INTERP, embedded marker). */
 static bool is_titania_preloader(int fd, const struct stat &st)
 {
-    if (!S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(ElfW(Ehdr)) || st.st_size > (1 << 20)) return false;
-    std::vector<char> buf((size_t)st.st_size);
-    if (!tt_pread_all(fd, buf.data(), buf.size(), 0)) return false;
-    const auto *eh = (const ElfW(Ehdr) *)buf.data();
-    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) ||
-        eh->e_ident[EI_CLASS] != (TT_64 ? ELFCLASS64 : ELFCLASS32) ||
-        eh->e_type != ET_EXEC || eh->e_machine != (TT_64 ? EM_X86_64 : EM_386) ||
-        eh->e_phentsize != sizeof(ElfW(Phdr)))
+    if (!S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(ElfW(Ehdr))) return false;
+    const uint64_t fsz = (uint64_t)st.st_size;
+    ElfW(Ehdr) eh{};
+    if (!tt_pread_all(fd, &eh, sizeof eh, 0)) return false;
+    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) ||
+        eh.e_ident[EI_CLASS] != (TT_64 ? ELFCLASS64 : ELFCLASS32) ||
+        eh.e_type != ET_EXEC || eh.e_machine != (TT_64 ? EM_X86_64 : EM_386) ||
+        eh.e_phentsize != sizeof(ElfW(Phdr)))
         return false;
-    size_t ph_bytes = (size_t)eh->e_phnum * sizeof(ElfW(Phdr));
-    if (eh->e_phoff > buf.size() || ph_bytes > buf.size() - eh->e_phoff) return false;
-    const auto *ph = (const ElfW(Phdr) *)(buf.data() + eh->e_phoff);
-    for (unsigned i = 0; i < eh->e_phnum; i++)
-        if (ph[i].p_type == PT_INTERP) return false;
-    static const char magic[] = "TITANIA_WINE_PRELOADER";
-    return memmem(buf.data(), buf.size(), magic, sizeof magic) != nullptr;
+    const uint64_t ph_bytes = (uint64_t)eh.e_phnum * sizeof(ElfW(Phdr));
+    if (eh.e_phoff > fsz || ph_bytes > fsz - eh.e_phoff) return false;
+    ElfW(Phdr) ph[32];
+    for (uint64_t done = 0; done < eh.e_phnum;) {
+        const uint64_t batch = (eh.e_phnum - done) < 32u ? (eh.e_phnum - done) : 32u;
+        if (!tt_pread_all(fd, ph, (size_t)(batch * sizeof(ElfW(Phdr))),
+                          eh.e_phoff + done * sizeof(ElfW(Phdr))))
+            return false;
+        for (uint64_t i = 0; i < batch; i++)
+            if (ph[i].p_type == PT_INTERP) return false;
+        done += batch;
+    }
+    static constexpr char magic[] = "TITANIA_WINE_PRELOADER";
+    constexpr size_t mlen = sizeof magic;
+    constexpr size_t overlap = mlen - 1;
+    char chunk[4096 + overlap];
+    size_t carry = 0;
+    for (uint64_t off = 0; off < fsz;) {
+        const size_t want = (fsz - off) < 4096u ? (size_t)(fsz - off) : 4096u;
+        if (!tt_pread_all(fd, chunk + carry, want, off)) return false;
+        const size_t avail = carry + want;
+        if (avail >= mlen && memmem(chunk, avail, magic, mlen) != nullptr) return true;
+        carry = avail < overlap ? avail : overlap;
+        if (carry) memmove(chunk, chunk + avail - carry, carry);
+        off += want;
+    }
+    return false;
 }
 static void eos_bootstrapper_as_preloader(char **argv)
 {
-    char self[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (n <= 0) return;
-    self[n] = 0;
-    const char *base = strrchr(self, '/');
-    if (!base || strstr(base, "-preloader")) return;   /* already */
-    std::string dir(self, (size_t)(base - self));
+    std::string self;
+    if (!tt_readlink_str("/proc/self/exe", self)) return;
+    const size_t slash = self.rfind('/');
+    if (slash == std::string::npos || self.find("-preloader", slash) != std::string::npos) return;   /* already */
+    std::string dir = self.substr(0, slash);
     std::string pre = dir + (TT_64 ? "/wine64-preloader" : "/wine-preloader");
     std::string ldr = dir + (TT_64 ? "/wine64" : "/wine");
     struct stat me, st;
     int fd = tt_open_eintr(pre.c_str(), O_RDONLY | O_CLOEXEC);
     if (stat("/proc/self/exe", &me) || fd < 0 || fstat(fd, &st)) {
         fprintf(stderr, "titania: anticheat: %s is missing or not this runtime: Easy Anti-Cheat (EOS) cannot start the game "
-                        "(make, make install and the Steam tool install it beside %s)\n", pre.c_str(), self);
+                        "(make, make install and the Steam tool install it beside %s)\n", pre.c_str(), self.c_str());
         if (fd >= 0) close(fd);
         return;
     }
@@ -4292,13 +4310,13 @@ static void eos_bootstrapper_as_preloader(char **argv)
             return;
         }
         fprintf(stderr, "titania: anticheat: %s is missing or not this runtime: Easy Anti-Cheat (EOS) cannot start the game "
-                        "(make, make install and the Steam tool create it as a hard link of %s)\n", ldr.c_str(), self);
+                        "(make, make install and the Steam tool create it as a hard link of %s)\n", ldr.c_str(), self.c_str());
         close(fd);
         return;
     }
     if ((st.st_dev != me.st_dev || st.st_ino != me.st_ino) && !same_bytes(fd, st, me)) {
         fprintf(stderr, "titania: anticheat: %s is missing or not this runtime: Easy Anti-Cheat (EOS) cannot start the game "
-                        "(make, make install and the Steam tool install it beside %s)\n", pre.c_str(), self);
+                        "(make, make install and the Steam tool install it beside %s)\n", pre.c_str(), self.c_str());
         close(fd);
         return;
     }
@@ -4351,18 +4369,15 @@ static char *wine_cli_dos_program(const char *exe)
 bool tt_other_runtime_candidates(char cand[4][PATH_MAX])
 {
     const char *env = getenv(TT_64 ? "TITANIA32" : "TITANIA64");
-    std::unique_ptr<char[]> self(new (std::nothrow) char[PATH_MAX]);
-    if (!self) return false;
-    ssize_t sl = readlink("/proc/self/exe", self.get(), PATH_MAX - 1);
-    if (sl <= 0) return false;
-    self[sl] = 0;
-    char *slash = strrchr(self.get(), '/');
-    if (!slash) return false;
-    *slash = 0;
+    std::string self;
+    if (!tt_readlink_str("/proc/self/exe", self)) return false;
+    const size_t slash = self.rfind('/');
+    if (slash == std::string::npos) return false;
+    self.resize(slash);
     snprintf(cand[0], PATH_MAX, "%s", env ? env : "");
-    snprintf(cand[1], PATH_MAX, "%s/%s", self.get(), TT_64 ? "titania32" : "titania");
-    snprintf(cand[2], PATH_MAX, "%s/../%s/titania", self.get(), TT_64 ? "i386" : "x86_64");
-    snprintf(cand[3], PATH_MAX, "%s/../%s/titania", self.get(), TT_64 ? "build32" : "build");
+    snprintf(cand[1], PATH_MAX, "%s/%s", self.c_str(), TT_64 ? "titania32" : "titania");
+    snprintf(cand[2], PATH_MAX, "%s/../%s/titania", self.c_str(), TT_64 ? "i386" : "x86_64");
+    snprintf(cand[3], PATH_MAX, "%s/../%s/titania", self.c_str(), TT_64 ? "build32" : "build");
     return true;
 }
 static void run_in_other_runtime(char **argv, const char *exe)
@@ -4843,8 +4858,9 @@ int main(int argc, char **argv, char **envp)
         if (err) {
             fprintf(stderr, "titania: cannot read %s\n", exe_path);
             if (tt_process::tt_log_fd() >= 0) {
-                char cwd[PATH_MAX];
-                tt_log("cannot read %s (errno=%d, cwd=%s)\n", exe_path, err, getcwd(cwd, sizeof cwd) ? cwd : "?");
+                char *cwd = getcwd(nullptr, 0);
+                tt_log("cannot read %s (errno=%d, cwd=%s)\n", exe_path, err, cwd ? cwd : "?");
+                free(cwd);
             }
             return 2;
         }
@@ -5026,10 +5042,10 @@ int main(int argc, char **argv, char **envp)
     /* a redistributable's installer (src/redist.cpp sets this for the installers it runs; their children inherit it):
      * the command line the program parses and its temp directories, into the install's log (its stderr) */
     if (const char *rl = getenv("TITANIA_REDIST_CMDLINE_LOG"); rl && !strcmp(rl, "1")) {
-        char *t = tt_env_get("TMP"), *t2 = tt_env_get("TEMP"), cwd[PATH_MAX];
+        char *t = tt_env_get("TMP"), *t2 = tt_env_get("TEMP"), *cwd = getcwd(nullptr, 0);
         fprintf(stderr, "titania: %s started: command line [%s], TMP=%s, TEMP=%s, directory %s\n", exe_path, tt_cmdline_a ? tt_cmdline_a : "",
-                t ? t : "(unset)", t2 ? t2 : "(unset)", getcwd(cwd, sizeof cwd) ? cwd : "?");
-        free(t); free(t2);
+                t ? t : "(unset)", t2 ? t2 : "(unset)", cwd ? cwd : "?");
+        free(t); free(t2); free(cwd);
     }
     { extern void tt_proton_process_init(void); tt_proton_process_init(); }
     {   /* the process affinity is final now (PROTON_CPU_TOPOLOGY): the CPUs Windows reports, what an unpinned thread runs on */

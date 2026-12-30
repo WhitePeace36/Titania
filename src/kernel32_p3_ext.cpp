@@ -3837,7 +3837,6 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
     if (!subname) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     if (!*subname) {
         /* Opening \\.\mailslot root device (Win11 26100, ntdll:om:1982). */
-        extern bool tt_privilege_enabled(DWORD luid);
         if ((acc & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
             tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
             return INVALID_HANDLE_VALUE;

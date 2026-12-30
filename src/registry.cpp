@@ -123,7 +123,6 @@ using u16 = std::u16string;
 #define HKEY_PERFORMANCE_DATA ((HANDLE)(ULONG_PTR)0x80000004)
 #define HKEY_CURRENT_CONFIG ((HANDLE)(ULONG_PTR)0x80000005)
 
-bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
 extern WINAPI tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out);
 extern WINAPI void tt_object_destroy_ms(tt_object *o);
 #ifndef TT_NOSP
@@ -10210,7 +10209,6 @@ static WINAPI __attribute__((noinline)) LONG reg_get_key_security_ms(HANDLE k, D
     TT_REG_CALL_ARGS(out_ok(len));
     if (!len) return ERROR_INVALID_PARAMETER;   /* NOACCESS on Windows (the pointer is probed) */
     extern std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err);   /* security.cpp */
-    extern bool tt_privilege_enabled(DWORD luid);
     if ((what & 8) && !tt_privilege_enabled(8)) return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
     DWORD err = 0;
     std::vector<BYTE> d = tt_key_sd(k, what & 0x1F, &err);

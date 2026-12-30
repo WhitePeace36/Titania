@@ -37,7 +37,6 @@ extern "C" WINAPI BOOL tt_NtUserCallMsgFilter(void *msg, int code);
 extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, size_t *len_out);
 extern "C" BOOL tt_user32_set_process_dpi_ctx_nt(uint32_t c);
 extern int tt_user_atom_lookup(UINT atom, WCHAR *buf, int n);
-extern uint8_t *tt_current_peb(void);
 namespace tt_user32 { tt_class *find_class_of(const void *name, HINSTANCE inst, bool unicode, tt_class *copy); bool thread_sent_hooked_for(HWND hwnd); }
 
 namespace {

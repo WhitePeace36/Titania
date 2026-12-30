@@ -585,7 +585,6 @@ static NTSTATUS dbg_vprint(const char *prefix, ULONG component, ULONG level, con
     uint16_t *sf64 = teb ? (uint16_t *)(tt_teb64_of(teb) + TEB64_SameTebFlags) : nullptr;
 #endif
     if (sf ? (__atomic_load_n(sf, __ATOMIC_ACQUIRE) & TEB_STF_IN_DEBUG_PRINT) : in_dbgprint) return 0;
-    extern uint8_t *tt_current_peb(void);
     uint8_t *peb = tt_current_peb();
     uint8_t bd = 0;
     bool debugger = peb && tt_peek_u8(peb + PEB_BeingDebugged, &bd) && bd;
@@ -772,7 +771,6 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
         return pCFW ? pCFW(w.c_str(), acc, share, NULL, 3 /* OPEN_EXISTING */, flags | 0x02000000u /* FILE_FLAG_BACKUP_SEMANTICS */, NULL) : INVALID_HANDLE_VALUE;
     }
     if (o->u.file.is_dir) { tt_set_last_error(ERROR_ACCESS_DENIED_); return INVALID_HANDLE_VALUE; }
-    extern bool tt_privilege_enabled(DWORD luid);
     if ((acc & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
         tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
         return INVALID_HANDLE_VALUE;
@@ -841,7 +839,6 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
  * size succeeds without changing anything: preallocating with SetEndOfFile and then raising the valid length as
  * the writes go works as on Windows (bug: only the size itself was accepted). Beyond the end (Windows does not
  * extend the file) and 0 or below are ERROR_INVALID_PARAMETER. */
-extern bool tt_privilege_enabled(DWORD luid);
 namespace {
 struct vdl_key {
     dev_t dev; ino_t ino;
@@ -1503,7 +1500,6 @@ void tt_ctrl_terminal_closed(void)
 
 bool tt_ctrl_c_ignored(void)
 {
-    extern uint8_t *tt_current_peb(void);
     if (uint8_t *peb = tt_current_peb()) {
         void *pp_raw = nullptr;
         uint32_t cf = 0;
@@ -1515,7 +1511,6 @@ bool tt_ctrl_c_ignored(void)
 }
 void tt_ctrl_c_set_ignored(bool on)
 {
-    extern uint8_t *tt_current_peb(void);
     __atomic_store_n(&ctrl_ignore_c, on ? 1 : 0, __ATOMIC_RELEASE);
     if (uint8_t *peb = tt_current_peb()) {
         void *pp_raw = nullptr;

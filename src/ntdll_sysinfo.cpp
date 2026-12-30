@@ -40,7 +40,6 @@
 #include "util/secureboot.h"
 #include "util/win_id.h"
 extern int tt_process_is_32bit(HANDLE h);
-extern bool tt_privilege_enabled(DWORD luid);
 #include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>

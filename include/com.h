@@ -10,6 +10,9 @@
  */
 #pragma once
 #include "titania.h"
+#include "../src/util/unwind_undo.h"
+
+extern __thread bool tt_unwind_ending;
 
 WINAPI bool tt_code_callable(const void *p);   /* loader.cpp */
 
@@ -98,6 +101,7 @@ WINAPI HRESULT tt_com_qi_check1(const GUID *piid, void **out,
                                 const GUID *iid0, bool allow_iunknown);
 WINAPI bool tt_com_outer_slot_ok(const tt::IUnknown *u, size_t slot);
 WINAPI HRESULT tt_com_outer_qi(tt::IUnknown *o, const GUID *piid, void **out);
+WINAPI void *tt_com_outer_slot_fn(const void *u, size_t slot);
 }
 
 namespace tt {
@@ -298,6 +302,57 @@ public:
     T *get() const { return p_; }
     explicit operator bool() const { return p_ != nullptr; }
 };
+
+/* Guest-accessible copy of a GUID for passing REFIID/REFCLSID into guest COM methods
+ * (H48-UNI-04): uses the caller's stack when in guest user space (< 2 GiB on non-LAA i386,
+ * off x64 host/syscall stacks), otherwise tt_heap_alloc with an unwind-safe cleanup guard.
+ * On OOM in the heap-fallback path, ptr() returns nullptr (never falls back to >= 2 GiB). */
+struct StackGuid {
+    GuestScratch<GUID> scratch_;
+    UnwindUndo undo_;
+    static void unwind_free(void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }
+    __attribute__((always_inline)) explicit StackGuid(const GUID &src)
+        : scratch_(), undo_(scratch_.heap ? (void *)scratch_.get() : nullptr, unwind_free)
+    {
+        if (scratch_.ptr) {
+            *scratch_.ptr = src;
+            __asm__ volatile("" : "+m"(*scratch_.ptr));
+        }
+    }
+    __attribute__((always_inline)) ~StackGuid() = default;
+    StackGuid(const StackGuid &) = delete;
+    StackGuid &operator=(const StackGuid &) = delete;
+    __attribute__((always_inline)) explicit operator bool() const noexcept { return scratch_.ptr != nullptr; }
+    __attribute__((always_inline)) const GUID *ptr() const noexcept { return scratch_.ptr; }
+    __attribute__((always_inline)) operator const GUID &() const noexcept { return *scratch_.ptr; }
+};
+
+/* Fault-safe, < 2 GiB-safe, unwind-safe QueryInterface call on a possibly guest-implemented
+ * COM object (H51-UNI-08). Validates `unk`, vtable slot 0 (`QueryInterface`), and code
+ * callability before entering `tt::AppCall`; stages both the IID and out-pointer in
+ * guest-accessible memory with zero >= 2 GiB fallback on OOM and `!tt_unwind_ending` cleanup. */
+inline HRESULT com_qi_guest(IUnknown *unk, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    void *fn = unk ? tt_com_outer_slot_fn(unk, 0) : nullptr;
+    if (!fn) return E_NOINTERFACE;
+    struct QiStage { GUID iid; void *res; };
+    GuestScratch<QiStage> st;
+    if (!st) return E_OUTOFMEMORY;
+    st->iid = iid;
+    st->res = nullptr;
+    __asm__ volatile("" : "+m"(*st.get()));
+    UnwindUndo st_undo(st.heap ? (void *)st.get() : nullptr,
+                       [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
+    HRESULT hr;
+    {
+        AppCall app;
+        hr = reinterpret_cast<HRESULT (WINAPI *)(IUnknown *, const GUID &, void **)>(fn)(unk, st->iid, &st->res);
+    }
+    if (hr >= 0 && st->res) *out = st->res;
+    return hr;
+}
 
 } // namespace tt
 

@@ -94,7 +94,6 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include <algorithm>
 #include <new>
 
-uint8_t *tt_current_peb(void);
 extern void *tt_ntdll_rtl_user_thread_start(void);   /* loader.cpp */
 extern void *tt_ntdll_svc_thread_start(void);        /* loader.cpp */
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, tt_btime *birth);   /* file.cpp */
@@ -904,7 +903,6 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
             return io->Status = ST_INVALID_PARAMETER;
         if (access == 0) return io->Status = ST_ACCESS_DENIED;
         {
-            extern bool tt_privilege_enabled(DWORD luid);
             if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
                 return io->Status = (NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */;
         }
@@ -972,7 +970,6 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         std::string pipe; bool pdir, no_slash = false;
         if (nt_pipe_name_oa(oac, &pipe, &pdir, &no_slash)) {   /* the pipe directory, or the client end of a pipe */
             {
-                extern bool tt_privilege_enabled(DWORD luid);
                 if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
                     return io->Status = (NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */;
             }
@@ -1048,7 +1045,6 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     }
     if (!oac.RootDirectory && istarts(oac.name, "\\Device\\DeviceApi\\CMApi") && oac.name.size() == 23) {
         {
-            extern bool tt_privilege_enabled(DWORD luid);
             if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
                 return io->Status = (NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */;
         }
@@ -1083,7 +1079,6 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                 std::string gs = tt_net::guid_str(tt_net::guid_of(ifc.name));
                 if (strcasecmp(gs.c_str(), want.c_str()) != 0) continue;
                 {
-                    extern bool tt_privilege_enabled(DWORD luid);
                     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
                         return io->Status = (NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */;
                 }
@@ -1122,7 +1117,6 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     if ((oac.Attributes & 0x1000 /* OBJ_DONT_REPARSE */) && (st = dont_reparse(oac, path, (opts & 0x200000) != 0))) return io->Status = st;
     if (access == 0) return io->Status = ST_ACCESS_DENIED;
     {
-        extern bool tt_privilege_enabled(DWORD luid);
         if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
             return io->Status = (NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */;
     }
@@ -5431,7 +5425,6 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
             }
         }
     }
-    extern bool tt_privilege_enabled(DWORD luid);
     switch (cls) {
     case 5: if (len != 4) return ST_INFO_LENGTH_MISMATCH; if (!buf) return ST_ACCESS_VIOLATION; break;
     case 9: if (len != 2u * sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH; if (!buf) return ST_ACCESS_VIOLATION; break;
@@ -6411,7 +6404,7 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     if (probe_guest && buf && len && cls != 29 && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
     /* Win11 checks privilege / value before handle resolution on cls 2, 4(x86), 9(x86), 18, 24, 25 */
     if (cls == 2) { LONG p = 0; memcpy(&p, buf, 4); if (p <= 0 || p > 31) return ST_INVALID_PARAMETER; }
-    if (cls == 18) { extern bool tt_privilege_enabled(DWORD luid); if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return (NTSTATUS_)0xC0000061; }
+    if (cls == 18) { if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return (NTSTATUS_)0xC0000061; }
     if (cls == 24) { ULONG v = 0; memcpy(&v, buf, 4); if (v == 0 || v > 5) return ST_INVALID_PARAMETER; }
     if (cls == 25) { LONG v = 0; memcpy(&v, buf, 4); if (v <= 0 || v > 31) return ST_INVALID_PARAMETER; }
     if (!TT_64 && cls == 4) { ULONG_PTR m = 0; memcpy(&m, buf, sizeof m); ULONG_PTR sysm = tt_ncpus() < 32 ? (((ULONG_PTR)1 << tt_ncpus()) - 1) : ~(ULONG_PTR)0; if (!(m & sysm)) return ST_INVALID_PARAMETER; }
@@ -6498,7 +6491,6 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         if (!buf) return ST_ACCESS_VIOLATION;
         LONG p = 0; memcpy(&p, buf, 4);
         if (p <= 0 || p > 31) return ST_INVALID_PARAMETER;
-        extern bool tt_privilege_enabled(DWORD luid);
         if (p >= 16 && !tt_privilege_enabled(14 /* SeIncreaseBasePriorityPrivilege */)) return (NTSTATUS_)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
         if (remote) {
             int32_t v = (int32_t)p;
@@ -6512,7 +6504,6 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     case 18: {   /* ThreadBreakOnTermination: requires SeDebugPrivilege */
         if (len != 4) return ST_INFO_LENGTH_MISMATCH;
         if (!buf) return ST_ACCESS_VIOLATION;
-        extern bool tt_privilege_enabled(DWORD luid);
         if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return (NTSTATUS_)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
         ULONG v = 0;
         memcpy(&v, buf, 4);
@@ -8469,7 +8460,6 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_create_key_impl(HANDLE *out
     if (opts & ~0x1Fu) return ST_INVALID_PARAMETER;
     if (probe_out && !access && !root) return ST_ACCESS_DENIED;
     if (probe_out && (opts & 0x4u /* REG_OPTION_BACKUP_RESTORE */)) {
-        extern bool tt_privilege_enabled(DWORD luid);
         if (!tt_privilege_enabled(17 /* SeBackupPrivilege */) && !tt_privilege_enabled(18 /* SeRestorePrivilege */))
             return ST_ACCESS_DENIED;
     }
@@ -8534,7 +8524,6 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_open_key_ex_core(HANDLE *ou
     if (e == 0) {
         if (probe_out && (opts & 0x4u /* REG_OPTION_BACKUP_RESTORE */)) {
             tt::Ref hobj = tt::handle(h, TT_OBJ_KEY);
-            extern bool tt_privilege_enabled(DWORD luid);
             if (!tt_privilege_enabled(17 /* SeBackupPrivilege */) && !tt_privilege_enabled(18 /* SeRestorePrivilege */)) {
                 if (hobj) tt_handle_close_if(h, hobj.get());
                 return ST_ACCESS_DENIED;
@@ -9089,7 +9078,6 @@ static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTE
             if (!tt_oa_header_ok(oa_chk.Length, oa_chk.Attributes)) return ST_INVALID_PARAMETER;
         }
     }
-    extern bool tt_privilege_enabled(DWORD luid);
     if (!(flags & 0x10u /* REG_APP_HIVE */) && !tt_privilege_enabled(18 /* SeRestorePrivilege */))
         return (NTSTATUS_)0xC0000061u; /* STATUS_PRIVILEGE_NOT_HELD */
     if (out && !tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
@@ -10649,7 +10637,6 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
         if (n && !(tt_probe_read_range(us[i].Buffer, n, &pst) && tt_seh_safe_read((uintptr_t)us[i].Buffer, &strs[i][0], n))) strs[i].clear();
     }
     if (option == 6u /* OptionShutdownSystem */) {
-        extern bool tt_privilege_enabled(DWORD luid);
         if (!tt_privilege_enabled(19 /* SeShutdownPrivilege */))
             return finish((NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */, 0);
     }
@@ -11212,9 +11199,9 @@ static WINAPI NTSTATUS_ tt_RtlSetThreadPreferredUILanguages(DWORD flags, const W
 }
 
 /* Live PEB read via current thread's TEB->ProcessEnvironmentBlock with tt_peb fallback. */
-uint8_t *tt_current_peb(void)
+WINAPI TT_NOSP uint8_t *tt_current_peb(void)
 {
-    if (tt_thread_has_teb()) {
+    if (__builtin_expect(tt_thread_has_teb(), 1)) {
         void *p = nullptr;
         if (tt_peek_ptr(tt_teb() + TEB_Peb, &p) && p && tt_mem_readable(p, sizeof(void *)))
             return (uint8_t *)p;

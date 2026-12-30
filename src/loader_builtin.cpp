@@ -1659,7 +1659,7 @@ __attribute__((noinline)) WINAPI void *tt_builtin_lookup_slot(void **slot, const
     __atomic_store_n(slot, f, __ATOMIC_RELAXED);   /* the same value for every thread that gets here */
     return f;
 }
-void *tt_builtin_lookup(const char *dll, const char *func)
+static WINAPI __attribute__((noinline, cold)) void *tt_builtin_lookup_slow(const char *dll, const char *func)
 {
     char lname[64];
     base_name_lower(dll, lname, sizeof lname, true);
@@ -1689,6 +1689,43 @@ void *tt_builtin_lookup(const char *dll, const char *func)
     }
     pthread_mutex_unlock(&lookup_memo_lock);
     return fn;
+}
+WINAPI __attribute__((no_stack_protector)) void *tt_builtin_lookup(const char *dll, const char *func)
+{
+    /* Fast path for plain ASCII DLL basenames without extension/path separators: 0 SysV calls, 0 XMM spills. */
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    size_t ln = 0;
+    for (const char *p = dll; ; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!c) break;
+        if (__builtin_expect(c >= 0x80u || c == '.' || c == '\\' || c == '/' || ln >= 63u, 0))
+            return tt_builtin_lookup_slow(dll, func);
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+        h = (h ^ c) * TT_FNV1A_64_PRIME;
+        ln++;
+    }
+    h = (h ^ (uint8_t)'!') * TT_FNV1A_64_PRIME;
+    for (const char *p = func; *p; p++)
+        h = (h ^ (unsigned char)*p) * TT_FNV1A_64_PRIME;
+    for (unsigned i = (unsigned)h, n = 0; n < LOOKUP_SLOTS; i++, n++) {
+        lookup_ent *e = __atomic_load_n(&lookup_tab[i & (LOOKUP_SLOTS - 1)], __ATOMIC_ACQUIRE);
+        if (!e) break;
+        if (e->h == h) {
+            const char *ek = e->key;
+            size_t j = 0;
+            for (; j < ln; j++) {
+                unsigned char c = (unsigned char)dll[j];
+                if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+                if ((unsigned char)ek[j] != c) break;
+            }
+            if (j == ln && ek[ln] == '!') {
+                const char *a = ek + ln + 1, *b = func;
+                while (*a && *a == *b) { a++; b++; }
+                if (*a == *b) return e->fn;
+            }
+        }
+    }
+    return tt_builtin_lookup_slow(dll, func);
 }
 /* Cold lookup now uses lock-free O(1) per-DLL/per-group hash tables (exp_dll_lookup / exp_grp_lookup)
  * and tt_builtin_lookup() already memoizes final answers in lock-free lookup_tab, so no secondary

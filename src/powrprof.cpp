@@ -768,7 +768,6 @@ static WINAPI BOOLEAN tt_IsAdminOverrideActive(ADMINISTRATOR_POWER_POLICY_ *papp
 static WINAPI BOOLEAN tt_SetSuspendState(BOOLEAN hibernate, BOOLEAN force_critical, BOOLEAN disable_wake)
 {
     (void)force_critical; (void)disable_wake;
-    extern bool tt_privilege_enabled(DWORD luid);
     if (!tt_privilege_enabled(19 /* SE_SHUTDOWN_PRIVILEGE */)) {
         tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
         return FALSE;

@@ -60,7 +60,6 @@
 #include "oleauto.h"
 #include "fingerprint.h"
 #include "util/copy_over.h"
-extern uint8_t *tt_current_peb(void);
 
 #include <pthread.h>
 #include <sys/stat.h>

@@ -65,7 +65,6 @@
 extern char *program_invocation_name, *program_invocation_short_name;
 HWND tt_gdi_dc_window(HDC h);
 DWORD tt_gdi_glyph_outline(HDC h, UINT ch, UINT fmt, void *gm, DWORD n, void *buf, const void *mat);
-tt_thread *tt_ensure_thread(void);
 struct tt_wl_child;
 struct tt_wl_detached_role;
 struct tt_wl_child *tt_wl_child_create(struct tt_wl_window *ww, HWND hwnd, void **display);

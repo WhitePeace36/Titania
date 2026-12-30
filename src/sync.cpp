@@ -407,7 +407,7 @@ static void name_last_close(tt_object *o)
     if (o->type == TT_OBJ_MAPPING && o->u.mapping.held) tt_named_section_unhold(o->u.mapping.hold, o->u.mapping.slot, o->name);   /* file-backed */
     else if (o->type == TT_OBJ_MAPPING && o->u.mapping.fd >= 0 && o->name) { extern void tt_named_section_release(int fd, const char *name); tt_named_section_release(o->u.mapping.fd, o->name); }
 }
-static void object_destroy(tt_object *o)
+static WINAPI __attribute__((noinline, cold)) void object_destroy(tt_object *o)
 {
     __atomic_store_n(&o->life_seq, o->life_seq + 1u, __ATOMIC_RELEASE);   /* even -> odd: tearing down u.* */
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -433,9 +433,9 @@ static void object_destroy(tt_object *o)
     object_recycle(o);
 }
 
-void tt_object_release(tt_object *o)
+WINAPI TT_NOSP void tt_object_release(tt_object *o)
 {
-    if (o && __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0) object_destroy(o);
+    if (o && __builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) object_destroy(o);
 }
 
 /* a reference unless the object is already being destroyed (refs 0): for objects found in a list their destroy
@@ -530,7 +530,7 @@ HANDLE tt_handle_alloc_access(tt_object *o, DWORD access) { return handle_alloc_
 HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access) { return handle_alloc_flags_access(o, flags, access); }
 HANDLE tt_handle_alloc_counted(tt_object *o, DWORD access, bool inherit, bool counted) { return handle_alloc_flags_access(o, inherit ? 1 : 0, access, counted); }
 
-tt_object *tt_handle_get(HANDLE h, int type)
+WINAPI TT_NOSP tt_object *tt_handle_get(HANDLE h, int type)
 {
     uintptr_t v = (uintptr_t)h;
     /* The low two bits of a handle value are tag bits the kernel ignores: h, h|1, h|2 and h|3 name the same
@@ -980,7 +980,6 @@ int tt_handle_enum(HANDLE *out, int max, bool inheritable_only)
     return n;
 }
 
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static __attribute__((noinline)) WINAPI BOOL close_handle_via_nt(void *fn, HANDLE h)
 {
     NTSTATUS st = tt_hooked_nt(fn, h);
@@ -1473,7 +1472,6 @@ bool tt_duplicate_handle_ref(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWOR
     if (!tpid && (tp || dst || !close_src)) return fail(tp ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER);
     if (tpid && tp_ref && !tt_rights_any(tp_rights, 0x40)) return fail(ERROR_ACCESS_DENIED);
     if (tpid && !(opts & 2 /* DUPLICATE_SAME_ACCESS */)) {
-        extern bool tt_privilege_enabled(DWORD luid);
         if (access & 0x0CE00000u) return fail(ERROR_ACCESS_DENIED);
         if (tpid == me && (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
             return fail(1314 /* ERROR_PRIVILEGE_NOT_HELD */);

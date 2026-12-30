@@ -48,7 +48,6 @@
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
-extern bool tt_privilege_enabled(DWORD luid);
 extern bool tt_process_only_exiter(void);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
@@ -119,7 +118,6 @@ static pthread_mutex_t g_tp_start_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *g_tp_start_func = nullptr;
 static void *g_tp_exit_func = nullptr;
 
-extern uint8_t *tt_current_peb(void);
 static WINAPI NTSTATUS tt_RtlSetProcessIsCritical(BOOLEAN new_val, BOOLEAN *old_val, BOOLEAN check_flag)
 {
     NTSTATUS pst = 0;

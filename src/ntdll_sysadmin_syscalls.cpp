@@ -48,7 +48,6 @@ extern void tt_object_set_permanent(tt_object *o, bool on);
 #include <unistd.h>
 #include <vector>
 
-extern bool tt_privilege_enabled(DWORD luid);                                                  /* security.cpp */
 extern bool tt_key_export(tt_object *o, std::string *path, uint32_t *flags, int *view);         /* registry.cpp */
 extern LONG tt_reg_save_merged(HANDLE high, HANDLE low, const char16_t *file);                 /* registry.cpp */
 extern void tt_uuid_set_seed(const BYTE seed[6]);                                              /* security.cpp */

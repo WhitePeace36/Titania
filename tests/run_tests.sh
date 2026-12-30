@@ -10088,6 +10088,7 @@ run "test_h51_p1_com9_av11_uni8_1440 (Bug Hunt 51 Tail: H51-COM-09/10, H51-AV-10
 run "test_h52_p1_uni4_5_1440 (Bug Hunt 52 P1 H52-UNI-04 uncapped bounds + H52-UNI-05 tt_getline_str/tt_readlink_str/tt_ftruncate_eintr)" "TEST_H52_P1_UNI4_5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h52_p1_uni4_5_1440.exe
 run "test_h52_p0_uni1_2_1440 (Bug Hunt 52 H52-UNI-01/02/06 ComBoxNode/SelfPin/Box/BSTR/mshtml XML escaping)" "TEST_H52_P0_UNI1_2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h52_p0_uni1_2_1440.exe
 run "test_h52_p0_av1_3_1440 (Bug Hunt 52 P0+P1 H52-AV-01/02/03/06/08 + H52-ABI-03/07 across 21 files)" "TEST_H52_P0_AV1_3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h52_p0_av1_3_1440.exe
+run "test_h51_p1_perf2_core_1440 (Bug Hunt 51 P1: H51-PRF-02 WINAPI core helpers, H51-PRF-06 tt_probe_write_val value poke, H51-UNI-06/08/09, H48-UNI-04)" "TEST_H51_P1_PERF2_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p1_perf2_core_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

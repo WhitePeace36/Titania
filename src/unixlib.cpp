@@ -58,7 +58,6 @@
 
 std::vector<std::string> tt_proton_wine_dirs(void);   /* proton.cpp */
 bool tt_anticheat_is_bridge(const char *unix_path);   /* anticheat.cpp */
-extern uint8_t *tt_current_peb(void);
 
 namespace {
 

@@ -3651,7 +3651,6 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     if (maximum && maximum < initial) maximum = initial;   /* as Windows (RtlCreateHeap) */
     if (is_process || (!maximum && !ext_base)) flags |= HEAP_GROWABLE_;
     else if (maximum) flags &= ~HEAP_GROWABLE_;
-    extern uint8_t *tt_current_peb(void);
     uint8_t *peb = tt_current_peb();
     uint32_t gflags = 0;
     bool dbg = peb && tt_peek_u32(peb + PEB_NtGlobalFlag, &gflags) && (gflags & 0x70u);
@@ -4123,7 +4122,7 @@ WINAPI TT_NOSP void *tt_heap_alloc_ms(size_t n, bool zero)
     void *p = lfh_alloc_quick(__atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE), n, zero, &empty);
     return __builtin_expect(p != NULL, 1) ? p : (void *)TT_FAR_PICK(empty, ms_heap_alloc_empty, ms_heap_alloc_full, n, empty ? (empty - 1) * 2 + zero : zero);
 }
-void *tt_heap_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
+WINAPI TT_NOSP void *tt_heap_alloc(size_t n, bool zero) { return tt_heap_alloc_ms(n, zero); }
 /* free a block: 0, or the error (ERROR_INVALID_PARAMETER, ERROR_NOACCESS) for a pointer that is no
  * live block (Unity calls LocalFree(argv + 1) on the CommandLineToArgvW result; double frees) */
 static WINAPI __attribute__((noinline, cold)) DWORD heap_free_other(void *p, heap_kind k)
@@ -4204,7 +4203,7 @@ static TT_AI void heap_free_ms_body(void *p)
 }
 WINAPI TT_NOSP void tt_heap_free_ms(void *p) { heap_free_ms_body(p); }
 CDECL TT_NOSP void tt_heap_free_cdecl(void *p) { heap_free_ms_body(p); }
-void tt_heap_free(void *p) { heap_free_status(p); }
+void (tt_heap_free)(void *p) { heap_free_status(p); }
 /* the block's size; (size_t)-1 for a pointer that is no block */
 size_t tt_heap_size(const void *p)
 {
@@ -5602,7 +5601,6 @@ static WINAPI HANDLE tt_RtlDestroyHeap(HANDLE h)
     if (is_process_heap_handle(h)) return h;
     HeapKeepLastError keep;
     if (!tt_HeapDestroy(h)) {
-        extern uint8_t *tt_current_peb(void);
         uint8_t *peb = tt_current_peb();
         uint8_t bd = 0;
         if (peb && tt_peek_u8(peb + PEB_BeingDebugged, &bd) && bd) {

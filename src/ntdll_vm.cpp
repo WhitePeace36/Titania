@@ -1108,7 +1108,6 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
 {
     /* KnownDlls sections are read/execute only on Windows; reject ACCESS_SYSTEM_SECURITY, reserved bits,
      * and any explicit disallowed rights even when combined with MAXIMUM_ALLOWED. */
-    extern bool tt_privilege_enabled(DWORD luid);
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     if (access & 0x0CE00000u) return ST_ACCESS_DENIED;
@@ -1603,7 +1602,6 @@ static NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T 
     }
     if (NTSTATUS st = process_status(process)) return st;
     if (type != 1 && type != 2 && type != 3) return ST_INVALID_PARAMETER;
-    extern bool tt_privilege_enabled(DWORD luid);
     if ((type & 2) && !tt_privilege_enabled(4 /* SeLockMemoryPrivilege */)) return (NTSTATUS)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
     void *b; SIZE_T sz;
     memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
@@ -1652,7 +1650,6 @@ static NTSTATUS nt_unlock_virtual_memory_impl(HANDLE process, void **base, SIZE_
     }
     if (NTSTATUS st = process_status(process)) return st;
     if (type != 1 && type != 2 && type != 3) return ST_INVALID_PARAMETER;
-    extern bool tt_privilege_enabled(DWORD luid);
     if ((type & 2) && !tt_privilege_enabled(4 /* SeLockMemoryPrivilege */)) return (NTSTATUS)0xC0000061;
     void *b; SIZE_T sz;
     memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
@@ -1950,7 +1947,6 @@ NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
 /* ================================================================== kernel32 */
 
 bool tt_numa_node_ok(DWORD node);   /* kernel32_sysinfo.cpp */
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
 
 static WINAPI void *tt_MapViewOfFile3(HANDLE h, HANDLE process, void *base, ULONG64 offset, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
 {

@@ -153,7 +153,77 @@ bool tt_write_file_atomic(const char *path, const void *data, size_t n, unsigned
     return true;
 }
 
-bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len)
+/* Out-of-line WINAPI fault-safe scalar stores for tt_probe_write_val (include/titania.h):
+ * pass values in registers so callers never take &v (avoiding -fstack-protector-strong canaries
+ * and BB0 XMM6-15 spills), while keeping all tt_peek_table relocations in non-COMDAT .text. */
+extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_probe_poke_u8(void *dst, uint8_t v)
+{
+    __asm__ goto("1: movb %1, (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : : "r"(dst), "q"(v) : "memory" : fault);
+    return true;
+fault:
+    return false;
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_probe_poke_u16(void *dst, uint16_t v)
+{
+    __asm__ goto("1: movw %1, (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : : "r"(dst), "r"(v) : "memory" : fault);
+    return true;
+fault:
+    return false;
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_probe_poke_u32(void *dst, uint32_t v)
+{
+    __asm__ goto("1: movl %1, (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : : "r"(dst), "r"(v) : "memory" : fault);
+    return true;
+fault:
+    return false;
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_probe_poke_u64(void *dst, uint64_t v)
+{
+#ifdef __x86_64__
+    __asm__ goto("1: movq %1, (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : : "r"(dst), "r"(v) : "memory" : fault);
+    return true;
+fault:
+    return false;
+#else
+    if (8u > 4096u - ((uintptr_t)dst & 4095u) && !tt_mem_writable(dst, 8u)) return false;
+    uint32_t lo = (uint32_t)v, hi = (uint32_t)(v >> 32);
+    __asm__ goto("1: movl %1, (%0)\n"
+                 "2: movl %2, 4(%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n"
+                 ".long 1b - .\n.long %l[fault] - .\n"
+                 ".long 2b - .\n.long %l[fault] - .\n"
+                 ".popsection\n"
+                 : : "r"(dst), "r"(lo), "r"(hi) : "memory" : fault);
+    return true;
+fault:
+    return false;
+#endif
+}
+
+/* Single-fetch fault-safe COM vtable slot lookup for include/com.h (tt::com_qi_guest):
+ * snapshots vtbl and slot fn once in non-COMDAT .text (0 Check 49 relocs) and verifies tt_code_callable(fn). */
+WINAPI bool tt_code_callable(const void *p);
+extern "C" WINAPI __attribute__((noinline, no_stack_protector)) void *tt_com_outer_slot_fn(const void *u, size_t slot)
+{
+    if (!u || !tt_mem_readable(u, sizeof(void *))) return nullptr;
+    void *vtbl = nullptr;
+    if (!tt_peek_ptr(u, &vtbl) || !vtbl) return nullptr;
+    if (slot > (SIZE_MAX / sizeof(void *)) - 1u) return nullptr;
+    if (!tt_mem_readable(vtbl, (slot + 1) * sizeof(void *))) return nullptr;
+    void *fn = nullptr;
+    if (!tt_peek_ptr(static_cast<const uint8_t *>(vtbl) + slot * sizeof(void *), &fn)) return nullptr;
+    return tt_code_callable(fn) ? fn : nullptr;
+}
+
+WINAPI bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len)
 {
     tt_peek_fault_vm = 0;
     if (!p || (unit != 1 && unit != 2)) return false;

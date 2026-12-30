@@ -156,10 +156,10 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_RtlNtStatusToDosError
     return tt_ntstatus_to_dos_error_ms(s);
 }
 /* BaseSetLastNTError: record NTSTATUS in TEB.LastStatusValue and its mapped Win32 error in TEB.LastErrorValue */
-DWORD tt_set_last_nt_error(NTSTATUS s)
+WINAPI __attribute__((no_stack_protector)) DWORD tt_set_last_nt_error(NTSTATUS s)
 {
-    DWORD e = tt_ntstatus_to_dos_error(s);
-    if (tt_thread_has_teb()) {
+    DWORD e = tt_ntstatus_to_dos_error_ms(s);
+    if (__builtin_expect(tt_thread_has_teb(), 1)) {
         TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s;
         tt_set_last_error(e);
     }
@@ -1515,7 +1515,6 @@ static WINAPI void tt_OutputDebugStringW(LPCWSTR s)
 }
 /* PEB.BeingDebugged, as Windows reads it: Win11 kernelbase!IsDebuggerPresent zero-extends the raw byte
  * (movzx eax, byte ptr [peb+2]) without booleanizing != 0 (BO4 canary check writes 0x1d and checks eax == 0x1d). */
-extern uint8_t *tt_current_peb(void);
 static WINAPI __attribute__((noinline, cold)) BOOL is_debugger_present_slow_ms(void)
 {
     uint8_t *peb = tt_current_peb();

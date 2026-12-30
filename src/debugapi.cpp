@@ -2264,7 +2264,6 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
             }
         }
     }
-    extern bool tt_privilege_enabled(DWORD luid);
     if (oa && (oa_copy.Attributes & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061u; /* STATUS_PRIVILEGE_NOT_HELD */
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
@@ -2716,7 +2715,6 @@ static WINAPI NTSTATUS tt_DbgUiConvertStateChangeStructureEx(const DBGUI_WAIT_ST
 static WINAPI void tt_DbgUiRemoteBreakin(void *arg)
 {
     (void)arg;
-    extern uint8_t *tt_current_peb(void);
     uint8_t *peb = tt_current_peb();
     uint8_t bd = 0;
     if (peb && tt_peek_u8(peb + PEB_BeingDebugged, &bd) && bd && tt_dbg_on) report_breakpoint();

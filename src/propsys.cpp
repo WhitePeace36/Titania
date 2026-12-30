@@ -28,7 +28,6 @@
 #include "util/oleaut_decl.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
 #include <ctype.h>
 #include <limits.h>
 #include <locale.h>

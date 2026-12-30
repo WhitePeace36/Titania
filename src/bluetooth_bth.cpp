@@ -9,7 +9,6 @@
 #include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/str_conv.h"
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #include <cstdio>
 #include <cstdlib>

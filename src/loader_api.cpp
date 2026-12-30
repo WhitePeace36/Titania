@@ -45,7 +45,6 @@ static TT_COLD_FN HMODULE ldr_load_dll_via_hook(LPCWSTR name, HANDLE f, DWORD fl
  * (STATUS_DLL_INIT_FAILED: a DllMain returned FALSE or faulted; an image's NtCreateSection status), 0 otherwise */
 static __thread DWORD load_init_status;
 DWORD tt_loader_init_status(void) { return load_init_status; }
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static void ldr_set_last_err(DWORD err)
 {
     NTSTATUS st = 0;
@@ -3042,7 +3041,6 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
     return p;
 }
 
-extern uint8_t *tt_current_peb(void);
 static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
 {
     /* Win11 26100 (S121-LC-43): validate hModule before checking size == 0; NULL resolves via live PEB->ImageBaseAddress */

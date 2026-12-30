@@ -3333,7 +3333,6 @@ static WINAPI void tt_UnregisterAppConstrainedChangeNotification(void *registrat
 
 /* ---- twinapi.appcore.dll Bi* & Psm* complete surface (120 exports -> 124/124) ---- */
 
-bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
 bool tt_privilege_held(DWORD luid);      /* security.cpp */
 
 /* Bi* and Psm* are client stubs of the BrokerInfrastructure and Process State Manager servers. Titania hosts no

@@ -610,7 +610,6 @@ static uint64_t own_create_time(void)
 }
 static DWORD live_peb_session_id(void)
 {
-    extern uint8_t *tt_current_peb(void);
     uint8_t *peb = tt_current_peb();
     uint32_t sid = tt_session_id();
     if (peb) (void)tt_peek_u32(peb + PEB_SessionId, &sid);

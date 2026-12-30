@@ -83,7 +83,7 @@ extern "C" __attribute__((visibility("hidden"))) bool tt_has_fsgsbase;   /* seh.
 #include <asm/ldt.h>
 extern "C" __attribute__((visibility("hidden"))) uint16_t tt_host_gs, tt_host_ds, tt_host_es;   /* seh32.cpp */
 extern "C" __attribute__((visibility("hidden"))) uint16_t tt_teb_fs;                            /* process.cpp: the TEB's selector */
-bool tt_thread_has_teb(void);
+__attribute__((stdcall)) bool tt_thread_has_teb(void);
 #endif
 
 #ifdef __x86_64__
