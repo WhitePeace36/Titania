@@ -364,6 +364,23 @@ struct HandlerNode {
             tt_winrt_release_on_apt(a, h);
         });
     }
+    static void drop_handler_vec(void *p)
+    {
+        auto *v = static_cast<std::vector<HandlerNode *> *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending && !v->empty()) {
+            tt::UnwindUndo retry(v, drop_handler_vec, false, true);
+            while (!v->empty()) {
+                HandlerNode *n = v->back();
+                v->pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            retry.end();
+        }
+        delete v;
+    }
+
     static void addref_cb(void *p) { static_cast<HandlerNode *>(p)->addref(); }
     static void release_cb(void *p) { static_cast<HandlerNode *>(p)->release(); }
 };
@@ -399,8 +416,16 @@ class ShutdownAsyncAction final : public IAsyncAction_CM {
 
     ~ShutdownAsyncAction()
     {
-        if (handler_node_) handler_node_->release();
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *a = static_cast<ShutdownAsyncAction *>(p);
+        if (!a) return;
+        AsyncHandlerNode *hn = a->handler_node_;
+        a->handler_node_ = nullptr;
+        delete a;
+        if (hn && !tt_unwind_ending) hn->release();
     }
 
 public:
@@ -432,7 +457,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) destroy(this);
         return (ULONG)r;
     }
 
@@ -661,6 +686,9 @@ class DispatcherQueueTimerImpl final : public IDispatcherQueueTimer_CM {
     int64_t next_tok_ = 1;
     std::vector<HandlerNode *> ticks_;
 
+    bool unregistered_ = false;
+    bool timer_stopped_ = false;
+    static void destroy(void *p);
     ~DispatcherQueueTimerImpl();
 
 public:
@@ -710,7 +738,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) destroy(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
@@ -779,7 +807,7 @@ public:
         DispatcherQueueTimerImpl *self_;
         tt::UnwindUndo undo_;
         __attribute__((always_inline)) explicit SelfPin(DispatcherQueueTimerImpl *s)
-            : self_(s), undo_(s, [](void *p) { if (p) static_cast<DispatcherQueueTimerImpl *>(p)->Release(); })
+            : self_(s), undo_(s, [](void *p) { if (p && !tt_unwind_ending) static_cast<DispatcherQueueTimerImpl *>(p)->Release(); })
         {
             if (self_) self_->AddRef();
         }
@@ -864,33 +892,77 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
     std::vector<HandlerNode *> on_completed_;
     std::vector<DispatcherQueueTimerImpl *> timers_;
     std::vector<ShutdownAsyncAction *> shutdown_actions_;
+    bool tables_unreg_ = false;
     DispatcherQueue2TearOff q2_iface_{ this };
 
     ~DispatcherQueueImpl()
     {
-        tt::ScopedLock lk2(g_dq_table_lock);
-        for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
-            if (it->second == this) it = g_hwnd_queues.erase(it);
-            else ++it;
-        }
-        for (auto it = g_tid_queues.begin(); it != g_tid_queues.end();) {
-            if (it->second == this) it = g_tid_queues.erase(it);
-            else ++it;
-        }
-        lk2.unlock();
-
-        if (msg_hwnd_) {
-            if (owner_tid_ && cm_current_tid() == owner_tid_) cm_destroy_window(msg_hwnd_);
-            else cm_post_message(msg_hwnd_, WM_DQ_DESTROY_, 0, 0);
-            msg_hwnd_ = nullptr;
-        }
-        for (auto *h : q_high_) tt::com_release_safe(h);
-        for (auto *h : q_normal_) tt::com_release_safe(h);
-        for (auto *h : q_low_) tt::com_release_safe(h);
-        for (auto *n : on_starting_) if (n) n->release();
-        for (auto *n : on_completed_) if (n) n->release();
-        for (auto *a : shutdown_actions_) if (a) a->Release();
         pthread_mutex_destroy(&lock_);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *q = static_cast<DispatcherQueueImpl *>(p);
+        if (!q) return;
+        if (!q->tables_unreg_) {
+            q->tables_unreg_ = true;
+            tt::ScopedLock lk2(g_dq_table_lock);
+            for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
+                if (it->second == q) it = g_hwnd_queues.erase(it);
+                else ++it;
+            }
+            for (auto it = g_tid_queues.begin(); it != g_tid_queues.end();) {
+                if (it->second == q) it = g_tid_queues.erase(it);
+                else ++it;
+            }
+        }
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(q, destroy, false, true);
+            if (HWND hw = q->msg_hwnd_) {
+                q->msg_hwnd_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (q->owner_tid_ && cm_current_tid() == q->owner_tid_) cm_destroy_window(hw);
+                else cm_post_message(hw, WM_DQ_DESTROY_, 0, 0);
+            }
+            while (!q->q_high_.empty()) {
+                auto *h = q->q_high_.back();
+                q->q_high_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(h);
+            }
+            while (!q->q_normal_.empty()) {
+                auto *h = q->q_normal_.back();
+                q->q_normal_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(h);
+            }
+            while (!q->q_low_.empty()) {
+                auto *h = q->q_low_.back();
+                q->q_low_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(h);
+            }
+            while (!q->on_starting_.empty()) {
+                auto *n = q->on_starting_.back();
+                q->on_starting_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            while (!q->on_completed_.empty()) {
+                auto *n = q->on_completed_.back();
+                q->on_completed_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            while (!q->shutdown_actions_.empty()) {
+                auto *a = q->shutdown_actions_.back();
+                q->shutdown_actions_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (a) a->Release();
+            }
+            retry.end();
+        }
+        delete q;
     }
 
     IDispatcherQueueHandler_ *pop_next_locked()
@@ -1090,11 +1162,7 @@ public:
             tt::CallRefs srefs;
             auto *starting = new (std::nothrow) std::vector<HandlerNode *>();
             if (starting) {
-                srefs.hold(starting, [](void *p) {
-                    auto *v = static_cast<std::vector<HandlerNode *> *>(p);
-                    for (auto *n : *v) if (n) n->release();
-                    delete v;
-                });
+                srefs.hold(starting, HandlerNode::drop_handler_vec);
                 tt::ScopedLock lk3(lock_);
                 for (auto *n : on_starting_) {
                     if (n) { n->addref(); starting->push_back(n); }
@@ -1214,32 +1282,36 @@ public:
             HWND hwnd_to_destroy = nullptr;
             DWORD tid_to_remove = 0;
             bool is_dedicated = false;
-            bool timers_cleaned = false;
+            bool tables_cleaned = false;
             bool quit_posted = false;
             void cleanup_timers_and_hwnd()
             {
-                if (timers_cleaned) return;
-                timers_cleaned = true;
-                for (auto *t : active_timers) {
+                while (!active_timers.empty()) {
+                    DispatcherQueueTimerImpl *t = active_timers.back();
+                    active_timers.pop_back();
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (!t) continue;
                     if (hwnd_to_destroy) cm_kill_timer(hwnd_to_destroy, t->timer_id());
                     t->stop_on_shutdown();
                     t->Release();
                 }
-                active_timers.clear();
-                tt::ScopedLock lk2(g_dq_table_lock);
-                for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
-                    if (it->second == q) it = g_hwnd_queues.erase(it);
-                    else ++it;
+                if (!tables_cleaned) {
+                    tables_cleaned = true;
+                    tt::ScopedLock lk2(g_dq_table_lock);
+                    for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
+                        if (it->second == q) it = g_hwnd_queues.erase(it);
+                        else ++it;
+                    }
+                    for (auto it = g_tid_queues.begin(); it != g_tid_queues.end();) {
+                        if (it->second == q && it->first == tid_to_remove) it = g_tid_queues.erase(it);
+                        else ++it;
+                    }
                 }
-                for (auto it = g_tid_queues.begin(); it != g_tid_queues.end();) {
-                    if (it->second == q && it->first == tid_to_remove) it = g_tid_queues.erase(it);
-                    else ++it;
-                }
-                lk2.unlock();
-                if (hwnd_to_destroy) {
-                    if (tid_to_remove && cm_current_tid() == tid_to_remove) cm_destroy_window(hwnd_to_destroy);
-                    else cm_post_message(hwnd_to_destroy, WM_DQ_DESTROY_, 0, 0);
+                if (HWND hw = hwnd_to_destroy) {
                     hwnd_to_destroy = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (tid_to_remove && cm_current_tid() == tid_to_remove) cm_destroy_window(hw);
+                    else cm_post_message(hw, WM_DQ_DESTROY_, 0, 0);
                 }
             }
             void finalize_state_and_post()
@@ -1265,6 +1337,25 @@ public:
                     if (invoke_handlers) a->mark_completed();
                     else a->mark_completed_status_only();
                 }
+            }
+            static void drop(void *p)
+            {
+                auto *s = static_cast<FinishState *>(p);
+                if (!s) return;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo retry(s, drop, false, true);
+                    s->cleanup_timers_and_hwnd();
+                    while (!s->completed.empty()) {
+                        HandlerNode *n = s->completed.back();
+                        s->completed.pop_back();
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        if (n) n->release();
+                    }
+                    s->finalize_state_and_post();
+                    s->run_pending_actions(false);
+                    retry.end();
+                }
+                delete s;
             }
         };
 
@@ -1322,15 +1413,7 @@ public:
         }
 
         /* Outer guarantee: even if a Completed action handler itself unwinds, state/WM_QUIT/refs finish cleanly. */
-        refs.hold(fs, [](void *p) {
-            auto *s = static_cast<FinishState *>(p);
-            s->cleanup_timers_and_hwnd();
-            for (auto *n : s->completed) if (n) n->release();
-            s->completed.clear();
-            s->finalize_state_and_post();
-            s->run_pending_actions(false);
-            delete s;
-        });
+        refs.hold(fs, FinishState::drop);
         /* Inner guarantee on SEH unwind during drain_work_items/ShutdownCompleted: still complete ShutdownQueueAsync actions. */
         tt::UnwindUndo complete_undo((void *)fs, [](void *p) {
             if (!p || tt_unwind_ending) return;
@@ -1490,7 +1573,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) destroy(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
@@ -1534,7 +1617,7 @@ public:
         DispatcherQueueImpl *self_;
         tt::UnwindUndo undo_;
         __attribute__((always_inline)) explicit SelfPin(DispatcherQueueImpl *s)
-            : self_(s), undo_(s, [](void *p) { if (p) static_cast<DispatcherQueueImpl *>(p)->Release(); })
+            : self_(s), undo_(s, [](void *p) { if (p && !tt_unwind_ending) static_cast<DispatcherQueueImpl *>(p)->Release(); })
         {
             if (self_) self_->AddRef();
         }
@@ -1694,13 +1777,39 @@ DispatcherQueueTimerImpl::DispatcherQueueTimerImpl(DispatcherQueueImpl *q, UINT_
 
 DispatcherQueueTimerImpl::~DispatcherQueueTimerImpl()
 {
-    if (queue_) {
-        queue_->control_timer(timer_id_, 0, false);
-        queue_->unregister_timer(this);
-        queue_->Release();
-    }
-    for (auto *n : ticks_) if (n) n->release();
     pthread_mutex_destroy(&lock_);
+}
+
+[[gnu::noinline, gnu::cold]] void DispatcherQueueTimerImpl::destroy(void *p)
+{
+    auto *t = static_cast<DispatcherQueueTimerImpl *>(p);
+    if (!t) return;
+    if (t->queue_ && !t->unregistered_) {
+        t->unregistered_ = true;
+        t->queue_->unregister_timer(t);
+    }
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo retry(t, destroy, false, true);
+        if (t->queue_) {
+            if (!t->timer_stopped_) {
+                t->timer_stopped_ = true;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                t->queue_->control_timer(t->timer_id_, 0, false);
+            }
+            DispatcherQueueImpl *q = t->queue_;
+            t->queue_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            q->Release();
+        }
+        while (!t->ticks_.empty()) {
+            HandlerNode *n = t->ticks_.back();
+            t->ticks_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        retry.end();
+    }
+    delete t;
 }
 
 HRESULT WINAPI DispatcherQueueTimerImpl::Start()
@@ -1736,11 +1845,7 @@ void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
     refs.hold(this);
     auto *handlers = new (std::nothrow) std::vector<HandlerNode *>();
     if (!handlers) return;
-    refs.hold(handlers, [](void *p) {
-        auto *v = static_cast<std::vector<HandlerNode *> *>(p);
-        for (auto *n : *v) if (n) n->release();
-        delete v;
-    });
+    refs.hold(handlers, HandlerNode::drop_handler_vec);
     bool one_shot = false;
     tt::ScopedLock lk2(lock_);
     if (!running_) {

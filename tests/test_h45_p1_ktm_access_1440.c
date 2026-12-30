@@ -177,7 +177,8 @@ static void test_ktm_access(void)
     GUID tm_id = {0};
     CHECK(fGetTMId(hTM, &tm_id), "GetTransactionManagerId(full)");
 
-    HANDLE tm_zero = fOpenTMById(&tm_id, 0, 0);
+    SetLastError(0); check_denied(fOpenTMById(&tm_id, 0, 0) != INVALID_HANDLE_VALUE, "OpenTMById(0)");
+    HANDLE tm_zero = dup_rights(hTM, 0);
     HANDLE tm_q_name = fOpenTM(log_name, TM_QUERY_INFO, 0);
     HANDLE tm_q_dup = dup_rights(hTM, TM_QUERY_INFO);
     HANDLE tm_rec = fOpenTMById(&tm_id, TM_RECOVER, 0);
@@ -239,7 +240,8 @@ static void test_ktm_access(void)
     GUID tx_id = {0};
     CHECK(fGetTxId(hTx, &tx_id), "GetTransactionId(full)");
 
-    HANDLE tx_zero = fOpenTx(0, &tx_id);
+    SetLastError(0); check_denied(fOpenTx(0, &tx_id) != INVALID_HANDLE_VALUE, "OpenTx(0)");
+    HANDLE tx_zero = dup_rights(hTx, 0);
     HANDLE tx_q = fOpenTx(TX_QUERY_INFO, &tx_id);
     HANDLE tx_q_dup = dup_rights(hTx, TX_QUERY_INFO);
     HANDLE tx_set = fOpenTx(TX_SET_INFO, &tx_id);
@@ -294,8 +296,9 @@ static void test_ktm_access(void)
     /* ==== 3. Resource Manager + IOCP IO_COMPLETION_MODIFY_STATE ==== */
     /* OpenRM accepts TM handle with zero rights (validates TM type only), rejects Event */
     SetLastError(0); check_invalid(fOpenRM(RM_ALL, hEv, &rm_id) != INVALID_HANDLE_VALUE, "OpenRM(Event)");
-    HANDLE rm_zero = fOpenRM(0, tm_zero, &rm_id);
-    HANDLE rm_q = fOpenRM(RM_QUERY_INFO, hTM, &rm_id);
+    SetLastError(0); check_denied(fOpenRM(0, tm_zero, &rm_id) != INVALID_HANDLE_VALUE, "OpenRM(0, tm_zero)");
+    HANDLE rm_zero = dup_rights(hRM, 0);
+    HANDLE rm_q = fOpenRM(RM_QUERY_INFO, tm_zero, &rm_id);
     HANDLE rm_set = fOpenRM(RM_SET_INFO, hTM, &rm_id);
     HANDLE rm_rec = fOpenRM(RM_RECOVER, hTM, &rm_id);
     HANDLE rm_enl = fOpenRM(RM_ENLIST, hTM, &rm_id);
@@ -366,8 +369,9 @@ static void test_ktm_access(void)
 
     /* OpenEnlistment accepts RM handle with zero rights, rejects Event */
     SetLastError(0); check_invalid(fOpenEn(EN_ALL, hEv, &en_id) != INVALID_HANDLE_VALUE, "OpenEn(Event)");
-    HANDLE en_zero = fOpenEn(0, rm_zero, &en_id);
-    HANDLE en_q = fOpenEn(EN_QUERY_INFO, hRM, &en_id);
+    SetLastError(0); check_denied(fOpenEn(0, rm_zero, &en_id) != INVALID_HANDLE_VALUE, "OpenEn(0, rm_zero)");
+    HANDLE en_zero = dup_rights(hEn, 0);
+    HANDLE en_q = fOpenEn(EN_QUERY_INFO, rm_zero, &en_id);
     HANDLE en_set = fOpenEn(EN_SET_INFO, hRM, &en_id);
     HANDLE en_rec = fOpenEn(EN_RECOVER, hRM, &en_id);
     HANDLE en_sub = fOpenEn(EN_SUBORDINATE, hRM, &en_id);

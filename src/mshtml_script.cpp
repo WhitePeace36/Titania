@@ -9,6 +9,7 @@
 
 #include "mshtml_internal.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/ascii.h"
 #include "util/com_box.h"
@@ -607,6 +608,23 @@ class ScriptHostImpl final : public IScriptHost {
     bool all_connected_ = false;
     int exec_depth_ = 0; /* atomic recursion guard across execScript / javascript: / on* */
 
+    static void drop_engine_vec(void *p)
+    {
+        auto *v = static_cast<std::vector<std::shared_ptr<EngineEntry>> *>(p);
+        if (!v || tt_unwind_ending) return;
+        if (!v->empty()) {
+            tt::UnwindUndo retry(v, drop_engine_vec, false, true);
+            while (!v->empty()) {
+                auto cur = std::move(v->back());
+                v->pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                cur.reset();
+            }
+            retry.end();
+        }
+        delete v;
+    }
+
     static void close_engine(const std::shared_ptr<EngineEntry> &e)
     {
         if (!e) return;
@@ -650,7 +668,12 @@ class ScriptHostImpl final : public IScriptHost {
             return E_OUTOFMEMORY;
         }
         tt::CallRefs refs;
-        auto del_eh = [](void *p) { delete static_cast<std::shared_ptr<EngineEntry> *>(p); };
+        auto del_eh = [](void *p) {
+            if (!p || tt_unwind_ending) return;
+            auto *sp = static_cast<std::shared_ptr<EngineEntry> *>(p);
+            std::shared_ptr<EngineEntry> local(std::move(*sp));
+            delete sp;
+        };
         refs.hold(eh, del_eh);
         EngineEntry *ep = eh->get();
         ep->clsid = clsid;
@@ -661,7 +684,7 @@ class ScriptHostImpl final : public IScriptHost {
             return E_OUTOFMEMORY;
         }
         tt::UnwindUndo eh_u(eh, [](void *p) {
-            close_engine(*static_cast<std::shared_ptr<EngineEntry> *>(p));
+            if (p && !tt_unwind_ending) close_engine(*static_cast<std::shared_ptr<EngineEntry> *>(p));
         });
         auto safe_rel = [](void *p) {
             auto *u = static_cast<tt::IUnknown *>(p);
@@ -774,7 +797,7 @@ class ScriptHostImpl final : public IScriptHost {
             close_engine(*eh);
             return E_OUTOFMEMORY;
         }
-        refs.hold(existing, [](void *p) { delete static_cast<std::vector<std::shared_ptr<EngineEntry>> *>(p); });
+        refs.hold(existing, drop_engine_vec);
         {
             tt::ScopedLock l(mu_);
             if (closed_) {
@@ -994,14 +1017,20 @@ class ScriptHostImpl final : public IScriptHost {
     };
 
     template <class T>
-    struct UnwindBox {
-        T *p = nullptr;
+    struct SpBox {
+        std::shared_ptr<T> *p = nullptr;
         tt::UnwindUndo undo_;
-        static void del(void *x) { delete static_cast<T *>(x); }
-        __attribute__((always_inline)) explicit UnwindBox(T *raw) : p(raw), undo_(raw, del) {}
-        __attribute__((always_inline)) ~UnwindBox() { T *q = p; p = nullptr; undo_.end(); delete q; }
-        UnwindBox(const UnwindBox &) = delete;
-        UnwindBox &operator=(const UnwindBox &) = delete;
+        static void drop(void *x)
+        {
+            if (!x || tt_unwind_ending) return;
+            auto *sp = static_cast<std::shared_ptr<T> *>(x);
+            std::shared_ptr<T> local(std::move(*sp));
+            delete sp;
+        }
+        __attribute__((always_inline)) SpBox() : p(new (std::nothrow) std::shared_ptr<T>()), undo_(p, drop) {}
+        __attribute__((always_inline)) ~SpBox() { auto *q = p; p = nullptr; undo_.end(); drop(q); }
+        SpBox(const SpBox &) = delete;
+        SpBox &operator=(const SpBox &) = delete;
     };
 
 public:
@@ -1018,7 +1047,7 @@ public:
         DepthGuard dg(&exec_depth_);
         if (!dg.ok_) return E_FAIL;
 
-        UnwindBox<std::shared_ptr<EngineEntry>> eng_box(new (std::nothrow) std::shared_ptr<EngineEntry>());
+        SpBox<EngineEntry> eng_box;
         if (!eng_box.p) return E_OUTOFMEMORY;
         std::shared_ptr<EngineEntry> &eng = *eng_box.p;
         HRESULT hr = get_or_create_engine(lang, eng);
@@ -1073,7 +1102,7 @@ public:
     {
         if (!out_disp || !tt_mem_writable(out_disp, sizeof(void *))) return E_POINTER;
         *out_disp = nullptr;
-        UnwindBox<std::shared_ptr<EngineEntry>> eng_box(new (std::nothrow) std::shared_ptr<EngineEntry>());
+        SpBox<EngineEntry> eng_box;
         if (!eng_box.p) return E_OUTOFMEMORY;
         std::shared_ptr<EngineEntry> &eng = *eng_box.p;
         HRESULT hr = get_or_create_engine(lang, eng);
@@ -1134,9 +1163,9 @@ public:
 
     void connect_scripts() override
     {
-        UnwindBox<std::vector<std::shared_ptr<EngineEntry>>> snap_box(new (std::nothrow) std::vector<std::shared_ptr<EngineEntry>>());
-        if (!snap_box.p) return;
-        std::vector<std::shared_ptr<EngineEntry>> &snap = *snap_box.p;
+        tt::BoxVec<std::shared_ptr<EngineEntry>> snap_box;
+        if (!snap_box.v) return;
+        std::vector<std::shared_ptr<EngineEntry>> &snap = *snap_box.v;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return;
@@ -1161,10 +1190,34 @@ public:
         struct CloseAllHold {
             std::vector<std::shared_ptr<EngineEntry>> old;
             std::vector<std::shared_ptr<ScriptDispBox>> old_boxes;
+            static void drop(void *p)
+            {
+                auto *h = static_cast<CloseAllHold *>(p);
+                if (!h || tt_unwind_ending) return;
+                if (!h->old_boxes.empty() || !h->old.empty()) {
+                    tt::UnwindUndo retry(h, drop, false, true);
+                    while (!h->old_boxes.empty()) {
+                        auto b = std::move(h->old_boxes.back());
+                        h->old_boxes.pop_back();
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        b.reset();
+                    }
+                    while (!h->old.empty()) {
+                        close_engine(h->old.back());
+                        auto e = std::move(h->old.back());
+                        h->old.pop_back();
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        e.reset();
+                    }
+                    retry.end();
+                }
+                delete h;
+            }
         };
-        UnwindBox<CloseAllHold> hold_box(new (std::nothrow) CloseAllHold());
+        auto *hold = new (std::nothrow) CloseAllHold();
         CloseAllHold hold_fb;
-        CloseAllHold &h = hold_box.p ? *hold_box.p : hold_fb;
+        CloseAllHold &h = hold ? *hold : hold_fb;
+        tt::UnwindUndo hold_u(hold, CloseAllHold::drop);
         {
             tt::ScopedLock l(mu_);
             closed_ = true;
@@ -1174,12 +1227,23 @@ public:
                 if (e && e->disp_box) h.old_boxes.push_back(std::move(e->disp_box));
             }
         }
+        if (hold) {
+            hold_u.end();
+            CloseAllHold::drop(hold);
+            return;
+        }
+        hold_u.end();
         while (!h.old_boxes.empty()) {
             auto b = std::move(h.old_boxes.back());
             h.old_boxes.pop_back();
             b.reset();
         }
-        for (const auto &e : h.old) close_engine(e);
+        while (!h.old.empty()) {
+            auto e = std::move(h.old.back());
+            h.old.pop_back();
+            close_engine(e);
+            e.reset();
+        }
     }
 
     HRESULT get_script_dispid(const std::u16string &name, DWORD grfdex, DISPID *out_id) override
@@ -1188,9 +1252,9 @@ public:
         *out_id = -1;
         if (name.empty()) return kDispEUnknown_s;
 
-        UnwindBox<std::vector<std::shared_ptr<EngineEntry>>> snap_box(new (std::nothrow) std::vector<std::shared_ptr<EngineEntry>>());
-        if (!snap_box.p) return E_OUTOFMEMORY;
-        std::vector<std::shared_ptr<EngineEntry>> &snap = *snap_box.p;
+        tt::BoxVec<std::shared_ptr<EngineEntry>> snap_box;
+        if (!snap_box.v) return E_OUTOFMEMORY;
+        std::vector<std::shared_ptr<EngineEntry>> &snap = *snap_box.v;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return kDispEUnknown_s;
@@ -1224,7 +1288,7 @@ public:
             if (sd) {
                 refs.hold(sd, safe_rel);
             } else {
-                UnwindBox<std::shared_ptr<ScriptDispBox>> box_h(new (std::nothrow) std::shared_ptr<ScriptDispBox>());
+                SpBox<ScriptDispBox> box_h;
                 if (box_h.p) {
                     { tt::ScopedLock l(mu_); *box_h.p = e->disp_box; }
                     std::shared_ptr<ScriptDispBox> &box = *box_h.p;
@@ -1308,7 +1372,7 @@ public:
     {
         if (id < kScriptDispidBase || id > kScriptDispidMax) return kDispEMember_s;
         size_t idx = (size_t)(id - kScriptDispidBase);
-        UnwindBox<std::shared_ptr<EngineEntry>> e_box(new (std::nothrow) std::shared_ptr<EngineEntry>());
+        SpBox<EngineEntry> e_box;
         if (!e_box.p) return E_OUTOFMEMORY;
         std::shared_ptr<EngineEntry> &e = *e_box.p;
         DISPID inner = -1;
@@ -1335,7 +1399,7 @@ public:
         if (sd) {
             refs.hold(sd, safe_rel);
         } else {
-            UnwindBox<std::shared_ptr<ScriptDispBox>> box_h(new (std::nothrow) std::shared_ptr<ScriptDispBox>());
+            SpBox<ScriptDispBox> box_h;
             if (box_h.p) {
                 { tt::ScopedLock l(mu_); *box_h.p = e->disp_box; }
                 std::shared_ptr<ScriptDispBox> &box = *box_h.p;
@@ -1386,9 +1450,9 @@ public:
 
     HRESULT collect_garbage() override
     {
-        UnwindBox<std::vector<std::shared_ptr<EngineEntry>>> snap_box(new (std::nothrow) std::vector<std::shared_ptr<EngineEntry>>());
-        if (!snap_box.p) return E_OUTOFMEMORY;
-        std::vector<std::shared_ptr<EngineEntry>> &snap = *snap_box.p;
+        tt::BoxVec<std::shared_ptr<EngineEntry>> snap_box;
+        if (!snap_box.v) return E_OUTOFMEMORY;
+        std::vector<std::shared_ptr<EngineEntry>> &snap = *snap_box.v;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return S_OK;

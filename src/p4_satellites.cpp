@@ -2378,23 +2378,23 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         *pp = nullptr;
         tt::CallRefs refs;
-        auto *src_box = new (std::nothrow) tt::ComBox<IStream_sat>();
-        if (!src_box) return E_OUTOFMEMORY;
-        refs.hold(src_box, [](void *p) { delete static_cast<tt::ComBox<IStream_sat> *>(p); });
         auto *raw = new (std::nothrow) tt::TryBuf();
         if (!raw) return E_OUTOFMEMORY;
         refs.hold(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+        tt::ComBoxNode<IStream_sat> *src_node = nullptr;
         DWORD cur_enc = 4;
         bool hd = false;
         bool copy_ok = true;
         tt::ScopedLock lk2(mu_);
-        *src_box = src_stream_;
-        if (!src_box->get()) copy_ok = raw->append(data_.data(), data_.size());
+        src_node = src_stream_.node();
+        if (src_node) src_node->pin();
+        if (!src_node || !src_node->ptr) copy_ok = raw->append(data_.data(), data_.size());
         cur_enc = encoding_;
         hd = has_data_;
         lk2.unlock();
+        if (src_node) refs.hold(src_node, [](void *p) { if (!tt_unwind_ending) static_cast<tt::ComBoxNode<IStream_sat> *>(p)->release(); });
         if (!copy_ok) return E_OUTOFMEMORY;
-        IStream_sat *src = src_box->get();
+        IStream_sat *src = src_node ? src_node->ptr : nullptr;
         if (!hd && !src) return MIME_E_NO_DATA_;
         if (src && (ietEncoding == cur_enc || ietEncoding == 10 /* IET_CURRENT */)) {
             if (!tt_probe_com_slots(src, { 12 }, true)) return E_POINTER;
@@ -6406,15 +6406,7 @@ static WINAPI DWORD tt_CAPI_REGISTER(DWORD msgBufSize, DWORD maxConn, DWORD maxB
         return CAPI_ERR_NOT_INST;
     }
     tt::ScopedLock lk2(g_misc_mu);
-    size_t bc = g_capi_apps.bucket_count();
-    if (g_capi_apps.size() + 1u >= bc) {
-        size_t probe_bkt = bc < 16u ? 16u : bc;
-        size_t bytes = 0;
-        if (__builtin_mul_overflow(probe_bkt, 3u * sizeof(void *), &bytes) ||
-            !tt::try_alloc_probe(bytes))
-            return 0x1008;
-    }
-    if (!tt::try_alloc_probe(64)) return 0x1008;
+    if (!tt::try_hash_insert_probe(g_capi_apps)) return 0x1008;
     DWORD id = g_next_capi_app++;
     g_capi_apps.insert(id);
     lk2.unlock();

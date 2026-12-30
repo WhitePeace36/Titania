@@ -82,7 +82,7 @@ template <class T> struct SelfPin {
     T *p;
     tt::UnwindUndo undo;
     __attribute__((always_inline)) explicit SelfPin(T *x)
-        : p(x), undo(nullptr, [](void *v) { static_cast<T *>(v)->Release(); })
+        : p(x), undo(nullptr, [](void *v) { if (v && !tt_unwind_ending) static_cast<T *>(v)->Release(); })
     {
         p->AddRef();
         undo.held(p);
@@ -185,15 +185,36 @@ struct StringList final : tt::Com<StringList, IDWriteStringList> {
 /* ================================================================== IDWriteFontDownloadQueue */
 
 struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQueue> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::pair<UINT32, IDWriteFontDownloadListener *>> listeners;
     UINT32 next_token = 1;
     ~FontDownloadQueue()
     {
-        auto old = std::move(listeners);
-        listeners.clear();
         pthread_mutex_destroy(&lock);
-        for (auto &p : old) tt::com_release_safe(p.second);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *q = static_cast<FontDownloadQueue *>(p);
+        if (!q) return;
+        if (!tt_unwind_ending && !q->listeners.empty()) {
+            tt::UnwindUndo retry(q, destroy, false, true);
+            while (!q->listeners.empty()) {
+                IDWriteFontDownloadListener *l = q->listeners.back().second;
+                q->listeners.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(l);
+            }
+            retry.end();
+        }
+        delete q;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontDownloadQueue }); }
     HRESULT WINAPI AddListener(IDWriteFontDownloadListener *listener, UINT32 *token) override

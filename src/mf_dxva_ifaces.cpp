@@ -87,11 +87,10 @@ static bool probe_guid_ref(const GUID &g)
 template <class T>
 static T *hold_combox(tt::CallRefs &refs, tt::ComBox<T> &&b)
 {
-    if (!b) return nullptr;
-    auto *hb = new (std::nothrow) tt::ComBox<T>(std::move(b));
-    if (!hb) return nullptr;
-    refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<T> *>(q); });
-    return hb->get();
+    auto *node = b.detach();
+    if (!node) return nullptr;
+    refs.hold(node, [](void *q) { if (!tt_unwind_ending) static_cast<tt::ComBoxNode<T> *>(q)->release(); });
+    return node->ptr;
 }
 
 static bool read_wstr_opt(const WCHAR *s, std::u16string &out, size_t max_chars = SIZE_MAX) { return tt_read_guest_wstr(s, out, max_chars, true); }
@@ -754,12 +753,7 @@ public:
                 tt::ScopedLock l(lock_);
                 tr = topo_;
             }
-            if (tr) {
-                auto *hb = new (std::nothrow) tt::ComBox<IMFTopology_>(std::move(tr));
-                if (!hb) return E_OUTOFMEMORY;
-                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFTopology_> *>(q); });
-                topo = hb->get();
-            }
+            topo = hold_combox(refs, std::move(tr));
         }
         if (!topo) return MF_E_NOT_FOUND;
         if (!tt_probe_com_iface(topo, 41, true)) return E_INVALIDARG;
@@ -1731,15 +1725,7 @@ public:
         }
         if (!found) return MF_E_NOT_FOUND;
         tt::CallRefs refs;
-        auto snap_n = [&]() -> IMFTimedTextNotify_ * {
-            auto nb = snap_notify();
-            if (!nb) return nullptr;
-            auto *hb = new (std::nothrow) tt::ComBox<IMFTimedTextNotify_>(std::move(nb));
-            if (!hb) return nullptr;
-            refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFTimedTextNotify_> *>(q); });
-            return hb->get();
-        };
-        if (auto *n = snap_n()) {
+        if (auto *n = hold_combox(refs, snap_notify())) {
             if (tt_probe_com_iface(n, 10, true)) { tt::AppCall app; n->TrackSelected(id, selected); }
         }
         return S_OK;
@@ -1774,14 +1760,11 @@ public:
             return E_POINTER;
         }
         tt::CallRefs refs;
-        if (auto nb = snap_notify()) {
-            if (auto *hb = new (std::nothrow) tt::ComBox<IMFTimedTextNotify_>(std::move(nb))) {
-                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFTimedTextNotify_> *>(q); });
-                if (tt_probe_com_iface(hb->get(), 10, true)) {
-                    tt::AppCall app;
-                    hb->get()->TrackAdded(tid);
-                    hb->get()->TrackReadyStateChanged(tid);
-                }
+        if (auto *n = hold_combox(refs, snap_notify())) {
+            if (tt_probe_com_iface(n, 10, true)) {
+                tt::AppCall app;
+                n->TrackAdded(tid);
+                n->TrackReadyStateChanged(tid);
             }
         }
         return S_OK;
@@ -1821,14 +1804,11 @@ public:
             return E_POINTER;
         }
         tt::CallRefs refs;
-        if (auto nb = snap_notify()) {
-            if (auto *hb = new (std::nothrow) tt::ComBox<IMFTimedTextNotify_>(std::move(nb))) {
-                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFTimedTextNotify_> *>(q); });
-                if (tt_probe_com_iface(hb->get(), 10, true)) {
-                    tt::AppCall app;
-                    hb->get()->TrackAdded(tid);
-                    hb->get()->TrackReadyStateChanged(tid);
-                }
+        if (auto *n = hold_combox(refs, snap_notify())) {
+            if (tt_probe_com_iface(n, 10, true)) {
+                tt::AppCall app;
+                n->TrackAdded(tid);
+                n->TrackReadyStateChanged(tid);
             }
         }
         return S_OK;
@@ -1864,11 +1844,8 @@ public:
             return E_POINTER;
         }
         tt::CallRefs refs;
-        if (auto nb = snap_notify()) {
-            if (auto *hb = new (std::nothrow) tt::ComBox<IMFTimedTextNotify_>(std::move(nb))) {
-                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFTimedTextNotify_> *>(q); });
-                if (tt_probe_com_iface(hb->get(), 10, true)) { tt::AppCall app; hb->get()->TrackAdded(tid); }
-            }
+        if (auto *n = hold_combox(refs, snap_notify())) {
+            if (tt_probe_com_iface(n, 10, true)) { tt::AppCall app; n->TrackAdded(tid); }
         }
         return S_OK;
     }
@@ -1891,11 +1868,8 @@ public:
         if (!removed) return MF_E_NOT_FOUND;
         removed->Release();
         tt::CallRefs refs;
-        if (auto nb = snap_notify()) {
-            if (auto *hb = new (std::nothrow) tt::ComBox<IMFTimedTextNotify_>(std::move(nb))) {
-                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFTimedTextNotify_> *>(q); });
-                if (tt_probe_com_iface(hb->get(), 10, true)) { tt::AppCall app; hb->get()->TrackRemoved(tid); }
-            }
+        if (auto *n = hold_combox(refs, snap_notify())) {
+            if (tt_probe_com_iface(n, 10, true)) { tt::AppCall app; n->TrackRemoved(tid); }
         }
         return S_OK;
     }
@@ -2055,13 +2029,7 @@ public:
             upd_undo.held(this);
         }
         tt::CallRefs refs;
-        IMFSourceBufferNotify_ *n = nullptr;
-        if (auto nb = snap_notify()) {
-            if (auto *hb = new (std::nothrow) tt::ComBox<IMFSourceBufferNotify_>(std::move(nb))) {
-                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFSourceBufferNotify_> *>(q); });
-                n = hb->get();
-            }
-        }
+        IMFSourceBufferNotify_ *n = hold_combox(refs, snap_notify());
         if (n && tt_probe_com_iface(n, 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
         bool oom = false;
         {
@@ -2141,11 +2109,8 @@ public:
             updating_ = false;
         }
         tt::CallRefs refs;
-        if (auto nb = snap_notify()) {
-            if (auto *hb = new (std::nothrow) tt::ComBox<IMFSourceBufferNotify_>(std::move(nb))) {
-                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFSourceBufferNotify_> *>(q); });
-                if (tt_probe_com_iface(hb->get(), 8, true)) { tt::AppCall app; hb->get()->OnAbort(); }
-            }
+        if (auto *n = hold_combox(refs, snap_notify())) {
+            if (tt_probe_com_iface(n, 8, true)) { tt::AppCall app; n->OnAbort(); }
         }
         return S_OK;
     }
@@ -2162,13 +2127,7 @@ public:
             upd_undo.held(this);
         }
         tt::CallRefs refs;
-        IMFSourceBufferNotify_ *n = nullptr;
-        if (auto nb = snap_notify()) {
-            if (auto *hb = new (std::nothrow) tt::ComBox<IMFSourceBufferNotify_>(std::move(nb))) {
-                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFSourceBufferNotify_> *>(q); });
-                n = hb->get();
-            }
-        }
+        IMFSourceBufferNotify_ *n = hold_combox(refs, snap_notify());
         if (n && tt_probe_com_iface(n, 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
         bool oom = false;
         {

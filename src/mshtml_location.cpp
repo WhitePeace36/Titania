@@ -2623,6 +2623,30 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
     std::shared_ptr<VariantBox> custom_perf_;
     tt::IUnknown *frame_element_ = nullptr;
     std::shared_ptr<EventTargetStore> ev_store_ = tt_mshtml_create_event_store();
+    template <typename T>
+    static void drop_sp_box(void *p)
+    {
+        if (!p || tt_unwind_ending) return;
+        auto *sp = static_cast<std::shared_ptr<T> *>(p);
+        std::shared_ptr<T> local(std::move(*sp));
+        delete sp;
+    }
+    template <typename T>
+    static void drop_vec_box(void *p)
+    {
+        auto *v = static_cast<std::vector<T> *>(p);
+        if (!v || tt_unwind_ending) return;
+        if (!v->empty()) {
+            tt::UnwindUndo retry(v, drop_vec_box<T>, false, true);
+            while (!v->empty()) {
+                T cur(std::move(v->back()));
+                v->pop_back();
+            }
+            retry.end();
+        }
+        delete v;
+    }
+
     struct WinExpando {
         DISPID id = 0;
         std::u16string name;
@@ -3071,24 +3095,24 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 tt_probe_com_iface(box->v.pdispVal, 7, true)) {
                 auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
                 if (!bh) return E_OUTOFMEMORY;
-                tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
+                tt::UnwindUndo bh_u(bh, drop_sp_box<VariantBox>);
                 DISPPARAMS empty{};
                 DISPPARAMS *use_dp = (pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS))) ? pdp : &empty;
                 GUID kNull{};
                 HRESULT hr;
                 { tt::AppCall app; hr = (*bh)->v.pdispVal->Invoke(0, kNull, lcid, 1 /* DISPATCH_METHOD */, use_dp, res, pei, nullptr); }
                 bh_u.end();
-                delete bh;
+                drop_sp_box<VariantBox>(bh);
                 return hr;
             }
             if (res) {
                 if (!box) { tt_VariantInit(res); return S_OK; }
                 auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
                 if (!bh) return E_OUTOFMEMORY;
-                tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
+                tt::UnwindUndo bh_u(bh, drop_sp_box<VariantBox>);
                 HRESULT hr = tt_VariantCopy(res, &(*bh)->v);
                 bh_u.end();
-                delete bh;
+                drop_sp_box<VariantBox>(bh);
                 return hr;
             }
             return S_OK;
@@ -3750,10 +3774,10 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (box) {
                 auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
                 if (!bh) return E_OUTOFMEMORY;
-                tt::UnwindUndo bh_u(bh, [](void *q) { delete static_cast<std::shared_ptr<VariantBox> *>(q); });
+                tt::UnwindUndo bh_u(bh, drop_sp_box<VariantBox>);
                 HRESULT hr = tt_VariantCopy(p, &(*bh)->v);
                 bh_u.end();
-                delete bh;
+                drop_sp_box<VariantBox>(bh);
                 return hr;
             }
             HtmlPerformanceObj *perf = o_->ensure_performance();
@@ -4060,29 +4084,35 @@ public:
 
     void detach_host()
     {
-        clear_expandos();
-        tt::ScopedLock l(mu_);
-        IMshtmlDocumentHost *dead = host_;
-        if (host_ && !weak_host_) {
-            IMshtmlDocumentHost *h = host_;
-            host_ = nullptr;
-            l.unlock();
-            erase_host_history(dead);
-            h->host_release();
-            return;
+        tt::CallRefs refs;
+        IMshtmlDocumentHost *dead = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            dead = host_;
+            if (host_ && !weak_host_) {
+                IMshtmlDocumentHost *h = host_;
+                host_ = nullptr;
+                refs.hold(h, [](void *p) { if (!tt_unwind_ending) static_cast<IMshtmlDocumentHost *>(p)->host_release(); });
+            } else {
+                host_ = nullptr;
+            }
         }
-        host_ = nullptr;
-        l.unlock();
         erase_host_history(dead);
+        clear_expandos();
     }
 
     void clear_expandos()
     {
-        std::vector<WinExpando> dropped;
-        std::shared_ptr<VariantBox> dropped_perf;
+        tt::CallRefs refs;
+        auto *dropped = new (std::nothrow) std::vector<WinExpando>();
+        auto *dropped_perf = new (std::nothrow) std::shared_ptr<VariantBox>();
+        if (dropped) refs.hold(dropped, drop_vec_box<WinExpando>);
+        if (dropped_perf) refs.hold(dropped_perf, drop_sp_box<VariantBox>);
+        std::vector<WinExpando> fb;
+        std::shared_ptr<VariantBox> fb_perf;
         {
             tt::ScopedLock l(mu_);
-            dropped.swap(expandos_);
+            if (dropped) dropped->swap(expandos_); else fb.swap(expandos_);
             expando_idx_.clear();
             expando_ci_idx_.clear();
             expando_deleted_ = 0;
@@ -4091,9 +4121,8 @@ public:
             next_expando_id_ = kWinExpandoBase;
             named_elems_.clear();
             named_elem_idx_.clear();
-            dropped_perf = std::move(custom_perf_);
+            if (dropped_perf) *dropped_perf = std::move(custom_perf_); else fb_perf = std::move(custom_perf_);
         }
-        /* dropped & dropped_perf release VariantBox refs off-lock */
     }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -4140,15 +4169,15 @@ public:
         }
         if (p->ev_store_) {
             if (auto *sp = new (std::nothrow) std::shared_ptr<EventTargetStore>(std::move(p->ev_store_)))
-                refs.hold(sp, [](void *x) { delete static_cast<std::shared_ptr<EventTargetStore> *>(x); });
+                refs.hold(sp, drop_sp_box<EventTargetStore>);
         }
         if (!p->expandos_.empty()) {
             if (auto *v = new (std::nothrow) std::vector<WinExpando>(std::move(p->expandos_)))
-                refs.hold(v, [](void *x) { delete static_cast<std::vector<WinExpando> *>(x); });
+                refs.hold(v, drop_vec_box<WinExpando>);
         }
         if (p->custom_perf_) {
             if (auto *sp = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(p->custom_perf_)))
-                refs.hold(sp, [](void *x) { delete static_cast<std::shared_ptr<VariantBox> *>(x); });
+                refs.hold(sp, drop_sp_box<VariantBox>);
         }
         delete p;
     }
@@ -4644,8 +4673,9 @@ void tt_mshtml_detach_owned_window(void *win)
 {
     if (!win) return;
     auto *obj = static_cast<HtmlWindowObj *>(static_cast<IHTMLWindow2_m *>(win));
+    tt::CallRefs refs;
+    refs.hold(obj, [](void *p) { if (!tt_unwind_ending) static_cast<HtmlWindowObj *>(p)->Release(); });
     obj->detach_host();
-    obj->Release();
 }
 
 void tt_mshtml_window_clear_expandos(void *win)

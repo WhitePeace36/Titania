@@ -129,7 +129,7 @@ template <class T>
 struct SelfPin {
     T *self;
     tt::UnwindUndo undo;
-    static void rel(void *p) { if (p) static_cast<T *>(p)->Release(); }
+    static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<T *>(p)->Release(); }
     __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel)
     {
         self->AddRef();
@@ -596,17 +596,62 @@ public:
     std::vector<IMFSample_ *> used_;
     DWORD cold_ = 0;                            /* samples still to create on demand */
 
+    LONG own_refs_ = 1;
     explicit Allocator(bool ex) : ex_(ex) {}
     ~Allocator()
     {
-        for (auto *s : free_) s->Release();
-        free_.clear(); used_.clear(); cold_ = 0;
-        tt::com_release_safe(type_);
-        tt::com_release_safe(attrs_);
-        dxgi_.reset();
-        d3d9_.reset();
-        notify_.reset();
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *a = static_cast<Allocator *>(p);
+        if (!a) return;
+        a->used_.clear();
+        a->cold_ = 0;
+        if (!tt_unwind_ending && (!a->free_.empty() || a->type_ || a->attrs_ || a->dxgi_ || a->d3d9_ || a->notify_)) {
+            tt::UnwindUndo retry(a, destroy, false, true);
+            while (!a->free_.empty()) {
+                IMFSample_ *s = a->free_.back();
+                a->free_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (s) s->Release();
+            }
+            if (IMFMediaType_ *t = a->type_) {
+                a->type_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(t);
+            }
+            if (IMFAttributes_ *at = a->attrs_) {
+                a->attrs_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(at);
+            }
+            if (auto *dn = a->dxgi_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                dn->release();
+            }
+            if (auto *d9 = a->d3d9_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                d9->release();
+            }
+            if (auto *nn = a->notify_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                nn->release();
+            }
+            retry.end();
+        } else {
+            a->dxgi_.detach();
+            a->d3d9_.detach();
+            a->notify_.detach();
+        }
+        delete a;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     static HRESULT make_buffer(const Config &cfg, void *device, bool is_d3d9, IMFMediaBuffer_ **out)
     {
@@ -784,30 +829,25 @@ public:
             IDirect3DDeviceManager9_buf *cur9 = d3d9_.get();
             bool cur_d3d12 = want_d3d12();
             if (!need() || (cur == dh->m && cur9 == dh->m9 && (!cur || cur_d3d12 == locked_d3d12))) return S_OK;
-            auto *now_ref = new (std::nothrow) tt::ComBox<IMFDXGIDeviceManager_>();
-            auto *now9_ref = new (std::nothrow) tt::ComBox<IDirect3DDeviceManager9_buf>();
-            if (!now_ref || !now9_ref) {
-                delete now_ref;
-                delete now9_ref;
-                pthread_mutex_unlock(&lock_);
-                return E_OUTOFMEMORY;
-            }
-            *now_ref = dxgi_;
-            *now9_ref = d3d9_;
+            auto *now_node = dxgi_.node();
+            if (now_node) now_node->pin();
+            auto *now9_node = d3d9_.node();
+            if (now9_node) now9_node->pin();
             pthread_mutex_unlock(&lock_);
-            tt::CallRefs swap_refs;
-            swap_refs.hold(now_ref, [](void *p) { delete static_cast<tt::ComBox<IMFDXGIDeviceManager_> *>(p); });
-            swap_refs.hold(now9_ref, [](void *p) { delete static_cast<tt::ComBox<IDirect3DDeviceManager9_buf> *>(p); });
+            tt::ComBoxPin<IMFDXGIDeviceManager_> now_pin(now_node);
+            tt::ComBoxPin<IDirect3DDeviceManager9_buf> now9_pin(now9_node);
             unlock_device(dh);
             IMFDXGIDeviceManager_ *old_m = dh->m;
             IDirect3DDeviceManager9_buf *old_m9 = dh->m9;
             dh->m = nullptr; dh->m9 = nullptr;
-            if (old_m) swap_refs.hold(old_m, [](void *p) { tt::com_release_safe(static_cast<IMFDXGIDeviceManager_ *>(p)); });
-            if (old_m9) swap_refs.hold(old_m9, [](void *p) { tt::com_release_safe(static_cast<IDirect3DDeviceManager9_buf *>(p)); });
-            if (old_m) swap_refs.undo(old_m);
-            if (old_m9) swap_refs.undo(old_m9);
-            IMFDXGIDeviceManager_ *now = now_ref->get();
-            IDirect3DDeviceManager9_buf *now9 = now9_ref->get();
+            if (old_m) {
+                tt::UnwindUndo u9(old_m9, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<IDirect3DDeviceManager9_buf *>(p)); });
+                tt::com_release_safe(old_m);
+                u9.end();
+            }
+            if (old_m9) tt::com_release_safe(old_m9);
+            IMFDXGIDeviceManager_ *now = now_pin.get();
+            IDirect3DDeviceManager9_buf *now9 = now9_pin.get();
             if (now) {
                 if (!tt::com_addref_safe(now)) return E_INVALIDARG;
                 dh->m = now;
@@ -816,8 +856,8 @@ public:
                 if (!tt::com_addref_safe(now9)) return E_INVALIDARG;
                 dh->m9 = now9;
             }
-            swap_refs.undo(now9_ref);
-            swap_refs.undo(now_ref);
+            now9_pin.reset();
+            now_pin.reset();
             locked_d3d12 = cur_d3d12;
             HRESULT hr = lock_device(dh, cur_d3d12);
             if (hr < 0) return hr;
@@ -1044,13 +1084,12 @@ public:
     HRESULT WINAPI UninitializeSampleAllocator() override
     {
         auto *pruned = new (std::nothrow) std::vector<IMFSample_ *>();
-        auto *nr = new (std::nothrow) tt::ComBox<IMFVideoSampleAllocatorNotify_>();
-        if (!pruned) { delete nr; return E_OUTOFMEMORY; }
+        if (!pruned) return E_OUTOFMEMORY;
         IMFMediaType_ *old_type = nullptr;
         IMFAttributes_ *old_attrs = nullptr;
+        tt::ComBoxNode<IMFVideoSampleAllocatorNotify_> *nr = nullptr;
         tt::CallRefs refs;
         refs.hold(pruned, [](void *p) { delete static_cast<std::vector<IMFSample_ *> *>(p); });
-        if (nr) refs.hold(nr, [](void *p) { delete static_cast<tt::ComBox<IMFVideoSampleAllocatorNotify_> *>(p); });
         {
             tt::ScopedLock l(lock_);
             pruned->swap(free_);
@@ -1061,17 +1100,19 @@ public:
             type_ = nullptr;
             old_attrs = attrs_;
             attrs_ = nullptr;
-            if (nr) *nr = notify_;
+            nr = notify_.node();
+            if (nr) nr->pin();
         }
+        if (nr) refs.hold(nr, [](void *p) { if (!tt_unwind_ending) static_cast<tt::ComBoxNode<IMFVideoSampleAllocatorNotify_> *>(p)->release(); });
         if (old_type) refs.hold(old_type, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
         if (old_attrs) refs.hold(old_attrs, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
         for (auto *s : *pruned) refs.hold(s);
         if (old_type) refs.undo(old_type);
         if (old_attrs) refs.undo(old_attrs);
         tt_mf_ifaces::IMFVideoSampleAllocatorNotifyEx_ *nex = nullptr;
-        if (nr && *nr && tt_mf_ifaces::probe_vtable(nr->get(), 4)) {
+        if (nr && nr->ptr && tt_mf_ifaces::probe_vtable(nr->ptr, 4)) {
             HRESULT qhr;
-            { tt::AppCall app; qhr = (*nr)->QueryInterface(StackGuid(tt_mf_ifaces::IID_IMFVideoSampleAllocatorNotifyEx), (void **)&nex); }
+            { tt::AppCall app; qhr = nr->ptr->QueryInterface(StackGuid(tt_mf_ifaces::IID_IMFVideoSampleAllocatorNotifyEx), (void **)&nex); }
             if (qhr < 0)
                 nex = nullptr;
             else if (nex && !tt_mf_ifaces::probe_vtable(nex, 5)) {
@@ -1246,7 +1287,7 @@ HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
     obj_undo.end();
     tt::com_release_safe(obj);
     if (hr < 0 || !s) { s_undo.end(); return E_UNEXPECTED_; }
-    auto *nr = new (std::nothrow) tt::ComBox<IMFVideoSampleAllocatorNotify_>();
+    tt::ComBoxNode<IMFVideoSampleAllocatorNotify_> *nr = nullptr;
     bool recycled = false;
     {
         tt::ScopedLock l(a->lock_);
@@ -1260,17 +1301,15 @@ HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
                 } else {
                     a->cold_++;
                 }
-                if (nr) *nr = a->notify_;
+                nr = a->notify_.node();
+                if (nr) nr->pin();
                 break;
             }
     }
     s_undo.end();
-    tt::UnwindUndo nr_undo(nr, [](void *p) { if (p && !tt_unwind_ending) delete static_cast<tt::ComBox<IMFVideoSampleAllocatorNotify_> *>(p); });
+    tt::ComBoxPin<IMFVideoSampleAllocatorNotify_> nr_pin(nr);
     if (!recycled) tt::com_release_safe(s);
-    if (nr && *nr && tt_probe_com_iface(nr->get(), 4, true)) { tt::AppCall app; (*nr)->NotifyRelease(); }
-    nr_undo.back();
-    nr_undo.end();
-    delete nr;
+    if (nr_pin && tt_probe_com_iface(nr_pin.get(), 4, true)) { tt::AppCall app; nr_pin->NotifyRelease(); }
     return S_OK;
 }
 

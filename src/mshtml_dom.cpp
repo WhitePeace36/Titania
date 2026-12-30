@@ -68,6 +68,15 @@ static std::shared_ptr<T> dom_make_shared_nothrow(Args &&...args)
     return std::shared_ptr<T>(raw, std::default_delete<T>(), DomPreallocAlloc<char>(cb));
 }
 
+template <typename T>
+static void dom_drop_sp_box(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    auto *sp = static_cast<std::shared_ptr<T> *>(p);
+    std::shared_ptr<T> local(std::move(*sp));
+    delete sp;
+}
+
 namespace tt_mshtml {
 
 /* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
@@ -1489,11 +1498,25 @@ static HRESULT dom_copy_variant_box(std::shared_ptr<VariantBox> box, VARIANT *ds
         std::shared_ptr<VariantBox> src;
         VARIANT out;
         explicit BoxCopy(std::shared_ptr<VariantBox> b) : src(std::move(b)) { tt_VariantInit(&out); }
-        ~BoxCopy() { tt_VariantClear(&out); }
+        static void drop(void *x)
+        {
+            auto *b = static_cast<BoxCopy *>(x);
+            if (!b || tt_unwind_ending) return;
+            tt::UnwindUndo retry(b, drop, false, true);
+            if (b->out.vt != VT_EMPTY) {
+                VARIANT tmp = b->out;
+                tt_VariantInit(&b->out);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_VariantClear(&tmp);
+            }
+            std::shared_ptr<VariantBox> rel(std::move(b->src));
+            retry.end();
+            delete b;
+        }
     };
     auto *bc = new (std::nothrow) BoxCopy(std::move(box));
     if (!bc) return E_OUTOFMEMORY;
-    tt::UnwindUndo bc_u(bc, [](void *x) { delete static_cast<BoxCopy *>(x); });
+    tt::UnwindUndo bc_u(bc, BoxCopy::drop);
     HRESULT hr = tt_VariantCopy(&bc->out, &bc->src->v);
     bc->src.reset();
     if (hr >= 0) {
@@ -1502,13 +1525,8 @@ static HRESULT dom_copy_variant_box(std::shared_ptr<VariantBox> box, VARIANT *ds
         else
             hr = E_POINTER;
     }
-    if (bc->out.vt != VT_EMPTY) {
-        VARIANT tmp = bc->out;
-        tt_VariantInit(&bc->out);
-        tt_VariantClear(&tmp);
-    }
     bc_u.end();
-    delete bc;
+    BoxCopy::drop(bc);
     return hr;
 }
 
@@ -2349,7 +2367,7 @@ public:
         /* on the heap, held by g.refs too: a local shared_ptr would keep the event (and its target) for good after an unwind */
         auto *evp = new (std::nothrow) std::shared_ptr<EventData>(tt_mshtml_make_event_data(ev_name, kind, bubbles, cancelable, true));
         if (!evp) return true;
-        g.refs.hold(evp, [](void *p) { delete static_cast<std::shared_ptr<EventData> *>(p); });
+        g.refs.hold(evp, dom_drop_sp_box<EventData>);
         const std::shared_ptr<EventData> &ev = *evp;
         if (!ev) return true;
         bool attached = false;
@@ -5090,10 +5108,10 @@ public:
             if (ax) {
                 auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
                 if (!axh) return E_OUTOFMEMORY;
-                tt::UnwindUndo ax_u(axh, [](void *p) { delete static_cast<std::shared_ptr<IActiveXObjectHost> *>(p); });
+                tt::UnwindUndo ax_u(axh, dom_drop_sp_box<IActiveXObjectHost>);
                 HRESULT ahr = (*axh)->query_wrapped_iface(giid, ppv, static_cast<IHTMLDOMNode_d *>(this));
                 ax_u.end();
-                delete axh;
+                dom_drop_sp_box<IActiveXObjectHost>(axh);
                 if (ahr == S_OK) return S_OK;
             }
         }
@@ -6005,11 +6023,11 @@ HRESULT WINAPI DomNode::GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, 
     if (ax) {
         auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
         if (!axh) return E_OUTOFMEMORY;
-        tt::UnwindUndo ax_u(axh, [](void *p) { delete static_cast<std::shared_ptr<IActiveXObjectHost> *>(p); });
+        tt::UnwindUndo ax_u(axh, dom_drop_sp_box<IActiveXObjectHost>);
         DISPID ax_id = -1;
         HRESULT ahr = (*axh)->forward_get_dispid(nm, 0, &ax_id);
         ax_u.end();
-        delete axh;
+        dom_drop_sp_box<IActiveXObjectHost>(axh);
         if (ahr >= 0) {
             return dom_poke(&ids[0], ax_id) ? S_OK : E_POINTER;
         }
@@ -6034,10 +6052,10 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
         if (!ax) return kDispEMember;
         auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
         if (!axh) return E_OUTOFMEMORY;
-        tt::UnwindUndo ax_u(axh, [](void *p) { delete static_cast<std::shared_ptr<IActiveXObjectHost> *>(p); });
+        tt::UnwindUndo ax_u(axh, dom_drop_sp_box<IActiveXObjectHost>);
         HRESULT hr = (*axh)->forward_invoke(id, lcid, flags, dp, res, ei, nullptr);
         ax_u.end();
-        delete axh;
+        dom_drop_sp_box<IActiveXObjectHost>(axh);
         return hr;
     }
     const bool is_get = (flags & 2) != 0;
@@ -6501,11 +6519,11 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             if (ax) {
                 auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
                 if (!axh) return E_OUTOFMEMORY;
-                tt::UnwindUndo ax_u(axh, [](void *p) { delete static_cast<std::shared_ptr<IActiveXObjectHost> *>(p); });
+                tt::UnwindUndo ax_u(axh, dom_drop_sp_box<IActiveXObjectHost>);
                 IDispatch *d = nullptr;
                 hr = (*axh)->get_object(&d);
                 ax_u.end();
-                delete axh;
+                dom_drop_sp_box<IActiveXObjectHost>(axh);
                 if (hr >= 0 && d) { res->vt = VT_DISPATCH; res->pdispVal = d; }
                 return hr;
             }
@@ -6717,10 +6735,10 @@ HRESULT WINAPI DomNode::DispExSub::InvokeEx(DISPID id, LCID lcid, WORD wFlags, D
         if (!ax) return kDispEMember;
         auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
         if (!axh) return E_OUTOFMEMORY;
-        tt::UnwindUndo ax_u(axh, [](void *p) { delete static_cast<std::shared_ptr<IActiveXObjectHost> *>(p); });
+        tt::UnwindUndo ax_u(axh, dom_drop_sp_box<IActiveXObjectHost>);
         HRESULT hr = (*axh)->forward_invoke(id, lcid, wFlags, pdp, pvarRes, pei, pspCaller);
         ax_u.end();
-        delete axh;
+        dom_drop_sp_box<IActiveXObjectHost>(axh);
         return hr;
     }
     static const GUID kNull = {};
@@ -14081,7 +14099,7 @@ void tt_mshtml_dom_fire_body_onload(const std::shared_ptr<DomTree> &tree)
     if (!chain.empty()) {
         auto *evp = new (std::nothrow) std::shared_ptr<EventData>(tt_mshtml_make_event_data(u"load", EventKind::Event, false, false, true));
         if (evp) {
-            refs.hold(evp, [](void *p) { delete static_cast<std::shared_ptr<EventData> *>(p); });
+            refs.hold(evp, dom_drop_sp_box<EventData>);
             if (*evp) {
                 tt::IUnknown *tgt = body ? static_cast<tt::IUnknown *>(&body->elem_) : static_cast<tt::IUnknown *>(win);
                 tt_mshtml_event_set_src_and_target(*evp, tgt, tgt);
@@ -14213,10 +14231,10 @@ HRESULT tt_mshtml_dom_bind_activex_event(const std::shared_ptr<DomTree> &tree, c
     if (ax) {
         auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
         if (!axh) { n_u.end(); n->Release(); return E_OUTOFMEMORY; }
-        tt::UnwindUndo ax_u(axh, [](void *p) { delete static_cast<std::shared_ptr<IActiveXObjectHost> *>(p); });
+        tt::UnwindUndo ax_u(axh, dom_drop_sp_box<IActiveXObjectHost>);
         hr = (*axh)->bind_event(event_name, handler);
         ax_u.end();
-        delete axh;
+        dom_drop_sp_box<IActiveXObjectHost>(axh);
     }
     n_u.end();
     n->Release();

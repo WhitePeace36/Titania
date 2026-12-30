@@ -640,22 +640,47 @@ static std::shared_ptr<tt::IUnknown> wrap_guest_unk(tt::IUnknown *u)
     }, DocPreallocAlloc<char>(cb));
 }
 
+template <typename T>
+static void dc_drop_sp_box(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    auto *sp = static_cast<std::shared_ptr<T> *>(p);
+    std::shared_ptr<T> local(std::move(*sp));
+    delete sp;
+}
+
+template <typename T>
+static void dc_drop_vec_box(void *p)
+{
+    auto *v = static_cast<std::vector<T> *>(p);
+    if (!v || tt_unwind_ending) return;
+    if (!v->empty()) {
+        tt::UnwindUndo retry(v, dc_drop_vec_box<T>, false, true);
+        while (!v->empty()) {
+            T cur(std::move(v->back()));
+            v->pop_back();
+        }
+        retry.end();
+    }
+    delete v;
+}
+
 static HRESULT addref_guest_sp_dc(std::shared_ptr<tt::IUnknown> &&sp, tt::IUnknown **out)
 {
     auto *kh = new (std::nothrow) std::shared_ptr<tt::IUnknown>(std::move(sp));
     if (!kh) return E_OUTOFMEMORY;
-    tt::UnwindUndo kh_u(kh, [](void *p) { delete static_cast<std::shared_ptr<tt::IUnknown> *>(p); });
+    tt::UnwindUndo kh_u(kh, dc_drop_sp_box<tt::IUnknown>);
     tt::IUnknown *raw = kh->get();
     { tt::AppCall app; raw->AddRef(); }
     bool ok = tt_probe_poke_copy(out, &raw, sizeof(raw));
     if (!ok) {
         safe_guest_release_dc(raw);
         kh_u.end();
-        delete kh;
+        dc_drop_sp_box<tt::IUnknown>(kh);
         return E_POINTER;
     }
     kh_u.end();
-    delete kh;
+    dc_drop_sp_box<tt::IUnknown>(kh);
     return S_OK;
 }
 
@@ -1214,24 +1239,24 @@ public:
                     tt_probe_com_iface(box->v.pdispVal, 7, true)) {
                     auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
                     if (!bh) return E_OUTOFMEMORY;
-                    tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
+                    tt::UnwindUndo bh_u(bh, dc_drop_sp_box<VariantBox>);
                     DISPPARAMS empty{};
                     DISPPARAMS *use_dp = (dp && tt_mem_readable(dp, sizeof(DISPPARAMS))) ? dp : &empty;
                     GUID kNull{};
                     HRESULT hr;
                     { tt::AppCall app; hr = (*bh)->v.pdispVal->Invoke(0, kNull, l, 1 /* DISPATCH_METHOD */, use_dp, vr, ei, ae); }
                     bh_u.end();
-                    delete bh;
+                    dc_drop_sp_box<VariantBox>(bh);
                     return hr;
                 }
                 if (vr) {
                     if (!box) { tt_VariantInit(vr); return S_OK; }
                     auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
                     if (!bh) return E_OUTOFMEMORY;
-                    tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
+                    tt::UnwindUndo bh_u(bh, dc_drop_sp_box<VariantBox>);
                     HRESULT hr = tt_VariantCopy(vr, &(*bh)->v);
                     bh_u.end();
-                    delete bh;
+                    dc_drop_sp_box<VariantBox>(bh);
                     return hr;
                 }
                 return S_OK;
@@ -2148,29 +2173,28 @@ public:
         {
             if (!tt_probe_out_ptr(pp)) return E_POINTER;
             AddRef();
-            tt::UnwindUndo self_u(this, [](void *p) { static_cast<SegmentObj *>(p)->Release(); });
-            auto *ep = new (std::nothrow) tt::ComBox<tt::IUnknown>();
-            if (!ep) { self_u.end(); Release(); return E_OUTOFMEMORY; }
-            tt::UnwindUndo ep_u(ep, [](void *p) { delete static_cast<tt::ComBox<tt::IUnknown> *>(p); });
+            tt::UnwindUndo self_u(this, [](void *p) { if (p && !tt_unwind_ending) static_cast<SegmentObj *>(p)->Release(); });
+            tt::ComBox<tt::IUnknown> tmp;
             pthread_mutex_lock(&mu_);
-            *ep = elem_;
+            tmp = elem_;
             pthread_mutex_unlock(&mu_);
             HRESULT hr = S_OK;
-            if (*ep) {
-                tt::IUnknown *u = ep->get();
-                if (!u || !tt_probe_com_slots(u, {1})) {
-                    hr = E_FAIL;
-                } else {
-                    { tt::AppCall app; u->AddRef(); }
-                    void *v = u;
-                    if (!tt_probe_poke_copy(pp, &v, sizeof(v))) {
-                        tt::com_release_safe(u);
-                        hr = E_POINTER;
+            {
+                tt::ComBoxPin<tt::IUnknown> ep(std::move(tmp));
+                if (ep) {
+                    tt::IUnknown *u = ep.get();
+                    if (!u || !tt_probe_com_slots(u, {1})) {
+                        hr = E_FAIL;
+                    } else {
+                        { tt::AppCall app; u->AddRef(); }
+                        void *v = u;
+                        if (!tt_probe_poke_copy(pp, &v, sizeof(v))) {
+                            tt::com_release_safe(u);
+                            hr = E_POINTER;
+                        }
                     }
                 }
             }
-            ep_u.end();
-            delete ep;
             self_u.end();
             Release();
             return hr;
@@ -2292,29 +2316,28 @@ public:
         {
             if (!tt_probe_out_ptr(pp)) return E_POINTER;
             AddRef();
-            tt::UnwindUndo self_u(this, [](void *p) { static_cast<SelectionServicesObj *>(p)->Release(); });
-            auto *lp = new (std::nothrow) tt::ComBox<tt::IUnknown>();
-            if (!lp) { self_u.end(); Release(); return E_OUTOFMEMORY; }
-            tt::UnwindUndo lp_u(lp, [](void *p) { delete static_cast<tt::ComBox<tt::IUnknown> *>(p); });
+            tt::UnwindUndo self_u(this, [](void *p) { if (p && !tt_unwind_ending) static_cast<SelectionServicesObj *>(p)->Release(); });
+            tt::ComBox<tt::IUnknown> tmp;
             pthread_mutex_lock(&mu_);
-            *lp = listener_;
+            tmp = listener_;
             pthread_mutex_unlock(&mu_);
             HRESULT hr = S_OK;
-            if (*lp) {
-                tt::IUnknown *u = lp->get();
-                if (!u || !tt_probe_com_slots(u, {1})) {
-                    hr = E_FAIL;
-                } else {
-                    { tt::AppCall app; u->AddRef(); }
-                    void *v = u;
-                    if (!tt_probe_poke_copy(pp, &v, sizeof(v))) {
-                        tt::com_release_safe(u);
-                        hr = E_POINTER;
+            {
+                tt::ComBoxPin<tt::IUnknown> lp(std::move(tmp));
+                if (lp) {
+                    tt::IUnknown *u = lp.get();
+                    if (!u || !tt_probe_com_slots(u, {1})) {
+                        hr = E_FAIL;
+                    } else {
+                        { tt::AppCall app; u->AddRef(); }
+                        void *v = u;
+                        if (!tt_probe_poke_copy(pp, &v, sizeof(v))) {
+                            tt::com_release_safe(u);
+                            hr = E_POINTER;
+                        }
                     }
                 }
             }
-            lp_u.end();
-            delete lp;
             self_u.end();
             Release();
             return hr;
@@ -2420,15 +2443,15 @@ public:
         auto hold_sp = [&](std::shared_ptr<tt::IUnknown> &sp) {
             if (!sp) return;
             if (auto *p = new (std::nothrow) std::shared_ptr<tt::IUnknown>(std::move(sp)))
-                refs.hold(p, [](void *x) { delete static_cast<std::shared_ptr<tt::IUnknown> *>(x); });
+                refs.hold(p, dc_drop_sp_box<tt::IUnknown>);
         };
         if (tree_) {
             if (auto *t = new (std::nothrow) std::shared_ptr<DomTree>(std::move(tree_)))
-                refs.hold(t, [](void *x) { delete static_cast<std::shared_ptr<DomTree> *>(x); });
+                refs.hold(t, dc_drop_sp_box<DomTree>);
         }
         if (!doc_expandos_.empty()) {
             if (auto *v = new (std::nothrow) std::vector<DocExpando>(std::move(doc_expandos_)))
-                refs.hold(v, [](void *x) { delete static_cast<std::vector<DocExpando> *>(x); });
+                refs.hold(v, dc_drop_vec_box<DocExpando>);
         }
         hold_sp(ui_handler_);
         hold_sp(browse_ctx_);
@@ -2468,9 +2491,12 @@ public:
 
     void clear_expandos() override
     {
-        std::vector<DocExpando> dropped;
+        tt::CallRefs refs;
+        auto *dropped = new (std::nothrow) std::vector<DocExpando>();
+        if (dropped) refs.hold(dropped, dc_drop_vec_box<DocExpando>);
+        std::vector<DocExpando> fb;
         pthread_mutex_lock(&mu_);
-        dropped.swap(doc_expandos_);
+        if (dropped) dropped->swap(doc_expandos_); else fb.swap(doc_expandos_);
         doc_expando_idx_.clear();
         doc_expando_ci_idx_.clear();
         doc_expando_deleted_ = 0;
@@ -2480,7 +2506,6 @@ public:
         named_dispids_.clear();
         named_dispid_idx_.clear();
         pthread_mutex_unlock(&mu_);
-        /* dropped releases VariantBox refs off-lock */
     }
 
     void fire_view_change() override
@@ -2493,10 +2518,10 @@ public:
         if (!sink || !tt_probe_com_iface(sink.get(), 5, true)) return;
         auto *sh = new (std::nothrow) std::shared_ptr<tt::IUnknown>(std::move(sink));
         if (!sh) return;
-        tt::UnwindUndo sh_u(sh, [](void *p) { delete static_cast<std::shared_ptr<tt::IUnknown> *>(p); });
+        tt::UnwindUndo sh_u(sh, dc_drop_sp_box<tt::IUnknown>);
         { tt::AppCall app; static_cast<IAdviseSink_dc *>(sh->get())->OnViewChange(1 /* DVASPECT_CONTENT */, -1); }
         sh_u.end();
-        delete sh;
+        dc_drop_sp_box<tt::IUnknown>(sh);
     }
 
     HRESULT activate_me() override

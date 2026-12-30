@@ -709,20 +709,15 @@ public:
             if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
             tt_VariantInit(res);
         }
-        auto *cb = new (std::nothrow) tt::ComBox<IDispatch>();
-        if (!cb) return E_OUTOFMEMORY;
-        tt::UnwindUndo cb_u(cb, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
+        tt::ComBox<IDispatch> tmp;
         {
             tt::ScopedLock l(mu_);
             auto it = handlers_.find(id);
-            if (it != handlers_.end()) *cb = it->second;
+            if (it != handlers_.end()) tmp = it->second;
         }
-        IDispatch *d = cb->get();
-        if (!d || !tt_probe_com_iface(d, 7, true)) {
-            cb_u.end();
-            delete cb;
-            return S_OK;
-        }
+        tt::ComBoxPin<IDispatch> cb(std::move(tmp));
+        IDispatch *d = cb.get();
+        if (!d || !tt_probe_com_iface(d, 7, true)) return S_OK;
 
         DISPPARAMS empty{};
         DISPPARAMS *use_dp = (dp && tt_mem_readable(dp, sizeof(DISPPARAMS))) ? dp : &empty;
@@ -732,8 +727,6 @@ public:
             tt::AppCall app;
             hr = d->Invoke(0, iid_null, lcid, 1 /* DISPATCH_METHOD */, use_dp, res, ei, arg_err);
         }
-        cb_u.end();
-        delete cb;
         return hr;
     }
 };
@@ -1177,6 +1170,15 @@ public:
 
 /* ================================================================== ActiveXHostImpl */
 
+template <typename T>
+static void ax_drop_sp_box(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    auto *sp = static_cast<std::shared_ptr<T> *>(p);
+    std::shared_ptr<T> local(std::move(*sp));
+    delete sp;
+}
+
 class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shared_from_this<ActiveXHostImpl> {
     /* Refcounted bundle of control COM interfaces so active callers holding a shared_ptr
      * never race with close() releasing COM pointers off-lock. */
@@ -1235,7 +1237,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         return new (std::nothrow) std::shared_ptr<AxComState>(snap_com());
     }
 
-    static void free_com_box(void *p) { delete static_cast<std::shared_ptr<AxComState> *>(p); }
+    static void free_com_box(void *p) { ax_drop_sp_box<AxComState>(p); }
 
     static void probe_disp_prop_on(IDispatch *d, DISPID id, LONG *out_i4 = nullptr)
     {
@@ -1258,7 +1260,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
     {
         auto *ch = new (std::nothrow) std::shared_ptr<AxComState>();
         if (!ch) return;
-        tt::UnwindUndo ch_u(ch, [](void *p) { delete static_cast<std::shared_ptr<AxComState> *>(p); });
+        tt::UnwindUndo ch_u(ch, free_com_box);
         IOleObject_ax *ole = nullptr;
         AxPluginSite *site = nullptr;
         tt::IUnknown *unk = nullptr;
@@ -1320,7 +1322,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
             { tt::AppCall app; ip->SetObjectRects(&pos, &pos); }
         }
         ch_u.end();
-        delete ch;
+        free_com_box(ch);
     }
 
     bool discover_event_interface()
@@ -1328,7 +1330,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         auto *ch = new (std::nothrow) std::shared_ptr<AxComState>();
         if (!ch) return false;
         tt::CallRefs refs;
-        refs.hold(ch, [](void *p) { delete static_cast<std::shared_ptr<AxComState> *>(p); });
+        refs.hold(ch, free_com_box);
         auto safe_rel = [](void *p) {
             tt::IUnknown *u = static_cast<tt::IUnknown *>(p);
             ax_safe_release(u);
@@ -1337,13 +1339,17 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         struct FdGuard { ::ITypeInfo *ti; ::FUNCDESC *fd; };
         auto rel_ta = [](void *p) {
             auto *g = static_cast<TaGuard *>(p);
-            if (g->ti && g->ta) { tt::AppCall app; g->ti->ReleaseTypeAttr(g->ta); }
+            ::ITypeInfo *ti = g->ti;
+            ::TYPEATTR *ta = g->ta;
             delete g;
+            if (!tt_unwind_ending && ti && ta) { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
         };
         auto rel_fd = [](void *p) {
             auto *g = static_cast<FdGuard *>(p);
-            if (g->ti && g->fd) { tt::AppCall app; g->ti->ReleaseFuncDesc(g->fd); }
+            ::ITypeInfo *ti = g->ti;
+            ::FUNCDESC *fd = g->fd;
             delete g;
+            if (!tt_unwind_ending && ti && fd) { tt::AppCall app; ti->ReleaseFuncDesc(fd); }
         };
 
         tt::IUnknown *unk = nullptr;
@@ -1519,7 +1525,7 @@ public:
     {
         auto *ch = new (std::nothrow) std::shared_ptr<AxComState>();
         if (!ch) return;
-        tt::UnwindUndo ch_u(ch, [](void *p) { delete static_cast<std::shared_ptr<AxComState> *>(p); });
+        tt::UnwindUndo ch_u(ch, free_com_box);
         IDispatch *d = nullptr;
         AxPluginSite *s = nullptr;
         {
@@ -1536,14 +1542,14 @@ public:
             if (s) s->set_ready_state(rs);
         }
         ch_u.end();
-        delete ch;
+        free_com_box(ch);
     }
 
     void query_inplace_window()
     {
         auto *ch = new (std::nothrow) std::shared_ptr<AxComState>();
         if (!ch) return;
-        tt::UnwindUndo ch_u(ch, [](void *p) { delete static_cast<std::shared_ptr<AxComState> *>(p); });
+        tt::UnwindUndo ch_u(ch, free_com_box);
         tt::IUnknown *u = nullptr;
         IOleInPlaceObject_ax *ip = nullptr;
         {
@@ -1576,7 +1582,7 @@ public:
             }
         }
         ch_u.end();
-        delete ch;
+        free_com_box(ch);
     }
 
     bool init(const GUID &clsid, const std::vector<ActiveXParam> &params, bool has_params, bool is_attached)
@@ -1584,8 +1590,8 @@ public:
         auto *ch = new (std::nothrow) std::shared_ptr<AxComState>(ax_make_shared_nothrow<AxComState>());
         if (!ch || !*ch) { delete ch; return false; }
         tt::CallRefs refs;
-        refs.hold(ch, [](void *p) { delete static_cast<std::shared_ptr<AxComState> *>(p); });
-        tt::UnwindUndo init_u(this, [](void *p) { static_cast<ActiveXHostImpl *>(p)->close(); });
+        refs.hold(ch, free_com_box);
+        tt::UnwindUndo init_u(this, [](void *p) { if (p && !tt_unwind_ending) static_cast<ActiveXHostImpl *>(p)->close(); });
         AxComState *cs = ch->get();
         {
             tt::ScopedLock l(mu_);
@@ -1909,36 +1915,45 @@ public:
         struct FwdHold {
             std::shared_ptr<AxComState> c;
             EXCEPINFO *local_ei = nullptr;
-            ~FwdHold()
+            static void drop(void *p)
             {
-                if (local_ei) {
-                    if (local_ei->bstrSource) tt_SysFreeString(local_ei->bstrSource);
-                    if (local_ei->bstrDescription) tt_SysFreeString(local_ei->bstrDescription);
-                    if (local_ei->bstrHelpFile) tt_SysFreeString(local_ei->bstrHelpFile);
-                    tt_heap_free(local_ei);
+                auto *h = static_cast<FwdHold *>(p);
+                if (!h || tt_unwind_ending) return;
+                tt::UnwindUndo retry(h, drop, false, true);
+                if (EXCEPINFO *e = h->local_ei) {
+                    h->local_ei = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    BSTR s = e->bstrSource, d = e->bstrDescription, hf = e->bstrHelpFile;
+                    tt_heap_free(e);
+                    if (s) tt_SysFreeString(s);
+                    if (d) tt_SysFreeString(d);
+                    if (hf) tt_SysFreeString(hf);
                 }
+                std::shared_ptr<AxComState> rel(std::move(h->c));
+                retry.end();
+                delete h;
             }
         };
         auto *fh = new (std::nothrow) FwdHold();
         if (!fh) return E_OUTOFMEMORY;
-        tt::UnwindUndo fh_u(fh, [](void *p) { delete static_cast<FwdHold *>(p); });
+        tt::UnwindUndo fh_u(fh, FwdHold::drop);
         DISPID inner = -1;
         IDispatch *disp = nullptr;
         IDispatchEx_ax *dispex = nullptr;
         {
             tt::ScopedLock l(mu_);
-            if (closed_ || !com_ || idx >= disp_map_.size()) { fh_u.end(); delete fh; return kDispEMember_ax; }
+            if (closed_ || !com_ || idx >= disp_map_.size()) { fh_u.end(); FwdHold::drop(fh); return kDispEMember_ax; }
             fh->c = com_;
             disp = fh->c->disp;
             dispex = fh->c->dispex;
             inner = disp_map_[idx];
         }
-        if (!disp || !tt_probe_com_iface(disp, 7, true)) { fh_u.end(); delete fh; return kDispEMember_ax; }
+        if (!disp || !tt_probe_com_iface(disp, 7, true)) { fh_u.end(); FwdHold::drop(fh); return kDispEMember_ax; }
         probe_disp_prop_on(disp, kDispidSecurityCtx);
         const bool caller_ei = (ei && tt_mem_writable(ei, sizeof(EXCEPINFO)));
         if (!caller_ei) {
             fh->local_ei = static_cast<EXCEPINFO *>(tt_heap_alloc(sizeof(EXCEPINFO), true));
-            if (!fh->local_ei) { fh_u.end(); delete fh; return E_OUTOFMEMORY; }
+            if (!fh->local_ei) { fh_u.end(); FwdHold::drop(fh); return E_OUTOFMEMORY; }
         }
         EXCEPINFO *use_ei = caller_ei ? ei : fh->local_ei;
         DISPPARAMS empty{};
@@ -1953,7 +1968,7 @@ public:
             hr = disp->Invoke(inner, iid_null, lcid, flags, use_dp, res, use_ei, nullptr);
         }
         fh_u.end();
-        delete fh;
+        FwdHold::drop(fh);
         return hr;
     }
 
@@ -1971,7 +1986,7 @@ public:
             }
         }
         ch_u.end();
-        delete ch;
+        free_com_box(ch);
     }
 
     void on_attached_to_doc() override
@@ -1981,7 +1996,7 @@ public:
         tt::UnwindUndo ch_u(ch, free_com_box);
         if (*ch && (*ch)->ole_obj) activate_in_place(false);
         ch_u.end();
-        delete ch;
+        free_com_box(ch);
     }
 
     HRESULT bind_event(const std::u16string &event_name, IDispatch *handler) override
@@ -2001,10 +2016,10 @@ public:
             ev_id = it->second;
             *sh = ev_sink_;
         }
-        tt::UnwindUndo sh_u(sh, [](void *p) { delete static_cast<std::shared_ptr<AxEventSink> *>(p); });
+        tt::UnwindUndo sh_u(sh, ax_drop_sp_box<AxEventSink>);
         (*sh)->set_handler(ev_id, handler);
         sh_u.end();
-        delete sh;
+        ax_drop_sp_box<AxEventSink>(sh);
         return S_OK;
     }
 
@@ -2013,6 +2028,28 @@ public:
         struct CloseHold {
             std::shared_ptr<AxComState> c;
             std::shared_ptr<AxEventSink> ev_sink;
+            static void drop(void *x)
+            {
+                auto *h = static_cast<CloseHold *>(x);
+                if (!h || tt_unwind_ending) return;
+                if (h->ev_sink || h->c) {
+                    tt::UnwindUndo retry(h, drop, false, true);
+                    if (h->ev_sink) {
+                        h->ev_sink->clear_handlers();
+                        auto es = std::move(h->ev_sink);
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        es.reset();
+                    }
+                    if (h->c) {
+                        auto cs = std::move(h->c);
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        if (cs->site) cs->site->detach();
+                        cs.reset();
+                    }
+                    retry.end();
+                }
+                delete h;
+            }
             ~CloseHold()
             {
                 if (ev_sink) ev_sink->clear_handlers();
@@ -2022,7 +2059,7 @@ public:
         auto *hold = new (std::nothrow) CloseHold();
         CloseHold fallback;
         CloseHold &h = hold ? *hold : fallback;
-        tt::UnwindUndo hold_u(hold, [](void *x) { delete static_cast<CloseHold *>(x); });
+        tt::UnwindUndo hold_u(hold, CloseHold::drop);
         tt::IUnknown *u = nullptr;
         IOleInPlaceObject_ax *ip = nullptr;
         IOleObject_ax *ole = nullptr;
@@ -2103,7 +2140,7 @@ public:
 
         if (s) s->detach();
         hold_u.end();
-        delete hold;
+        CloseHold::drop(hold);
     }
 };
 
@@ -2112,10 +2149,10 @@ void AxPluginSite::refresh_readystate_from_owner()
     auto *ow = new (std::nothrow) std::shared_ptr<ActiveXHostImpl>();
     if (!ow) return;
     { tt::ScopedLock l(mu_); *ow = owner_.lock(); }
-    tt::UnwindUndo ow_u(ow, [](void *p) { delete static_cast<std::shared_ptr<ActiveXHostImpl> *>(p); });
+    tt::UnwindUndo ow_u(ow, ax_drop_sp_box<ActiveXHostImpl>);
     if (*ow) (*ow)->refresh_readystate();
     ow_u.end();
-    delete ow;
+    ax_drop_sp_box<ActiveXHostImpl>(ow);
 }
 
 void AxPluginSite::query_owner_inplace_window()
@@ -2123,10 +2160,10 @@ void AxPluginSite::query_owner_inplace_window()
     auto *ow = new (std::nothrow) std::shared_ptr<ActiveXHostImpl>();
     if (!ow) return;
     { tt::ScopedLock l(mu_); *ow = owner_.lock(); }
-    tt::UnwindUndo ow_u(ow, [](void *p) { delete static_cast<std::shared_ptr<ActiveXHostImpl> *>(p); });
+    tt::UnwindUndo ow_u(ow, ax_drop_sp_box<ActiveXHostImpl>);
     if (*ow) (*ow)->query_inplace_window();
     ow_u.end();
-    delete ow;
+    ax_drop_sp_box<ActiveXHostImpl>(ow);
 }
 
 std::shared_ptr<IActiveXObjectHost> tt_mshtml_create_activex_host(
@@ -2142,11 +2179,11 @@ std::shared_ptr<IActiveXObjectHost> tt_mshtml_create_activex_host(
     if (!parse_clsid_attr(classid_str, &clsid)) return nullptr;
     auto *axh = new (std::nothrow) std::shared_ptr<ActiveXHostImpl>(ax_make_shared_nothrow<ActiveXHostImpl>(doc_host, width_px, height_px));
     if (!axh || !*axh) { delete axh; return nullptr; }
-    tt::UnwindUndo axh_u(axh, [](void *p) { delete static_cast<std::shared_ptr<ActiveXHostImpl> *>(p); });
+    tt::UnwindUndo axh_u(axh, ax_drop_sp_box<ActiveXHostImpl>);
     if (!(*axh)->init(clsid, params, has_params_section, is_attached)) {
         (*axh)->close();
         axh_u.end();
-        delete axh;
+        ax_drop_sp_box<ActiveXHostImpl>(axh);
         return nullptr;
     }
     axh_u.end();

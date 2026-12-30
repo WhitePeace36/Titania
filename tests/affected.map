@@ -23684,3 +23684,21 @@ src/comctl32.cpp                      ^test_h49_p1_uni3_istream_1440\b
 src/p2_web_mshtml_classes.cpp         ^test_h49_p1_uni3_istream_1440\b
 src/msxml.cpp                         ^test_h49_p1_uni3_istream_1440\b
 tests/test_h49_p1_uni3_istream_1440.c ^test_h49_p1_uni3_istream_1440\b
+src/security_objects.cpp              ^test_h45_p1_ktm_access_1440\b
+
+# test_h49_p1_com4_5_mshtml_1440: Bug Hunt 49 Wave 9 (H49-COM-03/04/05, H48-COM-07, H49-UNI-04)
+src/mf_dxva_ifaces.cpp                ^test_h49_p1_com4_5_mshtml_1440\b
+src/mfbuffer.cpp                      ^test_h49_p1_com4_5_mshtml_1440\b
+src/mshtml_activex.cpp                ^test_h49_p1_com4_5_mshtml_1440\b
+src/mshtml_doc.cpp                    ^test_h49_p1_com4_5_mshtml_1440\b
+src/mshtml_dom.cpp                    ^test_h49_p1_com4_5_mshtml_1440\b
+src/mshtml_events.cpp                 ^test_h49_p1_com4_5_mshtml_1440\b
+src/mshtml_location.cpp               ^test_h49_p1_com4_5_mshtml_1440\b
+src/mshtml_script.cpp                 ^test_h49_p1_com4_5_mshtml_1440\b
+src/mshtml_xhr.cpp                    ^test_h49_p1_com4_5_mshtml_1440\b
+src/p4_satellites.cpp                 ^test_h49_p1_com4_5_mshtml_1440\b
+src/oleaut32_ext.cpp                  ^test_h49_p1_com4_5_mshtml_1440\b
+src/coremessaging.cpp                 ^test_h49_p1_com4_5_mshtml_1440\b
+src/dwrite_fontset.cpp                ^test_h49_p1_com4_5_mshtml_1440\b
+src/shell32_ui.cpp                    ^test_h49_p1_com4_5_mshtml_1440\b
+tests/test_h49_p1_com4_5_mshtml_1440.c ^test_h49_p1_com4_5_mshtml_1440\b

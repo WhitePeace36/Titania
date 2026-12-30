@@ -1172,9 +1172,12 @@ class ShellFolderViewImpl final : public IShellView3, public IDropTarget_u32,
         void unpin()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                auto pvc = TT_BUILTIN_FN("ole32", PropVariantClear, HRESULT, PROPVARIANT *);
-                if (pvc) pvc(&val);
+                PROPVARIANT v = val;
                 delete this;
+                if (!tt_unwind_ending) {
+                    auto pvc = TT_BUILTIN_FN("ole32", PropVariantClear, HRESULT, PROPVARIANT *);
+                    if (pvc) pvc(&v);
+                }
             }
         }
     };
@@ -1183,7 +1186,7 @@ class ShellFolderViewImpl final : public IShellView3, public IDropTarget_u32,
         ShellFolderViewImpl *s;
         tt::UnwindUndo undo;
         __attribute__((always_inline)) explicit SelfPin(ShellFolderViewImpl *p)
-            : s(pin_add(p)), undo(s, [](void *x) { static_cast<ShellFolderViewImpl *>(x)->Release(); }) {}
+            : s(pin_add(p)), undo(s, [](void *x) { if (x && !tt_unwind_ending) static_cast<ShellFolderViewImpl *>(x)->Release(); }) {}
         __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
     };
     struct ViewPropEntry {
@@ -1315,12 +1318,38 @@ public:
     }
     ~ShellFolderViewImpl()
     {
-        for (auto &vp : view_props_) if (vp.box) vp.box->unpin();
-        view_props_.clear();
-        if (view_dual_) { view_dual_->release(); view_dual_ = nullptr; }
         pthread_mutex_destroy(&view_mtx_);
-        tt::com_release_safe(cb_);
-        tt::com_release_safe(psf_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *v = static_cast<ShellFolderViewImpl *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending && (!v->view_props_.empty() || v->view_dual_ || v->cb_ || v->psf_)) {
+            tt::UnwindUndo retry(v, destroy, false, true);
+            while (!v->view_props_.empty()) {
+                PropBox *b = v->view_props_.back().box;
+                v->view_props_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->unpin();
+            }
+            if (tt::ComBoxNode<tt::IUnknown> *d = v->view_dual_) {
+                v->view_dual_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                d->release();
+            }
+            if (tt::IUnknown *cb = v->cb_) {
+                v->cb_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(cb);
+            }
+            if (tt::IUnknown *psf = v->psf_) {
+                v->psf_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(psf);
+            }
+            retry.end();
+        }
+        delete v;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1356,7 +1385,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) destroy(this);
         return (ULONG)r;
     }
 

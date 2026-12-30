@@ -690,10 +690,9 @@ static void deliver_mshtml_timer(HWND hwnd, LONG id)
         if (is_interval) tt_mshtml_window_clear_timer(id);
         return;
     }
-    tt::UnwindUndo host_u(host, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
-    auto *cb_box = new (std::nothrow) tt::ComBox<IDispatch>(std::move(cb));
-    tt::UnwindUndo cb_u(cb_box, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
-    IDispatch *d = cb_box ? cb_box->get() : nullptr;
+    tt::UnwindUndo host_u(host, [](void *p) { if (p && !tt_unwind_ending) static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
+    tt::ComBoxPin<IDispatch> cb_pin(std::move(cb));
+    IDispatch *d = cb_pin.get();
     if (d && tt_probe_com_slots(d, {6})) {
         DISPPARAMS dp{};
         VARIANT res{};
@@ -706,8 +705,7 @@ static void deliver_mshtml_timer(HWND hwnd, LONG id)
     } else if (!code.empty()) {
         host->host_exec_script(code, lang, nullptr, false);
     }
-    cb_u.end();
-    delete cb_box;
+    cb_pin.reset();
     host_u.end();
     host->host_release_inner();
 }
@@ -1295,20 +1293,15 @@ static HRESULT get_handler_var(pthread_mutex_t &mu, const tt::ComBox<IDispatch> 
 {
     if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
     tt_VariantInit(p);
-    auto *sh = new (std::nothrow) tt::ComBox<IDispatch>();
-    if (!sh) return E_OUTOFMEMORY;
-    tt::UnwindUndo sh_u(sh, [](void *q) { delete static_cast<tt::ComBox<IDispatch> *>(q); });
-    { tt::ScopedLock l(mu); *sh = slot; }
-    IDispatch *d = sh->get();
+    tt::ComBox<IDispatch> tmp;
+    { tt::ScopedLock l(mu); tmp = slot; }
+    tt::ComBoxPin<IDispatch> sh(std::move(tmp));
+    IDispatch *d = sh.get();
     if (!d) {
-        sh_u.end();
-        delete sh;
         p->vt = VT_NULL;
         return S_OK;
     }
     if (!tt::com_addref_safe(d)) {
-        sh_u.end();
-        delete sh;
         VARIANT out{};
         tt_VariantInit(&out);
         out.vt = VT_NULL;
@@ -1320,12 +1313,8 @@ static HRESULT get_handler_var(pthread_mutex_t &mu, const tt::ComBox<IDispatch> 
     out.pdispVal = d;
     if (!tt_poke_copy(p, &out, sizeof(out))) {
         tt::com_release_safe(d);
-        sh_u.end();
-        delete sh;
         return E_POINTER;
     }
-    sh_u.end();
-    delete sh;
     return S_OK;
 }
 
@@ -1499,13 +1488,10 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
 
     void fire_readystatechange_now()
     {
-        auto *hb = new (std::nothrow) tt::ComBox<IDispatch>();
-        if (!hb) return;
-        { tt::ScopedLock l(mu_); *hb = onreadystatechange_; }
-        tt::UnwindUndo hu(hb, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
-        if (hb->get()) invoke_mshtml_event_handler(hb->get(), static_cast<IDispatch *>(this));
-        hu.end();
-        delete hb;
+        tt::ComBox<IDispatch> tmp;
+        { tt::ScopedLock l(mu_); tmp = onreadystatechange_; }
+        tt::ComBoxPin<IDispatch> hb(std::move(tmp));
+        if (hb.get()) invoke_mshtml_event_handler(hb.get(), static_cast<IDispatch *>(this));
     }
 
     void apply_headers_locked(HttpHeaderSnap &snap)
@@ -1647,21 +1633,19 @@ public:
             return;
         }
         if (wp == 2) {
-            auto *hh = new (std::nothrow) tt::ComBox<IDispatch>();
-            if (hh) {
-                tt::UnwindUndo hh_u(hh, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
-                bool fire = false;
-                {
-                    tt::ScopedLock l(mu_);
-                    if (pending_timeout_) {
-                        pending_timeout_ = false;
-                        *hh = ontimeout_;
-                        fire = true;
-                    }
+            tt::ComBox<IDispatch> tmp;
+            bool fire = false;
+            {
+                tt::ScopedLock l(mu_);
+                if (pending_timeout_) {
+                    pending_timeout_ = false;
+                    tmp = ontimeout_;
+                    fire = true;
                 }
-                if (fire && hh->get()) invoke_mshtml_event_handler(hh->get(), static_cast<IDispatch *>(this));
-                hh_u.end();
-                delete hh;
+            }
+            {
+                tt::ComBoxPin<IDispatch> hh(std::move(tmp));
+                if (fire && hh.get()) invoke_mshtml_event_handler(hh.get(), static_cast<IDispatch *>(this));
             }
             self_u.end();
             Release();
@@ -1705,11 +1689,8 @@ public:
         if (r == 0) {
             tt::CallRefs refs;
             auto hold_box = [&](tt::ComBox<IDispatch> &box) {
-                if (!box) return;
-                if (auto *b = new (std::nothrow) tt::ComBox<IDispatch>()) {
-                    b->swap(box);
-                    refs.hold(b, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
-                }
+                if (auto *n = box.detach())
+                    refs.hold(n, [](void *p) { if (!tt_unwind_ending) static_cast<tt::ComBoxNode<IDispatch> *>(p)->release(); });
             };
             if (IMshtmlDocumentHost *h = host_) {
                 host_ = nullptr;
@@ -2689,23 +2670,21 @@ public:
                 if (sniffed && ctmf) ctmf(sniffed);
             }
         }
-        tt::UnwindUndo self_u(this, [](void *p) { static_cast<HtmlXdrObj *>(p)->Release(); });
-        auto *hh = new (std::nothrow) tt::ComBox<IDispatch>();
-        if (hh) {
-            tt::UnwindUndo hh_u(hh, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
+        tt::UnwindUndo self_u(this, [](void *p) { if (p && !tt_unwind_ending) static_cast<HtmlXdrObj *>(p)->Release(); });
+        {
+            tt::ComBox<IDispatch> tmp;
             bool still_live = false;
             {
                 tt::ScopedLock l(mu_);
                 still_live = (gen_ == ev_gen);
                 if (still_live) {
-                    if (ev_outcome == XDR_MSG_LOAD) *hh = onload_;
-                    else if (ev_outcome == XDR_MSG_TIMEOUT) *hh = ontimeout_;
-                    else *hh = onerror_;
+                    if (ev_outcome == XDR_MSG_LOAD) tmp = onload_;
+                    else if (ev_outcome == XDR_MSG_TIMEOUT) tmp = ontimeout_;
+                    else tmp = onerror_;
                 }
             }
-            if (still_live && hh->get()) invoke_mshtml_event_handler(hh->get(), static_cast<IDispatch *>(this));
-            hh_u.end();
-            delete hh;
+            tt::ComBoxPin<IDispatch> hh(std::move(tmp));
+            if (still_live && hh.get()) invoke_mshtml_event_handler(hh.get(), static_cast<IDispatch *>(this));
         }
         self_u.end();
         Release();
@@ -2731,11 +2710,8 @@ public:
         if (r == 0) {
             tt::CallRefs refs;
             auto hold_box = [&](tt::ComBox<IDispatch> &box) {
-                if (!box) return;
-                if (auto *b = new (std::nothrow) tt::ComBox<IDispatch>()) {
-                    b->swap(box);
-                    refs.hold(b, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
-                }
+                if (auto *n = box.detach())
+                    refs.hold(n, [](void *p) { if (!tt_unwind_ending) static_cast<tt::ComBoxNode<IDispatch> *>(p)->release(); });
             };
             if (IMshtmlDocumentHost *h = host_) {
                 host_ = nullptr;
