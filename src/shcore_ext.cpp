@@ -1205,33 +1205,23 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         pthread_mutex_destroy(&mu);
     }
 
-    template <class C>
-    static bool hash_oom_ok(const C &c, size_t count = 1u) noexcept
-    {
-        size_t need = 0, next_sz = 0;
-        if (!tt::checked_mul(count, sizeof(typename C::value_type) + 64u, &need) ||
-            !tt::checked_add(c.size(), count, &next_sz))
-            return false;
-        if (next_sz >= c.bucket_count()) {
-            size_t bc = c.bucket_count() >= (size_t)16u ? c.bucket_count() : (size_t)16u;
-            if (bc < next_sz) bc = next_sz;
-            size_t rehash = 0;
-            if (!tt::checked_mul(bc, (size_t)3u * sizeof(void *), &rehash) ||
-                !tt::checked_add(need, rehash, &need))
-                return false;
-        }
-        return tt::try_alloc_probe(need);
-    }
-
     bool publish()
     {
         tt::ScopedLock g(g_ras_mu);
         auto &m = ras_live_map();
-        if (!hash_oom_ok(m, 4u)) return false;
-        m.emplace(static_cast<const void *>(static_cast<IRandomAccessStream_ *>(this)), this);
-        m.emplace(static_cast<const void *>(static_cast<IInputStream_ *>(&input)), this);
-        m.emplace(static_cast<const void *>(static_cast<IOutputStream_ *>(&output)), this);
-        m.emplace(static_cast<const void *>(static_cast<IClosable_ *>(&closable)), this);
+        const void *keys[4] = {
+            static_cast<const void *>(static_cast<IRandomAccessStream_ *>(this)),
+            static_cast<const void *>(static_cast<IInputStream_ *>(&input)),
+            static_cast<const void *>(static_cast<IOutputStream_ *>(&output)),
+            static_cast<const void *>(static_cast<IClosable_ *>(&closable)),
+        };
+        for (size_t i = 0; i < 4; ++i) {
+            if (!tt::try_hash_insert_probe(m)) {
+                while (i--) m.erase(keys[i]);
+                return false;
+            }
+            m.emplace(keys[i], this);
+        }
         return true;
     }
     void unpublish()
@@ -2253,7 +2243,7 @@ static WINAPI HRESULT tt_RegisterScaleChangeEvent(HANDLE hEvent, DWORD_PTR *pdwC
     {
         auto &r = scale_reg();
         tt::ScopedLock g(r.mu);
-        if (RandomAccessStreamObj::hash_oom_ok(r.events)) {
+        if (tt::try_hash_insert_probe(r.events)) {
             cookie = (DWORD_PTR)(r.next_ev_cookie++);
             if (!cookie) cookie = (DWORD_PTR)(r.next_ev_cookie++);
             r.events.emplace((uintptr_t)cookie, ScaleEventEntry{ dup });
@@ -2307,7 +2297,7 @@ static WINAPI HRESULT tt_RegisterScaleChangeNotifications(int displayDevice, HWN
     {
         auto &r = scale_reg();
         tt::ScopedLock g(r.mu);
-        if (!RandomAccessStreamObj::hash_oom_ok(r.wnds)) return E_OUTOFMEMORY;
+        if (!tt::try_hash_insert_probe(r.wnds)) return E_OUTOFMEMORY;
         cookie = r.next_wnd_cookie++;
         if (!cookie) cookie = r.next_wnd_cookie++;
         r.wnds.emplace(cookie, ScaleWndEntry{ displayDevice, hwndNotify, uMsgNotify });
@@ -2442,7 +2432,7 @@ static WINAPI void tt_RecordFeatureUsage(uint32_t feature_id, uint32_t kind, uin
     if (it != fs.usage.end()) {
         it->second.total_count += (addend ? addend : 1u);
         it->second.last_kind = kind;
-    } else if (fs.usage.size() < 4096 && RandomAccessStreamObj::hash_oom_ok(fs.usage)) {
+    } else if (fs.usage.size() < 4096 && tt::try_hash_insert_probe(fs.usage)) {
         auto &rec = fs.usage[feature_id];
         rec.total_count += (addend ? addend : 1u);
         rec.last_kind = kind;
@@ -2459,7 +2449,7 @@ static WINAPI void tt_SubscribeFeatureStateChangeNotification(HANDLE *subscripti
     {
         auto &fs = feature_state();
         tt::ScopedLock g(fs.mu);
-        if (RandomAccessStreamObj::hash_oom_ok(fs.subs)) {
+        if (tt::try_hash_insert_probe(fs.subs)) {
             fs.subs.emplace((uintptr_t)sub, sub);
             inserted = true;
         }
@@ -2519,7 +2509,7 @@ static WINAPI void tt_RecordFeatureError(uint32_t feature_id, const void *error_
     auto it = fs.usage.find(feature_id);
     if (it != fs.usage.end())
         it->second.error_count++;
-    else if (fs.usage.size() < 4096 && RandomAccessStreamObj::hash_oom_ok(fs.usage))
+    else if (fs.usage.size() < 4096 && tt::try_hash_insert_probe(fs.usage))
         fs.usage[feature_id].error_count++;
 }
 

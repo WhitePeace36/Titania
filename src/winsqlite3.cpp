@@ -834,18 +834,6 @@ struct AutoExtOpenGuard {
     AutoExtOpenGuard &operator=(const AutoExtOpenGuard &) = delete;
 };
 
-template <class C>
-static bool sq_hash_insert_ok(const C &c)
-{
-    size_t b = c.bucket_count();
-    if (b < 16u) b = 16u;
-    size_t rehash = 0, need = 0;
-    if (!tt::checked_mul(b, (size_t)(3u * sizeof(void *)), &rehash) ||
-        !tt::checked_add(rehash, sizeof(typename C::value_type) + 64u, &need))
-        return false;
-    return tt::try_alloc_probe(need);
-}
-
 #ifndef __x86_64__
 /* Mirror host .rodata/.so strings (>= 2 GiB on non-LAA i386) into cached < 2 GiB guest-heap copies */
 static pthread_mutex_t g_sq_str_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -872,7 +860,7 @@ static const char *sq_guest_cstr(const char *s)
     if (g_sq_cstr_cache) {
         auto it = g_sq_cstr_cache->find(s);
         if (it != g_sq_cstr_cache->end()) it->second = g;
-        else if (sq_hash_insert_ok(*g_sq_cstr_cache)) (*g_sq_cstr_cache)[s] = g;
+        else if (tt::try_hash_insert_probe(*g_sq_cstr_cache)) (*g_sq_cstr_cache)[s] = g;
     }
     return g;
 }
@@ -898,7 +886,7 @@ static const char *sq_guest_cstr_n(const char *s, size_t len)
     if (g_sq_slice_cache) {
         auto it = g_sq_slice_cache->find(key);
         if (it != g_sq_slice_cache->end()) it->second = g;
-        else if (sq_hash_insert_ok(*g_sq_slice_cache)) (*g_sq_slice_cache)[key] = g;
+        else if (tt::try_hash_insert_probe(*g_sq_slice_cache)) (*g_sq_slice_cache)[key] = g;
     }
     return g;
 }
@@ -925,7 +913,7 @@ static const void *sq_guest_wstr(const void *s)
     if (g_sq_wstr_cache) {
         auto it = g_sq_wstr_cache->find(s);
         if (it != g_sq_wstr_cache->end()) it->second = g;
-        else if (sq_hash_insert_ok(*g_sq_wstr_cache)) (*g_sq_wstr_cache)[s] = g;
+        else if (tt::try_hash_insert_probe(*g_sq_wstr_cache)) (*g_sq_wstr_cache)[s] = g;
     }
     return g;
 }
@@ -1082,9 +1070,13 @@ static int resolve_destructor(GuestDestructor xDel, HostDestructor &out_hd)
         out_hd = it->second;
         return SQLITE_OK_;
     }
-    if (!sq_hash_insert_ok(g_dtor_map) || !sq_hash_insert_ok(g_dtor_tramp_set)) return SQLITE_NOMEM_;
     void *tramp = g_dtor_pool.alloc(reinterpret_cast<void *>(&sysv_dtor_dispatch), reinterpret_cast<void *>(xDel), 1);
     if (!tramp) return SQLITE_NOMEM_;
+    size_t need = 0;
+    if (!tt::hash_insert_probe_bytes(g_dtor_map, &need) || !tt::try_hash_insert_probe(g_dtor_tramp_set, need)) {
+        g_dtor_pool.release(tramp);
+        return SQLITE_NOMEM_;
+    }
     auto hd = reinterpret_cast<HostDestructor>(tramp);
     g_dtor_map.emplace(xDel, hd);
     g_dtor_tramp_set.insert(hd);
@@ -1604,9 +1596,12 @@ static HostShadowNameCb alloc_shadow_tramp(GuestShadowNameCb fn)
     tt::ScopedLock lk(g_shadow_mutex);
     auto it = g_shadow_map.find(fn);
     if (it != g_shadow_map.end()) return it->second;
-    if (!sq_hash_insert_ok(g_shadow_map)) return nullptr;
     void *tramp = g_shadow_pool.alloc(reinterpret_cast<void *>(&sysv_shadow_dispatch), reinterpret_cast<void *>(fn), 1);
     if (!tramp) return nullptr;
+    if (!tt::try_hash_insert_probe(g_shadow_map)) {
+        g_shadow_pool.release(tramp);
+        return nullptr;
+    }
     auto hs = reinterpret_cast<HostShadowNameCb>(tramp);
     g_shadow_map.emplace(fn, hs);
     __atomic_add_fetch(&g_tramp_live, 1u, __ATOMIC_RELEASE);
@@ -2361,9 +2356,12 @@ static WINAPI int tt_sqlite3_auto_extension(void (WINAPI *xEntryPoint)(void))
         if (__atomic_load_n(&g_auto_ext_open_inflight, __ATOMIC_SEQ_CST) == 0)
             g_auto_ext_pool.drain_retired();
         if (g_auto_ext_map.find(fn) != g_auto_ext_map.end()) return SQLITE_OK_;
-        if (!sq_hash_insert_ok(g_auto_ext_map)) return SQLITE_NOMEM_;
         void *raw = g_auto_ext_pool.alloc(reinterpret_cast<void *>(&sysv_auto_ext_dispatch), reinterpret_cast<void *>(fn), 3);
         if (!raw) return SQLITE_NOMEM_;
+        if (!tt::try_hash_insert_probe(g_auto_ext_map)) {
+            g_auto_ext_pool.release(raw);
+            return SQLITE_NOMEM_;
+        }
         tramp = reinterpret_cast<HostAutoExtEntry>(raw);
         g_auto_ext_map.emplace(fn, tramp);
         __atomic_add_fetch(&g_tramp_live, 1u, __ATOMIC_RELEASE);

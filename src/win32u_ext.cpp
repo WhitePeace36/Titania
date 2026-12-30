@@ -587,21 +587,6 @@ static WINAPI HANDLE tt_NtGdiAddFontMemResourceEx(void *ptr, DWORD size, void *d
 
 static constexpr ULONG W32_MAX_FONT_PATH_CHARS = 65536u;
 
-template <typename Map>
-static bool w32_map_insert_oom_ok(const Map &m)
-{
-    size_t need = sizeof(typename Map::value_type) + 64u;
-    size_t next_sz = 0;
-    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= m.bucket_count()) {
-        size_t nb = std::max<size_t>(m.bucket_count(), (size_t)16u);
-        size_t bbytes = 0;
-        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 static WINAPI INT tt_NtGdiAddFontResourceW(const WCHAR *str, ULONG size, ULONG files, DWORD flags, DWORD tid, void *dv)
 {
     (void)files; (void)tid;
@@ -756,7 +741,7 @@ static WINAPI HANDLE tt_NtGdiCreateDIBBrush(const void *data, UINT coloruse, UIN
     if (h) {
         bool stored = false;
         pthread_mutex_lock(&w32_state_lock);
-        if (w32_dib_brushes.find((uintptr_t)h) != w32_dib_brushes.end() || w32_map_insert_oom_ok(w32_dib_brushes)) {
+        if (w32_dib_brushes.find((uintptr_t)h) != w32_dib_brushes.end() || tt::try_hash_insert_probe(w32_dib_brushes)) {
             w32_dib_brushes[(uintptr_t)h] = std::move(bi);
             __atomic_store_n(&w32_dib_brush_count, w32_dib_brushes.size(), __ATOMIC_RELEASE);
             stored = true;

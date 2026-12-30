@@ -1603,17 +1603,8 @@ bool embed_message(channel *c, const tt_xp_msg &m)
             auto it = e->subs.find(n.id);
             if (it != e->subs.end()) {
                 it->second = n;
-            } else {
-                size_t next_sz = 0, bc = e->subs.bucket_count();
-                size_t probe_bytes = sizeof(decltype(e->subs)::value_type) + 64u;
-                bool ok = !__builtin_add_overflow(e->subs.size(), (size_t)1u, &next_sz);
-                if (ok && (bc == 0 || next_sz >= bc)) {
-                    size_t base = bc >= 16u ? bc : 16u;
-                    size_t bbytes = 0;
-                    ok = !__builtin_mul_overflow(base, (size_t)3u * sizeof(void *), &bbytes) &&
-                         !__builtin_add_overflow(probe_bytes, bbytes, &probe_bytes);
-                }
-                if (ok && tt::try_alloc_probe(probe_bytes)) e->subs.emplace(n.id, n);
+            } else if (tt::try_hash_insert_probe(e->subs)) {
+                e->subs.emplace(n.id, n);
             }
         }
         std::vector<embed *> inner;

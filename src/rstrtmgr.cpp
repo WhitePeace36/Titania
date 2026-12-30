@@ -16,6 +16,7 @@
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/win_id.h"
 #include "proclist.h"
@@ -169,22 +170,6 @@ static bool ascii_lower_u16(const std::u16string &src, std::u16string &out)
     if (!tt::try_str_reset_resize(out, src.size())) return false;
     for (size_t i = 0; i < src.size(); i++) out[i] = (char16_t)wascii_lower((WCHAR)src[i]);
     return true;
-}
-
-template <typename Set>
-static bool rm_set_insert_oom_ok(const Set &s, size_t extra = 0)
-{
-    size_t need = sizeof(typename Set::value_type) + 64u;
-    if (!tt::checked_add(need, extra, &need)) return false;
-    size_t next_sz = 0;
-    if (!tt::checked_add(s.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= s.bucket_count()) {
-        size_t nb = std::max<size_t>(s.bucket_count(), (size_t)16u);
-        size_t bbytes = 0;
-        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
 }
 
 static bool read_guest_wstr(const WCHAR *p, std::u16string &out, DWORD *err)
@@ -853,7 +838,7 @@ static WINAPI DWORD tt_RmRegisterResources(DWORD dwSessionHandle,
         if (sess->file_keys.find(key) != sess->file_keys.end()) continue;
         size_t extra = 0;
         if (!tt::checked_mul(key.size() + 1u, sizeof(char16_t), &extra) ||
-            !rm_set_insert_oom_ok(sess->file_keys, extra))
+            !tt::try_hash_insert_probe(sess->file_keys, extra))
             return RM_ERR_NOT_ENOUGH_MEMORY;
         sess->file_keys.insert(std::move(key));
         sess->files.push_back(std::move(rf));
@@ -861,7 +846,7 @@ static WINAPI DWORD tt_RmRegisterResources(DWORD dwSessionHandle,
     for (const auto &rp : new_procs) {
         RmProcKey pk{ rp.dwProcessId, ft_to_u64(rp.ProcessStartTime) };
         if (sess->proc_keys.find(pk) != sess->proc_keys.end()) continue;
-        if (!rm_set_insert_oom_ok(sess->proc_keys)) return RM_ERR_NOT_ENOUGH_MEMORY;
+        if (!tt::try_hash_insert_probe(sess->proc_keys)) return RM_ERR_NOT_ENOUGH_MEMORY;
         sess->proc_keys.insert(pk);
         sess->processes.push_back(rp);
     }
@@ -870,7 +855,7 @@ static WINAPI DWORD tt_RmRegisterResources(DWORD dwSessionHandle,
         if (sess->svc_keys.find(key) != sess->svc_keys.end()) continue;
         size_t extra = 0;
         if (!tt::checked_mul(key.size() + 1u, sizeof(char16_t), &extra) ||
-            !rm_set_insert_oom_ok(sess->svc_keys, extra))
+            !tt::try_hash_insert_probe(sess->svc_keys, extra))
             return RM_ERR_NOT_ENOUGH_MEMORY;
         sess->svc_keys.insert(std::move(key));
         sess->services.push_back(std::move(sn));

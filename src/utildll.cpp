@@ -527,12 +527,7 @@ static WINAPI void tt_CachedGetUserFromSid(const void *pSid, WCHAR *pUserName, U
                             }
                         }
                     } else {
-                        size_t bc = g_sid_user_cache.bucket_count();
-                        size_t next_b = (g_sid_user_cache.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
-                        size_t rehash_b = 0, need = 0;
-                        if (tt::checked_mul(next_b, 3u * sizeof(void *), &rehash_b) &&
-                            tt::checked_add(rehash_b, sizeof(decltype(g_sid_user_cache)::value_type) + sizeof(std::string) + 128u, &need) &&
-                            tt::try_alloc_probe(need)) {
+                        if (tt::try_hash_insert_probe(g_sid_user_cache, sizeof(std::string) + 64u)) {
                             g_sid_user_lru.push_back(std::move(lru_key));
                             g_sid_user_cache.emplace(std::move(map_key), std::make_pair(std::move(map_user), std::prev(g_sid_user_lru.end())));
                         }

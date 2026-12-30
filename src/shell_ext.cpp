@@ -59,40 +59,6 @@ template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("ke
 #define E_NOTIMPL_ ((HRESULT)0x80004001)
 #define E_INVALIDARG_ ((HRESULT)0x80070057)
 
-template <class M> static inline bool shell_map_probe_bytes(const M &m, size_t extra, size_t *out)
-{
-    size_t node_bytes = sizeof(typename M::value_type) + 3u * sizeof(void *);
-    size_t probe = 0;
-    if (!tt::checked_mul(extra, node_bytes, &probe)) return false;
-    size_t bc = m.bucket_count();
-    size_t need = 0;
-    if (!tt::checked_add(m.size(), extra, &need)) return false;
-    if (bc == 0 || need >= bc) {
-        size_t nb = bc >= 16u ? bc : 16u;
-        while (nb <= need) {
-            if (nb > SIZE_MAX / 2u) return false;
-            nb *= 2u;
-        }
-        size_t rehash = 0;
-        if (!tt::checked_mul(nb, 2u * sizeof(void *), &rehash) || !tt::checked_add(probe, rehash, &probe))
-            return false;
-    }
-    *out = probe;
-    return true;
-}
-template <class M> static inline bool shell_map_ready(const M &m, size_t extra = 1)
-{
-    size_t bytes = 0;
-    return shell_map_probe_bytes(m, extra, &bytes) && tt::try_alloc_probe(bytes);
-}
-template <class M1, class M2> static inline bool shell_maps_ready(const M1 &m1, const M2 &m2, size_t extra1 = 1, size_t extra2 = 1)
-{
-    size_t b1 = 0, b2 = 0, tot = 0;
-    return shell_map_probe_bytes(m1, extra1, &b1) &&
-           shell_map_probe_bytes(m2, extra2, &b2) &&
-           tt::checked_add(b1, b2, &tot) &&
-           tt::try_alloc_probe(tot);
-}
 #define E_HANDLE_ ((HRESULT)0x80070006)
 
 /* ------------------------------------------------------------------ ShellExecute */
@@ -1820,9 +1786,10 @@ static WINAPI ULONG tt_SHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg
     HWND rh = reg.hwnd;
     auto hit = shcn_by_hwnd.find(rh);
     if (hit == shcn_by_hwnd.end()) {
-        if (!shell_maps_ready(shcn_by_hwnd, shcn_id_hwnd)) return 0;
+        size_t need = 0;
+        if (!tt::hash_insert_probe_bytes(shcn_by_hwnd, &need) || !tt::try_hash_insert_probe(shcn_id_hwnd, need)) return 0;
     } else {
-        if (!tt::try_vec_grow(hit->second, hit->second.size() + 1) || !shell_map_ready(shcn_id_hwnd)) return 0;
+        if (!tt::try_vec_grow(hit->second, hit->second.size() + 1) || !tt::try_hash_insert_probe(shcn_id_hwnd)) return 0;
     }
     if (!shcn_next_id) shcn_next_id = 1;
     reg.id = shcn_next_id++;
@@ -2165,7 +2132,7 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
                     it->second = { h, w, thread, new_box };
                     new_box = nullptr;
                 }
-            } else if (!shell_map_ready(win_prop_stores)) {
+            } else if (!tt::try_hash_insert_probe(win_prop_stores)) {
                 oom = true;
             } else {
                 win_prop_stores.emplace(h, win_prop_entry{ h, w, thread, new_box });
@@ -3318,7 +3285,7 @@ HANDLE ux_open_theme(HWND h, LPCWSTR classes, DWORD flags, UINT dpi)
         tt::ScopedLock l(ux_theme_lock);
         bool need_win_slot = (w != nullptr && ux_win_themes.find(h) == ux_win_themes.end());
         if (!tt::try_vec_grow(ux_live_themes, ux_live_themes.size() + 1) ||
-            (need_win_slot && !shell_map_ready(ux_win_themes))) {
+            (need_win_slot && !tt::try_hash_insert_probe(ux_win_themes))) {
             l.unlock();
             delete t;
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -4068,7 +4035,7 @@ static WINAPI HRESULT tt_SetWindowTheme(HWND h, LPCWSTR app, LPCWSTR id)
         else {
             auto it = ux_subapp_wins.find(h);
             if (it != ux_subapp_wins.end()) it->second = { h, w, disable, has_subapp };
-            else if (!shell_map_ready(ux_subapp_wins)) return E_OUTOFMEMORY;
+            else if (!tt::try_hash_insert_probe(ux_subapp_wins)) return E_OUTOFMEMORY;
             else ux_subapp_wins.emplace(h, ux_win_subapp{ h, w, disable, has_subapp });
         }
         ux_sync_hwnd_count_locked();
@@ -4595,7 +4562,8 @@ static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *r
         tt::ScopedLock l(anim_lock);
         auto hit = anim_by_hwnd.find(w);
         if (hit == anim_by_hwnd.end()) {
-            if (!shell_maps_ready(anim_by_hwnd, anim_to_hwnd)) {
+            size_t need = 0;
+            if (!tt::hash_insert_probe_bytes(anim_by_hwnd, &need) || !tt::try_hash_insert_probe(anim_to_hwnd, need)) {
                 oom = true;
             } else {
                 fresh.push_back(a);
@@ -4603,7 +4571,7 @@ static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *r
                 anim_to_hwnd[a] = w;
                 __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
             }
-        } else if (!tt::try_vec_grow(hit->second, hit->second.size() + 1) || !shell_map_ready(anim_to_hwnd)) {
+        } else if (!tt::try_vec_grow(hit->second, hit->second.size() + 1) || !tt::try_hash_insert_probe(anim_to_hwnd)) {
             oom = true;
         } else {
             hit->second.push_back(a);
@@ -5021,7 +4989,7 @@ static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f)
             it = ux_dlg_textures.end();
         }
         if (it == ux_dlg_textures.end()) {
-            if (!shell_map_ready(ux_dlg_textures)) {
+            if (!tt::try_hash_insert_probe(ux_dlg_textures)) {
                 oom = true;
             } else {
                 it = ux_dlg_textures.emplace(w, ux_dlg_tex{ w, win, 0, false, 0, nullptr, nullptr }).first;
@@ -6679,7 +6647,7 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
     }
     if (!tok && dir.empty()) {
         tt::ScopedLock l(acc_lres_lock);
-        if (shell_map_ready(acc_lres_table)) {
+        if (tt::try_hash_insert_probe(acc_lres_table)) {
             for (int tries = 0; tries < 256; tries++) {
                 uint32_t cand = next_cand();
                 if (!acc_lres_table.count((LRESULT)cand)) {
@@ -8498,7 +8466,7 @@ static WINAPI HANDLE tt_PifMgr_OpenProperties(const WCHAR *pszApp, const WCHAR *
     uintptr_t h = (__atomic_fetch_add(&g_pif_seq, 1, __ATOMIC_RELAXED) << 2) | 1u;
     {
         tt::ScopedLock lk(g_pif_lock);
-        if (g_pif_map.size() < 4096 && shell_map_ready(g_pif_map)) g_pif_map.emplace(h, PifEntry_{});
+        if (g_pif_map.size() < 4096 && tt::try_hash_insert_probe(g_pif_map)) g_pif_map.emplace(h, PifEntry_{});
         else h = 0;
     }
     return (HANDLE)h;
@@ -8566,7 +8534,7 @@ static WINAPI int tt_PifMgr_SetProperties(HANDLE hProps, const char *pszGroup, c
             if (pit != it->second.props.end()) {
                 pit->second = std::move(v);
                 ret = cbProps;
-            } else if (shell_map_ready(it->second.props)) {
+            } else if (tt::try_hash_insert_probe(it->second.props)) {
                 it->second.props.emplace(std::move(key), std::move(v));
                 ret = cbProps;
             }

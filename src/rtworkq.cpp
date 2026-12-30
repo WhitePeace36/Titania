@@ -531,24 +531,6 @@ bool wcs_ieq(const WCHAR *a, const WCHAR *b)
 pthread_mutex_t mmcss_op_live_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<const void *> live_mmcss_ops;
 
-bool live_mmcss_ops_can_insert_locked(void)
-{
-    size_t need = sizeof(const void *) + 2u * sizeof(void *) + 64u;
-    size_t sz = live_mmcss_ops.size();
-    size_t bc = live_mmcss_ops.bucket_count();
-    size_t next_sz = 0;
-    if (__builtin_add_overflow(sz, (size_t)1, &next_sz)) return false;
-    if (next_sz >= bc) {
-        size_t base_bc = bc > 16u ? bc : 16u;
-        size_t next_bc = 0, bkt_bytes = 0;
-        if (__builtin_mul_overflow(base_bc, (size_t)3u, &next_bc) ||
-            __builtin_mul_overflow(next_bc, sizeof(void *), &bkt_bytes) ||
-            __builtin_add_overflow(need, bkt_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 class MmcssOp final : public tt::IUnknown {
     LONG refs_ = 1;
     MmcssOp(DWORD tid, bool reg) : task_id(tid), is_register(reg) {}
@@ -562,7 +544,7 @@ public:
         bool ok = false;
         {
             tt::ScopedLock l(mmcss_op_live_lock);
-            if (live_mmcss_ops_can_insert_locked()) {
+            if (tt::try_hash_insert_probe(live_mmcss_ops)) {
                 live_mmcss_ops.insert(static_cast<tt::IUnknown *>(op));
                 ok = true;
             }
@@ -826,31 +808,12 @@ DWORD alloc_queue_id_locked(void)
     }
 }
 
-bool user_queues_can_insert_locked(void)
-{
-    /* Cover libstdc++ _Hash_node (next + value + optional hash + malloc hdr) and >2x prime bucket jumps. */
-    size_t need = sizeof(std::pair<const DWORD, UserQueue *>) + 2u * sizeof(void *) + 64u;
-    size_t sz = user_queues.size();
-    size_t bc = user_queues.bucket_count();
-    size_t next_sz = 0;
-    if (__builtin_add_overflow(sz, (size_t)1, &next_sz)) return false;
-    if (next_sz >= bc) {
-        size_t base_bc = bc > 16u ? bc : 16u;
-        size_t next_bc = 0, bkt_bytes = 0;
-        if (__builtin_mul_overflow(base_bc, (size_t)3u, &next_bc) ||
-            __builtin_mul_overflow(next_bc, sizeof(void *), &bkt_bytes) ||
-            __builtin_add_overflow(need, bkt_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 void ensure_handover_helper(void);
 DWORD publish_queue(UserQueue *q)
 {
     ensure_handover_helper();
     tt::ScopedWrLock l(queues_lock);
-    if (!user_queues_can_insert_locked()) return 0;
+    if (!tt::try_hash_insert_probe(user_queues)) return 0;
     q->id = alloc_queue_id_locked();
     user_queues.emplace(q->id, q);
     return q->id;
@@ -2219,7 +2182,7 @@ HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, D
                 q->mmcss.registered = true;
                 __atomic_store_n(&q->mmcss_active, 1, __ATOMIC_RELEASE);
             }
-            if (!user_queues_can_insert_locked()) {
+            if (!tt::try_hash_insert_probe(user_queues)) {
                 l.unlock();
                 unref_queue(q);
                 return E_OUTOFMEMORY;

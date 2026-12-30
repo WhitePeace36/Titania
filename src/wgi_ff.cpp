@@ -446,16 +446,13 @@ public:
     bool register_live()
     {
         tt::ScopedLock l(effect_live_lock);
-        size_t b = 0, rb = 0;
-        size_t bc = live_effects.bucket_count() < 16u ? 16u : live_effects.bucket_count();
-        if (!tt::hash_insert_probe_bytes(live_effects, &b) ||
-            !tt::checked_mul(bc, (size_t)(3u * sizeof(void *)), &rb) ||
-            !tt::checked_mul(b, (size_t)2u, &b) ||
-            !tt::checked_add(b, rb, &b) ||
-            !tt::try_alloc_probe(b))
-            return false;
-        live_effects[static_cast<IInspectable *>(this)] = this;
-        live_effects[typed_ptr()] = this;
+        void *k0 = static_cast<IInspectable *>(this), *k1 = typed_ptr();
+        if (!tt::try_hash_insert_probe(live_effects)) return false;
+        live_effects[k0] = this;
+        if (k1 != k0) {
+            if (!tt::try_hash_insert_probe(live_effects)) { live_effects.erase(k0); return false; }
+            live_effects[k1] = this;
+        }
         registered_ = true;
         return true;
     }

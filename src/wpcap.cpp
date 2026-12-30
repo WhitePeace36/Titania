@@ -881,17 +881,12 @@ static const char *pcap_guest_const_str(const char *lit)
     tt::ScopedLock l(g_pcap_lock);
     auto it = g_const_str_guest.find(lit);
     if (it != g_const_str_guest.end()) return it->second;
-    size_t need = sizeof(std::pair<const char *const, char *>) + 2u * sizeof(void *) + 64u, next_sz = 0;
-    if (__builtin_add_overflow(g_const_str_guest.size(), (size_t)1u, &next_sz)) return nullptr;
-    if (next_sz >= g_const_str_guest.bucket_count()) {
-        size_t base = g_const_str_guest.bucket_count() > 16u ? g_const_str_guest.bucket_count() : 16u, rb = 0;
-        if (__builtin_mul_overflow(base, (size_t)3u * sizeof(void *), &rb) ||
-            __builtin_add_overflow(need, rb, &need))
-            return nullptr;
-    }
-    if (!tt::try_alloc_probe(need)) return nullptr;
     char *copy = pcap_guest_strdup(lit);
     if (!copy) return nullptr;
+    if (!tt::try_hash_insert_probe(g_const_str_guest)) {
+        tt_heap_free(copy);
+        return nullptr;
+    }
     g_const_str_guest.emplace(lit, copy);
     return copy;
 }

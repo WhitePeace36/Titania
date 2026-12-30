@@ -556,24 +556,6 @@ static inline void release_xl(tt::IUnknown *p)
     if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->Release(); }
 }
 
-template <class C>
-static inline bool try_hash_grow_xl(const C &c, size_t add = 1u)
-{
-    size_t need = 0, next_sz = 0;
-    if (!tt::checked_mul(add, sizeof(typename C::value_type) + 64u, &need) ||
-        !tt::checked_add(c.size(), add, &next_sz))
-        return false;
-    size_t bc = c.bucket_count();
-    if (next_sz >= bc) {
-        size_t base = bc > (size_t)16u ? bc : (size_t)16u;
-        size_t rb = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rb) ||
-            !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 class XmlReaderInputObj final : public tt::Com<XmlReaderInputObj, tt::IUnknown> {
     static pthread_mutex_t &live_lock()
     {
@@ -615,7 +597,7 @@ public:
     {
         tt::ScopedLock l(live_lock());
         auto &s = live_set();
-        if (!try_hash_grow_xl(s, 1u)) return false;
+        if (!tt::try_hash_insert_probe(s)) return false;
         s.insert(static_cast<const void *>(static_cast<const tt::IUnknown *>(this)));
         return true;
     }
@@ -732,9 +714,12 @@ public:
     {
         tt::ScopedLock l(live_lock());
         auto &m = live_map();
-        if (!try_hash_grow_xl(m, 2u)) return false;
-        m[static_cast<const void *>(static_cast<const tt::IUnknown *>(this))] = this;
-        m[static_cast<const void *>(static_cast<const tt::IUnknown *>(&output_iface_))] = this;
+        const void *k0 = static_cast<const void *>(static_cast<const tt::IUnknown *>(this));
+        const void *k1 = static_cast<const void *>(static_cast<const tt::IUnknown *>(&output_iface_));
+        if (!tt::try_hash_insert_probe(m)) return false;
+        m.emplace(k0, this);
+        if (!tt::try_hash_insert_probe(m)) { m.erase(k0); return false; }
+        m.emplace(k1, this);
         return true;
     }
     void unpublish()

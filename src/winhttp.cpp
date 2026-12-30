@@ -294,20 +294,6 @@ href create(int kind, whandle *parent)
     }
     return href(h);   /* caller ref keeps h alive while publishing and firing HANDLE_CREATED */
 }
-template <typename M>
-bool try_map_insert_probe(const M &m) noexcept
-{
-    size_t need = sizeof(typename M::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
-    size_t bc = m.bucket_count();
-    if (bc == 0 || next_sz >= bc) {
-        size_t rb = 0;
-        if (!tt::checked_mul(bc >= 16u ? bc : (size_t)16u, (size_t)3u * sizeof(void *), &rb) ||
-            !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
 bool assign_str_safe(std::string &dst, const std::string &src) noexcept
 {
     if (!tt::try_str_reserve(dst, src.size())) return false;
@@ -351,7 +337,7 @@ void *publish(whandle *h)
     if (!hmap) hmap = new (std::nothrow) std::unordered_map<uintptr_t, whandle *>();
     if (!hmap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     hmap_inited.store(true, std::memory_order_release);
-    if (!try_map_insert_probe(*hmap)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!tt::try_hash_insert_probe(*hmap)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     uintptr_t id = ++hnext;
     h->self = (void *)id;
     hmap->emplace(id, ref(h));
@@ -739,7 +725,7 @@ static void sync_default_proxy_settings(DWORD flags, const std::string &proxy, c
             it->second.proxy.swap(px);
             it->second.bypass.swap(bp);
             it->second.version = ++g_proxy_settings_version;
-        } else if (try_map_insert_probe(*g_proxy_settings_map)) {
+        } else if (tt::try_hash_insert_probe(*g_proxy_settings_map)) {
             saved_proxy_settings st;
             st.flags = flags;
             st.proxy.swap(px);
@@ -1301,7 +1287,7 @@ static WINAPI DWORD tt_WinHttpWriteProxySettings(void *session, BOOL force, PROX
         st.version = ++g_proxy_settings_version;
         it->second = std::move(st);
     } else {
-        if (!try_map_insert_probe(*g_proxy_settings_map)) {
+        if (!tt::try_hash_insert_probe(*g_proxy_settings_map)) {
             pthread_mutex_unlock(&g_proxy_settings_mu);
             return ERROR_NOT_ENOUGH_MEMORY;
         }
@@ -4757,7 +4743,7 @@ static WINAPI DWORD tt_WinHttpConnectionSetProxyInfo(const WCHAR *conn, DWORD ty
     if (it != g_conn_proxies->end()) {
         it->second = std::move(st);
     } else {
-        if (!try_map_insert_probe(*g_conn_proxies)) { pthread_mutex_unlock(&g_wh_ext_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+        if (!tt::try_hash_insert_probe(*g_conn_proxies)) { pthread_mutex_unlock(&g_wh_ext_mu); return ERROR_NOT_ENOUGH_MEMORY; }
         g_conn_proxies->emplace(std::move(key), std::move(st));
     }
     pthread_mutex_unlock(&g_wh_ext_mu);
@@ -4937,7 +4923,7 @@ static WINAPI DWORD tt_WinHttpConnectionSetPolicyEntries(const WCHAR *conn, DWOR
     if (it != g_conn_policies->end()) {
         it->second = ConnPolicyStore{};
     } else {
-        if (!try_map_insert_probe(*g_conn_policies)) { pthread_mutex_unlock(&g_wh_ext_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+        if (!tt::try_hash_insert_probe(*g_conn_policies)) { pthread_mutex_unlock(&g_wh_ext_mu); return ERROR_NOT_ENOUGH_MEMORY; }
         g_conn_policies->emplace(std::move(key), ConnPolicyStore{});
     }
     pthread_mutex_unlock(&g_wh_ext_mu);
@@ -5120,7 +5106,7 @@ static WINAPI DWORD tt_WinHttpSaveProxyCredentials(DWORD target_type, const WCHA
         it->second.first.swap(u);
         it->second.second.swap(p);
     } else {
-        if (!try_map_insert_probe(*g_proxy_creds)) { pthread_mutex_unlock(&g_wh_ext_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+        if (!tt::try_hash_insert_probe(*g_proxy_creds)) { pthread_mutex_unlock(&g_wh_ext_mu); return ERROR_NOT_ENOUGH_MEMORY; }
         g_proxy_creds->emplace(std::move(t), std::make_pair(std::move(u), std::move(p)));
     }
     pthread_mutex_unlock(&g_wh_ext_mu);   /* old password wiped outside lock by wipe_p */

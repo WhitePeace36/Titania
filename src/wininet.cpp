@@ -52,6 +52,7 @@ bool tt_winhttp_eval_pac_url(const std::string &pac_url, const std::string &targ
 #include "util/random.h"
 #include "util/rwlock.h"
 #include "util/save_beside.h"
+#include "util/try_alloc.h"
 #include "util/url_pct.h"
 #include "util/wipe.h"
 #include <algorithm>
@@ -651,21 +652,6 @@ bool try_alloc_probe(size_t bytes)
 {
     return tt::try_alloc_probe(bytes);
 }
-template <class C>
-static bool hash_insert_oom_ok(const C &c, size_t extra = 0) noexcept
-{
-    size_t need = 0, next_sz = 0;
-    if (!tt::checked_add(sizeof(typename C::value_type) + 64u, extra, &need)) return false;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
 template <class M>
 static bool map_insert_oom_ok(const M &, size_t extra = 0) noexcept
 {
@@ -930,7 +916,7 @@ void *publish(inet *h)
     {
         tt::ScopedWrLock l(hmap_mu);
         if (!hmap) hmap = new (std::nothrow) std::unordered_map<uintptr_t, inet *>();
-        if (hmap && hash_insert_oom_ok(*hmap)) {
+        if (hmap && tt::try_hash_insert_probe(*hmap)) {
             uintptr_t id = ++hnext;
             h->self = (void *)id;
             (*hmap)[id] = ref(h);
@@ -1244,7 +1230,7 @@ DWORD finish_send(inet *h)
                     tt::ScopedLock lk(g_resolved_mu);
                     if (!g_resolved_hosts) g_resolved_hosts = new (std::nothrow) std::unordered_set<std::string>();
                     if (g_resolved_hosts && g_resolved_hosts->find(host) == g_resolved_hosts->end()) {
-                        if (hash_insert_oom_ok(*g_resolved_hosts, host.size()))
+                        if (tt::try_hash_insert_probe(*g_resolved_hosts, host.size()))
                             g_resolved_hosts->insert(host);
                     }
                 }
@@ -5784,7 +5770,7 @@ static WINAPI BOOL tt_InternetLockRequestFile(HANDLE hreq, HANDLE *out_lock)
         if (!g_req_locks) {
             g_req_locks = new (std::nothrow) std::unordered_map<uintptr_t, ReqLockRec>();
         }
-        if (!g_req_locks || !hash_insert_oom_ok(*g_req_locks)) {
+        if (!g_req_locks || !tt::try_hash_insert_probe(*g_req_locks)) {
             lk.unlock();
             if (cache_eid) cache_unpin_request_lock(cache_url, cache_eid);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -7735,7 +7721,7 @@ CacheIndexSnap snap_entry_locked(const CacheEntry &e)
         !tt::try_vec_grow(g_cache_pending, need))
         return {};
     bool new_key = g_cache_saved->find(e.url) == g_cache_saved->end();
-    if (new_key && !hash_insert_oom_ok(*g_cache_saved, e.url.size() + 32u))
+    if (new_key && !tt::try_hash_insert_probe(*g_cache_saved, e.url.size() + 32u))
         return {};
     uint64_t h = cache_entry_hash(e);
     append_index_magic(g_cache_pending, "TTID");
@@ -8011,7 +7997,7 @@ bool apply_resolved_disk_entry_locked(ResolvedDiskEntry &&r)
             /* Keep an already-known in-memory entry when replaying the same record whose backing file was externally deleted */
             if (cache_entry_hash(it->second) == r.raw_h) {
                 if (g_cache_saved->find(e.url) == g_cache_saved->end() &&
-                    !hash_insert_oom_ok(*g_cache_saved, e.url.size() + 32u))
+                    !tt::try_hash_insert_probe(*g_cache_saved, e.url.size() + 32u))
                     return false;
                 (*g_cache_saved)[e.url] = r.raw_h;
                 return true;
@@ -8028,9 +8014,9 @@ bool apply_resolved_disk_entry_locked(ResolvedDiskEntry &&r)
     uint64_t h = cache_entry_hash(e);
     auto it = g_cache_entries->find(e.url);
     bool new_saved = g_cache_saved->find(e.url) == g_cache_saved->end();
-    if (new_saved && !hash_insert_oom_ok(*g_cache_saved, e.url.size() + 32u)) return false;
     if (it != g_cache_entries->end()) {
         if (cache_entry_hash(it->second) == h) {
+            if (new_saved && !tt::try_hash_insert_probe(*g_cache_saved, e.url.size() + 32u)) return false;
             (*g_cache_saved)[e.url] = h;
             return true;
         }
@@ -8040,10 +8026,12 @@ bool apply_resolved_disk_entry_locked(ResolvedDiskEntry &&r)
                     if (!tt::try_str_reserve(e.url_w, it->second.url_w.size())) return false;
                     e.url_w = it->second.url_w;
                 }
+                if (new_saved && !tt::try_hash_insert_probe(*g_cache_saved, e.url.size() + 32u)) return false;
                 e.lock_count = it->second.lock_count;
                 e.id = it->second.id;
             } else {
                 if (!tt::try_vec_grow(*g_cache_retired, g_cache_retired->size() + 1)) return false;
+                if (new_saved && !tt::try_hash_insert_probe(*g_cache_saved, e.url.size() + 32u)) return false;
                 g_cache_retired->push_back(std::move(it->second));
                 e.id = g_cache_entry_seq++;
             }
@@ -8052,13 +8040,24 @@ bool apply_resolved_disk_entry_locked(ResolvedDiskEntry &&r)
                 if (!tt::try_str_reserve(e.url_w, it->second.url_w.size())) return false;
                 e.url_w = it->second.url_w;
             }
+            if (new_saved && !tt::try_hash_insert_probe(*g_cache_saved, e.url.size() + 32u)) return false;
             e.id = g_cache_entry_seq++;
         }
         (*g_cache_saved)[e.url] = h;
         it->second = std::move(e);
         return true;
     }
-    if (!map_insert_oom_ok(*g_cache_entries, e.url.size() + 32u)) return false;
+    size_t url_extra = 0, ent_need = 0, total_extra = 0;
+    if (!tt::checked_add(e.url.size(), (size_t)32u, &url_extra) ||
+        !tt::checked_add(sizeof(std::decay_t<decltype(*g_cache_entries)>::value_type) + 64u, url_extra, &ent_need))
+        return false;
+    if (new_saved) {
+        if (!tt::checked_add(url_extra, ent_need, &total_extra) ||
+            !tt::try_hash_insert_probe(*g_cache_saved, total_extra))
+            return false;
+    } else if (!tt::try_alloc_probe(ent_need)) {
+        return false;
+    }
     e.id = g_cache_entry_seq++;
     (*g_cache_saved)[e.url] = h;
     (*g_cache_entries)[e.url] = std::move(e);
@@ -8227,8 +8226,9 @@ void sync_cache_index_slow_unlocked(bool initial, const std::string &dir)
         CacheEntry &e = kv.second;
         live += 100 + e.url.size() + e.local_file_win.size() + e.ext.size() + e.headers.size() + e.original_url.size();
         std::string key = kv.first;
-        if (!hash_insert_oom_ok(resolved_disk, key.size() + 32u)) { all_ok = false; continue; }
-        resolved_disk.emplace(std::move(key), resolve_disk_entry_unlocked(std::move(e), dir));
+        ResolvedDiskEntry rde = resolve_disk_entry_unlocked(std::move(e), dir);
+        if (!tt::try_hash_insert_probe(resolved_disk, key.size() + 32u)) { all_ok = false; continue; }
+        resolved_disk.emplace(std::move(key), std::move(rde));
     }
 
     tt::ScopedLock g(g_cache_mu);
@@ -8248,11 +8248,13 @@ void sync_cache_index_slow_unlocked(bool initial, const std::string &dir)
                 auto rit = resolved_disk.find(e.url);
                 if (rit != resolved_disk.end()) {
                     rit->second = resolve_disk_entry_unlocked(std::move(e), g_cache_dir_unix);
-                } else if (hash_insert_oom_ok(resolved_disk, e.url.size() + 32u)) {
-                    std::string k = e.url;
-                    resolved_disk.emplace(std::move(k), resolve_disk_entry_unlocked(std::move(e), g_cache_dir_unix));
                 } else {
-                    all_ok = false;
+                    std::string k = e.url;
+                    ResolvedDiskEntry rde = resolve_disk_entry_unlocked(std::move(e), g_cache_dir_unix);
+                    if (tt::try_hash_insert_probe(resolved_disk, k.size() + 32u))
+                        resolved_disk.emplace(std::move(k), std::move(rde));
+                    else
+                        all_ok = false;
                 }
             }
         }
@@ -9302,7 +9304,11 @@ template <class C> HANDLE cache_retrieve_stream(const std::string &url, void *in
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
             return nullptr;
         }
-        if (!hash_insert_oom_ok(*g_cache_streams)) {
+        snap = *ep;
+        st->entry_id = entry_id;
+        st->url = ep->url;
+        st->fd = fd;
+        if (!tt::try_hash_insert_probe(*g_cache_streams)) {
             lk.unlock();
             close(fd);
             delete st;
@@ -9312,11 +9318,8 @@ template <class C> HANDLE cache_retrieve_stream(const std::string &url, void *in
         }
         ep->hit_rate++;
         ep->last_access = tt_kuser_system_time();
-        snap = *ep;
-
-        st->entry_id = entry_id;
-        st->url = ep->url;
-        st->fd = fd;
+        snap.hit_rate = ep->hit_rate;
+        snap.last_access = ep->last_access;
         hid = ++g_cache_stream_next;
         (*g_cache_streams)[hid] = st;
     }
@@ -9421,7 +9424,7 @@ template <class C> HANDLE cache_find_first(const std::string &pattern, void *inf
     uintptr_t hid = 0;
     {
         tt::ScopedLock lk(g_cache_mu);
-        if (!hash_insert_oom_ok(*g_cache_enums)) {
+        if (!tt::try_hash_insert_probe(*g_cache_enums)) {
             lk.unlock();
             delete en;
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -9813,7 +9816,7 @@ static WINAPI HANDLE tt_FindFirstUrlCacheGroup(DWORD flags, DWORD filter, void *
             return nullptr;
         }
         auto *en = new (std::nothrow) CacheGroupEnum;
-        if (!en || !tt::try_vec_grow(en->ids, g_cache_groups->size()) || !hash_insert_oom_ok(*g_cache_group_enums)) {
+        if (!en || !tt::try_vec_grow(en->ids, g_cache_groups->size()) || !tt::try_hash_insert_probe(*g_cache_group_enums)) {
             delete en;
             lk.reset();
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -10046,7 +10049,7 @@ template <class C> static HANDLE cache_find_first_ex(const std::string &pattern,
     uintptr_t hid = 0;
     {
         tt::ScopedLock lk(g_cache_mu);
-        if (!hash_insert_oom_ok(*g_cache_enums)) {
+        if (!tt::try_hash_insert_probe(*g_cache_enums)) {
             lk.unlock();
             delete en;
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -10216,7 +10219,7 @@ template <class C> static HANDLE find_first_container_impl(DWORD *modified, void
     uintptr_t hid = 0;
     {
         tt::ScopedLock lk(g_cache_mu);
-        if (!hash_insert_oom_ok(*g_cache_container_enums)) {
+        if (!tt::try_hash_insert_probe(*g_cache_container_enums)) {
             lk.unlock();
             delete en;
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -11952,8 +11955,8 @@ static WINAPI DWORD tt_UrlCacheFindFirstEntry(const WCHAR *prefix, DWORD flags, 
             }
         }
         if (en->urls.empty()) { delete en; return ERROR_NO_MORE_ITEMS; }
-        if (!hash_insert_oom_ok(*g_cache_enums)) { delete en; return ERROR_NOT_ENOUGH_MEMORY; }
         first = (*g_cache_entries)[en->urls[0]];
+        if (!tt::try_hash_insert_probe(*g_cache_enums)) { delete en; return ERROR_NOT_ENOUGH_MEMORY; }
         en->pos = 1;
         id = ++g_cache_enum_next;
         (*g_cache_enums)[id] = en;

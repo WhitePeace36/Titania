@@ -4902,23 +4902,13 @@ void job_post(job *j, DWORD msg, ULONG_PTR pid)
     if (j->owner && j->owner_start && tt_proc_alive(j->owner, j->owner_start)) return;   /* its holder posts while it lives (JBW-2) */
     tt_iocp_post(j->port, j->key, (void *)(ULONG_PTR)tt_win_id((uint32_t)pid), 0, msg);
 }
-template <typename C>
-bool job_hash_room(const C &c) noexcept
-{
-    size_t next_sz = 0, bc = c.bucket_count(), b_bytes = 0, need = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    size_t base = next_sz >= bc ? (bc > 16u ? bc : 16u) : 0u;
-    return tt::checked_mul(base, sizeof(void *) * 3u, &b_bytes) &&
-           tt::checked_add(b_bytes, sizeof(typename C::value_type) + 64u, &need) &&
-           tt::try_alloc_probe(need);
-}
 /* (job_lock) a maker (or owner-dead holder) that is a member of its own closed KILL_ON_JOB_CLOSE job: a read end of the life pipe for ourselves (JBW-3) */
 void job_self_line_locked(job *j)
 {
     tt::KeepErrno keep_errno;
     if ((j->owner && j->self_far) || j->obj || !j->has_self || !(j->limit_flags & 0x2000u) || j->life < 0) return;
     if (j->lines.count(nullptr)) return;
-    if (!job_hash_room(j->lines)) return;
+    if (!tt::try_hash_insert_probe(j->lines)) return;
     char path[40];
     snprintf(path, sizeof path, "/proc/self/fd/%d", j->life);
     const int fd = tt_open_eintr(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -5050,7 +5040,7 @@ static void job_lifelines_locked(job *j, std::vector<job_send> &out, bool flags_
     snprintf(path, sizeof path, "/proc/self/fd/%d", j->life);
     for (tt_object *o : j->procs) {
         if (j->lines.count(o)) continue;
-        if (!job_hash_room(j->lines) || !tt::try_vec_grow(out, out.size() + 1u)) continue;
+        if (!tt::try_vec_grow(out, out.size() + 1u) || !tt::try_hash_insert_probe(j->lines)) continue;
         const int fd = tt_open_eintr(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);   /* (not a copy: the signal and whom it is for are the open file's) */
         int copy = -1;
         /* the kernel keeps the process, not its number; it was the member if that still runs afterwards */
@@ -6448,7 +6438,7 @@ bool job_end(tt_object *jo, job *j, UINT code)
         for (tt_object *o : procs) {
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
             /* once per member: jobs_process_exited takes one entry out, a second would dangle after the free */
-            if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && !j->term_kill.count(o) && job_hash_room(j->term_kill))
+            if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && !j->term_kill.count(o) && tt::try_hash_insert_probe(j->term_kill))
                 j->term_kill.insert(o);
         }
         self = j->has_self;

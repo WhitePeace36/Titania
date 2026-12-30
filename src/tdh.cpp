@@ -584,21 +584,6 @@ struct TdhPayloadFilter {
     BOOLEAN match_any;
     std::vector<SavedPredicate> preds;
 };
-template <class C>
-static bool tdh_hash_insert_oom_ok(const C &c) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 std::unordered_set<TdhPayloadFilter *> active_filters;
 std::unordered_set<void *> active_aggregates;
 
@@ -1346,7 +1331,7 @@ static WINAPI ULONG tt_TdhLoadManifestFromMemory(const void *data, ULONG cb)
             if (existing == key) { dup = true; break; }
         if (!dup) {
             if (!tt::try_vec_grow(loaded_manifests, loaded_manifests.size() + 1) ||
-                !tdh_hash_insert_oom_ok(mem_manifest_blobs)) {
+                !tt::try_hash_insert_probe(mem_manifest_blobs)) {
                 oom = true;
             } else {
                 mem_manifest_blobs.emplace(std::move(key_copy), mb);
@@ -1434,7 +1419,7 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
     bool inserted = false;
     {
         tt::ScopedLock lock(tdh_lock);
-        if (tdh_hash_insert_oom_ok(active_filters)) {
+        if (tt::try_hash_insert_probe(active_filters)) {
             active_filters.insert(f);
             inserted = true;
         }
@@ -1509,7 +1494,7 @@ static WINAPI ULONG tt_TdhAggregatePayloadFilters(ULONG count, void **filters, B
         blob = (BYTE *)calloc(1, blob_sz);
         if (!blob) return ERROR_OUTOFMEMORY;
         memcpy(blob + 16, &blob_sz, 4);
-        if (!tdh_hash_insert_oom_ok(active_aggregates)) {
+        if (!tt::try_hash_insert_probe(active_aggregates)) {
             free(blob);
             return ERROR_OUTOFMEMORY;
         }
@@ -1562,7 +1547,7 @@ static WINAPI ULONG tt_TdhOpenDecodingHandle(HANDLE *handle)
     bool inserted = false;
     {
         tt::ScopedLock lock(tdh_lock);
-        if (tdh_hash_insert_oom_ok(active_decoding)) {
+        if (tt::try_hash_insert_probe(active_decoding)) {
             active_decoding.insert(ctx);
             inserted = true;
         }

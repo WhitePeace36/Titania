@@ -196,16 +196,7 @@ public:
     {
         tt::ScopedLock l(g_wic_stream_lock);
         auto &live = wic_live_streams();
-        size_t node_bytes = sizeof(void *) * 4;
-        size_t bc = live.bucket_count();
-        size_t need = node_bytes;
-        if (!bc || (float)(live.size() + 1) > (float)bc * live.max_load_factor()) {
-            size_t next_b = bc ? bc * 2 : 16;
-            size_t bbytes = 0;
-            if (!tt::checked_mul(next_b, sizeof(void *), &bbytes) || !tt::checked_add(bbytes, node_bytes, &need))
-                return false;
-        }
-        if (!tt::try_alloc_probe(need)) return false;
+        if (!tt::try_hash_insert_probe(live)) return false;
         live.insert(static_cast<const IWICStream_ *>(this));
         registered = true;
         return true;

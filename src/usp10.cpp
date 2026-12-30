@@ -994,23 +994,6 @@ static inline void usp_slot_write(UspLiveSlot &cs, uintptr_t val)
     __atomic_store_n(&cs.seq, s + 2u, __ATOMIC_RELEASE);
 }
 
-template <class C>
-inline bool usp_hash_insert_probe(const C &c, size_t extra = 0)
-{
-    size_t need = sizeof(typename C::value_type) + 64u;
-    if (__builtin_add_overflow(need, extra, &need)) return false;
-    size_t next_sz = 0;
-    if (__builtin_add_overflow(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t nb = c.bucket_count() > 16u ? c.bucket_count() : 16u;
-        size_t bbytes = 0;
-        if (__builtin_mul_overflow(nb, 3u * sizeof(void *), &bbytes) ||
-            __builtin_add_overflow(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 static bool usp_live_reg(usp_cache *c)
 {
     unsigned h = usp_live_hash(c);
@@ -1021,7 +1004,7 @@ static bool usp_live_reg(usp_cache *c)
         st.set = new (std::nothrow) std::unordered_set<usp_cache *>();
         if (!st.set) return false;
     }
-    if (!usp_hash_insert_probe(*st.set)) return false;
+    if (!tt::try_hash_insert_probe(*st.set)) return false;
     st.set->insert(c);
     usp_slot_write(cs, (uintptr_t)c);
     return true;
@@ -1511,7 +1494,10 @@ static WINAPI __attribute__((noinline)) HRESULT get_cache(HDC hdc, void **psc, u
                     break;
                 }
             if (!picked) {
-                if (!usp_hash_insert_probe(caches) || !usp_live_reg(c)) {
+                if (!usp_live_reg(c)) {
+                    insert_oom = true;
+                } else if (!tt::try_hash_insert_probe(caches)) {
+                    usp_live_unreg(c);
                     insert_oom = true;
                 } else {
                     caches.insert(c);
@@ -1940,7 +1926,7 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
             uint64_t key = run_key(local_out.data(), ng, sa_local.fRTL);
             c->runs_old.erase(key);
             auto it_run = c->runs.find(key);
-            if (it_run != c->runs.end() || usp_hash_insert_probe(c->runs)) {
+            if (it_run != c->runs.end() || tt::try_hash_insert_probe(c->runs)) {
                 place_run &r = (it_run != c->runs.end()) ? it_run->second : c->runs[key];
                 if (tt::try_vec_grow(r.glyphs, (size_t)ng) &&
                     tt::try_vec_grow(r.dadv, gl.size()) &&
@@ -3034,7 +3020,7 @@ static WINAPI __attribute__((noinline)) HRESULT script_string_analyse_ms(HDC hdc
     else if (hdc) { pthread_once(&gdi_once, gdi_load); TEXTMETRICW_ tm = {}; if (gdi.GetTextMetricsW(hdc, &tm)) d->size.cy = tm.tmHeight; }
     {
         tt::ScopedLock l(g_usp_ssa_lock);
-        if (!usp_hash_insert_probe(g_usp_ssa_live)) {
+        if (!tt::try_hash_insert_probe(g_usp_ssa_live)) {
             l.unlock();
             tt_ScriptFreeCache(&d->sc);
             delete d;
@@ -3275,7 +3261,7 @@ static WINAPI __attribute__((noinline)) HRESULT usp_alloc_ms(int size, void **pt
     if (!p) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
     {
         tt::ScopedLock l(g_usp_alloc_lock);
-        if (!usp_hash_insert_probe(g_usp_allocs)) {
+        if (!tt::try_hash_insert_probe(g_usp_allocs)) {
             l.unlock();
             free(p);
             return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */

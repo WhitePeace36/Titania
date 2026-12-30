@@ -103,18 +103,6 @@ void add_rect(RECT &u, bool &on, const RECT &r)
     u.left = std::min(u.left, r.left); u.top = std::min(u.top, r.top); u.right = std::max(u.right, r.right); u.bottom = std::max(u.bottom, r.bottom);
 }
 client *find_locked(HWND e) { for (client *c : clients) if (c->e == e && !c->closed) return c; return NULL; }
-bool xembed_map_probe(const std::unordered_map<uint32_t, tt_xp_msg> &m)
-{
-    size_t need = sizeof(std::pair<const uint32_t, tt_xp_msg>) + 4u * sizeof(void *);
-    const size_t bc = m.bucket_count();
-    if (m.size() >= bc || bc - m.size() <= 1u) {
-        size_t rb = 0;
-        size_t nb = bc > 16u ? bc : 16u;
-        if (__builtin_mul_overflow(nb, 3u * sizeof(void *), &rb) || need > SIZE_MAX - rb) return false;
-        need += rb;
-    }
-    return tt::try_alloc_probe(need);
-}
 ClientRef find(HWND e) { tt::ScopedLock l(clients_lock); client *c = find_locked(e); if (c) ref_client(c); return ClientRef(c); }
 bool send_now(client *c, const tt_xp_msg &m)
 {
@@ -520,7 +508,7 @@ int tt_xembed_redirect(HWND child, HWND h, HWND root)
         if (it != c->subs.end()) {
             if (memcmp(&it->second, &m, sizeof m)) { it->second = m; send_locked(c.get(), m, true); }
         } else {
-            if (!xembed_map_probe(c->subs)) return -1;
+            if (!tt::try_hash_insert_probe(c->subs)) return -1;
             c->subs.emplace(m.id, m);
             __atomic_add_fetch(&nsubs, 1, __ATOMIC_RELAXED);
             send_locked(c.get(), m, true);   /* before the request: the host places the child with it */
@@ -654,7 +642,7 @@ int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4])
             tt::ScopedLock l(c->lock);
             int added = 0;
             for (int i = 0; i < want; i++) {
-                if (!xembed_map_probe(c->subs)) break;
+                if (!tt::try_hash_insert_probe(c->subs)) break;
                 tt_xp_msg m = {};
                 m.op = XE_SUBCLIENT;
                 m.id = 0x70000000u + (uint32_t)i;   /* bogus HWND ids -> sub_msg returns false on sync */

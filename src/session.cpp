@@ -430,22 +430,6 @@ std::unordered_map<uintptr_t, LsaConn> lsa_handles;
 std::unordered_set<void *> lsa_return_bufs;
 uintptr_t lsa_next_id = 1;
 
-template <class C>
-static bool session_hash_insert_oom_ok(const C &c, size_t extra_bytes = 0) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(need, extra_bytes, &need) || !tt::checked_add(c.size(), (size_t)1u, &next_sz))
-        return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = std::max<size_t>(c.bucket_count(), (size_t)16u);
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 struct LsaPolicyNotif { int cls; HANDLE evt; };
 std::vector<LsaPolicyNotif> lsa_policy_notifs;
 
@@ -454,7 +438,7 @@ HANDLE lsa_alloc_handle(bool trusted, const std::string &name)
     tt::ScopedLock l(lsa_lock);
     constexpr uintptr_t kMaxIds = (UINTPTR_MAX >> 2) - 2u;
     if (lsa_handles.size() >= kMaxIds) return nullptr;
-    if (!session_hash_insert_oom_ok(lsa_handles, name.size())) return nullptr;
+    if (!tt::try_hash_insert_probe(lsa_handles, name.size())) return nullptr;
     uintptr_t h = 0;
     do {
         uintptr_t id = lsa_next_id++;
@@ -475,7 +459,7 @@ void *lsa_ret_alloc(size_t n)
     void *p = calloc(1, n ? n : 1);
     if (p) {
         tt::ScopedLock l(lsa_lock);
-        if (!lsa_return_bufs.count(p) && !session_hash_insert_oom_ok(lsa_return_bufs)) {
+        if (!lsa_return_bufs.count(p) && !tt::try_hash_insert_probe(lsa_return_bufs)) {
             l.unlock();
             free(p);
             return nullptr;
@@ -1362,7 +1346,7 @@ void *wts_alloc(size_t n, WtsAllocKind kind = WtsAllocKind::Generic)
     void *p = calloc(1, n ? n : 1);
     if (p) {
         tt::ScopedLock l(wts_srv_lock);
-        if (!wts_allocs.count(p) && !session_hash_insert_oom_ok(wts_allocs)) {
+        if (!wts_allocs.count(p) && !tt::try_hash_insert_probe(wts_allocs)) {
             l.unlock();
             free(p);
             return nullptr;
@@ -1436,7 +1420,7 @@ HANDLE wts_open_server_impl(const std::string &name, bool has_name, bool is_ex)
     srv_name.assign(src_name);
     tt::ScopedLock l(wts_srv_lock);
     constexpr uintptr_t kMaxIds = (UINTPTR_MAX >> 2) - 2u;
-    if (wts_srv_handles.size() >= kMaxIds || !session_hash_insert_oom_ok(wts_srv_handles, srv_name.size())) {
+    if (wts_srv_handles.size() >= kMaxIds || !tt::try_hash_insert_probe(wts_srv_handles, srv_name.size())) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -2634,7 +2618,7 @@ BOOL wts_set_user_config_impl(const C *srv, const C *user, DWORD cls, const C *b
     tt::ScopedLock l(wts_srv_lock);
     auto uit = wts_user_cfgs.find(ukey);
     if (uit == wts_user_cfgs.end()) {
-        if (!session_hash_insert_oom_ok(wts_user_cfgs, ukey.size())) {
+        if (!tt::try_hash_insert_probe(wts_user_cfgs, ukey.size())) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }

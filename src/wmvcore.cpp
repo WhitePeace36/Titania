@@ -1569,16 +1569,9 @@ public:
     {
         WORD s = a.stream;
         if (!tt::try_vec_grow(attrs, attrs.size() + 1)) return false;
-        if (attr_stream_counts.find(s) == attr_stream_counts.end()) {
-            size_t need = 64u;
-            if (attr_stream_counts.size() + 1u >= attr_stream_counts.bucket_count()) {
-                size_t bkt = 0;
-                if (!tt::checked_mul(std::max<size_t>(attr_stream_counts.bucket_count(), 16u), 3u * sizeof(void *), &bkt) ||
-                    __builtin_add_overflow(need, bkt, &need))
-                    return false;
-            }
-            if (!tt::try_alloc_probe(need)) return false;
-        }
+        if (attr_stream_counts.find(s) == attr_stream_counts.end() &&
+            !tt::try_hash_insert_probe(attr_stream_counts))
+            return false;
         attrs.push_back(std::move(a));
         attr_stream_counts[s]++;
         return true;

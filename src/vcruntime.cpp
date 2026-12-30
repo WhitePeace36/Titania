@@ -230,21 +230,6 @@ std::string undecorate_type(const char *mangled)
 pthread_mutex_t names_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<char *> name_cache;                        /* fallback undecorated RTTI names freed on dtor */
 
-template <class C>
-bool vcrt_hash_insert_oom_ok(const C &c) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 } // namespace
 
 /* ---- RTTI ----
@@ -536,7 +521,7 @@ static CDECL const char *tt___std_type_info_name(type_info_data *d, void *list)
     bool inserted = false;
     {
         tt::ScopedLock l(names_lock);
-        if (vcrt_hash_insert_oom_ok(name_cache) &&
+        if (tt::try_hash_insert_probe(name_cache) &&
             __atomic_compare_exchange_n(&d->undecorated, &expected, s, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             name_cache.insert(s);
             inserted = true;

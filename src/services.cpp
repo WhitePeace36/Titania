@@ -3961,21 +3961,6 @@ struct ResumeSlot { std::string last; uint32_t refs; };
 static pthread_mutex_t g_resume_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<DWORD, ResumeSlot> g_resume;
 static uint16_t g_resume_tag = 0;   /* advances on retire (1..0xFFFF) so retired handles are not immediately reused */
-template <typename Map>
-static bool svc_map_insert_oom_ok(const Map &m, size_t extra = 0)
-{
-    size_t need = sizeof(typename Map::value_type) + 64u;
-    if (!tt::checked_add(need, extra, &need)) return false;
-    size_t next_sz = 0;
-    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= m.bucket_count()) {
-        size_t nb = std::max<size_t>(m.bucket_count(), (size_t)16u);
-        size_t bbytes = 0;
-        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
 static DWORD resume_handle(DWORD pos, const std::string &last)
 {
     tt::ScopedLock l(g_resume_lock);
@@ -3996,7 +3981,7 @@ static DWORD resume_handle(DWORD pos, const std::string &last)
         h = next;
     }
     size_t extra = 0;
-    if (tt::checked_add(last.size(), (size_t)1u, &extra) && svc_map_insert_oom_ok(g_resume, extra))
+    if (tt::checked_add(last.size(), (size_t)1u, &extra) && tt::try_hash_insert_probe(g_resume, extra))
         g_resume.emplace(h, ResumeSlot{ last, 1u });
     return h;
 }
@@ -4946,10 +4931,6 @@ DWORD tt_notify_service_status_change(HANDLE h, DWORD mask, void *notify_raw, bo
         if (scm && !sh->scm_seen) { sh->known = std::move(now); sh->scm_seen = true; }
         if (r.bit) sh->last_notify_state = r.state;
         else {
-            size_t extra = 0;
-            if (!tt::checked_add(sh->name.size(), (size_t)1u, &extra) ||
-                !svc_map_insert_oom_ok(g_svc_watches, extra))
-                return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
             if (g_svc_kick < 0) __atomic_store_n(&g_svc_kick, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), __ATOMIC_RELEASE);
             if (g_svc_kick < 0) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
             if (!g_svc_watcher_running) {
@@ -4962,6 +4943,10 @@ DWORD tt_notify_service_status_change(HANDLE h, DWORD mask, void *notify_raw, bo
                 if (rc != 0) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
                 g_svc_watcher_running = true;
             }
+            size_t extra = 0;
+            if (!tt::checked_add(sh->name.size(), (size_t)1u, &extra) ||
+                !tt::try_hash_insert_probe(g_svc_watches, extra))
+                return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
             g_svc_watches.emplace(sh, SvcWatch{ sh, ++g_svc_watch_id, sh->name, sh->builtin, mask, notify, cb, th.release(), wide });
         }
     }

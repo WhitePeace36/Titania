@@ -924,17 +924,7 @@ static WINAPI NTSTATUS_ tt_NtCreateWnfStateName(uint64_t *state_out, ULONG name_
     {
         tt::ScopedLock lk(wnf_store_lock);
         auto &stmap = wnf_states();
-        size_t need = sizeof(std::pair<const uint64_t, wnf_state_entry>) + 64u, next_sz = 0;
-        if (!tt::checked_add(need, sd_buf.size(), &need) || !tt::checked_add(stmap.size(), (size_t)1u, &next_sz))
-            return ST_NO_MEMORY;
-        if (next_sz >= stmap.bucket_count()) {
-            size_t base = stmap.bucket_count() > (size_t)16u ? stmap.bucket_count() : (size_t)16u;
-            size_t rehash_bytes = 0;
-            if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-                !tt::checked_add(need, rehash_bytes, &need))
-                return ST_NO_MEMORY;
-        }
-        if (!tt::try_alloc_probe(need)) return ST_NO_MEMORY;
+        if (!tt::try_hash_insert_probe(stmap, sd_buf.size())) return ST_NO_MEMORY;
         uint64_t seq = wnf_next_seq++;
         uint64_t raw = 1ull /* Version=1 */
                      | ((uint64_t)(name_lifetime_arg & 3u) << 4)
@@ -1213,17 +1203,7 @@ NTSTATUS tt_wnf_rtl_publish(uint64_t state_name, const void *type_id, const void
         auto it = stmap.find(state_name);
         if (it == stmap.end()) {
             if (check_stamp && 0u != match_stamp) return (NTSTATUS)ST_UNSUCCESSFUL;
-            size_t need = sizeof(std::pair<const uint64_t, wnf_state_entry>) + 64u, next_sz = 0;
-            if (!tt::checked_add(need, (size_t)len, &need) || !tt::checked_add(stmap.size(), (size_t)1u, &next_sz))
-                return (NTSTATUS)ST_NO_MEMORY;
-            if (next_sz >= stmap.bucket_count()) {
-                size_t base = stmap.bucket_count() > (size_t)16u ? stmap.bucket_count() : (size_t)16u;
-                size_t rehash_bytes = 0;
-                if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-                    !tt::checked_add(need, rehash_bytes, &need))
-                    return (NTSTATUS)ST_NO_MEMORY;
-            }
-            if (!tt::try_alloc_probe(need)) return (NTSTATUS)ST_NO_MEMORY;
+            if (!tt::try_hash_insert_probe(stmap, (size_t)len)) return (NTSTATUS)ST_NO_MEMORY;
             wnf_state_entry e{};
             e.name = state_name;
             e.max_size = 4096u;

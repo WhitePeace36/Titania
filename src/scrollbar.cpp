@@ -102,20 +102,6 @@ pthread_rwlock_t sb_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<HWND, sb_win> sb_map;
 std::unordered_map<HWND, flat_sb> flat_map;
 
-template <typename M>
-bool sb_map_probe_insert(const M &m)
-{
-    size_t need = sizeof(typename M::value_type) + 4u * sizeof(void *);
-    const size_t bc = m.bucket_count();
-    if (m.size() >= bc || bc - m.size() <= 1u) {
-        size_t rb = 0;
-        size_t nb = bc > 16u ? bc : 16u;
-        if (__builtin_mul_overflow(nb, 3u * sizeof(void *), &rb) || need > SIZE_MAX - rb) return false;
-        need += rb;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 /* the bar being tracked (one mouse, one at a time) */
 struct tracking { HWND hwnd = nullptr; int bar = -1, hit = HIT_NOWHERE, val = 0; bool pressed = false; };
 tracking track;
@@ -164,7 +150,7 @@ sb_info *info_of(HWND h, int bar, bool alloc)   /* sb_lock held */
     if (bar == SB_CTL) return it != sb_map.end() && it->second.ctl ? &it->second.bar[SB_CTL] : nullptr;
     if (it != sb_map.end() && it->second.std) return &it->second.bar[bar];
     if (!alloc) return nullptr;
-    if (it == sb_map.end() && !sb_map_probe_insert(sb_map)) return nullptr;
+    if (it == sb_map.end() && !tt::try_hash_insert_probe(sb_map)) return nullptr;
     sb_win &w = it != sb_map.end() ? it->second : sb_map[h];
     w.std = true;
     w.bar[SB_HORZ] = w.bar[SB_VERT] = sb_info();
@@ -1302,7 +1288,7 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         {
             tt::ScopedWrLock l(sb_lock);
             auto it = sb_map.find(h);
-            if (it == sb_map.end() && !sb_map_probe_insert(sb_map)) return FALSE;
+            if (it == sb_map.end() && !tt::try_hash_insert_probe(sb_map)) return FALSE;
             sb_win &w = it != sb_map.end() ? it->second : sb_map[h];
             w = sb_win(); w.ctl = true; w.bar[SB_CTL].max = 0;
             if (has_cs && (cs.style & 0x08000000 /* WS_DISABLED */)) w.bar[SB_CTL].flags = ESB_DISABLE_BOTH;
@@ -1430,7 +1416,7 @@ static WINAPI BOOL tt_InitializeFlatSB(HWND h)
     tt_window *tw = tt_window_get(h);
     if (!tw || __atomic_load_n(&tw->destroyed, __ATOMIC_ACQUIRE)) return FALSE;
     if (flat_map.find(h) != flat_map.end()) return TRUE;
-    if (!sb_map_probe_insert(flat_map)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
+    if (!tt::try_hash_insert_probe(flat_map)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
     auto [it, inserted] = flat_map.emplace(h, f);
     (void)inserted;
     flat_bloom_add_locked(h);

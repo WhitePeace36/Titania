@@ -286,18 +286,8 @@ TempPropBox *acquire_temp_prop_box(const wstr &path, bool create, std::string *o
             win->pin();
             win->write_gen++;
         } else {
-            size_t probe_bytes = sizeof(std::pair<const std::string, TempPropBox *>) + 4 * sizeof(void *);
             size_t key_extra = key.size() > 15 ? key.size() + 1 : 0;
-            size_t rehash_bytes = 0;
-            if (temp_props_by_path.size() + 1 >= temp_props_by_path.bucket_count()) {
-                size_t next_b = temp_props_by_path.bucket_count() ? temp_props_by_path.bucket_count() : 16u;
-                if (!tt::checked_mul(next_b, (size_t)(3u * sizeof(void *)), &rehash_bytes)) rehash_bytes = SIZE_MAX;
-            }
-            size_t total_probe = 0;
-            if (rehash_bytes != SIZE_MAX &&
-                tt::checked_add(probe_bytes, key_extra, &total_probe) &&
-                tt::checked_add(total_probe, rehash_bytes, &total_probe) &&
-                tt::try_alloc_probe(total_probe)) {
+            if (tt::try_hash_insert_probe(temp_props_by_path, key_extra)) {
                 nb->pin(); /* map owns 1 ref, caller owns 1 ref */
                 nb->write_gen = 1;
                 temp_props_by_path.emplace(key, nb);

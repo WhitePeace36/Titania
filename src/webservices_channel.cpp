@@ -6659,17 +6659,7 @@ HRESULT WINAPI WsAbandonCall(WS_SERVICE_PROXY *serviceProxy, ULONG callId, WS_ER
     if (!pref) return E_INVALIDARG;
     tt::ScopedLock l(serviceProxy->lock);
     if (serviceProxy->abandonedCalls.count(callId)) return S_OK;
-    size_t next = 0, probeBytes = sizeof(ULONG) + 64u;
-    if (!tt::checked_add(serviceProxy->abandonedCalls.size(), (size_t)1u, &next)) return E_OUTOFMEMORY;
-    size_t bc = serviceProxy->abandonedCalls.bucket_count();
-    if (bc == 0 || next >= bc) {
-        size_t base = bc >= 16u ? bc : 16u;
-        size_t bbytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bbytes) ||
-            !tt::checked_add(probeBytes, bbytes, &probeBytes))
-            return E_OUTOFMEMORY;
-    }
-    if (!tt::try_alloc_probe(probeBytes)) return E_OUTOFMEMORY;
+    if (!tt::try_hash_insert_probe(serviceProxy->abandonedCalls)) return E_OUTOFMEMORY;
     serviceProxy->abandonedCalls.insert(callId);
     return S_OK;
 }
