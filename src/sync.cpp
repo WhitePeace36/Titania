@@ -2811,7 +2811,8 @@ struct timer_apc : tt_apc {
 static WINAPI void timer_apc_run(ULONG_PTR p)
 {
     const timer_call *c = (const timer_call *)p;
-    c->fn(c->arg, (DWORD)c->ft, (DWORD)(c->ft >> 32));   /* PTIMERAPCROUTINE(arg, low, high): when it fired */
+    if (c->fn && tt_code_callable((const void *)c->fn))
+        c->fn(c->arg, (DWORD)c->ft, (DWORD)(c->ft >> 32));   /* PTIMERAPCROUTINE(arg, low, high): when it fired */
 }
 
 static __attribute__((noinline, cold)) void apc_await(struct tt_apc *a)
@@ -3094,11 +3095,31 @@ static WINAPI __attribute__((noinline, cold)) bool ms_call_extra(bool (*f)(void)
  * ping-pong and LIFO spinning-waiter handoff without double-spinning on top of app spin loops.
  * TITANIA_WAIT_SPIN_US sets the budget (0 turns it off). */
 int wait_spin = -1;   /* pause iterations (iocp.cpp reads it, too) */
-/* Separate per-thread adaptive spin trackers for kernel-object waits (WaitForSingleObject/Multi)
- * vs user-mode WaitOnAddress/CONDITION_VARIABLE so long frame/network/audio waits never disable
- * spinning on short job-queue handoffs. */
-static __thread unsigned obj_spin_misses, obj_spin_skips;
-static __thread unsigned addr_spin_misses, addr_spin_skips;
+/* Separate per-thread adaptive spin trackers for kernel-object waits, user-mode
+ * WaitOnAddress/CONDITION_VARIABLE, CRITICAL_SECTION, and SRWLOCK so long waits never disable
+ * spinning on short handoffs. Gradual miss decay (if (m) m-- on hit), capped at skip threshold 3:
+ * 1 miss -> n>>1, 2 misses -> n>>2, >=3 misses -> skip 15/16 and probe at n>>2 (always >= 1). */
+struct spin_adapt { unsigned misses, skips; };
+static __thread spin_adapt obj_spin_state;
+static __thread spin_adapt addr_spin_state;
+static __thread spin_adapt cs_spin_state;
+static __thread spin_adapt srw_spin_state;
+static TT_AI int spin_adapt_budget(spin_adapt *st, int n)
+{
+    if (n <= 0) return 0;
+    unsigned m = st->misses;
+    if (m >= 3u) {
+        if (++st->skips < 16u) return 0;
+        st->skips = 0;
+        return (n + 3) >> 2;
+    }
+    st->skips = 0;
+    if (m == 2u) return (n + 3) >> 2;
+    if (m == 1u) return (n + 1) >> 1;
+    return n;
+}
+static TT_AI void spin_adapt_hit(spin_adapt *st) { if (st->misses) st->misses--; }
+static TT_AI void spin_adapt_miss(spin_adapt *st) { if (st->misses < 3u) st->misses++; }
 static WINAPI __attribute__((noinline, cold)) int ms_wait_spin_init(void)
 {
     const char *e = getenv("TITANIA_WAIT_SPIN_US");
@@ -3435,33 +3456,20 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
             if (!spun && count) {
                 spun = true;
                 int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
-                if (n < 0) n = ms_wait_spin_init();
-                if (obj_spin_misses >= 3 && ++obj_spin_skips < 16) n = 0;
-                else if (obj_spin_misses >= 2) n = (n + 1) >> 1;
+                if (__builtin_expect(n < 0, 0)) n = ms_wait_spin_init();
+                n = spin_adapt_budget(&obj_spin_state, n);
                 if (n) {
-                    obj_spin_skips = 0;
-                    int total = 0, limit = n;
-                    const int total_cap = n * 2;
-                    tt_object *track = (count == 1 && !all) ? objs[0] : nullptr;
-                    void *seen_head = track ? (void *)__atomic_load_n(&track->wait_head, __ATOMIC_RELAXED) : nullptr;
                     bool woke = false;
-                    for (; total < limit; total++) {
-                        if (__atomic_load_n(&q.signaled, __ATOMIC_RELAXED) != Q_PENDING || __atomic_load_n(&me->wake_seq, __ATOMIC_RELAXED) != seq) {
+                    for (int i = 0; i < n; i++) {
+                        if (__atomic_load_n(&q.signaled, __ATOMIC_RELAXED) != Q_PENDING ||
+                            __atomic_load_n(&me->wake_seq, __ATOMIC_RELAXED) != seq) {
                             woke = true;
                             break;
                         }
-                        if (track && limit < total_cap) {
-                            void *hd = (void *)__atomic_load_n(&track->wait_head, __ATOMIC_RELAXED);
-                            if (hd != seen_head) {
-                                seen_head = hd;
-                                limit = total + n;
-                                if (limit > total_cap) limit = total_cap;
-                            }
-                        }
                         __builtin_ia32_pause();
                     }
-                    if (woke) { obj_spin_misses = 0; continue; }
-                    if (obj_spin_misses < 4) obj_spin_misses++;
+                    if (woke) { spin_adapt_hit(&obj_spin_state); continue; }
+                    spin_adapt_miss(&obj_spin_state);
                 }
             }
             struct timespec slice_abs, *pabs = NULL;
@@ -6695,25 +6703,35 @@ TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
     if (__builtin_expect(__atomic_load_n(&tt_process::shutdown_in_progress, __ATOMIC_RELAXED), 0) &&
         ms_cs_shutdown_orphaned(cs))
         return 0;
-    /* Bounded time-calibrated spin before sleeping: respect SpinCount == 0 (zero spins),
-     * skip spinning when sleepers are already queued (*f == 2) to avoid convoy CPU burn,
-     * and cap non-zero SpinCount (e.g. Win10 default 4000) to the calibrated wait_spin budget (~20 us). */
-    ULONG_PTR spin = (cur == 2) ? 0 : (cs->SpinCount & 0xFFFFFF);
-    if (spin > 0) {
+    /* Bounded adaptive spin before sleeping: respect SpinCount == 0 (zero spins), skip when sleepers
+     * are already queued (*f == 2), and cap to a short calibrated slice with gradual miss decay. */
+    ULONG_PTR spin_req = (cur == 2) ? 0 : (cs->SpinCount & 0xFFFFFF);
+    int spin = 0;
+    if (spin_req > 0) {
         int budget = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
-        if (budget < 0) budget = ms_wait_spin_init();
-        if (budget <= 0) spin = 0;
-        else if (spin > (ULONG_PTR)budget) spin = (ULONG_PTR)budget;
-    }
-    for (ULONG_PTR i = 0; i < spin; i++) {
-        uint32_t v = __atomic_load_n(f, __ATOMIC_RELAXED);
-        if (v == 0) {
-            c = 0;
-            if (__atomic_compare_exchange_n(f, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
-        } else if (v == 2) {
-            break;
+        if (__builtin_expect(budget < 0, 0)) budget = ms_wait_spin_init();
+        if (budget > 0) {
+            int base = (budget + 3) >> 2;
+            if (base > 128) base = 128;
+            if (spin_req < (ULONG_PTR)base) base = (int)spin_req;
+            spin = spin_adapt_budget(&cs_spin_state, base);
         }
-        __builtin_ia32_pause();
+    }
+    if (spin > 0) {
+        for (int i = 0; i < spin; i++) {
+            uint32_t v = __atomic_load_n(f, __ATOMIC_RELAXED);
+            if (v == 0) {
+                c = 0;
+                if (__atomic_compare_exchange_n(f, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                    spin_adapt_hit(&cs_spin_state);
+                    return 0;
+                }
+            } else if (v == 2) {
+                break;
+            }
+            __builtin_ia32_pause();
+        }
+        spin_adapt_miss(&cs_spin_state);
     }
     /* Drepper mutex: 2 = locked with waiters */
     if (c != 2) c = __atomic_exchange_n(f, 2, __ATOMIC_ACQUIRE);
@@ -6727,6 +6745,7 @@ TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
         } while (c != 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_blocked_futex = prev_futex;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
     return 0;
 }
@@ -6846,6 +6865,7 @@ static WINAPI NTSTATUS tt_RtlpWaitForCriticalSection(CRITICAL_SECTION *cs)
             if (__atomic_compare_exchange_n(&s->count, &cur, cur - 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 tt_blocked_futex = prev_futex;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 cs_sem_release(s);
                 return 0;
             }
@@ -6998,27 +7018,30 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_
     uint32_t *s = (uint32_t *)lp;
     int budget = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
     if (__builtin_expect(budget < 0, 0)) budget = ms_wait_spin_init();
-    int spin_lim = budget <= 0 ? 0 : (budget < 400 ? budget : 400);
-    bool barrier = false;
+    int spin_lim = 0;
+    if (budget > 0) {
+        int base = (budget + 3) >> 2;
+        if (base > 128) base = 128;
+        spin_lim = spin_adapt_budget(&srw_spin_state, base);
+    }
     bool yield_once = false;
-    for (int spin = 0; spin < spin_lim; spin++) {
-        uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
-        if (__builtin_expect((v & SRW_WWAIT_MASK) != 0, 0)) {
-            yield_once = ((v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0);
-            break;
+    if (spin_lim > 0) {
+        for (int spin = 0; spin < spin_lim; spin++) {
+            uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
+            if (__builtin_expect((v & SRW_WWAIT_MASK) != 0, 0)) {
+                yield_once = ((v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0);
+                break;
+            }
+            if ((v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0) {
+                if (__atomic_compare_exchange_n(s, &v, (v & ~SRW_WBARRIER) | SRW_EXCL, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                    spin_adapt_hit(&srw_spin_state);
+                    return srw_writer_done();
+                }
+                continue;
+            }
+            __builtin_ia32_pause();
         }
-        if ((v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0) {
-            if (__atomic_compare_exchange_n(s, &v, (v & ~SRW_WBARRIER) | SRW_EXCL, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return srw_writer_done();
-            continue;
-        }
-        /* Set SRW_WBARRIER to stop new readers from streaming in while active readers drain,
-         * avoiding both writer starvation and unnecessary futex_wait/futex_wake on short holds. */
-        if (!barrier && (v & SRW_SHARED_MASK) && !(v & (SRW_EXCL | SRW_WBARRIER | SRW_WWAIT_MASK | SRW_RTURN))) {
-            if (__atomic_compare_exchange_n(s, &v, v | SRW_WBARRIER, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-                barrier = true;
-            continue;
-        }
-        __builtin_ia32_pause();
+        spin_adapt_miss(&srw_spin_state);
     }
     if (!yield_once && spin_lim == 0) {
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
@@ -7064,8 +7087,14 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintpt
     uint32_t *s = (uint32_t *)lp;
     int budget = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
     if (__builtin_expect(budget < 0, 0)) budget = ms_wait_spin_init();
-    int spin_lim = budget <= 0 ? 0 : (budget < 400 ? budget : 400);
+    int spin_lim = 0;
+    if (budget > 0) {
+        int base = (budget + 3) >> 2;
+        if (base > 128) base = 128;
+        spin_lim = spin_adapt_budget(&srw_spin_state, base);
+    }
     bool slept = false;   /* a reader that has slept may enter in a readers' turn */
+    bool spin_missed = false;
     for (int spin = 0;; spin += spin < spin_lim) {   /* saturates: retries after waits never overflow it */
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
         /* Windows encodes an uncontended shared SRWLOCK as (count << 4) | 1 (bit 0 + upper count, no waiters);
@@ -7073,10 +7102,14 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintpt
         bool win_shared = (v & SRW_EXCL) && (v & SRW_SHARED_MASK) && !(v & (SRW_SWAIT | SRW_WBARRIER | SRW_WWAIT_MASK));
         if ((!(v & SRW_EXCL) && (!(v & (SRW_WBARRIER | SRW_WWAIT_MASK)) || (slept && (v & SRW_RTURN)))) || win_shared) {
             if ((v & SRW_SHARED_MASK) == SRW_SHARED_MASK) { __builtin_ia32_pause(); continue; }
-            if (__atomic_compare_exchange_n(s, &v, (v & ~SRW_EXCL) + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+            if (__atomic_compare_exchange_n(s, &v, (v & ~SRW_EXCL) + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                if (spin_lim > 0 && !spin_missed) spin_adapt_hit(&srw_spin_state);
+                return 0;
+            }
             continue;
         }
-        if (spin < spin_lim && !(v & (SRW_SWAIT | SRW_WWAIT_MASK))) { __builtin_ia32_pause(); continue; }
+        if (!spin_missed && spin < spin_lim && !(v & (SRW_SWAIT | SRW_WWAIT_MASK))) { __builtin_ia32_pause(); continue; }
+        if (spin_lim > 0 && !spin_missed) { spin_missed = true; spin_adapt_miss(&srw_spin_state); }
         if (srw_waiter_stopped(s, v)) {
             if (__atomic_compare_exchange_n(s, &v, (v & ~SRW_WBARRIER) + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
             continue;
@@ -7222,21 +7255,14 @@ static WINAPI TT_NOSP BOOL tt_RtlIsCriticalSectionLocked(CRITICAL_SECTION *cs) {
 static TT_AI bool spin_for_change(const uint32_t *word, uint32_t v)
 {
     int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
-    if (n < 0) n = ms_wait_spin_init();
+    if (__builtin_expect(n < 0, 0)) n = ms_wait_spin_init();
+    n = spin_adapt_budget(&addr_spin_state, n);
     if (!n) return false;
-    unsigned misses = addr_spin_misses;
-    if (misses >= 4) {
-        if (++addr_spin_skips < 8) return false;
-        n = (n + 3) >> 2;
-    } else if (misses >= 2) {
-        n = (n + 1) >> 1;
-    }
-    addr_spin_skips = 0;
     for (int i = 0; i < n; i++) {
-        if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != v) { addr_spin_misses = 0; return true; }
+        if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != v) { spin_adapt_hit(&addr_spin_state); return true; }
         __builtin_ia32_pause();
     }
-    if (addr_spin_misses < 4) addr_spin_misses++;
+    spin_adapt_miss(&addr_spin_state);
     return false;
 }
 

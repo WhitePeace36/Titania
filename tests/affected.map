@@ -22584,3 +22584,7 @@ src/lzexpand.cpp                      ^test_p3_ole_str_lz_cuda_1440\b
 src/dssenh.cpp                        ^test_p3_ole_str_lz_cuda_1440\b
 src/msvcrt_str.cpp                    ^test_p3_ole_str_lz_cuda_1440\b
 tests/test_p3_ole_str_lz_cuda_1440.c  ^test_p3_ole_str_lz_cuda_1440\b
+# test_h46_p1_spn01_03_sync_1440: Bug Hunt 46 P1 sync/spin/APC + GDI fast_mu
+src/sync.cpp                          ^test_h46_p1_spn01_03_sync_1440\b
+src/gdi_internal.h                    ^test_h46_p1_spn01_03_sync_1440\b
+tests/test_h46_p1_spn01_03_sync_1440.c ^test_h46_p1_spn01_03_sync_1440\b

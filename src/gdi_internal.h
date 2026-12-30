@@ -202,22 +202,44 @@ struct gdi_guard_ms {
     gdi_guard_ms(const gdi_guard_ms &) = delete;
     gdi_guard_ms &operator=(const gdi_guard_ms &) = delete;
 };
-static inline void gdi_obj_fast_lock(gdi_obj *o)
+static WINAPI __attribute__((noinline, cold)) void gdi_obj_fast_lock_slow(uint32_t *mu)
 {
-    uint32_t z = 0;
-    while (!__atomic_compare_exchange_n(&o->fast_mu, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        z = 0;
+    int spin = tt_wait_spin_budget() > 0 ? 32 : 0;
+    for (int i = 0; i < spin; i++) {
+        uint32_t v = __atomic_load_n(mu, __ATOMIC_RELAXED);
+        if (v == 0u) {
+            if (__atomic_compare_exchange_n(mu, &v, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return;
+            continue;
+        }
+        if (v == 2u) break;
         __builtin_ia32_pause();
     }
+    /* No tt_ns_blocked: caller holds a GDI reader stripe (gdi_shared_guard) and must not be suspended before releasing it. */
+    while (__atomic_exchange_n(mu, 2u, __ATOMIC_ACQUIRE) != 0u)
+        tt_futex_wait(mu, 2u, nullptr);
+}
+static WINAPI __attribute__((noinline, cold)) void gdi_obj_fast_wake(uint32_t *mu)
+{
+    tt_futex_wake(mu, 1);
+}
+static inline void gdi_obj_fast_lock(gdi_obj *o)
+{
+    uint32_t z = 0u;
+    if (__builtin_expect(__atomic_load_n(&o->fast_mu, __ATOMIC_RELAXED) != 0u ||
+                         !__atomic_compare_exchange_n(&o->fast_mu, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+        gdi_obj_fast_lock_slow(&o->fast_mu);
 }
 static inline bool gdi_obj_fast_trylock(gdi_obj *o)
 {
-    uint32_t z = 0;
+    if (__builtin_expect(__atomic_load_n(&o->fast_mu, __ATOMIC_RELAXED) != 0u, 0)) return false;
+    uint32_t z = 0u;
     return __atomic_compare_exchange_n(&o->fast_mu, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 static inline void gdi_obj_fast_unlock(gdi_obj *o)
 {
-    __atomic_store_n(&o->fast_mu, 0u, __ATOMIC_RELEASE);
+    if (__builtin_expect(__atomic_exchange_n(&o->fast_mu, 0u, __ATOMIC_RELEASE) == 2u, 0))
+        gdi_obj_fast_wake(&o->fast_mu);
 }
 static constexpr uint32_t DC_FAST_SLOTS = 4096u;
 struct alignas(64) dc_blt_slot {
