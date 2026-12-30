@@ -62,8 +62,7 @@ bool probe_hstring_valid(HSTRING h, bool need_ref_write, const WCHAR **buf_out =
     if (!h) return true;
     NTSTATUS st = 0;
     hstr_ hdr{};
-    if (!tt_probe_read_range(h, offsetof(hstr_, refs), &st)) return false;
-    memcpy(&hdr, h, offsetof(hstr_, refs));
+    if (!tt_peek_copy(&hdr, h, offsetof(hstr_, refs))) return false;
     if (hdr.len > HSTRING_MAX_CHARS_) return false;
     if (hdr.len && (!hdr.buf || !tt_probe_read_range(hdr.buf, (size_t)hdr.len * sizeof(WCHAR), &st))) return false;
     if (need_ref_write && !(hdr.flags & HSTR_FLAG_REF)) {
@@ -71,6 +70,15 @@ bool probe_hstring_valid(HSTRING h, bool need_ref_write, const WCHAR **buf_out =
     }
     if (buf_out) *buf_out = hdr.buf;
     if (len_out) *len_out = hdr.len;
+    return true;
+}
+
+bool trybuf_peek_guest(tt::TryBuf &b, const void *src, size_t n, bool *oom)
+{
+    *oom = false;
+    if (!n) return true;
+    if (!b.resize(n)) { *oom = true; return false; }
+    if (!tt_peek_copy(b.data(), src, n)) { b.clear(); return false; }
     return true;
 }
 
@@ -241,21 +249,47 @@ WINAPI unsigned char *tt_hstring_user_marshal(ULONG *flags, unsigned char *buf, 
             raise_rpc(ndr::RPC_S_OUT_OF_MEMORY);
             return base;
         }
-        um_put<DWORD>(buf, ptr == 8 ? WDT_INPROC64_CALL_ : WDT_INPROC_CALL_);
+        tt::UnwindUndo dup_undo(dup, [](void *p) {
+            if (p) api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")((HSTRING)p);
+        });
+        unsigned char wire[16] = {};
+        DWORD tag = ptr == 8 ? WDT_INPROC64_CALL_ : WDT_INPROC_CALL_;
         uint64_t raw = (uintptr_t)dup;
-        memset(buf, 0, ptr - 4);   /* the padding before an 8-byte handle */
-        memcpy(base + ptr, &raw, ptr);
+        memcpy(wire, &tag, sizeof(tag));
+        memcpy(wire + ptr, &raw, ptr);
+        if (!tt_poke_copy(base, wire, (size_t)2 * ptr)) {
+            dup_undo.end();
+            if (dup) api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(dup);
+            raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
+            return nullptr;
+        }
+        dup_undo.end();
         return base + 2 * ptr;
     }
-    if (!tt_probe_write_range(base, 8u + (size_t)len * 2u, &st)) {
+    size_t pay_bytes = (size_t)len * 2u;
+    if (!tt_probe_write_range(base, 8u + pay_bytes, &st)) {
         raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
         return nullptr;
     }
-    um_put<DWORD>(buf, ptr == 8 ? WDT_INPROC64_CALL_ : WDT_INPROC_CALL_);
-    um_put<DWORD>(buf, len * 2);
-    if (len && s) {
-        memcpy(buf, s, (size_t)len * 2);
-        buf += (size_t)len * 2;
+    DWORD hdr[2] = { ptr == 8 ? WDT_INPROC64_CALL_ : WDT_INPROC_CALL_, len * 2 };
+    if (!tt_poke_copy(base, hdr, sizeof(hdr))) {
+        raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
+        return nullptr;
+    }
+    buf = base + 8;
+    if (pay_bytes && s) {
+        unsigned char chunk[4096];
+        size_t off = 0;
+        while (off < pay_bytes) {
+            size_t n = pay_bytes - off < sizeof(chunk) ? pay_bytes - off : sizeof(chunk);
+            if (!tt_peek_copy(chunk, (const unsigned char *)s + off, n) ||
+                !tt_poke_copy(buf + off, chunk, n)) {
+                raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
+                return nullptr;
+            }
+            off += n;
+        }
+        buf += pay_bytes;
     }
     return buf;
 }
@@ -275,7 +309,7 @@ static void hstring_unmarshal_w(Wire &w, bool inproc, HSTRING *ph, bool wide)
         const ULONG ptr = hstr_ptr_size(wide);
         uint64_t raw = 0;
         if (!w.need(2 * ptr - 4)) return;
-        memcpy(&raw, w.p + ptr - 4, ptr);
+        if (!tt_peek_copy(&raw, w.p + ptr - 4, ptr)) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }
         if ((uint64_t)(uintptr_t)raw != raw) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }   /* a 64-bit handle in a 32-bit process */
         out = (HSTRING)(uintptr_t)raw;   /* the reference the marshaller took */
         if (out && !probe_hstring_valid(out, true)) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }
@@ -575,23 +609,25 @@ static WINAPI HRESULT tt_InternalIrotRegister(const MonikerComparisonData_ *mk_d
 {
     if (tt_com_apartment() < 0) return (HRESULT)0x80080003u /* CO_E_OBJSRV_RPC_FAILURE */;
     if (!mk_data || !obj || !mk || !cookie) return E_INVALIDARG;
-    if (!tt_mem_readable(mk_data, sizeof(ULONG)) || !tt_mem_readable(obj, sizeof(ULONG)) ||
-        !tt_mem_readable(mk, sizeof(ULONG)) || !tt_mem_writable(cookie, sizeof(*cookie)))
+    ULONG klen = 0, olen = 0, mlen = 0;
+    if (!tt_peek_copy(&klen, &mk_data->ulCntData, sizeof(klen)) ||
+        !tt_peek_copy(&olen, &obj->ulCntData, sizeof(olen)) ||
+        !tt_peek_copy(&mlen, &mk->ulCntData, sizeof(mlen)) ||
+        !tt_mem_writable(cookie, sizeof(*cookie)))
         return E_INVALIDARG;
-    if (ft && !tt_mem_readable(ft, sizeof(*ft))) return E_INVALIDARG;
-    if (ctxt_handle && !tt_mem_writable(ctxt_handle, sizeof(*ctxt_handle))) return E_INVALIDARG;
-    ULONG klen = mk_data->ulCntData, olen = obj->ulCntData, mlen = mk->ulCntData;
-    if ((klen && !tt_mem_readable(mk_data->abData, klen)) ||
-        (olen && !tt_mem_readable(obj->abData, olen)) ||
-        (mlen && !tt_mem_readable(mk->abData, mlen)))
-        return E_INVALIDARG;
-    tt::TryBuf kbuf, obuf, mbuf;
-    if (!kbuf.append(mk_data->abData, klen) ||
-        !obuf.append(obj->abData, olen) ||
-        !mbuf.append(mk->abData, mlen))
-        return E_OUTOFMEMORY;
     tt_irot_filetime ft_copy{};
-    if (ft) { ft_copy.dwLowDateTime = ft->dwLowDateTime; ft_copy.dwHighDateTime = ft->dwHighDateTime; }
+    if (ft) {
+        FILETIME_ ft_in{};
+        if (!tt_peek_copy(&ft_in, ft, sizeof(ft_in))) return E_INVALIDARG;
+        ft_copy.dwLowDateTime = ft_in.dwLowDateTime;
+        ft_copy.dwHighDateTime = ft_in.dwHighDateTime;
+    }
+    if (ctxt_handle && !tt_mem_writable(ctxt_handle, sizeof(*ctxt_handle))) return E_INVALIDARG;
+    tt::TryBuf kbuf, obuf, mbuf;
+    bool oom = false;
+    if (!trybuf_peek_guest(kbuf, mk_data->abData, klen, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (!trybuf_peek_guest(obuf, obj->abData, olen, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (!trybuf_peek_guest(mbuf, mk->abData, mlen, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     DWORD ck = 0;
     HRESULT hr = tt_rot_irot_register((const BYTE *)kbuf.data(), kbuf.size(), (const BYTE *)obuf.data(), obuf.size(),
                                       (const BYTE *)mbuf.data(), mbuf.size(), ft ? &ft_copy : nullptr, flags, &ck);
@@ -623,11 +659,11 @@ static WINAPI HRESULT tt_InternalIrotRevoke(DWORD cookie, void **ctxt_handle, In
 static WINAPI HRESULT tt_InternalIrotIsRunning(const MonikerComparisonData_ *mk_data)
 {
     if (tt_com_apartment() < 0) return E_NOTIMPL;
-    if (!mk_data || !tt_mem_readable(mk_data, sizeof(ULONG))) return E_INVALIDARG;
-    ULONG klen = mk_data->ulCntData;
-    if (klen && !tt_mem_readable(mk_data->abData, klen)) return E_INVALIDARG;
+    ULONG klen = 0;
+    if (!mk_data || !tt_peek_copy(&klen, &mk_data->ulCntData, sizeof(klen))) return E_INVALIDARG;
     tt::TryBuf key;
-    if (!key.append(mk_data->abData, klen)) return E_OUTOFMEMORY;
+    bool oom = false;
+    if (!trybuf_peek_guest(key, mk_data->abData, klen, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     return tt_rot_irot_is_running(0, (const BYTE *)key.data(), key.size());
 }
 
@@ -636,47 +672,48 @@ static WINAPI HRESULT tt_InternalIrotGetObject(const MonikerComparisonData_ *mk_
 {
     (void)dwReserved1; (void)dwReserved2;
     if (tt_com_apartment() < 0) return E_NOTIMPL;
-    if (!mk_data || !obj || !tt_mem_writable(obj, sizeof(*obj))) return E_INVALIDARG;
-    *obj = nullptr;
-    if (cookie) {
-        if (!tt_mem_writable(cookie, sizeof(*cookie))) return E_INVALIDARG;
-        *cookie = 0;
-    }
-    if (!tt_mem_readable(mk_data, sizeof(ULONG))) return E_INVALIDARG;
-    ULONG klen = mk_data->ulCntData;
-    if (klen && !tt_mem_readable(mk_data->abData, klen)) return E_INVALIDARG;
+    if (!mk_data || !obj || !tt_poke(obj, (InterfaceData_ *)nullptr)) return E_INVALIDARG;
+    if (cookie && !tt_poke(cookie, (DWORD)0)) return E_INVALIDARG;
+    ULONG klen = 0;
+    if (!tt_peek_copy(&klen, &mk_data->ulCntData, sizeof(klen))) return E_INVALIDARG;
     tt::TryBuf key;
-    if (!key.append(mk_data->abData, klen)) return E_OUTOFMEMORY;
+    bool oom = false;
+    if (!trybuf_peek_guest(key, mk_data->abData, klen, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     BYTE *od = nullptr;
     DWORD ck = 0;
     HRESULT hr = tt_rot_irot_get_object(0, (const BYTE *)key.data(), key.size(), &od, nullptr, &ck);
     if (hr < 0) return hr;
-    *obj = (InterfaceData_ *)od;
-    if (cookie) *cookie = ck;
+    if ((cookie && !tt_poke(cookie, ck)) || !tt_poke(obj, (InterfaceData_ *)od)) {
+        if (cookie) (void)tt_poke(cookie, (DWORD)0);
+        tt_CoTaskMemFree(od);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_InternalIrotNoteChangeTime(DWORD cookie, const FILETIME_ *ft)
 {
     if (tt_com_apartment() < 0) { tt_set_last_error(0); return (HRESULT)0x80080003u /* CO_E_OBJSRV_RPC_FAILURE */; }
-    if (!ft || !tt_mem_readable(ft, sizeof(*ft))) return E_INVALIDARG;
-    tt_irot_filetime t{ ft->dwLowDateTime, ft->dwHighDateTime };
+    FILETIME_ ft_in{};
+    if (!ft || !tt_peek_copy(&ft_in, ft, sizeof(ft_in))) return E_INVALIDARG;
+    tt_irot_filetime t{ ft_in.dwLowDateTime, ft_in.dwHighDateTime };
     return tt_rot_irot_note_change_time(cookie, &t);
 }
 
 static WINAPI HRESULT tt_InternalIrotGetTimeOfLastChange(const MonikerComparisonData_ *mk_data, FILETIME_ *ft)
 {
     if (tt_com_apartment() < 0) return E_NOTIMPL;
-    if (!mk_data || !ft || !tt_mem_readable(mk_data, sizeof(ULONG)) || !tt_mem_writable(ft, sizeof(*ft))) return E_INVALIDARG;
-    ULONG klen = mk_data->ulCntData;
-    if (klen && !tt_mem_readable(mk_data->abData, klen)) return E_INVALIDARG;
+    ULONG klen = 0;
+    if (!mk_data || !ft || !tt_peek_copy(&klen, &mk_data->ulCntData, sizeof(klen)) || !tt_mem_writable(ft, sizeof(*ft)))
+        return E_INVALIDARG;
     tt::TryBuf key;
-    if (!key.append(mk_data->abData, klen)) return E_OUTOFMEMORY;
+    bool oom = false;
+    if (!trybuf_peek_guest(key, mk_data->abData, klen, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     tt_irot_filetime found_time{};
     HRESULT hr = tt_rot_irot_get_time(0, (const BYTE *)key.data(), key.size(), &found_time);
     if (hr < 0) return hr;
-    ft->dwLowDateTime = found_time.dwLowDateTime;
-    ft->dwHighDateTime = found_time.dwHighDateTime;
+    FILETIME_ out_ft{ found_time.dwLowDateTime, found_time.dwHighDateTime };
+    if (!tt_poke_copy(ft, &out_ft, sizeof(out_ft))) return E_INVALIDARG;
     return S_OK;
 }
 

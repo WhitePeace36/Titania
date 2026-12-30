@@ -1319,6 +1319,10 @@ public:
             }
         }
         if (!found) {
+            if (!tt::try_vec_grow(props_, props_.size() + 1)) {
+                pthread_mutex_unlock(&lock_);
+                return E_OUTOFMEMORY;
+            }
             Entry ne;
             ne.key = std::move(key);
             ne.data = std::move(bytes);
@@ -1550,6 +1554,20 @@ static std::u16string u16_from_uint(unsigned v)
     return out;
 }
 
+template <class C>
+static bool fusion_hash_oom_ok(const C &c) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t bc = c.bucket_count() >= (size_t)16u ? c.bucket_count() : (size_t)16u;
+        size_t rehash = 0;
+        if (!tt::checked_mul(bc, (size_t)3u * sizeof(void *), &rehash) || !tt::checked_add(need, rehash, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 class AssemblyNameImpl;
 static pthread_mutex_t g_live_asm_names_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<AssemblyNameImpl *> g_live_asm_names;
@@ -1611,17 +1629,27 @@ public:
         return false;
     }
 
-    AssemblyNameImpl()
+    bool published_ = false;
+    AssemblyNameImpl() = default;
+    bool publish()
     {
         pthread_mutex_lock(&g_live_asm_names_lock);
+        if (!fusion_hash_oom_ok(g_live_asm_names)) {
+            pthread_mutex_unlock(&g_live_asm_names_lock);
+            return false;
+        }
         g_live_asm_names.insert(this);
+        published_ = true;
         pthread_mutex_unlock(&g_live_asm_names_lock);
+        return true;
     }
     ~AssemblyNameImpl()
     {
-        pthread_mutex_lock(&g_live_asm_names_lock);
-        g_live_asm_names.erase(this);
-        pthread_mutex_unlock(&g_live_asm_names_lock);
+        if (published_) {
+            pthread_mutex_lock(&g_live_asm_names_lock);
+            g_live_asm_names.erase(this);
+            pthread_mutex_unlock(&g_live_asm_names_lock);
+        }
         magic_ = 0;
         pthread_mutex_destroy(&lock_);
     }
@@ -2257,6 +2285,23 @@ public:
         BOOL retarget = 0;
     };
 
+    bool try_identity(AsmIdentity &id)
+    {
+        pthread_mutex_lock(&lock_);
+        if (!tt::try_str_reserve(id.name, name_.size()) ||
+            !tt::try_str_reserve(id.culture, culture_.size())) {
+            pthread_mutex_unlock(&lock_);
+            return false;
+        }
+        id.name = name_;
+        memcpy(id.version, version_, sizeof id.version);
+        id.culture = culture_;
+        memcpy(id.pubkey_token, pubkey_token_, 8);
+        id.pekind = pekind_;
+        pthread_mutex_unlock(&lock_);
+        return true;
+    }
+
     AsmIdentity identity()
     {
         AsmIdentity id;
@@ -2411,7 +2456,10 @@ public:
     AssemblyNameImpl *clone_internal(bool finalized)
     {
         auto *copy = new (std::nothrow) AssemblyNameImpl();
-        if (!copy) return nullptr;
+        if (!copy || !copy->publish()) {
+            if (copy) copy->Release();
+            return nullptr;
+        }
 
         pthread_mutex_lock(&lock_);
         copy->gac_path_ = gac_path_;
@@ -2554,7 +2602,10 @@ static WINAPI HRESULT tt_CreateAssemblyNameObject(IAssemblyName_ **ppAssemblyNam
         return E_INVALIDARG;
 
     auto *obj = new (std::nothrow) AssemblyNameImpl();
-    if (!obj) return E_OUTOFMEMORY;
+    if (!obj || !obj->publish()) {
+        if (obj) obj->Release();
+        return E_OUTOFMEMORY;
+    }
 
     if (dwFlags & CANOF_PARSE_DISPLAY_NAME_) {
         HRESULT hr = obj->parse_display_name(input);
@@ -3093,7 +3144,10 @@ static void scan_gac_root(const GacRootSpec &spec, const AssemblyNameImpl::Snaps
                 continue;
 
             auto *cand = new (std::nothrow) AssemblyNameImpl();
-            if (!cand) continue;
+            if (!cand || !cand->publish()) {
+                if (cand) cand->Release();
+                continue;
+            }
             cand->has_name_ = true;
             cand->name_ = asm_name_u16;
             if (hr_failed(cand->parse_version_str(ver_u16)) || (cand->ver_mask_ & 0x0F) != 0x0F ||
@@ -3826,9 +3880,20 @@ public:
         pthread_mutex_lock(&g_fusion_lock);
         std::vector<AssemblyNameImpl *> matches;
         collect_gac_assemblies(&flt, matches);
-        targets.reserve(matches.size());
+        if (!tt::try_vec_grow(targets, matches.size())) {
+            pthread_mutex_unlock(&g_fusion_lock);
+            for (auto *m : matches) m->Release();
+            return E_OUTOFMEMORY;
+        }
         for (auto *m : matches) {
-            targets.push_back({ m->identity(), m->gac_path_ });
+            TargetEntry te;
+            if (!m->try_identity(te.id) || !tt::try_str_reserve(te.gac_path, m->gac_path_.size())) {
+                pthread_mutex_unlock(&g_fusion_lock);
+                for (auto *x : matches) x->Release();
+                return E_OUTOFMEMORY;
+            }
+            te.gac_path = m->gac_path_;
+            targets.push_back(std::move(te));
         }
 
         if (targets.empty()) {
@@ -4554,7 +4619,10 @@ static WINAPI HRESULT tt_CompareAssemblyIdentity(const WCHAR *pwzAssemblyIdentit
 static AssemblyNameImpl *make_assembly_name_from_meta(const ParsedAssemblyMeta &meta)
 {
     auto *obj = new (std::nothrow) AssemblyNameImpl();
-    if (!obj) return nullptr;
+    if (!obj || !obj->publish()) {
+        if (obj) obj->Release();
+        return nullptr;
+    }
     obj->has_name_ = true;
     obj->name_ = tt_utf8_to_u16(meta.name);
     memcpy(obj->version_, meta.version, sizeof obj->version_);

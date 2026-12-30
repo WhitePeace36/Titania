@@ -1586,7 +1586,7 @@ static HRESULT dp8net_connect_common(DP8NetObj *s, bool is_peer, const void *pAp
         }
     }
     if (pinned_owner) dp8net_Release(pinned_owner);
-    if (!sync && phAsyncHandle) *phAsyncHandle = op;
+    if (!sync && phAsyncHandle) (void)tt_poke(phAsyncHandle, op);
 
     tt::UnwindUndo ex_undo(existing, [](void *p) {
         auto *v = static_cast<std::vector<std::pair<DWORD, DP8NetObj *>> *>(p);
@@ -1657,11 +1657,16 @@ static HRESULT dp8net_send_common(DP8NetObj *s, bool to_server_only, DWORD dpnid
     if (!state) return E_OUTOFMEMORY;
     for (DWORD i = 0; i < cBufDesc; ++i) {
         DPN_BUFFER_DESC_ bd = {};
-        memcpy(&bd, (const BYTE *)pBufDesc + (size_t)i * sizeof(DPN_BUFFER_DESC_), sizeof(bd));
+        if (!tt_peek_copy(&bd, (const BYTE *)pBufDesc + (size_t)i * sizeof(DPN_BUFFER_DESC_), sizeof(bd))) {
+            delete state;
+            return E_POINTER;
+        }
         if (bd.dwBufferSize > 0) {
-            if (state->payload.size() > 0xFFFFFFFFu - (size_t)bd.dwBufferSize) { delete state; return E_INVALIDARG; }
-            if (!bd.pBufferData || !tt_mem_readable(bd.pBufferData, bd.dwBufferSize)) { delete state; return E_POINTER; }
-            if (!state->payload.append(bd.pBufferData, bd.dwBufferSize)) { delete state; return E_OUTOFMEMORY; }
+            size_t old_sz = state->payload.size();
+            if (old_sz > 0xFFFFFFFFu - (size_t)bd.dwBufferSize) { delete state; return E_INVALIDARG; }
+            if (!bd.pBufferData) { delete state; return E_POINTER; }
+            if (!state->payload.resize(old_sz + (size_t)bd.dwBufferSize)) { delete state; return E_OUTOFMEMORY; }
+            if (!tt_peek_copy(state->payload.bytes() + old_sz, bd.pBufferData, bd.dwBufferSize)) { delete state; return E_POINTER; }
         }
     }
 
@@ -1705,7 +1710,11 @@ static HRESULT dp8net_send_common(DP8NetObj *s, bool to_server_only, DWORD dpnid
         delete state;
         return (HRESULT)0x801583A0; /* DPNERR_INVALIDPLAYER */
     }
-    if (!sync && phAsyncHandle) *phAsyncHandle = op;
+    if (!sync && phAsyncHandle && !tt_poke(phAsyncHandle, op)) {
+        for (DP8NetObj *t : state->targets) if (t) dp8net_Release(t);
+        delete state;
+        return E_POINTER;
+    }
 
     tt::UnwindUndo tgt_undo(state, [](void *p) {
         auto *st = static_cast<SendState *>(p);
@@ -1805,15 +1814,19 @@ static HRESULT WINAPI dp8net_GetSendQClient(DP8NetObj *s, DWORD *m, DWORD *b, DW
 static HRESULT WINAPI dp8net_GetSendQPeer(DP8NetObj *s, DWORD, DWORD *m, DWORD *b, DWORD) { return dp8net_GetSendQClient(s, m, b, 0); }
 static HRESULT WINAPI dp8net_Host(DP8NetObj *s, const void *app, void **rgpDeviceInfo, DWORD cDeviceInfo, const void *, const void *, void *, DWORD)
 {
-    if (!app || !tt_mem_readable(app, sizeof(DWORD))) return E_POINTER;
-    DWORD sz = 0; memcpy(&sz, app, 4);
+    DWORD sz = 0;
+    if (!app || !tt_peek_copy(&sz, app, sizeof(sz))) return E_POINTER;
     std::vector<BYTE> raw_copy;
-    if (sz >= 4 && sz <= 4096 && tt_mem_readable(app, sz))
-        raw_copy.assign((const BYTE *)app, (const BYTE *)app + sz);
+    if (sz >= 4 && sz <= 4096) {
+        if (!tt::try_vec_grow(raw_copy, sz)) return E_OUTOFMEMORY;
+        raw_copy.resize(sz);
+        if (!tt_peek_copy(raw_copy.data(), app, sz)) raw_copy.clear();
+    }
     DP8AppDescCopy deep = DP8AppDescCopy::from_guest(app);
     DWORD host_port = 0;
-    if (cDeviceInfo > 0 && rgpDeviceInfo && tt_mem_readable(rgpDeviceInfo, sizeof(void *)))
-        host_port = dp8addr_extract_port(rgpDeviceInfo[0]);
+    void *dev0 = nullptr;
+    if (cDeviceInfo > 0 && rgpDeviceInfo && tt_peek_ptr(rgpDeviceInfo, &dev0))
+        host_port = dp8addr_extract_port(dev0);
     PFNDPNMESSAGEHANDLER_ handler = nullptr;
     void *uctx = nullptr;
     {
@@ -1868,11 +1881,14 @@ static HRESULT WINAPI dp8net_GetAppDesc(DP8NetObj *s, void *buf, DWORD *pcb, DWO
 }
 static HRESULT WINAPI dp8net_SetAppDesc(DP8NetObj *s, const void *app, DWORD)
 {
-    if (!app || !tt_mem_readable(app, 4)) return E_POINTER;
-    DWORD sz = 0; memcpy(&sz, app, 4);
+    DWORD sz = 0;
+    if (!app || !tt_peek_copy(&sz, app, sizeof(sz))) return E_POINTER;
     std::vector<BYTE> copy;
-    if (sz >= 4 && sz <= 4096 && tt_mem_readable(app, sz))
-        copy.assign((const BYTE *)app, (const BYTE *)app + sz);
+    if (sz >= 4 && sz <= 4096) {
+        if (!tt::try_vec_grow(copy, sz)) return E_OUTOFMEMORY;
+        copy.resize(sz);
+        if (!tt_peek_copy(copy.data(), app, sz)) copy.clear();
+    }
     tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPNERR_UNINITIALIZED_;
     if (!copy.empty()) s->app_desc = std::move(copy);
@@ -1887,9 +1903,8 @@ static HRESULT WINAPI dp8net_EnumPlayersGroups(DP8NetObj *s, DWORD *, DWORD *pc,
 static HRESULT WINAPI dp8net_EnumGroupMembers(DP8NetObj *s, DWORD, DWORD *, DWORD *pc, DWORD) { return dp8net_EnumPlayersGroups(s, nullptr, pc, 0); }
 static HRESULT WINAPI dp8net_SetPeerInfo(DP8NetObj *s, const void *pInfo, void *, DWORD *, DWORD)
 {
-    if (!pInfo || !tt_mem_readable(pInfo, sizeof(DPN_PLAYER_INFO_))) return E_POINTER;
     DPN_PLAYER_INFO_ pi = {};
-    memcpy(&pi, pInfo, sizeof(pi));
+    if (!pInfo || !tt_peek_copy(&pi, pInfo, sizeof(pi))) return E_POINTER;
     if (pi.dwSize != sizeof(DPN_PLAYER_INFO_)) return E_INVALIDARG;
     if ((pi.dwInfoFlags & 2u /* DPNINFO_DATA */) && pi.dwDataSize > 0 &&
         (!pi.pvData || !tt_mem_readable(pi.pvData, pi.dwDataSize)))
@@ -4583,9 +4598,13 @@ static HRESULT WINAPI dp4_Receive(DP4Obj *s, DWORD *pFrom, DWORD *pTo, DWORD fla
 static HRESULT WINAPI dp4_Send(DP4Obj *s, DWORD from, DWORD to, DWORD flags, void *buf, DWORD sz)
 {
     if (sz > 0xFFFFFu - sizeof(DP_SpHeader_) - sizeof(DP_GameMsgWire_)) return E_INVALIDARG;
-    if (sz > 0 && (!buf || !tt_mem_readable(buf, sz))) return E_POINTER;
+    if (sz > 0 && !buf) return E_POINTER;
     std::vector<BYTE> data;
-    if (sz > 0) data.assign((const BYTE *)buf, (const BYTE *)buf + sz);
+    if (sz > 0) {
+        if (!tt::try_vec_grow(data, sz)) return E_OUTOFMEMORY;
+        data.resize(sz);
+        if (!tt_peek_copy(data.data(), buf, sz)) return E_POINTER;
+    }
     std::vector<HANDLE> evs;
     bool send_tcp = false;
     bool send_udp = false;

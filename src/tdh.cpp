@@ -1336,16 +1336,25 @@ static WINAPI ULONG tt_TdhLoadManifestFromMemory(const void *data, ULONG cb)
     std::string key;
     if (!memory_manifest_key(mb->data.data(), cb, key)) { mb->release(); return ERROR_INVALID_PARAMETER; }
     if (!crim_valid(mb->data.data(), cb)) { mb->release(); return 1465 /* ERROR_XML_PARSE_ERROR */; }
-    bool dup = false;
+    std::string key_copy;
+    if (!tt::try_str_reserve(key_copy, key.size())) { mb->release(); return ERROR_OUTOFMEMORY; }
+    key_copy = key;
+    bool dup = false, oom = false;
     {
         tt::ScopedLock lock(tdh_lock);
         for (const std::string &existing : loaded_manifests)
             if (existing == key) { dup = true; break; }
         if (!dup) {
-            mem_manifest_blobs[key] = mb;
-            loaded_manifests.push_back(std::move(key));
+            if (!tt::try_vec_grow(loaded_manifests, loaded_manifests.size() + 1) ||
+                !tdh_hash_insert_oom_ok(mem_manifest_blobs)) {
+                oom = true;
+            } else {
+                mem_manifest_blobs.emplace(std::move(key_copy), mb);
+                loaded_manifests.push_back(std::move(key));
+            }
         }
     }
+    if (oom) { mb->release(); return ERROR_OUTOFMEMORY; }
     if (dup) mb->release();
     return ERROR_SUCCESS;
 }
@@ -1384,7 +1393,7 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
         !preds || !tt_mem_readable(preds, (size_t)count * sizeof(*preds)) ||
         !out_filter || !tt_mem_writable(out_filter, sizeof(*out_filter)))
         return ERROR_INVALID_PARAMETER;
-    *out_filter = nullptr;
+    if (!out_filter || !tt_poke(out_filter, (void *)nullptr)) return ERROR_INVALID_PARAMETER;
     std::vector<SavedPredicate> saved;
     saved.reserve(count);
     for (ULONG i = 0; i < count; i++) {
@@ -1435,7 +1444,15 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
         delete f;
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    *out_filter = f;
+    if (!tt_poke(out_filter, (void *)f)) {
+        {
+            tt::ScopedLock lock(tdh_lock);
+            active_filters.erase(f);
+            tt::kill_magic(f->magic);
+        }
+        delete f;
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -1473,10 +1490,11 @@ static WINAPI ULONG tt_TdhAggregatePayloadFilters(ULONG count, void **filters, B
     if (sz64 > 0x7FFFFFFFu) return ERROR_INVALID_PARAMETER;
     if (!tt::try_alloc_probe(filters_bytes)) return ERROR_OUTOFMEMORY;
     std::vector<void *> fps(count);
-    memcpy(fps.data(), filters, filters_bytes);
+    if (!tt_peek_copy(fps.data(), filters, filters_bytes)) return ERROR_INVALID_PARAMETER;
     ULONG blob_sz = (ULONG)sz64;
 
     tdh_event_filter_descriptor d = {};
+    BYTE *blob = nullptr;
     {
         tt::ScopedLock lock(tdh_lock);
         GUID prov = {};
@@ -1488,7 +1506,7 @@ static WINAPI ULONG tt_TdhAggregatePayloadFilters(ULONG count, void **filters, B
             else if (!(f->provider == prov)) return ERROR_INVALID_PARAMETER;
         }
         /* Allocate a serialized aggregated payload filter header (EVENT_FILTER_HEADER = 24 bytes + count) */
-        BYTE *blob = (BYTE *)calloc(1, blob_sz);
+        blob = (BYTE *)calloc(1, blob_sz);
         if (!blob) return ERROR_OUTOFMEMORY;
         memcpy(blob + 16, &blob_sz, 4);
         if (!tdh_hash_insert_oom_ok(active_aggregates)) {
@@ -1501,7 +1519,15 @@ static WINAPI ULONG tt_TdhAggregatePayloadFilters(ULONG count, void **filters, B
         d.Size = blob_sz;
         d.Type = EVENT_FILTER_TYPE_PAYLOAD;
     }
-    memcpy(out_desc, &d, sizeof d);
+    if (!tt_poke_copy(out_desc, &d, sizeof d)) {
+        bool owned = false;
+        {
+            tt::ScopedLock lock(tdh_lock);
+            owned = active_aggregates.erase(blob) != 0;
+        }
+        if (owned) free(blob);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -1529,8 +1555,7 @@ static bool decoding_valid_locked(HANDLE h)
 
 static WINAPI ULONG tt_TdhOpenDecodingHandle(HANDLE *handle)
 {
-    if (!handle || !tt_mem_writable(handle, sizeof(*handle))) return ERROR_INVALID_PARAMETER;
-    *handle = nullptr;
+    if (!handle || !tt_poke(handle, (HANDLE)nullptr)) return ERROR_INVALID_PARAMETER;
     TdhDecodingCtx *ctx = new (std::nothrow) TdhDecodingCtx();
     if (!ctx) return ERROR_NOT_ENOUGH_MEMORY;
     ctx->magic = DECODING_CTX_MAGIC;
@@ -1547,7 +1572,15 @@ static WINAPI ULONG tt_TdhOpenDecodingHandle(HANDLE *handle)
         delete ctx;
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    *handle = (HANDLE)ctx;
+    if (!tt_poke(handle, (HANDLE)ctx)) {
+        {
+            tt::ScopedLock lock(tdh_lock);
+            active_decoding.erase(ctx);
+            tt::kill_magic(ctx->magic);
+        }
+        delete ctx;
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 

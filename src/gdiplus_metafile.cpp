@@ -766,10 +766,12 @@ bool emit_obj_image(GpMeta *m, GpImage *img, UINT *out_id)
             !push_u32(bw) || !push_u32(bh) || !push_u32((uint32_t)row) ||
             !push_u32((uint32_t)PF_32bppPARGB) || !push_u32(1 /* Pixel */))
             return false;
+        size_t px_off = b.size(), total_need = 0;
+        if (!tt::checked_add(px_off, img_bytes, &total_need) || !b.resize(total_need)) return false;
         for (UINT y = 0; y < bh; y++) {
             size_t off = (size_t)y * (size_t)abs_st;
             const BYTE *src_row = st < 0 ? px - off : px + off;
-            if (!tt_mem_readable(src_row, row) || !b.append(src_row, row)) return false;
+            if (!tt_peek_copy(b.bytes() + px_off + (size_t)y * row, src_row, row)) return false;
         }
     }
     static const BYTE zeros[3] = {};

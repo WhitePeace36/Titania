@@ -22,8 +22,10 @@
 #include "util/call_refs.h"
 #include "util/live_com.h"
 #include "util/stream_copy.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -1202,14 +1204,34 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         pthread_mutex_destroy(&mu);
     }
 
-    void publish()
+    template <class C>
+    static bool hash_oom_ok(const C &c, size_t count = 1u) noexcept
+    {
+        size_t need = 0, next_sz = 0;
+        if (!tt::checked_mul(count, sizeof(typename C::value_type) + 64u, &need) ||
+            !tt::checked_add(c.size(), count, &next_sz))
+            return false;
+        if (next_sz >= c.bucket_count()) {
+            size_t bc = c.bucket_count() >= (size_t)16u ? c.bucket_count() : (size_t)16u;
+            if (bc < next_sz) bc = next_sz;
+            size_t rehash = 0;
+            if (!tt::checked_mul(bc, (size_t)3u * sizeof(void *), &rehash) ||
+                !tt::checked_add(need, rehash, &need))
+                return false;
+        }
+        return tt::try_alloc_probe(need);
+    }
+
+    bool publish()
     {
         tt::ScopedLock g(g_ras_mu);
         auto &m = ras_live_map();
+        if (!hash_oom_ok(m, 4u)) return false;
         m.emplace(static_cast<const void *>(static_cast<IRandomAccessStream_ *>(this)), this);
         m.emplace(static_cast<const void *>(static_cast<IInputStream_ *>(&input)), this);
         m.emplace(static_cast<const void *>(static_cast<IOutputStream_ *>(&output)), this);
         m.emplace(static_cast<const void *>(static_cast<IClosable_ *>(&closable)), this);
+        return true;
     }
     void unpublish()
     {
@@ -1455,7 +1477,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (obj) refs.hold(obj);
         refs.undo(cloned);
         if (!obj) return E_OUTOFMEMORY;
-        obj->publish();
+        if (!obj->publish()) return E_OUTOFMEMORY;
         if (!tt_poke_copy(stream, &obj, sizeof obj)) return E_POINTER;
         refs.give(obj);
         return S_OK;
@@ -2220,21 +2242,41 @@ static WINAPI HRESULT tt_RegisterScaleChangeEvent(HANDLE hEvent, DWORD_PTR *pdwC
         DWORD e = tt_get_last_error();
         return e ? hr_from_win32(e) : hr_from_win32(ERROR_INVALID_HANDLE);
     }
-    if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(DWORD_PTR))) {
+    if (!pdwCookie || !tt_poke(pdwCookie, (DWORD_PTR)0)) {
         K32(CloseHandle, BOOL, HANDLE)(dup);
         return E_POINTER;
     }
-    *pdwCookie = 0;
 
     DWORD_PTR cookie = 0;
+    bool ok = false;
     {
         auto &r = scale_reg();
         tt::ScopedLock g(r.mu);
-        cookie = (DWORD_PTR)(r.next_ev_cookie++);
-        if (!cookie) cookie = (DWORD_PTR)(r.next_ev_cookie++);
-        r.events.emplace((uintptr_t)cookie, ScaleEventEntry{ dup });
+        if (RandomAccessStreamObj::hash_oom_ok(r.events)) {
+            cookie = (DWORD_PTR)(r.next_ev_cookie++);
+            if (!cookie) cookie = (DWORD_PTR)(r.next_ev_cookie++);
+            r.events.emplace((uintptr_t)cookie, ScaleEventEntry{ dup });
+            ok = true;
+        }
     }
-    *pdwCookie = cookie;
+    if (!ok) {
+        K32(CloseHandle, BOOL, HANDLE)(dup);
+        return E_OUTOFMEMORY;
+    }
+    if (!tt_poke(pdwCookie, cookie)) {
+        HANDLE drop = nullptr;
+        {
+            auto &r = scale_reg();
+            tt::ScopedLock g(r.mu);
+            auto it = r.events.find((uintptr_t)cookie);
+            if (it != r.events.end()) {
+                drop = it->second.dup_event;
+                r.events.erase(it);
+            }
+        }
+        if (drop) K32(CloseHandle, BOOL, HANDLE)(drop);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -2256,8 +2298,7 @@ static WINAPI HRESULT tt_UnregisterScaleChangeEvent(DWORD_PTR dwCookie)
 
 static WINAPI HRESULT tt_RegisterScaleChangeNotifications(int displayDevice, HWND hwndNotify, UINT uMsgNotify, DWORD *pdwCookie)
 {
-    if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(DWORD))) return E_POINTER;
-    *pdwCookie = 0;
+    if (!pdwCookie || !tt_poke(pdwCookie, (DWORD)0)) return E_POINTER;
     if (displayDevice != 0 && displayDevice != 1) return E_INVALIDARG;
     if (!hwndNotify || !U32(IsWindow, BOOL, HWND)(hwndNotify)) return E_INVALIDARG;
 
@@ -2265,11 +2306,17 @@ static WINAPI HRESULT tt_RegisterScaleChangeNotifications(int displayDevice, HWN
     {
         auto &r = scale_reg();
         tt::ScopedLock g(r.mu);
+        if (!RandomAccessStreamObj::hash_oom_ok(r.wnds)) return E_OUTOFMEMORY;
         cookie = r.next_wnd_cookie++;
         if (!cookie) cookie = r.next_wnd_cookie++;
         r.wnds.emplace(cookie, ScaleWndEntry{ displayDevice, hwndNotify, uMsgNotify });
     }
-    *pdwCookie = cookie;
+    if (!tt_poke(pdwCookie, cookie)) {
+        auto &r = scale_reg();
+        tt::ScopedLock g(r.mu);
+        r.wnds.erase(cookie);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -2298,7 +2345,7 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOverStream(IStream_ *stream, in
 
     auto *obj = RandomAccessStreamObj::create(stream, true, true, true);
     if (!obj) return E_OUTOFMEMORY;
-    obj->publish();
+    if (!obj->publish()) { obj->Release(); return E_OUTOFMEMORY; }
     HRESULT hr = obj->QueryInterface(iid, ppv);
     obj->Release();
     return hr;
@@ -2328,7 +2375,7 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOnFile(const WCHAR *filePath, D
     if (obj) refs.hold(obj);
     refs.undo(stm);
     if (!obj) return E_OUTOFMEMORY;
-    obj->publish();
+    if (!obj->publish()) return E_OUTOFMEMORY;
     return obj->QueryInterface(iid, ppv);
 }
 
@@ -2390,7 +2437,11 @@ static WINAPI void tt_RecordFeatureUsage(uint32_t feature_id, uint32_t kind, uin
     if (origin_name) { size_t n = 0; (void)tt_safe_strnlen(origin_name, 1, 512, &n); }
     auto &fs = feature_state();
     tt::ScopedLock g(fs.mu);
-    if (fs.usage.size() < 4096 || fs.usage.find(feature_id) != fs.usage.end()) {
+    auto it = fs.usage.find(feature_id);
+    if (it != fs.usage.end()) {
+        it->second.total_count += (addend ? addend : 1u);
+        it->second.last_kind = kind;
+    } else if (fs.usage.size() < 4096 && RandomAccessStreamObj::hash_oom_ok(fs.usage)) {
         auto &rec = fs.usage[feature_id];
         rec.total_count += (addend ? addend : 1u);
         rec.last_kind = kind;
@@ -2399,17 +2450,36 @@ static WINAPI void tt_RecordFeatureUsage(uint32_t feature_id, uint32_t kind, uin
 
 static WINAPI void tt_SubscribeFeatureStateChangeNotification(HANDLE *subscription, FEATURE_CALLBACK_ callback, void *context)
 {
-    if (!subscription || !tt_mem_writable(subscription, sizeof(HANDLE))) return;
-    *subscription = nullptr;
+    if (!subscription || !tt_poke(subscription, (HANDLE)nullptr)) return;
     if (!callback) return;
     auto *sub = new (std::nothrow) FeatureSub{ callback, context };
     if (!sub) return;
+    bool inserted = false;
     {
         auto &fs = feature_state();
         tt::ScopedLock g(fs.mu);
-        fs.subs.emplace((uintptr_t)sub, sub);
+        if (RandomAccessStreamObj::hash_oom_ok(fs.subs)) {
+            fs.subs.emplace((uintptr_t)sub, sub);
+            inserted = true;
+        }
     }
-    *subscription = (HANDLE)sub;
+    if (!inserted) {
+        delete sub;
+        return;
+    }
+    if (!tt_poke(subscription, (HANDLE)sub)) {
+        FeatureSub *drop = nullptr;
+        {
+            auto &fs = feature_state();
+            tt::ScopedLock g(fs.mu);
+            auto it = fs.subs.find((uintptr_t)sub);
+            if (it != fs.subs.end()) {
+                drop = it->second;
+                fs.subs.erase(it);
+            }
+        }
+        delete drop;
+    }
 }
 
 static WINAPI void tt_UnsubscribeFeatureStateChangeNotification(HANDLE subscription)
@@ -2445,7 +2515,10 @@ static WINAPI void tt_RecordFeatureError(uint32_t feature_id, const void *error_
     }
     auto &fs = feature_state();
     tt::ScopedLock g(fs.mu);
-    if (fs.usage.size() < 4096 || fs.usage.find(feature_id) != fs.usage.end())
+    auto it = fs.usage.find(feature_id);
+    if (it != fs.usage.end())
+        it->second.error_count++;
+    else if (fs.usage.size() < 4096 && RandomAccessStreamObj::hash_oom_ok(fs.usage))
         fs.usage[feature_id].error_count++;
 }
 
@@ -2591,35 +2664,111 @@ static WINAPI HRESULT tt_DllGetActivationFactory_shcore(void *activatableClassId
 }
 
 /* ================================================================== Stream & thread helpers */
+static HRESULT sh_istream_write_exact(IStream_ *stm, const void *src, ULONG len)
+{
+    if (!len) return S_OK;
+    constexpr ULONG kChunk = 16384u;
+    struct Stage { ULONG put; BYTE buf[1]; };
+    ULONG cap = len < kChunk ? len : kChunk;
+    auto *st = static_cast<Stage *>(tt_heap_alloc(offsetof(Stage, buf) + cap, false));
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo undo(st, tt_heap_free);
+    ULONG off = 0;
+    HRESULT res = S_OK;
+    while (off < len) {
+        ULONG n = (len - off) < cap ? (len - off) : cap;
+        if (!tt_peek_copy(st->buf, (const BYTE *)src + off, n)) { res = E_INVALIDARG; break; }
+        ULONG sub = 0;
+        while (sub < n) {
+            st->put = 0;
+            HRESULT hr = E_FAIL;
+            { tt::AppCall app; hr = stm->Write(st->buf + sub, n - sub, &st->put); }
+            if (hr < 0) { res = hr; break; }
+            ULONG put = st->put;
+            if (!put || put > n - sub) { res = E_FAIL; break; }
+            sub += put;
+        }
+        if (res < 0) break;
+        off += n;
+    }
+    undo.end();
+    tt_heap_free(st);
+    return res;
+}
+
+static HRESULT sh_istream_read_exact(IStream_ *stm, void *dst_guest, ULONG len)
+{
+    if (!len) return S_OK;
+    auto *got_p = static_cast<ULONG *>(tt_heap_alloc(sizeof(ULONG), false));
+    if (!got_p) return E_OUTOFMEMORY;
+    tt::UnwindUndo undo(got_p, tt_heap_free);
+    ULONG off = 0;
+    HRESULT res = S_OK;
+    while (off < len) {
+        *got_p = 0;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = stm->Read((BYTE *)dst_guest + off, len - off, got_p); }
+        if (hr < 0) { res = hr; break; }
+        ULONG got = *got_p;
+        if (!got || got > len - off) { res = E_FAIL; break; }
+        off += got;
+    }
+    undo.end();
+    tt_heap_free(got_p);
+    return res;
+}
+
 static WINAPI HRESULT tt_IStream_Copy(IStream_ *from, IStream_ *to, DWORD cb)
 {
     if (!from || !to) return E_INVALIDARG;
     if (!tt_probe_com_slots(from, { 7 }, false) || !tt_probe_com_slots(to, { 4 }, false)) return E_INVALIDARG;
-    uint64_t rd = 0, wr = 0;
+    constexpr ULONG kChunk = 16384u;
+    struct CopyStage { uint64_t rd, wr; ULONG got, put_n; BYTE buf[1]; };
+    ULONG cap = cb ? (cb < kChunk ? cb : kChunk) : 1u;
+    auto *st = static_cast<CopyStage *>(tt_heap_alloc(offsetof(CopyStage, buf) + cap, false));
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo undo(st, tt_heap_free);
+    st->rd = 0;
+    st->wr = 0;
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = from->CopyTo(to, (uint64_t)cb, &rd, &wr); }
+    { tt::AppCall app; hr = from->CopyTo(to, (uint64_t)cb, &st->rd, &st->wr); }
     if (hr != E_NOTIMPL) {
+        uint64_t rd = st->rd, wr = st->wr;
+        undo.end();
+        tt_heap_free(st);
         if (hr < 0) return hr;
         return (rd == (uint64_t)cb && wr == (uint64_t)cb) ? S_OK : E_FAIL;
     }
     /* Fallback chunked Read/Write loop for IStream implementations where CopyTo returns E_NOTIMPL */
-    if (!tt_probe_com_slots(from, { 3 }, false)) return E_INVALIDARG;
-    BYTE buf[2048];
+    if (!tt_probe_com_slots(from, { 3 }, false)) { undo.end(); tt_heap_free(st); return E_INVALIDARG; }
     DWORD remaining = cb;
+    HRESULT res = S_OK;
     while (remaining > 0) {
-        ULONG want = remaining < sizeof(buf) ? remaining : (ULONG)sizeof(buf);
-        ULONG got = 0, put_n = 0;
-        { tt::AppCall app; hr = from->Read(buf, want, &got); }
-        if (hr < 0) return hr;
-        if (got > want) return E_FAIL;
+        ULONG want = remaining < cap ? remaining : cap;
+        st->got = 0;
+        { tt::AppCall app; hr = from->Read(st->buf, want, &st->got); }
+        if (hr < 0) { res = hr; break; }
+        ULONG got = st->got;
+        if (got > want) { res = E_FAIL; break; }
         if (got == 0) break;
-        if (!tt_probe_com_slots(to, { 4 }, false)) return E_INVALIDARG;
-        { tt::AppCall app; hr = to->Write(buf, got, &put_n); }
-        if (hr < 0) return hr;
-        if (put_n < got) return E_FAIL;
+        if (!tt_probe_com_slots(to, { 4 }, false)) { res = E_INVALIDARG; break; }
+        ULONG sub = 0;
+        while (sub < got) {
+            st->put_n = 0;
+            HRESULT whr = E_FAIL;
+            { tt::AppCall app; whr = to->Write(st->buf + sub, got - sub, &st->put_n); }
+            if (whr < 0) { res = whr; break; }
+            ULONG put_n = st->put_n;
+            if (!put_n || put_n > got - sub) { res = E_FAIL; break; }
+            sub += put_n;
+        }
+        if (res < 0) break;
         remaining -= got;
-        if (got < want) break;
+        if (hr == S_FALSE) break;
     }
+    undo.end();
+    tt_heap_free(st);
+    if (res < 0) return res;
     return remaining == 0 ? S_OK : E_FAIL;
 }
 
@@ -2631,39 +2780,36 @@ static WINAPI HRESULT tt_IStream_WriteStr(IStream_ *stm, const WCHAR *psz)
     if (!tt_safe_wcsnlen(psz, 0xFFFFu + 1u, &len)) return E_INVALIDARG;
     if (len > 0xFFFFu) return E_INVALIDARG;
     uint16_t cch = (uint16_t)len;
-    ULONG wr = 0;
-    HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = stm->Write(&cch, sizeof(cch), &wr); }
-    if (hr < 0 || wr != sizeof(cch)) return hr < 0 ? hr : E_FAIL;
+    HRESULT hr = sh_istream_write_exact(stm, &cch, sizeof(cch));
+    if (hr < 0) return hr;
     if (cch > 0) {
-        ULONG bytes = (ULONG)cch * (ULONG)sizeof(WCHAR);
-        wr = 0;
-        { tt::AppCall app; hr = stm->Write(psz, bytes, &wr); }
-        if (hr < 0 || wr != bytes) return hr < 0 ? hr : E_FAIL;
+        hr = sh_istream_write_exact(stm, psz, (ULONG)cch * (ULONG)sizeof(WCHAR));
+        if (hr < 0) return hr;
     }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_IStream_ReadStr(IStream_ *stm, WCHAR **ppsz)
 {
-    if (!ppsz || !tt_mem_writable(ppsz, sizeof(void *))) return E_POINTER;
-    *ppsz = nullptr;
+    if (!ppsz || !tt_poke(ppsz, (WCHAR *)nullptr)) return E_POINTER;
     if (!stm || !tt_probe_com_slots(stm, { 3 }, false)) return E_INVALIDARG;
-    uint16_t cch = 0;
-    ULONG rd = 0;
-    HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = stm->Read(&cch, sizeof(cch), &rd); }
-    if (hr < 0 || rd != sizeof(cch)) return hr < 0 ? hr : E_FAIL;
+    auto *cch_g = static_cast<uint16_t *>(tt_heap_alloc(sizeof(uint16_t), false));
+    if (!cch_g) return E_OUTOFMEMORY;
+    tt::UnwindUndo cch_undo(cch_g, tt_heap_free);
+    *cch_g = 0;
+    HRESULT hr = sh_istream_read_exact(stm, cch_g, sizeof(uint16_t));
+    uint16_t cch = *cch_g;
+    cch_undo.end();
+    tt_heap_free(cch_g);
+    if (hr < 0) return hr;
     size_t alloc_bytes = ((size_t)cch + 1u) * sizeof(WCHAR);
     WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc(alloc_bytes);
     if (!buf) return E_OUTOFMEMORY;
     tt::CallRefs refs;
     refs.hold(buf, [](void *p) { tt_CoTaskMemFree(p); });
     if (cch > 0) {
-        ULONG bytes = (ULONG)cch * (ULONG)sizeof(WCHAR);
-        rd = 0;
-        { tt::AppCall app; hr = stm->Read(buf, bytes, &rd); }
-        if (hr < 0 || rd != bytes) return hr < 0 ? hr : E_FAIL;
+        hr = sh_istream_read_exact(stm, buf, (ULONG)cch * (ULONG)sizeof(WCHAR));
+        if (hr < 0) return hr;
     }
     buf[cch] = 0;
     if (!tt_poke_copy(ppsz, &buf, sizeof buf)) return E_POINTER;

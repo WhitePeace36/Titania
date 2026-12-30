@@ -21,6 +21,7 @@
 #include "util/guest_copy.h"
 #include "util/read_once.h"
 #include "util/svc_main.h"
+#include "util/try_alloc.h"
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <algorithm>
@@ -104,22 +105,19 @@ uintptr_t handle_seq;   /* lock: handles are counted, never reused (review 117 L
 bool parse_sockaddr(const void *sa, tracked_addr &out, DWORD &err)
 {
     if (!sa) { err = ERROR_INVALID_PARAMETER; return false; }
-    if (!tt_mem_readable(sa, sizeof(uint16_t))) { err = 998 /* ERROR_NOACCESS */; return false; }
     uint16_t fam = 0;
-    memcpy(&fam, sa, sizeof fam);
+    if (!tt_peek_copy(&fam, sa, sizeof fam)) { err = 998 /* ERROR_NOACCESS */; return false; }
     memset(&out, 0, sizeof out);
     if (fam == 2 /* AF_INET */) {
-        if (!tt_mem_readable(sa, 16)) { err = 998; return false; }
         struct sockaddr_in s4 = {};
-        memcpy(&s4, sa, 16);
+        if (!tt_peek_copy(&s4, sa, 16)) { err = 998; return false; }
         out.family = 2;
         memcpy(out.ip, &s4.sin_addr, 4);
         return true;
     }
     if (fam == 23 /* AF_INET6 */) {
-        if (!tt_mem_readable(sa, 28)) { err = 998; return false; }
         struct sockaddr_in6 s6 = {};
-        memcpy(&s6, sa, 28);
+        if (!tt_peek_copy(&s6, sa, 28)) { err = 998; return false; }
         out.family = 23;
         memcpy(out.ip, &s6.sin6_addr, 16);
         return true;
@@ -192,7 +190,16 @@ static WINAPI BOOL tt_QOSCreateHandle(QOS_VERSION *v, HANDLE *out)
     qos *q = new (std::nothrow) qos{ nullptr, 1, {}, {}, {} };
     if (!q) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     HANDLE h;
-    { tt::ScopedLock g(lock); h = q->h = (HANDLE)(++handle_seq << 2); handles.push_back(q); }
+    {
+        tt::ScopedLock g(lock);
+        if (!tt::try_vec_grow(handles, handles.size() + 1)) {
+            delete q;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        h = q->h = (HANDLE)(++handle_seq << 2);
+        handles.push_back(q);
+    }
     if (!tt_poke_copy(out, &h, sizeof h)) {
         tt_QOSCloseHandle(h);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -231,9 +238,10 @@ static WINAPI BOOL tt_QOSCloseHandle(HANDLE h)
 static WINAPI BOOL tt_QOSAddSocketToFlow(HANDLE h, SOCKET s, void *dest, int type, DWORD flags, DWORD *flow_id)
 {
     (void)dest;   /* the destination selects the flow's path for bandwidth estimation, which is not done */
-    bool flow_ok = flow_id && tt_mem_writable(flow_id, sizeof *flow_id);
-    DWORD in_id = flow_ok ? *flow_id : 0;
+    DWORD in_id = 0;
+    bool flow_ok = flow_id && tt_peek_copy(&in_id, flow_id, sizeof in_id) && tt_mem_writable(flow_id, sizeof *flow_id);
     DWORD out_id = 0;
+    uint64_t serial = 0;
     {
         tt::ScopedLock g(lock);
         qos *q = find(h);
@@ -248,16 +256,52 @@ static WINAPI BOOL tt_QOSAddSocketToFlow(HANDLE h, SOCKET s, void *dest, int typ
         }
         prune(q);
         int old = 0;
-        uint64_t serial = 0;
         if (int e = tt_sock_traffic_class(s, -1, &old, 0, &serial)) { tt_set_last_error((DWORD)e); return FALSE; }
         for (flow &o : q->flows) for (member &m : o.socks) if (is(m, s, serial)) { tt_set_last_error(ERROR_ALREADY_EXISTS); return FALSE; }
+        std::vector<member> new_socks;
+        if (!f) {
+            if (!tt::try_vec_grow(q->flows, q->flows.size() + 1) || !tt::try_vec_grow(new_socks, 1)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+        } else {
+            if (!tt::try_vec_grow(f->socks, f->socks.size() + 1)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+        }
         if (int e = tt_sock_traffic_class(s, dscp_of[type] << 2, nullptr, serial, nullptr)) { tt_set_last_error((DWORD)e); return FALSE; }
-        if (!f) { q->flows.push_back(flow{ q->next_id++, type, dscp_of[type], 0, 0, 0, {} }); f = &q->flows.back(); }
+        if (!f) {
+            q->flows.push_back(flow{ q->next_id++, type, dscp_of[type], 0, 0, 0, std::move(new_socks) });
+            f = &q->flows.back();
+        }
         f->socks.push_back(member{ s, serial, old });
         if (f->out_bandwidth) tt_sock_qos_info(s, serial, &f->out_bandwidth, true, nullptr, nullptr);
         out_id = f->id;
     }
-    *flow_id = out_id;
+    if (!tt_poke(flow_id, out_id)) {
+        tt::ScopedLock g(lock);
+        if (qos *q = find(h)) {
+            for (size_t i = 0; i < q->flows.size(); i++) {
+                flow &fl = q->flows[i];
+                if (fl.id != out_id) continue;
+                for (size_t k = 0; k < fl.socks.size(); k++) {
+                    if (!is(fl.socks[k], s, serial)) continue;
+                    restore(fl.socks[k]);
+                    fl.socks[k] = fl.socks.back();
+                    fl.socks.pop_back();
+                    if (fl.socks.empty()) {
+                        if (i + 1 < q->flows.size()) q->flows[i] = std::move(q->flows.back());
+                        q->flows.pop_back();
+                    }
+                    break;
+                }
+                break;
+            }
+        }
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -272,6 +316,11 @@ static WINAPI BOOL tt_QOSRemoveSocketFromFlow(HANDLE h, SOCKET s, DWORD flow_id,
         if (flags || (!s && !flow_id)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         uint64_t serial = serial_of(s);
         prune(q);
+        auto count_pending = [&](DWORD fid) -> size_t {
+            size_t n = 0;
+            for (const pending_notify &pn : q->pending) if (pn.flow_id == fid) n++;
+            return n;
+        };
         auto detach_pending = [&](DWORD fid) {
             size_t w = 0;
             for (size_t j = 0; j < q->pending.size(); j++) {
@@ -288,6 +337,8 @@ static WINAPI BOOL tt_QOSRemoveSocketFromFlow(HANDLE h, SOCKET s, DWORD flow_id,
             if (flow_id && f.id != flow_id) continue;
             if (!s) {   /* the whole flow */
                 DWORD fid = f.id;
+                size_t pn = count_pending(fid);
+                if (pn && !tt::try_vec_grow(cancel_ovs, pn)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 for (member &m : f.socks) restore(m);
                 if (i + 1 < q->flows.size()) q->flows[i] = std::move(q->flows.back());
                 q->flows.pop_back();
@@ -297,6 +348,10 @@ static WINAPI BOOL tt_QOSRemoveSocketFromFlow(HANDLE h, SOCKET s, DWORD flow_id,
             }
             for (size_t k = 0; k < f.socks.size(); k++) {
                 if (!is(f.socks[k], s, serial)) continue;
+                if (f.socks.size() == 1) {
+                    size_t pn = count_pending(f.id);
+                    if (pn && !tt::try_vec_grow(cancel_ovs, pn)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                }
                 restore(f.socks[k]);
                 f.socks[k] = f.socks.back();
                 f.socks.pop_back();
@@ -382,8 +437,8 @@ static WINAPI BOOL tt_QOSSetFlow(HANDLE h, DWORD flow_id, int op, ULONG size, vo
 /* the handle's flow ids (QOS_FLOWID each); *size: the bytes needed */
 static WINAPI BOOL tt_QOSEnumerateFlows(HANDLE h, ULONG *size, void *buf)
 {
-    bool sz_ok = size && tt_mem_writable(size, sizeof *size);
-    ULONG cap = sz_ok ? *size : 0;
+    ULONG cap = 0;
+    bool sz_ok = size && tt_peek_copy(&cap, size, sizeof cap) && tt_mem_writable(size, sizeof *size);
     std::vector<DWORD> ids;
     {
         tt::ScopedLock g(lock);
@@ -391,14 +446,17 @@ static WINAPI BOOL tt_QOSEnumerateFlows(HANDLE h, ULONG *size, void *buf)
         if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!sz_ok) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        ids.reserve(q->flows.size());
+        if (!tt::try_vec_grow(ids, q->flows.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         for (const flow &fl : q->flows) ids.push_back(fl.id);
     }
     ULONG need = (ULONG)(ids.size() * sizeof(DWORD));
-    if (cap < need || (need && !buf)) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (need && !tt_mem_writable(buf, need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    *size = need;
-    if (need) memcpy(buf, ids.data(), need);
+    if (cap < need || (need && !buf)) {
+        (void)tt_poke(size, need);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (need && !tt_poke_copy(buf, ids.data(), need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!tt_poke(size, need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 enum { QRY_FUNDAMENTALS = 0, QRY_PACKET_PRIORITY = 1, QRY_OUTGOING_RATE = 2 };
@@ -504,6 +562,10 @@ static WINAPI BOOL tt_QOSNotifyFlow(HANDLE h, DWORD flow_id, int op, ULONG *size
             }
         }
         if (!insuff && op == NTF_CONGESTED) {
+            if (!tt::try_vec_grow(q->pending, q->pending.size() + 1)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
             tt_overlapped_start(ov);
             tt_ov_store(ov, 0x103u /* STATUS_PENDING */, 0);
             q->pending.push_back(pending_notify{ flow_id, ov, tt_issuer() });
@@ -535,8 +597,13 @@ static WINAPI BOOL tt_QOSStartTrackingClient(HANDLE h, void *dest, DWORD flags)
     if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!ok_addr) { tt_set_last_error(perr); return FALSE; }
     if (is_loopback_addr(ta)) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    if (std::find(q->tracked.begin(), q->tracked.end(), ta) == q->tracked.end())
+    if (std::find(q->tracked.begin(), q->tracked.end(), ta) == q->tracked.end()) {
+        if (!tt::try_vec_grow(q->tracked, q->tracked.size() + 1)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         q->tracked.push_back(ta);
+    }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -597,30 +664,43 @@ static WINAPI BOOL tt_QOSCancel(HANDLE h, void *ov)
 void tt_qwave_thread_gone(uint64_t serial)
 {
     if (!serial || !__atomic_load_n(&pending_active, __ATOMIC_SEQ_CST)) return;
-    std::vector<void *> cancel_ovs;
-    {
-        tt::ScopedLock g(lock);
-        for (qos *q : handles) {
-            size_t w = 0;
-            for (size_t i = 0; i < q->pending.size(); i++) {
-                if (q->pending[i].issuer == serial) cancel_ovs.push_back(q->pending[i].ov);
-                else {
-                    if (w != i) q->pending[w] = q->pending[i];
-                    w++;
+    for (;;) {
+        void *batch[64];
+        size_t count = 0;
+        bool more = false;
+        {
+            tt::ScopedLock g(lock);
+            for (qos *q : handles) {
+                size_t w = 0;
+                for (size_t i = 0; i < q->pending.size(); i++) {
+                    if (q->pending[i].issuer == serial) {
+                        if (count < 64) {
+                            batch[count++] = q->pending[i].ov;
+                        } else {
+                            more = true;
+                            if (w != i) q->pending[w] = q->pending[i];
+                            w++;
+                        }
+                    } else {
+                        if (w != i) q->pending[w] = q->pending[i];
+                        w++;
+                    }
                 }
+                q->pending.erase(q->pending.begin() + (ptrdiff_t)w, q->pending.end());
             }
-            q->pending.erase(q->pending.begin() + (ptrdiff_t)w, q->pending.end());
+            if (count) completing.begin();
+            else completing.wait(&cv, &lock);
         }
-        if (!cancel_ovs.empty()) completing.begin();
-        else completing.wait(&cv, &lock);
-    }
-    if (!cancel_ovs.empty()) {
-        for (void *ov : cancel_ovs)
-            tt_overlapped_complete(nullptr, ov, 0xC0000120u /* STATUS_CANCELLED */, 0, false);
-        tt::ScopedLock g(lock);
-        __atomic_sub_fetch(&pending_active, (uint32_t)cancel_ovs.size(), __ATOMIC_SEQ_CST);
-        completing.end(&cv);
-        completing.wait(&cv, &lock);
+        if (!count) break;
+        for (size_t i = 0; i < count; i++)
+            tt_overlapped_complete(nullptr, batch[i], 0xC0000120u /* STATUS_CANCELLED */, 0, false);
+        {
+            tt::ScopedLock g(lock);
+            __atomic_sub_fetch(&pending_active, (uint32_t)count, __ATOMIC_SEQ_CST);
+            completing.end(&cv);
+            completing.wait(&cv, &lock);
+        }
+        if (!more) break;
     }
 }
 

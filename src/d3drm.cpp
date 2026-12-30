@@ -4105,13 +4105,27 @@ public:
             if (!tt_probe_read_array(data, vcount, stride)) return E_INVALIDARG;
             TryVec<D3DVECTOR_> vs;
             if (!vs.try_resize(vcount)) return E_OUTOFMEMORY;
-            for (DWORD i = 0; i < vcount; ++i)
-                memcpy(&vs[i], (const BYTE *)data + (size_t)i * stride, sizeof(D3DVECTOR_));
+            for (DWORD i = 0; i < vcount; ++i) {
+                if (!tt_probe_peek_copy(&vs[i], (const BYTE *)data + (size_t)i * stride, sizeof(D3DVECTOR_)))
+                    return E_INVALIDARG;
+            }
+            size_t tri_cnt = vcount / 3u;
+            std::vector<LoadedFace> staged_faces;
+            if (tri_cnt) {
+                if (!tt::try_vec_grow(staged_faces, tri_cnt)) return E_OUTOFMEMORY;
+                for (size_t i = 0; i + 2 < (size_t)vcount; i += 3) {
+                    LoadedFace lf;
+                    if (!tt::try_vec_grow(lf.vidx, 3)) return E_OUTOFMEMORY;
+                    lf.vidx.push_back((DWORD)i);
+                    lf.vidx.push_back((DWORD)(i + 1));
+                    lf.vidx.push_back((DWORD)(i + 2));
+                    staged_faces.push_back(std::move(lf));
+                }
+            }
             tt::ScopedLock l(b->st_.mu);
-            size_t base_sz = b->verts_.size(), total = 0, tri_cnt = vcount / 3u, new_faces = 0, tri_bytes = 0;
+            size_t base_sz = b->verts_.size(), total = 0, new_faces = 0;
             if (!tt::checked_add(base_sz, (size_t)vcount, &total) || total > UINT32_MAX ||
                 !tt::checked_add(b->loaded_faces_.size(), tri_cnt, &new_faces) ||
-                (tri_cnt && (!tt::checked_mul(tri_cnt, 3u * sizeof(DWORD), &tri_bytes) || !tt::try_alloc_probe(tri_bytes))) ||
                 !b->verts_.try_reserve(total) ||
                 !b->uvs_.try_reserve(total) ||
                 !b->vcolors_.try_reserve(total) ||
@@ -4121,13 +4135,8 @@ public:
             b->verts_.try_append(vs.data(), vcount);
             b->uvs_.try_resize(total, { 0.0f, 0.0f });
             b->vcolors_.try_resize(total, b->color_);
-            for (size_t i = 0; i + 2 < (size_t)vcount; i += 3) {
-                LoadedFace lf;
-                if (tt::try_vec_grow(lf.vidx, 3)) {
-                    lf.vidx.push_back((DWORD)(base + i));
-                    lf.vidx.push_back((DWORD)(base + i + 1));
-                    lf.vidx.push_back((DWORD)(base + i + 2));
-                }
+            for (auto &lf : staged_faces) {
+                for (DWORD &idx : lf.vidx) idx += base;
                 b->loaded_faces_.push_back(std::move(lf));
             }
             return D3DRM_OK_;

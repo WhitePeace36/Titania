@@ -22862,3 +22862,18 @@ src/p4_tail_w4.cpp                    ^test_h47_p1_com02_03_06_08_1440\b
 src/p2_web_ifaces.cpp                 ^test_h47_p1_com02_03_06_08_1440\b
 src/hnetcfg.cpp                       ^test_h47_p1_com02_03_06_08_1440\b
 tests/test_h47_p1_com02_03_06_08_1440.c ^test_h47_p1_com02_03_06_08_1440\b
+
+# test_h47_p1_av03_04_05_07_1440: Bug Hunt 47 P1 H47-AV-03/04/05/07 & H47-UNI-02
+src/atom.cpp                          ^test_h47_p1_av03_04_05_07_1440\b
+src/combase_ext.cpp                   ^test_h47_p1_av03_04_05_07_1440\b
+src/dplay.cpp                         ^test_h47_p1_av03_04_05_07_1440\b
+src/d2d1_svg.cpp                      ^test_h47_p1_av03_04_05_07_1440\b
+src/gdiplus_metafile.cpp              ^test_h47_p1_av03_04_05_07_1440\b
+src/shcore_ext.cpp                    ^test_h47_p1_av03_04_05_07_1440\b
+src/qwave.cpp                         ^test_h47_p1_av03_04_05_07_1440\b
+src/nsi.cpp                           ^test_h47_p1_av03_04_05_07_1440\b
+src/mf_dxva_ifaces.cpp                ^test_h47_p1_av03_04_05_07_1440\b
+src/fusion.cpp                        ^test_h47_p1_av03_04_05_07_1440\b
+src/tdh.cpp                           ^test_h47_p1_av03_04_05_07_1440\b
+src/d3drm.cpp                         ^test_h47_p1_av03_04_05_07_1440\b
+tests/test_h47_p1_av03_04_05_07_1440.c ^test_h47_p1_av03_04_05_07_1440\b

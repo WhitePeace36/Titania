@@ -392,6 +392,7 @@ public:
                 return S_OK;
             }
         }
+        if (!tt::try_vec_grow(r_, r_.size() + 1)) return E_OUTOFMEMORY;
         r_.push_back({ s, e });
         return S_OK;
     }
@@ -400,22 +401,51 @@ public:
 
 /* ================================================================== 1. Work Queues, Topology, RealTime, Local MFT, Remote Async */
 
+template <class C>
+static bool mf_hash_oom_ok(const C &c) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t bc = c.bucket_count() >= (size_t)16u ? c.bucket_count() : (size_t)16u;
+        size_t rehash = 0;
+        if (!tt::checked_mul(bc, (size_t)3u * sizeof(void *), &rehash) || !tt::checked_add(need, rehash, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
+template <class M>
+static bool mf_map_node_oom_ok(const M &, size_t extra = 0) noexcept
+{
+    size_t need = sizeof(typename M::value_type) + 64u;
+    if (!tt::checked_add(need, extra, &need)) return false;
+    return tt::try_alloc_probe(need);
+}
+
 pthread_mutex_t task_id_live_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<const void *> live_task_ids;
 
 class TaskIdObj final : public tt::Com<TaskIdObj, tt::IUnknown> {
     LONG own_refs_ = 1;
+    bool registered_ = false;
 public:
     DWORD task_id;
-    explicit TaskIdObj(DWORD id) : task_id(id)
+    explicit TaskIdObj(DWORD id) : task_id(id) {}
+    bool publish()
     {
         tt::ScopedLock l(task_id_live_lock);
+        if (!mf_hash_oom_ok(live_task_ids)) return false;
         live_task_ids.insert(static_cast<tt::IUnknown *>(this));
+        registered_ = true;
+        return true;
     }
     void unreg()
     {
+        if (!registered_) return;
         tt::ScopedLock l(task_id_live_lock);
         live_task_ids.erase(static_cast<tt::IUnknown *>(this));
+        registered_ = false;
     }
     ~TaskIdObj() { unreg(); }
     bool try_addref()
@@ -638,15 +668,21 @@ public:
         DWORD assigned = 0;
         {
             tt::ScopedLock l(lock_);
+            auto it = plat_queues_.find(platform_queue);
+            if (it == plat_queues_.end() && !mf_map_node_oom_ok(plat_queues_))
+                return E_OUTOFMEMORY;
             assigned = taskid ? taskid : next_task_id_++;
-            Entry &e = plat_queues_[platform_queue];
-            e.cls = cls;
+            Entry &e = (it != plat_queues_.end()) ? it->second : plat_queues_[platform_queue];
+            e.cls = std::move(cls);
             e.task_id = assigned;
             e.priority = priority;
         }
         tt::CallRefs refs;
         TaskIdObj *tok = new (std::nothrow) TaskIdObj(assigned);
-        if (!tok) return E_OUTOFMEMORY;
+        if (!tok || !tok->publish()) {
+            if (tok) tok->Release();
+            return E_OUTOFMEMORY;
+        }
         refs.hold(tok, [](void *q) { static_cast<TaskIdObj *>(q)->Release(); });
         return fire_async(cb, state, tok, S_OK);
     }
@@ -1325,10 +1361,14 @@ public:
             size_t pos = 0;
             while (pos <= text.size()) {
                 size_t nl = text.find(u'\n', pos);
-                std::u16string line = (nl == std::u16string::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+                size_t seg_len = (nl == std::u16string::npos) ? (text.size() - pos) : (nl - pos);
+                std::u16string line;
+                if (!tt::try_str_reserve(line, seg_len)) return false;
+                line.assign(text, pos, seg_len);
                 if (!line.empty() && line.back() == u'\r') line.pop_back();
                 auto *ft = new (std::nothrow) TimedTextFormattedText(std::move(line), style_);
                 if (!ft) return false;
+                if (!tt::try_vec_grow(lines_, lines_.size() + 1)) { ft->Release(); return false; }
                 lines_.push_back(ft);
                 if (nl == std::u16string::npos) break;
                 pos = nl + 1;
@@ -1473,7 +1513,11 @@ public:
         {
             tt::ScopedLock l(lock_);
             TimedTextCue *c = new (std::nothrow) TimedTextCue(next_cue_id_++, track_id_, track_kind_, start, duration);
-            if (!c || !c->init(txt, nullptr, 0)) { l.unlock(); if (c) c->Release(); return E_OUTOFMEMORY; }
+            if (!c || !c->init(txt, nullptr, 0) || !tt::try_vec_grow(cues_, cues_.size() + 1)) {
+                l.unlock();
+                if (c) c->Release();
+                return E_OUTOFMEMORY;
+            }
             cues_.push_back(c);
             if (cue) { c->grab_ref(); ret = c; }
         }
@@ -1494,7 +1538,11 @@ public:
         {
             tt::ScopedLock l(lock_);
             TimedTextCue *c = new (std::nothrow) TimedTextCue(next_cue_id_++, track_id_, 3 /* METADATA */, start, duration);
-            if (!c || !c->init(u"", bin.p, data_size)) { l.unlock(); if (c) c->Release(); return E_OUTOFMEMORY; }
+            if (!c || !c->init(u"", bin.p, data_size) || !tt::try_vec_grow(cues_, cues_.size() + 1)) {
+                l.unlock();
+                if (c) c->Release();
+                return E_OUTOFMEMORY;
+            }
             cues_.push_back(c);
             if (cue) { c->grab_ref(); ret = c; }
         }
@@ -1598,10 +1646,7 @@ public:
 class TimedTextTrackList final : public tt::Com<TimedTextTrackList, IMFTimedTextTrackList_> {
     std::vector<TimedTextTrack *> tracks_;
 public:
-    explicit TimedTextTrackList(const std::vector<TimedTextTrack *> &src) : tracks_(src)
-    {
-        for (auto *t : tracks_) t->AddRef();
-    }
+    explicit TimedTextTrackList(std::vector<TimedTextTrack *> &&src) noexcept : tracks_(std::move(src)) {}
     ~TimedTextTrackList()
     {
         for (auto *t : tracks_) t->Release();
@@ -1705,14 +1750,26 @@ public:
         std::u16string lbl, lang;
         if (!read_wstr_opt(label, lbl) || !read_wstr_opt(language, lang)) return E_POINTER;
         DWORD tid = 0;
+        TimedTextTrack *trk = nullptr;
         {
             tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(tracks_, tracks_.size() + 1)) return E_OUTOFMEMORY;
             tid = next_track_id_++;
-            auto *trk = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0);
-            if (!trk || !trk->init_ok()) { delete trk; return E_OUTOFMEMORY; }
+            trk = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0);
+            if (!trk || !trk->init_ok()) { l.unlock(); delete trk; return E_OUTOFMEMORY; }
             tracks_.push_back(trk);
         }
-        if (id) *id = tid;
+        if (id && !mf_poke(id, tid)) {
+            bool erased = false;
+            {
+                tt::ScopedLock l(lock_);
+                for (size_t i = tracks_.size(); i--;) {
+                    if (tracks_[i] == trk) { tracks_.erase(tracks_.begin() + (ptrdiff_t)i); erased = true; break; }
+                }
+            }
+            if (erased) trk->Release();
+            return E_POINTER;
+        }
         tt::CallRefs refs;
         if (auto nb = snap_notify()) {
             if (auto *hb = new (std::nothrow) tt::ComBox<IMFTimedTextNotify_>(std::move(nb))) {
@@ -1740,14 +1797,26 @@ public:
         std::u16string lbl, lang;
         if (!read_wstr_opt(label, lbl) || !read_wstr_opt(language, lang)) return E_POINTER;
         DWORD tid = 0;
+        TimedTextTrack *trk = nullptr;
         {
             tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(tracks_, tracks_.size() + 1)) return E_OUTOFMEMORY;
             tid = next_track_id_++;
-            auto *trk = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0);
-            if (!trk || !trk->init_ok()) { delete trk; return E_OUTOFMEMORY; }
+            trk = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0);
+            if (!trk || !trk->init_ok()) { l.unlock(); delete trk; return E_OUTOFMEMORY; }
             tracks_.push_back(trk);
         }
-        if (id) *id = tid;
+        if (id && !mf_poke(id, tid)) {
+            bool erased = false;
+            {
+                tt::ScopedLock l(lock_);
+                for (size_t i = tracks_.size(); i--;) {
+                    if (tracks_[i] == trk) { tracks_.erase(tracks_.begin() + (ptrdiff_t)i); erased = true; break; }
+                }
+            }
+            if (erased) trk->Release();
+            return E_POINTER;
+        }
         tt::CallRefs refs;
         if (auto nb = snap_notify()) {
             if (auto *hb = new (std::nothrow) tt::ComBox<IMFTimedTextNotify_>(std::move(nb))) {
@@ -1772,13 +1841,25 @@ public:
         DWORD tid = 0;
         {
             tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(tracks_, tracks_.size() + 1)) return E_OUTOFMEMORY;
             tid = next_track_id_++;
             t = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, false);
-            if (!t || !t->init_ok()) { delete t; return E_OUTOFMEMORY; }
+            if (!t || !t->init_ok()) { l.unlock(); delete t; return E_OUTOFMEMORY; }
             tracks_.push_back(t);
             t->grab_ref();
         }
-        *track = t;
+        if (!mf_poke(track, static_cast<IMFTimedTextTrack_ *>(t))) {
+            bool erased = false;
+            {
+                tt::ScopedLock l(lock_);
+                for (size_t i = tracks_.size(); i--;) {
+                    if (tracks_[i] == t) { tracks_.erase(tracks_.begin() + (ptrdiff_t)i); erased = true; break; }
+                }
+            }
+            if (erased) t->Release();
+            t->Release();
+            return E_POINTER;
+        }
         tt::CallRefs refs;
         if (auto nb = snap_notify()) {
             if (auto *hb = new (std::nothrow) tt::ComBox<IMFTimedTextNotify_>(std::move(nb))) {
@@ -1835,21 +1916,25 @@ public:
         if (!tt_probe_out_ptr((void **)tracks)) return E_POINTER;
         if (!mf_poke(tracks, (IMFTimedTextTrackList_ *)nullptr)) return E_POINTER;
         std::vector<TimedTextTrack *> sel;
-        IMFTimedTextTrackList_ *res = nullptr;
         {
             tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(sel, tracks_.size())) return E_OUTOFMEMORY;
             for (auto *t : tracks_) {
                 DWORD k = t->GetTrackKind();
                 if (mode == 0 ||
                     (mode == 1 && t->IsActive()) ||
                     (mode == 2 && (k == 1 || k == 2)) ||
                     (mode == 3 && k == 3)) {
+                    t->grab_ref();
                     sel.push_back(t);
                 }
             }
-            res = new (std::nothrow) TimedTextTrackList(sel);
         }
-        if (!res) return E_OUTOFMEMORY;
+        IMFTimedTextTrackList_ *res = new (std::nothrow) TimedTextTrackList(std::move(sel));
+        if (!res) {
+            for (auto *t : sel) t->Release();
+            return E_OUTOFMEMORY;
+        }
         if (!mf_poke(tracks, res)) { res->Release(); return E_POINTER; }
         return S_OK;
     }
@@ -1975,10 +2060,9 @@ public:
             }
         }
         if (n && tt_probe_com_iface(n, 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
+        bool oom = false;
         {
             tt::ScopedLock l(lock_);
-            uint64_t next_total = 0;
-            if (tt::checked_add(total_bytes_, len, &next_total)) total_bytes_ = next_total;
             if (len > 0) {
                 double s = ts_offset_ > win_start_ ? ts_offset_ : win_start_;
                 double dur = (double)len / 10000.0;
@@ -1994,11 +2078,23 @@ public:
                             break;
                         }
                     }
-                    if (!merged) ranges_.push_back({ s, e });
+                    if (!merged) {
+                        if (!tt::try_vec_grow(ranges_, ranges_.size() + 1)) oom = true;
+                        else ranges_.push_back({ s, e });
+                    }
                 }
+            }
+            if (!oom) {
+                uint64_t next_total = 0;
+                if (tt::checked_add(total_bytes_, len, &next_total)) total_bytes_ = next_total;
             }
             updating_ = false;
             upd_undo.end();
+        }
+        if (oom) {
+            self_undo.end();
+            Release();
+            return E_OUTOFMEMORY;
         }
         if (n && tt_probe_com_iface(n, 8, true)) {
             tt::AppCall app;
@@ -2071,20 +2167,39 @@ public:
             }
         }
         if (n && tt_probe_com_iface(n, 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
+        bool oom = false;
         {
             tt::ScopedLock l(lock_);
             std::vector<std::pair<double, double>> kept;
+            size_t exact_kept = 0;
             for (const auto &r : ranges_) {
                 if (r.second <= start || r.first >= end) {
-                    kept.push_back(r);
+                    exact_kept++;
                 } else {
-                    if (r.first < start) kept.push_back({ r.first, start });
-                    if (r.second > end) kept.push_back({ end, r.second });
+                    if (r.first < start) exact_kept++;
+                    if (r.second > end) exact_kept++;
                 }
             }
-            ranges_.swap(kept);
+            if (exact_kept && !tt::try_vec_grow(kept, exact_kept)) {
+                oom = true;
+            } else {
+                for (const auto &r : ranges_) {
+                    if (r.second <= start || r.first >= end) {
+                        kept.push_back(r);
+                    } else {
+                        if (r.first < start) kept.push_back({ r.first, start });
+                        if (r.second > end) kept.push_back({ end, r.second });
+                    }
+                }
+                ranges_.swap(kept);
+            }
             updating_ = false;
             upd_undo.end();
+        }
+        if (oom) {
+            self_undo.end();
+            Release();
+            return E_OUTOFMEMORY;
         }
         if (n && tt_probe_com_iface(n, 8, true)) {
             tt::AppCall app;
@@ -2100,10 +2215,7 @@ public:
 class SourceBufferList final : public tt::Com<SourceBufferList, IMFSourceBufferList_> {
     std::vector<SourceBuffer *> bufs_;
 public:
-    explicit SourceBufferList(const std::vector<SourceBuffer *> &src) : bufs_(src)
-    {
-        for (auto *b : bufs_) b->AddRef();
-    }
+    explicit SourceBufferList(std::vector<SourceBuffer *> &&src) noexcept : bufs_(std::move(src)) {}
     ~SourceBufferList() { for (auto *b : bufs_) b->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2152,16 +2264,20 @@ public:
         if (!probe_guid_ref(iid)) { *out = nullptr; return E_INVALIDARG; }
         return qi(iid, out, { &IID_IMFMediaSourceExtension });
     }
-    IMFSourceBufferList_ *WINAPI GetSourceBuffers() override
+    IMFSourceBufferList_ *snapshot_bufs()
     {
-        tt::ScopedLock l(lock_);
-        return new (std::nothrow) SourceBufferList(bufs_);
+        std::vector<SourceBuffer *> snap;
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(snap, bufs_.size())) return nullptr;
+            for (auto *b : bufs_) { b->grab_ref(); snap.push_back(b); }
+        }
+        auto *res = new (std::nothrow) SourceBufferList(std::move(snap));
+        if (!res) for (auto *b : snap) b->Release();
+        return res;
     }
-    IMFSourceBufferList_ *WINAPI GetActiveSourceBuffers() override
-    {
-        tt::ScopedLock l(lock_);
-        return new (std::nothrow) SourceBufferList(bufs_);
-    }
+    IMFSourceBufferList_ *WINAPI GetSourceBuffers() override { return snapshot_bufs(); }
+    IMFSourceBufferList_ *WINAPI GetActiveSourceBuffers() override { return snapshot_bufs(); }
     DWORD WINAPI GetReadyState() override { tt::ScopedLock l(lock_); return ready_state_; }
     double WINAPI GetDuration() override { tt::ScopedLock l(lock_); return duration_; }
     HRESULT WINAPI SetDuration(double duration) override
@@ -2196,6 +2312,11 @@ public:
                 l.unlock();
                 sb->Release();
                 return E_INVALID_OPERATION_;
+            }
+            if (!tt::try_vec_grow(bufs_, bufs_.size() + 1)) {
+                l.unlock();
+                sb->Release();
+                return E_OUTOFMEMORY;
             }
             bufs_.push_back(sb);
             sb->grab_ref();
@@ -2871,7 +2992,13 @@ class Metadata final : public tt::Com<Metadata, IMFMetadata_> {
     std::map<std::u16string, std::map<std::u16string, std::shared_ptr<PvHolder>>> store_;
 public:
     void grab_ref() { tt::Com<Metadata, IMFMetadata_>::AddRef(); }
-    Metadata() { store_[lang_]; }
+    Metadata() = default;
+    bool init()
+    {
+        if (!mf_map_node_oom_ok(store_, lang_.size() * sizeof(char16_t))) return false;
+        store_[lang_];
+        return true;
+    }
     ~Metadata() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2884,15 +3011,26 @@ public:
         if (!lang) return E_POINTER;
         std::u16string s;
         if (!read_wstr_opt(lang, s)) return E_POINTER;
+        std::u16string s_key;
+        if (!tt::try_str_reserve(s_key, s.size())) return E_OUTOFMEMORY;
+        s_key = s;
         tt::ScopedLock l(lock_);
-        lang_ = s;
-        store_[lang_];
+        auto it = store_.find(s);
+        if (it == store_.end()) {
+            if (!mf_map_node_oom_ok(store_)) return E_OUTOFMEMORY;
+            store_.emplace(std::move(s_key), std::map<std::u16string, std::shared_ptr<PvHolder>>{});
+        }
+        lang_ = std::move(s);
         return S_OK;
     }
     HRESULT WINAPI GetLanguage(WCHAR **lang) override
     {
         std::u16string copy;
-        { tt::ScopedLock l(lock_); copy = lang_; }
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_str_reserve(copy, lang_.size())) return E_OUTOFMEMORY;
+            copy = lang_;
+        }
         return co_dup_u16(copy, lang);
     }
     HRESULT WINAPI GetAllLanguages(PROPVARIANT *languages) override
@@ -2900,7 +3038,13 @@ public:
         std::vector<std::u16string> langs;
         {
             tt::ScopedLock l(lock_);
-            for (const auto &kv : store_) langs.push_back(kv.first);
+            if (!tt::try_vec_grow(langs, store_.size())) return E_OUTOFMEMORY;
+            for (const auto &kv : store_) {
+                std::u16string s;
+                if (!tt::try_str_reserve(s, kv.first.size())) return E_OUTOFMEMORY;
+                s = kv.first;
+                langs.push_back(std::move(s));
+            }
         }
         return pv_alloc_wstr_vector(langs, languages);
     }
@@ -2917,12 +3061,18 @@ public:
         std::shared_ptr<PvHolder> old;
         {
             tt::ScopedLock l(lock_);
-            auto &m = store_[lang_];
+            auto lit = store_.find(lang_);
+            if (lit == store_.end()) {
+                if (!mf_map_node_oom_ok(store_, lang_.size() * sizeof(char16_t))) return E_OUTOFMEMORY;
+                lit = store_.emplace(lang_, std::map<std::u16string, std::shared_ptr<PvHolder>>{}).first;
+            }
+            auto &m = lit->second;
             auto it = m.find(k);
             if (it != m.end()) {
                 old = std::move(it->second);
                 it->second = std::move(holder);
             } else {
+                if (!mf_map_node_oom_ok(m)) return E_OUTOFMEMORY;
                 m.emplace(std::move(k), std::move(holder));
             }
         }
@@ -2976,7 +3126,13 @@ public:
             tt::ScopedLock l(lock_);
             auto lit = store_.find(lang_);
             if (lit != store_.end()) {
-                for (const auto &kv : lit->second) keys.push_back(kv.first);
+                if (!tt::try_vec_grow(keys, lit->second.size())) return E_OUTOFMEMORY;
+                for (const auto &kv : lit->second) {
+                    std::u16string s;
+                    if (!tt::try_str_reserve(s, kv.first.size())) return E_OUTOFMEMORY;
+                    s = kv.first;
+                    keys.push_back(std::move(s));
+                }
             }
         }
         return pv_alloc_wstr_vector(keys, names);
@@ -3004,14 +3160,21 @@ public:
             auto it = by_stream_.find(identifier);
             if (it == by_stream_.end()) {
                 m = new (std::nothrow) Metadata;
-                if (!m) return E_OUTOFMEMORY;
+                if (!m || !m->init() || !mf_map_node_oom_ok(by_stream_)) {
+                    l.unlock();
+                    delete m;
+                    return E_OUTOFMEMORY;
+                }
                 by_stream_[identifier] = m;
             } else {
                 m = it->second;
             }
             m->grab_ref();
         }
-        *metadata = m;
+        if (!mf_poke(metadata, static_cast<IMFMetadata_ *>(m))) {
+            m->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };

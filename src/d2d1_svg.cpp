@@ -700,13 +700,19 @@ template <class D, class I> struct AttrT : Com<D, I>, AttrBase {
     }
 };
 /* vectors of the attribute objects: start may be the end (appends) */
+[[gnu::noinline]] static bool svg_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy(dst, src, n); }
+[[gnu::noinline]] static bool svg_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
+
 template <class T> static HRESULT vec_update(Factory *f, FallibleVec<T> &v, const T *src, UINT32 n, UINT32 start)
 {
     if (n && !src) return E_INVALIDARG;
     size_t bytes = 0;
-    if (n && (!tt::checked_mul((size_t)n, sizeof(T), &bytes) || !tt_mem_readable(src, bytes))) return E_INVALIDARG;
+    if (n && !tt::checked_mul((size_t)n, sizeof(T), &bytes)) return E_INVALIDARG;
     FallibleVec<T> tmp;
-    if (n && !tmp.assign(src, n)) return E_OUTOFMEMORY;
+    if (n) {
+        if (!tmp.resize(n)) return E_OUTOFMEMORY;
+        if (!svg_peek_copy(tmp.data(), src, bytes)) return E_INVALIDARG;
+    }
     FLock l(f);
     if (start > v.size()) return E_INVALIDARG;
     size_t total = 0;
@@ -726,7 +732,7 @@ template <class T> static HRESULT vec_get(Factory *f, const FallibleVec<T> &v, T
         if (start > v.size() || n > v.size() - start) return E_INVALIDARG;
         if (n && !tmp.assign(v.data() + start, n)) return E_OUTOFMEMORY;
     }
-    if (n) memcpy(dst, tmp.data(), bytes);
+    if (n && !svg_poke_copy(dst, tmp.data(), bytes)) return E_INVALIDARG;
     return S_OK;
 }
 template <class T> static HRESULT vec_remove(FallibleVec<T> &v, UINT32 n)
@@ -744,19 +750,18 @@ struct Paint final : AttrT<Paint, ID2D1SvgPaint> {
     UINT32 WINAPI GetPaintType() override { FLock l(life->f); return val.type; }
     HRESULT WINAPI SetColor(const D2D1_COLOR_F *c) override
     {
-        if (!c || !tt_mem_readable(c, sizeof *c)) return E_INVALIDARG;
         D2D1_COLOR_F tmp;
-        memcpy(&tmp, c, sizeof tmp);
+        if (!c || !svg_peek_copy(&tmp, c, sizeof tmp)) return E_INVALIDARG;
         FLock l(life->f);
         val.color = tmp;
         return S_OK;
     }
     void WINAPI GetColor(D2D1_COLOR_F *c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c)) return;
+        if (!c) return;
         D2D1_COLOR_F tmp;
         { FLock l(life->f); tmp = val.color; }
-        *c = tmp;
+        (void)svg_poke_copy(c, &tmp, sizeof tmp);
     }
     HRESULT WINAPI SetId(const WCHAR *id) override
     {
@@ -783,9 +788,12 @@ struct Dashes final : AttrT<Dashes, ID2D1SvgStrokeDashArray> {
     {
         if (n && !d) return E_INVALIDARG;
         size_t bytes = 0;
-        if (n && (!tt::checked_mul((size_t)n, sizeof *d, &bytes) || !tt_mem_readable(d, bytes))) return E_INVALIDARG;
+        if (n && !tt::checked_mul((size_t)n, sizeof *d, &bytes)) return E_INVALIDARG;
         FallibleVec<D2D1_SVG_LENGTH> in;
-        if (n && !in.assign(d, n)) return E_OUTOFMEMORY;
+        if (n) {
+            if (!in.resize(n)) return E_OUTOFMEMORY;
+            if (!svg_peek_copy(in.data(), d, bytes)) return E_INVALIDARG;
+        }
         for (UINT32 i = 0; i < n; i++)
             if (!(in[i].value >= 0) || !isfinite(in[i].value) || in[i].units > 1) return E_INVALIDARG;
         FLock l(life->f);
@@ -799,10 +807,14 @@ struct Dashes final : AttrT<Dashes, ID2D1SvgStrokeDashArray> {
     HRESULT WINAPI UpdateDashesF(const FLOAT *d, UINT32 n, UINT32 start) override
     {
         size_t bytes = 0;
-        if (n && (!d || !tt::checked_mul((size_t)n, sizeof *d, &bytes) || !tt_mem_readable(d, bytes))) return E_INVALIDARG;
+        if (n && (!d || !tt::checked_mul((size_t)n, sizeof *d, &bytes))) return E_INVALIDARG;
+        FallibleVec<FLOAT> f;
         FallibleVec<D2D1_SVG_LENGTH> t;
-        if (n && !t.resize(n)) return E_OUTOFMEMORY;
-        for (UINT32 i = 0; i < n; i++) t[i] = { d[i], 0 };
+        if (n) {
+            if (!f.resize(n) || !t.resize(n)) return E_OUTOFMEMORY;
+            if (!svg_peek_copy(f.data(), d, bytes)) return E_INVALIDARG;
+            for (UINT32 i = 0; i < n; i++) t[i] = { f[i], 0 };
+        }
         return UpdateDashesL(t.data(), n, start);
     }
     HRESULT WINAPI GetDashesL(D2D1_SVG_LENGTH *d, UINT32 n, UINT32 start) override { return vec_get(life->f, val, d, n, start); }
@@ -818,7 +830,7 @@ struct Dashes final : AttrT<Dashes, ID2D1SvgStrokeDashArray> {
             if (n && !tmp.resize(n)) return E_OUTOFMEMORY;
             for (UINT32 i = 0; i < n; i++) tmp[i] = val[start + i].value;
         }
-        if (n) memcpy(d, tmp.data(), bytes);
+        if (n && !svg_poke_copy(d, tmp.data(), bytes)) return E_INVALIDARG;
         return S_OK;
     }
     UINT32 WINAPI GetDashesCount() override { FLock l(life->f); return (UINT32)val.size(); }
@@ -845,9 +857,12 @@ struct PathData final : AttrT<PathData, ID2D1SvgPathData> {
     {
         if (n && !c) return E_INVALIDARG;
         size_t bytes = 0;
-        if (n && (!tt::checked_mul((size_t)n, sizeof *c, &bytes) || !tt_mem_readable(c, bytes))) return E_INVALIDARG;
+        if (n && !tt::checked_mul((size_t)n, sizeof *c, &bytes)) return E_INVALIDARG;
         FallibleVec<UINT32> in;
-        if (n && !in.assign(c, n)) return E_OUTOFMEMORY;
+        if (n) {
+            if (!in.resize(n)) return E_OUTOFMEMORY;
+            if (!svg_peek_copy(in.data(), c, bytes)) return E_INVALIDARG;
+        }
         for (UINT32 i = 0; i < n; i++) if (in[i] > CMD_MAX) return E_INVALIDARG;
         FLock l(life->f);
         if (start > val.c.size()) return E_INVALIDARG;
