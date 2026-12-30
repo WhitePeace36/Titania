@@ -838,20 +838,40 @@ struct Device {
 /* every command (released while "play ... wait" waits); the player threads never take it. Recursive, as the commands use the program's
  * parameter blocks under it: a bad one raises an ordinary exception there (under a plain lock it ends the process), see send_command */
 pthread_mutex_t cmd_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-/* Temporarily drops cmd_lock while clearing its UnwindLock entry so SEH/longjmp/TerminateThread never unlocks an unowned mutex. */
+/* Temporarily drops all recursive hold levels of cmd_lock while clearing matching tt_unwind_locks entries
+ * so SEH/longjmp/TerminateThread never double-unlocks and recursive MCI callers never sleep holding cmd_lock. */
 struct CmdUnlock {
-    tt::UnwindLock *l;
-    explicit CmdUnlock(tt::UnwindLock *lk) : l(lk)
+    static constexpr unsigned kCap = sizeof(tt_unwind_locks.e) / sizeof(*tt_unwind_locks.e);
+    pthread_mutex_t *m_ = nullptr;
+    unsigned depth_ = 0;
+    unsigned saved_[kCap];
+    unsigned nsaved_ = 0;
+    explicit CmdUnlock(tt::UnwindLock *lk)
     {
-        if (l) {
-            tt::NoStop ns;
-            pthread_mutex_unlock(&l->m);
-            l->entry.held(nullptr);
+        if (!lk) return;
+        m_ = &lk->m;
+        tt::NoStop ns;
+        unsigned n = tt_unwind_locks.n;
+        if (n > kCap) n = kCap;
+        for (unsigned i = 0; i < n; i++) {
+            if (tt_unwind_locks.e[i].obj == (void *)m_) {
+                tt_unwind_locks.e[i].obj = nullptr;
+                saved_[nsaved_++] = i;
+            }
         }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        while (pthread_mutex_unlock(m_) == 0) depth_++;
     }
     ~CmdUnlock()
     {
-        if (l) l->entry.lock(&l->m, &l->m, false);
+        if (!m_ || !depth_) return;
+        tt::may_end();
+        tt::NoStop ns;
+        tt_mutex_lock_blocked(m_);
+        for (unsigned i = 1; i < depth_; i++) tt_mutex_lock_plain(m_);
+        for (unsigned k = 0; k < nsaved_; k++)
+            if (saved_[k] < tt_unwind_locks.n) tt_unwind_locks.e[saved_[k]].obj = (void *)m_;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
     CmdUnlock(const CmdUnlock &) = delete;
     CmdUnlock &operator=(const CmdUnlock &) = delete;

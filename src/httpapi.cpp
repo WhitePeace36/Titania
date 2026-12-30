@@ -4715,7 +4715,13 @@ void maybe_stop_io_thread_locked(std::optional<tt::ScopedLock> &lk)
         {
             tt::NoStop ns;
             lk.reset();
+            tt_nosuspend_enter();
+            tt_ns_blocked++;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             pthread_join(th, nullptr);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_ns_blocked--;
+            tt_nosuspend_leave();
         }
         lk.emplace(g_mu);
     } else {

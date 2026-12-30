@@ -23,6 +23,7 @@
 #include "util/mpeg_audio.h"
 #include "util/unwind_lock.h"
 #include "util/retire_drain.h"
+#include "util/try_alloc.h"
 #include "util/io_threads.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <cmath>
@@ -434,8 +435,15 @@ class StreamUse {
      * ever. Counted and listed in one step, under the lock (a no-suspend region; an ended thread stops where that ends) */
     tt::CallEntry entry_;
     static void left(Stream *st) { if (!--st->users && st->closing) pthread_cond_broadcast(&idle); }
+    static void drop(void *p)
+    {
+        if (!p) return;
+        if (tt_unwind_ending) { tt::PlainLock l(lock); left((Stream *)p); return; }
+        tt::ScopedLock l(lock);
+        left((Stream *)p);
+    }
 public:
-    __attribute__((always_inline)) explicit StreamUse(HANDLE h) : entry_([](void *p) { if (p) { tt::ScopedLock l(lock); left((Stream *)p); } })
+    __attribute__((always_inline)) explicit StreamUse(HANDLE h) : entry_(drop)
     {
         tt::ScopedLock l(lock);
         if (!streams.count((Stream *)h) || ((Stream *)h)->closing) return;
@@ -457,7 +465,14 @@ bool stream_valid(HANDLE h)
 struct Converting {
     Stream *st;
     tt::CallEntry entry;
-    __attribute__((always_inline)) explicit Converting(Stream *s) : st(s), entry([](void *p) { if (p) { tt::ScopedLock l(lock); ((Stream *)p)->converting--; } })
+    static void drop(void *p)
+    {
+        if (!p) return;
+        if (tt_unwind_ending) { tt::PlainLock l(lock); ((Stream *)p)->converting--; return; }
+        tt::ScopedLock l(lock);
+        ((Stream *)p)->converting--;
+    }
+    __attribute__((always_inline)) explicit Converting(Stream *s) : st(s), entry(drop)
     {
         tt::ScopedLock l(lock);
         st->converting++;
@@ -578,7 +593,9 @@ MMRESULT convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
     case K_DECODE: {
         bool block = s.tag == TAG_IMA || s.tag == TAG_MSADPCM;
         DWORD unit = block ? s.align : s.align * 4096;
-        st->tmp.resize((size_t)(block ? s.spb : 4096) * s.channels);
+        size_t need = (size_t)(block ? s.spb : 4096) * s.channels;
+        if (!tt::try_vec_grow(st->tmp, need)) { h->cbSrcLengthUsed = 0; h->cbDstLengthUsed = 0; return MMSYSERR_NOMEM; }
+        st->tmp.resize(need);
         /* while a whole frame fits (bug: a destination length that is not a multiple of the frame size
          * kept decoding, one sample per block, and reported all of the source used) */
         while (used < src_len && dst_len - made >= d.align) {
@@ -598,7 +615,9 @@ MMRESULT convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
     case K_ENCODE: {
         if (d.tag == TAG_IMA) {
             DWORD in_block = (DWORD)d.spb * s.align;
-            st->tmp.resize((size_t)d.spb * d.channels);
+            size_t need = (size_t)d.spb * d.channels;
+            if (!tt::try_vec_grow(st->tmp, need)) { h->cbSrcLengthUsed = 0; h->cbDstLengthUsed = 0; return MMSYSERR_NOMEM; }
+            st->tmp.resize(need);
             while (src_len - used >= in_block && dst_len - made >= d.align) {
                 for (DWORD i = 0; i < (DWORD)d.spb * d.channels; i++) st->tmp[i] = (int16_t)read_sample(h->pbSrc + used + i * (s.bits / 8), s.bits);
                 ima_encode(d, st->tmp.data(), h->pbDst + made, st->ima_pred, st->ima_idx);

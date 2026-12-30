@@ -2208,21 +2208,54 @@ HRESULT Renderer::on_run()
     cond_broadcast();
     return S_OK;
 }
+struct EosDeliverResult {
+    HANDLE old_th = nullptr;
+    bool send_complete = false;
+};
+static EosDeliverResult deliver_eos_locked(Renderer *r)
+{
+    EosDeliverResult res;
+    if (r->state_ != State_Running || !r->eos_ || r->flushing_ || r->complete_sent_) return res;
+    REFERENCE_TIME due = r->eos_due_time();
+    REFERENCE_TIME now = 0;
+    bool later = r->clock_ && due > 0 && renderer_stream_now(r, &now) && due > now;
+    if (later && r->state_ == State_Running && r->eos_ && !r->flushing_ && !r->complete_sent_) {
+        res.old_th = r->eos_thread_;
+        r->eos_thread_ = nullptr;
+        unsigned gen = ++r->eos_gen_;
+        auto *ctx = new (std::nothrow) EosWaitCtx{ r, gen, due };
+        HANDLE th = ctx ? thread_start(Renderer::eos_thread_proc, ctx) : nullptr;
+        if (th) {
+            r->eos_thread_ = th;
+            return res;
+        }
+        delete ctx;
+    }
+    if (r->state_ == State_Running && r->eos_ && !r->flushing_ && !r->complete_sent_) {
+        r->complete_sent_ = true;
+        res.send_complete = true;
+    }
+    return res;
+}
 HRESULT WINAPI Renderer::Run(REFERENCE_TIME start)
 {
     FilterPin self_pin(this);
     HRESULT hr = BaseFilter::Run(start);
     if (hr < 0) return hr;
-    pthread_mutex_lock(&lock_);
-    if ((in_ && in_->connected()) || state_ != State_Running || complete_sent_) {
-        /* an end of stream received while paused: at its time like one while running (bug: at once, so a clip
-         * the audio renderer took whole while the graph cued completed 1 ms after Run) */
-        deliver_eos();
-        return hr;
+    EosDeliverResult res;
+    {
+        tt::UnwindLock l(lock_);
+        if ((in_ && in_->connected()) || state_ != State_Running || complete_sent_) {
+            /* an end of stream received while paused: at its time like one while running (bug: at once, so a clip
+             * the audio renderer took whole while the graph cued completed 1 ms after Run) */
+            res = deliver_eos_locked(this);
+        } else {
+            complete_sent_ = true;
+            res.send_complete = true;
+        }
     }
-    complete_sent_ = true;
-    pthread_mutex_unlock(&lock_);
-    notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
+    if (res.old_th) thread_join(res.old_th);
+    if (res.send_complete) notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
     return hr;
 }
 HRESULT Renderer::intermediate()
@@ -2365,55 +2398,33 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
 HRESULT Renderer::end_of_stream(InputPin *)
 {
     FilterPin self_pin(this);
-    pthread_mutex_lock(&lock_);
-    if (flushing_) { pthread_mutex_unlock(&lock_); return S_FALSE; }
-    if (state_ == State_Stopped || stopping_ || eos_) { pthread_mutex_unlock(&lock_); return S_OK; }
-    eos_ = true;
-    ready_ = true;
-    have_cur_time_ = false;
-    cond_broadcast();
-    deliver_eos();   /* paused: Run delivers it */
+    EosDeliverResult res;
+    {
+        tt::UnwindLock l(lock_);
+        if (flushing_) return S_FALSE;
+        if (state_ == State_Stopped || stopping_ || eos_) return S_OK;
+        eos_ = true;
+        ready_ = true;
+        have_cur_time_ = false;
+        cond_broadcast();
+        res = deliver_eos_locked(this);   /* paused: Run delivers it */
+    }
+    if (res.old_th) thread_join(res.old_th);
+    if (res.send_complete) notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
     return S_OK;
 }
-/* lock_ held, released on return. Running after the end of stream: EC_COMPLETE once the clock reaches
- * eos_due_time() (from a thread when that is later), the way Windows signals it when the last sample has played */
+/* Running after the end of stream: EC_COMPLETE once the clock reaches eos_due_time() (from a thread when
+ * that is later), the way Windows signals it when the last sample has played. */
 void Renderer::deliver_eos()
 {
     FilterPin self_pin(this);
-    if (state_ != State_Running || !eos_ || flushing_ || complete_sent_) { pthread_mutex_unlock(&lock_); return; }
-    REFERENCE_TIME due;
-    bool later;
+    EosDeliverResult res;
     {
-        tt_unwind_entry u(&lock_, tt::unlock_held);   /* the program's clock */
-        tt::AppCall app;
-        due = eos_due_time();
-        REFERENCE_TIME now = 0;
-        later = clock_ && due > 0 && renderer_stream_now(this, &now) && due > now;
+        tt::UnwindLock l(lock_);
+        res = deliver_eos_locked(this);
     }
-    if (later) {
-        HANDLE old_th = eos_thread_; eos_thread_ = nullptr;
-        unsigned gen = ++eos_gen_;
-        auto *ctx = new (std::nothrow) EosWaitCtx{ this, gen, due };
-        HANDLE th = ctx ? thread_start(eos_thread_proc, ctx) : nullptr;
-        if (th) {
-            eos_thread_ = th;
-            pthread_mutex_unlock(&lock_);
-            if (old_th) thread_join(old_th);
-            return;
-        }
-        delete ctx;
-        if (old_th) {
-            tt_unwind_entry u(&lock_, tt::unlock_held);
-            join_unlocking_recursive(&lock_, old_th);
-        }
-    }
-    if (state_ == State_Running && eos_ && !flushing_ && !complete_sent_) {
-        complete_sent_ = true;
-        pthread_mutex_unlock(&lock_);
-        notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
-        return;
-    }
-    pthread_mutex_unlock(&lock_);
+    if (res.old_th) thread_join(res.old_th);
+    if (res.send_complete) notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
 }
 HRESULT Renderer::begin_flush(InputPin *)
 {

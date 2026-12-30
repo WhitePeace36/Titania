@@ -23853,3 +23853,15 @@ src/mfdxgi.cpp                        ^test_h50_p0_com2_uni1_1440\b
 src/p4_com_classes.cpp                ^test_h50_p0_com2_uni1_1440\b
 src/qmgr.cpp                          ^test_h50_p0_com2_uni1_1440\b
 tests/test_h50_p0_com2_uni1_1440.c    ^test_h50_p0_com2_uni1_1440\b
+
+# test_h50_p1_dlk_core_1440: Bug Hunt 50 Deadlock/Lock P1s H50-DLK-02..06, H50-ULK-01..03, H50-PRF-03/09, H50-AV-06/10
+src/winmm_wave.cpp                    ^test_h50_p1_dlk_core_1440\b
+src/msacm.cpp                         ^test_h50_p1_dlk_core_1440\b
+src/msvcrt_io.cpp                     ^test_h50_p1_dlk_core_1440\b
+src/httpapi.cpp                       ^test_h50_p1_dlk_core_1440\b
+src/util/screencast_pw.h              ^test_h50_p1_dlk_core_1440\b
+src/dshow_base.cpp                    ^test_h50_p1_dlk_core_1440\b
+src/winmm_mci.cpp                     ^test_h50_p1_dlk_core_1440\b
+src/mfsource.cpp                      ^test_h50_p1_dlk_core_1440\b
+src/user32_xlate.cpp                  ^test_h50_p1_dlk_core_1440\b
+tests/test_h50_p1_dlk_core_1440.c     ^test_h50_p1_dlk_core_1440\b

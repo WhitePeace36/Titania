@@ -259,7 +259,7 @@ public:
         BOOL sel = FALSE;
         IMFStreamDescriptor_ *sd = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             if (i >= streams_.size()) return E_INVALIDARG;
             sel = streams_[i].selected;
             sd = streams_[i].sd;   /* streams_ is immutable after construction */
@@ -271,14 +271,15 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI SelectStream(DWORD i) override { tt::ScopedLock l(lock_); if (i >= streams_.size()) return E_INVALIDARG; streams_[i].selected = true; return S_OK; }
-    HRESULT WINAPI DeselectStream(DWORD i) override { tt::ScopedLock l(lock_); if (i >= streams_.size()) return E_INVALIDARG; streams_[i].selected = false; return S_OK; }
+    HRESULT WINAPI SelectStream(DWORD i) override { tt::CallLock l(&lock_); if (i >= streams_.size()) return E_INVALIDARG; streams_[i].selected = true; return S_OK; }
+    HRESULT WINAPI DeselectStream(DWORD i) override { tt::CallLock l(&lock_); if (i >= streams_.size()) return E_INVALIDARG; streams_[i].selected = false; return S_OK; }
     HRESULT WINAPI Clone(IMFPresentationDescriptor_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         std::vector<Entry> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
+            if (!tt::try_vec_grow(snap, streams_.size())) { tt_poke(out, (IMFPresentationDescriptor_ *)nullptr); return E_OUTOFMEMORY; }
             snap = streams_;
         }
         std::vector<IMFStreamDescriptor_ *> sds;

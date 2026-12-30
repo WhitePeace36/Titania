@@ -21,6 +21,7 @@
 #include "util/dos_attrib.h"
 #include "util/win_id.h"
 #include "util/unwind_lock.h"
+#include "util/retire_drain.h"
 #include "util/keep_errno.h"
 #include "util/try_alloc.h"
 #include <vector>
@@ -1002,6 +1003,56 @@ bool out_bytes(ioinfo *i, const void *p, DWORD n, bool console)
     if (console) return WriteConsoleW_p()(i->handle, (const WCHAR *)p, n / 2, &w, nullptr) && w == n / 2;
     return WriteFile_p()(i->handle, p, n, &w, nullptr) && w == n;
 }
+struct WriteTextBuf {
+    WriteTextBuf *next;
+    alignas(8) char data[1];
+};
+WriteTextBuf *g_write_text_retired = nullptr;
+void write_text_retire_drain(void)
+{
+    WriteTextBuf *list = __atomic_exchange_n(&g_write_text_retired, (WriteTextBuf *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        WriteTextBuf *nx = list->next;
+        free(list);
+        list = nx;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_write_text_drain_hook, write_text_retire_drain)
+void write_text_buf_drop(void *p)
+{
+    if (!p) return;
+    if (tt_unwind_ending || tt_nosuspend) {
+        WriteTextBuf *node = (WriteTextBuf *)p;
+        WriteTextBuf *head = __atomic_load_n(&g_write_text_retired, __ATOMIC_RELAXED);
+        do {
+            node->next = head;
+        } while (!__atomic_compare_exchange_n(&g_write_text_retired, &head, node, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_write_text_drain_hook);
+        return;
+    }
+    free(p);
+}
+struct WriteTextBufGuard {
+    WriteTextBuf *node = nullptr;
+    tt::CallEntry entry;
+    __attribute__((always_inline)) explicit WriteTextBufGuard(size_t data_sz) : entry(write_text_buf_drop)
+    {
+        if (!data_sz) return;
+        tt::NoStop ns;
+        node = (WriteTextBuf *)malloc(offsetof(WriteTextBuf, data) + data_sz);
+        if (node) entry.held(node);
+    }
+    __attribute__((always_inline)) ~WriteTextBufGuard()
+    {
+        if (!node) return;
+        tt::NoStop ns;
+        entry.pop();
+        free(node);
+    }
+    char *data() const { return node ? node->data : nullptr; }
+    WriteTextBufGuard(const WriteTextBufGuard &) = delete;
+    WriteTextBufGuard &operator=(const WriteTextBufGuard &) = delete;
+};
 /* apart, so that a binary write does not have the buffer on its stack */
 [[gnu::noinline]] CDECL int write_text(ioinfo *i, const char *s, unsigned count, textmode tm)
 {
@@ -1011,13 +1062,9 @@ bool out_bytes(ioinfo *i, const void *p, DWORD n, bool console)
     char sbo[2048];
     const bool need_u8 = (tm != TM_ANSI && tm != TM_UTF16 && !console);
     const bool need_heap = need_u8 ? (count > sizeof(sbo) / 6 - 2) : (count > sizeof(sbo) / 2 - 4);
-    char *heap_buf = nullptr;
-    if (need_heap) {
-        size_t alloc_sz = kUcrtBuf + (need_u8 ? kUcrtConv * sizeof(WCHAR) : 0);
-        heap_buf = (char *)malloc(alloc_sz);
-    }
-    struct HeapFree { char *p; ~HeapFree() { free(p); } } hf{heap_buf};
-    tt_unwind_entry heap_unwind(heap_buf, free);   /* popped before ~HeapFree on normal return; frees on SEH/TerminateThread */
+    const size_t alloc_sz = need_heap ? (kUcrtBuf + (need_u8 ? kUcrtConv * sizeof(WCHAR) : 0)) : 0;
+    WriteTextBufGuard hf(alloc_sz);
+    char *heap_buf = hf.data();
     char *lf = heap_buf ? heap_buf : sbo;
     DWORD lf_cap = heap_buf ? kUcrtBuf : (DWORD)sizeof(sbo);
     WCHAR conv_sbo[sizeof(sbo) / 6];
@@ -1846,21 +1893,12 @@ template <bool REFUSE> static CDECL TT_NOSP int ungetc_to(int c, void *fp)
 static CDECL TT_NOSP int tt__ungetc_nolock(int c, void *fp) { return ungetc_to<false>(c, fp); }
 namespace {
 /* the stream's descriptor converts wide characters itself (binary or a Unicode text mode) */
-bool wide_raw(const FView &f) { ioinfo *i = fdinfo(f); return get_textmode(i) != TM_ANSI || !(i->wxflag & WX_TEXT); }
-}
-/* fgetwc: two bytes in binary and Unicode modes, a multibyte character (UTF-8: the ANSI code page) in text mode */
-static CDECL unsigned short tt__fgetwc_nolock(void *fp)
+__attribute__((always_inline)) inline bool wide_raw(const FView &f) { ioinfo *i = fdinfo(f); return get_textmode(i) != TM_ANSI || !(i->wxflag & WX_TEXT); }
+[[gnu::noinline]] CDECL unsigned short fgetwc_mb_slow(void *fp, bool ucrt)
 {
-    if (!fp) { fail_pmt(EINVAL_); return WEOF_; }
-    FView f(fp);
-    if (wide_raw(f)) {
-        unsigned char b[2];
-        for (int k = 0; k < 2; k++) { int c = tt__fgetc_nolock(fp); if (c == EOF_) return WEOF_; b[k] = (unsigned char)c; }
-        return (unsigned short)(b[0] | b[1] << 8);
-    }
     int c = tt__fgetc_nolock(fp);
     if (c == EOF_) return WEOF_;
-    if (unsigned cp = crt_ctype_cp(nullptr, f.u); cp != 65001) {   /* the locale's encoding (bug: always UTF-8) */
+    if (unsigned cp = crt_ctype_cp(nullptr, ucrt); cp != 65001) {   /* the locale's encoding (bug: always UTF-8) */
         char mb[2] = { (char)c, 0 }; WCHAR w;
         int l = crt_mb_char(cp, mb, 1, &w);
         if (l == -2) {                                     /* a lead byte: its trail byte */
@@ -1891,46 +1929,67 @@ static CDECL unsigned short tt__fgetwc_nolock(void *fp)
     }
     return cp >= 0x10000 ? (unsigned short)(0xD800 + ((cp - 0x10000) >> 10)) : (unsigned short)cp;   /* outside BMP: high surrogate (wint_t has 16 bits) */
 }
-static CDECL int tt__fflush_nolock(void *fp);
-static CDECL unsigned short tt__fputwc_nolock(unsigned short wc, void *fp)
+}
+/* fgetwc: two bytes in binary and Unicode modes, a multibyte character (UTF-8: the ANSI code page) in text mode */
+static CDECL TT_NOSP unsigned short tt__fgetwc_nolock(void *fp)
 {
     if (!fp) { fail_pmt(EINVAL_); return WEOF_; }
     FView f(fp);
-    if (!wide_raw(f)) {
-        char mb[4];
-        WCHAR w = wc;
-        ioinfo *i = fdinfo(f);
-        if (is_console(i)) {   /* a console: the character itself, as WriteConsoleW (the UCRT writes wide text to it so) */
-            if (tt__fflush_nolock(fp)) return WEOF_;
-            DWORD done = 0;
-            return WriteConsoleW_p()(i->handle, &w, 1, &done, nullptr) && done == 1 ? wc : WEOF_;
-        }
-        unsigned cp = crt_ctype_cp(nullptr, f.u);
-        int n;
-        if (cp != 65001) n = crt_wc_char(cp, w, mb);   /* the locale's encoding (bug: always UTF-8) */
-        else { if (w >= 0xD800 && w < 0xE000) { errno = 42; return WEOF_; } n = tt_utf16_to_utf8(&w, 1, mb, 4); }
-        if (n <= 0) { errno = 42; return WEOF_; }
-        if (tt__fwrite_nolock(mb, (size_t)n, 1, fp) != 1) return WEOF_;
-        return wc;
+    if (wide_raw(f)) {
+        unsigned char b[2];
+        for (int k = 0; k < 2; k++) { int c = tt__fgetc_nolock(fp); if (c == EOF_) return WEOF_; b[k] = (unsigned char)c; }
+        return (unsigned short)(b[0] | b[1] << 8);
     }
+    return fgetwc_mb_slow(fp, f.u);
+}
+static CDECL int tt__fflush_nolock(void *fp);
+namespace {
+[[gnu::noinline]] CDECL unsigned short fputwc_mb_slow(unsigned short wc, void *fp)
+{
+    FView f(fp);
+    char mb[4];
+    WCHAR w = wc;
+    ioinfo *i = fdinfo(f);
+    if (is_console(i)) {   /* a console: the character itself, as WriteConsoleW (the UCRT writes wide text to it so) */
+        if (tt__fflush_nolock(fp)) return WEOF_;
+        DWORD done = 0;
+        return WriteConsoleW_p()(i->handle, &w, 1, &done, nullptr) && done == 1 ? wc : WEOF_;
+    }
+    unsigned cp = crt_ctype_cp(nullptr, f.u);
+    int n;
+    if (cp != 65001) n = crt_wc_char(cp, w, mb);   /* the locale's encoding (bug: always UTF-8) */
+    else { if (w >= 0xD800 && w < 0xE000) { errno = 42; return WEOF_; } n = tt_utf16_to_utf8(&w, 1, mb, 4); }
+    if (n <= 0) { errno = 42; return WEOF_; }
+    if (tt__fwrite_nolock(mb, (size_t)n, 1, fp) != 1) return WEOF_;
+    return wc;
+}
+[[gnu::noinline]] CDECL unsigned short ungetwc_mb_slow(unsigned short wc, void *fp, bool ucrt)
+{
+    unsigned char b[4];
+    WCHAR w = wc;
+    unsigned cp = crt_ctype_cp(nullptr, ucrt);
+    if (cp == 65001 && w >= 0xD800 && w < 0xE000) { errno = 42 /* EILSEQ */; return WEOF_; }
+    int n = cp != 65001 ? crt_wc_char(cp, w, (char *)b) : tt_utf16_to_utf8(&w, 1, (char *)b, 4);
+    if (n <= 0) return WEOF_;
+    for (int k = n - 1; k >= 0; k--) if (tt__ungetc_nolock(b[k], fp) != b[k]) return WEOF_;
+    return wc;
+}
+}
+static CDECL TT_NOSP unsigned short tt__fputwc_nolock(unsigned short wc, void *fp)
+{
+    if (!fp) { fail_pmt(EINVAL_); return WEOF_; }
+    FView f(fp);
+    if (!wide_raw(f)) return fputwc_mb_slow(wc, fp);
     return tt__fwrite_nolock(&wc, 2, 1, fp) == 1 ? wc : WEOF_;
 }
-static CDECL unsigned short tt__ungetwc_nolock(unsigned short wc, void *fp)
+static CDECL TT_NOSP unsigned short tt__ungetwc_nolock(unsigned short wc, void *fp)
 {
     if (!fp) { fail_pmt(EINVAL_); return WEOF_; }
     if (wc == WEOF_) return WEOF_;
     FView f(fp);
-    unsigned char b[4];
-    int n;
-    if (wide_raw(f)) { b[0] = (unsigned char)wc; b[1] = (unsigned char)(wc >> 8); n = 2; }
-    else {
-        WCHAR w = wc;
-        unsigned cp = crt_ctype_cp(nullptr, f.u);
-        if (cp == 65001 && w >= 0xD800 && w < 0xE000) { errno = 42 /* EILSEQ */; return WEOF_; }
-        n = cp != 65001 ? crt_wc_char(cp, w, (char *)b) : tt_utf16_to_utf8(&w, 1, (char *)b, 4);
-        if (n <= 0) return WEOF_;
-    }
-    for (int k = n - 1; k >= 0; k--) if (tt__ungetc_nolock(b[k], fp) != b[k]) return WEOF_;
+    if (!wide_raw(f)) return ungetwc_mb_slow(wc, fp, f.u);
+    unsigned char b[2] = { (unsigned char)wc, (unsigned char)(wc >> 8) };
+    for (int k = 1; k >= 0; k--) if (tt__ungetc_nolock(b[k], fp) != b[k]) return WEOF_;
     return wc;
 }
 

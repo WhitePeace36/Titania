@@ -223,7 +223,14 @@ public:
 
         if (pw_->pw_thread_loop_start(loop_) < 0) { ::close(pw_fd); stop(); return false; }
         tt_nosuspend_enter();
+        /* Nest nosuspend (>= 2) around pw_thread_loop_lock matching audio_pw.cpp:pw_loop_lock(). */
+        tt_nosuspend_enter();
+        tt_ns_blocked++;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         pw_->pw_thread_loop_lock(loop_);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked--;
+        tt_nosuspend_leave();
 
         core_ = pw_->pw_context_connect_fd(ctx_, pw_fd, nullptr, 0);
         if (!core_) {

@@ -282,6 +282,11 @@ template <class T> struct WaveTable {
 };
 static WINAPI __attribute__((noinline, cold)) void wave_slot_wake_ms(void)
 {
+    if (tt_unwind_ending) {
+        tt::PlainLock l(handles_lock);
+        pthread_cond_broadcast(&handles_idle);
+        return;
+    }
     tt::ScopedLock l(handles_lock);
     pthread_cond_broadcast(&handles_idle);
 }

@@ -9,6 +9,10 @@
 #include <unordered_map>
 #include <vector>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 /* ------------------------------------------------------------------ A/W message translation */
 /* Windows translates the parameters of character and text messages whenever the API that hands a message
  * over (SendMessageA/W & co., DispatchMessageA/W, CallWindowProcA/W, CreateWindowExA/W) and the procedure
@@ -356,18 +360,24 @@ bool tt_user32::proc_from_handle(const void *h, WNDPROC *p, bool *unicode)
     unsigned raw = (unsigned)((uintptr_t)h & 0xFFFFu);
     unsigned idx = raw & 0x0FFFu;
     uint8_t gen = (uint8_t)((raw >> 12) & 0xFu);
-    pthread_mutex_lock(&proc_lock);
+    tt::ScopedLock lk(proc_lock);
     bool ok = idx < (unsigned)proc_slots && proc_slot[idx].proc && proc_slot[idx].gen == gen;
     if (ok) { *p = proc_slot[idx].proc; *unicode = proc_slot[idx].unicode; }
-    pthread_mutex_unlock(&proc_lock);
     return ok;
 }
 namespace tt_user32 {
 void proc_subclass_note(HWND h, WNDPROC p, bool unicode)
 {
     if (!h || !p) return;
-    pthread_mutex_lock(&proc_lock);
-    auto [it, ins] = subproc_map.emplace(h, std::vector<std::pair<WNDPROC, bool>>{});
+    tt::ScopedLock lk(proc_lock);
+    auto it = subproc_map.find(h);
+    bool ins = false;
+    if (it == subproc_map.end()) {
+        if (!tt::try_hash_insert_probe(subproc_map, sizeof(std::pair<WNDPROC, bool>))) return;
+        auto r = subproc_map.emplace(h, std::vector<std::pair<WNDPROC, bool>>{});
+        it = r.first;
+        ins = r.second;
+    }
     auto &v = it->second;
     bool dup = false;
     for (const auto &e : v) if (e.first == p && e.second == unicode) { dup = true; break; }
@@ -376,18 +386,16 @@ void proc_subclass_note(HWND h, WNDPROC p, bool unicode)
         if (v.empty()) subproc_map.erase(it);
         else subproc_bloom.add_locked((uintptr_t)h);
     }
-    pthread_mutex_unlock(&proc_lock);
 }
 void proc_subclass_clear(HWND h)
 {
     if (!h || !subproc_bloom.may_match((uintptr_t)h)) return;
-    pthread_mutex_lock(&proc_lock);
+    tt::ScopedLock lk(proc_lock);
     if (subproc_map.erase(h)) subproc_bloom.remove_locked((uintptr_t)h);
-    pthread_mutex_unlock(&proc_lock);
 }
 void proc_handle_invalidate(WNDPROC p, bool unicode)
 {
-    pthread_mutex_lock(&proc_lock);
+    tt::ScopedLock lk(proc_lock);
     bool pinned = false;
     for (const auto &kv : subproc_map) {
         for (const auto &e : kv.second) {
@@ -403,7 +411,6 @@ void proc_handle_invalidate(WNDPROC p, bool unicode)
             }
         }
     }
-    pthread_mutex_unlock(&proc_lock);
 }
 }
 /* procedure p of kind `unicode` as a caller of kind want_unicode sees it */
@@ -420,7 +427,7 @@ WNDPROC tt_user32::proc_for(WNDPROC p, bool unicode, bool want_unicode, bool for
     /* SetWindowSubclass's master proc and comctl32 v6 Unicode classes are always Unicode: A callers
      * receive a WNDPROC handle (0xFFFFxxxx) rather than the raw image thunk, matching Windows. */
     if (unicode == want_unicode || (!force_handle && out != p && (const void *)p != tt_comctl32_subclass_proc)) return out;
-    pthread_mutex_lock(&proc_lock);
+    tt::ScopedLock lk(proc_lock);
     int i = -1;
     for (int j = 0; j < proc_slots; j++) {
         if (proc_slot[j].proc == p && proc_slot[j].unicode == unicode) { i = j; break; }
@@ -432,14 +439,13 @@ WNDPROC tt_user32::proc_for(WNDPROC p, bool unicode, bool want_unicode, bool for
         }
     }
     if (i < 0) {
-        if (proc_slots == PROC_SLOTS) { pthread_mutex_unlock(&proc_lock); return p; }
+        if (proc_slots == PROC_SLOTS) return p;
         i = proc_slots++;
         proc_next = (i + 1) % PROC_SLOTS;
     }
     proc_slot[i].proc = p;
     proc_slot[i].unicode = unicode;
     uint8_t gen = proc_slot[i].gen;
-    pthread_mutex_unlock(&proc_lock);
     return (WNDPROC)(uintptr_t)(0xFFFF0000u | ((unsigned)gen << 12) | (unsigned)i);
 }
 /* Distinct A/W in-image procedures for dual user32 system control classes (Win11 26100, RUN17 K):
@@ -449,24 +455,34 @@ enum { DUAL_SLOTS = 16 };
 static WNDPROC dual_base[DUAL_SLOTS];
 static int dual_count;
 static pthread_mutex_t dual_lock = PTHREAD_MUTEX_INITIALIZER;
-static LRESULT dual_dispatch(int slot, bool is_w, HWND h, UINT m, WPARAM wp, LPARAM lp)
+static WINAPI __attribute__((noinline, cold)) LRESULT dual_dispatch_xlate_ms(
+    tt_window *w, WNDPROC base, HWND h, UINT m, WPARAM wp, LPARAM lp, bool is_w)
 {
-    WNDPROC base = __atomic_load_n(&dual_base[slot], __ATOMIC_ACQUIRE);
-    if (!base) return 0;
-    tt_window *w = tt_window_get(h);
-    if (w && xlate_msg(m)) {
-        bool to = takes_unicode(w, (const void *)base, is_w, m);
-        if (to != is_w)
-            return translate(w, m, wp, lp, to, MAP_CALL, [&](UINT m2, WPARAM a, LPARAM b) {
-                return call_proc_in_ctx(w, base, h, m2, a, b);
-            });
-    }
-    if (w) return call_proc_in_ctx(w, base, h, m, wp, lp);
+    bool to = takes_unicode(w, (const void *)base, is_w, m);
+    if (to != is_w)
+        return translate(w, m, wp, lp, to, MAP_CALL, [&](UINT m2, WPARAM a, LPARAM b) {
+            return call_proc_in_ctx(w, base, h, m2, a, b);
+        });
+    return call_proc_in_ctx(w, base, h, m, wp, lp);
+}
+static WINAPI __attribute__((noinline, cold)) LRESULT dual_dispatch_nowin_ms(
+    WNDPROC base, HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
     tt::AppCall app;
     return base(h, m, wp, lp);
 }
-template <int I> static LRESULT WINAPI dual_proc_a(HWND h, UINT m, WPARAM wp, LPARAM lp) { return dual_dispatch(I, false, h, m, wp, lp); }
-template <int I> static LRESULT WINAPI dual_proc_w(HWND h, UINT m, WPARAM wp, LPARAM lp) { return dual_dispatch(I, true, h, m, wp, lp); }
+static WINAPI TT_NOSP LRESULT dual_dispatch(HWND h, UINT m, WPARAM wp, LPARAM lp, unsigned slot_w)
+{
+    WNDPROC base = __atomic_load_n(&dual_base[slot_w >> 1], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!base, 0)) return 0;
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w, 0)) return dual_dispatch_nowin_ms(base, h, m, wp, lp);
+    if (__builtin_expect(xlate_msg(m), 0))
+        return dual_dispatch_xlate_ms(w, base, h, m, wp, lp, (slot_w & 1u) != 0);
+    return call_proc_in_ctx(w, base, h, m, wp, lp);
+}
+template <int I> static LRESULT WINAPI TT_NOSP dual_proc_a(HWND h, UINT m, WPARAM wp, LPARAM lp) { return dual_dispatch(h, m, wp, lp, (unsigned)(I << 1)); }
+template <int I> static LRESULT WINAPI TT_NOSP dual_proc_w(HWND h, UINT m, WPARAM wp, LPARAM lp) { return dual_dispatch(h, m, wp, lp, (unsigned)((I << 1) | 1)); }
 static WNDPROC const dual_a_fns[DUAL_SLOTS] = {
     dual_proc_a<0>,  dual_proc_a<1>,  dual_proc_a<2>,  dual_proc_a<3>,
     dual_proc_a<4>,  dual_proc_a<5>,  dual_proc_a<6>,  dual_proc_a<7>,
