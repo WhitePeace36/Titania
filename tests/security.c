@@ -2304,7 +2304,22 @@ static void test_review_r2(void)
         p += sprintf(p, "@User.x");
         for (int i = 0; i < 400; i++) *p++ = ')';
         strcpy(p, ")");
-        SetLastError(0xdeadbeef); CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA(deep, 1, &sd, NULL) && GetLastError() == ERROR_INVALID_ACL);
+        CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA(deep, 1, &sd, NULL) && sd);
+        if (sd) { LocalFree(sd); sd = NULL; }
+        /* stack-exhausting nesting is still refused safely via tt_stack_ends without overflowing */
+        size_t huge_n = 30000;
+        char *huge = (char *)malloc(huge_n * 2 + 64);
+        CHECK(huge != NULL);
+        if (huge) {
+            char *q = huge; q += sprintf(q, "D:(XA;;FA;;;WD;");
+            for (size_t i = 0; i < huge_n; i++) *q++ = '(';
+            q += sprintf(q, "@User.x");
+            for (size_t i = 0; i < huge_n; i++) *q++ = ')';
+            strcpy(q, ")");
+            SetLastError(0xdeadbeef);
+            CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA(huge, 1, &sd, NULL) && GetLastError() == ERROR_INVALID_ACL);
+            free(huge);
+        }
     }
     /* L1: a thread that has ended keeps no token */
     {

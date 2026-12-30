@@ -7,9 +7,11 @@
 #include "kbdlayout.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include <wctype.h>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace tt_user32 { bool xproc_print_window(HWND h, HDC dc, UINT flags); std::vector<tt_window *> visible_children(tt_window *w); }
@@ -304,18 +306,35 @@ static bool shows(const tt_window *w, bool parent_none)
     }
     return child ? !parent_none : !none;
 }
-static void layers_below(tt_window *p, bool none, int depth, pixman_region32_t *out)
+static void layers_below(tt_window *root, bool root_none, pixman_region32_t *out)
 {
-    if (depth >= 64) return;
-    for (tt_window *c : tt_user32::visible_children(p)) {
-        bool layered = (c->exstyle & WS_EX_LAYERED_) && __atomic_load_n(&c->lw_state, __ATOMIC_ACQUIRE);
-        if (layered && shows(c, none)) {
-            pixman_region32_t r;
-            tt_window_visible_region(c, true, false, (c->style & 0x04000000 /* WS_CLIPSIBLINGS */) != 0, &r);
-            pixman_region32_union(out, out, &r);
-            pixman_region32_fini(&r);
+    if (!root) return;
+    struct Frame { tt_window *w; bool none; };
+    std::vector<Frame> stack;
+    std::unordered_set<tt_window *> visited;
+    if (!tt::try_vec_grow(stack, 1) || !tt::try_hash_insert_probe(visited)) return;
+    visited.insert(root);
+    stack.push_back({ root, root_none });
+    while (!stack.empty()) {
+        Frame cur = stack.back();
+        stack.pop_back();
+        auto kids = tt_user32::visible_children(cur.w);
+        size_t need = 0;
+        if (!kids.empty() && (!tt::checked_add(stack.size(), kids.size(), &need) || !tt::try_vec_grow(stack, need)))
+            continue;
+        for (size_t i = kids.size(); i-- > 0;) {
+            tt_window *c = kids[i];
+            if (!c || visited.count(c) || !tt::try_hash_insert_probe(visited)) continue;
+            visited.insert(c);
+            bool layered = (c->exstyle & WS_EX_LAYERED_) && __atomic_load_n(&c->lw_state, __ATOMIC_ACQUIRE);
+            if (layered && shows(c, cur.none)) {
+                pixman_region32_t r;
+                tt_window_visible_region(c, true, false, (c->style & 0x04000000 /* WS_CLIPSIBLINGS */) != 0, &r);
+                pixman_region32_union(out, out, &r);
+                pixman_region32_fini(&r);
+            }
+            stack.push_back({ c, layered ? (c->exstyle & 0x00200000u) != 0 : cur.none });
         }
-        layers_below(c, layered ? (c->exstyle & 0x00200000u) != 0 : none, depth + 1, out);
     }
 }
 /* w (a surface's root; parent_none: the window above it, another process's, has no bitmap) does not show itself; layers:
@@ -326,16 +345,21 @@ static void layers_below(tt_window *p, bool none, int depth, pixman_region32_t *
 bool tt_window_hidden_layer(tt_window *w, bool parent_none, pixman_region32_t *layers)
 {
     if (shows(w, parent_none)) return false;
-    if (layers) { pixman_region32_init(layers); layers_below(w, true, 0, layers); }
+    if (layers) { pixman_region32_init(layers); layers_below(w, true, layers); }
     return true;
 }
 /* What is drawn into w is lost (gdi_region.cpp place_window_dc; xwindow.cpp: what children of other processes draw) */
 bool tt_window_draws_nowhere(tt_window *w)
 {
-    for (int d = 0; d < 64 && tt_is_child(w) && !(w->exstyle & WS_EX_LAYERED_); d++) {
+    tt_window *slow = w;
+    bool step = false;
+    while (tt_is_child(w) && !(w->exstyle & WS_EX_LAYERED_)) {
         tt_window *p = tt_window_get(w->parent);
         if (!p) break;
         w = p;
+        if (step) slow = (slow && tt_is_child(slow)) ? tt_window_get(slow->parent) : nullptr;
+        step = !step;
+        if (w == slow) break;
     }
     bool nrb = (w->exstyle & 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */) != 0;
     if (!(w->exstyle & WS_EX_LAYERED_)) return !tt_is_child(w) && nrb;
@@ -522,7 +546,7 @@ void tt_layered_compose(tt_window *w)
     if (uf & (W_F_SHEET | W_F_BLUR)) {
         pixman_region32_t solid;   /* layered children, non-client area (scrollbars), and non-margin interior stay opaque */
         pixman_region32_init(&solid);
-        layers_below(w, false, 0, &solid);
+        layers_below(w, false, &solid);
         RECT sr; tt_window_surface_rect(w, &sr);
         int sw = (int)(sr.right - sr.left), sh = (int)(sr.bottom - sr.top);
         LONG cx, cy; tt_window_client_origin(w, &cx, &cy);

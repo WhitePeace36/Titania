@@ -17,6 +17,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -24,6 +25,7 @@
 #include <atomic>
 #include <new>
 #include <pthread.h>
+#include <set>
 #include <string.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -532,15 +534,24 @@ static bool in_rpc_buf(const MIDL_STUB_MESSAGE_ *m, const void *p)
            (const uint8_t *)p >= m->BufferStart && (const uint8_t *)p < m->BufferEnd;
 }
 static WINAPI int tt_NdrFullPointerFree(void *tables, void *ptr);
-static DWORD ptr_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char must_alloc, int depth)
+static DWORD ptr_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char must_alloc, std::unordered_set<const uint8_t *> *rp_vis)
 {
     if (!m || !pp || !f || !tt_mem_writable(m, sizeof(*m)) ||
         !tt_mem_writable(pp, sizeof(*pp)) || !m->Buffer)
         return RPC_S_INVALID_ARG;
     uint8_t fh[4] = {};
     if (!tt_probe_peek_copy(fh, f, 2)) return RPC_S_INVALID_ARG;
-    if (depth > 64 || fh[0] < FC_RP || fh[0] > FC_FP) return RPC_X_BAD_STUB_DATA;
+    if (tt_stack_ends(65536) || fh[0] < FC_RP || fh[0] > FC_FP) return RPC_X_BAD_STUB_DATA;
     uint8_t kind = fh[0], attr = fh[1];
+    std::unordered_set<const uint8_t *> local_rp;
+    if (!rp_vis) rp_vis = &local_rp;
+    if (kind == FC_RP) {
+        if (rp_vis->count(f)) return RPC_X_BAD_STUB_DATA;
+        if (!tt::try_hash_insert_probe(*rp_vis)) return RPC_S_OUT_OF_MEMORY;
+        rp_vis->insert(f);
+    } else {
+        rp_vis->clear();
+    }
     const uint8_t *target = nullptr;
     if (attr & FC_SIMPLE_POINTER) {
         target = f + 2;
@@ -564,7 +575,7 @@ static DWORD ptr_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const 
                 if (e.err) return e.err;
                 if (!id) return write_pp(nullptr) ? 0 : RPC_S_INVALID_ARG;
             }
-            return ptr_unmarshal_err(m, pp, target, must_alloc, depth + 1);
+            return ptr_unmarshal_err(m, pp, target, must_alloc, rp_vis);
         }
         if ((attr & FC_SIMPLE_POINTER) && base_wire_size(target_fc)) {
             BufferEndGuard bg(m);
@@ -685,7 +696,7 @@ static DWORD ptr_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const 
                 }
                 alloced = true;
             }
-            DWORD err = ptr_unmarshal_err(m, (unsigned char **)slot, target, must_alloc, depth + 1);
+            DWORD err = ptr_unmarshal_err(m, (unsigned char **)slot, target, must_alloc, rp_vis);
             if (err) {
                 if (alloced) { Eng e(m, M_UNMARSHAL); e.release(slot); }
                 return err;
@@ -699,9 +710,14 @@ static DWORD ptr_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const 
     }
     return eng_unmarshal_err(m, pp, f, (m->IsClient && cur_pp) ? 0 : must_alloc, true, false);
 }
-static void ptr_free_impl(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f, int depth)
+static void ptr_free_impl(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f, std::set<std::pair<const void *, const void *>> *vis)
 {
-    if (!m || !mem || !f || depth > 64 || !tt_mem_writable(m, sizeof(*m))) return;
+    if (!m || !mem || !f || tt_stack_ends(65536) || !tt_mem_writable(m, sizeof(*m))) return;
+    std::set<std::pair<const void *, const void *>> local_vis;
+    if (!vis) vis = &local_vis;
+    std::pair<const void *, const void *> key{ mem, f };
+    if (vis->count(key) || !tt::try_alloc_probe(sizeof(key) + 64u)) return;
+    vis->insert(key);
     uint8_t fh[4] = {};
     if (!tt_probe_peek_copy(fh, f, 1)) return;
     if (fh[0] < FC_RP || fh[0] > FC_FP) { eng_free(m, mem, f, false, false); return; }
@@ -720,13 +736,13 @@ static void ptr_free_impl(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8
     if (!tt_probe_peek_copy(&target_fc, target, 1)) return;
     if (!(attr & (FC_SIMPLE_POINTER | FC_POINTER_DEREF)) && (target_fc == FC_IP || (target_fc >= FC_RP && target_fc <= FC_FP))) {
         if (target_fc == FC_IP) eng_free(m, mem, target, false, true);
-        else ptr_free_impl(m, mem, target, depth + 1);
+        else ptr_free_impl(m, mem, target, vis);
         return;
     }
     if (attr & FC_POINTER_DEREF) {
         unsigned char *inner = nullptr;
         if (tt_probe_peek_copy(&inner, mem, sizeof(inner)) && inner) {
-            if (target_fc >= FC_RP && target_fc <= FC_FP) ptr_free_impl(m, inner, target, depth + 1);
+            if (target_fc >= FC_RP && target_fc <= FC_FP) ptr_free_impl(m, inner, target, vis);
             else eng_free(m, inner, target, false, target_fc == FC_IP);
         }
     } else if (!(attr & FC_SIMPLE_POINTER) && !base_wire_size(target_fc)) {
@@ -744,7 +760,7 @@ static void ptr_free_impl(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8
 static WINAPI unsigned char *tt_NdrPointerMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { return eng_marshal(m, mem, f, true, false); }
 static WINAPI unsigned char *tt_NdrPointerUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char ma)
 {
-    DWORD err = ptr_unmarshal_err(m, pp, f, ma, 0);
+    DWORD err = ptr_unmarshal_err(m, pp, f, ma, nullptr);
     if (err) raise_rpc(err);
     return nullptr;
 }
@@ -766,10 +782,18 @@ static DWORD pointer_memsize_err(MIDL_STUB_MESSAGE_ *m, const uint8_t *f)
     Eng e(m, M_UNMARSHAL);
     uint64_t size = m->MemorySize;
     auto align_size = [&](uint64_t n) { size = (size + n - 1) & ~(n - 1); };
-    for (int depth = 0;; depth++) {
+    std::unordered_set<const uint8_t *> rp_vis;
+    for (;;) {
         uint8_t fh[4] = {};
         if (!tt_probe_peek_copy(fh, f, 2)) return RPC_S_INVALID_ARG;
-        if (depth > 64 || fh[0] < FC_RP || fh[0] > FC_FP) return RPC_X_BAD_STUB_DATA;
+        if (fh[0] < FC_RP || fh[0] > FC_FP) return RPC_X_BAD_STUB_DATA;
+        if (fh[0] == FC_RP) {
+            if (rp_vis.count(f)) return RPC_X_BAD_STUB_DATA;
+            if (!tt::try_hash_insert_probe(rp_vis)) return RPC_S_OUT_OF_MEMORY;
+            rp_vis.insert(f);
+        } else {
+            rp_vis.clear();
+        }
         uint32_t id = 1;
         if (fh[0] != FC_RP) { e.align(4); e.get(&id, 4); if (e.err) return e.err; }
         align_size(sizeof(void *));
@@ -809,7 +833,7 @@ static WINAPI ULONG tt_NdrPointerMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t
     if (m) (void)tt_probe_peek_copy(&res, &m->MemorySize, sizeof(res));
     return res;
 }
-static WINAPI void tt_NdrPointerFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { ptr_free_impl(m, mem, f, 0); }
+static WINAPI void tt_NdrPointerFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { ptr_free_impl(m, mem, f, nullptr); }
 
 /* ================================================================== Structures */
 

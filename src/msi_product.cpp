@@ -39,6 +39,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <algorithm>
+#include <set>
 #include <new>
 #include <unordered_set>
 
@@ -4566,19 +4567,33 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
                     for (const auto &row : dt->rows) dtab[row->v[c0].str()] = { row->v[c1].str(), row->v[c2].str() };
             }
             std::map<ustr, ustr> dcache;
-            std::function<ustr(const ustr &, int)> resolve_dir = [&](const ustr &id, int depth) -> ustr {
-                if (depth > 64 || id.empty()) return target_dir;
-                if (id == u"TARGETDIR") return target_dir;
-                auto ci = dcache.find(id);
-                if (ci != dcache.end()) return ci->second;
-                auto it = dtab.find(id);
-                if (it == dtab.end()) return target_dir;
-                ustr par = resolve_dir(it->second.parent, depth + 1);
-                ustr part = admin_pick_name(it->second.def, true);
-                ustr res = par;
-                if (part != u"." && part != u"SourceDir" && admin_safe_part(part)) res += part + u"\\";
-                dcache[id] = res;
-                return res;
+            auto resolve_dir = [&](const ustr &start_id) -> ustr {
+                std::vector<ustr> chain;
+                std::set<ustr> visiting;
+                ustr cur = start_id;
+                ustr base = target_dir;
+                while (!cur.empty() && cur != u"TARGETDIR") {
+                    auto ci = dcache.find(cur);
+                    if (ci != dcache.end()) { base = ci->second; break; }
+                    auto it = dtab.find(cur);
+                    if (it == dtab.end() || visiting.count(cur)) break;
+                    size_t vneed = 0;
+                    if (!tt::checked_mul(cur.size(), sizeof(char16_t), &vneed) ||
+                        !tt::checked_add(vneed, sizeof(ustr) + 64u, &vneed) ||
+                        !tt::try_alloc_probe(vneed) ||
+                        !tt::try_vec_grow(chain, chain.size() + 1))
+                        break;
+                    visiting.insert(cur);
+                    chain.push_back(cur);
+                    cur = it->second.parent;
+                }
+                for (size_t i = chain.size(); i-- > 0;) {
+                    const ustr &id = chain[i];
+                    ustr part = admin_pick_name(dtab[id].def, true);
+                    if (part != u"." && part != u"SourceDir" && admin_safe_part(part)) base += part + u"\\";
+                    dcache[id] = base;
+                }
+                return base;
             };
             std::map<ustr, ustr> comp_dir;
             if (Table *ct = db->table(u"Component")) {
@@ -4593,7 +4608,7 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
                         ustr fname = admin_pick_name(row->v[fn].str(), false);
                         if (!admin_safe_part(fname)) continue;
                         auto cit = comp_dir.find(row->v[fc].str());
-                        ustr dir = cit != comp_dir.end() ? resolve_dir(cit->second, 0) : target_dir;
+                        ustr dir = cit != comp_dir.end() ? resolve_dir(cit->second) : target_dir;
                         file_targets[upper(row->v[fk].str())] = dir + fname;
                     }
                 }

@@ -19,6 +19,7 @@
 #include "util/k32_alloc.h"
 #include "util/reg_set.h"
 #include "util/rwlock.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <wctype.h>
@@ -73,9 +74,7 @@ static bool der_tag_truncated(const BYTE *d, size_t n)
     return true;
 }
 
-static bool der_read_depth(const BYTE *d, size_t n, tlv &t, DWORD *err, int depth);
-bool der_read(const BYTE *d, size_t n, tlv &t, DWORD *err) { return der_read_depth(d, n, t, err, 0); }
-static bool der_read_depth(const BYTE *d, size_t n, tlv &t, DWORD *err, int depth)
+bool der_read(const BYTE *d, size_t n, tlv &t, DWORD *err)
 {
     if (der_tag_truncated(d, n)) { *err = E_ASN1_EOD; return false; }
     if (n < 2) { *err = E_ASN1_EOD; return false; }
@@ -84,13 +83,12 @@ static bool der_read_depth(const BYTE *d, size_t n, tlv &t, DWORD *err, int dept
     size_t len, hl;
     if (d[1] < 0x80) { len = d[1]; hl = 2; }
     else if (d[1] == 0x80) {   /* BER indefinite length (constructed only): ends at 00 00 */
-        if (!(d[0] & 0x20)) { *err = E_ASN1_CORRUPT; return false; }
-        if (depth > 32) { *err = E_ASN1_CORRUPT; return false; }   /* nested indefinite lengths: no unbounded recursion */
+        if (!(d[0] & 0x20) || tt_stack_ends(65536)) { *err = E_ASN1_CORRUPT; return false; }
         const BYTE *p = d + 2, *e = d + n;
         for (;;) {
             if (e - p < 2) { *err = E_ASN1_EOD; return false; }
             if (!p[0]) { if (p[1]) { *err = E_ASN1_CORRUPT; return false; } break; }   /* 00 xx: a broken end-of-contents */
-            tlv c; if (!der_read_depth(p, (size_t)(e - p), c, err, depth + 1)) return false;
+            tlv c; if (!der_read(p, (size_t)(e - p), c, err)) return false;
             p += c.total;
         }
         t.v = d + 2; t.len = (size_t)(p - (d + 2)); t.total = (size_t)(p + 2 - d);
@@ -823,7 +821,7 @@ DEC(dec_ecc_priv)
 DEC(dec_attr) { return d_attr(c, t, c.pk.alloc<ATTR>()); }
 DEC(dec_attrs) { if (t.tag != T_SET) return c.fail(E_ASN1_BADTAG); return d_attrs(c, t, c.pk.alloc<ATTRS>()); }
 /* the content of an OCTET STRING, BER constructed form (segments, possibly nested) concatenated */
-static bool gather_octets(const tlv &t, tt::TryBuf &out, DWORD *err, int depth)
+static bool gather_octets(const tlv &t, tt::TryBuf &out, DWORD *err)
 {
     if (t.tag == T_OCTETS) {
         size_t next = 0;
@@ -831,11 +829,12 @@ static bool gather_octets(const tlv &t, tt::TryBuf &out, DWORD *err, int depth)
         if (!out.append(t.v, t.len)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
         return true;
     }
-    if (t.tag != (T_OCTETS | 0x20) || depth > 32) { *err = E_ASN1_BADTAG; return false; }
+    if (t.tag != (T_OCTETS | 0x20)) { *err = E_ASN1_BADTAG; return false; }
+    if (tt_stack_ends(65536)) { *err = E_ASN1_CORRUPT; return false; }
     der_reader r(t.v, t.len); tlv seg;
     while (r.more()) {
         if (!r.next(seg)) { *err = r.err; return false; }
-        if (!gather_octets(seg, out, err, depth + 1)) return false;
+        if (!gather_octets(seg, out, err)) return false;
     }
     return true;
 }
@@ -844,7 +843,7 @@ DEC(dec_octets)
     BLOB *b = c.pk.alloc<BLOB>();
     if (t.tag == T_OCTETS) { d_octets(c, t, b); return true; }
     tt::TryBuf v; DWORD err = 0;
-    if (!gather_octets(t, v, &err, 0)) return c.fail(err);
+    if (!gather_octets(t, v, &err)) return c.fail(err);
     c.pk.blob(b, (const BYTE *)v.data(), v.size());
     return true;
 }

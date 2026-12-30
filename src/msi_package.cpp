@@ -22,6 +22,7 @@
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "cab.h"
@@ -853,9 +854,9 @@ struct Formatter {
         return 1;
     }
 
-    ustr run(const ustr &s, bool in_group = false, int depth = 0)
+    ustr run(const ustr &s, bool in_group = false)
     {
-        if (depth >= 32) return s;
+        if (tt_stack_ends(65536)) return s;
         ustr out;
         bool raw_braces = in_group;
         for (size_t i = 0; i < s.size(); i++) {
@@ -890,7 +891,7 @@ struct Formatter {
                 ustr inner = s.substr(i + 1, j - i - 1);
                 if (!inner.empty() && inner.find(u'[') != ustr::npos) {
                     Formatter sub{ p, rec, pkg_pass, has_pkg };
-                    inner = sub.run(inner, true, depth + 1);
+                    inner = sub.run(inner, true);
                     blank_keys += sub.blank_keys;
                 }
                 ustr v;
@@ -918,7 +919,7 @@ struct Formatter {
                 size_t j = s.find(u'}', i + 1);
                 if (j == ustr::npos) { out += c; continue; }
                 Formatter sub{ p, rec, pkg_pass, has_pkg };
-                ustr inner = sub.run(s.substr(i + 1, j - i - 1), true, depth + 1);
+                ustr inner = sub.run(s.substr(i + 1, j - i - 1), true);
                 dropped |= sub.dropped || sub.empty_keys > 0;
                 if (sub.empty_keys == 0) blank_keys += sub.blank_keys;
                 if (has_pkg && sub.empty_keys > 0) {
@@ -3686,9 +3687,17 @@ static bool check_signature_file(Package *p, const ustr &sig, const ustr &path)
     return true;
 }
 
-static ustr app_search_one(Package *p, const ustr &sig, int depth = 0)
+static ustr app_search_one(Package *p, const ustr &sig, std::set<ustr> *vis = nullptr)
 {
-    if (depth >= 16) return ustr();
+    std::set<ustr> local_vis;
+    if (!vis) vis = &local_vis;
+    if (tt_stack_ends(65536) || vis->count(sig)) return ustr();
+    size_t vneed = 0;
+    if (!tt::checked_mul(sig.size(), sizeof(char16_t), &vneed) ||
+        !tt::checked_add(vneed, sizeof(ustr) + 64u, &vneed) ||
+        !tt::try_alloc_probe(vneed))
+        return ustr();
+    vis->insert(sig);
     std::vector<Ptr<Record>> rows;
     Ptr<Record> prm = make_rec(1);
     if (!prm) return ustr();
@@ -3736,7 +3745,7 @@ static ustr app_search_one(Package *p, const ustr &sig, int depth = 0)
         Record &r = *rows[0].get();
         ustr path = p->format(r.str(2));
         if (!r.null(1)) {
-            ustr parent = app_search_one(p, r.str(1), depth + 1);
+            ustr parent = app_search_one(p, r.str(1), vis);
             if (parent.empty()) return ustr();
             if (!dir_exists(parent)) {
                 size_t sl = parent.find_last_of(u'\\');
@@ -4163,15 +4172,31 @@ struct MsiScriptSession : IDispatch {
         for (const auto &m : map) if (ieq(n, m.n)) { ids[0] = m.id; return S_OK; }
         return DISP_E_UNKNOWNNAME;
     }
-    static bool var_to_ustr(const VARIANT &v, ustr &out, int depth = 0) {
-        if (depth >= 8) return false;
+    static bool deref_variant(const VARIANT &in, VARIANT &out) {
+        out = in;
+        if (out.vt != (VT_VARIANT | VT_BYREF)) return true;
+        const VARIANT *fast = out.pvarVal;
+        const VARIANT *slow = fast;
+        bool advance_slow = false;
+        for (;;) {
+            if (!fast || !tt_mem_readable(fast, sizeof(VARIANT))) return false;
+            out = *fast;
+            if (out.vt != (VT_VARIANT | VT_BYREF)) return true;
+            fast = out.pvarVal;
+            if (advance_slow) {
+                if (!slow || !tt_mem_readable(slow, sizeof(VARIANT)) || slow->vt != (VT_VARIANT | VT_BYREF)) return false;
+                slow = slow->pvarVal;
+            }
+            advance_slow = !advance_slow;
+            if (fast == slow) return false;
+        }
+    }
+    static bool var_to_ustr(const VARIANT &in, ustr &out) {
+        VARIANT v;
+        if (!deref_variant(in, v)) return false;
         if (v.vt == VT_BSTR) {
             if (!v.bstrVal) { out.clear(); return true; }
             return probe_wstr(v.bstrVal, out);
-        }
-        if (v.vt == (VT_VARIANT | VT_BYREF)) {
-            if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return false;
-            return var_to_ustr(*v.pvarVal, out, depth + 1);
         }
         if (v.vt == VT_EMPTY || v.vt == VT_NULL) { out.clear(); return true; }
         VARIANT tmp = {};
@@ -4183,14 +4208,11 @@ struct MsiScriptSession : IDispatch {
         }
         return false;
     }
-    static bool var_to_i4(const VARIANT &v, int &out, int depth = 0) {
-        if (depth >= 8) return false;
+    static bool var_to_i4(const VARIANT &in, int &out) {
+        VARIANT v;
+        if (!deref_variant(in, v)) return false;
         if (v.vt == VT_I4) { out = (int)v.lVal; return true; }
         if (v.vt == VT_I2) { out = (int)v.iVal; return true; }
-        if (v.vt == (VT_VARIANT | VT_BYREF)) {
-            if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return false;
-            return var_to_i4(*v.pvarVal, out, depth + 1);
-        }
         VARIANT tmp = {};
         auto vc = api<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType");
         if (vc && vc(&tmp, &v, 0, VT_I4) >= 0) { out = (int)tmp.lVal; return true; }
@@ -4981,8 +5003,15 @@ static UINT act_register_progid_info(Package *p, bool remove)
     std::map<ustr, std::tuple<ustr, ustr, ustr>> pmap;
     for (auto &r : prows) pmap[r->str(1)] = { r->str(2), r->str(3), r->str(4) };
     auto is_active = [&](const ustr &pid) {
+        std::set<ustr> vis;
         ustr cur = pid;
-        for (int depth = 0; depth < 16 && !cur.empty(); depth++) {
+        while (!cur.empty() && !vis.count(cur)) {
+            size_t vneed = 0;
+            if (!tt::checked_mul(cur.size(), sizeof(char16_t), &vneed) ||
+                !tt::checked_add(vneed, sizeof(ustr) + 64u, &vneed) ||
+                !tt::try_alloc_probe(vneed))
+                return false;
+            vis.insert(cur);
             if (active_ext_progids.count(cur)) return true;
             auto it = pmap.find(cur);
             if (it == pmap.end()) return false;
@@ -6729,7 +6758,7 @@ static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int 
             }
         } else if (tree == 2 /* MSICOSTTREE_PARENTS */) {
             ustr cur = fw;
-            for (int depth = 0; depth < 32; depth++) {
+            for (;;) {
                 auto it = p->features.find(cur);
                 if (it == p->features.end() || it->second.parent.empty()) break;
                 cur = it->second.parent;

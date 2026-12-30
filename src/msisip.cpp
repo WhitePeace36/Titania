@@ -234,13 +234,30 @@ static std::vector<uint32_t> msi_sorted_children(cfb::File &cf, uint32_t idx)
     return kids;
 }
 
-static bool msi_hash_storage(cfb::File &cf, uint32_t idx, EVP_MD_CTX *ctx, int depth, size_t &budget, BYTE *chunk, size_t chunk_sz)
+static bool msi_hash_storage(cfb::File &cf, uint32_t root_idx, EVP_MD_CTX *ctx, size_t &budget, BYTE *chunk, size_t chunk_sz)
 {
-    if (depth > 64) return false;
+    if (root_idx >= cf.dir.size()) return false;
     static const char16_t kSigStream[] = u"\5DigitalSignature";
-    for (uint32_t i : msi_sorted_children(cf, idx)) {
-        if (!budget--) return false;
-        if (depth == 0 && cf.dir[i].name == kSigStream) continue;
+    std::vector<uint8_t> visited;
+    if (!tt::try_vec_grow(visited, cf.dir.size())) return false;
+    visited.assign(cf.dir.size(), 0);
+    struct Frame { uint32_t idx; std::vector<uint32_t> kids; size_t pos; bool is_root; };
+    std::vector<Frame> stack;
+    if (!tt::try_vec_grow(stack, 1)) return false;
+    visited[root_idx] = 1;
+    stack.push_back({ root_idx, msi_sorted_children(cf, root_idx), 0, true });
+
+    while (!stack.empty()) {
+        const size_t top = stack.size() - 1;
+        if (stack[top].pos >= stack[top].kids.size()) {
+            if (EVP_DigestUpdate(ctx, cf.dir[stack[top].idx].clsid, 16) != 1) return false;
+            stack.pop_back();
+            continue;
+        }
+        uint32_t i = stack[top].kids[stack[top].pos++];
+        bool is_root = stack[top].is_root;
+        if (!budget-- || i >= cf.dir.size()) return false;
+        if (is_root && cf.dir[i].name == kSigStream) continue;
         if (cf.dir[i].type == cfb::T_STREAM) {
             uint64_t rem = cf.dir[i].size, off = 0;
             while (rem > 0) {
@@ -252,10 +269,13 @@ static bool msi_hash_storage(cfb::File &cf, uint32_t idx, EVP_MD_CTX *ctx, int d
                 rem -= got;
             }
         } else if (cf.dir[i].type == cfb::T_STORAGE) {
-            if (!msi_hash_storage(cf, i, ctx, depth + 1, budget, chunk, chunk_sz)) return false;
+            if (visited[i]) return false;
+            visited[i] = 1;
+            if (!tt::try_vec_grow(stack, stack.size() + 1)) return false;
+            stack.push_back({ i, msi_sorted_children(cf, i), 0, false });
         }
     }
-    return EVP_DigestUpdate(ctx, cf.dir[idx].clsid, 16) == 1;
+    return true;
 }
 
 static bool msi_compute_digest(cfb::File &cf, const EVP_MD *md, std::vector<BYTE> &out)
@@ -266,7 +286,7 @@ static bool msi_compute_digest(cfb::File &cf, const EVP_MD *md, std::vector<BYTE
     if (EVP_DigestInit_ex(ctx, md, nullptr) != 1) return false;
     size_t budget = cf.dir.size() + 16;
     BYTE chunk[2048];
-    if (!msi_hash_storage(cf, cf.root, ctx, 0, budget, chunk, sizeof(chunk))) return false;
+    if (!msi_hash_storage(cf, cf.root, ctx, budget, chunk, sizeof(chunk))) return false;
     BYTE dig[EVP_MAX_MD_SIZE];
     unsigned dlen = 0;
     if (EVP_DigestFinal_ex(ctx, dig, &dlen) != 1) return false;

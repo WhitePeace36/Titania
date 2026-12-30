@@ -1,8 +1,10 @@
 /* wayland_popup.cpp: popups (menus and tooltips), content-type-v1 (split from wayland.cpp) */
 #include "wayland_internal.h"
 #include "user_focus.h"
+#include "util/try_alloc.h"
 #include <sys/socket.h>
 #include <unistd.h>
+#include <unordered_set>
 
 extern void *tt_wl_display(void);
 
@@ -87,8 +89,12 @@ bool tt_wl::unmap_child_popups(struct tt_wl_window *parent, bool dismiss_grabs, 
  * subsurface (only xdg and layer surfaces parent an xdg_popup) */
 static struct tt_wl_window *place_parent(struct tt_wl_window *ww)
 {
-    struct tt_wl_window *p = ww->parent;
-    for (int d = 0; !ww->is_subsurface && p && p->is_subsurface && d < 16; d++) p = p->parent;
+    struct tt_wl_window *p = ww->parent, *slow = p;
+    for (bool step = false; !ww->is_subsurface && p && p->is_subsurface; step = !step) {
+        p = p->parent;
+        if (step && slow) slow = slow->parent;
+        if (p == slow) break;
+    }
     return p;
 }
 /* under the lock: scale factor and letterbox offset inherited from a scaled non-popup ancestor (walking nested popups).
@@ -97,9 +103,10 @@ static void popup_layer_scale(struct tt_wl_window *ww, bool invert, double *sx_o
 {
     double sx = 1.0, sy = 1.0;
     int ox = 0, oy = 0;
-    int depth = 0;
     struct tt_wl_window *pp = place_parent(ww);
-    for (struct tt_wl_window *a = ww->parent; a && depth < 16; a = a->is_popup ? a->parent : NULL, depth++) {
+    struct tt_wl_window *slow = ww->parent;
+    bool step = false;
+    for (struct tt_wl_window *a = ww->parent; a; a = a->is_popup ? a->parent : NULL) {
         if (!a->is_popup) {
             RECT ar = {};
             if (a->win) tt_window_surface_rect(a->win, &ar);
@@ -113,6 +120,9 @@ static void popup_layer_scale(struct tt_wl_window *ww, bool invert, double *sx_o
             if (pp == a && scaled && a->vk_w > 0 && a->vk_h > 0) { ox = a->vk_x; oy = a->vk_y; }
             break;
         }
+        if (step && slow) slow = slow->is_popup ? slow->parent : NULL;
+        step = !step;
+        if (a->parent == slow && slow) break;
     }
     *sx_out = sx;
     *sy_out = sy;
@@ -374,12 +384,16 @@ static bool ensure_popup_surface(struct tt_wl_window *ww)
 }
 static bool popup_ancestor_hidden(const struct tt_wl_window *ww, bool check_deact = false)
 {
-    int depth = 0;
-    for (const struct tt_wl_window *a = ww ? ww->parent : NULL; a && depth < 16;
-         a = a->is_popup ? a->parent : NULL, depth++) {
+    const struct tt_wl_window *slow = ww ? ww->parent : NULL;
+    bool step = false;
+    for (const struct tt_wl_window *a = slow; a; ) {
         if (a->minimized || a->cfg_suspended || (check_deact && a->deactivated) ||
             (a->win && __atomic_load_n(&a->win->minimized, __ATOMIC_ACQUIRE)))
             return true;
+        a = a->is_popup ? a->parent : NULL;
+        if (step && slow) slow = slow->is_popup ? slow->parent : NULL;
+        step = !step;
+        if (a && a == slow) break;
     }
     return false;
 }
@@ -391,9 +405,15 @@ static bool popup_ancestor_hidden(const struct tt_wl_window *ww, bool check_deac
  * existence are state of the parent surface, committed with it. */
 static bool subsurface_ancestor_minimized(const struct tt_wl_window *ww)
 {
-    int depth = 0;
-    for (const struct tt_wl_window *a = ww->parent; a && depth < 16; a = a->is_popup ? a->parent : NULL, depth++)
+    const struct tt_wl_window *slow = ww->parent;
+    bool step = false;
+    for (const struct tt_wl_window *a = slow; a; ) {
         if (a->minimized || (a->win && __atomic_load_n(&a->win->minimized, __ATOMIC_ACQUIRE))) return true;
+        a = a->is_popup ? a->parent : NULL;
+        if (step && slow) slow = slow->is_popup ? slow->parent : NULL;
+        step = !step;
+        if (a && a == slow) break;
+    }
     return false;
 }
 /* under the lock: the parent's topmost content subsurface (OpenGL children above Vulkan surfaces), NULL none */
@@ -656,23 +676,56 @@ bool tt_wl::map_child_popups(struct tt_wl_window *parent)
     if (subs && parent->surface && parent->shown && parent->configured) wl_surface_commit(parent->surface);   /* all of them at once */
     return any || subs;
 }
-bool tt_wl::reposition_child_popups_locked(struct tt_wl_window *parent, bool commit_parent, int depth)
+bool tt_wl::reposition_child_popups_locked(struct tt_wl_window *root, bool root_commit_parent, int depth)
 {
-    if (!parent || mapped_popups.empty() || depth >= 16) return false;
-    std::vector<struct tt_wl_window *> kids;
-    for (struct tt_wl_window *p : mapped_popups)
-        if (p && p != parent && p->parent == parent && p->shown && (p->popup || p->sub))
-            kids.push_back(p);
-    bool sent = false, subs = false;
-    for (struct tt_wl_window *p : kids) {
-        if (p->parent != parent || !p->shown) continue;
-        if (p->sub) subs |= subsurface_reposition_locked(p, false);
-        else if (p->popup) sent |= popup_reposition_locked(p);
-        if (p->shown && (p->popup || p->sub))
-            sent |= reposition_child_popups_locked(p, true, depth + 1);
+    (void)depth;
+    if (!root || mapped_popups.empty()) return false;
+    auto collect_kids = [&](struct tt_wl_window *par) {
+        std::vector<struct tt_wl_window *> kids;
+        for (struct tt_wl_window *p : mapped_popups) {
+            if (p && p != par && p->parent == par && p->shown && (p->popup || p->sub)) {
+                if (!tt::try_vec_grow(kids, kids.size() + 1)) break;
+                kids.push_back(p);
+            }
+        }
+        return kids;
+    };
+    struct Frame {
+        struct tt_wl_window *parent;
+        bool commit_parent;
+        bool subs;
+        std::vector<struct tt_wl_window *> kids;
+        size_t pos;
+    };
+    std::vector<Frame> stack;
+    std::unordered_set<struct tt_wl_window *> visited;
+    if (!tt::try_vec_grow(stack, 1) || !tt::try_hash_insert_probe(visited)) return false;
+    visited.insert(root);
+    stack.push_back({ root, root_commit_parent, false, collect_kids(root), 0 });
+    bool sent = false;
+    while (!stack.empty()) {
+        const size_t top = stack.size() - 1;
+        if (stack[top].pos < stack[top].kids.size()) {
+            struct tt_wl_window *p = stack[top].kids[stack[top].pos++];
+            struct tt_wl_window *par = stack[top].parent;
+            if (p->parent != par || !p->shown || visited.count(p) || !tt::try_hash_insert_probe(visited)) continue;
+            visited.insert(p);
+            if (p->sub) stack[top].subs |= subsurface_reposition_locked(p, false);
+            else if (p->popup) sent |= popup_reposition_locked(p);
+            if (p->shown && (p->popup || p->sub)) {
+                auto pkids = collect_kids(p);
+                if (!pkids.empty() && tt::try_vec_grow(stack, stack.size() + 1))
+                    stack.push_back({ p, true, false, std::move(pkids), 0 });
+            }
+        } else {
+            Frame done = std::move(stack.back());
+            stack.pop_back();
+            if (done.subs && done.commit_parent && done.parent->surface && done.parent->shown && done.parent->configured)
+                wl_surface_commit(done.parent->surface);
+            sent |= done.subs;
+        }
     }
-    if (subs && commit_parent && parent->surface && parent->shown && parent->configured) wl_surface_commit(parent->surface);
-    return sent || subs;
+    return sent;
 }
 void tt_wl_popup_reposition_children(struct tt_wl_window *parent)
 {

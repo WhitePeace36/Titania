@@ -57,6 +57,7 @@
 #include "util/guid.h"
 #include "util/home_dir.h"
 #include "util/io_threads.h"
+#include "util/try_alloc.h"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -74,6 +75,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
+#include <set>
 #include <functional>
 #include <string>
 #include <vector>
@@ -1504,33 +1506,76 @@ void sweep_copies(const std::string &prefix, Out &out)
  * in the tree is refused. Empty when all pass, else the tree-relative name and why. The files are checked by path
  * and the package opens them again by path: a writer inside the prefix during the install could still swap one
  * (as 73a's threat model accepts for the prefix's own files). */
-std::string verify_tree(const Entry &e, const std::string &dir, const std::string &rel, const std::vector<std::string> &done, std::string &why, int depth = 0)
+std::string verify_tree(const Entry &e, const std::string &root_dir, const std::string &root_rel, const std::vector<std::string> &done, std::string &why)
 {
-    int dfd = tt_open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (dfd < 0 || depth > 16) { if (dfd >= 0) close(dfd); why = "not a plain directory"; return rel.empty() ? "." : rel; }
-    DIR *d = fdopendir(dfd);
-    if (!d) { close(dfd); why = "unreadable"; return rel.empty() ? "." : rel; }
-    std::vector<std::string> names;
-    while (struct dirent *f = tt_readdir(d)) if (strcmp(f->d_name, ".") && strcmp(f->d_name, "..")) names.push_back(f->d_name);
-    std::string bad;
-    for (const std::string &n : names) {
-        std::string path = dir + "/" + n, r = rel.empty() ? n : rel + "\\" + n;
-        struct stat st;
-        if (fstatat(dirfd(d), n.c_str(), &st, AT_SYMLINK_NOFOLLOW)) continue;
-        if (S_ISDIR(st.st_mode)) { bad = verify_tree(e, path, r, done, why, depth + 1); if (!bad.empty()) break; continue; }
-        if (std::find(done.begin(), done.end(), r) != done.end()) continue;   /* checked already */
-        if (!S_ISREG(st.st_mode)) { why = "not a plain file"; bad = r; break; }
-        unsigned char m[8] = {};
-        int fd = tt_openat_eintr(dirfd(d), n.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        ssize_t got = fd >= 0 ? pread_all(fd, m, sizeof m, 0) : -1;
-        if (fd >= 0) close(fd);
-        bool code = (got >= 2 && m[0] == 'M' && m[1] == 'Z') || (got == 8 && !memcmp(m, "\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", 8)) ||
-                    (got >= 4 && !memcmp(m, "MSCF", 4));
-        std::string w;
-        if (code && !verify(e, path, "", "", w)) { why = w; bad = r; break; }
+    struct Frame { std::string dir, rel; bool expanded; bool has_id; std::pair<dev_t, ino_t> did; };
+    std::vector<Frame> stack;
+    std::set<std::pair<dev_t, ino_t>> active;
+    if (!tt::try_vec_grow(stack, 1)) { why = "out of memory"; return root_rel.empty() ? "." : root_rel; }
+    stack.push_back({ root_dir, root_rel, false, false, {} });
+
+    while (!stack.empty()) {
+        const size_t top = stack.size() - 1;
+        if (stack[top].expanded) {
+            if (stack[top].has_id) active.erase(stack[top].did);
+            stack.pop_back();
+            continue;
+        }
+        std::string cur_dir = stack[top].dir, cur_rel = stack[top].rel;
+        int dfd = tt_open_eintr(cur_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dfd < 0) { why = "not a plain directory"; return cur_rel.empty() ? "." : cur_rel; }
+        struct stat dst;
+        if (fstat(dfd, &dst) != 0) { close(dfd); why = "unreadable"; return cur_rel.empty() ? "." : cur_rel; }
+        std::pair<dev_t, ino_t> did{ dst.st_dev, dst.st_ino };
+        if (active.count(did)) { close(dfd); stack.pop_back(); continue; }
+        if (!tt::try_alloc_probe(sizeof(did) + 64u)) { close(dfd); why = "out of memory"; return cur_rel.empty() ? "." : cur_rel; }
+        active.insert(did);
+        stack[top].has_id = true;
+        stack[top].did = did;
+        stack[top].expanded = true;
+        DIR *d = fdopendir(dfd);
+        if (!d) { close(dfd); why = "unreadable"; return cur_rel.empty() ? "." : cur_rel; }
+        std::vector<std::string> names;
+        while (struct dirent *f = tt_readdir(d)) {
+            if (!strcmp(f->d_name, ".") || !strcmp(f->d_name, "..")) continue;
+            if (!tt::try_vec_grow(names, names.size() + 1)) { closedir(d); why = "out of memory"; return cur_rel.empty() ? "." : cur_rel; }
+            names.push_back(f->d_name);
+        }
+        std::vector<Frame> subs;
+        std::string bad;
+        for (const std::string &n : names) {
+            std::string path = cur_dir + "/" + n, r = cur_rel.empty() ? n : cur_rel + "\\" + n;
+            struct stat st;
+            if (fstatat(dirfd(d), n.c_str(), &st, AT_SYMLINK_NOFOLLOW)) continue;
+            if (S_ISDIR(st.st_mode)) {
+                if (!tt::try_vec_grow(subs, subs.size() + 1)) { why = "out of memory"; bad = r; break; }
+                subs.push_back({ std::move(path), std::move(r), false, false, {} });
+                continue;
+            }
+            if (std::find(done.begin(), done.end(), r) != done.end()) continue;   /* checked already */
+            if (!S_ISREG(st.st_mode)) { why = "not a plain file"; bad = r; break; }
+            unsigned char m[8] = {};
+            int fd = tt_openat_eintr(dirfd(d), n.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            ssize_t got = fd >= 0 ? pread_all(fd, m, sizeof m, 0) : -1;
+            if (fd >= 0) close(fd);
+            bool code = (got >= 2 && m[0] == 'M' && m[1] == 'Z') || (got == 8 && !memcmp(m, "\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", 8)) ||
+                        (got >= 4 && !memcmp(m, "MSCF", 4));
+            std::string w;
+            if (code && !verify(e, path, "", "", w)) { why = w; bad = r; break; }
+        }
+        closedir(d);
+        if (!bad.empty()) return bad;
+        if (!subs.empty()) {
+            size_t need = 0;
+            if (!tt::checked_add(stack.size(), subs.size(), &need) || !tt::try_vec_grow(stack, need)) {
+                why = "out of memory";
+                return cur_rel.empty() ? "." : cur_rel;
+            }
+            for (size_t i = subs.size(); i-- > 0;)
+                stack.push_back(std::move(subs[i]));
+        }
     }
-    closedir(d);
-    return bad;
+    return "";
 }
 
 /* the last thing an installer's log names (the end of the file only: logs grow to megabytes): Burn's "Applying execute

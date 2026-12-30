@@ -15,6 +15,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include <stdarg.h>
 #include <map>
@@ -364,9 +365,9 @@ struct SysVVaBridge {
 /* Recursive ICU MessageFormat pattern scanner that properly tracks plural/select/choice
  * submessage brace blocks so branch bodies like `one{1 item}` are NOT mistaken for `{1}`. */
 void scan_msg_segment(const UChar *pat, int32_t len, int32_t &pos, bool stop_on_brace,
-                      bool all_ptrs, std::vector<bool> &is_fp, std::vector<bool> &has_type, int depth)
+                      bool all_ptrs, std::vector<bool> &is_fp, std::vector<bool> &has_type)
 {
-    if (depth > 32) { pos = len; return; }
+    if (tt_stack_ends(65536)) { pos = len; return; }
     bool in_quote = false;
     while (pos < len) {
         UChar ch = pat[pos];
@@ -454,7 +455,7 @@ void scan_msg_segment(const UChar *pat, int32_t len, int32_t &pos, bool stop_on_
                 while (pos < len && pat[pos] != '{' && pat[pos] != '}') pos++;
                 if (pos < len && pat[pos] == '{') {
                     pos++; /* enter branch body */
-                    scan_msg_segment(pat, len, pos, true, all_ptrs, is_fp, has_type, depth + 1);
+                    scan_msg_segment(pat, len, pos, true, all_ptrs, is_fp, has_type);
                 }
             }
             continue;
@@ -467,7 +468,7 @@ void scan_msg_segment(const UChar *pat, int32_t len, int32_t &pos, bool stop_on_
             }
             if (pos < len && pat[pos] == ',') {
                 pos++;
-                scan_msg_segment(pat, len, pos, true, all_ptrs, is_fp, has_type, depth + 1);
+                scan_msg_segment(pat, len, pos, true, all_ptrs, is_fp, has_type);
             } else if (pos < len && pat[pos] == '}') {
                 pos++;
             }
@@ -513,7 +514,7 @@ void analyze_msg_pattern(const UChar *pat, int32_t pat_len, bool all_ptrs, std::
     int32_t len = pat_len < 0 ? u_strlen(pat) : pat_len;
     std::vector<bool> has_type;
     int32_t pos = 0;
-    scan_msg_segment(pat, len, pos, false, all_ptrs, is_fp, has_type, 0);
+    scan_msg_segment(pat, len, pos, false, all_ptrs, is_fp, has_type);
 }
 
 void analyze_msg_handle(const UMessageFormat *fmt, bool all_ptrs, std::vector<bool> &is_fp)

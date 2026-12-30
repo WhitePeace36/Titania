@@ -9,6 +9,7 @@
 #include "util/try_alloc.h"
 #include "util/win_id.h"
 #include <unordered_map>
+#include <unordered_set>
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 bool tt_menu_valid(HMENU h);
@@ -79,7 +80,9 @@ static inline __attribute__((always_inline)) bool geom_writable_fast(void *p, si
 static TT_COLD_FN void trace_set_text(HWND h, LPCWSTR t)
 {
     static uint32_t swt_n;
-    if ((tt_debug < 2 && !tt_trace_syscalls) || !t || !*t || __atomic_fetch_add(&swt_n, 1, __ATOMIC_RELAXED) >= 500) return;
+    if ((tt_debug < 2 && !tt_trace_syscalls) || !t || !*t ||
+        __atomic_load_n(&swt_n, __ATOMIC_RELAXED) >= 500 ||
+        __atomic_fetch_add(&swt_n, 1, __ATOMIC_RELAXED) >= 500) return;
     tt::U8 u(t);
     tt_log("SetWindowTextW(%p): \"%.240s\"\n", h, u.c_str());
 }
@@ -663,7 +666,7 @@ static WINAPI TT_NOSP BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOO
     return TRUE;
 }
 
-static void update_now(tt_window *w, UINT f, int depth = 0);
+static void update_now(tt_window *w, UINT f);
 static void placement_note_max_pos(tt_window *w, const RECT &wr, const RECT &mr);
 static bool foreground(tt_window *w, bool flash);
 static void set_paint_flags(tt_window *w, bool nc, bool ncd, bool erase, bool notify = false)
@@ -2783,97 +2786,120 @@ static WINAPI BOOL tt_FlashWindowEx(const FLASHWINFO_ *f)
  * before they paint again. */
 __thread uint32_t tt_user32::paint_seq;   /* BeginPaint calls of this thread (DispatchMessage's WM_PAINT check) */
 void tt_window_painted(void) { paint_seq++; }
-static void update_now(tt_window *w, UINT f, int depth)
+static void update_now(tt_window *root, UINT f)
 {
-    if (!w || w->destroyed || !tt_window_get(w->hwnd) || depth > 64 || !paintable_on_screen(w)) return;
-    HWND hwnd = w->hwnd;
-    if (f & RDW_UPDATENOW_) {
-        bool nc_only = false;
-        bool need_paint = false;
-        pthread_mutex_lock(&upd_lock);
-        if (w->ncpaint_dirty && !w->internal_paint && !upd_has_client_dirty(w)) {
-            nc_only = true;
-            __atomic_store_n(&w->needs_ncpaint, false, __ATOMIC_RELEASE);
-            __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE);
-            upd_changed(w);
-        } else {
-            need_paint = w->needs_paint;
-        }
-        pthread_mutex_unlock(&upd_lock);
-        if (nc_only) {
-            send_notify(hwnd, 0x0085 /* WM_NCPAINT */, 1, 0);
-            w = tt_window_get(hwnd);
-            if (!w) return;
-        } else if (need_paint) {
-            /* RDW_UPDATENOW on a child whose parent lacks WS_CLIPCHILDREN validates the child's rect in parent. */
-            if (depth == 0 && tt_is_child(w) && w->parent) {
-                if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !(pw->style & 0x02000000u /* WS_CLIPCHILDREN */)) {
-                    RECT cr = tt_rect_load(&w->rect);
-                    if (cr.right > cr.left && cr.bottom > cr.top) {
-                        pixman_region32_t g;
-                        pixman_region32_init_rect(&g, cr.left, cr.top, (unsigned)(cr.right - cr.left), (unsigned)(cr.bottom - cr.top));
-                        redraw_locked(pw, &g, RDW_VALIDATE_ | RDW_NOCHILDREN_);
-                        pixman_region32_fini(&g);
-                    }
-                }
-            }
-            uint32_t seq = paint_seq;
-            { tt::KernelCallback kernel; send_notify(hwnd, WM_PAINT, 0, 0); }
-            w = tt_window_get(hwnd);
-            if (!w || w->destroyed) return;
-            if (paint_seq == seq && (__atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE) || __atomic_load_n(&w->erase_pending, __ATOMIC_ACQUIRE))) {
-                erase_now(hwnd);
-                w = tt_window_get(hwnd);
-                if (!w || w->destroyed) return;
-            }
-        }
-    } else if (f & RDW_ERASENOW_) {
-        if (depth == 0 && !(f & RDW_NOCHILDREN_) && ancestor_needs_paint(w)) return;
-        bool do_nc = false;
-        pthread_mutex_lock(&upd_lock);
-        if (w->needs_ncpaint && (w->ncpaint_dirty || w->needs_paint)) {
-            bool was_ncd = w->ncpaint_dirty;
-            bool was_erase = w->erase_pending;
-            __atomic_store_n(&w->needs_ncpaint, false, __ATOMIC_RELEASE);
-            __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE);
-            if (was_ncd) {
-                upd_changed(w);
-                if (was_erase) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
-            }
-            do_nc = true;
-        }
-        pthread_mutex_unlock(&upd_lock);
-        if (do_nc) {
-            send_notify(hwnd, 0x0085 /* WM_NCPAINT */, 1, 0);
-            w = tt_window_get(hwnd);
-            if (!w) return;
-        }
-        bool do_erase = false;
-        if (w->thread == tt_ensure_thread()) {
+    if (!root || root->destroyed || !tt_window_get(root->hwnd) || !paintable_on_screen(root)) return;
+    struct Frame { HWND hwnd; bool is_root; };
+    struct UpdateState {
+        std::vector<Frame> stack;
+        std::unordered_set<HWND> visited;
+    };
+    tt::Box<UpdateState> st;
+    if (!st || !tt::try_vec_grow(st->stack, st->stack.size() + 1)) return;
+    st->stack.push_back({ root->hwnd, true });
+    while (!st->stack.empty()) {
+        Frame cur = st->stack.back();
+        st->stack.pop_back();
+        HWND hwnd = cur.hwnd;
+        if (st->visited.count(hwnd) || !tt::try_hash_insert_probe(st->visited)) continue;
+        st->visited.insert(hwnd);
+        tt_window *w = tt_window_get(hwnd);
+        if (!w || w->destroyed || !paintable_on_screen(w)) continue;
+        if (f & RDW_UPDATENOW_) {
+            bool nc_only = false;
+            bool need_paint = false;
             pthread_mutex_lock(&upd_lock);
-            if (w->erase_pending) {
-                __atomic_store_n(&w->erase_pending, false, __ATOMIC_RELEASE);
-                do_erase = true;
+            if (w->ncpaint_dirty && !w->internal_paint && !upd_has_client_dirty(w)) {
+                nc_only = true;
+                __atomic_store_n(&w->needs_ncpaint, false, __ATOMIC_RELEASE);
+                __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE);
+                upd_changed(w);
+            } else {
+                need_paint = w->needs_paint;
             }
             pthread_mutex_unlock(&upd_lock);
-        }
-        if (do_erase) {
-            typedef HDC (WINAPI *gdcex_t)(HWND, HANDLE, DWORD); typedef int (WINAPI *rdc_t)(HWND, HDC);
-            static gdcex_t gdcex = (gdcex_t)tt_builtin_lookup("user32", "GetDCEx"); static rdc_t rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
-            if (HDC dc = gdcex(hwnd, nullptr, 0x10000 /* DCX_USESTYLE */ | 0x200 /* DCX_INTERSECTUPDATE */)) {
-                if (send_message(hwnd, WM_ERASEBKGND, (WPARAM)dc, 0) == 0) {
-                    if (tt_window *w2 = tt_window_get(hwnd)) set_paint_flags(w2, false, false, true);
+            if (nc_only) {
+                send_notify(hwnd, 0x0085 /* WM_NCPAINT */, 1, 0);
+                w = tt_window_get(hwnd);
+                if (!w) continue;
+            } else if (need_paint) {
+                /* RDW_UPDATENOW on a child whose parent lacks WS_CLIPCHILDREN validates the child's rect in parent. */
+                if (cur.is_root && tt_is_child(w) && w->parent) {
+                    if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !(pw->style & 0x02000000u /* WS_CLIPCHILDREN */)) {
+                        RECT cr = tt_rect_load(&w->rect);
+                        if (cr.right > cr.left && cr.bottom > cr.top) {
+                            pixman_region32_t g;
+                            pixman_region32_init_rect(&g, cr.left, cr.top, (unsigned)(cr.right - cr.left), (unsigned)(cr.bottom - cr.top));
+                            redraw_locked(pw, &g, RDW_VALIDATE_ | RDW_NOCHILDREN_);
+                            pixman_region32_fini(&g);
+                        }
+                    }
                 }
-                rdc(hwnd, dc);
+                uint32_t seq = paint_seq;
+                { tt::KernelCallback kernel; send_notify(hwnd, WM_PAINT, 0, 0); }
+                w = tt_window_get(hwnd);
+                if (!w || w->destroyed) continue;
+                if (paint_seq == seq && (__atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE) || __atomic_load_n(&w->erase_pending, __ATOMIC_ACQUIRE))) {
+                    erase_now(hwnd);
+                    w = tt_window_get(hwnd);
+                    if (!w || w->destroyed) continue;
+                }
             }
-            w = tt_window_get(hwnd);
-            if (!w) return;
+        } else if (f & RDW_ERASENOW_) {
+            if (cur.is_root && !(f & RDW_NOCHILDREN_) && ancestor_needs_paint(w)) continue;
+            bool do_nc = false;
+            pthread_mutex_lock(&upd_lock);
+            if (w->needs_ncpaint && (w->ncpaint_dirty || w->needs_paint)) {
+                bool was_ncd = w->ncpaint_dirty;
+                bool was_erase = w->erase_pending;
+                __atomic_store_n(&w->needs_ncpaint, false, __ATOMIC_RELEASE);
+                __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE);
+                if (was_ncd) {
+                    upd_changed(w);
+                    if (was_erase) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
+                }
+                do_nc = true;
+            }
+            pthread_mutex_unlock(&upd_lock);
+            if (do_nc) {
+                send_notify(hwnd, 0x0085 /* WM_NCPAINT */, 1, 0);
+                w = tt_window_get(hwnd);
+                if (!w) continue;
+            }
+            bool do_erase = false;
+            if (w->thread == tt_ensure_thread()) {
+                pthread_mutex_lock(&upd_lock);
+                if (w->erase_pending) {
+                    __atomic_store_n(&w->erase_pending, false, __ATOMIC_RELEASE);
+                    do_erase = true;
+                }
+                pthread_mutex_unlock(&upd_lock);
+            }
+            if (do_erase) {
+                typedef HDC (WINAPI *gdcex_t)(HWND, HANDLE, DWORD); typedef int (WINAPI *rdc_t)(HWND, HDC);
+                static gdcex_t gdcex = (gdcex_t)tt_builtin_lookup("user32", "GetDCEx"); static rdc_t rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
+                if (HDC dc = gdcex(hwnd, nullptr, 0x10000 /* DCX_USESTYLE */ | 0x200 /* DCX_INTERSECTUPDATE */)) {
+                    if (send_message(hwnd, WM_ERASEBKGND, (WPARAM)dc, 0) == 0) {
+                        if (tt_window *w2 = tt_window_get(hwnd)) set_paint_flags(w2, false, false, true);
+                    }
+                    rdc(hwnd, dc);
+                }
+                w = tt_window_get(hwnd);
+                if (!w) continue;
+            }
+        }
+        if (f & RDW_NOCHILDREN_) continue;
+        if (!(f & RDW_ALLCHILDREN_) && !(w->style & 0x02000000 /* WS_CLIPCHILDREN */)) continue;
+        auto kids = visible_children(w);
+        if (!kids.empty()) {
+            size_t need = 0;
+            if (!tt::checked_add(st->stack.size(), kids.size(), &need) || !tt::try_vec_grow(st->stack, need))
+                continue;
+            for (size_t i = kids.size(); i-- > 0;)
+                if (kids[i] && !tt_window_is_unredirected_layered(kids[i]))
+                    st->stack.push_back({ kids[i]->hwnd, false });
         }
     }
-    if (f & RDW_NOCHILDREN_) return;
-    if (!(f & RDW_ALLCHILDREN_) && !(w->style & 0x02000000 /* WS_CLIPCHILDREN */)) return;
-    for (tt_window *c : visible_children(w))
-        if (!tt_window_is_unredirected_layered(c)) update_now(c, f, depth + 1);
 }
 /* GetUpdateRect/GetUpdateRgn (controls.cpp): a copy of the update region; erase: WM_ERASEBKGND now */
 bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)

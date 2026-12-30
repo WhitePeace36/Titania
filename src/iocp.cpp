@@ -4517,6 +4517,12 @@ static inline bool sio_addr_on_thread_stack(const tt_thread *t, uintptr_t addr)
 void tt_sio_wait_out(tt_object *o)
 {
     if (!tt_thread_has_teb()) return;
+    tt::UnwindUndo wait_undo(nullptr, [](void *arg) {
+        if (!arg) return;
+        tt::PlainLock l(sio_on_lock);
+        if (sio_out_waiters) sio_out_waiters--;
+    }, /*at_end=*/true);
+    bool waiting = false;
     pthread_mutex_lock(&sio_on_lock);
     while (!tt_process_exiting && !tt_process_is_terminating() && !tt_process_only_exiter()) {
         bool in = false;
@@ -4529,9 +4535,16 @@ void tt_sio_wait_out(tt_object *o)
             break;
         }
         if (!in) break;
-        sio_out_waiters++;
+        if (!waiting) {
+            sio_out_waiters++;
+            wait_undo.held(&sio_out_waiters);
+            waiting = true;
+        }
         tt_cond_wait_look(&sio_out_cv, &sio_on_lock);
+    }
+    if (waiting) {
         sio_out_waiters--;
+        wait_undo.end();
     }
     pthread_mutex_unlock(&sio_on_lock);
 }

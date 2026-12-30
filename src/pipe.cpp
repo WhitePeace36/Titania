@@ -34,6 +34,8 @@
 #include "util/nosuspend.h"
 #include "util/retire_obj.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include "util/sd_tail.h"
 #include "util/completing.h"
 #include "util/poll_eintr.h"
@@ -4165,15 +4167,23 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
     OVERLAPPED_ *wait_ov = nullptr;
     uint64_t wait_cur_d_seq = 0;
     bool completing = false;
+    tt::UnwindUndo wait_undo(nullptr, [](void *arg) {
+        if (!arg) return;
+        tt_pipe *pp = (tt_pipe *)arg;
+        tt::PlainLock l(pp->fd_lock);
+        if (pp->xpw_completing.waiters) pp->xpw_completing.waiters--;
+    }, /*at_end=*/true);
     auto wait_barriers_locked = [&]() {
         while (!tt_process_only_exiter() && wait_op_seq && p->xpw && p->xpw->seq == wait_op_seq &&
                ((wait_ov && p->xpw->ov == wait_ov) || (wait_cur_d_seq && p->xpw->cur_d && p->xpw->cur_d_seq == wait_cur_d_seq)))
             tt_cond_wait_look(&p->xpw_cv, &p->fd_lock);
-        if (!tt_process_only_exiter()) {
+        if (!tt_process_only_exiter() && p->xpw_completing.under_way) {
             p->xpw_completing.waiters++;
+            wait_undo.held(p);
             while (p->xpw_completing.under_way && !tt_process_only_exiter())
                 tt_cond_wait_look(&p->xpw_cv, &p->fd_lock);
             p->xpw_completing.waiters--;
+            wait_undo.end();
         }
     };
     {

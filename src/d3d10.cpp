@@ -23,6 +23,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <new>
@@ -35,6 +36,7 @@
 #include <cmath>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 
 #ifndef SUCCEEDED
 #define SUCCEEDED(hr) ((HRESULT)(hr) >= 0)
@@ -3438,29 +3440,34 @@ static bool parse_annotations(FxReader &r, EffectImpl *fx, FxParseState &st, UIN
     return true;
 }
 
-static void unpack_default_value(const EffectTypeImpl *ty, const BYTE *&src, const BYTE *src_end, BYTE *dst, size_t dst_avail, int depth = 0, bool allow_array = true)
+static void unpack_default_value(const EffectTypeImpl *ty, const BYTE *&src, const BYTE *src_end, BYTE *dst, size_t dst_avail, bool allow_array = true, std::unordered_set<const EffectTypeImpl *> *active = nullptr)
 {
-    if (!ty || !ty->has_data || depth > 16 || src >= src_end) return;
+    if (!ty || !ty->has_data || src >= src_end || tt_stack_ends(65536)) return;
     if (allow_array && ty->elements > 0) {
         UINT stride = ty->stride ? ty->stride : (ty->unpacked_size / ty->elements);
         for (UINT i = 0; i < ty->elements && src < src_end; i++) {
             uint64_t off = (uint64_t)i * stride;
             if (off >= dst_avail) break;
             const BYTE *prev = src;
-            unpack_default_value(ty, src, src_end, dst + (size_t)off, dst_avail - (size_t)off, depth + 1, false);
+            unpack_default_value(ty, src, src_end, dst + (size_t)off, dst_avail - (size_t)off, false, active);
             if (src == prev) break;
         }
         return;
     }
     if (ty->cls == 5) { /* struct */
+        std::unordered_set<const EffectTypeImpl *> local_active;
+        if (!active) active = &local_active;
+        if (active->count(ty) || !tt::try_hash_insert_probe(*active)) return;
+        active->insert(ty);
         for (const auto &tm : ty->members) {
             if (src >= src_end) break;
             if (!tm.type || !tm.type->has_data) continue;
             if (tm.offset >= dst_avail) break;
             const BYTE *prev = src;
-            unpack_default_value(tm.type, src, src_end, dst + tm.offset, dst_avail - tm.offset, depth + 1, true);
+            unpack_default_value(tm.type, src, src_end, dst + tm.offset, dst_avail - tm.offset, true, active);
             if (src == prev) break;
         }
+        active->erase(ty);
         return;
     }
     if (ty->cls == 2 && ty->rows > 0 && ty->cols > 0) { /* row-major matrix */

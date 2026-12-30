@@ -1553,33 +1553,76 @@ void cfb_meta(const msi::Storage &st, uint32_t i, EVP_MD_CTX *c)
     EVP_DigestUpdate(c, meta, 4);
     if (e.type != 5) EVP_DigestUpdate(c, meta + 4, 16);
 }
-/* `budget` counts entry visits: storages that share children (a DAG, no cycle) would otherwise be
- * walked 2^depth times; an honest file visits each entry once */
-bool cfb_prehash_dir(const msi::Storage &st, uint32_t idx, EVP_MD_CTX *c, int depth, size_t &budget)
+/* `budget` + `visited` prevent cycles and shared-child DAG blowups; iterative worklist allows arbitrary nesting. */
+bool cfb_prehash_dir(const msi::Storage &st, uint32_t root_idx, EVP_MD_CTX *c, size_t &budget)
 {
-    if (depth > 64) return false;   /* a directory that loops */
-    cfb_meta(st, idx, c);
-    for (uint32_t i : cfb_sorted(st, idx)) {
-        if (!budget--) return false;
-        if (!depth && cfb_is_sig(st, i)) continue;
-        if (st.dir[i].type == 2) cfb_meta(st, i, c);
-        else if (st.dir[i].type == 1 && !cfb_prehash_dir(st, i, c, depth + 1, budget)) return false;
+    if (root_idx >= st.dir.size()) return false;
+    std::vector<uint8_t> visited;
+    if (!tt::try_vec_grow(visited, st.dir.size())) return false;
+    visited.assign(st.dir.size(), 0);
+    struct Frame { uint32_t idx; std::vector<uint32_t> kids; size_t pos; bool is_root; };
+    std::vector<Frame> stack;
+    if (!tt::try_vec_grow(stack, 1)) return false;
+    visited[root_idx] = 1;
+    cfb_meta(st, root_idx, c);
+    stack.push_back({ root_idx, cfb_sorted(st, root_idx), 0, true });
+
+    while (!stack.empty()) {
+        const size_t top = stack.size() - 1;
+        if (stack[top].pos >= stack[top].kids.size()) {
+            stack.pop_back();
+            continue;
+        }
+        uint32_t i = stack[top].kids[stack[top].pos++];
+        bool is_root = stack[top].is_root;
+        if (!budget-- || i >= st.dir.size()) return false;
+        if (is_root && cfb_is_sig(st, i)) continue;
+        if (st.dir[i].type == 2) {
+            cfb_meta(st, i, c);
+        } else if (st.dir[i].type == 1) {
+            if (visited[i]) return false;
+            visited[i] = 1;
+            cfb_meta(st, i, c);
+            if (!tt::try_vec_grow(stack, stack.size() + 1)) return false;
+            stack.push_back({ i, cfb_sorted(st, i), 0, false });
+        }
     }
     return true;
 }
-bool cfb_hash_dir(const msi::Storage &st, uint32_t idx, EVP_MD_CTX *c, int depth, size_t &budget)
+bool cfb_hash_dir(const msi::Storage &st, uint32_t root_idx, EVP_MD_CTX *c, size_t &budget)
 {
-    if (depth > 64) return false;
-    for (uint32_t i : cfb_sorted(st, idx)) {
-        if (!budget--) return false;
-        if (!depth && st.dir[i].name == CFB_SIG) continue;   /* (the extended signature stream is hashed, in its place) */
+    if (root_idx >= st.dir.size()) return false;
+    std::vector<uint8_t> visited;
+    if (!tt::try_vec_grow(visited, st.dir.size())) return false;
+    visited.assign(st.dir.size(), 0);
+    struct Frame { uint32_t idx; std::vector<uint32_t> kids; size_t pos; bool is_root; };
+    std::vector<Frame> stack;
+    if (!tt::try_vec_grow(stack, 1)) return false;
+    visited[root_idx] = 1;
+    stack.push_back({ root_idx, cfb_sorted(st, root_idx), 0, true });
+
+    while (!stack.empty()) {
+        const size_t top = stack.size() - 1;
+        if (stack[top].pos >= stack[top].kids.size()) {
+            EVP_DigestUpdate(c, st.dir[stack[top].idx].clsid, 16);
+            stack.pop_back();
+            continue;
+        }
+        uint32_t i = stack[top].kids[stack[top].pos++];
+        bool is_root = stack[top].is_root;
+        if (!budget-- || i >= st.dir.size()) return false;
+        if (is_root && st.dir[i].name == CFB_SIG) continue;   /* (the extended signature stream is hashed, in its place) */
         if (st.dir[i].type == 2) {
             std::vector<uint8_t> d;
             if (!st.read_stream(i, d)) return false;
             if (!d.empty()) EVP_DigestUpdate(c, d.data(), d.size());
-        } else if (st.dir[i].type == 1 && !cfb_hash_dir(st, i, c, depth + 1, budget)) return false;
+        } else if (st.dir[i].type == 1) {
+            if (visited[i]) return false;
+            visited[i] = 1;
+            if (!tt::try_vec_grow(stack, stack.size() + 1)) return false;
+            stack.push_back({ i, cfb_sorted(st, i), 0, false });
+        }
     }
-    EVP_DigestUpdate(c, st.dir[idx].clsid, 16);
     return true;
 }
 bool cfb_stream(const msi::Storage &st, const char16_t *name, std::vector<unsigned char> &out)
@@ -1617,13 +1660,13 @@ bool cfb_image_hash(Bytes f, const EVP_MD *md, std::vector<unsigned char> &out)
         if (!pc) { EVP_MD_CTX_free(c); return false; }
         EVP_DigestInit_ex(pc, md, NULL);
         size_t budget = st.dir.size();
-        ok = cfb_prehash_dir(st, 0, pc, 0, budget);
+        ok = cfb_prehash_dir(st, 0, pc, budget);
         EVP_DigestFinal_ex(pc, h, &hl);
         EVP_MD_CTX_free(pc);
         ok = ok && ex.size() == hl && !memcmp(ex.data(), h, hl);
     }
     size_t budget = st.dir.size();
-    ok = ok && cfb_hash_dir(st, 0, c, 0, budget);
+    ok = ok && cfb_hash_dir(st, 0, c, budget);
     EVP_DigestFinal_ex(c, h, &hl);
     EVP_MD_CTX_free(c);
     if (ok) out.assign(h, h + hl);

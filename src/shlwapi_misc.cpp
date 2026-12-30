@@ -445,15 +445,24 @@ static WINAPI HRESULT tt_SHReleaseThreadRef(void)
 static WINAPI void tt_SetProcessReference(IUnknown *obj)
 {
     tt_undo_left();
+    tt::UnwindUndo wait_undo(nullptr, [](void *arg) {
+        if (!arg) return;
+        tt::PlainLock l(g_pref_mu);
+        if (g_pref_waiters) g_pref_waiters--;
+    }, /*at_end=*/true);
     tt::ScopedLock l(g_pref_mu);
     IUnknown *prev = g_process_ref;
     g_process_ref = obj;
     if (!prev || prev == obj) return;
     uint32_t own = tt_pin_count(&g_process_ref);
-    g_pref_waiters++;
-    while (g_pref_readers > own && !tt_process_only_exiter())
-        tt_cond_wait_look(&g_pref_cv, &g_pref_mu);
-    g_pref_waiters--;
+    if (g_pref_readers > own && !tt_process_only_exiter()) {
+        g_pref_waiters++;
+        wait_undo.held(&g_pref_waiters);
+        while (g_pref_readers > own && !tt_process_only_exiter())
+            tt_cond_wait_look(&g_pref_cv, &g_pref_mu);
+        g_pref_waiters--;
+        wait_undo.end();
+    }
 }
 static WINAPI HRESULT tt_GetProcessReference(IUnknown **out)
 {

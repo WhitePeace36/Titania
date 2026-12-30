@@ -7,9 +7,14 @@
 
 #include "titania.h"
 #include "find_end.h"
+#include "str_conv.h"
+#include "try_alloc.h"
 #include "win_path.h"
+#include <set>
 #include <stdio.h>
 #include <string>
+#include <sys/stat.h>
+#include <vector>
 
 static inline std::u16string tt_win_join_u16(const std::u16string &dir, const std::u16string &child)
 {
@@ -61,9 +66,21 @@ static inline std::u16string tt_win_unique_sibling_path(const std::u16string &pa
     return base;
 }
 
-static inline bool tt_win_delete_dir_tree(const std::u16string &dir_path, int depth = 0)
+static inline bool tt_win_dir_id(const std::u16string &dir_path, std::pair<dev_t, ino_t> &id)
 {
-    if (depth > 64 || dir_path.empty()) return false;
+    tt::U8 u8((const WCHAR *)dir_path.c_str());
+    char *u = u8.c_str() ? tt_win_to_unix(u8.c_str()) : nullptr;
+    if (!u) return false;
+    struct stat st;
+    bool ok = !lstat(u, &st) && S_ISDIR(st.st_mode);
+    free(u);
+    if (ok) id = { st.st_dev, st.st_ino };
+    return ok;
+}
+
+static inline bool tt_win_delete_dir_tree(const std::u16string &dir_path)
+{
+    if (dir_path.empty()) return false;
     struct FindDataW_ {
         DWORD attrs;
         DWORD ctLo, ctHi, atLo, atHi, wtLo, wtHi;
@@ -79,39 +96,96 @@ static inline bool tt_win_delete_dir_tree(const std::u16string &dir_path, int de
     auto rm_dir     = (BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "RemoveDirectoryW");
     if (!get_attrs || !rm_dir) return false;
 
-    DWORD attr = get_attrs((const WCHAR *)dir_path.c_str());
-    if (attr == 0xFFFFFFFFu) return false;
-    /* Never recurse into symlinks/junctions (FILE_ATTRIBUTE_REPARSE_POINT) or non-directories. */
-    if (!(attr & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) || (attr & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */))
-        return rm_dir((const WCHAR *)dir_path.c_str()) != FALSE;
+    struct Frame { std::u16string path; bool is_root; bool expanded; bool has_id; std::pair<dev_t, ino_t> did; };
+    std::vector<Frame> stack;
+    std::set<std::pair<dev_t, ino_t>> active;
+    if (!tt::try_vec_grow(stack, 1)) return false;
+    stack.push_back({ dir_path, true, false, false, {} });
+    bool root_ok = false;
 
-    if (find_first && find_next && find_close && del_file) {
-        std::u16string pat = tt_win_join_u16(dir_path, u"*");
-        FindDataW_ fd = {};
-        HANDLE fh = find_first((const WCHAR *)pat.c_str(), &fd);
-        if (fh && fh != (HANDLE)(intptr_t)-1) {
-            do {
-                fd.fileName[259] = 0;
-                size_t clen = 0;
-                while (clen < 260 && fd.fileName[clen]) clen++;
-                if (!tt_is_safe_win_child_name(fd.fileName, clen)) continue;
-                std::u16string full = tt_win_join_u16(dir_path, std::u16string((const char16_t *)fd.fileName, clen));
-                if (fd.attrs & 0x10u) {
-                    if (fd.attrs & 0x400u)
-                        rm_dir((const WCHAR *)full.c_str());
-                    else
-                        tt_win_delete_dir_tree(full, depth + 1);
-                } else {
-                    del_file((const WCHAR *)full.c_str());
+    while (!stack.empty()) {
+        const size_t top = stack.size() - 1;
+        if (!stack[top].expanded) {
+            std::u16string cur_path = stack[top].path;
+            bool is_root = stack[top].is_root;
+            DWORD attr = get_attrs((const WCHAR *)cur_path.c_str());
+            if (attr == 0xFFFFFFFFu) {
+                stack.pop_back();
+                if (is_root) return false;
+                continue;
+            }
+            /* Never recurse into symlinks/junctions (FILE_ATTRIBUTE_REPARSE_POINT) or non-directories. */
+            if (!(attr & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) || (attr & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)) {
+                stack.pop_back();
+                bool ok = rm_dir((const WCHAR *)cur_path.c_str()) != FALSE;
+                if (is_root) return ok;
+                continue;
+            }
+            std::pair<dev_t, ino_t> did{};
+            if (tt_win_dir_id(cur_path, did)) {
+                if (active.count(did)) {
+                    stack.pop_back();
+                    if (is_root) return false;
+                    continue;
                 }
-            } while (find_next(fh, &fd));
-            DWORD fe = tt_get_last_error();
-            find_close(fh);
-            if (tt_find_broke_off(fe)) { tt_set_last_error(fe); return false; }
+                if (!tt::try_alloc_probe(sizeof(did) + 64u)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return false;
+                }
+                active.insert(did);
+                stack[top].has_id = true;
+                stack[top].did = did;
+            }
+            stack[top].expanded = true;
+            if (find_first && find_next && find_close && del_file) {
+                std::u16string pat = tt_win_join_u16(cur_path, u"*");
+                FindDataW_ fd = {};
+                HANDLE fh = find_first((const WCHAR *)pat.c_str(), &fd);
+                if (fh && fh != (HANDLE)(intptr_t)-1) {
+                    std::vector<Frame> kids;
+                    bool oom = false;
+                    do {
+                        fd.fileName[259] = 0;
+                        size_t clen = 0;
+                        while (clen < 260 && fd.fileName[clen]) clen++;
+                        if (!tt_is_safe_win_child_name(fd.fileName, clen)) continue;
+                        std::u16string full = tt_win_join_u16(cur_path, std::u16string((const char16_t *)fd.fileName, clen));
+                        if (fd.attrs & 0x10u) {
+                            if (fd.attrs & 0x400u)
+                                rm_dir((const WCHAR *)full.c_str());
+                            else {
+                                if (!tt::try_vec_grow(kids, kids.size() + 1)) { oom = true; break; }
+                                kids.push_back({ std::move(full), false, false, false, {} });
+                            }
+                        } else {
+                            del_file((const WCHAR *)full.c_str());
+                        }
+                    } while (find_next(fh, &fd));
+                    DWORD fe = tt_get_last_error();
+                    find_close(fh);
+                    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+                    if (tt_find_broke_off(fe)) { tt_set_last_error(fe); return false; }
+                    if (!kids.empty()) {
+                        size_t need = 0;
+                        if (!tt::checked_add(stack.size(), kids.size(), &need) || !tt::try_vec_grow(stack, need)) {
+                            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                            return false;
+                        }
+                        for (size_t i = kids.size(); i-- > 0;)
+                            stack.push_back(std::move(kids[i]));
+                    }
+                } else {
+                    DWORD fe = tt_get_last_error();
+                    if (tt_find_broke_off(fe)) { tt_set_last_error(fe); return false; }
+                }
+            }
         } else {
-            DWORD fe = tt_get_last_error();
-            if (tt_find_broke_off(fe)) { tt_set_last_error(fe); return false; }
+            Frame cur = std::move(stack.back());
+            stack.pop_back();
+            if (cur.has_id) active.erase(cur.did);
+            bool ok = rm_dir((const WCHAR *)cur.path.c_str()) != FALSE;
+            if (cur.is_root) root_ok = ok;
         }
     }
-    return rm_dir((const WCHAR *)dir_path.c_str()) != FALSE;
+    return root_ok;
 }

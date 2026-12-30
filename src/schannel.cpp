@@ -4869,7 +4869,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_bufs(const char *what, 
     extern bool tt_trace_budget(unsigned *n, const char *what);
     static unsigned msg_n[64];
     SecBufSnap s;
-    if (tt_debug < 2 || !snap_bufdesc(d, s, false) || !tt_trace_budget(&msg_n[(unsigned)st % 64], "Schannel Encrypt/DecryptMessage")) return;
+    if (tt_debug < 2 || !d || !tt_trace_budget(&msg_n[(unsigned)st % 64], "Schannel Encrypt/DecryptMessage") || !snap_bufdesc(d, s, false)) return;
     char b[256]; int o = 0; b[0] = '\0';
     for (ULONG i = 0; i < s.count && o < 200; i++) o += snprintf(b + o, sizeof b - o, " [%u:%u]", btype(s.bufs[i]), s.bufs[i].cbBuffer);
     TT_TRACE("Schannel: %s ->%#x%s\n", what, (unsigned)st, b);

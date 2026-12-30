@@ -20,6 +20,7 @@
 #include "cli_internal.h"
 #include "util/close_error.h"
 #include "util/find_end.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include <deque>
@@ -638,7 +639,6 @@ ws subst_for(const ws &s, const std::vector<std::pair<char16_t, ws>> &vars)
 /* ---------------------------------------------------------------- parser */
 
 struct Parser {
-    static constexpr int MAX_DEPTH = 256;
     const ws &s;
     size_t i = 0;
     int depth = 0, rec = 0;
@@ -779,7 +779,7 @@ struct Parser {
     }
     NodeP command(bool one_line)
     {
-        if (rec >= MAX_DEPTH) { bad = true; return nullptr; }
+        if (rec > 0 && tt_stack_ends(65536)) { bad = true; return nullptr; }
         struct RecGuard { int &r; explicit RecGuard(int &x) : r(x) { ++r; } ~RecGuard() { --r; } } rg(rec);
         blanks();
         bool quiet = false;
@@ -2647,20 +2647,20 @@ bool is_builtin_cmd(const ws &lp, bool include_start_pause)
     return false;
 }
 
-bool pipe_stage_inproc_ok(Node *n, int depth = 0)
+bool pipe_stage_inproc_ok(Node *n)
 {
-    if (!n || depth > 32) return false;
+    if (!n || tt_stack_ends(65536)) return false;
     switch (n->kind) {
     case Node::NOP: return true;
-    case Node::BLOCK: return pipe_stage_inproc_ok(n->l.get(), depth + 1);
+    case Node::BLOCK: return pipe_stage_inproc_ok(n->l.get());
     case Node::SEQ: case Node::AND: case Node::OR: case Node::PIPE:
-        return pipe_stage_inproc_ok(n->l.get(), depth + 1) && pipe_stage_inproc_ok(n->r.get(), depth + 1);
+        return pipe_stage_inproc_ok(n->l.get()) && pipe_stage_inproc_ok(n->r.get());
     case Node::IF:
-        return pipe_stage_inproc_ok(n->l.get(), depth + 1) && (!n->r || pipe_stage_inproc_ok(n->r.get(), depth + 1));
+        return pipe_stage_inproc_ok(n->l.get()) && (!n->r || pipe_stage_inproc_ok(n->r.get()));
     case Node::FOR: {
         Parser bp(n->body);
         NodeP bn = bp.seq();
-        return !bp.bad && !bp.incomplete && bn && pipe_stage_inproc_ok(bn.get(), depth + 1);
+        return !bp.bad && !bp.incomplete && bn && pipe_stage_inproc_ok(bn.get());
     }
     case Node::CMD: {
         ws t = ltrim(n->text);
@@ -2959,11 +2959,11 @@ ws pipe_redirs_text(const std::vector<Redir> &rs)
 }
 
 /* Deparse AST for a spawned pipe side (matches Windows cmd.exe pipe reconstruction). */
-ws pipe_cmd_text(Node *n, const ws &src, bool in_block, int depth = 0)
+ws pipe_cmd_text(Node *n, const ws &src, bool in_block)
 {
     if (!n) return ws();
     ws q = n->quiet ? ws(u"@") : ws();
-    if (depth > Parser::MAX_DEPTH) return q + src_of(n, src);
+    if (tt_stack_ends(65536)) return q + src_of(n, src);
     switch (n->kind) {
     case Node::CMD: {
         ws s = n->text;
@@ -2974,17 +2974,17 @@ ws pipe_cmd_text(Node *n, const ws &src, bool in_block, int depth = 0)
         return q + s;
     }
     case Node::BLOCK:
-        return q + u"(" + pipe_cmd_text(n->l.get(), src, true, depth + 1) + u")" + pipe_redirs_text(n->redirs);
+        return q + u"(" + pipe_cmd_text(n->l.get(), src, true) + u")" + pipe_redirs_text(n->redirs);
     case Node::PIPE: {
-        ws l = pipe_cmd_text(n->l.get(), src, in_block, depth + 1);
-        return l + (!l.empty() && is_sp(l.back()) ? u"| " : u" | ") + pipe_cmd_text(n->r.get(), src, in_block, depth + 1);
+        ws l = pipe_cmd_text(n->l.get(), src, in_block);
+        return l + (!l.empty() && is_sp(l.back()) ? u"| " : u" | ") + pipe_cmd_text(n->r.get(), src, in_block);
     }
     case Node::SEQ:
-        return pipe_cmd_text(n->l.get(), src, in_block, depth + 1) + u" & " + pipe_cmd_text(n->r.get(), src, in_block, depth + 1);
+        return pipe_cmd_text(n->l.get(), src, in_block) + u" & " + pipe_cmd_text(n->r.get(), src, in_block);
     case Node::AND:
-        return pipe_cmd_text(n->l.get(), src, in_block, depth + 1) + u" && " + pipe_cmd_text(n->r.get(), src, in_block, depth + 1);
+        return pipe_cmd_text(n->l.get(), src, in_block) + u" && " + pipe_cmd_text(n->r.get(), src, in_block);
     case Node::OR:
-        return pipe_cmd_text(n->l.get(), src, in_block, depth + 1) + u" || " + pipe_cmd_text(n->r.get(), src, in_block, depth + 1);
+        return pipe_cmd_text(n->l.get(), src, in_block) + u" || " + pipe_cmd_text(n->r.get(), src, in_block);
     case Node::IF: {
         ws s = q + u"if ";
         if (n->icase) s += u"/I ";
@@ -2993,8 +2993,8 @@ ws pipe_cmd_text(Node *n, const ws &src, bool in_block, int depth = 0)
         else if (n->cond == 'x') s += u"exist " + n->a + u" ";
         else if (n->cond == 'd') s += u"defined " + n->a + u" ";
         else s += n->a + u" " + n->op + u" " + n->b + u" ";
-        s += pipe_cmd_text(n->l.get(), src, true, depth + 1);
-        if (n->r) s += u" else " + pipe_cmd_text(n->r.get(), src, true, depth + 1);
+        s += pipe_cmd_text(n->l.get(), src, true);
+        if (n->r) s += u" else " + pipe_cmd_text(n->r.get(), src, true);
         return s;
     }
     case Node::FOR: {
@@ -3006,7 +3006,7 @@ ws pipe_cmd_text(Node *n, const ws &src, bool in_block, int depth = 0)
         Parser bp(n->body);
         NodeP bn = bp.seq();
         if (bn && !bp.bad) {
-            ws bs = pipe_cmd_text(bn.get(), n->body, true, depth + 1);
+            ws bs = pipe_cmd_text(bn.get(), n->body, true);
             if (bn->kind == Node::CMD) bs += u" ";
             return s + bs;
         }

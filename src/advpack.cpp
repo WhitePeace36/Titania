@@ -928,61 +928,114 @@ bool is_protected_del_path(const ustr &canonical)
     return false;
 }
 
-LONG delnode_recurse(const ustr &path, DWORD flags, bool is_root, int depth = 0)
+static bool delnode_dir_id(const ustr &path, std::pair<dev_t, ino_t> &id)
 {
-    if (depth > 32) return HR_E_FAIL;
-    DWORD attr = file_attrs(path);
-    if (attr == 0xFFFFFFFFU) return HR_E_FAIL;
+    tt::U8 u8(wc(path));
+    char *u = u8.c_str() ? tt_win_to_unix(u8.c_str()) : nullptr;
+    if (!u) return false;
+    struct stat st;
+    bool ok = !lstat(u, &st) && S_ISDIR(st.st_mode);
+    free(u);
+    if (ok) id = { st.st_dev, st.st_ino };
+    return ok;
+}
+
+LONG delnode_recurse(const ustr &root_path, DWORD flags, bool root_is_root)
+{
     auto set_attr = k32<BOOL (WINAPI *)(const WCHAR *, DWORD)>("SetFileAttributesW");
     auto del_file = k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW");
     auto rem_dir  = k32<BOOL (WINAPI *)(const WCHAR *)>("RemoveDirectoryW");
+    auto find_first = k32<HANDLE (WINAPI *)(const WCHAR *, void *)>("FindFirstFileW");
+    auto find_next  = k32<BOOL (WINAPI *)(HANDLE, void *)>("FindNextFileW");
+    auto find_close = k32<BOOL (WINAPI *)(HANDLE)>("FindClose");
 
-    if (attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) {
-        /* Never traverse through directory symlinks / junctions (FILE_ATTRIBUTE_REPARSE_POINT). */
-        if (attr & 0x400 /* FILE_ATTRIBUTE_REPARSE_POINT */) {
-            if (is_root && (flags & ADN_DONT_DEL_DIR)) return HR_S_OK;
-            return rem_dir(wc(path)) ? HR_S_OK : HR_E_FAIL;
-        }
-        if (tt_host_protected(wc(path))) return HR_E_FAIL;
-        if (!(flags & ADN_DEL_IF_EMPTY)) {
-            ustr pattern = join_path(path, u"*");
-            WIN32_FIND_DATAW_ fd = {};
-            HANDLE hf = k32<HANDLE (WINAPI *)(const WCHAR *, void *)>("FindFirstFileW")(wc(pattern), &fd);
-            if (hf != (HANDLE)-1) {
-                bool ok = true;
-                do {
-                    ustr nm = wz(fd.cFileName);
-                    if (nm == u"." || nm == u"..") continue;
-                    /* a host name Windows cannot have: as a Win32 path it is another file, or this folder again */
-                    if (nm.empty() || nm.back() == u'.' || nm.back() == u' ' || nm.find(u'\\') != ustr::npos) { ok = false; break; }
-                    ustr child = join_path(path, nm);
-                    bool is_dir = (fd.dwFileAttributes & 0x10) != 0;
-                    if (is_dir && (flags & ADN_DONT_DEL_SUBDIRS)) continue;
-                    if (delnode_recurse(child, flags, false, depth + 1) != HR_S_OK) { ok = false; break; }
-                } while (k32<BOOL (WINAPI *)(HANDLE, void *)>("FindNextFileW")(hf, &fd));
-                k32<BOOL (WINAPI *)(HANDLE)>("FindClose")(hf);
-                if (!ok) return HR_E_FAIL;
+    struct Frame { ustr path; DWORD attr; bool is_root; bool expanded; bool has_id; std::pair<dev_t, ino_t> did; };
+    std::vector<Frame> stack;
+    std::set<std::pair<dev_t, ino_t>> active;
+    if (!tt::try_vec_grow(stack, 1)) return HR_E_OUTOFMEMORY;
+    stack.push_back({ root_path, 0, root_is_root, false, false, {} });
+
+    while (!stack.empty()) {
+        const size_t top = stack.size() - 1;
+        if (!stack[top].expanded) {
+            ustr path = stack[top].path;
+            bool is_root = stack[top].is_root;
+            DWORD attr = file_attrs(path);
+            if (attr == 0xFFFFFFFFU) return HR_E_FAIL;
+            if (attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) {
+                /* Never traverse through directory symlinks / junctions (FILE_ATTRIBUTE_REPARSE_POINT). */
+                if (attr & 0x400 /* FILE_ATTRIBUTE_REPARSE_POINT */) {
+                    stack.pop_back();
+                    if (is_root && (flags & ADN_DONT_DEL_DIR)) continue;
+                    if (!rem_dir(wc(path))) return HR_E_FAIL;
+                    continue;
+                }
+                if (tt_host_protected(wc(path))) return HR_E_FAIL;
+                std::pair<dev_t, ino_t> did{};
+                if (delnode_dir_id(path, did)) {
+                    if (active.count(did)) return HR_E_FAIL;
+                    if (!tt::try_alloc_probe(sizeof(did) + 64u)) return HR_E_OUTOFMEMORY;
+                    active.insert(did);
+                    stack[top].has_id = true;
+                    stack[top].did = did;
+                }
+                stack[top].attr = attr;
+                stack[top].expanded = true;
+                if (!(flags & ADN_DEL_IF_EMPTY)) {
+                    ustr pattern = join_path(path, u"*");
+                    WIN32_FIND_DATAW_ fd = {};
+                    HANDLE hf = find_first(wc(pattern), &fd);
+                    if (hf != (HANDLE)-1) {
+                        std::vector<Frame> kids;
+                        bool ok = true;
+                        do {
+                            ustr nm = wz(fd.cFileName);
+                            if (nm == u"." || nm == u"..") continue;
+                            /* a host name Windows cannot have: as a Win32 path it is another file, or this folder again */
+                            if (nm.empty() || nm.back() == u'.' || nm.back() == u' ' || nm.find(u'\\') != ustr::npos) { ok = false; break; }
+                            bool is_dir = (fd.dwFileAttributes & 0x10) != 0;
+                            if (is_dir && (flags & ADN_DONT_DEL_SUBDIRS)) continue;
+                            if (!tt::try_vec_grow(kids, kids.size() + 1)) { ok = false; break; }
+                            kids.push_back({ join_path(path, nm), 0, false, false, false, {} });
+                        } while (find_next(hf, &fd));
+                        find_close(hf);
+                        if (!ok) return HR_E_FAIL;
+                        if (!kids.empty()) {
+                            size_t need = 0;
+                            if (!tt::checked_add(stack.size(), kids.size(), &need) || !tt::try_vec_grow(stack, need))
+                                return HR_E_OUTOFMEMORY;
+                            for (size_t i = kids.size(); i-- > 0;)
+                                stack.push_back(std::move(kids[i]));
+                        }
+                    }
+                }
+            } else {
+                stack.pop_back();
+                /* Try deleting first: a file symlink has no read-only bit of its own (share.cpp), so we never
+                 * touch its target's mode or attributes (review 590 L2, rev-601 L2-R). */
+                if (del_file(wc(path))) continue;
+                if (!(attr & 1) || (attr & 0x400u)) return HR_E_FAIL;
+                tt::U8 u8(wc(path));
+                char *u = u8.c_str() ? tt_win_to_unix(u8.c_str()) : nullptr;
+                struct stat st;
+                bool reg = u && !lstat(u, &st) && S_ISREG(st.st_mode);
+                free(u);
+                if (!reg) return HR_E_FAIL;
+                set_attr(wc(path), attr & ~1u);
+                if (del_file(wc(path))) continue;
+                set_attr(wc(path), attr);
+                return HR_E_FAIL;
             }
+        } else {
+            Frame cur = std::move(stack.back());
+            stack.pop_back();
+            if (cur.has_id) active.erase(cur.did);
+            if (cur.is_root && (flags & ADN_DONT_DEL_DIR)) continue;
+            if (cur.attr & 1) set_attr(wc(cur.path), 0x80 /* FILE_ATTRIBUTE_NORMAL */);
+            if (!rem_dir(wc(cur.path))) return HR_E_FAIL;
         }
-        if (is_root && (flags & ADN_DONT_DEL_DIR)) return HR_S_OK;
-        if (attr & 1) set_attr(wc(path), 0x80 /* FILE_ATTRIBUTE_NORMAL */);
-        return rem_dir(wc(path)) ? HR_S_OK : HR_E_FAIL;
-    } else {
-        /* Try deleting first: a file symlink has no read-only bit of its own (share.cpp), so we never
-         * touch its target's mode or attributes (review 590 L2, rev-601 L2-R). */
-        if (del_file(wc(path))) return HR_S_OK;
-        if (!(attr & 1) || (attr & 0x400u)) return HR_E_FAIL;
-        tt::U8 u8(wc(path));
-        char *u = u8.c_str() ? tt_win_to_unix(u8.c_str()) : nullptr;
-        struct stat st;
-        bool reg = u && !lstat(u, &st) && S_ISREG(st.st_mode);
-        free(u);
-        if (!reg) return HR_E_FAIL;
-        set_attr(wc(path), attr & ~1u);
-        if (del_file(wc(path))) return HR_S_OK;
-        set_attr(wc(path), attr);
-        return HR_E_FAIL;
     }
+    return HR_S_OK;
 }
 
 WINAPI LONG tt_DelNodeW(const WCHAR *path, DWORD flags)

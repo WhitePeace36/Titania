@@ -10,6 +10,7 @@
 #include "cli_internal.h"
 #include "util/try_alloc.h"
 #include "util/win_path.h"
+#include <set>
 #include <sys/stat.h>
 
 namespace cli {
@@ -55,32 +56,77 @@ bool apply(const Op &op, const ws &path, DWORD a)
     return false;
 }
 
-/* the names matching pat in dir (dir ends in a separator), and with /S in every subfolder; the count found */
-int walk(const Op &op, const ws &dir, const ws &pat, bool named, bool &failed, int depth = 0)
+bool dir_id(const ws &dir, std::pair<dev_t, ino_t> &id)
 {
-    if (depth > 64) return 0;
+    std::string u8 = to_u8(dir);
+    char *u = u8.empty() ? nullptr : tt_win_to_unix(u8.c_str());
+    if (!u) return false;
+    struct stat st;
+    bool ok = !lstat(u, &st) && S_ISDIR(st.st_mode);
+    free(u);
+    if (ok) id = { st.st_dev, st.st_ino };
+    return ok;
+}
+
+/* the names matching pat in dir (dir ends in a separator), and with /S in every subfolder; the count found */
+int walk(const Op &op, const ws &root_dir, const ws &pat, bool named, bool &failed)
+{
     int found = 0;
-    FindData fd;
-    HANDLE h = FindFirstFileW_()(W(dir + pat), &fd);
-    if (h != BAD) {
+    struct Frame { ws dir; bool expanded; bool has_id; std::pair<dev_t, ino_t> did; };
+    std::vector<Frame> stack;
+    std::set<std::pair<dev_t, ino_t>> active;
+    if (!tt::try_vec_grow(stack, 1)) { failed = true; return 0; }
+    stack.push_back({ root_dir, false, false, {} });
+    while (!stack.empty()) {
+        const size_t top = stack.size() - 1;
+        if (stack[top].expanded) {
+            if (stack[top].has_id) active.erase(stack[top].did);
+            stack.pop_back();
+            continue;
+        }
+        ws dir = stack[top].dir;
+        std::pair<dev_t, ino_t> did{};
+        if (dir_id(dir, did)) {
+            if (active.count(did)) { stack.pop_back(); continue; }
+            if (!tt::try_alloc_probe(sizeof(did) + 64u)) { failed = true; break; }
+            active.insert(did);
+            stack[top].has_id = true;
+            stack[top].did = did;
+        }
+        stack[top].expanded = true;
+        FindData fd;
+        HANDLE h = FindFirstFileW_()(W(dir + pat), &fd);
+        if (h != BAD) {
+            do {
+                ws n((const char16_t *)fd.name);
+                if (!tt_is_safe_win_child_name(n)) continue;
+                if (fd.attr & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) continue;
+                if ((fd.attr & 0x10) && !op.dirs && !named) continue;
+                found++;
+                if (!apply(op, dir + n, fd.attr)) failed = true;
+            } while (FindNextFileW_()(h, &fd));
+            FindClose_()(h);
+        }
+        if (!op.sub || (h = FindFirstFileW_()(W(dir + u"*"), &fd)) == BAD) continue;
+        std::vector<ws> subs;   /* closed before descending: no open search per level of a deep tree */
         do {
             ws n((const char16_t *)fd.name);
-            if (!tt_is_safe_win_child_name(n)) continue;
-            if (fd.attr & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) continue;
-            if ((fd.attr & 0x10) && !op.dirs && !named) continue;
-            found++;
-            if (!apply(op, dir + n, fd.attr)) failed = true;
+            if ((fd.attr & 0x10) && !(fd.attr & 0x400u) && tt_is_safe_win_child_name(n)) {
+                if (!tt::try_vec_grow(subs, subs.size() + 1)) { failed = true; break; }
+                subs.push_back(dir + n + u"\\");
+            }
         } while (FindNextFileW_()(h, &fd));
         FindClose_()(h);
+        size_t need = 0;
+        if (!subs.empty()) {
+            if (!tt::checked_add(stack.size(), subs.size(), &need) || !tt::try_vec_grow(stack, need)) {
+                failed = true;
+                break;
+            }
+            for (size_t i = subs.size(); i-- > 0;)
+                stack.push_back({ std::move(subs[i]), false, false, {} });
+        }
     }
-    if (!op.sub || depth >= 64 || (h = FindFirstFileW_()(W(dir + u"*"), &fd)) == BAD) return found;
-    std::vector<ws> subs;   /* closed before recursing: no open search per level of a deep tree */
-    do {
-        ws n((const char16_t *)fd.name);
-        if ((fd.attr & 0x10) && !(fd.attr & 0x400u) && tt_is_safe_win_child_name(n)) subs.push_back(dir + n + u"\\");
-    } while (FindNextFileW_()(h, &fd));
-    FindClose_()(h);
-    for (const ws &d : subs) found += walk(op, d, pat, named, failed, depth + 1);
     return found;
 }
 

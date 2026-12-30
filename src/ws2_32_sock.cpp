@@ -4075,22 +4075,28 @@ static inline __attribute__((always_inline)) int wsa_send_to(SOCKET h, WSABUF *b
     if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, ov, 0, true, (DWORD)k, 0, dbg_head, dbg_head_n);
     return wsa_ok(0);
 }
-/* Allow the 10-second tt_trace_budget refill after USED_UP (0x80000000) is set. */
-static bool wsa_send_trace_due(unsigned n)
+static __thread unsigned wsa_send_refill_probe;
+/* Once USED_UP (0x80000000) is set, avoid per-call clock_gettime; check the 10 s refill every 1024 sends. */
+static bool wsa_send_trace_due(bool already_tripped)
 {
+    const unsigned n = __atomic_load_n(&wsa_send_trace_n, __ATOMIC_RELAXED);
     if (!(n & 0x80000000u)) return n <= 200;
+    if (!already_tripped && (++wsa_send_refill_probe & 1023u) != 0) return false;
     timespec ts = {};
     clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
     return ((((unsigned)ts.tv_sec - n) & ~0x80000000u) >= 10);
 }
-static TT_COLD_FN int traced_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb, sref_fast *rf)
-{ return wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, wsa_send_trace_due(wsa_send_trace_n), rf); }
-static WINAPI __attribute__((noinline, cold)) int wsa_sendto_slow(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb, sref_fast *rf)
-{ return __builtin_expect(tt_debug >= 2, 0) ? traced_WSASendTo(h, bufs, n, sent, flags, to, tolen, ov, cb, rf) : wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, false, rf); }
+static TT_COLD_FN int traced_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb, sref_fast *rf, bool refill_due)
+{ return wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, wsa_send_trace_due(refill_due), rf); }
+static WINAPI __attribute__((noinline, cold)) int wsa_sendto_slow(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb, sref_fast *rf, bool refill_due = false)
+{ return __builtin_expect(tt_debug >= 2, 0) ? traced_WSASendTo(h, bufs, n, sent, flags, to, tolen, ov, cb, rf, refill_due) : wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, false, rf); }
 static WINAPI TT_NOSP int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
 {
 #if TT_64
-    if (__builtin_expect(tt_debug < 2 && ov == nullptr && n == 1 && bufs != nullptr && sent != nullptr && flags == 0, 1)) {
+    bool refill_due = false;
+    if (__builtin_expect(ov == nullptr && n == 1 && bufs != nullptr && sent != nullptr && flags == 0 &&
+                         (tt_debug < 2 || ((__atomic_load_n(&wsa_send_trace_n, __ATOMIC_RELAXED) & 0x80000000u) != 0 &&
+                                           !(refill_due = ((++wsa_send_refill_probe & 1023u) == 0)))), 1)) {
         sref_fast r;
         if (__builtin_expect(r.acquire(h), 1)) {
             uint32_t blen = 0;
@@ -4119,8 +4125,10 @@ static WINAPI TT_NOSP int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *s
             return wsa_sendto_slow(h, bufs, n, sent, flags, to, tolen, ov, cb, &r);
         }
     }
+    return wsa_sendto_slow(h, bufs, n, sent, flags, to, tolen, ov, cb, nullptr, refill_due);
+#else
+    return wsa_sendto_slow(h, bufs, n, sent, flags, to, tolen, ov, cb, nullptr, false);
 #endif
-    return wsa_sendto_slow(h, bufs, n, sent, flags, to, tolen, ov, cb, nullptr);
 }
 static WINAPI TT_NOSP int tt_WSASend(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, WSAOV *ov, void *cb)
 { return tt_WSASendTo(h, bufs, n, sent, flags, nullptr, 0, ov, cb); }
