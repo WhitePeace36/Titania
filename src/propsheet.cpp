@@ -26,6 +26,7 @@
 #include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -105,13 +106,13 @@ struct TCITEM_ { UINT mask; DWORD dwState, dwStateMask; void *pszText; int cchTe
 
 struct page {
     uint32_t magic = PAGE_MAGIC;
-    BYTE *psp_buf = nullptr;   /* the application's PROPSHEETPAGE, everything dwSize covers */
+    BYTE *psp_buf = nullptr;   /* the application's PROPSHEETPAGE, everything dwSize covers (guest heap < 2 GiB) */
     size_t psp_sz = 0;
     bool ansi = false;
-    std::string title_a;
+    char *title_a = nullptr;
     std::u16string title, header_title, header_sub;
     PROPSHEETPAGE_ *p() { return (PROPSHEETPAGE_ *)psp_buf; }
-    ~page() { tt::kill_magic(magic); free(psp_buf); }
+    ~page() { tt::kill_magic(magic); if (title_a) tt_heap_free(title_a); if (psp_buf) tt_heap_free(psp_buf); }
 };
 pthread_mutex_t g_pages_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<void *, std::shared_ptr<page>> g_pages;
@@ -343,7 +344,7 @@ std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
     if (!pg_b.p || !*pg_b.p) return nullptr;
     page *pg = pg_b.p->get();
     size_t alloc_sz = std::max<size_t>(sz, sizeof(PROPSHEETPAGE_));
-    pg->psp_buf = (BYTE *)calloc(1, alloc_sz);
+    pg->psp_buf = static_cast<BYTE *>(tt_heap_alloc(alloc_sz, true));
     if (!pg->psp_buf) return nullptr;
     pg->psp_sz = alloc_sz;
     pg->ansi = ansi;
@@ -353,10 +354,12 @@ std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
     if (p->dwFlags & PSP_USETITLE) {
         pg->title = res_string(p->hInstance, p->pszTitle, ansi);
         if (ansi && (ULONG_PTR)p->pszTitle >= 0x10000) {
-            size_t tlen = 0;
-            if (tt_safe_cstrnlen((const char *)p->pszTitle, 4096, &tlen)) {
-                pg->title_a.assign((const char *)p->pszTitle, tlen);
-                p->pszTitle = pg->title_a.c_str();
+            std::string tmp_a;
+            if (tt_peek_guest_astr((const char *)p->pszTitle, tmp_a)) {
+                pg->title_a = static_cast<char *>(tt_heap_alloc(tmp_a.size() + 1u, true));
+                if (!pg->title_a) return nullptr;
+                if (!tmp_a.empty()) memcpy(pg->title_a, tmp_a.data(), tmp_a.size());
+                p->pszTitle = pg->title_a;
             }
         }
     }
@@ -501,8 +504,11 @@ void set_text_in(HWND h, const void *lp, bool ansi) { BoxObj<std::u16string> t(t
 LRESULT page_notify(sheet *s, HWND page_hwnd, int code, LPARAM lp)
 {
     if (!page_hwnd) return 0;
-    PSHNOTIFY_ psn = {}; psn.hdr.hwndFrom = s->hwnd; psn.hdr.idFrom = 0; psn.hdr.code = (UINT)code; psn.lParam = lp;
-    return send(page_hwnd, 0x004E, 0, (LPARAM)&psn);
+    tt::GuestScratch<PSHNOTIFY_> psn;
+    if (!psn) return 0;
+    tt::UnwindUndo psn_u(psn.heap ? (void *)psn.get() : nullptr, tt_heap_free);
+    psn->hdr.hwndFrom = s->hwnd; psn->hdr.idFrom = 0; psn->hdr.code = (UINT)code; psn->lParam = lp;
+    return send(page_hwnd, 0x004E, 0, (LPARAM)psn.get());
 }
 void map_dlg(HWND dlg, RECT *r) { UI("user32", MapDialogRect, BOOL (WINAPI *)(HWND, RECT *)); MapDialogRect_(dlg, r); }
 
@@ -878,8 +884,20 @@ void add_tab(sheet *s, int at)
     BoxObj<std::u16string> t(pg->title);
     if (!t.p) return;
     if (t.p->empty()) { size_t lim = MAX_TEMPLATE_BYTES_; const BYTE *tp = page_template(pg, &lim); if (tp) *t.p = template_caption(tp, lim); }
-    TCITEM_ ti = {}; ti.mask = 1 /* TCIF_TEXT */; ti.pszText = (void *)t.p->c_str();
-    send(s->tab, 0x133E /* TCM_INSERTITEMW */, (WPARAM)at, (LPARAM)&ti);
+    size_t wbytes = 0;
+    if (!tt::checked_mul(t.p->size() + 1u, sizeof(WCHAR), &wbytes)) return;
+    WCHAR *wtxt = static_cast<WCHAR *>(tt_heap_alloc(wbytes, true));
+    if (!wtxt) return;
+    tt::UnwindUndo wtxt_u(wtxt, tt_heap_free);
+    if (!t.p->empty()) memcpy(wtxt, t.p->data(), t.p->size() * sizeof(WCHAR));
+    tt::GuestScratch<TCITEM_> ti;
+    if (ti) {
+        tt::UnwindUndo ti_u(ti.heap ? (void *)ti.get() : nullptr, tt_heap_free);
+        ti->mask = 1 /* TCIF_TEXT */; ti->pszText = wtxt;
+        send(s->tab, 0x133E /* TCM_INSERTITEMW */, (WPARAM)at, (LPARAM)ti.get());
+    }
+    wtxt_u.end();
+    tt_heap_free(wtxt);
 }
 void remove_page(sheet *s, int i)
 {
@@ -913,13 +931,16 @@ void layout(sheet *s)
     RECT bs = { 0, 0, 50, 14 }; map_dlg(s->hwnd, &bs);
     int mx = m.right, my = m.bottom, bw = bs.right, bh = bs.bottom, cw, ch;
     if (!s->wizard) {
-        RECT tr = { 0, 0, ps.cx, ps.cy };
-        send(s->tab, 0x1328 /* TCM_ADJUSTRECT */, TRUE, (LPARAM)&tr);
-        int tw = tr.right - tr.left, th = tr.bottom - tr.top;
+        tt::GuestScratch<RECT> tr;
+        if (!tr) return;
+        tt::UnwindUndo tr_u(tr.heap ? (void *)tr.get() : nullptr, tt_heap_free);
+        *tr.get() = { 0, 0, ps.cx, ps.cy };
+        send(s->tab, 0x1328 /* TCM_ADJUSTRECT */, TRUE, (LPARAM)tr.get());
+        int tw = tr->right - tr->left, th = tr->bottom - tr->top;
         set_window_pos(s->tab, nullptr, mx, my, tw, th, 0x0014);
-        RECT disp = { 0, 0, tw, th };
-        send(s->tab, 0x1328, FALSE, (LPARAM)&disp);
-        s->page_rect = { mx + disp.left, my + disp.top, mx + disp.left + ps.cx, my + disp.top + ps.cy };
+        *tr.get() = { 0, 0, tw, th };
+        send(s->tab, 0x1328, FALSE, (LPARAM)tr.get());
+        s->page_rect = { mx + tr->left, my + tr->top, mx + tr->left + ps.cx, my + tr->top + ps.cy };
         cw = mx + tw + mx;
         int by = my + th + my;
         ch = by + bh + my;

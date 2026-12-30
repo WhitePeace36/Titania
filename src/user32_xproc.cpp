@@ -82,6 +82,7 @@ static_assert(sizeof(xm_wpos) == 28, "one layout for 32- and 64-bit processes");
 static void wpos_out(const WINDOWPOS *p, xm_wpos *o) { *o = { (uint32_t)(uintptr_t)p->hwnd, (uint32_t)(uintptr_t)p->hwndInsertAfter, p->x, p->y, p->cx, p->cy, p->flags }; }
 static void wpos_in(const xm_wpos *o, WINDOWPOS *p)
 {
+    memset(p, 0, sizeof *p);
     p->hwnd = (HWND)(uintptr_t)o->hwnd; p->hwndInsertAfter = (HWND)(intptr_t)(int32_t)o->after;   /* HWND_TOPMOST etc. are negative */
     p->x = o->x; p->y = o->y; p->cx = o->cx; p->cy = o->cy; p->flags = o->flags;
 }
@@ -528,7 +529,7 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
     case MK_EMLINE: r = text_back(txt, nt, (void *)lp, (int)req.arg[0], ansi, false); break;
     case MK_WINDOWPOS:
         if (out.size() == sizeof(xm_wpos)) {
-            WINDOWPOS wp_out;
+            WINDOWPOS wp_out = {};
             wpos_in((const xm_wpos *)out.data(), &wp_out);
             if (!tt_poke_copy((void *)lp, &wp_out, sizeof wp_out)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         }
@@ -551,7 +552,7 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
             }
             if (!tt_poke_copy((void *)lp, out.data(), 48u)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
             if (ncp.lppos_) {
-                WINDOWPOS wp_out;
+                WINDOWPOS wp_out = {};
                 wpos_in((const xm_wpos *)(out.data() + 48), &wp_out);
                 if (!tt_poke_copy((void *)ncp.lppos_, &wp_out, sizeof wp_out)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
             }

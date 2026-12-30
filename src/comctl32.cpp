@@ -137,8 +137,33 @@ struct pager_state : tt::ctl_base {
     COLORREF bk = 0xFFFFFFFFu;
     int border = 0, pos = 0, btn_size = 12;
     bool forward_mouse = false, parent_unicode = true;
-    std::vector<WCHAR> ret_buf;
+    WCHAR *ret_buf = nullptr;
+    size_t ret_cap = 0;
+    ~pager_state() { if (ret_buf) tt_heap_free(ret_buf); }
+    WCHAR *set_ret(const std::vector<WCHAR> &v)
+    {
+        size_t n = v.empty() ? 1u : v.size();
+        if (n > ret_cap || !ret_buf) {
+            size_t bytes = 0;
+            if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return nullptr;
+            WCHAR *p = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+            if (!p) return nullptr;
+            if (ret_buf) tt_heap_free(ret_buf);
+            ret_buf = p;
+            ret_cap = n;
+        }
+        if (v.empty()) ret_buf[0] = 0;
+        else memcpy(ret_buf, v.data(), v.size() * sizeof(WCHAR));
+        return ret_buf;
+    }
 };
+char *pager_guest_dup_a(const std::string &s, size_t min_cap = 1)
+{
+    size_t n = std::max<size_t>(s.size() + 1u, min_cap);
+    char *p = static_cast<char *>(tt_heap_alloc(n, true));
+    if (p && !s.empty()) memcpy(p, s.data(), s.size());
+    return p;
+}
 struct PNMHDR_ { HWND hwndFrom; UINT_PTR idFrom; UINT code; };
 struct PNMCALCSIZE_ { PNMHDR_ hdr; DWORD dwFlag; int iWidth, iHeight; };
 constexpr uint32_t PNF_CONV_SEND = 1u, PNF_CONV_RECV = 2u, PNF_ZERO_SEND = 4u, PNF_EMPTY_IF_NULL = 8u, PNF_NULL_NO_MASK = 16u;
@@ -263,11 +288,12 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         auto wr_ptr = [](void *p, void *v) { memcpy(p, &v, sizeof v); };
         auto rd_cap = [](const uint8_t *p) -> int { if (!p) return 0; int v = (int)tt_rd32_le(p); return v > 0 ? std::min(v, 65536) : 0; };
         struct Pnf1Undo {
-            std::vector<char> abuf;
-            std::string abuf2;
+            char *abuf = nullptr, *abuf2 = nullptr;
+            size_t abuf_sz = 0;
             uint8_t *ptxt_raw = nullptr, *ptxt2_raw = nullptr;
             WCHAR *orig_w = nullptr, *orig_w2 = nullptr;
             bool replaced = false, replaced2 = false;
+            ~Pnf1Undo() { if (abuf) tt_heap_free(abuf); if (abuf2) tt_heap_free(abuf2); }
             static void unwind(void *p) {
                 auto *u = static_cast<Pnf1Undo *>(p);
                 if (u->replaced2 && u->ptxt2_raw) (void)tt_poke_copy(u->ptxt2_raw, &u->orig_w2, sizeof u->orig_w2);
@@ -286,36 +312,45 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
             if (d.flags & PNF_NULL_NO_MASK) wr_ptr(ptxt_raw, nullptr);
         } else if (u->orig_w || (d.flags & PNF_EMPTY_IF_NULL)) {
             if (d.flags & PNF_ZERO_SEND) {
-                u->abuf.assign((size_t)std::max(cap, 1), 0);
-                wr_ptr(ptxt_raw, u->abuf.data());
-                u->replaced = true;
+                u->abuf_sz = (size_t)std::max(cap, 1);
+                u->abuf = static_cast<char *>(tt_heap_alloc(u->abuf_sz, true));
+                if (u->abuf) {
+                    wr_ptr(ptxt_raw, u->abuf);
+                    u->replaced = true;
+                }
             } else if (d.flags & PNF_CONV_SEND) {
                 std::string a = u->orig_w ? pager_w2a(u->orig_w) : std::string();
-                u->abuf.assign(std::max<size_t>(a.size() + 1, (size_t)std::max(cap, 1)), 0);
-                if (!a.empty()) memcpy(u->abuf.data(), a.data(), a.size());
-                wr_ptr(ptxt_raw, u->abuf.data());
-                u->replaced = true;
-            } else if (d.flags & PNF_CONV_RECV) {
-                u->abuf.assign((size_t)std::max(cap, 1) + 1, 0);   /* the last byte stays 0: a parent may fill all of cap */
-                if (u->orig_w) {
-                    size_t wn = 0;
-                    if (tt_safe_wcsnlen(u->orig_w, (size_t)std::max(cap, 256), &wn)) {
-                        size_t nb = std::min((wn + 1) * sizeof(WCHAR), u->abuf.size() - 1);
-                        if (!tt_probe_peek_copy(u->abuf.data(), u->orig_w, nb))
-                            memset(u->abuf.data(), 0, nb);
-                    }
+                u->abuf = pager_guest_dup_a(a, (size_t)std::max(cap, 1));
+                if (u->abuf) {
+                    wr_ptr(ptxt_raw, u->abuf);
+                    u->replaced = true;
                 }
-                wr_ptr(ptxt_raw, u->abuf.data());
-                u->replaced = true;
+            } else if (d.flags & PNF_CONV_RECV) {
+                u->abuf_sz = (size_t)std::max(cap, 1) + 1u;   /* the last byte stays 0: a parent may fill all of cap */
+                u->abuf = static_cast<char *>(tt_heap_alloc(u->abuf_sz, true));
+                if (u->abuf) {
+                    if (u->orig_w) {
+                        size_t wn = 0;
+                        if (tt_safe_wcsnlen(u->orig_w, (size_t)std::max(cap, 256), &wn)) {
+                            size_t nb = std::min((wn + 1) * sizeof(WCHAR), u->abuf_sz - 1u);
+                            if (!tt_probe_peek_copy(u->abuf, u->orig_w, nb))
+                                memset(u->abuf, 0, nb);
+                        }
+                    }
+                    wr_ptr(ptxt_raw, u->abuf);
+                    u->replaced = true;
+                }
             }
         }
 
         u->ptxt2_raw = txt2_off >= 0 ? (base + txt2_off) : nullptr;
         u->orig_w2 = u->ptxt2_raw ? (WCHAR *)rd_ptr(u->ptxt2_raw) : nullptr;
         if (u->ptxt2_raw && u->orig_w2 && (mask2_off < 0 || (tt_rd32_le(base + mask2_off) & d.req_mask))) {
-            u->abuf2 = pager_w2a(u->orig_w2);
-            wr_ptr(u->ptxt2_raw, (void *)u->abuf2.c_str());
-            u->replaced2 = true;
+            u->abuf2 = pager_guest_dup_a(pager_w2a(u->orig_w2));
+            if (u->abuf2) {
+                wr_ptr(u->ptxt2_raw, u->abuf2);
+                u->replaced2 = true;
+            }
         }
 
         hdr->code = d.code_a;
@@ -343,7 +378,11 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         size_t off = (code == (UINT)-809) ? (is64 ? 28u : 16u) : (is64 ? 32u : 20u);
         size_t wsz = (code == (UINT)-809) ? (is64 ? 552u : 536u) : (is64 ? 560u : 544u);
         if (!tt_mem_readable(hdr, wsz)) return 0;
-        alignas(8) uint8_t tmp[304] = {};
+        struct PagerTmp304 { alignas(8) uint8_t b[304]; };
+        tt::GuestScratch<PagerTmp304> tmp_s;
+        if (!tmp_s) return 0;
+        tt::UnwindUndo tmp_u(tmp_s.heap ? (void *)tmp_s.get() : nullptr, tt_heap_free);
+        uint8_t *tmp = tmp_s->b;
         memcpy(tmp, hdr, off);
         ((PNMHDR_ *)tmp)->code = (code == (UINT)-809) ? (UINT)-808 : (UINT)-805;
         {
@@ -365,9 +404,10 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         auto rd_ptr = [](const void *p) { void *v; memcpy(&v, p, sizeof v); return v; };
         auto wr_ptr = [](void *p, const void *v) { memcpy(p, &v, sizeof v); };
         struct DtnUndo {
-            std::string fmt_a;
+            char *fmt_a = nullptr;
             uint8_t *pfmt = nullptr;
             const WCHAR *orig_fmt = nullptr;
+            ~DtnUndo() { if (fmt_a) tt_heap_free(fmt_a); }
             static void unwind(void *p) {
                 auto *u = static_cast<DtnUndo *>(p);
                 if (u->orig_fmt && u->pfmt) (void)tt_poke_copy(u->pfmt, &u->orig_fmt, sizeof u->orig_fmt);
@@ -379,7 +419,10 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         tt::UnwindUndo undo(u, DtnUndo::unwind);
         u->pfmt = base + fmt_off;
         u->orig_fmt = (const WCHAR *)rd_ptr(u->pfmt);
-        if (u->orig_fmt) { u->fmt_a = pager_w2a(u->orig_fmt); wr_ptr(u->pfmt, u->fmt_a.c_str()); }
+        if (u->orig_fmt) {
+            u->fmt_a = pager_guest_dup_a(pager_w2a(u->orig_fmt));
+            if (u->fmt_a) wr_ptr(u->pfmt, u->fmt_a);
+        }
         char *sz_a = (char *)(base + sz_off);
         wr_ptr(base + disp_off, sz_a);
         hdr->code = (UINT)-756;
@@ -394,9 +437,9 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
                 pager_copy_w_trunc((WCHAR *)sz_a, 64, wv);
                 (void)tt_poke_copy(base + disp_off, &sz_a, sizeof sz_a);
             } else if (ret_p && alive()) {
-                ps->ret_buf = pager_a2w(ret_p);
-                WCHAR *rp = ps->ret_buf.data();
-                (void)tt_poke_copy(base + disp_off, &rp, sizeof rp);
+                auto wv = pager_a2w(ret_p);
+                if (WCHAR *rp = ps->set_ret(wv))
+                    (void)tt_poke_copy(base + disp_off, &rp, sizeof rp);
             }
         }
         return res;
@@ -411,9 +454,10 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         uint8_t *pitem = nullptr;
         memcpy(&pitem, (uint8_t *)hdr + pitem_off, sizeof pitem);
         struct HdnUndo {
-            std::string atxt, aftxt;
+            char *atxt = nullptr, *aftxt = nullptr;
             uint8_t *ptxt = nullptr, *pfilt = nullptr;
             WCHAR *orig_txt = nullptr, *orig_ftxt = nullptr;
+            ~HdnUndo() { if (atxt) tt_heap_free(atxt); if (aftxt) tt_heap_free(aftxt); }
             static void unwind(void *p) {
                 auto *u = static_cast<HdnUndo *>(p);
                 if (u->orig_txt && u->ptxt) (void)tt_poke_copy(u->ptxt, &u->orig_txt, sizeof u->orig_txt);
@@ -431,9 +475,8 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
             if ((mask & 2u /* HDI_TEXT */) && txt_p) {
                 u->ptxt = pitem + txt_off;
                 u->orig_txt = txt_p;
-                u->atxt = pager_w2a(u->orig_txt);
-                char *ad = u->atxt.data();
-                memcpy(u->ptxt, &ad, sizeof ad);
+                u->atxt = pager_guest_dup_a(pager_w2a(u->orig_txt));
+                if (u->atxt) memcpy(u->ptxt, &u->atxt, sizeof u->atxt);
             }
             if ((mask & 0x100u /* HDI_FILTER */) && tt_mem_writable(pitem, hdi_flt_sz) &&
                 ((tt_rd32_le(pitem + type_off) & 0x8003u) == 0)) {
@@ -443,9 +486,8 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
                     memcpy(&ft_p, u->pfilt, sizeof ft_p);
                     if (ft_p) {
                         u->orig_ftxt = ft_p;
-                        u->aftxt = pager_w2a(u->orig_ftxt);
-                        char *afd = u->aftxt.data();
-                        memcpy(u->pfilt, &afd, sizeof afd);
+                        u->aftxt = pager_guest_dup_a(pager_w2a(u->orig_ftxt));
+                        if (u->aftxt) memcpy(u->pfilt, &u->aftxt, sizeof u->aftxt);
                     }
                 }
             }
@@ -466,7 +508,11 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         size_t hi_w = is64 ? 192u : 176u, hi_a = is64 ? 112u : 96u;
         if (!tt_mem_writable(hdr, wsz)) return 0;
         uint8_t *wb = (uint8_t *)hdr;
-        alignas(8) uint8_t ab[144] = {};
+        struct PagerTmp144 { alignas(8) uint8_t b[144]; };
+        tt::GuestScratch<PagerTmp144> ab_s;
+        if (!ab_s) return 0;
+        tt::UnwindUndo ab_u(ab_s.heap ? (void *)ab_s.get() : nullptr, tt_heap_free);
+        uint8_t *ab = ab_s->b;
         memcpy(ab, wb, lp_off);
         ((PNMHDR_ *)ab)->code = (UINT)-520;
         *(char **)(ab + lp_off) = (char *)(ab + sz_off);
@@ -488,9 +534,12 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
             (void)tt_poke_copy(wb + lp_off, &wp_out, sizeof wp_out);
         } else if (alive()) {
             const char *src = (ret_lp && ret_lp != asz_ptr) ? ret_lp : asz_ptr;
-            ps->ret_buf = pager_a2w(src ? src : "");
-            pager_copy_w_trunc(wsz_ptr, 80, ps->ret_buf);
-            WCHAR *wp_out = (ps->ret_buf.size() > 80) ? ps->ret_buf.data() : wsz_ptr;
+            auto wv = pager_a2w(src ? src : "");
+            pager_copy_w_trunc(wsz_ptr, 80, wv);
+            WCHAR *wp_out = wsz_ptr;
+            if (wv.size() > 80) {
+                if (WCHAR *rp = ps->set_ret(wv)) wp_out = rp;
+            }
             (void)tt_poke_copy(wb + lp_off, &wp_out, sizeof wp_out);
         }
         return res;
@@ -562,13 +611,16 @@ static LRESULT WINAPI pager_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (ps && wp && pGp && pSm) {
             HWND par = pGp(h);
             if (par) {
-                PNMCALCSIZE_ nm = {};
-                nm.hdr.hwndFrom = h;
-                nm.hdr.idFrom = (UINT_PTR)(pGwlp ? pGwlp(h, -12 /* GWLP_ID */) : 0);
-                nm.hdr.code = (UINT)-902; /* PGN_CALCSIZE */
-                DWORD style = pGwlp ? (DWORD)pGwlp(h, -16 /* GWL_STYLE */) : 0;
-                nm.dwFlag = (style & 1u /* PGS_HORZ */) ? 1u /* PGF_CALCWIDTH */ : 2u /* PGF_CALCHEIGHT */;
-                pSm(par, 0x004E, nm.hdr.idFrom, (LPARAM)&nm);
+                tt::GuestScratch<PNMCALCSIZE_> nm;
+                if (nm) {
+                    tt::UnwindUndo nm_u(nm.heap ? (void *)nm.get() : nullptr, tt_heap_free);
+                    nm->hdr.hwndFrom = h;
+                    nm->hdr.idFrom = (UINT_PTR)(pGwlp ? pGwlp(h, -12 /* GWLP_ID */) : 0);
+                    nm->hdr.code = (UINT)-902; /* PGN_CALCSIZE */
+                    DWORD style = pGwlp ? (DWORD)pGwlp(h, -16 /* GWL_STYLE */) : 0;
+                    nm->dwFlag = (style & 1u /* PGS_HORZ */) ? 1u /* PGF_CALCWIDTH */ : 2u /* PGF_CALCHEIGHT */;
+                    pSm(par, 0x004E, nm->hdr.idFrom, (LPARAM)nm.get());
+                }
                 if (!ref.alive()) return 0;
             }
         }

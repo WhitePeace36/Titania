@@ -944,7 +944,24 @@ template <class T> struct StatePin {
     StatePin &operator=(const StatePin &) = delete;
 };
 
-static comdlg_shell::MinShellBrowser_cd g_min_shell_browser;
+static comdlg_shell::MinShellBrowser_cd *g_min_shell_browser = nullptr;
+static pthread_mutex_t g_min_shell_browser_mu = PTHREAD_MUTEX_INITIALIZER;
+static comdlg_shell::MinShellBrowser_cd *min_shell_browser_get()
+{
+    auto *p = __atomic_load_n(&g_min_shell_browser, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(p != nullptr, 1)) return p;
+    tt::ScopedLock l(g_min_shell_browser_mu);
+    p = g_min_shell_browser;
+    if (!p) {
+        void *mem = tt_heap_alloc(sizeof(comdlg_shell::MinShellBrowser_cd), false);
+        if (mem) {
+            p = new (mem) comdlg_shell::MinShellBrowser_cd();
+            __atomic_store_n(&g_min_shell_browser, p, __ATOMIC_RELEASE);
+        }
+    }
+    return p;
+}
+struct OfnNotifyCd { HWND from; UINT_PTR id; UINT code; OFN *lpOFN; void *pszFiles; };
 
 static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -993,7 +1010,7 @@ static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             }
             return 0;
         }
-        if (msg == 0x0400 + 7 /* WM_GETISHELLBROWSER */) return (LRESULT)&g_min_shell_browser;
+        if (msg == 0x0400 + 7 /* WM_GETISHELLBROWSER */) return (LRESULT)min_shell_browser_get();
         if (msg == 0x0400 + 102 /* CDM_GETFOLDERPATH */) {
             if (st->wide) {
                 size_t need = st->folder.size() + 1;
@@ -1039,8 +1056,12 @@ static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
                 if (st->child && st->ofn) {
                     auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", st->wide ? "SendMessageW" : "SendMessageA");
                     if (sm) {
-                        struct { HWND from; UINT_PTR id; UINT code; OFN *lpOFN; void *pszFiles; } ofn_nm = { hwnd, 0, (UINT)-606 /* CDN_FILEOK */, st->ofn, nullptr };
-                        if (sm(st->child, 0x004E /* WM_NOTIFY */, 0, (LPARAM)&ofn_nm)) refused = true;
+                        tt::GuestScratch<OfnNotifyCd> ofn_nm;
+                        if (ofn_nm) {
+                            tt::UnwindUndo ofn_nm_u(ofn_nm.heap ? (void *)ofn_nm.get() : nullptr, tt_heap_free);
+                            *ofn_nm.get() = { hwnd, 0, (UINT)-606 /* CDN_FILEOK */, st->ofn, nullptr };
+                            if (sm(st->child, 0x004E /* WM_NOTIFY */, 0, (LPARAM)ofn_nm.get())) refused = true;
+                        }
                         if (!refused && st->msg_fileok && sm(st->child, st->msg_fileok, 0, (LPARAM)st->ofn)) refused = true;
                     }
                 }
@@ -1305,10 +1326,14 @@ BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, b
     }
     st->child = child;
     if (child) {
-        struct { HWND from; UINT_PTR id; UINT code; OFN *lpOFN; void *pszFiles; } nm = { w, 0, (UINT)-601 /* CDN_INITDONE */, o, nullptr };
-        sm(child, 0x004E /* WM_NOTIFY */, 0, (LPARAM)&nm);
-        nm.code = (UINT)-603 /* CDN_FOLDERCHANGE */;
-        if (!st->done) sm(child, 0x004E /* WM_NOTIFY */, 0, (LPARAM)&nm);
+        tt::GuestScratch<OfnNotifyCd> nm;
+        if (nm) {
+            tt::UnwindUndo nm_u(nm.heap ? (void *)nm.get() : nullptr, tt_heap_free);
+            *nm.get() = { w, 0, (UINT)-601 /* CDN_INITDONE */, o, nullptr };
+            sm(child, 0x004E /* WM_NOTIFY */, 0, (LPARAM)nm.get());
+            nm->code = (UINT)-603 /* CDN_FOLDERCHANGE */;
+            if (!st->done) sm(child, 0x004E /* WM_NOTIFY */, 0, (LPARAM)nm.get());
+        }
     }
     if (!st->done && (snap.Flags & OFN_ENABLESIZING)) {
         uint64_t packed = __atomic_load_n(&g_ofn_saved_delta, __ATOMIC_RELAXED);

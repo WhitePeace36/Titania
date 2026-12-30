@@ -890,6 +890,63 @@ static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out,
     if (len) *len = n;   /* characters for strings, bytes for binary values */
     return TRUE;
 }
+struct VerTlsA {
+    char *slots[8];
+    size_t caps[8];
+    unsigned idx;
+    bool armed;
+};
+static thread_local VerTlsA g_tls_ver_a = {};
+static pthread_once_t g_ver_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_ver_tls_key;
+static bool g_ver_tls_key_ok = false;
+
+static void ver_tls_dtor(void *arg)
+{
+    auto *t = static_cast<VerTlsA *>(arg);
+    for (size_t i = 0; i < 8; i++) {
+        if (t->slots[i]) { tt_heap_free(t->slots[i]); t->slots[i] = nullptr; }
+        t->caps[i] = 0;
+    }
+    t->armed = false;
+}
+static void ver_tls_key_init(void)
+{
+    g_ver_tls_key_ok = (pthread_key_create(&g_ver_tls_key, ver_tls_dtor) == 0);
+}
+static char *ver_tls_alloc(size_t need)
+{
+    if (!g_tls_ver_a.armed) {
+        pthread_once(&g_ver_tls_once, ver_tls_key_init);
+        if (g_ver_tls_key_ok && pthread_setspecific(g_ver_tls_key, &g_tls_ver_a) == 0)
+            g_tls_ver_a.armed = true;
+    }
+    unsigned i = g_tls_ver_a.idx++ & 7u;
+    if (!g_tls_ver_a.slots[i] || g_tls_ver_a.caps[i] < need) {
+        char *p = static_cast<char *>(tt_heap_alloc(need ? need : 1u, false));
+        if (!p) return nullptr;
+        if (g_tls_ver_a.slots[i]) tt_heap_free(g_tls_ver_a.slots[i]);
+        g_tls_ver_a.slots[i] = p;
+        g_tls_ver_a.caps[i] = need ? need : 1u;
+    }
+    return g_tls_ver_a.slots[i];
+}
+
+static const char *ver_empty_str_a(void)
+{
+    static char *p = nullptr;
+    char *cur = __atomic_load_n(&p, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    char *buf = static_cast<char *>(tt_heap_alloc(1, true));
+    if (!buf) return nullptr;
+    char *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&p, &expected, buf, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(buf);
+        return expected;
+    }
+    return buf;
+}
+
 static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, UINT *len)
 {
     size_t slen = 0;
@@ -932,8 +989,13 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
     tt_set_last_error(0);   /* Windows 26100 clears LastError on success (oracle p13.res.ver.query_*) */
     if (!text) { *out = (void *)v; if (len) *len = n; return TRUE; }
     if (!n) {
-        static const char empty_str[1] = "";
-        *out = (void *)empty_str;
+        const char *empty = ver_empty_str_a();
+        if (!empty) {
+            if (len) *len = 0;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        *out = (void *)empty;
         if (len) *len = 0;
         return TRUE;
     }
@@ -982,21 +1044,20 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
             }
         }
     }
-    /* Forged/synthetic/truncated VS_VERSIONINFO without an FE2X scratch tail: convert into a thread-local slot. */
-    static thread_local std::string tls_ver_a[8];
-    static thread_local unsigned tls_ver_idx = 0;
-    std::string &slot = tls_ver_a[tls_ver_idx++ & 7u];
-    slot.clear();
-    if (!wtmp.empty()) {
-        int need = tt_utf16_to_acp(wtmp.data(), (int)wtmp.size(), nullptr, 0);
-        if (need > 0) {
-            slot.resize((size_t)need);
-            int got = tt_utf16_to_acp(wtmp.data(), (int)wtmp.size(), slot.data(), need);
-            if (got >= 0) slot.resize((size_t)got); else slot.clear();
-        }
+    /* Forged/synthetic/truncated VS_VERSIONINFO without an FE2X scratch tail: convert into a <2 GiB guest-heap TLS slot. */
+    int need = wtmp.empty() ? 0 : tt_utf16_to_acp(wtmp.data(), (int)wtmp.size(), nullptr, 0);
+    if (need < 0) need = 0;
+    char *dst = ver_tls_alloc((size_t)need + 1u);
+    if (!dst) {
+        if (len) *len = 0;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
-    *out = (void *)slot.c_str();
-    if (len) *len = (UINT)slot.size() + 1;
+    int got = (need > 0) ? tt_utf16_to_acp(wtmp.data(), (int)wtmp.size(), dst, need) : 0;
+    if (got < 0) got = 0;
+    dst[got] = '\0';
+    *out = dst;
+    if (len) *len = (UINT)got + 1u;
     return TRUE;
 }
 

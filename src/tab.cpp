@@ -91,13 +91,26 @@ int default_tab_h(tabctl *t)
 }
 LRESULT tc_notify(tabctl *t, int code)
 {
-    NMHDR_ nm = {};
-    nm.hwndFrom = t->hwnd; nm.idFrom = id_of(t->hwnd); nm.code = (UINT)code;
     /* TCN_SELCHANGING/TCN_SELCHANGE go to GetParent (WS_CHILD parent only); other notifications use cs->hwndParent. */
     HWND p = (code == TCN_SELCHANGING || code == TCN_SELCHANGE) ? parent_of(t->hwnd) : (t->notify ? t->notify : notify_target(t->hwnd));
-    return p ? send(p, 0x004E /* WM_NOTIFY */, nm.idFrom, (LPARAM)&nm) : 0;
+    if (!p) return 0;
+    tt::GuestScratch<NMHDR_> nm;
+    if (!nm) return 0;
+    tt::UnwindUndo nm_u(nm.heap ? (void *)nm.get() : nullptr, tt_heap_free);
+    nm->hwndFrom = t->hwnd; nm->idFrom = id_of(t->hwnd); nm->code = (UINT)code;
+    return send(p, 0x004E /* WM_NOTIFY */, nm->idFrom, (LPARAM)nm.get());
 }
 void redraw(tabctl *t) { if (t->redraw) invalidate(t->hwnd); }
+
+void tip_relay(tabctl *t, HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (!t->tips) return;
+    tt::GuestScratch<MSG> msg;
+    if (!msg) return;
+    tt::UnwindUndo msg_u(msg.heap ? (void *)msg.get() : nullptr, tt_heap_free);
+    msg->hwnd = h; msg->message = m; msg->wParam = wp; msg->lParam = lp;
+    send(t->tips, 0x0400 + 7, 0, (LPARAM)msg.get());
+}
 
 void tip_sync(tabctl *t)
 {
@@ -105,9 +118,12 @@ void tip_sync(tabctl *t)
     UI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
     int have = (int)send(t->tips, 0x0400 + 13 /* TTM_GETTOOLCOUNT */, 0, 0);
     if (t->dead) return;
-    TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = t->hwnd; ti.lpszText = LPSTR_TEXTCALLBACK_;
-    for (int i = have; i < (int)t->items.size(); i++) { ti.uId = (UINT_PTR)i; send(t->tips, 0x0400 + 50, 0, (LPARAM)&ti); if (t->dead) return; }
-    for (int i = have - 1; i >= (int)t->items.size(); i--) { ti.uId = (UINT_PTR)i; send(t->tips, 0x0400 + 51, 0, (LPARAM)&ti); if (t->dead) return; }
+    tt::GuestScratch<TTTOOLINFOW_> ti;
+    if (!ti) return;
+    tt::UnwindUndo ti_u(ti.heap ? (void *)ti.get() : nullptr, tt_heap_free);
+    ti->cbSize = sizeof(TTTOOLINFOW_); ti->hwnd = t->hwnd; ti->lpszText = LPSTR_TEXTCALLBACK_;
+    for (int i = have; i < (int)t->items.size(); i++) { ti->uId = (UINT_PTR)i; send(t->tips, 0x0400 + 50, 0, (LPARAM)ti.get()); if (t->dead) return; }
+    for (int i = have - 1; i >= (int)t->items.size(); i--) { ti->uId = (UINT_PTR)i; send(t->tips, 0x0400 + 51, 0, (LPARAM)ti.get()); if (t->dead) return; }
 }
 
 /* place the tabs: widths along rows (rect.top holds the row until item_rect) */
@@ -224,10 +240,17 @@ void set_bounds(tabctl *t)
             if (t->dead) return;
         }
     } else if (t->updown) { ShowWindow_(t->updown, 0); if (t->dead) return; }
-    for (size_t i = 0; i < t->items.size(); i++) if (t->tips) {
-        TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = t->hwnd; ti.uId = i; ti.rect = item_rect(t, (int)i);
-        send(t->tips, 0x0400 + 52, 0, (LPARAM)&ti);
-        if (t->dead) return;
+    if (t->tips && !t->items.empty()) {
+        tt::GuestScratch<TTTOOLINFOW_> ti;
+        if (ti) {
+            tt::UnwindUndo ti_u(ti.heap ? (void *)ti.get() : nullptr, tt_heap_free);
+            for (size_t i = 0; i < t->items.size(); i++) {
+                *ti.get() = {};
+                ti->cbSize = sizeof(TTTOOLINFOW_); ti->hwnd = t->hwnd; ti->uId = i; ti->rect = item_rect(t, (int)i);
+                send(t->tips, 0x0400 + 52, 0, (LPARAM)ti.get());
+                if (t->dead) return;
+            }
+        }
     }
 }
 
@@ -325,27 +348,35 @@ void paint_tab(tabctl *t, HDC dc, int i)
         }
     }
     if (st & TCS_OWNERDRAWFIXED) {
-        DRAWITEMSTRUCT_ di = {};
-        di.CtlType = 101 /* ODT_TAB */; di.CtlID = id_of(t->hwnd); di.itemID = (UINT)i; di.itemAction = 1 /* ODA_DRAWENTIRE */;
-        di.itemState = selected ? 1 /* ODS_SELECTED */ : 0; di.hwndItem = t->hwnd; di.hDC = dc; di.rcItem = r;
-        if (t->extra > sizeof(LPARAM)) {
-            di.itemData = (ULONG_PTR)it.extra.data();
-        } else {
-            ULONG_PTR data = 0;
-            /* Windows 64-bit comctl32 TAB_DrawItem copies only 4 bytes (sizeof(DWORD)) into
-             * DRAWITEMSTRUCT::itemData when cbInfo <= sizeof(LPARAM); match this quirk intentionally. */
-            size_t n = std::min<size_t>(it.extra.size(), sizeof(DWORD));
-            if (n) memcpy(&data, it.extra.data(), n);
-            di.itemData = data;
-        }
         if (t->notify) {
+            tt::GuestScratch<DRAWITEMSTRUCT_> di;
+            if (!di) return;
+            tt::UnwindUndo di_u(di.heap ? (void *)di.get() : nullptr, tt_heap_free);
+            di->CtlType = 101 /* ODT_TAB */; di->CtlID = id_of(t->hwnd); di->itemID = (UINT)i; di->itemAction = 1 /* ODA_DRAWENTIRE */;
+            di->itemState = selected ? 1 /* ODS_SELECTED */ : 0; di->hwndItem = t->hwnd; di->hDC = dc; di->rcItem = r;
+            void *extra_g = nullptr;
+            if (t->extra > sizeof(LPARAM) && !it.extra.empty()) {
+                extra_g = tt_heap_alloc(it.extra.size(), false);
+                if (extra_g) memcpy(extra_g, it.extra.data(), it.extra.size());
+                di->itemData = (ULONG_PTR)extra_g;
+            } else if (t->extra <= sizeof(LPARAM)) {
+                ULONG_PTR data = 0;
+                /* Windows 64-bit comctl32 TAB_DrawItem copies only 4 bytes (sizeof(DWORD)) into
+                 * DRAWITEMSTRUCT::itemData when cbInfo <= sizeof(LPARAM); match this quirk intentionally. */
+                size_t n = std::min<size_t>(it.extra.size(), sizeof(DWORD));
+                if (n) memcpy(&data, it.extra.data(), n);
+                di->itemData = data;
+            }
+            tt::UnwindUndo extra_u(extra_g, tt_heap_free);
             UI("gdi32", SaveDC, int (WINAPI *)(HDC));
             UI("gdi32", IntersectClipRect, int (WINAPI *)(HDC, int, int, int, int));
             UI("gdi32", RestoreDC, BOOL (WINAPI *)(HDC, int));
             int saved = SaveDC_ ? SaveDC_(dc) : 0;
             if (IntersectClipRect_) IntersectClipRect_(dc, r.left + 2, r.top + 2, r.right - 2, r.bottom - 2);
-            send(t->notify, 0x002B, di.CtlID, (LPARAM)&di);
+            send(t->notify, 0x002B, di->CtlID, (LPARAM)di.get());
             if (saved && RestoreDC_) RestoreDC_(dc, saved);
+            extra_u.end();
+            if (extra_g) tt_heap_free(extra_g);
         }
         return;
     }
@@ -467,8 +498,14 @@ LRESULT set_item(tabctl *t, int i, const TCITEM_ *ti, bool ansi)
 
 void key(tabctl *t, WPARAM vk)
 {
-    NMTCKEYDOWN_ nm = {}; nm.wVKey = (WORD)vk;
-    notify(t->hwnd, &nm.hdr, (UINT)TCN_KEYDOWN);
+    {
+        tt::GuestScratch<NMTCKEYDOWN_> nm;
+        if (nm) {
+            tt::UnwindUndo nm_u(nm.heap ? (void *)nm.get() : nullptr, tt_heap_free);
+            nm->wVKey = (WORD)vk;
+            notify(t->hwnd, &nm->hdr, (UINT)TCN_KEYDOWN);
+        }
+    }
     if (t->dead) return;
     int n = (int)t->items.size();
     if (!n) return;
@@ -521,8 +558,13 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             }
             t->tips = tips;
             if (t->tips) {
-                struct { NMHDR_ hdr; HWND tips; } nm = {}; nm.tips = t->tips;
-                notify(h, &nm.hdr, (UINT)NM_TOOLTIPSCREATED);
+                struct NmTipsCreated { NMHDR_ hdr; HWND tips; };
+                tt::GuestScratch<NmTipsCreated> nm;
+                if (nm) {
+                    tt::UnwindUndo nm_u(nm.heap ? (void *)nm.get() : nullptr, tt_heap_free);
+                    nm->tips = t->tips;
+                    notify(h, &nm->hdr, (UINT)NM_TOOLTIPSCREATED);
+                }
                 if (!ref.alive()) return -1;
             }
         }
@@ -562,7 +604,7 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0201: {   /* WM_LBUTTONDOWN */
         POINT p = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
-        if (t->tips) { MSG msg = {}; msg.hwnd = h; msg.message = m; msg.wParam = wp; msg.lParam = lp; send(t->tips, 0x0400 + 7, 0, (LPARAM)&msg); if (!ref.alive()) return 0; }
+        if (t->tips) { tip_relay(t, h, m, wp, lp); if (!ref.alive()) return 0; }
         if ((tc_style(t) & TCS_FOCUSONBUTTONDOWN) && !(tc_style(t) & TCS_FOCUSNEVER)) { set_focus(h); if (!ref.alive()) return 0; }
         int i = hit(t, p, nullptr);
         if (i < 0) return 0;
@@ -583,13 +625,13 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x0202: case 0x0205: {   /* WM_LBUTTONUP, WM_RBUTTONUP */
-        if (t->tips) { MSG msg = {}; msg.hwnd = h; msg.message = m; msg.wParam = wp; msg.lParam = lp; send(t->tips, 0x0400 + 7, 0, (LPARAM)&msg); if (!ref.alive()) return 0; }
+        if (t->tips) { tip_relay(t, h, m, wp, lp); if (!ref.alive()) return 0; }
         LRESULT nr = tc_notify(t, m == 0x0202 ? NM_CLICK : NM_RCLICK);
         if (!ref.alive()) return 0;
         if (m == 0x0205 && !nr) return defproc(h, m, wp, lp);
         return 0;
     }
-    case 0x0200: if (t->tips) { MSG msg = {}; msg.hwnd = h; msg.message = m; msg.wParam = wp; msg.lParam = lp; send(t->tips, 0x0400 + 7, 0, (LPARAM)&msg); } return 0;
+    case 0x0200: if (t->tips) tip_relay(t, h, m, wp, lp); return 0;
     case 0x004E: return t->notify ? send(t->notify, m, wp, lp) : 0;   /* tooltip requests go to the parent */
     case 0x1302: return (LRESULT)t->il;   /* TCM_GETIMAGELIST */
     case 0x1303: { HANDLE o = t->il; t->il = (HANDLE)lp; set_bounds(t); if (ref.alive()) redraw(t); return (LRESULT)o; }   /* TCM_SETIMAGELIST */

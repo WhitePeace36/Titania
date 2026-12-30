@@ -2060,16 +2060,24 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         }
         if (parent_vis) {
             /* the window's place, as Windows reports it even with SWP_NOMOVE | SWP_NOSIZE (user32:win:1064) */
-            WINDOWPOS wp = { h, nullptr, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
-                             SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER };
-            call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
-            if (!tt_window_get(h) || w->destroyed) return TRUE;
-            w->visible = false; w->style &= ~WS_VISIBLE;
-            window_event(EVENT_OBJECT_HIDE_, w);
-            if (!tt_window_get(h) || w->destroyed) return TRUE;
-            wp.flags |= 0x1800 /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */;
-            call_wndproc(w, WM_WINDOWPOSCHANGED, 0, (LPARAM)&wp);
-            if (!tt_window_get(h) || w->destroyed) return TRUE;
+            tt::GuestScratch<WINDOWPOS> wp;
+            if (wp) {
+                tt::UnwindUndo wp_u(wp.heap ? (void *)wp.get() : nullptr, tt_heap_free);
+                *wp.get() = { h, nullptr, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
+                              SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER };
+                call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)wp.get());
+                if (!tt_window_get(h) || w->destroyed) return TRUE;
+                w->visible = false; w->style &= ~WS_VISIBLE;
+                window_event(EVENT_OBJECT_HIDE_, w);
+                if (!tt_window_get(h) || w->destroyed) return TRUE;
+                wp->flags |= 0x1800 /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */;
+                call_wndproc(w, WM_WINDOWPOSCHANGED, 0, (LPARAM)wp.get());
+                if (!tt_window_get(h) || w->destroyed) return TRUE;
+            } else {
+                w->visible = false; w->style &= ~WS_VISIBLE;
+                window_event(EVENT_OBJECT_HIDE_, w);
+                if (!tt_window_get(h) || w->destroyed) return TRUE;
+            }
         } else {
             w->visible = false; w->style &= ~WS_VISIBLE;
         }
@@ -2632,8 +2640,12 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         if (!show || tt_is_child(w) || cmd == 4) sf |= SWP_NOZORDER;
         if (!show && !tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h && queue_active_window(w) != h) sf |= SWP_NOACTIVATE;
         if (show == was) {   /* SW_SHOWNA on already visible window: WM_WINDOWPOSCHANGING only */
-            WINDOWPOS p = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, sf };
-            send(WM_WINDOWPOSCHANGING, 0, (LPARAM)&p);
+            tt::GuestScratch<WINDOWPOS> p;
+            if (p) {
+                tt::UnwindUndo p_u(p.heap ? (void *)p.get() : nullptr, tt_heap_free);
+                *p.get() = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, sf };
+                send(WM_WINDOWPOSCHANGING, 0, (LPARAM)p.get());
+            }
             return 0x18;
         }
         set_window_pos_internal(h, (HWND)0 /* HWND_TOP */, 0, 0, 0, 0, sf, false, false);
@@ -2750,8 +2762,14 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (restore_active_min && !no_act) {
         send(WM_NCACTIVATE, TRUE, 0);
         if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
-        WINDOWPOS pre_wp = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, SWP_NOSIZE | SWP_NOMOVE };
-        send(WM_WINDOWPOSCHANGING, 0, (LPARAM)&pre_wp);
+        {
+            tt::GuestScratch<WINDOWPOS> pre_wp;
+            if (pre_wp) {
+                tt::UnwindUndo pre_u(pre_wp.heap ? (void *)pre_wp.get() : nullptr, tt_heap_free);
+                *pre_wp.get() = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, SWP_NOSIZE | SWP_NOMOVE };
+                send(WM_WINDOWPOSCHANGING, 0, (LPARAM)pre_wp.get());
+            }
+        }
         if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
     }
 

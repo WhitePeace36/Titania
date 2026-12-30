@@ -2940,11 +2940,40 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
 
     ParsedUri u_;
     std::u16string display_no_frag_;
+    pthread_mutex_t raw_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    WCHAR *raw_str_[Uri_PROPERTY_USER_NAME_ + 2] = {};
     PersistStreamTearOff pstm_{ this };
     MarshalTearOff marshal_{ this };
 
+    void clear_raw()
+    {
+        tt::ScopedLock l(raw_mu_);
+        for (WCHAR *&p : raw_str_) {
+            if (p) { tt_heap_free(p); p = nullptr; }
+        }
+    }
+
+    WCHAR *get_raw_str(size_t slot, const std::u16string &s)
+    {
+        WCHAR *p = __atomic_load_n(&raw_str_[slot], __ATOMIC_ACQUIRE);
+        if (p) return p;
+        tt::ScopedLock l(raw_mu_);
+        p = raw_str_[slot];
+        if (!p) {
+            size_t bytes = 0;
+            if (!tt::checked_mul(s.size() + 1u, sizeof(WCHAR), &bytes)) return nullptr;
+            p = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+            if (!p) return nullptr;
+            if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
+            p[s.size()] = 0;
+            __atomic_store_n(&raw_str_[slot], p, __ATOMIC_RELEASE);
+        }
+        return p;
+    }
+
     void set_parsed(ParsedUri u)
     {
+        clear_raw();
         u_ = std::move(u);
         display_no_frag_.clear();
         if (u_.has(Uri_PROPERTY_DISPLAY_URI_)) {
@@ -3080,6 +3109,11 @@ public:
     explicit UriObj(ParsedUri u)
     {
         set_parsed(std::move(u));
+    }
+    ~UriObj()
+    {
+        clear_raw();
+        pthread_mutex_destroy(&raw_mu_);
     }
     const ParsedUri &parsed() const { return u_; }
 
@@ -3292,25 +3326,26 @@ public:
     HRESULT WINAPI GetPropertyRaw(DWORD uriProp, const WCHAR **ppwzProperty, DWORD *pcchProperty, DWORD dwFlags) override
     {
         if (ppwzProperty) {
-            if (!tt_mem_writable(ppwzProperty, sizeof(const WCHAR *))) return E_POINTER;
-            *ppwzProperty = nullptr;
+            const WCHAR *z = nullptr;
+            if (!tt_poke_copy(ppwzProperty, &z, sizeof z)) return E_POINTER;
         }
         if (pcchProperty) {
-            if (!tt_mem_writable(pcchProperty, sizeof(DWORD))) return E_POINTER;
             DWORD z = 0;
-            memcpy(pcchProperty, &z, sizeof z);
+            if (!tt_poke_copy(pcchProperty, &z, sizeof z)) return E_POINTER;
         }
         if (!ppwzProperty || !pcchProperty) return E_POINTER;
         if (uriProp > Uri_PROPERTY_USER_NAME_) return E_INVALIDARG_;
         if (uriProp != Uri_PROPERTY_DISPLAY_URI_ && dwFlags != 0) return E_INVALIDARG_;
         if (!u_.has(uriProp)) return S_FALSE;
-        const std::u16string &s = (uriProp == Uri_PROPERTY_DISPLAY_URI_ && (dwFlags & Uri_DISPLAY_NO_FRAGMENT_) &&
-                                   u_.has(Uri_PROPERTY_FRAGMENT_))
-                                      ? display_no_frag_
-                                      : u_.str[uriProp];
-        *ppwzProperty = (const WCHAR *)s.c_str();
+        const bool no_frag = (uriProp == Uri_PROPERTY_DISPLAY_URI_ && (dwFlags & Uri_DISPLAY_NO_FRAGMENT_) &&
+                              u_.has(Uri_PROPERTY_FRAGMENT_));
+        const std::u16string &s = no_frag ? display_no_frag_ : u_.str[uriProp];
+        WCHAR *raw = get_raw_str(no_frag ? (size_t)(Uri_PROPERTY_USER_NAME_ + 1) : (size_t)uriProp, s);
+        if (!raw) return E_OUTOFMEMORY_;
+        const WCHAR *out_p = raw;
         DWORD len = (DWORD)s.size();
-        memcpy(pcchProperty, &len, sizeof len);
+        if (!tt_poke_copy(ppwzProperty, &out_p, sizeof out_p) || !tt_poke_copy(pcchProperty, &len, sizeof len))
+            return E_POINTER;
         return S_OK;
     }
 

@@ -22621,3 +22621,13 @@ src/d3dcompiler.cpp                   ^test_h46_p1_alc_i386_a_1440\b
 src/webservices_internal.h            ^test_h46_p1_alc_i386_a_1440\b
 src/webservices.cpp                   ^test_h46_p1_alc_i386_a_1440\b
 tests/test_h46_p1_alc_i386_a_1440.c   ^test_h46_p1_alc_i386_a_1440\b
+src/comctl32.cpp                      ^test_h46_p1_alc_i386_b_1440\b
+src/propsheet.cpp                     ^test_h46_p1_alc_i386_b_1440\b
+src/comdlg.cpp                        ^test_h46_p1_alc_i386_b_1440\b
+src/tab.cpp                           ^test_h46_p1_alc_i386_b_1440\b
+src/user32_window.cpp                 ^test_h46_p1_alc_i386_b_1440\b
+src/urlmon.cpp                        ^test_h46_p1_alc_i386_b_1440\b
+src/version.cpp                       ^test_h46_p1_alc_i386_b_1440\b
+src/ntdll_proc_rtl.cpp                ^test_h46_p1_alc_i386_b_1440\b
+src/user32_xproc.cpp                  ^test_h46_p1_alc_i386_b_1440\b
+tests/test_h46_p1_alc_i386_b_1440.c   ^test_h46_p1_alc_i386_b_1440\b

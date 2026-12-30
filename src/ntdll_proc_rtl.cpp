@@ -963,7 +963,7 @@ thread_local char g_thr_placeholder_mode = 0;
 thread_local ULONG64 g_thr_wob_ticket = 0;
 thread_local void *g_thr_subproc_tag = nullptr;
 struct LIST_ENTRY_FT_ { LIST_ENTRY_FT_ *Flink, *Blink; };
-static LIST_ENTRY_FT_ g_func_table_list = { &g_func_table_list, &g_func_table_list };
+static LIST_ENTRY_FT_ *g_func_table_list = nullptr;
 
 ULONG online_cpu_count()
 {
@@ -3029,7 +3029,14 @@ static WINAPI NTSTATUS tt_RtlClearThreadWorkOnBehalfTicket(void)
 { tt_wob_ticket_set(0); return ST_SUCCESS; }
 
 static WINAPI NTSTATUS tt_RtlConnectToSm(const UNICODE_STRING *port_name, HANDLE port, ULONG img_type, HANDLE *out)
-{ (void)port_name; (void)port; (void)img_type; if (out) *out = nullptr; return ST_NOT_SUPPORTED_P; }
+{
+    (void)port_name; (void)port; (void)img_type;
+    if (out) {
+        HANDLE z = nullptr;
+        if (!tt_poke_copy(out, &z, sizeof z)) return ST_ACCESS_VIOLATION;
+    }
+    return ST_NOT_SUPPORTED_P;
+}
 static WINAPI NTSTATUS tt_RtlSendMsgToSm(HANDLE port, void *msg) { (void)port; (void)msg; return ST_NOT_SUPPORTED_P; }
 static WINAPI NTSTATUS tt_RtlRegisterThreadWithCsrss(void) { return ST_SUCCESS; }
 
@@ -3048,13 +3055,27 @@ static WINAPI NTSTATUS tt_RtlReportException(const void *ex_rec, const void *ctx
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlReportExceptionEx(const void *ex_rec, const void *ctx, ULONG flags, ULONG64 *id, void *a5)
-{ (void)ex_rec; (void)ctx; (void)flags; (void)a5; if (id) *id = 0; return ST_SUCCESS; }
+{
+    (void)ex_rec; (void)ctx; (void)flags; (void)a5;
+    if (id) {
+        ULONG64 z = 0;
+        if (!tt_poke_copy(id, &z, sizeof z)) return ST_ACCESS_VIOLATION;
+    }
+    return ST_SUCCESS;
+}
 static WINAPI NTSTATUS tt_RtlReportSilentProcessExit(HANDLE proc, NTSTATUS exit_status)
 { (void)exit_status; return tt_is_pseudo_handle(proc) || tt::handle(proc, 0) ? ST_SUCCESS : ST_INVALID_HANDLE; }
 static WINAPI NTSTATUS tt_RtlReportSqmEscalation(ULONG id, ULONG flags, const void *data, void *a4, void *a5, void *a6)
 { (void)id; (void)flags; (void)data; (void)a4; (void)a5; (void)a6; return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlWerpReportException(ULONG pid, HANDLE mem_h, ULONG flags, HANDLE *ev)
-{ (void)pid; (void)mem_h; (void)flags; if (ev) *ev = nullptr; return ST_SUCCESS; }
+{
+    (void)pid; (void)mem_h; (void)flags;
+    if (ev) {
+        HANDLE z = nullptr;
+        if (!tt_poke_copy(ev, &z, sizeof z)) return ST_ACCESS_VIOLATION;
+    }
+    return ST_SUCCESS;
+}
 static WINAPI LONG tt_RtlKnownExceptionFilter(void *ep) { (void)ep; return 0 /* EXCEPTION_CONTINUE_SEARCH */; }
 static WINAPI void tt_RtlRaiseNoncontinuableException(const void *ex_rec, const void *ctx)
 { (void)ex_rec; (void)ctx; tt_RaiseException(0xC0000025u /* STATUS_NONCONTINUABLE_EXCEPTION */, 1, 0, nullptr); }
@@ -3062,9 +3083,30 @@ static WINAPI void tt_RtlRaiseExceptionForReturnAddressHijack(void)
 { tt_RaiseException(0xC0000409u, 1, 0, nullptr); }
 static WINAPI void *tt_RtlGetReturnAddressHijackTarget(void) { return nullptr; }
 static WINAPI void tt_RtlGuardCheckLongJumpTarget(void *target, BOOLEAN check, NTSTATUS *st)
-{ (void)target; (void)check; if (st) *st = ST_SUCCESS; }
+{
+    (void)target; (void)check;
+    if (st) {
+        NTSTATUS ok = ST_SUCCESS;
+        (void)tt_poke_copy(st, &ok, sizeof ok);
+    }
+}
 static WINAPI BOOLEAN tt_RtlValidateUserCallTarget(ULONG_PTR target) { return target != 0 ? TRUE : FALSE; }
-static WINAPI void *tt_RtlGetFunctionTableListHead(void) { return &g_func_table_list; }
+static WINAPI void *tt_RtlGetFunctionTableListHead(void)
+{
+    LIST_ENTRY_FT_ *head = __atomic_load_n(&g_func_table_list, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(head != nullptr, 1)) return head;
+    tt::ScopedLock l(g_proc_rtl_ext_mu);
+    head = g_func_table_list;
+    if (!head) {
+        head = static_cast<LIST_ENTRY_FT_ *>(tt_heap_alloc(sizeof(LIST_ENTRY_FT_), true));
+        if (head) {
+            head->Flink = head;
+            head->Blink = head;
+            __atomic_store_n(&g_func_table_list, head, __ATOMIC_RELEASE);
+        }
+    }
+    return head;
+}
 
 static WINAPI NTSTATUS tt_RtlGetImageFileMachines(const WCHAR *path, USHORT *machines)
 {
