@@ -984,6 +984,7 @@ static WINAPI DWORD tt_ConvertInterfaceNameToLuidW(const WCHAR *name, ULONG64 *l
     bool oom = false;
     if (!tt_peek_guest_wstr(name, wbuf, false, &oom)) return oom ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
     tt::U8 n((const WCHAR *)wbuf.c_str());
+    if (!n.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
     return match_if_name(n.c_str(), luid);
 }
 static WINAPI DWORD tt_ConvertInterfaceLuidToGuid(const ULONG64 *luid, IP_GUID *g)
@@ -2532,6 +2533,7 @@ static WINAPI DWORD tt_GetAdapterIndex(const WCHAR *name, ULONG *idx)
         return oom ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     tt::U8 n((const WCHAR *)wname.c_str());
+    if (!n.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
     std::vector<ifc> list = interfaces();
     for (const ifc &i : list)
         if (!strcasecmp(n.c_str(), tcpip_name(i).c_str()) || !strcasecmp(n.c_str(), guid_str(guid_of(i.name)).c_str())) {
@@ -3342,6 +3344,7 @@ static WINAPI DWORD tt_ConvertInterfaceAliasToLuid(const WCHAR *alias, ULONG64 *
     if (!alias || !luid) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     tt::U8 a(alias);
+    if (!a.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
     std::vector<ifc> list = interfaces();
     for (const ifc &i : list) if (!strcasecmp((i.alias.empty() ? i.name : i.alias).c_str(), a.c_str()) || i.name == a.c_str()) { *luid = luid_of(i); return NO_ERROR_; }
     *luid = 0;
@@ -3468,14 +3471,22 @@ static WINAPI DWORD tt_ParseNetworkString(const WCHAR *str, DWORD types, NET_ADD
         (prefix_out && !tt_mem_writable(prefix_out, sizeof *prefix_out)))
         return ERR_INVALID_PARAMETER;
     tt::U8 u((const WCHAR *)wstr.c_str());
-    std::string s = u.c_str();
+    if (!u.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
+    size_t ulen = strlen(u.c_str());
+    std::string s;
+    if (!tt::try_str_reserve(s, ulen)) return ERROR_NOT_ENOUGH_MEMORY;
+    s.assign(u.c_str(), ulen);
     NET_ADDRESS_INFO_W r; memset(&r, 0, sizeof r);
     unsigned port = 0, prefix = 0xFF;
     bool ok = false;
     in_addr a4; in6_addr a6;
     /* IPv4 (CIDR networks also accept shorthand 1-3 dotted decimal octets, e.g. "10.0.0/24") */
     size_t colon = s.find(':'), slash = s.find('/');
-    std::string host = s.substr(0, std::min(colon, slash));
+    size_t hlen = std::min(colon, slash);
+    if (hlen == std::string::npos) hlen = s.size();
+    std::string host;
+    if (!tt::try_str_reserve(host, hlen)) return ERROR_NOT_ENOUGH_MEMORY;
+    host.assign(s, 0, hlen);
     bool v4 = inet_pton(AF_INET, host.c_str(), &a4) == 1 && std::count(host.begin(), host.end(), '.') == 3;
     if (!v4 && colon == std::string::npos && slash != std::string::npos)
         v4 = parse_ipv4_cidr_host(host, &a4);
@@ -3487,13 +3498,16 @@ static WINAPI DWORD tt_ParseNetworkString(const WCHAR *str, DWORD types, NET_ADD
     }
     /* IPv6: addr, addr%scope, [addr%scope]:port, addr/len */
     if (!ok && !v4) {
-        std::string h = s; unsigned scope = 0, v6_port = 0, v6_prefix = 0xFF; bool svc = false, net = false, has_scope = false;
+        std::string h;
+        if (!tt::try_str_reserve(h, s.size())) return ERROR_NOT_ENOUGH_MEMORY;
+        h = s;
+        unsigned scope = 0, v6_port = 0, v6_prefix = 0xFF; bool svc = false, net = false, has_scope = false;
         if (!h.empty() && h[0] == '[') {
             size_t e = h.find(']');
-            if (e != std::string::npos && e + 2 < h.size() && h[e + 1] == ':' && parse_port(h.c_str() + e + 2, &v6_port)) { svc = true; h = h.substr(1, e - 1); }
-            else if (e != std::string::npos && e + 1 == h.size()) h = h.substr(1, e - 1);   /* "[::1]": an address (Win11 26100) */
+            if (e != std::string::npos && e + 2 < h.size() && h[e + 1] == ':' && parse_port(h.c_str() + e + 2, &v6_port)) { svc = true; h.erase(e); h.erase(0, 1); }
+            else if (e != std::string::npos && e + 1 == h.size()) { h.erase(e); h.erase(0, 1); }   /* "[::1]": an address (Win11 26100) */
             else h.clear();
-        } else if (slash != std::string::npos) { unsigned p = 0xFF; if (parse_port(s.c_str() + slash + 1, &p) && p <= 128) { net = true; v6_prefix = p; h = s.substr(0, slash); } else h.clear(); }
+        } else if (slash != std::string::npos) { unsigned p = 0xFF; if (parse_port(s.c_str() + slash + 1, &p) && p <= 128) { net = true; v6_prefix = p; h.resize(slash); } else h.clear(); }
         size_t pc = h.find('%');
         if (pc != std::string::npos) { tt::KeepErrno keep_errno; unsigned sc = 0; if (!parse_port(h.c_str() + pc + 1, &sc) && !(sc = if_nametoindex(h.c_str() + pc + 1))) h.clear(); else { scope = sc; has_scope = true; h.resize(pc); } }
         if (!h.empty() && inet_pton(AF_INET6, h.c_str(), &a6) == 1) {
@@ -3505,8 +3519,17 @@ static WINAPI DWORD tt_ParseNetworkString(const WCHAR *str, DWORD types, NET_ADD
     }
     /* a DNS name, optionally with a port; "192.168.1.1" is one too when only names are asked for (Win11 26100) */
     if (!ok && (!v4 || !(types & (NS_IPV4_ADDRESS | NS_IPV4_SERVICE | NS_IPV4_NETWORK)))) {
-        std::string h = s; bool svc = false;
-        if (colon != std::string::npos && s.find(':', colon + 1) == std::string::npos) { h = s.substr(0, colon); svc = parse_port(s.c_str() + colon + 1, &port); if (!svc) h.clear(); }
+        std::string h; bool svc = false;
+        if (colon != std::string::npos && s.find(':', colon + 1) == std::string::npos) {
+            svc = parse_port(s.c_str() + colon + 1, &port);
+            if (svc) {
+                if (!tt::try_str_reserve(h, colon)) return ERROR_NOT_ENOUGH_MEMORY;
+                h.assign(s, 0, colon);
+            }
+        } else {
+            if (!tt::try_str_reserve(h, s.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            h = s;
+        }
         if (dns_name(h) && inet_pton(AF_INET6, h.c_str(), &a6) != 1) {
             ok = (svc ? (types & NS_NAMED_SERVICE) : (types & NS_NAMED_ADDRESS)) != 0;
             if (ok) {
@@ -5118,7 +5141,8 @@ DWORD check_remote_server(const WCHAR *server)
     bool oom = false;
     if (!tt_peek_guest_wstr(server, u16, false, &oom)) return oom ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
     if (u16.empty()) return NO_ERROR_;
-    std::string u8 = tt::U8((const WCHAR *)u16.c_str()).c_str();
+    tt::U8 u8((const WCHAR *)u16.c_str());
+    if (!u8.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
     const char *s = u8.c_str();
     while (*s == '\\') s++;
     if (!*s || !strcmp(s, ".") || !strcasecmp(s, "localhost") || !strcmp(s, "127.0.0.1") || !strcmp(s, "::1"))

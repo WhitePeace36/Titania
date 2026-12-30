@@ -36,6 +36,7 @@
 #include <unicode/ucnv_cb.h>
 
 #include "codepage_tables.inc"
+#include <limits.h>
 
 static constexpr DWORD MB_COMPOSITE = 2, MB_USEGLYPHCHARS = 4, MB_ERR_INVALID_CHARS = 8;
 static constexpr DWORD WC_DISCARDNS = 0x10, WC_SEPCHARS = 0x20, WC_DEFAULTCHAR = 0x40, WC_COMPOSITECHECK = 0x200,
@@ -1124,7 +1125,14 @@ int tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen)
 WINAPI WCHAR *tt_a2w(const char *s, int len, unsigned cp)
 {
     if (!s) return nullptr;
-    int sl = len < 0 ? (int)strlen(s) : len;
+    int sl;
+    if (len < 0) {
+        size_t raw_sl = strlen(s);
+        if (raw_sl > (size_t)INT_MAX) return nullptr;
+        sl = (int)raw_sl;
+    } else {
+        sl = len;
+    }
     int n = tt_mb_to_utf16(cp, s, sl, nullptr, 0);
     if (n < 0 || (size_t)n > (SIZE_MAX / 2) - 1) return nullptr;
     WCHAR *w = (WCHAR *)malloc(((size_t)n + 1) * 2);
@@ -1146,7 +1154,14 @@ WINAPI WCHAR *tt_a2w(const char *s, int len, unsigned cp)
 char *tt_w2a(const WCHAR *w, int len, unsigned cp)
 {
     if (!w) return nullptr;
-    int wl = len < 0 ? (int)tt_wcslen(w) : len;
+    int wl;
+    if (len < 0) {
+        size_t raw_wl = tt_wcslen(w);
+        if (raw_wl > (size_t)INT_MAX) return nullptr;
+        wl = (int)raw_wl;
+    } else {
+        wl = len;
+    }
     int n = tt_utf16_to_mb(cp, w, wl, nullptr, 0);
     if (n < 0) return nullptr;
     char *s = (char *)malloc((size_t)n + 1);

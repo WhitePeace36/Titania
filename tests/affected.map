@@ -25079,7 +25079,9 @@ src/activeds.cpp                       ^test_h53_p2_prf8_av6_1440\b
 src/apphelp.cpp                        ^test_h53_p2_prf8_av6_1440\b
 src/avifil32.cpp                       ^test_h53_p2_prf8_av6_1440\b
 src/bcryptprimitives.cpp               ^test_h53_p2_prf8_av6_1440\b
+src/codepage.cpp                       ^test_h53_p2_prf8_av6_1440\b
 src/coremessaging.cpp                  ^test_h53_p2_prf8_av6_1440\b
+src/crypt_asn1.cpp                     ^test_h53_p2_prf8_av6_1440\b
 src/crypt_cmsg.cpp                     ^test_h53_p2_prf8_av6_1440\b
 src/crypt_keys.cpp                     ^test_h53_p2_prf8_av6_1440\b
 src/cryptnet.cpp                       ^test_h53_p2_prf8_av6_1440\b

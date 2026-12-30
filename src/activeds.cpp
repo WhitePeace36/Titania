@@ -150,6 +150,10 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         std::u16string ow, gr;
         {
             tt::ScopedLock lk(mu_);
+            if (!tt::try_vec_grow(raw, raw_sd_.size()) ||
+                !tt::try_str_reserve(ow, owner_.size()) ||
+                !tt::try_str_reserve(gr, group_.size()))
+                return {};
             raw = raw_sd_;
             ctrl = control_;
             ow = owner_;
@@ -161,14 +165,14 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         tt_sec::sid_buf ow_buf{}, gr_buf{};
         if (!ow.empty()) {
             std::string a;
-            a.reserve(ow.size());
+            if (!tt::try_str_reserve(a, ow.size())) return {};
             for (char16_t c : ow) a.push_back(c < 0x80 ? (char)c : '?');
             const char *p = a.c_str();
             if (tt_sec::sddl_sid(p, &ow_buf)) v.part[0] = ow_buf.b;
         }
         if (!gr.empty()) {
             std::string a;
-            a.reserve(gr.size());
+            if (!tt::try_str_reserve(a, gr.size())) return {};
             for (char16_t c : gr) a.push_back(c < 0x80 ? (char)c : '?');
             const char *p = a.c_str();
             if (tt_sec::sddl_sid(p, &gr_buf)) v.part[1] = gr_buf.b;
@@ -238,7 +242,11 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         if (!retval || !tt_mem_writable(retval, sizeof(WCHAR *))) return E_POINTER;
         *retval = nullptr;
         std::u16string s;
-        { tt::ScopedLock lk(mu_); s = owner_; }
+        {
+            tt::ScopedLock lk(mu_);
+            if (!tt::try_str_reserve(s, owner_.size())) return E_OUTOFMEMORY;
+            s = owner_;
+        }
         WCHAR *b = tt_alloc_bstr(s);
         if (!b) return E_OUTOFMEMORY;
         *retval = b;
@@ -267,7 +275,11 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         if (!retval || !tt_mem_writable(retval, sizeof(WCHAR *))) return E_POINTER;
         *retval = nullptr;
         std::u16string s;
-        { tt::ScopedLock lk(mu_); s = group_; }
+        {
+            tt::ScopedLock lk(mu_);
+            if (!tt::try_str_reserve(s, group_.size())) return E_OUTOFMEMORY;
+            s = group_;
+        }
         WCHAR *b = tt_alloc_bstr(s);
         if (!b) return E_OUTOFMEMORY;
         *retval = b;

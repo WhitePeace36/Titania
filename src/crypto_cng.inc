@@ -623,7 +623,7 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
     /* names are matched exactly as Windows does (case-insensitive is not documented, but apps rely on
      * the canonical spelling; the old code upper-cased) */
     const alg_desc *d = alg_find(n);
-    if (!d) { std::string u = n; for (auto &c : u) c = (char)toupper((unsigned char)c); d = alg_find(u); }
+    if (!d) { for (auto &c : n) c = (char)toupper((unsigned char)c); d = alg_find(n); }
     if (!d) return ST_NOT_FOUND;
     if (flags & ~(0x8u | 0x20u | 0x40u)) return ST_INVALID_PARAMETER;   /* after the name: Win11 ECDSA_P999 + bad flags -> NOT_FOUND */
     if ((flags & 0x8) && d->cls == CLS_KDF) return ST_INVALID_PARAMETER;   /* Win11 26100: HMAC flag on a KDF (HKDF) */

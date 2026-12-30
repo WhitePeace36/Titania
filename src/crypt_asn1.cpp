@@ -140,18 +140,21 @@ bool oid_encode(const char *oid, std::vector<BYTE> &out)
         if (!isdigit((unsigned char)*p)) return false;
         uint64_t v = 0;
         while (isdigit((unsigned char)*p)) { v = v * 10 + (uint64_t)(*p - '0'); p++; }
+        if (!tt::try_vec_grow(arcs, arcs.size() + 1)) return false;
         arcs.push_back(v);
         if (*p == '.') { p++; if (!*p) return false; }
         else if (*p) return false;
     }
     if (arcs.size() < 2 || arcs[0] > 2 || (arcs[0] < 2 && arcs[1] >= 40)) return false;
-    auto put = [&](uint64_t v) {
+    auto put = [&](uint64_t v) -> bool {
         BYTE b[10]; int k = 0;
         do { b[k++] = (BYTE)(v & 0x7F); v >>= 7; } while (v);
+        if (!tt::try_vec_grow(out, out.size() + (size_t)k)) return false;
         while (k) { BYTE x = b[--k]; out.push_back(k ? (BYTE)(x | 0x80) : x); }
+        return true;
     };
-    put(arcs[0] * 40 + arcs[1]);
-    for (size_t i = 2; i < arcs.size(); i++) put(arcs[i]);
+    if (!put(arcs[0] * 40 + arcs[1])) return false;
+    for (size_t i = 2; i < arcs.size(); i++) if (!put(arcs[i])) return false;
     return true;
 }
 std::string oid_decode(const BYTE *d, size_t n)
