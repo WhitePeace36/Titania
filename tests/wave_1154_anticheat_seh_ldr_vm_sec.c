@@ -561,6 +561,9 @@ static void test_working_set(void)
         void *r_na = VirtualAllocEx(pi.hProcess, NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
         CHECK(r_rw && r_na, "VirtualAllocEx in remote child");
         if (r_rw && r_na) {
+            BYTE b = 42;
+            SIZE_T wr = 0;
+            CHECK(WriteProcessMemory(pi.hProcess, r_rw, &b, 1, &wr) && wr == 1, "WriteProcessMemory r_rw");
             MY_WSEX rent[2] = { { r_rw, 0 }, { r_na, 0 } };
             CHECK(pQwse(pi.hProcess, rent, sizeof rent), "K32QueryWorkingSetEx remote failed: %lu", GetLastError());
             CHECK((rent[0].attrs & 1) && (((rent[0].attrs >> 4) & 0x7FF) == PAGE_READWRITE) &&

@@ -2267,6 +2267,8 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
         }
     }
     extern bool tt_privilege_enabled(DWORD luid);
+    if (oa && (oa_copy.Attributes & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061u; /* STATUS_PRIVILEGE_NOT_HELD */
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061u; /* STATUS_PRIVILEGE_NOT_HELD */
     std::vector<BYTE> init_sd;

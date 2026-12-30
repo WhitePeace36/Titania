@@ -23964,3 +23964,19 @@ src/fusion.cpp                         ^test_h50_p1_perf5_abi2_1440\b
 src/trackbar.cpp                       ^test_h50_p1_perf5_abi2_1440\b
 src/dmusic.cpp                         ^test_h50_p1_perf5_abi2_1440\b
 tests/test_h50_p1_perf5_abi2_1440.c    ^test_h50_p1_perf5_abi2_1440\b
+# test_h50_p1_abi5_av3_caps_1440: Bug Hunt 50 P1s H50-ABI-05/06/04/03, H50-AV-03/04, H50-UNI-05/06/07
+src/iocp.cpp                          ^test_h50_p1_abi5_av3_caps_1440\b
+src/ntdll_ktm_syscalls.cpp            ^test_h50_p1_abi5_av3_caps_1440\b
+src/ntdll_sysadmin_syscalls.cpp       ^test_h50_p1_abi5_av3_caps_1440\b
+src/ntdll_vm.cpp                      ^test_h50_p1_abi5_av3_caps_1440\b
+src/debugapi.cpp                      ^test_h50_p1_abi5_av3_caps_1440\b
+src/user32_misc.cpp                   ^test_h50_p1_abi5_av3_caps_1440\b
+src/ntdll_alpc_ext.cpp                ^test_h50_p1_abi5_av3_caps_1440\b
+src/ntdll.cpp                         ^test_h50_p1_abi5_av3_caps_1440\b
+src/process_env.cpp                   ^test_h50_p1_abi5_av3_caps_1440\b
+src/loader.cpp                        ^test_h50_p1_abi5_av3_caps_1440\b
+src/cfgmgr32_ext.cpp                  ^test_h50_p1_abi5_av3_caps_1440\b
+src/comctl32.cpp                      ^test_h50_p1_abi5_av3_caps_1440\b
+src/dnsapi.cpp                        ^test_h50_p1_abi5_av3_caps_1440\b
+src/cryptxml.cpp                      ^test_h50_p1_abi5_av3_caps_1440\b
+tests/test_h50_p1_abi5_av3_caps_1440.c ^test_h50_p1_abi5_av3_caps_1440\b

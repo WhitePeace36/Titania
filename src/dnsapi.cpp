@@ -2867,7 +2867,6 @@ bool parse_mdns_packet(const BYTE *msg, size_t len, parsed_mdns_pkt &out)
 
     unsigned qd = get16(msg + 4);
     unsigned counts[3] = { get16(msg + 6), get16(msg + 8), get16(msg + 10) };
-    if (qd > 64) return false;
 
     wire w{ msg, len };
     size_t p = 12;
@@ -2885,14 +2884,13 @@ bool parse_mdns_packet(const BYTE *msg, size_t len, parsed_mdns_pkt &out)
             q.canon = canon_dns_name(q.name);
             q.type = qtype;
             q.unicast_resp = (qcls & 0x8000u) != 0;
+            if (!tt::try_vec_grow(out.questions, out.questions.size() + 1u)) return false;
             out.questions.push_back(std::move(q));
         }
     }
 
-    unsigned total_rrs = 0;
     for (DWORD sec = 1; sec <= 3; sec++) {
         for (unsigned i = 0; i < counts[sec - 1]; i++) {
-            if (++total_rrs > 512) return !out.rrs.empty() || !out.questions.empty();
             int n = get_name(w, p, name);
             if (n < 0 || (size_t)n > len - p || len - p - (size_t)n < 10) return false;
             p += (size_t)n;
@@ -2940,15 +2938,19 @@ bool parse_mdns_packet(const BYTE *msg, size_t len, parsed_mdns_pkt &out)
                 }
             } else if (type == T_TXT_) {
                 bool txt_ok = true;
-                for (unsigned off = 0; off < rdlen && rr.txts.size() < 1024; ) {
+                for (unsigned off = 0; off < rdlen; ) {
                     unsigned slen = rd[off];
                     if (slen > rdlen - off - 1) { txt_ok = false; break; }
+                    if (!tt::try_vec_grow(rr.txts, rr.txts.size() + 1u)) return false;
                     rr.txts.emplace_back((const char *)rd + off + 1, slen);
                     off += 1 + slen;
                 }
                 ok = txt_ok;
             }
-            if (ok) out.rrs.push_back(std::move(rr));
+            if (ok) {
+                if (!tt::try_vec_grow(out.rrs, out.rrs.size() + 1u)) return false;
+                out.rrs.push_back(std::move(rr));
+            }
         }
     }
     return true;

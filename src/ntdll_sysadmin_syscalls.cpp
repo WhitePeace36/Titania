@@ -1519,6 +1519,9 @@ static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, 
     ULONG attrs = 0;
     if (!probe_opt_oa_name(oa, nullptr, &st, KIND_PROC_STATE_CHANGE, &sd, &attrs)) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
+    if ((attrs & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061;
+    if (access & ~0xF31F0003u) return ST_ACCESS_DENIED;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
     if ((st = check_proc_handle(proc))) return st;
@@ -1571,6 +1574,9 @@ static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, c
     ULONG attrs = 0;
     if (!probe_opt_oa_name(oa, nullptr, &st, KIND_THR_STATE_CHANGE, &sd, &attrs)) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
+    if ((attrs & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061;
+    if (access & ~0xF31F0003u) return ST_ACCESS_DENIED;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
     if ((st = check_thr_handle(thr))) return st;

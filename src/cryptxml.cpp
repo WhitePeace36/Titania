@@ -721,7 +721,7 @@ EVP_PKEY *pkey_fromdata(const char *type, OSSL_PARAM_BLD *bld)
 
 EVP_PKEY *make_rsa_pubkey(const BYTE *mod, size_t mod_len, const BYTE *exp, size_t exp_len)
 {
-    if (!mod || !mod_len || !exp || !exp_len || mod_len > 2048 || exp_len > 256) return nullptr;
+    if (!mod || !mod_len || !exp || !exp_len || mod_len > (size_t)INT_MAX || exp_len > (size_t)INT_MAX) return nullptr;
     BnGuard n, e;
     n.b = BN_bin2bn(mod, (int)mod_len, nullptr);
     e.b = BN_bin2bn(exp, (int)exp_len, nullptr);
@@ -741,7 +741,7 @@ EVP_PKEY *make_dsa_pubkey(const BYTE *p, size_t cp, const BYTE *q, size_t cq,
                           const BYTE *g, size_t cg, const BYTE *y, size_t cy)
 {
     if (!p || !cp || !q || !cq || !g || !cg || !y || !cy) return nullptr;
-    if (cp > 2048 || cq > 256 || cg > 2048 || cy > 2048) return nullptr;
+    if (cp > (size_t)INT_MAX || cq > (size_t)INT_MAX || cg > (size_t)INT_MAX || cy > (size_t)INT_MAX) return nullptr;
     BnGuard bp, bq, bg, by;
     bp.b = BN_bin2bn(p, (int)cp, nullptr);
     bq.b = BN_bin2bn(q, (int)cq, nullptr);
@@ -1041,24 +1041,27 @@ EVP_PKEY *pkey_from_bcrypt_handle(BCRYPT_KEY_HANDLE_ hKey)
 }
 
 /* Convert raw XMLDSig big-endian r || s (IEEE P1363) into ASN.1 DER SEQUENCE { INTEGER r, INTEGER s } */
-void push_der_len(std::vector<BYTE> &out, size_t len)
+bool push_der_len(std::vector<BYTE> &out, size_t len)
 {
     if (len < 0x80) {
+        if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
         out.push_back((BYTE)len);
-    } else if (len < 0x100) {
-        out.push_back(0x81);
-        out.push_back((BYTE)len);
-    } else {
-        out.push_back(0x82);
-        out.push_back((BYTE)(len >> 8));
-        out.push_back((BYTE)(len & 0xFF));
+        return true;
     }
+    BYTE tmp[sizeof(size_t)];
+    size_t n = 0;
+    for (size_t v = len; v; v >>= 8) tmp[n++] = (BYTE)(v & 0xFFu);
+    size_t need = 0;
+    if (!tt::checked_add(out.size(), n + 1u, &need) || !tt::try_vec_grow(out, need)) return false;
+    out.push_back((BYTE)(0x80u | n));
+    while (n--) out.push_back(tmp[n]);
+    return true;
 }
 
 bool raw_rs_to_der(const BYTE *sig, size_t len, std::vector<BYTE> &der)
 {
     der.clear();
-    if (!sig || len < 2 || (len & 1) != 0 || len > 512) return false;
+    if (!sig || len < 2 || (len & 1) != 0) return false;
     size_t half = len / 2;
     auto push_int = [&](const BYTE *p, size_t n, std::vector<BYTE> &dst) -> bool {
         bool all_zero = true;
@@ -1066,16 +1069,24 @@ bool raw_rs_to_der(const BYTE *sig, size_t len, std::vector<BYTE> &der)
         if (all_zero) return false;
         while (n > 1 && *p == 0) { p++; n--; }
         bool pad = (*p & 0x80) != 0;
+        size_t val_len = 0;
+        if (!tt::checked_add(n, pad ? (size_t)1u : (size_t)0u, &val_len)) return false;
+        if (!tt::try_vec_grow(dst, dst.size() + 1u)) return false;
         dst.push_back(0x02);
-        push_der_len(dst, n + (pad ? 1 : 0));
+        if (!push_der_len(dst, val_len)) return false;
+        size_t need = 0;
+        if (!tt::checked_add(dst.size(), val_len, &need) || !tt::try_vec_grow(dst, need)) return false;
         if (pad) dst.push_back(0x00);
         dst.insert(dst.end(), p, p + n);
         return true;
     };
     std::vector<BYTE> body;
     if (!push_int(sig, half, body) || !push_int(sig + half, half, body)) return false;
+    if (!tt::try_vec_grow(der, der.size() + 1u)) return false;
     der.push_back(0x30);
-    push_der_len(der, body.size());
+    if (!push_der_len(der, body.size())) return false;
+    size_t need = 0;
+    if (!tt::checked_add(der.size(), body.size(), &need) || !tt::try_vec_grow(der, need)) return false;
     der.insert(der.end(), body.begin(), body.end());
     return true;
 }

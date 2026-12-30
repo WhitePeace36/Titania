@@ -5137,8 +5137,10 @@ static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
         if (LONG nst = has_name ? iocp_new_name(oa_copy, name_u16) : 0) return nst;
         if (LONG rst = iocp_expand_root(oa_copy, name_u16, has_name, true)) return rst;
     }
-    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+    if (oa && (oa_copy.Attributes & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (LONG)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    if (access & ~0xF31F0003u) return (LONG)0xC0000022; /* STATUS_ACCESS_DENIED */
+    const bool priv_sec = !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) || tt_privilege_enabled(8 /* SeSecurityPrivilege */);
     if (has_name) {
         bool ci = (oa_copy.Attributes & 0x40 /* OBJ_CASE_INSENSITIVE */) != 0;
     again:   /* another thread created or closed the object of that name meanwhile */
@@ -5159,6 +5161,7 @@ static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
         }
         if (existing) {
             if (!access) return (LONG)0xC0000022; /* STATUS_ACCESS_DENIED */
+            if (!priv_sec) return (LONG)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
             extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
             DWORD granted_sd = 0;
             if (DWORD se = tt_object_access_check(existing.get(), access, false, &granted_sd))
@@ -5170,6 +5173,7 @@ static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
             if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, existing.get()); return (LONG)0xC0000005; }
             return (LONG)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */
         }
+        if (!priv_sec) return (LONG)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
         struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.SecurityDescriptor, (oa_copy.Attributes & 2) != 0 };
         std::vector<BYTE> init_sd;
         if (sa.sd) {
@@ -5211,6 +5215,7 @@ static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
         if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, expect); return (LONG)0xC0000005; }
         return 0;
     }
+    if (!priv_sec) return (LONG)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa ? oa_copy.SecurityDescriptor : nullptr, (oa && (oa_copy.Attributes & 2)) != 0 };
     tt_sa_copy own;
     const void *sa_p = &sa;
@@ -5301,6 +5306,8 @@ static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG
         if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;
         if (oa_copy.ObjectName) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID (reserve objects cannot be named) */
     }
+    if (oa && (oa_copy.Attributes & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (LONG)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return (LONG)0xC0000017;
     o->u.custom.kind = RESERVE_KIND;
@@ -5745,8 +5752,10 @@ static LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
         if (LONG nst = has_name ? iocp_new_name(oa_copy, name_u16) : 0) return nst;
         if (LONG rst = iocp_expand_root(oa_copy, name_u16, has_name)) return rst;
     }
-    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+    if (oa && (oa_copy.Attributes & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (LONG)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    if (access & ~0xF31F0001u) return (LONG)0xC0000022; /* STATUS_ACCESS_DENIED */
+    const bool priv_sec = !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) || tt_privilege_enabled(8 /* SeSecurityPrivilege */);
     DWORD tracked = tt_wcp_rights(access) | (access & 0x01000000u);
     if (has_name) {
         bool ci = (oa_copy.Attributes & 0x40 /* OBJ_CASE_INSENSITIVE */) != 0;
@@ -5768,6 +5777,7 @@ static LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
         }
         if (existing) {
             if (!access) return (LONG)0xC0000022; /* STATUS_ACCESS_DENIED */
+            if (!priv_sec) return (LONG)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
             extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
             DWORD granted_sd = 0;
             if (DWORD se = tt_object_access_check(existing.get(), access, false, &granted_sd))
@@ -5779,6 +5789,7 @@ static LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
             if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, existing.get()); return (LONG)0xC0000005; }
             return (LONG)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */
         }
+        if (!priv_sec) return (LONG)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
         struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.SecurityDescriptor, (oa_copy.Attributes & 2) != 0 };
         std::vector<BYTE> init_sd;
         if (sa.sd) {
@@ -5817,6 +5828,7 @@ static LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
         if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, expect); return (LONG)0xC0000005; }
         return 0;
     }
+    if (!priv_sec) return (LONG)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa ? oa_copy.SecurityDescriptor : nullptr, (oa && (oa_copy.Attributes & 2)) != 0 };
     tt_sa_copy own;
     const void *sa_p = &sa;

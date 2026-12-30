@@ -447,6 +447,8 @@ void (*expected_destroy(int want_kind))(void *)
     }
 }
 
+tt_object *lookup_named_object(const std::u16string &canon_name, int want_kind, NTSTATUS *err_out);
+
 /* Publish a named/unnamed object handle with the access asked for, its descriptor (sd; empty: the default one) and OBJ_INHERIT.
  * Registers into reg.* via reg_fn only after SD attachment and handle pre-counting (o->handles == 1). */
 template <typename RegFn>
@@ -454,6 +456,24 @@ NTSTATUS publish_object_reg(tt_object *o, int want_kind, const std::u16string &c
                             ULONG oa_attrs, DWORD access, const std::vector<BYTE> &sd, HANDLE *out_handle,
                             RegFn &&reg_fn)
 {
+    if ((oa_attrs & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */)) {
+        tt_object_release(o);
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    }
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+        if (!canon_name.empty() && (oa_attrs & OBJ_OPENIF_)) {
+            NTSTATUS lk_st = ST_OK;
+            if (tt_object *ex = lookup_named_object(canon_name, want_kind, &lk_st)) {
+                tt_object_release(o);
+                NTSTATUS st = open_existing(ex, access, oa_attrs, out_handle, true);
+                return st ? st : ST_OBJECT_NAME_EXISTS;
+            }
+            tt_object_release(o);
+            return lk_st == ST_OBJECT_NAME_NOT_FOUND ? (NTSTATUS)0xC0000061 : lk_st;
+        }
+        tt_object_release(o);
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    }
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
     if (!canon_name.empty()) {
         tt::U8 u8((const WCHAR *)canon_name.c_str(), (int)canon_name.size());
@@ -481,10 +501,6 @@ NTSTATUS publish_object_reg(tt_object *o, int want_kind, const std::u16string &c
         }
     } else {
         o->handles = 1;
-    }
-    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
-        tt_object_handle_unpin(o);
-        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     }
     if (NTSTATUS rst = reg_fn()) {
         tt_object_handle_unpin(o);

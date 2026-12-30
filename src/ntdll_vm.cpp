@@ -846,7 +846,11 @@ static NTSTATUS section_object_name(const OA *oa, DWORD access, std::u16string &
 {
     if (oa && oa->RootDirectory && is_pseudo_handle(oa->RootDirectory, true))
         return ST_OBJECT_TYPE_MISMATCH;
-    return need_name ? tt_nt_object_name(oa, out, true) : tt_nt_new_object_name(oa, access, out);
+    if (need_name) return tt_nt_object_name(oa, out, true);
+    if (NTSTATUS st = tt_nt_new_object_name(oa, access, out)) return st;
+    if (oa && (oa->Attributes & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    return ST_SUCCESS;
 }
 static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs,
                                HANDLE file, const EXT_PARAM *params, ULONG count, const char *trace_fn, const void *ra)

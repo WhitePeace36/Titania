@@ -90,11 +90,21 @@ static void modtab_update(tt_module *m, bool add)
     while (i < n && t->r[i].base < b) i++;   /* (linear: loads are rare next to lookups) */
     bool grew = false;
     if (add && (!t || n == t->cap)) {
-        unsigned cap = t ? t->cap * 2 : 64;
-        size_t bytes = sizeof(tt_modtab) + cap * sizeof(tt_modrange) + (cap * 2u) * sizeof(tt::modname_slot);
+        size_t cap = t ? (size_t)t->cap * 2u : 64u;
+        size_t range_bytes = 0, name_cnt = 0, name_bytes = 0, bytes = 0;
+        if ((t && t->cap > UINT_MAX / 4u) ||
+            !tt::checked_mul(cap, sizeof(tt_modrange), &range_bytes) ||
+            !tt::checked_mul(cap, (size_t)2u, &name_cnt) ||
+            !tt::checked_mul(name_cnt, sizeof(tt::modname_slot), &name_bytes) ||
+            !tt::checked_add(sizeof(tt_modtab), range_bytes, &bytes) ||
+            !tt::checked_add(bytes, name_bytes, &bytes)) {
+            modtab_off = true;
+            __atomic_store_n(&tt_modtab_cur, (tt_modtab *)NULL, __ATOMIC_RELEASE);
+            return;
+        }
         tt_modtab *nt = (tt_modtab *)malloc(bytes);
         if (!nt) { modtab_off = true; __atomic_store_n(&tt_modtab_cur, (tt_modtab *)NULL, __ATOMIC_RELEASE); return; }
-        nt->cap = cap; nt->n = n;
+        nt->cap = (unsigned)cap; nt->n = n;
         if (n) memcpy(nt->r, t->r, n * sizeof(tt_modrange));
         modtab_fill_names(nt);
         __atomic_store_n(&tt_modtab_cur, nt, __ATOMIC_RELEASE);   /* the old table is not freed: a reader may be in it */
@@ -6226,42 +6236,66 @@ extern "C" int tt_vm_program_prot(const void *addr);   /* kernel32_vm.cpp: the p
  * get write access through VirtualProtect's path (its bookkeeping stays right) and their protection back afterwards;
  * no-access, guard and other memory stays untouched (the wanted slot's function is still returned). */
 struct manual_table_unlock {
-    enum { MAX_PAGES = 160 };   /* a base DLL's .data: 0x1000 + LAZY_TABLE = 129 pages */
+    enum { SBO_PAGES = 160 };   /* a base DLL's .data: 0x1000 + LAZY_TABLE = 129 pages */
     uintptr_t lo = 0;
     size_t pages = 0;
-    int8_t st[MAX_PAGES] = {};   /* 0 not looked at, 1 writable, 2 made writable (old[] restores it), -1 not writable */
-    DWORD old[MAX_PAGES] = {};
+    int8_t st[SBO_PAGES] = {};   /* 0 not looked at, 1 writable, 2 made writable (old[] restores it), -1 not writable */
+    DWORD old[SBO_PAGES] = {};
+    std::vector<int8_t> st_ext;
+    std::vector<DWORD> old_ext;
     manual_table_unlock(const uint8_t *table, size_t size)
-        : lo((uintptr_t)table & ~(uintptr_t)0xFFF), pages(size ? ((((uintptr_t)table + size + 0xFFF) & ~(uintptr_t)0xFFF) - lo) >> 12 : 0) {}
+        : lo((uintptr_t)table & ~(uintptr_t)0xFFF),
+          pages(size ? (((((uintptr_t)table & 0xFFFu) + size - 1u) >> 12) + 1u) : 0) {}
     manual_table_unlock(const manual_table_unlock &) = delete;
     manual_table_unlock &operator=(const manual_table_unlock &) = delete;
     bool writable(const void *at)
     {
+        if ((uintptr_t)at < lo) return false;
         size_t i = ((uintptr_t)at - lo) >> 12;
-        if ((uintptr_t)at < lo || i >= pages || i >= MAX_PAGES) return false;
-        if (!st[i]) {
+        if (i >= pages) return false;
+        int8_t *stp = nullptr;
+        DWORD *oldp = nullptr;
+        if (i < SBO_PAGES) {
+            stp = &st[i];
+            oldp = &old[i];
+        } else {
+            size_t ei = i - SBO_PAGES;
+            if (ei >= st_ext.size()) {
+                size_t need = ei + 1u;
+                if (!tt::try_vec_grow(st_ext, need) || !tt::try_vec_grow(old_ext, need)) return false;
+                st_ext.resize(need, 0);
+                old_ext.resize(need, 0);
+            }
+            stp = &st_ext[ei];
+            oldp = &old_ext[ei];
+        }
+        if (!*stp) {
             void *pg = (void *)(lo + (i << 12));
             int p = tt_vm_program_prot(pg);
-            st[i] = -1;
+            *stp = -1;
             if (p >= 0 && !(p & 0x100)) {
                 switch (p & 0xFF) {
-                case 0x04: case 0x08: case 0x40: case 0x80: st[i] = 1; break;
+                case 0x04: case 0x08: case 0x40: case 0x80: *stp = 1; break;
                 case 0x02: case 0x20: {
                     DWORD o = 0;
-                    if (tt_virtual_protect_nt(pg, 0x1000, (p & 0xFF) == 0x02 ? 0x04 : 0x40, &o) == 0) { old[i] = o; st[i] = 2; }
+                    if (tt_virtual_protect_nt(pg, 0x1000, (p & 0xFF) == 0x02 ? 0x04 : 0x40, &o) == 0) { *oldp = o; *stp = 2; }
                     break;
                 }
                 default: break;
                 }
             }
         }
-        return st[i] > 0;
+        return *stp > 0;
     }
     ~manual_table_unlock()
     {
-        for (size_t i = 0; i < pages && i < MAX_PAGES; i++) {
+        for (size_t i = 0; i < pages && i < SBO_PAGES; i++) {
             DWORD o = 0;
             if (st[i] == 2) tt_virtual_protect_nt((void *)(lo + (i << 12)), 0x1000, old[i], &o);
+        }
+        for (size_t ei = 0; ei < st_ext.size(); ei++) {
+            DWORD o = 0;
+            if (st_ext[ei] == 2) tt_virtual_protect_nt((void *)(lo + ((SBO_PAGES + ei) << 12)), 0x1000, old_ext[ei], &o);
         }
     }
 };

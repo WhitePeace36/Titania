@@ -7233,6 +7233,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         if (cls == 2) s = wide(tname);
         else if (is_user) {
             ULONG session = tt_session_id();
+            if (uint8_t *peb = tt_current_peb()) (void)tt_peek_u32(peb + PEB_SessionId, &session);
             /* session 0 has no \Sessions\0 directory: its window stations and plain names are the global ones */
             s = user_desktop ? u"\\" : session ? u"\\Sessions\\" + wide(std::to_string(session)) + u"\\Windows\\WindowStations\\" : u"\\Windows\\WindowStations\\";
             s += wide(user_name);

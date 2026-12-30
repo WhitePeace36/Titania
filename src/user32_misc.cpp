@@ -838,20 +838,20 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
             if (*p == '\\') { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return NULL; }
         }
     }
-    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */)) {
-        tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD);
-        return NULL;
-    }
     DWORD mapped = desktop ? map_desktop_access(access) : map_winsta_access(access);
     bool desk_bad_access = false;
     if (desktop) {
         /* Win11 26100 (wave_1342:135, :139): unknown desktop specific bits (0xFE00) are rejected even with valid bits;
          * creating a new desktop with non-zero invalid access fails ERROR_NOT_ENOUGH_MEMORY (8). */
-        desk_bad_access = (access & 0x0000FE00u) != 0 || ((create || access != 0) && !mapped && !(access & 0x01000000u));
+        desk_bad_access = (access & ~0xF30F01FFu) != 0 || ((create || access != 0) && !mapped && !(access & 0x01000000u));
         if (!create && desk_bad_access) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
         if (!create) mapped |= 0x0081u;   /* DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS */
     } else {
-        if (!mapped && !(access & 0x01000000u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+        if ((access & ~0xF30F037Fu) != 0 || (!mapped && !(access & 0x01000000u))) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+    }
+    if (!desk_bad_access && (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */)) {
+        tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD);
+        return NULL;
     }
     char def_ws[64];
     char *n = nullptr;
@@ -1168,12 +1168,12 @@ static WINAPI HANDLE tt_OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access
 {
     ensure_user_objects_init();
     if (flags & ~1u /* DF_ALLOWOTHERACCOUNTHOOK */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
+    DWORD mapped = map_desktop_access(access);
+    if (access != 0 && ((access & ~0xF30F01FFu) || (!mapped && !(access & 0x01000000u)))) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */)) {
         tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD);
         return NULL;
     }
-    DWORD mapped = map_desktop_access(access);
-    if (access != 0 && ((!mapped && !(access & 0x01000000u)) || (access & 0x0000FE00u))) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     mapped |= 0x0081u;   /* DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS */
     tt::ScopedWrLock l(user_objects_lock);
     user_object *pws = user_obj_locked(process_winsta);
@@ -2872,12 +2872,32 @@ static WINAPI HANDLE tt_RemovePropA(HWND h, LPCSTR n)
     return prop_remove_w(h, w.ptr, true);
 }
 struct prop_snap { uintptr_t atom; std::u16string name; HANDLE data; };
-struct prop_snap_list { std::vector<prop_snap> items; char *cur_a = nullptr; };
+struct prop_snap_list {
+    std::vector<prop_snap> items;
+    void *cur_key = nullptr;
+    ~prop_snap_list() { if (cur_key && !tt_unwind_ending) tt_heap_free(cur_key); }
+};
 static void undo_prop_snap(void *p)
 {
-    auto *s = (prop_snap_list *)p;
-    free(s->cur_a);
-    delete s;
+    if (tt_unwind_ending) return;
+    delete (prop_snap_list *)p;
+}
+static void *stage_prop_key_w(const std::u16string &name)
+{
+    size_t bytes = (name.size() + 1u) * sizeof(WCHAR);
+    void *p = tt_heap_alloc(bytes, false);
+    if (p) memcpy(p, name.c_str(), bytes);
+    return p;
+}
+static void *stage_prop_key_a(const std::u16string &name)
+{
+    char *tmp = tt_w2acp((const WCHAR *)name.c_str(), -1);
+    if (!tmp) return nullptr;
+    size_t bytes = strlen(tmp) + 1u;
+    void *p = tt_heap_alloc(bytes, false);
+    if (p) memcpy(p, tmp, bytes);
+    free(tmp);
+    return p;
 }
 static bool props_snapshot(HWND h, std::vector<prop_snap> &out)
 {
@@ -2936,8 +2956,13 @@ static WINAPI int tt_EnumPropsExW(HWND h, PROPENUMPROCEXW_ cb, LPARAM lp)
     tt::UnwindUndo undo(snap, undo_prop_snap);
     int ret = -1;
     for (const auto &s : snap->items) {
-        LPWSTR key = s.atom ? (LPWSTR)s.atom : (LPWSTR)s.name.c_str();
+        if (!s.atom) {
+            snap->cur_key = stage_prop_key_w(s.name);
+            if (!snap->cur_key) continue;
+        }
+        LPWSTR key = s.atom ? (LPWSTR)s.atom : (LPWSTR)snap->cur_key;
         { tt::AppCall app; ret = cb(h, key, s.data, (ULONG_PTR)lp); }
+        if (void *k = snap->cur_key) { snap->cur_key = nullptr; tt_heap_free(k); }
         if (!ret) break;
     }
     return ret;
@@ -2952,12 +2977,12 @@ static WINAPI int tt_EnumPropsExA(HWND h, PROPENUMPROCEXA_ cb, LPARAM lp)
     int ret = -1;
     for (const auto &s : snap->items) {
         if (!s.atom) {
-            snap->cur_a = tt_w2acp((const WCHAR *)s.name.c_str(), -1);
-            if (!snap->cur_a) continue;
+            snap->cur_key = stage_prop_key_a(s.name);
+            if (!snap->cur_key) continue;
         }
-        LPSTR key = s.atom ? (LPSTR)s.atom : snap->cur_a;
+        LPSTR key = s.atom ? (LPSTR)s.atom : (LPSTR)snap->cur_key;
         { tt::AppCall app; ret = cb(h, key, s.data, (ULONG_PTR)lp); }
-        char *a = snap->cur_a; snap->cur_a = nullptr; free(a);
+        if (void *k = snap->cur_key) { snap->cur_key = nullptr; tt_heap_free(k); }
         if (!ret) break;
     }
     return ret;
@@ -2971,8 +2996,13 @@ static WINAPI int tt_EnumPropsW(HWND h, PROPENUMPROCW_ cb)
     tt::UnwindUndo undo(snap, undo_prop_snap);
     int ret = -1;
     for (const auto &s : snap->items) {
-        LPCWSTR key = s.atom ? (LPCWSTR)s.atom : (LPCWSTR)s.name.c_str();
+        if (!s.atom) {
+            snap->cur_key = stage_prop_key_w(s.name);
+            if (!snap->cur_key) continue;
+        }
+        LPCWSTR key = s.atom ? (LPCWSTR)s.atom : (LPCWSTR)snap->cur_key;
         { tt::AppCall app; ret = cb(h, key, s.data); }
+        if (void *k = snap->cur_key) { snap->cur_key = nullptr; tt_heap_free(k); }
         if (!ret) break;
     }
     return ret;
@@ -2987,12 +3017,12 @@ static WINAPI int tt_EnumPropsA(HWND h, PROPENUMPROCA_ cb)
     int ret = -1;
     for (const auto &s : snap->items) {
         if (!s.atom) {
-            snap->cur_a = tt_w2acp((const WCHAR *)s.name.c_str(), -1);
-            if (!snap->cur_a) continue;
+            snap->cur_key = stage_prop_key_a(s.name);
+            if (!snap->cur_key) continue;
         }
-        LPCSTR key = s.atom ? (LPCSTR)s.atom : snap->cur_a;
+        LPCSTR key = s.atom ? (LPCSTR)s.atom : (LPCSTR)snap->cur_key;
         { tt::AppCall app; ret = cb(h, key, s.data); }
-        char *a = snap->cur_a; snap->cur_a = nullptr; free(a);
+        if (void *k = snap->cur_key) { snap->cur_key = nullptr; tt_heap_free(k); }
         if (!ret) break;
     }
     return ret;

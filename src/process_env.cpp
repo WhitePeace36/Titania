@@ -3851,7 +3851,7 @@ static WINAPI __attribute__((noinline, cold)) LPSTR cmdline_acp_slow(void)
     char *r = (char *)tt_heap_alloc(n, false);
     if (r) memcpy(r, host, n);   /* the program sees this address: from its heap */
     if (host != tt_cmdline_a) free(host);
-    if (!r) return tt_cmdline_a;
+    if (!r) return nullptr;
     char *expected = nullptr;
     if (!g_cmdline_acp_cache.compare_exchange_strong(expected, r, std::memory_order_acq_rel)) { tt_heap_free(r); r = expected; }
     return r;

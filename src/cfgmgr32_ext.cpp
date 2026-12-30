@@ -3431,7 +3431,10 @@ static void enumerate_ids_for_type(DWORD obj_type, std::vector<std::u16string> &
     auto push_unique = [&](const std::u16string &s) {
         if (s.empty()) return;
         std::u16string low = u16_lower_ascii(s);
-        if (seen.insert(low).second) out_ids.push_back(s);
+        if (seen.find(low) != seen.end()) return;
+        if (!tt::try_vec_grow(out_ids, out_ids.size() + 1u) || !tt::try_hash_insert_probe(seen)) return;
+        seen.insert(std::move(low));
+        out_ids.push_back(s);
     };
 
     if (obj_type == 3 /* DevObjectTypeDevice */) {
@@ -3440,15 +3443,18 @@ static void enumerate_ids_for_type(DWORD obj_type, std::vector<std::u16string> &
         auto pSz = lookup_fn<sz_t>("cfgmgr32", "CM_Get_Device_ID_List_SizeW");
         auto pLs = lookup_fn<ls_t>("cfgmgr32", "CM_Get_Device_ID_ListW");
         ULONG len = 0;
-        if (pSz && pLs && pSz(&len, nullptr, 0) == CR_SUCCESS && len > 1 && len <= 1048576u) {
-            std::vector<WCHAR> buf(len, 0);
-            if (pLs(nullptr, buf.data(), len, 0) == CR_SUCCESS) {
-                size_t i = 0;
-                while (i < len && buf[i]) {
-                    size_t st = i;
-                    while (i < len && buf[i]) i++;
-                    push_unique(std::u16string((const char16_t *)&buf[st], i - st));
-                    if (i < len) i++;
+        if (pSz && pLs && pSz(&len, nullptr, 0) == CR_SUCCESS && len > 1) {
+            std::vector<WCHAR> buf;
+            if (tt::try_vec_grow(buf, len)) {
+                buf.assign(len, 0);
+                if (pLs(nullptr, buf.data(), len, 0) == CR_SUCCESS) {
+                    size_t i = 0;
+                    while (i < len && buf[i]) {
+                        size_t st = i;
+                        while (i < len && buf[i]) i++;
+                        push_unique(std::u16string((const char16_t *)&buf[st], i - st));
+                        if (i < len) i++;
+                    }
                 }
             }
         }
@@ -3460,22 +3466,26 @@ static void enumerate_ids_for_type(DWORD obj_type, std::vector<std::u16string> &
         auto pIsz = lookup_fn<isz_t>("cfgmgr32", "CM_Get_Device_Interface_List_SizeW");
         auto pIls = lookup_fn<ils_t>("cfgmgr32", "CM_Get_Device_Interface_ListW");
         if (pEc && pIsz && pIls) {
-            for (ULONG idx = 0; idx < 256; idx++) {
+            for (ULONG idx = 0; ; idx++) {
                 GUID_ cg{};
                 if (pEc(idx, &cg, 1 /* CM_ENUMERATE_CLASSES_INTERFACE */) != CR_SUCCESS) break;
                 ULONG len = 0;
-                if (pIsz(&len, &cg, nullptr, 0) == CR_SUCCESS && len > 1 && len <= 1048576u) {
-                    std::vector<WCHAR> buf(len, 0);
-                    if (pIls(&cg, nullptr, buf.data(), len, 0) == CR_SUCCESS) {
-                        size_t i = 0;
-                        while (i < len && buf[i]) {
-                            size_t st = i;
-                            while (i < len && buf[i]) i++;
-                            push_unique(std::u16string((const char16_t *)&buf[st], i - st));
-                            if (i < len) i++;
+                if (pIsz(&len, &cg, nullptr, 0) == CR_SUCCESS && len > 1) {
+                    std::vector<WCHAR> buf;
+                    if (tt::try_vec_grow(buf, len)) {
+                        buf.assign(len, 0);
+                        if (pIls(&cg, nullptr, buf.data(), len, 0) == CR_SUCCESS) {
+                            size_t i = 0;
+                            while (i < len && buf[i]) {
+                                size_t st = i;
+                                while (i < len && buf[i]) i++;
+                                push_unique(std::u16string((const char16_t *)&buf[st], i - st));
+                                if (i < len) i++;
+                            }
                         }
                     }
                 }
+                if (idx == UINT32_MAX) break;
             }
         }
         tt::ScopedLock l(g_dq_lock);
@@ -3487,10 +3497,11 @@ static void enumerate_ids_for_type(DWORD obj_type, std::vector<std::u16string> &
         auto pEc = lookup_fn<ec_t>("cfgmgr32", "CM_Enumerate_Classes");
         ULONG fl = (obj_type == 4) ? 1u : 0u;
         if (pEc) {
-            for (ULONG idx = 0; idx < 256; idx++) {
+            for (ULONG idx = 0; ; idx++) {
                 GUID_ cg{};
                 if (pEc(idx, &cg, fl) != CR_SUCCESS) break;
                 push_unique(format_guid_u16(cg));
+                if (idx == UINT32_MAX) break;
             }
         }
     }

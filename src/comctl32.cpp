@@ -1417,21 +1417,24 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         UINT mask = snap.fMask;
         if (mask & 0x0001u) snap.fStyle = b.fStyle;
         if (mask & 0x0002u) { snap.clrFore = b.clrFore; snap.clrBack = b.clrBack; }
-        if ((mask & 0x0004u) && snap.lpText && snap.cch > 0 && snap.cch <= 0x1000000u) {
+        if ((mask & 0x0004u) && snap.lpText && snap.cch > 0) {
             if (m == 0x041C) {
                 WCHAR *dst = (WCHAR *)snap.lpText;
-                if (tt_probe_write_range(dst, (size_t)snap.cch * sizeof(WCHAR), &pst)) {
-                    size_t n = std::min<size_t>(b.text.size(), snap.cch - 1);
-                    if (n) memcpy(dst, b.text.data(), n * sizeof(WCHAR));
-                    dst[n] = 0;
+                size_t n = std::min<size_t>(b.text.size(), (size_t)snap.cch - 1u);
+                size_t wb = 0;
+                if (tt::checked_mul(n + 1u, sizeof(WCHAR), &wb) && tt_probe_write_range(dst, wb, &pst)) {
+                    if (n) (void)tt_poke_copy(dst, b.text.data(), n * sizeof(WCHAR));
+                    WCHAR z = 0;
+                    (void)tt_poke_copy(dst + n, &z, sizeof z);
                 }
             } else {
                 char *dst = (char *)snap.lpText;
-                if (tt_probe_write_range(dst, snap.cch, &pst)) {
-                    std::string s = pager_w2a((const WCHAR *)b.text.c_str());
-                    size_t n = std::min<size_t>(s.size(), snap.cch - 1);
-                    if (n) memcpy(dst, s.data(), n);
-                    dst[n] = '\0';
+                std::string s = pager_w2a((const WCHAR *)b.text.c_str());
+                size_t n = std::min<size_t>(s.size(), (size_t)snap.cch - 1u);
+                if (tt_probe_write_range(dst, n + 1u, &pst)) {
+                    if (n) (void)tt_poke_copy(dst, s.data(), n);
+                    char z = '\0';
+                    (void)tt_poke_copy(dst + n, &z, 1u);
                 }
             }
         }
@@ -2994,7 +2997,7 @@ LRESULT call_chain(subclass_chain *c, HWND h, int level, UINT msg, WPARAM w, LPA
             size_t n = (size_t)(uintptr_t)p;
             if (running.size() > n) running.resize(n);
         });
-    if (!tt_code_callable((const void *)s.proc)) {
+    if (!tt_code_callable((const void *)s.proc) || !tt::try_vec_grow(running, running.size() + 1u)) {
         run_undo.back();
         if (running.size() > base) running.resize(base);
         return 0;
@@ -3121,6 +3124,11 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
             } else {
                 subclass_chain *nc = new (std::nothrow) subclass_chain();
                 if (!nc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                if (!tt::try_vec_grow(nc->procs, 1u) || !tt::try_hash_insert_probe(*chains)) {
+                    delete nc;
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
                 nc->hwnd = h;
                 nc->procs.push_back({ proc, id, ref, false });
                 fresh = nc;               /* install_undo owns initial ref */
@@ -3151,8 +3159,17 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
                 if (!cur->destroyed) cur->pending_uninstall = false;
                 bool updated = false;
                 for (subclass &s : cur->procs) if (!s.removed && s.proc == proc && s.id == id) { s.ref = ref; updated = true; break; }   /* update the data */
-                if (!updated) cur->procs.push_back({ proc, id, ref, false });
-                done = true; done_ret = TRUE;
+                if (!updated) {
+                    if (!tt::try_vec_grow(cur->procs, cur->procs.size() + 1u)) {
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                        done = true; done_ret = FALSE;
+                    } else {
+                        cur->procs.push_back({ proc, id, ref, false });
+                        done = true; done_ret = TRUE;
+                    }
+                } else {
+                    done = true; done_ret = TRUE;
+                }
             }
         }
         { tt::NoStop ns; cur_u.held(nullptr); chain_unref(cur); }
@@ -3677,10 +3694,11 @@ static WINAPI int tt_ImageList_GetImageCount(void *h) { imagelist *p = il(h); re
 static WINAPI BOOL tt_ImageList_SetImageCount(void *h, UINT n)
 {
     imagelist *p = il(h);
-    if (!p || n > 65535u) return FALSE;
+    if (!p || n > (UINT)INT_MAX) return FALSE;
+    if (n > p->images.size() && !tt::try_vec_grow(p->images, (size_t)n)) return FALSE;
     for (size_t k = n; k < p->images.size(); k++) destroy_icon(p->images[k].icon);
     p->images.resize(n);
-    p->max_images = std::min((int)n + 1, 65535);
+    p->max_images = (int)n < INT_MAX ? (int)n + 1 : INT_MAX;
     p->atlas_dirty = true;
     return TRUE;
 }
@@ -7397,7 +7415,7 @@ struct MruUnwindOwned {
     T *p;
     tt::UnwindUndo undo;
     __attribute__((always_inline)) explicit MruUnwindOwned(T *x)
-        : p(x), undo(x, [](void *q) { delete static_cast<T *>(q); }) {}
+        : p(x), undo(x, [](void *q) { if (q && !tt_unwind_ending) delete static_cast<T *>(q); }) {}
     __attribute__((always_inline)) ~MruUnwindOwned() { undo.end(); delete p; }
     T *operator->() const { return p; }
     explicit operator bool() const { return p != nullptr; }
@@ -7405,36 +7423,80 @@ struct MruUnwindOwned {
     MruUnwindOwned &operator=(const MruUnwindOwned &) = delete;
 };
 
+void mru_free_scratch(void *q)
+{
+    if (q && !tt_unwind_ending) tt_heap_free(q);
+}
+
+BYTE *mru_stage_pair(size_t a_bytes, size_t b_bytes, size_t *off_b)
+{
+    size_t a_pad = 0, total = 0;
+    if (!tt::checked_add(a_bytes, (size_t)15u, &a_pad)) return nullptr;
+    a_pad &= ~(size_t)15u;
+    if (!tt::checked_add(a_pad, b_bytes, &total)) return nullptr;
+    BYTE *buf = (BYTE *)tt_heap_alloc(total, false);
+    if (!buf) return nullptr;
+    *off_b = a_pad;
+    return buf;
+}
+
 int mru_find_match_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn, bool unicode,
                             const std::u16string &sw, const std::string &sa, size_t *out_pos)
 {
     for (const auto &c : cands) {
         const WCHAR *cw = c.data.size() >= sizeof(WCHAR) ? (const WCHAR *)c.data.data() : (const WCHAR *)u"";
+        size_t cw_max = c.data.size() / sizeof(WCHAR);
+        size_t cw_len = 0;
+        while (cw_len < cw_max && cw[cw_len]) cw_len++;
         bool eq = false;
         if (cmp_fn) {
             if (!tt_code_callable(cmp_fn)) return -1;
             if (unicode) {
                 typedef int (WINAPI *cmpw_t)(LPCWSTR, LPCWSTR);
+                size_t a_bytes = (sw.size() + 1u) * sizeof(WCHAR);
+                size_t b_bytes = (cw_len + 1u) * sizeof(WCHAR);
+                size_t off_b = 0;
+                BYTE *buf = mru_stage_pair(a_bytes, b_bytes, &off_b);
+                if (!buf) continue;
+                memcpy(buf, sw.c_str(), a_bytes);
+                if (cw_len) memcpy(buf + off_b, cw, cw_len * sizeof(WCHAR));
+                WCHAR z = 0;
+                memcpy(buf + off_b + cw_len * sizeof(WCHAR), &z, sizeof z);
                 int r;
-                { tt::AppCall app; r = ((cmpw_t)cmp_fn)((LPCWSTR)sw.c_str(), cw); }
+                {
+                    tt::UnwindUndo buf_undo(buf, mru_free_scratch);
+                    { tt::AppCall app; r = ((cmpw_t)cmp_fn)((LPCWSTR)buf, (LPCWSTR)(buf + off_b)); }
+                    buf_undo.end();
+                }
+                tt_heap_free(buf);
                 eq = (r == 0);
             } else {
                 typedef int (WINAPI *cmpa_t)(LPCSTR, LPCSTR);
-                char *ca = tt_w2acp(cw, -1);
-                if (!ca) continue;
+                char *ca = cw_len ? tt_w2acp(cw, (int)cw_len) : nullptr;
+                if (cw_len && !ca) continue;
+                size_t a_bytes = sa.size() + 1u;
+                size_t b_bytes = ca ? (strlen(ca) + 1u) : 1u;
+                size_t off_b = 0;
+                BYTE *buf = mru_stage_pair(a_bytes, b_bytes, &off_b);
+                if (!buf) { free(ca); continue; }
+                memcpy(buf, sa.c_str(), a_bytes);
+                if (ca) memcpy(buf + off_b, ca, b_bytes);
+                else buf[off_b] = '\0';
+                free(ca);
                 int r;
                 {
-                    tt::UnwindUndo ca_undo(ca, free);
-                    { tt::AppCall app; r = ((cmpa_t)cmp_fn)(sa.c_str(), ca); }
-                    ca_undo.end();
+                    tt::UnwindUndo buf_undo(buf, mru_free_scratch);
+                    { tt::AppCall app; r = ((cmpa_t)cmp_fn)((LPCSTR)buf, (LPCSTR)(buf + off_b)); }
+                    buf_undo.end();
                 }
-                free(ca);
+                tt_heap_free(buf);
                 eq = (r == 0);
             }
         } else {
             const char16_t *a = sw.c_str(), *b = (const char16_t *)cw;
-            while (*a && *b && tt_downcase16_hot(*a) == tt_downcase16_hot(*b)) { a++; b++; }
-            eq = (*a == 0 && *b == 0);
+            size_t bi = 0;
+            while (*a && bi < cw_len && tt_downcase16_hot(*a) == tt_downcase16_hot(b[bi])) { a++; bi++; }
+            eq = (*a == 0 && bi == cw_len);
         }
         if (eq) {
             if (out_pos) *out_pos = c.order_pos;
@@ -7455,9 +7517,20 @@ int mru_find_bin_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn,
             if (!tt_code_callable(cmp_fn)) return -1;
             typedef int (WINAPI *cmpb_t)(const void *, const void *, UINT);
             UINT min_cb = std::min<UINT>(cb, (UINT)c.data.size());
-            const void *b_ptr = c.data.empty() ? (const void *)&empty_byte : (const void *)c.data.data();
+            size_t a_bytes = cb ? (size_t)cb : 1u;
+            size_t b_bytes = c.data.empty() ? 1u : c.data.size();
+            size_t off_b = 0;
+            BYTE *buf = mru_stage_pair(a_bytes, b_bytes, &off_b);
+            if (!buf) continue;
+            if (cb) memcpy(buf, a_ptr, cb); else buf[0] = 0;
+            if (!c.data.empty()) memcpy(buf + off_b, c.data.data(), c.data.size()); else buf[off_b] = 0;
             int r;
-            { tt::AppCall app; r = ((cmpb_t)cmp_fn)(a_ptr, b_ptr, min_cb); }
+            {
+                tt::UnwindUndo buf_undo(buf, mru_free_scratch);
+                { tt::AppCall app; r = ((cmpb_t)cmp_fn)(buf, buf + off_b, min_cb); }
+                buf_undo.end();
+            }
+            tt_heap_free(buf);
             eq = (r == 0);
         } else {
             eq = (c.data.size() == cb) && (cb == 0 || memcmp(c.data.data(), a_ptr, cb) == 0);

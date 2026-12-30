@@ -301,7 +301,7 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
             clk.unlock();
             return copy_port_msg_out(rep, reply_msg, nullptr);
         }
-        if (ws->ch->aborted_replies.count(mid) || ws->ch->disconnected || tt_process_only_exiter()) {
+        if (ws->ch->aborted_replies.count(mid) || !ws->ch->waiting_replies.count(mid) || ws->ch->disconnected || tt_process_only_exiter()) {
             ws->ch->stop_waiting(mid);
             clk.unlock();
             {
@@ -405,6 +405,8 @@ static WINAPI NTSTATUS tt_NtAlpcCancelMessage(HANDLE port_h, ULONG flags, ALPC_C
             if (sender->waiting_replies.count(ctx.MessageId)) {
                 if (sender->aborted_replies.count(ctx.MessageId) || alpc_hash_insert_oom_ok(sender->aborted_replies))
                     sender->aborted_replies.insert(ctx.MessageId);
+                else
+                    sender->waiting_replies.erase(ctx.MessageId);
                 pthread_cond_broadcast(&sender->cv);
             }
         }
@@ -819,12 +821,15 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformation(HANDLE port_h, ULONG info_class
     }
     case ALPC_PORT_SERVER_SESSION_INFO: {
         ULONG need = sizeof(ALPC_SERVER_SESSION_INFORMATION_);
-        if (ret_len) memcpy(ret_len, &need, sizeof need);
+        if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) return ST_ACCESS_VIOLATION;
         if (len < need) return ST_INFO_LENGTH_MISMATCH;
         ALPC_SERVER_SESSION_INFORMATION_ ssi{};
-        ssi.SessionId = tt_session_id();
+        extern uint8_t *tt_current_peb(void);
+        ULONG sid = tt_session_id();
+        if (uint8_t *peb = tt_current_peb()) (void)tt_peek_u32(peb + PEB_SessionId, &sid);
+        ssi.SessionId = sid;
         ssi.ProcessId = (ULONG)(uintptr_t)current_cid().UniqueProcess;
-        memcpy(info, &ssi, sizeof ssi);
+        if (!tt_poke_copy(info, &ssi, sizeof ssi)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     default:
