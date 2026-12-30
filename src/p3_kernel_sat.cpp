@@ -17,6 +17,7 @@
 #include "util/com_alloc.h"
 #include "util/oleaut_decl.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/read_once.h"
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
@@ -494,20 +495,32 @@ static WINAPI HANDLE tt_WinStationOpenServerW(const WCHAR *pServerName)
     return h;
 }
 
+static bool winsta_acp_to_w(const std::string &a, std::vector<WCHAR> &wbuf)
+{
+    if (a.size() >= (size_t)INT_MAX) return false;
+    int need = tt_acp_to_utf16(a.c_str(), -1, nullptr, 0);
+    if (need < 0) return false;
+    size_t sz = need > 0 ? (size_t)need : 1u;
+    if (!tt::try_vec_grow(wbuf, sz)) return false;
+    wbuf.assign(sz, 0);
+    if (need > 0) tt_acp_to_utf16(a.c_str(), -1, wbuf.data(), need);
+    return true;
+}
+
 static WINAPI HANDLE tt_WinStationOpenServerA(const char *pServerName)
 {
     if (!pServerName) return tt_WinStationOpenServerW(nullptr);
-    size_t len = 0;
-    if (!tt_safe_strnlen(pServerName, 1, 255, &len)) {
+    std::string a;
+    if (!tt_peek_guest_astr(pServerName, a)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    char abuf[256] = {};
-    if (len) memcpy(abuf, pServerName, len);
-    WCHAR wbuf[256] = {};
-    tt_acp_to_utf16(abuf, -1, wbuf, 256);
-    wbuf[255] = 0;
-    return tt_WinStationOpenServerW(wbuf);
+    std::vector<WCHAR> wbuf;
+    if (!winsta_acp_to_w(a, wbuf)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    return tt_WinStationOpenServerW(wbuf.data());
 }
 
 static WINAPI BOOLEAN tt_WinStationCloseServer(HANDLE hServer)
@@ -723,7 +736,7 @@ static WINAPI BOOLEAN tt_WinStationCheckLoopBack(HANDLE hServer, ULONG LogonId, 
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (pTargetServerName) {
         size_t slen = 0;
-        if (!tt_safe_wcsnlen(pTargetServerName, 256, &slen)) {
+        if (!tt_peek_len(pTargetServerName, &slen)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -896,7 +909,7 @@ static WINAPI BOOLEAN tt_WinStationConnectW(HANDLE hServer, ULONG LogonId, ULONG
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (pPassword) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(pPassword, 512, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_peek_len(pPassword, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     ULONG s1 = 0, s2 = 0;
     if (!winsta_resolve_session(LogonId, &s1) || !winsta_resolve_session(TargetLogonId, &s2)) {
@@ -910,7 +923,7 @@ static WINAPI BOOLEAN tt_WinStationConnectA(HANDLE hServer, ULONG LogonId, ULONG
 {
     if (pPassword) {
         size_t len = 0;
-        if (!tt_safe_strnlen(pPassword, 1, 512, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_peek_len(pPassword, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     return tt_WinStationConnectW(hServer, LogonId, TargetLogonId, nullptr, bWait);
 }
@@ -947,13 +960,13 @@ static WINAPI BOOLEAN tt_WinStationReset(HANDLE hServer, ULONG LogonId, BOOLEAN 
 static WINAPI BOOLEAN tt_WinStationRenameW(HANDLE hServer, const WCHAR *pOldName, const WCHAR *pNewName)
 {
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    size_t olen = 0, nlen = 0;
-    if (!pOldName || !pNewName || !tt_safe_wcsnlen(pOldName, 33, &olen) || !tt_safe_wcsnlen(pNewName, 33, &nlen) ||
-        olen == 0 || nlen == 0) {
+    std::u16string wold, wnew;
+    if (!pOldName || !pNewName || !tt_peek_guest_wstr(pOldName, wold) || !tt_peek_guest_wstr(pNewName, wnew) ||
+        wold.empty() || wnew.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!wstr_ieq_ascii(pOldName, "Console") && !wstr_ieq_ascii(pOldName, "Services")) {
+    if (!wstr_ieq_ascii((const WCHAR *)wold.c_str(), "Console") && !wstr_ieq_ascii((const WCHAR *)wold.c_str(), "Services")) {
         tt_set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND_);
         return FALSE;
     }
@@ -963,16 +976,18 @@ static WINAPI BOOLEAN tt_WinStationRenameW(HANDLE hServer, const WCHAR *pOldName
 static WINAPI BOOLEAN tt_WinStationRenameA(HANDLE hServer, const char *pOldName, const char *pNewName)
 {
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    size_t olen = 0, nlen = 0;
-    if (!pOldName || !pNewName || !tt_safe_strnlen(pOldName, 1, 33, &olen) || !tt_safe_strnlen(pNewName, 1, 33, &nlen) ||
-        olen == 0 || nlen == 0) {
+    std::string aold, anew;
+    if (!pOldName || !pNewName || !tt_peek_guest_astr(pOldName, aold) || !tt_peek_guest_astr(pNewName, anew) ||
+        aold.empty() || anew.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    WCHAR wold[64] = {}, wnew[64] = {};
-    tt_acp_to_utf16(pOldName, (int)olen, wold, 63);
-    tt_acp_to_utf16(pNewName, (int)nlen, wnew, 63);
-    return tt_WinStationRenameW(hServer, wold, wnew);
+    std::vector<WCHAR> wold, wnew;
+    if (!winsta_acp_to_w(aold, wold) || !winsta_acp_to_w(anew, wnew)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    return tt_WinStationRenameW(hServer, wold.data(), wnew.data());
 }
 static WINAPI BOOLEAN tt_WinStationShadow(HANDLE hServer, const WCHAR *pTargetServerName, ULONG TargetLogonId, BYTE HotkeyVk, USHORT HotkeyModifier)
 {
@@ -980,7 +995,7 @@ static WINAPI BOOLEAN tt_WinStationShadow(HANDLE hServer, const WCHAR *pTargetSe
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (pTargetServerName) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(pTargetServerName, 256, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_peek_len(pTargetServerName, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     ULONG sid = 0;
     if (!winsta_resolve_session(TargetLogonId, &sid)) { tt_set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
@@ -1150,14 +1165,17 @@ static WINAPI HANDLE tt_ServerLicensingOpenW(const WCHAR *pServerName)
 static WINAPI HANDLE tt_ServerLicensingOpenA(const char *pServerName)
 {
     if (!pServerName) return tt_ServerLicensingOpenW(nullptr);
-    size_t len = 0;
-    if (!tt_safe_strnlen(pServerName, 1, 255, &len)) {
+    std::string a;
+    if (!tt_peek_guest_astr(pServerName, a)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    WCHAR wbuf[256] = {};
-    if (len) tt_acp_to_utf16(pServerName, (int)len, wbuf, 255);
-    return tt_ServerLicensingOpenW(wbuf);
+    std::vector<WCHAR> wbuf;
+    if (!winsta_acp_to_w(a, wbuf)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    return tt_ServerLicensingOpenW(wbuf.data());
 }
 static WINAPI void tt_ServerLicensingClose(HANDLE hServer)
 {
@@ -1273,7 +1291,7 @@ static WINAPI BOOLEAN tt__WinStationCallback(HANDLE hServer, ULONG LogonId, cons
 {
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     size_t len = 0;
-    if (!pPhone || !tt_safe_wcsnlen(pPhone, 256, &len) || len == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!pPhone || !tt_peek_len(pPhone, &len) || len == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ULONG sid = 0;
     if (!winsta_resolve_session(LogonId, &sid)) { tt_set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
@@ -1283,7 +1301,7 @@ static WINAPI BOOLEAN tt__WinStationCheckForApplicationName(HANDLE hServer, ULON
 {
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     size_t len = 0;
-    if (!pAppName || !tt_safe_wcsnlen(pAppName, 260, &len) || !pfResult || !tt_mem_writable(pfResult, sizeof(BOOLEAN))) {
+    if (!pAppName || !tt_peek_len(pAppName, &len) || !pfResult || !tt_mem_writable(pfResult, sizeof(BOOLEAN))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1296,7 +1314,7 @@ static WINAPI BOOLEAN tt__WinStationCheckForApplicationName(HANDLE hServer, ULON
 static WINAPI BOOLEAN tt__WinStationFUSCanRemoteUserDisconnect(ULONG SessionId, const WCHAR *pUser, const WCHAR *pDomain)
 {
     size_t ulen = 0, dlen = 0;
-    if ((pUser && !tt_safe_wcsnlen(pUser, 256, &ulen)) || (pDomain && !tt_safe_wcsnlen(pDomain, 256, &dlen))) {
+    if ((pUser && !tt_peek_len(pUser, &ulen)) || (pDomain && !tt_peek_len(pDomain, &dlen))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1322,8 +1340,8 @@ static WINAPI BOOLEAN tt__WinStationNotifyLogon(BOOLEAN fAdmin, HANDLE hToken, c
 {
     (void)fAdmin; (void)Flags; (void)pUserConfig;
     size_t len = 0;
-    if ((pDomain && !tt_safe_wcsnlen(pDomain, 256, &len)) || (pUser && !tt_safe_wcsnlen(pUser, 256, &len)) ||
-        (pPassword && !tt_safe_wcsnlen(pPassword, 512, &len))) {
+    if ((pDomain && !tt_peek_len(pDomain, &len)) || (pUser && !tt_peek_len(pUser, &len)) ||
+        (pPassword && !tt_peek_len(pPassword, &len))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1814,16 +1832,12 @@ class VssBackupComponentsImpl final : public tt::Com<VssBackupComponentsImpl, IV
 
     static bool copy_opt_wstr(const WCHAR *p, std::u16string &out)
     {
-        out.clear();
-        if (!p) return true;
-        return tt_probe_copy_wstr(p, out, 4096);
+        return tt_peek_guest_wstr(p, out, true);
     }
 
     static bool copy_req_wstr(const WCHAR *p, std::u16string &out)
     {
-        out.clear();
-        if (!p) return false;
-        return tt_probe_copy_wstr(p, out, 4096) && !out.empty();
+        return tt_peek_guest_wstr(p, out, false) && !out.empty();
     }
 
 public:
@@ -1843,7 +1857,7 @@ public:
     HRESULT WINAPI InitializeForBackup(WCHAR *bstrXML) override
     {
         std::u16string xml;
-        if (bstrXML && !tt_probe_copy_wstr(bstrXML, xml, 65536)) return E_INVALIDARG;
+        if (bstrXML && !tt_peek_guest_wstr(bstrXML, xml)) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
         backup_init_ = true;
         loaded_xml_ = std::move(xml);
@@ -1861,7 +1875,7 @@ public:
     HRESULT WINAPI InitializeForRestore(WCHAR *bstrXML) override
     {
         std::u16string xml;
-        if (bstrXML && !tt_probe_copy_wstr(bstrXML, xml, 65536)) return E_INVALIDARG;
+        if (bstrXML && !tt_peek_guest_wstr(bstrXML, xml)) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
         restore_init_ = true;
         loaded_xml_ = std::move(xml);
@@ -2488,7 +2502,7 @@ public:
     HRESULT WINAPI LoadFromXML(WCHAR *bstrXML) override
     {
         std::u16string s;
-        if (!bstrXML || !tt_probe_copy_wstr(bstrXML, s, 65536)) return E_INVALIDARG;
+        if (!bstrXML || !tt_peek_guest_wstr(bstrXML, s)) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
         xml_ = std::move(s);
         return S_OK;
@@ -2512,7 +2526,7 @@ public:
         if (!ppMetadata || !tt_mem_writable(ppMetadata, sizeof(*ppMetadata))) return E_INVALIDARG;
         *ppMetadata = nullptr;
         std::u16string name;
-        if (!writerName || !tt_probe_copy_wstr(writerName, name, 4096) || name.empty()) return E_INVALIDARG;
+        if (!writerName || !tt_peek_guest_wstr(writerName, name) || name.empty()) return E_INVALIDARG;
         std::u16string xml = u"<WRITER_METADATA writerId=\"" + tt_guid_format_w(writerId, false, true) + u"\" name=\"" + name + u"\"/>";
         auto *m = new (std::nothrow) VssExamineWriterMetadataImpl(std::move(xml));
         if (!m) return E_OUTOFMEMORY;
@@ -2523,7 +2537,7 @@ public:
     HRESULT WINAPI LoadMetadata(const WCHAR *metadata, DWORD) override
     {
         std::u16string s;
-        if (!metadata || !tt_probe_copy_wstr(metadata, s, 65536) || s.empty()) return E_INVALIDARG;
+        if (!metadata || !tt_peek_guest_wstr(metadata, s) || s.empty()) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
         meta_xml_ = std::move(s);
         return S_OK;
@@ -2665,9 +2679,8 @@ static WINAPI HRESULT vss_writer_initialize(void *self, GUID idWriter, const WCH
                                             DWORD aws, DWORD bIOThrottlingOnly, const WCHAR *wszWriterInstanceName)
 {
     (void)dwTimeoutFreeze; (void)aws; (void)bIOThrottlingOnly; (void)wszWriterInstanceName;
-    size_t nlen = 0;
-    if (!self || !wszWriterName || !tt_safe_wcsnlen(wszWriterName, 4096, &nlen)) return E_INVALIDARG;
-    std::u16string name((const char16_t *)wszWriterName, nlen);
+    std::u16string name;
+    if (!self || !wszWriterName || !tt_peek_guest_wstr(wszWriterName, name)) return E_INVALIDARG;
     tt::ScopedLock lk(g_vss_lock);
     auto &w = g_vss_writers[self];
     w.id = idWriter;
@@ -2685,9 +2698,8 @@ static WINAPI HRESULT vss_jet_writer_initialize(void *self, GUID idWriter, const
                                                 DWORD dwFlags)
 {
     (void)bSystemService; (void)wszFilesToInclude; (void)wszFilesToExclude; (void)dwFlags;
-    size_t nlen = 0;
-    if (!self || !wszWriterName || !tt_safe_wcsnlen(wszWriterName, 4096, &nlen)) return E_INVALIDARG;
-    std::u16string name((const char16_t *)wszWriterName, nlen);
+    std::u16string name;
+    if (!self || !wszWriterName || !tt_peek_guest_wstr(wszWriterName, name)) return E_INVALIDARG;
     tt::ScopedLock lk(g_vss_lock);
     auto &w = g_vss_writers[self];
     w.id = idWriter;
@@ -2810,7 +2822,7 @@ static WINAPI HRESULT vss_writer_get_snap_dev_name(const void *self, const WCHAR
 {
     if (!self || !orig || !snap || !tt_mem_writable(snap, sizeof(*snap))) return E_INVALIDARG;
     size_t olen = 0;
-    if (!tt_safe_wcsnlen(orig, 4096, &olen) || olen == 0) return E_INVALIDARG;
+    if (!tt_peek_len(orig, &olen) || olen == 0) return E_INVALIDARG;
     *snap = nullptr;
     return S_FALSE;
 }
@@ -2827,9 +2839,9 @@ static WINAPI HRESULT vss_writer_install_alt(void *self, GUID idWriter, GUID idP
 }
 static WINAPI bool vss_writer_is_path_affected(const void *self, const WCHAR *path)
 {
-    size_t plen = 0;
-    if (!self || !path || !tt_safe_wcsnlen(path, 4096, &plen) || plen == 0) return false;
-    std::u16string pcopy((const char16_t *)path, plen);
+    std::u16string pcopy;
+    if (!self || !path || !tt_peek_guest_wstr(path, pcopy) || pcopy.empty()) return false;
+    const size_t plen = pcopy.size();
     tt::ScopedLock lk(g_vss_lock);
     auto it = g_vss_writers.find(const_cast<void *>(self));
     if (it == g_vss_writers.end()) return false;
@@ -2862,7 +2874,7 @@ static WINAPI bool vss_writer_on_io_vol(void *self, WCHAR *vol, GUID g1, GUID g2
     if (!self) return false;
     if (vol) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(vol, 4096, &len)) return false;
+        if (!tt_peek_len(vol, &len)) return false;
     }
     tt::ScopedLock lk(g_vss_lock);
     auto it = g_vss_writers.find(self);
@@ -2947,7 +2959,7 @@ static WINAPI HRESULT vss_load_snapshot_set_desc(const WCHAR *wszXML, void **ppD
     if (!ppDesc || !tt_mem_writable(ppDesc, sizeof(*ppDesc))) return E_POINTER;
     *ppDesc = nullptr;
     std::u16string xml;
-    if (!wszXML || !tt_probe_copy_wstr(wszXML, xml, 65536) || xml.empty()) return E_INVALIDARG;
+    if (!wszXML || !tt_peek_guest_wstr(wszXML, xml) || xml.empty()) return E_INVALIDARG;
     auto *d = new (std::nothrow) VssSnapshotSetDescImpl(id, 0, std::move(xml));
     if (!d) return E_OUTOFMEMORY;
     *ppDesc = static_cast<IVssSnapshotSetDescription_ *>(d);
@@ -2971,7 +2983,7 @@ static WINAPI HRESULT tt_CreateVssExamineWriterMetadataInternal(WCHAR *bstrXML, 
     if (!ppMetadata || !tt_mem_writable(ppMetadata, sizeof(*ppMetadata))) return E_POINTER;
     *ppMetadata = nullptr;
     std::u16string xml;
-    if (!bstrXML || !tt_probe_copy_wstr(bstrXML, xml, 65536) || xml.empty()) return E_INVALIDARG;
+    if (!bstrXML || !tt_peek_guest_wstr(bstrXML, xml) || xml.empty()) return E_INVALIDARG;
     auto *m = new (std::nothrow) VssExamineWriterMetadataImpl(std::move(xml));
     if (!m) return E_OUTOFMEMORY;
     *ppMetadata = static_cast<IVssExamineWriterMetadata_ *>(m);
@@ -4659,7 +4671,7 @@ static WINAPI DWORD tt_QueryChangesVirtualDisk(HANDLE h, const WCHAR *change_tra
     tt::Ref ref;
     if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
     size_t id_len = 0;
-    if (!change_tracking_id || !tt_safe_wcsnlen(change_tracking_id, 1024, &id_len) || id_len == 0)
+    if (!change_tracking_id || !tt_peek_len(change_tracking_id, &id_len) || id_len == 0)
         return ERROR_INVALID_PARAMETER;
     if (!range_count || !tt_mem_writable(range_count, sizeof(ULONG)))
         return ERROR_INVALID_PARAMETER;
@@ -5670,13 +5682,14 @@ DWORD sr_validate_drive(const WCHAR *pszDrive, char *out_drive)
 {
     *out_drive = 0;
     if (!pszDrive) return ERROR_SUCCESS;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(pszDrive, 260, &len)) return ERROR_INVALID_PARAMETER;
+    std::u16string d;
+    if (!tt_peek_guest_wstr(pszDrive, d)) return ERROR_INVALID_PARAMETER;
+    const size_t len = d.size();
     if (len == 0) return ERROR_SUCCESS;
-    WCHAR c = pszDrive[0];
-    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) || len < 2 || pszDrive[1] != ':')
+    WCHAR c = (WCHAR)d[0];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) || len < 2 || d[1] != u':')
         return 15u /* ERROR_INVALID_DRIVE */;
-    if (len > 3 || (len == 3 && pszDrive[2] != '\\' && pszDrive[2] != '/'))
+    if (len > 3 || (len == 3 && d[2] != u'\\' && d[2] != u'/'))
         return 15u /* ERROR_INVALID_DRIVE */;
     WCHAR root[4] = { (WCHAR)tt_ascii_toupper((uint32_t)c), ':', '\\', 0 };
     typedef UINT (WINAPI *gdt_t)(const WCHAR *);

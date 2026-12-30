@@ -692,7 +692,8 @@ public:
     IMemInputPin_ *input_ = nullptr;
     IMemAllocator_ *alloc_ = nullptr;
     OutputPin(BaseFilter *f, const WCHAR *name, const WCHAR *id = nullptr) : BasePin(f, PINDIR_OUTPUT, name, id) {}
-    ~OutputPin() override;
+    ~OutputPin() override = default;
+    [[gnu::cold]] static void destroy(void *p);
     HRESULT WINAPI Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt) override;
     HRESULT WINAPI ReceiveConnection(IPin_ *, const AM_MEDIA_TYPE *) override { return E_UNEXPECTED; }
     HRESULT WINAPI EndOfStream() override { return E_UNEXPECTED; }
@@ -945,19 +946,32 @@ public:
     BasePin *pin(size_t i) { return i < pins_.size() ? pins_[i] : nullptr; }
 };
 
-inline OutputPin::~OutputPin()
+inline void OutputPin::destroy(void *p)
 {
-    IMemAllocator_ *alloc = alloc_; alloc_ = nullptr;
-    IMemInputPin_ *input = input_; input_ = nullptr;
-    tt::CallRefs refs;
-    if (input) refs.hold(input, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
-    if (alloc) {
-        weak_drain(&alloc_);
-        refs.hold(alloc, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
-        if (tt_probe_com_slots(alloc, { 6 })) {
-            tt::AppCall app;
-            alloc->Decommit();
+    auto *self = static_cast<OutputPin *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (self->alloc_ || self->input_) {
+        tt::UnwindUndo retry(self, destroy);
+        if (IMemAllocator_ *alloc = self->alloc_) {
+            self->alloc_ = nullptr;
+            weak_drain(&self->alloc_);
+            tt::UnwindUndo u_al(alloc, [](void *x) {
+                if (x && !tt_unwind_ending) tt::com_release_safe(static_cast<IMemAllocator_ *>(x));
+            });
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (tt_probe_com_slots(alloc, { 6 })) {
+                tt::AppCall app;
+                alloc->Decommit();
+            }
+            u_al.end();
+            tt::com_release_safe(alloc);
         }
+        if (IMemInputPin_ *input = self->input_) {
+            self->input_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(input);
+        }
+        retry.end();
     }
 }
 inline bool OutputPin::adopt_conn(IMemInputPin_ *in, IMemAllocator_ *a, tt::CallRefs &refs)

@@ -13,6 +13,7 @@
 #include "util/code_ptr.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
@@ -111,7 +112,17 @@ constexpr HRESULT NTE_BAD_HASH = (HRESULT)0x80090002, NTE_BAD_KEY = (HRESULT)0x8
     CRYPT_E_NO_MATCH = (HRESULT)0x80092009, CRYPT_E_ASN1_BADTAG = (HRESULT)0x8009310B, TRUST_E_NOSIGNATURE = (HRESULT)0x800B0100,
     CRYPT_E_BAD_ENCODE = (HRESULT)0x80092002;
 
-std::string wstr8(const WCHAR *w) { if (!w) return ""; char *u = tt_w2u(w, -1); std::string s(u); free(u); return s; }
+std::string wstr8(const WCHAR *w)
+{
+    if (!w) return "";
+    char *u = tt_w2u(w, -1);
+    if (!u) return "";
+    std::string s;
+    size_t n = strlen(u);
+    if (tt::try_str_reserve(s, n)) s.assign(u, n);
+    free(u);
+    return s;
+}
 bool wieq(const WCHAR *w, const char *a) { if (!w) return false; for (; *w && *a; w++, a++) if (tt_downcase16_hot(*w) != tt_downcase16_hot((WCHAR)(unsigned char)*a)) return false; return !*w && !*a; }
 
 const EVP_MD *md_by_algid(DWORD a, std::string *name)
@@ -707,16 +718,24 @@ typedef int (WINAPI *capi_wc2mb_t)(UINT, DWORD, const WCHAR *, int, char *, int,
 
 static std::vector<WCHAR> acp_to_w(const char *s, size_t alen)
 {
+    std::vector<WCHAR> w;
     auto mb2wc = (capi_mb2wc_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
-    if (mb2wc) {
+    if (mb2wc && alen <= (size_t)INT_MAX) {
         int n = mb2wc(0 /* CP_ACP */, 0, s, (int)alen, nullptr, 0);
-        if (n > 0) {
-            std::vector<WCHAR> w((size_t)n + 1, 0);
+        if (n > 0 && tt::try_vec_grow(w, (size_t)n + 1)) {
+            w.assign((size_t)n + 1, 0);
             int got = mb2wc(0 /* CP_ACP */, 0, s, (int)alen, w.data(), n);
             if (got > 0) { w.resize((size_t)got + 1); w[got] = 0; return w; }
+            w.clear();
         }
     }
-    return cr::u2w(std::string(s, alen));
+    std::string tmp;
+    if (!tt::try_str_reserve(tmp, alen)) {
+        if (tt::try_vec_grow(w, 1)) w.assign(1, 0);
+        return w;
+    }
+    tmp.assign(s, alen);
+    return cr::u2w(tmp);
 }
 static std::string w_to_acp(const std::vector<WCHAR> &w)
 {
@@ -876,13 +895,11 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_provider_ex_w_ms(const WC
     if (!prov_name) return fail(ERROR_INVALID_PARAMETER);
     /* Win11 26100 (S120-NSC-45): CRYPT_USER_DEFAULT without CRYPT_DELETE_DEFAULT fails ERROR_CALL_NOT_IMPLEMENTED */
     if (user) return fail(ERROR_CALL_NOT_IMPLEMENTED);
-    size_t wlen = 0;
-    if (!tt_safe_wcsnlen(prov_name, 1024, &wlen)) return fail(ERROR_INVALID_PARAMETER);
-    if (wlen == 0 || wlen >= 1024) return fail(ERROR_INVALID_PARAMETER);
-    std::vector<WCHAR> wcopy(wlen + 1, 0);
-    memcpy(wcopy.data(), prov_name, wlen * sizeof(WCHAR));
-    std::string pname = wstr8(wcopy.data());
-    int vr = validate_provider_for_type(pname, wcopy.data(), type);
+    std::u16string wcopy;
+    if (!tt_peek_guest_wstr(prov_name, wcopy) || wcopy.empty()) return fail(ERROR_INVALID_PARAMETER);
+    size_t wlen = wcopy.size();
+    std::string pname = wstr8((const WCHAR *)wcopy.c_str());
+    int vr = validate_provider_for_type(pname, (const WCHAR *)wcopy.c_str(), type);
     if (vr == 1) return fail(0x8009001B /* NTE_PROV_TYPE_NO_MATCH */);
     if (vr != 0) return fail(0x80090013 /* NTE_BAD_PROVIDER */);
 
@@ -893,7 +910,7 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_provider_ex_w_ms(const WC
     HANDLE hk = nullptr;
     LONG r = rcreate(root, subkey.data(), 0, nullptr, 0, 0x0002 /* KEY_SET_VALUE */, nullptr, &hk, nullptr);
     if (r != 0) return fail((DWORD)r);
-    r = rset(hk, (const WCHAR *)u"Name", 0, 1 /* REG_SZ */, (const BYTE *)wcopy.data(), (DWORD)(wlen + 1) * sizeof(WCHAR));
+    r = rset(hk, (const WCHAR *)u"Name", 0, 1 /* REG_SZ */, (const BYTE *)wcopy.c_str(), (DWORD)(wlen + 1) * sizeof(WCHAR));
     rclose(hk);
     return r == 0 ? TRUE : fail((DWORD)r);
 }
@@ -909,10 +926,9 @@ static WINAPI TT_NOSP BOOL tt_CryptSetProviderExW(const WCHAR *prov_name, DWORD 
 }
 static WINAPI __attribute__((noinline)) BOOL crypt_set_provider_ex_a_ms(const char *prov_name, DWORD type, DWORD *reserved, DWORD flags)
 {
-    size_t alen = 0;
-    if (!tt_safe_strnlen(prov_name, 1, 1024, &alen)) return fail(ERROR_INVALID_PARAMETER);
-    if (alen >= 1024) return fail(ERROR_INVALID_PARAMETER);
-    std::vector<WCHAR> w = acp_to_w(prov_name, alen);
+    std::string acopy;
+    if (!tt_peek_guest_astr(prov_name, acopy)) return fail(ERROR_INVALID_PARAMETER);
+    std::vector<WCHAR> w = acp_to_w(acopy.c_str(), acopy.size());
     return tt_CryptSetProviderExW(w.data(), type, reserved, flags);
 }
 static WINAPI TT_NOSP BOOL tt_CryptSetProviderExA(const char *prov_name, DWORD type, DWORD *reserved, DWORD flags)
@@ -2124,18 +2140,17 @@ static WINAPI __attribute__((noinline)) BOOL cp_acquire_impl(ULONG_PTR *phProv, 
     std::string cont;
     bool has_cont = false;
     if (pszContainer) {
-        size_t clen = 0;
         if constexpr (std::is_same_v<C, WCHAR>) {
-            if (!tt_safe_wcsnlen(pszContainer, 1024, &clen) || clen >= 1024)
+            std::u16string tmp;
+            if (!tt_peek_guest_wstr(pszContainer, tmp))
                 return fail(ERROR_INVALID_PARAMETER);
-            std::vector<WCHAR> tmp(clen + 1, 0);
-            if (clen) memcpy(tmp.data(), pszContainer, clen * sizeof(WCHAR));
-            cont = cr::w2u(tmp.data());
+            cont = cr::w2u((const WCHAR *)tmp.c_str());
         } else {
-            if (!tt_safe_strnlen(pszContainer, 1, 1024, &clen) || clen >= 1024)
+            std::string tmp;
+            if (!tt_peek_guest_astr(pszContainer, tmp))
                 return fail(ERROR_INVALID_PARAMETER);
-            if (clen) {
-                std::vector<WCHAR> w = acp_to_w(pszContainer, clen);
+            if (!tmp.empty()) {
+                std::vector<WCHAR> w = acp_to_w(tmp.c_str(), tmp.size());
                 cont = cr::w2u(w.data());
             }
         }
@@ -2173,19 +2188,18 @@ static WINAPI __attribute__((noinline)) BOOL cp_acquire_impl(ULONG_PTR *phProv, 
                 return fail(ERROR_INVALID_PARAMETER);
             }
             if (vt.pszProvName) {
-                size_t plen = 0;
                 std::string raw_name;
                 if constexpr (std::is_same_v<C, WCHAR>) {
-                    if (!tt_safe_wcsnlen(vt.pszProvName, 512, &plen) || plen >= 512)
+                    std::u16string tmp;
+                    if (!tt_peek_guest_wstr(vt.pszProvName, tmp))
                         return fail(ERROR_INVALID_PARAMETER);
-                    std::vector<WCHAR> tmp(plen + 1, 0);
-                    if (plen) memcpy(tmp.data(), vt.pszProvName, plen * sizeof(WCHAR));
-                    raw_name = cr::w2u(tmp.data());
+                    raw_name = cr::w2u((const WCHAR *)tmp.c_str());
                 } else {
-                    if (!tt_safe_strnlen(vt.pszProvName, 1, 512, &plen) || plen >= 512)
+                    std::string tmp;
+                    if (!tt_peek_guest_astr(vt.pszProvName, tmp))
                         return fail(ERROR_INVALID_PARAMETER);
-                    if (plen) {
-                        std::vector<WCHAR> w = acp_to_w(vt.pszProvName, plen);
+                    if (!tmp.empty()) {
+                        std::vector<WCHAR> w = acp_to_w(tmp.c_str(), tmp.size());
                         raw_name = cr::w2u(w.data());
                     }
                 }
@@ -3262,12 +3276,10 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS_ bcrypt_open_mlkem_ms(voi
     if (!capi_probe_writable_ptr(out, sizeof *out)) return ST_INVALID_PARAMETER;
     if (flags) return ST_INVALID_PARAMETER;
     if (impl) {
-        size_t imlen = 0;
-        if (!tt_safe_cwcsnlen(impl, 256, &imlen) || imlen >= 256)
+        std::u16string imw;
+        if (!tt_peek_guest_wstr(impl, imw))
             return (NTSTATUS_)0xC0000225u; /* STATUS_NOT_FOUND */
-        WCHAR imbuf[256] = {};
-        if (imlen) memcpy(imbuf, impl, imlen * sizeof(WCHAR));
-        std::string imp = wstr8(imbuf);
+        std::string imp = wstr8((const WCHAR *)imw.c_str());
         if (!imp.empty() && strcasecmp(imp.c_str(), "Microsoft Primitive Provider") != 0)
             return (NTSTATUS_)0xC0000225u; /* STATUS_NOT_FOUND */
     }
@@ -4083,8 +4095,9 @@ extern "C" NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out)
 {
     if (kind < 1 || kind > 8) return ST_NOT_SUPPORTED;
     if (kind != 6) {
-        if (!alg || !tt_safe_cwcsnlen(alg, 256, nullptr)) return ST_NOT_SUPPORTED;
-        std::string n = wstr8(alg);
+        std::u16string aw;
+        if (!alg || !tt_peek_guest_wstr(alg, aw)) return ST_NOT_SUPPORTED;
+        std::string n = wstr8((const WCHAR *)aw.c_str());
         for (auto &c : n) c = (char)toupper((unsigned char)c);
         const alg_desc *d = kind == 8 ? nullptr : alg_find(n);
         if (kind == 8 ? n != "ML-KEM" : (!d || d->cls != kind)) return ST_NOT_SUPPORTED;

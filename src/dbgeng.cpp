@@ -870,10 +870,9 @@ static WINAPI HRESULT dc_GetOutputLinePrefix(void *s, char *buf, ULONG sz, ULONG
 }
 static WINAPI HRESULT dc_SetOutputLinePrefix(void *s, const char *p)
 {
-    size_t n = 0;
-    if (p && !tt_safe_strnlen(p, 1, 4096, &n)) return E_INVALIDARG;
-    std::string tmp(n, '\0');
-    if (n && !tt_peek_copy(&tmp[0], p, n)) return E_INVALIDARG;
+    std::string tmp;
+    bool oom = false;
+    if (p && !tt_peek_guest_astr(p, tmp, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     DebugClientObj *o = from_client(s);
     tt::ScopedLock l(o->lock);
     o->output_prefix = std::move(tmp);
@@ -890,9 +889,10 @@ static WINAPI HRESULT dc_SetOutputLinePrefixWide(void *s, const WCHAR *p)
 {
     std::string s8;
     if (p) {
-        size_t wn = 0;
-        if (!tt_safe_wcsnlen(p, 4096, &wn)) return E_INVALIDARG;
-        char *u8 = tt_w2u(p, (int)wn);
+        std::u16string w;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(p, w, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        char *u8 = tt_w2u((const WCHAR *)w.c_str(), -1);
         if (!u8) return E_OUTOFMEMORY;
         s8 = u8;
         free(u8);
@@ -1774,12 +1774,11 @@ static WINAPI HRESULT sym_GetModuleByIndex(void *s, ULONG index, uint64_t *base)
 static WINAPI HRESULT sym_GetModuleByModuleName2(void *s, const char *name, ULONG start_idx, ULONG flags, ULONG *index, uint64_t *base)
 {
     (void)flags;
-    size_t nlen = 0;
-    if (!tt_safe_cstrnlen(name, 1024, &nlen) || !nlen) return E_INVALIDARG;
+    std::string key;
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, key, false, &oom) || key.empty()) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     if (index && !tt_mem_writable(index, sizeof *index)) return E_INVALIDARG;
     if (base && !tt_mem_writable(base, sizeof *base)) return E_INVALIDARG;
-    std::string key(nlen, '\0');
-    if (!tt_peek_copy(&key[0], name, nlen)) return E_INVALIDARG;
     DebugClientObj *o = from_symbols(s);
     ULONG found_idx = 0;
     uint64_t found_base = 0;
@@ -1807,9 +1806,10 @@ static WINAPI HRESULT sym_GetModuleByModuleName(void *s, const char *name, ULONG
 }
 static WINAPI HRESULT sym_GetModuleByModuleName2Wide(void *s, const WCHAR *name, ULONG start_idx, ULONG flags, ULONG *index, uint64_t *base)
 {
-    size_t wlen = 0;
-    if (!tt_safe_wcsnlen(name, 1024, &wlen) || !wlen) return E_INVALIDARG;
-    char *u8 = tt_w2u(name, (int)wlen);
+    std::u16string w;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, w, false, &oom) || w.empty()) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    char *u8 = tt_w2u((const WCHAR *)w.c_str(), -1);
     if (!u8) return E_OUTOFMEMORY;
     HRESULT hr = sym_GetModuleByModuleName2(s, u8, start_idx, flags, index, base);
     free(u8);
@@ -1985,11 +1985,10 @@ static WINAPI HRESULT sym_GetModuleNameStringWide(void *s, ULONG which, ULONG in
 
 static WINAPI HRESULT sym_GetModuleVersionInformation(void *s, ULONG index, uint64_t base, const char *item, void *buf, ULONG buf_sz, ULONG *ver_sz)
 {
-    size_t ilen = 0;
-    if (!tt_safe_cstrnlen(item, 512, &ilen) || !ilen) return E_INVALIDARG;
-    char item_buf[513];
-    if (!tt_peek_copy(item_buf, item, ilen)) return E_INVALIDARG;
-    item_buf[ilen] = '\0';
+    std::string item_str;
+    bool oom = false;
+    if (!tt_peek_guest_astr(item, item_str, false, &oom) || item_str.empty()) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    const char *item_buf = item_str.c_str();
     if (ver_sz && !tt_mem_writable(ver_sz, sizeof *ver_sz)) return E_INVALIDARG;
     if (buf_sz && (!buf || !tt_mem_writable(buf, buf_sz))) return E_INVALIDARG;
     std::string path;
@@ -2086,26 +2085,19 @@ static HRESULT peek_ansi_path(const char *p, bool allow_null, std::string &out)
 {
     out.clear();
     if (!p) return allow_null ? S_OK : E_INVALIDARG;
-    size_t n = 0;
-    if (!tt_safe_strnlen(p, 1, 32768, &n)) return E_INVALIDARG;
-    if (!n) return S_OK;
-    if (!tt::try_str_reserve(out, n)) return E_OUTOFMEMORY;
-    out.resize(n);
-    if (!tt_peek_copy(&out[0], p, n)) return E_INVALIDARG;
+    bool oom = false;
+    if (!tt_peek_guest_astr(p, out, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     return S_OK;
 }
 static HRESULT peek_wide_path(const WCHAR *p, bool allow_null, std::string &out)
 {
     out.clear();
     if (!p) return allow_null ? S_OK : E_INVALIDARG;
-    size_t wn = 0;
-    if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
-    if (!wn) return S_OK;
-    std::vector<WCHAR> wbuf;
-    if (!tt::try_vec_grow(wbuf, wn)) return E_OUTOFMEMORY;
-    wbuf.resize(wn);
-    if (!tt_peek_copy(wbuf.data(), p, wn * sizeof(WCHAR))) return E_INVALIDARG;
-    char *u8 = tt_w2u(wbuf.data(), (int)wn);
+    std::u16string wbuf;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(p, wbuf, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (wbuf.empty()) return S_OK;
+    char *u8 = tt_w2u((const WCHAR *)wbuf.c_str(), -1);
     if (!u8) return E_OUTOFMEMORY;
     size_t ulen = strlen(u8);
     if (!tt::try_str_reserve(out, ulen)) { free(u8); return E_OUTOFMEMORY; }
@@ -2257,12 +2249,9 @@ static WINAPI HRESULT sym_AppendSourcePathWide(void *s, const WCHAR *p)
 }
 static WINAPI HRESULT sym_GetModuleVersionInformationWide(void *s, ULONG index, uint64_t base, const WCHAR *item, void *buf, ULONG buf_sz, ULONG *ver_sz)
 {
-    size_t ilen = 0;
-    if (!tt_safe_cwcsnlen(item, 512, &ilen) || !ilen) return E_INVALIDARG;
-    WCHAR item_buf[513];
-    if (!tt_peek_copy(item_buf, item, ilen * sizeof(WCHAR))) return E_INVALIDARG;
-    item_buf[ilen] = 0;
-    std::u16string item_local((const char16_t *)item_buf, ilen);
+    std::u16string item_local;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(item, item_local, false, &oom) || item_local.empty()) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     if (ver_sz && !tt_mem_writable(ver_sz, sizeof *ver_sz)) return E_INVALIDARG;
     if (buf_sz && (!buf || !tt_mem_writable(buf, buf_sz))) return E_INVALIDARG;
     std::string path;

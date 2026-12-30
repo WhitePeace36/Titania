@@ -546,7 +546,44 @@ using tt_mft_dmo::IPropertyStore_mft;
 using tt_mft_dmo::IWMResizerProps_mft;
 constexpr AVRational TB_100NS = { 1, 10000000 };
 
-class Transform final : public tt::AggCom<Transform, IMFTransform_> {
+class Transform final : public IMFTransform_ {
+    struct InnerUnk final : tt::IUnknown {
+        Transform *self_;
+        explicit InnerUnk(Transform *s) : self_(s) {}
+        HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
+        {
+            GUID g{};
+            if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+            if (g == IID_IUnknown) {
+                self_->inner_addref();
+                return tt_com_qi_publish_ref(out, static_cast<tt::IUnknown *>(this), static_cast<tt::IUnknown *>(this));
+            }
+            return self_->inner_qi(g, out);
+        }
+        ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return self_->inner_addref(); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return self_->inner_release(); }
+    };
+    LONG own_refs_ = 1;
+    tt::IUnknown *outer_ = nullptr;
+    InnerUnk inner_{ this };
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector)) release_cold(uintptr_t self, uintptr_t o_raw)
+    {
+        if (auto *o = reinterpret_cast<tt::IUnknown *>(o_raw))
+            return tt::com_agg_cold<>::release(o);
+        destroy(reinterpret_cast<Transform *>(self));
+        return 0;
+    }
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        const GUID *piid = tt_refiid_ptr(iid);
+        HRESULT hr = iids.size() <= 1
+            ? tt_com_qi_check1(piid, out, iids.size() ? *iids.begin() : nullptr, !outer_)
+            : tt_com_qi_check(piid, out, iids.begin(), iids.size(), !outer_);
+        if (hr != S_OK) return hr;
+        if (outer_ && !tt::com_outer_slot_ok(outer_, 1)) return E_FAIL;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<IMFTransform_ *>(this), static_cast<IMFTransform_ *>(this));
+    }
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     const MftInfo *info_;
     IMFAttributes_ *attrs_ = nullptr;
@@ -2110,23 +2147,67 @@ public:
             }
         }
     }
+    void set_outer(tt::IUnknown *outer) { outer_ = outer; }
+    tt::IUnknown *outer() const { return outer_; }
+    tt::IUnknown *controlling_unknown() { return outer_ ? outer_ : static_cast<IMFTransform_ *>(this); }
+    tt::IUnknown *inner_unknown() { return &inner_; }
+    ULONG __attribute__((always_inline)) inner_addref() { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG __attribute__((always_inline)) inner_release()
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(release_cold, this, 0);
+        return (ULONG)r;
+    }
+    HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
+    {
+        if (tt::IUnknown *o = outer_) return tt_com_outer_qi(o, tt_refiid_ptr(iid), out);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        return inner_qi(g, out);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override
+    {
+        if (tt::IUnknown *o = outer_; __builtin_expect(o != nullptr, 0))
+            return (ULONG)TT_COLD_CALL(tt::com_agg_cold<>::addref, o, 0);
+        return inner_addref();
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        tt::IUnknown *o = outer_;
+        if (__builtin_expect(o == nullptr, 1)) {
+            LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(r != 0, 1)) return (ULONG)r;
+        }
+        return (ULONG)TT_COLD_CALL(release_cold, this, o);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *t = static_cast<Transform *>(p);
+        if (!t || tt_unwind_ending) return;
+        if (t->raw_ || t->d3d_mgr_ || t->in_box_ || t->out_ || t->out_ref_ ||
+            t->geometry_ || t->out_stream_attrs_ || t->attrs_ || t->vp_ext_) {
+            tt::UnwindUndo retry(t, destroy);
+            if (IMFSample_ *r = t->raw_) { t->raw_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); guest_rel_unk(r); }
+            if (auto *m = t->d3d_mgr_) { t->d3d_mgr_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); m->release(); }
+            if (auto *b = t->in_box_) { t->in_box_ = nullptr; t->in_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); b->release(); }
+            if (IMFMediaType_ *o = t->out_) { t->out_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); o->Release(); }
+            if (IMFMediaType_ *r = t->out_ref_) { t->out_ref_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); r->Release(); }
+            if (IMFMediaType_ *g = t->geometry_) { t->geometry_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); g->Release(); }
+            if (IMFAttributes_ *sa = t->out_stream_attrs_) { t->out_stream_attrs_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); sa->Release(); }
+            if (IMFAttributes_ *a = t->attrs_) { t->attrs_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); a->Release(); }
+            if (auto *vp = t->vp_ext_) { t->vp_ext_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_mf_ifaces::delete_videoproc_ext_state(vp); }
+            retry.end();
+        }
+        delete t;
+    }
     ~Transform()
     {
-        tt::CallRefs refs;
-        close_decoder(refs);
+        if (dec_) av.avcodec_free_context(&dec_);
         if (wmv_last_frame_) av.av_frame_free(&wmv_last_frame_);
         if (hw_tmp_) av.av_frame_free(&hw_tmp_);
         if (frame_) av.av_frame_free(&frame_);
         if (pkt_) av.av_packet_free(&pkt_);
         if (tex_pool_) tt_mf_texture_pool_release(tex_pool_);
-        if (d3d_mgr_) d3d_mgr_->release();
-        if (in_box_) in_box_->release();
-        if (out_) out_->Release();
-        if (out_ref_) out_ref_->Release();
-        if (geometry_) geometry_->Release();
-        if (out_stream_attrs_) out_stream_attrs_->Release();
-        attrs_->Release();
-        tt_mf_ifaces::delete_videoproc_ext_state(vp_ext_);
         delete_dmo();
         pthread_mutex_destroy(&lock_);
     }
@@ -5252,7 +5333,7 @@ struct MftBox {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             tt::IUnknown *raw = p;
             delete this;
-            tt::com_release_safe(raw);
+            if (!tt_unwind_ending) tt::com_release_safe(raw);
         }
     }
 };
@@ -5269,6 +5350,7 @@ pthread_mutex_t local_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Candidate> local_mfts;
 
 class MftActivate final : public Attributes<MftActivate, IMFActivate_> {
+    LONG own_refs_ = 1;
     MftBox *factory_ = nullptr;
     MftBox *object_ = nullptr;
 public:
@@ -5285,7 +5367,31 @@ public:
         if (!c.in.empty()) SetBlob(MFT_INPUT_TYPES_Attributes, (const BYTE *)c.in.data(), (UINT)(c.in.size() * sizeof c.in[0]));
         if (!c.out.empty()) SetBlob(MFT_OUTPUT_TYPES_Attributes, (const BYTE *)c.out.data(), (UINT)(c.out.size() * sizeof c.out[0]));
     }
-    ~MftActivate() { if (object_) object_->unpin(); if (factory_) factory_->unpin(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<MftActivate *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->object_ || self->factory_ || !self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            if (MftBox *o = self->object_) { self->object_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); o->unpin(); }
+            if (MftBox *f = self->factory_) { self->factory_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); f->unpin(); }
+            while (!self->items_.empty()) {
+                auto cur = std::move(self->items_.back());
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ~MftActivate() = default;
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (r == 0) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFActivate }); }
     HRESULT WINAPI ActivateObject(const GUID &iid, void **out) override
     {

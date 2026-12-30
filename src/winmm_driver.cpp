@@ -57,17 +57,15 @@ ULONG_PTR next_handle = 0x1000;
 void reap_retired_drivers()
 {
     if (__builtin_expect(!__atomic_load_n(&retired_drivers, __ATOMIC_ACQUIRE), 1)) return;
-    tt::NoStop ns;
-    Driver *list;
-    {
-        tt::ScopedLock l(lock);
-        list = retired_drivers;
-        __atomic_store_n(&retired_drivers, nullptr, __ATOMIC_RELAXED);
-    }
-    while (list) {
-        Driver *next = list->next_retired;
-        delete list;
-        list = next;
+    for (;;) {
+        Driver *d = nullptr;
+        {
+            tt::ScopedLock l(lock);
+            d = retired_drivers;
+            if (d) __atomic_store_n(&retired_drivers, d->next_retired, __ATOMIC_RELAXED);
+        }
+        if (!d) break;
+        delete d;
     }
 }
 TT_RETIRE_DRAIN_HOOK(winmm_drv_retire_hook, reap_retired_drivers)
@@ -137,16 +135,13 @@ void teardown(Driver *d, tt::UnwindUndo *handoff_td = nullptr)
         { tt::ScopedLock l(lock); last = !module_in_use(mod, d); }
         if (last) { call_driver(d->proc, d->id, d->h, DRV_DISABLE, 0, 0); call_driver(d->proc, d->id, d->h, DRV_FREE, 0, 0); }
         {
-            tt::NoStop ns;
-            {
-                tt::ScopedLock l(lock);
-                auto it = std::find(drivers.begin(), drivers.end(), d);
-                if (it != drivers.end()) drivers.erase(it);
-                on_td.end();
-                on_mod.end();
-            }
-            delete d;
+            tt::ScopedLock l(lock);
+            auto it = std::find(drivers.begin(), drivers.end(), d);
+            if (it != drivers.end()) drivers.erase(it);
+            on_td.end();
+            on_mod.end();
         }
+        delete d;
     }
     K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(mod);
 }
@@ -170,12 +165,8 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
     {
         tt::UnwindUndo on_mod(m, free_mod_unwind);
         tt::UnwindUndo on_open(nullptr, teardown_host_unwind, true);
-        Driver *d = nullptr;
-        {
-            tt::NoStop ns;
-            d = new (std::nothrow) Driver{ nullptr, m, proc };
-            if (d) on_open.held(d);
-        }
+        Driver *d = new (std::nothrow) Driver{ nullptr, m, proc };
+        if (d) { tt::NoStop ns; on_open.held(d); }
         if (!d) { on_mod.end(); K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m); return nullptr; }
         tt::UnwindLock s(seq);
         bool first = false, oom = false;
@@ -190,9 +181,11 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
             }
         }
         if (oom) {
-            tt::NoStop ns;
-            on_open.end();
-            on_mod.end();
+            {
+                tt::NoStop ns;
+                on_open.end();
+                on_mod.end();
+            }
             delete d;
         } else {
             bool ok = !first || (call_driver(proc, 0, d->h, DRV_LOAD, 0, 0) && (call_driver(proc, 0, d->h, DRV_ENABLE, 0, 0), true));
@@ -210,16 +203,13 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
             }
             if (ok && first) { call_driver(proc, 0, d->h, DRV_DISABLE, 0, 0); call_driver(proc, 0, d->h, DRV_FREE, 0, 0); }
             {
-                tt::NoStop ns;
-                {
-                    tt::ScopedLock l(lock);
-                    auto it = std::find(drivers.begin(), drivers.end(), d);
-                    if (it != drivers.end()) drivers.erase(it);
-                    on_open.end();
-                    on_mod.end();
-                }
-                delete d;
+                tt::ScopedLock l(lock);
+                auto it = std::find(drivers.begin(), drivers.end(), d);
+                if (it != drivers.end()) drivers.erase(it);
+                on_open.end();
+                on_mod.end();
             }
+            delete d;
         }
     }
     K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m);

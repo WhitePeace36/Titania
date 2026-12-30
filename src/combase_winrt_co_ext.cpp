@@ -33,6 +33,7 @@
 #include "com.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/oleaut_decl.h"
@@ -57,6 +58,11 @@ extern "C" void tt_com_safe_disconnect_object(void *);
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+
+[[gnu::noinline]] static bool cb_peek_wlen(const WCHAR *s, size_t *out)
+{
+    return tt_peek_len(s, out);
+}
 #include <vector>
 
 template <class T>
@@ -767,7 +773,7 @@ struct CatalogHelperImpl final : IComCatalog_ {
         *ppv = nullptr;
         if (!safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
         size_t len = 0;
-        if (!wszProgID || !tt_safe_cwcsnlen(wszProgID, 512, &len) || len == 0) return E_INVALIDARG;
+        if (!wszProgID || !cb_peek_wlen(wszProgID, &len) || len == 0) return E_INVALIDARG;
         GUID clsid{};
         auto fn = cb_api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
         if (!fn) return REGDB_E_CLASSNOTREG_;
@@ -1726,19 +1732,19 @@ static WINAPI HRESULT tt_RoReportCapabilityCheckFailure(HRESULT error, UINT32 cc
 
     std::u16string msg_u16;
     if (message) {
-        size_t limit = (cchMax && cchMax < 512u) ? (size_t)cchMax : 512u;
-        size_t len = 0;
-        /* tt_safe_wcsnlen allows exact-length cchMax buffers (with or without trailing NUL within limit) */
-        if (!tt_safe_wcsnlen(message, limit, &len)) return E_INVALIDARG;
-        msg_u16.assign((const char16_t *)message, len);
+        if (cchMax) {
+            size_t len = 0;
+            /* tt_safe_wcsnlen honors caller-supplied cchMax (with or without trailing NUL within cchMax) */
+            if (!tt_safe_wcsnlen(message, (size_t)cchMax, &len) || !tt_peek_guest_wstr_n(message, len, msg_u16))
+                return E_INVALIDARG;
+        } else if (!tt_peek_guest_wstr(message, msg_u16)) {
+            return E_INVALIDARG;
+        }
     }
 
     std::u16string cap_u16;
-    if (capabilityName) {
-        size_t clen = 0;
-        if (!tt_safe_cwcsnlen(capabilityName, 256, &clen)) return E_INVALIDARG;
-        cap_u16.assign((const char16_t *)capabilityName, clen);
-    }
+    if (capabilityName && !tt_peek_guest_wstr(capabilityName, cap_u16))
+        return E_INVALIDARG;
 
     MatchingRestrictedError *e = new (std::nothrow) MatchingRestrictedError();
     if (!e) return E_OUTOFMEMORY;
@@ -1773,11 +1779,9 @@ static WINAPI HRESULT tt_RoResolveRestrictedErrorInfoReference(const WCHAR *refe
         return E_POINTER;
     *ppRestrictedErrorInfo = nullptr;
 
-    size_t len = 0;
-    if (!reference || !tt_safe_cwcsnlen(reference, 512, &len) || len == 0)
+    std::u16string key;
+    if (!reference || !tt_peek_guest_wstr(reference, key) || key.empty())
         return E_INVALIDARG;
-
-    std::u16string key((const char16_t *)reference, len);
     MatchingRestrictedError *e = lookup_ref_error(key);
     if (!e) return E_INVALIDARG;
 
@@ -2174,12 +2178,13 @@ static WINAPI HRESULT tt_CoGetSystemSecurityPermissions(DWORD comSDType, void **
 
 static WINAPI HRESULT tt_CoInvalidateRemoteMachineBindings(WCHAR *pszMachineName)
 {
-    size_t len = 0;
-    if (!pszMachineName || !tt_safe_cwcsnlen(pszMachineName, 1024, &len))
+    std::u16string raw;
+    if (!pszMachineName || !tt_peek_guest_wstr(pszMachineName, raw))
         return E_INVALIDARG;
+    size_t len = raw.size();
 
     /* Snapshot and lowercase guest string BEFORE acquiring g_state_lock */
-    std::u16string target = len ? ascii_lower_u16(pszMachineName, len) : std::u16string();
+    std::u16string target = len ? ascii_lower_u16((const WCHAR *)raw.c_str(), len) : std::u16string();
 
     tt::ScopedLock l(g_state_lock);
     if (len == 0) {
@@ -2384,7 +2389,7 @@ static WINAPI HRESULT tt_CoGetClassVersion(void *pClassSpec, DWORD *pdwVersionMS
         clsid = spec.tagged_union.clsid;
     } else if (spec.tyspec == 4u /* TYSPEC_PROGID */) {
         size_t len = 0;
-        if (!spec.tagged_union.pProgId || !tt_safe_cwcsnlen(spec.tagged_union.pProgId, 512, &len) || len == 0)
+        if (!spec.tagged_union.pProgId || !tt_peek_len(spec.tagged_union.pProgId, &len) || len == 0)
             return E_INVALIDARG;
         auto fn = cb_api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
         if (!fn) return REGDB_E_CLASSNOTREG_;
@@ -2393,7 +2398,7 @@ static WINAPI HRESULT tt_CoGetClassVersion(void *pClassSpec, DWORD *pdwVersionMS
     } else if (spec.tyspec == 1u /* TYSPEC_FILEEXT */ || spec.tyspec == 3u /* TYSPEC_FILENAME */) {
         const WCHAR *s = spec.tagged_union.pFileName;
         size_t len = 0;
-        if (!s || !tt_safe_cwcsnlen(s, 1024, &len) || len == 0) return E_INVALIDARG;
+        if (!s || !tt_peek_len(s, &len) || len == 0) return E_INVALIDARG;
         auto fn = cb_api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "GetClassFile");
         if (!fn) return REGDB_E_CLASSNOTREG_;
         HRESULT hr = fn(s, &clsid);
@@ -2432,10 +2437,11 @@ static WINAPI HRESULT tt_CoGetClassVersion(void *pClassSpec, DWORD *pdwVersionMS
 
 static HRESULT read_pe_machine(const WCHAR *pwszFile, USHORT *pMachine)
 {
-    size_t len = 0;
-    if (!pwszFile || !tt_safe_cwcsnlen(pwszFile, 32768, &len) || len == 0)
-        return E_INVALIDARG;
-    char *u8 = tt_w2u(pwszFile, (int)len);
+    std::u16string wf;
+    bool oom = false;
+    if (!pwszFile || !tt_peek_guest_wstr(pwszFile, wf, false, &oom) || wf.empty())
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    char *u8 = tt_w2u((const WCHAR *)wf.c_str(), -1);
     if (!u8) return E_OUTOFMEMORY;
     char *unix_path = tt_win_to_unix(u8);
     free(u8);
@@ -2615,18 +2621,18 @@ static WINAPI HRESULT tt_CLSIDFromOle1Class(const WCHAR *lpsz, GUID *lpclsid, BO
         !tt_probe_poke_copy(lpclsid, &zero_g, sizeof(GUID)))
         return E_INVALIDARG;
 
-    size_t len = 0;
-    if (!lpsz || !tt_safe_cwcsnlen(lpsz, 1024, &len) || len == 0)
+    std::u16string lpsz_w;
+    if (!lpsz || !tt_peek_guest_wstr(lpsz, lpsz_w) || lpsz_w.empty())
         return CO_E_CLASSSTRING_;
 
     auto progid_fn = cb_api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
     if (progid_fn) {
         GUID g{};
-        if (progid_fn(lpsz, &g) == S_OK)
+        if (progid_fn((const WCHAR *)lpsz_w.c_str(), &g) == S_OK)
             return tt_probe_poke_copy(lpclsid, &g, sizeof(GUID)) ? S_OK : E_INVALIDARG;
     }
 
-    std::u16string key = ascii_lower_u16(lpsz, len);
+    std::u16string key = ascii_lower_u16((const WCHAR *)lpsz_w.c_str(), lpsz_w.size());
     {
         GUID found_clsid{};
         bool found = false;
@@ -2648,7 +2654,7 @@ static WINAPI HRESULT tt_CLSIDFromOle1Class(const WCHAR *lpsz, GUID *lpclsid, BO
     auto gen_fn = cb_api<HRESULT (WINAPI *)(GUID *)>("ole32", "CoCreateGuid");
     if (gen_fn) gen_fn(&gen);
     if (guid_is_zero(gen)) {
-        gen.d1 = 0x00030000u | (DWORD)len;
+        gen.d1 = 0x00030000u | (DWORD)lpsz_w.size();
         gen.d4[0] = 0xC0u;
         gen.d4[7] = 0x46u;
     }
@@ -2982,7 +2988,7 @@ static WINAPI void tt_CleanupTlsComl2State(void *) {}
 static WINAPI HRESULT tt_CoAddComDependencyOnPackage(const WCHAR *packageFullName)
 {
     size_t len = 0;
-    if (!packageFullName || !tt_safe_cwcsnlen(packageFullName, 32768, &len) || len == 0)
+    if (!packageFullName || !tt_peek_len(packageFullName, &len) || len == 0)
         return E_INVALIDARG;
     return S_OK;
 }
@@ -2997,7 +3003,7 @@ static WINAPI HRESULT tt_CoCreateInstanceFromPackage(const GUID *rclsid, tt::IUn
         return E_INVALIDARG;
     if (packageFullName) {
         size_t plen = 0;
-        if (!tt_safe_cwcsnlen(packageFullName, 256, &plen)) return E_INVALIDARG;
+        if (!tt_peek_len(packageFullName, &plen)) return E_INVALIDARG;
     }
     auto fn = cb_api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
     return fn ? fn(rclsid, pUnkOuter, dwClsContext, riid, ppv) : E_FAIL;
@@ -3011,7 +3017,7 @@ static WINAPI HRESULT tt_CoCreateInstanceExFromPackage(const GUID *rclsid, tt::I
     if (!rclsid || !tt_probe_read_range(rclsid, sizeof(GUID), &st)) return E_INVALIDARG;
     if (packageFullName) {
         size_t plen = 0;
-        if (!tt_safe_cwcsnlen(packageFullName, 256, &plen)) return E_INVALIDARG;
+        if (!tt_peek_len(packageFullName, &plen)) return E_INVALIDARG;
     }
     auto fn = cb_api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, void *, DWORD, void *)>("ole32", "CoCreateInstanceEx");
     return fn ? fn(rclsid, pUnkOuter, dwClsContext, nullptr, dwCount, pResults) : E_FAIL;
@@ -3027,7 +3033,7 @@ static WINAPI HRESULT tt_CoGetClassObjectFromPackage(const GUID *rclsid, DWORD d
         return E_INVALIDARG;
     if (packageFullName) {
         size_t plen = 0;
-        if (!tt_safe_cwcsnlen(packageFullName, 256, &plen)) return E_INVALIDARG;
+        if (!tt_peek_len(packageFullName, &plen)) return E_INVALIDARG;
     }
     auto fn = cb_api<HRESULT (WINAPI *)(const GUID *, DWORD, void *, const GUID *, void **)>("ole32", "CoGetClassObject");
     return fn ? fn(rclsid, dwClsContext, nullptr, riid, ppv) : E_FAIL;
@@ -3095,7 +3101,7 @@ static WINAPI HRESULT tt_CoRegisterDeviceCatalog(const WCHAR *deviceInstanceId, 
     if (!cookie || !tt_probe_write_range(cookie, sizeof(void *), &st)) return E_INVALIDARG;
     *cookie = nullptr;
     size_t len = 0;
-    if (!deviceInstanceId || !tt_safe_cwcsnlen(deviceInstanceId, 32768, &len) || len == 0) return E_INVALIDARG;
+    if (!deviceInstanceId || !tt_peek_len(deviceInstanceId, &len) || len == 0) return E_INVALIDARG;
     void *tok = (void *)(uintptr_t)__atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
     if (!tok) tok = (void *)(uintptr_t)__atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_cb26_lock);

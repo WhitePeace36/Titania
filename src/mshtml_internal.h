@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+extern __thread bool tt_unwind_ending;
+
 namespace tt_mshtml {
 
 struct EventData;
@@ -179,6 +181,7 @@ struct IDocExtensions {
     virtual HWND get_doc_hwnd() { return nullptr; }
     virtual void fire_view_change() {}
     virtual void clear_expandos() {}
+    virtual void pre_destroy() {}
 };
 
 enum DomCollectionKind {
@@ -509,7 +512,7 @@ struct VariantBoxAlloc {
 struct VariantBox {
     VARIANT v{};
     VariantBox() { tt_VariantInit(&v); }
-    ~VariantBox() { tt_VariantClear(&v); }
+    ~VariantBox() { if (!tt_unwind_ending) tt_VariantClear(&v); }
     static std::shared_ptr<VariantBox> copy_from(const VARIANT &src, HRESULT *out_hr = nullptr)
     {
         static constexpr size_t kBlk = sizeof(VariantBox) + 64;

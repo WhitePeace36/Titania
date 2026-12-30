@@ -759,7 +759,8 @@ struct StubMgr {
     StubMgr *next_retired = nullptr;
     static inline StubMgr *retired_head = nullptr;
     void addref_cpp() { __atomic_add_fetch(&cpp_refs, 1, __ATOMIC_ACQ_REL); }
-    void release_cpp() { if (!__atomic_sub_fetch(&cpp_refs, 1, __ATOMIC_ACQ_REL)) delete this; }
+    bool dec_cpp() { return __atomic_sub_fetch(&cpp_refs, 1, __ATOMIC_ACQ_REL) == 0; }
+    void release_cpp() { if (dec_cpp()) delete this; }
     void release_cpp_deferred()
     {
         if (!__atomic_sub_fetch(&cpp_refs, 1, __ATOMIC_ACQ_REL)) {
@@ -772,11 +773,16 @@ struct StubMgr {
     static void drain_retired()
     {
         if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_RELAXED), 1)) return;
-        tt::NoStop ns;
         StubMgr *list = __atomic_exchange_n(&retired_head, (StubMgr *)nullptr, __ATOMIC_ACQ_REL);
         while (list) { StubMgr *n = list->next_retired; delete list; list = n; }
     }
 };
+static void release_cpp_disarm(StubMgr *sm, tt::UnwindUndo &u)
+{
+    bool del = false;
+    { tt::NoStop ns; u.end(); del = sm->dec_cpp(); }
+    if (del) delete sm;
+}
 static void stub_release_cpp_unwind(void *p)
 {
     if (p) static_cast<StubMgr *>(p)->release_cpp_deferred();
@@ -993,23 +999,22 @@ static StubMgr *stub_get_or_create(tt::IUnknown *id, long apt, tt::UnwindUndo *s
     fresh->cpp_refs = 2; /* 1 for stubs_by_oid, 1 returned to caller */
     StubMgr *winner = nullptr;
     {
-        tt::NoStop ns;
-        {
-            tt::ScopedLock l(table_lock);
-            if (StubMgr *ex = stub_find_by_id_locked(id)) {
-                ex->addref_cpp();
-                winner = ex;
-            } else {
-                fresh->oid = next_oid++;
-                stubs_by_oid[fresh->oid] = stubs_by_id[id] = fresh;
-                winner = fresh;
-            }
-            if (sm_u) sm_u->held(winner);
+        tt::ScopedLock l(table_lock);
+        if (StubMgr *ex = stub_find_by_id_locked(id)) {
+            ex->addref_cpp();
+            winner = ex;
+        } else {
+            fresh->oid = next_oid++;
+            stubs_by_oid[fresh->oid] = stubs_by_id[id] = fresh;
+            winner = fresh;
         }
+        if (sm_u) sm_u->held(winner);
         id_undo.end();
-        if (winner != fresh) delete fresh;
     }
-    if (winner != fresh) safe_release(id);
+    if (winner != fresh) {
+        delete fresh;
+        safe_release(id);
+    }
     return winner;
 }
 
@@ -1131,12 +1136,10 @@ static void marshal_drain_retired()
 {
     StubMgr::drain_retired();
     if (__builtin_expect(__atomic_load_n(&retired_stub_pins, __ATOMIC_RELAXED) != nullptr, 0)) {
-        tt::NoStop ns;
         StubPinUndo *list = __atomic_exchange_n(&retired_stub_pins, (StubPinUndo *)nullptr, __ATOMIC_ACQ_REL);
         while (list) { StubPinUndo *n = list->next_retired; delete list; list = n; }
     }
     if (__builtin_expect(__atomic_load_n(&retired_stub_snaps, __ATOMIC_RELAXED) != nullptr, 0)) {
-        tt::NoStop ns;
         StubSnap *list = __atomic_exchange_n(&retired_stub_snaps, (StubSnap *)nullptr, __ATOMIC_ACQ_REL);
         while (list) { StubSnap *n = list->next_retired; delete list; list = n; }
     }
@@ -1204,15 +1207,12 @@ static bool stub_add_strong(StubMgr *sm)
     if (pinned) {
         bool queued = false;
         {
-            tt::NoStop ns;
-            {
-                tt::ScopedLock l(table_lock);
-                pin_u.end();
-                td_drain_u.end();
-                queued = stub_unpin_and_queue_locked(sm);
-            }
-            delete pu;
+            tt::ScopedLock l(table_lock);
+            pin_u.end();
+            td_drain_u.end();
+            queued = stub_unpin_and_queue_locked(sm);
         }
+        delete pu;
         if (queued) marshal_drain_teardown_for(sm, true);
         StubMgr::drain_retired();
     }
@@ -1262,24 +1262,17 @@ static void stub_release_strong(StubMgr *sm, bool last_release_closes, bool asyn
     if (pinned) {
         bool queued_unpin = false;
         {
-            tt::NoStop ns;
-            {
-                tt::ScopedLock l(table_lock);
-                pin_u.end();
-                td_drain_u.end();
-                queued_unpin = stub_unpin_and_queue_locked(sm);
-            }
-            delete pu;
+            tt::ScopedLock l(table_lock);
+            pin_u.end();
+            td_drain_u.end();
+            queued_unpin = stub_unpin_and_queue_locked(sm);
         }
+        delete pu;
         if (queued_unpin) marshal_drain_teardown_for(sm, destroyed ? async_teardown : true);
     } else if (queued_td) {
         marshal_drain_teardown_for(sm, async_teardown);
     }
-    {
-        tt::NoStop ns;
-        sm_u.end();
-        sm->release_cpp();
-    }
+    release_cpp_disarm(sm, sm_u);
     StubMgr::drain_retired();
 }
 
@@ -1299,11 +1292,7 @@ static void stub_release_weak(StubMgr *sm)
         }
     }
     if (queued_td) marshal_drain_teardown_for(sm, false);
-    {
-        tt::NoStop ns;
-        sm_u.end();
-        sm->release_cpp();
-    }
+    release_cpp_disarm(sm, sm_u);
 }
 
 /* Pin `sm` under table_lock long enough to take an owned COM ref on `sm->identity` (caller must release). */
@@ -1338,19 +1327,16 @@ static tt::IUnknown *stub_acquire_identity(StubMgr *sm)
     bool queued = false;
     tt::IUnknown *drop_ret = nullptr;
     {
-        tt::NoStop ns;
-        {
-            tt::ScopedLock l(table_lock);
-            pin_u.end();
-            td_drain_u.end();
-            if (ret && sm->disconnected) {
-                drop_ret = ret;
-                ret = nullptr;
-            }
-            queued = stub_unpin_and_queue_locked(sm);
+        tt::ScopedLock l(table_lock);
+        pin_u.end();
+        td_drain_u.end();
+        if (ret && sm->disconnected) {
+            drop_ret = ret;
+            ret = nullptr;
         }
-        delete pu;
+        queued = stub_unpin_and_queue_locked(sm);
     }
+    delete pu;
     if (drop_ret) safe_release(drop_ret);
     if (queued) marshal_drain_teardown_for(sm, true);
     StubMgr::drain_retired();
@@ -1390,15 +1376,12 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
     auto unpin_normal = [&]() {
         bool queued = false;
         {
-            tt::NoStop ns;
-            {
-                tt::ScopedLock l(table_lock);
-                pin_u.end();
-                td_drain_u.end();
-                queued = stub_unpin_and_queue_locked(sm);
-            }
-            delete pu;
+            tt::ScopedLock l(table_lock);
+            pin_u.end();
+            td_drain_u.end();
+            queued = stub_unpin_and_queue_locked(sm);
         }
+        delete pu;
         if (queued) marshal_drain_teardown_for(sm, true);
         StubMgr::drain_retired();
     };
@@ -1412,20 +1395,17 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
         }
         bool queued = false;
         {
-            tt::NoStop ns;
-            {
-                tt::ScopedLock l(table_lock);
-                pin_u.end();
-                td_drain_u.end();
-                if (hr == S_OK && sm->disconnected) {
-                    drop_cached = cached;
-                    *out_owned = nullptr;
-                    hr = RPC_E_DISCONNECTED_M;
-                }
-                queued = stub_unpin_and_queue_locked(sm);
+            tt::ScopedLock l(table_lock);
+            pin_u.end();
+            td_drain_u.end();
+            if (hr == S_OK && sm->disconnected) {
+                drop_cached = cached;
+                *out_owned = nullptr;
+                hr = RPC_E_DISCONNECTED_M;
             }
-            delete pu;
+            queued = stub_unpin_and_queue_locked(sm);
         }
+        delete pu;
         if (drop_cached) safe_release(drop_cached);
         if (queued) marshal_drain_teardown_for(sm, true);
         StubMgr::drain_retired();
@@ -1453,28 +1433,25 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
     tt::IUnknown *drop_caller = nullptr;
     bool queued = false;
     {
-        tt::NoStop ns;
-        {
-            tt::ScopedLock l(table_lock);
-            got_undo.end();
-            pin_u.end();
-            td_drain_u.end();
-            if (sm->disconnected) {
-                drop_cache = got;
-                drop_caller = got;
-                hr = RPC_E_DISCONNECTED_M;
-            } else {
-                bool found = false;
-                for (const auto &it : sm->ifaces) {
-                    if (it.iid == iid) { drop_cache = got; found = true; break; }
-                }
-                if (!found) sm->ifaces.push_back({ iid, got });
-                *out_owned = got;
+        tt::ScopedLock l(table_lock);
+        got_undo.end();
+        pin_u.end();
+        td_drain_u.end();
+        if (sm->disconnected) {
+            drop_cache = got;
+            drop_caller = got;
+            hr = RPC_E_DISCONNECTED_M;
+        } else {
+            bool found = false;
+            for (const auto &it : sm->ifaces) {
+                if (it.iid == iid) { drop_cache = got; found = true; break; }
             }
-            queued = stub_unpin_and_queue_locked(sm);
+            if (!found) sm->ifaces.push_back({ iid, got });
+            *out_owned = got;
         }
-        delete pu;
+        queued = stub_unpin_and_queue_locked(sm);
     }
+    delete pu;
     if (drop_cache) safe_release(drop_cache);
     if (drop_caller) safe_release(drop_caller);
     if (queued) marshal_drain_teardown_for(sm, true);
@@ -1505,7 +1482,7 @@ HRESULT tt_marshal_lock_object_external(tt::IUnknown *obj, BOOL lock, BOOL last_
         StubMgr *sm = stub_get_or_create(id, apt, &sm_u);
         if (!sm) return E_OUTOFMEMORY;
         stub_add_strong(sm);
-        { tt::NoStop ns; sm_u.end(); sm->release_cpp(); }
+        release_cpp_disarm(sm, sm_u);
         return S_OK;
     }
     StubMgr *sm = nullptr;
@@ -1517,7 +1494,7 @@ HRESULT tt_marshal_lock_object_external(tt::IUnknown *obj, BOOL lock, BOOL last_
     }
     if (sm) {
         stub_release_strong(sm, last_unlock_releases != FALSE);
-        { tt::NoStop ns; sm_u.end(); sm->release_cpp(); }
+        release_cpp_disarm(sm, sm_u);
     }
     return S_OK;
 }
@@ -1819,7 +1796,7 @@ public:
         }
         EntryGuard *eg = (!trusted_mem_st || need_ec_pin) ? new (std::nothrow) EntryGuard{ sm, 0, strong, add_weak } : nullptr;
         if ((!trusted_mem_st || need_ec_pin) && !eg) {
-            { tt::NoStop ns; sm_undo.end(); sm->release_cpp(); }
+            release_cpp_disarm(sm, sm_undo);
             return E_OUTOFMEMORY;
         }
         StubPinUndo *pu = nullptr;
@@ -1891,13 +1868,15 @@ public:
             }
         }
         if (disc || oom) {
+            bool del_sm = false;
             {
                 tt::NoStop ns;
                 entry_undo.end();
-                delete eg;
                 sm_undo.end();
-                sm->release_cpp();
+                del_sm = sm->dec_cpp();
             }
+            delete eg;
+            if (del_sm) delete sm;
             return disc ? CO_E_OBJNOTCONNECTED : E_OUTOFMEMORY;
         }
         StdObjRefWire std_ref{};
@@ -1928,15 +1907,12 @@ public:
             if (pinned) {
                 bool queued = false;
                 {
-                    tt::NoStop ns;
-                    {
-                        tt::ScopedLock l(table_lock);
-                        pin_u.end();
-                        td_drain_u.end();
-                        queued = stub_unpin_and_queue_locked(sm);
-                    }
-                    delete pu;
+                    tt::ScopedLock l(table_lock);
+                    pin_u.end();
+                    td_drain_u.end();
+                    queued = stub_unpin_and_queue_locked(sm);
                 }
+                delete pu;
                 if (queued) marshal_drain_teardown_for(sm, true);
             }
         }
@@ -1946,12 +1922,8 @@ public:
             if (eg) eg->rollback();
             else EntryGuard{ sm, cookie, strong, add_weak }.rollback();
         }
-        {
-            tt::NoStop ns;
-            delete eg;
-            sm_undo.end();
-            sm->release_cpp();
-        }
+        delete eg;
+        release_cpp_disarm(sm, sm_undo);
         StubMgr::drain_retired();
         if (hr >= 0) tt_com_mark_security_initialized();
         return hr;
@@ -2062,17 +2034,14 @@ public:
             if (!pinned) return;
             bool queued = false;
             {
-                tt::NoStop ns;
-                {
-                    tt::ScopedLock l(table_lock);
-                    pin_u.end();
-                    td_drain_u.end();
-                    queued = stub_unpin_and_queue_locked(sm);
-                    pinned = false;
-                }
-                delete pu;
-                pu = nullptr;
+                tt::ScopedLock l(table_lock);
+                pin_u.end();
+                td_drain_u.end();
+                queued = stub_unpin_and_queue_locked(sm);
+                pinned = false;
             }
+            delete pu;
+            pu = nullptr;
             if (queued) marshal_drain_teardown_for(sm, true);
         };
         if (!sm) {
@@ -2094,7 +2063,7 @@ public:
             strong_u.end();
             if (adopted_strong) stub_release_strong(sm, false);
             unpin_sm();
-            { tt::NoStop ns; sm_u.end(); sm->release_cpp(); }
+            release_cpp_disarm(sm, sm_u);
             StubMgr::drain_retired();
             if (hr >= 0) tt_com_mark_security_initialized();
             return hr;
@@ -2118,7 +2087,7 @@ public:
         if (hr < 0 && adopted_strong) stub_release_strong(sm, true);
         wid_u.end();
         if (weak_id_ref) safe_release(weak_id_ref);
-        { tt::NoStop ns; sm_u.end(); sm->release_cpp(); }
+        release_cpp_disarm(sm, sm_u);
         StubMgr::drain_retired();
         if (hr >= 0) tt_com_mark_security_initialized();
         return hr;
@@ -2187,7 +2156,7 @@ public:
             if (entry_flags & MSHLFLAGS_TABLEWEAK) stub_release_weak(sm);
             else stub_release_strong(sm, true);
         }
-        { tt::NoStop ns; sm_u.end(); sm->release_cpp(); }
+        release_cpp_disarm(sm, sm_u);
         return S_OK;
     }
     HRESULT WINAPI UnmarshalInterface(IStream_ *st, const GUID &iid, void **out) override
@@ -3171,9 +3140,12 @@ void tt_marshal_revoke_apartment(long apt)
         for (size_t i = 0; i < client_snap->v.size(); i++) {
             StubMgr *sm = client_snap->v[i];
             stub_release_strong(sm, true);
-            { tt::NoStop ns; client_snap->idx = i + 1; sm->release_cpp(); }
+            bool del_sm = false;
+            { tt::NoStop ns; client_snap->idx = i + 1; del_sm = sm->dec_cpp(); }
+            if (del_sm) delete sm;
         }
-        { tt::NoStop ns; client_u.end(); delete client_snap; }
+        { tt::NoStop ns; client_u.end(); }
+        delete client_snap;
     }
     /* 2. Disconnect all server stubs hosted in this apartment (calls ReleaseConnection(..., FALSE) then drops identity). */
     marshal_drain_retired();
@@ -3233,22 +3205,22 @@ void tt_marshal_revoke_apartment(long apt)
             if (pinned) {
                 bool queued_unpin = false;
                 {
-                    tt::NoStop ns;
-                    {
-                        tt::ScopedLock l(table_lock);
-                        pin_u.end();
-                        td_drain_u.end();
-                        queued_unpin = stub_unpin_and_queue_locked(target);
-                    }
-                    delete pu;
+                    tt::ScopedLock l(table_lock);
+                    pin_u.end();
+                    td_drain_u.end();
+                    queued_unpin = stub_unpin_and_queue_locked(target);
                 }
+                delete pu;
                 if (queued_unpin) marshal_drain_teardown_for(target, false);
             } else if (queued_td) {
                 marshal_drain_teardown_for(target, false);
             }
-            { tt::NoStop ns; targets_snap->idx = i + 1; target->release_cpp(); }
+            bool del_t = false;
+            { tt::NoStop ns; targets_snap->idx = i + 1; del_t = target->dec_cpp(); }
+            if (del_t) delete target;
         }
-        { tt::NoStop ns; targets_u.end(); delete targets_snap; }
+        { tt::NoStop ns; targets_u.end(); }
+        delete targets_snap;
     }
     StubMgr::drain_retired();
     marshal_drain_teardowns();
@@ -3326,7 +3298,6 @@ static FtmPinUndo *retired_ftm_pins = nullptr;
 static void ftm_drain_retired_pins()
 {
     if (__builtin_expect(!__atomic_load_n(&retired_ftm_pins, __ATOMIC_RELAXED), 1)) return;
-    tt::NoStop ns;
     FtmPinUndo *list = __atomic_exchange_n(&retired_ftm_pins, (FtmPinUndo *)nullptr, __ATOMIC_ACQ_REL);
     while (list) { FtmPinUndo *n = list->next_retired; delete list; list = n; }
 }
@@ -3472,23 +3443,20 @@ HRESULT ftm_unmarshal_interface(IStream_ *st, const GUID &iid, void **out)
     } else {
         size_t rels = 0;
         {
-            tt::NoStop ns;
-            {
-                tt::ScopedLock l(ftm_lock);
-                pin_u.end();
-                rel_u.end();
-                auto it = ftm_entries.find({ itf, d.flags });
-                if (it != ftm_entries.end()) {
-                    FtmEntry &e = it->second;
-                    if (e.in_use > 0 && --e.in_use == 0) {
-                        rels = e.pending_releases;
-                        e.pending_releases = 0;
-                        if (e.count == 0) ftm_entries.erase(it);
-                    }
+            tt::ScopedLock l(ftm_lock);
+            pin_u.end();
+            rel_u.end();
+            auto it = ftm_entries.find({ itf, d.flags });
+            if (it != ftm_entries.end()) {
+                FtmEntry &e = it->second;
+                if (e.in_use > 0 && --e.in_use == 0) {
+                    rels = e.pending_releases;
+                    e.pending_releases = 0;
+                    if (e.count == 0) ftm_entries.erase(it);
                 }
             }
-            delete pu;
         }
+        delete pu;
         while (rels--) safe_release(itf);
     }
     return hr;
@@ -3785,18 +3753,18 @@ HRESULT tt_marshal_wrap_sta_proxy(tt::IUnknown *obj, const GUID &iid, void **out
     safe_release(canon);
     if (!sm) return E_OUTOFMEMORY;
     if (!stub_add_strong(sm)) {
-        { tt::NoStop ns; sm_u.end(); sm->release_cpp(); }
+        release_cpp_disarm(sm, sm_u);
         return CO_E_OBJNOTCONNECTED;
     }
     auto *pm = new (std::nothrow) InprocProxyManager(sm, kSyntheticHostStaApt, tt_com_apartment(), true, false);
     if (!pm) {
         stub_release_strong(sm, true);
-        { tt::NoStop ns; sm_u.end(); sm->release_cpp(); }
+        release_cpp_disarm(sm, sm_u);
         return E_OUTOFMEMORY;
     }
     hr = pm->qi(local_iid, out);
     pm->release();
-    { tt::NoStop ns; sm_u.end(); sm->release_cpp(); }
+    release_cpp_disarm(sm, sm_u);
     if (hr >= 0) tt_com_mark_security_initialized();
     return hr;
 }

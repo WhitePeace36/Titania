@@ -6,6 +6,7 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -880,7 +881,7 @@ static WINAPI ULONG tt_TdhGetEventMapInformation(const tdh_event_record *ev, WCH
     if (!ev || !tt_mem_readable(ev, sizeof(*ev)) || !map_name || !buf_size || !tt_mem_writable(buf_size, sizeof(*buf_size)))
         return ERROR_INVALID_PARAMETER;
     size_t mlen = 0;
-    if (!tt_safe_cwcsnlen(map_name, 512, &mlen) || !mlen) return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_len(map_name, &mlen) || !mlen) return ERROR_INVALID_PARAMETER;
     ULONG sz = 0;
     memcpy(&sz, buf_size, sizeof sz);
     if (sz && (!buf || !tt_mem_writable(buf, sz))) return ERROR_INVALID_PARAMETER;
@@ -1672,7 +1673,7 @@ static WINAPI ULONG tt_TdhGetWppProperty(HANDLE handle, const void *event_record
         !prop_name || !buffer_size || !tt_mem_writable(buffer_size, sizeof(*buffer_size)))
         return ERROR_INVALID_PARAMETER;
     size_t n = 0;
-    if (!tt_safe_wcsnlen(prop_name, 1024, &n) || !n) return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_len(prop_name, &n) || !n) return ERROR_INVALID_PARAMETER;
     if (*buffer_size > 0 && (!buffer || !tt_mem_writable(buffer, *buffer_size))) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lock(tdh_lock);
     if (!decoding_valid_locked(handle)) return ERROR_INVALID_HANDLE;
@@ -1732,7 +1733,7 @@ static WINAPI ULONG tt_TdhEnumerateRemoteWBEMProviders(const WCHAR *machine_name
     if (!buffer_size || !tt_mem_writable(buffer_size, sizeof(*buffer_size))) return ERROR_INVALID_PARAMETER;
     if (machine_name) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(machine_name, 512, &n)) return ERROR_INVALID_PARAMETER;
+        if (!tt_peek_len(machine_name, &n)) return ERROR_INVALID_PARAMETER;
     }
     if (*buffer_size > 0 && (!buffer || !tt_mem_writable(buffer, *buffer_size))) return ERROR_INVALID_PARAMETER;
     return ERROR_NOT_FOUND;
@@ -1747,7 +1748,7 @@ static WINAPI ULONG tt_TdhEnumerateRemoteWBEMProviderFieldInformation(const WCHA
         return ERROR_INVALID_PARAMETER;
     if (machine_name) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(machine_name, 512, &n)) return ERROR_INVALID_PARAMETER;
+        if (!tt_peek_len(machine_name, &n)) return ERROR_INVALID_PARAMETER;
     }
     if (*buffer_size > 0 && (!buffer || !tt_mem_writable(buffer, *buffer_size))) return ERROR_INVALID_PARAMETER;
     return ERROR_NOT_FOUND;
@@ -1763,7 +1764,7 @@ static WINAPI ULONG tt_TdhQueryRemoteWBEMProviderFieldInformation(const WCHAR *m
         return ERROR_INVALID_PARAMETER;
     if (machine_name) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(machine_name, 512, &n)) return ERROR_INVALID_PARAMETER;
+        if (!tt_peek_len(machine_name, &n)) return ERROR_INVALID_PARAMETER;
     }
     if (*buffer_size > 0 && (!buffer || !tt_mem_writable(buffer, *buffer_size))) return ERROR_INVALID_PARAMETER;
     return ERROR_NOT_FOUND;
@@ -1808,7 +1809,7 @@ static WINAPI ULONG tt_TdhpGetEventMapInfoWBEM(void *a1, void *a2, void *a3, voi
         !a2 || !a4 || !tt_mem_writable(a4, sizeof(ULONG)))
         return ERROR_INVALID_PARAMETER;
     size_t mlen = 0;
-    if (!tt_safe_cwcsnlen((const WCHAR *)a2, 512, &mlen) || mlen == 0)
+    if (!tt_peek_len((const WCHAR *)a2, &mlen) || mlen == 0)
         return ERROR_INVALID_PARAMETER;
     ULONG sz = 0;
     memcpy(&sz, a4, sizeof(sz));

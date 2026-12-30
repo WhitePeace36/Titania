@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "rpc_server_flag.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include <atomic>
 #include <ctype.h>
@@ -313,8 +314,8 @@ bool tapi_opt_varstruct_ok(const void *p)
     memcpy(&ts, p, sizeof(DWORD));
     return ts == 0 || tt_mem_readable(p, ts);
 }
-bool tapi_str_ok_a(const char *s) { size_t n = 0; return s && tt_safe_strnlen(s, 1, 512, &n); }
-bool tapi_str_ok_w(const WCHAR *s) { size_t n = 0; return s && tt_safe_wcsnlen(s, 512, &n); }
+bool tapi_str_ok_a(const char *s) { return s && tt_peek_len(s, nullptr); }
+bool tapi_str_ok_w(const WCHAR *s) { return s && tt_peek_len(s, nullptr); }
 LONG line_get_struct_stub(void *p, size_t hdr_sz, LONG err)
 {
     tt_set_last_error(0);
@@ -1165,7 +1166,7 @@ static WINAPI LONG tt_lineGetIDA(HLINE_ l, DWORD a, HCALL_ c, DWORD s, void *id,
 {
     (void)l; (void)a; (void)c; (void)s;
     size_t n = 0;
-    if (!id || !tt_mem_writable(id, 12) || !cls || !tt_safe_strnlen(cls, 1, 512, &n) || n == 0)
+    if (!id || !tt_mem_writable(id, 12) || !cls || !tt_peek_len(cls, &n) || n == 0)
         return LINEERR_INVALPOINTER_;
     return line_dispatch_err(LINEERR_INVALLINEHANDLE_);
 }
@@ -1173,7 +1174,7 @@ static WINAPI LONG tt_lineGetIDW(HLINE_ l, DWORD a, HCALL_ c, DWORD s, void *id,
 {
     (void)l; (void)a; (void)c; (void)s;
     size_t n = 0;
-    if (!id || !tt_mem_writable(id, 12) || !cls || !tt_safe_wcsnlen(cls, 512, &n) || n == 0)
+    if (!id || !tt_mem_writable(id, 12) || !cls || !tt_peek_len(cls, &n) || n == 0)
         return LINEERR_INVALPOINTER_;
     return line_dispatch_err(LINEERR_INVALLINEHANDLE_);
 }
@@ -1855,9 +1856,10 @@ static WINAPI LONG tt_lineSetTollListW(HLINEAPP_ app, DWORD dev, const WCHAR *ad
 {
     std::string a;
     if (addr) {
-        size_t n = 0;
-        if (!tt_safe_strnlen(addr, sizeof(WCHAR), 512, &n)) return LINEERR_INVALPOINTER_;
-        for (size_t i = 0; i < n; i++) a.push_back(addr[i] < 128 ? (char)addr[i] : '?');
+        std::u16string w;
+        if (!tt_peek_guest_wstr(addr, w)) return LINEERR_INVALPOINTER_;
+        if (!tt::try_str_reserve(a, w.size())) return LINEERR_NOMEM_;
+        for (char16_t ch : w) a.push_back(ch < 128 ? (char)ch : '?');
     }
     return tt_lineSetTollListA(app, dev, addr ? a.c_str() : nullptr, opt);
 }
@@ -1896,7 +1898,7 @@ static WINAPI LONG tt_tapiRequestMakeCallW(const WCHAR *dest, const WCHAR *app, 
 {
     (void)app; (void)party; (void)cmt;
     size_t n = 0;
-    if (!dest || !tt_safe_strnlen(dest, sizeof(WCHAR), 512, &n)) return TAPIERR_INVALDESTADDRESS_;
+    if (!dest || !tt_peek_len(dest, &n)) return TAPIERR_INVALDESTADDRESS_;
     if (n == 0) return 0;
     return TAPIERR_NOREQUESTRECIPIENT_;
 }

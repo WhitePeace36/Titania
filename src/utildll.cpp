@@ -3,6 +3,8 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include <stddef.h>
 #include <stdio.h>
@@ -434,7 +436,7 @@ static WINAPI void tt_StandardErrorMessage(const WCHAR *pPrefix, DWORD dwError)
 {
     if (pPrefix) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(pPrefix, 4096, &len)) return;
+        if (!tt_peek_len(pPrefix, &len)) return;
     }
     WCHAR msg[256] = {};
     tt_GetSystemMessageW(dwError, msg, 256);
@@ -589,8 +591,8 @@ static WINAPI BOOL tt_IsPartOfDomain(void)
 static WINAPI DWORD tt_CtxGetAnyDCName(const WCHAR *pServerName, const WCHAR *pDomainName, WCHAR **ppDCName)
 {
     size_t len = 0;
-    if ((pServerName && !tt_safe_wcsnlen(pServerName, 256, &len)) ||
-        (pDomainName && !tt_safe_wcsnlen(pDomainName, 256, &len)) ||
+    if ((pServerName && !tt_peek_len(pServerName, &len)) ||
+        (pDomainName && !tt_peek_len(pDomainName, &len)) ||
         !ppDCName || !tt_mem_writable(ppDCName, sizeof(*ppDCName)))
         return ERROR_INVALID_PARAMETER;
     *ppDCName = nullptr;
@@ -672,7 +674,7 @@ static WINAPI BOOL tt_EnumerateMultiUserServers(const WCHAR *pDomainName, void *
 {
     if (pDomainName) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(pDomainName, 256, &len)) {
+        if (!tt_peek_len(pDomainName, &len)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -768,25 +770,27 @@ static WINAPI void tt_ParseDecoratedAsyncDeviceName(const WCHAR *pDecorated, ASY
 
 static WINAPI BOOL tt_GetAssociatedPortName(const WCHAR *pDeviceName, WCHAR *pPortName, ULONG cchPortName)
 {
-    size_t len = 0, bytes = 0;
-    if (!pDeviceName || !tt_safe_wcsnlen(pDeviceName, 256, &len) || !pPortName || cchPortName == 0 ||
+    std::u16string dev;
+    size_t bytes = 0;
+    if (!pDeviceName || !tt_peek_guest_wstr(pDeviceName, dev) || !pPortName || cchPortName == 0 ||
         __builtin_mul_overflow((size_t)cchPortName, sizeof(WCHAR), &bytes) || !tt_mem_writable(pPortName, bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (len > 0 && pDeviceName[len - 1] == ')') {
-        const WCHAR *openp = nullptr;
+    const size_t len = dev.size();
+    if (len > 0 && dev[len - 1] == u')') {
+        size_t open_idx = std::u16string::npos;
         for (size_t i = len; i > 0; i--) {
-            if (pDeviceName[i - 1] == '(') { openp = pDeviceName + (i - 1); break; }
+            if (dev[i - 1] == u'(') { open_idx = i - 1; break; }
         }
-        if (openp) {
-            const WCHAR *pstart = openp + 1;
-            size_t plen = (size_t)((pDeviceName + len - 1) - pstart);
+        if (open_idx != std::u16string::npos) {
+            const size_t pstart = open_idx + 1;
+            const size_t plen = (len - 1) - pstart;
             if (plen + 1 > cchPortName) {
                 tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
                 return FALSE;
             }
-            if (plen) memmove(pPortName, pstart, plen * sizeof(WCHAR));
+            if (plen) memcpy(pPortName, dev.data() + pstart, plen * sizeof(WCHAR));
             pPortName[plen] = 0;
             return TRUE;
         }
@@ -833,7 +837,7 @@ static WINAPI BOOL tt_ConfigureModem(const WCHAR *pModemName, HWND hWnd)
 {
     (void)hWnd;
     size_t len = 0;
-    if (!pModemName || !tt_safe_wcsnlen(pModemName, 256, &len) || len == 0) {
+    if (!pModemName || !tt_peek_len(pModemName, &len) || len == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -859,7 +863,7 @@ static WINAPI BOOL tt_InstallModem(HWND hWnd)
 static WINAPI BOOL tt_SetupAsyncCdConfig(const WCHAR *pDeviceName, void *pCdConfig)
 {
     size_t len = 0;
-    if (!pDeviceName || !tt_safe_wcsnlen(pDeviceName, 256, &len) || len == 0 ||
+    if (!pDeviceName || !tt_peek_len(pDeviceName, &len) || len == 0 ||
         !pCdConfig || !tt_mem_writable(pCdConfig, sizeof(DWORD))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -871,7 +875,7 @@ static WINAPI BOOL tt_SetupAsyncCdConfig(const WCHAR *pDeviceName, void *pCdConf
 static WINAPI DWORD tt_RegGetNetworkDeviceName(const WCHAR *pDeviceKey, WCHAR *pBuffer, DWORD *pcchBuffer)
 {
     size_t len = 0;
-    if (!pDeviceKey || !tt_safe_wcsnlen(pDeviceKey, 256, &len) || len == 0)
+    if (!pDeviceKey || !tt_peek_len(pDeviceKey, &len) || len == 0)
         return ERROR_INVALID_PARAMETER;
     static const WCHAR val[] = { 'D','e','v','i','c','e','N','a','m','e',0 };
     return util_reg_read_str((HKEY)(ULONG_PTR)0x80000002u /* HKEY_LOCAL_MACHINE */, pDeviceKey, val, pBuffer, pcchBuffer);
@@ -880,7 +884,7 @@ static WINAPI DWORD tt_RegGetNetworkDeviceName(const WCHAR *pDeviceKey, WCHAR *p
 static WINAPI DWORD tt_RegGetNetworkServiceName(const WCHAR *pServiceKey, WCHAR *pBuffer, DWORD *pcchBuffer)
 {
     size_t len = 0;
-    if (!pServiceKey || !tt_safe_wcsnlen(pServiceKey, 256, &len) || len == 0)
+    if (!pServiceKey || !tt_peek_len(pServiceKey, &len) || len == 0)
         return ERROR_INVALID_PARAMETER;
     static const WCHAR val[] = { 'S','e','r','v','i','c','e','N','a','m','e',0 };
     return util_reg_read_str((HKEY)(ULONG_PTR)0x80000002u /* HKEY_LOCAL_MACHINE */, pServiceKey, val, pBuffer, pcchBuffer);
@@ -890,7 +894,7 @@ static WINAPI DWORD tt_WinEnumerateDevices(const WCHAR *pDeviceClass, void **ppE
 {
     if (pDeviceClass) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(pDeviceClass, 256, &len)) return ERROR_INVALID_PARAMETER;
+        if (!tt_peek_len(pDeviceClass, &len)) return ERROR_INVALID_PARAMETER;
     }
     if (!ppEntries || !pCount ||
         !tt_mem_writable(ppEntries, sizeof(*ppEntries)) ||

@@ -17,6 +17,7 @@
 #include "crypt_int.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -925,15 +926,20 @@ static std::string dss_acp_to_u8(const char *s, size_t len)
     if (!len) return "";
     typedef int (WINAPI *mb2wc_t)(UINT, DWORD, const char *, int, WCHAR *, int);
     auto mb2wc = (mb2wc_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
-    if (mb2wc) {
+    if (mb2wc && len <= (size_t)INT_MAX) {
         int n = mb2wc(0 /* CP_ACP */, 0, s, (int)len, nullptr, 0);
         if (n > 0) {
-            std::vector<WCHAR> w((size_t)n + 1, 0);
-            int got = mb2wc(0 /* CP_ACP */, 0, s, (int)len, w.data(), n);
-            if (got > 0) { w.resize((size_t)got + 1); w[got] = 0; return cr::w2u(w.data()); }
+            std::vector<WCHAR> w;
+            if (tt::try_vec_grow(w, (size_t)n + 1)) {
+                w.assign((size_t)n + 1, 0);
+                int got = mb2wc(0 /* CP_ACP */, 0, s, (int)len, w.data(), n);
+                if (got > 0) { w.resize((size_t)got + 1); w[got] = 0; return cr::w2u(w.data()); }
+            }
         }
     }
-    return std::string(s, len);
+    std::string out;
+    if (tt::try_str_reserve(out, len)) out.assign(s, len);
+    return out;
 }
 
 /* a call that fails leaves *phProv as it was, and CRYPT_DEFAULT_CONTAINER_OPTIONAL is no flag here (win26100 RUN17 D) */
@@ -955,10 +961,10 @@ static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContain
 
     std::string cname;
     if (pszContainer) {
-        size_t len = 0;
-        if (!tt_safe_strnlen(pszContainer, 1, 4096, &len) || len >= 4096)
+        std::string raw;
+        if (!tt_peek_guest_astr(pszContainer, raw))
             return fail(ERROR_INVALID_PARAMETER);
-        cname = dss_acp_to_u8(pszContainer, len);
+        cname = dss_acp_to_u8(raw.c_str(), raw.size());
     }
     if (verify_ctx && !cname.empty())
         return fail(NTE_BAD_FLAGS_);
@@ -975,10 +981,10 @@ static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContain
             memcpy(&vt, pVTable, sizeof(vt));
             if (vt.dwProvType) prov_type = vt.dwProvType;
             if (vt.pszProvName) {
-                size_t plen = 0;
-                if (!tt_safe_strnlen(vt.pszProvName, 1, 512, &plen) || plen >= 512)
+                std::string raw;
+                if (!tt_peek_guest_astr(vt.pszProvName, raw))
                     return fail(ERROR_INVALID_PARAMETER);
-                pname = dss_acp_to_u8(vt.pszProvName, plen);
+                pname = dss_acp_to_u8(raw.c_str(), raw.size());
             }
         }
     }
@@ -2325,7 +2331,7 @@ static WINAPI BOOL tt_CPSignHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwKeySp
     if (!h) return FALSE;
     if (sDescription) {
         size_t dlen = 0;
-        if (!tt_safe_wcsnlen(sDescription, 4096, &dlen) || dlen >= 4096)
+        if (!tt_peek_len(sDescription, &dlen))
             return fail(ERROR_INVALID_PARAMETER);
     }
     if (!pdwSigLen || !tt_mem_writable(pdwSigLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
@@ -2385,7 +2391,7 @@ static WINAPI BOOL tt_CPVerifySignature(ULONG_PTR hProv, ULONG_PTR hHash, const 
     if (!k) return fail(NTE_BAD_KEY_);
     if (sDescription) {
         size_t dlen = 0;
-        if (!tt_safe_wcsnlen(sDescription, 4096, &dlen) || dlen >= 4096)
+        if (!tt_peek_len(sDescription, &dlen))
             return fail(ERROR_INVALID_PARAMETER);
     }
     if (dwFlags) return fail(NTE_BAD_FLAGS_);

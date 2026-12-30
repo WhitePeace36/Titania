@@ -9,6 +9,7 @@
 #include "util/time64.h"
 #include "util/clock_sync.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/code_ptr.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -809,22 +810,22 @@ static std::u16string use_rec_key(const std::u16string &local, const std::u16str
     return k;
 }
 
-static bool read_guest_wstr(LPCWSTR p, std::u16string &out, size_t max_chars = 32768)
+static bool read_guest_wstr(LPCWSTR p, std::u16string &out, size_t max_chars = SIZE_MAX)
 {
-    return tt_read_guest_wstr(p, out, max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX, true);
+    (void)max_chars;
+    return tt_peek_guest_wstr(p, out, true);
 }
 
-static bool read_guest_astr(LPCSTR p, std::string &out, size_t max_chars = 32768)
+static bool read_guest_astr(LPCSTR p, std::string &out, size_t max_chars = SIZE_MAX)
 {
-    return tt_read_guest_astr(p, out, max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX, true);
+    (void)max_chars;
+    return tt_peek_guest_astr(p, out, true);
 }
 
-static bool probe_guest_wstr(LPCWSTR p, size_t max_chars = 32768)
+static bool probe_guest_wstr(LPCWSTR p, size_t max_chars = SIZE_MAX)
 {
-    if (!p) return true;
-    if (max_chars == SIZE_MAX) max_chars = SIZE_MAX - 1;
-    size_t len = 0;
-    return tt_safe_wcsnlen(p, max_chars + 1, &len) && len <= max_chars;
+    (void)max_chars;
+    return !p || tt_peek_len(p, nullptr);
 }
 
 static void wipe_u16(std::u16string &s)

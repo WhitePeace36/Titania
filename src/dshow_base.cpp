@@ -1671,14 +1671,55 @@ BaseFilter::~BaseFilter()
     pthread_mutex_destroy(&cond_mu_);
     pthread_mutex_destroy(&sink_lock_);
 }
+static void base_filter_teardown(void *p)
+{
+    auto *f = static_cast<BaseFilter *>(p);
+    if (!f || tt_unwind_ending) return;
+    tt::UnwindUndo retry(f, base_filter_teardown);
+    for (BasePin *pin : f->pins_) {
+        if (!pin) continue;
+        if (pin->dir_ == PINDIR_OUTPUT)
+            OutputPin::destroy(static_cast<OutputPin *>(pin));
+        else if (pin->dir_ == PINDIR_INPUT) {
+            auto *ip = static_cast<InputPin *>(pin);
+            auto old = slot_take(&ip->alloc_);
+            ip->alloc_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            old.reset();
+        }
+        auto old_peer = slot_take(&pin->peer_);
+        pin->peer_ = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        old_peer.reset();
+        AM_MEDIA_TYPE old_mt = pin->mt_;
+        if (old_mt.pbFormat || old_mt.pUnk) {
+            memset(&pin->mt_, 0, sizeof pin->mt_);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (old_mt.pUnk) weak_drain(&pin->mt_);
+            mt_free(&old_mt);
+        }
+    }
+    if (f->clock_) {
+        auto old_clk = slot_take(&f->clock_);
+        f->clock_ = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        old_clk.reset();
+    }
+    retry.end();
+    delete f;
+}
 ULONG WINAPI BaseFilter::inner_release()
 {
     LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
     if (!r) {
         /* Guard against re-entrant AddRef/Release during teardown (e.g., releasing an aggregated DMO). */
         __atomic_store_n(&refs_, 1, __ATOMIC_RELEASE);
-        destroy();
-        delete this;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(this, base_filter_teardown);
+            destroy();
+            retry.end();
+            base_filter_teardown(this);
+        }
     }
     return (ULONG)r;
 }

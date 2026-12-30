@@ -2728,11 +2728,8 @@ static WINAPI const CRYPT_XML_ALGORITHM_INFO_ *tt_CryptXmlFindAlgorithmInfo(DWOR
 {
     (void)dwFlags;
     if (!pvFindBy) return nullptr;
-    size_t slen = 0;
-    if (!tt_safe_wcsnlen((const WCHAR *)pvFindBy, 512, &slen) || slen >= 512) return nullptr;
-    WCHAR needle[512];
-    if (slen && !tt_peek_copy(needle, pvFindBy, slen * sizeof(WCHAR))) return nullptr;
-    needle[slen] = 0;
+    std::u16string needle;
+    if (!tt_peek_guest_wstr((const WCHAR *)pvFindBy, needle)) return nullptr;
     const CRYPT_XML_ALGORITHM_INFO_ *tbl = guest_alg_info_table();
     if (!tbl) return nullptr;
     size_t count = sizeof(kAlgorithmInfoTable) / sizeof(kAlgorithmInfoTable[0]);
@@ -2744,7 +2741,7 @@ static WINAPI const CRYPT_XML_ALGORITHM_INFO_ *tt_CryptXmlFindAlgorithmInfo(DWOR
         else if (dwFindByType == CRYPT_XML_FIND_BY_NAME_) field = a.wszName;
         else if (dwFindByType == CRYPT_XML_FIND_BY_CNG_ALGID_) field = a.wszCNGAlgid;
         else return nullptr;
-        if (field && wieq_u16(field, needle)) return &a;
+        if (field && wieq_u16(field, (const WCHAR *)needle.c_str())) return &a;
     }
     return nullptr;
 }

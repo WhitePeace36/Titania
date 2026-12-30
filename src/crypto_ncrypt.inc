@@ -519,13 +519,10 @@ static WINAPI LONG tt_NCryptOpenStorageProvider(ULONG_PTR *out, const WCHAR *nam
     ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
     std::string n = KSP;
     if (name) {
-        size_t nlen = 0;
-        if (!tt_safe_wcsnlen(name, 512, &nlen) || nlen >= 512) return NTE_INVALID_PARAMETER__;
-        if (nlen > 0) {
-            std::vector<WCHAR> tmp(nlen + 1, 0);
-            memcpy(tmp.data(), name, nlen * sizeof(WCHAR));
-            n = cr::w2u(tmp.data());
-        }
+        std::u16string tmp;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, tmp, false, &oom)) return oom ? NTE_NO_MEMORY__ : NTE_INVALID_PARAMETER__;
+        if (!tmp.empty()) n = cr::w2u((const WCHAR *)tmp.c_str());
     }
     bool is_pcp = !strcasecmp(n.c_str(), PCP);
     if (strcasecmp(n.c_str(), KSP) && !is_pcp) {
@@ -553,9 +550,11 @@ static WINAPI LONG tt_NCryptIsAlgSupported(ULONG_PTR prov, const WCHAR *alg, DWO
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (!alg) return RPC_NULL_REF;
-    if (!tt_safe_cwcsnlen(alg, 256, nullptr)) return NTE_INVALID_PARAMETER__;
+    std::u16string aw;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(alg, aw, false, &oom)) return oom ? NTE_NO_MEMORY__ : NTE_INVALID_PARAMETER__;
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
-    return nc_alg_find(alg) ? 0 : NTE_NOT_SUPPORTED__;
+    return nc_alg_find((const WCHAR *)aw.c_str()) ? 0 : NTE_NOT_SUPPORTED__;
 }
 static WINAPI LONG tt_NCryptCreatePersistedKey(ULONG_PTR prov, ULONG_PTR *out, const WCHAR *alg, const WCHAR *name, DWORD keyspec, DWORD flags)
 {
@@ -565,11 +564,10 @@ static WINAPI LONG tt_NCryptCreatePersistedKey(ULONG_PTR prov, ULONG_PTR *out, c
     if (!tt_mem_writable(out, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
     ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY | NCRYPT_OVERWRITE)) return NTE_BAD_FLAGS__;
-    size_t alen = 0;
-    if (!tt_safe_wcsnlen(alg, 256, &alen) || alen >= 256) return NTE_INVALID_PARAMETER__;
-    std::vector<WCHAR> aw(alen + 1, 0);
-    if (alen) memcpy(aw.data(), alg, alen * sizeof(WCHAR));
-    const nc_alg *a = nc_alg_find(aw.data());
+    std::u16string aw;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(alg, aw, false, &oom)) return oom ? NTE_NO_MEMORY__ : NTE_INVALID_PARAMETER__;
+    const nc_alg *a = nc_alg_find((const WCHAR *)aw.c_str());
     if (!a) return NTE_NOT_SUPPORTED__;   /* symmetric keys (AES, 3DES) are not stored by this KSP */
     const alg_desc *cd = nc_cng_alg(a->name);
     if (!cd) return NTE_NOT_SUPPORTED__;
@@ -581,13 +579,10 @@ static WINAPI LONG tt_NCryptCreatePersistedKey(ULONG_PTR prov, ULONG_PTR *out, c
     }
     std::string n;
     if (name) {
-        size_t nlen = 0;
-        if (!tt_safe_wcsnlen(name, 513, &nlen) || nlen > 512) return NTE_INVALID_PARAMETER__;
-        if (nlen) {
-            std::vector<WCHAR> nw(nlen + 1, 0);
-            memcpy(nw.data(), name, nlen * sizeof(WCHAR));
-            n = cr::w2u(nw.data());
-        }
+        std::u16string nw;
+        bool noom = false;
+        if (!tt_peek_guest_wstr(name, nw, false, &noom)) return noom ? NTE_NO_MEMORY__ : NTE_INVALID_PARAMETER__;
+        if (!nw.empty()) n = cr::w2u((const WCHAR *)nw.c_str());
     }
     bool machine = flags & NCRYPT_MACHINE_KEY;
     if (!n.empty() && !(flags & NCRYPT_OVERWRITE) && nc_exists(n, machine)) return NTE_EXISTS___;
@@ -630,12 +625,13 @@ static WINAPI LONG tt_NCryptOpenKey(ULONG_PTR prov, ULONG_PTR *out, const WCHAR 
     if (!p) return NTE_INVALID_HANDLE__;
     if (!out || !name) return RPC_NULL_REF;
     if (!tt_mem_writable(out, sizeof *out)) return NTE_INVALID_PARAMETER__;
-    size_t nlen = 0;
-    if (!tt_safe_cwcsnlen(name, 513, &nlen) || nlen > 512) return NTE_INVALID_PARAMETER__;
+    std::u16string nw;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, nw, false, &oom)) return oom ? NTE_NO_MEMORY__ : NTE_INVALID_PARAMETER__;
     *out = 0;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY)) return NTE_BAD_FLAGS__;
     if (p->is_pcp) return NTE_BAD_KEYSET___;   /* PCP stub: no persisted hardware TPM keys */
-    nc_key *k = nc_load(cr::w2u(name), flags & NCRYPT_MACHINE_KEY, p.get());
+    nc_key *k = nc_load(cr::w2u((const WCHAR *)nw.c_str()), flags & NCRYPT_MACHINE_KEY, p.get());
     if (!k) return NTE_BAD_KEYSET___;
     nc_register(k);
     *out = (ULONG_PTR)k;
@@ -903,11 +899,10 @@ static WINAPI LONG tt_NCryptGetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *ou
     if (p) { if (!prop || !res || !tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__; }
     else { if (!prop || !res) return RPC_NULL_REF; if (!tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__; }
     *res = 0;   /* a key property that fails (NTE_NOT_SUPPORTED) reports 0 bytes too (Win11 26100) */
-    size_t plen = 0;
-    if (!tt_safe_cwcsnlen(prop, 256, &plen)) return NTE_INVALID_PARAMETER__;
-    std::vector<WCHAR> pbuf(plen + 1, 0);
-    if (plen) memcpy(pbuf.data(), prop, plen * sizeof(WCHAR));
-    const WCHAR *pname = pbuf.data();
+    std::u16string pbuf;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(prop, pbuf, false, &oom)) return oom ? NTE_NO_MEMORY__ : NTE_INVALID_PARAMETER__;
+    const WCHAR *pname = (const WCHAR *)pbuf.c_str();
     if (flags & ~(NCRYPT_SILENT | NCRYPT_PERSIST_ONLY | NC_SECURITY_INFO)) return NTE_BAD_FLAGS__;
     if (pn(pname, "Security Descr")) {
         if (p) return NTE_NOT_SUPPORTED__;
@@ -938,11 +933,10 @@ static WINAPI LONG tt_NCryptSetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *in
     nc_ref<nc_key> k(p ? nullptr : as_nckey(h));
     if (!p && !k) { nc_ref<nc_secret> s(nc_get<nc_secret>(h, NC_SECRET_MAGIC)); return s ? NTE_NOT_SUPPORTED__ : NTE_INVALID_HANDLE__; }
     if (!prop) return p ? NTE_INVALID_PARAMETER__ : RPC_NULL_REF;
-    size_t plen = 0;
-    if (!tt_safe_cwcsnlen(prop, 256, &plen)) return NTE_INVALID_PARAMETER__;
-    std::vector<WCHAR> pbuf(plen + 1, 0);
-    if (plen) memcpy(pbuf.data(), prop, plen * sizeof(WCHAR));
-    const WCHAR *pname = pbuf.data();
+    std::u16string pbuf;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(prop, pbuf, false, &oom)) return oom ? NTE_NO_MEMORY__ : NTE_INVALID_PARAMETER__;
+    const WCHAR *pname = (const WCHAR *)pbuf.c_str();
     if (flags & ~(NCRYPT_SILENT | NCRYPT_PERSIST | NCRYPT_PERSIST_ONLY | NC_SECURITY_INFO)) return NTE_BAD_FLAGS__;
     if (p) return NTE_NOT_SUPPORTED__;
     if (!in && cb) return RPC_NULL_REF;
@@ -1471,12 +1465,11 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (!out || !type) return RPC_NULL_REF;
-    size_t tlen = 0;
-    if (!tt_mem_writable(out, sizeof *out) || !tt_safe_cwcsnlen(type, 256, &tlen)) return NTE_INVALID_PARAMETER__;
-    WCHAR type_buf[257];
-    if (tlen && !tt_peek_copy(type_buf, type, tlen * sizeof(WCHAR))) return NTE_INVALID_PARAMETER__;
-    type_buf[tlen] = 0;
-    type = type_buf;
+    std::u16string type_buf;
+    bool oom = false;
+    if (!tt_mem_writable(out, sizeof *out) || !tt_peek_guest_wstr(type, type_buf, false, &oom))
+        return oom ? NTE_NO_MEMORY__ : NTE_INVALID_PARAMETER__;
+    type = (const WCHAR *)type_buf.c_str();
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY | NCRYPT_OVERWRITE | NCRYPT_DO_NOT_FINALIZE | NCRYPT_NO_KEY_VALIDATION | 0x1 /* legacy */)) return NTE_BAD_FLAGS__;
     if (!data || !n || !tt_mem_readable(data, n)) return NTE_INVALID_PARAMETER__;
     std::vector<nc_buffer> psnap;
@@ -1569,16 +1562,22 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         if (ca.d->asym == AK_ECDH || ca.d->asym == AK_ECDSA) {
             if (const nc_buffer *cn = param_find(psnap, NCB_ECC_CURVE_NAME)) {   /* generic ECC blob: the curve from the parameters */
                 if (!cn->pvBuffer || ca.d->curve) return NTE_INVALID_PARAMETER__;
-                size_t clen = 0;
-                if (!cn->cbBuffer && !tt_safe_cwcsnlen((const WCHAR *)cn->pvBuffer, 256, &clen))
-                    return NTE_INVALID_PARAMETER__;
-                size_t cbytes = cn->cbBuffer ? cn->cbBuffer : (clen + 1) * sizeof(WCHAR);
-                std::vector<WCHAR> cbuf;
-                size_t cw = (cbytes + 1) / 2;
-                if (!tt::try_vec_grow(cbuf, cw + 1)) return NTE_NO_MEMORY__;
-                cbuf.resize(cw + 1, 0);
-                if (!tt_peek_copy(cbuf.data(), cn->pvBuffer, cbytes)) return NTE_INVALID_PARAMETER__;
-                int c = curve_by_win(cbuf.data(), cn->cbBuffer ? cn->cbBuffer : (DWORD)(clen * sizeof(WCHAR)));
+                int c = -1;
+                if (!cn->cbBuffer) {
+                    std::u16string cbuf;
+                    bool coom = false;
+                    if (!tt_peek_guest_wstr((const WCHAR *)cn->pvBuffer, cbuf, false, &coom))
+                        return coom ? NTE_NO_MEMORY__ : NTE_INVALID_PARAMETER__;
+                    if (cbuf.size() > (size_t)UINT32_MAX / sizeof(WCHAR)) return NTE_NOT_SUPPORTED__;
+                    c = curve_by_win((const WCHAR *)cbuf.c_str(), (DWORD)(cbuf.size() * sizeof(WCHAR)));
+                } else {
+                    std::vector<WCHAR> cbuf;
+                    size_t cw = (cn->cbBuffer + 1) / 2;
+                    if (!tt::try_vec_grow(cbuf, cw + 1)) return NTE_NO_MEMORY__;
+                    cbuf.resize(cw + 1, 0);
+                    if (!tt_peek_copy(cbuf.data(), cn->pvBuffer, cn->cbBuffer)) return NTE_INVALID_PARAMETER__;
+                    c = curve_by_win(cbuf.data(), cn->cbBuffer);
+                }
                 if (c < 0) return NTE_NOT_SUPPORTED__;
                 ca.curve.store(c + 1);
             }
@@ -1616,12 +1615,11 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
     if (!type || !res) return RPC_NULL_REF;
-    size_t tlen = 0;
-    if (!tt_safe_cwcsnlen(type, 256, &tlen) || !tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__;
-    WCHAR type_buf[257];
-    if (tlen && !tt_peek_copy(type_buf, type, tlen * sizeof(WCHAR))) return NTE_INVALID_PARAMETER__;
-    type_buf[tlen] = 0;
-    type = type_buf;
+    std::u16string type_buf;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(type, type_buf, false, &oom) || !tt_mem_writable(res, sizeof *res))
+        return oom ? NTE_NO_MEMORY__ : NTE_INVALID_PARAMETER__;
+    type = (const WCHAR *)type_buf.c_str();
     if (out && cb && !tt_mem_writable(out, cb)) return NTE_INVALID_PARAMETER__;
     if (flags & ~(NCRYPT_SILENT | 0x800 /* NCRYPT_EXPORT_LEGACY_FLAG */)) return NTE_BAD_FLAGS__;
     if (!k->finalized) return NTE_BAD_KEY_STATE___;
@@ -1828,7 +1826,7 @@ static WINAPI LONG tt_NCryptDeriveKey(ULONG_PTR secret, const WCHAR *kdf, nc_buf
     nc_ref<nc_secret> s(nc_get<nc_secret>(secret, NC_SECRET_MAGIC));
     if (!s) return NTE_INVALID_HANDLE__;
     if (!kdf || !res) return RPC_NULL_REF;
-    if (!tt_safe_cwcsnlen(kdf, 128, nullptr) || !tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__;
+    if (!tt_peek_len(kdf, nullptr) || !tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__;
     if (!nc_params_readable(params)) return NTE_INVALID_PARAMETER__;
     if (out && cb && !tt_mem_writable(out, cb)) return NTE_INVALID_PARAMETER__;
     ULONG r = 0;
@@ -2089,7 +2087,7 @@ static WINAPI LONG tt_NCryptEnumKeys(ULONG_PTR prov, const WCHAR *scope, NC_KEY_
     if (!p) return NTE_INVALID_HANDLE__;
     if (!out || !state) return RPC_NULL_REF;
     if (!tt_mem_writable(out, sizeof *out) || !tt_mem_writable(state, sizeof *state)) return NTE_INVALID_PARAMETER__;
-    if (scope && !tt_safe_cwcsnlen(scope, 513, nullptr)) return NTE_INVALID_PARAMETER__;
+    if (scope && !tt_peek_len(scope, nullptr)) return NTE_INVALID_PARAMETER__;
     if (*state && !tt_mem_writable(*state, sizeof(size_t))) return NTE_INVALID_PARAMETER__;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY)) return NTE_BAD_FLAGS__;
     if (p->is_pcp) return NTE_NO_MORE_ITEMS__;   /* PCP stub: no hardware TPM keys */

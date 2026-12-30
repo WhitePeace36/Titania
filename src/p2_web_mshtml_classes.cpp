@@ -4635,11 +4635,24 @@ public:
         }
         return E_NOINTERFACE;
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<HtmlDocumentObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->doc_ext_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->doc_ext_->pre_destroy();
+            auto ext = std::move(self->doc_ext_);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            retry.end();
+        }
+        delete self;
+    }
     ULONG inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG inner_release()
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) destroy(this);
         return (ULONG)r;
     }
 

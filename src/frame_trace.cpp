@@ -145,8 +145,19 @@ used at_end[THREADS];   /* the same at the end of the frame */
 constexpr uint64_t SAMPLE_FOR = 1000 * MS;   /* of one frame: what the rings hold, and the end for a program that does not present any more */
 constexpr uint64_t LEAST = 3 * MS, SOME = 50000;   /* the CPU time (samples) and the bytes read that a line is written about */
 constexpr size_t PAGE = 4096, RING = 4 * PAGE;
-struct sampled { uint32_t tid, zero_sleeps; int fd; perf_event_mmap_page *ring; uint64_t from, to, faults[2]; uint32_t looks, handling, together; uint64_t head; uintptr_t block; } samples[48];   /* to: 0 while it goes on; faults: as it began, then how many (all ones: it has ended); handling: at how many looks its tt_exc_bt
+constexpr unsigned RING_CACHE = 32;
+struct sampled { uint32_t tid, zero_sleeps; int fd; perf_event_mmap_page *ring; uint64_t from, to, faults[2]; uint32_t looks, handling, together; uint64_t base_head, head, starttime; uintptr_t block; } samples[48];   /* to: 0 while it goes on; faults: as it began, then how many (all ones: it has ended); handling: at how many looks its tt_exc_bt
  * had an exception; together: at how many another thread had the same `block`, where its newest sample since the last look was (0: in a module) */
+struct cached_ring { uint32_t tid; uint64_t starttime; int fd; perf_event_mmap_page *ring; uint64_t lru; } ring_cache[RING_CACHE];
+uint64_t ring_lru_gen;
+static_assert((RING & (RING - 1)) == 0);
+void ring_copy(const char *data, uint64_t off, void *dst, size_t len)
+{
+    const size_t pos = (size_t)(off & (RING - 1));
+    const size_t first = std::min(len, RING - pos);
+    memcpy(dst, data + pos, first);
+    if (first < len) memcpy((char *)dst + first, data, len - first);
+}
 /* threads that have raised exceptions, by thread ID: how many it handles now (its tt_exc_bt.n; that stays when a handler jumps out) */
 struct alignas(64) raiser { uint32_t tid; const int *depth; } raisers[SLOTS];
 int no_samples;   /* why the kernel gave none of a thread, or 0 */
@@ -437,19 +448,72 @@ constexpr unsigned NAPS = 10, NAP_SITES = 8;
 struct nap { uintptr_t slot, call_at; int nr; uint32_t n; char in[40]; };
 struct napping { uint32_t tid, looks, asleep; nap at[NAP_SITES]; } naps[NAPS];   /* late_mu; the watcher alone writes them. tid 0: free */
 /* Active wait caller stashed by timed_wait / timed_vk* so look_at_naps reads the real caller instead of stale stack debris (DLL_THREAD_ATTACH) */
-struct alignas(64) active_wait { uint32_t tid, gen; uintptr_t sp, slot, pc; uint8_t known; } active_waits[SLOTS];
+struct alignas(64) active_wait { uint32_t tid, gen; uintptr_t sp, slot, pc; int nr; uint8_t known; } active_waits[SLOTS];
 bool late_active;   /* true while watch() is sampling a late or usual frame */
 bool late_hitch_active;   /* true only while watch() is sampling a real hitch (never on short usual frames) */
+bool gone(uint32_t id);
+void close_ring_slot(cached_ring &c)
+{
+    if (!c.ring) return;
+    munmap(c.ring, PAGE + RING);
+    close(c.fd);
+    c = {};
+}
+void cache_put_ring(uint32_t id, uint64_t starttime, int fd, perf_event_mmap_page *ring)
+{
+    ioctl(fd, PERF_EVENT_IOC_DISABLE, 0);
+    const uint64_t head = __atomic_load_n(&ring->data_head, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&ring->data_tail, head, __ATOMIC_RELEASE);
+    if (!id || !starttime || gone(id)) {
+        munmap(ring, PAGE + RING);
+        close(fd);
+        return;
+    }
+    cached_ring *victim = nullptr;
+    for (cached_ring &c : ring_cache) {
+        if (c.ring && c.tid == id) { victim = &c; break; }
+        if (!c.ring) { if (!victim || victim->ring) victim = &c; }
+        else if (!victim || (victim->ring && c.lru < victim->lru)) victim = &c;
+    }
+    if (victim && victim->ring && victim->tid != id) {
+        for (cached_ring &c : ring_cache) if (c.ring && gone(c.tid)) { victim = &c; break; }
+    }
+    close_ring_slot(*victim);
+    *victim = { id, starttime, fd, ring, ++ring_lru_gen };
+}
+bool cache_take_ring(uint32_t id, uint64_t starttime, int &fd_out, perf_event_mmap_page *&ring_out, uint64_t &base_head_out)
+{
+    for (cached_ring &c : ring_cache) {
+        if (!c.ring || c.tid != id) continue;
+        cached_ring e = c;
+        c = {};
+        if (e.starttime == starttime && !testing("refuse") && !testing("full")) {
+            const uint64_t bh = __atomic_load_n(&e.ring->data_head, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&e.ring->data_tail, bh, __ATOMIC_RELEASE);
+            if (!ioctl(e.fd, PERF_EVENT_IOC_RESET, 0) && !ioctl(e.fd, PERF_EVENT_IOC_ENABLE, 0)) {
+                fd_out = e.fd;
+                ring_out = e.ring;
+                base_head_out = bh;
+                return true;
+            }
+        }
+        munmap(e.ring, PAGE + RING);
+        close(e.fd);
+        return false;
+    }
+    return false;
+}
 void forget_samples(void)
 {
     for (sampled &s : samples) {
         if (!s.ring) continue;
+        const uint32_t id = s.tid;
+        const uint64_t st = s.starttime;
         __atomic_store_n(&s.tid, 0u, __ATOMIC_RELAXED);
         perf_event_mmap_page *ring = s.ring;
         int fd = s.fd;
         s = {};
-        munmap(ring, PAGE + RING);
-        close(fd);
+        cache_put_ring(id, st, fd, ring);
     }
     no_samples = 0;
     memset(naps, 0, sizeof naps);
@@ -477,7 +541,7 @@ bool kernel_place_of(uint32_t id, kernel_place &k, int task_dir = AT_FDCWD)
     k.pc = (uintptr_t)strtoull(pc + 1, NULL, 16);
     return true;
 }
-bool read_active_wait(uint32_t id, uintptr_t sp, uintptr_t &out_sp, uintptr_t &out_slot, uintptr_t &out_pc, bool &out_known)
+bool read_active_wait(uint32_t id, uintptr_t sp, uintptr_t &out_sp, uintptr_t &out_slot, uintptr_t &out_pc, bool &out_known, int *out_nr = nullptr)
 {
     const active_wait &aw = active_waits[id % SLOTS];
     const uint32_t g = __atomic_load_n(&aw.gen, __ATOMIC_ACQUIRE);
@@ -485,11 +549,13 @@ bool read_active_wait(uint32_t id, uintptr_t sp, uintptr_t &out_sp, uintptr_t &o
     const uintptr_t aw_sp = __atomic_load_n(&aw.sp, __ATOMIC_RELAXED);
     const uintptr_t aw_slot = __atomic_load_n(&aw.slot, __ATOMIC_RELAXED);
     const uintptr_t aw_pc = __atomic_load_n(&aw.pc, __ATOMIC_RELAXED);
+    const int aw_nr = __atomic_load_n(&aw.nr, __ATOMIC_RELAXED);
     const uint8_t aw_known = __atomic_load_n(&aw.known, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (__atomic_load_n(&aw.gen, __ATOMIC_RELAXED) != g || __atomic_load_n(&aw.tid, __ATOMIC_RELAXED) != id) return false;
-    if (aw_sp < sp || aw_sp - sp >= 65536) return false;
+    if (sp && (aw_sp < sp || aw_sp - sp >= 65536)) return false;
     out_sp = aw_sp; out_slot = aw_slot; out_pc = aw_pc; out_known = aw_known != 0;
+    if (out_nr) *out_nr = aw_nr;
     return true;
 }
 bool is_return_address(uintptr_t a) { uint8_t b[7]; return tt_seh_safe_read(a - 7, b, 7) && tt::call_before(b + 7); }
@@ -520,12 +586,26 @@ void look_at_naps(const used *ran, unsigned n, uint64_t span, int task_dir)
         }
         kernel_place k;
         nap found = {}, *same = nullptr;
-        const bool asleep = kernel_place_of(id, k, task_dir);
+        uintptr_t aw_sp = 0, aw_slot = 0, aw_pc = 0;
+        bool aw_known = false;
+        int aw_nr = -1;
+        bool aw_hit = read_active_wait(id, 0, aw_sp, aw_slot, aw_pc, aw_known, &aw_nr);
+        bool asleep;
+        if (aw_hit && aw_nr >= 0) {
+            /* Thread is inside timed_wait syscall: wait info is already known, skip /proc/<tid>/wchan + /syscall */
+            asleep = true;
+            k.nr = aw_nr;
+            k.sp = aw_sp;
+            k.pc = aw_pc;
+            strcpy(k.in, aw_nr == SYS_futex ? "futex_wait" : "timed_wait");
+        } else {
+            asleep = kernel_place_of(id, k, task_dir);
+            if (asleep) {
+                k.in[sizeof found.in - 1] = 0;
+                aw_hit = read_active_wait(id, k.sp, aw_sp, aw_slot, aw_pc, aw_known);
+            }
+        }
         if (asleep) {
-            k.in[sizeof found.in - 1] = 0;
-            uintptr_t aw_sp = 0, aw_slot = 0, aw_pc = 0;
-            bool aw_known = false;
-            const bool aw_hit = read_active_wait(id, k.sp, aw_sp, aw_slot, aw_pc, aw_known);
             if (aw_hit && aw_known) {
                 found.slot = k.sp; found.nr = k.nr; strcpy(found.in, k.in);
                 if (aw_pc >= 0x10000 && !tt_code_is_titania((void *)aw_pc)) {
@@ -538,7 +618,7 @@ void look_at_naps(const used *ran, unsigned n, uint64_t span, int task_dir)
                 const uintptr_t scan_sp = aw_hit ? aw_sp : k.sp;
                 for (nap &x : s.at) {   /* (the walk is needed once for a place) */
                     uintptr_t now_there = 0;
-                    if (x.n && x.nr == k.nr && !strcmp(x.in, k.in) &&
+                    if (x.n && x.nr == k.nr && (!strcmp(x.in, k.in) || k.nr == SYS_futex) &&
                         (x.call_at ? x.slot >= scan_sp && x.slot < scan_sp + sizeof stack && tt_seh_safe_read(x.slot, &now_there, sizeof now_there) && now_there == x.call_at : x.slot == scan_sp)) {
                         same = &x;
                         break;
@@ -568,7 +648,7 @@ void look_at_naps(const used *ran, unsigned n, uint64_t span, int task_dir)
             if (!same) {
                 /* Deduplicate & merge by (nr, in, call_at) across varying stack depths */
                 for (nap &x : s.at)
-                    if (x.n && x.nr == found.nr && !strcmp(x.in, found.in) && x.call_at == found.call_at) {
+                    if (x.n && x.nr == found.nr && (!strcmp(x.in, found.in) || found.nr == SYS_futex) && x.call_at == found.call_at) {
                         x.slot = found.slot;
                         same = &x;
                         break;
@@ -598,16 +678,18 @@ int put_naps(char *out, size_t size, napping &s)
     return (int)std::min(n, size - 1);
 }
 /* the page faults of a thread so far: of memory, and from the disk. false: it has ended */
-bool page_faults(uint32_t id, uint64_t (&n)[2], int task_dir = AT_FDCWD)
+bool page_faults(uint32_t id, uint64_t (&n)[2], int task_dir = AT_FDCWD, uint64_t *starttime_out = nullptr)
 {
     char path[48], text[512];
     if (task_dir == AT_FDCWD) snprintf(path, sizeof path, "/proc/self/task/%u/stat", id);
     else snprintf(path, sizeof path, "%u/stat", id);
     if (read_proc_at(task_dir, path, text, sizeof text) <= 0) return false;
     const char *after = strrchr(text, ')');   /* (its name may have spaces) */
-    unsigned long long minor, major;
-    if (!after || sscanf(after, ") %*c %*d %*d %*d %*d %*d %*u %llu %*u %llu", &minor, &major) != 2) return false;
+    unsigned long long minor = 0, major = 0, start = 0;
+    const int got = after ? sscanf(after, ") %*c %*d %*d %*d %*d %*d %*u %llu %*u %llu %*u %*u %*u %*d %*d %*d %*d %*d %*d %llu", &minor, &major, &start) : 0;
+    if (got < 2) return false;
     n[0] = minor; n[1] = major;
+    if (starttime_out) *starttime_out = got >= 3 ? (uint64_t)start : 0;
     return true;
 }
 /* the watcher: a thread is looked at no longer, although the frame goes on */
@@ -634,7 +716,9 @@ void sample_busy(void)
         if (!s.ring || s.to) continue;
         struct { perf_event_header h; uint64_t pc; } e = {};
         const uint64_t head = __atomic_load_n(&s.ring->data_head, __ATOMIC_ACQUIRE);
-        if (head != s.head && head >= sizeof e && head <= RING) memcpy(&e, (const char *)s.ring + PAGE + head - sizeof e, sizeof e);
+        const uint64_t avail = head >= s.base_head ? head - s.base_head : 0;
+        if (head != s.head && avail >= sizeof e && avail <= RING)
+            ring_copy((const char *)s.ring + PAGE, head - sizeof e, &e, sizeof e);
         s.head = head;
         dl_find_object lib;
         const uintptr_t pc = (uintptr_t)e.pc;
@@ -665,18 +749,29 @@ void sample_busy(void)
             if (u->ns * 20 >= span && (!top || u->ns > top->ns) && u->tid != tid() &&
                 std::none_of(std::begin(samples), std::end(samples), [u](const sampled &x) { return x.tid == u->tid; })) top = u;
         if (!top) break;
-        sampled fresh = { top->tid, 0, open_samples(top->tid, false), nullptr, now(), 0, {}, 0, 0, 0, 0, 0 };
+        const uint32_t pub_tid = top->tid;
         top->ns = 0;
-        void *ring = fresh.fd < 0 ? MAP_FAILED : mmap(NULL, PAGE + RING, PROT_READ | PROT_WRITE, MAP_SHARED, fresh.fd, 0);
-        const int error = errno;
-        if (ring != MAP_FAILED) page_faults(fresh.tid, fresh.faults, task_dir);
-        else if (fresh.fd >= 0) close(fresh.fd);
-        if (ring == MAP_FAILED) {
-            if (error != ESRCH) no_samples = error;   /* (else it has ended) */
+        sampled fresh = {};
+        fresh.fd = -1;
+        if (!page_faults(pub_tid, fresh.faults, task_dir, &fresh.starttime)) {
+            for (cached_ring &c : ring_cache) if (c.ring && c.tid == pub_tid) { close_ring_slot(c); break; }
             continue;
         }
-        fresh.ring = (perf_event_mmap_page *)ring;
-        const uint32_t pub_tid = fresh.tid;
+        if (cache_take_ring(pub_tid, fresh.starttime, fresh.fd, fresh.ring, fresh.base_head)) {
+            fresh.head = fresh.base_head;
+            fresh.from = now();
+        } else {
+            fresh.fd = open_samples(pub_tid, false);
+            void *ring = fresh.fd < 0 ? MAP_FAILED : mmap(NULL, PAGE + RING, PROT_READ | PROT_WRITE, MAP_SHARED, fresh.fd, 0);
+            const int error = errno;
+            if (ring == MAP_FAILED) {
+                if (fresh.fd >= 0) close(fresh.fd);
+                if (error != ESRCH) no_samples = error;   /* (else it has ended) */
+                continue;
+            }
+            fresh.ring = (perf_event_mmap_page *)ring;
+            fresh.from = now();
+        }
         fresh.tid = 0;
         s = fresh;
         __atomic_store_n(&s.tid, pub_tid, __ATOMIC_RELEASE);
@@ -928,16 +1023,18 @@ void copy_samples(const sampled &s, late_part &b)
     b.handling = s.handling;
     b.together = s.together;
     const char *data = (const char *)s.ring + PAGE;
-    const uint64_t end = std::min<uint64_t>(__atomic_load_n(&s.ring->data_head, __ATOMIC_ACQUIRE), RING);
+    const uint64_t raw_head = __atomic_load_n(&s.ring->data_head, __ATOMIC_ACQUIRE);
+    const uint64_t avail = raw_head >= s.base_head ? raw_head - s.base_head : 0;
+    const uint64_t end = std::min<uint64_t>(avail, RING);
     struct { perf_event_header h; uint64_t pc; } e;
     b.pc.reserve(end / sizeof e);
     for (uint64_t at = 0; at + sizeof e <= end; at += e.h.size) {
-        memcpy(&e, data + at, sizeof e);
+        ring_copy(data, s.base_head + at, &e, sizeof e);
         if (e.h.size < sizeof e.h) break;
         if (e.h.type == PERF_RECORD_SAMPLE) b.pc.push_back((uintptr_t)e.pc);
         else b.gaps = true;
     }
-    b.gaps |= end + sizeof e > RING;
+    b.gaps |= avail + sizeof e > RING;
     b.sampled = true;
 }
 /* " (+0x3e0e600 40 %, +0x299800 12 %)": the three blocks of 512 bytes, about the size of a function, with the most of these `count` sorted
@@ -1673,37 +1770,42 @@ bool find_wait_caller(const void *frame, const void *ret, bool unwind_on_miss, c
 struct ActiveWaitGuard {
     active_wait *aw = nullptr;
     uintptr_t prev_sp = 0, prev_slot = 0, prev_pc = 0;
+    int prev_nr = -1;
     uint8_t prev_known = 0;
     uint32_t id = 0;
     bool nested = false;
-    static void publish(active_wait *s, uint32_t id_, uintptr_t sp, uintptr_t slot, uintptr_t pc, uint8_t known) {
+    static void publish(active_wait *s, uint32_t id_, uintptr_t sp, uintptr_t slot, uintptr_t pc, int nr, uint8_t known) {
         uint32_t g = __atomic_load_n(&s->gen, __ATOMIC_RELAXED);
         __atomic_store_n(&s->gen, g + 1, __ATOMIC_RELAXED);   /* odd: write in progress */
         __atomic_thread_fence(__ATOMIC_RELEASE);
         __atomic_store_n(&s->sp, sp, __ATOMIC_RELAXED);
         __atomic_store_n(&s->slot, slot, __ATOMIC_RELAXED);
         __atomic_store_n(&s->pc, pc, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->nr, nr, __ATOMIC_RELAXED);
         __atomic_store_n(&s->known, known, __ATOMIC_RELAXED);
         __atomic_store_n(&s->gen, g + 2, __ATOMIC_RELEASE);   /* even: snapshot complete */
         __atomic_store_n(&s->tid, id_, __ATOMIC_RELEASE);
     }
-    ActiveWaitGuard(uint32_t id_, uintptr_t sp, uintptr_t slot, uintptr_t pc, bool known) : id(id_) {
+    ActiveWaitGuard(uint32_t id_, uintptr_t sp, uintptr_t slot, uintptr_t pc, bool known, int nr = -1) : id(id_) {
         active_wait *s = &active_waits[id % SLOTS];
         uint32_t cur = __atomic_load_n(&s->tid, __ATOMIC_RELAXED);
         if (cur == id) {
-            if (!known && s->known) return;   /* keep outer known caller (e.g. timed_vk* -> timed_wait) */
+            if (!known && s->known) {
+                if (nr < 0 || s->nr >= 0) return;   /* keep outer known caller (e.g. timed_vk* -> timed_wait) */
+                sp = s->sp; slot = s->slot; pc = s->pc; known = true;
+            }
             nested = true;
-            prev_sp = s->sp; prev_slot = s->slot; prev_pc = s->pc; prev_known = s->known;
+            prev_sp = s->sp; prev_slot = s->slot; prev_pc = s->pc; prev_nr = s->nr; prev_known = s->known;
         } else {
             uint32_t z = 0;
             if (!__atomic_compare_exchange_n(&s->tid, &z, UINT32_MAX, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
         }
         aw = s;
-        publish(s, id, sp, slot, pc, (uint8_t)known);
+        publish(s, id, sp, slot, pc, nr, (uint8_t)known);
     }
     ~ActiveWaitGuard() {
         if (!aw) return;
-        if (nested) publish(aw, id, prev_sp, prev_slot, prev_pc, prev_known);
+        if (nested) publish(aw, id, prev_sp, prev_slot, prev_pc, prev_nr, prev_known);
         else __atomic_store_n(&aw->tid, 0, __ATOMIC_RELEASE);
     }
 };
@@ -1732,7 +1834,7 @@ template <int cause> long timed_wait(long nr, long a, long op, long v, long ts, 
     uint64_t from = now();
     long r;
     {
-        ActiveWaitGuard aw(id, (uintptr_t)frame, (uintptr_t)slot, (uintptr_t)ip, known);
+        ActiveWaitGuard aw(id, (uintptr_t)frame, (uintptr_t)slot, (uintptr_t)ip, known, (int)nr);
         r = tt_kuser_wait(nr, a, op, v, ts, a2, v3);
     }
     int e = errno;

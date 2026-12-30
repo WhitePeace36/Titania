@@ -1381,12 +1381,18 @@ static HRESULT open_xps_job_state(const WCHAR *printerName, const WCHAR *jobName
                                   HANDLE completionEvent, XpsPrintJobState **out_state)
 {
     *out_state = nullptr;
-    size_t pname_len = 0;
-    if (!printerName || !tt_safe_wcsnlen(printerName, 1024, &pname_len)) return E_INVALIDARG;
-    if (pname_len == 0) return HR_INVALID_PRINTER_;
+    std::u16string pname_s;
+    bool poom = false;
+    if (!printerName || !tt_peek_guest_wstr(printerName, pname_s, false, &poom))
+        return poom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (pname_s.empty()) return HR_INVALID_PRINTER_;
 
-    size_t jname_len = 0;
-    if (jobName && !tt_safe_wcsnlen(jobName, 1024, &jname_len)) return E_INVALIDARG;
+    std::u16string jname_s;
+    if (jobName) {
+        bool joom = false;
+        if (!tt_peek_guest_wstr(jobName, jname_s, false, &joom))
+            return joom ? E_OUTOFMEMORY : E_INVALIDARG;
+    }
 
     std::basic_string<WCHAR> out_copy;
     if (outputFileName) {
@@ -1417,7 +1423,7 @@ static HRESULT open_xps_job_state(const WCHAR *printerName, const WCHAR *jobName
         auto cp  = XPS_API("winspool.drv", ClosePrinter, BOOL, HANDLE);
         if (!opw || !sdp || !cp) return E_FAIL;
 
-        std::basic_string<WCHAR> pcopy(printerName, pname_len);
+        std::basic_string<WCHAR> pcopy(reinterpret_cast<const WCHAR *>(pname_s.data()), pname_s.size());
         {
             tt::GuestScratch<HANDLE> hp_sc;
             if (!hp_sc) return E_OUTOFMEMORY;
@@ -1428,8 +1434,8 @@ static HRESULT open_xps_job_state(const WCHAR *printerName, const WCHAR *jobName
             }
             h_printer = *hp_sc.get();
         }
-        std::basic_string<WCHAR> dname = (jobName && jname_len > 0)
-            ? std::basic_string<WCHAR>(jobName, jname_len)
+        std::basic_string<WCHAR> dname = !jname_s.empty()
+            ? std::basic_string<WCHAR>(reinterpret_cast<const WCHAR *>(jname_s.data()), jname_s.size())
             : std::basic_string<WCHAR>((const WCHAR *)u"XPS Print Job");
         std::basic_string<WCHAR> dtype((const WCHAR *)u"XPS_PASS");
         tt::GuestScratch<DOC_INFO_1W_xps_> di_sc;
@@ -1693,7 +1699,7 @@ static WINAPI HRESULT tt_CreateStreamSenderOnIStream(tt::IUnknown *pStream, void
 static WINAPI HRESULT tt_DDLogHelper(const WCHAR *wszMessage)
 {
     size_t n = 0;
-    if (!wszMessage || !tt_safe_wcsnlen(wszMessage, 2048, &n)) return E_INVALIDARG;
+    if (!wszMessage || !tt_peek_len(wszMessage, &n)) return E_INVALIDARG;
     TT_TRACE("xpssvcs: DDLogHelper len=%zu", n);
     return S_OK;
 }

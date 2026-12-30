@@ -2415,8 +2415,7 @@ struct ime_mod_guard {
     static void unload_mod_guarded(HINSTANCE m, tt::UnwindUndo *fl_undo, DeferredFreeLib *fl_node)
     {
         if (!m) {
-            tt::NoStop ns;
-            if (fl_undo) fl_undo->end();
+            if (fl_undo) { tt::NoStop ns; fl_undo->end(); }
             delete fl_node;
             return;
         }
@@ -2426,11 +2425,8 @@ struct ime_mod_guard {
             auto destroy = (BOOL (WINAPI *)(UINT))gpa(m, "ImeDestroy");
             if (destroy && tt_code_callable((const void *)destroy)) { tt::AppCall ac; destroy(0); }
         }
-        {
-            tt::NoStop ns;
-            if (fl_undo) fl_undo->end();
-            delete fl_node;
-        }
+        if (fl_undo) { tt::NoStop ns; fl_undo->end(); }
+        delete fl_node;
         if (fl) fl(m);
     }
 
@@ -2438,12 +2434,8 @@ struct ime_mod_guard {
     {
         if (!m) return;
         tt::UnwindUndo fl_undo(nullptr, free_lib_node_unwind, /*at_end=*/true);
-        DeferredFreeLib *fl_node = nullptr;
-        {
-            tt::NoStop ns;
-            fl_node = new (std::nothrow) DeferredFreeLib{ m, nullptr };
-            if (fl_node) fl_undo.held(fl_node);
-        }
+        DeferredFreeLib *fl_node = new (std::nothrow) DeferredFreeLib{ m, nullptr };
+        if (fl_node) { tt::NoStop ns; fl_undo.held(fl_node); }
         unload_mod_guarded(m, &fl_undo, fl_node);
     }
 
@@ -2482,12 +2474,8 @@ struct ime_mod_guard {
         }
         if (!m) return false;
         tt::UnwindUndo mod_undo(nullptr, free_lib_node_unwind, /*at_end=*/true);
-        DeferredFreeLib *mod_node = nullptr;
-        {
-            tt::NoStop ns;
-            mod_node = new (std::nothrow) DeferredFreeLib{ m, nullptr };
-            if (mod_node) mod_undo.held(mod_node);
-        }
+        DeferredFreeLib *mod_node = new (std::nothrow) DeferredFreeLib{ m, nullptr };
+        if (mod_node) { tt::NoStop ns; mod_undo.held(mod_node); }
         IMEINFO_ ii = {};
         WCHAR uic[64] = {};
         auto inquire = (BOOL (WINAPI *)(IMEINFO_ *, WCHAR *, DWORD))gpa(m, "ImeInquire");
@@ -2495,7 +2483,8 @@ struct ime_mod_guard {
             BOOL ok;
             { tt::AppCall ac; ok = inquire(&ii, uic, 0); }
             if (!ok) {
-                { tt::NoStop ns; mod_undo.end(); delete mod_node; }
+                { tt::NoStop ns; mod_undo.end(); }
+                delete mod_node;
                 if (fl) fl(m);
                 return false;
             }
@@ -2511,6 +2500,7 @@ struct ime_mod_guard {
             ui_cls = from_acp(auic, (int)ulen);
         }
         HINSTANCE dup = nullptr;
+        DeferredFreeLib *drop_node = nullptr;
         {
             tt::ScopedLock l(imm_lock);
             auto it = installed_imes.find(kl);
@@ -2529,7 +2519,7 @@ struct ime_mod_guard {
             } else {
                 it->second.mod = m;
                 mod_undo.end();
-                delete mod_node;
+                drop_node = mod_node;
                 mod_node = nullptr;
                 it->second.info = ii;
                 it->second.info_cached = true;
@@ -2544,6 +2534,7 @@ struct ime_mod_guard {
                 undo.held((void *)(uintptr_t)kl);
             }
         }
+        delete drop_node;
         if (dup) unload_mod_guarded(dup, &mod_undo, mod_node);
         return active;
     }
@@ -2560,20 +2551,22 @@ struct ime_mod_guard {
     {
         if (!active) return;
         HINSTANCE to_free = nullptr;
-        DeferredFreeLib *fl_node = nullptr;
+        DeferredFreeLib *fl_node = new (std::nothrow) DeferredFreeLib{ nullptr, nullptr };
         tt::UnwindUndo fl_undo(nullptr, free_lib_node_unwind, /*at_end=*/true);
         {
             tt::ScopedLock l(imm_lock);
             to_free = release_in_use_locked(kl);
-            if (to_free) {
-                fl_node = new (std::nothrow) DeferredFreeLib{ to_free, nullptr };
-                if (fl_node) fl_undo.held(fl_node);
+            if (to_free && fl_node) {
+                fl_node->mod = to_free;
+                fl_undo.held(fl_node);
             }
             undo.end();
         }
         if (to_free) {
             detach_ui_windows_for_hkl(kl);
             unload_mod_guarded(to_free, &fl_undo, fl_node);
+        } else {
+            delete fl_node;
         }
         drain_deferred_imm();
     }
@@ -2585,35 +2578,35 @@ void drain_retired_imm_host(void)
     if (__builtin_expect(!has_retired_imm_host.load(std::memory_order_acquire), 1)) return;
     bool has_teb = tt_current() != nullptr;
     DWORD saved_err = has_teb ? tt_get_last_error() : 0;
-    {
-        tt::NoStop ns;
-        imc *imc_head = nullptr;
-        ImcSnap *snap_head = nullptr;
+    for (;;) {
+        ImcSnap *snap = nullptr;
+        imc *dead_imc = nullptr;
         bool more_imcs = false;
         {
             tt::ScopedLock l(imm_lock);
-            snap_head = deferred_del_snaps_head;
-            deferred_del_snaps_head = nullptr;
-            if (has_teb) {
-                imc_head = deferred_del_imcs_head;
-                deferred_del_imcs_head = nullptr;
+            if (deferred_del_snaps_head) {
+                snap = deferred_del_snaps_head;
+                deferred_del_snaps_head = snap->next_retired;
+            } else if (has_teb && deferred_del_imcs_head) {
+                dead_imc = deferred_del_imcs_head;
+                deferred_del_imcs_head = dead_imc->next_retired;
+                dead_imc->next_retired = nullptr;
+            } else {
+                more_imcs = deferred_del_imcs_head != nullptr;
+                if (!more_imcs && !deferred_del_snaps_head)
+                    has_retired_imm_host.store(false, std::memory_order_release);
             }
-            more_imcs = deferred_del_imcs_head != nullptr;
-            if (!more_imcs && !deferred_del_snaps_head)
-                has_retired_imm_host.store(false, std::memory_order_release);
+        }
+        if (snap) {
+            delete snap;
+            continue;
+        }
+        if (dead_imc) {
+            delete_imc(dead_imc);
+            continue;
         }
         if (more_imcs) tt_retire_drain_mark(&imm_retire_hook);
-        while (snap_head) {
-            ImcSnap *next = snap_head->next_retired;
-            delete snap_head;
-            snap_head = next;
-        }
-        while (imc_head) {
-            imc *next = imc_head->next_retired;
-            imc_head->next_retired = nullptr;
-            delete_imc(imc_head);
-            imc_head = next;
-        }
+        break;
     }
     if (has_teb) tt_set_last_error(saved_err);
 }
@@ -2625,19 +2618,15 @@ static void drain_deferred_imm()
     drain_retired_imm_host();
     auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
     for (;;) {
-        HINSTANCE m = nullptr;
+        DeferredFreeLib *n = nullptr;
         {
-            tt::NoStop ns;
-            DeferredFreeLib *n = nullptr;
-            {
-                tt::ScopedLock l(imm_lock);
-                n = deferred_free_libs_head;
-                if (n) deferred_free_libs_head = n->next;
-            }
-            if (!n) break;
-            m = n->mod;
-            delete n;
+            tt::ScopedLock l(imm_lock);
+            n = deferred_free_libs_head;
+            if (n) deferred_free_libs_head = n->next;
         }
+        if (!n) break;
+        HINSTANCE m = n->mod;
+        delete n;
         if (fl && m) fl(m);
     }
     for (;;) {
@@ -3168,16 +3157,13 @@ static WINAPI BOOL tt_ImmEnumInputContext(DWORD idThread, IMCENUMPROC_ lpfn, LPA
     }
     bool retired = false;
     {
-        tt::NoStop ns;
-        {
-            tt::ScopedLock l(imm_lock);
-            snap_undo.end();
-            for (imc *c : *snap) {
-                if (--c->refs == 0) { retire_imc_locked(c); retired = true; }
-            }
+        tt::ScopedLock l(imm_lock);
+        snap_undo.end();
+        for (imc *c : *snap) {
+            if (--c->refs == 0) { retire_imc_locked(c); retired = true; }
         }
-        delete snap_box;
     }
+    delete snap_box;
     if (retired) drain_retired_imm_host();
     return ret;
 }
@@ -4231,16 +4217,13 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
     auto release_snap = [&]() {
         bool retired = false;
         {
-            tt::NoStop ns;
-            {
-                tt::ScopedLock l(imm_lock);
-                snap_undo.end();
-                for (imc *c : snap) {
-                    if (--c->refs == 0) { retire_imc_locked(c); retired = true; }
-                }
+            tt::ScopedLock l(imm_lock);
+            snap_undo.end();
+            for (imc *c : snap) {
+                if (--c->refs == 0) { retire_imc_locked(c); retired = true; }
             }
-            delete snap_ptr;
         }
+        delete snap_ptr;
         if (retired) drain_retired_imm_host();
     };
 

@@ -24,6 +24,8 @@
 #include "util/open_eintr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include "util/stack_room.h"
 #include "util/guid.h"
 #include "util/com_alloc.h"
 #include "util/fd_io.h"
@@ -651,11 +653,12 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
          * (unregistering), below Delete (registering). What Windows 11 26100 does was recorded (270 answers, sweep219) and is kept,
          * the odd parts too: NoRemove holds for the rest of the block; unregistering deletes a key without subkeys and values
          * at once and then takes its block for names of this block; a word that begins with } ends the block */
-        HRESULT block(HANDLE key, const std::string &path, int depth)
+        HRESULT block(HANDLE key, const std::string &path, int depth, size_t prev_pos = 0)
         {
             bool remove = true, missing = !key;
             std::string t;
-            if (depth > 64 || !read_token(t)) return DISP_E_EXCEPTION_;
+            if (tt_stack_ends(65536) || (depth > 0 && pos <= prev_pos) || !read_token(t)) return DISP_E_EXCEPTION_;
+            const size_t entry_pos = pos;
             while (t[0] != '}') {
                 std::string u = upper_ascii(t);
                 const bool del = u == "DELETE";
@@ -668,7 +671,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                         if (del) {
                             if (!read_token(t) || (t == "=" && !assign(nullptr, "", false, t))) return DISP_E_EXCEPTION_;
                             if (t != "{") continue;
-                            if (HRESULT hr = block(nullptr, path, depth + 1); hr < 0) return hr;
+                            if (HRESULT hr = block(nullptr, path, depth + 1, entry_pos); hr < 0) return hr;
                             if (!read_token(t)) return DISP_E_EXCEPTION_;
                             continue;
                         }
@@ -700,7 +703,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                     sub = nullptr;
                     if (do_register && atl_reg_create(key, w.get(), &sub) == ERROR_SUCCESS && remove) made.push_back(path + name);
                 }
-                HRESULT hr = do_register ? make(sub, name, path, t, depth) : unmake(key, sub, name, w.get(), path, t, remove, missing, depth);
+                HRESULT hr = do_register ? make(sub, name, path, t, depth, entry_pos) : unmake(key, sub, name, w.get(), path, t, remove, missing, depth, entry_pos);
                 if (sub && sub != key) atl_reg_close(sub);
                 if (hr < 0) return hr;
             }
@@ -708,15 +711,15 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
         }
         typedef std::unique_ptr<WCHAR, decltype(&free)> wide;
         /* registering: the default value and the block of a key */
-        HRESULT make(HANDLE sub, const std::string &name, const std::string &path, std::string &t, int depth)
+        HRESULT make(HANDLE sub, const std::string &name, const std::string &path, std::string &t, int depth, size_t entry_pos)
         {
             if (!read_token(t) || (t == "=" && !assign(sub, "", !name.empty(), t))) return DISP_E_EXCEPTION_;
             if (t != "{") return S_OK;
-            HRESULT hr = block(sub, name.empty() ? path : path + name + "\\", depth + 1);
+            HRESULT hr = block(sub, name.empty() ? path : path + name + "\\", depth + 1, entry_pos);
             return hr < 0 ? hr : read_token(t) ? S_OK : DISP_E_EXCEPTION_;
         }
         /* unregistering: what the script does not name below the key stays, and the key with it */
-        HRESULT unmake(HANDLE key, HANDLE sub, const std::string &name, const WCHAR *w, const std::string &path, std::string &t, bool remove, bool &missing, int depth)
+        HRESULT unmake(HANDLE key, HANDLE sub, const std::string &name, const WCHAR *w, const std::string &path, std::string &t, bool remove, bool &missing, int depth, size_t entry_pos)
         {
             const bool was_missing = !key;
             bool keys = false, values = false;
@@ -730,7 +733,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
             if (leaf) return S_OK;
             const bool has_block = t[0] == '{';   /* the rest of this word is ignored; registering, {b is a key (Win11 26100, script4.*.letters_behind_the_opening_brace) */
             if (has_block) {
-                if (HRESULT hr = block(sub, path, depth + 1); hr < 0) return hr;
+                if (HRESULT hr = block(sub, path, depth + 1, entry_pos); hr < 0) return hr;
                 if (!read_token(t)) return DISP_E_EXCEPTION_;
                 missing = was_missing;
             }
@@ -1785,7 +1788,7 @@ static WINAPI HRESULT tt_AtlIPersistStreamInit_Load(IStream_ *pStm, ATL_PROPMAP_
         if (!ent.pclsidPropPage) break;
         if (!ent.szDesc) continue;
         size_t dlen = 0;
-        if (!tt_safe_cwcsnlen(ent.szDesc, 4096, &dlen)) return E_INVALIDARG;
+        if (!tt_peek_len(ent.szDesc, &dlen)) return E_INVALIDARG;
         if (ent.dwSizeData && ent.vt != VT_BSTR && ent.vt != VT_UNKNOWN && ent.vt != VT_DISPATCH) {
             BYTE *dst = (BYTE *)pThis + ent.dwOffsetData;
             if (!tt_mem_writable(dst, ent.dwSizeData)) return E_INVALIDARG;
@@ -1814,7 +1817,7 @@ static WINAPI HRESULT tt_AtlIPersistStreamInit_Save(IStream_ *pStm, BOOL fClearD
         if (!ent.pclsidPropPage) break;
         if (!ent.szDesc) continue;
         size_t dlen = 0;
-        if (!tt_safe_cwcsnlen(ent.szDesc, 4096, &dlen)) return E_INVALIDARG;
+        if (!tt_peek_len(ent.szDesc, &dlen)) return E_INVALIDARG;
         if (ent.dwSizeData && ent.vt != VT_BSTR && ent.vt != VT_UNKNOWN && ent.vt != VT_DISPATCH) {
             BYTE *src = (BYTE *)pThis + ent.dwOffsetData;
             if (!tt_mem_readable(src, ent.dwSizeData)) return E_INVALIDARG;
@@ -1839,7 +1842,7 @@ static WINAPI HRESULT tt_AtlIPersistPropertyBag_Load(IPropertyBag_ *pPropBag, vo
         if (!ent.pclsidPropPage) break;
         if (!ent.szDesc) continue;
         size_t dlen = 0;
-        if (!tt_safe_cwcsnlen(ent.szDesc, 4096, &dlen)) return E_INVALIDARG;
+        if (!tt_peek_len(ent.szDesc, &dlen)) return E_INVALIDARG;
         memset(var.get(), 0, sizeof(PROPVARIANT));
         var->vt = ent.vt;
         HRESULT hr;
@@ -1882,7 +1885,7 @@ static WINAPI HRESULT tt_AtlIPersistPropertyBag_Save(IPropertyBag_ *pPropBag, BO
         if (!ent.pclsidPropPage) break;
         if (!ent.szDesc) continue;
         size_t dlen = 0;
-        if (!tt_safe_cwcsnlen(ent.szDesc, 4096, &dlen)) return E_INVALIDARG;
+        if (!tt_peek_len(ent.szDesc, &dlen)) return E_INVALIDARG;
         if (ent.dwSizeData && ent.dwSizeData <= 8) {
             memset(var.get(), 0, sizeof(PROPVARIANT));
             var->vt = ent.vt;
@@ -2216,7 +2219,7 @@ static WINAPI HRESULT tt_AtlModuleLoadTypeLib(ATL_MODULEW_ *pM, const WCHAR *lps
         !tt_poke_copy(ppTypeLib, &null_tl, sizeof null_tl))
         return E_POINTER;
     std::u16string idx_s;
-    if (lpszIndex && !tt_read_guest_wstr(lpszIndex, idx_s, 4096, false))
+    if (lpszIndex && !tt_peek_guest_wstr(lpszIndex, idx_s))
         return E_INVALIDARG;
     typedef DWORD (WINAPI *gmf_t)(HMODULE, WCHAR *, DWORD);
     typedef HRESULT (WINAPI *ltl_t)(const WCHAR *, ITypeLib_ **);
@@ -2357,9 +2360,9 @@ static WINAPI DEVMODEA_ *tt_AtlDevModeW2A(DEVMODEA_ *lpDevModeA, const DEVMODEW_
     return lpDevModeA;
 }
 
-static bool atl_copy_guest_wstr(const WCHAR *src, std::u16string &out, size_t max_chars = 4096)
+static bool atl_copy_guest_wstr(const WCHAR *src, std::u16string &out)
 {
-    return tt_probe_copy_wstr(src, out, max_chars);
+    return tt_peek_guest_wstr(src, out);
 }
 
 static WINAPI HRESULT tt_AtlSetErrorInfo(const GUID *pclsid, const WCHAR *lpszDesc, DWORD dwHelpID,

@@ -589,7 +589,7 @@ static inline HRESULT var_null_dc(VARIANT *p)
 
 static inline void safe_guest_release_dc(tt::IUnknown *u)
 {
-    if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
+    if (u && !tt_unwind_ending && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
 }
 
 struct UnwindHostPinDc {
@@ -2412,28 +2412,38 @@ public:
         if (h) tt_mshtml_destroy_server_hwnd(h);
     }
 
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *d = static_cast<DocExtensionsImpl *>(p);
+        if (!d || tt_unwind_ending) return;
+        const bool has_work = d->doc_hwnd_ != nullptr || !d->doc_expandos_.empty() ||
+                              d->ui_handler_ || d->browse_ctx_ || d->inplace_site_ ||
+                              d->view_adv_sink_ || d->tree_;
+        if (!has_work) return;
+        tt::UnwindUndo retry(d, destroy);
+        while (!d->doc_expandos_.empty()) {
+            DocExpando cur(std::move(d->doc_expandos_.back()));
+            d->doc_expandos_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        }
+        auto drop_sp = [](auto &sp) {
+            if (!sp) return;
+            auto local = std::move(sp);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        };
+        drop_sp(d->ui_handler_);
+        drop_sp(d->browse_ctx_);
+        drop_sp(d->inplace_site_);
+        drop_sp(d->view_adv_sink_);
+        d->deactivate_in_place();
+        drop_sp(d->tree_);
+        retry.end();
+    }
+
+    void pre_destroy() override { destroy(this); }
+
     ~DocExtensionsImpl() override
     {
-        tt::CallRefs refs;
-        auto hold_sp = [&](std::shared_ptr<tt::IUnknown> &sp) {
-            if (!sp) return;
-            if (auto *p = new (std::nothrow) std::shared_ptr<tt::IUnknown>(std::move(sp)))
-                refs.hold(p, dc_drop_sp_box<tt::IUnknown>);
-        };
-        if (tree_) {
-            if (auto *t = new (std::nothrow) std::shared_ptr<DomTree>(std::move(tree_)))
-                refs.hold(t, dc_drop_sp_box<DomTree>);
-        }
-        if (!doc_expandos_.empty()) {
-            if (auto *v = new (std::nothrow) std::vector<DocExpando>(std::move(doc_expandos_)))
-                refs.hold(v, dc_drop_vec_box<DocExpando>);
-        }
-        hold_sp(ui_handler_);
-        hold_sp(browse_ctx_);
-        hold_sp(inplace_site_);
-        hold_sp(view_adv_sink_);
-        deactivate_in_place();
-        tree_.reset();
         pthread_mutex_destroy(&mu_);
     }
 

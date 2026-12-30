@@ -409,30 +409,26 @@ public:
         if (is_unicode && !tt_peek_copy(&snapex, ci, sizeof snapex)) return E_INVALIDARG;
         UINT id = ID_NONE;
         if (is_unicode && (uintptr_t)snapex.lpVerbW >= 0x10000) {
-            size_t n = 0;
-            if (!tt_safe_wcsnlen(snapex.lpVerbW, 256, &n)) return E_INVALIDARG;
-            WCHAR wbuf[257];
-            if (n && !tt_peek_copy(wbuf, snapex.lpVerbW, n * sizeof(WCHAR))) return E_INVALIDARG;
-            wbuf[n] = 0;
+            std::u16string wbuf;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(snapex.lpVerbW, wbuf, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
             bool ascii = true;
-            char vbuf[257];
-            for (size_t i = 0; i < n; i++) {
-                if (wbuf[i] > 0x7Fu) { ascii = false; break; }
-                vbuf[i] = (char)wbuf[i];
+            std::string vbuf;
+            if (!tt::try_str_reserve(vbuf, wbuf.size())) return E_OUTOFMEMORY;
+            for (char16_t ch : wbuf) {
+                if (ch > 0x7Fu) { ascii = false; break; }
+                vbuf.push_back((char)ch);
             }
-            vbuf[n] = 0;
-            if (ascii) for (const Verb &v : verbs) if (!strcasecmp(v.name, vbuf)) id = v.id;
+            if (ascii) for (const Verb &v : verbs) if (!strcasecmp(v.name, vbuf.c_str())) id = v.id;
         } else if (is_unicode && snapex.lpVerbW) {
             id = (UINT)(uintptr_t)snapex.lpVerbW;
         } else if ((uintptr_t)snap.lpVerb < 0x10000) {
             id = (UINT)(uintptr_t)snap.lpVerb;
         } else {
-            size_t n = 0;
-            if (!tt_safe_cstrnlen(snap.lpVerb, 256, &n)) return E_INVALIDARG;
-            char vbuf[257];
-            if (n && !tt_peek_copy(vbuf, snap.lpVerb, n)) return E_INVALIDARG;
-            vbuf[n] = 0;
-            for (const Verb &v : verbs) if (!strcasecmp(v.name, vbuf)) id = v.id;
+            std::string vbuf;
+            bool oom = false;
+            if (!tt_peek_guest_astr(snap.lpVerb, vbuf, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+            for (const Verb &v : verbs) if (!strcasecmp(v.name, vbuf.c_str())) id = v.id;
         }
         LPARAM cb_params = (is_unicode && snapex.lpParametersW) ? (LPARAM)snapex.lpParametersW : (LPARAM)snap.lpParameters;
         UINT cb_cnt = 0;

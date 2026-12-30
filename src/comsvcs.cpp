@@ -8,6 +8,7 @@
 #include "com.h"
 #include "util/com_slots.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
@@ -18,6 +19,11 @@
 #include <unordered_set>
 
 #define COMSVCS_API(dll, name, ret, ...) TT_BUILTIN_FN(dll, name, ret __VA_OPT__(,) __VA_ARGS__)
+
+[[gnu::noinline]] static bool cs_peek_wlen(const WCHAR *s, size_t *out)
+{
+    return tt_peek_len(s, out);
+}
 
 namespace tt_comsvcs_com {
 
@@ -343,7 +349,7 @@ struct ServiceConfigObj final : tt::Com<ServiceConfigObj, IServiceTransactionCon
     {
         if (szTipURL) {
             size_t n = 0;
-            if (!tt_safe_cwcsnlen(szTipURL, 65536, &n)) return E_INVALIDARG;
+            if (!cs_peek_wlen(szTipURL, &n)) return E_INVALIDARG;
         }
         return S_OK;
     }
@@ -352,7 +358,7 @@ struct ServiceConfigObj final : tt::Com<ServiceConfigObj, IServiceTransactionCon
     {
         if (szTxDesc) {
             size_t n = 0;
-            if (!tt_safe_cwcsnlen(szTxDesc, 65536, &n)) return E_INVALIDARG;
+            if (!cs_peek_wlen(szTxDesc, &n)) return E_INVALIDARG;
         }
         return S_OK;
     }
@@ -1022,8 +1028,8 @@ static WINAPI LONG tt_ComSvcsExceptionFilter(void *pExceptionPointers, const WCH
             memcpy(&code, ex_rec, sizeof(code));
     }
     size_t mlen = 0, olen = 0;
-    if (wszMethodName) tt_safe_wcsnlen(wszMethodName, 256, &mlen);
-    if (wszObjectName) tt_safe_wcsnlen(wszObjectName, 256, &olen);
+    if (wszMethodName) tt_peek_len(wszMethodName, &mlen);
+    if (wszObjectName) tt_peek_len(wszObjectName, &olen);
     TT_TRACE("comsvcs: ComSvcsExceptionFilter code=0x%08x method_len=%zu obj_len=%zu", code, mlen, olen);
     return 0 /* EXCEPTION_CONTINUE_SEARCH */;
 }
@@ -1031,7 +1037,7 @@ static WINAPI LONG tt_ComSvcsExceptionFilter(void *pExceptionPointers, const WCH
 static WINAPI HRESULT tt_ComSvcsLogError(HRESULT hrError, int iErrorMessageCode, const WCHAR *wszInfo, BOOL fFailFast)
 {
     size_t n = 0;
-    if (wszInfo && !tt_safe_wcsnlen(wszInfo, 2048, &n)) return E_INVALIDARG;
+    if (wszInfo && !tt_peek_len(wszInfo, &n)) return E_INVALIDARG;
     TT_TRACE("comsvcs: ComSvcsLogError hr=0x%08x msg=%d info_len=%zu failfast=%d",
              (unsigned)hrError, iErrorMessageCode, n, (int)fFailFast);
     return S_OK;
@@ -1109,10 +1115,8 @@ static WINAPI HRESULT tt_GetTrkSvrObject(const GUID *riid, void **ppv)
 static WINAPI void tt_MiniDumpW(HWND hwnd, HINSTANCE hinst, WCHAR *lpszCmdLine, int nCmdShow)
 {
     (void)hwnd; (void)hinst; (void)nCmdShow;
-    size_t len = 0;
-    if (!lpszCmdLine || !tt_safe_wcsnlen(lpszCmdLine, 4096, &len) || len == 0) return;
-
-    std::basic_string<WCHAR> cmd(lpszCmdLine, len);
+    std::u16string cmd;
+    if (!lpszCmdLine || !tt_peek_guest_wstr(lpszCmdLine, cmd) || cmd.empty()) return;
     size_t i = 0;
     while (i < cmd.size() && (cmd[i] == ' ' || cmd[i] == '\t' || cmd[i] == '"')) i++;
 
@@ -1136,12 +1140,12 @@ static WINAPI void tt_MiniDumpW(HWND hwnd, HINSTANCE hinst, WCHAR *lpszCmdLine, 
         i++;
         size_t s = i;
         while (i < cmd.size() && cmd[i] != '"') i++;
-        out_path.assign(cmd, s, i - s);
+        out_path.assign(reinterpret_cast<const WCHAR *>(cmd.data() + s), i - s);
         if (i < cmd.size() && cmd[i] == '"') i++;
     } else {
         size_t s = i;
         while (i < cmd.size() && cmd[i] != ' ' && cmd[i] != '\t' && cmd[i] != '"') i++;
-        out_path.assign(cmd, s, i - s);
+        out_path.assign(reinterpret_cast<const WCHAR *>(cmd.data() + s), i - s);
     }
     if (out_path.empty()) return;
 

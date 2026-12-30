@@ -675,8 +675,8 @@ static __attribute__((noinline, cold)) void trace_version(const char *fn, LPCWST
 {
     if (!tt_debug) return;
     const DWORD err = tt_get_last_error();
-    size_t len = 0;
-    char *name = file && tt_safe_wcsnlen(file, 4096, &len) ? tt_w2u(file, (int)len) : nullptr;
+    std::u16string ws;
+    char *name = file && tt_peek_guest_wstr(file, ws) ? tt_w2u((const WCHAR *)ws.c_str(), -1) : nullptr;
     TT_TRACE("%s(%s) -> %u, error %u\n", fn, name ? name : "(null)", (unsigned)result, result ? 0u : (unsigned)err);
     free(name);
     tt_set_last_error(err);
@@ -690,8 +690,9 @@ static DWORD version_info_size(LPCWSTR file, DWORD *handle)
         *handle = 0;
     }
     std::u16string wf;
-    if (!file || !tt_read_guest_wstr(file, wf, 32768, false)) {
-        tt_set_last_error(file ? (DWORD)ERROR_NOACCESS : 1812u /* ERROR_RESOURCE_DATA_NOT_FOUND */);
+    bool oom = false;
+    if (!file || !tt_peek_guest_wstr(file, wf, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : (file ? (DWORD)ERROR_NOACCESS : 1812u /* ERROR_RESOURCE_DATA_NOT_FOUND */));
         return 0;
     }
     tt::TryBuf b;
@@ -705,9 +706,10 @@ static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle) { re
 static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle)
 {
     std::string af;
-    if (file && !tt_read_guest_astr(file, af, 32768, false)) {
+    bool oom = false;
+    if (file && !tt_peek_guest_astr(file, af, false, &oom)) {
         if (handle && tt_mem_writable(handle, sizeof(*handle))) *handle = 0;
-        tt_set_last_error(ERROR_NOACCESS);
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
         return 0;
     }
     tt::A16 w(file ? af.c_str() : nullptr);
@@ -768,8 +770,9 @@ static BOOL version_info(LPCWSTR file, DWORD n, void *data, const tt_version3 *t
         return FALSE;
     }
     std::u16string wf;
-    if (!file || !tt_read_guest_wstr(file, wf, 32768, false)) {
-        tt_set_last_error(file ? (DWORD)ERROR_NOACCESS : 1812u /* ERROR_RESOURCE_DATA_NOT_FOUND */);
+    bool oom = false;
+    if (!file || !tt_peek_guest_wstr(file, wf, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : (file ? (DWORD)ERROR_NOACCESS : 1812u /* ERROR_RESOURCE_DATA_NOT_FOUND */));
         return FALSE;
     }
     tt::TryBuf b;
@@ -797,7 +800,8 @@ static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD, DWORD n, void *da
 static WINAPI BOOL tt_GetFileVersionInfoA(LPCSTR file, DWORD, DWORD n, void *data)
 {
     std::string af;
-    if (file && !tt_read_guest_astr(file, af, 32768, false)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    bool oom = false;
+    if (file && !tt_peek_guest_astr(file, af, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return FALSE; }
     tt::A16 w(file ? af.c_str() : nullptr);
     return info_told(file ? w.c_str() : nullptr, n, data, tt_version_told_to(__builtin_return_address(0)));
 }
@@ -807,7 +811,8 @@ static WINAPI DWORD tt_GetFileVersionInfoSizeExA(DWORD fl, LPCSTR f, DWORD *h) {
 static WINAPI BOOL tt_GetFileVersionInfoExA(DWORD, LPCSTR f, DWORD, DWORD n, void *d)
 {
     std::string af;
-    if (f && !tt_read_guest_astr(f, af, 32768, false)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    bool oom = false;
+    if (f && !tt_peek_guest_astr(f, af, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return FALSE; }
     tt::A16 w(f ? af.c_str() : nullptr);
     return info_told(f ? w.c_str() : nullptr, n, d, tt_version_told_to(__builtin_return_address(0)));
 }
@@ -832,7 +837,7 @@ static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD, HANDLE file, void **bloc
     if (unix_path.empty()) { tt::Malloc<char> fp(tt_file_path_dup(f.get())); if (fp) unix_path = fp.get(); }
     tt::Malloc<char> win_u8(!unix_path.empty() ? tt_unix_to_win(unix_path.c_str()) : nullptr);
     tt::Malloc<WCHAR> win_w(win_u8 ? tt_u2w(win_u8.get(), -1) : nullptr);
-    if (!win_w || !win_w[0] || tt_wcslen(win_w.get()) >= 1020) {
+    if (!win_w || !win_w[0]) {
         tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */);
         return FALSE;
     }
@@ -850,10 +855,11 @@ static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD, HANDLE file, void **bloc
 }
 static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out, UINT *len)
 {
-    size_t slen = 0;
-    if (!block || !out || (sub && !tt_safe_wcsnlen(sub, 4096, &slen)) ||
+    std::u16string path;
+    bool oom = false;
+    if (!block || !out || (sub && !tt_peek_guest_wstr(sub, path, false, &oom)) ||
         !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (!tt_mem_readable(block, 2)) {
@@ -869,7 +875,6 @@ static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out,
         return FALSE;
     }
     const uint8_t *v; UINT n; bool text;
-    std::u16string path = sub ? std::u16string((const char16_t *)sub, slen) : std::u16string();
     if (!query((const uint8_t *)block, path, &v, &n, &text)) {
         /* Windows leaves *out untouched and zeroes *len on failure */
         if (len) *len = 0;
@@ -940,10 +945,11 @@ static const char *ver_empty_str_a(void)
 
 static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, UINT *len)
 {
-    size_t slen = 0;
-    if (!block || !out || (sub && (!tt_safe_strnlen(sub, 1, 4096, &slen) || slen >= 4096)) ||
+    std::string apath;
+    bool oom = false;
+    if (!block || !out || (sub && !tt_peek_guest_astr(sub, apath, false, &oom)) ||
         !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (!tt_mem_readable(block, 2)) {
@@ -960,7 +966,6 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
     }
     const uint8_t *v; UINT n; bool text;
     if (is_ansi16_block((const uint8_t *)block, wlen)) {
-        std::string apath = sub ? std::string(sub, slen) : std::string();
         if (!query_ansi16((const uint8_t *)block, apath, &v, &n)) {
             if (len) *len = 0;
             tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
@@ -971,7 +976,7 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
         if (len) *len = n;
         return TRUE;
     }
-    tt::A16 w(sub ? sub : "");
+    tt::A16 w(sub ? apath.c_str() : "");
     if (!query((const uint8_t *)block, (const char16_t *)w.c_str(), &v, &n, &text)) {
         if (len) *len = 0;
         tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
@@ -1143,9 +1148,9 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
         !tt_mem_writable(puDestDirLen, sizeof(*puDestDirLen)))
         return 0;
     std::u16string wfn, wwin, wapp;
-    if (!tt_read_guest_wstr(szFileName, wfn, 32768, false) ||
-        !tt_read_guest_wstr(szWinDir, wwin, 32768, true) ||
-        !tt_read_guest_wstr(szAppDir, wapp, 32768, true))
+    if (!tt_peek_guest_wstr(szFileName, wfn, false) ||
+        !tt_peek_guest_wstr(szWinDir, wwin, true) ||
+        !tt_peek_guest_wstr(szAppDir, wapp, true))
         return 0;
     std::string fn = tt_u16_to_utf8(wfn);
     auto get_dir = [](const char *api_name, const char *fallback) -> std::string {
@@ -1221,9 +1226,9 @@ static WINAPI DWORD tt_VerFindFileA(DWORD uFlags, LPCSTR szFileName, LPCSTR szWi
         !tt_mem_writable(puDestDirLen, sizeof(*puDestDirLen)))
         return 0;
     std::string afn, awin, aapp;
-    if (!tt_read_guest_astr(szFileName, afn, 32768, false) ||
-        !tt_read_guest_astr(szWinDir, awin, 32768, true) ||
-        !tt_read_guest_astr(szAppDir, aapp, 32768, true))
+    if (!tt_peek_guest_astr(szFileName, afn, false) ||
+        !tt_peek_guest_astr(szWinDir, awin, true) ||
+        !tt_peek_guest_astr(szAppDir, aapp, true))
         return 0;
     tt::A16 wfn(afn.c_str()), wwin(awin.c_str()), wapp(aapp.c_str());
     std::vector<WCHAR> wcur(MAX_PATH, 0), wdest(MAX_PATH, 0);
@@ -1312,11 +1317,11 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     if (puTmpFileLen && !tt_mem_writable(puTmpFileLen, sizeof(*puTmpFileLen)))
         return VIF_BUFFTOOSMALL_;
     std::u16string wsrc_fn, wdst_fn, wsrc_dir, wdst_dir, wcur_dir;
-    if (!tt_read_guest_wstr(szSrcFileName, wsrc_fn, 32768, false) ||
-        !tt_read_guest_wstr(szDestFileName, wdst_fn, 32768, false) ||
-        !tt_read_guest_wstr(szSrcDir, wsrc_dir, 32768, false) ||
-        !tt_read_guest_wstr(szDestDir, wdst_dir, 32768, false) ||
-        !tt_read_guest_wstr(szCurDir, wcur_dir, 32768, true)) {
+    if (!tt_peek_guest_wstr(szSrcFileName, wsrc_fn, false) ||
+        !tt_peek_guest_wstr(szDestFileName, wdst_fn, false) ||
+        !tt_peek_guest_wstr(szSrcDir, wsrc_dir, false) ||
+        !tt_peek_guest_wstr(szDestDir, wdst_dir, false) ||
+        !tt_peek_guest_wstr(szCurDir, wcur_dir, true)) {
         tt_set_last_error(0);
         return VIF_CANNOTREADSRC_;
     }
@@ -1483,11 +1488,11 @@ static WINAPI DWORD tt_VerInstallFileA(DWORD uFlags, LPCSTR szSrcFileName, LPCST
     if (puTmpFileLen && !tt_mem_writable(puTmpFileLen, sizeof(*puTmpFileLen)))
         return 0x00040000u /* VIF_BUFFTOOSMALL */;
     std::string as, ad, asd, add, acd;
-    if (!tt_read_guest_astr(szSrcFileName, as, 32768, false) ||
-        !tt_read_guest_astr(szDestFileName, ad, 32768, false) ||
-        !tt_read_guest_astr(szSrcDir, asd, 32768, false) ||
-        !tt_read_guest_astr(szDestDir, add, 32768, false) ||
-        !tt_read_guest_astr(szCurDir, acd, 32768, true))
+    if (!tt_peek_guest_astr(szSrcFileName, as, false) ||
+        !tt_peek_guest_astr(szDestFileName, ad, false) ||
+        !tt_peek_guest_astr(szSrcDir, asd, false) ||
+        !tt_peek_guest_astr(szDestDir, add, false) ||
+        !tt_peek_guest_astr(szCurDir, acd, true))
         return 0x00010000u;
     tt::A16 ws(as.c_str()), wd(ad.c_str()), wsd(asd.c_str()), wdd(add.c_str()), wcd(acd.c_str());
     size_t init_cap = std::max<size_t>(MAX_PATH, (wd.c_str() ? tt_wcslen(wd.c_str()) : 0) + 64);
