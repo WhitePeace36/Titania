@@ -13474,11 +13474,8 @@ static bool script_to_primitive(const VARIANT &v, VARIANT *out, bool vbs = false
             break;
         }
         auto *next_node = tt::ComBoxNode<IDispatch>::adopt(res.pdispVal);
-        if (!next_node) {
-            tt_VariantClear(&res);
-            break;
-        }
         res.vt = VT_EMPTY;
+        if (!next_node) break;
         chain_seen.v->push_back(disp);
         owned.set(next_node);
         disp = owned.get();
