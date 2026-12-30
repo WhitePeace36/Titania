@@ -1083,7 +1083,8 @@ static int stub_set(const char *lname) { return !strcmp(lname, "ntdll") ? TT_STU
 #endif
 /* a return address inside Titania's own code (a registry call of Titania's, not the program's) */
 extern "C" char __executable_start[], etext[], _end[];
-static bool is_code(const void *fn) { return (const char *)fn >= __executable_start && (const char *)fn < etext; }
+extern bool tt_d3d_native_is_code(const void *p);   /* src/d3d_native.cpp */
+static bool is_code(const void *fn) { return ((const char *)fn >= __executable_start && (const char *)fn < etext) || tt_d3d_native_is_code(fn); }
 #ifndef __x86_64__
 /* Shared < 2 GiB bump arena for i386 non-code TT_EXPORTS data globals (callable during constructors and
  * runtime). Maps 64 KiB aligned slabs descending from 0x7EE00000 (below user32@0x7EF00000) and returns

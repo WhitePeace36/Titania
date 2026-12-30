@@ -10154,3 +10154,130 @@ int tt_kmt_h14a_test(void)
     tt_object_release(o);
     return ok;
 }
+
+/* Native-Host D3D bridge (include/titania_d3d_host.h): share/open opaque fds + metadata via D3DKMT tables. */
+extern "C" int32_t tt_d3dkmt_host_share_fd(int fd, uint32_t kind, const void *meta, size_t meta_sz, void **out_nt_or_kmt)
+{
+    if (fd < 0 || !out_nt_or_kmt || (meta_sz && !meta)) return (int32_t)0xC000000Du; /* STATUS_INVALID_PARAMETER */
+    *out_nt_or_kmt = nullptr;
+    int dup_fd = kmt_dup_cloexec(fd);
+    if (dup_fd < 0) return (int32_t)0xC0000008u; /* STATUS_INVALID_HANDLE */
+    HANDLE h = nullptr;
+    switch (kind) {
+    case 1u: /* TT_D3D_SHARE_MEM_NT */
+    case 2u: /* TT_D3D_SHARE_MEM_KMT */ {
+        bool nt_handle = (kind == 1u);
+        auto res = tt::try_make_shared<kmt_resource_obj>();
+        if (!res) { close(dup_fd); return (int32_t)0xC0000017u; }
+        res->shared = true;
+        res->nt_shared = nt_handle;
+        res->adapter_luid = kmt_default_adapter_luid();
+        res->opaque_fd = dup_fd;
+        if (!res->alloc_driver_data.alloc(1)) return (int32_t)0xC0000017u;
+        if (meta_sz) {
+            if (!res->private_runtime_data.alloc(meta_sz)) return (int32_t)0xC0000017u;
+            memcpy(res->private_runtime_data.data(), meta, meta_sz);
+            res->escape_rt_data = true;
+        }
+        if (nt_handle) {
+            kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ std::move(res), nullptr, nullptr, nullptr };
+            if (!bundle) return (int32_t)0xC0000017u;
+            if (!kmt_create_nt_bundle_handle(bundle, nullptr, 0x10000000u /* GENERIC_ALL */, false, &h, nullptr, 0, nullptr))
+                return (int32_t)0xC0000017u;
+        } else {
+            kmt_state *st = kmt();
+            if (!st) return (int32_t)0xC0000017u;
+            UINT h_global = kmt_alloc_global_published(st);
+            if (!h_global) return (int32_t)0xC0000017u;
+            {
+                tt::ScopedWrLock l(st->lock);
+                res->global_handle = h_global;
+                st->global_resources[h_global] = res;
+                st->vk_kmt_resources[h_global] = std::move(res);
+            }
+            h = (HANDLE)(uintptr_t)h_global;
+        }
+        *out_nt_or_kmt = (void *)h;
+        return 0;
+    }
+    case 3u: /* TT_D3D_SHARE_SEM_NT */
+    case 4u: /* TT_D3D_SHARE_SEM_KMT */
+        if (!tt_kmt_export_vk_semaphore(dup_fd, kind == 3u, nullptr, 0x10000000u, false, &h, nullptr))
+            return (int32_t)0xC0000017u;
+        *out_nt_or_kmt = (void *)h;
+        return 0;
+    case 5u: /* TT_D3D_SHARE_FENCE_NT */
+    case 6u: /* TT_D3D_SHARE_FENCE_KMT */
+        if (!tt_kmt_export_vk_fence(dup_fd, kind == 5u, nullptr, 0x10000000u, false, &h, nullptr))
+            return (int32_t)0xC0000017u;
+        *out_nt_or_kmt = (void *)h;
+        return 0;
+    default:
+        close(dup_fd);
+        return (int32_t)0xC000000Du;
+    }
+}
+
+extern "C" int tt_d3dkmt_host_open_fd(void *nt_or_kmt, void *meta_out, size_t *meta_sz)
+{
+    if (!nt_or_kmt) return -1;
+    HANDLE h = (HANDLE)nt_or_kmt;
+    auto copy_meta = [&](const kmt_blob &blob) {
+        if (!meta_sz) return;
+        size_t cap = *meta_sz;
+        *meta_sz = blob.size();
+        if (meta_out && cap && blob.size())
+            memcpy(meta_out, blob.data(), cap < blob.size() ? cap : blob.size());
+    };
+    /* Try NT handle bundle first (covers resource, semaphore, and fence NT handles). */
+    {
+        tt::Ref ref;
+        kmt_nt_bundle *bundle = nullptr;
+        if (kmt_resolve_nt_bundle(h, ref, &bundle) == KMT_STATUS_SUCCESS && bundle) {
+            if (bundle->resource && bundle->resource->opaque_fd >= 0) {
+                int fd = kmt_dup_cloexec(bundle->resource->opaque_fd);
+                if (fd >= 0) copy_meta(bundle->resource->private_runtime_data);
+                return fd;
+            }
+            if (bundle->sync) {
+                int fd = bundle->sync->sem_fd >= 0 ? kmt_dup_cloexec(bundle->sync->sem_fd)
+                                                   : (bundle->sync->sw_sem ? eventfd(0, EFD_CLOEXEC) : -1);
+                if (fd >= 0 && meta_sz) *meta_sz = 0;
+                return fd;
+            }
+            if (bundle->fence && bundle->fence->fence_fd >= 0) {
+                int fd = kmt_dup_cloexec(bundle->fence->fence_fd);
+                if (fd >= 0 && meta_sz) *meta_sz = 0;
+                return fd;
+            }
+            return -1;
+        }
+    }
+    /* Otherwise check global KMT handles (resource -> sync -> fence). */
+    uintptr_t raw = (uintptr_t)h;
+    UINT h_global = (UINT)raw;
+    if ((uintptr_t)h_global != raw || !is_kmt_global(h_global)) return -1;
+    if (kmt_state *st = kmt()) {
+        std::shared_ptr<kmt_resource_obj> res = kmt_lookup_global_resource(st, h_global);
+        if (!res) {
+            if (tt_object *ro = kmt_fetch_remote_global(h_global, 1u)) {
+                if (ro->type == TT_OBJ_CUSTOM && ro->u.custom.kind == KMT_NT_KIND && ro->u.custom.data)
+                    res = ((kmt_nt_bundle *)ro->u.custom.data)->resource;
+                tt_object_release(ro);
+            }
+        }
+        if (res && res->opaque_fd >= 0) {
+            int fd = kmt_dup_cloexec(res->opaque_fd);
+            if (fd >= 0) copy_meta(res->private_runtime_data);
+            return fd;
+        }
+    }
+    int fd = tt_kmt_dup_vk_semaphore_fd(h, nullptr, false, nullptr);
+    if (fd >= 0) {
+        if (meta_sz) *meta_sz = 0;
+        return fd;
+    }
+    fd = tt_kmt_dup_vk_fence_fd(h, nullptr, false);
+    if (fd >= 0 && meta_sz) *meta_sz = 0;
+    return fd;
+}

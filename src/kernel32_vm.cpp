@@ -7874,6 +7874,57 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         return (NTSTATUS)0xC00000BB;   /* STATUS_NOT_SUPPORTED */
     if (!plain && (!tt_valid_protect_prot(prot) || ((prot & 0x100) && base_acc == 0x01)))
         return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION */
+    /* Trap 5: allow overlays to VirtualProtect COM vtable pages (.rodata/.data.rel.ro/.data) inside
+     * dlopen'd Native-Host D3D .so modules while keeping host ELFs hidden from VirtualQuery. */
+    if (size && (uintptr_t)addr + size >= (uintptr_t)addr) {
+        uintptr_t lo_d3d = (uintptr_t)addr & ~0xFFFul;
+        uintptr_t hi_d3d = ((uintptr_t)addr + size + 0xFFFul) & ~0xFFFul;
+        extern bool tt_d3d_native_is_hookable_data(uintptr_t lo, uintptr_t hi);
+        if (hi_d3d > lo_d3d && tt_d3d_native_is_hookable_data(lo_d3d, hi_d3d)) {
+            NTSTATUS ost = 0;
+            if (probe_user && old && !tt_probe_write_range(old, sizeof *old, &ost)) return ost;
+            if (!old) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+            if ((prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80) {
+                DWORD na = 0x01;
+                if (probe_user) tt_protect_put_out(old, &na, sizeof na, (uint8_t *)lo_d3d, 0, 0);
+                else *old = na;
+                return (NTSTATUS)0xC00000F2;
+            }
+            DWORD cur = 0x02 /* PAGE_READONLY */;
+            tt_host_vma_info v = {};
+            if (tt_host_vma(lo_d3d, false, &v) > 0) {
+                cur = prot_to_win(v.prot);
+            } else {
+                FILE *mf = fopen("/proc/self/maps", "re");
+                if (mf) {
+                    char line[512];
+                    while (fgets(line, sizeof line, mf)) {
+                        unsigned long long vlo = 0, vhi = 0;
+                        char pstr[8] = {};
+                        if (sscanf(line, "%llx-%llx %4s", &vlo, &vhi, pstr) == 3 &&
+                            lo_d3d >= (uintptr_t)vlo && lo_d3d < (uintptr_t)vhi) {
+                            int p = (pstr[0] == 'r' ? PROT_READ : 0) | (pstr[1] == 'w' ? PROT_WRITE : 0) | (pstr[2] == 'x' ? PROT_EXEC : 0);
+                            cur = prot_to_win(p);
+                            break;
+                        }
+                    }
+                    fclose(mf);
+                }
+            }
+            DWORD np = prot & ~0x100u;
+            mem_lock_enter();
+            int mr = tt_eos_pre_p3_mprotect((void *)lo_d3d, hi_d3d - lo_d3d, win_to_prot(np));
+            int me = errno;
+            mem_lock_leave();
+            if (mr != 0) {
+                if (me == EACCES) return (NTSTATUS)0xC0000022;
+                return (NTSTATUS)0xC000000D;
+            }
+            if (probe_user) tt_protect_put_out(old, &cur, sizeof cur, (uint8_t *)lo_d3d, hi_d3d - lo_d3d, np);
+            else *old = cur;
+            return 0;
+        }
+    }
     if (!size || beyond_limit(addr, size) || (!TT_64 && ((uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul)))
         return TT_64 || !size ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */ : protect_past_limit((uintptr_t)addr, size, prot, old, probe_user);
     tt_lazy_export_dir(addr, size);   /* a builtin's export directory not built yet: its real contents first */

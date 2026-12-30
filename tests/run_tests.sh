@@ -10522,6 +10522,18 @@ run "test_h56_p0_winrt_drain_1440 (Hunt 56 P0 WinRT/AWE/retire-drain hooks, Buff
 run "test_h56_p0_sib_drain_tail_1440 (Hunt 56 tail + sib-retire-drain-hooks P0/P1 siblings, H56-DLK-03 urlmon/richedit, H56-AV-06 mstask/mshtml, H56-PRF-06/07/08)" "TEST_H56_P0_SIB_DRAIN_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h56_p0_sib_drain_tail_1440.exe
 run "test_arc_vm_hotpath_1440 (ARC Raiders VM hot paths, sorted vm_span_tab, NtProtect/NtFree fast paths, QueryWorkingSet ws_evict parity, amdxc64 GUID dedup)" "TEST_ARC_VM_HOTPATH_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "rm -rf \"\$D\"" EXIT; mkdir -p "$D/card0/device" && printf "0x1002\n" >"$D/card0/device/vendor" && printf "0x744c\n" >"$D/card0/device/device" && printf "0x030000\n" >"$D/card0/device/class" && env -u PROTON_HIDE_AMD_GPU -u WINE_HIDE_AMD_GPU WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_DRM_ROOT="$D" TITANIA_STRICT=1 prlimit --core=1 ../titania test_arc_vm_hotpath_1440.exe'
 run "test_arc_sigsys_fast_1440 (ARC SUD SIGSYS / tt_sig_entry / _dl_find_object / OF+SAHF hot-path parity)" "TEST_ARC_SIGSYS_FAST_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_arc_sigsys_fast_1440.exe
+run "test_d3d_native_bridge_1440 (Phase 3a native-host D3D bridge: RTLD_LOCAL mock .so, host_api callbacks, ABI/missing/toggle-off fallback, .exe-dir override, Trap 5 VirtualProtect on COM vtable)" "TEST_D3D_NATIVE_BRIDGE_1440 ALL OK" sh -c '
+  SO="$PWD/d3d_native_mock.so"
+  env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_NATIVE_VKD3D=1 TITANIA_NATIVE_VKD3D_PATH="$SO" TT_NATIVE_BRIDGE_HOST_ENV=host_ok_1440 prlimit --core=1 ../titania test_d3d_native_bridge_1440.exe native || exit 1
+  env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_NATIVE_VKD3D=1 TITANIA_NATIVE_VKD3D_PATH=/nonexistent/no_such_vkd3d.so prlimit --core=1 ../titania test_d3d_native_bridge_1440.exe fallback || exit 1
+  env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_NATIVE_VKD3D=1 TITANIA_NATIVE_VKD3D_PATH="$SO" TT_MOCK_FAIL_ABI=1 prlimit --core=1 ../titania test_d3d_native_bridge_1440.exe fallback || exit 1
+  env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_NATIVE_VKD3D=0 TITANIA_NATIVE_VKD3D_PATH="$SO" prlimit --core=1 ../titania test_d3d_native_bridge_1440.exe fallback || exit 1
+  TD=$(mktemp -d) || exit 1
+  trap "rm -rf \"\$TD\"" EXIT
+  cp test_d3d_native_bridge_1440.exe "$TD/test_d3d_native_bridge_1440.exe" && cp d3d12_local_override_1440.dll "$TD/d3d12.dll" || exit 1
+  env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_NATIVE_VKD3D=1 TITANIA_NATIVE_VKD3D_PATH="$SO" prlimit --core=1 ../titania "$TD/test_d3d_native_bridge_1440.exe" local || exit 1
+  echo "TEST_D3D_NATIVE_BRIDGE_1440 ALL OK"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

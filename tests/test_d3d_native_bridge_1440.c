@@ -1,0 +1,174 @@
+/* Regression test for Titania Host-Side Native D3D Bridge (Phase 3a, x64 + i386). */
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef HRESULT (WINAPI *pfn_D3D12CreateDevice)(void *, UINT, const void *, void **);
+typedef HRESULT (WINAPI *pfn_D3D12GetDebugInterface)(const void *, void **);
+typedef int (WINAPI *pfn_com_m0)(void *);
+
+static int WINAPI hook_com_method0(void *self)
+{
+    (void)self;
+    return 0x5555;
+}
+
+static int test_native(void)
+{
+    if (!SetEnvironmentVariableA("TT_NATIVE_BRIDGE_WIN_ENV", "win_ok_1440")) {
+        printf("FAIL: SetEnvironmentVariableA failed (%lu)\n", GetLastError());
+        return 1;
+    }
+
+    HMODULE h = LoadLibraryA("d3d12.dll");
+    if (!h) {
+        printf("FAIL: LoadLibraryA(d3d12.dll) failed (%lu)\n", GetLastError());
+        return 1;
+    }
+
+    /* Verify GetProcAddress returns an in-image synthetic PE hookable thunk, not a raw host ELF address. */
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)h;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((uint8_t *)h + dos->e_lfanew);
+    uintptr_t img_lo = (uintptr_t)h;
+    uintptr_t img_hi = img_lo + nt->OptionalHeader.SizeOfImage;
+
+    pfn_D3D12CreateDevice pCreate = (pfn_D3D12CreateDevice)GetProcAddress(h, "D3D12CreateDevice");
+    pfn_D3D12GetDebugInterface pDebug = (pfn_D3D12GetDebugInterface)GetProcAddress(h, "D3D12GetDebugInterface");
+    if (!pCreate || !pDebug) {
+        printf("FAIL: GetProcAddress returned NULL (create=%p debug=%p)\n", (void *)pCreate, (void *)pDebug);
+        return 1;
+    }
+    if ((uintptr_t)pCreate < img_lo || (uintptr_t)pCreate >= img_hi) {
+        printf("FAIL: D3D12CreateDevice %p outside synthetic PE [%p, %p)\n",
+               (void *)pCreate, (void *)img_lo, (void *)img_hi);
+        return 1;
+    }
+#ifdef _WIN64
+    const uint8_t *pro = (const uint8_t *)pCreate;
+    if (pro[0] == 0xE9 || (pro[0] == 0xFF && pro[1] == 0x25)) {
+        printf("FAIL: x64 thunk missing hookable prologue (bytes %02x %02x)\n", pro[0], pro[1]);
+        return 1;
+    }
+#endif
+
+    void *dbg_obj = NULL;
+    HRESULT dhr = pDebug(NULL, &dbg_obj);
+    if (dhr != (HRESULT)0x00D31201 || !dbg_obj) {
+        printf("FAIL: D3D12GetDebugInterface returned 0x%08lx obj=%p\n", (unsigned long)dhr, dbg_obj);
+        return 1;
+    }
+
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!ev) {
+        printf("FAIL: CreateEventA failed\n");
+        return 1;
+    }
+    void *dev = NULL;
+    HRESULT hr = pCreate((void *)ev, 0xB000, NULL, &dev);
+    if (hr != (HRESULT)0x00D31242 || !dev) {
+        printf("FAIL: D3D12CreateDevice mock bridge check failed hr=0x%08lx dev=%p\n", (unsigned long)hr, dev);
+        CloseHandle(ev);
+        return 1;
+    }
+    if (WaitForSingleObject(ev, 0) != WAIT_OBJECT_0) {
+        printf("FAIL: api->set_event did not signal Win32 event\n");
+        CloseHandle(ev);
+        return 1;
+    }
+    CloseHandle(ev);
+
+    /* Trap 5: VirtualProtect on a COM vtable exported in .data.rel.ro by the native .so. */
+    void **vtbl = *(void ***)dev;
+    if (!vtbl || !vtbl[0]) {
+        printf("FAIL: mock COM vtable is NULL\n");
+        return 1;
+    }
+    if (((pfn_com_m0)vtbl[0])(dev) != 0x1111) {
+        printf("FAIL: original COM vtable call mismatch\n");
+        return 1;
+    }
+    /* Anti-cheat hygiene: VirtualQuery on host .so vtable must still hide the ELF mapping as MEM_FREE. */
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof mbi);
+    if (VirtualQuery(vtbl, &mbi, sizeof mbi) && mbi.State != MEM_FREE) {
+        printf("FAIL: VirtualQuery exposed native .so vtable (State=0x%lx)\n", (unsigned long)mbi.State);
+        return 1;
+    }
+    DWORD oldp = 0, oldp2 = 0;
+    if (!VirtualProtect(vtbl, sizeof(void *), PAGE_READWRITE, &oldp)) {
+        printf("FAIL: VirtualProtect(PAGE_READWRITE) on native .so COM vtable failed (%lu)\n", GetLastError());
+        return 1;
+    }
+    void *orig = vtbl[0];
+    vtbl[0] = (void *)hook_com_method0;
+    int hooked_res = ((pfn_com_m0)vtbl[0])(dev);
+    vtbl[0] = orig;
+    if (hooked_res != 0x5555) {
+        printf("FAIL: hooked COM vtable returned 0x%x (expected 0x5555)\n", hooked_res);
+        return 1;
+    }
+    if (!VirtualProtect(vtbl, sizeof(void *), oldp, &oldp2)) {
+        printf("FAIL: VirtualProtect(restore 0x%lx) failed (%lu)\n", (unsigned long)oldp, GetLastError());
+        return 1;
+    }
+    if (oldp2 != PAGE_READWRITE) {
+        printf("FAIL: VirtualProtect restore reported oldp2=0x%lx (expected PAGE_READWRITE)\n", (unsigned long)oldp2);
+        return 1;
+    }
+
+    printf("TEST_D3D_NATIVE_BRIDGE_1440 NATIVE OK\n");
+    return 0;
+}
+
+static int test_fallback(void)
+{
+    SetLastError(0);
+    HMODULE h = LoadLibraryA("d3d12.dll");
+    if (h) {
+        /* Under TITANIA_BUNDLED=0 + fallback mode, d3d12.dll must not load the mock native .so. */
+        pfn_D3D12CreateDevice pCreate = (pfn_D3D12CreateDevice)GetProcAddress(h, "D3D12CreateDevice");
+        if (pCreate) {
+            void *dev = NULL;
+            HRESULT hr = pCreate(NULL, 0xB000, NULL, &dev);
+            if (hr == (HRESULT)0x00D31242) {
+                printf("FAIL: fallback mode unexpectedly loaded mock native .so\n");
+                return 1;
+            }
+        }
+    }
+    printf("TEST_D3D_NATIVE_BRIDGE_1440 FALLBACK OK\n");
+    return 0;
+}
+
+static int test_local_override(void)
+{
+    HMODULE h = LoadLibraryA("d3d12.dll");
+    if (!h) {
+        printf("FAIL: local override LoadLibraryA(d3d12.dll) failed (%lu)\n", GetLastError());
+        return 1;
+    }
+    pfn_D3D12CreateDevice pCreate = (pfn_D3D12CreateDevice)GetProcAddress(h, "D3D12CreateDevice");
+    if (!pCreate) {
+        printf("FAIL: local override missing D3D12CreateDevice\n");
+        return 1;
+    }
+    void *dev = NULL;
+    HRESULT hr = pCreate(NULL, 0xB000, NULL, &dev);
+    if (hr != (HRESULT)0x000010CA) {
+        printf("FAIL: expected local PE override 0x000010CA, got 0x%08lx\n", (unsigned long)hr);
+        return 1;
+    }
+    printf("TEST_D3D_NATIVE_BRIDGE_1440 LOCAL OK\n");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    const char *mode = argc > 1 ? argv[1] : "native";
+    if (!strcmp(mode, "native")) return test_native();
+    if (!strcmp(mode, "fallback")) return test_fallback();
+    if (!strcmp(mode, "local")) return test_local_override();
+    printf("FAIL: unknown mode %s\n", mode);
+    return 1;
+}

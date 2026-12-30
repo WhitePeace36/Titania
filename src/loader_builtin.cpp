@@ -710,6 +710,9 @@ void tt_apiset_map_init(void)
 /* Map a DLL name to the builtin "group" it is served from. API sets resolve to their host. A few builtins exist only
  * while something is installed (mscoree, gameinput, AMD's libraries): present = false names their group without
  * looking (they are their own group), for the scan of every table below. */
+extern const char *tt_d3d_native_builtin_group(const char *lname, bool present);
+extern void *tt_d3d_native_resolve_sym(const char *lname, const char *sym);
+
 const char *tt_loader::builtin_group(const char *lname /* lowercase, no .dll */, bool present)
 {
     /* msvcrt.dll (and the old msvcrt20/msvcrt40 OS names), the UCRT: OS components. msvcr70/msvcr71: Microsoft never
@@ -756,6 +759,7 @@ const char *tt_loader::builtin_group(const char *lname /* lowercase, no .dll */,
     if (!strcmp(lname, "dstoragecore")) return "dstoragecore";
     if (!strcmp(lname, "nvcuda")) return "nvcuda";
     if (!strcmp(lname, "directml")) return "directml";
+    if (const char *ng = ::tt_d3d_native_builtin_group(lname, present)) return ng;
     const int at = builtin_at(lname);
     return at >= 0 ? builtins[at].group : NULL;
 }
@@ -804,6 +808,11 @@ char tt_loader::dll_override(const char *lname)
         g = *ge ? ge + 1 : ge;
     }
     return mode == 'b' || mode == 'n' ? mode : 0;
+}
+
+bool tt_d3d_native_override_is_native_only(const char *lname)
+{
+    return tt_loader::dll_override(lname) == 'n';
 }
 
 /* a builtin DLL name (lowercase, without .dll): version.dll synthesises version resources for these */
@@ -1780,6 +1789,9 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
      * inherit only from "msvcrt" (loop 2 above) and must never leak private exports across siblings. */
     if (group && strcmp(group, "msvcrt") && !ord && !per_dll && !ntdll_block_k32)
         return exp_grp_lookup(group, func);
+    if (!ord) {
+        if (void *nfn = ::tt_d3d_native_resolve_sym(lname, func)) return nfn;
+    }
     return NULL;
 }
 

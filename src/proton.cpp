@@ -885,6 +885,10 @@ static uint64_t proton_cfg_hash(void)
     h = stage_hash_str(h, getenv("TITANIA_WINE_DLLS"));
     h = stage_hash_str(h, getenv("TITANIA_BUNDLED"));
     h = stage_hash_str(h, getenv("TITANIA_PROTON"));
+    h = stage_hash_str(h, getenv("TITANIA_NATIVE_DXVK"));
+    h = stage_hash_str(h, getenv("TITANIA_NATIVE_DXVK_PATH"));
+    h = stage_hash_str(h, getenv("TITANIA_NATIVE_VKD3D"));
+    h = stage_hash_str(h, getenv("TITANIA_NATIVE_VKD3D_PATH"));
     return h;
 }
 static std::vector<std::string> proton_watched_dirs(void)
@@ -1039,10 +1043,26 @@ static int proton_resolve_source(const char *fname, std::string &src_out, bool a
     if (in_list(fname, d3d11) || in_list(fname, d3d10) || in_list(fname, d3d9)) {
         if (!strcasecmp(fname, "d3d11.dll") && env_on("PROTON_NO_D3D11")) return -1;
         if (in_list(fname, d3d10) && env_on("PROTON_NO_D3D10")) return -1;
+        extern bool tt_d3d_native_configured_for(const char *fname);
+        extern bool tt_d3d_native_handles_dll(const char *fname);
+        if (allow_vk_probe ? tt_d3d_native_handles_dll(fname) : tt_d3d_native_configured_for(fname))
+            return 0;
         return two(bundled_dxvk, "dxvk");
     }
-    if (in_list(fname, d3d8)) return two(bundled_dxvk, "dxvk");
-    if (in_list(fname, d3d12)) return two(bundled_vkd3d, "vkd3d-proton");
+    if (in_list(fname, d3d8)) {
+        extern bool tt_d3d_native_configured_for(const char *fname);
+        extern bool tt_d3d_native_handles_dll(const char *fname);
+        if (allow_vk_probe ? tt_d3d_native_handles_dll(fname) : tt_d3d_native_configured_for(fname))
+            return 0;
+        return two(bundled_dxvk, "dxvk");
+    }
+    if (in_list(fname, d3d12)) {
+        extern bool tt_d3d_native_configured_for(const char *fname);
+        extern bool tt_d3d_native_handles_dll(const char *fname);
+        if (allow_vk_probe ? tt_d3d_native_handles_dll(fname) : tt_d3d_native_configured_for(fname))
+            return 0;
+        return two(bundled_vkd3d, "vkd3d-proton");
+    }
     if (in_list(fname, nvapi)) return two(bundled_nvapi, "nvapi");
     /* PROTON_NO_D7VK: not d7vk; the rest of the search (the prefix's copy, then the builtin) as without one. Without a
      * Vulkan device neither: d7vk creates a d3d9 object with every DirectDraw object and fails DirectDrawCreate without */
