@@ -3443,10 +3443,27 @@ static WINAPI void tt_EngDeletePath(void *ppo) { (void)ppo; }
 
 static WINAPI BOOL tt_EngEraseSurface(void *pso, const RECT *prcl, ULONG iColor)
 {
-    if (!pso || !prcl || !tt_mem_readable(pso, sizeof(EngSurfObj)) || !tt_mem_readable(prcl, sizeof(RECT))) return FALSE;
-    auto *s = (EngSurfObj *)pso;
-    if (s->pvBits && s->cjBits && tt_mem_writable(s->pvBits, s->cjBits))
-        memset(s->pvBits, (int)(iColor & 0xFFu), s->cjBits);
+    if (!pso || !prcl) return FALSE;
+    EngSurfObj s{};
+    RECT r{};
+    if (!tt_peek_copy(&s, pso, sizeof(s)) || !tt_peek_copy(&r, prcl, sizeof(r))) return FALSE;
+    if (s.pvBits && s.cjBits) {
+        uint8_t fill = (uint8_t)(iColor & 0xFFu);
+        if (fill == 0) {
+            tt_poke_zero(s.pvBits, s.cjBits);
+        } else if (tt_mem_writable(s.pvBits, s.cjBits)) {
+            alignas(64) uint8_t chunk[4096];
+            size_t first = s.cjBits < sizeof(chunk) ? (size_t)s.cjBits : sizeof(chunk);
+            memset(chunk, fill, first);
+            size_t off = 0;
+            while (off < s.cjBits) {
+                size_t n = (size_t)s.cjBits - off;
+                if (n > sizeof(chunk)) n = sizeof(chunk);
+                if (!tt_poke_copy_raw((uint8_t *)s.pvBits + off, chunk, n)) break;
+                off += n;
+            }
+        }
+    }
     return TRUE;
 }
 namespace {

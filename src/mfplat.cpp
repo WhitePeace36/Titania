@@ -1528,8 +1528,7 @@ public:
     }
     HRESULT WINAPI GetElement(DWORD i, tt::IUnknown **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         tt_mfattr::UnkBox *b = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -1541,9 +1540,24 @@ public:
             }
         }
         if (!b || !b->p) { if (b) b->unpin(); return E_UNEXPECTED_; }
-        if (!tt::com_addref_safe(b->p)) { b->unpin(); return E_UNEXPECTED_; }
-        *out = b->p;
+        tt::UnwindUndo elem_undo(nullptr, [](void *p) {
+            if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p));
+        });
+        tt::UnwindUndo b_undo(b, [](void *p) {
+            if (p && !tt_unwind_ending) static_cast<tt_mfattr::UnkBox *>(p)->unpin();
+        });
+        tt::IUnknown *elem = b->p;
+        bool ok = tt::com_addref_safe(elem);
+        if (ok) elem_undo.held(elem);
+        b_undo.end();
         b->unpin();
+        if (!ok) return E_UNEXPECTED_;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &elem, sizeof(elem))) {
+            elem_undo.end();
+            tt::com_release_safe(elem);
+            return E_POINTER;
+        }
+        elem_undo.end();
         return S_OK;
     }
     HRESULT WINAPI AddElement(tt::IUnknown *e) override

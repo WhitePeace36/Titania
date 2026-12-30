@@ -1796,6 +1796,7 @@ static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
         ri_u.end();
         return;
     }
+    void *byref_dst = nullptr;
     if (vt & VT_BYREF) {
         DWORD byref_sz = 0;
         if (!w.get(byref_sz)) return;
@@ -1809,15 +1810,25 @@ static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
         ULONG mem = (vt & VT_ARRAY) || base == VT_UNKNOWN || base == VT_DISPATCH || base == VT_BSTR ? sizeof(void *) : size;
         if (v->vt != vt) {
             variant_free_d(flags, v, w.depth);
-            v->byref = byref_alloc(mem);
-        } else if (!v->byref) {
-            v->byref = byref_alloc(mem);
+            byref_dst = byref_alloc(mem);
+            v->byref = byref_dst;
+        } else {
+            void *cur = nullptr;
+            if (!tt_peek_copy(&cur, &v->byref, sizeof(cur))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
+            byref_dst = cur;
+            if (!byref_dst) {
+                byref_dst = byref_alloc(mem);
+                v->byref = byref_dst;
+            }
         }
-        if (!v->byref) { w.fail(RPC_X_NO_MEMORY); return; }
-        if (mem && !tt_mem_writable(v->byref, mem)) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
+        if (!byref_dst) { w.fail(RPC_X_NO_MEMORY); return; }
+        if (mem && !tt_mem_writable(byref_dst, mem)) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
         if (!(vt & VT_ARRAY) && base != VT_BSTR && base != VT_VARIANT && base != VT_UNKNOWN && base != VT_DISPATCH) {
-            memcpy(v->byref, w.p, size);
-            if (base == VT_DECIMAL) { USHORT zero = 0; memcpy(v->byref, &zero, sizeof(zero)); }   /* Win11 zeroes DECIMAL::wReserved on BYREF unmarshal */
+            if (size && !tt_poke_copy(byref_dst, w.p, size)) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
+            if (base == VT_DECIMAL) {
+                USHORT zero = 0;
+                if (!tt_poke_copy(byref_dst, &zero, sizeof(zero))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
+            }
         }
         w.p += wire_sz;
     } else {
@@ -1831,15 +1842,15 @@ static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
     v->vt = vt;
     if (vt != VT_DECIMAL) { v->wReserved1 = r1; v->wReserved2 = r2; v->wReserved3 = r3; }   /* DECIMAL overlays wReserved1..3 with scale/sign/Hi32 */
     w.depth++;
-    if (vt & VT_ARRAY) safearray_unmarshal_w(flags, w, vt & VT_BYREF ? (SAFEARRAY **)v->byref : &v->parray);
+    if (vt & VT_ARRAY) safearray_unmarshal_w(flags, w, vt & VT_BYREF ? (SAFEARRAY **)byref_dst : &v->parray);
     else switch (vt) {
     case VT_BSTR: bstr_unmarshal_w(w, &v->bstrVal); break;
-    case VT_BSTR | VT_BYREF: bstr_unmarshal_w(w, v->pbstrVal); break;
-    case VT_VARIANT | VT_BYREF: variant_unmarshal_w(flags, w, v->pvarVal); break;
+    case VT_BSTR | VT_BYREF: bstr_unmarshal_w(w, (BSTR *)byref_dst); break;
+    case VT_VARIANT | VT_BYREF: variant_unmarshal_w(flags, w, (VARIANT *)byref_dst); break;
     case VT_UNKNOWN: iface_unmarshal_w(flags, w, IID_IUnknown, &v->punkVal); break;
-    case VT_UNKNOWN | VT_BYREF: iface_unmarshal_w(flags, w, IID_IUnknown, (tt::IUnknown **)v->byref); break;
+    case VT_UNKNOWN | VT_BYREF: iface_unmarshal_w(flags, w, IID_IUnknown, (tt::IUnknown **)byref_dst); break;
     case VT_DISPATCH: iface_unmarshal_w(flags, w, IID_IDispatch_, (tt::IUnknown **)&v->pdispVal); break;
-    case VT_DISPATCH | VT_BYREF: iface_unmarshal_w(flags, w, IID_IDispatch_, (tt::IUnknown **)v->byref); break;
+    case VT_DISPATCH | VT_BYREF: iface_unmarshal_w(flags, w, IID_IDispatch_, (tt::IUnknown **)byref_dst); break;
     default: break;
     }
     w.depth--;

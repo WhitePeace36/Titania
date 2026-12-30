@@ -1978,73 +1978,73 @@ static WINAPI unsigned char tt_NdrGetSimpleTypeMemorySize(unsigned char fc) { re
 static WINAPI ULONG tt_NdrGetTypeFlags(unsigned char fc) { return g_ndr_tables.flags[fc]; }
 
 /* ---- DCE 1.0 *_from_ndr / *_array_from_ndr / data_*_ndr / tree_*_ndr ---- */
-static WINAPI void tt_char_from_ndr(RPC_MESSAGE_ *msg, unsigned char *target)
+static inline unsigned char *ndr_align_ptr(void *buf, size_t align)
 {
-    if (!msg || !target || !tt_mem_writable(msg, sizeof(*msg)) || !tt_mem_writable(target, 1) || !msg->Buffer || !tt_mem_readable(msg->Buffer, 1)) return;
-    *target = *(const unsigned char *)msg->Buffer;
-    msg->Buffer = (unsigned char *)msg->Buffer + 1;
+    uintptr_t p = (uintptr_t)buf;
+    uintptr_t aligned = (p + align - 1u) & ~(align - 1u);
+    if (aligned < p) return nullptr;
+    return (unsigned char *)aligned;
 }
-static WINAPI void tt_short_from_ndr(RPC_MESSAGE_ *msg, unsigned short *target)
+static inline void scalar_from_ndr(RPC_MESSAGE_ *msg, void *target, size_t sz, size_t align)
 {
-    if (!msg || !target || !tt_mem_writable(msg, sizeof(*msg)) || !tt_mem_writable(target, 2)) return;
-    ndr_align_msg(msg, 2);
-    if (!msg->Buffer || !tt_mem_readable(msg->Buffer, 2)) return;
-    memcpy(target, msg->Buffer, 2);
-    msg->Buffer = (unsigned char *)msg->Buffer + 2;
+    if (!msg || !target || !tt_mem_writable(&msg->Buffer, sizeof(msg->Buffer))) return;
+    void *raw_buf = nullptr;
+    if (!tt_peek_copy(&raw_buf, &msg->Buffer, sizeof(raw_buf)) || !raw_buf) return;
+    unsigned char *buf = ndr_align_ptr(raw_buf, align);
+    if (!buf || (uintptr_t)buf + sz < (uintptr_t)buf) return;
+    unsigned char tmp[8];
+    if (!tt_peek_copy(tmp, buf, sz) || !tt_poke_copy(target, tmp, sz)) return;
+    void *next = buf + sz;
+    tt_poke_copy(&msg->Buffer, &next, sizeof(next));
 }
+static WINAPI void tt_char_from_ndr(RPC_MESSAGE_ *msg, unsigned char *target) { scalar_from_ndr(msg, target, 1, 1); }
+static WINAPI void tt_short_from_ndr(RPC_MESSAGE_ *msg, unsigned short *target) { scalar_from_ndr(msg, target, 2, 2); }
 static WINAPI void tt_short_from_ndr_temp(unsigned char **src, unsigned short *target, ULONG fmt)
 {
     (void)fmt;
-    if (!src || !target || !tt_mem_writable(src, sizeof(void *)) || !tt_mem_writable(target, 2) || !*src || !tt_mem_readable(*src, 2)) return;
-    memcpy(target, *src, 2);
-    *src += 2;
+    if (!src || !target || !tt_mem_writable(src, sizeof(*src))) return;
+    unsigned char *p = nullptr;
+    unsigned short v = 0;
+    if (!tt_peek_copy(&p, src, sizeof(p)) || !p || (uintptr_t)p + 2u < (uintptr_t)p) return;
+    if (!tt_peek_copy(&v, p, 2) || !tt_poke_copy(target, &v, 2)) return;
+    p += 2;
+    tt_poke_copy(src, &p, sizeof(p));
 }
-static WINAPI void tt_long_from_ndr(RPC_MESSAGE_ *msg, ULONG *target)
-{
-    if (!msg || !target || !tt_mem_writable(msg, sizeof(*msg)) || !tt_mem_writable(target, sizeof(ULONG))) return;
-    ndr_align_msg(msg, 4);
-    if (!msg->Buffer || !tt_mem_readable(msg->Buffer, 4)) return;
-    ULONG v = 0; memcpy(&v, msg->Buffer, 4);
-    *target = v;
-    msg->Buffer = (unsigned char *)msg->Buffer + 4;
-}
+static WINAPI void tt_long_from_ndr(RPC_MESSAGE_ *msg, ULONG *target) { scalar_from_ndr(msg, target, 4, 4); }
 static WINAPI void tt_long_from_ndr_temp(unsigned char **src, ULONG *target, ULONG fmt)
 {
     (void)fmt;
-    if (!src || !target || !tt_mem_writable(src, sizeof(void *)) || !tt_mem_writable(target, sizeof(ULONG)) || !*src || !tt_mem_readable(*src, 4)) return;
-    ULONG v = 0; memcpy(&v, *src, 4);
-    *target = v;
-    *src += 4;
+    if (!src || !target || !tt_mem_writable(src, sizeof(*src))) return;
+    unsigned char *p = nullptr;
+    ULONG v = 0;
+    if (!tt_peek_copy(&p, src, sizeof(p)) || !p || (uintptr_t)p + 4u < (uintptr_t)p) return;
+    if (!tt_peek_copy(&v, p, 4) || !tt_poke_copy(target, &v, 4)) return;
+    p += 4;
+    tt_poke_copy(src, &p, sizeof(p));
 }
 static WINAPI void tt_enum_from_ndr(RPC_MESSAGE_ *msg, unsigned int *target)
 {
-    if (!msg || !target || !tt_mem_writable(msg, sizeof(*msg)) || !tt_mem_writable(target, 4)) return;
-    ndr_align_msg(msg, 2);
-    if (!msg->Buffer || !tt_mem_readable(msg->Buffer, 2)) return;
-    uint16_t v = 0; memcpy(&v, msg->Buffer, 2);
-    *target = v;
-    msg->Buffer = (unsigned char *)msg->Buffer + 2;
+    if (!msg || !target || !tt_mem_writable(&msg->Buffer, sizeof(msg->Buffer))) return;
+    void *raw_buf = nullptr;
+    if (!tt_peek_copy(&raw_buf, &msg->Buffer, sizeof(raw_buf)) || !raw_buf) return;
+    unsigned char *buf = ndr_align_ptr(raw_buf, 2);
+    if (!buf || (uintptr_t)buf + 2u < (uintptr_t)buf) return;
+    uint16_t v = 0;
+    if (!tt_peek_copy(&v, buf, 2)) return;
+    unsigned int out_v = v;
+    if (!tt_poke_copy(target, &out_v, sizeof(out_v))) return;
+    void *next = buf + 2;
+    tt_poke_copy(&msg->Buffer, &next, sizeof(next));
 }
-static WINAPI void tt_float_from_ndr(RPC_MESSAGE_ *msg, void *target)
-{
-    if (!msg || !target || !tt_mem_writable(msg, sizeof(*msg)) || !tt_mem_writable(target, 4)) return;
-    ndr_align_msg(msg, 4);
-    if (!msg->Buffer || !tt_mem_readable(msg->Buffer, 4)) return;
-    memcpy(target, msg->Buffer, 4);
-    msg->Buffer = (unsigned char *)msg->Buffer + 4;
-}
-static WINAPI void tt_double_from_ndr(RPC_MESSAGE_ *msg, void *target)
-{
-    if (!msg || !target || !tt_mem_writable(msg, sizeof(*msg)) || !tt_mem_writable(target, 8)) return;
-    ndr_align_msg(msg, 8);
-    if (!msg->Buffer || !tt_mem_readable(msg->Buffer, 8)) return;
-    memcpy(target, msg->Buffer, 8);
-    msg->Buffer = (unsigned char *)msg->Buffer + 8;
-}
+static WINAPI void tt_float_from_ndr(RPC_MESSAGE_ *msg, void *target) { scalar_from_ndr(msg, target, 4, 4); }
+static WINAPI void tt_double_from_ndr(RPC_MESSAGE_ *msg, void *target) { scalar_from_ndr(msg, target, 8, 8); }
 static void array_from_ndr_impl(RPC_MESSAGE_ *msg, ULONG lo, ULONG hi, void *arr, size_t elem)
 {
-    if (!msg || !arr || hi <= lo || !tt_mem_writable(msg, sizeof(*msg))) return;
-    ndr_align_msg(msg, elem);
+    if (!msg || !arr || hi <= lo || !tt_mem_writable(&msg->Buffer, sizeof(msg->Buffer))) return;
+    void *raw_buf = nullptr;
+    if (!tt_peek_copy(&raw_buf, &msg->Buffer, sizeof(raw_buf)) || !raw_buf) return;
+    unsigned char *buf = ndr_align_ptr(raw_buf, elem);
+    if (!buf) return;
     size_t cnt = (size_t)(hi - lo);
     size_t bytes = 0, lo_bytes = 0;
     if (!tt::checked_mul<size_t>(cnt, elem, &bytes)) return;
@@ -2052,10 +2052,18 @@ static void array_from_ndr_impl(RPC_MESSAGE_ *msg, ULONG lo, ULONG hi, void *arr
     uintptr_t base = (uintptr_t)arr;
     if (base + lo_bytes < base) return;
     unsigned char *dst = (unsigned char *)(base + lo_bytes);
-    if ((uintptr_t)dst + bytes < (uintptr_t)dst) return;
-    if (!msg->Buffer || !tt_mem_readable(msg->Buffer, bytes) || !tt_mem_writable(dst, bytes)) return;
-    memcpy(dst, msg->Buffer, bytes);
-    msg->Buffer = (unsigned char *)msg->Buffer + bytes;
+    if ((uintptr_t)dst + bytes < (uintptr_t)dst || (uintptr_t)buf + bytes < (uintptr_t)buf) return;
+    if (!tt_mem_readable(buf, bytes) || !tt_mem_writable(dst, bytes)) return;
+    unsigned char chunk[4096];
+    size_t off = 0;
+    while (off < bytes) {
+        size_t n = bytes - off;
+        if (n > sizeof(chunk)) n = sizeof(chunk);
+        if (!tt_peek_copy(chunk, buf + off, n) || !tt_poke_copy_raw(dst + off, chunk, n)) return;
+        off += n;
+    }
+    void *next = buf + bytes;
+    tt_poke_copy(&msg->Buffer, &next, sizeof(next));
 }
 static WINAPI void tt_char_array_from_ndr(RPC_MESSAGE_ *m, ULONG lo, ULONG hi, unsigned char *a) { array_from_ndr_impl(m, lo, hi, a, 1); }
 static WINAPI void tt_short_array_from_ndr(RPC_MESSAGE_ *m, ULONG lo, ULONG hi, unsigned short *a) { array_from_ndr_impl(m, lo, hi, a, 2); }
@@ -3423,21 +3431,32 @@ static WINAPI void tt_I_RpcFreePipeBuffer(RPC_MESSAGE_ *msg)
 }
 static WINAPI LONG tt_I_RpcReallocPipeBuffer(RPC_MESSAGE_ *msg, unsigned int new_sz)
 {
-    if (!msg || !tt_mem_writable(msg, sizeof(*msg))) return RPC_S_INVALID_ARG;
+    if (!msg) return RPC_S_INVALID_ARG;
+    RPC_MESSAGE_ snap{};
+    if (!tt_peek_copy(&snap, msg, sizeof(snap)) || !tt_mem_writable(msg, sizeof(*msg))) return RPC_S_INVALID_ARG;
     if (new_sz > 0x7FFFFFF0u) return (LONG)RPC_S_OUT_OF_MEMORY_;
+    void *old_buf = snap.Buffer;
     unsigned int cp = 0;
-    if (msg->Buffer) {
-        cp = msg->BufferLength < new_sz ? msg->BufferLength : new_sz;
-        if (cp && !tt_mem_readable(msg->Buffer, cp)) return RPC_S_INVALID_ARG;
+    if (old_buf) {
+        cp = snap.BufferLength < new_sz ? snap.BufferLength : new_sz;
+        if (cp && !tt_mem_readable(old_buf, cp)) return RPC_S_INVALID_ARG;
     }
     void *nb = ndr::rpc_alloc_buf((size_t)new_sz + 8);
     if (!nb) return (LONG)RPC_S_OUT_OF_MEMORY_;
-    if (msg->Buffer) {
-        if (cp) memcpy(nb, msg->Buffer, cp);
-        ndr::rpc_free_buf(msg->Buffer);
+    if (old_buf && cp && !tt_peek_copy(nb, old_buf, cp)) {
+        ndr::rpc_free_buf(nb);
+        return RPC_S_INVALID_ARG;
     }
-    msg->Buffer = nb;
-    msg->BufferLength = new_sz;
+    if (!tt_poke_copy(&msg->BufferLength, &new_sz, sizeof(new_sz))) {
+        ndr::rpc_free_buf(nb);
+        return RPC_S_INVALID_ARG;
+    }
+    if (!tt_poke_copy(&msg->Buffer, &nb, sizeof(nb))) {
+        tt_poke_copy(&msg->BufferLength, &snap.BufferLength, sizeof(snap.BufferLength));
+        ndr::rpc_free_buf(nb);
+        return RPC_S_INVALID_ARG;
+    }
+    if (old_buf) ndr::rpc_free_buf(old_buf);
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_I_RpcGetBufferWithObject(RPC_MESSAGE_ *msg, GUID *obj_uuid)

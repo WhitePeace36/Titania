@@ -2292,6 +2292,11 @@ struct DP4Obj {
     uint16_t           host_port_be = 0;
     uint16_t           host_udp_port_be = 0;
     std::vector<int>   peer_fds;
+    /* Host-side lifetime refcount pinning DP4Obj across async_enum_worker & dp4_recv_worker
+     * so ~DP4Obj() never destroys mutexes/condvars or frees DP4Obj while a worker is still alive. */
+    std::atomic<uint32_t> life_refs{ 1 };
+    void add_life_ref() { life_refs.fetch_add(1, std::memory_order_acq_rel); }
+    void drop_life_ref() { if (life_refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this; }
     /* Background session receiver thread + REQUESTPLAYERREPLY rendezvous (lock order: recv_mtx -> send_mtx -> mtx) */
     pthread_mutex_t    recv_mtx = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t     recv_cv = PTHREAD_COND_INITIALIZER;
@@ -2301,6 +2306,7 @@ struct DP4Obj {
     pthread_t          recv_thread = {};
     bool               recv_thread_valid = false;
     bool               recv_joining = false;
+    bool               recv_worker_alive = false;
     pthread_mutex_t    id_mtx = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t     id_cv = PTHREAD_COND_INITIALIZER;
     bool               id_reply_ready = false;
@@ -2314,12 +2320,13 @@ struct DP4Obj {
     pthread_t          enum_thread = {};
     bool               enum_thread_valid = false;
     bool               enum_joining = false;
+    bool               enum_worker_alive = false;
     static void undo_enum_join(void *p) {
         if (!p) return;
         auto *s = static_cast<DP4Obj *>(p);
         tt::PlainLock el(s->enum_mtx);
         s->enum_joining = false;
-        if (!s->enum_thread_valid) s->enum_running.store(false, std::memory_order_release);
+        if (!s->enum_thread_valid && !s->enum_worker_alive) s->enum_running.store(false, std::memory_order_release);
         pthread_cond_broadcast(&s->enum_cv);
     }
     static void undo_recv_join(void *p) {
@@ -2327,7 +2334,7 @@ struct DP4Obj {
         auto *s = static_cast<DP4Obj *>(p);
         tt::PlainLock rl(s->recv_mtx);
         s->recv_joining = false;
-        if (!s->recv_thread_valid) s->recv_active.store(false, std::memory_order_release);
+        if (!s->recv_thread_valid && !s->recv_worker_alive) s->recv_active.store(false, std::memory_order_release);
         pthread_cond_broadcast(&s->recv_cv);
     }
     void stop_async_enum() {
@@ -2337,8 +2344,9 @@ struct DP4Obj {
         {
             tt::ScopedLock el(enum_mtx);
             enum_stop.store(true, std::memory_order_release);
-            while (enum_joining && !tt_process_only_exiter()) tt_cond_wait_look(&enum_cv, &enum_mtx);
-            if (enum_joining) return;
+            while ((enum_joining || (!enum_thread_valid && enum_worker_alive)) && !tt_process_only_exiter())
+                tt_cond_wait_look(&enum_cv, &enum_mtx);
+            if (enum_joining || (!enum_thread_valid && enum_worker_alive)) return;
             if (enum_thread_valid) {
                 th = enum_thread;
                 enum_thread_valid = false;
@@ -2355,7 +2363,7 @@ struct DP4Obj {
                 join_undo.end();
                 pthread_cond_broadcast(&enum_cv);
             }
-            if (!enum_thread_valid && !enum_joining)
+            if (!enum_thread_valid && !enum_joining && !enum_worker_alive)
                 enum_running.store(false, std::memory_order_release);
         }
     }
@@ -2374,8 +2382,9 @@ struct DP4Obj {
             tt::ScopedLock rl(recv_mtx);
             recv_stop.store(true, std::memory_order_release);
             signal_wake_pipe(wake_pipe[1]);
-            while (recv_joining && !tt_process_only_exiter()) tt_cond_wait_look(&recv_cv, &recv_mtx);
-            if (recv_joining) return;
+            while ((recv_joining || (!recv_thread_valid && recv_worker_alive)) && !tt_process_only_exiter())
+                tt_cond_wait_look(&recv_cv, &recv_mtx);
+            if (recv_joining || (!recv_thread_valid && recv_worker_alive)) return;
             if (recv_thread_valid) {
                 th = recv_thread;
                 recv_thread_valid = false;
@@ -2392,7 +2401,7 @@ struct DP4Obj {
                 join_undo.end();
                 pthread_cond_broadcast(&recv_cv);
             }
-            if (!recv_thread_valid && !recv_joining) {
+            if (!recv_thread_valid && !recv_joining && !recv_worker_alive) {
                 recv_active.store(false, std::memory_order_release);
                 if (wake_pipe[0] >= 0) { close(wake_pipe[0]); wake_pipe[0] = -1; }
                 if (wake_pipe[1] >= 0) { close(wake_pipe[1]); wake_pipe[1] = -1; }
@@ -2401,27 +2410,55 @@ struct DP4Obj {
     }
     void close_session_sockets() {
         stop_recv_thread();
+        bool worker_live = false;
+        {
+            tt::ScopedLock rl(recv_mtx);
+            worker_live = recv_worker_alive || recv_joining || recv_thread_valid;
+        }
         {
             tt::ScopedLock sl(send_mtx);
             if (host_fd >= 0) { close(host_fd); host_fd = -1; }
             has_host_conn.store(false, std::memory_order_release);
         }
         tt::ScopedLock l(mtx);
-        for (int fd : peer_fds) if (fd >= 0) close(fd);
-        peer_fds.clear();
+        if (!worker_live) {
+            for (int fd : peer_fds) if (fd >= 0) close(fd);
+            peer_fds.clear();
+        }
         host_addr_be = 0;
         host_port_be = 0;
         host_udp_port_be = 0;
     }
-    ~DP4Obj() {
+    /* Called on COM ref == 0 on a TEB-bearing Windows thread; defers delete until all workers exit. */
+    void shutdown_before_drop() {
         stop_async_enum();
         close_session_sockets();
-        if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
-        if (udp_fd >= 0) { close(udp_fd); udp_fd = -1; }
+        bool worker_live = false;
+        {
+            tt::ScopedLock rl(recv_mtx);
+            worker_live = recv_worker_alive || recv_joining || recv_thread_valid;
+        }
+        if (!worker_live) {
+            tt::ScopedLock l(mtx);
+            if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
+            if (udp_fd >= 0) { close(udp_fd); udp_fd = -1; }
+        }
         if (wsa_started) {
+            wsa_started = false;
             auto wsa_cleanup = (int (WINAPI *)(void))tt_builtin_lookup("ws2_32", "WSACleanup");
             if (wsa_cleanup) wsa_cleanup();
         }
+        drop_life_ref();
+    }
+    /* Runs only when life_refs == 0 (all host worker pthreads have exited); strictly host-only. */
+    ~DP4Obj() {
+        if (wake_pipe[0] >= 0) { close(wake_pipe[0]); wake_pipe[0] = -1; }
+        if (wake_pipe[1] >= 0) { close(wake_pipe[1]); wake_pipe[1] = -1; }
+        if (host_fd >= 0) { close(host_fd); host_fd = -1; }
+        for (int fd : peer_fds) if (fd >= 0) close(fd);
+        peer_fds.clear();
+        if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
+        if (udp_fd >= 0) { close(udp_fd); udp_fd = -1; }
         pthread_cond_destroy(&id_cv);
         pthread_mutex_destroy(&id_mtx);
         pthread_cond_destroy(&recv_cv);
@@ -2460,7 +2497,7 @@ static HRESULT WINAPI dp4_QI(DP4Obj *self, const GUID *riid, void **ppv)
     return E_NOINTERFACE;
 }
 static ULONG WINAPI dp4_AddRef(DP4Obj *self) { return (ULONG)self->ref.fetch_add(1, std::memory_order_relaxed) + 1; }
-static ULONG WINAPI dp4_Release(DP4Obj *self) { LONG r = self->ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) delete self; return (ULONG)r; }
+static ULONG WINAPI dp4_Release(DP4Obj *self) { LONG r = self->ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) self->shutdown_before_drop(); return (ULONG)r; }
 static bool dp4_send_host(DP4Obj *s, const void *buf, size_t len);
 static void dp4_signal_events(const std::vector<HANDLE> &evs)
 {
@@ -3200,18 +3237,25 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         delete a;
         struct sockaddr_in laddr{};
         int lsock = dp4_open_enum_listener(&laddr);
-        if (lsock < 0) { s->enum_running.store(false, std::memory_order_release); return nullptr; }
-        std::vector<uint8_t> pkt = dp4_build_enum_req_pkt(laddr.sin_port, app_guid, pw_copy, flags);
-        int64_t end_ms = dp_now_ms() + 30000;
-        while (!s->enum_stop.load(std::memory_order_acquire) &&
-               !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) &&
-               dp_now_ms() < end_ms) {
-            dp4_send_enum_udp(pkt);
-            std::vector<DP4Obj::CachedSession> batch;
-            dp4_collect_tcp_replies(lsock, (int64_t)period_ms, &s->enum_stop, batch, nullptr, s);
+        if (lsock >= 0) {
+            std::vector<uint8_t> pkt = dp4_build_enum_req_pkt(laddr.sin_port, app_guid, pw_copy, flags);
+            int64_t end_ms = dp_now_ms() + 30000;
+            while (!s->enum_stop.load(std::memory_order_acquire) &&
+                   !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) &&
+                   dp_now_ms() < end_ms) {
+                dp4_send_enum_udp(pkt);
+                std::vector<DP4Obj::CachedSession> batch;
+                dp4_collect_tcp_replies(lsock, (int64_t)period_ms, &s->enum_stop, batch, nullptr, s);
+            }
+            close(lsock);
         }
-        close(lsock);
-        s->enum_running.store(false, std::memory_order_release);
+        {
+            tt::PlainLock el(s->enum_mtx);
+            s->enum_worker_alive = false;
+            s->enum_running.store(false, std::memory_order_release);
+            pthread_cond_broadcast(&s->enum_cv);
+        }
+        s->drop_life_ref();
         return nullptr;
     };
 
@@ -3242,19 +3286,24 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         }
         {
             tt::ScopedLock el(s->enum_mtx);
-            while (s->enum_joining && !tt_process_only_exiter()) tt_cond_wait_look(&s->enum_cv, &s->enum_mtx);
-            if (s->enum_joining) return (HRESULT)0x80004004u /* E_ABORT */;
-            if (!s->enum_running.load(std::memory_order_acquire) && !s->enum_thread_valid) {
+            while ((s->enum_joining || (!s->enum_thread_valid && s->enum_worker_alive)) && !tt_process_only_exiter())
+                tt_cond_wait_look(&s->enum_cv, &s->enum_mtx);
+            if (s->enum_joining || (!s->enum_thread_valid && s->enum_worker_alive)) return (HRESULT)0x80004004u /* E_ABORT */;
+            if (!s->enum_running.load(std::memory_order_acquire) && !s->enum_thread_valid && !s->enum_worker_alive) {
                 s->enum_stop.store(false, std::memory_order_release);
                 DWORD period_ms = (timeout && timeout >= 50 && timeout <= 200) ? timeout : 80;
                 auto *args = new (std::nothrow) AsyncEnumArgs{ s, req_sd.guidApplication, pw_u16, flags, period_ms };
                 if (args) {
+                    s->add_life_ref();
+                    s->enum_worker_alive = true;
                     s->enum_running.store(true, std::memory_order_release);
                     if (pthread_create(&s->enum_thread, nullptr, async_enum_worker, args) == 0) {
                         s->enum_thread_valid = true;
                     } else {
+                        s->enum_worker_alive = false;
                         s->enum_running.store(false, std::memory_order_release);
                         delete args;
+                        s->drop_life_ref();
                     }
                 }
             }
@@ -4087,6 +4136,13 @@ static void *dp4_recv_worker(void *vp)
         peers.resize(out_pi);
     }
     for (int fd : peers) if (fd >= 0) close(fd);
+    {
+        tt::PlainLock rl(s->recv_mtx);
+        s->recv_worker_alive = false;
+        s->recv_active.store(false, std::memory_order_release);
+        pthread_cond_broadcast(&s->recv_cv);
+    }
+    s->drop_life_ref();
     return nullptr;
 }
 
@@ -4347,9 +4403,11 @@ static HRESULT dp4_open_join_wire(DP4Obj *s, const DP4Obj::CachedSession &cs, co
         tt::UnwindUndo join_undo(nullptr, DP4Obj::undo_recv_join, /*at_end=*/true);
         {
             tt::ScopedLock rl(s->recv_mtx);
-            if (s->recv_joining) {
-                while (s->recv_joining && !tt_process_only_exiter()) tt_cond_wait_look(&s->recv_cv, &s->recv_mtx);
-                if (s->recv_joining) return fail_cleanup((HRESULT)0x80004004u /* E_ABORT */);
+            if (s->recv_joining || (!s->recv_thread_valid && s->recv_worker_alive)) {
+                while ((s->recv_joining || (!s->recv_thread_valid && s->recv_worker_alive)) && !tt_process_only_exiter())
+                    tt_cond_wait_look(&s->recv_cv, &s->recv_mtx);
+                if (s->recv_joining || (!s->recv_thread_valid && s->recv_worker_alive))
+                    return fail_cleanup((HRESULT)0x80004004u /* E_ABORT */);
                 continue;
             }
             if (s->recv_thread_valid) {
@@ -4380,12 +4438,16 @@ static HRESULT dp4_open_join_wire(DP4Obj *s, const DP4Obj::CachedSession &cs, co
                     s->wake_pipe[0] = s->wake_pipe[1] = -1;
                 }
                 s->recv_stop.store(false, std::memory_order_release);
+                s->add_life_ref();
+                s->recv_worker_alive = true;
                 if (pthread_create(&s->recv_thread, nullptr, dp4_recv_worker, s) == 0) {
                     s->recv_thread_valid = true;
                     s->recv_active.store(true, std::memory_order_release);
                 } else {
+                    s->recv_worker_alive = false;
                     if (s->wake_pipe[0] >= 0) { close(s->wake_pipe[0]); s->wake_pipe[0] = -1; }
                     if (s->wake_pipe[1] >= 0) { close(s->wake_pipe[1]); s->wake_pipe[1] = -1; }
+                    s->drop_life_ref();
                 }
                 break;
             }

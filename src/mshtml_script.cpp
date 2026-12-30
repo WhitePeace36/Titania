@@ -556,7 +556,13 @@ class ScriptHostImpl final : public IScriptHost {
         {
             IDispatch *d = disp; disp = nullptr;
             IDispatchEx_s *dx = dispex; dispex = nullptr;
-            tt::UnwindUndo d_u(d, [](void *x) { auto *p = static_cast<IDispatch *>(x); safe_release_com(p); });
+            if (tt_unwind_ending) return;
+            tt::UnwindUndo d_u(d, [](void *x) {
+                if (!tt_unwind_ending) {
+                    auto *p = static_cast<IDispatch *>(x);
+                    safe_release_com(p);
+                }
+            });
             safe_release_com(dx);
             d_u.end();
             safe_release_com(d);
@@ -565,7 +571,7 @@ class ScriptHostImpl final : public IScriptHost {
 
     struct EngineEntry {
         GUID clsid{};
-        /* Immutable once published into engines_; released only in ~EngineEntry() off-lock
+        /* Immutable once published into engines_; released only via EngineEntry::destroy() off-lock
          * after all concurrent callers drop their shared_ptr<EngineEntry>. */
         MshtmlActiveScriptSite *site = nullptr;
         IActiveScript_s *as = nullptr;
@@ -578,20 +584,30 @@ class ScriptHostImpl final : public IScriptHost {
         bool abbrev_true = false;                /* accessed via __atomic */
         bool closed_called = false;              /* accessed via __atomic */
 
-        ~EngineEntry()
+        static void destroy(void *p)
         {
-            if (site) site->detach();
-            disp_box.reset();
-            safe_release_com(gc);
-            safe_release_com(prop);
-            safe_release_com(parse_proc);
-            safe_release_com(parse);
-            safe_release_com(as);
-            if (site) {
-                site->Release();
-                site = nullptr;
+            auto *self = static_cast<EngineEntry *>(p);
+            if (!self || tt_unwind_ending) return;
+            {
+                tt::UnwindUndo rearm(self, destroy);
+                if (self->site) self->site->detach();
+                if (self->disp_box) {
+                    std::shared_ptr<ScriptDispBox> db = std::move(self->disp_box);
+                    db.reset();
+                }
+                if (auto *x = self->gc) { self->gc = nullptr; safe_release_com(x); }
+                if (auto *x = self->prop) { self->prop = nullptr; safe_release_com(x); }
+                if (auto *x = self->parse_proc) { self->parse_proc = nullptr; safe_release_com(x); }
+                if (auto *x = self->parse) { self->parse = nullptr; safe_release_com(x); }
+                if (auto *x = self->as) { self->as = nullptr; safe_release_com(x); }
+                if (auto *x = self->site) { self->site = nullptr; x->Release(); }
+                rearm.end();
             }
+            delete self;
         }
+    };
+    struct EngineEntryDeleter {
+        void operator()(EngineEntry *p) const { EngineEntry::destroy(p); }
     };
 
     struct MappedDisp {
@@ -661,7 +677,8 @@ class ScriptHostImpl final : public IScriptHost {
             return (hr < 0) ? hr : E_FAIL;
         }
 
-        auto *eh = new (std::nothrow) std::shared_ptr<EngineEntry>(tt::try_make_shared<EngineEntry>());
+        auto *eh = new (std::nothrow) std::shared_ptr<EngineEntry>(
+            tt::try_wrap_shared<EngineEntry>(new (std::nothrow) EngineEntry(), EngineEntryDeleter{}));
         if (!eh || !*eh) {
             delete eh;
             safe_release_com(as);

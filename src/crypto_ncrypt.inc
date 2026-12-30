@@ -1082,32 +1082,41 @@ namespace {
 struct nc_buffer { DWORD cbBuffer, BufferType; void *pvBuffer; };
 struct nc_buffer_desc { DWORD ulVersion, cBuffers; nc_buffer *pBuffers; };
 constexpr DWORD NCB_PKCS_ALG_OID = 41, NCB_PKCS_ALG_PARAM = 42, NCB_PKCS_KEY_NAME = 45, NCB_PKCS_SECRET = 46, NCB_ECC_CURVE_NAME = 60;
-bool nc_params_readable(const nc_buffer_desc *d)
+bool nc_params_readable(const nc_buffer_desc *d, std::vector<nc_buffer> *snap = nullptr)
 {
+    if (snap) snap->clear();
     if (!d) return true;
-    if (!tt_mem_readable(d, sizeof *d)) return false;
-    if (!d->cBuffers) return true;
-    if (!d->pBuffers) return false;
+    nc_buffer_desc hd{};
+    if (!tt_peek_copy(&hd, d, sizeof(hd))) return false;
+    if (!hd.cBuffers) return true;
+    if (!hd.pBuffers) return false;
     size_t pbytes = 0;
-    if (!tt::checked_mul((size_t)d->cBuffers, sizeof(nc_buffer), &pbytes) ||
-        !tt_mem_readable(d->pBuffers, pbytes)) return false;
-    for (DWORD i = 0; i < d->cBuffers; i++) {
+    if (!tt::checked_mul((size_t)hd.cBuffers, sizeof(nc_buffer), &pbytes) ||
+        !tt_mem_readable(hd.pBuffers, pbytes)) return false;
+    if (snap && !tt::try_vec_grow(*snap, hd.cBuffers)) return false;
+    for (DWORD i = 0; i < hd.cBuffers; i++) {
         nc_buffer b{};
-        if (!tt_peek_copy(&b, d->pBuffers + i, sizeof(b))) return false;
+        if (!tt_peek_copy(&b, hd.pBuffers + i, sizeof(b))) return false;
         if (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer))) return false;
+        if (snap) snap->push_back(b);
     }
     return true;
 }
-const nc_buffer *param_find(const nc_buffer_desc *d, DWORD type)
+const nc_buffer *param_find(const std::vector<nc_buffer> &snap, DWORD type)
 {
-    if (!d || !d->pBuffers) return nullptr;
-    for (DWORD i = 0; i < d->cBuffers; i++) if (d->pBuffers[i].BufferType == type) return &d->pBuffers[i];
+    for (const auto &b : snap) if (b.BufferType == type) return &b;
     return nullptr;
 }
 std::string param_wstr(const nc_buffer *b)
 {
     if (!b || !b->pvBuffer || b->cbBuffer < 2) return "";
-    std::vector<WCHAR> w = wvalue((const BYTE *)b->pvBuffer, b->cbBuffer);
+    size_t nw = b->cbBuffer / 2;
+    std::vector<WCHAR> w;
+    if (!tt::try_vec_grow(w, nw + 1)) return "";
+    w.resize(nw);
+    if (!tt_peek_copy(w.data(), b->pvBuffer, nw * 2)) return "";
+    while (!w.empty() && !w.back()) w.pop_back();
+    w.push_back(0);
     return cr::w2u(w.data());
 }
 /* the BCRYPT_* blob's algorithm, from its magic */
@@ -1148,18 +1157,25 @@ bool utf8_secret(const nc_buffer *b, std::string &s)
 {
     s.clear();
     if (!b || !b->pvBuffer || b->cbBuffer < 2) return true;
-    const BYTE *p = (const BYTE *)b->pvBuffer;
     size_t n = b->cbBuffer / 2;
+    std::vector<WCHAR> raw;
+    if (!tt::try_vec_grow(raw, n)) return false;
+    raw.resize(n);
+    struct CleanseRaw {
+        std::vector<WCHAR> &v;
+        ~CleanseRaw() { if (!v.empty()) OPENSSL_cleanse(v.data(), v.size() * sizeof(WCHAR)); }
+    } cleanse_raw{ raw };
+    if (!tt_peek_copy(raw.data(), b->pvBuffer, n * 2)) return false;
     size_t cap = 0;
     if (!tt::checked_mul(n, (size_t)3u, &cap) || !tt::checked_add(cap, (size_t)1u, &cap) ||
         !tt::can_alloc_hw(cap) || !tt::try_str_reserve(s, cap))
         return false;   /* at most 3 bytes per UTF-16 unit: no reallocation leaves a copy behind */
     for (size_t i = 0; i < n; i++) {
-        WCHAR c; memcpy(&c, p + 2 * i, 2);
+        WCHAR c = raw[i];
         if (!c) break;
         uint32_t u = c;
         if (c >= 0xD800 && c < 0xDC00 && i + 1 < n) {
-            WCHAR d; memcpy(&d, p + 2 * i + 2, 2);
+            WCHAR d = raw[i + 1];
             if (d >= 0xDC00 && d < 0xE000) { u = 0x10000 + ((uint32_t)(c - 0xD800) << 10) + (d - 0xDC00); i++; }
             else u = 0xFFFD;
         } else if (c >= 0xD800 && c < 0xE000) u = 0xFFFD;   /* unpaired surrogate, as WideCharToMultiByte(CP_UTF8) */
@@ -1463,7 +1479,8 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
     type = type_buf;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY | NCRYPT_OVERWRITE | NCRYPT_DO_NOT_FINALIZE | NCRYPT_NO_KEY_VALIDATION | 0x1 /* legacy */)) return NTE_BAD_FLAGS__;
     if (!data || !n || !tt_mem_readable(data, n)) return NTE_INVALID_PARAMETER__;
-    if (!nc_params_readable(params)) return NTE_INVALID_PARAMETER__;
+    std::vector<nc_buffer> psnap;
+    if (!nc_params_readable(params, &psnap)) return NTE_INVALID_PARAMETER__;
     if (p->is_pcp) {
         ULONG_PTR z = 0; tt_poke_copy(out, &z, sizeof z);
         tt::KeepErrno keep_errno;
@@ -1499,7 +1516,7 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
     std::string alg;
     if (wieq(type, "PKCS8_PRIVATEKEY")) {
         const unsigned char *q = data;
-        const nc_buffer *sec = param_find(params, NCB_PKCS_SECRET);
+        const nc_buffer *sec = param_find(psnap, NCB_PKCS_SECRET);
         PKCS8_PRIV_KEY_INFO *p8 = nullptr;
         if (sec) {   /* EncryptedPrivateKeyInfo with the password in the parameters */
             X509_SIG *es = d2i_X509_SIG(NULL, &q, (long)n);
@@ -1550,10 +1567,18 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         }
         cng_alg ca; asym_alg_init(&ca, a);
         if (ca.d->asym == AK_ECDH || ca.d->asym == AK_ECDSA) {
-            if (const nc_buffer *cn = param_find(params, NCB_ECC_CURVE_NAME)) {   /* generic ECC blob: the curve from the parameters */
-                if (!cn->pvBuffer || ca.d->curve || (!cn->cbBuffer && !tt_safe_cwcsnlen((const WCHAR *)cn->pvBuffer, 256, nullptr)))
+            if (const nc_buffer *cn = param_find(psnap, NCB_ECC_CURVE_NAME)) {   /* generic ECC blob: the curve from the parameters */
+                if (!cn->pvBuffer || ca.d->curve) return NTE_INVALID_PARAMETER__;
+                size_t clen = 0;
+                if (!cn->cbBuffer && !tt_safe_cwcsnlen((const WCHAR *)cn->pvBuffer, 256, &clen))
                     return NTE_INVALID_PARAMETER__;
-                int c = curve_by_win((const WCHAR *)cn->pvBuffer, cn->cbBuffer);
+                size_t cbytes = cn->cbBuffer ? cn->cbBuffer : (clen + 1) * sizeof(WCHAR);
+                std::vector<WCHAR> cbuf;
+                size_t cw = (cbytes + 1) / 2;
+                if (!tt::try_vec_grow(cbuf, cw + 1)) return NTE_NO_MEMORY__;
+                cbuf.resize(cw + 1, 0);
+                if (!tt_peek_copy(cbuf.data(), cn->pvBuffer, cbytes)) return NTE_INVALID_PARAMETER__;
+                int c = curve_by_win(cbuf.data(), cn->cbBuffer ? cn->cbBuffer : (DWORD)(clen * sizeof(WCHAR)));
                 if (c < 0) return NTE_NOT_SUPPORTED__;
                 ca.curve.store(c + 1);
             }
@@ -1576,7 +1601,7 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
     k->k = akey_of(pk, alg);
     EVP_PKEY_free(pk);
     if (!k->k) { nc_put(k); return NTE_NO_MEMORY__; }
-    k->name = param_wstr(param_find(params, NCB_PKCS_KEY_NAME));
+    k->name = param_wstr(param_find(psnap, NCB_PKCS_KEY_NAME));
     if (!k->name.empty()) {
         if (!(flags & NCRYPT_OVERWRITE) && nc_exists(k->name, k->machine)) { nc_put(k); return NTE_EXISTS___; }
         if (k->finalized && !nc_persist(k)) { nc_put(k); return NTE_PERM___; }
@@ -1600,7 +1625,8 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
     if (out && cb && !tt_mem_writable(out, cb)) return NTE_INVALID_PARAMETER__;
     if (flags & ~(NCRYPT_SILENT | 0x800 /* NCRYPT_EXPORT_LEGACY_FLAG */)) return NTE_BAD_FLAGS__;
     if (!k->finalized) return NTE_BAD_KEY_STATE___;
-    if (!nc_params_readable(params)) return NTE_INVALID_PARAMETER__;
+    std::vector<nc_buffer> psnap;
+    if (!nc_params_readable(params, &psnap)) return NTE_INVALID_PARAMETER__;
     if (expkey) {
         nc_ref<nc_key> ek(as_nckey(expkey));
         ref<cng_key> sk(ek ? nullptr : key_get((void *)expkey));
@@ -1609,7 +1635,7 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
     }
     cng_akey *a = k->k;
     bool pkcs8 = wieq(type, "PKCS8_PRIVATEKEY");
-    const nc_buffer *sec = pkcs8 ? param_find(params, NCB_PKCS_SECRET) : nullptr;
+    const nc_buffer *sec = pkcs8 ? param_find(psnap, NCB_PKCS_SECRET) : nullptr;
     if (LONG r = export_allowed(k.get(), type, sec != nullptr || expkey != 0)) return r;
     std::vector<BYTE> b;
     if (pkcs8 && a->pk && EVP_PKEY_get_base_id(a->pk) == EVP_PKEY_X25519) return NTE_NOT_SUPPORTED__;   /* see the import: no PKCS#8 form */
@@ -1623,23 +1649,30 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
              * parameters as a DER PBEParameter, so .NET's ExportEncryptedPkcs8PrivateKey failed). The KSP
              * encrypts with the PKCS#12 3DES schemes. */
             int nid = NID_pbe_WithSHA1And3_Key_TripleDES_CBC;
-            if (const nc_buffer *ob = param_find(params, NCB_PKCS_ALG_OID)) {
+            if (const nc_buffer *ob = param_find(psnap, NCB_PKCS_ALG_OID)) {
                 if (!ob->pvBuffer || !ob->cbBuffer || ob->cbBuffer > 128) { PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__; }
-                std::string oid((const char *)ob->pvBuffer, strnlen((const char *)ob->pvBuffer, ob->cbBuffer));
+                char oid_buf[129];
+                if (!tt_peek_copy(oid_buf, ob->pvBuffer, ob->cbBuffer)) { PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__; }
+                oid_buf[ob->cbBuffer] = 0;
+                std::string oid(oid_buf, strnlen(oid_buf, ob->cbBuffer));
                 ASN1_OBJECT *o = oid.empty() || oid.find_first_not_of("0123456789.") != std::string::npos ? nullptr : OBJ_txt2obj(oid.c_str(), 1);
                 nid = o ? OBJ_obj2nid(o) : NID_undef;
                 ASN1_OBJECT_free(o); ERR_clear_error();
                 if (nid != NID_pbe_WithSHA1And3_Key_TripleDES_CBC && nid != NID_pbe_WithSHA1And2_Key_TripleDES_CBC) { PKCS8_PRIV_KEY_INFO_free(p8); return NTE_NOT_SUPPORTED__; }
             }
             std::vector<unsigned char> salt(8); int iter = 2048;
-            if (const nc_buffer *prm = param_find(params, NCB_PKCS_ALG_PARAM)) {
+            if (const nc_buffer *prm = param_find(psnap, NCB_PKCS_ALG_PARAM)) {
                 struct { int iIterations; ULONG cbSalt; } pp;
-                if (!prm->pvBuffer || prm->cbBuffer < sizeof pp) { PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__; }
-                memcpy(&pp, prm->pvBuffer, sizeof pp);
+                if (!prm->pvBuffer || prm->cbBuffer < sizeof pp || !tt_peek_copy(&pp, prm->pvBuffer, sizeof pp)) {
+                    PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__;
+                }
                 if (pp.iIterations <= 0 || !pp.cbSalt || pp.cbSalt > 64 || prm->cbBuffer - sizeof pp < pp.cbSalt) {
                     PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__;
                 }
-                salt.assign((const BYTE *)prm->pvBuffer + sizeof pp, (const BYTE *)prm->pvBuffer + sizeof pp + pp.cbSalt);
+                salt.resize(pp.cbSalt);
+                if (!tt_peek_copy(salt.data(), (const BYTE *)prm->pvBuffer + sizeof pp, pp.cbSalt)) {
+                    PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__;
+                }
                 iter = pp.iIterations;
             } else RAND_bytes(salt.data(), (int)salt.size());
             std::string pw;

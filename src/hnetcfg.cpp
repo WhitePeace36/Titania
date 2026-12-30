@@ -620,6 +620,16 @@ bool plain_value_variant(const VARIANT &v)
     return true;
 }
 
+static void drop_owned_variant(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    auto *o = static_cast<OwnedVariant *>(p);
+    VARIANT v = o->v;
+    tt_VariantInit(&o->v);
+    delete o;
+    tt_VariantClear(&v);
+}
+
 /* Deep-copies a VARIANT the program passed (by value or VT_BYREF, which is dereferenced so no pointer into the
  * caller's storage is kept) into an immutable stored value. Values that are not plain (interface pointers,
  * records, nested references) are refused with E_INVALIDARG. Never call with a lock held: dereferencing and
@@ -628,7 +638,7 @@ HRESULT capture_value_variant(const VARIANT &src, SharedVariant &out)
 {
     OwnedVariant *ov = new (std::nothrow) OwnedVariant();
     if (!ov) return E_OUTOFMEMORY;
-    tt::UnwindUndo ov_undo(ov, [](void *p) { delete static_cast<OwnedVariant *>(p); });
+    tt::UnwindUndo ov_undo(ov, drop_owned_variant);
     HRESULT hr;
     if (src.vt & VT_BYREF) {
         if (!src.byref) { ov_undo.end(); delete ov; return E_INVALIDARG; }
@@ -636,9 +646,9 @@ HRESULT capture_value_variant(const VARIANT &src, SharedVariant &out)
     } else {
         hr = tt_VariantCopy(&ov->v, &src);
     }
-    if (hr < 0) { ov_undo.end(); delete ov; return hr; }
-    if (!plain_value_variant(ov->v)) { ov_undo.end(); delete ov; return E_INVALIDARG; }
-    if (ov->v.vt == VT_EMPTY) { ov_undo.end(); delete ov; out.reset(); return S_OK; }
+    if (hr < 0) { ov_undo.end(); drop_owned_variant(ov); return hr; }
+    if (!plain_value_variant(ov->v)) { ov_undo.end(); drop_owned_variant(ov); return E_INVALIDARG; }
+    if (ov->v.vt == VT_EMPTY) { ov_undo.end(); drop_owned_variant(ov); out.reset(); return S_OK; }
     ov_undo.end();
     out.reset(ov);
     return S_OK;
@@ -650,12 +660,12 @@ HRESULT variant_out(const SharedVariant &sv, VARIANT *dst)
     if (!tt_probe_write_obj(dst)) return E_POINTER;
     OwnedVariant *tmp = new (std::nothrow) OwnedVariant();
     if (!tmp) return E_OUTOFMEMORY;
-    tt::UnwindUndo tmp_undo(tmp, [](void *p) { delete static_cast<OwnedVariant *>(p); });
+    tt::UnwindUndo tmp_undo(tmp, drop_owned_variant);
     if (sv) {
         HRESULT hr = tt_VariantCopy(&tmp->v, &sv->v);
         if (hr < 0) {
             tmp_undo.end();
-            delete tmp;
+            drop_owned_variant(tmp);
             VARIANT empty;
             tt_VariantInit(&empty);
             tt_poke_copy(dst, &empty, sizeof empty);
@@ -664,7 +674,7 @@ HRESULT variant_out(const SharedVariant &sv, VARIANT *dst)
     }
     if (!tt_poke_copy(dst, &tmp->v, sizeof tmp->v)) {
         tmp_undo.end();
-        delete tmp;
+        drop_owned_variant(tmp);
         return E_POINTER;
     }
     tt_VariantInit(&tmp->v);

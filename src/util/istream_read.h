@@ -17,17 +17,15 @@
 static inline HRESULT tt_istream_read_all(void *stm, tt::TryBuf &out, uint64_t max_bytes = ~0ull, bool append = false)
 {
     if (!append) out.reset();
-    if (!stm || !tt_probe_com_slots(stm, { 3 })) {
+    void *fn_ptr = nullptr;
+    if (!stm || !tt_peek_com_slot(stm, 3, &fn_ptr)) {
         if (append) out.reset();
         return E_POINTER;
     }
     if (max_bytes == 0) return S_OK;
 
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, stm, sizeof(void *));
     using read_fn_t = HRESULT (WINAPI *)(void *, void *, ULONG, ULONG *);
-    read_fn_t read_fn = nullptr;
-    memcpy(&read_fn, static_cast<const uint8_t *>(vtbl) + 3 * sizeof(void *), sizeof(void *));
+    auto read_fn = reinterpret_cast<read_fn_t>(fn_ptr);
 
     tt::Box<tt::TryBuf> acc;
     if (!acc) {
@@ -73,14 +71,12 @@ static inline HRESULT tt_istream_read_all(void *stm, tt::TryBuf &out, uint64_t m
 
 static inline HRESULT tt_istream_write_all(void *stm, const void *data, size_t len, uint64_t *written_total = nullptr)
 {
-    if (!stm || !tt_probe_com_slots(stm, { 4 })) return E_POINTER;
+    void *fn_ptr = nullptr;
+    if (!stm || !tt_peek_com_slot(stm, 4, &fn_ptr)) return E_POINTER;
     if (len == 0) return S_OK;
 
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, stm, sizeof(void *));
     using write_fn_t = HRESULT (WINAPI *)(void *, const void *, ULONG, ULONG *);
-    write_fn_t write_fn = nullptr;
-    memcpy(&write_fn, static_cast<const uint8_t *>(vtbl) + 4 * sizeof(void *), sizeof(void *));
+    auto write_fn = reinterpret_cast<write_fn_t>(fn_ptr);
 
     constexpr size_t kChunk = 16384u;
     struct WriteStage {
@@ -126,13 +122,11 @@ static inline HRESULT tt_istream_read_exact(void *stm, void *dst, size_t len, si
                                             bool check_iunk = false, bool allow_partial_loop = true)
 {
     if (got_out) *got_out = 0;
-    if (!stm || !tt_probe_com_slots(stm, { 3 }, check_iunk)) return E_POINTER;
+    void *fn_ptr = nullptr;
+    if (!stm || !tt_peek_com_slot(stm, 3, &fn_ptr, check_iunk)) return E_POINTER;
 
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, stm, sizeof(void *));
     using read_fn_t = HRESULT (WINAPI *)(void *, void *, ULONG, ULONG *);
-    read_fn_t read_fn = nullptr;
-    memcpy(&read_fn, static_cast<const uint8_t *>(vtbl) + 3 * sizeof(void *), sizeof(void *));
+    auto read_fn = reinterpret_cast<read_fn_t>(fn_ptr);
 
     constexpr size_t kChunk = 16384u;
     struct ReadStage {
@@ -195,13 +189,11 @@ static inline HRESULT tt_istream_write_exact(void *stm, const void *src, size_t 
                                              bool check_iunk = false)
 {
     if (put_out) *put_out = 0;
-    if (!stm || !tt_probe_com_slots(stm, { 4 }, check_iunk)) return E_POINTER;
+    void *fn_ptr = nullptr;
+    if (!stm || !tt_peek_com_slot(stm, 4, &fn_ptr, check_iunk)) return E_POINTER;
 
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, stm, sizeof(void *));
     using write_fn_t = HRESULT (WINAPI *)(void *, const void *, ULONG, ULONG *);
-    write_fn_t write_fn = nullptr;
-    memcpy(&write_fn, static_cast<const uint8_t *>(vtbl) + 4 * sizeof(void *), sizeof(void *));
+    auto write_fn = reinterpret_cast<write_fn_t>(fn_ptr);
 
     constexpr size_t kChunk = 16384u;
     struct WriteStage {
@@ -260,13 +252,11 @@ static inline HRESULT tt_istream_write_exact(void *stm, const void *src, size_t 
 static inline HRESULT tt_istream_stat(void *stm, void *out, size_t out_sz, DWORD flags = 1 /* STATFLAG_NONAME */,
                                       bool check_iunk = false)
 {
-    if (!stm || !out || !out_sz || !tt_probe_com_slots(stm, { 12 }, check_iunk)) return E_POINTER;
+    void *fn_ptr = nullptr;
+    if (!stm || !out || !out_sz || !tt_peek_com_slot(stm, 12, &fn_ptr, check_iunk)) return E_POINTER;
 
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, stm, sizeof(void *));
     using stat_fn_t = HRESULT (WINAPI *)(void *, void *, DWORD);
-    stat_fn_t stat_fn = nullptr;
-    memcpy(&stat_fn, static_cast<const uint8_t *>(vtbl) + 12 * sizeof(void *), sizeof(void *));
+    auto stat_fn = reinterpret_cast<stat_fn_t>(fn_ptr);
 
     void *st = tt_heap_alloc(out_sz, true);
     if (!st) return E_OUTOFMEMORY;
@@ -285,13 +275,11 @@ static inline HRESULT tt_istream_stat(void *stm, void *out, size_t out_sz, DWORD
 static inline HRESULT tt_istream_seek(void *stm, int64_t off, DWORD origin, uint64_t *newpos_out = nullptr,
                                       bool check_iunk = false)
 {
-    if (!stm || !tt_probe_com_slots(stm, { 5 }, check_iunk)) return E_POINTER;
+    void *fn_ptr = nullptr;
+    if (!stm || !tt_peek_com_slot(stm, 5, &fn_ptr, check_iunk)) return E_POINTER;
 
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, stm, sizeof(void *));
     using seek_fn_t = HRESULT (WINAPI *)(void *, int64_t, DWORD, uint64_t *);
-    seek_fn_t seek_fn = nullptr;
-    memcpy(&seek_fn, static_cast<const uint8_t *>(vtbl) + 5 * sizeof(void *), sizeof(void *));
+    auto seek_fn = reinterpret_cast<seek_fn_t>(fn_ptr);
 
     if (!newpos_out) {
         tt::AppCall ac;

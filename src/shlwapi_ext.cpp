@@ -604,7 +604,7 @@ struct VariantBox {
         if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             VARIANT v = val;
             delete this;
-            tt_VariantClear(&v);
+            if (!tt_unwind_ending) tt_VariantClear(&v);
         }
     }
 };
@@ -840,11 +840,13 @@ struct PropertyBag final : IPropertyBag_ {
         }
         VariantBox *nb = new (std::nothrow) VariantBox();
         if (!nb) return E_OUTOFMEMORY;
-        tt::UnwindUndo nb_undo(nb, [](void *p) { delete static_cast<VariantBox *>(p); });
+        tt::UnwindUndo nb_undo(nb, [](void *p) {
+            if (p && !tt_unwind_ending) static_cast<VariantBox *>(p)->release();
+        });
         HRESULT hr = tt_VariantCopy(&nb->val, &in);
         nb_undo.end();
         if (hr < 0) {
-            delete nb;
+            nb->release();
             return hr;
         }
         VariantBox *old = nullptr;

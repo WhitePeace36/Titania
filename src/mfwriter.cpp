@@ -2677,8 +2677,9 @@ static HRESULT create_writer(const WCHAR *url, IMFByteStream_ *bs, IMFMediaSink_
         hr = w->open_file(muxer, *c, bs, own);
     }
     if (hr < 0) return hr;
+    IMFSinkWriter_ *pub = w;
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &pub, sizeof(pub))) return E_POINTER;
     refs.give(w);
-    *out = w;
     return S_OK;
 }
 #else
@@ -2691,7 +2692,8 @@ static HRESULT create_writer(const WCHAR *, IMFByteStream_ *, IMFMediaSink_ *, I
 static WINAPI HRESULT tt_MFCreateSinkWriterFromURL(const WCHAR *url, IMFByteStream_ *bs, IMFAttributes_ *attrs, IMFSinkWriter_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = nullptr;
+    IMFSinkWriter_ *zero = nullptr;
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &zero, sizeof(zero))) return E_POINTER;
     if (!url && !bs) return E_INVALIDARG;
     if (bs && !tt_probe_com_iface(bs, 17, true)) return E_INVALIDARG;
     if (attrs && !tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
@@ -2706,8 +2708,8 @@ static WINAPI HRESULT tt_MFCreateSinkWriterFromURL(const WCHAR *url, IMFByteStre
 static WINAPI HRESULT tt_MFCreateSinkWriterFromMediaSink(IMFMediaSink_ *sink, IMFAttributes_ *attrs, IMFSinkWriter_ **out)
 {
     if (out) {
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        IMFSinkWriter_ *zero = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &zero, sizeof(zero))) return E_POINTER;
     }
     if (!sink || !out) return E_INVALIDARG;
     if (!tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;

@@ -24311,3 +24311,20 @@ src/security_access.cpp               ^test_h51_p1_perf_abi2_1440\b
 src/security.cpp                      ^test_h51_p1_perf_abi2_1440\b
 src/ntdll.cpp                         ^test_h51_p1_perf_abi2_1440\b
 tests/test_h51_p1_perf_abi2_1440.c    ^test_h51_p1_perf_abi2_1440\b
+# test_h51_p0_com1_av2_1440: Bug Hunt 51 P0 H51-COM-01/02/03, H51-UNI-01, H51-AV-02/03
+src/winrt_classes_ext.cpp             ^test_h51_p0_com1_av2_1440\b
+src/dplay.cpp                         ^test_h51_p0_com1_av2_1440\b
+src/mfplat.cpp                        ^test_h51_p0_com1_av2_1440\b
+src/mfwriter.cpp                      ^test_h51_p0_com1_av2_1440\b
+src/mshtml_script.cpp                 ^test_h51_p0_com1_av2_1440\b
+src/hnetcfg.cpp                       ^test_h51_p0_com1_av2_1440\b
+src/uia_patterns.inc                  ^test_h51_p0_com1_av2_1440\b
+src/shlwapi_ext.cpp                   ^test_h51_p0_com1_av2_1440\b
+src/comsvcs.cpp                       ^test_h51_p0_com1_av2_1440\b
+src/gdi_ddi_local_ext.cpp             ^test_h51_p0_com1_av2_1440\b
+src/rpcrt4_ext.cpp                    ^test_h51_p0_com1_av2_1440\b
+src/crypto_ncrypt.inc                 ^test_h51_p0_com1_av2_1440\b
+src/usrmarshal.cpp                    ^test_h51_p0_com1_av2_1440\b
+src/util/com_slots.h                  ^test_h51_p0_com1_av2_1440\b
+src/util/istream_read.h               ^test_h51_p0_com1_av2_1440\b
+tests/test_h51_p0_com1_av2_1440.c     ^test_h51_p0_com1_av2_1440\b

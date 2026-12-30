@@ -801,8 +801,10 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
     HRESULT WINAPI AsynchronousCall(IServiceCall_ *pIServiceCall) override
     {
         if (!pIServiceCall || !tt_probe_com_slots(pIServiceCall, {3}, true)) return E_INVALIDARG;
-        tt::UnwindUndo self_undo(static_cast<IServiceActivity_ *>(this), [](void *p) { static_cast<IServiceActivity_ *>(p)->Release(); });
         AddRef();
+        tt::UnwindUndo self_undo(static_cast<IServiceActivity_ *>(this), [](void *p) {
+            if (p && !tt_unwind_ending) static_cast<IServiceActivity_ *>(p)->Release();
+        });
         auto quwi = COMSVCS_API("kernel32", QueueUserWorkItem, BOOL, DWORD (WINAPI *)(void *), void *, ULONG);
         if (!quwi) { self_undo.end(); Release(); return E_FAIL; }
         auto *item = new (std::nothrow) AsyncWorkItem{ this, pIServiceCall, nullptr, false };
@@ -861,8 +863,10 @@ HRESULT WINAPI MtsActivityTearOff::SynchronousCall(IMTSCall_ *pCall)
 HRESULT WINAPI MtsActivityTearOff::AsyncCall(IMTSCall_ *pCall)
 {
     if (!pCall || !tt_probe_com_slots(pCall, {3}, true)) return E_INVALIDARG;
-    tt::UnwindUndo self_undo(static_cast<IServiceActivity_ *>(parent_), [](void *p) { static_cast<IServiceActivity_ *>(p)->Release(); });
     parent_->AddRef();
+    tt::UnwindUndo self_undo(static_cast<IServiceActivity_ *>(parent_), [](void *p) {
+        if (p && !tt_unwind_ending) static_cast<IServiceActivity_ *>(p)->Release();
+    });
     auto quwi = COMSVCS_API("kernel32", QueueUserWorkItem, BOOL, DWORD (WINAPI *)(void *), void *, ULONG);
     if (!quwi) { self_undo.end(); parent_->Release(); return E_FAIL; }
     auto *item = new (std::nothrow) AsyncWorkItem{ parent_, nullptr, pCall, false };

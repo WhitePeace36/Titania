@@ -1664,7 +1664,8 @@ static HRESULT wrap_pattern_provider(int pid, IUnknown *prov_pat, bool is_v8, IU
 
 /* ---- Proxy Factory Entry & Mapping ---- */
 
-class ComProxyFactoryEntry final : public tt::Com<ComProxyFactoryEntry, IUIAutomationProxyFactoryEntry_> {
+class ComProxyFactoryEntry final : public IUIAutomationProxyFactoryEntry_ {
+    LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     IUIAutomationProxyFactory_ *factory_ = nullptr;
     std::u16string class_name_;
@@ -1691,25 +1692,46 @@ class ComProxyFactoryEntry final : public tt::Com<ComProxyFactoryEntry, IUIAutom
         free(tmp);
         return ok;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(ComProxyFactoryEntry *self)
+    {
+        IUIAutomationProxyFactory_ *f = self->factory_;
+        self->factory_ = nullptr;
+        delete self;
+        if (!tt_unwind_ending) tt::com_release_safe(f);
+    }
 public:
     explicit ComProxyFactoryEntry(IUIAutomationProxyFactory_ *f) : factory_(nullptr)
     {
         if (f) {
-            tt::UnwindUndo self_u(this, [](void *p) { delete static_cast<ComProxyFactoryEntry *>(p); });
+            tt::UnwindUndo self_u(this, [](void *p) {
+                if (p && !tt_unwind_ending) delete static_cast<ComProxyFactoryEntry *>(p);
+            });
             if (tt::com_addref_safe(f)) factory_ = f;
             self_u.end();
         }
     }
     ~ComProxyFactoryEntry()
     {
-        tt::com_release_safe(factory_);
         pthread_mutex_destroy(&mu_);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_cold(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        HRESULT hr = qi(iid, out, { &IID_IUIAutomationProxyFactoryEntry_ });
-        return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g;
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IUIAutomationProxyFactoryEntry_) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IUIAutomationProxyFactoryEntry_ *>(this),
+                                         static_cast<IUIAutomationProxyFactoryEntry_ *>(this));
+        }
+        return tt_com_qi_ftm(this, iid, out);
     }
     HRESULT WINAPI get_ProxyFactory(IUIAutomationProxyFactory_ **out) override
     {
