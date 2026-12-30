@@ -3976,20 +3976,24 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
         return FWP_E_INVALID_WEIGHT_;
     }
 
-    /* Deep copy conditions after probing the full guest array and checking allocation overflow/OOM. */
+    /* Snapshot the entire condition array once via tt_probe_peek_copy before parsing. */
     if (filter->numFilterConditions > 0) {
         size_t cbytes = 0, rbytes = 0;
         if (__builtin_mul_overflow((size_t)filter->numFilterConditions, sizeof(FWPM_FILTER_CONDITION0_W), &cbytes))
             return FWP_E_INVALID_PARAMETER_;
         if (!tt_mem_readable(filter->filterCondition, cbytes)) return FWP_E_INVALID_PARAMETER_;
+        std::vector<FWPM_FILTER_CONDITION0_W> cond_snap;
+        if (!tt::try_vec_grow(cond_snap, filter->numFilterConditions))
+            return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+        cond_snap.resize(filter->numFilterConditions);
+        if (!tt_probe_peek_copy(cond_snap.data(), filter->filterCondition, cbytes))
+            return FWP_E_INVALID_PARAMETER_;
         if (__builtin_mul_overflow((size_t)filter->numFilterConditions, sizeof(ConditionRec), &rbytes) ||
             !tt::try_alloc_probe(rbytes))
             return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         size_t payload = rec.provider_data.size();
         rec.conditions.reserve(filter->numFilterConditions);
-        for (UINT32 i = 0; i < filter->numFilterConditions; i++) {
-            FWPM_FILTER_CONDITION0_W fc{};
-            if (DWORD e = probe_read_struct(&filter->filterCondition[i], fc)) return e;
+        for (const FWPM_FILTER_CONDITION0_W &fc : cond_snap) {
             ConditionRec cr;
             cr.field_key = fc.fieldKey;
             cr.match_type = fc.matchType;

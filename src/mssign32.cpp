@@ -745,26 +745,55 @@ bool finalize_safe_attrs(SafeAttrSet &s)
     return true;
 }
 
-bool probe_cert_context(const CERT_CONTEXT *c)
+struct SafeCertSnap {
+    CERT_CONTEXT ctx{};
+    CERT_INFO ci{};
+    tt::TryBuf der, issuer, serial, spki_params, spki_pub;
+    std::string spki_oid;
+};
+
+bool snapshot_cert_context(const CERT_CONTEXT *c, SafeCertSnap &out)
 {
-    if (!c || !tt_mem_readable(c, sizeof *c)) return false;
-    if (c->cbCertEncoded == 0 ||
-        !c->pbCertEncoded || !tt_mem_readable(c->pbCertEncoded, c->cbCertEncoded))
+    if (!c || !tt_peek_copy(&out.ctx, c, sizeof out.ctx)) return false;
+    if (out.ctx.cbCertEncoded == 0 || !out.ctx.pbCertEncoded ||
+        !out.der.resize(out.ctx.cbCertEncoded) ||
+        !tt_probe_peek_copy(out.der.bytes(), out.ctx.pbCertEncoded, out.ctx.cbCertEncoded))
         return false;
-    if (!c->pCertInfo || !tt_mem_readable(c->pCertInfo, sizeof(CERT_INFO))) return false;
-    const CERT_INFO *ci = c->pCertInfo;
-    if (ci->Issuer.cbData && (!ci->Issuer.pbData || !tt_mem_readable(ci->Issuer.pbData, ci->Issuer.cbData)))
-        return false;
-    if (ci->SerialNumber.cbData && (!ci->SerialNumber.pbData || !tt_mem_readable(ci->SerialNumber.pbData, ci->SerialNumber.cbData)))
-        return false;
-    const ALGID &spki_alg = ci->SubjectPublicKeyInfo.Algorithm;
-    if (spki_alg.pszObjId) {
-        size_t oid_len = 0;
-        if (!tt_safe_cstrnlen(spki_alg.pszObjId, SIZE_MAX, &oid_len))
+    out.ctx.pbCertEncoded = out.der.bytes();
+    if (!out.ctx.pCertInfo || !tt_peek_copy(&out.ci, out.ctx.pCertInfo, sizeof out.ci)) return false;
+    if (out.ci.Issuer.cbData) {
+        if (!out.ci.Issuer.pbData || !out.issuer.resize(out.ci.Issuer.cbData) ||
+            !tt_probe_peek_copy(out.issuer.bytes(), out.ci.Issuer.pbData, out.ci.Issuer.cbData))
             return false;
+        out.ci.Issuer.pbData = out.issuer.bytes();
     }
-    if (spki_alg.Parameters.cbData && (!spki_alg.Parameters.pbData || !tt_mem_readable(spki_alg.Parameters.pbData, spki_alg.Parameters.cbData)))
-        return false;
+    if (out.ci.SerialNumber.cbData) {
+        if (!out.ci.SerialNumber.pbData || !out.serial.resize(out.ci.SerialNumber.cbData) ||
+            !tt_probe_peek_copy(out.serial.bytes(), out.ci.SerialNumber.pbData, out.ci.SerialNumber.cbData))
+            return false;
+        out.ci.SerialNumber.pbData = out.serial.bytes();
+    }
+    ALGID &spki_alg = out.ci.SubjectPublicKeyInfo.Algorithm;
+    if (spki_alg.pszObjId) {
+        if (!tt_peek_guest_astr(spki_alg.pszObjId, out.spki_oid))
+            return false;
+        spki_alg.pszObjId = const_cast<char *>(out.spki_oid.c_str());
+    }
+    if (spki_alg.Parameters.cbData) {
+        if (!spki_alg.Parameters.pbData || !out.spki_params.resize(spki_alg.Parameters.cbData) ||
+            !tt_probe_peek_copy(out.spki_params.bytes(), spki_alg.Parameters.pbData, spki_alg.Parameters.cbData))
+            return false;
+        spki_alg.Parameters.pbData = out.spki_params.bytes();
+    }
+    if (out.ci.SubjectPublicKeyInfo.PublicKey.cbData) {
+        if (!out.ci.SubjectPublicKeyInfo.PublicKey.pbData ||
+            !out.spki_pub.resize(out.ci.SubjectPublicKeyInfo.PublicKey.cbData) ||
+            !tt_probe_peek_copy(out.spki_pub.bytes(), out.ci.SubjectPublicKeyInfo.PublicKey.pbData,
+                                out.ci.SubjectPublicKeyInfo.PublicKey.cbData))
+            return false;
+        out.ci.SubjectPublicKeyInfo.PublicKey.pbData = out.spki_pub.bytes();
+    }
+    out.ctx.pCertInfo = &out.ci;
     return true;
 }
 
@@ -772,11 +801,11 @@ std::vector<uint8_t> build_spc_opus_info(const SIGNER_SIGNATURE_INFO_ *sig_info)
 {
     /* SpcSpOpusInfo ::= SEQUENCE { programName [0] EXPLICIT SpcString OPTIONAL, moreInfo [1] EXPLICIT SpcLink OPTIONAL } */
     std::vector<uint8_t> body;
+    SIGNER_ATTR_AUTHCODE_ ac{};
     if (sig_info && sig_info->dwAttrChoice == 1 /* SIGNER_AUTHCODE_ATTR */ &&
-        sig_info->pAttrAuthcode && tt_mem_readable(sig_info->pAttrAuthcode, sizeof(SIGNER_ATTR_AUTHCODE_))) {
-        const SIGNER_ATTR_AUTHCODE_ *ac = sig_info->pAttrAuthcode;
+        sig_info->pAttrAuthcode && tt_peek_copy(&ac, sig_info->pAttrAuthcode, sizeof(ac))) {
         std::vector<WCHAR> wname;
-        if (ac->pwszName && read_safe_wstr(ac->pwszName, wname) && wname.size() > 1) {
+        if (ac.pwszName && read_safe_wstr(ac.pwszName, wname) && wname.size() > 1) {
             size_t nchars = wname.size() - 1;
             std::vector<uint8_t> bmp(nchars * 2u);
             for (size_t i = 0; i < nchars; i++) {
@@ -788,7 +817,7 @@ std::vector<uint8_t> build_spc_opus_info(const SIGNER_SIGNATURE_INFO_ *sig_info)
             append(body, der_wrap(0xA0u, spc_str));
         }
         std::vector<WCHAR> wurl;
-        if (ac->pwszInfo && read_safe_wstr(ac->pwszInfo, wurl) && wurl.size() > 1) {
+        if (ac.pwszInfo && read_safe_wstr(ac.pwszInfo, wurl) && wurl.size() > 1) {
             std::string url8 = w2u(wurl.data());
             std::vector<uint8_t> link;
             der_put(link, 0x80u, (const BYTE *)url8.data(), url8.size()); /* [0] IMPLICIT IA5String url */
@@ -808,7 +837,8 @@ bool sign_authenticode_pkcs7(const std::vector<uint8_t> &spc_der,
                              std::vector<uint8_t> &pkcs7_out)
 {
     pkcs7_out.clear();
-    if (!probe_cert_context(signing_cert) || !hCryptProv) return false;
+    SafeCertSnap sign_snap;
+    if (!snapshot_cert_context(signing_cert, sign_snap) || !hCryptProv) return false;
 
     SafeAttrSet auth_set, unauth_set;
     if (!probe_and_copy_attrs(sig_info ? sig_info->psAuthenticated : nullptr, auth_set) ||
@@ -857,7 +887,7 @@ bool sign_authenticode_pkcs7(const std::vector<uint8_t> &spc_der,
 
     SIGNER_ENCODE_INFO_ se{};
     se.cbSize = sizeof se;
-    se.pCertInfo = signing_cert->pCertInfo;
+    se.pCertInfo = &sign_snap.ci;
     se.hCryptProv = hCryptProv;
     se.dwKeySpec = dwKeySpec;
     se.HashAlgorithm.pszObjId = (char *)hash_oid;
@@ -870,12 +900,24 @@ bool sign_authenticode_pkcs7(const std::vector<uint8_t> &spc_der,
         se.rgUnauthAttr = unauth_set.attrs.data();
     }
 
+    std::vector<SafeCertSnap> extra_snaps;
     std::vector<BLOB> cert_blobs;
-    cert_blobs.push_back(BLOB{ signing_cert->cbCertEncoded, signing_cert->pbCertEncoded });
+    if (!tt::try_vec_grow(cert_blobs, 1)) return fail(ERROR_NOT_ENOUGH_MEMORY), false;
+    cert_blobs.push_back(BLOB{ (DWORD)sign_snap.der.size(), sign_snap.der.bytes() });
     for (const CERT_CONTEXT *c : extra_certs) {
-        if (c && probe_cert_context(c) && !cert_same(c, signing_cert))
-            cert_blobs.push_back(BLOB{ c->cbCertEncoded, c->pbCertEncoded });
+        SafeCertSnap es;
+        if (!c || !snapshot_cert_context(c, es)) continue;
+        if (es.der.size() == sign_snap.der.size() &&
+            !memcmp(es.der.bytes(), sign_snap.der.bytes(), es.der.size()))
+            continue;
+        if (!tt::try_vec_grow(extra_snaps, extra_snaps.size() + 1))
+            return fail(ERROR_NOT_ENOUGH_MEMORY), false;
+        extra_snaps.push_back(std::move(es));
     }
+    if (!tt::try_vec_grow(cert_blobs, 1 + extra_snaps.size()))
+        return fail(ERROR_NOT_ENOUGH_MEMORY), false;
+    for (auto &es : extra_snaps)
+        cert_blobs.push_back(BLOB{ (DWORD)es.der.size(), es.der.bytes() });
 
     SIGNED_ENCODE_INFO_ si{};
     si.cbSize = sizeof si;
@@ -1605,23 +1647,26 @@ static WINAPI HRESULT tt_SignerSignEx(
     }
 
     if (pSignerCert->dwCertChoice == SIGNER_CERT_STORE_) {
-        if (!pSignerCert->pCertStoreInfo || !tt_mem_readable(pSignerCert->pCertStoreInfo, sizeof(SIGNER_CERT_STORE_INFO_)) ||
-            !pSignerCert->pCertStoreInfo->pSigningCert ||
-            !tt_mem_readable(pSignerCert->pCertStoreInfo->pSigningCert, sizeof(CERT_CONTEXT))) {
+        SIGNER_CERT_STORE_INFO_ csi{};
+        if (!pSignerCert->pCertStoreInfo || !tt_peek_copy(&csi, pSignerCert->pCertStoreInfo, sizeof(csi)) ||
+            !csi.pSigningCert || !tt_mem_readable(csi.pSigningCert, sizeof(CERT_CONTEXT))) {
             cleanup_prov();
             cleanup_certs();
             return (HRESULT)E_INVALIDARG_;
         }
-        signing_cert = pSignerCert->pCertStoreInfo->pSigningCert;
-        if (pSignerCert->pCertStoreInfo->hCertStore && safe_store_is(pSignerCert->pCertStoreInfo->hCertStore) &&
-            (pSignerCert->pCertStoreInfo->dwCertPolicy & (SIGNER_CERT_POLICY_STORE_ | SIGNER_CERT_POLICY_CHAIN_))) {
-            extra_certs = store_certs(pSignerCert->pCertStoreInfo->hCertStore);
+        signing_cert = csi.pSigningCert;
+        if (csi.hCertStore && safe_store_is(csi.hCertStore) &&
+            (csi.dwCertPolicy & (SIGNER_CERT_POLICY_STORE_ | SIGNER_CERT_POLICY_CHAIN_))) {
+            extra_certs = store_certs(csi.hCertStore);
         }
     } else if (pSignerCert->dwCertChoice == SIGNER_CERT_SPC_FILE_ || pSignerCert->dwCertChoice == SIGNER_CERT_SPC_CHAIN_) {
+        SIGNER_SPC_CHAIN_INFO_ sci{};
+        bool has_sci = (pSignerCert->dwCertChoice == SIGNER_CERT_SPC_CHAIN_) &&
+                       pSignerCert->pSpcChainInfo &&
+                       tt_peek_copy(&sci, pSignerCert->pSpcChainInfo, sizeof(sci));
         const WCHAR *spc_path = (pSignerCert->dwCertChoice == SIGNER_CERT_SPC_FILE_)
             ? pSignerCert->pwszSpcFile
-            : (pSignerCert->pSpcChainInfo && tt_mem_readable(pSignerCert->pSpcChainInfo, sizeof(SIGNER_SPC_CHAIN_INFO_))
-                   ? pSignerCert->pSpcChainInfo->pwszSpcFile : nullptr);
+            : (has_sci ? sci.pwszSpcFile : nullptr);
         std::vector<uint8_t> spc_bytes;
         if (!spc_path || !read_win_file_nofollow(spc_path, spc_bytes) || (uint64_t)spc_bytes.size() > UINT32_MAX) {
             cleanup_prov();
@@ -1653,11 +1698,9 @@ static WINAPI HRESULT tt_SignerSignEx(
                 else extra_certs.push_back(c);
             }
         }
-        if (pSignerCert->dwCertChoice == SIGNER_CERT_SPC_CHAIN_ &&
-            pSignerCert->pSpcChainInfo && tt_mem_readable(pSignerCert->pSpcChainInfo, sizeof(SIGNER_SPC_CHAIN_INFO_)) &&
-            pSignerCert->pSpcChainInfo->hCertStore && safe_store_is(pSignerCert->pSpcChainInfo->hCertStore) &&
-            (pSignerCert->pSpcChainInfo->dwCertPolicy & (SIGNER_CERT_POLICY_STORE_ | SIGNER_CERT_POLICY_CHAIN_))) {
-            std::vector<const CERT_CONTEXT *> chain_certs = store_certs(pSignerCert->pSpcChainInfo->hCertStore);
+        if (has_sci && sci.hCertStore && safe_store_is(sci.hCertStore) &&
+            (sci.dwCertPolicy & (SIGNER_CERT_POLICY_STORE_ | SIGNER_CERT_POLICY_CHAIN_))) {
+            std::vector<const CERT_CONTEXT *> chain_certs = store_certs(sci.hCertStore);
             extra_certs.insert(extra_certs.end(), chain_certs.begin(), chain_certs.end());
         }
         if (!signing_cert) { cleanup_prov(); cleanup_certs(); return (HRESULT)E_NOT_FOUND; }

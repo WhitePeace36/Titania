@@ -1598,18 +1598,16 @@ enum { EncValMultiFrame = 18, EncValFlush = 20, EncValFrameDimTime = 21, EncValF
 
 ULONG find_save_flag(const EncoderParameters_ *params)
 {
-    if (!params || !tt_mem_readable(params, sizeof(UINT))) return 0;
     UINT cnt = 0;
-    tt_read_once(cnt, &params->Count);
+    if (!params || !tt_peek_copy(&cnt, &params->Count, sizeof(cnt))) return 0;
     size_t bytes = 0;
     if (cnt == 0 || !tt::checked_mul((size_t)cnt, sizeof(EncoderParameter_), &bytes) || !tt_mem_readable(params->Parameter, bytes)) return 0;
     for (UINT i = 0; i < cnt; i++) {
-        EncoderParameter_ p;
-        tt_read_once(p, &params->Parameter[i]);
-        if (p.Guid == EncoderSaveFlag && p.NumberOfValues >= 1 && p.Type == 4 && p.Value && tt_mem_readable(p.Value, sizeof(ULONG))) {
+        EncoderParameter_ p{};
+        if (!tt_peek_copy(&p, &params->Parameter[i], sizeof(p))) return 0;
+        if (p.Guid == EncoderSaveFlag && p.NumberOfValues >= 1 && p.Type == 4 && p.Value) {
             ULONG v = 0;
-            tt_read_once(v, (const ULONG *)p.Value);
-            return v;
+            if (tt_peek_copy(&v, p.Value, sizeof(v))) return v;
         }
     }
     return 0;
@@ -1670,18 +1668,18 @@ HRESULT encode_one_frame(GpBitmap *b, IWICBitmapEncoder_ *e, const GUID &contain
     HRESULT hr = e->CreateNewFrame(&fr, &bag);
     if (fr) refs.hold(fr);
     if (bag) refs.hold(bag);
-    if (SUCCEEDED(hr) && bag && params && container == GUID_ContainerFormatJpeg && tt_mem_readable(params, sizeof(UINT))) {
+    if (SUCCEEDED(hr) && bag && params && container == GUID_ContainerFormatJpeg) {
         UINT count = 0;
-        tt_read_once(count, &params->Count);
         size_t bytes = 0;
-        if (count && tt::checked_mul((size_t)count, sizeof(EncoderParameter_), &bytes) && tt_mem_readable(params->Parameter, bytes))
+        if (tt_peek_copy(&count, &params->Count, sizeof(count)) && count &&
+            tt::checked_mul((size_t)count, sizeof(EncoderParameter_), &bytes) && tt_mem_readable(params->Parameter, bytes))
             for (UINT i = 0; i < count; i++) {
-                EncoderParameter_ p;
-                tt_read_once(p, &params->Parameter[i]);
+                EncoderParameter_ p{};
+                if (!tt_peek_copy(&p, &params->Parameter[i], sizeof(p))) break;
                 if (p.Guid != EncoderQuality || p.NumberOfValues < 1 || p.Type != 4 /* EncoderParameterValueTypeLong */ ||
-                    !p.Value || !tt_mem_readable(p.Value, sizeof(ULONG))) continue;
+                    !p.Value) continue;
                 ULONG q = 0;
-                tt_read_once(q, (const ULONG *)p.Value);
+                if (!tt_peek_copy(&q, p.Value, sizeof(q))) continue;
                 struct JpegQualityScratch {
                     PROPBAG2_ pb;
                     PROPVARIANT v;

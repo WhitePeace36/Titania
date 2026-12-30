@@ -33,9 +33,11 @@ typedef LONG (WINAPI *ncfree_t)(ULONG_PTR);
 typedef LONG (WINAPI *translate_t)(ULONG_PTR *, ULONG_PTR *, ULONG_PTR, ULONG_PTR, DWORD, DWORD);
 bool spki_matches(EVP_PKEY *k, const CERT_CONTEXT *c)
 {
-    if (!c || !tt_mem_readable(c, sizeof *c) || !c->pCertInfo || !tt_mem_readable(c->pCertInfo, sizeof *c->pCertInfo))
+    CERT_CONTEXT cs{};
+    CERT_INFO ci{};
+    if (!c || !tt_peek_copy(&cs, c, sizeof cs) || !cs.pCertInfo || !tt_peek_copy(&ci, cs.pCertInfo, sizeof ci))
         return false;
-    EVP_PKEY *cp = pkey_from_spki(&c->pCertInfo->SubjectPublicKeyInfo);
+    EVP_PKEY *cp = pkey_from_spki(&ci.SubjectPublicKeyInfo);
     bool eq = cp && EVP_PKEY_eq(k, cp) == 1;
     if (cp) EVP_PKEY_free(cp);
     return eq;

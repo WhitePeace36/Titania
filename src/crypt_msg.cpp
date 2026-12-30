@@ -3243,25 +3243,28 @@ static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
 {
     LONG r = win_verify_trust(h, action, data);
     if (__builtin_expect(tt_debug, 0)) {
-        const WINTRUST_DATA_ *d = (const WINTRUST_DATA_ *)data;
+        constexpr size_t MIN_WTD_SZ = offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD);
+        WINTRUST_DATA_ ds{};
+        bool has_d = data && tt_probe_peek_copy(&ds, data, MIN_WTD_SZ);
         std::string subj = "?";
-        if (d && tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) {
-            if (d->dwUnionChoice == 1 && d->pChoice && tt_mem_readable(d->pChoice, sizeof(WINTRUST_FILE_INFO_))) {
-                const WINTRUST_FILE_INFO_ *fi = (const WINTRUST_FILE_INFO_ *)d->pChoice;
-                if (!fi->pcwszFilePath) {
+        if (has_d) {
+            WINTRUST_FILE_INFO_ fis{};
+            if (ds.dwUnionChoice == 1 && ds.pChoice && tt_peek_copy(&fis, ds.pChoice, sizeof(fis))) {
+                if (!fis.pcwszFilePath) {
                     subj = "(handle)";
                 } else {
                     std::u16string fp;
-                    subj = tt_read_guest_wstr(fi->pcwszFilePath, fp, 32768) ? wstr8((const WCHAR *)fp.c_str()) : "(unreadable)";
+                    subj = tt_read_guest_wstr(fis.pcwszFilePath, fp, 32768) ? wstr8((const WCHAR *)fp.c_str()) : "(unreadable)";
                 }
-            } else subj = "union choice " + std::to_string(d->dwUnionChoice) + (d->dwUnionChoice == 2 ? " (catalog)" : "");
+            } else subj = "union choice " + std::to_string(ds.dwUnionChoice) + (ds.dwUnionChoice == 2 ? " (catalog)" : "");
         }
         char g[40] = "NULL";
-        if (action && tt_mem_readable(action, sizeof *action))
-            tt_guid_format_a(*action, g, sizeof g, false, false);
+        GUID act{};
+        if (action && tt_peek_copy(&act, action, sizeof act))
+            tt_guid_format_a(act, g, sizeof g, false, false);
         tt_log("WinVerifyTrust(%s, action %s, state action %u, prov flags %#x) from %p -> %#x\n", subj.c_str(), g,
-               (d && tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) ? (unsigned)d->dwStateAction : 0u,
-               (d && tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) ? (unsigned)d->dwProvFlags : 0u,
+               has_d ? (unsigned)ds.dwStateAction : 0u,
+               has_d ? (unsigned)ds.dwProvFlags : 0u,
                __builtin_return_address(0), (unsigned)(DWORD)r);
     }
     return r;
@@ -3272,34 +3275,29 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
 {
     WINTRUST_DATA_ *d = (WINTRUST_DATA_ *)data;
     constexpr size_t MIN_WTD_SZ = offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD);
-    if (!d || !tt_mem_readable(d, MIN_WTD_SZ)) {
+    WINTRUST_DATA_ dsnap = {};
+    if (!d || !tt_probe_peek_copy(&dsnap, d, MIN_WTD_SZ)) {
         ULONG_PTR info[2] = { 0, (ULONG_PTR)d };
         tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
         tt_set_last_error(0x80070057u);
         return (LONG)0x80070057;
     }
-    WINTRUST_DATA_ dsnap = {};
-    memcpy(&dsnap, d, MIN_WTD_SZ);
-    const bool have_full_wtd = dsnap.cbStruct >= sizeof(WINTRUST_DATA_) && tt_mem_readable(d, sizeof(WINTRUST_DATA_));
-    if (have_full_wtd) {
-        DWORD saved_cb = dsnap.cbStruct;
-        memcpy(&dsnap, d, sizeof(WINTRUST_DATA_));
-        dsnap.cbStruct = saved_cb;
-    }
+    const bool have_full_wtd = dsnap.cbStruct >= sizeof(WINTRUST_DATA_) &&
+                               tt_probe_peek_copy(&dsnap, d, sizeof(WINTRUST_DATA_));
+    if (have_full_wtd && dsnap.cbStruct < sizeof(WINTRUST_DATA_))
+        dsnap.cbStruct = sizeof(WINTRUST_DATA_);
     if (dsnap.dwStateAction == 2 /* WTD_STATEACTION_CLOSE */) {
         { wvt_ref s = take_wvt(dsnap.hWVTStateData); }
-        if (tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData)))
-            d->hWVTStateData = NULL;
+        tt_poke(&d->hWVTStateData, (HANDLE)nullptr);
         /* Windows preserves LastError on WTD_STATEACTION_CLOSE (Wine wintrust:softpub line 867) */
         return 0;
     }
     GUID action_snap = {};
     const GUID *action_p = nullptr;
-    if (!action || !tt_mem_readable(action, sizeof action_snap)) {
+    if (!action || !tt_peek_copy(&action_snap, action, sizeof action_snap)) {
         tt_set_last_error(0);
         return (LONG)0x800B0001; /* TRUST_E_PROVIDER_UNKNOWN */
     }
-    memcpy(&action_snap, action, sizeof action_snap);
     action_p = &action_snap;
     {
         typedef BOOL (WINAPI *load_pfns_t)(const GUID *, void *);

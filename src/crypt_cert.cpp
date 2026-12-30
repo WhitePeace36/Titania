@@ -207,55 +207,85 @@ static bool name_eq_canon_der(const BLOB &a, const BLOB &b)
 namespace cr {
 bool name_eq_canon(const BLOB &a, const BLOB &b)
 {
-    if (a.cbData && (!a.pbData || !tt_mem_readable(a.pbData, a.cbData))) return false;
-    if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return false;
-    if (a.cbData == b.cbData && (!a.cbData || !memcmp(a.pbData, b.pbData, a.cbData))) return true;
-    if (!a.cbData || !b.cbData) return false;
-    if (a.cbData <= 0x100000 && b.cbData <= 0x100000) {
-        const unsigned char *pa = a.pbData, *pb = b.pbData;
-        X509_NAME *na = d2i_X509_NAME(nullptr, &pa, (long)a.cbData);
+    tt::TryBuf ab, bb;
+    if (a.cbData) {
+        if (!a.pbData || !ab.resize(a.cbData) || !tt_probe_peek_copy(ab.bytes(), a.pbData, a.cbData)) return false;
+    }
+    if (b.cbData) {
+        if (!b.pbData || !bb.resize(b.cbData) || !tt_probe_peek_copy(bb.bytes(), b.pbData, b.cbData)) return false;
+    }
+    BLOB sa = { a.cbData, a.cbData ? ab.bytes() : nullptr };
+    BLOB sb = { b.cbData, b.cbData ? bb.bytes() : nullptr };
+    if (sa.cbData == sb.cbData && (!sa.cbData || !memcmp(sa.pbData, sb.pbData, sa.cbData))) return true;
+    if (!sa.cbData || !sb.cbData) return false;
+    if (sa.cbData <= 0x100000 && sb.cbData <= 0x100000) {
+        const unsigned char *pa = sa.pbData, *pb = sb.pbData;
+        X509_NAME *na = d2i_X509_NAME(nullptr, &pa, (long)sa.cbData);
         if (!na) return false;
-        if ((size_t)(pa - a.pbData) != a.cbData) { X509_NAME_free(na); return false; }
-        X509_NAME *nb = d2i_X509_NAME(nullptr, &pb, (long)b.cbData);
+        if ((size_t)(pa - sa.pbData) != sa.cbData) { X509_NAME_free(na); return false; }
+        X509_NAME *nb = d2i_X509_NAME(nullptr, &pb, (long)sb.cbData);
         if (!nb) { X509_NAME_free(na); return false; }
-        bool eq = (size_t)(pb - b.pbData) == b.cbData && X509_NAME_cmp(na, nb) == 0;
+        bool eq = (size_t)(pb - sb.pbData) == sb.cbData && X509_NAME_cmp(na, nb) == 0;
         X509_NAME_free(na);
         X509_NAME_free(nb);
         return eq;
     }
     /* OpenSSL enforces internal X509_NAME_MAX (1 MiB) inside d2i_X509_NAME; handle larger names directly */
-    return name_eq_canon_der(a, b);
+    return name_eq_canon_der(sa, sb);
 }
 } // namespace cr
 namespace {
 bool name_eq(const BLOB &a, const BLOB &b) { return cr::name_eq_canon(a, b); }
-const EXT *find_ext(const CERT_INFO *ci, const char *oid)
+bool find_ext(const CERT_INFO *ci, const char *oid, EXT *out)
 {
-    if (!ci || !ci->cExtension || !ci->rgExtension) return nullptr;
+    if (!ci || !out) return false;
+    DWORD cext = ci->cExtension;
+    const EXT *rg = ci->rgExtension;
+    if (!cext || !rg) return false;
     size_t eb = 0;
-    if (!tt::checked_mul((size_t)ci->cExtension, sizeof(EXT), &eb) || !tt_mem_readable(ci->rgExtension, eb)) return nullptr;
-    for (DWORD i = 0; i < ci->cExtension; i++) {
+    if (!tt::checked_mul((size_t)cext, sizeof(EXT), &eb) || !tt_mem_readable(rg, eb)) return false;
+    for (DWORD i = 0; i < cext; i++) {
         EXT ext{};
         std::string eoid;
-        if (!tt_peek_copy(&ext, &ci->rgExtension[i], sizeof ext)) return nullptr;
-        if (ext.pszObjId && tt_peek_guest_astr(ext.pszObjId, eoid) && eoid == oid) return &ci->rgExtension[i];
+        if (!tt_peek_copy(&ext, &rg[i], sizeof ext)) return false;
+        if (ext.pszObjId && tt_peek_guest_astr(ext.pszObjId, eoid) && eoid == oid) {
+            *out = ext;
+            return true;
+        }
     }
-    return nullptr;
+    return false;
 }
-template <class T> T *decode_ext(const EXT *e, int type, DWORD *err) { return e ? (T *)decode_alloc(x509_type(type), e->Value.pbData, e->Value.cbData, err) : nullptr; }
+template <class T> T *decode_ext(const EXT *e, int type, DWORD *err)
+{
+    if (!e) return nullptr;
+    if (e->Value.cbData) {
+        tt::TryBuf buf;
+        if (!e->Value.pbData) { if (err) *err = E_INVALIDARG_; return nullptr; }
+        if (!buf.resize(e->Value.cbData)) { if (err) *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+        if (!tt_probe_peek_copy(buf.bytes(), e->Value.pbData, e->Value.cbData)) { if (err) *err = E_INVALIDARG_; return nullptr; }
+        return (T *)decode_alloc(x509_type(type), buf.bytes(), (DWORD)buf.size(), err);
+    }
+    return (T *)decode_alloc(x509_type(type), nullptr, 0, err);
+}
 /* signed little-endian integer comparison (ignoring redundant 0x00 / 0xFF sign-extension bytes) */
 bool int_eq(const BLOB &a, const BLOB &b)
 {
     DWORD na = a.cbData, nb = b.cbData;
-    if ((na && (!a.pbData || !tt_mem_readable(a.pbData, na))) ||
-        (nb && (!b.pbData || !tt_mem_readable(b.pbData, nb)))) return false;
-    while (na > 1 && a.pbData[na - 1] == 0x00 && !(a.pbData[na - 2] & 0x80)) na--;
-    while (na > 1 && a.pbData[na - 1] == 0xFF && (a.pbData[na - 2] & 0x80)) na--;
-    if (na == 1 && a.pbData[0] == 0x00) na = 0;
-    while (nb > 1 && b.pbData[nb - 1] == 0x00 && !(b.pbData[nb - 2] & 0x80)) nb--;
-    while (nb > 1 && b.pbData[nb - 1] == 0xFF && (b.pbData[nb - 2] & 0x80)) nb--;
-    if (nb == 1 && b.pbData[0] == 0x00) nb = 0;
-    return na == nb && (!na || !memcmp(a.pbData, b.pbData, na));
+    tt::TryBuf ab, bb;
+    if (na) {
+        if (!a.pbData || !ab.resize(na) || !tt_probe_peek_copy(ab.bytes(), a.pbData, na)) return false;
+    }
+    if (nb) {
+        if (!b.pbData || !bb.resize(nb) || !tt_probe_peek_copy(bb.bytes(), b.pbData, nb)) return false;
+    }
+    const BYTE *pa = ab.bytes(), *pb = bb.bytes();
+    while (na > 1 && pa[na - 1] == 0x00 && !(pa[na - 2] & 0x80)) na--;
+    while (na > 1 && pa[na - 1] == 0xFF && (pa[na - 2] & 0x80)) na--;
+    if (na == 1 && pa[0] == 0x00) na = 0;
+    while (nb > 1 && pb[nb - 1] == 0x00 && !(pb[nb - 2] & 0x80)) nb--;
+    while (nb > 1 && pb[nb - 1] == 0xFF && (pb[nb - 2] & 0x80)) nb--;
+    if (nb == 1 && pb[0] == 0x00) nb = 0;
+    return na == nb && (!na || !memcmp(pa, pb, na));
 }
 } // namespace
 
@@ -522,12 +552,15 @@ static WINAPI BOOL tt_CertGetIntendedKeyUsage(DWORD enc, const CERT_INFO *ci, BY
     if ((enc & 0xFFFF) != 1 || !usage || !n) { tt_set_last_error(0); return FALSE; }
     if (!tt_mem_writable(usage, n)) return fail(E_INVALIDARG_);
     memset(usage, 0, n);
-    const EXT *e = find_ext(&cis, "2.5.29.15");
-    if (!e) { tt_set_last_error(0); return FALSE; }
+    EXT ext{};
+    if (!find_ext(&cis, "2.5.29.15", &ext)) { tt_set_last_error(0); return FALSE; }
     DWORD err;
-    BITBLOB *b = decode_ext<BITBLOB>(e, 14, &err);
+    BITBLOB *b = decode_ext<BITBLOB>(&ext, 14, &err);
     if (!b) return fail(err);
-    if (usage) memcpy(usage, b->pbData, std::min<DWORD>(n, b->cbData));
+    if (usage) {
+        DWORD copy_n = std::min<DWORD>(n, b->cbData);
+        if (copy_n && !tt_probe_poke_copy(usage, b->pbData, copy_n)) { tt_heap_free(b); return fail(E_INVALIDARG_); }
+    }
     tt_heap_free(b);
     return TRUE;
 }
@@ -536,11 +569,12 @@ namespace {
 bool eku_ext(const CERT_CONTEXT *c, std::vector<std::string> &out, bool *present)
 {
     *present = false;
-    if (!c || !c->pCertInfo) return true;
-    const EXT *e = find_ext(c->pCertInfo, "2.5.29.37");
-    if (!e) return true;
+    CERT_CONTEXT cc{}; CERT_INFO ci{};
+    if (!c || !tt_peek_copy(&cc, c, sizeof cc) || !cc.pCertInfo || !tt_peek_copy(&ci, cc.pCertInfo, sizeof ci)) return true;
+    EXT ext{};
+    if (!find_ext(&ci, "2.5.29.37", &ext)) return true;
     DWORD err;
-    USAGE *u = decode_ext<USAGE>(e, 36, &err);
+    USAGE *u = decode_ext<USAGE>(&ext, 36, &err);
     if (!u) { tt_set_last_error(err); return false; }
     *present = true;
     for (DWORD i = 0; i < u->cUsageIdentifier; i++) out.push_back(u->rgpszUsageIdentifier[i]);
@@ -662,11 +696,14 @@ namespace {
 const ALT_INFO *alt_names(const CERT_CONTEXT *c, bool issuer, void **free_me)
 {
     *free_me = nullptr;
-    if (!c || !c->pCertInfo) return nullptr;
-    const EXT *e = find_ext(c->pCertInfo, issuer ? "2.5.29.18" : "2.5.29.17");
-    if (!e) e = find_ext(c->pCertInfo, issuer ? "2.5.29.8" : "2.5.29.7");
+    CERT_CONTEXT cc{}; CERT_INFO ci{};
+    if (!c || !tt_peek_copy(&cc, c, sizeof cc) || !cc.pCertInfo || !tt_peek_copy(&ci, cc.pCertInfo, sizeof ci)) return nullptr;
+    EXT ext{};
+    bool found = find_ext(&ci, issuer ? "2.5.29.18" : "2.5.29.17", &ext);
+    if (!found) found = find_ext(&ci, issuer ? "2.5.29.8" : "2.5.29.7", &ext);
+    if (!found) return nullptr;
     DWORD err;
-    ALT_INFO *a = decode_ext<ALT_INFO>(e, 12, &err);
+    ALT_INFO *a = decode_ext<ALT_INFO>(&ext, 12, &err);
     *free_me = a;
     return a;
 }
@@ -833,8 +870,19 @@ EVP_PKEY *pkey_from_spki(const SPKI *spki)
         if (!tt_peek_guest_astr(s.Algorithm.pszObjId, oid_s)) return nullptr;
         s.Algorithm.pszObjId = const_cast<char *>(oid_s.c_str());
     }
-    if (s.Algorithm.Parameters.cbData && (!s.Algorithm.Parameters.pbData || !tt_mem_readable(s.Algorithm.Parameters.pbData, s.Algorithm.Parameters.cbData))) return nullptr;
-    if (s.PublicKey.cbData && (!s.PublicKey.pbData || !tt_mem_readable(s.PublicKey.pbData, s.PublicKey.cbData))) return nullptr;
+    tt::TryBuf params_buf, pub_buf;
+    if (s.Algorithm.Parameters.cbData) {
+        if (!s.Algorithm.Parameters.pbData || !params_buf.resize(s.Algorithm.Parameters.cbData) ||
+            !tt_probe_peek_copy(params_buf.bytes(), s.Algorithm.Parameters.pbData, s.Algorithm.Parameters.cbData))
+            return nullptr;
+        s.Algorithm.Parameters.pbData = params_buf.bytes();
+    }
+    if (s.PublicKey.cbData) {
+        if (!s.PublicKey.pbData || !pub_buf.resize(s.PublicKey.cbData) ||
+            !tt_probe_peek_copy(pub_buf.bytes(), s.PublicKey.pbData, s.PublicKey.cbData))
+            return nullptr;
+        s.PublicKey.pbData = pub_buf.bytes();
+    }
     std::vector<BYTE> der; DWORD err;
     if (!encode(x509_type(8), &s, der, &err)) return nullptr;
     const unsigned char *p = der.data();
@@ -1181,22 +1229,25 @@ bool hex_blob(const WCHAR *s, std::vector<BYTE> &out)
 }
 bool issuer_matches(const CERT_CONTEXT *subject, const CERT_CONTEXT *cand)
 {
-    if (!subject || !cand || !tt_mem_readable(subject, sizeof *subject) || !tt_mem_readable(cand, sizeof *cand) ||
-        !subject->pCertInfo || !cand->pCertInfo || !tt_mem_readable(subject->pCertInfo, sizeof *subject->pCertInfo) ||
-        !tt_mem_readable(cand->pCertInfo, sizeof *cand->pCertInfo)) return false;
-    if (!name_eq(subject->pCertInfo->Issuer, cand->pCertInfo->Subject)) return false;
-    const EXT *e = find_ext(subject->pCertInfo, "2.5.29.35");
+    CERT_CONTEXT scc{}, ccc{};
+    CERT_INFO sci{}, cci{};
+    if (!subject || !cand || !tt_peek_copy(&scc, subject, sizeof scc) || !tt_peek_copy(&ccc, cand, sizeof ccc) ||
+        !scc.pCertInfo || !ccc.pCertInfo || !tt_peek_copy(&sci, scc.pCertInfo, sizeof sci) ||
+        !tt_peek_copy(&cci, ccc.pCertInfo, sizeof cci)) return false;
+    if (!name_eq(sci.Issuer, cci.Subject)) return false;
+    EXT ext{};
     DWORD err;
-    if (AKI2 *a = decode_ext<AKI2>(e, 31, &err)) {
-        bool ok = true;
-        if (a->KeyId.cbData) {
-            std::vector<BYTE> kid;
-            BYTE buf[64]; DWORD l = sizeof buf;
-            typedef BOOL (WINAPI *gp_t)(const CERT_CONTEXT *, DWORD, void *, DWORD *);
-            ok = api<gp_t>("crypt32", "CertGetCertificateContextProperty")(cand, 20, buf, &l) && l == a->KeyId.cbData && !memcmp(buf, a->KeyId.pbData, l);
-        } else if (a->AuthorityCertSerialNumber.cbData) ok = int_eq(a->AuthorityCertSerialNumber, cand->pCertInfo->SerialNumber);
-        tt_heap_free(a);
-        return ok;
+    if (find_ext(&sci, "2.5.29.35", &ext)) {
+        if (AKI2 *a = decode_ext<AKI2>(&ext, 31, &err)) {
+            bool ok = true;
+            if (a->KeyId.cbData) {
+                BYTE buf[64]; DWORD l = sizeof buf;
+                typedef BOOL (WINAPI *gp_t)(const CERT_CONTEXT *, DWORD, void *, DWORD *);
+                ok = api<gp_t>("crypt32", "CertGetCertificateContextProperty")(cand, 20, buf, &l) && l == a->KeyId.cbData && !memcmp(buf, a->KeyId.pbData, l);
+            } else if (a->AuthorityCertSerialNumber.cbData) ok = int_eq(a->AuthorityCertSerialNumber, cci.SerialNumber);
+            tt_heap_free(a);
+            return ok;
+        }
     }
     return true;
 }
@@ -1387,8 +1438,10 @@ static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD
         case 0: m = true; break;
         case 1: {   /* CRL_FIND_ISSUED_BY */
             const CERT_CONTEXT *iss = (const CERT_CONTEXT *)para;
-            if (iss && (!tt_mem_readable(iss, sizeof *iss) || !iss->pCertInfo || !tt_mem_readable(iss->pCertInfo, sizeof *iss->pCertInfo))) break;
-            m = !iss || name_eq(ci->Issuer, iss->pCertInfo->Subject);
+            CERT_CONTEXT icc{};
+            CERT_INFO ici{};
+            if (iss && (!tt_peek_copy(&icc, iss, sizeof icc) || !icc.pCertInfo || !tt_peek_copy(&ici, icc.pCertInfo, sizeof ici))) break;
+            m = !iss || name_eq(ci->Issuer, ici.Subject);
             if (m && iss && (fflags & 1 /* AKI */)) {
                 const EXT *aki = nullptr;
                 for (DWORD i = 0; i < ci->cExtension; i++)
@@ -1403,20 +1456,30 @@ static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD
                             typedef BOOL (WINAPI *gp_t)(const CERT_CONTEXT *, DWORD, void *, DWORD *);
                             m = api<gp_t>("crypt32", "CertGetCertificateContextProperty")(iss, 20, buf, &l) && l == a->KeyId.cbData && !memcmp(buf, a->KeyId.pbData, l);
                         } else if (a->AuthorityCertSerialNumber.cbData) {
-                            m = int_eq(a->AuthorityCertSerialNumber, iss->pCertInfo->SerialNumber);
+                            m = int_eq(a->AuthorityCertSerialNumber, ici.SerialNumber);
                         }
                         tt_heap_free(a);
                     }
                 }
             }
-            if (m && iss && (fflags & 2 /* SIGNATURE */)) { DWORD e; m = verify_signed_blob(c->pbCrlEncoded, c->cbCrlEncoded, &iss->pCertInfo->SubjectPublicKeyInfo, &e); }
+            if (m && iss && (fflags & 2 /* SIGNATURE */)) { DWORD e; m = verify_signed_blob(c->pbCrlEncoded, c->cbCrlEncoded, &ici.SubjectPublicKeyInfo, &e); }
             if (m && (fflags & 4 /* DELTA */)) m = crl_is_delta(ci);
             if (m && (fflags & 8 /* BASE */)) m = !crl_is_delta(ci);
             break;
         }
-        case 2: { CRL_CONTEXT o{}; m = para && tt_peek_copy(&o, para, sizeof o) && o.cbCrlEncoded == c->cbCrlEncoded &&
-                  (!c->cbCrlEncoded || (o.pbCrlEncoded && tt_mem_readable(o.pbCrlEncoded, c->cbCrlEncoded) &&
-                                        !memcmp(o.pbCrlEncoded, c->pbCrlEncoded, c->cbCrlEncoded))); break; }
+        case 2: {
+            CRL_CONTEXT o{};
+            if (para && tt_peek_copy(&o, para, sizeof o) && o.cbCrlEncoded == c->cbCrlEncoded) {
+                if (!c->cbCrlEncoded) {
+                    m = true;
+                } else if (o.pbCrlEncoded) {
+                    tt::TryBuf tmp;
+                    m = tmp.resize(c->cbCrlEncoded) && tt_probe_peek_copy(tmp.bytes(), o.pbCrlEncoded, c->cbCrlEncoded) &&
+                        !memcmp(tmp.bytes(), c->pbCrlEncoded, c->cbCrlEncoded);
+                }
+            }
+            break;
+        }
         case 3: { CRL_FIND_ISSUED_FOR_PARA_ p{};
                   CERT_CONTEXT sub_cc{}, iss_cc{};
                   CERT_INFO sub_ci{}, iss_ci{};
@@ -1436,16 +1499,23 @@ static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD
 static WINAPI const CRL_CONTEXT *tt_CertGetCRLFromStore(void *s, const CERT_CONTEXT *issuer, const CRL_CONTEXT *prev, DWORD *flags)
 {
     /* SIGNATURE, TIME_VALIDITY, BASE_CRL (0x100), DELTA_CRL (0x200) */
-    if (!flags || !tt_mem_writable(flags, sizeof *flags) || (*flags & ~0x303u)) { if (prev) crl_free(prev); return (const CRL_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
-    if (issuer && (!tt_mem_readable(issuer, sizeof *issuer) || !issuer->pCertInfo || !tt_mem_readable(issuer->pCertInfo, sizeof *issuer->pCertInfo))) {
+    DWORD fl = 0;
+    if (!flags || !tt_mem_writable(flags, sizeof *flags) || !tt_peek_copy(&fl, flags, sizeof fl) || (fl & ~0x303u)) {
         if (prev) crl_free(prev);
         return (const CRL_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
     }
-    DWORD kind = *flags & 0x300;   /* only one of them: CRLs of that kind (CRL_FIND_ISSUED_BY_BASE/DELTA_FLAG) */
+    CERT_CONTEXT icc{};
+    CERT_INFO ici{};
+    if (issuer && (!tt_peek_copy(&icc, issuer, sizeof icc) || !icc.pCertInfo || !tt_peek_copy(&ici, icc.pCertInfo, sizeof ici))) {
+        if (prev) crl_free(prev);
+        return (const CRL_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
+    }
+    DWORD kind = fl & 0x300;   /* only one of them: CRLs of that kind (CRL_FIND_ISSUED_BY_BASE/DELTA_FLAG) */
     const CRL_CONTEXT *c = tt_CertFindCRLInStore(s, 1, kind == 0x100 ? 8 : kind == 0x200 ? 4 : 0, 1, issuer, prev);
     if (!c) return nullptr;
-    if ((*flags & 1) && issuer) { DWORD e; if (verify_signed_blob(c->pbCrlEncoded, c->cbCrlEncoded, &issuer->pCertInfo->SubjectPublicKeyInfo, &e)) *flags &= ~1u; }
-    if (*flags & 2) { if (tt_CertVerifyCRLTimeValidity(nullptr, c->pCrlInfo) == 0) *flags &= ~2u; }
+    if ((fl & 1) && issuer) { DWORD e; if (verify_signed_blob(c->pbCrlEncoded, c->cbCrlEncoded, &ici.SubjectPublicKeyInfo, &e)) fl &= ~1u; }
+    if (fl & 2) { if (tt_CertVerifyCRLTimeValidity(nullptr, c->pCrlInfo) == 0) fl &= ~2u; }
+    tt_poke_copy(flags, &fl, sizeof fl);
     return c;
 }
 static WINAPI BOOL tt_CertFindCertificateInCRL(const CERT_CONTEXT *cert, const CRL_CONTEXT *crl, DWORD flags, void *res, CRL_ENTRY **out)
@@ -1494,15 +1564,17 @@ static WINAPI BOOL tt_CertIsValidCRLForCertificate(const CERT_CONTEXT *cert, con
     ISSUING_DP *ip = (ISSUING_DP *)decode_alloc(x509_type(54), idp.Value.pbData, idp.Value.cbData, &err);
     if (!ip) return fail(err);
     bool ok = true;
-    const EXT *bc = find_ext(&cinfo, "2.5.29.19");
+    EXT bc{};
     bool is_ca = false;
-    if (BASIC2 *b = decode_ext<BASIC2>(bc, 15, &err)) { is_ca = b->fCA; tt_heap_free(b); }
+    if (find_ext(&cinfo, "2.5.29.19", &bc)) {
+        if (BASIC2 *b = decode_ext<BASIC2>(&bc, 15, &err)) { is_ca = b->fCA; tt_heap_free(b); }
+    }
     if (ip->fOnlyContainsUserCerts && is_ca) ok = false;
     if (ip->fOnlyContainsCACerts && !is_ca) ok = false;
     if (ok && ip->DistPointName.dwDistPointNameChoice == 1) {
         /* the certificate's CRL distribution points must name the same place */
-        const EXT *cdp = find_ext(&cinfo, "2.5.29.31");
-        DIST_POINTS *d = decode_ext<DIST_POINTS>(cdp, 35, &err);
+        EXT cdp{};
+        DIST_POINTS *d = find_ext(&cinfo, "2.5.29.31", &cdp) ? decode_ext<DIST_POINTS>(&cdp, 35, &err) : nullptr;
         if (d) {
             bool any = false;
             for (DWORD i = 0; i < d->cDistPoint && !any; i++)

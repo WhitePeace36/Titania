@@ -2512,15 +2512,17 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
         auto it = by_identity->find(id);
         if (it != by_identity->end()) { e = (*exports)[it->second]; drop_id = id; }
         else {
+            e = new (std::nothrow) Export{ next_oid, id, apt, {}, {}, 0, 0, false, false };   /* keeps the identity's reference */
+            if (!e) { lk.unlock(); id_undo.end(); safe_release(id); return E_OUTOFMEMORY; }
             size_t ex_need = 0, bi_need = 0, tot = 0;
             if (!orpc_hash_insert_bytes(*exports, &ex_need) ||
                 !orpc_hash_insert_bytes(*by_identity, &bi_need) ||
                 !tt::checked_add(ex_need, bi_need, &tot) ||
                 !tt::try_alloc_probe(tot)) {
+                delete e;
                 lk.unlock(); id_undo.end(); safe_release(id); return E_OUTOFMEMORY;
             }
-            e = new (std::nothrow) Export{ next_oid++, id, apt, {}, {}, 0, 0, false, false };   /* keeps the identity's reference */
-            if (!e) { lk.unlock(); id_undo.end(); safe_release(id); return E_OUTOFMEMORY; }
+            next_oid++;
             if (!next_oid) next_oid = 1;
             (*exports)[e->oid] = e; (*by_identity)[id] = e->oid;
         }

@@ -105,7 +105,6 @@ constexpr ASN1option_e ASN1OPT_SET_DECODED_BUFFER_     = 0x501u;
 constexpr ASN1option_e ASN1OPT_DEL_DECODED_BUFFER_     = 0x502u;
 constexpr ASN1option_e ASN1OPT_GET_DECODED_BUFFER_SIZE_= 0x601u;
 
-constexpr size_t MAX_ASN1_DEPTH = 64u;
 constexpr size_t MAX_OID_ARCS   = 128u;
 
 #pragma pack(push, 8)
@@ -406,8 +405,9 @@ struct DecoderImpl {
     ASN1uint32_t decoded_cap;
     ASN1uint32_t decoded_used;
     ASN1uint32_t depth;
-    const ASN1octet_t *limit_stack[MAX_ASN1_DEPTH];
+    const ASN1octet_t **limit_stack;
     ASN1uint32_t limit_depth;
+    ASN1uint32_t limit_cap;
 };
 static_assert(offsetof(DecoderImpl, pub) == 0, "DecoderImpl::pub must be at offset 0");
 
@@ -504,6 +504,7 @@ void reap_retired_asn1()
     while (decs) {
         DecoderImpl *next = decs->next_retired;
         if (decs->pub.buf) free(decs->pub.buf);
+        free(decs->limit_stack);
         decs->pub.magic = 0;
         free(decs);
         decs = next;
@@ -683,11 +684,30 @@ const ASN1octet_t *dec_end(ASN1decoding_t dec)
 {
     auto *impl = (DecoderImpl *)dec;
     const ASN1octet_t *e = dec->buf + dec->size;
-    for (ASN1uint32_t i = impl->limit_depth; i > 0; i--) {
-        const ASN1octet_t *lim = impl->limit_stack[i - 1u];
+    if (impl->limit_depth > 0) {
+        const ASN1octet_t *lim = impl->limit_stack[impl->limit_depth - 1u];
         if (lim && lim < e) e = lim;
     }
     return e;
+}
+
+bool dec_limit_push(DecoderImpl *impl, const ASN1octet_t *lim)
+{
+    const ASN1octet_t *cur_end = dec_end(&impl->pub);
+    const ASN1octet_t *eff = (lim && lim < cur_end) ? lim : cur_end;
+    if (impl->limit_depth == impl->limit_cap) {
+        size_t ncap = impl->limit_cap ? (size_t)impl->limit_cap * 2u : 16u;
+        size_t bytes = 0;
+        if (ncap > UINT32_MAX || !tt::checked_mul(ncap, sizeof(const ASN1octet_t *), &bytes) ||
+            !tt::can_alloc_hw(bytes))
+            return false;
+        auto *p = (const ASN1octet_t **)realloc(impl->limit_stack, bytes);
+        if (!p) return false;
+        impl->limit_stack = p;
+        impl->limit_cap = (ASN1uint32_t)ncap;
+    }
+    impl->limit_stack[impl->limit_depth++] = eff;
+    return true;
 }
 
 bool dec_remaining(ASN1decoding_t dec, size_t *out)
@@ -848,149 +868,200 @@ bool expect_tag(ASN1decoding_t dec, ASN1uint32_t expected_tag, bool *out_cons)
     return true;
 }
 
-struct LimitGuard {
-    DecoderImpl *impl;
-    bool pushed;
-    LimitGuard(ASN1decoding_t dec, const ASN1octet_t *end_ptr) : impl((DecoderImpl *)dec), pushed(false)
-    {
-        if (end_ptr && impl->limit_depth < MAX_ASN1_DEPTH) {
-            impl->limit_stack[impl->limit_depth++] = end_ptr;
-            pushed = true;
-        }
-    }
-    ~LimitGuard()
-    {
-        if (pushed && impl->limit_depth > 0) impl->limit_depth--;
-    }
-};
-
-/* Recursively skip one TLV (handles definite & indefinite length with depth cap) */
-bool skip_tlv(ASN1decoding_t dec, size_t depth)
+/* Iteratively skip one TLV (definite & arbitrarily nested indefinite length, O(1) memory) */
+bool skip_tlv(ASN1decoding_t dec, size_t /*depth*/)
 {
-    if (depth >= MAX_ASN1_DEPTH) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
-    ASN1uint32_t tag = 0;
-    bool cons = false;
-    if (!decode_tag_raw(dec, &tag, &cons, true)) return false;
-    ASN1uint32_t len = 0, inf = 0;
-    if (!decode_length_raw(dec, &len, &inf)) return false;
-    if (!inf) {
-        size_t rem = 0;
-        if (!dec_remaining(dec, &rem) || len > rem) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
-        dec->pos += len;
-        return true;
-    }
-    if (!cons) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
+    size_t inf_depth = 0;
     for (;;) {
-        size_t rem = 0;
-        if (!dec_remaining(dec, &rem) || rem < 2) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
-        if (dec->pos[0] == 0 && dec->pos[1] == 0) {
-            dec->pos += 2;
-            return true;
+        if (inf_depth > 0) {
+            size_t rem = 0;
+            if (!dec_remaining(dec, &rem) || rem < 2) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
+            if (dec->pos[0] == 0 && dec->pos[1] == 0) {
+                dec->pos += 2;
+                inf_depth--;
+                if (inf_depth == 0) return true;
+                continue;
+            }
         }
-        if (!skip_tlv(dec, depth + 1)) return false;
+        ASN1uint32_t tag = 0;
+        bool cons = false;
+        if (!decode_tag_raw(dec, &tag, &cons, true)) return false;
+        ASN1uint32_t len = 0, inf = 0;
+        if (!decode_length_raw(dec, &len, &inf)) return false;
+        if (!inf) {
+            size_t rem = 0;
+            if (!dec_remaining(dec, &rem) || len > rem) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
+            dec->pos += len;
+            if (inf_depth == 0) return true;
+            continue;
+        }
+        if (!cons) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
+        inf_depth++;
     }
 }
 
-/* Collect primitive or constructed octet/string content into `out` */
+/* Iteratively collect primitive or constructed octet/string content into `out` */
 bool read_string_content(ASN1decoding_t dec, ASN1uint32_t expected_tag, ASN1uint32_t default_tag,
-                         tt::TryBuf &out, size_t depth)
+                         tt::TryBuf &out, size_t /*depth*/)
 {
-    if (depth >= MAX_ASN1_DEPTH) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
-    ASN1uint32_t tag = expected_tag ? expected_tag : default_tag;
-    bool cons = false;
-    if (!expect_tag(dec, tag, &cons)) return false;
-    ASN1uint32_t len = 0, inf = 0;
-    if (!decode_length_raw(dec, &len, &inf)) return false;
-    if (!cons) {
-        if (inf) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
-        size_t rem = 0;
-        if (!dec_remaining(dec, &rem) || len > rem) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
-        size_t next_sz = 0;
-        if (!tt::checked_add(out.size(), (size_t)len, &next_sz) || next_sz > UINT32_MAX) {
-            dec_set_err(dec, ASN1_ERR_LARGE_);
-            return false;
+    auto *impl = (DecoderImpl *)dec;
+    const ASN1uint32_t saved_limit_depth = impl->limit_depth;
+    struct LimitRestore {
+        DecoderImpl *impl;
+        ASN1uint32_t depth;
+        ~LimitRestore() { impl->limit_depth = depth; }
+    } restore{ impl, saved_limit_depth };
+
+    struct Frame { bool inf; const ASN1octet_t *end_ptr; };
+    std::vector<Frame> frames;
+    const ASN1uint32_t first_tag = expected_tag ? expected_tag : default_tag;
+
+    for (;;) {
+        while (!frames.empty()) {
+            Frame &f = frames.back();
+            size_t rem = 0;
+            if (!dec_remaining(dec, &rem)) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
+            if (f.inf) {
+                if (rem < 2) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
+                if (dec->pos[0] == 0 && dec->pos[1] == 0) {
+                    dec->pos += 2;
+                    frames.pop_back();
+                    if (frames.empty()) return true;
+                    continue;
+                }
+            } else {
+                if (dec->pos == f.end_ptr) {
+                    if (impl->limit_depth > saved_limit_depth) impl->limit_depth--;
+                    frames.pop_back();
+                    if (frames.empty()) return true;
+                    continue;
+                }
+                if (dec->pos > f.end_ptr) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
+            }
+            break;
         }
-        if (len && !out.append(dec->pos, len)) {
+        ASN1uint32_t tag = frames.empty() ? first_tag : default_tag;
+        bool cons = false;
+        if (!expect_tag(dec, tag, &cons)) return false;
+        ASN1uint32_t len = 0, inf = 0;
+        if (!decode_length_raw(dec, &len, &inf)) return false;
+        if (!cons) {
+            if (inf) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
+            size_t rem = 0;
+            if (!dec_remaining(dec, &rem) || len > rem) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
+            size_t next_sz = 0;
+            if (!tt::checked_add(out.size(), (size_t)len, &next_sz) || next_sz > UINT32_MAX) {
+                dec_set_err(dec, ASN1_ERR_LARGE_);
+                return false;
+            }
+            if (len && !out.append(dec->pos, len)) {
+                dec_set_err(dec, ASN1_ERR_MEMORY_);
+                return false;
+            }
+            dec->pos += len;
+            if (frames.empty()) return true;
+            continue;
+        }
+        const ASN1octet_t *end_ptr = nullptr;
+        if (!inf) {
+            size_t rem = 0;
+            if (!dec_remaining(dec, &rem) || len > rem) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
+            end_ptr = dec->pos + len;
+            if (!dec_limit_push(impl, end_ptr)) { dec_set_err(dec, ASN1_ERR_MEMORY_); return false; }
+        }
+        if (!tt::try_vec_grow(frames, frames.size() + 1u)) {
             dec_set_err(dec, ASN1_ERR_MEMORY_);
             return false;
         }
-        dec->pos += len;
-        return true;
-    }
-    /* Constructed string: sub-elements carry the universal string tag (default_tag) */
-    const ASN1octet_t *end_ptr = inf ? nullptr : (dec->pos + len);
-    if (!inf && ((DecoderImpl *)dec)->limit_depth >= MAX_ASN1_DEPTH) {
-        dec_set_err(dec, ASN1_ERR_CORRUPT_);
-        return false;
-    }
-    LimitGuard lguard(dec, end_ptr);
-    for (;;) {
-        size_t rem = 0;
-        if (!dec_remaining(dec, &rem)) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
-        if (inf) {
-            if (rem < 2) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
-            if (dec->pos[0] == 0 && dec->pos[1] == 0) { dec->pos += 2; return true; }
-        } else {
-            if (dec->pos == end_ptr) return true;
-            if (dec->pos > end_ptr) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
-        }
-        if (!read_string_content(dec, default_tag, default_tag, out, depth + 1)) return false;
+        frames.push_back(Frame{ inf != 0, end_ptr });
     }
 }
 
-/* Collect primitive or constructed BIT STRING content into `out` and `unused_bits` */
+/* Iteratively collect primitive or constructed BIT STRING content into `out` and `unused_bits` */
 bool read_bitstring_content(ASN1decoding_t dec, ASN1uint32_t expected_tag,
-                            tt::TryBuf &out, uint8_t &unused_bits, size_t depth)
+                            tt::TryBuf &out, uint8_t &unused_bits, size_t /*depth*/)
 {
-    if (depth >= MAX_ASN1_DEPTH) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
-    ASN1uint32_t tag = expected_tag ? expected_tag : 0x03u;
-    bool cons = false;
-    if (!expect_tag(dec, tag, &cons)) return false;
-    ASN1uint32_t len = 0, inf = 0;
-    if (!decode_length_raw(dec, &len, &inf)) return false;
-    if (!cons) {
-        if (inf || len == 0) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
-        size_t rem = 0;
-        if (!dec_remaining(dec, &rem) || len > rem) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
-        uint8_t ub = dec->pos[0];
-        if (ub > 7u || (len == 1u && ub != 0u)) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
-        size_t bytes = len - 1u;
-        size_t next_sz = 0;
-        if (!tt::checked_add(out.size(), bytes, &next_sz) || next_sz > ((size_t)UINT32_MAX / 8u) + 1u) {
-            dec_set_err(dec, ASN1_ERR_LARGE_);
-            return false;
+    auto *impl = (DecoderImpl *)dec;
+    const ASN1uint32_t saved_limit_depth = impl->limit_depth;
+    struct LimitRestore {
+        DecoderImpl *impl;
+        ASN1uint32_t depth;
+        ~LimitRestore() { impl->limit_depth = depth; }
+    } restore{ impl, saved_limit_depth };
+
+    struct Frame { bool inf; const ASN1octet_t *end_ptr; bool saw_unused; uint8_t ub; };
+    std::vector<Frame> frames;
+    const ASN1uint32_t first_tag = expected_tag ? expected_tag : 0x03u;
+    unused_bits = 0;
+
+    for (;;) {
+        while (!frames.empty()) {
+            Frame &f = frames.back();
+            size_t rem = 0;
+            if (!dec_remaining(dec, &rem)) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
+            bool done = false;
+            if (f.inf) {
+                if (rem < 2) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
+                if (dec->pos[0] == 0 && dec->pos[1] == 0) { dec->pos += 2; done = true; }
+            } else {
+                if (dec->pos == f.end_ptr) {
+                    if (impl->limit_depth > saved_limit_depth) impl->limit_depth--;
+                    done = true;
+                } else if (dec->pos > f.end_ptr) {
+                    dec_set_err(dec, ASN1_ERR_CORRUPT_);
+                    return false;
+                }
+            }
+            if (done) {
+                uint8_t child_ub = f.ub;
+                frames.pop_back();
+                if (frames.empty()) { unused_bits = child_ub; return true; }
+                frames.back().ub = child_ub;
+                if (child_ub != 0) frames.back().saw_unused = true;
+                continue;
+            }
+            if (f.saw_unused) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
+            break;
         }
-        if (bytes && !out.append(dec->pos + 1, bytes)) {
+        ASN1uint32_t tag = frames.empty() ? first_tag : 0x03u;
+        bool cons = false;
+        if (!expect_tag(dec, tag, &cons)) return false;
+        ASN1uint32_t len = 0, inf = 0;
+        if (!decode_length_raw(dec, &len, &inf)) return false;
+        if (!cons) {
+            if (inf || len == 0) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
+            size_t rem = 0;
+            if (!dec_remaining(dec, &rem) || len > rem) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
+            uint8_t ub = dec->pos[0];
+            if (ub > 7u || (len == 1u && ub != 0u)) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
+            size_t bytes = len - 1u;
+            size_t next_sz = 0;
+            if (!tt::checked_add(out.size(), bytes, &next_sz) || next_sz > ((size_t)UINT32_MAX / 8u) + 1u) {
+                dec_set_err(dec, ASN1_ERR_LARGE_);
+                return false;
+            }
+            if (bytes && !out.append(dec->pos + 1, bytes)) {
+                dec_set_err(dec, ASN1_ERR_MEMORY_);
+                return false;
+            }
+            dec->pos += len;
+            if (frames.empty()) { unused_bits = ub; return true; }
+            frames.back().ub = ub;
+            if (ub != 0) frames.back().saw_unused = true;
+            continue;
+        }
+        const ASN1octet_t *end_ptr = nullptr;
+        if (!inf) {
+            size_t rem = 0;
+            if (!dec_remaining(dec, &rem) || len > rem) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
+            end_ptr = dec->pos + len;
+            if (!dec_limit_push(impl, end_ptr)) { dec_set_err(dec, ASN1_ERR_MEMORY_); return false; }
+        }
+        if (!tt::try_vec_grow(frames, frames.size() + 1u)) {
             dec_set_err(dec, ASN1_ERR_MEMORY_);
             return false;
         }
-        dec->pos += len;
-        unused_bits = ub;
-        return true;
-    }
-    const ASN1octet_t *end_ptr = inf ? nullptr : (dec->pos + len);
-    if (!inf && ((DecoderImpl *)dec)->limit_depth >= MAX_ASN1_DEPTH) {
-        dec_set_err(dec, ASN1_ERR_CORRUPT_);
-        return false;
-    }
-    LimitGuard lguard(dec, end_ptr);
-    bool saw_unused = false;
-    unused_bits = 0;
-    for (;;) {
-        size_t rem = 0;
-        if (!dec_remaining(dec, &rem)) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
-        if (inf) {
-            if (rem < 2) { dec_set_err(dec, ASN1_ERR_EOD_); return false; }
-            if (dec->pos[0] == 0 && dec->pos[1] == 0) { dec->pos += 2; return true; }
-        } else {
-            if (dec->pos == end_ptr) return true;
-            if (dec->pos > end_ptr) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
-        }
-        if (saw_unused) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
-        uint8_t sub_ub = 0;
-        if (!read_bitstring_content(dec, 0x03u, out, sub_ub, depth + 1)) return false;
-        unused_bits = sub_ub;
-        if (sub_ub != 0) saw_unused = true;
+        frames.push_back(Frame{ inf != 0, end_ptr, false, 0 });
     }
 }
 
@@ -1705,6 +1776,7 @@ static WINAPI ASN1error_e tt_ASN1_CreateDecoderEx(
             }
         }
         if (owned) {
+            free(impl->limit_stack);
             impl->pub.magic = 0;
             free(impl);
         }
@@ -1743,6 +1815,7 @@ static WINAPI void tt_ASN1_CloseDecoder(ASN1decoding_t pDecoderInfo)
     }
     if (buf_to_free) tracked_free(buf_to_free);
     if (owned) {
+        free(impl->limit_stack);
         impl->pub.magic = 0;
         free(impl);
     }
@@ -1995,12 +2068,13 @@ static WINAPI ASN1error_e tt_ASN1_GetEncoderOption(ASN1encoding_t pEncoderInfo, 
 
 static WINAPI ASN1error_e tt_ASN1_SetDecoderOption(ASN1decoding_t pDecoderInfo, ASN1optionparam_t *pOptParam)
 {
-    if (!valid_dec(pDecoderInfo) || !pOptParam || !tt_mem_readable(pOptParam, sizeof *pOptParam))
+    ASN1optionparam_t opt{};
+    if (!valid_dec(pDecoderInfo) || !pOptParam || !tt_peek_copy(&opt, pOptParam, sizeof opt))
         return ASN1_ERR_BADARGS_;
     auto *impl = (DecoderImpl *)pDecoderInfo;
-    switch (pOptParam->eOption) {
+    switch (opt.eOption) {
     case ASN1OPT_CHANGE_RULE_: {
-        ASN1encodingrule_e nr = pOptParam->eRule;
+        ASN1encodingrule_e nr = opt.eRule;
         ASN1encodingrule_e mr = valid_mod(pDecoderInfo->module) ? pDecoderInfo->module->eRule : 0;
         bool ok_rule = ((mr & ASN1_BER_RULE_) && (nr & ASN1_BER_RULE_) && !(nr & ~ASN1_BER_RULE_)) ||
                        ((mr & ASN1_PER_RULE_) && (nr & ASN1_PER_RULE_) && !(nr & ~ASN1_PER_RULE_));
@@ -2015,11 +2089,11 @@ static WINAPI ASN1error_e tt_ASN1_SetDecoderOption(ASN1decoding_t pDecoderInfo, 
         impl->limit_depth = 0;
         return ASN1_SUCCESS_;
     case ASN1OPT_SET_DECODED_BUFFER_:
-        if (pOptParam->Buffer.cbBufSize &&
-            (!pOptParam->Buffer.pbBuf || !tt_mem_writable(pOptParam->Buffer.pbBuf, pOptParam->Buffer.cbBufSize)))
+        if (opt.Buffer.cbBufSize &&
+            (!opt.Buffer.pbBuf || !tt_mem_writable(opt.Buffer.pbBuf, opt.Buffer.cbBufSize)))
             return dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
-        impl->decoded_buf = pOptParam->Buffer.pbBuf;
-        impl->decoded_cap = pOptParam->Buffer.cbBufSize;
+        impl->decoded_buf = opt.Buffer.pbBuf;
+        impl->decoded_cap = opt.Buffer.cbBufSize;
         impl->decoded_used = 0;
         return ASN1_SUCCESS_;
     case ASN1OPT_DEL_DECODED_BUFFER_:
@@ -2034,16 +2108,17 @@ static WINAPI ASN1error_e tt_ASN1_SetDecoderOption(ASN1decoding_t pDecoderInfo, 
 
 static WINAPI ASN1error_e tt_ASN1_GetDecoderOption(ASN1decoding_t pDecoderInfo, ASN1optionparam_t *pOptParam)
 {
-    if (!valid_dec(pDecoderInfo) || !pOptParam || !tt_mem_writable(pOptParam, sizeof *pOptParam))
+    ASN1optionparam_t opt{};
+    if (!valid_dec(pDecoderInfo) || !pOptParam || !tt_peek_copy(&opt, pOptParam, sizeof opt))
         return ASN1_ERR_BADARGS_;
     auto *impl = (DecoderImpl *)pDecoderInfo;
-    switch (pOptParam->eOption) {
+    switch (opt.eOption) {
     case ASN1OPT_GET_RULE_:
-        pOptParam->eRule = pDecoderInfo->eRule;
-        return ASN1_SUCCESS_;
+        opt.eRule = pDecoderInfo->eRule;
+        return tt_poke_copy(pOptParam, &opt, sizeof opt) ? ASN1_SUCCESS_ : ASN1_ERR_BADARGS_;
     case ASN1OPT_GET_DECODED_BUFFER_SIZE_:
-        pOptParam->cbRequiredDecodedBufSize = impl->decoded_used;
-        return ASN1_SUCCESS_;
+        opt.cbRequiredDecodedBufSize = impl->decoded_used;
+        return tt_poke_copy(pOptParam, &opt, sizeof opt) ? ASN1_SUCCESS_ : ASN1_ERR_BADARGS_;
     default:
         return dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
     }
@@ -2996,7 +3071,6 @@ static WINAPI int tt_ASN1BERDecExplicitTag(ASN1decoding_t dec, ASN1uint32_t tag,
     if (dd && !tt_mem_writable(dd, sizeof *dd)) return dec_fail(dec, ASN1_ERR_BADARGS_);
     if (di && !tt_mem_writable(di, sizeof *di)) return dec_fail(dec, ASN1_ERR_BADARGS_);
     auto *impl = (DecoderImpl *)dec;
-    if (impl->limit_depth >= MAX_ASN1_DEPTH) return dec_fail(dec, ASN1_ERR_CORRUPT_);
 
     const ASN1octet_t *saved = dec->pos;
     bool cons = false;
@@ -3015,9 +3089,15 @@ static WINAPI int tt_ASN1BERDecExplicitTag(ASN1decoding_t dec, ASN1uint32_t tag,
         }
         end_ptr = dec->pos + len;
     }
-    impl->limit_stack[impl->limit_depth++] = inf ? dec_end(dec) : end_ptr;
-    if (dd) *dd = dec;
-    if (di) *di = end_ptr;
+    if (!dec_limit_push(impl, inf ? dec_end(dec) : end_ptr)) {
+        dec->pos = (ASN1octet_t *)saved;
+        return dec_fail(dec, ASN1_ERR_MEMORY_);
+    }
+    if ((dd && !tt_poke(dd, dec)) || (di && !tt_poke(di, end_ptr))) {
+        impl->limit_depth--;
+        dec->pos = (ASN1octet_t *)saved;
+        return dec_fail(dec, ASN1_ERR_BADARGS_);
+    }
     return 1;
 }
 

@@ -25355,3 +25355,16 @@ src/frame_trace.cpp                    ^test_cod_ft_hot_1440\b
 src/sync.cpp                           ^test_cod_ft_hot_1440\b
 src/kernel32_vm.cpp                    ^test_cod_ft_hot_1440\b
 tests/test_cod_ft_hot_1440.c           ^test_cod_ft_hot_1440\b
+src/rpcproxy.cpp                      ^test_h55_p0_rpc_crypt_1440\b
+src/crypt_cert.cpp                    ^test_h55_p0_rpc_crypt_1440\b
+src/crypt_keys.cpp                    ^test_h55_p0_rpc_crypt_1440\b
+src/crypt_msg.cpp                     ^test_h55_p0_rpc_crypt_1440\b
+src/cryptui.cpp                       ^test_h55_p0_rpc_crypt_1440\b
+src/mssign32.cpp                      ^test_h55_p0_rpc_crypt_1440\b
+src/fwpuclnt.cpp                      ^test_h55_p0_rpc_crypt_1440\b
+src/gdiplus.cpp                       ^test_h55_p0_rpc_crypt_1440\b
+src/msasn1.cpp                        ^test_h55_p0_rpc_crypt_1440\b
+src/rpcrt4_ext.cpp                    ^test_h55_p0_rpc_crypt_1440\b
+src/orpc.cpp                          ^test_h55_p0_rpc_crypt_1440\b
+src/crypt_cmsg_param.cpp              ^test_h55_p0_rpc_crypt_1440\b
+tests/test_h55_p0_rpc_crypt_1440.c    ^test_h55_p0_rpc_crypt_1440\b

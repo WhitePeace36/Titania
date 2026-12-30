@@ -715,14 +715,29 @@ bool add_signer_locked(msg_t *m, signer_t &s)
         return fail(ERROR_NOT_ENOUGH_MEMORY);
     }
     if (!known) {   /* its digest for CMSG_COMPUTED_HASH_PARAM and verification */
-        if (hasher *h = new (std::nothrow) hasher) {
-            if (tt::try_alloc_probe(sizeof(void *) * 8 + s.hash.oid.size() + 1)) {
-                m->digest_algs.push_back(s.hash);
-                h->init(hash_md(s.hash.oid)); h->value = s.h->value; h->done = true;
-                m->digests[s.hash.oid] = h;
+        hasher *h = new (std::nothrow) hasher;
+        algid_t hash_copy;
+        std::string key_copy;
+        bool prep_ok = h &&
+                       tt::try_str_reserve(hash_copy.oid, s.hash.oid.size()) &&
+                       tt::try_vec_grow(hash_copy.par, s.hash.par.size()) &&
+                       tt::try_str_reserve(key_copy, s.hash.oid.size()) &&
+                       tt::try_vec_grow(h->value, s.h->value.size());
+        if (prep_ok) {
+            hash_copy.oid = s.hash.oid;
+            hash_copy.par = s.hash.par;
+            key_copy = s.hash.oid;
+            h->init(hash_md(s.hash.oid));
+            h->value = s.h->value;
+            h->done = true;
+            if (tt::try_alloc_probe(sizeof(void *) * 8 + sizeof(std::string) + sizeof(hasher *) + 64u)) {
+                m->digests.emplace(std::move(key_copy), h);
+                m->digest_algs.push_back(std::move(hash_copy));
             } else {
                 delete h;
             }
+        } else {
+            delete h;
         }
     }
     delete s.h; s.h = nullptr;

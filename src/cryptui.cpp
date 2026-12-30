@@ -827,7 +827,10 @@ static const WCHAR *choose_default_cert_store(const cr::CERT_CONTEXT *cc)
     static const WCHAR my_w[] = { 'M', 'Y', 0 };
     static const WCHAR ca_w[] = { 'C', 'A', 0 };
     static const WCHAR ab_w[] = { 'A', 'd', 'd', 'r', 'e', 's', 's', 'B', 'o', 'o', 'k', 0 };
-    if (!cc || !cc->pCertInfo || !tt_mem_readable(cc->pCertInfo, sizeof(cr::CERT_INFO))) return my_w;
+    cr::CERT_CONTEXT ccs{};
+    cr::CERT_INFO ci{};
+    if (!cc || !tt_peek_copy(&ccs, cc, sizeof ccs) || !ccs.pCertInfo || !tt_peek_copy(&ci, ccs.pCertInfo, sizeof ci))
+        return my_w;
 
     using get_prop_t = BOOL (WINAPI *)(const cr::CERT_CONTEXT *, DWORD, void *, DWORD *);
     if (auto pGetProp = c32_fn<get_prop_t>("CertGetCertificateContextProperty")) {
@@ -837,25 +840,33 @@ static const WCHAR *choose_default_cert_store(const cr::CERT_CONTEXT *cc)
             return my_w;
     }
 
-    const cr::CERT_INFO *ci = cc->pCertInfo;
     using cmp_name_t = BOOL (WINAPI *)(DWORD, cr::BLOB *, cr::BLOB *);
     if (auto pCmp = c32_fn<cmp_name_t>("CertCompareCertificateName")) {
-        cr::BLOB iss = ci->Issuer, sub = ci->Subject;
+        cr::BLOB iss = ci.Issuer, sub = ci.Subject;
         if (pCmp(X509_ASN_ENCODING_, &iss, &sub)) return ca_w;
     }
 
-    using find_ext_t = cr::EXT *(WINAPI *)(const char *, DWORD, cr::EXT *);
-    using decode_t   = BOOL (WINAPI *)(DWORD, const char *, const BYTE *, DWORD, DWORD, void *, DWORD *);
-    auto pFindExt = c32_fn<find_ext_t>("CertFindExtension");
-    auto pDecode  = c32_fn<decode_t>("CryptDecodeObject");
-    if (pFindExt && pDecode && ci->cExtension && ci->rgExtension) {
-        cr::EXT *ext = pFindExt("2.5.29.19", ci->cExtension, ci->rgExtension);
-        if (ext && ext->Value.pbData && ext->Value.cbData) {
-            struct { BOOL fCA; BOOL fPathLenConstraint; DWORD dwPathLenConstraint; } bc2{};
-            DWORD cb = sizeof(bc2);
-            if (pDecode(X509_ASN_ENCODING_, (const char *)(uintptr_t)15 /* X509_BASIC_CONSTRAINTS2 */,
-                        ext->Value.pbData, ext->Value.cbData, 0, &bc2, &cb) && bc2.fCA)
-                return ca_w;
+    using decode_t = BOOL (WINAPI *)(DWORD, const char *, const BYTE *, DWORD, DWORD, void *, DWORD *);
+    auto pDecode = c32_fn<decode_t>("CryptDecodeObject");
+    size_t ebytes = 0;
+    if (pDecode && ci.cExtension && ci.rgExtension &&
+        tt::checked_mul((size_t)ci.cExtension, sizeof(cr::EXT), &ebytes) && tt_mem_readable(ci.rgExtension, ebytes)) {
+        for (DWORD i = 0; i < ci.cExtension; i++) {
+            cr::EXT ext{};
+            std::string eoid;
+            if (!tt_peek_copy(&ext, &ci.rgExtension[i], sizeof ext)) break;
+            if (!ext.pszObjId || !tt_peek_guest_astr(ext.pszObjId, eoid) || eoid != "2.5.29.19") continue;
+            if (ext.Value.pbData && ext.Value.cbData) {
+                tt::TryBuf val;
+                if (val.resize(ext.Value.cbData) && tt_probe_peek_copy(val.bytes(), ext.Value.pbData, ext.Value.cbData)) {
+                    struct { BOOL fCA; BOOL fPathLenConstraint; DWORD dwPathLenConstraint; } bc2{};
+                    DWORD cb = sizeof(bc2);
+                    if (pDecode(X509_ASN_ENCODING_, (const char *)(uintptr_t)15 /* X509_BASIC_CONSTRAINTS2 */,
+                                val.bytes(), (DWORD)val.size(), 0, &bc2, &cb) && bc2.fCA)
+                        return ca_w;
+                }
+            }
+            break;
         }
     }
     return ab_w;
@@ -1165,39 +1176,47 @@ static WINAPI BOOL tt_CryptUIWizExport(DWORD dwFlags, HWND hwndParent, const WCH
 
     switch (info.dwSubjectChoice) {
     case CRYPTUI_WIZ_EXPORT_CERT_: {
-        if (!info.pCertContext || !tt_mem_readable(info.pCertContext, sizeof(cr::CERT_CONTEXT))) {
+        cr::CERT_CONTEXT cc_snap{};
+        if (!info.pCertContext || !tt_peek_copy(&cc_snap, info.pCertContext, sizeof(cc_snap))) {
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
         DWORD fmt = CRYPTUI_WIZ_EXPORT_FMT_DER_;
         CRYPTUI_WIZ_EXPORT_CERTCONTEXT_INFO_ cci{};
         if (pvoid) {
-            if (!tt_mem_readable(pvoid, sizeof(cci))) { tt_set_last_error(E_INVALIDARG_U32_); return FALSE; }
-            memcpy(&cci, pvoid, sizeof(cci));
+            if (!tt_peek_copy(&cci, pvoid, sizeof(cci))) { tt_set_last_error(E_INVALIDARG_U32_); return FALSE; }
             if (cci.dwSize != sizeof(cci)) { tt_set_last_error(E_INVALIDARG_U32_); return FALSE; }
             fmt = cci.dwExportFormat;
         }
         const cr::CERT_CONTEXT *cc = info.pCertContext;
-        if (fmt == CRYPTUI_WIZ_EXPORT_FMT_DER_) {
-            if (!cc->pbCertEncoded || !cc->cbCertEncoded || !tt_mem_readable(cc->pbCertEncoded, cc->cbCertEncoded)) {
+        if (fmt == CRYPTUI_WIZ_EXPORT_FMT_DER_ || fmt == CRYPTUI_WIZ_EXPORT_FMT_B64_) {
+            if (!cc_snap.pbCertEncoded || !cc_snap.cbCertEncoded) {
                 tt_set_last_error(E_INVALIDARG_U32_);
                 return FALSE;
             }
-            return write_host_file(info.pwszExportFileName, cc->pbCertEncoded, cc->cbCertEncoded) ? TRUE : FALSE;
-        }
-        if (fmt == CRYPTUI_WIZ_EXPORT_FMT_B64_) {
+            tt::TryBuf der;
+            if (!der.resize(cc_snap.cbCertEncoded)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            if (!tt_probe_peek_copy(der.bytes(), cc_snap.pbCertEncoded, cc_snap.cbCertEncoded)) {
+                tt_set_last_error(E_INVALIDARG_U32_);
+                return FALSE;
+            }
+            if (fmt == CRYPTUI_WIZ_EXPORT_FMT_DER_)
+                return write_host_file(info.pwszExportFileName, der.bytes(), der.size()) ? TRUE : FALSE;
             auto pB2S = c32_fn<bin_to_str_t>("CryptBinaryToStringA");
-            if (!pB2S || !cc->pbCertEncoded || !cc->cbCertEncoded || !tt_mem_readable(cc->pbCertEncoded, cc->cbCertEncoded)) {
+            if (!pB2S) {
                 tt_set_last_error(E_INVALIDARG_U32_);
                 return FALSE;
             }
             DWORD cch = 0;
-            if (!pB2S(cc->pbCertEncoded, cc->cbCertEncoded, CRYPT_STRING_BASE64HEADER_ | CRYPT_STRING_NOCR_, nullptr, &cch) || !cch)
+            if (!pB2S(der.bytes(), (DWORD)der.size(), CRYPT_STRING_BASE64HEADER_ | CRYPT_STRING_NOCR_, nullptr, &cch) || !cch)
                 return FALSE;
             std::vector<char> pem;
             if (!tt::try_vec_grow(pem, cch)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             pem.resize(cch);
-            if (!pB2S(cc->pbCertEncoded, cc->cbCertEncoded, CRYPT_STRING_BASE64HEADER_ | CRYPT_STRING_NOCR_, pem.data(), &cch))
+            if (!pB2S(der.bytes(), (DWORD)der.size(), CRYPT_STRING_BASE64HEADER_ | CRYPT_STRING_NOCR_, pem.data(), &cch))
                 return FALSE;
             size_t slen = strnlen(pem.data(), cch);
             return write_host_file(info.pwszExportFileName, (const BYTE *)pem.data(), slen) ? TRUE : FALSE;
