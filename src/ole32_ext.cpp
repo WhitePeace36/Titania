@@ -1143,22 +1143,9 @@ public:
         if (st.cbSize > (uint64_t)SIZE_MAX) return E_OUTOFMEMORY;
         tt::TryBuf raw;
         if (st.cbSize > 0) {
-            constexpr size_t kChunk = 65536u;
-            uint8_t *buf = (uint8_t *)malloc(kChunk);
-            if (!buf) return E_OUTOFMEMORY;
             stm->Seek(0, 0, nullptr);
-            uint64_t left = st.cbSize;
-            bool ok = true;
-            while (left > 0) {
-                ULONG want = left > kChunk ? (ULONG)kChunk : (ULONG)left;
-                ULONG got = 0;
-                if (stm->Read(buf, want, &got) < 0 || !got) break;
-                if (got > want) got = want;
-                if (!raw.append(buf, got)) { ok = false; break; }
-                left -= got;
-            }
-            free(buf);
-            if (!ok) return E_OUTOFMEMORY;
+            HRESULT rhr = tt_istream_read_all(stm, raw, st.cbSize, false, 3, true);
+            if (rhr < 0) return rhr;
         }
         std::string disp = "objref:" + b64_encode((const uint8_t *)raw.data(), raw.size()) + ":";
         WCHAR *res = co_dup_utf8(disp.c_str());
@@ -3527,13 +3514,48 @@ public:
     }
     ~DefaultHandler()
     {
-        if (delegate_) { disconnect_data(delegate_); delegate_->release(); }
-        if (client_site_) client_site_->release();
-        if (cf_) { tt::AppCall app; cf_->Release(); }
-        if (advise_holder_) advise_holder_->release();
-        if (data_holder_) data_holder_->Release();
-        cache_->Release();
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DefaultHandler *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            if (UnkBox *d = self->delegate_) {
+                if (!self->forwarded_.empty()) self->disconnect_data(d);
+                self->delegate_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                d->release();
+            }
+            if (UnkBox *cs = self->client_site_) {
+                self->client_site_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                cs->release();
+            }
+            if (IClassFactory *cf = self->cf_) {
+                self->cf_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(cf);
+            }
+            if (UnkBox *ah = self->advise_holder_) {
+                self->advise_holder_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                ah->release();
+            }
+            if (IDataAdviseHolder_e *dh = self->data_holder_) {
+                self->data_holder_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                dh->Release();
+            }
+            if (DataCache *c = self->cache_) {
+                self->cache_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                c->Release();
+            }
+            retry.end();
+        }
+        delete self;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -3557,7 +3579,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
 
     /* IOleObject */
     HRESULT WINAPI SetClientSite(tt::IUnknown *s) override
@@ -7757,7 +7779,22 @@ class StdProgressIndicatorObj final : public tt::IUnknown {
     tt::IUnknown *caller_ = nullptr;
 public:
     explicit StdProgressIndicatorObj(tt::IUnknown *c) : caller_(c) {}
-    ~StdProgressIndicatorObj() { if (caller_) tt::com_release_safe(caller_); }
+    ~StdProgressIndicatorObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<StdProgressIndicatorObj *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            if (tt::IUnknown *c = self->caller_) {
+                self->caller_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(c);
+            }
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -7769,7 +7806,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
     virtual HRESULT WINAPI OnStartBinding(DWORD, void *) { return S_OK; }
     virtual HRESULT WINAPI GetPriority(LONG *p) { if (p && tt_mem_writable(p, sizeof *p)) *p = 0; return S_OK; }
     virtual HRESULT WINAPI OnLowResource(DWORD) { return S_OK; }

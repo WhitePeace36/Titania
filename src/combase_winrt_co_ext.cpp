@@ -661,18 +661,40 @@ struct DeactivationCookieImpl final : tt::IUnknown {
     LONG active = 1; /* 1 = deactivated, 0 = reactivated */
 
     /* Adopts an already-retained target ref so operator new never runs guest AddRef(). */
-    explicit DeactivationCookieImpl(tt::IUnknown *t) : target(t)
+    explicit DeactivationCookieImpl(tt::IUnknown *t) : target(t) {}
+    static DeactivationCookieImpl *create(tt::IUnknown *t)
     {
+        auto *c = new (std::nothrow) DeactivationCookieImpl(t);
+        if (!c) return nullptr;
         tt::ScopedLock l(g_cookie_lock);
-        g_live_cookies.insert(this);
+        if (!tt::try_hash_insert_probe(g_live_cookies)) {
+            l.unlock();
+            c->target = nullptr;
+            delete c;
+            return nullptr;
+        }
+        g_live_cookies.insert(c);
+        return c;
     }
-    ~DeactivationCookieImpl()
+    ~DeactivationCookieImpl() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
+        auto *self = static_cast<DeactivationCookieImpl *>(p);
+        if (!self) return;
         {
             tt::ScopedLock l(g_cookie_lock);
-            g_live_cookies.erase(this);
+            g_live_cookies.erase(self);
         }
-        if (target) { tt::AppCall app; target->Release(); }
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            if (tt::IUnknown *t = self->target) {
+                self->target = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(t);
+            }
+            retry.end();
+        }
+        delete self;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -701,7 +723,7 @@ struct DeactivationCookieImpl final : tt::IUnknown {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) tt_com_delete_ms(this);
+        if (r == 0) destroy(this);
         return (ULONG)r;
     }
 };
@@ -2004,11 +2026,28 @@ static WINAPI HRESULT tt_CoSetCancelObject(tt::IUnknown *pUnk)
         if (!probe_com_obj(pUnk)) return E_INVALIDARG;
         { tt::AppCall app; pUnk->AddRef(); }
         uint64_t id = __atomic_fetch_add(&g_next_cancel_id, 1, __ATOMIC_RELAXED);
-        tt::ScopedLock l(g_state_lock);
-        uintptr_t pin_id = g_next_cancel_pin++;
-        if (!pin_id) pin_id = g_next_cancel_pin++;
-        g_cancel_threads[serial].stack.push_back({ pUnk, id, pin_id, 0, false, false, 0 });
-        sync_thread_state_live_locked();
+        {
+            tt::ScopedLock l(g_state_lock);
+            auto it = g_cancel_threads.find(serial);
+            if (it == g_cancel_threads.end()) {
+                if (!tt::try_hash_insert_probe(g_cancel_threads)) {
+                    l.unlock();
+                    tt::com_release_safe(pUnk);
+                    return E_OUTOFMEMORY;
+                }
+                it = g_cancel_threads.emplace(serial, ThreadCancelState{}).first;
+            }
+            if (!tt::try_vec_grow(it->second.stack, it->second.stack.size() + 1)) {
+                maybe_prune_cancel_thread_locked(serial);
+                l.unlock();
+                tt::com_release_safe(pUnk);
+                return E_OUTOFMEMORY;
+            }
+            uintptr_t pin_id = g_next_cancel_pin++;
+            if (!pin_id) pin_id = g_next_cancel_pin++;
+            it->second.stack.push_back({ pUnk, id, pin_id, 0, false, false, 0 });
+            sync_thread_state_live_locked();
+        }
         return S_OK;
     }
     tt::IUnknown *popped = nullptr;
@@ -2268,7 +2307,13 @@ static WINAPI HRESULT tt_DcomChannelSetHResult(void *pvReserved, ULONG *pulReser
     }
     uint64_t serial = tt_issuer();
     tt::ScopedLock l(g_state_lock);
-    g_cancel_threads[serial].dcom_hr = appsHR;
+    auto it = g_cancel_threads.find(serial);
+    if (it == g_cancel_threads.end()) {
+        if (appsHR == S_OK) return S_OK;
+        if (!tt::try_hash_insert_probe(g_cancel_threads)) return E_OUTOFMEMORY;
+        it = g_cancel_threads.emplace(serial, ThreadCancelState{}).first;
+    }
+    it->second.dcom_hr = appsHR;
     maybe_prune_cancel_thread_locked(serial);
     return S_OK;
 }
@@ -2281,9 +2326,26 @@ static WINAPI HRESULT tt_CoPushServiceDomain(tt::IUnknown *pObjContext)
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
     { tt::AppCall app; pObjContext->AddRef(); }
     uint64_t serial = tt_issuer();
-    tt::ScopedLock l(g_state_lock);
-    g_service_domains[serial].push_back(pObjContext);
-    sync_thread_state_live_locked();
+    {
+        tt::ScopedLock l(g_state_lock);
+        auto it = g_service_domains.find(serial);
+        if (it == g_service_domains.end()) {
+            if (!tt::try_hash_insert_probe(g_service_domains)) {
+                l.unlock();
+                tt::com_release_safe(pObjContext);
+                return E_OUTOFMEMORY;
+            }
+            it = g_service_domains.emplace(serial, std::vector<tt::IUnknown *>{}).first;
+        }
+        if (!tt::try_vec_grow(it->second, it->second.size() + 1)) {
+            maybe_prune_service_domain_locked(serial);
+            l.unlock();
+            tt::com_release_safe(pObjContext);
+            return E_OUTOFMEMORY;
+        }
+        it->second.push_back(pObjContext);
+        sync_thread_state_live_locked();
+    }
     return S_OK;
 }
 
@@ -2368,7 +2430,7 @@ static WINAPI HRESULT tt_CoDeactivateObject(tt::IUnknown *pUnk, tt::IUnknown **p
     { tt::AppCall app; pUnk->AddRef(); }
     refs.hold(pUnk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
 
-    DeactivationCookieImpl *cookie = new (std::nothrow) DeactivationCookieImpl(pUnk);
+    DeactivationCookieImpl *cookie = DeactivationCookieImpl::create(pUnk);
     if (!cookie) return E_OUTOFMEMORY;
     refs.give(pUnk);
     if (!tt_poke(ppCookie, static_cast<tt::IUnknown *>(cookie))) {
@@ -2591,6 +2653,11 @@ static WINAPI HRESULT tt_CoVrfGetThreadState(void **ppvState)
         auto it_sd = g_service_domains.find(serial);
         if (it_sd != g_service_domains.end()) sd_depth = (uint32_t)it_sd->second.size();
         cancel_depth = live_cancel_depth_locked(serial);
+        if (!tt::try_hash_insert_probe(g_live_vrf_states)) {
+            l.unlock();
+            tt_heap_free(vs);
+            return E_OUTOFMEMORY;
+        }
         g_live_vrf_states.insert(vs);
     }
 

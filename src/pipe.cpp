@@ -2658,7 +2658,9 @@ struct SidecarWatch {
         char path[32]; snprintf(path, sizeof path, "/proc/self/fd/%d", p->n->fd);
         tt::ScopedLock l(side_lock);
         if (side_ino < 0) __atomic_store_n(&side_ino, inotify_init1(IN_NONBLOCK | IN_CLOEXEC), __ATOMIC_RELEASE);
-        if (side_ino < 0 || inotify_add_watch(side_ino, path, IN_ATTRIB) < 0 || (fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) return false;
+        if (side_ino < 0 || inotify_add_watch(side_ino, path, IN_ATTRIB) < 0 ||
+            !tt::try_vec_grow(side_waits, side_waits.size() + 1) ||
+            (fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) return false;
         side_waits.push_back({ p, fd, tt_issuer() });
         __atomic_add_fetch(&side_count, 1, __ATOMIC_SEQ_CST);
         return true;
@@ -3933,6 +3935,7 @@ static void conn_wake_flush(pipe_dir_q &q)
 /* an eventfd that conn_wake_flush writes to, for a thread that sleeps until the direction moves (c->mu held); -1: out of descriptors */
 static int conn_efd_add_locked(pipe_dir_q &dq)
 {
+    if (!tt::try_vec_grow(dq.sync_rd_efds, dq.sync_rd_efds.size() + 1)) return -1;
     int fd;
     if (!dq.sync_rd_efd_pool.empty()) { fd = dq.sync_rd_efd_pool.back(); dq.sync_rd_efd_pool.pop_back(); }
     else fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -3956,7 +3959,7 @@ static void conn_efd_back(pipe_conn *c, int d, int fd, bool signaled = false)
         tt::ScopedLock l(c->mu);
         pipe_dir_q &dq = c->dir[d];
         if (conn_efd_unlist_locked(dq, fd)) signaled = true;
-        if (dq.sync_rd_efd_pool.size() < 4) {
+        if (dq.sync_rd_efd_pool.size() < 4 && tt::try_vec_grow(dq.sync_rd_efd_pool, dq.sync_rd_efd_pool.size() + 1)) {
             if (signaled) {
                 uint64_t sink = 0;
                 ssize_t rr;

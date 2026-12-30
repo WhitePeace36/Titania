@@ -3339,15 +3339,18 @@ void seed_volatile(Key *m)
         if (!r.feature_set) r.feature_set = 0x2000BFFF;
         uint32_t ucode = 1;
         if (FILE *f = fopen("/proc/cpuinfo", "re")) {
-            char l[512];
-            while (fgets(l, sizeof l, f)) {
-                if (*l == '\n' && r.model != "Unknown CPU") break;   /* the next processors say the same, the kernel asks each one */
-                char *col = strchr(l, ':');
-                if (!col) continue;
-                std::string v(col + 2); while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back();
-                if (!strncmp(l, "model name", 10) && r.model == "Unknown CPU") r.model = v;
-                else if (!strncmp(l, "vendor_id", 9)) r.vendor = v;
-                else if (!strncmp(l, "microcode", 9) && ucode == 1) {
+            std::string l;
+            while (tt_getline_str(f, l)) {
+                if ((l.empty() || l[0] == '\n') && r.model != "Unknown CPU") break;   /* the next processors say the same, the kernel asks each one */
+                size_t col = l.find(':');
+                if (col == std::string::npos) continue;
+                size_t vs = col + 1;
+                if (vs < l.size() && l[vs] == ' ') vs++;
+                std::string v = l.substr(vs);
+                while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back();
+                if (!l.compare(0, 10, "model name") && r.model == "Unknown CPU") r.model = v;
+                else if (!l.compare(0, 9, "vendor_id")) r.vendor = v;
+                else if (!l.compare(0, 9, "microcode") && ucode == 1) {
                     unsigned long u = strtoul(v.c_str(), nullptr, 0);
                     if (u) ucode = (uint32_t)u;
                 }
@@ -6258,8 +6261,6 @@ static void fonts_open(HANDLE parent, const char16_t *sub)
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     if (__atomic_load_n(&done, __ATOMIC_ACQUIRE) || !sub || reg.no_seed || !may_be_hklm(parent)) return;
     if (!path_has_comp(sub, u"fonts")) return;
-    tt::ScopedLock fl(mu);
-    if (__atomic_load_n(&done, __ATOMIC_RELAXED)) return;
     std::unique_ptr<char[]> dir(new (std::nothrow) char[4096]);
     std::vector<std::string> files;
     if (dir) {
@@ -6277,6 +6278,8 @@ static void fonts_open(HANDLE parent, const char16_t *sub)
         }
     }
     std::sort(files.begin(), files.end());
+    tt::ScopedLock fl(mu);
+    if (__atomic_load_n(&done, __ATOMIC_RELAXED)) return;
     if (!files.empty()) {
         RegLock l;
         refresh_all();

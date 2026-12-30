@@ -911,8 +911,13 @@ NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T 
         std::u16string key = fold_ci(name);
         tt::ScopedLock l(g_port_reg_lock);
         auto it = g_port_registry.find(key);
-        if (it != g_port_registry.end() && !it->second.expired()) return ST_OBJECT_NAME_COLLISION;
-        g_port_registry[key] = ch;
+        if (it != g_port_registry.end()) {
+            if (!it->second.expired()) return ST_OBJECT_NAME_COLLISION;
+            it->second = ch;
+        } else {
+            if (!tt::try_hash_insert_probe(g_port_registry)) return ST_NO_MEMORY;
+            g_port_registry.emplace(std::move(key), ch);
+        }
     }
 
     tt_object *po = nullptr;

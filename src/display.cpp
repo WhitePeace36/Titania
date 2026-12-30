@@ -608,11 +608,28 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
         if (dname && dn) dname[0] = 0;
         return;
     }
-    tt::ScopedLock l(names_lock);
-    if (!names_loaded) {
-        names_loaded = true;
-        names_have_bid = tt_boot_id(names_bid);
-        if (names_have_bid) {
+    uint32_t key = (uint32_t)ven << 16 | dev;
+    bool need_load = false;
+    {
+        tt::ScopedLock l(names_lock);
+        if (!names_loaded) {
+            need_load = true;
+        } else {
+            for (int i = 0; i < names_count; i++) {
+                if (names_cache[i].key == key) {
+                    if (vname && vn) snprintf(vname, vn, "%s", names_cache[i].ven);
+                    if (dname && dn) snprintf(dname, dn, "%s", names_cache[i].dev);
+                    return;
+                }
+            }
+        }
+    }
+    if (need_load) {
+        char bid[37] = {};
+        bool have_bid = tt_boot_id(bid);
+        pci_name_cache_entry loaded[8] = {};
+        int loaded_cnt = 0;
+        if (have_bid) {
             const char *rt = tt_rt_dir();
             std::vector<uint8_t> raw;
             bool ok = (rt && *rt) ? tt_cache_read_file((std::string(rt) + "/pci-names").c_str(), 1, raw, 64u << 10)
@@ -622,24 +639,31 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
                 size_t blen = raw.size() - sizeof(tt_cache_head);
                 pci_name_disk_hdr hdr;
                 memcpy(&hdr, body, sizeof hdr);
-                if (!memcmp(hdr.boot, names_bid, 36) && hdr.count <= 8 &&
+                if (!memcmp(hdr.boot, bid, 36) && hdr.count <= 8 &&
                     blen == sizeof hdr + (size_t)hdr.count * sizeof(pci_name_cache_entry)) {
-                    if (hdr.count) memcpy(names_cache, body + sizeof hdr, (size_t)hdr.count * sizeof(pci_name_cache_entry));
+                    if (hdr.count) memcpy(loaded, body + sizeof hdr, (size_t)hdr.count * sizeof(pci_name_cache_entry));
                     for (uint32_t i = 0; i < hdr.count; i++) {
-                        names_cache[i].dev[sizeof names_cache[i].dev - 1] = 0;
-                        names_cache[i].ven[sizeof names_cache[i].ven - 1] = 0;
+                        loaded[i].dev[sizeof loaded[i].dev - 1] = 0;
+                        loaded[i].ven[sizeof loaded[i].ven - 1] = 0;
                     }
-                    names_count = (int)hdr.count;
+                    loaded_cnt = (int)hdr.count;
                 }
             }
         }
-    }
-    uint32_t key = (uint32_t)ven << 16 | dev;
-    for (int i = 0; i < names_count; i++) {
-        if (names_cache[i].key == key) {
-            if (vname && vn) snprintf(vname, vn, "%s", names_cache[i].ven);
-            if (dname && dn) snprintf(dname, dn, "%s", names_cache[i].dev);
-            return;
+        tt::ScopedLock l(names_lock);
+        if (!names_loaded) {
+            names_loaded = true;
+            names_have_bid = have_bid;
+            if (have_bid) memcpy(names_bid, bid, sizeof names_bid);
+            if (loaded_cnt) memcpy(names_cache, loaded, (size_t)loaded_cnt * sizeof(pci_name_cache_entry));
+            names_count = loaded_cnt;
+        }
+        for (int i = 0; i < names_count; i++) {
+            if (names_cache[i].key == key) {
+                if (vname && vn) snprintf(vname, vn, "%s", names_cache[i].ven);
+                if (dname && dn) snprintf(dname, dn, "%s", names_cache[i].dev);
+                return;
+            }
         }
     }
     pci_name_cache_entry entry = {};
@@ -677,17 +701,33 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
         for (char *s : { entry.ven, entry.dev }) { size_t n = strlen(s); while (n && (s[n - 1] == '\n' || s[n - 1] == ' ')) s[--n] = 0; }
         break;
     }
-    int slot = names_count < 8 ? names_count++ : 7;
-    names_cache[slot] = entry;
-    if (opened && names_have_bid && names_count > 0) {
-        pci_name_disk_hdr hdr = {};
-        memcpy(hdr.boot, names_bid, 36);
-        hdr.count = (uint32_t)names_count;
-        std::string buf((const char *)&hdr, sizeof hdr);
-        buf.append((const char *)names_cache, (size_t)names_count * sizeof(pci_name_cache_entry));
-        const char *rt = tt_rt_dir();
-        if (rt && *rt) tt_cache_write_file((std::string(rt) + "/pci-names").c_str(), 1, buf, 0600);
-        else tt_cache_write("pci-names", 1, buf);
+    struct { pci_name_disk_hdr hdr; pci_name_cache_entry entries[8]; } snap{};
+    size_t snap_len = 0;
+    {
+        tt::ScopedLock l(names_lock);
+        bool exists = false;
+        for (int i = 0; i < names_count; i++) {
+            if (names_cache[i].key == key) { entry = names_cache[i]; exists = true; break; }
+        }
+        if (!exists) {
+            int slot = names_count < 8 ? names_count++ : 7;
+            names_cache[slot] = entry;
+            if (opened && names_have_bid && names_count > 0) {
+                memcpy(snap.hdr.boot, names_bid, 36);
+                snap.hdr.count = (uint32_t)names_count;
+                memcpy(snap.entries, names_cache, (size_t)names_count * sizeof(pci_name_cache_entry));
+                snap_len = sizeof(snap.hdr) + (size_t)names_count * sizeof(pci_name_cache_entry);
+            }
+        }
+    }
+    if (snap_len) {
+        std::string save_buf;
+        if (tt::try_str_reserve(save_buf, snap_len)) {
+            save_buf.assign((const char *)&snap, snap_len);
+            const char *rt = tt_rt_dir();
+            if (rt && *rt) tt_cache_write_file((std::string(rt) + "/pci-names").c_str(), 1, save_buf, 0600);
+            else tt_cache_write("pci-names", 1, save_buf);
+        }
     }
     if (vname && vn) snprintf(vname, vn, "%s", entry.ven);
     if (dname && dn) snprintf(dname, dn, "%s", entry.dev);

@@ -136,13 +136,6 @@ static constexpr tt::DispMember kIServerXMLHTTPRequest2[] = {
 static constexpr tt::DispTable kRequest = { kIXMLHTTPRequest, std::size(kIXMLHTTPRequest), nullptr, true };
 static constexpr tt::DispTable kServerRequest = { kIServerXMLHTTPRequest2, std::size(kIServerXMLHTTPRequest2), &kRequest, true };
 
-static bool probe_vtable(const void *obj, size_t slots)
-{
-    if (!obj || !tt_mem_readable(obj, sizeof(void *))) return false;
-    void *vt = nullptr;
-    memcpy(&vt, obj, sizeof(vt));
-    return vt && tt_mem_readable(vt, slots * sizeof(void *));
-}
 static std::string url_origin(const std::string &u)
 {
     size_t c = u.find("://");
@@ -497,12 +490,12 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         }
                         if (qs_hr >= 0 && sm) {
                             refs.hold(sm, safe_rel);
-                            if (probe_vtable(sm, 4)) {
-                                void **svt = *(void ***)sm;
+                            void *sid_fn = nullptr;
+                            if (tt_peek_com_slot(sm, 3, &sid_fn)) {
                                 typedef HRESULT (WINAPI *get_sid_t)(IUnknown *, BYTE *, DWORD *, DWORD_PTR);
                                 BYTE sid[512]; DWORD cb = sizeof(sid);
                                 HRESULT sid_hr = E_FAIL;
-                                if (svt[3] && tt_code_callable(svt[3])) { tt::AppCall app; sid_hr = ((get_sid_t)svt[3])(sm, sid, &cb, 0); }
+                                { tt::AppCall app; sid_hr = ((get_sid_t)sid_fn)(sm, sid, &cb, 0); }
                                 if (sid_hr >= 0 && cb > 4 && cb <= sizeof(sid)) {
                                     /* SecurityId format: "<scheme>:<host>" + 4-byte zone DWORD */
                                     std::string raw((const char *)sid, cb - 4);
@@ -516,36 +509,41 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                             }
                             refs.undo(sm);
                         }
-                    } else if (doc2 && probe_vtable(doc2, 41)) {
-                        void **vt = *(void ***)doc2;
-                        typedef HRESULT (WINAPI *get_all_t)(IUnknown *, IUnknown **);
-                        typedef HRESULT (WINAPI *get_len_t)(IUnknown *, LONG *);
-                        typedef HRESULT (WINAPI *get_url_t)(IUnknown *, BSTR *);
-                        IUnknown *all = NULL;
-                        HRESULT all_hr = E_FAIL;
-                        if (vt[8] && tt_code_callable(vt[8])) { tt::AppCall app; all_hr = ((get_all_t)vt[8])(doc2, &all); }
-                        if (all_hr >= 0 && all) {
-                            refs.hold(all, safe_rel);
-                            if (probe_vtable(all, 10)) {
-                                void **avt = *(void ***)all;
-                                LONG len = 0;
-                                if (avt[9] && tt_code_callable(avt[9])) { tt::AppCall app; ((get_len_t)avt[9])(all, &len); }
-                            }
-                            refs.undo(all);
-                        }
-                        BSTR u = NULL;
-                        HRESULT url_hr = E_FAIL;
-                        if (vt[40] && tt_code_callable(vt[40])) { tt::AppCall app; url_hr = ((get_url_t)vt[40])(doc2, &u); }
-                        if (url_hr >= 0 && u) {
-                            size_t ulen = 0;
-                            if (tt_safe_cwcsnlen(u, SIZE_MAX, &ulen)) {
-                                std::string du = utf8(u);
-                                if (!du.empty()) {
-                                    tt::ScopedLock l(owner->mu);
-                                    if (owner->site == probe) owner->site_url = std::move(du);
+                    } else if (doc2) {
+                        void *all_fn = nullptr;
+                        if (tt_peek_com_slot(doc2, 8, &all_fn)) {
+                            typedef HRESULT (WINAPI *get_all_t)(IUnknown *, IUnknown **);
+                            typedef HRESULT (WINAPI *get_len_t)(IUnknown *, LONG *);
+                            IUnknown *all = NULL;
+                            HRESULT all_hr = E_FAIL;
+                            { tt::AppCall app; all_hr = ((get_all_t)all_fn)(doc2, &all); }
+                            if (all_hr >= 0 && all) {
+                                refs.hold(all, safe_rel);
+                                void *len_fn = nullptr;
+                                if (tt_peek_com_slot(all, 9, &len_fn)) {
+                                    LONG len = 0;
+                                    { tt::AppCall app; ((get_len_t)len_fn)(all, &len); }
                                 }
+                                refs.undo(all);
                             }
-                            tt_SysFreeString(u);
+                        }
+                        void *url_fn = nullptr;
+                        if (tt_peek_com_slot(doc2, 40, &url_fn)) {
+                            typedef HRESULT (WINAPI *get_url_t)(IUnknown *, BSTR *);
+                            BSTR u = NULL;
+                            HRESULT url_hr = E_FAIL;
+                            { tt::AppCall app; url_hr = ((get_url_t)url_fn)(doc2, &u); }
+                            if (url_hr >= 0 && u) {
+                                size_t ulen = 0;
+                                if (tt_safe_cwcsnlen(u, SIZE_MAX, &ulen)) {
+                                    std::string du = utf8(u);
+                                    if (!du.empty()) {
+                                        tt::ScopedLock l(owner->mu);
+                                        if (owner->site == probe) owner->site_url = std::move(du);
+                                    }
+                                }
+                                tt_SysFreeString(u);
+                            }
                         }
                     }
                     if (doc2) refs.undo(doc2);

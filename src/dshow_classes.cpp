@@ -446,11 +446,16 @@ static inline bool safe_double_to_reftime(double t, REFERENCE_TIME *out)
     return true;
 }
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+template <class T>
+static inline HRESULT ds_qi(T *u, const GUID &iid, void **out)
+{
+    return tt::com_qi_guest(static_cast<tt::IUnknown *>(u), iid, out);
+}
+template <class T>
+static inline HRESULT ds_qi(const std::shared_ptr<T> &u, const GUID &iid, void **out)
+{
+    return tt::com_qi_guest(static_cast<tt::IUnknown *>(u.get()), iid, out);
+}
 
 /* Stage <2 GiB guest-heap buffers/strings across guest COM AppCalls on non-LAA i386. */
 static WCHAR *alloc_guest_wstr(const char16_t *s, size_t len)
@@ -547,8 +552,9 @@ static HRESULT co_create_helper(const GUID &clsid, const GUID &iid, void **out)
         typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
         auto fn = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
         if (fn) {
-            StackGuid g_clsid(clsid), g_iid(iid);
-            hr = fn(&g_clsid.g, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &g_iid.g, out);
+            tt::StackGuid g_clsid(clsid), g_iid(iid);
+            if (!g_clsid || !g_iid) return E_OUTOFMEMORY;
+            hr = fn(g_clsid.ptr(), nullptr, 1 /* CLSCTX_INPROC_SERVER */, g_iid.ptr(), out);
         }
     }
     return hr;
@@ -561,8 +567,9 @@ static HRESULT co_create_agg_via_ole32(const GUID &clsid, tt::IUnknown *outer, c
     typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
     auto fn = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
     if (fn) {
-        StackGuid g_clsid(clsid), g_iid(iid);
-        HRESULT hr = fn(&g_clsid.g, outer, 1 /* CLSCTX_INPROC_SERVER */, &g_iid.g, out);
+        tt::StackGuid g_clsid(clsid), g_iid(iid);
+        if (!g_clsid || !g_iid) return E_OUTOFMEMORY;
+        HRESULT hr = fn(g_clsid.ptr(), outer, 1 /* CLSCTX_INPROC_SERVER */, g_iid.ptr(), out);
         if (hr != (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */) return hr;
     }
     if (outer) return CLASS_E_NOAGGREGATION;
@@ -2101,8 +2108,7 @@ static HRESULT seq_stream_of(void *pStm, ISeqStream_ds **out)
 {
     if (!pStm || !tt_probe_com_iface(pStm, 3, true)) return E_POINTER;
     ISeqStream_ds *stm = nullptr;
-    HRESULT hr;
-    { tt::AppCall ac; hr = static_cast<tt::IUnknown *>(pStm)->QueryInterface(StackGuid(IID_ISeqStream_ds), (void **)&stm); }
+    HRESULT hr = ds_qi(static_cast<tt::IUnknown *>(pStm), IID_ISeqStream_ds, (void **)&stm);
     if (hr < 0 || !stm) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_iface(stm, 5, true)) { tt::com_release_safe(stm); return E_FAIL; }
     *out = stm;
@@ -2186,7 +2192,7 @@ public:
             HRESULT hr = co_create_helper(CLSID_DMOWrapperFilter, IID_IUnknown, (void **)&wrap);
             if (hr < 0 || !wrap) return hr < 0 ? hr : E_FAIL;
             IDMOWrapperFilter_ *init = nullptr;
-            if (wrap->QueryInterface(StackGuid(IID_IDMOWrapperFilter_), (void **)&init) >= 0 && init) {
+            if (ds_qi(wrap, IID_IDMOWrapperFilter_, (void **)&init) >= 0 && init) {
                 hr = init->Init(target_clsid_, category_);
                 init->Release();
             }
@@ -2199,7 +2205,7 @@ public:
         HRESULT hr = co_create_helper(target_clsid_, IID_IUnknown, (void **)&obj);
         if (hr < 0 || !obj) return hr < 0 ? hr : E_FAIL;
         IPersistPropertyBag_ *ppb = nullptr;
-        if (obj->QueryInterface(StackGuid(IID_IPersistPropertyBag_), (void **)&ppb) >= 0 && ppb) {
+        if (ds_qi(obj, IID_IPersistPropertyBag_, (void **)&ppb) >= 0 && ppb) {
             IPropertyBag_ *bag = nullptr;
             if (BindToStorage(nullptr, nullptr, IID_IPropertyBag_, (void **)&bag) >= 0 && bag) {
                 (void)ppb->Load(bag, nullptr);
@@ -4009,7 +4015,7 @@ public:
             /* AVI Mux output pin creates its own allocator (32 buffers, cbBuffer=0, align=1) and notifies read-only. */
             IMemInputPin_ *in = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = peer->QueryInterface(StackGuid(IID_IMemInputPin), (void **)&in); }
+            qhr = ds_qi(peer, IID_IMemInputPin, (void **)&in);
             if (qhr < 0 || !in) return E_NOINTERFACE;
             tt::CallRefs refs;
             refs.hold(in, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
@@ -4035,7 +4041,7 @@ public:
             /* SmartTee shares its input pin's allocator with Capture and Preview outputs. */
             IMemInputPin_ *in = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = peer->QueryInterface(StackGuid(IID_IMemInputPin), (void **)&in); }
+            qhr = ds_qi(peer, IID_IMemInputPin, (void **)&in);
             if (qhr < 0 || !in) return E_NOINTERFACE;
             tt::CallRefs refs;
             refs.hold(in, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
@@ -4058,7 +4064,7 @@ public:
             /* AudioRecord always uses its own MemoryAllocator (ignoring downstream GetAllocator). */
             IMemInputPin_ *in = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = peer->QueryInterface(StackGuid(IID_IMemInputPin), (void **)&in); }
+            qhr = ds_qi(peer, IID_IMemInputPin, (void **)&in);
             if (qhr < 0 || !in) return E_NOINTERFACE;
             tt::CallRefs refs;
             refs.hold(in, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
@@ -7034,22 +7040,32 @@ public:
         };
         std::vector<StreamInfo> streams;
         size_t movi_off = 0, movi_end = 0;
-        auto scan = [&](auto &&self, size_t pos, size_t end, int depth) -> void {
-            if (depth > 4) return;
+        std::vector<std::pair<size_t, size_t>> stack;
+        if (!tt::try_vec_grow(stack, 8)) return E_OUTOFMEMORY;
+        stack.push_back({ 12, buf.size() });
+        while (!stack.empty()) {
+            auto [pos, end] = stack.back();
+            stack.pop_back();
             while (pos + 8 <= end) {
                 DWORD csz = 0;
                 memcpy(&csz, buf.data() + pos + 4, 4);
                 size_t data = pos + 8;
                 if (csz > end - data) break;
+                size_t step = (size_t)csz + (csz & 1u);
+                size_t next_pos = (step <= end - data) ? (data + step) : end;
                 if (memcmp(buf.data() + pos, "LIST", 4) == 0 && csz >= 4) {
-                    if (memcmp(buf.data() + data, "strl", 4) == 0) {
-                        streams.emplace_back();
-                        self(self, data + 4, data + csz, depth + 1);
-                    } else if (memcmp(buf.data() + data, "movi", 4) == 0) {
+                    if (memcmp(buf.data() + data, "movi", 4) == 0) {
                         movi_off = data + 4;
                         movi_end = data + csz;
                     } else {
-                        self(self, data + 4, data + csz, depth + 1);
+                        if (memcmp(buf.data() + data, "strl", 4) == 0) {
+                            if (!tt::try_vec_grow(streams, streams.size() + 1)) return E_OUTOFMEMORY;
+                            streams.emplace_back();
+                        }
+                        if (!tt::try_vec_grow(stack, stack.size() + 2)) return E_OUTOFMEMORY;
+                        if (next_pos + 8 <= end) stack.push_back({ next_pos, end });
+                        stack.push_back({ data + 4, data + csz });
+                        break;
                     }
                 } else if (memcmp(buf.data() + pos, "strh", 4) == 0 && csz >= 36 && !streams.empty()) {
                     auto &s = streams.back();
@@ -7062,12 +7078,10 @@ public:
                 } else if (memcmp(buf.data() + pos, "strf", 4) == 0 && !streams.empty()) {
                     streams.back().strf.assign(buf.data() + data, buf.data() + data + csz);
                 }
-                size_t step = (size_t)csz + (csz & 1u);
                 if (step > end - data) break;
                 pos = data + step;
             }
-        };
-        scan(scan, 12, buf.size(), 0);
+        }
         if (streams.empty()) return VFW_E_TYPE_NOT_ACCEPTED;
         std::vector<int> pin_of(streams.size(), -1);   /* AVI stream number -> outs_ index (skipped streams: -1) */
         for (size_t idx = 0; idx < streams.size(); ++idx) {
@@ -7366,7 +7380,7 @@ public:
         if (!peer || !tt_probe_com_iface(peer, 3, true)) return E_POINTER;
         IAsyncReader_ *rdr = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = peer->QueryInterface(StackGuid(IID_IAsyncReader), (void **)&rdr); }
+        qhr = ds_qi(peer, IID_IAsyncReader, (void **)&rdr);
         if (qhr < 0 || !rdr) return E_NOINTERFACE;
         tt::CallRefs refs;
         refs.hold(rdr, [](void *x) { tt::com_release_safe(static_cast<IAsyncReader_ *>(x)); });
@@ -7444,32 +7458,47 @@ public:
                     AM_MEDIA_TYPE *dmt = nullptr;
                     HRESULT ghr = S_FALSE;
                     { tt::AppCall ac; ghr = s->GetMediaType(&dmt); }
-                    if (ghr == S_OK && dmt && tt_mem_readable(dmt, sizeof(*dmt))) {
+                    AM_MEDIA_TYPE dmt_snap{};
+                    if (ghr == S_OK && dmt && tt_probe_peek_copy(&dmt_snap, dmt, sizeof(dmt_snap))) {
                         srefs.hold(dmt, [](void *x) { if (tt_mem_writable(x, sizeof(AM_MEDIA_TYPE))) ds::mt_delete(static_cast<AM_MEDIA_TYPE *>(x)); });
-                        const BITMAPINFOHEADER_ *dbih = ds::mt_bih(dmt);
+                        BITMAPINFOHEADER_ dbih_snap{};
+                        VIDEOINFOHEADER_ dvih_snap{};
+                        bool have_bih = false, have_vih = false;
+                        if (dmt_snap.pbFormat) {
+                            if ((dmt_snap.formattype == FORMAT_VideoInfo || dmt_snap.formattype == FORMAT_MPEGVideo) &&
+                                dmt_snap.cbFormat >= sizeof(VIDEOINFOHEADER_) &&
+                                tt_probe_peek_copy(&dvih_snap, dmt_snap.pbFormat, sizeof(VIDEOINFOHEADER_))) {
+                                dbih_snap = dvih_snap.bmiHeader;
+                                have_bih = true;
+                                have_vih = (dmt_snap.formattype == FORMAT_VideoInfo);
+                            } else if (dmt_snap.formattype == FORMAT_VideoInfo2 &&
+                                       dmt_snap.cbFormat >= sizeof(VIDEOINFOHEADER2_)) {
+                                VIDEOINFOHEADER2_ dvih2{};
+                                if (tt_probe_peek_copy(&dvih2, dmt_snap.pbFormat, sizeof(VIDEOINFOHEADER2_))) {
+                                    dbih_snap = dvih2.bmiHeader;
+                                    have_bih = true;
+                                }
+                            }
+                        }
                         uint64_t dstride = 0;
-                        if (dmt->majortype == MEDIATYPE_Video && dmt->subtype == op->mt_.subtype &&
-                            dbih && dbih->biCompression == 0 /* BI_RGB */ &&
-                            dbih->biWidth > 0 && dbih->biHeight != 0 && dbih->biHeight != INT32_MIN &&
-                            dbih->biBitCount == src_bpp &&
-                            tt_dib_stride((uint64_t)dbih->biWidth, (uint32_t)dbih->biBitCount, &dstride) && dstride > 0) {
-                            LONG dw = dbih->biWidth;
-                            LONG dh = dbih->biHeight < 0 ? -dbih->biHeight : dbih->biHeight;
-                            op->dst_top_down_ = dbih->biHeight < 0;
+                        if (dmt_snap.majortype == MEDIATYPE_Video && dmt_snap.subtype == op->mt_.subtype &&
+                            have_bih && dbih_snap.biCompression == 0 /* BI_RGB */ &&
+                            dbih_snap.biWidth > 0 && dbih_snap.biHeight != 0 && dbih_snap.biHeight != INT32_MIN &&
+                            dbih_snap.biBitCount == src_bpp &&
+                            tt_dib_stride((uint64_t)dbih_snap.biWidth, (uint32_t)dbih_snap.biBitCount, &dstride) && dstride > 0) {
+                            LONG dw = dbih_snap.biWidth;
+                            LONG dh = dbih_snap.biHeight < 0 ? -dbih_snap.biHeight : dbih_snap.biHeight;
+                            op->dst_top_down_ = dbih_snap.biHeight < 0;
                             op->dst_w_ = dw;
                             op->dst_h_ = dh;
                             op->dst_stride_ = dstride;
                             op->dst_rc_ = { 0, 0, dw, dh };
-                            if (dmt->formattype == FORMAT_VideoInfo && dmt->pbFormat &&
-                                dmt->cbFormat >= sizeof(VIDEOINFOHEADER_) &&
-                                tt_mem_readable(dmt->pbFormat, sizeof(VIDEOINFOHEADER_))) {
-                                const auto *dvih = (const VIDEOINFOHEADER_ *)dmt->pbFormat;
-                                if (dvih->rcTarget.left >= 0 && dvih->rcTarget.top >= 0 &&
-                                    dvih->rcTarget.right > dvih->rcTarget.left &&
-                                    dvih->rcTarget.bottom > dvih->rcTarget.top &&
-                                    dvih->rcTarget.right <= dw && dvih->rcTarget.bottom <= dh) {
-                                    op->dst_rc_ = dvih->rcTarget;
-                                }
+                            if (have_vih &&
+                                dvih_snap.rcTarget.left >= 0 && dvih_snap.rcTarget.top >= 0 &&
+                                dvih_snap.rcTarget.right > dvih_snap.rcTarget.left &&
+                                dvih_snap.rcTarget.bottom > dvih_snap.rcTarget.top &&
+                                dvih_snap.rcTarget.right <= dw && dvih_snap.rcTarget.bottom <= dh) {
+                                op->dst_rc_ = dvih_snap.rcTarget;
                             }
                             op->has_dyn_fmt_ = true;
                         }
@@ -8012,10 +8041,11 @@ public:
             tt_module *m = tt_load_library("ddraw.dll", nullptr);
             auto ddce = m ? (ddce_t)tt_get_proc_address(m, "DirectDrawCreateEx", 0) : nullptr;
             if (!ddce) return E_FAIL;
-            StackGuid dd7_iid(IID_IDirectDraw7_ds);
+            tt::StackGuid dd7_iid(IID_IDirectDraw7_ds);
+            if (!dd7_iid) return E_OUTOFMEMORY;
             IDD7_VMR *raw_dd = nullptr;
             HRESULT hr;
-            { tt::AppCall ac; hr = ddce(nullptr, (void **)&raw_dd, &dd7_iid.g, nullptr); }
+            { tt::AppCall ac; hr = ddce(nullptr, (void **)&raw_dd, dd7_iid.ptr(), nullptr); }
             if (hr < 0 || !raw_dd) return hr < 0 ? hr : E_FAIL;
             std::shared_ptr<IDD7_VMR> created = make_com_shared(raw_dd, false);
             created->SetCooperativeLevel(nullptr, 0x00000008 /* DDSCL_NORMAL */);
@@ -8052,7 +8082,7 @@ public:
             static const GUID kIID_IDirectDraw1 = { 0x6C14DB80, 0xA733, 0x11CE, { 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60 } };
             static const GUID kIID_IDirectDrawSurface7 = { 0x06675a80, 0x3b9b, 0x11d2, { 0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b } };
             IDD7_VMR *dd1 = nullptr;
-            hr = dd->QueryInterface(StackGuid(kIID_IDirectDraw1), (void **)&dd1);
+            hr = ds_qi(dd, kIID_IDirectDraw1, (void **)&dd1);
             if (hr >= 0 && dd1) {
                 desc.dwSize = TT_64 ? 120u : 108u; /* sizeof(DDSURFACEDESC) */
                 std::vector<IDDSurf1_VMR *> chain;
@@ -8070,7 +8100,7 @@ public:
                     }
                 }
                 if (hr >= 0 && !chain.empty())
-                    hr = chain[0]->QueryInterface(StackGuid(kIID_IDirectDrawSurface7), &raw_surf);
+                    hr = ds_qi(chain[0], kIID_IDirectDrawSurface7, &raw_surf);
                 for (size_t i = chain.size(); i > 0; --i) chain[i - 1]->Release();
                 dd1->Release();
             }
@@ -9029,7 +9059,7 @@ IMediaSeeking_ *SeekingPassThruSeeking::upstream()
         refs.hold(peer, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
         if (!tt_probe_com_iface(peer, 3, true)) return nullptr;
         HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = peer->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms); }
+        qhr = ds_qi(peer, IID_IMediaSeeking, (void **)&ms);
         if (qhr < 0 || !ms) return nullptr;
         ms_ref.hold(ms, [](void *x) { tt::com_release_safe(static_cast<IMediaSeeking_ *>(x)); });
     }
@@ -9888,7 +9918,7 @@ public:
         if (hr < 0) return hr;
         IMemInputPin_ *mip = nullptr;
         HRESULT mhr;
-        { tt::AppCall app; mhr = recv->QueryInterface(StackGuid(IID_IMemInputPin), (void **)&mip); }
+        mhr = ds_qi(recv, IID_IMemInputPin, (void **)&mip);
         if (mhr >= 0 && mip) {
             refs.hold(mip, [](void *x) { tt::com_release_safe(static_cast<IMemInputPin_ *>(x)); });
             if (tt_probe_com_slots(mip, { 3, 4 })) {
@@ -10276,7 +10306,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
             if (peer_raw && tt_probe_com_iface(peer_raw, 3, true) && f->GetCurrentStreamTime(&now) == S_OK) {
                 IQualityControl_ *qc = nullptr;
                 HRESULT qhr = E_NOINTERFACE;
-                { tt::AppCall ac; qhr = peer_raw->QueryInterface(StackGuid(IID_IQualityControl), (void **)&qc); }
+                qhr = ds_qi(peer_raw, IID_IQualityControl, (void **)&qc);
                 if (qhr >= 0 && qc) {
                     vrefs.hold(qc, [](void *x) { tt::com_release_safe(static_cast<IQualityControl_ *>(x)); });
                     if (tt_probe_com_slots(qc, { 3 })) {
@@ -10421,7 +10451,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         if (chr == S_OK && tt_probe_com_iface(peer_snap.get(), 3, true)) {
             IQualityControl_ *qc = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = peer_snap->QueryInterface(StackGuid(IID_IQualityControl), (void **)&qc); }
+            qhr = ds_qi(peer_snap, IID_IQualityControl, (void **)&qc);
             if (qhr >= 0 && qc) {
                 tt::CallRefs qrefs;
                 qrefs.hold(qc, [](void *p) { tt::com_release_safe((IQualityControl_ *)p); });
@@ -10886,7 +10916,7 @@ static HRESULT build_ddraw_videoinfo_mt(AM_MEDIA_TYPE *mt, const GUID &sub, LONG
             prets.hold(vi, [](void *p) { tt_CoTaskMemFree(p); });
             IDDPal_AMS *ddp = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = pal->QueryInterface(StackGuid(IID_IDirectDrawPalette_AMS), (void **)&ddp); }
+            qhr = ds_qi(pal, IID_IDirectDrawPalette_AMS, (void **)&ddp);
             if (qhr >= 0 && ddp) {
                 prets.hold(ddp, [](void *p) { tt::com_release_safe((IDDPal_AMS *)p); });
                 if (tt_probe_com_slots(ddp, { 4 })) {
@@ -11866,7 +11896,7 @@ public:
             static const GUID IID_IDirectDraw_l = { 0x6C14DB80, 0xA733, 0x11CE, { 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60 } };
             void *dd1 = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = pDD->QueryInterface(StackGuid(IID_IDirectDraw_l), &dd1); }
+            qhr = ds_qi(pDD, IID_IDirectDraw_l, &dd1);
             if (qhr < 0 || !dd1) return E_NOINTERFACE;
             if (!tt_probe_com_iface(dd1, 3, true)) return E_NOINTERFACE;
             next = make_com_shared((tt::IUnknown *)dd1, false);
@@ -11963,7 +11993,7 @@ public:
             if (!has_rc) { rc = { 0, 0, (LONG)w, (LONG)h }; has_rc = true; }
         } else {
             /* frames are copied through IDirectDrawSurface, whichever version the caller passed */
-            HRESULT qhr = pSurface->QueryInterface(StackGuid(IID_IDirectDrawSurface_AMS), (void **)&surf);
+            HRESULT qhr = ds_qi(pSurface, IID_IDirectDrawSurface_AMS, (void **)&surf);
             if (qhr < 0 || !surf) return qhr < 0 ? qhr : E_NOINTERFACE;
             DDSD2_VMR desc{};
             desc.dwSize = kDdsdV1Size;
@@ -12482,7 +12512,7 @@ public:
         std::vector<std::shared_ptr<IPin_>> pins;
         for (auto &s : snap) {
             IPin_ *p = nullptr;
-            if (s && s->QueryInterface(StackGuid(IID_IPin), (void **)&p) >= 0 && p)
+            if (s && ds_qi(s, IID_IPin, (void **)&p) >= 0 && p)
                 pins.push_back(make_com_shared(p, false));
         }
         return ds_publish(out, new (std::nothrow) AMStreamEnumPins(std::move(pins)));
@@ -12511,7 +12541,7 @@ public:
             if (!s || !tt_probe_com_iface(s, 3, true)) continue;
             IPin_ *p = nullptr;
             HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = s->QueryInterface(StackGuid(IID_IPin), (void **)&p); }
+            qhr = ds_qi(s, IID_IPin, (void **)&p);
             if (qhr < 0 || !p) continue;
             refs.hold(p, rel_pin);
             bool match = false;
@@ -12570,8 +12600,7 @@ public:
         IMediaEventSink_ *sink = nullptr;
         if (g) {
             if (!tt_probe_com_iface(g, 3, true)) return E_INVALIDARG;
-            tt::AppCall app;
-            if (g->QueryInterface(StackGuid(IID_IMediaEventSink), (void **)&sink) < 0) sink = nullptr;
+            if (ds_qi(g, IID_IMediaEventSink, (void **)&sink) < 0) sink = nullptr;
             else if (sink && !tt_probe_com_iface(sink, 4, true)) { tt::com_release_safe(sink); sink = nullptr; }
         }
         bool had_prev = false, had_prev_sink = false;
@@ -12634,7 +12663,7 @@ public:
                 if (!tt_probe_com_iface(s, 3, true)) return E_POINTER;
                 IMediaStream_ *res = nullptr;
                 HRESULT qhr = E_NOINTERFACE;
-                { tt::AppCall app; qhr = s->QueryInterface(StackGuid(IID_IMediaStream_), (void **)&res); }
+                qhr = ds_qi(s, IID_IMediaStream_, (void **)&res);
                 if (qhr >= 0 && res && !tt_probe_poke_copy(ppMediaStream, &res, sizeof(res))) {
                     tt::com_release_safe(res);
                     return E_POINTER;
@@ -12668,7 +12697,7 @@ public:
         if (!tt_probe_com_iface(s_raw, 3, true)) return E_POINTER;
         IMediaStream_ *res = nullptr;
         HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = s_raw->QueryInterface(StackGuid(IID_IMediaStream_), (void **)&res); }
+        qhr = ds_qi(s_raw, IID_IMediaStream_, (void **)&res);
         if (qhr >= 0 && res && !tt_probe_poke_copy(ppMediaStream, &res, sizeof(res))) {
             tt::com_release_safe(res);
             return E_POINTER;
@@ -12697,7 +12726,7 @@ public:
             if (!s || !tt_probe_com_iface(s, 3, true)) continue;
             IPin_ *pin = nullptr;
             HRESULT phr = E_NOINTERFACE;
-            { tt::AppCall app; phr = s->QueryInterface(StackGuid(IID_IPin), (void **)&pin); }
+            phr = ds_qi(s, IID_IPin, (void **)&pin);
             if (phr >= 0 && pin) {
                 refs.hold(pin, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
                 IPin_ *peer = nullptr;
@@ -12709,10 +12738,7 @@ public:
                 if (chr >= 0 && peer) {
                     IMediaSeeking_ *ms = nullptr;
                     HRESULT qhr = E_NOINTERFACE;
-                    if (tt_probe_com_iface(peer, 3, true)) {
-                        tt::AppCall app;
-                        qhr = peer->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms);
-                    }
+                    if (tt_probe_com_iface(peer, 3, true)) qhr = ds_qi(peer, IID_IMediaSeeking, (void **)&ms);
                     if (qhr >= 0 && ms)
                         refs.hold(ms, [](void *x) { tt::com_release_safe(static_cast<IMediaSeeking_ *>(x)); });
                     refs.undo(peer);
@@ -12898,7 +12924,7 @@ IMediaSeeking_ *MediaStreamFilterSeeking::upstream()
         if (!tt_probe_com_iface(s_raw, 3, true)) return nullptr;
         IPin_ *pin = nullptr;
         HRESULT phr = E_NOINTERFACE;
-        { tt::AppCall app; phr = s_raw->QueryInterface(StackGuid(IID_IPin), (void **)&pin); }
+        phr = ds_qi(s_raw, IID_IPin, (void **)&pin);
         if (phr >= 0 && pin) {
             refs.hold(pin, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
             IPin_ *peer = nullptr;
@@ -12908,10 +12934,7 @@ IMediaSeeking_ *MediaStreamFilterSeeking::upstream()
                 refs.hold(peer, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
                 refs.undo(pin);
                 HRESULT qhr = E_NOINTERFACE;
-                if (tt_probe_com_iface(peer, 3, true)) {
-                    tt::AppCall app;
-                    qhr = peer->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms);
-                }
+                if (tt_probe_com_iface(peer, 3, true)) qhr = ds_qi(peer, IID_IMediaSeeking, (void **)&ms);
                 if (qhr >= 0 && ms)
                     ms_ref.hold(ms, [](void *x) { tt::com_release_safe(static_cast<IMediaSeeking_ *>(x)); });
                 else
@@ -12985,7 +13008,7 @@ public:
     {
         IMediaEventEx_ *me = nullptr;
         OAEVENT h = 0;
-        if (g->QueryInterface(StackGuid(IID_IMediaEventEx), (void **)&me) >= 0 && me) {
+        if (ds_qi(g, IID_IMediaEventEx, (void **)&me) >= 0 && me) {
             if (me->GetEventHandle(&h) >= 0) me->SetNotifyFlags(1 /* AM_MEDIAEVENT_NONOTIFY */);
             me->Release();
         }
@@ -12995,10 +13018,10 @@ public:
                                  std::shared_ptr<IMediaEventEx_> *out_me)
     {
         IMediaControl_ *mc = nullptr;
-        if (g->QueryInterface(StackGuid(IID_IMediaControl), (void **)&mc) >= 0 && mc)
+        if (ds_qi(g, IID_IMediaControl, (void **)&mc) >= 0 && mc)
             *out_mc = make_com_shared(mc, false);
         IMediaEventEx_ *me = nullptr;
-        if (g->QueryInterface(StackGuid(IID_IMediaEventEx), (void **)&me) >= 0 && me)
+        if (ds_qi(g, IID_IMediaEventEx, (void **)&me) >= 0 && me)
             *out_me = make_com_shared(me, false);
     }
     HRESULT ensure_filter(std::shared_ptr<MediaStreamFilterImpl> *out_f)
@@ -13012,7 +13035,7 @@ public:
             if (!raw_flt) return E_OUTOFMEMORY;
             std::shared_ptr<MediaStreamFilterImpl> created = make_com_shared(raw_flt, false);
             IBaseFilter_ *bf = nullptr;
-            raw_flt->QueryInterface(StackGuid(IID_IBaseFilter), (void **)&bf);
+            ds_qi(raw_flt, IID_IBaseFilter, (void **)&bf);
             std::shared_ptr<IBaseFilter_> created_bf = make_com_shared(bf, false);
             pthread_mutex_lock(&lock_);
             if (!filter_) {
@@ -13097,7 +13120,7 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         IMediaControl_ *mc = nullptr;
-        HRESULT hr = g->QueryInterface(StackGuid(IID_IMediaControl), (void **)&mc);
+        HRESULT hr = ds_qi(g, IID_IMediaControl, (void **)&mc);
         if (hr < 0 || !mc) return hr < 0 ? hr : E_NOINTERFACE;
         if (NewState == STREAMSTATE_RUN_) {
             hr = mc->Run();
@@ -13146,7 +13169,7 @@ public:
         if (!tt_probe_com_iface(g_raw, 3, true)) return E_NOINTERFACE;
         IMediaSeeking_ *ms = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = g_raw->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms); }
+        hr = ds_qi(g_raw, IID_IMediaSeeking, (void **)&ms);
         if (hr < 0 || !ms) return E_NOINTERFACE;
         refs.hold(ms, [](void *x) { tt::com_release_safe(static_cast<IMediaSeeking_ *>(x)); });
         if (!tt_probe_com_slots(ms, { 10 })) return E_POINTER;
@@ -13177,7 +13200,7 @@ public:
         if (!tt_probe_com_iface(g_raw, 3, true)) return MS_E_NOSEEKING_;
         IMediaSeeking_ *ms = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = g_raw->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms); }
+        hr = ds_qi(g_raw, IID_IMediaSeeking, (void **)&ms);
         if (hr < 0 || !ms) return MS_E_NOSEEKING_;
         refs.hold(ms, [](void *x) { tt::com_release_safe(static_cast<IMediaSeeking_ *>(x)); });
         if (!tt_probe_com_slots(ms, { 14 })) return MS_E_NOSEEKING_;
@@ -13351,17 +13374,17 @@ public:
         if (purpose == MSPID_PrimaryVideo) {
             auto *s = new (std::nothrow) AMDirectDrawStreamImpl();
             if (!s) return E_OUTOFMEMORY;
-            s->QueryInterface(StackGuid(IID_IAMMediaStream_), (void **)&raw_ams);
+            ds_qi(s, IID_IAMMediaStream_, (void **)&raw_ams);
             s->Release();
             created_by_us = true;
         } else if (purpose == MSPID_PrimaryAudio) {
             auto *s = new (std::nothrow) AMAudioStreamImpl();
             if (!s) return E_OUTOFMEMORY;
-            s->QueryInterface(StackGuid(IID_IAMMediaStream_), (void **)&raw_ams);
+            ds_qi(s, IID_IAMMediaStream_, (void **)&raw_ams);
             s->Release();
             created_by_us = true;
         } else if (pStreamObject) {
-            if (pStreamObject->QueryInterface(StackGuid(IID_IAMMediaStream_), (void **)&raw_ams) < 0 || !raw_ams)
+            if (ds_qi(pStreamObject, IID_IAMMediaStream_, (void **)&raw_ams) < 0 || !raw_ams)
                 return MS_E_PURPOSEID_;
             GUID sp{};
             if (raw_ams->GetInformation(&sp, nullptr) < 0 || sp != purpose) {
@@ -13388,7 +13411,15 @@ public:
         ams->JoinAMMultiMediaStream(this);
         if (flt) flt->AddMediaStream(ams.get());
         if (g) ams->JoinFilterGraph(g.get());
-        if (ppNewStream) return ams->QueryInterface(StackGuid(IID_IMediaStream_), (void **)ppNewStream);
+        if (ppNewStream) {
+            void *out_ms = nullptr;
+            HRESULT qhr = ds_qi(ams, IID_IMediaStream_, &out_ms);
+            if (qhr >= 0 && out_ms && !ds_poke(ppNewStream, static_cast<IMediaStream_ *>(out_ms))) {
+                tt::com_release_safe(static_cast<tt::IUnknown *>(out_ms));
+                return E_POINTER;
+            }
+            return qhr;
+        }
         return S_OK;
     }
     static bool graph_has_unconnected_input(IGraphBuilder_ *g)
@@ -13466,7 +13497,7 @@ public:
         if (!g) return E_FAIL;
         if (dwFlags & 4u /* AMMSF_NOCLOCK */) {
             IMediaFilter_ *mf = nullptr;
-            if (g->QueryInterface(StackGuid(IID_IMediaFilter), (void **)&mf) >= 0 && mf) {
+            if (ds_qi(g, IID_IMediaFilter, (void **)&mf) >= 0 && mf) {
                 mf->SetSyncSource(nullptr);
                 mf->Release();
             }
@@ -13524,7 +13555,7 @@ public:
         if ((dwFlags & 4u /* AMMSF_NOCLOCK */) && tt_probe_com_iface(g_raw, 3, true)) {
             IMediaFilter_ *mf = nullptr;
             HRESULT mhr = E_NOINTERFACE;
-            { tt::AppCall app; mhr = g_raw->QueryInterface(StackGuid(IID_IMediaFilter), (void **)&mf); }
+            mhr = ds_qi(g_raw, IID_IMediaFilter, (void **)&mf);
             if (mhr >= 0 && mf) {
                 refs.hold(mf, rel_com);
                 if (tt_probe_com_slots(mf, { 8 })) { tt::AppCall app; mf->SetSyncSource(nullptr); }
@@ -13534,7 +13565,7 @@ public:
         if (!tt_probe_com_iface(g_raw, 3, true)) return E_NOINTERFACE;
         IFilterGraph2_ *fg2 = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = g_raw->QueryInterface(StackGuid(IID_IFilterGraph2), (void **)&fg2); }
+        hr = ds_qi(g_raw, IID_IFilterGraph2, (void **)&fg2);
         if (hr < 0 || !fg2) return hr < 0 ? hr : E_NOINTERFACE;
         refs.hold(fg2, rel_com);
         IBaseFilter_ *src = nullptr;
@@ -13626,7 +13657,7 @@ public:
             if ((dwFlags & 4u /* AMMSF_NOCLOCK */) && tt_probe_com_iface(g_raw, 3, true)) {
                 IMediaFilter_ *mf = nullptr;
                 HRESULT mhr = E_NOINTERFACE;
-                { tt::AppCall app; mhr = g_raw->QueryInterface(StackGuid(IID_IMediaFilter), (void **)&mf); }
+                mhr = ds_qi(g_raw, IID_IMediaFilter, (void **)&mf);
                 if (mhr >= 0 && mf) {
                     refs.hold(mf, [](void *x) { tt::com_release_safe(static_cast<IMediaFilter_ *>(x)); });
                     if (tt_probe_com_slots(mf, { 8 })) { tt::AppCall app; mf->SetSyncSource(nullptr); }
@@ -13639,7 +13670,7 @@ public:
                 if (!s || !can_render || !tt_probe_com_iface(s, 3, true)) continue;
                 IPin_ *pin = nullptr;
                 HRESULT phr = E_NOINTERFACE;
-                { tt::AppCall app; phr = s->QueryInterface(StackGuid(IID_IPin), (void **)&pin); }
+                phr = ds_qi(s, IID_IPin, (void **)&pin);
                 if (phr >= 0 && pin) {
                     refs.hold(pin, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
                     HRESULT rhr = E_FAIL;
@@ -13654,7 +13685,7 @@ public:
             if (!s || !tt_probe_com_iface(s, 3, true)) continue;
             IPin_ *pin = nullptr;
             HRESULT phr = E_NOINTERFACE;
-            { tt::AppCall app; phr = s->QueryInterface(StackGuid(IID_IPin), (void **)&pin); }
+            phr = ds_qi(s, IID_IPin, (void **)&pin);
             if (phr >= 0 && pin) {
                 refs.hold(pin, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
                 IPin_ *peer = nullptr;
@@ -14336,7 +14367,7 @@ public:
                 if (tt_probe_com_iface(up, 3, true)) {
                     IMediaSeeking_ *sk = nullptr;
                     HRESULT qhr;
-                    { tt::AppCall app; qhr = up->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&sk); }
+                    qhr = ds_qi(up, IID_IMediaSeeking, (void **)&sk);
                     if (qhr >= 0 && sk) {
                         refs.hold(sk, [](void *p) { tt::com_release_safe(static_cast<IMediaSeeking_ *>(p)); });
                         if (tt_probe_com_slots(sk, { 15 })) {
@@ -14368,7 +14399,7 @@ public:
                 static const GUID kIID_IStream = { 0x0000000c, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
                 tt::IUnknown *stm = nullptr;
                 HRESULT qhr;
-                { tt::AppCall app; qhr = raw_inp->QueryInterface(StackGuid(kIID_IStream), (void **)&stm); }
+                qhr = ds_qi(raw_inp, kIID_IStream, (void **)&stm);
                 if (qhr >= 0 && stm) tt::com_release_safe(stm);
             }
         }
@@ -14379,7 +14410,7 @@ public:
         if (!s || !tt_probe_com_slots(s, { 3, 4, 5, 7, 9, 11, 13, 15, 17 })) return E_POINTER;
         tt::IUnknown *s2 = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = s->QueryInterface(StackGuid(IID_IMediaSample2), (void **)&s2); }
+        qhr = ds_qi(s, IID_IMediaSample2, (void **)&s2);
         if (qhr >= 0 && s2) tt::com_release_safe(s2);
         REFERENCE_TIME st = 0, en = 0;
         AM_MEDIA_TYPE *mt = nullptr;
@@ -14742,7 +14773,7 @@ public:
         refs.hold(fw, rel_com);
 
         IFileSinkFilter_ *sink = nullptr;
-        hr = fw->QueryInterface(StackGuid(IID_IFileSinkFilter_), (void **)&sink);
+        hr = ds_qi(fw, IID_IFileSinkFilter_, (void **)&sink);
         if (hr >= 0 && sink) {
             refs.hold(sink, rel_com);
             GuestWStr gpath(path);
@@ -14932,15 +14963,18 @@ public:
         tt::CallRefs refs;
         IKsPropertySet_ *ks = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = p->QueryInterface(StackGuid(IID_IKsPropertySet_), (void **)&ks); }
+        qhr = ds_qi(p, IID_IKsPropertySet_, (void **)&ks);
         if (qhr < 0 || !ks) return false;
         refs.hold(ks, [](void *x) { tt::com_release_safe(static_cast<IKsPropertySet_ *>(x)); });
         GUID got{};
         DWORD cb = sizeof(GUID);
         HRESULT hr = E_FAIL;
         if (tt_probe_com_slots(ks, { 4 })) {
-            tt::AppCall app;
-            hr = ks->Get(StackGuid(AMPROPSETID_Pin_), 0 /* AMPROPERTY_PIN_CATEGORY */, nullptr, 0, &got, sizeof(got), &cb);
+            tt::StackGuid sg_pin(AMPROPSETID_Pin_);
+            if (sg_pin) {
+                tt::AppCall app;
+                hr = ks->Get(sg_pin, 0 /* AMPROPERTY_PIN_CATEGORY */, nullptr, 0, &got, sizeof(got), &cb);
+            }
         }
         return hr >= 0 && got == want_cat;
     }
@@ -15084,7 +15118,7 @@ public:
         if (!hold_shared(refs, std::move(g_sp), &g)) return E_OUTOFMEMORY;
         IPin_ *out_pin = nullptr;
         HRESULT pqhr;
-        { tt::AppCall app; pqhr = pSource->QueryInterface(StackGuid(IID_IPin), (void **)&out_pin); }
+        pqhr = ds_qi(pSource, IID_IPin, (void **)&out_pin);
         if (pqhr >= 0 && out_pin) {
             refs.hold(out_pin, rel_com);
             source_is_pin = true;
@@ -15123,7 +15157,7 @@ public:
         } else if (!has_cat) {
             IBaseFilter_ *src_flt = nullptr;
             HRESULT fqhr;
-            { tt::AppCall app; fqhr = pSource->QueryInterface(StackGuid(IID_IBaseFilter), (void **)&src_flt); }
+            fqhr = ds_qi(pSource, IID_IBaseFilter, (void **)&src_flt);
             if (fqhr < 0 || !src_flt) return E_NOINTERFACE;
             refs.hold(src_flt, rel_com);
             hr = find_unconnected_downstream(src_flt, pType, &out_pin);
@@ -15383,7 +15417,7 @@ public:
         tt::CallRefs refs;
         IBaseFilter_ *flt = nullptr;
         HRESULT fqhr;
-        { tt::AppCall app; fqhr = pSource->QueryInterface(StackGuid(IID_IBaseFilter), (void **)&flt); }
+        fqhr = ds_qi(pSource, IID_IBaseFilter, (void **)&flt);
         if (fqhr < 0 || !flt) return E_NOINTERFACE;
         refs.hold(flt, rel_com);
         if (!tt_probe_com_slots(flt, { 10 })) return E_NOINTERFACE;
@@ -15519,7 +15553,22 @@ class DmoSampleBuffer final : public IMediaBuffer_ {
     DWORD len_;
 public:
     DmoSampleBuffer(IMediaSample_ *s, DWORD init_len) : sample_(s), len_(init_len) { tt::com_addref_safe(sample_); }
-    ~DmoSampleBuffer() { tt::com_release_safe(sample_); }
+    ~DmoSampleBuffer() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DmoSampleBuffer *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            if (IMediaSample_ *s = self->sample_) {
+                self->sample_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(s);
+            }
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -15537,7 +15586,7 @@ public:
     ULONG WINAPI Release() override
     {
         ULONG r = (ULONG)__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) destroy(this);
         return r;
     }
     HRESULT WINAPI SetLength(DWORD cbLength) override
@@ -16160,7 +16209,7 @@ public:
             if (!tt_probe_com_iface(iu, 3, true)) return E_POINTER;
             IMediaObject_ *mo = nullptr;
             HRESULT hr;
-            { tt::AppCall app; hr = iu->QueryInterface(StackGuid(IID_IMediaObject_), (void **)&mo); }
+            hr = ds_qi(iu, IID_IMediaObject_, (void **)&mo);
             if (hr < 0 || !mo) return hr < 0 ? hr : E_UNEXPECTED;
             if (!tt_probe_com_slots(mo, slots)) { tt::com_release_safe(mo); return E_POINTER; }
             { tt_unwind_entry u(mo, [](void *m) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<IMediaObject_ *>(m)); }); tt::AppCall app; hr = fn(mo); }
@@ -16441,7 +16490,7 @@ HRESULT WINAPI DmoWrapperInitTearOff::Init(const GUID &clsid, const GUID &catego
         refs.hold(inner_unk, rel_com);
         if (!tt_probe_com_slots(inner_unk, { 0 })) return E_NOINTERFACE;
         IMediaObject_ *tmp_mo = nullptr;
-        { tt::AppCall app; hr = inner_unk->QueryInterface(StackGuid(IID_IMediaObject_), (void **)&tmp_mo); }
+        hr = ds_qi(inner_unk, IID_IMediaObject_, (void **)&tmp_mo);
         if (hr < 0 || !tmp_mo) return hr < 0 ? hr : E_NOINTERFACE;
         refs.hold(tmp_mo, rel_com);
         if (!tt_probe_com_slots(tmp_mo, { 3 })) return E_NOINTERFACE;
@@ -16455,7 +16504,7 @@ HRESULT WINAPI DmoWrapperInitTearOff::Init(const GUID &clsid, const GUID &catego
         refs.hold(raw_mo, rel_com);
         if (!tt_probe_com_slots(raw_mo, { 3 })) return E_NOINTERFACE;
         HRESULT qhr;
-        { tt::AppCall app; qhr = raw_mo->QueryInterface(StackGuid(IID_IWMResizerProps_), (void **)&raw_rp); }
+        qhr = ds_qi(raw_mo, IID_IWMResizerProps_, (void **)&raw_rp);
         if (qhr >= 0 && raw_rp) refs.hold(raw_rp, rel_com);
         else raw_rp = nullptr;
         { tt::AppCall app; raw_mo->GetStreamCount(&nin, &nout); }
@@ -17540,7 +17589,7 @@ HRESULT WINAPI DvdControl2TearOff::SetState(tt::IUnknown *st, DWORD, tt::IUnknow
     refs.hold(owner_, [](void *x) { static_cast<DVDNavigatorFilter *>(x)->Release(); });
     IDvdState_ds *ds = nullptr;
     HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall ac; hr = st->QueryInterface(StackGuid(IID_IDvdState_ds), (void **)&ds); }
+    hr = ds_qi(st, IID_IDvdState_ds, (void **)&ds);
     if (hr < 0 || !ds) return hr < 0 ? hr : E_NOINTERFACE;
     refs.hold(ds, [](void *x) { tt::com_release_safe(static_cast<IDvdState_ds *>(x)); });
     if (!tt_probe_com_iface(ds, 5, true)) return E_FAIL;
@@ -17571,8 +17620,12 @@ HRESULT WINAPI DvdInfo2TearOff::GetCmdFromEvent(LONG_PTR lParam1, tt::IUnknown *
     if (!lParam1) return E_INVALIDARG;
     auto *u = reinterpret_cast<tt::IUnknown *>(lParam1);
     if (!tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;
-    HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall ac; hr = u->QueryInterface(StackGuid(IID_IDvdCmd_ds), (void **)cmd); }
+    void *out_cmd = nullptr;
+    HRESULT hr = ds_qi(u, IID_IDvdCmd_ds, &out_cmd);
+    if (hr >= 0 && out_cmd && !ds_poke(cmd, static_cast<tt::IUnknown *>(out_cmd))) {
+        tt::com_release_safe(static_cast<tt::IUnknown *>(out_cmd));
+        return E_POINTER;
+    }
     return hr;
 }
 HRESULT WINAPI DvdInfo2TearOff::GetDVDDirectory(WCHAR *path, ULONG size, ULONG *ret_size)
@@ -17689,7 +17742,7 @@ public:
             std::u16string p;
             if (!safe_read_wstr(path, 4096, &p)) return E_POINTER;
             IDvdControl2_ *ctrl = nullptr;
-            if (nav->QueryInterface(StackGuid(IID_IDvdControl2_), (void **)&ctrl) >= 0 && ctrl) {
+            if (ds_qi(nav, IID_IDvdControl2_, (void **)&ctrl) >= 0 && ctrl) {
                 GuestWStr gp(p);
                 if (gp.p) ctrl->SetDVDDirectory(gp.p);
                 ctrl->Release();
@@ -18164,7 +18217,7 @@ public:
         if (!group || !tt_probe_com_iface(group, 3, true)) return;
         IAMTimelineGroup_ *grp = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = group->QueryInterface(StackGuid(IID_IAMTimelineGroup_), (void **)&grp); }
+        qhr = ds_qi(group, IID_IAMTimelineGroup_, (void **)&grp);
         if (qhr >= 0 && grp) {
             tt::CallRefs refs;
             refs.hold(grp, [](void *x) { tt::com_release_safe(static_cast<IAMTimelineGroup_ *>(x)); });
@@ -18204,7 +18257,7 @@ public:
         refs.hold(static_cast<IAMTimeline_ *>(this));
         IAMTimelineGroup_ *grp = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = group->QueryInterface(StackGuid(IID_IAMTimelineGroup_), (void **)&grp); }
+        qhr = ds_qi(group, IID_IAMTimelineGroup_, (void **)&grp);
         if (qhr >= 0 && grp) {
             refs.hold(grp, [](void *p) { tt::com_release_safe(static_cast<IAMTimelineGroup_ *>(p)); });
             if (tt_probe_com_iface(grp, 4, true)) { tt::AppCall app; grp->SetTimeline(this); }
@@ -18376,25 +18429,33 @@ static void parse_avi_all_streams(const std::vector<BYTE> &buf,
             if (sp) { found.push_back(std::move(sp)); fps_out.push_back(0.0); }
         }
     };
-    auto scan = [&](auto &&self, size_t pos, size_t end, int depth) -> void {
-        if (depth > 4) return;
+    std::vector<std::pair<size_t, size_t>> stack;
+    if (!tt::try_vec_grow(stack, 8)) return;
+    stack.push_back({ 12, buf.size() });
+    while (!stack.empty()) {
+        auto [pos, end] = stack.back();
+        stack.pop_back();
         while (pos + 8 <= end) {
             DWORD csz = 0;
             memcpy(&csz, buf.data() + pos + 4, 4);
             size_t data = pos + 8;
             if (csz > end - data) break;
-            if (memcmp(buf.data() + pos, "LIST", 4) == 0 && csz >= 4) {
-                if (memcmp(buf.data() + data, "strl", 4) == 0)
-                    parse_strl(data + 4, data + csz);
-                else if (memcmp(buf.data() + data, "hdrl", 4) == 0)
-                    self(self, data + 4, data + csz, depth + 1);
-            }
             size_t step = (size_t)csz + (csz & 1u);
+            size_t next_pos = (step <= end - data) ? (data + step) : end;
+            if (memcmp(buf.data() + pos, "LIST", 4) == 0 && csz >= 4) {
+                if (memcmp(buf.data() + data, "strl", 4) == 0) {
+                    parse_strl(data + 4, data + csz);
+                } else if (memcmp(buf.data() + data, "hdrl", 4) == 0) {
+                    if (!tt::try_vec_grow(stack, stack.size() + 2)) return;
+                    if (next_pos + 8 <= end) stack.push_back({ next_pos, end });
+                    stack.push_back({ data + 4, data + csz });
+                    break;
+                }
+            }
             if (step > end - data) break;
             pos = data + step;
         }
-    };
-    scan(scan, 12, buf.size(), 0);
+    }
 }
 
 class MediaDetImpl final : public tt::AggCom<MediaDetImpl, IMediaDet_> {
@@ -18444,7 +18505,7 @@ public:
             if (dhr >= 0 && dir == PINDIR_OUTPUT) {
                 IMediaSeeking_ *pms = nullptr;
                 HRESULT sqhr = E_FAIL;
-                if (dur == 0.0) { tt::AppCall app; sqhr = pin->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&pms); }
+                if (dur == 0.0) sqhr = ds_qi(pin, IID_IMediaSeeking, (void **)&pms);
                 if (dur == 0.0 && sqhr >= 0 && pms) {
                     refs.hold(pms, rel_com);
                     if (tt_probe_com_slots(pms, { 10 })) {
@@ -18458,7 +18519,7 @@ public:
                 IAsyncReader_ *rdr = nullptr;
                 bool parsed_container = false;
                 HRESULT rqhr;
-                { tt::AppCall app; rqhr = pin->QueryInterface(StackGuid(IID_IAsyncReader), (void **)&rdr); }
+                rqhr = ds_qi(pin, IID_IAsyncReader, (void **)&rdr);
                 if (rqhr >= 0 && rdr) {
                     refs.hold(rdr, rel_com);
                     if (tt_probe_com_slots(rdr, { 7, 8 })) {
@@ -18574,7 +18635,7 @@ public:
         auto rel_com = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
         IBaseFilter_ *raw = nullptr;
         HRESULT hr;
-        { tt::AppCall app; hr = newVal->QueryInterface(StackGuid(IID_IBaseFilter), (void **)&raw); }
+        hr = ds_qi(newVal, IID_IBaseFilter, (void **)&raw);
         if (hr < 0 || !raw) return hr < 0 ? hr : E_NOINTERFACE;
         refs.hold(raw, rel_com);
         if (!tt_probe_com_slots(raw, { 4, 8, 10, 13 })) return E_NOINTERFACE;
@@ -18716,7 +18777,7 @@ public:
         if (!found.v || !fps_list.v) return E_OUTOFMEMORY;
         double dur = 0.0;
         IMediaSeeking_ *ms = nullptr;
-        if (raw_g->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms) >= 0 && ms) {
+        if (ds_qi(raw_g, IID_IMediaSeeking, (void **)&ms) >= 0 && ms) {
             refs.hold(ms, rel_com);
             LONGLONG d = 0;
             if (ms->GetDuration(&d) >= 0 && d > 0) dur = (double)d / 1e7;
@@ -20163,10 +20224,10 @@ public:
         GUID iid = iid_;
         tt::IUnknown *sink = nullptr;   /* L9: sink must support iid_ (or IDispatch for _WMPOCXEvents dispinterface) */
         HRESULT qhr;
-        { tt::AppCall app; qhr = pUnkSink->QueryInterface(StackGuid(iid), (void **)&sink); }
+        qhr = ds_qi(pUnkSink, iid, (void **)&sink);
         if (qhr < 0 || !sink) {
             if (!(iid == IID__WMPOCXEvents_)) return CONNECT_E_CANNOTCONNECT_;
-            { tt::AppCall app; qhr = pUnkSink->QueryInterface(StackGuid(IID_IDispatch_), (void **)&sink); }
+            qhr = ds_qi(pUnkSink, IID_IDispatch_, (void **)&sink);
             if (qhr < 0 || !sink) return CONNECT_E_CANNOTCONNECT_;
         }
         if (!tt_probe_com_iface(sink, 3, true)) return CONNECT_E_CANNOTCONNECT_;
@@ -20710,7 +20771,7 @@ public:
         tt::CallRefs refs;
         IOleClientSite_wmp *cs = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = site->QueryInterface(StackGuid(IID_IOleClientSite_), (void **)&cs); }
+        qhr = ds_qi(site, IID_IOleClientSite_, (void **)&cs);
         if (qhr >= 0 && cs) {
             refs.hold(cs, [](void *x) { tt::com_release_safe(static_cast<IOleClientSite_wmp *>(x)); });
             if (tt_probe_com_slots(cs, { 5 })) {
@@ -20727,16 +20788,17 @@ public:
         tt::CallRefs refs;
         IDispatch *disp = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = site->QueryInterface(StackGuid(IID_IDispatch_), (void **)&disp); }
+        qhr = ds_qi(site, IID_IDispatch_, (void **)&disp);
         if (qhr >= 0 && disp) {
             refs.hold(disp, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
             if (tt_probe_com_slots(disp, { 6 })) {
                 DISPPARAMS dp{};
                 VARIANT v;
                 tt_VariantInit(&v);
-                {
+                tt::StackGuid sg_null(GUID_NULL_);
+                if (sg_null) {
                     tt::AppCall app;
-                    (void)disp->Invoke(-709 /* DISPID_AMBIENT_USERMODE */, StackGuid(GUID_NULL_), 0, 2 /* DISPATCH_PROPERTYGET */,
+                    (void)disp->Invoke(-709 /* DISPID_AMBIENT_USERMODE */, sg_null, 0, 2 /* DISPATCH_PROPERTYGET */,
                                        &dp, &v, nullptr, nullptr);
                 }
                 (void)tt_VariantClear(&v);
@@ -20759,7 +20821,7 @@ public:
             if (!sp || !tt_probe_com_iface(sp.get(), 3, true)) continue;
             IDispatch *d = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = sp->QueryInterface(StackGuid(IID_IDispatch_), (void **)&d); }
+            qhr = ds_qi(sp, IID_IDispatch_, (void **)&d);
             if (qhr >= 0 && d) {
                 refs.hold(d, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
                 if (tt_probe_com_slots(d, { 6 })) {
@@ -20768,8 +20830,11 @@ public:
                     arg.vt = VT_I4;
                     arg.lVal = val;
                     DISPPARAMS dp{ &arg, nullptr, 1, 0 };
-                    tt::AppCall app;
-                    (void)d->Invoke(dispid, StackGuid(GUID_NULL_), 0, 1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
+                    tt::StackGuid sg_null(GUID_NULL_);
+                    if (sg_null) {
+                        tt::AppCall app;
+                        (void)d->Invoke(dispid, sg_null, 0, 1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
+                    }
                 }
                 refs.undo(d);
             }
@@ -20910,7 +20975,7 @@ public:
         refs.hold(this);
         IWMPMedia_ *m = nullptr;
         HRESULT mqhr;
-        { tt::AppCall app; mqhr = p->QueryInterface(StackGuid(IID_IWMPMedia_), (void **)&m); }
+        mqhr = ds_qi(p, IID_IWMPMedia_, (void **)&m);
         if (mqhr < 0 || !m) return E_INVALIDARG;
         refs.hold(m, [](void *x) { tt::com_release_safe(static_cast<IWMPMedia_ *>(x)); });
         if (!tt_probe_com_slots(m, { 8, 9, 18, 19, 20 })) return E_INVALIDARG;
@@ -21022,7 +21087,7 @@ public:
         refs.hold(this);
         IWMPPlaylist_ *pl = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = p->QueryInterface(StackGuid(IID_IWMPPlaylist_), (void **)&pl); }
+        qhr = ds_qi(p, IID_IWMPPlaylist_, (void **)&pl);
         if (qhr < 0 || !pl) return E_INVALIDARG;
         refs.hold(pl, [](void *x) { tt::com_release_safe(static_cast<IWMPPlaylist_ *>(x)); });
         if (!tt_probe_com_iface(pl, 3, true)) return E_INVALIDARG;
@@ -21919,7 +21984,7 @@ HRESULT WINAPI WmpInPlaceTearOff::InPlaceDeactivate()
     if (was_active && site_raw && tt_probe_com_iface(site_raw, 3, true)) {
         IOleInPlaceSite_wmp *ips = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = site_raw->QueryInterface(StackGuid(IID_IOleInPlaceSite_), (void **)&ips); }
+        qhr = ds_qi(site_raw, IID_IOleInPlaceSite_, (void **)&ips);
         if (qhr >= 0 && ips) {
             refs.hold(ips, [](void *x) { tt::com_release_safe(static_cast<IOleInPlaceSite_wmp *>(x)); });
             if (tt_probe_com_slots(ips, { 11 })) { tt::AppCall app; (void)ips->OnInPlaceDeactivate(); }
@@ -21996,7 +22061,7 @@ HRESULT WINAPI WmpOleObjectTearOff::SetClientSite(tt::IUnknown *site)
         WindowsMediaPlayerImpl::query_site_container(site_raw);
         IOleControlSite_wmp *ocs = nullptr;
         HRESULT ohr;
-        { tt::AppCall app; ohr = site_raw->QueryInterface(StackGuid(IID_IOleControlSite_), (void **)&ocs); }
+        ohr = ds_qi(site_raw, IID_IOleControlSite_, (void **)&ocs);
         if (ohr >= 0 && ocs) {
             refs.hold(ocs, [](void *x) { tt::com_release_safe(static_cast<IOleControlSite_wmp *>(x)); });
             if (tt_probe_com_slots(ocs, { 5 })) {
@@ -22009,7 +22074,7 @@ HRESULT WINAPI WmpOleObjectTearOff::SetClientSite(tt::IUnknown *site)
         }
         IOleInPlaceSite_wmp *ips = nullptr;
         HRESULT ihr;
-        { tt::AppCall app; ihr = site_raw->QueryInterface(StackGuid(IID_IOleInPlaceSite_), (void **)&ips); }
+        ihr = ds_qi(site_raw, IID_IOleInPlaceSite_, (void **)&ips);
         if (ihr >= 0 && ips) {
             refs.hold(ips, [](void *x) { tt::com_release_safe(static_cast<IOleInPlaceSite_wmp *>(x)); });
             if (tt_probe_com_slots(ips, { 3 })) {
@@ -22346,7 +22411,7 @@ HRESULT WINAPI WmpOleObjectTearOff::Close(DWORD)
         if (was_active && site_raw && tt_probe_com_iface(site_raw, 3, true)) {
             IOleClientSite_wmp *cs = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = site_raw->QueryInterface(StackGuid(IID_IOleClientSite_), (void **)&cs); }
+            qhr = ds_qi(site_raw, IID_IOleClientSite_, (void **)&cs);
             if (qhr >= 0 && cs) {
                 refs.hold(cs, [](void *x) { tt::com_release_safe(static_cast<IOleClientSite_wmp *>(x)); });
                 if (tt_probe_com_slots(cs, { 7 })) { tt::AppCall app; (void)cs->OnShowWindow(FALSE); }
@@ -22387,7 +22452,7 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
                 if (cs_unk && tt_probe_com_iface(cs_unk, 3, true)) {
                     IOleInPlaceSite_wmp *ips = nullptr;
                     HRESULT ihr;
-                    { tt::AppCall app; ihr = cs_unk->QueryInterface(StackGuid(IID_IOleInPlaceSite_), (void **)&ips); }
+                    ihr = ds_qi(cs_unk, IID_IOleInPlaceSite_, (void **)&ips);
                     if (ihr >= 0 && ips) {
                         refs.hold(ips, [](void *x) { tt::com_release_safe(static_cast<IOleInPlaceSite_wmp *>(x)); });
                         if (tt_probe_com_slots(ips, { 8 })) {
@@ -22408,7 +22473,7 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
                     }
                     IOleClientSite_wmp *cs = nullptr;
                     HRESULT chr;
-                    { tt::AppCall app; chr = cs_unk->QueryInterface(StackGuid(IID_IOleClientSite_), (void **)&cs); }
+                    chr = ds_qi(cs_unk, IID_IOleClientSite_, (void **)&cs);
                     if (chr >= 0 && cs) {
                         refs.hold(cs, [](void *x) { tt::com_release_safe(static_cast<IOleClientSite_wmp *>(x)); });
                         if (tt_probe_com_slots(cs, { 6 })) { tt::AppCall app; (void)cs->ShowObject(); }
@@ -22427,15 +22492,15 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
             IOleInPlaceSite_wmp *ips = nullptr;
             IOleInPlaceSite_wmp *base_ips = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = cs_unk->QueryInterface(StackGuid(IID_IOleInPlaceSiteWindowless_), (void **)&ipsw); }
+            qhr = ds_qi(cs_unk, IID_IOleInPlaceSiteWindowless_, (void **)&ipsw);
             if (qhr >= 0 && ipsw) {
                 base_ips = ipsw;
             } else {
-                { tt::AppCall app; qhr = cs_unk->QueryInterface(StackGuid(IID_IOleInPlaceSiteEx_), (void **)&ipse); }
+                qhr = ds_qi(cs_unk, IID_IOleInPlaceSiteEx_, (void **)&ipse);
                 if (qhr >= 0 && ipse) {
                     base_ips = ipse;
                 } else {
-                    { tt::AppCall app; qhr = cs_unk->QueryInterface(StackGuid(IID_IOleInPlaceSite_), (void **)&ips); }
+                    qhr = ds_qi(cs_unk, IID_IOleInPlaceSite_, (void **)&ips);
                     if (qhr >= 0 && ips) base_ips = ips;
                 }
             }
@@ -22482,7 +22547,7 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
             }
             IOleClientSite_wmp *cs = nullptr;
             HRESULT chr;
-            { tt::AppCall app; chr = cs_unk->QueryInterface(StackGuid(IID_IOleClientSite_), (void **)&cs); }
+            chr = ds_qi(cs_unk, IID_IOleClientSite_, (void **)&cs);
             if (chr >= 0 && cs) {
                 refs.hold(cs, [](void *x) { tt::com_release_safe(static_cast<IOleClientSite_wmp *>(x)); });
                 if (tt_probe_com_slots(cs, { 6 })) { tt::AppCall app; (void)cs->ShowObject(); }
@@ -22549,7 +22614,7 @@ HRESULT WINAPI WmpPersistTearOff::InitNew()
     if (tt_probe_com_iface(site_raw, 3, true)) {
         IOleInPlaceSite_wmp *ips = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = site_raw->QueryInterface(StackGuid(IID_IOleInPlaceSite_), (void **)&ips); }
+        qhr = ds_qi(site_raw, IID_IOleInPlaceSite_, (void **)&ips);
         if (qhr >= 0 && ips) {
             refs.hold(ips, [](void *x) { tt::com_release_safe(static_cast<IOleInPlaceSite_wmp *>(x)); });
             if (tt_probe_com_slots(ips, { 3 })) {

@@ -201,7 +201,7 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_IsProcessorFeaturePres
 
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; char szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXA;
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; WCHAR szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXW;
-static bool read_peb_version(DWORD *maj, DWORD *min, DWORD *bld, DWORD *plat, USHORT *csd)
+static WINAPI bool read_peb_version(DWORD *maj, DWORD *min, DWORD *bld, DWORD *plat, USHORT *csd)
 {
     uint8_t *peb = tt_current_peb();
     uint32_t pm = 0, pn = 0, pp = 2;
@@ -220,7 +220,7 @@ static bool read_peb_version(DWORD *maj, DWORD *min, DWORD *bld, DWORD *plat, US
     if (csd) *csd = 0;
     return false;
 }
-static void read_kuser_version(DWORD *maj, DWORD *min, DWORD *bld)
+static WINAPI void read_kuser_version(DWORD *maj, DWORD *min, DWORD *bld)
 {
     extern bool tt_kuser_page(void);
     *maj = TT_WIN_MAJOR; *min = TT_WIN_MINOR; *bld = TT_WIN_BUILD;
@@ -231,14 +231,14 @@ static void read_kuser_version(DWORD *maj, DWORD *min, DWORD *bld)
         if (tt_peek_u32((const void *)(uintptr_t)0x7FFE0260u, &kb)) *bld = kb;
     }
 }
-static WORD live_suite_mask(void)
+static WINAPI WORD live_suite_mask(void)
 {
     extern bool tt_kuser_page(void);
     uint32_t v = 0x100u /* VER_SUITE_SINGLEUSERTS */;
     if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE02D0u, &v)) return (WORD)v;
     return 0x100u;
 }
-static BYTE live_product_type(void)
+static WINAPI BYTE live_product_type(void)
 {
     extern bool tt_kuser_page(void);
     uint8_t valid = 0;
@@ -250,7 +250,7 @@ static BYTE live_product_type(void)
 }
 /* the version into a host-local OSVERSIONINFO(EX) of `sz` bytes (base: the non-Ex size): the Ex part only when there
  * is room for it, nothing past the structure. From the live PEB; told overrides major/minor/build. */
-template <class V> static void fill_version(V *v, DWORD sz, DWORD base, const tt_version3 *told)
+template <class V> static WINAPI void fill_version(V *v, DWORD sz, DWORD base, const tt_version3 *told)
 {
     memset(v, 0, sz >= sizeof *v ? sizeof *v : base);
     v->dwOSVersionInfoSize = sz;
@@ -831,38 +831,72 @@ void tt_cpu_times_with_ctxt(tt_cpu_time *out, int n, unsigned long long *ctxt_ou
     tt::KeepErrno ke;
     memset(out, 0, sizeof *out * (size_t)(n > 0 ? n : 0));
     if (ctxt_out) *ctxt_out = 0;
-    FILE *f = fopen("/proc/stat", "re");
-    if (!f) return;
+    alignas(8) static uint64_t stat_kept;
+    int fd = tt_proc_kept_fd(&stat_kept, "/proc/stat");
+    if (fd < 0) return;
     const topo &t = get_topo();
     uint64_t hz_ = cached_clk_tck();
     auto ft = [hz_](unsigned long long ticks) { return (uint64_t)ticks / hz_ * 10000000ull + (uint64_t)ticks % hz_ * 10000000ull / hz_; };
-    std::string line;
-    while (tt_getline_str(f, line)) {
-        const char *s = line.c_str();
-        /* user nice system idle iowait irq softirq steal (guest time is inside user/nice); old
-           kernels lack the later fields */
-        if (!strncmp(s, "cpu", 3)) {
-            if (!isdigit((unsigned char)s[3])) continue;   /* the aggregate "cpu  ..." line (cpu%d would take its user ticks) */
-            int cpu; unsigned long long v[8] = {};
-            if (sscanf(s, "cpu%d %llu %llu %llu %llu %llu %llu %llu %llu", &cpu, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) < 5) continue;
-            for (int i = 0; i < n && i < t.n; i++) {
-                if (t.ids[(size_t)i] != cpu) continue;
-                tt_cpu_time &c = out[i];
-                c.idle = ft(v[3] + v[4]);
-                c.kernel = ft(v[2] + v[5] + v[6] + v[7]) + c.idle;
-                c.user = ft(v[0] + v[1]);
-                c.dpc = ft(v[6]); c.irq = ft(v[5]);
+    char buf[4096];
+    size_t have = 0;
+    off_t off = 0;
+    bool done = false;
+    for (bool eof = false; !done && !eof; ) {
+        ssize_t r = pread(fd, buf + have, sizeof buf - 2 - have, off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r > 0) { have += (size_t)r; off += r; }
+        else { if (!have) break; buf[have++] = '\n'; eof = true; }
+        char *s = buf, *e;
+        while (!done && (e = (char *)memchr(s, '\n', (size_t)(buf + have - s)))) {
+            *e = '\0';
+            /* user nice system idle iowait irq softirq steal (guest time is inside user/nice); old
+               kernels lack the later fields */
+            if (!strncmp(s, "cpu", 3)) {
+                if (isdigit((unsigned char)s[3])) {   /* skip aggregate "cpu  ..." line */
+                    int cpu; unsigned long long v[8] = {};
+                    if (sscanf(s, "cpu%d %llu %llu %llu %llu %llu %llu %llu %llu", &cpu, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) >= 5) {
+                        for (int i = 0; i < n && i < t.n; i++) {
+                            if (t.ids[(size_t)i] != cpu) continue;
+                            tt_cpu_time &c = out[i];
+                            c.idle = ft(v[3] + v[4]);
+                            c.kernel = ft(v[2] + v[5] + v[6] + v[7]) + c.idle;
+                            c.user = ft(v[0] + v[1]);
+                            c.dpc = ft(v[6]); c.irq = ft(v[5]);
+                            break;
+                        }
+                    }
+                }
+            } else if (!ctxt_out) {
+                done = true;   /* the cpu lines come first; skip the long intr line when ctxt is not needed */
                 break;
+            } else if (!strncmp(s, "ctxt ", 5)) {
+                *ctxt_out = strtoull(s + 5, NULL, 10);
+                done = true;
+                break;
+            }
+            s = e + 1;
+        }
+        if (done) break;
+        have = (size_t)(buf + have - s);
+        if (have >= sizeof buf - 2) {
+            /* Skip rest of an overlong line (e.g. /proc/stat's intr line) without stopping the scan. */
+            if (!ctxt_out && strncmp(s, "cpu", 3) != 0) break;
+            have = 0;
+            while (!eof) {
+                ssize_t sr = pread(fd, buf, sizeof buf - 2, off);
+                if (sr < 0 && errno == EINTR) continue;
+                if (sr <= 0) { eof = true; break; }
+                off += sr;
+                if (char *nl = (char *)memchr(buf, '\n', (size_t)sr)) {
+                    have = (size_t)(buf + sr - (nl + 1));
+                    memmove(buf, nl + 1, have);
+                    break;
+                }
             }
             continue;
         }
-        if (!ctxt_out) break;   /* the cpu lines come first; skip the long intr line when ctxt is not needed */
-        if (!strncmp(s, "ctxt ", 5)) {
-            *ctxt_out = strtoull(s + 5, NULL, 10);
-            break;
-        }
+        memmove(buf, s, have);
     }
-    fclose(f);
 }
 void tt_cpu_times(tt_cpu_time *out, int n) { tt_cpu_times_with_ctxt(out, n, nullptr); }
 /* GetProcessTimes/GetThreadTimes/GetSystemTimes: single 8-byte tt_poke_copy avoids RW->RO half-FILETIME clobber. */
@@ -1101,22 +1135,29 @@ static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
         if (!tt_poke_copy(io, &tmp, sizeof tmp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
-    char p[48]; snprintf(p, sizeof p, "/proc/%u/io", (unsigned)pid);
+    static constexpr std::string_view io_names[] = { "rchar:", "wchar:", "syscr:", "syscw:" };
+    long long vals[4];
     bool opened = false;
     {
         tt::KeepErrno ke;
-        FILE *f = fopen(p, "re");
-        if (f) {
+        int fd;
+        bool close_fd = false;
+        if (is_self) {
+            alignas(8) static uint64_t self_io_kept;
+            fd = tt_proc_kept_fd(&self_io_kept, "/proc/self/io");
+        } else {
+            char p[48]; snprintf(p, sizeof p, "/proc/%u/io", (unsigned)pid);
+            do { fd = open(p, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+            close_fd = fd >= 0;
+        }
+        if (fd >= 0) {
             opened = true;
-            std::string line; unsigned long long v;
-            while (tt_getline_str(f, line)) {
-                const char *s = line.c_str();
-                if (sscanf(s, "rchar: %llu", &v) == 1) tmp.ReadTransferCount = v;
-                else if (sscanf(s, "wchar: %llu", &v) == 1) tmp.WriteTransferCount = v;
-                else if (sscanf(s, "syscr: %llu", &v) == 1) tmp.ReadOperationCount = v;
-                else if (sscanf(s, "syscw: %llu", &v) == 1) tmp.WriteOperationCount = v;
-            }
-            fclose(f);
+            tt_proc_numbers(fd, io_names, 4, vals);
+            if (close_fd) close(fd);
+            if (vals[0] >= 0) tmp.ReadTransferCount = (ULONGLONG)vals[0];
+            if (vals[1] >= 0) tmp.WriteTransferCount = (ULONGLONG)vals[1];
+            if (vals[2] >= 0) tmp.ReadOperationCount = (ULONGLONG)vals[2];
+            if (vals[3] >= 0) tmp.WriteOperationCount = (ULONGLONG)vals[3];
         }
     }
     if (!opened) {

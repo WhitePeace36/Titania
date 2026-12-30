@@ -10454,6 +10454,7 @@ run "test_h54_p2_uni_misc_1440 (H54-UNI-01/03/04 + H54-AV-04/06 + H53-UNI-04 uni
 run "test_h54_p1_spawn_vm_uni_1440 (Hunt 53+54 Core/Loader/User32/D3DRM/Spawn/GDI/NTDLL/DWrite/Security closure)" "TEST_H54_P1_SPAWN_VM_UNI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h54_p1_spawn_vm_uni_1440.exe
 run "test_h54_p0_mf_wic_tail_1440 (Hunt 53+54 P0/P1 WIC/MF/COM teardown, H54-DLK-01/09/10, H54-COM-01..04, H54-AV-04, H53-UNI-06)" "TEST_H54_P0_MF_WIC_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h54_p0_mf_wic_tail_1440.exe
 run "test_h54_p1_prf_mega_1440 (H54-PRF-01/02/03/04/11 + H52-PRF-01 XMM6-15 spill wave & ABI parity)" "TEST_H54_P1_PRF_MEGA_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h54_p1_prf_mega_1440.exe
+run "test_h54_p0_p379_tail_1440 (Hunt 54 P0/P1 Post-Push-379 Closure Wave: 16 files)" "TEST_H54_P0_P379_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h54_p0_p379_tail_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

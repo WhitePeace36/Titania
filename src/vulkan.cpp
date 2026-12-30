@@ -9475,7 +9475,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
             if (!r->d || r->d->destroyed.load(std::memory_order_acquire)) {
                 tt::ScopedLock l(r->mu);
                 r->images[i].free_ = true;
-                pthread_cond_broadcast(&r->cv);
+                pthread_cond_broadcast(&r->cv);   /* r->cv is shared across reading/free-image/present_id waiters */
                 return VK_ERROR_DEVICE_LOST;
             }
             if (sem) {
@@ -10276,9 +10276,10 @@ static VkResult remote_release(VkDevice dev, const VkReleaseSwapchainImagesInfoK
     uint32_t *idxs = idx_arr.p;
     {
         tt::ScopedLock l(r->mu);
+        uint32_t freed = 0;
         for (uint32_t i = 0; i < info.imageIndexCount; i++)
-            if (idxs[i] < r->images.size()) { r->images[idxs[i]].free_ = true; r->images[idxs[i]].point = 0; }
-        pthread_cond_broadcast(&r->cv);   /* an acquire may wait for one */
+            if (idxs[i] < r->images.size()) { r->images[idxs[i]].free_ = true; r->images[idxs[i]].point = 0; freed++; }
+        if (freed) pthread_cond_broadcast(&r->cv);   /* r->cv is shared across reading/free-image/present_id waiters */
     }
     return VK_SUCCESS;
 }

@@ -43,6 +43,7 @@
 #include "dcomp_math.h"
 #include "dcomp_anim.h"
 #include "util/guest_copy.h"
+#include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include "util/guest_array.h"
 #include "util/plain_lock.h"
@@ -506,15 +507,39 @@ static bool dcomp_vtable_ok(const void *obj)
 }
 
 /* calls into DXVK's objects by their vtable slots (d3d11.h / dxgi1_6.h; checked against the SDK headers) */
-template <class F> F vf(void *o, int slot) { return (F)(*(void ***)o)[slot]; }
-template <class F, class... Args>
-auto d11_vf(void *o, int slot, Args &&...args) -> decltype(vf<F>(o, slot)(o, std::forward<Args>(args)...))
+template <class F> F vf(void *o, int slot)
 {
-    tt::AppCall app;
-    return vf<F>(o, slot)(o, std::forward<Args>(args)...);
+    void *fn = nullptr;
+    if (!o || slot < 0 || !tt_peek_com_slot(o, (size_t)slot, &fn, true)) return nullptr;
+    return reinterpret_cast<F>(fn);
 }
-ULONG rel(void *o) { if (!o) return 0; tt::AppCall app; return vf<ULONG (WINAPI *)(void *)>(o, 2)(o); }
-ULONG ref(void *o) { if (!o) return 0; tt::AppCall app; return vf<ULONG (WINAPI *)(void *)>(o, 1)(o); }
+template <class F, class... Args>
+auto d11_vf(void *o, int slot, Args &&...args) -> decltype(((F)nullptr)(o, std::forward<Args>(args)...))
+{
+    using Ret = decltype(((F)nullptr)(o, std::forward<Args>(args)...));
+    F fn = vf<F>(o, slot);
+    if (!fn) {
+        if constexpr (std::is_void_v<Ret>) return;
+        else if constexpr (std::is_same_v<Ret, HRESULT>) return E_INVALIDARG;
+        else return Ret{};
+    }
+    tt::AppCall app;
+    return fn(o, std::forward<Args>(args)...);
+}
+ULONG rel(void *o)
+{
+    auto fn = vf<ULONG (WINAPI *)(void *)>(o, 2);
+    if (!fn) return 0;
+    tt::AppCall app;
+    return fn(o);
+}
+ULONG ref(void *o)
+{
+    auto fn = vf<ULONG (WINAPI *)(void *)>(o, 1);
+    if (!fn) return 0;
+    tt::AppCall app;
+    return fn(o);
+}
 void dcomp_heap_free_unwind(void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }
 void animator_drain_retired_waits();
 struct QiScratch { GUID g; void *res; };
@@ -522,6 +547,8 @@ HRESULT qi(void *o, const GUID &iid, void **out)
 {
     if (!out || !tt_poke(out, (void *)NULL)) return E_POINTER;
     if (!o) return E_POINTER;
+    auto fn = vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(o, 0);
+    if (!fn) return E_NOINTERFACE;
     void *res = NULL;
     HRESULT hr;
     {
@@ -532,7 +559,7 @@ HRESULT qi(void *o, const GUID &iid, void **out)
         sc->res = NULL;
         {
             tt::AppCall app;
-            hr = vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(o, 0)(o, &sc->g, &sc->res);
+            hr = fn(o, &sc->g, &sc->res);
         }
         res = sc->res;
         sc_u.end();
@@ -876,13 +903,12 @@ struct D12BusyExit {
     D12BusyExit &operator=(const D12BusyExit &) = delete;
 };
 template <class F, class... Args>
-auto d12_vf(void *o, int slot, Args &&...args) -> decltype(vf<F>(o, slot)(o, std::forward<Args>(args)...))
+auto d12_vf(void *o, int slot, Args &&...args) -> decltype(((F)nullptr)(o, std::forward<Args>(args)...))
 {
-    tt::AppCall app;
-    return vf<F>(o, slot)(o, std::forward<Args>(args)...);
+    return d11_vf<F>(o, slot, std::forward<Args>(args)...);
 }
-ULONG d12_ref(void *o) { if (!o) return 0; tt::AppCall app; return vf<ULONG (WINAPI *)(void *)>(o, 1)(o); }
-ULONG d12_rel(void *o) { if (!o) return 0; tt::AppCall app; return vf<ULONG (WINAPI *)(void *)>(o, 2)(o); }
+ULONG d12_ref(void *o) { return ref(o); }
+ULONG d12_rel(void *o) { return rel(o); }
 void d12_free(D12 *d);
 /* a swapchain of ours on a window goes: the surface this thread makes next is not ours (vulkan.cpp) */
 void rel_chain(void *chain) { rel(chain); tt_vk_blend_next(NULL); }

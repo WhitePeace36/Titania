@@ -3531,7 +3531,7 @@ com_IImageList *iml_from_handle(void *h);
 com_IImageList *iml_retain_handle(void *h);
 com_IImageList *iml_alloc(imagelist *state);
 ULONG WINAPI iml_Release(com_IImageList *self);
-imagelist *il(void *h);
+WINAPI __attribute__((no_stack_protector)) imagelist *il(void *h);
 struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; };
 bool bitmap_info(HANDLE bmp, BITMAP_ *b)
 {
@@ -4665,8 +4665,13 @@ static WINAPI LONG tt_LoadIconWithScaleDown(HINSTANCE inst, const WCHAR *name, i
     typedef HANDLE (WINAPI *li_t)(HINSTANCE, const WCHAR *, UINT, int, int, UINT);
     static void *li_slot_; li_t const li = (li_t)tt_cached_builtin(&li_slot_, "user32", "LoadImageW");
     UINT flags = (!inst && (ULONG_PTR)name > 0xFFFFu) ? 0x0010u /* LR_LOADFROMFILE */ : 0u;
-    *icon = li ? li(inst, load_name, 1 /* IMAGE_ICON */, cx, cy, flags) : nullptr;
-    return *icon ? 0 : (LONG)0x80070715;   /* HRESULT_FROM_WIN32(ERROR_RESOURCE_TYPE_NOT_FOUND) */
+    HANDLE h = li ? li(inst, load_name, 1 /* IMAGE_ICON */, cx, cy, flags) : nullptr;
+    if (!h) return (LONG)0x80070715;   /* HRESULT_FROM_WIN32(ERROR_RESOURCE_TYPE_NOT_FOUND) */
+    if (!tt_poke(icon, h)) {
+        if (auto di = u32<BOOL (WINAPI *)(HANDLE)>("DestroyIcon")) di(h);
+        return (LONG)0x80004003;   /* E_POINTER */
+    }
+    return 0;
 }
 static WINAPI LONG tt_LoadIconMetric(HINSTANCE inst, const WCHAR *name, int metric, HANDLE *icon)
 {
@@ -5946,12 +5951,18 @@ com_IImageList *iml_alloc(imagelist *state)
     com_IImageList *obj = new (std::nothrow) com_IImageList{ &iml_vtbl, IL_MAGIC, 1, state, nullptr };
     if (obj) {
         tt::ScopedLock l(g_iml_mu);
-        iml_live_set().insert(obj);
+        auto &live = iml_live_set();
+        if (!tt::try_hash_insert_probe(live)) {
+            l.unlock();
+            delete obj;
+            return nullptr;
+        }
+        live.insert(obj);
     }
     return obj;
 }
 
-imagelist *il(void *h)
+WINAPI __attribute__((no_stack_protector)) imagelist *il(void *h)
 {
     com_IImageList *c = iml_from_handle(h);
     if (!c) return nullptr;
@@ -6053,8 +6064,16 @@ HRESULT WINAPI iml_Remove(com_IImageList *s, int i) { return tt_ImageList_Remove
 HRESULT WINAPI iml_GetIcon(com_IImageList *s, int i, UINT f, HANDLE *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return E_POINTER;
-    *out = tt_ImageList_GetIcon(s, i, f);
-    return *out ? S_OK : E_FAIL;
+    HANDLE h = tt_ImageList_GetIcon(s, i, f);
+    if (!h) {
+        (void)tt_poke(out, (HANDLE)nullptr);
+        return E_FAIL;
+    }
+    if (!tt_poke(out, h)) {
+        destroy_icon(h);
+        return E_POINTER;
+    }
+    return S_OK;
 }
 HRESULT WINAPI iml_GetImageInfo(com_IImageList *s, int i, IMAGEINFO_ *inf)
 {
@@ -7485,19 +7504,6 @@ struct MruBinState {
     ~MruBinState() { free(in_buf); }
 };
 
-template <class T>
-struct MruUnwindOwned {
-    T *p;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit MruUnwindOwned(T *x)
-        : p(x), undo(x, [](void *q) { if (q && !tt_unwind_ending) delete static_cast<T *>(q); }) {}
-    __attribute__((always_inline)) ~MruUnwindOwned() { undo.end(); delete p; }
-    T *operator->() const { return p; }
-    explicit operator bool() const { return p != nullptr; }
-    MruUnwindOwned(const MruUnwindOwned &) = delete;
-    MruUnwindOwned &operator=(const MruUnwindOwned &) = delete;
-};
-
 void mru_free_scratch(void *q)
 {
     if (q && !tt_unwind_ending) tt_heap_free(q);
@@ -7628,7 +7634,7 @@ int mru_add_string_impl(HANDLE hMRU, const void *str_ptr, bool unicode)
         tt_set_last_error(saved_err);
         return valid ? 0 : -1;
     }
-    MruUnwindOwned<MruStrState> st(new (std::nothrow) MruStrState());
+    tt::Box<MruStrState> st;
     if (!st) { tt_set_last_error(saved_err); return -1; }
     if (unicode) {
         if (!tt_peek_guest_wstr((const WCHAR *)str_ptr, st->sw)) { tt_set_last_error(saved_err); return -1; }
@@ -7767,7 +7773,7 @@ int mru_enum_impl(HANDLE hMRU, int nItem, void *lpData, UINT uLen, bool unicode)
 int mru_find_string_impl(HANDLE hMRU, const void *str_ptr, int *lpRegNum, bool unicode)
 {
     if (!hMRU || !str_ptr) return -1;
-    MruUnwindOwned<MruStrState> st(new (std::nothrow) MruStrState());
+    tt::Box<MruStrState> st;
     if (!st) return -1;
     if (unicode) {
         if (!tt_peek_guest_wstr((const WCHAR *)str_ptr, st->sw)) return -1;
@@ -7843,7 +7849,7 @@ static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
 {
     if (!hMRU || !lpData) return -1;
     if (cbData > 0 && !tt_mem_readable(lpData, cbData)) return -1;
-    MruUnwindOwned<MruBinState> st(new (std::nothrow) MruBinState());
+    tt::Box<MruBinState> st;
     if (!st) return -1;
     if (cbData) {
         st->in_buf = (BYTE *)malloc(cbData);
@@ -7920,7 +7926,7 @@ static WINAPI int tt_FindMRUData(HANDLE hMRU, const void *lpData, UINT cbData, i
 {
     if (!hMRU || !lpData) return -1;
     if (cbData > 0 && !tt_mem_readable(lpData, cbData)) return -1;
-    MruUnwindOwned<MruBinState> st(new (std::nothrow) MruBinState());
+    tt::Box<MruBinState> st;
     if (!st) return -1;
     if (cbData) {
         st->in_buf = (BYTE *)malloc(cbData);

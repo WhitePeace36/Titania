@@ -1811,27 +1811,34 @@ public:
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(static_cast<PropStg *>(this));
-        tt::CallLock l(&lock);
-        if (reverted()) return cfb::STG_E_REVERTED;
-        if (!writable()) return cfb::STG_E_ACCESSDENIED;
-        /* Win11 26100 (S150-RP-22): simple property sets have no timestamps; SetTimes is a no-op returning S_OK. */
-        if (!holder) return S_OK;
+        FILETIME_ *gft = nullptr;
         if (c || a || m) {
-            if (!tt_probe_com_slots(holder, {14}, false)) return E_POINTER;
-            FILETIME_ *gft = (FILETIME_ *)tt_heap_alloc(3 * sizeof(FILETIME_), false);
+            gft = (FILETIME_ *)tt_heap_alloc(3 * sizeof(FILETIME_), false);
             if (!gft) return E_OUTOFMEMORY;
             gft[0] = cv; gft[1] = av; gft[2] = mv;
-            tt::UnwindUndo gft_u(gft, tt_heap_free);
-            HRESULT hr;
-            { tt::CallOut app; hr = holder->SetElementTimes(nullptr, c ? &gft[0] : nullptr, a ? &gft[1] : nullptr, m ? &gft[2] : nullptr); }
-            gft_u.end();
-            tt_heap_free(gft);
-            if (hr < 0) return hr;
         }
-        if (c) { ctime = cv; have_ctime = true; }
-        if (a) { atime = av; have_atime = true; }
-        if (m) { mtime = mv; have_mtime = true; }
-        return S_OK;
+        tt::UnwindUndo gft_u(gft, tt_heap_free);
+        HRESULT res = S_OK;
+        {
+            tt::CallLock l(&lock);
+            if (reverted()) res = cfb::STG_E_REVERTED;
+            else if (!writable()) res = cfb::STG_E_ACCESSDENIED;
+            /* Win11 26100 (S150-RP-22): simple property sets have no timestamps; SetTimes is a no-op returning S_OK. */
+            else if (holder && (c || a || m)) {
+                if (!tt_probe_com_slots(holder, {14}, false)) res = E_POINTER;
+                else {
+                    { tt::CallOut app; res = holder->SetElementTimes(nullptr, c ? &gft[0] : nullptr, a ? &gft[1] : nullptr, m ? &gft[2] : nullptr); }
+                    if (res >= 0) {
+                        if (c) { ctime = cv; have_ctime = true; }
+                        if (a) { atime = av; have_atime = true; }
+                        if (m) { mtime = mv; have_mtime = true; }
+                    }
+                }
+            }
+        }
+        gft_u.end();
+        if (gft) tt_heap_free(gft);
+        return res;
     }
     HRESULT WINAPI SetClass(const GUID &c) override
     {
@@ -1854,31 +1861,36 @@ public:
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(static_cast<PropStg *>(this));
+        auto *hst = static_cast<STATSTG *>(tt_heap_alloc(sizeof(STATSTG), true));
+        tt::UnwindUndo hst_u(hst, tt_heap_free);
         STATPROPSETSTG_ local = {};
+        HRESULT res = S_OK;
         {
             tt::CallLock l(&lock);
             STATSTG sst = {};
-            if (reverted(&sst)) return cfb::STG_E_REVERTED;
-            local.fmtid = fmtid; local.clsid = clsid;
-            local.grfFlags = (cp == CP_UNICODE ? 0u : (DWORD)PROPSETFLAG_ANSI) | (flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_CASE_SENSITIVE));
-            local.dwOSVersion = osver;
-            if (holder && tt_probe_com_slots(holder, {17}, false)) {
-                auto *hst = static_cast<STATSTG *>(tt_heap_alloc(sizeof(STATSTG), true));
-                if (hst) {
-                    tt::UnwindUndo hst_u(hst, tt_heap_free);
-                    HRESULT hhr;
-                    { tt::CallOut app; hhr = holder->Stat(hst, STATFLAG_NONAME); }
-                    if (hhr >= 0) { local.ctime = hst->ctime; local.atime = hst->atime; local.mtime = hst->mtime; }
-                    hst_u.end();
-                    tt_heap_free(hst);
-                }
+            if (reverted(&sst)) {
+                res = cfb::STG_E_REVERTED;
             } else {
-                local.ctime = sst.ctime; local.atime = sst.atime; local.mtime = sst.mtime;
+                local.fmtid = fmtid; local.clsid = clsid;
+                local.grfFlags = (cp == CP_UNICODE ? 0u : (DWORD)PROPSETFLAG_ANSI) | (flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_CASE_SENSITIVE));
+                local.dwOSVersion = osver;
+                if (holder && tt_probe_com_slots(holder, {17}, false)) {
+                    if (hst) {
+                        HRESULT hhr;
+                        { tt::CallOut app; hhr = holder->Stat(hst, STATFLAG_NONAME); }
+                        if (hhr >= 0) { local.ctime = hst->ctime; local.atime = hst->atime; local.mtime = hst->mtime; }
+                    }
+                } else {
+                    local.ctime = sst.ctime; local.atime = sst.atime; local.mtime = sst.mtime;
+                }
+                if (have_ctime) local.ctime = ctime;
+                if (have_atime) local.atime = atime;
+                if (have_mtime) local.mtime = mtime;
             }
-            if (have_ctime) local.ctime = ctime;
-            if (have_atime) local.atime = atime;
-            if (have_mtime) local.mtime = mtime;
         }
+        hst_u.end();
+        if (hst) tt_heap_free(hst);
+        if (res < 0) return res;
         return tt_poke_copy(st, &local, sizeof local) ? S_OK : E_POINTER;
     }
 };

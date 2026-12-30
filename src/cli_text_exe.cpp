@@ -3,6 +3,7 @@
  * Wired via src/builtin_programs.cpp; run through Windows APIs only (src/cli_internal.h).
  */
 #include "cli_internal.h"
+#include "util/host_io.h"
 #include "util/copy_over.h"
 #include "util/find_end.h"
 #include "util/try_alloc.h"
@@ -68,7 +69,7 @@ static bool write_bytes_raw(HANDLE h, const char *data, size_t len)
     while (off < len) {
         DWORD chunk = (DWORD)std::min<size_t>(len - off, 65536);
         DWORD nw = 0;
-        if (!WriteFile_()(h, data + off, chunk, &nw, nullptr) || !nw) return false;
+        if (!tt_file_write_host(h, data + off, chunk, &nw, nullptr) || !nw) return false;
         off += nw;
     }
     return true;
