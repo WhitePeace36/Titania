@@ -1015,17 +1015,23 @@ void apply_filter_locked(const tt_si_policy &pol, std::shared_ptr<const tt_si_so
             notify(*p, -1, 0, 0);
         }
     }
+    auto unhide_pad = [&](Pad *p) {
+        p->hidden = false;
+        p->ks_down = pad_ks_bits(p->cur);
+        p->ks_rep_bit = -1;
+        assign_slot_locked(p, rjobs);
+        if (p->slot >= 0) publish(p->slot);
+        notify(*p, TT_JOY_ADDED, p->keys.test(BTN_GAMEPAD) ? 1 : 0, 0);
+    };
+    std::vector<Pad *> unhide;
     for (Pad *p : xi.pads) {
-        bool hide = tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true);
-        if (!hide && p->hidden) {
-            p->hidden = false;
-            p->ks_down = pad_ks_bits(p->cur);
-            p->ks_rep_bit = -1;
-            assign_slot_locked(p, rjobs);
-            if (p->slot >= 0) publish(p->slot);
-            notify(*p, TT_JOY_ADDED, p->keys.test(BTN_GAMEPAD) ? 1 : 0, 0);
-        }
+        if (!p->hidden || tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true)) continue;
+        if (tt::try_vec_grow(unhide, unhide.size() + 1)) unhide.push_back(p);
+        else unhide_pad(p);
     }
+    if (unhide.size() > 1)
+        std::sort(unhide.begin(), unhide.end(), [](const Pad *a, const Pad *b) { return a->id < b->id; });
+    for (Pad *p : unhide) unhide_pad(p);
     for (int s = 0; s < 4; s++) {
         if (xi.slot[s]) continue;
         Pad *best = nullptr;

@@ -591,6 +591,18 @@ static int wait_slot_pid(PFN_XInputGetCapabilitiesEx pCapsEx, DWORD slot, WORD w
     return 0;
 }
 
+static int wait_slot_empty(PFN_XInputGetCapabilitiesEx pCapsEx, DWORD slot)
+{
+    DWORD t0 = GetTickCount();
+    while (GetTickCount() - t0 < 5000) {
+        caps_ex_t c;
+        memset(&c, 0, sizeof c);
+        if (pCapsEx(1, slot, 0, &c) == ERROR_DEVICE_NOT_CONNECTED) return 1;
+        Sleep(5);
+    }
+    return 0;
+}
+
 static void send_pad_cmd(const char *cmd_win_path, const char *text)
 {
     HANDLE f = CreateFileA(cmd_win_path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -627,6 +639,22 @@ static void test_xinput(void)
     /* Unplug pad 0 (PID 1): promotes PID 5 to slot 0, swap-and-pops PID 7 into xi.pads[0]! */
     send_pad_cmd(cmd_path, "unplug 0\n");
     CHECK(wait_slot_pid(pCapsEx, 0, 5), "after unplug 0: slot 0 promoted to PID 5");
+
+    /* Hide PID 2 (last_slot=1), PID 6, and PID 7 (now at xi.pads[0], before PID 2!): only slot 1 is free. */
+    CHECK(SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x045e/0x0002,0x045e/0x0006,0x045e/0x0007"),
+          "set SDL_GAMECONTROLLER_IGNORE_DEVICES (hide 2,6,7)");
+    CHECK(wait_slot_empty(pCapsEx, 1), "after hiding PID 2/6/7: slot 1 empty");
+
+    /* Simultaneously unhide PID 2 and PID 7 (keeping PID 6 hidden):
+     * apply_filter_locked MUST sort newly unhidden pads by id so PID 2 restores last_slot=1
+     * instead of PID 7 (at xi.pads[0]) stealing slot 1! */
+    CHECK(SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x045e/0x0006"),
+          "unhide PID 2 and PID 7 simultaneously");
+    CHECK(wait_slot_pid(pCapsEx, 1, 2), "simultaneous unhide restored PID 2 to slot 1 (not PID 7)");
+
+    /* Unhide PID 6 as well before testing unplug arrival-order tie-break. */
+    CHECK(SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", NULL), "clear SDL_GAMECONTROLLER_IGNORE_DEVICES");
+    CHECK(wait_slot_pid(pCapsEx, 1, 2), "slot 1 still PID 2 after clearing ignore list");
 
     /* Unplug pad 1 (PID 2): waiting pads are PID 7 (at xi.pads[0]!) and PID 6 (at xi.pads[5]).
      * Arrival-order tie-breaker (q->id < best->id) MUST promote PID 6 (NOT PID 7)! */
