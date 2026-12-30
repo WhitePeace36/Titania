@@ -1593,6 +1593,7 @@ static pthread_mutex_t refresh_lock = PTHREAD_MUTEX_INITIALIZER;
 int tt_hid_refresh(void)
 {
     pthread_once(&root_once, root_init);
+    tt::ScopedLock rl(refresh_lock);
     std::vector<std::string> names;
     if (DIR *dir = opendir(root_sys)) {
         struct dirent *e;
@@ -1614,7 +1615,6 @@ int tt_hid_refresh(void)
     }
     tt_si_policy pol;
     if (!probes.empty()) tt_si_load_policy(pol);
-    tt::ScopedLock rl(refresh_lock);
     std::vector<bool> seen;
     std::vector<std::string> to_scan;
     {

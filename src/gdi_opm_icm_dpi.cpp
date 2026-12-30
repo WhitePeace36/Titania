@@ -1559,7 +1559,7 @@ static WINAPI TT_NOSP DWORD tt_GetBitmapAttributes(HGDIOBJ hbm)
         return 0;
     }
     gdi_shared_guard_ms g;
-    gdi_obj *o = g ? gdi_get_shared(hbm, G_BITMAP) : gdi_get(hbm, G_BITMAP);
+    gdi_obj *o = g ? gdi_get_shared(hbm, G_BITMAP) : gdi_get_locked_raw(hbm, G_BITMAP);
     if (!o) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -1634,7 +1634,7 @@ static WINAPI TT_NOSP DWORD tt_GetBrushAttributes(HGDIOBJ hbr)
         return 0;
     }
     gdi_shared_guard_ms g;
-    gdi_obj *o = g ? gdi_get_shared(hbr, G_BRUSH) : gdi_get(hbr, G_BRUSH);
+    gdi_obj *o = g ? gdi_get_shared(hbr, G_BRUSH) : gdi_get_locked_raw(hbr, G_BRUSH);
     if (!o) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -1658,7 +1658,7 @@ static WINAPI UINT tt_GetBitmapDpiScaleValue(HGDIOBJ hbm)
     const gdi_obj *bm_obj = nullptr;
     {
         gdi_shared_guard_ms g;
-        bm_obj = g ? gdi_get_shared(hbm, G_BITMAP) : gdi_get(hbm, G_BITMAP);
+        bm_obj = g ? gdi_get_shared(hbm, G_BITMAP) : gdi_get_locked_raw(hbm, G_BITMAP);
         if (!bm_obj) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return 0;

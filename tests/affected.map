@@ -25012,7 +25012,6 @@ src/quartz.cpp                         ^test_h53_p0_dlk1_com1_1440\b
 src/opcservices.cpp                    ^test_h53_p0_dlk1_com1_1440\b
 src/mmio.cpp                           ^test_h53_p0_dlk1_com1_1440\b
 tests/test_h53_p0_dlk1_com1_1440.c     ^test_h53_p0_dlk1_com1_1440\b
-src/winsqlite3.cpp                    ^test_h53_p1_prf8_av3_1440\b
 src/mshtml_dom.cpp                    ^test_h53_p1_prf8_av3_1440\b
 src/ieframe_webbrowser.cpp            ^test_h53_p1_prf8_av3_1440\b
 src/d3drm.cpp                         ^test_h53_p1_prf8_av3_1440\b
@@ -25020,7 +25019,6 @@ src/fwpuclnt.cpp                      ^test_h53_p1_prf8_av3_1440\b
 src/gdi_opm_icm_dpi.cpp               ^test_h53_p1_prf8_av3_1440\b
 src/gdi_font_emf_ext.cpp              ^test_h53_p1_prf8_av3_1440\b
 src/amd_adl.cpp                       ^test_h53_p1_prf8_av3_1440\b
-src/hid.cpp                           ^test_h53_p1_prf8_av3_1440\b
 src/ansi_compat.cpp                   ^test_h53_p1_prf8_av3_1440\b
 src/dwrite_fontset.cpp                ^test_h53_p1_prf8_av3_1440\b
 src/crypt32_ext.cpp                   ^test_h53_p1_prf8_av3_1440\b

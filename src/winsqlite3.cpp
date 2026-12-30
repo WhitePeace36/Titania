@@ -635,18 +635,9 @@ static void init_host_sqlite_once(void)
     }
 }
 
-static int g_sq_inited = 0;
-
-[[gnu::noinline, gnu::cold]] static void WINAPI sq_init_ms(void)
-{
-    pthread_once(&g_sq_once, init_host_sqlite_once);
-    __atomic_store_n(&g_sq_inited, 1, __ATOMIC_RELEASE);
-}
-
 static inline HostSqlite *sq()
 {
-    if (__builtin_expect(!__atomic_load_n(&g_sq_inited, __ATOMIC_ACQUIRE), 0))
-        sq_init_ms();
+    pthread_once(&g_sq_once, init_host_sqlite_once);
     return &g_sq;
 }
 
@@ -777,7 +768,7 @@ void sq_end_close(const void *p, uint64_t gen, const void *dm, uint64_t dm_gen, 
             g_sq_live->erase(dit);
     }
 }
-[[gnu::noinline, gnu::no_stack_protector]] bool WINAPI sq_valid(const void *p, uint8_t kind)
+bool sq_valid(const void *p, uint8_t kind)
 {
     if (!p) return false;
     tt::ScopedLock lk(g_sq_live_lock);
@@ -787,7 +778,7 @@ void sq_end_close(const void *p, uint64_t gen, const void *dm, uint64_t dm_gen, 
     }
     return false;
 }
-[[gnu::noinline, gnu::no_stack_protector]] bool WINAPI sq_mutex_valid(const void *m)
+bool sq_mutex_valid(const void *m)
 {
     if (!m) return false;
     tt::ScopedLock lk(g_sq_live_lock);

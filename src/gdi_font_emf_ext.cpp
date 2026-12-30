@@ -2153,7 +2153,7 @@ static WINAPI int tt_GetTextFaceAliasW(HDC hdc, int cChar, LPWSTR pszOut)
         } else {
             hfont = static_cast<gdi_dc *>(o)->s.font;
         }
-        gdi_font *font = static_cast<gdi_font *>(g ? gdi_get_shared(hfont, G_FONT) : gdi_get(hfont, G_FONT));
+        gdi_font *font = static_cast<gdi_font *>(g ? gdi_get_shared(hfont, G_FONT) : gdi_get_locked_raw(hfont, G_FONT));
         if (font && font->lf.lfFaceName[0]) {
             while (alias_len < 32 && font->lf.lfFaceName[alias_len]) {
                 alias[alias_len] = font->lf.lfFaceName[alias_len];
