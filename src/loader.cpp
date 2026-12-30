@@ -3983,7 +3983,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
 #ifdef __x86_64__
                     else if (tt_str_is(en, "KiUserApcDispatcher")) { f = ntb_rva + NT_BODY_KUAD_OFF; has_special = true; }
                     else if (tt_str_is(en, "LdrInitializeThunk")) { f = ntb_rva + NT_BODY_LDR_OFF; has_special = true; }
-                    else if (tt_str_is(en, "__wine_unix_call") && !relay_enabled()) { f = ntb_rva + NT_BODY_UNIXCALL_OFF; has_special = true; }
+                    else if (tt_str_is(en, "__wine_unix_call") && !relay) { f = ntb_rva + NT_BODY_UNIXCALL_OFF; has_special = true; }
 #else
                     else if (tt_str_is(en, "KiFastSystemCallRet")) { f = ntb_rva + NT_BODY_KFSCRET_OFF; has_special = true; }
 #endif
@@ -6180,7 +6180,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     if (!strcmp(n, "kernel32")) restore_eat_name = tt_anticheat_eos_game() ? "kernel32.dll" : "KERNEL32.dll";
     else if (!strcmp(n, "kernelbase")) restore_eat_name = tt_anticheat_eos_game() ? "kernelbase.dll" : "KERNELBASE.dll";
     extern int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, bool store);   /* builtin_programs.cpp */
-    const int proof = (fd >= 0 && !relay_enabled()) ? tt_builtin_image_proof(n, fd, st, false) : -1;   /* 1: compared before, not changed since */
+    const int proof = (fd >= 0 && !(relay_enabled() && !strcmp(n, "ntdll"))) ? tt_builtin_image_proof(n, fd, st, false) : -1;   /* 1: compared before, not changed since */
     /* Fast path: verified system32 image on disk + unbuilt lazy dir + pre-built table -> fill ONLY .data table
      * and mmap [0, map_len) directly from fd (skips building & discarding ~2 MiB of .text/.rdata/.pdata). */
     const base_eat_dll *pre = (proof == 1 && !relay_enabled() && (!dir_race[0] || strcmp(dir_race, n)))
@@ -7282,6 +7282,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
 #ifdef __x86_64__
         (void)reloc_bytes;
         if (L.pdata_rva) {
+            if (L.nt_body && relay_enabled() && pdata_bytes) pdata_bytes += (uint32_t)sizeof(RUNTIME_FUNCTION);
             patch_pdata_header(m->base, pdata_bytes);
             /* the module's record of its function table: seh.cpp's module_pdata falls back to it when a program
              * overwrote the header page (Topic 578), as Windows keeps unwinding through ntdll then */
