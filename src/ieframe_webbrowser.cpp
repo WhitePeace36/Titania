@@ -2091,23 +2091,6 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         return d;
     }
 
-    struct SelfPin {
-        WebBrowserImpl *w;
-        tt::UnwindUndo undo_;
-        __attribute__((always_inline)) explicit SelfPin(WebBrowserImpl *p)
-            : w(p), undo_(static_cast<void *>(p), [](void *x) { static_cast<WebBrowserImpl *>(x)->inner_release(); })
-        {
-            w->inner_addref();
-        }
-        __attribute__((always_inline)) ~SelfPin()
-        {
-            undo_.end();
-            w->inner_release();
-        }
-        SelfPin(const SelfPin &) = delete;
-        SelfPin &operator=(const SelfPin &) = delete;
-    };
-
     HWND ensure_hwnd_off_lock(HWND parent)
     {
         {
@@ -2287,7 +2270,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     {
         if (!stream) return S_OK;
         if (!tt_probe_com_iface(stream, 4, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         size_t expected = 0;
         const std::string bytes = read_stream_exact_or_all(static_cast<IStream_ *>(stream), &expected);
         if (expected) {
@@ -2307,7 +2290,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     HRESULT load_control_storage(void *stg)
     {
         if (!stg || !tt_probe_com_iface(stg, 5, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         static const WCHAR kContents[] = { 'C','o','n','t','e','n','t','s',0 };
         struct StgOpenStage { WCHAR name[9]; void *stm; };
         auto *os = static_cast<StgOpenStage *>(tt_heap_alloc(sizeof(StgOpenStage), true));
@@ -2336,7 +2319,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (!is_document) return load_control_stream(stream);
         if (!stream) return E_INVALIDARG;
         if (!tt_probe_com_iface(stream, 4, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::Box<tt::TryBuf> body_b;
         if (!body_b) return E_OUTOFMEMORY;
         read_stream_up_to(static_cast<IStream_ *>(stream), *body_b, tt_mshtml::kMaxHtml);
@@ -2405,7 +2388,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     HRESULT save_control_stream(void *stream, BOOL clear_dirty)
     {
         if (!stream || !tt_probe_com_iface(stream, 5, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::Box<std::string> bytes;
         if (!bytes) return E_OUTOFMEMORY;
         *bytes = serialize_control_state();
@@ -2416,7 +2399,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     HRESULT save_control_storage(void *stg)
     {
         if (!stg || !tt_probe_com_iface(stg, 4, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         static const WCHAR kContents[] = { 'C','o','n','t','e','n','t','s',0 };
         struct StgCreateStage { WCHAR name[9]; void *stm; };
         auto *cs = static_cast<StgCreateStage *>(tt_heap_alloc(sizeof(StgCreateStage), true));
@@ -2439,7 +2422,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     HRESULT save_page(void *stream)
     {
         if (!stream || !tt_probe_com_iface(stream, 5, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::Box<std::string> bytes;
         if (!bytes) return E_OUTOFMEMORY;
         *bytes = saved_page();
@@ -2560,7 +2543,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             ULONG WINAPI Release() override { return o->Release(); }
             HRESULT WINAPI QueryStatus(const GUID *pg, ULONG c, OLECMD_ie *cmds, void *txt) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *ct = snap_guest(refs, o->mu_, o->container_olecmd_);
                 if (ct && tt_probe_com_iface(ct, 4, true)) {
@@ -2571,7 +2554,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI Exec(const GUID *pg, DWORD id, DWORD opt, VAR_ie *in, VAR_ie *out) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *ct = snap_guest(refs, o->mu_, o->container_olecmd_);
                 if (ct && tt_probe_com_iface(ct, 5, true)) {
@@ -2590,7 +2573,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             ULONG WINAPI Release() override { return o->Release(); }
             HRESULT WINAPI ShowContextMenu(DWORD a, POINT_ie *b, tt::IUnknown *c, IDispatch_ie *d) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 4, true)) { tt::AppCall app; return h->ShowContextMenu(a, b, c, d); }
@@ -2598,7 +2581,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI GetHostInfo(DOCHOSTUIINFO_ie *pInfo) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 5, true)) { tt::AppCall app; return h->GetHostInfo(pInfo); }
@@ -2606,7 +2589,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI ShowUI(DWORD a, IOleInPlaceActiveObject_ie *b, IOleCommandTarget_ie *c, IOleInPlaceFrame_ie *d, IOleInPlaceUIWindow_ie *e) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 6, true)) { tt::AppCall app; return h->ShowUI(a, b, c, d, e); }
@@ -2614,7 +2597,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI HideUI() override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 7, true)) { tt::AppCall app; return h->HideUI(); }
@@ -2622,7 +2605,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI UpdateUI() override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 8, true)) { tt::AppCall app; return h->UpdateUI(); }
@@ -2630,7 +2613,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI EnableModeless(BOOL f) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 9, true)) { tt::AppCall app; return h->EnableModeless(f); }
@@ -2638,7 +2621,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI OnDocWindowActivate(BOOL f) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 10, true)) { tt::AppCall app; return h->OnDocWindowActivate(f); }
@@ -2646,7 +2629,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI OnFrameWindowActivate(BOOL f) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 11, true)) { tt::AppCall app; return h->OnFrameWindowActivate(f); }
@@ -2654,7 +2637,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI ResizeBorder(const RECT_ie *a, IOleInPlaceUIWindow_ie *b, BOOL c) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 12, true)) { tt::AppCall app; return h->ResizeBorder(a, b, c); }
@@ -2662,7 +2645,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI TranslateAccelerator(MSG_ie *lpMsg, const GUID *pguidCmdGroup, DWORD nCmdID) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 13, true)) {
@@ -2673,7 +2656,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI GetOptionKeyPath(WCHAR **pchKey, DWORD dw) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 14, true)) { tt::AppCall app; return h->GetOptionKeyPath(pchKey, dw); }
@@ -2682,7 +2665,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI GetDropTarget(void *a, void **b) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 15, true)) { tt::AppCall app; return h->GetDropTarget(a, b); }
@@ -2692,7 +2675,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI GetExternal(IDispatch_ie **ppDispatch) override
             {
                 if (!tt_probe_out_ptr((void **)ppDispatch)) return E_POINTER;
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 16, true)) {
@@ -2706,7 +2689,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI TranslateUrl(DWORD a, WCHAR *b, WCHAR **c) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 17, true)) { tt::AppCall app; return h->TranslateUrl(a, b, c); }
@@ -2715,7 +2698,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI FilterDataObject(IDataObject_ie *a, IDataObject_ie **b) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 18, true)) { tt::AppCall app; return h->FilterDataObject(a, b); }
@@ -2724,7 +2707,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI GetOverrideKeyPath(WCHAR **pchKey, DWORD dw) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h2 = snap_guest(refs, o->mu_, o->host_ui2_);
                 if (h2 && tt_probe_com_iface(h2, 19, true)) { tt::AppCall app; return h2->GetOverrideKeyPath(pchKey, dw); }
@@ -2760,7 +2743,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI TranslateAccelerator(MSG_ie *pMsg, DWORD grfModifiers) override
             {
                 if (!pMsg || !tt_mem_readable(pMsg, sizeof(MSG_ie))) return E_INVALIDARG;
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 MSG_ie msg{};
                 memcpy(&msg, pMsg, sizeof(msg));
                 tt::CallRefs refs;
@@ -2777,7 +2760,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             HRESULT WINAPI OnFocus(BOOL fGotFocus) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *cs = snap_guest(refs, o->mu_, o->control_site_);
                 if (cs && tt_probe_com_iface(cs, 9, true)) { tt::AppCall app; return cs->OnFocus(fGotFocus); }
@@ -3001,7 +2984,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         }
         HRESULT WINAPI Invoke(LONG id, const GUID &, DWORD lcid, WORD flags, DISPPARAMS_ie *dp, VAR_ie *res, void *ei, UINT *ae) override
         {
-            SelfPin pin(o);
+            tt::SelfPin<InnerUnk> pin(&o->inner_);
             return tt::disp_invoke(kHtmlLocationTable, static_cast<IHTMLLocation_ie *>(this), id, lcid, flags,
                                    reinterpret_cast<DISPPARAMS *>(dp), reinterpret_cast<VARIANT *>(res),
                                    static_cast<EXCEPINFO *>(ei), ae);
@@ -3096,7 +3079,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         }
         HRESULT WINAPI Invoke(LONG id, const GUID &, DWORD lcid, WORD flags, DISPPARAMS_ie *dp, VAR_ie *res, void *ei, UINT *ae) override
         {
-            SelfPin pin(o);
+            tt::SelfPin<InnerUnk> pin(&o->inner_);
             return tt::disp_invoke(kHtmlWindowTable, static_cast<IHTMLWindow2_ie *>(this), id, lcid, flags,
                                    reinterpret_cast<DISPPARAMS *>(dp), reinterpret_cast<VARIANT *>(res),
                                    static_cast<EXCEPINFO *>(ei), ae);
@@ -3248,7 +3231,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI GetInPlaceSite(IOleInPlaceSite_ie **pp) override
             {
                 if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *ips = snap_guest(refs, o->mu_, o->inplace_site_);
                 if (!ips) return S_FALSE;
@@ -3281,7 +3264,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI Show(BOOL) override { return S_OK; }
             HRESULT WINAPI UIActivate(BOOL fUIActivate) override
             {
-                SelfPin pin(o);
+                tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 SharedGuest<IOleInPlaceSiteEx_ie> ipex;
                 SharedGuest<IDocHostUIHandler_ie> hui;
@@ -3352,7 +3335,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         }
         HRESULT WINAPI Invoke(LONG id, const GUID &, DWORD lcid, WORD flags, DISPPARAMS_ie *dp, VAR_ie *res, void *ei, UINT *ae) override
         {
-            SelfPin pin(o);
+            tt::SelfPin<InnerUnk> pin(&o->inner_);
             if ((id == 1054 || id == 1055) && (flags & tt::DISP_METHOD)) {
                 auto *ex = static_cast<EXCEPINFO *>(ei);
                 if ((res && !tt_probe_write_obj(res)) || (ex && !tt_probe_write_obj(ex)) || (ae && !tt_probe_write_obj(ae))) return E_POINTER;
@@ -3647,7 +3630,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI GetClientSite(IOleClientSite_ie **ppClientSite) override
         {
             if (!tt_probe_out_ptr((void **)ppClientSite)) return E_POINTER;
-            SelfPin pin(o);
+            tt::SelfPin<InnerUnk> pin(&o->inner_);
             tt::CallRefs refs;
             auto *s = snap_guest(refs, o->mu_, o->site_);
             if (s) {
@@ -3712,7 +3695,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (pdwConnection && !tt_mem_writable(pdwConnection, sizeof(*pdwConnection))) return E_POINTER;
             if (pdwConnection) *pdwConnection = 0;
             if (!pAdvSink || !pdwConnection || !tt_probe_com_iface(pAdvSink, 3, true)) return E_INVALIDARG;
-            SelfPin pin(o);
+            tt::SelfPin<InnerUnk> pin(&o->inner_);
             SharedGuest<IAdviseSink_ie> ref = make_shared_guest(pAdvSink, true);
             if (!ref) return E_OUTOFMEMORY;
             DWORD cookie = 0;
@@ -3800,7 +3783,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI TranslateAccelerator(MSG_ie *lpmsg) override
         {
             if (!lpmsg || !tt_mem_readable(lpmsg, sizeof(MSG_ie))) return E_INVALIDARG;
-            SelfPin pin(o);
+            tt::SelfPin<InnerUnk> pin(&o->inner_);
             MSG_ie msg{};
             memcpy(&msg, lpmsg, sizeof(msg));
             tt::CallRefs refs;
@@ -3862,7 +3845,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI Draw(DWORD aspect, LONG, void *, void *, HDC, HDC dc, const RECT_ie *bounds, const RECT_ie *, void *, ULONG_PTR) override
         {
-            SelfPin pin(o);
+            tt::SelfPin<InnerUnk> pin(&o->inner_);
             HWND h = nullptr;
             bool sited = false;
             { tt::ScopedLock lk(o->mu_); h = o->hwnd_; sited = o->ever_sited_; }
@@ -3903,7 +3886,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI Unfreeze(DWORD) override { return E_NOTIMPL; }
         HRESULT WINAPI SetAdvise(DWORD aspects, DWORD advf, IAdviseSink_ie *pAdvSink) override
         {
-            SelfPin pin(o);
+            tt::SelfPin<InnerUnk> pin(&o->inner_);
             SharedGuest<IAdviseSink_ie> next;
             if (pAdvSink) {
                 if (!tt_probe_com_iface(pAdvSink, 3, true)) return E_INVALIDARG;
@@ -3924,7 +3907,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (pAspects && !tt_mem_writable(pAspects, sizeof(*pAspects))) return E_POINTER;
             if (pAdvf && !tt_mem_writable(pAdvf, sizeof(*pAdvf))) return E_POINTER;
             if (ppAdvSink && !tt_probe_out_ptr((void **)ppAdvSink)) return E_POINTER;
-            SelfPin pin(o);
+            tt::SelfPin<InnerUnk> pin(&o->inner_);
             tt::CallRefs refs;
             DWORD a = 0, f = 0;
             SharedGuest<IAdviseSink_ie> s;
@@ -4011,7 +3994,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(*pdwCookie))) return E_POINTER;
             *pdwCookie = 0;
             if (!pUnkSink || !tt_probe_com_iface(pUnkSink, 3, true)) return E_POINTER;
-            SelfPin pin(o);
+            tt::SelfPin<InnerUnk> pin(&o->inner_);
             if (iid_ == IID_IPropertyNotifySink_ie) {
                 void *qi_out = nullptr;
                 HRESULT hr;
@@ -4227,7 +4210,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     void fire_event(LONG dispid, VAR_ie *args, UINT cArgs)
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         auto sinks = snapshot_sinks();
         if (sinks.empty()) return;
         tt::CallRefs refs;
@@ -4377,7 +4360,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     HRESULT on_ambient_property_change(LONG dispID)
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::CallRefs refs;
         SharedGuest<IDispatch_ie> amb;
         { tt::ScopedLock lk(mu_); amb = host_ambient_; }
@@ -4430,7 +4413,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     HRESULT set_client_site(IOleClientSite_ie *pClientSite, bool is_restore, bool keep_saved_on_null)
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         if (pClientSite && !tt_probe_com_iface(pClientSite, 3, true)) return E_INVALIDARG;
 
         if (!pClientSite) {
@@ -4618,7 +4601,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     HRESULT deactivate_ui()
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::CallRefs refs;
         SharedGuest<IOleInPlaceFrame_ie> fr;
         SharedGuest<IOleInPlaceUIWindow_ie> uiw;
@@ -4647,7 +4630,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     HRESULT deactivate_inplace()
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         deactivate_ui();
         tt::CallRefs refs;
         SharedGuest<IOleInPlaceSite_ie> ips;
@@ -4670,7 +4653,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     HRESULT activate_inplace()
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::CallRefs refs;
         SharedGuest<IOleClientSite_ie> cs;
         SharedGuest<IOleInPlaceSite_ie> ips;
@@ -4744,7 +4727,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     HRESULT activate_ui()
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         HRESULT hr = activate_inplace();
         if (FAILED(hr)) return hr;
         tt::CallRefs refs;
@@ -4785,7 +4768,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     HRESULT ole_do_verb(LONG iVerb, MSG_ie *, IOleClientSite_ie *, LONG, HWND, const RECT_ie *)
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         if (iVerb == OLEIVERB_HIDE_ie) {
             tt::CallRefs refs;
             SharedGuest<IOleClientSite_ie> restore;
@@ -4814,7 +4797,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     HRESULT ole_close(DWORD)
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         deactivate_inplace();
         tt::CallRefs refs;
         bool stop_initial = false;
@@ -4890,7 +4873,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     HRESULT start_navigate(const std::u16string &raw_url)
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::Box<std::u16string> url_box;
         if (!url_box) return E_OUTOFMEMORY;
         std::u16string &url = *url_box;
@@ -5032,7 +5015,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     HRESULT navigate_from_put_href(const std::u16string &raw_url)
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         struct PutHrefStrings { std::u16string url, prev_url, hdr; };
         tt::Box<PutHrefStrings> st;
         if (!st) return E_OUTOFMEMORY;
@@ -5138,7 +5121,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                                  const std::u16string &url, bool fetch_ok,
                                  const std::u16string &title, std::u16string page, bool fetched)
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::CallRefs refs;
         SharedGuest<IOleCommandTarget_ie> ct;
         SharedGuest<IOleInPlaceFrame_ie> fr;
@@ -5276,7 +5259,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     void complete_navigation_async(uint32_t seq)
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::CallRefs refs;
         tt::Box<std::u16string> url_box;
         if (!url_box) return;
@@ -5396,7 +5379,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     void finish_fetch_async(uint32_t seq)
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::Box<std::shared_ptr<NavFetchJob>> job_box;
         if (!job_box) return;
         std::shared_ptr<NavFetchJob> &job = *job_box;
@@ -5412,7 +5395,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     void handle_update_commands_async()
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::CallRefs refs;
         auto *ct = snap_guest(refs, mu_, container_olecmd_);
         if (ct && tt_probe_com_iface(ct, 5, true)) {
@@ -5614,7 +5597,7 @@ public:
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, DWORD, LONG *ids) override { return tt::disp_get_ids(kWebBrowserTable, names, n, ids); }
     HRESULT WINAPI Invoke(LONG id, const GUID &, DWORD lcid, WORD flags, DISPPARAMS_ie *dp, VAR_ie *res, void *ei, UINT *ae) override
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         return tt::disp_invoke(kWebBrowserTable, static_cast<IWebBrowser2_ie *>(this), id, lcid, flags, reinterpret_cast<DISPPARAMS *>(dp),
                                reinterpret_cast<VARIANT *>(res), static_cast<EXCEPINFO *>(ei), ae);
     }
@@ -5622,7 +5605,7 @@ public:
     /* ---- IWebBrowser ---- */
     HRESULT WINAPI GoBack() override
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::Box<std::u16string> target_box;
         if (!target_box) return E_OUTOFMEMORY;
         std::u16string &target = *target_box;
@@ -5695,7 +5678,7 @@ public:
     }
     HRESULT WINAPI GoForward() override
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::Box<std::u16string> target_box;
         if (!target_box) return E_OUTOFMEMORY;
         std::u16string &target = *target_box;
@@ -5771,7 +5754,7 @@ public:
     }
     HRESULT WINAPI Refresh() override
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::CallRefs refs;
         SharedGuest<IOleCommandTarget_ie> ct;
         HWND h = ensure_hwnd_off_lock(nullptr);
@@ -5888,7 +5871,7 @@ public:
     /* ---- IWebBrowserApp ---- */
     HRESULT WINAPI Quit() override
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         if (!is_ie_) return E_FAIL;
         fire_event(DISPID_ONQUIT_ie, nullptr, 0);
         HWND h = nullptr;
@@ -6016,7 +5999,7 @@ public:
     HRESULT WINAPI QueryStatusWB(int cmdID, int *pcmdf) override
     {
         if (!pcmdf || !tt_mem_writable(pcmdf, sizeof(*pcmdf))) return E_POINTER;
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::CallRefs refs;
         bool has_d = false;
         SharedGuest<IOleCommandTarget_ie> ct;
@@ -6038,7 +6021,7 @@ public:
     }
     HRESULT WINAPI ExecWB(int cmdID, int cmdexecopt, VAR_ie *pvaIn, VAR_ie *pvaOut) override
     {
-        SelfPin pin(this);
+        tt::SelfPin<InnerUnk> pin(&inner_);
         tt::CallRefs refs;
         bool has_d = false;
         SharedGuest<IOleCommandTarget_ie> ct;

@@ -295,16 +295,6 @@ public:
     Obj() { __atomic_add_fetch(&live, 1, __ATOMIC_ACQ_REL); }
     ~Obj() { __atomic_sub_fetch(&live, 1, __ATOMIC_ACQ_REL); }
 };
-template <class T> struct ExpSelfPin {
-    static T *pin_add(T *p) { p->AddRef(); return p; }
-    T *s;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit ExpSelfPin(T *p)
-        : s(pin_add(p)), undo(s, [](void *x) { static_cast<T *>(x)->Release(); }) {}
-    __attribute__((always_inline)) ~ExpSelfPin() { undo.end(); s->Release(); }
-    ExpSelfPin(const ExpSelfPin &) = delete;
-    ExpSelfPin &operator=(const ExpSelfPin &) = delete;
-};
 template <class T> static bool exp_poke_val(T *dst, const T &v) { return dst && tt_probe_poke_copy(dst, &v, sizeof v); }
 static bool exp_fill_unknown_ids(UINT n, LONG *ids)
 {
@@ -1029,7 +1019,7 @@ public:
     HRESULT WINAPI PutProperty(WCHAR *prop, VAR val) override
     {
         if (!prop) return E_INVALIDARG;
-        ExpSelfPin<DesktopDispatch> pin(this);
+        tt::SelfPin<DesktopDispatch> pin(this);
         auto *kp = new (std::nothrow) std::u16string();
         if (!kp) return E_OUTOFMEMORY;
         if (!exp_read_wstr(prop, *kp) || kp->empty()) { delete kp; return E_INVALIDARG; }
@@ -1259,7 +1249,7 @@ public:
                 if (!rgvar || !tt::checked_mul((size_t)celt, sizeof(VAR), &bytes) || !tt_mem_writable(rgvar, bytes))
                     return E_POINTER;
             }
-            ExpSelfPin<SwEnumVar> pin(this);
+            tt::SelfPin<SwEnumVar> pin(this);
             size_t start_pos = pos_;
             size_t cur = start_pos;
             ULONG n = 0;

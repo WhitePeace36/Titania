@@ -145,26 +145,6 @@ struct D3D12Staging {
 static void unwind_d3d_release(void *p);
 
 namespace {
-template <class T>
-struct SelfPin {
-    T *self;
-    tt::UnwindUndo undo;
-    static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<T *>(p)->Release(); }
-    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel)
-    {
-        self->AddRef();
-        undo.held(self);
-    }
-    __attribute__((always_inline)) ~SelfPin()
-    {
-        undo.back();
-        undo.end();
-        self->Release();
-    }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
-
 class DeviceManager final : public tt::Com<DeviceManager, IMFDXGIDeviceManager_> {
     VideoDeviceHandles h_{false};   /* locked per thread */
 public:
@@ -208,7 +188,7 @@ public:
     {
         if (!device || t != token) return E_INVALIDARG;
         if (!tt_probe_com_iface(device, 3, true)) return E_INVALIDARG;
-        SelfPin<DeviceManager> self_pin(this);
+        tt::SelfPin<DeviceManager> self_pin(this);
         tt::IUnknown *d = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall app; hr = device->QueryInterface(StackGuid(IID_ID3D11Device), (void **)&d); }
@@ -1293,7 +1273,7 @@ HRESULT WINAPI TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
     DWORD need = b->size();
     if (len < need) return E_INVALIDARG;
     if (need && !tt_mem_writable(dst, need)) return E_POINTER;
-    SelfPin<DxgiBuffer> self_pin(b);
+    tt::SelfPin<DxgiBuffer> self_pin(b);
     BYTE *p = nullptr; LONG pitch = 0;
     tt::UnwindUndo unlock_undo(nullptr, unwind_unlock2d);
     HRESULT hr = b->lock2d(LOCK_READ, &p, &pitch, nullptr, nullptr);
@@ -1310,7 +1290,7 @@ HRESULT WINAPI TwoD::ContiguousCopyFrom(const BYTE *src, DWORD len)
     DWORD need = b->size();
     if (len < need) return E_INVALIDARG;
     if (need && !tt_mem_readable(src, need)) return E_POINTER;
-    SelfPin<DxgiBuffer> self_pin(b);
+    tt::SelfPin<DxgiBuffer> self_pin(b);
     BYTE *p = nullptr; LONG pitch = 0;
     tt::UnwindUndo unlock_undo(nullptr, unwind_unlock2d);
     HRESULT hr = b->lock2d(LOCK_WRITE, &p, &pitch, nullptr, nullptr);
@@ -1333,7 +1313,7 @@ HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
     if (dst == this) return S_OK;
     if (!tt_probe_com_iface(dst, 11, true)) return E_INVALIDARG;
     if (!b->rows_ || !b->row_bytes_) return E_INVALIDARG;
-    SelfPin<DxgiBuffer> self_pin(b);
+    tt::SelfPin<DxgiBuffer> self_pin(b);
     BYTE *s = nullptr, *d = nullptr, *ds = nullptr; LONG sp = 0, dp = 0; DWORD dl = 0;
     tt::UnwindUndo src_undo(nullptr, unwind_unlock2d);
     HRESULT hr = b->lock2d(LOCK_READ, &s, &sp, nullptr, nullptr);
@@ -1395,7 +1375,7 @@ HRESULT WINAPI DxgiIface::GetResource(const GUID &iid, void **out)
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     GUID g = *piid;
-    SelfPin<DxgiBuffer> self_pin(b);
+    tt::SelfPin<DxgiBuffer> self_pin(b);
     if (!tt_probe_com_iface(b->tex_, 3, true)) return E_NOINTERFACE;
     tt::AppCall app;
     return tt_d3d::unk(b->tex_)->QueryInterface(g, out);
@@ -1424,7 +1404,7 @@ HRESULT WINAPI DxgiIface::SetUnknown(const GUID &key, tt::IUnknown *unk)
 {
     GUID k;
     if (!tt_probe_guid_ref(key, &k)) return E_POINTER;
-    SelfPin<DxgiBuffer> self_pin(b);
+    tt::SelfPin<DxgiBuffer> self_pin(b);
     tt::ComBox<tt::IUnknown> incoming;
     if (unk) {
         if (!tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;

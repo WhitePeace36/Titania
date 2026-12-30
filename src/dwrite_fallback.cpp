@@ -12,6 +12,7 @@
  */
 #include "dwrite.h"
 #include "util/call_refs.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -107,19 +108,6 @@ struct Mapping {
 typedef std::vector<std::shared_ptr<const Mapping>> Mappings;
 
 static void com_release_app(void *p) { tt::AppCall app; ((tt::IUnknown *)p)->Release(); }
-template <class T> struct SelfPin {
-    T *p;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit SelfPin(T *x)
-        : p(x), undo(nullptr, [](void *v) { static_cast<T *>(v)->Release(); })
-    {
-        p->AddRef();
-        undo.held(p);
-    }
-    __attribute__((always_inline)) ~SelfPin() { undo.end(); p->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
 
 IDWriteFont *family_font(IDWriteFontCollection *c, const WCHAR *family, int weight, int style, int stretch, tt::CallRefs &refs)
 {
@@ -352,7 +340,7 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     }
     if (!len) return S_OK;
 
-    SelfPin<FontFallback> self_pin(this);
+    tt::SelfPin<FontFallback> self_pin(this);
     tt::CallRefs refs;
     struct BatchCluster {
         int32_t end;
@@ -537,7 +525,7 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
         return E_INVALIDARG;
     int weight = 400, stretch = 5, style = 0;
     dwrite_axes_to_wss(axis_values, num_values, &weight, &stretch, &style);
-    SelfPin<FontFallback> self_pin(this);
+    tt::SelfPin<FontFallback> self_pin(this);
     tt::CallRefs refs;
     IDWriteFont *font = nullptr;
     HRESULT hr = MapCharacters(src, pos, len, base_coll, family_name, weight, style, stretch, mapped_len, &font, scale);
@@ -612,7 +600,7 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
             if (!m.base_family.peek_from(base_family, base_len, &bad_mem)) return bad_mem ? E_INVALIDARG : E_OUTOFMEMORY;
         }
         m.scale = scale;
-        SelfPin<FallbackBuilder> self_pin(this);
+        tt::SelfPin<FallbackBuilder> self_pin(this);
         if (coll) {
             if (!tt_probe_com_slots(coll, { 2, 4, 5 })) return E_INVALIDARG;
             tt::UnwindUndo raw_undo(raw, [](void *p) { delete (Mapping *)p; });

@@ -78,19 +78,6 @@ bool valid_prop_id(int id)
     return id > DWRITE_FONT_PROPERTY_ID_NONE_ && id < DWRITE_FONT_PROPERTY_ID_TOTAL_RS3_;
 }
 static void com_release_app(void *p) { tt::AppCall app; ((tt::IUnknown *)p)->Release(); }
-template <class T> struct SelfPin {
-    T *p;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit SelfPin(T *x)
-        : p(x), undo(nullptr, [](void *v) { if (v && !tt_unwind_ending) static_cast<T *>(v)->Release(); })
-    {
-        p->AddRef();
-        undo.held(p);
-    }
-    __attribute__((always_inline)) ~SelfPin() { undo.end(); p->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
 
 struct FontProp {
     int propertyId;
@@ -222,7 +209,7 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
         if (!token || !tt_mem_writable(token, sizeof *token)) return E_INVALIDARG;
         *token = 0;
         if (!listener || !tt_probe_com_iface(listener, 3, true)) return E_INVALIDARG;
-        SelfPin<FontDownloadQueue> self_pin(this);
+        tt::SelfPin<FontDownloadQueue> self_pin(this);
         if (!tt::com_addref_safe(listener)) return E_INVALIDARG;
         UINT32 t = 0;
         bool oom = false;
@@ -341,7 +328,7 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
         if (!fontface || !tt_mem_writable(fontface, sizeof *fontface)) return E_INVALIDARG;
         *fontface = NULL;
         if ((simulations & ~3) != 0) return E_INVALIDARG;
-        SelfPin<FontFaceReference> self_pin(this);
+        tt::SelfPin<FontFaceReference> self_pin(this);
         tt::CallRefs refs;
         IDWriteFontFile *f = ensure_file_held(refs);
         IDWriteFontFace3 *out_face = NULL;
@@ -360,7 +347,7 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
     {
         if (!fontfile || !tt_mem_writable(fontfile, sizeof *fontfile)) return E_INVALIDARG;
         *fontfile = NULL;
-        SelfPin<FontFaceReference> self_pin(this);
+        tt::SelfPin<FontFaceReference> self_pin(this);
         tt::CallRefs refs;
         IDWriteFontFile *f = ensure_file_held(refs);
         if (!f) return DWRITE_E_FILENOTFOUND;
@@ -391,7 +378,7 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
     UINT64 WINAPI GetFileSize() override
     {
         if (have_size.load(std::memory_order_acquire)) return cached_size.load(std::memory_order_relaxed);
-        SelfPin<FontFaceReference> self_pin(this);
+        tt::SelfPin<FontFaceReference> self_pin(this);
         UINT64 sz = 0;
         if (!unix_path.empty()) {
             struct stat st;
@@ -446,7 +433,7 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
             if (!tt_probe_poke_copy(writetime, &ft, sizeof(ft))) return E_INVALIDARG;
             return S_OK;
         }
-        SelfPin<FontFaceReference> self_pin(this);
+        tt::SelfPin<FontFaceReference> self_pin(this);
         tt::CallRefs refs;
         IDWriteFontFile *f = ensure_file_held(refs);
         if (!f || !tt_probe_com_slots(f, { 3, 4 })) return DWRITE_E_FILENOTFOUND;
@@ -500,7 +487,7 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
     {
         if (!fontface || !tt_mem_writable(fontface, sizeof *fontface)) return E_INVALIDARG;
         *fontface = NULL;
-        SelfPin<FontFaceReference> self_pin(this);
+        tt::SelfPin<FontFaceReference> self_pin(this);
         tt::CallRefs refs;
         IDWriteFontFile *f = ensure_file_held(refs);
         IDWriteFontFace5 *out_face = NULL;
@@ -545,7 +532,7 @@ BOOL WINAPI FontFaceReference::Equals(IDWriteFontFaceReference *other)
 {
     if (!other) return FALSE;
     if (other == static_cast<IDWriteFontFaceReference *>(this)) return TRUE;
-    SelfPin<FontFaceReference> self_pin(this);
+    tt::SelfPin<FontFaceReference> self_pin(this);
     if (auto o = as_font_face_ref(other)) {
         if (index != o->index || sims != o->sims) return FALSE;
         if (!axis_values_equal(axis_values, o->axis_values.data(), o->axis_values.size())) return FALSE;
@@ -954,7 +941,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!reference || !tt_mem_writable(reference, sizeof(*reference))) return E_INVALIDARG;
         *reference = NULL;
         if (index >= entries.size()) return E_INVALIDARG;
-        SelfPin<FontSet> self_pin(this);
+        tt::SelfPin<FontSet> self_pin(this);
         IDWriteFontFaceReference1 *ref = NULL;
         HRESULT hr = entries[index]->get_ref1(&ref);
         if (FAILED(hr)) return hr;
@@ -972,7 +959,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (index) *index = 0xFFFFFFFF;
         if (exists) *exists = FALSE;
         if (!reference || !index || !exists) return E_INVALIDARG;
-        SelfPin<FontSet> self_pin(this);
+        tt::SelfPin<FontSet> self_pin(this);
         tt::CallRefs refs;
         auto *opath = new (std::nothrow) std::string();
         if (!opath) return E_OUTOFMEMORY;
@@ -1020,7 +1007,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (index) *index = 0xFFFFFFFF;
         if (exists) *exists = FALSE;
         if (!fontface || !index || !exists) return E_INVALIDARG;
-        SelfPin<FontSet> self_pin(this);
+        tt::SelfPin<FontSet> self_pin(this);
         tt::CallRefs refs;
         struct FaceIdState { std::string opath; tt::ComPtr<IDWriteFontFile> ofile; };
         auto *st = new (std::nothrow) FaceIdState();
@@ -1207,7 +1194,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     {
         if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset))) return E_INVALIDARG;
         *fontset = NULL;
-        SelfPin<FontSet> self_pin(this);
+        tt::SelfPin<FontSet> self_pin(this);
         struct PathKey {
             const std::string *path;
             UINT32 index;
@@ -1519,7 +1506,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!reference || !tt_mem_writable(reference, sizeof(*reference))) return E_INVALIDARG;
         *reference = NULL;
         if (index >= entries.size()) return E_INVALIDARG;
-        SelfPin<FontSet> self_pin(this);
+        tt::SelfPin<FontSet> self_pin(this);
         IDWriteFontFaceReference1 *ref = NULL;
         HRESULT hr = entries[index]->get_ref1(&ref);
         if (FAILED(hr)) return hr;
@@ -1534,7 +1521,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!resource || !tt_mem_writable(resource, sizeof(*resource))) return E_INVALIDARG;
         *resource = NULL;
         if (index >= entries.size()) return E_INVALIDARG;
-        SelfPin<FontSet> self_pin(this);
+        tt::SelfPin<FontSet> self_pin(this);
         const auto &e = entries[index];
         IDWriteFontResource *res = NULL;
         HRESULT hr = dwrite_create_font_resource(e->file.get(), e->unix_path, e->index, &res);
@@ -1550,7 +1537,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!fontface || !tt_mem_writable(fontface, sizeof(*fontface))) return E_INVALIDARG;
         *fontface = NULL;
         if (index >= entries.size()) return E_INVALIDARG;
-        SelfPin<FontSet> self_pin(this);
+        tt::SelfPin<FontSet> self_pin(this);
         const auto &e = entries[index];
         IDWriteFontFace5 *ff = NULL;
         HRESULT hr = dwrite_create_face_from_file_axes(e->file.get(), e->unix_path, e->index, e->sims,
@@ -1683,7 +1670,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         std::unique_ptr<Work> wk_own(wk);
         if (!read_props(props, prop_count, wk->own)) return E_INVALIDARG;
 
-        SelfPin<FontSetBuilder> self_pin(this);
+        tt::SelfPin<FontSetBuilder> self_pin(this);
         tt::CallRefs refs;
         tt::UnwindUndo wk_undo(wk, [](void *p) { delete static_cast<Work *>(p); });
         wk->e = tt::try_make_shared<FontSetEntry>();
@@ -1765,7 +1752,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         std::unique_ptr<Work> wk_own(wk);
         wk->r = as_font_face_ref(ref);
         if (!wk->r && !tt_probe_com_slots(ref, { 3, 6, 7, 8 })) return E_INVALIDARG;
-        SelfPin<FontSetBuilder> self_pin(this);
+        tt::SelfPin<FontSetBuilder> self_pin(this);
         tt::CallRefs refs;
         tt::UnwindUndo wk_undo(wk, [](void *p) { delete static_cast<Work *>(p); });
         IDWriteFontFace3 *face = NULL;
@@ -1817,7 +1804,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         }
         /* External IDWriteFontSet implementation: extract references and properties */
         if (!tt_probe_com_slots(fontset, { 3, 4, 9 })) return E_INVALIDARG;
-        SelfPin<FontSetBuilder> self_pin(this);
+        tt::SelfPin<FontSetBuilder> self_pin(this);
         tt::CallRefs refs;
         UINT32 count = 0;
         { tt::AppCall app; count = fontset->GetFontCount(); }
@@ -1897,7 +1884,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
     HRESULT WINAPI AddFontFile(IDWriteFontFile *file) override
     {
         if (!file || !tt_probe_com_slots(file, { 5 })) return E_INVALIDARG;
-        SelfPin<FontSetBuilder> self_pin(this);
+        tt::SelfPin<FontSetBuilder> self_pin(this);
         BOOL sup = FALSE; int ft = 0, facet = 0; UINT32 num_faces = 0;
         HRESULT hr;
         { tt::AppCall app; hr = file->Analyze(&sup, &ft, &facet, &num_faces); }
@@ -1949,7 +1936,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         if (!wk) return E_OUTOFMEMORY;
         std::unique_ptr<Work> wk_own(wk);
         if (!read_props(props, num_properties, wk->own)) return E_INVALIDARG;
-        SelfPin<FontSetBuilder> self_pin(this);
+        tt::SelfPin<FontSetBuilder> self_pin(this);
         tt::CallRefs refs;
         tt::UnwindUndo wk_undo(wk, [](void *p) { delete static_cast<Work *>(p); });
         wk->e = tt::try_make_shared<FontSetEntry>();

@@ -22,6 +22,7 @@
 #include "dwrite.h"
 #include "util/ascii.h"
 #include "util/call_refs.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/east_asian_fonts.h"
 #include "util/endian.h"
@@ -371,19 +372,6 @@ template <class T> void dwrite_release_safe(T *p)
     tt::CallOut app;
     p->Release();
 }
-template <class T> struct SelfPin {
-    T *p;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit SelfPin(T *x)
-        : p(x), undo(nullptr, [](void *v) { static_cast<T *>(v)->Release(); })
-    {
-        p->AddRef();
-        undo.held(p);
-    }
-    __attribute__((always_inline)) ~SelfPin() { undo.end(); p->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
 template <class T> class CallOutPtr {
     T *p_ = nullptr;
 public:
@@ -1423,7 +1411,7 @@ struct FontFile final : tt::LiveCom<FontFile, IDWriteFontFile> {
     {
         if (!l || !tt_mem_writable(l, sizeof *l)) return E_INVALIDARG;
         *l = NULL;
-        SelfPin<FontFile> self_pin(this);
+        tt::SelfPin<FontFile> self_pin(this);
         IDWriteFontFileLoader *p = loader ? loader.get() : (IDWriteFontFileLoader *)&local_loader;
         if (!dwrite_addref_safe(p)) return E_INVALIDARG;
         if (!tt_poke(l, p)) { dwrite_release_safe(p); return E_INVALIDARG; }
@@ -1444,7 +1432,7 @@ struct FontFile final : tt::LiveCom<FontFile, IDWriteFontFile> {
             !tt_mem_writable(face_type, sizeof *face_type) || !tt_mem_writable(faces, sizeof *faces))
             return E_INVALIDARG;
         *supported = FALSE; *file_type = 0; *face_type = 6 /* DWRITE_FONT_FACE_TYPE_UNKNOWN */; *faces = 0;
-        SelfPin<FontFile> self_pin(this);
+        tt::SelfPin<FontFile> self_pin(this);
         HRESULT shr = S_OK;
         auto d = face(0, &shr);
         if (!d) return FAILED(shr) ? shr : S_OK;
@@ -2924,7 +2912,7 @@ HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, cons
         (adv && !tt_probe_read_array(adv, n, sizeof(FLOAT))) ||
         (offs && !tt_probe_read_array(offs, n, sizeof(DWRITE_GLYPH_OFFSET_))))
         return E_INVALIDARG;
-    SelfPin<FontFace> self_pin(this);
+    tt::SelfPin<FontFace> self_pin(this);
     DWRITE_FONT_METRICS_ fm; GetMetrics(&fm);
     { tt::CallOut app; sink->SetFillMode(1 /* D2D1_FILL_MODE_WINDING */); }
     auto *ops_ptr = new (std::nothrow) std::vector<OutlineOp>();
@@ -3865,7 +3853,7 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
         bool gray = is_grayscale;
         if (!tt_probe_com_slots(p, gray ? std::initializer_list<size_t>{ 3, 4 } : std::initializer_list<size_t>{ 3, 4, 5 }))
             return E_INVALIDARG;
-        SelfPin<GlyphRunAnalysis> self_pin(this);
+        tt::SelfPin<GlyphRunAnalysis> self_pin(this);
         FLOAT g = 0.0f, c = 0.0f, ct = 0.0f;
         {
             tt::CallOut app;
@@ -4187,7 +4175,7 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     HRESULT WINAPI __attribute__((noinline)) draw_glyph_run_impl(FLOAT x, FLOAT y, int measuring, const DWRITE_GLYPH_RUN_ *run, IDWriteRenderingParams *params, DWORD color, RECT_ *blackbox)
     {
         if (!tt_probe_com_slots(params, { 7 }, true)) return E_INVALIDARG;
-        SelfPin<BitmapRenderTarget> self_pin(this);
+        tt::SelfPin<BitmapRenderTarget> self_pin(this);
         int mode = 0, grid_fit = 0;
         if (FAILED(dwrite_params_modes(params, true, &mode, &grid_fit))) return E_INVALIDARG;
         if (mode == 7) mode = 5;
@@ -4325,7 +4313,7 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     HRESULT WINAPI __attribute__((noinline)) draw_glyph_run_color_impl(FLOAT x, FLOAT y, int measuring, const DWRITE_GLYPH_RUN_ *run,
         IDWriteRenderingParams *params, DWORD text_color, UINT32 palette_index, RECT_ *black_box)
     {
-        SelfPin<BitmapRenderTarget> self_pin(this);
+        tt::SelfPin<BitmapRenderTarget> self_pin(this);
         if (palette_index != 0xFFFFFFFFu) {
             IDWriteColorGlyphRunEnumerator *en = NULL;
             if (dwrite_translate_color_run(x, y, run, measuring, &xform, palette_index, &en) == S_OK && en) {
@@ -5727,7 +5715,7 @@ struct InMemoryFontFileLoader final : tt::Com<InMemoryFontFileLoader, IDWriteInM
         *fontfile = NULL;
         if (!factory || !tt_probe_com_slots(factory, { 8 }) || (data_size && (!data || !tt_mem_readable(data, data_size)))) return E_INVALIDARG;
         if (owner && !tt_probe_com_slots(owner, { 1, 2 }, false)) return E_INVALIDARG;
-        SelfPin<InMemoryFontFileLoader> self_pin(this);
+        tt::SelfPin<InMemoryFontFileLoader> self_pin(this);
         if (owner && !dwrite_addref_safe(owner)) return E_INVALIDARG;
         tt::UnwindUndo owner_undo(owner, [](void *p) { if (p) dwrite_release_safe((tt::IUnknown *)p); });
         auto buf = tt::try_make_shared<InMemBuffer>();
@@ -5860,7 +5848,7 @@ struct RemoteFontFileLoader final : tt::Com<RemoteFontFileLoader, IDWriteRemoteF
     {
         if (!fontfile || !tt_mem_writable(fontfile, sizeof *fontfile)) return E_INVALIDARG;
         *fontfile = NULL;
-        SelfPin<RemoteFontFileLoader> self_pin(this);
+        tt::SelfPin<RemoteFontFileLoader> self_pin(this);
         WCHAR *key_buf = nullptr;
         UINT32 key_bytes = 0;
         {
@@ -5907,7 +5895,7 @@ struct FontResource final : tt::Com<FontResource, IDWriteFontResource> {
         if (!fontfile || !tt_mem_writable(fontfile, sizeof *fontfile)) return E_INVALIDARG;
         *fontfile = NULL;
         if (file) {
-            SelfPin<FontResource> self_pin(this);
+            tt::SelfPin<FontResource> self_pin(this);
             IDWriteFontFile *fp = file.get();
             if (!dwrite_addref_safe(fp)) return E_INVALIDARG;
             if (!tt_probe_poke_copy(fontfile, &fp, sizeof fp)) { dwrite_release_safe(fp); return E_INVALIDARG; }

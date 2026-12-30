@@ -984,6 +984,20 @@ static WINAPI void tt_CoUninitialize(void)
 #if !TT_64
 static __thread CONTEXT *i386_self_ctx_buf;
 #endif
+static void drain_init_spies(void * = nullptr)
+{
+    if (tt_unwind_ending) { init_spies = nullptr; return; }
+    if (!init_spies) return;
+    tt::UnwindUndo retry((void *)(uintptr_t)1, drain_init_spies);
+    while (init_spy *e = init_spies) {
+        if (tt_unwind_ending) { init_spies = nullptr; break; }
+        init_spies = e->next;
+        IInitializeSpy *spy = e->spy;
+        delete e;
+        if (spy) tt_com_safe_release(spy);
+    }
+    retry.end();
+}
 void tt_com_thread_exit(void)
 {
     imm_apt = 0;
@@ -991,12 +1005,10 @@ void tt_com_thread_exit(void)
     orpc_dispatcher_mta = false;
     if (com_init) { com_init = 1; leave_apartment(); }
     if (ro_mta_ref) { ro_mta_ref = false; tt_com_mta_usage(-1); }
-    {
-        while (init_spy *e = init_spies) { init_spies = e->next; tt_com_safe_release(e->spy); delete e; }
-    }
 #if !TT_64
     if (CONTEXT *sc = i386_self_ctx_buf) { i386_self_ctx_buf = nullptr; tt_heap_free(sc); }
 #endif
+    drain_init_spies();
 }
 void tt_com_mta_usage(int d)
 {

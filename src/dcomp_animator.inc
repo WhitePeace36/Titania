@@ -181,6 +181,9 @@ void animator_retire_wait(void *p)
     while (!__atomic_compare_exchange_n(&retired_wait_handles, &head, w, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_dcomp_wait_drain_hook);
 }
+}
+extern bool tt_duplicate_handle_ref(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD, tt::Ref *);
+namespace {
 /* the frame at time frame for t (held), unless somebody composed it already; dev_node: the device the animator may use for it */
 void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
 {
@@ -199,32 +202,35 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
         if (t->latency && !t->dead) {
             wh = new (std::nothrow) AnimatorWaitHandle{ NULL, NULL, NULL };
             if (wh) {
-                if (tt_duplicate_handle_internal(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
+                tt::Ref wait_ref;
+                if (tt_duplicate_handle_ref(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */, &wait_ref) && wait_ref) {
                     wh->h = wait;
-                    wh->obj = tt_handle_get(wait, 0);
+                    wh->obj = wait_ref.release();
                     wait_u.held(wh);
                 } else {
+                    wait = NULL;
                     delete wh;
                     wh = NULL;
                 }
             }
         }
     }
+    auto close_wait = [&]() {
+        tt_nosuspend_enter();
+        wait_u.end();
+        AnimatorWaitHandle *w = wh;
+        wh = NULL;
+        if (w) animator_retire_wait(w);
+        tt_nosuspend_leave();
+        animator_drain_retired_waits();
+    };
     if (wait) {
         int64_t until = (int64_t)tt_monotonic_100ns() + std::max<int64_t>(100000, period * 2);
         for (bool own = false; !own;) {
             own = __atomic_load_n(&t->debt, __ATOMIC_RELAXED) <= 0;
             int64_t left = until - (int64_t)tt_monotonic_100ns();
             if (left < 0 || k32_wait(wait, (DWORD)(left / 10000)) != 0) {
-                tt_nosuspend_enter();
-                wait_u.end();
-                tt_object *wobj = wh->obj;
-                delete wh;
-                if (wobj) {
-                    tt_handle_close_if(wait, wobj);
-                    tt_object_release(wobj);
-                }
-                tt_nosuspend_leave();
+                close_wait();
                 return;
             }
             if (!own) __atomic_sub_fetch(&t->debt, 1, __ATOMIC_RELAXED);
@@ -256,15 +262,7 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
     }
     if (wait) {
         if (!chain) k32_release_sem(wait, 1, NULL);   /* (no frame: the count back) */
-        tt_nosuspend_enter();
-        wait_u.end();
-        tt_object *wobj = wh->obj;
-        delete wh;
-        if (wobj) {
-            tt_handle_close_if(wait, wobj);
-            tt_object_release(wobj);
-        }
-        tt_nosuspend_leave();
+        close_wait();
     }
     other_u.end(); com_unpin(other);
     chain_u.end(); rel(chain);
@@ -441,15 +439,31 @@ void start_animator()
         __atomic_store_n(&animator_runs, true, __ATOMIC_SEQ_CST);
         runs_u.held((void *)(uintptr_t)1);
     }
+    AnimatorWaitHandle *th = new (std::nothrow) AnimatorWaitHandle{ NULL, NULL, NULL };
     tt_nosuspend_enter();
     HANDLE h = k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(NULL, 0, animator_main, NULL, 0, NULL);
     if (h) {
         runs_u.end();
-        tt_handle_close(h);
+        tt_object *hobj = tt_handle_get(h, TT_OBJ_THREAD);
+        if (hobj && th) {
+            th->h = h;
+            th->obj = hobj;
+            animator_retire_wait(th);
+            th = NULL;
+            hobj = NULL;
+        }
         tt_nosuspend_leave();
+        delete th;
+        if (hobj) {
+            tt_handle_close_if(h, hobj);
+            tt_object_release(hobj);
+        } else {
+            animator_drain_retired_waits();
+        }
         return;
     }
     tt_nosuspend_leave();
+    delete th;
     Lock l;
     __atomic_store_n(&animator_runs, false, __ATOMIC_SEQ_CST);
     runs_u.end();

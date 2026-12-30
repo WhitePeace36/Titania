@@ -321,16 +321,6 @@ void TT_NOSP unwind_release_own(void *p) { if (p && !tt_unwind_ending) ((tt::IUn
 void TT_NOSP unwind_release_guest(void *p) { if (p && !tt_unwind_ending) tt::com_release_safe((tt::IUnknown *)p); }
 void TT_NOSP unwind_unlock_buf(void *p) { if (p && !tt_unwind_ending) { tt::AppCall app; ((IMFMediaBuffer_ *)p)->Unlock(); } }
 
-struct SelfPin {
-    tt::IUnknown *p;
-    tt::UnwindUndo u;
-    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
-        : p((x->AddRef(), x)), u(x, unwind_release_own) {}
-    __attribute__((always_inline)) ~SelfPin() { u.end(); p->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
-
 /* a copy of `src` (a fresh media type with the same attributes) */
 HRESULT clone_type(IMFMediaType_ *src, IMFMediaType_ **out)
 {
@@ -1647,7 +1637,7 @@ public:
     {
         if (!buf) return E_POINTER;
         if (offset || !tt_probe_com_iface(buf, 5, true)) return E_INVALIDARG;   /* Titania parses whole header sections */
-        SelfPin self_pin(static_cast<tt::IUnknown *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<tt::IUnknown *>(this));
         tt::CallRefs refs;
         BYTE *data = nullptr;
         DWORD max = 0, cur = 0;
@@ -2446,7 +2436,7 @@ public:
     HRESULT WINAPI ProcessSample(WORD num, IMFSample_ *sample, LONGLONG adjust) override
     {
         if (!sample) return E_POINTER;
-        SelfPin self_pin(static_cast<tt::IUnknown *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<tt::IUnknown *>(this));
         std::unique_ptr<ExtractWork> work(new (std::nothrow) ExtractWork());
         if (!work) return E_OUTOFMEMORY;
         tt::UnwindUndo work_u(work.get(), unwind_delete_extract_work);

@@ -187,16 +187,7 @@ struct WinRtTxStream {
     }
 };
 
-struct WinRtSelfPin {
-    tt::IUnknown *u;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit WinRtSelfPin(tt::IUnknown *x)
-        : u(x), undo(x, [](void *p) { if (p && !tt_unwind_ending) static_cast<tt::IUnknown *>(p)->Release(); })
-    { if (u) u->AddRef(); }
-    __attribute__((always_inline)) ~WinRtSelfPin() { undo.end(); if (u) u->Release(); }
-    WinRtSelfPin(const WinRtSelfPin &) = delete;
-    WinRtSelfPin &operator=(const WinRtSelfPin &) = delete;
-};
+using WinRtSelfPin = SelfPin<tt::IUnknown>;
 
 } // namespace tt
 

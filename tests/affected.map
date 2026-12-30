@@ -24076,3 +24076,16 @@ src/p2_inst_ext.cpp                   ^test_h50_p0_com1_abi1_1440\b
 src/p3_zero_empty.cpp                 ^test_h50_p0_com1_abi1_1440\b
 src/p4_com_classes.cpp                ^test_h50_p0_com1_abi1_1440\b
 tests/test_h50_p0_com1_abi1_1440.c    ^test_h50_p0_com1_abi1_1440\b
+src/d2d1_effect.cpp                   ^test_h50_p1_uni3_c_com9_1440\b
+src/dwrite.cpp                        ^test_h50_p1_uni3_c_com9_1440\b
+src/dwrite_fallback.cpp               ^test_h50_p1_uni3_c_com9_1440\b
+src/dwrite_fontset.cpp                ^test_h50_p1_uni3_c_com9_1440\b
+src/explorer.cpp                      ^test_h50_p1_uni3_c_com9_1440\b
+src/ieframe_webbrowser.cpp            ^test_h50_p1_uni3_c_com9_1440\b
+src/mf_ext_asf.cpp                    ^test_h50_p1_uni3_c_com9_1440\b
+src/mfdxgi.cpp                        ^test_h50_p1_uni3_c_com9_1440\b
+src/wmi.cpp                           ^test_h50_p1_uni3_c_com9_1440\b
+src/util/winrt_storage.h              ^test_h50_p1_uni3_c_com9_1440\b
+src/dcomp_animator.inc                ^test_h50_p1_uni3_c_com9_1440\b
+src/misc.cpp                          ^test_h50_p1_uni3_c_com9_1440\b
+tests/test_h50_p1_uni3_c_com9_1440.c  ^test_h50_p1_uni3_c_com9_1440\b

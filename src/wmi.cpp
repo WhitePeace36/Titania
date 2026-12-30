@@ -72,26 +72,6 @@ using namespace ttwmi;
 /* ------------------------------------------------------------------ data model */
 
 namespace {
-template <class T>
-struct SelfPin {
-    T *self;
-    tt::UnwindUndo undo;
-    static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<T *>(p)->Release(); }
-    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel)
-    {
-        self->AddRef();
-        undo.held(self);
-    }
-    __attribute__((always_inline)) ~SelfPin()
-    {
-        undo.back();
-        undo.end();
-        self->Release();
-    }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
-
 static HRESULT wmi_guest_get(IWbemClassObject *obj, const char16_t *name, size_t len, VARIANT *out)
 {
     struct GetBuf { VARIANT v; WCHAR name[1]; };
@@ -3312,7 +3292,7 @@ public:
     HRESULT WINAPI SetValue(LPCWSTR name, LONG flags, VARIANT *val) override
     {
         if (!name || flags != 0 || !val || !tt_mem_readable(name, sizeof(WCHAR)) || !*name) return WBEM_E_INVALID_PARAMETER;
-        SelfPin<Context> self_pin(this);
+        tt::SelfPin<Context> self_pin(this);
         VARIANT copy; tt_VariantInit(&copy);
         HRESULT hr = variant_copy_ind(&copy, val);
         if (FAILED(hr)) return hr;
@@ -3615,7 +3595,7 @@ public:
     HRESULT WINAPI Put(LPCWSTR name, LONG flags, VARIANT *val, LONG type) override
     {
         if (flags != 0) return WBEM_E_INVALID_PARAMETER;
-        SelfPin<ClassObject> self_pin(this);
+        tt::SelfPin<ClassObject> self_pin(this);
         struct PutState {
             std::string n;
             prop np;
@@ -4822,7 +4802,7 @@ HRESULT WINAPI QualifierSet::Get(LPCWSTR name, LONG flags, VARIANT *val, LONG *f
 HRESULT WINAPI QualifierSet::Put(LPCWSTR name, VARIANT *val, LONG flavor)
 {
     if (!val) return WBEM_E_INVALID_PARAMETER;
-    SelfPin<QualifierSet> self_pin(this);
+    tt::SelfPin<QualifierSet> self_pin(this);
     struct QPutState {
         std::string n;
         VARIANT copy;
@@ -5222,7 +5202,7 @@ public:
     HRESULT WINAPI NextAsync(ULONG count, IWbemObjectSink *sink) override
     {
         if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
-        SelfPin<Enumerator> self(this);
+        tt::SelfPin<Enumerator> self(this);
         if (!sink_addref_guarded(sink)) return S_OK;
         if (err_ != S_OK) {
             sink_set_status_guarded(sink, WBEM_STATUS_COMPLETE, err_);
@@ -5920,7 +5900,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
     void deliver_async(IWbemObjectSink *sink, LONG flags, HRESULT query_hr, std::vector<object> &&objs)
     {
         if (!sink || !tt_probe_com_iface(sink, 5, true)) return;
-        SelfPin<Services> self(this);
+        tt::SelfPin<Services> self(this);
         if (!sink_addref_guarded(sink)) return;
         auto op = tt::try_make_shared<async_op>(async_op{ sink, false });
         if (!op) { sink_release_guarded(sink); return; }
@@ -6111,7 +6091,7 @@ public:
         size_t plen = 0;
         if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
         if (path && !tt_safe_cwcsnlen(path, 4096, &plen)) return WBEM_E_INVALID_PARAMETER;
-        SelfPin<Services> self(this);
+        tt::SelfPin<Services> self(this);
         ClassObject *co = nullptr;
         HRESULT hr;
         if (!path || !plen) {
@@ -6486,7 +6466,7 @@ public:
         if (!ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
         if (tp == WqlProbe::Oom) return WBEM_E_OUT_OF_MEMORY;
         if (!parse_wql(t, true).ok) return WBEM_E_UNPARSABLE_QUERY;
-        SelfPin<Services> self(this);
+        tt::SelfPin<Services> self(this);
         if (!sink_addref_guarded(sink)) return S_OK;
         tt::ScopedLock lk2(async_lock_);
         if (!tt::try_vec_grow(notif_sinks_, notif_sinks_.size() + 1)) {
@@ -7223,7 +7203,7 @@ public:
         size_t plen = 0, mlen = 0;
         if (!path || !method || !tt_safe_cwcsnlen(path, 4096, &plen) || !tt_safe_cwcsnlen(method, 4096, &mlen) || !plen || !mlen)
             return WBEM_E_INVALID_PARAMETER;
-        SelfPin<Services> self(this);
+        tt::SelfPin<Services> self(this);
         ClassObject *co = nullptr;
         HRESULT hr = exec_method_impl(path, method, ctx, in_params, &co);
         bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
@@ -7251,7 +7231,7 @@ public:
             !tt_safe_cwcsnlen(path, 4096, &plen) || !tt_safe_cwcsnlen(method, 4096, &mlen) || !plen || !mlen)
             return WBEM_E_INVALID_PARAMETER;
         if (in_params && !tt_probe_com_iface(in_params, 5, true)) return WBEM_E_INVALID_PARAMETER;
-        SelfPin<Services> self(this);
+        tt::SelfPin<Services> self(this);
         ClassObject *co = nullptr;
         HRESULT hr = exec_method_impl(path, method, ctx, in_params, &co);
         if (!sink_addref_guarded(sink)) { if (co) co->Release(); return S_OK; }
@@ -7284,14 +7264,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemObjectSink }); }
     HRESULT WINAPI Indicate(LONG count, IWbemClassObject **objs) override
     {
-        SelfPin<SinkStub> pin(this);
+        tt::SelfPin<SinkStub> pin(this);
         if (!tt_probe_com_iface(inner_, 5, true)) return WBEM_E_FAILED;
         tt::AppCall app;
         return inner_->Indicate(count, objs);
     }
     HRESULT WINAPI SetStatus(LONG flags, HRESULT hr, BSTR param, IWbemClassObject *obj) override
     {
-        SelfPin<SinkStub> pin(this);
+        tt::SelfPin<SinkStub> pin(this);
         if (!tt_probe_com_iface(inner_, 5, true)) return WBEM_E_FAILED;
         tt::AppCall app;
         return inner_->SetStatus(flags, hr, param, obj);
@@ -7455,7 +7435,7 @@ public:
         if (count && (!tt_probe_read_array(ids, count, sizeof(LONG)) ||
                       !tt_probe_read_array(objs, count, sizeof(IWbemObjectAccess *))))
             return WBEM_E_INVALID_PARAMETER;
-        SelfPin<HiPerfEnum> self_pin(this);
+        tt::SelfPin<HiPerfEnum> self_pin(this);
         struct AddState {
             LONG *ids = nullptr;
             IWbemObjectAccess **objs = nullptr;
@@ -7548,7 +7528,7 @@ public:
         if (flags != 0 || (count && (!ids || !tt_probe_read_array(ids, count, sizeof(LONG)))))
             return WBEM_E_INVALID_PARAMETER;
         if (!count) return S_OK;
-        SelfPin<HiPerfEnum> self_pin(this);
+        tt::SelfPin<HiPerfEnum> self_pin(this);
         auto *doomed = new (std::nothrow) BoxList();
         if (!doomed) return E_OUTOFMEMORY;
         tt::UnwindUndo doomed_undo(doomed, BoxList::cleanup);
@@ -7594,7 +7574,7 @@ public:
     {
         if (flags != 0 || !returned || !tt_mem_writable(returned, sizeof(*returned)) || (count && !objs))
             return WBEM_E_INVALID_PARAMETER;
-        SelfPin<HiPerfEnum> self_pin(this);
+        tt::SelfPin<HiPerfEnum> self_pin(this);
         struct GetObjState {
             WmiBox<IWbemObjectAccess> **boxes = nullptr;
             size_t nboxes = 0;
@@ -7696,7 +7676,7 @@ public:
     HRESULT WINAPI RemoveAll(LONG flags) override
     {
         if (flags != 0) return WBEM_E_INVALID_PARAMETER;
-        SelfPin<HiPerfEnum> self_pin(this);
+        tt::SelfPin<HiPerfEnum> self_pin(this);
         struct AllState {
             item *arr = nullptr;
             size_t n = 0;
@@ -7866,7 +7846,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
         *out = nullptr;
         if (id && !tt_mem_writable(id, sizeof(*id))) return WBEM_E_INVALID_PARAMETER;
-        SelfPin<Refresher> self_pin(this);
+        tt::SelfPin<Refresher> self_pin(this);
         tt::CallRefs refs;
         auto *spath = new (std::nothrow) std::u16string();
         if (!spath) return E_OUTOFMEMORY;
@@ -7921,7 +7901,7 @@ public:
         if (!ns || !tt_probe_com_iface(ns, 7, true) || !tmpl || !tt_probe_com_iface(tmpl, 13, true))
             return WBEM_E_INVALID_PARAMETER;
         if (ctx && !tt_probe_com_iface(ctx, 3, true)) return WBEM_E_INVALID_PARAMETER;
-        SelfPin<Refresher> self_pin(this);
+        tt::SelfPin<Refresher> self_pin(this);
         tt::CallRefs refs;
         auto *rp = static_cast<VARIANT *>(tt_heap_alloc(sizeof(VARIANT), true));
         if (!rp) return E_OUTOFMEMORY;
@@ -7981,7 +7961,7 @@ public:
         if (id && !tt_mem_writable(id, sizeof(*id))) return WBEM_E_INVALID_PARAMETER;
         if (!child || child == static_cast<IWbemRefresher *>(this) || !tt_probe_com_iface(child, 4, true))
             return WBEM_E_INVALID_PARAMETER;
-        SelfPin<Refresher> self_pin(this);
+        tt::SelfPin<Refresher> self_pin(this);
         tt::CallRefs refs;
         auto *ch_box = WmiBox<IWbemRefresher>::make(child);
         if (!ch_box) return E_OUTOFMEMORY;
@@ -8008,7 +7988,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
         *out = nullptr;
         if (id && !tt_mem_writable(id, sizeof(*id))) return WBEM_E_INVALID_PARAMETER;
-        SelfPin<Refresher> self_pin(this);
+        tt::SelfPin<Refresher> self_pin(this);
         tt::CallRefs refs;
         auto *scls = new (std::nothrow) std::u16string();
         if (!scls) return E_OUTOFMEMORY;
