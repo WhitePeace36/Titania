@@ -1871,7 +1871,7 @@ static void variant_free_d(ULONG *flags, VARIANT *v, int depth, bool *freed_byre
     (void)depth;
     if (freed_byref_ri) *freed_byref_ri = false;
     void *owned_cur = nullptr;
-    while (v && !tt_stack_ends(65536) && tt_mem_writable(v, sizeof(VARIANT))) {
+    while (v && tt_mem_writable(v, sizeof(VARIANT))) {
         VARTYPE vt = v->vt;
         void *ref = vt & VT_BYREF ? v->byref : nullptr;
         IRecordInfo *byref_ri = (vt == (VT_RECORD | VT_BYREF)) ? static_cast<IRecordInfo *>(v->rec.pRecInfo) : nullptr;
@@ -1891,6 +1891,7 @@ static void variant_free_d(ULONG *flags, VARIANT *v, int depth, bool *freed_byre
         case VT_VARIANT | VT_BYREF:
             owned_cur = ref;
             v = (VARIANT *)ref;
+            freed_byref_ri = nullptr;
             continue;
         case VT_UNKNOWN | VT_BYREF: case VT_DISPATCH | VT_BYREF: {
             tt::IUnknown *old = *(tt::IUnknown **)ref;

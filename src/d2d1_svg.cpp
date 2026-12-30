@@ -997,29 +997,38 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     {
         if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(static_cast<void *>(static_cast<ID2D1SvgElement *>(this)));
         LONG r;
-        std::vector<Elem *> dead;
+        Elem *dead = nullptr;
         {
             FLock l(life->f);
             r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
             if (!r) {
-                dead.push_back(this);
-                for (size_t i = 0; i < dead.size(); i++) {
-                    Elem *cur = dead[i];
+                /* Intrusive zero-allocation stack via parent (dead once refs == 0). */
+                Elem *work = this;
+                this->parent = nullptr;
+                while (work) {
+                    Elem *cur = work;
+                    work = cur->parent;
+                    cur->parent = dead;
+                    dead = cur;
                     for (Attr &a : cur->attrs) cur->drop(a);
                     cur->attrs.clear();
                     for (Elem *k : cur->kids) {
                         k->parent = nullptr;
-                        if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0) dead.push_back(k);
+                        if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                            k->parent = work;
+                            work = k;
+                        }
                     }
                     cur->kids.clear();
                 }
             }
         }
-        if (!r) {
-            for (Elem *cur : dead) {
-                cur->unpublish();
-                delete cur;
-            }
+        while (dead) {
+            Elem *cur = dead;
+            dead = cur->parent;
+            cur->parent = nullptr;
+            cur->unpublish();
+            delete cur;
         }
         return (ULONG)r;
     }
@@ -1402,16 +1411,25 @@ struct Doc final : ID2D1SvgDocument {
         { FLock l(life->f); res = root; if (res) res->AddRef(); }
         *r = res;
     }
-    static Elem *find_id(Elem *e, const std::string &id)
+    static Elem *find_id(Elem *e, const std::string &id, bool *oom)
     {
+        *oom = false;
         if (!e) return nullptr;
         std::vector<Elem *> stack;
+        if (!tt::try_vec_grow(stack, 1)) { *oom = true; return nullptr; }
         stack.push_back(e);
         while (!stack.empty()) {
             Elem *cur = stack.back();
             stack.pop_back();
             if (const Attr *a = cur->get("id"); a && a->val == id) return cur;
-            for (size_t i = cur->kids.size(); i-- > 0;) stack.push_back(cur->kids[i]);
+            if (!cur->kids.empty()) {
+                size_t need = 0;
+                if (!tt::checked_add(stack.size(), cur->kids.size(), &need) || !tt::try_vec_grow(stack, need)) {
+                    *oom = true;
+                    return nullptr;
+                }
+                for (size_t i = cur->kids.size(); i-- > 0;) stack.push_back(cur->kids[i]);
+            }
         }
         return nullptr;
     }
@@ -1422,7 +1440,9 @@ struct Doc final : ID2D1SvgDocument {
         std::string s;
         if (!from_w(id, s)) return E_INVALIDARG;
         Elem *res = nullptr;
-        { FLock l(life->f); res = find_id(root, s); if (res) res->AddRef(); }
+        bool oom = false;
+        { FLock l(life->f); res = find_id(root, s, &oom); if (res) res->AddRef(); }
+        if (oom) return E_OUTOFMEMORY;
         *e = res;
         return S_OK;
     }
@@ -1840,17 +1860,29 @@ struct Draw {
     size_t budget = 1u << 20;           /* <use> fan-out guard (10 uses of 10 uses ... is exponential) */
     std::unordered_map<std::string_view, const Elem *> ids;   /* the first element of each id in document order */
 };
-static void index_ids(Draw &d, const Elem *root)
+static bool index_ids(Draw &d, const Elem *root)
 {
-    if (!root) return;
+    if (!root) return true;
     std::vector<const Elem *> stack;
+    if (!tt::try_vec_grow(stack, 1)) return false;
     stack.push_back(root);
     while (!stack.empty()) {
         const Elem *e = stack.back();
         stack.pop_back();
-        if (const Attr *a = e->get("id")) d.ids.emplace(a->val, e);   /* emplace keeps the first */
-        for (size_t i = e->kids.size(); i-- > 0;) stack.push_back(e->kids[i]);
+        if (const Attr *a = e->get("id")) {
+            if (!d.ids.count(a->val)) {
+                if (!tt::try_hash_insert_probe(d.ids)) return false;
+                d.ids.emplace(a->val, e);   /* emplace keeps the first */
+            }
+        }
+        if (!e->kids.empty()) {
+            size_t need = 0;
+            if (!tt::checked_add(stack.size(), e->kids.size(), &need) || !tt::try_vec_grow(stack, need))
+                return false;
+            for (size_t i = e->kids.size(); i-- > 0;) stack.push_back(e->kids[i]);
+        }
     }
+    return true;
 }
 static const Elem *by_id(const Draw &d, std::string_view id)
 {
@@ -2389,8 +2421,8 @@ HRESULT svg_draw_document(ID2D1DeviceContext *dc, Factory *f, tt::IUnknown *u)
             Mat saved;
             dc->GetTransform(&saved);
             Draw d{ dc, f, doc.get(), solid, doc->vp, {} };
-            index_ids(d, doc->root);
-            draw_elem(d, doc->root, Style(), saved, false);
+            if (!index_ids(d, doc->root)) hr = E_OUTOFMEMORY;
+            else draw_elem(d, doc->root, Style(), saved, false);
             dc->SetTransform(&saved);
             solid->Release();
         }

@@ -636,8 +636,8 @@ static HRESULT try_copy_ws_chars(const WS_STRING &s, std::u16string &dst) {
 }
 
 static HRESULT deep_copy_fault_code(WS_HEAP *heap, const WS_FAULT_CODE *src, WS_FAULT_CODE **dst) {
-    *dst = nullptr;
-    WS_FAULT_CODE **outSlot = dst;
+    WS_FAULT_CODE *head = nullptr;
+    WS_FAULT_CODE **outSlot = &head;
     std::unordered_set<const WS_FAULT_CODE *> seen;
     for (const WS_FAULT_CODE *cur = src; cur;) {
         if (seen.count(cur)) return WS_E_QUOTA_EXCEEDED;
@@ -658,6 +658,7 @@ static HRESULT deep_copy_fault_code(WS_HEAP *heap, const WS_FAULT_CODE *src, WS_
         outSlot = &c->subCode;
         cur = snap.subCode;
     }
+    *dst = head;
     return S_OK;
 }
 

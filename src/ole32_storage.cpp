@@ -1425,21 +1425,20 @@ public:
             std::unordered_set<uint32_t> active;
             static void unwind(void *p) {
                 auto *st = static_cast<CopyState *>(p);
-                if (!st) return;
-                if (!tt_unwind_ending) {
-                    tt::UnwindUndo retry(st, unwind, false, true);
-                    while (!st->frames.empty()) {
-                        Frame f = std::move(st->frames.back());
-                        st->frames.pop_back();
-                        if (f.gas) tt_heap_free(f.gas);
-                        if (f.owned_dst && f.dst) tt::com_release_safe(f.dst);
-                    }
-                    retry.end();
-                } else {
-                    for (Frame &f : st->frames) {
-                        if (f.gas) { tt_heap_free(f.gas); f.gas = nullptr; }
-                    }
+                if (!st || tt_unwind_ending) return;
+                tt::UnwindUndo retry(st, unwind, false, true);
+                while (!st->frames.empty()) {
+                    Frame &fr = st->frames.back();
+                    WCHAR *gas = fr.gas;
+                    IStorage *sub = fr.owned_dst ? fr.dst : nullptr;
+                    fr.gas = nullptr;
+                    fr.owned_dst = false;
+                    fr.dst = nullptr;
+                    st->frames.pop_back();
+                    if (gas) tt_heap_free(gas);
+                    if (sub) tt::com_release_safe(sub);
                 }
+                retry.end();
                 delete st;
             }
         };
@@ -1456,15 +1455,23 @@ public:
         constexpr DWORD RW_EX = STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
         HRESULT hr = S_OK;
         auto pop_frame = [&](bool failed) {
-            Frame f = std::move(st->frames.back());
-            st->frames.pop_back();
-            st->active.erase(f.from);
-            if (f.owned_dst && f.dst) tt::com_release_safe(f.dst);
-            if (failed && f.made && f.parent_dst && f.gas) {
-                tt::AppCall app;
-                f.parent_dst->DestroyElement(f.gas);
+            Frame &fr = st->frames.back();
+            IStorage *sub = fr.owned_dst ? fr.dst : nullptr;
+            fr.owned_dst = false;
+            fr.dst = nullptr;
+            if (sub) tt::com_release_safe(sub);
+            if (failed && fr.made && fr.parent_dst && fr.gas) {
+                fr.made = false;
+                IStorage *pdst = fr.parent_dst;
+                WCHAR *fgas = fr.gas;
+                { tt::AppCall app; pdst->DestroyElement(fgas); }
             }
-            if (f.gas) tt_heap_free(f.gas);
+            WCHAR *fgas = fr.gas;
+            fr.gas = nullptr;
+            uint32_t fnode = fr.from;
+            st->active.erase(fnode);
+            st->frames.pop_back();
+            if (fgas) tt_heap_free(fgas);
         };
 
         while (!st->frames.empty()) {
@@ -1519,16 +1526,19 @@ public:
                 pop_frame(false);
                 continue;
             }
-            const ChildSnap ch = fr.children[fr.next_child++];
+            const ChildSnap &ch = fr.children[fr.next_child++];
+            const uint32_t ch_node = ch.node;
+            const uint32_t ch_gen = ch.gen;
+            const uint8_t ch_type = ch.info.type;
             WCHAR *gas = dup_guest_wstr((const WCHAR *)ch.info.name.c_str());
             if (!gas) { hr = cfb::STG_E_INSUFFICIENTMEMORY; continue; }
-            if (ch.info.type == cfb::T_STREAM) {
+            if (ch_type == cfb::T_STREAM) {
                 tt::CallRefs name_refs;
                 name_refs.hold(gas, tt_heap_free);
-                hr = copy_stream_foreign(sc, t, ch.node, ch.gen, fr.dst, gas, Over::merge);
+                hr = copy_stream_foreign(sc, t, ch_node, ch_gen, fr.dst, gas, Over::merge);
                 continue;
             }
-            if (st->active.count(ch.node)) {
+            if (st->active.count(ch_node)) {
                 tt_heap_free(gas);
                 hr = cfb::STG_E_ACCESSDENIED;
                 continue;
@@ -1563,8 +1573,8 @@ public:
                 tmp_refs.give(sub);
                 tmp_refs.give(gas);
             }
-            st->active.insert(ch.node);
-            st->frames.push_back(Frame{ ch.node, ch.gen, sub, true, cur_dst, gas, made, false, {}, 0 });
+            st->active.insert(ch_node);
+            st->frames.push_back(Frame{ ch_node, ch_gen, sub, true, cur_dst, gas, made, false, {}, 0 });
         }
         st_u.end();
         delete st;
