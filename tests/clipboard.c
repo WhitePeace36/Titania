@@ -348,6 +348,7 @@ static void test_local(void)
         CHECK(SetClipboardData(cf + 1, h_guard) == h_guard);
         CHECK(CloseClipboard());
         CHECK(VirtualProtect(h_na, 4096, PAGE_READWRITE, &oldp));
+        CHECK(VirtualProtect(h_guard, 4096, PAGE_READWRITE, &oldp));
         CHECK(OpenClipboard(w) && EmptyClipboard() && CloseClipboard());
         GlobalFree(h_disc);
     }
