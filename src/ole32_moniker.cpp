@@ -1294,6 +1294,38 @@ public:
     std::vector<IMoniker *> parts;   /* two or more, none a composite */
     ~CompositeMoniker() { for (IMoniker *m : parts) if (tt_probe_com_iface(m, 3, true)) { tt::AppCall app; m->Release(); } }
     HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = CLSID_CompositeMoniker; return S_OK; }
+    static void drain_moniker_vec(void *p)
+    {
+        auto *v = static_cast<std::vector<IMoniker *> *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(v, drain_moniker_vec);
+            while (!v->empty()) {
+                IMoniker *cur = v->back();
+                v->pop_back();
+                if (cur) tt::com_release_safe(cur);
+            }
+            rearm.end();
+        }
+        delete v;
+    }
+    static void drain_moniker_trybuf(void *p)
+    {
+        auto *tb = static_cast<tt::TryBuf *>(p);
+        if (!tb) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(tb, drain_moniker_trybuf);
+            while (tb->size() >= sizeof(IMoniker *)) {
+                const size_t nsz = tb->size() - sizeof(IMoniker *);
+                IMoniker *cur = nullptr;
+                memcpy(&cur, tb->data() + nsz, sizeof cur);
+                tb->resize(nsz);
+                if (cur) rel_moniker_safe(cur);
+            }
+            rearm.end();
+        }
+        delete tb;
+    }
     HRESULT WINAPI Load(void *stm) override
     {
         IStream *s = (IStream *)stm;
@@ -1310,20 +1342,7 @@ public:
         auto *old_parts = new (std::nothrow) std::vector<IMoniker *>();
         if (!old_parts) return E_OUTOFMEMORY;
         old_parts->swap(parts);
-        refs.hold(old_parts, [](void *p) {
-            auto *v = static_cast<std::vector<IMoniker *> *>(p);
-            for (IMoniker *&m : *v) {
-                IMoniker *cur = m;
-                m = nullptr;
-                if (cur) tt::com_release_safe(cur);
-            }
-            delete v;
-        });
-        for (IMoniker *&m : *old_parts) {
-            IMoniker *cur = m;
-            m = nullptr;
-            if (cur) tt::com_release_safe(cur);
-        }
+        refs.hold(old_parts, drain_moniker_vec);
         refs.undo(old_parts);
         /* nested composites in a hostile stream: bounded depth */
         if (comp_load_depth >= 32) return E_INVALIDARG;
@@ -1331,13 +1350,7 @@ public:
         tt::UnwindUndo depth_u(nullptr, [](void *) { comp_load_depth--; }, false);
         auto *loaded = new (std::nothrow) tt::TryBuf();
         if (!loaded) { depth_u.end(); comp_load_depth--; return E_OUTOFMEMORY; }
-        refs.hold(loaded, [](void *p) {
-            auto *tb = static_cast<tt::TryBuf *>(p);
-            const size_t cnt = tb->size() / sizeof(IMoniker *);
-            IMoniker *const *arr = reinterpret_cast<IMoniker *const *>(tb->data());
-            for (size_t j = 0; j < cnt; j++) rel_moniker_safe(arr[j]);
-            delete tb;
-        });
+        refs.hold(loaded, drain_moniker_trybuf);
         for (DWORD i = 0; i < n && hr >= 0; i++) {
             IMoniker *m = nullptr;
             if ((hr = lfs(s, &IID_IMoniker, (void **)&m)) >= 0 && m) {

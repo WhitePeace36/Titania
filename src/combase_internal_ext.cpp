@@ -596,8 +596,21 @@ struct AggIdHandler final : tt::IUnknown {
     ~AggIdHandler()
     {
         unpublish();
-        if (handler && tt::com_outer_slot_ok(handler, 2)) { tt::AppCall app; handler->Release(); }
-        if (stdm) stdm->Release();
+    }
+
+    static void destroy(AggIdHandler *agg)
+    {
+        if (!agg) return;
+        tt::IUnknown *h = __atomic_exchange_n(&agg->handler, (tt::IUnknown *)nullptr, __ATOMIC_ACQ_REL);
+        IMarshal_ *m = __atomic_exchange_n(&agg->stdm, (IMarshal_ *)nullptr, __ATOMIC_ACQ_REL);
+        delete agg;
+        if (tt_unwind_ending) return;
+        tt::UnwindUndo m_u(m, [](void *p) {
+            if (p && !tt_unwind_ending) tt_com_safe_release(p);
+        });
+        if (h && tt::com_outer_slot_ok(h, 2)) { tt::AppCall app; h->Release(); }
+        m_u.end();
+        if (m) tt_com_safe_release(m);
     }
 
     IMarshal_ *ensure_stdm(const GUID &iid, DWORD ctx, void *pvctx, DWORD mflags)
@@ -666,7 +679,7 @@ struct AggIdHandler final : tt::IUnknown {
                 dead = true;
                 del = (pins == 0);
             }
-            if (del) delete this;
+            if (del) destroy(this);
         }
         return (ULONG)r;
     }
@@ -693,7 +706,7 @@ static void unpin_agg_id(AggIdHandler *agg)
         if (--agg->pins == 0 && agg->dead)
             del = true;
     }
-    if (del) delete agg;
+    if (del) AggIdHandler::destroy(agg);
 }
 
 HRESULT WINAPI AggIdMarshalTearOff::QueryInterface(const GUID &iid, void **out)
@@ -2176,7 +2189,7 @@ static WINAPI ULONG tt_InternalCAggIdRelease(tt::IUnknown *pAggId)
             }
         }
     }
-    if (to_delete) { delete to_delete; return 0; }
+    if (to_delete) { AggIdHandler::destroy(to_delete); return 0; }
     if (handled_direct) return direct_res;
     if (pinned) {
         tt::UnwindUndo agg_undo(pinned, [](void *p) { unpin_agg_id(static_cast<AggIdHandler *>(p)); });

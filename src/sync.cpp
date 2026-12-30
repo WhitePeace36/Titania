@@ -1360,8 +1360,9 @@ static tt_object *handle_get_access_flags(HANDLE h, DWORD *access_out, uint8_t *
  * the target (DuplicateHandle(self, h, child, ...), Chromium hands its children shared memory and
  * pipes this way) or pulled from the source. */
 static __thread bool tt_dup_not_closable;
-bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts)
+bool tt_duplicate_handle_ref(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts, tt::Ref *out_ref)
 {
+    if (out_ref) *out_ref = tt::Ref();
     extern bool tt_spawn_obj_ended(tt_object *o);
     extern void tt_spawn_sync_exited(HANDLE h, bool wait_if_dying);
     extern __thread bool tt_hb_peer_dead;
@@ -1469,6 +1470,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
                     tt_set_last_error(ERROR_NOACCESS);
                     return false;
                 }
+                if (out_ref) *out_ref = std::move(self_hold);
                 return true;
             }
             if (tp_ref && tt_spawn_obj_ended(tp_ref.get())) {
@@ -1619,6 +1621,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
                 tt_handle_close_if_force(nh, out_hold.get());
                 return fail(ERROR_NOACCESS);
             }
+            if (out_ref) *out_ref = std::move(out_hold);
         }
     } else {   /* into another process: through a temporary handle of ours */
         if (tp_ref && tt_spawn_obj_ended(tp_ref.get())) {
@@ -1663,6 +1666,10 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         (void)(src_hold ? tt_handle_close_if_nt(src, src_hold.get()) : tt_handle_close_nt(src));
     }
     return true;
+}
+bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts)
+{
+    return tt_duplicate_handle_ref(sp, src, tp, dst, access, inherit, opts, nullptr);
 }
 NTSTATUS tt_dup_error_status(DWORD err)
 {

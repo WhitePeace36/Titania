@@ -2877,7 +2877,8 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
             if (g_lsa_secret_records[i] == rec) { g_lsa_secret_records.erase(g_lsa_secret_records.begin() + (long)i); break; }
         return ST_NO_MEMORY_;
     }
-    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_SECRET, (intptr_t)hobj, lsa_secret_destroy);
+    tt::Ref h_hold;
+    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_SECRET, (intptr_t)hobj, lsa_secret_destroy, &h_hold);
     if (!h) {
         tt::ScopedLock lk(lsa_ext_lock);
         for (size_t i = 0; i < g_lsa_secret_records.size(); i++)
@@ -2886,7 +2887,7 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
         return ST_NO_MEMORY_;
     }
     if (!tt_poke(secret_out, h)) {
-        tt_handle_close(h);
+        if (h_hold) tt_handle_close_if(h, h_hold.get());
         tt::ScopedLock lk(lsa_ext_lock);
         for (size_t i = 0; i < g_lsa_secret_records.size(); i++)
             if (g_lsa_secret_records[i] == rec) { g_lsa_secret_records.erase(g_lsa_secret_records.begin() + (long)i); break; }
@@ -2917,10 +2918,11 @@ LONG tt_lsa_open_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE
     if (!rec) return ST_OBJECT_NAME_NOT_FOUND_;
     auto *hobj = new (std::nothrow) lsa_secret_obj{ std::move(rec), map_secret_access(access) };
     if (!hobj) return ST_NO_MEMORY_;
-    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_SECRET, (intptr_t)hobj, lsa_secret_destroy);
+    tt::Ref h_hold;
+    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_SECRET, (intptr_t)hobj, lsa_secret_destroy, &h_hold);
     if (!h) { delete hobj; return ST_NO_MEMORY_; }
     if (!tt_poke(secret_out, h)) {
-        tt_handle_close(h);
+        if (h_hold) tt_handle_close_if(h, h_hold.get());
         return (LONG)0xC0000005u;
     }
     return ST_SUCCESS_;
@@ -3244,7 +3246,8 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
     auto *hobj = new (std::nothrow) lsa_td_handle_obj{ td, map_td_access(access) };
     if (!hobj) return ST_NO_MEMORY_;
     if (!g_trusted_domains.push(td)) { delete hobj; return ST_NO_MEMORY_; }
-    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
+    tt::Ref h_hold;
+    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy, &h_hold);
     if (!h) {
         g_trusted_domains.erase_at(g_trusted_domains.size() - 1);
         delete hobj;
@@ -3252,7 +3255,7 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
     }
     lk.unlock();
     if (!tt_poke(dom_out, h)) {
-        tt_handle_close(h);
+        if (h_hold) tt_handle_close_if(h, h_hold.get());
         tt::ScopedLock lk2(lsa_ext_lock);
         for (size_t i = 0; i < g_trusted_domains.size(); i++) {
             if (g_trusted_domains[i] == td.get()) {
@@ -3307,11 +3310,12 @@ static WINAPI LONG tt_LsaOpenTrustedDomainByName(HANDLE pol, LSA_US_ *name, DWOR
         if (tdp->name_lower == nl || tdp->flat_lower == nl) {
             auto *hobj = new (std::nothrow) lsa_td_handle_obj{ g_trusted_domains.ref_at(i), map_td_access(access) };
             if (!hobj) return ST_NO_MEMORY_;
-            HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
+            tt::Ref h_hold;
+            HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy, &h_hold);
             if (!h) { delete hobj; return ST_NO_MEMORY_; }
             lk.unlock();
             if (!tt_poke(dom_out, h)) {
-                tt_handle_close(h);
+                if (h_hold) tt_handle_close_if(h, h_hold.get());
                 return (LONG)0xC0000005u;
             }
             return ST_SUCCESS_;
@@ -3885,10 +3889,11 @@ static WINAPI BOOL tt_SaferComputeTokenFromLevel(void *handle, HANDLE in_tok, HA
         }
     }
 
-    HANDLE h = token_handle(n, 0xF01FFu);
+    tt::Ref h_hold;
+    HANDLE h = token_handle(n, 0xF01FFu, &h_hold);
     if (!h) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
     if (!tt_poke(out_tok, h)) {
-        tt_handle_close(h);
+        if (h_hold) tt_handle_close_if(h, h_hold.get());
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
@@ -4731,7 +4736,8 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
     auto *hobj = new (std::nothrow) lsa_td_handle_obj{ td, map_td_access(access) };
     if (!hobj) return ST_NO_MEMORY_;
     if (!g_trusted_domains.push(td)) { delete hobj; return ST_NO_MEMORY_; }
-    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
+    tt::Ref h_hold;
+    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy, &h_hold);
     if (!h) {
         g_trusted_domains.erase_at(g_trusted_domains.size() - 1);
         delete hobj;
@@ -4739,7 +4745,7 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
     }
     lk.unlock();
     if (!tt_poke(dom_out, h)) {
-        tt_handle_close(h);
+        if (h_hold) tt_handle_close_if(h, h_hold.get());
         tt::ScopedLock lk2(lsa_ext_lock);
         for (size_t i = 0; i < g_trusted_domains.size(); i++) {
             if (g_trusted_domains[i] == td.get()) {
@@ -4770,11 +4776,12 @@ LONG lsa_td_open_by_sid(HANDLE pol, const void *sid, DWORD access, HANDLE *dom_o
         if (sid_eq(tdp->sid.b, sb.b)) {
             auto *hobj = new (std::nothrow) lsa_td_handle_obj{ g_trusted_domains.ref_at(i), map_td_access(access) };
             if (!hobj) return ST_NO_MEMORY_;
-            HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
+            tt::Ref h_hold;
+            HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy, &h_hold);
             if (!h) { delete hobj; return ST_NO_MEMORY_; }
             lk.unlock();
             if (!tt_poke(dom_out, h)) {
-                tt_handle_close(h);
+                if (h_hold) tt_handle_close_if(h, h_hold.get());
                 return (LONG)0xC0000005u;
             }
             return ST_SUCCESS_;

@@ -63,6 +63,15 @@ static bool copy_guest_bytes(void *dst, const void *src, size_t n)
     uint8_t tmp[512];
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
+    if ((uintptr_t)d > (uintptr_t)s && (uintptr_t)d - (uintptr_t)s < n) {
+        size_t rem = n;
+        while (rem) {
+            size_t k = rem < sizeof tmp ? rem : sizeof tmp;
+            rem -= k;
+            if (!tt_peek_copy(tmp, s + rem, k) || !tt_poke_copy(d + rem, tmp, k)) return false;
+        }
+        return true;
+    }
     while (n) {
         size_t k = n < sizeof tmp ? n : sizeof tmp;
         if (!tt_peek_copy(tmp, s, k) || !tt_poke_copy(d, tmp, k)) return false;
@@ -99,10 +108,25 @@ public:
     ULONG size = 0;
     std::vector<Field> fields;
 
-    ~RecordInfo()
+    ~RecordInfo() = default;
+    static void destroy(void *p)
     {
-        for (Field &f : fields) tt::com_release_safe(f.sub);
-        tt::com_release_safe(ti);
+        auto *self = static_cast<RecordInfo *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->fields.empty()) {
+                IRecordInfo *sub = self->fields.back().sub;
+                self->fields.pop_back();
+                if (sub) tt::com_release_safe(sub);
+            }
+            if (ITypeInfo *t = self->ti) {
+                self->ti = nullptr;
+                tt::com_release_safe(t);
+            }
+            rearm.end();
+        }
+        delete self;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -114,7 +138,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)++ref; }
-    ULONG WINAPI Release() override { LONG r = --ref; if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = --ref; if (!r) destroy(this); return (ULONG)r; }
 
     HRESULT WINAPI RecordInit(void *p) override
     {

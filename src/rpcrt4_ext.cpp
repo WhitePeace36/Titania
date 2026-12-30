@@ -228,6 +228,23 @@ void async_call_unref(AsyncCall *ac)
     if (del) delete ac;
     async_drain_retired();
 }
+/* at_end=true unwind path for tt_RpcAsyncCompleteCall: drops both claimed refs without delete under tt_unwind_ending */
+void async_complete_unwind(void *arg)
+{
+    AsyncCall *c = (AsyncCall *)arg;
+    if (!c) return;
+    bool del = false;
+    {
+        tt::PlainLock l(c->lock);
+        c->refs -= 2;
+        del = (c->refs == 0);
+    }
+    if (del) {
+        if (tt_unwind_ending || tt_nosuspend) async_retire_push(c);
+        else delete c;
+    }
+    if (!tt_unwind_ending && !tt_nosuspend) async_drain_retired();
+}
 /* at_end=true unwind path: PlainLock-only, zero delete/allocation during tt_unwind_ending */
 void async_worker_unwind(void *arg)
 {
@@ -683,6 +700,7 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
             if (it != g_async_calls.end() && it->second == ac) { g_async_calls.erase(it); claimed = true; }
         }
         if (!claimed) { async_call_unref(ac); return 1915; }
+        tt::UnwindUndo ac_undo(ac, async_complete_unwind, /*at_end=*/true);
         uint8_t *rbuf = ac->reply_buf;
         uint32_t rlen = ac->reply_len;
         ac->reply_buf = nullptr;
@@ -695,6 +713,7 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
         void *null_rt = nullptr;
         bool ok_sig = tt_poke_copy((BYTE *)as + offsetof(RPC_ASYNC_STATE_, Signature), &zero_sig, sizeof zero_sig);
         bool ok_rt = tt_poke_copy((BYTE *)as + offsetof(RPC_ASYNC_STATE_, RuntimeInfo), &null_rt, sizeof null_rt);
+        ac_undo.end();
         async_call_unref(ac);   /* drop map's ref */
         async_call_unref(ac);   /* drop our lookup ref */
         if (!ok_sig || !ok_rt) return RPC_S_INVALID_ASYNC_HANDLE;
@@ -4136,15 +4155,15 @@ static WINAPI LONG tt_I_RpcFixTransferSyntax(RPC_MESSAGE_ *msg)
 }
 static WINAPI LONG tt_I_RpcSetSystemHandle(void *handle, BYTE type, ULONG access_mask, void *call_obj, ULONG *index)
 {
-    if (!index || !tt_mem_writable(index, sizeof(ULONG))) return RPC_S_INVALID_ARG;
-    *index = 0;
+    extern bool tt_duplicate_handle_ref(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD, tt::Ref *);
+    ULONG zero_idx = 0;
+    if (!index || !tt_mem_writable(index, sizeof(ULONG)) || !tt_poke_copy(index, &zero_idx, sizeof zero_idx))
+        return RPC_S_INVALID_ARG;
     if (!handle) return RPC_S_INVALID_ARG;
-    auto pDup = api<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>("kernel32", "DuplicateHandle");
-    auto pCur = api<HANDLE (WINAPI *)(void)>("kernel32", "GetCurrentProcess");
-    if (!pDup || !pCur) return RPC_S_CANNOT_SUPPORT;
-    HANDLE me = pCur();
+    HANDLE me = (HANDLE)(LONG_PTR)-1;
     HANDLE dup = nullptr;
-    if (!pDup(me, (HANDLE)handle, me, &dup, access_mask, FALSE, access_mask ? 0u : 2u /* DUPLICATE_SAME_ACCESS */))
+    tt::Ref dup_hold;
+    if (!tt_duplicate_handle_ref(me, (HANDLE)handle, me, &dup, access_mask, FALSE, access_mask ? 0u : 2u /* DUPLICATE_SAME_ACCESS */, &dup_hold))
         return RPC_S_INVALID_ARG;
     ULONG idx = 0;
     bool oom = false;
@@ -4179,23 +4198,42 @@ static WINAPI LONG tt_I_RpcSetSystemHandle(void *handle, BYTE type, ULONG access
         }
     }
     if (oom) {
-        tt_handle_close(dup);
+        if (dup_hold) tt_handle_close_if(dup, dup_hold.get());
+        else tt_handle_close(dup);
         return RPC_S_OUT_OF_MEMORY_;
     }
-    *index = idx;
+    if (!tt_poke_copy(index, &idx, sizeof idx)) {
+        bool erased = false;
+        {
+            tt::ScopedLock l(g_rpc_ext_lock);
+            auto tit = g_sys_handles.find(call_obj);
+            if (tit != g_sys_handles.end()) {
+                auto eit = tit->second.items.find(idx);
+                if (eit != tit->second.items.end() && eit->second.dup == dup) {
+                    tit->second.items.erase(eit);
+                    if (tit->second.items.empty()) g_sys_handles.erase(tit);
+                    erased = true;
+                }
+            }
+        }
+        if (erased) {
+            if (dup_hold) tt_handle_close_if(dup, dup_hold.get());
+            else tt_handle_close(dup);
+        }
+        return RPC_S_INVALID_ARG;
+    }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_I_RpcGetSystemHandle(BYTE *pMem, BYTE type, ULONG access_mask, ULONG index, void *call_obj)
 {
-    if (!pMem || !tt_mem_writable(pMem, sizeof(HANDLE))) return RPC_S_INVALID_ARG;
+    extern bool tt_duplicate_handle_ref(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD, tt::Ref *);
     HANDLE zero_h = nullptr;
-    memcpy(pMem, &zero_h, sizeof(HANDLE));
+    if (!pMem || !tt_mem_writable(pMem, sizeof(HANDLE)) || !tt_poke_copy(pMem, &zero_h, sizeof zero_h))
+        return RPC_S_INVALID_ARG;
     if (index == 0) return RPC_S_OK_LOCAL;
-    auto pDup = api<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>("kernel32", "DuplicateHandle");
-    auto pCur = api<HANDLE (WINAPI *)(void)>("kernel32", "GetCurrentProcess");
-    if (!pDup || !pCur) return RPC_S_CANNOT_SUPPORT;
-    HANDLE me = pCur();
+    HANDLE me = (HANDLE)(LONG_PTR)-1;
     HANDLE dup = nullptr;
+    tt::Ref dup_hold;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
         auto tit = g_sys_handles.find(call_obj);
@@ -4204,10 +4242,14 @@ static WINAPI LONG tt_I_RpcGetSystemHandle(BYTE *pMem, BYTE type, ULONG access_m
         if (it == tit->second.items.end()) return RPC_S_INVALID_ARG;
         if (type != 0 && it->second.type != 0 && it->second.type != type) return RPC_S_INVALID_ARG;
         DWORD mask = access_mask ? access_mask : it->second.access;
-        if (!pDup(me, it->second.dup, me, &dup, mask, FALSE, mask ? 0u : 2u /* DUPLICATE_SAME_ACCESS */))
+        if (!tt_duplicate_handle_ref(me, it->second.dup, me, &dup, mask, FALSE, mask ? 0u : 2u /* DUPLICATE_SAME_ACCESS */, &dup_hold))
             return RPC_S_INVALID_ARG;
     }
-    memcpy(pMem, &dup, sizeof(HANDLE));
+    if (!tt_poke_copy(pMem, &dup, sizeof dup)) {
+        if (dup_hold) tt_handle_close_if(dup, dup_hold.get());
+        else tt_handle_close(dup);
+        return RPC_S_INVALID_ARG;
+    }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI void tt_I_RpcFreeSystemHandle(BYTE type, void *handle)

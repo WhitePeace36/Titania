@@ -543,7 +543,7 @@ DWORD token_open_check(DWORD access)
 DWORD tt_token_rights(DWORD access) { return token_access(access); }   /* DuplicateHandle (sync.cpp) */
 namespace tt_sec {
 /* a handle to t (takes a new reference); its granted rights are the mapped `access`, with SD & inherit set before publication */
-HANDLE token_handle_sa(token *t, DWORD access, const void *sa, bool inherit)
+HANDLE token_handle_sa(token *t, DWORD access, const void *sa, bool inherit, tt::Ref *hold_out = nullptr)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return NULL;   /* out of memory: as a full handle table */
@@ -551,11 +551,14 @@ HANDLE token_handle_sa(token *t, DWORD access, const void *sa, bool inherit)
     o->u.custom.kind = 'K'; o->u.custom.destroy = token_destroy; o->u.custom.data = t;
     if (sa) tt_object_created(o, sa);
     DWORD a = token_access(access) | (access & 0x01000000u);
+    tt::Ref hold;
+    if (hold_out && tt_object_try_ref(o)) hold = tt::Ref(o);
     HANDLE h = tt_handle_alloc_counted(o, a ? a : 0x80000000u /* nothing granted (0 would read as unrestricted) */, inherit, false);
-    if (!h) tt_object_release(o);
+    if (!h) { hold = tt::Ref(); tt_object_release(o); }
+    else if (hold_out) *hold_out = std::move(hold);
     return h;
 }
-HANDLE token_handle(token *t, DWORD access) { return token_handle_sa(t, access, nullptr, false); }
+HANDLE token_handle(token *t, DWORD access, tt::Ref *hold_out) { return token_handle_sa(t, access, nullptr, false, hold_out); }
 /* the token a handle names (+ a reference); -4 GetCurrentProcessToken, -5 GetCurrentThreadToken,
  * -6 GetCurrentThreadEffectiveToken (the thread's token, else the process's). `need`: the rights the
  * call needs (ERROR_ACCESS_DENIED without them; pseudo handles have all). NULL with the error. */

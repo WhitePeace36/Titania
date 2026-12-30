@@ -712,19 +712,36 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             void *lock_dev;
             void *dev;
             bool locked;
+            static void cleanup(void *x)
+            {
+                auto *d = static_cast<DxgiLockState *>(x);
+                if (!d) return;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(d, cleanup);
+                    if (d->locked) {
+                        d->locked = false;
+                        if (d->h && d->mgr) { tt::AppCall app; d->mgr->UnlockDevice(d->h, FALSE); }
+                    }
+                    if (HANDLE h = d->h) {
+                        d->h = nullptr;
+                        if (d->mgr) { tt::AppCall app; d->mgr->CloseDeviceHandle(h); }
+                    }
+                    if (void *dev = d->dev) {
+                        d->dev = nullptr;
+                        tt::com_release_safe(tt_d3d::unk(dev));
+                    }
+                    if (void *ldev = d->lock_dev) {
+                        d->lock_dev = nullptr;
+                        tt::com_release_safe(tt_d3d::unk(ldev));
+                    }
+                    rearm.end();
+                }
+                delete d;
+            }
         };
         DxgiLockState *ds = new (std::nothrow) DxgiLockState{ mgr, nullptr, nullptr, nullptr, false };
         if (!ds) return nullptr;
-        refs.hold(ds, [](void *x) {
-            auto *d = static_cast<DxgiLockState *>(x);
-            if (d->h) {
-                if (d->locked) { tt::AppCall app; d->mgr->UnlockDevice(d->h, FALSE); }
-                { tt::AppCall app; d->mgr->CloseDeviceHandle(d->h); }
-            }
-            if (d->dev) tt::com_release_safe(tt_d3d::unk(d->dev));
-            if (d->lock_dev) tt::com_release_safe(tt_d3d::unk(d->lock_dev));
-            delete d;
-        });
+        refs.hold(ds, DxgiLockState::cleanup);
         GUID d3d11_iid = IID_ID3D11Device;
         HANDLE hdev = nullptr;
         void *lock_dev = nullptr;
@@ -5631,9 +5648,9 @@ static WINAPI HRESULT tt_MFTEnum(GUID category, UINT32 flags, const MFT_REGISTER
         arr[i] = c[i].clsid;
         if (c[i].factory) c[i].factory->unpin();
     }
-    if (!tt_poke(clsids, arr) || !tt_poke(count, (UINT32)c.size())) {
-        tt_poke(clsids, (GUID *)nullptr);
+    if (!tt_poke(count, (UINT32)c.size()) || !tt_poke(clsids, arr)) {
         tt_poke(count, (UINT32)0);
+        tt_poke(clsids, (GUID *)nullptr);
         tt_CoTaskMemFree(arr);
         return E_POINTER;
     }

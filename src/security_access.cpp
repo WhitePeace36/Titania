@@ -2003,15 +2003,18 @@ LONG lsa_check_policy_ext(HANDLE h, DWORD required, DWORD *granted_out)
 {
     return lsa_check_policy(h, required, granted_out);
 }
-HANDLE lsa_alloc_custom_handle(int kind, intptr_t data, void (*destroy)(void *))
+HANDLE lsa_alloc_custom_handle(int kind, intptr_t data, void (*destroy)(void *), tt::Ref *hold_out)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return NULL;   /* out of memory: as a full handle table (data stays the caller's) */
     o->u.custom.kind = kind;
     o->u.custom.destroy = destroy ? destroy : scm_destroy;
     o->u.custom.data = (void *)data;
+    tt::Ref hold;
+    if (hold_out && tt_object_try_ref(o)) hold = tt::Ref(o);
     HANDLE h = tt_handle_alloc(o);
-    if (!h) { o->u.custom.destroy = nullptr; tt_object_release(o); }   /* handle table full: data stays the caller's (it frees it) */
+    if (!h) { o->u.custom.destroy = nullptr; hold = tt::Ref(); tt_object_release(o); }   /* handle table full: data stays the caller's (it frees it) */
+    else if (hold_out) *hold_out = std::move(hold);
     return h;
 }
 bool lsa_read_rights_for_sid(const std::u16string &subkey, std::vector<std::u16string> &out)
@@ -2027,7 +2030,7 @@ typedef LONG NTSTATUS_S;
 /* NtDuplicateToken: the level comes from OBJECT_ATTRIBUTES.SecurityQualityOfService (none: the source's, else anonymous) */
 struct obj_attrs_ { ULONG Length; void *root, *name; ULONG attrs; void *sd, *qos; };
 namespace tt_sec {
-HANDLE token_handle_sa(token *t, DWORD access, const void *sa, bool inherit);
+HANDLE token_handle_sa(token *t, DWORD access, const void *sa, bool inherit, tt::Ref *hold_out = nullptr);
 DWORD duplicate_token_sa(HANDLE src, DWORD access, int level, int type, bool effective_only, HANDLE *out, const void *sa, bool inherit);
 }
 static NTSTATUS_S tok_sa_err_to_nt(DWORD e) { return e ? (NTSTATUS_S)tt_sa_status(e, (NTSTATUS)0xC000000D) : 0; }
@@ -2405,10 +2408,12 @@ static bool lowbox_can_derive(token *src, const sid_buf &pkg, const std::vector<
     return true;
 }
 
-static token *lowbox_make(token *src, const sid_buf &pkg, std::vector<group_def> caps)
+static token *lowbox_make(token *src, const sid_buf &pkg, std::vector<group_def> caps, bool to_primary = false)
 {
-    token *n = token_copy(src, src->kind);
+    DWORD kind = to_primary ? (KIND_PRIMARY | 2u | (src->kind & IMP_ANONYMOUS)) : src->kind;
+    token *n = token_copy(src, kind);
     if (!n) return nullptr;
+    if (to_primary) { tt::ScopedLock l(src->lock); n->modified = src->modified; }
     n->elevated = false;
     n->owner_admins = false;
     n->filtered = true;
@@ -2422,10 +2427,10 @@ static token *lowbox_make(token *src, const sid_buf &pkg, std::vector<group_def>
     return n;
 }
 
-/* Internal entry point for kernelbase!CreateAppContainerToken (avoids guest-memory scratch/TOCTOU). */
-NTSTATUS tt_create_lowbox_token_internal(HANDLE base_token, const BYTE *pkg_bytes, size_t pkg_len,
-                                         const std::vector<std::pair<std::vector<BYTE>, DWORD>> &cap_in,
-                                         HANDLE *out)
+/* Internal entry point for kernelbase!CreateAppContainerToken/CreateAppSiloToken (avoids guest-memory scratch/TOCTOU/ABA). */
+NTSTATUS tt_create_lowbox_token_ex(HANDLE base_token, bool to_primary, const BYTE *pkg_bytes, size_t pkg_len,
+                                   const std::vector<std::pair<std::vector<BYTE>, DWORD>> &cap_in,
+                                   HANDLE *out, tt::Ref *hold_out)
 {
     if (!out || !pkg_bytes || pkg_len < 8 || pkg_len > sizeof(sid_buf) || !sid_valid(pkg_bytes) || sid_len(pkg_bytes) != pkg_len)
         return (NTSTATUS)0xC000000Du;
@@ -2447,15 +2452,24 @@ NTSTATUS tt_create_lowbox_token_internal(HANDLE base_token, const BYTE *pkg_byte
     token *src = token_of(base_token, 0x2 /* TOKEN_DUPLICATE */, &err, &have);
     if (!src) return (NTSTATUS)token_err_to_nt(base_token, err);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { src };
+    if (to_primary && (src->kind >> 8 & 0xFF) == 2 && (src->kind & 0xFF) < 2)
+        return (NTSTATUS)0xC00000A5u; /* STATUS_BAD_IMPERSONATION_LEVEL */
     if (!lowbox_can_derive(src, pkg, caps)) return (NTSTATUS)0xC0000022u;
-    token *n = lowbox_make(src, pkg, std::move(caps));
+    token *n = lowbox_make(src, pkg, std::move(caps), to_primary);
     if (!n) return (NTSTATUS)0xC000009Au;
-    DWORD eff = have ? (have == 0x80000000u ? 0u : (have & 0x01FFFFFFu)) : 0xF01FFu;
-    HANDLE h = token_handle(n, eff);
+    DWORD eff = to_primary ? 0xF01FFu : (have ? (have == 0x80000000u ? 0u : (have & 0x01FFFFFFu)) : 0xF01FFu);
+    HANDLE h = token_handle(n, eff, hold_out);
     token_unref(n);
     if (!h) return (NTSTATUS)0xC000009Au;
     *out = h;
     return 0;
+}
+
+NTSTATUS tt_create_lowbox_token_internal(HANDLE base_token, const BYTE *pkg_bytes, size_t pkg_len,
+                                         const std::vector<std::pair<std::vector<BYTE>, DWORD>> &cap_in,
+                                         HANDLE *out)
+{
+    return tt_create_lowbox_token_ex(base_token, false, pkg_bytes, pkg_len, cap_in, out, nullptr);
 }
 
 static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, DWORD access, const obj_attrs_ *oa,

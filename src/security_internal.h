@@ -337,7 +337,7 @@ void token_of_user(token *t, bool force_user = true);
 std::vector<BYTE> token_default_dacl(token *t);
 int token_groups(const token *t, group_def *out);
 int token_groups(group_def *out);
-HANDLE token_handle(token *t, DWORD access);
+HANDLE token_handle(token *t, DWORD access, tt::Ref *hold_out = nullptr);
 bool token_has_sid(const token *t, const void *sid, bool deny);
 void token_deny_sid(token *t, const void *sid);
 void token_apply_lua(token *t, bool pure_lua);
@@ -389,7 +389,7 @@ constexpr int LSA_KIND_TRUSTED_DOMAIN = 0x4C534154; /* 'LSAT' */
 constexpr int LSA_KIND_SECRET         = 0x4C534153; /* 'LSAS' */
 constexpr int LSA_KIND_ACCOUNT        = 0x4C534141; /* 'LSAA' */
 LONG lsa_check_policy_ext(HANDLE h, DWORD required, DWORD *granted_out = nullptr);
-HANDLE lsa_alloc_custom_handle(int kind, intptr_t data, void (*destroy)(void *) = nullptr);
+HANDLE lsa_alloc_custom_handle(int kind, intptr_t data, void (*destroy)(void *) = nullptr, tt::Ref *hold_out = nullptr);
 bool lsa_read_rights_for_sid(const std::u16string &subkey, std::vector<std::u16string> &out);
 /* Wave ADV-3 (Topic 546) shared hooks across security_access.cpp, advapi32_ext.cpp, credman.cpp, advapi32_lsa_efs_safer.cpp */
 BOOL logon_user_u16(const std::u16string &user, bool has_dom, const std::u16string &dom,

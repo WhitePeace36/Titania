@@ -2098,15 +2098,15 @@ static WINAPI DWORD tt_WahOpenApcHelper(HANDLE *out) { return wah_open_helper(ou
 static WINAPI DWORD tt_WahCloseApcHelper(HANDLE h) { return wah_close_helper(h, 1); }
 static WINAPI DWORD tt_WahOpenCurrentThread(HANDLE helper, WahThreadId_ *tid)
 {
+    extern bool tt_duplicate_handle_ref(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD, tt::Ref *);
     if (!wah_helper_valid(helper, 1) || !tid || !user_writable(tid, sizeof *tid)) return ERROR_INVALID_PARAMETER;
-    tt::Ref cur = tt::handle((HANDLE)(LONG_PTR)-2, TT_OBJ_THREAD);
     HANDLE out = nullptr;
-    if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, (HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-1, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */))
+    tt::Ref out_hold;
+    if (!tt_duplicate_handle_ref((HANDLE)(LONG_PTR)-1, (HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-1, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */, &out_hold))
         return tt_get_last_error() ? tt_get_last_error() : ERROR_INVALID_HANDLE;
     WahThreadId_ res = { out, tt_win_id((uint32_t)syscall(SYS_gettid)) };
     if (!tt_poke_copy(tid, &res, sizeof res)) {
-        if (cur) tt_handle_close_if(out, cur.get());
-        else tt_handle_close(out);
+        if (out_hold) tt_handle_close_if(out, out_hold.get());
         return ERROR_INVALID_PARAMETER;
     }
     return 0;
@@ -2114,18 +2114,22 @@ static WINAPI DWORD tt_WahOpenCurrentThread(HANDLE helper, WahThreadId_ *tid)
 static WINAPI DWORD tt_WahCloseThread(HANDLE helper, WahThreadId_ *tid)
 {
     if (!wah_helper_valid(helper, 1) || !tid || !user_writable(tid, sizeof *tid)) return ERROR_INVALID_PARAMETER;
-    if (tid->ThreadHandle) tt_handle_close(tid->ThreadHandle);
-    tid->ThreadHandle = nullptr;
-    tid->Reserved = 0;
+    WahThreadId_ cur{};
+    if (!tt_peek_copy(&cur, tid, sizeof cur)) return ERROR_INVALID_PARAMETER;
+    WahThreadId_ zero{};
+    if (!tt_poke_copy(tid, &zero, sizeof zero)) return ERROR_INVALID_PARAMETER;
+    if (cur.ThreadHandle) tt_handle_close(cur.ThreadHandle);
     return 0;
 }
 static WINAPI DWORD tt_WahQueueUserApc(HANDLE helper, WahThreadId_ *tid, void (WINAPI *apc)(ULONG_PTR), ULONG_PTR arg)
 {
     if (!wah_helper_valid(helper, 1) || !tid || !user_readable(tid, sizeof *tid) || !apc) return ERROR_INVALID_PARAMETER;
+    WahThreadId_ cur{};
+    if (!tt_peek_copy(&cur, tid, sizeof cur)) return ERROR_INVALID_PARAMETER;
     typedef DWORD (WINAPI *quapc_t)(void (WINAPI *)(ULONG_PTR), HANDLE, ULONG_PTR);
     static void *qu_slot;
     auto qu = (quapc_t)tt_cached_builtin(&qu_slot, "kernel32", "QueueUserAPC");
-    if (!qu || !qu(apc, tid->ThreadHandle, arg)) return tt_get_last_error() ? tt_get_last_error() : ERROR_INVALID_HANDLE;
+    if (!qu || !qu(apc, cur.ThreadHandle, arg)) return tt_get_last_error() ? tt_get_last_error() : ERROR_INVALID_HANDLE;
     return 0;
 }
 static WINAPI DWORD tt_WahOpenHandleHelper(HANDLE *out) { return wah_open_helper(out, 2); }

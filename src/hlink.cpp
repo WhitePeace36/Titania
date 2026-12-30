@@ -1682,6 +1682,38 @@ class StdHlinkBrowseContext final : public tt::Com<StdHlinkBrowseContext, IHlink
         return out ? S_OK : E_OUTOFMEMORY_;
     }
 
+    static void drain_hlink_vec(void *p)
+    {
+        auto *v = static_cast<std::vector<tt::ComBox<IHlink_hl>> *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(v, drain_hlink_vec);
+            while (!v->empty()) {
+                auto x = std::move(v->back());
+                v->pop_back();
+                x.reset();
+            }
+            rearm.end();
+        }
+        delete v;
+    }
+
+    static void drain_stack_entries(void *p)
+    {
+        auto *v = static_cast<std::vector<StackEntry> *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(v, drain_stack_entries);
+            while (!v->empty()) {
+                auto s = std::move(v->back());
+                v->pop_back();
+                s.link.reset();
+            }
+            rearm.end();
+        }
+        delete v;
+    }
+
     struct PersistTearOff final : IPersistStream_hl {
         StdHlinkBrowseContext *owner_;
         explicit PersistTearOff(StdHlinkBrowseContext *o) : owner_(o) {}
@@ -1726,15 +1758,7 @@ class StdHlinkBrowseContext final : public tt::Com<StdHlinkBrowseContext, IHlink
             if (FAILED(hr = read_exact(&count, sizeof count))) return hr;
             auto *loaded = new (std::nothrow) std::vector<StackEntry>();
             if (!loaded) return E_OUTOFMEMORY_;
-            refs.hold(loaded, [](void *p) {
-                auto *v = static_cast<std::vector<StackEntry> *>(p);
-                while (!v->empty()) {
-                    auto s = std::move(v->back());
-                    v->pop_back();
-                    s.link.reset();
-                }
-                delete v;
-            });
+            refs.hold(loaded, drain_stack_entries);
             for (DWORD i = 0; i < count; i++) {
                 ULONG hlid = 0;
                 if (FAILED(hr = read_exact(&hlid, sizeof hlid))) return hr;
@@ -1765,11 +1789,7 @@ class StdHlinkBrowseContext final : public tt::Com<StdHlinkBrowseContext, IHlink
             owner_->next_hlid_ = next_id ? next_id : 1u;
             owner_->dirty_ = false;
             pthread_mutex_unlock(&owner_->lock_);
-            while (!loaded->empty()) {
-                auto s = std::move(loaded->back());
-                loaded->pop_back();
-                s.link.reset();
-            }
+            refs.undo(loaded);
             return S_OK;
         }
         HRESULT WINAPI Save(IStream_hl *pStm, BOOL fClearDirty) override
@@ -1780,7 +1800,7 @@ class StdHlinkBrowseContext final : public tt::Com<StdHlinkBrowseContext, IHlink
             refs.hold(owner_, [](void *p) { static_cast<StdHlinkBrowseContext *>(p)->Release(); });
             auto *snap = new (std::nothrow) std::vector<StackEntry>();
             if (!snap) return E_OUTOFMEMORY_;
-            refs.hold(snap, [](void *p) { delete static_cast<std::vector<StackEntry> *>(p); });
+            refs.hold(snap, drain_stack_entries);
             bool has_bw = false;
             HLBWINFO_ bw = {};
             int32_t cur_idx = -1;
@@ -2038,15 +2058,7 @@ public:
         if (FAILED(hr)) return hr;
         auto *dropped = new (std::nothrow) std::vector<tt::ComBox<IHlink_hl>>();
         if (!dropped) return E_OUTOFMEMORY_;
-        self.hold(dropped, [](void *p) {
-            auto *v = static_cast<std::vector<tt::ComBox<IHlink_hl>> *>(p);
-            while (!v->empty()) {
-                auto x = std::move(v->back());
-                v->pop_back();
-                x.reset();
-            }
-            delete v;
-        });
+        self.hold(dropped, drain_hlink_vec);
         ULONG id = 0;
         pthread_mutex_lock(&lock_);
         if (!tt::try_vec_grow(stack_, stack_.size() + 1)) {
@@ -2068,11 +2080,7 @@ public:
         current_idx_ = (int)stack_.size() - 1;
         dirty_ = true;
         pthread_mutex_unlock(&lock_);
-        while (!dropped->empty()) {
-            auto x = std::move(dropped->back());
-            dropped->pop_back();
-            x.reset();
-        }
+        self.undo(dropped);
         if (puHLID && !tt_poke_copy(puHLID, &id, sizeof id)) return E_POINTER;
         return S_OK;
     }
@@ -2106,13 +2114,13 @@ public:
 
         auto *snap = new (std::nothrow) std::vector<StackEntry>();
         if (!snap) return E_OUTOFMEMORY_;
-        tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<StackEntry> *>(p); });
+        self.hold(snap, drain_stack_entries);
         pthread_mutex_lock(&lock_);
         *snap = stack_;
         pthread_mutex_unlock(&lock_);
 
         auto *out = new (std::nothrow) std::vector<std::pair<ULONG, std::u16string>>();
-        if (!out) { snap_undo.end(); delete snap; return E_OUTOFMEMORY_; }
+        if (!out) return E_OUTOFMEMORY_;
         tt::UnwindUndo out_undo(out, [](void *p) { delete static_cast<std::vector<std::pair<ULONG, std::u16string>> *>(p); });
         out->reserve(snap->size());
         for (auto &p : *snap) {
@@ -2126,11 +2134,10 @@ public:
                 out->emplace_back(p.hlid, std::u16string());
             }
         }
+        self.undo(snap);
         auto *e = new (std::nothrow) EnumHlItemObj(std::move(*out));
         out_undo.end();
         delete out;
-        snap_undo.end();
-        delete snap;
         if (!e) { IEnumHLITEM_hl *z = nullptr; tt_poke_copy(ppienumhlitem, &z, sizeof z); return E_OUTOFMEMORY_; }
         IEnumHLITEM_hl *res = e;
         if (!tt_poke_copy(ppienumhlitem, &res, sizeof res)) { e->Release(); return E_POINTER; }

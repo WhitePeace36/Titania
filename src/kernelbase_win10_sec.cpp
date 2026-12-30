@@ -50,9 +50,9 @@ extern WINAPI void *tt_builtin_export_hookable(void **slot, const char *dll, con
 
 extern "C" void *tt_encode_pointer(void *);
 extern "C" void *tt_decode_pointer(void *);
-extern NTSTATUS tt_create_lowbox_token_internal(HANDLE base_token, const BYTE *pkg_bytes, size_t pkg_len,
-                                                const std::vector<std::pair<std::vector<BYTE>, DWORD>> &cap_in,
-                                                HANDLE *out);
+extern NTSTATUS tt_create_lowbox_token_ex(HANDLE base_token, bool to_primary, const BYTE *pkg_bytes, size_t pkg_len,
+                                          const std::vector<std::pair<std::vector<BYTE>, DWORD>> &cap_in,
+                                          HANDLE *out, tt::Ref *hold_out);
 
 namespace {
 
@@ -2358,33 +2358,16 @@ static WINAPI BOOL tt_CreateAppSiloToken(HANDLE hBaseToken, const void *appSiloS
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    static void *s_dte = nullptr;
-    auto pDTE = (BOOL (WINAPI *)(HANDLE, DWORD, void *, int, int, HANDLE *))
-        tt_cached_builtin(&s_dte, "advapi32", "DuplicateTokenEx");
-    if (!pDTE) {
-        tt_set_last_error(ERROR_NOT_SUPPORTED);
-        return FALSE;
-    }
-    tt::GuestScratch<HANDLE> gs;
-    if (!gs) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    if (!pDTE(hBaseToken, 0xF01FFu /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */,
-              1 /* TokenPrimary */, gs.ptr)) {
-        return FALSE;
-    }
-    HANDLE dup_tok = *gs.ptr;
     HANDLE new_tok = nullptr;
+    tt::Ref new_hold;
     std::vector<std::pair<std::vector<BYTE>, DWORD>> empty_caps;
-    NTSTATUS st = tt_create_lowbox_token_internal(dup_tok, sid_bytes.data(), sid_bytes.size(), empty_caps, &new_tok);
-    tt_handle_close(dup_tok);
+    NTSTATUS st = tt_create_lowbox_token_ex(hBaseToken, true, sid_bytes.data(), sid_bytes.size(), empty_caps, &new_tok, &new_hold);
     if (st != 0) {
         tt_set_last_nt_error(st);
         return FALSE;
     }
     if (!tt_poke_copy(phNewToken, &new_tok, sizeof(HANDLE))) {
-        tt_handle_close(new_tok);
+        if (new_hold) tt_handle_close_if(new_tok, new_hold.get());
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }

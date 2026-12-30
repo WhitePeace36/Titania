@@ -308,6 +308,35 @@ static std::string reader_mime_type(const AVFormatContext *fmt)
     return {};
 }
 
+struct DxgiLockState {
+    IMFDXGIDeviceManager_ *mgr;
+    HANDLE h;
+    void *dev;
+    bool locked;
+    static void cleanup(void *x)
+    {
+        auto *d = static_cast<DxgiLockState *>(x);
+        if (!d) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(d, cleanup);
+            if (d->locked) {
+                d->locked = false;
+                if (d->h && d->mgr) { tt::AppCall app; d->mgr->UnlockDevice(d->h, FALSE); }
+            }
+            if (HANDLE h = d->h) {
+                d->h = nullptr;
+                if (d->mgr) { tt::AppCall app; d->mgr->CloseDeviceHandle(h); }
+            }
+            if (void *dev = d->dev) {
+                d->dev = nullptr;
+                tt::com_release_safe(tt_d3d::unk(dev));
+            }
+            rearm.end();
+        }
+        delete d;
+    }
+};
+
 class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceReaderEx_> {
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     using UnwindLock = tt::UnwindLock;
@@ -518,23 +547,9 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         refs.hold(mem);
         if (mem->Lock(&p, nullptr, &len) < 0) return;
         refs.locked(mem);
-        struct DxgiLockState {
-            IMFDXGIDeviceManager_ *mgr;
-            HANDLE h;
-            void *dev;
-            bool locked;
-        };
         DxgiLockState *ds = new (std::nothrow) DxgiLockState{ dxgi_, nullptr, nullptr, false };
         if (!ds) return;
-        refs.hold(ds, [](void *x) {
-            auto *d = static_cast<DxgiLockState *>(x);
-            if (d->h) {
-                if (d->locked) { tt::AppCall app; d->mgr->UnlockDevice(d->h, FALSE); }
-                { tt::AppCall app; d->mgr->CloseDeviceHandle(d->h); }
-            }
-            if (d->dev) tt::com_release_safe(tt_d3d::unk(d->dev));
-            delete d;
-        });
+        refs.hold(ds, DxgiLockState::cleanup);
         GUID d3d11_iid = IID_ID3D11Device;
         HANDLE h = nullptr;
         void *dev = nullptr;
@@ -2057,6 +2072,35 @@ struct IDirect3DDeviceManager9_r : tt::IUnknown {
 
 namespace {
 
+struct Dm9LockState {
+    IDirect3DDeviceManager9_r *dm;
+    HANDLE h;
+    void *dev;
+    bool locked;
+    static void cleanup(void *x)
+    {
+        auto *d = static_cast<Dm9LockState *>(x);
+        if (!d) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(d, cleanup);
+            if (d->locked) {
+                d->locked = false;
+                if (d->h && d->dm) { tt::AppCall app; d->dm->UnlockDevice(d->h, FALSE); }
+            }
+            if (HANDLE h = d->h) {
+                d->h = nullptr;
+                if (d->dm) { tt::AppCall app; d->dm->CloseDeviceHandle(h); }
+            }
+            if (void *dev = d->dev) {
+                d->dev = nullptr;
+                tt::com_release_safe(tt_d3d::unk(dev));
+            }
+            rearm.end();
+        }
+        delete d;
+    }
+};
+
 static bool is_rgb_subtype_r(const GUID &sub)
 {
     static constexpr GUID MF_RGB565_ = { 0x17, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
@@ -3327,18 +3371,9 @@ public:
                                                         : tt_guid_eq(sub, MFVideoFormat_NV12) ? 0x3231564Eu
                                                         : tt_guid_eq(sub, MFVideoFormat_YUY2) ? 0x32595559u : 0u;
                                             if (d3dfmt) {
-                                                struct Dm9LockState { IDirect3DDeviceManager9_r *dm; HANDLE h; void *dev; bool locked; };
                                                 auto *ds = new (std::nothrow) Dm9LockState{ dm9, nullptr, nullptr, false };
                                                 if (ds) {
-                                                    mrefs.hold(ds, [](void *x) {
-                                                        auto *d = static_cast<Dm9LockState *>(x);
-                                                        if (d->h) {
-                                                            if (d->locked) { tt::AppCall app; d->dm->UnlockDevice(d->h, FALSE); }
-                                                            { tt::AppCall app; d->dm->CloseDeviceHandle(d->h); }
-                                                        }
-                                                        if (d->dev) tt::com_release_safe(tt_d3d::unk(d->dev));
-                                                        delete d;
-                                                    });
+                                                    mrefs.hold(ds, Dm9LockState::cleanup);
                                                     HANDLE h9 = nullptr;
                                                     HRESULT ohr;
                                                     { tt::AppCall app; ohr = dm9->OpenDeviceHandle(&h9); }
@@ -3415,18 +3450,9 @@ public:
                                                               : tt_guid_eq(sub, MFVideoFormat_NV12) ? (((w | h) & 1u) ? 0u : (UINT)DXGI_NV12_)
                                                               : tt_guid_eq(sub, MFVideoFormat_YUY2) ? ((w & 1u) ? 0u : (UINT)DXGI_YUY2_) : 0u;
                                                 if (dxgi_fmt) {
-                                                    struct DxgiLockState { IMFDXGIDeviceManager_ *mgr; HANDLE h; void *dev; bool locked; };
                                                     auto *ds = new (std::nothrow) DxgiLockState{ dxgi, nullptr, nullptr, false };
                                                     if (ds) {
-                                                        mrefs.hold(ds, [](void *x) {
-                                                            auto *d = static_cast<DxgiLockState *>(x);
-                                                            if (d->h) {
-                                                                if (d->locked) { tt::AppCall app; d->mgr->UnlockDevice(d->h, FALSE); }
-                                                                { tt::AppCall app; d->mgr->CloseDeviceHandle(d->h); }
-                                                            }
-                                                            if (d->dev) tt::com_release_safe(tt_d3d::unk(d->dev));
-                                                            delete d;
-                                                        });
+                                                        mrefs.hold(ds, DxgiLockState::cleanup);
                                                         GUID d3d11_iid = IID_ID3D11Device;
                                                         HANDLE h11 = nullptr;
                                                         HRESULT ohr;

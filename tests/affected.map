@@ -22725,3 +22725,16 @@ src/mmio.cpp                          ^test_h46_p1_oom03_06_dd_1440\b
 src/winmm_midi.cpp                    ^test_h46_p1_oom03_06_dd_1440\b
 src/winmm_wave.cpp                    ^test_h46_p1_oom03_06_dd_1440\b
 tests/test_h46_p1_oom03_06_dd_1440.c  ^test_h46_p1_oom03_06_dd_1440\b
+
+# test_h47_p1_com01_05_aba_1440: Hunt 47 P1 H47-COM-01/04/05/09/10 + H46-PKO-03/09
+src/advapi32_ext.cpp                  ^test_h47_p1_com01_05_aba_1440\b
+src/kernelbase_win10_sec.cpp          ^test_h47_p1_com01_05_aba_1440\b
+src/rpcrt4_ext.cpp                    ^test_h47_p1_com01_05_aba_1440\b
+src/ws2_32_ext.cpp                    ^test_h47_p1_com01_05_aba_1440\b
+src/mfreader.cpp                      ^test_h47_p1_com01_05_aba_1440\b
+src/mftransform.cpp                   ^test_h47_p1_com01_05_aba_1440\b
+src/ole32_moniker.cpp                 ^test_h47_p1_com01_05_aba_1440\b
+src/hlink.cpp                         ^test_h47_p1_com01_05_aba_1440\b
+src/combase_internal_ext.cpp          ^test_h47_p1_com01_05_aba_1440\b
+src/oleaut32_record.cpp               ^test_h47_p1_com01_05_aba_1440\b
+tests/test_h47_p1_com01_05_aba_1440.c ^test_h47_p1_com01_05_aba_1440\b
