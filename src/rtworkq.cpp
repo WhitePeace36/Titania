@@ -529,15 +529,44 @@ bool wcs_ieq(const WCHAR *a, const WCHAR *b)
 pthread_mutex_t mmcss_op_live_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<const void *> live_mmcss_ops;
 
+bool live_mmcss_ops_can_insert_locked(void)
+{
+    size_t need = sizeof(const void *) + 2u * sizeof(void *) + 64u;
+    size_t sz = live_mmcss_ops.size();
+    size_t bc = live_mmcss_ops.bucket_count();
+    size_t next_sz = 0;
+    if (__builtin_add_overflow(sz, (size_t)1, &next_sz)) return false;
+    if (next_sz >= bc) {
+        size_t base_bc = bc > 16u ? bc : 16u;
+        size_t next_bc = 0, bkt_bytes = 0;
+        if (__builtin_mul_overflow(base_bc, (size_t)3u, &next_bc) ||
+            __builtin_mul_overflow(next_bc, sizeof(void *), &bkt_bytes) ||
+            __builtin_add_overflow(need, bkt_bytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 class MmcssOp final : public tt::IUnknown {
     LONG refs_ = 1;
+    MmcssOp(DWORD tid, bool reg) : task_id(tid), is_register(reg) {}
 public:
     DWORD task_id;
     bool is_register;
-    MmcssOp(DWORD tid, bool reg) : task_id(tid), is_register(reg)
+    static MmcssOp *create(DWORD tid, bool reg)
     {
-        tt::ScopedLock l(mmcss_op_live_lock);
-        live_mmcss_ops.insert(static_cast<tt::IUnknown *>(this));
+        MmcssOp *op = new (std::nothrow) MmcssOp(tid, reg);
+        if (!op) return nullptr;
+        bool ok = false;
+        {
+            tt::ScopedLock l(mmcss_op_live_lock);
+            if (live_mmcss_ops_can_insert_locked()) {
+                live_mmcss_ops.insert(static_cast<tt::IUnknown *>(op));
+                ok = true;
+            }
+        }
+        if (!ok) { delete op; return nullptr; }
+        return op;
     }
     void unreg()
     {
@@ -633,16 +662,33 @@ MmcssInfo platform_mmcss;     /* platform-level MMCSS (under queues_lock) */
 LONG platform_mmcss_refs = 0; /* nested RegisterPlatformWithMMCSS count (under queues_lock) */
 int sys_long_running_refs[8];
 
-/* Priority-ordered insertion: higher priority runs first; equal priority preserves FIFO order. */
-void insert_work_locked(UserQueue *q, IMFAsyncResult_ *r, LONG priority)
+template <typename T>
+static inline bool rtwq_try_deque_probe(const std::deque<T> &dq, size_t add = 1) noexcept
 {
+    if (!add) return true;
+    constexpr size_t chunk = sizeof(T) < 512u ? 512u : sizeof(T);
+    constexpr size_t per_chunk = chunk / sizeof(T) ? chunk / sizeof(T) : 1u;
+    size_t chunks = (add + per_chunk - 1u) / per_chunk + 1u;
+    size_t bytes = 0, map_bytes = 0, total = 0;
+    if (!tt::checked_mul(chunks, chunk, &bytes)) return false;
+    size_t map_slots = (dq.size() / per_chunk) + chunks + 8u;
+    if (!tt::checked_mul(map_slots, sizeof(void *) * 2u, &map_bytes)) return false;
+    if (!tt::checked_add(bytes, map_bytes, &total) || !tt::checked_add(total, (size_t)128u, &total)) return false;
+    return tt::try_alloc_probe(total);
+}
+
+/* Priority-ordered insertion: higher priority runs first; equal priority preserves FIFO order. */
+bool insert_work_locked(UserQueue *q, IMFAsyncResult_ *r, LONG priority)
+{
+    if (!rtwq_try_deque_probe(q->items, 1)) return false;
     if (q->items.empty() || priority <= q->items.back().priority) {
         q->items.push_back({ r, priority });
-        return;
+        return true;
     }
     auto it = q->items.begin();
     while (it != q->items.end() && it->priority >= priority) ++it;
     q->items.insert(it, { r, priority });
+    return true;
 }
 
 bool snapshot_queue_mmcss(UserQueue *q, MmcssInfo *out)
@@ -909,10 +955,9 @@ void *rtwq_handover_thread(void *)
         }
         if (!ok) {
             if (kind == HO_DRAIN || kind == HO_SERIAL) {
-                tt_mutex_lock_plain(&uq->m);
+                tt::ScopedLock l(uq->m);
                 uq->draining = false;
                 if (uq->dead) pthread_cond_broadcast(&uq->idle);
-                tt_mutex_unlock_plain(&uq->m);
             }
             unref_queue_host_only(uq);
         }
@@ -1245,11 +1290,17 @@ HRESULT put_result(DWORD queue, IMFAsyncResult_ *r, LONG priority)
                 q->draining = true;
                 serial_first = r;
                 __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL);
-            } else {
-                insert_work_locked(q, r, priority);
+            } else if (!insert_work_locked(q, r, priority)) {
+                l.unlock();
+                unref_queue(q);
+                return E_OUTOFMEMORY;
             }
         } else {
-            insert_work_locked(q, r, priority);
+            if (!insert_work_locked(q, r, priority)) {
+                l.unlock();
+                unref_queue(q);
+                return E_OUTOFMEMORY;
+            }
             if (q->type == WQ_STANDARD && !q->draining) {
                 q->draining = start = true;
                 __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL);
@@ -2115,6 +2166,12 @@ HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, UL
             free_item(it);
             return RTWQ_E_SHUTDOWN;
         }
+        if (!tt::try_vec_grow(timed_items, timed_items.size() + 1)) {
+            l.unlock();
+            tp().close_timer(it->tp);
+            free_item(it);
+            return E_OUTOFMEMORY;
+        }
         timed_items.push_back(it);
         tp().set_timer(it->tp, &due, 0, 0);
     }
@@ -2158,6 +2215,12 @@ HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResul
             free_item(it);
             return RTWQ_E_SHUTDOWN;
         }
+        if (!tt::try_vec_grow(timed_items, timed_items.size() + 1)) {
+            l.unlock();
+            if (it->tp) tp().close_wait(it->tp);
+            free_item(it);
+            return E_OUTOFMEMORY;
+        }
         timed_items.push_back(it);
         if (it->tp) tt_threadpool_wait_quiet(it->tp, event);
     }
@@ -2198,6 +2261,14 @@ HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ct
             release_periodic(it);
             return RTWQ_E_SHUTDOWN;
         }
+        if (!tt::try_vec_grow(timed_items, timed_items.size() + 1)) {
+            l.unlock();
+            tp().close_timer(it->tp);
+            it->tp = nullptr;
+            it->mem_refs = 1;
+            release_periodic(it);
+            return E_OUTOFMEMORY;
+        }
         timed_items.push_back(it);
         tp().set_timer(it->tp, &due, 10, 0);
     }
@@ -2219,15 +2290,34 @@ HRESULT tt_rtwq_join_work_queue(DWORD queue, HANDLE hFile, HANDLE *cookie)
     HRESULT hr = tt_rtwq_lock_work_queue(queue);
     if (hr < 0) return hr;
     HANDLE tok = nullptr;
+    bool oom = false;
     {
         tt::ScopedLock l(aux_lock);
-        do {
-            DWORD seq = next_join_seq++;
-            tok = (HANDLE)(uintptr_t)(0x4A570000u ^ seq);
-        } while (!tok || tok == (HANDLE)(intptr_t)-1);
-        join_entries.push_back({ tok, queue, hFile });
+        if (!tt::try_vec_grow(join_entries, join_entries.size() + 1)) {
+            oom = true;
+        } else {
+            do {
+                DWORD seq = next_join_seq++;
+                tok = (HANDLE)(uintptr_t)(0x4A570000u ^ seq);
+            } while (!tok || tok == (HANDLE)(intptr_t)-1);
+            join_entries.push_back({ tok, queue, hFile });
+        }
     }
-    *cookie = tok;
+    if (oom) { tt_rtwq_unlock_work_queue(queue); return E_OUTOFMEMORY; }
+    if (!tt_poke(cookie, tok)) {
+        {
+            tt::ScopedLock l(aux_lock);
+            for (size_t i = join_entries.size(); i-- > 0;) {
+                if (join_entries[i].cookie == tok && join_entries[i].queue == queue) {
+                    join_entries[i] = join_entries.back();
+                    join_entries.pop_back();
+                    break;
+                }
+            }
+        }
+        tt_rtwq_unlock_work_queue(queue);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -2319,7 +2409,7 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
     if (!cls[0]) return (HRESULT)0x8007060Eu; /* HRESULT_FROM_WIN32(ERROR_INVALID_TASK_NAME) */
     if (!cb) return E_INVALIDARG;
     if (!valid_queue_id(queue)) return RTWQ_E_INVALID_WORKQUEUE;
-    MmcssOp *op = new (std::nothrow) MmcssOp(0, true);
+    MmcssOp *op = MmcssOp::create(0, true);
     if (!op) return E_OUTOFMEMORY;
     tt::CallRefs op_ref;
     op_ref.hold(op);
@@ -2378,7 +2468,7 @@ HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCall
         if (!info || !info->registered) return (HRESULT)0xC00D36B6u; /* MF_E_NOT_INITIALIZED */
         if (!cb) return E_INVALIDARG;
     }
-    MmcssOp *op = new (std::nothrow) MmcssOp(0, false);
+    MmcssOp *op = MmcssOp::create(0, false);
     if (!op) return E_OUTOFMEMORY;
     tt::CallRefs op_ref;
     op_ref.hold(op);
@@ -2468,15 +2558,31 @@ HRESULT tt_rtwq_set_deadline(DWORD queue_id, LONGLONG deadline, LONGLONG predead
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (queue_id >= 0x10000u && !valid_queue_id(queue_id)) return RTWQ_E_INVALID_WORKQUEUE;
     HANDLE h = nullptr;
+    bool oom = false;
     {
         tt::ScopedLock l(aux_lock);
-        do {
-            DWORD seq = next_deadline_seq++;
-            h = (HANDLE)(uintptr_t)(0x444C0000u ^ seq);
-        } while (!h || h == (HANDLE)(intptr_t)-1);
-        deadline_entries.push_back({ h, queue_id, deadline, predeadline });
+        if (!tt::try_vec_grow(deadline_entries, deadline_entries.size() + 1)) {
+            oom = true;
+        } else {
+            do {
+                DWORD seq = next_deadline_seq++;
+                h = (HANDLE)(uintptr_t)(0x444C0000u ^ seq);
+            } while (!h || h == (HANDLE)(intptr_t)-1);
+            deadline_entries.push_back({ h, queue_id, deadline, predeadline });
+        }
     }
-    *request = h;
+    if (oom) return E_OUTOFMEMORY;
+    if (!tt_poke(request, h)) {
+        tt::ScopedLock l(aux_lock);
+        for (size_t i = deadline_entries.size(); i-- > 0;) {
+            if (deadline_entries[i].handle == h) {
+                deadline_entries[i] = deadline_entries.back();
+                deadline_entries.pop_back();
+                break;
+            }
+        }
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -2524,16 +2630,21 @@ HRESULT tt_rtwq_register_platform_events(IRtwqPlatformEvents_ *events)
     ev_ref.give(events);
     bool dup = false;
     bool started = false;
+    bool oom = false;
     {
         tt::ScopedLock l(platform_lock_m);
         if (startup_count > 0) {
             started = true;
         } else {
             for (auto *e : platform_events) if (e->p == events) { dup = true; break; }
-            if (!dup) platform_events.push_back(box);
+            if (!dup) {
+                if (!tt::try_vec_grow(platform_events, platform_events.size() + 1)) oom = true;
+                else platform_events.push_back(box);
+            }
         }
     }
     if (started) { box->unpin(); return (HRESULT)0x8000FFFFu; }
+    if (oom) { box->unpin(); return E_OUTOFMEMORY; }
     if (dup) box->unpin();
     return S_OK;
 }

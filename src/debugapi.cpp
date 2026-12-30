@@ -604,8 +604,12 @@ bool dll_is_news(const tt_module *mod, bool load)
 {
     const bool told = std::erase(attach_told, mod) != 0;
     if (!__atomic_load_n(&start_sent, __ATOMIC_ACQUIRE)) {   /* the attach is about to read the list */
-        if (!load) attach_leaving.push_back(mod);
-        else std::erase(attach_leaving, mod);
+        if (!load) {
+            if (tt::try_vec_grow(attach_leaving, attach_leaving.size() + 1))
+                attach_leaving.push_back(mod);
+        } else {
+            std::erase(attach_leaving, mod);
+        }
         return false;
     }
     return load ? !told : told || mod->builtin || (tt_module_ldr_flags(mod) & LDRP_LOAD_NOTIFICATIONS_SENT);   /* (a load that fails: only when it was told) */
@@ -630,11 +634,12 @@ bool attach_events(void)
             if (t->finished || !t->tid || !t->teb || __atomic_load_n(&t->dbg_hidden, __ATOMIC_ACQUIRE)) continue;
             void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
             th e = { (DWORD)t->tid, (uint64_t)(uintptr_t)t->teb, (uint64_t)(uintptr_t)(sa ? sa : (void *)t->start) };
+            if (!tt::try_vec_grow(threads, threads.size() + 1)) break;
             if (e.tid == main_tid) { threads.insert(threads.begin(), e); have_main = true; }
             else threads.insert(threads.begin() + have_main, e);
         }
     }
-    (void)tt::try_vec_grow(attach_tids_told, threads.size());
+    const bool told_ok = tt::try_vec_grow(attach_tids_told, threads.size());
     std::vector<mod_info> mods;
     { tt::ModListRead rd; mods = modules_now(true, true); }
     attach_leaving.clear();
@@ -643,14 +648,29 @@ bool attach_events(void)
      * resumes it via DBGM_ATTACH_RESUME, and detach/hangup resumes any un-continued threads). */
     {
         std::vector<DWORD> susps;
-        for (const th &e : threads) {
-            DWORD dummy = 0;
-            if (!::tt_thread_op_by_id(e.tid, TT_MT_SUSPEND, 0, NULL, &dummy, NULL)) susps.push_back(e.tid);
+        if (tt::try_vec_grow(susps, threads.size())) {
+            for (const th &e : threads) {
+                DWORD dummy = 0;
+                if (!::tt_thread_op_by_id(e.tid, TT_MT_SUSPEND, 0, NULL, &dummy, NULL)) susps.push_back(e.tid);
+            }
         }
         if (!susps.empty()) {
-            pthread_mutex_lock(&state_lock);
-            dbg_attach_susp.insert(dbg_attach_susp.end(), susps.begin(), susps.end());
-            pthread_mutex_unlock(&state_lock);
+            bool recorded = false;
+            {
+                tt::ScopedLock sl(state_lock);
+                size_t need = 0;
+                if (tt::checked_add(dbg_attach_susp.size(), susps.size(), &need) &&
+                    tt::try_vec_grow(dbg_attach_susp, need)) {
+                    dbg_attach_susp.insert(dbg_attach_susp.end(), susps.begin(), susps.end());
+                    recorded = true;
+                }
+            }
+            if (!recorded) {
+                for (DWORD tid : susps) {
+                    DWORD dummy = 0;
+                    (void)::tt_thread_op_by_id(tid, TT_MT_RESUME, 0, NULL, &dummy, NULL);
+                }
+            }
         }
     }
     auto send_snap = [](const dbg_msg &msg, int img_fd) -> bool {
@@ -669,7 +689,7 @@ bool attach_events(void)
         int img;
         fill_process(&m, threads[0].tid, threads[0].teb, threads[0].tid == main_tid ? 0 : threads[0].start, &img);
         ok = send_snap(m, img);
-        if (ok && attach_tids_told.size() < attach_tids_told.capacity()) attach_tids_told.push_back(threads[0].tid);
+        if (ok && told_ok && attach_tids_told.size() < attach_tids_told.capacity()) attach_tids_told.push_back(threads[0].tid);
         sent_any = true;
     }
     /* Vista+ order: ntdll.dll LOAD_DLL right after CREATE_PROCESS, before CREATE_THREADs */
@@ -683,7 +703,7 @@ bool attach_events(void)
         m.op = DBGM_EVENT; m.tid = threads[i].tid; m.code = 2;   /* CREATE_THREAD_DEBUG_EVENT */
         m.a[1] = threads[i].teb; m.a[2] = threads[i].start;
         ok = send_snap(m, -1);
-        if (ok && attach_tids_told.size() < attach_tids_told.capacity()) attach_tids_told.push_back(threads[i].tid);
+        if (ok && told_ok && attach_tids_told.size() < attach_tids_told.capacity()) attach_tids_told.push_back(threads[i].tid);
         sent_any = true;
     }
     for (size_t i = 0; ok && i < mods.size(); i++) {

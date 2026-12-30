@@ -690,6 +690,54 @@ static WINAPI NTSTATUS_S tt_NtPrivilegeCheck(HANDLE token_h, DWORD *set, BOOLEAN
     *result = (BOOLEAN)(need_all ? every : any);
     return 0;
 }
+bool tt_sec::sid_readable_valid(const void *s)
+{
+    if (!s) return false;
+    BYTE hdr[8] = {};
+    if (!tt_peek_copy(hdr, s, sizeof hdr)) return false;
+    if (hdr[0] != 1u || hdr[1] > 15u) return false;
+    const size_t len = 8u + 4u * (size_t)hdr[1];
+    BYTE snap[68] = {};
+    if (!tt_peek_copy(snap, s, len)) return false;
+    if (snap[0] != 1u || snap[1] != hdr[1]) return false;
+    return sid_valid(snap);
+}
+bool tt_sec::acl_readable_ok(const ACL_ *a, ACL_ *hdr)
+{
+    if (hdr) memset(hdr, 0, sizeof *hdr);
+    if (!a) return false;
+    ACL_ h = {};
+    if (!tt_peek_copy(&h, a, sizeof h)) return false;
+    if (hdr) *hdr = h;
+    if (h.AclSize < sizeof h) return false;
+    std::vector<BYTE> snap;
+    if (!tt::try_vec_grow(snap, h.AclSize)) return false;
+    snap.resize(h.AclSize);
+    if (!tt_peek_copy(snap.data(), a, h.AclSize)) return false;
+    memcpy(snap.data(), &h, sizeof h);
+    return acl_ok(reinterpret_cast<const ACL_ *>(snap.data()), h);
+}
+static bool peek_sid_snap_access(const void *sid, sid_buf &out, NTSTATUS *st)
+{
+    if (st) *st = 0;
+    if (!sid) return false;
+    if (st && !tt_probe_read_range(sid, 8, st)) return false;
+    BYTE hdr[8] = {};
+    if (!tt_peek_copy(hdr, sid, sizeof hdr)) {
+        if (st) *st = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    if (hdr[0] != 1u || hdr[1] > 15u) return false;
+    const size_t len = 8u + 4u * (size_t)hdr[1];
+    if (st && !tt_probe_read_range(sid, len, st)) return false;
+    memset(out.b, 0, sizeof out.b);
+    if (!tt_peek_copy(out.b, sid, len)) {
+        if (st) *st = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    if (out.b[0] != 1u || out.b[1] != hdr[1]) return false;
+    return sid_valid(out.b);
+}
 /* AddConditionalAce: a callback ACE with the condition in SDDL form compiled to its binary form;
  * *rlen gets the ACL size it needs when it does not fit */
 static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR type, DWORD mask, void *sid, WCHAR *cnd, DWORD *rlen)
@@ -698,13 +746,15 @@ static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR
     sid_buf sb;
     NTSTATUS st = 0;
     if (!acl || !sid || !cnd || !(type == 9 || type == 0xA || type == 0xD || type == 0xE) || (flags & ~0xDFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!sid_copy(sb, sid, &st)) { tt_set_last_error(st ? 1337 /* ERROR_INVALID_SID: unreadable (sweep164) */ : ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!peek_sid_snap_access(sid, sb, &st)) { tt_set_last_error(st ? 1337 /* ERROR_INVALID_SID: unreadable (sweep164) */ : ERROR_INVALID_PARAMETER); return FALSE; }
     if (rlen && !tt_mem_writable(rlen, sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     size_t clen = 0;
     if (!tt_safe_wcsnlen(cnd, 65536, &clen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (clen >= 65536) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::vector<WCHAR> cb(clen + 1);
-    if (clen) memcpy(cb.data(), cnd, clen * sizeof(WCHAR));
+    std::vector<WCHAR> cb;
+    if (!tt::try_vec_grow(cb, clen + 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    cb.resize(clen + 1);
+    if (clen && !tt_peek_copy(cb.data(), cnd, clen * sizeof(WCHAR))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     cb[clen] = 0;
     char *u = tt_w2u(cb.data(), -1);
     if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -715,18 +765,41 @@ static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR
     ok = ok && p == e;
     free(u);
     if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    ACL_ h;
-    BYTE *end = acl_end(acl, &h);
+    ACL_ h = {};
+    if (!tt_peek_copy(&h, acl, sizeof h) || h.AclSize < sizeof h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<BYTE> asnap;
+    if (!tt::try_vec_grow(asnap, h.AclSize)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    asnap.resize(h.AclSize);
+    if (!tt_peek_copy(asnap.data(), acl, h.AclSize)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memcpy(asnap.data(), &h, sizeof h);
+    BYTE *end = acl_end(reinterpret_cast<ACL_ *>(asnap.data()), h);
     if (!end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(acl, h.AclSize)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (h.AceCount == 0xFFFF) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
     const size_t slen = sid_len(sb.b), l = 8 + slen + bin.size();
-    size_t used = (size_t)(end - (BYTE *)acl);
-    if (l > 0xFFFF || l > (size_t)h.AclSize - used) { if (rlen) *rlen = (DWORD)(used + l); tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
-    if (h.AclRevision < 4) acl->AclRevision = 4;   /* ACL_REVISION_DS required for callback/conditional ACEs */
-    end[0] = type; end[1] = (BYTE)flags; WORD wl = (WORD)l; memcpy(end + 2, &wl, 2); memcpy(end + 4, &mask, 4);
-    memcpy(end + 8, sb.b, slen); memcpy(end + 8 + slen, bin.data(), bin.size());
-    acl->AceCount = (WORD)(h.AceCount + 1u);
+    const size_t used = (size_t)(end - asnap.data());
+    if (l > 0xFFFF || l > (size_t)h.AclSize - used) {
+        if (rlen) {
+            DWORD need = (DWORD)(used + l);
+            if (!tt_poke(rlen, need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        }
+        tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */);
+        return FALSE;
+    }
+    std::vector<BYTE> ace;
+    if (!tt::try_vec_grow(ace, l)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    ace.resize(l);
+    ace[0] = type; ace[1] = (BYTE)flags; WORD wl = (WORD)l;
+    memcpy(ace.data() + 2, &wl, 2); memcpy(ace.data() + 4, &mask, 4);
+    memcpy(ace.data() + 8, sb.b, slen);
+    if (!bin.empty()) memcpy(ace.data() + 8 + slen, bin.data(), bin.size());
+    ACL_ nh = h;
+    if (nh.AclRevision < 4) nh.AclRevision = 4;   /* ACL_REVISION_DS required for callback/conditional ACEs */
+    nh.AceCount = (WORD)(nh.AceCount + 1u);
+    if (!tt_poke_copy((BYTE *)acl + used, ace.data(), l) || !tt_poke_copy(acl, &nh, sizeof nh)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 

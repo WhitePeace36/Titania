@@ -896,24 +896,46 @@ static WINAPI HRESULT dc_SetOutputLinePrefixWide(void *s, const WCHAR *p)
     o->output_prefix = std::move(s8);
     return S_OK;
 }
+static bool dbg_servers_can_insert_locked(const std::unordered_map<std::string, DbgServerEntry> &m, size_t key_len)
+{
+    size_t need = sizeof(std::pair<const std::string, DbgServerEntry>) + 2u * sizeof(void *) + 64u;
+    size_t key_bytes = 0;
+    if (__builtin_add_overflow(key_len, (size_t)1u, &key_bytes) ||
+        __builtin_add_overflow(need, key_bytes, &need))
+        return false;
+    size_t sz = m.size(), bc = m.bucket_count(), next_sz = 0;
+    if (__builtin_add_overflow(sz, (size_t)1u, &next_sz)) return false;
+    if (next_sz >= bc) {
+        size_t base_bc = bc > 16u ? bc : 16u, next_bc = 0, bkt_bytes = 0;
+        if (__builtin_mul_overflow(base_bc, (size_t)3u, &next_bc) ||
+            __builtin_mul_overflow(next_bc, sizeof(void *), &bkt_bytes) ||
+            __builtin_add_overflow(need, bkt_bytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 static HRESULT dc_start_server_impl(void *s, const std::string &raw)
 {
     if (raw.empty()) return E_INVALIDARG;
     std::string key = norm_server_key(raw);
+    std::string key_copy;
+    if (!tt::try_str_reserve(key_copy, key.size())) return E_OUTOFMEMORY;
+    key_copy.assign(key);
     DebugClientObj *o = from_client(s);
-    DWORD pid = 0;
     {
         tt::ScopedLock l(o->lock);
-        pid = o->attached ? o->proc_id : 0;
-        if (!o->server_key.empty()) {
-            tt::ScopedLock sl(g_srv_lock);
-            dbg_servers().erase(o->server_key);
-        }
-        o->server_key = key;
-    }
-    {
+        DWORD pid = o->attached ? o->proc_id : 0;
         tt::ScopedLock sl(g_srv_lock);
-        dbg_servers()[key] = { pid };
+        auto &m = dbg_servers();
+        auto it = m.find(key);
+        if (it == m.end() && !dbg_servers_can_insert_locked(m, key_copy.size()))
+            return E_OUTOFMEMORY;
+        if (!o->server_key.empty() && o->server_key != key)
+            m.erase(o->server_key);
+        if (it != m.end()) it->second = { pid };
+        else m.emplace(std::move(key_copy), DbgServerEntry{ pid });
+        o->server_key = std::move(key);
     }
     return S_OK;
 }
@@ -2025,8 +2047,9 @@ static void sync_sym_path_to_dbghelp(DebugClientObj *o)
     {
         tt::ScopedLock l(o->lock);
         if (!o->sym_inited || !o->proc_handle) return;
+        if (!tt::try_str_reserve(sp, o->sym_path.size())) return;
         h = o->proc_handle;
-        sp = o->sym_path;
+        sp.assign(o->sym_path);
     }
     typedef BOOL (WINAPI *ssp_t)(HANDLE, const char *);
     if (auto fn = (ssp_t)tt_builtin_lookup("dbghelp", "SymSetSearchPath")) fn(h, sp.c_str());
@@ -2054,14 +2077,67 @@ static WINAPI HRESULT sym_Reload(void *s, const char *mod)
 }
 static WINAPI HRESULT sym_ReloadWide(void *s, const WCHAR *mod) { (void)mod; return sym_Reload(s, nullptr); }
 
+static HRESULT copy_path_locked(std::string &dst, const std::string &src)
+{
+    if (!tt::try_str_reserve(dst, src.size())) return E_OUTOFMEMORY;
+    dst.assign(src);
+    return S_OK;
+}
+static HRESULT append_path_locked(std::string &dst, const std::string &add)
+{
+    if (add.empty()) return S_OK;
+    size_t sep = dst.empty() ? 0u : 1u, need = 0;
+    if (__builtin_add_overflow(dst.size(), sep, &need) ||
+        __builtin_add_overflow(need, add.size(), &need) ||
+        !tt::try_str_reserve(dst, need))
+        return E_OUTOFMEMORY;
+    if (sep) dst.push_back(';');
+    dst.append(add);
+    return S_OK;
+}
+static HRESULT peek_ansi_path(const char *p, bool allow_null, std::string &out)
+{
+    out.clear();
+    if (!p) return allow_null ? S_OK : E_INVALIDARG;
+    size_t n = 0;
+    if (!tt_safe_strnlen(p, 1, 32768, &n)) return E_INVALIDARG;
+    if (!n) return S_OK;
+    if (!tt::try_str_reserve(out, n)) return E_OUTOFMEMORY;
+    out.resize(n);
+    if (!tt_peek_copy(&out[0], p, n)) return E_INVALIDARG;
+    return S_OK;
+}
+static HRESULT peek_wide_path(const WCHAR *p, bool allow_null, std::string &out)
+{
+    out.clear();
+    if (!p) return allow_null ? S_OK : E_INVALIDARG;
+    size_t wn = 0;
+    if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
+    if (!wn) return S_OK;
+    std::vector<WCHAR> wbuf;
+    if (!tt::try_vec_grow(wbuf, wn)) return E_OUTOFMEMORY;
+    wbuf.resize(wn);
+    if (!tt_peek_copy(wbuf.data(), p, wn * sizeof(WCHAR))) return E_INVALIDARG;
+    char *u8 = tt_w2u(wbuf.data(), (int)wn);
+    if (!u8) return E_OUTOFMEMORY;
+    size_t ulen = strlen(u8);
+    if (!tt::try_str_reserve(out, ulen)) { free(u8); return E_OUTOFMEMORY; }
+    out.assign(u8, ulen);
+    free(u8);
+    return S_OK;
+}
+
 static WINAPI HRESULT sym_GetSymbolPath(void *s, char *buf, ULONG sz, ULONG *need)
-{ std::string p; { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); p = o->sym_path; } return copy_ansi_out(p, buf, sz, need); }
+{
+    std::string p;
+    { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); HRESULT hr = copy_path_locked(p, o->sym_path); if (hr < 0) return hr; }
+    return copy_ansi_out(p, buf, sz, need);
+}
 static WINAPI HRESULT sym_SetSymbolPath(void *s, const char *p)
 {
-    size_t n = 0;
-    if (p && !tt_safe_strnlen(p, 1, 32768, &n)) return E_INVALIDARG;
-    std::string tmp(n, '\0');
-    if (n && !tt_peek_copy(&tmp[0], p, n)) return E_INVALIDARG;
+    std::string tmp;
+    HRESULT hr = peek_ansi_path(p, true, tmp);
+    if (hr < 0) return hr;
     DebugClientObj *o = from_symbols(s);
     { tt::ScopedLock l(o->lock); o->sym_path = std::move(tmp); }
     sync_sym_path_to_dbghelp(o);
@@ -2069,142 +2145,128 @@ static WINAPI HRESULT sym_SetSymbolPath(void *s, const char *p)
 }
 static WINAPI HRESULT sym_AppendSymbolPath(void *s, const char *p)
 {
-    size_t n = 0;
-    if (!tt_safe_strnlen(p, 1, 32768, &n)) return E_INVALIDARG;
-    std::string tmp(n, '\0');
-    if (n && !tt_peek_copy(&tmp[0], p, n)) return E_INVALIDARG;
+    std::string tmp;
+    HRESULT hr = peek_ansi_path(p, false, tmp);
+    if (hr < 0) return hr;
     DebugClientObj *o = from_symbols(s);
     {
         tt::ScopedLock l(o->lock);
-        if (!o->sym_path.empty() && !tmp.empty()) o->sym_path.push_back(';');
-        o->sym_path.append(tmp);
+        hr = append_path_locked(o->sym_path, tmp);
     }
+    if (hr < 0) return hr;
     sync_sym_path_to_dbghelp(o);
     return S_OK;
 }
 static WINAPI HRESULT sym_GetImagePath(void *s, char *buf, ULONG sz, ULONG *need)
-{ std::string p; { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); p = o->img_path; } return copy_ansi_out(p, buf, sz, need); }
+{
+    std::string p;
+    { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); HRESULT hr = copy_path_locked(p, o->img_path); if (hr < 0) return hr; }
+    return copy_ansi_out(p, buf, sz, need);
+}
 static WINAPI HRESULT sym_SetImagePath(void *s, const char *p)
 {
-    size_t n = 0;
-    if (p && !tt_safe_strnlen(p, 1, 32768, &n)) return E_INVALIDARG;
-    std::string tmp(n, '\0');
-    if (n && !tt_peek_copy(&tmp[0], p, n)) return E_INVALIDARG;
+    std::string tmp;
+    HRESULT hr = peek_ansi_path(p, true, tmp);
+    if (hr < 0) return hr;
     DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); o->img_path = std::move(tmp); return S_OK;
 }
 static WINAPI HRESULT sym_AppendImagePath(void *s, const char *p)
 {
-    size_t n = 0;
-    if (!tt_safe_strnlen(p, 1, 32768, &n)) return E_INVALIDARG;
-    std::string tmp(n, '\0');
-    if (n && !tt_peek_copy(&tmp[0], p, n)) return E_INVALIDARG;
+    std::string tmp;
+    HRESULT hr = peek_ansi_path(p, false, tmp);
+    if (hr < 0) return hr;
     DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock);
-    if (!o->img_path.empty() && !tmp.empty()) o->img_path.push_back(';');
-    o->img_path.append(tmp);
-    return S_OK;
+    return append_path_locked(o->img_path, tmp);
 }
 static WINAPI HRESULT sym_GetSymbolPathWide(void *s, WCHAR *buf, ULONG sz, ULONG *need)
-{ std::string p; { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); p = o->sym_path; } return copy_wide_out(p, buf, sz, need); }
+{
+    std::string p;
+    { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); HRESULT hr = copy_path_locked(p, o->sym_path); if (hr < 0) return hr; }
+    return copy_wide_out(p, buf, sz, need);
+}
 static WINAPI HRESULT sym_SetSymbolPathWide(void *s, const WCHAR *p)
 {
     std::string s8;
-    if (p) {
-        size_t wn = 0;
-        if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
-        char *u8 = tt_w2u(p, (int)wn);
-        if (!u8) return E_OUTOFMEMORY;
-        s8 = u8; free(u8);
-    }
+    HRESULT hr = peek_wide_path(p, true, s8);
+    if (hr < 0) return hr;
     DebugClientObj *o = from_symbols(s); { tt::ScopedLock l(o->lock); o->sym_path = std::move(s8); } sync_sym_path_to_dbghelp(o); return S_OK;
 }
 static WINAPI HRESULT sym_AppendSymbolPathWide(void *s, const WCHAR *p)
 {
-    size_t wn = 0;
-    if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
-    char *u8 = tt_w2u(p, (int)wn);
-    if (!u8) return E_OUTOFMEMORY;
-    std::string add(u8); free(u8);
+    std::string add;
+    HRESULT hr = peek_wide_path(p, false, add);
+    if (hr < 0) return hr;
     DebugClientObj *o = from_symbols(s);
     {
         tt::ScopedLock l(o->lock);
-        if (!o->sym_path.empty() && !add.empty()) o->sym_path.push_back(';');
-        o->sym_path.append(add);
+        hr = append_path_locked(o->sym_path, add);
     }
+    if (hr < 0) return hr;
     sync_sym_path_to_dbghelp(o);
     return S_OK;
 }
 static WINAPI HRESULT sym_GetImagePathWide(void *s, WCHAR *buf, ULONG sz, ULONG *need)
-{ std::string p; { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); p = o->img_path; } return copy_wide_out(p, buf, sz, need); }
+{
+    std::string p;
+    { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); HRESULT hr = copy_path_locked(p, o->img_path); if (hr < 0) return hr; }
+    return copy_wide_out(p, buf, sz, need);
+}
 static WINAPI HRESULT sym_SetImagePathWide(void *s, const WCHAR *p)
 {
     std::string s8;
-    if (p) {
-        size_t wn = 0;
-        if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
-        char *u8 = tt_w2u(p, (int)wn);
-        if (!u8) return E_OUTOFMEMORY;
-        s8 = u8; free(u8);
-    }
+    HRESULT hr = peek_wide_path(p, true, s8);
+    if (hr < 0) return hr;
     DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); o->img_path = std::move(s8); return S_OK;
 }
 static WINAPI HRESULT sym_AppendImagePathWide(void *s, const WCHAR *p)
 {
-    size_t wn = 0;
-    if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
-    char *u8 = tt_w2u(p, (int)wn);
-    if (!u8) return E_OUTOFMEMORY;
-    std::string add(u8); free(u8);
+    std::string add;
+    HRESULT hr = peek_wide_path(p, false, add);
+    if (hr < 0) return hr;
     DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock);
-    if (!o->img_path.empty() && !add.empty()) o->img_path.push_back(';');
-    o->img_path.append(add);
-    return S_OK;
+    return append_path_locked(o->img_path, add);
 }
 static WINAPI HRESULT sym_GetSourcePath(void *s, char *buf, ULONG sz, ULONG *need)
-{ std::string p; { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); p = o->src_path; } return copy_ansi_out(p, buf, sz, need); }
+{
+    std::string p;
+    { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); HRESULT hr = copy_path_locked(p, o->src_path); if (hr < 0) return hr; }
+    return copy_ansi_out(p, buf, sz, need);
+}
 static WINAPI HRESULT sym_SetSourcePath(void *s, const char *p)
 {
-    size_t n = 0;
-    if (p && !tt_safe_strnlen(p, 1, 32768, &n)) return E_INVALIDARG;
-    std::string tmp(n, '\0');
-    if (n && !tt_peek_copy(&tmp[0], p, n)) return E_INVALIDARG;
+    std::string tmp;
+    HRESULT hr = peek_ansi_path(p, true, tmp);
+    if (hr < 0) return hr;
     DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); o->src_path = std::move(tmp); return S_OK;
 }
 static WINAPI HRESULT sym_AppendSourcePath(void *s, const char *p)
 {
-    size_t n = 0;
-    if (!tt_safe_strnlen(p, 1, 32768, &n)) return E_INVALIDARG;
-    std::string tmp(n, '\0');
-    if (n && !tt_peek_copy(&tmp[0], p, n)) return E_INVALIDARG;
+    std::string tmp;
+    HRESULT hr = peek_ansi_path(p, false, tmp);
+    if (hr < 0) return hr;
     DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock);
-    if (!o->src_path.empty() && !tmp.empty()) o->src_path.push_back(';');
-    o->src_path.append(tmp);
-    return S_OK;
+    return append_path_locked(o->src_path, tmp);
 }
 static WINAPI HRESULT sym_GetSourcePathWide(void *s, WCHAR *buf, ULONG sz, ULONG *need)
-{ std::string p; { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); p = o->src_path; } return copy_wide_out(p, buf, sz, need); }
+{
+    std::string p;
+    { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); HRESULT hr = copy_path_locked(p, o->src_path); if (hr < 0) return hr; }
+    return copy_wide_out(p, buf, sz, need);
+}
 static WINAPI HRESULT sym_SetSourcePathWide(void *s, const WCHAR *p)
 {
     std::string s8;
-    if (p) {
-        size_t wn = 0;
-        if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
-        char *u8 = tt_w2u(p, (int)wn);
-        if (!u8) return E_OUTOFMEMORY;
-        s8 = u8; free(u8);
-    }
+    HRESULT hr = peek_wide_path(p, true, s8);
+    if (hr < 0) return hr;
     DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); o->src_path = std::move(s8); return S_OK;
 }
 static WINAPI HRESULT sym_AppendSourcePathWide(void *s, const WCHAR *p)
 {
-    size_t wn = 0;
-    if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
-    char *u8 = tt_w2u(p, (int)wn);
-    if (!u8) return E_OUTOFMEMORY;
-    std::string add(u8); free(u8);
+    std::string add;
+    HRESULT hr = peek_wide_path(p, false, add);
+    if (hr < 0) return hr;
     DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock);
-    if (!o->src_path.empty() && !add.empty()) o->src_path.push_back(';');
-    o->src_path.append(add);
-    return S_OK;
+    return append_path_locked(o->src_path, add);
 }
 static WINAPI HRESULT sym_GetModuleVersionInformationWide(void *s, ULONG index, uint64_t base, const WCHAR *item, void *buf, ULONG buf_sz, ULONG *ver_sz)
 {

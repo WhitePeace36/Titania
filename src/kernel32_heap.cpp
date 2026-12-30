@@ -296,7 +296,7 @@ static void xh_drain_retired_pins()
     if (__builtin_expect(!__atomic_load_n(&xh_pins_retired, __ATOMIC_ACQUIRE), 1)) return;
     xh_commit_pin *list = NULL;
     {
-        tt::PlainLock lk(xh_pin_lock);
+        tt::ScopedLock lk(xh_pin_lock);
         list = xh_pins_retired;
         __atomic_store_n(&xh_pins_retired, (xh_commit_pin *)NULL, __ATOMIC_RELEASE);
     }
@@ -1110,7 +1110,7 @@ retry:
             {
                 tt::UnwindUndo undo(nullptr, xh_commit_undo, true);
                 {
-                    tt::PlainLock plk(xh_pin_lock);
+                    tt::ScopedLock plk(xh_pin_lock);
                     pin->h = h;
                     pin->tid = pthread_self();
                     pin->next = xh_pins_head;
@@ -1125,7 +1125,7 @@ retry:
                 undo.back();
                 tt_nosuspend_enter();
                 {
-                    tt::PlainLock plk(xh_pin_lock);
+                    tt::ScopedLock plk(xh_pin_lock);
                     undo.end();
                     for (xh_commit_pin **pp = &xh_pins_head; *pp; pp = &(*pp)->next) {
                         if (*pp == pin) { *pp = pin->next; break; }

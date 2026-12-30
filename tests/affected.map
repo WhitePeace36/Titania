@@ -22969,3 +22969,15 @@ src/unixlib.cpp                       ^test_p0_bodycam_eac_p10_1440\b
 Makefile                              ^test_p0_bodycam_eac_p10_1440\b
 tests/anticheat_unix.c                ^test_p0_bodycam_eac_p10_1440\b
 tests/test_p0_bodycam_eac_p10_1440.c  ^test_p0_bodycam_eac_p10_1440\b
+# test_h47_p1_av_rem_sec7_1440: H46-SEC-07 + H47-AV-03/04/05/07 + H46-UNW-10
+src/security_internal.h               ^test_h47_p1_av_rem_sec7_1440\b
+src/security_access.cpp               ^test_h47_p1_av_rem_sec7_1440\b
+src/advapi32_ext.cpp                  ^test_h47_p1_av_rem_sec7_1440\b
+src/httpapi.cpp                       ^test_h47_p1_av_rem_sec7_1440\b
+src/d2d1_effect.cpp                   ^test_h47_p1_av_rem_sec7_1440\b
+src/debugapi.cpp                      ^test_h47_p1_av_rem_sec7_1440\b
+src/rtworkq.cpp                       ^test_h47_p1_av_rem_sec7_1440\b
+src/kernel32_heap.cpp                 ^test_h47_p1_av_rem_sec7_1440\b
+src/netprofm.cpp                      ^test_h47_p1_av_rem_sec7_1440\b
+src/dbgeng.cpp                        ^test_h47_p1_av_rem_sec7_1440\b
+tests/test_h47_p1_av_rem_sec7_1440.c  ^test_h47_p1_av_rem_sec7_1440\b

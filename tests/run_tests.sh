@@ -9830,6 +9830,7 @@ finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_P0_BODYCAM_EAC_P10_1440 OK")
 '
+run "test_h47_p1_av_rem_sec7_1440 (H46-SEC-07 SID/ACL/SD snapshots, H47-AV-03 httpapi/d2d1_effect, H47-AV-04 debugapi, H47-AV-05/H46-UNW-10 rtworkq/heap, H47-AV-07 netprofm/dbgeng)" "TEST_H47_P1_AV_REM_SEC7_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h47_p1_av_rem_sec7_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -304,18 +304,8 @@ bool sid_eq(const void *a, const void *b);
 DWORD sid_len(const void *s);
 char *sid_string(const void *s);
 bool sid_valid(const void *s);
-static inline bool sid_readable_valid(const void *s)
-{
-    return s && tt_mem_readable(s, 8) && sid_valid(s) && tt_mem_readable(s, sid_len(s));
-}
-static inline bool acl_readable_ok(const ACL_ *a, ACL_ *hdr = nullptr)   /* hdr: the header it was checked with */
-{
-    ACL_ h;
-    if (!a || !tt_mem_readable(a, sizeof h)) return false;
-    tt_read_once(h, a);
-    if (hdr) *hdr = h;
-    return h.AclSize >= sizeof h && tt_mem_readable(a, h.AclSize) && acl_ok(a, h);
-}
+bool sid_readable_valid(const void *s);
+bool acl_readable_ok(const ACL_ *a, ACL_ *hdr = nullptr);   /* hdr: the header it was checked with */
 /* A second thread of the program can change a SID, ACL or descriptor between a check and its use, so each length is
  * read once: check, use and store these copies, never the original. False: not readable (*st says why) or not valid
  * (*st 0). Without st they take Titania's own memory too, which on i386 can lie above the program's addresses. */

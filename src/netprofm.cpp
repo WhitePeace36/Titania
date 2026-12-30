@@ -495,12 +495,16 @@ void deliver(void *arg)
 void on_change(void *)
 {
     std::vector<tt_netlist_if> now = tt_netlist_connected();
+    std::vector<tt_netlist_if> next_last;
+    if (!tt::try_vec_grow(next_last, now.size())) return;
+    next_last = now;
     std::vector<event> ev[EV_KINDS];
     std::vector<sink> s;
     {
         tt::ScopedLock l(ev_lock);
         std::vector<tt_netlist_if> before;
-        before.swap(last); last = now;
+        before.swap(last);
+        last.swap(next_last);
         auto find = [](const std::vector<tt_netlist_if> &v, unsigned idx) -> const tt_netlist_if * { for (const tt_netlist_if &i : v) if (i.index == idx) return &i; return nullptr; };
         unsigned t0 = total(before), t1 = total(now);
         if (t0 != t1 && tt::try_vec_grow(ev[EV_LIST], ev[EV_LIST].size() + 1)) ev[EV_LIST].push_back({ 0, {}, (int)t1 });
@@ -524,8 +528,9 @@ void on_change(void *)
             if (!ev[k.kind].empty() && tt::try_vec_grow(s, s.size() + 1)) { s.push_back(k); k.box->pin(); }
     }
     for (const sink &k : s) {
-        delivery *d = new (std::nothrow) delivery{ k.box, k.cookie, k.kind, k.apt, ev[k.kind] };
-        if (!d) { k.box->unpin(); continue; }
+        delivery *d = new (std::nothrow) delivery{ k.box, k.cookie, k.kind, k.apt, {} };
+        if (!d || !tt::try_vec_grow(d->ev, ev[k.kind].size())) { delete d; k.box->unpin(); continue; }
+        d->ev = ev[k.kind];
         if (k.apt <= 0) { deliver(d); continue; }   /* the MTA or no COM: this worker thread, as Windows' */
         if (orpc::apartment_run_async(k.apt, deliver, d)) continue;
         /* the apartment ended without Unadvise: drop the sink */

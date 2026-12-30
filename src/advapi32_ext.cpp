@@ -1514,12 +1514,71 @@ static WINAPI DWORD tt_LookupSecurityDescriptorPartsA(TRUSTEE_A_E **owner, TRUST
     return lookup_sd_parts_impl(owner, group, acnt, alist, scnt, slist, sd);
 }
 
+[[gnu::noinline]] static bool poke_ptr_ext(void *dst, void *val) { return tt_poke_copy(dst, &val, sizeof val); }
+
+static bool peek_sd_snap_ext(const SD_ *sd, sd_snap &v)
+{
+    v.err = 0; v.bad = nullptr; v.used = 0;
+    for (int i = 0; i < 4; i++) v.part[i] = nullptr;
+    if (!sd) return false;
+    DWORD h = 0;
+    if (!tt_peek_copy(&h, sd, sizeof h)) return false;
+    v.rev = (BYTE)h; v.sbz1 = (BYTE)(h >> 8); v.ctrl = (WORD)(h >> 16);
+    if (v.rev != 1u) return false;
+    const bool rel = (v.ctrl & 0x8000u) != 0;
+    const BYTE *src[4] = {};
+    if (rel) {
+        DWORD off[4] = {};
+        if (!tt_peek_copy(off, (const BYTE *)sd + 4, sizeof off)) return false;
+        for (int i = 0; i < 4; i++) {
+            if (off[i] && ((off[i] & 3u) || off[i] < 20u)) return false;
+            src[i] = off[i] ? (const BYTE *)((uintptr_t)sd + off[i]) : nullptr;
+            if (src[i] && src[i] < (const BYTE *)sd) return false;
+        }
+    } else {
+        if (!tt_peek_copy(src, (const BYTE *)sd + offsetof(SD_, Owner), sizeof src)) return false;
+    }
+    if (!(v.ctrl & 0x10u)) src[2] = nullptr;
+    if (!(v.ctrl & 0x04u)) src[3] = nullptr;
+    BYTE head[4][8] = {};
+    size_t len[4] = {}, total = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!src[i]) continue;
+        if (!tt_peek_copy(head[i], src[i], 8)) return false;
+        if (i < 2) {
+            if (head[i][0] != 1u || head[i][1] > 15u) return false;
+            len[i] = 8u + 4u * (size_t)head[i][1];
+        } else {
+            len[i] = tt_rd16_le(head[i] + 2);
+            if (len[i] < 8u) return false;
+        }
+        size_t padded = (len[i] + 3u) & ~(size_t)3u;
+        if (!tt::checked_add(total, padded, &total)) return false;
+    }
+    v.used = total;
+    BYTE *at = v.small;
+    if (total > sizeof v.small) {
+        if (!tt::try_vec_grow(v.big, total)) { v.err = ERR_NOT_ENOUGH_MEMORY_; return false; }
+        v.big.resize(total);
+        at = v.big.data();
+    }
+    for (int i = 0; i < 4; i++) {
+        if (!len[i]) continue;
+        if (!tt_peek_copy(at, src[i], len[i])) return false;
+        memcpy(at, head[i], 8);
+        if (i >= 2 && !acl_ok(reinterpret_cast<const ACL_ *>(at))) return false;
+        v.part[i] = at;
+        at += (len[i] + 3u) & ~(size_t)3u;
+    }
+    return true;
+}
+
 template <class C, class T> static DWORD fill_sec_info_ex(SD_ *sd, DWORD info,
                                                           ACTRL_ALIST_<C, T> **acc_out, ACTRL_ALIST_<C, T> **aud_out,
                                                           C **owner_out, C **group_out)
 {
-    sd_view v{};
-    if (!view_sd(sd, (size_t)-1, v)) return ERROR_INVALID_SECURITY_DESCR;
+    sd_snap v{};
+    if (!peek_sd_snap_ext(sd, v)) return v.err ? v.err : ERROR_INVALID_SECURITY_DESCR;
     /* Probe all caller output pointers before allocating anything. */
     if ((owner_out && !tt_mem_writable(owner_out, sizeof(void *))) ||
         (group_out && !tt_mem_writable(group_out, sizeof(void *))) ||
@@ -1547,21 +1606,27 @@ template <class C, class T> static DWORD fill_sec_info_ex(SD_ *sd, DWORD info,
         au = tt_acl_to_actrl_alist<ACTRL_ALIST_<C, T>>(v.part[2], v.ctrl, true);
         if (!au) oom = true;
     }
-    if (oom) {
+    auto free_all = [&]() {
         if (ow) tt_heap_free(ow);
         if (gr) tt_heap_free(gr);
         if (ac) tt_heap_free(ac);
         if (au) tt_heap_free(au);
-        if (owner_out) *owner_out = nullptr;
-        if (group_out) *group_out = nullptr;
-        if (acc_out) *acc_out = nullptr;
-        if (aud_out) *aud_out = nullptr;
+        if (owner_out) (void)poke_ptr_ext(owner_out, nullptr);
+        if (group_out) (void)poke_ptr_ext(group_out, nullptr);
+        if (acc_out) (void)poke_ptr_ext(acc_out, nullptr);
+        if (aud_out) (void)poke_ptr_ext(aud_out, nullptr);
+    };
+    if (oom) {
+        free_all();
         return ERR_NOT_ENOUGH_MEMORY_;
     }
-    if (owner_out) *owner_out = ow;
-    if (group_out) *group_out = gr;
-    if (acc_out) *acc_out = ac;
-    if (aud_out) *aud_out = au;
+    if ((owner_out && !poke_ptr_ext(owner_out, ow)) ||
+        (group_out && !poke_ptr_ext(group_out, gr)) ||
+        (acc_out && !poke_ptr_ext(acc_out, ac)) ||
+        (aud_out && !poke_ptr_ext(aud_out, au))) {
+        free_all();
+        return ERR_NOACCESS_;
+    }
     return ERR_SUCCESS_;
 }
 
@@ -1688,17 +1753,29 @@ static std::vector<BYTE> strip_inherited_aces_acl(const ACL_ *acl)
     std::vector<BYTE> kept;
     WORD cnt = 0;
     BYTE rev = 2;
-    if (acl && acl_ok(acl)) {
-        rev = acl->AclRevision;
-        const BYTE *p = (const BYTE *)acl + sizeof(ACL_);
-        for (WORD i = 0; i < acl->AceCount; i++) {
-            WORD sz = 0;
-            memcpy(&sz, p + 2, 2);
-            if (!(p[1] & 0x10u /* INHERITED_ACE */)) {
-                kept.insert(kept.end(), p, p + sz);
-                cnt++;
+    ACL_ h{};
+    if (acl && tt_peek_copy(&h, acl, sizeof h) && h.AclSize >= sizeof h) {
+        std::vector<BYTE> snap;
+        if (tt::try_vec_grow(snap, h.AclSize)) {
+            snap.resize(h.AclSize);
+            if (tt_peek_copy(snap.data(), acl, h.AclSize)) {
+                memcpy(snap.data(), &h, sizeof h);
+                const ACL_ *sacl = reinterpret_cast<const ACL_ *>(snap.data());
+                if (acl_ok(sacl, h)) {
+                    rev = h.AclRevision;
+                    const BYTE *p = snap.data() + sizeof(ACL_);
+                    for (WORD i = 0; i < h.AceCount; i++) {
+                        WORD sz = 0;
+                        memcpy(&sz, p + 2, 2);
+                        if (!(p[1] & 0x10u /* INHERITED_ACE */)) {
+                            if (!tt::try_vec_grow(kept, kept.size() + sz)) break;
+                            kept.insert(kept.end(), p, p + sz);
+                            cnt++;
+                        }
+                        p += sz;
+                    }
+                }
             }
-            p += sz;
         }
     }
     return make_acl(kept, cnt, rev);
@@ -3110,10 +3187,17 @@ static LONG enumerate_lsa_right_accounts(const std::u16string *filter_right, std
         }
         void *psid = nullptr;
         if (s2s((const WCHAR *)sub.c_str(), &psid) && psid) {
-            if (sid_valid(psid)) {
+            BYTE sh[8] = {};
+            if (tt_peek_copy(sh, psid, sizeof sh) && sh[0] == 1u && sh[1] <= 15u) {
+                const size_t slen = 8u + 4u * (size_t)sh[1];
                 sid_buf sb{};
-                memcpy(sb.b, psid, sid_len(psid));
-                out.push_back(sb);
+                if (tt_peek_copy(sb.b, psid, slen) && sb.b[0] == 1u && sb.b[1] == sh[1] && sid_valid(sb.b)) {
+                    if (!tt::try_vec_grow(out, out.size() + 1)) {
+                        tt_heap_free(psid);
+                        return ST_NO_MEMORY_;
+                    }
+                    out.push_back(sb);
+                }
             }
             tt_heap_free(psid);
         }

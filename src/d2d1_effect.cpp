@@ -736,10 +736,13 @@ static HRESULT qi_guest_local(tt::IUnknown *u, const GUID &iid, void **out)
 }
 HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
 {
-    if (!v || (n && !tt_mem_readable(v, n))) return E_INVALIDARG;
+    if (!v) return E_INVALIDARG;
     SelfPin self_pin(static_cast<ID2D1Effect *>(this));
     tt::TryBuf vcopy;
-    if (n && !vcopy.append(v, n)) return E_OUTOFMEMORY;
+    if (n) {
+        if (!vcopy.resize(n)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(vcopy.data(), v, n)) return E_INVALIDARG;
+    }
     tt::IUnknown *unk_in = nullptr;
     {
         FLock l(dev->factory);
@@ -2326,18 +2329,16 @@ public:
     HRESULT WINAPI CreateVertexBuffer(const void *props_raw, const GUID *resource_id, const void *custom_props, tt::IUnknown **out) override
     {
         (void)custom_props;
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
-        if (!props_raw || !tt_mem_readable(props_raw, sizeof(D2D1_VERTEX_BUFFER_PROPS_))) return E_INVALIDARG;
+        if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
+        if (!props_raw) return E_INVALIDARG;
         D2D1_VERTEX_BUFFER_PROPS_ props{};
-        memcpy(&props, props_raw, sizeof(props));
+        if (!tt_probe_peek_copy(&props, props_raw, sizeof(props))) return E_INVALIDARG;
         if (!props.byteWidth) return E_INVALIDARG;
         GUID id{};
         bool has_id = false;
         auto &vb_list = vb_cache_ ? vb_cache_->buffers : dev_->vertex_buffers;
         if (resource_id) {
-            if (!tt_mem_readable(resource_id, sizeof(GUID))) return E_INVALIDARG;
-            id = *resource_id;
+            if (!tt_probe_peek_copy(&id, resource_id, sizeof(GUID))) return E_INVALIDARG;
             has_id = true;
             tt::IUnknown *found = nullptr;
             {
@@ -2345,7 +2346,10 @@ public:
                 auto it = vb_list.find(id);
                 if (it != vb_list.end()) { found = it->second; found->AddRef(); }
             }
-            if (found) { *out = found; return S_OK; }
+            if (found) {
+                if (!tt_probe_poke_copy(out, &found, sizeof found)) { found->Release(); return E_INVALIDARG; }
+                return S_OK;
+            }
         }
         if (props.data && !tt_mem_readable(props.data, props.byteWidth)) return E_INVALIDARG;
         BYTE *buf = static_cast<BYTE *>(tt_heap_alloc(props.byteWidth, props.data == nullptr));
@@ -2358,19 +2362,44 @@ public:
         if (!vb) { tt_heap_free(buf); return E_OUTOFMEMORY; }
         if (has_id) {
             tt::IUnknown *existing = nullptr;
+            bool oom = false;
             {
                 FLock l(dev_->factory);
-                auto [it, inserted] = vb_list.emplace(id, vb);
-                if (inserted) vb->AddRef();
-                else { existing = it->second; existing->AddRef(); }
+                auto it = vb_list.find(id);
+                if (it != vb_list.end()) {
+                    existing = it->second;
+                    existing->AddRef();
+                } else {
+                    size_t need = sizeof(std::pair<const GUID, tt::IUnknown *>) + 2u * sizeof(void *) + 64u;
+                    size_t sz = vb_list.size(), bc = vb_list.bucket_count(), next_sz = 0;
+                    if (__builtin_add_overflow(sz, (size_t)1, &next_sz)) {
+                        oom = true;
+                    } else if (next_sz >= bc) {
+                        size_t base_bc = bc > 16u ? bc : 16u, next_bc = 0, bkt_bytes = 0;
+                        if (__builtin_mul_overflow(base_bc, (size_t)3u, &next_bc) ||
+                            __builtin_mul_overflow(next_bc, sizeof(void *), &bkt_bytes) ||
+                            __builtin_add_overflow(need, bkt_bytes, &need))
+                            oom = true;
+                    }
+                    if (!oom && !tt::try_alloc_probe(need)) oom = true;
+                    if (!oom) {
+                        vb_list.emplace(id, vb);
+                        vb->AddRef();
+                    }
+                }
+            }
+            if (oom) {
+                vb->Release();
+                return E_OUTOFMEMORY;
             }
             if (existing) {
                 vb->Release();
-                *out = existing;
+                if (!tt_probe_poke_copy(out, &existing, sizeof existing)) { existing->Release(); return E_INVALIDARG; }
                 return S_OK;
             }
         }
-        *out = vb;
+        tt::IUnknown *vb_out = static_cast<tt::IUnknown *>(vb);
+        if (!tt_probe_poke_copy(out, &vb_out, sizeof vb_out)) { vb->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI FindVertexBuffer(const GUID *resource_id, tt::IUnknown **out) override
@@ -2585,7 +2614,10 @@ public:
         tt::IUnknown *nu_pre = nullptr;
         {
             tt::TryBuf vcopy;
-            if (n && !vcopy.append(v, n)) return E_OUTOFMEMORY;
+            if (n) {
+                if (!vcopy.resize(n)) return E_OUTOFMEMORY;
+                if (!tt_probe_peek_copy(vcopy.data(), v, n)) return E_INVALIDARG;
+            }
             bool need_str = false;
             {
                 FLock l(dev->factory);

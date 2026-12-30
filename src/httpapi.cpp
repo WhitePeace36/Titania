@@ -4430,6 +4430,19 @@ void close_url_group_locked(HttpUrlGroup *g, std::vector<int> &fds_to_close)
     delete g;
 }
 
+static ULONG trybuf_append_guest(tt::TryBuf &buf, const void *src, size_t len)
+{
+    if (!len) return NO_ERROR;
+    size_t old_sz = buf.size(), need = 0;
+    if (!tt::checked_add(old_sz, len, &need)) return ERR_NOT_ENOUGH_MEMORY;
+    if (!buf.resize(need)) return ERR_NOT_ENOUGH_MEMORY;
+    if (!tt_peek_copy(buf.data() + old_sz, src, len)) {
+        buf.resize(old_sz);
+        return ERR_NOACCESS;
+    }
+    return NO_ERROR;
+}
+
 /* Prepare response entity chunks OUTSIDE g_mu: inline memory chunks via fallible TryBuf,
  * file-handle chunks streamed in 64 KiB increments via a dup'd fd (no 128 MiB cap or full-file RAM slurp). */
 ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std::deque<TxSegment> &out_segs, uint64_t &out_total)
@@ -4450,15 +4463,14 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
             if (!tt::checked_add(out_total, (uint64_t)ch.FromMemory.BufferLength, &out_total))
                 return ERR_NOT_ENOUGH_MEMORY;
             if (ch.FromMemory.BufferLength > 0) {
-                if (!tt_mem_readable(ch.FromMemory.pBuffer, ch.FromMemory.BufferLength))
-                    return ERR_NOACCESS;
                 if (!out_segs.empty() && out_segs.back().fd < 0) {
-                    if (!out_segs.back().mem.append(ch.FromMemory.pBuffer, ch.FromMemory.BufferLength))
-                        return ERR_NOT_ENOUGH_MEMORY;
+                    ULONG ae = trybuf_append_guest(out_segs.back().mem, ch.FromMemory.pBuffer, ch.FromMemory.BufferLength);
+                    if (ae != NO_ERROR) return ae;
                 } else {
                     TxSegment seg;
-                    if (!seg.mem.append(ch.FromMemory.pBuffer, ch.FromMemory.BufferLength) ||
-                        !try_deque_probe(out_segs, 1))
+                    ULONG ae = trybuf_append_guest(seg.mem, ch.FromMemory.pBuffer, ch.FromMemory.BufferLength);
+                    if (ae != NO_ERROR) return ae;
+                    if (!try_deque_probe(out_segs, 1))
                         return ERR_NOT_ENOUGH_MEMORY;
                     out_segs.push_back(std::move(seg));
                 }
@@ -4598,10 +4610,8 @@ ULONG gather_data_chunks(USHORT count, const void *chunks_raw, tt::TryBuf &out_b
             if (ch.FromMemory.BufferLength > 0 && !ch.FromMemory.pBuffer)
                 return ERR_INVALID_PARAMETER;
             if (ch.FromMemory.BufferLength > 0) {
-                if (!tt_mem_readable(ch.FromMemory.pBuffer, ch.FromMemory.BufferLength))
-                    return ERR_NOACCESS;
-                if (!out_body.append(ch.FromMemory.pBuffer, ch.FromMemory.BufferLength))
-                    return ERR_NOT_ENOUGH_MEMORY;
+                ULONG ae = trybuf_append_guest(out_body, ch.FromMemory.pBuffer, ch.FromMemory.BufferLength);
+                if (ae != NO_ERROR) return ae;
             }
         } else if (ch.DataChunkType == ChunkFromFileHandle) {
             DWORD hacc = 0;
