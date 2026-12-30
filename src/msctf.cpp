@@ -1058,16 +1058,9 @@ static HRESULT ctf_copy_guest_wstr_n(const WCHAR *src, size_t n, std::u16string 
 
 static HRESULT ctf_copy_guest_wstr_z(const WCHAR *src, std::u16string &out)
 {
-    out.clear();
-    if (!src) return E_INVALIDARG;
-    size_t len = 0;
-    if (!tt_peek_len(src, &len)) return E_INVALIDARG;
-    HRESULT hr = ctf_copy_guest_wstr_n(src, len, out);
-    if (hr >= 0) {
-        size_t nul = out.find(u'\0');
-        if (nul != std::u16string::npos) out.resize(nul);
-    }
-    return hr;
+    tt_probe_str_status st = tt_peek_cstr_u16(src, out, SIZE_MAX, false);
+    if (st == TT_PROBE_STR_OK) return S_OK;
+    return st == TT_PROBE_STR_OOM ? E_OUTOFMEMORY : E_INVALIDARG;
 }
 
 struct SinkEntry {

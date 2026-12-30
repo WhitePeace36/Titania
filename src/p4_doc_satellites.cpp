@@ -43,18 +43,12 @@ using ::tt_read_guest_astr;
 
 static bool tt_read_guest_wstr(const WCHAR *ws, std::u16string &out, UnboundedStr, bool allow_null = true)
 {
-    if (!tt_peek_guest_wstr(ws, out, allow_null)) return false;
-    size_t nul = out.find(u'\0');
-    if (nul != std::u16string::npos) out.resize(nul);
-    return true;
+    return tt_peek_guest_wstr(ws, out, allow_null);
 }
 
 static bool tt_read_guest_astr(const char *s, std::string &out, UnboundedStr, bool allow_null = true)
 {
-    if (!tt_peek_guest_astr(s, out, allow_null)) return false;
-    size_t nul = out.find('\0');
-    if (nul != std::string::npos) out.resize(nul);
-    return true;
+    return tt_peek_guest_astr(s, out, allow_null);
 }
 
 /* AD RMS HRESULTs (msdrmerror.h) */

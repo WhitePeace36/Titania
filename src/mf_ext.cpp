@@ -1758,19 +1758,26 @@ HRESULT dup_string(USHORT base, const void *s, void **out)
 {
     *out = nullptr;
     if (!s) return S_OK;
-    size_t cb = 0;
     if (base == VT_LPWSTR) {
-        size_t max_u = SIZE_MAX / sizeof(WCHAR), wlen = 0;
-        if (!tt_safe_wcsnlen((const WCHAR *)s, max_u, &wlen) || wlen >= max_u) return E_INVALIDARG;
-        cb = (wlen + 1) * sizeof(WCHAR);
-    } else {
-        size_t slen = 0;
-        if (!tt_safe_strnlen(s, 1, SIZE_MAX, &slen) || slen >= SIZE_MAX) return E_INVALIDARG;
-        cb = slen + 1;
+        std::u16string tmp;
+        tt_probe_str_status st = tt_peek_cstr_u16((const WCHAR *)s, tmp, SIZE_MAX / sizeof(WCHAR), false);
+        if (st == TT_PROBE_STR_OOM) return E_OUTOFMEMORY;
+        if (st != TT_PROBE_STR_OK) return E_INVALIDARG;
+        size_t cb = (tmp.size() + 1) * sizeof(WCHAR);
+        void *p = co_alloc(cb);
+        if (!p) return E_OUTOFMEMORY;
+        memcpy(p, tmp.c_str(), cb);
+        *out = p;
+        return S_OK;
     }
+    std::string tmp;
+    tt_probe_str_status st = tt_peek_cstr_u8((const char *)s, tmp, SIZE_MAX, false);
+    if (st == TT_PROBE_STR_OOM) return E_OUTOFMEMORY;
+    if (st != TT_PROBE_STR_OK) return E_INVALIDARG;
+    size_t cb = tmp.size() + 1;
     void *p = co_alloc(cb);
     if (!p) return E_OUTOFMEMORY;
-    memcpy(p, s, cb);
+    memcpy(p, tmp.c_str(), cb);
     *out = p;
     return S_OK;
 }

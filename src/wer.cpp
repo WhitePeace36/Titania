@@ -294,24 +294,11 @@ WerRef<WerReport> lookup_wer_report(HANDLE h)
 bool read_guest_wstr(const WCHAR *s, size_t max_chars, std::u16string &out, bool *exceeded)
 {
     if (exceeded) *exceeded = false;
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
     size_t limit = max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX;
-    if (!tt_safe_wcsnlen(s, limit, &len)) return false;
-    if (len > max_chars) {
-        if (exceeded) *exceeded = true;
-        return false;
-    }
-    if (!tt_peek_guest_wstr(s, out)) return false;
-    size_t nul = out.find(u'\0');
-    if (nul != std::u16string::npos) out.resize(nul);
-    if (out.size() > max_chars) {
-        out.clear();
-        if (exceeded) *exceeded = true;
-        return false;
-    }
-    return true;
+    tt_probe_str_status st = tt_peek_cstr_u16(s, out, limit, false);
+    if (st == TT_PROBE_STR_OK) return true;
+    if (st == TT_PROBE_STR_TOO_LONG && exceeded) *exceeded = true;
+    return false;
 }
 
 LONG hresult_from_win32(LONG err)

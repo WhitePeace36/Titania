@@ -32,7 +32,6 @@
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
-#include "util/peek_len.h"
 #include "util/read_once.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
@@ -368,29 +367,18 @@ unsigned language_tags_n(const WCHAR *locale, size_t len, UINT32 *tags /* [4] */
 #endif
 }
 
-/* Fault-safe, unbounded guest locale probe + HarfBuzz language tag extraction via tt_peek_len/tt_peek_copy.
+/* Fault-safe, unbounded single-pass guest locale probe + HarfBuzz language tag extraction.
  * Returns S_OK on valid/NULL locale, E_INVALIDARG on unreadable guest memory, E_OUTOFMEMORY on OOM. */
 HRESULT peek_locale_tags(const WCHAR *locale, UINT32 *tags /* [4] */, unsigned *out_nl)
 {
     *out_nl = 0;
     if (!locale) return S_OK;
-    size_t len = 0, bytes = 0;
-    if (!tt_peek_len(locale, &len)) return E_INVALIDARG;
-    if (!len) return S_OK;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
-    WCHAR sbuf[128];
-    std::unique_ptr<WCHAR[]> hbuf;
-    WCHAR *dst = sbuf;
-    if (len > 128) {
-        hbuf.reset(new (std::nothrow) WCHAR[len]);
-        if (!hbuf) return E_OUTOFMEMORY;
-        dst = hbuf.get();
-    }
-    if (!tt_peek_copy(dst, locale, bytes)) return E_INVALIDARG;
-    size_t actual = 0;
-    while (actual < len && dst[actual] != 0) actual++;
-    if (!actual) return S_OK;
-    *out_nl = language_tags_n(dst, actual, tags);
+    std::u16string tmp;
+    tt_probe_str_status st = tt_peek_cstr_u16(locale, tmp, SIZE_MAX, false);
+    if (st == TT_PROBE_STR_OOM) return E_OUTOFMEMORY;
+    if (st != TT_PROBE_STR_OK) return E_INVALIDARG;
+    if (tmp.empty()) return S_OK;
+    *out_nl = language_tags_n(reinterpret_cast<const WCHAR *>(tmp.data()), tmp.size(), tags);
     return S_OK;
 }
 

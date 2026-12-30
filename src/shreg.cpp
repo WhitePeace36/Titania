@@ -7,6 +7,7 @@
 #include "nls.h"
 #include "com.h"
 #include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "util/reg_list.h"
 #include "util/sized_read.h"
 #include "util/guid.h"
@@ -138,14 +139,10 @@ USKey *make(const WCHAR *path, void *relative, USKey *rel_k)
 bool read_astr_u16(const char *s, std::u16string &out)
 {
     out.clear();
-    if (!s) return true;
-    size_t n = 0;
-    if (!tt_safe_cstrnlen(s, 65536, &n)) return false;
-    WCHAR *x = tt_acp2w(s, (int)n);
-    if (!x) return false;
-    out.assign((const char16_t *)x);
-    free(x);
-    return true;
+    std::string a;
+    if (!tt_peek_guest_astr(s, a, true)) return false;
+    if (a.empty()) return true;
+    return tt_acp_to_u16(a, out);
 }
 std::u16string w(const char *s)
 {

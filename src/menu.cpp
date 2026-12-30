@@ -428,9 +428,11 @@ static bool copy_flags_text(UINT flags, LPCWSTR text, std::u16string *out, const
 {
     *use = text;
     if ((flags & (MF_OWNERDRAW_ | MF_BITMAP_ | MF_SEPARATOR_)) || !text) return true;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(text, 65536, &len)) { tt_set_last_error(ERROR_NOACCESS); return false; }
-    out->assign((const char16_t *)text, len);
+    tt_probe_str_status st = tt_peek_cstr_u16(text, *out, SIZE_MAX, false);
+    if (st != TT_PROBE_STR_OK) {
+        tt_set_last_error(st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return false;
+    }
     *use = (const WCHAR *)out->c_str();
     return true;
 }

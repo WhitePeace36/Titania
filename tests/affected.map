@@ -23773,3 +23773,21 @@ src/file_path.cpp                     ^test_h48_p1_prf07_codeptr_1440\b
 src/ntdll.cpp                         ^test_h48_p1_prf07_codeptr_1440\b
 src/registry.cpp                      ^test_h48_p1_prf07_codeptr_1440\b
 tests/test_h48_p1_prf07_codeptr_1440.c ^test_h48_p1_prf07_codeptr_1440\b
+# test_h47_p1_str_custom_a_1440: H47-SIB-02 P1-B/P1-C custom two-pass guest string readers -> single-pass guest_probe.h
+src/wer.cpp                           ^test_h47_p1_str_custom_a_1440\b
+src/shlwapi_com.cpp                   ^test_h47_p1_str_custom_a_1440\b
+src/dnsapi.cpp                        ^test_h47_p1_str_custom_a_1440\b
+src/kernel32_p3_ext.cpp               ^test_h47_p1_str_custom_a_1440\b
+src/p4_doc_satellites.cpp             ^test_h47_p1_str_custom_a_1440\b
+src/dwrite_analysis.cpp               ^test_h47_p1_str_custom_a_1440\b
+src/dwrite_text.cpp                   ^test_h47_p1_str_custom_a_1440\b
+src/odbc32.cpp                        ^test_h47_p1_str_custom_a_1440\b
+src/msctf.cpp                         ^test_h47_p1_str_custom_a_1440\b
+src/taskschd.cpp                      ^test_h47_p1_str_custom_a_1440\b
+src/wbemdisp.cpp                      ^test_h47_p1_str_custom_a_1440\b
+src/devenum.cpp                       ^test_h47_p1_str_custom_a_1440\b
+src/menu.cpp                          ^test_h47_p1_str_custom_a_1440\b
+src/mf_ext.cpp                        ^test_h47_p1_str_custom_a_1440\b
+src/shreg.cpp                         ^test_h47_p1_str_custom_a_1440\b
+src/webauthn.cpp                      ^test_h47_p1_str_custom_a_1440\b
+tests/test_h47_p1_str_custom_a_1440.c ^test_h47_p1_str_custom_a_1440\b

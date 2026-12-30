@@ -39,6 +39,8 @@
 #include "joystick.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "util/guid.h"
 #include "util/code_ptr.h"
 #include "util/unwind_lock.h"
@@ -6418,33 +6420,20 @@ static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_
 static bool safe_probe_wstr(const WCHAR *p, std::string &out)
 {
     out.clear();
-    if (!p) return true;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(p, (size_t)INT_MAX, &len)) return false;
-    if (len == 0) return true;
-    char *u = tt_w2u(p, (int)len);
-    if (!u) return false;
-    size_t ulen = strlen(u);
-    if (!tt::try_str_reset_resize(out, ulen)) { free(u); return false; }
-    if (ulen) memcpy(out.data(), u, ulen);
-    free(u);
-    return true;
+    std::u16string w;
+    if (!tt_peek_guest_wstr(p, w, true)) return false;
+    if (w.empty()) return true;
+    return tt_u16_to_utf8(w, out);
 }
 
 static bool safe_probe_astr(const char *p, std::string &out)
 {
     out.clear();
-    if (!p) return true;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(p, (size_t)INT_MAX, &len)) return false;
-    if (len == 0) return true;
-    char *u = tt_a2u(p, (int)len, tt_acp);
-    if (!u) return false;
-    size_t ulen = strlen(u);
-    if (!tt::try_str_reset_resize(out, ulen)) { free(u); return false; }
-    if (ulen) memcpy(out.data(), u, ulen);
-    free(u);
-    return true;
+    std::string a;
+    if (!tt_peek_guest_astr(p, a, true)) return false;
+    if (a.empty()) return true;
+    std::u16string w;
+    return tt_acp_to_u16(a, w) && tt_u16_to_utf8(w, out);
 }
 
 static WINAPI BOOL tt_SetupDiGetClassImageListExW(SP_CLASSIMAGELIST_DATA *data, const WCHAR *machine, void *reserved)

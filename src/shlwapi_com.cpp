@@ -568,12 +568,12 @@ HRESULT write_str(void *bag, const WCHAR *name, const WCHAR *s, size_t n)
 /* name + suffix in buf (MAX_PATH characters, as Windows); false when the name is unreadable or too long */
 bool sub_name(WCHAR (&buf)[260], const WCHAR *name, const WCHAR *suffix)
 {
-    size_t n = 0, s = tt_wcslen(suffix);
-    if (!name || !tt_safe_cwcsnlen(name, 260, &n) || n + s >= 260) return false;
-    if (n && !tt_probe_peek_copy(buf, name, n * sizeof(WCHAR))) return false;
-    size_t actual = 0;
-    while (actual < n && buf[actual] != 0) actual++;
-    memcpy(buf + actual, suffix, (s + 1) * sizeof(WCHAR));
+    size_t s = tt_wcslen(suffix);
+    if (!name || s >= 260) return false;
+    std::u16string tmp;
+    if (tt_peek_cstr_u16(name, tmp, 260 - s, false) != TT_PROBE_STR_OK) return false;
+    if (!tmp.empty()) memcpy(buf, tmp.data(), tmp.size() * sizeof(WCHAR));
+    memcpy(buf + tmp.size(), suffix, (s + 1) * sizeof(WCHAR));
     return true;
 }
 HRESULT read_longs(void *bag, const WCHAR *name, const WCHAR *const *suffix, int n, LONG *out)
@@ -656,8 +656,6 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStr(IUnknown *bag, const WCHAR *name,
     std::u16string tmp;
     if (v.bstrVal && !tt_peek_guest_wstr(v.bstrVal, tmp)) hr = E_FAIL;
     else {
-        size_t nul = tmp.find(u'\0');
-        if (nul != std::u16string::npos) tmp.resize(nul);
         size_t copy_n = std::min(tmp.size(), (size_t)cch - 1);
         WCHAR nul_ch = 0;
         if ((copy_n && !tt_probe_poke_copy(buf, tmp.data(), copy_n * sizeof(WCHAR))) ||
@@ -683,8 +681,6 @@ static WINAPI HRESULT tt_SHPropertyBag_WriteStr(IUnknown *bag, const WCHAR *name
     if (!bag_ok(bag) || !name || !s) return E_INVALIDARG;
     std::u16string tmp;
     if (!tt_peek_guest_wstr(s, tmp)) return E_INVALIDARG;
-    size_t nul = tmp.find(u'\0');
-    if (nul != std::u16string::npos) tmp.resize(nul);
     if (tmp.size() > 0x7ffffffeu) return E_INVALIDARG;
     return write_str(bag, name, (const WCHAR *)tmp.c_str(), tmp.size());
 }

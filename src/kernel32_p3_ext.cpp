@@ -55,7 +55,6 @@ extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);
 #include "util/keep_errno.h"
 #include "util/known_wait.h"
 #include "util/open_eintr.h"
-#include "util/peek_len.h"
 #include "util/poll_eintr.h"
 #include "util/run_dir.h"
 #include "util/sd_tail.h"
@@ -7194,11 +7193,7 @@ static WINAPI HRESULT tt_profapi_GetBasicProfileFolderPath(ULONG folder_id, cons
     if (folder_id < 1u || folder_id > 9u) return (HRESULT)0x80070032u; /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) */
     if (!path || !cch || cch > (SIZE_MAX / sizeof(WCHAR))) return (HRESULT)0x80070057u; /* E_INVALIDARG */
     std::u16string sid_str;
-    if (sid) {
-        if (!tt_peek_guest_wstr(sid, sid_str)) return (HRESULT)0x80070057u;
-        size_t nul = sid_str.find(u'\0');
-        if (nul != std::u16string::npos) sid_str.resize(nul);
-    }
+    if (sid && !tt_peek_guest_wstr(sid, sid_str)) return (HRESULT)0x80070057u;
     auto get_env_u16 = [](const WCHAR *var, std::u16string &out) -> bool {
         typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);
         static void *gev_slot_;

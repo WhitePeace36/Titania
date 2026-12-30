@@ -22,7 +22,6 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
-#include "util/peek_len.h"
 #include "util/k32_alloc.h"
 #include "util/readdir.h"
 #include "util/str_conv.h"
@@ -491,19 +490,67 @@ bool read_bstr_u8(BSTR b, std::string *out, bool wipe = false)
 {
     out->clear();
     if (!b) return true;
-    size_t len = 0, bytes = 0;
-    if (!tt_peek_len(b, &len) || __builtin_mul_overflow(len, sizeof(WCHAR), &bytes)) return false;
-    if (!len) return true;
-    WCHAR *tmp = (WCHAR *)malloc(bytes);
-    if (!tmp) return false;
-    bool ok = tt_peek_copy(tmp, b, bytes);
-    if (ok) {
-        size_t actual = 0;
-        while (actual < len && tmp[actual] != 0) actual++;
-        *out = tt_u16_to_utf8(tmp, actual);
+    if (!wipe) {
+        std::u16string tmp;
+        if (!tt_peek_guest_wstr(b, tmp)) return false;
+        return tmp.empty() || tt_u16_to_utf8(tmp, *out);
     }
-    if (wipe) explicit_bzero(tmp, bytes);
-    free(tmp);
+    uintptr_t a = (uintptr_t)b;
+    alignas(2) WCHAR wbuf[128];
+    WCHAR *buf = nullptr;
+    size_t len = 0, cap = 0;
+    bool ok = false;
+    for (;;) {
+        if (a > UINTPTR_MAX - (sizeof(WCHAR) - 1)) break;
+        size_t chunk = 1;
+        if ((a & 4095u) <= 4094u) {
+            chunk = (4096u - (size_t)(a & 4095u)) / sizeof(WCHAR);
+            if (chunk > 128u) chunk = 128u;
+        }
+        if (!tt_probe_peek_copy(wbuf, (const void *)a, chunk * sizeof(WCHAR))) break;
+        size_t take = chunk;
+        bool found_nul = false;
+        for (size_t i = 0; i < chunk; i++) {
+            if (wbuf[i] == 0) { take = i; found_nul = true; break; }
+        }
+        if (take) {
+            size_t need = 0;
+            if (__builtin_add_overflow(len, take, &need)) break;
+            if (need > cap) {
+                size_t new_cap = cap ? cap : 128u;
+                while (new_cap < need) {
+                    if (__builtin_mul_overflow(new_cap, (size_t)2, &new_cap)) { new_cap = need; break; }
+                }
+                size_t nb_bytes = 0;
+                if (__builtin_mul_overflow(new_cap, sizeof(WCHAR), &nb_bytes)) break;
+                WCHAR *nb = (WCHAR *)malloc(nb_bytes);
+                if (!nb) break;
+                if (len) {
+                    memcpy(nb, buf, len * sizeof(WCHAR));
+                    explicit_bzero(buf, len * sizeof(WCHAR));
+                }
+                free(buf);
+                buf = nb;
+                cap = new_cap;
+            }
+            memcpy(buf + len, wbuf, take * sizeof(WCHAR));
+            len += take;
+        }
+        if (found_nul) { ok = true; break; }
+        size_t adv = chunk * sizeof(WCHAR);
+        if (adv > UINTPTR_MAX - a) break;
+        a += adv;
+    }
+    explicit_bzero(wbuf, sizeof(wbuf));
+    if (ok && len) ok = tt_u16_to_utf8(buf, len, *out);
+    if (buf) {
+        if (len) explicit_bzero(buf, len * sizeof(WCHAR));
+        free(buf);
+    }
+    if (!ok) {
+        if (out->capacity()) explicit_bzero(out->data(), out->capacity());
+        out->clear();
+    }
     return ok;
 }
 /* a VARIANT that names a string (VT_BSTR, by reference too); empty for VT_EMPTY / VT_NULL */

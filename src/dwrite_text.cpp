@@ -188,7 +188,7 @@ HRESULT dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len
     return S_OK;
 }
 namespace {
-/* Read guest BCP-47 locale tag at pos into stack buffer `out[cap]` without heap allocs on ASCII tags. */
+/* Read guest BCP-47 locale tag at pos into stack buffer `out[cap]` via single-pass probe. */
 size_t locale_tag_at(IDWriteTextAnalysisSource *src, UINT32 pos, char *out, size_t cap)
 {
     if (!cap) return 0;
@@ -197,25 +197,18 @@ size_t locale_tag_at(IDWriteTextAnalysisSource *src, UINT32 pos, char *out, size
     HRESULT hr;
     { tt::CallOut app; hr = src->GetLocaleName(pos, &n, &l); }
     if (hr || !l) return 0;
-    size_t wlen = 0;
-    if (!tt_safe_cwcsnlen(l, 256, &wlen) || !wlen) return 0;
-    WCHAR wbuf[256];
-    if (!tt_peek_copy(wbuf, l, wlen * sizeof(WCHAR))) return 0;
-    size_t actual = 0;
-    while (actual < wlen && wbuf[actual] != 0) actual++;
-    if (!actual) return 0;
+    std::u16string u;
+    if (tt_peek_cstr_u16(l, u, cap, false) != TT_PROBE_STR_OK || u.empty()) return 0;
     size_t o = 0;
-    for (size_t i = 0; i < actual; i++) {
-        if (wbuf[i] >= 0x80) {
-            std::u16string u(reinterpret_cast<const char16_t *>(wbuf), actual);
+    for (size_t i = 0; i < u.size(); i++) {
+        if (u[i] >= 0x80) {
             std::string r;
             u16_to_utf8_into(u, r);
             if (r.size() >= cap) return 0;
             memcpy(out, r.data(), r.size() + 1);
             return r.size();
         }
-        if (o + 1 >= cap) return 0;
-        out[o++] = (char)wbuf[i];
+        out[o++] = (char)u[i];
     }
     out[o] = 0;
     return o;

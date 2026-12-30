@@ -407,11 +407,16 @@ bool probe_wstr(const WCHAR *p, size_t max_chars, std::u16string &out, bool requ
         if (required) { *err_out = inv_hr; return false; }
         return true;
     }
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(p, max_chars + 1, &len)) { *err_out = HR_NOACCESS_; return false; }
-    if (len > max_chars || (required && len == 0)) { *err_out = inv_hr; return false; }
-    out.assign((const char16_t *)p, len);
-    return true;
+    size_t limit = max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX;
+    tt_probe_str_status st = tt_peek_cstr_u16(p, out, limit, false);
+    if (st == TT_PROBE_STR_OK) {
+        if (required && out.empty()) { *err_out = inv_hr; return false; }
+        return true;
+    }
+    if (st == TT_PROBE_STR_TOO_LONG) *err_out = inv_hr;
+    else if (st == TT_PROBE_STR_OOM) *err_out = HR_E_OUTOFMEMORY_;
+    else *err_out = HR_NOACCESS_;
+    return false;
 }
 
 bool probe_cred_ids(const WA_CREDENTIALS &creds, const WA_CREDENTIAL_LIST *ext_list,

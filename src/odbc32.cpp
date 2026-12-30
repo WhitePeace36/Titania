@@ -19,7 +19,6 @@
 #include "util/str_conv.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
-#include "util/peek_len.h"
 #include "util/reg_list.h"
 #include "util/try_alloc.h"
 #include "util/code_ptr.h"
@@ -264,19 +263,7 @@ static bool read_guest_wstr(const WCHAR *s, int len_chars, std::u16string &out)
 {
     out.clear();
     if (!s) return true;
-    if (len_chars == SQL_NTS_ || len_chars < 0) {
-        size_t len = 0;
-        if (!tt_peek_len(s, &len)) return false;
-        size_t bytes = 0;
-        if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-        if (len) {
-            if (!tt::try_str_reset_resize(out, len)) return false;
-            if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
-            size_t nul = out.find(u'\0');
-            if (nul != std::u16string::npos) out.resize(nul);
-        }
-        return true;
-    }
+    if (len_chars == SQL_NTS_ || len_chars < 0) return tt_peek_guest_wstr(s, out);
     if (len_chars == 0) return true;
     size_t n = static_cast<size_t>(len_chars);
     size_t bytes = 0;
@@ -293,17 +280,7 @@ static bool read_guest_astr(const char *s, int len_bytes, std::string &out)
 {
     out.clear();
     if (!s) return true;
-    if (len_bytes == SQL_NTS_ || len_bytes < 0) {
-        size_t len = 0;
-        if (!tt_peek_len(s, &len)) return false;
-        if (len) {
-            if (!tt::try_str_reset_resize(out, len)) return false;
-            if (!tt_peek_copy(&out[0], s, len)) { out.clear(); return false; }
-            size_t nul = out.find('\0');
-            if (nul != std::string::npos) out.resize(nul);
-        }
-        return true;
-    }
+    if (len_bytes == SQL_NTS_ || len_bytes < 0) return tt_peek_guest_astr(s, out);
     if (len_bytes == 0) return true;
     size_t n = static_cast<size_t>(len_bytes);
     if (!tt_mem_readable(s, n)) return false;
@@ -320,20 +297,17 @@ static bool read_guest_multi_wstr(const WCHAR *s, std::vector<std::u16string> &o
     if (!s) return true;
     const WCHAR *p = s;
     for (;;) {
-        size_t n = 0;
-        if (!tt_peek_len(p, &n)) return false;
-        if (n == 0) return true;
-        size_t bytes = 0;
-        if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
         std::u16string item;
-        if (!tt::try_str_reset_resize(item, n)) return false;
-        if (!tt_peek_copy(&item[0], p, bytes)) return false;
-        size_t nul = item.find(u'\0');
-        if (nul != std::u16string::npos) item.resize(nul);
+        if (!tt_peek_guest_wstr(p, item)) return false;
         if (item.empty()) return true;
+        size_t adv_bytes = 0;
+        uintptr_t next_a = 0;
+        if (!tt::checked_mul(item.size() + 1u, sizeof(WCHAR), &adv_bytes) ||
+            __builtin_add_overflow((uintptr_t)p, adv_bytes, &next_a) || !next_a)
+            return false;
         if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
         out.push_back(std::move(item));
-        p += n + 1;
+        p = (const WCHAR *)next_a;
     }
 }
 
@@ -343,21 +317,17 @@ static bool read_guest_multi_astr(const char *s, std::vector<std::u16string> &ou
     if (!s) return true;
     const char *p = s;
     for (;;) {
-        size_t n = 0;
-        if (!tt_peek_len(p, &n)) return false;
-        if (n == 0) return true;
         std::string item;
-        if (!tt::try_str_reset_resize(item, n)) return false;
-        if (!tt_peek_copy(&item[0], p, n)) return false;
-        size_t nul = item.find('\0');
-        if (nul != std::string::npos) item.resize(nul);
+        if (!tt_peek_guest_astr(p, item)) return false;
         if (item.empty()) return true;
+        uintptr_t next_a = 0;
+        if (__builtin_add_overflow((uintptr_t)p, item.size() + 1u, &next_a) || !next_a) return false;
         std::u16string w;
         if (tt_acp_to_u16(item, w)) {
             if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
             out.push_back(std::move(w));
         }
-        p += n + 1;
+        p = (const char *)next_a;
     }
 }
 
