@@ -1216,9 +1216,12 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
 static __attribute__((noinline, cold)) void trace_file_open(NTSTATUS_ st, const void *ra, HANDLE *, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *, LONGLONG *,
                                                             ULONG, ULONG, ULONG disp, ULONG opts, void *, ULONG, bool is_open, bool)
 {
+    static thread_local uint32_t count;
+    constexpr uint32_t LIMIT = 2000;
+    const bool live = tt_trace_syscalls || tt_debug >= 2;
+    if (st >= 0 && (!live || count > LIMIT)) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
-    bool live = tt_trace_syscalls || tt_debug >= 2;
     DWORD saved_err = tt_get_last_error();
     std::string pstr = "(null)";
     if (oa) {
@@ -1243,9 +1246,7 @@ static __attribute__((noinline, cold)) void trace_file_open(NTSTATUS_ st, const 
         extern WINAPI void tt_diag_note_activity(const char *kind, const char *path, DWORD access, DWORD disp, uint32_t status);
         tt_diag_note_activity(st >= 0 ? "ntopen" : "ntopen-err", pstr.c_str(), access, disp, (uint32_t)st);
     }
-    if (!live) { tt_set_last_error(saved_err); return; }
-    thread_local uint32_t count;
-    constexpr uint32_t LIMIT = 2000;
+    if (!live || count > LIMIT) { tt_set_last_error(saved_err); return; }
     uint32_t n = count++;
     if (n >= LIMIT) {
         if (n == LIMIT) tt_log("NtCreateFile/NtOpenFile: trace limit (%u) reached on this thread, suppressing further lines\n", LIMIT);
@@ -2137,13 +2138,13 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     }
     return set_iosb(ST_SUCCESS, done_info);
 }
+static uint32_t qif_trace_count;
 static __attribute__((noinline, cold)) void trace_query_info_file(NTSTATUS_ st, const void *ra, HANDLE h, const IOSB *io, void *, ULONG, int cls, bool)
 {
-    if (tt_debug < 2) return;
+    if (tt_debug < 2 || __atomic_load_n(&qif_trace_count, __ATOMIC_RELAXED) >= 512u) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
-    static uint32_t count;
-    if (__atomic_fetch_add(&count, 1, __ATOMIC_RELAXED) >= 512) return;
+    if (__atomic_fetch_add(&qif_trace_count, 1, __ATOMIC_RELAXED) >= 512u) return;
     DWORD saved_err = tt_get_last_error();
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
@@ -2165,7 +2166,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_info_file_slow_ms(HAN
 }
 static WINAPI TT_NOSP NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
 {
-    if (__builtin_expect(tt_syscall_record, 0))
+    if (__builtin_expect(tt_debug >= 2 && __atomic_load_n(&qif_trace_count, __ATOMIC_RELAXED) < 512u, 0))
         return traced_query_info_file_ms(h, io, buf, len, cls, __builtin_return_address(0));
     /* 0-spill fast path for non-stat file info classes (Access=8, Mode=16, CompletionNotify=41, IoPriority=43, IsRemote=51). */
     if (cls == 8 || cls == 16 || cls == 41 || cls == 43 || cls == 51) {
@@ -3076,13 +3077,13 @@ static NTSTATUS_ nt_fsctl_status(tt_object *o, NTSTATUS_ st)
  * wait on an overlapped one pends: STATUS_PENDING, and io, ev, the APC or the completion port get the result */
 static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
 {
-    tt::Ref o; DWORD acc;
-    if (NTSTATUS_ st = tt_nt_ref_rights(h, 0, o, &acc)) return st;
-    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return ST_OBJECT_TYPE_MISMATCH;
     NTSTATUS pst = 0;
     if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (inl && !tt_probe_read_range(in, inl, &pst)) return (NTSTATUS_)pst;
     if (outl && !tt_probe_write_range(out, outl, &pst)) return (NTSTATUS_)pst;
+    tt::Ref o; DWORD acc;
+    if (NTSTATUS_ st = tt_nt_ref_rights(h, 0, o, &acc)) return st;
+    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref ev_ref; DWORD ev_rights;
     if (ev) {
         if (NTSTATUS_ est = tt_nt_ref_rights(ev, TT_OBJ_EVENT, ev_ref, &ev_rights)) return est;
@@ -3188,13 +3189,13 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
 /* named pipes take the FSCTL_PIPE_* codes (pipe.cpp; synchronous) */
 static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
 {
-    tt::Ref o; DWORD h_acc;
-    if (NTSTATUS_ st = tt_nt_ref_rights(h, 0, o, &h_acc)) return st;
-    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return ST_OBJECT_TYPE_MISMATCH;
     NTSTATUS pst = 0;
     if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (inl && !tt_probe_read_range(in, inl, &pst)) return (NTSTATUS_)pst;
     if (outl && !tt_probe_write_range(out, outl, &pst)) return (NTSTATUS_)pst;
+    tt::Ref o; DWORD h_acc;
+    if (NTSTATUS_ st = tt_nt_ref_rights(h, 0, o, &h_acc)) return st;
+    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref ev_ref; DWORD ev_rights;
     if (ev) {
         if (NTSTATUS_ est = tt_nt_ref_rights(ev, TT_OBJ_EVENT, ev_ref, &ev_rights)) return est;
@@ -4050,23 +4051,26 @@ static std::string trace_unicode_str(const void *buf, size_t len)
 static __attribute__((noinline, cold)) void trace_query_sysinfo(NTSTATUS_ st, const void *ra, int cls, const void *buf, ULONG len, ULONG *ret, bool)
 {
     if (!tt_debug) return;
+    static uint64_t seen[4];
+    static int n, ok_n;
+    const bool log_ok_detail = tt_debug >= 2 && st == 0 && buf && (cls == 5 || cls == 11 || cls == 35 || cls == 64 || cls == 77 || cls == 103);
+    const bool log_fail = st < 0 && !(st == ST_INFO_LENGTH_MISMATCH && ret);
+    const bool cls_unseen = cls >= 0 && cls < 256 &&
+        (__atomic_load_n(&seen[cls >> 6], __ATOMIC_RELAXED) & (1ull << (cls & 63))) == 0;
+    if (!log_fail && !cls_unseen && (!log_ok_detail || __atomic_load_n(&ok_n, __ATOMIC_RELAXED) >= 200)) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
-    bool log_ok_detail = tt_debug >= 2 && st == 0 && buf && (cls == 5 || cls == 11 || cls == 35 || cls == 64 || cls == 77 || cls == 103);
-    bool log_fail = st < 0 && !(st == ST_INFO_LENGTH_MISMATCH && ret);
     if (log_fail) {
         char d[32];
         snprintf(d, sizeof d, "cls=%d len=%u", cls, (unsigned)len);
         tt_diag_note_fail_slow("sysinfo", d, (uint32_t)st, caller);
     }
     bool log_first = false;
-    if (cls >= 0 && cls < 256) {
-        static uint64_t seen[4];
+    if (cls_unseen) {
         uint64_t bit = 1ull << (cls & 63);
         if ((__atomic_fetch_or(&seen[cls >> 6], bit, __ATOMIC_RELAXED) & bit) == 0) log_first = true;
     }
     if (!log_fail && !log_first && !log_ok_detail) return;
-    static int n, ok_n;
     if (log_ok_detail && !log_first && (__atomic_load_n(&ok_n, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&ok_n, 1, __ATOMIC_RELAXED) >= 200)) return;
     if (log_fail && !log_first && (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 200)) return;
     void tt_code_name(const void *pc, char *out, size_t n);
@@ -4744,21 +4748,29 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     }
     case 2: {   /* ProcessIoCounters: IO_COUNTERS (48 bytes) */
         if (!exact(48)) return ST_INFO_LENGTH_MISMATCH;
-        DWORD pid = (DWORD)tt_self_pid(), ppid = 0, status = 0x103;
+        DWORD self = (DWORD)tt_self_pid(), pid = self, ppid = 0, status = 0x103;
         if (h != (HANDLE)(LONG_PTR)-1) tt_spawn_query(proc.get(), &pid, &ppid, &status);
         uint64_t io[6] = {};
-        char ppath[48];
-        snprintf(ppath, sizeof ppath, "/proc/%u/io", (unsigned)pid);
-        if (FILE *f = fopen(ppath, "re")) {
-            char line[128];
-            while (fgets(line, sizeof line, f)) {
-                unsigned long long v = 0;
-                if (sscanf(line, "syscr: %llu", &v) == 1) io[0] = v;
-                else if (sscanf(line, "syscw: %llu", &v) == 1) io[1] = v;
-                else if (sscanf(line, "read_bytes: %llu", &v) == 1) io[3] = v;
-                else if (sscanf(line, "write_bytes: %llu", &v) == 1) io[4] = v;
-            }
-            fclose(f);
+        static constexpr std::string_view io_names[] = { "syscr:", "syscw:", "read_bytes:", "write_bytes:" };
+        long long vals[4];
+        int fd;
+        bool close_fd = false;
+        if (pid == self) {
+            alignas(8) static uint64_t self_io_kept;
+            fd = tt_proc_kept_fd(&self_io_kept, "/proc/self/io");
+        } else {
+            char ppath[48];
+            snprintf(ppath, sizeof ppath, "/proc/%u/io", (unsigned)pid);
+            do { fd = open(ppath, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+            close_fd = fd >= 0;
+        }
+        if (fd >= 0) {
+            tt_proc_numbers(fd, io_names, 4, vals);
+            if (close_fd) close(fd);
+            if (vals[0] > 0) io[0] = (uint64_t)vals[0];
+            if (vals[1] > 0) io[1] = (uint64_t)vals[1];
+            if (vals[2] > 0) io[3] = (uint64_t)vals[2];
+            if (vals[3] > 0) io[4] = (uint64_t)vals[3];
         }
         io[2] = io[0] + io[1] ? io[0] + io[1] : 1;   /* OtherOperationCount */
         memcpy(b, io, sizeof io);
@@ -4781,22 +4793,29 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             if (ret) memcpy(ret, &vmc_sz, sizeof vmc_sz);
             return ST_INFO_LENGTH_MISMATCH;
         }
-        DWORD pid = (DWORD)tt_self_pid(), ppid = 0, status = 0x103;
+        DWORD self = (DWORD)tt_self_pid(), pid = self, ppid = 0, status = 0x103;
         if (h != (HANDLE)(LONG_PTR)-1) tt_spawn_query(proc.get(), &pid, &ppid, &status);
         unsigned long long vm_peak = 0, vm_size = 0, vm_hwm = 0, vm_rss = 0, vm_data = 0;
-        char ppath[48];
-        snprintf(ppath, sizeof ppath, "/proc/%u/status", (unsigned)pid);
         int fd;
-        do { fd = open(ppath, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        bool close_fd = false;
+        if (pid == self) {
+            alignas(8) static uint64_t self_status_kept;
+            fd = tt_proc_kept_fd(&self_status_kept, "/proc/self/status");
+        } else {
+            char ppath[48];
+            snprintf(ppath, sizeof ppath, "/proc/%u/status", (unsigned)pid);
+            do { fd = open(ppath, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+            close_fd = fd >= 0;
+        }
         if (fd >= 0) {
             static constexpr std::string_view names[] = { "VmPeak:", "VmSize:", "VmHWM:", "VmRSS:", "VmData:" };
             long long kb[5];
             tt_proc_numbers(fd, names, 5, kb);
-            close(fd);
+            if (close_fd) close(fd);
             auto bytes = [&](int i) { return kb[i] > 0 ? (unsigned long long)kb[i] * 1024 : 0ull; };
             vm_peak = bytes(0); vm_size = bytes(1); vm_hwm = bytes(2); vm_rss = bytes(3); vm_data = bytes(4);
         }
-        if (pid == (DWORD)tt_self_pid()) {
+        if (pid == self) {
             uint64_t pool_free = __atomic_load_n(&tt_k32::vm_free_bytes, __ATOMIC_RELAXED);
             if (vm_size > pool_free) vm_size -= pool_free;
             static unsigned long long self_vm_peak = 0;
@@ -7652,12 +7671,13 @@ static inline __attribute__((always_inline)) NTSTATUS_ nt_protect_virtual_memory
     tt_protect_put_out(old, &out_old, sizeof out_old, range, pid ? 0 : aligned_size, prot);
     return ST_SUCCESS;
 }
+static int protect_vm_fail_n;
 static __attribute__((noinline, cold)) void trace_protect_vm_fail(HANDLE p, void *base, SIZE_T size, ULONG prot, NTSTATUS_ st, const void *ra)
 {
-    static int n;
+    if (__atomic_load_n(&protect_vm_fail_n, __ATOMIC_RELAXED) >= 200) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
-    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 200) return;
+    if (__atomic_fetch_add(&protect_vm_fail_n, 1, __ATOMIC_RELAXED) >= 200) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);
@@ -7699,6 +7719,19 @@ static uintptr_t trace_decode_hook_jmp(const uint8_t *at)
 }
 static __attribute__((noinline, cold)) void trace_protect_vm_ntdll(void *base, SIZE_T size, ULONG prot, NTSTATUS_ st, const void *ra)
 {
+    static const uint8_t *ntdll_lo, *ntdll_hi;
+    const uint8_t *lo = __atomic_load_n(&ntdll_lo, __ATOMIC_ACQUIRE);
+    const uint8_t *hi = __atomic_load_n(&ntdll_hi, __ATOMIC_RELAXED);
+    if (!lo) {
+        tt::with_module_by_name("ntdll", [&](tt_module *m) {
+            if (m && m->base && m->size) { lo = m->base; hi = m->base + m->size; }
+        });
+        if (lo) {
+            __atomic_store_n(&ntdll_hi, hi, __ATOMIC_RELAXED);
+            __atomic_store_n(&ntdll_lo, lo, __ATOMIC_RELEASE);
+        }
+    }
+    if (lo && ((const uint8_t *)base < lo || (const uint8_t *)base >= hi)) return;
     tt::module_loc loc = tt::locate_module_by_addr(base);
     if (!loc.found || strcasecmp(loc.name, "ntdll.dll")) return;
     uint32_t target_rva = (uint32_t)((const uint8_t *)base - loc.base);
@@ -7771,7 +7804,10 @@ static TT_COLD_FN NTSTATUS_ traced_protect_vm(HANDLE p, void **base, SIZE_T *siz
 }
 static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old)
 {
-    if (__builtin_expect(tt_syscall_record, 0)) return traced_protect_vm(p, base, size, prot, old, __builtin_return_address(0));
+    if (__builtin_expect(tt_syscall_record &&
+                         (tt_debug >= 2 || tt_trace_syscalls || (prot & 0xF0u) ||
+                          __atomic_load_n(&protect_vm_fail_n, __ATOMIC_RELAXED) < 200), 0))
+        return traced_protect_vm(p, base, size, prot, old, __builtin_return_address(0));
     return nt_protect_virtual_memory(p, base, size, prot, old);
 }
 ULONG tt_vm_region_type(const void *addr, DWORD type);   /* kernel32_ext.cpp */
@@ -8288,9 +8324,10 @@ static __attribute__((noinline, cold)) void trace_query_vm_fail(HANDLE p, const 
     static int n;
     if ((st == ST_INFO_LENGTH_MISMATCH || st == ST_BUFFER_OVERFLOW) && ret) return;   /* expected size probe */
     if (st == (NTSTATUS_)0xC0000141 /* STATUS_INVALID_ADDRESS */ && cls != 2) return;
+    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 200) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
-    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 200) return;
+    if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 200) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);
@@ -8299,34 +8336,32 @@ static __attribute__((noinline, cold)) void trace_query_vm_fail(HANDLE p, const 
 }
 /* (also kernel32's VirtualQuery(Ex), which answer without NtQueryVirtualMemory: api names the call. Bug: an
  * anti-tamper VEH's VirtualQueryEx right before Black Ops 4's kill left no trace) */
-__attribute__((noinline, cold)) void tt_trace_query_vm_ok(const char *api, HANDLE p, const void *base, int cls,
-                                                          const void *buf, SIZE_T len, const SIZE_T *ret, const void *ra)
+static thread_local uint8_t qvm_cls0_sat[3];   /* bit 0: main saturated, bit 1: non-main saturated */
+static __attribute__((noinline, cold)) void trace_query_vm_ok_k(int k, const char *api, HANDLE p, const void *base, int cls,
+                                                                const void *buf, SIZE_T len, const SIZE_T *ret, const void *ra,
+                                                                const void *mbi_local = nullptr)
 {
-    const void *caller = tt_sud_unwrap_caller(ra);
-    if (tt_code_is_titania(caller)) return;
-    void tt_code_name(const void *pc, char *out, size_t n);
-    char c[96];
-    if (cls == 2) {
-        static int n_map;
-        if (__atomic_load_n(&n_map, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&n_map, 1, __ATOMIC_RELAXED) >= 200) return;
-        std::string path = trace_unicode_str(buf, (size_t)len);
-        tt_code_name(caller, c, sizeof c);
-        TT_TRACE("NtQueryVirtualMemory(p=%p, base=%p, cls=2) -> 0 path=\"%s\" from %s\n", p, base, path.c_str(), c);
-        return;
-    }
     if (cls == 0) {
+        if (qvm_cls0_sat[k] == 3u) return;
+        const void *caller = tt_sud_unwrap_caller(ra);
+        if (tt_code_is_titania(caller)) return;
+        static thread_local int n_main_used[3], n_main_free[3], n_other_used[3], n_other_free[3], n_hi_used[3], n_exec_used[3];
+        const bool in_main = tt_main_module && (const uint8_t *)caller >= tt_main_module->base &&
+                             (const uint8_t *)caller < tt_main_module->base + tt_main_module->size;
+        const uint8_t sbit = in_main ? 1u : 2u;
+        if (qvm_cls0_sat[k] & sbit) return;
         struct MBI_ { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T sz; DWORD state, prot, type; TT_PAD64(p1) } mbi = {};
-        NTSTATUS pst = 0;
-        if (!buf || len < sizeof mbi || !tt_probe_read_range(buf, sizeof mbi, &pst)) return;
-        memcpy(&mbi, buf, sizeof mbi);
-        bool in_main = tt_main_module && (const uint8_t *)caller >= tt_main_module->base &&
-                       (const uint8_t *)caller < tt_main_module->base + tt_main_module->size;
+        if (mbi_local) {
+            memcpy(&mbi, mbi_local, sizeof mbi);
+        } else {
+            NTSTATUS pst = 0;
+            if (!buf || len < sizeof mbi || !tt_probe_read_range(buf, sizeof mbi, &pst)) return;
+            memcpy(&mbi, buf, sizeof mbi);
+        }
         bool is_free = mbi.state == 0x10000u;
         /* per API: a VirtualQuery walk must not use up the budget of the VirtualQueryEx that follows it;
          * keep separate budgets for executable non-MEM_IMAGE regions and high-VA (>= 0x7ff00000000) regions
          * so RW stacks/buffers cannot starve PAGE_EXECUTE* logging (Black Ops 4 [6 TB, 8 TB) VM walk). */
-        static thread_local int n_main_used[3], n_main_free[3], n_other_used[3], n_other_free[3], n_hi_used[3], n_exec_used[3];
-        int k = !strcmp(api, "VirtualQuery") ? 1 : !strcmp(api, "VirtualQueryEx") ? 2 : 0;
         int *ctr = in_main ? (is_free ? &n_main_free[k] : &n_main_used[k]) : (is_free ? &n_other_free[k] : &n_other_used[k]);
         int cap = is_free ? 40 : 200;
         bool hi_va = false;
@@ -8339,32 +8374,73 @@ __attribute__((noinline, cold)) void tt_trace_query_vm_ok(const char *api, HANDL
         if (*ctr >= cap) {
             if (is_exec && n_exec_used[k] < 64) n_exec_used[k]++;
             else if (is_hi && n_hi_used[k] < 64) n_hi_used[k]++;
-            else return;
+            else {
+                if ((in_main ? (n_main_used[k] >= 200 && n_main_free[k] >= 40)
+                             : (n_other_used[k] >= 200 && n_other_free[k] >= 40)) &&
+                    n_exec_used[k] >= 64 && n_hi_used[k] >= 64)
+                    qvm_cls0_sat[k] |= sbit;
+                return;
+            }
         } else {
             (*ctr)++;
         }
+        void tt_code_name(const void *pc, char *out, size_t n);
+        char c[96];
         tt_code_name(caller, c, sizeof c);
         TT_TRACE("%s(p=%p, base=%p, cls=0) -> 0 region=%p alloc=%p aprot=%#x size=%#zx state=%#x prot=%#x type=%#x from %s\n",
                  api, p, base, mbi.b, mbi.ab, (unsigned)mbi.ap, (size_t)mbi.sz, (unsigned)mbi.state, (unsigned)mbi.prot, (unsigned)mbi.type, c);
         return;
     }
+    if (cls == 2) {
+        static int n_map;
+        if (__atomic_load_n(&n_map, __ATOMIC_RELAXED) >= 200) return;
+        const void *caller = tt_sud_unwrap_caller(ra);
+        if (tt_code_is_titania(caller)) return;
+        if (__atomic_fetch_add(&n_map, 1, __ATOMIC_RELAXED) >= 200) return;
+        void tt_code_name(const void *pc, char *out, size_t n);
+        char c[96];
+        std::string path = trace_unicode_str(buf, (size_t)len);
+        tt_code_name(caller, c, sizeof c);
+        TT_TRACE("NtQueryVirtualMemory(p=%p, base=%p, cls=2) -> 0 path=\"%s\" from %s\n", p, base, path.c_str(), c);
+        return;
+    }
     static int n_other;
-    if (__atomic_load_n(&n_other, __ATOMIC_RELAXED) >= 100 || __atomic_fetch_add(&n_other, 1, __ATOMIC_RELAXED) >= 100) return;
+    if (__atomic_load_n(&n_other, __ATOMIC_RELAXED) >= 100) return;
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (tt_code_is_titania(caller)) return;
+    if (__atomic_fetch_add(&n_other, 1, __ATOMIC_RELAXED) >= 100) return;
     SIZE_T rlen = 0;
     NTSTATUS pst = 0;
     if (ret && tt_probe_read_range(ret, sizeof rlen, &pst)) memcpy(&rlen, ret, sizeof rlen);
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
     tt_code_name(caller, c, sizeof c);
     TT_TRACE("NtQueryVirtualMemory(p=%p, base=%p, cls=%d, len=%zu) -> 0 ret=%zu from %s\n",
              p, base, cls, (size_t)len, (size_t)rlen, c);
 }
+__attribute__((noinline, cold)) void tt_trace_query_vm_ok(const char *api, HANDLE p, const void *base, int cls,
+                                                          const void *buf, SIZE_T len, const SIZE_T *ret, const void *ra)
+{
+    int k = (api && api[0] == 'V') ? (api[12] == 'E' ? 2 : 1) : 0;
+    trace_query_vm_ok_k(k, api, p, base, cls, buf, len, ret, ra);
+}
 extern "C" WINAPI SIZE_T tt_virtual_query_ms(const void *addr, void *mbi, SIZE_T len, DWORD *err);   /* kernel32_vm.cpp */
+static WINAPI TT_COLD_FN void traced_query_vm_after(HANDLE p, const void *base, int cls, const void *buf, SIZE_T len,
+                                                    SIZE_T *ret, NTSTATUS_ st, const void *ra, const void *mbi_local)
+{
+    void tt_trace_builtin_probe(const char *, const void *, const void *);
+    tt_trace_builtin_probe("NtQueryVirtualMemory", base, ra);
+    if (tt_debug && st < 0) trace_query_vm_fail(p, base, cls, len, ret, st, ra);
+    else if (tt_debug >= 2 && st == 0 && qvm_cls0_sat[0] != 3u)
+        trace_query_vm_ok_k(0, "NtQueryVirtualMemory", p, base, cls, buf, len, ret, ra, mbi_local);
+}
 static WINAPI TT_COLD_FN NTSTATUS_ traced_query_vm(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret, const void *ra)
 {
     void tt_trace_builtin_probe(const char *, const void *, const void *);
     tt_trace_builtin_probe("NtQueryVirtualMemory", base, ra);
     NTSTATUS_ st = nt_query_virtual_memory(p, base, cls, buf, len, ret);
     if (tt_debug && st < 0) trace_query_vm_fail(p, base, cls, len, ret, st, ra);
-    else if (tt_debug >= 2 && st == 0) tt_trace_query_vm_ok("NtQueryVirtualMemory", p, base, cls, buf, len, ret, ra);
+    else if (tt_debug >= 2 && st == 0) trace_query_vm_ok_k(0, "NtQueryVirtualMemory", p, base, cls, buf, len, ret, ra);
     return st;
 }
 static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_virtual_memory_slow(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret)
@@ -8373,24 +8449,30 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_virtual_memory_slow(H
 }
 static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtQueryVirtualMemory(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
-    if (__builtin_expect(tt_syscall_record, 0)) return traced_query_vm(p, base, cls, buf, len, ret, __builtin_return_address(0));
 #ifdef __x86_64__
     if (__builtin_expect(p == (HANDLE)(LONG_PTR)-1 && cls == 0, 1)) {
         struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
         NTSTATUS pst = 0;
-        if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTSTATUS_)pst;
-        if (len < sizeof(MBI_)) return (NTSTATUS_)0xC0000004;
-        if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
-        if ((uintptr_t)base > (uintptr_t)0x7FFFFFFEFFFFull) return ST_INVALID_PARAMETER;
+        NTSTATUS_ st = ST_SUCCESS;
         MBI_ m;
-        DWORD e = 0;
-        SIZE_T n = tt_virtual_query_ms(base, &m, sizeof m, &e);
-        if (!n) return ST_INVALID_PARAMETER;
-        if (!tt_poke_copy_raw(buf, &m, sizeof m)) return ST_ACCESS_VIOLATION;
-        if (ret && !tt_poke_copy_raw(ret, &n, sizeof n)) return ST_ACCESS_VIOLATION;
-        return ST_SUCCESS;
+        bool have_m = false;
+        if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) st = (NTSTATUS_)pst;
+        else if (len < sizeof(MBI_)) st = (NTSTATUS_)0xC0000004;
+        else if (!tt_probe_write_range(buf, len, &pst)) st = (NTSTATUS_)pst;
+        else if ((uintptr_t)base > (uintptr_t)0x7FFFFFFEFFFFull) st = ST_INVALID_PARAMETER;
+        else {
+            DWORD e = 0;
+            SIZE_T n = tt_virtual_query_ms(base, &m, sizeof m, &e);
+            if (!n) st = ST_INVALID_PARAMETER;
+            else if (!tt_poke_copy_raw(buf, &m, sizeof m) || (ret && !tt_poke_copy_raw(ret, &n, sizeof n))) st = ST_ACCESS_VIOLATION;
+            else have_m = true;
+        }
+        if (__builtin_expect(tt_syscall_record, 0))
+            traced_query_vm_after(p, base, cls, buf, len, ret, st, __builtin_return_address(0), have_m ? &m : nullptr);
+        return st;
     }
 #endif
+    if (__builtin_expect(tt_syscall_record, 0)) return traced_query_vm(p, base, cls, buf, len, ret, __builtin_return_address(0));
     return nt_query_virtual_memory_slow(p, base, cls, buf, len, ret);
 }
 /* x86 keeps instruction caches coherent with stores, so there is nothing to flush: what is left are Windows' checks,
@@ -8483,6 +8565,8 @@ static WINAPI TT_NOSP NTSTATUS_ tt_NtCreateKey(HANDLE *out, DWORD access, OBJECT
 }
 static __attribute__((noinline, cold)) void trace_open_key(NTSTATUS_ st, const void *ra, HANDLE *, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG, bool, bool)
 {
+    static thread_local uint32_t count;
+    if (st >= 0 && (tt_debug < 2 || count >= 2000u)) return;
     HANDLE root; std::u16string sub;
     if (!(tt_debug >= 2 || (tt_debug && st < 0)) || reg_path(oa, &root, sub)) return;
     const void *caller = tt_sud_unwrap_caller(ra);
@@ -8492,9 +8576,8 @@ static __attribute__((noinline, cold)) void trace_open_key(NTSTATUS_ st, const v
     if (s.size() > 260) { s.resize(257); s += "..."; }
     if (st < 0 && tt_debug)
         tt_diag_note_fail_slow("reg-ntopen", s.c_str(), (uint32_t)st, caller);
-    if (tt_debug < 2) { tt_set_last_error(saved_err); return; }
-    thread_local uint32_t count;
-    if (count++ >= 2000) { tt_set_last_error(saved_err); return; }
+    if (tt_debug < 2 || count >= 2000u) { tt_set_last_error(saved_err); return; }
+    count++;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);
@@ -8659,14 +8742,13 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_value_key_impl(HANDLE
 /* TITANIA_DEBUG=2: the program's own value reads and their outcome, so a value it misses shows up (as trace_open_key) */
 static __attribute__((noinline, cold)) void trace_query_value(NTSTATUS_ st, const void *ra, HANDLE k, const UNICODE_STRING *name, int cls, void *, ULONG, ULONG *, bool)
 {
+    static thread_local uint32_t count;
+    if (st >= 0 && (tt_debug < 2 || count >= 2000u)) return;
     if (tt_debug < 2 && !(tt_debug && st < 0)) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
     DWORD saved_err = tt_get_last_error();
     extern LONG tt_reg_key_names(HANDLE h, std::u16string *name, std::u16string *cls, std::u16string *path, int *hive, uint64_t *time);
-    void tt_code_name(const void *pc, char *out, size_t n);
-    char c[96];
-    tt_code_name(caller, c, sizeof c);
     NTSTATUS pst = 0;
     std::u16string vn, kn, kc, kp;
     int hive = 3;
@@ -8680,9 +8762,11 @@ static __attribute__((noinline, cold)) void trace_query_value(NTSTATUS_ st, cons
         std::string detail = ks + "\\" + vs;
         tt_diag_note_fail_slow("reg-ntval", detail.c_str(), (uint32_t)st, caller);
     }
-    if (tt_debug < 2) { tt_set_last_error(saved_err); return; }
-    thread_local uint32_t count;
-    if (count++ >= 2000) { tt_set_last_error(saved_err); return; }
+    if (tt_debug < 2 || count >= 2000u) { tt_set_last_error(saved_err); return; }
+    count++;
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
     tt_log("NtQueryValueKey(%p %s%s, name=%s, class=%d) -> 0x%x from %s\n", k, roots[(unsigned)hive < 5 ? hive : 3], ks.c_str(), vs.c_str(), cls, (unsigned)st, c);
     tt_set_last_error(saved_err);
 }

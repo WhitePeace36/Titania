@@ -1620,9 +1620,11 @@ static __attribute__((noinline, cold)) void *sxs_gone_base(const char *name, con
     const std::string at = in_program_dir(name);
     return at.empty() ? NULL : module_base_by_path(at.c_str());
 }
+static thread_local uint32_t gmh_trace_cnt;
 static WINAPI __attribute__((noinline, cold)) void trace_gmh(const char *api, const char *name, HMODULE h, const void *ra)
 {
-    if (!(tt_trace_syscalls || (!h && tt_debug >= 2)) || tt_code_is_titania(ra)) return;
+    if (!(tt_trace_syscalls || (!h && tt_debug >= 2)) || gmh_trace_cnt >= 2000u || tt_code_is_titania(ra)) return;
+    gmh_trace_cnt++;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(ra, c, sizeof c);
@@ -1749,7 +1751,8 @@ static TT_COLD_FN HMODULE gmh_w_slow_or_chained(LPCWSTR name, const void *ra)
 HMODULE tt_gmh_w_internal(LPCWSTR name) { return name ? gmh_w_named(name) : peb_image_base(); }
 static WINAPI __attribute__((noinline, no_stack_protector)) HMODULE tt_GetModuleHandleW(LPCWSTR name)   /* (noinline: not split either, so the return address is the program's) */
 {
-    if (__builtin_expect((uint8_t)tt_syscall_record | (uint8_t)__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0))
+    const bool need_trace = (tt_trace_syscalls || tt_debug >= 2) && gmh_trace_cnt < 2000u;
+    if (__builtin_expect((uint8_t)need_trace | (uint8_t)__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0))
         return gmh_w_slow_or_chained(name, __builtin_return_address(0));
     return __builtin_expect(!name, 1) ? peb_image_base() : gmh_w_named(name);
 }
@@ -2072,7 +2075,8 @@ static TT_COLD_FN HMODULE gmh_a_slow_or_chained(LPCSTR name, const void *ra)
 }
 static WINAPI __attribute__((noinline, no_stack_protector)) HMODULE tt_GetModuleHandleA(LPCSTR name)
 {
-    if (__builtin_expect((uint8_t)tt_syscall_record |
+    const bool need_trace = (tt_trace_syscalls || tt_debug >= 2) && gmh_trace_cnt < 2000u;
+    if (__builtin_expect((uint8_t)need_trace |
                          (uint8_t)__atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE) |
                          (uint8_t)__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0))
         return gmh_a_slow_or_chained(name, __builtin_return_address(0));
@@ -2636,16 +2640,23 @@ extern "C" __attribute__((visibility("hidden"))) WINAPI FARPROC tt_gpa_entry32(H
 #endif
 /* TITANIA_TRACE_SYSCALLS=1: trace guest GetProcAddress failures and all guest GetProcAddress calls from
  * non-module/private-memory callers (unpacked/obfuscated code). Cold WINAPI helper keeps 0 XMM spills on hot path. */
+static thread_local uint32_t gpa_found_said;
 static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LPCSTR name, FARPROC ret, const void *caller)
 {
     if ((ret && !tt_trace_syscalls && tt_debug < 2) || tt_code_is_titania(caller)) return;
     if (ret) {
+        if (!tt_trace_syscalls && gpa_found_said > 2000u) return;
         bool in_mod = tt::with_module_by_addr(caller, [](tt_module *m) { return m != nullptr; });
         if (in_mod && tt_debug < 2) return;
-        thread_local uint32_t said;   /* TITANIA_DEBUG=2: the names that were found too, so many for each thread */
-        if ((in_mod || !tt_trace_syscalls) && said++ >= 2000) {
-            if (said == 2001) tt_log("GetProcAddress: 2000 names on this thread, the others that are found are not logged\n");
-            return;
+        if (in_mod || !tt_trace_syscalls) {
+            if (gpa_found_said >= 2000u) {
+                if (gpa_found_said == 2000u) {
+                    gpa_found_said = 2001u;
+                    tt_log("GetProcAddress: 2000 names on this thread, the others that are found are not logged\n");
+                }
+                return;
+            }
+            gpa_found_said++;
         }
     }
     char mod_name[64] = "";
@@ -2861,11 +2872,15 @@ static TT_COLD_FN FARPROC gpa_slow_or_chained(HMODULE h, LPCSTR name, const void
 }
 extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
 {
-    if (__builtin_expect((uint8_t)tt_syscall_record |
+    const bool trace_found = tt_trace_syscalls || (tt_debug >= 2 && gpa_found_said <= 2000u);
+    if (__builtin_expect((uint8_t)trace_found |
                          (uint8_t)__atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE) |
                          (uint8_t)__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0))
         return gpa_slow_or_chained(h, name, __builtin_return_address(0));
-    return gpa_lookup(h, name, nullptr);
+    FARPROC r = gpa_lookup(h, name, nullptr);
+    if (__builtin_expect(!r && tt_syscall_record, 0))
+        trace_gpa_guest(h, name, nullptr, tt_ntb_caller(__builtin_return_address(0)));
+    return r;
 }
 
 /* delay-load helpers (kernel32/kernelbase): what the linker's __delayLoadHelper2 does, for DLLs built

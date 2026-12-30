@@ -3647,12 +3647,13 @@ static WINAPI TT_NOSP NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, vo
     }
     return nt_write_slow_ms(o, h, ev, apc, apc_ctx, io, buf, len, off, key);
 }
-static WINAPI __attribute__((noinline, cold)) void trace_large_nt_read(const tt_object *o, ULONG len, ULONG_PTR info, NTSTATUS st, const void *ra)
+static WINAPI __attribute__((noinline, cold)) void trace_large_nt_read(const tt_object *o, ULONG len, const IO_STATUS_BLOCK_ *io, ULONG_PTR info, NTSTATUS st, const void *ra)
 {
-    int fd = o->type == TT_OBJ_FILE ? o->u.file.fd : -1;
     extern bool tt_trace_budget(unsigned *n, const char *what);
     static unsigned cnt[64];
     if (!tt_trace_budget(&cnt[(unsigned)st % 64], "NtReadFile")) return;
+    if (io && st != (NTSTATUS)0x103) (void)tt_peek_copy(&info, &io->Information, sizeof info);
+    int fd = o->type == TT_OBJ_FILE ? o->u.file.fd : -1;
     extern void tt_code_name(const void *pc, char *out, size_t n);
     char c[96], fallback[32];
     std::string fname;
@@ -3728,12 +3729,8 @@ static __attribute__((noinline)) NTSTATUS nt_read_slow_ms(tt_object *fobj, HANDL
     if (!len && nt_comm_zero(fobj, io, eobj.get(), has_off, off_val, false, &zs)) return zs;
     if (nt_asynchronous(fobj)) {
         NTSTATUS ast = nt_file_async(h, fobj, eobj.get(), apc, apc_ctx, io, buf, len, has_off, off_val, key_val, false);
-        if (__builtin_expect(tt_debug >= 2 && (len >= 0x10000u || (ast != 0 && ast != (NTSTATUS)0x103)), 0)) {
-            ULONG_PTR ainfo = 0;
-            if (ast != (NTSTATUS)0x103)
-                (void)tt_peek_copy(&ainfo, &io->Information, sizeof ainfo);
-            trace_large_nt_read(fobj, len, ainfo, ast, ra);
-        }
+        if (__builtin_expect(tt_debug >= 2 && (len >= 0x10000u || (ast != 0 && ast != (NTSTATUS)0x103)), 0))
+            trace_large_nt_read(fobj, len, io, 0, ast, ra);
         return ast;
     }
     if (eobj) tt_event_reset(eobj.get());
@@ -3754,7 +3751,7 @@ static __attribute__((noinline)) NTSTATUS nt_read_slow_ms(tt_object *fobj, HANDL
         tt_nt_queue_apc(tt_current(), apc, apc_ctx, io);
     }
     if (__builtin_expect(tt_debug >= 2 && (len >= 0x10000u || st != 0), 0))
-        trace_large_nt_read(fobj, len, (ULONG_PTR)done, st, ra);
+        trace_large_nt_read(fobj, len, nullptr, (ULONG_PTR)done, st, ra);
     return st;
 }
 static WINAPI TT_NOSP NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, void *buf,

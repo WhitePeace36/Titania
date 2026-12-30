@@ -1864,6 +1864,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
         if (refused && !(named && tt_sa_refuses_new(refused, sa_p))) return ntobj_sec_err_to_nt(refused);
         if (!refused) tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, DIR_KIND, sa_p, &init_sd);
     }
+    if (access & 0x0CE00000u) return ST_ACCESS_DENIED;
     const bool priv_sec = !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) || tt_privilege_enabled(8 /* SeSecurityPrivilege */);
     int dir_id = -99;
     bool created_new = false;
@@ -2052,6 +2053,7 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
         if (refused && !(named && tt_sa_refuses_new(refused, sa_p))) return ntobj_sec_err_to_nt(refused);
         if (!refused) tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, SYMLINK_KIND, sa_p, &init_sd);
     }
+    if (access & 0x0CE00000u) return ST_ACCESS_DENIED;
     const bool priv_sec = !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) || tt_privilege_enabled(8 /* SeSecurityPrivilege */);
     bool existed = false;
     std::u16string final_target = target;
@@ -3555,6 +3557,7 @@ static NTSTATUS nt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA 
         refused = own.check(sa_p);
         if (refused && !(!n.empty() && tt_sa_refuses_new(refused, sa_p))) return ntobj_sec_err_to_nt(refused);
     }
+    if (access & 0x0CE00000u) return ST_ACCESS_DENIED;
     const bool priv_sec = !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) || tt_privilege_enabled(8 /* SeSecurityPrivilege */);
     /* named keyed events share this process's namespace index with the other named objects; the
      * lookup and the creation are one step (two creators racing get one object) */

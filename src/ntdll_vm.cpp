@@ -26,6 +26,8 @@
 #include "util/try_alloc.h"
 #include "util/wow64_out.h"
 #include "util/guest_copy.h"
+#include "util/plain_lock.h"
+#include "util/unwind_undo.h"
 #include "nls.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -2384,12 +2386,27 @@ void awe_busy_remove_locked(uint64_t owner)
     }
     if (g_awe_waiters) pthread_cond_broadcast(&g_awe_cv);
 }
-void awe_wait_locked()
+void awe_wait_unwind(void *p)   /* at_end=true: PlainLock-only, zero heap/container mutation */
 {
-    g_awe_waiters++;
-    pthread_cond_wait(&g_awe_cv, &g_awe_lock);
-    g_awe_waiters--;
+    if (!p) return;
+    tt::PlainLock lk(g_awe_lock);
+    if (g_awe_waiters) g_awe_waiters--;
 }
+/* Declares at_end=true UnwindUndo BEFORE ScopedLock so unwind drops g_awe_lock first, and
+ * thread termination while parked in pthread_cond_wait cleanly decrements g_awe_waiters. */
+struct AweWaitGuard {
+    tt::UnwindUndo undo;
+    tt::ScopedLock lk;
+    AweWaitGuard() : undo(nullptr, awe_wait_unwind, /*at_end=*/true), lk(g_awe_lock) {}
+    void wait()
+    {
+        g_awe_waiters++;
+        undo.held((void *)1);
+        pthread_cond_wait(&g_awe_cv, &g_awe_lock);
+        g_awe_waiters--;
+        undo.held(nullptr);
+    }
+};
 void awe_coalesce_vas(const uintptr_t *sorted_vas, size_t n, std::vector<std::pair<uintptr_t, uintptr_t>> &out)
 {
     out.clear();
@@ -2532,7 +2549,7 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
         uint64_t owner = 0;
         int rb_fd = -1;
         {
-            tt::ScopedLock lk(g_awe_lock);
+            AweWaitGuard wg;
             auto &p2s = awe_pfn_to_slot();
             auto &v2p = awe_va_to_pfn();
             auto &p2v = awe_pfn_to_vas();
@@ -2549,7 +2566,7 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
                         if (conflict) break;
                     }
                 }
-                if (conflict) { awe_wait_locked(); continue; }
+                if (conflict) { wg.wait(); continue; }
                 for (ULONG_PTR i = 0; i < allocated; i++) {
                     auto it = p2s.find(staged[i]);
                     if (it == p2s.end()) continue;
@@ -2711,7 +2728,7 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
     if (!bad) {
         std::vector<uintptr_t> unmap_vas;
         std::vector<std::pair<uintptr_t, uintptr_t>> ivs;
-        tt::ScopedLock lk(g_awe_lock);
+        AweWaitGuard wg;
         auto &p2s = awe_pfn_to_slot();
         auto &v2p = awe_va_to_pfn();
         auto &p2v = awe_pfn_to_vas();
@@ -2733,7 +2750,7 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
                 }
             }
             if (bad) break;
-            if (conflict) { awe_wait_locked(); continue; }
+            if (conflict) { wg.wait(); continue; }
 
             size_t busy_need = 0;
             if ((unmap_n && (!unmap_ops.alloc(unmap_n) ||
@@ -2820,8 +2837,8 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
         if (!tt_vm_awe_validate_range(addr, total_bytes)) return ST_INVALID_ADDRESS;
         uint64_t owner = 0;
         {
-            tt::ScopedLock lk(g_awe_lock);
-            while (awe_busy_overlaps_locked(lo, hi)) awe_wait_locked();
+            AweWaitGuard wg;
+            while (awe_busy_overlaps_locked(lo, hi)) wg.wait();
             size_t busy_need = 0;
             if (!tt::checked_add(awe_busy_ranges().size(), (size_t)1u, &busy_need) ||
                 !tt::try_vec_grow(awe_busy_ranges(), busy_need))
@@ -2865,8 +2882,8 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
 
     uint64_t owner = 0;
     {
-        tt::ScopedLock lk(g_awe_lock);
-        while (awe_busy_overlaps_locked(lo, hi)) awe_wait_locked();
+        AweWaitGuard wg;
+        while (awe_busy_overlaps_locked(lo, hi)) wg.wait();
         if (g_awe_fd < 0 || has_dup) return ST_INVALID_PARAMETER;
 
         auto &v2p = awe_va_to_pfn();
@@ -2988,8 +3005,8 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
     awe_coalesce_vas(sorted_vas.p, n, ivs);
     uint64_t owner = 0;
     {
-        tt::ScopedLock lk(g_awe_lock);
-        while (awe_busy_overlaps_any_locked(ivs)) awe_wait_locked();
+        AweWaitGuard wg;
+        while (awe_busy_overlaps_any_locked(ivs)) wg.wait();
         auto &v2p = awe_va_to_pfn();
         auto &p2s = awe_pfn_to_slot();
 
@@ -3100,8 +3117,8 @@ void tt_awe_on_virtual_free(void *base, size_t size, uint64_t gen)
     if (__atomic_load_n(&g_awe_active, __ATOMIC_ACQUIRE) == 0) return;
     uintptr_t lo = (uintptr_t)base;
     uintptr_t hi = (lo <= UINTPTR_MAX - size) ? (lo + size) : UINTPTR_MAX;
-    tt::ScopedLock lk(g_awe_lock);
-    while (awe_busy_overlaps_locked(lo, hi)) awe_wait_locked();
+    AweWaitGuard wg;
+    while (awe_busy_overlaps_locked(lo, hi)) wg.wait();
     auto &v2p = awe_va_to_pfn();
     bool erased = false;
     for (auto it = v2p.lower_bound(lo); it != v2p.end() && it->first < hi; ) {
@@ -3155,6 +3172,7 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
         obj_name = (dpath == u"\\" ? dpath : dpath + u'\\') + obj_name;
     }
 
+    if (desired_access & 0x0CE00000u) return ST_ACCESS_DENIED;
     if ((desired_access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     DWORD granted = map_part_access(desired_access) | (desired_access & 0x01000000u);

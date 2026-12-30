@@ -24903,3 +24903,16 @@ src/dmusic.cpp                        ^test_h52_p2_mshtml_uni9_1440\b
 src/ntdll_syscalls_ext.cpp            ^test_h52_p2_mshtml_uni9_1440\b
 src/util/keep_last_error.h            ^test_h52_p2_mshtml_uni9_1440\b
 tests/test_h52_p2_mshtml_uni9_1440.c  ^test_h52_p2_mshtml_uni9_1440\b
+src/seh.cpp                           ^test_aion2_seh_ntdll_perf_1440\b
+src/seh32.cpp                         ^test_aion2_seh_ntdll_perf_1440\b
+src/seh_diag.h                        ^test_aion2_seh_ntdll_perf_1440\b
+src/ntdll_rtl_ext.cpp                 ^test_aion2_seh_ntdll_perf_1440\b
+src/ntdll.cpp                         ^test_aion2_seh_ntdll_perf_1440\b
+src/sync.cpp                          ^test_aion2_seh_ntdll_perf_1440\b
+src/loader_api.cpp                    ^test_aion2_seh_ntdll_perf_1440\b
+src/file.cpp                          ^test_aion2_seh_ntdll_perf_1440\b
+src/ntdll_obj.cpp                     ^test_aion2_seh_ntdll_perf_1440\b
+src/ntdll_vm.cpp                      ^test_aion2_seh_ntdll_perf_1440\b
+src/ntdll_thread.cpp                  ^test_aion2_seh_ntdll_perf_1440\b
+src/fiber.cpp                         ^test_aion2_seh_ntdll_perf_1440\b
+tests/test_aion2_seh_ntdll_perf_1440.c ^test_aion2_seh_ntdll_perf_1440\b

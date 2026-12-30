@@ -327,6 +327,7 @@ inline thread_local tt_exc_seen_t tt_exc_seen[TT_EXC_SLOTS];   /* (zero-initiali
 inline thread_local tt_exc_code_t tt_exc_code[TT_EXC_CODE_SLOTS];
 inline thread_local uint8_t tt_exc_seen_n;                     /* high-water mark of occupied tt_exc_seen slots */
 inline thread_local uint8_t tt_exc_last_idx;                   /* MRU tt_exc_seen slot for O(1) burst suppression */
+inline thread_local uint8_t tt_exc_last_code_idx;              /* MRU tt_exc_code slot for O(1) multi-site burst suppression */
 inline uint64_t tt_exc_now_ns()
 {
     timespec t; clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
@@ -362,6 +363,7 @@ static __attribute__((noinline, cold)) bool tt_exc_log_this_slow(const EXCEPTION
     tt_exc_code_t *c = tt_exc_find_code(rec->ExceptionCode);
     if (__builtin_expect(c != nullptr && c->count >= TT_EXC_CODE_SHOWN &&
                          c->unique_sites >= TT_EXC_CODE_SHOWN && now - c->last_ns < TT_EXC_QUIET_NS, 0)) {
+        tt_exc_last_code_idx = (uint8_t)(c - tt_exc_code);
         c->last_ns = now;
         uint64_t s = ++c->suppressed;
         if (__builtin_expect(!(s & (s - 1)), 0))
@@ -380,6 +382,7 @@ static __attribute__((noinline, cold)) bool tt_exc_log_this_slow(const EXCEPTION
         }
     }
     if (c && now - c->last_ns < TT_EXC_QUIET_NS) {
+        tt_exc_last_code_idx = (uint8_t)(c - tt_exc_code);
         c->last_ns = now;
         if (new_site && c->unique_sites < TT_EXC_CODE_SHOWN) c->unique_sites++;
         if (c->count >= TT_EXC_CODE_SHOWN) {
@@ -397,6 +400,7 @@ static __attribute__((noinline, cold)) bool tt_exc_log_this_slow(const EXCEPTION
         if (c->suppressed)
             tt_log("exception %#x repeated %llu times across multiple sites in all\n", c->code, (unsigned long long)c->suppressed);
         *c = { rec->ExceptionCode, 1u, 1, 0, now };
+        tt_exc_last_code_idx = (uint8_t)(c - tt_exc_code);
     }
     if (new_site) {
         if (!e) {   /* a free slot, else the least recently seen */
@@ -420,14 +424,68 @@ inline bool tt_exc_log_this(const EXCEPTION_RECORD *rec)
         tt_exc_seen_t &e = tt_exc_seen[tt_exc_last_idx];
         if (__builtin_expect(e.last_ns != 0 && e.code == rec->ExceptionCode &&
                              e.addr == rec->ExceptionAddress && e.repeats >= TT_EXC_SHOWN, 1)) {
+            uint64_t n = e.repeats + 1;
+            if (__builtin_expect((n & 63u) != 0, 1)) {
+                e.repeats = n;
+                if (__builtin_expect((n & (n - 1)) == 0, 0))
+                    tt_log("exception %#x at %p repeated %llu times (identical lines suppressed)\n",
+                           e.code, e.addr, (unsigned long long)n);
+                return false;
+            }
             uint64_t now = tt_exc_now_ns();
             if (__builtin_expect(now - e.last_ns < TT_EXC_QUIET_NS, 1)) {
                 e.last_ns = now;
-                uint64_t n = ++e.repeats;
-                if (__builtin_expect((n & (n - 1)) != 0, 1)) return false;
-                tt_log("exception %#x at %p repeated %llu times (identical lines suppressed)\n",
-                       e.code, e.addr, (unsigned long long)n);
+                e.repeats = n;
+                if (__builtin_expect((n & (n - 1)) == 0, 0))
+                    tt_log("exception %#x at %p repeated %llu times (identical lines suppressed)\n",
+                           e.code, e.addr, (unsigned long long)n);
                 return false;
+            }
+        }
+        /* Multi-site burst-suppressed ExceptionCode fast path:
+         * - Large floods (>= TT_EXC_CODE_SHOWN sites, e.g. AoE4 #UD): O(1) suppression on c.
+         * - Small rings (< TT_EXC_CODE_SHOWN sites, e.g. Aion 2 7-PC INT3 / AoE3 9-PC #UD): once a site's
+         *   repeats >= TT_EXC_SHOWN, suppress inline per-site with coarse clock refresh (preserving per-site
+         *   power-of-two summaries while avoiding tt_exc_log_this_slow & 63/64 clock_gettime calls). */
+        tt_exc_code_t &c = tt_exc_code[tt_exc_last_code_idx];
+        if (__builtin_expect(c.last_ns != 0 && c.code == rec->ExceptionCode && c.count >= TT_EXC_CODE_SHOWN, 1)) {
+            if (c.unique_sites >= TT_EXC_CODE_SHOWN) {
+                uint64_t s = c.suppressed + 1;
+                if (__builtin_expect((s & 63u) != 0, 1)) {
+                    c.suppressed = s;
+                    if (__builtin_expect((s & (s - 1)) == 0, 0))
+                        tt_log("exception %#x repeated %llu times across multiple sites (suppressed)\n",
+                               c.code, (unsigned long long)s);
+                    return false;
+                }
+                uint64_t now = tt_exc_now_ns();
+                if (__builtin_expect(now - c.last_ns < TT_EXC_QUIET_NS, 1)) {
+                    c.last_ns = now;
+                    c.suppressed = s;
+                    if (__builtin_expect((s & (s - 1)) == 0, 0))
+                        tt_log("exception %#x repeated %llu times across multiple sites (suppressed)\n",
+                               c.code, (unsigned long long)s);
+                    return false;
+                }
+            } else if (tt_exc_seen_t *se = tt_exc_find(rec); se && se->repeats >= TT_EXC_SHOWN) {
+                uint64_t n = se->repeats + 1;
+                if (__builtin_expect((n & 63u) != 0, 1)) {
+                    se->repeats = n;
+                    if (__builtin_expect((n & (n - 1)) == 0, 0))
+                        tt_log("exception %#x at %p repeated %llu times (identical lines suppressed)\n",
+                               se->code, se->addr, (unsigned long long)n);
+                    return false;
+                }
+                uint64_t now = tt_exc_now_ns();
+                if (__builtin_expect(now - se->last_ns < TT_EXC_QUIET_NS, 1)) {
+                    se->last_ns = now;
+                    c.last_ns = now;
+                    se->repeats = n;
+                    if (__builtin_expect((n & (n - 1)) == 0, 0))
+                        tt_log("exception %#x at %p repeated %llu times (identical lines suppressed)\n",
+                               se->code, se->addr, (unsigned long long)n);
+                    return false;
+                }
             }
         }
     }
@@ -466,6 +524,8 @@ inline void tt_exc_flush(void)
         e.last_ns = 0;
     }
     tt_exc_seen_n = 0;
+    tt_exc_last_idx = 0;
+    tt_exc_last_code_idx = 0;
     for (tt_exc_code_t &c : tt_exc_code) {
         if (c.last_ns && c.suppressed)
             tt_log("exception %#x repeated %llu times across multiple sites in all\n", c.code, (unsigned long long)c.suppressed);

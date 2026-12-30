@@ -81,6 +81,15 @@ extern char tt___chkstk_p1[], tt___chkstk_p2[], tt___chkstk_p3[];
 extern char tt___chkstk_u1[], tt___chkstk_u2[], tt___chkstk_u3[], tt___chkstk_end[];
 }
 static void unwind_locks_drop(uintptr_t sp);
+extern "C" int tt_xstate_ymm_read_flags(const CONTEXT *c, DWORD f, uint8_t *out, NTSTATUS *st);
+static inline const uint8_t *xstate_ymm_restore_flags(const CONTEXT *c, DWORD f, uint8_t *out, NTSTATUS *st)
+{
+    XstateYmmKind k = (XstateYmmKind)tt_xstate_ymm_read_flags(c, f, out, st);
+    if (k == XstateYmmKind::Active) return out;
+    if (k == XstateYmmKind::InitState) return TT_YMMH_ZERO;
+    return nullptr;
+}
+static inline void seh_frames_left_fast(uintptr_t sp);
 extern "C" void tt_seh_frames_left(uintptr_t sp);
 /* A SetThreadContext made while this thread was inside a raise, an unwind or a longjmp (process_suspend.cpp tt_pe_new) counts from
  * here on: the call is left for it. */
@@ -1620,7 +1629,7 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT
             safe_ctx.FltSave.MxCsr = jb->MxCsr;   /* loaded only with CONTEXT_FLOATING_POINT, as on Windows */
         }
     }
-    tt_seh_frames_left((uintptr_t)safe_ctx.Rsp);   /* before a consolidated unwind's catch block runs */
+    seh_frames_left_fast((uintptr_t)safe_ctx.Rsp);   /* before a consolidated unwind's catch block runs */
     if (__builtin_expect(ddepth > 0 || tt_exc_bt.n > 0 || tt_ldr_init_host != nullptr, 0)) {
         /* The dispatcher contexts of the frames this leaves are gone. A handler may resume from inside an unwind
          * (the .NET Framework's personality routine runs the catch and restores the context itself, RtlUnwindEx
@@ -1729,7 +1738,10 @@ extern "C" WINAPI void __attribute__((noreturn)) tt_rtl_restore_context_c(CONTEX
     alignas(16) uint8_t ymmh[256];
     NTSTATUS st = 0;
     const uint8_t *y = xstate_ymm_restore(ctx, ymmh, &st);
-    if (!y) y = tt_xstate_raise_ymmh(ymmh);
+    if (!y && (tt_xstate_flags() & TT_XS_AVX)) {
+        y = tt_xstate_raise_ymmh(ymmh);
+        if (!y) y = TT_YMMH_ZERO;
+    }
     restore_context(ctx, rec, false, y, live);
 }
 extern "C" void __attribute__((noreturn)) tt_restore_context_ymm(CONTEXT *ctx, const uint8_t *ymmh)
@@ -1958,7 +1970,7 @@ static void asan_unpoison_left_stack(uintptr_t sp)
     if (has_ntb && nhi > nlo) __asan_unpoison_memory_region((const void *)nlo, nhi - nlo);
     if (ahi > alo) __asan_unpoison_memory_region((const void *)alo, ahi - alo);
 }
-extern "C" void tt_seh_frames_left(uintptr_t sp)
+static __attribute__((noinline, cold)) void tt_seh_frames_left_slow(uintptr_t sp)
 {
     if (__builtin_expect(__asan_unpoison_memory_region != nullptr, 0)) asan_unpoison_left_stack(sp);
     if (__builtin_expect(tt_ntb_host_rec != nullptr, 0)) tt_ntb_frames_left(sp);
@@ -1973,13 +1985,39 @@ extern "C" void tt_seh_frames_left(uintptr_t sp)
     /* guards whose frames the jump leaves (the program unwound or longjmp'ed out of a guarded call) */
     if (__builtin_expect(guards.n != 0, 0))
         while (guards.n && frame_left(guards.e[guards.n - 1].sp, sp)) guards.n--;
-    if (__builtin_expect(veh_calls.n != 0, 0)) veh_calls.unwind(sp);
     if (__builtin_expect(nt_continue_apc_ctx != NULL, 0) && frame_left((uintptr_t)nt_continue_apc_ctx, sp)) nt_continue_apc_ctx = NULL;
     if (__builtin_expect(tt_special_run != 0, 0) && frame_left(tt_special_run, sp)) tt_special_run = 0;
     if (__builtin_expect(tt_sys_stack_lo != 0 && tt_sys_stack_cur != tt_sys_stack_top, 0)) tt_syscall_stack_unwind(sp);
     tt_thread *t = tt_current();
     if (__builtin_expect(t->special_apcs != NULL, 0)) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);   /* (it would have run at the end of the wait that is left) */
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
+}
+static inline void seh_frames_left_fast(uintptr_t sp)
+{
+    /* NEVER skip veh_calls.unwind(sp): VEH -> NtContinue holds a live RCU reader stripe. */
+    if (__builtin_expect(veh_calls.n != 0, 0)) veh_calls.unwind(sp);
+    tt_thread *t = tt_current();
+    const uintptr_t active =
+        (uintptr_t)__asan_unpoison_memory_region |
+        (uintptr_t)tt_ntb_host_rec |
+        (uintptr_t)tt_unwind_locks.n |
+        ((uintptr_t)tt_undos.top ^ (uintptr_t)tt_undos.e) |
+        (uintptr_t)tt_unix_call_n |
+        tt_crt_o.frame |
+        tt_heap_noser |
+        top_filter_frame |
+        top_filter_exc_frame |
+        (uintptr_t)guards.n |
+        (uintptr_t)nt_continue_apc_ctx |
+        tt_special_run |
+        (tt_sys_stack_lo ? (tt_sys_stack_cur ^ tt_sys_stack_top) : 0u) |
+        (uintptr_t)t->special_apcs |
+        (uintptr_t)__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED);
+    if (__builtin_expect(active != 0, 0)) tt_seh_frames_left_slow(sp);
+}
+extern "C" void tt_seh_frames_left(uintptr_t sp)
+{
+    seh_frames_left_fast(sp);
 }
 void tt_seh_thread_exit(void)
 {
@@ -2934,7 +2972,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     void *veh_hit = nullptr;
     LONG veh_r = call_veh(&veh_list, rec, orig, &veh_hit);
     if (__builtin_expect(tt_debug >= 2 && veh_hit &&
-            (rec->ExceptionCode == 0xC0000096u || rec->ExceptionCode == 0x80000003u ||
+            (rec->ExceptionCode == 0xC0000096u ||
              rec->ExceptionCode == 0x80000004u || (rec->ExceptionCode == 0xC0000005u && veh_r == -1)), 0))
         trace_veh_disp(rec->ExceptionCode, orig_rip, orig, veh_hit, veh_r);
     if (veh_r == -1) {
@@ -3533,10 +3571,17 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
 }
 static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
 {
+    static_assert(offsetof(CONTEXT, ContextFlags) == 0x30 && offsetof(CONTEXT, Dr0) == 0x48 &&
+                  offsetof(CONTEXT, Rax) == 0x78 && offsetof(CONTEXT, FltSave) == 0x100 &&
+                  offsetof(CONTEXT, VectorRegister) == 0x300 && sizeof(c->FltSave) == 512,
+                  "ucontext_to_context targeted zero layout");
     const greg_t *g = uc->uc_mcontext.gregs;
-    memset(c, 0, sizeof *c);
+    memset(&c->P1Home, 0, offsetof(CONTEXT, ContextFlags));
     c->ContextFlags = CONTEXT_FULL | 0x04u /* CONTEXT_SEGMENTS */ | 0x10u /* CONTEXT_DEBUG_REGISTERS */;
-    if (__builtin_expect(__atomic_load_n(&tt_dr_ever_set, __ATOMIC_ACQUIRE) != 0, 0) && tt_thread_has_teb()) tt_dr_get(tt_current(), c);
+    if (__builtin_expect(__atomic_load_n(&tt_dr_ever_set, __ATOMIC_ACQUIRE) != 0, 0) && tt_thread_has_teb())
+        tt_dr_get(tt_current(), c);
+    else
+        memset(&c->Dr0, 0, offsetof(CONTEXT, Rax) - offsetof(CONTEXT, Dr0));
     c->Rax = g[REG_RAX]; c->Rcx = g[REG_RCX]; c->Rdx = g[REG_RDX]; c->Rbx = g[REG_RBX];
     c->Rsp = g[REG_RSP]; c->Rbp = g[REG_RBP]; c->Rsi = g[REG_RSI]; c->Rdi = g[REG_RDI];
     c->R8 = g[REG_R8]; c->R9 = g[REG_R9]; c->R10 = g[REG_R10]; c->R11 = g[REG_R11];
@@ -3552,8 +3597,13 @@ static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
     if (uc->uc_mcontext.fpregs) {
         /* Copy only 464 bytes (0..463) so Linux's _fpx_sw_bytes ("FPXS") never leaks into FltSave.Reserved4. */
         memcpy(&c->FltSave, uc->uc_mcontext.fpregs, 464);
+        memset((uint8_t *)&c->FltSave + 464, 0, sizeof(c->FltSave) - 464);
         c->MxCsr = uc->uc_mcontext.fpregs->mxcsr;
+    } else {
+        c->MxCsr = 0;
+        memset(&c->FltSave, 0, sizeof c->FltSave);
     }
+    memset(&c->VectorRegister, 0, sizeof(*c) - offsetof(CONTEXT, VectorRegister));
 }
 
 static struct sigaction prev_actions[32];
@@ -4347,7 +4397,8 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
     }
     }
     static uint32_t icb_fr_dumps;
-    if (tt_debug >= 3 || __atomic_fetch_add(&icb_fr_dumps, 1, __ATOMIC_RELAXED) < 2u)
+    if (tt_debug >= 3 || (__atomic_load_n(&icb_fr_dumps, __ATOMIC_RELAXED) < 2u &&
+                          __atomic_fetch_add(&icb_fr_dumps, 1, __ATOMIC_RELAXED) < 2u))
         tt_diag_dump_flight_recorder("icb_fault");
 }
 static __thread bool ac_reported;   /* this thread had its one #AC exception */
@@ -4548,7 +4599,10 @@ static __attribute__((noinline)) void trap_leave(ucontext_t *uc)
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
     return;   /* (make asan/tsan: the frames on the signal stack end one by one) */
 #endif
-    if (!top || magic != 0x46505853 /* FP_XSTATE_MAGIC1 */ || (uint16_t)((uint64_t)g[REG_CSGSFS] >> 48) != ss || (g[REG_EFL] & 0x10000) /* RF */) return;
+    const uint16_t saved_ss = (uint16_t)((uint64_t)g[REG_CSGSFS] >> 48);
+    if (!top || magic != 0x46505853 /* FP_XSTATE_MAGIC1 */ ||
+        (saved_ss != ss && (saved_ss != 0 || (uc->uc_flags & 0x4u /* UC_STRICT_RESTORE_SS */))) ||
+        (g[REG_EFL] & 0x10000) /* RF */) return;
     tt_trap_target = (uintptr_t)g[REG_RIP];
     tt_in_fault_handler--;
     tt_trap_go(uc, top);
@@ -5704,11 +5758,11 @@ static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
  * kernel's probe of the record answers. */
 extern WINAPI CONTEXT *tt_instr_ldr_continue(const CONTEXT *ctx, uintptr_t cur_sp, int ddepth);   /* instrcb.cpp */
 extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);   /* (instrcb.cpp) */
+static __thread uint32_t veh_ntcontinue_trace_cnt;
 static __attribute__((noinline, cold)) void trace_veh_ntcontinue(const CONTEXT *ctx)
 {
-    static __thread uint32_t s_cnt;
-    if (s_cnt >= 16u) return;
-    s_cnt++;
+    if (veh_ntcontinue_trace_cnt >= 16u) return;
+    veh_ntcontinue_trace_cnt++;
     extern void tt_code_name(const void *pc, char *out, size_t n);
     uintptr_t rip = (uintptr_t)ctx->Rip;
     char nm[96];
@@ -5735,68 +5789,80 @@ static inline void nt_continue_test_alert(void)
     }
     if (t) t();
 }
-static __attribute__((noinline)) NTSTATUS nt_continue_avx512(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, uintptr_t cur_sp)
+static inline bool probe_copy_context(CONTEXT *dst, const CONTEXT *src, NTSTATUS *pst)
+{
+    uintptr_t a = (uintptr_t)src, max = tt_probe_user_max(), last = a + sizeof(CONTEXT) - 1u;
+    if (!a || a > max || last < a || last > max) { *pst = STATUS_ACCESS_VIOLATION; return false; }
+    /* rep movsb via tt_poke_copy_raw: single-pass probe+copy with zero vzeroupper (preserves live YMM/ZMM). */
+    if (!tt_poke_copy_raw(dst, src, sizeof(CONTEXT))) {
+        *pst = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    return true;
+}
+static __attribute__((noinline)) NTSTATUS nt_continue_avx512(CONTEXT *ctx, CONTEXT *local_ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, uintptr_t cur_sp)
 {
     alignas(64) uint8_t xs512[2688];
     uint64_t bv = 0;
     NTSTATUS pst = 0;
     uint64_t rfbm = tt_xstate_prepare_avx512(ctx, xs512, &bv, &pst);
     if (pst) return pst;
-    alignas(16) CONTEXT local_ctx;
-    memcpy(&local_ctx, ctx, sizeof local_ctx);
     if (__builtin_expect(tt_ldr_init_host != nullptr, 0)) {
-        if (CONTEXT *resume = tt_instr_ldr_continue(ctx, cur_sp, ddepth)) { memcpy(&local_ctx, resume, sizeof local_ctx); rfbm = 0; caller = nullptr; }
+        if (CONTEXT *resume = tt_instr_ldr_continue(ctx, cur_sp, ddepth)) { memcpy(local_ctx, resume, sizeof *local_ctx); rfbm = 0; caller = nullptr; }
     }
     CONTEXT *prev_apc_ctx = nt_continue_apc_ctx;
-    nt_continue_apc_ctx = &local_ctx;
+    nt_continue_apc_ctx = local_ctx;
     if (test_alert) nt_continue_test_alert();
     else if (deliver_apc) tt_run_apcs();
     nt_continue_apc_ctx = prev_apc_ctx;
-    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0, 0))
-        trace_veh_ntcontinue(&local_ctx);
-    if ((local_ctx.ContextFlags & ~0x00110000u) == 0x10u) { if (tt_dr_need_restore(&local_ctx)) tt_dr_restore(&local_ctx); return 0; }
-    restore_context_local(&local_ctx, &local_ctx, NULL, false, nullptr, caller, caller != nullptr, xs512, rfbm, bv);
+    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && veh_ntcontinue_trace_cnt < 16u, 0))
+        trace_veh_ntcontinue(local_ctx);
+    if ((local_ctx->ContextFlags & ~0x00110000u) == 0x10u) { if (tt_dr_need_restore(local_ctx)) tt_dr_restore(local_ctx); return 0; }
+    restore_context_local(local_ctx, local_ctx, NULL, false, nullptr, caller, caller != nullptr, xs512, rfbm, bv);
 }
-static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, uintptr_t cur_sp)
+static NTSTATUS nt_continue_impl(CONTEXT *ctx, CONTEXT *local_ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, uintptr_t cur_sp)
 {
     if (__builtin_expect(tt_xstate_flags() & TT_XS_AVX512, 0))
-        return nt_continue_avx512(ctx, test_alert, deliver_apc, caller, cur_sp);
+        return nt_continue_avx512(ctx, local_ctx, test_alert, deliver_apc, caller, cur_sp);
     NTSTATUS pst = 0;
-    alignas(16) uint8_t ymmh_buf[256];   /* read XSTATE BEFORE 1,232B memcpy/APCs (no libc vzeroupper yet) */
-    const uint8_t *ymmh = xstate_ymm_restore(ctx, ymmh_buf, &pst);
+    alignas(16) uint8_t ymmh_buf[256];   /* read XSTATE BEFORE any libc vzeroupper / APCs */
+    const uint8_t *ymmh = xstate_ymm_restore_flags(ctx, local_ctx->ContextFlags, ymmh_buf, &pst);
     if (pst) return pst;
-    if (!ymmh) ymmh = tt_xstate_raise_ymmh(ymmh_buf);
-    alignas(16) CONTEXT local_ctx;
-    memcpy(&local_ctx, ctx, sizeof local_ctx);
+    if (!ymmh && (tt_xstate_flags() & TT_XS_AVX)) {
+        ymmh = tt_xstate_raise_ymmh(ymmh_buf);
+        if (!ymmh) ymmh = TT_YMMH_ZERO;
+    }
     if (__builtin_expect(tt_ldr_init_host != nullptr, 0)) {
-        if (CONTEXT *resume = tt_instr_ldr_continue(ctx, cur_sp, ddepth)) { memcpy(&local_ctx, resume, sizeof local_ctx); ymmh = NULL; caller = nullptr; }
+        if (CONTEXT *resume = tt_instr_ldr_continue(ctx, cur_sp, ddepth)) { memcpy(local_ctx, resume, sizeof *local_ctx); ymmh = NULL; caller = nullptr; }
     }
     CONTEXT *prev_apc_ctx = nt_continue_apc_ctx;
-    nt_continue_apc_ctx = &local_ctx;
+    nt_continue_apc_ctx = local_ctx;
     if (test_alert) nt_continue_test_alert();
     else if (deliver_apc) tt_run_apcs();
     nt_continue_apc_ctx = prev_apc_ctx;
-    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0, 0))
-        trace_veh_ntcontinue(&local_ctx);
+    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && veh_ntcontinue_trace_cnt < 16u, 0))
+        trace_veh_ntcontinue(local_ctx);
     /* The debug registers alone, with either architecture's bit or none: they are applied and the call returns (recorded, q1440.handler.NtContinue) */
-    if ((local_ctx.ContextFlags & ~0x00110000u) == 0x10u) { if (tt_dr_need_restore(&local_ctx)) tt_dr_restore(&local_ctx); return 0; }
-    restore_context_local(&local_ctx, &local_ctx, NULL, false, ymmh, caller, caller != nullptr);
+    if ((local_ctx->ContextFlags & ~0x00110000u) == 0x10u) { if (tt_dr_need_restore(local_ctx)) tt_dr_restore(local_ctx); return 0; }
+    restore_context_local(local_ctx, local_ctx, NULL, false, ymmh, caller, caller != nullptr);
 }
 extern "C" WINAPI NTSTATUS tt_NtContinueEx(CONTEXT *ctx, void *arg);
 extern "C" WINAPI NTSTATUS tt_nt_continue_c(CONTEXT *ctx, BOOLEAN alert, const CONTEXT *caller, uintptr_t cur_sp)
 {
     NTSTATUS pst = 0;
-    if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
-    return nt_continue_impl(ctx, alert != 0, false, caller, cur_sp);
+    alignas(16) CONTEXT local_ctx;
+    if (!probe_copy_context(&local_ctx, ctx, &pst)) return pst;
+    return nt_continue_impl(ctx, &local_ctx, alert != 0, false, caller, cur_sp);
 }
 extern "C" WINAPI NTSTATUS tt_nt_continue_ex_c(CONTEXT *ctx, void *arg, const CONTEXT *caller, uintptr_t cur_sp)
 {
     NTSTATUS pst = 0;
-    if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
+    alignas(16) CONTEXT local_ctx;
+    if (!probe_copy_context(&local_ctx, ctx, &pst)) return pst;
     bool test_alert = false, deliver_apc = false;
     NTSTATUS st = tt_parse_continue_arg(arg, &test_alert, &deliver_apc);
     if (st) return st;
-    return nt_continue_impl(ctx, test_alert, deliver_apc, caller, cur_sp);
+    return nt_continue_impl(ctx, &local_ctx, test_alert, deliver_apc, caller, cur_sp);
 }
 static void __attribute__((noinline, cold)) nt_raise_dbg_avx512(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *xs512, uint64_t use_rfbm)
 {

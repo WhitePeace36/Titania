@@ -1348,6 +1348,8 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
     }
     if (o->type == TT_OBJ_PROCESS || o->type == TT_OBJ_THREAD) {
         if (opts & 2 /* DUPLICATE_SAME_ACCESS */) { *want = granted; return true; }
+        /* Win11 ObDuplicateObject: reject reserved high bits (0x0CE00000). */
+        if (access & 0x0CE00000u) return false;
         auto pt_fn = o->type == TT_OBJ_PROCESS ? tt_process_rights : tt_thread_rights;
         DWORD have = (granted & TT_PROCESS_ACCESS_TRACKED) ? (granted & 0x001FFFFFu) : 0x001FFFFFu;
         DWORD sacl = access & 0x01000000u;
@@ -4730,7 +4732,7 @@ static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_cold_ms(DWORD ms, B
 }
 static WINAPI __attribute__((noinline, noipa)) TT_NOSP DWORD tt_SleepEx(DWORD ms, BOOL alertable)
 {
-    if (__builtin_expect(!tt_trace_gate && ms == 0, 1)) {
+    if (__builtin_expect(!tt_frame_trace && ms == 0, 1)) {
         tt_thread *me = tt_current();
         bool fast = !alertable
             ? (!me || !__builtin_expect(special_apc_pending(me), 0))
@@ -4750,7 +4752,7 @@ static WINAPI __attribute__((noinline, noipa)) TT_NOSP DWORD tt_SleepEx(DWORD ms
 }
 static WINAPI __attribute__((noinline, noipa)) TT_NOSP void tt_Sleep(DWORD ms)
 {
-    if (__builtin_expect(!tt_trace_gate && ms == 0, 1)) {
+    if (__builtin_expect(!tt_frame_trace && ms == 0, 1)) {
         tt_thread *me = tt_current();
         if (!me || !__builtin_expect(special_apc_pending(me), 0)) {
 #ifdef __x86_64__
@@ -5246,16 +5248,16 @@ static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracke
  * (UTF-8; quotes, control characters, NULs and lone surrogates escaped as \xNN / \uNNNN, a backslash itself is not), the access, the handle, the last error (kernel32)
  * or NTSTATUS (ntdll) and the caller. Titania's own calls (ntdll's go through kernel32) are left out; the first 2000.
  * n: the name's length in WCHARs, (size_t)-1 for a NUL-terminated one. Callers test tt_debug first. */
+static thread_local int trace_obj_count;
 void tt_trace_obj(const char *fn, const WCHAR *name, size_t n, DWORD access, HANDLE h, DWORD code, bool nt, bool create,
                   const void *caller)
 {
-    thread_local int count;
-    if (!tt_debug) return;
+    if (!tt_debug || trace_obj_count >= 2000) return;
     caller = tt_sud_unwrap_caller(caller);
     if (tt_code_is_titania(caller)) return;
     if (create && (!name || !n || !*name)) return;   /* unnamed */
     if (create && (nt ? !code : h && code != ERROR_ALREADY_EXISTS)) return;   /* a new object */
-    if (count++ >= 2000) return;
+    trace_obj_count++;
     DWORD keep = tt_get_last_error();
     std::string q;
     if (!name) q = "NULL";
@@ -5285,6 +5287,7 @@ void tt_trace_obj(const char *fn, const WCHAR *name, size_t n, DWORD access, HAN
 }
 void tt_trace_objA(const char *fn, const char *name, DWORD access, HANDLE h, bool create, const void *caller)
 {
+    if (!tt_debug || trace_obj_count >= 2000) return;
     DWORD e = tt_get_last_error();
     WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
     tt_trace_obj(fn, w, (size_t)-1, access, h, e, false, create, caller);
@@ -5301,6 +5304,10 @@ static bool trace_read(const void *src, void *dst, size_t n)
 }
 void tt_trace_obj_nt(const char *fn, const void *oa, DWORD access, const HANDLE *out, NTSTATUS st, bool create, const void *caller)
 {
+    if (!tt_debug || trace_obj_count >= 2000) return;
+    if (create && !st) return;   /* new object: tt_trace_obj would drop it */
+    caller = tt_sud_unwrap_caller(caller);
+    if (tt_code_is_titania(caller)) return;
     struct US { USHORT Length, MaximumLength; const WCHAR *Buffer; };
     struct O { ULONG Length; HANDLE RootDirectory; const US *ObjectName; };
     O o = {}; US us = {};

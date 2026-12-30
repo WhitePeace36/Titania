@@ -446,30 +446,94 @@ static WINAPI NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *
     if (cid && named) return ST_INVALID_PARAMETER_MIX;
     if (named) return len_ok ? ST_OBJECT_NAME_NOT_FOUND : ST_INVALID_PARAMETER;   /* ObOpenObjectByName; threads have no names */
     if (!cid) return oa ? ST_INVALID_PARAMETER_MIX : ST_ACCESS_VIOLATION;
+    const DWORD raw_tid = (DWORD)(ULONG_PTR)c.UniqueThread;
+    const DWORD tid = tt_linux_id(raw_tid);
+    const pid_t self_pid = (pid_t)tt_self_pid();
+    tt_object *own = tt_thread_object_by_id(tid);
+    pid_t owner = self_pid;
+    tt_scope scope = TT_SCOPE_PREFIX;
+    if (!own) scope = tt_thread_scope(tid, &owner);
     if (c.UniqueProcess) {   /* both ids (as SystemProcessInformation gives them): the thread must be that process's (bug: another process's never was) */
-        tt_object *own = tt_thread_object_by_id(tt_linux_id((DWORD)(ULONG_PTR)c.UniqueThread));   /* (also one of ours that has ended) */
-        if (own) tt_object_release(own);
-        pid_t owner = (pid_t)tt_self_pid();
-        if (!own) tt_thread_scope(tt_linux_id((DWORD)(ULONG_PTR)c.UniqueThread), &owner);
-        if ((ULONG_PTR)c.UniqueProcess > 0xFFFFFFFFu || tt_linux_id((DWORD)(ULONG_PTR)c.UniqueProcess) != owner || (ULONG_PTR)c.UniqueThread > 0xFFFFFFFFu) return ST_INVALID_CID;
+        if ((ULONG_PTR)c.UniqueProcess > 0xFFFFFFFFu || tt_linux_id((DWORD)(ULONG_PTR)c.UniqueProcess) != owner || (ULONG_PTR)c.UniqueThread > 0xFFFFFFFFu) {
+            if (own) tt_object_release(own);
+            return ST_INVALID_CID;
+        }
     }
-    API(ot, "kernel32", OpenThread, HANDLE (WINAPI *OpenThread_t)(DWORD, BOOL, DWORD));
+    if (!own) {
+        if (scope == TT_SCOPE_HOST) return ST_ACCESS_DENIED;
+        if (scope == TT_SCOPE_NONE || owner == self_pid) return ST_INVALID_CID;
+    }
     KeepLastError keep;
     /* Win11 26100 NtOpenThread access checks: valid CID -> STATUS_PRIVILEGE_NOT_HELD / STATUS_ACCESS_DENIED, invalid CID -> STATUS_INVALID_CID. */
-    bool bad_priv = (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */);
+    const bool bad_priv = (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */);
     DWORD tr = tt_thread_rights(access);
-    bool bad_mask = (tr == TT_PROCESS_ACCESS_TRACKED && !(access & 0x01000000u)) || ((access & ~0xF31FFFFFu) != 0);
+    const bool bad_mask = (tr == TT_PROCESS_ACCESS_TRACKED && !(access & 0x01000000u)) || ((access & ~0xF31FFFFFu) != 0);
     if (bad_priv || bad_mask) {
-        HANDLE probe_h = ot(0x0800 /* THREAD_QUERY_LIMITED_INFORMATION */, FALSE, (DWORD)(ULONG_PTR)c.UniqueThread);
-        if (probe_h) {
-            tt::Ref pr = tt::handle(probe_h, TT_OBJ_THREAD);
-            if (pr) tt_handle_close_if(probe_h, pr.get());
-            return bad_priv ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED;
-        }
-        return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_CID : last_status();
+        if (own) tt_object_release(own);
+        return bad_priv ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED;
     }
-    HANDLE h = ot(access, (attrs & 2) != 0, (DWORD)(ULONG_PTR)c.UniqueThread);
-    NTSTATUS st = h ? ST_SUCCESS : (tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_CID : last_status());
+    const bool inherit = (attrs & 2) != 0;
+    HANDLE h = NULL;
+    NTSTATUS st = ST_SUCCESS;
+    if (!own) {
+        extern bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights);
+        extern HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access, bool inherit = false, const void *sa = nullptr);
+        extern DWORD tt_rthread_open_check(HANDLE h, DWORD desired, DWORD *rights);
+        DWORD rights = tr;
+        if (access & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
+        const bool max = (access & 0x02000000u /* MAXIMUM_ALLOWED */) != 0;
+        DWORD exp_rights = 0;
+        if (max) {
+            DWORD non_max = access & ~0x02000000u;
+            exp_rights = non_max & 0x011FFFFFu;
+            if (non_max & 0x80000000u) exp_rights |= 0x00020048u;
+            if (non_max & 0x40000000u) exp_rights |= 0x00020437u;
+            if (non_max & 0x20000000u) exp_rights |= 0x00121800u;
+            if (non_max & 0x10000000u) exp_rights |= 0x001FFFFFu;
+        }
+        if (tt_access_limited() && !tt_open_thread_mic(owner, &rights, max, exp_rights)) {
+            st = ST_ACCESS_DENIED;
+        } else {
+            h = tt_rthread_open_access((DWORD)owner, tid, rights, inherit, nullptr);
+            if (!h) {
+                const DWORD e = tt_get_last_error();
+                st = e == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : e == ERROR_NOT_ENOUGH_MEMORY ? ST_NO_MEMORY : ST_INVALID_CID;
+            } else {
+                tt::Ref pinned = tt::handle(h, TT_OBJ_THREAD);
+                const DWORD before = rights;
+                if (DWORD e = tt_rthread_open_check(h, access, &rights)) {
+                    if (pinned) tt_handle_close_if(h, pinned.get());
+                    h = NULL;
+                    st = e == 1314 ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED;
+                } else if (rights != before) {
+                    tt_handle_set_access(h, rights);
+                }
+            }
+        }
+    } else if (!access) {
+        tt_object_release(own);
+        st = ST_ACCESS_DENIED;
+    } else {
+        extern DWORD tt_object_open_check(tt_object *o, DWORD desired, DWORD *granted_out);
+        extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+        DWORD granted_sd = 0;
+        if (DWORD se = tt_object_open_check(own, access, &granted_sd)) {
+            tt_object_release(own);
+            st = se == 1314 ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED;
+        } else {
+            DWORD rights = (access & 0x02000000u) && granted_sd
+                ? (granted_sd == 0x001FFFFFu ? 0 : (granted_sd | TT_PROCESS_ACCESS_TRACKED))
+                : tr;
+            if (!(access & 0x02000000u)) {
+                DWORD cur = rights ? (rights & 0x001FFFFFu) : 0x001FFFFFu;
+                DWORD stripped = cur & 0x000C0000u & ~granted_sd;
+                if (stripped) rights = (cur & ~stripped) | TT_PROCESS_ACCESS_TRACKED;
+            }
+            if (access & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
+            h = tt_handle_alloc_flags_access(own, inherit ? 1u : 0u, rights);
+            if (!h) { tt_object_release(own); st = ST_NO_MEMORY; }
+        }
+    }
     if (h) {
         tt::Ref ho = tt::handle(h, TT_OBJ_THREAD);
         if (!tt_poke_copy(out, &h, sizeof h)) {
@@ -721,17 +785,26 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
         if (non_max & 0x10000000u) exp_rights |= 0x001FFFFFu;
     }
     KeepLastError keep;
+    const DWORD self_pid = tt_self_pid();
+    const bool limited = tt_access_limited();
+    const bool need_host_max_check = max && (access & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS)) != 0;
     for (DWORD pid : pids) {
         if (have_prev && (rev ? pid >= prev_pid : pid <= prev_pid)) continue;
-        tt_scope scope = tt_process_scope(pid);
-        if (!scope) continue;   /* Idle and System (proclist.cpp): listed, never opened */
+        if (!pid || (pid_t)pid == TT_SYSTEM_ID) continue;   /* Idle and System (proclist.cpp): listed, never opened */
         DWORD rights = tt_process_rights(access);
         if (access & 0x01000000u)
             rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
-        if (access && scope == TT_SCOPE_PREFIX && !tt_open_process_mic((pid_t)pid, &rights, max, exp_rights))
-            continue;   /* access denied by MIC */
+        bool pass_max = max;
+        if (pid == self_pid) {
+            if (limited && !tt_open_process_mic((pid_t)pid, &rights, max, exp_rights)) continue;
+        } else if (limited || need_host_max_check) {
+            tt_scope scope = tt_process_scope(pid);
+            if (!scope) continue;
+            if (scope == TT_SCOPE_PREFIX && limited && !tt_open_process_mic((pid_t)pid, &rights, max, exp_rights))
+                continue;   /* access denied by MIC */
+            if (scope == TT_SCOPE_HOST && need_host_max_check) pass_max = false;
+        }
         tt_set_last_error(0);
-        const bool pass_max = scope == TT_SCOPE_HOST ? (max && !(access & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS))) : max;
         extern HANDLE tt_spawn_open_access_ex(DWORD pid, DWORD access, bool max, bool inherit);
         HANDLE h = tt_spawn_open_access_ex(pid, rights, pass_max, (attrs & 2 /* OBJ_INHERIT */) != 0);
         if (!h) {

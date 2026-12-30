@@ -2050,23 +2050,87 @@ NTSTATUS tt_xstate_get(CONTEXT *c, const uint8_t *ymmh)
 /* Set{Thread}Context / NtContinue's XSTATE part: the YMM upper halves to load into out, or NULL (*st an error, or
  * nothing to load). Only a Mask with AVX loads them (and, compacted, a CompactionMask that holds AVX): a context
  * without the AVX bit leaves the thread's YMM state as it is. */
-/* Single-probe XState YMM reader: 0=None, 1=InitState (covered, Mask&4==0; skips 256B payload probe), 2=Active. */
+/* Fault-safe single-pass range+copy for XState (rep movsb via poke_copy_raw_impl: zero vzeroupper). */
+static inline bool xs_copy_checked(void *dst, const void *src, size_t n, NTSTATUS *st, bool allow_host)
+{
+    uintptr_t a = (uintptr_t)src;
+    uintptr_t last = a + n - 1;
+    if (!a || last < a) { *st = STATUS_ACCESS_VIOLATION; return false; }
+    if (a <= tt_probe_user_max()) {
+        if (last > tt_probe_user_max()) { *st = STATUS_ACCESS_VIOLATION; return false; }
+        if (!poke_copy_raw_impl(dst, src, n, nullptr)) {
+            *st = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
+            return false;
+        }
+        return true;
+    }
+    if (!allow_host || !tt_mem_readable(src, n) || !poke_copy_raw_impl(dst, src, n, nullptr)) {
+        *st = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    return true;
+}
+
+/* Single-probe XState YMM reader with caller-supplied ContextFlags:
+ * 0=None, 1=InitState (covered, Mask&4==0; skips 256B payload copy), 2=Active. */
+extern "C" int tt_xstate_ymm_read_flags(const CONTEXT *c, DWORD f, uint8_t *out, NTSTATUS *st)
+{
+    *st = ST_SUCCESS;
+    if ((f & kXState) != kXState || !(tt_xstate_flags() & TT_XS_AVX)) return 0;
+    const bool allow_host = (uintptr_t)c > tt_probe_user_max();
+    const CONTEXT_EX_ *exp = (const CONTEXT_EX_ *)(c + 1);
+    CONTEXT_EX_ ex;
+    XSAVE_AREA_HEADER_ h;
+    const XSAVE_AREA_HEADER_ *xs = nullptr;
+    ULONG len = 0;
+    /* Coalesce CONTEXT_EX + aligned XSAVE_AREA_HEADER into a single same-page copy on the fault-frame fast path. */
+    constexpr size_t kFastSpan = 88u + sizeof(XSAVE_AREA_HEADER_);
+    uintptr_t ea = (uintptr_t)exp;
+    if (!allow_host && ea && (ea & 4095u) <= 4096u - kFastSpan && ea + kFastSpan - 1u <= tt_probe_user_max()) {
+        alignas(8) uint8_t hdr_buf[kFastSpan];
+        if (!poke_copy_raw_impl(hdr_buf, exp, kFastSpan, nullptr)) {
+            *st = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
+            return 0;
+        }
+        memcpy(&ex, hdr_buf, sizeof ex);
+        if (ex.Legacy.Offset != -(LONG)sizeof(CONTEXT) || ex.All.Offset != -(LONG)sizeof(CONTEXT)) return 0;
+        if (ex.XState.Offset < (LONG)sizeof(CONTEXT_EX_) || ex.XState.Length < kXsMin || ex.XState.Length > xs_max_len()) {
+            *st = ST_INVALID_PARAMETER;
+            return 0;
+        }
+        xs = (const XSAVE_AREA_HEADER_ *)((const BYTE *)exp + ex.XState.Offset);
+        if ((uintptr_t)xs < ea) { *st = ST_INVALID_PARAMETER; return 0; }
+        len = ex.XState.Length;
+        if ((size_t)ex.XState.Offset <= 88u) {
+            memcpy(&h, hdr_buf + ex.XState.Offset, sizeof h);
+        } else if (!xs_copy_checked(&h, xs, sizeof h, st, false)) {
+            return 0;
+        }
+    } else {
+        if (!xs_copy_checked(&ex, exp, sizeof ex, st, allow_host)) return 0;
+        if (ex.Legacy.Offset != -(LONG)sizeof(CONTEXT) || ex.All.Offset != -(LONG)sizeof(CONTEXT)) return 0;
+        if (ex.XState.Offset < (LONG)sizeof(CONTEXT_EX_) || ex.XState.Length < kXsMin || ex.XState.Length > xs_max_len()) {
+            *st = ST_INVALID_PARAMETER;
+            return 0;
+        }
+        xs = (const XSAVE_AREA_HEADER_ *)((const BYTE *)exp + ex.XState.Offset);
+        if ((uintptr_t)xs < ea) { *st = ST_INVALID_PARAMETER; return 0; }
+        len = ex.XState.Length;
+        if (!xs_copy_checked(&h, xs, sizeof h, st, allow_host)) return 0;
+    }
+    if ((h.CompactionMask & kCompacted) && !(h.CompactionMask & 4)) return 0;
+    if (!(h.Mask & 4)) return 1;
+    if (len < kXsFull) { *st = ST_BUFFER_OVERFLOW; return 0; }
+    if (!xs_copy_checked(out, (const BYTE *)xs + kXsAvx, 256, st, allow_host)) return 0;
+    return 2;
+}
 extern "C" int tt_xstate_ymm_read(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
 {
     *st = ST_SUCCESS;
     const bool allow_host = (uintptr_t)c > tt_probe_user_max();
     DWORD f;
-    if (!xs_read_val(&c->ContextFlags, &f, st, allow_host) || (f & kXState) != kXState || !(tt_xstate_flags() & TT_XS_AVX)) return 0;
-    ULONG len = 0;
-    XSAVE_AREA_HEADER_ h;
-    const XSAVE_AREA_HEADER_ *xs = ctx_xstate_hdr(c, &h, &len, st, allow_host);
-    if (!xs) return 0;
-    if ((h.CompactionMask & kCompacted) && !(h.CompactionMask & 4)) return 0;
-    if (!(h.Mask & 4)) return 1;
-    if (len < kXsFull) { *st = ST_BUFFER_OVERFLOW; return 0; }
-    if (!xs_read_range((const BYTE *)xs + kXsAvx, 256, st, allow_host)) return 0;
-    if (!tt_peek_copy(out, (const BYTE *)xs + kXsAvx, 256)) { *st = ST_ACCESS_VIOLATION; return 0; }
-    return 2;
+    if (!xs_copy_checked(&f, &c->ContextFlags, sizeof f, st, allow_host)) return 0;
+    return tt_xstate_ymm_read_flags(c, f, out, st);
 }
 const uint8_t *tt_xstate_ymm_in(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
 {
@@ -2126,7 +2190,11 @@ const uint8_t *tt_xstate_raise_ymmh(uint8_t *buf)
 {
     if (!(tt_xstate_flags() & TT_XS_AVX)) return nullptr;
     tt_ymmh_save(buf);
-    return buf;
+    const uint64_t *p = (const uint64_t *)buf;
+    uint64_t nz = 0;
+    constexpr unsigned nq = TT_64 ? 32u : 16u;
+    for (unsigned i = 0; i < nq; i++) nz |= p[i];
+    return nz ? buf : nullptr;
 }
 void tt_xstate_raise(CONTEXT *c, const uint8_t *ymmh)
 {

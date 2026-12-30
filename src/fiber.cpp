@@ -143,11 +143,19 @@ static std::vector<tt_cross_park> cross_parks;
 static std::vector<tt_held_park> held_parks;
 static uint32_t cross_park_pending = 0;
 static uint32_t held_park_pending = 0;
+extern "C" { __attribute__((visibility("hidden"))) uint32_t tt_fiber_park_pending = 0; }
+static inline void sync_park_pending_locked(void)
+{
+    uint32_t h = (uint32_t)held_parks.size(), c = (uint32_t)cross_parks.size();
+    __atomic_store_n(&held_park_pending, h, __ATOMIC_RELEASE);
+    __atomic_store_n(&cross_park_pending, c, __ATOMIC_RELEASE);
+    __atomic_store_n(&tt_fiber_park_pending, h | c, __ATOMIC_RELEASE);
+}
 static void cross_park_push_locked(uint64_t owner_serial, int dec_sys, int dec_ntb)
 {
     if (!dec_sys && !dec_ntb) return;
     cross_parks.push_back({ owner_serial, dec_sys, dec_ntb });
-    __atomic_store_n(&cross_park_pending, (uint32_t)cross_parks.size(), __ATOMIC_RELEASE);
+    sync_park_pending_locked();
 }
 #ifdef __x86_64__
 static bool ntb_rec_in_range(const tt_ntb_host_frame *r, uintptr_t lo, uintptr_t hi)
@@ -192,7 +200,7 @@ static void fiber_release_held_slow(tt_thread *t, uintptr_t cur_sp, bool exiting
         }
         i++;
     }
-    __atomic_store_n(&held_park_pending, (uint32_t)held_parks.size(), __ATOMIC_RELEASE);
+    sync_park_pending_locked();
     pthread_mutex_unlock(&conv_fiber_lock);
 }
 static void fiber_reclaim_parked_slow(tt_thread *t, uintptr_t cur_sp)
@@ -209,7 +217,7 @@ static void fiber_reclaim_parked_slow(tt_thread *t, uintptr_t cur_sp)
         }
         i++;
     }
-    __atomic_store_n(&cross_park_pending, (uint32_t)cross_parks.size(), __ATOMIC_RELEASE);
+    sync_park_pending_locked();
     pthread_mutex_unlock(&conv_fiber_lock);
 #ifdef __x86_64__
     if (tot_ntb) {
@@ -289,7 +297,7 @@ static __attribute__((noinline, cold)) void fiber_park_sys32_after(
             pthread_mutex_lock(&conv_fiber_lock);
             held_parks.push_back({ park->owner_serial, resumed->serial, from,
                                    park->owner_sys_lo, park->owner_sys_hi, 0, 0, 1, 0 });
-            __atomic_store_n(&held_park_pending, (uint32_t)held_parks.size(), __ATOMIC_RELEASE);
+            sync_park_pending_locked();
             pthread_mutex_unlock(&conv_fiber_lock);
         }
     }
@@ -418,7 +426,7 @@ extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp)
             }
             i++;
         }
-        __atomic_store_n(&cross_park_pending, (uint32_t)cross_parks.size(), __ATOMIC_RELEASE);
+        sync_park_pending_locked();
         pthread_mutex_unlock(&conv_fiber_lock);
     }
     if (!__atomic_load_n(&conv_fiber_count, __ATOMIC_ACQUIRE)) return;
@@ -883,7 +891,7 @@ static __attribute__((noinline, cold)) void fiber_switch_post_park_slow(tt_fiber
         held_parks.push_back({ p->owner_serial, resumed->serial, from,
                                p->owner_sys_lo, p->owner_sys_hi, p->owner_ntb_lo, p->owner_ntb_hi,
                                p->parked_sys, p->has_ntb_frames });
-        __atomic_store_n(&held_park_pending, (uint32_t)held_parks.size(), __ATOMIC_RELEASE);
+        sync_park_pending_locked();
         pthread_mutex_unlock(&conv_fiber_lock);
     }
 }
@@ -1157,7 +1165,7 @@ static WINAPI void tt_DeleteFiber(void *fiber)
                 }
                 i++;
             }
-            __atomic_store_n(&held_park_pending, (uint32_t)held_parks.size(), __ATOMIC_RELEASE);
+            sync_park_pending_locked();
             pthread_mutex_unlock(&conv_fiber_lock);
         }
         if (__builtin_expect(fiber_park_pending(), 0))
