@@ -583,8 +583,9 @@ static size_t align8(size_t n) { return (n + 7u) & ~(size_t)7u; }
 
 static ULONG prop_data_size(const SPropValue *p)
 {
-    if (!p || !tt_mem_readable(p, sizeof(SPropValue))) return 0;
-    USHORT pt = PROP_TYPE(p->ulPropTag);
+    SPropValue sv = {};
+    if (!p || !tt_probe_peek_copy(&sv, p, sizeof sv)) return 0;
+    USHORT pt = PROP_TYPE(sv.ulPropTag);
     switch (pt) {
     case PT_UNSPECIFIED: case PT_NULL: case PT_OBJECT: return 0;
     case PT_I2: case PT_BOOLEAN: return sizeof(SHORT);
@@ -593,25 +594,25 @@ static ULONG prop_data_size(const SPropValue *p)
     case PT_DOUBLE: case PT_APPTIME: return sizeof(DOUBLE);
     case PT_CURRENCY: case PT_I8: return sizeof(LONGLONG);
     case PT_SYSTIME: return sizeof(MapiFileTime);
-    case PT_CLSID: return p->Value.lpguid ? sizeof(GUID) : 0;
+    case PT_CLSID: return sv.Value.lpguid ? sizeof(GUID) : 0;
     case PT_STRING8: {
-        if (!p->Value.lpszA) return 0;
+        if (!sv.Value.lpszA) return 0;
         size_t len = 0;
-        if (!tt_safe_cstrnlen(p->Value.lpszA, SIZE_MAX, &len) || len >= UINT32_MAX) return 0;
+        if (!tt_safe_cstrnlen(sv.Value.lpszA, SIZE_MAX, &len) || len >= UINT32_MAX) return 0;
         return (ULONG)(len + 1);
     }
     case PT_UNICODE: {
-        if (!p->Value.lpszW) return 0;
+        if (!sv.Value.lpszW) return 0;
         size_t len = 0, b = 0;
-        if (!tt_safe_cwcsnlen(p->Value.lpszW, SIZE_MAX / sizeof(WCHAR), &len) ||
+        if (!tt_safe_cwcsnlen(sv.Value.lpszW, SIZE_MAX / sizeof(WCHAR), &len) ||
             !checked_mul_sz(len + 1, sizeof(WCHAR), &b) || b > UINT32_MAX) return 0;
         return (ULONG)b;
     }
-    case PT_BINARY: return p->Value.bin.cb;
+    case PT_BINARY: return sv.Value.bin.cb;
     default:
         if (pt & MV_FLAG) {
             USHORT base = pt & (USHORT)~(MV_FLAG | MV_INSTANCE);
-            ULONG c = p->Value.MVl.cValues;
+            ULONG c = sv.Value.MVl.cValues;
             size_t bytes = 0;
             ULONG total = 0;
             switch (base) {
@@ -622,38 +623,50 @@ static ULONG prop_data_size(const SPropValue *p)
             case PT_CURRENCY: case PT_I8: return checked_mul_sz(c, sizeof(LONGLONG), &bytes) && bytes <= UINT32_MAX ? (ULONG)bytes : 0;
             case PT_SYSTIME: return checked_mul_sz(c, sizeof(MapiFileTime), &bytes) && bytes <= UINT32_MAX ? (ULONG)bytes : 0;
             case PT_CLSID: return checked_mul_sz(c, sizeof(GUID), &bytes) && bytes <= UINT32_MAX ? (ULONG)bytes : 0;
-            case PT_BINARY:
+            case PT_BINARY: {
                 if (!c) return 0;
-                if (!p->Value.MVbin.lpbin || !checked_mul_sz(c, sizeof(SBinary), &bytes) || !tt_mem_readable(p->Value.MVbin.lpbin, bytes)) return 0;
+                const SBinary *lpbin = sv.Value.MVbin.lpbin;
+                if (!lpbin || !checked_mul_sz(c, sizeof(SBinary), &bytes) || !tt_mem_readable(lpbin, bytes)) return 0;
                 for (ULONG i = 0; i < c; i++) {
-                    if (__builtin_add_overflow(total, p->Value.MVbin.lpbin[i].cb, &total)) return 0;
+                    SBinary sb = {};
+                    if (!tt_probe_peek_copy(&sb, lpbin + i, sizeof sb)) return 0;
+                    if (__builtin_add_overflow(total, sb.cb, &total)) return 0;
                 }
                 return total;
-            case PT_STRING8:
+            }
+            case PT_STRING8: {
                 if (!c) return 0;
-                if (!p->Value.MVszA.lppszA || !checked_mul_sz(c, sizeof(LPSTR), &bytes) || !tt_mem_readable(p->Value.MVszA.lppszA, bytes)) return 0;
+                const LPSTR *arr = sv.Value.MVszA.lppszA;
+                if (!arr || !checked_mul_sz(c, sizeof(LPSTR), &bytes) || !tt_mem_readable(arr, bytes)) return 0;
                 for (ULONG i = 0; i < c; i++) {
-                    if (p->Value.MVszA.lppszA[i]) {
+                    LPSTR s = nullptr;
+                    if (!tt_probe_peek_copy(&s, arr + i, sizeof s)) return 0;
+                    if (s) {
                         size_t l = 0;
-                        if (tt_safe_cstrnlen(p->Value.MVszA.lppszA[i], SIZE_MAX, &l)) {
+                        if (tt_safe_cstrnlen(s, SIZE_MAX, &l)) {
                             if (l >= UINT32_MAX || __builtin_add_overflow(total, (ULONG)(l + 1), &total)) return 0;
                         }
                     }
                 }
                 return total;
-            case PT_UNICODE:
+            }
+            case PT_UNICODE: {
                 if (!c) return 0;
-                if (!p->Value.MVszW.lppszW || !checked_mul_sz(c, sizeof(LPWSTR), &bytes) || !tt_mem_readable(p->Value.MVszW.lppszW, bytes)) return 0;
+                const LPWSTR *arr = sv.Value.MVszW.lppszW;
+                if (!arr || !checked_mul_sz(c, sizeof(LPWSTR), &bytes) || !tt_mem_readable(arr, bytes)) return 0;
                 for (ULONG i = 0; i < c; i++) {
-                    if (p->Value.MVszW.lppszW[i]) {
+                    LPWSTR s = nullptr;
+                    if (!tt_probe_peek_copy(&s, arr + i, sizeof s)) return 0;
+                    if (s) {
                         size_t l = 0, b = 0;
-                        if (tt_safe_cwcsnlen(p->Value.MVszW.lppszW[i], SIZE_MAX / sizeof(WCHAR), &l)) {
+                        if (tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &l)) {
                             if (!checked_mul_sz(l + 1, sizeof(WCHAR), &b) || b > UINT32_MAX ||
                                 __builtin_add_overflow(total, (ULONG)b, &total)) return 0;
                         }
                     }
                 }
                 return total;
+            }
             default: return 0;
             }
         }
@@ -663,60 +676,72 @@ static ULONG prop_data_size(const SPropValue *p)
 
 static bool prop_bad_one(const SPropValue *p)
 {
-    if (!p || !tt_mem_readable(p, sizeof(SPropValue))) return true;
-    USHORT pt = PROP_TYPE(p->ulPropTag);
+    SPropValue sv = {};
+    if (!p || !tt_probe_peek_copy(&sv, p, sizeof sv)) return true;
+    USHORT pt = PROP_TYPE(sv.ulPropTag);
     if (!is_valid_prop_type(pt)) return true;
-    if (pt == PT_CLSID) return !p->Value.lpguid || !tt_mem_readable(p->Value.lpguid, sizeof(GUID));
+    if (pt == PT_CLSID) return !sv.Value.lpguid || !tt_mem_readable(sv.Value.lpguid, sizeof(GUID));
     if (pt == PT_STRING8) {
         size_t len = 0;
-        return !p->Value.lpszA || !tt_safe_cstrnlen(p->Value.lpszA, SIZE_MAX, &len);
+        return !sv.Value.lpszA || !tt_safe_cstrnlen(sv.Value.lpszA, SIZE_MAX, &len);
     }
     if (pt == PT_UNICODE) {
         size_t len = 0;
-        return !p->Value.lpszW || !tt_safe_cwcsnlen(p->Value.lpszW, SIZE_MAX / sizeof(WCHAR), &len);
+        return !sv.Value.lpszW || !tt_safe_cwcsnlen(sv.Value.lpszW, SIZE_MAX / sizeof(WCHAR), &len);
     }
     if (pt == PT_BINARY) {
-        if (p->Value.bin.cb && (!p->Value.bin.lpb || !tt_mem_readable(p->Value.bin.lpb, p->Value.bin.cb)))
+        if (sv.Value.bin.cb && (!sv.Value.bin.lpb || !tt_mem_readable(sv.Value.bin.lpb, sv.Value.bin.cb)))
             return true;
         return false;
     }
     if (pt & MV_FLAG) {
-        ULONG c = p->Value.MVl.cValues;
+        ULONG c = sv.Value.MVl.cValues;
         if (c == 0) return false;
         USHORT base = pt & (USHORT)~(MV_FLAG | MV_INSTANCE);
-        if (!p->Value.MVl.lpl) return true;
+        if (!sv.Value.MVl.lpl) return true;
         size_t bytes = 0;
         auto chk = [&](const void *ptr, size_t elem) -> bool {
             return !checked_mul_sz(c, elem, &bytes) || !tt_mem_readable(ptr, bytes);
         };
         switch (base) {
-        case PT_I2: return chk(p->Value.MVi.lpi, sizeof(SHORT));
-        case PT_LONG: return chk(p->Value.MVl.lpl, sizeof(LONG));
-        case PT_R4: return chk(p->Value.MVflt.lpflt, sizeof(float));
-        case PT_DOUBLE: case PT_APPTIME: return chk(p->Value.MVdbl.lpdbl, sizeof(DOUBLE));
-        case PT_CURRENCY: case PT_I8: return chk(p->Value.MVli.lpli, sizeof(LONGLONG));
-        case PT_SYSTIME: return chk(p->Value.MVft.lpft, sizeof(MapiFileTime));
-        case PT_CLSID: return chk(p->Value.MVguid.lpguid, sizeof(GUID));
-        case PT_BINARY:
-            if (chk(p->Value.MVbin.lpbin, sizeof(SBinary))) return true;
-            for (ULONG i = 0; i < c; i++)
-                if (p->Value.MVbin.lpbin[i].cb && (!p->Value.MVbin.lpbin[i].lpb || !tt_mem_readable(p->Value.MVbin.lpbin[i].lpb, p->Value.MVbin.lpbin[i].cb)))
+        case PT_I2: return chk(sv.Value.MVi.lpi, sizeof(SHORT));
+        case PT_LONG: return chk(sv.Value.MVl.lpl, sizeof(LONG));
+        case PT_R4: return chk(sv.Value.MVflt.lpflt, sizeof(float));
+        case PT_DOUBLE: case PT_APPTIME: return chk(sv.Value.MVdbl.lpdbl, sizeof(DOUBLE));
+        case PT_CURRENCY: case PT_I8: return chk(sv.Value.MVli.lpli, sizeof(LONGLONG));
+        case PT_SYSTIME: return chk(sv.Value.MVft.lpft, sizeof(MapiFileTime));
+        case PT_CLSID: return chk(sv.Value.MVguid.lpguid, sizeof(GUID));
+        case PT_BINARY: {
+            const SBinary *lpbin = sv.Value.MVbin.lpbin;
+            if (chk(lpbin, sizeof(SBinary))) return true;
+            for (ULONG i = 0; i < c; i++) {
+                SBinary sb = {};
+                if (!tt_probe_peek_copy(&sb, lpbin + i, sizeof sb)) return true;
+                if (sb.cb && (!sb.lpb || !tt_mem_readable(sb.lpb, sb.cb)))
                     return true;
-            return false;
-        case PT_STRING8:
-            if (chk(p->Value.MVszA.lppszA, sizeof(LPSTR))) return true;
-            for (ULONG i = 0; i < c; i++) {
-                size_t l = 0;
-                if (!p->Value.MVszA.lppszA[i] || !tt_safe_cstrnlen(p->Value.MVszA.lppszA[i], SIZE_MAX, &l)) return true;
             }
             return false;
-        case PT_UNICODE:
-            if (chk(p->Value.MVszW.lppszW, sizeof(LPWSTR))) return true;
+        }
+        case PT_STRING8: {
+            const LPSTR *arr = sv.Value.MVszA.lppszA;
+            if (chk(arr, sizeof(LPSTR))) return true;
             for (ULONG i = 0; i < c; i++) {
+                LPSTR s = nullptr;
                 size_t l = 0;
-                if (!p->Value.MVszW.lppszW[i] || !tt_safe_cwcsnlen(p->Value.MVszW.lppszW[i], SIZE_MAX / sizeof(WCHAR), &l)) return true;
+                if (!tt_probe_peek_copy(&s, arr + i, sizeof s) || !s || !tt_safe_cstrnlen(s, SIZE_MAX, &l)) return true;
             }
             return false;
+        }
+        case PT_UNICODE: {
+            const LPWSTR *arr = sv.Value.MVszW.lppszW;
+            if (chk(arr, sizeof(LPWSTR))) return true;
+            for (ULONG i = 0; i < c; i++) {
+                LPWSTR s = nullptr;
+                size_t l = 0;
+                if (!tt_probe_peek_copy(&s, arr + i, sizeof s) || !s || !tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &l)) return true;
+            }
+            return false;
+        }
         default: return true;
         }
     }
@@ -3202,12 +3227,15 @@ static WINAPI BOOL tt_FPropExists(void *lpMapiProp, ULONG ulPropTag)
 
 static WINAPI void tt_FreeProws(SRowSet *lpRows)
 {
-    if (!lpRows || !tt_mem_readable(lpRows, sizeof(ULONG))) return;
-    ULONG cRows = lpRows->cRows;
+    ULONG cRows = 0;
+    if (!lpRows || !tt_probe_peek_copy(&cRows, &lpRows->cRows, sizeof cRows)) return;
     size_t rbytes = 0;
     if (cRows > 0 && checked_mul_sz(cRows, sizeof(SRow), &rbytes) && tt_mem_readable(lpRows->aRow, rbytes)) {
-        for (ULONG i = 0; i < cRows; i++)
-            if (lpRows->aRow[i].lpProps) mapi_free_buffer(lpRows->aRow[i].lpProps);
+        for (ULONG i = 0; i < cRows; i++) {
+            SRow row = {};
+            if (!tt_probe_peek_copy(&row, lpRows->aRow + i, sizeof row)) break;
+            if (row.lpProps) mapi_free_buffer(row.lpProps);
+        }
     }
     mapi_free_buffer(lpRows);
 }
@@ -3335,33 +3363,38 @@ static WINAPI ULONG tt_FBadProp(SPropValue *lpProp) { return prop_bad_one(lpProp
 
 static WINAPI ULONG tt_FBadRow(SRow *lpRow)
 {
-    if (!lpRow || !tt_mem_readable(lpRow, sizeof(SRow))) return TRUE;
-    if (lpRow->cValues == 0) return FALSE;
+    SRow row = {};
+    if (!lpRow || !tt_probe_peek_copy(&row, lpRow, sizeof row)) return TRUE;
+    if (row.cValues == 0) return FALSE;
     size_t bytes = 0;
-    if (!lpRow->lpProps || !checked_mul_sz(lpRow->cValues, sizeof(SPropValue), &bytes) || !tt_mem_readable(lpRow->lpProps, bytes)) return TRUE;
-    for (ULONG i = 0; i < lpRow->cValues; i++)
-        if (prop_bad_one(&lpRow->lpProps[i])) return TRUE;
+    if (!row.lpProps || !checked_mul_sz(row.cValues, sizeof(SPropValue), &bytes) || !tt_mem_readable(row.lpProps, bytes)) return TRUE;
+    for (ULONG i = 0; i < row.cValues; i++)
+        if (prop_bad_one(row.lpProps + i)) return TRUE;
     return FALSE;
 }
 
 static WINAPI ULONG tt_FBadRowSet(SRowSet *lpRowSet)
 {
-    if (!lpRowSet || !tt_mem_readable(lpRowSet, sizeof(ULONG))) return TRUE;
-    if (lpRowSet->cRows == 0) return FALSE;
+    ULONG cRows = 0;
+    if (!lpRowSet || !tt_probe_peek_copy(&cRows, &lpRowSet->cRows, sizeof cRows)) return TRUE;
+    if (cRows == 0) return FALSE;
     size_t bytes = 0;
-    if (!checked_mul_sz(lpRowSet->cRows, sizeof(SRow), &bytes) || !tt_mem_readable(lpRowSet->aRow, bytes)) return TRUE;
-    for (ULONG i = 0; i < lpRowSet->cRows; i++)
-        if (tt_FBadRow(&lpRowSet->aRow[i])) return TRUE;
+    if (!checked_mul_sz(cRows, sizeof(SRow), &bytes) || !tt_mem_readable(lpRowSet->aRow, bytes)) return TRUE;
+    for (ULONG i = 0; i < cRows; i++)
+        if (tt_FBadRow(lpRowSet->aRow + i)) return TRUE;
     return FALSE;
 }
 
 static WINAPI ULONG tt_FBadColumnSet(SPropTagArray *lpCols)
 {
-    if (!lpCols || !tt_mem_readable(lpCols, sizeof(ULONG))) return TRUE;
+    ULONG cValues = 0;
+    if (!lpCols || !tt_probe_peek_copy(&cValues, &lpCols->cValues, sizeof cValues)) return TRUE;
     size_t bytes = 0;
-    if (!checked_mul_sz(lpCols->cValues, sizeof(ULONG), &bytes) || (bytes && !tt_mem_readable(lpCols->aulPropTag, bytes))) return TRUE;
-    for (ULONG i = 0; i < lpCols->cValues; i++) {
-        USHORT pt = PROP_TYPE(lpCols->aulPropTag[i]);
+    if (!checked_mul_sz(cValues, sizeof(ULONG), &bytes) || (bytes && !tt_mem_readable(lpCols->aulPropTag, bytes))) return TRUE;
+    for (ULONG i = 0; i < cValues; i++) {
+        ULONG tag = 0;
+        if (!tt_probe_peek_copy(&tag, lpCols->aulPropTag + i, sizeof tag)) return TRUE;
+        USHORT pt = PROP_TYPE(tag);
         if (pt == PT_ERROR || !is_valid_prop_type(pt)) return TRUE;
     }
     return FALSE;
@@ -3369,13 +3402,17 @@ static WINAPI ULONG tt_FBadColumnSet(SPropTagArray *lpCols)
 
 static WINAPI ULONG tt_FBadEntryList(SBinaryArray *lpList)
 {
-    if (!lpList || !tt_mem_readable(lpList, sizeof(SBinaryArray))) return TRUE;
-    if (lpList->cValues == 0) return FALSE;
+    SBinaryArray arr = {};
+    if (!lpList || !tt_probe_peek_copy(&arr, lpList, sizeof arr)) return TRUE;
+    if (arr.cValues == 0) return FALSE;
     size_t bytes = 0;
-    if (!lpList->lpbin || !checked_mul_sz(lpList->cValues, sizeof(SBinary), &bytes) || !tt_mem_readable(lpList->lpbin, bytes)) return TRUE;
-    for (ULONG i = 0; i < lpList->cValues; i++)
-        if (lpList->lpbin[i].cb && (!lpList->lpbin[i].lpb || !tt_mem_readable(lpList->lpbin[i].lpb, lpList->lpbin[i].cb)))
+    if (!arr.lpbin || !checked_mul_sz(arr.cValues, sizeof(SBinary), &bytes) || !tt_mem_readable(arr.lpbin, bytes)) return TRUE;
+    for (ULONG i = 0; i < arr.cValues; i++) {
+        SBinary sb = {};
+        if (!tt_probe_peek_copy(&sb, arr.lpbin + i, sizeof sb)) return TRUE;
+        if (sb.cb && (!sb.lpb || !tt_mem_readable(sb.lpb, sb.cb)))
             return TRUE;
+    }
     return FALSE;
 }
 
@@ -3385,8 +3422,9 @@ static WINAPI ULONG tt_FBadRglpszA(LPSTR *lppszA, ULONG cStrings)
     size_t bytes = 0;
     if (!lppszA || !checked_mul_sz(cStrings, sizeof(LPSTR), &bytes) || !tt_mem_readable(lppszA, bytes)) return TRUE;
     for (ULONG i = 0; i < cStrings; i++) {
+        LPSTR s = nullptr;
         size_t len = 0;
-        if (!lppszA[i] || !tt_safe_cstrnlen(lppszA[i], SIZE_MAX, &len)) return TRUE;
+        if (!tt_probe_peek_copy(&s, lppszA + i, sizeof s) || !s || !tt_safe_cstrnlen(s, SIZE_MAX, &len)) return TRUE;
     }
     return FALSE;
 }
@@ -3397,8 +3435,9 @@ static WINAPI ULONG tt_FBadRglpszW(LPWSTR *lppszW, ULONG cStrings)
     size_t bytes = 0;
     if (!lppszW || !checked_mul_sz(cStrings, sizeof(LPWSTR), &bytes) || !tt_mem_readable(lppszW, bytes)) return TRUE;
     for (ULONG i = 0; i < cStrings; i++) {
+        LPWSTR s = nullptr;
         size_t len = 0;
-        if (!lppszW[i] || !tt_safe_cwcsnlen(lppszW[i], SIZE_MAX / sizeof(WCHAR), &len)) return TRUE;
+        if (!tt_probe_peek_copy(&s, lppszW + i, sizeof s) || !s || !tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &len)) return TRUE;
     }
     return FALSE;
 }
@@ -4938,63 +4977,109 @@ struct CMC_message_summary_ {
 static std::unordered_map<ULONG_PTR, StoredMail> g_bmapi_reads;
 static ULONG_PTR g_next_bmapi_handle = 0x8001;
 
-/* ---- Recursive FBadRestriction helper ---- */
-static bool restriction_bad_rec(const SRestriction *r, int depth)
+/* ---- Iterative FBadRestriction helper (cycle-safe, no artificial depth cap) ---- */
+static bool restriction_bad_rec(const SRestriction *root, int)
 {
-    if (depth > 64 || !r || !tt_mem_readable(r, sizeof(SRestriction))) return true;
-    switch (r->rt) {
-    case RES_AND_:
-    case RES_OR_: {
-        ULONG c = r->res.resAnd.cRes;
-        if (c == 0) return false;
-        size_t bytes = 0;
-        if (!r->res.resAnd.lpRes || !checked_mul_sz(c, sizeof(SRestriction), &bytes) ||
-            !tt_mem_readable(r->res.resAnd.lpRes, bytes))
-            return true;
-        for (ULONG i = 0; i < c; i++)
-            if (restriction_bad_rec(&r->res.resAnd.lpRes[i], depth + 1)) return true;
-        return false;
-    }
-    case RES_NOT_:
-        return restriction_bad_rec(r->res.resNot.lpRes, depth + 1);
-    case RES_CONTENT_:
-        if (!is_valid_prop_type(PROP_TYPE(r->res.resContent.ulPropTag))) return true;
-        return prop_bad_one(r->res.resContent.lpProp);
-    case RES_PROPERTY_:
-        if (r->res.resProperty.relop > RELOP_RE) return true;
-        if (!is_valid_prop_type(PROP_TYPE(r->res.resProperty.ulPropTag))) return true;
-        return prop_bad_one(r->res.resProperty.lpProp);
-    case RES_COMPAREPROPS_:
-        if (r->res.resCompareProps.relop > RELOP_RE) return true;
-        return !is_valid_prop_type(PROP_TYPE(r->res.resCompareProps.ulPropTag1)) ||
-               !is_valid_prop_type(PROP_TYPE(r->res.resCompareProps.ulPropTag2));
-    case RES_BITMASK_:
-        if (r->res.resBitMask.relBMR > 1u) return true;
-        return PROP_TYPE(r->res.resBitMask.ulPropTag) != PT_LONG;
-    case RES_SIZE_:
-        if (r->res.resSize.relop > RELOP_RE) return true;
-        return !is_valid_prop_type(PROP_TYPE(r->res.resSize.ulPropTag));
-    case RES_EXIST_:
-        return !is_valid_prop_type(PROP_TYPE(r->res.resExist.ulPropTag));
-    case RES_SUBRESTRICTION_:
-        return restriction_bad_rec(r->res.resSub.lpRes, depth + 1);
-    case RES_COMMENT_: {
-        ULONG c = r->res.resComment.cValues;
-        if (c > 0) {
-            size_t bytes = 0;
-            if (!r->res.resComment.lpProp || !checked_mul_sz(c, sizeof(SPropValue), &bytes) ||
-                !tt_mem_readable(r->res.resComment.lpProp, bytes))
-                return true;
-            for (ULONG i = 0; i < c; i++)
-                if (prop_bad_one(&r->res.resComment.lpProp[i])) return true;
+    if (!root) return true;
+    struct Frame { const SRestriction *node; bool exiting; };
+    std::vector<Frame> stack;
+    std::unordered_set<uintptr_t> active;
+    if (!tt::try_vec_grow(stack, 16u)) return true;
+    stack.push_back({ root, false });
+    while (!stack.empty()) {
+        Frame f = stack.back();
+        stack.pop_back();
+        if (f.exiting) {
+            active.erase((uintptr_t)f.node);
+            continue;
         }
-        if (r->res.resComment.lpRes && restriction_bad_rec(r->res.resComment.lpRes, depth + 1))
+        if (!f.node) return true;
+        if (active.count((uintptr_t)f.node)) return true;
+        SRestriction cur = {};
+        if (!tt_probe_peek_copy(&cur, f.node, sizeof cur)) return true;
+        auto enter_node = [&]() -> bool {
+            if (!tt::try_vec_grow(stack, stack.size() + 1u)) return false;
+            if (!tt::try_hash_insert_probe(active)) return false;
+            active.insert((uintptr_t)f.node);
+            stack.push_back({ f.node, true });
             return true;
-        return false;
+        };
+        switch (cur.rt) {
+        case RES_AND_:
+        case RES_OR_: {
+            ULONG c = cur.res.resAnd.cRes;
+            if (c == 0) break;
+            size_t bytes = 0;
+            const SRestriction *children = cur.res.resAnd.lpRes;
+            if (!children || !checked_mul_sz(c, sizeof(SRestriction), &bytes) ||
+                !tt_mem_readable(children, bytes))
+                return true;
+            if (!enter_node()) return true;
+            size_t need = 0;
+            if (__builtin_add_overflow(stack.size(), (size_t)c, &need) || !tt::try_vec_grow(stack, need))
+                return true;
+            for (ULONG i = c; i-- > 0;)
+                stack.push_back({ children + i, false });
+            break;
+        }
+        case RES_NOT_:
+            if (!enter_node()) return true;
+            if (!tt::try_vec_grow(stack, stack.size() + 1u)) return true;
+            stack.push_back({ cur.res.resNot.lpRes, false });
+            break;
+        case RES_CONTENT_:
+            if (!is_valid_prop_type(PROP_TYPE(cur.res.resContent.ulPropTag))) return true;
+            if (prop_bad_one(cur.res.resContent.lpProp)) return true;
+            break;
+        case RES_PROPERTY_:
+            if (cur.res.resProperty.relop > RELOP_RE) return true;
+            if (!is_valid_prop_type(PROP_TYPE(cur.res.resProperty.ulPropTag))) return true;
+            if (prop_bad_one(cur.res.resProperty.lpProp)) return true;
+            break;
+        case RES_COMPAREPROPS_:
+            if (cur.res.resCompareProps.relop > RELOP_RE) return true;
+            if (!is_valid_prop_type(PROP_TYPE(cur.res.resCompareProps.ulPropTag1)) ||
+                !is_valid_prop_type(PROP_TYPE(cur.res.resCompareProps.ulPropTag2))) return true;
+            break;
+        case RES_BITMASK_:
+            if (cur.res.resBitMask.relBMR > 1u) return true;
+            if (PROP_TYPE(cur.res.resBitMask.ulPropTag) != PT_LONG) return true;
+            break;
+        case RES_SIZE_:
+            if (cur.res.resSize.relop > RELOP_RE) return true;
+            if (!is_valid_prop_type(PROP_TYPE(cur.res.resSize.ulPropTag))) return true;
+            break;
+        case RES_EXIST_:
+            if (!is_valid_prop_type(PROP_TYPE(cur.res.resExist.ulPropTag))) return true;
+            break;
+        case RES_SUBRESTRICTION_:
+            if (!enter_node()) return true;
+            if (!tt::try_vec_grow(stack, stack.size() + 1u)) return true;
+            stack.push_back({ cur.res.resSub.lpRes, false });
+            break;
+        case RES_COMMENT_: {
+            ULONG c = cur.res.resComment.cValues;
+            if (c > 0) {
+                size_t bytes = 0;
+                const SPropValue *props = cur.res.resComment.lpProp;
+                if (!props || !checked_mul_sz(c, sizeof(SPropValue), &bytes) ||
+                    !tt_mem_readable(props, bytes))
+                    return true;
+                for (ULONG i = 0; i < c; i++)
+                    if (prop_bad_one(props + i)) return true;
+            }
+            if (cur.res.resComment.lpRes) {
+                if (!enter_node()) return true;
+                if (!tt::try_vec_grow(stack, stack.size() + 1u)) return true;
+                stack.push_back({ cur.res.resComment.lpRes, false });
+            }
+            break;
+        }
+        default:
+            return true;
+        }
     }
-    default:
-        return true;
-    }
+    return false;
 }
 
 /* ---- Notification count / copy / reloc helpers ---- */

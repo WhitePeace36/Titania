@@ -49,12 +49,7 @@
 namespace hnetcfg {
 
 using tt::IUnknown;
-
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
+using tt::StackGuid;
 
 /* ---- CLSIDs (netfw.idl / natupnp.idl) ---- */
 TT_GUID(CLSID_NetFwMgr,                   0x304ce942, 0x6e39, 0x40d8, 0x94, 0x3a, 0xb9, 0x13, 0xc4, 0x0c, 0x9c, 0xd4);
@@ -1643,7 +1638,7 @@ class FwRule final : public tt::Com<FwRule, INetFwRule3> {
         *v = read([m](const RuleData &d) { return d.*m; });
         return S_OK;
     }
-    HRESULT get_str(BSTR *v, OptStr RuleData::*m)
+    HRESULT WINAPI get_str(BSTR *v, OptStr RuleData::*m)
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
         return read([m](const RuleData &d) { return d.*m; }).to_bstr(v);
@@ -2044,7 +2039,12 @@ HRESULT read_rule_from_com(INetFwRule *rule, RuleData &out)
 
     INetFwRule2 *r2 = nullptr;
     HRESULT q2;
-    { tt::AppCall app; q2 = rule->QueryInterface(StackGuid(IID_INetFwRule2), (void **)&r2); }
+    {
+        StackGuid sg(IID_INetFwRule2);
+        if (!sg) return E_OUTOFMEMORY;
+        tt::AppCall app;
+        q2 = rule->QueryInterface(sg, (void **)&r2);
+    }
     if (q2 == S_OK && r2) {
         refs.hold(r2, [](void *p) { tt::com_release_safe(static_cast<INetFwRule2 *>(p)); });
         if (tt_probe_com_slots(r2, { 43 })) {
@@ -2057,7 +2057,12 @@ HRESULT read_rule_from_com(INetFwRule *rule, RuleData &out)
     }
     INetFwRule3 *r3 = nullptr;
     HRESULT q3;
-    { tt::AppCall app; q3 = rule->QueryInterface(StackGuid(IID_INetFwRule3), (void **)&r3); }
+    {
+        StackGuid sg(IID_INetFwRule3);
+        if (!sg) return E_OUTOFMEMORY;
+        tt::AppCall app;
+        q3 = rule->QueryInterface(sg, (void **)&r3);
+    }
     if (q3 == S_OK && r3) {
         refs.hold(r3, [](void *p) { tt::com_release_safe(static_cast<INetFwRule3 *>(p)); });
         if (tt_probe_com_slots(r3, { 45, 47, 49, 51, 53, 55 })) {

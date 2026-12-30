@@ -484,8 +484,8 @@ unsigned cpu_mhz_host()
         v = atoll(read_line("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq").c_str());
         if (v > 0) return (unsigned)(v / 1000);
         if (FILE *f = fopen(host_path("/proc/cpuinfo").c_str(), "re")) {
-            char l[512]; double m = 0;
-            while (fgets(l, sizeof l, f)) if (!strncmp(l, "cpu MHz", 7)) { const char *c2 = strchr(l, ':'); if (c2) m = atof(c2 + 1); break; }
+            std::string l; double m = 0;
+            while (tt_getline_str(f, l)) if (!strncmp(l.c_str(), "cpu MHz", 7)) { const char *c2 = strchr(l.c_str(), ':'); if (c2) m = atof(c2 + 1); break; }
             fclose(f);
             if (m > 0) return (unsigned)((m + 5) / 10) * 10;
         }

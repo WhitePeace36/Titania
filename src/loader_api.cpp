@@ -666,14 +666,14 @@ HMODULE tt_load_library_ex_w_internal(LPCWSTR name, HANDLE f, DWORD flags, const
     free(s);
     return h;
 }
-static void heap_free_if_nonnull(void *p) { if (p) tt_heap_free(p); }
+static void heap_free_if_nonnull(void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }
 template <typename T>
 struct UnwindGuestScratch {
     tt::GuestScratch<T> sc;
     tt::UnwindUndo undo;
     [[gnu::always_inline]] UnwindGuestScratch() noexcept
-        : sc(), undo(sc.heap ? (void *)sc.get() : nullptr, heap_free_if_nonnull) {}
-    [[gnu::always_inline]] ~UnwindGuestScratch() noexcept { undo.end(); }
+        : sc(), undo(sc.heap ? (void *)sc.get() : nullptr, heap_free_if_nonnull, false) {}
+    [[gnu::always_inline]] ~UnwindGuestScratch() noexcept { undo.back(); }
     UnwindGuestScratch(const UnwindGuestScratch &) = delete;
     UnwindGuestScratch &operator=(const UnwindGuestScratch &) = delete;
     T *operator->() noexcept { return sc.get(); }

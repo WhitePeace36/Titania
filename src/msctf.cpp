@@ -959,12 +959,6 @@ template <typename T> static ComBox<T> retain_com(T *p, size_t min_slots = 3)
     return ComBox<T>::retain(p);
 }
 
-struct StackGuid {
-    GUID g;
-    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
-
 template <class D>
 static inline bool ctf_deque_can_push(const D &d, size_t add = 1u) noexcept
 {
@@ -992,7 +986,8 @@ static inline bool ctf_map_can_insert(const M &) noexcept
 static inline HRESULT ctf_qi_local(IUnknown *obj, const GUID &iid, void **out)
 {
     *out = nullptr;
-    StackGuid g(iid);
+    tt::StackGuid g(iid);
+    if (!g) return E_OUTOFMEMORY;
     void *res = nullptr;
     HRESULT hr;
     {
@@ -5977,10 +5972,13 @@ static HRESULT context_unserialize_property(ContextImpl *ctx, ITfProperty_ *pPro
         val.vt = vt;
         val.iVal = (SHORT)((uint16_t)wire[2] | ((uint16_t)wire[3] << 8));
     } else if (vt == VT_BSTR && got >= 6) {
+        constexpr uint32_t kMaxBstrBytes = UINT32_MAX - 6u;
         uint32_t blen = (uint32_t)wire[2] | ((uint32_t)wire[3] << 8) | ((uint32_t)wire[4] << 16) | ((uint32_t)wire[5] << 24);
-        if (blen <= got - 6 && (blen & 1u) == 0) {
+        if (blen <= got - 6 && (blen & 1u) == 0 && blen <= kMaxBstrBytes) {
+            BSTR bs = tt_alloc_bstr((const WCHAR *)(wire + 6), (size_t)(blen / 2u));
+            if (!bs) { delete wire_tb; return E_OUTOFMEMORY; }
             val.vt = VT_BSTR;
-            val.bstrVal = tt_SysAllocStringLen((const WCHAR *)(wire + 6), blen / 2u);
+            val.bstrVal = bs;
         }
     }
     delete wire_tb;

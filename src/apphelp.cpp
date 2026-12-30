@@ -1561,8 +1561,9 @@ static WINAPI BOOL tt_SdbCommitIndexes(PDB pdb)
                       if (a.ullKey != b.ullKey) return a.ullKey < b.ullKey;
                       return a.tiRef < b.tiRef;
                   });
-        size_t max_bytes = (size_t)ix.dwEntries * sizeof(INDEX_RECORD_);
-        if (ix.bits_data_off && ix.bits_data_off + max_bytes <= e.data.size()) {
+        size_t max_bytes = 0;
+        if (ix.bits_data_off && !__builtin_mul_overflow((size_t)ix.dwEntries, sizeof(INDEX_RECORD_), &max_bytes) &&
+            ix.bits_data_off <= e.data.size() && max_bytes <= e.data.size() - ix.bits_data_off) {
             memset(e.data.data() + ix.bits_data_off, 0, max_bytes);
             size_t count = std::min<size_t>(ix.records.size(), ix.dwEntries);
             for (size_t i = 0; i < count; i++) {
@@ -1591,7 +1592,7 @@ static WINAPI void tt_SdbCloseDatabaseWrite(PDB pdb)
         while (!e.open_lists.empty()) {
             size_t list_off = e.open_lists.back();
             e.open_lists.pop_back();
-            if (list_off + 6 <= e.data.size()) {
+            if (list_off <= e.data.size() && e.data.size() - list_off >= 6) {
                 DWORD sz = (DWORD)(e.data.size() - list_off - 6);
                 memcpy(e.data.data() + list_off + 2, &sz, sizeof(DWORD));
             }

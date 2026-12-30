@@ -33,6 +33,7 @@
 #include "util/proc_numbers.h"
 #include "util/res_lang.h"
 #include "util/win_path.h"
+#include "util/readlink_str.h"
 #include "util/win_id.h"
 #include "util/muldiv64.h"
 #include "util/run_dir.h"
@@ -7759,7 +7760,7 @@ static uint32_t power_status_read(tt_battery_state *more)
     for (struct dirent *e; d && (e = readdir(d));) {
         if (e->d_name[0] == '.') continue;
         std::string base = dir + "/" + e->d_name + "/";
-        auto rd = [&](const char *f) { std::string v; FILE *fp = fopen((base + f).c_str(), "re"); char b[64]; if (fp) { if (fgets(b, sizeof b, fp)) v = b; fclose(fp); } while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back(); return v; };
+        auto rd = [&](const char *f) { std::string v; FILE *fp = fopen((base + f).c_str(), "re"); if (fp) { (void)tt_getline_str(fp, v); fclose(fp); } while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back(); return v; };
         if (rd("scope") == "Device") continue;
         std::string type = rd("type");
         if (type == "Mains" || type == "USB") {

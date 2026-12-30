@@ -124,11 +124,11 @@ void gateways(std::vector<ifc> &list)
 {
     tt::KeepErrno keep_errno;
     if (FILE *f = tt_proc_table_open("/proc/net/route", 0xC7)) {   /* Iface Destination Gateway Flags ... (hex, network order) */
-        char line[512];
-        if (fgets(line, sizeof line, f))
-            while (fgets(line, sizeof line, f)) {
+        std::string line;
+        if (tt_getline_str(f, line))
+            while (tt_getline_str(f, line)) {
                 char name[64]; unsigned dest, gw, flags;
-                if (sscanf(line, "%63s %x %x %x", name, &dest, &gw, &flags) != 4 || dest || !gw) continue;
+                if (sscanf(line.c_str(), "%63s %x %x %x", name, &dest, &gw, &flags) != 4 || dest || !gw) continue;
                 for (ifc &i : list) if (i.name == name) { sockaddr_storage s = {}; sockaddr_in *a = (sockaddr_in *)&s; a->sin_family = AF_INET; a->sin_addr.s_addr = gw; i.gw4.push_back(s); }
             }
         fclose(f);
@@ -2095,12 +2095,12 @@ static WINAPI DWORD tt_SendARP(DWORD dest, DWORD src, void *mac, ULONG *len)
     if ((dest & 0xFFu) == 0 && dest != 0) return 1231 /* ERROR_NETWORK_UNREACHABLE */;
     FILE *f = tt_proc_table_open("/proc/net/arp", 0x21 /* address, device */);
     if (!f) return 31;   /* ERROR_GEN_FAILURE */
-    char line[256]; DWORD r = ERR_NOT_FOUND;
+    std::string line; DWORD r = ERR_NOT_FOUND;
     unsigned char ip[4]; memcpy(ip, &dest, 4);
     char want[20]; snprintf(want, sizeof want, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
-    while (fgets(line, sizeof line, f)) {
+    while (tt_getline_str(f, line)) {
         char addr[64], hw[64]; unsigned type, flags;
-        if (sscanf(line, "%63s 0x%x 0x%x %63s", addr, &type, &flags, hw) != 4 || strcmp(addr, want) || !(flags & 2)) continue;
+        if (sscanf(line.c_str(), "%63s 0x%x 0x%x %63s", addr, &type, &flags, hw) != 4 || strcmp(addr, want) || !(flags & 2)) continue;
         unsigned m[6];
         if (sscanf(hw, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6) continue;
         ULONG out_len = 6;
@@ -2704,11 +2704,11 @@ static WINAPI DWORD tt_GetIpNetTable(void *buf, ULONG *size, BOOL order)
     tt_set_last_error(0);
     std::vector<NETROW> rows;
     if (FILE *f = tt_proc_table_open("/proc/net/arp", 0x21 /* address, device */)) {
-        char line[256];
-        if (fgets(line, sizeof line, f))
-            while (fgets(line, sizeof line, f)) {
+        std::string line;
+        if (tt_getline_str(f, line))
+            while (tt_getline_str(f, line)) {
                 char addr[64], hw[64], mask[32], dev[64]; unsigned type, flags;
-                if (sscanf(line, "%63s 0x%x 0x%x %63s %31s %63s", addr, &type, &flags, hw, mask, dev) != 6) continue;
+                if (sscanf(line.c_str(), "%63s 0x%x 0x%x %63s %31s %63s", addr, &type, &flags, hw, mask, dev) != 6) continue;
                 NETROW r = {};
                 inet_pton(AF_INET, addr, &r.addr);
                 r.index = if_nametoindex(dev);
@@ -2910,10 +2910,10 @@ static WINAPI DWORD tt_GetAnycastIpAddressTable(ULONG family, void **table)
     std::vector<ifc> list = interfaces();
     std::vector<ANYROW> rows;
     FILE *f = family_ok(family, AF_INET6) ? tt_proc_table_open("/proc/net/anycast6", 7) : nullptr;   /* ifindex name address refcount */
-    char line[256];
-    while (f && fgets(line, sizeof line, f)) {
+    std::string line;
+    while (f && tt_getline_str(f, line)) {
         unsigned idx; char name[64], hex[40];
-        if (sscanf(line, "%u %63s %39s", &idx, name, hex) != 3 || strlen(hex) != 32) continue;
+        if (sscanf(line.c_str(), "%u %63s %39s", &idx, name, hex) != 3 || strlen(hex) != 32) continue;
         uint8_t a[16];
         for (int k = 0; k < 16; k++) { unsigned v; sscanf(hex + 2 * k, "%2x", &v); a[k] = (uint8_t)v; }
         for (const ifc &i : list) if (i.index == idx) {
@@ -4483,10 +4483,10 @@ static WINAPI DWORD tt_GetAnycastIpAddressEntry(ANYROW *row)
     if (!find_if(list, in.InterfaceLuid, in.InterfaceIndex, &want)) return ERR_FILE_NOT_FOUND;
     if (fam == AF_INET6) {
         if (FILE *f = tt_proc_table_open("/proc/net/anycast6", 7)) {
-            char line[256];
-            while (fgets(line, sizeof line, f)) {
+            std::string line;
+            while (tt_getline_str(f, line)) {
                 unsigned idx; char name[64], hex[40];
-                if (sscanf(line, "%u %63s %39s", &idx, name, hex) != 3 || strlen(hex) != 32 || idx != want->index) continue;
+                if (sscanf(line.c_str(), "%u %63s %39s", &idx, name, hex) != 3 || strlen(hex) != 32 || idx != want->index) continue;
                 uint8_t a[16];
                 for (int k = 0; k < 16; k++) { unsigned v; sscanf(hex + 2 * k, "%2x", &v); a[k] = (uint8_t)v; }
                 if (!memcmp(a, in.Address.u.v6.a6, 16)) {
@@ -4712,16 +4712,16 @@ static std::vector<MCASTROW> list_multicast(ULONG family, const std::vector<ifc>
     std::vector<MCASTROW> rows;
     if (family_ok(family, AF_INET)) {
         if (FILE *f = tt_proc_table_open("/proc/net/igmp", 0)) {
-            char line[256];
+            std::string line;
             unsigned cur_idx = 0;
-            if (fgets(line, sizeof line, f)) {
-                while (fgets(line, sizeof line, f)) {
-                    if (line[0] && !isspace((unsigned char)line[0])) {
+            if (tt_getline_str(f, line)) {
+                while (tt_getline_str(f, line)) {
+                    if (!line.empty() && !isspace((unsigned char)line[0])) {
                         unsigned idx = 0;
-                        if (sscanf(line, "%u", &idx) == 1) cur_idx = idx;
+                        if (sscanf(line.c_str(), "%u", &idx) == 1) cur_idx = idx;
                     } else if (cur_idx) {
                         char hex[32];
-                        if (sscanf(line, " %31s", hex) == 1 && strlen(hex) == 8) {
+                        if (sscanf(line.c_str(), " %31s", hex) == 1 && strlen(hex) == 8) {
                             char *e = nullptr;
                             uint32_t addr = (uint32_t)strtoul(hex, &e, 16);
                             if (e && *e == 0) {
@@ -4744,10 +4744,10 @@ static std::vector<MCASTROW> list_multicast(ULONG family, const std::vector<ifc>
     }
     if (family_ok(family, AF_INET6)) {
         if (FILE *f = tt_proc_table_open("/proc/net/igmp6", 7)) {
-            char line[256];
-            while (fgets(line, sizeof line, f)) {
+            std::string line;
+            while (tt_getline_str(f, line)) {
                 unsigned idx; char name[64], hex[40];
-                if (sscanf(line, "%u %63s %39s", &idx, name, hex) != 3 || strlen(hex) != 32) continue;
+                if (sscanf(line.c_str(), "%u %63s %39s", &idx, name, hex) != 3 || strlen(hex) != 32) continue;
                 uint8_t a[16];
                 for (int k = 0; k < 16; k++) { unsigned v = 0; sscanf(hex + 2 * k, "%2x", &v); a[k] = (uint8_t)v; }
                 const ifc *i = nullptr;

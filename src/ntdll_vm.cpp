@@ -28,6 +28,7 @@
 #include "util/wow64_out.h"
 #include "util/guest_copy.h"
 #include "util/plain_lock.h"
+#include "util/keep_last_error.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
 #include "nt_internal.h"
@@ -140,7 +141,7 @@ struct ADDR_REQ { void *LowestStartingAddress, *HighestEndingAddress; SIZE_T Ali
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
-struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+using tt::KeepLastError;
 
 static inline __attribute__((always_inline)) bool peek_u8(const void *a, uint8_t *out)
 {
@@ -1238,7 +1239,7 @@ static USHORT section_image_machine(HANDLE sec)
     if (!tt_pread_all(o->u.mapping.fd, &pe, 4, 0x3C) || !tt_pread_all(o->u.mapping.fd, &m, 2, (uint64_t)pe + 4)) return 0;
     return m;
 }
-static NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process, void **base, const LARGE_INTEGER *offset, SIZE_T *size,
+static WINAPI NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process, void **base, const LARGE_INTEGER *offset, SIZE_T *size,
                                                ULONG alloc_type, ULONG prot, const EXT_PARAM *params, ULONG count, bool probe_args)
 {
     int64_t off_val = 0;
@@ -1459,7 +1460,7 @@ static NTSTATUS alloc_writeback(pid_t pid, ULONG type, ULONG prot, void **base, 
     memcpy(size, &local_size, sizeof local_size);
     return ST_SUCCESS;
 }
-static NTSTATUS nt_allocate_virtual_memory_impl(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot, bool probe_args)
+static WINAPI NTSTATUS nt_allocate_virtual_memory_impl(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot, bool probe_args)
 {
     if (probe_args) {
         NTSTATUS pst = ST_ACCESS_VIOLATION;
@@ -1527,7 +1528,7 @@ NTSTATUS tt_nt_allocate_virtual_memory_internal(HANDLE hp, void **base, ULONG_PT
 {
     return nt_allocate_virtual_memory_impl(hp, base, zero_bits, size, type, prot, false);
 }
-static NTSTATUS nt_allocate_virtual_memory_ex_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, ULONG prot, const EXT_PARAM *params, ULONG count, bool probe_args)
+static WINAPI NTSTATUS nt_allocate_virtual_memory_ex_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, ULONG prot, const EXT_PARAM *params, ULONG count, bool probe_args)
 {
     if (probe_args) {
         NTSTATUS pst = ST_ACCESS_VIOLATION;
@@ -1594,7 +1595,7 @@ static WINAPI TT_NOSP NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void
     return nt_allocate_virtual_memory_ex_slow_ms(process, base, size, type, prot, params, count);
 }
 /* MAP_PROCESS (1): resident in the working set; MAP_SYSTEM (2) needs a privilege programs lack */
-static NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, bool probe_args)
+static WINAPI NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, bool probe_args)
 {
     if (probe_args) {
         NTSTATUS pst = ST_ACCESS_VIOLATION;
@@ -1642,7 +1643,7 @@ static WINAPI NTSTATUS tt_NtLockVirtualMemory(HANDLE process, void **base, SIZE_
 {
     return nt_lock_virtual_memory_impl(process, base, size, type, true);
 }
-static NTSTATUS nt_unlock_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, bool probe_args)
+static WINAPI NTSTATUS nt_unlock_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, bool probe_args)
 {
     if (probe_args) {
         NTSTATUS pst = ST_ACCESS_VIOLATION;
@@ -1670,7 +1671,7 @@ static WINAPI NTSTATUS tt_NtUnlockVirtualMemory(HANDLE process, void **base, SIZ
 {
     return nt_unlock_virtual_memory_impl(process, base, size, type, true);
 }
-static NTSTATUS nt_flush_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, void *iosb, bool probe_args)
+static WINAPI NTSTATUS nt_flush_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, void *iosb, bool probe_args)
 {
     if (probe_args) {
         NTSTATUS pst = ST_ACCESS_VIOLATION;

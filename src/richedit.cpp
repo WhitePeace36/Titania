@@ -5830,10 +5830,11 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
         if (d && !tt_probe_out_ptr(reinterpret_cast<void **>(d))) return E_POINTER;
         if (memid != -1) return (HRESULT)0x8002802Bu;
         if (a) {
+            constexpr size_t kMaxBstrChars = (UINT32_MAX - 6u) / 2u;
             const char16_t *nm = iface_name();
             size_t len = 0; while (nm[len]) ++len;
-            if (len > 0x7FFFFFFFu) return E_OUTOFMEMORY;
-            WCHAR *bs = tt_SysAllocStringLen((const WCHAR *)nm, (UINT)len);
+            if (len > kMaxBstrChars) return E_OUTOFMEMORY;
+            WCHAR *bs = tt_alloc_bstr((const WCHAR *)nm, len);
             if (!bs) return E_OUTOFMEMORY;
             if (!tt_probe_poke_copy(a, &bs, sizeof(bs))) { tt_SysFreeString(bs); return E_POINTER; }
         }

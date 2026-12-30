@@ -32,6 +32,7 @@
 #include "util/try_alloc.h"
 #include "util/proc_table.h"
 #include "util/readlink_str.h"
+#include "util/stack_room.h"
 #include "util/win_id.h"
 #include "util/xml_esc.h"
 #include "iphlpapi_shared.h"
@@ -1365,16 +1366,27 @@ static void wsd_collect_ns_from_name(const WSDXML_NAME_T *nm, std::vector<std::p
     ns_out.push_back({ pref, uri });
 }
 
-static void wsd_collect_ns_from_elem(const WSDXML_ELEMENT_T *el, std::vector<std::pair<std::string, std::string>> &ns_out, int depth = 0)
+static void wsd_collect_ns_from_elem(const WSDXML_ELEMENT_T *el, std::vector<std::pair<std::string, std::string>> &ns_out)
 {
-    if (!el || depth > 16) return;
-    int count = 0;
-    for (const WSDXML_NODE_T *cur = &el->Node; cur && count < 64 && tt_mem_readable(cur, sizeof(*cur)); cur = cur->Next, count++) {
-        if (cur->Type != 0) continue;
-        const auto *e = (const WSDXML_ELEMENT_T *)cur;
-        if (!tt_mem_readable(e, sizeof(*e))) break;
-        wsd_collect_ns_from_name(e->Name, ns_out);
-        if (e->FirstChild) wsd_collect_ns_from_elem((const WSDXML_ELEMENT_T *)e->FirstChild, ns_out, depth + 1);
+    if (!el) return;
+    std::vector<const WSDXML_NODE_T *> work;
+    std::unordered_set<uintptr_t> visited;
+    if (!tt::try_vec_grow(work, 16u)) return;
+    work.push_back(&el->Node);
+    while (!work.empty()) {
+        const WSDXML_NODE_T *cur = work.back();
+        work.pop_back();
+        while (cur && tt_mem_readable(cur, sizeof(*cur))) {
+            if (!tt::try_hash_insert_probe(visited) || !visited.insert((uintptr_t)cur).second) break;
+            if (cur->Type == 0) {
+                const auto *e = (const WSDXML_ELEMENT_T *)cur;
+                if (!tt_mem_readable(e, sizeof(*e))) break;
+                wsd_collect_ns_from_name(e->Name, ns_out);
+                if (e->FirstChild && tt::try_vec_grow(work, work.size() + 1u))
+                    work.push_back((const WSDXML_NODE_T *)e->FirstChild);
+            }
+            cur = cur->Next;
+        }
     }
 }
 
@@ -1396,11 +1408,28 @@ static std::string wsd_prefix_for_ns(const WSDXML_NAME_T *nm, const std::vector<
 }
 
 static void wsd_serialize_elem(const WSDXML_ELEMENT_T *el, const std::vector<std::pair<std::string, std::string>> &ns_list,
-                               std::string &out, int depth = 0)
+                               std::string &out)
 {
-    if (!el || depth > 16) return;
-    int count = 0;
-    for (const WSDXML_NODE_T *cur = &el->Node; cur && count < 64 && tt_mem_readable(cur, sizeof(*cur)); cur = cur->Next, count++) {
+    if (!el) return;
+    struct Frame {
+        const WSDXML_NODE_T *cur;
+        std::string close_tag;
+        const WSDXML_NODE_T *owner;
+    };
+    std::vector<Frame> stack;
+    std::unordered_set<uintptr_t> visited;
+    if (!tt::try_vec_grow(stack, 16u)) return;
+    stack.push_back({ &el->Node, {}, nullptr });
+    while (!stack.empty()) {
+        const WSDXML_NODE_T *cur = stack.back().cur;
+        if (!cur || !tt_mem_readable(cur, sizeof(*cur)) || !tt::try_hash_insert_probe(visited) || !visited.insert((uintptr_t)cur).second) {
+            if (!stack.back().close_tag.empty()) {
+                out += "</" + stack.back().close_tag + ">";
+            }
+            stack.pop_back();
+            continue;
+        }
+        stack.back().cur = cur->Next;
         if (cur->Type == 1) {
             const auto *tx = (const WSDXML_TEXT_T *)cur;
             if (!tt_mem_readable(tx, sizeof(*tx)) || !tx->Text) continue;
@@ -1416,8 +1445,9 @@ static void wsd_serialize_elem(const WSDXML_ELEMENT_T *el, const std::vector<std
         std::string pref = wsd_prefix_for_ns(e->Name, ns_list);
         std::string qname = pref.empty() ? tt_u16_to_utf8(l16) : (pref + ":" + tt_u16_to_utf8(l16));
         out += "<" + qname;
-        int acnt = 0;
-        for (const WSDXML_ATTRIBUTE_T *a = e->FirstAttribute; a && acnt < 32 && tt_mem_readable(a, sizeof(*a)); a = a->Next, acnt++) {
+        std::unordered_set<uintptr_t> seen_attr;
+        for (const WSDXML_ATTRIBUTE_T *a = e->FirstAttribute; a && tt_mem_readable(a, sizeof(*a)); a = a->Next) {
+            if (!tt::try_hash_insert_probe(seen_attr) || !seen_attr.insert((uintptr_t)a).second) break;
             if (!a->Name || !tt_mem_readable(a->Name, sizeof(*a->Name)) || !a->Name->LocalName) continue;
             std::u16string an16, av16;
             if (!read_wstr_wsd(a->Name->LocalName, an16) || an16.empty()) continue;
@@ -1427,8 +1457,11 @@ static void wsd_serialize_elem(const WSDXML_ELEMENT_T *el, const std::vector<std
             out += " " + aq + "=\"" + wsd_xml_escape(tt_u16_to_utf8(av16)) + "\"";
         }
         out += ">";
-        if (e->FirstChild) wsd_serialize_elem((const WSDXML_ELEMENT_T *)e->FirstChild, ns_list, out, depth + 1);
-        out += "</" + qname + ">";
+        if (e->FirstChild && tt::try_vec_grow(stack, stack.size() + 1u)) {
+            stack.push_back({ (const WSDXML_NODE_T *)e->FirstChild, std::move(qname), cur });
+        } else {
+            out += "</" + qname + ">";
+        }
     }
 }
 
@@ -1641,9 +1674,9 @@ struct WsdSimpleXmlNode {
     std::vector<WsdSimpleXmlNode> children;
 };
 
-static bool wsd_parse_xml_elem(std::string_view s, size_t &pos, WsdSimpleXmlNode &out, int depth = 0)
+static bool wsd_parse_xml_elem(std::string_view s, size_t &pos, WsdSimpleXmlNode &out)
 {
-    if (depth > 16) return false;
+    if (tt_stack_ends(65536)) return false;
     while (pos < s.size()) {
         size_t lt = s.find('<', pos);
         if (lt == std::string_view::npos) return false;
@@ -1704,7 +1737,7 @@ static bool wsd_parse_xml_elem(std::string_view s, size_t &pos, WsdSimpleXmlNode
             continue;
         }
         WsdSimpleXmlNode ch;
-        if (!wsd_parse_xml_elem(s, pos, ch, depth + 1)) return false;
+        if (!wsd_parse_xml_elem(s, pos, ch)) return false;
         out.children.push_back(std::move(ch));
     }
     return false;

@@ -33,6 +33,7 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "util/time64.h"
 #include "util/proc_numbers.h"
 #include "util/str_conv.h"
+#include "util/keep_last_error.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -128,7 +129,7 @@ extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *is_
 namespace tt_k32 { extern uint64_t vm_free_bytes; }
 namespace {
 
-struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+using tt::KeepLastError;
 pthread_mutex_t g_thread_break_on_term_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<uint64_t> g_thread_break_on_term;
 
@@ -554,7 +555,7 @@ bool is_predefined_hkey(HANDLE k)
 #endif
     return v >= 0x80000000u && v <= 0x80000007u;
 }
-NTSTATUS_ key_ref(HANDLE k)
+WINAPI NTSTATUS_ key_ref(HANDLE k)
 {
     if (is_predefined_hkey(k)) return ST_SUCCESS;
     tt::Ref o;
@@ -685,7 +686,7 @@ NTSTATUS_ reg_path(const OBJECT_ATTRIBUTES_ *oa, HANDLE *root, std::u16string &s
     if (istarts(n, "\\Device\\") || istarts(n, "\\??\\") || istarts(n, "\\DosDevices\\")) return ST_OBJECT_TYPE_MISMATCH;
     return n.find(u'\\', 1) == n.npos ? ST_OBJECT_NAME_NOT_FOUND : ST_OBJECT_PATH_NOT_FOUND;
 }
-NTSTATUS_ reg_status(LONG e)
+WINAPI NTSTATUS_ reg_status(LONG e)
 {
     switch (e) {
     case 0: return ST_SUCCESS;
@@ -7570,7 +7571,7 @@ static NTSTATUS_ vm_target(HANDLE p, DWORD need, pid_t *pid)
     DWORD e = tt_vm_target(p, need, pid);
     return e == ERROR_INVALID_HANDLE ? ST_INVALID_HANDLE : e ? (NTSTATUS_)0xC0000022 /* STATUS_ACCESS_DENIED */ : ST_SUCCESS;
 }
-static NTSTATUS_ nt_free_virtual_memory_impl(HANDLE p, void **base, SIZE_T *size, ULONG type, bool probe_guest)
+static WINAPI NTSTATUS_ nt_free_virtual_memory_impl(HANDLE p, void **base, SIZE_T *size, ULONG type, bool probe_guest)
 {
     if (probe_guest) {
         NTSTATUS pst = 0;
@@ -9241,7 +9242,7 @@ static WINAPI NTSTATUS_ tt_NtReplaceKey(OBJECT_ATTRIBUTES_ *newfile, HANDLE k, O
     FN(rrk, "advapi32", RegReplaceKeyW, LONG (WINAPI *RegReplaceKeyW_t)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *));
     return reg_status(rrk(k, NULL, (const WCHAR *)np.c_str(), (const WCHAR *)op.c_str()));
 }
-static NTSTATUS_ save_key_impl(HANDLE k, HANDLE file, ULONG format)
+static WINAPI NTSTATUS_ save_key_impl(HANDLE k, HANDLE file, ULONG format)
 {
     KeepLastError keep;
     if (NTSTATUS_ st = key_ref(k)) return st;

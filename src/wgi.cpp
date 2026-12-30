@@ -756,7 +756,7 @@ HRESULT add_handler(Handlers &h, tt::IUnknown *fn, EventRegistrationToken *t)
     }
     return S_OK;
 }
-HRESULT remove_handler(Handlers &h, EventRegistrationToken t)
+WINAPI HRESULT remove_handler(Handlers &h, EventRegistrationToken t)
 {
     WgiHandlerBox *box = nullptr;
     {

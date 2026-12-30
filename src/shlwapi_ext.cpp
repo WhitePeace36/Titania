@@ -53,12 +53,6 @@ using HGDIOBJ = HANDLE;
 /* COM interfaces at non-anonymous scope so GCC never devirtualizes calls onto guest objects. */
 namespace shl_ext {
 
-struct StackGuid {
-    GUID g;
-    [[gnu::always_inline]] StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    [[gnu::always_inline]] operator const GUID &() const { return g; }
-};
-
 TT_GUID(IID_IPropertyBag, 0x55272a00, 0x42cb, 0x11ce, 0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51);
 TT_GUID(IID_IPersistPropertyBag, 0x37d84f60, 0x42cb, 0x11ce, 0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51);
 TT_GUID(IID_IPropertyBag2, 0x22f55882, 0x280b, 0x11d0, 0xa8, 0xa9, 0x00, 0xa0, 0xc9, 0x0c, 0x20, 0x04);
@@ -1306,7 +1300,8 @@ static WINAPI HRESULT tt_SHLoadFromPropertyBag(tt::IUnknown *punk, IPropertyBag_
     if (!punk || !pbag) return E_INVALIDARG;
     if (!tt_probe_com_slots(punk, {0}, false) || !tt_probe_com_slots(pbag, {3}, false)) return E_INVALIDARG;
     void *ppb = nullptr;
-    shl_ext::StackGuid iid_ppb(shl_ext::IID_IPersistPropertyBag);
+    tt::StackGuid iid_ppb(shl_ext::IID_IPersistPropertyBag);
+    if (!iid_ppb) return E_OUTOFMEMORY;
     HRESULT hr;
     { tt::AppCall app; hr = punk->QueryInterface(iid_ppb, &ppb); }
     if (hr < 0 || !ppb) return hr < 0 ? hr : E_NOINTERFACE;

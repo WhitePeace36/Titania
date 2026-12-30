@@ -1571,7 +1571,7 @@ struct copy_state {
         delete st;
     }
 };
-static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call)
+static WINAPI BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call)
 {
     tt::Malloc<char> own_a(call.own_a), own_b(call.own_b);
     if (!a || !b) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
@@ -3652,7 +3652,7 @@ static __attribute__((noinline, cold)) void log_fff_match(const char *pat, const
     tt_log("FindFirstFileW(%s) -> %s from %s%s%s%s\n",
            pat, name, c, chain[0] ? " [" : "", chain, chain[0] ? "]" : "");
 }
-static HANDLE find_first_file_w(LPCWSTR pat, WIN32_FIND_DATAW *fd, const void *caller)
+static WINAPI HANDLE find_first_file_w(LPCWSTR pat, WIN32_FIND_DATAW *fd, const void *caller)
 {
     tt::KeepErrno ke;
     if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
