@@ -1,6 +1,7 @@
 /* crypt_cmsg_encode.cpp: encoding, CryptMsgOpenToEncode, CryptMsgUpdate, CryptMsgOpenToDecode (split from crypt_cmsg.cpp) */
 #include "crypt_cmsg_internal.h"
 #include "util/guest_array.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include <new>
 
@@ -354,9 +355,8 @@ bool make_signer(const SIGNER_ENCODE_INFO_ &e_raw, signer_t &s, DWORD *err)
     } else { *err = E_INVALIDARG_; return false; }
     if (!e.hCryptProv) { *err = E_INVALIDARG_; return false; }
     const char *ho = e.HashAlgorithm.pszObjId;
-    size_t ho_len = 0;
-    if (!ho || !tt_safe_cstrnlen(ho, 256, &ho_len) || ho_len >= 256) { *err = E_UNKNOWN_ALGO; return false; }
-    std::string ho_s(ho, ho_len);
+    std::string ho_s;
+    if (!ho || !tt_peek_guest_astr(ho, ho_s)) { *err = E_UNKNOWN_ALGO; return false; }
     const EVP_MD *md = algid_from_oid(ho_s.c_str()) ? hash_md(ho_s) : nullptr;
     if (!md) { *err = E_UNKNOWN_ALGO; return false; }
     if (!capi_is_prov(e.hCryptProv) && !ncrypt_is_key(e.hCryptProv)) { *err = ERROR_INVALID_PARAMETER; return false; }
@@ -365,9 +365,7 @@ bool make_signer(const SIGNER_ENCODE_INFO_ &e_raw, signer_t &s, DWORD *err)
     if (!copy_guest_blob(e.HashAlgorithm.Parameters.pbData, e.HashAlgorithm.Parameters.cbData, s.hash.par, err)) return false;
     const ALGID *ea = cms && e.HashEncryptionAlgorithm.pszObjId ? &e.HashEncryptionAlgorithm : have_ci ? &cis.SubjectPublicKeyInfo.Algorithm : nullptr;
     if (ea && ea->pszObjId) {
-        size_t ea_len = 0;
-        if (!tt_safe_cstrnlen(ea->pszObjId, 256, &ea_len) || ea_len >= 256) { *err = E_INVALIDARG_; return false; }
-        s.enc.oid.assign(ea->pszObjId, ea_len);
+        if (!tt_peek_guest_astr(ea->pszObjId, s.enc.oid)) { *err = E_INVALIDARG_; return false; }
         if (!copy_guest_blob(ea->Parameters.pbData, ea->Parameters.cbData, s.enc.par, err)) return false;
     }
     auto copy_attrs = [&](DWORD n, const ATTR *a, std::vector<attr_t> &to) -> bool {
@@ -376,9 +374,8 @@ bool make_signer(const SIGNER_ENCODE_INFO_ &e_raw, signer_t &s, DWORD *err)
         for (DWORD k = 0; k < n; k++) {
             ATTR ak = {};
             if (!tt_peek_copy(&ak, &a[k], sizeof ak)) { *err = E_INVALIDARG_; return false; }
-            size_t alen = 0;
-            if (!ak.pszObjId || !tt_safe_cstrnlen(ak.pszObjId, 256, &alen) || alen >= 256 || (ak.cValue && !ak.rgValue)) { *err = E_INVALIDARG_; return false; }
-            attr_t at; at.oid.assign(ak.pszObjId, alen);
+            attr_t at;
+            if (!ak.pszObjId || !tt_peek_guest_astr(ak.pszObjId, at.oid) || (ak.cValue && !ak.rgValue)) { *err = E_INVALIDARG_; return false; }
             if (!oid_ok(at.oid.c_str())) { *err = E_INVALIDARG_; return false; }
             size_t vtot = 0;
             if (ak.cValue && (!tt::checked_mul((size_t)ak.cValue, sizeof(BLOB), &vtot) || !tt_mem_readable(ak.rgValue, vtot))) { *err = E_INVALIDARG_; return false; }
@@ -428,10 +425,8 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
         m->streamed = true;
     }
     if (inner && type != M_DATA) {
-        size_t in_len = 0;
-        if (!tt_safe_cstrnlen(inner, 256, &in_len) || in_len >= 256) { tt_set_last_error(0x80091003 /* CRYPT_E_OID_FORMAT */); return nullptr; }
-        std::string in_s(inner, in_len);
-        if (!oid_ok(in_s.c_str())) { tt_set_last_error(0x80091003 /* CRYPT_E_OID_FORMAT */); return nullptr; }
+        std::string in_s;
+        if (!tt_peek_guest_astr(inner, in_s) || !oid_ok(in_s.c_str())) { tt_set_last_error(0x80091003 /* CRYPT_E_OID_FORMAT */); return nullptr; }
         m->inner = std::move(in_s);
     }
     switch (type) {
@@ -446,9 +441,8 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
             return nullptr;
         }
         const char *oid = his.HashAlgorithm.pszObjId;
-        size_t oid_len = 0;
-        if (!oid || !tt_safe_cstrnlen(oid, 256, &oid_len) || oid_len >= 256) { tt_set_last_error(E_UNKNOWN_ALGO); return nullptr; }
-        std::string oid_s(oid, oid_len);
+        std::string oid_s;
+        if (!oid || !tt_peek_guest_astr(oid, oid_s)) { tt_set_last_error(E_UNKNOWN_ALGO); return nullptr; }
         const EVP_MD *md = algid_from_oid(oid_s.c_str()) ? hash_md(oid_s) : nullptr;
         if (!md) { tt_set_last_error(E_UNKNOWN_ALGO); return nullptr; }
         m->hash_alg.oid = std::move(oid_s);
@@ -545,10 +539,9 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
         eis.cbSize = ei_cb;
         bool cms = eis.cbSize == sizeof eis;
         DWORD err = 0;
-        size_t ca_len = 0;
+        algid_t ca;
         if (eis.ContentEncryptionAlgorithm.pszObjId &&
-            (!tt_safe_cstrnlen(eis.ContentEncryptionAlgorithm.pszObjId, 256, &ca_len) || ca_len >= 256)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-        algid_t ca; ca.oid = eis.ContentEncryptionAlgorithm.pszObjId ? std::string(eis.ContentEncryptionAlgorithm.pszObjId, ca_len) : "";
+            !tt_peek_guest_astr(eis.ContentEncryptionAlgorithm.pszObjId, ca.oid)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
         if (!cipher_of(ca, m->cc, nullptr, &err)) { tt_set_last_error(err); return nullptr; }
         bool cms_rec = cms && eis.rgCmsRecipients;
         if (eis.cRecipients && !eis.rgpRecipients && !cms_rec) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
@@ -613,10 +606,8 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
                 const KEY_TRANS_ENCODE_INFO_ *kt = (const KEY_TRANS_ENCODE_INFO_ *)re.pRecipient;
                 KEY_TRANS_ENCODE_INFO_ kts = {};
                 if (!kt || !tt_mem_readable(kt, sizeof kts) || !tt_peek_copy(&kts, kt, sizeof kts)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                size_t ka_len = 0;
                 if (kts.cbSize < sizeof kts || !kts.KeyEncryptionAlgorithm.pszObjId ||
-                    !tt_safe_cstrnlen(kts.KeyEncryptionAlgorithm.pszObjId, 256, &ka_len) || ka_len >= 256) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                ka.oid.assign(kts.KeyEncryptionAlgorithm.pszObjId, ka_len);
+                    !tt_peek_guest_astr(kts.KeyEncryptionAlgorithm.pszObjId, ka.oid)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                 DWORD berr = 0;
                 if (!copy_guest_blob(kts.KeyEncryptionAlgorithm.Parameters.pbData, kts.KeyEncryptionAlgorithm.Parameters.cbData, ka.par, &berr)) { tt_set_last_error(berr); return nullptr; }
                 pub = kts.RecipientPublicKey;
@@ -635,10 +626,8 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
                 if (!tt_peek_copy(&ci, &eis.rgpRecipients[i], sizeof ci)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                 CERT_INFO cis = {};
                 if (!ci || !tt_mem_readable(ci, sizeof cis) || !tt_peek_copy(&cis, ci, sizeof cis)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                size_t ka_len = 0;
                 if (cis.SubjectPublicKeyInfo.Algorithm.pszObjId &&
-                    (!tt_safe_cstrnlen(cis.SubjectPublicKeyInfo.Algorithm.pszObjId, 256, &ka_len) || ka_len >= 256)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                ka.oid = cis.SubjectPublicKeyInfo.Algorithm.pszObjId ? std::string(cis.SubjectPublicKeyInfo.Algorithm.pszObjId, ka_len) : "";
+                    !tt_peek_guest_astr(cis.SubjectPublicKeyInfo.Algorithm.pszObjId, ka.oid)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                 DWORD berr = 0;
                 if (!copy_guest_blob(cis.SubjectPublicKeyInfo.Algorithm.Parameters.pbData, cis.SubjectPublicKeyInfo.Algorithm.Parameters.cbData, ka.par, &berr)) {
                     tt_set_last_error(berr); return nullptr;
@@ -691,10 +680,9 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
             for (DWORD i = 0; i < eis.cUnprotectedAttr; i++) {
                 ATTR a = {};
                 if (!tt_peek_copy(&a, &eis.rgUnprotectedAttr[i], sizeof a)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                size_t alen = 0;
-                if (!a.pszObjId || !tt_safe_cstrnlen(a.pszObjId, 256, &alen) || alen >= 256 ||
+                attr_t at;
+                if (!a.pszObjId || !tt_peek_guest_astr(a.pszObjId, at.oid) ||
                     (a.cValue && (!a.rgValue || !arr_ok(a.rgValue, a.cValue, sizeof(BLOB))))) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                attr_t at; at.oid.assign(a.pszObjId, alen);
                 if (!oid_ok(at.oid.c_str())) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                 for (DWORD j = 0; j < a.cValue; j++) {
                     BLOB vb = {}; bytes dst; DWORD berr = 0;

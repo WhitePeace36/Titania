@@ -24231,3 +24231,16 @@ src/profile.cpp                       ^test_h50_p1_uni8_hash_d_1440\b
 src/rpc_rt.cpp                        ^test_h50_p1_uni8_hash_d_1440\b
 src/rpcproxy.cpp                      ^test_h50_p1_uni8_hash_d_1440\b
 tests/test_h50_p1_uni8_hash_d_1440.c  ^test_h50_p1_uni8_hash_d_1440\b
+src/wintrust_cat.cpp                  ^test_h47_p1_str_inline_a_1440\b
+src/imm.cpp                           ^test_h47_p1_str_inline_a_1440\b
+src/rasapi32.cpp                      ^test_h47_p1_str_inline_a_1440\b
+src/crypt_asn1.cpp                    ^test_h47_p1_str_inline_a_1440\b
+src/dbghelp.cpp                       ^test_h47_p1_str_inline_a_1440\b
+src/etw.cpp                           ^test_h47_p1_str_inline_a_1440\b
+src/crypt_cmsg_encode.cpp             ^test_h47_p1_str_inline_a_1440\b
+src/ws2_32_ws1.cpp                    ^test_h47_p1_str_inline_a_1440\b
+src/eventlog.cpp                      ^test_h47_p1_str_inline_a_1440\b
+src/crypt_cert.cpp                    ^test_h47_p1_str_inline_a_1440\b
+src/advapi32_ext.cpp                  ^test_h47_p1_str_inline_a_1440\b
+src/ansi_compat.cpp                   ^test_h47_p1_str_inline_a_1440\b
+tests/test_h47_p1_str_inline_a_1440.c ^test_h47_p1_str_inline_a_1440\b

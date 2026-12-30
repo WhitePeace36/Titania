@@ -9,7 +9,6 @@
 #include "util/ascii.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
-#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include <limits.h>
 #include <openssl/rsa.h>
@@ -285,12 +284,9 @@ static WINAPI BOOL tt_CertComparePublicKeyInfo(DWORD enc, const SPKI *a, const S
     if (!a || !b || !tt_peek_copy(&as, a, sizeof as) || !tt_peek_copy(&bs, b, sizeof bs)) return FALSE;
     if ((enc & 0xFFFF) == 1 && as.PublicKey.cbData && bs.PublicKey.cbData &&
         as.Algorithm.pszObjId && bs.Algorithm.pszObjId) {
-        size_t la = 0, lb = 0;
-        char oida[129], oidb[129];
-        if (tt_safe_cstrnlen(as.Algorithm.pszObjId, 128, &la) && tt_safe_cstrnlen(bs.Algorithm.pszObjId, 128, &lb) &&
-            tt_peek_copy(oida, as.Algorithm.pszObjId, la) && tt_peek_copy(oidb, bs.Algorithm.pszObjId, lb)) {
-            oida[la] = 0; oidb[lb] = 0;
-            if (!strcmp(oida, "1.2.840.113549.1.1.1") && !strcmp(oidb, "1.2.840.113549.1.1.1")) {
+        std::string oida, oidb;
+        if (tt_peek_guest_astr(as.Algorithm.pszObjId, oida) && tt_peek_guest_astr(bs.Algorithm.pszObjId, oidb)) {
+            if (oida == "1.2.840.113549.1.1.1" && oidb == "1.2.840.113549.1.1.1") {
                 if (!as.PublicKey.pbData || !bs.PublicKey.pbData ||
                     !tt_mem_readable(as.PublicKey.pbData, as.PublicKey.cbData) ||
                     !tt_mem_readable(bs.PublicKey.pbData, bs.PublicKey.cbData))
@@ -397,51 +393,45 @@ static WINAPI BOOL tt_CertVerifyValidityNesting(const CERT_INFO *s, const CERT_I
     if (!s || !i || !tt_peek_copy(&ss, s, sizeof ss)) return FALSE;
     return tt_CertVerifyTimeValidity(&ss.NotBefore, i) == 0 && tt_CertVerifyTimeValidity(&ss.NotAfter, i) == 0;
 }
-static bool oid_eq(const char *a, const char *b, size_t blen)
+static bool oid_eq(const char *a, const std::string &b)
 {
-    size_t alen = 0;
-    if (!a || !tt_safe_cstrnlen(a, 4096, &alen) || alen != blen) return false;
-    char buf[256];
-    for (size_t off = 0; off < blen; off += sizeof buf) {
-        size_t n = std::min<size_t>(sizeof buf, blen - off);
-        if (!tt_peek_copy(buf, a + off, n) || memcmp(buf, b + off, n)) return false;
-    }
-    return true;
+    std::string sa;
+    return a && tt_peek_guest_astr(a, sa) && sa == b;
 }
 static WINAPI EXT *tt_CertFindExtension(const char *oid, DWORD n, EXT *exts)
 {
-    size_t olen = 0, eb = 0;
+    size_t eb = 0;
     if (!n) return nullptr;
-    char oid_buf[4097];
-    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || (olen && !tt_peek_copy(oid_buf, oid, olen)) || !exts ||
+    std::string oid_s;
+    if (!oid || !tt_peek_guest_astr(oid, oid_s) || !exts ||
         !tt::checked_mul((size_t)n, sizeof(EXT), &eb) || !tt_mem_readable(exts, eb)) return (EXT *)(intptr_t)fail(E_INVALIDARG_);
     for (DWORD i = 0; i < n; i++) {
         const char *eid = nullptr;
         if (!tt_peek_copy(&eid, &exts[i].pszObjId, sizeof eid)) return (EXT *)(intptr_t)fail(E_INVALIDARG_);
-        if (oid_eq(eid, oid_buf, olen)) return &exts[i];
+        if (oid_eq(eid, oid_s)) return &exts[i];
     }
     return nullptr;   /* not found: Windows leaves the last error alone */
 }
 static WINAPI ATTR *tt_CertFindAttribute(const char *oid, DWORD n, ATTR *a)
 {
-    size_t olen = 0, ab = 0;
+    size_t ab = 0;
     if (!n) return nullptr;
-    char oid_buf[4097];
-    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || (olen && !tt_peek_copy(oid_buf, oid, olen)) || !a ||
+    std::string oid_s;
+    if (!oid || !tt_peek_guest_astr(oid, oid_s) || !a ||
         !tt::checked_mul((size_t)n, sizeof(ATTR), &ab) || !tt_mem_readable(a, ab)) return (ATTR *)(intptr_t)fail(E_INVALIDARG_);
     for (DWORD i = 0; i < n; i++) {
         const char *aid = nullptr;
         if (!tt_peek_copy(&aid, &a[i].pszObjId, sizeof aid)) return (ATTR *)(intptr_t)fail(E_INVALIDARG_);
-        if (oid_eq(aid, oid_buf, olen)) return &a[i];
+        if (oid_eq(aid, oid_s)) return &a[i];
     }
     return nullptr;   /* not found: Windows leaves the last error alone */
 }
 static WINAPI RDN_ATTR *tt_CertFindRDNAttr(const char *oid, NAME_INFO *ni)
 {
-    size_t olen = 0, rb = 0;
-    char oid_buf[4097];
+    size_t rb = 0;
+    std::string oid_s;
     NAME_INFO nis{};
-    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || (olen && !tt_peek_copy(oid_buf, oid, olen)) ||
+    if (!oid || !tt_peek_guest_astr(oid, oid_s) ||
         !ni || !tt_peek_copy(&nis, ni, sizeof nis)) return (RDN_ATTR *)(intptr_t)fail(E_INVALIDARG_);
     if (nis.cRDN && (!nis.rgRDN || !tt::checked_mul((size_t)nis.cRDN, sizeof(RDN), &rb) || !tt_mem_readable(nis.rgRDN, rb)))
         return (RDN_ATTR *)(intptr_t)fail(E_INVALIDARG_);
@@ -455,7 +445,7 @@ static WINAPI RDN_ATTR *tt_CertFindRDNAttr(const char *oid, NAME_INFO *ni)
         for (DWORD k = 0; k < rdn.cRDNAttr; k++) {
             const char *rid = nullptr;
             if (!tt_peek_copy(&rid, &rdn.rgRDNAttr[k].pszObjId, sizeof rid)) return (RDN_ATTR *)(intptr_t)fail(E_INVALIDARG_);
-            if (oid_eq(rid, oid_buf, olen)) return &rdn.rgRDNAttr[k];
+            if (oid_eq(rid, oid_s)) return &rdn.rgRDNAttr[k];
         }
     }
     return nullptr;   /* not found: Windows leaves the last error alone */
@@ -478,31 +468,40 @@ static WINAPI BOOL tt_CertIsRDNAttrsInCertificateName(DWORD enc, DWORD flags, co
     for (DWORD k = 0; k < rs.cRDNAttr && all; k++) {
         RDN_ATTR want{};
         if (!tt_peek_copy(&want, &rs.rgRDNAttr[k], sizeof want)) { all = false; break; }
-        if (want.pszObjId && !tt_safe_cstrnlen(want.pszObjId, 256, nullptr)) { all = false; break; }
+        std::string want_oid;
+        if (want.pszObjId && !tt_peek_guest_astr(want.pszObjId, want_oid)) { all = false; break; }
+        std::u16string want_w;
+        std::vector<BYTE> want_bytes;
+        const BYTE *wptr = nullptr;
         size_t wn = want.Value.cbData;
         if (unicode && !wn && want.Value.pbData) {
-            size_t wl = 0;
-            if (!tt_peek_len((const WCHAR *)want.Value.pbData, &wl) || !tt::checked_mul(wl, sizeof(WCHAR), &wn)) { all = false; break; }
+            if (!tt_peek_guest_wstr((const WCHAR *)want.Value.pbData, want_w) ||
+                !tt::checked_mul(want_w.size(), sizeof(WCHAR), &wn)) { all = false; break; }
+            wptr = reinterpret_cast<const BYTE *>(want_w.data());
+        } else if (wn) {
+            if (!want.Value.pbData || !tt_mem_readable(want.Value.pbData, wn) || !tt::try_vec_grow(want_bytes, wn)) { all = false; break; }
+            want_bytes.resize(wn);
+            if (!tt_probe_peek_copy(want_bytes.data(), want.Value.pbData, wn)) { all = false; break; }
+            wptr = want_bytes.data();
         }
-        if (wn && (!want.Value.pbData || !tt_mem_readable(want.Value.pbData, wn))) { all = false; break; }
         bool found = false;
         for (DWORD i = 0; i < ni->cRDN && !found; i++)
             for (DWORD j = 0; j < ni->rgRDN[i].cRDNAttr && !found; j++) {
                 const RDN_ATTR &have = ni->rgRDN[i].rgRDNAttr[j];
-                if (want.pszObjId && strcmp(want.pszObjId, have.pszObjId)) continue;
+                if (want.pszObjId && (!have.pszObjId || want_oid != have.pszObjId)) continue;
                 if (want.dwValueType && want.dwValueType != have.dwValueType) continue;
                 if (wn != have.Value.cbData) continue;
                 bool eq = true;
                 if (unicode && nocase && (wn & 1u) == 0) {
                     for (size_t u = 0; u < wn / 2 && eq; u++) {
                         WCHAR x = 0, y = 0;
-                        memcpy(&x, want.Value.pbData + u * 2, sizeof x);
+                        memcpy(&x, wptr + u * 2, sizeof x);
                         memcpy(&y, have.Value.pbData + u * 2, sizeof y);
                         eq = tt_upcase16(x) == tt_upcase16(y);
                     }
                 } else {
                     for (size_t b = 0; b < wn && eq; b++) {
-                        BYTE x = want.Value.pbData[b], y = have.Value.pbData[b];
+                        BYTE x = wptr[b], y = have.Value.pbData[b];
                         eq = nocase ? tt_ascii_tolower(x) == tt_ascii_tolower(y) : x == y;
                     }
                 }
@@ -606,9 +605,8 @@ static WINAPI BOOL tt_CertSetEnhancedKeyUsage(const CERT_CONTEXT *c, const USAGE
 }
 static BOOL change_eku(const CERT_CONTEXT *c, const char *oid, bool add)
 {
-    size_t olen = 0;
-    if (!c || !oid || !tt_safe_cstrnlen(oid, 256, &olen) || olen >= 256) return fail(E_INVALIDARG_);
-    std::string oid_s(oid, olen);
+    std::string oid_s;
+    if (!c || !oid || !tt_peek_guest_astr(oid, oid_s)) return fail(E_INVALIDARG_);
     std::vector<std::string> ids; bool present;
     eku_prop(c, ids, &present);
     auto it = std::find(ids.begin(), ids.end(), oid_s);
@@ -724,12 +722,11 @@ std::vector<WCHAR> get_name(const CERT_CONTEXT *c, DWORD type, DWORD flags, void
     }
     case 3:   /* ATTR: no OID is the e-mail address, then the common, unit and organization names */
         if (para) {
-            size_t olen = 0;
-            if (!tt_safe_cstrnlen((const char *)para, 256, &olen) || olen >= 256) {
+            std::string oid;
+            if (!tt_peek_guest_astr((const char *)para, oid)) {
                 tt_set_last_error(E_INVALIDARG_);
                 break;
             }
-            std::string oid((const char *)para, olen);
             out = attr_value(name, oid.c_str());
         } else {
             for (const char *o : { "1.2.840.113549.1.9.1", "2.5.4.3", "2.5.4.11", "2.5.4.10" })
@@ -979,12 +976,10 @@ static WINAPI BOOL tt_CryptHashCertificate(ULONG_PTR prov, DWORD algid, DWORD fl
 static WINAPI BOOL tt_CryptHashCertificate2(const WCHAR *alg, DWORD flags, void *res, const BYTE *d, DWORD n, BYTE *out, DWORD *len)
 {
     (void)flags; (void)res;
-    size_t alen = 0;
-    if (!alg || !tt_safe_cwcsnlen(alg, 256, &alen)) return fail(E_INVALIDARG_);
-    if (!alen) return fail(0xC000000Du /* STATUS_INVALID_PARAMETER */);
-    std::vector<WCHAR> aw(alen + 1, 0);
-    if (!tt_peek_copy(aw.data(), alg, alen * sizeof(WCHAR))) return fail(E_INVALIDARG_);
-    std::string a = w2u(aw.data());
+    std::u16string aw;
+    if (!alg || !tt_peek_guest_wstr(alg, aw)) return fail(E_INVALIDARG_);
+    if (aw.empty()) return fail(0xC000000Du /* STATUS_INVALID_PARAMETER */);
+    std::string a = w2u(reinterpret_cast<const WCHAR *>(aw.c_str()));
     const EVP_MD *md = !strcasecmp(a.c_str(), "SHA1") ? EVP_sha1() : !strcasecmp(a.c_str(), "SHA256") ? EVP_sha256() : !strcasecmp(a.c_str(), "SHA384") ? EVP_sha384() :
                        !strcasecmp(a.c_str(), "SHA512") ? EVP_sha512() : !strcasecmp(a.c_str(), "MD5") ? EVP_md5() : nullptr;
     if (!md) return fail(0xC0000225 /* STATUS_NOT_FOUND, as Windows passes it on */);
@@ -996,7 +991,11 @@ static WINAPI BOOL tt_CryptHashPublicKeyInfo(ULONG_PTR prov, DWORD algid, DWORD 
     if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
     SPKI s{};
     if (!spki || !len || !tt_peek_copy(&s, spki, sizeof s)) return fail(E_INVALIDARG_);
-    if (s.Algorithm.pszObjId && !tt_safe_cstrnlen(s.Algorithm.pszObjId, 256, nullptr)) return fail(E_INVALIDARG_);
+    std::string alg_oid;
+    if (s.Algorithm.pszObjId) {
+        if (!tt_peek_guest_astr(s.Algorithm.pszObjId, alg_oid)) return fail(E_INVALIDARG_);
+        s.Algorithm.pszObjId = alg_oid.data();
+    }
     if (s.PublicKey.cbData && (!s.PublicKey.pbData || !tt_mem_readable(s.PublicKey.pbData, s.PublicKey.cbData))) return fail(E_INVALIDARG_);
     std::vector<BYTE> der; DWORD err;
     if (!encode_spki_no_null(s, der, &err)) return fail(err);
@@ -1170,11 +1169,10 @@ bool match_eku(const CERT_CONTEXT *c, DWORD flags, const USAGE *want)
 }
 bool hex_blob(const WCHAR *s, std::vector<BYTE> &out)
 {
-    size_t slen = 0;
-    if (!s || !tt_safe_cwcsnlen(s, 4096, &slen)) return false;
+    std::u16string ws;
+    if (!s || !tt_peek_guest_wstr(s, ws)) return false;
     int hi = -1;
-    for (size_t i = 0; i < slen; i++) {
-        WCHAR ch = s[i];
+    for (char16_t ch : ws) {
         int v = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
         if (v < 0) { if (ch == ' ' || ch == '\t' || ch == ':') continue; return false; }
         if (hi < 0) hi = v; else { out.push_back((BYTE)(hi << 4 | v)); hi = -1; }
@@ -1227,48 +1225,23 @@ bool match_cert(const CERT_CONTEXT *c, DWORD enc, DWORD fflags, DWORD type, cons
     case 5: { DWORD pid = 0; return para && tt_peek_copy(&pid, para, sizeof pid) && get_prop(c, pid, v); }
     case 6: return para && tt_CertComparePublicKeyInfo(1, &ci->SubjectPublicKeyInfo, (const SPKI *)para);
     case 7: case 8: {   /* NAME_STR_A / NAME_STR_W: a case-insensitive part of the name */
-        tt::TryBuf nb;   /* lowercased UTF-16 needle; NAME_STR_A: the ANSI code page (bug: UTF-8) */
-        size_t nlen = 0;
+        std::u16string needle;   /* lowercased UTF-16 needle; NAME_STR_A: the ANSI code page (bug: UTF-8) */
         if (cmp == 7) {
             if (para) {
-                size_t nl = 0;
-                if (!tt_peek_len((const char *)para, &nl) || nl > (size_t)INT_MAX) return false;
-                tt::TryBuf sb;
-                char chunk[1024];
-                for (size_t off = 0; off < nl;) {
-                    size_t take = std::min<size_t>(nl - off, sizeof chunk);
-                    if (!tt_peek_copy(chunk, (const char *)para + off, take) || !sb.append(chunk, take)) return false;
-                    off += take;
-                }
-                char z = 0;
-                if (!sb.append(&z, 1)) return false;
-                tt::A16 na(sb.data());
+                std::string sb;
+                if (!tt_peek_guest_astr((const char *)para, sb) || sb.size() > (size_t)INT_MAX) return false;
+                tt::A16 na(sb.c_str());
                 const WCHAR *w = na.c_str();
                 if (!w) return false;
-                WCHAR wchunk[512];
-                while (*w) {
-                    size_t take = 0;
-                    while (take < sizeof(wchunk) / sizeof(WCHAR) && w[take]) { wchunk[take] = w[take]; take++; }
-                    lower_wchars(wchunk, take);
-                    if (!nb.append(wchunk, take * sizeof(WCHAR))) return false;
-                    w += take;
-                    nlen += take;
-                }
+                needle.assign(reinterpret_cast<const char16_t *>(w));
+                if (!needle.empty()) lower_wchars(reinterpret_cast<WCHAR *>(&needle[0]), needle.size());
             }
         } else if (para) {
-            size_t wl = 0, wb = 0;
-            if (!tt_peek_len((const WCHAR *)para, &wl) || !tt::checked_mul(wl, sizeof(WCHAR), &wb)) return false;
-            WCHAR chunk[512];
-            for (size_t off = 0; off < wl;) {
-                size_t take = std::min<size_t>(wl - off, sizeof(chunk) / sizeof(WCHAR));
-                if (!tt_peek_copy(chunk, (const WCHAR *)para + off, take * sizeof(WCHAR))) return false;
-                lower_wchars(chunk, take);
-                if (!nb.append(chunk, take * sizeof(WCHAR))) return false;
-                off += take;
-            }
-            nlen = wl;
+            if (!tt_peek_guest_wstr((const WCHAR *)para, needle)) return false;
+            if (!needle.empty()) lower_wchars(reinterpret_cast<WCHAR *>(&needle[0]), needle.size());
         }
-        const WCHAR *np = (const WCHAR *)nb.data();
+        const WCHAR *np = reinterpret_cast<const WCHAR *>(needle.data());
+        size_t nlen = needle.size();
         std::vector<WCHAR> hay = name_to_str(name, 1 /* CERT_SIMPLE_NAME_STR */);
         if (wcontains(lower(hay), np, nlen)) return true;
         hay = name_to_str(name, 3 | 0x10000000);

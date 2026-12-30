@@ -198,17 +198,13 @@ static WINAPI BOOL tt_WinHelpA(HWND h, LPCSTR file, UINT cmd, ULONG_PTR data) { 
 static WINAPI LONG tt_TabbedTextOutA(HDC dc, int x, int y, LPCSTR s, int n, int ntabs, const INT *tabs, int origin)
 {
     if (!s) return 0;
-    int slen = n;
-    if (slen < 0) {
-        size_t l = 0;
-        if (!tt_safe_cstrnlen(s, SIZE_MAX, &l) || l > (size_t)INT_MAX) return 0;
-        slen = (int)l;
-    } else if (slen > 0 && !tt_mem_readable(s, (size_t)slen)) {
-        return 0;
-    }
     std::string snap;
-    if (slen > 0) {
-        if (!tt::try_str_reset_resize(snap, (size_t)slen) || !tt_probe_peek_copy(&snap[0], s, (size_t)slen)) return 0;
+    if (n < 0) {
+        if (tt_peek_cstr_u8(s, snap, (size_t)INT_MAX + 1u, false) != TT_PROBE_STR_OK) return 0;
+    } else if (n > 0) {
+        if (!tt_mem_readable(s, (size_t)n) ||
+            !tt::try_str_reset_resize(snap, (size_t)n) ||
+            !tt_probe_peek_copy(&snap[0], s, (size_t)n)) return 0;
     }
     std::u16string w;
     if (!snap.empty() && !tt_acp_to_u16(snap, w)) return 0;
@@ -218,17 +214,13 @@ static WINAPI LONG tt_TabbedTextOutA(HDC dc, int x, int y, LPCSTR s, int n, int 
 static WINAPI DWORD tt_GetTabbedTextExtentA(HDC dc, LPCSTR s, int n, int ntabs, const INT *tabs)
 {
     if (!s) return 0;
-    int slen = n;
-    if (slen < 0) {
-        size_t l = 0;
-        if (!tt_safe_cstrnlen(s, SIZE_MAX, &l) || l > (size_t)INT_MAX) return 0;
-        slen = (int)l;
-    } else if (slen > 0 && !tt_mem_readable(s, (size_t)slen)) {
-        return 0;
-    }
     std::string snap;
-    if (slen > 0) {
-        if (!tt::try_str_reset_resize(snap, (size_t)slen) || !tt_probe_peek_copy(&snap[0], s, (size_t)slen)) return 0;
+    if (n < 0) {
+        if (tt_peek_cstr_u8(s, snap, (size_t)INT_MAX + 1u, false) != TT_PROBE_STR_OK) return 0;
+    } else if (n > 0) {
+        if (!tt_mem_readable(s, (size_t)n) ||
+            !tt::try_str_reset_resize(snap, (size_t)n) ||
+            !tt_probe_peek_copy(&snap[0], s, (size_t)n)) return 0;
     }
     std::u16string w;
     if (!snap.empty() && !tt_acp_to_u16(snap, w)) return 0;
@@ -271,29 +263,29 @@ static BOOL gray_string(HDC dc, HBRUSH br, graystr_cb fn, LPARAM data, int n, in
     std::u16string w;
     if (wide) {
         const WCHAR *s = (const WCHAR *)data;
-        size_t len = 0;
         if (n > 0) {
             size_t cb = 0;
             if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &cb) || !tt_mem_readable(s, cb)) return unreadable();
-            len = (size_t)n;
-        } else if (!tt_safe_wcsnlen(s, (size_t)INT_MAX, &len)) return unreadable();
-        else if (len >= (size_t)INT_MAX) return FALSE;
-        if (len) {
-            if (!tt::try_str_reset_resize(w, len)) return FALSE;
-            if (!tt_probe_peek_copy(&w[0], s, len * sizeof(WCHAR))) return unreadable();
+            if (!tt::try_str_reset_resize(w, (size_t)n)) return FALSE;
+            if (!tt_probe_peek_copy(&w[0], s, cb)) return unreadable();
+        } else {
+            tt_probe_str_status st = tt_peek_cstr_u16(s, w, (size_t)INT_MAX, false);
+            if (st == TT_PROBE_STR_FAULT) return unreadable();
+            if (st != TT_PROBE_STR_OK) return FALSE;
         }
     } else {
         const char *s = (const char *)data;
-        size_t len = 0;
-        if (n > 0) { if (!tt_mem_readable(s, (size_t)n)) return unreadable(); len = (size_t)n; }
-        else if (!tt_safe_strnlen(s, 1, (size_t)INT_MAX, &len)) return n ? unreadable() : FALSE;   /* length 0 is lstrlenA's: 0 for a bad pointer (own-tests run5, wave_890) */
-        else if (len >= (size_t)INT_MAX) return FALSE;
-        if (len) {
-            std::string a;
-            if (!tt::try_str_reset_resize(a, len)) return FALSE;
-            if (!tt_probe_peek_copy(&a[0], s, len)) return unreadable();
-            if (!tt_acp_to_u16(a, w)) return FALSE;
+        std::string a;
+        if (n > 0) {
+            if (!tt_mem_readable(s, (size_t)n)) return unreadable();
+            if (!tt::try_str_reset_resize(a, (size_t)n)) return FALSE;
+            if (!tt_probe_peek_copy(&a[0], s, (size_t)n)) return unreadable();
+        } else {
+            tt_probe_str_status st = tt_peek_cstr_u8(s, a, (size_t)INT_MAX, false);
+            if (st == TT_PROBE_STR_FAULT) return n ? unreadable() : FALSE;   /* length 0 is lstrlenA's: 0 for a bad pointer (own-tests run5, wave_890) */
+            if (st != TT_PROBE_STR_OK) return FALSE;
         }
+        if (!a.empty() && !tt_acp_to_u16(a, w)) return FALSE;
     }
     if (w.size() > (size_t)INT_MAX) return FALSE;
     color_text(dc, x, y, (LPCWSTR)w.c_str(), (int)w.size(), syscolor(COLOR_GRAYTEXT_), false, cx, cy);
@@ -407,28 +399,25 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
         int n = (int)wp;
         if (wide) {
             const WCHAR *s = (const WCHAR *)l;
-            size_t len = 0, cb = 0;
             if (n > 0) {
+                size_t cb = 0;
                 NTSTATUS pst = 0;
-                if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &cb) || !tt_probe_read_range(s, cb, &pst)) return FALSE;
-                len = (size_t)n;
+                if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &cb) || !tt_probe_read_range(s, cb, &pst) ||
+                    !tt::try_str_reset_resize(w, (size_t)n) || !tt_probe_peek_copy(&w[0], s, cb)) return FALSE;
             } else {
-                if (!tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &len) || len > (size_t)INT_MAX) return FALSE;
-                if (!tt::checked_mul(len, sizeof(WCHAR), &cb)) return FALSE;
-            }
-            if (len) {
-                if (!tt::try_str_reset_resize(w, len) || !tt_probe_peek_copy(&w[0], s, cb)) return FALSE;
+                if (tt_peek_cstr_u16(s, w, (size_t)INT_MAX + 1u, false) != TT_PROBE_STR_OK) return FALSE;
             }
         } else {
             const char *s = (const char *)l;
-            size_t len = 0;
-            if (n > 0) { NTSTATUS pst = 0; if (!tt_probe_read_range(s, (size_t)n, &pst)) return FALSE; len = (size_t)n; }
-            else if (!tt_safe_cstrnlen(s, SIZE_MAX, &len) || len > (size_t)INT_MAX) return FALSE;
-            if (len) {
-                std::string a;
-                if (!tt::try_str_reset_resize(a, len) || !tt_probe_peek_copy(&a[0], s, len)) return FALSE;
-                if (!tt_acp_to_u16(a, w)) return FALSE;
+            std::string a;
+            if (n > 0) {
+                NTSTATUS pst = 0;
+                if (!tt_probe_read_range(s, (size_t)n, &pst) ||
+                    !tt::try_str_reset_resize(a, (size_t)n) || !tt_probe_peek_copy(&a[0], s, (size_t)n)) return FALSE;
+            } else {
+                if (tt_peek_cstr_u8(s, a, (size_t)INT_MAX + 1u, false) != TT_PROBE_STR_OK) return FALSE;
             }
+            if (!a.empty() && !tt_acp_to_u16(a, w)) return FALSE;
         }
         if (w.size() > (size_t)INT_MAX) return FALSE;
         if (!cx || !cy) {   /* the size from the text */
@@ -682,17 +671,11 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
     std::u16string target;
     UINT kind = flags & 0xFFFFu;
     if (kind == 0x0002 /* SHARD_PATHA */) {
-        size_t len = 0;
-        if (!tt_safe_strnlen(pv, 1, 32768, &len) || len == 0) return;
-        WCHAR *w = tt_acp2w((const char *)pv, (int)len);
-        if (!w) return;
-        target.assign(reinterpret_cast<const char16_t *>(w));
-        free(w);
+        std::string pa;
+        if (!tt_peek_guest_astr((const char *)pv, pa) || pa.empty()) return;
+        if (!tt_acp_to_u16(pa, target)) return;
     } else if (kind == 0x0003 /* SHARD_PATHW */) {
-        size_t len = 0;
-        if (!tt_safe_wcsnlen((const WCHAR *)pv, 32768, &len) || len == 0) return;
-        target.resize(len);
-        memcpy(target.data(), pv, len * sizeof(WCHAR));
+        if (!tt_peek_guest_wstr((const WCHAR *)pv, target) || target.empty()) return;
     } else if (kind == 0x0001 /* SHARD_PIDL */) {
         /* Validate entire PIDL chain via fault-safe tt_peek_copy walker before handing to shell32 */
         if (!tt_shell::pidl_size(pv, UINT32_MAX)) return;

@@ -25,6 +25,7 @@
 #include "util/fd_sync.h"
 #include "util/close_error.h"
 #include "util/flock_ns.h"
+#include "util/guest_probe.h"
 #include "util/host_clock.h"
 #include "util/host_io.h"
 #include "util/keep_errno.h"
@@ -513,30 +514,19 @@ struct Use {
 HANDLE open_handle(const char16_t *server, const char16_t *name)
 {
     tt::KeepErrno keep_errno;
-    size_t nlen = 0;
-    if (!name || !tt_safe_cwcsnlen((const WCHAR *)name, 1u << 20, &nlen) || nlen == 0) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return NULL;
-    }
     std::u16string name_snap;
-    if (!tt::try_str_reset_resize(name_snap, nlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    if (!tt_peek_copy(&name_snap[0], name, nlen * sizeof(char16_t))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!name || !tt_peek_guest_wstr((const WCHAR *)name, name_snap, false, &oom) || name_snap.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return NULL;
     }
     if (server) {
-        size_t slen = 0;
-        if (!tt_safe_cwcsnlen((const WCHAR *)server, 260, &slen)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        std::u16string ssnap;
+        if (!tt_peek_guest_wstr((const WCHAR *)server, ssnap, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
             return NULL;
         }
-        char16_t sbuf[261] = {};
-        if (slen && !tt_peek_copy(sbuf, server, slen * sizeof(char16_t))) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return NULL;
-        }
-        sbuf[slen] = 0;
-        if (!local_server(sbuf)) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
+        if (!local_server(ssnap.c_str())) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
     }
     EvHandle *e = new (std::nothrow) EvHandle();
     if (!e) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
@@ -761,25 +751,17 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
 
 static HANDLE open_handle_a(const char *server, const char *name)
 {
-    size_t nlen = 0;
-    if (!name || !tt_safe_cstrnlen(name, 1u << 20, &nlen) || nlen == 0) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    std::string nsnap, ssnap;
+    bool oom = false;
+    if (!name || !tt_peek_guest_astr(name, nsnap, false, &oom) || nsnap.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return NULL;
     }
-    std::string nsnap;
-    if (!tt::try_str_reset_resize(nsnap, nlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    if (!tt_peek_copy(&nsnap[0], name, nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    char sbuf[261] = {};
-    if (server) {
-        size_t slen = 0;
-        if (!tt_safe_cstrnlen(server, 260, &slen)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return NULL;
-        }
-        if (slen && !tt_peek_copy(sbuf, server, slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        sbuf[slen] = 0;
+    if (server && !tt_peek_guest_astr(server, ssnap, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return NULL;
     }
-    tt::A16 s(server ? sbuf : nullptr), n(nsnap.c_str());
+    tt::A16 s(server ? ssnap.c_str() : nullptr), n(nsnap.c_str());
     return open_handle(server ? (const char16_t *)s.c_str() : nullptr, (const char16_t *)n.c_str());
 }
 static WINAPI HANDLE tt_RegisterEventSourceW(const WCHAR *server, const WCHAR *source) { return open_handle((const char16_t *)server, (const char16_t *)source); }
@@ -798,11 +780,12 @@ static WINAPI BOOL tt_ReportEventW(HANDLE h, WORD type, WORD cat, DWORD id, void
         const WCHAR *sp = nullptr;
         if (!tt_peek_copy(&sp, strs + i, sizeof sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (sp) {
-            size_t slen = 0;
-            if (!tt_safe_cwcsnlen(sp, 32768, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             std::u16string local;
-            if (!tt::try_str_reset_resize(local, slen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            if (slen && !tt_peek_copy(&local[0], sp, slen * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            bool oom = false;
+            if (!tt_peek_guest_wstr(sp, local, false, &oom)) {
+                tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
             v.push_back(std::move(local));
         } else {
             v.emplace_back();
@@ -820,11 +803,12 @@ static WINAPI BOOL tt_ReportEventA(HANDLE h, WORD type, WORD cat, DWORD id, void
         const char *sp = nullptr;
         if (!tt_peek_copy(&sp, strs + i, sizeof sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (sp) {
-            size_t slen = 0;
-            if (!tt_safe_cstrnlen(sp, 32768, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             std::string local;
-            if (!tt::try_str_reset_resize(local, slen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            if (slen && !tt_peek_copy(&local[0], sp, slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            bool oom = false;
+            if (!tt_peek_guest_astr(sp, local, false, &oom)) {
+                tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
             tt::A16 w(local.c_str());
             if (!local.empty() && !w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             std::u16string u16;
@@ -900,14 +884,9 @@ static BOOL clear_log(HANDLE h, const char16_t *backup)
     if (!e || e->is_backup) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     std::u16string bcopy;
     if (backup) {
-        size_t blen = 0;
-        if (!tt_safe_cwcsnlen((const WCHAR *)backup, 32768, &blen)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        if (!tt::try_str_reset_resize(bcopy, blen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        if (blen && !tt_peek_copy(&bcopy[0], backup, blen * sizeof(char16_t))) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        bool oom = false;
+        if (!tt_peek_guest_wstr((const WCHAR *)backup, bcopy, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
             return FALSE;
         }
     }
@@ -924,15 +903,10 @@ static WINAPI BOOL tt_ClearEventLogW(HANDLE h, const WCHAR *backup) { return cle
 static WINAPI BOOL tt_ClearEventLogA(HANDLE h, const char *backup)
 {
     if (!backup) return clear_log(h, nullptr);
-    size_t slen = 0;
-    if (!tt_safe_cstrnlen(backup, 32768, &slen)) {
-        Use u(h);
-        tt_set_last_error((u.e && !u.e->is_backup) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
     std::string bsnap;
-    if (!tt::try_str_reset_resize(bsnap, slen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (slen && !tt_peek_copy(&bsnap[0], backup, slen)) {
+    bool oom = false;
+    if (!tt_peek_guest_astr(backup, bsnap, false, &oom)) {
+        if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         Use u(h);
         tt_set_last_error((u.e && !u.e->is_backup) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
         return FALSE;
@@ -947,15 +921,10 @@ static BOOL backup_log(HANDLE h, const char16_t *backup)
     Use u(h);
     EvHandle *e = u.e;
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    size_t blen = 0;
-    if (!backup || !tt_safe_cwcsnlen((const WCHAR *)backup, 32768, &blen) || blen == 0) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
     std::u16string bcopy;
-    if (!tt::try_str_reset_resize(bcopy, blen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (!tt_peek_copy(&bcopy[0], backup, blen * sizeof(char16_t))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!backup || !tt_peek_guest_wstr((const WCHAR *)backup, bcopy, false, &oom) || bcopy.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     LogFile f;
@@ -966,15 +935,10 @@ static WINAPI BOOL tt_BackupEventLogW(HANDLE h, const WCHAR *backup) { return ba
 static WINAPI BOOL tt_BackupEventLogA(HANDLE h, const char *backup)
 {
     if (!backup) return backup_log(h, nullptr);
-    size_t slen = 0;
-    if (!tt_safe_cstrnlen(backup, 32768, &slen) || slen == 0) {
-        Use u(h);
-        tt_set_last_error(u.e ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
     std::string bsnap;
-    if (!tt::try_str_reset_resize(bsnap, slen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (!tt_peek_copy(&bsnap[0], backup, slen)) {
+    bool oom = false;
+    if (!tt_peek_guest_astr(backup, bsnap, false, &oom) || bsnap.empty()) {
+        if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         Use u(h);
         tt_set_last_error(u.e ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
         return FALSE;
@@ -986,28 +950,23 @@ static WINAPI BOOL tt_BackupEventLogA(HANDLE h, const char *backup)
 static HANDLE open_backup_handle(const char16_t *server, const char16_t *file)
 {
     tt::KeepErrno keep_errno;
-    size_t flen = 0;
-    if (!file || !tt_safe_cwcsnlen((const WCHAR *)file, 32768, &flen)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    std::u16string fsnap;
+    bool oom = false;
+    if (!file || !tt_peek_guest_wstr((const WCHAR *)file, fsnap, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return NULL;
     }
-    if (flen == 0) {
+    if (fsnap.empty()) {
         tt_set_last_error(123u /* ERROR_INVALID_NAME */);
         return NULL;
     }
-    std::u16string fsnap;
-    if (!tt::try_str_reset_resize(fsnap, flen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    if (!tt_peek_copy(&fsnap[0], file, flen * sizeof(char16_t))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return NULL;
-    }
     if (server) {
-        size_t slen = 0;
-        if (!tt_safe_cwcsnlen((const WCHAR *)server, 260, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        char16_t sbuf[261] = {};
-        if (slen && !tt_peek_copy(sbuf, server, slen * sizeof(char16_t))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        sbuf[slen] = 0;
-        if (!local_server(sbuf)) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
+        std::u16string ssnap;
+        if (!tt_peek_guest_wstr((const WCHAR *)server, ssnap, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+            return NULL;
+        }
+        if (!local_server(ssnap.c_str())) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
     }
     tt::U8 u8((const WCHAR *)fsnap.c_str());
     char *upath = tt_win_to_unix(u8.c_str());
@@ -1040,25 +999,17 @@ static WINAPI HANDLE tt_OpenBackupEventLogW(const WCHAR *server, const WCHAR *fi
 }
 static WINAPI HANDLE tt_OpenBackupEventLogA(const char *server, const char *file)
 {
-    size_t flen = 0;
-    if (!file || !tt_safe_cstrnlen(file, 32768, &flen) || flen == 0) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    std::string fsnap, ssnap;
+    bool oom = false;
+    if (!file || !tt_peek_guest_astr(file, fsnap, false, &oom) || fsnap.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return NULL;
     }
-    std::string fsnap;
-    if (!tt::try_str_reset_resize(fsnap, flen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    if (!tt_peek_copy(&fsnap[0], file, flen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    char sbuf[261] = {};
-    if (server) {
-        size_t slen = 0;
-        if (!tt_safe_cstrnlen(server, 260, &slen)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return NULL;
-        }
-        if (slen && !tt_peek_copy(sbuf, server, slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        sbuf[slen] = 0;
+    if (server && !tt_peek_guest_astr(server, ssnap, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return NULL;
     }
-    tt::A16 s(server ? sbuf : nullptr), f(fsnap.c_str());
+    tt::A16 s(server ? ssnap.c_str() : nullptr), f(fsnap.c_str());
     return open_backup_handle(server ? (const char16_t *)s.c_str() : nullptr, (const char16_t *)f.c_str());
 }
 

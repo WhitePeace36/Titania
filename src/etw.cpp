@@ -17,6 +17,7 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/keep_errno.h"
 #include "util/read_once.h"
@@ -1271,25 +1272,42 @@ static std::string read_prop_string(const void *props_ptr, ULONG total_sz, ULONG
     }
     const BYTE *base = (const BYTE *)props_ptr + off;
     if (wide) {
-        size_t max_w = avail / sizeof(WCHAR), wlen = 0;
-        if (!tt_safe_wcsnlen((const WCHAR *)base, max_w, &wlen)) {
+        size_t max_w = avail / sizeof(WCHAR);
+        if (!max_w) return {};
+        std::u16string wbuf;
+        tt_probe_str_status st = tt_peek_cstr_u16((const WCHAR *)base, wbuf, max_w, false);
+        if (st == TT_PROBE_STR_TOO_LONG) {
+            if (!tt_peek_guest_wstr_n((const WCHAR *)base, max_w, wbuf)) {
+                if (ok) *ok = false;
+                return {};
+            }
+            size_t nul = wbuf.find(u'\0');
+            if (nul != std::u16string::npos) wbuf.resize(nul);
+        } else if (st != TT_PROBE_STR_OK) {
             if (ok) *ok = false;
             return {};
         }
-        if (!wlen) return {};
-        std::vector<WCHAR> wbuf(wlen);
-        memcpy(wbuf.data(), base, wlen * sizeof(WCHAR));
-        char *u = tt_w2u(wbuf.data(), (int)wlen);
+        if (wbuf.empty()) return {};
+        char *u = tt_w2u(reinterpret_cast<const WCHAR *>(wbuf.data()), (int)wbuf.size());
         std::string r = u ? u : "";
         free(u);
         return r;
     }
-    size_t alen = 0;
-    if (!tt_safe_strnlen(base, 1, avail, &alen)) {
+    if (!avail) return {};
+    std::string abuf;
+    tt_probe_str_status st = tt_peek_cstr_u8((const char *)base, abuf, avail, false);
+    if (st == TT_PROBE_STR_TOO_LONG) {
+        if (!tt::try_str_reset_resize(abuf, avail) || !tt_peek_copy(&abuf[0], base, avail)) {
+            if (ok) *ok = false;
+            return {};
+        }
+        size_t nul = abuf.find('\0');
+        if (nul != std::string::npos) abuf.resize(nul);
+    } else if (st != TT_PROBE_STR_OK) {
         if (ok) *ok = false;
         return {};
     }
-    return acp_to_u8((const char *)base, (int)alen);
+    return acp_to_u8(abuf.c_str(), (int)abuf.size());
 }
 
 static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *ctx, ULONGLONG *h)
@@ -1408,12 +1426,23 @@ static ULONG write_event_impl(ULONGLONG h, const etw_event_descriptor *desc, con
     std::vector<BYTE> payload;
     if (str_only) {
         constexpr size_t MAX_STR_WCHARS = 32766; /* leaves room for trailing NUL within 65534 bytes */
-        size_t wl = 0;
-        if (!tt_safe_wcsnlen((const WCHAR *)str_only, MAX_STR_WCHARS, &wl))
+        std::u16string ws;
+        tt_probe_str_status st = tt_peek_cstr_u16((const WCHAR *)str_only, ws, MAX_STR_WCHARS + 1u, false);
+        if (st == TT_PROBE_STR_TOO_LONG) {
+            bool oom = false;
+            if (!tt_peek_guest_wstr_n((const WCHAR *)str_only, MAX_STR_WCHARS, ws, &oom))
+                return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS;
+            size_t nul = ws.find(u'\0');
+            if (nul != std::u16string::npos) ws.resize(nul);
+        } else if (st == TT_PROBE_STR_OOM) {
+            return ERROR_NOT_ENOUGH_MEMORY;
+        } else if (st != TT_PROBE_STR_OK) {
             return ERROR_NOACCESS;
-        size_t nb = (wl + 1) * sizeof(WCHAR);
+        }
+        size_t nb = (ws.size() + 1u) * sizeof(WCHAR);
+        if (!tt::try_vec_grow(payload, nb)) return ERROR_NOT_ENOUGH_MEMORY;
         payload.resize(nb, 0);
-        if (wl) memcpy(payload.data(), str_only, wl * sizeof(WCHAR));
+        if (!ws.empty()) memcpy(payload.data(), ws.data(), ws.size() * sizeof(WCHAR));
     } else {
         size_t total = 0;
         for (ULONG k = 0; k < data_cnt; k++) {
@@ -1947,39 +1976,41 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
         std::vector<WCHAR> owned_logger_w, owned_logfile_w;
         std::string owned_logger_a, owned_logfile_a;
         if (wide) {
-            size_t wl = 0;
-            if (!lf->LoggerName || !tt_safe_cwcsnlen((const WCHAR *)lf->LoggerName, 1024, &wl) || !wl) {
+            std::u16string ln_w;
+            if (!lf->LoggerName || !tt_peek_guest_wstr((const WCHAR *)lf->LoggerName, ln_w) || ln_w.empty()) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
                 return INVALID_PROCESSTRACE;
             }
-            const WCHAR *wn = (const WCHAR *)lf->LoggerName;
-            owned_logger_w.assign(wn, wn + wl + 1);
-            char *u = tt_w2u(wn, (int)wl);
+            if (!tt::try_vec_grow(owned_logger_w, ln_w.size() + 1u)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return INVALID_PROCESSTRACE;
+            }
+            owned_logger_w.assign(ln_w.begin(), ln_w.end());
+            owned_logger_w.push_back(0);
+            char *u = tt_w2u(owned_logger_w.data(), (int)ln_w.size());
             if (u) { lname = u; free(u); }
             if (lf->LogFileName) {
-                size_t fl = 0;
-                if (!tt_safe_cwcsnlen((const WCHAR *)lf->LogFileName, 32768, &fl)) {
+                std::u16string lf_w;
+                if (!tt_peek_guest_wstr((const WCHAR *)lf->LogFileName, lf_w)) {
                     tt_set_last_error(ERROR_INVALID_PARAMETER);
                     return INVALID_PROCESSTRACE;
                 }
-                const WCHAR *wf = (const WCHAR *)lf->LogFileName;
-                owned_logfile_w.assign(wf, wf + fl + 1);
+                if (!tt::try_vec_grow(owned_logfile_w, lf_w.size() + 1u)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return INVALID_PROCESSTRACE;
+                }
+                owned_logfile_w.assign(lf_w.begin(), lf_w.end());
+                owned_logfile_w.push_back(0);
             }
         } else {
-            size_t al = 0;
-            if (!lf->LoggerName || !tt_safe_cstrnlen((const char *)lf->LoggerName, 1024, &al) || !al) {
+            if (!lf->LoggerName || !tt_peek_guest_astr((const char *)lf->LoggerName, owned_logger_a) || owned_logger_a.empty()) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
                 return INVALID_PROCESSTRACE;
             }
-            owned_logger_a.assign((const char *)lf->LoggerName, al);
             lname = acp_to_u8(owned_logger_a.c_str(), -1);
-            if (lf->LogFileName) {
-                size_t fl = 0;
-                if (!tt_safe_cstrnlen((const char *)lf->LogFileName, 32768, &fl)) {
-                    tt_set_last_error(ERROR_INVALID_PARAMETER);
-                    return INVALID_PROCESSTRACE;
-                }
-                owned_logfile_a.assign((const char *)lf->LogFileName, fl);
+            if (lf->LogFileName && !tt_peek_guest_astr((const char *)lf->LogFileName, owned_logfile_a)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return INVALID_PROCESSTRACE;
             }
         }
         tt::ScopedLock lock(etw_lock);
@@ -2052,22 +2083,24 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
     std::vector<WCHAR> owned_logfile_w;
     std::string owned_logfile_a;
     if (wide) {
-        size_t fl = 0;
-        if (!lf->LogFileName || !tt_safe_cwcsnlen((const WCHAR *)lf->LogFileName, 32768, &fl) || !fl) {
+        std::u16string lf_w;
+        if (!lf->LogFileName || !tt_peek_guest_wstr((const WCHAR *)lf->LogFileName, lf_w) || lf_w.empty()) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return INVALID_PROCESSTRACE;
         }
-        const WCHAR *wf = (const WCHAR *)lf->LogFileName;
-        owned_logfile_w.assign(wf, wf + fl + 1);
-        char *u = tt_w2u(wf, (int)fl);
+        if (!tt::try_vec_grow(owned_logfile_w, lf_w.size() + 1u)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return INVALID_PROCESSTRACE;
+        }
+        owned_logfile_w.assign(lf_w.begin(), lf_w.end());
+        owned_logfile_w.push_back(0);
+        char *u = tt_w2u(owned_logfile_w.data(), (int)lf_w.size());
         if (u) { fname = u; free(u); }
     } else {
-        size_t fl = 0;
-        if (!lf->LogFileName || !tt_safe_cstrnlen((const char *)lf->LogFileName, 32768, &fl) || !fl) {
+        if (!lf->LogFileName || !tt_peek_guest_astr((const char *)lf->LogFileName, owned_logfile_a) || owned_logfile_a.empty()) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return INVALID_PROCESSTRACE;
         }
-        owned_logfile_a.assign((const char *)lf->LogFileName, fl);
         fname = acp_to_u8(owned_logfile_a.c_str(), -1);
     }
     char *u = tt_win_to_unix(fname.c_str());
@@ -2504,8 +2537,9 @@ static WINAPI ULONG tt_TraceMessageVa(ULONG64 logger, ULONG flags, const GUID *g
 
 static WINAPI ULONG tt_StartTraceW(ULONG64 *h, const WCHAR *name, void *props)
 {
-    if (!h || !name || !*name) return ERROR_INVALID_PARAMETER;
-    char *u = tt_w2u(name, -1);
+    std::u16string nw;
+    if (!h || !name || !tt_peek_guest_wstr(name, nw) || nw.empty()) return ERROR_INVALID_PARAMETER;
+    char *u = tt_w2u(reinterpret_cast<const WCHAR *>(nw.c_str()), (int)nw.size());
     std::string ns = u ? u : "";
     free(u);
     if (ns.empty()) return ERROR_INVALID_PARAMETER;
@@ -2513,26 +2547,27 @@ static WINAPI ULONG tt_StartTraceW(ULONG64 *h, const WCHAR *name, void *props)
 }
 static WINAPI ULONG tt_StartTraceA(ULONG64 *h, const char *name, void *props)
 {
-    if (!h || !name || !*name) return ERROR_INVALID_PARAMETER;
-    std::string ns = acp_to_u8(name, -1);
+    std::string na;
+    if (!h || !name || !tt_peek_guest_astr(name, na) || na.empty()) return ERROR_INVALID_PARAMETER;
+    std::string ns = acp_to_u8(na.c_str(), (int)na.size());
     if (ns.empty()) return ERROR_INVALID_PARAMETER;
     return start_trace_impl(h, ns, props, false);
 }
 static WINAPI ULONG tt_ControlTraceW(ULONG64 h, const WCHAR *name, void *props, ULONG code)
 {
-    size_t nl = 0;
-    if (name && !tt_safe_cwcsnlen(name, 32768, &nl)) return ERROR_NOACCESS;
-    bool has = nl > 0;
+    std::u16string nw;
+    if (name && !tt_peek_guest_wstr(name, nw)) return ERROR_NOACCESS;
+    bool has = !nw.empty();
     std::string ns;
-    if (has) { char *u = tt_w2u(name, (int)nl); if (u) { ns = u; free(u); } }
+    if (has) { char *u = tt_w2u(reinterpret_cast<const WCHAR *>(nw.c_str()), (int)nw.size()); if (u) { ns = u; free(u); } }
     return control_trace_impl(h, std::move(ns), has, props, code, true);
 }
 static WINAPI ULONG tt_ControlTraceA(ULONG64 h, const char *name, void *props, ULONG code)
 {
-    size_t nl = 0;
-    if (name && !tt_safe_cstrnlen(name, 32768, &nl)) return ERROR_NOACCESS;
-    bool has = nl > 0;
-    return control_trace_impl(h, has ? acp_to_u8(name, (int)nl) : std::string(), has, props, code, false);
+    std::string na;
+    if (name && !tt_peek_guest_astr(name, na)) return ERROR_NOACCESS;
+    bool has = !na.empty();
+    return control_trace_impl(h, has ? acp_to_u8(na.c_str(), (int)na.size()) : std::string(), has, props, code, false);
 }
 static WINAPI ULONG tt_QueryTraceW(ULONG64 h, const WCHAR *name, void *props) { return tt_ControlTraceW(h, name, props, 0); }
 static WINAPI ULONG tt_QueryTraceA(ULONG64 h, const char *name, void *props) { return tt_ControlTraceA(h, name, props, 0); }
@@ -4155,14 +4190,13 @@ static ULONG wmi_exec_method_impl(HANDLE h, std::u16string inst_w, ULONG method,
 }
 static WINAPI ULONG tt_WmiExecuteMethodA(HANDLE h, const char *name, ULONG method, ULONG in_sz, void *in_buf, ULONG *out_sz, void *out_buf)
 {
-    size_t nl = 0;
-    if (!name || !tt_safe_cstrnlen(name, 32768, &nl)) return ERROR_INVALID_PARAMETER;
+    std::string a;
+    bool oom = false;
+    if (!name || !tt_peek_guest_astr(name, a, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     std::u16string iw;
     {
-        std::string a;
-        if (!tt::try_str_reset_resize(a, nl)) return ERROR_NOT_ENOUGH_MEMORY;
-        if (nl && !tt_peek_copy(a.data(), name, nl)) return ERROR_NOACCESS;
-        std::string u8 = acp_to_u8(a.c_str(), (int)nl);
+        std::string u8 = acp_to_u8(a.c_str(), (int)a.size());
         tt::U16 w(u8.c_str());
         if (w.c_str()) iw = (const char16_t *)w.c_str();
     }
@@ -4170,11 +4204,10 @@ static WINAPI ULONG tt_WmiExecuteMethodA(HANDLE h, const char *name, ULONG metho
 }
 static WINAPI ULONG tt_WmiExecuteMethodW(HANDLE h, const WCHAR *name, ULONG method, ULONG in_sz, void *in_buf, ULONG *out_sz, void *out_buf)
 {
-    size_t nl = 0;
-    if (!name || !tt_safe_cwcsnlen(name, 32768, &nl)) return ERROR_INVALID_PARAMETER;
     std::u16string iw;
-    if (!tt::try_str_reset_resize(iw, nl)) return ERROR_NOT_ENOUGH_MEMORY;
-    if (nl && !tt_peek_copy(iw.data(), name, nl * sizeof(WCHAR))) return ERROR_NOACCESS;
+    bool oom = false;
+    if (!name || !tt_peek_guest_wstr(name, iw, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     return wmi_exec_method_impl(h, std::move(iw), method, in_sz, in_buf, out_sz, out_buf);
 }
 static WINAPI ULONG tt_WmiSetSingleInstanceA(HANDLE h, const char *name, ULONG reserved, ULONG sz, void *buf)
@@ -4207,30 +4240,36 @@ static WINAPI ULONG tt_WmiSetSingleItemW(HANDLE h, const WCHAR *name, ULONG id, 
 }
 static WINAPI ULONG tt_WmiDevInstToInstanceNameA(char *out, ULONG out_len, char *devinst, ULONG idx)
 {
-    size_t dl = 0;
-    if (!devinst || !tt_safe_cstrnlen(devinst, 65536, &dl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    char tmp[32]; int n = snprintf(tmp, sizeof tmp, "_%lu", (unsigned long)idx);
-    size_t need = dl + (size_t)n + 1;
-    if (!out || out_len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (ULONG)need; }
     std::string snap;
+    bool oom = false;
+    if (!devinst || !tt_peek_guest_astr(devinst, snap, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    char tmp[32]; int n = snprintf(tmp, sizeof tmp, "_%lu", (unsigned long)idx);
+    size_t need = snap.size() + (size_t)n + 1;
+    if (!out || out_len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (ULONG)need; }
     if (!tt::try_str_reserve(snap, need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    snap.resize(dl);
-    if (dl && !tt_peek_copy(snap.data(), devinst, dl)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     snap.append(tmp, (size_t)n + 1);
     if (!tt_poke_copy(out, snap.data(), need)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return (ULONG)need;
 }
 static WINAPI ULONG tt_WmiDevInstToInstanceNameW(WCHAR *out, ULONG out_len, WCHAR *devinst, ULONG idx)
 {
-    size_t dl = 0;
-    if (!devinst || !tt_safe_cwcsnlen(devinst, 65536, &dl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    std::u16string src;
+    bool oom = false;
+    if (!devinst || !tt_peek_guest_wstr(devinst, src, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     char tmp[32]; int n = snprintf(tmp, sizeof tmp, "_%lu", (unsigned long)idx);
+    size_t dl = src.size();
     size_t need = dl + (size_t)n + 1;
     if (!out || out_len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (ULONG)need; }
     std::vector<WCHAR> snap;
     if (!tt::try_vec_grow(snap, need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     snap.resize(need);
-    if (dl && !tt_peek_copy(snap.data(), devinst, dl * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (dl) memcpy(snap.data(), src.data(), dl * sizeof(WCHAR));
     for (int i = 0; i <= n; i++) snap[dl + (size_t)i] = (WCHAR)tmp[i];
     if (!tt_poke_copy(out, snap.data(), need * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return (ULONG)need;
@@ -4295,29 +4334,41 @@ static ULONG64 etw_alloc_consumer_slot(bool buffer_stream, const std::vector<WCH
 static WINAPI ULONG64 tt_OpenTraceFromFile(const WCHAR *file, const void *opts, const void *ctx)
 {
     (void)opts; (void)ctx;
-    size_t n = 0;
-    if (!file || !tt_safe_cwcsnlen(file, 32768, &n) || !n) {
+    std::u16string fs;
+    if (!file || !tt_peek_guest_wstr(file, fs) || fs.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_PROCESSTRACE;
     }
-    std::vector<WCHAR> fw(file, file + n + 1);
+    std::vector<WCHAR> fw;
+    if (!tt::try_vec_grow(fw, fs.size() + 1u)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_PROCESSTRACE;
+    }
+    fw.assign(fs.begin(), fs.end());
+    fw.push_back(0);
     return etw_alloc_consumer_slot(false, fw, false);
 }
 
 static WINAPI ULONG64 tt_OpenTraceFromRealTimeLogger(const WCHAR *logger, const void *opts, const void *ctx)
 {
     (void)opts; (void)ctx;
-    size_t n = 0;
-    if (!logger || !tt_safe_cwcsnlen(logger, 512, &n) || !n) {
+    std::u16string ls;
+    if (!logger || !tt_peek_guest_wstr(logger, ls) || ls.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_PROCESSTRACE;
     }
     etw_trace_logfile lf = {};
-    lf.LoggerName = (void *)logger;
+    lf.LoggerName = (void *)ls.c_str();
     lf.ProcessTraceMode = ETW_PROC_REAL_TIME | ETW_PROC_EVENT_RECORD;
     ULONG64 h = open_trace_impl(&lf, true);
     if (h != INVALID_PROCESSTRACE) return h;
-    std::vector<WCHAR> lw(logger, logger + n + 1);
+    std::vector<WCHAR> lw;
+    if (!tt::try_vec_grow(lw, ls.size() + 1u)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_PROCESSTRACE;
+    }
+    lw.assign(ls.begin(), ls.end());
+    lw.push_back(0);
     return etw_alloc_consumer_slot(false, lw, true);
 }
 

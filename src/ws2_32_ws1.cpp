@@ -9,7 +9,6 @@
 #include "util/guid.h"
 #include "util/io_threads.h"
 extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
-#include "util/peek_len.h"
 #include "util/read_once.h"
 #include "util/svc_main.h"
 #include "util/try_alloc.h"
@@ -288,15 +287,17 @@ static WINAPI BOOL tt_WSAConnectByNameA(SOCKET h, const char *node, const char *
 {
     if (not_started()) return FALSE;
     if (!node || !service || reserved) { set_wsa(WSAEINVAL); return FALSE; }
-    if (!tt_safe_cstrnlen(node, 4096, nullptr) || !tt_safe_cstrnlen(service, 4096, nullptr)) { set_wsa(WSAEFAULT); return FALSE; }
-    return connect_by_name(h, node, service, llen, laddr, rlen, raddr, tv);
+    std::string ns, ss;
+    if (!tt_peek_guest_astr(node, ns) || !tt_peek_guest_astr(service, ss)) { set_wsa(WSAEFAULT); return FALSE; }
+    return connect_by_name(h, ns.c_str(), ss.c_str(), llen, laddr, rlen, raddr, tv);
 }
 static WINAPI BOOL tt_WSAConnectByNameW(SOCKET h, const WCHAR *node, const WCHAR *service, DWORD *llen, void *laddr, DWORD *rlen, void *raddr, const WS_TIMEVAL *tv, void *reserved)
 {
     if (not_started()) return FALSE;
     if (!node || !service || reserved) { set_wsa(WSAEINVAL); return FALSE; }
-    if (!tt_safe_cwcsnlen(node, 4096, nullptr) || !tt_safe_cwcsnlen(service, 4096, nullptr)) { set_wsa(WSAEFAULT); return FALSE; }
-    tt::U8 n(node), s(service);
+    std::u16string nw, sw;
+    if (!tt_peek_guest_wstr(node, nw) || !tt_peek_guest_wstr(service, sw)) { set_wsa(WSAEFAULT); return FALSE; }
+    tt::U8 n(reinterpret_cast<const WCHAR *>(nw.c_str())), s(reinterpret_cast<const WCHAR *>(sw.c_str()));
     return connect_by_name(h, n.c_str(), s.c_str(), llen, laddr, rlen, raddr, tv);
 }
 
@@ -313,25 +314,24 @@ static WINAPI int tt_ws1_setsockopt(SOCKET h, int level, int opt, const char *va
 static WINAPI int tt_ws1_getsockopt(SOCKET h, int level, int opt, char *val, int *len) { return tt_getsockopt(h, level, ws1_ip_option(level, opt), val, len); }
 static WINAPI ULONG tt_inet_network(const char *s)
 {
-    size_t len = 0;
-    if (!s || !tt_safe_strnlen(s, 1, 64, &len) || len == 0 || len == 64) return 0xFFFFFFFFu;
-    std::string tmp(s, len);
+    std::string tmp;
+    if (!s || !tt_peek_guest_astr(s, tmp) || tmp.empty()) return 0xFFFFFFFFu;
     ULONG a = tt_inet_addr(tmp.c_str());
     return a == 0xFFFFFFFFu ? a : __builtin_bswap32(a);
 }
 static WINAPI void *tt_getnetbyname(const char *name)
 {
-    size_t len = 0;
-    if (!name || !tt_safe_strnlen(name, 1, 256, &len) || len == 256) { set_wsa(WSAEFAULT); return nullptr; }
+    std::string tmp;
+    if (!name || !tt_peek_guest_astr(name, tmp)) { set_wsa(WSAEFAULT); return nullptr; }
     set_wsa(WSANO_DATA);
     return nullptr;   /* Windows has no networks database */
 }
 static WINAPI void tt_s_perror(const char *msg, int iError)   /* Windows wsock32!s_perror@8 takes (LPCSTR, int) */
 {
     int err = iError ? iError : wsa_error;
-    size_t len = 0;
-    if (msg && tt_safe_strnlen(msg, 1, 1024, &len)) {
-        fprintf(stderr, "%.*s: Winsock error %d\n", (int)len, msg, err);
+    std::string tmp;
+    if (msg && tt_peek_guest_astr(msg, tmp)) {
+        fprintf(stderr, "%s: Winsock error %d\n", tmp.c_str(), err);
     } else {
         fprintf(stderr, ": Winsock error %d\n", err);
     }
@@ -355,11 +355,11 @@ static WINAPI SOCKET tt_rresvport(int *port)
 static WINAPI SOCKET tt_rcmd(char **host, USHORT port, const char *lu, const char *ru, const char *cmd, int *fd2)
 {
     (void)port;
-    size_t n1 = 0, n2 = 0, n3 = 0;
+    std::string s1, s2, s3;
     if (!host || !user_readable(host, sizeof(*host)) ||
-        !lu || !tt_safe_strnlen(lu, 1, 1024, &n1) || n1 == 1024 ||
-        !ru || !tt_safe_strnlen(ru, 1, 1024, &n2) || n2 == 1024 ||
-        !cmd || !tt_safe_strnlen(cmd, 1, 4096, &n3) || n3 == 4096) {
+        !lu || !tt_peek_guest_astr(lu, s1) ||
+        !ru || !tt_peek_guest_astr(ru, s2) ||
+        !cmd || !tt_peek_guest_astr(cmd, s3)) {
         set_wsa(WSAEFAULT);
         return INVALID_SOCKET;
     }
@@ -371,11 +371,11 @@ static WINAPI SOCKET tt_rcmd(char **host, USHORT port, const char *lu, const cha
 static WINAPI SOCKET tt_rexec(char **host, int port, const char *user, const char *pw, const char *cmd, int *fd2)
 {
     (void)port;
-    size_t n1 = 0, n2 = 0, n3 = 0;
+    std::string s1, s2, s3;
     if (!host || !user_readable(host, sizeof(*host)) ||
-        (user && (!tt_safe_strnlen(user, 1, 1024, &n1) || n1 == 1024)) ||
-        (pw && (!tt_safe_strnlen(pw, 1, 1024, &n2) || n2 == 1024)) ||
-        !cmd || !tt_safe_strnlen(cmd, 1, 4096, &n3) || n3 == 4096) {
+        (user && !tt_peek_guest_astr(user, s1)) ||
+        (pw && !tt_peek_guest_astr(pw, s2)) ||
+        !cmd || !tt_peek_guest_astr(cmd, s3)) {
         set_wsa(WSAEFAULT);
         return INVALID_SOCKET;
     }
@@ -416,12 +416,11 @@ static int svcid_kind(const WS_GUID *g)   /* 9 TCP, 10 UDP, 0x2a8 host names, el
 }
 static int type_by_name(const char *name, WS_GUID *g)
 {
-    size_t nlen = 0;
-    if (!name || !g || !tt_safe_strnlen(name, 1, 256, &nlen) || nlen == 0 || nlen == 256 || !user_writable(g, sizeof *g)) {
+    std::string sname;
+    if (!name || !g || !tt_peek_guest_astr(name, sname) || sname.empty() || !user_writable(g, sizeof *g)) {
         set_wsa(ERROR_SERVICE_DOES_NOT_EXIST_);
         return SOCKET_ERROR;
     }
-    std::string sname(name, nlen);
     char tmp[1024];
     for (int kind : { 9, 10 }) {
         const char *proto = (kind == 9) ? "tcp" : "udp";
@@ -457,10 +456,9 @@ static int type_by_name(const char *name, WS_GUID *g)
 static WINAPI int tt_GetTypeByNameA(const char *name, WS_GUID *g) { return type_by_name(name, g); }
 static WINAPI int tt_GetTypeByNameW(const WCHAR *name, WS_GUID *g)
 {
-    size_t nlen = 0;
-    if (!name || !tt_safe_wcsnlen(name, 256, &nlen) || nlen == 256) return type_by_name(nullptr, g);
-    std::u16string wname((const char16_t *)name, nlen);
-    tt::U8 n((const WCHAR *)wname.c_str());
+    std::u16string wname;
+    if (!name || !tt_peek_guest_wstr(name, wname)) return type_by_name(nullptr, g);
+    tt::U8 n(reinterpret_cast<const WCHAR *>(wname.c_str()));
     return type_by_name(n.c_str(), g);
 }
 static int name_by_type(const WS_GUID *g, std::string &out)
@@ -598,11 +596,7 @@ static WINAPI int tt_GetAddressByNameA(DWORD ns, WS_GUID *type, char *name, int 
 {
     if (async) { set_wsa(ERROR_NOT_SUPPORTED_); return SOCKET_ERROR; }
     std::string sname;
-    if (name) {
-        size_t nlen = 0;
-        if (!tt_safe_strnlen(name, 1, 1024, &nlen) || nlen == 1024) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        sname.assign(name, nlen);
-    }
+    if (name && !tt_peek_guest_astr(name, sname)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     return address_by_name(ns, type, name ? sname.c_str() : nullptr, protos, res, async, buf, len, nullptr, alias, alen);
 }
 static WINAPI int tt_GetAddressByNameW(DWORD ns, WS_GUID *type, WCHAR *name, int *protos, DWORD res, void *async, void *buf, DWORD *len, WCHAR *alias, DWORD *alen)
@@ -610,10 +604,9 @@ static WINAPI int tt_GetAddressByNameW(DWORD ns, WS_GUID *type, WCHAR *name, int
     if (async) { set_wsa(ERROR_NOT_SUPPORTED_); return SOCKET_ERROR; }
     std::string sname;
     if (name) {
-        size_t nlen = 0;
-        if (!tt_safe_wcsnlen(name, 1024, &nlen) || nlen == 1024) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        std::u16string wname((const char16_t *)name, nlen);
-        tt::U8 n((const WCHAR *)wname.c_str());
+        std::u16string wname;
+        if (!tt_peek_guest_wstr(name, wname)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        tt::U8 n(reinterpret_cast<const WCHAR *>(wname.c_str()));
         sname = n.c_str();
     }
     return address_by_name(ns, type, name ? sname.c_str() : nullptr, protos, res, async, buf, len, alias ? alias : nullptr, nullptr, alen);
@@ -2377,13 +2370,11 @@ int wsh_get_provider_guid(const WCHAR *name, WS_GUID *out)
     static const WS_GUID g6 = { 0xF9EAB0C0, 0x26D4, 0x11D0, { 0xBB, 0xBF, 0x00, 0xAA, 0x00, 0x6C, 0x34, 0xE4 } };
     if (!out || !user_writable(out, sizeof *out)) return WSAEFAULT;
     if (!name) return WSAEINVAL;
-    size_t nlen = 0;
-    if (!tt_peek_len(name, &nlen)) return WSAEFAULT;
+    std::u16string wname;
+    if (!tt_peek_guest_wstr(name, wname)) return WSAEFAULT;
     constexpr std::string_view want = V6 ? "Tcpip6" : "Tcpip";
-    if (nlen != want.size()) return WSAEINVAL;
-    WCHAR buf[8] = {};
-    if (!tt_peek_copy(buf, name, nlen * sizeof(WCHAR))) return WSAEFAULT;
-    if (!tt_u16_ascii_ieq(buf, nlen, want)) return WSAEINVAL;
+    if (wname.size() != want.size() || !tt_u16_ascii_ieq(reinterpret_cast<const WCHAR *>(wname.data()), wname.size(), want))
+        return WSAEINVAL;
     *out = V6 ? g6 : g4;
     return 0;
 }

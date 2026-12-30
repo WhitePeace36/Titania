@@ -11,7 +11,6 @@
 #include "util/fd_sync.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
-#include "util/peek_len.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/handle_rights.h"
@@ -1602,9 +1601,14 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
     }
     tt::KeepErrno keep_errno;
     SubjectFd sf;
-    bool got = (fi_hFile && fi_hFile != (HANDLE)(intptr_t)-1)
-                   ? sf.open_handle(fi_hFile)
-                   : (fi_path && tt_safe_cwcsnlen(fi_path, 32768, nullptr) && sf.open_w(fi_path));
+    bool got = false;
+    if (fi_hFile && fi_hFile != (HANDLE)(intptr_t)-1) {
+        got = sf.open_handle(fi_hFile);
+    } else if (fi_path) {
+        std::u16string fp_u16;
+        if (tt_peek_guest_wstr(fi_path, fp_u16))
+            got = sf.open_w(reinterpret_cast<const WCHAR *>(fp_u16.c_str()));
+    }
     if (!got || sf.size == 0) return set_err(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     bool has_sig = false;
     if (is_pe_fd(sf.fd, sf.size)) {
@@ -1892,27 +1896,22 @@ static WINAPI BOOL tt_WintrustAddDefaultForUsage(const char *pszUsageOID, CRYPT_
         psDefUsage->cbStruct != sizeof *psDefUsage || !psDefUsage->pgActionID ||
         !tt_mem_readable(psDefUsage->pgActionID, sizeof *psDefUsage->pgActionID) || !psDefUsage->pwszDllName)
         return fail(ERROR_INVALID_PARAMETER);
-    size_t oid_len = 0, dll_len = 0;
-    if (!tt_safe_strnlen(pszUsageOID, 1, 256, &oid_len) || oid_len == 0 || oid_len >= 256)
+    std::string oid_str, load_fn_str, free_fn_str;
+    std::u16string dll_u16;
+    if (!tt_peek_guest_astr(pszUsageOID, oid_str) || oid_str.empty())
         return fail(ERROR_INVALID_PARAMETER);
-    if (!tt_safe_wcsnlen(psDefUsage->pwszDllName, 1024, &dll_len) || dll_len == 0 || dll_len >= 1024)
+    if (!tt_peek_guest_wstr(psDefUsage->pwszDllName, dll_u16) || dll_u16.empty())
         return fail(ERROR_INVALID_PARAMETER);
-    std::vector<WCHAR> dll_w(psDefUsage->pwszDllName, psDefUsage->pwszDllName + dll_len);
+    std::vector<WCHAR> dll_w;
+    if (!tt::try_vec_grow(dll_w, dll_u16.size() + 1u)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    dll_w.assign(dll_u16.begin(), dll_u16.end());
     dll_w.push_back(0);
-    std::string load_fn_str, free_fn_str;
-    if (psDefUsage->pwszLoadCallbackDataFunctionName) {
-        size_t fl = 0;
-        if (!tt_safe_strnlen(psDefUsage->pwszLoadCallbackDataFunctionName, 1, 256, &fl) || fl >= 256)
-            return fail(ERROR_INVALID_PARAMETER);
-        load_fn_str.assign(psDefUsage->pwszLoadCallbackDataFunctionName, fl);
-    }
-    if (psDefUsage->pwszFreeCallbackDataFunctionName) {
-        size_t fl = 0;
-        if (!tt_safe_strnlen(psDefUsage->pwszFreeCallbackDataFunctionName, 1, 256, &fl) || fl >= 256)
-            return fail(ERROR_INVALID_PARAMETER);
-        free_fn_str.assign(psDefUsage->pwszFreeCallbackDataFunctionName, fl);
-    }
-    std::string oid_str(pszUsageOID, oid_len);
+    if (psDefUsage->pwszLoadCallbackDataFunctionName &&
+        !tt_peek_guest_astr(psDefUsage->pwszLoadCallbackDataFunctionName, load_fn_str))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (psDefUsage->pwszFreeCallbackDataFunctionName &&
+        !tt_peek_guest_astr(psDefUsage->pwszFreeCallbackDataFunctionName, free_fn_str))
+        return fail(ERROR_INVALID_PARAMETER);
     std::vector<WCHAR> path = u2w(std::string("Software\\Microsoft\\Cryptography\\Providers\\Trust\\Usages\\") + oid_str);
     tt::RegSet reg;
     LONG r = reg.open((HANDLE)(ULONG_PTR)0x80000002, path);
@@ -1931,13 +1930,12 @@ static WINAPI BOOL tt_WintrustGetDefaultForUsage(DWORD dwAction, const char *psz
 {
     if ((dwAction != DWACTION_ALLOCANDFILL_ && dwAction != DWACTION_FREE_) || !pszUsageOID || !psUsage)
         return fail(ERROR_INVALID_PARAMETER);
-    size_t oid_len = 0;
-    if (!tt_safe_strnlen(pszUsageOID, 1, 256, &oid_len) || oid_len == 0 || oid_len >= 256)
+    std::string oid_str;
+    if (!tt_peek_guest_astr(pszUsageOID, oid_str) || oid_str.empty())
         return fail(ERROR_INVALID_PARAMETER);
     if (!tt_mem_writable(psUsage, sizeof *psUsage) || psUsage->cbStruct != sizeof *psUsage)
         return fail(ERROR_INVALID_PARAMETER);
 
-    std::string oid_str(pszUsageOID, oid_len);
     std::vector<WCHAR> path = u2w(std::string("Software\\Microsoft\\Cryptography\\Providers\\Trust\\Usages\\") + oid_str);
     auto ropen = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
     auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
@@ -2483,12 +2481,10 @@ static WINAPI LONG tt_FindCertsByIssuer(CERT_CHAIN_ *pCertChains, DWORD *pcbCert
         return (LONG)E_INVALIDARG_;
     std::string purpose_oid;
     if (pwszPurpose) {
-        size_t plen = 0;
-        if (!tt_safe_wcsnlen(pwszPurpose, 512, &plen) || plen >= 512) return (LONG)E_INVALIDARG_;
-        if (plen > 0) {
-            std::vector<WCHAR> pw(pwszPurpose, pwszPurpose + plen);
-            pw.push_back(0);
-            std::string pu = w2u(pw.data());
+        std::u16string pw;
+        if (!tt_peek_guest_wstr(pwszPurpose, pw)) return (LONG)E_INVALIDARG_;
+        if (!pw.empty()) {
+            std::string pu = w2u(reinterpret_cast<const WCHAR *>(pw.c_str()));
             if (!strcasecmp(pu.c_str(), "ClientAuth")) purpose_oid = "1.3.6.1.5.5.7.3.2";
             else if (!strcasecmp(pu.c_str(), "ServerAuth")) purpose_oid = "1.3.6.1.5.5.7.3.1";
             else if (!strcasecmp(pu.c_str(), "CodeSigning")) purpose_oid = "1.3.6.1.5.5.7.3.3";
@@ -2853,8 +2849,9 @@ static WINAPI BOOL tt_CryptCATAdminAcquireContext2(void **out, const GUID_ *subs
     }
     const EVP_MD *md = EVP_sha1();
     if (alg) {
-        if (!tt_safe_cwcsnlen(alg, 256, nullptr)) return fail(ERROR_INVALID_PARAMETER);
-        std::string a = w2u(alg);
+        std::u16string alg_w;
+        if (!tt_peek_guest_wstr(alg, alg_w)) return fail(ERROR_INVALID_PARAMETER);
+        std::string a = w2u(reinterpret_cast<const WCHAR *>(alg_w.c_str()));
         /* catalogs hash with SHA1 or SHA256 only: MD5, SHA384, SHA512 are NTE_BAD_ALGID (Win11 26100) */
         if (!strcasecmp(a.c_str(), "SHA256")) md = EVP_sha256();
         else if (strcasecmp(a.c_str(), "SHA1") != 0) return fail(NTE_BAD_ALGID_);
@@ -2925,21 +2922,18 @@ static WINAPI BOOL tt_CryptCATAdminCalcHashFromFileHandle2(void *h, HANDLE file,
     return r;
 }
 
-static bool cat_copy_guest_wstr_z(const WCHAR *src, size_t len, std::vector<WCHAR> &dst, DWORD &err);
+static bool cat_copy_guest_wstr_z(const WCHAR *src, std::vector<WCHAR> &dst, DWORD &err);
 
 static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHAR *selectBaseName, DWORD flags)
 {
     tt::KeepErrno keep_errno;
-    size_t cat_len = 0, base_len = 0;
-    if (!catalogFile || flags || !tt_safe_cwcsnlen(catalogFile, 32768, &cat_len))
-        return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
-    if (selectBaseName && !tt_safe_cwcsnlen(selectBaseName, 32768, &base_len))
+    if (!catalogFile || flags)
         return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
     std::vector<WCHAR> cat_snap, base_snap;
     DWORD cerr = 0;
-    if (!cat_copy_guest_wstr_z(catalogFile, cat_len, cat_snap, cerr))
+    if (!cat_copy_guest_wstr_z(catalogFile, cat_snap, cerr))
         return (void *)(intptr_t)fail(cerr);
-    if (selectBaseName && !cat_copy_guest_wstr_z(selectBaseName, base_len, base_snap, cerr))
+    if (selectBaseName && !cat_copy_guest_wstr_z(selectBaseName, base_snap, cerr))
         return (void *)(intptr_t)fail(cerr);
     GUID_ sub{};
     uint64_t admin_id = 0;
@@ -3012,12 +3006,11 @@ static WINAPI BOOL tt_CryptCATAdminRemoveCatalog(void *h, const WCHAR *catalogFi
 {
     tt::KeepErrno keep_errno;
     if (!catalogFile) return fail(ERROR_INVALID_PARAMETER);
-    size_t clen = 0;
-    if (!tt_safe_cwcsnlen(catalogFile, 32768, &clen)) return fail(0xC0000005u);
-    if (!clen || flags) return fail(ERROR_INVALID_PARAMETER);
     std::vector<WCHAR> cat_snap;
     DWORD cerr = 0;
-    if (!cat_copy_guest_wstr_z(catalogFile, clen, cat_snap, cerr)) return fail(cerr);
+    if (!cat_copy_guest_wstr_z(catalogFile, cat_snap, cerr))
+        return fail(cerr == ERROR_NOT_ENOUGH_MEMORY ? cerr : 0xC0000005u);
+    if (!cat_snap[0] || flags) return fail(ERROR_INVALID_PARAMETER);
     GUID_ sub{};
     {
         tt::ScopedLock l(cat_lock);
@@ -3059,14 +3052,13 @@ static WINAPI BOOL tt_CryptCATAdminRemoveCatalog(void *h, const WCHAR *catalogFi
 
 static WINAPI BOOL tt_CryptCATAdminResolveCatalogPath(void *h, WCHAR *catalogFile, CATALOG_INFO_ *info, DWORD flags)
 {
-    size_t clen = 0;
     DWORD cb = 0;
-    if (!catalogFile || !info || flags || !tt_safe_cwcsnlen(catalogFile, 32768, &clen) ||
+    if (!catalogFile || !info || flags ||
         !tt_mem_writable(info, sizeof *info) || !tt_peek_copy(&cb, &info->cbStruct, sizeof cb) || cb != sizeof *info)
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<WCHAR> cat_snap;
     DWORD cerr = 0;
-    if (!cat_copy_guest_wstr_z(catalogFile, clen, cat_snap, cerr)) return fail(cerr);
+    if (!cat_copy_guest_wstr_z(catalogFile, cat_snap, cerr)) return fail(cerr);
     if (!is_safe_cat_filename(cat_snap.data())) return fail(ERROR_INVALID_PARAMETER);
     std::string base8 = w2u(cat_snap.data());
     if (!is_safe_cat_basename_u8(base8)) return fail(ERROR_INVALID_PARAMETER);
@@ -3284,11 +3276,9 @@ static WINAPI BOOL tt_IsCatalogFile(HANDLE hFile, WCHAR *pwszFileName)
     bool ok = false;
     if (hFile && hFile != (HANDLE)(intptr_t)-1) ok = map_handle(hFile, data);
     else if (pwszFileName) {
-        size_t fl = 0;
-        if (!tt_safe_cwcsnlen(pwszFileName, 32768, &fl)) return fail(ERROR_INVALID_PARAMETER);
         std::vector<WCHAR> fsnap;
         DWORD cerr = 0;
-        if (!cat_copy_guest_wstr_z(pwszFileName, fl, fsnap, cerr)) return fail(cerr);
+        if (!cat_copy_guest_wstr_z(pwszFileName, fsnap, cerr)) return fail(cerr);
         ok = map_file_w(fsnap.data(), data);
     }
     else return fail(ERROR_INVALID_PARAMETER);
@@ -3300,19 +3290,18 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
 {
     tt::KeepErrno keep_errno;
     (void)hProv;
-    size_t wl = 0;
-    if (!pwszFileName || !tt_safe_cwcsnlen(pwszFileName, 32768, &wl)) {
+    if (!pwszFileName) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return (HANDLE)(intptr_t)-1;
-    }
-    if (!wl) {
-        tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return (HANDLE)(intptr_t)-1;
     }
     std::vector<WCHAR> path_snap;
     DWORD cerr = 0;
-    if (!cat_copy_guest_wstr_z(pwszFileName, wl, path_snap, cerr)) {
+    if (!cat_copy_guest_wstr_z(pwszFileName, path_snap, cerr)) {
         tt_set_last_error(cerr);
+        return (HANDLE)(intptr_t)-1;
+    }
+    if (!path_snap[0]) {
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return (HANDLE)(intptr_t)-1;
     }
     DWORD mode = fdwOpenFlags & 0xFFFF;
@@ -3425,21 +3414,13 @@ static WINAPI HANDLE tt_CryptCATHandleFromStore(CRYPTCATSTORE_ *pCatStore)
 static WINAPI CRYPTCATMEMBER_ *tt_CryptCATAllocSortedMemberInfo(HANDLE hCatalog, WCHAR *pwszReferenceTag)
 {
     if (!pwszReferenceTag) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    size_t tl = 0;
-    if (!tt_peek_len(pwszReferenceTag, &tl) || tl == 0) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return nullptr;
-    }
-    size_t tag_need = 0, tag_bytes = 0;
     std::vector<WCHAR> tag_copy;
-    if (!tt::checked_add(tl, (size_t)1, &tag_need) ||
-        !tt::checked_mul(tl, sizeof(WCHAR), &tag_bytes) ||
-        !tt::try_vec_grow(tag_copy, tag_need)) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    DWORD cerr = 0;
+    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tag_copy, cerr)) {
+        tt_set_last_error(cerr);
         return nullptr;
     }
-    tag_copy.resize(tag_need, 0);
-    if (!tt_peek_copy(tag_copy.data(), pwszReferenceTag, tag_bytes)) {
+    if (!tag_copy[0]) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -3581,19 +3562,17 @@ static WINAPI BOOL tt_CryptCATVerifyMember(HANDLE hCatalog, CRYPTCATMEMBER_ *pCa
         } else if (cm.pIndirectData && tt_mem_readable(cm.pIndirectData, sizeof(SIP_INDIRECT_DATA_))) {
             SIP_INDIRECT_DATA_ ind{};
             memcpy(&ind, cm.pIndirectData, sizeof ind);
-            if (ind.DigestAlgorithm.pszObjId) {
-                size_t al = 0;
-                if (tt_safe_strnlen(ind.DigestAlgorithm.pszObjId, 1, 128, &al) && al < 128)
-                    alg_oid.assign(ind.DigestAlgorithm.pszObjId, al);
-            }
+            if (ind.DigestAlgorithm.pszObjId)
+                tt_peek_guest_astr(ind.DigestAlgorithm.pszObjId, alg_oid);
             if (ind.Digest.cbData > 0 && ind.Digest.cbData <= EVP_MAX_MD_SIZE &&
                 ind.Digest.pbData && tt_mem_readable(ind.Digest.pbData, ind.Digest.cbData))
                 expected_digest.assign(ind.Digest.pbData, ind.Digest.pbData + ind.Digest.cbData);
         }
         if (cm.pwszFileName) {
-            size_t fl = 0;
-            if (tt_safe_wcsnlen(cm.pwszFileName, 32768, &fl) && fl > 0 && fl < 32768) {
-                filename_w.assign(cm.pwszFileName, cm.pwszFileName + fl);
+            std::u16string fn_u16;
+            if (tt_peek_guest_wstr(cm.pwszFileName, fn_u16) && !fn_u16.empty() &&
+                tt::try_vec_grow(filename_w, fn_u16.size() + 1u)) {
+                filename_w.assign(fn_u16.begin(), fn_u16.end());
                 filename_w.push_back(0);
             }
         }
@@ -3650,13 +3629,12 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATEnumerateMember(HANDLE hCatalog, CRYPT
 
 static WINAPI CRYPTCATMEMBER_ *tt_CryptCATGetMemberInfo(HANDLE hCatalog, WCHAR *pwszReferenceTag)
 {
-    size_t tl = 0;
-    if (!pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl)) {
+    if (!pwszReferenceTag) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
     std::vector<WCHAR> tag_copy;
     DWORD cerr = 0;
-    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tl, tag_copy, cerr)) {
+    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tag_copy, cerr)) {
         tt_set_last_error(cerr); return nullptr;
     }
     tt::ScopedLock l(catstore_lock);
@@ -3688,13 +3666,12 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATEnumerateAttr(HANDLE hCatalog, CRYP
 
 static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATGetAttrInfo(HANDLE hCatalog, CRYPTCATMEMBER_ *pCatMember, WCHAR *pwszReferenceTag)
 {
-    size_t tl = 0;
-    if (!pCatMember || !pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl)) {
+    if (!pCatMember || !pwszReferenceTag) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
     std::vector<WCHAR> tag_copy;
     DWORD cerr = 0;
-    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tl, tag_copy, cerr)) {
+    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tag_copy, cerr)) {
         tt_set_last_error(cerr); return nullptr;
     }
     tt::ScopedLock l(catstore_lock);
@@ -3726,13 +3703,12 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATEnumerateCatAttr(HANDLE hCatalog, C
 
 static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATGetCatAttrInfo(HANDLE hCatalog, WCHAR *pwszReferenceTag)
 {
-    size_t tl = 0;
-    if (!pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl)) {
+    if (!pwszReferenceTag) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
     std::vector<WCHAR> tag_copy;
     DWORD cerr = 0;
-    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tl, tag_copy, cerr)) {
+    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tag_copy, cerr)) {
         tt_set_last_error(cerr); return nullptr;
     }
     tt::ScopedLock l(catstore_lock);
@@ -3746,46 +3722,58 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATGetCatAttrInfo(HANDLE hCatalog, WCH
     return nullptr;
 }
 
-static bool cat_copy_guest_wstr_z(const WCHAR *src, size_t len, std::vector<WCHAR> &dst, DWORD &err)
+static bool cat_copy_guest_wstr_z(const WCHAR *src, std::vector<WCHAR> &dst, DWORD &err)
 {
-    size_t n1 = 0, bytes = 0, copy_bytes = 0;
-    if (!tt::checked_add(len, (size_t)1, &n1) || !tt::checked_mul(n1, sizeof(WCHAR), &bytes) ||
-        !tt::checked_mul(len, sizeof(WCHAR), &copy_bytes) || !tt::try_alloc_probe(bytes)) {
-        err = ERROR_NOT_ENOUGH_MEMORY;
+    dst.clear();
+    std::u16string tmp;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(src, tmp, false, &oom)) {
+        err = oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
         return false;
     }
-    dst.resize(n1);
-    if (copy_bytes && !tt_peek_copy(dst.data(), src, copy_bytes)) {
-        dst.clear();
-        err = ERROR_INVALID_PARAMETER;
-        return false;
-    }
-    dst[len] = 0;
-    return true;
-}
-static bool cat_copy_guest_wstr_z(const WCHAR *src, size_t len, GuestBuf<WCHAR> &dst, DWORD &err)
-{
-    size_t n1 = 0, copy_bytes = 0;
-    if (!tt::checked_add(len, (size_t)1, &n1) || !tt::checked_mul(len, sizeof(WCHAR), &copy_bytes) ||
-        !dst.resize(n1)) {
-        err = ERROR_NOT_ENOUGH_MEMORY;
-        return false;
-    }
-    if (copy_bytes && !tt_peek_copy(dst.data(), src, copy_bytes)) {
-        dst.reset();
-        err = ERROR_INVALID_PARAMETER;
-        return false;
-    }
-    dst[len] = 0;
-    return true;
-}
-static bool cat_copy_guest_astr(const char *src, size_t len, GuestBuf<char> &dst, DWORD &err)
-{
     size_t n1 = 0;
-    if (!len) { dst.reset(); return true; }
-    if (!tt::checked_add(len, (size_t)1, &n1) || !dst.resize(n1)) { err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-    if (!tt_peek_copy(dst.data(), src, len)) { dst.reset(); err = ERROR_INVALID_PARAMETER; return false; }
-    dst[len] = 0;
+    if (!tt::checked_add(tmp.size(), (size_t)1, &n1) || !tt::try_vec_grow(dst, n1)) {
+        err = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
+    dst.assign(tmp.begin(), tmp.end());
+    dst.push_back(0);
+    return true;
+}
+static bool cat_copy_guest_wstr_z(const WCHAR *src, GuestBuf<WCHAR> &dst, DWORD &err, bool require_nonempty = false)
+{
+    std::u16string tmp;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(src, tmp, false, &oom)) {
+        err = oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    if (require_nonempty && tmp.empty()) {
+        err = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    size_t n1 = 0;
+    if (!tt::checked_add(tmp.size(), (size_t)1, &n1) || !dst.resize(n1)) {
+        err = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
+    if (!tmp.empty()) memcpy(dst.data(), tmp.data(), tmp.size() * sizeof(WCHAR));
+    dst[tmp.size()] = 0;
+    return true;
+}
+static bool cat_copy_guest_astr_opt(const char *src, GuestBuf<char> &dst, DWORD &err)
+{
+    std::string tmp;
+    bool oom = false;
+    if (!tt_peek_guest_astr(src, tmp, false, &oom)) {
+        if (oom) { err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+        return true;
+    }
+    if (tmp.empty()) { dst.reset(); return true; }
+    size_t n1 = 0;
+    if (!tt::checked_add(tmp.size(), (size_t)1, &n1) || !dst.resize(n1)) { err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    memcpy(dst.data(), tmp.data(), tmp.size());
+    dst[tmp.size()] = 0;
     return true;
 }
 static bool cat_copy_guest_bytes(const BYTE *src, size_t len, GuestBuf<BYTE> &dst, DWORD &err)
@@ -3799,8 +3787,7 @@ static bool cat_copy_guest_bytes(const BYTE *src, size_t len, GuestBuf<BYTE> &ds
 static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *pwszFileName, WCHAR *pwszReferenceTag,
                                                         GUID_ *pgSubjectType, DWORD dwCertVersion, DWORD cbSIPIndirectData, BYTE *pbSIPIndirectData)
 {
-    size_t tl = 0;
-    if (!pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl) || tl == 0) {
+    if (!pwszReferenceTag) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
     BYTE first_byte = 0;
@@ -3811,10 +3798,22 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
     auto m = std::unique_ptr<CatMemberEntry>(new (std::nothrow) CatMemberEntry());
     if (!m || !m->init()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     DWORD cerr = 0;
-    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tl, m->tag, cerr)) { tt_set_last_error(cerr); return nullptr; }
-    size_t fl = 0;
-    if (pwszFileName && tt_peek_len(pwszFileName, &fl) && fl > 0) {
-        if (!cat_copy_guest_wstr_z(pwszFileName, fl, m->filename, cerr)) { tt_set_last_error(cerr); return nullptr; }
+    if (!cat_copy_guest_wstr_z(pwszReferenceTag, m->tag, cerr, true)) { tt_set_last_error(cerr); return nullptr; }
+    if (pwszFileName) {
+        std::u16string fn_u16;
+        bool fn_oom = false;
+        if (tt_peek_guest_wstr(pwszFileName, fn_u16, false, &fn_oom)) {
+            if (!fn_u16.empty()) {
+                size_t n1 = 0;
+                if (!tt::checked_add(fn_u16.size(), (size_t)1, &n1) || !m->filename.resize(n1)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+                }
+                memcpy(m->filename.data(), fn_u16.data(), fn_u16.size() * sizeof(WCHAR));
+                m->filename[fn_u16.size()] = 0;
+            }
+        } else if (fn_oom) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+        }
     }
     if (pgSubjectType) tt_peek_copy(&m->pub->gSubjectType, pgSubjectType, sizeof m->pub->gSubjectType);
     m->pub->dwCertVersion = dwCertVersion ? dwCertVersion : 0x200;
@@ -3845,11 +3844,8 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
             if (!tt_peek_copy(&tmp, pbSIPIndirectData, sizeof tmp)) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
             }
-            size_t olen = 0;
-            if (tmp.Data.pszObjId && tt_peek_len(tmp.Data.pszObjId, &olen)) {
-                if (!cat_copy_guest_astr(tmp.Data.pszObjId, olen, oid_data->data_oid, cerr)) {
-                    tt_set_last_error(cerr); return nullptr;
-                }
+            if (tmp.Data.pszObjId && !cat_copy_guest_astr_opt(tmp.Data.pszObjId, oid_data->data_oid, cerr)) {
+                tt_set_last_error(cerr); return nullptr;
             }
             if (tmp.Data.Value.cbData &&
                 tmp.Data.Value.pbData && tt_mem_readable(tmp.Data.Value.pbData, tmp.Data.Value.cbData)) {
@@ -3857,10 +3853,8 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
                     tt_set_last_error(cerr); return nullptr;
                 }
             }
-            if (tmp.DigestAlgorithm.pszObjId && tt_peek_len(tmp.DigestAlgorithm.pszObjId, &olen)) {
-                if (!cat_copy_guest_astr(tmp.DigestAlgorithm.pszObjId, olen, oid_data->alg_oid, cerr)) {
-                    tt_set_last_error(cerr); return nullptr;
-                }
+            if (tmp.DigestAlgorithm.pszObjId && !cat_copy_guest_astr_opt(tmp.DigestAlgorithm.pszObjId, oid_data->alg_oid, cerr)) {
+                tt_set_last_error(cerr); return nullptr;
             }
             if (tmp.DigestAlgorithm.Parameters.cbData &&
                 tmp.DigestAlgorithm.Parameters.pbData &&
@@ -3900,8 +3894,7 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
 static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutAttrInfo(HANDLE hCatalog, CRYPTCATMEMBER_ *pCatMember, WCHAR *pwszReferenceTag,
                                                          DWORD dwAttrTypeAndAction, DWORD cbData, BYTE *pbData)
 {
-    size_t tl = 0;
-    if (!pCatMember || !pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl) || !tl) {
+    if (!pCatMember || !pwszReferenceTag) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
     if (cbData > 0 && (!pbData || !tt_mem_readable(pbData, cbData))) {
@@ -3910,7 +3903,7 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutAttrInfo(HANDLE hCatalog, CRYPTC
     auto ae = std::unique_ptr<CatAttrEntry>(new (std::nothrow) CatAttrEntry());
     if (!ae || !ae->init()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     DWORD cerr = 0;
-    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tl, ae->tag, cerr)) { tt_set_last_error(cerr); return nullptr; }
+    if (!cat_copy_guest_wstr_z(pwszReferenceTag, ae->tag, cerr, true)) { tt_set_last_error(cerr); return nullptr; }
     ae->pub->dwAttrTypeAndAction = dwAttrTypeAndAction;
     if (cbData && pbData && !cat_copy_guest_bytes(pbData, cbData, ae->val, cerr)) {
         tt_set_last_error(cerr); return nullptr;
@@ -3933,8 +3926,7 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutAttrInfo(HANDLE hCatalog, CRYPTC
 static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutCatAttrInfo(HANDLE hCatalog, WCHAR *pwszReferenceTag,
                                                             DWORD dwAttrTypeAndAction, DWORD cbData, BYTE *pbData)
 {
-    size_t tl = 0;
-    if (!pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl) || !tl) {
+    if (!pwszReferenceTag) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
     if (cbData > 0 && (!pbData || !tt_mem_readable(pbData, cbData))) {
@@ -3943,7 +3935,7 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutCatAttrInfo(HANDLE hCatalog, WCH
     auto ae = std::unique_ptr<CatAttrEntry>(new (std::nothrow) CatAttrEntry());
     if (!ae || !ae->init()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     DWORD cerr = 0;
-    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tl, ae->tag, cerr)) { tt_set_last_error(cerr); return nullptr; }
+    if (!cat_copy_guest_wstr_z(pwszReferenceTag, ae->tag, cerr, true)) { tt_set_last_error(cerr); return nullptr; }
     ae->pub->dwAttrTypeAndAction = dwAttrTypeAndAction;
     if (cbData && pbData && !cat_copy_guest_bytes(pbData, cbData, ae->val, cerr)) {
         tt_set_last_error(cerr); return nullptr;
@@ -4126,19 +4118,14 @@ static WINAPI BOOL tt_CryptCATPersistStore(HANDLE hCatalog)
 static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARSE_ERROR_CALLBACK_ pfnParseError)
 {
     if (!pwszFilePath) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    size_t path_len = 0;
-    if (!tt_safe_wcsnlen(pwszFilePath, 32768, &path_len) || path_len >= 32768) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return nullptr;
-    }
-    if (path_len == 0) {
-        tt_set_last_error(ERROR_PATH_NOT_FOUND);
-        return nullptr;
-    }
     std::vector<WCHAR> path_copy;
     DWORD cerr = 0;
-    if (!cat_copy_guest_wstr_z(pwszFilePath, path_len, path_copy, cerr)) {
+    if (!cat_copy_guest_wstr_z(pwszFilePath, path_copy, cerr)) {
         tt_set_last_error(cerr);
+        return nullptr;
+    }
+    if (!path_copy[0]) {
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return nullptr;
     }
 
@@ -4831,13 +4818,11 @@ static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPre
     if (!pCDF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     std::vector<WCHAR> prev_tag_copy;
     if (pwszPrevCDFTag) {
-        size_t tl = 0;
-        if (!tt_peek_len(pwszPrevCDFTag, &tl)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        DWORD cerr = 0;
+        if (!cat_copy_guest_wstr_z(pwszPrevCDFTag, prev_tag_copy, cerr)) {
+            tt_set_last_error(cerr);
             return false;
         }
-        prev_tag_copy.assign(pwszPrevCDFTag, pwszPrevCDFTag + tl);
-        prev_tag_copy.push_back(0);
     }
 
     uint64_t cdf_id = 0;
@@ -5126,13 +5111,15 @@ static CRYPTCATATTRIBUTE_ *cdf_enum_member_attrs_core(CRYPTCATCDF_ *pCDF, const 
     auto finish = [&](CRYPTCATATTRIBUTE_ *ret) { sc_undo.end(); delete sc; return ret; };
 
     if (pwszMemberTag) {
-        size_t tl = 0;
-        if (!tt_peek_len(pwszMemberTag, &tl) || tl == 0) {
+        DWORD cerr = 0;
+        if (!cat_copy_guest_wstr_z(pwszMemberTag, sc->mtag_copy, cerr)) {
+            tt_set_last_error(cerr);
+            return finish(nullptr);
+        }
+        if (!sc->mtag_copy[0]) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return finish(nullptr);
         }
-        sc->mtag_copy.assign(pwszMemberTag, pwszMemberTag + tl);
-        sc->mtag_copy.push_back(0);
     }
 
     uint64_t cdf_id = 0;
@@ -5543,18 +5530,19 @@ static bool wvt_encode_oid(const char *pszObjId, std::vector<BYTE> &out, DWORD &
         out.insert(out.end(), empty_oid, empty_oid + 2);
         return true;
     }
-    size_t len = 0;
-    if (!tt_safe_strnlen(pszObjId, 1, 1024, &len)) { err = E_ACCESS_VIOLATION; return false; }
-    if (len >= 1024) { err = E_ASN1_LARGE; return false; }
-    if (len == 0) {
+    std::string oid_s;
+    switch (tt_peek_cstr_u8(pszObjId, oid_s, 1024, false)) {
+    case TT_PROBE_STR_OK:       break;
+    case TT_PROBE_STR_TOO_LONG: err = E_ASN1_LARGE; return false;
+    case TT_PROBE_STR_OOM:      err = ERROR_NOT_ENOUGH_MEMORY; return false;
+    default:                    err = E_ACCESS_VIOLATION; return false;
+    }
+    if (oid_s.empty()) {
         if (!wvt_vec_ensure(out, 2, err, true)) return false;
         static const BYTE empty_oid[2] = { 0x06, 0x00 };
         out.insert(out.end(), empty_oid, empty_oid + 2);
         return true;
     }
-    std::string oid_s;
-    if (!tt::try_str_reset_resize(oid_s, len)) { err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-    if (!tt_peek_copy(&oid_s[0], pszObjId, len)) { err = E_ACCESS_VIOLATION; return false; }
     std::vector<BYTE> content;
     if (!oid_encode(oid_s.c_str(), content)) { err = CRYPT_E_ASN1_ERROR_; return false; }
     return wvt_try_der_put(out, 0x06, content, err, true);
@@ -6884,9 +6872,9 @@ static WINAPI BOOL tt_WTHelperGetAgencyInfo(const void *pCertContext, DWORD *pcb
             for (DWORD i = 0; i < ci.cExtension; ++i) {
                 EXT ext{};
                 memcpy(&ext, &ci.rgExtension[i], sizeof(ext));
-                size_t oid_len = 0;
-                if (ext.pszObjId && tt_safe_strnlen(ext.pszObjId, 1, 128, &oid_len) &&
-                    oid_len == 22 && memcmp(ext.pszObjId, "1.3.6.1.4.1.311.2.1.10", 22) == 0 &&
+                std::string oid_s;
+                if (ext.pszObjId && tt_peek_guest_astr(ext.pszObjId, oid_s) &&
+                    oid_s == "1.3.6.1.4.1.311.2.1.10" &&
                     ext.Value.cbData > 0 && ext.Value.pbData) {
                     DWORD out_cb = pAgencyInfo ? have : 0;
                     if (!tt_WVTAsn1SpcSpAgencyInfoDecode(1 /* X509_ASN_ENCODING */, nullptr,
@@ -6949,8 +6937,8 @@ static WINAPI LONG tt_WTHelperGetFileHash(const WCHAR *pwszFilename, DWORD dwFla
     if (!pwszFilename || !pcbFileHash || !tt_mem_writable(pcbFileHash, sizeof(DWORD)))
         return ERROR_INVALID_PARAMETER;
     if (pHashAlgid && !tt_mem_writable(pHashAlgid, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    size_t n = 0;
-    if (!tt_safe_cwcsnlen(pwszFilename, 32768, &n) || !n) return ERROR_INVALID_PARAMETER;
+    std::u16string fn_w;
+    if (!tt_peek_guest_wstr(pwszFilename, fn_w) || fn_w.empty()) return ERROR_INVALID_PARAMETER;
     if (pbFileHash && *pcbFileHash > 0 && !tt_mem_writable(pbFileHash, *pcbFileHash)) return ERROR_INVALID_PARAMETER;
 
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
@@ -6958,7 +6946,7 @@ static WINAPI LONG tt_WTHelperGetFileHash(const WCHAR *pwszFilename, DWORD dwFla
     auto pCreateFileW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
     auto pCloseHandle = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
     if (!pCreateFileW || !pCloseHandle) return ERROR_NOT_SUPPORTED;
-    HANDLE hf = pCreateFileW(pwszFilename, 0x80000000u /* GENERIC_READ */, 7u /* FILE_SHARE_RWD */,
+    HANDLE hf = pCreateFileW(reinterpret_cast<const WCHAR *>(fn_w.c_str()), 0x80000000u /* GENERIC_READ */, 7u /* FILE_SHARE_RWD */,
                              nullptr, 3u /* OPEN_EXISTING */, 0, nullptr);
     if (hf == INVALID_HANDLE_VALUE) return (LONG)tt_get_last_error();
 
@@ -7147,17 +7135,15 @@ static WINAPI const void *tt_TrustFindIssuerCertificate(const void *pChildContex
 static WINAPI DWORD tt_ComputeFirstPageHash(const WCHAR *alg_id, const WCHAR *filename, BYTE *hash_buf, DWORD hash_size)
 {
     if (!filename || !alg_id) return 0;
-    size_t alen = 0;
-    if (!tt_safe_wcsnlen(alg_id, 64, &alen)) return 0;
+    std::u16string alg_w;
+    if (!tt_peek_guest_wstr(alg_id, alg_w)) return 0;
 
-    static const char16_t kSha1[] = u"SHA1";
-    static const char16_t kSha256[] = u"SHA256";
     const EVP_MD *md = nullptr;
     DWORD need = 0;
-    if (alen == 4 && memcmp(alg_id, kSha1, 4 * sizeof(WCHAR)) == 0) {
+    if (alg_w == u"SHA1") {
         md = EVP_sha1();
         need = 20u;
-    } else if (alen == 6 && memcmp(alg_id, kSha256, 6 * sizeof(WCHAR)) == 0) {
+    } else if (alg_w == u"SHA256") {
         md = EVP_sha256();
         need = 32u;
     } else {
@@ -7168,8 +7154,8 @@ static WINAPI DWORD tt_ComputeFirstPageHash(const WCHAR *alg_id, const WCHAR *fi
      * immediately without probing/opening filename or modifying LastError. */
     if (!hash_buf || hash_size != need) return need;
 
-    size_t fn_len = 0;
-    if (!tt_mem_writable(hash_buf, need) || !tt_safe_wcsnlen(filename, 32768, &fn_len) || !fn_len)
+    std::u16string fn_w;
+    if (!tt_mem_writable(hash_buf, need) || !tt_peek_guest_wstr(filename, fn_w) || fn_w.empty())
         return 0;
 
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
@@ -7182,7 +7168,7 @@ static WINAPI DWORD tt_ComputeFirstPageHash(const WCHAR *alg_id, const WCHAR *fi
     }
 
     tt::KeepErrno keep_errno;
-    HANDLE hf = pCreateFileW(filename, 0x80000000u /* GENERIC_READ */, 7u /* FILE_SHARE_RWD */,
+    HANDLE hf = pCreateFileW(reinterpret_cast<const WCHAR *>(fn_w.c_str()), 0x80000000u /* GENERIC_READ */, 7u /* FILE_SHARE_RWD */,
                              nullptr, 3u /* OPEN_EXISTING */, 0, nullptr);
     if (hf == INVALID_HANDLE_VALUE) return 0;
 
@@ -7315,8 +7301,8 @@ static WINAPI LONG tt_ConfigCiPackageFamilyNameCheck(void *pProvData, const WCHA
 {
     (void)dwFlags;
     if (!pProvData || !tt_mem_readable(pProvData, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    size_t n = 0;
-    if (pwszPfn && !tt_peek_len(pwszPfn, &n)) return ERROR_INVALID_PARAMETER;
+    std::u16string pfn_w;
+    if (pwszPfn && !tt_peek_guest_wstr(pwszPfn, pfn_w)) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 

@@ -25,7 +25,7 @@
 #include "util/acp_cut.h"
 #include "util/box_vec.h"
 #include "util/guest_copy.h"
-#include "util/peek_len.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
@@ -3195,27 +3195,27 @@ static BOOL call_ime_reg_word(void *hkl, const void *reading, DWORD style, const
     if (wide && !ime_u) {
         std::string r_a, w_a;
         if (reading) {
-            size_t n = 0;
-            if (!tt_safe_wcsnlen((const WCHAR *)reading, 65536, &n)) return FALSE;
-            r_a = to_acp(std::u16string((const char16_t *)reading, n));
+            std::u16string r_u16;
+            if (!tt_peek_guest_wstr((const WCHAR *)reading, r_u16)) return FALSE;
+            r_a = to_acp(r_u16);
         }
         if (word) {
-            size_t n = 0;
-            if (!tt_safe_wcsnlen((const WCHAR *)word, 65536, &n)) return FALSE;
-            w_a = to_acp(std::u16string((const char16_t *)word, n));
+            std::u16string w_u16;
+            if (!tt_peek_guest_wstr((const WCHAR *)word, w_u16)) return FALSE;
+            w_a = to_acp(w_u16);
         }
         blk = stage_guest_pair(reading != nullptr, r_a.data(), r_a.size(), 1, word != nullptr, w_a.data(), w_a.size(), 1, &gr, &gw);
     } else {
         std::u16string r_w, w_w;
         if (reading) {
-            size_t n = 0;
-            if (!tt_safe_cstrnlen((const char *)reading, 65536, &n)) return FALSE;
-            r_w = from_acp((const char *)reading, (int)n);
+            std::string r_s;
+            if (!tt_peek_guest_astr((const char *)reading, r_s)) return FALSE;
+            r_w = from_acp(r_s.c_str(), (int)r_s.size());
         }
         if (word) {
-            size_t n = 0;
-            if (!tt_safe_cstrnlen((const char *)word, 65536, &n)) return FALSE;
-            w_w = from_acp((const char *)word, (int)n);
+            std::string w_s;
+            if (!tt_peek_guest_astr((const char *)word, w_s)) return FALSE;
+            w_w = from_acp(w_s.c_str(), (int)w_s.size());
         }
         blk = stage_guest_pair(reading != nullptr, r_w.data(), r_w.size() * 2, 2, word != nullptr, w_w.data(), w_w.size() * 2, 2, &gr, &gw);
     }
@@ -3233,12 +3233,10 @@ static WINAPI BOOL tt_ImmRegisterWordW(void *hkl, LPCWSTR lpszReading, DWORD dwS
     BOOL dr = call_ime_reg_word(hkl, lpszReading, dwStyle, lpszRegister, true, false);
     if (dr != -1) return dr;
     if (!real_ime(hkl) || !lpszRegister) return FALSE;
-    size_t rlen = 0, wlen = 0;
-    if (!tt_safe_wcsnlen(lpszRegister, 65536, &wlen) || !wlen) return FALSE;
-    if (lpszReading && !tt_safe_wcsnlen(lpszReading, 65536, &rlen)) return FALSE;
+    std::u16string rd, wd;
+    if (!tt_peek_guest_wstr(lpszRegister, wd) || wd.empty()) return FALSE;
+    if (!tt_peek_guest_wstr(lpszReading, rd, true)) return FALSE;
     DWORD kl = (DWORD)(uintptr_t)hkl;
-    std::u16string rd = lpszReading ? std::u16string((const char16_t *)lpszReading, rlen) : u"";
-    std::u16string wd((const char16_t *)lpszRegister, wlen);
     tt::ScopedLock l(imm_lock);
     for (const auto &rw : registered_words)
         if (rw.hkl == kl && rw.style == dwStyle && rw.reading == rd && rw.word == wd) return TRUE;
@@ -3251,11 +3249,11 @@ static WINAPI BOOL tt_ImmRegisterWordA(void *hkl, LPCSTR lpszReading, DWORD dwSt
     BOOL dr = call_ime_reg_word(hkl, lpszReading, dwStyle, lpszRegister, false, false);
     if (dr != -1) return dr;
     if (!real_ime(hkl)) return FALSE;
-    size_t rlen = 0, wlen = 0;
-    if (!lpszRegister || !tt_safe_cstrnlen(lpszRegister, 65536, &wlen) || !wlen) return FALSE;
-    if (lpszReading && !tt_safe_cstrnlen(lpszReading, 65536, &rlen)) return FALSE;
-    std::u16string rd = lpszReading ? from_acp(lpszReading, (int)rlen) : u"";
-    std::u16string wd = from_acp(lpszRegister, (int)wlen);
+    std::string rd_a, wd_a;
+    if (!lpszRegister || !tt_peek_guest_astr(lpszRegister, wd_a) || wd_a.empty()) return FALSE;
+    if (!tt_peek_guest_astr(lpszReading, rd_a, true)) return FALSE;
+    std::u16string rd = lpszReading ? from_acp(rd_a.c_str(), (int)rd_a.size()) : u"";
+    std::u16string wd = from_acp(wd_a.c_str(), (int)wd_a.size());
     return tt_ImmRegisterWordW(hkl, lpszReading ? (LPCWSTR)rd.c_str() : nullptr, dwStyle, (LPCWSTR)wd.c_str());
 }
 
@@ -3264,12 +3262,10 @@ static WINAPI BOOL tt_ImmUnregisterWordW(void *hkl, LPCWSTR lpszReading, DWORD d
     BOOL dr = call_ime_reg_word(hkl, lpszReading, dwStyle, lpszUnregister, true, true);
     if (dr != -1) return dr;
     if (!real_ime(hkl) || !lpszUnregister) return FALSE;
-    size_t rlen = 0, wlen = 0;
-    if (!tt_safe_wcsnlen(lpszUnregister, 65536, &wlen)) return FALSE;
-    if (lpszReading && !tt_safe_wcsnlen(lpszReading, 65536, &rlen)) return FALSE;
+    std::u16string rd, wd;
+    if (!tt_peek_guest_wstr(lpszUnregister, wd)) return FALSE;
+    if (!tt_peek_guest_wstr(lpszReading, rd, true)) return FALSE;
     DWORD kl = (DWORD)(uintptr_t)hkl;
-    std::u16string rd = lpszReading ? std::u16string((const char16_t *)lpszReading, rlen) : u"";
-    std::u16string wd((const char16_t *)lpszUnregister, wlen);
     tt::ScopedLock l(imm_lock);
     for (size_t i = 0; i < registered_words.size(); i++) {
         const auto &rw = registered_words[i];
@@ -3286,11 +3282,11 @@ static WINAPI BOOL tt_ImmUnregisterWordA(void *hkl, LPCSTR lpszReading, DWORD dw
     BOOL dr = call_ime_reg_word(hkl, lpszReading, dwStyle, lpszUnregister, false, true);
     if (dr != -1) return dr;
     if (!real_ime(hkl)) return FALSE;
-    size_t rlen = 0, wlen = 0;
-    if (!lpszUnregister || !tt_safe_cstrnlen(lpszUnregister, 65536, &wlen)) return FALSE;
-    if (lpszReading && !tt_safe_cstrnlen(lpszReading, 65536, &rlen)) return FALSE;
-    std::u16string rd = lpszReading ? from_acp(lpszReading, (int)rlen) : u"";
-    std::u16string wd = from_acp(lpszUnregister, (int)wlen);
+    std::string rd_a, wd_a;
+    if (!lpszUnregister || !tt_peek_guest_astr(lpszUnregister, wd_a)) return FALSE;
+    if (!tt_peek_guest_astr(lpszReading, rd_a, true)) return FALSE;
+    std::u16string rd = lpszReading ? from_acp(rd_a.c_str(), (int)rd_a.size()) : u"";
+    std::u16string wd = from_acp(wd_a.c_str(), (int)wd_a.size());
     return tt_ImmUnregisterWordW(hkl, lpszReading ? (LPCWSTR)rd.c_str() : nullptr, dwStyle, (LPCWSTR)wd.c_str());
 }
 
@@ -3305,8 +3301,8 @@ static int WINAPI enum_regword_a2w_cb(LPCSTR reading, DWORD style, LPCSTR word, 
     void *blk = nullptr;
     {
         std::u16string r, w;
-        if (reading) { size_t n = 0; if (tt_safe_cstrnlen(reading, 65536, &n)) r = from_acp(reading, (int)n); }
-        if (word)    { size_t n = 0; if (tt_safe_cstrnlen(word, 65536, &n))    w = from_acp(word, (int)n); }
+        if (reading) { std::string rs; if (tt_peek_guest_astr(reading, rs)) r = from_acp(rs.c_str(), (int)rs.size()); }
+        if (word)    { std::string ws; if (tt_peek_guest_astr(word, ws))    w = from_acp(ws.c_str(), (int)ws.size()); }
         blk = stage_guest_pair(reading != nullptr, r.data(), r.size() * 2, 2, word != nullptr, w.data(), w.size() * 2, 2, &gr, &gw);
     }
     if ((reading || word) && !blk) return 0;
@@ -3325,8 +3321,8 @@ static int WINAPI enum_regword_w2a_cb(LPCWSTR reading, DWORD style, LPCWSTR word
     void *blk = nullptr;
     {
         std::string r, w;
-        if (reading) { size_t n = 0; if (tt_safe_wcsnlen(reading, 65536, &n)) r = to_acp(std::u16string((const char16_t *)reading, n)); }
-        if (word)    { size_t n = 0; if (tt_safe_wcsnlen(word, 65536, &n))    w = to_acp(std::u16string((const char16_t *)word, n)); }
+        if (reading) { std::u16string rs; if (tt_peek_guest_wstr(reading, rs)) r = to_acp(rs); }
+        if (word)    { std::u16string ws; if (tt_peek_guest_wstr(word, ws))    w = to_acp(ws); }
         blk = stage_guest_pair(reading != nullptr, r.data(), r.size(), 1, word != nullptr, w.data(), w.size(), 1, &gr, &gw);
     }
     if ((reading || word) && !blk) return 0;
@@ -3353,8 +3349,8 @@ static UINT call_ime_enum_reg_word(void *hkl, void *proc, const void *reading, D
     if (wide && !ime_u) {
         {
             std::string r_a, w_a;
-            if (reading) { size_t n = 0; if (!tt_safe_wcsnlen((const WCHAR *)reading, 65536, &n)) return 0; r_a = to_acp(std::u16string((const char16_t *)reading, n)); }
-            if (word)    { size_t n = 0; if (!tt_safe_wcsnlen((const WCHAR *)word, 65536, &n)) return 0;    w_a = to_acp(std::u16string((const char16_t *)word, n)); }
+            if (reading) { std::u16string rs; if (!tt_peek_guest_wstr((const WCHAR *)reading, rs)) return 0; r_a = to_acp(rs); }
+            if (word)    { std::u16string ws; if (!tt_peek_guest_wstr((const WCHAR *)word, ws)) return 0;    w_a = to_acp(ws); }
             blk = stage_guest_pair(reading != nullptr, r_a.data(), r_a.size(), 1, word != nullptr, w_a.data(), w_a.size(), 1, &gr, &gw);
         }
         if ((reading || word) && !blk) return 0;
@@ -3368,8 +3364,8 @@ static UINT call_ime_enum_reg_word(void *hkl, void *proc, const void *reading, D
     }
     {
         std::u16string r_w, w_w;
-        if (reading) { size_t n = 0; if (!tt_safe_cstrnlen((const char *)reading, 65536, &n)) return 0; r_w = from_acp((const char *)reading, (int)n); }
-        if (word)    { size_t n = 0; if (!tt_safe_cstrnlen((const char *)word, 65536, &n)) return 0;    w_w = from_acp((const char *)word, (int)n); }
+        if (reading) { std::string rs; if (!tt_peek_guest_astr((const char *)reading, rs)) return 0; r_w = from_acp(rs.c_str(), (int)rs.size()); }
+        if (word)    { std::string ws; if (!tt_peek_guest_astr((const char *)word, ws)) return 0;    w_w = from_acp(ws.c_str(), (int)ws.size()); }
         blk = stage_guest_pair(reading != nullptr, r_w.data(), r_w.size() * 2, 2, word != nullptr, w_w.data(), w_w.size() * 2, 2, &gr, &gw);
     }
     if ((reading || word) && !blk) return 0;
@@ -3389,16 +3385,16 @@ static WINAPI UINT tt_ImmEnumRegisterWordW(void *hkl, REGWORDENUMW_ lpfnEnumProc
     UINT dr = call_ime_enum_reg_word(hkl, (void *)lpfnEnumProc, lpszReading, dwStyle, lpszRegister, lpData, true, &handled);
     if (handled) return dr;
     if (!real_ime(hkl)) return 0;
-    size_t rlen = 0, wlen = 0;
-    if (lpszReading && !tt_safe_wcsnlen(lpszReading, 65536, &rlen)) return 0;
-    if (lpszRegister && !tt_safe_wcsnlen(lpszRegister, 65536, &wlen)) return 0;
+    std::u16string rd_snap, wd_snap;
+    if (!tt_peek_guest_wstr(lpszReading, rd_snap, true)) return 0;
+    if (!tt_peek_guest_wstr(lpszRegister, wd_snap, true)) return 0;
     DWORD kl = (DWORD)(uintptr_t)hkl;
     struct FlatW { const WCHAR *r; const WCHAR *w; DWORD style; };
     BYTE *flat = nullptr;
     size_t count = 0;
     {
-        std::u16string rd = lpszReading ? std::u16string((const char16_t *)lpszReading, rlen) : u"";
-        std::u16string wd = lpszRegister ? std::u16string((const char16_t *)lpszRegister, wlen) : u"";
+        std::u16string rd = std::move(rd_snap);
+        std::u16string wd = std::move(wd_snap);
         std::vector<reg_word> matches;
         {
             tt::ScopedLock l(imm_lock);
@@ -3457,16 +3453,16 @@ static WINAPI UINT tt_ImmEnumRegisterWordA(void *hkl, REGWORDENUMA_ lpfnEnumProc
     UINT dr = call_ime_enum_reg_word(hkl, (void *)lpfnEnumProc, lpszReading, dwStyle, lpszRegister, lpData, false, &handled);
     if (handled) return dr;
     if (!real_ime(hkl)) return 0;
-    size_t rlen = 0, wlen = 0;
-    if (lpszReading && !tt_safe_cstrnlen(lpszReading, 65536, &rlen)) return 0;
-    if (lpszRegister && !tt_safe_cstrnlen(lpszRegister, 65536, &wlen)) return 0;
+    std::string rd_a, wd_a;
+    if (!tt_peek_guest_astr(lpszReading, rd_a, true)) return 0;
+    if (!tt_peek_guest_astr(lpszRegister, wd_a, true)) return 0;
     DWORD kl = (DWORD)(uintptr_t)hkl;
     struct FlatA { const char *r; const char *w; DWORD style; };
     BYTE *flat = nullptr;
     size_t count = 0;
     {
-        std::u16string rd = lpszReading ? from_acp(lpszReading, (int)rlen) : u"";
-        std::u16string wd = lpszRegister ? from_acp(lpszRegister, (int)wlen) : u"";
+        std::u16string rd = lpszReading ? from_acp(rd_a.c_str(), (int)rd_a.size()) : u"";
+        std::u16string wd = lpszRegister ? from_acp(wd_a.c_str(), (int)wd_a.size()) : u"";
         std::vector<reg_word> raw;
         {
             tt::ScopedLock l(imm_lock);
@@ -3655,11 +3651,9 @@ static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData
         if (wide) {
             char abuf[512] = {};
             {
-                WCHAR tmp[511];
-                size_t len = 0;
-                if (tt_safe_wcsnlen((const WCHAR *)lpData, 511, &len) && len &&
-                    tt_peek_copy(tmp, lpData, len * sizeof(WCHAR))) {
-                    std::string a = to_acp(std::u16string((const char16_t *)tmp, len));
+                std::u16string ws;
+                if (tt_peek_guest_wstr((const WCHAR *)lpData, ws) && !ws.empty()) {
+                    std::string a = to_acp(ws);
                     size_t cp = std::min(a.size(), sizeof(abuf) - 1);
                     if (cp) memcpy(abuf, a.data(), cp);
                 }
@@ -3669,11 +3663,9 @@ static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData
         } else {
             WCHAR wbuf[512] = {};
             {
-                char tmp[511];
-                size_t n = 0;
-                if (tt_safe_strnlen((const char *)lpData, 1, 511, &n) && n &&
-                    tt_peek_copy(tmp, lpData, n)) {
-                    std::u16string w = from_acp(tmp, (int)n);
+                std::string as;
+                if (tt_peek_guest_astr((const char *)lpData, as) && !as.empty()) {
+                    std::u16string w = from_acp(as.c_str(), (int)as.size());
                     size_t cp = std::min(w.size(), (size_t)511);
                     if (cp) memcpy(wbuf, w.data(), cp * sizeof(WCHAR));
                 }
@@ -3813,8 +3805,9 @@ static WINAPI DWORD tt_ImmGetConversionListW(void *hkl, void *himc, LPCWSTR lpSr
     if (!lpSrc) return 0;
     if (uFlag != 1 /* GCL_CONVERSION */ && uFlag != 2 /* GCL_REVERSECONVERSION */ && uFlag != 3 /* GCL_REVERSE_LENGTH */)
         return 0;
-    size_t len = 0;
-    if (!tt_peek_len(lpSrc, &len) || len == 0 || len > UINT32_MAX) return 0;
+    std::u16string src_w;
+    if (!tt_peek_guest_wstr(lpSrc, src_w) || src_w.empty() || src_w.size() > UINT32_MAX) return 0;
+    size_t len = src_w.size();
     if (uFlag == 3 /* GCL_REVERSE_LENGTH */) return (DWORD)len;
     size_t len_plus_1 = 0, str_bytes = 0, total = 0;
     if (!tt::checked_add(len, (size_t)1, &len_plus_1) ||
@@ -3825,8 +3818,6 @@ static WINAPI DWORD tt_ImmGetConversionListW(void *hkl, void *himc, LPCWSTR lpSr
     if (dwBufLen == 0) return need;
     if (!lpDst || dwBufLen < need || !tt_mem_writable(lpDst, need)) return 0;
     size_t src_bytes = len * sizeof(WCHAR);
-    tt::Malloc<WCHAR> copy((WCHAR *)malloc(src_bytes));
-    if (!copy || !tt_peek_copy(copy.get(), lpSrc, src_bytes)) return 0;
     CANDIDATELIST_IMM_ hdr = {};
     hdr.dwSize = need;
     hdr.dwStyle = 1 /* IME_CAND_READ */;
@@ -3837,7 +3828,7 @@ static WINAPI DWORD tt_ImmGetConversionListW(void *hkl, void *himc, LPCWSTR lpSr
     hdr.dwOffset[0] = sizeof(CANDIDATELIST_IMM_);
     WCHAR nul = 0;
     if (!tt_poke_copy(lpDst, &hdr, sizeof hdr) ||
-        !tt_poke_copy((BYTE *)lpDst + sizeof hdr, copy.get(), src_bytes) ||
+        !tt_poke_copy((BYTE *)lpDst + sizeof hdr, src_w.data(), src_bytes) ||
         !tt_poke_copy((BYTE *)lpDst + sizeof hdr + src_bytes, &nul, sizeof nul)) return 0;
     return need;
 }
@@ -3849,8 +3840,9 @@ static WINAPI DWORD tt_ImmGetConversionListA(void *hkl, void *himc, LPCSTR lpSrc
     if (!c) { tt_set_last_error(saved); return 0; }
     if (!lpSrc) return 0;
     if (uFlag != 1 && uFlag != 2 && uFlag != 3) return 0;
-    size_t len = 0;
-    if (!tt_peek_len(lpSrc, &len) || len == 0 || len > UINT32_MAX) return 0;
+    std::string src_a;
+    if (!tt_peek_guest_astr(lpSrc, src_a) || src_a.empty() || src_a.size() > UINT32_MAX) return 0;
+    size_t len = src_a.size();
     if (uFlag == 3 /* GCL_REVERSE_LENGTH */) return (DWORD)len;
     size_t str_bytes = 0, total = 0;
     if (!tt::checked_add(len, (size_t)1, &str_bytes) ||
@@ -3859,8 +3851,6 @@ static WINAPI DWORD tt_ImmGetConversionListA(void *hkl, void *himc, LPCSTR lpSrc
     DWORD need = (DWORD)total;
     if (dwBufLen == 0) return need;
     if (!lpDst || dwBufLen < need || !tt_mem_writable(lpDst, need)) return 0;
-    tt::Malloc<char> copy((char *)malloc(len));
-    if (!copy || !tt_peek_copy(copy.get(), lpSrc, len)) return 0;
     CANDIDATELIST_IMM_ hdr = {};
     hdr.dwSize = need;
     hdr.dwStyle = 1;
@@ -3871,7 +3861,7 @@ static WINAPI DWORD tt_ImmGetConversionListA(void *hkl, void *himc, LPCSTR lpSrc
     hdr.dwOffset[0] = sizeof(CANDIDATELIST_IMM_);
     char nul = 0;
     if (!tt_poke_copy(lpDst, &hdr, sizeof hdr) ||
-        !tt_poke_copy((BYTE *)lpDst + sizeof hdr, copy.get(), len) ||
+        !tt_poke_copy((BYTE *)lpDst + sizeof hdr, src_a.data(), len) ||
         !tt_poke_copy((BYTE *)lpDst + sizeof hdr + len, &nul, 1)) return 0;
     return need;
 }
@@ -4020,12 +4010,11 @@ static WORD read_ime_lang_id(LPCWSTR path)
 
 static WINAPI void *tt_ImmInstallIMEW(LPCWSTR lpszIMEFileName, LPCWSTR lpszLayoutText)
 {
-    size_t fnlen = 0;
-    if (!lpszIMEFileName || !tt_safe_cwcsnlen(lpszIMEFileName, 65536, &fnlen) || !fnlen) {
+    std::u16string path;
+    if (!lpszIMEFileName || !tt_peek_guest_wstr(lpszIMEFileName, path) || path.empty()) {
         tt_set_last_error(123 /* ERROR_INVALID_NAME */);
         return nullptr;
     }
-    std::u16string path((const char16_t *)lpszIMEFileName, fnlen);
     size_t slash = path.find_last_of(u"\\/");
     if (slash != std::u16string::npos) {
         auto gfa = api<DWORD (WINAPI *)(LPCWSTR)>("kernel32", "GetFileAttributesW");
@@ -4034,12 +4023,15 @@ static WINAPI void *tt_ImmInstallIMEW(LPCWSTR lpszIMEFileName, LPCWSTR lpszLayou
             return nullptr;
         }
     }
-    size_t ltlen = 0;
-    if (lpszLayoutText && !tt_safe_wcsnlen(lpszLayoutText, 65536, &ltlen)) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return nullptr;
+    std::u16string text;
+    if (lpszLayoutText) {
+        if (!tt_peek_guest_wstr(lpszLayoutText, text)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return nullptr;
+        }
+    } else {
+        text = path;
     }
-    std::u16string text = lpszLayoutText ? std::u16string((const char16_t *)lpszLayoutText, ltlen) : path;
     std::u16string base = (slash != std::u16string::npos) ? path.substr(slash + 1) : path;
     for (char16_t &ch : base) if (ch >= u'a' && ch <= u'z') ch = (char16_t)(ch - 32);
 
@@ -4100,14 +4092,14 @@ static WINAPI void *tt_ImmInstallIMEW(LPCWSTR lpszIMEFileName, LPCWSTR lpszLayou
 }
 static WINAPI void *tt_ImmInstallIMEA(LPCSTR lpszIMEFileName, LPCSTR lpszLayoutText)
 {
-    size_t fnlen = 0, ltlen = 0;
-    if (!lpszIMEFileName || !tt_safe_cstrnlen(lpszIMEFileName, 65536, &fnlen) || !fnlen) {
+    std::string fn_a, lt_a;
+    if (!lpszIMEFileName || !tt_peek_guest_astr(lpszIMEFileName, fn_a) || fn_a.empty()) {
         tt_set_last_error(123 /* ERROR_INVALID_NAME */);
         return nullptr;
     }
-    if (lpszLayoutText && !tt_safe_cstrnlen(lpszLayoutText, 65536, &ltlen)) return nullptr;
-    std::u16string fn = from_acp(lpszIMEFileName, (int)fnlen);
-    std::u16string lt = lpszLayoutText ? from_acp(lpszLayoutText, (int)ltlen) : fn;
+    if (!tt_peek_guest_astr(lpszLayoutText, lt_a, true)) return nullptr;
+    std::u16string fn = from_acp(fn_a.c_str(), (int)fn_a.size());
+    std::u16string lt = lpszLayoutText ? from_acp(lt_a.c_str(), (int)lt_a.size()) : fn;
     return tt_ImmInstallIMEW((LPCWSTR)fn.c_str(), (LPCWSTR)lt.c_str());
 }
 
@@ -5268,14 +5260,9 @@ static WINAPI BOOL tt_ImmGetImeInfoEx(void *pImeInfoEx, DWORD searchType, const 
             found = true;
         }
     } else if (searchType == 2u /* ImeInfoExImeWindow */ || searchType == 3u /* ImeInfoExImeFileName */) {
-        size_t klen = 0;
-        if (!tt_safe_cwcsnlen((LPCWSTR)pvSearchKey, 260, &klen) || !klen) {
+        std::u16string key;
+        if (!tt_read_guest_wstr((LPCWSTR)pvSearchKey, key, 260) || key.empty()) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        std::u16string key(klen, u'\0');
-        if (!tt_peek_copy(key.data(), pvSearchKey, klen * sizeof(char16_t))) {
-            tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
         tt::ScopedLock l(imm_lock);

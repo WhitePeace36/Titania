@@ -169,33 +169,40 @@ template <typename C> bool rasentry_size(DWORD s)
         s == ver(offsetof(T, fDisableIKEv2Fragmentation)) || s == sizeof(T);
 }
 
-/* strings: W as is, A converted from the ANSI code page (NULL stays NULL; unreadable -> invalid=true) */
-static const char *probe_ras_astr(const char *s, bool *invalid)
-{
-    *invalid = false;
-    if (!s) return nullptr;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(s, 32768, &len)) { *invalid = true; return nullptr; }
-    return s;
-}
+/* strings: W snapshotted, A snapshotted and converted from the ANSI code page (NULL stays NULL; unreadable -> invalid=true) */
 struct wstr {
-    bool invalid; tt::A16 a; const WCHAR *w;
-    explicit wstr(const WCHAR *s) : invalid(false), a(nullptr), w(s)
+    bool invalid; std::u16string buf; const WCHAR *w;
+    explicit wstr(const WCHAR *s) : invalid(false), w(nullptr)
     {
-        size_t len = 0;
-        if (s && !tt_safe_cwcsnlen(s, 32768, &len)) { w = nullptr; invalid = true; }
+        if (s) {
+            if (!tt_peek_guest_wstr(s, buf)) invalid = true;
+            else w = reinterpret_cast<const WCHAR *>(buf.c_str());
+        }
     }
-    explicit wstr(const char *s) : invalid(false), a(probe_ras_astr(s, &invalid)), w(a.c_str()) {}
+    explicit wstr(const char *s) : invalid(false), w(nullptr)
+    {
+        if (s) {
+            std::string a;
+            if (!tt_peek_guest_astr(s, a)) { invalid = true; return; }
+            tt::A16 conv(a.c_str());
+            if (conv.c_str()) {
+                buf.assign(reinterpret_cast<const char16_t *>(conv.c_str()));
+                w = reinterpret_cast<const WCHAR *>(buf.c_str());
+            }
+        }
+    }
     operator const WCHAR *() const { return w; }
 };
 
 /* a phonebook path (NULL or "": the system's) must name a file */
 DWORD book_check(const WCHAR *book)
 {
-    size_t len = 0;
-    if (!book || (tt_safe_cwcsnlen(book, 32768, &len) && !len)) return 0;
+    if (!book) return 0;
+    std::u16string b;
+    if (!tt_peek_guest_wstr(book, b)) return ERROR_INVALID_PARAMETER;
+    if (b.empty()) return 0;
     std::vector<pbk::file> f;
-    if (DWORD r = pbk::books(book, &f)) return r;
+    if (DWORD r = pbk::books(reinterpret_cast<const WCHAR *>(b.c_str()), &f)) return r;
     struct stat st;
     return stat(f[0].unix_path.c_str(), &st) || !S_ISREG(st.st_mode) ? ERROR_CANNOT_OPEN_PHONEBOOK : 0;
 }
@@ -207,13 +214,13 @@ DWORD book_check(const wstr &book)
 /* RasValidateEntryName's rules: 1..RAS_MaxEntryName characters, not starting with '.', not blank, no control characters or \ / : * ? < > | */
 bool name_valid(const WCHAR *n)
 {
-    size_t len = 0;
-    if (!n || !tt_safe_cwcsnlen(n, MAX_ENTRY + 1, &len) || !len || n[0] == '.') return false;
+    std::u16string s;
+    if (!n || !tt_read_guest_wstr(n, s, MAX_ENTRY + 1) || s.empty() || s[0] == '.') return false;
     bool blank = true;
-    for (size_t i = 0; i < len; i++) {
-        if (n[i] < 0x20 || n[i] == '\\' || n[i] == '/' || n[i] == ':' ||
-            n[i] == '*' || n[i] == '?' || n[i] == '<' || n[i] == '>' || n[i] == '|') return false;
-        if (n[i] != ' ' && n[i] != '\t') blank = false;
+    for (char16_t c : s) {
+        if (c < 0x20 || c == '\\' || c == '/' || c == ':' ||
+            c == '*' || c == '?' || c == '<' || c == '>' || c == '|') return false;
+        if (c != ' ' && c != '\t') blank = false;
     }
     return !blank;
 }
@@ -2363,9 +2370,8 @@ static void ras_local_write_end(const std::string &unix_path, bool written)
 static std::string ras_ascii_lower(const char *s, size_t max_len, bool *ok)
 {
     *ok = false;
-    size_t n = 0;
-    if (!s || !tt_safe_strnlen(s, 1, max_len, &n) || n == 0 || n >= max_len) return {};
-    std::string out(s, n);
+    std::string out;
+    if (!s || !tt_read_guest_astr(s, out, max_len) || out.empty()) return {};
     for (char &c : out) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     *ok = true;
     return out;
@@ -2409,9 +2415,8 @@ static WINAPI DWORD tt_RasGetEntryHrasconnW(const WCHAR *book, const WCHAR *entr
     *h = nullptr;
     DWORD e = book_check(book);
     if (e) return e;
-    size_t elen = 0;
-    if (!entry || !tt_safe_wcsnlen(entry, 32768, &elen) || !elen) return ERROR_INVALID_PARAMETER;
-    std::u16string target((const char16_t *)entry, elen);
+    std::u16string target;
+    if (!entry || !tt_peek_guest_wstr(entry, target) || target.empty()) return ERROR_INVALID_PARAMETER;
     HANDLE found = nullptr;
     pthread_mutex_lock(&ras_conn_lock);
     for (const auto &c : ras_conns) {
@@ -2488,9 +2493,8 @@ static WINAPI DWORD tt_RasQueryRedialOnLinkFailure(const WCHAR *book, const WCHA
     *redial = FALSE;
     DWORD e = book_check(book);
     if (e) return e;
-    size_t elen = 0;
-    if (!entry || !tt_safe_cwcsnlen(entry, 32768, &elen) || !elen) return ERROR_INVALID_PARAMETER;
-    std::u16string entry_s((const char16_t *)entry, elen);
+    std::u16string entry_s;
+    if (!entry || !tt_peek_guest_wstr(entry, entry_s) || entry_s.empty()) return ERROR_INVALID_PARAMETER;
     found f;
     if (DWORD r = find_entry(book, (const WCHAR *)entry_s.c_str(), &f)) return r;
     std::vector<pbk::line> l = f.lines();
@@ -2562,13 +2566,13 @@ static WINAPI DWORD tt_DDMGetAddressesFromPhonebook(void *a1, void *a2, void *a3
     if (!a1 || !a2 || !a3) return ERROR_INVALID_PARAMETER;
     const WCHAR *book = (const WCHAR *)a1;
     const WCHAR *entry = (const WCHAR *)a2;
-    size_t blen = 0, elen = 0;
-    if (!tt_safe_wcsnlen(book, 32768, &blen) || blen >= 32768 ||
-        !tt_safe_wcsnlen(entry, 32768, &elen) || !elen || elen >= 32768)
+    std::u16string book_s, entry_s;
+    if (!tt_peek_guest_wstr(book, book_s) || !tt_peek_guest_wstr(entry, entry_s) || entry_s.empty())
         return ERROR_INVALID_PARAMETER;
     if (!tt_mem_writable(a3, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     found f;
-    if (DWORD r = find_entry(blen ? book : nullptr, entry, &f)) return r;
+    if (DWORD r = find_entry(book_s.empty() ? nullptr : reinterpret_cast<const WCHAR *>(book_s.c_str()),
+                             reinterpret_cast<const WCHAR *>(entry_s.c_str()), &f)) return r;
     DWORD zero = 0;
     memcpy(a3, &zero, sizeof(zero));
     return 0;
@@ -2579,12 +2583,12 @@ static WINAPI DWORD tt_DDMGetEapInfo(void *a1, void *a2, void *a3)
     if (!a1 || !a2) return ERROR_INVALID_PARAMETER;
     const WCHAR *book = (const WCHAR *)a1;
     const WCHAR *entry = (const WCHAR *)a2;
-    size_t blen = 0, elen = 0;
-    if (!tt_safe_wcsnlen(book, 32768, &blen) || blen >= 32768 ||
-        !tt_safe_wcsnlen(entry, 32768, &elen) || !elen || elen >= 32768)
+    std::u16string book_s, entry_s;
+    if (!tt_peek_guest_wstr(book, book_s) || !tt_peek_guest_wstr(entry, entry_s) || entry_s.empty())
         return ERROR_INVALID_PARAMETER;
     found f;
-    if (DWORD r = find_entry(blen ? book : nullptr, entry, &f)) return r;
+    if (DWORD r = find_entry(book_s.empty() ? nullptr : reinterpret_cast<const WCHAR *>(book_s.c_str()),
+                             reinterpret_cast<const WCHAR *>(entry_s.c_str()), &f)) return r;
     return ERROR_NOT_SUPPORTED;
 }
 static WINAPI DWORD tt_DDMGetEapUserIdentityW(const WCHAR *b, const WCHAR *e, DWORD f, HWND h, void **id) { return tt_RasGetEapUserIdentityW(b, e, f, h, id); }
@@ -2595,20 +2599,19 @@ static WINAPI DWORD tt_DDMGetPhoneBookContext(void *a1, void *a2, void *a3)
     memcpy(a3, &nullp, sizeof(nullp));
     const WCHAR *book = (const WCHAR *)a1;
     const WCHAR *entry = (const WCHAR *)a2;
-    size_t blen = 0, elen = 0;
-    if (book && (!tt_safe_wcsnlen(book, 32768, &blen) || blen >= 32768)) return ERROR_INVALID_PARAMETER;
-    if (!tt_safe_wcsnlen(entry, 32768, &elen) || !elen || elen >= 32768) return ERROR_INVALID_PARAMETER;
-    if (DWORD e = book_check(blen ? book : nullptr)) return e;
+    std::u16string book_s, entry_s;
+    if (!tt_peek_guest_wstr(book, book_s, true)) return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_guest_wstr(entry, entry_s) || entry_s.empty()) return ERROR_INVALID_PARAMETER;
+    const WCHAR *bptr = book_s.empty() ? nullptr : reinterpret_cast<const WCHAR *>(book_s.c_str());
+    const WCHAR *eptr = reinterpret_cast<const WCHAR *>(entry_s.c_str());
+    if (DWORD e = book_check(bptr)) return e;
     found f;
-    if (DWORD r = find_entry(blen ? book : nullptr, entry, &f)) return r;
+    if (DWORD r = find_entry(bptr, eptr, &f)) return r;
     void *ctx = tt_heap_alloc(sizeof(DWORD), true);
     if (!ctx) return ERROR_NOT_ENOUGH_MEMORY;
     {
         tt::ScopedLock lk(ras_conn_lock);
-        g_ddm_ctxs[ctx] = DdmPbkContext{
-            blen ? std::u16string((const char16_t *)book, blen) : std::u16string(),
-            std::u16string((const char16_t *)entry, elen)
-        };
+        g_ddm_ctxs[ctx] = DdmPbkContext{ std::move(book_s), std::move(entry_s) };
     }
     memcpy(a3, &ctx, sizeof(ctx));
     return 0;
@@ -2676,13 +2679,11 @@ static WINAPI DWORD tt_DDMUpdateProtocolConfigInfoFromEntry(void *a1, void *a2)
 
 static WINAPI DWORD tt_DwCloneEntry(const WCHAR *book, const WCHAR *src, const WCHAR *dst)
 {
-    size_t slen = 0, dlen = 0;
     DWORD e = book_check(book);
     if (e) return e;
-    if (!src || !tt_safe_cwcsnlen(src, 32768, &slen) || !slen) return ERROR_INVALID_PARAMETER;
-    if (!dst || !tt_safe_cwcsnlen(dst, 32768, &dlen)) return ERROR_INVALID_PARAMETER;
-    std::u16string src_s((const char16_t *)src, slen);
-    std::u16string dst_s((const char16_t *)dst, dlen);
+    std::u16string src_s, dst_s;
+    if (!src || !tt_peek_guest_wstr(src, src_s) || src_s.empty()) return ERROR_INVALID_PARAMETER;
+    if (!dst || !tt_peek_guest_wstr(dst, dst_s)) return ERROR_INVALID_PARAMETER;
     const WCHAR *dst_w = (const WCHAR *)dst_s.c_str();
     if (!name_valid(dst_w)) return ERROR_INVALID_NAME;
     /* a copy in the same phonebook with its own DialParamsUID and Guid (nothing saved for the original is copied) */
@@ -2906,15 +2907,13 @@ static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, con
     ras_notif_drain_retired();
     if (!book || !pfnCallback || !phNotif || !tt_mem_writable(phNotif, sizeof(HANDLE)))
         return ERROR_INVALID_PARAMETER;
-    size_t blen = 0, elen = 0;
-    if (!tt_safe_wcsnlen(book, 32768, &blen) || blen >= 32768)
+    std::u16string b, e_str;
+    if (!tt_peek_guest_wstr(book, b))
         return ERROR_INVALID_PARAMETER;
-    if (entry && (!tt_safe_wcsnlen(entry, 32768, &elen) || elen >= 32768))
+    if (!tt_peek_guest_wstr(entry, e_str, true))
         return ERROR_INVALID_PARAMETER;
-    std::u16string b(reinterpret_cast<const char16_t *>(book), blen);
     const WCHAR *bptr = b.empty() ? nullptr : reinterpret_cast<const WCHAR *>(b.c_str());
-    if (entry && elen > 0) {
-        std::u16string e_str(reinterpret_cast<const char16_t *>(entry), elen);
+    if (!e_str.empty()) {
         found fe;
         DWORD fr = find_entry(bptr, reinterpret_cast<const WCHAR *>(e_str.c_str()), &fe);
         if (fr) return fr;
@@ -3325,8 +3324,8 @@ static WINAPI DWORD tt_RnaSessInitialize(void *ctx)
 static WINAPI DWORD tt_RnaStartCallback(HANDLE h, const char *num)
 {
     if (num) {
-        size_t n = 0;
-        if (!tt_safe_strnlen(num, 1, MAX_PHONE + 1, &n)) return ERROR_INVALID_PARAMETER;
+        std::string tmp;
+        if (!tt_peek_guest_astr(num, tmp)) return ERROR_INVALID_PARAMETER;
     }
     return ras_conn_exists(h) ? 0 : ERROR_INVALID_HANDLE;
 }
