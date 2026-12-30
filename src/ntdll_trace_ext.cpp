@@ -22,7 +22,9 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
+#include "util/plain_lock.h"
 #include "util/readlink_str.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include <deque>
 #include <memory>
@@ -395,6 +397,7 @@ struct RTL_TRACE_DATABASE_ {
     RTL_TRACE_BLOCK_ **Buckets;
     LONG Refs;
     bool Destroying;
+    RTL_TRACE_DATABASE_ *RetiredNext;
 };
 
 ULONG default_trace_hash(ULONG count, void **trace)
@@ -410,12 +413,33 @@ ULONG default_trace_hash(ULONG count, void **trace)
 
 pthread_mutex_t g_trace_db_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<RTL_TRACE_DATABASE_ *> g_trace_dbs;
+RTL_TRACE_DATABASE_ *g_retired_trace_dbs = nullptr;
+
+void drain_retired_trace_dbs()
+{
+    RTL_TRACE_DATABASE_ *list = nullptr;
+    {
+        tt::ScopedLock l(g_trace_db_lock);
+        list = g_retired_trace_dbs;
+        g_retired_trace_dbs = nullptr;
+        for (RTL_TRACE_DATABASE_ *db = list; db; db = db->RetiredNext)
+            g_trace_dbs.erase(db);
+    }
+    while (list) {
+        RTL_TRACE_DATABASE_ *nxt = list->RetiredNext;
+        list->RetiredNext = nullptr;
+        pthread_mutex_destroy(&list->Lock);
+        tt_heap_free(list);
+        list = nxt;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_trace_db_drain_hook, drain_retired_trace_dbs)
 
 bool acquire_trace_db(RTL_TRACE_DATABASE_ *db, bool allow_destroying = false)
 {
     if (!db) return false;
     tt::ScopedLock l(g_trace_db_lock);
-    if (!g_trace_dbs.count(db)) return false;
+    if (!g_trace_dbs.count(db) || db->Refs <= 0) return false;
     if (!allow_destroying) {
         if (db->Destroying || __atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic ||
             db->NoOfBuckets == 0 || db->Buckets == nullptr)
@@ -429,19 +453,38 @@ void release_trace_db(RTL_TRACE_DATABASE_ *db)
 {
     if (!db) return;
     bool destroy_now = false;
-    pthread_mutex_lock(&g_trace_db_lock);
-    if (--db->Refs == 0) {
-        g_trace_dbs.erase(db);
-        destroy_now = true;
+    {
+        tt::ScopedLock l(g_trace_db_lock);
+        if (--db->Refs == 0) {
+            g_trace_dbs.erase(db);
+            destroy_now = true;
+        }
     }
-    pthread_mutex_unlock(&g_trace_db_lock);
     if (destroy_now) {
         pthread_mutex_destroy(&db->Lock);
         tt_heap_free(db);
     }
 }
 
-void release_trace_db_undo(void *p) { release_trace_db((RTL_TRACE_DATABASE_ *)p); }
+void release_trace_db_undo(void *p)
+{
+    auto *db = static_cast<RTL_TRACE_DATABASE_ *>(p);
+    if (!db) return;
+    if (tt_unwind_ending) {
+        bool retired = false;
+        {
+            tt::PlainLock l(g_trace_db_lock);
+            if (--db->Refs == 0) {
+                db->RetiredNext = g_retired_trace_dbs;
+                g_retired_trace_dbs = db;
+                retired = true;
+            }
+        }
+        if (retired) tt_retire_drain_mark(&g_trace_db_drain_hook);
+        return;
+    }
+    release_trace_db(db);
+}
 void trace_free_undo(void *p) { free(p); }
 
 struct TraceHeapGuard {
@@ -477,7 +520,7 @@ bool compute_trace_hash_staged(RTL_TRACE_DATABASE_ *db, ULONG count, void **loca
         if (!g_sc) return false;
         void **guest_trace = *g_sc.get();
         memcpy(guest_trace, local_trace, trace_bytes);
-        tt::UnwindUndo db_guard(db, release_trace_db_undo, false);
+        tt::UnwindUndo db_guard(db, release_trace_db_undo, /*at_end=*/true);
         tt::UnwindUndo heap_guard(heap_p, trace_free_undo, false);
         tt::UnwindUndo guest_guard(g_sc.heap ? (void *)g_sc.get() : nullptr,
                                    [](void *p) { if (p) tt_heap_free(p); }, false);
@@ -496,7 +539,7 @@ bool compute_trace_hash_staged(RTL_TRACE_DATABASE_ *db, ULONG count, void **loca
     void *guest_heap = tt_heap_alloc(trace_bytes, false);
     if (!guest_heap) return false;
     memcpy(guest_heap, local_trace, trace_bytes);
-    tt::UnwindUndo db_guard(db, release_trace_db_undo, false);
+    tt::UnwindUndo db_guard(db, release_trace_db_undo, /*at_end=*/true);
     tt::UnwindUndo heap_guard(heap_p, trace_free_undo, false);
     tt::UnwindUndo guest_guard(guest_heap, [](void *p) { if (p) tt_heap_free(p); }, false);
     ULONG h;

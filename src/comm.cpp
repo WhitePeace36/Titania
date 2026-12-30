@@ -1043,8 +1043,8 @@ BOOL tt_comm_flush(tt_object *o)
     tt::KeepErrno keep_errno;
     tt_comm *c = o->u.file.comm;
     pthread_mutex_lock(&c->m);
-    while (!c->writes.empty() && !c->stop)
-        pthread_cond_wait(&c->c, &c->m);
+    while (!c->writes.empty() && !c->stop && !tt_process_only_exiter())
+        tt_cond_wait_look(&c->c, &c->m);
     pthread_mutex_unlock(&c->m);
     while (tcdrain(c->fd) < 0 && errno == EINTR) {}
     return TRUE;

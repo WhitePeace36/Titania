@@ -192,8 +192,18 @@ public:
     int fd = -1; uint64_t fsize = 0, fpos = 0;
     IStream_ *inner = nullptr; uint64_t off = 0, max = 0, rpos = 0;
     BYTE *owned_buf = nullptr;
+    LONG own_refs_ = 1;
     bool registered = false;
     WicStream() = default;
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     bool register_live()
     {
         tt::ScopedLock l(g_wic_stream_lock);
@@ -211,7 +221,22 @@ public:
         }
         if (fd >= 0) close(fd);
         free(owned_buf);
-        if (inner) { tt::AppCall app; inner->Release(); }
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<WicStream *>(p);
+        if (!self || tt_unwind_ending) return;
+        IStream_ *in = self->inner;
+        self->inner = nullptr;
+        delete self;
+        if (in) tt::com_release_safe(in);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2181,9 +2206,26 @@ public:
 class ColorTransform final : public tt::Com<ColorTransform, IWICColorTransform_> {
 public:
     IWICFormatConverter_ *conv = nullptr;
+    LONG own_refs_ = 1;
     bool initializing = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    ~ColorTransform() { if (conv) conv->Release(); pthread_mutex_destroy(&lock); }
+    ~ColorTransform() { pthread_mutex_destroy(&lock); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ColorTransform *>(p);
+        if (!self || tt_unwind_ending) return;
+        IWICFormatConverter_ *c = self->conv;
+        self->conv = nullptr;
+        delete self;
+        if (c) tt::com_release_safe(c);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICColorTransform, &IID_IWICBitmapSource }); }
     HRESULT WINAPI GetSize(UINT *w, UINT *h) override { IWICFormatConverter_ *cur = __atomic_load_n(&conv, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_NOTINITIALIZED; SelfPin self_pin(static_cast<IWICColorTransform_ *>(this)); return cur->GetSize(w, h); }
     HRESULT WINAPI GetPixelFormat(GUID *f) override { IWICFormatConverter_ *cur = __atomic_load_n(&conv, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_NOTINITIALIZED; SelfPin self_pin(static_cast<IWICColorTransform_ *>(this)); return cur->GetPixelFormat(f); }
@@ -2202,26 +2244,32 @@ public:
         GUID dst_fmt{};
         if (!tt_probe_com_iface(s, 8, true) || !tt_probe_com_iface(from, 3, true) || !tt_probe_com_iface(to, 3, true) || !fmt || !tt_peek_copy(&dst_fmt, fmt, sizeof(dst_fmt))) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICColorTransform_ *>(this));
+        tt::UnwindUndo init_undo((void *)nullptr, [](void *x) {
+            if (!x) return;
+            auto *self = static_cast<ColorTransform *>(x);
+            tt::PlainLock l(self->lock);
+            self->initializing = false;
+        }, /*at_end=*/true);
         {
             tt::ScopedLock l(lock);
             if (conv || initializing) return WINCODEC_ERR_WRONGSTATE;
             initializing = true;
+            init_undo.held(this);
         }
-        tt::UnwindUndo init_undo(this, [](void *x) { auto *self = (ColorTransform *)x; tt::ScopedLock l(self->lock); self->initializing = false; });
         auto fail = [&](HRESULT hr) { tt::ScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
         IWICFormatConverter_ *c = nullptr;
         HRESULT hr = wic_create_converter(&c);
         if (FAILED(hr) || !c) return fail(FAILED(hr) ? hr : E_OUTOFMEMORY);
-        tt::UnwindUndo c_undo(c, [](void *x) { ((IWICFormatConverter_ *)x)->Release(); });
+        tt::UnwindUndo c_undo(c, [](void *x) { if (x && !tt_unwind_ending) static_cast<IWICFormatConverter_ *>(x)->Release(); });
         hr = c->Initialize(s, &dst_fmt, 0, nullptr, 0, WICBitmapPaletteTypeMedianCut);
         if (FAILED(hr)) { c_undo.end(); c->Release(); return fail(hr); }
         {
             tt::ScopedLock l(lock);
             __atomic_store_n(&conv, c, __ATOMIC_RELEASE);
             initializing = false;
+            init_undo.end();
+            c_undo.end();
         }
-        c_undo.end();
-        init_undo.end();
         return S_OK;
     }
 };

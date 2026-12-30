@@ -2569,8 +2569,7 @@ public:
     }
     HRESULT WINAPI GetInputStreamAttributes(DWORD id, IMFAttributes_ **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFAttributes_ *)nullptr)) return E_POINTER;
         EvrComBox<IMFAttributes_> *ab = nullptr;
         {
             MfGuard l(lock_);
@@ -2580,10 +2579,16 @@ public:
             if (ab) ab->pin();
         }
         if (!ab) return E_OUTOFMEMORY;
-        IMFAttributes_ *a = ab->ptr;
-        a->AddRef();
-        ab->unpin();
-        *out = a;
+        tt::CallRefs refs;
+        IMFAttributes_ *a = nullptr;
+        {
+            tt::ComBoxPin<IMFAttributes_> ab_pin(ab);
+            a = ab->ptr;
+            if (!tt::com_addref_safe(a)) return E_FAIL;
+            refs.hold(a, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
+        }
+        if (!tt_poke(out, a)) return E_POINTER;
+        refs.give(a);
         return S_OK;
     }
     HRESULT WINAPI GetOutputStreamAttributes(DWORD, IMFAttributes_ **) override { return E_NOTIMPL; }

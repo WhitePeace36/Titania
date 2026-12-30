@@ -18,6 +18,7 @@
 #include "util/code_ptr.h"
 #include "util/locked_copy.h"
 #include "util/reg_list.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_dir_rm.h"
@@ -2631,8 +2632,14 @@ public:
 };
 
 /* ---- PropSheetExtArray backing struct & handle registry ---- */
+struct PropSheetExtArrayImpl;
+static PropSheetExtArrayImpl *g_retired_psxa = nullptr;
+static void drain_retired_psxa(void);
+TT_RETIRE_DRAIN_HOOK(g_psxa_drain_hook, drain_retired_psxa)
+
 struct PropSheetExtArrayImpl {
     LONG refs = 1;
+    PropSheetExtArrayImpl *retired_next = nullptr;
     std::vector<IShellPropSheetExt_u32 *> handlers;
     void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
     static void drop_arr(void *x)
@@ -2661,7 +2668,32 @@ struct PropSheetExtArrayImpl {
             delete this;
         }
     }
+    static void unpin_unwind(void *x)
+    {
+        auto *a = static_cast<PropSheetExtArrayImpl *>(x);
+        if (!a) return;
+        if (tt_unwind_ending) {
+            if (__atomic_sub_fetch(&a->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                PropSheetExtArrayImpl *h = __atomic_load_n(&g_retired_psxa, __ATOMIC_RELAXED);
+                do { a->retired_next = h; }
+                while (!__atomic_compare_exchange_n(&g_retired_psxa, &h, a, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+                tt_retire_drain_mark(&g_psxa_drain_hook);
+            }
+            return;
+        }
+        a->unpin();
+    }
 };
+static void drain_retired_psxa(void)
+{
+    if (!__atomic_load_n(&g_retired_psxa, __ATOMIC_ACQUIRE)) return;
+    PropSheetExtArrayImpl *list = __atomic_exchange_n(&g_retired_psxa, (PropSheetExtArrayImpl *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        PropSheetExtArrayImpl *nxt = list->retired_next;
+        delete list;
+        list = nxt;
+    }
+}
 pthread_mutex_t psxa_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<PropSheetExtArrayImpl *> psxa_live;
 
@@ -3423,7 +3455,7 @@ static WINAPI HANDLE tt_SHCreatePropSheetExtArrayEx(HKEY hKey, const WCHAR *pszS
             reg_close(hk);
             hk = nullptr;
         }
-        tt::UnwindUndo undo_arr(arr, [](void *x) { static_cast<PropSheetExtArrayImpl *>(x)->unpin(); });
+        tt::UnwindUndo undo_arr(arr, PropSheetExtArrayImpl::unpin_unwind, /*at_end=*/true);
         tt::UnwindUndo undo_progid(progid, close_hkey_undo);
         if (clsids.v) {
             for (const GUID &clsid : *clsids.v) {
@@ -3458,25 +3490,24 @@ static WINAPI UINT tt_SHAddFromPropSheetExtArray(HANDLE hpsxa, void *lpfnAddPage
 {
     if (!hpsxa || !lpfnAddPage) return 0;
     PropSheetExtArrayImpl *arr = nullptr;
+    tt::UnwindUndo undo_arr((void *)nullptr, PropSheetExtArrayImpl::unpin_unwind, /*at_end=*/true);
     {
         tt::ScopedLock l(psxa_lock);
         auto *cand = (PropSheetExtArrayImpl *)hpsxa;
         if (psxa_live.find(cand) == psxa_live.end()) return 0;
         arr = cand;
         arr->pin();
+        undo_arr.held(arr);
     }
     UINT added = 0;
-    {
-        tt::UnwindUndo undo_arr(arr, [](void *x) { static_cast<PropSheetExtArrayImpl *>(x)->unpin(); });
-        for (auto *ext : arr->handlers) {
-            if (ext && tt_probe_com_slots(ext, { 3 }, false)) {
-                HRESULT hr;
-                { tt::AppCall app; hr = ext->AddPages(lpfnAddPage, lParam); }
-                if (hr >= 0) added++;
-            }
+    for (auto *ext : arr->handlers) {
+        if (ext && tt_probe_com_slots(ext, { 3 }, false)) {
+            HRESULT hr;
+            { tt::AppCall app; hr = ext->AddPages(lpfnAddPage, lParam); }
+            if (hr >= 0) added++;
         }
-        undo_arr.end();
     }
+    undo_arr.end();
     arr->unpin();
     return added;
 }
@@ -3485,25 +3516,24 @@ static WINAPI UINT tt_SHReplaceFromPropSheetExtArray(HANDLE hpsxa, UINT uPageID,
 {
     if (!hpsxa || !lpfnReplaceWith) return 0;
     PropSheetExtArrayImpl *arr = nullptr;
+    tt::UnwindUndo undo_arr((void *)nullptr, PropSheetExtArrayImpl::unpin_unwind, /*at_end=*/true);
     {
         tt::ScopedLock l(psxa_lock);
         auto *cand = (PropSheetExtArrayImpl *)hpsxa;
         if (psxa_live.find(cand) == psxa_live.end()) return 0;
         arr = cand;
         arr->pin();
+        undo_arr.held(arr);
     }
     UINT count = 0;
-    {
-        tt::UnwindUndo undo_arr(arr, [](void *x) { static_cast<PropSheetExtArrayImpl *>(x)->unpin(); });
-        for (auto *ext : arr->handlers) {
-            if (ext && tt_probe_com_slots(ext, { 4 }, false)) {
-                HRESULT hr;
-                { tt::AppCall app; hr = ext->ReplacePage(uPageID, lpfnReplaceWith, lParam); }
-                if (hr >= 0) count++;
-            }
+    for (auto *ext : arr->handlers) {
+        if (ext && tt_probe_com_slots(ext, { 4 }, false)) {
+            HRESULT hr;
+            { tt::AppCall app; hr = ext->ReplacePage(uPageID, lpfnReplaceWith, lParam); }
+            if (hr >= 0) count++;
         }
-        undo_arr.end();
     }
+    undo_arr.end();
     arr->unpin();
     return count;
 }

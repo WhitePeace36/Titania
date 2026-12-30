@@ -1524,6 +1524,17 @@ public:
             }
         }
         if (hr >= 0) {
+            auto poke_zero = [&](BYTE *p, size_t n) -> bool {
+                if (!n) return true;
+                if (!a) { memset(p, 0, n); return true; }
+                static const BYTE zeros[256] = {};
+                while (n) {
+                    size_t k = n < sizeof(zeros) ? n : sizeof(zeros);
+                    if (!tt_poke_copy(p, zeros, k)) return false;
+                    p += k; n -= k;
+                }
+                return true;
+            };
             if (f.rgb) {
                 uint64_t sstride64 = (uint64_t)(unsigned)f.width * (unsigned)f.bits / 8u;
                 DWORD dstride = rgb_stride(f.width, f.bits);
@@ -1531,20 +1542,29 @@ public:
                 if (sstride64 > UINT32_MAX || !dstride ||
                     !tt::checked_mul<uint64_t>(sstride64, (DWORD)f.height, &sbytes) || sbytes > cur ||
                     !tt::checked_mul<uint64_t>(dstride, (DWORD)f.height, &dbytes) || dbytes > size) {
-                    memset(dst, 0, size);
+                    if (!poke_zero(dst, size)) hr = E_INVALIDARG;
                 } else {
                     DWORD sstride = (DWORD)sstride64;
                     for (int y = 0; y < f.height; y++) {
                         BYTE *d = dst + (size_t)(f.topdown ? y : f.height - 1 - y) * dstride;
-                        memcpy(d, src + (size_t)y * sstride, sstride);
-                        if (dstride > sstride) memset(d + sstride, 0, dstride - sstride);
+                        if (a) {
+                            if (sstride && !tt_poke_copy(d, src + (size_t)y * sstride, sstride)) { hr = E_INVALIDARG; break; }
+                        } else if (sstride) {
+                            memcpy(d, src + (size_t)y * sstride, sstride);
+                        }
+                        if (dstride > sstride && !poke_zero(d + sstride, dstride - sstride)) { hr = E_INVALIDARG; break; }
                     }
                 }
-            } else memcpy(dst, src, size);
-            if (a) { tt::AppCall app; b->SetLength(size); }
-            else b->SetLength(size);
-            refs.give(b);
-            *out = b;
+            } else if (size) {
+                if (a) { if (!tt_poke_copy(dst, src, size)) hr = E_INVALIDARG; }
+                else memcpy(dst, src, size);
+            }
+            if (hr >= 0) {
+                if (a) { tt::AppCall app; b->SetLength(size); }
+                else b->SetLength(size);
+                if (!tt_poke(out, b)) return E_POINTER;
+                refs.give(b);
+            }
         }
         return hr;
     }

@@ -30,6 +30,9 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/plain_lock.h"
+#include "util/retire_drain.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 extern "C" void tt_com_safe_release(void *);
 #include "user.h"
@@ -564,6 +567,7 @@ struct AggIdHandler final : tt::IUnknown {
     LONG refs = 1;
     LONG pins = 0;   /* internal pins guarded by g_live_id_lock; delete waits for dead && pins == 0 */
     bool dead = false;
+    AggIdHandler *retired_next = nullptr;
     GUID clsid{};
     DWORD flags = 0;
     tt::IUnknown *outer = nullptr;   /* Non-owning when aggregated */
@@ -685,13 +689,34 @@ struct AggIdHandler final : tt::IUnknown {
     }
 };
 
-static AggIdHandler *acquire_agg_id(tt::IUnknown *pAggId)
+static AggIdHandler *g_retired_agg_ids = nullptr;
+static void drain_retired_agg_ids(void)
+{
+    AggIdHandler *list = nullptr;
+    {
+        tt::ScopedLock l(g_live_id_lock);
+        list = g_retired_agg_ids;
+        g_retired_agg_ids = nullptr;
+    }
+    while (list) {
+        AggIdHandler *nxt = list->retired_next;
+        list->retired_next = nullptr;
+        __atomic_store_n(&list->handler, (tt::IUnknown *)nullptr, __ATOMIC_RELAXED);
+        __atomic_store_n(&list->stdm, (IMarshal_ *)nullptr, __ATOMIC_RELAXED);
+        delete list;
+        list = nxt;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_agg_id_drain_hook, drain_retired_agg_ids)
+
+static AggIdHandler *acquire_agg_id(tt::IUnknown *pAggId, tt::UnwindUndo *undo = nullptr)
 {
     if (!pAggId) return nullptr;
     tt::ScopedLock l(g_live_id_lock);
     auto it = g_live_agg_ids.find(static_cast<const void *>(pAggId));
     if (it != g_live_agg_ids.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
         it->second->pins++;
+        if (undo) undo->held(it->second);
         return it->second;
     }
     return nullptr;
@@ -707,6 +732,26 @@ static void unpin_agg_id(AggIdHandler *agg)
             del = true;
     }
     if (del) AggIdHandler::destroy(agg);
+}
+
+static void unpin_agg_id_unwind(void *p)
+{
+    auto *agg = static_cast<AggIdHandler *>(p);
+    if (!agg) return;
+    if (tt_unwind_ending) {
+        bool retired = false;
+        {
+            tt::PlainLock l(g_live_id_lock);
+            if (--agg->pins == 0 && agg->dead) {
+                agg->retired_next = g_retired_agg_ids;
+                g_retired_agg_ids = agg;
+                retired = true;
+            }
+        }
+        if (retired) tt_retire_drain_mark(&g_agg_id_drain_hook);
+        return;
+    }
+    unpin_agg_id(agg);
 }
 
 HRESULT WINAPI AggIdMarshalTearOff::QueryInterface(const GUID &iid, void **out)
@@ -1221,6 +1266,7 @@ static WINAPI BOOL tt_InternalCCSetDdeServerWindow(DWORD dwKey, HWND hwndDdeServ
     ne.punk    = nullptr;
     ne.in_use  = 0;
     ne.removed = false;
+    if (!tt::try_vec_grow(g_dde_cache, g_dde_cache.size() + 1)) return FALSE;
     g_dde_cache.push_back(ne);
     return TRUE;
 }
@@ -1441,26 +1487,35 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
         }
     }
 
+    bool oom = false;
     {
         tt::ScopedLock l(g_state_lock);
-        ObjRefEntry e{};
-        e.oxid       = oxid;
-        e.oid        = oid;
-        e.ipid       = ipid;
-        e.iid        = giid;
-        e.itf        = itf;
-        e.mshlflags  = mshlflags;
-        e.dest_ctx   = dwDestCtx;
-        e.pid        = pid;
-        e.tid        = tid;
-        e.pin_id     = g_next_objref_pin++;
-        if (!e.pin_id) e.pin_id = g_next_objref_pin++;
-        e.in_use     = 0;
-        e.removed    = false;
-        e.has_remote = has_remote;
-        e.remote_ref = remote_ref;
-        g_objref_table.push_back(e);
-        itf_refs.give(itf);
+        if (!tt::try_vec_grow(g_objref_table, g_objref_table.size() + 1)) {
+            oom = true;
+        } else {
+            ObjRefEntry e{};
+            e.oxid       = oxid;
+            e.oid        = oid;
+            e.ipid       = ipid;
+            e.iid        = giid;
+            e.itf        = itf;
+            e.mshlflags  = mshlflags;
+            e.dest_ctx   = dwDestCtx;
+            e.pid        = pid;
+            e.tid        = tid;
+            e.pin_id     = g_next_objref_pin++;
+            if (!e.pin_id) e.pin_id = g_next_objref_pin++;
+            e.in_use     = 0;
+            e.removed    = false;
+            e.has_remote = has_remote;
+            e.remote_ref = remote_ref;
+            g_objref_table.push_back(e);
+            itf_refs.give(itf);
+        }
+    }
+    if (oom) {
+        if (has_remote) orpc::drop_ref(remote_ref);
+        return E_OUTOFMEMORY;
     }
     if (is_weak) {
         /* Weak table marshal holds no strong reference */
@@ -1939,6 +1994,7 @@ static WINAPI HRESULT tt_HkOleRegisterObject(const GUID *rclsid, const GUID *rii
 
     HookRegEntry entry{ gclsid, giid, pvObject, fNewInstance ? TRUE : FALSE, current_tid() };
     tt::ScopedLock l(g_state_lock);
+    if (!tt::try_vec_grow(g_hook_regs, g_hook_regs.size() + 1)) return E_OUTOFMEMORY;
     g_hook_regs.push_back(entry);
     return S_OK;
 }
@@ -1962,13 +2018,20 @@ static WINAPI HRESULT tt_InternalCoRegisterSurrogatedObject(tt::IUnknown *pObjec
         id = pObject;
     }
 
-    bool dup = false;
+    bool dup = false, oom = false;
     {
         tt::ScopedLock l(g_state_lock);
         for (tt::IUnknown *existing : g_surrogate_objs) {
             if (existing == id) { dup = true; break; }
         }
-        if (!dup) g_surrogate_objs.push_back(id);
+        if (!dup) {
+            if (!tt::try_vec_grow(g_surrogate_objs, g_surrogate_objs.size() + 1)) oom = true;
+            else g_surrogate_objs.push_back(id);
+        }
+    }
+    if (oom) {
+        tt_com_safe_release(id);
+        return E_OUTOFMEMORY;
     }
     if (dup) {
         { tt::AppCall app; id->Release(); }
@@ -1995,9 +2058,15 @@ static WINAPI HRESULT tt_InternalCoRegisterDisconnectCallback(const GUID *riid, 
     if (!cid) cid = (uintptr_t)__atomic_fetch_add(&g_next_disconnect_cookie, 1, __ATOMIC_RELAXED);
 
     { tt::AppCall app; pUnk->AddRef(); }
+    bool oom = false;
     {
         tt::ScopedLock l(g_state_lock);
-        g_disconnect_cookies.push_back(DisconnectCookie{ cid, giid, dwFlags, pUnk, pfnCallback, nullptr });
+        if (!tt::try_vec_grow(g_disconnect_cookies, g_disconnect_cookies.size() + 1)) oom = true;
+        else g_disconnect_cookies.push_back(DisconnectCookie{ cid, giid, dwFlags, pUnk, pfnCallback, nullptr });
+    }
+    if (oom) {
+        tt_com_safe_release(pUnk);
+        return E_OUTOFMEMORY;
     }
     if (!tt_poke(ppvCookie, (void *)cid)) {
         tt::IUnknown *drop = nullptr;
@@ -2162,6 +2231,7 @@ static WINAPI ULONG tt_InternalCAggIdRelease(tt::IUnknown *pAggId)
     AggIdHandler *pinned = nullptr;
     ULONG direct_res = 0;
     bool handled_direct = false;
+    tt::UnwindUndo agg_undo((void *)nullptr, unpin_agg_id_unwind, /*at_end=*/true);
     {
         tt::ScopedLock l(g_live_id_lock);
         auto it = g_live_agg_ids.find(static_cast<const void *>(pAggId));
@@ -2186,13 +2256,13 @@ static WINAPI ULONG tt_InternalCAggIdRelease(tt::IUnknown *pAggId)
             } else if (__atomic_load_n(&agg->refs, __ATOMIC_ACQUIRE) > 0) {
                 agg->pins++;
                 pinned = agg;
+                agg_undo.held(agg);
             }
         }
     }
     if (to_delete) { AggIdHandler::destroy(to_delete); return 0; }
     if (handled_direct) return direct_res;
     if (pinned) {
-        tt::UnwindUndo agg_undo(pinned, [](void *p) { unpin_agg_id(static_cast<AggIdHandler *>(p)); });
         ULONG r = 0;
         if (tt::com_outer_slot_ok(pinned->outer, 2)) { tt::AppCall app; r = pinned->outer->Release(); }
         agg_undo.end();
@@ -2210,9 +2280,9 @@ static WINAPI HRESULT tt_InternalCAggIdSetHandler(tt::IUnknown *pAggId, tt::IUnk
 {
     if (!pAggId) return E_INVALIDARG;
     if (pHandler && !probe_com_obj(pHandler, 3)) return E_INVALIDARG;
-    AggIdHandler *agg = acquire_agg_id(pAggId);
+    tt::UnwindUndo agg_undo((void *)nullptr, unpin_agg_id_unwind, /*at_end=*/true);
+    AggIdHandler *agg = acquire_agg_id(pAggId, &agg_undo);
     if (!agg) return E_INVALIDARG;
-    tt::UnwindUndo agg_undo(agg, [](void *p) { unpin_agg_id(static_cast<AggIdHandler *>(p)); });
     if (pHandler) { tt::AppCall app; pHandler->AddRef(); }
     tt::IUnknown *old = __atomic_exchange_n(&agg->handler, pHandler, __ATOMIC_ACQ_REL);
     agg_undo.end();

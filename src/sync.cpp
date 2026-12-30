@@ -8785,15 +8785,25 @@ void tt_fls_thread_gone(tt_thread *t)   /* it ended, perhaps in a callback */
 }
 /* not for the thread's own (a callback that frees its slot), and not at the process's end: the threads are stopped then */
 extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
+static void fls_wait_finish(void *p)
+{
+    if (!p) return;
+    tt::PlainLock l(tls_lock);
+    if (fls_waits > 0) fls_waits--;
+}
 static void fls_wait_runs(DWORD slot)
 {
     const uint64_t me = tt_current()->serial;
     auto runs = [&] { for (const fls_run &r : fls_runs) if (r.slot == slot && r.thread != me) return true; return false; };
+    tt::UnwindUndo wait_u((void *)nullptr, fls_wait_finish, /*at_end=*/true);
     while (runs() && !tt_process_is_terminating()) {
         fls_waits++;
+        wait_u.held((void *)1);
         tt_cond_wait_look(&fls_cond, &tls_lock);
+        wait_u.held(nullptr);
         fls_waits--;
     }
+    wait_u.end();
 }
 struct fls_free_ctx {
     FLS_INFO_CHUNK_ *ch;

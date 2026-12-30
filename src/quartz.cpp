@@ -1214,15 +1214,28 @@ public:
     HRESULT WINAPI FindFilterByName(const WCHAR *name, IBaseFilter_ **filter) override
     {
         if (!name || !filter) return E_POINTER;
+        if (!tt_mem_writable(filter, sizeof(*filter)) || !tt_poke(filter, (IBaseFilter_ *)nullptr)) return E_POINTER;
+        std::u16string name_snap;
+        if (!tt_peek_guest_wstr(name, name_snap)) return E_POINTER;
         FilterBox *found = nullptr;
         {
             tt::UnwindLock l(lock_);
-            for (auto &e : filters_) if (weq(e.name, name)) { found = e.box; if (found) found->pin(); break; }
+            for (auto &e : filters_) if (weq(e.name, (const WCHAR *)name_snap.c_str())) { found = e.box; if (found) found->pin(); break; }
         }
-        if (!found) { *filter = nullptr; return VFW_E_NOT_FOUND; }
-        *filter = found->f;
-        found->f->AddRef();
-        found->unpin();
+        if (!found) return VFW_E_NOT_FOUND;
+        tt::CallRefs refs;
+        IBaseFilter_ *f = nullptr;
+        {
+            tt::UnwindUndo found_u(found, [](void *p) { if (p && !tt_unwind_ending) static_cast<FilterBox *>(p)->unpin(); });
+            f = found->f;
+            if (!tt::com_addref_safe(f)) { found_u.end(); found->unpin(); return E_FAIL; }
+            refs.hold(f, [](void *p) { tt::com_release_safe(static_cast<IBaseFilter_ *>(p)); });
+            found_u.back();
+            found_u.end();
+            found->unpin();
+        }
+        if (!tt_poke(filter, f)) return E_POINTER;
+        refs.give(f);
         return S_OK;
     }
     HRESULT WINAPI ConnectDirect(IPin_ *out, IPin_ *in, const AM_MEDIA_TYPE *mt) override
@@ -2432,15 +2445,27 @@ public:
         BoxList boxes;
         LONG ver = 0;
         snapshot_filter_boxes(boxes.v, &ver);
+        tt::CallRefs refs;
         for (auto *b : boxes.v) {
             if (!is_renderer_filter(b->f)) continue;
             ComBoxQ *sb = filter_seek_box(b->f);
             if (!sb) continue;
             IMediaSeeking_ *s = static_cast<IMediaSeeking_ *>(sb->p);
-            s->AddRef();
-            sb->unpin();
-            v.push_back(s);
+            bool ok = false;
+            {
+                tt::UnwindUndo sb_u(sb, [](void *p) { if (p && !tt_unwind_ending) static_cast<ComBoxQ *>(p)->unpin(); });
+                ok = tt::com_addref_safe(s);
+                if (ok) refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<IMediaSeeking_ *>(p)); });
+                sb_u.back();
+                sb_u.end();
+                sb->unpin();
+            }
+            if (ok) {
+                if (tt::try_vec_grow(v, v.size() + 1)) v.push_back(s);
+                else break;
+            }
         }
+        for (IMediaSeeking_ *s : v) refs.give(s);
         return v;
     }
     bool is_renderer_filter(IBaseFilter_ *f)

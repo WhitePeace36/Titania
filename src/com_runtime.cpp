@@ -1883,6 +1883,8 @@ HRESULT rot_marshal_to_bytes(tt::IUnknown *u, const GUID &iid, DWORD ctx, DWORD 
         uint64_t sz = 0;
         if (st->Seek(0, 1, &sz) < 0 || st->Seek(0, 0, nullptr) < 0 || sz > 0x7FFFFFFFull) {
             hr = E_FAIL;
+        } else if (sz && !tt::try_vec_grow(*out, (size_t)sz)) {
+            hr = E_OUTOFMEMORY;
         } else {
             out->resize((size_t)sz);
             ULONG got = 0;
@@ -2044,12 +2046,59 @@ rot_entry rot_take_and_erase_locked(std::unordered_map<DWORD, rot_entry>::iterat
     rot.erase(it);
     return out;
 }
+int rot_retired_pending = 0;
+struct RotPinVec {
+    std::vector<rot_entry *> entries;
+    RotPinVec *next_retired = nullptr;
+};
+static RotPinVec *retired_rot_pin_vecs = nullptr;
+static void drain_retired_rot_pin_vecs(void)
+{
+    if (!__builtin_expect(__atomic_load_n(&retired_rot_pin_vecs, __ATOMIC_ACQUIRE) != nullptr, 0))
+        return;
+    RotPinVec *list = __atomic_exchange_n(&retired_rot_pin_vecs, (RotPinVec *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { RotPinVec *n = list->next_retired; delete list; list = n; }
+}
+TT_RETIRE_DRAIN_HOOK(g_rot_pin_vec_drain_hook, drain_retired_rot_pin_vecs)
 void rot_unpublish(rot_entry &e);
 void rot_destroy_unlocked(rot_entry &e)
 {
     rot_unpublish(e);
     if (e.obj) tt_com_safe_release(e.obj);
     if (e.name) tt_com_safe_release(e.name);
+}
+void drain_retired_rot()
+{
+    drain_retired_rot_pin_vecs();
+    if (__builtin_expect(__atomic_load_n(&rot_retired_pending, __ATOMIC_ACQUIRE) == 0, 1))
+        return;
+    std::vector<rot_entry> dead;
+    {
+        tt::ScopedWrLock l(rot_lock);
+        __atomic_store_n(&rot_retired_pending, 0, __ATOMIC_SEQ_CST);
+        bool any_revoked_left = false;
+        for (auto it = rot.begin(); it != rot.end(); ) {
+            if (it->second.revoked) {
+                if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
+                    if (tt::try_vec_grow(dead, dead.size() + 1)) {
+                        auto cur = it++;
+                        dead.push_back(rot_take_and_erase_locked(cur));
+                        continue;
+                    }
+                    any_revoked_left = true;
+                    ++it;
+                } else {
+                    any_revoked_left = true;
+                    ++it;
+                }
+            } else {
+                ++it;
+            }
+        }
+        if (any_revoked_left)
+            __atomic_store_n(&rot_retired_pending, 1, __ATOMIC_RELEASE);
+    }
+    for (rot_entry &e : dead) rot_destroy_unlocked(e);
 }
 /* Release in_use pins taken on cookies; destroys any entries that were revoked while pinned, outside rot_lock. */
 void rot_unpin(const std::vector<DWORD> &cookies)
@@ -2061,8 +2110,12 @@ void rot_unpin(const std::vector<DWORD> &cookies)
         for (DWORD ck : cookies) {
             auto it = rot.find(ck);
             if (it == rot.end()) continue;
-            if (__atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 && it->second.revoked)
-                maybe_dead.push_back(ck);
+            if (__atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_SEQ_CST) == 0 && it->second.revoked) {
+                if (tt::try_vec_grow(maybe_dead, maybe_dead.size() + 1))
+                    maybe_dead.push_back(ck);
+                else
+                    __atomic_add_fetch(&rot_retired_pending, 1, __ATOMIC_SEQ_CST);
+            }
         }
     }
     if (maybe_dead.empty()) return;
@@ -2071,11 +2124,79 @@ void rot_unpin(const std::vector<DWORD> &cookies)
         tt::ScopedWrLock l(rot_lock);
         for (DWORD ck : maybe_dead) {
             auto it = rot.find(ck);
-            if (it != rot.end() && it->second.revoked && __atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0)
-                dead.push_back(rot_take_and_erase_locked(it));
+            if (it != rot.end() && it->second.revoked && __atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
+                if (tt::try_vec_grow(dead, dead.size() + 1))
+                    dead.push_back(rot_take_and_erase_locked(it));
+                else
+                    __atomic_add_fetch(&rot_retired_pending, 1, __ATOMIC_SEQ_CST);
+            }
         }
     }
     for (rot_entry &e : dead) rot_destroy_unlocked(e);
+}
+void rot_unpin_entries(const std::vector<rot_entry *> &entries)
+{
+    if (entries.empty()) return;
+    std::vector<DWORD> maybe_dead;
+    {
+        tt::ScopedRdLock l(rot_lock);
+        for (rot_entry *e : entries) {
+            if (__atomic_sub_fetch(&e->in_use, 1, __ATOMIC_SEQ_CST) == 0 && e->revoked) {
+                if (tt::try_vec_grow(maybe_dead, maybe_dead.size() + 1))
+                    maybe_dead.push_back(e->cookie);
+                else
+                    __atomic_add_fetch(&rot_retired_pending, 1, __ATOMIC_SEQ_CST);
+            }
+        }
+    }
+    if (maybe_dead.empty()) return;
+    std::vector<rot_entry> dead;
+    {
+        tt::ScopedWrLock l(rot_lock);
+        for (DWORD ck : maybe_dead) {
+            auto it = rot.find(ck);
+            if (it != rot.end() && it->second.revoked && __atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
+                if (tt::try_vec_grow(dead, dead.size() + 1))
+                    dead.push_back(rot_take_and_erase_locked(it));
+                else
+                    __atomic_add_fetch(&rot_retired_pending, 1, __ATOMIC_SEQ_CST);
+            }
+        }
+    }
+    for (rot_entry &e : dead) rot_destroy_unlocked(e);
+}
+void unpin_rot_one_unwind(void *p)
+{
+    auto *e = static_cast<rot_entry *>(p);
+    if (!e) return;
+    if (tt_unwind_ending) {
+        /* Decrement e->in_use first (never touching e afterward) then flag global
+         * rot_retired_pending so any concurrent revoke seeing in_use > 0 runs
+         * strictly before our flag update and off-TERM_STK callers reap it safely. */
+        __atomic_sub_fetch(&e->in_use, 1, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&rot_retired_pending, 1, __ATOMIC_SEQ_CST);
+        return;
+    }
+    rot_unpin({ e->cookie });
+}
+void unpin_rot_vec_unwind(void *p)
+{
+    auto *v = static_cast<RotPinVec *>(p);
+    if (!v) return;
+    if (tt_unwind_ending) {
+        if (!v->entries.empty()) {
+            for (rot_entry *e : v->entries)
+                __atomic_sub_fetch(&e->in_use, 1, __ATOMIC_SEQ_CST);
+            __atomic_add_fetch(&rot_retired_pending, 1, __ATOMIC_SEQ_CST);
+        }
+        RotPinVec *h = __atomic_load_n(&retired_rot_pin_vecs, __ATOMIC_RELAXED);
+        do { v->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_rot_pin_vecs, &h, v, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_rot_pin_vec_drain_hook);
+        return;
+    }
+    rot_unpin_entries(v->entries);
+    delete v;
 }
 
 void now_filetime(FILETIME *t)
@@ -2292,10 +2413,12 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
  * calling guest IMoniker::IsEqual under rot_lock. Returns the entry's cookie (0 if not found). */
 DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
 {
+    drain_retired_rot();
     tt::BoxVec<std::pair<DWORD, IMoniker *>> cand;
     if (!cand.v) return 0;
-    auto *pinned = new (std::nothrow) std::vector<DWORD>();
+    auto *pinned = new (std::nothrow) RotPinVec();
     if (!pinned) return 0;
+    tt::UnwindUndo pin_u((void *)nullptr, unpin_rot_vec_unwind, /*at_end=*/true);
     {
         tt::ScopedRdLock l(rot_lock);
         if (comp && !comp->empty()) {
@@ -2320,17 +2443,16 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
             for (auto &kv : rot) {
                 rot_entry &e = kv.second;
                 if (e.revoked || !e.name || !e.comp.empty()) continue;
+                if (!tt::try_vec_grow(*cand.v, cand.v->size() + 1) ||
+                    !tt::try_vec_grow(pinned->entries, pinned->entries.size() + 1)) break;
                 __atomic_add_fetch(&e.in_use, 1, __ATOMIC_ACQ_REL);
                 cand.v->push_back({ e.cookie, e.name });
-                pinned->push_back(e.cookie);
+                pinned->entries.push_back(&e);
             }
+            if (!pinned->entries.empty()) pin_u.held(pinned);
         }
     }
-    tt::UnwindUndo pin_u(pinned, [](void *p) {
-        auto *v = static_cast<std::vector<DWORD> *>(p);
-        rot_unpin(*v);
-        delete v;
-    }, false);
+    if (pinned->entries.empty()) { delete pinned; return 0; }
     DWORD hit = 0;
     for (auto &[ck, m] : *cand.v) {
         if (tt_probe_com_iface(m, 14, true)) {
@@ -2340,7 +2462,7 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
         }
     }
     pin_u.end();
-    rot_unpin(*pinned);
+    rot_unpin_entries(pinned->entries);
     delete pinned;
     return hit;
 }
@@ -2357,12 +2479,14 @@ HRESULT rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnkno
     bool irot_raw = false;
     tt::BoxVec<BYTE> raw_obj;
     if (!raw_obj.v) return E_OUTOFMEMORY;
+    tt::UnwindUndo pin_u((void *)nullptr, unpin_rot_one_unwind, /*at_end=*/true);
     {
         tt::ScopedRdLock l(rot_lock);
         auto it = rot.find(ck);
         if (it != rot.end() && !it->second.revoked) {
             __atomic_add_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL);
             pinned_e = &it->second;
+            pin_u.held(pinned_e);
             obj = it->second.obj;
             reg_apt = it->second.reg_apt;
             irot_raw = it->second.irot_raw;
@@ -2370,7 +2494,6 @@ HRESULT rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnkno
         }
     }
     if (!pinned_e) return MK_E_UNAVAILABLE;
-    tt::UnwindUndo pin_u(pinned_e, [](void *p) { rot_unpin({ static_cast<rot_entry *>(p)->cookie }); }, false);
     if (irot_raw) {
         pin_u.end();
         rot_unpin({ ck });
@@ -2639,7 +2762,7 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
     {
         tt::ScopedWrLock l(rot_lock);
         auto it = rot.find(k);
-        if (it != rot.end() && __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 && it->second.revoked)
+        if (it != rot.end() && __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_SEQ_CST) == 0 && it->second.revoked)
             dead.push_back(rot_take_and_erase_locked(it));
     }
     if (drop_pub) rot_unpublish(copy);
@@ -2653,6 +2776,7 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
 }
 HRESULT rot_revoke(DWORD cookie)
 {
+    drain_retired_rot();
     rot_entry dead;
     bool destroy_now = false;
     {
@@ -2660,7 +2784,7 @@ HRESULT rot_revoke(DWORD cookie)
         auto it = rot.find(cookie);
         if (it == rot.end() || it->second.revoked) return E_INVALIDARG;
         it->second.revoked = true;
-        if (__atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0) {
+        if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
             dead = rot_take_and_erase_locked(it);
             destroy_now = true;
         }
@@ -2781,45 +2905,59 @@ public:
     HRESULT WINAPI EnumRunning(IEnumMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IEnumMoniker *)nullptr)) return E_POINTER;
+        drain_retired_rot();
         std::vector<IMoniker *> names;
         std::vector<std::vector<BYTE>> raw_mks;
-        auto *pinned = new (std::nothrow) std::vector<DWORD>();
+        auto *pinned = new (std::nothrow) RotPinVec();
         if (!pinned) return E_OUTOFMEMORY;
+        bool oom = false;
+        tt::UnwindUndo pin_u((void *)nullptr, unpin_rot_vec_unwind, /*at_end=*/true);
         {
             tt::ScopedRdLock l(rot_lock);
             for (auto &kv : rot) {
                 rot_entry &e = kv.second;
                 if (e.revoked) continue;
                 if (e.name) {
+                    if (!tt::try_vec_grow(names, names.size() + 1) ||
+                        !tt::try_vec_grow(pinned->entries, pinned->entries.size() + 1)) { oom = true; break; }
                     __atomic_add_fetch(&e.in_use, 1, __ATOMIC_ACQ_REL);
                     names.push_back(e.name);
-                    pinned->push_back(e.cookie);
+                    pinned->entries.push_back(&e);
                 } else if (e.irot_raw && !e.raw_mk.empty()) {
+                    if (!tt::try_vec_grow(raw_mks, raw_mks.size() + 1)) { oom = true; break; }
                     raw_mks.push_back(e.raw_mk);
                 }
             }
+            if (!pinned->entries.empty()) pin_u.held(pinned);
         }
-        tt::UnwindUndo pin_u(pinned, [](void *p) {
-            auto *v = static_cast<std::vector<DWORD> *>(p);
-            rot_unpin(*v);
-            delete v;
-        }, false);
+        if (oom) {
+            pin_u.end();
+            rot_unpin_entries(pinned->entries);
+            delete pinned;
+            return E_OUTOFMEMORY;
+        }
+        if (pinned->entries.empty()) { delete pinned; pinned = nullptr; }
         rot_remote_enum_mks(&raw_mks);
         tt::CallRefs temp_refs;
         for (const auto &blob : raw_mks) {
             IMoniker *mk = nullptr;
             if (rot_unmarshal_from_bytes(blob.data(), blob.size(), IID_IMoniker, (void **)&mk) >= 0 && mk) {
                 temp_refs.hold(mk, safe_rel_unk);
-                names.push_back(mk);
+                if (tt::try_vec_grow(names, names.size() + 1)) names.push_back(mk);
             }
         }
-        *out = MonikerEnum::create(names);       /* AddRefs each name outside rot_lock while entries are pinned */
-        pin_u.end();
-        rot_unpin(*pinned);
-        delete pinned;
-        return *out ? S_OK : E_OUTOFMEMORY;
+        MonikerEnum *en = MonikerEnum::create(names); /* AddRefs each name outside rot_lock while entries are pinned */
+        if (en) temp_refs.hold(static_cast<IEnumMoniker *>(en));
+        if (pinned) {
+            pin_u.end();
+            rot_unpin_entries(pinned->entries);
+            delete pinned;
+        }
+        if (!en) return E_OUTOFMEMORY;
+        if (!tt_poke(out, static_cast<IEnumMoniker *>(en))) return E_POINTER;
+        temp_refs.give(static_cast<IEnumMoniker *>(en));
+        return S_OK;
     }
 };
 RunningObjectTable the_rot;
@@ -2853,6 +2991,7 @@ static WINAPI HRESULT tt_GetRunningObjectTable(DWORD reserved, IRunningObjectTab
 void tt_rot_clean_apartment(DWORD apt_id)
 {
     if (!apt_id) return;
+    drain_retired_rot();
     std::vector<rot_entry> dead;
     {
         tt::ScopedWrLock l(rot_lock);
@@ -2860,7 +2999,7 @@ void tt_rot_clean_apartment(DWORD apt_id)
             auto cur = it++;
             if (cur->second.revoked || cur->second.apt_id != apt_id) continue;
             cur->second.revoked = true;
-            if (__atomic_load_n(&cur->second.in_use, __ATOMIC_ACQUIRE) == 0)
+            if (__atomic_load_n(&cur->second.in_use, __ATOMIC_SEQ_CST) == 0)
                 dead.push_back(rot_take_and_erase_locked(cur));
         }
     }
@@ -3018,6 +3157,7 @@ HRESULT tt_rot_irot_revoke(DWORD cookie, BYTE **obj_out, size_t *obj_len, BYTE *
     long snap_apt = 0;
     rot_entry *pinned_e = nullptr;
     tt::IUnknown *pinned_obj = nullptr;
+    tt::UnwindUndo pin_u((void *)nullptr, unpin_rot_one_unwind, /*at_end=*/true);
     {
         tt::ScopedWrLock l(rot_lock);
         auto it = rot.find(cookie);
@@ -3028,12 +3168,13 @@ HRESULT tt_rot_irot_revoke(DWORD cookie, BYTE **obj_out, size_t *obj_len, BYTE *
         }
         if (mk_out) mb = it->second.raw_mk;
         it->second.revoked = true;
-        if (__atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0) {
+        if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
             dead = rot_take_and_erase_locked(it);
             destroy_now = true;
         } else if (obj_out && !have_obj && !snap_exported && it->second.obj) {
             __atomic_add_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL);
             pinned_e = &it->second;
+            pin_u.held(pinned_e);
             pinned_obj = it->second.obj;
             snap_apt = it->second.reg_apt;
         }
@@ -3044,7 +3185,6 @@ HRESULT tt_rot_irot_revoke(DWORD cookie, BYTE **obj_out, size_t *obj_len, BYTE *
             size_t n = tt_marshal_encode_orpc_objref(&snap_ref, snap_apt, buf, sizeof buf);
             if (n) ob.assign(buf, buf + n);
         } else if (pinned_e) {
-            tt::UnwindUndo pin_u(pinned_e, [](void *p) { if (p) rot_unpin({ static_cast<rot_entry *>(p)->cookie }); }, false);
             (void)rot_marshal_to_bytes(pinned_obj, IID_IUnknown, 3 /* MSHCTX_INPROC */, 2 /* MSHLFLAGS_TABLEWEAK */, &ob, snap_apt);
             pin_u.end();
             rot_unpin({ cookie });
@@ -3101,6 +3241,7 @@ HRESULT tt_rot_irot_get_object(DWORD win_pid, const BYTE *key, size_t key_len,
         long reg_apt = 0;
         tt::IUnknown *obj = nullptr;
         std::vector<BYTE> data;
+        tt::UnwindUndo pin_u((void *)nullptr, unpin_rot_one_unwind, /*at_end=*/true);
         {
             tt::ScopedRdLock l(rot_lock);
             ck = rot_find_cookie_by_key_locked(key, key_len);
@@ -3115,13 +3256,13 @@ HRESULT tt_rot_irot_get_object(DWORD win_pid, const BYTE *key, size_t key_len,
                     else if (!exported && it->second.obj) {
                         __atomic_add_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL);
                         pinned_e = &it->second;
+                        pin_u.held(pinned_e);
                         obj = it->second.obj;
                     }
                 } else ck = 0;
             }
         }
         if (ck) {
-            tt::UnwindUndo pin_u(pinned_e, [](void *p) { if (p) rot_unpin({ static_cast<rot_entry *>(p)->cookie }); }, false);
             bool ok = true;
             if (!irot_raw) {
                 if (exported) {
@@ -3428,8 +3569,15 @@ public:
         if (!obj) return S_OK;
         if (!tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
         tt::SelfPin<BindCtx> pin(this);
+        tt::CallRefs refs;
         { tt::AppCall app; obj->AddRef(); }
-        { tt::ScopedLock lk(lock_); bound_.push_back(obj); }
+        refs.hold(obj, safe_rel_unk);
+        {
+            tt::ScopedLock lk(lock_);
+            if (!tt::try_vec_grow(bound_, bound_.size() + 1)) return E_OUTOFMEMORY;
+            bound_.push_back(obj);
+            refs.give(obj);
+        }
         return S_OK;
     }
     HRESULT WINAPI RevokeObjectBound(tt::IUnknown *obj) override
@@ -3554,8 +3702,11 @@ public:
         HRESULT phr = peek_dup_wstr(key, true, &dup);
         if (phr < 0) return phr;
         tt::UnwindUndo dup_undo(dup, [](void *p) { if (p) tt_heap_free(p); });
+        tt::CallRefs refs;
         { tt::AppCall app; obj->AddRef(); }
+        refs.hold(obj, safe_rel_unk);
         tt::IUnknown *old = nullptr;
+        bool oom = false;
         {
             tt::ScopedLock lk(lock_);
             long i = find_param(dup);
@@ -3563,18 +3714,26 @@ public:
                 if (params_[(size_t)i].in_use == 0) {
                     old = params_[(size_t)i].obj;
                     params_[(size_t)i].obj = obj;
+                    refs.give(obj);
+                } else if (!tt::try_vec_grow(params_, params_.size() + 1)) {
+                    oom = true;
                 } else {
                     params_[(size_t)i].revoked = true;
                     params_.push_back({ dup, obj, next_param_id_++, 0, false });
                     dup = nullptr;
+                    refs.give(obj);
                 }
+            } else if (!tt::try_vec_grow(params_, params_.size() + 1)) {
+                oom = true;
             } else {
                 params_.push_back({ dup, obj, next_param_id_++, 0, false });
                 dup = nullptr;
+                refs.give(obj);
             }
         }
         dup_undo.end();
         if (dup) tt_heap_free(dup);
+        if (oom) return E_OUTOFMEMORY;
         if (old) tt::com_release_safe(old);
         return S_OK;
     }

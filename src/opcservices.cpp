@@ -1176,14 +1176,32 @@ public:
         }
         return obj;
     }
-    ~OpcRelationshipObj()
+    LONG own_refs_ = 1;
+    ~OpcRelationshipObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        IOpcUri *s = source_;
-        IUri *t = target_;
-        source_ = nullptr;
-        target_ = nullptr;
-        if (s) s->Release();
-        if (t) tt::com_release_safe(t);
+        auto *self = static_cast<OpcRelationshipObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        if (IOpcUri *s = self->source_) {
+            self->source_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(s);
+        }
+        if (IUri *t = self->target_) {
+            self->target_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(t);
+        }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
 
     const std::u16string &id() const { return id_; }
@@ -1197,15 +1215,19 @@ public:
     HRESULT WINAPI GetId(WCHAR **id) override
     {
         if (!probe_out(id)) return E_POINTER;
-        *id = tt_co_wcsdup((const WCHAR *)id_.c_str());
-        return *id ? S_OK : E_OUTOFMEMORY;
+        WCHAR *s = tt_co_wcsdup((const WCHAR *)id_.c_str());
+        if (!s) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(id, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        return S_OK;
     }
 
     HRESULT WINAPI GetRelationshipType(WCHAR **type) override
     {
         if (!probe_out(type)) return E_POINTER;
-        *type = tt_co_wcsdup((const WCHAR *)type_.c_str());
-        return *type ? S_OK : E_OUTOFMEMORY;
+        WCHAR *s = tt_co_wcsdup((const WCHAR *)type_.c_str());
+        if (!s) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(type, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        return S_OK;
     }
 
     HRESULT WINAPI GetSourceUri(IOpcUri **uri) override
@@ -1679,8 +1701,10 @@ public:
     HRESULT WINAPI GetContentType(WCHAR **type) override
     {
         if (!probe_out(type)) return E_POINTER;
-        *type = tt_co_wcsdup((const WCHAR *)content_type_.c_str());
-        return *type ? S_OK : E_OUTOFMEMORY;
+        WCHAR *s = tt_co_wcsdup((const WCHAR *)content_type_.c_str());
+        if (!s) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(type, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        return S_OK;
     }
 
     HRESULT WINAPI GetCompressionOptions(int32_t *options) override
@@ -2891,8 +2915,10 @@ public:
     {
         if (!probe_out(signatureId)) return E_POINTER;
         std::string id = extract_xml_attr(xml_, "<Signature", "Id");
-        *signatureId = opc_co_dup_u8(id);
-        return *signatureId ? S_OK : E_OUTOFMEMORY;
+        WCHAR *s = opc_co_dup_u8(id);
+        if (!s) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(signatureId, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        return S_OK;
     }
 
     HRESULT WINAPI GetSignaturePartName(IOpcPartUri **signaturePartName) override
@@ -2915,8 +2941,10 @@ public:
     {
         if (!probe_out(signatureMethod)) return E_POINTER;
         std::string m = extract_xml_attr(xml_, "<SignatureMethod", "Algorithm");
-        *signatureMethod = opc_co_dup_u8(m);
-        return *signatureMethod ? S_OK : E_OUTOFMEMORY;
+        WCHAR *s = opc_co_dup_u8(m);
+        if (!s) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(signatureMethod, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        return S_OK;
     }
 
     HRESULT WINAPI GetCanonicalizationMethod(DWORD *canonicalizationMethod) override
@@ -2957,8 +2985,10 @@ public:
     {
         if (!probe_out(signingTime)) return E_POINTER;
         std::string t = extract_xml_elem_text(xml_, "Value");
-        *signingTime = opc_co_dup_u8(t);
-        return *signingTime ? S_OK : E_OUTOFMEMORY;
+        WCHAR *s = opc_co_dup_u8(t);
+        if (!s) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(signingTime, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        return S_OK;
     }
 
     HRESULT WINAPI GetTimeFormat(DWORD *timeFormat) override
@@ -3333,8 +3363,8 @@ class OpcDigitalSignatureManagerObj final : public tt::Com<OpcDigitalSignatureMa
             if (hr < 0 || !combined) return hr;
             hold_safe(out_ref, combined);
         }
+        if (!tt_probe_poke_copy(out, &combined, sizeof combined)) return E_POINTER;
         out_ref.give(combined);
-        *out = combined;
         return S_OK;
     }
 

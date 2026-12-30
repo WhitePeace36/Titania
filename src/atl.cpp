@@ -1283,9 +1283,16 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 host->pin();
             }
         }
-        tt::IUnknown *p = host ? host->ptr : nullptr;
-        if (p) p->AddRef();
-        if (host) host->release();
+        if (!host) return 0;
+        tt::CallRefs refs;
+        tt::IUnknown *p = nullptr;
+        {
+            tt::ComBoxPin<tt::IUnknown> host_pin(host);
+            p = host->ptr;
+            if (!tt::com_addref_safe(p)) p = nullptr;
+            else refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+        }
+        if (p) refs.give(p);
         return (LRESULT)p;
     }
     if (wm_ctrl && msg == wm_ctrl) {
@@ -1299,11 +1306,15 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
         }
         if (!ctrl) return 0;
-        tt::UnwindUndo ctrl_u(ctrl, release_ax_node);
-        tt::IUnknown *p = ctrl->ptr;
-        if (!tt::com_addref_safe(p)) p = nullptr;
-        ctrl_u.end();
-        ctrl->release();
+        tt::CallRefs refs;
+        tt::IUnknown *p = nullptr;
+        {
+            tt::ComBoxPin<tt::IUnknown> ctrl_pin(ctrl);
+            p = ctrl->ptr;
+            if (!tt::com_addref_safe(p)) p = nullptr;
+            else refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+        }
+        if (p) refs.give(p);
         return (LRESULT)p;
     }
     if (msg == 0x0082 /* WM_NCDESTROY */) {
