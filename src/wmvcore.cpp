@@ -2277,8 +2277,10 @@ public:
         const GUID *p = tt_refiid_ptr(type);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         GUID g{}; memcpy(&g, p, sizeof g);
-        *c = new (std::nothrow) StreamConfig(g);
-        return *c ? S_OK : E_OUTOFMEMORY;
+        auto *obj = new (std::nothrow) StreamConfig(g);
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_poke(c, static_cast<IWMStreamConfig_ *>(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT get_mutex_count(DWORD *n) { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG; DWORD c = 0; { tt::ScopedLock l(plock_); c = (DWORD)mutexes_.size(); } *n = c; return S_OK; }
     HRESULT get_mutex(DWORD i, tt::IUnknown **me)
@@ -2320,8 +2322,10 @@ public:
     HRESULT create_new_mutex(tt::IUnknown **me)
     {
         if (!me || !tt_mem_writable(me, sizeof(*me))) return E_POINTER;
-        *me = new (std::nothrow) MutualExclusionObj;
-        return *me ? S_OK : E_OUTOFMEMORY;
+        auto *obj = new (std::nothrow) MutualExclusionObj;
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_poke(me, static_cast<tt::IUnknown *>(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT get_profile_id(GUID *id) { if (!id || !tt_mem_writable(id, sizeof(*id))) return E_INVALIDARG; *id = tt::locked_copy(plock_, id_); return S_OK; }
     HRESULT get_storage_format(int *f) { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_INVALIDARG; *f = tt::locked_copy(plock_, storage_fmt_); return S_OK; }
@@ -2366,8 +2370,10 @@ public:
     HRESULT create_new_bw(tt::IUnknown **bs)
     {
         if (!bs || !tt_mem_writable(bs, sizeof(*bs))) return E_POINTER;
-        *bs = new (std::nothrow) BandwidthSharingObj;
-        return *bs ? S_OK : E_OUTOFMEMORY;
+        auto *obj = new (std::nothrow) BandwidthSharingObj;
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_poke(bs, static_cast<tt::IUnknown *>(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT get_prio(tt::IUnknown **sp)
     {
@@ -2406,8 +2412,10 @@ public:
     HRESULT create_new_prio(tt::IUnknown **sp)
     {
         if (!sp || !tt_mem_writable(sp, sizeof(*sp))) return E_POINTER;
-        *sp = new (std::nothrow) StreamPrioObj;
-        return *sp ? S_OK : E_OUTOFMEMORY;
+        auto *obj = new (std::nothrow) StreamPrioObj;
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_poke(sp, static_cast<tt::IUnknown *>(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT get_expected_packets(QWORD ms_dur, QWORD *n)
     {
@@ -4188,6 +4196,7 @@ struct AsyncState {
     bool opening = false;                    /* Open is in progress */
     bool thread = false;                     /* a delivery thread runs for this open */
     bool closing = false;                    /* Close was called; the thread is ending */
+    bool close_pending = false;              /* OOM fallback when OP_CLOSE cannot be queued */
     bool running = false, paused = false, eof = false;
     double clock_base = 0, paused_at = 0;    /* the real clock (seconds) at the start position */
     LONGLONG start_pos = 0;
@@ -4248,7 +4257,6 @@ struct AsyncState {
         pending = RawSample();
         if (smp) tt::com_release_safe(smp);
     }
-    void post(const Op &op) { tt::ScopedLock l(lock); ops.push_back(op); pthread_cond_broadcast(&cond); }
 
     static HRESULT alloc(void *p, const OutFmt &f, const RawSample &, DWORD size, INSSBuffer_ **out)
     {
@@ -4366,6 +4374,10 @@ struct AsyncState {
                 if (!ops.empty()) {
                     op = ops.front();
                     ops.pop_front();
+                    act = ACT_OP;
+                } else if (close_pending) {
+                    close_pending = false;
+                    op = { OP_CLOSE };
                     act = ACT_OP;
                 } else if (running && !paused && !eof) {
                     if (!pending.smp) {
@@ -4552,6 +4564,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
             else if (t <= (QWORD)INT64_MAX - 9999) t = ((t + 9999) / 10000) * 10000;
             Op op{ OP_DELIVER };
             op.pos = (LONGLONG)t;
+            if (!tt::try_deque_push_ok(s_->ops)) return E_OUTOFMEMORY;
             s_->ops.push_back(op);
             pthread_cond_broadcast(&s_->cond);
             return S_OK;
@@ -4731,6 +4744,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         {
             tt::ScopedLock l(s_->lock);
             if (!s_->thread || s_->closing) return NS_E_INVALID_REQUEST;
+            if (!tt::try_deque_push_ok(s_->ops)) return E_OUTOFMEMORY;
             s_->ops.push_back({ OP_STOP });
             pthread_cond_broadcast(&s_->cond);
             return S_OK;
@@ -4925,23 +4939,40 @@ public:
         { tt::AppCall app; cb->AddRef(); }
         refs.hold(cb, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallback_ *>(p)); });
         tt::UnwindUndo fail_host((void *)nullptr, open_fail_host, /*at_end=*/true);
+        bool op_ok = false;
         {
             tt::ScopedLock l(st_->lock);
+            op_ok = tt::try_deque_push_ok(st_->ops);
+            if (op_ok) {
+                guest_guard.end();
+                fail_host.held(st_);
+                host_guard.end();
+                refs.give(cb);
+                if (cba) refs.give(cba);
+                st_->cb = cb; st_->cba = cba; st_->open_ctx = ctx; st_->ctx = nullptr;
+                st_->open_url = std::move(saved_url);
+                st_->open_path = std::move(saved_path);
+                st_->running = st_->paused = st_->eof = st_->close_pending = false;
+                st_->user_time = -1; st_->ontime_due = false;
+                st_->ops.clear();
+                st_->ops.push_back({ OP_OPENED });
+                st_->thread = true;
+                st_->opening = false;
+                pthread_cond_broadcast(&st_->cond);
+            }
+        }
+        if (!op_ok) {
+            if (cba) refs.undo(cba);
+            if (cb) refs.undo(cb);
+            auto do_close = [&]() { tt::UnwindLock c(st_->core.lock); if (st_->core.is_open()) st_->core.close(); };
+            if (!st_->io_worker.call(do_close)) do_close();
             guest_guard.end();
-            fail_host.held(st_);
+            st_->io_worker.stop();
+            tt::ScopedLock l(st_->lock);
             host_guard.end();
-            refs.give(cb);
-            if (cba) refs.give(cba);
-            st_->cb = cb; st_->cba = cba; st_->open_ctx = ctx; st_->ctx = nullptr;
-            st_->open_url = std::move(saved_url);
-            st_->open_path = std::move(saved_path);
-            st_->running = st_->paused = st_->eof = false;
-            st_->user_time = -1; st_->ontime_due = false;
-            st_->ops.clear();
-            st_->ops.push_back({ OP_OPENED });
-            st_->thread = true;
             st_->opening = false;
             pthread_cond_broadcast(&st_->cond);
+            return E_OUTOFMEMORY;
         }
         bool started = false;
         {
@@ -4984,6 +5015,7 @@ public:
         if (!st_->thread || st_->closing) return NS_E_INVALID_REQUEST;
         Op op{ OP_START };
         op.pos = (LONGLONG)t; op.dur = (LONGLONG)dur; op.rate = rate; op.ctx = ctx;
+        if (!tt::try_deque_push_ok(st_->ops)) return E_OUTOFMEMORY;
         st_->ops.push_back(op);
         pthread_cond_broadcast(&st_->cond);
         return S_OK;
@@ -4999,7 +5031,8 @@ public:
             again = st->closing || !st->thread;
             if (st->thread && !again) {
                 st->closing = true;
-                st->ops.push_back({ OP_CLOSE });
+                if (tt::try_deque_push_ok(st->ops)) st->ops.push_back({ OP_CLOSE });
+                else st->close_pending = true;
                 pthread_cond_broadcast(&st->cond);
             }
             if (AsyncState::tl_state != st) while (st->thread && !tt_process_only_exiter()) tt_cond_wait_look(&st->cond, &st->lock);
@@ -5046,6 +5079,7 @@ public:
     {
         tt::ScopedLock l(st_->lock);
         if (!st_->thread || st_->closing) return E_UNEXPECTED_;
+        if (!tt::try_deque_push_ok(st_->ops)) return E_OUTOFMEMORY;
         st_->ops.push_back({ t });
         pthread_cond_broadcast(&st_->cond);
         return S_OK;

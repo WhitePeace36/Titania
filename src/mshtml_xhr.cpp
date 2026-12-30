@@ -351,6 +351,13 @@ struct MshtmlPostedMsg {
     std::u16string data;
     std::u16string origin;
     tt::ComBox<IDispatch> source;
+    static void drop(void *p)
+    {
+        auto *m = static_cast<MshtmlPostedMsg *>(p);
+        if (!m || tt_unwind_ending) return;
+        tt::ComBox<IDispatch> src(std::move(m->source));
+        delete m;
+    }
 };
 
 struct MshtmlPostedTask {
@@ -509,7 +516,7 @@ static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             else if (m.message == WM_MSHTML_XDR_DONE)
                 release_xdr_obj(reinterpret_cast<HtmlXdrObj *>(m.lParam));
             else if (m.message == WM_MSHTML_POST_MSG)
-                delete reinterpret_cast<MshtmlPostedMsg *>(m.lParam);
+                MshtmlPostedMsg::drop(reinterpret_cast<MshtmlPostedMsg *>(m.lParam));
             else if (m.message == WM_MSHTML_TASK) {
                 auto *t = reinterpret_cast<MshtmlPostedTask *>(m.lParam);
                 if (t->cancel) t->cancel(t->ctx);
@@ -536,7 +543,7 @@ static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_MSHTML_DOC_READY && lp) {
         if (auto *host = acquire_live_doc_host((uintptr_t)lp)) {
-            tt::UnwindUndo h_u(host, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
+            tt::UnwindUndo h_u(host, [](void *p) { if (p && !tt_unwind_ending) static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
             host->host_fire_readystate_notify();
             h_u.end();
             host->host_release_inner();
@@ -545,7 +552,7 @@ static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_MSHTML_UPDATE_UI && lp) {
         if (auto *host = acquire_live_doc_host((uintptr_t)lp)) {
-            tt::UnwindUndo h_u(host, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
+            tt::UnwindUndo h_u(host, [](void *p) { if (p && !tt_unwind_ending) static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
             host->host_fire_update_ui(wp);
             h_u.end();
             host->host_release_inner();
@@ -713,15 +720,15 @@ static void deliver_mshtml_timer(HWND hwnd, LONG id)
 static void deliver_mshtml_post_msg(MshtmlPostedMsg *m)
 {
     if (!m) return;
-    tt::UnwindUndo m_u(m, [](void *p) { delete static_cast<MshtmlPostedMsg *>(p); });
+    tt::UnwindUndo m_u(m, MshtmlPostedMsg::drop);
     if (auto *host = acquire_live_doc_host(m->doc_token)) {
-        tt::UnwindUndo h_u(host, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
+        tt::UnwindUndo h_u(host, [](void *p) { if (p && !tt_unwind_ending) static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
         host->host_dispatch_window_message(m->data, m->origin, m->source.get());
         h_u.end();
         host->host_release_inner();
     }
     m_u.end();
-    delete m;
+    MshtmlPostedMsg::drop(m);
 }
 
 HRESULT tt_mshtml_window_set_timer(uintptr_t doc_token, IDispatch *cb, LONG msec, bool is_interval, LONG *out_id)
@@ -839,7 +846,7 @@ void tt_mshtml_window_post_message(uintptr_t doc_token, const std::u16string &da
     m->origin = origin;
     if (source_win && tt_probe_com_slots(source_win, {6}))
         m->source = tt::ComBox<IDispatch>::retain(source_win);
-    if (!tt_post_native(w, WM_MSHTML_POST_MSG, 0, (LPARAM)m)) delete m;
+    if (!tt_post_native(w, WM_MSHTML_POST_MSG, 0, (LPARAM)m)) MshtmlPostedMsg::drop(m);
 }
 
 void tt_mshtml_post_task(void (*fn)(void *), void *ctx, void (*cancel)(void *))
@@ -868,6 +875,13 @@ void tt_mshtml_window_post_storage(uintptr_t doc_token, bool is_local,
         bool has_key, has_old, has_new;
         std::u16string key, old_val, new_val, url;
         tt::ComBox<IDispatch> area;
+        static void drop(void *q)
+        {
+            auto *s = static_cast<StorageJob *>(q);
+            if (!s || tt_unwind_ending) return;
+            tt::ComBox<IDispatch> a(std::move(s->area));
+            delete s;
+        }
     };
     auto *j = new (std::nothrow) StorageJob();
     if (!j) return;
@@ -882,9 +896,9 @@ void tt_mshtml_window_post_storage(uintptr_t doc_token, bool is_local,
     tt_mshtml_post_task([](void *p) {
         auto *s = static_cast<StorageJob *>(p);
         if (!s) return;
-        tt::UnwindUndo s_u(s, [](void *q) { delete static_cast<StorageJob *>(q); });
+        tt::UnwindUndo s_u(s, StorageJob::drop);
         if (auto *h = acquire_live_doc_host(s->tok)) {
-            tt::UnwindUndo h_u(h, [](void *q) { static_cast<IMshtmlDocumentHost *>(q)->host_release_inner(); });
+            tt::UnwindUndo h_u(h, [](void *q) { if (q && !tt_unwind_ending) static_cast<IMshtmlDocumentHost *>(q)->host_release_inner(); });
             h->host_dispatch_storage_event(s->is_local, s->has_key, s->key,
                                            s->has_old, s->old_val, s->has_new, s->new_val,
                                            s->url, s->area.get());
@@ -892,8 +906,8 @@ void tt_mshtml_window_post_storage(uintptr_t doc_token, bool is_local,
             h->host_release_inner();
         }
         s_u.end();
-        delete s;
-    }, j, [](void *p) { delete static_cast<StorageJob *>(p); });
+        StorageJob::drop(s);
+    }, j, StorageJob::drop);
 }
 
 struct AsyncFetchDelivery {
@@ -1234,7 +1248,7 @@ static void invoke_mshtml_event_handler(IDispatch *handler, IDispatch *self_disp
     { tt::AppCall ac; qhr = handler->QueryInterface(g_dex, &dispex_raw); }
     if (qhr >= 0 && dispex_raw && tt_probe_com_slots(dispex_raw, {8})) {
         auto *dispex = static_cast<IDispatchEx_x *>(dispex_raw);
-        tt::UnwindUndo dispex_u(dispex, [](void *p) { tt::com_release_safe(static_cast<IDispatchEx_x *>(p)); });
+        tt::UnwindUndo dispex_u(dispex, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<IDispatchEx_x *>(p)); });
         VARIANT vthis;
         tt_VariantInit(&vthis);
         vthis.vt = VT_DISPATCH;
@@ -1626,7 +1640,7 @@ public:
 
     void on_async_msg(WPARAM wp)
     {
-        tt::UnwindUndo self_u(this, [](void *p) { static_cast<HtmlXhrObj *>(p)->Release(); });
+        tt::UnwindUndo self_u(this, [](void *p) { if (p && !tt_unwind_ending) static_cast<HtmlXhrObj *>(p)->Release(); });
         if (wp == 1) {
             self_u.end();
             Release();
@@ -1840,7 +1854,7 @@ public:
         *p = nullptr;
         std::unique_ptr<tt::TryBuf> snap(new (std::nothrow) tt::TryBuf());
         if (!snap) return E_OUTOFMEMORY;
-        tt::UnwindUndo snap_u(snap.get(), [](void *x) { delete static_cast<tt::TryBuf *>(x); });
+        tt::UnwindUndo snap_u(snap.get(), [](void *x) { if (x && !tt_unwind_ending) delete static_cast<tt::TryBuf *>(x); });
         {
             tt::ScopedLock l(mu_);
             if (ready_state_ < 4) return S_OK;
@@ -1857,7 +1871,7 @@ public:
         GUID iid_xml = IID_IXMLDOMDocument_x;
         { tt::AppCall ac; hr = cci(&clsid_dom, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &iid_xml, (void **)&xml_disp); }
         if (hr < 0 || !xml_disp) return hr < 0 ? hr : E_FAIL;
-        tt::UnwindUndo xml_u(xml_disp, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
+        tt::UnwindUndo xml_u(xml_disp, [](void *x) { if (x && !tt_unwind_ending) tt::com_release_safe(static_cast<IDispatch *>(x)); });
         if (!tt_probe_com_slots(xml_disp, {5, 6})) {
             xml_u.end();
             tt::com_release_safe(xml_disp);
@@ -1870,7 +1884,7 @@ public:
         GUID iid_os = IID_IObjectSafety_x;
         { tt::AppCall ac; sqhr = xml_disp->QueryInterface(iid_os, (void **)&safety); }
         if (sqhr >= 0 && safety) {
-            tt::UnwindUndo saf_u(safety, [](void *x) { tt::com_release_safe(static_cast<IObjectSafety_x *>(x)); });
+            tt::UnwindUndo saf_u(safety, [](void *x) { if (x && !tt_unwind_ending) tt::com_release_safe(static_cast<IObjectSafety_x *>(x)); });
             if (tt_probe_com_slots(safety, {4})) {
                 constexpr DWORD kAllSafe = 0x0bu; /* UNTRUSTED_CALLER | UNTRUSTED_DATA | USES_SECURITY_MANAGER */
                 GUID iid_disp = IID_IDispatch_x;
@@ -1891,7 +1905,7 @@ public:
             return E_OUTOFMEMORY;
         }
         if (xml_bstr) {
-            tt::UnwindUndo bstr_u(xml_bstr, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
+            tt::UnwindUndo bstr_u(xml_bstr, [](void *x) { if (x && !tt_unwind_ending) tt_SysFreeString(static_cast<BSTR>(x)); });
             struct LoadXmlStage {
                 GUID null_g;
                 WCHAR name[8];
@@ -1908,7 +1922,7 @@ public:
             static constexpr WCHAR kLoadXml[8] = { 'l','o','a','d','X','M','L', 0 };
             memcpy(stage->name, kLoadXml, sizeof(kLoadXml));
             stage->nm = stage->name;
-            tt::UnwindUndo stage_u(stage, [](void *x) { tt_heap_free(x); });
+            tt::UnwindUndo stage_u(stage, [](void *x) { if (x && !tt_unwind_ending) tt_heap_free(x); });
             DISPID did = -1;
             HRESULT ghr = DISP_E_UNKNOWNNAME;
             { tt::AppCall ac; ghr = xml_disp->GetIDsOfNames(stage->null_g, &stage->nm, 1, 0, &did); }
@@ -2109,7 +2123,7 @@ public:
 
         auto *body_data = new (std::nothrow) tt::TryBuf();
         if (!body_data) return E_OUTOFMEMORY;
-        tt::UnwindUndo body_u(body_data, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+        tt::UnwindUndo body_u(body_data, [](void *p) { if (p && !tt_unwind_ending) delete static_cast<tt::TryBuf *>(p); });
         bool body_is_text = false;
         HRESULT bhr = extract_body_bytes(varBody, *body_data, &body_is_text);
         if (bhr < 0) { body_u.end(); delete body_data; return bhr; }
@@ -2247,6 +2261,7 @@ public:
             return E_OUTOFMEMORY;
         }
         tt::UnwindUndo send_undo(sg, [](void *p) {
+            if (!p || tt_unwind_ending) return;
             auto *s = static_cast<SyncSendGuard *>(p);
             {
                 tt::ScopedLock l(s->self->mu_);
@@ -2851,7 +2866,7 @@ public:
         tt::SelfPin<HtmlXdrObj> pin(this);
         auto *body_data = new (std::nothrow) tt::TryBuf();
         if (!body_data) return E_OUTOFMEMORY;
-        tt::UnwindUndo body_u(body_data, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+        tt::UnwindUndo body_u(body_data, [](void *p) { if (p && !tt_unwind_ending) delete static_cast<tt::TryBuf *>(p); });
         bool body_is_text = false;
         HRESULT bhr = extract_body_bytes(varBody, *body_data, &body_is_text);
         if (bhr < 0) { body_u.end(); delete body_data; return bhr; }

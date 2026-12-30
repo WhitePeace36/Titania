@@ -5342,13 +5342,14 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     HRESULT WINAPI CreateFontCollectionFromFontSet(IDWriteFontSet *fontset, DWRITE_FONT_FAMILY_MODEL_ family_model, IDWriteFontCollection2 **collection) override
     {
         if (!collection) return E_INVALIDARG;
-        *collection = NULL;
+        if (!tt_poke(collection, (IDWriteFontCollection2 *)nullptr)) return E_POINTER;
         if (!fontset || (family_model != DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC_ && family_model != DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE_))
             return E_INVALIDARG;
         IDWriteFontCollection1 *c1 = NULL;
         HRESULT hr = dwrite_create_collection_from_font_set(fontset, &c1, family_model);
         if (FAILED(hr) || !c1) return hr ? hr : E_FAIL;
-        *collection = static_cast<Collection *>(c1);
+        IDWriteFontCollection2 *c2 = static_cast<Collection *>(c1);
+        if (!tt_poke(collection, c2)) { c2->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI CreateFontSetBuilder(IDWriteFontSetBuilder2 **builder) override { return dwrite_create_font_set_builder2(builder, this); }
@@ -5609,7 +5610,7 @@ std::vector<DWriteFontDesc> dwrite_system_font_descs(void)
 HRESULT dwrite_create_collection_from_descs(std::vector<DWriteFontDesc> descs, IDWriteFontSet *source_set, IDWriteFontCollection1 **out, DWRITE_FONT_FAMILY_MODEL_ model)
 {
     if (!out) return E_INVALIDARG;
-    *out = NULL;
+    if (!tt_poke(out, (IDWriteFontCollection1 *)nullptr)) return E_POINTER;
     auto *hdescs = new (std::nothrow) std::vector<DWriteFontDesc>(std::move(descs));
     if (!hdescs) return E_OUTOFMEMORY;
     tt::UnwindUndo hdescs_undo(hdescs, [](void *p) { delete static_cast<std::vector<DWriteFontDesc> *>(p); });
@@ -5652,7 +5653,8 @@ HRESULT dwrite_create_collection_from_descs(std::vector<DWriteFontDesc> descs, I
             c->fontset.store(source_set, std::memory_order_release);
         c_undo.end();
     }
-    *out = c;
+    IDWriteFontCollection1 *res = c;
+    if (!tt_poke(out, res)) { c->Release(); return E_POINTER; }
     return S_OK;
 }
 

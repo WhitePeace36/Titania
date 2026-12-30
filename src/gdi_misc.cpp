@@ -221,6 +221,16 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     view.top = nullptr;
     return (int)lines;
 }
+static inline __attribute__((always_inline)) bool misc_dc_id_scale(const gdi_dc *dc)
+{
+    const gdi_dcstate &s = dc->s;
+    return !(s.layout & 1u) &&
+           (!s.wnd_ext.cx || s.wnd_ext.cx == s.vp_ext.cx) &&
+           (!s.wnd_ext.cy || s.wnd_ext.cy == s.vp_ext.cy) &&
+           s.world.m11 == 1.0 && s.world.m22 == 1.0 &&
+           s.world.m12 == 0.0 && s.world.m21 == 0.0 &&
+           s.world.dx == 0.0 && s.world.dy == 0.0;
+}
 static COLORREF get_pixel_core(gdi_dc *dc, int x, int y)
 {
     if (!dc || !dc->surface || dc->surface == default_bitmap || dc->print) return 0xFFFFFFFF;
@@ -237,7 +247,7 @@ static COLORREF get_pixel_core(gdi_dc *dc, int x, int y)
     uint32_t v = 0;
     return bitmap_to32(dc->surface, px, py, 1, 1, &v, 1) ? gdi_colorref(v) : 0xFFFFFFFF;
 }
-static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
+static WINAPI __attribute__((noinline, cold)) COLORREF get_pixel_slow(HDC h, int x, int y)
 {
     {
         gdi_shared_guard_ms sg;
@@ -269,6 +279,54 @@ static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     return get_pixel_core(dc, x, y);
 }
+static WINAPI TT_NOSP COLORREF tt_GetPixel(HDC h, int x, int y)
+{
+    {
+        gdi_shared_guard_ms sg;
+        if (__builtin_expect(static_cast<bool>(sg), 1)) {
+            uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFu;
+            if (!i) return 0xFFFFFFFF;
+            const gdi_slot &sl = gdi_slots[i];
+            uint32_t meta = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE);
+            if ((meta >> 16) != (v >> 16) || !gdi_type_matches(G_DC, (int)(meta & 0xFFu))) return 0xFFFFFFFF;
+            gdi_obj *o = __atomic_load_n(&sl.obj, __ATOMIC_ACQUIRE);
+            if (!o) return 0xFFFFFFFF;
+            if ((int)(meta & 0xFFu) == G_MEMDC && gdi_obj_fast_trylock(o)) {
+                bool valid = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE) == meta &&
+                             __atomic_load_n(&sl.obj, __ATOMIC_RELAXED) == o;
+                if (!valid) { gdi_obj_fast_unlock(o); return 0xFFFFFFFF; }
+                gdi_dc *dc = static_cast<gdi_dc *>(o);
+                gdi_bitmap *b = dc->surface;
+                if (!b || b == default_bitmap || dc->print) { gdi_obj_fast_unlock(o); return 0xFFFFFFFF; }
+                if (__builtin_expect(b->argb() && b->top && !dc->visrgn && !dc->s.meta &&
+                                     (!dc->s.clip || !dc->s.clip->r.data) && misc_dc_id_scale(dc), 1)) {
+                    int64_t lx = (int64_t)x - dc->s.wnd_org.x + dc->s.vp_org.x;
+                    int64_t ly = (int64_t)y - dc->s.wnd_org.y + dc->s.vp_org.y;
+                    COLORREF res = 0xFFFFFFFF;
+                    if (lx >= dc->vis.left && ly >= dc->vis.top && lx < dc->vis.right && ly < dc->vis.bottom) {
+                        bool clip_ok = true;
+                        if (dc->s.clip) {
+                            const pixman_box32_t &ce = dc->s.clip->r.extents;
+                            clip_ok = ce.x1 < ce.x2 && ce.y1 < ce.y2 &&
+                                      lx >= ce.x1 && lx < ce.x2 && ly >= ce.y1 && ly < ce.y2;
+                        }
+                        if (clip_ok) {
+                            int64_t px = lx + dc->origin.x, py = ly + dc->origin.y;
+                            if (px >= 0 && py >= 0 && px < b->w && py < b->h) {
+                                uint32_t pv = ((const uint32_t *)(b->top + (ptrdiff_t)py * b->pitch))[px];
+                                res = ((pv >> 16) & 0xFFu) | (pv & 0xFF00u) | ((pv & 0xFFu) << 16);
+                            }
+                        }
+                    }
+                    gdi_obj_fast_unlock(o);
+                    return res;
+                }
+                gdi_obj_fast_unlock(o);
+            }
+        }
+    }
+    return get_pixel_slow(h, x, y);
+}
 /* Round-trip a 32-bit pixel through a surface's pixel format (masks/bit-depth/palette) */
 static uint32_t surface_quantize_color(const gdi_bitmap *b, uint32_t px)
 {
@@ -287,40 +345,8 @@ static uint32_t surface_quantize_color(const gdi_bitmap *b, uint32_t px)
     tmp.top = nullptr; tmp.mem = nullptr;
     return out;
 }
-static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
+static WINAPI __attribute__((noinline, cold)) COLORREF set_pixel_slow(HDC h, int x, int y, COLORREF c)
 {
-    /* Fast path for unclipped/single-rect ARGB G_MEMDC under shared GDI lock + per-DC fast_mu
-     * (skips exclusive 64-stripe gdi_lock and per-pixel pixman_region32 init/fini). */
-    {
-        memdc_shared_lock ml(h);
-        if (gdi_dc *dc = ml.dc) {
-            gdi_bitmap *b = dc->surface;
-            if (!b || b == default_bitmap) return 0xFFFFFFFF;
-            if (__builtin_expect(!dc->track_bounds && !dc->visrgn && !dc->s.meta &&
-                                 (!dc->s.clip || !dc->s.clip->r.data) &&
-                                 b->top && b->w > 0 && b->h > 0 && b->argb(), 1)) {
-                double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
-                int64_t px = (int64_t)rnd(dx) + dc->origin.x, py = (int64_t)rnd(dy) + dc->origin.y;
-                int64_t x0 = std::max<int64_t>(0, (int64_t)dc->origin.x + dc->vis.left);
-                int64_t y0 = std::max<int64_t>(0, (int64_t)dc->origin.y + dc->vis.top);
-                int64_t x1 = std::min<int64_t>(b->w, (int64_t)dc->origin.x + dc->vis.right);
-                int64_t y1 = std::min<int64_t>(b->h, (int64_t)dc->origin.y + dc->vis.bottom);
-                if (dc->s.clip) {
-                    if (!pixman_region32_not_empty(&dc->s.clip->r)) return 0xFFFFFFFF;
-                    const pixman_box32_t &ce = dc->s.clip->r.extents;
-                    x0 = std::max<int64_t>(x0, (int64_t)dc->origin.x + ce.x1);
-                    y0 = std::max<int64_t>(y0, (int64_t)dc->origin.y + ce.y1);
-                    x1 = std::min<int64_t>(x1, (int64_t)dc->origin.x + ce.x2);
-                    y1 = std::min<int64_t>(y1, (int64_t)dc->origin.y + ce.y2);
-                }
-                if (px < x0 || py < y0 || px >= x1 || py >= y1) return 0xFFFFFFFF;
-                uint32_t col = gdi_dc_pixel(dc, c, false);
-                uint32_t *dst = (uint32_t *)(b->top + (ptrdiff_t)py * b->pitch) + px;
-                *dst = dc->s.rop2 == 13 ? col : gdi_rop2(dc->s.rop2, col, *dst);
-                return gdi_colorref(col);
-            }
-        }
-    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0xFFFFFFFF; }
     if (dc->mf) {
@@ -346,6 +372,44 @@ static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
     if (p.rop2 != 13) return gdi_colorref(surface_quantize_color(dc->surface, p.color));
     uint32_t got = 0; bitmap_to32(dc->surface, px, py, 1, 1, &got, 1);
     return gdi_colorref(got);
+}
+static WINAPI TT_NOSP COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
+{
+    /* Fast path for unclipped/single-rect ARGB G_MEMDC under shared GDI lock + per-DC fast_mu
+     * (skips exclusive 64-stripe gdi_lock, pixman_region32 init/fini, and BB0 XMM6-15 spills). */
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            gdi_bitmap *b = dc->surface;
+            if (!b || b == default_bitmap) return 0xFFFFFFFF;
+            uint32_t c_hi = c >> 24;
+            if (__builtin_expect(!dc->track_bounds && !dc->visrgn && !dc->s.meta &&
+                                 (!dc->s.clip || !dc->s.clip->r.data) &&
+                                 b->top && b->w > 0 && b->h > 0 && b->argb() &&
+                                 (c_hi == 0x00u || c_hi == 0x02u) && misc_dc_id_scale(dc), 1)) {
+                int64_t px = (int64_t)x - dc->s.wnd_org.x + dc->s.vp_org.x + dc->origin.x;
+                int64_t py = (int64_t)y - dc->s.wnd_org.y + dc->s.vp_org.y + dc->origin.y;
+                int64_t x0 = std::max<int64_t>(0, (int64_t)dc->origin.x + dc->vis.left);
+                int64_t y0 = std::max<int64_t>(0, (int64_t)dc->origin.y + dc->vis.top);
+                int64_t x1 = std::min<int64_t>(b->w, (int64_t)dc->origin.x + dc->vis.right);
+                int64_t y1 = std::min<int64_t>(b->h, (int64_t)dc->origin.y + dc->vis.bottom);
+                if (dc->s.clip) {
+                    const pixman_box32_t &ce = dc->s.clip->r.extents;
+                    if (ce.x1 >= ce.x2 || ce.y1 >= ce.y2) return 0xFFFFFFFF;
+                    x0 = std::max<int64_t>(x0, (int64_t)dc->origin.x + ce.x1);
+                    y0 = std::max<int64_t>(y0, (int64_t)dc->origin.y + ce.y1);
+                    x1 = std::min<int64_t>(x1, (int64_t)dc->origin.x + ce.x2);
+                    y1 = std::min<int64_t>(y1, (int64_t)dc->origin.y + ce.y2);
+                }
+                if (px < x0 || py < y0 || px >= x1 || py >= y1) return 0xFFFFFFFF;
+                uint32_t col = ((c & 0xFFu) << 16) | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
+                uint32_t *dst = (uint32_t *)(b->top + (ptrdiff_t)py * b->pitch) + px;
+                *dst = dc->s.rop2 == 13 ? col : gdi_rop2(dc->s.rop2, col, *dst);
+                return c & 0xFFFFFFu;
+            }
+        }
+    }
+    return set_pixel_slow(h, x, y, c);
 }
 static WINAPI BOOL tt_SetPixelV(HDC h, int x, int y, COLORREF c) { return tt_SetPixel(h, x, y, c) != 0xFFFFFFFF; }
 static WINAPI BOOL tt_ExtFloodFill(HDC h, int x, int y, COLORREF c, UINT type)
@@ -424,7 +488,22 @@ static WINAPI BOOL tt_ExtFloodFill(HDC h, int x, int y, COLORREF c, UINT type)
 static WINAPI BOOL tt_FloodFill(HDC h, int x, int y, COLORREF c) { return tt_ExtFloodFill(h, x, y, c, 0 /* FLOODFILLBORDER */); }
 
 /* ---- colour tables of the DIB section selected into a memory DC */
-WINAPI UINT tt_gdi::tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out)
+static WINAPI __attribute__((noinline, cold)) UINT get_dib_color_table_slow(HDC h, UINT start, UINT n, uint8_t *out)
+{
+    uint32_t table[256];   /* 0x00RRGGBB is an RGBQUAD */
+    UINT c = 0;
+    {
+        gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+        if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+        /* a mono DDB (the default 1x1 one too) has the black and white table (Win11) */
+        if (dc->kind != 0 || !dc->surface || (!dc->surface->dib && dc->surface->bpp != 1) || dc->surface->bpp > 8) return 0;
+        c = start < (UINT)dc->surface->ncolors ? std::min<UINT>(n, (UINT)dc->surface->ncolors - start) : 0;
+        for (UINT i = 0; i < c; i++) table[i] = dc->surface->pal[start + i] & 0xFFFFFF;
+    }
+    if (c && (!tt_mem_writable(out, (size_t)c * 4) || !tt_poke_copy(out, table, (size_t)c * 4))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    return c;
+}
+WINAPI TT_NOSP UINT tt_gdi::tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out)
 {
     if (!n || !out) return 0;
     uint32_t table[256];   /* 0x00RRGGBB is an RGBQUAD */
@@ -447,14 +526,8 @@ WINAPI UINT tt_gdi::tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out)
             }
         }
     }
-    if (__builtin_expect(!resolved, 0)) {
-        gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-        if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-        /* a mono DDB (the default 1x1 one too) has the black and white table (Win11) */
-        if (dc->kind != 0 || !dc->surface || (!dc->surface->dib && dc->surface->bpp != 1) || dc->surface->bpp > 8) return 0;
-        c = start < (UINT)dc->surface->ncolors ? std::min<UINT>(n, (UINT)dc->surface->ncolors - start) : 0;
-        for (UINT i = 0; i < c; i++) table[i] = dc->surface->pal[start + i] & 0xFFFFFF;
-    }
+    if (__builtin_expect(!resolved, 0))
+        return get_dib_color_table_slow(h, start, n, out);
     if (c && (!tt_mem_writable(out, (size_t)c * 4) || !tt_poke_copy(out, table, (size_t)c * 4))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return c;
 }
@@ -506,47 +579,8 @@ static WINAPI UINT tt_SetBoundsRect(HDC h, const RECT *r, UINT flags)
     else if ((flags & 12u) == 8u) { dc->track_bounds = false; dc_fast_publish(dc); }
     return old;
 }
-static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
+static WINAPI __attribute__((noinline, cold)) UINT get_bounds_rect_slow(HDC h, RECT *r, UINT flags)
 {
-    if (r && !tt_mem_writable(r, sizeof *r)) return 0;
-    if (!(flags & 1u /* DCB_RESET */)) {
-        RECT out_rc = {};
-        UINT ret = 0;
-        bool resolved = false;
-        {
-            gdi_shared_guard_ms sg;
-            if (__builtin_expect((bool)sg, 1)) {
-                gdi_dc *dc = static_cast<gdi_dc *>(gdi_get_shared(h, G_DC));
-                if (!dc || dc->type == G_METADC || !r) return 0;
-                if (gdi_obj_fast_trylock(dc)) {
-                    if (gdi_get_shared(h, G_DC) == dc) {
-                        if (!bounds_set(dc->bounds)) {
-                            ret = 1u /* DCB_RESET */;
-                        } else {
-                            RECT d = dc->bounds;
-                            if (dc->kind == 0 && dc->surface) {
-                                d.left = std::max<LONG>(d.left, 0);
-                                d.top = std::max<LONG>(d.top, 0);
-                                d.right = std::min(d.right, (LONG)dc->surface->w);
-                                d.bottom = std::min(d.bottom, (LONG)dc->surface->h);
-                            }
-                            double x0, y0, x1, y1;
-                            gdi_dp_to_lp(dc, d.left, d.top, &x0, &y0);
-                            gdi_dp_to_lp(dc, d.right, d.bottom, &x1, &y1);
-                            out_rc = RECT{ (LONG)rnd(x0), (LONG)rnd(y0), (LONG)rnd(x1), (LONG)rnd(y1) };
-                            ret = 3u /* DCB_SET */;
-                        }
-                        resolved = true;
-                    }
-                    gdi_obj_fast_unlock(dc);
-                }
-            }
-        }
-        if (__builtin_expect(resolved, 1)) {
-            tt_poke_struct(r, out_rc);
-            return ret;
-        }
-    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->type == G_METADC) return 0;
     if (!r) {
@@ -575,6 +609,53 @@ static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
     }
     if (flags & 1u /* DCB_RESET */) dc->bounds = {};
     return ret;
+}
+static WINAPI TT_NOSP UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
+{
+    if (r && !tt_mem_writable(r, sizeof *r)) return 0;
+    if (!(flags & 1u /* DCB_RESET */)) {
+        RECT out_rc = {};
+        UINT ret = 0;
+        bool resolved = false;
+        {
+            gdi_shared_guard_ms sg;
+            if (__builtin_expect((bool)sg, 1)) {
+                gdi_dc *dc = static_cast<gdi_dc *>(gdi_get_shared(h, G_DC));
+                if (!dc || dc->type == G_METADC || !r) return 0;
+                if (gdi_obj_fast_trylock(dc)) {
+                    if (gdi_get_shared(h, G_DC) == dc) {
+                        if (!bounds_set(dc->bounds)) {
+                            ret = 1u /* DCB_RESET */;
+                            resolved = true;
+                        } else if (misc_dc_id_scale(dc)) {
+                            RECT d = dc->bounds;
+                            if (dc->kind == 0 && dc->surface) {
+                                d.left = std::max<LONG>(d.left, 0);
+                                d.top = std::max<LONG>(d.top, 0);
+                                d.right = std::min(d.right, (LONG)dc->surface->w);
+                                d.bottom = std::min(d.bottom, (LONG)dc->surface->h);
+                            }
+                            auto clamp32 = [](int64_t v) -> LONG {
+                                return v < INT32_MIN ? INT32_MIN : v > INT32_MAX ? INT32_MAX : (LONG)v;
+                            };
+                            int64_t dx = (int64_t)dc->s.wnd_org.x - dc->s.vp_org.x;
+                            int64_t dy = (int64_t)dc->s.wnd_org.y - dc->s.vp_org.y;
+                            out_rc = RECT{ clamp32((int64_t)d.left + dx), clamp32((int64_t)d.top + dy),
+                                           clamp32((int64_t)d.right + dx), clamp32((int64_t)d.bottom + dy) };
+                            ret = 3u /* DCB_SET */;
+                            resolved = true;
+                        }
+                    }
+                    gdi_obj_fast_unlock(dc);
+                }
+            }
+        }
+        if (__builtin_expect(resolved, 1)) {
+            tt_poke_struct(r, out_rc);
+            return ret;
+        }
+    }
+    return get_bounds_rect_slow(h, r, flags);
 }
 /* Only an EMF recording keeps the comment; Windows answers TRUE for every other DC, even NULL or made-up ones
  * (oracle matrix). */

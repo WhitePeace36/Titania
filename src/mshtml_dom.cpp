@@ -8339,15 +8339,19 @@ public:
 HRESULT WINAPI DomNode::Elem2Sub::getClientRects(IHTMLRectCollection_d **pRectCol)
 {
     if (!pRectCol || !tt_mem_writable(pRectCol, sizeof(void *))) return E_POINTER;
-    *pRectCol = new (std::nothrow) HtmlRectCollectionObj();
-    return *pRectCol ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) HtmlRectCollectionObj();
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(pRectCol, static_cast<IHTMLRectCollection_d *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 HRESULT WINAPI DomNode::Elem2Sub::getBoundingClientRect(IHTMLRect_d **pRect)
 {
     if (!pRect || !tt_mem_writable(pRect, sizeof(void *))) return E_POINTER;
-    *pRect = new (std::nothrow) HtmlRectObj();
-    return *pRect ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) HtmlRectObj();
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(pRect, static_cast<IHTMLRect_d *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 class DomImplementationObj final : public IHTMLDOMImplementation_d {
@@ -8930,14 +8934,18 @@ public:
     HRESULT WINAPI getClientRects(IHTMLRectCollection_d **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = new (std::nothrow) HtmlRectCollectionObj();
-        return *p ? S_OK : E_OUTOFMEMORY;
+        IHTMLRectCollection_d *obj = new (std::nothrow) HtmlRectCollectionObj();
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(p, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI getBoundingClientRect(IHTMLRect_d **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = new (std::nothrow) HtmlRectObj();
-        return *p ? S_OK : E_OUTOFMEMORY;
+        IHTMLRect_d *obj = new (std::nothrow) HtmlRectObj();
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(p, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -9294,9 +9302,11 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         Snap sn = snapshot_self();
         auto t = sn.sc ? sn.sc->load_tree() : tree_;
-        *out = new (std::nothrow) HtmlTxtRangeObj(t ? t : tree_, sn.sc, sn.s, sn.e, sn.fe);
+        IHTMLTxtRange_d *r = new (std::nothrow) HtmlTxtRangeObj(t ? t : tree_, sn.sc, sn.s, sn.e, sn.fe);
         if (sn.sc) sn.sc->Release();
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!r) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(out, &r, sizeof(r))) { r->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI inRange(IHTMLTxtRange_d *other, VARIANT_BOOL *p) override
     {
@@ -9684,8 +9694,10 @@ public:
 static HRESULT create_txt_range(const std::shared_ptr<DomTree> &tree, DomNode *scope, IHTMLTxtRange_d **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    *out = new (std::nothrow) HtmlTxtRangeObj(tree, scope, false);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *r = new (std::nothrow) HtmlTxtRangeObj(tree, scope, false);
+    if (!r) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IHTMLTxtRange_d *>(r))) { r->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 class HtmlSelectionObj final : public IHTMLSelectionObject_d {
@@ -12941,22 +12953,28 @@ HRESULT tt_mshtml_dom_get_doc_child_nodes(const std::shared_ptr<DomTree> &tree, 
 HRESULT tt_mshtml_dom_get_implementation(const std::shared_ptr<DomTree> &tree, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = new (std::nothrow) DomImplementationObj(tree);
-    return *ppv ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) DomImplementationObj(tree);
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppv, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 HRESULT tt_mshtml_dom_create_range(const std::shared_ptr<DomTree> &tree, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = new (std::nothrow) DomRangeObj(tree);
-    return *ppv ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) DomRangeObj(tree);
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppv, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 HRESULT tt_mshtml_dom_create_selection(const std::shared_ptr<DomTree> &tree, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = new (std::nothrow) HtmlSelectionObj(tree);
-    return *ppv ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) HtmlSelectionObj(tree);
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppv, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 class StaticNodeListObj final : public IHTMLDOMChildrenCollection_d {
@@ -13295,8 +13313,10 @@ public:
         if (!ppRule || !tt_mem_writable(ppRule, sizeof(void *))) return E_POINTER;
         *ppRule = nullptr;
         if (index < 0 || (size_t)index >= rules_.size()) return E_INVALIDARG;
-        *ppRule = new (std::nothrow) HtmlStyleSheetRuleObj(rules_[(size_t)index].first, rules_[(size_t)index].second, ie9_);
-        return *ppRule ? S_OK : E_OUTOFMEMORY;
+        IHTMLStyleSheetRule_d *obj = new (std::nothrow) HtmlStyleSheetRuleObj(rules_[(size_t)index].first, rules_[(size_t)index].second, ie9_);
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(ppRule, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -13618,8 +13638,10 @@ public:
         } else {
             ie9 = tree_ && tt_mshtml_dom_get_document_mode(tree_) >= 9.0f;
         }
-        *p = new (std::nothrow) HtmlStyleSheetRulesColObj(std::move(rules), ie9);
-        return *p ? S_OK : E_OUTOFMEMORY;
+        IHTMLStyleSheetRulesCol_d *obj = new (std::nothrow) HtmlStyleSheetRulesColObj(std::move(rules), ie9);
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(p, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -13891,8 +13913,10 @@ HRESULT tt_mshtml_dom_get_stylesheets(const std::shared_ptr<DomTree> &tree, void
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!tree) return E_INVALIDARG;
-    *ppv = new (std::nothrow) HtmlStyleSheetsColObj(tree);
-    return *ppv ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) HtmlStyleSheetsColObj(tree);
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppv, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 /* ================================================================== Wave 4: Script & ActiveX DOM Integration */

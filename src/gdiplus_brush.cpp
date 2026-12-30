@@ -837,8 +837,18 @@ ARGB gp_adjust_color(const GpAdjust &a, ARGB c)
         if (b >= (a.key_lo & 0xff) && g >= (a.key_lo >> 8 & 0xff) && r >= (a.key_lo >> 16 & 0xff) &&
             b <= (a.key_hi & 0xff) && g <= (a.key_hi >> 8 & 0xff) && r <= (a.key_hi >> 16 & 0xff)) return 0;
     }
-    if (a.remap_on)
-        for (auto &m : a.remap) if (m.first == c) { c = m.second; r = c >> 16 & 0xff; g = c >> 8 & 0xff; b = c & 0xff; al = c >> 24; break; }
+    if (a.remap_on && !a.remap.empty()) {
+        if (a.remap.size() <= 8) {
+            for (const auto &m : a.remap)
+                if (m.first == c) { c = m.second; r = c >> 16 & 0xff; g = c >> 8 & 0xff; b = c & 0xff; al = c >> 24; break; }
+        } else {
+            auto it = std::lower_bound(a.remap.begin(), a.remap.end(), c,
+                [](const std::pair<ARGB, ARGB> &m, ARGB key) { return m.first < key; });
+            if (it != a.remap.end() && it->first == c) {
+                c = it->second; r = c >> 16 & 0xff; g = c >> 8 & 0xff; b = c & 0xff; al = c >> 24;
+            }
+        }
+    }
     if (a.cm_on) {
         const REAL (*m)[5] = a.cm;
         bool gray = r == g && g == b;
@@ -852,8 +862,21 @@ ARGB gp_adjust_color(const GpAdjust &a, ARGB c)
         }
     }
     if (a.gamma_on && a.gamma != 1) {
-        auto gm = [&](UINT v) -> UINT { REAL s = powf(v / 255.f, a.gamma) * 255.f; return !(s > 0.f) ? 0u : s >= 255.f ? 255u : (UINT)lrintf(s); };
-        r = gm(r); g = gm(g); b = gm(b);
+        struct GammaCache {
+            uint32_t bits = 0x3f800000u; /* 1.0f sentinel: excluded by a.gamma != 1 */
+            uint8_t lut[256] = {};
+        };
+        static thread_local GammaCache gc;
+        uint32_t bits = 0;
+        memcpy(&bits, &a.gamma, sizeof(bits));
+        if (__builtin_expect(gc.bits != bits, 0)) {
+            for (UINT v = 0; v < 256; v++) {
+                REAL s = powf(v / 255.f, a.gamma) * 255.f;
+                gc.lut[v] = !(s > 0.f) ? 0u : s >= 255.f ? 255u : (uint8_t)lrintf(s);
+            }
+            gc.bits = bits;
+        }
+        r = gc.lut[r]; g = gc.lut[g]; b = gc.lut[b];
     }
     if (a.thr_on) {
         REAL ts = a.thr * 255.f;
@@ -932,6 +955,13 @@ static WINAPI TT_NOSP GpStatus tt_GdipSetImageAttributesRemapTable(GpImageAttrib
         if (!tt::try_vec_grow(d.remap, n)) return OutOfMemory;
         d.remap.clear();
         for (UINT i = 0; i < n; i++) d.remap.push_back({ map[2 * i], map[2 * i + 1] });
+        if (d.remap.size() > 8) {
+            std::stable_sort(d.remap.begin(), d.remap.end(),
+                [](const std::pair<ARGB, ARGB> &x, const std::pair<ARGB, ARGB> &y) { return x.first < y.first; });
+            d.remap.erase(std::unique(d.remap.begin(), d.remap.end(),
+                [](const std::pair<ARGB, ARGB> &x, const std::pair<ARGB, ARGB> &y) { return x.first == y.first; }),
+                d.remap.end());
+        }
     }
     d.remap_on = on; d.used = true;
     return Ok;

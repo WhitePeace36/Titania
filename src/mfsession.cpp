@@ -377,7 +377,7 @@ public:
         tt::ComBox<tt::IUnknown> next, old;
         if (!tt::ComBox<tt::IUnknown>::retain(obj, next)) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             old.swap(object_);
             object_.swap(next);
         }
@@ -388,7 +388,7 @@ public:
         if (!obj || !tt_mem_writable(obj, sizeof(*obj))) return E_POINTER;
         tt::ComBox<tt::IUnknown> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             snap = object_;
         }
         if (!snap) { *obj = nullptr; return E_FAIL; }
@@ -399,18 +399,18 @@ public:
     {
         if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
         ULONGLONG v;
-        { tt::ScopedLock l(lock_); v = id_; }
+        { tt::CallLock l(&lock_); v = id_; }
         if (!tt_poke_copy(id, &v, sizeof(v))) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI SetTopoNodeID(ULONGLONG id) override { tt::ScopedLock l(lock_); id_ = id; return S_OK; }
+    HRESULT WINAPI SetTopoNodeID(ULONGLONG id) override { tt::CallLock l(&lock_); id_ = id; return S_OK; }
     /* preferred types count as streams, like on Windows (except a tee's single input) */
     HRESULT WINAPI GetInputCount(DWORD *n) override
     {
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         DWORD cnt;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             tt::ScopedLock ll(g_topo_link_lock);
             cnt = (DWORD)std::max(inputs_.size(), type_ == MF_TOPOLOGY_TEE_NODE ? 0 : in_pref_.size());
         }
@@ -422,18 +422,17 @@ public:
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         DWORD cnt;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             tt::ScopedLock ll(g_topo_link_lock);
             cnt = (DWORD)std::max(outputs_.size(), out_pref_.size());
         }
         if (!tt_poke(n, cnt)) return E_POINTER;
         return S_OK;
     }
-    static constexpr DWORD kMaxNodeStreams = 1024;
     HRESULT WINAPI ConnectOutput(DWORD out, IMFTopologyNode_ *down, DWORD in) override
     {
         if (!down) return E_POINTER;
-        if (out >= kMaxNodeStreams || in >= kMaxNodeStreams) return E_INVALIDARG;
+        if (out == UINT32_MAX || in == UINT32_MAX) return E_INVALIDARG;
         Node *d = from(down);
         if (!d) return E_INVALIDARG;
         AutoRel<Node> d_guard{ d };
@@ -445,14 +444,10 @@ public:
         size_t nrel = 0;
         {
             tt::ScopedLock ll(g_topo_link_lock);
-            if (outputs_.size() <= out) {
-                if (!tt::try_vec_grow(outputs_, (size_t)out + 1)) return E_OUTOFMEMORY;
-                outputs_.resize((size_t)out + 1);
-            }
-            if (d->inputs_.size() <= in) {
-                if (!tt::try_vec_grow(d->inputs_, (size_t)in + 1)) return E_OUTOFMEMORY;
-                d->inputs_.resize((size_t)in + 1);
-            }
+            if (outputs_.size() <= out && !tt::try_vec_grow(outputs_, (size_t)out + 1)) return E_OUTOFMEMORY;
+            if (d->inputs_.size() <= in && !tt::try_vec_grow(d->inputs_, (size_t)in + 1)) return E_OUTOFMEMORY;
+            if (outputs_.size() <= out) outputs_.resize((size_t)out + 1);
+            if (d->inputs_.size() <= in) d->inputs_.resize((size_t)in + 1);
             if (outputs_[out].node) {
                 Node *old_d = outputs_[out].node;
                 DWORD old_in = outputs_[out].index;
@@ -486,7 +481,7 @@ public:
         Node *d = nullptr;
         bool had_in = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             tt::ScopedLock ll(g_topo_link_lock);
             size_t n = std::max(outputs_.size(), out_pref_.size());
             if (out >= n) return E_INVALIDARG;   /* past the outputs (Win11 26100); an unconnected one: not found */
@@ -512,7 +507,7 @@ public:
         Node *u = nullptr;
         DWORD uout = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             tt::ScopedLock ll(g_topo_link_lock);
             size_t n = std::max(inputs_.size(), type_ == MF_TOPOLOGY_TEE_NODE ? 0 : in_pref_.size());
             if (in >= n) return E_INVALIDARG;
@@ -532,7 +527,7 @@ public:
         Node *d = nullptr;
         DWORD din = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             tt::ScopedLock ll(g_topo_link_lock);
             size_t n = std::max(outputs_.size(), out_pref_.size());
             if (out >= n) return E_INVALIDARG;
@@ -547,7 +542,7 @@ public:
     }
     HRESULT set_pref(std::vector<tt::ComBox<IMFMediaType_>> &v, DWORD i, IMFMediaType_ *t)
     {
-        if (i >= kMaxNodeStreams) return E_INVALIDARG;
+        if (i == UINT32_MAX) return E_INVALIDARG;
         if (t && !tt_probe_com_iface(t, 3, true)) return E_INVALIDARG;
         tt::CallRefs self_pin;
         grab_ref();
@@ -555,8 +550,11 @@ public:
         tt::ComBox<IMFMediaType_> next, old;
         if (!tt::ComBox<IMFMediaType_>::retain(t, next)) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
-            if (v.size() <= i) v.resize(i + 1);
+            tt::CallLock l(&lock_);
+            if (v.size() <= i) {
+                if (!tt::try_vec_grow(v, (size_t)i + 1)) return E_OUTOFMEMORY;
+                v.resize((size_t)i + 1);
+            }
             old.swap(v[i]);
             v[i].swap(next);
         }
@@ -569,7 +567,7 @@ public:
         tt::ComBox<IMFMediaType_> snap;
         HRESULT hr = E_INVALIDARG;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             tt::ScopedLock ll(g_topo_link_lock);
             if (i < v.size() && v[i]) { snap = v[i]; hr = S_OK; }
             else if (i < v.size() || i < ports.size()) hr = E_FAIL;
@@ -609,7 +607,10 @@ public:
         ULONGLONG nid = 0;
         std::vector<tt::ComBox<IMFMediaType_>> in_snap, out_snap, old_in, old_out;
         {
-            tt::ScopedLock nl(n->lock_);
+            tt::CallLock nl(&n->lock_);
+            if (!tt::try_vec_grow(in_snap, n->in_pref_.size()) ||
+                !tt::try_vec_grow(out_snap, n->out_pref_.size()))
+                return E_OUTOFMEMORY;
             nobj = n->object_;
             nid = n->id_;
             in_snap = n->in_pref_;
@@ -617,7 +618,10 @@ public:
         }
         n->CopyAllItems(this);
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
+            if (in_snap.size() > in_pref_.size() && !tt::try_vec_grow(in_pref_, in_snap.size())) return E_OUTOFMEMORY;
+            if (out_snap.size() > out_pref_.size() && !tt::try_vec_grow(out_pref_, out_snap.size())) return E_OUTOFMEMORY;
+            if (!tt::try_vec_grow(old_in, in_snap.size()) || !tt::try_vec_grow(old_out, out_snap.size())) return E_OUTOFMEMORY;
             old_obj.swap(object_);
             object_.swap(nobj);
             id_ = nid;
@@ -695,7 +699,7 @@ public:
         if (*piid == tt_mf_ifaces::IID_IMFTopologyNodeAttributeEditor) {
             tt_mf_ifaces::TopoExtState *ext = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::CallLock l(&lock_);
                 if (!ext_) ext_ = tt_mf_ifaces::new_topo_ext_state(this, this);
                 ext = ext_;
             }
@@ -707,7 +711,7 @@ public:
     {
         if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
         ULONGLONG v;
-        { tt::ScopedLock l(lock_); v = id_; }
+        { tt::CallLock l(&lock_); v = id_; }
         if (!tt_poke_copy(id, &v, sizeof(v))) return E_POINTER;
         return S_OK;
     }
@@ -717,8 +721,9 @@ public:
         Node *n = Node::from(node);
         if (!n) return E_INVALIDARG;
         AutoRel<Node> n_guard{ n };
-        tt::ScopedLock l(lock_);
+        tt::CallLock l(&lock_);
         for (auto *x : nodes_) if (x == n || x->id_ == n->id_) return E_INVALIDARG;
+        if (!tt::try_vec_grow(nodes_, nodes_.size() + 1)) return E_OUTOFMEMORY;
         n->grab_ref();
         nodes_.push_back(n);
         return S_OK;
@@ -730,7 +735,7 @@ public:
         AutoRel<Node> n_guard{ n };
         Node *drop = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             for (size_t i = 0; i < nodes_.size(); i++)
                 if (nodes_[i] == n) {
                     nodes_.erase(nodes_.begin() + (long)i);
@@ -747,7 +752,7 @@ public:
     {
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         WORD cnt;
-        { tt::ScopedLock l(lock_); cnt = (WORD)nodes_.size(); }
+        { tt::CallLock l(&lock_); cnt = (WORD)nodes_.size(); }
         if (!tt_poke_copy(n, &cnt, sizeof(cnt))) return E_POINTER;
         return S_OK;
     }
@@ -757,7 +762,7 @@ public:
         *node = nullptr;
         Node *n = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             if (i >= nodes_.size()) return MF_E_INVALIDINDEX;
             n = nodes_[i];
             n->grab_ref();
@@ -771,7 +776,7 @@ public:
         tt::BoxVec<Node *> drop_b;
         if (!drop_b.v) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             drop_b.v->swap(nodes_);
         }
         for (auto *n : *drop_b.v) refs.hold(n);
@@ -789,7 +794,7 @@ public:
         std::vector<Edge> edges;
         ULONGLONG tid = 0;
         {
-            tt::ScopedLock tl(t->lock_);
+            tt::CallLock tl(&t->lock_);
             tid = t->id_;
             src_nodes = t->nodes_;
             for (auto *n : src_nodes) n->grab_ref();
@@ -819,7 +824,7 @@ public:
         t->CopyAllItems(this);
         std::vector<Node *> old_nodes;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             old_nodes.swap(nodes_);
             nodes_ = std::move(clones);
             id_ = tid;
@@ -833,7 +838,7 @@ public:
         *node = nullptr;
         Node *n = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             n = by_id(id);
             if (!n) return MF_E_NOT_FOUND;
             n->grab_ref();
@@ -850,7 +855,7 @@ public:
         if (hr < 0 || !col) return hr < 0 ? hr : E_OUTOFMEMORY;
         std::vector<Node *> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             for (auto *n : nodes_) if (n->type_ == type) { n->grab_ref(); snap.push_back(n); }
         }
         for (auto *n : snap) {
@@ -4151,7 +4156,7 @@ public:
         tt::BoxVec<Node *> snap;
         if (!snap.v) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock tl(t->mutex());
+            tt::CallLock tl(&t->mutex());
             if (!t->nodes_.empty() && !tt::try_vec_grow(*snap.v, t->nodes_.size()))
                 return E_OUTOFMEMORY;
             for (auto *x : t->nodes_) {
@@ -5584,7 +5589,9 @@ public:
         if (!snap) return E_OUTOFMEMORY;
         refs.hold(snap, drain_node_snap);
         {
-            tt::ScopedLock tl(t->mutex());
+            tt::CallLock tl(&t->mutex());
+            if (!t->nodes_.empty() && !tt::try_vec_grow(*snap, t->nodes_.size()))
+                return E_OUTOFMEMORY;
             *snap = t->nodes_;
             for (auto *x : *snap) x->grab_ref();
         }

@@ -2225,7 +2225,8 @@ HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteF
 {
     using namespace tt_dwrite_fontset;
     if (!out) return E_INVALIDARG;
-    *out = NULL;
+    IDWriteFontCollection1 *z = nullptr;
+    if (!tt_poke(out, z)) return E_POINTER;
     if (!fontset) return E_INVALIDARG;
     std::vector<DWriteFontDesc> descs;
     if (auto fs = as_font_set(fontset)) {
@@ -2352,6 +2353,10 @@ HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteF
 HRESULT dwrite_create_download_queue(IDWriteFontDownloadQueue **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new (std::nothrow) tt_dwrite_fontset::FontDownloadQueue();
-    return *out ? S_OK : E_OUTOFMEMORY;
+    IDWriteFontDownloadQueue *z = nullptr;
+    if (!tt_poke(out, z)) return E_POINTER;
+    IDWriteFontDownloadQueue *q = new (std::nothrow) tt_dwrite_fontset::FontDownloadQueue();
+    if (!q) return E_OUTOFMEMORY;
+    if (!tt_poke(out, q)) { q->Release(); return E_POINTER; }
+    return S_OK;
 }

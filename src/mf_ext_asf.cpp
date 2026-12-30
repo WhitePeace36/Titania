@@ -403,7 +403,7 @@ public:
         if (!type) return E_POINTER;
         ObjRef<IMFMediaType_> *t = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             t = type_;
             if (t) t->grab();
         }
@@ -424,7 +424,7 @@ public:
         if (!probe_out_ptr((void **)type)) return E_POINTER;
         ObjRef<IMFMediaType_> *t = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             t = type_;
             if (t) t->grab();
         }
@@ -443,7 +443,7 @@ public:
         ObjRef<IMFMediaType_> *next = new (std::nothrow) ObjRef<IMFMediaType_>(copy);
         if (!next) { copy->Release(); return E_OUTOFMEMORY; }
         ObjRef<IMFMediaType_> *old;
-        { tt::ScopedLock l(lock_); old = type_; type_ = next; }
+        { tt::CallLock l(&lock_); old = type_; type_ = next; }
         if (old) old->drop();
         return S_OK;
     }
@@ -451,7 +451,7 @@ public:
     {
         if (!n) return E_POINTER;
         WORD cnt;
-        { tt::ScopedLock l(lock_); cnt = (WORD)exts_.size(); }
+        { tt::CallLock l(&lock_); cnt = (WORD)exts_.size(); }
         *n = cnt;
         return S_OK;
     }
@@ -459,7 +459,7 @@ public:
     {
         PayloadExt e;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             if (i >= exts_.size()) return MF_E_INVALIDINDEX;
             e = exts_[i];
         }
@@ -479,12 +479,12 @@ public:
     {
         if (info_size > 0xFFFF || (info_size && (!info || !tt_mem_readable(info, info_size)))) return E_INVALIDARG;
         PayloadExt e{ id, data_size, std::vector<BYTE>(info, info + info_size) };
-        tt::ScopedLock l(lock_);
+        tt::CallLock l(&lock_);
         if (exts_.size() >= 0xFFFF) return E_INVALIDARG;
         exts_.push_back(std::move(e));
         return S_OK;
     }
-    HRESULT WINAPI RemoveAllPayloadExtensions() override { tt::ScopedLock l(lock_); exts_.clear(); return S_OK; }
+    HRESULT WINAPI RemoveAllPayloadExtensions() override { tt::CallLock l(&lock_); exts_.clear(); return S_OK; }
     HRESULT WINAPI TT_NOSP Clone(IMFASFStreamConfig_ **out) override
     {
         if (!probe_out_ptr((void **)out)) return E_POINTER;
@@ -499,7 +499,7 @@ public:
         if (!c) return nullptr;
         ObjRef<IMFMediaType_> *t = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             c->items_ = items_;
             c->number_ = __atomic_load_n(&number_, __ATOMIC_ACQUIRE);
             c->exts_ = exts_;
@@ -526,7 +526,7 @@ public:
     {
         ObjRef<IMFMediaType_> *t = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             *number = __atomic_load_n(&number_, __ATOMIC_ACQUIRE);
             t = type_;
             if (t) t->grab();
@@ -546,10 +546,10 @@ public:
         ObjRef<IMFMediaType_> *next = t ? new (std::nothrow) ObjRef<IMFMediaType_>(t) : nullptr;
         if (t && !next) { t->Release(); return; }
         ObjRef<IMFMediaType_> *old;
-        { tt::ScopedLock l(lock_); old = type_; type_ = next; }
+        { tt::CallLock l(&lock_); old = type_; type_ = next; }
         if (old) old->drop();
     }
-    void add_ext(PayloadExt e) { tt::ScopedLock l(lock_); exts_.push_back(std::move(e)); }
+    void add_ext(PayloadExt e) { tt::CallLock l(&lock_); exts_.push_back(std::move(e)); }
 };
 
 StreamConfig *acquire_own_stream_config(IMFASFStreamConfig_ *p)
@@ -848,7 +848,7 @@ public:
     {
         if (!n) return E_POINTER;
         DWORD cnt;
-        { tt::ScopedLock l(lock_); cnt = (DWORD)streams_.size(); }
+        { tt::CallLock l(&lock_); cnt = (DWORD)streams_.size(); }
         *n = cnt;
         return S_OK;
     }
@@ -860,7 +860,7 @@ public:
         WORD sn = 0;
         StreamConfig *sc = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             if (i >= streams_.size()) return MF_E_INVALIDINDEX;
             if (num) sn = streams_[i]->GetStreamNumber();
             if (out) { sc = streams_[i]; sc->grab_ref(); }
@@ -874,7 +874,7 @@ public:
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         StreamConfig *sc = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             for (StreamConfig *s : streams_) if (s->GetStreamNumber() == num) { sc = s; sc->grab_ref(); break; }
         }
         if (!sc) return MF_E_INVALIDSTREAMNUMBER;
@@ -895,7 +895,7 @@ public:
         if (!num || num > MAX_STREAM_NUMBER) { c->Release(); return MF_E_INVALIDSTREAMNUMBER; }
         StreamConfig *old = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             for (StreamConfig *&s : streams_) if (s->GetStreamNumber() == num) { old = s; s = c; break; }
             if (!old) streams_.push_back(c);
         }
@@ -906,7 +906,7 @@ public:
     {
         StreamConfig *gone = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             for (size_t i = 0; i < streams_.size(); i++)
                 if (streams_[i]->GetStreamNumber() == num) { gone = streams_[i]; streams_.erase(streams_.begin() + (long)i); break; }
         }
@@ -931,7 +931,7 @@ public:
     {
         if (!n) return E_POINTER;
         DWORD cnt;
-        { tt::ScopedLock l(lock_); cnt = (DWORD)mutexes_.size(); }
+        { tt::CallLock l(&lock_); cnt = (DWORD)mutexes_.size(); }
         *n = cnt;
         return S_OK;
     }
@@ -940,7 +940,7 @@ public:
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         MutualExclusion *me = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             if (i >= mutexes_.size()) return MF_E_INVALIDINDEX;
             me = mutexes_[i];
             me->grab_ref();
@@ -953,7 +953,7 @@ public:
         MutualExclusion *c = nullptr;
         HRESULT hr = copy_mutex(m, &c);
         if (hr < 0) return hr;
-        tt::ScopedLock l(lock_);
+        tt::CallLock l(&lock_);
         mutexes_.push_back(c);
         return S_OK;
     }
@@ -961,7 +961,7 @@ public:
     {
         MutualExclusion *gone;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             if (i >= mutexes_.size()) return MF_E_INVALIDINDEX;
             gone = mutexes_[i];
             mutexes_.erase(mutexes_.begin() + (long)i);
@@ -982,7 +982,7 @@ public:
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         StreamPrioritization *p = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             p = prio_;
             if (p) p->grab_ref();
         }
@@ -995,14 +995,14 @@ public:
         HRESULT hr = copy_prio(p, &c);
         if (hr < 0) return hr;
         StreamPrioritization *old;
-        { tt::ScopedLock l(lock_); old = prio_; prio_ = c; }
+        { tt::CallLock l(&lock_); old = prio_; prio_ = c; }
         if (old) old->Release();
         return S_OK;
     }
     HRESULT WINAPI RemoveStreamPrioritization() override
     {
         StreamPrioritization *old;
-        { tt::ScopedLock l(lock_); old = prio_; prio_ = nullptr; }
+        { tt::CallLock l(&lock_); old = prio_; prio_ = nullptr; }
         if (old) old->Release();
         return S_OK;
     }
@@ -1030,7 +1030,7 @@ public:
         std::vector<MutualExclusion *> snap_mutexes;
         StreamPrioritization *snap_prio = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             p->items_ = items_;
             snap_streams = streams_;
             for (StreamConfig *s : snap_streams) s->grab_ref();
@@ -1069,7 +1069,7 @@ public:
     /* the streams, each AddRef'd */
     std::vector<StreamConfig *> streams()
     {
-        tt::ScopedLock l(lock_);
+        tt::CallLock l(&lock_);
         for (StreamConfig *s : streams_) s->grab_ref();
         return streams_;
     }

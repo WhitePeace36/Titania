@@ -26,9 +26,11 @@
 #include "mf_d3d.h"
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/io_threads.h"
 #include "util/com_box.h"
@@ -1147,11 +1149,26 @@ public:
     /* the topology for the selected streams (the first audio and video stream by default) and a session */
     HRESULT build_graph(unsigned gen)
     {
+        tt::CallRefs refs;
+        auto rel_com = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+        auto shut_rel_sess = [](void *p) {
+            auto *sp = static_cast<IMFMediaSession_ *>(p);
+            if (sp) {
+                { tt::AppCall app; sp->Shutdown(); }
+                tt::com_release_safe(sp);
+            }
+        };
         tt_mf_ifaces::ComRef<IMFMediaSource_> *src_ref; tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd_ref;
         Mode mode; HWND hwnd; bool vid_ok; bool windowless; UINT role; GUID sess_id;
-        std::vector<EffectEntry> vid_fx, aud_fx;
+        tt::BoxVec<EffectEntry> vid_fx_b, aud_fx_b;
+        if (!vid_fx_b.v || !aud_fx_b.v) return E_OUTOFMEMORY;
+        auto &vid_fx = *vid_fx_b.v;
+        auto &aud_fx = *aud_fx_b.v;
         {
             tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(vid_fx, video_effects_.size()) ||
+                !tt::try_vec_grow(aud_fx, audio_effects_.size()))
+                return E_OUTOFMEMORY;
             src_ref = source_; pd_ref = pd_; mode = mode_; hwnd = hwnd_; vid_ok = !(flags_ & CREATE_AUDIOONLY);
             windowless = windowless_;
             role = role_; sess_id = session_id_;
@@ -1159,23 +1176,36 @@ public:
             for (const auto &e : video_effects_) { e.obj->grab(); vid_fx.push_back(e); }
             for (const auto &e : audio_effects_) { e.obj->grab(); aud_fx.push_back(e); }
         }
+        refs.hold(src_ref, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFMediaSource_> *>(p)->drop(); });
+        refs.hold(pd_ref, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *>(p)->drop(); });
+        for (const auto &e : vid_fx)
+            refs.hold(e.obj, [](void *p) { static_cast<tt_mf_ifaces::ComRef<tt::IUnknown> *>(p)->drop(); });
+        for (const auto &e : aud_fx)
+            refs.hold(e.obj, [](void *p) { static_cast<tt_mf_ifaces::ComRef<tt::IUnknown> *>(p)->drop(); });
         IMFMediaSource_ *src = src_ref->ptr;
         IMFPresentationDescriptor_ *pd = pd_ref->ptr;
         IMFTopology_ *topo = nullptr;
         HRESULT hr = mfapi<HRESULT (WINAPI *)(IMFTopology_ **)>("mf", "MFCreateTopology")(&topo);
+        if (topo) refs.hold(topo, rel_com);
         DWORD n = 0;
-        pd->GetStreamDescriptorCount(&n);
+        if (hr >= 0) pd->GetStreamDescriptorCount(&n);
         bool got_audio = false, got_video = false;
         for (DWORD i = 0; hr >= 0 && i < n; i++) {
             BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
-            if (pd->GetStreamDescriptorByIndex(i, &sel, &sd) < 0) continue;
+            if (pd->GetStreamDescriptorByIndex(i, &sel, &sd) < 0 || !sd) continue;
+            refs.hold(sd, rel_com);
             GUID major = {};
             IMFMediaTypeHandler_ *th = nullptr;
-            if (sd->GetMediaTypeHandler(&th) >= 0) { th->GetMajorType(&major); th->Release(); }
+            if (sd->GetMediaTypeHandler(&th) >= 0 && th) {
+                refs.hold(th, rel_com);
+                th->GetMajorType(&major);
+                refs.undo(th);
+            }
             IMFActivate_ *act = nullptr;
             const std::vector<EffectEntry> *fx = nullptr;
             if (sel && major == MFMediaType_Audio && !got_audio) {
-                if (mfapi<HRESULT (WINAPI *)(IMFActivate_ **)>("mf", "MFCreateAudioRendererActivate")(&act) >= 0) {
+                if (mfapi<HRESULT (WINAPI *)(IMFActivate_ **)>("mf", "MFCreateAudioRendererActivate")(&act) >= 0 && act) {
+                    refs.hold(act, rel_com);
                     got_audio = true;
                     act->SetUINT32(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE, role);
                     act->SetGUID(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID, sess_id);
@@ -1186,36 +1216,41 @@ public:
                 { tt::ScopedLock l(lock_); use_nv12 = prefer_nv12_; }
                 IMFMediaType_ *t = nullptr;
                 if (tt_mf_create_media_type(&t) >= 0 && t) {
+                    refs.hold(t, rel_com);
                     t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
                     t->SetGUID(MF_MT_SUBTYPE, use_nv12 ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
                     FrameSink *fs = new (std::nothrow) FrameSink(this, gen, use_nv12);
                     if (fs) {
-                        if (mfapi<HRESULT (WINAPI *)(IMFMediaType_ *, IMFSampleGrabberSinkCallback_ *, IMFActivate_ **)>("mf", "MFCreateSampleGrabberSinkActivate")(t, fs, &act) >= 0) {
+                        refs.hold(fs, rel_com);
+                        if (mfapi<HRESULT (WINAPI *)(IMFMediaType_ *, IMFSampleGrabberSinkCallback_ *, IMFActivate_ **)>("mf", "MFCreateSampleGrabberSinkActivate")(t, fs, &act) >= 0 && act) {
+                            refs.hold(act, rel_com);
                             got_video = true;
                             fx = &vid_fx;
                         }
-                        fs->Release();
+                        refs.undo(fs);
                     } else {
                         hr = E_OUTOFMEMORY;
                     }
-                    t->Release();
+                    refs.undo(t);
                 } else {
                     hr = E_OUTOFMEMORY;
                 }
             } else if (sel && major == MFMediaType_Video && !got_video && vid_ok && mode == MODE_RENDERING) {
-                if (mfapi<HRESULT (WINAPI *)(HWND, IMFActivate_ **)>("mf", "MFCreateVideoRendererActivate")(hwnd, &act) >= 0) {
+                if (mfapi<HRESULT (WINAPI *)(HWND, IMFActivate_ **)>("mf", "MFCreateVideoRendererActivate")(hwnd, &act) >= 0 && act) {
+                    refs.hold(act, rel_com);
                     got_video = true;
                     fx = &vid_fx;
                 }
             }
-            if (!act) { pd->DeselectStream(i); sd->Release(); continue; }
+            if (!act) { pd->DeselectStream(i); refs.undo(sd); continue; }
             IMFTopologyNode_ *sn = nullptr, *on = nullptr;
             auto node = mfapi<HRESULT (WINAPI *)(DWORD, IMFTopologyNode_ **)>("mf", "MFCreateTopologyNode");
-            if (node(MF_TOPOLOGY_SOURCESTREAM_NODE, &sn) < 0 || !sn ||
-                node(MF_TOPOLOGY_OUTPUT_NODE, &on) < 0 || !on) {
-                if (sn) sn->Release();
-                if (on) on->Release();
-                act->Release(); sd->Release();
+            if (node(MF_TOPOLOGY_SOURCESTREAM_NODE, &sn) >= 0 && sn) refs.hold(sn, rel_com);
+            if (sn && node(MF_TOPOLOGY_OUTPUT_NODE, &on) >= 0 && on) refs.hold(on, rel_com);
+            if (!sn || !on) {
+                if (on) refs.undo(on);
+                if (sn) refs.undo(sn);
+                refs.undo(act); refs.undo(sd);
                 hr = E_OUTOFMEMORY;
                 break;
             }
@@ -1225,11 +1260,23 @@ public:
             on->SetObject(act);
             topo->AddNode(sn); topo->AddNode(on);
             IMFTopologyNode_ *prev = sn;
-            std::vector<IMFTopologyNode_ *> fx_nodes;
+            tt::BoxVec<IMFTopologyNode_ *> fx_nodes_b;
+            if (!fx_nodes_b.v) {
+                refs.undo(on); refs.undo(sn); refs.undo(act); refs.undo(sd);
+                hr = E_OUTOFMEMORY;
+                break;
+            }
+            auto &fx_nodes = *fx_nodes_b.v;
             if (fx) {
                 for (const auto &e : *fx) {
                     IMFTopologyNode_ *tn = nullptr;
                     if (node(MF_TOPOLOGY_TRANSFORM_NODE, &tn) >= 0 && tn) {
+                        refs.hold(tn, rel_com);
+                        if (!tt::try_vec_grow(fx_nodes, fx_nodes.size() + 1)) {
+                            refs.undo(tn);
+                            hr = E_OUTOFMEMORY;
+                            break;
+                        }
                         tn->SetObject(e.obj->ptr);
                         if (e.optional) tn->SetUINT32(MF_TOPONODE_CONNECT_METHOD, 0x10003u /* MF_CONNECT_AS_OPTIONAL | ALLOW_DECODER */);
                         topo->AddNode(tn);
@@ -1239,33 +1286,64 @@ public:
                     }
                 }
             }
-            prev->ConnectOutput(0, on, 0);
-            for (auto *tn : fx_nodes) tn->Release();
-            sn->Release(); on->Release(); act->Release(); sd->Release();
+            if (hr >= 0) prev->ConnectOutput(0, on, 0);
+            for (auto *tn : fx_nodes) refs.undo(tn);
+            refs.undo(on); refs.undo(sn); refs.undo(act); refs.undo(sd);
         }
-        for (auto &e : vid_fx) e.obj->drop();
-        for (auto &e : aud_fx) e.obj->drop();
+        for (auto &e : vid_fx) refs.undo(e.obj);
+        for (auto &e : aud_fx) refs.undo(e.obj);
         IMFMediaSession_ *s = nullptr;
         if (hr >= 0 && !got_audio && !got_video) hr = MF_E_TOPO_UNSUPPORTED;
-        if (hr >= 0) hr = mfapi<HRESULT (WINAPI *)(IMFAttributes_ *, IMFMediaSession_ **)>("mf", "MFCreateMediaSession")(nullptr, &s);
         if (hr >= 0) {
+            hr = mfapi<HRESULT (WINAPI *)(IMFAttributes_ *, IMFMediaSession_ **)>("mf", "MFCreateMediaSession")(nullptr, &s);
+            if (s) refs.hold(s, shut_rel_sess);
+        }
+        if (hr >= 0 && s) {
             SessionEvents *ev = new (std::nothrow) SessionEvents(this, s, gen);
             if (!ev) hr = E_OUTOFMEMORY;
-            else { hr = s->BeginGetEvent(ev, nullptr); ev->Release(); }
+            else {
+                refs.hold(ev, rel_com);
+                { tt::AppCall app; hr = s->BeginGetEvent(ev, nullptr); }
+                refs.undo(ev);
+            }
         }
-        if (hr >= 0) hr = s->SetTopology(0, topo);
+        if (hr >= 0 && s) { tt::AppCall app; hr = s->SetTopology(0, topo); }
         IMFClock_ *clk = nullptr; IMFPresentationClock_ *pc = nullptr;
-        if (hr >= 0 && s->GetClock(&clk) >= 0) { clk->QueryInterface(IID_IMFPresentationClock, (void **)&pc); clk->Release(); }
-        if (topo) topo->Release();
-        src_ref->drop(); pd_ref->drop();
-        if (hr < 0) { if (s) { s->Shutdown(); s->Release(); } if (pc) pc->Release(); return hr; }
+        if (hr >= 0 && s) {
+            HRESULT ghr = E_FAIL;
+            { tt::AppCall app; ghr = s->GetClock(&clk); }
+            if (ghr >= 0 && clk) {
+                refs.hold(clk, rel_com);
+                if (tt_probe_com_slots(clk, {0})) {
+                    GUID g_pc = IID_IMFPresentationClock;
+                    HRESULT qhr = E_NOINTERFACE;
+                    { tt::AppCall app; qhr = clk->QueryInterface(g_pc, (void **)&pc); }
+                    if (qhr < 0) pc = nullptr;
+                }
+                if (pc) refs.hold(pc, rel_com);
+                refs.undo(clk);
+            }
+        }
+        if (topo) refs.undo(topo);
+        refs.undo(src_ref);
+        refs.undo(pd_ref);
+        if (hr < 0) return hr;
         auto *s_ref = new (std::nothrow) tt_mf_ifaces::ComRef<IMFMediaSession_>(s, false);
         auto *clk_ref = pc ? new (std::nothrow) tt_mf_ifaces::ComRef<IMFPresentationClock_>(pc, false) : nullptr;
         if (!s_ref || (pc && !clk_ref)) {
-            if (s_ref) { s_ref->ptr->Shutdown(); s_ref->drop(); } else { s->Shutdown(); s->Release(); }
-            if (clk_ref) clk_ref->drop(); else if (pc) pc->Release();
+            if (s_ref) {
+                refs.give(s);
+                { tt::AppCall app; s_ref->ptr->Shutdown(); }
+                s_ref->drop();
+            }
+            if (clk_ref) {
+                refs.give(pc);
+                clk_ref->drop();
+            }
             return E_OUTOFMEMORY;
         }
+        refs.give(s);
+        if (pc) refs.give(pc);
         tt::ScopedLock l(lock_);
         session_ = s_ref; clock_ = clk_ref; ss_ = SS_STOPPED;
         return S_OK;

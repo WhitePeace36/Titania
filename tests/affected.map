@@ -23913,3 +23913,17 @@ src/credman.cpp                        ^(credman|test_h50_p1_av6_uni5_istm_1440)
 src/crypto_ssl.inc                     ^(ncrypt|schannel|test_h50_p1_av6_uni5_istm_1440)\b
 src/crypt_chain.cpp                    ^(crypt32|test_h50_p1_av6_uni5_istm_1440)\b
 tests/test_h50_p1_av6_uni5_istm_1440.c ^test_h50_p1_av6_uni5_istm_1440\b
+# test_h50_p0_uni1_ulk1_1440: Bug Hunt 50 P0 UNI-01 + ULK-01 + COM-06 + AV-07/08 + PRF-02/04
+src/mshtml_activex.cpp                ^test_h50_p0_uni1_ulk1_1440\b
+src/mshtml_xhr.cpp                    ^test_h50_p0_uni1_ulk1_1440\b
+src/mftransform.cpp                   ^test_h50_p0_uni1_ulk1_1440\b
+src/mf_ext_asf.cpp                    ^test_h50_p0_uni1_ulk1_1440\b
+src/mfsession.cpp                     ^test_h50_p0_uni1_ulk1_1440\b
+src/mfengine.cpp                      ^test_h50_p0_uni1_ulk1_1440\b
+src/dwrite.cpp                        ^test_h50_p0_uni1_ulk1_1440\b
+src/dwrite_fontset.cpp                ^test_h50_p0_uni1_ulk1_1440\b
+src/mshtml_dom.cpp                    ^test_h50_p0_uni1_ulk1_1440\b
+src/wmvcore.cpp                       ^test_h50_p0_uni1_ulk1_1440\b
+src/gdiplus_brush.cpp                 ^test_h50_p0_uni1_ulk1_1440\b
+src/gdi_misc.cpp                      ^test_h50_p0_uni1_ulk1_1440\b
+tests/test_h50_p0_uni1_ulk1_1440.c    ^test_h50_p0_uni1_ulk1_1440\b
