@@ -1211,7 +1211,7 @@ static void wake_sleeping_reactors(uint32_t wake_mask)
 }
 static void rel_quiescent(int id, uint32_t *my_ep)
 {
-    std::vector<tt_object *> to_free;
+    std::vector<tt_object *> to_free, to_free2;
     uint32_t wake_mask = 0;
     {
         tt::ScopedLock l(rel_lock);
@@ -1225,8 +1225,7 @@ static void rel_quiescent(int id, uint32_t *my_ep)
                 to_free.swap(rel_active);
                 if (!rel_incoming.empty()) {
                     if (mask == bit) {
-                        to_free.insert(to_free.end(), rel_incoming.begin(), rel_incoming.end());
-                        rel_incoming.clear();
+                        to_free2.swap(rel_incoming);
                         __atomic_store_n(&rel_ro.rel_pending, 0u, __ATOMIC_RELEASE);
                     } else {
                         rel_active.swap(rel_incoming);
@@ -1243,6 +1242,7 @@ static void rel_quiescent(int id, uint32_t *my_ep)
         }
     }
     for (tt_object *o : to_free) tt_object_release(o);
+    for (tt_object *o : to_free2) tt_object_release(o);
     if (wake_mask) wake_sleeping_reactors(wake_mask);
 }
 static void *reactor(void *arg);
@@ -1366,19 +1366,31 @@ bool tt_ws2::reactor_ensure()
 void tt_ws2::defer_release(tt_object *o)
 {
     uint32_t wake_mask = 0;
+    bool release_now = false;
     {
         tt::ScopedLock l(rel_lock);
         if (rel_active.empty()) {
-            rel_active.push_back(o);
-            rel_seen = 0;
-            rel_next_epoch();
-            __atomic_store_n(&rel_ro.rel_pending, 1u, __ATOMIC_SEQ_CST);
-            uint32_t mask = __atomic_load_n(&rel_ro.reactor_active_mask, __ATOMIC_ACQUIRE);
-            wake_mask = sleeping_reactors_mask(mask);
+            if (!tt::try_vec_grow(rel_active, rel_active.size() + 1)) {
+                release_now = __atomic_load_n(&rel_ro.reactor_active_mask, __ATOMIC_ACQUIRE) == 0u;
+                if (!release_now) TT_TRACE("winsock: defer_release OOM\n");
+            } else {
+                rel_active.push_back(o);
+                rel_seen = 0;
+                rel_next_epoch();
+                __atomic_store_n(&rel_ro.rel_pending, 1u, __ATOMIC_SEQ_CST);
+                uint32_t mask = __atomic_load_n(&rel_ro.reactor_active_mask, __ATOMIC_ACQUIRE);
+                wake_mask = sleeping_reactors_mask(mask);
+            }
         } else {
-            rel_incoming.push_back(o);
+            if (!tt::try_vec_grow(rel_incoming, rel_incoming.size() + 1)) {
+                release_now = __atomic_load_n(&rel_ro.reactor_active_mask, __ATOMIC_ACQUIRE) == 0u;
+                if (!release_now) TT_TRACE("winsock: defer_release OOM\n");
+            } else {
+                rel_incoming.push_back(o);
+            }
         }
     }
+    if (release_now) tt_object_release(o);
     if (wake_mask) wake_sleeping_reactors(wake_mask);
 }
 void tt_ws2::signal_event(tt_object *ev)
@@ -2789,16 +2801,18 @@ struct alignas(64) issuer_shard {
     uint32_t total = 0;
 };
 static issuer_shard g_issuer_shards[64];
-static void sock_issuer_inc(uint64_t issuer, tt_object *owner)
+static bool sock_issuer_inc(uint64_t issuer, tt_object *owner)
 {
-    if (!issuer || !owner) return;
+    if (!issuer || !owner) return true;
     issuer_shard &sh = g_issuer_shards[issuer & 63u];
     tt::ScopedLock l(sh.m);
     for (issuer_entry &e : sh.entries) {
-        if (e.issuer == issuer && e.owner == owner) { e.count++; __atomic_add_fetch(&sh.total, 1u, __ATOMIC_RELEASE); return; }
+        if (e.issuer == issuer && e.owner == owner) { e.count++; __atomic_add_fetch(&sh.total, 1u, __ATOMIC_RELEASE); return true; }
     }
+    if (!tt::try_vec_grow(sh.entries, sh.entries.size() + 1)) return false;
     sh.entries.push_back({ issuer, owner, 1u });
     __atomic_add_fetch(&sh.total, 1u, __ATOMIC_RELEASE);
+    return true;
 }
 static void sock_issuer_dec(uint64_t issuer, tt_object *owner)
 {
@@ -2879,7 +2893,11 @@ sock_op *tt_ws2::new_op(tt_object *owner, WSAOV *ov, void *cb, bool cb_ex)
     op->owner = owner; __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);
     op->ov = ov;
     op->issuer = tt_issuer();
-    sock_issuer_inc(op->issuer, owner);
+    if (!sock_issuer_inc(op->issuer, owner)) {
+        tt_object_release(owner);
+        delete op;
+        return nullptr;
+    }
     tt_object *th = tt_current()->handle_obj;
     if (cb && th) { op->cb = (ws_cb)cb; op->cb_ex = cb_ex; op->thread = th; __atomic_add_fetch(&th->refs, 1, __ATOMIC_ACQ_REL); }
     return op;

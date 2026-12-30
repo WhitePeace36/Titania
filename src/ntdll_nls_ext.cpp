@@ -1678,7 +1678,7 @@ static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, 
     memcpy(cur.ptr, u.Buffer, n * sizeof(WCHAR));
 
     auto ieq_at = [&](size_t pos, const WCHAR *lit, size_t len) -> bool {
-        if (pos + len > n) return false;
+        if (pos > n || len > n - pos) return false;
         for (size_t i = 0; i < len; i++) {
             WCHAR a = cur.ptr[pos + i], b = lit[i];
             if (is_sep(a) && is_sep(b)) continue;
@@ -1698,7 +1698,7 @@ static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, 
     } else {
         size_t base = 0;
         if (ieq_at(0, kNtPref, 4) || ieq_at(0, kDosPref, 4)) base = 4;
-        if (sr_len > 0 && ieq_at(base, sroot, sr_len) && base + sr_len < n && is_sep(cur.ptr[base + sr_len]))
+        if (sr_len > 0 && ieq_at(base, sroot, sr_len) && base < n && sr_len < n - base && is_sep(cur.ptr[base + sr_len]))
             dir_pos = base + sr_len + 1;
     }
     if (dir_pos == (size_t)-1) return ST_SUCCESS;
@@ -1706,9 +1706,9 @@ static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, 
     /* Match only Machine's system directory component at component boundary */
     if (!ieq_at(dir_pos, src_dir, old_len)) return ST_SUCCESS;
     if (req_sep) {
-        if (dir_pos + old_len >= n || !is_sep(cur.ptr[dir_pos + old_len])) return ST_SUCCESS;
+        if (dir_pos >= n || old_len >= n - dir_pos || !is_sep(cur.ptr[dir_pos + old_len])) return ST_SUCCESS;
     } else {
-        if (dir_pos + old_len < n && !is_sep(cur.ptr[dir_pos + old_len])) return ST_SUCCESS;
+        if (dir_pos < n && old_len < n - dir_pos && !is_sep(cur.ptr[dir_pos + old_len])) return ST_SUCCESS;
     }
 
     size_t tail_len = n - (dir_pos + old_len);

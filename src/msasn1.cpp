@@ -3209,7 +3209,7 @@ static WINAPI int tt_ASN1BERDecDouble(ASN1decoding_t dec, ASN1uint32_t tag, doub
             if (elen == 0 || elen > 4) return dec_fail(dec, ASN1_ERR_BADREAL_);
             break;
         }
-        if (off + elen >= len) return dec_fail(dec, ASN1_ERR_BADREAL_);
+        if (off >= len || elen >= len - off) return dec_fail(dec, ASN1_ERR_BADREAL_);
         int64_t exp_val = 0;
         if (!decode_signed_range(p + off, (ASN1uint32_t)elen, -100000, 100000, &exp_val))
             return dec_fail(dec, ASN1_ERR_BADREAL_);

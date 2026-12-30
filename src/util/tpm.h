@@ -1,5 +1,6 @@
 #pragma once
 #include "../fingerprint.h"
+#include "readlink_str.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,17 +29,18 @@ static inline tt_tpm_info tt_probe_host_tpm(void)
     int major = atoi(ver_maj.c_str());
     std::string mfg_ver, mfg_id_str;
     if (FILE *f = fopen(tt_fp::host_path("/sys/class/tpm/tpm0/caps").c_str(), "re")) {
-        char line[256];
-        while (fgets(line, sizeof line, f)) {
-            if (major != 1 && major != 2 && strstr(line, "TCG version:") && strstr(line, "1.2"))
+        std::string line;
+        while (tt_getline_str(f, line)) {
+            const char *ls = line.c_str();
+            if (major != 1 && major != 2 && strstr(ls, "TCG version:") && strstr(ls, "1.2"))
                 major = 1;
-            if (const char *p = strstr(line, "Firmware version:")) {
+            if (const char *p = strstr(ls, "Firmware version:")) {
                 p += 17;
                 while (*p == ' ' || *p == '\t') p++;
                 std::string v(p);
                 while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' ')) v.pop_back();
                 if (!v.empty()) mfg_ver = v;
-            } else if (const char *p = strstr(line, "Manufacturer:")) {
+            } else if (const char *p = strstr(ls, "Manufacturer:")) {
                 p += 13;
                 while (*p == ' ' || *p == '\t') p++;
                 std::string v(p);

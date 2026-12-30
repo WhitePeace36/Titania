@@ -552,39 +552,58 @@ std::vector<std::pair<std::string, std::string>> owned_entries()
     return r;
 }
 
-void collect(const Prefix &px, const std::string &dir, const std::string &rel, bool programs, int depth, std::vector<Entry> &out)
+void collect(const Prefix &px, const std::string &root_dir, const std::string &root_rel, bool programs, std::vector<Entry> &out)
 {
-    DIR *d = opendir(dir.c_str());
-    if (!d || depth > 8) { if (d) closedir(d); return; }
-    std::vector<std::string> names;
-    while (struct dirent *de = readdir(d)) if (de->d_name[0] != '.') names.push_back(de->d_name);
-    closedir(d);
-    std::sort(names.begin(), names.end());
-    for (auto &n : names) {
-        std::string p = dir + "/" + n;
-        if (is_dir(p)) {
-            if (programs && depth == 0 && !strcasecmp(n.c_str(), "Startup")) continue;
-            collect(px, p, rel + n + "/", programs, depth + 1, out);
-            continue;
+    struct Work { std::string dir, rel; bool is_root; };
+    std::vector<Work> stk;
+    std::set<std::pair<dev_t, ino_t>> visited;
+    if (!tt::try_vec_grow(stk, 1)) return;
+    stk.push_back({ root_dir, root_rel, true });
+    while (!stk.empty()) {
+        Work cur = std::move(stk.back());
+        stk.pop_back();
+        struct stat st;
+        if (stat(cur.dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        if (visited.find({ st.st_dev, st.st_ino }) != visited.end()) continue;
+        if (!tt::try_alloc_probe(sizeof(std::pair<dev_t, ino_t>) + 64u)) continue;
+        visited.insert({ st.st_dev, st.st_ino });
+        DIR *d = opendir(cur.dir.c_str());
+        if (!d) continue;
+        std::vector<std::string> names;
+        while (struct dirent *de = readdir(d)) if (de->d_name[0] != '.') names.push_back(de->d_name);
+        closedir(d);
+        std::sort(names.begin(), names.end());
+        std::vector<Work> subdirs;
+        for (auto &n : names) {
+            std::string p = cur.dir + "/" + n;
+            if (is_dir(p)) {
+                if (programs && cur.is_root && !strcasecmp(n.c_str(), "Startup")) continue;
+                if (tt::try_vec_grow(subdirs, subdirs.size() + 1))
+                    subdirs.push_back({ std::move(p), cur.rel + n + "/", false });
+                continue;
+            }
+            if (!ends_ci(n, ".lnk")) continue;
+            std::string img;
+            tt_lnk l;
+            if (!read_file(p, img) || !tt_lnk_parse((const uint8_t *)img.data(), img.size(), l)) continue;
+            tt_wstr target = !l.env_target.empty() ? px.expand(l.env_target) : l.path;
+            if (target.empty()) continue;   /* advertised (Windows Installer) and virtual-folder shortcuts */
+            Entry e;
+            e.target = px.win_to_unix(target);
+            if (!is_file(e.target)) continue;
+            e.lnk = p;
+            e.name = n.substr(0, n.size() - 4);
+            e.comment = u8(l.desc);
+            e.id = [&] { char b[17]; snprintf(b, sizeof b, "%016llx", (unsigned long long)fnv1a(px.root + "\n" + lower(cur.rel + n))); return std::string(b); }();
+            e.document = !(ends_ci(e.target, ".exe") || ends_ci(e.target, ".com") || ends_ci(e.target, ".bat") || ends_ci(e.target, ".cmd") || ends_ci(e.target, ".msi"));
+            tt_wstr icon = !l.icon_env.empty() ? px.expand(l.icon_env) : l.icon;
+            e.icon_src = icon.empty() ? e.target : px.win_to_unix(icon);
+            e.icon_index = icon.empty() ? 0 : l.icon_index;
+            out.push_back(e);
         }
-        if (!ends_ci(n, ".lnk")) continue;
-        std::string img;
-        tt_lnk l;
-        if (!read_file(p, img) || !tt_lnk_parse((const uint8_t *)img.data(), img.size(), l)) continue;
-        tt_wstr target = !l.env_target.empty() ? px.expand(l.env_target) : l.path;
-        if (target.empty()) continue;   /* advertised (Windows Installer) and virtual-folder shortcuts */
-        Entry e;
-        e.target = px.win_to_unix(target);
-        if (!is_file(e.target)) continue;
-        e.lnk = p;
-        e.name = n.substr(0, n.size() - 4);
-        e.comment = u8(l.desc);
-        e.id = [&] { char b[17]; snprintf(b, sizeof b, "%016llx", (unsigned long long)fnv1a(px.root + "\n" + lower(rel + n))); return std::string(b); }();
-        e.document = !(ends_ci(e.target, ".exe") || ends_ci(e.target, ".com") || ends_ci(e.target, ".bat") || ends_ci(e.target, ".cmd") || ends_ci(e.target, ".msi"));
-        tt_wstr icon = !l.icon_env.empty() ? px.expand(l.icon_env) : l.icon;
-        e.icon_src = icon.empty() ? e.target : px.win_to_unix(icon);
-        e.icon_index = icon.empty() ? 0 : l.icon_index;
-        out.push_back(e);
+        if (!subdirs.empty() && tt::try_vec_grow(stk, stk.size() + subdirs.size())) {
+            for (size_t i = subdirs.size(); i-- > 0; ) stk.push_back(std::move(subdirs[i]));
+        }
     }
 }
 
@@ -616,10 +635,10 @@ int sync_prefix(const std::string &prefix_in, bool verbose)
         tt::Malloc<char> b((char *)malloc(PATH_MAX));   /* each in the prefix's case (audit 11.1) */
         if (!b) return 1;
         auto at = [&](const std::string &rel) { return std::string(tt_prefix_path(b.get(), PATH_MAX, px.root.c_str(), ("drive_c/" + rel).c_str())); };
-        collect(px, at("users/" + u + "/AppData/Roaming/Microsoft/Windows/Start Menu/Programs"), "u/", true, 0, found);
-        collect(px, at("ProgramData/Microsoft/Windows/Start Menu/Programs"), "c/", true, 0, found);
-        collect(px, at("users/" + u + "/Desktop"), "ud/", false, 0, found);
-        collect(px, at("users/Public/Desktop"), "cd/", false, 0, found);
+        collect(px, at("users/" + u + "/AppData/Roaming/Microsoft/Windows/Start Menu/Programs"), "u/", true, found);
+        collect(px, at("ProgramData/Microsoft/Windows/Start Menu/Programs"), "c/", true, found);
+        collect(px, at("users/" + u + "/Desktop"), "ud/", false, found);
+        collect(px, at("users/Public/Desktop"), "cd/", false, found);
     }
     /* the same program and arguments from the menu and the desktop: one entry */
     std::set<std::string> seen_targets, ids;

@@ -46,6 +46,7 @@
 #include <libxml/tree.h>
 #include <libxml/encoding.h>
 #include <pthread.h>
+#include <unordered_set>
 #include <ctype.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -480,15 +481,25 @@ static WCHAR *alloc_co_wstr(const std::u16string &s)
 
 static std::string ascii_lower(const std::string &s) { return tt_ascii_lower_str(s); }
 
-/* Iteratively unwrap VT_BYREF|VT_VARIANT (depth cap 16) and validate any remaining VT_BYREF pointee */
+/* Iteratively unwrap VT_BYREF|VT_VARIANT with cycle detection and validate any remaining VT_BYREF pointee */
 static HRESULT unwrap_variant_value(const VARIANT &in, VARIANT *out_val)
 {
     tt_VariantInit(out_val);
     VARIANT cur = in;
-    for (int depth = 0; cur.vt == (VT_BYREF | VT_VARIANT); depth++) {
-        if (depth >= 16) return E_INVALIDARG;
-        if (!cur.pvarVal || !tt_mem_readable(cur.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
-        cur = *cur.pvarVal;
+    const void *first = nullptr;
+    std::unordered_set<const void *> seen;
+    while (cur.vt == (VT_BYREF | VT_VARIANT)) {
+        const VARIANT *next = cur.pvarVal;
+        if (!next) return E_INVALIDARG;
+        if (!first) {
+            first = next;
+        } else if (next == first || seen.find(next) != seen.end()) {
+            return E_INVALIDARG;
+        } else {
+            if (!tt::try_hash_insert_probe(seen)) return E_OUTOFMEMORY;
+            seen.insert(next);
+        }
+        if (!tt_probe_peek_copy(&cur, next, sizeof(VARIANT))) return E_INVALIDARG;
     }
     if (cur.vt & VT_BYREF) {
         VARTYPE base = (VARTYPE)(cur.vt & (VT_TYPEMASK | VT_ARRAY));
@@ -3121,52 +3132,89 @@ struct XmlNode : std::enable_shared_from_this<XmlNode> {
     }
 };
 
-static void collect_xml_text(const std::shared_ptr<XmlNode> &n, std::u16string *out, int depth = 0)
+static void collect_xml_text(const std::shared_ptr<XmlNode> &root, std::u16string *out)
 {
-    if (!n || depth > 512) return;
-    std::u16string own;
-    std::vector<std::shared_ptr<XmlNode>> kids;
-    {
-        tt::ScopedLock lk(n->mu);
-        own = n->text;
-        kids = n->children;
+    if (!root) return;
+    std::vector<std::shared_ptr<XmlNode>> stk;
+    std::unordered_set<const XmlNode *> visited;
+    if (!tt::try_vec_grow(stk, 1)) return;
+    stk.push_back(root);
+    while (!stk.empty()) {
+        std::shared_ptr<XmlNode> n = std::move(stk.back());
+        stk.pop_back();
+        if (!n || visited.count(n.get())) continue;
+        if (!tt::try_hash_insert_probe(visited)) return;
+        visited.insert(n.get());
+        std::u16string own;
+        std::vector<std::shared_ptr<XmlNode>> kids;
+        {
+            tt::ScopedLock lk(n->mu);
+            own = n->text;
+            kids = n->children;
+        }
+        if (!own.empty()) *out += own;
+        if (!kids.empty()) {
+            if (!tt::try_vec_grow(stk, stk.size() + kids.size())) return;
+            for (size_t i = kids.size(); i-- > 0; ) stk.push_back(std::move(kids[i]));
+        }
     }
-    if (!own.empty()) *out += own;
-    for (const auto &c : kids) collect_xml_text(c, out, depth + 1);
 }
 
-static void serialize_xml_node(const std::shared_ptr<XmlNode> &n, std::string *out, int depth = 0)
+static void serialize_xml_node(const std::shared_ptr<XmlNode> &root, std::string *out)
 {
-    if (!n || depth > 512) return;
-    LONG ty = 0;
-    std::u16string tag, txt;
-    std::vector<std::pair<std::u16string, std::u16string>> attrs;
-    std::vector<std::shared_ptr<XmlNode>> kids;
-    {
-        tt::ScopedLock lk(n->mu);
-        ty = n->type;
-        tag = n->tag;
-        txt = n->text;
-        for (const auto &k : n->attr_order) {
-            auto it = n->attrs.find(k);
-            if (it != n->attrs.end()) attrs.push_back({ it->first, it->second });
+    if (!root) return;
+    struct Frame {
+        std::shared_ptr<XmlNode> node;
+        std::string close_tag;
+    };
+    std::vector<Frame> stk;
+    std::unordered_set<const XmlNode *> visited;
+    if (!tt::try_vec_grow(stk, 1)) return;
+    stk.push_back({ root, {} });
+    while (!stk.empty()) {
+        Frame f = std::move(stk.back());
+        stk.pop_back();
+        if (!f.node) {
+            *out += f.close_tag;
+            continue;
         }
-        kids = n->children;
-    }
-    if (ty == 1 /* TEXT */) {
-        *out += tt_u16_to_utf8(txt);
-    } else if (ty == 2 /* COMMENT */) {
-        *out += "<!--"; *out += tt_u16_to_utf8(txt); *out += "-->";
-    } else if (ty == 0 /* ELEMENT */) {
-        std::string t8 = tag.empty() ? std::string("elem") : tt_u16_to_utf8(tag);
-        *out += "<" + t8;
-        for (const auto &kv : attrs) *out += " " + tt_u16_to_utf8(kv.first) + "=\"" + tt_u16_to_utf8(kv.second) + "\"";
-        if (kids.empty()) {
-            *out += "/>";
-        } else {
-            *out += ">";
-            for (const auto &c : kids) serialize_xml_node(c, out, depth + 1);
-            *out += "</" + t8 + ">";
+        if (visited.count(f.node.get())) continue;
+        if (!tt::try_hash_insert_probe(visited)) return;
+        visited.insert(f.node.get());
+        LONG ty = 0;
+        std::u16string tag, txt;
+        std::vector<std::pair<std::u16string, std::u16string>> attrs;
+        std::vector<std::shared_ptr<XmlNode>> kids;
+        {
+            tt::ScopedLock lk(f.node->mu);
+            ty = f.node->type;
+            tag = f.node->tag;
+            txt = f.node->text;
+            for (const auto &k : f.node->attr_order) {
+                auto it = f.node->attrs.find(k);
+                if (it != f.node->attrs.end()) attrs.push_back({ it->first, it->second });
+            }
+            kids = f.node->children;
+        }
+        if (ty == 1 /* TEXT */) {
+            *out += tt_u16_to_utf8(txt);
+        } else if (ty == 2 /* COMMENT */) {
+            *out += "<!--"; *out += tt_u16_to_utf8(txt); *out += "-->";
+        } else if (ty == 0 /* ELEMENT */) {
+            std::string t8 = tag.empty() ? std::string("elem") : tt_u16_to_utf8(tag);
+            *out += "<" + t8;
+            for (const auto &kv : attrs) *out += " " + tt_u16_to_utf8(kv.first) + "=\"" + tt_u16_to_utf8(kv.second) + "\"";
+            if (kids.empty()) {
+                *out += "/>";
+            } else {
+                *out += ">";
+                if (!tt::try_vec_grow(stk, stk.size() + kids.size() + 1)) {
+                    *out += "</" + t8 + ">";
+                    return;
+                }
+                stk.push_back({ nullptr, "</" + t8 + ">" });
+                for (size_t i = kids.size(); i-- > 0; ) stk.push_back({ std::move(kids[i]), {} });
+            }
         }
     }
 }

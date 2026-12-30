@@ -658,31 +658,47 @@ void ser_rgn_node(Buf &b, const RTree &t)
         }
     }
 }
-RTree deser_rgn_node(Rd &r, int depth)
+RTree deser_rgn_node(Rd &r)
 {
-    if (depth > 128) return nullptr;
-    uint32_t kind;
-    if (!r.u32(kind)) return nullptr;
-    if (kind == 0x10000002u) return rn_empty();
-    if (kind == 0x10000003u) return rn_infinite();
-    if (kind == 0x10000000u) {
-        REAL x, y, w, h;
-        if (!r.f32(x) || !r.f32(y) || !r.f32(w) || !r.f32(h)) return nullptr;
-        return rn_rect(x, y, w, h);
+    struct Frame { int op; bool have_a; RTree a; };
+    std::vector<Frame> stk;
+    for (;;) {
+        uint32_t kind;
+        if (!r.u32(kind)) return nullptr;
+        if (kind >= 1 && kind <= 5) {
+            if (!tt::try_vec_grow(stk, stk.size() + 1)) return nullptr;
+            stk.push_back({ (int)kind, false, nullptr });
+            continue;
+        }
+        RTree cur;
+        if (kind == 0x10000002u) cur = rn_empty();
+        else if (kind == 0x10000003u) cur = rn_infinite();
+        else if (kind == 0x10000000u) {
+            REAL x, y, w, h;
+            if (!r.f32(x) || !r.f32(y) || !r.f32(w) || !r.f32(h)) return nullptr;
+            cur = rn_rect(x, y, w, h);
+        } else if (kind == 0x10000001u) {
+            uint32_t ps; if (!r.u32(ps) || !r.ok(ps)) return nullptr;
+            Rd pr{ r.p + r.o, ps, 0 }; r.skip(ps);
+            GpPath p; if (!deser_path(pr, p)) return nullptr;
+            cur = rn_path(p);
+        } else {
+            return nullptr;
+        }
+        if (!cur) return nullptr;
+        while (!stk.empty()) {
+            Frame &top = stk.back();
+            if (!top.have_a) {
+                top.a = std::move(cur);
+                top.have_a = true;
+                break;
+            }
+            cur = rn_combine(top.a, cur, top.op);
+            stk.pop_back();
+            if (!cur) return nullptr;
+        }
+        if (stk.empty()) return cur;
     }
-    if (kind == 0x10000001u) {
-        uint32_t ps; if (!r.u32(ps) || !r.ok(ps)) return nullptr;
-        Rd pr{ r.p + r.o, ps, 0 }; r.skip(ps);
-        GpPath p; if (!deser_path(pr, p)) return nullptr;
-        return rn_path(p);
-    }
-    if (kind >= 1 && kind <= 5) {
-        RTree a = deser_rgn_node(r, depth + 1);
-        RTree b = deser_rgn_node(r, depth + 1);
-        if (!a || !b) return nullptr;
-        return rn_combine(a, b, (int)kind);
-    }
-    return nullptr;
 }
 
 UINT emit_obj_brush(GpMeta *m, const GpBrush &br)
@@ -1192,7 +1208,7 @@ GpStatus play_emfplus_record(GpMeta *m, INT type, UINT flags, UINT size, const B
         case ObjRegion: {
             uint32_t ver, cnt;
             if (!r.u32(ver) || !r.u32(cnt)) return GenericError;
-            RTree t = deser_rgn_node(r, 0);
+            RTree t = deser_rgn_node(r);
             if (!t) return GenericError;
             slot.rgn.t = t;
             gp_obj_reg(&slot.rgn, GP_KIND_REGION);

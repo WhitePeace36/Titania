@@ -38,7 +38,9 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "util/fnv1a.h"
+#include <set>
 #include "util/guid.h"
 #include "util/service_profile.h"
 #include "util/disp_table.h"
@@ -340,19 +342,34 @@ template <class T, void (*Drop)(void *)>
 struct UnwindGuard {
     T *ptr;
     tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit UnwindGuard(T *p = nullptr) : ptr(p), undo(p, Drop) {}
+    static void safe_drop(void *q) { if (q && !tt_unwind_ending) Drop(q); }
+    __attribute__((always_inline)) explicit UnwindGuard(T *p = nullptr) : ptr(p), undo(p, safe_drop, false) {}
     void reset(T *p = nullptr)
     {
-        T *old = ptr;
-        ptr = p;
-        undo.held(p);
+        T *old;
+        {
+            tt::NoStop ns;
+            old = ptr;
+            ptr = p;
+            undo.held(p);
+        }
         if (old) Drop(old);
     }
-    T *release() { T *p = ptr; ptr = nullptr; undo.held(nullptr); return p; }
+    T *release()
+    {
+        tt::NoStop ns;
+        T *p = ptr;
+        ptr = nullptr;
+        undo.held(nullptr);
+        return p;
+    }
     __attribute__((always_inline)) ~UnwindGuard()
     {
+        undo.back();
+        T *p = ptr;
+        ptr = nullptr;
         undo.end();
-        if (ptr) Drop(ptr);
+        if (p) Drop(p);
     }
     UnwindGuard(const UnwindGuard &) = delete;
     UnwindGuard &operator=(const UnwindGuard &) = delete;
@@ -11701,74 +11718,138 @@ public:
             for (auto *s : pst->global_sinks) { tt::AppCall app; s->PostMoveItem(tsf, src_it, dst_it, new_name, hr, created); }
         };
 
-        auto do_move_item = [&](const std::u16string &sp, const std::u16string &dp, IShellItem_ *dst_folder_it,
-                                const std::u16string &req_name, DWORD tsf, bool is_merge_child, IFileOperationProgressSink_ *item_sink, int depth, auto &&self) -> HRESULT {
-            struct MoveFrame {
-                std::u16string leaf, target, child_src;
-                std::vector<std::pair<bool, std::u16string>> kids;
+        auto do_move_item = [&](const std::u16string &root_sp, const std::u16string &root_dp, IShellItem_ *root_dst_folder_it,
+                                const std::u16string &root_req_name, DWORD root_tsf, IFileOperationProgressSink_ *root_item_sink) -> HRESULT {
+            struct MoveTask {
+                bool post_rmd = false;
+                bool has_devino = false;
+                bool broke = false;
+                bool is_merge_child = false;
+                bool own_dst = false;
+                dev_t dev = 0;
+                ino_t ino = 0;
+                std::u16string sp, dp, req_name;
+                IShellItem_ *dst_folder_it = nullptr;
+                DWORD tsf = 0;
+                IFileOperationProgressSink_ *item_sink = nullptr;
             };
-            tt::CallRefs mrefs;
-            auto *mf = new (std::nothrow) MoveFrame();
-            if (!mf) return E_OUTOFMEMORY;
-            mrefs.hold(mf, [](void *p) { delete static_cast<MoveFrame *>(p); });
-            mf->leaf = req_name.empty() ? path_leaf(sp) : req_name;
-            mf->target = path_join(dp, mf->leaf);
-            IShellItem_ *src_it = make_item_for_path(sp);
-            GuestRef src_g(src_it);
-            IShellItem_ *dst_it = (dst_folder_it && guest_com_ok(dst_folder_it, 3)) ? (guest_addref(dst_folder_it), dst_folder_it) : make_item_for_path(dp);
-            GuestRef dst_g(dst_it);
-            const WCHAR *pre_name = (const WCHAR *)req_name.c_str();
-            const WCHAR *post_name = (const WCHAR *)mf->leaf.c_str();
-            DWORD post_tsf = is_merge_child ? (tsf | 0x1000u) : tsf;
-            notify_pre_move(tsf, src_it, dst_it, pre_name, item_sink);
+            struct MoveState {
+                MoveTask cur;
+                std::u16string leaf, target;
+                std::vector<std::pair<bool, std::u16string>> kids;
+                std::vector<MoveTask> stack;
+                std::set<std::pair<dev_t, ino_t>> active_dirs;
+                static void drop(MoveState *s) {
+                    for (auto &t : s->stack) {
+                        if (t.own_dst && t.dst_folder_it) {
+                            IShellItem_ *it = t.dst_folder_it;
+                            t.dst_folder_it = nullptr;
+                            t.own_dst = false;
+                            guest_release(it);
+                        }
+                    }
+                    s->stack.clear();
+                }
+            };
+            tt::Box<MoveState, MoveState::drop> ms;
+            if (!ms) return E_OUTOFMEMORY;
+            if (!tt::try_vec_grow(ms->stack, ms->stack.size() + 1)) return E_OUTOFMEMORY;
+            MoveTask init;
+            init.sp = root_sp;
+            init.dp = root_dp;
+            init.req_name = root_req_name;
+            init.dst_folder_it = root_dst_folder_it;
+            init.tsf = root_tsf;
+            init.item_sink = root_item_sink;
+            ms->stack.push_back(std::move(init));
 
-            DWORD sa = fn_gfa ? fn_gfa((const WCHAR *)sp.c_str()) : 0xFFFFFFFFu;
-            if (sa == 0xFFFFFFFFu) {
-                any_aborted = TRUE;
-                notify_post_move(post_tsf, src_it, dst_it, post_name, HRESULT_ERROR_FILE_NOT_FOUND_, nullptr, item_sink);
-                return S_OK;
-            }
-            DWORD ta = fn_gfa ? fn_gfa((const WCHAR *)mf->target.c_str()) : 0xFFFFFFFFu;
-            bool src_dir = (sa & 0x10u) != 0;
-            bool tgt_exists = (ta != 0xFFFFFFFFu);
-            bool tgt_dir = tgt_exists && (ta & 0x10u) != 0;
-            if (src_dir && tgt_exists && !tgt_dir) {
-                any_aborted = TRUE;
-                notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineFldIsFileDest, nullptr, item_sink);
-                return S_OK;
-            }
-            if (src_dir && tgt_dir) {
-                /* Guard against host-protected dirs, symlinks/reparse points, target-inside-source, and runaway recursion */
-                bool tgt_in_src = false;
-                {
-                    auto norm_cmp = [](std::u16string s) {
-                        for (char16_t &c : s) if (c == u'/') c = u'\\';
-                        while (s.size() > 3 && s.back() == u'\\') s.pop_back();
-                        return to_lower_u16(s);
-                    };
-                    std::u16string nsrc = norm_cmp(sp), ntgt = norm_cmp(mf->target);
-                    tgt_in_src = !nsrc.empty() && !ntgt.empty() &&
-                        (ntgt == nsrc || (ntgt.size() > nsrc.size() && ntgt.compare(0, nsrc.size(), nsrc) == 0 &&
-                                          (nsrc.back() == u'\\' || ntgt[nsrc.size()] == u'\\')));
+            static const std::u16string kEmptyU16;
+            while (!ms->stack.empty()) {
+                ms->cur = std::move(ms->stack.back());
+                ms->stack.pop_back();
+                GuestRef owned_dst_g(ms->cur.own_dst ? ms->cur.dst_folder_it : nullptr);
+                if (ms->cur.own_dst) {
+                    ms->cur.dst_folder_it = nullptr;
+                    ms->cur.own_dst = false;
                 }
-                if (depth > 64 || tt_host_protected((const WCHAR *)sp.c_str()) ||
-                    (sa & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) ||
-                    (ta & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) || tgt_in_src) {
+                if (ms->cur.post_rmd) {
+                    if (ms->cur.has_devino) ms->active_dirs.erase({ ms->cur.dev, ms->cur.ino });
+                    if (fn_rmd && !fn_rmd((const WCHAR *)ms->cur.sp.c_str()) && ms->cur.broke) any_aborted = TRUE;   /* the rest stays */
+                    continue;
+                }
+                ms->leaf = ms->cur.req_name.empty() ? path_leaf(ms->cur.sp) : ms->cur.req_name;
+                ms->target = path_join(ms->cur.dp, ms->leaf);
+                IShellItem_ *src_it = make_item_for_path(ms->cur.sp);
+                GuestRef src_g(src_it);
+                IShellItem_ *dst_it = (ms->cur.dst_folder_it && guest_com_ok(ms->cur.dst_folder_it, 3))
+                    ? (guest_addref(ms->cur.dst_folder_it), ms->cur.dst_folder_it)
+                    : make_item_for_path(ms->cur.dp);
+                GuestRef dst_g(dst_it);
+                const WCHAR *pre_name = (const WCHAR *)ms->cur.req_name.c_str();
+                const WCHAR *post_name = (const WCHAR *)ms->leaf.c_str();
+                DWORD post_tsf = ms->cur.is_merge_child ? (ms->cur.tsf | 0x1000u) : ms->cur.tsf;
+                notify_pre_move(ms->cur.tsf, src_it, dst_it, pre_name, ms->cur.item_sink);
+
+                DWORD sa = fn_gfa ? fn_gfa((const WCHAR *)ms->cur.sp.c_str()) : 0xFFFFFFFFu;
+                if (sa == 0xFFFFFFFFu) {
                     any_aborted = TRUE;
-                    notify_post_move(post_tsf, src_it, dst_it, post_name, (HRESULT)0x80070005u /* E_ACCESSDENIED */, nullptr, item_sink);
-                    return S_OK;
+                    notify_post_move(post_tsf, src_it, dst_it, post_name, HRESULT_ERROR_FILE_NOT_FOUND_, nullptr, ms->cur.item_sink);
+                    continue;
                 }
-                /* Directory merge: PostMoveItem with COPYENGINE_S_NOT_HANDLED, then move children (files before subdirs, sorted) */
-                IShellItem_ *tgt_it = make_item_for_path(mf->target);
-                GuestRef tgt_g(tgt_it);
-                notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineNotHandled, tgt_it, item_sink);
-                bool broke = false;   /* not all of it was listed */
-                if (fn_fff && fn_fnf && fn_fc) {
+                DWORD ta = fn_gfa ? fn_gfa((const WCHAR *)ms->target.c_str()) : 0xFFFFFFFFu;
+                bool src_dir = (sa & 0x10u) != 0;
+                bool tgt_exists = (ta != 0xFFFFFFFFu);
+                bool tgt_dir = tgt_exists && (ta & 0x10u) != 0;
+                if (src_dir && tgt_exists && !tgt_dir) {
+                    any_aborted = TRUE;
+                    notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineFldIsFileDest, nullptr, ms->cur.item_sink);
+                    continue;
+                }
+                if (src_dir && tgt_dir) {
+                    /* Guard against host-protected dirs, symlinks/reparse points, target-inside-source, and directory cycles */
+                    bool tgt_in_src = false;
                     {
+                        auto norm_cmp = [](std::u16string s) {
+                            for (char16_t &c : s) if (c == u'/') c = u'\\';
+                            while (s.size() > 3 && s.back() == u'\\') s.pop_back();
+                            return to_lower_u16(s);
+                        };
+                        std::u16string nsrc = norm_cmp(ms->cur.sp), ntgt = norm_cmp(ms->target);
+                        tgt_in_src = !nsrc.empty() && !ntgt.empty() &&
+                            (ntgt == nsrc || (ntgt.size() > nsrc.size() && ntgt.compare(0, nsrc.size(), nsrc) == 0 &&
+                                              (nsrc.back() == u'\\' || ntgt[nsrc.size()] == u'\\')));
+                    }
+                    bool has_devino = false, cycle = false;
+                    dev_t sdev = 0;
+                    ino_t sino = 0;
+                    if (char *usp = tt_win_to_unix(tt_u16_to_utf8(ms->cur.sp).c_str())) {
+                        struct stat sst;
+                        if (stat(usp, &sst) == 0) {
+                            has_devino = true;
+                            sdev = sst.st_dev;
+                            sino = sst.st_ino;
+                            cycle = ms->active_dirs.find({ sdev, sino }) != ms->active_dirs.end();
+                        }
+                        free(usp);
+                    }
+                    if (cycle || tt_host_protected((const WCHAR *)ms->cur.sp.c_str()) ||
+                        (sa & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) ||
+                        (ta & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) || tgt_in_src) {
+                        any_aborted = TRUE;
+                        notify_post_move(post_tsf, src_it, dst_it, post_name, (HRESULT)0x80070005u /* E_ACCESSDENIED */, nullptr, ms->cur.item_sink);
+                        continue;
+                    }
+                    /* Directory merge: PostMoveItem with COPYENGINE_S_NOT_HANDLED, then move children (files before subdirs, sorted) */
+                    IShellItem_ *tgt_it = make_item_for_path(ms->target);
+                    GuestRef tgt_g(tgt_it);
+                    notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineNotHandled, tgt_it, ms->cur.item_sink);
+                    bool broke = false;   /* not all of it was listed */
+                    ms->kids.clear();
+                    if (fn_fff && fn_fnf && fn_fc) {
                         struct FindDataW_ {
                             DWORD attrs; DWORD ft[6]; DWORD sz_hi, sz_lo, r0, r1; WCHAR name[260]; WCHAR alt[14];
                         } fd = {};
-                        std::u16string pat = sp + u"\\*";
+                        std::u16string pat = ms->cur.sp + u"\\*";
                         HANDLE h = fn_fff((const WCHAR *)pat.c_str(), &fd);
                         if (h != INVALID_HANDLE_VALUE) {
                             do {
@@ -11778,30 +11859,55 @@ public:
                                     any_aborted = TRUE;
                                     continue;
                                 }
-                                mf->kids.push_back({ (fd.attrs & 0x10u) != 0, std::move(nm) });
+                                if (!tt::try_vec_grow(ms->kids, ms->kids.size() + 1)) { fn_fc(h); return E_OUTOFMEMORY; }
+                                ms->kids.push_back({ (fd.attrs & 0x10u) != 0, std::move(nm) });
                             } while (fn_fnf(h, &fd));
                             broke = tt_get_last_error() != ERROR_NO_MORE_FILES;
                             fn_fc(h);
                         } else broke = tt_get_last_error() != ERROR_FILE_NOT_FOUND;
+                        std::sort(ms->kids.begin(), ms->kids.end());
                     }
-                    std::sort(mf->kids.begin(), mf->kids.end());
-                    static const std::u16string kEmptyU16;
-                    for (const auto &k : mf->kids) {
-                        mf->child_src = path_join(sp, k.second);
-                        self(mf->child_src, mf->target, tgt_it, kEmptyU16, kMergeTsf, true, item_sink, depth + 1, self);
+                    if (ms->kids.empty()) {
+                        if (fn_rmd && !fn_rmd((const WCHAR *)ms->cur.sp.c_str()) && broke) any_aborted = TRUE;
+                        continue;
                     }
+                    if (!tt::try_vec_grow(ms->stack, ms->stack.size() + ms->kids.size() + 1)) return E_OUTOFMEMORY;
+                    if (has_devino) {
+                        if (!tt::try_alloc_probe(sizeof(std::pair<dev_t, ino_t>) + 64u)) return E_OUTOFMEMORY;
+                        ms->active_dirs.insert({ sdev, sino });
+                    }
+                    MoveTask post;
+                    post.post_rmd = true;
+                    post.has_devino = has_devino;
+                    post.dev = sdev;
+                    post.ino = sino;
+                    post.broke = broke;
+                    post.sp = ms->cur.sp;
+                    post.dst_folder_it = static_cast<IShellItem_ *>(tgt_g.release());
+                    post.own_dst = (post.dst_folder_it != nullptr);
+                    ms->stack.push_back(std::move(post));
+                    for (size_t i = ms->kids.size(); i-- > 0; ) {
+                        MoveTask ch;
+                        ch.sp = path_join(ms->cur.sp, ms->kids[i].second);
+                        ch.dp = ms->target;
+                        ch.req_name = kEmptyU16;
+                        ch.dst_folder_it = tgt_it;
+                        ch.tsf = kMergeTsf;
+                        ch.is_merge_child = true;
+                        ch.item_sink = ms->cur.item_sink;
+                        ms->stack.push_back(std::move(ch));
+                    }
+                    continue;
                 }
-                if (fn_rmd && !fn_rmd((const WCHAR *)sp.c_str()) && broke) any_aborted = TRUE;   /* the rest stays */
-                return S_OK;
-            }
-            HRESULT hr = run_shfo(1u /* FO_MOVE */, sp, &mf->target);
-            if (hr < 0) {
-                any_aborted = TRUE;
-                notify_post_move(post_tsf, src_it, dst_it, post_name, hr, nullptr, item_sink);
-            } else {
-                IShellItem_ *created = make_item_for_path(mf->target);
-                GuestRef created_g(created);
-                notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineDontProcessChildren, created, item_sink);
+                HRESULT hr = run_shfo(1u /* FO_MOVE */, ms->cur.sp, &ms->target);
+                if (hr < 0) {
+                    any_aborted = TRUE;
+                    notify_post_move(post_tsf, src_it, dst_it, post_name, hr, nullptr, ms->cur.item_sink);
+                } else {
+                    IShellItem_ *created = make_item_for_path(ms->target);
+                    GuestRef created_g(created);
+                    notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineDontProcessChildren, created, ms->cur.item_sink);
+                }
             }
             return S_OK;
         };
@@ -11815,7 +11921,7 @@ public:
                 pthread_mutex_unlock(&mu_);
             }
             if (op.kind == OP_MOVE) {
-                final_hr = do_move_item(op.src_path, op.dst_path, op.dst_folder, op.name, kDefaultTsf, false, op.sink, 0, do_move_item);
+                final_hr = do_move_item(op.src_path, op.dst_path, op.dst_folder, op.name, kDefaultTsf, op.sink);
                 if (final_hr < 0) break;
             } else if (op.kind == OP_COPY) {
                 std::u16string leaf = op.name.empty() ? path_leaf(op.src_path) : op.name;
@@ -12456,35 +12562,69 @@ static bool kf_nested(const std::u16string &a, const std::u16string &b)
 
 struct KfItem { std::u16string rel; bool is_dir; };   /* rel: "\name" below the folder */
 
-/* what is in src\rel, a folder before its content; false when something cannot be listed, is a link or would meet a file in dst */
-static bool kf_list_tree(const std::u16string &src, const std::u16string &dst, const std::u16string &rel, std::vector<KfItem> &items, int depth = 0)
+/* what is in src\rel, a folder before its content; false when something cannot be listed, is a link/cycle or would meet a file in dst */
+static bool kf_list_tree(const std::u16string &src, const std::u16string &dst, const std::u16string &root_rel, std::vector<KfItem> &items)
 {
     auto fff = lookup_api<HANDLE (WINAPI *)(const WCHAR *, void *)>("kernel32", "FindFirstFileW");
     auto fnf = lookup_api<BOOL (WINAPI *)(HANDLE, void *)>("kernel32", "FindNextFileW");
     auto fc  = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
     auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
     auto gle = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
-    if (depth > 64 || !fff || !fnf || !fc || !gfa || !gle) return false;
+    if (!fff || !fnf || !fc || !gfa || !gle) return false;
     struct FindDataW_ {
         DWORD attrs; DWORD ft[6]; DWORD sz_hi, sz_lo, r0, r1; WCHAR name[260]; WCHAR alt[14];
-    } fd = {};
-    HANDLE h = fff((const WCHAR *)(src + rel + u"\\*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    bool ok = true;
-    do {
-        std::u16string nm((const char16_t *)fd.name);
-        if (nm == u"." || nm == u"..") continue;
-        const std::u16string r = rel + u"\\" + nm;
-        const DWORD there = gfa((const WCHAR *)(dst + r).c_str());
-        ok = tt_is_safe_win_child_name(nm) && !(fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) &&
-             (there == 0xFFFFFFFFu || (fd.attrs & there & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */));
-        if (!ok) break;
-        items.push_back({ r, (fd.attrs & 0x10u) != 0 });
-        if ((fd.attrs & 0x10u) && !kf_list_tree(src, dst, r, items, depth + 1)) { ok = false; break; }
-    } while (fnf(h, &fd));
-    if (ok && gle() != 18u /* ERROR_NO_MORE_FILES */) ok = false;   /* the listing broke off */
-    fc(h);
-    return ok;
+    };
+    std::vector<std::u16string> work;
+    std::vector<std::u16string> subdirs;
+    std::set<std::pair<dev_t, ino_t>> visited;
+    if (!tt::try_vec_grow(work, 1)) return false;
+    work.push_back(root_rel);
+    while (!work.empty()) {
+        std::u16string rel = std::move(work.back());
+        work.pop_back();
+        if (char *up = tt_win_to_unix(tt_u16_to_utf8(src + rel).c_str())) {
+            struct stat st;
+            bool dup = false;
+            if (stat(up, &st) == 0) {
+                if (visited.find({ st.st_dev, st.st_ino }) != visited.end()) {
+                    dup = true;
+                } else {
+                    if (!tt::try_alloc_probe(sizeof(std::pair<dev_t, ino_t>) + 64u)) { free(up); return false; }
+                    visited.insert({ st.st_dev, st.st_ino });
+                }
+            }
+            free(up);
+            if (dup) return false;
+        }
+        FindDataW_ fd = {};
+        HANDLE h = fff((const WCHAR *)(src + rel + u"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        bool ok = true;
+        subdirs.clear();
+        do {
+            std::u16string nm((const char16_t *)fd.name);
+            if (nm == u"." || nm == u"..") continue;
+            const std::u16string r = rel + u"\\" + nm;
+            const DWORD there = gfa((const WCHAR *)(dst + r).c_str());
+            ok = tt_is_safe_win_child_name(nm) && !(fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) &&
+                 (there == 0xFFFFFFFFu || (fd.attrs & there & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */));
+            if (!ok) break;
+            if (!tt::try_vec_grow(items, items.size() + 1)) { ok = false; break; }
+            items.push_back({ r, (fd.attrs & 0x10u) != 0 });
+            if (fd.attrs & 0x10u) {
+                if (!tt::try_vec_grow(subdirs, subdirs.size() + 1)) { ok = false; break; }
+                subdirs.push_back(r);
+            }
+        } while (fnf(h, &fd));
+        if (ok && gle() != 18u /* ERROR_NO_MORE_FILES */) ok = false;   /* the listing broke off */
+        fc(h);
+        if (!ok) return false;
+        if (!subdirs.empty()) {
+            if (!tt::try_vec_grow(work, work.size() + subdirs.size())) return false;
+            for (size_t i = subdirs.size(); i-- > 0; ) work.push_back(std::move(subdirs[i]));
+        }
+    }
+    return true;
 }
 
 /* true: everything in src is in dst too; nothing in dst was overwritten */
@@ -12506,65 +12646,88 @@ static bool kf_copy_tree(const std::u16string &src, const std::u16string &dst)
     return true;
 }
 
-static HRESULT kf_resolve_path_locked(const GUID &id, DWORD flags, std::u16string &out, int depth = 0)
+static HRESULT kf_resolve_path_locked(const GUID &id, DWORD flags, std::u16string &out)
 {
-    if (depth > 8) return HRESULT_ERROR_FILE_NOT_FOUND_;
-    auto it = g_custom_kfs.find(GuidKey{ id });
-    if (it == g_custom_kfs.end()) {
-        /* Try builtin via SHGetKnownFolderPath (unlock around external call) */
-        pthread_mutex_unlock(&g_kf_mu);
-        auto fn = lookup_api<HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **)>("shell32", "SHGetKnownFolderPath");
-        WCHAR *p = nullptr;
-        HRESULT hr = fn ? fn(&id, flags, nullptr, &p) : E_FAIL;
-        if (hr >= 0 && p) { out = (const char16_t *)p; tt_CoTaskMemFree(p); }
-        pthread_mutex_lock(&g_kf_mu);
-        return hr;
+    struct ChainStep {
+        GUID id;
+        std::u16string rel_path;
+    };
+    std::vector<ChainStep> chain;
+    std::set<GuidKey> visited;
+    GUID cur_id = id;
+    DWORD cur_flags = flags;
+    std::u16string resolved;
+    for (;;) {
+        if (visited.find(GuidKey{ cur_id }) != visited.end()) return HRESULT_ERROR_FILE_NOT_FOUND_;
+        if (!tt::try_alloc_probe(sizeof(GuidKey) + 64u)) return E_OUTOFMEMORY;
+        visited.insert(GuidKey{ cur_id });
+        auto it = g_custom_kfs.find(GuidKey{ cur_id });
+        if (it == g_custom_kfs.end()) {
+            /* Try builtin via SHGetKnownFolderPath (unlock around external call) */
+            pthread_mutex_unlock(&g_kf_mu);
+            auto fn = lookup_api<HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **)>("shell32", "SHGetKnownFolderPath");
+            WCHAR *p = nullptr;
+            HRESULT hr = fn ? fn(&cur_id, cur_flags, nullptr, &p) : E_FAIL;
+            if (hr >= 0 && p) { resolved = (const char16_t *)p; tt_CoTaskMemFree(p); }
+            pthread_mutex_lock(&g_kf_mu);
+            if (hr < 0) return hr;
+            if (chain.empty()) { out = std::move(resolved); return hr; }
+            if (resolved.empty()) return HRESULT_ERROR_FILE_NOT_FOUND_;
+            break;
+        }
+        if (!it->second.current_path.empty()) {
+            resolved = it->second.current_path;
+            if (cur_flags & 0x8000u /* KF_FLAG_CREATE */) kf_ensure_dir(resolved);
+            if (chain.empty()) { out = std::move(resolved); return S_OK; }
+            break;
+        }
+        if (!guid_is_zero(it->second.fid_parent)) {
+            if (!tt::try_vec_grow(chain, chain.size() + 1)) return E_OUTOFMEMORY;
+            chain.push_back({ cur_id, it->second.rel_path });
+            cur_id = it->second.fid_parent;
+            cur_flags = flags & ~0x8000u;
+            continue;
+        }
+        if (!it->second.rel_path.empty()) {
+            resolved = it->second.rel_path;
+            if (cur_flags & 0x8000u) kf_ensure_dir(resolved);
+            if (chain.empty()) { out = std::move(resolved); return S_OK; }
+            break;
+        }
+        return HRESULT_ERROR_FILE_NOT_FOUND_;
     }
-    if (!it->second.current_path.empty()) {
-        out = it->second.current_path;
-        if (flags & 0x8000u /* KF_FLAG_CREATE */) kf_ensure_dir(out);
-        return S_OK;
-    }
-    if (!guid_is_zero(it->second.fid_parent)) {
-        GUID fid_parent = it->second.fid_parent;
-        std::u16string rel_path = it->second.rel_path;
-        std::u16string parent;
-        HRESULT phr = kf_resolve_path_locked(fid_parent, flags & ~0x8000u, parent, depth + 1);
-        if (phr < 0 || parent.empty()) return phr < 0 ? phr : HRESULT_ERROR_FILE_NOT_FOUND_;
-        /* Re-lookup after recursive call that may have unlocked g_kf_mu */
-        it = g_custom_kfs.find(GuidKey{ id });
+    for (size_t i = chain.size(); i-- > 0; ) {
+        if (resolved.empty()) return HRESULT_ERROR_FILE_NOT_FOUND_;
+        auto it = g_custom_kfs.find(GuidKey{ chain[i].id });
         if (it == g_custom_kfs.end()) return HRESULT_ERROR_FILE_NOT_FOUND_;
         CustomKnownFolderEntry &e = it->second;
+        const std::u16string &parent = resolved;
         std::u16string combined = parent;
-        if (!rel_path.empty()) {
+        if (!chain[i].rel_path.empty()) {
             if (!combined.empty() && combined.back() != u'\\' && combined.back() != u'/') combined.push_back(u'\\');
-            combined += rel_path;
+            combined += chain[i].rel_path;
         }
-        if (flags & 0x8000u /* KF_FLAG_CREATE */) {
+        DWORD step_flags = (i == 0) ? flags : (flags & ~0x8000u);
+        if (step_flags & 0x8000u /* KF_FLAG_CREATE */) {
             kf_ensure_dir(combined);
             e.verified_parent = parent;
             e.verified_path = combined;
-            out = combined;
-            return S_OK;
+            resolved = std::move(combined);
+            continue;
         }
         /* Windows caches verified child path per parent location; if parent moved and child doesn't exist, fail with ERROR_FILE_NOT_FOUND */
         if (!e.verified_path.empty() && e.verified_parent == parent) {
-            out = e.verified_path;
-            return S_OK;
+            resolved = e.verified_path;
+            continue;
         }
-        if (!(flags & 0x4000u /* KF_FLAG_DONT_VERIFY */) && !kf_dir_exists(combined))
+        if (!(step_flags & 0x4000u /* KF_FLAG_DONT_VERIFY */) && !kf_dir_exists(combined))
             return HRESULT_ERROR_FILE_NOT_FOUND_;
         e.verified_parent = parent;
         e.verified_path = combined;
-        out = combined;
-        return S_OK;
+        resolved = std::move(combined);
     }
-    if (!it->second.rel_path.empty()) {
-        out = it->second.rel_path;
-        if (flags & 0x8000u) kf_ensure_dir(out);
-        return S_OK;
-    }
-    return HRESULT_ERROR_FILE_NOT_FOUND_;
+    out = std::move(resolved);
+    return S_OK;
 }
 
 static void kf_invalidate_children_locked(const GUID &parent_id)

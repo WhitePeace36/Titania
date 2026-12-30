@@ -291,9 +291,9 @@ static bool nvidia_gpu(void)
         root = "/sys/class/drm";
         /* Proton's check: an NVIDIA kernel driver is loaded (also without nvidia-drm, so without a DRM card) */
         if (FILE *f = fopen("/proc/modules", "re")) {
-            char l[512]; bool hit = false;
-            while (!hit && fgets(l, sizeof l, f))
-                for (const char *m : { "nvidia ", "nouveau ", "nova " }) if (!strncmp(l, m, strlen(m))) hit = true;
+            std::string l; bool hit = false;
+            while (!hit && tt_getline_str(f, l))
+                for (const char *m : { "nvidia ", "nouveau ", "nova " }) if (!strncmp(l.c_str(), m, strlen(m))) hit = true;
             fclose(f);
             if (hit) return true;
         }

@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include <new>
 
@@ -909,11 +910,21 @@ HRESULT WINAPI PathKeyList::SetKey2(LPCWSTR name, ULONG flags, ULONG cim_type, V
     path_key k;
     if (name && !read_wstr_unbounded(name, k.name)) return WBEM_E_INVALID_PARAMETER;
     VARIANT snap;
-    memcpy(&snap, val, sizeof snap);
-    for (int depth = 0; snap.vt == (VT_VARIANT | VT_BYREF); depth++) {
-        if (depth >= 8 || !snap.pvarVal || !tt_mem_readable(snap.pvarVal, sizeof(VARIANT)))
+    if (!tt_probe_peek_copy(&snap, val, sizeof snap)) return WBEM_E_INVALID_PARAMETER;
+    const void *first = nullptr;
+    std::unordered_set<const void *> seen;
+    while (snap.vt == (VT_VARIANT | VT_BYREF)) {
+        const VARIANT *next = snap.pvarVal;
+        if (!next) return WBEM_E_INVALID_PARAMETER;
+        if (!first) {
+            first = next;
+        } else if (next == first || seen.find(next) != seen.end()) {
             return WBEM_E_INVALID_PARAMETER;
-        memcpy(&snap, snap.pvarVal, sizeof snap);
+        } else {
+            if (!tt::try_hash_insert_probe(seen)) return WBEM_E_OUT_OF_MEMORY;
+            seen.insert(next);
+        }
+        if (!tt_probe_peek_copy(&snap, next, sizeof snap)) return WBEM_E_INVALID_PARAMETER;
     }
     VARTYPE base_vt = snap.vt & ~VT_BYREF;
     bool byref = (snap.vt & VT_BYREF) != 0;

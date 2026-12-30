@@ -3168,62 +3168,89 @@ static WINAPI HRESULT tt_SHDoDragDrop(HWND hwnd, tt::IUnknown *dtobj, IDropSourc
 
 /* ------------------------------------------------------------------ Menus, Context Menus, Views */
 
-static UINT merge_menus_impl(HANDLE hmDst, HANDLE hmSrc, UINT uInsert, UINT uIDAdjust, UINT uIDAdjustMax, ULONG uFlags, int depth)
+static UINT merge_menus_impl(HANDLE hmDst, HANDLE hmSrc, UINT uInsert, UINT uIDAdjust, UINT uIDAdjustMax, ULONG uFlags)
 {
-    if (!hmDst || !hmSrc || depth > 16) return uIDAdjust;
+    if (!hmDst || !hmSrc) return uIDAdjust;
     auto gmic = TT_BUILTIN_FN("user32", GetMenuItemCount, int, HANDLE);
     auto gmii = TT_BUILTIN_FN("user32", GetMenuItemInfoW, BOOL, HANDLE, UINT, BOOL, MENUITEMINFOW_u32 *);
     auto imi  = TT_BUILTIN_FN("user32", InsertMenuItemW, BOOL, HANDLE, UINT, BOOL, const MENUITEMINFOW_u32 *);
     auto cpm  = TT_BUILTIN_FN("user32", CreatePopupMenu, HANDLE);
+    auto dm   = TT_BUILTIN_FN("user32", DestroyMenu, BOOL, HANDLE);
     if (!gmic || !gmii || !imi) return uIDAdjust;
 
-    int src_count = gmic(hmSrc);
-    if (src_count <= 0) return uIDAdjust;
-    int dst_count = gmic(hmDst);
-    if (dst_count < 0) return uIDAdjust;
-    if (uInsert > (UINT)dst_count) uInsert = (UINT)dst_count;
-
-    auto dm = TT_BUILTIN_FN("user32", DestroyMenu, BOOL, HANDLE);
-    UINT max_id = uIDAdjust;
-    UINT pos = uInsert;
-    if ((uFlags & 0x0001 /* MM_ADDSEPARATOR */) && dst_count > 0 && pos > 0) {
-        MENUITEMINFOW_u32 sep = {};
-        sep.cbSize = sizeof(sep);
-        sep.fMask = 0x0100 /* MIIM_FTYPE */;
-        sep.fType = 0x0800 /* MFT_SEPARATOR */;
-        if (imi(hmDst, pos, TRUE, &sep)) pos++;
+    struct MergeFrame {
+        HANDLE dst, src;
+        UINT uInsert;
+        ULONG uFlags;
+    };
+    std::vector<MergeFrame> stk;
+    std::unordered_set<HANDLE> visited;
+    if (!tt::try_vec_grow(stk, 1) || !tt::try_hash_insert_probe(visited)) return uIDAdjust;
+    visited.insert(hmSrc);
+    if (hmDst != hmSrc) {
+        if (!tt::try_hash_insert_probe(visited)) return uIDAdjust;
+        visited.insert(hmDst);
     }
+    stk.push_back({ hmDst, hmSrc, uInsert, uFlags });
 
-    for (int i = 0; i < src_count; i++) {
-        WCHAR text[256] = { 0 };
-        MENUITEMINFOW_u32 mii = {};
-        mii.cbSize = sizeof(mii);
-        mii.fMask = 0x0001 /* MIIM_STATE */ | 0x0002 /* MIIM_ID */ | 0x0004 /* MIIM_SUBMENU */ |
-                    0x0010 /* MIIM_TYPE */ | 0x0020 /* MIIM_DATA */;
-        mii.dwTypeData = text;
-        mii.cch = 256;
-        if (!gmii(hmSrc, (UINT)i, TRUE, &mii)) continue;
+    UINT max_id = uIDAdjust;
+    std::vector<MergeFrame> sub_work;
+    while (!stk.empty()) {
+        MergeFrame f = stk.back();
+        stk.pop_back();
+        int src_count = gmic(f.src);
+        if (src_count <= 0) continue;
+        int dst_count = gmic(f.dst);
+        if (dst_count < 0) continue;
+        UINT pos = f.uInsert;
+        if (pos > (UINT)dst_count) pos = (UINT)dst_count;
 
-        HANDLE sub_copy = nullptr;
-        if (mii.hSubMenu && cpm) {
-            sub_copy = cpm();
-            if (sub_copy) {
-                UINT sub_max = merge_menus_impl(sub_copy, mii.hSubMenu, 0, uIDAdjust, uIDAdjustMax, uFlags & ~0x0001u, depth + 1);
-                if (sub_max > max_id) max_id = sub_max;
-                mii.hSubMenu = sub_copy;
+        if ((f.uFlags & 0x0001 /* MM_ADDSEPARATOR */) && dst_count > 0 && pos > 0) {
+            MENUITEMINFOW_u32 sep = {};
+            sep.cbSize = sizeof(sep);
+            sep.fMask = 0x0100 /* MIIM_FTYPE */;
+            sep.fType = 0x0800 /* MFT_SEPARATOR */;
+            if (imi(f.dst, pos, TRUE, &sep)) pos++;
+        }
+
+        sub_work.clear();
+        for (int i = 0; i < src_count; i++) {
+            WCHAR text[256] = { 0 };
+            MENUITEMINFOW_u32 mii = {};
+            mii.cbSize = sizeof(mii);
+            mii.fMask = 0x0001 /* MIIM_STATE */ | 0x0002 /* MIIM_ID */ | 0x0004 /* MIIM_SUBMENU */ |
+                        0x0010 /* MIIM_TYPE */ | 0x0020 /* MIIM_DATA */;
+            mii.dwTypeData = text;
+            mii.cch = 256;
+            if (!gmii(f.src, (UINT)i, TRUE, &mii)) continue;
+
+            HANDLE orig_sub = mii.hSubMenu;
+            HANDLE sub_copy = nullptr;
+            if (orig_sub && cpm) {
+                sub_copy = cpm();
+                if (sub_copy) mii.hSubMenu = sub_copy;
+            }
+            if (!(mii.fType & 0x0800 /* MFT_SEPARATOR */) && !mii.hSubMenu) {
+                /* Windows wraps UINT addition (uIDAdjust == -1) and includes uIDAdjustMax */
+                UINT new_id = mii.wID + uIDAdjust;
+                if (new_id > uIDAdjustMax) continue;
+                mii.wID = new_id;
+                if (new_id < UINT32_MAX && new_id + 1 > max_id) max_id = new_id + 1;
+            }
+            if (imi(f.dst, pos, TRUE, &mii)) {
+                pos++;
+                if (sub_copy && orig_sub && visited.find(orig_sub) == visited.end()) {
+                    if (tt::try_vec_grow(sub_work, sub_work.size() + 1) && tt::try_hash_insert_probe(visited)) {
+                        visited.insert(orig_sub);
+                        sub_work.push_back({ sub_copy, orig_sub, 0, f.uFlags & ~0x0001u });
+                    }
+                }
+            } else if (sub_copy && dm) {
+                dm(sub_copy);
             }
         }
-        if (!(mii.fType & 0x0800 /* MFT_SEPARATOR */) && !mii.hSubMenu) {
-            /* Windows wraps UINT addition (uIDAdjust == -1) and includes uIDAdjustMax */
-            UINT new_id = mii.wID + uIDAdjust;
-            if (new_id > uIDAdjustMax) continue;
-            mii.wID = new_id;
-            if (new_id < UINT32_MAX && new_id + 1 > max_id) max_id = new_id + 1;
-        }
-        if (imi(hmDst, pos, TRUE, &mii)) {
-            pos++;
-        } else if (sub_copy && dm) {
-            dm(sub_copy);
+        if (!sub_work.empty() && tt::try_vec_grow(stk, stk.size() + sub_work.size())) {
+            for (size_t k = sub_work.size(); k-- > 0; ) stk.push_back(sub_work[k]);
         }
     }
     return max_id;
@@ -3231,7 +3258,7 @@ static UINT merge_menus_impl(HANDLE hmDst, HANDLE hmSrc, UINT uInsert, UINT uIDA
 
 static WINAPI UINT tt_Shell_MergeMenus(HANDLE hmDst, HANDLE hmSrc, UINT uInsert, UINT uIDAdjust, UINT uIDAdjustMax, ULONG uFlags)
 {
-    return merge_menus_impl(hmDst, hmSrc, uInsert, uIDAdjust, uIDAdjustMax, uFlags, 0);
+    return merge_menus_impl(hmDst, hmSrc, uInsert, uIDAdjust, uIDAdjustMax, uFlags);
 }
 
 static WINAPI void *tt_SHFind_InitMenuPopup(HANDLE hmenu, HWND hwndOwner, UINT idCmdFirst, UINT idCmdLast)

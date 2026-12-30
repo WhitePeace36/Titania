@@ -11,12 +11,14 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/locked_copy.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <cstring>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <memory>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -365,22 +367,62 @@ std::vector<std::string> store_report_keys(DWORD type)
     return keys;
 }
 
-/* bytes and regular files under p (no symlinks followed; depth-capped against loops of bind mounts) */
-void tree_usage(const std::string &p, ULONGLONG &bytes, DWORD &files, std::vector<std::string> *names, int depth = 0)
+/* bytes and regular files under root (no symlinks followed; (dev,ino)-checked against bind-mount cycles) */
+void tree_usage(const std::string &root, ULONGLONG &bytes, DWORD &files, std::vector<std::string> *names)
 {
-    struct stat st;
-    if (depth > 8 || lstat(p.c_str(), &st)) return;
-    if (S_ISREG(st.st_mode)) { bytes += (ULONGLONG)st.st_size; files++; return; }
-    if (!S_ISDIR(st.st_mode)) return;
-    DIR *d = opendir(p.c_str());
-    if (!d) return;
-    while (dirent *e = readdir(d)) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    struct stat rst;
+    if (lstat(root.c_str(), &rst)) return;
+    if (S_ISREG(rst.st_mode)) { bytes += (ULONGLONG)rst.st_size; files++; return; }
+    if (!S_ISDIR(rst.st_mode)) return;
+    std::set<std::pair<dev_t, ino_t>> visited;
+    if (!tt::try_alloc_probe(sizeof(std::pair<dev_t, ino_t>) + 64u)) return;
+    visited.insert({ rst.st_dev, rst.st_ino });
+    DIR *rd = opendir(root.c_str());
+    if (!rd) return;
+    std::vector<std::string> stk;
+    while (dirent *re = readdir(rd)) {
+        if (!strcmp(re->d_name, ".") || !strcmp(re->d_name, "..")) continue;
         DWORD before = files;
-        tree_usage(p + "/" + e->d_name, bytes, files, nullptr, depth + 1);
-        if (names && files != before && depth == 0) names->push_back(e->d_name);
+        std::string child = root + "/" + re->d_name;
+        struct stat cst;
+        if (lstat(child.c_str(), &cst)) continue;
+        if (S_ISREG(cst.st_mode)) {
+            bytes += (ULONGLONG)cst.st_size;
+            files++;
+        } else if (S_ISDIR(cst.st_mode) && visited.find({ cst.st_dev, cst.st_ino }) == visited.end()) {
+            if (tt::try_alloc_probe(sizeof(std::pair<dev_t, ino_t>) + 64u)) {
+                visited.insert({ cst.st_dev, cst.st_ino });
+                stk.clear();
+                if (tt::try_vec_grow(stk, 1)) stk.push_back(std::move(child));
+                while (!stk.empty()) {
+                    std::string cur = std::move(stk.back());
+                    stk.pop_back();
+                    DIR *d = opendir(cur.c_str());
+                    if (!d) continue;
+                    while (dirent *e = readdir(d)) {
+                        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                        std::string next = cur + "/" + e->d_name;
+                        struct stat st;
+                        if (lstat(next.c_str(), &st)) continue;
+                        if (S_ISREG(st.st_mode)) {
+                            bytes += (ULONGLONG)st.st_size;
+                            files++;
+                        } else if (S_ISDIR(st.st_mode)) {
+                            if (visited.find({ st.st_dev, st.st_ino }) != visited.end()) continue;
+                            if (!tt::try_alloc_probe(sizeof(std::pair<dev_t, ino_t>) + 64u)) continue;
+                            visited.insert({ st.st_dev, st.st_ino });
+                            if (tt::try_vec_grow(stk, stk.size() + 1)) stk.push_back(std::move(next));
+                        }
+                    }
+                    closedir(d);
+                }
+            }
+        }
+        if (names && files != before) {
+            if (tt::try_vec_grow(*names, names->size() + 1)) names->push_back(re->d_name);
+        }
     }
-    closedir(d);
+    closedir(rd);
 }
 
 /* removes p and what is under it; never follows a symlink out of the store */

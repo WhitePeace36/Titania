@@ -19,6 +19,7 @@
 #include "util/fd_io.h"
 #include "util/keep_errno.h"
 #include "util/open_eintr.h"
+#include "util/readlink_str.h"
 #include "util/readdir.h"
 #include "util/filetime.h"
 #include "util/host_clock.h"
@@ -513,9 +514,9 @@ static uint64_t host_boot_ft(void)
     static const uint64_t boot = [] {
         tt::KeepErrno keep_errno;
         unsigned long long bt = 0;
-        char line[256];
+        std::string line;
         FILE *f = fopen("/proc/stat", "re");
-        while (f && fgets(line, sizeof line, f) && sscanf(line, "btime %llu", &bt) != 1) {}
+        while (f && tt_getline_str(f, line) && sscanf(line.c_str(), "btime %llu", &bt) != 1) {}
         if (f) fclose(f);
         if (bt) return tt_unix_sec_to_ft100((int64_t)bt);
         return tt_boot_filetime_100ns();   /* (no /proc/stat: single cached boot FILETIME without dual-clock jitter) */

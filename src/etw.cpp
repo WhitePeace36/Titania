@@ -668,7 +668,7 @@ static bool etl_attach_fd_locked(TraceSession &s, int fd, long ncpu)
     lh.PerfFreq = 10000000LL;
     lh.StartTime = (LONGLONG)s.start_time;
     ULONG rec_sz = (ULONG)((ETL_SYS_HDR_SZ + sizeof(lh) + 7u) & ~7u);
-    if (s.etl_pos + rec_sz <= s.etl_buf.size()) {
+    if (s.etl_pos <= s.etl_buf.size() && (size_t)rec_sz <= s.etl_buf.size() - s.etl_pos) {
         etl_sys_trace_hdr sh = {};
         sh.Marker = ETL_HDR_MARKER;
         sh.Size = (USHORT)rec_sz;

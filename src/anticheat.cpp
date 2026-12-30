@@ -48,6 +48,7 @@
 #include "util/host_name.h"
 #include "util/keep_errno.h"
 #include "util/open_eintr.h"
+#include "util/readlink_str.h"
 #include "util/vdf.h"
 #include "util/win_id.h"
 #include <dirent.h>
@@ -536,21 +537,18 @@ void tt_anticheat_name_prepare(void)
     /* Static wine*-preloader already emitted PRCTL #1 (PR_SET_NAME "wine64"/"wine") before ld-linux mapped
      * libc.so.6; skip the duplicate here so the traced thread keeps the exact 3-prctl sequence. */
     bool named = false;
-    char self[PATH_MAX];
-    ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (sl > 10) {
-        self[sl] = 0;
-        if (!strcmp(self + sl - 10, "-preloader")) {
-            int fd = tt_open_eintr("/proc/self/comm", O_RDONLY | O_CLOEXEC);
-            if (fd >= 0) {
-                char comm[32];
-                ssize_t cn;
-                do { cn = read(fd, comm, sizeof comm - 1); } while (cn < 0 && errno == EINTR);
-                close(fd);
-                if (cn > 0) {
-                    comm[cn] = 0;
-                    named = !strcmp(comm, TT_64 ? "wine64\n" : "wine\n");
-                }
+    std::string self;
+    if (tt_readlink_str("/proc/self/exe", self) && self.size() > 10 &&
+        self.compare(self.size() - 10, 10, "-preloader") == 0) {
+        int fd = tt_open_eintr("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char comm[32];
+            ssize_t cn;
+            do { cn = read(fd, comm, sizeof comm - 1); } while (cn < 0 && errno == EINTR);
+            close(fd);
+            if (cn > 0) {
+                comm[cn] = 0;
+                named = !strcmp(comm, TT_64 ? "wine64\n" : "wine\n");
             }
         }
     }

@@ -11,6 +11,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
+#include "util/readlink_str.h"
 #include "util/try_alloc.h"
 
 #include <new>
@@ -116,15 +117,16 @@ bool prof_switches_split(const tt_thread *t, uint32_t *vol_out, uint32_t *invol_
         return true;
     }
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return false;
-    char s[256];
-    snprintf(s, sizeof s, "/proc/self/task/%d/status", (int)t->tid);
-    FILE *f = fopen(s, "re");
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/task/%d/status", (int)t->tid);
+    FILE *f = fopen(path, "re");
     if (!f) return false;
     unsigned long long v = 0, nv = 0, tmp = 0;
     int got = 0;
-    while (fgets(s, sizeof s, f)) {
-        if (sscanf(s, "voluntary_ctxt_switches: %llu", &tmp) == 1) { v = tmp; got |= 1; }
-        else if (sscanf(s, "nonvoluntary_ctxt_switches: %llu", &tmp) == 1) { nv = tmp; got |= 2; }
+    std::string line;
+    while (tt_getline_str(f, line)) {
+        if (sscanf(line.c_str(), "voluntary_ctxt_switches: %llu", &tmp) == 1) { v = tmp; got |= 1; }
+        else if (sscanf(line.c_str(), "nonvoluntary_ctxt_switches: %llu", &tmp) == 1) { nv = tmp; got |= 2; }
     }
     fclose(f);
     if (got != 3) return false;
