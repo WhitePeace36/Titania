@@ -1554,15 +1554,16 @@ struct EvStorePin {
     }
 };
 
-HRESULT tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const std::u16string &ev_name,
-                            const VARIANT &v, bool ie9)
+HRESULT WINAPI tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const char16_t *ev_name,
+                                   const VARIANT &v, bool ie9)
 {
     if (!st) return E_INVALIDARG;
+    const char16_t *nm = ev_name ? ev_name : u"";
     if (v.vt == VT_EMPTY) {
         if (!ie9) return E_NOTIMPL;
         std::shared_ptr<VariantBox> old;
         {
-            std::u16string key = normalize_ev_name(ev_name, true);
+            std::u16string key = normalize_ev_name(nm, true);
             tt::ScopedLock l(st->mu_);
             auto it = st->on_handlers_.find(key);
             if (it != st->on_handlers_.end()) { old = std::move(it->second); st->on_handlers_.erase(it); }
@@ -1572,7 +1573,7 @@ HRESULT tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const s
     if (v.vt == VT_NULL || (v.vt == VT_DISPATCH && v.pdispVal == nullptr)) {
         std::shared_ptr<VariantBox> old;
         {
-            std::u16string key = normalize_ev_name(ev_name, true);
+            std::u16string key = normalize_ev_name(nm, true);
             tt::ScopedLock l(st->mu_);
             auto it = st->on_handlers_.find(key);
             if (it != st->on_handlers_.end()) { old = std::move(it->second); st->on_handlers_.erase(it); }
@@ -1584,7 +1585,7 @@ HRESULT tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const s
             /* IE9+ ignores non-dispatch string assignment to on* property */
             std::shared_ptr<VariantBox> old;
             {
-                std::u16string key = normalize_ev_name(ev_name, true);
+                std::u16string key = normalize_ev_name(nm, true);
                 tt::ScopedLock l(st->mu_);
                 auto it = st->on_handlers_.find(key);
                 if (it != st->on_handlers_.end()) { old = std::move(it->second); st->on_handlers_.erase(it); }
@@ -1597,7 +1598,7 @@ HRESULT tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const s
     tt::Box<EvStorePin, EvStorePin::drop> pin;
     if (!pin) return E_OUTOFMEMORY;
     pin->st = st;
-    pin->key = normalize_ev_name(ev_name, true);
+    pin->key = normalize_ev_name(nm, true);
     EventTargetStore *stp = pin->st.get();
     auto box = VariantBox::copy_from(v);
     if (!box) return E_OUTOFMEMORY;
@@ -1617,15 +1618,15 @@ HRESULT tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const s
     return S_OK;
 }
 
-HRESULT tt_mshtml_ev_get_on(const std::shared_ptr<EventTargetStore> &st, const std::u16string &ev_name,
-                            VARIANT *out)
+HRESULT WINAPI tt_mshtml_ev_get_on(const std::shared_ptr<EventTargetStore> &st, const char16_t *ev_name,
+                                   VARIANT *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER;
     tt_VariantInit(out);
     if (!st) { out->vt = VT_NULL; return S_OK; }
     std::shared_ptr<VariantBox> snap;
     {
-        std::u16string key = normalize_ev_name(ev_name, true);
+        std::u16string key = normalize_ev_name(ev_name ? ev_name : u"", true);
         tt::ScopedLock l(st->mu_);
         auto it = st->on_handlers_.find(key);
         if (it != st->on_handlers_.end()) snap = it->second;
@@ -1634,8 +1635,8 @@ HRESULT tt_mshtml_ev_get_on(const std::shared_ptr<EventTargetStore> &st, const s
     return copy_variant_box_ev(std::move(snap), out);
 }
 
-HRESULT tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, BSTR ev_name,
-                            IDispatch *disp, VARIANT_BOOL *pfResult)
+HRESULT WINAPI tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, BSTR ev_name,
+                                   IDispatch *disp, VARIANT_BOOL *pfResult)
 {
     if (pfResult) {
         if (!tt_mem_writable(pfResult, sizeof(VARIANT_BOOL))) return E_POINTER;
@@ -1665,7 +1666,7 @@ HRESULT tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, BSTR ev
     return S_OK;
 }
 
-HRESULT tt_mshtml_ev_detach(const std::shared_ptr<EventTargetStore> &st, BSTR ev_name, IDispatch *disp)
+HRESULT WINAPI tt_mshtml_ev_detach(const std::shared_ptr<EventTargetStore> &st, BSTR ev_name, IDispatch *disp)
 {
     if (!st) return S_OK;
     tt::ComBox<IDispatch> dropped;
@@ -1688,8 +1689,8 @@ HRESULT tt_mshtml_ev_detach(const std::shared_ptr<EventTargetStore> &st, BSTR ev
     return S_OK;
 }
 
-HRESULT tt_mshtml_ev_add_listener(const std::shared_ptr<EventTargetStore> &st, BSTR type,
-                                  IDispatch *listener, VARIANT_BOOL useCapture)
+HRESULT WINAPI tt_mshtml_ev_add_listener(const std::shared_ptr<EventTargetStore> &st, BSTR type,
+                                         IDispatch *listener, VARIANT_BOOL useCapture)
 {
     if (!st) return E_INVALIDARG;
     tt::Box<EvStorePin, EvStorePin::drop> pin;
@@ -1722,8 +1723,8 @@ HRESULT tt_mshtml_ev_add_listener(const std::shared_ptr<EventTargetStore> &st, B
     return S_OK;
 }
 
-HRESULT tt_mshtml_ev_remove_listener(const std::shared_ptr<EventTargetStore> &st, BSTR type,
-                                     IDispatch *listener, VARIANT_BOOL useCapture)
+HRESULT WINAPI tt_mshtml_ev_remove_listener(const std::shared_ptr<EventTargetStore> &st, BSTR type,
+                                            IDispatch *listener, VARIANT_BOOL useCapture)
 {
     if (!st) return S_OK;
     tt::ComBox<IDispatch> dropped;

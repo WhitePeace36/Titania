@@ -2052,7 +2052,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         return S_OK;
     }
 
-    HRESULT core_put_tdec_bool(const char16_t *kw, VARIANT_BOOL v)
+    HRESULT WINAPI core_put_tdec_bool(const char16_t *kw, VARIANT_BOOL v)
     {
         if (read_only_) return kReadOnlyErr_s;
         pthread_mutex_lock(&store_->mu_);
@@ -2079,7 +2079,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         return S_OK;
     }
 
-    HRESULT core_get_tdec_bool(const char16_t *kw, VARIANT_BOOL *p)
+    HRESULT WINAPI core_get_tdec_bool(const char16_t *kw, VARIANT_BOOL *p)
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
         *p = VARIANT_FALSE;
@@ -2093,7 +2093,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         return S_OK;
     }
 
-    HRESULT core_put_pixel(const char *base_prop, LONG v)
+    HRESULT WINAPI core_put_pixel(const char *base_prop, LONG v)
     {
         if (read_only_) return kReadOnlyErr_s;
         std::u16string val = format_double_u16((double)v) + u"px";
@@ -2105,7 +2105,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         return S_OK;
     }
 
-    HRESULT core_get_pixel(const char *base_prop, LONG *p)
+    HRESULT WINAPI core_get_pixel(const char *base_prop, LONG *p)
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
         *p = 0;
@@ -2128,7 +2128,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         return S_OK;
     }
 
-    HRESULT core_put_pos(const char *base_prop, float v)
+    HRESULT WINAPI core_put_pos(const char *base_prop, float v)
     {
         if (read_only_) return kReadOnlyErr_s;
         std::u16string val = format_double_u16((double)v) + u"px";
@@ -2140,7 +2140,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         return S_OK;
     }
 
-    HRESULT core_get_pos(const char *base_prop, float *p)
+    HRESULT WINAPI core_get_pos(const char *base_prop, float *p)
     {
         if (!p || !tt_mem_writable(p, sizeof(float))) return E_POINTER;
         *p = 0.0f;
@@ -2154,7 +2154,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         return S_OK;
     }
 
-    HRESULT core_set_attribute(BSTR name, VARIANT val, LONG flags)
+    HRESULT WINAPI core_set_attribute(BSTR name, VARIANT val, LONG flags)
     {
         (void)flags;
         if (read_only_) return kReadOnlyErr_s;
@@ -2183,7 +2183,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         return S_OK;
     }
 
-    HRESULT core_get_attribute(BSTR name, LONG flags, VARIANT *val)
+    HRESULT WINAPI core_get_attribute(BSTR name, LONG flags, VARIANT *val)
     {
         (void)flags;
         if (!val) return E_INVALIDARG;
@@ -2218,7 +2218,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         return S_OK;
     }
 
-    HRESULT core_remove_attribute(BSTR name, LONG flags, VARIANT_BOOL *ok)
+    HRESULT WINAPI core_remove_attribute(BSTR name, LONG flags, VARIANT_BOOL *ok)
     {
         (void)flags;
         if (ok) {
@@ -2280,7 +2280,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         return true;
     }
 
-    HRESULT disp_invoke_common(DISPID id, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes)
+    HRESULT WINAPI disp_invoke_common(DISPID id, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes)
     {
         if (pvarRes) {
             if (!tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
@@ -2837,7 +2837,7 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
         return S_OK;
     }
 
-    HRESULT cur_get_bool(const char *prop_camel, VARIANT_BOOL *p)
+    HRESULT WINAPI cur_get_bool(const char *prop_camel, VARIANT_BOOL *p)
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
         *p = VARIANT_FALSE;

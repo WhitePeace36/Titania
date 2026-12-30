@@ -25164,3 +25164,10 @@ src/kernelbase_win10_sec.cpp          ^test_h53_p2_uni6_stackguid_1440\b
 src/ntdll_proc_rtl.cpp                ^test_h53_p2_uni6_stackguid_1440\b
 src/ntdll_thread.cpp                  ^test_h53_p2_uni6_stackguid_1440\b
 tests/test_h53_p2_uni6_stackguid_1440.c ^test_h53_p2_uni6_stackguid_1440\b
+src/mshtml_internal.h                 ^test_h53_tail_mshtml_net_1440\b
+src/mshtml_events.cpp                 ^test_h53_tail_mshtml_net_1440\b
+src/mshtml_style.cpp                  ^test_h53_tail_mshtml_net_1440\b
+src/mshtml_doc.cpp                    ^test_h53_tail_mshtml_net_1440\b
+src/netapi32_internal.h               ^test_h53_tail_mshtml_net_1440\b
+src/netapi32.cpp                      ^test_h53_tail_mshtml_net_1440\b
+tests/test_h53_tail_mshtml_net_1440.c ^test_h53_tail_mshtml_net_1440\b

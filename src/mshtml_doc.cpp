@@ -2147,8 +2147,7 @@ public:
         HRESULT WINAPI GetElement(void **pp) override
         {
             if (!tt_probe_out_ptr(pp)) return E_POINTER;
-            AddRef();
-            tt::UnwindUndo self_u(this, [](void *p) { if (p && !tt_unwind_ending) static_cast<SegmentObj *>(p)->Release(); });
+            tt::SelfPin<SegmentObj> self_pin(this);
             tt::ComBox<tt::IUnknown> tmp;
             pthread_mutex_lock(&mu_);
             tmp = elem_;
@@ -2170,8 +2169,6 @@ public:
                     }
                 }
             }
-            self_u.end();
-            Release();
             return hr;
         }
         HRESULT WINAPI SetPrimary(BOOL f) override { pthread_mutex_lock(&mu_); primary_ = f ? TRUE : FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -2202,8 +2199,7 @@ public:
         ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
         HRESULT WINAPI SetSelectionType(DWORD eType, void *pListener) override
         {
-            AddRef();
-            tt::UnwindUndo self_u(this, [](void *p) { static_cast<SelectionServicesObj *>(p)->Release(); });
+            tt::SelfPin<SelectionServicesObj> self_pin(this);
             tt::ComBox<tt::IUnknown> nb;
             HRESULT hr = S_OK;
             if (pListener) {
@@ -2222,8 +2218,6 @@ public:
                 listener_ = std::move(nb);
                 pthread_mutex_unlock(&mu_);
             }
-            self_u.end();
-            Release();
             return hr;
         }
         HRESULT WINAPI GetMarkupContainer(void **pp) override
@@ -2257,8 +2251,7 @@ public:
                 if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
                 *pp = nullptr;
             }
-            AddRef();
-            tt::UnwindUndo self_u(this, [](void *p) { static_cast<SelectionServicesObj *>(p)->Release(); });
+            tt::SelfPin<SelectionServicesObj> self_pin(this);
             tt::ComBox<tt::IUnknown> eb;
             HRESULT hr = S_OK;
             if (pElem) {
@@ -2282,16 +2275,13 @@ public:
                     seg->Release();
                 }
             }
-            self_u.end();
-            Release();
             return hr;
         }
         HRESULT WINAPI RemoveSegment(void *) override { return S_OK; }
         HRESULT WINAPI GetSelectionServicesListener(void **pp) override
         {
             if (!tt_probe_out_ptr(pp)) return E_POINTER;
-            AddRef();
-            tt::UnwindUndo self_u(this, [](void *p) { if (p && !tt_unwind_ending) static_cast<SelectionServicesObj *>(p)->Release(); });
+            tt::SelfPin<SelectionServicesObj> self_pin(this);
             tt::ComBox<tt::IUnknown> tmp;
             pthread_mutex_lock(&mu_);
             tmp = listener_;
@@ -2313,8 +2303,6 @@ public:
                     }
                 }
             }
-            self_u.end();
-            Release();
             return hr;
         }
     };

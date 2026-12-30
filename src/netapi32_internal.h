@@ -224,7 +224,15 @@ bool read_guest_astr(LPCSTR p, std::string &out, size_t max_chars = 32768);
 bool probe_guest_wstr(LPCWSTR p, size_t max_chars = 32768);
 std::u16string local_computer_u16();
 std::u16string local_user_u16();
-bool is_local_server(LPCWSTR server, DWORD *err_out = nullptr);
+DWORD WINAPI check_local_server(LPCWSTR server);
+inline bool is_local_server(LPCWSTR server, DWORD *err_out = nullptr)
+{
+    if (!server) return true;
+    DWORD err = check_local_server(server);
+    if (!err) return true;
+    if (err_out) *err_out = err;
+    return false;
+}
 bool valid_account_name(const std::u16string &s, size_t max_len);
 
 /* Join / computer-name state accessors (thread-safe, backed by NetState in src/netapi32.cpp) */
@@ -239,11 +247,11 @@ DWORD remove_alternate_computer_name(const std::u16string &name);
 /* Shared NetApiBuffer & core delegates (defined in src/netapi32.cpp) */
 DWORD buf_alloc(DWORD byte_count, LPVOID *buffer);
 DWORD buf_free(LPVOID buffer);
-DWORD server_enum_ex(LPCWSTR servername, DWORD level, LPBYTE *bufptr, DWORD prefmaxlen,
+DWORD WINAPI server_enum_ex(LPCWSTR servername, DWORD level, LPBYTE *bufptr, DWORD prefmaxlen,
     LPDWORD entriesread, LPDWORD totalentries, DWORD servertype, LPCWSTR domain, LPCWSTR first_name);
 UCHAR netbios_call(void *pncb);
 DWORD netbios_api_status(DWORD nb_status);   /* NetpNetBiosStatusToApiStatus */
-bool  dc_ctx_valid(HANDLE ctx);              /* a live DsGetDcOpen context */
+bool  WINAPI dc_ctx_valid(HANDLE ctx);       /* a live DsGetDcOpen context */
 void  dc_ctx_close(HANDLE ctx);
 
 /* Shared implementations defined in src/netapi32_ext.cpp, referenced by srvcli/netapi32/netutils */

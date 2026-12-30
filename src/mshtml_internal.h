@@ -401,17 +401,17 @@ struct EventChainNode {
 };
 
 std::shared_ptr<EventTargetStore> tt_mshtml_create_event_store();
-HRESULT tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const std::u16string &ev_name,
-                            const VARIANT &v, bool ie9);
-HRESULT tt_mshtml_ev_get_on(const std::shared_ptr<EventTargetStore> &st, const std::u16string &ev_name,
-                            VARIANT *out);
-HRESULT tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, BSTR ev_name,
-                            IDispatch *disp, VARIANT_BOOL *pfResult);
-HRESULT tt_mshtml_ev_detach(const std::shared_ptr<EventTargetStore> &st, BSTR ev_name, IDispatch *disp);
-HRESULT tt_mshtml_ev_add_listener(const std::shared_ptr<EventTargetStore> &st, BSTR type,
-                                  IDispatch *listener, VARIANT_BOOL useCapture);
-HRESULT tt_mshtml_ev_remove_listener(const std::shared_ptr<EventTargetStore> &st, BSTR type,
-                                     IDispatch *listener, VARIANT_BOOL useCapture);
+HRESULT WINAPI tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const char16_t *ev_name,
+                                   const VARIANT &v, bool ie9);
+HRESULT WINAPI tt_mshtml_ev_get_on(const std::shared_ptr<EventTargetStore> &st, const char16_t *ev_name,
+                                   VARIANT *out);
+HRESULT WINAPI tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, BSTR ev_name,
+                                   IDispatch *disp, VARIANT_BOOL *pfResult);
+HRESULT WINAPI tt_mshtml_ev_detach(const std::shared_ptr<EventTargetStore> &st, BSTR ev_name, IDispatch *disp);
+HRESULT WINAPI tt_mshtml_ev_add_listener(const std::shared_ptr<EventTargetStore> &st, BSTR type,
+                                         IDispatch *listener, VARIANT_BOOL useCapture);
+HRESULT WINAPI tt_mshtml_ev_remove_listener(const std::shared_ptr<EventTargetStore> &st, BSTR type,
+                                            IDispatch *listener, VARIANT_BOOL useCapture);
 HRESULT tt_mshtml_ev_cp_advise(const std::shared_ptr<EventTargetStore> &st, const GUID &diid,
                                bool takes_event_arg, tt::IUnknown *sink, DWORD *cookie);
 HRESULT tt_mshtml_ev_cp_unadvise(const std::shared_ptr<EventTargetStore> &st, DWORD cookie);

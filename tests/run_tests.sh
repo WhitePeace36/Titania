@@ -10445,6 +10445,7 @@ run "test_h53_p1_uni3_uni4_1440 (Hunt 53 P1 H53-UNI-03 BSTR + H53-UNI-04 getline
 run "test_h53_p1_com3_xps_1440 (Bug Hunt 53 P1 H53-COM-03/05, H53-DLK-02/04/09, H53-AV-04, H53-UNI-02/03/04, xps CopyTo 64K)" "TEST_H53_P1_COM3_XPS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h53_p1_com3_xps_1440.exe
 run "test_h53_p2_prf8_av6_1440 (H53-PRF-08 WINAPI dispatchers, H53-UNI-04 tt_getline_str, H53-AV-06 >4096-char guest strings)" "TEST_H53_P2_PRF8_AV6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h53_p2_prf8_av6_1440.exe
 run "test_h53_p2_uni5_com5_1440 (H53-UNI-05 + H53-PRF-08 dcomp/dbghelp/combase/msi deep trees + H53-AV-02/04 comctl32/dnsapi + H53-COM-05 SelfPin + H53-DLK-09 NoStop cleanup)" "TEST_H53_P2_UNI5_COM5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h53_p2_uni5_com5_1440.exe
+run "test_h53_tail_mshtml_net_1440 (Hunt 53 tail: H53-PRF-08 mshtml/netapi32 WINAPI XMM spillers + H53-COM-05 mshtml_doc SelfPin)" "TEST_H53_TAIL_MSHTML_NET_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h53_tail_mshtml_net_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

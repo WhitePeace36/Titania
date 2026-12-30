@@ -849,36 +849,34 @@ static std::u16string local_user_u16()
     return tt_utf8_to_u16(tt_user_name());
 }
 
-static bool is_local_server(LPCWSTR server, DWORD *err_out = nullptr, bool bad_netpath = false)
+static DWORD WINAPI check_local_server_impl(LPCWSTR server, bool bad_netpath)
 {
-    if (!server) return true;
+    if (!server) return 0;
     std::u16string s;
-    if (!read_guest_wstr(server, s, 512)) {
-        if (err_out) *err_out = ERROR_NOACCESS;
-        return false;
-    }
-    if (s.empty()) return true;
+    if (!read_guest_wstr(server, s, 512)) return ERROR_NOACCESS;
+    if (s.empty()) return 0;
     if (s[0] == '\\') {
-        if (s.size() < 3 || s[1] != '\\') {
-            if (err_out) *err_out = 123 /* ERROR_INVALID_NAME */;
-            return false;
-        }
+        if (s.size() < 3 || s[1] != '\\') return 123 /* ERROR_INVALID_NAME */;
         s.erase(0, 2);
-        if (s.find(u'\\') != std::u16string::npos) {
-            if (err_out) *err_out = 123 /* ERROR_INVALID_NAME */;
-            return false;
-        }
+        if (s.find(u'\\') != std::u16string::npos) return 123 /* ERROR_INVALID_NAME */;
     }
-    if (s.empty() || s == u"." || ieq_u16(s, u"localhost") || s == u"127.0.0.1") return true;
-    if (ieq_u16(s, local_computer_u16())) return true;
+    if (s.empty() || s == u"." || ieq_u16(s, u"localhost") || s == u"127.0.0.1") return 0;
+    if (ieq_u16(s, local_computer_u16())) return 0;
     std::u16string dns = tt_utf8_to_u16(tt_fp::dns_host_name());
-    if (!dns.empty() && ieq_u16(s, dns)) return true;
+    if (!dns.empty() && ieq_u16(s, dns)) return 0;
     if (bad_netpath) {
         tt_set_last_error(0);
-        if (err_out) *err_out = 53u /* ERROR_BAD_NETPATH */;
-    } else {
-        if (err_out) *err_out = ERR_RPC_S_SERVER_UNAVAIL_;
+        return 53u /* ERROR_BAD_NETPATH */;
     }
+    return ERR_RPC_S_SERVER_UNAVAIL_;
+}
+
+static inline bool is_local_server(LPCWSTR server, DWORD *err_out = nullptr, bool bad_netpath = false)
+{
+    if (!server) return true;
+    DWORD err = check_local_server_impl(server, bad_netpath);
+    if (!err) return true;
+    if (err_out) *err_out = err;
     return false;
 }
 
@@ -6222,7 +6220,7 @@ bool read_guest_astr(LPCSTR p, std::string &out, size_t max_chars) { return ::re
 bool probe_guest_wstr(LPCWSTR p, size_t max_chars) { return ::probe_guest_wstr(p, max_chars); }
 std::u16string local_computer_u16() { return ::local_computer_u16(); }
 std::u16string local_user_u16() { return ::local_user_u16(); }
-bool is_local_server(LPCWSTR server, DWORD *err_out) { return ::is_local_server(server, err_out); }
+DWORD WINAPI check_local_server(LPCWSTR server) { return ::check_local_server_impl(server, false); }
 bool valid_account_name(const std::u16string &s, size_t max_len) { return ::valid_account_name(s, max_len); }
 
 void get_join_info(std::u16string &name_out, int &status_out)
@@ -6289,7 +6287,7 @@ DWORD remove_alternate_computer_name(const std::u16string &name)
 
 DWORD buf_alloc(DWORD byte_count, LPVOID *buffer) { return tt_NetApiBufferAllocate(byte_count, buffer); }
 DWORD buf_free(LPVOID buffer) { return tt_NetApiBufferFree(buffer); }
-DWORD server_enum_ex(LPCWSTR servername, DWORD level, LPBYTE *bufptr, DWORD prefmaxlen,
+DWORD WINAPI server_enum_ex(LPCWSTR servername, DWORD level, LPBYTE *bufptr, DWORD prefmaxlen,
     LPDWORD entriesread, LPDWORD totalentries, DWORD servertype, LPCWSTR domain, LPCWSTR first_name)
 {
     return tt_NetServerEnumEx(servername, level, bufptr, prefmaxlen, entriesread, totalentries, servertype, domain, first_name);
@@ -6297,7 +6295,7 @@ DWORD server_enum_ex(LPCWSTR servername, DWORD level, LPBYTE *bufptr, DWORD pref
 UCHAR netbios_call(void *pncb) { return tt_Netbios(static_cast<NCB_ *>(pncb)); }
 DWORD netbios_api_status(DWORD nb_status) { return tt_NetpNetBiosStatusToApiStatus(nb_status); }
 
-bool dc_ctx_valid(HANDLE ctx)
+bool WINAPI dc_ctx_valid(HANDLE ctx)
 {
     auto &st = net_state();
     tt::ScopedLock lk(st.mu);
