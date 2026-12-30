@@ -82,6 +82,7 @@ static __thread bool mem_lock_held;   /* whether this thread holds mem_lock (fau
  * change is made under it. vm_read lets the fault handlers and VirtualQuery read without the lock (audit: every
  * fault on every thread waited for VirtualAlloc & co. inside the signal handler once a program used PAGE_GUARD). */
 static unsigned vm_seq;
+static uint32_t vm_offlock_want;   /* atomic: bumped when vm_read() or mem_lock_slow_ms() observes contention */
 uint64_t vm_region_gen = 2;   /* even while unlocked, odd while dirty under mem_lock; invalidates per-thread region caches */
 static uint64_t vm_static_gen = 2;   /* even while unlocked, odd while a static region (MEM_IMAGE/MEM_MAPPED/exec) mutates */
 static bool vm_gen_dirty;            /* (mem_lock) region tree mutated during current hold -> vm_region_gen is odd */
@@ -133,6 +134,7 @@ static inline void *vm_internal_mmap(void *a, size_t n, int p, int f, int fd, of
 static WINAPI __attribute__((noinline, cold)) void mem_lock_slow_ms(void)
 {
     int se = errno;
+    __atomic_store_n(&vm_offlock_want, 32u, __ATOMIC_RELAXED);
     if (__builtin_expect(tt_in_fault_handler != 0, 0)) {
         /* Async-signal-safe waiter-count acquire inside SIGSEGV/SIGBUS (SIG_SUSPEND already masked):
          * avoids getenv(), tt_kuser_wait/update_lock, frame_trace, and tt_count_lock_wait clobber. */
@@ -257,6 +259,7 @@ template <class F> static bool vm_read(F &&f)
     for (int i = 0; i < 4; i++) {
         unsigned s0 = __atomic_load_n(&vm_seq, __ATOMIC_ACQUIRE);
         if (s0 & 1) {
+            __atomic_store_n(&vm_offlock_want, 32u, __ATOMIC_RELAXED);
             for (int spin = 0; spin < 64 && (s0 & 1); spin++) {
                 __builtin_ia32_pause();
                 s0 = __atomic_load_n(&vm_seq, __ATOMIC_ACQUIRE);
@@ -266,6 +269,7 @@ template <class F> static bool vm_read(F &&f)
         bool ok = f();
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&vm_seq, __ATOMIC_RELAXED) == s0) return ok;
+        __atomic_store_n(&vm_offlock_want, 32u, __ATOMIC_RELAXED);
     }
     return false;
 }
@@ -322,8 +326,22 @@ static bool vm_busy_wait_locked(uintptr_t lo, uintptr_t hi)
     }
     return waited;
 }
-/* 64 KiB: single/small-page mprotect/mmap is <1 us; dropping mem_lock + vm_busy + 2nd tree search doubles hot-path cost. */
+/* 64 KiB: single/small-page mprotect/mmap is <1 us; only drop mem_lock + vm_busy when contended or > 64 KiB. */
 static constexpr size_t VM_OFFLOCK_MIN = 64u << 10;
+static WINAPI inline bool vm_should_offlock_locked(size_t len)
+{
+    if (len > VM_OFFLOCK_MIN) return true;
+    if (__builtin_expect(__atomic_load_n(&mem_lock, __ATOMIC_RELAXED) > 1u, 0)) {
+        __atomic_store_n(&vm_offlock_want, 32u, __ATOMIC_RELAXED);
+        return true;
+    }
+    uint32_t w = __atomic_load_n(&vm_offlock_want, __ATOMIC_RELAXED);
+    if (__builtin_expect(w != 0, 0)) {
+        __atomic_store_n(&vm_offlock_want, w - 1u, __ATOMIC_RELAXED);
+        return true;
+    }
+    return false;
+}
 /* True if [lo, hi) overlaps the calling thread's active stack frame window: never drop mem_lock with a vm_busy pin
  * over our own stack, or a fault on our frame self-deadlocks in tt_vm_fault -> vm_busy_wait_locked. */
 static inline bool vm_range_on_cur_stack(uintptr_t lo, uintptr_t hi)
@@ -1163,6 +1181,7 @@ static WINAPI region_node *avl_rot_right(region_node *y)
 static WINAPI void avl_rebalance(region_node *n)
 {
     while (n) {
+        int old_h = n->height;
         avl_update(n);
         int bf = avl_bf(n);
         if (bf > 1) {
@@ -1172,6 +1191,7 @@ static WINAPI void avl_rebalance(region_node *n)
             if (avl_bf(n->right) > 0) avl_rot_right(n->right);
             n = avl_rot_left(n);
         }
+        if (n->height == old_h) break;
         n = n->parent;
     }
 }
@@ -1245,12 +1265,35 @@ static WINAPI region_node *region_insert(region r)
     avl_rebalance(p);
     return n;
 }
+static WINAPI region_node *region_insert_after(region_node *prev, region r)
+{
+    if (!prev) return region_insert(r);
+    region_node *n = region_node_alloc();
+    if (!n) return NULL;
+    vm_mark_dirty(region_is_static(r.type, r.prot));
+    rstore(n->r, r); wlink(n->left, NULL); wlink(n->right, NULL); n->height = 1;
+    region_node *p;
+    if (!prev->right) {
+        p = prev;
+        wlink(n->parent, p);
+        wlink(p->right, n);
+    } else {
+        p = prev->right;
+        while (p->left) p = p->left;
+        wlink(n->parent, p);
+        wlink(p->left, n);
+    }
+    avl_rebalance(p);
+    return n;
+}
+static int vm_ws_evicted;   /* atomic: count of active ws_evict ranges */
 static void ws_evict_remove_locked(uintptr_t a, uintptr_t e);
 static WINAPI __attribute__((noinline, cold)) void ws_evict_remove_locked_ms(uintptr_t a, uintptr_t e) { ws_evict_remove_locked(a, e); }
 static WINAPI void region_erase(region_node *z, bool merge = false)
 {
     vm_mark_dirty(region_is_static(z->r.type, z->r.prot));
-    if (!merge) ws_evict_remove_locked_ms((uintptr_t)z->r.base, (uintptr_t)(z->r.base + z->r.size));
+    if (__builtin_expect(!merge && __atomic_load_n(&vm_ws_evicted, __ATOMIC_RELAXED) != 0, 0))
+        ws_evict_remove_locked_ms((uintptr_t)z->r.base, (uintptr_t)(z->r.base + z->r.size));
     region_node *rebal = NULL;
     if (!z->left || !z->right) {
         region_node *ch = z->left ? z->left : z->right, *p = z->parent;
@@ -1263,6 +1306,7 @@ static WINAPI void region_erase(region_node *z, bool merge = false)
         /* Relink in-order successor s into z's slot so s keeps its pointer identity. */
         region_node *s = z->right;
         while (s->left) s = s->left;
+        s->height = z->height;   /* preserve pre-erase slot height for avl_rebalance early-break */
         if (s->parent == z) {
             wlink(s->left, z->left); wlink(s->left->parent, s);
             wlink(s->parent, z->parent);
@@ -1376,18 +1420,18 @@ static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state, uint16_t
         vm_mark_dirty(region_is_static(r.type, r.prot | prot));
         if (rb < a && re > end) {
             rput(n->r.size, (size_t)(a - rb));
-            region_insert((region){ a, r.alloc_base, (size_t)(end - a), prot, r.type, r.alloc_prot, ns, nf, r.awe_gen });
-            region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
+            region_node *mid = region_insert_after(n, (region){ a, r.alloc_base, (size_t)(end - a), prot, r.type, r.alloc_prot, ns, nf, r.awe_gen });
+            region_insert_after(mid ? mid : n, (region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
             return;
         } else if (rb < a) {
             rput(n->r.size, (size_t)(a - rb));
-            last_mod = region_merge_prev(region_insert((region){ a, r.alloc_base, (size_t)(re - a), prot, r.type, r.alloc_prot, ns, nf, r.awe_gen }));
+            last_mod = region_merge_prev(region_insert_after(n, (region){ a, r.alloc_base, (size_t)(re - a), prot, r.type, r.alloc_prot, ns, nf, r.awe_gen }));
         } else if (re > end) {
             rput(n->r.size, (size_t)(end - rb));
             rput(n->r.prot, prot);
             rput(n->r.state, ns);
             rput(n->r.flags, nf);
-            region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
+            region_insert_after(n, (region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
             region_merge_prev(n);
             return;
         } else {
@@ -1417,17 +1461,17 @@ static WINAPI void region_set_single_locked(region_node *n, uint8_t *a, size_t l
         region_merge_next(n);
     } else if (rb < a && re > end) {
         rput(n->r.size, (size_t)(a - rb));
-        region_insert((region){ a, r.alloc_base, len, prot, r.type, r.alloc_prot, ns, r.flags, r.awe_gen });
-        region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
+        region_node *mid = region_insert_after(n, (region){ a, r.alloc_base, len, prot, r.type, r.alloc_prot, ns, r.flags, r.awe_gen });
+        region_insert_after(mid ? mid : n, (region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
     } else if (rb < a) {
         rput(n->r.size, (size_t)(a - rb));
-        region_node *ins = region_insert((region){ a, r.alloc_base, (size_t)(re - a), prot, r.type, r.alloc_prot, ns, r.flags, r.awe_gen });
+        region_node *ins = region_insert_after(n, (region){ a, r.alloc_base, (size_t)(re - a), prot, r.type, r.alloc_prot, ns, r.flags, r.awe_gen });
         region_merge_next(ins);
     } else {
         rput(n->r.size, len);
         rput(n->r.prot, prot);
         rput(n->r.state, ns);
-        region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
+        region_insert_after(n, (region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
         if (rb > r.alloc_base) region_merge_prev(n);
     }
 }
@@ -1626,6 +1670,61 @@ template <class T, int InitCap> struct vm_span_tab {
         return true;
     }
 };
+/* Sorted, non-overlapping span helpers over vm_span_tab: O(1) empty/envelope reject + O(log N) binary search,
+ * strictly bounded for lock-free vm_read() seqlock readers and pure WINAPI inline for ms_abi fast paths. */
+template <class T> static WINAPI inline int span_lower_bound_hi(const T *arr, int n, uintptr_t x)
+{
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (rget(arr[mid].hi) <= x) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+template <class T> static inline int span_lower_bound_hi_ge(const T *arr, int n, uintptr_t x)
+{
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (rget(arr[mid].hi) < x) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+template <class T, int InitCap> static WINAPI inline int span_find(const vm_span_tab<T, InitCap> &tab, uintptr_t a)
+{
+    int n = rget(tab.count);
+    if (__builtin_expect(!n, 1)) return -1;
+    const auto *s = __atomic_load_n(&tab.cur, __ATOMIC_ACQUIRE);
+    if (n > s->cap) n = s->cap;
+    const T *arr = s->items;
+    if (a < rget(arr[0].lo) || a >= rget(arr[n - 1].hi)) return -1;
+    int i = span_lower_bound_hi(arr, n, a);
+    return (i < n && a >= rget(arr[i].lo) && a < rget(arr[i].hi)) ? i : -1;
+}
+template <class T, int InitCap> static WINAPI inline bool span_overlaps(const vm_span_tab<T, InitCap> &tab, uintptr_t a, uintptr_t e)
+{
+    int n = rget(tab.count);
+    if (__builtin_expect(!n, 1)) return false;
+    const auto *s = __atomic_load_n(&tab.cur, __ATOMIC_ACQUIRE);
+    if (n > s->cap) n = s->cap;
+    const T *arr = s->items;
+    if (e <= rget(arr[0].lo) || a >= rget(arr[n - 1].hi)) return false;
+    int i = span_lower_bound_hi(arr, n, a);
+    return i < n && rget(arr[i].lo) < e && rget(arr[i].hi) > a;
+}
+template <class T, int InitCap> static WINAPI inline bool span_covers(const vm_span_tab<T, InitCap> &tab, uintptr_t a, uintptr_t e)
+{
+    int n = rget(tab.count);
+    if (__builtin_expect(!n, 1)) return false;
+    const auto *s = __atomic_load_n(&tab.cur, __ATOMIC_ACQUIRE);
+    if (n > s->cap) n = s->cap;
+    const T *arr = s->items;
+    if (a < rget(arr[0].lo) || e > rget(arr[n - 1].hi)) return false;
+    int i = span_lower_bound_hi(arr, n, a);
+    return i < n && rget(arr[i].lo) <= a && rget(arr[i].hi) >= e;
+}
 /* PAGE_GUARD on memory that has no region: stacks of host threads (a console handler runs on one), whatever else the
  * host mapped. VirtualProtect notes the range and the protection behind the guard here (mem_lock), so that the
  * first touch lifts it like any other guard page. Bug: such pages were made inaccessible and stayed so (no
@@ -1634,6 +1733,7 @@ struct host_guard { uintptr_t lo, hi; DWORD prot; };
 static vm_span_tab<host_guard, 128> hguard_tab;
 static auto &hguard = hguard_tab.data;
 static auto &nhguard = hguard_tab.count;
+static int vm_host_guards;   /* atomic: live count of active hguard ranges */
 /* the pages whose guard a fault took off last, with their protection since: a second thread's fault there is retried. lift: which one this was */
 static struct { uintptr_t page; DWORD prot; unsigned lift; } hguard_lifted[4]; static unsigned hguard_nlifted;
 /* Guest-applied PAGE_NOACCESS on committed host memory (stack/heap, outside regions[]): kept separate from
@@ -1643,13 +1743,97 @@ struct host_noacc { uintptr_t lo, hi; };
 static vm_span_tab<host_noacc, 256> hnoacc_tab;
 static auto &hnoacc = hnoacc_tab.data;
 static auto &nhnoacc = hnoacc_tab.count;
-static int vm_host_noacc;   /* atomic: whether hnoacc has ever been used */
+static int vm_host_noacc;   /* atomic: live count of active hnoacc ranges */
 /* Pages evicted from the working set by VirtualProtect(PAGE_NOACCESS) -> accessible protection: kept
  * PROT_NONE until first touch (tt_vm_fault / tt_vm_ws_materialize restores real prot) so QueryWorkingSetEx reports Valid=0. */
 static vm_span_tab<host_noacc, 256> ws_evict_tab;
 static auto &ws_evict = ws_evict_tab.data;
 static auto &nws_evict = ws_evict_tab.count;
-static int vm_ws_evicted;   /* atomic: count of active ws_evict ranges */
+static inline void span_copy_elem(host_noacc &dst, const host_noacc &src)
+{
+    rput(dst.lo, rget(src.lo));
+    rput(dst.hi, rget(src.hi));
+}
+static inline void span_copy_elem(host_guard &dst, const host_guard &src)
+{
+    rput(dst.lo, rget(src.lo));
+    rput(dst.hi, rget(src.hi));
+    rput(dst.prot, rget(src.prot));
+}
+template <class T, int InitCap, class OomFn>
+static void span_remove_locked(vm_span_tab<T, InitCap> &tab, uintptr_t a, uintptr_t e, int *live_atomic, OomFn &&on_split_oom)
+{
+    int n = rget(tab.count);
+    if (!n || a >= e) return;
+    T *arr = tab.data;
+    if (e <= rget(arr[0].lo) || a >= rget(arr[n - 1].hi)) return;
+    int k = span_lower_bound_hi(arr, n, a);
+    if (k >= n || rget(arr[k].lo) >= e) return;
+    uintptr_t glo = rget(arr[k].lo), ghi = rget(arr[k].hi);
+    if (glo < a && e < ghi) {
+        if (tab.ensure_locked(n + 1)) {
+            arr = tab.data;
+            for (int j = n; j > k + 1; j--) span_copy_elem(arr[j], arr[j - 1]);
+            span_copy_elem(arr[k + 1], arr[k]);
+            rput(arr[k].hi, a);
+            rput(arr[k + 1].lo, e);
+            rput(arr[k + 1].hi, ghi);
+            n++;
+            rput(tab.count, n);
+            __atomic_store_n(live_atomic, n, __ATOMIC_RELEASE);
+        } else {
+            T saved = arr[k];
+            rput(arr[k].hi, a);
+            on_split_oom(e, ghi, saved);
+        }
+        return;
+    }
+    if (glo < a) { rput(arr[k].hi, a); k++; }
+    int del_start = k;
+    while (k < n && rget(arr[k].hi) <= e) k++;
+    if (k < n && rget(arr[k].lo) < e) rput(arr[k].lo, e);
+    int drop = k - del_start;
+    if (drop > 0) {
+        for (int j = del_start; j < n - drop; j++) span_copy_elem(arr[j], arr[j + drop]);
+        n -= drop;
+        rput(tab.count, n);
+        __atomic_store_n(live_atomic, n, __ATOMIC_RELEASE);
+    }
+}
+template <int InitCap>
+static bool span_add_coalesced_locked(vm_span_tab<host_noacc, InitCap> &tab, uintptr_t a, uintptr_t e, int *live_atomic)
+{
+    if (a >= e) return true;
+    int n = rget(tab.count);
+    host_noacc *arr = tab.data;
+    int lo_i = span_lower_bound_hi_ge(arr, n, a);
+    int hi_i = lo_i;
+    while (hi_i < n && rget(arr[hi_i].lo) <= e) hi_i++;
+    if (hi_i > lo_i) {
+        uintptr_t nlo = rget(arr[lo_i].lo), nhi = rget(arr[hi_i - 1].hi);
+        if (nlo < a) a = nlo;
+        if (nhi > e) e = nhi;
+        rput(arr[lo_i].lo, a);
+        rput(arr[lo_i].hi, e);
+        int drop = hi_i - lo_i - 1;
+        if (drop > 0) {
+            for (int j = lo_i + 1; j < n - drop; j++) span_copy_elem(arr[j], arr[j + drop]);
+            n -= drop;
+            rput(tab.count, n);
+            __atomic_store_n(live_atomic, n, __ATOMIC_RELEASE);
+        }
+        return true;
+    }
+    if (!tab.ensure_locked(n + 1)) return false;
+    arr = tab.data;
+    for (int j = n; j > lo_i; j--) span_copy_elem(arr[j], arr[j - 1]);
+    rput(arr[lo_i].lo, a);
+    rput(arr[lo_i].hi, e);
+    n++;
+    rput(tab.count, n);
+    __atomic_store_n(live_atomic, n, __ATOMIC_RELEASE);
+    return true;
+}
 /* What is touched must be known only to a program that asks (tt_vm_page_ws_evicted). Until it does, and after WS_EXACT faults, a fault opens
  * the whole 64 KiB unit: one signal instead of one for each page.
  * shortcut: the first question may then find untouched pages of a unit in use valid that Windows has out; count for ever if a program minds */
@@ -1672,101 +1856,20 @@ static void ws_evict_restore_range_locked(uintptr_t a, uintptr_t e)
         p = seg_end;
     }
 }
-static int ws_evict_find(uintptr_t a)
-{
-    const auto *s = __atomic_load_n(&ws_evict_tab.cur, __ATOMIC_ACQUIRE);
-    int n = rget(nws_evict);
-    if (n > s->cap) n = s->cap;
-    const host_noacc *arr = s->items;
-    for (int k = 0; k < n; k++) {
-        uintptr_t lo = rget(arr[k].lo), hi = rget(arr[k].hi);
-        if (a >= lo && a < hi) return k;
-    }
-    return -1;
-}
-static bool ws_evict_overlaps_locked(uintptr_t a, uintptr_t e)
-{
-    int n = rget(nws_evict);
-    if (__builtin_expect(!n, 1)) return false;
-    const auto *s = __atomic_load_n(&ws_evict_tab.cur, __ATOMIC_ACQUIRE);
-    if (n > s->cap) n = s->cap;
-    const host_noacc *arr = s->items;
-    for (int k = 0; k < n; k++) {
-        uintptr_t glo = rget(arr[k].lo), ghi = rget(arr[k].hi);
-        if (ghi > a && glo < e) return true;
-    }
-    return false;
-}
-static bool ws_evict_covers_locked(uintptr_t a, uintptr_t e)
-{
-    int n = rget(nws_evict);
-    if (__builtin_expect(!n, 1)) return false;
-    const auto *s = __atomic_load_n(&ws_evict_tab.cur, __ATOMIC_ACQUIRE);
-    if (n > s->cap) n = s->cap;
-    const host_noacc *arr = s->items;
-    for (int k = 0; k < n; k++) {
-        if (rget(arr[k].lo) <= a && rget(arr[k].hi) >= e) return true;
-    }
-    return false;
-}
+static int ws_evict_find(uintptr_t a) { return span_find(ws_evict_tab, a); }
+static WINAPI inline bool ws_evict_overlaps_locked_ms(uintptr_t a, uintptr_t e) { return span_overlaps(ws_evict_tab, a, e); }
+static bool ws_evict_overlaps_locked(uintptr_t a, uintptr_t e) { return ws_evict_overlaps_locked_ms(a, e); }
+static bool ws_evict_covers_locked(uintptr_t a, uintptr_t e) { return span_covers(ws_evict_tab, a, e); }
 static void ws_evict_remove_locked(uintptr_t a, uintptr_t e)
 {
-    int n = rget(nws_evict);
-    if (!n) return;
-    for (int k = 0; k < n; k++) {
-        uintptr_t glo = rget(ws_evict[k].lo), ghi = rget(ws_evict[k].hi);
-        if (ghi <= a || glo >= e) continue;
-        if (glo < a && e < ghi) {
-            rput(ws_evict[k].hi, a);
-            if (ws_evict_tab.ensure_locked(n + 1)) {
-                rput(ws_evict[n].lo, e);
-                rput(ws_evict[n].hi, ghi);
-                n++;
-                rput(nws_evict, n);
-            } else {
-                /* OOM on middle split: immediately restore real mprotect on tail [e, ghi) so it never stays PROT_NONE untracked. */
-                ws_evict_restore_range_locked(e, ghi);
-            }
-        } else if (glo < a) rput(ws_evict[k].hi, a);
-        else if (e < ghi) rput(ws_evict[k].lo, e);
-        else {
-            n--;
-            if (k < n) {
-                rput(ws_evict[k].lo, rget(ws_evict[n].lo));
-                rput(ws_evict[k].hi, rget(ws_evict[n].hi));
-            }
-            rput(nws_evict, n);
-            k--;
-        }
-    }
-    __atomic_store_n(&vm_ws_evicted, n, __ATOMIC_RELEASE);
+    span_remove_locked(ws_evict_tab, a, e, &vm_ws_evicted, [](uintptr_t lo, uintptr_t hi, const host_noacc &) {
+        /* OOM on middle split: immediately restore real mprotect on tail [lo, hi) so it never stays PROT_NONE untracked. */
+        ws_evict_restore_range_locked(lo, hi);
+    });
 }
 static bool ws_evict_add_locked(uintptr_t a, uintptr_t e)
 {
-    ws_evict_remove_locked(a, e);
-    int n = rget(nws_evict);
-    for (int k = 0; k < n; k++) {
-        uintptr_t glo = rget(ws_evict[k].lo), ghi = rget(ws_evict[k].hi);
-        if (ghi == a) {
-            a = glo;
-            n--;
-            if (k < n) { rput(ws_evict[k].lo, rget(ws_evict[n].lo)); rput(ws_evict[k].hi, rget(ws_evict[n].hi)); }
-            rput(nws_evict, n);
-            k--;
-        } else if (glo == e) {
-            e = ghi;
-            n--;
-            if (k < n) { rput(ws_evict[k].lo, rget(ws_evict[n].lo)); rput(ws_evict[k].hi, rget(ws_evict[n].hi)); }
-            rput(nws_evict, n);
-            k--;
-        }
-    }
-    if (!ws_evict_tab.ensure_locked(n + 1)) return false;
-    rput(ws_evict[n].lo, a);
-    rput(ws_evict[n].hi, e);
-    n++;
-    rput(nws_evict, n);
-    __atomic_store_n(&vm_ws_evicted, n, __ATOMIC_RELEASE);
+    if (!span_add_coalesced_locked(ws_evict_tab, a, e, &vm_ws_evicted)) return false;
     vm_changed();   /* (another process that cached "nothing to read there" asks again: only we can fill it) */
     return true;
 }
@@ -1843,7 +1946,7 @@ bool tt_vm_page_ws_evicted(const void *va)
         ev = __atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE) && ws_evict_find(p) >= 0;
         if (ev) return true;
         if (region_node *n = region_find((void *)p)) guarded = (rget(n->r.prot) & 0x101) != 0;
-        else if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) guarded = hguard_find(p) >= 0;
+        else if (__atomic_load_n(&vm_host_guards, __ATOMIC_ACQUIRE) != 0) guarded = hguard_find(p) >= 0;
         return true;
     };
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(false); }
@@ -1854,22 +1957,19 @@ bool tt_vm_page_ws_evicted(const void *va)
 /* (mem_lock) gives all of [lo, hi) that is out of the working set the access the table has for it */
 static bool ws_open_locked(uintptr_t lo, uintptr_t hi)
 {
-    bool any = false;
-    for (;;) {
-        uintptr_t s = 0, t = 0;
-        int n = rget(nws_evict);
-        for (int k = 0; k < n; k++) {
-            uintptr_t glo = rget(ws_evict[k].lo), ghi = rget(ws_evict[k].hi);
-            if (ghi <= lo || glo >= hi) continue;
-            s = glo > lo ? glo : lo;
-            t = ghi < hi ? ghi : hi;
-            break;
-        }
-        if (s >= t) return any;
-        ws_evict_remove_locked(s, t);
-        ws_evict_restore_range_locked(s, t);
-        any = true;
+    int n = rget(nws_evict);
+    if (!n || lo >= hi) return false;
+    const host_noacc *arr = ws_evict;
+    if (hi <= rget(arr[0].lo) || lo >= rget(arr[n - 1].hi)) return false;
+    int k = span_lower_bound_hi(arr, n, lo);
+    if (k >= n || rget(arr[k].lo) >= hi) return false;
+    for (; k < n && rget(arr[k].lo) < hi; k++) {
+        uintptr_t glo = rget(arr[k].lo), ghi = rget(arr[k].hi);
+        uintptr_t s = glo > lo ? glo : lo, t = ghi < hi ? ghi : hi;
+        if (s < t) ws_evict_restore_range_locked(s, t);
     }
+    ws_evict_remove_locked(lo, hi);
+    return true;
 }
 /* up to 64 KiB of private memory: pages that were never touched are out of the working set by themselves (mincore, as K32QueryWorkingSetEx asks) */
 static __attribute__((noinline)) bool any_resident(void *a, size_t len)
@@ -1899,113 +1999,55 @@ bool tt_vm_ws_materialize(const void *addr, size_t len)
     mem_lock_leave();
     return any;
 }
-static int hnoacc_find(uintptr_t a)
-{
-    const auto *s = __atomic_load_n(&hnoacc_tab.cur, __ATOMIC_ACQUIRE);
-    int n = rget(nhnoacc);
-    if (n > s->cap) n = s->cap;
-    const host_noacc *arr = s->items;
-    for (int k = 0; k < n; k++) {
-        uintptr_t lo = rget(arr[k].lo), hi = rget(arr[k].hi);
-        if (a >= lo && a < hi) return k;
-    }
-    return -1;
-}
+static int hnoacc_find(uintptr_t a) { return span_find(hnoacc_tab, a); }
 static void hnoacc_remove_locked(uintptr_t a, uintptr_t e)
 {
-    int n = rget(nhnoacc);
-    for (int k = 0; k < n; k++) {
-        uintptr_t glo = rget(hnoacc[k].lo), ghi = rget(hnoacc[k].hi);
-        if (ghi <= a || glo >= e) continue;
-        if (glo < a && e < ghi) {
-            rput(hnoacc[k].hi, a);
-            if (hnoacc_tab.ensure_locked(n + 1)) {
-                rput(hnoacc[n].lo, e);
-                rput(hnoacc[n].hi, ghi);
-                n++;
-                rput(nhnoacc, n);
-            }
-        } else if (glo < a) rput(hnoacc[k].hi, a);
-        else if (e < ghi) rput(hnoacc[k].lo, e);
-        else {
-            n--;
-            if (k < n) {
-                rput(hnoacc[k].lo, rget(hnoacc[n].lo));
-                rput(hnoacc[k].hi, rget(hnoacc[n].hi));
-            }
-            rput(nhnoacc, n);
-            k--;
-        }
-    }
+    span_remove_locked(hnoacc_tab, a, e, &vm_host_noacc, [](uintptr_t lo, uintptr_t hi, const host_noacc &) {
+        /* OOM on middle split: restore RW on tail [lo, hi) so host memory never stays untracked PROT_NONE. */
+        mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE);
+    });
 }
 static void hnoacc_add_locked(uintptr_t a, uintptr_t e)
 {
-    hnoacc_remove_locked(a, e);
-    /* coalesce with any touching entry */
-    int n = rget(nhnoacc);
-    for (int k = 0; k < n; k++) {
-        uintptr_t glo = rget(hnoacc[k].lo), ghi = rget(hnoacc[k].hi);
-        if (ghi == a) {
-            a = glo; n--;
-            if (k < n) { rput(hnoacc[k].lo, rget(hnoacc[n].lo)); rput(hnoacc[k].hi, rget(hnoacc[n].hi)); }
-            rput(nhnoacc, n); k--;
-        } else if (glo == e) {
-            e = ghi; n--;
-            if (k < n) { rput(hnoacc[k].lo, rget(hnoacc[n].lo)); rput(hnoacc[k].hi, rget(hnoacc[n].hi)); }
-            rput(nhnoacc, n); k--;
-        }
-    }
-    if (hnoacc_tab.ensure_locked(n + 1)) {
-        rput(hnoacc[n].lo, a);
-        rput(hnoacc[n].hi, e);
-        rput(nhnoacc, n + 1);
-        __atomic_store_n(&vm_host_noacc, 1, __ATOMIC_RELEASE);
-    }
+    (void)span_add_coalesced_locked(hnoacc_tab, a, e, &vm_host_noacc);
 }
-static int hguard_find(uintptr_t a)
-{
-    const auto *s = __atomic_load_n(&hguard_tab.cur, __ATOMIC_ACQUIRE);
-    int n = rget(nhguard);
-    if (n > s->cap) n = s->cap;
-    const host_guard *arr = s->items;
-    for (int k = 0; k < n; k++) {
-        uintptr_t lo = rget(arr[k].lo), hi = rget(arr[k].hi);
-        if (a >= lo && a < hi) return k;
-    }
-    return -1;
-}
+static int hguard_find(uintptr_t a) { return span_find(hguard_tab, a); }
 /* [a, e) is no longer guarded (the pages are the caller's business) */
 static void hguard_remove_locked(uintptr_t a, uintptr_t e)
 {
+    span_remove_locked(hguard_tab, a, e, &vm_host_guards, [](uintptr_t lo, uintptr_t hi, const host_guard &g) {
+        mprotect((void *)lo, hi - lo, win_to_prot(g.prot));   /* OOM on split: give up tail guard, never leave it stuck PROT_NONE */
+    });
+}
+/* [a, e) is disjoint from existing hguard spans (caller removed [a, e) first); coalesce touching spans with matching prot. */
+static bool hguard_add_locked(uintptr_t a, uintptr_t e, DWORD prot)
+{
+    if (a >= e) return true;
     int n = rget(nhguard);
-    for (int k = 0; k < n; k++) {
-        uintptr_t glo = rget(hguard[k].lo), ghi = rget(hguard[k].hi);
-        DWORD gprot = rget(hguard[k].prot);
-        if (ghi <= a || glo >= e) continue;
-        if (glo < a && e < ghi) {
-            rput(hguard[k].hi, a);
-            if (hguard_tab.ensure_locked(n + 1)) {
-                rput(hguard[n].lo, e);
-                rput(hguard[n].hi, ghi);
-                rput(hguard[n].prot, gprot);
-                n++;
-                rput(nhguard, n);
-            } else {
-                mprotect((void *)e, ghi - e, win_to_prot(gprot));   /* OOM on split: give up tail guard, never leave it stuck PROT_NONE */
-            }
-        } else if (glo < a) rput(hguard[k].hi, a);
-        else if (e < ghi) rput(hguard[k].lo, e);
-        else {
-            n--;
-            if (k < n) {
-                rput(hguard[k].lo, rget(hguard[n].lo));
-                rput(hguard[k].hi, rget(hguard[n].hi));
-                rput(hguard[k].prot, rget(hguard[n].prot));
-            }
-            rput(nhguard, n);
-            k--;
-        }
+    host_guard *arr = hguard;
+    int pos = span_lower_bound_hi(arr, n, a);
+    bool merge_l = (pos > 0 && rget(arr[pos - 1].hi) == a && rget(arr[pos - 1].prot) == prot);
+    bool merge_r = (pos < n && rget(arr[pos].lo) == e && rget(arr[pos].prot) == prot);
+    if (merge_l && merge_r) {
+        rput(arr[pos - 1].hi, rget(arr[pos].hi));
+        for (int j = pos; j < n - 1; j++) span_copy_elem(arr[j], arr[j + 1]);
+        n--;
+        rput(nhguard, n);
+        __atomic_store_n(&vm_host_guards, n, __ATOMIC_RELEASE);
+        return true;
     }
+    if (merge_l) { rput(arr[pos - 1].hi, e); return true; }
+    if (merge_r) { rput(arr[pos].lo, a); return true; }
+    if (!hguard_tab.ensure_locked(n + 1)) return false;
+    arr = hguard;
+    for (int j = n; j > pos; j--) span_copy_elem(arr[j], arr[j - 1]);
+    rput(arr[pos].lo, a);
+    rput(arr[pos].hi, e);
+    rput(arr[pos].prot, prot);
+    n++;
+    rput(nhguard, n);
+    __atomic_store_n(&vm_host_guards, n, __ATOMIC_RELEASE);
+    return true;
 }
 /* VirtualProtect (mem_lock held): lifted pages in [a, e) have the protection prot now, 0: a guard again */
 static __attribute__((noinline)) void hguard_lifted_protect(uintptr_t a, uintptr_t e, DWORD prot)
@@ -2547,26 +2589,24 @@ void tt_stack_guard_disarm(tt_thread *t)
         tt_eos_pre_p3_mprotect(z - STACK_ZONE_OFF, STACK_ZONE_OFF + STACK_ZONE_SIZE, PROT_READ | PROT_WRITE);
         t->stack_guard = t->stack_zone = NULL; t->so_slot = NULL;
     }
-    if ((__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || __atomic_load_n(&vm_host_noacc, __ATOMIC_ACQUIRE)) && t->stack_base && t->stack_limit) {
+    if ((__atomic_load_n(&vm_host_guards, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&vm_host_noacc, __ATOMIC_ACQUIRE) != 0) && t->stack_base && t->stack_limit) {
         uintptr_t lo = (uintptr_t)t->stack_limit > 0x10000 ? (((uintptr_t)t->stack_limit - 0x10000) & ~(uintptr_t)0xFFF) : 0;
         uintptr_t raw_hi = (uintptr_t)t->stack_base;
         uintptr_t hi = raw_hi > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_hi + 0xFFF) & ~(uintptr_t)0xFFF);
         mem_lock_enter();
-        for (int k = 0; k < nhguard; k++) {
+        bool any_hg = false;
+        for (int k = span_lower_bound_hi(hguard, nhguard, lo); k < nhguard && hguard[k].lo < hi; k++) {
             uintptr_t a = hguard[k].lo > lo ? hguard[k].lo : lo, e = hguard[k].hi < hi ? hguard[k].hi : hi;
-            if (a >= e) continue;
-            mprotect((void *)a, e - a, PROT_READ | PROT_WRITE);
-            hguard_remove_locked(a, e);
-            k = -1;   /* the table changed: from the start */
+            if (a < e) { mprotect((void *)a, e - a, PROT_READ | PROT_WRITE); any_hg = true; }
         }
-        for (int k = 0; k < nhnoacc; k++) {
+        if (any_hg) hguard_remove_locked(lo, hi);
+        bool any_hn = false;
+        for (int k = span_lower_bound_hi(hnoacc, nhnoacc, lo); k < nhnoacc && hnoacc[k].lo < hi; k++) {
             uintptr_t a = hnoacc[k].lo > lo ? hnoacc[k].lo : lo, e = hnoacc[k].hi < hi ? hnoacc[k].hi : hi;
-            if (a >= e) continue;
-            mprotect((void *)a, e - a, PROT_READ | PROT_WRITE);
-            hnoacc_remove_locked(a, e);
-            k = -1;
+            if (a < e) { mprotect((void *)a, e - a, PROT_READ | PROT_WRITE); any_hn = true; }
         }
-        mem_lock_leave();
+        if (any_hn) hnoacc_remove_locked(lo, hi);
+        mem_lock_leave(any_hg || any_hn);
     }
 }
 /* True when addr lies in the thread's armed stack overflow guard zone and sp is on that same active stack
@@ -2967,7 +3007,7 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp)
             if (n) {
                 region r = rload(n->r);
                 if ((guards && r.state == MEM_COMMIT && (r.prot & 0x100)) || (cow_on && cow_candidate(r))) return false;
-            } else if (guards && hguard_find((uintptr_t)addr) >= 0) return false;
+            } else if (__atomic_load_n(&vm_host_guards, __ATOMIC_ACQUIRE) != 0 && hguard_find((uintptr_t)addr) >= 0) return false;
             now_ok = fault_now_ok(addr, access);
             return true;
         });
@@ -3098,8 +3138,10 @@ int tt_vm_range_writable(const void *addr, size_t len)
     uint64_t gen = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
     int ok = 1;
     DWORD prot = 0;
+    bool ws_hit = false;
     auto look = [&] {
         ok = 1;
+        ws_hit = false;
         for (uintptr_t p = a; ok > 0 && p < end; p = hi) {
             lo = 0; hi = ~(uintptr_t)0;   /* the region that holds p, or the gap between two */
             region_node *n = rlink(region_root);
@@ -3113,11 +3155,12 @@ int tt_vm_range_writable(const void *addr, size_t len)
             prot = rget(n->r.prot);
             if (rget(n->r.state) != MEM_COMMIT || !(prot & 0xCC) || (prot & 0x100)) ok = 0;
         }
+        if (ok > 0 && a >= lo && end <= hi) ws_hit = ws_evict_overlaps_locked_ms(lo, hi);
         return true;
     };
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(false); }
     if (ok && !(gen & 1) && a >= lo && end <= hi)   /* ready: neither copy-on-write nor taken out of the working set */
-        tt_vm_last = { gen, lo, hi, ok < 0 ? TT_MEM_HOST : (prot & 0x44) && !__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE) ? TT_MEM_READY : TT_MEM_WRITABLE };
+        tt_vm_last = { gen, lo, hi, ok < 0 ? TT_MEM_HOST : (prot & 0x44) && !ws_hit ? TT_MEM_READY : TT_MEM_WRITABLE };
     return ok;
 }
 
@@ -3162,7 +3205,7 @@ static void region_carve(uint8_t *a, size_t len)
         vm_mark_dirty(region_is_static(r.type, r.prot));
         if (rb < a && re > end) {
             rput(n->r.size, (size_t)(a - rb));
-            region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
+            region_insert_after(n, (region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
             break;
         } else if (rb < a) {
             rput(n->r.size, (size_t)(a - rb));
@@ -5457,17 +5500,11 @@ bool tt_valid_protect_prot(DWORD p)
 /* Whether new_prot exceeds a MEM_MAPPED / MEM_IMAGE view's maximum protection (alloc_prot).
  * Matches Windows is_compatible_protection: PAGE_WRITECOPY requires only READ, PAGE_EXECUTE_WRITECOPY
  * and PAGE_EXECUTE require READ | EXECUTE, PAGE_READWRITE requires READ | WRITE. */
-static DWORD vm_prot_access_bits(DWORD p)
+static inline DWORD vm_prot_access_bits(DWORD p)
 {
-    switch (p & 0xFF) {
-    case 0x02: case 0x08: return 1;                 /* READONLY, WRITECOPY -> READ */
-    case 0x04: return 3;                            /* READWRITE -> READ | WRITE */
-    case 0x10: case 0x20: case 0x80: return 5;      /* EXECUTE, EXECUTE_READ, EXECUTE_WRITECOPY -> READ | EXEC */
-    case 0x40: return 7;                            /* EXECUTE_READWRITE -> READ | WRITE | EXEC */
-    default: return 0;                              /* NOACCESS */
-    }
+    return ((p & 0xFEu) ? 1u : 0u) | ((p & 0x44u) ? 2u : 0u) | ((p & 0xF0u) ? 4u : 0u);
 }
-static bool mapped_prot_exceeds(DWORD alloc_prot, DWORD new_prot)
+static inline bool mapped_prot_exceeds(DWORD alloc_prot, DWORD new_prot)
 {
     DWORD aa = vm_prot_access_bits(alloc_prot);
     DWORD na = vm_prot_access_bits(new_prot);
@@ -5932,9 +5969,10 @@ WINAPI TT_NOSP void *tt_virtual_commit_fast_ms(void *addr, SIZE_T size, DWORD pr
     if (__builtin_expect(end_raw < raw || end_raw > ~(uintptr_t)0 - 0xFFFul, 0)) return NULL;
     uint8_t *a = (uint8_t *)(raw & ~(uintptr_t)0xFFFul);
     const size_t len = ((end_raw + 0xFFFul) & ~(uintptr_t)0xFFFul) - (uintptr_t)a;
-    if (__builtin_expect(!len || len >= VM_OFFLOCK_MIN, 0)) return NULL;
+    if (__builtin_expect(!len || len > VM_OFFLOCK_MIN, 0)) return NULL;
     mem_lock_enter();
-    if (__builtin_expect(!vm_busy_overlaps_locked((uintptr_t)a, (uintptr_t)a + len) && rget(nws_evict) == 0 &&
+    if (__builtin_expect(!vm_busy_overlaps_locked((uintptr_t)a, (uintptr_t)a + len) &&
+                         !ws_evict_overlaps_locked_ms((uintptr_t)a, (uintptr_t)a + len) &&
                          region_free_count >= REGION_FAULT_SLACK + 4, 1)) {
         region_node *n = region_find(a);
         if (__builtin_expect(n && n->r.type == MEM_PRIVATE &&
@@ -5951,10 +5989,12 @@ WINAPI TT_NOSP void *tt_virtual_commit_fast_ms(void *addr, SIZE_T size, DWORD pr
             const int old_kprot = n->r.state == MEM_COMMIT ? win_to_prot_pure(n->r.prot, false) : PROT_NONE;
             const int new_kprot = win_to_prot_pure(sp, false);
             bool pinned = false;
+            uint64_t g0 = 0;
             long mr = 0;
             if (old_kprot != new_kprot) {
-                pinned = vm_busy_add_locked((uintptr_t)a, (uintptr_t)a + len);
+                pinned = vm_should_offlock_locked(len) && vm_busy_add_locked((uintptr_t)a, (uintptr_t)a + len);
                 if (pinned) {
+                    g0 = vm_region_gen;
                     tt_nosuspend_enter();
                     mem_lock_leave(false);
                 }
@@ -5965,7 +6005,7 @@ WINAPI TT_NOSP void *tt_virtual_commit_fast_ms(void *addr, SIZE_T size, DWORD pr
                 }
             }
             if (__builtin_expect(mr == 0, 1)) {
-                if (pinned) n = region_find(a);
+                if (pinned && __builtin_expect(vm_region_gen != g0, 0)) n = region_find(a);
                 if (__builtin_expect(n && n->r.base + n->r.size >= a + len, 1)) {
                     region_set_single_locked(n, a, len, sp, MEM_COMMIT);
                     if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
@@ -5983,7 +6023,7 @@ WINAPI TT_NOSP void *tt_virtual_commit_fast_ms(void *addr, SIZE_T size, DWORD pr
 }
 #ifdef __x86_64__
 /* Pure ms_abi fast path for small (<=64 KiB) MEM_COMMIT|MEM_RESERVE pool allocations with plain RW/RO prot:
- * pops one 64 KiB unit from vm_free, drops mem_lock under vm_busy across mprotect, and inserts the region node. */
+ * pops one 64 KiB unit from vm_free, drops mem_lock under vm_busy when contended, and inserts the region node. */
 static WINAPI TT_NOSP __attribute__((noinline)) void *tt_virtual_alloc_small_fast_ms(SIZE_T size, DWORD prot)
 {
     constexpr size_t span = 0x10000u;
@@ -5996,7 +6036,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) void *tt_virtual_alloc_small_fas
         uintptr_t a = vm_place(span, vm_start, hi, 0x10000u, false, &fn);
         if (!a) a = vm_place(span, 0x10000u, hi, 0x10000u, false, &fn);
         if (__builtin_expect(a != 0 && fn != NULL && vm_cut(fn, a, a + span), 1)) {
-            const bool pinned = vm_busy_add_locked(a, a + span);
+            const bool pinned = vm_should_offlock_locked(len) && vm_busy_add_locked(a, a + span);
             if (pinned) {
                 tt_nosuspend_enter();
                 mem_lock_leave(false);
@@ -6651,9 +6691,9 @@ static WINAPI __attribute__((noinline)) BOOL virtual_free_slow_ms(void *addr, SI
     }
     return FALSE;
 }
-/* Pure ms_abi fast path for single-region <64 KiB private MEM_DECOMMIT and pool MEM_RELEASE:
- * drops mem_lock under vm_busy across mmap(MAP_FIXED)/madvise with zero SysV calls and zero XMM6-15 spills. */
-static WINAPI TT_NOSP BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWORD type)
+/* Pure ms_abi fast path for single-region <=64 KiB private MEM_DECOMMIT and pool MEM_RELEASE:
+ * drops mem_lock under vm_busy when contended, with zero SysV calls and zero XMM6-15 spills. */
+WINAPI TT_NOSP BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size)
 {
     const uintptr_t raw = (uintptr_t)addr;
     uint8_t *a = (uint8_t *)(raw & ~(uintptr_t)0xFFFul);
@@ -6665,29 +6705,34 @@ static WINAPI TT_NOSP BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWOR
             const uintptr_t end_raw = raw + size;
             if (__builtin_expect(end_raw < raw || end_raw > ~(uintptr_t)0 - 0xFFFul, 0)) return FALSE;
             len = ((end_raw + 0xFFFul) & ~(uintptr_t)0xFFFul) - (uintptr_t)a;
-            if (__builtin_expect(!len || len >= VM_OFFLOCK_MIN, 0)) return FALSE;
+            if (__builtin_expect(!len || len > VM_OFFLOCK_MIN, 0)) return FALSE;
         }
         mem_lock_enter();
-        if (__builtin_expect(rget(nws_evict) == 0 && region_free_count >= REGION_FAULT_SLACK + 4, 1)) {
+        if (__builtin_expect(region_free_count >= REGION_FAULT_SLACK + 4, 1)) {
             region_node *n = region_find(a);
             if (__builtin_expect(n && n->r.type == MEM_PRIVATE && !(n->r.flags & SLOW_FLAGS), 1)) {
                 if (size == 0) {
-                    if (a == n->r.alloc_base && n->r.base == a && n->r.size < VM_OFFLOCK_MIN) {
+                    if (a == n->r.alloc_base && n->r.base == a && n->r.size <= VM_OFFLOCK_MIN) {
                         region_node *nxt = region_next(n);
                         if (!nxt || nxt->r.alloc_base != a) len = n->r.size;
                     }
                 }
                 if (__builtin_expect(len != 0 && n->r.base + n->r.size >= a + len &&
-                                     !vm_busy_overlaps_locked((uintptr_t)a, (uintptr_t)a + len), 1)) {
+                                     !vm_busy_overlaps_locked((uintptr_t)a, (uintptr_t)a + len) &&
+                                     !ws_evict_overlaps_locked_ms((uintptr_t)a, (uintptr_t)a + len), 1)) {
                     if (n->r.state == MEM_RESERVE) {
                         mem_lock_leave(false);
+                        if (out_base) *out_base = a;
+                        if (out_size) *out_size = len;
                         if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_FREE);
                         return TRUE;
                     }
                     const bool use_madv = (win_to_prot_pure(n->r.prot, false) == PROT_NONE) &&
                                           !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED);
-                    const bool pinned = vm_busy_add_locked((uintptr_t)a, (uintptr_t)a + len);
+                    const bool pinned = vm_should_offlock_locked(len) && vm_busy_add_locked((uintptr_t)a, (uintptr_t)a + len);
+                    uint64_t g0 = 0;
                     if (pinned) {
+                        g0 = vm_region_gen;
                         tt_nosuspend_enter();
                         mem_lock_leave(false);
                     }
@@ -6698,12 +6743,14 @@ static WINAPI TT_NOSP BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWOR
                         mem_nosuspend_leave_ms();
                     }
                     if (__builtin_expect(ok, 1)) {
-                        if (pinned) n = region_find(a);
+                        if (pinned && __builtin_expect(vm_region_gen != g0, 0)) n = region_find(a);
                         if (__builtin_expect(n && n->r.base + n->r.size >= a + len, 1)) {
                             region_set_single_locked(n, a, len, 0, MEM_RESERVE);
                             vm_unmap_gen++;
                             if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
                             mem_lock_leave(true);
+                            if (out_base) *out_base = a;
+                            if (out_size) *out_size = len;
                             if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_FREE);
                             return TRUE;
                         }
@@ -6718,11 +6765,11 @@ static WINAPI TT_NOSP BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWOR
 #ifdef __x86_64__
     if (type == MEM_RELEASE && size == 0 && vm_npool && !__builtin_expect(vm_test_remap_fail, 0)) {
         mem_lock_enter();
-        if (__builtin_expect(rget(nws_evict) == 0 && vm_free_slab_head != NULL &&
+        if (__builtin_expect(vm_free_slab_head != NULL &&
                              region_free_count >= REGION_FAULT_SLACK + 2, 1)) {
             region_node *n = region_find(a);
             if (__builtin_expect(n && n->r.type == MEM_PRIVATE && !(n->r.flags & SLOW_FLAGS) &&
-                                 n->r.base == a && n->r.alloc_base == a && n->r.size < VM_OFFLOCK_MIN, 1)) {
+                                 n->r.base == a && n->r.alloc_base == a && n->r.size <= VM_OFFLOCK_MIN, 1)) {
                 const size_t total = n->r.size;
                 const uintptr_t lo = (uintptr_t)a, hi = lo + total;
                 const uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
@@ -6730,19 +6777,22 @@ static WINAPI TT_NOSP BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWOR
                 region_node *nxt = region_next(n);
                 if ((!prv || (uintptr_t)(prv->r.base + prv->r.size) <= u_lo) &&
                     (!nxt || (nxt->r.alloc_base != a && (uintptr_t)nxt->r.base >= u_hi)) &&
-                    vm_pool_of(u_lo, u_hi) >= 0 && !vm_busy_overlaps_locked(u_lo, u_hi)) {
+                    vm_pool_of(u_lo, u_hi) >= 0 && !vm_busy_overlaps_locked(u_lo, u_hi) &&
+                    !ws_evict_overlaps_locked_ms(u_lo, u_hi)) {
                     if (n->r.state != MEM_COMMIT) {
-                        region_erase(n, true);   /* nws_evict == 0 verified above */
+                        region_erase(n, true);   /* !ws_evict_overlaps_locked_ms(u_lo, u_hi) verified above */
                         vm_give(u_lo, u_hi);
                         vm_unmap_gen++;
                         mem_lock_leave(true);
+                        if (out_base) *out_base = a;
+                        if (out_size) *out_size = total;
                         if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_FREE);
                         return TRUE;
                     }
                     const bool use_madv = (win_to_prot_pure(n->r.prot, false) == PROT_NONE) &&
                                           !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED);
-                    const bool pinned = vm_busy_add_locked(u_lo, u_hi);
-                    region_erase(n, true);   /* nws_evict == 0 verified above */
+                    const bool pinned = vm_should_offlock_locked(total) && vm_busy_add_locked(u_lo, u_hi);
+                    region_erase(n, true);   /* !ws_evict_overlaps_locked_ms(u_lo, u_hi) verified above */
                     vm_unmap_gen++;
                     if (pinned) {
                         tt_nosuspend_enter();
@@ -6763,6 +6813,8 @@ static WINAPI TT_NOSP BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWOR
                     }
                     if (pinned) vm_busy_remove_locked(u_lo, u_hi);
                     mem_lock_leave(!pinned || !ok);
+                    if (out_base) *out_base = a;
+                    if (out_size) *out_size = total;
                     if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_FREE);
                     return TRUE;
                 }
@@ -6778,7 +6830,7 @@ WINAPI TT_NOSP __attribute__((noipa)) BOOL tt_k32::tt_VirtualFree(void *addr, SI
     if (__builtin_expect(addr != NULL &&
                          (tt_debug <= 1 || vm_trace_in_cooldown_ms(&vfree_traces)) &&
                          (type == MEM_DECOMMIT || (type == MEM_RELEASE && size == 0)), 1)) {
-        if (__builtin_expect(tt_virtual_free_fast_ms(addr, size, type), 1)) return TRUE;
+        if (__builtin_expect(tt_virtual_free_fast_ms(addr, size, type, nullptr, nullptr), 1)) return TRUE;
     }
     return virtual_free_slow_ms(addr, size, type, __builtin_return_address(0));
 }
@@ -7836,7 +7888,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         if ((cur & 0xF0) && np != 0x01 /* PAGE_NOACCESS */ && !(np & 0xF0))
             np = (np & 0x0C) ? 0x40 : 0x20;   /* RW/WC -> RWX, R -> RX */
         int net_hg = nhguard;
-        for (int k = 0; k < nhguard; k++) {
+        for (int k = span_lower_bound_hi(hguard, nhguard, lo_a); k < nhguard && hguard[k].lo < hi_a; k++) {
             if (hguard[k].lo >= lo_a && hguard[k].hi <= hi_a) net_hg--;
             else if (hguard[k].lo < lo_a && hi_a < hguard[k].hi) net_hg++;
         }
@@ -7864,12 +7916,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         hnoacc_remove_locked(lo_a, hi_a);
         hguard_lifted_protect(lo_a, hi_a, guard ? 0 : np);
         if (guard) {
-            if (hguard_tab.ensure_locked(nhguard + 1)) {
-                int idx = nhguard;
-                rput(hguard[idx].lo, lo_a);
-                rput(hguard[idx].hi, hi_a);
-                rput(hguard[idx].prot, np);
-                rput(nhguard, idx + 1);
+            if (hguard_add_locked(lo_a, hi_a, np)) {
                 __atomic_store_n(&vm_guards, 1, __ATOMIC_RELAXED);
             } else {
                 tt_eos_pre_p3_mprotect(a, len, win_to_prot(np));
@@ -7956,9 +8003,11 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
             /* Already PROT_NONE in kernel; stay PROT_NONE until first touch/materialize (0 mprotect syscalls). */
             region_set_single_locked(n, a, len, sp);
         } else {
-            bool pinned = vm_busy_add_locked((uintptr_t)a, (uintptr_t)(a + len));
+            bool pinned = (check_res || vm_should_offlock_locked(len)) && vm_busy_add_locked((uintptr_t)a, (uintptr_t)(a + len));
             bool ws_room = want_ws_evict && ws_evict_tab.ensure_locked(nws_evict + 1);
+            uint64_t g0 = 0;
             if (pinned) {
+                g0 = vm_region_gen;
                 tt_nosuspend_enter();
                 mem_lock_leave(false);
             }
@@ -8009,7 +8058,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
                     }
                 }
             }
-            if (pinned) n = region_find(a);
+            if (pinned && __builtin_expect(vm_region_gen != g0, 0)) n = region_find(a);
             if (n) region_set_single_locked(n, a, len, sp);
             if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)(a + len));
         }
@@ -8117,73 +8166,102 @@ static WINAPI __attribute__((noinline)) BOOL virtual_protect_slow_ms(void *addr,
     }
     return TRUE;
 }
-/* Pure ms_abi fast path for single-region committed private VirtualProtect (<64 KiB, plain prot):
- * drops mem_lock under vm_busy across mprotect with zero SysV calls and zero XMM6-15 spills end-to-end. */
-static WINAPI TT_NOSP __attribute__((noipa)) BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
+/* Pure ms_abi fast path for single-region committed private VirtualProtect / NtProtectVirtualMemory
+ * (<=64 KiB, plain non-WC prot): zero SysV calls and zero XMM6-15 spills end-to-end.
+ * Returns 0 on success (filling *old_out and optional *out_base / *out_size), 1 to fall back, or < 0 NTSTATUS on mprotect failure. */
+WINAPI TT_NOSP NTSTATUS tt_virtual_protect_fast_ms(void *addr, SIZE_T size, DWORD prot,
+                                                   DWORD *old_out, void **out_base, SIZE_T *out_size)
 {
     const bool trace_ok = !tt_syscall_record ||
                           (vm_trace_in_cooldown_ms(&vp_reg_n) &&
                            (!(prot & 0xF0u) || vm_trace_in_cooldown_ms(&vp_exec_n)));
-    if (__builtin_expect(trace_ok && old != nullptr && size != 0 &&
+    if (__builtin_expect(!trace_ok || size == 0 ||
+                         prot - 1 >= 0x80 || (prot & (prot - 1)) != 0 ||
+                         (prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80, 0))
+        return 1;
+    const uintptr_t umax = tt_probe_user_max();
+    const uintptr_t raw = (uintptr_t)addr;
+    if (__builtin_expect(raw > umax || size > umax - raw + 1 ||
+                         raw + size < raw || raw + size > ~(uintptr_t)0 - 0xFFFul, 0))
+        return 1;
+    uint8_t *a = (uint8_t *)(raw & ~(uintptr_t)0xFFFul);
+    const size_t len = ((raw + size + 0xFFFul) & ~(uintptr_t)0xFFFul) - (uintptr_t)a;
+    if (__builtin_expect(!len || len > VM_OFFLOCK_MIN, 0)) return 1;
+    mem_lock_enter();
+    if (__builtin_expect(!vm_busy_overlaps_locked((uintptr_t)a, (uintptr_t)a + len) &&
+                         !ws_evict_overlaps_locked_ms((uintptr_t)a, (uintptr_t)a + len), 1)) {
+        region_node *n = region_find(a);
+        if (__builtin_expect(n && n->r.type == MEM_PRIVATE && n->r.state == MEM_COMMIT &&
+                             !(n->r.flags & (1 | 16 | REG_F_SECURED | REG_F_RVIEW | REG_F_WRITE_WATCH | REG_F_COW_OPEN)) &&
+                             n->r.base + n->r.size >= a + len &&
+                             (n->r.prot & 0xFF) != 0x01 &&
+                             ((n->r.base == a && n->r.size == len) || region_free_count >= REGION_FAULT_SLACK + 4), 1)) {
+            const DWORD sp = ((prot & 0xFF) == 0x01) ? prot : (prot | (n->r.alloc_prot & 0x600u));
+            const DWORD old_prot = n->r.prot;
+            const int old_kprot = win_to_prot_pure(old_prot, false);
+            const int new_kprot = win_to_prot_pure(sp, false);
+            bool pinned = false;
+            uint64_t g0 = 0;
+            long mr = 0;
+            if (old_kprot != new_kprot) {
+                pinned = vm_should_offlock_locked(len) && vm_busy_add_locked((uintptr_t)a, (uintptr_t)a + len);
+                if (pinned) {
+                    g0 = vm_region_gen;
+                    tt_nosuspend_enter();
+                    mem_lock_leave(false);
+                }
+                mr = vm_mprotect_raw(a, len, new_kprot);
+                if (pinned) {
+                    mem_lock_enter();
+                    mem_nosuspend_leave_ms();
+                }
+            }
+            if (__builtin_expect(mr == 0, 1)) {
+                if (pinned && __builtin_expect(vm_region_gen != g0, 0)) n = region_find(a);
+                if (__builtin_expect(n && n->r.base + n->r.size >= a + len, 1)) {
+                    region_set_single_locked(n, a, len, sp);
+                    if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
+                    mem_lock_leave(true);
+                    *old_out = old_prot;
+                    if (out_base) *out_base = a;
+                    if (out_size) *out_size = len;
+                    if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_PROTECT);
+                    return 0;
+                }
+                if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
+            } else {
+                if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
+                mem_lock_leave(false);
+                const int me = (int)-mr;
+                return me == EACCES ? (NTSTATUS)0xC000004E : me == ENOMEM ? (NTSTATUS)0xC0000017 : (NTSTATUS)0xC000000D;
+            }
+        }
+    }
+    mem_lock_leave(false);
+    return 1;
+}
+/* Pure ms_abi fast path for single-region committed private VirtualProtect (<=64 KiB, plain prot):
+ * drops mem_lock under vm_busy when contended, with zero SysV calls and zero XMM6-15 spills end-to-end. */
+static WINAPI TT_NOSP __attribute__((noipa)) BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
+{
+    if (__builtin_expect(old != nullptr && size != 0 && size <= VM_OFFLOCK_MIN &&
                          prot - 1 < 0x80 && !(prot & (prot - 1)) &&
                          (prot & 0xFF) != 0x08 && (prot & 0xFF) != 0x80, 1)) {
         const uintptr_t umax = tt_probe_user_max();
         const uintptr_t raw = (uintptr_t)addr;
         if (__builtin_expect(raw <= umax && size <= umax - raw + 1 &&
                              raw + size >= raw && raw + size <= ~(uintptr_t)0 - 0xFFFul, 1)) {
-            uint8_t *a = (uint8_t *)(raw & ~(uintptr_t)0xFFFul);
-            const size_t len = ((raw + size + 0xFFFul) & ~(uintptr_t)0xFFFul) - (uintptr_t)a;
-            if (__builtin_expect(len < VM_OFFLOCK_MIN, 1)) {
-                NTSTATUS old_st = 0;
-                if (__builtin_expect(!tt_probe_write_range(old, sizeof *old, &old_st), 0))
-                    return virtual_protect_fail_ms(old_st, old, prot);
-                mem_lock_enter();
-                if (__builtin_expect(!vm_busy_overlaps_locked((uintptr_t)a, (uintptr_t)a + len) && rget(nws_evict) == 0, 1)) {
-                    region_node *n = region_find(a);
-                    if (__builtin_expect(n && n->r.type == MEM_PRIVATE && n->r.state == MEM_COMMIT &&
-                                         !(n->r.flags & (1 | 16 | REG_F_SECURED | REG_F_RVIEW | REG_F_WRITE_WATCH | REG_F_COW_OPEN)) &&
-                                         n->r.base + n->r.size >= a + len &&
-                                         (n->r.prot & 0xFF) != 0x01 &&
-                                         ((n->r.base == a && n->r.size == len) || region_free_count >= REGION_FAULT_SLACK + 4), 1)) {
-                        const DWORD sp = ((prot & 0xFF) == 0x01) ? prot : (prot | (n->r.alloc_prot & 0x600u));
-                        const DWORD old_prot = n->r.prot;
-                        const int old_kprot = win_to_prot_pure(old_prot, false);
-                        const int new_kprot = win_to_prot_pure(sp, false);
-                        bool pinned = false;
-                        long mr = 0;
-                        if (old_kprot != new_kprot) {
-                            pinned = vm_busy_add_locked((uintptr_t)a, (uintptr_t)a + len);
-                            if (pinned) {
-                                tt_nosuspend_enter();
-                                mem_lock_leave(false);
-                            }
-                            mr = vm_mprotect_raw(a, len, new_kprot);
-                            if (pinned) {
-                                mem_lock_enter();
-                                mem_nosuspend_leave_ms();
-                            }
-                        }
-                        if (__builtin_expect(mr == 0, 1)) {
-                            if (pinned) n = region_find(a);
-                            if (__builtin_expect(n && n->r.base + n->r.size >= a + len, 1)) {
-                                region_set_single_locked(n, a, len, sp);
-                                if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
-                                mem_lock_leave(true);
-                                tt_poke(old, old_prot);
-                                if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_PROTECT);
-                                return TRUE;
-                            }
-                            if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
-                        } else {
-                            if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
-                            mem_lock_leave(false);
-                            const int me = (int)-mr;
-                            return virtual_protect_fail_ms(me == EACCES ? (NTSTATUS)0xC000004E : me == ENOMEM ? (NTSTATUS)0xC0000017 : (NTSTATUS)0xC000000D, old, prot);
-                        }
-                    }
-                }
-                mem_lock_leave(false);
+            NTSTATUS old_st = 0;
+            if (__builtin_expect(!tt_probe_write_range(old, sizeof *old, &old_st), 0))
+                return virtual_protect_fail_ms(old_st, old, prot);
+            DWORD old_prot = 0;
+            NTSTATUS st = tt_virtual_protect_fast_ms(addr, size, prot, &old_prot, nullptr, nullptr);
+            if (__builtin_expect(st == 0, 1)) {
+                (void)tt_poke(old, old_prot);
+                return TRUE;
             }
+            if (__builtin_expect(st < 0, 0))
+                return virtual_protect_fail_ms(st, old, prot);
         }
     }
     return virtual_protect_slow_ms(addr, size, prot, old, __builtin_return_address(0), __builtin_frame_address(0));
@@ -8869,7 +8947,7 @@ static SIZE_T virtual_query_impl(const void *addr, void *mbi_, SIZE_T len, DWORD
         mbi->RegionSize = e - b;
     }
     if (mbi->State == MEM_COMMIT && mbi->Type == MEM_PRIVATE && !(mbi->Protect & 0x100)) host_guard_scan(mbi);
-    if (mbi->State != MEM_FREE && (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || __atomic_load_n(&vm_host_noacc, __ATOMIC_ACQUIRE))) {
+    if (mbi->State != MEM_FREE && (__atomic_load_n(&vm_host_guards, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&vm_host_noacc, __ATOMIC_ACQUIRE) != 0)) {
         /* PAGE_GUARD or guest-applied PAGE_NOACCESS on host memory (heap block, stack): committed with
          * its tracked protection to the end of the range. */
         const uintptr_t b = (uintptr_t)mbi->BaseAddress, e0 = b + mbi->RegionSize;
@@ -8884,34 +8962,24 @@ static SIZE_T virtual_query_impl(const void *addr, void *mbi_, SIZE_T len, DWORD
             if (nhg > hgs->cap) nhg = hgs->cap;
             int nhn = rget(nhnoacc);
             if (nhn > hns->cap) nhn = hns->cap;
-            int k = -1;
-            for (int j = 0; j < nhg; j++) {
-                uintptr_t lo = rget(hg[j].lo), hi = rget(hg[j].hi);
-                if (b >= lo && b < hi) { k = j; break; }
-            }
-            if (k >= 0) {
-                uintptr_t hi = rget(hg[k].hi);
-                if (hi < e) e = hi;
-                state = MEM_COMMIT; prot = rget(hg[k].prot) | 0x100;
-                return true;
-            }
-            int na = -1;
-            for (int j = 0; j < nhn; j++) {
-                uintptr_t lo = rget(hn[j].lo), hi = rget(hn[j].hi);
-                if (b >= lo && b < hi) { na = j; break; }
-            }
-            if (na >= 0) {
-                uintptr_t hi = rget(hn[na].hi);
-                if (hi < e) e = hi;
-                state = MEM_COMMIT; prot = 0x01;
-                return true;
-            }
-            for (int j = 0; j < nhg; j++) {
-                uintptr_t lo = rget(hg[j].lo);
+            int ihg = nhg ? span_lower_bound_hi(hg, nhg, b) : 0;
+            if (ihg < nhg) {
+                uintptr_t lo = rget(hg[ihg].lo), hi = rget(hg[ihg].hi);
+                if (b >= lo && b < hi) {
+                    if (hi < e) e = hi;
+                    state = MEM_COMMIT; prot = rget(hg[ihg].prot) | 0x100;
+                    return true;
+                }
                 if (lo > b && lo < e) e = lo;
             }
-            for (int j = 0; j < nhn; j++) {
-                uintptr_t lo = rget(hn[j].lo);
+            int ihn = nhn ? span_lower_bound_hi(hn, nhn, b) : 0;
+            if (ihn < nhn) {
+                uintptr_t lo = rget(hn[ihn].lo), hi = rget(hn[ihn].hi);
+                if (b >= lo && b < hi) {
+                    if (hi < e) e = hi;
+                    state = MEM_COMMIT; prot = 0x01;
+                    return true;
+                }
                 if (lo > b && lo < e) e = lo;
             }
             return true;
@@ -9432,20 +9500,18 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
     if (used_host) {
         /* Re-validate in-memory VM tables over [a, end) under this continuous mem_lock hold
          * before madvise so concurrent VirtualProtect/VirtualFree/hguard changes cannot race. */
-        if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) {
-            for (int j = 0; j < nhguard; j++) {
-                if (hguard[j].lo < end && hguard[j].hi > a && !prot_ok(hguard[j].prot | 0x100)) {
+        if (__atomic_load_n(&vm_host_guards, __ATOMIC_ACQUIRE) != 0) {
+            for (int j = span_lower_bound_hi(hguard, nhguard, a); j < nhguard && hguard[j].lo < end; j++) {
+                if (hguard[j].hi > a && !prot_ok(hguard[j].prot | 0x100)) {
                     mem_lock_leave();
                     return ERROR_INVALID_PARAMETER;
                 }
             }
         }
-        if (__atomic_load_n(&vm_host_noacc, __ATOMIC_ACQUIRE)) {
-            for (int j = 0; j < nhnoacc; j++) {
-                if (hnoacc[j].lo < end && hnoacc[j].hi > a && !prot_ok(0x01)) {
-                    mem_lock_leave();
-                    return ERROR_INVALID_PARAMETER;
-                }
+        if (__atomic_load_n(&vm_host_noacc, __ATOMIC_ACQUIRE) != 0) {
+            if (!prot_ok(0x01) && span_overlaps(hnoacc_tab, a, end)) {
+                mem_lock_leave();
+                return ERROR_INVALID_PARAMETER;
             }
         }
         for (uintptr_t c = a; c < end; ) {

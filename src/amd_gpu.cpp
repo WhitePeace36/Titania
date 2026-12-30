@@ -786,7 +786,22 @@ static CDECL HRESULT tt_AmdExtD3DCreateInterface(tt::IUnknown *outer, const GUID
         return outer->QueryInterface(g, out);   /* VKD3D-Proton's device */
     }
     if (g == IID_IAmdExtD3DFactory) { *out = static_cast<amd_ifaces::IAmdExtD3DFactory *>(&amd_factory); return S_OK; }
-    TT_FIXME("AmdExtD3DCreateInterface: unknown interface %s\n", tt_guid_format_a(g, false, false).c_str());
+    {
+        static pthread_mutex_t unk_mu = PTHREAD_MUTEX_INITIALIZER;
+        static GUID seen[16];
+        static unsigned nseen = 0;
+        bool log_it = true;
+        {
+            tt::ScopedLock l(unk_mu);
+            unsigned lim = nseen < 16u ? nseen : 16u;
+            for (unsigned i = 0; i < lim; i++) {
+                if (seen[i] == g) { log_it = false; break; }
+            }
+            if (log_it) seen[nseen++ & 15u] = g;
+        }
+        if (log_it)
+            tt_log("fixme: AmdExtD3DCreateInterface: unknown interface %s\n", tt_guid_format_a(g, false, false).c_str());
+    }
     return E_NOINTERFACE;
 }
 /* the module the driver compiles shaders with; there is none: the program's own, as Proton answers */

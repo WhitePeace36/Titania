@@ -7588,6 +7588,7 @@ static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtWaitForSingleOb
  * (review 145 F4: these ignored the handle and changed the caller's memory). *pid 0: ours */
 static NTSTATUS_ vm_target(HANDLE p, DWORD need, pid_t *pid)
 {
+    if (p == (HANDLE)(LONG_PTR)-1) { *pid = 0; return ST_SUCCESS; }
     tt::Ref r;
     if (NTSTATUS_ st = tt_nt_ref(p, TT_OBJ_PROCESS, r)) return st;
     DWORD e = tt_vm_target(p, need, pid);
@@ -7633,9 +7634,39 @@ static WINAPI NTSTATUS_ nt_free_virtual_memory_impl(HANDLE p, void **base, SIZE_
     }
     return st;
 }
-static WINAPI NTSTATUS_ tt_NtFreeVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG type)
+extern WINAPI BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size);   /* kernel32_vm.cpp */
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_free_virtual_memory_slow_ms(HANDLE p, void **base, SIZE_T *size, ULONG type)
 {
     return nt_free_virtual_memory_impl(p, base, size, type, true);
+}
+static WINAPI TT_NOSP NTSTATUS_ tt_NtFreeVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG type)
+{
+    if (__builtin_expect(p == (HANDLE)(LONG_PTR)-1 && tt_debug <= 1 &&
+                         (type == 0x4000u /* MEM_DECOMMIT */ || type == 0x8000u /* MEM_RELEASE */), 1)) {
+        NTSTATUS pst = ST_ACCESS_VIOLATION;
+        if (__builtin_expect(!tt_probe_write_range(base, sizeof *base, &pst) ||
+                             !tt_probe_write_range(size, sizeof *size, &pst), 0))
+            return (NTSTATUS_)pst;
+        void *lb = NULL, *ls_raw = NULL;
+        if (__builtin_expect(tt_peek_ptr(base, &lb) && tt_peek_ptr(size, &ls_raw), 1)) {
+            SIZE_T ls = (SIZE_T)(uintptr_t)ls_raw;
+            if (lb != NULL && (type == 0x4000u || ls == 0)) {
+                void *out_b = NULL;
+                SIZE_T out_s = 0;
+                if (__builtin_expect(tt_virtual_free_fast_ms(lb, ls, type, &out_b, &out_s), 1)) {
+                    uintptr_t fb = (uintptr_t)out_b, fe = fb + out_s;
+                    uintptr_t ba = (uintptr_t)base, sa = (uintptr_t)size;
+                    if (__builtin_expect(out_s && ((ba < fe && ba + sizeof *base > fb) ||
+                                                   (sa < fe && sa + sizeof *size > fb)), 0))
+                        return ST_ACCESS_VIOLATION;
+                    if (__builtin_expect(tt_poke(base, out_b) && tt_poke(size, out_s), 1))
+                        return ST_SUCCESS;
+                    return ST_ACCESS_VIOLATION;
+                }
+            }
+        }
+    }
+    return nt_free_virtual_memory_slow_ms(p, base, size, type);
 }
 /* tr_base, tr_size (the caller's range) and ra: for the trace lines only */
 static inline __attribute__((always_inline)) NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old,
@@ -7829,13 +7860,46 @@ static TT_COLD_FN NTSTATUS_ traced_protect_vm(HANDLE p, void **base, SIZE_T *siz
     if (tt_debug >= 2 && tr_base) trace_protect_vm_ntdll(tr_base, tr_size, prot, st, ra);
     return st;
 }
-static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old)
+extern WINAPI NTSTATUS tt_virtual_protect_fast_ms(void *addr, SIZE_T size, DWORD prot,
+                                                  DWORD *old_out, void **out_base, SIZE_T *out_size);   /* kernel32_vm.cpp */
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_protect_virtual_memory_slow_ms(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old, const void *ra)
 {
     if (__builtin_expect(tt_syscall_record &&
                          (tt_debug >= 2 || tt_trace_syscalls || (prot & 0xF0u) ||
                           __atomic_load_n(&protect_vm_fail_n, __ATOMIC_RELAXED) < 200), 0))
-        return traced_protect_vm(p, base, size, prot, old, __builtin_return_address(0));
+        return traced_protect_vm(p, base, size, prot, old, ra);
     return nt_protect_virtual_memory(p, base, size, prot, old);
+}
+static WINAPI TT_NOSP NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old)
+{
+    if (__builtin_expect(p == (HANDLE)(LONG_PTR)-1 &&
+                         (!tt_syscall_record || (tt_debug < 2 && !tt_trace_syscalls)) &&
+                         prot - 1 < 0x80 && !(prot & (prot - 1)) &&
+                         (prot & 0xFF) != 0x08 && (prot & 0xFF) != 0x80, 1)) {
+        NTSTATUS pst = ST_ACCESS_VIOLATION;
+        if (__builtin_expect(!tt_probe_write_range(base, sizeof *base, &pst) ||
+                             !tt_probe_write_range(size, sizeof *size, &pst) ||
+                             !tt_probe_write_range(old, sizeof *old, &pst), 0))
+            return (NTSTATUS_)pst;
+        void *lb = NULL, *ls_raw = NULL;
+        if (__builtin_expect(tt_peek_ptr(base, &lb) && tt_peek_ptr(size, &ls_raw), 1)) {
+            SIZE_T ls = (SIZE_T)(uintptr_t)ls_raw;
+            if (ls != 0 && ls <= 0x10000u) {
+                DWORD old_val = 0;
+                void *wb_base = NULL;
+                SIZE_T wb_size = 0;
+                NTSTATUS st = tt_virtual_protect_fast_ms(lb, ls, prot, &old_val, &wb_base, &wb_size);
+                if (__builtin_expect(st == 0, 1)) {
+                    (void)tt_poke(base, wb_base);
+                    (void)tt_poke(size, wb_size);
+                    (void)tt_poke(old, (ULONG)old_val);
+                    return ST_SUCCESS;
+                }
+                if (st < 0 && !tt_debug) return (NTSTATUS_)st;
+            }
+        }
+    }
+    return nt_protect_virtual_memory_slow_ms(p, base, size, prot, old, __builtin_return_address(0));
 }
 ULONG tt_vm_region_type(const void *addr, DWORD type);   /* kernel32_ext.cpp */
 #ifdef __x86_64__

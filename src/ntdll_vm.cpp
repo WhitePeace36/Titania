@@ -1525,7 +1525,7 @@ static WINAPI TT_NOSP NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void *
         void *lb = NULL, *ls_raw = NULL;
         if (__builtin_expect(tt_peek_ptr(base, &lb) && tt_peek_ptr(size, &ls_raw), 1)) {
             SIZE_T ls = (SIZE_T)(uintptr_t)ls_raw;
-            if (lb != NULL && ls != 0 && ls < 0x10000u) {
+            if (lb != NULL && ls != 0 && ls <= 0x10000u) {
                 SIZE_T out_sz = 0;
                 void *r = tt_virtual_commit_fast_ms(lb, ls, prot, &out_sz);
                 if (__builtin_expect(r != NULL, 1)) {
@@ -1595,7 +1595,7 @@ static WINAPI TT_NOSP NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void
         void *lb = NULL, *ls_raw = NULL;
         if (__builtin_expect(tt_peek_ptr(base, &lb) && tt_peek_ptr(size, &ls_raw), 1)) {
             SIZE_T ls = (SIZE_T)(uintptr_t)ls_raw;
-            if (lb != NULL && ls != 0 && ls < 0x10000u) {
+            if (lb != NULL && ls != 0 && ls <= 0x10000u) {
                 SIZE_T out_sz = 0;
                 void *r = tt_virtual_commit_fast_ms(lb, ls, prot, &out_sz);
                 if (__builtin_expect(r != NULL, 1)) {
@@ -1877,7 +1877,9 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
 static void ws_record_pages(uintptr_t base, size_t count, ULONG_PTR mm, bool check_shared, unsigned char *vec, char *out, SIZE_T cap, SIZE_T *n)
 {
     extern bool tt_vm_page_is_private(const void *va);
+    extern bool tt_vm_page_ws_evicted(const void *va);
     auto record_one = [&](uintptr_t pg) {
+        if (tt_vm_page_ws_evicted((const void *)pg)) return;
         if (*n < cap) {
             ULONG_PTR flags = mm;
             if (check_shared && !tt_vm_page_is_private((const void *)pg))
@@ -2037,7 +2039,7 @@ static WINAPI __attribute__((noinline, cold)) void *virtual_alloc2_bad_prot_ms(v
 static WINAPI TT_NOSP void *tt_VirtualAlloc2(HANDLE process, void *base, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
 {
     if (__builtin_expect(count == 0 && (!process || process == (HANDLE)(LONG_PTR)-1) &&
-                         type == MEM_COMMIT_ && base != NULL && size != 0 && size < 0x10000u &&
+                         type == MEM_COMMIT_ && base != NULL && size != 0 && size <= 0x10000u &&
                          (prot == 0x04u || prot == 0x40u), 1)) {
         void *r = tt_virtual_commit_fast_ms(base, size, prot, nullptr);
         if (__builtin_expect(r != NULL, 1)) return r;

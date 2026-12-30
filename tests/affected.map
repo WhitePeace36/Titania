@@ -25727,3 +25727,8 @@ src/orpc.cpp                           ^test_h56_p0_sib_drain_tail_1440\b
 src/avrt.cpp                           ^test_h56_p0_sib_drain_tail_1440\b
 src/wgi.cpp                            ^test_h56_p0_sib_drain_tail_1440\b
 tests/test_h56_p0_sib_drain_tail_1440.c ^test_h56_p0_sib_drain_tail_1440\b
+src/kernel32_vm.cpp                    ^test_arc_vm_hotpath_1440\b
+src/ntdll_vm.cpp                       ^test_arc_vm_hotpath_1440\b
+src/ntdll.cpp                          ^test_arc_vm_hotpath_1440\b
+src/amd_gpu.cpp                        ^test_arc_vm_hotpath_1440\b
+tests/test_arc_vm_hotpath_1440.c       ^test_arc_vm_hotpath_1440\b
