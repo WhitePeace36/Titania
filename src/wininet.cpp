@@ -7679,6 +7679,8 @@ std::unordered_map<std::string, uint64_t> *g_cache_saved = nullptr;   /* URL -> 
 uint64_t g_cache_compact_at = 0;         /* the file size that asks for a rewrite (atomic) */
 bool g_cache_idx_valid = false;          /* last synced index.dat stat (g_cache_mu) */
 uint64_t g_cache_idx_gen = 0;            /* bumped on every g_cache_idx_* update (g_cache_mu) */
+uint64_t g_cache_idx_check_ns = 0;       /* CLOCK_MONOTONIC_COARSE ns of last stat(index.dat) (g_cache_mu) */
+uint64_t g_cache_idx_check_gen = ~UINT64_C(0); /* g_cache_idx_gen at last check (g_cache_mu) */
 dev_t g_cache_idx_dev = 0;
 ino_t g_cache_idx_ino = 0;
 off_t g_cache_idx_size = 0;
@@ -8303,6 +8305,16 @@ void sync_cache_index_slow_unlocked(bool initial, const std::string &dir)
 void sync_cache_index_locked(std::optional<tt::ScopedLock> &lk, bool initial)
 {
     if (g_cache_dir_unix.empty()) return;
+    auto mono_coarse_ns = []() -> uint64_t {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    };
+    uint64_t now_ns = mono_coarse_ns();
+    if (!initial && g_cache_idx_check_gen == g_cache_idx_gen &&
+        g_cache_idx_check_ns && now_ns >= g_cache_idx_check_ns &&
+        (now_ns - g_cache_idx_check_ns) < 100000000ULL)
+        return;
     std::string dir = g_cache_dir_unix;
     bool have_snap = !initial && g_cache_idx_valid;
     dev_t s_dev = g_cache_idx_dev;
@@ -8321,15 +8333,24 @@ void sync_cache_index_locked(std::optional<tt::ScopedLock> &lk, bool initial)
             lk.emplace(g_cache_mu);
             if (g_cache_idx_gen == s_gen) g_cache_idx_valid = false;
             if (initial) __atomic_store_n(&g_cache_compact_at, CACHE_COMPACT_MIN, __ATOMIC_RELEASE);
+            uint64_t t = mono_coarse_ns();
+            g_cache_idx_check_ns = t ? t : 1ULL;
+            g_cache_idx_check_gen = g_cache_idx_gen;
             return;
         }
         if (have_snap && cache_stat_eq(st, s_dev, s_ino, s_size, s_mtim, s_ctim)) {
             lk.emplace(g_cache_mu);
+            uint64_t t = mono_coarse_ns();
+            g_cache_idx_check_ns = t ? t : 1ULL;
+            g_cache_idx_check_gen = g_cache_idx_gen;
             return;
         }
         sync_cache_index_slow_unlocked(initial, dir);
     }
     lk.emplace(g_cache_mu);
+    uint64_t t = mono_coarse_ns();
+    g_cache_idx_check_ns = t ? t : 1ULL;
+    g_cache_idx_check_gen = g_cache_idx_gen;
 }
 
 void ensure_cache_init_locked(std::optional<tt::ScopedLock> &lk)

@@ -1393,8 +1393,11 @@ static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, UL
         if (!up) { free(w8_heap); return ST_NO_MEMORY; }
         auto free_bufs = [&]() { if (up != u_sbo) free(up); free(w8_heap); };
         bool trailing = !path.empty() && (path.back() == u'\\' || path.back() == u'/');
+        static unsigned qa_fail_n[64];
+        extern bool tt_trace_budget(unsigned *n, const char *what);
         if (res_state == -1 && !trailing) {
-            if (__builtin_expect(tt_debug, 0))
+            if (__builtin_expect(tt_debug, 0) &&
+                tt_trace_budget(&qa_fail_n[(unsigned)ST_OBJECT_NAME_NOT_FOUND % 64u], "NtQueryAttributesFile failures"))
                 TT_TRACE("NtQuery%sAttributesFile(%s): %#x\n", cls == 34 ? "Full" : "", w8, (unsigned)ST_OBJECT_NAME_NOT_FOUND);
             free_bufs();
             return ST_OBJECT_NAME_NOT_FOUND;
@@ -1407,7 +1410,8 @@ static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, UL
         } else if (tt_stat_win(up, &sb, &rp, birth)) {
             int e = errno;
             st = win32_to_status(tt_path_error(up, e));
-            if (__builtin_expect(tt_debug, 0))
+            if (__builtin_expect(tt_debug, 0) &&
+                tt_trace_budget(&qa_fail_n[(unsigned)st % 64u], "NtQueryAttributesFile failures"))
                 TT_TRACE("NtQuery%sAttributesFile(%s): %#x\n", cls == 34 ? "Full" : "", w8, (unsigned)st);
             free_bufs();
             return st;
@@ -1425,7 +1429,15 @@ static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, UL
     free(w8_heap);
     HANDLE h; IOSB io = {};
     st = nt_create_file_impl(&h, 0x80 /* FILE_READ_ATTRIBUTES */, oa, &io, NULL, 0, 7, 1 /* FILE_OPEN */, 0x4000 /* FILE_OPEN_FOR_BACKUP_INTENT */, NULL, 0, false, false);
-    if (st) { TT_TRACE("NtQuery%sAttributesFile: %#x\n", cls == 34 ? "Full" : "", (unsigned)st); return st; }
+    if (st) {
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned qa_open_fail_n[64];
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            if (tt_trace_budget(&qa_open_fail_n[(unsigned)st % 64u], "NtQueryAttributesFile failures"))
+                TT_TRACE("NtQuery%sAttributesFile: %#x\n", cls == 34 ? "Full" : "", (unsigned)st);
+        }
+        return st;
+    }
     st = nt_query_info_file_impl(h, &io, b, len, cls, false);
     tt_NtClose(h);
     if (!st) memcpy(info, b, len);
@@ -5623,6 +5635,10 @@ static __attribute__((noinline, cold)) void trace_set_info_process(NTSTATUS_ st,
         if (tt_code_is_titania(caller)) return;
         static int ok_n;
         if (__atomic_load_n(&ok_n, __ATOMIC_RELAXED) >= 500 || __atomic_fetch_add(&ok_n, 1, __ATOMIC_RELAXED) >= 500) return;
+    } else {
+        static unsigned fail_n[64];
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        if (!tt_trace_budget(&fail_n[(unsigned)st % 64u], "NtSetInformationProcess failures")) return;
     }
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
@@ -6628,6 +6644,9 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
 static __attribute__((noinline, cold)) void trace_set_info_thread(NTSTATUS_ st, const void *ra, HANDLE h, int cls, void *, ULONG len, bool)
 {
     if (tt_debug < 2) return;
+    static unsigned sit_n[64];
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    if (!tt_trace_budget(&sit_n[(unsigned)st % 64u], "NtSetInformationThread")) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96]; tt_code_name(tt_sud_unwrap_caller(ra), c, sizeof c);
     TT_TRACE("NtSetInformationThread(h=%p, cls=%d, len=%u) -> %#x from %s\n", h, cls, (unsigned)len, (unsigned)st, c);
@@ -7547,6 +7566,9 @@ static WINAPI __attribute__((noinline, cold)) void trace_direct_wait_single(NTST
     if (!tt_debug) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (caller == ra) return;   /* direct raw syscall (SUD) only */
+    static unsigned wfso_n[64];
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    if (!tt_trace_budget(&wfso_n[(unsigned)st % 64u], "NtWaitForSingleObject direct")) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);
@@ -7736,6 +7758,9 @@ static __attribute__((noinline, cold)) void trace_protect_vm_ntdll(void *base, S
     if (lo && ((const uint8_t *)base < lo || (const uint8_t *)base >= hi)) return;
     tt::module_loc loc = tt::locate_module_by_addr(base);
     if (!loc.found || strcasecmp(loc.name, "ntdll.dll")) return;
+    static unsigned pvm_ntdll_n;
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    if (!tt_trace_budget(&pvm_ntdll_n, "NtProtectVirtualMemory ntdll")) return;
     uint32_t target_rva = (uint32_t)((const uint8_t *)base - loc.base);
     char best_name[96] = "(no-export)";
     uint32_t best_off = target_rva;

@@ -2385,15 +2385,93 @@ static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n)
     return (DWORD)al;
 }
 /* drives: C: (drive_c), Z: (the host's /, unless TITANIA_NO_Z_DRIVE=1) and every prefix dosdevices/<letter>: link that leads to a directory */
-bool tt_file::drive_present(int i)
+extern "C" uint64_t tt_dosdevices_dir_gen(void);   /* process_env.cpp */
+static inline uint64_t fp_mono_coarse_ns(void)
+{
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+struct alignas(64) DrivePresentCache {
+    uint32_t seq = 0;           /* seqlock: odd while updating */
+    uint32_t known_mask = 0;    /* bit i set iff drive i was checked for this epoch */
+    uint32_t present_mask = 0;  /* bit i set iff drive i is a valid directory */
+    uint64_t pfx_hash = 0;
+    uint64_t pfx_len = 0;
+    uint64_t dir_gen = 0;
+    uint64_t stamp_ns = 0;
+};
+static pthread_mutex_t g_drv_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static DrivePresentCache g_drv_cache;
+
+static bool drive_present_impl(int i, bool refresh)
 {
     if (i == 2) return true;
     if (i == 25) return !tt_no_z_drive();
+    if (i < 0 || i >= 26) return false;
     if (tt_no_z_exe_drive_root((char)('a' + i))) return true;
-    std::string link = std::string(tt_prefix) + "/dosdevices/" + (char)('a' + i) + ":";
+    const char *pfx = tt_prefix;
+    if (!pfx || !*pfx) return false;
+    size_t plen = strlen(pfx);
+    uint64_t phash = tt_fnv1a_64(pfx, plen);
+    uint64_t gen = tt_dosdevices_dir_gen();
+    uint64_t now_ns = fp_mono_coarse_ns();
+    uint32_t bit = 1u << i;
+
+    if (!refresh) {
+        uint32_t s1 = __atomic_load_n(&g_drv_cache.seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((s1 & 1u) == 0, 1)) {
+            uint32_t known = __atomic_load_n(&g_drv_cache.known_mask, __ATOMIC_RELAXED);
+            uint32_t pres = __atomic_load_n(&g_drv_cache.present_mask, __ATOMIC_RELAXED);
+            uint64_t ph = __atomic_load_n(&g_drv_cache.pfx_hash, __ATOMIC_RELAXED);
+            uint64_t pl = __atomic_load_n(&g_drv_cache.pfx_len, __ATOMIC_RELAXED);
+            uint64_t dg = __atomic_load_n(&g_drv_cache.dir_gen, __ATOMIC_RELAXED);
+            uint64_t st = __atomic_load_n(&g_drv_cache.stamp_ns, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&g_drv_cache.seq, __ATOMIC_RELAXED) == s1 &&
+                (known & bit) && ph == phash && pl == (uint64_t)plen && dg == gen &&
+                now_ns >= st && (now_ns - st) < 100000000ULL)
+                return (pres & bit) != 0;
+        }
+    }
+
+    tt::KeepErrno ke;
+    char sbuf[512];
+    std::string heap_link;
+    const char *link = sbuf;
+    if (plen + 16 <= sizeof sbuf) {
+        memcpy(sbuf, pfx, plen);
+        memcpy(sbuf + plen, "/dosdevices/", 12);
+        sbuf[plen + 12] = (char)('a' + i);
+        sbuf[plen + 13] = ':';
+        sbuf[plen + 14] = '\0';
+    } else {
+        heap_link = std::string(pfx, plen) + "/dosdevices/" + (char)('a' + i) + ":";
+        link = heap_link.c_str();
+    }
     struct stat st;
-    return !stat(link.c_str(), &st) && S_ISDIR(st.st_mode);
+    bool ok = !stat(link, &st) && S_ISDIR(st.st_mode);
+
+    tt::ScopedLock lk(g_drv_cache_mu);
+    uint64_t cur_ns = fp_mono_coarse_ns();
+    uint32_t s = __atomic_load_n(&g_drv_cache.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_drv_cache.seq, s + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    bool same_epoch = (g_drv_cache.pfx_hash == phash && g_drv_cache.pfx_len == (uint64_t)plen &&
+                       g_drv_cache.dir_gen == gen &&
+                       cur_ns >= g_drv_cache.stamp_ns && (cur_ns - g_drv_cache.stamp_ns) < 100000000ULL);
+    uint32_t new_known = same_epoch ? (g_drv_cache.known_mask | bit) : bit;
+    uint32_t new_pres = same_epoch ? ((g_drv_cache.present_mask & ~bit) | (ok ? bit : 0u)) : (ok ? bit : 0u);
+    __atomic_store_n(&g_drv_cache.known_mask, new_known, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_drv_cache.present_mask, new_pres, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_drv_cache.pfx_hash, phash, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_drv_cache.pfx_len, (uint64_t)plen, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_drv_cache.dir_gen, gen, __ATOMIC_RELAXED);
+    if (!same_epoch) __atomic_store_n(&g_drv_cache.stamp_ns, cur_ns, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_drv_cache.seq, s + 2u, __ATOMIC_RELEASE);
+    return ok;
 }
+bool tt_file::drive_present(int i) { return drive_present_impl(i, false); }
 uint32_t tt_drive_lists;   /* atomic: how often the drives or the disks (fingerprint.cpp) were listed, for the hook below */
 /* the letters with a link in dosdevices (bit 0: A), read at once and not a look at each of 24 names; all when it cannot be read */
 uint32_t tt_drive_links(void)
@@ -2417,7 +2495,7 @@ static WINAPI DWORD tt_GetLogicalDrives(void)
     __atomic_fetch_add(&tt_drive_lists, 1, __ATOMIC_RELAXED);
     DWORD m = 0;
     const uint32_t links = tt_drive_links();
-    for (int i = 0; i < 26; i++) if ((i == 2 || i == 25 || (links >> i & 1) || tt_no_z_exe_drive_root((char)('a' + i))) && drive_present(i)) m |= 1u << i;
+    for (int i = 0; i < 26; i++) if ((i == 2 || i == 25 || (links >> i & 1) || tt_no_z_exe_drive_root((char)('a' + i))) && drive_present_impl(i, true)) m |= 1u << i;
     m |= tt_dos_device_drive_mask();
     errno = saved;
     return m;

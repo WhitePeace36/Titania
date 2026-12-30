@@ -2789,7 +2789,12 @@ static __attribute__((noinline)) void dispatch_frames_walk(EXCEPTION_RECORD *rec
         DISPATCHER_CONTEXT dc = { 0 };
         bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc, true, same);
         same = false;
-        if (tt_debug > 1 && shown) tt_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
+        if (tt_debug > 1 && shown) {
+            static unsigned seh_p1_n;
+            extern bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);
+            if (tt_trace_budget_of(&seh_p1_n, "SEH unwind walk", 500))
+                tt_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
+        }
         if (!ok_) {
             if (ctx.Rip == (DWORD64)tt_cxx_call_funclet_ret) tt_cxx_left_call(ctx.Rsp, rec->ExceptionCode);
             level = dstack_live(level, ctx.Rsp);
@@ -2856,7 +2861,12 @@ static __attribute__((noinline)) void dispatch_frames_walk(EXCEPTION_RECORD *rec
                 /* the jump may leave nested dispatches below the named frame: their contexts are gone, as RtlRestoreContext
                  * drops them (bug: a later host stop went back down into one and walked frames already passed) */
                 while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < next.Rsp) level--;
-                if (tt_debug > 1 && shown) tt_log("  p1 collided: pc=%#llx frame=%#llx handler=%p\n", (unsigned long long)dc.ControlPc, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
+                if (tt_debug > 1 && shown) {
+                    static unsigned seh_p1c_n;
+                    extern bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);
+                    if (tt_trace_budget_of(&seh_p1c_n, "SEH unwind walk", 500))
+                        tt_log("  p1 collided: pc=%#llx frame=%#llx handler=%p\n", (unsigned long long)dc.ControlPc, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
+                }
                 if (!stack_ok(dc.EstablisherFrame)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
                 continue;
             }
@@ -3215,7 +3225,12 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         DISPATCHER_CONTEXT dc = { 0 };
         bool ok_ = unwind_step(UNW_FLAG_UHANDLER, context, &next, &dc, true, same);
         same = false;
-        if (log_p2) tt_log("  p2 pc=%#llx ok=%d frame=%#llx target=%p level=%d\n", (unsigned long long)context->Rip, ok_, (unsigned long long)dc.EstablisherFrame, end_frame, level);
+        if (log_p2) {
+            static unsigned seh_p2_n;
+            extern bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);
+            if (tt_trace_budget_of(&seh_p2_n, "SEH unwind walk", 500))
+                tt_log("  p2 pc=%#llx ok=%d frame=%#llx target=%p level=%d\n", (unsigned long long)context->Rip, ok_, (unsigned long long)dc.EstablisherFrame, end_frame, level);
+        }
         if (!ok_) {
             level = dstack_live(level, context->Rsp);
             tt_host_walk_note note;
@@ -3280,7 +3295,12 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
                     next.Rip = ret; next.Rsp += 8;
                 }
                 while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < next.Rsp) level--;   /* as phase 1 */
-                if (log_p2) tt_log("  p2 collided: pc=%#llx frame=%#llx handler=%p\n", (unsigned long long)dc.ControlPc, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
+                if (log_p2) {
+                    static unsigned seh_p2c_n;
+                    extern bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);
+                    if (tt_trace_budget_of(&seh_p2c_n, "SEH unwind walk", 500))
+                        tt_log("  p2 collided: pc=%#llx frame=%#llx handler=%p\n", (unsigned long long)dc.ControlPc, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
+                }
                 if (!stack_ok(dc.EstablisherFrame) || (end_frame && dc.EstablisherFrame > (DWORD64)end_frame)) {
                     tt_log("RtlUnwindEx: collided frame %#llx is not below the target %p\n", (unsigned long long)dc.EstablisherFrame, end_frame);
                     unwind_raise((DWORD)STATUS_INVALID_UNWIND_TARGET, rec);
@@ -3326,6 +3346,9 @@ static WINAPI __attribute__((noinline, cold)) void cxx_destroy_thrown_ms(const E
 static WINAPI __attribute__((noinline, cold)) void log_c_specific_handler(SCOPE_TABLE *t, DWORD count, DWORD64 pc, const EXCEPTION_RECORD *rec, const DISPATCHER_CONTEXT *dc)
 {
     if (tt_exc_suppressed(rec)) return;
+    static unsigned seh_csh_n;
+    extern bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);
+    if (!tt_trace_budget_of(&seh_csh_n, "SEH unwind walk", 500)) return;
     tt_log("__C_specific_handler pc=%#llx flags=%#x scopes=%u idx=%u\n", (unsigned long long)pc, rec->ExceptionFlags, count, dc->ScopeIndex);
     for (DWORD i = 0; i < count; i++) {
         DWORD beg = 0, end = 0, hnd = 0, jmp = 0;

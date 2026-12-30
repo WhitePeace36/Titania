@@ -223,7 +223,12 @@ again:
     }
     free(dir);
     if (!m) {
-        TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err);
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned ll_fail_n[64];
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            if (tt_trace_budget(&ll_fail_n[err % 64u], "LoadLibrary failures"))
+                TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err);
+        }
         tt_diag_note_fail("dll", name, err, caller ? caller : __builtin_return_address(0));
         if (err == 193 && cur_img) { load_init_status = (DWORD)cur_img; tt_set_last_nt_error(cur_img); }
         else { load_init_status = 0; ldr_set_last_err(err); }
@@ -625,7 +630,12 @@ static bool free_datafile(HMODULE h)
 }
 static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *caller = nullptr) {
     load_init_status = 0;
-    TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
+    if (__builtin_expect(tt_debug, 0)) {
+        static unsigned lle_n;
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        if (tt_trace_budget(&lle_n, "LoadLibraryEx"))
+            TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
+    }
     /* Windows 26100 (oracle p10.ldr.loadex.*): no name, a file handle (reserved), a flag above 0x8000, or AS_DATAFILE
      * with AS_DATAFILE_EXCLUSIVE are ERROR_INVALID_PARAMETER; LOAD_PACKAGED_LIBRARY needs a package identity */
     if (!name || !*name || f || (flags & 0xFFFF0000u) || (flags & 0x42) == 0x42) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
@@ -643,10 +653,10 @@ static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *
      * LOAD_LIBRARY_SEARCH_* and a full path loads (Windows 26100 oracle p10.ldr.loadex.path.0x108). */
     bool qualified = ((isalpha((unsigned char)name[0]) && name[1] == ':' && (name[2] == '\\' || name[2] == '/')) ||
                               name[0] == '\\' || name[0] == '/');
-    auto is_loaded = [&] { return tt::with_module_by_name(name, [](tt_module *m) { return m != nullptr; }); };
-    bool bare_loaded = !strpbrk(name, "\\/:") && is_loaded();   /* Windows checks loaded modules before search-path flags */
-    if (!qualified && !bare_loaded &&
-        (((flags & 8) && (flags & 0x1f00)) || (flags & 0x100))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!qualified && (((flags & 8) && (flags & 0x1f00)) || (flags & 0x100))) {
+        auto is_loaded = [&] { return tt::with_module_by_name(name, [](tt_module *m) { return m != nullptr; }); };
+        if (strpbrk(name, "\\/:") || !is_loaded()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    }
     char *dir = nullptr;
     if (qualified && (flags & 0x108)) {
         tt::KeepErrno keep_errno;
@@ -2376,7 +2386,9 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         FARPROC mp = manual_pe_get_proc_address(h, name, &valid_pe);
         if (!valid_pe) { tt_set_last_nt_error((NTSTATUS)0xC0000135); return NULL; }   /* no module there (Windows: STATUS_DLL_NOT_FOUND) */
         if (!mp) {
-            if (__builtin_expect(tt_debug, 0)) {
+            static unsigned gpa_mp_null_n;
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            if (__builtin_expect(tt_debug, 0) && tt_trace_budget(&gpa_mp_null_n, "GetProcAddress NULL")) {
                 if (by_name) {
                     if (pe_readable_range(name, 1)) {
                         char safe[128];
@@ -2449,7 +2461,9 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         p = by_name ? tt_get_proc_address(m, safe_name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
     }
     if (!p) {
-        if (__builtin_expect(tt_debug, 0)) {
+        static unsigned gpa_slow_null_n;
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        if (__builtin_expect(tt_debug, 0) && tt_trace_budget(&gpa_slow_null_n, "GetProcAddress NULL")) {
             const char *null_h = h ? "" : "NULL = ";   /* a NULL handle is the main module: say which the program passed */
             const tt::module_loc m = tt::locate_module_by_addr(h ? (void *)h : perm ? perm->base : NULL);
             if (by_name) {
@@ -2646,19 +2660,15 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
 {
     if ((ret && !tt_trace_syscalls && tt_debug < 2) || tt_code_is_titania(caller)) return;
     if (ret) {
-        if (!tt_trace_syscalls && gpa_found_said > 2000u) return;
+        if (gpa_found_said > 2000u) return;
         bool in_mod = tt::with_module_by_addr(caller, [](tt_module *m) { return m != nullptr; });
         if (in_mod && tt_debug < 2) return;
-        if (in_mod || !tt_trace_syscalls) {
-            if (gpa_found_said >= 2000u) {
-                if (gpa_found_said == 2000u) {
-                    gpa_found_said = 2001u;
-                    tt_log("GetProcAddress: 2000 names on this thread, the others that are found are not logged\n");
-                }
-                return;
-            }
-            gpa_found_said++;
+        if (gpa_found_said >= 2000u) {
+            gpa_found_said = 2001u;
+            tt_log("GetProcAddress: 2000 names on this thread, the others that are found are not logged\n");
+            return;
         }
+        gpa_found_said++;
     }
     char mod_name[64] = "";
     if (!h) {
@@ -2671,8 +2681,11 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
         });
         if (!found) snprintf(mod_name, sizeof mod_name, "%p", (void *)h);
     }
+    static unsigned gpa_null_n;
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    bool log_null = !ret && tt_trace_syscalls && tt_trace_budget(&gpa_null_n, "GetProcAddress NULL");
     char c[96] = "";
-    if (tt_trace_syscalls || ret) {
+    if (ret || log_null) {
         void tt_code_name(const void *pc, char *out, size_t n);
         tt_code_name(caller, c, sizeof c);
     }
@@ -2694,7 +2707,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
             snprintf(detail, sizeof detail, "%s!%s", mod_name, pname);
             tt_diag_note_fail_slow("sym", detail, tt_get_last_error(), caller);
         }
-        if (tt_trace_syscalls || ret)
+        if (ret || log_null)
             tt_log("GetProcAddress(%s, %s) -> %p from %s\n", mod_name, pname, (void *)ret, c);
     } else {
         if (!ret && tt_debug) {
@@ -2702,7 +2715,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
             snprintf(detail, sizeof detail, "%s!#%u", mod_name, (unsigned)(uintptr_t)name);
             tt_diag_note_fail_slow("sym", detail, tt_get_last_error(), caller);
         }
-        if (tt_trace_syscalls || ret)
+        if (ret || log_null)
             tt_log("GetProcAddress(%s, #%u) -> %p from %s\n", mod_name, (unsigned)(uintptr_t)name, (void *)ret, c);
     }
 }
@@ -3502,7 +3515,10 @@ const char *tt_main_manifest(size_t *len)
 }
 static __attribute__((noinline, cold)) void trace_findres_fail(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang, NTSTATUS st, DWORD err, const void *ra)
 {
-    if (tt_code_is_titania(ra)) return;
+    if (!tt_debug || tt_code_is_titania(ra)) return;
+    static unsigned fr_fail_n[64];
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    if (!tt_trace_budget(&fr_fail_n[(unsigned)err % 64u], "FindResourceExW failures")) return;
     tt::module_loc loc = h && !((uintptr_t)h & 3) ? tt::locate_module_by_addr(h) : tt::module_loc{};
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
@@ -3635,12 +3651,16 @@ static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ 
 {
     NTSTATUS st = ldr_find(h, info, level, false, entry);
     if (st && tt_debug) {
-        tt::module_loc loc = h && !((uintptr_t)h & 3) ? tt::locate_module_by_addr(h) : tt::module_loc{};
-        ULONG_PTR t = (level >= 1 && info && tt_mem_readable(info, sizeof(ULONG_PTR))) ? info->Type : 0;
-        ULONG_PTR nm = (level >= 2 && info && tt_mem_readable(info, 2 * sizeof(ULONG_PTR))) ? info->Name : 0;
-        ULONG lg = (level >= 3 && info && tt_mem_readable(info, sizeof(LDR_RESOURCE_INFO_))) ? info->Language : 0;
-        TT_TRACE("LdrFindResource_U(%p [%s], type=%#lx name=%#lx lang=%#x level=%u) -> %#x\n",
-                 h, loc.found ? loc.name : "?", (unsigned long)t, (unsigned long)nm, (unsigned)lg, (unsigned)level, (unsigned)st);
+        static unsigned ldr_fr_n[64];
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        if (tt_trace_budget(&ldr_fr_n[(unsigned)st % 64u], "LdrFindResource_U failures")) {
+            tt::module_loc loc = h && !((uintptr_t)h & 3) ? tt::locate_module_by_addr(h) : tt::module_loc{};
+            ULONG_PTR t = (level >= 1 && info && tt_mem_readable(info, sizeof(ULONG_PTR))) ? info->Type : 0;
+            ULONG_PTR nm = (level >= 2 && info && tt_mem_readable(info, 2 * sizeof(ULONG_PTR))) ? info->Name : 0;
+            ULONG lg = (level >= 3 && info && tt_mem_readable(info, sizeof(LDR_RESOURCE_INFO_))) ? info->Language : 0;
+            TT_TRACE("LdrFindResource_U(%p [%s], type=%#lx name=%#lx lang=%#x level=%u) -> %#x\n",
+                     h, loc.found ? loc.name : "?", (unsigned long)t, (unsigned long)nm, (unsigned)lg, (unsigned)level, (unsigned)st);
+        }
     }
     return st;
 }

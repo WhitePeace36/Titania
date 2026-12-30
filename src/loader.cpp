@@ -8075,8 +8075,10 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
         };
         static pthread_mutex_t path_cache_lk = PTHREAD_MUTEX_INITIALIZER;
         static path_dir_cache *g_path_cache;
+        extern uint32_t tt_dos_device_drive_mask_cpp(void);
         auto is_dos_mapped = [&](char drv) -> bool {
-            return tt_dos_device_lookup_drive((char)(drv | 0x20), sc.dos_tmp, sizeof sc.dos_tmp);
+            char lo = (char)(drv | 0x20);
+            return lo >= 'a' && lo <= 'z' && (tt_dos_device_drive_mask_cpp() & (1u << (lo - 'a'))) != 0;
         };
         const char *pfx = tt_prefix ? tt_prefix : "";
         std::string raw_key(path);
@@ -8124,11 +8126,9 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
             if (e.exists) {
                 /* Skip duplicate probe of system32/SysWOW64 already checked right above (H9P-6). */
                 if (is_sys(e.unix_dir.c_str(), e.unix_dir.size())) continue;
-                struct stat st;
-                if (stat(e.unix_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-                    if (take(file_exists_ci(e.unix_dir.c_str(), fname, out, outsz))) { free(path); return true; }
-                    continue;
-                }
+                if (take(file_exists_ci(e.unix_dir.c_str(), fname, out, outsz))) { free(path); return true; }
+                extern bool tt_ci_last_dir_missing(void);
+                if (!tt_ci_last_dir_missing()) continue;
             } else if (rebuilt) {
                 continue;
             }

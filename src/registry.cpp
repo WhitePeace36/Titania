@@ -8416,8 +8416,7 @@ uint64_t tt_reg_generation(void)
     return g;
 }
 
-/* timezones.h: the counters are in the first half of the page */
-tt_zone_page *tt_reg_zone_page(void)
+static uint64_t *reg_gen_page(void)
 {
     uint64_t *p = __atomic_load_n(&reg.gen, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!p, 0) && tt_prefix && *tt_prefix &&
@@ -8427,7 +8426,21 @@ tt_zone_page *tt_reg_zone_page(void)
         __atomic_store_n(&reg.zone_gen_tried, true, __ATOMIC_RELEASE);
         p = __atomic_load_n(&reg.gen, __ATOMIC_ACQUIRE);
     }
+    return p;
+}
+
+/* timezones.h: the counters are in the first half of the page */
+tt_zone_page *tt_reg_zone_page(void)
+{
+    uint64_t *p = reg_gen_page();
     return p ? (tt_zone_page *)((uint8_t *)p + TT_ZONE_PAGE_AT) : nullptr;
+}
+
+/* Slot 12 (offset 96) of registry.gen: cross-process DefineDosDevice generation counter. */
+extern "C" uint64_t *tt_reg_dosdev_gen(void)
+{
+    uint64_t *p = reg_gen_page();
+    return p ? &p[12] : nullptr;
 }
 
 /* Titania's own per-prefix values below HKLM\SECURITY\Runtime (src/fingerprint.cpp: the reported clock, volume serials),

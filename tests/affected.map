@@ -25421,3 +25421,17 @@ src/mssign32.cpp                       ^test_wwm_cms_v3_1440\b
 src/wintrust_cat.cpp                   ^test_wwm_cms_v3_1440\b
 src/crypt_cmsg_param.cpp               ^test_wwm_cms_v3_1440\b
 tests/test_wwm_cms_v3_1440.c           ^test_wwm_cms_v3_1440\b
+
+# test_wwm_dosdev_lfh_1440: WWM perf & trace-budget wave
+src/registry.cpp                       ^test_wwm_dosdev_lfh_1440\b
+src/kernel32_p3_ext.cpp                ^test_wwm_dosdev_lfh_1440\b
+src/file.cpp                           ^test_wwm_dosdev_lfh_1440\b
+src/file_path.cpp                      ^test_wwm_dosdev_lfh_1440\b
+src/process_env.cpp                    ^test_wwm_dosdev_lfh_1440\b
+src/wininet.cpp                        ^test_wwm_dosdev_lfh_1440\b
+src/loader.cpp                         ^test_wwm_dosdev_lfh_1440\b
+src/loader_api.cpp                     ^test_wwm_dosdev_lfh_1440\b
+src/seh.cpp                            ^test_wwm_dosdev_lfh_1440\b
+src/ntdll.cpp                          ^test_wwm_dosdev_lfh_1440\b
+src/kernel32_heap.cpp                  ^test_wwm_dosdev_lfh_1440\b
+tests/test_wwm_dosdev_lfh_1440.c       ^test_wwm_dosdev_lfh_1440\b

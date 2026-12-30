@@ -513,14 +513,17 @@ static void ci_events_locked(CiDirCache &c)
 }
 /* shorts_out: all short names of the folder instead of the name comp. twins_out: the spelling counts, which lstat does not tell on every file
  * system; true: other names of the folder may differ only in case */
+static thread_local bool g_ci_last_dir_missing = false;
+
 bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_comp[NAME_MAX + 1],
                    const struct stat *pre_st, bool *settled_miss_out = nullptr, std::shared_ptr<const CiShortNames> *shorts_out = nullptr, bool *twins_out = nullptr)
 {
+    g_ci_last_dir_missing = false;
     if (settled_miss_out) *settled_miss_out = false;
     struct stat dst;
     if (pre_st) dst = *pre_st;
-    else if (stat(dir_path, &dst) != 0) return false;
-    if (!S_ISDIR(dst.st_mode)) return false;
+    else if (stat(dir_path, &dst) != 0) { g_ci_last_dir_missing = true; return false; }
+    if (!S_ISDIR(dst.st_mode)) { g_ci_last_dir_missing = true; return false; }
 
     char low_stack[NAME_MAX + 1];
     std::string low_heap;
@@ -699,7 +702,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     auto names_sp = tt::try_make_shared<CiNames>();
     if (!names_sp) return false;
     DIR *d = opendir(dir_path);
-    if (!d) return false;
+    if (!d) { if (errno == ENOENT || errno == ENOTDIR) g_ci_last_dir_missing = true; return false; }
     struct stat fdst;
     bool have_fstat = (fstat(dirfd(d), &fdst) == 0 && S_ISDIR(fdst.st_mode));
     const CiDirKey fkey{ fdst.st_dev, fdst.st_ino };
@@ -875,11 +878,17 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
 }
 } // namespace
 
+static uint64_t g_dosdevices_dir_gen = 1;
+extern "C" uint64_t tt_dosdevices_dir_gen(void) { return __atomic_load_n(&g_dosdevices_dir_gen, __ATOMIC_ACQUIRE); }
+extern "C" void tt_dosdevices_dir_bump(void) { __atomic_add_fetch(&g_dosdevices_dir_gen, 1u, __ATOMIC_ACQ_REL); }
+bool tt_ci_last_dir_missing(void) { return g_ci_last_dir_missing; }
+
 /* Invalidate the parent directory of unix_path in CiDirCache.
  * Zero syscalls / zero locks when no directories are cached. */
 void tt_ci_cache_invalidate_dir(const char *unix_path)
 {
     if (!unix_path || !*unix_path) return;
+    if (strstr(unix_path, "dosdevices")) tt_dosdevices_dir_bump();
     CiDirCache &c = ci_cache();
     if (c.cached_dirs.load(std::memory_order_acquire) == 0 && c.loading_count.load(std::memory_order_acquire) == 0) return;
     size_t len = strlen(unix_path);
@@ -1846,15 +1855,20 @@ char *tt_unix_to_win(const char *up)
             dev_t dev = 0;
             ino_t ino = 0;
             off_t size = -1;
+            uint64_t dir_gen = 0;
+            uint64_t stamp_ns = 0;
             bool valid = false;
+            bool settled = false;
             bool have_dir = false;
             std::vector<dosdev_target> targets;
         };
         static dosdev_cache &cache = *new dosdev_cache;
-        std::string dd_dir = std::string(tt_prefix) + "/dosdevices";
+        auto mono_coarse_ns = []() -> uint64_t {
+            struct timespec ts{};
+            clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+            return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+        };
         {
-            struct stat dst = {};
-            bool have_dir = (stat(dd_dir.c_str(), &dst) == 0 && S_ISDIR(dst.st_mode));
             auto match_targets = [&](const std::vector<dosdev_target> &tgts) {
                 for (const auto &e : tgts) {
                     size_t tl = e.target.size();
@@ -1865,60 +1879,91 @@ char *tt_unix_to_win(const char *up)
                     }
                 }
             };
+            uint64_t cur_gen = tt_dosdevices_dir_gen();
+            uint64_t now_ns = mono_coarse_ns();
             bool fresh = false;
             {
                 tt::ScopedRdLock lk(cache.mu);
-                fresh = cache.valid && cache.prefix.size() == plen && !memcmp(cache.prefix.data(), tt_prefix, plen) &&
-                        cache.have_dir == have_dir &&
-                        (!have_dir || (dst.st_mtim.tv_sec == cache.mtim.tv_sec &&
-                                       dst.st_mtim.tv_nsec == cache.mtim.tv_nsec &&
-                                       dst.st_ctim.tv_sec == cache.ctim.tv_sec &&
-                                       dst.st_ctim.tv_nsec == cache.ctim.tv_nsec &&
-                                       dst.st_dev == cache.dev && dst.st_ino == cache.ino && dst.st_size == cache.size));
+                uint64_t st_ns = __atomic_load_n(&cache.stamp_ns, __ATOMIC_ACQUIRE);
+                fresh = cache.valid && cache.dir_gen == cur_gen &&
+                        cache.prefix.size() == plen && !memcmp(cache.prefix.data(), tt_prefix, plen) &&
+                        now_ns >= st_ns && (now_ns - st_ns) < 100000000ULL;
                 if (fresh) match_targets(cache.targets);
             }
             if (!fresh) {
-                std::vector<dosdev_target> scanned;
-                bool cacheable = !have_dir;
-                if (have_dir) {
-                    struct timespec now_ts;
-                    clock_gettime(CLOCK_REALTIME, &now_ts);
-                    time_t dsec = now_ts.tv_sec - dst.st_ctim.tv_sec;
-                    long dnsec = now_ts.tv_nsec - dst.st_ctim.tv_nsec;
-                    if (dst.st_ctim.tv_nsec == 0) {
-                        cacheable = (now_ts.tv_sec > dst.st_ctim.tv_sec) &&
-                                    (dsec > 3 || (dsec == 3 && dnsec >= 0));
-                    } else {
-                        cacheable = (now_ts.tv_sec >= dst.st_ctim.tv_sec) &&
-                                    (dsec > 1 || (dsec == 1 && dnsec >= -950000000L) || (dsec == 0 && dnsec >= 50000000L));
-                    }
-                    const uint32_t links = tt_drive_links();
-                    for (char d = 'a'; d <= 'y'; d++) {
-                        if (d == 'c' || !(links >> (d - 'a') & 1)) continue;
-                        std::string link = dd_dir + "/" + d + ":";
-                        struct stat lst;
-                        if (lstat(link.c_str(), &lst) != 0) continue;
-                        char *tgt = realpath(link.c_str(), nullptr);
-                        if (!tgt) continue;
-                        size_t tl = strlen(tgt);
-                        while (tl > 1 && tgt[tl - 1] == '/') tgt[--tl] = '\0';
-                        if (tl > 1) scanned.push_back({ (char)(d - 'a' + 'A'), std::string(tgt, tl) });
-                        free(tgt);
+                char dd_sbuf[512];
+                std::string dd_heap;
+                const char *dd_dir = dd_sbuf;
+                if (plen + 12 <= sizeof dd_sbuf) {
+                    memcpy(dd_sbuf, tt_prefix, plen);
+                    memcpy(dd_sbuf + plen, "/dosdevices", 12);
+                } else {
+                    dd_heap = std::string(tt_prefix, plen) + "/dosdevices";
+                    dd_dir = dd_heap.c_str();
+                }
+                struct stat dst = {};
+                bool have_dir = (stat(dd_dir, &dst) == 0 && S_ISDIR(dst.st_mode));
+                {
+                    tt::ScopedRdLock lk(cache.mu);
+                    fresh = cache.valid && cache.settled && cache.dir_gen == cur_gen &&
+                            cache.prefix.size() == plen && !memcmp(cache.prefix.data(), tt_prefix, plen) &&
+                            cache.have_dir == have_dir &&
+                            (!have_dir || (dst.st_mtim.tv_sec == cache.mtim.tv_sec &&
+                                           dst.st_mtim.tv_nsec == cache.mtim.tv_nsec &&
+                                           dst.st_ctim.tv_sec == cache.ctim.tv_sec &&
+                                           dst.st_ctim.tv_nsec == cache.ctim.tv_nsec &&
+                                           dst.st_dev == cache.dev && dst.st_ino == cache.ino && dst.st_size == cache.size));
+                    if (fresh) {
+                        __atomic_store_n(&cache.stamp_ns, now_ns, __ATOMIC_RELEASE);
+                        match_targets(cache.targets);
                     }
                 }
-                match_targets(scanned);
-                tt::ScopedWrLock lk(cache.mu);
-                cache.targets = std::move(scanned);
-                cache.prefix.assign(tt_prefix, plen);
-                cache.have_dir = have_dir;
-                if (have_dir) {
-                    cache.mtim = dst.st_mtim;
-                    cache.ctim = dst.st_ctim;
-                    cache.dev = dst.st_dev;
-                    cache.ino = dst.st_ino;
-                    cache.size = dst.st_size;
+                if (!fresh) {
+                    std::vector<dosdev_target> scanned;
+                    bool settled = !have_dir;
+                    if (have_dir) {
+                        struct timespec now_ts;
+                        clock_gettime(CLOCK_REALTIME, &now_ts);
+                        time_t dsec = now_ts.tv_sec - dst.st_ctim.tv_sec;
+                        long dnsec = now_ts.tv_nsec - dst.st_ctim.tv_nsec;
+                        if (dst.st_ctim.tv_nsec == 0) {
+                            settled = (now_ts.tv_sec > dst.st_ctim.tv_sec) &&
+                                      (dsec > 3 || (dsec == 3 && dnsec >= 0));
+                        } else {
+                            settled = (now_ts.tv_sec >= dst.st_ctim.tv_sec) &&
+                                      (dsec > 1 || (dsec == 1 && dnsec >= -950000000L) || (dsec == 0 && dnsec >= 50000000L));
+                        }
+                        const uint32_t links = tt_drive_links();
+                        for (char d = 'a'; d <= 'y'; d++) {
+                            if (d == 'c' || !(links >> (d - 'a') & 1)) continue;
+                            std::string link = std::string(dd_dir) + "/" + d + ":";
+                            struct stat lst;
+                            if (lstat(link.c_str(), &lst) != 0) continue;
+                            char *tgt = realpath(link.c_str(), nullptr);
+                            if (!tgt) continue;
+                            size_t tl = strlen(tgt);
+                            while (tl > 1 && tgt[tl - 1] == '/') tgt[--tl] = '\0';
+                            if (tl > 1) scanned.push_back({ (char)(d - 'a' + 'A'), std::string(tgt, tl) });
+                            free(tgt);
+                        }
+                    }
+                    match_targets(scanned);
+                    tt::ScopedWrLock lk(cache.mu);
+                    cache.targets = std::move(scanned);
+                    cache.prefix.assign(tt_prefix, plen);
+                    cache.have_dir = have_dir;
+                    if (have_dir) {
+                        cache.mtim = dst.st_mtim;
+                        cache.ctim = dst.st_ctim;
+                        cache.dev = dst.st_dev;
+                        cache.ino = dst.st_ino;
+                        cache.size = dst.st_size;
+                    }
+                    cache.dir_gen = cur_gen;
+                    __atomic_store_n(&cache.stamp_ns, mono_coarse_ns(), __ATOMIC_RELEASE);
+                    cache.settled = settled;
+                    cache.valid = true;
                 }
-                cache.valid = cacheable;
             }
         }
         if (best_drv) {

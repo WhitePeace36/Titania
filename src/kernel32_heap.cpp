@@ -3145,7 +3145,7 @@ static bool lfh_depot_push(lfh_state *lfh, lfh_class *c, lfh_mag *m)
  * without dirtying shared lfh_class cache lines when the depot is empty. */
 static void lfh_trim(xheap *h, lfh_tcache *tc, unsigned but)
 {
-    if (++tc->trim_tick & 3u) return;
+    if (++tc->trim_tick & 7u) return;
     unsigned ci = tc->trim_at++ % LFH_NCLASSES;
     if (ci == but) return;
     lfh_class *c = &h->lfh->cls[ci];
@@ -3158,8 +3158,10 @@ static void lfh_trim(xheap *h, lfh_tcache *tc, unsigned but)
         } else {
             lfh_return_mag(c, m, &dead);
             lfh_tc_use(tc, ci, m);
-            if (tc->want[ci] > lfh_mag_min(ci)) lfh_tc_want(tc, ci, lfh_mag_min(ci));
         }
+    } else if (!total && !tc->trim_n[ci] && tc->want[ci] > lfh_mag_min(ci)) {
+        uint32_t nw = tc->want[ci] / 2u, mn = lfh_mag_min(ci);
+        lfh_tc_want(tc, ci, nw > mn ? nw : mn);
     }
     tc->trim_n[ci] = (uint16_t)(m->n + sp->n);
     if (__atomic_load_n(&c->depot, __ATOMIC_RELAXED)) {
@@ -3262,8 +3264,9 @@ static WINAPI __attribute__((noinline, cold)) void *lfh_alloc_refill(lfh_tcache 
 magazine:
     if (tc) {
         want = tc->want[ci];
-        if (want > 1 && tc->mag[ci]->room != lfh_tc_magcap(tc, ci) && (own || !(want >= lfh_mag_min(ci) && __atomic_load_n(&c->depot, __ATOMIC_RELAXED))))
-            if (lfh_mag *m = lfh_mag_new(lfh_tc_magcap(tc, ci), ci)) { lfh_mag_free(tc->mag[ci]); lfh_tc_use(tc, ci, m); }
+        uint32_t mc = lfh_tc_magcap(tc, ci);
+        if (want > 1 && (tc->mag[ci]->room < mc || tc->mag[ci]->room > mc * 2u) && (own || !(want >= lfh_mag_min(ci) && __atomic_load_n(&c->depot, __ATOMIC_RELAXED))))
+            if (lfh_mag *m = lfh_mag_new(mc, ci)) { lfh_mag_free(tc->mag[ci]); lfh_tc_use(tc, ci, m); }
         if (want > 1 && tc->mag[ci]->room >= want) { room = want; slots = tc->mag[ci]->slot; }
     }
 retry:
@@ -3539,10 +3542,20 @@ static WINAPI __attribute__((noinline)) DWORD lfh_free_slow(lfh_tcache *tc, xhea
     lfh_slab *dead = NULL;
     if (claimed && tc) {
         lfh_mag *m = lfh_tc_mag(tc, ci), *e = tc->spare[ci];
-        const uint32_t room = m->room, scatter_min = ci < 32u ? 16u : 4u;
+        const uint32_t room = m->room, sm_raw = ci < 16u ? 32u : ci < 32u ? 16u : 8u;
+        const uint32_t scatter_min = sm_raw < lfh_mag_max(ci) ? sm_raw : lfh_mag_max(ci);
         if (m->n && (m->n >= scatter_min || m->n != m->cap || m->n >= room) && lfh_mag_scattered(m)) {
+            const uint32_t n_was = m->n;
             lfh_return_mag(c, m, &dead);
-            m->cap = lfh_mag_min(ci);
+            if (n_was == room && room < scatter_min) {
+                lfh_tc_grow(tc, ci);
+                uint32_t target = lfh_tc_magcap(tc, ci);
+                if (target > scatter_min) target = scatter_min;
+                if (target > room) {
+                    if (lfh_mag *b = lfh_mag_new(target, ci)) { lfh_mag_free(m); m = b; }
+                }
+            }
+            m->cap = m->room < scatter_min ? m->room : scatter_min;
         } else if (m->n && m->n == m->cap && m->n < room) {
             m->cap = 2 * m->n < room ? 2 * m->n : room;
             m->slot[m->n++] = p;
@@ -3555,7 +3568,7 @@ static WINAPI __attribute__((noinline)) DWORD lfh_free_slow(lfh_tcache *tc, xhea
                 if (lfh_depot_push(lfh, c, e)) e = &lfh_mag_none;
                 else lfh_return_mag(c, e, &dead);
             } else if (!tc->want[ci]) lfh_tc_grow(tc, ci);
-            if (uint32_t r = lfh_tc_magcap(tc, ci); e->room != r)
+            if (uint32_t r = lfh_tc_magcap(tc, ci); e->room < r || e->room > r * 2u)
                 if (lfh_mag *b = lfh_mag_new(r, ci)) { lfh_mag_free(e); e = b; }
             if (e->room) e->cap = lfh_mag_min(ci);
             tc->spare[ci] = m;

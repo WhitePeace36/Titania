@@ -382,11 +382,16 @@ alignas(64) static uint32_t g_dosdev_drive_mask = 0;   /* atomic bit (drive - 'a
 static uint32_t g_dosdev_disk_present = 0;             /* atomic: 1 iff <tt_prefix>/.tt_dosdevices was present at last sync */
 static uint32_t g_dosdev_write_gen = 0;                /* atomic: odd while off-lock save is in flight, even when idle */
 static uint32_t g_dosdev_reload_gen = 0;               /* atomic: bumped on each reload commit under g_dosdev_lock */
+static uint64_t g_dosdev_miss_ns = 0;                  /* atomic: CLOCK_MONOTONIC_COARSE ns of last negative lstat when unmapped */
+static uint64_t g_dosdev_miss_phash = 0;               /* atomic: prefix hash for g_dosdev_miss_ns */
+extern "C" uint64_t *tt_reg_dosdev_gen(void);          /* registry.cpp: slot 12 in mmapped registry.gen */
 struct alignas(64) DosDevStatSnap {
     uint32_t seq = 0;                                  /* seqlock: odd while updating, even when consistent */
     uint8_t valid = 0;
     uint8_t exists = 0;
     uint8_t settled = 0;
+    uint8_t has_gen = 0;
+    uint64_t seen_gen = 0;
     uint64_t pfx_hash = 0;
     uint64_t pfx_len = 0;
     uint64_t dev = 0;
@@ -402,6 +407,8 @@ static struct {
     bool valid = false;
     bool exists = false;
     bool settled = false;
+    bool has_gen = false;
+    uint64_t seen_gen = 0;
     dev_t dev = 0;
     ino_t ino = 0;
     off_t size = 0;
@@ -641,6 +648,8 @@ static void dosdev_publish_snap_locked(uint64_t pfx_hash, size_t pfx_len)
     __atomic_store_n(&g_dosdev_snap.valid, (uint8_t)(g_dosdev_stat.valid ? 1u : 0u), __ATOMIC_RELAXED);
     __atomic_store_n(&g_dosdev_snap.exists, (uint8_t)(g_dosdev_stat.exists ? 1u : 0u), __ATOMIC_RELAXED);
     __atomic_store_n(&g_dosdev_snap.settled, (uint8_t)(g_dosdev_stat.settled ? 1u : 0u), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.has_gen, (uint8_t)(g_dosdev_stat.has_gen ? 1u : 0u), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.seen_gen, g_dosdev_stat.seen_gen, __ATOMIC_RELAXED);
     __atomic_store_n(&g_dosdev_snap.pfx_hash, pfx_hash, __ATOMIC_RELAXED);
     __atomic_store_n(&g_dosdev_snap.pfx_len, (uint64_t)pfx_len, __ATOMIC_RELAXED);
     __atomic_store_n(&g_dosdev_snap.dev, (uint64_t)g_dosdev_stat.dev, __ATOMIC_RELAXED);
@@ -651,6 +660,27 @@ static void dosdev_publish_snap_locked(uint64_t pfx_hash, size_t pfx_len)
     __atomic_store_n(&g_dosdev_snap.ctim_sec, (int64_t)g_dosdev_stat.ctim.tv_sec, __ATOMIC_RELAXED);
     __atomic_store_n(&g_dosdev_snap.ctim_nsec, (int64_t)g_dosdev_stat.ctim.tv_nsec, __ATOMIC_RELAXED);
     __atomic_store_n(&g_dosdev_snap.seq, s + 2u, __ATOMIC_RELEASE);
+}
+
+static bool dosdev_gen_matches(uint64_t pfx_hash, size_t pfx_len, uint64_t cur_gen)
+{
+    uint32_t s1 = __atomic_load_n(&g_dosdev_snap.seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((s1 & 1u) != 0, 0)) return false;
+    uint8_t valid = __atomic_load_n(&g_dosdev_snap.valid, __ATOMIC_RELAXED);
+    uint8_t has_gen = __atomic_load_n(&g_dosdev_snap.has_gen, __ATOMIC_RELAXED);
+    uint64_t sg = __atomic_load_n(&g_dosdev_snap.seen_gen, __ATOMIC_RELAXED);
+    uint64_t ph = __atomic_load_n(&g_dosdev_snap.pfx_hash, __ATOMIC_RELAXED);
+    uint64_t pl = __atomic_load_n(&g_dosdev_snap.pfx_len, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return valid && has_gen && sg == cur_gen && ph == pfx_hash && pl == (uint64_t)pfx_len &&
+           __atomic_load_n(&g_dosdev_snap.seq, __ATOMIC_RELAXED) == s1;
+}
+
+static inline uint64_t dosdev_mono_coarse_ns()
+{
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
 static bool dosdev_snap_matches(uint64_t pfx_hash, size_t pfx_len, bool exists, const struct stat &st)
@@ -680,13 +710,14 @@ static bool dosdev_snap_matches(uint64_t pfx_hash, size_t pfx_len, bool exists, 
     return match && __atomic_load_n(&g_dosdev_snap.seq, __ATOMIC_RELAXED) == s1;
 }
 
-static void dosdev_record_stat_locked(const char *pfx, bool exists, const struct stat &st)
+static void dosdev_record_stat_locked(const char *pfx, bool exists, const struct stat &st, bool has_gen = false, uint64_t seen_gen = 0)
 {
     size_t plen = strlen(pfx);
     uint64_t phash = tt_fnv1a_64(pfx, plen);
     if (g_dosdev_stat.prefix != pfx) {
         if (!tt::try_str_reserve(g_dosdev_stat.prefix, plen)) {
             g_dosdev_stat.valid = false;
+            g_dosdev_stat.has_gen = false;
             dosdev_publish_snap_locked(0, 0);
             __atomic_store_n(&g_dosdev_disk_present, exists ? 1u : 0u, __ATOMIC_RELEASE);
             return;
@@ -695,6 +726,8 @@ static void dosdev_record_stat_locked(const char *pfx, bool exists, const struct
     }
     g_dosdev_stat.valid = true;
     g_dosdev_stat.exists = exists;
+    g_dosdev_stat.has_gen = has_gen;
+    g_dosdev_stat.seen_gen = seen_gen;
     if (exists) {
         struct timespec now{};
         /* racy-clean check against filesystem wall-clock st_ctim (not a timeout) */
@@ -762,6 +795,22 @@ static void dosdev_sync_if_needed()
     if (__builtin_expect((wg0 & 1u) != 0, 0)) return;
 
     size_t plen = strlen(pfx);
+    uint64_t phash = tt_fnv1a_64(pfx, plen);
+    uint64_t *genp = tt_reg_dosdev_gen();
+    uint64_t cur_gen = 0;
+    bool have_gen = (genp != nullptr);
+    if (__builtin_expect(have_gen, 1)) {
+        cur_gen = __atomic_load_n(genp, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(dosdev_gen_matches(phash, plen, cur_gen), 1)) return;
+    } else if (__atomic_load_n(&g_dosdev_disk_present, __ATOMIC_ACQUIRE) == 0) {
+        /* RO / unmapped registry.gen fallback: throttle negative lstat to 100 ms. */
+        uint64_t now_ns = dosdev_mono_coarse_ns();
+        uint64_t prev_ns = __atomic_load_n(&g_dosdev_miss_ns, __ATOMIC_ACQUIRE);
+        if (prev_ns && now_ns >= prev_ns && (now_ns - prev_ns) < 100000000ULL &&
+            __atomic_load_n(&g_dosdev_miss_phash, __ATOMIC_RELAXED) == phash)
+            return;
+    }
+
     static const char k_suf[] = "/.tt_dosdevices";
     char sbuf[512];
     std::string heap_path;
@@ -779,9 +828,13 @@ static void dosdev_sync_if_needed()
     uint32_t rg0 = __atomic_load_n(&g_dosdev_reload_gen, __ATOMIC_ACQUIRE);
     struct stat st{};
     bool exists = (lstat(path, &st) == 0 && S_ISREG(st.st_mode));
-    if (!exists && __atomic_load_n(&g_dosdev_disk_present, __ATOMIC_ACQUIRE) == 0) return;
-    uint64_t phash = tt_fnv1a_64(pfx, plen);
-    if (__builtin_expect(dosdev_snap_matches(phash, plen, exists, st), 1)) return;
+    if (!exists && !have_gen && __atomic_load_n(&g_dosdev_disk_present, __ATOMIC_ACQUIRE) == 0) {
+        uint64_t now_ns = dosdev_mono_coarse_ns();
+        __atomic_store_n(&g_dosdev_miss_phash, phash, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_dosdev_miss_ns, now_ns ? now_ns : 1ULL, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!have_gen && __builtin_expect(dosdev_snap_matches(phash, plen, exists, st), 1)) return;
 
     if (!exists) {
         tt::ScopedWrLock lk(g_dosdev_lock);
@@ -794,7 +847,7 @@ static void dosdev_sync_if_needed()
             g_dosdev_map.clear();
             dosdev_recompute_mask_locked();
         }
-        dosdev_record_stat_locked(pfx, false, st);
+        dosdev_record_stat_locked(pfx, false, st, have_gen, cur_gen);
         __atomic_add_fetch(&g_dosdev_reload_gen, 1u, __ATOMIC_RELEASE);
         return;
     }
@@ -818,11 +871,11 @@ static void dosdev_sync_if_needed()
             dosdev_recompute_mask_locked();
         }
         struct stat empty_st{};
-        dosdev_record_stat_locked(pfx, false, empty_st);
+        dosdev_record_stat_locked(pfx, false, empty_st, have_gen, cur_gen);
     } else {
         g_dosdev_map.swap(fresh);
         dosdev_recompute_mask_locked();
-        dosdev_record_stat_locked(pfx, true, fst);
+        dosdev_record_stat_locked(pfx, true, fst, have_gen, cur_gen);
     }
     __atomic_add_fetch(&g_dosdev_reload_gen, 1u, __ATOMIC_RELEASE);
 }
@@ -919,6 +972,8 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
     }
 
     /* Reload latest cross-process state off g_dosdev_lock so readers never stall on disk I/O. */
+    uint64_t *genp = tt_reg_dosdev_gen();
+    uint64_t pre_gen = genp ? __atomic_load_n(genp, __ATOMIC_ACQUIRE) : 0;
     std::unordered_map<std::string, DosDevEntry> disk_map;
     struct stat disk_st{};
     DosDevReadRes disk_rr = spath.empty() ? DosDevReadRes::Error : dosdev_read_offlock(spath.c_str(), disk_map, disk_st);
@@ -948,7 +1003,7 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
         if (disk_rr == DosDevReadRes::Loaded) {
             g_dosdev_map.swap(disk_map);
             dosdev_recompute_mask_locked();
-            dosdev_record_stat_locked(pfx, true, disk_st);
+            dosdev_record_stat_locked(pfx, true, disk_st, genp != nullptr, pre_gen);
             __atomic_add_fetch(&g_dosdev_reload_gen, 1u, __ATOMIC_RELEASE);
         } else if (disk_rr == DosDevReadRes::Missing) {
             if (g_dosdev_stat.exists) {
@@ -956,7 +1011,7 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
                 dosdev_recompute_mask_locked();
             }
             struct stat empty_st{};
-            dosdev_record_stat_locked(pfx, false, empty_st);
+            dosdev_record_stat_locked(pfx, false, empty_st, genp != nullptr, pre_gen);
             __atomic_add_fetch(&g_dosdev_reload_gen, 1u, __ATOMIC_RELEASE);
         }
 
@@ -1049,8 +1104,17 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
             post_exists = (lstat(spath.c_str(), &post_st) == 0 && S_ISREG(post_st.st_mode));
             stat_valid = true;
         }
+        uint64_t new_gen = 0;
+        bool have_new_gen = false;
+        if (stat_valid) {
+            if (!genp) genp = tt_reg_dosdev_gen();
+            if (genp) {
+                new_gen = __atomic_add_fetch(genp, 1u, __ATOMIC_ACQ_REL);
+                have_new_gen = true;
+            }
+        }
         tt::ScopedWrLock lk(g_dosdev_lock);
-        if (stat_valid) dosdev_record_stat_locked(pfx, post_exists, post_st);
+        if (stat_valid) dosdev_record_stat_locked(pfx, post_exists, post_st, have_new_gen, new_gen);
         __atomic_add_fetch(&g_dosdev_write_gen, 1u, __ATOMIC_RELEASE);   /* even: persist complete */
     }
     return TRUE;
@@ -6876,6 +6940,8 @@ static WINAPI BOOL tt_I_ScUnregisterDeviceNotification(void *handle)
 }
 
 } // namespace
+
+uint32_t tt_dos_device_drive_mask_cpp(void) { return tt_dos_device_drive_mask(); }
 
 /* ============================================================================
  * Internal cross-TU state accessors (for QueryDosDevice, GetVolume*, Console)

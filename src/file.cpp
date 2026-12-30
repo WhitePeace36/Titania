@@ -702,12 +702,11 @@ void tt_file_object_destroy(tt_object *o)
     }
 }
 
+extern "C" uint32_t tt_dos_device_drive_mask(void);
 static __attribute__((noinline)) bool has_dos_drive(char drive_lower)
 {
-    tt::Malloc<char> buf((char *)malloc(65536));
-    if (buf) return tt_dos_device_lookup_drive(drive_lower, buf.get(), 65536);
-    char small[512];
-    return tt_dos_device_lookup_drive(drive_lower, small, sizeof small);
+    if (drive_lower < 'a' || drive_lower > 'z') return false;
+    return (tt_dos_device_drive_mask() & (1u << (drive_lower - 'a'))) != 0;
 }
 
 /* Cached realpath(tt_prefix) so canonical_prefix_path avoids repeated realpath() walks. */
@@ -1695,7 +1694,12 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (fd < 0 && (of & O_NOFOLLOW) && errno == ELOOP) { free(up); set_file_err(4395 /* ERROR_REPARSE_POINT_ENCOUNTERED */, (NTSTATUS)0xC000050B); return INVALID_HANDLE_VALUE; }
     if (fd < 0) {
         DWORD e = errno == EEXIST ? ERROR_FILE_EXISTS : tt_path_error(up, errno);
-        TT_TRACE("CreateFile(%s -> %s) failed: %u\n", wpath, up, e);
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned cf_fail_n[64];
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            if (tt_trace_budget(&cf_fail_n[e % 64u], "CreateFile failures"))
+                TT_TRACE("CreateFile(%s -> %s) failed: %u\n", wpath, up, e);
+        }
         free(up);
         set_file_win_err(e);
         return INVALID_HANDLE_VALUE;
@@ -1751,7 +1755,12 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (have_fst && (S_ISREG(fst.st_mode) || S_ISDIR(fst.st_mode))) o->u.file.ftype = 1u;   /* FILE_TYPE_DISK */
     if (link == TT_LINK_FILE || link == TT_LINK_DIR) o->u.file.link = TT_FILE_VIA_LINK;   /* (a dangling link the open followed made a new file there) */
     if (DWORD e = tt_share_open_st(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE, have_fst ? &fst : nullptr)) {
-        TT_TRACE("CreateFile(%s): share conflict %u\n", wpath, e);
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned cf_share_n[64];
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            if (tt_trace_budget(&cf_share_n[e % 64u], "CreateFile failures"))
+                TT_TRACE("CreateFile(%s): share conflict %u\n", wpath, e);
+        }
         tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
     uint64_t created = 0;
@@ -2530,7 +2539,15 @@ static BOOL file_read_obj(HANDLE h, tt_object *o, DWORD ha, void *buf, DWORD n, 
     if (fd < 0) { if (o) { if (nread) *nread = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); } return FALSE; }
     if (o->u.file.sock) { tt_retire_obj_drain(); return tt_sock_file_io(o, buf, n, nread, ov, false) == 1; }
     if (fd > 2 && !o->u.file.pipe) {
-        if (ha && !(ha & 1 /* FILE_READ_DATA */)) { TT_TRACE("ReadFile(%p): handle without read access (%#x)\n", h, ha); if (nread) *nread = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
+        if (ha && !(ha & 1 /* FILE_READ_DATA */)) {
+            if (__builtin_expect(tt_debug, 0)) {
+                static unsigned rf_deny_n;
+                extern bool tt_trace_budget(unsigned *n, const char *what);
+                if (tt_trace_budget(&rf_deny_n, "ReadFile access denied"))
+                    TT_TRACE("ReadFile(%p): handle without read access (%#x)\n", h, ha);
+            }
+            if (nread) *nread = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE;
+        }
     }
     /* a directory has no data: NTFS fails the read with STATUS_INVALID_DEVICE_REQUEST (bug: Linux EISDIR became
      * ERROR_ACCESS_DENIED; libuv fs_read_dir, fs_open_flags want ERROR_INVALID_FUNCTION, UV_EISDIR) */
@@ -2876,7 +2893,15 @@ static BOOL file_write_obj(HANDLE h, tt_object *o, DWORD ha, const void *buf, DW
     if (fd < 0) { if (written) *written = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }
     if (o->u.file.sock) { tt_retire_obj_drain(); return tt_sock_file_io(o, (void *)buf, n, written, ov, true) == 1; }
     if (fd > 2 && !o->u.file.pipe) {   /* handle without write rights (metadata-only open or restricted duplicate) */
-        if (ha && !(ha & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) { TT_TRACE("WriteFile(%p): handle without write access (%#x)\n", h, ha); if (written) *written = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
+        if (ha && !(ha & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) {
+            if (__builtin_expect(tt_debug, 0)) {
+                static unsigned wf_deny_n;
+                extern bool tt_trace_budget(unsigned *n, const char *what);
+                if (tt_trace_budget(&wf_deny_n, "WriteFile access denied"))
+                    TT_TRACE("WriteFile(%p): handle without write access (%#x)\n", h, ha);
+            }
+            if (written) *written = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE;
+        }
     }
     /* OVA-4 (Win11 26100 sweep379:2): WriteFile on a directory fails ERROR_INVALID_FUNCTION, resets hEvent, and leaves ov->Internal=STATUS_PENDING. */
     if (o->u.file.is_dir) { if (ov) tt_overlapped_start(ov); if (written) *written = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }
@@ -2945,7 +2970,12 @@ static BOOL file_write_obj(HANDLE h, tt_object *o, DWORD ha, const void *buf, DW
     }
     if (r < 0) {
         DWORD e = errno == EPIPE ? 232 /* ERROR_NO_DATA */ : errno == ECONNRESET ? 109 /* ERROR_BROKEN_PIPE: it has gone during the write */ : errno == EBADF ? ERROR_ACCESS_DENIED /* no write access */ : tt_errno_to_win(errno);
-        TT_TRACE("WriteFile(%p, %u) failed: %s\n", h, n, strerror(errno));
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned wf_fail_n[64];
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            if (tt_trace_budget(&wf_fail_n[e % 64u], "WriteFile failures"))
+                TT_TRACE("WriteFile(%p, %u) failed: %s\n", h, n, strerror(errno));
+        }
         return read_refused(o, written, ov, e, win32_to_file_ntstatus(e), false);
     }
     file_restore_frozen_times(o, true);
