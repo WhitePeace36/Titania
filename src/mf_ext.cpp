@@ -32,6 +32,7 @@
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/random.h"
 #include "util/oleaut_decl.h"
 #include "util/com_alloc.h"
@@ -92,45 +93,11 @@ ser_attr_t deser_attrs() { static const ser_attr_t f = (ser_attr_t)tt_mfx_fn("mf
 
 HRESULT stm_write(IStream_ *s, const void *buf, size_t cb)
 {
-    if (!cb) return S_OK;
-    const BYTE *p = (const BYTE *)buf;
-    ULONG cap = cb < 65536u ? (ULONG)cb : 65536u;
-    BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
-    if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
-    HRESULT hr = S_OK;
-    while (cb) {
-        ULONG chunk = cb < cap ? (ULONG)cb : cap, wr = 0;
-        memcpy(gbuf, p, chunk);
-        { tt::AppCall app; hr = s->Write(gbuf, chunk, &wr); }
-        if (hr < 0) break;
-        if (!wr || wr > chunk) { hr = E_FAIL; break; }
-        p += wr; cb -= wr;
-    }
-    gbuf_undo.end();
-    tt_heap_free(gbuf);
-    return hr;
+    return cb ? tt_istream_write_all(s, buf, cb) : S_OK;
 }
 HRESULT stm_read(IStream_ *s, void *buf, size_t cb)
 {
-    if (!cb) return S_OK;
-    BYTE *p = (BYTE *)buf;
-    ULONG cap = cb < 65536u ? (ULONG)cb : 65536u;
-    BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
-    if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
-    HRESULT hr = S_OK;
-    while (cb) {
-        ULONG chunk = cb < cap ? (ULONG)cb : cap, rd = 0;
-        { tt::AppCall app; hr = s->Read(gbuf, chunk, &rd); }
-        if (hr < 0) break;
-        if (!rd || rd > chunk) { hr = E_INVALIDDATA_; break; }   /* the stream ended inside a record */
-        memcpy(p, gbuf, rd);
-        p += rd; cb -= rd;
-    }
-    gbuf_undo.end();
-    tt_heap_free(gbuf);
-    return hr;
+    return cb ? tt_istream_read_exact(s, buf, cb, nullptr, E_INVALIDDATA_) : S_OK;
 }
 template <class T> HRESULT stm_put(IStream_ *s, T v) { return stm_write(s, &v, sizeof v); }
 template <class T> HRESULT stm_get(IStream_ *s, T *v) { return stm_read(s, v, sizeof *v); }
@@ -139,21 +106,13 @@ template <class T> HRESULT stm_get(IStream_ *s, T *v) { return stm_read(s, v, si
 HRESULT stm_contents(IStream_ *s, tt::TryBuf &out)
 {
     uint64_t size = 0;
-    HRESULT hr = s->Seek(0, 2 /* STREAM_SEEK_END */, &size);
+    HRESULT hr = tt_istream_seek(s, 0, 2 /* STREAM_SEEK_END */, &size);
     if (hr < 0) return hr;
-    if (size > 0xFFFFFFFFu) return E_OUTOFMEMORY;
-    hr = s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+    hr = tt_istream_seek(s, 0, 0 /* STREAM_SEEK_SET */, nullptr);
     if (hr < 0) return hr;
-    out = tt::TryBuf();
-    uint8_t chunk[2048];
-    size_t rem = (size_t)size;
-    while (rem) {
-        size_t take = rem < sizeof(chunk) ? rem : sizeof(chunk);
-        hr = stm_read(s, chunk, take);
-        if (hr < 0) return hr;
-        if (!out.append(chunk, take)) return E_OUTOFMEMORY;
-        rem -= take;
-    }
+    hr = tt_istream_read_all(s, out, size);
+    if (hr < 0) return hr;
+    if (out.size() != size) { out.reset(); return E_INVALIDDATA_; }
     return S_OK;
 }
 /* a memory stream holding `cb` bytes of `data`, positioned at 0 */
@@ -162,7 +121,7 @@ HRESULT stm_from_bytes(const void *data, size_t cb, IStream_ **out)
     IStream_ *s = tt_create_memory_stream();
     if (!s) return E_OUTOFMEMORY;
     HRESULT hr = cb ? stm_write(s, data, cb) : S_OK;
-    if (hr >= 0) hr = s->Seek(0, 0, nullptr);
+    if (hr >= 0) hr = tt_istream_seek(s, 0, 0, nullptr);
     if (hr < 0) { s->Release(); return hr; }
     if (!tt_poke(out, s)) { s->Release(); return E_POINTER; }
     return S_OK;
@@ -2450,16 +2409,20 @@ public:
 /* MFCreateTranscodeProfile (documented) */
 static WINAPI HRESULT tt_MFCreateTranscodeProfile(IMFTranscodeProfile_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = new (std::nothrow) TranscodeProfile;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    IMFTranscodeProfile_ *p = new (std::nothrow) TranscodeProfile;
+    if (!p) return E_OUTOFMEMORY;
+    if (!tt_poke_copy(out, &p, sizeof(p))) { p->Release(); return E_POINTER; }
+    return S_OK;
 }
 /* MFCreateTranscodeSinkActivate (documented): configured through IMFTranscodeSinkInfoProvider */
 static WINAPI HRESULT tt_MFCreateTranscodeSinkActivate(IMFActivate_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = new (std::nothrow) TranscodeSinkActivate;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    IMFActivate_ *p = new (std::nothrow) TranscodeSinkActivate;
+    if (!p) return E_OUTOFMEMORY;
+    if (!tt_poke_copy(out, &p, sizeof(p))) { p->Release(); return E_POINTER; }
+    return S_OK;
 }
 /* MFCreateWMAEncoderActivate / MFCreateWMVEncoderActivate (documented, mfidl.h): encoders for `type` */
 static HRESULT create_encoder_activate(IMFMediaType_ *type, IPropertyStore_mfx *props, IMFActivate_ **out, bool video)

@@ -303,7 +303,7 @@ static std::shared_ptr<T> make_com_shared(T *p, bool addref = true)
 {
     if (!p) return {};
     if (addref && !tt::com_addref_safe(p)) return {};
-    return tt::try_wrap_shared<T>(p, [](T *x) { tt::com_release_safe(x); });
+    return tt::try_wrap_shared<T>(p, [](T *x) { if (!tt_unwind_ending) tt::com_release_safe(x); });
 }
 
 template <class T>
@@ -313,7 +313,12 @@ static bool hold_shared(tt::CallRefs &refs, std::shared_ptr<T> sp, T **out_raw =
     if (!sp) return true;
     auto *h = new (std::nothrow) std::shared_ptr<T>(std::move(sp));
     if (!h) return false;
-    refs.hold(h, [](void *x) { delete static_cast<std::shared_ptr<T> *>(x); });
+    refs.hold(h, [](void *x) {
+        auto *p = static_cast<std::shared_ptr<T> *>(x);
+        if (!p || tt_unwind_ending) return;
+        std::shared_ptr<T> tmp(std::move(*p));
+        delete p;
+    });
     return true;
 }
 
@@ -1445,6 +1450,7 @@ static void seed_builtin_filters_locked()
     g_reg_seeded = true;
     auto add = [](const GUID &clsid, const GUID &cat, const char16_t *name, DWORD merit,
                   bool in, const GUID &inm, const GUID &ins, bool rend, bool out, const GUID &outm, const GUID &outs) {
+        if (!tt::try_vec_grow(g_reg_filters, g_reg_filters.size() + 1u)) return;
         g_reg_filters.push_back({ clsid, cat, name, merit, in, out, rend, inm, ins, outm, outs });
     };
     const GUID &L = CLSID_LegacyAmFilterCategory;
@@ -3367,16 +3373,17 @@ static inline int colorconv_sub_idx(const GUID &s)
     return -1;
 }
 
-static HRESULT colorconv_validate_mt(const AM_MEDIA_TYPE *mt)
+static HRESULT colorconv_validate_mt(const AM_MEDIA_TYPE *mt, VIDEOINFOHEADER_ *vih_out = nullptr)
 {
-    if (mt->majortype != MEDIATYPE_Video || mt->formattype != FORMAT_VideoInfo ||
-        !mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_) ||
-        !tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_)))
+    AM_MEDIA_TYPE snap{};
+    if (!mt || !tt_probe_peek_copy(&snap, mt, sizeof(snap))) return S_FALSE;
+    if (snap.majortype != MEDIATYPE_Video || snap.formattype != FORMAT_VideoInfo ||
+        !snap.pbFormat || snap.cbFormat < sizeof(VIDEOINFOHEADER_))
         return S_FALSE;
-    int idx = colorconv_sub_idx(mt->subtype);
+    int idx = colorconv_sub_idx(snap.subtype);
     if (idx < 0) return S_FALSE;
     VIDEOINFOHEADER_ vih{};
-    memcpy(&vih, mt->pbFormat, sizeof(vih));
+    if (!tt_peek_copy(&vih, snap.pbFormat, sizeof(vih))) return S_FALSE;
     LONG w = vih.bmiHeader.biWidth;
     LONG h = vih.bmiHeader.biHeight;
     if (w <= 0 || h == 0 || h == INT32_MIN)
@@ -3390,14 +3397,15 @@ static HRESULT colorconv_validate_mt(const AM_MEDIA_TYPE *mt)
     if (vih.bmiHeader.biCompression == 3 /* BI_BITFIELDS */) {
         if (vih.bmiHeader.biBitCount != 16 && vih.bmiHeader.biBitCount != 32)
             return (HRESULT)0x80040200;
-        if (mt->cbFormat < sizeof(VIDEOINFOHEADER_) + 12)
+        if (snap.cbFormat < sizeof(VIDEOINFOHEADER_) + 12)
             return (HRESULT)0x80040200;
     }
     if (idx == 5 /* RGB8 */) {
         if (vih.bmiHeader.biClrUsed > 256 ||
-            mt->cbFormat < sizeof(VIDEOINFOHEADER_) + vih.bmiHeader.biClrUsed * 4u)
+            snap.cbFormat < sizeof(VIDEOINFOHEADER_) + vih.bmiHeader.biClrUsed * 4u)
             return (HRESULT)0x80040200;
     }
+    if (vih_out) *vih_out = vih;
     return S_OK;
 }
 
@@ -3430,10 +3438,8 @@ struct VfwBuf {
 static bool vfw_format_copy(const AM_MEDIA_TYPE *mt, VfwBuf &out)
 {
     constexpr size_t off = offsetof(VIDEOINFOHEADER_, bmiHeader);
-    if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return false;
-    AM_MEDIA_TYPE snap;
-    memcpy(&snap, mt, sizeof(snap));
-    asm volatile("" : "+m"(snap));   /* prevent GCC from reloading live guest *mt */
+    AM_MEDIA_TYPE snap{};
+    if (!mt || !tt_probe_peek_copy(&snap, mt, sizeof(snap))) return false;
     if (snap.formattype != FORMAT_VideoInfo || !snap.pbFormat || snap.cbFormat < sizeof(VIDEOINFOHEADER_) ||
         !tt_mem_readable(snap.pbFormat, snap.cbFormat))
         return false;
@@ -3681,28 +3687,29 @@ public:
     HRESULT receive_can_block() override;
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override
     {
-        if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+        AM_MEDIA_TYPE snap{};
+        if (!mt || !tt_probe_peek_copy(&snap, mt, sizeof(snap))) return E_POINTER;
         GUID accept_major;
         {
             tt::ScopedLock l(filter_->lock_);
             accept_major = accept_major_;
         }
-        if (accept_major != GUID_NULL_ && mt->majortype != accept_major) return S_FALSE;
+        if (accept_major != GUID_NULL_ && snap.majortype != accept_major) return S_FALSE;
         if (in_fmt_kind_ == 1) {
-            if (mt->formattype != FORMAT_VideoInfo || !mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_) ||
-                !tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_)))
+            if (snap.formattype != FORMAT_VideoInfo || !snap.pbFormat || snap.cbFormat < sizeof(VIDEOINFOHEADER_) ||
+                !tt_mem_readable(snap.pbFormat, sizeof(VIDEOINFOHEADER_)))
                 return S_FALSE;
-            if (!is_fourcc_guid(mt->subtype)) return S_FALSE;
+            if (!is_fourcc_guid(snap.subtype)) return S_FALSE;
             VfwBuf bih;
-            if (!vfw_format_copy(mt, bih)) return S_FALSE;
+            if (!vfw_format_copy(&snap, bih)) return S_FALSE;
             const auto *bi = (const BITMAPINFOHEADER_ *)bih.data();
-            DWORD fcc = bi->biCompression ? bi->biCompression : mt->subtype.d1;
+            DWORD fcc = bi->biCompression ? bi->biCompression : snap.subtype.d1;
             if (!fcc || fcc == 3) return S_FALSE;
             return vfw_decompress_query(fcc, bi, nullptr) ? S_OK : S_FALSE;
         }
         if (in_fmt_kind_ == 4) {
-            if (mt->formattype != FORMAT_VideoInfo || !mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_) ||
-                !tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_)))
+            if (snap.formattype != FORMAT_VideoInfo || !snap.pbFormat || snap.cbFormat < sizeof(VIDEOINFOHEADER_) ||
+                !tt_mem_readable(snap.pbFormat, sizeof(VIDEOINFOHEADER_)))
                 return S_FALSE;
             if (fcc_ptr_) {
                 DWORD fcc = __atomic_load_n(fcc_ptr_, __ATOMIC_ACQUIRE);
@@ -3715,7 +3722,7 @@ public:
                     auto fn_close = (icclose_t)tt_builtin_lookup("msvfw32", "ICClose");
                     if (fn_open && fn_send && fn_close) {
                         VfwBuf bih;
-                        if (!vfw_format_copy(mt, bih)) return S_FALSE;
+                        if (!vfw_format_copy(&snap, bih)) return S_FALSE;
                         void *hic = fn_open(0x63646976u /* 'vidc' */, fcc, 1 /* ICMODE_COMPRESS */);
                         if (!hic) return S_FALSE;
                         LONG_PTR res = fn_send(hic, 0x4006u /* ICM_COMPRESS_QUERY */, (uintptr_t)bih.data(), 0);
@@ -3725,39 +3732,38 @@ public:
                 }
             }
         } else if (in_fmt_kind_ == 2) {
-            return colorconv_validate_mt(mt);
+            return colorconv_validate_mt(&snap);
         } else if (in_fmt_kind_ == 3) {
             if (!ds_av_decoder_available(3)) return S_FALSE;
-            if (mt->formattype != FORMAT_WaveFormatEx || !mt->pbFormat || mt->cbFormat < 16 ||
-                !tt_mem_readable(mt->pbFormat, 16))
+            if (snap.formattype != FORMAT_WaveFormatEx || !snap.pbFormat || snap.cbFormat < 16)
                 return S_FALSE;
-            if (mt->subtype != GUID_NULL_ &&
-                mt->subtype != MEDIASUBTYPE_MPEG1AudioPayload &&
-                mt->subtype != MEDIASUBTYPE_MPEG1Payload_ &&
-                mt->subtype != MEDIASUBTYPE_MPEG1Packet_ &&
-                mt->subtype != MEDIASUBTYPE_MPEG1AudioPayload_)
+            if (snap.subtype != GUID_NULL_ &&
+                snap.subtype != MEDIASUBTYPE_MPEG1AudioPayload &&
+                snap.subtype != MEDIASUBTYPE_MPEG1Payload_ &&
+                snap.subtype != MEDIASUBTYPE_MPEG1Packet_ &&
+                snap.subtype != MEDIASUBTYPE_MPEG1AudioPayload_)
                 return S_FALSE;
             WAVEFORMATEX_DS wf{};
-            memcpy(&wf, mt->pbFormat, 16);
+            if (!tt_peek_copy(&wf, snap.pbFormat, 16)) return S_FALSE;
             if (wf.wFormatTag != 0x0050 /* WAVE_FORMAT_MPEG */) return S_FALSE;
-            if (mt->cbFormat >= sizeof(WAVEFORMATEX_DS) + 2 && tt_mem_readable(mt->pbFormat, sizeof(WAVEFORMATEX_DS) + 2)) {
+            if (snap.cbFormat >= sizeof(WAVEFORMATEX_DS) + 2) {
                 WORD layer = 0;
-                memcpy(&layer, mt->pbFormat + sizeof(WAVEFORMATEX_DS), sizeof(layer));
-                if (layer == 4 /* ACM_MPEG_LAYER3 */) return S_FALSE;
+                if (tt_peek_copy(&layer, snap.pbFormat + sizeof(WAVEFORMATEX_DS), sizeof(layer)) &&
+                    layer == 4 /* ACM_MPEG_LAYER3 */)
+                    return S_FALSE;
             }
         } else if (in_fmt_kind_ == 5) {
             if (!ds_av_decoder_available(5)) return S_FALSE;
-            if (mt->formattype != FORMAT_WaveFormatEx || !mt->pbFormat || mt->cbFormat < 16 ||
-                !tt_mem_readable(mt->pbFormat, 16))
+            if (snap.formattype != FORMAT_WaveFormatEx || !snap.pbFormat || snap.cbFormat < 16)
                 return S_FALSE;
             WAVEFORMATEX_DS wf{};
-            memcpy(&wf, mt->pbFormat, 16);
+            if (!tt_peek_copy(&wf, snap.pbFormat, 16)) return S_FALSE;
             if (wf.wFormatTag != 0x0055 /* WAVE_FORMAT_MPEGLAYER3 */) return S_FALSE;
         } else if (in_fmt_kind_ == 6) {
             if (!ds_av_decoder_available(6)) return S_FALSE;
-            if (mt->subtype != MEDIASUBTYPE_MPEG1Payload_ && mt->subtype != MEDIASUBTYPE_MPEG1Packet_)
+            if (snap.subtype != MEDIASUBTYPE_MPEG1Payload_ && snap.subtype != MEDIASUBTYPE_MPEG1Packet_)
                 return S_FALSE;
-            if (mt->formattype != FORMAT_MPEGVideo || !mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_))
+            if (snap.formattype != FORMAT_MPEGVideo || !snap.pbFormat || snap.cbFormat < sizeof(VIDEOINFOHEADER_))
                 return S_FALSE;
         }
         return S_OK;
@@ -4210,17 +4216,24 @@ public:
     }
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override
     {
-        if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+        AM_MEDIA_TYPE snap{};
+        if (!mt || !tt_probe_peek_copy(&snap, mt, sizeof(snap))) return E_POINTER;
         if (fmt_kind_ == 13) {
             tt::SelfPin self_pin(static_cast<IPin_ *>(this));
             if (!in_pin_ || !in_pin_->connected()) return S_FALSE;
             AM_MEDIA_TYPE in_mt{};
             if (in_pin_->ConnectionMediaType(&in_mt) >= 0) {
-                bool eq = (mt->majortype == in_mt.majortype && mt->subtype == in_mt.subtype &&
-                           mt->formattype == in_mt.formattype && mt->cbFormat == in_mt.cbFormat &&
-                           (!mt->cbFormat || (mt->pbFormat && in_mt.pbFormat &&
-                                              tt_mem_readable(mt->pbFormat, mt->cbFormat) &&
-                                              memcmp(mt->pbFormat, in_mt.pbFormat, mt->cbFormat) == 0)));
+                bool eq = false;
+                if (snap.majortype == in_mt.majortype && snap.subtype == in_mt.subtype &&
+                    snap.formattype == in_mt.formattype && snap.cbFormat == in_mt.cbFormat) {
+                    if (!snap.cbFormat) {
+                        eq = true;
+                    } else if (snap.pbFormat && in_mt.pbFormat && tt_mem_readable(snap.pbFormat, snap.cbFormat)) {
+                        tt::TryBuf fmt_buf;
+                        if (fmt_buf.resize(snap.cbFormat) && tt_peek_copy(fmt_buf.data(), snap.pbFormat, snap.cbFormat))
+                            eq = (memcmp(fmt_buf.data(), in_mt.pbFormat, snap.cbFormat) == 0);
+                    }
+                }
                 ds::mt_free(&in_mt);
                 if (eq) return S_OK;
             }
@@ -4235,37 +4248,38 @@ public:
             return S_FALSE;
         }
         if (fmt_kind_ == 7) {
-            if (mt->majortype != GUID_NULL_ && mt->majortype != MEDIATYPE_Stream) return S_FALSE;
-            if (mt->subtype != GUID_NULL_ && mt->subtype != MEDIASUBTYPE_Avi) return S_FALSE;
+            if (snap.majortype != GUID_NULL_ && snap.majortype != MEDIATYPE_Stream) return S_FALSE;
+            if (snap.subtype != GUID_NULL_ && snap.subtype != MEDIASUBTYPE_Avi) return S_FALSE;
             return S_OK;
         }
         if (fmt_kind_ == 8) {
-            if (mt->majortype != MEDIATYPE_Audio) return S_FALSE;
-            if (mt->formattype != kFORMAT_WaveFormatEx || !mt->pbFormat || mt->cbFormat < 16 ||
-                !tt_mem_readable(mt->pbFormat, 16))
+            if (snap.majortype != MEDIATYPE_Audio) return S_FALSE;
+            if (snap.formattype != kFORMAT_WaveFormatEx || !snap.pbFormat || snap.cbFormat < 16)
                 return S_FALSE;
             WAVEFORMATEX_DS wf{};
-            memcpy(&wf, mt->pbFormat, 16);
+            if (!tt_peek_copy(&wf, snap.pbFormat, 16)) return S_FALSE;
             return wf.wFormatTag == 1 /* WAVE_FORMAT_PCM */ ? S_OK : S_FALSE;
         }
         if (fmt_kind_ == 3) {
             if (!in_pin_ || !in_pin_->connected()) return S_FALSE;
-            if (colorconv_validate_mt(mt) != S_OK) return S_FALSE;
+            VIDEOINFOHEADER_ ov{};
+            if (colorconv_validate_mt(&snap, &ov) != S_OK) return S_FALSE;
             AM_MEDIA_TYPE in_mt{};
             if (in_pin_->ConnectionMediaType(&in_mt) < 0) return S_FALSE;
             const BITMAPINFOHEADER_ *ib = ds::mt_bih(&in_mt);
-            const BITMAPINFOHEADER_ *ob = ds::mt_bih(mt);
-            bool ok = ib && ob && ib->biWidth == ob->biWidth &&
-                      (ib->biHeight < 0 ? -ib->biHeight : ib->biHeight) == (ob->biHeight < 0 ? -ob->biHeight : ob->biHeight);
+            bool ok = ib && ib->biWidth == ov.bmiHeader.biWidth &&
+                      (ib->biHeight < 0 ? -ib->biHeight : ib->biHeight) ==
+                      (ov.bmiHeader.biHeight < 0 ? -ov.bmiHeader.biHeight : ov.bmiHeader.biHeight);
             ds::mt_free(&in_mt);
             return ok ? S_OK : S_FALSE;
         }
         if (fmt_kind_ == 6) {
             if (!in_pin_ || !in_pin_->connected()) return S_FALSE;
-            if (mt->majortype != MEDIATYPE_Video || mt->formattype != FORMAT_VideoInfo ||
-                !mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_) ||
-                !tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_)))
+            if (snap.majortype != MEDIATYPE_Video || snap.formattype != FORMAT_VideoInfo ||
+                !snap.pbFormat || snap.cbFormat < sizeof(VIDEOINFOHEADER_))
                 return S_FALSE;
+            VIDEOINFOHEADER_ ov{};
+            if (!tt_peek_copy(&ov, snap.pbFormat, sizeof(ov))) return S_FALSE;
             AM_MEDIA_TYPE in_mt{};
             if (in_pin_->ConnectionMediaType(&in_mt) < 0) return S_FALSE;
             VfwBuf bih;
@@ -4273,8 +4287,6 @@ public:
             if (vfw_format_copy(&in_mt, bih)) {
                 const auto *ib = (const BITMAPINFOHEADER_ *)bih.data();
                 DWORD fcc = ib->biCompression ? ib->biCompression : in_mt.subtype.d1;
-                VIDEOINFOHEADER_ ov{};
-                memcpy(&ov, mt->pbFormat, sizeof(ov));
                 ok = fcc && vfw_decompress_query_ex(fcc, ib, &ov);
             }
             ds::mt_free(&in_mt);
@@ -4282,16 +4294,16 @@ public:
         }
         if (fmt_kind_ == 10) {
             if (!in_pin_ || !in_pin_->connected()) return S_FALSE;
-            return (mt->majortype == MEDIATYPE_Audio && mt->subtype == MEDIASUBTYPE_PCM) ? S_OK : S_FALSE;
+            return (snap.majortype == MEDIATYPE_Audio && snap.subtype == MEDIASUBTYPE_PCM) ? S_OK : S_FALSE;
         }
         if (fmt_kind_ == 9) {
             if (!in_pin_ || !in_pin_->connected()) return S_FALSE;
-            if (mt->majortype != MEDIATYPE_Audio || mt->subtype != MEDIASUBTYPE_PCM ||
-                mt->formattype != kFORMAT_WaveFormatEx || !mt->pbFormat ||
-                mt->cbFormat != sizeof(WAVEFORMATEX_DS) || !tt_mem_readable(mt->pbFormat, sizeof(WAVEFORMATEX_DS)))
+            if (snap.majortype != MEDIATYPE_Audio || snap.subtype != MEDIASUBTYPE_PCM ||
+                snap.formattype != kFORMAT_WaveFormatEx || !snap.pbFormat ||
+                snap.cbFormat != sizeof(WAVEFORMATEX_DS))
                 return S_FALSE;
             WAVEFORMATEX_DS owf{};
-            memcpy(&owf, mt->pbFormat, sizeof(owf));
+            if (!tt_peek_copy(&owf, snap.pbFormat, sizeof(owf))) return S_FALSE;
             if (owf.wFormatTag != 1 || owf.cbSize != 0) return S_FALSE;
             if (owf.wBitsPerSample != 16 && !(fmt_kind_ == 9 && owf.wBitsPerSample == 8)) return S_FALSE;
             if (owf.nBlockAlign != owf.nChannels * owf.wBitsPerSample / 8) return S_FALSE;
@@ -4307,20 +4319,20 @@ public:
             ds::mt_free(&in_mt);
             return ok ? S_OK : S_FALSE;
         }
-        if (major_ != GUID_NULL_ && mt->majortype != major_) return S_FALSE;
-        if (sub_ != GUID_NULL_ && mt->subtype != sub_) return S_FALSE;
+        if (major_ != GUID_NULL_ && snap.majortype != major_) return S_FALSE;
+        if (sub_ != GUID_NULL_ && snap.subtype != sub_) return S_FALSE;
         if (fmt_kind_ == 11) {
             if (!in_pin_ || !in_pin_->connected()) return S_FALSE;
-            if (mt->majortype != MEDIATYPE_Video) return S_FALSE;
-            if ((mt->formattype != FORMAT_VideoInfo && mt->formattype != FORMAT_VideoInfo2) ||
-                !mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_))
+            if (snap.majortype != MEDIATYPE_Video) return S_FALSE;
+            if ((snap.formattype != FORMAT_VideoInfo && snap.formattype != FORMAT_VideoInfo2) ||
+                !snap.pbFormat || snap.cbFormat < sizeof(VIDEOINFOHEADER_))
                 return S_FALSE;
             /* Win11 CMpegVideoCodec enumerates YV12 but refuses to connect with it. */
-            bool ok = (mt->subtype == MEDIASUBTYPE_Y41P_ ||
-                       mt->subtype == MEDIASUBTYPE_YUY2 || mt->subtype == MEDIASUBTYPE_UYVY_ ||
-                       mt->subtype == MEDIASUBTYPE_RGB24 || mt->subtype == MEDIASUBTYPE_RGB32 ||
-                       mt->subtype == MEDIASUBTYPE_RGB565 || mt->subtype == MEDIASUBTYPE_RGB555 ||
-                       mt->subtype == MEDIASUBTYPE_RGB8_);
+            bool ok = (snap.subtype == MEDIASUBTYPE_Y41P_ ||
+                       snap.subtype == MEDIASUBTYPE_YUY2 || snap.subtype == MEDIASUBTYPE_UYVY_ ||
+                       snap.subtype == MEDIASUBTYPE_RGB24 || snap.subtype == MEDIASUBTYPE_RGB32 ||
+                       snap.subtype == MEDIASUBTYPE_RGB565 || snap.subtype == MEDIASUBTYPE_RGB555 ||
+                       snap.subtype == MEDIASUBTYPE_RGB8_);
             return ok ? S_OK : S_FALSE;
         }
         return S_OK;
@@ -4786,14 +4798,14 @@ ULONG WINAPI GenericOutStreamCfg::AddRef() { return pin_->AddRef(); }
 ULONG WINAPI GenericOutStreamCfg::Release() { return pin_->Release(); }
 HRESULT WINAPI GenericOutStreamCfg::SetFormat(AM_MEDIA_TYPE *pmt)
 {
-    if (!pmt || !tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
-    if (pmt->majortype != MEDIATYPE_Audio || pmt->subtype != MEDIASUBTYPE_PCM ||
-        pmt->formattype != kFORMAT_WaveFormatEx || !pmt->pbFormat || pmt->cbFormat < 16)
+    AM_MEDIA_TYPE snap{};
+    if (!pmt || !tt_probe_peek_copy(&snap, pmt, sizeof(snap))) return E_POINTER;
+    if (snap.majortype != MEDIATYPE_Audio || snap.subtype != MEDIASUBTYPE_PCM ||
+        snap.formattype != kFORMAT_WaveFormatEx || !snap.pbFormat || snap.cbFormat < 16)
         return (HRESULT)0x80040200 /* VFW_E_INVALIDMEDIATYPE */;
     WAVEFORMATEX_DS wf{};
-    size_t copy_cb = pmt->cbFormat < sizeof(wf) ? pmt->cbFormat : sizeof(wf);
-    if (!tt_mem_readable(pmt->pbFormat, copy_cb)) return (HRESULT)0x80040200;
-    memcpy(&wf, pmt->pbFormat, copy_cb);
+    size_t copy_cb = snap.cbFormat < sizeof(wf) ? snap.cbFormat : sizeof(wf);
+    if (!tt_peek_copy(&wf, snap.pbFormat, copy_cb)) return (HRESULT)0x80040200;
     if (wf.wFormatTag != 1 || wf.nChannels < 1 || wf.nChannels > 2 || !wf.nSamplesPerSec)
         return (HRESULT)0x80040200;
     tt::ScopedLock l(pin_->filter_->lock_);
@@ -6779,14 +6791,23 @@ public:
     }
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override
     {
-        if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+        AM_MEDIA_TYPE snap{};
+        if (!mt || !tt_probe_peek_copy(&snap, mt, sizeof(snap))) return E_POINTER;
+        tt::TryBuf fmt_buf;
+        bool fmt_loaded = false;
         for (const auto &t : types_) {
-            if (mt->majortype == t.majortype && mt->subtype == t.subtype &&
-                mt->formattype == t.formattype && mt->cbFormat == t.cbFormat &&
-                (!mt->cbFormat || (mt->pbFormat && t.pbFormat &&
-                                   tt_mem_readable(mt->pbFormat, mt->cbFormat) &&
-                                   memcmp(mt->pbFormat, t.pbFormat, mt->cbFormat) == 0)))
-                return S_OK;
+            if (snap.majortype == t.majortype && snap.subtype == t.subtype &&
+                snap.formattype == t.formattype && snap.cbFormat == t.cbFormat) {
+                if (!snap.cbFormat) return S_OK;
+                if (!snap.pbFormat || !t.pbFormat) continue;
+                if (!fmt_loaded) {
+                    if (!tt_mem_readable(snap.pbFormat, snap.cbFormat) || !fmt_buf.resize(snap.cbFormat) ||
+                        !tt_peek_copy(fmt_buf.data(), snap.pbFormat, snap.cbFormat))
+                        return S_FALSE;
+                    fmt_loaded = true;
+                }
+                if (memcmp(fmt_buf.data(), t.pbFormat, snap.cbFormat) == 0) return S_OK;
+            }
         }
         return S_FALSE;
     }
@@ -6852,17 +6873,16 @@ public:
                 if (index < 0 || (size_t)index >= owner_->outs_.size()) return S_FALSE;
                 pin = owner_->outs_[(size_t)index];
             }
+            AM_MEDIA_TYPE *dup = nullptr;
             if (media_type) {
                 AM_MEDIA_TYPE mt{};
                 if (pin->ConnectionMediaType(&mt) >= 0 || pin->get_type(0, &mt) == S_OK) {
-                    *media_type = ds::mt_dup(&mt);
+                    dup = ds::mt_dup(&mt);
                     ds::mt_free(&mt);
-                    if (!*media_type) return E_OUTOFMEMORY;
+                    if (!dup) return E_OUTOFMEMORY;
                 }
             }
-            if (flags) *flags = 1;
-            if (lcid) *lcid = 0;
-            if (group) *group = pin->is_video_ ? 0u : 1u;
+            WCHAR *nm = nullptr;
             if (name) {
                 WCHAR buf[24];
                 static const char hex[] = "0123456789ABCDEF";
@@ -6874,10 +6894,24 @@ public:
                 buf[j++] = (WCHAR)hex[sid & 0xF];
                 buf[j++] = ')';
                 buf[j] = 0;
-                *name = ds::co_wcsdup(buf);
+                nm = ds::co_wcsdup(buf);
+            }
+            if ((flags && !ds_poke(flags, (DWORD)1)) ||
+                (lcid && !ds_poke(lcid, (LCID)0)) ||
+                (group && !ds_poke(group, (DWORD)(pin->is_video_ ? 0u : 1u))) ||
+                (media_type && dup && !ds_poke(media_type, dup))) {
+                if (dup) ds::mt_delete(dup);
+                if (nm) tt_CoTaskMemFree(nm);
+                return E_POINTER;
+            }
+            if (name && nm && !ds_poke(name, nm)) {
+                tt_CoTaskMemFree(nm);
+                return E_POINTER;
             }
             if (object) {
-                pin->QueryInterface(IID_IUnknown, (void **)object);
+                tt::IUnknown *u = static_cast<tt::IUnknown *>(pin);
+                pin->AddRef();
+                if (!ds_poke(object, u)) { pin->Release(); return E_POINTER; }
             }
             return S_OK;
         }
@@ -8556,17 +8590,23 @@ public:
                 }
             }
         }
-        pthread_mutex_lock(&g_reg_lock);
-        seed_builtin_filters_locked();
-        bool replaced = false;
-        for (auto &cur : g_reg_filters) {
-            if (cur.clsid == f && cur.category == cat) { cur = e; replaced = true; break; }
+        {
+            tt::ScopedLock lk(g_reg_lock);
+            seed_builtin_filters_locked();
+            bool replaced = false;
+            for (auto &cur : g_reg_filters) {
+                if (cur.clsid == f && cur.category == cat) { cur = e; replaced = true; break; }
+            }
+            if (!replaced) {
+                if (!tt::try_vec_grow(g_reg_filters, g_reg_filters.size() + 1u)) return E_OUTOFMEMORY;
+                g_reg_filters.push_back(std::move(e));
+            }
         }
-        if (!replaced) g_reg_filters.push_back(e);
-        pthread_mutex_unlock(&g_reg_lock);
         if (ppMoniker) {
-            *ppMoniker = make_filter_moniker(cat, f, legacy ? guid_to_u16(f) : nm, {}, legacy);
-            if (!*ppMoniker) return E_OUTOFMEMORY;
+            if (!tt_mem_writable(ppMoniker, sizeof(*ppMoniker))) return E_POINTER;
+            ttcom::IMoniker *mk = make_filter_moniker(cat, f, legacy ? guid_to_u16(f) : nm, {}, legacy);
+            if (!mk) return E_OUTOFMEMORY;
+            if (!ds_poke(ppMoniker, mk)) { mk->Release(); return E_POINTER; }
         }
         return S_OK;
     }
@@ -8995,21 +9035,26 @@ IMediaSeeking_ *SeekingPassThruSeeking::upstream()
     p = owner_->pin_;
     pthread_mutex_unlock(&owner_->lock_);
     if (!p) return nullptr;
-    tt::CallRefs refs;
-    IPin_ *p_raw = nullptr;
-    if (!hold_shared(refs, std::move(p), &p_raw) || !p_raw) return nullptr;
-    if (!tt_probe_com_slots(p_raw, { 6 })) return nullptr;
-    IPin_ *peer = nullptr;
-    HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = p_raw->ConnectedTo(&peer); }
-    if (hr < 0 || !peer) return nullptr;
-    refs.hold(peer, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
-    if (!tt_probe_com_iface(peer, 3, true)) return nullptr;
+    tt::CallRefs ms_ref;
     IMediaSeeking_ *ms = nullptr;
-    HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = peer->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms); }
-    refs.undo(peer);
-    return (qhr >= 0 && ms) ? ms : nullptr;
+    {
+        tt::CallRefs refs;
+        IPin_ *p_raw = nullptr;
+        if (!hold_shared(refs, std::move(p), &p_raw) || !p_raw) return nullptr;
+        if (!tt_probe_com_slots(p_raw, { 6 })) return nullptr;
+        IPin_ *peer = nullptr;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = p_raw->ConnectedTo(&peer); }
+        if (hr < 0 || !peer) return nullptr;
+        refs.hold(peer, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
+        if (!tt_probe_com_iface(peer, 3, true)) return nullptr;
+        HRESULT qhr = E_NOINTERFACE;
+        { tt::AppCall app; qhr = peer->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms); }
+        if (qhr < 0 || !ms) return nullptr;
+        ms_ref.hold(ms, [](void *x) { tt::com_release_safe(static_cast<IMediaSeeking_ *>(x)); });
+    }
+    ms_ref.give(ms);
+    return ms;
 }
 #define SPT_FWD(slot, call, fallback) { \
     owner_->AddRef(); \
@@ -9728,14 +9773,18 @@ public:
     }
     HRESULT check_video_mt(const AM_MEDIA_TYPE *mt, bool for_connect) const
     {
-        if (mt->majortype != MEDIATYPE_Video || mt->formattype != FORMAT_VideoInfo)
+        AM_MEDIA_TYPE snap{};
+        if (!mt || !tt_probe_peek_copy(&snap, mt, sizeof(snap))) return VFW_E_TYPE_NOT_ACCEPTED;
+        if (snap.majortype != MEDIATYPE_Video || snap.formattype != FORMAT_VideoInfo)
             return VFW_E_TYPE_NOT_ACCEPTED;
-        if (!mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_) || !tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_)))
+        if (!snap.pbFormat || snap.cbFormat < sizeof(VIDEOINFOHEADER_))
             return VFW_E_TYPE_NOT_ACCEPTED;
-        const VIDEOINFOHEADER_ *vih = (const VIDEOINFOHEADER_ *)mt->pbFormat;
-        if (!for_connect && vih->bmiHeader.biHeight < 0) return VFW_E_TYPE_NOT_ACCEPTED;
-        LONG w = vih->bmiHeader.biWidth;
-        LONG h = vih->bmiHeader.biHeight < 0 ? (vih->bmiHeader.biHeight == INT32_MIN ? 0 : -vih->bmiHeader.biHeight) : vih->bmiHeader.biHeight;
+        VIDEOINFOHEADER_ vih{};
+        if (!tt_peek_copy(&vih, snap.pbFormat, sizeof(vih)))
+            return VFW_E_TYPE_NOT_ACCEPTED;
+        if (!for_connect && vih.bmiHeader.biHeight < 0) return VFW_E_TYPE_NOT_ACCEPTED;
+        LONG w = vih.bmiHeader.biWidth;
+        LONG h = vih.bmiHeader.biHeight < 0 ? (vih.bmiHeader.biHeight == INT32_MIN ? 0 : -vih.bmiHeader.biHeight) : vih.bmiHeader.biHeight;
         pthread_mutex_lock(lock_);
         bool conn = (bool)peer_;
         bool has_dd = has_ddraw_;
@@ -9747,15 +9796,15 @@ public:
         if (has_dim && (w != dw || h != dh)) return VFW_E_TYPE_NOT_ACCEPTED;
         if (has_pf) {
             if (pf_sub == GUID_NULL_) return VFW_E_TYPE_NOT_ACCEPTED;
-            return (mt->subtype == pf_sub) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+            return (snap.subtype == pf_sub) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
         }
         if (has_dd)
-            return (mt->subtype == MEDIASUBTYPE_RGB32) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+            return (snap.subtype == MEDIASUBTYPE_RGB32) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
         if (conn)
-            return video_sub_ok_connected(mt->subtype) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+            return video_sub_ok_connected(snap.subtype) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
         if (for_connect)
-            return (mt->subtype == MEDIASUBTYPE_RGB8 || video_sub_ok_connected(mt->subtype)) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
-        return (mt->subtype == MEDIASUBTYPE_RGB8) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+            return (snap.subtype == MEDIASUBTYPE_RGB8 || video_sub_ok_connected(snap.subtype)) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+        return (snap.subtype == MEDIASUBTYPE_RGB8) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
     }
     HRESULT build_preferred_mt(AM_MEDIA_TYPE *mt)
     {
@@ -9911,20 +9960,20 @@ public:
     }
     HRESULT WINAPI ReceiveConnection(IPin_ *conn, const AM_MEDIA_TYPE *mt) override
     {
-        if (!conn || !mt || !tt_probe_com_slots(conn, { 5 }) || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+        AM_MEDIA_TYPE snap{};
+        if (!conn || !mt || !tt_probe_com_slots(conn, { 5 }) || !tt_probe_peek_copy(&snap, mt, sizeof(snap))) return E_POINTER;
         if (dir_ != PINDIR_INPUT) return E_UNEXPECTED;
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
         if (major_ == MEDIATYPE_Video) {
-            if (check_video_mt(mt, true) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
+            if (check_video_mt(&snap, true) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
         } else if (major_ == MEDIATYPE_Audio) {
-            if (mt->majortype != MEDIATYPE_Audio || mt->formattype != kFORMAT_WaveFormatEx ||
-                !mt->pbFormat || mt->cbFormat < sizeof(WAVEFORMATEX_DS) ||
-                !tt_mem_readable(mt->pbFormat, sizeof(WAVEFORMATEX_DS)))
+            if (snap.majortype != MEDIATYPE_Audio || snap.formattype != kFORMAT_WaveFormatEx ||
+                !snap.pbFormat || snap.cbFormat < sizeof(WAVEFORMATEX_DS))
                 return VFW_E_TYPE_NOT_ACCEPTED;
             WAVEFORMATEX_DS wfx{};
-            if (!tt_probe_peek_copy(&wfx, mt->pbFormat, sizeof(wfx))) return VFW_E_TYPE_NOT_ACCEPTED;
+            if (!tt_probe_peek_copy(&wfx, snap.pbFormat, sizeof(wfx))) return VFW_E_TYPE_NOT_ACCEPTED;
             if (wfx.wFormatTag != 1 || wfx.nChannels == 0 || wfx.nSamplesPerSec == 0 ||
                 (wfx.wBitsPerSample != 8 && wfx.wBitsPerSample != 16))
                 return E_INVALIDARG;
@@ -11212,16 +11261,17 @@ public:
     HRESULT WINAPI SetMediaType(AM_MEDIA_TYPE *pmt) override
     {
         if (!pmt) return S_OK;
-        if (!tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
-        if (pmt->majortype != mt_.majortype || pmt->subtype != mt_.subtype ||
-            pmt->formattype != FORMAT_VideoInfo || !pmt->pbFormat || pmt->cbFormat < sizeof(VIDEOINFOHEADER_) ||
-            !tt_mem_readable(pmt->pbFormat, sizeof(VIDEOINFOHEADER_)))
+        AM_MEDIA_TYPE snap{};
+        if (!tt_probe_peek_copy(&snap, pmt, sizeof(snap))) return E_POINTER;
+        if (snap.majortype != mt_.majortype || snap.subtype != mt_.subtype ||
+            snap.formattype != FORMAT_VideoInfo || !snap.pbFormat || snap.cbFormat < sizeof(VIDEOINFOHEADER_))
             return VFW_E_TYPE_NOT_ACCEPTED;
-        const auto *nv = (const VIDEOINFOHEADER_ *)pmt->pbFormat;
+        VIDEOINFOHEADER_ nv{};
+        if (!tt_peek_copy(&nv, snap.pbFormat, sizeof(nv))) return VFW_E_TYPE_NOT_ACCEPTED;
         const auto *ov = (const VIDEOINFOHEADER_ *)mt_.pbFormat;
-        if (!ov || nv->bmiHeader.biWidth != ov->bmiHeader.biWidth ||
-            nv->bmiHeader.biHeight != ov->bmiHeader.biHeight ||
-            nv->bmiHeader.biBitCount != ov->bmiHeader.biBitCount)
+        if (!ov || nv.bmiHeader.biWidth != ov->bmiHeader.biWidth ||
+            nv.bmiHeader.biHeight != ov->bmiHeader.biHeight ||
+            nv.bmiHeader.biBitCount != ov->bmiHeader.biBitCount)
             return VFW_E_TYPE_NOT_ACCEPTED;
         return S_OK;
     }
@@ -12624,9 +12674,10 @@ public:
                         tt::AppCall app;
                         qhr = peer->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms);
                     }
+                    if (qhr >= 0 && ms)
+                        refs.hold(ms, [](void *x) { tt::com_release_safe(static_cast<IMediaSeeking_ *>(x)); });
                     refs.undo(peer);
                     if (qhr >= 0 && ms) {
-                        refs.hold(ms, [](void *x) { tt::com_release_safe(static_cast<IMediaSeeking_ *>(x)); });
                         LONGLONG dur = 0;
                         HRESULT dhr = E_FAIL;
                         if (tt_probe_com_slots(ms, { 10 })) { tt::AppCall app; dhr = ms->GetDuration(&dur); }
@@ -12788,39 +12839,45 @@ ULONG WINAPI MediaStreamFilterSeeking::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI MediaStreamFilterSeeking::Release() { return owner_->Release(); }
 IMediaSeeking_ *MediaStreamFilterSeeking::upstream()
 {
-    tt::CallRefs refs;
-    IAMMediaStream_ *s_raw = nullptr;
+    tt::CallRefs ms_ref;
+    IMediaSeeking_ *ms = nullptr;
     {
-        std::shared_ptr<IAMMediaStream_> s;
-        pthread_mutex_lock(&owner_->lock_);
-        for (auto &cand : owner_->streams_) {
-            if (cand.get() == owner_->seeking_stream_) { s = cand; break; }
-        }
-        pthread_mutex_unlock(&owner_->lock_);
-        if (!s || !hold_shared(refs, std::move(s), &s_raw) || !s_raw) return nullptr;
-    }
-    if (!tt_probe_com_iface(s_raw, 3, true)) return nullptr;
-    IPin_ *pin = nullptr;
-    HRESULT phr = E_NOINTERFACE;
-    { tt::AppCall app; phr = s_raw->QueryInterface(StackGuid(IID_IPin), (void **)&pin); }
-    if (phr >= 0 && pin) {
-        refs.hold(pin, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
-        IPin_ *peer = nullptr;
-        HRESULT chr = E_FAIL;
-        if (tt_probe_com_slots(pin, { 6 })) { tt::AppCall app; chr = pin->ConnectedTo(&peer); }
-        refs.undo(pin);
-        if (chr >= 0 && peer) {
-            refs.hold(peer, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
-            IMediaSeeking_ *ms = nullptr;
-            HRESULT qhr = E_NOINTERFACE;
-            if (tt_probe_com_iface(peer, 3, true)) {
-                tt::AppCall app;
-                qhr = peer->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms);
+        tt::CallRefs refs;
+        IAMMediaStream_ *s_raw = nullptr;
+        {
+            std::shared_ptr<IAMMediaStream_> s;
+            pthread_mutex_lock(&owner_->lock_);
+            for (auto &cand : owner_->streams_) {
+                if (cand.get() == owner_->seeking_stream_) { s = cand; break; }
             }
-            refs.undo(peer);
-            if (qhr >= 0 && ms) return ms;
+            pthread_mutex_unlock(&owner_->lock_);
+            if (!s || !hold_shared(refs, std::move(s), &s_raw) || !s_raw) return nullptr;
+        }
+        if (!tt_probe_com_iface(s_raw, 3, true)) return nullptr;
+        IPin_ *pin = nullptr;
+        HRESULT phr = E_NOINTERFACE;
+        { tt::AppCall app; phr = s_raw->QueryInterface(StackGuid(IID_IPin), (void **)&pin); }
+        if (phr >= 0 && pin) {
+            refs.hold(pin, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
+            IPin_ *peer = nullptr;
+            HRESULT chr = E_FAIL;
+            if (tt_probe_com_slots(pin, { 6 })) { tt::AppCall app; chr = pin->ConnectedTo(&peer); }
+            if (chr >= 0 && peer) {
+                refs.hold(peer, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
+                refs.undo(pin);
+                HRESULT qhr = E_NOINTERFACE;
+                if (tt_probe_com_iface(peer, 3, true)) {
+                    tt::AppCall app;
+                    qhr = peer->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms);
+                }
+                if (qhr >= 0 && ms)
+                    ms_ref.hold(ms, [](void *x) { tt::com_release_safe(static_cast<IMediaSeeking_ *>(x)); });
+                else
+                    ms = nullptr;
+            }
         }
     }
+    if (ms) { ms_ref.give(ms); return ms; }
     return nullptr;
 }
 
@@ -14789,8 +14846,11 @@ public:
             if (nhr != S_OK || !mt) break;
             if (tt_mem_readable(mt, sizeof(*mt))) {
                 refs.hold(mt, [](void *x) {
+                    if (!x || tt_unwind_ending) return;
                     auto *m = static_cast<AM_MEDIA_TYPE *>(x);
+                    tt::UnwindUndo free_m(m, [](void *q) { if (q && !tt_unwind_ending) tt_CoTaskMemFree(q); });
                     safe_mt_free(m);
+                    free_m.end();
                     tt_CoTaskMemFree(m);
                 });
                 if (mt->majortype == want_type) matched = true;
@@ -17958,8 +18018,9 @@ public:
         HRESULT qhr;
         { tt::AppCall app; qhr = group->QueryInterface(StackGuid(IID_IAMTimelineGroup_), (void **)&grp); }
         if (qhr >= 0 && grp) {
+            tt::CallRefs refs;
+            refs.hold(grp, [](void *x) { tt::com_release_safe(static_cast<IAMTimelineGroup_ *>(x)); });
             if (tt_probe_com_iface(grp, 4, true)) { tt::AppCall app; grp->SetTimeline(nullptr); }
-            tt::com_release_safe(grp);
         }
     }
 
@@ -18329,10 +18390,17 @@ public:
         }
         return E_NOINTERFACE;
     }
+    static void drop_filter_sp(std::shared_ptr<IBaseFilter_> *s)
+    {
+        if (!s || !*s) return;
+        auto rel = std::move(*s);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        rel.reset();
+    }
     HRESULT WINAPI get_Filter(tt::IUnknown **pVal) override
     {
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
-        tt::Box<std::shared_ptr<IBaseFilter_>> flt;
+        tt::Box<std::shared_ptr<IBaseFilter_>, drop_filter_sp> flt;
         if (!flt) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock_);
@@ -18342,15 +18410,12 @@ public:
         if (!raw) return ds_poke(pVal, (tt::IUnknown *)nullptr) ? S_FALSE : E_POINTER;
         if (!tt::com_addref_safe(raw)) {
             (void)ds_poke(pVal, (tt::IUnknown *)nullptr);
-            flt->reset();
             return E_FAIL;
         }
         if (!ds_poke(pVal, static_cast<tt::IUnknown *>(raw))) {
             tt::com_release_safe(raw);
-            flt->reset();
             return E_POINTER;
         }
-        flt->reset();
         return S_OK;
     }
     HRESULT WINAPI put_Filter(tt::IUnknown *newVal) override
@@ -19608,8 +19673,9 @@ public:
         if (help_file) *help_file = nullptr;
         if (memid != -1) return (HRESULT)0x8002802Bu;
         if (name) {
-            *name = alloc_bstr_u16(u"WindowsMediaPlayer");
-            if (!*name) return E_OUTOFMEMORY;
+            BSTR b = alloc_bstr_u16(u"WindowsMediaPlayer");
+            if (!b) return E_OUTOFMEMORY;
+            if (!ds_poke(name, b)) { tt_SysFreeString(b); return E_POINTER; }
         }
         return S_OK;
     }
@@ -20492,17 +20558,16 @@ public:
     void fire_wmp_event(DISPID dispid, LONG val)
     {
         tt::CallRefs refs;
-        auto *sinks = new (std::nothrow) std::vector<std::shared_ptr<tt::IUnknown>>();
-        if (!sinks) return;
-        refs.hold(sinks, [](void *x) { delete static_cast<std::vector<std::shared_ptr<tt::IUnknown>> *>(x); });
+        tt::BoxVec<std::shared_ptr<tt::IUnknown>> sinks;
+        if (!sinks.v) return;
         for (WmpConnectionPoint &cp : cps_) {
             if (cp.iid_ == IID__WMPOCXEvents_) {
-                pthread_mutex_lock(&cp.lock_);
-                for (const auto &kv : cp.sinks_) sinks->push_back(kv.second);
-                pthread_mutex_unlock(&cp.lock_);
+                tt::ScopedLock l(cp.lock_);
+                if (!tt::try_vec_grow(*sinks.v, sinks.v->size() + cp.sinks_.size())) continue;
+                for (const auto &kv : cp.sinks_) sinks.v->push_back(kv.second);
             }
         }
-        for (const auto &sp : *sinks) {
+        for (const auto &sp : *sinks.v) {
             if (!sp || !tt_probe_com_iface(sp.get(), 3, true)) continue;
             IDispatch *d = nullptr;
             HRESULT qhr;
@@ -21969,10 +22034,8 @@ HRESULT WINAPI WmpOleObjectTearOff::GetMoniker(DWORD, DWORD, void **o)
     cur = owner_->moniker_;
     pthread_mutex_unlock(&owner_->lock_);
     if (!cur) return (HRESULT)0x800401E3u /* MK_E_UNAVAILABLE */;
-    tt::IUnknown *raw = cur.get();
-    auto *held = new (std::nothrow) std::shared_ptr<tt::IUnknown>(std::move(cur));
-    if (!held) return E_OUTOFMEMORY;
-    refs.hold(held, [](void *x) { delete static_cast<std::shared_ptr<tt::IUnknown> *>(x); });
+    tt::IUnknown *raw = nullptr;
+    if (!hold_shared(refs, std::move(cur), &raw) || !raw) return E_OUTOFMEMORY;
     if (!tt::com_addref_safe(raw)) return E_POINTER;
     if (!tt_probe_poke_copy(o, &raw, sizeof(raw))) { tt::com_release_safe(raw); return E_POINTER; }
     return S_OK;
@@ -21980,8 +22043,10 @@ HRESULT WINAPI WmpOleObjectTearOff::GetMoniker(DWORD, DWORD, void **o)
 HRESULT WINAPI WmpOleObjectTearOff::EnumVerbs(void **o)
 {
     if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-    *o = new (std::nothrow) WmpEnumOleVerb();
-    return *o ? S_OK : E_OUTOFMEMORY;
+    auto *ev = new (std::nothrow) WmpEnumOleVerb();
+    if (!ev) return E_OUTOFMEMORY;
+    if (!ds_poke(o, static_cast<void *>(ev))) { ev->Release(); return E_POINTER; }
+    return S_OK;
 }
 HRESULT WINAPI WmpOleObjectTearOff::Advise(void *pAdvSink, DWORD *c)
 {

@@ -3418,8 +3418,14 @@ static void thread_create_sd_unwind(void *p)
 struct ThreadCreateSdGuard {
     tt_retire_obj_node *rn = nullptr;
     tt::UnwindUndo undo;
-    [[gnu::always_inline]] explicit ThreadCreateSdGuard(tt_retire_obj_node *n)
-        : rn(n), undo(n, thread_create_sd_unwind, /*at_end=*/true) {}
+    [[gnu::always_inline]] ThreadCreateSdGuard()
+        : undo(nullptr, thread_create_sd_unwind, /*at_end=*/true)
+    {
+        tt_nosuspend_enter();
+        if ((rn = tt_retire_obj_alloc(nullptr))) undo.held(rn);
+        tt_nosuspend_leave();
+    }
+    [[gnu::always_inline]] explicit operator bool() const noexcept { return rn != nullptr; }
     [[gnu::always_inline]] void arm(tt_object *o)
     {
         if (rn) __atomic_store_n(&rn->obj, o, __ATOMIC_RELEASE);
@@ -3430,10 +3436,13 @@ struct ThreadCreateSdGuard {
     }
     [[gnu::always_inline]] ~ThreadCreateSdGuard()
     {
-        tt_nosuspend_enter();
-        undo.end();
-        if (rn) { tt_retire_obj_free(rn); rn = nullptr; }
-        tt_nosuspend_leave();
+        if (rn) {
+            tt_nosuspend_enter();
+            undo.end();
+            tt_retire_obj_free(rn);
+            rn = nullptr;
+            tt_nosuspend_leave();
+        }
     }
     ThreadCreateSdGuard(const ThreadCreateSdGuard &) = delete;
     ThreadCreateSdGuard &operator=(const ThreadCreateSdGuard &) = delete;
@@ -3656,13 +3665,12 @@ HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
 {
     if (sa) {
         tt_retire_obj_drain();
-        tt_retire_obj_node *rn = tt_retire_obj_alloc(nullptr);
-        if (!rn) {
+        ThreadCreateSdGuard sd_guard;
+        if (!sd_guard) {
             if (nt_err) *nt_err = 0;
             if (err) *err = ERROR_NOT_ENOUGH_MEMORY; else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return (HANDLE)NULL;
         }
-        ThreadCreateSdGuard sd_guard(rn);
         return thread_create_nt_body(commit_req, reserve_req, zero_bits, start, arg, flags, tid, err, nt_err,
                                      sa, inherit, handle_access, hide_dbg, teb_bits, teb_out, &sd_guard);
     }

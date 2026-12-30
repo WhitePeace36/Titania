@@ -7247,7 +7247,7 @@ static void builtin_load_deps(tt_module *m, const char *lname)
 bool tt_resolve_comp_in_dir(const char *dir_path, const char *comp, size_t cl, char out[NAME_MAX + 1]);   /* process_env.cpp */
 /* the file name (or sub\\name) in dir, spelt as it is on disk. The list of a folder is read once and again when the folder has changed; what it
  * does not have is asked for by its exact name too: some file systems do not tell of a change */
-static bool file_exists_ci(const char *dir, const char *name, char *out, size_t outsz)
+static bool file_exists_ci_str(const char *dir, const char *name, std::string &out)
 {
     if (!*dir) return false;
     std::string cur(dir);
@@ -7263,9 +7263,17 @@ static bool file_exists_ci(const char *dir, const char *name, char *out, size_t 
         cur += '/'; cur += listed ? real : seg.c_str();
         if (!listed && lstat(cur.c_str(), &st)) return false;
     }
-    if (cur.size() >= outsz) return false;
+    if (strpbrk(name, "\\/") && !(stat(cur.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(cur.c_str(), R_OK) == 0))
+        return false;
+    out = std::move(cur);
+    return true;
+}
+static bool file_exists_ci(const char *dir, const char *name, char *out, size_t outsz)
+{
+    std::string cur;
+    if (!file_exists_ci_str(dir, name, cur) || cur.size() >= outsz) return false;
     memcpy(out, cur.c_str(), cur.size() + 1);
-    return !strpbrk(name, "\\/") || (stat(out, &st) == 0 && S_ISREG(st.st_mode) && access(out, R_OK) == 0);
+    return true;
 }
 
 /* AddDllDirectory's and SetDllDirectory's directories (host paths, loader lock): searched right after the application
@@ -8236,8 +8244,9 @@ static bool lacks_load_config(tt_module *m)
  * has no manifest. Redirects non-KnownDLL loads (including full paths & version.dll) to <exe>.local\<base>
  * (when directory) else <exe_dir>\<base>. Probed once after tt_main_module is set; 0-cost flag check when absent. */
 static int g_exe_local_mode = -1; /* -1 unprobed, 0 off, 1 file, 2 dir */
-static char g_exe_local_dir[4096];
-static char g_exe_app_dir[4096];
+static pthread_mutex_t g_exe_local_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::string g_exe_local_dir;
+static std::string g_exe_app_dir;
 static bool check_exe_local_redirect(const char *name, bool known, bool from_apiset, char *out, size_t outsz)
 {
     if (known || from_apiset || !tt_main_module || !tt_main_module->unix_path) return false;
@@ -8245,36 +8254,46 @@ static bool check_exe_local_redirect(const char *name, bool known, bool from_api
     if (__builtin_expect(mode == 0, 1)) return false;
     if (mode < 0) {
         int m = 0;
+        std::string app_dir, local_dir;
         extern bool tt_main_has_manifest(void);   /* src/actctx.cpp */
         if (!tt_main_has_manifest()) {
             const char *up = tt_main_module->unix_path;
             const char *sl = strrchr(up, '/');
             if (sl && sl > up) {
                 size_t dlen = (size_t)(sl - up);
-                if (dlen < sizeof g_exe_app_dir) {
-                    memcpy(g_exe_app_dir, up, dlen);
-                    g_exe_app_dir[dlen] = 0;
-                    char want[512];
-                    snprintf(want, sizeof want, "%s.local", sl + 1);
-                    if (char *found = (char *)malloc(4096)) {
-                        if (file_exists_ci(g_exe_app_dir, want, found, 4096)) {
-                            struct stat st;
-                            if (stat(found, &st) == 0) {
-                                if (S_ISDIR(st.st_mode)) {
-                                    snprintf(g_exe_local_dir, sizeof g_exe_local_dir, "%s", found);
-                                    m = 2;
-                                } else {
-                                    m = 1;
-                                }
+                size_t blen = strlen(sl + 1);
+                std::string want;
+                if (tt::try_str_reserve(app_dir, dlen) && tt::try_str_reserve(want, blen + 6u)) {
+                    app_dir.assign(up, dlen);
+                    want.assign(sl + 1, blen);
+                    want.append(".local", 6u);
+                    std::string found;
+                    if (file_exists_ci_str(app_dir.c_str(), want.c_str(), found)) {
+                        struct stat st;
+                        if (stat(found.c_str(), &st) == 0) {
+                            if (S_ISDIR(st.st_mode)) {
+                                local_dir = std::move(found);
+                                m = 2;
+                            } else {
+                                m = 1;
                             }
                         }
-                        free(found);
                     }
                 }
             }
         }
-        __atomic_store_n(&g_exe_local_mode, m, __ATOMIC_RELEASE);
-        mode = m;
+        {
+            tt::ScopedLock lk(g_exe_local_lock);
+            mode = __atomic_load_n(&g_exe_local_mode, __ATOMIC_RELAXED);
+            if (mode < 0) {
+                if (m > 0) {
+                    g_exe_app_dir = std::move(app_dir);
+                    g_exe_local_dir = std::move(local_dir);
+                }
+                __atomic_store_n(&g_exe_local_mode, m, __ATOMIC_RELEASE);
+                mode = m;
+            }
+        }
         if (!mode) return false;
     }
     char bn[tt::module_name_max];
@@ -8288,8 +8307,8 @@ static bool check_exe_local_redirect(const char *name, bool known, bool from_api
         struct stat st;
         return stat(p, &st) == 0 && S_ISREG(st.st_mode) && access(p, R_OK) == 0;
     };
-    if (mode == 2 && file_exists_ci(g_exe_local_dir, bn, out, outsz) && is_reg(out)) return true;
-    return file_exists_ci(g_exe_app_dir, bn, out, outsz) && is_reg(out);
+    if (mode == 2 && file_exists_ci(g_exe_local_dir.c_str(), bn, out, outsz) && is_reg(out)) return true;
+    return file_exists_ci(g_exe_app_dir.c_str(), bn, out, outsz) && is_reg(out);
 }
 
 static void d3d_without_device(tt_module *m);   /* below, at steam_redirect */
@@ -11275,7 +11294,9 @@ bool tt_loader::tls_register(tt_module *m)
     bool backfill_oom = false;
     for (;;) {
         size_t need_arr = 0;
-        std::vector<size_t> need_slot((size_t)nmods, 0);
+        std::vector<size_t> need_slot;
+        if (!tt::try_vec_grow(need_slot, (size_t)nmods)) { backfill_oom = true; break; }
+        need_slot.assign((size_t)nmods, 0);
         size_t total_need = 0;
         {
             tt::ScopedRdLock rlk(tt_threads_lock);
@@ -11294,17 +11315,19 @@ bool tt_loader::tls_register(tt_module *m)
         }
         if (!total_need) break;
         std::vector<void **> spare_arrs;
-        std::vector<std::vector<void *>> spare_blks((size_t)nmods);
+        std::vector<std::vector<void *>> spare_blks;
+        if (!tt::try_vec_grow(spare_blks, (size_t)nmods)) { backfill_oom = true; break; }
+        spare_blks.resize((size_t)nmods);
         bool oom = false;
-        spare_arrs.reserve(need_arr);
-        for (size_t k = 0; k < need_arr; k++) {
+        if (!tt::try_vec_grow(spare_arrs, need_arr)) oom = true;
+        for (size_t k = 0; k < need_arr && !oom; k++) {
             void **a = (void **)tt_heap_alloc((size_t)want_cap * sizeof(void *), true);
             if (!a) { oom = true; break; }
             spare_arrs.push_back(a);
         }
         for (int i = 0; i < nmods && !oom; i++) {
             if (!need_slot[i] || !dyn_tls_modules[i]) continue;
-            spare_blks[i].reserve(need_slot[i]);
+            if (!tt::try_vec_grow(spare_blks[i], need_slot[i])) { oom = true; break; }
             for (size_t k = 0; k < need_slot[i]; k++) {
                 uint8_t *b = tls_alloc_block(dyn_tls_modules[i]);
                 if (!b) { oom = true; break; }
@@ -11312,7 +11335,7 @@ bool tt_loader::tls_register(tt_module *m)
             }
         }
         std::vector<std::pair<tt_thread *, void **>> retired_batch;
-        retired_batch.reserve(spare_arrs.size());
+        if (!oom && !tt::try_vec_grow(retired_batch, spare_arrs.size())) oom = true;
         bool more = false;
         if (!oom) {
             tt::ScopedRdLock rlk(tt_threads_lock);

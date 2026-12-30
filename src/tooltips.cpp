@@ -22,6 +22,7 @@
  */
 #include "ui.h"
 #include "controls_ref.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include <new>
 #include <vector>
@@ -92,10 +93,22 @@ int find_tool(tooltip *t, HWND hwnd, UINT_PTR id)
     }
     return -1;
 }
+bool snap_toolinfo(const TTTOOLINFO_ *ti, TTTOOLINFO_ *out, bool *has_v2 = nullptr)
+{
+    if (has_v2) *has_v2 = false;
+    if (!ti || !tt_peek_copy(out, ti, TTTOOLINFO_V1_SIZE)) return false;
+    if (out->cbSize >= TTTOOLINFO_V2_SIZE &&
+        tt_peek_copy((uint8_t *)out + TTTOOLINFO_V1_SIZE, (const uint8_t *)ti + TTTOOLINFO_V1_SIZE,
+                     TTTOOLINFO_V2_SIZE - TTTOOLINFO_V1_SIZE)) {
+        if (has_v2) *has_v2 = true;
+    }
+    return true;
+}
 int find_info(tooltip *t, const TTTOOLINFO_ *ti)
 {
-    if (!ti || !tt_mem_readable(ti, offsetof(TTTOOLINFO_, uId) + sizeof(ti->uId))) return -1;
-    return find_tool(t, ti->hwnd, ti->uId);
+    TTTOOLINFO_ snap = {};
+    if (!ti || !tt_peek_copy(&snap, ti, offsetof(TTTOOLINFO_, uId) + sizeof(ti->uId))) return -1;
+    return find_tool(t, snap.hwnd, snap.uId);
 }
 
 std::u16string load_res(HINSTANCE inst, UINT id)
@@ -412,9 +425,10 @@ bool query_unicode(HWND h)
 
 LRESULT add_tool(tooltip *t, const TTTOOLINFO_ *ti, bool ansi)
 {
-    if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE)) return FALSE;
-    UINT cb = 0;
-    memcpy(&cb, &ti->cbSize, sizeof cb);
+    TTTOOLINFO_ snap = {};
+    bool has_v2 = false;
+    if (!snap_toolinfo(ti, &snap, &has_v2)) return FALSE;
+    UINT cb = snap.cbSize;
     size_t max_sz = t->v6 ? sizeof(TTTOOLINFO_) : TTTOOLINFO_V2_SIZE;
     if (!ansi && cb > max_sz) return FALSE;
     /* Windows copies cbSize bytes over the new slot (Win11 26100: cbSize 12 leaves uId, rect, ... as the slot had them)
@@ -425,10 +439,9 @@ LRESULT add_tool(tooltip *t, const TTTOOLINFO_ *ti, bool ansi)
     c.uFlags = x.flags; c.hwnd = x.hwnd; c.uId = x.id; c.rect = x.rect; c.hinst = x.hinst; c.lParam = x.lparam;
     size_t n = ansi ? (cb <= TTTOOLINFO_V1_SIZE ? TTTOOLINFO_V1_SIZE : TTTOOLINFO_V2_SIZE)
                     : std::min<size_t>(cb, TTTOOLINFO_V2_SIZE);
-    if (n > TTTOOLINFO_V1_SIZE && !tt_mem_readable(ti, n)) n = TTTOOLINFO_V1_SIZE;
-    void *lpsz_text = nullptr;
-    memcpy(&lpsz_text, &ti->lpszText, sizeof lpsz_text);
-    memcpy(&c, ti, n);
+    if (n > TTTOOLINFO_V1_SIZE && !has_v2) n = TTTOOLINFO_V1_SIZE;
+    void *lpsz_text = snap.lpszText;
+    memcpy(&c, &snap, n);
     x = tool();
     x.flags = c.uFlags; x.hwnd = c.hwnd; x.id = c.uId; x.rect = c.rect; x.hinst = c.hinst; x.lparam = c.lParam;
     set_text(x, lpsz_text, ansi);
@@ -442,13 +455,21 @@ LRESULT add_tool(tooltip *t, const TTTOOLINFO_ *ti, bool ansi)
 
 void fill_info(tooltip *t, int i, TTTOOLINFO_ *ti, UINT cb, bool ansi, bool with_text)
 {
-    if (!tt_mem_writable(ti, TTTOOLINFO_V1_SIZE)) return;
+    TTTOOLINFO_ out = {};
+    if (!ti || !tt_peek_copy(&out, ti, TTTOOLINFO_V1_SIZE)) return;
+    bool want_v2 = (cb >= TTTOOLINFO_V2_SIZE) && tt_mem_writable(ti, TTTOOLINFO_V2_SIZE);
+    if (want_v2 && !tt_peek_copy((uint8_t *)&out + TTTOOLINFO_V1_SIZE, (const uint8_t *)ti + TTTOOLINFO_V1_SIZE,
+                                 TTTOOLINFO_V2_SIZE - TTTOOLINFO_V1_SIZE))
+        want_v2 = false;
+    void *orig_text_buf = out.lpszText;
     tool &x = t->tools[(size_t)i];
-    ti->uFlags = x.flags; ti->hwnd = x.hwnd; ti->uId = x.id; ti->rect = x.rect; ti->hinst = x.hinst;
-    if (cb >= TTTOOLINFO_V2_SIZE && tt_mem_writable(ti, TTTOOLINFO_V2_SIZE)) ti->lParam = x.lparam;
-    if (x.res) ti->lpszText = x.res;
-    else if (x.text_null) ti->lpszText = nullptr;
-    else if (with_text && ti->lpszText) text_out(x.text, ti->lpszText, ansi ? 81 : (int)x.text.size() + 1, ansi);
+    out.uFlags = x.flags; out.hwnd = x.hwnd; out.uId = x.id; out.rect = x.rect; out.hinst = x.hinst;
+    if (want_v2) out.lParam = x.lparam;
+    if (x.res) out.lpszText = x.res;
+    else if (x.text_null) out.lpszText = nullptr;
+    if (!tt_poke_copy(ti, &out, want_v2 ? TTTOOLINFO_V2_SIZE : TTTOOLINFO_V1_SIZE)) return;
+    if (!x.res && !x.text_null && with_text && orig_text_buf)
+        text_out(x.text, orig_text_buf, ansi ? 81 : (int)x.text.size() + 1, ansi);
 }
 
 void del_tool(tooltip *t, int i)
@@ -554,31 +575,31 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 4: ansi = true; [[fallthrough]];
     case 0x0400 + 50: return add_tool(t, (const TTTOOLINFO_ *)lp, ansi);   /* TTM_ADDTOOLA/W */
     case 0x0400 + 5: case 0x0400 + 51: {   /* TTM_DELTOOLA/W */
-        const TTTOOLINFO_ *ti = (const TTTOOLINFO_ *)lp;
-        if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE)) return 0;
-        UINT cb = 0; memcpy(&cb, &ti->cbSize, sizeof cb);
+        TTTOOLINFO_ snap = {};
+        if (!snap_toolinfo((const TTTOOLINFO_ *)lp, &snap)) return 0;
         size_t max_sz = t->v6 ? sizeof(TTTOOLINFO_) : TTTOOLINFO_V2_SIZE;
-        if (m == 0x0400 + 51 && cb > max_sz) return 0;
-        del_tool(t, find_info(t, ti));
+        if (m == 0x0400 + 51 && snap.cbSize > max_sz) return 0;
+        del_tool(t, find_tool(t, snap.hwnd, snap.uId));
         return 0;
     }
     case 0x0400 + 6: case 0x0400 + 52: {   /* TTM_NEWTOOLRECTA/W */
-        const TTTOOLINFO_ *ti = (const TTTOOLINFO_ *)lp;
-        if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE)) return 0;
-        int i = ti->cbSize >= TTTOOLINFO_V1_SIZE ? find_info(t, ti) : -1;
-        if (i >= 0) t->tools[(size_t)i].rect = ti->rect;
+        TTTOOLINFO_ snap = {};
+        if (!snap_toolinfo((const TTTOOLINFO_ *)lp, &snap)) return 0;
+        int i = snap.cbSize >= TTTOOLINFO_V1_SIZE ? find_tool(t, snap.hwnd, snap.uId) : -1;
+        if (i >= 0) t->tools[(size_t)i].rect = snap.rect;
         return 0;
     }
     case 0x0400 + 7: relay(t, (const MSG *)lp); return 0;   /* TTM_RELAYEVENT */
     case 0x0400 + 8: ansi = true; [[fallthrough]];
     case 0x0400 + 53: {   /* TTM_GETTOOLINFOA/W */
         TTTOOLINFO_ *ti = (TTTOOLINFO_ *)lp;
-        if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE)) return FALSE;
-        UINT cb = 0; memcpy(&cb, &ti->cbSize, sizeof cb);
+        TTTOOLINFO_ snap = {};
+        if (!snap_toolinfo(ti, &snap)) return FALSE;
+        UINT cb = snap.cbSize;
         if (cb > sizeof(TTTOOLINFO_)) return FALSE;
         size_t max_sz = t->v6 ? sizeof(TTTOOLINFO_) : TTTOOLINFO_V2_SIZE;
         if (!ansi && cb > max_sz) return FALSE;
-        int i = find_info(t, ti);
+        int i = find_tool(t, snap.hwnd, snap.uId);
         if (i < 0) return FALSE;
         if (cb >= TTTOOLINFO_V1_SIZE) fill_info(t, i, ti, cb, ansi, true);   /* a short one: TRUE, nothing filled (Win11) */
         if (ansi && cb > max_sz) return FALSE;   /* v5 TTM_GETTOOLINFOA with V3 cbSize fills fields and returns FALSE (Win11) */
@@ -586,37 +607,37 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 9: ansi = true; [[fallthrough]];
     case 0x0400 + 54: {   /* TTM_SETTOOLINFOA/W */
-        const TTTOOLINFO_ *ti = (const TTTOOLINFO_ *)lp;
-        if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE)) return 0;
-        UINT cb = 0; memcpy(&cb, &ti->cbSize, sizeof cb);
-        if (cb < TTTOOLINFO_V1_SIZE) return 0;
-        int i = find_info(t, ti);
+        TTTOOLINFO_ snap = {};
+        bool has_v2 = false;
+        if (!snap_toolinfo((const TTTOOLINFO_ *)lp, &snap, &has_v2)) return 0;
+        if (snap.cbSize < TTTOOLINFO_V1_SIZE) return 0;
+        int i = find_tool(t, snap.hwnd, snap.uId);
         if (i < 0) return 0;
         tool &x = t->tools[(size_t)i];
         /* only the fields change: TTF_SUBCLASS neither subclasses nor unsubclasses here (Windows; DELTOOL undoes it) */
-        x.flags = ti->uFlags | (x.unicode_notify ? (UINT)TTF_UNICODE : 0u); x.rect = ti->rect; x.hinst = ti->hinst;
-        if (cb >= TTTOOLINFO_V2_SIZE && tt_mem_readable(ti, TTTOOLINFO_V2_SIZE)) x.lparam = ti->lParam;
-        set_text(x, ti->lpszText, ansi);
+        x.flags = snap.uFlags | (x.unicode_notify ? (UINT)TTF_UNICODE : 0u); x.rect = snap.rect; x.hinst = snap.hinst;
+        if (has_v2) x.lparam = snap.lParam;
+        set_text(x, snap.lpszText, ansi);
         if (t->current == i && t->shown) show(t, i, t->tracking);
         return 0;
     }
     case 0x0400 + 10: ansi = true; [[fallthrough]];
     case 0x0400 + 55: {   /* TTM_HITTESTA/W */
         TTHITTESTINFO_ *hi = (TTHITTESTINFO_ *)lp;
-        if (!hi || !tt_mem_readable(hi, offsetof(TTHITTESTINFO_, ti) + sizeof(UINT))) return FALSE;
-        POINT p = hi->pt; client_to_screen(hi->hwnd, &p);
-        int i = hit(t, hi->hwnd, p);
+        TTHITTESTINFO_ hsnap = {};
+        if (!hi || !tt_peek_copy(&hsnap, hi, offsetof(TTHITTESTINFO_, ti) + sizeof(UINT))) return FALSE;
+        POINT p = hsnap.pt; client_to_screen(hsnap.hwnd, &p);
+        int i = hit(t, hsnap.hwnd, p);
         if (i < 0) return FALSE;
-        UINT cb = 0; memcpy(&cb, &hi->ti.cbSize, sizeof cb);
-        if (cb >= TTTOOLINFO_V1_SIZE) fill_info(t, i, &hi->ti, cb, ansi, false);
+        if (hsnap.ti.cbSize >= TTTOOLINFO_V1_SIZE) fill_info(t, i, &hi->ti, hsnap.ti.cbSize, ansi, false);
         return TRUE;
     }
     case 0x0400 + 11: ansi = true; [[fallthrough]];
     case 0x0400 + 56: {   /* TTM_GETTEXTA/W: wParam is the buffer size in characters (comctl32 6) */
-        TTTOOLINFO_ *ti = (TTTOOLINFO_ *)lp;
-        if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE) || !ti->lpszText) return 0;
-        void *out_buf = ti->lpszText;
-        int i = find_info(t, ti);
+        TTTOOLINFO_ snap = {};
+        if (!snap_toolinfo((const TTTOOLINFO_ *)lp, &snap) || !snap.lpszText) return 0;
+        void *out_buf = snap.lpszText;
+        int i = find_tool(t, snap.hwnd, snap.uId);
         if (i < 0) return 0;
         std::u16string s = text_of(t, i);
         if (!ref.alive()) return 0;
@@ -634,13 +655,13 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 12: ansi = true; [[fallthrough]];
     case 0x0400 + 57: {   /* TTM_UPDATETIPTEXTA/W */
-        const TTTOOLINFO_ *ti = (const TTTOOLINFO_ *)lp;
-        if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE) || ti->cbSize < TTTOOLINFO_V1_SIZE) return 0;
-        int i = find_info(t, ti);
+        TTTOOLINFO_ snap = {};
+        if (!snap_toolinfo((const TTTOOLINFO_ *)lp, &snap) || snap.cbSize < TTTOOLINFO_V1_SIZE) return 0;
+        int i = find_tool(t, snap.hwnd, snap.uId);
         if (i < 0) return 0;
         tool &x = t->tools[(size_t)i];
-        x.hinst = ti->hinst;
-        set_text(x, ti->lpszText, ansi);
+        x.hinst = snap.hinst;
+        set_text(x, snap.lpszText, ansi);
         if (t->current == i && t->shown) show(t, i, t->tracking);
         return 0;
     }
@@ -648,8 +669,8 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 14: ansi = true; [[fallthrough]];
     case 0x0400 + 58: {   /* TTM_ENUMTOOLSA/W */
         TTTOOLINFO_ *ti = (TTTOOLINFO_ *)lp;
-        if (!ti || wp >= t->tools.size() || !tt_mem_readable(ti, sizeof(UINT))) return FALSE;
-        UINT cb = 0; memcpy(&cb, &ti->cbSize, sizeof cb);
+        UINT cb = 0;
+        if (!ti || wp >= t->tools.size() || !tt_peek_copy(&cb, &ti->cbSize, sizeof cb)) return FALSE;
         if (cb >= TTTOOLINFO_V1_SIZE) fill_info(t, (int)wp, ti, cb, ansi, true);   /* a short one: TRUE, nothing filled (Win11) */
         return TRUE;
     }
@@ -658,13 +679,12 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int i = t->shown ? t->current : -1;
         if (i < 0) return FALSE;
         TTTOOLINFO_ *ti = (TTTOOLINFO_ *)lp;
-        if (ti && tt_mem_readable(ti, sizeof(UINT))) {
-            UINT cb = 0; memcpy(&cb, &ti->cbSize, sizeof cb);
-            if (cb >= TTTOOLINFO_V1_SIZE) fill_info(t, i, ti, cb, ansi, true);
-        }
+        UINT cb = 0;
+        if (ti && tt_peek_copy(&cb, &ti->cbSize, sizeof cb) && cb >= TTTOOLINFO_V1_SIZE)
+            fill_info(t, i, ti, cb, ansi, true);
         return TRUE;
     }
-    case 0x0400 + 16: { UI("user32", WindowFromPoint, HWND (WINAPI *)(POINT)); return (lp && tt_mem_readable((const void *)lp, sizeof(POINT))) ? (LRESULT)WindowFromPoint_(*(const POINT *)lp) : 0; }   /* TTM_WINDOWFROMPOINT */
+    case 0x0400 + 16: { UI("user32", WindowFromPoint, HWND (WINAPI *)(POINT)); POINT pt = {}; return (lp && tt_peek_copy(&pt, (const void *)lp, sizeof(pt))) ? (LRESULT)WindowFromPoint_(pt) : 0; }   /* TTM_WINDOWFROMPOINT */
     case 0x0400 + 17: {   /* TTM_TRACKACTIVATE */
         if (wp) {
             const TTTOOLINFO_ *ti = (const TTTOOLINFO_ *)lp;
@@ -688,8 +708,8 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 23: return t->fg == 0xFFFFFFFF ? syscolor(COLOR_INFOTEXT) : t->fg; /* TTM_GETTIPTEXTCOLOR */
     case 0x0400 + 24: { int o = t->max_width; t->max_width = (int)lp; return o; }   /* TTM_SETMAXTIPWIDTH */
     case 0x0400 + 25: return t->max_width;                                          /* TTM_GETMAXTIPWIDTH */
-    case 0x0400 + 26: if (lp && tt_mem_readable((const void *)lp, sizeof(RECT))) t->margin = *(const RECT *)lp; return 0;   /* TTM_SETMARGIN */
-    case 0x0400 + 27: if (lp && tt_mem_writable((void *)lp, sizeof(RECT))) *(RECT *)lp = t->margin; return 0;               /* TTM_GETMARGIN */
+    case 0x0400 + 26: { RECT mr = {}; if (lp && tt_peek_copy(&mr, (const void *)lp, sizeof(mr))) t->margin = mr; return 0; }   /* TTM_SETMARGIN */
+    case 0x0400 + 27: if (lp) (void)tt_poke_copy((void *)lp, &t->margin, sizeof(t->margin)); return 0;                         /* TTM_GETMARGIN */
     case 0x0400 + 28: kill_timer(h, TIMER_SHOW); t->hover = -1; hide(t); return 0;  /* TTM_POP */
     case 0x0400 + 29: if (t->shown && t->current >= 0) { show(t, t->current, t->tracking); if (ref.alive()) { invalidate(h); update_window(h); } } return 0;   /* TTM_UPDATE */
     case 0x0400 + 30: {   /* TTM_GETBUBBLESIZE */

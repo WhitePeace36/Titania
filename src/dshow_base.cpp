@@ -17,6 +17,7 @@
 #include "util/guest_raise.h"
 #include "util/io_threads.h"
 #include "util/rwlock.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include <sched.h>
 #include <time.h>
@@ -304,32 +305,42 @@ void mt_free(AM_MEDIA_TYPE *mt)
 }
 HRESULT mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
 {
-    if (!dst || !src || !tt_mem_writable(dst, sizeof *dst) || !tt_mem_readable(src, sizeof *src))
+    if (!dst || !src || !tt_mem_writable(dst, sizeof *dst))
         return E_POINTER;
-    AM_MEDIA_TYPE snap;
-    memcpy(&snap, src, sizeof snap);
+    AM_MEDIA_TYPE snap{};
+    if (!tt_peek_copy(&snap, src, sizeof snap)) return E_POINTER;
     if (snap.cbFormat && snap.pbFormat && !tt_mem_readable(snap.pbFormat, snap.cbFormat)) {
-        memset(dst, 0, sizeof *dst);
+        (void)tt_poke_zero(dst, sizeof *dst);
         return E_POINTER;
     }
     if (snap.pUnk && !tt_probe_com_iface(snap.pUnk, 3, true)) {
-        memset(dst, 0, sizeof *dst);
+        (void)tt_poke_zero(dst, sizeof *dst);
         return E_POINTER;
     }
     if (snap.cbFormat && snap.pbFormat) {
         /* cbFormat comes from the program: out of memory leaves dst empty (CopyMediaType: E_OUTOFMEMORY) */
         BYTE *fmt = (BYTE *)co_alloc(snap.cbFormat);
-        if (!fmt) { *dst = snap; dst->pbFormat = nullptr; dst->cbFormat = 0; dst->pUnk = nullptr; return E_OUTOFMEMORY; }
-        memcpy(fmt, snap.pbFormat, snap.cbFormat);
+        if (!fmt) {
+            snap.pbFormat = nullptr; snap.cbFormat = 0; snap.pUnk = nullptr;
+            (void)tt_poke_copy(dst, &snap, sizeof snap);
+            return E_OUTOFMEMORY;
+        }
+        if (!tt_peek_copy(fmt, snap.pbFormat, snap.cbFormat)) {
+            tt_CoTaskMemFree(fmt);
+            (void)tt_poke_zero(dst, sizeof *dst);
+            return E_POINTER;
+        }
         snap.pbFormat = fmt;
     } else { snap.pbFormat = nullptr; snap.cbFormat = 0; }
+    tt::CallRefs refs;
+    if (snap.pbFormat) refs.hold(snap.pbFormat, [](void *p) { tt_CoTaskMemFree(p); });
     if (snap.pUnk) {
-        tt::CallRefs refs;
-        if (snap.pbFormat) refs.hold(snap.pbFormat, [](void *p) { tt_CoTaskMemFree(p); });
-        tt::com_addref_safe(snap.pUnk);
-        if (snap.pbFormat) refs.give(snap.pbFormat);
+        if (!tt::com_addref_safe(snap.pUnk)) return E_POINTER;
+        refs.hold(snap.pUnk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     }
-    *dst = snap;
+    if (!tt_poke_copy(dst, &snap, sizeof snap)) return E_POINTER;
+    if (snap.pUnk) refs.give(snap.pUnk);
+    if (snap.pbFormat) refs.give(snap.pbFormat);
     return S_OK;
 }
 AM_MEDIA_TYPE *mt_dup(const AM_MEDIA_TYPE *src)
@@ -356,10 +367,17 @@ bool mt_match(const AM_MEDIA_TYPE *p, const AM_MEDIA_TYPE *f)
     if (!(ps.subtype == GUID_NULL_) && !(ps.subtype == fs.subtype)) return false;
     if (!(ps.formattype == GUID_NULL_)) {
         if (!(ps.formattype == fs.formattype)) return false;
-        if (ps.cbFormat && ps.pbFormat &&
-            (ps.cbFormat != fs.cbFormat || !fs.pbFormat ||
-             !tt_mem_readable(ps.pbFormat, ps.cbFormat) || !tt_mem_readable(fs.pbFormat, fs.cbFormat) ||
-             memcmp(ps.pbFormat, fs.pbFormat, ps.cbFormat))) return false;
+        if (ps.cbFormat && ps.pbFormat) {
+            if (ps.cbFormat != fs.cbFormat || !fs.pbFormat ||
+                !tt_mem_readable(ps.pbFormat, ps.cbFormat) || !tt_mem_readable(fs.pbFormat, fs.cbFormat))
+                return false;
+            tt::TryBuf pb, fb;
+            if (!pb.resize(ps.cbFormat) || !fb.resize(fs.cbFormat) ||
+                !tt_peek_copy(pb.data(), ps.pbFormat, ps.cbFormat) ||
+                !tt_peek_copy(fb.data(), fs.pbFormat, fs.cbFormat) ||
+                memcmp(pb.data(), fb.data(), ps.cbFormat) != 0)
+                return false;
+        }
     }
     return true;
 }
@@ -1068,28 +1086,33 @@ HRESULT BasePin::ConnectionMediaType(AM_MEDIA_TYPE *mt)
         }
     }
     if (pre_hr < 0) {
-        if (pre_hr == VFW_E_NOT_CONNECTED) memset(mt, 0, sizeof *mt);
-        else *mt = snap;
+        if (pre_hr == VFW_E_NOT_CONNECTED) { if (!tt_poke_zero(mt, sizeof *mt)) return E_POINTER; }
+        else { if (!tt_poke_copy(mt, &snap, sizeof snap)) return E_POINTER; }
         return pre_hr;
     }
+    tt::CallRefs refs;
+    if (snap.pbFormat) refs.hold(snap.pbFormat, [](void *p) { tt_CoTaskMemFree(p); });
     if (snap.pUnk) {
         if (!st) {
-            if (snap.pbFormat) tt_CoTaskMemFree(snap.pbFormat);
-            memset(mt, 0, sizeof *mt);
+            (void)tt_poke_zero(mt, sizeof *mt);
             return E_OUTOFMEMORY;
         }
-        tt::CallRefs refs;
-        if (snap.pbFormat) refs.hold(snap.pbFormat, [](void *p) { tt_CoTaskMemFree(p); });
         if (!tt_probe_com_iface(snap.pUnk, 3, true)) {
             weak_pin_leave(st, u);
-            memset(mt, 0, sizeof *mt);
+            (void)tt_poke_zero(mt, sizeof *mt);
             return E_POINTER;
         }
-        tt::com_addref_safe(snap.pUnk);
+        if (!tt::com_addref_safe(snap.pUnk)) {
+            weak_pin_leave(st, u);
+            (void)tt_poke_zero(mt, sizeof *mt);
+            return E_POINTER;
+        }
+        refs.hold(snap.pUnk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         weak_pin_leave(st, u);
-        if (snap.pbFormat) refs.give(snap.pbFormat);
     }
-    *mt = snap;
+    if (!tt_poke_copy(mt, &snap, sizeof snap)) return E_POINTER;
+    if (snap.pUnk) refs.give(snap.pUnk);
+    if (snap.pbFormat) refs.give(snap.pbFormat);
     return S_OK;
 }
 HRESULT BasePin::QueryPinInfo(PIN_INFO *info)

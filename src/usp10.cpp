@@ -25,6 +25,7 @@
 #include "com.h"
 #include "ui.h"
 #include "util/guest_array.h"
+#include "util/guest_copy.h"
 #include "util/read_once.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
@@ -1881,7 +1882,7 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
     if (hr != S_OK) return hr;
     if (n > max) return E_OUTOFMEMORY;
     SCRIPT_ANALYSIS_ sa_local = {};
-    tt_read_once(sa_local, psa);
+    if (!tt_peek_copy(&sa_local, psa, sizeof(sa_local))) return E_INVALIDARG;
     sa_local.eScript = (WORD)sc_clamp(sa_local.eScript);
     UspSmallBuf<WORD, 256> local_out, local_logclust;
     UspSmallBuf<SCRIPT_VISATTR_, 256> local_va;
@@ -1891,25 +1892,25 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
         if (!c->sfnt && !sa_local.fNoGlyphIndex && !gdi.GetGlyphIndicesW) sa_local.fNoGlyphIndex = 1;
         UspSmallBuf<WCHAR, 256> s_buf;
         const WCHAR *s = chars_local;
-        if (!prepare_chars(&sa_local, chars_local, n, s_buf, s)) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
+        if (!prepare_chars(&sa_local, chars_local, n, s_buf, s)) { l.unlock(); (void)tt_poke_copy(psa, &sa_local, sizeof(sa_local)); return E_OUTOFMEMORY; }
         SglyphBuf gl;
         if (sa_local.fNoGlyphIndex) {
-            if (!gl.ensure_cap((size_t)n)) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
+            if (!gl.ensure_cap((size_t)n)) { l.unlock(); (void)tt_poke_copy(psa, &sa_local, sizeof(sa_local)); return E_OUTOFMEMORY; }
             for (int i = 0; i < n; i++) {
                 WCHAR ch = s[i];
                 if (sa_local.fRTL && !sa_local.s.fInhibitSymSwap) ch = (WCHAR)u_charMirror(ch);
-                if (!gl.push_back({ ch, i, false, 0, 0, 0, 0 })) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
+                if (!gl.push_back({ ch, i, false, 0, 0, 0, 0 })) { l.unlock(); (void)tt_poke_copy(psa, &sa_local, sizeof(sa_local)); return E_OUTOFMEMORY; }
             }
         } else {
             /* Latin, Greek, Cyrillic, CJK...: no kerning (HarfBuzz) and the same ligatures without HarfBuzz */
             bool plain = !sc_complex(sa_local.eScript);
 #ifdef USP_HB
             if (c->font) {
-                if (!shape_hb(c, &sa_local, script_tag, lang_tag, s, n, ranges, plain, gl)) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
+                if (!shape_hb(c, &sa_local, script_tag, lang_tag, s, n, ranges, plain, gl)) { l.unlock(); (void)tt_poke_copy(psa, &sa_local, sizeof(sa_local)); return E_OUTOFMEMORY; }
             } else
 #endif
             {
-                if ((hr = shape_simple(hdc, c, &sa_local, s, n, gl)) != S_OK) { l.unlock(); *psa = sa_local; return hr; }
+                if ((hr = shape_simple(hdc, c, &sa_local, s, n, gl)) != S_OK) { l.unlock(); (void)tt_poke_copy(psa, &sa_local, sizeof(sa_local)); return hr; }
                 if (plain && c->sfnt && !sa_local.s.fInhibitLigate) gsub_ligate(c, script_tag ? script_tag : scripts[sa_local.eScript].tag, gl);
             }
             /* a complex script the font has no glyphs for: the caller falls back to another font */
@@ -1921,16 +1922,16 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
                     real = true;
                     if (g.gid) { any = true; break; }
                 }
-                if (real && !any) { l.unlock(); *psa = sa_local; return USP_E_SCRIPT_NOT_IN_FONT; }
+                if (real && !any) { l.unlock(); (void)tt_poke_copy(psa, &sa_local, sizeof(sa_local)); return USP_E_SCRIPT_NOT_IN_FONT; }
             }
         }
         /* Win11 ABI: pwLogClust elements are 16-bit WORD glyph indices (0..65535); runs >65536 cannot be represented (tests/usp10.c). */
-        if (gl.size() > 65536 || (int)gl.size() > max) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
+        if (gl.size() > 65536 || (int)gl.size() > max) { l.unlock(); (void)tt_poke_copy(psa, &sa_local, sizeof(sa_local)); return E_OUTOFMEMORY; }
         if (!local_out.resize(gl.size()) || !local_logclust.resize((size_t)n) || !local_va.resize(gl.size())) {
-            l.unlock(); *psa = sa_local; return E_OUTOFMEMORY;
+            l.unlock(); (void)tt_poke_copy(psa, &sa_local, sizeof(sa_local)); return E_OUTOFMEMORY;
         }
         hr = emit(c, &sa_local, s, n, gl, max, local_out.data(), local_logclust.data(), local_va.data(), &ng);
-        if (hr != S_OK) { l.unlock(); *psa = sa_local; return hr; }
+        if (hr != S_OK) { l.unlock(); (void)tt_poke_copy(psa, &sa_local, sizeof(sa_local)); return hr; }
         /* remember the GPOS adjustments for ScriptPlace on these glyphs */
         bool pos = false;
         for (auto &g : gl) if (g.dadv || g.du || g.dv) { pos = true; break; }
@@ -1964,15 +1965,16 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
         (va_guest && !usp_buf_w(va_guest, ng, sizeof(*va_guest))) ||
         (gp_guest && !usp_buf_w(gp_guest, ng, gp_elem)))
         return E_INVALIDARG;
-    *psa = sa_local;
-    if (ng) memcpy(out, local_out.data(), (size_t)ng * sizeof(WORD));
-    if (n) memcpy(logclust, local_logclust.data(), (size_t)n * sizeof(WORD));
-    if (va_guest && ng) memcpy(va_guest, local_va.data(), (size_t)ng * sizeof(*va_guest));
+    if (!tt_poke_copy(psa, &sa_local, sizeof(sa_local)) ||
+        (ng && !tt_poke_copy(out, local_out.data(), (size_t)ng * sizeof(WORD))) ||
+        (n && !tt_poke_copy(logclust, local_logclust.data(), (size_t)n * sizeof(WORD))) ||
+        (va_guest && ng && !tt_poke_copy(va_guest, local_va.data(), (size_t)ng * sizeof(*va_guest))))
+        return E_INVALIDARG;
     if (va_local_out) {
         if (!usp_vec_resize(*va_local_out, (size_t)ng)) return E_OUTOFMEMORY;
         if (ng) memcpy(va_local_out->data(), local_va.data(), (size_t)ng * sizeof(*va_guest));
     }
-    *count = ng;
+    if (!tt_poke_copy(count, &ng, sizeof(ng))) return E_INVALIDARG;
     return S_OK;
 }
 

@@ -23,6 +23,7 @@
 #include "util/com_slots.h"
 #include "util/dib.h"
 #include "util/file_url.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
@@ -162,15 +163,21 @@ public:
         HRESULT WINAPI Reset() override
         {
             tt::ScopedLock l(f_->lock_);
+            if (!tt::try_vec_grow(snap_, f_->pins_.size())) return E_OUTOFMEMORY;
             snap_.assign(f_->pins_.begin(), f_->pins_.end());
             pos_ = 0;
             return S_OK;
         }
         HRESULT WINAPI Clone(IEnumPins_ **out) override
         {
-            if (!out) return E_POINTER;
-            *out = new (std::nothrow) AsyncEnumPins(f_, snap_, pos_);
-            return *out ? S_OK : E_OUTOFMEMORY;
+            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            std::vector<IPin_ *> copy;
+            if (!tt::try_vec_grow(copy, snap_.size())) return E_OUTOFMEMORY;
+            copy.assign(snap_.begin(), snap_.end());
+            IEnumPins_ *ep = new (std::nothrow) AsyncEnumPins(f_, std::move(copy), pos_);
+            if (!ep) return E_OUTOFMEMORY;
+            if (!tt_poke_copy(out, &ep, sizeof(ep))) { ep->Release(); return E_POINTER; }
+            return S_OK;
         }
     };
     AsyncPin *out_ = nullptr;
@@ -229,15 +236,19 @@ public:
     }
     HRESULT WINAPI EnumPins(IEnumPins_ **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        IEnumPins_ *z = nullptr;
+        if (!tt_poke_copy(out, &z, sizeof(z))) return E_POINTER;
         std::vector<IPin_ *> snap;
         {
             tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(snap, pins_.size())) return E_OUTOFMEMORY;
             snap.assign(pins_.begin(), pins_.end());
         }
-        *out = new (std::nothrow) AsyncEnumPins(this, std::move(snap), 0);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        IEnumPins_ *ep = new (std::nothrow) AsyncEnumPins(this, std::move(snap), 0);
+        if (!ep) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(out, &ep, sizeof(ep))) { ep->Release(); return E_POINTER; }
+        return S_OK;
     }
     LONGLONG file_size()
     {

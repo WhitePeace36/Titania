@@ -3866,15 +3866,20 @@ static void *co_task_alloc_mft(size_t sz) { return tt_CoTaskMemAlloc(sz); }
 static HRESULT copy_stored_dmo_mt(const DMO_MEDIA_TYPE_ &src, const tt::TryBuf &fmt, DMO_MEDIA_TYPE_ *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = src;
-    out->pUnk = nullptr;
-    out->cbFormat = (ULONG)fmt.size();
-    out->pbFormat = nullptr;
+    DMO_MEDIA_TYPE_ local = src;
+    local.pUnk = nullptr;
+    local.cbFormat = (ULONG)fmt.size();
+    local.pbFormat = nullptr;
+    BYTE *p = nullptr;
     if (fmt.size()) {
-        BYTE *p = (BYTE *)co_task_alloc_mft(fmt.size());
+        p = (BYTE *)co_task_alloc_mft(fmt.size());
         if (!p) return E_OUTOFMEMORY;
         memcpy(p, fmt.data(), fmt.size());
-        out->pbFormat = p;
+        local.pbFormat = p;
+    }
+    if (!tt_poke_copy(out, &local, sizeof(local))) {
+        if (p) tt_CoTaskMemFree(p);
+        return E_POINTER;
     }
     return S_OK;
 }
@@ -3882,16 +3887,18 @@ static HRESULT copy_stored_dmo_mt(const DMO_MEDIA_TYPE_ &src, const tt::TryBuf &
 /* Snapshot a guest DMO_MEDIA_TYPE and its format block once to eliminate TOCTOU races. */
 static HRESULT snapshot_dmo_mt(const DMO_MEDIA_TYPE_ *pmt, DMO_MEDIA_TYPE_ *out_mt, tt::TryBuf *out_fmt, bool bad_fmt_is_type_err = false)
 {
-    if (!tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
     DMO_MEDIA_TYPE_ snap = {};
-    memcpy(&snap, pmt, sizeof(snap));
-    asm volatile("" : "+m"(snap));   /* prevent GCC from reloading live guest *pmt */
+    if (!pmt || !tt_peek_copy(&snap, pmt, sizeof(snap))) return E_POINTER;
     *out_fmt = tt::TryBuf();
     if (snap.cbFormat) {
         if (!snap.pbFormat || !tt_mem_readable(snap.pbFormat, snap.cbFormat))
             return bad_fmt_is_type_err ? (HRESULT)0x80040205 : E_POINTER;
-        if (!out_fmt->append(snap.pbFormat, snap.cbFormat))
+        if (!out_fmt->resize(snap.cbFormat))
             return E_OUTOFMEMORY;
+        if (!tt_peek_copy(out_fmt->data(), snap.pbFormat, snap.cbFormat)) {
+            out_fmt->reset();
+            return bad_fmt_is_type_err ? (HRESULT)0x80040205 : E_POINTER;
+        }
         snap.pbFormat = (BYTE *)out_fmt->data();
     } else {
         snap.pbFormat = nullptr;
@@ -3945,14 +3952,14 @@ static HRESULT mf_to_dmo_mt(IMFMediaType_ *mt, DMO_MEDIA_TYPE_ *out)
 {
     if (!out) return S_OK;
     if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    memset(out, 0, sizeof(*out));
-    mt->GetGUID(MF_MT_MAJOR_TYPE, &out->majortype);
-    mt->GetGUID(MF_MT_SUBTYPE, &out->subtype);
+    DMO_MEDIA_TYPE_ local = {};
+    mt->GetGUID(MF_MT_MAJOR_TYPE, &local.majortype);
+    mt->GetGUID(MF_MT_SUBTYPE, &local.subtype);
     UINT32 v = 0;
-    if (mt->GetUINT32(MF_MT_FIXED_SIZE_SAMPLES, &v) >= 0) out->bFixedSizeSamples = v ? TRUE : FALSE;
-    if (mt->GetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, &v) >= 0) out->bTemporalCompression = v ? FALSE : TRUE;
-    if (mt->GetUINT32(MF_MT_SAMPLE_SIZE, &v) >= 0) out->lSampleSize = v;
-    if (tt_guid_eq(out->majortype, MFMediaType_Audio)) {
+    if (mt->GetUINT32(MF_MT_FIXED_SIZE_SAMPLES, &v) >= 0) local.bFixedSizeSamples = v ? TRUE : FALSE;
+    if (mt->GetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, &v) >= 0) local.bTemporalCompression = v ? FALSE : TRUE;
+    if (mt->GetUINT32(MF_MT_SAMPLE_SIZE, &v) >= 0) local.lSampleSize = v;
+    if (tt_guid_eq(local.majortype, MFMediaType_Audio)) {
         UINT32 ch = 0, sr = 0, mask = 0, pref = 0;
         if (mt->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) >= 0 && mt->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr) >= 0 && ch && sr) {
             bool has_mask = mt->GetUINT32(MF_MT_AUDIO_CHANNEL_MASK, &mask) >= 0;
@@ -3964,24 +3971,23 @@ static HRESULT mf_to_dmo_mt(IMFMediaType_ *mt, DMO_MEDIA_TYPE_ *out)
                 BYTE *w = nullptr; UINT sz = 0;
                 UINT flags = (has_mask && !prefer_wfx) ? 1u /* ForceExtensible */ : 0u;
                 if (pToWfx(mt, &w, &sz, flags) >= 0 && w) {
-                    out->formattype = FORMAT_WaveFormatEx_mft;
-                    out->cbFormat = sz;
-                    out->pbFormat = w;
-                    return S_OK;
+                    local.formattype = FORMAT_WaveFormatEx_mft;
+                    local.cbFormat = sz;
+                    local.pbFormat = w;
                 }
             }
         }
-    } else if (tt_guid_eq(out->majortype, MFMediaType_Video)) {
+    } else if (tt_guid_eq(local.majortype, MFMediaType_Video)) {
         static constexpr GUID FORMAT_MFVideoFormat_mft = { 0xaed4ab2d, 0x7326, 0x43cb, { 0x94, 0x64, 0xc8, 0x79, 0xca, 0xb9, 0xc4, 0x3d } };
         typedef HRESULT (WINAPI *init_am_t)(IMFMediaType_ *, GUID, DMO_MEDIA_TYPE_ *);
-        if (auto pInitAm = (init_am_t)tt_builtin_lookup("mfplat", "MFInitAMMediaTypeFromMFMediaType")) {
-            HRESULT hr = pInitAm(mt, FORMAT_MFVideoFormat_mft, out);
-            if (hr >= 0) {
-                out->subtype = mf_sub_to_ds_sub(out->subtype);
-                return S_OK;
-            }
-        }
-        out->subtype = mf_sub_to_ds_sub(out->subtype);
+        if (auto pInitAm = (init_am_t)tt_builtin_lookup("mfplat", "MFInitAMMediaTypeFromMFMediaType"))
+            (void)pInitAm(mt, FORMAT_MFVideoFormat_mft, &local);
+        local.subtype = mf_sub_to_ds_sub(local.subtype);
+    }
+    if (!tt_poke_copy(out, &local, sizeof(local))) {
+        if (local.pbFormat) tt_CoTaskMemFree(local.pbFormat);
+        if (local.pUnk) tt::com_release_safe(local.pUnk);
+        return E_POINTER;
     }
     return S_OK;
 }
@@ -4153,16 +4159,17 @@ public:
             else if (tt_guid_eq(mf_sub, MFVideoFormat_RGB555_)) { bpp = 16; comp = 0; }
             else if (tt_guid_eq(mf_sub, MFVideoFormat_RGB8_)) { bpp = 8; comp = 0; extra = 256 * 4; clr_used = 226; }
             else if (tt_guid_eq(mf_sub, MFVideoFormat_YUY2) || tt_guid_eq(mf_sub, MFVideoFormat_UYVY_) || tt_guid_eq(mf_sub, MFVideoFormat_YVYU_)) { bpp = 16; }
-            memset(pmt, 0, sizeof(*pmt));
-            pmt->majortype = MFMediaType_Video;
-            pmt->subtype = ds_sub;
-            pmt->bFixedSizeSamples = TRUE;
-            pmt->lSampleSize = img_sz;
-            pmt->formattype = FORMAT_VideoInfo_mft;
-            pmt->cbFormat = (ULONG)(sizeof(VIDEOINFOHEADER_mft) + extra);
-            BYTE *buf = (BYTE *)co_task_alloc_mft(pmt->cbFormat);
+            DMO_MEDIA_TYPE_ local = {};
+            local.majortype = MFMediaType_Video;
+            local.subtype = ds_sub;
+            local.bFixedSizeSamples = TRUE;
+            local.lSampleSize = img_sz;
+            local.formattype = FORMAT_VideoInfo_mft;
+            const ULONG cb = (ULONG)(sizeof(VIDEOINFOHEADER_mft) + extra);
+            local.cbFormat = cb;
+            BYTE *buf = (BYTE *)co_task_alloc_mft(cb);
             if (!buf) return E_OUTOFMEMORY;
-            memset(buf, 0, pmt->cbFormat);
+            memset(buf, 0, cb);
             VIDEOINFOHEADER_mft vih = {};
             vih.rcSource.right = (int32_t)w; vih.rcSource.bottom = (int32_t)h;
             vih.rcTarget.right = (int32_t)w; vih.rcTarget.bottom = (int32_t)h;
@@ -4181,7 +4188,11 @@ public:
                 DWORD masks[3] = { 0xF800u, 0x07E0u, 0x001Fu };
                 memcpy(buf + sizeof(vih), masks, sizeof(masks));
             }
-            pmt->pbFormat = buf;
+            local.pbFormat = buf;
+            if (!tt_poke_copy(pmt, &local, sizeof(local))) {
+                tt_CoTaskMemFree(buf);
+                return E_POINTER;
+            }
             return S_OK;
         }
         if (t_->is_mp3dec()) {
@@ -4195,7 +4206,8 @@ public:
             DWORD total = (in_ch >= 2) ? 4u : 2u;
             if (type_idx >= total) return (HRESULT)0x80040206;
             if (!pmt) return S_OK;
-            if (!tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
+            DMO_MEDIA_TYPE_ local = {};
+            if (!tt_peek_copy(&local, pmt, sizeof(local)) || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
             WORD ch = (in_ch >= 2 && type_idx < 2) ? 2 : 1;
             WORD bps = (type_idx % 2 == 0) ? 16 : 8;
             WORD ba = (WORD)(ch * (bps / 8));
@@ -4203,12 +4215,16 @@ public:
             BYTE *buf = (BYTE *)co_task_alloc_mft(sizeof(w));
             if (!buf) return E_OUTOFMEMORY;
             memcpy(buf, &w, sizeof(w));
-            pmt->majortype = MFMediaType_Audio;
-            pmt->subtype = MFAudioFormat_PCM;
-            pmt->formattype = FORMAT_WaveFormatEx_mft;
-            pmt->pUnk = nullptr;
-            pmt->cbFormat = sizeof(w);
-            pmt->pbFormat = buf;
+            local.majortype = MFMediaType_Audio;
+            local.subtype = MFAudioFormat_PCM;
+            local.formattype = FORMAT_WaveFormatEx_mft;
+            local.pUnk = nullptr;
+            local.cbFormat = sizeof(w);
+            local.pbFormat = buf;
+            if (!tt_poke_copy(pmt, &local, sizeof(local))) {
+                tt_CoTaskMemFree(buf);
+                return E_POINTER;
+            }
             return S_OK;
         }
         if (t_->is_wmadec()) {
@@ -4222,19 +4238,23 @@ public:
         IMFMediaType_ *mt = nullptr;
         HRESULT hr = t_->GetOutputAvailableType(0, type_idx, &mt);
         if (hr < 0) return hr == MF_E_NO_MORE_TYPES ? (HRESULT)0x80040206 : (hr == MF_E_TRANSFORM_TYPE_NOT_SET ? (HRESULT)0x80040203 : hr);
-        BOOL saved_fixed = 0, saved_temp = 0;
-        ULONG saved_size = 0;
-        bool preserve = t_->is_mp3dec() && pmt && tt_mem_writable(pmt, sizeof(*pmt));
-        if (preserve) {
-            saved_fixed = pmt->bFixedSizeSamples;
-            saved_temp = pmt->bTemporalCompression;
-            saved_size = pmt->lSampleSize;
-        }
-        hr = mf_to_dmo_mt(mt, pmt);
-        if (hr >= 0 && preserve) {
-            pmt->bFixedSizeSamples = saved_fixed;
-            pmt->bTemporalCompression = saved_temp;
-            pmt->lSampleSize = saved_size;
+        if (pmt) {
+            DMO_MEDIA_TYPE_ local = {}, prev = {};
+            if (!tt_mem_writable(pmt, sizeof(*pmt))) { mt->Release(); return E_POINTER; }
+            bool preserve = t_->is_mp3dec() && tt_peek_copy(&prev, pmt, sizeof(prev));
+            hr = mf_to_dmo_mt(mt, &local);
+            if (hr >= 0) {
+                if (preserve) {
+                    local.bFixedSizeSamples = prev.bFixedSizeSamples;
+                    local.bTemporalCompression = prev.bTemporalCompression;
+                    local.lSampleSize = prev.lSampleSize;
+                }
+                if (!tt_poke_copy(pmt, &local, sizeof(local))) {
+                    if (local.pbFormat) tt_CoTaskMemFree(local.pbFormat);
+                    if (local.pUnk) tt::com_release_safe(local.pUnk);
+                    hr = E_POINTER;
+                }
+            }
         }
         mt->Release();
         return hr;
@@ -5309,12 +5329,13 @@ public:
             GUID iid_cf = IID_IClassFactory;
             if (tt_probe_com_iface(factory->p, 3, true)) { tt::AppCall app; hr = factory->p->QueryInterface(iid_cf, (void **)&cf); }
             else hr = E_NOINTERFACE;
+            if (hr >= 0 && cf) refs.hold(cf, [](void *p) { tt::com_release_safe(static_cast<IClassFactory_mft *>(p)); });
             refs.undo(factory);
             if (hr >= 0 && cf) {
-                refs.hold(cf, [](void *p) { tt::com_release_safe(static_cast<IClassFactory_mft *>(p)); });
                 GUID iid_mft = IID_IMFTransform;
                 if (tt_probe_com_iface(cf, 4, true)) { tt::AppCall app; hr = cf->CreateInstance(nullptr, iid_mft, (void **)&created); }
                 else hr = E_INVALIDARG;
+                if (hr >= 0 && created) refs.hold(created, [](void *p) { tt::com_release_safe(static_cast<IMFTransform_ *>(p)); });
                 refs.undo(cf);
             } else if (hr >= 0) {
                 hr = E_NOINTERFACE;
@@ -5322,11 +5343,13 @@ public:
         } else {
             hr = tt_com_create(clsid, IID_IMFTransform, (void **)&created);
             if (hr < 0) hr = tt_co_create_inproc(clsid, IID_IMFTransform, (void **)&created);   /* an application's MFT registered in the registry */
+            if (hr >= 0 && created) refs.hold(created, [](void *p) { tt::com_release_safe(static_cast<IMFTransform_ *>(p)); });
         }
         if (hr < 0 || !created) return hr < 0 ? hr : E_FAIL;
-        if (!tt_probe_com_iface(created, 3, true)) { tt::com_release_safe(created); return E_INVALIDARG; }
+        if (!tt_probe_com_iface(created, 3, true)) return E_INVALIDARG;
         MftBox *nb = new (std::nothrow) MftBox(created);
-        if (!nb) { tt::com_release_safe(created); return E_OUTOFMEMORY; }
+        if (!nb) return E_OUTOFMEMORY;
+        refs.give(created);
         MftBox *use = nullptr, *discard = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -5901,9 +5924,11 @@ static WINAPI HRESULT tt_MFTUnregisterLocalByCLSID(GUID clsid)
 
 static WINAPI HRESULT tt_MFCreateTransformActivate(IMFActivate_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = new (std::nothrow) MftActivate;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    IMFActivate_ *act = new (std::nothrow) MftActivate;
+    if (!act) return E_OUTOFMEMORY;
+    if (!tt_poke_copy(out, &act, sizeof(act))) { act->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 TT_EXPORTS("mfplat", mfplat_mft,

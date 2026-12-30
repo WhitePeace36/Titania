@@ -429,7 +429,7 @@ bool peek_pe_nt_at(const void *base, uintptr_t *nt_addr_out, IMAGE_FILE_HEADER *
     if (!tt::checked_add<uintptr_t>((uintptr_t)base, 0x3Cu, &lf_addr)) return false;
     if (!tt_peek_copy(&mz, base, sizeof mz) || mz != 0x5A4Du) return false;
     if (!tt_peek_copy(&lfanew, (const void *)lf_addr, sizeof lfanew)) return false;
-    if (lfanew < 0x40 || lfanew > 0x1000000) return false;
+    if (lfanew < 0x40) return false;
     uintptr_t nt_addr = 0, fh_addr = 0, opt_addr = 0;
     if (!tt::checked_add<uintptr_t>((uintptr_t)base, (uintptr_t)(uint32_t)lfanew, &nt_addr)) return false;
     if (!tt::checked_add<uintptr_t>(nt_addr, 4u, &fh_addr) || !tt::checked_add<uintptr_t>(nt_addr, 24u, &opt_addr)) return false;
@@ -1012,7 +1012,7 @@ static WINAPI BOOL tt_SymGetSearchPathW(HANDLE process, WCHAR *out, DWORD n)
 }
 static WINAPI BOOL tt_SymGetSearchPath(HANDLE process, char *out, DWORD n)
 {
-    if (!n || n >= 0x40000000u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::basic_string<WCHAR> snap;
     {
         tt::ScopedLock l(sym_lock);
@@ -1024,11 +1024,12 @@ static WINAPI BOOL tt_SymGetSearchPath(HANDLE process, char *out, DWORD n)
     tt::A8 a(snap.c_str(), -1, tt_file_cp());
     const char *s = a.c_str();
     size_t slen = s ? strlen(s) : 0;
-    size_t wbytes = (slen + 1 > n) ? 1u : (slen + 1);
-    if (!tt_mem_writable(out, wbytes)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    if (slen + 1 > n) out[0] = 0;
-    else if (s) memcpy(out, s, slen + 1);
-    else out[0] = 0;
+    if (slen + 1 > n || !s) {
+        if (!tt_poke_zero(out, 1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    } else if (!tt_poke_copy(out, s, slen + 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_SymRefreshModuleList(HANDLE process)
@@ -1093,6 +1094,7 @@ static bool image_file_layout(const std::basic_string<WCHAR> &search, const WCHA
         if (tt_get_last_error() == ERROR_FILE_NOT_FOUND_) tt_set_last_error(18 /* ERROR_NO_MORE_FILES */);
         return false;
     }
+    tt::Ref h_ref = tt::handle(h, TT_OBJ_FILE);
     if (resolved_path) {
         char *u = tt_w2u(hit.c_str(), -1);
         if (u) { *resolved_path = u; free(u); }
@@ -1100,7 +1102,7 @@ static bool image_file_layout(const std::basic_string<WCHAR> &search, const WCHA
     std::vector<uint8_t> hdr(4096);
     DWORD got = 0;
     bool ok = api<rf_t>("kernel32", "ReadFile")(h, hdr.data(), (DWORD)hdr.size(), &got, nullptr);
-    tt_handle_close(h);
+    if (h_ref) tt_handle_close_if(h, h_ref.get());
     tt_pe_view pe{};
     if (!ok || !tt_pe_parse(hdr.data(), got, &pe, false)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return false; }
     *base = pe.image_base;
@@ -3689,9 +3691,8 @@ bool write_guest_str_a(char *dst, size_t cap, const std::string &src)
     const char *s = a.c_str();
     if (!s) return false;
     size_t n = strlen(s);
-    if (n + 1 > cap || !tt_mem_writable(dst, n + 1)) return false;
-    memcpy(dst, s, n + 1);
-    return true;
+    if (n + 1 > cap) return false;
+    return tt_poke_copy(dst, s, n + 1);
 }
 
 bool write_guest_str_w(WCHAR *dst, size_t cap, const std::string &src)
@@ -3700,10 +3701,13 @@ bool write_guest_str_w(WCHAR *dst, size_t cap, const std::string &src)
     int need = tt_utf8_to_utf16(src.c_str(), -1, nullptr, 0);
     if (need <= 0 || (size_t)need > cap) return false;
     size_t bytes = 0;
-    if (__builtin_mul_overflow((size_t)need, sizeof(WCHAR), &bytes) || !tt_mem_writable(dst, bytes))
+    if (__builtin_mul_overflow((size_t)need, sizeof(WCHAR), &bytes))
         return false;
-    tt_utf8_to_utf16(src.c_str(), -1, dst, need);
-    return true;
+    std::vector<WCHAR> tmp;
+    if (!tt::try_vec_grow(tmp, (size_t)need)) return false;
+    tmp.resize((size_t)need);
+    tt_utf8_to_utf16(src.c_str(), -1, tmp.data(), need);
+    return tt_poke_copy(dst, tmp.data(), bytes);
 }
 
 /* Read MSF 7.00 PDB Stream 1 signature (timestamp), age, and 16-byte GUID */
@@ -3932,6 +3936,7 @@ bool read_pe_sig_info(const char *unix_path, DWORD *out_ts, DWORD *out_imgsz,
 struct find_file_state {
     std::string fn, sp, base, dir, cand, sf, full_utf8;
     std::vector<std::string> tried;
+    std::vector<WCHAR> wtmp, found_w;
 };
 
 template <class C>
@@ -3953,77 +3958,64 @@ HANDLE find_file_in_path_open(find_file_state &st,
     bool fatal_err = false;
     auto try_open = [&](const std::string &cand) -> HANDLE {
         if (cand.empty()) return NULL;
-        WCHAR wtmp[260] = {};
         DWORD r = 0;
         {
             tt::U16 wcand(cand.c_str());
-            r = gfpn ? gfpn(wcand.c_str(), 260, wtmp, nullptr) : 0;
+            if (!wcand.c_str()) return NULL;
+            if (gfpn) {
+                size_t cap = std::max<size_t>(260u, st.wtmp.size());
+                if (!tt::try_vec_grow(st.wtmp, cap)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); fatal_err = true; return NULL; }
+                st.wtmp.assign(cap, 0);
+                r = gfpn(wcand.c_str(), (DWORD)st.wtmp.size(), st.wtmp.data(), nullptr);
+                if (r >= st.wtmp.size()) {
+                    size_t need = (size_t)r + 1u;
+                    if (!tt::try_vec_grow(st.wtmp, need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); fatal_err = true; return NULL; }
+                    st.wtmp.assign(need, 0);
+                    r = gfpn(wcand.c_str(), (DWORD)st.wtmp.size(), st.wtmp.data(), nullptr);
+                    if (r >= st.wtmp.size()) r = 0;
+                }
+            }
         }
-        if (r >= 260) return NULL;
         st.full_utf8.clear();
         if (r) {
-            char *u = tt_w2u(wtmp, -1);
+            char *u = tt_w2u(st.wtmp.data(), -1);
             if (!u) return NULL;
             st.full_utf8.assign(u);
             free(u);
         } else {
-            if (cand.size() >= 260) return NULL;
+            int need = tt_utf8_to_utf16(cand.c_str(), -1, nullptr, 0);
+            if (need <= 0) return NULL;
+            if (!tt::try_vec_grow(st.wtmp, (size_t)need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); fatal_err = true; return NULL; }
+            st.wtmp.resize((size_t)need);
+            tt_utf8_to_utf16(cand.c_str(), -1, st.wtmp.data(), need);
             st.full_utf8 = cand;
-            tt_utf8_to_utf16(cand.c_str(), -1, wtmp, 260);
-        }
-        if constexpr (sizeof(C) == 1) {
-            tt::UA a(st.full_utf8.c_str(), tt_file_cp());
-            if (!a.c_str() || strlen(a.c_str()) >= 260) return NULL;
         }
         for (const std::string &prev : st.tried)
             if (!strcasecmp(prev.c_str(), st.full_utf8.c_str())) return NULL;
 
-        HANDLE h = cf(wtmp, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr,
+        HANDLE h = cf(st.wtmp.data(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr,
                       3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, NULL);
         if (h == (HANDLE)(LONG_PTR)-1) return NULL;
         tt::Ref hold = tt::handle(h, TT_OBJ_FILE);
         st.tried.push_back(st.full_utf8);
 
         if (cb) {
-            tt_retire_obj_node *node = hold ? tt_retire_obj_alloc(hold.get(), h) : nullptr;
-            if (hold && !node) {
-                tt_handle_close_if(h, hold.get());
-                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                fatal_err = true;
-                return NULL;
-            }
-            if (node) hold.release(); /* owned by node/close_h across guest AppCall */
-            tt::UnwindUndo close_h(node, [](void *p) {
-                auto *n = (tt_retire_obj_node *)p;
-                if (!n) return;
-                if (tt_unwind_ending || tt_nosuspend) {
-                    tt_retire_obj_at_end(n);
-                    return;
-                }
-                HANDLE nh = n->h;
-                tt_object *no = n->obj;
-                tt_retire_obj_free(n);
-                if (nh) tt_handle_close_if(nh, no);
-                if (no) tt_object_release(no);
-            }, /*at_end=*/false);
+            tt_retire_obj_drain();
+            tt::ObjRetireGuard close_h(hold.get(), h);
             DbgGuestBuf gbuf;
             BOOL accepted = FALSE;
             if constexpr (sizeof(C) == 1) {
                 const char *gp = nullptr;
                 {
                     tt::UA a(st.full_utf8.c_str(), tt_file_cp());
-                    gp = gbuf.copy_a(a.c_str());
+                    gp = a.c_str() ? gbuf.copy_a(a.c_str()) : nullptr;
                 }
                 if (gp) { tt::AppCall ac; accepted = cb(h, gp, caller_data); }
             } else {
-                const WCHAR *gp = gbuf.copy_w(wtmp);
+                const WCHAR *gp = gbuf.copy_w(st.wtmp.data());
                 if (gp) { tt::AppCall ac; accepted = cb(h, gp, caller_data); }
             }
-            close_h.end();
-            if (node) {
-                hold = tt::Ref(node->obj);
-                tt_retire_obj_free(node);
-            }
+            close_h.disarm();
             if (!accepted) {
                 if (hold) tt_handle_close_if(h, hold.get());
                 return NULL;
@@ -4070,14 +4062,29 @@ HANDLE find_file_in_path_open(find_file_state &st,
         if (fatal_err) return NULL;
     }
     if (sp && !st.base.empty()) {
-        WCHAR found[260] = {};
         DWORD sr = 0;
         {
             tt::U16 wbase(st.base.c_str());
-            sr = sp(nullptr, wbase.c_str(), nullptr, 260, found, nullptr);
+            if (wbase.c_str()) {
+                size_t cap = std::max<size_t>(260u, st.found_w.size());
+                if (tt::try_vec_grow(st.found_w, cap)) {
+                    st.found_w.assign(cap, 0);
+                    sr = sp(nullptr, wbase.c_str(), nullptr, (DWORD)st.found_w.size(), st.found_w.data(), nullptr);
+                    if (sr >= st.found_w.size()) {
+                        size_t need = (size_t)sr + 1u;
+                        if (tt::try_vec_grow(st.found_w, need)) {
+                            st.found_w.assign(need, 0);
+                            sr = sp(nullptr, wbase.c_str(), nullptr, (DWORD)st.found_w.size(), st.found_w.data(), nullptr);
+                            if (sr >= st.found_w.size()) sr = 0;
+                        } else {
+                            sr = 0;
+                        }
+                    }
+                }
+            }
         }
         if (sr) {
-            char *u = tt_w2u(found, -1);
+            char *u = tt_w2u(st.found_w.data(), -1);
             if (u) {
                 st.sf.assign(u);
                 free(u);
@@ -7083,18 +7090,19 @@ void read_stack_remote(HANDLE p, thread_dump &t, ULONG64 sp, ULONG64 base)
         thread_dump t = {}; t.id = tt_win_id(e.tid); t.teb = e.teb;
         HANDLE h = api<ot_t>("kernel32", "OpenThread")(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, tt_win_id(e.tid));
         if (!h) continue;
+        tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
         alignas(16) CONTEXT c = {};
         c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;   /* CONTEXT_ALL */
         bool susp = api<sr_t>("kernel32", "SuspendThread")(h) != (DWORD)-1;
         bool got = susp && tt_nt_get_context_thread_internal(h, &c) == 0;
         if (susp) api<sr_t>("kernel32", "ResumeThread")(h);
-        if (tt::Ref o = tt::handle(h, TT_OBJ_THREAD); got && names && o && tt_thread_obj_remote(o.get())) {
+        if (got && names && o && tt_thread_obj_remote(o.get())) {
             std::string s;
             names = !tt_rthread_value(o.get(), false, TT_RT_NAME, s);
             t.name.resize(s.size() / 2);
             memcpy(t.name.data(), s.data(), t.name.size() * 2);
         }
-        tt_handle_close(h);
+        if (o) tt_handle_close_if(h, o.get());
         if (!got) continue;
         t.ctx = c;
         ULONG_PTR stack_base = 0;
@@ -7352,9 +7360,10 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         THREADENTRY32_ te = { sizeof te };
         std::vector<DWORD> ids;
         if (snap != INVALID_HANDLE_VALUE) {
+            tt::Ref snap_ref = tt::handle(snap, TT_OBJ_CUSTOM);
             for (BOOL ok = api<t32_t>("kernel32", "Thread32First")(snap, &te); ok; ok = api<t32_t>("kernel32", "Thread32Next")(snap, &te))
                 if (te.th32OwnerProcessID == tt_win_id(getpid())) ids.push_back(te.th32ThreadID);
-            tt_handle_close(snap);
+            if (snap_ref) tt_handle_close_if(snap, snap_ref.get());
         }
         if (std::find(ids.begin(), ids.end(), self_tid) == ids.end()) ids.push_back(self_tid);
         typedef HANDLE (WINAPI *ot_t)(DWORD, BOOL, DWORD);
@@ -7365,6 +7374,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             struct TBI { LONG ExitStatus; void *TebBaseAddress; ULONG_PTR p, tid, aff; LONG pr, bpr; } tbi = {};
             HANDLE h = api<ot_t>("kernel32", "OpenThread")(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, id);
             if (!h) continue;
+            tt::Ref h_ref = tt::handle(h, TT_OBJ_THREAD);
             tt_nt_query_info_thread_internal(h, 0, &tbi, sizeof tbi, nullptr);
             t.teb = (ULONG64)(uintptr_t)tbi.TebBaseAddress;
             {
@@ -7396,14 +7406,14 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
                 CONTEXT &c = md_box->tmp_ctx;
                 memset(&c, 0, sizeof c);
                 c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;          /* CONTEXT_ALL */
-                if (api<sr_t>("kernel32", "SuspendThread")(h) == (DWORD)-1) { tt_handle_close(h); continue; }
+                if (api<sr_t>("kernel32", "SuspendThread")(h) == (DWORD)-1) { if (h_ref) tt_handle_close_if(h, h_ref.get()); continue; }
                 bool got = tt_nt_get_context_thread_internal(h, &c) == 0;
                 t.ctx = c;
                 if (got) stack_base = read_stack_base(tbi.TebBaseAddress);
                 api<sr_t>("kernel32", "ResumeThread")(h);
-                if (!got) { tt_handle_close(h); continue; }
+                if (!got) { if (h_ref) tt_handle_close_if(h, h_ref.get()); continue; }
             }
-            tt_handle_close(h);
+            if (h_ref) tt_handle_close_if(h, h_ref.get());
 #ifdef __x86_64__
             read_stack(t, t.ctx.Rsp, stack_base);
 #else
@@ -9287,9 +9297,10 @@ static bool symsrv_write_cab(const std::string &src_win, const std::string &dst_
 
     HANDLE hsrc = cf(wsrc.c_str(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (hsrc == INVALID_HANDLE_VALUE) return false;
+    tt::Ref hsrc_ref = tt::handle(hsrc, TT_OBJ_FILE);
     LONGLONG fsz = 0;
     if (!gs(hsrc, &fsz) || fsz < 0 || (uint64_t)fsz > 0x7FFFFFFFull) {
-        tt_handle_close(hsrc);
+        if (hsrc_ref) tt_handle_close_if(hsrc, hsrc_ref.get());
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return false;
     }
@@ -9297,11 +9308,12 @@ static bool symsrv_write_cab(const std::string &src_win, const std::string &dst_
                      overwrite ? 2u /* CREATE_ALWAYS */ : 1u /* CREATE_NEW */, 0x80 /* NORMAL */, nullptr);
     if (hdst == INVALID_HANDLE_VALUE) {
         DWORD err = tt_get_last_error();
-        tt_handle_close(hsrc);
+        if (hsrc_ref) tt_handle_close_if(hsrc, hsrc_ref.get());
         if (pass_if_exists && err == 80 /* ERROR_FILE_EXISTS */) { tt_set_last_error(0); return true; }
         tt_set_last_error(err);
         return false;
     }
+    tt::Ref hdst_ref = tt::handle(hdst, TT_OBJ_FILE);
 
     auto write_all = [&](const void *buf, DWORD len) -> bool {
         const BYTE *p = (const BYTE *)buf;
@@ -9378,7 +9390,7 @@ static bool symsrv_write_cab(const std::string &src_win, const std::string &dst_
         total_cab_sz += 8u + comp_len;
         ccf_data++;
     }
-    tt_handle_close(hsrc);
+    if (hsrc_ref) tt_handle_close_if(hsrc, hsrc_ref.get());
 
     if (ok) {
         /* Fill CFHEADER (36), CFFOLDER (8), CFFILE (16 + name + 1) */
@@ -9403,7 +9415,7 @@ static bool symsrv_write_cab(const std::string &src_win, const std::string &dst_
 
         ok = sp(hdst, 0, nullptr, 0 /* FILE_BEGIN */) && write_all(hdr.data(), (DWORD)hdr.size());
     }
-    tt_handle_close(hdst);
+    if (hdst_ref) tt_handle_close_if(hdst, hdst_ref.get());
     if (!ok) {
         if (df) df(wdst.c_str());
         tt_set_last_error(29u /* ERROR_WRITE_FAULT */);
@@ -9603,11 +9615,12 @@ static bool symsrv_store_file(const std::string &srv, const std::string &file, D
             if ((flags & PASS_IF_EXISTS) && tt_get_last_error() == 80) { out = dest; tt_set_last_error(0); return true; }
             return false;
         }
+        tt::Ref h_ref = tt::handle(h, TT_OBJ_FILE);
         tt::UA ap(file.c_str(), tt_file_cp());
         const char *ptr_txt = ap.c_str() ? ap.c_str() : file.c_str();
         DWORD len = (DWORD)strlen(ptr_txt), wr = 0;
         BOOL ok = wf(h, ptr_txt, len, &wr, nullptr) && wr == len;
-        tt_handle_close(h);
+        if (h_ref) tt_handle_close_if(h, h_ref.get());
         if (!ok) return false;
         out = std::move(dest);
         tt_set_last_error(0);

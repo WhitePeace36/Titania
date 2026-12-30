@@ -2841,15 +2841,19 @@ static WINAPI LPWSTR tt_NetpAllocWStrFromWStr(LPCWSTR in_wstr)
 
 static WINAPI LPWSTR tt_NetpAllocTStrFromString(const LSA_UNICODE_STRING_ *us)
 {
-    if (!us || !tt_mem_readable(us, sizeof(LSA_UNICODE_STRING_))) return nullptr;
-    size_t nchars = us->Length / sizeof(WCHAR);
-    if (nchars > 32768) return nullptr;
-    if (nchars > 0 && (!us->Buffer || !tt_mem_readable(us->Buffer, nchars * sizeof(WCHAR))))
+    LSA_UNICODE_STRING_ snap{};
+    if (!us || !tt_peek_copy(&snap, us, sizeof(snap))) return nullptr;
+    size_t nchars = snap.Length / sizeof(WCHAR);
+    size_t src_bytes = nchars * sizeof(WCHAR);
+    if (nchars > 0 && (!snap.Buffer || !tt_mem_readable(snap.Buffer, src_bytes)))
         return nullptr;
     size_t bytes = (nchars + 1) * sizeof(WCHAR);
     LPVOID p = nullptr;
     if (buf_alloc((DWORD)bytes, &p) != NERR_Success_) return nullptr;
-    if (nchars > 0) memcpy(p, us->Buffer, nchars * sizeof(WCHAR));
+    if (nchars > 0 && !tt_peek_copy(p, snap.Buffer, src_bytes)) {
+        buf_free(p);
+        return nullptr;
+    }
     static_cast<WCHAR *>(p)[nchars] = 0;
     return static_cast<LPWSTR>(p);
 }
