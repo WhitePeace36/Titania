@@ -3296,40 +3296,46 @@ class OpcDigitalSignatureManagerObj final : public tt::Com<OpcDigitalSignatureMa
     HRESULT find_origin_uri(IOpcPartUri **out)
     {
         *out = nullptr;
-        IOpcRelationshipSet *rels = nullptr;
-        HRESULT hr;
-        { tt::AppCall app; hr = pkg_->GetRelationshipSet(&rels); }
-        if (hr < 0 || !rels) return hr;
-        tt::CallRefs refs;
-        hold_safe(refs, rels);
-        if (!tt_probe_com_slots(rels, { 8 })) return E_FAIL;
-        WCHAR *g_origin_rel = stage_lit(refs, kSigOriginRelType);
-        if (!g_origin_rel) return E_OUTOFMEMORY;
-        IOpcRelationshipEnumerator *en = nullptr;
-        { tt::AppCall app; hr = rels->GetEnumeratorForType(g_origin_rel, &en); }
-        if (hr < 0 || !en) return hr;
-        hold_safe(refs, en);
-        if (!tt_probe_com_slots(en, { 3, 5 })) return E_FAIL;
-        BOOL has = FALSE;
-        { tt::AppCall app; hr = en->MoveNext(&has); }
-        if (hr < 0 || !has) return S_FALSE;
-        IOpcRelationship *rel = nullptr;
-        { tt::AppCall app; hr = en->GetCurrent(&rel); }
-        if (hr < 0 || !rel) return hr;
-        hold_safe(refs, rel);
-        if (!tt_probe_com_slots(rel, { 5, 6 })) return E_FAIL;
-        IOpcUri *src = nullptr;
-        IUri *tgt = nullptr;
-        { tt::AppCall app; hr = rel->GetSourceUri(&src); }
-        hold_safe(refs, src);
-        if (hr >= 0) { tt::AppCall app; hr = rel->GetTargetUri(&tgt); }
-        hold_safe(refs, tgt);
-        if (hr < 0 || !src || !tgt) return hr < 0 ? hr : E_FAIL;
-        if (!tt_probe_com_slots(src, { 30 })) return E_FAIL;
+        tt::CallRefs out_ref;
         IOpcPartUri *combined = nullptr;
-        { tt::AppCall app; hr = src->CombinePartUri(tgt, &combined); }
-        if (hr >= 0 && combined) { *out = combined; return S_OK; }
-        return hr;
+        HRESULT hr;
+        {
+            IOpcRelationshipSet *rels = nullptr;
+            { tt::AppCall app; hr = pkg_->GetRelationshipSet(&rels); }
+            if (hr < 0 || !rels) return hr;
+            tt::CallRefs refs;
+            hold_safe(refs, rels);
+            if (!tt_probe_com_slots(rels, { 8 })) return E_FAIL;
+            WCHAR *g_origin_rel = stage_lit(refs, kSigOriginRelType);
+            if (!g_origin_rel) return E_OUTOFMEMORY;
+            IOpcRelationshipEnumerator *en = nullptr;
+            { tt::AppCall app; hr = rels->GetEnumeratorForType(g_origin_rel, &en); }
+            if (hr < 0 || !en) return hr;
+            hold_safe(refs, en);
+            if (!tt_probe_com_slots(en, { 3, 5 })) return E_FAIL;
+            BOOL has = FALSE;
+            { tt::AppCall app; hr = en->MoveNext(&has); }
+            if (hr < 0 || !has) return S_FALSE;
+            IOpcRelationship *rel = nullptr;
+            { tt::AppCall app; hr = en->GetCurrent(&rel); }
+            if (hr < 0 || !rel) return hr;
+            hold_safe(refs, rel);
+            if (!tt_probe_com_slots(rel, { 5, 6 })) return E_FAIL;
+            IOpcUri *src = nullptr;
+            IUri *tgt = nullptr;
+            { tt::AppCall app; hr = rel->GetSourceUri(&src); }
+            hold_safe(refs, src);
+            if (hr >= 0) { tt::AppCall app; hr = rel->GetTargetUri(&tgt); }
+            hold_safe(refs, tgt);
+            if (hr < 0 || !src || !tgt) return hr < 0 ? hr : E_FAIL;
+            if (!tt_probe_com_slots(src, { 30 })) return E_FAIL;
+            { tt::AppCall app; hr = src->CombinePartUri(tgt, &combined); }
+            if (hr < 0 || !combined) return hr;
+            hold_safe(out_ref, combined);
+        }
+        out_ref.give(combined);
+        *out = combined;
+        return S_OK;
     }
 
     static HRESULT read_part_xml(IOpcPart *part, std::string &xml_out)

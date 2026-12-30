@@ -4111,18 +4111,19 @@ HRESULT WINAPI AsfStreamSink::ProcessSample(IMFSample_ *sample)
 
 WINAPI __attribute__((noinline)) HRESULT create_asf_sink(IMFByteStream_ *bs, bool streaming, AsfSink **out)
 {
-    *out = nullptr;
+    AsfSink *zero = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &zero, sizeof(zero))) return E_POINTER;
     if (!bs || !tt_probe_com_iface(bs, 17, true)) return E_INVALIDARG;
     QWORD base = 0;
     HRESULT ghr;
     { tt::AppCall app; ghr = bs->GetCurrentPosition(&base); }
     if (ghr < 0) base = 0;
-    { tt::AppCall app; bs->AddRef(); }
+    if (!tt::com_addref_safe(bs)) return E_INVALIDARG;
     AsfSink *s = new (std::nothrow) AsfSink(bs, base, streaming);
     if (!s) { tt::com_release_safe(bs); return E_OUTOFMEMORY; }
     if (!s->init_ok()) { s->Release(); return E_OUTOFMEMORY; }
     if (streaming) s->mark_broadcast();
-    *out = s;
+    if (!tt_probe_poke_copy(out, &s, sizeof(s))) { s->Shutdown(); s->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -4202,7 +4203,8 @@ public:
             if (!copy) { sink->Shutdown(); sink->Release(); return E_OUTOFMEMORY; }
             sink->content_info()->set_profile_owned(copy);
         }
-        *out = static_cast<IMFMediaSink_ *>(sink);
+        tt::IUnknown *res = static_cast<IMFMediaSink_ *>(sink);
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { sink->Shutdown(); sink->Release(); return E_POINTER; }
         return S_OK;
     }
 };

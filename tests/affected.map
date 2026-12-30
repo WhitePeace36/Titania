@@ -24999,3 +24999,16 @@ src/user32.cpp                        ^test_aion2_vm_prf1_1440\b
 src/com_server.h                      ^test_aion2_vm_prf1_1440\b
 src/com_runtime.cpp                   ^test_aion2_vm_prf1_1440\b
 tests/test_aion2_vm_prf1_1440.c       ^test_aion2_vm_prf1_1440\b
+src/shell_ext.cpp                      ^test_h53_p0_dlk1_com1_1440\b
+src/mfformat.cpp                       ^test_h53_p0_dlk1_com1_1440\b
+src/mfwriter.cpp                       ^test_h53_p0_dlk1_com1_1440\b
+src/urlmon.cpp                         ^test_h53_p0_dlk1_com1_1440\b
+src/winrt_classes_ext.cpp              ^test_h53_p0_dlk1_com1_1440\b
+src/mf_ext_asf.cpp                     ^test_h53_p0_dlk1_com1_1440\b
+src/p4_satellites.cpp                  ^test_h53_p0_dlk1_com1_1440\b
+src/util/call_refs.h                   ^test_h53_p0_dlk1_com1_1440\b
+src/util/completing.h                  ^test_h53_p0_dlk1_com1_1440\b
+src/quartz.cpp                         ^test_h53_p0_dlk1_com1_1440\b
+src/opcservices.cpp                    ^test_h53_p0_dlk1_com1_1440\b
+src/mmio.cpp                           ^test_h53_p0_dlk1_com1_1440\b
+tests/test_h53_p0_dlk1_com1_1440.c     ^test_h53_p0_dlk1_com1_1440\b

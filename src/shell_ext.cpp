@@ -8060,14 +8060,41 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
     std::vector<UnitNode *> undo_;
     std::vector<UnitNode *> redo_;
     std::vector<ParentNode *> open_;
+    ThreadUndoManager *next_retired = nullptr;
 
     ~ThreadUndoManager()
     {
-        for (auto *n : open_) if (n) n->release();
-        for (auto *n : undo_) if (n) n->release();
-        for (auto *n : redo_) if (n) n->release();
         pthread_mutex_destroy(&mu_);
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ThreadUndoManager *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->open_.empty() || !self->undo_.empty() || !self->redo_.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->open_.empty()) {
+                auto *n = self->open_.back();
+                self->open_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            while (!self->undo_.empty()) {
+                auto *n = self->undo_.back();
+                self->undo_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            while (!self->redo_.empty()) {
+                auto *n = self->redo_.back();
+                self->redo_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(ThreadUndoManager *self) { destroy(self); }
     static void release_nodes(std::vector<UnitNode *> &v)
     {
         for (auto *&n : v) { auto *p = n; n = nullptr; if (p) p->release(); }
@@ -8085,7 +8112,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) destroy_ms(this); return (ULONG)r; }
     HRESULT WINAPI Open(IOleParentUndoUnit_se_ *pPUU) override
     {
         if (!pPUU || !tt_probe_com_slots(pPUU, { 1, 2, 7, 8, 9, 11 }, false)) return E_INVALIDARG;
@@ -9174,11 +9201,48 @@ static WINAPI HRESULT tt_SHELL32_SHCreateLocalServer(const GUID *clsid, DWORD, c
 }
 static pthread_key_t g_undo_tls_key;
 static pthread_once_t g_undo_tls_once = PTHREAD_ONCE_INIT;
-static void undo_tls_dtor(void *p) { if (p) static_cast<shell_ext_com::ThreadUndoManager *>(p)->Release(); }
+static shell_ext_com::ThreadUndoManager *g_retired_undo_mgrs = nullptr;
+
+static void shell_drain_retired_undo_list(shell_ext_com::ThreadUndoManager *list)
+{
+    auto *cur = list;
+    while (cur) {
+        auto *next = cur->next_retired;
+        cur->next_retired = nullptr;
+        tt::UnwindUndo next_u(next, [](void *p) {
+            if (p && !tt_unwind_ending)
+                shell_drain_retired_undo_list(static_cast<shell_ext_com::ThreadUndoManager *>(p));
+        });
+        cur->Release();
+        next_u.end();
+        cur = next;
+    }
+}
+
+/* Drains ThreadUndoManagers retired by pthread_key dtors only on safe TEB-bearing shell_ext entry points. */
+static void shell_drain_retired_undo_mgrs(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_undo_mgrs, __ATOMIC_ACQUIRE), 1))
+        return;
+    if (tt_unwind_ending || tt_nosuspend || !tt_thread_has_teb())
+        return;
+    auto *list = __atomic_exchange_n(&g_retired_undo_mgrs, (shell_ext_com::ThreadUndoManager *)nullptr, __ATOMIC_ACQ_REL);
+    if (list) shell_drain_retired_undo_list(list);
+}
+
+static void undo_tls_dtor(void *p)
+{
+    if (!p) return;
+    auto *um = static_cast<shell_ext_com::ThreadUndoManager *>(p);
+    auto *head = __atomic_load_n(&g_retired_undo_mgrs, __ATOMIC_RELAXED);
+    do { um->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_undo_mgrs, &head, um, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
 static void undo_tls_init(void) { pthread_key_create(&g_undo_tls_key, undo_tls_dtor); }
 
 static WINAPI HRESULT tt_SHELL32_SHGetThreadUndoManager(void **ppv, BOOL fCreate)
 {
+    shell_drain_retired_undo_mgrs();
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     pthread_once(&g_undo_tls_once, undo_tls_init);
@@ -9210,7 +9274,7 @@ static WINAPI HRESULT tt_SHELL32_SHUICommandFromGUID(const GUID *guid, const GUI
     cmd->Release();
     return hr;
 }
-static WINAPI void tt_SHELL32_SuspendUndo(BOOL) {}
+static WINAPI void tt_SHELL32_SuspendUndo(BOOL) { shell_drain_retired_undo_mgrs(); }
 static WINAPI HRESULT tt_StateRepoNewMenuCache_EnsureCacheAsync(void) { return S_OK; }
 static WINAPI HRESULT tt_StateRepoNewMenuCache_RebuildCacheAsync(void) { return S_OK; }
 

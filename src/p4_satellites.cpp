@@ -41,6 +41,7 @@
 #include "wmi_internal.h"
 #include "util/sized_read.h"
 #include "util/call_refs.h"
+#include "util/box_vec.h"
 #include "util/unwind_undo.h"
 #include <ctype.h>
 #include <errno.h>
@@ -992,7 +993,21 @@ struct MimeSubStreamImpl final : IStream_sat {
         if (owned) refs.give(owned);
         return s;
     }
-    ~MimeSubStreamImpl() { tt::com_release_safe(base_); pthread_mutex_destroy(&mu_); }
+    ~MimeSubStreamImpl() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) {
+        auto *self = static_cast<MimeSubStreamImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->base_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            IStream_sat *b = self->base_;
+            self->base_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(b);
+            retry.end();
+        }
+        delete self;
+    }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(MimeSubStreamImpl *self) { destroy(self); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
@@ -1003,7 +1018,7 @@ struct MimeSubStreamImpl final : IStream_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) destroy_ms(this); return r; }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
         if (pcbRead) *pcbRead = 0;
@@ -3129,15 +3144,29 @@ struct IMimeEnumMessageParts_sat : tt::IUnknown {
 };
 
 struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
+    using PartNode = tt::ComBoxNode<tt::IUnknown>;
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<tt::IUnknown *> items_;
+    std::vector<PartNode *> items_;
     size_t idx_ = 0;
-    explicit MimeEnumMessagePartsImpl(std::vector<tt::IUnknown *> items) : items_(std::move(items)) {}
-    ~MimeEnumMessagePartsImpl() {
-        pthread_mutex_destroy(&mu_);
-        for (auto *p : items_) tt::com_release_safe(p);
+    MimeEnumMessagePartsImpl() = default;
+    ~MimeEnumMessagePartsImpl() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) {
+        auto *self = static_cast<MimeEnumMessagePartsImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->items_.empty()) {
+                PartNode *n = self->items_.back();
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            retry.end();
+        }
+        delete self;
     }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(MimeEnumMessagePartsImpl *self) { destroy(self); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
@@ -3148,39 +3177,53 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) destroy_ms(this); return r; }
     HRESULT WINAPI Next(ULONG cParts, tt::IUnknown **prgpMessage, ULONG *pcFetched) override {
         if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
         if (pcFetched) *pcFetched = 0;
         if (cParts > 0 && (!prgpMessage || !tt_probe_write_array(prgpMessage, cParts, sizeof(tt::IUnknown *))))
             return E_INVALIDARG;
+        tt::SelfPin<MimeEnumMessagePartsImpl> self_pin(this);
+        tt::BoxVec<tt::ComBox<tt::IUnknown>> batch;
+        tt::BoxVec<tt::IUnknown *> out_ptrs;
+        if (!batch.v || !out_ptrs.v) return E_OUTOFMEMORY;
+        bool oom = false;
+        {
+            tt::ScopedLock lk2(mu_);
+            size_t avail = idx_ < items_.size() ? items_.size() - idx_ : 0;
+            size_t take = std::min<size_t>(cParts, avail);
+            if (take && (!tt::try_vec_grow(*batch.v, take) || !tt::try_vec_grow(*out_ptrs.v, take))) {
+                oom = true;
+            } else {
+                for (size_t i = 0; i < take; i++) {
+                    PartNode *n = items_[idx_++];
+                    if (n) n->pin();
+                    batch.v->emplace_back(n);
+                }
+            }
+        }
+        if (oom) return E_OUTOFMEMORY;
         tt::CallRefs refs;
-        AddRef(); refs.hold(this);
-        using UnkVec = std::vector<tt::IUnknown *>;
-        auto *batch = new (std::nothrow) UnkVec();
-        if (!batch) return E_OUTOFMEMORY;
-        refs.hold(batch, [](void *p) { delete static_cast<UnkVec *>(p); });
-        tt::ScopedLock lk2(mu_);
-        while (batch->size() < cParts && idx_ < items_.size()) batch->push_back(items_[idx_++]);
-        lk2.unlock();
-        for (size_t i = 0; i < batch->size(); i++) {
-            tt::IUnknown *u = (*batch)[i];
+        for (size_t i = 0; i < batch.v->size(); i++) {
+            tt::IUnknown *u = (*batch.v)[i].get();
             if (u) {
                 if (!tt::com_addref_safe(u)) return E_FAIL;
                 refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             }
+            out_ptrs.v->push_back(u);
         }
-        ULONG fetched = (ULONG)batch->size();
+        tt::BoxVec<tt::ComBox<tt::IUnknown>>::drain(batch.v);
+        ULONG fetched = (ULONG)out_ptrs.v->size();
         if (pcFetched && !tt_probe_poke_copy(pcFetched, &fetched, sizeof(fetched))) return E_INVALIDARG;
-        if (!batch->empty() && !tt_probe_poke_copy(prgpMessage, batch->data(), batch->size() * sizeof(tt::IUnknown *))) {
+        if (!out_ptrs.v->empty() && !tt_probe_poke_copy(prgpMessage, out_ptrs.v->data(), out_ptrs.v->size() * sizeof(tt::IUnknown *))) {
             ULONG z = 0;
             if (pcFetched) (void)tt_probe_poke_copy(pcFetched, &z, sizeof(z));
             return E_INVALIDARG;
         }
-        for (size_t i = 0; i < batch->size(); i++) {
-            if ((*batch)[i]) refs.give((*batch)[i]);
+        for (tt::IUnknown *u : *out_ptrs.v) {
+            if (u) refs.give(u);
         }
-        return batch->size() == cParts ? S_OK : S_FALSE;
+        return fetched == cParts ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG cParts) override {
         tt::ScopedLock lk2(mu_);
@@ -3194,25 +3237,41 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
     HRESULT WINAPI Clone(IMimeEnumMessageParts_sat **ppEnum) override {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
         *ppEnum = nullptr;
-        tt::CallRefs refs;
-        AddRef(); refs.hold(this);
-        using UnkVec = std::vector<tt::IUnknown *>;
-        auto *snap = new (std::nothrow) UnkVec();
-        if (!snap) return E_OUTOFMEMORY;
-        refs.hold(snap, [](void *p) { delete static_cast<UnkVec *>(p); });
+        tt::SelfPin<MimeEnumMessagePartsImpl> self_pin(this);
+        tt::BoxVec<tt::ComBox<tt::IUnknown>> snap;
+        if (!snap.v) return E_OUTOFMEMORY;
         size_t cur = 0;
-        tt::ScopedLock lk2(mu_);
-        *snap = items_; cur = idx_;
-        lk2.unlock();
-        for (auto *p : *snap) {
-            if (p) {
-                if (!tt::com_addref_safe(p)) return E_FAIL;
-                refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+        bool oom = false;
+        {
+            tt::ScopedLock lk2(mu_);
+            if (!tt::try_vec_grow(*snap.v, items_.size())) {
+                oom = true;
+            } else {
+                for (PartNode *n : items_) {
+                    if (n) n->pin();
+                    snap.v->emplace_back(n);
+                }
+                cur = idx_;
             }
         }
-        auto *c = new (std::nothrow) MimeEnumMessagePartsImpl(std::move(*snap));
+        if (oom) return E_OUTOFMEMORY;
+        tt::BoxVec<tt::ComBox<tt::IUnknown>> copy;
+        if (!copy.v || !tt::try_vec_grow(*copy.v, snap.v->size())) return E_OUTOFMEMORY;
+        for (auto &box : *snap.v) {
+            tt::IUnknown *p = box.get();
+            if (p) {
+                if (!tt::com_addref_safe(p)) return E_FAIL;
+                PartNode *n = PartNode::adopt(p);
+                if (!n) return E_OUTOFMEMORY;
+                copy.v->emplace_back(n);
+            }
+        }
+        tt::BoxVec<tt::ComBox<tt::IUnknown>>::drain(snap.v);
+        auto *c = new (std::nothrow) MimeEnumMessagePartsImpl();
         if (!c) return E_OUTOFMEMORY;
-        for (auto *p : c->items_) if (p) refs.give(p);
+        if (!tt::try_vec_grow(c->items_, copy.v->size())) { c->Release(); return E_OUTOFMEMORY; }
+        for (auto &box : *copy.v) c->items_.push_back(box.detach());
+        copy.v->clear();
         c->idx_ = cur;
         IMimeEnumMessageParts_sat *out_e = c;
         if (!tt_probe_poke_copy(ppEnum, &out_e, sizeof(out_e))) {
@@ -3238,14 +3297,28 @@ struct IMimeMessageParts_sat : tt::IUnknown {
 };
 
 struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
+    using PartNode = tt::ComBoxNode<tt::IUnknown>;
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<tt::IUnknown *> parts_;
+    std::vector<PartNode *> parts_;
     ULONG max_parts_ = 0;
-    ~MimeMessagePartsImpl() {
-        pthread_mutex_destroy(&mu_);
-        for (auto *p : parts_) tt::com_release_safe(p);
+    ~MimeMessagePartsImpl() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) {
+        auto *self = static_cast<MimeMessagePartsImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->parts_.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->parts_.empty()) {
+                PartNode *n = self->parts_.back();
+                self->parts_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            retry.end();
+        }
+        delete self;
     }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(MimeMessagePartsImpl *self) { destroy(self); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
@@ -3256,19 +3329,25 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) destroy_ms(this); return r; }
     HRESULT WINAPI CombineParts(void **ppMessage) override {
         if (!ppMessage || !tt_mem_writable(ppMessage, sizeof(void *))) return E_INVALIDARG;
         *ppMessage = nullptr;
-        tt::IUnknown *first = nullptr;
-        tt::ScopedLock lk2(mu_);
-        if (!parts_.empty()) { first = parts_[0]; }
-        lk2.unlock();
-        if (!first) return MIME_E_NO_DATA_;
+        tt::SelfPin<MimeMessagePartsImpl> self_pin(this);
+        tt::ComBoxPin<tt::IUnknown> first_pin;
+        {
+            tt::ScopedLock lk2(mu_);
+            if (!parts_.empty() && parts_[0]) {
+                parts_[0]->pin();
+                first_pin.set(parts_[0]);
+            }
+        }
+        if (!first_pin) return MIME_E_NO_DATA_;
+        tt::IUnknown *first = first_pin.get();
         tt::CallRefs refs;
-        AddRef(); refs.hold(this);
         if (!tt::com_addref_safe(first)) return E_FAIL;
         refs.hold(first, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+        first_pin.reset();
         void *out_p = first;
         if (!tt_probe_poke_copy(ppMessage, &out_p, sizeof(out_p))) return E_INVALIDARG;
         refs.give(first);
@@ -3278,16 +3357,19 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         if (!pPart) return E_INVALIDARG;
         auto *u = static_cast<tt::IUnknown *>(pPart);
         if (!tt_probe_com_slots(u, {1, 2}, false)) return E_INVALIDARG;
-        tt::CallRefs refs; AddRef(); refs.hold(this);
+        tt::SelfPin<MimeMessagePartsImpl> self_pin(this);
         if (!tt::com_addref_safe(u)) return E_INVALIDARG;
-        refs.hold(u, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
-        bool reject = false;
-        tt::ScopedLock lk2(mu_);
-        if (max_parts_ > 0 && parts_.size() >= max_parts_) reject = true;
-        else parts_.push_back(u);
-        lk2.unlock();
+        tt::ComBoxPin<tt::IUnknown> node(PartNode::adopt(u));
+        if (!node) return E_OUTOFMEMORY;
+        bool reject = false, oom = false;
+        {
+            tt::ScopedLock lk2(mu_);
+            if (max_parts_ > 0 && parts_.size() >= max_parts_) reject = true;
+            else if (!tt::try_vec_grow(parts_, parts_.size() + 1)) oom = true;
+            else parts_.push_back(node.detach());
+        }
         if (reject) return E_FAIL;
-        refs.give(u);
+        if (oom) return E_OUTOFMEMORY;
         return S_OK;
     }
     HRESULT WINAPI SetMaxParts(ULONG cParts) override {
@@ -3303,24 +3385,39 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
     HRESULT WINAPI EnumParts(void **ppEnum) override {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
         *ppEnum = nullptr;
-        tt::CallRefs refs;
-        AddRef(); refs.hold(this);
-        using UnkVec = std::vector<tt::IUnknown *>;
-        auto *snap = new (std::nothrow) UnkVec();
-        if (!snap) return E_OUTOFMEMORY;
-        refs.hold(snap, [](void *p) { delete static_cast<UnkVec *>(p); });
-        tt::ScopedLock lk2(mu_);
-        *snap = parts_;
-        lk2.unlock();
-        for (auto *p : *snap) {
-            if (p) {
-                if (!tt::com_addref_safe(p)) return E_FAIL;
-                refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+        tt::SelfPin<MimeMessagePartsImpl> self_pin(this);
+        tt::BoxVec<tt::ComBox<tt::IUnknown>> snap;
+        if (!snap.v) return E_OUTOFMEMORY;
+        bool oom = false;
+        {
+            tt::ScopedLock lk2(mu_);
+            if (!tt::try_vec_grow(*snap.v, parts_.size())) {
+                oom = true;
+            } else {
+                for (PartNode *n : parts_) {
+                    if (n) n->pin();
+                    snap.v->emplace_back(n);
+                }
             }
         }
-        auto *en = new (std::nothrow) MimeEnumMessagePartsImpl(std::move(*snap));
+        if (oom) return E_OUTOFMEMORY;
+        tt::BoxVec<tt::ComBox<tt::IUnknown>> copy;
+        if (!copy.v || !tt::try_vec_grow(*copy.v, snap.v->size())) return E_OUTOFMEMORY;
+        for (auto &box : *snap.v) {
+            tt::IUnknown *p = box.get();
+            if (p) {
+                if (!tt::com_addref_safe(p)) return E_FAIL;
+                PartNode *n = PartNode::adopt(p);
+                if (!n) return E_OUTOFMEMORY;
+                copy.v->emplace_back(n);
+            }
+        }
+        tt::BoxVec<tt::ComBox<tt::IUnknown>>::drain(snap.v);
+        auto *en = new (std::nothrow) MimeEnumMessagePartsImpl();
         if (!en) return E_OUTOFMEMORY;
-        for (auto *p : en->items_) if (p) refs.give(p);
+        if (!tt::try_vec_grow(en->items_, copy.v->size())) { en->Release(); return E_OUTOFMEMORY; }
+        for (auto &box : *copy.v) en->items_.push_back(box.detach());
+        copy.v->clear();
         void *out_e = static_cast<IMimeEnumMessageParts_sat *>(en);
         if (!tt_probe_poke_copy(ppEnum, &out_e, sizeof(out_e))) {
             en->Release();

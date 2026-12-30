@@ -329,7 +329,6 @@ static void mmio_free(mmio *m);
 static void mmio_drain_retired(void)
 {
     if (__builtin_expect(!__atomic_load_n(&retired_mmios, __ATOMIC_RELAXED), 1)) return;
-    tt::NoStop ns;
     mmio *list = __atomic_exchange_n(&retired_mmios, (mmio *)nullptr, __ATOMIC_ACQ_REL);
     while (list) { mmio *n = list->next_open; mmio_free(list); list = n; }
 }

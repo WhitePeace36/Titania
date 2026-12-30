@@ -10714,8 +10714,8 @@ HRESULT uri_from_moniker(ttcom::IMoniker *mk, IUri_ **out)
         if (SUCCEEDED(hr) && u) refs.hold(u, rel_unk);
         refs.undo(uc);
         if (SUCCEEDED(hr) && u) {
+            if (!tt_probe_poke_copy(out, &u, sizeof(u))) return E_POINTER;
             refs.give(u);
-            *out = u;
             return S_OK;
         }
     }

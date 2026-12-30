@@ -16113,8 +16113,7 @@ class SpeechRecognizerFactory final : public tt::IActivationFactory {
             if (lang && !tt::com_addref_safe(lang)) return E_INVALIDARG;
             auto *obj = new (std::nothrow) SpeechRecognizerImpl(lang);
             if (!obj) { if (lang) tt::com_release_safe(lang); return E_OUTOFMEMORY; }
-            *out = obj;
-            return S_OK;
+            return wr_publish(out, obj);
         }
     };
     struct S1 final : ISpeechRecognizerStatics_ {

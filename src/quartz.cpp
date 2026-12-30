@@ -735,7 +735,7 @@ public:
     FILTER_STATE state_ = State_Stopped;   /* written under lock_ (set_state), read without it by notify() */
     /* IMediaControl::Run while a filter is still cueing: the graph is running, its filters stay paused until the
      * worker sees every filter cued and runs them (Windows) */
-    bool run_pending_ = false, async_quit_ = false, async_dead_ = false;
+    bool run_pending_ = false, async_quit_ = false, async_dead_ = false, async_spawning_ = false;
     bool worker_starting_ = false;        /* async_run_main is in start_filters() */
     bool worker_ref_ = false;             /* and holds a reference of the graph (Release) */
     bool worker_ref_abandoned_ = false;   /* worker_ref_ left by a dead worker; dropped on next Release() */
@@ -2954,55 +2954,97 @@ public:
         }
         AsyncGate::drain_retired();
     }
+    static void undo_spawning(void *p)
+    {
+        auto *g = static_cast<Graph *>(p);
+        if (!g) return;
+        tt::PlainLock al(g->async_lock_);
+        g->async_spawning_ = false;
+        pthread_cond_broadcast(&g->async_cond_);
+    }
     HRESULT schedule_run(unsigned gen)
     {
         drain_abandoned_boxes();
         bool have_thread = false;
         HANDLE dead = nullptr;
         AsyncGate *old_gate = nullptr;
-        {
-            tt::CallLock l(&lock_);
-            bool dead_flag;
-            { tt::ScopedLock al(async_lock_); dead_flag = async_dead_; }
-            if (async_thread_ && (dead_flag || w32.WaitForSingleObject(async_thread_, 0) == 0)) {
-                dead = async_thread_;
-                async_thread_ = nullptr;
-                old_gate = async_gate_;
-                async_gate_ = nullptr;
-                if (old_gate) {
-                    tt::ScopedLock gl(old_gate->mu);
-                    if (old_gate->g && !old_gate->cleaned) {
-                        old_gate->cleaned = true;
-                        cleanup_dead_worker_locked();
+        tt::UnwindUndo spawn_undo(nullptr, undo_spawning, /*at_end=*/true);
+        bool do_spawn = false;
+        for (;;) {
+            tt::Ref th_ref;
+            bool dead_flag = false;
+            {
+                tt::CallLock l(&lock_);
+                { tt::ScopedLock al(async_lock_); dead_flag = async_dead_; }
+                if (async_thread_ && !dead_flag)
+                    th_ref = tt::handle(async_thread_, TT_OBJ_THREAD);
+                bool is_dead = async_thread_ && (dead_flag || !th_ref ||
+                               (th_ref->u.thread.t && __atomic_load_n(&th_ref->u.thread.t->finished, __ATOMIC_ACQUIRE) == 1));
+                if (is_dead) {
+                    dead = async_thread_;
+                    async_thread_ = nullptr;
+                    old_gate = async_gate_;
+                    async_gate_ = nullptr;
+                    if (old_gate) {
+                        tt::ScopedLock gl(old_gate->mu);
+                        if (old_gate->g && !old_gate->cleaned) {
+                            old_gate->cleaned = true;
+                            cleanup_dead_worker_locked();
+                        }
+                        old_gate->g = nullptr;
                     }
-                    old_gate->g = nullptr;
                 }
-            }
-            if (!async_thread_) {
-                {
-                    tt::ScopedLock al(async_lock_);
+                if (async_thread_) {
+                    have_thread = true;
+                    break;
+                }
+                tt::ScopedLock al(async_lock_);
+                if (!async_spawning_) {
                     if (!worker_boxes_.empty()) {
                         abandoned_boxes_.insert(abandoned_boxes_.end(), worker_boxes_.begin(), worker_boxes_.end());
                         worker_boxes_.clear();
                     }
                     async_dead_ = false;
-                }
-                AsyncGate *gate = new (std::nothrow) AsyncGate(this);
-                if (gate) {
-                    async_thread_ = thread_start(async_run_main, gate);
-                    if (async_thread_) {
-                        async_gate_ = gate;
-                    } else {
-                        gate->g = nullptr;
-                        gate->drop();
-                        gate->drop();
-                    }
+                    async_spawning_ = true;
+                    spawn_undo.held(this);
+                    do_spawn = true;
+                    break;
                 }
             }
-            have_thread = (async_thread_ != nullptr);
+            if (old_gate) { old_gate->drop(); old_gate = nullptr; }
+            if (dead) { w32.CloseHandle(dead); dead = nullptr; }
+            tt::ScopedLock al(async_lock_);
+            while (async_spawning_ && !tt_process_only_exiter())
+                tt_cond_wait_look(&async_cond_, &async_lock_);
+            if (tt_process_only_exiter()) break;
         }
         if (old_gate) old_gate->drop();
         if (dead) w32.CloseHandle(dead);
+        if (do_spawn) {
+            HANDLE new_th = nullptr;
+            AsyncGate *gate = new (std::nothrow) AsyncGate(this);
+            if (gate) {
+                new_th = thread_start(async_run_main, gate);
+                if (!new_th) {
+                    gate->g = nullptr;
+                    gate->drop();
+                    gate->drop();
+                    gate = nullptr;
+                }
+            }
+            {
+                tt::CallLock l(&lock_);
+                if (new_th) {
+                    async_thread_ = new_th;
+                    async_gate_ = gate;
+                    have_thread = true;
+                }
+                tt::ScopedLock al(async_lock_);
+                async_spawning_ = false;
+                spawn_undo.end();
+                pthread_cond_broadcast(&async_cond_);
+            }
+        }
         drain_abandoned_boxes();
         if (!have_thread) return start_filters(default_start(), gen);   /* no worker: run at once */
         {

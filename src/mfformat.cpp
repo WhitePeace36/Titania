@@ -343,7 +343,7 @@ static WINAPI HRESULT tt_MFWrapMediaType(IMFMediaType_ *orig, const GUID *major,
     blob_undo.end();
     free(blob);
     if (hr < 0) return hr;
-    *out = t;
+    if (!tt_probe_poke_copy(out, &t, sizeof(t))) { t->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -362,9 +362,10 @@ static WINAPI HRESULT tt_MFUnwrapMediaType(IMFMediaType_ *wrapper, IMFMediaType_
     IMFMediaType_ *t = nullptr;
     if ((hr = tt_mf_create_media_type(&t)) >= 0) {
         hr = tt_MFInitAttributesFromBlob(t, blob, size);
-        if (hr < 0) t->Release(); else *out = t;
+        if (hr < 0) { t->Release(); t = nullptr; }
     }
     if (blob) tt_CoTaskMemFree(blob);
+    if (hr >= 0 && !tt_probe_poke_copy(out, &t, sizeof(t))) { t->Release(); return E_POINTER; }
     return hr;
 }
 
@@ -784,9 +785,21 @@ HRESULT tt_mf_video_format(IMFMediaType_ *t, void **out, UINT *out_size)
         t->GetBlob(StackGuid(MF_MT_PALETTE), (BYTE *)f->surface.palette, palette, nullptr);
     }
     if (user) { tt::AppCall app; t->GetBlob(StackGuid(MF_MT_USER_DATA), (BYTE *)f + size - user, user, nullptr); }
+    UINT sz = (UINT)size;
+    if (out_size && !tt_probe_poke_copy(out_size, &sz, sizeof(sz))) {
+        f_undo.end();
+        tt_CoTaskMemFree(f);
+        return E_POINTER;
+    }
+    void *fp = f;
+    if (!tt_probe_poke_copy(out, &fp, sizeof(fp))) {
+        UINT z = 0;
+        if (out_size) (void)tt_probe_poke_copy(out_size, &z, sizeof(z));
+        f_undo.end();
+        tt_CoTaskMemFree(f);
+        return E_POINTER;
+    }
     f_undo.end();
-    *out = f;
-    if (out_size) *out_size = (UINT)size;
     return S_OK;
 }
 
@@ -4529,8 +4542,30 @@ public:
     tt::IUnknown *surface_;
     DWORD cur_ = 0;
     explicit VideoSurfaceBuffer(tt::IUnknown *s) : surface_(s) {}
-    ~VideoSurfaceBuffer() { if (surface_ && tt_probe_com_iface(surface_, 3, true)) { tt::AppCall app; surface_->Release(); } }
-    static WINAPI __attribute__((noinline, cold)) ULONG release_cold_ms(VideoSurfaceBuffer *b) { return b->tt::Com<VideoSurfaceBuffer, IMFMediaBuffer_>::Release(); }
+    ~VideoSurfaceBuffer() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<VideoSurfaceBuffer *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (auto *s = self->surface_) {
+            self->surface_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy, false, true);
+            tt::com_release_safe(s);
+            retry.end();
+        }
+        delete self;
+    }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(VideoSurfaceBuffer *b) { destroy(b); }
+    LONG own_refs_ = 1;
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        return (ULONG)r;
+    }
+    static WINAPI __attribute__((noinline, cold)) ULONG release_cold_ms(VideoSurfaceBuffer *b) { return b->Release(); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -4577,18 +4612,24 @@ static WINAPI HRESULT tt_MFCreateVideoSampleFromSurface(tt::IUnknown *surface, I
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     if (surface && !tt_probe_com_iface(surface, 3, true)) return E_INVALIDARG;
+    tt::CallRefs refs;
     IMFSample_ *sample = nullptr;
     HRESULT hr = tt_mf_create_surface_video_sample(&sample);
     if (hr < 0) return hr;
+    refs.hold(sample);
     if (surface) {   /* any object: the buffer's IMFGetService asks it for the interface */
+        if (!tt::com_addref_safe(surface)) return E_INVALIDARG;
+        refs.hold(surface, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         VideoSurfaceBuffer *buf = new (std::nothrow) VideoSurfaceBuffer(surface);
-        if (!buf) { sample->Release(); return E_OUTOFMEMORY; }
-        { tt::AppCall app; surface->AddRef(); }
+        if (!buf) return E_OUTOFMEMORY;
+        refs.give(surface);
+        refs.hold(buf);
         hr = sample->AddBuffer(buf);
-        buf->Release();
-        if (hr < 0) { sample->Release(); return hr; }
+        refs.undo(buf);
+        if (hr < 0) return hr;
     }
-    *out = sample;
+    if (!tt_probe_poke_copy(out, &sample, sizeof(sample))) return E_POINTER;
+    refs.give(sample);
     return S_OK;
 }
 

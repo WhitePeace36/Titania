@@ -10438,6 +10438,7 @@ finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_P0_BODYCAM_EAC_P14_1440 OK")
 '
+run "test_h53_p0_dlk1_com1_1440 (Hunt 53 P0 H53-DLK-01/03/05/06/08, H53-COM-01/02/04, H53-PRF-03)" "TEST_H53_P0_DLK1_COM1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h53_p0_dlk1_com1_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

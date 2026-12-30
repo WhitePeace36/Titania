@@ -2328,11 +2328,19 @@ public:
             if (box) box->grab();
         }
         if (!box || !box->p) { if (box) box->drop(); return MF_E_INVALIDINDEX; }
+        IMFTransform_ *mft = box->p;
         tt::CallRefs refs;
         refs.hold(box, [](void *p) { static_cast<MftBox *>(p)->drop(); });
-        { tt::AppCall app; box->p->AddRef(); }
-        if (category) *category = cat;
-        *out = box->p;
+        if (!tt::com_addref_safe(mft)) return E_FAIL;
+        refs.hold(mft, [](void *p) { tt::com_release_safe(static_cast<IMFTransform_ *>(p)); });
+        refs.undo(box);
+        if (category && !tt_probe_poke_copy(category, &cat, sizeof(cat))) return E_POINTER;
+        if (!tt_probe_poke_copy(out, &mft, sizeof(mft))) {
+            GUID z = {};
+            if (category) (void)tt_probe_poke_copy(category, &z, sizeof(z));
+            return E_POINTER;
+        }
+        refs.give(mft);
         return S_OK;
     }
 

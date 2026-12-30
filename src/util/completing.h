@@ -18,9 +18,25 @@
 #define TT_COMPLETING_H
 
 #include "titania.h"
+#include "io_threads.h"
+#include "plain_lock.h"
+#include "unwind_undo.h"
+
+extern bool tt_process_only_exiter(void);
 
 struct tt_completing {
     uint32_t under_way = 0, waiters = 0;
+    pthread_mutex_t *wait_m = nullptr;
+
+    static void undo_waiter(void *arg)
+    {
+        auto *self = static_cast<tt_completing *>(arg);
+        if (!self) return;
+        pthread_mutex_t *m = __atomic_load_n(&self->wait_m, __ATOMIC_ACQUIRE);
+        if (!m) return;
+        tt::PlainLock l(*m);
+        if (self->waiters) self->waiters--;
+    }
 
     void begin() { tt_nosuspend_enter(); under_way++; }
     void end(pthread_cond_t *c)
@@ -30,9 +46,14 @@ struct tt_completing {
     }
     void wait(pthread_cond_t *c, pthread_mutex_t *m)
     {
-        waiters++;   /* (a waiter that is terminated leaves it raised: broadcasts nobody needs) */
-        while (under_way) pthread_cond_wait(c, m);
+        if (!under_way) return;
+        __atomic_store_n(&wait_m, m, __ATOMIC_RELEASE);
+        tt::UnwindUndo u(nullptr, undo_waiter, /*at_end=*/true);
+        waiters++;
+        u.held(this);
+        while (under_way && !tt_process_only_exiter()) tt_cond_wait_look(c, m);
         waiters--;
+        u.end();
     }
 };
 
