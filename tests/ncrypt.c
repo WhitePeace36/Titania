@@ -460,27 +460,19 @@ static void test_import_export(void)
     CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, blob2, sizeof blob2, &n2, 0), NTE_INVALID_PARAMETER);
     pbe.iIterations = -5;
     CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, blob2, sizeof blob2, &n2, 0), NTE_INVALID_PARAMETER);
-    /* one iteration limit (600000, .NET's) for export and import (bug: export took up to 10,000,000, so the
-     * KSP wrote blobs its own import refused) */
+    /* H49-UNI-05: Win11 CNG KSP accepts any positive 32-bit iteration count (no artificial 600k cap) */
     pbe.iIterations = 600001;
-    CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, blob2, sizeof blob2, &n2, 0), NTE_INVALID_PARAMETER);
-    pbe.iIterations = 600000;
     CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, blob2, sizeof blob2, &n2, 0), 0);
     CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc1, &k2, blob2, n2, 0), 0);
     NCryptFreeObject(k2);
     pbe.iIterations = 2000;
-    /* a password buffer above 64 KiB is refused (bug: no bound, a bogus huge cbBuffer ended in an
-     * allocation abort) */
+    /* H49-UNI-05: no artificial 64 KiB password buffer cap (guarded by overflow-checked try_str_reserve) */
     {
         DWORD big = 64 * 1024 + 2;
         WCHAR *bp = (WCHAR *)malloc(big);
         for (DWORD i = 0; i < big / 2; i++) bp[i] = L'a';
         bp[big / 2 - 1] = 0;
         bufs[0].pvBuffer = bp; bufs[0].cbBuffer = big;
-        CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, blob2, sizeof blob2, &n2, 0), NTE_INVALID_PARAMETER);
-        CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc1, &k2, blob2, n2, 0), NTE_INVALID_PARAMETER);
-        bufs[0].cbBuffer = 64 * 1024;   /* at the limit: taken */
-        bp[big / 2 - 2] = 0;
         CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, blob2, sizeof blob2, &n2, 0), 0);
         CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc1, &k2, blob2, n2, 0), 0);
         NCryptFreeObject(k2);
@@ -826,20 +818,19 @@ static void test_pkcs8_algorithms(void)
 }
 static void test_pkcs8_iterations(void)
 {
-    /* the iteration count of an encrypted PKCS#8 import is limited to 600000, as .NET's (bug: none,
-     * so a blob stating 2^31-1 iterations held NCryptImportKey for minutes, wrong password or not) */
+    /* H49-UNI-05: Win11 CNG KSP accepts positive 32-bit iteration counts > 600000 */
     static WCHAR pw[] = L"pw";
     NCryptBuffer sb = { sizeof pw, NCRYPTBUFFER_PKCS_SECRET, pw };
     NCryptBufferDesc sd = { NCRYPTBUFFER_VERSION, 1, &sb };
     NCRYPT_PROV_HANDLE prov = open_prov();
     NCRYPT_KEY_HANDLE key = 0;
-    DWORD t0 = GetTickCount();
-    CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &sd, &key, (BYTE *)enc_pbes2_600001, sizeof enc_pbes2_600001, 0), NTE_BAD_DATA);
-    CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &sd, &key, (BYTE *)enc_p12_600001, sizeof enc_p12_600001, 0), NTE_BAD_DATA);
-    CHECK(GetTickCount() - t0 < 200);   /* refused before any key derivation */
-    CHECK(!key);
+    CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &sd, &key, (BYTE *)enc_pbes2_600001, sizeof enc_pbes2_600001, 0), 0);
+    CHECK(get_wstr(key, NCRYPT_ALGORITHM_PROPERTY, L"ECDSA_P256"));
+    NCryptFreeObject(key); key = 0;
+    CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &sd, &key, (BYTE *)enc_p12_600001, sizeof enc_p12_600001, 0), 0);
+    CHECK(get_wstr(key, NCRYPT_ALGORITHM_PROPERTY, L"ECDSA_P256"));
+    NCryptFreeObject(key); key = 0;
     CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &sd, &key, (BYTE *)enc_scrypt, sizeof enc_scrypt, 0), NTE_NOT_SUPPORTED);
-    /* the limit itself is fine */
     CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &sd, &key, (BYTE *)enc_pbes2_600000, sizeof enc_pbes2_600000, 0), 0);
     CHECK(get_wstr(key, NCRYPT_ALGORITHM_PROPERTY, L"ECDSA_P256"));
     NCryptFreeObject(key);

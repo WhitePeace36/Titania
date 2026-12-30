@@ -175,6 +175,36 @@ int crt_assert_busy = -1;
 LONG crt_break_alloc = -1;
 int crt_dbg_flag = DBG_FLAG_ALLOC_MEM_DF;
 
+#ifndef __x86_64__
+struct CrtDbgCells {
+    int assert_busy;
+    LONG break_alloc;
+    int dbg_flag;
+};
+CrtDbgCells *crt_dbg_cells_ptr = nullptr;
+CrtDbgCells *crt_dbg_cells()
+{
+    CrtDbgCells *cur = __atomic_load_n(&crt_dbg_cells_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    auto *p = static_cast<CrtDbgCells *>(tt_heap_alloc(sizeof(CrtDbgCells), false));
+    if (!p) return nullptr;
+    p->assert_busy = __atomic_load_n(&crt_assert_busy, __ATOMIC_RELAXED);
+    p->break_alloc = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
+    p->dbg_flag = __atomic_load_n(&crt_dbg_flag, __ATOMIC_RELAXED);
+    CrtDbgCells *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&crt_dbg_cells_ptr, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return expected;
+    }
+    return p;
+}
+int *crt_dbg_flag_cell() { CrtDbgCells *c = crt_dbg_cells(); return c ? &c->dbg_flag : &crt_dbg_flag; }
+LONG *crt_break_alloc_cell() { CrtDbgCells *c = crt_dbg_cells(); return c ? &c->break_alloc : &crt_break_alloc; }
+#else
+int *crt_dbg_flag_cell() { return &crt_dbg_flag; }
+LONG *crt_break_alloc_cell() { return &crt_break_alloc; }
+#endif
+
 struct DbgBlockMap {
     struct Slot {
         void *key;
@@ -370,7 +400,7 @@ void dbg_record_remove(void *p)
 void dbg_record_alloc(void *p, size_t size, int block_type, LONG req, const char *filename, int linenumber)
 {
     if (!p) return;
-    if (!(__atomic_load_n(&crt_dbg_flag, __ATOMIC_RELAXED) & DBG_FLAG_ALLOC_MEM_DF) ||
+    if (!(__atomic_load_n(crt_dbg_flag_cell(), __ATOMIC_RELAXED) & DBG_FLAG_ALLOC_MEM_DF) ||
         dbg_block_bucket(block_type) == DBG_IGNORE_BLOCK) {
         /* Clear any stale record from an earlier _malloc_dbg -> regular free() at this reused address. */
         dbg_record_remove(p);
@@ -392,7 +422,7 @@ void dbg_record_alloc(void *p, size_t size, int block_type, LONG req, const char
 void *dbg_malloc_impl(size_t size, int block_type, const char *filename, int linenumber)
 {
     LONG req = __atomic_fetch_add(&dbg_next_request, 1, __ATOMIC_RELAXED);
-    LONG brk = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
+    LONG brk = __atomic_load_n(crt_break_alloc_cell(), __ATOMIC_RELAXED);
     if (brk != -1 && req == brk) dbg_trigger_break();
 
     if (!call_alloc_hook(DBG_HOOK_ALLOC, nullptr, size, block_type, req, (const unsigned char *)filename, linenumber))
@@ -409,7 +439,7 @@ void *dbg_calloc_impl(size_t num, size_t size, int block_type, const char *filen
     size_t total;
     if (__builtin_mul_overflow(num, size, &total)) { errno = ENOMEM; return nullptr; }
     LONG req = __atomic_fetch_add(&dbg_next_request, 1, __ATOMIC_RELAXED);
-    LONG brk = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
+    LONG brk = __atomic_load_n(crt_break_alloc_cell(), __ATOMIC_RELAXED);
     if (brk != -1 && req == brk) dbg_trigger_break();
 
     if (!call_alloc_hook(DBG_HOOK_ALLOC, nullptr, total, block_type, req, (const unsigned char *)filename, linenumber))
@@ -432,7 +462,7 @@ void *dbg_realloc_impl(void *user_data, size_t new_size, int block_type, const c
         return nullptr;
     }
     LONG req = __atomic_fetch_add(&dbg_next_request, 1, __ATOMIC_RELAXED);
-    LONG brk = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
+    LONG brk = __atomic_load_n(crt_break_alloc_cell(), __ATOMIC_RELAXED);
     if (brk != -1 && req == brk) dbg_trigger_break();
 
     if (!call_alloc_hook(DBG_HOOK_REALLOC, user_data, new_size, block_type, req, (const unsigned char *)filename, linenumber))
@@ -452,7 +482,7 @@ void *dbg_realloc_impl(void *user_data, size_t new_size, int block_type, const c
     void *q = tt_heap_realloc(user_data, new_size, false);
     if (!q) { errno = ENOMEM; return nullptr; }
 
-    bool track = (__atomic_load_n(&crt_dbg_flag, __ATOMIC_RELAXED) & DBG_FLAG_ALLOC_MEM_DF) &&
+    bool track = (__atomic_load_n(crt_dbg_flag_cell(), __ATOMIC_RELAXED) & DBG_FLAG_ALLOC_MEM_DF) &&
                  dbg_block_bucket(block_type) != DBG_IGNORE_BLOCK;
     pthread_mutex_lock(&dbg_heap_lock);
     if (q == user_data || had_old) {
@@ -482,7 +512,7 @@ void *dbg_expand_impl(void *user_data, size_t new_size, int block_type, const ch
 {
     if (!user_data) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
     LONG req = __atomic_fetch_add(&dbg_next_request, 1, __ATOMIC_RELAXED);
-    LONG brk = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
+    LONG brk = __atomic_load_n(crt_break_alloc_cell(), __ATOMIC_RELAXED);
     if (brk != -1 && req == brk) dbg_trigger_break();
 
     if (!call_alloc_hook(DBG_HOOK_REALLOC, user_data, new_size, block_type, req, (const unsigned char *)filename, linenumber))
@@ -491,7 +521,7 @@ void *dbg_expand_impl(void *user_data, size_t new_size, int block_type, const ch
     size_t alloc_sz = new_size ? new_size : 1;
     if (!tt_heap_resize_in_place(user_data, alloc_sz)) return nullptr;
 
-    bool track = (__atomic_load_n(&crt_dbg_flag, __ATOMIC_RELAXED) & DBG_FLAG_ALLOC_MEM_DF) &&
+    bool track = (__atomic_load_n(crt_dbg_flag_cell(), __ATOMIC_RELAXED) & DBG_FLAG_ALLOC_MEM_DF) &&
                  dbg_block_bucket(block_type) != DBG_IGNORE_BLOCK;
     pthread_mutex_lock(&dbg_heap_lock);
     DbgBlockMap::Slot *it = dbg_blocks.find(user_data);
@@ -826,9 +856,15 @@ static CDECL unsigned long tt__outpd(unsigned short port, unsigned long d)   { (
 
 /* ------------------------------------------------------------------ msvcrtd debug CRT exports */
 
+#ifndef __x86_64__
+static CDECL int *tt___p__crtAssertBusy(void) { CrtDbgCells *c = crt_dbg_cells(); return c ? &c->assert_busy : nullptr; }
+static CDECL LONG *tt___p__crtBreakAlloc(void) { CrtDbgCells *c = crt_dbg_cells(); return c ? &c->break_alloc : nullptr; }
+static CDECL int *tt___p__crtDbgFlag(void) { CrtDbgCells *c = crt_dbg_cells(); return c ? &c->dbg_flag : nullptr; }
+#else
 static CDECL int *tt___p__crtAssertBusy(void) { return &crt_assert_busy; }
 static CDECL LONG *tt___p__crtBreakAlloc(void) { return &crt_break_alloc; }
 static CDECL int *tt___p__crtDbgFlag(void) { return &crt_dbg_flag; }
+#endif
 
 /* Debug heap entry points: variadic trailing args match both full MSVC crtdbg.h signatures
  * (size, blockType, filename, linenumber) and Wine's shortened msvcrtd.spec cdecl forwarders. */
@@ -919,13 +955,19 @@ static CDECL void *tt_msvcrtd_operator_new_dbg(size_t size, int block_type, cons
 
 static CDECL int tt__CrtSetDbgFlag(int new_flag)
 {
-    if (new_flag == DBG_FLAG_REPORT) return __atomic_load_n(&crt_dbg_flag, __ATOMIC_ACQUIRE);
-    return __atomic_exchange_n(&crt_dbg_flag, new_flag, __ATOMIC_ACQ_REL);
+    int *cell = crt_dbg_flag_cell();
+    if (new_flag == DBG_FLAG_REPORT) return __atomic_load_n(cell, __ATOMIC_ACQUIRE);
+    int old = __atomic_exchange_n(cell, new_flag, __ATOMIC_ACQ_REL);
+    if (cell != &crt_dbg_flag) __atomic_store_n(&crt_dbg_flag, new_flag, __ATOMIC_RELEASE);
+    return old;
 }
 
 static CDECL LONG tt__CrtSetBreakAlloc(LONG new_break_alloc)
 {
-    return __atomic_exchange_n(&crt_break_alloc, new_break_alloc, __ATOMIC_ACQ_REL);
+    LONG *cell = crt_break_alloc_cell();
+    LONG old = __atomic_exchange_n(cell, new_break_alloc, __ATOMIC_ACQ_REL);
+    if (cell != &crt_break_alloc) __atomic_store_n(&crt_break_alloc, new_break_alloc, __ATOMIC_RELEASE);
+    return old;
 }
 
 static CDECL crt_alloc_hook_t tt__CrtSetAllocHook(crt_alloc_hook_t new_hook)

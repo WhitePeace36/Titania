@@ -58,6 +58,7 @@ static bool p4_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
+#include "util/box_vec.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
 #include "util/plain_lock.h"
@@ -1120,23 +1121,27 @@ public:
         struct BatchCtx {
             std::vector<VarBox> batch;
             std::vector<VARIANT> tmp;
-            void drain()
+            static void drop(BatchCtx *c)
             {
-                while (!tmp.empty()) {
-                    VARIANT v = tmp.back();
-                    tmp.pop_back();
+                while (!c->tmp.empty()) {
+                    VARIANT v = c->tmp.back();
+                    c->tmp.pop_back();
                     tt_VariantClear(&v);
                 }
-                while (!batch.empty()) {
-                    VarBox it = std::move(batch.back());
-                    batch.pop_back();
+                while (!c->batch.empty()) {
+                    VarBox it = std::move(c->batch.back());
+                    c->batch.pop_back();
                 }
             }
-            ~BatchCtx() { drain(); }
+            ~BatchCtx()
+            {
+                if (tt_unwind_ending) {
+                    for (auto &it : batch) (void)it.detach();
+                }
+            }
         };
-        auto *ctx = new (std::nothrow) BatchCtx();
+        tt::Box<BatchCtx, BatchCtx::drop> ctx;
         if (!ctx) return E_OUTOFMEMORY;
-        tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<BatchCtx *>(p); });
         size_t start_idx = 0, take = 0;
         {
             tt::ScopedLock l(mu_);
@@ -1151,10 +1156,9 @@ public:
                 }
             }
         }
-        if (take == SIZE_MAX) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
+        if (take == SIZE_MAX) return E_OUTOFMEMORY;
         if (take > 0 && !tt::try_vec_grow(ctx->tmp, take)) {
             { tt::ScopedLock l(mu_); if (idx_ == start_idx + take) idx_ = start_idx; }
-            ctx->drain(); ctx_undo.end(); delete ctx;
             return E_OUTOFMEMORY;
         }
         for (size_t i = 0; i < ctx->batch.size(); i++) {
@@ -1163,7 +1167,6 @@ public:
                 HRESULT hr = tt_VariantCopy(&v, &ctx->batch[i]->v);
                 if (hr < 0) {
                     { tt::ScopedLock l(mu_); if (idx_ == start_idx + take) idx_ = start_idx; }
-                    ctx->drain(); ctx_undo.end(); delete ctx;
                     if (pCeltFetched) (void)p4_poke(pCeltFetched, (ULONG)0);
                     return hr;
                 }
@@ -1178,14 +1181,11 @@ public:
             ok = false;
         }
         if (ok) {
-            for (ULONG i = 0; i < done; i++) tt_VariantInit(&ctx->tmp[i]);
+            ctx->tmp.clear();
         } else {
             tt::ScopedLock l(mu_);
             if (idx_ == start_idx + take) idx_ = start_idx;
         }
-        ctx->drain();
-        ctx_undo.end();
-        delete ctx;
         if (!ok) return E_POINTER;
         return done == celt ? S_OK : S_FALSE;
     }
@@ -4389,23 +4389,27 @@ public:
         struct BatchCtx {
             std::vector<std::pair<DWORD, ComBox<IUnknown>>> snap;
             std::vector<CONNECTDATA_> out;
-            void drain()
+            static void drop(BatchCtx *c)
             {
-                while (!out.empty()) {
-                    IUnknown *u = out.back().pUnk;
-                    out.pop_back();
+                while (!c->out.empty()) {
+                    IUnknown *u = c->out.back().pUnk;
+                    c->out.pop_back();
                     if (u) tt::com_release_safe(u);
                 }
-                while (!snap.empty()) {
-                    auto it = std::move(snap.back());
-                    snap.pop_back();
+                while (!c->snap.empty()) {
+                    auto it = std::move(c->snap.back());
+                    c->snap.pop_back();
                 }
             }
-            ~BatchCtx() { drain(); }
+            ~BatchCtx()
+            {
+                if (tt_unwind_ending) {
+                    for (auto &it : snap) (void)it.second.detach();
+                }
+            }
         };
-        auto *ctx = new (std::nothrow) BatchCtx();
+        tt::Box<BatchCtx, BatchCtx::drop> ctx;
         if (!ctx) return E_OUTOFMEMORY;
-        tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<BatchCtx *>(p); });
         size_t start_idx = 0, take = 0;
         {
             tt::ScopedLock l(mu_);
@@ -4420,10 +4424,9 @@ public:
                 }
             }
         }
-        if (take == SIZE_MAX) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
+        if (take == SIZE_MAX) return E_OUTOFMEMORY;
         if (take > 0 && !tt::try_vec_grow(ctx->out, take)) {
             { tt::ScopedLock l(mu_); if (idx_ == start_idx + take) idx_ = start_idx; }
-            ctx->drain(); ctx_undo.end(); delete ctx;
             return E_OUTOFMEMORY;
         }
         for (const auto &it : ctx->snap) {
@@ -4441,14 +4444,11 @@ public:
             ok = false;
         }
         if (ok) {
-            for (auto &d : ctx->out) d.pUnk = nullptr;
+            ctx->out.clear();
         } else {
             tt::ScopedLock l(mu_);
             if (idx_ == start_idx + take) idx_ = start_idx;
         }
-        ctx->drain();
-        ctx_undo.end();
-        delete ctx;
         if (!ok) return E_POINTER;
         return n == c ? S_OK : S_FALSE;
     }
@@ -10867,69 +10867,75 @@ static HRESULT datainit_get_data_source(IUnknown *pUnkOuter, const WCHAR *initSt
             struct PropArrCleanup {
                 DBPROP_ *arr = nullptr;
                 size_t n = 0;
+                static void drop(PropArrCleanup *c)
+                {
+                    if (!c->arr) return;
+                    while (c->n > 0) {
+                        size_t i = --c->n;
+                        VARIANT v = c->arr[i].vValue;
+                        tt_VariantInit(&c->arr[i].vValue);
+                        tt_VariantClear(&v);
+                    }
+                }
                 ~PropArrCleanup()
                 {
-                    if (arr) {
-                        for (size_t i = 0; i < n; i++) tt_VariantClear(&arr[i].vValue);
-                        tt_heap_free(arr);
-                    }
+                    if (arr) tt_heap_free(arr);
                 }
             };
-            auto *pclean = new (std::nothrow) PropArrCleanup();
-            if (!pclean) { parsed_undo.end(); delete parsed_h; return E_OUTOFMEMORY; }
-            pclean->arr = static_cast<DBPROP_ *>(tt_heap_alloc(pbytes, true));
-            if (!pclean->arr) { delete pclean; parsed_undo.end(); delete parsed_h; return E_OUTOFMEMORY; }
-            pclean->n = nprops;
-            tt::UnwindUndo pvals_undo(pclean, [](void *p) { delete static_cast<PropArrCleanup *>(p); });
-            DBPROP_ *dbprops = pclean->arr;
-            bool bad_val = false;
-            for (size_t i = 0; i < nprops; i++) {
-                const auto &pp = (*parsed_h)[i];
-                dbprops[i].dwPropertyID = pp.id;
-                dbprops[i].dwOptions = 0; /* DBPROPOPTIONS_REQUIRED */
-                dbprops[i].dwStatus = 0;
-                tt_VariantInit(&dbprops[i].vValue);
-                if (pp.vt == VT_BSTR) {
-                    dbprops[i].vValue.vt = VT_BSTR;
-                    dbprops[i].vValue.bstrVal = alloc_bstr(pp.val);
-                } else if (pp.vt == VT_BOOL) {
-                    dbprops[i].vValue.vt = VT_BOOL;
-                    if (oledb_ieq(pp.val, u"True") || pp.val == u"1")
-                        dbprops[i].vValue.boolVal = VARIANT_TRUE;
-                    else if (oledb_ieq(pp.val, u"False") || pp.val == u"0")
-                        dbprops[i].vValue.boolVal = VARIANT_FALSE;
-                    else
-                        bad_val = true;
-                } else if (pp.id == 0x003F) {
-                    dbprops[i].vValue.vt = VT_I4;
-                    dbprops[i].vValue.lVal = pp.mode_val;
-                } else {
-                    int64_t num = 0;
-                    if (!oledb_parse_i64(pp.val, &num)) { bad_val = true; }
-                    else if (pp.vt == VT_I2) {
-                        if (num < INT16_MIN || num > INT16_MAX) bad_val = true;
-                        else { dbprops[i].vValue.vt = VT_I2; dbprops[i].vValue.iVal = (SHORT)num; }
-                    } else if (pp.vt == VT_I8) {
-                        dbprops[i].vValue.vt = VT_I8; dbprops[i].vValue.llVal = num;
+            HRESULT hr = S_OK;
+            {
+                tt::Box<PropArrCleanup, PropArrCleanup::drop> pclean;
+                if (!pclean) { parsed_undo.end(); delete parsed_h; return E_OUTOFMEMORY; }
+                pclean->arr = static_cast<DBPROP_ *>(tt_heap_alloc(pbytes, true));
+                if (!pclean->arr) { parsed_undo.end(); delete parsed_h; return E_OUTOFMEMORY; }
+                pclean->n = nprops;
+                DBPROP_ *dbprops = pclean->arr;
+                bool bad_val = false;
+                for (size_t i = 0; i < nprops; i++) {
+                    const auto &pp = (*parsed_h)[i];
+                    dbprops[i].dwPropertyID = pp.id;
+                    dbprops[i].dwOptions = 0; /* DBPROPOPTIONS_REQUIRED */
+                    dbprops[i].dwStatus = 0;
+                    tt_VariantInit(&dbprops[i].vValue);
+                    if (pp.vt == VT_BSTR) {
+                        dbprops[i].vValue.vt = VT_BSTR;
+                        dbprops[i].vValue.bstrVal = alloc_bstr(pp.val);
+                    } else if (pp.vt == VT_BOOL) {
+                        dbprops[i].vValue.vt = VT_BOOL;
+                        if (oledb_ieq(pp.val, u"True") || pp.val == u"1")
+                            dbprops[i].vValue.boolVal = VARIANT_TRUE;
+                        else if (oledb_ieq(pp.val, u"False") || pp.val == u"0")
+                            dbprops[i].vValue.boolVal = VARIANT_FALSE;
+                        else
+                            bad_val = true;
+                    } else if (pp.id == 0x003F) {
+                        dbprops[i].vValue.vt = VT_I4;
+                        dbprops[i].vValue.lVal = pp.mode_val;
                     } else {
-                        if (num < INT32_MIN || num > INT32_MAX) bad_val = true;
-                        else { dbprops[i].vValue.vt = VT_I4; dbprops[i].vValue.lVal = (LONG)num; }
+                        int64_t num = 0;
+                        if (!oledb_parse_i64(pp.val, &num)) { bad_val = true; }
+                        else if (pp.vt == VT_I2) {
+                            if (num < INT16_MIN || num > INT16_MAX) bad_val = true;
+                            else { dbprops[i].vValue.vt = VT_I2; dbprops[i].vValue.iVal = (SHORT)num; }
+                        } else if (pp.vt == VT_I8) {
+                            dbprops[i].vValue.vt = VT_I8; dbprops[i].vValue.llVal = num;
+                        } else {
+                            if (num < INT32_MIN || num > INT32_MAX) bad_val = true;
+                            else { dbprops[i].vValue.vt = VT_I4; dbprops[i].vValue.lVal = (LONG)num; }
+                        }
                     }
                 }
+                parsed_h->clear(); parsed_h->shrink_to_fit();
+                if (!bad_val) {
+                    DBPROPSET_ set;
+                    set.rgProperties = dbprops;
+                    set.cProperties = (ULONG)nprops;
+                    set.guidPropertySet = DBPROPSET_DBINIT_;
+                    { tt::AppCall app; hr = props->SetProperties(1, &set); }
+                } else {
+                    hr = E_INVALIDARG;
+                }
             }
-            parsed_h->clear(); parsed_h->shrink_to_fit();
-            HRESULT hr = S_OK;
-            if (!bad_val) {
-                DBPROPSET_ set;
-                set.rgProperties = dbprops;
-                set.cProperties = (ULONG)nprops;
-                set.guidPropertySet = DBPROPSET_DBINIT_;
-                { tt::AppCall app; hr = props->SetProperties(1, &set); }
-            } else {
-                hr = E_INVALIDARG;
-            }
-            pvals_undo.end();
-            delete pclean;
             refs.undo(props);
             if (hr < 0) { parsed_undo.end(); delete parsed_h; return hr; }
         }
@@ -11068,27 +11074,28 @@ static HRESULT datainit_create_db_instance_ex(const GUID &clsidProvider, IUnknow
         IidSlot *iids = nullptr;
         MULTI_QI_ *out = nullptr;
         DWORD n = 0;
+        static void drop(MqCtx *c)
+        {
+            if (!c->out) return;
+            while (c->n > 0) {
+                DWORD i = --c->n;
+                IUnknown *u = c->out[i].pItf;
+                c->out[i].pItf = nullptr;
+                if (u) tt::com_release_safe(u);
+            }
+        }
         ~MqCtx()
         {
-            if (out) {
-                for (DWORD i = 0; i < n; i++) {
-                    if (out[i].pItf) tt::com_release_safe(out[i].pItf);
-                }
-                free(out);
-            }
+            free(out);
             free(iids);
         }
     };
-    auto *ctx = new (std::nothrow) MqCtx();
+    tt::Box<MqCtx, MqCtx::drop> ctx;
     if (!ctx) return E_OUTOFMEMORY;
     ctx->iids = static_cast<MqCtx::IidSlot *>(calloc(cmq, sizeof(MqCtx::IidSlot)));
     ctx->out = static_cast<MULTI_QI_ *>(calloc(cmq, sizeof(MULTI_QI_)));
-    if (!ctx->iids || !ctx->out) {
-        delete ctx;
-        return E_OUTOFMEMORY;
-    }
+    if (!ctx->iids || !ctx->out) return E_OUTOFMEMORY;
     ctx->n = cmq;
-    tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<MqCtx *>(p); });
     for (DWORD i = 0; i < cmq; i++) {
         const GUID *piid = mq[i].pIID;
         ctx->iids[i].ok = false;
@@ -11107,8 +11114,6 @@ static HRESULT datainit_create_db_instance_ex(const GUID &clsidProvider, IUnknow
     if (hr < 0 || !unk) {
         HRESULT fail_hr = hr < 0 ? hr : E_FAIL;
         for (DWORD i = 0; i < cmq; i++) (void)p4_poke(&mq[i].hr, fail_hr);
-        ctx_undo.end();
-        delete ctx;
         return fail_hr;
     }
     tt::CallRefs refs;
@@ -11128,12 +11133,10 @@ static HRESULT datainit_create_db_instance_ex(const GUID &clsidProvider, IUnknow
     refs.undo(unk);
     bool ok = tt_probe_poke_copy(mq, ctx->out, bytes);
     if (ok) {
-        for (DWORD i = 0; i < cmq; i++) ctx->out[i].pItf = nullptr;
+        ctx->n = 0;
     } else {
         for (DWORD i = 0; i < cmq; i++) (void)p4_poke(&mq[i].pItf, (IUnknown *)nullptr);
     }
-    ctx_undo.end();
-    delete ctx;
     if (!ok) return E_POINTER;
     if (ok_cnt == cmq) return S_OK;
     return ok_cnt > 0 ? (HRESULT)0x00080012u /* CO_S_NOTALLINTERFACES */ : E_NOINTERFACE;
@@ -12667,6 +12670,19 @@ class ExtendedErrorInfoObj final : public tt::Com<ExtendedErrorInfoObj, IErrorRe
         LONG sb_refs_ = 1;
         std::vector<VarBox> args;
         std::vector<DISPID> named_args;
+        static void destroy_raw(void *p)
+        {
+            auto *rp = static_cast<RecParams *>(p);
+            if (!rp) return;
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo retry(rp, destroy_raw, false, true);
+                drain_box_vec_elems(rp->args);
+                retry.end();
+            } else {
+                for (auto &it : rp->args) (void)it.detach();
+            }
+            delete rp;
+        }
     };
     struct Rec {
         OLEDB_ERRORINFO_ info{};
@@ -12802,12 +12818,11 @@ public:
         /* immutable refcounted params on the heap under one undo: unwind out of AddRef leaks nothing, and GetErrorParameters borrows O(1) */
         auto *params = new (std::nothrow) RecParams();
         if (!params) return E_OUTOFMEMORY;
-        tt::UnwindUndo params_undo(params, [](void *p) { delete static_cast<RecParams *>(p); });
-        auto fail = [&](HRESULT hr) { params_undo.end(); delete params; return hr; };
+        tt::UnwindUndo params_undo(params, RecParams::destroy_raw);
+        auto fail = [&](HRESULT hr) { params_undo.end(); RecParams::destroy_raw(params); return hr; };
         if (pdispparams) {
-            if (!tt_mem_readable(pdispparams, sizeof(DISPPARAMS))) return fail(E_INVALIDARG);
-            DISPPARAMS dp;
-            memcpy(&dp, pdispparams, sizeof dp);
+            DISPPARAMS dp{};
+            if (!tt_probe_peek_copy(&dp, pdispparams, sizeof dp)) return fail(E_INVALIDARG);
             if (dp.cArgs > 0) {
                 size_t abytes = 0;
                 if (!dp.rgvarg || !tt::checked_mul((size_t)dp.cArgs, sizeof(VARIANT), &abytes) ||
@@ -12913,43 +12928,60 @@ public:
             VARIANT *rg = nullptr;
             size_t rg_done = 0;
             DISPID *nm = nullptr;
+            static void drop(GetParamsCtx *c)
+            {
+                if (c->rg) {
+                    while (c->rg_done > 0) {
+                        size_t i = --c->rg_done;
+                        VARIANT v = c->rg[i];
+                        tt_VariantInit(&c->rg[i]);
+                        tt_VariantClear(&v);
+                    }
+                    VARIANT *r = c->rg;
+                    c->rg = nullptr;
+                    tt_CoTaskMemFree(r);
+                }
+                if (c->nm) {
+                    DISPID *m = c->nm;
+                    c->nm = nullptr;
+                    tt_CoTaskMemFree(m);
+                }
+                if (RecParams *rp = c->params.detach()) {
+                    if (__atomic_sub_fetch(&rp->sb_refs_, 1, __ATOMIC_ACQ_REL) == 0)
+                        RecParams::destroy_raw(rp);
+                }
+            }
             ~GetParamsCtx()
             {
-                if (rg) {
-                    for (size_t i = 0; i < rg_done; i++) tt_VariantClear(&rg[i]);
-                    tt_CoTaskMemFree(rg);
-                }
-                if (nm) tt_CoTaskMemFree(nm);
+                if (tt_unwind_ending) (void)params.detach();
             }
         };
-        auto *ctx = new (std::nothrow) GetParamsCtx();
+        tt::Box<GetParamsCtx, GetParamsCtx::drop> ctx;
         if (!ctx) return E_OUTOFMEMORY;
         ctx->params = std::move(params);
-        tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<GetParamsCtx *>(p); });
-        auto fail = [&](HRESULT hr) { ctx_undo.end(); delete ctx; return hr; };
 
         const size_t nargs = ctx->params->args.size();
         const size_t nnamed = ctx->params->named_args.size();
         if (nargs > 0) {
             size_t rg_sz = 0;
-            if (!tt::checked_mul(nargs, sizeof(VARIANT), &rg_sz)) return fail(E_OUTOFMEMORY);
+            if (!tt::checked_mul(nargs, sizeof(VARIANT), &rg_sz)) return E_OUTOFMEMORY;
             ctx->rg = (VARIANT *)tt_CoTaskMemAlloc(rg_sz);
-            if (!ctx->rg) return fail(E_OUTOFMEMORY);
+            if (!ctx->rg) return E_OUTOFMEMORY;
             memset(ctx->rg, 0, rg_sz);
             for (size_t i = 0; i < nargs; i++) {
                 tt_VariantInit(&ctx->rg[i]);
                 if (ctx->params->args[i]) {
                     HRESULT hr = tt_VariantCopy(&ctx->rg[i], &ctx->params->args[i]->v);
-                    if (hr < 0) return fail(hr);
+                    if (hr < 0) return hr;
                 }
                 ctx->rg_done = i + 1;
             }
         }
         if (nnamed > 0) {
             size_t nm_sz = 0;
-            if (!tt::checked_mul(nnamed, sizeof(DISPID), &nm_sz)) return fail(E_OUTOFMEMORY);
+            if (!tt::checked_mul(nnamed, sizeof(DISPID), &nm_sz)) return E_OUTOFMEMORY;
             ctx->nm = (DISPID *)tt_CoTaskMemAlloc(nm_sz);
-            if (!ctx->nm) return fail(E_OUTOFMEMORY);
+            if (!ctx->nm) return E_OUTOFMEMORY;
             memcpy(ctx->nm, ctx->params->named_args.data(), nm_sz);
         }
         DISPPARAMS out{};
@@ -12957,11 +12989,10 @@ public:
         out.cArgs = (UINT)nargs;
         out.rgdispidNamedArgs = ctx->nm;
         out.cNamedArgs = (UINT)nnamed;
-        if (!tt_probe_poke_copy(pdispparams, &out, sizeof(out))) return fail(E_INVALIDARG);
+        if (!tt_probe_poke_copy(pdispparams, &out, sizeof(out))) return E_INVALIDARG;
         ctx->rg = nullptr;
+        ctx->rg_done = 0;
         ctx->nm = nullptr;
-        ctx_undo.end();
-        delete ctx;
         return S_OK;
     }
     HRESULT WINAPI GetRecordCount(ULONG *records) override
@@ -13619,22 +13650,11 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
             }
             if (rgStatus && sbytes > 0 && !p4_poke_zero(rgStatus, sbytes)) return E_INVALIDARG;
             ULONG_PTR h = (ULONG_PTR)__atomic_fetch_add(&next_h_, 1, __ATOMIC_RELAXED);
-            pthread_mutex_lock(&mu_);
-            size_t need_bytes = 128u;
-            if (accs_.size() + 1u >= accs_.bucket_count()) {
-                size_t bc = std::max<size_t>(accs_.bucket_count(), 16u);
-                size_t bsz = 0;
-                if (!tt::checked_mul(bc, 3u * sizeof(void *), &bsz) || !tt::checked_add(bsz, (size_t)128u, &need_bytes)) {
-                    pthread_mutex_unlock(&mu_);
-                    return E_OUTOFMEMORY;
-                }
+            {
+                tt::ScopedLock lk(mu_);
+                if (!tt::try_hash_insert_probe(accs_)) return E_OUTOFMEMORY;
+                accs_[h] = AccEntry{ dwFlags, std::move(copy), 1 };
             }
-            if (!tt::try_alloc_probe(need_bytes)) {
-                pthread_mutex_unlock(&mu_);
-                return E_OUTOFMEMORY;
-            }
-            accs_[h] = AccEntry{ dwFlags, std::move(copy), 1 };
-            pthread_mutex_unlock(&mu_);
             if (!p4_poke(ph, h)) {
                 pthread_mutex_lock(&mu_);
                 accs_.erase(h);
@@ -17317,17 +17337,47 @@ public:
         struct BatchCtx {
             std::vector<ComBox<ISpObjectToken_>> out_items;
             std::vector<VARIANT> tmp;
+            static void drop(BatchCtx *c)
+            {
+                while (!c->tmp.empty()) {
+                    VARIANT v = c->tmp.back();
+                    c->tmp.pop_back();
+                    tt_VariantClear(&v);
+                }
+                while (!c->out_items.empty()) {
+                    auto it = std::move(c->out_items.back());
+                    c->out_items.pop_back();
+                }
+            }
             ~BatchCtx()
             {
-                for (auto &v : tmp) tt_VariantClear(&v);
+                if (tt_unwind_ending) {
+                    for (auto &it : out_items) (void)it.detach();
+                }
             }
         };
-        auto *ctx = new (std::nothrow) BatchCtx();
+        tt::Box<BatchCtx, BatchCtx::drop> ctx;
         if (!ctx) return E_OUTOFMEMORY;
-        tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<BatchCtx *>(p); });
-        pthread_mutex_lock(&mu_);
-        while (ctx->out_items.size() < celt && pos_ < tokens_.size()) ctx->out_items.push_back(tokens_[pos_++]);
-        pthread_mutex_unlock(&mu_);
+        ULONG start_pos = 0;
+        size_t take = 0;
+        {
+            tt::ScopedLock l(mu_);
+            start_pos = pos_;
+            size_t avail = pos_ < tokens_.size() ? tokens_.size() - pos_ : 0u;
+            take = std::min<size_t>((size_t)celt, avail);
+            if (take > 0) {
+                if (!tt::try_vec_grow(ctx->out_items, take)) {
+                    take = SIZE_MAX;
+                } else {
+                    for (size_t i = 0; i < take; i++) ctx->out_items.push_back(tokens_[pos_++]);
+                }
+            }
+        }
+        if (take == SIZE_MAX) return E_OUTOFMEMORY;
+        if (take > 0 && !tt::try_vec_grow(ctx->tmp, take)) {
+            { tt::ScopedLock l(mu_); if (pos_ == start_pos + (ULONG)take) pos_ = start_pos; }
+            return E_OUTOFMEMORY;
+        }
         ctx->tmp.resize(ctx->out_items.size());
         for (size_t i = 0; i < ctx->tmp.size(); i++) tt_VariantInit(&ctx->tmp[i]);
         for (size_t i = 0; i < ctx->out_items.size(); i++) {
@@ -17346,12 +17396,10 @@ public:
         if (done > 0) ok = tt_probe_poke_copy(rgVar, ctx->tmp.data(), (size_t)done * sizeof(VARIANT));
         if (ok && pceltFetched && !p4_poke(pceltFetched, done)) ok = false;
         if (ok) {
-            for (ULONG i = 0; i < done; i++) tt_VariantInit(&ctx->tmp[i]);
+            ctx->tmp.clear();
         } else if (done > 0) {
             (void)p4_poke_zero(rgVar, (size_t)done * sizeof(VARIANT));
         }
-        ctx_undo.end();
-        delete ctx;
         if (!ok) return E_POINTER;
         return (done == celt) ? S_OK : S_FALSE;
     }
@@ -17533,23 +17581,53 @@ public:
         struct BatchCtx {
             std::vector<ComBox<ISpObjectToken_>> out_items;
             std::vector<ISpObjectToken_ *> ptrs;
+            static void drop(BatchCtx *c)
+            {
+                while (!c->ptrs.empty()) {
+                    ISpObjectToken_ *p = c->ptrs.back();
+                    c->ptrs.pop_back();
+                    if (p) tt::com_release_safe(p);
+                }
+                while (!c->out_items.empty()) {
+                    auto it = std::move(c->out_items.back());
+                    c->out_items.pop_back();
+                }
+            }
             ~BatchCtx()
             {
-                for (auto *p : ptrs) {
-                    if (p) tt::com_release_safe(p);
+                if (tt_unwind_ending) {
+                    for (auto &it : out_items) (void)it.detach();
                 }
             }
         };
-        auto *ctx = new (std::nothrow) BatchCtx();
+        tt::Box<BatchCtx, BatchCtx::drop> ctx;
         if (!ctx) return E_OUTOFMEMORY;
-        tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<BatchCtx *>(p); });
-        pthread_mutex_lock(&mu_);
-        if (!initialized_) { pthread_mutex_unlock(&mu_); ctx_undo.end(); delete ctx; return SPERR_UNINITIALIZED_; }
-        while (ctx->out_items.size() < celt && pos_ < tokens_.size()) {
-            ctx->out_items.push_back(tokens_[pos_++]);
+        ULONG start_pos = 0;
+        size_t take = 0;
+        bool uninit = false;
+        {
+            tt::ScopedLock l(mu_);
+            if (!initialized_) {
+                uninit = true;
+            } else {
+                start_pos = pos_;
+                size_t avail = pos_ < tokens_.size() ? tokens_.size() - pos_ : 0u;
+                take = std::min<size_t>((size_t)celt, avail);
+                if (take > 0) {
+                    if (!tt::try_vec_grow(ctx->out_items, take)) {
+                        take = SIZE_MAX;
+                    } else {
+                        for (size_t i = 0; i < take; i++) ctx->out_items.push_back(tokens_[pos_++]);
+                    }
+                }
+            }
         }
-        pthread_mutex_unlock(&mu_);
-        ctx->ptrs.reserve(ctx->out_items.size());
+        if (uninit) return SPERR_UNINITIALIZED_;
+        if (take == SIZE_MAX) return E_OUTOFMEMORY;
+        if (take > 0 && !tt::try_vec_grow(ctx->ptrs, take)) {
+            { tt::ScopedLock l(mu_); if (pos_ == start_pos + (ULONG)take) pos_ = start_pos; }
+            return E_OUTOFMEMORY;
+        }
         for (size_t i = 0; i < ctx->out_items.size(); i++) {
             ISpObjectToken_ *tp = ctx->out_items[i] ? ctx->out_items[i]->ptr : nullptr;
             if (tp) { tt::AppCall app; tp->AddRef(); }
@@ -17560,12 +17638,10 @@ public:
         if (done > 0) ok = tt_probe_poke_copy(pelt, ctx->ptrs.data(), (size_t)done * sizeof(ISpObjectToken_ *));
         if (ok && pceltFetched && !p4_poke(pceltFetched, done)) ok = false;
         if (ok) {
-            for (auto &p : ctx->ptrs) p = nullptr;
+            ctx->ptrs.clear();
         } else if (done > 0) {
             (void)p4_poke_zero(pelt, (size_t)done * sizeof(ISpObjectToken_ *));
         }
-        ctx_undo.end();
-        delete ctx;
         if (!ok) return E_POINTER;
         return (done == celt) ? S_OK : S_FALSE;
     }
@@ -17680,21 +17756,19 @@ public:
         struct AddCtx {
             std::vector<ComBox<ISpObjectToken_>> add;
             std::vector<ISpObjectToken_ *> raw_ptrs;
+            static void drop(AddCtx *c) { drain_box_vec_elems(c->add); }
+            ~AddCtx() { if (tt_unwind_ending) for (auto &b : add) (void)b.detach(); }
         };
-        auto *ctx = new (std::nothrow) AddCtx();
+        tt::Box<AddCtx, AddCtx::drop> ctx;
         if (!ctx) return E_OUTOFMEMORY;
-        tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<AddCtx *>(p); });
-        if (!tt::try_vec_grow(ctx->raw_ptrs, (size_t)cTokens)) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
+        if (!tt::try_vec_grow(ctx->raw_ptrs, (size_t)cTokens)) return E_OUTOFMEMORY;
         ctx->raw_ptrs.resize((size_t)cTokens);
-        if (!tt_probe_peek_copy(ctx->raw_ptrs.data(), pToken, bytes)) { ctx_undo.end(); delete ctx; return E_INVALIDARG; }
-        if (!tt::try_vec_grow(ctx->add, std::min<size_t>((size_t)cTokens, 256u))) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
+        if (!tt_probe_peek_copy(ctx->raw_ptrs.data(), pToken, bytes)) return E_INVALIDARG;
+        if (!tt::try_vec_grow(ctx->add, std::min<size_t>((size_t)cTokens, 256u))) return E_OUTOFMEMORY;
         for (ULONG i = 0; i < cTokens; i++) {
             ISpObjectToken_ *tok = ctx->raw_ptrs[i];
-            if (!tok || !(has_req ? tt_probe_com_slots(tok, {24}) : tt_probe_com_slots(tok, {}))) {
-                ctx_undo.end();
-                delete ctx;
+            if (!tok || !(has_req ? tt_probe_com_slots(tok, {24}) : tt_probe_com_slots(tok, {})))
                 return E_INVALIDARG;
-            }
             if (has_req) {
                 req_st->match = FALSE;
                 HRESULT mhr;
@@ -17703,22 +17777,17 @@ public:
             }
             { tt::AppCall app; tok->AddRef(); }
             ComBox<ISpObjectToken_> box = adopt_com(tok);
-            if (!box || !tt::try_vec_grow(ctx->add, ctx->add.size() + 1u)) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
+            if (!box || !tt::try_vec_grow(ctx->add, ctx->add.size() + 1u)) return E_OUTOFMEMORY;
             ctx->add.push_back(std::move(box));
         }
-        pthread_mutex_lock(&mu_);
-        size_t new_cnt = 0;
-        if (!tt::checked_add(tokens_.size(), ctx->add.size(), &new_cnt) ||
-            !tt::try_vec_grow(tokens_, new_cnt)) {
-            pthread_mutex_unlock(&mu_);
-            ctx_undo.end();
-            delete ctx;
-            return E_OUTOFMEMORY;
+        {
+            tt::ScopedLock lk(mu_);
+            size_t new_cnt = 0;
+            if (!tt::checked_add(tokens_.size(), ctx->add.size(), &new_cnt) ||
+                !tt::try_vec_grow(tokens_, new_cnt))
+                return E_OUTOFMEMORY;
+            for (auto &b : ctx->add) tokens_.push_back(std::move(b));
         }
-        for (auto &b : ctx->add) tokens_.push_back(std::move(b));
-        pthread_mutex_unlock(&mu_);
-        ctx_undo.end();
-        delete ctx;
         return S_OK;
     }
     HRESULT WINAPI AddTokensFromDataKey(ISpDataKey_ *, const WCHAR *, const WCHAR *) override { return S_OK; }
@@ -17763,19 +17832,37 @@ public:
             std::vector<std::u16string> clauses;
             std::vector<ComBox<ISpObjectToken_>> snap;
             std::vector<Ranked> ranked;
+            std::vector<ComBox<ISpObjectToken_>> sorted;
+            static void drop(SortCtx *c) {
+                drain_box_vec_elems(c->sorted);
+                while (!c->ranked.empty()) {
+                    Ranked r(std::move(c->ranked.back()));
+                    c->ranked.pop_back();
+                }
+                drain_box_vec_elems(c->snap);
+            }
+            ~SortCtx() {
+                if (tt_unwind_ending) {
+                    for (auto &b : sorted) (void)b.detach();
+                    for (auto &r : ranked) (void)r.tok.detach();
+                    for (auto &b : snap) (void)b.detach();
+                }
+            }
         };
-        auto *ctx = new (std::nothrow) SortCtx();
+        tt::Box<SortCtx, SortCtx::drop> ctx;
         if (!ctx) return E_OUTOFMEMORY;
-        tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<SortCtx *>(p); });
-        if (!safe_read_wstr(firstId, &ctx->first, true)) { ctx_undo.end(); delete ctx; return E_INVALIDARG; }
-        pthread_mutex_lock(&mu_);
-        if (!initialized_) { pthread_mutex_unlock(&mu_); ctx_undo.end(); delete ctx; return SPERR_UNINITIALIZED_; }
-        if (!tt::try_vec_grow(ctx->snap, tokens_.size())) { pthread_mutex_unlock(&mu_); ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
-        ctx->snap = tokens_;
-        ctx->opt = opt_attribs_;
-        pthread_mutex_unlock(&mu_);
+        if (!safe_read_wstr(firstId, &ctx->first, true)) return E_INVALIDARG;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!initialized_) return SPERR_UNINITIALIZED_;
+            if (!tt::try_vec_grow(ctx->snap, tokens_.size()) ||
+                !tt::try_str_reserve(ctx->opt, opt_attribs_.size()))
+                return E_OUTOFMEMORY;
+            ctx->snap = tokens_;
+            ctx->opt = opt_attribs_;
+        }
         ctx->clauses = sp_split_semi(ctx->opt);
-        if (!tt::try_vec_grow(ctx->ranked, ctx->snap.size())) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
+        if (!tt::try_vec_grow(ctx->ranked, ctx->snap.size())) return E_OUTOFMEMORY;
         for (auto &b : ctx->snap) {
             ctx->ranked.emplace_back();
             Ranked &r = ctx->ranked.back();
@@ -17799,15 +17886,13 @@ public:
             if (a.is_first != b.is_first) return a.is_first > b.is_first;
             return a.score > b.score;
         });
-        std::vector<ComBox<ISpObjectToken_>> sorted;
-        if (!tt::try_vec_grow(sorted, ctx->ranked.size())) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
-        for (auto &r : ctx->ranked) sorted.push_back(std::move(r.tok));
-        ctx_undo.end();
-        delete ctx;
-        pthread_mutex_lock(&mu_);
-        tokens_ = std::move(sorted);
-        pos_ = 0;
-        pthread_mutex_unlock(&mu_);
+        if (!tt::try_vec_grow(ctx->sorted, ctx->ranked.size())) return E_OUTOFMEMORY;
+        for (auto &r : ctx->ranked) ctx->sorted.push_back(std::move(r.tok));
+        {
+            tt::ScopedLock lk(mu_);
+            tokens_.swap(ctx->sorted);
+            pos_ = 0;
+        }
         return S_OK;
     }
 };
@@ -20579,6 +20664,23 @@ class SpVoiceObj final : public ISpVoice_ {
         ComBox<ISpStreamFormat_> stm;
         SharedBox<SpCancelFlag> cancel;
         SpeakJob() { destroy = [](SpRetiredJobNode *n) { delete static_cast<SpeakJob *>(n); }; }
+        static void drop_raw(void *p)
+        {
+            auto *j = static_cast<SpeakJob *>(p);
+            if (!j) return;
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo retry(j, drop_raw, false, true);
+                ComBox<ISpStreamFormat_> s(std::move(j->stm)); s.reset();
+                ComBox<ISpTTSEngine_> e(std::move(j->eng)); e.reset();
+                ComBox<ISpObjectToken_> t(std::move(j->tok)); t.reset();
+                retry.end();
+            } else {
+                (void)j->stm.detach();
+                (void)j->eng.detach();
+                (void)j->tok.detach();
+            }
+            delete j;
+        }
     };
     static void undo_worker_entry(void *p)
     {
@@ -21570,12 +21672,12 @@ public:
         }
         auto *job = new (std::nothrow) SpeakJob();
         if (!job) return E_OUTOFMEMORY;
-        tt::UnwindUndo job_undo(job, [](void *p) { delete static_cast<SpeakJob *>(p); });
+        tt::UnwindUndo job_undo(job, SpeakJob::drop_raw);
         job->self = this;
         job->text = std::move(s);
         job->dwFlags = dwFlags;
         HRESULT hr = sp_parse_ssml_or_text(job->text, dwFlags, &job->parsed);
-        if (hr < 0) { job_undo.end(); delete job; return hr; }
+        if (hr < 0) { job_undo.end(); SpeakJob::drop_raw(job); return hr; }
 
         ISpObjectToken_ *tok = nullptr;
         GetVoice(&tok);
@@ -21595,7 +21697,7 @@ public:
             }
         }
         job->cancel = make_shared_nothrow<SpCancelFlag>();
-        if (!job->cancel) { job_undo.end(); delete job; return E_OUTOFMEMORY; }
+        if (!job->cancel) { job_undo.end(); SpeakJob::drop_raw(job); return E_OUTOFMEMORY; }
 
         tt::UnwindUndo speak_ref_undo(nullptr, undo_life_ref);
         tt::UnwindUndo speak_undo(nullptr, undo_speaking, /*at_end=*/true);
@@ -21607,7 +21709,7 @@ public:
         if (!lock_until_idle(lk, (dwFlags & SPF_PURGEBEFORESPEAK_) != 0) || dead_) {
             lk.reset();
             job_undo.end();
-            delete job;
+            SpeakJob::drop_raw(job);
             return (HRESULT)0x80045064u /* SPERR_REENTER_SYNCHRONIZE */;
         }
         job->rate = rate_;
@@ -21649,7 +21751,7 @@ public:
                     destroy_self = (life_refs_.fetch_sub(2, std::memory_order_acq_rel) == 2);
                     pthread_cond_broadcast(&cv_);
                 }
-                delete job;
+                SpeakJob::drop_raw(job);
                 if (destroy_self) delete this;
                 return E_OUTOFMEMORY;
             }
@@ -21692,7 +21794,7 @@ public:
 
         hr = execute_speak_job(job);
         job_undo.held(nullptr);
-        delete job;
+        SpeakJob::drop_raw(job);
 
         {
             tt::ScopedLock lk(mu_);
@@ -22458,7 +22560,7 @@ public:
     {
         if (count == 0) { free(p_); p_ = nullptr; n_ = 0; return true; }
         size_t bytes = 0;
-        if (!tt::checked_mul(count, sizeof(T), &bytes)) return false;
+        if (!tt::checked_mul(count, sizeof(T), &bytes) || !tt::can_alloc_hw(bytes)) return false;
         T *np = static_cast<T *>(malloc(bytes));
         if (!np) return false;
         for (size_t i = 0; i < count; i++) np[i] = val;
@@ -22469,7 +22571,7 @@ public:
     {
         if (count == 0) { free(p_); p_ = nullptr; n_ = 0; return true; }
         size_t bytes = 0;
-        if (!tt::checked_mul(count, sizeof(T), &bytes)) return false;
+        if (!tt::checked_mul(count, sizeof(T), &bytes) || !tt::can_alloc_hw(bytes)) return false;
         T *np = static_cast<T *>(malloc(bytes));
         if (!np) return false;
         memcpy(np, src, bytes);
@@ -23193,7 +23295,8 @@ public:
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         *r = nullptr;
         if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
-        if (sides < 3 || sides > 1024 || !(len > 0.0f)) return E_INVALIDARG;
+        if (sides < 3 || !(len > 0.0f)) return E_INVALIDARG;
+        if (sides > INT32_MAX - 1) return E_OUTOFMEMORY;
         auto *m = new (std::nothrow) Dx8MeshObj(0x12);
         if (!m || !m->init(sides, sides + 1)) { if (m) m->Release(); return E_OUTOFMEMORY; }
         m->verts_[0] = { 0, 0, 0 };

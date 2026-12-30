@@ -29,6 +29,7 @@
 #include "util/open_eintr.h"
 #include "util/filetime.h"
 #include "util/guest_array.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/try_alloc.h"
@@ -2682,9 +2683,8 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         return true;
     }
 
-    struct GlyphImageCtx { std::vector<uint8_t> bytes; };
     static pthread_mutex_t &glyph_img_ctx_lock() { static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; return m; }
-    static std::unordered_set<GlyphImageCtx *> &glyph_img_live() { static auto *s = new std::unordered_set<GlyphImageCtx *>(); return *s; }
+    static std::unordered_set<void *> &glyph_img_live() { static auto *s = new std::unordered_set<void *>(); return *s; }
 
     HRESULT WINAPI GetGlyphImageFormats(UINT16 glyph, UINT32 ppem_first, UINT32 ppem_last, DWRITE_GLYPH_IMAGE_FORMATS_ *formats) override
     {
@@ -2724,9 +2724,16 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     {
         if ((out_data && !tt_mem_writable(out_data, sizeof *out_data)) ||
             (context && !tt_mem_writable(context, sizeof *context))) return E_INVALIDARG;
-        if (out_data) memset(out_data, 0, sizeof *out_data);
-        if (context) *context = NULL;
-        if (!out_data || !context) return E_INVALIDARG;
+        bool z_ok = true;
+        if (context) {
+            void *null_ctx = nullptr;
+            if (!tt_probe_poke_copy(context, &null_ctx, sizeof null_ctx)) z_ok = false;
+        }
+        if (out_data) {
+            DWRITE_GLYPH_IMAGE_DATA_ zero = {};
+            if (!tt_probe_poke_copy(out_data, &zero, sizeof zero)) z_ok = false;
+        }
+        if (!z_ok || !out_data || !context) return E_INVALIDARG;
         constexpr int IMG_MASK = DWRITE_GLYPH_IMAGE_FORMATS_SVG_ | DWRITE_GLYPH_IMAGE_FORMATS_PNG_ |
             DWRITE_GLYPH_IMAGE_FORMATS_JPEG_ | DWRITE_GLYPH_IMAGE_FORMATS_TIFF_ | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8_;
         int f = (int)format;
@@ -2755,29 +2762,47 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         }
         if (!found || bytes.empty()) return S_OK;
         if (bytes.size() > UINT32_MAX) return E_OUTOFMEMORY;
-        auto *ctx = new (std::nothrow) GlyphImageCtx();
-        if (!ctx) return E_OUTOFMEMORY;
-        ctx->bytes = std::move(bytes);
+        void *gbuf = tt_heap_alloc(bytes.size(), false);
+        if (!gbuf) return E_OUTOFMEMORY;
+        memcpy(gbuf, bytes.data(), bytes.size());
+        bool ins_ok = false;
         {
             tt::ScopedLock lk(glyph_img_ctx_lock());
-            glyph_img_live().insert(ctx);
+            if (tt::try_hash_insert_probe(glyph_img_live())) {
+                glyph_img_live().insert(gbuf);
+                ins_ok = true;
+            }
         }
-        res.imageData = ctx->bytes.data();
-        res.imageDataSize = (UINT32)ctx->bytes.size();
-        memcpy(out_data, &res, sizeof res);
-        *context = ctx;
+        if (!ins_ok) {
+            tt_heap_free(gbuf);
+            return E_OUTOFMEMORY;
+        }
+        res.imageData = gbuf;
+        res.imageDataSize = (UINT32)bytes.size();
+        if (!tt_probe_poke_copy(out_data, &res, sizeof res) || !tt_probe_poke_copy(context, &gbuf, sizeof gbuf)) {
+            DWRITE_GLYPH_IMAGE_DATA_ zero = {};
+            void *null_ctx = nullptr;
+            (void)tt_probe_poke_copy(out_data, &zero, sizeof zero);
+            (void)tt_probe_poke_copy(context, &null_ctx, sizeof null_ctx);
+            bool owned = false;
+            {
+                tt::ScopedLock lk(glyph_img_ctx_lock());
+                owned = glyph_img_live().erase(gbuf) > 0;
+            }
+            if (owned) tt_heap_free(gbuf);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     void WINAPI ReleaseGlyphImageData(void *context) override
     {
         if (!context) return;
-        auto *ctx = static_cast<GlyphImageCtx *>(context);
         bool owned = false;
         {
             tt::ScopedLock lk(glyph_img_ctx_lock());
-            owned = glyph_img_live().erase(ctx) > 0;
+            owned = glyph_img_live().erase(context) > 0;
         }
-        if (owned) delete ctx;
+        if (owned) tt_heap_free(context);
     }
 
     /* ---- IDWriteFontFace5 */

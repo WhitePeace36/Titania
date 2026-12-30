@@ -23562,3 +23562,16 @@ src/oleclip.cpp                       ^test_h49_p1_av3_5_uni6_1440\b
 src/webservices.cpp                   ^test_h49_p1_av3_5_uni6_1440\b
 src/wintab32.cpp                      ^test_h49_p1_av3_5_uni6_1440\b
 tests/test_h49_p1_av3_5_uni6_1440.c   ^test_h49_p1_av3_5_uni6_1440\b
+# test_h49_p0_uni2_abi_1440: Bug Hunt 49 P0 Wave 2 (H49-UNI-02, H49-ABI-01/02/03, H49-UNI-05, co-located COM/OOM/limit P1s)
+src/p4_com_classes.cpp                ^test_h49_p0_uni2_abi_1440\b
+src/d3drm.cpp                         ^test_h49_p0_uni2_abi_1440\b
+src/mapi32.cpp                        ^test_h49_p0_uni2_abi_1440\b
+src/crypt32_ext.cpp                   ^test_h49_p0_uni2_abi_1440\b
+src/crypt_chain.cpp                   ^test_h49_p0_uni2_abi_1440\b
+src/dwrite.cpp                        ^test_h49_p0_uni2_abi_1440\b
+src/dwrite_tables.cpp                 ^test_h49_p0_uni2_abi_1440\b
+src/kbdlayout.cpp                     ^test_h49_p0_uni2_abi_1440\b
+src/crt_legacy.cpp                    ^test_h49_p0_uni2_abi_1440\b
+src/p2_web_script_classes.cpp         ^test_h49_p0_uni2_abi_1440\b
+src/crypto_ncrypt.inc                 ^test_h49_p0_uni2_abi_1440\b
+tests/test_h49_p0_uni2_abi_1440.c     ^test_h49_p0_uni2_abi_1440\b

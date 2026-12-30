@@ -888,9 +888,11 @@ rev_result check_revocation(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, c
 constexpr DWORD CHAIN_MAGIC = 0x43484E43;
 struct chain_holder {
     CHAIN ctx; SIMPLE simple; SIMPLE *simple_p;
-    std::vector<ELEMENT> elems; std::vector<ELEMENT *> elem_p; std::vector<REV_INFO> revs;
-    LONG refs = 1;
-    DWORD magic = CHAIN_MAGIC;
+    ELEMENT *elems; ELEMENT **elem_p; REV_INFO *revs;
+    char rev_oid[24];
+    size_t n_elems;
+    LONG refs;
+    DWORD magic;
 };
 pthread_rwlock_t g_chains_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_set<chain_holder *> g_chains;
@@ -1323,16 +1325,39 @@ again:
             revs[i].checked = true;
         }
     }
-    chain_holder *h = new (std::nothrow) chain_holder();
-    if (!h) {
+    auto align8 = [](size_t v, size_t *out_v) {
+        if (v > SIZE_MAX - 7u) return false;
+        *out_v = (v + 7u) & ~(size_t)7u;
+        return true;
+    };
+    size_t off_el = 0, off_ep = 0, off_rv = 0, b_el = 0, b_ep = 0, b_rv = 0, tmp = 0, total = 0;
+    if (!align8(sizeof(chain_holder), &off_el) ||
+        !tt::checked_mul(n, sizeof(ELEMENT), &b_el) ||
+        !tt::checked_add(off_el, b_el, &tmp) || !align8(tmp, &off_ep) ||
+        !tt::checked_mul(n, sizeof(ELEMENT *), &b_ep) ||
+        !tt::checked_add(off_ep, b_ep, &tmp) || !align8(tmp, &off_rv) ||
+        !tt::checked_mul(n, sizeof(REV_INFO), &b_rv) ||
+        !tt::checked_add(off_rv, b_rv, &total)) {
         for (const CERT_CONTEXT *p : path) cert_free(p);
         return nullptr;
     }
-    h->elems.resize(n); h->elem_p.resize(n); h->revs.resize(n);
+    BYTE *slab = static_cast<BYTE *>(tt_heap_alloc(total, true));
+    if (!slab) {
+        for (const CERT_CONTEXT *p : path) cert_free(p);
+        return nullptr;
+    }
+    chain_holder *h = reinterpret_cast<chain_holder *>(slab);
+    h->elems = n ? reinterpret_cast<ELEMENT *>(slab + off_el) : nullptr;
+    h->elem_p = n ? reinterpret_cast<ELEMENT **>(slab + off_ep) : nullptr;
+    h->revs = n ? reinterpret_cast<REV_INFO *>(slab + off_rv) : nullptr;
+    h->n_elems = n;
+    h->refs = 1;
+    h->magic = CHAIN_MAGIC;
+    static const char kCrlRevOid[] = "1.3.6.1.4.1.311.10.1.1";
+    memcpy(h->rev_oid, kCrlRevOid, sizeof(kCrlRevOid));
     DWORD all_err = chain_err, all_info = 0;
     for (size_t i = 0; i < n; i++) {
         ELEMENT &el = h->elems[i];
-        memset(&el, 0, sizeof el);
         el.cbSize = sizeof el;
         el.pCertContext = path[i];
         if (trusted_top && !(errs[i] & ~T_REV_UNKNOWN & ~T_OFFLINE_REV)) info[i] |= I_PREFERRED;
@@ -1340,32 +1365,42 @@ again:
         el.TrustStatus.dwInfoStatus = info[i];
         if (revs[i].checked) {
             REV_INFO &ri = h->revs[i];
-            memset(&ri, 0, sizeof ri);
             ri.cbSize = sizeof ri;
             ri.dwRevocationResult = revs[i].error;
-            ri.pszRevocationOid = "1.3.6.1.4.1.311.10.1.1";   /* CRL-based (cryptnet's) */
+            ri.pszRevocationOid = h->rev_oid;   /* CRL-based (cryptnet's) */
             el.pRevocationInfo = &ri;
         }
         h->elem_p[i] = &el;
         all_err |= errs[i];
         all_info |= info[i] & 0xFFFFFFF0;   /* the low nibble is per element */
     }
-    memset(&h->simple, 0, sizeof h->simple);
-    h->simple.cbSize = sizeof h->simple; h->simple.TrustStatus = { all_err, all_info }; h->simple.cElement = (DWORD)n; h->simple.rgpElement = h->elem_p.data();
+    h->simple.cbSize = sizeof h->simple; h->simple.TrustStatus = { all_err, all_info }; h->simple.cElement = (DWORD)n; h->simple.rgpElement = h->elem_p;
     h->simple_p = &h->simple;
-    memset(&h->ctx, 0, sizeof h->ctx);
     h->ctx.cbSize = sizeof h->ctx; h->ctx.TrustStatus = { all_err, all_info }; h->ctx.cChain = 1; h->ctx.rgpChain = &h->simple_p; h->ctx.dwCreateFlags = flags;
     if (RAND_bytes((unsigned char *)&h->ctx.ChainId, sizeof h->ctx.ChainId) != 1) {
         ERR_clear_error();
         for (const CERT_CONTEXT *p : path) cert_free(p);
-        delete h;
+        tt_heap_free(h);
         return nullptr;
     }
-    { tt::ScopedWrLock l(g_chains_lock); g_chains.insert(h); }
+    bool ins_ok = false;
+    {
+        tt::ScopedWrLock l(g_chains_lock);
+        if (tt::try_hash_insert_probe(g_chains)) {
+            g_chains.insert(h);
+            ins_ok = true;
+        }
+    }
+    if (!ins_ok) {
+        for (const CERT_CONTEXT *p : path) cert_free(p);
+        tt_heap_free(h);
+        return nullptr;
+    }
     return h;
 }
 } // namespace
 
+static WINAPI void tt_CertFreeCertificateChain(const CHAIN *c);
 static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void **out)
 {
     if (!cfg || !out || !tt_mem_writable(out, sizeof(*out))) {
@@ -1535,7 +1570,11 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
     chain_holder *h = build_chain(e, leaf, when, additional, &para_snap, flags);
     engine_release(e);
     if (!h) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    *out = &h->ctx;
+    const CHAIN *ctx_p = &h->ctx;
+    if (!tt_probe_poke_copy(out, &ctx_p, sizeof ctx_p)) {
+        tt_CertFreeCertificateChain(ctx_p);
+        return fail(E_INVALIDARG_);
+    }
     if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertGetCertificateChain: %u elements, error %#x info %#x\n", h->simple.cElement, h->ctx.TrustStatus.dwErrorStatus, h->ctx.TrustStatus.dwInfoStatus);
     return TRUE;
 }
@@ -1561,8 +1600,8 @@ static WINAPI void tt_CertFreeCertificateChain(const CHAIN *c)
         g_chains.erase(h);
         h->magic = 0;
     }
-    for (auto &el : h->elems) cert_free(el.pCertContext);
-    delete h;
+    for (size_t i = 0; i < h->n_elems; i++) cert_free(h->elems[i].pCertContext);
+    tt_heap_free(h);
 }
 static WINAPI const CHAIN *tt_CertDuplicateCertificateChain(const CHAIN *c)
 {

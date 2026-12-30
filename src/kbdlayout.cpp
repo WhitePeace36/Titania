@@ -871,45 +871,96 @@ static const kbd_vsc_vk kbdus_vsc_to_vk_e1[] = {
 static const char16_t kn_esc[] = u"Esc", kn_bs[] = u"Backspace", kn_tab[] = u"Tab", kn_ent[] = u"Enter",
                       kn_ctrl[] = u"Ctrl", kn_sh[] = u"Shift", kn_alt[] = u"Alt", kn_sp[] = u"Space",
                       kn_rctrl[] = u"Right Ctrl", kn_ralt[] = u"Right Alt";
-static kbd_tables64 make_kbdus_tables()
+static kbd_tables64 *alloc_kbdus_guest_tables()
 {
-    static const kbd_modifiers mods = {
-        (uint64_t)(uintptr_t)kbdus_vk_to_bit, 3, { 0, 1, 2, 3, 0x0F, 0x0F, 0x0F, 0x0F }
-    };
-    static const kbd_vk_to_wchar_table wtables[] = {
-        { (uint64_t)(uintptr_t)kbdus_wchars2, 2, sizeof(kbd_vk_to_wchars2) },
-        { (uint64_t)(uintptr_t)kbdus_wchars3, 3, sizeof(kbd_vk_to_wchars3) },
-        { (uint64_t)(uintptr_t)kbdus_wchars4, 4, sizeof(kbd_vk_to_wchars4) },
-        { 0, 0, 0 }
-    };
-    static const kbd_vsc_lpwstr key_names[] = {
-        { 0x01, (uint64_t)(uintptr_t)kn_esc }, { 0x0E, (uint64_t)(uintptr_t)kn_bs },
-        { 0x0F, (uint64_t)(uintptr_t)kn_tab }, { 0x1C, (uint64_t)(uintptr_t)kn_ent },
-        { 0x1D, (uint64_t)(uintptr_t)kn_ctrl }, { 0x2A, (uint64_t)(uintptr_t)kn_sh },
-        { 0x38, (uint64_t)(uintptr_t)kn_alt }, { 0x39, (uint64_t)(uintptr_t)kn_sp },
-        { 0, 0 }
-    };
-    static const kbd_vsc_lpwstr key_names_ext[] = {
-        { 0x1D, (uint64_t)(uintptr_t)kn_rctrl }, { 0x38, (uint64_t)(uintptr_t)kn_ralt },
-        { 0, 0 }
-    };
-    kbd_tables64 t = {};
-    t.pCharModifiers = (uint64_t)(uintptr_t)&mods;
-    t.pVkToWcharTable = (uint64_t)(uintptr_t)wtables;
-    t.pKeyNames = (uint64_t)(uintptr_t)key_names;
-    t.pKeyNamesExt = (uint64_t)(uintptr_t)key_names_ext;
-    t.pusVSCtoVK = (uint64_t)(uintptr_t)kbdus_vsc_to_vk;
-    t.bMaxVSCtoVK = (BYTE)(sizeof(kbdus_vsc_to_vk) / sizeof(kbdus_vsc_to_vk[0]));
-    t.pVSCtoVK_E0 = (uint64_t)(uintptr_t)kbdus_vsc_to_vk_e0;
-    t.pVSCtoVK_E1 = (uint64_t)(uintptr_t)kbdus_vsc_to_vk_e1;
-    t.fLocaleFlags = 0x00010000u;   /* MAKELONG(0, KBD_VERSION=1): US layout has no KLLF_ALTGR */
-    t.dwType = 4;
+    auto align8 = [](size_t x) { return (x + 7u) & ~(size_t)7u; };
+    const char16_t *const kn_strs[8] = { kn_esc, kn_bs, kn_tab, kn_ent, kn_ctrl, kn_sh, kn_alt, kn_sp };
+    const size_t kn_sz[8] = { sizeof(kn_esc), sizeof(kn_bs), sizeof(kn_tab), sizeof(kn_ent),
+                              sizeof(kn_ctrl), sizeof(kn_sh), sizeof(kn_alt), sizeof(kn_sp) };
+    const BYTE kn_vsc[8] = { 0x01, 0x0E, 0x0F, 0x1C, 0x1D, 0x2A, 0x38, 0x39 };
+    const char16_t *const kne_strs[2] = { kn_rctrl, kn_ralt };
+    const size_t kne_sz[2] = { sizeof(kn_rctrl), sizeof(kn_ralt) };
+    const BYTE kne_vsc[2] = { 0x1D, 0x38 };
+
+    size_t sz = 0;
+    size_t off_tbl = sz;     sz = align8(sz + sizeof(kbd_tables64));
+    size_t off_mods = sz;    sz = align8(sz + sizeof(kbd_modifiers));
+    size_t off_v2b = sz;     sz = align8(sz + sizeof(kbdus_vk_to_bit));
+    size_t off_wtbl = sz;    sz = align8(sz + 4u * sizeof(kbd_vk_to_wchar_table));
+    size_t off_w2 = sz;      sz = align8(sz + sizeof(kbdus_wchars2));
+    size_t off_w3 = sz;      sz = align8(sz + sizeof(kbdus_wchars3));
+    size_t off_w4 = sz;      sz = align8(sz + sizeof(kbdus_wchars4));
+    size_t off_kn = sz;      sz = align8(sz + 9u * sizeof(kbd_vsc_lpwstr));
+    size_t off_kne = sz;     sz = align8(sz + 3u * sizeof(kbd_vsc_lpwstr));
+    size_t off_v2v = sz;     sz = align8(sz + sizeof(kbdus_vsc_to_vk));
+    size_t off_e0 = sz;      sz = align8(sz + sizeof(kbdus_vsc_to_vk_e0));
+    size_t off_e1 = sz;      sz = align8(sz + sizeof(kbdus_vsc_to_vk_e1));
+    size_t off_kns[8], off_knes[2];
+    for (int i = 0; i < 8; i++) { off_kns[i] = sz; sz = align8(sz + kn_sz[i]); }
+    for (int i = 0; i < 2; i++) { off_knes[i] = sz; sz = align8(sz + kne_sz[i]); }
+
+    BYTE *base = static_cast<BYTE *>(tt_heap_alloc(sz, true));
+    if (!base) return nullptr;
+    auto at = [&](size_t off) -> void * { return base + off; };
+    auto ptr64 = [&](size_t off) -> uint64_t { return (uint64_t)(uintptr_t)(base + off); };
+
+    memcpy(at(off_v2b), kbdus_vk_to_bit, sizeof(kbdus_vk_to_bit));
+    memcpy(at(off_w2), kbdus_wchars2, sizeof(kbdus_wchars2));
+    memcpy(at(off_w3), kbdus_wchars3, sizeof(kbdus_wchars3));
+    memcpy(at(off_w4), kbdus_wchars4, sizeof(kbdus_wchars4));
+    memcpy(at(off_v2v), kbdus_vsc_to_vk, sizeof(kbdus_vsc_to_vk));
+    memcpy(at(off_e0), kbdus_vsc_to_vk_e0, sizeof(kbdus_vsc_to_vk_e0));
+    memcpy(at(off_e1), kbdus_vsc_to_vk_e1, sizeof(kbdus_vsc_to_vk_e1));
+
+    auto *mods = static_cast<kbd_modifiers *>(at(off_mods));
+    *mods = { ptr64(off_v2b), 3, { 0, 1, 2, 3, 0x0F, 0x0F, 0x0F, 0x0F } };
+
+    auto *wtbl = static_cast<kbd_vk_to_wchar_table *>(at(off_wtbl));
+    wtbl[0] = { ptr64(off_w2), 2, sizeof(kbd_vk_to_wchars2) };
+    wtbl[1] = { ptr64(off_w3), 3, sizeof(kbd_vk_to_wchars3) };
+    wtbl[2] = { ptr64(off_w4), 4, sizeof(kbd_vk_to_wchars4) };
+    wtbl[3] = { 0, 0, 0 };
+
+    auto *kn = static_cast<kbd_vsc_lpwstr *>(at(off_kn));
+    for (int i = 0; i < 8; i++) {
+        memcpy(at(off_kns[i]), kn_strs[i], kn_sz[i]);
+        kn[i] = { kn_vsc[i], ptr64(off_kns[i]) };
+    }
+    kn[8] = { 0, 0 };
+
+    auto *kne = static_cast<kbd_vsc_lpwstr *>(at(off_kne));
+    for (int i = 0; i < 2; i++) {
+        memcpy(at(off_knes[i]), kne_strs[i], kne_sz[i]);
+        kne[i] = { kne_vsc[i], ptr64(off_knes[i]) };
+    }
+    kne[2] = { 0, 0 };
+
+    auto *t = static_cast<kbd_tables64 *>(at(off_tbl));
+    t->pCharModifiers = ptr64(off_mods);
+    t->pVkToWcharTable = ptr64(off_wtbl);
+    t->pKeyNames = ptr64(off_kn);
+    t->pKeyNamesExt = ptr64(off_kne);
+    t->pusVSCtoVK = ptr64(off_v2v);
+    t->bMaxVSCtoVK = (BYTE)(sizeof(kbdus_vsc_to_vk) / sizeof(kbdus_vsc_to_vk[0]));
+    t->pVSCtoVK_E0 = ptr64(off_e0);
+    t->pVSCtoVK_E1 = ptr64(off_e1);
+    t->fLocaleFlags = 0x00010000u;   /* MAKELONG(0, KBD_VERSION=1): US layout has no KLLF_ALTGR */
+    t->dwType = 4;
     return t;
 }
 }   /* namespace */
 static WINAPI void *tt_KbdLayerDescriptor(void)
 {
-    static const kbd_tables64 t = make_kbdus_tables();
-    return (void *)&t;
+    static kbd_tables64 *s_tbl = nullptr;
+    kbd_tables64 *cur = __atomic_load_n(&s_tbl, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    kbd_tables64 *p = alloc_kbdus_guest_tables();
+    if (!p) return nullptr;
+    kbd_tables64 *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&s_tbl, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return expected;
+    }
+    return p;
 }
 TT_EXPORTS("kbdus", kbdus_exports, TT_X(KbdLayerDescriptor))

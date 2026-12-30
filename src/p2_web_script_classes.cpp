@@ -565,6 +565,190 @@ static inline HRESULT guest_disp_get_id(IDispatch *disp, const WCHAR *name, LCID
     return disp->GetIDsOfNames(gargs->iid, &gargs->wn, 1, lcid, pid);
 }
 
+#ifndef __x86_64__
+static HRESULT stage_guest_peek_s(tt::CallRefs &refs, const void *src, size_t n, void **out_p)
+{
+    void *p = tt_heap_alloc(n ? n : 1, false);
+    if (!p) return E_OUTOFMEMORY;
+    if (n && !tt_probe_peek_copy(p, src, n)) {
+        tt_heap_free(p);
+        return E_INVALIDARG;
+    }
+    refs.hold(p, free_guest_heap_s);
+    *out_p = p;
+    return S_OK;
+}
+
+struct StagedByrefEntry {
+    VARIANT *orig_var = nullptr;
+    VARIANT *guest_var = nullptr;
+    SAFEARRAY **orig_sa = nullptr;
+    SAFEARRAY **guest_sa = nullptr;
+};
+
+struct StagedByrefList {
+    std::vector<StagedByrefEntry> items;
+    bool commit = false;
+    static void finish(void *p)
+    {
+        auto *l = static_cast<StagedByrefList *>(p);
+        if (!l) return;
+        for (auto &e : l->items) {
+            if (l->commit) {
+                if (e.orig_sa && e.guest_sa) {
+                    SAFEARRAY *sa_val = nullptr;
+                    if (tt_probe_peek_copy(&sa_val, e.guest_sa, sizeof(sa_val)))
+                        *e.orig_sa = sa_val;
+                }
+                if (e.orig_var && e.guest_var) {
+                    VARIANT v = {};
+                    if (tt_probe_peek_copy(&v, e.guest_var, sizeof(v))) {
+                        if (e.orig_sa && e.guest_sa &&
+                            (v.vt & (VT_ARRAY | VT_BYREF)) == (VT_ARRAY | VT_BYREF) &&
+                            v.byref == e.guest_sa) {
+                            v.byref = e.orig_sa;
+                        }
+                        *e.orig_var = v;
+                    }
+                }
+            }
+            if (e.guest_sa) tt_heap_free(e.guest_sa);
+            if (e.guest_var) tt_heap_free(e.guest_var);
+        }
+        delete l;
+    }
+};
+#endif
+
+static HRESULT stage_guest_dispparams_s(tt::CallRefs &refs, DISPPARAMS *dp, DISPPARAMS **out_dp)
+{
+    *out_dp = dp;
+    if (!dp) return S_OK;
+#ifdef __x86_64__
+    (void)refs;
+    return S_OK;
+#else
+    auto is_high = [](const void *p) noexcept -> bool {
+        return p && reinterpret_cast<uintptr_t>(p) >= 0x80000000u;
+    };
+    DISPPARAMS sdp = {};
+    if (!tt_probe_peek_copy(&sdp, dp, sizeof(sdp)))
+        return is_high(dp) ? E_INVALIDARG : S_OK;
+    bool need_dp = is_high(dp);
+    VARIANT *gv = nullptr;
+    if (sdp.cArgs > 0 && sdp.rgvarg) {
+        bool stage_args = is_high(sdp.rgvarg);
+        if (!stage_args && sdp.cArgs <= 64u) {
+            for (UINT i = 0; i < sdp.cArgs; i++) {
+                VARIANT v = {};
+                if (!tt_probe_peek_copy(&v, &sdp.rgvarg[i], sizeof(v))) break;
+                if ((v.vt == (VT_BYREF | VT_VARIANT) && is_high(v.pvarVal)) ||
+                    ((v.vt & (VT_ARRAY | VT_BYREF)) == (VT_ARRAY | VT_BYREF) && is_high(v.byref))) {
+                    stage_args = true;
+                    break;
+                }
+            }
+        }
+        if (stage_args) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)sdp.cArgs, sizeof(VARIANT), &bytes)) return E_OUTOFMEMORY;
+            void *p = nullptr;
+            HRESULT hr = stage_guest_peek_s(refs, sdp.rgvarg, bytes, &p);
+            if (hr < 0) return hr;
+            gv = static_cast<VARIANT *>(p);
+            sdp.rgvarg = gv;
+            need_dp = true;
+        }
+    }
+    StagedByrefList *byrefs = nullptr;
+    if (gv) {
+        auto ensure_byrefs = [&]() -> bool {
+            if (byrefs) return true;
+            byrefs = new (std::nothrow) StagedByrefList();
+            if (!byrefs) return false;
+            refs.hold(byrefs, StagedByrefList::finish);
+            return true;
+        };
+        for (UINT i = 0; i < sdp.cArgs; i++) {
+            VARIANT &arg = gv[i];
+            if (arg.vt == (VT_BYREF | VT_VARIANT) && is_high(arg.pvarVal)) {
+                VARIANT *orig_v = arg.pvarVal;
+                VARIANT *found_gv = nullptr;
+                if (byrefs) {
+                    for (const auto &e : byrefs->items) {
+                        if (e.orig_var == orig_v) { found_gv = e.guest_var; break; }
+                    }
+                }
+                if (found_gv) { arg.pvarVal = found_gv; continue; }
+                VARIANT inner = {};
+                if (!tt_probe_peek_copy(&inner, orig_v, sizeof(inner))) return E_INVALIDARG;
+                if (!ensure_byrefs() || !tt::try_vec_grow(byrefs->items, byrefs->items.size() + 1u))
+                    return E_OUTOFMEMORY;
+                StagedByrefEntry ent{};
+                ent.orig_var = orig_v;
+                ent.guest_var = static_cast<VARIANT *>(tt_heap_alloc(sizeof(VARIANT), false));
+                if (!ent.guest_var) return E_OUTOFMEMORY;
+                if ((inner.vt & (VT_ARRAY | VT_BYREF)) == (VT_ARRAY | VT_BYREF) && is_high(inner.byref)) {
+                    auto *orig_sa = static_cast<SAFEARRAY **>(inner.byref);
+                    SAFEARRAY *sa_val = nullptr;
+                    if (!tt_probe_peek_copy(&sa_val, orig_sa, sizeof(sa_val))) {
+                        tt_heap_free(ent.guest_var);
+                        return E_INVALIDARG;
+                    }
+                    ent.orig_sa = orig_sa;
+                    ent.guest_sa = static_cast<SAFEARRAY **>(tt_heap_alloc(sizeof(SAFEARRAY *), false));
+                    if (!ent.guest_sa) {
+                        tt_heap_free(ent.guest_var);
+                        return E_OUTOFMEMORY;
+                    }
+                    *ent.guest_sa = sa_val;
+                    inner.byref = ent.guest_sa;
+                }
+                *ent.guest_var = inner;
+                byrefs->items.push_back(ent);
+                arg.pvarVal = ent.guest_var;
+            } else if ((arg.vt & (VT_ARRAY | VT_BYREF)) == (VT_ARRAY | VT_BYREF) && is_high(arg.byref)) {
+                auto *orig_sa = static_cast<SAFEARRAY **>(arg.byref);
+                SAFEARRAY **found_gsa = nullptr;
+                if (byrefs) {
+                    for (const auto &e : byrefs->items) {
+                        if (e.orig_sa == orig_sa) { found_gsa = e.guest_sa; break; }
+                    }
+                }
+                if (found_gsa) { arg.byref = found_gsa; continue; }
+                SAFEARRAY *sa_val = nullptr;
+                if (!tt_probe_peek_copy(&sa_val, orig_sa, sizeof(sa_val))) return E_INVALIDARG;
+                if (!ensure_byrefs() || !tt::try_vec_grow(byrefs->items, byrefs->items.size() + 1u))
+                    return E_OUTOFMEMORY;
+                StagedByrefEntry ent{};
+                ent.orig_sa = orig_sa;
+                ent.guest_sa = static_cast<SAFEARRAY **>(tt_heap_alloc(sizeof(SAFEARRAY *), false));
+                if (!ent.guest_sa) return E_OUTOFMEMORY;
+                *ent.guest_sa = sa_val;
+                byrefs->items.push_back(ent);
+                arg.byref = ent.guest_sa;
+            }
+        }
+    }
+    if (sdp.cNamedArgs > 0 && is_high(sdp.rgdispidNamedArgs)) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)sdp.cNamedArgs, sizeof(DISPID), &bytes)) return E_OUTOFMEMORY;
+        void *p = nullptr;
+        HRESULT hr = stage_guest_peek_s(refs, sdp.rgdispidNamedArgs, bytes, &p);
+        if (hr < 0) return hr;
+        sdp.rgdispidNamedArgs = static_cast<DISPID *>(p);
+        need_dp = true;
+    }
+    if (need_dp) {
+        auto *gdp = static_cast<DISPPARAMS *>(stage_guest_bytes_s(refs, &sdp, sizeof(sdp)));
+        if (!gdp) return E_OUTOFMEMORY;
+        *out_dp = gdp;
+    }
+    if (byrefs) byrefs->commit = true;
+    return S_OK;
+#endif
+}
+
 static inline HRESULT guest_disp_invoke(IDispatch *disp, DISPID id, LCID lcid, WORD flags,
                                         DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae)
 {
@@ -573,8 +757,11 @@ static inline HRESULT guest_disp_invoke(IDispatch *disp, DISPID id, LCID lcid, W
     GUID kNull{};
     auto *giid = static_cast<GUID *>(stage_guest_bytes_s(refs, &kNull, sizeof(kNull)));
     if (!giid) return E_OUTOFMEMORY;
+    DISPPARAMS *gdp = dp;
+    HRESULT shr = stage_guest_dispparams_s(refs, dp, &gdp);
+    if (shr < 0) return shr;
     tt::AppCall app;
-    return disp->Invoke(id, *giid, lcid, flags, dp, res, ei, ae);
+    return disp->Invoke(id, *giid, lcid, flags, gdp, res, ei, ae);
 }
 
 static inline void guest_deferred_fill_in(EXCEPINFO *ei)
@@ -2106,8 +2293,10 @@ class DictionaryObj final : public IDictionary_ {
                 return E_POINTER;
             if (pCeltFetched) *pCeltFetched = 0;
             if (celt == 0) return S_OK;
-            auto *held = new (std::nothrow) std::vector<VarBox>();
-            if (!held) return E_OUTOFMEMORY;
+            SelfPinS<LiveEnum> self_pin(this);
+            tt::BoxVec<VarBox> held_box;
+            if (!held_box.v) return E_OUTOFMEMORY;
+            std::vector<VarBox> *held = held_box.v;
             uint64_t orig_seq = 0, new_seq = 0;
             bool orig_end = false, new_end = false, oom = false;
             pthread_mutex_lock(&emu_);
@@ -2130,11 +2319,7 @@ class DictionaryObj final : public IDictionary_ {
             new_seq = last_seq_;
             new_end = at_end_;
             pthread_mutex_unlock(&emu_);
-            if (oom) { delete held; return E_OUTOFMEMORY; }
-
-            SelfPinS<LiveEnum> self_pin(this);
-            tt::CallRefs refs;
-            refs.hold(held, [](void *x) { delete static_cast<std::vector<VarBox> *>(x); });
+            if (oom) return E_OUTOFMEMORY;
             if (held->empty()) return S_FALSE;
             auto rollback_cursor = [&]() {
                 pthread_mutex_lock(&emu_);
@@ -2591,18 +2776,16 @@ public:
         if (!pItemsArray || !tt_mem_writable(pItemsArray, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(pItemsArray);
         SelfPinS<DictionaryObj> self_pin(this);
-        tt::CallRefs refs;
-        auto *snap = new (std::nothrow) std::vector<VarBox>();
-        if (!snap) return E_OUTOFMEMORY;
-        refs.hold(snap, [](void *x) { delete static_cast<std::vector<VarBox> *>(x); });
+        tt::BoxVec<VarBox> snap;
+        if (!snap.v) return E_OUTOFMEMORY;
         bool oom = false;
         pthread_mutex_lock(&mu_);
-        if (!tt::try_vec_grow(*snap, entries_.size())) oom = true;
-        else for (const Entry &e : entries_) snap->push_back(e.val);
+        if (!tt::try_vec_grow(*snap.v, entries_.size())) oom = true;
+        else for (const Entry &e : entries_) snap.v->push_back(e.val);
         pthread_mutex_unlock(&mu_);
         if (oom) return E_OUTOFMEMORY;
 
-        SAFEARRAY *sa = make_varbox_safearray(*snap);
+        SAFEARRAY *sa = make_varbox_safearray(*snap.v);
         if (!sa) return E_OUTOFMEMORY;
         VARIANT rv;
         tt_VariantInit(&rv);
@@ -2653,18 +2836,16 @@ public:
         if (!tt_mem_writable(pKeysArray, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(pKeysArray);
         SelfPinS<DictionaryObj> self_pin(this);
-        tt::CallRefs refs;
-        auto *snap = new (std::nothrow) std::vector<VarBox>();
-        if (!snap) return E_OUTOFMEMORY;
-        refs.hold(snap, [](void *x) { delete static_cast<std::vector<VarBox> *>(x); });
+        tt::BoxVec<VarBox> snap;
+        if (!snap.v) return E_OUTOFMEMORY;
         bool oom = false;
         pthread_mutex_lock(&mu_);
-        if (!tt::try_vec_grow(*snap, entries_.size())) oom = true;
-        else for (const Entry &e : entries_) snap->push_back(e.key);
+        if (!tt::try_vec_grow(*snap.v, entries_.size())) oom = true;
+        else for (const Entry &e : entries_) snap.v->push_back(e.key);
         pthread_mutex_unlock(&mu_);
         if (oom) return E_OUTOFMEMORY;
 
-        SAFEARRAY *sa = make_varbox_safearray(*snap);
+        SAFEARRAY *sa = make_varbox_safearray(*snap.v);
         if (!sa) return E_OUTOFMEMORY;
         VARIANT rv;
         tt_VariantInit(&rv);
@@ -9196,8 +9377,12 @@ static inline HRESULT guest_dex_invoke(IDispatchEx_ *dex, DISPID id, LCID lcid, 
                                        DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, IServiceProvider_ *sp)
 {
     if (!dex || !probe_com_vtable(dex, 9)) return E_FAIL;
+    tt::CallRefs refs;
+    DISPPARAMS *gdp = dp;
+    HRESULT shr = stage_guest_dispparams_s(refs, dp, &gdp);
+    if (shr < 0) return shr;
     tt::AppCall app;
-    return dex->InvokeEx(id, lcid, flags, dp, res, ei, sp);
+    return dex->InvokeEx(id, lcid, flags, gdp, res, ei, sp);
 }
 
 static inline HRESULT guest_dex_del_name(IDispatchEx_ *dex, BSTR name, DWORD grf)
@@ -9212,6 +9397,14 @@ static inline HRESULT guest_dex_del_id(IDispatchEx_ *dex, DISPID id)
     if (!dex || !probe_com_vtable(dex, 11)) return E_FAIL;
     tt::AppCall app;
     return dex->DeleteMemberByDispID(id);
+}
+
+static void drop_site_box(void *x)
+{
+    auto *b = static_cast<ComBox<IActiveScriptSite_> *>(x);
+    ComBox<IActiveScriptSite_> local(std::move(*b));
+    delete b;
+    if (tt_unwind_ending) (void)local.detach();
 }
 
 template <typename T>
@@ -12446,7 +12639,7 @@ static ComBox<IUnknown> script_fetch_item_unk(const std::shared_ptr<ScriptRuntim
         if (!found || !allow_lazy || !site_ref || !probe_com_vtable(site_ref->ptr, 11)) return {};
         site_holder = new (std::nothrow) ComBox<IActiveScriptSite_>(std::move(site_ref));
         if (!site_holder) return {};
-        g_refs.hold(site_holder, [](void *x) { delete static_cast<ComBox<IActiveScriptSite_> *>(x); });
+        g_refs.hold(site_holder, drop_site_box);
         canon_box = new (std::nothrow) std::u16string(std::move(canonical_name));
         if (!canon_box) return {};
         g_refs.hold(canon_box, [](void *x) { delete static_cast<std::u16string *>(x); });
@@ -29178,19 +29371,20 @@ public:
         tt::CallRefs refs;
         /* Collect cyclic VBScript class instances & invoke Class_Terminate before tearing down host items */
         if (rt_->is_vbscript) {
-            auto *live = new (std::nothrow) std::vector<ComBox<ScriptDispatchObj>>();
-            if (live) {
-                refs.hold(live, [](void *x) { delete static_cast<std::vector<ComBox<ScriptDispatchObj>> *>(x); });
-                pthread_mutex_lock(&rt_->mu);
-                for (ScriptDispatchObj *inst : rt_->vbs_live_instances) {
-                    if (inst && inst->try_addref()) {
-                        if (auto b = adopt_com(inst)) live->push_back(std::move(b));
+            tt::BoxVec<ComBox<ScriptDispatchObj>> live;
+            if (live.v) {
+                {
+                    tt::ScopedLock lk(rt_->mu);
+                    if (tt::try_vec_grow(*live.v, rt_->vbs_live_instances.size())) {
+                        for (ScriptDispatchObj *inst : rt_->vbs_live_instances) {
+                            if (inst && inst->try_addref()) {
+                                if (auto b = adopt_com(inst)) live.v->push_back(std::move(b));
+                            }
+                        }
                     }
                 }
-                pthread_mutex_unlock(&rt_->mu);
-                for (auto &b : *live) b->ptr->run_vbs_terminate();
-                for (auto &b : *live) b->ptr->clear_tree();
-                refs.undo(live);
+                for (auto &b : *live.v) b->ptr->run_vbs_terminate();
+                for (auto &b : *live.v) b->ptr->clear_tree();
             }
         }
         IActiveScriptSite_ *old_p = nullptr;
@@ -29261,7 +29455,7 @@ public:
             if (nm_box->empty()) return S_OK; /* Win11 26100 S126-RP-06: L"" returns S_OK on JScript & VBScript without polluting named_items */
             site_holder = new (std::nothrow) ComBox<IActiveScriptSite_>(std::move(site_ref));
             if (!site_holder) return E_OUTOFMEMORY;
-            refs.hold(site_holder, [](void *x) { delete static_cast<ComBox<IActiveScriptSite_> *>(x); });
+            refs.hold(site_holder, drop_site_box);
         }
 
         ComBox<IUnknown> unk_box;
@@ -30687,9 +30881,9 @@ public:
             tt::AppCall app;
             hr = disp->GetTypeInfo(0, 0x0400 /* LOCALE_USER_DEFAULT */, &ti);
         }
+        if (SUCCEEDED(hr) && ti) refs.hold(ti, release_com_safe);
         refs.undo(disp);
         if (FAILED(hr) || !ti) return nullptr;
-        refs.hold(ti, release_com_safe);
         auto *nti = new (std::nothrow) GuestRef<ITypeInfo>(ti);
         if (nti) {
             tt::UnwindUndo nti_u(nti, [](void *x) { delete static_cast<GuestRef<ITypeInfo> *>(x); });

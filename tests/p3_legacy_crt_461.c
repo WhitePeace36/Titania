@@ -306,9 +306,16 @@ static void test_msvcrtd(HMODULE hMsvc)
     int *(__cdecl *f_p_assert)(void) = GPA(hDbg, "__p__crtAssertBusy", int *(__cdecl *)(void));
     long *(__cdecl *f_p_break)(void) = GPA(hDbg, "__p__crtBreakAlloc", long *(__cdecl *)(void));
     int *(__cdecl *f_p_flag)(void) = GPA(hDbg, "__p__crtDbgFlag", int *(__cdecl *)(void));
+#ifdef _WIN64
     CHECK(p_assert_busy && f_p_assert && f_p_assert() == p_assert_busy, "_crtAssertBusy accessor match");
     CHECK(p_break_alloc && f_p_break && f_p_break() == p_break_alloc, "_crtBreakAlloc accessor match");
     CHECK(p_dbg_flag && f_p_flag && f_p_flag() == p_dbg_flag, "_crtDbgFlag accessor match");
+#else
+    /* H49-ABI-02: on i386 non-LAA, __p__crt* returns <2 GiB guest-mirrored cells synchronized with _CrtSet*. */
+    CHECK(p_assert_busy && f_p_assert && f_p_assert() && (uintptr_t)f_p_assert() < 0x80000000u && *f_p_assert() == *p_assert_busy, "_crtAssertBusy accessor <2GiB");
+    CHECK(p_break_alloc && f_p_break && f_p_break() && (uintptr_t)f_p_break() < 0x80000000u && *f_p_break() == *p_break_alloc, "_crtBreakAlloc accessor <2GiB");
+    CHECK(p_dbg_flag && f_p_flag && f_p_flag() && (uintptr_t)f_p_flag() < 0x80000000u && *f_p_flag() == *p_dbg_flag, "_crtDbgFlag accessor <2GiB");
+#endif
 
     /* 2. _CrtSetDbgFlag / _CrtSetBreakAlloc */
     int (__cdecl *p_SetDbgFlag)(int) = GPA(hDbg, "_CrtSetDbgFlag", int (__cdecl *)(int));

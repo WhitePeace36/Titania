@@ -2630,9 +2630,9 @@ struct CERT_SERVER_OCSP_RESPONSE_CONTEXT_ {
     DWORD cbEncodedOcspResponse;
 };
 struct OcspRespCtxObj {
-    CERT_SERVER_OCSP_RESPONSE_CONTEXT_ pub{};
+    CERT_SERVER_OCSP_RESPONSE_CONTEXT_ *pub = nullptr;
     std::atomic<int> refs{1};
-    std::vector<BYTE> der;
+    ~OcspRespCtxObj() { if (pub) tt_heap_free(pub); }
 };
 struct ServerOcspObj {
     DWORD magic = 0x5053434Fu;
@@ -2901,7 +2901,7 @@ static WINAPI void tt_CertCloseServerOcspResponse(void *h, DWORD flags)
         }
     }
     if (obj) {
-        if (obj->cached) ocsp_ctx_release_by_key((uintptr_t)&obj->cached->pub);
+        if (obj->cached) ocsp_ctx_release_by_key((uintptr_t)obj->cached->pub);
         if (obj->leaf) cert_free(obj->leaf);
         if (obj->issuer) cert_free(obj->issuer);
         obj->magic = 0;
@@ -2937,7 +2937,7 @@ static WINAPI const void *tt_CertGetServerOcspResponseContext(void *h, DWORD fla
         tt_CertCloseServerOcspResponse(h, 0);
     }
     if (!found) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    if (cached) return &cached->pub;
+    if (cached) return cached->pub;
     if (!leaf) { tt_set_last_error(E_NOT_FOUND); return nullptr; }
 
     /* Collect OCSP AIA URLs from the leaf certificate */
@@ -3011,16 +3011,25 @@ static WINAPI const void *tt_CertGetServerOcspResponseContext(void *h, DWORD fla
         tt_set_last_error(E_NOT_FOUND);
         return nullptr;
     }
-    auto *ctx = new (std::nothrow) OcspRespCtxObj();
-    if (!ctx || !tt::try_vec_grow(ctx->der, resp_der.size())) {
-        delete ctx;
+    const size_t hdr_sz = (sizeof(CERT_SERVER_OCSP_RESPONSE_CONTEXT_) + 7u) & ~(size_t)7u;
+    size_t slab_sz = 0;
+    if (!tt::checked_add(hdr_sz, resp_der.size(), &slab_sz)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    ctx->der.assign(resp_der.data(), resp_der.data() + resp_der.size());
-    ctx->pub.cbSize = sizeof(CERT_SERVER_OCSP_RESPONSE_CONTEXT_);
-    ctx->pub.pbEncodedOcspResponse = ctx->der.data();
-    ctx->pub.cbEncodedOcspResponse = (DWORD)ctx->der.size();
+    auto *pub = static_cast<CERT_SERVER_OCSP_RESPONSE_CONTEXT_ *>(tt_heap_alloc(slab_sz, true));
+    auto *ctx = pub ? new (std::nothrow) OcspRespCtxObj() : nullptr;
+    if (!ctx) {
+        if (pub) tt_heap_free(pub);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    BYTE *der_dst = reinterpret_cast<BYTE *>(pub) + hdr_sz;
+    memcpy(der_dst, resp_der.data(), resp_der.size());
+    pub->cbSize = sizeof(CERT_SERVER_OCSP_RESPONSE_CONTEXT_);
+    pub->pbEncodedOcspResponse = der_dst;
+    pub->cbEncodedOcspResponse = (DWORD)resp_der.size();
+    ctx->pub = pub;
 
     OcspRespCtxObj *ret = ctx;
     bool discard_new = false;
@@ -3035,7 +3044,7 @@ static WINAPI const void *tt_CertGetServerOcspResponseContext(void *h, DWORD fla
         } else if (!try_umap_insert_probe(g_ocsp_ctxs)) {
             oom = true;
         } else {
-            g_ocsp_ctxs.emplace((uintptr_t)&ctx->pub, ctx);
+            g_ocsp_ctxs.emplace((uintptr_t)ctx->pub, ctx);
             if (it2 != g_ocsp_objs.end()) {
                 ctx->refs.fetch_add(1, std::memory_order_relaxed); /* one for cache, one for caller */
                 it2->second->cached = ctx;
@@ -3048,7 +3057,7 @@ static WINAPI const void *tt_CertGetServerOcspResponseContext(void *h, DWORD fla
         return nullptr;
     }
     if (discard_new) delete ctx;
-    return &ret->pub;
+    return ret->pub;
 }
 static WINAPI void tt_CertAddRefServerOcspResponseContext(const void *ctx)
 {

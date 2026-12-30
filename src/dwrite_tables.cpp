@@ -530,6 +530,7 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
     IDWriteFontFace *face = nullptr;
     ~ColorRuns()
     {
+        if (g_slab) { tt_heap_free(g_slab); g_slab = nullptr; }
         if (IDWriteFontFace *f = face) {
             face = nullptr;
             if (tt_probe_com_iface(f, 3, true)) { tt::AppCall app; f->Release(); }
@@ -546,8 +547,12 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
     FLOAT x = 0, y = 0;
     DWRITE_GLYPH_IMAGE_FORMATS_ image_format = DWRITE_GLYPH_IMAGE_FORMATS_COLR_;
     int measuring_mode = 0;
-    TryVec<UINT16> cur_glyphs;
     DWRITE_COLOR_GLYPH_RUN1_ cur = {};
+    void *g_slab = nullptr;
+    DWRITE_COLOR_GLYPH_RUN1_ *g_cur = nullptr;
+    UINT16 *g_cur_glyphs = nullptr;
+    FLOAT *g_adv = nullptr;
+    DWRITE_GLYPH_OFFSET_ *g_off = nullptr;
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -565,25 +570,26 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
         if (!has_run || !tt_mem_writable(has_run, sizeof *has_run) || !tt_probe_poke_copy(has_run, &out_v, sizeof out_v))
             return E_INVALIDARG;
         valid = false;
+        if (!g_cur) return E_OUTOFMEMORY;
         UINT32 n = (UINT32)glyphs.size();
         for (; layer < depth; layer++, next = 0) {
             while (next < n && of[next]->size() <= layer) next++;
             if (next == n) continue;
             UINT32 first = next;
             UINT16 color = (*of[first])[layer].color;
-            cur_glyphs.clear();
+            UINT32 cnt = 0;
             for (; next < n && of[next]->size() > layer && (*of[next])[layer].color == color; next++) {
-                if (!cur_glyphs.try_push_back((*of[next])[layer].glyph)) return E_OUTOFMEMORY;
+                g_cur_glyphs[cnt++] = (*of[next])[layer].glyph;
             }
-            cur.base.glyphRun.glyphCount = next - first;
-            cur.base.glyphRun.glyphIndices = cur_glyphs.data();
-            cur.base.glyphRun.glyphAdvances = adv.data() + first;
-            cur.base.glyphRun.glyphOffsets = off.empty() ? nullptr : off.data() + first;
-            cur.base.baselineOriginX = x + pen[first]; cur.base.baselineOriginY = y;
-            cur.base.paletteIndex = color;
-            cur.base.runColor = color < palette.size() ? palette[color] : DWRITE_COLOR_F_{ 0, 0, 0, 0 };
-            cur.glyphImageFormat = image_format;
-            cur.measuringMode = measuring_mode;
+            g_cur->base.glyphRun.glyphCount = cnt;
+            g_cur->base.glyphRun.glyphIndices = cnt ? g_cur_glyphs : nullptr;
+            g_cur->base.glyphRun.glyphAdvances = g_adv ? g_adv + first : nullptr;
+            g_cur->base.glyphRun.glyphOffsets = g_off ? g_off + first : nullptr;
+            g_cur->base.baselineOriginX = x + pen[first]; g_cur->base.baselineOriginY = y;
+            g_cur->base.paletteIndex = color;
+            g_cur->base.runColor = color < palette.size() ? palette[color] : DWRITE_COLOR_F_{ 0, 0, 0, 0 };
+            g_cur->glyphImageFormat = image_format;
+            g_cur->measuringMode = measuring_mode;
             out_v = TRUE;
             if (!tt_probe_poke_copy(has_run, &out_v, sizeof out_v)) return E_INVALIDARG;
             valid = true;
@@ -594,14 +600,14 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
     HRESULT WINAPI GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN_ **run) override
     {
         if (!run || !tt_mem_writable(run, sizeof *run)) return E_INVALIDARG;
-        const DWRITE_COLOR_GLYPH_RUN_ *v = valid ? &cur.base : nullptr;
+        const DWRITE_COLOR_GLYPH_RUN_ *v = (valid && g_cur) ? &g_cur->base : nullptr;
         if (!tt_probe_poke_copy(run, &v, sizeof v)) return E_INVALIDARG;
         return valid ? S_OK : E_NOT_VALID_STATE_;
     }
     HRESULT WINAPI GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN1_ **run) override
     {
         if (!run || !tt_mem_writable(run, sizeof *run)) return E_INVALIDARG;
-        const DWRITE_COLOR_GLYPH_RUN1_ *v = valid ? &cur : nullptr;
+        const DWRITE_COLOR_GLYPH_RUN1_ *v = (valid && g_cur) ? g_cur : nullptr;
         if (!tt_probe_poke_copy(run, &v, sizeof v)) return E_INVALIDARG;
         return valid ? S_OK : E_NOT_VALID_STATE_;
     }
@@ -1283,6 +1289,33 @@ HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *a
     if (!r->pen.try_reserve(r->adv.size())) return E_OUTOFMEMORY;
     for (FLOAT a : r->adv) { if (!r->pen.try_push_back(pen)) return E_OUTOFMEMORY; pen += run->bidiLevel & 1 ? -a : a; }
     r->x = x; r->y = y;
+    {
+        auto align8 = [](size_t v, size_t *out_v) {
+            if (v > SIZE_MAX - 7u) return false;
+            *out_v = (v + 7u) & ~(size_t)7u;
+            return true;
+        };
+        size_t ng = r->glyphs.size(), na = r->adv.size(), no = r->off.size();
+        size_t off_g = 0, off_a = 0, off_o = 0, b_g = 0, b_a = 0, b_o = 0, tmp = 0, total = 0;
+        if (!align8(sizeof(DWRITE_COLOR_GLYPH_RUN1_), &off_g) ||
+            !tt::checked_mul(ng, sizeof(UINT16), &b_g) ||
+            !tt::checked_add(off_g, b_g, &tmp) || !align8(tmp, &off_a) ||
+            !tt::checked_mul(na, sizeof(FLOAT), &b_a) ||
+            !tt::checked_add(off_a, b_a, &tmp) || !align8(tmp, &off_o) ||
+            !tt::checked_mul(no, sizeof(DWRITE_GLYPH_OFFSET_), &b_o) ||
+            !tt::checked_add(off_o, b_o, &total))
+            return E_OUTOFMEMORY;
+        BYTE *slab = static_cast<BYTE *>(tt_heap_alloc(total, true));
+        if (!slab) return E_OUTOFMEMORY;
+        r->g_slab = slab;
+        r->g_cur = reinterpret_cast<DWRITE_COLOR_GLYPH_RUN1_ *>(slab);
+        r->g_cur_glyphs = ng ? reinterpret_cast<UINT16 *>(slab + off_g) : nullptr;
+        r->g_adv = na ? reinterpret_cast<FLOAT *>(slab + off_a) : nullptr;
+        r->g_off = no ? reinterpret_cast<DWRITE_GLYPH_OFFSET_ *>(slab + off_o) : nullptr;
+        *r->g_cur = r->cur;
+        if (b_a) memcpy(r->g_adv, r->adv.data(), b_a);
+        if (b_o) memcpy(r->g_off, r->off.data(), b_o);
+    }
     if (!tt_probe_com_iface(run->fontFace, 3, true)) return E_INVALIDARG;
     { tt::AppCall app; run->fontFace->AddRef(); }
     raw->face = run->fontFace;
