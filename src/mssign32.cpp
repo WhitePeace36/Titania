@@ -18,6 +18,7 @@
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/host_io.h"
 #include "util/k32_alloc.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -284,13 +285,10 @@ bool read_win_handle(HANDLE hFile, std::vector<uint8_t> &out)
 {
     out.clear();
     if (!hFile || hFile == (HANDLE)(intptr_t)-1) return false;
-    typedef BOOL (WINAPI *readfile_t)(HANDLE, void *, DWORD, DWORD *, void *);
-    auto rf = (readfile_t)tt_builtin_lookup("kernel32", "ReadFile");
-    if (!rf) return false;
     uint8_t chunk[2048];
     for (;;) {
         DWORD got = 0;
-        if (!rf(hFile, chunk, sizeof chunk, &got, nullptr)) {
+        if (!tt_file_read_host(hFile, chunk, sizeof chunk, &got, nullptr)) {
             explicit_bzero(chunk, sizeof chunk);
             if (!out.empty()) explicit_bzero(out.data(), out.size());
             out.clear();
@@ -327,14 +325,11 @@ bool check_win_path_regular_nofollow(const WCHAR *win_path)
 bool write_win_handle(HANDLE hFile, const uint8_t *data, size_t len)
 {
     if (!hFile || hFile == (HANDLE)(intptr_t)-1) return false;
-    typedef BOOL (WINAPI *writefile_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    auto wf = (writefile_t)tt_builtin_lookup("kernel32", "WriteFile");
-    if (!wf) return false;
     size_t off = 0;
     while (off < len) {
         DWORD step = (len - off > 0x100000u) ? 0x100000u : (DWORD)(len - off);
         DWORD written = 0;
-        if (!wf(hFile, data + off, step, &written, nullptr) || written == 0) return false;
+        if (!tt_file_write_host(hFile, data + off, step, &written, nullptr) || written == 0) return false;
         off += written;
     }
     return true;

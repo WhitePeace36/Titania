@@ -16,6 +16,7 @@
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/host_io.h"
 #include "util/istream_read.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -979,7 +980,7 @@ GpStatus read_file(const WCHAR *name, wic_buf &v)
         while (rem > 0) {
             DWORD want = (DWORD)std::min<size_t>(rem, 64u << 20);
             DWORD got = 0;
-            if (!g.ReadFile(h, v.p + off, want, &got, nullptr) || !got || got > want) { st = GenericError; break; }
+            if (!tt_file_read_host(h, v.p + off, want, &got, nullptr) || !got || got > want) { st = GenericError; break; }
             off += got;
             rem -= got;
         }

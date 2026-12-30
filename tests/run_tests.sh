@@ -9979,6 +9979,7 @@ run "test_h50_p1_uni8_hash_b_1440 (Bug Hunt 50 H50-UNI-08 batch B hash probe uni
 run "test_h50_p1_uni8_hash_d_1440 (Bug Hunt 50 H50-UNI-08 batch D hash probe unification onto tt::try_hash_insert_probe across 20 files)" "TEST_H50_P1_UNI8_HASH_D_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h50_p1_uni8_hash_d_1440.exe
 run "test_h47_p1_str_inline_a_1440 (Bug Hunt 47 H47-SIB-02 P1-D top 12 inline guest C-string hotspots)" "TEST_H47_P1_STR_INLINE_A_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h47_p1_str_inline_a_1440.exe
 run "test_h50_p1_uni8_hash_e_1440 (Bug Hunt 50 H50-UNI-08 batch E hash probe unification onto tt::try_hash_insert_probe across 27 subsystems)" "TEST_H50_P1_UNI8_HASH_E_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h50_p1_uni8_hash_e_1440.exe
+run "test_h51_p0_abi1_uni2_1440 (Bug Hunt 51 P0 H51-ABI-01 host_io 10 modules, H51-UNI-02 SelfPin/ComBoxNode, H51-DLK-01/02/03, H51-AV-04/05, H51-COM-04)" "TEST_H51_P0_ABI1_UNI2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p0_abi1_uni2_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

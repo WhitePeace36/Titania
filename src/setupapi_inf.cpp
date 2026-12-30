@@ -3494,11 +3494,15 @@ struct CabIterState {
     CabIterPending cur_pd;
     CabIterState *retired_next = nullptr;
     void close_out() {
-        tt::NoSuspend ns;
-        HANDLE h = out;
-        tt_object *o = out_obj;
-        out = (HANDLE)-1;
-        out_obj = nullptr;
+        HANDLE h;
+        tt_object *o;
+        {
+            tt::NoSuspend ns;
+            h = out;
+            o = out_obj;
+            out = (HANDLE)-1;
+            out_obj = nullptr;
+        }
         if (h != (HANDLE)-1 && o) tt_handle_close_if(h, o);
         if (o) tt_object_release(o);
     }
@@ -3529,7 +3533,7 @@ static void cab_iter_unwind(void *p)
 {
     auto *st = static_cast<CabIterState *>(p);
     if (!st) return;
-    if (tt_unwind_ending) {
+    if (tt_unwind_ending || tt_nosuspend) {
         {
             tt::PlainLock l(g_cab_retire_lock);
             st->retired_next = g_cab_retire_head;
@@ -3547,16 +3551,17 @@ BOOL iterate_cabinet_in(const void *cab_in, bool wide, file_cb cb, void *ctx)
 {
     drain_retired_cab_states();
     tt::UnwindUndo st_undo(nullptr, cab_iter_unwind, /*at_end=*/true);
-    CabIterState *st = nullptr;
+    CabIterState *st = new (std::nothrow) CabIterState();
+    if (!st) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     {
         tt::NoSuspend ns;
-        st = new (std::nothrow) CabIterState();
-        if (!st) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
         st_undo.held(st);
     }
     auto finish_ret = [&](BOOL ret) -> BOOL {
-        tt::NoSuspend ns;
-        st_undo.end();
+        {
+            tt::NoSuspend ns;
+            st_undo.end();
+        }
         delete st;
         return ret;
     };

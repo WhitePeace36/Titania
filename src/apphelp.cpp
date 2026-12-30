@@ -21,6 +21,7 @@
 #include <vector>
 #include "util/lru_map.h"
 #include "util/file_save.h"
+#include "util/host_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
@@ -965,13 +966,11 @@ bool pdb_read_file_from_disk(const std::u16string &path, std::vector<BYTE> &out)
 {
     typedef HANDLE (WINAPI *create_file_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *get_size_ex_t)(HANDLE, int64_t *);
-    typedef BOOL (WINAPI *read_file_t)(HANDLE, void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *close_handle_t)(HANDLE);
     auto fn_create = (create_file_t)tt_builtin_lookup("kernel32", "CreateFileW");
     auto fn_size = (get_size_ex_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto fn_read = (read_file_t)tt_builtin_lookup("kernel32", "ReadFile");
     auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!fn_create || !fn_size || !fn_read || !fn_close) {
+    if (!fn_create || !fn_size || !fn_close) {
         tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
         return false;
     }
@@ -999,7 +998,7 @@ bool pdb_read_file_from_disk(const std::u16string &path, std::vector<BYTE> &out)
     while (got_total < out.size()) {
         DWORD chunk = (DWORD)std::min<size_t>(out.size() - got_total, 65536u);
         DWORD got = 0;
-        if (!fn_read(hf, out.data() + got_total, chunk, &got, nullptr)) {
+        if (!tt_file_read_host(hf, out.data() + got_total, chunk, &got, nullptr)) {
             fn_close(hf);
             tt_set_last_error(ERROR_INVALID_DATA);
             return false;
@@ -1437,13 +1436,11 @@ bool read_file_head(const std::u16string &path, std::vector<BYTE> &out, int64_t 
 {
     typedef HANDLE (WINAPI *create_file_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *get_size_ex_t)(HANDLE, int64_t *);
-    typedef BOOL (WINAPI *read_file_t)(HANDLE, void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *close_handle_t)(HANDLE);
     auto fn_create = (create_file_t)tt_builtin_lookup("kernel32", "CreateFileW");
     auto fn_size = (get_size_ex_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto fn_read = (read_file_t)tt_builtin_lookup("kernel32", "ReadFile");
     auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!fn_create || !fn_size || !fn_read || !fn_close) return false;
+    if (!fn_create || !fn_size || !fn_close) return false;
     HANDLE hf = fn_create((const WCHAR *)path.c_str(), 0x80000000u, 3u, nullptr, 3u, 0x80u, nullptr);
     if (!hf || hf == INVALID_HANDLE_VALUE) return false;
     int64_t fsz = 0;
@@ -1455,7 +1452,7 @@ bool read_file_head(const std::u16string &path, std::vector<BYTE> &out, int64_t 
     size_t to_read = (size_t)std::min<int64_t>(fsz, 65536);
     out.resize(to_read);
     DWORD got = 0;
-    if (to_read > 0 && !fn_read(hf, out.data(), (DWORD)to_read, &got, nullptr)) {
+    if (to_read > 0 && !tt_file_read_host(hf, out.data(), (DWORD)to_read, &got, nullptr)) {
         fn_close(hf);
         return false;
     }
@@ -2053,13 +2050,11 @@ static WINAPI BOOL tt_SdbWriteBinaryTagFromFile(PDB pdb, TAG tag, LPCWSTR path)
     if (!read_wstr(path, fpath) || fpath.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     typedef HANDLE (WINAPI *create_file_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *get_size_ex_t)(HANDLE, int64_t *);
-    typedef BOOL (WINAPI *read_file_t)(HANDLE, void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *close_handle_t)(HANDLE);
     auto fn_create = (create_file_t)tt_builtin_lookup("kernel32", "CreateFileW");
     auto fn_size = (get_size_ex_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto fn_read = (read_file_t)tt_builtin_lookup("kernel32", "ReadFile");
     auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!fn_create || !fn_size || !fn_read || !fn_close) return FALSE;
+    if (!fn_create || !fn_size || !fn_close) return FALSE;
     HANDLE hf = fn_create((const WCHAR *)fpath.c_str(), 0x80000000u, 3u, nullptr, 3u, 0x80u, nullptr);
     if (!hf || hf == INVALID_HANDLE_VALUE) return FALSE;
     int64_t fsz = 0;
@@ -2077,7 +2072,7 @@ static WINAPI BOOL tt_SdbWriteBinaryTagFromFile(PDB pdb, TAG tag, LPCWSTR path)
     while (pos < (size_t)fsz) {
         DWORD chunk = (DWORD)std::min<size_t>((size_t)fsz - pos, 65536u);
         DWORD got = 0;
-        if (!fn_read(hf, buf + pos, chunk, &got, nullptr) || got == 0) break;
+        if (!tt_file_read_host(hf, buf + pos, chunk, &got, nullptr) || got == 0) break;
         pos += got;
     }
     fn_close(hf);

@@ -1029,55 +1029,26 @@ HRESULT WINAPI PersistStream::IsDirty()
  * so a link at the very end of a stream without a terminal block does not read at the end either. */
 namespace {
 using LinkSelfPin = tt::SelfPin<ShellLink>;
-struct LinkBuf {
-    uint8_t *data = nullptr;
-    size_t size = 0;
-    size_t cap = 0;
-    static void drop(void *x)
-    {
-        auto *b = static_cast<LinkBuf *>(x);
-        if (b->data) tt_heap_free(b->data);
-        delete b;
-    }
-};
 struct LinkReader {
     IStream_ *s;
-    LinkBuf *lb;
+    tt::TryBuf *lb;
     uint64_t left = ~0ull;   /* bytes up to the end of the stream (~0: unknown) */
     HRESULT hr = S_OK;
     bool at_end = false;     /* the last take found nothing at all (no error) */
-    bool take(size_t n)
+    bool take(uint64_t n)
     {
         if (!n) return true;
-        size_t at = lb->size, need = 0;
-        if (!tt::checked_add(at, n, &need)) { hr = E_OUTOFMEMORY; return false; }
+        size_t at = lb->size();
         if (n > left) left = ~0ull;   /* the structure goes on past the claimed size: Stat is wrong, Windows ignores it */
-        if (need > lb->cap) {
-            size_t ncap = lb->cap ? lb->cap : 512;
-            while (ncap < need) {
-                if (ncap > SIZE_MAX / 2) { ncap = need; break; }
-                ncap *= 2;
-            }
-            uint8_t *p = (uint8_t *)tt_heap_alloc(ncap, false);
-            if (!p && ncap > need) { ncap = need; p = (uint8_t *)tt_heap_alloc(ncap, false); }
-            if (!p) { hr = E_OUTOFMEMORY; return false; }
-            if (lb->data) {
-                if (lb->size) memcpy(p, lb->data, lb->size);
-                tt_heap_free(lb->data);
-            }
-            lb->data = p;
-            lb->cap = ncap;
-        }
-        size_t total_got = 0;
-        HRESULT r = tt_istream_read_exact(s, lb->data + at, n, &total_got, S_FALSE);
-        lb->size = at + total_got;
+        HRESULT r = tt_istream_read_all(s, *lb, n, /*append=*/true);
+        uint64_t total_got = lb->size() >= at ? (uint64_t)(lb->size() - at) : 0;
         if (left != ~0ull) left = left > total_got ? left - total_got : 0;
         if (r < 0) { hr = r; return false; }
         if (total_got != n) { hr = E_FAIL; at_end = !total_got; return false; }
         return true;
     }
-    uint32_t at32(size_t o) const { uint32_t v; memcpy(&v, lb->data + o, 4); return v; }
-    uint16_t at16(size_t o) const { uint16_t v; memcpy(&v, lb->data + o, 2); return v; }
+    uint32_t at32(size_t o) const { uint32_t v; memcpy(&v, lb->bytes() + o, 4); return v; }
+    uint16_t at16(size_t o) const { uint16_t v; memcpy(&v, lb->bytes() + o, 2); return v; }
 };
 }
 HRESULT WINAPI PersistStream::Load(IStream_ *s)
@@ -1085,50 +1056,43 @@ HRESULT WINAPI PersistStream::Load(IStream_ *s)
     if (!s) return E_POINTER;
     if (!tt_probe_com_slots(s, { 3, 5, 12 }, false)) return E_INVALIDARG;
     LinkSelfPin pin(o);
-    LinkBuf *lb = new (std::nothrow) LinkBuf();
+    tt::Box<tt::TryBuf> lb;
     if (!lb) return E_OUTOFMEMORY;
-    tt::UnwindUndo undo_lb(lb, LinkBuf::drop);
-    LinkReader r{ s, lb };
+    LinkReader r{ s, &*lb };
     STATSTG_ st = {};
     uint64_t pos = 0;
     if (tt_istream_stat(s, &st, sizeof(st), 1 /* STATFLAG_NONAME */) >= 0) {
         if (tt_istream_seek(s, 0, 1 /* STREAM_SEEK_CUR */, &pos) >= 0)
             r.left = st.cbSize > pos ? st.cbSize - pos : 0;
     }
-    auto finish = [&](HRESULT res) -> HRESULT {
-        undo_lb.end();
-        LinkBuf::drop(lb);
-        return res;
-    };
-    if (!r.left) return finish(E_FAIL);   /* an empty stream (or one at its end) is no link: nothing to read */
-    if (!r.take(0x4C)) { o->keep_header(lb->data, lb->size); return finish(r.hr); }
-    if (r.at32(0) != 0x4C) { o->keep_header(lb->data, lb->size); return finish(E_FAIL); }
+    if (!r.left) return E_FAIL;   /* an empty stream (or one at its end) is no link: nothing to read */
+    if (!r.take(0x4C)) { o->keep_header(lb->bytes(), lb->size()); return r.hr; }
+    if (r.at32(0) != 0x4C) { o->keep_header(lb->bytes(), lb->size()); return E_FAIL; }
     DWORD flags = r.at32(20);
     if (flags & LNK_HAS_IDLIST) {
-        if (!r.take(2) || !r.take(r.at16(lb->size - 2))) return finish(r.hr);
+        if (!r.take(2) || !r.take(r.at16(lb->size() - 2))) return r.hr;
     }
     if (flags & LNK_HAS_LINKINFO) {
-        if (!r.take(4)) return finish(r.hr);
-        uint32_t sz = r.at32(lb->size - 4);
-        if (sz < 4 || !r.take(sz - 4)) return finish(r.hr != S_OK ? r.hr : E_FAIL);
+        if (!r.take(4)) return r.hr;
+        uint32_t sz = r.at32(lb->size() - 4);
+        if (sz < 4 || !r.take(sz - 4)) return r.hr != S_OK ? r.hr : E_FAIL;
     }
     static const DWORD sflags[] = { LNK_HAS_NAME, LNK_HAS_RELPATH, LNK_HAS_WORKDIR, LNK_HAS_ARGS, LNK_HAS_ICON };
     for (DWORD f : sflags) {
         if (!(flags & f)) continue;
-        if (!r.take(2)) return finish(r.hr);
-        size_t cnt = r.at16(lb->size - 2);
-        if (!r.take((flags & LNK_UNICODE) ? cnt * 2 : cnt)) return finish(r.hr);
+        if (!r.take(2)) return r.hr;
+        size_t cnt = r.at16(lb->size() - 2);
+        if (!r.take((flags & LNK_UNICODE) ? cnt * 2 : cnt)) return r.hr;
     }
     /* extra data blocks up to the terminal block (size < 4); a link that ends without one (older writers) ends there */
     for (;;) {
         if (!r.left) break;
-        if (!r.take(4)) { if (r.at_end) break; return finish(r.hr); }
-        uint32_t bs = r.at32(lb->size - 4);
+        if (!r.take(4)) { if (r.at_end) break; return r.hr; }
+        uint32_t bs = r.at32(lb->size() - 4);
         if (bs < 4) break;
-        if (!r.take(bs - 4)) return finish(r.hr);
+        if (!r.take(bs - 4)) return r.hr;
     }
-    HRESULT phr = o->parse(lb->data, lb->size);
-    return finish(phr);
+    return o->parse(lb->bytes(), lb->size());
 }
 HRESULT WINAPI PersistStream::Save(IStream_ *s, BOOL clear_dirty)
 {

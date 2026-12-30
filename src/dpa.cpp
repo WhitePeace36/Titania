@@ -331,11 +331,31 @@ static WINAPI BOOL tt_DPA_Grow(DPA *d, int grow)
     }
     return TRUE;
 }
-static WINAPI void *tt_DPA_GetPtr(DPA *d, INT_PTR i) { return d && i >= 0 && i < d->count ? d->ptrs[i] : nullptr; }
+static WINAPI void *tt_DPA_GetPtr(DPA *d, INT_PTR i)
+{
+    DPA s{};
+    size_t off = 0;
+    void *out = nullptr;
+    if (!d || i < 0 || !tt_mem_readable(d, sizeof(*d)) || !tt_peek_copy(&s, d, sizeof s) ||
+        i >= s.count || !s.ptrs || !tt::checked_mul((size_t)i, sizeof(void *), &off) ||
+        (uintptr_t)s.ptrs > UINTPTR_MAX - off)
+        return nullptr;
+    const void *slot = (const BYTE *)s.ptrs + off;
+    return tt_mem_readable(slot, sizeof(void *)) && tt_peek_ptr(slot, &out) ? out : nullptr;
+}
 static WINAPI int tt_DPA_GetPtrIndex(DPA *d, const void *p)
 {
-    if (!d) return -1;
-    for (int i = 0; i < d->count; i++) if (d->ptrs[i] == p) return i;
+    DPA s{};
+    size_t bytes = 0;
+    if (!d || !tt_mem_readable(d, sizeof(*d)) || !tt_peek_copy(&s, d, sizeof s) ||
+        s.count <= 0 || !s.ptrs || !tt::checked_mul((size_t)s.count, sizeof(void *), &bytes) ||
+        !tt_mem_readable(s.ptrs, bytes))
+        return -1;
+    for (int i = 0; i < s.count; i++) {
+        void *cur = nullptr;
+        if (!tt_peek_ptr(s.ptrs + i, &cur)) return -1;
+        if (cur == p) return i;
+    }
     return -1;
 }
 static WINAPI BOOL tt_DPA_SetPtr(DPA *d, int i, void *p)
@@ -370,7 +390,10 @@ static WINAPI void *tt_DPA_DeletePtr(DPA *d, int i)
     memmove(ptrs + i, ptrs + i + 1, (size_t)(s.count - i - 1) * sizeof(void *));
     return tt_poke(&d->count, s.count - 1) ? p : nullptr;
 }
-static WINAPI BOOL tt_DPA_DeleteAllPtrs(DPA *d) { if (!d) return FALSE; d->count = 0; return TRUE; }
+static WINAPI BOOL tt_DPA_DeleteAllPtrs(DPA *d)
+{
+    return d && tt_mem_writable(d, sizeof(*d)) && tt_poke(&d->count, 0) ? TRUE : FALSE;
+}
 static WINAPI DPA *tt_DPA_Clone(DPA *src, DPA *dst)
 {
     DPA s{};
@@ -743,7 +766,17 @@ static WINAPI BOOL tt_DSA_Destroy(DSA *d)
     if (!found || do_free) dsa_free_raw(d);
     return TRUE;
 }
-static WINAPI void *tt_DSA_GetItemPtr(DSA *d, int i) { return d && i >= 0 && i < d->count ? (BYTE *)d->data + (size_t)i * d->item_size : nullptr; }
+static WINAPI void *tt_DSA_GetItemPtr(DSA *d, int i)
+{
+    DSA s{};
+    size_t off = 0;
+    if (!d || i < 0 || !tt_mem_readable(d, sizeof(*d)) || !tt_peek_copy(&s, d, sizeof s) ||
+        i >= s.count || s.item_size <= 0 || !s.data ||
+        !tt::checked_mul((size_t)i, (size_t)s.item_size, &off) ||
+        (uintptr_t)s.data > UINTPTR_MAX - off)
+        return nullptr;
+    return (BYTE *)s.data + off;
+}
 static WINAPI BOOL tt_DSA_GetItem(DSA *d, int i, void *dst)
 {
     DSA s{};
@@ -807,7 +840,10 @@ static WINAPI BOOL tt_DSA_DeleteItem(DSA *d, int i)
     memmove(at, at + sz, (size_t)(s.count - i - 1) * sz);
     return tt_poke(&d->count, s.count - 1);
 }
-static WINAPI BOOL tt_DSA_DeleteAllItems(DSA *d) { if (!d) return FALSE; d->count = 0; return TRUE; }
+static WINAPI BOOL tt_DSA_DeleteAllItems(DSA *d)
+{
+    return d && tt_mem_writable(d, sizeof(*d)) && tt_poke(&d->count, 0) ? TRUE : FALSE;
+}
 static WINAPI void tt_DSA_EnumCallback(DSA *d, enum_t f, void *data)
 {
     if (!d || !f || !tt_code_callable((const void *)f) || !tt_mem_readable(d, sizeof(*d))) return;
@@ -842,7 +878,14 @@ static WINAPI DSA *tt_DSA_Clone(DSA *d)
     c->count = s.count;
     return c;
 }
-static WINAPI ULONGLONG tt_DSA_GetSize(DSA *d) { return d ? sizeof *d + (ULONGLONG)d->max * d->item_size : 0; }
+static WINAPI ULONGLONG tt_DSA_GetSize(DSA *d)
+{
+    DSA s{};
+    if (!d || !tt_mem_readable(d, sizeof(*d)) || !tt_peek_copy(&s, d, sizeof s) ||
+        s.max < 0 || s.item_size <= 0)
+        return 0;
+    return (ULONGLONG)sizeof(*d) + (ULONGLONG)(uint32_t)s.max * (ULONGLONG)(uint32_t)s.item_size;
+}
 
 /* ---- strings: Str_SetPtr replaces *dst with a copy (NULL frees it) ---- */
 static WINAPI BOOL tt_Str_SetPtrW(WCHAR **dst, const WCHAR *src)

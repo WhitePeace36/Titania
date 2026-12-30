@@ -7,6 +7,7 @@
 #include "util/io_threads.h"
 #include "util/known_wait.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -433,17 +434,41 @@ struct Send {
     XAUDIO2_FILTER_PARAMETERS was_filt = {};
 };
 /* Host-side atomic pin for IXAPOParameters: pinning under Engine::lock does zero guest COM calls,
- * and unpinning off-lock runs guest Release() under AppCall (skipping guest calls on tt_unwind_ending). */
+ * and unpinning off-lock runs guest Release() under AppCall (skipping guest calls and deferring
+ * delete via retire drain on tt_unwind_ending / tt_nosuspend). */
+struct FxParamsBox;
+inline FxParamsBox *g_fx_params_retire_head = nullptr;
+inline void drain_retired_fx_params();
+inline tt_retire_drain_hook g_fx_params_retire_hook = { drain_retired_fx_params, nullptr, 0u, 0u };
+__attribute__((constructor)) static void g_fx_params_retire_hook_reg(void)
+{
+    tt_retire_drain_register(&g_fx_params_retire_hook);
+}
 struct FxParamsBox {
     LONG refs = 1;
     IXAPOParameters *p;
+    FxParamsBox *retired_next = nullptr;
     explicit FxParamsBox(IXAPOParameters *u) : p(u) {}
     void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    static void retire(FxParamsBox *b)
+    {
+        if (!b) return;
+        FxParamsBox *head = __atomic_load_n(&g_fx_params_retire_head, __ATOMIC_RELAXED);
+        do { b->retired_next = head; }
+        while (!__atomic_compare_exchange_n(&g_fx_params_retire_head, &head, b, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_fx_params_retire_hook);
+    }
     void unpin(bool allow_appcall = true)
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             IXAPOParameters *u = p;
-            delete this;
+            if (tt_unwind_ending || tt_nosuspend) {
+                p = nullptr;
+                retire(this);
+            } else {
+                delete this;
+                drain_retired_fx_params();
+            }
             if (u && !tt_unwind_ending) {
                 tt_program_call prog;
                 if (allow_appcall) { tt::AppCall app; u->Release(); }
@@ -452,6 +477,16 @@ struct FxParamsBox {
         }
     }
 };
+inline void drain_retired_fx_params()
+{
+    if (!__atomic_load_n(&g_fx_params_retire_head, __ATOMIC_ACQUIRE)) return;
+    FxParamsBox *list = __atomic_exchange_n(&g_fx_params_retire_head, (FxParamsBox *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        FxParamsBox *next = list->retired_next;
+        delete list;
+        list = next;
+    }
+}
 /* Unwind-safe pin for FxParamsBox (allow_appcall=false only when Engine::lock is still held). */
 struct FxParamsPin {
     struct Release { FxParamsBox *b; bool appcall; ~Release() { b->unpin(appcall); } } rel;

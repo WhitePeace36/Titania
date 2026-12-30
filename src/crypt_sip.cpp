@@ -13,6 +13,7 @@
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/host_io.h"
 #include "util/keep_errno.h"
 #include "util/peek_len.h"
 #include "util/reg_list.h"
@@ -299,18 +300,34 @@ bool open_subject_source(const SIP_SUBJECTINFO_ *sis, SubjectFd &sf, FileView &o
     return false;
 }
 
-/* n bytes at off through the handle (WriteFile: the handle's access applies); n == 0 only moves there */
-bool write_at(HANDLE hf, uint64_t off, const void *p, size_t n)
+/* n bytes at off through the handle (WriteFile: the handle's access applies); n == 0 only moves there.
+ * Guest source buffers are staged in small chunks via tt_peek_copy so untrusted pointers never enter host I/O. */
+bool write_at(HANDLE hf, uint64_t off, const void *p, size_t n, bool is_guest = false)
 {
     tt::KeepErrno keep_errno;
     typedef BOOL (WINAPI *seek_t)(HANDLE, int64_t, int64_t *, DWORD);
-    typedef BOOL (WINAPI *write_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     auto pseek = (seek_t)tt_builtin_lookup("kernel32", "SetFilePointerEx");
-    auto pwrite = (write_t)tt_builtin_lookup("kernel32", "WriteFile");
     if (off > (uint64_t)INT64_MAX || !pseek(hf, (int64_t)off, nullptr, 0 /* FILE_BEGIN */)) return false;
+    if (is_guest) {
+        unsigned char stage[4096];
+        for (size_t pos = 0; pos < n;) {
+            size_t take = std::min<size_t>(n - pos, sizeof stage);
+            if (!tt_peek_copy(stage, (const unsigned char *)p + pos, take)) {
+                tt_set_last_error(ERROR_NOACCESS);
+                return false;
+            }
+            for (size_t sub = 0; sub < take;) {
+                DWORD wrote = 0;
+                if (!tt_file_write_host(hf, stage + sub, (DWORD)(take - sub), &wrote, nullptr) || !wrote) return false;
+                sub += wrote;
+            }
+            pos += take;
+        }
+        return true;
+    }
     for (size_t pos = 0; pos < n;) {
         DWORD chunk = (DWORD)std::min<size_t>(n - pos, 1u << 20), wrote = 0;
-        if (!pwrite(hf, (const unsigned char *)p + pos, chunk, &wrote, nullptr) || !wrote) return false;
+        if (!tt_file_write_host(hf, (const unsigned char *)p + pos, chunk, &wrote, nullptr) || !wrote) return false;
         pos += wrote;
     }
     return true;
@@ -1103,7 +1120,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
         /* only the new bytes, appended first; the security directory entry changes last, so a failed write
          * (a full disk) never leaves the directory pointing past the end of the file */
         bool ok = write_at(target_h, old_size, head, pad + 8) &&
-                  write_at(target_h, cert_off + 8, pbSignedDataMsg, cbSignedDataMsg) &&
+                  write_at(target_h, cert_off + 8, pbSignedDataMsg, cbSignedDataMsg, true) &&
                   write_at(target_h, cert_off + 8 + cbSignedDataMsg, zeros, entry_len - 8 - cbSignedDataMsg) &&
                   write_at(target_h, dir, dir_entry, sizeof dir_entry);
         if (!ok) {
@@ -1123,7 +1140,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     sf.reset();
     if (is_cat) {
         /* a catalog is the signed message itself */
-        if (!write_at(target_h, 0, pbSignedDataMsg, cbSignedDataMsg) || !truncate_at(target_h, cbSignedDataMsg)) {
+        if (!write_at(target_h, 0, pbSignedDataMsg, cbSignedDataMsg, true) || !truncate_at(target_h, cbSignedDataMsg)) {
             DWORD err = tt_get_last_error();
             close_subject(target_h, opened);
             return fail(err ? err : ERROR_ACCESS_DENIED);

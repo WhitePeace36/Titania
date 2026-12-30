@@ -31,6 +31,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
+#include "util/host_io.h"
 #include <unordered_map>
 namespace d2d {
 
@@ -1235,7 +1236,6 @@ HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext
     if (!name || !tt_safe_cwcsnlen(name, 32768, &nlen)) return E_INVALIDARG;
     auto create = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_builtin_lookup("kernel32", "CreateFileW");
     auto size_of = (BOOL (WINAPI *)(HANDLE, int64_t *))tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto read = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_builtin_lookup("kernel32", "ReadFile");
     auto close = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
     auto last_error = (DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetLastError");
     auto failure = [&] { DWORD e = last_error(); return e ? (HRESULT)(0x80070000u | (e & 0xffff)) : E_FAIL; };
@@ -1255,7 +1255,7 @@ HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext
             while (off < (uint64_t)n) {
                 DWORD want = (uint64_t)n - off > (16u << 20) ? (16u << 20) : (DWORD)((uint64_t)n - off);
                 DWORD chunk = 0;
-                if (!read(h, p.get() + off, want, &chunk, nullptr)) { hr = failure(); break; }
+                if (!tt_file_read_host(h, p.get() + off, want, &chunk, nullptr)) { hr = failure(); break; }
                 if (!chunk) break;
                 off += chunk;
             }

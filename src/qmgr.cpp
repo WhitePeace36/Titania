@@ -1572,10 +1572,7 @@ public:
     }
     HRESULT WINAPI SetNotifyInterface(IUnknown *Val) override
     {
-        struct SelfRef { BackgroundCopyJobImpl *o; ~SelfRef() { if (o) o->Release(); } };
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, [](void *x) { static_cast<BackgroundCopyJobImpl *>(x)->Release(); });
+        tt::SelfPin<BackgroundCopyJobImpl> self_pin(this);
         std::shared_ptr<NotifyRef> fresh;
         if (Val) {
             if (!tt_probe_com_iface(Val, 3, true)) return E_INVALIDARG;
@@ -2768,7 +2765,13 @@ static HRESULT WINAPI call_interface(void *p)
     CallbackCall &c = *(CallbackCall *)p;
     IfacePin *pin = new (std::nothrow) IfacePin{ c.take_iface() };
     if (!pin) return E_OUTOFMEMORY;
-    tt::UnwindUndo pin_undo(pin, [](void *x) { delete static_cast<IfacePin *>(x); });
+    auto drop_pin = [](void *x) {
+        if (!x || tt_unwind_ending) return;
+        auto *box = static_cast<IfacePin *>(x);
+        std::shared_ptr<NotifyRef> hold = std::move(box->iface);
+        delete box;
+    };
+    tt::UnwindUndo pin_undo(pin, drop_pin);
     IBackgroundCopyCallback_ *cb = nullptr;
     HRESULT hr = E_NOINTERFACE;
     if (pin->iface && tt_probe_com_slots(pin->iface->p, { 0 }, false)) {
@@ -2791,7 +2794,7 @@ static HRESULT WINAPI call_interface(void *p)
         }
     }
     pin_undo.end();
-    delete pin;   /* its last Release belongs on this thread too */
+    drop_pin(pin);   /* its last Release belongs on this thread too */
     return hr;
 }
 static uint32_t second_ms();

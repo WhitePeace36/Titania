@@ -111,7 +111,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
     std::vector<BYTE> raw_sd_;
     tt::ComBoxNode<IDispatch_ads> *dacl_ = nullptr;
     tt::ComBoxNode<IDispatch_ads> *sacl_ = nullptr;
-    static void release_acl_node(void *x) { if (x) static_cast<tt::ComBoxNode<IDispatch_ads> *>(x)->release(); }
+    static void release_acl_node(void *x) { if (x && !tt_unwind_ending) static_cast<tt::ComBoxNode<IDispatch_ads> *>(x)->release(); }
 
     ADsSecurityDescriptorObj() = default;
     void publish() {
@@ -319,10 +319,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         return hr;
     }
     HRESULT WINAPI put_DiscretionaryAcl(IDispatch_ads *p) override {
-        struct SelfRef { ADsSecurityDescriptorObj *o; ~SelfRef() { if (o) o->Release(); } };
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, [](void *x) { static_cast<ADsSecurityDescriptorObj *>(x)->Release(); });
+        tt::SelfPin<ADsSecurityDescriptorObj> self_pin(this);
         tt::ComBoxNode<IDispatch_ads> *next = nullptr;
         if (p) {
             if (!probe_com_vtable(p)) return E_INVALIDARG;
@@ -368,10 +365,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         return hr;
     }
     HRESULT WINAPI put_SystemAcl(IDispatch_ads *p) override {
-        struct SelfRef { ADsSecurityDescriptorObj *o; ~SelfRef() { if (o) o->Release(); } };
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, [](void *x) { static_cast<ADsSecurityDescriptorObj *>(x)->Release(); });
+        tt::SelfPin<ADsSecurityDescriptorObj> self_pin(this);
         tt::ComBoxNode<IDispatch_ads> *next = nullptr;
         if (p) {
             if (!probe_com_vtable(p)) return E_INVALIDARG;

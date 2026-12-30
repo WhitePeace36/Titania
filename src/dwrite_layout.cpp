@@ -29,9 +29,11 @@
  * Not yet: trimming delimiters, IDWriteTextFormat3/IDWriteTextLayout4 (font axes).
  */
 #include "dwrite.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/retire_drain.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -200,34 +202,31 @@ template <class T> static inline T *addref(T *p) { return p ? static_cast<T *>(d
 template <class T> static inline void release(T *p) { if (p) dw_release_raw(p); }
 /* Host-refcounted pin box so getters can snapshot a COM pointer under mu without calling guest AddRef() under the lock,
  * while preserving exact per-AppPtr guest AddRef/Release counts on copy/destroy. */
-struct ObjBox {
-    LONG rc;
-    void *p;
-    static ObjBox *make(void *p) { return p ? new (std::nothrow) ObjBox{ 1, p } : nullptr; }
-    void pin() { __atomic_add_fetch(&rc, 1, __ATOMIC_RELAXED); }
-    static void drop(ObjBox *b)
-    {
-        if (!b) return;
-        if (__atomic_sub_fetch(&b->rc, 1, __ATOMIC_ACQ_REL) == 0) {
-            void *p = b->p;
-            delete b;
-            if (p) dw_release_raw(p);
-        }
+using ObjBox = tt::ComBoxNode<void>;
+static inline ObjBox *dw_make_box(void *p) { return p ? new (std::nothrow) ObjBox(p) : nullptr; }
+static __attribute__((noinline)) void WINAPI dw_drop_box(ObjBox *b)
+{
+    if (!b) return;
+    if (__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        void *p = b->ptr;
+        delete b;
+        if (p) dw_release_raw(p);
     }
-};
+}
 static __attribute__((noinline)) HRESULT WINAPI dw_publish_com_out(
     tt::IUnknown *self, ObjBox *pin, bool use_sys_coll,
     void **out_ptr, void *aux_dst, const void *aux_src, size_t aux_sz)
 {
-    tt::UnwindUndo pin_undo(pin, [](void *x) { ObjBox::drop(static_cast<ObjBox *>(x)); });
-    tt::UnwindUndo self_undo(self, [](void *x) { if (x) static_cast<tt::IUnknown *>(x)->Release(); });
-    void *target = pin ? pin->p : (use_sys_coll ? (void *)dw_system_collection() : nullptr);
+    tt::UnwindUndo self_undo(self, [](void *x) { if (x && !tt_unwind_ending) static_cast<tt::IUnknown *>(x)->Release(); });
+    tt::ComBoxPin<void> pin_guard(pin);
+    void *target = pin ? pin->ptr : (use_sys_coll ? (void *)dw_system_collection() : nullptr);
     void *raw = target ? dw_addref_raw(target) : nullptr;
-    tt::UnwindUndo raw_undo(raw, [](void *x) { if (x) dw_release_raw(x); });
-    pin_undo.end();
-    ObjBox::drop(pin);
+    tt::UnwindUndo raw_undo(raw, [](void *x) { if (x && !tt_unwind_ending) dw_release_raw(x); });
+    pin_guard.reset();
+    self_undo.back();
     self_undo.end();
     if (self) self->Release();
+    raw_undo.back();
     raw_undo.end();
     if (!tt_mem_writable(out_ptr, sizeof(*out_ptr)) || (aux_dst && !tt_mem_writable(aux_dst, aux_sz))) {
         if (raw) dw_release_raw(raw);
@@ -253,8 +252,8 @@ template <class T> class AppPtr {
     mutable ObjBox *b_ = nullptr;
 public:
     AppPtr() = default;
-    explicit AppPtr(T *p) : p_(p), b_(ObjBox::make(p)) {}   /* adopts the reference */
-    AppPtr(const AppPtr &o) : p_(addref(o.p_)), b_(ObjBox::make(p_)) {}
+    explicit AppPtr(T *p) : p_(p), b_(dw_make_box(p)) {}   /* adopts the reference */
+    AppPtr(const AppPtr &o) : p_(addref(o.p_)), b_(dw_make_box(p_)) {}
     AppPtr(AppPtr &&o) noexcept : p_(o.p_), b_(o.b_) { o.p_ = nullptr; o.b_ = nullptr; }
     AppPtr &operator=(AppPtr o) noexcept { swap(o); return *this; }
     void swap(AppPtr &o) noexcept { std::swap(p_, o.p_); std::swap(b_, o.b_); }
@@ -262,7 +261,7 @@ public:
     {
         T *p = p_; ObjBox *b = b_;
         p_ = nullptr; b_ = nullptr;
-        if (b) ObjBox::drop(b);
+        if (b) dw_drop_box(b);
         else if (p) release(p);
     }
     ObjBox *pin_host(bool *oom = nullptr) const noexcept
@@ -270,7 +269,7 @@ public:
         if (oom) *oom = false;
         if (!p_) return nullptr;
         if (!b_) {
-            b_ = ObjBox::make(p_);
+            b_ = dw_make_box(p_);
             if (!b_) { if (oom) *oom = true; return nullptr; }
         }
         b_->pin();
@@ -455,6 +454,26 @@ struct LayoutLock : tt::CallMutex {
         return true;
     }
 };
+static LayoutLock::Outer *g_dw_outer_retire_head = nullptr;
+static void drain_retired_dw_outers()
+{
+    if (!__atomic_load_n(&g_dw_outer_retire_head, __ATOMIC_ACQUIRE)) return;
+    LayoutLock::Outer *list = __atomic_exchange_n(&g_dw_outer_retire_head, (LayoutLock::Outer *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        LayoutLock::Outer *next = list->next;
+        delete list;
+        list = next;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_dw_outer_retire_hook, drain_retired_dw_outers)
+static void retire_dw_outer(LayoutLock::Outer *o)
+{
+    if (!o) return;
+    LayoutLock::Outer *head = __atomic_load_n(&g_dw_outer_retire_head, __ATOMIC_RELAXED);
+    do { o->next = head; }
+    while (!__atomic_compare_exchange_n(&g_dw_outer_retire_head, &head, o, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dw_outer_retire_hook);
+}
 /* (a thread that is ended finishes the call, or ends where it would call the program: tt::CallEntry) */
 struct LockGuard {
     LayoutLock &l;
@@ -470,7 +489,8 @@ struct LockGuard {
             Laid **place = o ? o->place : nullptr;
             Laid *mine = place ? *place : nullptr;
             if (x->pop()) {
-                delete o;
+                if (tt_unwind_ending || tt_nosuspend) retire_dw_outer(o);
+                else delete o;
                 if (mine != *place) std::swap(mine, x->kept);
                 release_laid = mine;
             } else {
@@ -759,19 +779,18 @@ HRESULT read_format(IDWriteTextFormat *f, FormatData &d)
             }
         }
         if (oom) {
-            ObjBox::drop(p_fb); ObjBox::drop(p_sign); ObjBox::drop(p_coll);
+            dw_drop_box(p_fb); dw_drop_box(p_sign); dw_drop_box(p_coll);
             return E_OUTOFMEMORY;
         }
-        tt::UnwindUndo own_undo(own, [](void *x) { static_cast<TextFormat *>(x)->Release(); });
-        tt::UnwindUndo u_coll(p_coll, [](void *x) { ObjBox::drop(static_cast<ObjBox *>(x)); });
-        tt::UnwindUndo u_sign(p_sign, [](void *x) { ObjBox::drop(static_cast<ObjBox *>(x)); });
-        tt::UnwindUndo u_fb(p_fb, [](void *x) { ObjBox::drop(static_cast<ObjBox *>(x)); });
-        d.coll = AppPtr<IDWriteFontCollection>(addref(p_coll ? static_cast<IDWriteFontCollection *>(p_coll->p) : dwrite_system_collection()));
-        u_coll.end(); ObjBox::drop(p_coll);
-        d.sign = AppPtr<IDWriteInlineObject>(addref(p_sign ? static_cast<IDWriteInlineObject *>(p_sign->p) : nullptr));
-        u_sign.end(); ObjBox::drop(p_sign);
-        d.fallback = AppPtr<IDWriteFontFallback>(addref(p_fb ? static_cast<IDWriteFontFallback *>(p_fb->p) : nullptr));
-        u_fb.end(); ObjBox::drop(p_fb);
+        tt::UnwindUndo own_undo(own, [](void *x) { if (x && !tt_unwind_ending) static_cast<TextFormat *>(x)->Release(); });
+        tt::ComBoxPin<void> u_coll(p_coll), u_sign(p_sign), u_fb(p_fb);
+        d.coll = AppPtr<IDWriteFontCollection>(addref(u_coll ? static_cast<IDWriteFontCollection *>(u_coll.get()) : dwrite_system_collection()));
+        u_coll.reset();
+        d.sign = AppPtr<IDWriteInlineObject>(addref(u_sign ? static_cast<IDWriteInlineObject *>(u_sign.get()) : nullptr));
+        u_sign.reset();
+        d.fallback = AppPtr<IDWriteFontFallback>(addref(u_fb ? static_cast<IDWriteFontFallback *>(u_fb.get()) : nullptr));
+        u_fb.reset();
+        own_undo.back();
         own_undo.end();
         own->Release();
         return d.coll ? S_OK : E_INVALIDARG;
@@ -1351,6 +1370,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     {
         if (mu.busy == mu.depth) return true;
         if (mu.busy) {
+            if (!tt_nosuspend) drain_retired_dw_outers();
             auto *o = new (std::nothrow) LayoutLock::Outer{ mu.outer, L.get(), L.place(), &dirty, mu.busy, mu.depth };
             if (!o) return false;
             if (L.get()) L->refs.fetch_add(1, std::memory_order_relaxed);

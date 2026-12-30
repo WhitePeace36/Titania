@@ -24272,3 +24272,24 @@ src/xembed.cpp                        ^test_h50_p1_uni8_hash_e_1440\b
 src/xmllite.cpp                       ^test_h50_p1_uni8_hash_e_1440\b
 src/xwindow.cpp                       ^test_h50_p1_uni8_hash_e_1440\b
 tests/test_h50_p1_uni8_hash_e_1440.c  ^test_h50_p1_uni8_hash_e_1440\b
+# test_h51_p0_abi1_uni2_1440: Bug Hunt 51 P0 H51-ABI-01/UNI-02 + P1 H51-DLK-01/02/03, H51-AV-04/05, H51-COM-04
+src/console_output.cpp                ^test_h51_p0_abi1_uni2_1440\b
+src/apphelp.cpp                       ^test_h51_p0_abi1_uni2_1440\b
+src/d2d1.cpp                          ^test_h51_p0_abi1_uni2_1440\b
+src/d3dcompiler.cpp                   ^test_h51_p0_abi1_uni2_1440\b
+src/dinput.cpp                        ^test_h51_p0_abi1_uni2_1440\b
+src/gdiplus_metafile.cpp              ^test_h51_p0_abi1_uni2_1440\b
+src/winmm_mci.cpp                     ^test_h51_p0_abi1_uni2_1440\b
+src/msi_remote.cpp                    ^test_h51_p0_abi1_uni2_1440\b
+src/mssign32.cpp                      ^test_h51_p0_abi1_uni2_1440\b
+src/crypt_sip.cpp                     ^test_h51_p0_abi1_uni2_1440\b
+src/dwrite_layout.cpp                 ^test_h51_p0_abi1_uni2_1440\b
+src/xaudio2_internal.h                ^test_h51_p0_abi1_uni2_1440\b
+src/setupapi_inf.cpp                  ^test_h51_p0_abi1_uni2_1440\b
+src/shelllink.cpp                     ^test_h51_p0_abi1_uni2_1440\b
+src/comctl32.cpp                      ^test_h51_p0_abi1_uni2_1440\b
+src/dpa.cpp                           ^test_h51_p0_abi1_uni2_1440\b
+src/activeds.cpp                      ^test_h51_p0_abi1_uni2_1440\b
+src/atl.cpp                           ^test_h51_p0_abi1_uni2_1440\b
+src/qmgr.cpp                          ^test_h51_p0_abi1_uni2_1440\b
+tests/test_h51_p0_abi1_uni2_1440.c    ^test_h51_p0_abi1_uni2_1440\b

@@ -35,6 +35,7 @@
 #include "util/keep_errno.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
+#include "util/host_io.h"
 #include "util/str_conv.h"
 #include "winmm_int.h"
 
@@ -253,7 +254,7 @@ auto k32_read = [](HANDLE f, uint64_t at, void *dst, DWORD n) -> DWORD {
     if (K32(DWORD (WINAPI *)(HANDLE, LONG, LONG *, DWORD), "SetFilePointer")(f, (LONG)(DWORD)at, &hi, 0) == 0xFFFFFFFF &&
         K32(DWORD (WINAPI *)(void), "GetLastError")()) return 0;
     DWORD got = 0;
-    K32(BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *), "ReadFile")(f, dst, n, &got, nullptr);
+    tt_file_read_host(f, dst, n, &got, nullptr);
     return got;
 };
 /* the data chunk of a WAV file */
@@ -1502,16 +1503,15 @@ MCIERROR save_wave_file(Device *d, const str &path)
     if (!f || path.empty()) return MCIERR_FILE_NOT_SAVED;
     std::vector<WCHAR> wp = to_w(path);
     auto cf = K32(HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE), "CreateFileW");
-    auto wf = K32(BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *), "WriteFile");
     auto ch = K32(BOOL (WINAPI *)(HANDLE), "CloseHandle");
-    if (!cf || !wf || !ch) return MCIERR_FILE_NOT_SAVED;
+    if (!cf || !ch) return MCIERR_FILE_NOT_SAVED;
     HANDLE hf = cf(wp.data(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (hf == INVALID_HANDLE_VALUE) return MCIERR_FILE_NOT_SAVED;
     auto write_all = [&](const void *buf, DWORD len) -> bool {
         const BYTE *p = (const BYTE *)buf;
         while (len > 0) {
             DWORD w = 0;
-            if (!wf(hf, p, len, &w, nullptr) || w == 0) return false;
+            if (!tt_file_write_host(hf, p, len, &w, nullptr) || w == 0) return false;
             p += w; len -= w;
         }
         return true;

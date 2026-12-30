@@ -20,6 +20,7 @@
 #include "util/poll_eintr.h"
 #include "util/str_conv.h"
 #include "util/fd_io.h"
+#include "util/host_io.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
 #include "util/keep_errno.h"
@@ -1610,9 +1611,6 @@ static BOOL write_console_w_host(HANDLE h, const WCHAR *s, DWORD n, DWORD *writt
         return FALSE;
     }
     /* the terminal: the bytes go out unchanged */
-    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    static wf_t wf;
-    if (!wf) wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile");
     DWORD done = 0;
     BOOL ok = TRUE;
     extern __thread bool tt_console_raw;
@@ -1623,7 +1621,7 @@ static BOOL write_console_w_host(HANDLE h, const WCHAR *s, DWORD n, DWORD *writt
         if (!tt_u16_to_utf8(s + done, chunk, u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); ok = FALSE; break; }
         DWORD x;
         tt_console_raw = true;   /* UTF-8 for the terminal as it is, whatever the console code page */
-        ok = wf(h, u.data(), (DWORD)u.size(), &x, nullptr);   /* WriteFile updates the model of a terminal */
+        ok = tt_file_write_host(h, u.data(), (DWORD)u.size(), &x, nullptr);   /* updates the model of a terminal */
         tt_console_raw = false;
         if (!ok) break;
         done += chunk;

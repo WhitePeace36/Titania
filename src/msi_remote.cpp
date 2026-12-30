@@ -14,6 +14,7 @@
 #include "msi.h"
 #include "com_server.h"
 #include "util/code_ptr.h"
+#include "util/host_io.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include <algorithm>
@@ -106,11 +107,10 @@ struct Wire {
 
 static bool pipe_write(void *h, const void *p, size_t n)
 {
-    typedef BOOL (WINAPI *wf_t)(void *, const void *, DWORD, DWORD *, void *);
     const uint8_t *c = (const uint8_t *)p;
     while (n) {
         DWORD done = 0;
-        if (!k32<wf_t>("WriteFile")(h, c, (DWORD)std::min<size_t>(n, 1 << 20), &done, nullptr) || !done) return false;
+        if (!tt_file_write_host(h, c, (DWORD)std::min<size_t>(n, 1 << 20), &done, nullptr) || !done) return false;
         c += done; n -= done;
     }
     return true;
@@ -142,12 +142,11 @@ static bool server_readable(void *pipe, void *proc)
 }
 static bool pipe_read(void *h, void *p, size_t n, void *proc = nullptr)
 {
-    typedef BOOL (WINAPI *rf_t)(void *, void *, DWORD, DWORD *, void *);
     uint8_t *c = (uint8_t *)p;
     while (n) {
         if (!server_readable(h, proc)) return false;
         DWORD done = 0;
-        if (!k32<rf_t>("ReadFile")(h, c, (DWORD)std::min<size_t>(n, 1 << 20), &done, nullptr) || !done) return false;
+        if (!tt_file_read_host(h, c, (DWORD)std::min<size_t>(n, 1 << 20), &done, nullptr) || !done) return false;
         c += done; n -= done;
     }
     return true;

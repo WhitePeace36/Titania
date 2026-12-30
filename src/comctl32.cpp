@@ -23,6 +23,7 @@
 #include "util/guest_copy.h"
 #include "util/istream_read.h"
 #include "util/code_ptr.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -5796,23 +5797,7 @@ struct com_IImageListVtbl {
     HRESULT (WINAPI *Replace2)(com_IImageList *, int, HANDLE, HANDLE, void *, DWORD);
     HRESULT (WINAPI *ReplaceFromImageList)(com_IImageList *, int, void *, int, void *, DWORD);
 };
-struct iml_cb_box {
-    LONG refs = 1;
-    com_IUnknown_il *ptr;
-    explicit iml_cb_box(com_IUnknown_il *p) : ptr(p) {}
-    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void unpin()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            com_IUnknown_il *p = ptr;
-            delete this;
-            if (p && tt_probe_com_iface(p, 3, true)) {
-                tt::AppCall app;
-                p->lpVtbl->Release(p);
-            }
-        }
-    }
-};
+using iml_cb_box = tt::ComBoxNode<com_IUnknown_il>;
 struct com_IImageList {
     const com_IImageListVtbl *lpVtbl;
     uint32_t magic;
@@ -6130,18 +6115,16 @@ HRESULT WINAPI iml_SetCallback(com_IImageList *s, void *cb_ptr)
         return E_INVALIDARG;
     if (!iml_retain_handle(s))
         return E_INVALIDARG;
-    tt::UnwindUndo self_undo(s, [](void *x) { iml_Release(static_cast<com_IImageList *>(x)); });
+    tt::UnwindUndo self_undo(s, [](void *x) { if (x && !tt_unwind_ending) iml_Release(static_cast<com_IImageList *>(x)); });
     iml_cb_box *nbox = nullptr;
     if (cb) {
-        nbox = new (std::nothrow) iml_cb_box(cb);
+        nbox = iml_cb_box::retain(cb);
         if (!nbox) {
+            self_undo.back();
             self_undo.end();
             iml_Release(s);
             return E_OUTOFMEMORY;
         }
-        tt::UnwindUndo box_undo(nbox, [](void *x) { delete static_cast<iml_cb_box *>(x); });
-        { tt::AppCall app; cb->lpVtbl->AddRef(cb); }
-        box_undo.end();
     }
     iml_cb_box *old = nullptr;
     {
@@ -6150,6 +6133,7 @@ HRESULT WINAPI iml_SetCallback(com_IImageList *s, void *cb_ptr)
         s->callback = nbox;
     }
     if (old) old->unpin();
+    self_undo.back();
     self_undo.end();
     iml_Release(s);
     return S_OK;
@@ -6160,7 +6144,7 @@ HRESULT WINAPI iml_GetCallback(com_IImageList *s, const GUID *riid, void **ppv)
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     if (!iml_retain_handle(s)) return E_INVALIDARG;
-    tt::UnwindUndo self_undo(s, [](void *x) { iml_Release(static_cast<com_IImageList *>(x)); });
+    tt::UnwindUndo self_undo(s, [](void *x) { if (x && !tt_unwind_ending) iml_Release(static_cast<com_IImageList *>(x)); });
     iml_cb_box *cur = nullptr;
     {
         tt::ScopedLock l(g_iml_mu);
@@ -6168,20 +6152,20 @@ HRESULT WINAPI iml_GetCallback(com_IImageList *s, const GUID *riid, void **ppv)
         if (cur) cur->pin();
     }
     if (!cur) {
+        self_undo.back();
         self_undo.end();
         iml_Release(s);
         return E_NOINTERFACE;
     }
     HRESULT hr = E_NOINTERFACE;
     {
-        tt::UnwindUndo cur_undo(cur, [](void *x) { static_cast<iml_cb_box *>(x)->unpin(); });
-        if (tt_probe_com_iface(cur->ptr, 3, true)) {
+        tt::ComBoxPin<com_IUnknown_il> cur_pin(cur);
+        if (tt_probe_com_iface(cur_pin.get(), 3, true)) {
             tt::AppCall app;
-            hr = cur->ptr->lpVtbl->QueryInterface(cur->ptr, riid, ppv);
+            hr = cur_pin->lpVtbl->QueryInterface(cur_pin.get(), riid, ppv);
         }
-        cur_undo.end();
     }
-    cur->unpin();
+    self_undo.back();
     self_undo.end();
     iml_Release(s);
     return hr;
@@ -6477,13 +6461,10 @@ HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h, b
     if (!tt::checked_mul(stride64, (uint64_t)h64, &img_bytes64) || img_bytes64 == 0 || img_bytes64 > SIZE_MAX)
         return E_FAIL;
 
-    std::unique_ptr<uint8_t[]> raw(new (std::nothrow) uint8_t[(size_t)img_bytes64]);
-    if (!raw) return E_OUTOFMEMORY;
-    {
-        tt::UnwindUndo raw_undo(raw.get(), [](void *p) { delete[] (uint8_t *)p; });
-        hr = stm_read_all_hr(stm, raw.get(), (size_t)img_bytes64);
-    }
+    tt::TryBuf raw;
+    hr = tt_istream_read_all(stm, raw, img_bytes64);
     if (hr < 0) return hr;
+    if (raw.size() != (size_t)img_bytes64) return E_FAIL;
 
     typedef HDC (WINAPI *ccdc_t)(HDC);
     typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
@@ -6500,7 +6481,7 @@ HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h, b
     HANDLE dib = dc ? pCdib(dc, &bmi, 0 /* DIB_RGB_COLORS */, &bits, NULL, 0) : NULL;
     if (dc) pDd(dc);
     if (!dib || !bits) { if (dib) pDo(dib); return E_OUTOFMEMORY; }
-    memcpy(bits, raw.get(), (size_t)img_bytes64);
+    memcpy(bits, raw.bytes(), (size_t)img_bytes64);
     *out_dib = dib;
     *out_w = bmih.biWidth;
     *out_h = (int)h64;
@@ -6516,7 +6497,7 @@ void il_unwind_del_obj(void *h)
 
 void il_unwind_release_iml(void *p)
 {
-    if (p) iml_Release((com_IImageList *)p);
+    if (p && !tt_unwind_ending) iml_Release((com_IImageList *)p);
 }
 
 HRESULT il_write_stream_body(void *h, DWORD dwFlags, com_IStream *stm)

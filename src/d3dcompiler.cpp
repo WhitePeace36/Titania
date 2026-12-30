@@ -23,6 +23,7 @@
 #include "util/close_error.h"
 #include "util/com_slots.h"
 #include "util/file_save.h"
+#include "util/host_io.h"
 #include "util/unwind_lock.h"
 #include "util/endian.h"
 #include "util/guest_array.h"
@@ -202,7 +203,6 @@ template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32"
 bool read_file(const std::u16string &path, tt::TryBuf &out, DWORD *err)
 {
     auto cf = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
-    auto rf = k32<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("ReadFile");
     auto sz = k32<BOOL (WINAPI *)(HANDLE, int64_t *)>("GetFileSizeEx");
     auto ch = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle");
     auto gle = k32<DWORD (WINAPI *)(void)>("GetLastError");
@@ -225,7 +225,7 @@ bool read_file(const std::u16string &path, tt::TryBuf &out, DWORD *err)
         while (rem > 0) {
             DWORD want = rem > CHUNK ? (DWORD)CHUNK : (DWORD)rem;
             DWORD got = 0;
-            if (!rf(h, buf, want, &got, nullptr) || !got) {
+            if (!tt_file_read_host(h, buf, want, &got, nullptr) || !got) {
                 DWORD e = gle();
                 *err = e ? e : 1u;
                 free(buf);

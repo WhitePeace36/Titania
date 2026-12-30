@@ -955,7 +955,7 @@ WORD g_ax_win_atom = 0;
 
 static void release_ax_node(void *x)
 {
-    if (x) static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->release();
+    if (x && !tt_unwind_ending) static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->release();
 }
 
 class AxHostWindow final : public tt::Com<AxHostWindow, IAxWinHostWindow_> {
@@ -995,8 +995,6 @@ class AxHostWindow final : public tt::Com<AxHostWindow, IAxWinHostWindow_> {
     tt::ComBoxNode<tt::IUnknown> *ext_disp_ = nullptr;
     tt::ComBoxNode<tt::IUnknown> *ext_ui_ = nullptr;
     ClientSiteImpl client_site_;
-    static void release_host(void *x) { static_cast<AxHostWindow *>(x)->Release(); }
-    struct SelfRef { AxHostWindow *o; ~SelfRef() { if (o) o->Release(); } };
 public:
     explicit AxHostWindow(HWND hwnd) : hwnd_(hwnd), client_site_(this) {}
     ~AxHostWindow()
@@ -1014,9 +1012,7 @@ public:
     }
     HRESULT set_control(tt::IUnknown *ctrl)
     {
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, release_host);
+        tt::SelfPin<AxHostWindow> self_pin(this);
         tt::ComBoxNode<tt::IUnknown> *next = nullptr;
         if (ctrl) {
             next = tt::ComBoxNode<tt::IUnknown>::retain(ctrl);
@@ -1049,9 +1045,7 @@ public:
     {
         (void)pStream; (void)iidAdvise; (void)punkSink;
         if (!lpTricsData || !hWnd) return E_INVALIDARG;
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, release_host);
+        tt::SelfPin<AxHostWindow> self_pin(this);
         typedef HRESULT (WINAPI *cs_t)(const WCHAR *, GUID *);
         typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
         static void *cs_s, *cp_s, *cci_s;
@@ -1085,9 +1079,7 @@ public:
     HRESULT WINAPI AttachControl(tt::IUnknown *pUnkControl, HWND hWnd) override
     {
         if (!tt_probe_com_iface(pUnkControl, 3, true)) return E_INVALIDARG;
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, release_host);
+        tt::SelfPin<AxHostWindow> self_pin(this);
         { tt::ScopedLock lk(mu_); hwnd_ = hWnd; }
         HRESULT shr = set_control(pUnkControl);
         if (shr < 0) return shr;
@@ -1197,9 +1189,7 @@ public:
     {
         auto *u = (tt::IUnknown *)pDisp;
         if (u && !tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, release_host);
+        tt::SelfPin<AxHostWindow> self_pin(this);
         tt::ComBoxNode<tt::IUnknown> *next = nullptr;
         if (u) {
             next = tt::ComBoxNode<tt::IUnknown>::retain(u);
@@ -1214,9 +1204,7 @@ public:
     {
         auto *u = (tt::IUnknown *)pDisp;
         if (u && !tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;
-        AddRef();
-        SelfRef self_ref{this};
-        tt::UnwindUndo self_u(this, release_host);
+        tt::SelfPin<AxHostWindow> self_pin(this);
         tt::ComBoxNode<tt::IUnknown> *next = nullptr;
         if (u) {
             next = tt::ComBoxNode<tt::IUnknown>::retain(u);

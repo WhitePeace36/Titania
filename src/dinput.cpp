@@ -28,6 +28,7 @@
 #include "util/crc32.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/host_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/pad_layout.h"
@@ -2437,13 +2438,11 @@ public:
         if (!cb_raw || !tt_code_callable(cb_raw) || (flags & ~DIFEF_MODIFYIFNEEDED))
             return DIERR_INVALIDPARAM;
         typedef HANDLE (WINAPI *cf_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-        typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
         typedef BOOL (WINAPI *ch_t)(HANDLE);
-        static void *s_cf, *s_rf, *s_ch;
+        static void *s_cf, *s_ch;
         auto pCf = (cf_t)tt_cached_builtin(&s_cf, "kernel32", "CreateFileW");
-        auto pRf = (rf_t)tt_cached_builtin(&s_rf, "kernel32", "ReadFile");
         auto pCh = (ch_t)tt_cached_builtin(&s_ch, "kernel32", "CloseHandle");
-        if (!pCf || !pRf || !pCh) return DIERR_GENERIC;
+        if (!pCf || !pCh) return DIERR_GENERIC;
         HANDLE fh = INVALID_HANDLE_VALUE;
         {
             std::u16string wpath;
@@ -2477,7 +2476,7 @@ public:
             bool read_oom = false;
             for (;;) {
                 DWORD got = 0;
-                if (!pRf(fh, chunk, 65536u, &got, nullptr)) { read_ok = false; break; }
+                if (!tt_file_read_host(fh, chunk, 65536u, &got, nullptr)) { read_ok = false; break; }
                 if (got == 0) break;
                 size_t need = 0;
                 if (!tt::checked_add(raw.size(), (size_t)got, &need) || !tt::try_vec_grow(raw, need)) {
@@ -2862,13 +2861,11 @@ public:
         append_bytes(out, body.data(), body.size());
 
         typedef HANDLE (WINAPI *cf_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-        typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
         typedef BOOL (WINAPI *ch_t)(HANDLE);
-        static void *s_cf, *s_wf, *s_ch;
+        static void *s_cf, *s_ch;
         auto pCf = (cf_t)tt_cached_builtin(&s_cf, "kernel32", "CreateFileW");
-        auto pWf = (wf_t)tt_cached_builtin(&s_wf, "kernel32", "WriteFile");
         auto pCh = (ch_t)tt_cached_builtin(&s_ch, "kernel32", "CloseHandle");
-        if (!pCf || !pWf || !pCh) return DIERR_GENERIC;
+        if (!pCf || !pCh) return DIERR_GENERIC;
         HANDLE fh = pCf((LPCWSTR)wpath.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
                         2u /* CREATE_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
         if (fh == INVALID_HANDLE_VALUE) {
@@ -2880,7 +2877,7 @@ public:
         while (off < out.size()) {
             DWORD chunk_sz = (DWORD)std::min<size_t>(out.size() - off, 65536u);
             DWORD wrote = 0;
-            if (!pWf(fh, out.data() + off, chunk_sz, &wrote, nullptr) || wrote == 0) { ok = false; break; }
+            if (!tt_file_write_host(fh, out.data() + off, chunk_sz, &wrote, nullptr) || wrote == 0) { ok = false; break; }
             off += wrote;
         }
         pCh(fh);
