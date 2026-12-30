@@ -172,6 +172,24 @@ static void test_shell_merge_menus(void)
     for (int i = 0; i < depth && cur; i++) cur = GetSubMenu(cur, 0);
     CHECK(cur != NULL && GetMenuItemID(cur, 0) == 107, "Shell_MergeMenus depth=22 leaf id=%u", cur ? GetMenuItemID(cur, 0) : 0u);
 
+    /* Shared sibling submenu (DAG, not cycle): both merged copies must contain the shared items */
+    HMENU shared_sub = CreatePopupMenu();
+    AppendMenuW(shared_sub, MF_STRING, 11, L"SharedLeaf");
+    HMENU dag_src = CreatePopupMenu();
+    AppendMenuW(dag_src, MF_POPUP, (UINT_PTR)shared_sub, L"CopyA");
+    AppendMenuW(dag_src, MF_POPUP, (UINT_PTR)shared_sub, L"CopyB");
+    HMENU dag_dst = CreatePopupMenu();
+    UINT dag_max = fn(dag_dst, dag_src, 0, 200, 500, 0);
+    CHECK(dag_max == 212, "Shell_MergeMenus shared submenu max=%u", dag_max);
+    HMENU subA = GetSubMenu(dag_dst, 0);
+    HMENU subB = GetSubMenu(dag_dst, 1);
+    CHECK(subA != NULL && GetMenuItemID(subA, 0) == 211, "Shell_MergeMenus shared copy A id=%u", subA ? GetMenuItemID(subA, 0) : 0u);
+    CHECK(subB != NULL && GetMenuItemID(subB, 0) == 211, "Shell_MergeMenus shared copy B id=%u", subB ? GetMenuItemID(subB, 0) : 0u);
+    DestroyMenu(dag_dst);
+    /* Detach one ref before DestroyMenu(dag_src) so user32 doesn't double-destroy shared_sub */
+    RemoveMenu(dag_src, 1, MF_BYPOSITION);
+    DestroyMenu(dag_src);
+
     /* Self-merge must not loop forever */
     HMENU sm = CreatePopupMenu();
     AppendMenuW(sm, MF_STRING, 3, L"SelfItem");

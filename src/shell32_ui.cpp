@@ -3182,26 +3182,34 @@ static UINT merge_menus_impl(HANDLE hmDst, HANDLE hmSrc, UINT uInsert, UINT uIDA
         HANDLE dst, src;
         UINT uInsert;
         ULONG uFlags;
+        bool pop_active;
     };
     std::vector<MergeFrame> stk;
-    std::unordered_set<HANDLE> visited;
-    if (!tt::try_vec_grow(stk, 1) || !tt::try_hash_insert_probe(visited)) return uIDAdjust;
-    visited.insert(hmSrc);
-    if (hmDst != hmSrc) {
-        if (!tt::try_hash_insert_probe(visited)) return uIDAdjust;
-        visited.insert(hmDst);
-    }
-    stk.push_back({ hmDst, hmSrc, uInsert, uFlags });
+    std::unordered_set<HANDLE> active;
+    if (!tt::try_vec_grow(stk, stk.size() + 1)) return uIDAdjust;
+    stk.push_back({ hmDst, hmSrc, uInsert, uFlags, false });
 
     UINT max_id = uIDAdjust;
     std::vector<MergeFrame> sub_work;
     while (!stk.empty()) {
         MergeFrame f = stk.back();
         stk.pop_back();
+        if (f.pop_active) {
+            if (f.src != hmDst) active.erase(f.src);
+            continue;
+        }
+        if (active.find(f.src) != active.end()) continue;
         int src_count = gmic(f.src);
         if (src_count <= 0) continue;
         int dst_count = gmic(f.dst);
         if (dst_count < 0) continue;
+        if (!tt::try_vec_grow(stk, stk.size() + 1) || !tt::try_hash_insert_probe(active)) continue;
+        active.insert(f.src);
+        if (f.dst == hmDst && hmDst != hmSrc && active.find(hmDst) == active.end()) {
+            if (!tt::try_hash_insert_probe(active)) { active.erase(f.src); continue; }
+            active.insert(hmDst);
+        }
+        stk.push_back({ nullptr, f.src, 0, 0, true });
         UINT pos = f.uInsert;
         if (pos > (UINT)dst_count) pos = (UINT)dst_count;
 
@@ -3239,10 +3247,9 @@ static UINT merge_menus_impl(HANDLE hmDst, HANDLE hmSrc, UINT uInsert, UINT uIDA
             }
             if (imi(f.dst, pos, TRUE, &mii)) {
                 pos++;
-                if (sub_copy && orig_sub && visited.find(orig_sub) == visited.end()) {
-                    if (tt::try_vec_grow(sub_work, sub_work.size() + 1) && tt::try_hash_insert_probe(visited)) {
-                        visited.insert(orig_sub);
-                        sub_work.push_back({ sub_copy, orig_sub, 0, f.uFlags & ~0x0001u });
+                if (sub_copy && orig_sub && active.find(orig_sub) == active.end()) {
+                    if (tt::try_vec_grow(sub_work, sub_work.size() + 1)) {
+                        sub_work.push_back({ sub_copy, orig_sub, 0, f.uFlags & ~0x0001u, false });
                     }
                 }
             } else if (sub_copy && dm) {

@@ -3073,7 +3073,27 @@ struct XmlNode : std::enable_shared_from_this<XmlNode> {
     std::vector<std::shared_ptr<XmlNode>> children;
 
     XmlNode(LONG t, std::u16string tg) : type(t), tag(std::move(tg)) {}
-    ~XmlNode() { pthread_mutex_destroy(&mu); }
+    ~XmlNode()
+    {
+        if (!children.empty()) {
+            std::vector<std::shared_ptr<XmlNode>> work;
+            work.swap(children);
+            while (!work.empty()) {
+                std::shared_ptr<XmlNode> n = std::move(work.back());
+                work.pop_back();
+                if (n && n.use_count() == 1 && !n->children.empty()) {
+                    std::vector<std::shared_ptr<XmlNode>> kids;
+                    kids.swap(n->children);
+                    if (tt::try_vec_grow(work, work.size() + kids.size())) {
+                        for (auto &k : kids) work.push_back(std::move(k));
+                    } else {
+                        n->children.swap(kids);
+                    }
+                }
+            }
+        }
+        pthread_mutex_destroy(&mu);
+    }
 
     std::vector<std::shared_ptr<XmlNode>> snapshot_children()
     {
@@ -3094,11 +3114,20 @@ struct XmlNode : std::enable_shared_from_this<XmlNode> {
     bool has_ancestor(const XmlNode *candidate)
     {
         std::shared_ptr<XmlNode> cur = shared_from_this();
-        for (int depth = 0; cur && depth < 4096; depth++) {
+        std::shared_ptr<XmlNode> slow = cur;
+        bool step_slow = false;
+        while (cur) {
             if (cur.get() == candidate) return true;
             std::shared_ptr<XmlNode> next;
             { tt::ScopedLock lk(cur->mu); next = cur->parent.lock(); }
             cur = std::move(next);
+            if (step_slow && slow) {
+                std::shared_ptr<XmlNode> snext;
+                { tt::ScopedLock lk(slow->mu); snext = slow->parent.lock(); }
+                slow = std::move(snext);
+            }
+            step_slow = !step_slow;
+            if (cur && slow && cur.get() == slow.get()) return true;
         }
         return false;
     }
