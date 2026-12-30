@@ -6,6 +6,7 @@
  * PRIVATEKEYBLOB (little-endian, as rsaenh writes them), wrap session keys as SIMPLEBLOB
  * (PKCS#1 v1.5), encrypt/decrypt (PKCS#1 v1.5 or OAEP) and sign hashes (PKCS#1 v1.5 with the
  * DigestInfo, or without it for CRYPT_NOHASHOID). Signatures and ciphertext are little-endian. */
+#include "util/guest_probe.h"
 #include "util/host_move.h"
 #include <dirent.h>
 #include <sys/stat.h>
@@ -789,18 +790,16 @@ static WINAPI __attribute__((noinline)) BOOL crypt_acquire_context_w_ms(ULONG_PT
 {
     std::string c, pn;
     if (cont) {
-        size_t len = 0;
-        if (!tt_safe_wcsnlen(cont, 4096, &len) || len >= 4096) return fail(ERROR_INVALID_PARAMETER);
-        std::vector<WCHAR> tmp(len + 1, 0);
-        if (len) memcpy(tmp.data(), cont, len * sizeof(WCHAR));
-        c = cr::w2u(tmp.data());
+        std::u16string tmp;
+        tt_probe_str_status st = tt_peek_cstr_u16(cont, tmp, SIZE_MAX, false);
+        if (st != TT_PROBE_STR_OK) return fail(st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        c = cr::w2u((const WCHAR *)tmp.c_str());
     }
     if (prov) {
-        size_t len = 0;
-        if (!tt_safe_wcsnlen(prov, 512, &len) || len >= 512) return fail(ERROR_INVALID_PARAMETER);
-        std::vector<WCHAR> tmp(len + 1, 0);
-        if (len) memcpy(tmp.data(), prov, len * sizeof(WCHAR));
-        pn = cr::w2u(tmp.data());
+        std::u16string tmp;
+        tt_probe_str_status st = tt_peek_cstr_u16(prov, tmp, SIZE_MAX, false);
+        if (st != TT_PROBE_STR_OK) return fail(st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        pn = cr::w2u((const WCHAR *)tmp.c_str());
     }
     return acquire(out, cont ? &c : nullptr, prov ? &pn : nullptr, type, flags);
 }
@@ -812,18 +811,22 @@ static WINAPI __attribute__((noinline)) BOOL crypt_acquire_context_a_ms(ULONG_PT
 {
     std::string c, pn;
     if (cont) {
-        size_t len = 0;
-        if (!tt_safe_strnlen(cont, 1, 4096, &len) || len >= 4096) return fail(ERROR_INVALID_PARAMETER);
-        if (len) {
-            std::vector<WCHAR> w = acp_to_w(cont, len);
+        std::string raw;
+        tt_probe_str_status st = tt_peek_cstr_u8(cont, raw, SIZE_MAX, false);
+        if (st != TT_PROBE_STR_OK) return fail(st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        if (raw.size() > (size_t)INT_MAX) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!raw.empty()) {
+            std::vector<WCHAR> w = acp_to_w(raw.data(), raw.size());
             c = cr::w2u(w.data());
         }
     }
     if (prov) {
-        size_t len = 0;
-        if (!tt_safe_strnlen(prov, 1, 512, &len) || len >= 512) return fail(ERROR_INVALID_PARAMETER);
-        if (len) {
-            std::vector<WCHAR> w = acp_to_w(prov, len);
+        std::string raw;
+        tt_probe_str_status st = tt_peek_cstr_u8(prov, raw, SIZE_MAX, false);
+        if (st != TT_PROBE_STR_OK) return fail(st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        if (raw.size() > (size_t)INT_MAX) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!raw.empty()) {
+            std::vector<WCHAR> w = acp_to_w(raw.data(), raw.size());
             pn = cr::w2u(w.data());
         }
     }

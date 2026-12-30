@@ -4922,12 +4922,12 @@ static WINAPI BOOL tt_SHInvokePrinterCommandW(HWND hwnd, UINT uAction, const WCH
     (void)fModal;
     wstr name, buf2;
     if (uAction > 7 /* PRINTACTION_SERVERPROPERTIES */ ||
-        (uAction != 7 && (!safe_read_w(lpBuf1, name, 1024) || name.empty() || name.size() >= 1024))) {
+        (uAction != 7 && (!safe_read_w(lpBuf1, name) || name.empty()))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (lpBuf2) {
-        if (!safe_read_w(lpBuf2, buf2, 4096)) {
+        if (!safe_read_w(lpBuf2, buf2)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -5041,11 +5041,11 @@ static WINAPI BOOL tt_SHInvokePrinterCommandW(HWND hwnd, UINT uAction, const WCH
 static WINAPI BOOL tt_SHInvokePrinterCommandA(HWND hwnd, UINT uAction, const char *lpBuf1, const char *lpBuf2, BOOL fModal)
 {
     std::string a1, a2;
-    if (lpBuf1 && (!safe_read_a(lpBuf1, a1, 1024) || a1.size() >= 1024)) {
+    if (lpBuf1 && !safe_read_a(lpBuf1, a1)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (lpBuf2 && (!safe_read_a(lpBuf2, a2, 4096) || a2.size() >= 4096)) {
+    if (lpBuf2 && !safe_read_a(lpBuf2, a2)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

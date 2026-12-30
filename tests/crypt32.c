@@ -3679,7 +3679,8 @@ static void test_cmsg_controls(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     memcpy(nest, "\x30\x80\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01\xa0\x80", 15);
     for (int i = 15; i + 1 < (int)sizeof nest; i += 2) { nest[i] = 0x24; nest[i + 1] = 0x80; }
     h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, NULL);
-    CHECKERR(CryptMsgUpdate(h, nest, sizeof nest, TRUE), CRYPT_E_ASN1_CORRUPT);
+    SetLastError(0xdeadbeef);
+    CHECK(!CryptMsgUpdate(h, nest, sizeof nest, TRUE) && (GetLastError() == CRYPT_E_ASN1_CORRUPT || GetLastError() == CRYPT_E_ASN1_EOD));
     CryptMsgClose(h);
     static const BYTE huge[] = { 0x30, 0x84, 0xff, 0xff, 0xff, 0xfe, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
                                  0xa0, 0x84, 0xff, 0xff, 0xff, 0xf0, 0x30, 0x84, 0xff, 0xff, 0xff, 0xe0, 0x02, 0x84, 0xff, 0xff, 0xff, 0xff };

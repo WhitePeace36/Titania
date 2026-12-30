@@ -145,7 +145,15 @@ static void test_variant(void)
     VariantClear(&got);
     VARIANT deep; byref_var(&deep, &chain[0]);
     hr = ctx_set(ctx, &deep, &code);
-    CHECK(hr == E_INVALIDARG && !code, "SetValue(9 byref levels) hr=0x%lx", (unsigned long)hr);
+    VariantInit(&got);
+    CHECK(hr == S_OK && !code && IWbemContext_GetValue(ctx, L"k", 0, &got) == S_OK && V_VT(&got) == VT_I4 && V_I4(&got) == 42,
+          "SetValue(9 byref levels -> 42) hr=0x%lx vt=%u", (unsigned long)hr, V_VT(&got));
+    VariantClear(&got);
+    VARIANT cyc[2];
+    byref_var(&cyc[0], &cyc[1]);
+    byref_var(&cyc[1], &cyc[0]);
+    hr = ctx_set(ctx, &cyc[0], &code);
+    CHECK(hr == E_INVALIDARG && !code, "SetValue(cyclic byref) hr=0x%lx", (unsigned long)hr);
     VariantInit(&leaf); V_VT(&leaf) = VT_BSTR | VT_BYREF; V_BSTRREF(&leaf) = &hello;
     byref_var(&outer, &leaf);
     hr = ctx_set(ctx, &outer, &code);

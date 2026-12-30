@@ -4133,17 +4133,16 @@ static ULONG wmi_exec_method_impl(HANDLE h, std::u16string inst_w, ULONG method,
     size_t data_off = (name_off + 2u + name_bytes + 7u) & ~(size_t)7u;
     size_t payload_cap = std::max<size_t>(in_sz, out_cap);
     size_t total_sz = 0;
-    tt::BoxVec<BYTE> buf_box;
+    BYTE *buf = nullptr;
     if (!tt::checked_add(data_off, payload_cap, &total_sz) || total_sz > 0xFFFFFFFFu ||
-        !buf_box.v || !tt::try_vec_grow(*buf_box.v, total_sz)) {
+        !(buf = (BYTE *)tt_heap_alloc(total_sz, true))) {
         tt::ScopedLock lock(etw_lock);
         callback_done_locked(slot_ptr);
         slot_unwind.end();
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    buf_box.v->assign(total_sz, 0);
-    std::vector<BYTE> &buf = *buf_box.v;
-    auto *mi = (etw_wnode_method_item *)buf.data();
+    tt::UnwindUndo buf_undo(buf, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
+    auto *mi = (etw_wnode_method_item *)buf;
     mi->WnodeHeader.BufferSize = (ULONG)total_sz;
     mi->WnodeHeader.Guid = g;
     mi->WnodeHeader.Flags = 0x00000008u /* WNODE_FLAG_METHOD_ITEM */;
@@ -4152,10 +4151,12 @@ static ULONG wmi_exec_method_impl(HANDLE h, std::u16string inst_w, ULONG method,
     mi->DataBlockOffset = (ULONG)data_off;
     mi->SizeDataBlock = in_sz;
     USHORT nb16 = (USHORT)name_bytes;
-    memcpy(buf.data() + name_off, &nb16, 2);
-    if (name_bytes) memcpy(buf.data() + name_off + 2, inst_w.data(), name_bytes);
+    memcpy(buf + name_off, &nb16, 2);
+    if (name_bytes) memcpy(buf + name_off + 2, inst_w.data(), name_bytes);
     std::u16string().swap(inst_w);
-    if (in_sz && !tt_peek_copy(buf.data() + data_off, in_buf, in_sz)) {
+    if (in_sz && !tt_peek_copy(buf + data_off, in_buf, in_sz)) {
+        buf_undo.end();
+        tt_heap_free(buf);
         tt::ScopedLock lock(etw_lock);
         callback_done_locked(slot_ptr);
         slot_unwind.end();
@@ -4165,28 +4166,31 @@ static ULONG wmi_exec_method_impl(HANDLE h, std::u16string inst_w, ULONG method,
     ULONG st;
     {
         tt::AppCall app;
-        st = ((etw_wmi_request_t)cb)(9 /* WMI_EXECUTE_METHOD */, ctx, &io_sz, buf.data());
+        st = ((etw_wmi_request_t)cb)(9 /* WMI_EXECUTE_METHOD */, ctx, &io_sz, buf);
     }
     {
         tt::ScopedLock lock(etw_lock);
         callback_done_locked(slot_ptr);
         slot_unwind.end();
     }
+    ULONG ret = st;
     if (out_sz && (st == ERROR_SUCCESS || st == ERROR_INSUFFICIENT_BUFFER)) {
         ULONG ret_data = mi->SizeDataBlock;
         if (st == ERROR_INSUFFICIENT_BUFFER || ret_data > out_cap) {
             (void)tt_poke(out_sz, ret_data);
-            return ERROR_INSUFFICIENT_BUFFER;
-        }
-        if (mi->DataBlockOffset <= buf.size() && ret_data <= buf.size() - mi->DataBlockOffset) {
-            if (ret_data && !tt_poke_copy(out_buf, buf.data() + mi->DataBlockOffset, ret_data))
-                return ERROR_NOACCESS;
-            (void)tt_poke(out_sz, ret_data);
+            ret = ERROR_INSUFFICIENT_BUFFER;
+        } else if (mi->DataBlockOffset <= total_sz && ret_data <= total_sz - mi->DataBlockOffset) {
+            if (ret_data && !tt_poke_copy(out_buf, buf + mi->DataBlockOffset, ret_data))
+                ret = ERROR_NOACCESS;
+            else
+                (void)tt_poke(out_sz, ret_data);
         } else {
             (void)tt_poke(out_sz, (ULONG)0);
         }
     }
-    return st;
+    buf_undo.end();
+    tt_heap_free(buf);
+    return ret;
 }
 static WINAPI ULONG tt_WmiExecuteMethodA(HANDLE h, const char *name, ULONG method, ULONG in_sz, void *in_buf, ULONG *out_sz, void *out_buf)
 {

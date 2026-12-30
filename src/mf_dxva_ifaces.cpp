@@ -1680,6 +1680,7 @@ public:
     {
         for (auto *t : tracks_) t->Release();
     }
+    tt::ComBoxNode<IMFTimedTextNotify_> *detach_notify() noexcept { return notify_.detach(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFTimedText });
@@ -1916,7 +1917,13 @@ public:
 
 struct TimedTextState { TimedText tt; explicit TimedTextState(tt::IUnknown *owner) : tt(owner) {} };
 TimedTextState *new_timed_text_state(tt::IUnknown *owner) { return new (std::nothrow) TimedTextState(owner); }
-void delete_timed_text_state(TimedTextState *st) { delete st; }
+void delete_timed_text_state(TimedTextState *st)
+{
+    if (!st) return;
+    tt::ComBoxNode<IMFTimedTextNotify_> *notify = st->tt.detach_notify();
+    delete st;
+    if (notify && !tt_unwind_ending) notify->release();
+}
 HRESULT qi_timed_text(TimedTextState *st, const GUID &iid, void **out)
 {
     if (!st) return E_NOINTERFACE;

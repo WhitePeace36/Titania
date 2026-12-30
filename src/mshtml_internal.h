@@ -469,7 +469,7 @@ static inline HRESULT mshtml_alloc_bstr(const std::u16string &s, BSTR *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
     *out = nullptr;
-    BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(s.c_str()), (UINT)s.size());
+    BSTR b = tt_alloc_bstr(s);
     if (!b) return E_OUTOFMEMORY;
     *out = b;
     return S_OK;
@@ -480,7 +480,7 @@ static inline HRESULT mshtml_alloc_bstr_opt(const std::u16string &s, bool presen
     if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
     *out = nullptr;
     if (!present) return S_OK;
-    BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(s.c_str()), (UINT)s.size());
+    BSTR b = tt_alloc_bstr(s);
     if (!b) return E_OUTOFMEMORY;
     *out = b;
     return S_OK;

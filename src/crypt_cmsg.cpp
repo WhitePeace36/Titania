@@ -20,6 +20,8 @@
  */
 #include "crypt_cmsg_internal.h"
 #include "util/code_ptr.h"
+#include "util/stack_room.h"
+#include "util/try_alloc.h"
 #include <new>
 #include <unordered_set>
 
@@ -93,12 +95,17 @@ bool read_attrs(const tlv &t, std::vector<attr_t> &out, DWORD *err)   /* SET OF 
     return true;
 }
 /* the value of an OCTET STRING, primitive or constructed (BER) */
-bool octets_value(const tlv &t, bytes &out, int depth = 0)
+bool octets_value(const tlv &t, bytes &out)
 {
-    if (t.tag == 0x04 || t.tag == 0x80) { out.insert(out.end(), t.v, t.v + t.len); return true; }
-    if ((t.tag != 0x24 && t.tag != 0xA0) || depth > 16) return false;
+    if (t.tag == 0x04 || t.tag == 0x80) {
+        size_t need = 0;
+        if (__builtin_add_overflow(out.size(), t.len, &need) || !tt::try_vec_grow(out, need)) return false;
+        out.insert(out.end(), t.v, t.v + t.len);
+        return true;
+    }
+    if ((t.tag != 0x24 && t.tag != 0xA0) || tt_stack_ends(32768)) return false;
     der_reader r(t.v, t.len); tlv c;
-    while (r.more()) { if (!r.next(c) || !octets_value(c, out, depth + 1)) return false; }
+    while (r.more()) { if (!r.next(c) || !octets_value(c, out)) return false; }
     return true;
 }
 bool same_serial(const BYTE *a, DWORD na, const BYTE *b, DWORD nb)   /* little-endian, ignoring high zero bytes */
@@ -782,7 +789,11 @@ char child_kind(msg_t *m, role parent, unsigned index, BYTE tag, role *r)
 void consume(msg_t *m, size_t k)
 {
     m->pos += k; m->abs += k;
-    for (auto &f : m->stack) if (!f.indef) f.left -= std::min(f.left, k);
+    if (!m->stack.empty()) {
+        frame &f = m->stack.back();
+        if (f.indef) f.left += k;
+        else f.left -= std::min(f.left, k);
+    }
 }
 /* the end of an element (definite length reached or end-of-contents) */
 bool frame_end(msg_t *m, const frame &f)
@@ -845,6 +856,14 @@ bool walk(msg_t *m, bool final)
             if (!p[0] && !p[1]) {
                 consume(m, 2);
                 frame done = f; m->stack.pop_back();
+                if (!m->stack.empty()) {
+                    frame &par = m->stack.back();
+                    if (par.indef) par.left += done.left;
+                    else {
+                        if (done.left > par.left) return fail(E_ASN1_CORRUPT);
+                        par.left -= done.left;
+                    }
+                }
                 if (!frame_end(m, done)) return false;
                 continue;
             }
@@ -862,7 +881,7 @@ bool walk(msg_t *m, bool final)
         }
         if (!h) break;
         /* lengths up to 2^32 - 1: compared without adding (32-bit size_t) */
-        if (!f.indef && f.r != R_TOP && !indef && (hl > f.left || len > f.left - hl)) return fail(E_ASN1_CORRUPT);
+        if (!f.indef && f.r != R_TOP && (hl > f.left || (!indef && len > f.left - hl))) return fail(E_ASN1_CORRUPT);
         role r = R_TOP;
         char kind = child_kind(m, f.r, f.index, tag, &r);
         if (kind == 'x') {
@@ -900,6 +919,7 @@ bool walk(msg_t *m, bool final)
                 if (len > avail - hl) break;
                 t.start = p; t.tag = tag; t.v = p + hl; t.len = len; t.total = hl + len;
             }
+            if (!f.indef && f.r != R_TOP && t.total > f.left) return fail(E_ASN1_CORRUPT);
             unsigned idx = f.index;
             role pr = f.r;
             f.index++;
@@ -912,6 +932,9 @@ bool walk(msg_t *m, bool final)
         if (kind == 'p') {   /* primitive content: streamed below */
             if (r == R_EPRIM && !len) { continue; }
             if (!len) { if (!content_in(m, nullptr, 0)) return false; continue; }
+            if (!tt::try_vec_grow(m->stack, m->stack.size() + 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            if (m->stack.back().indef) m->stack.back().left += len;
+            else m->stack.back().left -= len;
             m->stack.push_back(frame{ r, false, len, 0 });
             continue;
         }
@@ -919,8 +942,12 @@ bool walk(msg_t *m, bool final)
         if (r == R_CI) m->had_ci = true;
         if (r == R_CI_X && !indef && !len) return fail(E_ASN1_CORRUPT);   /* an empty [0] EXPLICIT */
         if (r == R_CI_X && m->bad_oid) return fail(E_INVALID_MSG_TYPE);
-        if (m->stack.size() > 32) return fail(E_ASN1_CORRUPT);   /* chunks in chunks in chunks...: no unbounded nesting */
-        m->stack.push_back(frame{ r, indef, len, 0 });
+        if (!tt::try_vec_grow(m->stack, m->stack.size() + 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!indef) {
+            if (m->stack.back().indef) m->stack.back().left += len;
+            else m->stack.back().left -= len;
+        }
+        m->stack.push_back(frame{ r, indef, indef ? 0 : len, 0 });
     }
     /* drop what was consumed (streamed messages need not stay in memory) */
     if (m->streamed && m->pos) { m->in.erase(m->in.begin(), m->in.begin() + (long)m->pos); m->pos = 0; }

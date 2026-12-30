@@ -3072,21 +3072,25 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
             UINT mlen = 0;
             HRESULT slhr;
             { tt::AppCall app; slhr = attrs->GetStringLength(StackGuid(MF_BYTESTREAM_CONTENT_TYPE), &mlen); }
-            size_t need = 0;
+            size_t need = 0, bytes = 0;
             if (slhr >= 0 && mlen > 0 && tt::checked_add((size_t)mlen, (size_t)1, &need) &&
-                need <= UINT32_MAX && tt::try_vec_grow(mime, need)) {
-                mime.resize(need, 0);
-                UINT got = 0;
-                HRESULT gshr;
-                { tt::AppCall app; gshr = attrs->GetString(StackGuid(MF_BYTESTREAM_CONTENT_TYPE), mime.data(), (UINT)need, &got); }
-                if (gshr >= 0) {
-                    mime[mlen] = 0;
-                    if (got > mlen) got = mlen;
-                    size_t actual = 0;
-                    while (actual < got && mime[actual]) actual++;
-                    mime.resize(actual);
-                } else {
-                    mime.clear();
+                need <= UINT32_MAX && tt::checked_mul(need, sizeof(WCHAR), &bytes)) {
+                WCHAR *gbuf = (WCHAR *)tt_heap_alloc(bytes, true);
+                if (gbuf) {
+                    tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
+                    UINT got = 0;
+                    HRESULT gshr;
+                    { tt::AppCall app; gshr = attrs->GetString(StackGuid(MF_BYTESTREAM_CONTENT_TYPE), gbuf, (UINT)need, &got); }
+                    if (gshr >= 0) {
+                        gbuf[mlen] = 0;
+                        if (got > mlen) got = mlen;
+                        size_t actual = 0;
+                        while (actual < got && gbuf[actual]) actual++;
+                        if (actual && tt::try_vec_grow(mime, actual))
+                            mime.assign(gbuf, gbuf + actual);
+                    }
+                    gbuf_undo.end();
+                    tt_heap_free(gbuf);
                 }
             }
         }

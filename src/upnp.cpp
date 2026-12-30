@@ -138,7 +138,7 @@ static HRESULT bstr_out_u8(const std::string &s, BSTR *out)
 {
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     std::u16string u16 = tt_utf8_to_u16(s);
-    BSTR b = tt_SysAllocStringLen((const WCHAR *)u16.c_str(), (UINT)u16.size());
+    BSTR b = tt_alloc_bstr(u16);
     if (!b) return E_OUTOFMEMORY;
     *out = b;
     return S_OK;

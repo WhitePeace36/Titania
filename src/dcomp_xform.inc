@@ -115,7 +115,6 @@ struct Xform {
         bool empty() const { return count == 0; }
         UINT size() const { return count; }
     } members;   /* a group's, in the order they apply; referenced */
-    int depth = 0;               /* of groups within groups */
     uint64_t seen = 0;           /* the snapshot m and moves are of */
     M44 m; bool moves = false;   /* moves: something is animated, here or in a member; m is then its state without */
     uint64_t frozen_in = 0; int frozen = 0;   /* the snapshot it is in as Frozen, and where */
@@ -128,12 +127,55 @@ struct Xform {
     const M44 &matrix(uint64_t snapshot)
     {
         if (seen == snapshot) return m;
-        seen = snapshot;
-        float f[16];
-        moves = false;
-        for (int i = 0; i < 16; i++) { f[i] = p[i].v; moves |= p[i].c != NULL; }
-        m = xform_matrix(kind, f);
-        for (Xform *x : members) { m = then(m, x->matrix(snapshot)); moves |= x->moves; }
+        if (members.empty()) {
+            seen = snapshot;
+            float f[16];
+            moves = false;
+            for (int i = 0; i < 16; i++) { f[i] = p[i].v; moves |= p[i].c != NULL; }
+            m = xform_matrix(kind, f);
+            return m;
+        }
+        struct Frame { Xform *x; UINT idx; };
+        Frame sbo[32];
+        std::vector<Frame> heap;
+        size_t n = 1;
+        sbo[0] = { this, 0 };
+        auto at = [&](size_t i) -> Frame & { return heap.empty() ? sbo[i] : heap[i]; };
+        while (n) {
+            Frame &top = at(n - 1);
+            Xform *cur = top.x;
+            if (cur->seen == snapshot) { n--; continue; }
+            if (top.idx == 0) {
+                float f[16];
+                cur->moves = false;
+                for (int i = 0; i < 16; i++) { f[i] = cur->p[i].v; cur->moves |= cur->p[i].c != NULL; }
+                cur->m = xform_matrix(cur->kind, f);
+            }
+            if (top.idx < cur->members.size()) {
+                Xform *ch = cur->members.data[top.idx];
+                if (ch->seen != snapshot) {
+                    if (heap.empty()) {
+                        if (n < 32) {
+                            sbo[n++] = { ch, 0 };
+                            continue;
+                        }
+                        if (!tt::try_vec_grow(heap, 64)) break;
+                        heap.assign(sbo, sbo + 32);
+                    }
+                    if (!tt::try_vec_grow(heap, n + 1)) break;
+                    if (heap.size() == n) heap.push_back({ ch, 0 });
+                    else heap[n] = { ch, 0 };
+                    n++;
+                    continue;
+                }
+                cur->m = then(cur->m, ch->m);
+                cur->moves |= ch->moves;
+                top.idx++;
+            } else {
+                cur->seen = snapshot;
+                n--;
+            }
+        }
         return m;
     }
     int freeze(std::vector<Frozen> &out, uint64_t snapshot, Begin &begin);   /* (dcomp.cpp, at Scene) */
@@ -145,13 +187,37 @@ Xform *as_xform_ref(tt::IUnknown *o, Core *c)
     if (xf && xf->owner != c) { xf->self->Release(); return NULL; }
     return xf;
 }
+static thread_local std::vector<Xform *> *xform_drain_q;
 template <class I> struct XObj : Obj<I, DCompKind::None>, Xform {
     const GUID *iid;
     XObj(Core *c, XKind k, const GUID *g, bool d = false)
         : Obj<I, DCompKind::None>(c), Xform(static_cast<I *>(this), c, k, d), iid(g) {}
     void publish() { dcomp_live_reg(static_cast<I *>(this), static_cast<Xform *>(this), &this->refs, DCompKind::Xform); }
     virtual ~XObj() {}
-    void destroy() override { for (Xform *x : members) x->self->Release(); delete this; }
+    void destroy() override
+    {
+        if (xform_drain_q) {
+            for (Xform *x : members) {
+                if (tt::try_vec_grow(*xform_drain_q, xform_drain_q->size() + 1)) xform_drain_q->push_back(x);
+                else x->self->Release();
+            }
+            delete this;
+            return;
+        }
+        std::vector<Xform *> q;
+        for (Xform *x : members) {
+            if (tt::try_vec_grow(q, q.size() + 1)) q.push_back(x);
+            else x->self->Release();
+        }
+        delete this;
+        xform_drain_q = &q;
+        while (!q.empty()) {
+            Xform *x = q.back();
+            q.pop_back();
+            x->self->Release();
+        }
+        xform_drain_q = nullptr;
+    }
     HRESULT WINAPI QueryInterface(const GUID &g, void **out) override
     {
         return this->answer(g, out, { &IID_IDCompositionEffect, &IID_IDCompositionTransform3D, d3 ? iid : &IID_IDCompositionTransform, iid });
@@ -290,16 +356,14 @@ HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out
     if (n && !dcomp_copy_in(ptrs.get(), in, in_bytes)) return E_INVALIDARG;
     auto raw = n ? tt::try_make_unique<Xform *[]>(n) : nullptr;
     if (n && !raw) return E_OUTOFMEMORY;
-    int depth = 0;
     UINT count = 0;
     for (UINT i = 0; i < n; i++) {
         Xform *x = as_xform_ref(ptrs[i], c);
-        if (!x || (x->d3 && !d3) || x->depth >= 256) {   /* 256: matrix() and destroy() recurse */
+        if (!x || (x->d3 && !d3)) {
             if (x) x->self->Release();
             for (UINT j = 0; j < count; j++) raw[j]->self->Release();
             return E_INVALIDARG;
         }
-        depth = std::max(depth, x->depth + 1);
         raw[count++] = x;
     }
     ptrs.reset();
@@ -308,7 +372,7 @@ HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out
         for (UINT j = 0; j < count; j++) raw[j]->self->Release();
         return E_OUTOFMEMORY;
     }
-    g->members.data = std::move(raw); g->members.count = count; g->depth = depth;
+    g->members.data = std::move(raw); g->members.count = count;
     g->publish();
     *out = static_cast<IDCompTransform *>(g);
     return S_OK;

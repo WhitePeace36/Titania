@@ -421,7 +421,7 @@ struct IWbemPath : tt::IUnknown {
 
 /* ------------------------------------------------------------------ shared helpers */
 
-inline BSTR bstr(const std::u16string &s) { return tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); }
+inline BSTR bstr(const std::u16string &s) { return tt_alloc_bstr(s); }
 inline std::u16string u16(const std::string &s) { return tt_utf8_to_u16(s); }
 inline std::string u8(const WCHAR *s) { return tt_u16_to_utf8(s); }
 inline BSTR bstr_u8(const std::string &s) { return bstr(u16(s)); }
@@ -475,16 +475,28 @@ inline HRESULT make_bstr_safearray(const std::vector<std::u16string> &items, SAF
     return S_OK;
 }
 
-/* Deep copy a program's VARIANT, dereferencing up to 8 levels of VT_VARIANT|VT_BYREF: every level and the BSTR are
- * probed, and each level is read once (what is checked is what is copied) */
+/* Deep copy a program's VARIANT, dereferencing VT_VARIANT|VT_BYREF chains with cycle detection: every level and the BSTR
+ * are probed, and each level is read once (what is checked is what is copied) */
 inline HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src)
 {
     if (!dst || !src || !tt_mem_readable(src, sizeof(VARIANT))) return E_INVALIDARG;
     VARIANT s;
     memcpy(&s, src, sizeof s);
-    for (int depth = 0; s.vt == (VT_VARIANT | VT_BYREF); depth++) {
-        if (depth >= 8 || !s.pvarVal || !tt_mem_readable(s.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
-        memcpy(&s, s.pvarVal, sizeof s);
+    const VARIANT *slow = src;
+    bool advance_slow = false;
+    while (s.vt == (VT_VARIANT | VT_BYREF)) {
+        const VARIANT *next = s.pvarVal;
+        if (!next || next == slow || !tt_mem_readable(next, sizeof(VARIANT))) return E_INVALIDARG;
+        memcpy(&s, next, sizeof s);
+        if (advance_slow) {
+            VARIANT sv;
+            if (!tt_mem_readable(slow, sizeof(VARIANT))) return E_INVALIDARG;
+            memcpy(&sv, slow, sizeof sv);
+            if (sv.vt != (VT_VARIANT | VT_BYREF) || !sv.pvarVal) return E_INVALIDARG;
+            slow = sv.pvarVal;
+            if (next == slow) return E_INVALIDARG;
+        }
+        advance_slow = !advance_slow;
     }
     if ((s.vt & VT_BYREF) && !s.byref) return E_INVALIDARG;
     if ((s.vt & ~VT_BYREF) == VT_BSTR) {   /* VariantCopy reads the length before the string */

@@ -200,7 +200,8 @@ public:
             if (s.dev) s.dev->AddRef();
             DWORD err;
             if (HANDLE t = tt_thread_create_native((void *)open_again, o, &err)) {
-                tt_handle_close(t);
+                if (tt::Ref ho = tt::handle(t, TT_OBJ_THREAD))
+                    tt_handle_close_if(t, ho.get());
                 a->opener_ = o;
                 return a;
             }

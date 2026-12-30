@@ -33,6 +33,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/xml_esc.h"
 /* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
 template <typename T>
 static inline bool p2s_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
@@ -25061,8 +25062,20 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                                     using BindHandlerFn = HRESULT (WINAPI *)(IUnknown *, const WCHAR *, IDispatch *);
                                     auto bind_fn = reinterpret_cast<BindHandlerFn>((*reinterpret_cast<void ***>(beh))[3]);
                                     if (bind_fn && tt_code_callable(reinterpret_cast<const void *>(bind_fn))) {
-                                        tt::AppCall app;
-                                        (void)bind_fn(beh, reinterpret_cast<const WCHAR *>(ev_name.c_str()), static_cast<IDispatch *>(fn));
+                                        size_t bytes = 0;
+                                        WCHAR *gev = tt::checked_mul(ev_name.size() + 1u, sizeof(WCHAR), &bytes)
+                                            ? static_cast<WCHAR *>(tt_heap_alloc(bytes, false)) : nullptr;
+                                        if (gev) {
+                                            tt::UnwindUndo gev_undo(gev, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
+                                            if (!ev_name.empty()) memcpy(gev, ev_name.data(), ev_name.size() * sizeof(WCHAR));
+                                            gev[ev_name.size()] = 0;
+                                            {
+                                                tt::AppCall app;
+                                                (void)bind_fn(beh, gev, static_cast<IDispatch *>(fn));
+                                            }
+                                            gev_undo.end();
+                                            tt_heap_free(gev);
+                                        }
                                     }
                                 }
                             }
@@ -36981,32 +36994,36 @@ class MXWriterObj final : public IMXWriter_ {
         return safe_read_wstr_len(s, n, out);
     }
 
-    static void append_escaped(std::u16string &dst, const std::u16string &src, bool for_attr, bool is_v6)
+    static bool append_str_try(std::u16string &dst, const char16_t *s, size_t n) noexcept
     {
+        size_t need = 0;
+        if (__builtin_add_overflow(dst.size(), n, &need) || !tt::try_str_reserve(dst, need))
+            return false;
+        dst.append(s, n);
+        return true;
+    }
+
+    static bool append_escaped(std::u16string &dst, const std::u16string &src, bool for_attr, bool is_v6) noexcept
+    {
+        const unsigned flags = for_attr ? TT_XML_ESC_QUOT : TT_XML_ESC_TEXT;
+        size_t seg = 0;
         for (size_t i = 0; i < src.size(); i++) {
             char16_t c = src[i];
-            if (for_attr) {
-                if (c == '&') dst.append(u"&amp;");
-                else if (c == '<') dst.append(u"&lt;");
-                else if (c == '>') dst.append(u"&gt;");
-                else if (c == '"') dst.append(u"&quot;");
-                else if (c == '\r') {
-                    if (i + 1 < src.size() && src[i + 1] == '\n') i++;
-                    dst.append(is_v6 ? u"&#xA;" : u"\r\n");
-                } else if (c == '\n') dst.append(is_v6 ? u"&#xA;" : u"\r\n");
-                else if (c == '\t') dst.append(u"&#x9;");
-                else dst.push_back(c);
-            } else {
-                if (c == '&') dst.append(u"&amp;");
-                else if (c == '<') dst.append(u"&lt;");
-                else if (c == '>') dst.append(u"&gt;");
-                else if (c == '\r') {
-                    if (i + 1 < src.size() && src[i + 1] == '\n') i++;
-                    dst.append(u"\r\n");
-                } else if (c == '\n') dst.append(u"\r\n");
-                else dst.push_back(c);
+            if (c == '\r' || c == '\n' || (for_attr && c == '\t')) {
+                if (i > seg && !tt_xml_escape_append_impl(dst, src.data() + seg, i - seg, flags))
+                    return false;
+                if (c == '\t') {
+                    if (!append_str_try(dst, u"&#x9;", 5)) return false;
+                } else {
+                    if (c == '\r' && i + 1 < src.size() && src[i + 1] == '\n') i++;
+                    const char16_t *lb = (for_attr && is_v6) ? u"&#xA;" : u"\r\n";
+                    if (!append_str_try(dst, lb, (for_attr && is_v6) ? 5u : 2u)) return false;
+                }
+                seg = i + 1;
             }
         }
+        if (seg == 0) return tt_xml_escape_append_u16(dst, src, flags);
+        return seg < src.size() ? tt_xml_escape_append_impl(dst, src.data() + seg, src.size() - seg, flags) : true;
     }
 
     static void append_raw_norm_lb(std::u16string &dst, const std::u16string &src)
@@ -37241,7 +37258,10 @@ class MXWriterObj final : public IMXWriter_ {
                 buf_.append(kv.first);
                 buf_.append(u"=\"");
                 if (!is_v6_ && disable_esc_) append_raw_norm_lb(buf_, kv.second);
-                else append_escaped(buf_, kv.second, true, is_v6_);
+                else if (!append_escaped(buf_, kv.second, true, is_v6_)) {
+                    pthread_mutex_unlock(&mu_);
+                    return E_OUTOFMEMORY;
+                }
                 buf_.push_back('"');
             }
             open_tag_ = true;
@@ -37306,7 +37326,10 @@ class MXWriterObj final : public IMXWriter_ {
             after_chars_ = true;
             if (raw_no_norm) buf_.append(s);
             else if (in_cdata_ || disable_esc_) append_raw_norm_lb(buf_, s);
-            else append_escaped(buf_, s, false, is_v6_);
+            else if (!append_escaped(buf_, s, false, is_v6_)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
             pthread_mutex_unlock(&mu_);
         }
         return flush_internal(false);
@@ -37321,7 +37344,10 @@ class MXWriterObj final : public IMXWriter_ {
             close_open_tag_locked();
             latch_stream_encoding_locked();
             if (disable_esc_) append_raw_norm_lb(buf_, s);
-            else append_escaped(buf_, s, false, is_v6_);
+            else if (!append_escaped(buf_, s, false, is_v6_)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
             pthread_mutex_unlock(&mu_);
         }
         return flush_internal(false);

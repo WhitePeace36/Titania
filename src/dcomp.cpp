@@ -3756,17 +3756,48 @@ struct Begin { int64_t t = 0; int64_t get() { if (!t) t = next_frame(); return t
 int Xform::freeze(std::vector<Frozen> &out, uint64_t snapshot, Begin &begin)
 {
     if (frozen_in == snapshot) return frozen;
-    Frozen f = { kind, {}, {}, m };
-    for (int i = 0; i < 16; i++) { if (p[i].c) p[i].start(begin.get()); f.p[i] = p[i]; }
-    if (!members.empty() && !tt::try_vec_grow(f.members, members.size())) return -1;
-    for (Xform *x : members) {
-        int idx = x->freeze(out, snapshot, begin);
-        if (idx < 0) return -1;
-        f.members.push_back(idx);
+    struct Frame { Xform *x; UINT idx; };
+    Frame sbo[32];
+    std::vector<Frame> heap;
+    size_t n = 1;
+    sbo[0] = { this, 0 };
+    auto at = [&](size_t i) -> Frame & { return heap.empty() ? sbo[i] : heap[i]; };
+    while (n) {
+        Frame &top = at(n - 1);
+        Xform *cur = top.x;
+        if (cur->frozen_in == snapshot) { n--; continue; }
+        if (top.idx < cur->members.size()) {
+            Xform *ch = cur->members.data[top.idx];
+            if (ch->frozen_in != snapshot) {
+                if (heap.empty()) {
+                    if (n < 32) { sbo[n++] = { ch, 0 }; continue; }
+                    if (!tt::try_vec_grow(heap, 64)) return -1;
+                    heap.assign(sbo, sbo + 32);
+                }
+                if (!tt::try_vec_grow(heap, n + 1)) return -1;
+                if (heap.size() == n) heap.push_back({ ch, 0 });
+                else heap[n] = { ch, 0 };
+                n++;
+                continue;
+            }
+            top.idx++;
+        } else {
+            Frozen f = { cur->kind, {}, {}, cur->m };
+            for (int i = 0; i < 16; i++) {
+                if (cur->p[i].c) cur->p[i].start(begin.get());
+                f.p[i] = cur->p[i];
+            }
+            if (!cur->members.empty()) {
+                if (!tt::try_vec_grow(f.members, cur->members.size())) return -1;
+                for (Xform *ch : cur->members) f.members.push_back(ch->frozen);
+            }
+            if (!tt::try_vec_grow(out, out.size() + 1)) return -1;
+            cur->frozen_in = snapshot;
+            cur->frozen = (int)out.size();
+            out.push_back(std::move(f));
+            n--;
+        }
     }
-    if (!tt::try_vec_grow(out, out.size() + 1)) return -1;
-    frozen_in = snapshot; frozen = (int)out.size();
-    out.push_back(std::move(f));
     return frozen;
 }
 M44 matrix44(const M3x2 &v) { return { { { v.m11, v.m12, 0, 0 }, { v.m21, v.m22, 0, 0 }, { 0, 0, 1, 0 }, { v.dx, v.dy, 0, 1 } } }; }

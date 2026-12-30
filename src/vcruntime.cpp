@@ -13,6 +13,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/leaf.h"
@@ -116,13 +117,6 @@ struct undecorator {
     const char *p;
     std::vector<std::string> names;                /* back references 0-9 */
     bool ok = true;
-    int depth = 0;
-    struct DepthGuard {
-        int &d;
-        bool exceeded;
-        explicit DepthGuard(int &x) : d(x), exceeded(x >= 64) { if (!exceeded) ++d; }
-        ~DepthGuard() { if (!exceeded) --d; }
-    };
     std::string fail() { ok = false; return ""; }
     std::string number()
     {
@@ -135,16 +129,20 @@ struct undecorator {
     }
     std::string fragment()
     {
-        DepthGuard dg(depth);
-        if (dg.exceeded) return fail();
+        if (tt_stack_ends(32768)) return fail();
         if (*p >= '0' && *p <= '9') { size_t i = (size_t)(*p++ - '0'); return i < names.size() ? names[i] : fail(); }
         if (p[0] == '?' && p[1] == '$') {          /* template: ?$name@args@ */
             p += 2;
-            undecorator sub{ p, {}, true, depth };
+            undecorator sub{ p, {}, true };
             std::string name = sub.identifier();
             if (!sub.ok) return fail();
             std::string args;
-            while (*sub.p && *sub.p != '@') { if (!args.empty()) args += ','; args += sub.type(); if (!sub.ok) return fail(); }
+            while (*sub.p && *sub.p != '@') {
+                const char *before = sub.p;
+                if (!args.empty()) args += ',';
+                args += sub.type();
+                if (!sub.ok || sub.p == before) return fail();
+            }
             if (*sub.p != '@') return fail();
             p = sub.p + 1;
             std::string r = name + "<" + args + (args.size() && args.back() == '>' ? " >" : ">");
@@ -167,10 +165,13 @@ struct undecorator {
     }
     std::string qualified()                        /* fragments innermost first, ended by '@' */
     {
-        DepthGuard dg(depth);
-        if (dg.exceeded) return fail();
+        if (tt_stack_ends(32768)) return fail();
         std::vector<std::string> parts;
-        while (*p && *p != '@') { parts.push_back(fragment()); if (!ok) return ""; }
+        while (*p && *p != '@') {
+            const char *before = p;
+            parts.push_back(fragment());
+            if (!ok || p == before) return fail();
+        }
         if (*p != '@') return fail();
         p++;
         std::string r;
@@ -179,8 +180,7 @@ struct undecorator {
     }
     std::string type()
     {
-        DepthGuard dg(depth);
-        if (dg.exceeded) return fail();
+        if (tt_stack_ends(32768)) return fail();
         if (!*p) return fail();
         char c = *p++;
         switch (c) {
@@ -596,14 +596,8 @@ struct DType {
 };
 
 struct MsvcDemangler {
-    struct DepthGuard {
-        int &d;
-        explicit DepthGuard(int &x) : d(x) { ++d; }
-        ~DepthGuard() { --d; }
-    };
     const char *p;
     unsigned flags;
-    int depth = 0;
     bool ok = true;
     bool truncated = false;
     std::vector<std::string> names;
@@ -828,9 +822,8 @@ struct MsvcDemangler {
     }
     std::string parse_template(bool record_name, bool allow_eof = false, bool *is_ctor_out = nullptr, bool *is_dtor_out = nullptr, bool *is_conv_out = nullptr, std::string *conv_targs = nullptr)
     {
-        DepthGuard dg(depth);
-        if (depth > 32) return fail();
-        MsvcDemangler sub{ p, flags, depth };
+        if (tt_stack_ends(32768)) return fail();
+        MsvcDemangler sub{ p, flags };
         std::string base;
         bool is_ctor = false, is_dtor = false, is_conv = false;
         if (sub.p[0] == '?') {
@@ -865,6 +858,7 @@ struct MsvcDemangler {
         }
         std::string args;
         while (*sub.p && *sub.p != '@') {
+            const char *before = sub.p;
             if (sub.p[0] == '$' && sub.p[1] == '$' && sub.p[2] == 'V') { sub.p += 3; continue; }
             std::string a;
             if (sub.p[0] == '$' && sub.p[1] == '0') {
@@ -882,7 +876,7 @@ struct MsvcDemangler {
             } else if (sub.p[0] == '$' && sub.p[1] == '1') {
                 sub.p += 2;
                 if (*sub.p == '?') {
-                    MsvcDemangler sym{ sub.p, flags, depth };
+                    MsvcDemangler sym{ sub.p, flags };
                     std::string s = sym.demangle_symbol_inner();
                     if (!sym.ok || !dem_append_ch(a, '&') || !dem_append(a, s)) return fail();
                     sub.p = sym.p;
@@ -893,7 +887,7 @@ struct MsvcDemangler {
             } else {
                 a = sub.fmt_dt(sub.parse_datatype());
             }
-            if (!sub.ok) {
+            if (!sub.ok || sub.p == before) {
                 if (!(flags & UNDF_NO_ARGUMENTS) && record_name && !allow_eof && (sub.truncated || !*sub.p)) {
                     truncated = true;
                     while (*p) p++;
@@ -928,8 +922,7 @@ struct MsvcDemangler {
     }
     std::string parse_fragment()
     {
-        DepthGuard dg(depth);
-        if (depth > 32) return fail();
+        if (tt_stack_ends(32768)) return fail();
         if (*p >= '0' && *p <= '9') {
             size_t idx = (size_t)(*p++ - '0');
             if (idx >= names.size()) return fail();
@@ -985,9 +978,10 @@ struct MsvcDemangler {
         std::vector<std::string> parts;
         size_t total = 0;
         while (*p && *p != '@') {
+            const char *before = p;
             std::string f = parse_fragment();
             size_t add = 0;
-            if (!ok || __builtin_add_overflow(f.size(), (size_t)2u, &add) ||
+            if (!ok || p == before || __builtin_add_overflow(f.size(), (size_t)2u, &add) ||
                 __builtin_add_overflow(total, add, &total) ||
                 !safe_push_part(parts, std::move(f)))
                 return fail();
@@ -1041,7 +1035,7 @@ struct MsvcDemangler {
             } else {
                 const char *start = p;
                 std::string a = fmt_dt(parse_datatype());
-                if (!ok) return fail();
+                if (!ok || p == start) return fail();
                 /* non-primitive types (> 1 char, excluding _W etc. primitives) are cached */
                 size_t consumed = (size_t)(p - start);
                 if (consumed > 1 && !(consumed == 2 && start[0] == '_')) {
@@ -1273,8 +1267,7 @@ struct MsvcDemangler {
     }
     DType parse_datatype()
     {
-        DepthGuard dg(depth);
-        if (depth > 32) return fail_t();
+        if (tt_stack_ends(32768)) return fail_t();
         if (p[0] == '$' && p[1] == '$') {
             if (p[2] == 'Q') { p += 3; return parse_ptr_or_ref('q'); }
             if (p[2] == 'T') { p += 3; return { "std::nullptr_t", "" }; }
@@ -1398,8 +1391,7 @@ struct MsvcDemangler {
     }
     std::string demangle_symbol_inner()
     {
-        DepthGuard dg(depth);
-        if (depth > 32) return fail();
+        if (tt_stack_ends(32768)) return fail();
         if (p[0] == '?' && p[1] == '$') {
             p += 2;
             return parse_template(false, true);
