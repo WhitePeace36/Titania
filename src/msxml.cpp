@@ -1830,8 +1830,13 @@ template <class I> struct NodeImpl : I {
     }
     HRESULT relative(xmlNodePtr n, IXMLDOMNode **out)
     {
-        if (!out) return E_INVALIDARG;
-        *out = n ? wrap(n, cur_doc()) : NULL;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        IXMLDOMNode *res = n ? wrap(n, cur_doc()) : NULL;
+        if (n && !res) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) {
+            if (res) res->Release();
+            return E_INVALIDARG;
+        }
         return n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI get_parentNode(IXMLDOMNode **out) override
@@ -5719,8 +5724,11 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI get__newEnum(IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
-        *out = new (std::nothrow) NamedMapEnum<AttrMap>(this, nullptr);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        auto *e = new (std::nothrow) NamedMapEnum<AttrMap>(this, nullptr);
+        if (!e) return E_OUTOFMEMORY;
+        IUnknown *iface = e;
+        if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { e->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
 };
 
@@ -5899,8 +5907,11 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI get__newEnum(IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
-        *out = new (std::nothrow) NamedMapEnum<PiAttrMap>(this, nullptr);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        auto *e = new (std::nothrow) NamedMapEnum<PiAttrMap>(this, nullptr);
+        if (!e) return E_OUTOFMEMORY;
+        IUnknown *iface = e;
+        if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { e->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
 };
 
@@ -6237,8 +6248,11 @@ struct StaticNamedNodeMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI get__newEnum(IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
-        *out = new (std::nothrow) NamedMapEnum<StaticNamedNodeMap>(this, nullptr);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        auto *e = new (std::nothrow) NamedMapEnum<StaticNamedNodeMap>(this, nullptr);
+        if (!e) return E_OUTOFMEMORY;
+        IUnknown *iface = e;
+        if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { e->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
 };
 
@@ -6830,45 +6844,57 @@ struct Implementation final : IXMLDOMImplementation {
 /* ---- NodeImpl members that need the full set of classes ---- */
 template <class I> HRESULT WINAPI NodeImpl<I>::get_childNodes(IXMLDOMNodeList **out)
 {
-    LOCK;
-    if (!out) return E_INVALIDARG;
-    *out = new (std::nothrow) NodeList(cur_doc(), node, unk);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    IXMLDOMNodeList *nl = nullptr;
+    {
+        LOCK;
+        nl = new (std::nothrow) NodeList(cur_doc(), node, unk);
+    }
+    if (!nl) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &nl, sizeof(nl))) { nl->Release(); return E_INVALIDARG; }
+    return S_OK;
 }
 template <class I> HRESULT WINAPI NodeImpl<I>::get_attributes(IXMLDOMNamedNodeMap **out)
 {
-    LOCK;
-    if (!out) return E_INVALIDARG;
-    if (node->type == XML_ELEMENT_NODE) {
-        *out = new (std::nothrow) AttrMap(node, unk);
-        return *out ? S_OK : E_OUTOFMEMORY;
-    }
-    if (is_xml_pi(node)) {
-        *out = new (std::nothrow) PiAttrMap(node, unk);
-        return *out ? S_OK : E_OUTOFMEMORY;
-    }
-    if (node->type == XML_DTD_NODE) {
-        auto *m = new (std::nothrow) StaticNamedNodeMap();
-        if (!m) return E_OUTOFMEMORY;
-        xmlDtdPtr dtd = (xmlDtdPtr)node;
-        Document *d = cur_doc();
-        for (xmlNodePtr c = dtd->children; c; c = c->next) {
-            if (c->type == XML_ATTRIBUTE_DECL) {
-                xmlAttributePtr ad = (xmlAttributePtr)c;
-                if (ad->elem && dtd->name && !xmlStrcmp(ad->elem, dtd->name) && ad->name && ad->defaultValue) {
-                    xmlAttrPtr na = xmlNewDocProp(d->xdoc, ad->name, ad->defaultValue);
-                    if (na) {
-                        d->detached.insert((xmlNodePtr)na);
-                        m->push((const char *)ad->name, wrap((xmlNodePtr)na, d));
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    IXMLDOMNamedNodeMap *m = nullptr;
+    bool none = false;
+    {
+        LOCK;
+        if (node->type == XML_ELEMENT_NODE) {
+            m = new (std::nothrow) AttrMap(node, unk);
+        } else if (is_xml_pi(node)) {
+            m = new (std::nothrow) PiAttrMap(node, unk);
+        } else if (node->type == XML_DTD_NODE) {
+            auto *sm = new (std::nothrow) StaticNamedNodeMap();
+            if (sm) {
+                xmlDtdPtr dtd = (xmlDtdPtr)node;
+                Document *d = cur_doc();
+                for (xmlNodePtr c = dtd->children; c; c = c->next) {
+                    if (c->type == XML_ATTRIBUTE_DECL) {
+                        xmlAttributePtr ad = (xmlAttributePtr)c;
+                        if (ad->elem && dtd->name && !xmlStrcmp(ad->elem, dtd->name) && ad->name && ad->defaultValue) {
+                            xmlAttrPtr na = xmlNewDocProp(d->xdoc, ad->name, ad->defaultValue);
+                            if (na) {
+                                d->detached.insert((xmlNodePtr)na);
+                                sm->push((const char *)ad->name, wrap((xmlNodePtr)na, d));
+                            }
+                        }
                     }
                 }
+                m = sm;
             }
+        } else {
+            none = true;
         }
-        *out = m;
-        return S_OK;
     }
-    *out = NULL;
-    return S_FALSE;
+    if (none) {
+        IXMLDOMNamedNodeMap *z = nullptr;
+        return tt_probe_poke_copy(out, &z, sizeof(z)) ? S_FALSE : E_INVALIDARG;
+    }
+    if (!m) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &m, sizeof(m))) { m->Release(); return E_INVALIDARG; }
+    return S_OK;
 }
 template <class I> HRESULT WINAPI NodeImpl<I>::get_ownerDocument(IXMLDOMDocument **out)
 {
@@ -9469,11 +9495,11 @@ HRESULT WINAPI Document::validateNode(IXMLDOMNode *n, IXMLDOMParseError **out)
 }
 HRESULT Document::validate_impl(IXMLDOMNode *n, IXMLDOMParseError **out, bool allow_doc)
 {
-    if (out && !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
+    IXMLDOMParseError *z = nullptr;
+    if (out && !tt_probe_poke_copy(out, &z, sizeof(z))) return E_INVALIDARG;
     tt::SelfPin<IUnknown> self_pin(this);
     NodeProbe np(n && n != this ? n : NULL);
     DocMultiLock lock_(nullptr, this, np.ptr);
-    if (out) *out = NULL;
     LONG code = 0; std::string why;
     HRESULT hr = S_OK;
     xmlNodePtr x = n == this ? (xmlNodePtr)xdoc : unwrap_locked(np.ptr);
@@ -9521,8 +9547,9 @@ HRESULT Document::validate_impl(IXMLDOMNode *n, IXMLDOMParseError **out, bool al
             if (dtd && (code = validate_tree(x, &why, multi_errors ? &all_errs : nullptr))) {
                 hr = S_FALSE;
                 if (out) {
-                    *out = new (std::nothrow) ParseError(code, 0, 0, code ? why + "\r\n" : "", "", url, std::move(all_errs));
-                    if (!*out) return E_OUTOFMEMORY;
+                    IXMLDOMParseError *pe = new (std::nothrow) ParseError(code, 0, 0, code ? why + "\r\n" : "", "", url, std::move(all_errs));
+                    if (!pe) return E_OUTOFMEMORY;
+                    if (!tt_probe_poke_copy(out, &pe, sizeof(pe))) { pe->Release(); return E_INVALIDARG; }
                     return hr;
                 }
             } else {
@@ -9533,8 +9560,9 @@ HRESULT Document::validate_impl(IXMLDOMNode *n, IXMLDOMParseError **out, bool al
         }
     }
     if (out) {
-        *out = new (std::nothrow) ParseError(code, 0, 0, code ? why + "\r\n" : "", "", url);
-        if (!*out) return E_OUTOFMEMORY;
+        IXMLDOMParseError *pe = new (std::nothrow) ParseError(code, 0, 0, code ? why + "\r\n" : "", "", url);
+        if (!pe) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(out, &pe, sizeof(pe))) { pe->Release(); return E_INVALIDARG; }
     }
     return hr;
 }
@@ -9754,11 +9782,23 @@ HRESULT WINAPI Document::PersistTearOff::Save(IUnknown *st, BOOL clear_dirty)
 HRESULT WINAPI Document::get_parseError(IXMLDOMParseError **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
-    LOCK;
-    *out = new (std::nothrow) ParseError(err_code, err_line, err_pos, err_reason, err_src, url, {}, ver >= 4);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    IXMLDOMParseError *pe = nullptr;
+    {
+        LOCK;
+        pe = new (std::nothrow) ParseError(err_code, err_line, err_pos, err_reason, err_src, url, {}, ver >= 4);
+    }
+    if (!pe) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &pe, sizeof(pe))) { pe->Release(); return E_INVALIDARG; }
+    return S_OK;
 }
-HRESULT WINAPI Document::get_implementation(IXMLDOMImplementation **out) { if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG; *out = new (std::nothrow) Implementation(); return *out ? S_OK : E_OUTOFMEMORY; }
+HRESULT WINAPI Document::get_implementation(IXMLDOMImplementation **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
+    IXMLDOMImplementation *impl = new (std::nothrow) Implementation();
+    if (!impl) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &impl, sizeof(impl))) { impl->Release(); return E_INVALIDARG; }
+    return S_OK;
+}
 HRESULT WINAPI Document::getElementsByTagName(BSTR name, IXMLDOMNodeList **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *)) || !name) return E_INVALIDARG;

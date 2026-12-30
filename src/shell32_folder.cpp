@@ -1370,9 +1370,15 @@ public:
                 });
         }
         if (loc().fs_path(d) && !each_file(d, add) && loc().kind == Ns::Fs) return last_hr();
-        dirs.insert(dirs.end(), files.begin(), files.end());
-        *out = new (std::nothrow) EnumIDListImpl(std::move(dirs));
-        return *out ? S_OK : E_OUTOFMEMORY;
+        size_t total_dirs = 0;
+        if (!tt::checked_add(dirs.size(), files.size(), &total_dirs) || !tt::try_vec_grow(dirs, total_dirs))
+            return E_OUTOFMEMORY;
+        dirs.insert(dirs.end(), std::make_move_iterator(files.begin()), std::make_move_iterator(files.end()));
+        auto *en = new (std::nothrow) EnumIDListImpl(std::move(dirs));
+        if (!en) return E_OUTOFMEMORY;
+        IEnumIDList_s32 *iface = en;
+        if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { en->Release(); return E_POINTER; }
+        return S_OK;
     }
 
     HRESULT WINAPI BindToObject(const void *pidl, void *pbc, const GUID &riid, void **out) override
@@ -1591,8 +1597,11 @@ public:
     HRESULT WINAPI EnumSearches(void **out) override
     {
         if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
-        *out = new (std::nothrow) EnumExtraSearchImpl();
-        return *out ? S_OK : E_OUTOFMEMORY;
+        auto *en = new (std::nothrow) EnumExtraSearchImpl();
+        if (!en) return E_OUTOFMEMORY;
+        void *iface = en;
+        if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { en->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetDefaultColumn(DWORD, ULONG *, ULONG *) override
     {

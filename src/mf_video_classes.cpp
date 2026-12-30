@@ -692,6 +692,7 @@ static HRESULT create_rw_class_factory(const GUID &iid, void **out)
 /* ================================================================== 6. CMSH264EncoderMFT (mfh264enc) */
 
 class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IMFAttributes_ *attrs_ = nullptr;
     IMFAttributes_ *in_stream_attrs_ = nullptr;
@@ -1019,14 +1020,46 @@ public:
 #ifdef TT_HAVE_FFMPEG
         close_encoder_locked();
 #endif
-        tt::com_release_safe(d3d_mgr_);
-        tt::com_release_safe(pending_sample_);
-        if (in_type_) in_type_->unpin();
-        if (out_type_) out_type_->unpin();
-        if (in_stream_attrs_) in_stream_attrs_->Release();
-        if (out_stream_attrs_) out_stream_attrs_->Release();
-        if (attrs_) attrs_->Release();
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<H264EncoderMFT *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->d3d_mgr_ || self->pending_sample_ || self->in_type_ || self->out_type_ ||
+            self->in_stream_attrs_ || self->out_stream_attrs_ || self->attrs_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            auto drop_com = [](auto *&ptr) {
+                if (auto *q = ptr) {
+                    ptr = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt::com_release_safe(q);
+                }
+            };
+            auto drop_box = [](auto *&ptr) {
+                if (auto *q = ptr) {
+                    ptr = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    q->unpin();
+                }
+            };
+            drop_com(self->d3d_mgr_);
+            drop_com(self->pending_sample_);
+            drop_box(self->in_type_);
+            drop_box(self->out_type_);
+            drop_com(self->in_stream_attrs_);
+            drop_com(self->out_stream_attrs_);
+            drop_com(self->attrs_);
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

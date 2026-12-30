@@ -2284,10 +2284,14 @@ public:
     }
     HRESULT WINAPI EnumCache(IEnumSTATDATA_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         std::vector<STATDATA_> v;
         {
             tt::ScopedLock l(lock_);
+            size_t need = slots_.size();
+            for (const auto &s : slots_) if (s.fmt.cfFormat == 8 /* CF_DIB */) need++;
+            if (!tt::try_vec_grow(v, need)) return E_OUTOFMEMORY;
             for (const auto &s : slots_) {
                 STATDATA_ sd{};
                 sd.formatetc = s.fmt;
@@ -2303,8 +2307,11 @@ public:
                 }
             }
         }
-        *out = new (std::nothrow) EnumStatData(std::move(v));
-        return *out ? S_OK : E_OUTOFMEMORY;
+        auto *en = new (std::nothrow) EnumStatData(std::move(v));
+        if (!en) return E_OUTOFMEMORY;
+        IEnumSTATDATA_ *iface = en;
+        if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { en->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI InitCache(IDataObject_ *d) override { return UpdateCache(d, 0x7FFFFFFEu /* UPDFCACHE_ALLBUTNODATACACHE */, nullptr); }
     HRESULT WINAPI SetData(FORMATETC_ *fmt, STGMEDIUM_ *med, BOOL release) override
@@ -2665,10 +2672,14 @@ public:
         std::vector<FORMATETC_> v;
         {
             tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(v, slots_.size())) return E_OUTOFMEMORY;
             for (const auto &s : slots_) v.push_back(s.fmt);
         }
-        *out = new (std::nothrow) FormatEtcEnum(std::move(v));
-        return *out ? S_OK : E_OUTOFMEMORY;
+        auto *en = new (std::nothrow) FormatEtcEnum(std::move(v));
+        if (!en) return E_OUTOFMEMORY;
+        IEnumFORMATETC_ *iface = en;
+        if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { en->Release(); return E_POINTER; }
+        return S_OK;
     }
     /* the cache takes no data advises (Windows: OLE_E_ADVISENOTSUPPORTED), so no connection can be a known one */
     HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, tt::IUnknown *, DWORD *) override { return (HRESULT)0x80040003; }
@@ -4602,8 +4613,11 @@ static WINAPI HRESULT tt_CreateClassMoniker(const GUID *clsid, IMoniker **out)
     if (!clsid) return E_INVALIDARG;
     GUID c;
     if (!tt_probe_read_guid(clsid, &c)) return E_POINTER;
-    *out = new (std::nothrow) ClassMoniker(c);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *mk = new (std::nothrow) ClassMoniker(c);
+    if (!mk) return E_OUTOFMEMORY;
+    IMoniker *iface = mk;
+    if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { mk->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_CreateObjrefMoniker(tt::IUnknown *u, IMoniker **out)
 {
@@ -5100,8 +5114,11 @@ static WINAPI HRESULT tt_OleRegEnumFormatEtc(const GUID *clsid, DWORD dir, IEnum
         }
     }
     api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey")(hk);
-    *out = new (std::nothrow) FormatEtcEnum(std::move(list));
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *en = new (std::nothrow) FormatEtcEnum(std::move(list));
+    if (!en) return E_OUTOFMEMORY;
+    IEnumFORMATETC_ *iface = en;
+    if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { en->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 /* ================================================================== OLESTREAM <-> IStorage */

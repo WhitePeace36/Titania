@@ -810,7 +810,12 @@ static WINAPI LONG tt_DwmpDxUpdateWindowRedirectionBltSurface(HWND hwnd, void *a
         auto *pin = new (std::nothrow) TexPin(std::move(tex_ref));
         if (!pin) return (LONG)E_OUTOFMEMORY;
         tt::CallRefs refs;
-        refs.hold(pin, [](void *p) { delete static_cast<TexPin *>(p); });
+        refs.hold(pin, [](void *p) {
+            if (tt_unwind_ending) return;
+            auto *sp = static_cast<TexPin *>(p);
+            TexPin local(std::move(*sp));
+            delete sp;
+        });
         dwm_upload_window_to_tex(hwnd, (*pin)->tex, w, h);
     } else if (hbmp) dwm_blit_window_to_dib(hwnd, hbmp, w, h);
     return DWM_S_OK;

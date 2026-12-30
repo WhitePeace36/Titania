@@ -97,6 +97,13 @@ LRESULT tt_call_proc_raw(LRESULT (WINAPI *p)(HWND, UINT, WPARAM, LPARAM), HWND h
 namespace tt_p2_ui {
 
 template <typename T> static inline bool p2_poke(T *dst, T v) { return tt_probe_poke_copy(dst, &v, sizeof(v)); }
+template <class OutT, class ObjT> static inline HRESULT p2_publish_com(OutT **out, ObjT *obj)
+{
+    if (!obj) return E_OUTOFMEMORY;
+    OutT *iface = obj;
+    if (!p2_poke(out, iface)) { obj->Release(); return E_POINTER; }
+    return S_OK;
+}
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool p2_poke_copy_done(void *dst, const void *src, size_t n, size_t *done) { return tt_poke_copy(dst, src, n, done); }
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
@@ -3560,11 +3567,9 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
         virtual HRESULT WINAPI Clone(void **ppEnum)
         {
             if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
-            pthread_mutex_lock(&mu_);
-            size_t p = pos_;
-            pthread_mutex_unlock(&mu_);
-            *ppEnum = new (std::nothrow) EnumRegWordAImpl(entries_, p);
-            return *ppEnum ? S_OK : E_OUTOFMEMORY;
+            size_t p = 0;
+            { tt::ScopedLock lk(mu_); p = pos_; }
+            return p2_publish_com(ppEnum, new (std::nothrow) EnumRegWordAImpl(entries_, p));
         }
         virtual HRESULT WINAPI Next(ULONG ulCount, REGISTERWORDA_ *rg, ULONG *pcFetched)
         {
@@ -3646,11 +3651,9 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
         virtual HRESULT WINAPI Clone(void **ppEnum)
         {
             if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
-            pthread_mutex_lock(&mu_);
-            size_t p = pos_;
-            pthread_mutex_unlock(&mu_);
-            *ppEnum = new (std::nothrow) EnumRegWordWImpl(entries_, p);
-            return *ppEnum ? S_OK : E_OUTOFMEMORY;
+            size_t p = 0;
+            { tt::ScopedLock lk(mu_); p = pos_; }
+            return p2_publish_com(ppEnum, new (std::nothrow) EnumRegWordWImpl(entries_, p));
         }
         virtual HRESULT WINAPI Next(ULONG ulCount, REGISTERWORDW_ *rg, ULONG *pcFetched)
         {
@@ -3734,11 +3737,9 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
         virtual HRESULT WINAPI Clone(void **ppEnum)
         {
             if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
-            pthread_mutex_lock(&mu_);
-            size_t p = pos_;
-            pthread_mutex_unlock(&mu_);
-            *ppEnum = new (std::nothrow) EnumInputContextImpl(handles_, p);
-            return *ppEnum ? S_OK : E_OUTOFMEMORY;
+            size_t p = 0;
+            { tt::ScopedLock lk(mu_); p = pos_; }
+            return p2_publish_com(ppEnum, new (std::nothrow) EnumInputContextImpl(handles_, p));
         }
         virtual HRESULT WINAPI Next(ULONG ulCount, HIMC_ *rg, ULONG *pcFetched)
         {
@@ -3867,17 +3868,26 @@ public:
         std::u16string ru = szReading ? tt_acp_to_u16(r) : std::u16string();
         std::u16string wu = szRegister ? tt_acp_to_u16(w) : std::u16string();
         std::vector<RegWordEntry> matched;
-        pthread_mutex_lock(&mu_);
-        for (const auto &e : reg_words_) {
-            if (hkl && e.hkl && e.hkl != hkl) continue;
-            if (dwStyle && e.style != dwStyle) continue;
-            if (szReading && !ru.empty() && e.reading != ru) continue;
-            if (szRegister && !wu.empty() && e.word != wu) continue;
-            matched.push_back(e);
+        {
+            tt::ScopedLock lk(mu_);
+            for (const auto &e : reg_words_) {
+                if (hkl && e.hkl && e.hkl != hkl) continue;
+                if (dwStyle && e.style != dwStyle) continue;
+                if (szReading && !ru.empty() && e.reading != ru) continue;
+                if (szRegister && !wu.empty() && e.word != wu) continue;
+                RegWordEntry cp;
+                cp.hkl = e.hkl;
+                cp.style = e.style;
+                if (!tt::try_str_reserve(cp.reading, e.reading.size()) ||
+                    !tt::try_str_reserve(cp.word, e.word.size()) ||
+                    !tt::try_vec_grow(matched, matched.size() + 1u))
+                    return E_OUTOFMEMORY;
+                cp.reading = e.reading;
+                cp.word = e.word;
+                matched.push_back(std::move(cp));
+            }
         }
-        pthread_mutex_unlock(&mu_);
-        *pEnum = new (std::nothrow) EnumRegWordAImpl(std::move(matched));
-        return *pEnum ? S_OK : E_OUTOFMEMORY;
+        return p2_publish_com(pEnum, new (std::nothrow) EnumRegWordAImpl(std::move(matched)));
     }
     HRESULT WINAPI EnumRegisterWordW(HKL_ hkl, WCHAR *szReading, DWORD dwStyle, WCHAR *szRegister, void *, void **pEnum) override
     {
@@ -3886,17 +3896,26 @@ public:
         if (szReading && !tt_read_guest_wstr(szReading, ru)) return E_INVALIDARG;
         if (szRegister && !tt_read_guest_wstr(szRegister, wu)) return E_INVALIDARG;
         std::vector<RegWordEntry> matched;
-        pthread_mutex_lock(&mu_);
-        for (const auto &e : reg_words_) {
-            if (hkl && e.hkl && e.hkl != hkl) continue;
-            if (dwStyle && e.style != dwStyle) continue;
-            if (szReading && !ru.empty() && e.reading != ru) continue;
-            if (szRegister && !wu.empty() && e.word != wu) continue;
-            matched.push_back(e);
+        {
+            tt::ScopedLock lk(mu_);
+            for (const auto &e : reg_words_) {
+                if (hkl && e.hkl && e.hkl != hkl) continue;
+                if (dwStyle && e.style != dwStyle) continue;
+                if (szReading && !ru.empty() && e.reading != ru) continue;
+                if (szRegister && !wu.empty() && e.word != wu) continue;
+                RegWordEntry cp;
+                cp.hkl = e.hkl;
+                cp.style = e.style;
+                if (!tt::try_str_reserve(cp.reading, e.reading.size()) ||
+                    !tt::try_str_reserve(cp.word, e.word.size()) ||
+                    !tt::try_vec_grow(matched, matched.size() + 1u))
+                    return E_OUTOFMEMORY;
+                cp.reading = e.reading;
+                cp.word = e.word;
+                matched.push_back(std::move(cp));
+            }
         }
-        pthread_mutex_unlock(&mu_);
-        *pEnum = new (std::nothrow) EnumRegWordWImpl(std::move(matched));
-        return *pEnum ? S_OK : E_OUTOFMEMORY;
+        return p2_publish_com(pEnum, new (std::nothrow) EnumRegWordWImpl(std::move(matched)));
     }
     HRESULT WINAPI EscapeA(HKL_, HIMC_, UINT, void *, LRESULT *plResult) override { if (plResult) { if (!tt_probe_write_obj(plResult)) return E_POINTER; *plResult = 0; } return S_OK; }
     HRESULT WINAPI EscapeW(HKL_, HIMC_, UINT, void *, LRESULT *plResult) override { if (plResult) { if (!tt_probe_write_obj(plResult)) return E_POINTER; *plResult = 0; } return S_OK; }
@@ -4114,12 +4133,12 @@ public:
     {
         if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
         std::vector<HIMC_> handles;
-        pthread_mutex_lock(&mu_);
-        handles.reserve(imcs_.size());
-        for (const auto &kv : imcs_) handles.push_back((HIMC_)kv.first);
-        pthread_mutex_unlock(&mu_);
-        *ppEnum = new (std::nothrow) EnumInputContextImpl(std::move(handles));
-        return *ppEnum ? S_OK : E_OUTOFMEMORY;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!tt::try_vec_grow(handles, imcs_.size())) return E_OUTOFMEMORY;
+            for (const auto &kv : imcs_) handles.push_back((HIMC_)kv.first);
+        }
+        return p2_publish_com(ppEnum, new (std::nothrow) EnumInputContextImpl(std::move(handles)));
     }
 };
 
@@ -7805,11 +7824,13 @@ public:
     HRESULT WINAPI get_Searches(IDispatch **ppid) override
     {
         if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
-        pthread_mutex_lock(&mu_);
-        std::u16string p = provider_;
-        pthread_mutex_unlock(&mu_);
-        *ppid = new (std::nothrow) SearchesImpl(std::move(p));
-        return *ppid ? S_OK : E_OUTOFMEMORY;
+        std::u16string p;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!tt::try_str_reserve(p, provider_.size())) return E_OUTOFMEMORY;
+            p = provider_;
+        }
+        return p2_publish_com(ppid, new (std::nothrow) SearchesImpl(std::move(p)));
     }
     HRESULT WINAPI get_InWebFolder(VARIANT_BOOL *pVal) override { if (!tt_probe_write_obj(pVal)) return E_POINTER; *pVal = VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI PutProperty(VARIANT_BOOL, BSTR name, BSTR val) override
@@ -10130,8 +10151,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
             virtual HRESULT WINAPI Clone(void **pp)
             {
                 if (!tt_probe_out_ptr(pp)) return E_POINTER;
-                *pp = new (std::nothrow) EmptyEnumCP();
-                return *pp ? S_OK : E_OUTOFMEMORY;
+                return p2_publish_com(pp, new (std::nothrow) EmptyEnumCP());
             }
         };
         ExplorerBrowserImpl *owner_;
@@ -10142,8 +10162,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         HRESULT WINAPI EnumConnectionPoints(void **pp) override
         {
             if (!tt_probe_out_ptr(pp)) return E_POINTER;
-            *pp = new (std::nothrow) EmptyEnumCP();
-            return *pp ? S_OK : E_OUTOFMEMORY;
+            return p2_publish_com(pp, new (std::nothrow) EmptyEnumCP());
         }
         HRESULT WINAPI FindConnectionPoint(const GUID &, void **pp) override { if (tt_probe_out_ptr(pp)) *pp = nullptr; return (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */; }
     };
@@ -13842,9 +13861,10 @@ public:
         if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         LONG idx = -1;
         if (!var_to_long(&index, &idx) || idx < 0 || idx > (LONG)verbs_.size()) return S_OK; /* *ppid = nullptr */
-        if (idx == (LONG)verbs_.size()) *ppid = new (std::nothrow) ShellVerbImpl(ShellVerb(), static_cast<IDispatch *>(this));
-        else *ppid = new (std::nothrow) ShellVerbImpl(verbs_[(size_t)idx], static_cast<IDispatch *>(this));
-        return *ppid ? S_OK : E_OUTOFMEMORY;
+        ShellVerbImpl *vb = (idx == (LONG)verbs_.size())
+            ? new (std::nothrow) ShellVerbImpl(ShellVerb(), static_cast<IDispatch *>(this))
+            : new (std::nothrow) ShellVerbImpl(verbs_[(size_t)idx], static_cast<IDispatch *>(this));
+        return p2_publish_com(ppid, vb);
     }
     struct VerbEnumImpl final : tt::IUnknown {
         LONG refs_ = 1;
@@ -13921,18 +13941,15 @@ public:
         virtual HRESULT WINAPI Clone(void **pp)
         {
             if (!tt_probe_out_ptr(pp)) return E_POINTER;
-            pthread_mutex_lock(&mu_);
-            size_t p = pos_;
-            pthread_mutex_unlock(&mu_);
-            *pp = new (std::nothrow) VerbEnumImpl(verbs_, p);
-            return *pp ? S_OK : E_OUTOFMEMORY;
+            size_t p = 0;
+            { tt::ScopedLock lk(mu_); p = pos_; }
+            return p2_publish_com(pp, new (std::nothrow) VerbEnumImpl(verbs_, p));
         }
     };
     HRESULT WINAPI _NewEnum(tt::IUnknown **ppunk) override
     {
         if (!tt_probe_out_ptr((void **)ppunk)) return E_POINTER;
-        *ppunk = new (std::nothrow) VerbEnumImpl(verbs_);
-        return *ppunk ? S_OK : E_OUTOFMEMORY;
+        return p2_publish_com(ppunk, new (std::nothrow) VerbEnumImpl(verbs_));
     }
 };
 
@@ -14020,9 +14037,9 @@ public:
             pf->Release();
         } else hr = E_FAIL;
         if (hr < 0) { sl->Release(); return hr; }
-        *ppid = new (std::nothrow) ShellLinkDualImpl(sl);
+        auto *obj = new (std::nothrow) ShellLinkDualImpl(sl);
         sl->Release();
-        return *ppid ? S_OK : E_OUTOFMEMORY;
+        return p2_publish_com(ppid, obj);
     }
     HRESULT WINAPI get_GetFolder(IDispatch **ppid) override;
     HRESULT WINAPI get_IsLink(VARIANT_BOOL *pb) override
@@ -14056,8 +14073,7 @@ public:
     HRESULT WINAPI Verbs(FolderItemVerbs_p2 **ppfic) override
     {
         if (!tt_probe_out_ptr((void **)ppfic)) return E_POINTER;
-        *ppfic = new (std::nothrow) ShellVerbsImpl(path_, is_dir_, static_cast<IDispatch *>(this));
-        return *ppfic ? S_OK : E_OUTOFMEMORY;
+        return p2_publish_com(ppfic, new (std::nothrow) ShellVerbsImpl(path_, is_dir_, static_cast<IDispatch *>(this)));
     }
     HRESULT WINAPI InvokeVerb(VARIANT verb) override { return InvokeVerbEx(verb, VARIANT{}); }
     HRESULT WINAPI InvokeVerbEx(VARIANT verb, VARIANT args) override
@@ -14296,8 +14312,7 @@ public:
                 if (idx < 0 || (size_t)idx >= entries_.size()) return S_FALSE;
                 e = entries_[(size_t)idx];
             }
-            *ppid = new (std::nothrow) ShellFolderItemImpl(parent_, e.path, e.name, e.is_dir);
-            return *ppid ? S_OK : E_OUTOFMEMORY;
+            return p2_publish_com(ppid, new (std::nothrow) ShellFolderItemImpl(parent_, e.path, e.name, e.is_dir));
         }
         BSTR bstr = nullptr;
         if (v->vt == 8 /* VT_BSTR */) bstr = v->bstrVal;
@@ -14315,16 +14330,14 @@ public:
             if (a == 0xFFFFFFFFu) return S_FALSE;
             size_t sep = rel.find_last_of(u"\\/");
             std::u16string nm = (sep == std::u16string::npos) ? rel : rel.substr(sep + 1);
-            *ppid = new (std::nothrow) ShellFolderItemImpl(parent_, full, nm, (a & 0x10u) != 0);
-            return *ppid ? S_OK : E_OUTOFMEMORY;
+            return p2_publish_com(ppid, new (std::nothrow) ShellFolderItemImpl(parent_, full, nm, (a & 0x10u) != 0));
         }
         return S_FALSE;
     }
     HRESULT WINAPI _NewEnum(tt::IUnknown **ppunk) override
     {
         if (!tt_probe_out_ptr((void **)ppunk)) return E_POINTER;
-        *ppunk = new (std::nothrow) EnumImpl(this);
-        return *ppunk ? S_OK : E_OUTOFMEMORY;
+        return p2_publish_com(ppunk, new (std::nothrow) EnumImpl(this));
     }
     HRESULT WINAPI InvokeVerbEx(VARIANT verb, VARIANT args) override
     {
@@ -14448,14 +14461,12 @@ public:
         if (par == p) return S_FALSE;
         size_t tsep = par.find_last_of(u"\\/");
         std::u16string ttl = (tsep == std::u16string::npos || tsep + 1 >= par.size()) ? par : par.substr(tsep + 1);
-        *ppsf = new (std::nothrow) ShellFolderDispImpl(std::move(par), std::move(ttl));
-        return *ppsf ? S_OK : E_OUTOFMEMORY;
+        return p2_publish_com(ppsf, new (std::nothrow) ShellFolderDispImpl(std::move(par), std::move(ttl)));
     }
     HRESULT WINAPI Items(FolderItems_p2 **ppid) override
     {
         if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
-        *ppid = new (std::nothrow) ShellFolderItemsImpl(this, path_);
-        return *ppid ? S_OK : E_OUTOFMEMORY;
+        return p2_publish_com(ppid, new (std::nothrow) ShellFolderItemsImpl(this, path_));
     }
     HRESULT WINAPI ParseName(BSTR bName, FolderItem_p2 **ppid) override
     {
@@ -14472,8 +14483,7 @@ public:
         if (a == 0xFFFFFFFFu) return S_FALSE;
         size_t sep = rel.find_last_of(u"\\/");
         std::u16string nm = (sep == std::u16string::npos) ? rel : rel.substr(sep + 1);
-        *ppid = new (std::nothrow) ShellFolderItemImpl(this, full, nm, (a & 0x10u) != 0);
-        return *ppid ? S_OK : E_OUTOFMEMORY;
+        return p2_publish_com(ppid, new (std::nothrow) ShellFolderItemImpl(this, full, nm, (a & 0x10u) != 0));
     }
     HRESULT WINAPI NewFolder(BSTR bName, VARIANT) override
     {
@@ -14549,8 +14559,7 @@ public:
     HRESULT WINAPI get_Self(FolderItem_p2 **ppfi) override
     {
         if (!tt_probe_out_ptr((void **)ppfi)) return E_POINTER;
-        *ppfi = new (std::nothrow) ShellFolderItemImpl(this, path_, title_, true);
-        return *ppfi ? S_OK : E_OUTOFMEMORY;
+        return p2_publish_com(ppfi, new (std::nothrow) ShellFolderItemImpl(this, path_, title_, true));
     }
     HRESULT WINAPI get_OfflineStatus(LONG *pul) override { if (!tt_probe_write_obj(pul)) return E_POINTER; *pul = -1; return S_OK; }
     HRESULT WINAPI Synchronize() override { return S_OK; }
@@ -14572,16 +14581,14 @@ inline HRESULT WINAPI ShellLinkDualImpl::get_Target(FolderItem_p2 **ppfi)
     auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
     DWORD attr = gfa ? gfa(buf) : 0;
     bool is_dir = (attr != 0xFFFFFFFFu) && ((attr & 0x10u) != 0);
-    *ppfi = new (std::nothrow) ShellFolderItemImpl(nullptr, std::move(full), std::move(nm), is_dir);
-    return *ppfi ? S_OK : E_OUTOFMEMORY;
+    return p2_publish_com(ppfi, new (std::nothrow) ShellFolderItemImpl(nullptr, std::move(full), std::move(nm), is_dir));
 }
 
 inline HRESULT WINAPI ShellFolderItemImpl::get_GetFolder(IDispatch **ppid)
 {
     if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
     if (!is_dir_) return E_NOTIMPL;
-    *ppid = new (std::nothrow) ShellFolderDispImpl(path_, name_);
-    return *ppid ? S_OK : E_OUTOFMEMORY;
+    return p2_publish_com(ppid, new (std::nothrow) ShellFolderDispImpl(path_, name_));
 }
 
 struct IShellDispatch_ : IDispatch {
@@ -14970,8 +14977,7 @@ public:
     HRESULT WINAPI get_Application(IDispatch **p) override
     {
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
-        *p = new (std::nothrow) ShellDispatchImpl();
-        return *p ? S_OK : E_OUTOFMEMORY;
+        return p2_publish_com(p, new (std::nothrow) ShellDispatchImpl());
     }
     HRESULT WINAPI get_Parent(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
     HRESULT WINAPI get_Folder(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
@@ -15473,8 +15479,7 @@ public:
         virtual HRESULT WINAPI Clone(void **pp)
         {
             if (!tt_probe_out_ptr(pp)) return E_POINTER;
-            *pp = new (std::nothrow) EnumExtraSearchImpl();
-            return *pp ? S_OK : E_OUTOFMEMORY;
+            return p2_publish_com(pp, new (std::nothrow) EnumExtraSearchImpl());
         }
     };
     HRESULT WINAPI ParseDisplayName(HWND hwnd, void *pbc, WCHAR *name, ULONG *eaten, void **ppidl, ULONG *attrs) override
@@ -15628,8 +15633,7 @@ public:
     HRESULT WINAPI EnumSearches(void **pp) override
     {
         if (!tt_probe_out_ptr(pp)) return E_POINTER;
-        *pp = new (std::nothrow) EnumExtraSearchImpl();
-        return *pp ? S_OK : E_OUTOFMEMORY;
+        return p2_publish_com(pp, new (std::nothrow) EnumExtraSearchImpl());
     }
     HRESULT WINAPI GetDefaultColumn(DWORD, ULONG *, ULONG *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetDefaultColumnState(UINT iColumn, DWORD *pcsFlags) override

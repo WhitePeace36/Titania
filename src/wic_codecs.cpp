@@ -493,6 +493,7 @@ public:
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     Frame(Decoder *d, UINT i);
     ~Frame();
+    bool register_live();
     const wic_frame_info &fi() const;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override;
     HRESULT WINAPI GetSize(UINT *w, UINT *h) override { if (!w || !h) return E_INVALIDARG; *w = fi().w; *h = fi().h; return S_OK; }
@@ -778,16 +779,26 @@ public:
             if (!init || i >= be->frames.size()) return WINCODEC_ERR_FRAMEMISSING;
             be->active_frame = i;
         }
-        *f = new (std::nothrow) Frame(this, i);
-        return *f ? S_OK : E_OUTOFMEMORY;
+        auto *fr = new (std::nothrow) Frame(this, i);
+        if (!fr) return E_OUTOFMEMORY;
+        if (!fr->register_live()) { fr->Release(); return E_OUTOFMEMORY; }
+        IWICBitmapFrameDecode_ *iface = fr;
+        if (!tt_probe_poke_copy(f, &iface, sizeof(iface))) { fr->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
 Frame::Frame(Decoder *d, UINT i) : dec(d), index(i)
 {
     d->AddRef();
+}
+bool Frame::register_live()
+{
     tt::ScopedLock l(g_wic_frame_lock);
-    wic_live_frames().insert(static_cast<const IWICBitmapFrameDecode_ *>(this));
+    auto &s = wic_live_frames();
+    if (!tt::try_hash_insert_probe(s)) return false;
+    s.insert(static_cast<const IWICBitmapFrameDecode_ *>(this));
+    return true;
 }
 Frame::~Frame()
 {
@@ -977,9 +988,21 @@ HRESULT WINAPI Decoder::QueryInterface(const GUID &iid, void **o)
             tt::ScopedLock l(lock);
             if (init) ok = be->decoder_meta(blocks);
         }
-        if (ok) { *o = wic_block_reader(this, *codec->container, std::move(blocks)); return *o ? S_OK : E_OUTOFMEMORY; }
+        if (ok) {
+            auto *br = wic_block_reader(this, *codec->container, std::move(blocks));
+            if (!br) return E_OUTOFMEMORY;
+            void *iface = br;
+            if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { br->Release(); return E_POINTER; }
+            return S_OK;
+        }
     }
-    if (g == IID_IWICDdsDecoder && be->is_dds()) { *o = new (std::nothrow) DdsDecoderTearoff(this); return *o ? S_OK : E_OUTOFMEMORY; }
+    if (g == IID_IWICDdsDecoder && be->is_dds()) {
+        auto *dt = new (std::nothrow) DdsDecoderTearoff(this);
+        if (!dt) return E_OUTOFMEMORY;
+        void *iface = dt;
+        if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { dt->Release(); return E_POINTER; }
+        return S_OK;
+    }
     return qi(g, o, { &IID_IWICBitmapDecoder });
 }
 HRESULT WINAPI Frame::QueryInterface(const GUID &iid, void **o)
@@ -991,9 +1014,21 @@ HRESULT WINAPI Frame::QueryInterface(const GUID &iid, void **o)
     if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
     if (g == IID_IWICMetadataBlockReader) {
         std::vector<IWICMetadataReader_ *> blocks;
-        if (dec->be->frame_meta(index, blocks)) { *o = wic_block_reader(this, *dec->codec->container, std::move(blocks)); return *o ? S_OK : E_OUTOFMEMORY; }
+        if (dec->be->frame_meta(index, blocks)) {
+            auto *br = wic_block_reader(this, *dec->codec->container, std::move(blocks));
+            if (!br) return E_OUTOFMEMORY;
+            void *iface = br;
+            if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { br->Release(); return E_POINTER; }
+            return S_OK;
+        }
     }
-    if (g == IID_IWICDdsFrameDecode && dec->be->is_dds()) { *o = new (std::nothrow) DdsFrame(this); return *o ? S_OK : E_OUTOFMEMORY; }
+    if (g == IID_IWICDdsFrameDecode && dec->be->is_dds()) {
+        auto *df = new (std::nothrow) DdsFrame(this);
+        if (!df) return E_OUTOFMEMORY;
+        void *iface = df;
+        if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { df->Release(); return E_POINTER; }
+        return S_OK;
+    }
     return qi(g, o, { &IID_IWICBitmapFrameDecode, &IID_IWICBitmapSource });
 }
 }
@@ -2571,8 +2606,11 @@ HRESULT WINAPI Encoder::QueryInterface(const GUID &iid, void **o)
     GUID g{};
     if (!tt_probe_read_guid(piid, &g)) { *o = nullptr; return E_POINTER; }
     if (g == IID_IWICDdsEncoder && is_dds()) {
-        *o = new (std::nothrow) DdsEncoderTearoff(this);
-        return *o ? S_OK : E_OUTOFMEMORY;
+        auto *et = new (std::nothrow) DdsEncoderTearoff(this);
+        if (!et) return E_OUTOFMEMORY;
+        void *iface = et;
+        if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { et->Release(); return E_POINTER; }
+        return S_OK;
     }
     return qi(g, o, { &IID_IWICBitmapEncoder });
 }
@@ -3735,13 +3773,22 @@ static HRESULT create_gif_dec(void **o) { return make_dec(&codecs[3], wic_new_gi
 static HRESULT create_ico_dec(void **o) { return make_dec(&codecs[4], wic_new_ico_backend(), o); }
 static HRESULT create_tif_dec(void **o) { return make_dec(&codecs[5], wic_new_tiff_backend(), o); }
 static HRESULT create_dds_dec(void **o) { return make_dec(&codecs[6], wic_new_dds_backend(), o); }
-static HRESULT create_png_enc(void **o) { *o = new (std::nothrow) Encoder(&codecs[7], &png_kind); return *o ? S_OK : E_OUTOFMEMORY; }
-static HRESULT create_bmp_enc(void **o) { *o = new (std::nothrow) Encoder(&codecs[8], &bmp_kind); return *o ? S_OK : E_OUTOFMEMORY; }
-static HRESULT create_jpg_enc(void **o) { *o = new (std::nothrow) Encoder(&codecs[9], &jpeg_kind); return *o ? S_OK : E_OUTOFMEMORY; }
-static HRESULT create_gif_enc(void **o) { *o = new (std::nothrow) Encoder(&codecs[10], &gif_kind); return *o ? S_OK : E_OUTOFMEMORY; }
-static HRESULT create_tif_enc(void **o) { *o = new (std::nothrow) Encoder(&codecs[11], &tiff_kind); return *o ? S_OK : E_OUTOFMEMORY; }
-static HRESULT create_wmp_enc(void **o) { *o = new (std::nothrow) Encoder(&codecs[12], &wmp_kind); return *o ? S_OK : E_OUTOFMEMORY; }
-static HRESULT create_dds_enc(void **o) { *o = new (std::nothrow) Encoder(&codecs[13], &dds_kind); return *o ? S_OK : E_OUTOFMEMORY; }
+static HRESULT make_enc(const wic_codec *c, const EncKind *k, void **o)
+{
+    if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+    auto *enc = new (std::nothrow) Encoder(c, k);
+    if (!enc) return E_OUTOFMEMORY;
+    void *iface = enc;
+    if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { enc->Release(); return E_POINTER; }
+    return S_OK;
+}
+static HRESULT create_png_enc(void **o) { return make_enc(&codecs[7], &png_kind, o); }
+static HRESULT create_bmp_enc(void **o) { return make_enc(&codecs[8], &bmp_kind, o); }
+static HRESULT create_jpg_enc(void **o) { return make_enc(&codecs[9], &jpeg_kind, o); }
+static HRESULT create_gif_enc(void **o) { return make_enc(&codecs[10], &gif_kind, o); }
+static HRESULT create_tif_enc(void **o) { return make_enc(&codecs[11], &tiff_kind, o); }
+static HRESULT create_wmp_enc(void **o) { return make_enc(&codecs[12], &wmp_kind, o); }
+static HRESULT create_dds_enc(void **o) { return make_enc(&codecs[13], &dds_kind, o); }
 
 /* the DIB decoder ICO uses for BMP entries */
 wic_decoder_backend *wic_new_dib_backend() { BmpBackend *b = new (std::nothrow) BmpBackend(); if (b) b->dib = true; return b; }

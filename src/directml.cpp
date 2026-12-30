@@ -570,17 +570,22 @@ class PrivateDataStore {
     std::u16string                name_;
 
 public:
+    bool has_entries() const { return !entries_.empty(); }
+
+    tt::ComBoxNode<tt::IUnknown> *pop_next_iface()
+    {
+        while (!entries_.empty()) {
+            tt::ComBoxNode<tt::IUnknown> *n = entries_.back().iface;
+            entries_.back().iface = nullptr;
+            entries_.pop_back();
+            if (n) return n;
+        }
+        return nullptr;
+    }
+
     ~PrivateDataStore()
     {
-        std::vector<tt::ComBoxNode<tt::IUnknown> *> to_drop;
-        {
-            tt::ScopedLock lk(lock_);
-            for (auto &e : entries_) {
-                if (e.iface) { to_drop.push_back(e.iface); e.iface = nullptr; }
-            }
-            entries_.clear();
-        }
-        for (auto *n : to_drop) n->release();
+        pthread_mutex_destroy(&lock_);
     }
 
     [[gnu::noinline]] HRESULT WINAPI get(const GUID &guid_ref, UINT32 *dataSize, void *data)
@@ -1754,13 +1759,38 @@ public:
     void    WINAPI SetMuteDebugOutput(BOOL mute) override;
 };
 
-class DmlOperator final : public tt::LiveCom<DmlOperator, IDMLOperator> {
+template <class Derived, class I> class DmlLiveCom : public tt::LiveCom<Derived, I> {
+    LONG own_refs_ = 1;
+public:
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            this->unreg();
+            Derived::destroy(static_cast<Derived *>(this));
+        }
+        return (ULONG)r;
+    }
+};
+
+class DmlOperator final : public DmlLiveCom<DmlOperator, IDMLOperator> {
     DmlDevice       *dev_;
     PrivateDataStore pdata_;
     OperatorSpec     spec_;
 public:
     DmlOperator(DmlDevice *dev, OperatorSpec spec);
     ~DmlOperator();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
 
     const OperatorSpec &spec() const { return spec_; }
     DmlDevice          *device() const { return dev_; }
@@ -1901,7 +1931,7 @@ static void execute_graph_cpu(const GraphPlan &g,
     }
 }
 
-class DmlCompiledOperator final : public tt::LiveCom<DmlCompiledOperator, IDMLCompiledOperator> {
+class DmlCompiledOperator final : public DmlLiveCom<DmlCompiledOperator, IDMLCompiledOperator> {
     DmlDevice       *dev_;
     PrivateDataStore pdata_;
     OperatorSpec     spec_;
@@ -1911,6 +1941,7 @@ public:
     DmlCompiledOperator(DmlDevice *dev, OperatorSpec spec, UINT32 flags);
     DmlCompiledOperator(DmlDevice *dev, GraphPlan graph, UINT32 flags);
     ~DmlCompiledOperator();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
 
     const OperatorSpec &spec() const { return spec_; }
     bool                is_graph() const { return graph_.is_graph; }
@@ -1943,7 +1974,7 @@ public:
     }
 };
 
-class DmlOperatorInitializer final : public tt::LiveCom<DmlOperatorInitializer, IDMLOperatorInitializer> {
+class DmlOperatorInitializer final : public DmlLiveCom<DmlOperatorInitializer, IDMLOperatorInitializer> {
     DmlDevice                             *dev_;
     PrivateDataStore                       pdata_;
     pthread_mutex_t                        lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -1951,6 +1982,7 @@ class DmlOperatorInitializer final : public tt::LiveCom<DmlOperatorInitializer, 
 public:
     explicit DmlOperatorInitializer(DmlDevice *dev);
     ~DmlOperatorInitializer();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2020,7 +2052,7 @@ struct BoundSlot {
     UINT64                   size = 0;
 };
 
-class DmlBindingTable final : public tt::LiveCom<DmlBindingTable, IDMLBindingTable> {
+class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTable> {
     DmlDevice               *dev_;
     PrivateDataStore         pdata_;
     pthread_mutex_t          lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -2038,7 +2070,7 @@ class DmlBindingTable final : public tt::LiveCom<DmlBindingTable, IDMLBindingTab
     static void drop_bind_state(void *p)
     {
         auto *st = static_cast<BindDropState *>(p);
-        if (!st) return;
+        if (!st || tt_unwind_ending) return;
         tt::UnwindUndo re_guard(st, drop_bind_state);
         while (!st->outs.empty()) { BoundSlot s = std::move(st->outs.back()); st->outs.pop_back(); s.res.reset(); }
         while (!st->ins.empty())  { BoundSlot s = std::move(st->ins.back());  st->ins.pop_back();  s.res.reset(); }
@@ -2148,6 +2180,7 @@ class DmlBindingTable final : public tt::LiveCom<DmlBindingTable, IDMLBindingTab
 public:
     explicit DmlBindingTable(DmlDevice *dev);
     ~DmlBindingTable();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
 
     void snapshot(std::vector<BoundSlot> &ins, std::vector<BoundSlot> &outs)
     {
@@ -2221,12 +2254,13 @@ public:
     }
 };
 
-class DmlCommandRecorder final : public tt::LiveCom<DmlCommandRecorder, IDMLCommandRecorder> {
+class DmlCommandRecorder final : public DmlLiveCom<DmlCommandRecorder, IDMLCommandRecorder> {
     DmlDevice       *dev_;
     PrivateDataStore pdata_;
 public:
     explicit DmlCommandRecorder(DmlDevice *dev);
     ~DmlCommandRecorder();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2255,7 +2289,7 @@ public:
                                IDMLBindingTable *bindings) override;
 };
 
-class DmlDevice final : public tt::LiveCom<DmlDevice, IDMLDevice1> {
+class DmlDevice final : public DmlLiveCom<DmlDevice, IDMLDevice1> {
     tt::ComBox<tt::IUnknown> d3d12_dev_;
     UINT32                   create_flags_ = 0;
     UINT32                   min_fl_ = DML_FEATURE_LEVEL_1_0;
@@ -2268,22 +2302,32 @@ public:
     DmlDevice(tt::ComBox<tt::IUnknown> d3d12_dev, UINT32 flags, UINT32 min_fl)
         : d3d12_dev_(std::move(d3d12_dev)), create_flags_(flags), min_fl_(min_fl) {}
 
-    ~DmlDevice()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (!tt_unwind_ending && (staging_ || d3d12_dev_)) {
-            tt::UnwindUndo retry(this, [](void *p) { delete static_cast<DmlDevice *>(p); });
-            if (DmlStaging *s = staging_) {
-                staging_ = nullptr;
+        auto *self = static_cast<DmlDevice *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->pdata_.has_entries() || self->staging_ || self->d3d12_dev_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (auto *n = self->pdata_.pop_next_iface()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            if (DmlStaging *s = self->staging_) {
+                self->staging_ = nullptr;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 DmlStaging::destroy(s);
             }
-            if (d3d12_dev_) {
-                d3d12_dev_.reset();
+            if (auto *dn = self->d3d12_dev_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                dn->release();
             }
             retry.end();
         }
-        if (DmlStaging *s = staging_) { staging_ = nullptr; DmlStaging::destroy(s); }
-        if (tt_unwind_ending && d3d12_dev_) (void)d3d12_dev_.detach();
+        delete self;
+    }
+
+    ~DmlDevice()
+    {
         pthread_mutex_destroy(&staging_lock_);
     }
 
@@ -2769,7 +2813,7 @@ public:
 /* ---- Out-of-line DmlDevice-dependent methods ---- */
 
 DmlDebugTearoff::DmlDebugTearoff(DmlDevice *dev) : parent_(dev) { parent_->AddRef(); }
-DmlDebugTearoff::~DmlDebugTearoff() { if (parent_) parent_->Release(); }
+DmlDebugTearoff::~DmlDebugTearoff() = default;
 
 HRESULT WINAPI __attribute__((no_stack_protector)) DmlDebugTearoff::QueryInterface(const GUID &iid, void **out)
 {
@@ -2785,45 +2829,126 @@ HRESULT WINAPI __attribute__((no_stack_protector)) DmlDebugTearoff::QueryInterfa
 ULONG WINAPI DmlDebugTearoff::Release()
 {
     LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-    if (!r) delete this;
+    if (!r) {
+        DmlDevice *par = parent_;
+        parent_ = nullptr;
+        delete this;
+        if (par && !tt_unwind_ending) par->Release();
+    }
     return (ULONG)r;
 }
 
 void WINAPI DmlDebugTearoff::SetMuteDebugOutput(BOOL mute) { parent_->set_mute_debug(mute); }
 
 DmlOperator::DmlOperator(DmlDevice *dev, OperatorSpec spec) : dev_(dev), spec_(std::move(spec)) { dev_->AddRef(); }
-DmlOperator::~DmlOperator() { if (dev_) dev_->Release(); }
+DmlOperator::~DmlOperator() = default;
+void DmlOperator::destroy(void *p)
+{
+    auto *self = static_cast<DmlOperator *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (self->pdata_.has_entries() || self->dev_) {
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (auto *n = self->pdata_.pop_next_iface()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (DmlDevice *d = self->dev_) { self->dev_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d->Release(); }
+        retry.end();
+    }
+    delete self;
+}
 HRESULT WINAPI DmlOperator::GetDevice(const GUID &riid, void **ppv) { return dev_->QueryInterface(riid, ppv); }
 
 DmlCompiledOperator::DmlCompiledOperator(DmlDevice *dev, OperatorSpec spec, UINT32 flags)
     : dev_(dev), spec_(std::move(spec)), exec_flags_(flags) { dev_->AddRef(); }
 DmlCompiledOperator::DmlCompiledOperator(DmlDevice *dev, GraphPlan graph, UINT32 flags)
     : dev_(dev), graph_(std::move(graph)), exec_flags_(flags) { dev_->AddRef(); }
-DmlCompiledOperator::~DmlCompiledOperator() { if (dev_) dev_->Release(); }
+DmlCompiledOperator::~DmlCompiledOperator() = default;
+void DmlCompiledOperator::destroy(void *p)
+{
+    auto *self = static_cast<DmlCompiledOperator *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (self->pdata_.has_entries() || self->dev_) {
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (auto *n = self->pdata_.pop_next_iface()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (DmlDevice *d = self->dev_) { self->dev_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d->Release(); }
+        retry.end();
+    }
+    delete self;
+}
 HRESULT WINAPI DmlCompiledOperator::GetDevice(const GUID &riid, void **ppv) { return dev_->QueryInterface(riid, ppv); }
 
 DmlOperatorInitializer::DmlOperatorInitializer(DmlDevice *dev) : dev_(dev) { dev_->AddRef(); }
 DmlOperatorInitializer::~DmlOperatorInitializer()
 {
-    ops_.clear();
-    if (dev_) dev_->Release();
+    pthread_mutex_destroy(&lock_);
+}
+void DmlOperatorInitializer::destroy(void *p)
+{
+    auto *self = static_cast<DmlOperatorInitializer *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (self->pdata_.has_entries() || !self->ops_.empty() || self->dev_) {
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (auto *n = self->pdata_.pop_next_iface()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        while (!self->ops_.empty()) {
+            auto op = std::move(self->ops_.back());
+            self->ops_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            op = {};
+        }
+        if (DmlDevice *d = self->dev_) { self->dev_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d->Release(); }
+        retry.end();
+    }
+    delete self;
 }
 HRESULT WINAPI DmlOperatorInitializer::GetDevice(const GUID &riid, void **ppv) { return dev_->QueryInterface(riid, ppv); }
 
 DmlBindingTable::DmlBindingTable(DmlDevice *dev) : dev_(dev) { dev_->AddRef(); }
 DmlBindingTable::~DmlBindingTable()
 {
-    inputs_.clear();
-    outputs_.clear();
-    temp_.res.reset();
-    persistent_.res.reset();
-    dispatchable_.reset();
-    if (dev_) dev_->Release();
+    pthread_mutex_destroy(&lock_);
+}
+void DmlBindingTable::destroy(void *p)
+{
+    auto *self = static_cast<DmlBindingTable *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (self->pdata_.has_entries() || !self->outputs_.empty() || !self->inputs_.empty() ||
+        self->persistent_.res || self->temp_.res || self->dispatchable_ || self->dev_) {
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (auto *n = self->pdata_.pop_next_iface()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        while (!self->outputs_.empty()) {
+            auto *n = self->outputs_.back().res.detach();
+            self->outputs_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        while (!self->inputs_.empty()) {
+            auto *n = self->inputs_.back().res.detach();
+            self->inputs_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        if (auto *n = self->persistent_.res.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->temp_.res.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->dispatchable_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (DmlDevice *d = self->dev_) { self->dev_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d->Release(); }
+        retry.end();
+    }
+    delete self;
 }
 HRESULT WINAPI DmlBindingTable::GetDevice(const GUID &riid, void **ppv) { return dev_->QueryInterface(riid, ppv); }
 
 DmlCommandRecorder::DmlCommandRecorder(DmlDevice *dev) : dev_(dev) { dev_->AddRef(); }
-DmlCommandRecorder::~DmlCommandRecorder() { if (dev_) dev_->Release(); }
+DmlCommandRecorder::~DmlCommandRecorder() = default;
+void DmlCommandRecorder::destroy(void *p)
+{
+    auto *self = static_cast<DmlCommandRecorder *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (self->pdata_.has_entries() || self->dev_) {
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (auto *n = self->pdata_.pop_next_iface()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (DmlDevice *d = self->dev_) { self->dev_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d->Release(); }
+        retry.end();
+    }
+    delete self;
+}
 HRESULT WINAPI DmlCommandRecorder::GetDevice(const GUID &riid, void **ppv) { return dev_->QueryInterface(riid, ppv); }
 
 void DmlCommandRecorder::dispatch_cleanup(void *p)

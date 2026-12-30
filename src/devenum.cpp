@@ -8877,15 +8877,21 @@ WINAPI DWORD watcher(void *)
 void ensure_watcher()
 {
     if (__atomic_load_n(&watcher_started, __ATOMIC_ACQUIRE)) return;
+    HANDLE t = nullptr;
+    tt_object *tobj = nullptr;
     tt_nosuspend_enter();   /* a caller terminated in here would leave the flag without a thread */
     if (!__atomic_exchange_n(&watcher_started, true, __ATOMIC_ACQ_REL)) {
         if (__atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE) < 0) __atomic_store_n(&kick_fd, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), __ATOMIC_RELEASE);
         DWORD err;   /* (not CreateThread: it calls a program's hook on ntdll!NtCreateThreadEx, which must not run in here) */
-        HANDLE t = tt_thread_create_internal(0, watcher, nullptr, 0, nullptr, &err);
-        if (t) tt_handle_close(t);
+        t = tt_thread_create_internal(0, watcher, nullptr, 0, nullptr, &err);
+        if (t) tobj = tt_handle_get(t, TT_OBJ_THREAD);
         else __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);   /* the next call tries again */
     }
     tt_nosuspend_leave();
+    if (tobj) {
+        tt_handle_close_if(t, tobj);
+        tt_object_release(tobj);
+    }
 }
 Notif *add_notif(Notif *n)
 {

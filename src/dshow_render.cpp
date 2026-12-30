@@ -1739,6 +1739,84 @@ public:
         if (notify9_state_) notify9_state_->r = this;
         if (kind_ == KIND_VR || kind_ == KIND_VMR7 || kind_ == KIND_VMR9) create_window();
     }
+    static void destroy_unwind(void *p)
+    {
+        auto *self = static_cast<VideoRenderer *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->drain_com_refs(true);
+        delete self;
+    }
+    void drain_com_refs(bool from_unwind)
+    {
+        if (tt_unwind_ending) return;
+        if (!from_unwind) {
+            {
+                tt::UnwindUndo rearm(this, destroy_unwind, false, true);
+                free_surfaces7();
+                rearm.end();
+            }
+            ApBox *term_alloc = nullptr;
+            DWORD_PTR term_id = 0;
+            {
+                tt::ScopedLock p(present_lock_);
+                if (alloc9_box_ && !alloc9_terminated_) {
+                    term_alloc = alloc9_box_; term_alloc->pin(); term_id = alloc_id_;
+                    alloc9_terminated_ = true;
+                }
+                surfaces_ = 0;
+                ap_connected_ = false;
+            }
+            if (term_alloc) {
+                tt::UnwindUndo rearm(this, destroy_unwind, false, true);
+                tt::UnwindUndo term_u(term_alloc, [](void *x) {
+                    if (!tt_unwind_ending) static_cast<ApBox *>(x)->unpin();
+                });
+                auto *a9 = static_cast<IVMRSurfaceAllocator9_ *>(term_alloc->p);
+                if (tt_probe_com_slots(a9, { 4 })) { tt::AppCall app; a9->TerminateDevice(term_id); }
+                term_u.end();
+                term_alloc->unpin();
+                rearm.end();
+            }
+        }
+        tt::UnwindUndo rearm(this, destroy_unwind, false, true);
+        if (surfaces9_.p) {
+            DsrRefPtr<Surfaces9Box> s9;
+            s9.swap(surfaces9_);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            s9.reset();
+        }
+        if (surfaces7_.p) {
+            DsrRefPtr<Surfaces7Box> s7;
+            s7.swap(surfaces7_);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            s7.reset();
+        }
+        auto drop_com = [](auto *&ptr) {
+            if (auto *q = ptr) {
+                ptr = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(q);
+            }
+        };
+        auto drop_box = [](ApBox *&ptr) {
+            if (ApBox *q = ptr) {
+                ptr = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                q->unpin();
+            }
+        };
+        drop_com(staging_);
+        drop_box(presenter_box_);
+        drop_box(alloc9_box_);
+        drop_box(dev_box_);
+        drop_box(pres7_box_);
+        drop_box(alloc7_box_);
+        drop_com(ddraw7_);
+        drop_box(img_compositor_);
+        drop_box(overlay_notify_);
+        drop_box(ddv_ddraw_);
+        rearm.end();
+    }
     void destroy() override
     {
         if (notify9_state_) {
@@ -1751,68 +1829,11 @@ public:
         }
         destroy_window();
         Renderer::destroy();
-        free_surfaces7();
-        ApBox *term_alloc = nullptr, *old_alloc = nullptr, *old_pres = nullptr, *old_dev = nullptr;
-        ApBox *old_a7 = nullptr, *old_p7 = nullptr;
-        IDirect3DSurface9_ *old_staging = nullptr;
-        tt::IUnknown *old_dd7 = nullptr;
-        DWORD_PTR term_id = 0;
-        DsrRefPtr<Surfaces9Box> old_surfs9;
-        {
-            tt::ScopedLock p(present_lock_);
-            old_surfs9.swap(surfaces9_);
-            if (alloc9_box_ && !alloc9_terminated_) {
-                term_alloc = alloc9_box_; term_alloc->pin(); term_id = alloc_id_;
-                alloc9_terminated_ = true;
-            }
-            old_pres = presenter_box_; presenter_box_ = nullptr;
-            old_alloc = alloc9_box_; alloc9_box_ = nullptr;
-            old_dev = dev_box_; dev_box_ = nullptr;
-            old_staging = staging_; staging_ = nullptr;
-            old_a7 = alloc7_box_; alloc7_box_ = nullptr;
-            old_p7 = pres7_box_; pres7_box_ = nullptr;
-            old_dd7 = ddraw7_; ddraw7_ = nullptr;
-            surfaces_ = 0;
-            ap_connected_ = false;
-        }
-        old_surfs9.reset();
-        if (term_alloc) {
-            static_cast<IVMRSurfaceAllocator9_ *>(term_alloc->p)->TerminateDevice(term_id);
-            term_alloc->unpin();
-        }
-        if (old_staging) old_staging->Release();
-        if (old_pres) old_pres->unpin();
-        if (old_alloc) old_alloc->unpin();
-        if (old_dev) old_dev->unpin();
-        if (old_p7) old_p7->unpin();
-        if (old_a7) old_a7->unpin();
-        if (old_dd7) old_dd7->Release();
-        ApBox *old_comp = nullptr, *old_ov = nullptr, *old_ddv = nullptr;
-        {
-            tt::UnwindLock l(lock_);
-            old_comp = img_compositor_; img_compositor_ = nullptr;
-            old_ov = overlay_notify_; overlay_notify_ = nullptr;
-            old_ddv = ddv_ddraw_; ddv_ddraw_ = nullptr;
-        }
-        if (old_comp) old_comp->unpin();
-        if (old_ov) old_ov->unpin();
-        if (old_ddv) old_ddv->unpin();
+        drain_com_refs(false);
     }
     ~VideoRenderer()
     {
         destroy_window();
-        surfaces9_.reset();
-        surfaces7_.reset();
-        if (staging_) staging_->Release();
-        if (presenter_box_) presenter_box_->unpin();
-        if (alloc9_box_) alloc9_box_->unpin();
-        if (dev_box_) dev_box_->unpin();
-        if (pres7_box_) pres7_box_->unpin();
-        if (alloc7_box_) alloc7_box_->unpin();
-        if (ddraw7_) ddraw7_->Release();
-        if (img_compositor_) img_compositor_->unpin();
-        if (overlay_notify_) overlay_notify_->unpin();
-        if (ddv_ddraw_) ddv_ddraw_->unpin();
         pthread_mutex_destroy(&present_lock_);
         pthread_mutex_destroy(&frame_lock_);
         pthread_mutex_destroy(&wlock_);

@@ -18,6 +18,8 @@
 #include "util/k32_alloc.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "com.h"
 #include "com_server.h"
@@ -671,32 +673,43 @@ class StdHlink final : public tt::Com<StdHlink, IHlink_hl> {
         if (nav_seq_ == seq) async_nav_ = false;
     }
 
-    HRESULT resolve_absolute_moniker(ttcom::IMoniker **out)
+    HRESULT resolve_absolute_moniker(tt::CallRefs &caller_refs, ttcom::IMoniker **out)
     {
         *out = nullptr;
         tt::CallRefs refs;
-        pthread_mutex_lock(&lock_);
-        tt::ComBoxNode<ttcom::IMoniker> *mk = moniker_;
-        if (mk) mk->pin();
-        tt::ComBoxNode<IHlinkSite_hl> *site = site_;
-        if (site) site->pin();
-        DWORD sd = site_data_;
-        bool is_abs = absolute_;
-        pthread_mutex_unlock(&lock_);
+        tt::ComBoxNode<ttcom::IMoniker> *mk = nullptr;
+        tt::ComBoxNode<IHlinkSite_hl> *site = nullptr;
+        DWORD sd = 0;
+        bool is_abs = false;
+        {
+            tt::ScopedLock lk(lock_);
+            mk = moniker_;
+            if (mk) mk->pin();
+            site = site_;
+            if (site) site->pin();
+            sd = site_data_;
+            is_abs = absolute_;
+        }
         hold_node_hl(refs, mk);
         hold_node_hl(refs, site);
+
+        auto deliver = [&](ttcom::IMoniker *res) {
+            if (res) {
+                hold_com_hl(caller_refs, res);
+                *out = res;
+            }
+            return S_OK;
+        };
 
         if (!mk) {
             if (!site || !tt_probe_com_slots(site->ptr, {4})) return S_OK;
             ttcom::IMoniker *base = nullptr;
             HRESULT hr;
             { tt::AppCall app; hr = site->ptr->GetMoniker(sd, 1 /* OLEGETMONIKER_ONLYIFTHERE */, HLINKWHICHMK_BASE_, &base); }
-            if (SUCCEEDED(hr) && base) *out = base;
-            return S_OK;
+            return deliver((SUCCEEDED(hr) && base) ? base : nullptr);
         }
         if (is_abs || !site) {
-            if (tt::com_addref_safe(mk->ptr)) *out = mk->ptr;
-            return S_OK;
+            return deliver(tt::com_addref_safe(mk->ptr) ? mk->ptr : nullptr);
         }
         if (tt_probe_com_slots(site->ptr, {4})) {
             ttcom::IMoniker *base = nullptr;
@@ -709,15 +722,11 @@ class StdHlink final : public tt::Com<StdHlink, IHlink_hl> {
                     HRESULT chr;
                     { tt::AppCall app; chr = base->ComposeWith(mk->ptr, FALSE, &comp); }
                     if (FAILED(chr)) return chr;
-                    if (comp) {
-                        *out = comp;
-                        return S_OK;
-                    }
+                    if (comp) return deliver(comp);
                 }
             }
         }
-        if (tt::com_addref_safe(mk->ptr)) *out = mk->ptr;
-        return S_OK;
+        return deliver(tt::com_addref_safe(mk->ptr) ? mk->ptr : nullptr);
     }
 
 public:
@@ -848,24 +857,34 @@ public:
         ttcom::IMoniker *mk_out = nullptr;
         if (ppimkTarget) {
             if (dwWhichRef == HLINKGETREF_ABSOLUTE_) {
-                HRESULT rhr = resolve_absolute_moniker(&mk_out);
+                HRESULT rhr = resolve_absolute_moniker(refs, &mk_out);
                 if (FAILED(rhr)) return rhr;
             } else {
-                pthread_mutex_lock(&lock_);
-                tt::ComBoxNode<ttcom::IMoniker> *mk = moniker_;
-                if (mk) mk->pin();
-                pthread_mutex_unlock(&lock_);
+                tt::ComBoxNode<ttcom::IMoniker> *mk = nullptr;
+                {
+                    tt::ScopedLock lk(lock_);
+                    mk = moniker_;
+                    if (mk) mk->pin();
+                }
                 hold_node_hl(refs, mk);
-                if (mk && tt::com_addref_safe(mk->ptr)) mk_out = mk->ptr;
+                if (mk && tt::com_addref_safe(mk->ptr)) {
+                    mk_out = mk->ptr;
+                    hold_com_hl(refs, mk_out);
+                }
             }
-            hold_com_hl(refs, mk_out);
         }
         WCHAR *loc_out = nullptr;
         if (ppwzLocation) {
-            pthread_mutex_lock(&lock_);
-            bool hl = has_location_;
-            std::u16string loc = location_;
-            pthread_mutex_unlock(&lock_);
+            bool hl = false;
+            std::u16string loc;
+            {
+                tt::ScopedLock lk(lock_);
+                hl = has_location_;
+                if (hl) {
+                    if (!tt::try_str_reserve(loc, location_.size())) return E_OUTOFMEMORY_;
+                    loc = location_;
+                }
+            }
             if (hl) {
                 loc_out = co_dup_u16(loc);
                 if (!loc_out) return E_OUTOFMEMORY_;
@@ -1116,12 +1135,11 @@ public:
         };
 
         ttcom::IMoniker *mk = nullptr;
-        HRESULT hr = resolve_absolute_moniker(&mk);
+        HRESULT hr = resolve_absolute_moniker(refs, &mk);
         if (FAILED(hr)) {
             notify_site(hr);
             return hr;
         }
-        hold_com_hl(refs, mk);
 
         if (mk) probe_moniker_absolute(mk, false);
         if (pibsc && tt_probe_com_slots(pibsc, {8})) {
@@ -1446,13 +1464,9 @@ static HRESULT write_len_str(IStream_hl *stm, const std::u16string &s)
         !tt::checked_mul(units, sizeof(WCHAR), &byte_sz) || byte_sz > (size_t)UINT32_MAX)
         return E_FAIL_;
     DWORD len = (DWORD)units;
-    ULONG wr = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = stm->Write(&len, sizeof len, &wr); }
-    if (FAILED(hr) || wr != sizeof len) return FAILED(hr) ? hr : E_FAIL_;
-    DWORD bytes = (DWORD)byte_sz;
-    { tt::AppCall app; hr = stm->Write(s.c_str(), bytes, &wr); }
-    return (FAILED(hr) || wr != bytes) ? (FAILED(hr) ? hr : E_FAIL_) : S_OK;
+    HRESULT hr = tt_istream_write_exact(stm, &len, sizeof len, nullptr, E_FAIL_);
+    if (FAILED(hr)) return hr;
+    return tt_istream_write_exact(stm, s.c_str(), byte_sz, nullptr, E_FAIL_);
 }
 
 static HRESULT read_len_str(IStream_hl *stm, std::u16string &out)
@@ -1493,15 +1507,22 @@ HRESULT WINAPI StdHlinkPersist::Save(IStream_hl *pStm, BOOL fClearDirty)
     auto *strs = new (std::nothrow) SaveStrs();
     if (!strs) return E_OUTOFMEMORY_;
     refs.hold(strs, [](void *p) { delete static_cast<SaveStrs *>(p); });
-    pthread_mutex_lock(&owner_->lock_);
-    tt::ComBoxNode<ttcom::IMoniker> *mk = owner_->moniker_;
-    if (mk) mk->pin();
-    bool hf = owner_->has_friendly_, hl = owner_->has_location_, hfr = owner_->has_frame_;
-    strs->fn = owner_->friendly_;
-    strs->loc = owner_->location_;
-    strs->fr = owner_->frame_;
-    bool abs = owner_->absolute_;
-    pthread_mutex_unlock(&owner_->lock_);
+    tt::ComBoxNode<ttcom::IMoniker> *mk = nullptr;
+    bool hf = false, hl = false, hfr = false, abs = false;
+    {
+        tt::ScopedLock lk(owner_->lock_);
+        if (!tt::try_str_reserve(strs->fn, owner_->friendly_.size()) ||
+            !tt::try_str_reserve(strs->loc, owner_->location_.size()) ||
+            !tt::try_str_reserve(strs->fr, owner_->frame_.size()))
+            return E_OUTOFMEMORY_;
+        mk = owner_->moniker_;
+        if (mk) mk->pin();
+        hf = owner_->has_friendly_; hl = owner_->has_location_; hfr = owner_->has_frame_;
+        strs->fn = owner_->friendly_;
+        strs->loc = owner_->location_;
+        strs->fr = owner_->frame_;
+        abs = owner_->absolute_;
+    }
     hold_node_hl(refs, mk);
 
     auto save = api_hl<HRESULT (WINAPI *)(tt::IUnknown *, IStream_hl *)>("ole32", "OleSaveToStream");
@@ -2667,28 +2688,24 @@ static bool extract_url_from_data_object(IDataObject_hl *pDataObj, std::u16strin
             if (stg.tymed == 1 && stg.h) {
                 SIZE_T sz = tt_GlobalSize(stg.h);
                 void *ptr = tt_GlobalLock(stg.h);
-                if (ptr && sz > 0) {
-                    if (cf == cf_urlw || cf == 13) {
-                        size_t nchars = sz / sizeof(WCHAR);
-                        const WCHAR *ws = (const WCHAR *)ptr;
-                        size_t len = 0;
-                        while (len < nchars && ws[len] != 0) len++;
-                        if (len > 0 && tt::try_alloc_probe(len * sizeof(WCHAR))) { url_out.assign((const char16_t *)ws, len); ok = true; }
-                    } else {
-                        size_t limit = (size_t)sz;
-                        const char *as = (const char *)ptr;
-                        size_t len = 0;
-                        while (len < limit && as[len] != 0) len++;
-                        if (len > 0 && len <= (size_t)INT32_MAX) {
-                            auto mb2wc = api_hl<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
-                            if (mb2wc) {
-                                int need = mb2wc(0, 0, as, (int)len, nullptr, 0);
-                                size_t nbytes = 0;
-                                if (need > 0 && tt::checked_mul((size_t)need, sizeof(WCHAR), &nbytes) && tt::try_alloc_probe(nbytes)) {
-                                    url_out.resize((size_t)need);
-                                    if (mb2wc(0, 0, as, (int)len, (WCHAR *)url_out.data(), need) > 0) ok = true;
-                                }
+                if (ptr && sz > 0 && tt_mem_readable(ptr, sz)) {
+                    tt::TryBuf snap;
+                    if (snap.resize((size_t)sz) && tt_peek_copy(snap.bytes(), ptr, (size_t)sz)) {
+                        if (cf == cf_urlw || cf == 13) {
+                            size_t nchars = snap.size() / sizeof(WCHAR);
+                            const WCHAR *ws = reinterpret_cast<const WCHAR *>(snap.bytes());
+                            size_t len = 0;
+                            while (len < nchars && ws[len] != 0) len++;
+                            if (len > 0 && tt::try_str_reset_resize(url_out, len)) {
+                                memcpy(&url_out[0], ws, len * sizeof(WCHAR));
+                                ok = true;
                             }
+                        } else {
+                            size_t limit = snap.size();
+                            const char *as = snap.data();
+                            size_t len = 0;
+                            while (len < limit && as[len] != 0) len++;
+                            if (len > 0 && tt_acp_to_u16(as, len, url_out) && !url_out.empty()) ok = true;
                         }
                     }
                 }

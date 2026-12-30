@@ -5088,16 +5088,29 @@ static WINAPI HRESULT tt_MFCreateMediaTypeFromProperties(void *props, void **out
             DWORD cnt = 0;
             { tt::AppCall app; hr = ps->GetCount(&cnt); }
             if (hr >= 0) {
+                auto *pv = static_cast<PROPVARIANT *>(tt_heap_alloc(sizeof(PROPVARIANT), true));
+                if (!pv) return E_OUTOFMEMORY;
+                tt::UnwindUndo pv_undo(pv, [](void *x) {
+                    if (tt_unwind_ending) return;
+                    auto *p = static_cast<PROPVARIANT *>(x);
+                    PROPVARIANT local = *p;
+                    tt_heap_free(p);
+                    tt_PropVariantClear(&local);
+                });
                 for (DWORD i = 0; i < cnt; i++) {
                     PROPERTYKEY pk{};
-                    PROPVARIANT pv{};
+                    *pv = {};
                     HRESULT ihr;
-                    { tt::AppCall app; ihr = ps->GetAt(i, &pk); if (ihr >= 0) ihr = ps->GetValue(pk, &pv); }
+                    { tt::AppCall app; ihr = ps->GetAt(i, &pk); if (ihr >= 0) ihr = ps->GetValue(pk, pv); }
                     if (ihr >= 0) {
-                        mt->SetItem(pk.fmtid, pv);
-                        tt_PropVariantClear(&pv);
+                        mt->SetItem(pk.fmtid, *pv);
+                        PROPVARIANT local = *pv;
+                        *pv = {};
+                        tt_PropVariantClear(&local);
                     }
                 }
+                pv_undo.end();
+                tt_heap_free(pv);
             }
         }
         refs.undo(ps);

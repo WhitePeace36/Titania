@@ -73,6 +73,13 @@ namespace tt_windows_storage {
 
 TT_GUID(IID_IRandomAccessStream, 0x905a0fe1, 0xbc53, 0x11df, 0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda);
 TT_GUID(IID_IRandomAccessStreamReference, 0x33ee3134, 0x1dd6, 0x4e3a, 0x80, 0x67, 0xd1, 0xc1, 0x62, 0xe8, 0x64, 0x2b);
+template <class OutT, class ObjT> static inline HRESULT ws_publish_com(OutT **out, ObjT *obj)
+{
+    if (!obj) return E_OUTOFMEMORY;
+    OutT *iface = obj;
+    if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { obj->Release(); return E_POINTER; }
+    return S_OK;
+}
 TT_GUID(IID_IRandomAccessStreamReferenceStatics, 0x857309dc, 0x3fbf, 0x4e7d, 0x98, 0x6f, 0xef, 0x3b, 0x1a, 0x07, 0xa9, 0x64);
 TT_GUID(IID_IRandomAccessStreamWithContentType, 0xcc254827, 0x4b3d, 0x438f, 0x92, 0x32, 0x10, 0xc7, 0x6b, 0xc7, 0xe0, 0x38);
 TT_GUID(IID_IContentTypeProvider, 0x97d098a5, 0x3b99, 0x4de9, 0x88, 0xa5, 0xe1, 0x1d, 0x2f, 0x50, 0xc7, 0x95);
@@ -1410,9 +1417,9 @@ struct InMemoryRasFactory final : tt::IActivationFactory {
         hr = create_ras(stm, 0 /* BSOS_DEFAULT */, &IID_IRandomAccessStream, (void **)&inner_ras);
         stm->Release();
         if (FAILED(hr) || !inner_ras) return FAILED(hr) ? hr : E_OUTOFMEMORY;
-        *out = new (std::nothrow) InMemoryRasObj(inner_ras);
+        auto *obj = new (std::nothrow) InMemoryRasObj(inner_ras);
         inner_ras->Release();
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return ws_publish_com(out, obj);
     }
 };
 
@@ -1922,8 +1929,7 @@ struct StorageStreamTransactionWsObj final : IStorageStreamTransaction_ws {
         if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
         *op = nullptr;
         if (!tx.flush_committed()) return (HRESULT)0x80000013u /* RO_E_CLOSED */;
-        *op = new (std::nothrow) CompletedWsAsyncAction(S_OK);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        return ws_publish_com(op, new (std::nothrow) CompletedWsAsyncAction(S_OK));
     }
 };
 
@@ -1952,13 +1958,23 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
         for (auto *p : obj->items) if (p) refs.give(p);
         return obj;
     }
-    ~WsInspectableIterObj()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        tt::CallRefs refs;
-        for (auto *p : items) if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
-        items.clear();
-        pthread_mutex_destroy(&mu);
+        auto *self = static_cast<WsInspectableIterObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->items.empty()) {
+                tt::IInspectable *elem = self->items.back();
+                self->items.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (elem) tt::com_release_safe(elem);
+            }
+            retry.end();
+        }
+        delete self;
     }
+    ~WsInspectableIterObj() { pthread_mutex_destroy(&mu); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1971,7 +1987,7 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Foundation.Collections.IIterator", &iid)
     HRESULT WINAPI get_Current(tt::IInspectable **cur) override
     {
@@ -2035,8 +2051,7 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
             tt::CallRefs self_pin;
             p->AddRef();
             self_pin.hold(static_cast<IVectorView_Inspectable_ws *>(p));
-            *first = WsInspectableIterObj::make(p->itor_iid, p->items);
-            return *first ? S_OK : E_OUTOFMEMORY;
+            return ws_publish_com(first, WsInspectableIterObj::make(p->itor_iid, p->items));
         }
     };
     std::atomic<ULONG> ref{1};
@@ -2046,12 +2061,23 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
 
     WsInspectableVecViewObj(const GUID &v, const GUID &it, const GUID &itor, std::vector<tt::IInspectable *> src)
         : vec_iid(v), iter_iid(it), itor_iid(itor), items(std::move(src)) {}
-    ~WsInspectableVecViewObj()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        tt::CallRefs refs;
-        for (auto *p : items) if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
-        items.clear();
+        auto *self = static_cast<WsInspectableVecViewObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->items.empty()) {
+                tt::IInspectable *elem = self->items.back();
+                self->items.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (elem) tt::com_release_safe(elem);
+            }
+            retry.end();
+        }
+        delete self;
     }
+    ~WsInspectableVecViewObj() = default;
     HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2065,7 +2091,7 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Foundation.Collections.IVectorView", &vec_iid, &iter_iid)
     HRESULT WINAPI GetAt(uint32_t index, tt::IInspectable **item) override
     {
@@ -2213,9 +2239,8 @@ struct StorageItemObj final : IStorageItem_ws {
                     hstm->Release();
                 }
                 if (FAILED(hr) || !ras) {
-                    *op = new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_OUTOFMEMORY, IID_IAsyncOp_Ras_ws,
-                        u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>");
-                    return *op ? S_OK : E_OUTOFMEMORY;
+                    return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_OUTOFMEMORY, IID_IAsyncOp_Ras_ws,
+                        u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>"));
                 }
                 refs.hold(ras, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
                 IOutputStream_ *os = nullptr;
@@ -2234,9 +2259,8 @@ struct StorageItemObj final : IStorageItem_ws {
                     if (req->failed) hr = E_FAIL;
                 }
                 if (SUCCEEDED(hr)) ras->Seek(0);
-                *op = new (std::nothrow) CompletedOpenReadOp(SUCCEEDED(hr) ? ras : nullptr, hr, IID_IAsyncOp_Ras_ws,
-                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>");
-                return *op ? S_OK : E_OUTOFMEMORY;
+                return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(SUCCEEDED(hr) ? ras : nullptr, hr, IID_IAsyncOp_Ras_ws,
+                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>"));
             }
             if (!ob->suri.empty()) {
                 for (char16_t c : ob->suri) ob->lo.push_back((c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c);
@@ -2254,17 +2278,15 @@ struct StorageItemObj final : IStorageItem_ws {
                     hr = hr_from_win32(50);
                 }
                 if (ras) refs.hold(ras, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
-                *op = new (std::nothrow) CompletedOpenReadOp(SUCCEEDED(hr) ? ras : nullptr, hr, IID_IAsyncOp_Ras_ws,
-                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>");
-                return *op ? S_OK : E_OUTOFMEMORY;
+                return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(SUCCEEDED(hr) ? ras : nullptr, hr, IID_IAsyncOp_Ras_ws,
+                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>"));
             }
             auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOnFile");
             tt::IInspectable *ras = nullptr;
             HRESULT hr = open_fn ? open_fn((const WCHAR *)ob->cur.c_str(), (DWORD)accessMode, &IID_IRandomAccessStream, (void **)&ras) : E_FAIL;
             if (ras) refs.hold(ras, [](void *x) { tt::com_release_safe(static_cast<tt::IInspectable *>(x)); });
-            *op = new (std::nothrow) CompletedOpenReadOp(ras, hr, IID_IAsyncOp_Ras_ws,
-                u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>");
-            return *op ? S_OK : E_OUTOFMEMORY;
+            return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(ras, hr, IID_IAsyncOp_Ras_ws,
+                u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>"));
         }
         HRESULT WINAPI OpenTransactedWriteAsync(tt::IInspectable **op) override
         {
@@ -2432,17 +2454,16 @@ struct StorageItemObj final : IStorageItem_ws {
             HANDLE h = cf ? cf((const WCHAR *)full.c_str(), 0xC0000000u, 7u, nullptr, disp, 0x80u, nullptr) : (HANDLE)(intptr_t)-1;
             if (!h || h == (HANDLE)(intptr_t)-1) {
                 DWORD e = tt_get_last_error();
-                *op = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 183), IID_IAsyncOp_StorageFile_ws,
-                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
-                return *op ? S_OK : E_OUTOFMEMORY;
+                return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 183), IID_IAsyncOp_StorageFile_ws,
+                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>"));
             }
             if (ch) ch(h);
             auto *nf = new (std::nothrow) StorageItemObj(std::move(full), 0x20u, 0);
             if (!nf) return E_OUTOFMEMORY;
-            *op = new (std::nothrow) CompletedOpenReadOp(nf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
+            auto *res_op = new (std::nothrow) CompletedOpenReadOp(nf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
             nf->Release();
-            return *op ? S_OK : E_OUTOFMEMORY;
+            return ws_publish_com(op, res_op);
         }
         HRESULT WINAPI CreateFolderAsyncOverloadDefaultOptions(HSTRING name, tt::IInspectable **op) override
         { return CreateFolderAsync(name, 2, op); }
@@ -2470,16 +2491,15 @@ struct StorageItemObj final : IStorageItem_ws {
                 open_existing_dir = (a != 0xFFFFFFFFu && (a & 0x10u) != 0);
             }
             if (!ok && !open_existing_dir) {
-                *op = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(err ? err : 183), IID_IAsyncOp_StorageFolder_ws,
-                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFolder>");
-                return *op ? S_OK : E_OUTOFMEMORY;
+                return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(err ? err : 183), IID_IAsyncOp_StorageFolder_ws,
+                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFolder>"));
             }
             auto *nf = new (std::nothrow) StorageItemObj(std::move(full), 0x10u, 0);
             if (!nf) return E_OUTOFMEMORY;
-            *op = new (std::nothrow) CompletedOpenReadOp(nf->as_folder(), S_OK, IID_IAsyncOp_StorageFolder_ws,
+            auto *res_op = new (std::nothrow) CompletedOpenReadOp(nf->as_folder(), S_OK, IID_IAsyncOp_StorageFolder_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFolder>");
             nf->Release();
-            return *op ? S_OK : E_OUTOFMEMORY;
+            return ws_publish_com(op, res_op);
         }
         HRESULT get_child_async(HSTRING name, int want_kind, tt::IInspectable **op)
         {
@@ -2503,13 +2523,11 @@ struct StorageItemObj final : IStorageItem_ws {
             auto gx = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
             if (!gx || !gx((const WCHAR *)full.c_str(), 0, &fad)) {
                 DWORD e = tt_get_last_error();
-                *op = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 2), op_iid, cls);
-                return *op ? S_OK : E_OUTOFMEMORY;
+                return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 2), op_iid, cls));
             }
             bool is_dir = (fad.attrs & 0x10u) != 0;
             if ((want_kind == 1 && is_dir) || (want_kind == 2 && !is_dir)) {
-                *op = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(2), op_iid, cls);
-                return *op ? S_OK : E_OUTOFMEMORY;
+                return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(2), op_iid, cls));
             }
             int64_t created = (int64_t)(((uint64_t)fad.ctHi << 32) | fad.ctLo);
             auto *obj = new (std::nothrow) StorageItemObj(std::move(full), fad.attrs, created);
@@ -2517,9 +2535,9 @@ struct StorageItemObj final : IStorageItem_ws {
             tt::IInspectable *res = (want_kind == 1) ? static_cast<tt::IInspectable *>(obj->as_file())
                                   : (want_kind == 2) ? static_cast<tt::IInspectable *>(obj->as_folder())
                                                      : static_cast<tt::IInspectable *>(obj);
-            *op = new (std::nothrow) CompletedOpenReadOp(res, S_OK, op_iid, cls);
+            auto *res_op = new (std::nothrow) CompletedOpenReadOp(res, S_OK, op_iid, cls);
             obj->Release();
-            return *op ? S_OK : E_OUTOFMEMORY;
+            return ws_publish_com(op, res_op);
         }
         HRESULT enum_children_async(int kind, tt::IInspectable **op)
         {
@@ -2571,10 +2589,10 @@ struct StorageItemObj final : IStorageItem_ws {
             const GUID &op_iid  = (kind == 1) ? IID_IAsyncOp_VecStorageFile_ws : (kind == 2) ? IID_IAsyncOp_VecStorageFolder_ws : IID_IAsyncOp_VecStorageItem_ws;
             auto *view = new (std::nothrow) WsInspectableVecViewObj(vec_iid, it_iid, ir_iid, std::move(found));
             if (!view) { for (auto *x : found) x->Release(); return E_OUTOFMEMORY; }
-            *op = new (std::nothrow) CompletedOpenReadOp(view, S_OK, op_iid,
+            auto *res_op = new (std::nothrow) CompletedOpenReadOp(view, S_OK, op_iid,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Foundation.Collections.IVectorView>");
             view->Release();
-            return *op ? S_OK : E_OUTOFMEMORY;
+            return ws_publish_com(op, res_op);
         }
         HRESULT WINAPI GetFileAsync(HSTRING name, tt::IInspectable **op) override { return get_child_async(name, 1, op); }
         HRESULT WINAPI GetFolderAsync(HSTRING name, tt::IInspectable **op) override { return get_child_async(name, 2, op); }
@@ -2674,8 +2692,7 @@ struct StorageItemObj final : IStorageItem_ws {
                 res_hr = hr_from_win32(err ? err : 2 /* ERROR_FILE_NOT_FOUND */);
             }
         }
-        *op = new (std::nothrow) CompletedWsAsyncAction(res_hr);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        return ws_publish_com(op, new (std::nothrow) CompletedWsAsyncAction(res_hr));
     }
     HRESULT WINAPI DeleteAsyncOverloadDefaultOptions(tt::IInspectable **op) override
     {
@@ -2697,8 +2714,7 @@ struct StorageItemObj final : IStorageItem_ws {
             if (del_file && del_file((const WCHAR *)cur_path.c_str())) res_hr = S_OK;
             else { DWORD err = tt_get_last_error(); res_hr = hr_from_win32(err ? err : 2); }
         }
-        *op = new (std::nothrow) CompletedWsAsyncAction(res_hr);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        return ws_publish_com(op, new (std::nothrow) CompletedWsAsyncAction(res_hr));
     }
     HRESULT WINAPI GetBasicPropertiesAsync(tt::IInspectable **op) override
     {
@@ -2710,20 +2726,19 @@ struct StorageItemObj final : IStorageItem_ws {
         auto get_attr_ex = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
         if (!get_attr_ex || !get_attr_ex((const WCHAR *)cur_path.c_str(), 0, &fad)) {
             DWORD err = tt_get_last_error();
-            *op = new (std::nothrow) CompletedOpenReadOp(
+            return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(
                 nullptr, hr_from_win32(err ? err : 2), IID_IAsyncOp_BasicProperties_ws,
-                u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.FileProperties.BasicProperties>");
-            return *op ? S_OK : E_OUTOFMEMORY;
+                u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.FileProperties.BasicProperties>"));
         }
         uint64_t sz = ((uint64_t)fad.szHi << 32) | fad.szLo;
         int64_t dm = (int64_t)(((uint64_t)fad.wtHi << 32) | fad.wtLo);
         auto *bp = new (std::nothrow) BasicPropertiesObj(sz, dm);
         if (!bp) return E_OUTOFMEMORY;
-        *op = new (std::nothrow) CompletedOpenReadOp(
+        auto *res_op = new (std::nothrow) CompletedOpenReadOp(
             bp, S_OK, IID_IAsyncOp_BasicProperties_ws,
             u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.FileProperties.BasicProperties>");
         bp->Release();
-        return *op ? S_OK : E_OUTOFMEMORY;
+        return ws_publish_com(op, res_op);
     }
     HRESULT WINAPI get_Name(HSTRING *value) override
     {
@@ -2859,8 +2874,7 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
         HRESULT WINAPI First(IIterator_AccessListEntry_ws **first) override
         {
             if (!first || !tt_mem_writable(first, sizeof(*first))) return E_POINTER;
-            *first = new (std::nothrow) AccessListEntryIterObj(p->items);
-            return *first ? S_OK : E_OUTOFMEMORY;
+            return ws_publish_com(first, new (std::nothrow) AccessListEntryIterObj(p->items));
         }
     };
     std::atomic<ULONG> ref{1};
@@ -3027,13 +3041,11 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         auto get_attr_ex = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
         if (!get_attr_ex || !get_attr_ex((const WCHAR *)path.c_str(), 0, &fad)) {
             DWORD err = tt_get_last_error();
-            *op = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(err ? err : 2), op_iid, cls);
-            return *op ? S_OK : E_OUTOFMEMORY;
+            return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(err ? err : 2), op_iid, cls));
         }
         bool is_dir = (fad.attrs & 0x10u) != 0;
         if ((want_kind == 1 && is_dir) || (want_kind == 2 && !is_dir)) {
-            *op = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */), op_iid, cls);
-            return *op ? S_OK : E_OUTOFMEMORY;
+            return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */), op_iid, cls));
         }
         int64_t created = (int64_t)(((uint64_t)fad.ctHi << 32) | fad.ctLo);
         auto *item = new (std::nothrow) StorageItemObj(std::move(path), fad.attrs, created);
@@ -3041,9 +3053,9 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         tt::IInspectable *res = (want_kind == 1) ? static_cast<tt::IInspectable *>(item->as_file())
                               : (want_kind == 2) ? static_cast<tt::IInspectable *>(item->as_folder())
                                                  : static_cast<tt::IInspectable *>(item);
-        *op = new (std::nothrow) CompletedOpenReadOp(res, S_OK, op_iid, cls);
+        auto *res_op = new (std::nothrow) CompletedOpenReadOp(res, S_OK, op_iid, cls);
         item->Release();
-        return *op ? S_OK : E_OUTOFMEMORY;
+        return ws_publish_com(op, res_op);
     }
     HRESULT WINAPI AddOverloadDefaultMetadata(IStorageItem_ws *file, HSTRING *token) override
     { return Add(file, nullptr, token); }
@@ -3185,8 +3197,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
                 snap.emplace_back(std::move(k), std::move(m));
             }
         }
-        *value = new (std::nothrow) AccessListEntryViewObj(std::move(snap));
-        return *value ? S_OK : E_OUTOFMEMORY;
+        return ws_publish_com(value, new (std::nothrow) AccessListEntryViewObj(std::move(snap)));
     }
     HRESULT WINAPI get_MaximumItemsAllowed(uint32_t *value) override
     {
@@ -3372,8 +3383,7 @@ struct EmptyEnumIDListObj final : IEnumIDList_ws {
     HRESULT WINAPI Clone(IEnumIDList_ws **ppenum) override
     {
         if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
-        *ppenum = new (std::nothrow) EmptyEnumIDListObj();
-        return *ppenum ? S_OK : E_OUTOFMEMORY;
+        return ws_publish_com(ppenum, new (std::nothrow) EmptyEnumIDListObj());
     }
 };
 
@@ -3466,8 +3476,7 @@ struct EmptyShellItemArrayObj final : IShellItemArray_ws {
     HRESULT WINAPI EnumItems(void **ppenum) override
     {
         if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
-        *ppenum = new (std::nothrow) EnumShellItemsObj(nullptr);
-        return *ppenum ? S_OK : E_OUTOFMEMORY;
+        return ws_publish_com(ppenum, new (std::nothrow) EnumShellItemsObj(nullptr));
     }
 };
 
@@ -3735,25 +3744,21 @@ static HRESULT get_storage_item_from_path_async(HSTRING path, bool want_folder, 
     const WCHAR *buf = path ? tt_hstring_buffer(path, &len) : nullptr;
     if (!buf || !len) {
         /* Win11 26100 (S142-RP-18): empty/NULL path returns S_OK with faulted IAsyncOperation (E_INVALIDARG). */
-        *op = new (std::nothrow) CompletedOpenReadOp(nullptr, E_INVALIDARG, op_iid, op_cls);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, E_INVALIDARG, op_iid, op_cls));
     }
     std::u16string full((const char16_t *)buf, len);
     if (!is_valid_storage_abs_path(full)) {
-        *op = new (std::nothrow) CompletedOpenReadOp(nullptr, E_INVALIDARG, op_iid, op_cls);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, E_INVALIDARG, op_iid, op_cls));
     }
     struct { DWORD attrs; DWORD ctLo, ctHi; DWORD atLo, atHi; DWORD wtLo, wtHi; DWORD szHi, szLo; } fad = {};
     auto gx = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
     if (!gx || !gx((const WCHAR *)full.c_str(), 0, &fad)) {
         DWORD e = tt_get_last_error();
-        *op = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 2), op_iid, op_cls);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 2), op_iid, op_cls));
     }
     bool is_dir = (fad.attrs & 0x10u) != 0;
     if (is_dir != want_folder) {
-        *op = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(2), op_iid, op_cls);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(2), op_iid, op_cls));
     }
     int64_t created = (int64_t)(((uint64_t)fad.ctHi << 32) | fad.ctLo);
     auto *obj = new (std::nothrow) StorageItemObj(std::move(full), fad.attrs, created);
@@ -3761,9 +3766,9 @@ static HRESULT get_storage_item_from_path_async(HSTRING path, bool want_folder, 
     tt::IInspectable *res = want_folder
         ? static_cast<tt::IInspectable *>(obj->as_folder())
         : static_cast<tt::IInspectable *>(obj->as_file());
-    *op = new (std::nothrow) CompletedOpenReadOp(res, S_OK, op_iid, op_cls);
+    auto *res_op = new (std::nothrow) CompletedOpenReadOp(res, S_OK, op_iid, op_cls);
     obj->Release();
-    return *op ? S_OK : E_OUTOFMEMORY;
+    return ws_publish_com(op, res_op);
 }
 
 class StorageFolderFactory final : public tt::IActivationFactory {
@@ -3937,10 +3942,10 @@ class StorageFileFactory final : public tt::IActivationFactory {
             if (FAILED(hr)) return hr;
             auto *sf = new (std::nothrow) StorageItemObj(std::move(*dn), 0x80u, 0, nullptr, std::move(raw));
             if (!sf) return E_OUTOFMEMORY;
-            *op = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
+            auto *res_op = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
             sf->Release();
-            return *op ? S_OK : E_OUTOFMEMORY;
+            return ws_publish_com(op, res_op);
         }
         HRESULT WINAPI ReplaceWithStreamedFileFromUriAsync(IStorageFile_ws *fileToReplace, IUriRuntimeClass_ws *uri, tt::IInspectable *, tt::IInspectable **op) override
         {
@@ -3956,10 +3961,10 @@ class StorageFileFactory final : public tt::IActivationFactory {
             if (FAILED(hr)) return hr;
             auto *sf = new (std::nothrow) StorageItemObj(std::move(*target_path), 0x80u, 0, nullptr, std::move(raw));
             if (!sf) return E_OUTOFMEMORY;
-            *op = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
+            auto *res_op = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
             sf->Release();
-            return *op ? S_OK : E_OUTOFMEMORY;
+            return ws_publish_com(op, res_op);
         }
     };
     std::atomic<ULONG> ref{1};

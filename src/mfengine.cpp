@@ -499,17 +499,62 @@ public:
     }
     SwsSlot sws_scale_, sws_nv12_;
 
+    bool destroy_synced_ = false;
     void ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    void unref() { if (!__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    void unref() { if (!__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL)) destroy(this); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Engine *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->destroy_synced_) {
+            self->destroy_synced_ = true;
+            tt::ScopedLock l(self->lock_);   /* the worker is out of its unlock */
+        }
+        if (!self->cmds_.empty() || !self->video_effects_.empty() || !self->audio_effects_.empty() ||
+            self->ext_ || self->notify_ || self->worker_notify_ || self->dxgi_ || self->bytes_ || self->audio_sess_ || self->tt_state_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->cmds_.empty()) {
+                auto c = self->cmds_.back();
+                self->cmds_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (c.ev) tt::com_release_safe(c.ev);
+            }
+            while (!self->video_effects_.empty()) {
+                auto e = self->video_effects_.back();
+                self->video_effects_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (e.obj) e.obj->drop();
+            }
+            while (!self->audio_effects_.empty()) {
+                auto e = self->audio_effects_.back();
+                self->audio_effects_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (e.obj) e.obj->drop();
+            }
+            if (auto *ex = self->ext_) { self->ext_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); ex->drop(); }
+            if (auto *nt = self->notify_) { self->notify_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); drop_notify(nt); }
+            while (self->worker_notify_n_ && self->worker_notify_) {
+                NotifyRef *wn = self->worker_notify_;
+                if (--self->worker_notify_n_ == 0) self->worker_notify_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                wn->drop();
+            }
+            self->worker_notify_ = nullptr;
+            self->worker_notify_n_ = 0;
+            if (auto *dx = self->dxgi_) { self->dxgi_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(dx); }
+            if (auto *bs = self->bytes_) { self->bytes_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); bs->drop(); }
+            if (auto *as = self->audio_sess_) { self->audio_sess_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(as); }
+            if (auto *tt = self->tt_state_) { self->tt_state_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_mf_ifaces::delete_timed_text_state(tt); }
+            retry.end();
+        }
+        delete self;
+    }
     ~Engine()
     {
 #ifdef TT_HAVE_FFMPEG
         if (sws_scale_.ctx) av.sws_freeContext((SwsContext *)sws_scale_.ctx);
         if (sws_nv12_.ctx) av.sws_freeContext((SwsContext *)sws_nv12_.ctx);
 #endif
-        { tt::ScopedLock l(lock_); }   /* the worker is out of its unlock */
-        for (auto &c : cmds_) if (c.ev) c.ev->Release();
-        drop_program_objects();
         delete frame_;
         delete held_;
         for (size_t i = 0; i < spare_n_; i++) delete spare_[i];
@@ -518,8 +563,6 @@ public:
             if (ch) ch(swapchain_handle_);
             swapchain_handle_ = nullptr;
         }
-        if (audio_sess_) audio_sess_->Release();
-        tt_mf_ifaces::delete_timed_text_state(tt_state_);
         tt_mf_ifaces::delete_engine_ext_state(ext_state_);
         pthread_mutex_destroy(&xfer_lock_);
         pthread_mutex_destroy(&ext_lock_);

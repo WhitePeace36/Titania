@@ -4965,21 +4965,45 @@ HRESULT WINAPI QualifierSet::EndEnumeration()
 /* ------------------------------------------------------------------ IWbemCallResult */
 
 class CallResult final : public tt::Com<CallResult, IWbemCallResult> {
+    LONG own_refs_ = 1;
     HRESULT status_;
     IWbemClassObject *obj_ = nullptr;
     IWbemServices *svc_ = nullptr;
     std::u16string str_;
 public:
     CallResult(HRESULT status, IWbemClassObject *obj, IWbemServices *svc, std::u16string s = {})
-        : status_(status), obj_(obj), svc_(svc), str_(std::move(s))
+        : status_(status), str_(std::move(s))
     {
-        if (obj_) obj_->AddRef();
-        if (svc_) svc_->AddRef();
+        if (obj && tt::com_addref_safe(obj)) obj_ = obj;
+        if (svc && tt::com_addref_safe(svc)) svc_ = svc;
     }
-    ~CallResult()
+    ~CallResult() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (obj_) obj_->Release();
-        if (svc_) svc_->Release();
+        auto *self = static_cast<CallResult *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->obj_ || self->svc_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (auto *o = self->obj_) {
+                self->obj_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(o);
+            }
+            if (auto *s = self->svc_) {
+                self->svc_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(s);
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemCallResult }); }
     HRESULT WINAPI GetResultObject(LONG timeout, IWbemClassObject **obj) override
@@ -4987,8 +5011,8 @@ public:
         (void)timeout;
         if (!obj || !tt_mem_writable(obj, sizeof(*obj))) return WBEM_E_INVALID_PARAMETER;
         if (!obj_) { tt_poke(obj, (IWbemClassObject *)nullptr); return FAILED(status_) ? status_ : WBEM_E_INVALID_OPERATION; }
-        obj_->AddRef();
-        if (!tt_poke(obj, obj_)) { obj_->Release(); return WBEM_E_INVALID_PARAMETER; }
+        if (!tt::com_addref_safe(obj_)) return WBEM_E_FAILED;
+        if (!tt_poke(obj, obj_)) { tt::com_release_safe(obj_); return WBEM_E_INVALID_PARAMETER; }
         return S_OK;
     }
     HRESULT WINAPI GetResultString(LONG timeout, BSTR *str) override
@@ -5007,8 +5031,8 @@ public:
         (void)timeout;
         if (!svc || !tt_mem_writable(svc, sizeof(*svc))) return WBEM_E_INVALID_PARAMETER;
         if (!svc_) { tt_poke(svc, (IWbemServices *)nullptr); return FAILED(status_) ? status_ : WBEM_E_INVALID_OPERATION; }
-        svc_->AddRef();
-        if (!tt_poke(svc, svc_)) { svc_->Release(); return WBEM_E_INVALID_PARAMETER; }
+        if (!tt::com_addref_safe(svc_)) return WBEM_E_FAILED;
+        if (!tt_poke(svc, svc_)) { tt::com_release_safe(svc_); return WBEM_E_INVALID_PARAMETER; }
         return S_OK;
     }
     HRESULT WINAPI GetCallStatus(LONG timeout, LONG *status) override

@@ -4569,10 +4569,34 @@ public:
 };
 
 class ComElementArray final : public tt::Com<ComElementArray, IUIAutomationElementArray_> {
+    LONG own_refs_ = 1;
     std::vector<IUIAutomationElement_ *> items_;
 public:
     explicit ComElementArray(std::vector<IUIAutomationElement_ *> v) : items_(std::move(v)) {}
-    ~ComElementArray() { for (auto *e : items_) if (e) e->Release(); }
+    ~ComElementArray() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ComElementArray *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->items_.empty()) {
+                auto *e = self->items_.back();
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (e) tt::com_release_safe(e);
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;

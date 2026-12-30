@@ -1196,7 +1196,12 @@ public:
             refs.hold(this);
             cb = new (std::nothrow) CbRef(callback_);
             if (!cb) return;
-            refs.hold(cb, [](void *p) { delete (CbRef *)p; });
+            refs.hold(cb, [](void *p) {
+                if (tt_unwind_ending) return;
+                auto *b = static_cast<CbRef *>(p);
+                CbRef local(std::move(*b));
+                delete b;
+            });
         }
         { tt::AppCall app; cb->get()->OnMediaPlayerEvent(&q.ev.header); }
     }

@@ -3841,9 +3841,9 @@ void resolve_transform_parents(Scene &s, const std::vector<Visual *> &vis_order)
     for (size_t i = 0; i < vis_order.size(); i++) {
         Visual *tp = vis_order[i]->transform_parent;
         /* Per DComp spec, a non-ancestor TransformParent falls back to the immediate parent. */
-        if (!tp || tp == vis_order[i] || !is_ancestor(tp, vis_order[i])) continue;
-        for (size_t j = 0; j < vis_order.size(); j++) {
-            if (vis_order[j] == tp) { s.nodes[i].transform_parent = (int)j; break; }
+        if (!tp || tp == vis_order[i]) continue;
+        for (int p = s.nodes[i].parent; p >= 0; p = s.nodes[p].parent) {
+            if (vis_order[(size_t)p] == tp) { s.nodes[i].transform_parent = p; break; }
         }
     }
 }

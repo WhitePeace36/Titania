@@ -4060,6 +4060,7 @@ WINAPI __attribute__((noinline)) HRESULT create_asf_sink(IMFByteStream_ *bs, boo
 
 /* the ASF sink activates: the sink on a file (or an activated byte stream) with the content info's profile */
 class AsfSinkActivate final : public ActivateBase<AsfSinkActivate> {
+    LONG own_refs_ = 1;
     std::vector<WCHAR> path_;
     IMFActivate_ *bs_activate_;
     Profile *profile_;
@@ -4068,7 +4069,45 @@ public:
     /* Takes an already-AddRef'd bsa (no guest AppCall inside ctor). */
     AsfSinkActivate(std::vector<WCHAR> path, IMFActivate_ *bsa, Profile *profile, bool streaming)
         : path_(std::move(path)), bs_activate_(bsa), profile_(profile), streaming_(streaming) {}
-    ~AsfSinkActivate() { tt::com_release_safe(bs_activate_); if (profile_) profile_->Release(); }
+    ~AsfSinkActivate() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AsfSinkActivate *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->bs_activate_ || self->profile_ || self->object_ || !self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (auto *bsa = self->bs_activate_) {
+                self->bs_activate_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(bsa);
+            }
+            if (auto *prof = self->profile_) {
+                self->profile_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                prof->Release();
+            }
+            if (auto *obj = self->object_) {
+                self->object_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                obj->drop();
+            }
+            while (!self->items_.empty()) {
+                auto it = std::move(self->items_.back());
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                it.second.clear();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT create(tt::IUnknown **out)
     {
         IMFByteStream_ *bs = nullptr;
