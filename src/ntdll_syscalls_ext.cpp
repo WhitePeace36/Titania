@@ -898,6 +898,8 @@ NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T 
     std::u16string name;
     bool has_name = false;
     if (!read_oa_name_impl(oa, oa_copy, name, has_name, &st, true, true)) return st;
+    if (oa && (oa_copy.Attributes & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return ST_PRIVILEGE_NOT_HELD;
     std::vector<BYTE> sd;
     if ((st = tt_sd_for_new(oa_copy.SecurityDescriptor, TT_OBJ_CUSTOM, KIND_PORT_CONN, &sd))) return st;
 

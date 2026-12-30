@@ -720,8 +720,9 @@ void tt_object_handle_unpin(tt_object *o)
 }
 bool tt_handle_close_if(HANDLE h, tt_object *expect) { return expect && handle_close_impl(h, expect) == 0; }
 WINAPI TT_NOSP bool tt_handle_close_if_ms(HANDLE h, tt_object *expect) { return expect && handle_close_impl(h, expect) == 0; }
-bool tt_handle_close_if_force(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect, true) == 0; }
-NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect); }
+bool tt_handle_close_if_force(HANDLE h, tt_object *expect) { return expect && handle_close_impl(h, expect, true) == 0; }
+NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect) { return expect ? handle_close_impl(h, expect) : (NTSTATUS)0xC0000008; }
+bool tt_handle_close_force(HANDLE h) { return handle_close_impl(h, nullptr, true) == 0; }
 bool tt_handle_close(HANDLE h) { return handle_close_impl(h, nullptr) == 0; }
 extern bool tt_fd_path(int fd, std::string *out);
 extern "C" bool tt_any_open_file_under(const char *dir_unix)
@@ -5113,6 +5114,12 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
     const DWORD refused = own.check(sa);
     if (refused && !(name && *name && tt_sa_refuses_new(refused, sa))) { tt_object_release(o); tt_set_last_nt_error(sync_named_nt(refused)); return NULL; }
     uint8_t flags = tt_sa_inherit(sa) ? 1 : 0;
+    const DWORD valid_mask = (type == TT_OBJ_MUTEX) ? 0x001F0001u : 0x001F0003u;
+    if ((raw_access & ~0xF31FFFFFu) || ((raw_access & 0x001FFFFFu) & ~valid_mask)) {
+        tt_object_release(o);
+        tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
+        return NULL;
+    }
     if ((raw_access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
         tt_object_release(o);
         tt_set_last_nt_error((NTSTATUS)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */);
@@ -5156,12 +5163,15 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
             return NULL;
         }
         DWORD granted_sd = 0;
-        if (raw_access) {
-            if (DWORD se = tt_object_access_check(ex, raw_access, false, &granted_sd)) {
-                handle_count_drop(ex); tt_object_release(ex);
-                tt_set_last_nt_error(sync_named_nt(se));
-                return NULL;
-            }
+        if (!raw_access) {
+            handle_count_drop(ex); tt_object_release(ex);
+            tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
+            return NULL;
+        }
+        if (DWORD se = tt_object_access_check(ex, raw_access, false, &granted_sd)) {
+            handle_count_drop(ex); tt_object_release(ex);
+            tt_set_last_nt_error(sync_named_nt(se));
+            return NULL;
         }
         DWORD eff = ((raw_access & 0x02000000u) && granted_sd) ? (granted_sd | (raw_access & 0x01000000u) | TT_ACCESS_TRACKED_) : (tracked_access | (raw_access & 0x01000000u));
         HANDLE h = sync_handle(ex, flags, eff, true);
@@ -5188,12 +5198,15 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
             return NULL;
         }
         DWORD granted_sd = 0;
-        if (raw_access) {
-            if (DWORD se = tt_object_access_check(sh, raw_access, false, &granted_sd)) {
-                tt_object_handle_unpin(sh);
-                tt_set_last_nt_error(sync_named_nt(se));
-                return NULL;
-            }
+        if (!raw_access) {
+            tt_object_handle_unpin(sh);
+            tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
+            return NULL;
+        }
+        if (DWORD se = tt_object_access_check(sh, raw_access, false, &granted_sd)) {
+            tt_object_handle_unpin(sh);
+            tt_set_last_nt_error(sync_named_nt(se));
+            return NULL;
         }
         if ((raw_access & 0x02000000u) && granted_sd) eff = granted_sd | (raw_access & 0x01000000u) | TT_ACCESS_TRACKED_;
     }

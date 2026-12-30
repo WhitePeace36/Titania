@@ -36,6 +36,8 @@ extern bool tt_vm_page_is_private(const void *va);
 extern int tt_console_current_shm_fd(void);
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 extern bool tt_handle_close_if_force(HANDLE h, tt_object *expect);
+extern bool tt_handle_close_force(HANDLE h);
+extern NTSTATUS tt_handle_close_nt(HANDLE h);
 #include <errno.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -753,9 +755,9 @@ void refuse_thread_op(int c, const hb_msg &m)
     case HB_CLOSE: {
         if (m.handle >= 0xFFFFFFFAu) { r.status = ERROR_INVALID_HANDLE; break; }
         if (m.flags & 1u) {
-            r.status = tt_handle_close_if_force((HANDLE)(uintptr_t)m.handle, nullptr) ? 0 : ERROR_INVALID_HANDLE;
+            r.status = tt_handle_close_force((HANDLE)(uintptr_t)m.handle) ? 0 : ERROR_INVALID_HANDLE;
         } else {
-            NTSTATUS cst = tt_handle_close_if_nt((HANDLE)(uintptr_t)m.handle, nullptr);
+            NTSTATUS cst = tt_handle_close_nt((HANDLE)(uintptr_t)m.handle);
             r.status = cst == 0 ? 0 : cst == (NTSTATUS)0xC0000235 ? (int32_t)0xC0000235u : ERROR_INVALID_HANDLE;
         }
         break;

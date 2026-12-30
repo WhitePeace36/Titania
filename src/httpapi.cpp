@@ -1545,45 +1545,6 @@ static PendingOp *g_retired_sync_ops = nullptr;
 static void drain_retired_sync_ops();
 TT_RETIRE_DRAIN_HOOK(g_http_sync_ops_drain_hook, drain_retired_sync_ops)
 
-/* Atomic at_end=true pin for HTTP queue tt_object* across blocking calls (no pre-arm/post-disarm window). */
-struct HttpObjPin {
-    tt_object *o_ = nullptr;
-    tt_retire_obj_node *n_ = nullptr;
-    tt::UnwindUndo u_;
-    __attribute__((always_inline)) HttpObjPin() : u_(nullptr, tt_retire_obj_at_end, /*at_end=*/true) {}
-    __attribute__((always_inline)) ~HttpObjPin() { reset(); }
-    __attribute__((always_inline)) void take_locked(tt_object *o) {
-        if (!o) return;
-        o_ = o;
-        if ((n_ = tt_retire_obj_alloc(o))) u_.held(n_);
-    }
-    __attribute__((always_inline)) tt_object *get() const { return o_; }
-    __attribute__((always_inline)) explicit operator bool() const { return o_ != nullptr; }
-    __attribute__((always_inline)) void reset() {
-        if (!o_) return;
-        bool last = false;
-        {
-            tt::NoStop ns;
-            int r = __atomic_load_n(&o_->refs, __ATOMIC_RELAXED);
-            while (r > 1 && !__atomic_compare_exchange_n(&o_->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
-            u_.end();
-            if (r > 1) {
-                if (n_) { tt_retire_obj_free(n_); n_ = nullptr; }
-                o_ = nullptr;
-            } else if (n_) {
-                tt_retire_obj_at_end(n_);
-                n_ = nullptr;
-                o_ = nullptr;
-                last = true;
-            }
-        }
-        if (o_) { tt_object *drop = o_; o_ = nullptr; tt_object_release(drop); }
-        else if (last) tt_retire_obj_drain();
-    }
-    HttpObjPin(const HttpObjPin &) = delete;
-    HttpObjPin &operator=(const HttpObjPin &) = delete;
-};
-
 static void drain_retired_sync_ops()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_sync_ops, __ATOMIC_ACQUIRE), 1)) return;
@@ -5957,7 +5918,7 @@ static WINAPI ULONG tt_HttpQueryRequestQueueProperty(HANDLE queue, ULONG prop, v
 static WINAPI ULONG tt_HttpCancelHttpRequest(HANDLE queue, uint64_t req_id, void *ov)
 {
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
-    HttpObjPin qobj;
+    tt::RetireObjPin qobj;
     {
         tt::NoStop ns;
         qobj.take_locked(get_queue_obj(queue).release());
@@ -5991,7 +5952,7 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
                                               void *req_buf, ULONG req_buf_len,
                                               ULONG *bytes_returned, void *ov)
 {
-    HttpObjPin qobj;
+    tt::RetireObjPin qobj;
     {
         tt::NoStop ns;
         qobj.take_locked(get_queue_obj(queue).release());
@@ -6110,7 +6071,7 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
                                                     void *buf, ULONG buf_len,
                                                     ULONG *bytes_returned, void *ov)
 {
-    HttpObjPin qobj;
+    tt::RetireObjPin qobj;
     {
         tt::NoStop ns;
         qobj.take_locked(get_queue_obj(queue).release());
@@ -6302,7 +6263,7 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
         return ERR_INVALID_PARAMETER;
     if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) return ERR_DLL_INIT_FAILED;
 
-    HttpObjPin qobj;
+    tt::RetireObjPin qobj;
     {
         tt::NoStop ns;
         qobj.take_locked(get_queue_obj(queue).release());
@@ -6570,7 +6531,7 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     if (flags & ~(HTTP_SEND_FLAG_DISCONNECT | HTTP_SEND_FLAG_MORE_DATA | HTTP_SEND_FLAG_BUFFER_DATA |
                   HTTP_SEND_FLAG_ENABLE_NAGLING | HTTP_SEND_FLAG_PROCESS_RANGES | HTTP_SEND_FLAG_OPAQUE))
         return ERR_INVALID_PARAMETER;
-    HttpObjPin qobj;
+    tt::RetireObjPin qobj;
     {
         tt::NoStop ns;
         qobj.take_locked(get_queue_obj(queue).release());
@@ -6934,7 +6895,7 @@ static WINAPI ULONG tt_HttpReceiveClientCertificate(HANDLE queue, uint64_t conn_
 
 static WINAPI ULONG tt_HttpWaitForDemandStart(HANDLE queue, void *ov)
 {
-    HttpObjPin qobj;
+    tt::RetireObjPin qobj;
     {
         tt::NoStop ns;
         qobj.take_locked(get_queue_obj(queue).release());
@@ -6994,7 +6955,7 @@ static WINAPI ULONG tt_HttpWaitForDemandStart(HANDLE queue, void *ov)
 static WINAPI ULONG tt_HttpWaitForDisconnectEx(HANDLE queue, uint64_t conn_id, ULONG reserved, void *ov)
 {
     if (reserved) return ERR_INVALID_PARAMETER;
-    HttpObjPin qobj;
+    tt::RetireObjPin qobj;
     {
         tt::NoStop ns;
         qobj.take_locked(get_queue_obj(queue).release());

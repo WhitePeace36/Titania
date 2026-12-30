@@ -17,6 +17,7 @@
 #include "util/code_ptr.h"
 #include "util/filetime.h"
 #include "util/fd_io.h"
+#include "util/host_io.h"
 #include "util/pe_view.h"
 #include "util/ldr_walk.h"
 #include "util/k32_alloc.h"
@@ -703,8 +704,7 @@ void load_symbols(sym_process *p, module_info &mi)
         if (peek_pe_dir((const void *)b, 0, &dir_rva, &dir_sz) &&
             (uint64_t)dir_rva + sizeof(ed) <= mi.size &&
             tt::checked_add<uintptr_t>(b, dir_rva, &ed_addr) &&
-            tt_peek_copy(&ed, (const void *)ed_addr, sizeof ed) &&
-            ed.NumberOfFunctions <= 1048576u && ed.NumberOfNames <= 1048576u) {
+            tt_peek_copy(&ed, (const void *)ed_addr, sizeof ed)) {
             auto check_arr = [&](DWORD rva, uint64_t bytes, uintptr_t *addr_out) -> bool {
                 if (!bytes) { *addr_out = 0; return true; }
                 uintptr_t a = 0, e = 0;
@@ -748,6 +748,7 @@ void load_symbols(sym_process *p, module_info &mi)
                             nbuf[len++] = (char)ch;
                         }
                         if (!ok_name) continue;
+                        if (!tt::try_vec_grow(mi.syms, mi.syms.size() + 1)) break;
                         mi.syms.push_back({ mi.base + rva, std::string(nbuf.get(), len) });
                     }
                 }
@@ -1092,7 +1093,6 @@ static bool image_file_layout(const std::basic_string<WCHAR> &search, const WCHA
                               std::string *resolved_path = nullptr)
 {
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
     cf_t cf = api<cf_t>("kernel32", "CreateFileW");
     std::basic_string<WCHAR> name(image), file = name.substr(name.find_last_of((const WCHAR *)u"\\/:") + 1);
     std::vector<std::basic_string<WCHAR>> tries = { name };
@@ -1121,7 +1121,7 @@ static bool image_file_layout(const std::basic_string<WCHAR> &search, const WCHA
     }
     std::vector<uint8_t> hdr(4096);
     DWORD got = 0;
-    bool ok = api<rf_t>("kernel32", "ReadFile")(h, hdr.data(), (DWORD)hdr.size(), &got, nullptr);
+    bool ok = tt_file_read_host(h, hdr.data(), (DWORD)hdr.size(), &got, nullptr);
     if (h_ref) tt_handle_close_if(h, h_ref.get());
     tt_pe_view pe{};
     if (!ok || !tt_pe_parse(hdr.data(), got, &pe, false)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return false; }
@@ -7798,9 +7798,8 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
     MD_HEADER *h = w.at<MD_HEADER>(0);
     h->NumberOfStreams = (ULONG32)dirs.size(); h->StreamDirectoryRva = dir_rva;
     memcpy(const_cast<char *>(w.buf.data()) + dir_rva, dirs.data(), dirs.size() * sizeof(MD_DIR));
-    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     DWORD written = 0;
-    if (!api<wf_t>("kernel32", "WriteFile")(file, w.buf.data(), (DWORD)w.buf.size(), &written, nullptr)) return fail(tt_get_last_error());
+    if (!tt_file_write_host(file, w.buf.data(), (DWORD)w.buf.size(), &written, nullptr)) return fail(tt_get_last_error());
     if (written != w.buf.size()) return fail(29 /* ERROR_WRITE_FAULT */);
     return TRUE;
 }
@@ -9391,12 +9390,10 @@ static uint32_t cab_csum(const uint8_t *p, size_t n, uint32_t seed)
 static bool symsrv_write_cab(const std::string &src_win, const std::string &dst_win, const std::string &inner_name, bool overwrite, bool pass_if_exists)
 {
     auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto rf = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
-    auto wf = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
     auto sp = api<BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD)>("kernel32", "SetFilePointerEx");
     auto gs = api<BOOL (WINAPI *)(HANDLE, LONGLONG *)>("kernel32", "GetFileSizeEx");
     auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
-    if (!cf || !rf || !wf || !sp || !gs) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
+    if (!cf || !sp || !gs) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
 
     tt::U16 wsrc(src_win.c_str()), wdst(dst_win.c_str());
     if (!wsrc.c_str() || !wdst.c_str()) { tt_set_last_error(8); return false; }
@@ -9425,7 +9422,7 @@ static bool symsrv_write_cab(const std::string &src_win, const std::string &dst_
         const BYTE *p = (const BYTE *)buf;
         while (len > 0) {
             DWORD w = 0;
-            if (!wf(hdst, p, len, &w, nullptr) || w == 0) return false;
+            if (!tt_file_write_host(hdst, p, len, &w, nullptr) || w == 0) return false;
             p += w; len -= w;
         }
         return true;
@@ -9449,7 +9446,7 @@ static bool symsrv_write_cab(const std::string &src_win, const std::string &dst_
         DWORD got = 0;
         while (got < want) {
             DWORD r = 0;
-            if (!rf(hsrc, in_blk.data() + got, want - got, &r, nullptr) || r == 0) break;
+            if (!tt_file_read_host(hsrc, in_blk.data() + got, want - got, &r, nullptr) || r == 0) break;
             got += r;
         }
         if (got != want) { ok = false; break; }
@@ -9712,8 +9709,7 @@ static bool symsrv_store_file(const std::string &srv, const std::string &file, D
     if (flags & POINTER) {
         std::string dest = dir + "\\file.ptr";
         auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-        auto wf = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
-        if (!cf || !wf) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
+        if (!cf) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
         tt::U16 wdst(dest.c_str());
         if (!wdst.c_str()) { tt_set_last_error(8); return false; }
         HANDLE h = cf(wdst.c_str(), 0x40000000u, 0, nullptr, (flags & OVERWRITE) ? 2u : 1u, 0x80, nullptr);
@@ -9725,7 +9721,7 @@ static bool symsrv_store_file(const std::string &srv, const std::string &file, D
         tt::UA ap(file.c_str(), tt_file_cp());
         const char *ptr_txt = ap.c_str() ? ap.c_str() : file.c_str();
         DWORD len = (DWORD)strlen(ptr_txt), wr = 0;
-        BOOL ok = wf(h, ptr_txt, len, &wr, nullptr) && wr == len;
+        BOOL ok = tt_file_write_host(h, ptr_txt, len, &wr, nullptr) && wr == len;
         if (h_ref) tt_handle_close_if(h, h_ref.get());
         if (!ok) return false;
         out = std::move(dest);

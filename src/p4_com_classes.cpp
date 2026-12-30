@@ -34,7 +34,9 @@
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/host_io.h"
 #include "util/io_threads.h"
+#include "util/istream_read.h"
 #include "util/locked_copy.h"
 #include "util/guid.h"
 #include "util/live_com.h"
@@ -53,6 +55,7 @@ static bool p4_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include "util/str_conv.h"
 #include "util/stream_copy.h"
 #include "util/try_alloc.h"
+#include "util/xml_esc.h"
 #include "util/disp_table.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -1999,41 +2002,12 @@ static std::u16string gameux_build_stats_path(const std::u16string &gdf_path)
 
 static std::string gameux_xml_escape(const std::u16string &s)
 {
-    std::string u8 = tt_u16_to_utf8(s);
-    std::string out;
-    out.reserve(u8.size() + 16);
-    for (char c : u8) {
-        switch (c) {
-        case '&':  out += "&amp;"; break;
-        case '<':  out += "&lt;"; break;
-        case '>':  out += "&gt;"; break;
-        case '"':  out += "&quot;"; break;
-        case '\'': out += "&apos;"; break;
-        default:   out.push_back(c); break;
-        }
-    }
-    return out;
+    return tt_xml_escape_u8(tt_u16_to_utf8(s), TT_XML_ESC_ATTR | TT_XML_ESC_STRIP_CTRL);
 }
 
 static std::u16string gameux_xml_unescape(const std::string &s)
 {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        if (s[i] == '&') {
-            size_t semi = s.find(';', i + 1);
-            if (semi != std::string::npos && semi - i <= 10) {
-                std::string ent = s.substr(i + 1, semi - i - 1);
-                if (ent == "amp")       { out.push_back('&');  i = semi; continue; }
-                if (ent == "lt")        { out.push_back('<');  i = semi; continue; }
-                if (ent == "gt")        { out.push_back('>');  i = semi; continue; }
-                if (ent == "quot")      { out.push_back('"');  i = semi; continue; }
-                if (ent == "apos")      { out.push_back('\''); i = semi; continue; }
-            }
-        }
-        out.push_back(s[i]);
-    }
-    return tt_utf8_to_u16(out);
+    return tt_utf8_to_u16(tt_xml_unescape_u8(s));
 }
 
 static std::string gameux_serialize_stats(const GameStatsData &d)
@@ -2074,19 +2048,17 @@ static bool gameux_load_stats_file(const std::u16string &sfile, GameStatsData &o
 {
     if (sfile.empty()) return false;
     using fn_cf = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    using fn_rf = BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *);
     using fn_ch = BOOL (WINAPI *)(HANDLE);
     auto pCf = lookup_fn<fn_cf>("kernel32", "CreateFileW");
-    auto pRf = lookup_fn<fn_rf>("kernel32", "ReadFile");
     auto pCh = lookup_fn<fn_ch>("kernel32", "CloseHandle");
-    if (!pCf || !pRf || !pCh) return false;
+    if (!pCf || !pCh) return false;
     HANDLE h = pCf((const WCHAR *)sfile.c_str(), 0x80000000u /* GENERIC_READ */,
                    3 /* FILE_SHARE_READ|WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
     if (!h || h == (HANDLE)(LONG_PTR)-1) return false;
     std::string raw;
     char buf[2048];
     DWORD got = 0;
-    while (raw.size() < (256u << 10) && pRf(h, buf, sizeof buf, &got, nullptr) && got > 0)
+    while (raw.size() < (256u << 10) && tt_file_read_host(h, buf, sizeof buf, &got, nullptr) && got > 0)
         raw.append(buf, got);
     pCh(h);
     std::string text;
@@ -10373,12 +10345,10 @@ public:
         if (options == 2)
             return tt_save_file(reinterpret_cast<const WCHAR *>(path.c_str()), snap.data(), snap.size(), 0, true) ? AD_ERR_WRITEFILE_ : S_OK;
         typedef HANDLE (WINAPI *fn_create)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-        typedef BOOL (WINAPI *fn_write)(HANDLE, const void *, DWORD, DWORD *, void *);
         typedef BOOL (WINAPI *fn_close)(HANDLE);
         auto create_f = lookup_fn<fn_create>("kernel32", "CreateFileW");
-        auto write_f = lookup_fn<fn_write>("kernel32", "WriteFile");
         auto close_f = lookup_fn<fn_close>("kernel32", "CloseHandle");
-        if (!create_f || !write_f || !close_f) return AD_ERR_WRITEFILE_;
+        if (!create_f || !close_f) return AD_ERR_WRITEFILE_;
         HANDLE h = create_f(reinterpret_cast<const WCHAR *>(path.c_str()), 0x40000000u /* GENERIC_WRITE */,
                             0, nullptr, 1u /* CREATE_NEW */, 0x80u, nullptr);
         if (h == (HANDLE)(intptr_t)-1) return AD_ERR_WRITEFILE_;
@@ -10387,7 +10357,7 @@ public:
         while (off < snap.size()) {
             DWORD chunk = (DWORD)std::min(snap.size() - off, (size_t)0x100000u);
             DWORD wr = 0;
-            if (!write_f(h, snap.data() + off, chunk, &wr, nullptr) || wr != chunk) { ok = FALSE; break; }
+            if (!tt_file_write_host(h, snap.data() + off, chunk, &wr, nullptr) || wr != chunk) { ok = FALSE; break; }
             off += wr;
         }
         close_f(h);
@@ -10403,12 +10373,10 @@ public:
         if (closed) return AD_ERR_OBJECTCLOSED_;
 
         typedef HANDLE (WINAPI *fn_create)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-        typedef BOOL (WINAPI *fn_read)(HANDLE, void *, DWORD, DWORD *, void *);
         typedef BOOL (WINAPI *fn_close)(HANDLE);
         auto create_f = lookup_fn<fn_create>("kernel32", "CreateFileW");
-        auto read_f = lookup_fn<fn_read>("kernel32", "ReadFile");
         auto close_f = lookup_fn<fn_close>("kernel32", "CloseHandle");
-        if (!create_f || !read_f || !close_f) return AD_ERR_READFILE_;
+        if (!create_f || !close_f) return AD_ERR_READFILE_;
         HANDLE h = create_f(reinterpret_cast<const WCHAR *>(path.c_str()), 0x80000000u /* GENERIC_READ */,
                             1u /* FILE_SHARE_READ */, nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
         if (h == (HANDLE)(intptr_t)-1) return AD_ERR_READFILE_;
@@ -10416,7 +10384,7 @@ public:
         uint8_t tmp[2048];
         for (;;) {
             DWORD rd = 0;
-            if (!read_f(h, tmp, sizeof(tmp), &rd, nullptr) || rd > sizeof(tmp)) { close_f(h); return AD_ERR_READFILE_; }
+            if (!tt_file_read_host(h, tmp, sizeof(tmp), &rd, nullptr) || rd > sizeof(tmp)) { close_f(h); return AD_ERR_READFILE_; }
             if (rd == 0) break;
             if (!raw.append(tmp, rd)) { close_f(h); return E_OUTOFMEMORY; }
         }
@@ -19394,10 +19362,10 @@ public:
                 if (take == 0) break;
                 total_r += (ULONGLONG)take;
                 if (!tt_probe_com_slots(dst, {4})) { hr = E_INVALIDARG; break; }
-                ULONG wr = 0;
-                { tt::AppCall app; hr = dst->Write(chunk_g.data(), (ULONG)take, &wr); }
+                size_t wr = 0;
+                hr = tt_istream_write_exact(dst, chunk_g.data(), take, &wr);
                 total_w += (ULONGLONG)wr;
-                if (hr < 0 || wr < (ULONG)take) break;
+                if (hr < 0 || wr < take) break;
             }
         }
         if (r && !tt_probe_poke_copy(r, &total_r, sizeof(total_r))) return STG_E_INVALIDPOINTER_;
@@ -20118,29 +20086,19 @@ public:
                 last_sample_ = in[n_in - 1];
                 total_in_samples_ = end_idx;
                 if (out_n > 0) {
-                    const BYTE *wp = reinterpret_cast<const BYTE *>(out_pcm);
-                    size_t rem_b = out_n * sizeof(int16_t);
-                    while (rem_b > 0) {
-                        ULONG step_b = rem_b > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem_b;
-                        ULONG w = 0;
-                        HRESULT hr;
-                        { tt::AppCall app; hr = stm_pin.ptr()->Write(wp, step_b, &w); }
-                        if (hr < 0) { if (written) (void)p4_poke(written, (ULONG)0); return hr; }
-                        wp += step_b;
-                        rem_b -= step_b;
-                    }
+                    HRESULT hr = tt_istream_write_all(stm_pin.ptr(), out_pcm, out_n * sizeof(int16_t));
+                    if (hr < 0) { if (written) (void)p4_poke(written, (ULONG)0); return hr; }
                 }
                 if (!pace_audio_) {
                     if (written && !p4_poke(written, cb)) return E_POINTER;
                     return S_OK;
                 }
             } else {
-                ULONG w = 0;
-                HRESULT hr;
-                { tt::AppCall app; hr = stm_pin.ptr()->Write(buf, cb, &w); }
-                if (hr < 0) { if (written) (void)p4_poke(written, w); return hr; }
+                size_t w_sz = 0;
+                HRESULT hr = tt_istream_write_exact(stm_pin.ptr(), buf, cb, &w_sz, E_FAIL, true);
+                if (hr < 0) { if (written) (void)p4_poke(written, (ULONG)w_sz); return hr; }
                 if (!pace_audio_) {
-                    if (written && !p4_poke(written, w)) return E_POINTER;
+                    if (written && !p4_poke(written, (ULONG)w_sz)) return E_POINTER;
                     return hr;
                 }
             }

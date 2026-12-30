@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "close_error.h"
 #include "flock_ns.h"
+#include "host_io.h"
 #include "try_alloc.h"
 #include <algorithm>
 #include <errno.h>
@@ -19,11 +20,9 @@
 /* data[at, len) where the handle stands; 0 or the Win32 error */
 static inline DWORD tt_save_write(HANDLE h, const char *data, uint64_t len, uint64_t at)
 {
-    static void *s_write;
-    auto write = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_cached_builtin(&s_write, "kernel32", "WriteFile");
     while (at < len) {
         DWORD n = (DWORD)std::min<uint64_t>(len - at, 1u << 30), put = 0;
-        if (!write(h, data + at, n, &put, nullptr)) return tt_get_last_error();
+        if (!tt_file_write_host(h, data + at, n, &put, nullptr)) return tt_get_last_error();
         if (!put) return 112;   /* ERROR_DISK_FULL */
         at += put;
     }
@@ -152,11 +151,10 @@ static inline DWORD tt_save_replace(const char *unix_path, const void *data, siz
 /* the file of h (open for writing; readable: for reading too, not FILE_FLAG_OVERLAPPED) holds data; 0 or the Win32 error */
 static inline DWORD tt_save_handle(HANDLE h, bool readable, const void *data, size_t len)
 {
-    static void *s_type, *s_size, *s_read;
+    static void *s_type, *s_size;
     auto type = (DWORD (WINAPI *)(HANDLE))tt_cached_builtin(&s_type, "kernel32", "GetFileType");
     if (type(h) != 1 /* FILE_TYPE_DISK */) return tt_save_write(h, (const char *)data, len, 0);   /* NUL, CON, a pipe: no old content, no size */
     auto size = (BOOL (WINAPI *)(HANDLE, LONGLONG *))tt_cached_builtin(&s_size, "kernel32", "GetFileSizeEx");
-    auto read = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_cached_builtin(&s_read, "kernel32", "ReadFile");
     LONGLONG old_len = 0;
     tt_save_lock lk;
     DWORD e = lk.lock(h);
@@ -180,7 +178,7 @@ static inline DWORD tt_save_handle(HANDLE h, bool readable, const void *data, si
     }
     for (size_t got = 0; !e && got < old.size();) {
         DWORD n = 0;
-        if (!read(h, &old[got], (DWORD)std::min<size_t>(old.size() - got, 1u << 30), &n, nullptr)) e = tt_get_last_error();
+        if (!tt_file_read_host(h, &old[got], (DWORD)std::min<size_t>(old.size() - got, 1u << 30), &n, nullptr)) e = tt_get_last_error();
         else if (!n) { old.resize(got); old_len = (LONGLONG)got; }   /* cut by someone else meanwhile */
         got += n;
     }

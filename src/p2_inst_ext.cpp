@@ -32,6 +32,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/host_io.h"
 #include "util/lzx.h"
 #include "util/peek_len.h"
 #include "util/random.h"
@@ -417,11 +418,9 @@ bool read_all_win_handle(HANDLE h, tt::TryBuf &out)
     if (!h || h == (HANDLE)(intptr_t)-1) return false;
     typedef BOOL (WINAPI *gfs_t)(HANDLE, int64_t *);
     typedef BOOL (WINAPI *sfpe_t)(HANDLE, int64_t, int64_t *, DWORD);
-    typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
     auto pSize = lookup_api<gfs_t>("kernel32", "GetFileSizeEx");
     auto pSeek = lookup_api<sfpe_t>("kernel32", "SetFilePointerEx");
-    auto pRead = lookup_api<rf_t>("kernel32", "ReadFile");
-    if (!pSize || !pSeek || !pRead) return false;
+    if (!pSize || !pSeek) return false;
     int64_t fsz = 0;
     if (!pSize(h, &fsz) || fsz < 0 || (uint64_t)fsz > (uint64_t)UINT32_MAX || (uint64_t)fsz > (uint64_t)SIZE_MAX)
         return false;
@@ -432,7 +431,7 @@ bool read_all_win_handle(HANDLE h, tt::TryBuf &out)
     while (out.size() < (size_t)fsz) {
         DWORD want = (DWORD)std::min<size_t>((size_t)fsz - out.size(), kChunk);
         DWORD rd = 0;
-        if (!pRead(h, chunk.get(), want, &rd, nullptr)) { out = tt::TryBuf(); return false; }
+        if (!tt_file_read_host(h, chunk.get(), want, &rd, nullptr)) { out = tt::TryBuf(); return false; }
         if (rd == 0) break;
         if (!out.append(chunk.get(), rd)) { out = tt::TryBuf(); return false; }
     }
@@ -444,19 +443,17 @@ bool write_all_win_handle(HANDLE h, const uint8_t *data, size_t len)
 {
     if (!h || h == (HANDLE)(intptr_t)-1) return false;
     typedef DWORD (WINAPI *sfp_t)(HANDLE, LONG, LONG *, DWORD);
-    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *eof_t)(HANDLE);
     auto pSeek = lookup_api<sfp_t>("kernel32", "SetFilePointer");
-    auto pWrite = lookup_api<wf_t>("kernel32", "WriteFile");
     auto pEof = lookup_api<eof_t>("kernel32", "SetEndOfFile");
-    if (!pSeek || !pWrite) return false;
+    if (!pSeek) return false;
     LONG hi = 0;
     pSeek(h, 0, &hi, 0 /* FILE_BEGIN */);
     size_t pos = 0;
     while (pos < len) {
         DWORD chunk = (DWORD)std::min<size_t>(len - pos, 1024u * 1024u);
         DWORD wr = 0;
-        if (!pWrite(h, data + pos, chunk, &wr, nullptr) || wr != chunk) return false;
+        if (!tt_file_write_host(h, data + pos, chunk, &wr, nullptr) || wr != chunk) return false;
         pos += wr;
     }
     if (pEof) pEof(h);
@@ -4542,7 +4539,6 @@ static bool mstask_write_job_file(const u16str &path)
     auto pMkdir = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
     auto pCf = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(
         "kernel32", "CreateFileW");
-    auto pWf = lookup_api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
     auto pCh = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     if (!pCf || !pCh || path.empty()) return false;
     if (pMkdir) {
@@ -4555,7 +4551,7 @@ static bool mstask_write_job_file(const u16str &path)
     if (h == (HANDLE)(intptr_t)-1) return false;
     static const BYTE kJobHdr[4] = { 0x01, 0x05, 0x01, 0x00 };
     DWORD wr = 0;
-    if (pWf) pWf(h, kJobHdr, sizeof(kJobHdr), &wr, nullptr);
+    tt_file_write_host(h, kJobHdr, sizeof(kJobHdr), &wr, nullptr);
     pCh(h);
     return true;
 }
@@ -6723,12 +6719,10 @@ static WINAPI BOOL tt_GetFilePatchSignatureByHandle(HANDLE h, ULONG flags, void 
     }
     typedef BOOL (WINAPI *gfs_t)(HANDLE, int64_t *);
     typedef BOOL (WINAPI *sfpe_t)(HANDLE, int64_t, int64_t *, DWORD);
-    typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
     auto pSize = lookup_api<gfs_t>("kernel32", "GetFileSizeEx");
     auto pSeek = lookup_api<sfpe_t>("kernel32", "SetFilePointerEx");
-    auto pRead = lookup_api<rf_t>("kernel32", "ReadFile");
     int64_t fsz = 0, orig_pos = 0;
-    if (!pSize || !pSeek || !pRead || !pSize(h, &fsz) || fsz < 0 || !pSeek(h, 0, &orig_pos, 1 /* FILE_CURRENT */)) {
+    if (!pSize || !pSeek || !pSize(h, &fsz) || fsz < 0 || !pSeek(h, 0, &orig_pos, 1 /* FILE_CURRENT */)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
@@ -6756,7 +6750,7 @@ static WINAPI BOOL tt_GetFilePatchSignatureByHandle(HANDLE h, ULONG flags, void 
             while (done < n) {
                 DWORD want = (DWORD)std::min<size_t>(n - done, 65536u);
                 DWORD rd = 0;
-                if (!pRead(h, p + done, want, &rd, nullptr) || rd == 0) return false;
+                if (!tt_file_read_host(h, p + done, want, &rd, nullptr) || rd == 0) return false;
                 done += rd;
                 cur_pos += (int64_t)rd;
             }

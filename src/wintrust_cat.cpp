@@ -15,6 +15,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/handle_rights.h"
+#include "util/host_io.h"
 #include "util/k32_alloc.h"
 #include "util/keep_errno.h"
 #include "util/pe_view.h"
@@ -4143,13 +4144,11 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
 
     typedef HANDLE (WINAPI *create_file_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *get_size_ex_t)(HANDLE, int64_t *);
-    typedef BOOL (WINAPI *read_file_t)(HANDLE, void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *close_handle_t)(HANDLE);
     auto fn_create = (create_file_t)tt_builtin_lookup("kernel32", "CreateFileW");
     auto fn_size = (get_size_ex_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto fn_read = (read_file_t)tt_builtin_lookup("kernel32", "ReadFile");
     auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!fn_create || !fn_size || !fn_read || !fn_close) {
+    if (!fn_create || !fn_size || !fn_close) {
         tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
         return nullptr;
     }
@@ -4237,7 +4236,7 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
         while (remaining > 0) {
             DWORD chunk = (DWORD)std::min<size_t>(remaining, kCdfChunkSize);
             DWORD got = 0;
-            if (!fn_read(hf, st->chunk_buf.get(), chunk, &got, nullptr)) {
+            if (!tt_file_read_host(hf, st->chunk_buf.get(), chunk, &got, nullptr)) {
                 drop_st();
                 tt_set_last_error(ERROR_INVALID_DATA);
                 return nullptr;
@@ -7174,12 +7173,10 @@ static WINAPI DWORD tt_ComputeFirstPageHash(const WCHAR *alg_id, const WCHAR *fi
         return 0;
 
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     auto pCreateFileW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto pReadFile = (rf_t)tt_builtin_lookup("kernel32", "ReadFile");
     auto pCloseHandle = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!pCreateFileW || !pReadFile || !pCloseHandle) {
+    if (!pCreateFileW || !pCloseHandle) {
         tt_set_last_error(ERROR_NOT_SUPPORTED_);
         return 0;
     }
@@ -7192,7 +7189,7 @@ static WINAPI DWORD tt_ComputeFirstPageHash(const WCHAR *alg_id, const WCHAR *fi
     /* Heap-allocated 4 KiB page buffer keeps guest stack frame small (< 4 KiB). */
     std::vector<BYTE> page(4096u, 0);
     DWORD got = 0;
-    BOOL rok = pReadFile(hf, page.data(), 4096u, &got, nullptr);
+    BOOL rok = tt_file_read_host(hf, page.data(), 4096u, &got, nullptr);
     pCloseHandle(hf);
     if (!rok) return 0;
 

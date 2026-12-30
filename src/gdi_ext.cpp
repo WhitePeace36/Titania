@@ -15,6 +15,7 @@
 #include "util/close_error.h"
 #include "util/code_ptr.h"
 #include "util/guest_probe.h"
+#include "util/host_io.h"
 #include "util/lru_map.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -491,19 +492,17 @@ static WINAPI BOOL tt_CreateScalableFontResourceW(DWORD fdwHidden, LPCWSTR lpszF
         return FALSE;
     }
     typedef HANDLE (WINAPI *cf_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    static void *s1, *s2, *s3;
+    static void *s1, *s3;
     auto pCf = g_fn<cf_t>(&s1, "kernel32", "CreateFileW");
-    auto pWf = g_fn<wf_t>(&s2, "kernel32", "WriteFile");
     auto pCh = g_fn<ch_t>(&s3, "kernel32", "CloseHandle");
-    if (!pCf || !pWf || !pCh) return FALSE;
+    if (!pCf || !pCh) return FALSE;
     HANDLE h = pCf((LPCWSTR)res_str.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 1 /* CREATE_NEW */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (h == (HANDLE)(intptr_t)-1) return FALSE;
     /* Minimal MZ/FOT header referencing font file path */
     uint8_t hdr[64] = { 'M', 'Z', (uint8_t)(fdwHidden ? 1 : 0), 0, 'F', 'O', 'T', 0 };
     DWORD written = 0;
-    const bool ok = pWf(h, hdr, sizeof hdr, &written, nullptr) && pWf(h, src_u8.c_str(), (DWORD)strlen(src_u8.c_str()) + 1, &written, nullptr);
+    const bool ok = tt_file_write_host(h, hdr, sizeof hdr, &written, nullptr) && tt_file_write_host(h, src_u8.c_str(), (DWORD)strlen(src_u8.c_str()) + 1, &written, nullptr);
     const DWORD e = ok ? tt_handle_close_error(h) : tt_get_last_error();
     pCh(h);
     if (e) tt_set_last_error(e);

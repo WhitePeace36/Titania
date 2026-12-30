@@ -23,6 +23,7 @@
 #include "util/unwind_undo.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
+#include "util/host_io.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
@@ -1538,11 +1539,10 @@ HGDIOBJ close_recording(HDC h, bool emf)
     HANDLE ro_fh = (HANDLE)(intptr_t)-1;
     if (!m->file.empty()) {
         auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-        auto wf = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
         auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
         if (m->fh != (HANDLE)(intptr_t)-1 && m->fh != nullptr) {
             DWORD written = 0;
-            ok = wf(m->fh, d.data(), (DWORD)d.size(), &written, nullptr) && written == d.size() && !tt_handle_close_error(m->fh);
+            ok = tt_file_write_host(m->fh, d.data(), (DWORD)d.size(), &written, nullptr) && written == d.size() && !tt_handle_close_error(m->fh);
             ch(m->fh);
             m->fh = (HANDLE)(intptr_t)-1;
         } else {

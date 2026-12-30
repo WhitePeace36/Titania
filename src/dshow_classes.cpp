@@ -22,6 +22,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
+#include "util/host_io.h"
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/peek_len.h"
@@ -41,6 +42,7 @@ static bool ds_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, le
 #include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/mpeg_audio.h"
+#include "util/oleaut_decl.h"
 #include "util/reg_list.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -515,7 +517,7 @@ static WCHAR *co_dup_u16(const std::u16string &s)
 
 static BSTR alloc_bstr_u16(const std::u16string &s)
 {
-    return tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+    return tt_alloc_bstr(s);
 }
 
 static bool u16_ieq(const std::u16string &a, const char16_t *b) { return b && tt_u16_ieq(a, b); }
@@ -13750,9 +13752,8 @@ public:
                     typedef BOOL (WINAPI *sfp_t)(HANDLE, LONGLONG, LONGLONG *, DWORD);
                     if (auto sfp = (sfp_t)tt_builtin_lookup("kernel32", "SetFilePointerEx")) sfp(hfile_, start, nullptr, 0 /* FILE_BEGIN */);
                 }
-                typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
                 DWORD wr = 0;
-                if (auto wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile")) wf(hfile_, gbuf, to_write, &wr, nullptr);
+                tt_file_write_host(hfile_, gbuf, to_write, &wr, nullptr);
             }
         }
         if (gbuf) {
@@ -15138,18 +15139,14 @@ public:
         if (!safe_read_wstr(lpwstrOld, 4096, &a) || !safe_read_wstr(lpwstrNew, 4096, &b)) return E_POINTER;
         if (pCallback && !tt_probe_com_iface(pCallback, 4, true)) return E_POINTER;
         typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-        typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
-        typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
         typedef BOOL (WINAPI *gfs_t)(HANDLE, LONGLONG *);
         typedef BOOL (WINAPI *ch_t)(HANDLE);
         typedef DWORD (WINAPI *gle_t)(void);
         auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
-        auto rf = (rf_t)tt_builtin_lookup("kernel32", "ReadFile");
-        auto wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile");
         auto gfs = (gfs_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
         auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
         auto gle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
-        if (!cf || !rf || !wf || !ch) return E_FAIL;
+        if (!cf || !ch) return E_FAIL;
         HANDLE hsrc = cf((const WCHAR *)a.c_str(), 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */, nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
         if (hsrc == INVALID_HANDLE_VALUE) {
             DWORD err = gle ? gle() : 2u;
@@ -15177,10 +15174,10 @@ public:
         HRESULT hr = S_OK;
         for (;;) {
             DWORD rd = 0;
-            if (!rf(hsrc, buf, sizeof(buf), &rd, nullptr)) { hr = E_FAIL; break; }
+            if (!tt_file_read_host(hsrc, buf, sizeof(buf), &rd, nullptr)) { hr = E_FAIL; break; }
             if (rd == 0) break;
             DWORD wr = 0;
-            if (!wf(hdst, buf, rd, &wr, nullptr) || wr != rd) { hr = E_FAIL; break; }
+            if (!tt_file_write_host(hdst, buf, rd, &wr, nullptr) || wr != rd) { hr = E_FAIL; break; }
             copied += wr;
             if (cb && total > 0) {
                 int pct = (int)((copied * 100LL) / total);
@@ -16489,19 +16486,17 @@ struct IServiceProvider_ds : tt::IUnknown {
 static bool asf_read_file_head(const std::u16string &path, std::vector<BYTE> &buf, size_t max_bytes)
 {
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     auto fn_cfw = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto fn_rf = (rf_t)tt_builtin_lookup("kernel32", "ReadFile");
     auto fn_ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!fn_cfw || !fn_rf || !fn_ch) return false;
+    if (!fn_cfw || !fn_ch) return false;
     std::vector<WCHAR> w(path.size() + 1, 0);
     for (size_t i = 0; i < path.size(); ++i) w[i] = (WCHAR)path[i];
     HANDLE h = fn_cfw(w.data(), 0x80000000u /* GENERIC_READ */, 7 /* FILE_SHARE_ALL */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(intptr_t)-1 || !h) return false;
     buf.assign(max_bytes, 0);
     DWORD got = 0;
-    BOOL ok = fn_rf(h, buf.data(), (DWORD)max_bytes, &got, nullptr);
+    BOOL ok = tt_file_read_host(h, buf.data(), (DWORD)max_bytes, &got, nullptr);
     fn_ch(h);
     if (!ok || got == 0) { buf.clear(); return false; }
     buf.resize(got);
@@ -17864,7 +17859,7 @@ HRESULT WINAPI AMTimelineGroupTearOff::GetGroupName(BSTR *name)
     pthread_mutex_lock(&owner_->lock_);
     std::u16string s = owner_->group_name_;
     pthread_mutex_unlock(&owner_->lock_);
-    *name = tt_SysAllocStringLen((const WCHAR *)s.c_str(), (UINT)s.size());
+    *name = tt_alloc_bstr(s);
     return *name ? S_OK : E_OUTOFMEMORY;
 }
 HRESULT WINAPI AMTimelineGroupTearOff::SetPreviewMode(BOOL preview)
@@ -18609,12 +18604,10 @@ public:
         uint64_t dib_sz = sizeof(BITMAPINFOHEADER_) + img_sz;
         if (dib_sz > (uint64_t)INT32_MAX) return E_OUTOFMEMORY;
         typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-        typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
         typedef BOOL (WINAPI *ch_t)(HANDLE);
         auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
-        auto wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile");
         auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-        if (!cf || !wf || !ch) return E_FAIL;
+        if (!cf || !ch) return E_FAIL;
         HANDLE h = cf((const WCHAR *)path.c_str(), 0x40000000u, 0, nullptr, 2u /* CREATE_ALWAYS */, 0x80u, nullptr);
         if (h == INVALID_HANDLE_VALUE) return E_FAIL;
         struct __attribute__((packed)) BmpFileHdr { WORD bfType; DWORD bfSize; WORD bfRes1, bfRes2; DWORD bfOffBits; } bfh{};
@@ -18629,14 +18622,14 @@ public:
         bih.biBitCount = 24;
         bih.biSizeImage = (DWORD)img_sz;
         DWORD wr = 0;
-        BOOL ok = wf(h, &bfh, sizeof(bfh), &wr, nullptr) && wr == sizeof(bfh) &&
-                  wf(h, &bih, sizeof(bih), &wr, nullptr) && wr == sizeof(bih);
+        BOOL ok = tt_file_write_host(h, &bfh, sizeof(bfh), &wr, nullptr) && wr == sizeof(bfh) &&
+                  tt_file_write_host(h, &bih, sizeof(bih), &wr, nullptr) && wr == sizeof(bih);
         BYTE zeros[2048] = {};
         uint64_t rem = img_sz;
         while (ok && rem > 0) {
             DWORD chunk = rem > sizeof(zeros) ? (DWORD)sizeof(zeros) : (DWORD)rem;
             wr = 0;
-            ok = wf(h, zeros, chunk, &wr, nullptr) && wr == chunk;
+            ok = tt_file_write_host(h, zeros, chunk, &wr, nullptr) && wr == chunk;
             rem -= chunk;
         }
         ch(h);
@@ -19013,13 +19006,11 @@ static double wmp_probe_mp3_duration(const std::u16string &url)
     if (url.empty()) return 0.0;
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *gfs_t)(HANDLE, int64_t *);
-    typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     auto fn_cfw = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
     auto fn_gfs = (gfs_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto fn_rf  = (rf_t)tt_builtin_lookup("kernel32", "ReadFile");
     auto fn_ch  = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!fn_cfw || !fn_gfs || !fn_rf || !fn_ch) return 0.0;
+    if (!fn_cfw || !fn_gfs || !fn_ch) return 0.0;
     HANDLE h = fn_cfw((const WCHAR *)url.c_str(), 0x80000000u /* GENERIC_READ */, 7 /* SHARE_ALL */,
                       nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (h == (HANDLE)(uintptr_t)-1 || !h) return 0.0;
@@ -19028,7 +19019,7 @@ static double wmp_probe_mp3_duration(const std::u16string &url)
     if (!hbuf.p) { fn_ch(h); return 0.0; }
     uint8_t *buf = hbuf.p;
     DWORD got = 0;
-    bool ok = fn_gfs(h, &fsz) && fsz > 0 && fn_rf(h, buf, 8192, &got, nullptr) && got >= 4;
+    bool ok = fn_gfs(h, &fsz) && fsz > 0 && tt_file_read_host(h, buf, 8192, &got, nullptr) && got >= 4;
     fn_ch(h);
     if (!ok) return 0.0;
     size_t off = 0;

@@ -26,6 +26,7 @@
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/host_io.h"
 #include "util/keep_errno.h"
 #include "util/try_alloc.h"
 #include "util/guid.h"
@@ -1790,11 +1791,10 @@ public:
             api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
             return E_OUTOFMEMORY;
         }
-        auto rd = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
         uint64_t got_tot = 0;
         while (got_tot < (uint64_t)sz) {
             DWORD chunk = 0;
-            if (!rd(h, buf + got_tot, (DWORD)((uint64_t)sz - got_tot), &chunk, nullptr)) {
+            if (!tt_file_read_host(h, buf + got_tot, (DWORD)((uint64_t)sz - got_tot), &chunk, nullptr)) {
                 HRESULT hr = last_error_hr();
                 api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
                 tt_CoTaskMemFree(buf);
@@ -2241,7 +2241,6 @@ static HANDLE open_temp(JobData &job, FileData &f, const std::u16string &local, 
 
 static TransferError copy_body(Transfer &t, FileData &f, HANDLE file, void *request, uint64_t length, uint64_t *done, uint64_t max_file_bytes)
 {
-    auto write = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
     std::vector<BYTE> buf(65536);
     while (length) {
         if (max_file_bytes != UINT64_MAX && *done > max_file_bytes)
@@ -2251,7 +2250,7 @@ static TransferError copy_body(Transfer &t, FileData &f, HANDLE file, void *requ
         if (!n) return length == BG_SIZE_UNKNOWN_ ? TransferError{} : remote_error((HRESULT)0x80072EFE /* ERROR_WINHTTP_CONNECTION_ERROR */, true);
         if (max_file_bytes != UINT64_MAX && (uint64_t)n > max_file_bytes - *done)
             return remote_error(BG_E_MAX_DOWNLOAD_SIZE_LIMIT_REACHED_);
-        if (!write(file, buf.data(), n, &put, nullptr)) return local_error();
+        if (!tt_file_write_host(file, buf.data(), n, &put, nullptr)) return local_error();
         if (put != n) return { (HRESULT)0x80070070 /* ERROR_DISK_FULL */, BG_ERROR_CONTEXT_LOCAL_FILE_, false };
         if (length != BG_SIZE_UNKNOWN_) length -= n;
         *done += n;
@@ -2483,7 +2482,6 @@ static TransferError receive_upload_reply(Transfer &t, const std::u16string &bas
         }
         ~Closer() { close_now(); }
     } closer{ rf };
-    auto write = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
 
     auto copy_reply_from = [&](void *req, uint64_t expected) -> TransferError {
         {
@@ -2502,7 +2500,7 @@ static TransferError receive_upload_reply(Transfer &t, const std::u16string &bas
                     return remote_error((HRESULT)0x80072EFE, true);
                 break;
             }
-            if (!write(rf, buf.data(), n, &put, nullptr)) return local_error();
+            if (!tt_file_write_host(rf, buf.data(), n, &put, nullptr)) return local_error();
             if (put != n) return { (HRESULT)0x80070070, BG_ERROR_CONTEXT_LOCAL_FILE_, false };
             got_tot += n;
             tt::ScopedLock l(t.job.mu);
@@ -2566,7 +2564,6 @@ static TransferError transfer_upload(Transfer &t, FileData &f, const std::u16str
 {
     auto create = api<HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
     auto seek = api<BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD)>("kernel32", "SetFilePointerEx");
-    auto rd = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
     HANDLE src = create((LPCWSTR)local.c_str(), 0x80000000u /* GENERIC_READ */, 5 /* FILE_SHARE_READ | DELETE */,
                         nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (src == INVALID_HANDLE_VALUE) return local_error();
@@ -2616,7 +2613,7 @@ static TransferError transfer_upload(Transfer &t, FileData &f, const std::u16str
         if (!seek(src, (LONGLONG)sent, nullptr, 0 /* FILE_BEGIN */)) return local_error();
         DWORD want = (DWORD)std::min<uint64_t>(total - sent, buf.size());
         DWORD got = 0;
-        if (!rd(src, buf.data(), want, &got, nullptr) || !got) return local_error();
+        if (!tt_file_read_host(src, buf.data(), want, &got, nullptr) || !got) return local_error();
         std::u16string hdrs = u"BITS-Packet-Type: Fragment\r\n"
                               u"BITS-Session-Id: " + sid + u"\r\n"
                               u"Content-Range: bytes " + tt_utf8_to_u16(std::to_string(sent)) + u"-" +

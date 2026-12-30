@@ -34,6 +34,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
+#include "util/host_io.h"
 #include "util/io_threads.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/unwind_lock.h"
@@ -2233,7 +2234,6 @@ bool read_file(const WCHAR *name, tt::TryBuf &out)
     bool ok = api<BOOL (WINAPI *)(HANDLE, int64_t *)>("kernel32", "GetFileSizeEx")(h, &fsz) &&
               fsz >= 0 && (uint64_t)fsz <= 0xFFFFFFFFull;
     if (ok && fsz > 0) {
-        auto rf = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
         constexpr DWORD kChunk = 65536;
         BYTE *chunk = (BYTE *)malloc(kChunk);
         if (!chunk) {
@@ -2243,7 +2243,7 @@ bool read_file(const WCHAR *name, tt::TryBuf &out)
             while (rem > 0) {
                 DWORD want = rem > kChunk ? kChunk : (DWORD)rem;
                 DWORD got = 0;
-                if (!rf(h, chunk, want, &got, nullptr) || got == 0 || !out.append(chunk, got)) {
+                if (!tt_file_read_host(h, chunk, want, &got, nullptr) || got == 0 || !out.append(chunk, got)) {
                     ok = false;
                     break;
                 }

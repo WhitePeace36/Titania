@@ -26,6 +26,7 @@
 #include "util/close_error.h"
 #include "util/flock_ns.h"
 #include "util/host_clock.h"
+#include "util/host_io.h"
 #include "util/keep_errno.h"
 #include "util/reg_internal.h"
 #include "util/reg_list.h"
@@ -861,10 +862,9 @@ static WINAPI BOOL tt_GetOldestEventLogRecord(HANDLE h, DWORD *oldest) { return 
 static BOOL write_backup_file(const LogFile &f, const char16_t *backup)
 {
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto cf = lookup<cf_t>("kernel32", "CreateFileW"); auto wf = lookup<wf_t>("kernel32", "WriteFile"); auto ch = lookup<ch_t>("kernel32", "CloseHandle");
-    if (!cf || !wf || !ch) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+    auto cf = lookup<cf_t>("kernel32", "CreateFileW"); auto ch = lookup<ch_t>("kernel32", "CloseHandle");
+    if (!cf || !ch) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
     HANDLE b = cf((const WCHAR *)backup, 0x40000000 /* GENERIC_WRITE */, 0, NULL, 1 /* CREATE_NEW */, 0x80, NULL);
     if (b == (HANDLE)(intptr_t)-1) { if (tt_get_last_error() == ERROR_FILE_EXISTS_) tt_set_last_error(ERROR_ALREADY_EXISTS_); return FALSE; }
     ELFHDR bh = f.h;
@@ -872,14 +872,14 @@ static BOOL write_backup_file(const LogFile &f, const char16_t *backup)
     bh.StartOffset = 48; bh.EndOffset = 48 + live;
     ELFEOF be = eof_of(bh);
     DWORD w = 0;
-    bool ok = wf(b, &bh, sizeof bh, &w, NULL) && w == sizeof bh;
+    bool ok = tt_file_write_host(b, &bh, sizeof bh, &w, NULL) && w == sizeof bh;
     std::vector<uint8_t> buf(1 << 20);
     for (DWORD d = 0; ok && d < live;) {
         DWORD k = live - d < buf.size() ? live - d : (DWORD)buf.size();
-        ok = pread_all(f.fd, buf.data(), k, f.h.StartOffset + d) && wf(b, buf.data(), k, &w, NULL) && w == k;
+        ok = pread_all(f.fd, buf.data(), k, f.h.StartOffset + d) && tt_file_write_host(b, buf.data(), k, &w, NULL) && w == k;
         d += k;
     }
-    ok = ok && wf(b, &be, sizeof be, &w, NULL) && w == sizeof be;
+    ok = ok && tt_file_write_host(b, &be, sizeof be, &w, NULL) && w == sizeof be;
     DWORD e = tt_get_last_error();
     ch(b);
     if (!ok) {   /* no half backup, which would also make the next try fail with ERROR_ALREADY_EXISTS */

@@ -3784,6 +3784,7 @@ struct CbRescueNode {
     tt_http_worker *w = nullptr;
     CbRescueNode *next = nullptr;
 };
+struct CbWorkerState;
 struct CbPool {
     static constexpr int MAX_IDLE = 16;
     static constexpr int IDLE_SEC = 30;
@@ -3792,6 +3793,7 @@ struct CbPool {
     std::deque<tt_http_worker *> q;
     CbRescueNode *rescue_head = nullptr;
     CbRescueNode *retired_nodes = nullptr;
+    CbWorkerState *retired_states = nullptr;
     bool need_respawn = false;
     int idle = 0, claimed = 0, total = 0;
 };
@@ -3818,13 +3820,26 @@ static void cb_clear_stranded_worker(tt_http_worker *w)
     pthread_cond_broadcast(&w->cv);
 }
 
+struct CbWorkerState {
+    tt_http_worker *active_w = nullptr;
+    CbRescueNode *rnode = nullptr;
+    CbWorkerState *next_retired = nullptr;
+    bool in_wait = false;
+};
+
 static void cb_drain_rescued(void)
 {
     CbPool &p = cb_pool();
     if (__builtin_expect(!__atomic_load_n(&p.rescue_head, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&p.retired_nodes, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&p.retired_states, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&p.need_respawn, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_cb_rescue_hook);
+        return;
+    }
     CbRescueNode *rescued = nullptr, *retired = nullptr;
+    CbWorkerState *retired_st = nullptr;
     bool respawn = false;
     {
         tt::ScopedLock lk(p.mu);
@@ -3832,6 +3847,8 @@ static void cb_drain_rescued(void)
         __atomic_store_n(&p.rescue_head, (CbRescueNode *)nullptr, __ATOMIC_RELAXED);
         retired = p.retired_nodes;
         __atomic_store_n(&p.retired_nodes, (CbRescueNode *)nullptr, __ATOMIC_RELAXED);
+        retired_st = p.retired_states;
+        __atomic_store_n(&p.retired_states, (CbWorkerState *)nullptr, __ATOMIC_RELAXED);
         respawn = p.need_respawn;
         __atomic_store_n(&p.need_respawn, false, __ATOMIC_RELAXED);
     }
@@ -3839,6 +3856,11 @@ static void cb_drain_rescued(void)
         CbRescueNode *nx = retired->next;
         delete retired;
         retired = nx;
+    }
+    while (retired_st) {
+        CbWorkerState *nx = retired_st->next_retired;
+        delete retired_st;
+        retired_st = nx;
     }
     if (tt_process_is_terminating()) {
         while (rescued) {
@@ -3886,12 +3908,6 @@ static void cb_drain_rescued(void)
     }
 }
 
-struct CbWorkerState {
-    tt_http_worker *active_w = nullptr;
-    CbRescueNode *rnode = nullptr;
-    bool in_wait = false;
-};
-
 static void cb_worker_job_undo(void *arg)
 {
     auto *st = static_cast<CbWorkerState *>(arg);
@@ -3935,7 +3951,6 @@ static void cb_worker_pool_undo(void *arg)
     CbPool &p = cb_pool();
     CbRescueNode *rn = st->rnode;
     st->rnode = nullptr;
-    bool defer_del = (tt_unwind_ending || tt_nosuspend != 0);
     {
         tt::PlainLock lk(p.mu);
         if (st->in_wait) {
@@ -3945,17 +3960,16 @@ static void cb_worker_pool_undo(void *arg)
         if (p.total > 0) p.total--;
         if (p.total == 0 && (!p.q.empty() || p.rescue_head)) {
             __atomic_store_n(&p.need_respawn, true, __ATOMIC_RELEASE);
-            tt_retire_drain_mark(&g_cb_rescue_hook);
         }
-        if (rn && defer_del) {
+        if (rn) {
             rn->w = nullptr;
             rn->next = p.retired_nodes;
             __atomic_store_n(&p.retired_nodes, rn, __ATOMIC_RELEASE);
-            tt_retire_drain_mark(&g_cb_rescue_hook);
-            rn = nullptr;
         }
+        st->next_retired = p.retired_states;
+        __atomic_store_n(&p.retired_states, st, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_cb_rescue_hook);
     }
-    if (rn) delete rn;
 }
 
 static void cb_inline_job_undo(void *arg)
@@ -3965,25 +3979,34 @@ static void cb_inline_job_undo(void *arg)
     cb_worker_job_undo(st);
     CbRescueNode *rn = st->rnode;
     st->rnode = nullptr;
-    if (!rn) return;
-    if (tt_unwind_ending || tt_nosuspend != 0) {
-        CbPool &p = cb_pool();
-        tt::PlainLock lk(p.mu);
+    CbPool &p = cb_pool();
+    tt::PlainLock lk(p.mu);
+    if (rn) {
         rn->w = nullptr;
         rn->next = p.retired_nodes;
         __atomic_store_n(&p.retired_nodes, rn, __ATOMIC_RELEASE);
-        tt_retire_drain_mark(&g_cb_rescue_hook);
-    } else {
-        delete rn;
     }
+    st->next_retired = p.retired_states;
+    __atomic_store_n(&p.retired_states, st, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_cb_rescue_hook);
 }
 
 static WINAPI DWORD cb_worker_main(void *)
 {
     CbPool &p = cb_pool();
-    CbWorkerState st;
-    st.rnode = new (std::nothrow) CbRescueNode;
-    tt::UnwindUndo pool_undo(&st, cb_worker_pool_undo, true);
+    auto *st = new (std::nothrow) CbWorkerState;
+    if (!st) {
+        std::deque<tt_http_worker *> stranded;
+        {
+            tt::ScopedLock lk(p.mu);
+            if (p.total > 0) p.total--;
+            if (p.total == 0) stranded.swap(p.q);
+        }
+        for (tt_http_worker *w : stranded) cb_clear_stranded_worker(w);
+        return 0;
+    }
+    st->rnode = new (std::nothrow) CbRescueNode;
+    tt::UnwindUndo pool_undo(st, cb_worker_pool_undo, true);
     tt::UnwindUndo job_undo(nullptr, cb_worker_job_undo, true);
     for (;;) {
         tt_http_worker *w = nullptr;
@@ -3998,7 +4021,8 @@ static WINAPI DWORD cb_worker_main(void *)
                     lk.unlock();
                     job_undo.end();
                     pool_undo.end();
-                    delete st.rnode;
+                    delete st->rnode;
+                    delete st;
                     return 0;
                 }
                 if (deadline_ns < 0) {
@@ -4006,9 +4030,9 @@ static WINAPI DWORD cb_worker_main(void *)
                     deadline_ns = (t.sec + CbPool::IDLE_SEC) * 1000000000LL + t.nsec;
                 }
                 p.idle++;
-                st.in_wait = true;
+                st->in_wait = true;
                 bool waited = tt_cond_wait_look(&p.cv, &p.mu, deadline_ns);
-                st.in_wait = false;
+                st->in_wait = false;
                 if (p.claimed > 0) p.claimed--; else p.idle--;
                 if (!waited && p.q.empty() && !p.rescue_head) {
                     p.total--;
@@ -4016,7 +4040,8 @@ static WINAPI DWORD cb_worker_main(void *)
                     lk.unlock();
                     job_undo.end();
                     pool_undo.end();
-                    delete st.rnode;
+                    delete st->rnode;
+                    delete st;
                     return 0;
                 }
             }
@@ -4028,7 +4053,7 @@ static WINAPI DWORD cb_worker_main(void *)
                 w = p.q.front();
                 p.q.pop_front();
             }
-            st.active_w = w;
+            st->active_w = w;
         }
         delete used_rn;
 
@@ -4041,7 +4066,7 @@ static WINAPI DWORD cb_worker_main(void *)
                 if (w->q.empty()) {
                     if (w->quit) last = std::move(w->on_exit);
                     w->running = false;
-                    st.active_w = nullptr;
+                    st->active_w = nullptr;
                     pthread_cond_broadcast(&w->cv);
                     done_worker = true;
                 } else {
@@ -4049,7 +4074,7 @@ static WINAPI DWORD cb_worker_main(void *)
                     w->q.pop_front();
                     w->active = true;
                     w->active_tid = pthread_self();
-                    job_undo.held(&st);
+                    job_undo.held(st);
                 }
             }
             if (done_worker) {
@@ -4116,7 +4141,7 @@ int tt_http_worker::try_enter_inline()
 }
 void tt_http_worker::leave_inline()
 {
-    CbWorkerState ist;
+    CbWorkerState *ist = nullptr;
     tt::UnwindUndo job_undo(nullptr, cb_inline_job_undo, true);
     for (;;) {
         bool has_jobs = false;
@@ -4134,18 +4159,24 @@ void tt_http_worker::leave_inline()
         }
         if (!has_jobs) {
             job_undo.end();
-            delete ist.rnode;
+            if (ist) { delete ist->rnode; delete ist; }
             if (last) last();   /* may free the worker */
             return;
         }
         /* Keep running=true so no other thread races into the strand; schedule worker pool. */
         if (schedule_worker(this)) {
             job_undo.end();
-            delete ist.rnode;
+            if (ist) { delete ist->rnode; delete ist; }
             return;
         }
         /* Thread creation failed with 0 pool threads alive: drain queued jobs here so strand never stalls. */
-        if (!ist.rnode) ist.rnode = new (std::nothrow) CbRescueNode;
+        if (!ist) {
+            ist = new (std::nothrow) CbWorkerState;
+            if (ist) {
+                ist->rnode = new (std::nothrow) CbRescueNode;
+                job_undo.held(ist);
+            }
+        }
         std::function<void()> f;
         {
             tt::ScopedLock lk(mu);
@@ -4154,8 +4185,7 @@ void tt_http_worker::leave_inline()
                 q.pop_front();
                 active = true;
                 active_tid = pthread_self();
-                ist.active_w = this;
-                job_undo.held(&ist);
+                if (ist) ist->active_w = this;
             }
         }
         if (!f) continue;
@@ -4164,8 +4194,7 @@ void tt_http_worker::leave_inline()
         {
             tt::ScopedLock lk(mu);
             active = false;
-            ist.active_w = nullptr;
-            job_undo.held(nullptr);
+            if (ist) ist->active_w = nullptr;
         }
     }
 }
