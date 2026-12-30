@@ -75,7 +75,7 @@ case $mode in
             NR == 3 { ok += $1 >= 3 && $1 <= $2 && $3 == 0 } END { exit !(NR == 3 && ok == 3) }' || { echo "FAIL: not the memory, the block and the looks: $made"; exit 1; } ;;
     usual) one=$(printf '%s\n' "$out" | grep -A1 '\] usual frame: [2-9][0-9]\.[0-9] ms, usually [2-9][0-9]\.[0-9] ms (Vulkan, window 0x[0-9a-f]*): .*; this thread: ')
         printf '%s\n' "$one" | grep -q '\]   in that frame: thread [0-9]* "[^"]*" without a long wait; on the CPU in the last [1-9][0-9.]* ms: .*; calls: 5 exceptions$' || { echo "FAIL: no lines for a usual frame"; exit 1; }
-        printf '%s\n' "$out" | grep -q '\]   [0-9]* "[^"]*" from [0-9]\.[0-9] to [0-9.]* ms into the usual frame of [0-9.]* ms ([0-9.]* ms on the CPU) was in: test_frame_trace_1440.exe [4-9][0-9] % (+0x' || { echo "FAIL: not where the thread was in a usual frame"; exit 1; } ;;
+        printf '%s\n' "$out" | grep -q '\]   [0-9]* "[^"]*" from [0-9]\.[0-9] to [0-9.]* ms into the usual frame of [0-9.]* ms ([0-9.]* ms on the CPU) was in: test_frame_trace_1440.exe \([4-9][0-9]\|100\) % (+0x' || { echo "FAIL: not where the thread was in a usual frame"; exit 1; } ;;
     naps) printf '%s\n' "$out" | grep '\]   in that frame: .*, woken by [0-9]* "Napper" without a long wait; on the CPU ' |
             sed -n 's/.* "Napper" [0-9.]* ms (asleep at \([0-9]*\) of \([0-9]*\) looks: [a-z_0-9.]* (system call [0-9]*), perhaps test_frame_trace_1440.exe+0x[0-9a-f]* \([0-9]*\) x.*/\1 \2 \3/p' |
             awk '{ ok = $1 >= 10 && $3 >= 10 && $1 <= $2 } END { exit !ok }' || { echo "FAIL: not the call that it slept in"; exit 1; } ;;
