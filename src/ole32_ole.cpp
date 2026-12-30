@@ -930,12 +930,14 @@ class StatEnum final : public tt::Com<StatEnum, IEnumSTATDATA_> {
     static void drop_staged(void *p)
     {
         auto *sv = static_cast<std::vector<STATDATA_> *>(p);
-        if (!sv) return;
+        if (!sv || tt_unwind_ending) return;
+        tt::UnwindUndo retry(sv, drop_staged, false);
         while (!sv->empty()) {
             IAdviseSink_ *sink = sv->back().pAdvSink;
             sv->pop_back();
             tt::com_release_safe(sink);
         }
+        retry.end();
         delete sv;
     }
 public:

@@ -22775,3 +22775,22 @@ src/uia_patterns.inc                  ^test_h46_p1_unw02_05_com_1440\b
 src/video_device_handles.cpp          ^test_h46_p1_unw02_05_com_1440\b
 src/wic_meta.cpp                      ^test_h46_p1_unw02_05_com_1440\b
 tests/test_h46_p1_unw02_05_com_1440.c ^test_h46_p1_unw02_05_com_1440\b
+
+# test_h46_p1_unw06_09_com_1440: Hunt 46 P1/P2 H46-UNW-06..09, 11
+src/ole32_ole.cpp                     ^test_h46_p1_unw06_09_com_1440\b
+src/shell32_pidl.cpp                  ^test_h46_p1_unw06_09_com_1440\b
+src/shell32_ui.cpp                    ^test_h46_p1_unw06_09_com_1440\b
+src/rtworkq.cpp                       ^test_h46_p1_unw06_09_com_1440\b
+src/avifil32.cpp                      ^test_h46_p1_unw06_09_com_1440\b
+src/mshtml_dom.cpp                    ^test_h46_p1_unw06_09_com_1440\b
+src/oleaut32_ext.cpp                  ^test_h46_p1_unw06_09_com_1440\b
+src/oleaut32_var.cpp                  ^test_h46_p1_unw06_09_com_1440\b
+src/shlwapi_com.cpp                   ^test_h46_p1_unw06_09_com_1440\b
+src/taskschd_engine.cpp               ^test_h46_p1_unw06_09_com_1440\b
+src/wmvcore.cpp                       ^test_h46_p1_unw06_09_com_1440\b
+src/dshow_base.cpp                    ^test_h46_p1_unw06_09_com_1440\b
+src/dshow_classes.cpp                 ^test_h46_p1_unw06_09_com_1440\b
+src/dshow_source.cpp                  ^test_h46_p1_unw06_09_com_1440\b
+src/msdmo.cpp                         ^test_h46_p1_unw06_09_com_1440\b
+src/quartz.cpp                        ^test_h46_p1_unw06_09_com_1440\b
+tests/test_h46_p1_unw06_09_com_1440.c ^test_h46_p1_unw06_09_com_1440\b

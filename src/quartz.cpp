@@ -31,6 +31,7 @@
 #include "util/call_refs.h"
 #include "util/disp_table.h"
 #include "util/unwind_lock.h"
+#include "util/plain_lock.h"
 #include "util/io_threads.h"
 #include "util/box_vec.h"
 #include "util/peek_len.h"
@@ -774,6 +775,24 @@ public:
     AsyncGate *async_gate_ = nullptr;     /* protected by lock_; lock order: lock_ -> gate->mu -> async_lock_ */
     unsigned run_gen_ = 0;           /* the run that counts: a start whose number is older has been cancelled */
     FILTER_STATE want_ = State_Stopped;   /* what the last Run, Pause or Stop asked for */
+    struct ChangeToken {
+        Graph *g = nullptr;
+        pthread_t tid{};
+        ChangeToken *next_retired = nullptr;
+        static inline ChangeToken *retired_head = nullptr;
+        static void drain_retired()
+        {
+            if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
+            ChangeToken *list = __atomic_exchange_n(&retired_head, (ChangeToken *)nullptr, __ATOMIC_ACQ_REL);
+            while (list) { ChangeToken *n = list->next_retired; delete list; list = n; }
+        }
+        void retire()
+        {
+            ChangeToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+            do { next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }
+    };
     struct Changer { pthread_t thread; enum Kind { Change, Start, Stop } kind; };
     std::vector<Changer> changers_;       /* the threads in start_filters() (Start), in stop() (Stop) and those with another Changing */
     unsigned late_stops_ = 0;             /* Stops of threads that are not in changers_ */
@@ -830,6 +849,7 @@ public:
     void drain_abandoned_boxes()
     {
         AsyncGate::drain_retired();
+        ChangeToken::drain_retired();
         std::vector<FilterBox *> drop;
         {
             tt::ScopedLock al(async_lock_);
@@ -2424,7 +2444,8 @@ public:
     }
     void set_state(FILTER_STATE s)
     {
-        settled_ = started_ = false;
+        __atomic_store_n(&settled_, false, __ATOMIC_RELEASE);
+        started_ = false;
         __atomic_store_n(&state_, s, __ATOMIC_RELEASE);
         if (s != State_Running) {
             tt::ScopedLock el(ev_lock_);
@@ -2464,7 +2485,7 @@ public:
         refs.undo(clk);
         tt::CallLock l(&lock_);
         pause_stream_ = std::max(t - st, told_);
-        settled_ = true;
+        __atomic_store_n(&settled_, true, __ATOMIC_RELEASE);
     }
     HRESULT pause()
     {
@@ -2480,7 +2501,7 @@ public:
             tt::CallLock l(&lock_);
             if (state_ == State_Paused) return S_OK;
             from_stopped = (state_ == State_Stopped);
-            if (!from_stopped && running_now() && clock_ && !settled_) {
+            if (!from_stopped && running_now() && clock_ && !__atomic_load_n(&settled_, __ATOMIC_ACQUIRE)) {
                 clk = clock_;
                 clk->pin();
                 st = start_;
@@ -2495,7 +2516,7 @@ public:
             BoxList fs{ snapshot_ordered_boxes() };
             for (auto *b : fs.v) {
                 HRESULT hr = b->f->Pause();
-                if (hr < 0) { stop_filters(); tt::CallLock l(&lock_); settled_ = false; return hr; }
+                if (hr < 0) { stop_filters(); tt::CallLock l(&lock_); __atomic_store_n(&settled_, false, __ATOMIC_RELEASE); return hr; }
                 if (hr == S_FALSE) ret = S_FALSE;
             }
         }
@@ -2550,7 +2571,7 @@ public:
      * graph's lock across both. The wait ends after a second, for a filter whose Run waits for this very thread:
      * start_filters() then stops that filter itself. For Stop, after cancel_run(); a Run from a message handled in the
      * wait is cancelled too. entry: then this thread is listed as stopping, with no moment in between and no second wait. */
-    void wait_starts(tt::CallEntry *entry = nullptr)
+    void wait_starts(ChangeToken *tok = nullptr)
     {
         const uint64_t deadline = tt_monotonic_100ns() + 10000000;
         tt::ScopedLock al(async_lock_);
@@ -2561,9 +2582,11 @@ public:
             if (!changing_elsewhere_locked() || tt_monotonic_100ns() >= deadline || tt_process_only_exiter()) break;
             tt::cond_wait_answering(&async_cond_, &async_lock_);
         }
-        if (!entry) return;
-        changers_.push_back({ pthread_self(), Changer::Stop });
-        entry->held(this);
+        if (!tok || !tt::try_vec_grow(changers_, changers_.size() + 1)) return;
+        pthread_t tid = pthread_self();
+        changers_.push_back({ tid, Changer::Stop });
+        tok->tid = tid;
+        tok->g = this;
     }
     /* called from a filter's Run (`start`) or from any change of state on this thread (async_lock_ held) */
     bool changing_here_locked(bool start = false)
@@ -2592,35 +2615,60 @@ public:
      * saw the state from before or in between, did nothing, and the graph ran on after it). */
     struct Changing {
         Graph *g;
-        tt::CallEntry entry;   /* listed and taken off under the lock: an ended thread stops where that is unlocked */
+        ChangeToken *tok;
+        tt::UnwindUndo entry;   /* at_end=true: PlainLock-only teardown using stored tid */
         __attribute__((always_inline)) explicit Changing(Graph *graph, bool on = true, bool stop = false)
-            : g(on ? graph : nullptr), entry(change_over) { if (stop) g->wait_starts(&entry); else if (g) g->change_begin(entry); }
-        ~Changing() { if (!g) return; tt::ScopedLock al(g->async_lock_); g->change_over_locked(); entry.pop(); }
+            : g(on ? graph : nullptr),
+              tok(g ? (ChangeToken::drain_retired(), new (std::nothrow) ChangeToken()) : nullptr),
+              entry(tok, change_over, /*at_end=*/true)
+        {
+            if (stop) g->wait_starts(tok);
+            else if (g) g->change_begin(tok);
+        }
+        ~Changing()
+        {
+            if (!tok) return;
+            if (tok->g) {
+                tt::ScopedLock al(g->async_lock_);
+                g->change_over_locked(tok->tid);
+                entry.held(nullptr);
+                entry.end();
+            } else {
+                tt::NoStop ns;
+                entry.held(nullptr);
+                entry.end();
+            }
+            delete tok;
+        }
     };
-    void change_begin(tt::CallEntry &entry)
+    void change_begin(ChangeToken *tok)
     {
         const uint64_t deadline = tt_monotonic_100ns() + 10000000;
         tt::ScopedLock al(async_lock_);
         while (changing_elsewhere_locked(true) && tt_monotonic_100ns() < deadline && !tt_process_only_exiter()) tt::cond_wait_answering(&async_cond_, &async_lock_);
-        changers_.push_back({ pthread_self(), Changer::Change });
-        entry.held(this);
+        if (!tok || !tt::try_vec_grow(changers_, changers_.size() + 1)) return;
+        pthread_t tid = pthread_self();
+        changers_.push_back({ tid, Changer::Change });
+        tok->tid = tid;
+        tok->g = this;
     }
-    void change_over_locked()
+    void change_over_locked(pthread_t tid)
     {
         for (size_t i = changers_.size(); i--;)
-            if (pthread_equal(changers_[i].thread, pthread_self())) { changers_.erase(changers_.begin() + (long)i); break; }
+            if (pthread_equal(changers_[i].thread, tid)) { changers_.erase(changers_.begin() + (long)i); break; }
         pthread_cond_broadcast(&async_cond_);
     }
-    static void change_over(void *self)   /* an exception or the thread's end leaves the change */
+    static void change_over(void *p)   /* at_end=true safe: an exception, longjmp, or TerminateThread leaves the change */
     {
-        Graph *g = static_cast<Graph *>(self);
-        if (!g) return;
-        {
-            tt::CallLock l(&g->lock_);   /* the graph runs on (bug: its position stood still) */
-            if (g->state_ == State_Running) g->settled_ = false;
+        auto *tok = static_cast<ChangeToken *>(p);
+        if (!tok) return;
+        if (Graph *g = tok->g) {
+            if (__atomic_load_n(&g->state_, __ATOMIC_ACQUIRE) == State_Running)
+                __atomic_store_n(&g->settled_, false, __ATOMIC_RELEASE);   /* the graph runs on (bug: its position stood still) */
+            tt::PlainLock al(g->async_lock_);
+            g->change_over_locked(tok->tid);
         }
-        tt::ScopedLock al(g->async_lock_);
-        g->change_over_locked();
+        tok->retire();
     }
     /* cancelled while `f` was told to run: it follows the call that cancelled the start. False: not cancelled. */
     bool start_cancelled(unsigned gen, IBaseFilter_ *f)
@@ -2639,22 +2687,50 @@ public:
      * new_run(): a Pause or Stop after it wins */
     HRESULT start_filters(REFERENCE_TIME start, unsigned gen)
     {
-        tt::CallEntry entry(change_over);   /* as Changing's */
+        ChangeToken::drain_retired();
+        ChangeToken *tok = new (std::nothrow) ChangeToken();
+        tt::UnwindUndo entry(tok, change_over, /*at_end=*/true);   /* as Changing's */
+        bool cancelled = false;
         {
             tt::CallLock l(&lock_);
             tt::ScopedLock al(async_lock_);
-            if (gen != run_gen_) return S_OK;
-            run_pending_ = false;
-            start_ = start;
-            started_ = true;
-            told_ = INT64_MIN;
-            changers_.push_back({ pthread_self(), Changer::Start });
-            entry.held(this);
+            if (gen != run_gen_) {
+                cancelled = true;
+            } else {
+                run_pending_ = false;
+                start_ = start;
+                started_ = true;
+                told_ = INT64_MIN;
+                if (tok && tt::try_vec_grow(changers_, changers_.size() + 1)) {
+                    pthread_t tid = pthread_self();
+                    changers_.push_back({ tid, Changer::Start });
+                    tok->tid = tid;
+                    tok->g = this;
+                }
+            }
+        }
+        if (cancelled) {
+            if (tok) {
+                { tt::NoStop ns; entry.held(nullptr); entry.end(); }
+                delete tok;
+            }
+            return S_OK;
+        }
+        if (tok && !tok->g) {
+            { tt::NoStop ns; entry.held(nullptr); entry.end(); }
+            delete tok;
+            tok = nullptr;
         }
         HRESULT hr = run_filters(start, gen);
-        tt::ScopedLock al(async_lock_);
-        change_over_locked();
-        entry.pop();
+        if (tok) {
+            {
+                tt::ScopedLock al(async_lock_);
+                change_over_locked(tok->tid);
+                entry.held(nullptr);
+                entry.end();
+            }
+            delete tok;
+        }
         return hr;
     }
     HRESULT run_filters(REFERENCE_TIME start, unsigned gen)
@@ -3004,7 +3080,7 @@ public:
         {
             tt::CallLock l(&lock_);
             ran = running_now();
-            if (ran && clock_ && !settled_) { clk = clock_; clk->pin(); st = start_; }
+            if (ran && clock_ && !__atomic_load_n(&settled_, __ATOMIC_ACQUIRE)) { clk = clock_; clk->pin(); st = start_; }
         }
         if (clk) settle(clk, st);
         LONGLONG pos = 0;
@@ -3593,7 +3669,7 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
         pause_st = g->pause_stream_;
         start_t = g->start_;
         use_clock = (g->clock_ != nullptr || g->state_ == State_Stopped);
-        if (use_clock && g->running_now() && g->clock_ && !g->settled_) {
+        if (use_clock && g->running_now() && g->clock_ && !__atomic_load_n(&g->settled_, __ATOMIC_ACQUIRE)) {
             run_clock = true;
             clk = g->clock_;
             clk->pin();
@@ -3610,7 +3686,7 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
             {
                 tt::CallLock l(&g->lock_);
                 if (g->start_ != start_t || g->seg_start_ != pos) {}   /* (another run) */
-                else if (g->state_ == State_Running && !g->settled_) g->told_ = std::max(g->told_, st);
+                else if (g->state_ == State_Running && !__atomic_load_n(&g->settled_, __ATOMIC_ACQUIRE)) g->told_ = std::max(g->told_, st);
                 else if (g->state_ != State_Stopped) st = g->pause_stream_;   /* (it settled meanwhile) */
                 else held = g->resume_pos_;
             }

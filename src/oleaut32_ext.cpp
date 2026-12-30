@@ -2893,17 +2893,34 @@ HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown 
 {
     if (!pPropBag || !tt_probe_com_iface(pPropBag, 4, true)) return E_POINTER;
     tt::SelfPin<tt::IUnknown> self_pin(static_cast<IFont_ *>(o));
-    struct VarPair { VARIANT v, t; bool v_owned; };
+    struct VarPair {
+        VARIANT v, t;
+        bool v_owned;
+        static void drop(void *p)
+        {
+            auto *x = static_cast<VarPair *>(p);
+            if (!x || tt_unwind_ending) return;
+            tt::UnwindUndo retry(x, drop);
+            if (x->t.vt != VT_EMPTY) {
+                VARIANT tmp = x->t;
+                tt_VariantInit(&x->t);
+                tt_VariantClear(&tmp);
+            }
+            if (x->v_owned) {
+                x->v_owned = false;
+                VARIANT tmp = x->v;
+                tt_VariantInit(&x->v);
+                tt_VariantClear(&tmp);
+            }
+            retry.end();
+            tt_heap_free(x);
+        }
+    };
     VarPair *vp = static_cast<VarPair *>(tt_heap_alloc(sizeof(VarPair), true));
     if (!vp) return E_OUTOFMEMORY;
     tt_VariantInit(&vp->v);
     tt_VariantInit(&vp->t);
-    tt::UnwindUndo vp_undo(vp, [](void *p) {
-        auto *x = static_cast<VarPair *>(p);
-        tt_VariantClear(&x->t);
-        if (x->v_owned) tt_VariantClear(&x->v);
-        tt_heap_free(x);
-    });
+    tt::UnwindUndo vp_undo(vp, VarPair::drop);
     HRESULT ret = S_OK;
     for (int i = 0; i < 7; i++) {
         WCHAR pname[20];
@@ -2927,9 +2944,17 @@ HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown 
             case 5: hr = o->put_Italic(vp->t.boolVal); break;
             case 6: hr = o->put_Strikethrough(vp->t.boolVal); break;
         }
-        tt_VariantClear(&vp->t);
+        {
+            VARIANT tmp = vp->t;
+            tt_VariantInit(&vp->t);
+            if (tmp.vt != VT_EMPTY) tt_VariantClear(&tmp);
+        }
         vp->v_owned = false;
-        tt_VariantClear(&vp->v);
+        {
+            VARIANT tmp = vp->v;
+            tt_VariantInit(&vp->v);
+            if (tmp.vt != VT_EMPTY) tt_VariantClear(&tmp);
+        }
         if (hr < 0) { ret = hr; break; }
     }
     vp_undo.end();
@@ -4464,12 +4489,14 @@ static HRESULT ctl_deliver_all_cust(const CtlCustVec &snap, CUSTDATA *p)
         static void unwind_drop(void *q)
         {
             auto *s = static_cast<CustAllStage *>(q);
-            if (!s) return;
+            if (!s || tt_unwind_ending) return;
             tt::UnwindUndo rearm(s, unwind_drop);
             drain(s);
+            CUSTDATAITEM *it = s->items;
+            s->items = nullptr;
             rearm.end();
-            tt_CoTaskMemFree(s->items);
             delete s;
+            if (it) tt_CoTaskMemFree(it);
         }
     };
     auto *stage = new (std::nothrow) CustAllStage{ items, 0 };
@@ -4482,8 +4509,8 @@ static HRESULT ctl_deliver_all_cust(const CtlCustVec &snap, CUSTDATA *p)
         if (hr < 0) {
             CustAllStage::drain(stage);
             stage_u.end();
-            tt_CoTaskMemFree(items);
             delete stage;
+            tt_CoTaskMemFree(items);
             return hr;
         }
         stage->done = i + 1;
@@ -4492,8 +4519,8 @@ static HRESULT ctl_deliver_all_cust(const CtlCustVec &snap, CUSTDATA *p)
     if (!tt_poke_copy(p, &out, sizeof(out))) {
         CustAllStage::drain(stage);
         stage_u.end();
-        tt_CoTaskMemFree(items);
         delete stage;
+        tt_CoTaskMemFree(items);
         return E_POINTER;
     }
     stage_u.end();

@@ -2358,6 +2358,20 @@ public:
         return tt_mshtml_dispatch_event(ev, chain, ev_host, false, is_ie9_mode());
     }
 
+    static void drop_node_vec(void *p)
+    {
+        auto *v = static_cast<std::vector<DomNode *> *>(p);
+        if (!v || tt_unwind_ending) return;
+        tt::UnwindUndo retry(v, drop_node_vec);
+        while (!v->empty()) {
+            DomNode *n = v->back();
+            v->pop_back();
+            if (n) n->Release();
+        }
+        retry.end();
+        delete v;
+    }
+
     struct EvTask { DomNode *n; std::u16string ev; bool mark_complete; std::u16string cache_url; };
 
     static void async_fire_ev_cb(void *ctx)
@@ -2373,16 +2387,18 @@ public:
         }
         t->n->dispatch_simple_event(t->ev, EventKind::Event, false, false);
         u.end();
-        t->n->Release();
+        DomNode *n = t->n;
         delete t;
+        if (n) n->Release();
     }
 
     static void async_fire_ev_cancel(void *ctx)
     {
         auto *t = static_cast<EvTask *>(ctx);
-        if (!t) return;
-        if (t->n) t->n->Release();
+        if (!t || tt_unwind_ending) return;
+        DomNode *n = t->n;
         delete t;
+        if (n) n->Release();
     }
 
     void post_simple_event(const std::u16string &ev_name, bool mark_complete = false, const std::u16string &cache_url = {})
@@ -2455,18 +2471,25 @@ public:
             }
             return;
         }
-        struct ImgFetchCtx { DomNode *n; std::u16string url; };
+        struct ImgFetchCtx {
+            DomNode *n;
+            std::u16string url;
+            static void drop(void *q)
+            {
+                auto *x = static_cast<ImgFetchCtx *>(q);
+                if (!x || tt_unwind_ending) return;
+                DomNode *n = x->n;
+                delete x;
+                if (n) n->Release();
+            }
+        };
         add_ref();
         auto *fctx = new (std::nothrow) ImgFetchCtx{ this, src };
         if (!fctx) { Release(); return; }
         tt_mshtml_fetch_url_async(src, true, [](bool ok, tt::TryBuf body, void *p) {
             auto *c = static_cast<ImgFetchCtx *>(p);
             if (!c) return;
-            tt::UnwindUndo c_u(c, [](void *q) {
-                auto *x = static_cast<ImgFetchCtx *>(q);
-                if (x->n) x->n->Release();
-                delete x;
-            });
+            tt::UnwindUndo c_u(c, ImgFetchCtx::drop);
             ok = ok && is_picture(body);
             DomTreeLock _tlk(c->n);
             c->n->img_failed_ = !ok;
@@ -2481,14 +2504,10 @@ public:
                 c->n->dispatch_simple_event(u"error", EventKind::Event, false, false);
             }
             c_u.end();
-            c->n->Release();
+            DomNode *n = c->n;
             delete c;
-        }, fctx, [](void *p) {
-            auto *c = static_cast<ImgFetchCtx *>(p);
-            if (!c) return;
-            if (c->n) c->n->Release();
-            delete c;
-        });
+            if (n) n->Release();
+        }, fctx, ImgFetchCtx::drop);
     }
 
     void trigger_link_load(const std::u16string &href)
@@ -2499,7 +2518,17 @@ public:
             post_simple_event(u"error");
             return;
         }
-        struct LinkFetchCtx { DomNode *n; };
+        struct LinkFetchCtx {
+            DomNode *n;
+            static void drop(void *q)
+            {
+                auto *x = static_cast<LinkFetchCtx *>(q);
+                if (!x || tt_unwind_ending) return;
+                DomNode *n = x->n;
+                delete x;
+                if (n) n->Release();
+            }
+        };
         add_ref();
         auto *fctx = new (std::nothrow) LinkFetchCtx{ this };
         if (!fctx) { Release(); return; }
@@ -2507,37 +2536,43 @@ public:
         tt_mshtml_fetch_url_async(href, false, [](bool ok, tt::TryBuf, void *p) {
             auto *c = static_cast<LinkFetchCtx *>(p);
             if (!c) return;
-            tt::UnwindUndo c_u(c, [](void *q) {
-                auto *x = static_cast<LinkFetchCtx *>(q);
-                if (x->n) x->n->Release();
-                delete x;
-            });
+            tt::UnwindUndo c_u(c, LinkFetchCtx::drop);
             c->n->dispatch_simple_event(ok ? u"load" : u"error", EventKind::Event, false, false);
             c_u.end();
-            c->n->Release();
+            DomNode *n = c->n;
             delete c;
-        }, fctx, [](void *p) {
-            auto *c = static_cast<LinkFetchCtx *>(p);
-            if (!c) return;
-            if (c->n) c->n->Release();
-            delete c;
-        });
+            if (n) n->Release();
+        }, fctx, LinkFetchCtx::drop);
     }
 
     void trigger_iframe_load()
     {
-        struct FrameStep { DomNode *n; int step; std::shared_ptr<tt::IUnknown> doc; };
+        struct FrameStep {
+            DomNode *n;
+            int step;
+            std::shared_ptr<tt::IUnknown> doc;
+            static void drop(void *q)
+            {
+                auto *x = static_cast<FrameStep *>(q);
+                if (!x || tt_unwind_ending) return;
+                DomNode *n = x->n;
+                std::shared_ptr<tt::IUnknown> doc = std::move(x->doc);
+                delete x;
+                if (doc) {
+                    tt::UnwindUndo n_u(n, [](void *r) { if (r && !tt_unwind_ending) static_cast<DomNode *>(r)->Release(); });
+                    doc.reset();
+                    n_u.end();
+                }
+                if (n) n->Release();
+            }
+        };
         add_ref();
         auto *st = new (std::nothrow) FrameStep{ this, 0, {} };
         if (!st) { Release(); return; }
         tt_mshtml_post_task([](void *p) {
             auto *s = static_cast<FrameStep *>(p);
             if (!s) return;
-            tt::UnwindUndo s_u(s, [](void *q) {
-                auto *x = static_cast<FrameStep *>(q);
-                if (x->n) x->n->Release();
-                delete x;
-            });
+            tt::UnwindUndo s_u(s, FrameStep::drop);
             DomNode *n = s->n;
             /* Ensure content_doc_ exists */
             DomTreeLock _tlk(n);
@@ -2583,14 +2618,8 @@ public:
             n->dispatch_simple_event(u"readystatechange", EventKind::Event, false, false);
             n->dispatch_simple_event(u"load", EventKind::Event, false, false);
             s_u.end();
-            n->Release();
-            delete s;
-        }, st, [](void *p) {
-            auto *s = static_cast<FrameStep *>(p);
-            if (!s) return;
-            if (s->n) s->n->Release();
-            delete s;
-        });
+            FrameStep::drop(s);
+        }, st, FrameStep::drop);
     }
 
     /* Sub-objects sharing DomNode's canonical COM identity */
@@ -2643,11 +2672,7 @@ public:
             if (!variant_to_u16(v, s)) return E_INVALIDARG;
             auto *drop = new (std::nothrow) std::vector<DomNode *>();
             if (!drop) return E_OUTOFMEMORY;
-            tt::UnwindUndo drop_u(drop, [](void *p) {
-                auto *vec = static_cast<std::vector<DomNode *> *>(p);
-                while (!vec->empty()) { DomNode *ch = vec->back(); vec->pop_back(); ch->Release(); }
-                delete vec;
-            });
+            tt::UnwindUndo drop_u(drop, DomNode::drop_node_vec);
             DomTreeLock _tlk(n_);
             if (n_->type_ == DOM_NODE_TEXT || n_->type_ == DOM_NODE_COMMENT || n_->type_ == DOM_NODE_CDATA_SECTION) {
                 n_->data_ = std::move(s);
@@ -5389,11 +5414,7 @@ public:
         if (!inserted_for_exec.empty()) {
             auto *exec_list = new (std::nothrow) std::vector<DomNode *>(std::move(inserted_for_exec));
             if (exec_list) {
-                tt::UnwindUndo exec_u(exec_list, [](void *p) {
-                    auto *v = static_cast<std::vector<DomNode *> *>(p);
-                    for (DomNode *n : *v) if (n) n->Release();
-                    delete v;
-                });
+                tt::UnwindUndo exec_u(exec_list, DomNode::drop_node_vec);
                 for (size_t i = 0; i < exec_list->size(); i++) {
                     DomNode *in = (*exec_list)[i];
                     (*exec_list)[i] = nullptr;
@@ -13980,15 +14001,11 @@ static void run_collected_nodes(std::vector<DomNode *> &nodes)
         for (DomNode *n : nodes) n->Release();
         return;
     }
-    tt::UnwindUndo list_u(list, [](void *p) {
-        auto *v = static_cast<std::vector<DomNode *> *>(p);
-        for (DomNode *n : *v) if (n) n->Release();
-        delete v;
-    });
+    tt::UnwindUndo list_u(list, DomNode::drop_node_vec);
     for (size_t i = 0; i < list->size(); i++) {
         DomNode *n = (*list)[i];
         (*list)[i] = nullptr;
-        tt::UnwindUndo cur_u(n, [](void *p) { static_cast<DomNode *>(p)->Release(); });
+        tt::UnwindUndo cur_u(n, [](void *p) { if (p && !tt_unwind_ending) static_cast<DomNode *>(p)->Release(); });
         if (n->name_ == u"OBJECT") n->ensure_object_activex(false);
         else if (n->name_ == u"SCRIPT") n->run_script_element();
         cur_u.end();

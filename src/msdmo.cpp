@@ -408,19 +408,31 @@ static WINAPI HRESULT tt_MoCreateMediaType(DMO_MEDIA_TYPE_ **ppmt, DWORD cbForma
     return S_OK;
 }
 
+static void unwind_mo_release(void *p)
+{
+    if (p && !tt_unwind_ending && mo_valid_unk(static_cast<tt::IUnknown *>(p))) {
+        tt::AppCall app;
+        static_cast<tt::IUnknown *>(p)->Release();
+    }
+}
+
 static WINAPI HRESULT tt_MoFreeMediaType(DMO_MEDIA_TYPE_ *pmt)
 {
     if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
-    if (pmt->pbFormat) {
-        BYTE *pb = pmt->pbFormat;
-        pmt->pbFormat = nullptr;
-        tt_CoTaskMemFree(pb);
+    BYTE *pb = pmt->pbFormat;
+    tt::IUnknown *u = pmt->pUnk;
+    pmt->pbFormat = nullptr;
+    pmt->pUnk = nullptr;
+    if (pb) {
+        if (u) {
+            tt::UnwindUndo u_u(u, unwind_mo_release);
+            tt_CoTaskMemFree(pb);
+            u_u.end();
+        } else {
+            tt_CoTaskMemFree(pb);
+        }
     }
-    if (pmt->pUnk) {
-        tt::IUnknown *u = pmt->pUnk;
-        pmt->pUnk = nullptr;
-        if (mo_valid_unk(u)) { tt::AppCall app; u->Release(); }
-    }
+    if (u && mo_valid_unk(u)) { tt::AppCall app; u->Release(); }
     return S_OK;
 }
 
@@ -429,7 +441,22 @@ static void unwind_free_dup_mt(void *p)
 {
     if (!p || tt_unwind_ending) return;
     auto *mt = (DMO_MEDIA_TYPE_ *)p;
-    if (mt->pbFormat) { tt_CoTaskMemFree(mt->pbFormat); mt->pbFormat = nullptr; }
+    BYTE *pb = mt->pbFormat;
+    tt::IUnknown *u = mt->pUnk;
+    mt->pbFormat = nullptr;
+    mt->pUnk = nullptr;
+    tt::UnwindUndo mt_u(mt, unwind_cotask_free);
+    if (pb) {
+        if (u) {
+            tt::UnwindUndo u_u(u, unwind_mo_release);
+            tt_CoTaskMemFree(pb);
+            u_u.end();
+        } else {
+            tt_CoTaskMemFree(pb);
+        }
+    }
+    if (u && mo_valid_unk(u)) { tt::AppCall app; u->Release(); }
+    mt_u.end();
     tt_CoTaskMemFree(mt);
 }
 
@@ -468,8 +495,14 @@ static WINAPI HRESULT tt_MoCopyMediaType(DMO_MEDIA_TYPE_ *pmtDest, const DMO_MED
     *pmtDest = src;
     pmtDest->pbFormat = fmt;
     pmtDest->cbFormat = fmt_size;
-    pmtDest->pUnk = unk;
-    if (mo_valid_unk(unk)) { tt::AppCall app; unk->AddRef(); }
+    pmtDest->pUnk = nullptr;
+    if (mo_valid_unk(unk)) {
+        tt::AppCall app;
+        unk->AddRef();
+        pmtDest->pUnk = unk;
+    } else {
+        pmtDest->pUnk = unk;
+    }
     return S_OK;
 }
 

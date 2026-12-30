@@ -344,16 +344,27 @@ static void async_signal_on_end(void *p)
 static void async_unwind_cleanup(void *p)
 {
     auto *box = static_cast<AsyncThreadArg *>(p);
-    BSTR bdata = box->bdata; box->bdata = nullptr;
-    TaskHandlerStatusImpl *status = box->status; box->status = nullptr;
-    tt_ts_com::ITaskHandler_ *handler = box->handler; box->handler = nullptr;
-    auto co_uninit = box->need_uninit ? box->co_uninit : nullptr;
-    box->need_uninit = false;
-    if (bdata) tt_SysFreeString(bdata);
-    if (status) status->Release();
+    if (!box || tt_unwind_ending) return;
+    tt::UnwindUndo retry(box, async_unwind_cleanup, /*at_end=*/false);
+    if (BSTR bdata = box->bdata) {
+        box->bdata = nullptr;
+        tt_SysFreeString(bdata);
+    }
+    if (TaskHandlerStatusImpl *status = box->status) {
+        box->status = nullptr;
+        status->Release();
+    }
+    if (tt_ts_com::ITaskHandler_ *handler = box->handler) {
+        box->handler = nullptr;
+        tt::com_release_safe(handler);
+    }
+    if (box->need_uninit) {
+        auto co_uninit = box->co_uninit;
+        box->need_uninit = false;
+        if (co_uninit) co_uninit();
+    }
+    retry.end();
     delete box;
-    if (handler) tt::com_release_safe(handler);
-    if (co_uninit) co_uninit();
 }
 
 static WINAPI DWORD async_action_thread(void *param)

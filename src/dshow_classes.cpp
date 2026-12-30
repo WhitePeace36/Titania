@@ -331,7 +331,15 @@ static void safe_mt_free(AM_MEDIA_TYPE *mt)
     mt->pbFormat = nullptr;
     mt->cbFormat = 0;
     mt->pUnk = nullptr;
-    if (fmt) tt_CoTaskMemFree(fmt);
+    if (fmt) {
+        if (unk) {
+            tt::UnwindUndo unk_u(unk, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            tt_CoTaskMemFree(fmt);
+            unk_u.end();
+        } else {
+            tt_CoTaskMemFree(fmt);
+        }
+    }
     tt::com_release_safe(unk);
 }
 

@@ -3271,20 +3271,39 @@ public:
         __atomic_add_fetch(&g_live_objects, 1, __ATOMIC_RELAXED);
     }
 
+    static void drop_streams(void *p)
+    {
+        auto *v = static_cast<std::vector<tt::ComBox<IAVIStream_>> *>(p);
+        if (!v || tt_unwind_ending) return;
+        tt::UnwindUndo retry(v, drop_streams);
+        while (!v->empty()) {
+            tt::ComBox<IAVIStream_> s = std::move(v->back());
+            v->pop_back();
+        }
+        retry.end();
+        delete v;
+    }
+
     ~TmpFileImpl()
     {
+        pthread_mutex_destroy(&mutex_);
+        __atomic_sub_fetch(&g_live_objects, 1, __ATOMIC_RELAXED);
         auto *to_release = new (std::nothrow) std::vector<tt::ComBox<IAVIStream_>>();
         if (to_release) {
             to_release->swap(streams_);
-            tt::UnwindUndo rel_undo(to_release, [](void *p) { delete static_cast<std::vector<tt::ComBox<IAVIStream_>> *>(p); });
-            to_release->clear();
+            tt::UnwindUndo rel_undo(to_release, drop_streams);
+            while (!to_release->empty()) {
+                tt::ComBox<IAVIStream_> s = std::move(to_release->back());
+                to_release->pop_back();
+            }
             rel_undo.end();
             delete to_release;
         } else {
-            streams_.clear();
+            while (!streams_.empty()) {
+                tt::ComBox<IAVIStream_> s = std::move(streams_.back());
+                streams_.pop_back();
+            }
         }
-        pthread_mutex_destroy(&mutex_);
-        __atomic_sub_fetch(&g_live_objects, 1, __ATOMIC_RELAXED);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

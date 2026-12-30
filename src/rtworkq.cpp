@@ -706,12 +706,15 @@ const Win32 &w32()
 void finish_destroy_user_queue(void *p)
 {
     UserQueue *q = (UserQueue *)p;
-    DWORD target = (q->type == WQ_SERIAL) ? q->target_id : 0;
+    if (!q || tt_unwind_ending) return;
+    tt::UnwindUndo retry(q, finish_destroy_user_queue);
     while (!q->items.empty()) {
         IMFAsyncResult_ *r = q->items.front().r;
         q->items.pop_front();
         if (r && tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
     }
+    DWORD target = (q->type == WQ_SERIAL) ? q->target_id : 0;
+    retry.end();
     if (q->wake) w32().CloseHandle(q->wake);
     pthread_cond_destroy(&q->idle);
     pthread_mutex_destroy(&q->m);

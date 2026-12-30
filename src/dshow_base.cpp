@@ -291,7 +291,15 @@ void mt_free(AM_MEDIA_TYPE *mt)
     BYTE *fmt = mt->pbFormat;
     tt::IUnknown *unk = mt->pUnk;
     mt->pbFormat = nullptr; mt->cbFormat = 0; mt->pUnk = nullptr;
-    if (fmt) tt_CoTaskMemFree(fmt);
+    if (fmt) {
+        if (unk) {
+            tt::UnwindUndo unk_u(unk, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            tt_CoTaskMemFree(fmt);
+            unk_u.end();
+        } else {
+            tt_CoTaskMemFree(fmt);
+        }
+    }
     tt::com_release_safe(unk);
 }
 HRESULT mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)

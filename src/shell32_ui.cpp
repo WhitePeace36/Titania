@@ -2623,11 +2623,14 @@ struct PropSheetExtArrayImpl {
     static void drop_arr(void *x)
     {
         auto *a = static_cast<PropSheetExtArrayImpl *>(x);
+        if (!a || tt_unwind_ending) return;
+        tt::UnwindUndo retry(a, drop_arr);
         while (!a->handlers.empty()) {
             auto *ext = a->handlers.back();
             a->handlers.pop_back();
             tt::com_release_safe(ext);
         }
+        retry.end();
         delete a;
     }
     void unpin()

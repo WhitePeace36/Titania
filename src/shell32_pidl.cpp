@@ -1091,11 +1091,14 @@ public:
     static void drop_sink_vec(void *x)
     {
         auto *v = static_cast<std::vector<SinkBox *> *>(x);
+        if (!v || tt_unwind_ending) return;
+        tt::UnwindUndo retry(v, drop_sink_vec);
         while (!v->empty()) {
             SinkBox *b = v->back();
             v->pop_back();
             b->unpin();
         }
+        retry.end();
         delete v;
     }
     void notify_sinks(DWORD state)
@@ -1107,7 +1110,7 @@ public:
             SinkBox *b = ss->back();
             ss->pop_back();
             {
-                tt::UnwindUndo undo_b(b, [](void *x) { static_cast<SinkBox *>(x)->unpin(); });
+                tt::UnwindUndo undo_b(b, [](void *x) { if (!tt_unwind_ending) static_cast<SinkBox *>(x)->unpin(); });
                 if (tt_probe_com_iface(b->ptr, 5, true)) { tt::AppCall app; b->ptr->UpdateTransferState(state); }
                 undo_b.end();
             }

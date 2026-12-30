@@ -4248,7 +4248,12 @@ struct AsyncState {
     }
     void ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void unref() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) delete this; }
-    void drop_pending() { if (pending.smp) pending.smp->Release(); pending = RawSample(); }
+    void drop_pending()
+    {
+        auto *smp = pending.smp;
+        pending = RawSample();
+        if (smp) tt::com_release_safe(smp);
+    }
     void post(const Op &op) { tt::ScopedLock l(lock); ops.push_back(op); pthread_cond_broadcast(&cond); }
 
     static HRESULT alloc(void *p, const OutFmt &f, const RawSample &, DWORD size, INSSBuffer_ **out)
@@ -4473,7 +4478,8 @@ struct AsyncState {
     static void thread_unwind_guest(void *p)
     {
         AsyncState *s = (AsyncState *)p;
-        if (!s) return;
+        if (!s || tt_unwind_ending) return;
+        tt::UnwindUndo retry(s, thread_unwind_guest, /*at_end=*/false);
         tl_state = nullptr;
         s->stop_out_workers();
         {
@@ -4482,16 +4488,19 @@ struct AsyncState {
         }
         s->io_worker.stop();
         s->drop_pending();
-        IWMReaderCallback_ *c1 = nullptr;
-        IWMReaderCallbackAdvanced_ *c2 = nullptr;
-        {
-            tt::ScopedLock l(s->lock);
-            c1 = s->cb; c2 = s->cba;
-            s->cb = nullptr; s->cba = nullptr;
+        for (;;) {
+            IWMReaderCallback_ *c1 = nullptr;
+            IWMReaderCallbackAdvanced_ *c2 = nullptr;
+            {
+                tt::ScopedLock l(s->lock);
+                if (s->cb) { c1 = s->cb; s->cb = nullptr; }
+                else if (s->cba) { c2 = s->cba; s->cba = nullptr; }
+            }
+            if (c1) tt::com_release_safe(c1);
+            else if (c2) tt::com_release_safe(c2);
+            else break;
         }
-        tt::CallRefs cbrels;
-        if (c1) cbrels.hold(c1, [](void *x) { tt::com_release_safe(static_cast<IWMReaderCallback_ *>(x)); });
-        if (c2) cbrels.hold(c2, [](void *x) { tt::com_release_safe(static_cast<IWMReaderCallbackAdvanced_ *>(x)); });
+        retry.end();
     }
     static void thread_main(void *p)
     {

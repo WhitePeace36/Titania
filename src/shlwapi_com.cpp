@@ -498,9 +498,10 @@ template <class T> bool in_ok(const T *p) { return p && tt_mem_readable(p, sizeo
 static void free_heap_variant(void *p)
 {
     VARIANT *hv = static_cast<VARIANT *>(p);
-    if (!hv) return;
-    tt_VariantClear(hv);
+    if (!hv || tt_unwind_ending) return;
+    VARIANT tmp = *hv;
     delete hv;
+    tt_VariantClear(&tmp);
 }
 HRESULT bag_read(void *bag, const WCHAR *name, VARIANT *v, VARTYPE vt)
 {

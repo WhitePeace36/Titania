@@ -185,12 +185,46 @@ public:
     AsyncReaderFilter() : BaseFilter(CLSID_AsyncReader) {}
     ~AsyncReaderFilter()
     {
-        for (size_t i = done_head_; i < done_.size(); ++i) tt::com_release_safe(done_[i].first);
-        if (file_) w32.CloseHandle(file_);
-        if (path_) tt_CoTaskMemFree(path_);
-        mt_free(&type_);
+        if (file_) { w32.CloseHandle(file_); file_ = nullptr; }
         pthread_cond_destroy(&io_cond_);
         pthread_mutex_destroy(&io_lock_);
+        struct DropState {
+            std::vector<std::pair<IMediaSample_ *, DWORD_PTR>> done;
+            size_t head;
+            WCHAR *path;
+            AM_MEDIA_TYPE mt;
+            static void drop(void *x)
+            {
+                auto *s = static_cast<DropState *>(x);
+                if (!s || tt_unwind_ending) return;
+                tt::UnwindUndo retry(s, drop);
+                while (s->head < s->done.size()) {
+                    IMediaSample_ *smp = s->done[s->head++].first;
+                    tt::com_release_safe(smp);
+                }
+                if (WCHAR *p = s->path) {
+                    s->path = nullptr;
+                    tt_CoTaskMemFree(p);
+                }
+                AM_MEDIA_TYPE tmp = s->mt;
+                memset(&s->mt, 0, sizeof(s->mt));
+                retry.end();
+                delete s;
+                mt_free(&tmp);
+            }
+        };
+        if (auto *st = new (std::nothrow) DropState{ std::move(done_), done_head_, path_, type_ }) {
+            done_head_ = 0;
+            path_ = nullptr;
+            memset(&type_, 0, sizeof(type_));
+            DropState::drop(st);
+            return;
+        }
+        WCHAR *p = path_; path_ = nullptr;
+        AM_MEDIA_TYPE mt = type_; memset(&type_, 0, sizeof(type_));
+        for (size_t i = done_head_; i < done_.size(); ++i) tt::com_release_safe(done_[i].first);
+        if (p) tt_CoTaskMemFree(p);
+        mt_free(&mt);
     }
     HRESULT WINAPI EnumPins(IEnumPins_ **out) override
     {
@@ -552,6 +586,7 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
     tt::IUnknown *unk = nullptr;
     bool has_path = false;
     bool oom = false;
+    tt::UnwindUndo dup_undo(nullptr, [](void *p) { if (p && !tt_unwind_ending) tt_CoTaskMemFree(p); });
     {
         std::u16string path_copy;
         std::vector<BYTE> fmt_bytes;
@@ -591,24 +626,45 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
         }
         dup = co_wcsdup((const WCHAR *)path_copy.c_str());
         if (!dup) return E_OUTOFMEMORY;
+        dup_undo.held(dup);
         if (mt && !fmt_bytes.empty()) {
             type_snap.pbFormat = (BYTE *)tt_CoTaskMemAlloc(fmt_bytes.size());
             if (!type_snap.pbFormat) {
+                dup_undo.end();
                 tt_CoTaskMemFree(dup);
                 return E_OUTOFMEMORY;
             }
             memcpy(type_snap.pbFormat, fmt_bytes.data(), fmt_bytes.size());
         }
     }
-    tt::UnwindUndo dup_undo(dup, [](void *p) { if (p && !tt_unwind_ending) tt_CoTaskMemFree(p); });
     tt::UnwindUndo fmt_undo(type_snap.pbFormat, [](void *p) { if (p && !tt_unwind_ending) tt_CoTaskMemFree(p); });
-    if (mt && unk && tt::com_addref_safe(unk)) type_snap.pUnk = unk;
-    if (mt && !tt_probe_poke_copy(mt, &type_snap, sizeof(type_snap))) {
-        fmt_undo.end();
+    tt::UnwindUndo unk_undo(nullptr, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    if (mt && unk && tt::com_addref_safe(unk)) {
+        type_snap.pUnk = unk;
+        unk_undo.held(unk);
+    }
+    auto cleanup = [&]() {
+        if (type_snap.pbFormat) {
+            BYTE *pb = type_snap.pbFormat;
+            type_snap.pbFormat = nullptr;
+            fmt_undo.end();
+            tt_CoTaskMemFree(pb);
+        } else {
+            fmt_undo.end();
+        }
         dup_undo.end();
-        if (type_snap.pbFormat) tt_CoTaskMemFree(type_snap.pbFormat);
         tt_CoTaskMemFree(dup);
-        if (type_snap.pUnk) tt::com_release_safe(type_snap.pUnk);
+        if (type_snap.pUnk) {
+            tt::IUnknown *u = type_snap.pUnk;
+            type_snap.pUnk = nullptr;
+            unk_undo.end();
+            tt::com_release_safe(u);
+        } else {
+            unk_undo.end();
+        }
+    };
+    if (mt && !tt_probe_poke_copy(mt, &type_snap, sizeof(type_snap))) {
+        cleanup();
         return E_POINTER;
     }
     if (!tt_probe_poke_copy(file, &dup, sizeof(dup))) {
@@ -616,13 +672,10 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
             AM_MEDIA_TYPE zero_mt{};
             tt_probe_poke_copy(mt, &zero_mt, sizeof(zero_mt));
         }
-        fmt_undo.end();
-        dup_undo.end();
-        if (type_snap.pbFormat) tt_CoTaskMemFree(type_snap.pbFormat);
-        tt_CoTaskMemFree(dup);
-        if (type_snap.pUnk) tt::com_release_safe(type_snap.pUnk);
+        cleanup();
         return E_POINTER;
     }
+    unk_undo.end();
     fmt_undo.end();
     dup_undo.end();
     return S_OK;

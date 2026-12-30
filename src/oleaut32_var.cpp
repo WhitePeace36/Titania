@@ -16,6 +16,7 @@
 #include "util/fp_mask.h"
 #include "util/decimal_digits.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include <new>
 #include <locale.h>
 #include <math.h>
@@ -675,10 +676,11 @@ WINAPI TT_NOSP BSTR bstr_from_u64(uint64_t mag, bool neg)
  * default-property evaluation allocates a fresh VARIANT. */
 static void oa_drop_owned_raw(void *p)
 {
-    if (!p) return;
+    if (!p || tt_unwind_ending) return;
     auto *pv = static_cast<VARIANT *>(p);
-    tt_VariantClear(pv);
+    VARIANT tmp = *pv;
     delete pv;
+    tt_VariantClear(&tmp);
 }
 static TT_COLD_FN uintptr_t oa_drop_owned_cold(uintptr_t p, uintptr_t)
 {
