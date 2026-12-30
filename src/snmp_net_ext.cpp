@@ -1369,24 +1369,24 @@ static void wsd_collect_ns_from_name(const WSDXML_NAME_T *nm, std::vector<std::p
 static void wsd_collect_ns_from_elem(const WSDXML_ELEMENT_T *el, std::vector<std::pair<std::string, std::string>> &ns_out)
 {
     if (!el) return;
-    std::vector<const WSDXML_NODE_T *> work;
+    std::vector<const WSDXML_NODE_T *> stack;
     std::unordered_set<uintptr_t> visited;
-    if (!tt::try_vec_grow(work, 16u)) return;
-    work.push_back(&el->Node);
-    while (!work.empty()) {
-        const WSDXML_NODE_T *cur = work.back();
-        work.pop_back();
-        while (cur && tt_mem_readable(cur, sizeof(*cur))) {
-            if (!tt::try_hash_insert_probe(visited) || !visited.insert((uintptr_t)cur).second) break;
-            if (cur->Type == 0) {
-                const auto *e = (const WSDXML_ELEMENT_T *)cur;
-                if (!tt_mem_readable(e, sizeof(*e))) break;
-                wsd_collect_ns_from_name(e->Name, ns_out);
-                if (e->FirstChild && tt::try_vec_grow(work, work.size() + 1u))
-                    work.push_back((const WSDXML_NODE_T *)e->FirstChild);
-            }
-            cur = cur->Next;
+    if (!tt::try_vec_grow(stack, 16u)) return;
+    stack.push_back(&el->Node);
+    while (!stack.empty()) {
+        const WSDXML_NODE_T *cur = stack.back();
+        if (!cur || !tt_mem_readable(cur, sizeof(*cur)) ||
+            !tt::try_hash_insert_probe(visited) || !visited.insert((uintptr_t)cur).second) {
+            stack.pop_back();
+            continue;
         }
+        stack.back() = cur->Next;
+        if (cur->Type != 0) continue;
+        const auto *e = (const WSDXML_ELEMENT_T *)cur;
+        if (!tt_mem_readable(e, sizeof(*e))) continue;
+        wsd_collect_ns_from_name(e->Name, ns_out);
+        if (e->FirstChild && tt::try_vec_grow(stack, stack.size() + 1u))
+            stack.push_back((const WSDXML_NODE_T *)e->FirstChild);
     }
 }
 
@@ -1415,21 +1415,24 @@ static void wsd_serialize_elem(const WSDXML_ELEMENT_T *el, const std::vector<std
         const WSDXML_NODE_T *cur;
         std::string close_tag;
         const WSDXML_NODE_T *owner;
+        std::unordered_set<uintptr_t> seen_sib;
     };
     std::vector<Frame> stack;
-    std::unordered_set<uintptr_t> visited;
+    std::unordered_set<uintptr_t> active;
     if (!tt::try_vec_grow(stack, 16u)) return;
-    stack.push_back({ &el->Node, {}, nullptr });
+    stack.push_back({ &el->Node, {}, nullptr, {} });
     while (!stack.empty()) {
-        const WSDXML_NODE_T *cur = stack.back().cur;
-        if (!cur || !tt_mem_readable(cur, sizeof(*cur)) || !tt::try_hash_insert_probe(visited) || !visited.insert((uintptr_t)cur).second) {
-            if (!stack.back().close_tag.empty()) {
-                out += "</" + stack.back().close_tag + ">";
-            }
+        Frame &fr = stack.back();
+        const WSDXML_NODE_T *cur = fr.cur;
+        if (!cur || !tt_mem_readable(cur, sizeof(*cur)) ||
+            !tt::try_hash_insert_probe(fr.seen_sib) || !fr.seen_sib.insert((uintptr_t)cur).second) {
+            if (!fr.close_tag.empty()) out += "</" + fr.close_tag + ">";
+            if (fr.owner) active.erase((uintptr_t)fr.owner);
             stack.pop_back();
             continue;
         }
-        stack.back().cur = cur->Next;
+        fr.cur = cur->Next;
+        if (active.count((uintptr_t)cur)) continue;
         if (cur->Type == 1) {
             const auto *tx = (const WSDXML_TEXT_T *)cur;
             if (!tt_mem_readable(tx, sizeof(*tx)) || !tx->Text) continue;
@@ -1457,8 +1460,9 @@ static void wsd_serialize_elem(const WSDXML_ELEMENT_T *el, const std::vector<std
             out += " " + aq + "=\"" + wsd_xml_escape(tt_u16_to_utf8(av16)) + "\"";
         }
         out += ">";
-        if (e->FirstChild && tt::try_vec_grow(stack, stack.size() + 1u)) {
-            stack.push_back({ (const WSDXML_NODE_T *)e->FirstChild, std::move(qname), cur });
+        if (e->FirstChild && tt::try_vec_grow(stack, stack.size() + 1u) && tt::try_hash_insert_probe(active)) {
+            active.insert((uintptr_t)cur);
+            stack.push_back({ (const WSDXML_NODE_T *)e->FirstChild, std::move(qname), cur, {} });
         } else {
             out += "</" + qname + ">";
         }

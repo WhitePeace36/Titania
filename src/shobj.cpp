@@ -203,6 +203,7 @@ bool reg_add(tt_object *o, tt_shobj *s)
         tt::ScopedLock l(g->lock);
         unsigned i = g->n;
         g->e[i] = { o, s, __atomic_load_n(&s->p->seq, __ATOMIC_ACQUIRE) };
+        __atomic_add_fetch(&s->p->tm_pad, 1u, __ATOMIC_SEQ_CST);
         __atomic_store_n(&s->group, g, __ATOMIC_RELEASE); s->slot = i;
         __atomic_store_n(&g->n, i + 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g->ctl, 1, __ATOMIC_RELEASE);
@@ -258,9 +259,7 @@ tt_object *wrap(int fd, tt_shared_page *p, const char *path)   /* the caller hol
         o->u.timer.is_ir_timer = p->tm_is_ir_timer != 0;
         o->u.timer.period_ns = p->tm_period_ns;
     }
-    __atomic_add_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
     if (!reg_add(o, sh)) {
-        __atomic_sub_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
         o->sh = NULL;   /* keep fd and p the caller's when tt_object_release runs */
         free(pdup);
         delete sh;
@@ -663,9 +662,7 @@ bool tt_shobj_promote(tt_object *o)
     if (!tt_object_sd_mirror_to_page(o, fd, p)) { munmap(p, PAGE_SIZE_); close(fd); errno = ENOMEM; return false; }
     tt_shobj *sh = new (std::nothrow) tt_shobj{ p, fd, NULL, file_id(fd) };
     if (!sh) { munmap(p, PAGE_SIZE_); close(fd); return false; }
-    __atomic_add_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
     if (!reg_add(o, sh)) {
-        __atomic_sub_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
         delete sh;
         munmap(p, PAGE_SIZE_);
         close(fd);
@@ -758,18 +755,13 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
 static void shobj_pending_undo(void *vp)
 {
     auto *s = static_cast<tt_shobj *>(vp);
-    if (!s || !s->p) return;
+    if (!s || __atomic_load_n(&s->group, __ATOMIC_ACQUIRE)) return;
+    tt_shared_page *p = __atomic_exchange_n(&s->p, (tt_shared_page *)nullptr, __ATOMIC_ACQ_REL);
+    int fd = __atomic_exchange_n(&s->fd, -1, __ATOMIC_ACQ_REL);
+    if (!p && fd < 0) return;
     tt::KeepErrno ke;
-    if (!__atomic_load_n(&s->group, __ATOMIC_ACQUIRE)) {
-        munmap(s->p, PAGE_SIZE_);
-        if (s->fd >= 0) close(s->fd);
-    }
-}
-static void pns_fd_undo(void *vp)
-{
-    if (!vp) return;
-    tt::KeepErrno ke;
-    close((int)(intptr_t)vp - 1);
+    if (p) munmap(p, PAGE_SIZE_);
+    if (fd >= 0) { ns_release(fd, s->path); close(fd); }
 }
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err, const void *sa)
 {
@@ -784,7 +776,7 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     if (!o) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     char *pdup = strdup(path.c_str());
     char *ndup = strdup(name);
-    tt_shobj *sh = new (std::nothrow) tt_shobj{ nullptr, -1, nullptr, 0 };
+    tt_shobj *sh = new (std::nothrow) tt_shobj{ nullptr, -1, pdup, 0 };
     if (!pdup || !ndup || !sh) {
         free(pdup); free(ndup); delete sh; tt_object_release(o);
         *err = ERROR_NOT_ENOUGH_MEMORY;
@@ -827,31 +819,38 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
                 }
             }
         }
-        if (p) { sh->fd = fd; sh->p = p; }
+        if (p) {
+            __atomic_store_n(&sh->fd, fd, __ATOMIC_RELAXED);
+            __atomic_store_n(&sh->p, p, __ATOMIC_RELEASE);
+        }
     }
     if (!p) {
         sh_undo.end();
         free(pdup); free(ndup); delete sh; tt_object_release(o);
         return NULL;
     }
-    sh->path = pdup;
     sh->id = file_id(fd);
     o->sh = sh;
     if (o->type == TT_OBJ_TIMER) {
         o->u.timer.is_ir_timer = p->tm_is_ir_timer != 0;
         o->u.timer.period_ns = p->tm_period_ns;
     }
-    __atomic_add_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
     if (!reg_add(o, sh)) {
-        __atomic_sub_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
         o->sh = NULL;
-        sh_undo.end();
-        munmap(p, PAGE_SIZE_); ns_release(fd, path.c_str()); close(fd);
+        {
+            NoSuspend region;
+            sh_undo.end();
+            tt_shared_page *up = __atomic_exchange_n(&sh->p, (tt_shared_page *)nullptr, __ATOMIC_ACQ_REL);
+            int ufd = __atomic_exchange_n(&sh->fd, -1, __ATOMIC_ACQ_REL);
+            if (up) munmap(up, PAGE_SIZE_);
+            if (ufd >= 0) { ns_release(ufd, path.c_str()); close(ufd); }
+        }
         free(pdup); free(ndup); delete sh; tt_object_release(o);
         *err = ERROR_NOT_ENOUGH_MEMORY;
         return NULL;
     }
     sh_undo.end();
+    if (o->type == TT_OBJ_TIMER) tt_timer_sync(o);   /* armed: due here too */
     /* test hook (TITANIA_TEST_HOOKS=1): a process that opens (not creates) "TitaniaDieLocked<ms>" holds that
      * object's page lock ms at its first use and exits (tests/shared.c test_die_locked) */
     bool hooks = test_hooks();
@@ -1246,6 +1245,16 @@ pns *pns_list;          /* this process's open namespaces, newest first (an alia
 int pns_count;          /* tt_pns_translate's fast path: none open */
 constexpr int PNS_KIND = 0x504E53;   /* "PNS" */
 
+void pns_fd_undo(void *vp)
+{
+    auto *n = static_cast<pns *>(vp);
+    if (!n) return;
+    int fd = __atomic_exchange_n(&n->fd, -1, __ATOMIC_ACQ_REL);
+    if (fd < 0) return;
+    tt::KeepErrno ke;
+    ns_release(fd, n->path.empty() ? NULL : n->path.c_str());
+    close(fd);
+}
 void pns_destroy(void *d)
 {
     pns *n = (pns *)d;
@@ -1253,8 +1262,11 @@ void pns_destroy(void *d)
     for (pns **pp = &pns_list; *pp; pp = &(*pp)->next)
         if (*pp == n) { *pp = n->next; __atomic_sub_fetch(&pns_count, 1, __ATOMIC_RELEASE); break; }
     pthread_mutex_unlock(&pns_lock);
-    ns_release(n->fd, n->path.empty() ? NULL : n->path.c_str());
-    close(n->fd);
+    int fd = __atomic_exchange_n(&n->fd, -1, __ATOMIC_ACQ_REL);
+    if (fd >= 0) {
+        ns_release(fd, n->path.empty() ? NULL : n->path.c_str());
+        close(fd);
+    }
     delete n;
 }
 static NTSTATUS pns_bd_snapshot(const void *bd, std::unique_ptr<uint8_t[]> &snap, bool nt_probe)
@@ -1350,7 +1362,23 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     std::vector<BYTE> init_sd;
     bool have_init_sd = create && !refused && sa_p && tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, PNS_KIND, sa_p, &init_sd);
     bool have_id = !create || refused || tt_getrandom_full(id, sizeof id);
-    tt::UnwindUndo fd_undo((void *)nullptr, pns_fd_undo, /*at_end=*/true);
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    pns *n = new (std::nothrow) pns{ key, alias_str, path, -1, NULL };
+    if (!n) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    tt::UnwindUndo fd_undo(n, pns_fd_undo, /*at_end=*/true);
+    auto abort_pns = [&](DWORD e) -> HANDLE {
+        {
+            NoSuspend region;
+            fd_undo.end();
+            int cfd = __atomic_exchange_n(&n->fd, -1, __ATOMIC_ACQ_REL);
+            if (cfd >= 0) { ns_release(cfd, n->path.empty() ? NULL : n->path.c_str()); close(cfd); }
+        }
+        delete n;
+        tt_object_release(o);
+        tt_set_last_error(e);
+        return NULL;
+    };
     {
         NoSuspend region;
         fd = ns_open(path, create && !refused, &fresh, &err, pns_ready);
@@ -1367,55 +1395,44 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
                 tt_flock_eintr_blocked(fd, LOCK_SH);
             }
         }
-        if (fd >= 0) fd_undo.held((void *)(intptr_t)(fd + 1));
+        if (fd >= 0) __atomic_store_n(&n->fd, fd, __ATOMIC_RELEASE);
     }
     if (fd >= 0 && !fresh) {
         ssize_t pr;
         do { pr = pread(fd, id, sizeof id, 0); } while (pr < 0 && errno == EINTR);
-        if (pr != (ssize_t)sizeof id) { fd_undo.end(); ns_release(fd, path.c_str()); close(fd); fd = -1; err = ERROR_FILE_NOT_FOUND; }
+        if (pr != (ssize_t)sizeof id) return abort_pns(ERROR_FILE_NOT_FOUND);
     }
-    if (fd < 0) { fd_undo.end(); tt_set_last_error(err); return NULL; }
+    if (fd < 0) return abort_pns(err);
     DWORD final_access = access;
     if (!create) {
         std::vector<BYTE> cur_sd;
         tt_sd_tail_get(fd, TT_SD_TAIL_OFF, &cur_sd);
         DWORD check_acc = access ? (access & ~0x00800000u) : 0x000F000Fu;
         DWORD granted_sd = 0;
-        if (DWORD ae = tt_sd_buf_access_check(cur_sd, TT_OBJ_CUSTOM, PNS_KIND, check_acc, &granted_sd)) {
-            fd_undo.end(); ns_release(fd, path.c_str()); close(fd);
-            tt_set_last_error(ae);
-            return NULL;
-        }
+        if (DWORD ae = tt_sd_buf_access_check(cur_sd, TT_OBJ_CUSTOM, PNS_KIND, check_acc, &granted_sd))
+            return abort_pns(ae);
         if (access && (access & 0x02000000u) && granted_sd) final_access = granted_sd | 0x00800000u;
     }
     /* a namespace is its boundary plus its creation: objects of a destroyed one (or one whose last handle
      * closed) are not those of a new one with the same boundary, whose directory starts empty as on Windows */
-    for (uint8_t b : id) { char x[3]; snprintf(x, sizeof x, "%02x", b); key += x; }
-    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) { fd_undo.end(); ns_release(fd, path.empty() ? NULL : path.c_str()); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }   /* as pns_destroy */
-    pns *n = new (std::nothrow) pns{ key, alias_str, path, fd, NULL };
-    if (!n) { tt_object_release(o); fd_undo.end(); ns_release(fd, path.empty() ? NULL : path.c_str()); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    o->u.custom.data = n; o->u.custom.destroy = pns_destroy; o->u.custom.kind = PNS_KIND;
-    fd_undo.end();
+    for (uint8_t b : id) { char x[3]; snprintf(x, sizeof x, "%02x", b); n->key += x; }
     if (have_init_sd) tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
-    pthread_mutex_lock(&pns_lock);
     bool dup_alias = false;
-    if (!n->alias.empty()) {
-        for (pns *cur = pns_list; cur; cur = cur->next) {
-            if (cur->alias == n->alias) { dup_alias = true; break; }
+    {
+        tt::ScopedLock l(pns_lock);
+        if (!n->alias.empty()) {
+            for (pns *cur = pns_list; cur; cur = cur->next) {
+                if (cur->alias == n->alias) { dup_alias = true; break; }
+            }
+        }
+        if (!dup_alias) {
+            o->u.custom.data = n; o->u.custom.destroy = pns_destroy; o->u.custom.kind = PNS_KIND;
+            n->next = pns_list; pns_list = n;
+            __atomic_add_fetch(&pns_count, 1, __ATOMIC_RELEASE);
+            fd_undo.end();
         }
     }
-    if (!dup_alias) {
-        n->next = pns_list; pns_list = n;
-        __atomic_add_fetch(&pns_count, 1, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&pns_lock);
-    if (dup_alias) {
-        /* Delegate teardown to pns_destroy -> ns_release so a concurrently opened namespace file is never unlinked. */
-        tt_object_release(o);
-        tt_set_last_error(ERROR_ALREADY_EXISTS);
-        return NULL;
-    }
+    if (dup_alias) return abort_pns(ERROR_ALREADY_EXISTS);
     HANDLE h;
     if (final_access) {
         h = tt_handle_alloc_counted(o, final_access, inherit || (create && tt_sa_inherit(sa_p)), false);

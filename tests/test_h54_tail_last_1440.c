@@ -321,7 +321,7 @@ static void test_loader_file_net_shobj(void)
     memset(&sps, 0xCC, sizeof sps);
     CHECK(GetSystemPowerStatus(&sps), "GetSystemPowerStatus");
 
-    /* shobj: named mutex + private namespace (H54-DLK-09) */
+    /* shobj: named mutex, armed named waitable timer (tt_timer_sync), and private namespace (H54-DLK-09) */
     WCHAR mname[128];
     wsprintfW(mname, L"Local\\h54_tail_mtx_%lu", (unsigned long)GetCurrentProcessId());
     HANDLE m1 = CreateMutexW(NULL, FALSE, mname);
@@ -330,6 +330,23 @@ static void test_loader_file_net_shobj(void)
     CHECK(m2 != NULL, "OpenMutexW named");
     if (m2) CloseHandle(m2);
     if (m1) CloseHandle(m1);
+
+    WCHAR tname[128];
+    wsprintfW(tname, L"Local\\h54_tail_tmr_%lu", (unsigned long)GetCurrentProcessId());
+    HANDLE tm1 = CreateWaitableTimerW(NULL, TRUE, tname);
+    CHECK(tm1 != NULL, "CreateWaitableTimerW named");
+    if (tm1) {
+        LARGE_INTEGER due;
+        due.QuadPart = -200000LL; /* 20 ms */
+        CHECK(SetWaitableTimer(tm1, &due, 0, NULL, NULL, FALSE), "SetWaitableTimer");
+        HANDLE tm2 = OpenWaitableTimerW(SYNCHRONIZE, FALSE, tname);
+        CHECK(tm2 != NULL, "OpenWaitableTimerW");
+        if (tm2) {
+            CHECK(WaitForSingleObject(tm2, 2000) == WAIT_OBJECT_0, "armed named timer fires");
+            CloseHandle(tm2);
+        }
+        CloseHandle(tm1);
+    }
 
     WCHAR bname[64], alias[64];
     wsprintfW(bname, L"H54TailBD_%lu", (unsigned long)GetCurrentProcessId());
