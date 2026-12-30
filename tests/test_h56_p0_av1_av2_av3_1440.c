@@ -671,7 +671,11 @@ static void test_nt_syscalls(void *noaccess)
     /* 4b. H56-ABI-01 + H56-AV-03: NtCreateThreadEx */
     if (pCTEx) {
         HANDLE th = NULL;
-        NTSTATUS st = pCTEx(&th, THREAD_ALL_ACCESS, &perm_oa, GetCurrentProcess(), (void *)dummy_thread_proc, NULL, 0, 0, 0, 0, NULL);
+        /* Bad attrs pointer takes precedence over OBJ_PERMANENT */
+        NTSTATUS st = pCTEx(&th, THREAD_ALL_ACCESS, &perm_oa, GetCurrentProcess(), (void *)dummy_thread_proc, NULL, 0, 0, 0, 0, noaccess);
+        CHECK(st == STATUS_ACCESS_VIOLATION && th == NULL, "NtCreateThreadEx bad attrs vs OBJ_PERMANENT st=0x%lx", (unsigned long)st);
+
+        st = pCTEx(&th, THREAD_ALL_ACCESS, &perm_oa, GetCurrentProcess(), (void *)dummy_thread_proc, NULL, 0, 0, 0, 0, NULL);
         CHECK(st == STATUS_PRIVILEGE_NOT_HELD && th == NULL, "NtCreateThreadEx OBJ_PERMANENT st=0x%lx", (unsigned long)st);
 
         /* PAGE_GUARD on AttributeList -> STATUS_GUARD_PAGE_VIOLATION */
@@ -717,16 +721,37 @@ static void test_nt_syscalls(void *noaccess)
         ci.Size = sizeof(ci);
         ci.State = 0; /* PsCreateInitialState */
 
-        /* ProcessObjectAttributes with OBJ_PERMANENT -> STATUS_PRIVILEGE_NOT_HELD */
-        NTSTATUS st = pCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, &perm_oa, NULL, 0, 0, noaccess, &ci, noaccess);
+        /* Minimal valid ProcessParameters + AttributeList */
+        BYTE rupp[1024];
+        memset(rupp, 0, sizeof(rupp));
+        ((ULONG *)rupp)[0] = sizeof(rupp); /* MaximumLength */
+        ((ULONG *)rupp)[1] = 512;          /* Length */
+        ((ULONG *)rupp)[2] = 1;            /* RTL_USER_PROC_PARAMS_NORMALIZED */
+        WCHAR img_nt[] = L"\\??\\C:\\Windows\\System32\\cmd.exe";
+        PS_ATTR_LIST1_ al;
+        memset(&al, 0, sizeof(al));
+        al.TotalLength = sizeof(al);
+        al.Attrs[0].Attribute = 0x00020005u; /* PS_ATTRIBUTE_IMAGE_NAME */
+        al.Attrs[0].Size = sizeof(img_nt) - sizeof(WCHAR);
+        al.Attrs[0].ValuePtr = img_nt;
+
+        /* Bad ProcessParameters / AttributeList take precedence over OBJ_PERMANENT */
+        NTSTATUS st = pCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, &perm_oa, NULL, 0, 0, noaccess, &ci, &al);
+        CHECK(st == STATUS_ACCESS_VIOLATION, "NtCreateUserProcess bad ProcessParameters vs OBJ_PERMANENT st=0x%lx", (unsigned long)st);
+
+        st = pCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, &perm_oa, NULL, 0, 0, rupp, &ci, noaccess);
+        CHECK(st == STATUS_ACCESS_VIOLATION, "NtCreateUserProcess bad AttributeList vs OBJ_PERMANENT st=0x%lx", (unsigned long)st);
+
+        /* Valid params + ProcessObjectAttributes OBJ_PERMANENT -> STATUS_PRIVILEGE_NOT_HELD */
+        st = pCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, &perm_oa, NULL, 0, 0, rupp, &ci, &al);
         CHECK(st == STATUS_PRIVILEGE_NOT_HELD, "NtCreateUserProcess proc OBJ_PERMANENT st=0x%lx", (unsigned long)st);
 
-        /* ThreadObjectAttributes with OBJ_PERMANENT -> STATUS_PRIVILEGE_NOT_HELD */
-        st = pCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, &perm_oa, 0, 0, noaccess, &ci, noaccess);
+        /* Valid params + ThreadObjectAttributes OBJ_PERMANENT -> STATUS_PRIVILEGE_NOT_HELD */
+        st = pCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, &perm_oa, 0, 0, rupp, &ci, &al);
         CHECK(st == STATUS_PRIVILEGE_NOT_HELD, "NtCreateUserProcess thr OBJ_PERMANENT st=0x%lx", (unsigned long)st);
 
-        /* Unmapped ProcessParameters -> STATUS_ACCESS_VIOLATION */
-        st = pCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, noaccess, &ci, noaccess);
+        /* Unmapped ProcessParameters without OBJ_PERMANENT -> STATUS_ACCESS_VIOLATION */
+        st = pCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, noaccess, &ci, &al);
         CHECK(st == STATUS_ACCESS_VIOLATION, "NtCreateUserProcess bad ProcessParameters st=0x%lx", (unsigned long)st);
     }
 }

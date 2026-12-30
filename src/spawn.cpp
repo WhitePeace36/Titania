@@ -7588,10 +7588,6 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     tt_probed_oa proc_oa, thr_oa;
     if (NTSTATUS st = tt_probe_oa_copy(ProcessObjectAttributes, &proc_oa, true, true)) return st;
     if (NTSTATUS st = tt_probe_oa_copy(ThreadObjectAttributes, &thr_oa, true, true)) return st;
-    if (((proc_oa.present && (proc_oa.local_oa.Attributes & 0x10u /* OBJ_PERMANENT */)) ||
-         (thr_oa.present && (thr_oa.local_oa.Attributes & 0x10u /* OBJ_PERMANENT */))) &&
-        !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
-        return (NTSTATUS)0xC0000061u; /* STATUS_PRIVILEGE_NOT_HELD */
     bool proc_inherit = proc_oa.present && (proc_oa.local_oa.Attributes & J_OBJ_INHERIT) != 0;
     bool thread_inherit = thr_oa.present && (thr_oa.local_oa.Attributes & J_OBJ_INHERIT) != 0;
     struct { DWORD n; void *sd; BOOL inh; } proc_sa_box = { sizeof proc_sa_box, proc_oa.present ? proc_oa.local_oa.SecurityDescriptor : nullptr, proc_inherit },
@@ -7794,6 +7790,10 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         }
     }
     if (!has_image_name) return UP_INVALID_PARAMETER;
+    if (((proc_oa.present && (proc_oa.local_oa.Attributes & 0x10u /* OBJ_PERMANENT */)) ||
+         (thr_oa.present && (thr_oa.local_oa.Attributes & 0x10u /* OBJ_PERMANENT */))) &&
+        !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061u; /* STATUS_PRIVILEGE_NOT_HELD */
 
     /* Validate debug port, token (on NULL), and job list handles before opening the image / spawning */
     if (has_debug) {
@@ -7981,42 +7981,53 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     if (opt.job_hold) spawn_joined(proc_hold.get());
 
     /* 8. Write output attributes, CreateInfo->SuccessState, and process/thread handles */
+    bool poked = true;
     CLIENT_ID_ cid = { (HANDLE)(uintptr_t)pi.dwProcessId, (HANDLE)(uintptr_t)pi.dwThreadId };
     for (const out_slot &s : out_cid) {
-        memcpy(s.ptr, &cid, sizeof cid);
-        if (s.ret) { SIZE_T sz = sizeof cid; memcpy(s.ret, &sz, sizeof sz); }
+        if (!tt_probe_poke_copy(s.ptr, &cid, sizeof cid)) { poked = false; break; }
+        if (s.ret) { SIZE_T sz = sizeof cid; if (!tt_probe_poke_copy(s.ret, &sz, sizeof sz)) { poked = false; break; } }
     }
-    for (const out_slot &s : out_img) {
-        memcpy(s.ptr, &sii, sizeof sii);
-        if (s.ret) { SIZE_T sz = sizeof sii; memcpy(s.ret, &sz, sizeof sz); }
+    if (poked) {
+        for (const out_slot &s : out_img) {
+            if (!tt_probe_poke_copy(s.ptr, &sii, sizeof sii)) { poked = false; break; }
+            if (s.ret) { SIZE_T sz = sizeof sii; if (!tt_probe_poke_copy(s.ret, &sz, sizeof sz)) { poked = false; break; } }
+        }
     }
-    if (!out_teb.empty()) {
+    if (poked && !out_teb.empty()) {
         void *teb = nullptr;
         if (tt::Ref tr = tt::handle(pi.hThread, TT_OBJ_THREAD)) teb = tt_rthread_teb(tr.get());
 #if TT_64
         if (sii.Machine == 0x014Cu && (uintptr_t)teb >= 0x2000u) teb = (uint8_t *)teb - 0x2000u;
 #endif
         for (const out_slot &s : out_teb) {
-            memcpy(s.ptr, &teb, sizeof teb);
-            if (s.ret) { SIZE_T sz = sizeof teb; memcpy(s.ret, &sz, sizeof sz); }
+            if (!tt_probe_poke_copy(s.ptr, &teb, sizeof teb)) { poked = false; break; }
+            if (s.ret) { SIZE_T sz = sizeof teb; if (!tt_probe_poke_copy(s.ret, &sz, sizeof sz)) { poked = false; break; } }
         }
     }
 
-    uint64_t peb = tt_spawn_peb(pi.hProcess, tt_linux_id(pi.dwProcessId));
-    memset(&ci, 0, sizeof ci);
-    ci.Size = sizeof(PS_CREATE_INFO_);
-    ci.State = PsCreateSuccess;
-    ci.SuccessState.CurrentParameterFlags = pp.Flags;
-    if (sii.Machine == 0x014Cu && peb <= 0xFFFFFFFFull) {
-        ci.SuccessState.PebAddressWow64 = (ULONG)peb;
-        ci.SuccessState.PebAddressNative = peb >= 0x1000u ? peb - 0x1000u : peb;
-    } else {
-        ci.SuccessState.PebAddressNative = peb;
+    uint64_t peb = poked ? tt_spawn_peb(pi.hProcess, tt_linux_id(pi.dwProcessId)) : 0;
+    if (poked) {
+        memset(&ci, 0, sizeof ci);
+        ci.Size = sizeof(PS_CREATE_INFO_);
+        ci.State = PsCreateSuccess;
+        ci.SuccessState.CurrentParameterFlags = pp.Flags;
+        if (sii.Machine == 0x014Cu && peb <= 0xFFFFFFFFull) {
+            ci.SuccessState.PebAddressWow64 = (ULONG)peb;
+            ci.SuccessState.PebAddressNative = peb >= 0x1000u ? peb - 0x1000u : peb;
+        } else {
+            ci.SuccessState.PebAddressNative = peb;
+        }
+        if (!tt_probe_poke_copy(CreateInfo, &ci, sizeof ci) ||
+            !tt_probe_poke_copy(ProcessHandle, &pi.hProcess, sizeof(HANDLE)) ||
+            !tt_probe_poke_copy(ThreadHandle, &pi.hThread, sizeof(HANDLE)))
+            poked = false;
     }
-    memcpy(CreateInfo, &ci, sizeof ci);
-
-    memcpy(ProcessHandle, &pi.hProcess, sizeof(HANDLE));
-    memcpy(ThreadHandle, &pi.hThread, sizeof(HANDLE));
+    if (!poked) {
+        tt_spawn_terminate(pi.hProcess, 0);
+        tt_handle_close_if(pi.hThread, thr_hold.get());
+        tt_handle_close_if(pi.hProcess, proc_hold.get());
+        return UP_ACCESS_VIOLATION;
+    }
     TT_TRACE("NtCreateUserProcess: pid=%u tid=%u hproc=%p hthr=%p peb=%#llx\n",
              (unsigned)pi.dwProcessId, (unsigned)pi.dwThreadId, pi.hProcess, pi.hThread, (unsigned long long)peb);
     return UP_SUCCESS;

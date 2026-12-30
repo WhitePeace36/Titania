@@ -3125,15 +3125,12 @@ static WINAPI NTSTATUS tt_NtCreateThread(HANDLE *out, DWORD access, const OA_ *o
 #endif
     struct PS_ATTR_ { ULONG_PTR Attribute; SIZE_T Size; void *ValuePtr; SIZE_T *ReturnLength; };
     struct PS_LIST_ { SIZE_T TotalLength; PS_ATTR_ Attrs[1]; } attrs{};
-    CLIENT_ID_ local_cid{};
     if (cid) {
         attrs.TotalLength = sizeof attrs;
-        attrs.Attrs[0] = { 0x10003 /* PS_ATTRIBUTE_CLIENT_ID */, sizeof local_cid, &local_cid, nullptr };
+        attrs.Attrs[0] = { 0x10003 /* PS_ATTRIBUTE_CLIENT_ID */, sizeof *cid, cid, nullptr };
     }
-    NTSTATUS r = tt_nt_create_thread_ex_internal(out, access, oa, process, start, arg, suspended ? 1u : 0u, 0, 0, 0,
-                                                 cid ? &attrs : nullptr, true, true, false);
-    if (r == ST_OK && cid && !tt_probe_poke_copy(cid, &local_cid, sizeof local_cid)) return ST_ACCESS_VIOLATION;
-    return r;
+    return tt_nt_create_thread_ex_internal(out, access, oa, process, start, arg, suspended ? 1u : 0u, 0, 0, 0,
+                                           cid ? &attrs : nullptr, true, true, false);
 }
 
 static WINAPI NTSTATUS tt_NtCreatePagingFile(const UNICODE_STRING *name, const int64_t *min_sz,

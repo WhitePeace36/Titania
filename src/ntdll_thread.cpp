@@ -275,8 +275,6 @@ static WINAPI NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const
             oa_attrs = oa->Attributes;
         }
     }
-    if ((oa_attrs & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
-        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     struct out_attr { void *val; SIZE_T *ret; SIZE_T sz; bool is_cid; };
     std::vector<out_attr> outs;
     bool want_cid = false, want_teb = false;
@@ -338,6 +336,11 @@ static WINAPI NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const
         pid_t rpid_chk = 0;
         if (NTSTATUS st = tt_vm_target_nt(process, 0x0002 /* PROCESS_CREATE_THREAD */, &rpid_chk)) return st;
         return ST_ACCESS_DENIED;
+    }
+    if ((oa_attrs & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */)) {
+        pid_t rpid_chk = 0;
+        if (NTSTATUS st = tt_vm_target_nt(process, 0x0002 /* PROCESS_CREATE_THREAD */, &rpid_chk)) return st;
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     }
     HANDLE h = NULL;
     CLIENT_ID_ cid_val = {};

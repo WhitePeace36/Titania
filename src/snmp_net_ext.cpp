@@ -5647,8 +5647,14 @@ static WINAPI DWORD tt_SnmpGetPduData(HANDLE pdu, DWORD *t, DWORD *req, DWORD *e
     }
     if ((t && !tt_poke_copy(t, &ot, sizeof ot)) || (req && !tt_poke_copy(req, &oreq, sizeof oreq)) ||
         (err && !tt_poke_copy(err, &oerr, sizeof oerr)) || (idx && !tt_poke_copy(idx, &oidx, sizeof oidx)) ||
-        (vbl && !tt_poke_copy(vbl, &ovbl, sizeof ovbl)))
+        (vbl && !tt_poke_copy(vbl, &ovbl, sizeof ovbl))) {
+        if (ovbl) {
+            auto &st = wsnmp_state();
+            tt::ScopedLock lk(st.mu);
+            st.vbls.erase(ovbl);
+        }
         return SNMPAPI_FAILURE_;
+    }
     return SNMPAPI_SUCCESS_;
 }
 
