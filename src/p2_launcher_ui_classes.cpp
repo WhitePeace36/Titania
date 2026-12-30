@@ -176,8 +176,8 @@ static bool pidl_to_path_u16(const void *pidl, std::u16string &out)
             out.assign(reinterpret_cast<const char16_t *>(buf.data()), len);
             return true;
         }
-        if (!buf[0] || cap > 0x40000000u) return false;
-        cap *= 2u;
+        if (!buf[0] || cap == UINT32_MAX) return false;
+        cap = cap <= UINT32_MAX / 2u ? cap * 2u : UINT32_MAX;
     }
 }
 

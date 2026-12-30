@@ -506,17 +506,7 @@ static bool has_streams(const char *u, bool copying)
         tt::ScopedWrLock l(lock);
         if (!read_before) read_before = new (std::nothrow) std::unordered_set<std::pair<dev_t, ino_t>, DirIdHash>();
         if (read_before && !read_before->count({ st.st_dev, st.st_ino })) {
-            size_t next_sz = read_before->size() + 1;
-            size_t bc = read_before->bucket_count();
-            size_t need = sizeof(std::pair<dev_t, ino_t>) + 64u;
-            bool ok = true;
-            if (next_sz >= bc) {
-                size_t grow_b = bc > 16u ? bc : 16u;
-                size_t bbytes = 0;
-                ok = tt::checked_mul(grow_b, (size_t)3u * sizeof(void *), &bbytes) &&
-                     tt::checked_add(need, bbytes, &need);
-            }
-            if (ok && tt::try_alloc_probe(need) && read_before->insert({ st.st_dev, st.st_ino }).second)
+            if (tt::try_hash_insert_probe(*read_before) && read_before->insert({ st.st_dev, st.st_ino }).second)
                 __atomic_fetch_add(&read_before_count, 1u, __ATOMIC_RELEASE);
         }
     }

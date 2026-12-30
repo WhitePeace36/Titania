@@ -2802,12 +2802,7 @@ static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWOR
             tt::ScopedLock lk(dwm_attr_lock);
             auto it = dwm_attr_map.find(h);
             if (it == dwm_attr_map.end()) {
-                size_t bc = dwm_attr_map.bucket_count();
-                size_t nb = (dwm_attr_map.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
-                size_t rehash_b = 0, need = 0;
-                if (!tt::checked_mul(nb, 3u * sizeof(void *), &rehash_b) ||
-                    !tt::checked_add(rehash_b, sizeof(decltype(dwm_attr_map)::value_type) + 64u, &need) ||
-                    !tt::try_alloc_probe(need))
+                if (!tt::try_hash_insert_probe(dwm_attr_map))
                     return E_OUTOFMEMORY;
                 it = dwm_attr_map.emplace(h, dwm_attr_state{ w }).first;
             }

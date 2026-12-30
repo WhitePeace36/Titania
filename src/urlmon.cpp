@@ -32,6 +32,7 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
+#include "util/host_io.h"
 #include "util/save_beside.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
@@ -7674,10 +7675,9 @@ class SpillBody {
     ULONGLONG size_ = 0;
     bool write(const BYTE *p, size_t n)
     {
-        auto wf = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
         while (n) {
             DWORD part = (DWORD)std::min<size_t>(n, 1u << 30), wr = 0;
-            if (!wf || !wf(h_, p, part, &wr, nullptr) || wr != part) return false;
+            if (!tt_file_write_host(h_, p, part, &wr) || wr != part) return false;
             p += part; n -= part;
         }
         return true;
@@ -7801,9 +7801,8 @@ static bool stream_file_to_spill(const std::u16string &path, SpillBody &body, BY
     if (sniff_got) *sniff_got = 0;
     if (path.empty()) return false;
     auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto rf = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
     auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    if (!cf || !rf || !ch) return false;
+    if (!cf || !ch) return false;
     HANDLE h = cf((const WCHAR *)path.c_str(), 0x80000000u /* GENERIC_READ */, 7 /* FILE_SHARE_READ|WRITE|DELETE */,
                   nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) return false;
@@ -7812,7 +7811,7 @@ static bool stream_file_to_spill(const std::u16string &path, SpillBody &body, BY
     bool ok = true;
     for (;;) {
         DWORD rd = 0;
-        if (!rf(h, buf, sizeof(buf), &rd, nullptr)) { ok = false; break; }
+        if (!tt_file_read_host(h, buf, sizeof(buf), &rd)) { ok = false; break; }
         if (rd == 0) break;
         if (sniff && sg < sniff_cap) {
             DWORD take = std::min<DWORD>(rd, sniff_cap - sg);
@@ -10045,10 +10044,9 @@ public:
 
             auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
             auto gfs = api<DWORD (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetFileSize");
-            auto rf = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
             auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
             auto csh = api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_um **)>("ole32", "CreateStreamOnHGlobal");
-            if (!cf || !gfs || !rf || !ch || !csh) return E_FAIL_;
+            if (!cf || !gfs || !ch || !csh) return E_FAIL_;
 
             HANDLE hFile = cf((const WCHAR *)wk->dos.c_str(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */,
                               nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
@@ -10073,7 +10071,7 @@ public:
                 if (lo > 0) {
                     void *ptr = tt_GlobalLock(hMem);
                     if (!ptr) return E_OUTOFMEMORY_;
-                    ok = rf(hFile, ptr, lo, &got, nullptr);
+                    ok = tt_file_read_host(hFile, ptr, lo, &got);
                     tt_GlobalUnlock(hMem);
                 }
                 refs.undo(hFile);
@@ -14430,11 +14428,10 @@ static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *
     if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_FAIL_;
 
     auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto wf = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
     auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
     auto gfa = api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
-    if (!cf || !wf || !ch) { stm->Release(); return E_FAIL_; }
+    if (!cf || !ch) { stm->Release(); return E_FAIL_; }
 
     /* TDA-1: preserve an existing regular file by downloading to a sibling temp file first,
      * atomically renaming over target only on full success. Read-only/hidden/system/dir/locked
@@ -14501,7 +14498,7 @@ static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *
         if (FAILED(rhr)) { write_hr = rhr; break; }
         if (rd) {
             DWORD wr = 0;
-            if (!wf(hFile, buf, (DWORD)rd, &wr, nullptr) || wr != (DWORD)rd) {
+            if (!tt_file_write_host(hFile, buf, (DWORD)rd, &wr) || wr != (DWORD)rd) {
                 write_hr = E_FAIL_;
                 break;
             }

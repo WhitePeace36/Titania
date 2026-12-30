@@ -20,6 +20,7 @@
 #include "util/file_url.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/host_io.h"
 #include "util/istream_read.h"
 #include "util/guid.h"
 #include "util/keep_errno.h"
@@ -4380,12 +4381,10 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
                 return INET_E_RESOURCE_NOT_FOUND_;
 
             using fn_create_file_w = HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-            using fn_read_file = BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *);
             using fn_close_handle = BOOL (WINAPI *)(HANDLE);
             auto pCreateFileW = (fn_create_file_w)tt_builtin_lookup("kernel32", "CreateFileW");
-            auto pReadFile = (fn_read_file)tt_builtin_lookup("kernel32", "ReadFile");
             auto pCloseHandle = (fn_close_handle)tt_builtin_lookup("kernel32", "CloseHandle");
-            if (!pCreateFileW || !pReadFile || !pCloseHandle) return INET_E_RESOURCE_NOT_FOUND_;
+            if (!pCreateFileW || !pCloseHandle) return INET_E_RESOURCE_NOT_FOUND_;
 
             HANDLE hf = pCreateFileW((LPCWSTR)fpath.c_str(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */,
                                      nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
@@ -4395,7 +4394,7 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
             if (!tmp) { pCloseHandle(hf); return E_OUTOFMEMORY; }
             for (;;) {
                 DWORD got = 0;
-                if (!pReadFile(hf, tmp, 65536, &got, nullptr)) {
+                if (!tt_file_read_host(hf, tmp, 65536, &got)) {
                     DWORD err = tt_get_last_error();
                     delete[] tmp;
                     pCloseHandle(hf);

@@ -25,6 +25,7 @@
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/host_io.h"
 #include "util/istream_read.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
@@ -4606,10 +4607,8 @@ public:
             reset_doc();
             return S_OK;
         }
-        auto gfs = api_fn<DWORD (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetFileSize");
-        auto read_f = api_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
         auto close_h = api_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-        if (!gfs || !read_f || !close_h) return E_FAIL;
+        if (!close_h) return E_FAIL;
         HANDLE hf = tt_open_local_url_file(s, false);
         if (hf == (HANDLE)(LONG_PTR)-1) return (HRESULT)0x800C0005 /* INET_E_RESOURCE_NOT_FOUND */;
         tt::TryBuf xml_buf;
@@ -4618,7 +4617,7 @@ public:
         if (!chunk) { close_h(hf); return E_OUTOFMEMORY; }
         for (;;) {
             DWORD got = 0;
-            if (!read_f(hf, chunk.get(), (DWORD)kXmlChunk, &got, nullptr)) { close_h(hf); return E_FAIL; }
+            if (!tt_file_read_host(hf, chunk.get(), (DWORD)kXmlChunk, &got)) { close_h(hf); return E_FAIL; }
             if (got == 0) break;
             if (!xml_buf.append(chunk.get(), got)) { close_h(hf); return E_OUTOFMEMORY; }
         }
@@ -10271,10 +10270,9 @@ class PackageObj final : public IOleObject_ {
 
             auto get_tmp = api_fn<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
             auto create_f = api_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-            auto write_f = api_fn<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
             auto close_h = api_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
             auto del_f = api_fn<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
-            if (get_tmp && create_f && write_f && close_h && del_f) {
+            if (get_tmp && create_f && close_h && del_f) {
                 WCHAR tmpdir[512] = {};
                 DWORD n = get_tmp(512, tmpdir);
                 if (n > 0 && n < 512) {
@@ -10287,7 +10285,7 @@ class PackageObj final : public IOleObject_ {
                         uint32_t done = 0;
                         while (done < payload_len) { /* WriteFile may write partially */
                             DWORD wr = 0;
-                            if (!write_f(hf, payload + done, payload_len - done, &wr, nullptr) || wr == 0) break;
+                            if (!tt_file_write_host(hf, payload + done, payload_len - done, &wr) || wr == 0) break;
                             done += wr;
                         }
                         close_h(hf);

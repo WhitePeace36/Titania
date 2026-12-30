@@ -735,14 +735,7 @@ void dcomp_live_reg(const void *iface, void *obj, LONG *refs, DCompKind kind)
     auto &m = dcomp_live().map;
     auto it = m.find(iface);
     if (it != m.end()) { it->second = { obj, refs, kind }; return; }
-    size_t need = 64u;
-    if (m.size() + 1 >= m.bucket_count()) {
-        size_t rb = 0;
-        if (!tt::checked_mul(std::max<size_t>(16u, m.bucket_count()), 3u * sizeof(void *), &rb) ||
-            !tt::checked_add(need, rb, &need))
-            return;
-    }
-    if (!tt::try_alloc_probe(need)) return;
+    if (!tt::try_hash_insert_probe(m)) return;
     m.emplace(iface, DCompLiveEntry{ obj, refs, kind });
 }
 void dcomp_live_unreg(const void *iface, const LONG *refs)
@@ -6049,16 +6042,7 @@ struct DCompEffectObj final : IDCompEffectBlob {
     bool register_live()
     {
         tt::ScopedLock l(g_dcomp_eff_mu);
-        size_t need = sizeof(void *) + 64u, next_sz = 0;
-        if (!tt::checked_add(g_dcomp_eff_objs.size(), (size_t)1u, &next_sz)) return false;
-        size_t bc = g_dcomp_eff_objs.bucket_count();
-        if (bc == 0 || next_sz >= bc) {
-            size_t rb = 0;
-            if (!tt::checked_mul(bc >= 16u ? bc : (size_t)16u, (size_t)3u * sizeof(void *), &rb) ||
-                !tt::checked_add(need, rb, &need))
-                return false;
-        }
-        if (!tt::try_alloc_probe(need)) return false;
+        if (!tt::try_hash_insert_probe(g_dcomp_eff_objs)) return false;
         g_dcomp_eff_objs.insert(static_cast<IDCompEffectBlob *>(this));
         return true;
     }

@@ -19,6 +19,7 @@
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/host_io.h"
 #include "util/io_threads.h"
 #include "util/istream_read.h"
 #include "util/live_com.h"
@@ -979,7 +980,6 @@ public:
         if (!box_) return E_FAIL;
         if (!cb) return S_OK;
         auto sfpe = (BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD))tt_builtin_lookup("kernel32", "SetFilePointerEx");
-        auto rdf = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_builtin_lookup("kernel32", "ReadFile");
         std::vector<uint8_t> chunk(cb < 65536u ? (size_t)cb : 65536u);
         ULONG total = 0;
         while (total < cb) {
@@ -992,7 +992,7 @@ public:
                 if (!sfpe(box_->h, (int64_t)pos_, nullptr, 0)) {
                     err = last_err();
                 } else {
-                    ok = rdf(box_->h, chunk.data(), want, &got, nullptr);
+                    ok = tt_file_read_host(box_->h, chunk.data(), want, &got);
                     if (!ok) err = last_err();
                     else pos_ += got;
                 }
@@ -1016,7 +1016,6 @@ public:
         if (!box_) return E_FAIL;
         if (!cb) return S_OK;
         auto sfpe = (BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD))tt_builtin_lookup("kernel32", "SetFilePointerEx");
-        auto wrf = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_builtin_lookup("kernel32", "WriteFile");
         std::vector<uint8_t> chunk(cb < 65536u ? (size_t)cb : 65536u);
         ULONG total = 0;
         while (total < cb) {
@@ -1030,7 +1029,7 @@ public:
                 if (!sfpe(box_->h, (int64_t)pos_, nullptr, 0)) {
                     err = last_err();
                 } else {
-                    ok = wrf(box_->h, chunk.data(), want, &wr, nullptr);
+                    ok = tt_file_write_host(box_->h, chunk.data(), want, &wr);
                     if (!ok) err = last_err();
                     else pos_ += wr;
                 }

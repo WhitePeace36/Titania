@@ -3157,20 +3157,6 @@ void *navigate_one_step(void *huianode, int dir)
     return nullptr;
 }
 
-template <class MapOrSet>
-static inline bool uia_hash_insert_oom_ok(const MapOrSet &c)
-{
-    size_t need = sizeof(typename MapOrSet::value_type) + 64u;
-    if (c.size() + 1u >= c.bucket_count()) {
-        size_t nb = std::max<size_t>(c.bucket_count(), (size_t)16u);
-        size_t bbytes = 0;
-        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) ||
-            !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 /* Build a 2D SAFEARRAY [1][1 + props.size()] and tree_struct L"P)" for a single node */
 HRESULT build_single_node_cache(void *hnode, const std::vector<int> &props, SAFEARRAY **out_req, BSTR *tree_struct)
 {
@@ -3284,7 +3270,7 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
                 tt_UiaNodeRelease(n);
                 return;
             }
-            if (!uia_hash_insert_oom_ok(st->seen)) {
+            if (!tt::try_hash_insert_probe(st->seen)) {
                 oom = true;
                 n_u.end();
                 tt_UiaNodeRelease(n);
@@ -5904,7 +5890,7 @@ public:
     }
     static bool insert_event_locked(UiaEventSub *sub)
     {
-        if (!uia_hash_insert_oom_ok(g_events)) return false;
+        if (!tt::try_hash_insert_probe(g_events)) return false;
         sub->handle = g_next_event_handle++;
         g_events[sub->handle] = sub;
         __atomic_add_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
@@ -6181,7 +6167,7 @@ public:
         { tt::AppCall app; handler->AddRef(); }
         sub->com_focus_handler = handler;
         if (HWND fh = get_focus_hwnd()) {
-            if (!uia_hash_insert_oom_ok(sub->advised_focus_hwnds)) { sub_undo.end(); sub->release(); return E_OUTOFMEMORY; }
+            if (!tt::try_hash_insert_probe(sub->advised_focus_hwnds)) { sub_undo.end(); sub->release(); return E_OUTOFMEMORY; }
             sub->advised_focus_hwnds.insert(fh);
         }
         pthread_mutex_lock(&g_uia_lock);
@@ -7642,7 +7628,7 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
         FindKey key = find_key(cur);
         if (key.prov || key.hwnd) {
             if (fs->seen.count(key)) return;
-            if (!uia_hash_insert_oom_ok(fs->seen)) { fs->oom = true; return; }
+            if (!tt::try_hash_insert_probe(fs->seen)) { fs->oom = true; return; }
             fs->seen.insert(key);
         }
         bool in_view = !cr.pViewCondition || eval_condition(cur, cr.pViewCondition, 0);
@@ -7729,7 +7715,7 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
             FindKey uk = find_key(cur);
             if (uk.prov || uk.hwnd) {
                 if (fs->up_seen.count(uk)) break;
-                if (!uia_hash_insert_oom_ok(fs->up_seen)) { fs->oom = true; break; }
+                if (!tt::try_hash_insert_probe(fs->up_seen)) { fs->oom = true; break; }
                 fs->up_seen.insert(uk);
             }
             void *nx = navigate_one_step(cur, Nav_NextSibling);
@@ -8763,19 +8749,6 @@ public:
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return (HRESULT)0x80020006u /* DISP_E_UNKNOWNNAME */; }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003u /* DISP_E_MEMBERNOTFOUND */; }
 
-    static bool uia_seen_insert_oom_ok(const std::unordered_set<uintptr_t> &s)
-    {
-        size_t need = sizeof(uintptr_t) + 64u;
-        if (s.size() + 1u >= s.bucket_count()) {
-            size_t nb = std::max<size_t>(s.bucket_count(), (size_t)16u);
-            size_t bbytes = 0;
-            if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) ||
-                !tt::checked_add(need, bbytes, &need))
-                return false;
-        }
-        return tt::try_alloc_probe(need);
-    }
-
     HRESULT WINAPI get_accParent(IDispatch **ppdispParent) override
     {
         if (!ppdispParent || !tt_mem_writable(ppdispParent, sizeof(*ppdispParent))) return E_INVALIDARG;
@@ -8832,7 +8805,7 @@ public:
         LONG cnt = 0;
         while (cur && cnt < 0x7FFFFFFF) {
             if (seen->find((uintptr_t)cur) != seen->end()) { tt::com_release_safe(cur); break; }
-            if (!uia_seen_insert_oom_ok(*seen)) { tt::com_release_safe(cur); return E_OUTOFMEMORY; }
+            if (!tt::try_hash_insert_probe(*seen)) { tt::com_release_safe(cur); return E_OUTOFMEMORY; }
             seen->insert((uintptr_t)cur);
             cnt++;
             IRawElementProviderFragment_ *next = nullptr;
@@ -8874,7 +8847,7 @@ public:
         tt::Box<std::unordered_set<uintptr_t>> seen;
         if (!seen) { if (cur) tt::com_release_safe(cur); return E_OUTOFMEMORY; }
         if (cur) {
-            if (!uia_seen_insert_oom_ok(*seen)) { tt::com_release_safe(cur); return E_OUTOFMEMORY; }
+            if (!tt::try_hash_insert_probe(*seen)) { tt::com_release_safe(cur); return E_OUTOFMEMORY; }
             seen->insert((uintptr_t)cur);
         }
         LONG idx = 1;
@@ -8894,7 +8867,7 @@ public:
                 if (seen->find((uintptr_t)next) != seen->end()) {
                     tt::com_release_safe(next);
                     next = nullptr;
-                } else if (!uia_seen_insert_oom_ok(*seen)) {
+                } else if (!tt::try_hash_insert_probe(*seen)) {
                     tt::com_release_safe(next);
                     return E_OUTOFMEMORY;
                 } else {

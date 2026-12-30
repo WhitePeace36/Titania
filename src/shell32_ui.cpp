@@ -3021,15 +3021,7 @@ static WINAPI void tt_SHUpdateImageW(const WCHAR *pszHashItem, int iIndex, UINT 
         if (it != g_sh_img_cache.end()) {
             it->second = iImageIndex;
         } else {
-            size_t bc = g_sh_img_cache.bucket_count();
-            size_t need = sizeof(std::pair<const std::u16string, int>) + 2 * sizeof(void *);
-            if (bc == 0 || g_sh_img_cache.size() + 1 >= bc ||
-                (double)(g_sh_img_cache.size() + 1) > (double)bc * g_sh_img_cache.max_load_factor()) {
-                size_t nb = std::max<size_t>(bc, 16u), bbytes = 0;
-                if (!tt::checked_mul(nb, (size_t)3 * sizeof(void *), &bbytes) ||
-                    !tt::checked_add(need, bbytes, &need)) return;
-            }
-            if (!tt::try_alloc_probe(need)) return;
+            if (!tt::try_hash_insert_probe(g_sh_img_cache)) return;
             g_sh_img_cache.emplace(std::move(key), iImageIndex);
         }
     }
@@ -5262,16 +5254,7 @@ int ic_table_add(IconTable_u32 &tbl, const WCHAR *path, int icon_id, UINT flags,
         it->second = idx;
         return idx;
     }
-    /* Probe OOM before inserting into unordered_map under -fno-exceptions. */
-    size_t need = sizeof(IconTable_u32::value_type) + 64u;
-    if (tbl.size() + 1u >= tbl.bucket_count()) {
-        size_t nb = std::max<size_t>(tbl.bucket_count(), (size_t)16u);
-        size_t bbytes = 0;
-        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) ||
-            !tt::checked_add(need, bbytes, &need))
-            return -1;
-    }
-    if (!tt::try_alloc_probe(need)) return -1;
+    if (!tt::try_hash_insert_probe(tbl)) return -1;
     tbl.emplace(std::move(key), idx);
     return idx;
 }

@@ -2983,16 +2983,7 @@ static WINAPI HRESULT_W705 tt_CreateIoRing(DWORD version, IORING_CREATE_FLAGS_W 
     o->sq_cap = sqSize ? std::min<UINT32>(sqSize, 65536u) : 64u;
     o->cq_cap = cqSize ? std::min<UINT32>(cqSize, 65536u) : std::max<UINT32>(o->sq_cap * 2u, 128u);
     pthread_mutex_lock(&g_ioring_lock);
-    size_t probe_bytes = sizeof(std::pair<const uintptr_t, IoRingRef>) + 64u;
-    if (g_ioring_map.size() + 1u >= g_ioring_map.bucket_count()) {
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(std::max<size_t>(g_ioring_map.bucket_count(), 16u), 3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(probe_bytes, rehash_bytes, &probe_bytes)) {
-            pthread_mutex_unlock(&g_ioring_lock);
-            return (HRESULT_W705)0x8007000E; /* E_OUTOFMEMORY */
-        }
-    }
-    if (!tt::try_alloc_probe(probe_bytes)) {
+    if (!tt::try_hash_insert_probe(g_ioring_map)) {
         pthread_mutex_unlock(&g_ioring_lock);
         return (HRESULT_W705)0x8007000E; /* E_OUTOFMEMORY */
     }

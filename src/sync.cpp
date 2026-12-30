@@ -646,18 +646,6 @@ bool tt_object_is_permanent(tt_object *o)
     tt::ScopedLock l(perm_obj_lock);
     return perm_objs && perm_objs->count(o) != 0;
 }
-static inline bool sync_try_hash_probe(size_t sz, size_t buckets, size_t node_bytes) noexcept
-{
-    size_t need = node_bytes + 64u, next_sz = 0;
-    if (!tt::checked_add(sz, (size_t)1u, &next_sz)) return false;
-    if (next_sz >= buckets) {
-        size_t nb = buckets < 16u ? 16u : buckets, bbytes = 0;
-        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) ||
-            !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
 void tt_object_set_permanent(tt_object *o, bool on)
 {
     if (!o) return;
@@ -667,7 +655,7 @@ void tt_object_set_permanent(tt_object *o, bool on)
         if (on) {
             if (!perm_objs) perm_objs = new (std::nothrow) std::unordered_set<tt_object *>();
             if (perm_objs && perm_objs->find(o) == perm_objs->end() &&
-                sync_try_hash_probe(perm_objs->size(), perm_objs->bucket_count(), sizeof(tt_object *)) &&
+                tt::try_hash_insert_probe(*perm_objs) &&
                 perm_objs->insert(o).second) {
                 __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
                 __atomic_add_fetch(&perm_obj_count, 1, __ATOMIC_RELEASE);
@@ -2127,7 +2115,7 @@ tt_object *tt_named_insert(tt_object *o)
     if (it == named_index.end()) {
         std::string key;
         if (!tt::try_str_reserve(key, strlen(o->name)) ||
-            !sync_try_hash_probe(named_index.size(), named_index.bucket_count(), sizeof(std::pair<const std::string, tt_object *>))) {
+            !tt::try_hash_insert_probe(named_index)) {
             o->handles = 1;
             return NULL;
         }
@@ -6956,18 +6944,7 @@ static cs_rtl_sem *cs_sem_get(CRITICAL_SECTION *cs)
     if (posix_memalign(&raw, 64, sizeof(cs_rtl_sem)) != 0 || !raw) return nullptr;
     memset(raw, 0, sizeof(cs_rtl_sem));
     cs_rtl_sem *s = (cs_rtl_sem *)raw;
-    size_t need = sizeof(std::pair<CRITICAL_SECTION * const, cs_rtl_sem *>) + 64u;
-    if (shard.map.size() + 1u >= shard.map.bucket_count()) {
-        size_t nb = shard.map.bucket_count();
-        if (nb < 16u) nb = 16u;
-        size_t bbytes = 0;
-        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) ||
-            !tt::checked_add(need, bbytes, &need)) {
-            free(s);
-            return nullptr;
-        }
-    }
-    if (!tt::try_alloc_probe(need)) {
+    if (!tt::try_hash_insert_probe(shard.map)) {
         free(s);
         return nullptr;
     }
