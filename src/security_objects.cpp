@@ -15,6 +15,7 @@
 #include "util/token_serial.h"
 #include "util/named_object.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 #include "util/keep_errno.h"
 #include <fcntl.h>
 #include <limits.h>
@@ -120,25 +121,11 @@ static eff_dacl file_dacl(const std::string &path, bool container, const stored_
 static std::string fd_path(int fd, const char *known)
 {
     if (known) return known;
-    char l[64], buf[1024];
+    char l[64];
+    std::string res;
     snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(l, buf, sizeof buf);
-    if (n <= 0) return std::string();
-    if ((size_t)n < sizeof buf) return std::string(buf, (size_t)n);
-    for (size_t cap = sizeof buf * 2;;) {
-        char *heap = (char *)malloc(cap);
-        if (!heap) return std::string();
-        n = readlink(l, heap, cap);
-        if (n <= 0) { free(heap); return std::string(); }
-        if ((size_t)n < cap) {
-            std::string res;
-            if (tt::try_alloc_probe((size_t)n + 1)) res.assign(heap, (size_t)n);
-            free(heap);
-            return res;
-        }
-        free(heap);
-        if (!tt::checked_mul(cap, (size_t)2, &cap)) return std::string();
-    }
+    if (!tt_readlink_str(l, res)) return std::string();
+    return res;
 }
 /* a file's descriptor: what it stored over the defaults (the user owns it, the group is the user's
  * primary group), the DACL computed as described above, the parts in `what` */

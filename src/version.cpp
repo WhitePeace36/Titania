@@ -20,6 +20,7 @@
 #include "util/res_lang.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <wctype.h>
@@ -826,18 +827,8 @@ static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD, HANDLE file, void **bloc
     }
     char fdlink[48];
     snprintf(fdlink, sizeof fdlink, "/proc/self/fd/%d", f->u.file.fd);
-    std::string unix_path;
-    for (size_t cap = 4096; ; cap *= 2) {
-        tt::Malloc<char> target((char *)malloc(cap));
-        if (!target) break;
-        ssize_t ln = readlink(fdlink, target.get(), cap);
-        if (ln <= 0) break;
-        if ((size_t)ln < cap) {
-            if (target.get()[0] == '/') unix_path.assign(target.get(), (size_t)ln);
-            break;
-        }
-        if (cap > SIZE_MAX / 2) break;
-    }
+    std::string unix_path, target;
+    if (tt_readlink_str(fdlink, target) && target[0] == '/') unix_path = std::move(target);
     if (unix_path.empty()) { tt::Malloc<char> fp(tt_file_path_dup(f.get())); if (fp) unix_path = fp.get(); }
     tt::Malloc<char> win_u8(!unix_path.empty() ? tt_unix_to_win(unix_path.c_str()) : nullptr);
     tt::Malloc<WCHAR> win_w(win_u8 ? tt_u2w(win_u8.get(), -1) : nullptr);

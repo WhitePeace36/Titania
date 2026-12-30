@@ -1,20 +1,29 @@
 #pragma once
 /* The program file of a process, out of its /proc/<pid>/exe link. After an update of the runtime the link of a process that
  * runs on names the old file with the mark " (deleted)" behind it. */
+#include "readlink_str.h"
 #include <limits.h>
 #include <string.h>
+#include <string>
 #include <sys/types.h>
 #include <unistd.h>
+/* the path without the mark; *replaced: the file that runs is no longer there (another one may be) */
+static inline bool tt_exe_link_path(const char *link, std::string &out, bool *replaced = nullptr)
+{
+    static const char mark[] = " (deleted)";
+    constexpr size_t k = sizeof mark - 1;
+    if (!tt_readlink_str(link, out)) return false;
+    const bool gone = out.size() > k && !out.compare(out.size() - k, k, mark) && access(out.c_str(), F_OK);   /* (a file's own name may end so) */
+    if (gone) out.resize(out.size() - k);
+    if (replaced) *replaced = gone;
+    return true;
+}
 /* out: PATH_MAX bytes, the path without the mark; *replaced: the file that runs is no longer there (another one may be) */
 static inline bool tt_exe_link_path(const char *link, char *out, bool *replaced = nullptr)
 {
-    static const char mark[] = " (deleted)";
-    const ssize_t n = readlink(link, out, PATH_MAX - 1), k = sizeof mark - 1;
-    if (n <= 0) return false;
-    out[n] = 0;
-    const bool gone = n > k && !strcmp(out + n - k, mark) && access(out, F_OK);   /* (a file's own name may end so) */
-    if (gone) out[n - k] = 0;
-    if (replaced) *replaced = gone;
+    std::string s;
+    if (!tt_exe_link_path(link, s, replaced) || s.size() >= PATH_MAX) return false;
+    memcpy(out, s.data(), s.size() + 1);
     return true;
 }
 /* this runtime to be started again: the file that runs here, the old one after an update, so that parent and child are one

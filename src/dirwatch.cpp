@@ -28,6 +28,7 @@
 #include "util/apc_hold.h"
 #include "util/code_ptr.h"
 #include "util/fnv1a.h"
+#include "util/readlink_str.h"
 #include "util/guest_copy.h"
 #include "util/open_eintr.h"
 #include "util/retire_drain.h"
@@ -1650,11 +1651,8 @@ static std::string dir_path(tt_object *o)
 {
     char link[64];
     snprintf(link, sizeof link, "/proc/self/fd/%d", o->u.file.fd);
-    tt::Malloc<char> p((char *)malloc(PATH_MAX));
-    if (p) {
-        ssize_t n = readlink(link, p.get(), PATH_MAX - 1);
-        if (n > 0) { p.get()[n] = 0; return std::string(p.get(), (size_t)n); }
-    }
+    std::string p;
+    if (tt_readlink_str(link, p)) return p;
     tt::Malloc<char> fp(tt_file_path_dup(o));
     return fp ? std::string(fp.get()) : "";
 }

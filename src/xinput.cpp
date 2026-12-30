@@ -40,6 +40,7 @@
 #include "util/steam_input_filter.h"
 #include "util/try_shared.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 #include "util/io_threads.h"
 #include "util/keep_errno.h"
 extern bool tt_process_only_exiter(void);
@@ -393,14 +394,11 @@ bool hid_generic_ds_axes(const Pad &p)
         fd = tt_open_eintr((dir + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) return false;
     }
-    std::unique_ptr<char[]> drv(new (std::nothrow) char[PATH_MAX]);
-    if (drv) {
-        ssize_t dl = readlink((dir + "/driver").c_str(), drv.get(), PATH_MAX - 1);
-        if (dl > 0) {
-            drv[dl] = 0;
-            const char *base = strrchr(drv.get(), '/');
-            if (strcmp(base ? base + 1 : drv.get(), "hid-generic")) { close(fd); return false; }
-        }
+    std::string drv;
+    if (tt_readlink_str((dir + "/driver").c_str(), drv)) {
+        size_t sl = drv.rfind('/');
+        const char *base = sl != std::string::npos ? drv.c_str() + sl + 1 : drv.c_str();
+        if (strcmp(base, "hid-generic")) { close(fd); return false; }
     }
     std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[4096]);
     if (!buf) { close(fd); return false; }

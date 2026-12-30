@@ -42,6 +42,7 @@
 #include "util/host_move.h"
 #include "util/open_eintr.h"
 #include "util/readdir.h"
+#include "util/readlink_str.h"
 #include "util/share_hold.h"
 #include <sys/syscall.h>
 extern bool tt_anticheat_eos_game(void);
@@ -234,7 +235,7 @@ bool parse_lnk_name(const char *name, dev_t *dev, ino_t *ino, uint64_t *phash)
     *dev = (dev_t)d; *ino = (ino_t)i; *phash = (uint64_t)ph;
     return true;
 }
-/* Small-stack path/readlink buffer (512 B inline, fallible malloc fallback for long paths). */
+/* Small-stack path formatting buffer (512 B inline, fallible malloc fallback for long paths). */
 struct SharePathBuf {
     char s[512];
     char *h = nullptr;
@@ -256,18 +257,6 @@ struct SharePathBuf {
         va_end(b);
         return true;
     }
-    ssize_t readlink_at(int dfd, const char *path) {
-        for (;;) {
-            ssize_t n = dfd == AT_FDCWD ? ::readlink(path, data(), cap - 1)
-                                        : ::readlinkat(dfd, path, data(), cap - 1);
-            if (n <= 0) return n;
-            if ((size_t)n < cap - 1) { data()[n] = 0; return n; }
-            if (cap > SIZE_MAX / 2) return -1;
-            char *p = (char *)malloc(cap * 2);
-            if (!p) return -1;
-            free(h); h = p; cap *= 2;
-        }
-    }
     ~SharePathBuf() { free(h); }
 };
 /* nobody else is there: the marks of killed processes go, except surviving doc-* (and pending lnk-*) for tt_share_settle */
@@ -285,7 +274,8 @@ void clear_old_files(share_hint *h)
                 unlinkat(dirfd(d), e->d_name, 0);
         closedir(d);
     }
-    SharePathBuf sub, b;
+    SharePathBuf sub;
+    std::string b;
     if (sub.fmt("%s/doc", lock_dir)) {
         if (DIR *dd = opendir(sub.c_str())) {
             dev_t dev; ino_t ino; uint64_t oid;
@@ -294,7 +284,7 @@ void clear_old_files(share_hint *h)
                 if (parse_doc_name(e->d_name, &dev, &ino, &oid)) {
                     doc_count(h, dev, ino, true);
                     if (oid > max_id) max_id = oid;
-                    if (b.readlink_at(dirfd(dd), e->d_name) > 0) {
+                    if (tt_readlinkat_str(dirfd(dd), e->d_name, b)) {
                         unsigned long long lid = 0;
                         if (sscanf(b.c_str(), "%llu ", &lid) == 1 && lid > max_id) max_id = lid;
                     }
@@ -308,9 +298,9 @@ void clear_old_files(share_hint *h)
             dev_t dev; ino_t ino; uint64_t ph;
             while (struct dirent *e = tt_readdir(ld)) {
                 if (e->d_name[0] == '.') continue;
-                ssize_t n = parse_lnk_name(e->d_name, &dev, &ino, &ph) ? b.readlink_at(dirfd(ld), e->d_name) : -1;
+                bool got = parse_lnk_name(e->d_name, &dev, &ino, &ph) && tt_readlinkat_str(dirfd(ld), e->d_name, b);
                 unsigned long long lid = 0; unsigned pend = 0;
-                if (n > 0 && sscanf(b.c_str(), "%llu %u ", &lid, &pend) == 2 && (pend & PEND_MASK)) {
+                if (got && sscanf(b.c_str(), "%llu %u ", &lid, &pend) == 2 && (pend & PEND_MASK)) {
                     __atomic_add_fetch(&h->del_pending, 1u, __ATOMIC_RELAXED);
                     if (pend & LNK_PRELINK) __atomic_add_fetch(&h->prelinks, 1u, __ATOMIC_RELAXED);
                     if (lid > max_id) max_id = lid;
@@ -646,8 +636,8 @@ bool lnk_parse(const char *s, lnk_rec *out)
 bool lnk_read_at_fd(int dfd, const char *fp, lnk_rec *out)
 {
     if (!fp) return false;
-    SharePathBuf b;
-    if (b.readlink_at(dfd, fp) <= 0) return false;
+    std::string b;
+    if (!tt_readlinkat_str(dfd, fp, b)) return false;
     return lnk_parse(b.c_str(), out);
 }
 bool lnk_read_at(const char *fp, lnk_rec *out) { return lnk_read_at_fd(AT_FDCWD, fp, out); }
@@ -726,8 +716,8 @@ bool doc_read(dev_t dev, ino_t ino, uint64_t obj_id, doc_rec *out)
     SharePathBuf fp;
     const char *fp_s = doc_file_path(fp, dev, ino, obj_id);
     if (!fp_s) return false;
-    SharePathBuf b;
-    if (b.readlink_at(AT_FDCWD, fp_s) <= 0) return false;
+    std::string b;
+    if (!tt_readlink_str(fp_s, b)) return false;
     unsigned long long lid = 0, br = 0, ch = 0, s1 = 0, s2 = 0;
     int p1 = 0, p2 = 0, off = 0;
     const char *bs = b.c_str();
@@ -1159,14 +1149,12 @@ bool tt_fd_path(int fd, std::string *out)
 {
     tt::KeepErrno keep_errno;
     char l[64];
-    SharePathBuf b;
+    std::string b;
     snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
-    ssize_t n = b.readlink_at(AT_FDCWD, l);
-    if (n <= 0) return false;
-    const char *bs = b.c_str();
+    if (!tt_readlink_str(l, b)) return false;
     static const char del[] = " (deleted)";
-    if ((size_t)n > sizeof del - 1 && !strcmp(bs + n - (sizeof del - 1), del)) return false;
-    *out = bs;
+    if (b.size() > sizeof del - 1 && !b.compare(b.size() - (sizeof del - 1), sizeof del - 1, del)) return false;
+    *out = std::move(b);
     return true;
 }
 /* a handle opened through a symlink or on the link itself (u.file.link): the link's name, when it is still the link the

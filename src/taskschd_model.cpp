@@ -14,6 +14,7 @@
 #include "util/open_eintr.h"
 #include "util/time64.h"
 #include "util/try_alloc.h"
+#include "util/xml_esc.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <locale.h>
@@ -33,17 +34,6 @@ pthread_mutex_t tree_lock = PTHREAD_MUTEX_INITIALIZER;
 /* ------------------------------------------------------------------ the tree */
 
 namespace {
-template <typename V>
-bool try_vec_grow(V &v)
-{
-    if (v.size() < v.capacity()) return true;
-    size_t nc = v.capacity() ? v.capacity() * 2 : 8;
-    size_t nb = 0;
-    if (nc > v.max_size() || !tt::checked_mul(nc, sizeof(typename V::value_type), &nb) || !tt::try_alloc_probe(nb))
-        return false;
-    v.reserve(nc);
-    return true;
-}
 void node_delete_zero(Node *n)
 {
     for (Node *k : n->kids) {
@@ -66,7 +56,7 @@ void node_unref(Node *n)
         for (Node *k : cur->kids) {
             k->parent = nullptr;
             if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (try_vec_grow(stack))
+                if (tt::try_vec_grow(stack, stack.size() + 1u))
                     stack.push_back(k);
                 else
                     node_delete_zero(k);
@@ -300,7 +290,7 @@ struct Parser {
                 std::string v;
                 if (!tt::try_str_reset_resize(v, vb.size())) { oom = true; node_unref(e); return false; }
                 if (vb.size()) memcpy(v.data(), vb.data(), vb.size());
-                if (!try_vec_grow(e->attrs)) { oom = true; node_unref(e); return false; }
+                if (!tt::try_vec_grow(e->attrs, e->attrs.size() + 1u)) { oom = true; node_unref(e); return false; }
                 e->attrs.emplace_back(std::move(an), std::move(v));
                 i = end + 1;
             }
@@ -308,12 +298,12 @@ struct Parser {
                 root = e;
             } else {
                 Node *par = frames.back().e;
-                if (!try_vec_grow(par->kids)) { oom = true; node_unref(e); return false; }
+                if (!tt::try_vec_grow(par->kids, par->kids.size() + 1u)) { oom = true; node_unref(e); return false; }
                 e->parent = par;
                 par->kids.push_back(e);
             }
             if (!self_close) {
-                if (!try_vec_grow(frames)) { oom = true; return false; }
+                if (!tt::try_vec_grow(frames, frames.size() + 1u)) { oom = true; return false; }
                 frames.push_back(Frame{ e, tt::TryBuf() });
             }
             return true;
@@ -360,22 +350,15 @@ struct Parser {
 
 bool escape(tt::TryBuf &o, const std::string &v, bool in_attr)
 {
-    for (char c : v) {
-        bool ok;
-        if (c == '&') ok = o.append("&amp;", 5);
-        else if (c == '<') ok = o.append("&lt;", 4);
-        else if (c == '>') ok = o.append("&gt;", 4);
-        else if (in_attr && c == '"') ok = o.append("&quot;", 6);
-        else ok = o.append(&c, 1);
-        if (!ok) return false;
-    }
-    return true;
+    std::string esc;
+    if (!tt_xml_escape_append_u8(esc, v, in_attr ? TT_XML_ESC_QUOT : TT_XML_ESC_TEXT)) return false;
+    return o.append(esc.data(), esc.size());
 }
 bool write_node(tt::TryBuf &o, const Node *root)
 {
     struct WFrame { const Node *n; size_t idx; int depth; bool opened; };
     std::vector<WFrame> st;
-    if (!try_vec_grow(st)) return false;
+    if (!tt::try_vec_grow(st, st.size() + 1u)) return false;
     st.push_back(WFrame{ root, 0, 0, false });
     auto indent = [&](int d) -> bool {
         static const char sp[32] = "                               ";
@@ -412,7 +395,7 @@ bool write_node(tt::TryBuf &o, const Node *root)
         if (f.idx < n->kids.size()) {
             const Node *kid = n->kids[f.idx++];
             int nd = f.depth + 1;
-            if (!try_vec_grow(st)) return false;
+            if (!tt::try_vec_grow(st, st.size() + 1u)) return false;
             st.push_back(WFrame{ kid, 0, nd, false });
             continue;
         }

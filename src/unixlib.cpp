@@ -35,6 +35,7 @@
 #include "util/host_name.h"
 #include "util/keep_errno.h"
 #include "util/runtime_exe.h"
+#include "util/readlink_str.h"
 #include "util/try_alloc.h"
 #include "module_lookup.h"
 #include "util/unwind_undo.h"
@@ -161,20 +162,16 @@ static bool ntdll_class_ok(const std::string &d) { std::string s = ntdll_shim_pa
 std::string tt_runtime_dir()
 {
     tt::KeepErrno ke;
-    std::unique_ptr<char[]> self(new (std::nothrow) char[PATH_MAX]);
-    if (!self) return "";
-    ssize_t n = readlink("/proc/self/exe", self.get(), PATH_MAX - 1);
-    if (n <= 0) return "";
-    self[n] = 0;
-    const char *slash = strrchr(self.get(), '/');
+    std::string self;
+    if (!tt_readlink_str("/proc/self/exe", self)) return "";
+    size_t slash = self.rfind('/');
     std::string dir;
-    if (!slash) {
+    if (slash == std::string::npos) {
         if (!tt::try_str_reserve(dir, 1)) return "";
         dir.assign(".", 1);
     } else {
-        size_t dlen = (size_t)(slash - self.get());
-        if (!tt::try_str_reserve(dir, dlen)) return "";
-        dir.assign(self.get(), dlen);
+        if (!tt::try_str_reserve(dir, slash)) return "";
+        dir.assign(self.data(), slash);
     }
     if (!TT_64) return dir;
     size_t bpos = dir.find_last_of('/');
@@ -204,10 +201,10 @@ std::string tt_runtime_dir()
 const char *tt_runtime_binary_path(void)
 {
     static const std::string path = []() -> std::string {
-        std::unique_ptr<char[]> self(new (std::nothrow) char[PATH_MAX]);
-        if (!self || !tt_exe_link_path("/proc/self/exe", self.get())) return "/proc/self/exe";
-        const char *base = strrchr(self.get(), '/');
-        base = base ? base + 1 : self.get();
+        std::string self;
+        if (!tt_exe_link_path("/proc/self/exe", self)) return "/proc/self/exe";
+        size_t sl = self.rfind('/');
+        const char *base = sl != std::string::npos ? self.c_str() + sl + 1 : self.c_str();
         const size_t blen = strlen(base);
         constexpr size_t plen = sizeof("-preloader") - 1;
         if (blen < plen || strcmp(base + blen - plen, "-preloader")) return "/proc/self/exe";
@@ -224,7 +221,7 @@ const char *tt_runtime_binary_path(void)
             std::string p = resolve(rtd + "/titania");
             if (!p.empty()) return p;
         }
-        std::string p = resolve(dir_of(self.get()) + (TT_64 ? "/wine64" : "/wine"));
+        std::string p = resolve(dir_of(self) + (TT_64 ? "/wine64" : "/wine"));
         if (!p.empty()) return p;
         return "/proc/self/exe";
     }();

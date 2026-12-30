@@ -10078,6 +10078,7 @@ finally:
 print("TEST_P0_BODYCAM_EAC_P12_1440 OK")
 '
 run "test_h51_p0_spawn_tail_1440 (Bug Hunt 51 P0 spawn/tail: H51-AV-01/02/10, H51-ABI-01, H51-UNI-02/03/04, H51-COM-06/07/09, RtlImageNtHeaderEx 256MiB parity)" "TEST_H51_P0_SPAWN_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p0_spawn_tail_1440.exe
+run "test_h51_p1_uni6_readlink_1440 (Bug Hunt 51 H51-UNI-06/07/08/09 readlink/getcwd unification, XML escaping, taskschd try_vec_grow, webservices depth)" "TEST_H51_P1_UNI6_READLINK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p1_uni6_readlink_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

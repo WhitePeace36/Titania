@@ -17,6 +17,7 @@
 #include "util/keep_errno.h"
 #include "util/open_eintr.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -838,10 +839,9 @@ static uint32_t compute_serial(dev_t dev, int fd, const char *path)
         std::string src, t, at = path ? std::string(path) : std::string();
         if (fd >= 0) {
             char l[64];
-            tt::Malloc<char> b((char *)malloc(4096));
+            std::string b;
             snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
-            ssize_t n = b ? readlink(l, b.get(), 4095) : -1;
-            if (n > 0) at.assign(b.get(), (size_t)n);
+            if (tt_readlink_str(l, b)) at = std::move(b);
         }
         if (!at.empty()) mount_of(real(at), &src, &t, false);
         snprintf(key, sizeof key, "%c:%08lX:%.200s", letter, type, src.c_str());

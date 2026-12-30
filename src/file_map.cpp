@@ -10,6 +10,7 @@
 #include "util/rwlock.h"
 #include "util/share_map.h"
 #include "util/fd_io.h"
+#include "util/readlink_str.h"
 #include "util/named_object.h"
 #include "nt_internal.h"
 #include "builtin_image.h"
@@ -197,11 +198,13 @@ static uint64_t loaded_module_base(int fd, const pe_layout &l, const std::vector
     if (tt_fd_path(fd, &path)) {
         if (!tt_loader::in_system_dir(path.c_str())) return 0;
     } else {
-        char link[64], name[288];   /* "/memfd:" + at most 249 bytes + " (deleted)" */
+        char link[64];
+        std::string name;
         snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-        ssize_t n = readlink(link, name, sizeof name - 1);
-        if (n < 17 || memcmp(name, "/memfd:", 7) || memcmp(name + n - 10, " (deleted)", 10)) return 0;
-        path.assign(name + 7, (size_t)n - 17);
+        if (!tt_readlink_str(link, name) || name.size() < 17 ||
+            name.compare(0, 7, "/memfd:") || name.compare(name.size() - 10, 10, " (deleted)")) return 0;
+        if (!tt::try_str_reserve(path, name.size() - 17)) return 0;
+        path.assign(name.data() + 7, name.size() - 17);
     }
     return tt::with_module_by_name(path.c_str(), [&](tt_module *m) {
         return m && m->builtin && m->size == img_size ? (uint64_t)(uintptr_t)m->base : 0;
@@ -982,22 +985,25 @@ static __attribute__((noinline, cold)) void trace_map_view(void *p, SIZE_T n, ui
 {
     extern WINAPI void tt_diag_note_activity(const char *kind, const char *path, DWORD access, DWORD disp, uint32_t status);
     extern void tt_code_name(const void *pc, char *out, size_t n);
-    char linkp[64], fname[256], c[96];
+    char linkp[64], c[96];
+    std::string fname;
     snprintf(linkp, sizeof linkp, "/proc/self/fd/%d", fd);
-    ssize_t r = readlink(linkp, fname, sizeof fname - 1);
-    if (r > 0) fname[r] = '\0';
-    else snprintf(fname, sizeof fname, "(fd=%d)", fd);
+    if (!tt_readlink_str(linkp, fname)) {
+        char fallback[32];
+        snprintf(fallback, sizeof fallback, "(fd=%d)", fd);
+        fname = fallback;
+    }
     if (ra) tt_code_name(tt_sud_unwrap_caller(ra), c, sizeof c);
     else snprintf(c, sizeof c, "(internal)");
     char desc[384];
-    snprintf(desc, sizeof desc, "%s @%p +%#zx prot=%#x from %s", fname, p, (size_t)n, (unsigned)wp, c);
+    snprintf(desc, sizeof desc, "%s @%p +%#zx prot=%#x from %s", fname.c_str(), p, (size_t)n, (unsigned)wp, c);
     tt_diag_note_activity("map", desc, wp, image ? 1u : 0u, 0);
     if (tt_debug <= 1) return;
     extern bool tt_trace_budget(unsigned *n, const char *what);
     static unsigned mv_n;
     if (!tt_trace_budget(&mv_n, "MapViewOfFile")) return;
     TT_TRACE("MapViewOfFile%s -> %p (%#zx, off=%#llx, prot=%#x, file=%s) from %s\n",
-             image ? "[SEC_IMAGE]" : "", p, (size_t)n, (unsigned long long)off, (unsigned)wp, fname, c);
+             image ? "[SEC_IMAGE]" : "", p, (size_t)n, (unsigned long long)off, (unsigned)wp, fname.c_str(), c);
 }
 /* TEB-free view mapping core (used by MapViewOfFileEx, NtMapViewOfSection, and hbroker TT_VM_MAP_VIEW). */
 void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_object *sec_obj,

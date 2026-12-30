@@ -15,6 +15,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 #include "util/handle_rights.h"
 #include "util/host_move.h"
 #include "util/leaf.h"
@@ -658,10 +659,8 @@ std::string current_unix_path(tt_object *o)
 {
     char p[48];
     snprintf(p, sizeof p, "/proc/self/fd/%d", o->u.file.fd);
-    tt::Malloc<char> target((char *)malloc(4096));
-    ssize_t n = target ? readlink(p, target.get(), 4095) : -1;
-    std::string unix_path;
-    if (n > 0 && target.get()[0] == '/') { target.get()[n] = 0; unix_path = target.get(); }
+    std::string unix_path, target;
+    if (tt_readlink_str(p, target) && target[0] == '/') unix_path = std::move(target);
     else { tt::Malloc<char> fp(tt_file_path_dup(o)); if (fp) unix_path = fp.get(); }
     const char del[] = " (deleted)";   /* the kernel's mark for an unlinked file; a real name may end so too (bug) */
     struct stat st;
@@ -930,9 +929,8 @@ std::string abs_unix_path(const char *p)
 {
     if (!p || !*p) return "";
     if (p[0] == '/') return p;
-    tt::Malloc<char> cwd(getcwd(nullptr, 0));
-    if (!cwd) return p;
-    std::string r = cwd.get();
+    std::string r;
+    if (!tt_getcwd_str(r)) return p;
     if (!r.empty() && r.back() != '/') r += '/';
     r += p;
     return r;

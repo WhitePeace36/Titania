@@ -2,6 +2,7 @@
 #include "wayland_internal.h"
 #include "util/fnv1a.h"
 #include "util/keep_errno.h"
+#include "util/readlink_str.h"
 #include <sys/vfs.h>
 #include <linux/magic.h>
 
@@ -267,12 +268,10 @@ struct wp_linux_drm_syncobj_timeline_v1 *tt_wl_syncobj_import(int fd)
     if (!tt_wl_available() || !wl.syncobj_mgr || fd < 0) return NULL;
     /* importing anything but a DRM syncobj is a protocol error (invalid_timeline) that ends the
      * connection: another process's mistake must not cost this one its windows */
-    char path[40], link[64];
+    char path[40];
+    std::string link;
     snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(path, link, sizeof link - 1);
-    if (n <= 0) return NULL;
-    link[n] = 0;
-    if (strcmp(link, "anon_inode:syncobj_file")) return NULL;
+    if (!tt_readlink_str(path, link) || link != "anon_inode:syncobj_file") return NULL;
     tt_wl_lock();
     struct wp_linux_drm_syncobj_timeline_v1 *t = wp_linux_drm_syncobj_manager_v1_import_timeline(wl.syncobj_mgr, fd);
     tt_wl_unlock();

@@ -16,6 +16,7 @@
 #include "util/readdir.h"
 #include "util/trash.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 #include "util/url_pct.h"
 #include "util/volume.h"
 #include "util/win_path.h"
@@ -1008,25 +1009,8 @@ static DWORD copy_link(op_state &o, const ws &src, ws target, bool replace)
 {
     std::string us = ux(src);
     std::string link_buf;
-    {
-        char sbuf[512];
-        ssize_t n = readlink(us.c_str(), sbuf, sizeof sbuf);
-        if (n < 0) return fail(o, src, tt_errno_to_win(errno));
-        if ((size_t)n < sizeof sbuf) {
-            link_buf.assign(sbuf, (size_t)n);
-        } else {
-            for (size_t cap = 1024; ; ) {
-                char *dyn = (char *)malloc(cap);
-                if (!dyn) return fail(o, src, ERROR_NOT_ENOUGH_MEMORY);
-                n = readlink(us.c_str(), dyn, cap);
-                if (n < 0) { int e = errno; free(dyn); return fail(o, src, tt_errno_to_win(e)); }
-                if ((size_t)n < cap) { link_buf.assign(dyn, (size_t)n); free(dyn); break; }
-                free(dyn);
-                if (cap > SIZE_MAX / 2) return fail(o, src, ERROR_NOT_ENOUGH_MEMORY);
-                cap *= 2;
-            }
-        }
-    }
+    if (!tt_readlink_str(us.c_str(), link_buf))
+        return fail(o, src, tt_errno_to_win(errno));
     std::string ut = ux(target);
     struct stat st;
     if (!lstat(ut.c_str(), &st)) {

@@ -17,6 +17,7 @@
 #include "util/fnv1a.h"
 #include "util/open_eintr.h"
 #include "util/readdir.h"
+#include "util/readlink_str.h"
 #include "util/xattr_copy.h"
 #include <dirent.h>
 #include <errno.h>
@@ -300,11 +301,9 @@ bool clone_dir_fd(int src_dfd, int dst_dfd, int depth, bool is_prefix_root, bool
         }
         if (is_ephemeral_entry(de->d_name, is_prefix_root, in_drive_c, st.st_mode)) continue;
         if (S_ISLNK(st.st_mode)) {
-            char lbuf[PATH_MAX];
-            ssize_t ln = readlinkat(src_dfd, de->d_name, lbuf, sizeof lbuf - 1);
-            if (ln < 0) { ok = false; break; }
-            lbuf[ln] = '\0';
-            if (symlinkat(lbuf, dst_dfd, de->d_name) != 0) { ok = false; break; }
+            std::string lbuf;
+            if (!tt_readlinkat_str(src_dfd, de->d_name, lbuf)) { ok = false; break; }
+            if (symlinkat(lbuf.c_str(), dst_dfd, de->d_name) != 0) { ok = false; break; }
         } else if (S_ISDIR(st.st_mode)) {
             mode_t orig_mode = st.st_mode & 07777;
             if (mkdirat(dst_dfd, de->d_name, orig_mode | 0700) != 0) { ok = false; break; }
@@ -438,13 +437,10 @@ std::string proc_prefix_of(pid_t pid)
         if (home.empty() && (home = tt_passwd_home()).empty()) return "";
         pfx = tt_home_prefix(home);
     } else if (pfx[0] != '/') {
-        char cp[64], cwd[PATH_MAX];
+        char cp[64];
+        std::string cwd;
         snprintf(cp, sizeof cp, "/proc/%d/cwd", (int)pid);
-        ssize_t cn = readlink(cp, cwd, sizeof cwd - 1);
-        if (cn > 0) {
-            cwd[cn] = '\0';
-            pfx = std::string(cwd) + "/" + pfx;
-        }
+        if (tt_readlink_str(cp, cwd)) pfx = cwd + "/" + pfx;
     }
     return pfx;
 }
@@ -1084,9 +1080,9 @@ void tt_no_z_register_exe_dir(const char *exe_unix)
 void tt_no_z_ensure_safe_cwd(void)
 {
     if (!tt_no_z_drive() || !tt_prefix || !*tt_prefix) return;
-    char cwd[PATH_MAX];
-    if (getcwd(cwd, sizeof cwd)) {
-        std::string c = canonical_or_clean(cwd);
+    std::string cwd;
+    if (tt_getcwd_str(cwd)) {
+        std::string c = canonical_or_clean(cwd.c_str());
         if (dir_already_mapped(c)) return;
         if (exe_drive_letter && path_is_within(c, std::string(exe_drive_dir, exe_drive_dir_len))) return;
     }
@@ -1302,10 +1298,8 @@ bool tt_landlock_apply(const char *exe_unix)
         landlock_add_path(rfd, (home_canon + "/.nv").c_str(), handled, true, false);
 
     /* RO+EXEC rules: Titania binary dir, sibling deps/arch dirs, launched .exe dir, system libs. */
-    char self[PATH_MAX];
-    ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (sl > 0) {
-        self[sl] = '\0';
+    std::string self;
+    if (tt_readlink_str("/proc/self/exe", self)) {
         std::string sdir = parent_dir_of(self);
         if (!sdir.empty() && sdir != "/") {
             landlock_add_path(rfd, sdir.c_str(), handled, false, true);

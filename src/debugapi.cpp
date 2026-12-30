@@ -48,6 +48,7 @@ extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread u
 #include "util/guest_copy.h"
 #include "util/sa_copy.h"
 #include "util/exit_code.h"
+#include "util/readlink_str.h"
 #include "console_session.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
@@ -1201,13 +1202,11 @@ bool tt_dbg_sec_image(void *base, int fd, bool load)
         memcpy(&i.dbg_off, nt + 12, 4);
         memcpy(&i.dbg_size, nt + 16, 4);
         char lnk[64];
-        tt::Malloc<char> upath((char *)malloc(4096));
+        std::string upath;
         snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", fd);
-        ssize_t n = upath ? readlink(lnk, upath.get(), 4095) : -1;
-        if (n > 0) {
-            upath.get()[n] = 0;
-            i.unix_path = upath.get();
-            if (char *wp = tt_unix_to_win(upath.get())) { i.path = wp; free(wp); }
+        if (tt_readlink_str(lnk, upath)) {
+            i.unix_path = upath;
+            if (char *wp = tt_unix_to_win(upath.c_str())) { i.path = wp; free(wp); }
         }
         fill_dll(&m, i, gettid_());
         img = image_fd(i);
@@ -1656,14 +1655,13 @@ HANDLE image_handle(int fd)
     if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return NULL; }
     int fl = fcntl(fd, F_GETFL); if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     char lp[48];
-    tt::Malloc<char> path((char *)malloc(4096));
+    std::string path;
     snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
-    ssize_t n = path ? readlink(lp, path.get(), 4095) : -1;
-    if (path) path.get()[n > 0 ? n : 0] = 0;
+    bool have_path = tt_readlink_str(lp, path);
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) { close(fd); return NULL; }
     o->u.file.fd = fd;
-    o->u.file.path = n > 0 ? strdup(path.get()) : NULL;
+    o->u.file.path = have_path ? strdup(path.c_str()) : NULL;
     o->u.file.access = 0x120089;   /* FILE_GENERIC_READ */
     HANDLE h = tt_handle_alloc(o);
     if (!h) tt_object_release(o);

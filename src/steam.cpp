@@ -37,6 +37,7 @@
 #include "util/runtime_exe.h"
 #include "util/task_children.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 #include "util/win_id.h"
 #include <fcntl.h>
 #include <poll.h>
@@ -238,10 +239,10 @@ bool has_windows_steam(void)
         struct stat st;
         if (u && !lstat(u, &st)) {
             if (S_ISLNK(st.st_mode)) {
-                char tgt[PATH_MAX];
-                ssize_t l = readlink(u, tgt, sizeof tgt - 1);
+                std::string tgt;
+                bool got = tt_readlink_str(u, tgt);
                 size_t slen = sizeof BRIDGE_EXE_SUFFIX - 1;
-                bool ours = l >= (ssize_t)slen && !memcmp(tgt + l - slen, BRIDGE_EXE_SUFFIX, slen);
+                bool ours = got && tgt.size() >= slen && !tgt.compare(tgt.size() - slen, slen, BRIDGE_EXE_SUFFIX);
                 found = !ours && !stat(u, &st) && S_ISREG(st.st_mode);
             } else if (S_ISREG(st.st_mode)) {
                 found = !tt_stage_is_owned(u, "steam.exe", ".titania-steam-files");
@@ -749,8 +750,8 @@ int tt_steam_launcher_main(int argc, char **argv)
         } else {
             std::string unix_p = raw_exe;
             if (unix_p[0] != '/') {
-                char cwd[PATH_MAX];
-                if (getcwd(cwd, sizeof cwd)) unix_p = std::string(cwd) + "/" + unix_p;
+                std::string cwd;
+                if (tt_getcwd_str(cwd)) unix_p = cwd + "/" + unix_p;
             }
             char *w = tt_unix_to_win(unix_p.c_str());
             if (!w) { clear_pid(); return 2; }

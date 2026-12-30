@@ -1,4 +1,4 @@
-/* Dynamic readlink/readlinkat/realpath helpers without fixed PATH_MAX/stack truncation. */
+/* Dynamic readlink/readlinkat/realpath/getcwd helpers without fixed PATH_MAX/stack truncation. */
 #pragma once
 #include "try_alloc.h"
 #include <errno.h>
@@ -48,5 +48,17 @@ static inline bool tt_realpath_str(const char *path, std::string &out)
     if (!tt::try_str_reset_resize(out, n)) { free(rp); errno = ENOMEM; return false; }
     if (n) memcpy(&out[0], rp, n);
     free(rp);
+    return true;
+}
+
+static inline bool tt_getcwd_str(std::string &out)
+{
+    out.clear();
+    char *cwd = ::getcwd(nullptr, 0);
+    if (!cwd) return false;
+    size_t n = strlen(cwd);
+    if (!tt::try_str_reset_resize(out, n)) { free(cwd); errno = ENOMEM; return false; }
+    if (n) memcpy(&out[0], cwd, n);
+    free(cwd);
     return true;
 }

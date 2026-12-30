@@ -38,6 +38,7 @@
 #include "util/volume.h"
 #include "util/service_profile.h"
 #include "util/try_alloc.h"
+#include "util/readlink_str.h"
 #include "util/win_id.h"
 #include <initializer_list>
 #include <algorithm>
@@ -2972,15 +2973,14 @@ TT_EXPORTS("dwmapi", dwmapi,
 static bool in_prefix_drive(int fd)
 {
     char link[64], *root = NULL;
+    std::string at;
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-    tt::Malloc<char> at((char *)malloc(4096));
-    if (!at) return false;
-    ssize_t n = readlink(link, at.get(), 4095);
-    if (n <= 0 || !tt_prefix) return false;
-    at.get()[n] = 0;
+    if (!tt_prefix || !tt_readlink_str(link, at)) return false;
     std::string d = std::string(tt_prefix) + "/drive_c";
     root = realpath(d.c_str(), NULL);
-    bool r = root && !strncmp(at.get(), root, strlen(root)) && (at.get()[strlen(root)] == '/' || !at.get()[strlen(root)]);
+    size_t rlen = root ? strlen(root) : 0;
+    bool r = root && at.size() >= rlen && !at.compare(0, rlen, root) &&
+             (at.size() == rlen || at[rlen] == '/');
     free(root);
     return r;
 }

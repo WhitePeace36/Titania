@@ -12,7 +12,9 @@
 #include "util/guid.h"
 #include "util/keep_errno.h"
 #include "util/peek_len.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
+#include "util/xml_esc.h"
 #include <string_view>
 #include <algorithm>
 #include <cctype>
@@ -24,6 +26,7 @@
 #include <limits>
 #include <locale.h>
 #include <map>
+#include <unordered_map>
 #include <stdarg.h>
 #include <sstream>
 
@@ -660,11 +663,21 @@ struct WsTextCopy {
     WS_XML_STRING prefix, localName, ns;
 };
 
-/* On success t points to the copy */
-static bool take_xml_text(const WS_XML_TEXT *&t, WsTextCopy &c, int depth = 0) {
-    if (depth >= 16 || !ws_take(t, &c.text)) return false;
+struct WsTextSeen {
+    const WS_XML_TEXT *p;
+    const WsTextSeen *prev;
+};
+
+static bool ws_text_in_seen(const WsTextSeen *s, const WS_XML_TEXT *p) {
+    for (; s; s = s->prev) if (s->p == p) return true;
+    return false;
+}
+
+/* Copy and validate a single WS_XML_TEXT node (non-recursive for LIST). */
+static bool take_xml_text_single(const WS_XML_TEXT *orig, WsTextCopy &c) {
+    if (!orig || !ws_take(orig, &c.text)) return false;
     const auto type = c.text.textType;
-    auto whole = [&](auto &m) { return ws_take(reinterpret_cast<const std::remove_reference_t<decltype(m)> *>(t), &m); };
+    auto whole = [&](auto &m) { return ws_take(reinterpret_cast<const std::remove_reference_t<decltype(m)> *>(orig), &m); };
     auto name = [](WS_XML_STRING *&s, WS_XML_STRING &copy) {
         const WS_XML_STRING *p = s;
         if (p && !take_xml_string(p, copy)) return false;
@@ -692,70 +705,116 @@ static bool take_xml_text(const WS_XML_TEXT *&t, WsTextCopy &c, int depth = 0) {
             break;
         case WS_XML_TEXT_TYPE_LIST:
             ok = whole(c.list) && c.list.itemCount <= 65536 && probe_read_t(c.list.items, c.list.itemCount);
-            for (ULONG i = 0; ok && i < c.list.itemCount; ++i) {
-                WS_XML_TEXT *own = nullptr;
-                ok = ws_take(c.list.items + i, &own);
-                const WS_XML_TEXT *item = own;
-                WsTextCopy ic;
-                ok = ok && (!item || take_xml_text(item, ic, depth + 1));
-            }
             break;
         default: break;
     }
     c.text.textType = type;   /* (the second look at it) */
-    if (ok) t = &c.text;
     return ok;
 }
 
-/* Convert any WS_XML_TEXT to UTF-8 text string */
-static std::string xml_text_to_utf8(const WS_XML_TEXT *t, int depth = 0) {
-    if (!t || depth >= 16) return {};
+static bool take_xml_text_impl(const WS_XML_TEXT *&t, WsTextCopy &c, const WsTextSeen *seen,
+                               std::unordered_map<const WS_XML_TEXT *, size_t> &validated,
+                               size_t *out_min_bytes) {
+    const WS_XML_TEXT *orig = t;
+    if (!orig || tt_stack_ends(32768) || ws_text_in_seen(seen, orig) || !take_xml_text_single(orig, c))
+        return false;
+    size_t min_bytes = 0;
+    if (c.text.textType == WS_XML_TEXT_TYPE_UTF8) min_bytes = c.u8.value.length;
+    else if (c.text.textType == WS_XML_TEXT_TYPE_UTF16) min_bytes = c.u16.byteCount / 2;
+    else if (c.text.textType == WS_XML_TEXT_TYPE_BASE64) min_bytes = c.b64.length;
+    else if (c.text.textType == WS_XML_TEXT_TYPE_LIST) {
+        auto it = validated.find(orig);
+        if (it != validated.end()) {
+            min_bytes = it->second;
+        } else {
+            WsTextSeen cur{ orig, seen };
+            for (ULONG i = 0; i < c.list.itemCount; ++i) {
+                if (i > 0 && (__builtin_add_overflow(min_bytes, (size_t)1u, &min_bytes) || !tt::can_alloc_hw(min_bytes)))
+                    return false;
+                WS_XML_TEXT *own = nullptr;
+                if (!ws_take(c.list.items + i, &own)) return false;
+                if (!own) continue;
+                const WS_XML_TEXT *item = own;
+                WsTextCopy ic;
+                size_t sub = 0;
+                if (!take_xml_text_impl(item, ic, &cur, validated, &sub)) return false;
+                if (__builtin_add_overflow(min_bytes, sub, &min_bytes) || !tt::can_alloc_hw(min_bytes))
+                    return false;
+            }
+            if (!tt::try_hash_insert_probe(validated)) return false;
+            validated.emplace(orig, min_bytes);
+        }
+    }
+    if (out_min_bytes) *out_min_bytes = min_bytes;
+    t = &c.text;
+    return true;
+}
+
+/* On success t points to the copy */
+static bool take_xml_text(const WS_XML_TEXT *&t, WsTextCopy &c) {
+    std::unordered_map<const WS_XML_TEXT *, size_t> validated;
+    return take_xml_text_impl(t, c, nullptr, validated, nullptr);
+}
+
+/* Append any WS_XML_TEXT to UTF-8 string (cycle-safe, stack-checked, OOM-propagating) */
+static bool xml_text_append_utf8(const WS_XML_TEXT *t, std::string &out, const WsTextSeen *seen) {
+    if (!t || tt_stack_ends(32768)) return false;
+    auto app = [&](const char *p, size_t n) -> bool {
+        if (!n) return true;
+        size_t need = 0;
+        if (__builtin_add_overflow(out.size(), n, &need) || !tt::try_str_reserve(out, need)) return false;
+        out.append(p, n);
+        return true;
+    };
+    auto app_s = [&](const std::string &s) -> bool { return app(s.data(), s.size()); };
     switch (t->textType) {
         case WS_XML_TEXT_TYPE_UTF8: {
             const auto *u = (const WS_XML_UTF8_TEXT *)t;
-            if (!u->value.bytes || u->value.length == 0) return {};
-            return std::string((const char *)u->value.bytes, u->value.length);
+            if (!u->value.bytes || u->value.length == 0) return true;
+            return app((const char *)u->value.bytes, u->value.length);
         }
         case WS_XML_TEXT_TYPE_UTF16: {
             const auto *u = (const WS_XML_UTF16_TEXT *)t;
-            if (!u->bytes || u->byteCount < 2) return {};
-            return utf16_to_utf8((const WCHAR *)u->bytes, u->byteCount / 2);
+            if (!u->bytes || u->byteCount < 2) return true;
+            return app_s(utf16_to_utf8((const WCHAR *)u->bytes, u->byteCount / 2));
         }
         case WS_XML_TEXT_TYPE_BASE64: {
             const auto *b = (const WS_XML_BASE64_TEXT *)t;
-            if (!b->bytes || b->length == 0) return {};
-            return tt_base64_encode(b->bytes, b->length);
+            if (!b->bytes || b->length == 0) return true;
+            return app_s(tt_base64_encode(b->bytes, b->length));
         }
-        case WS_XML_TEXT_TYPE_BOOL:
-            return ((const WS_XML_BOOL_TEXT *)t)->value ? "true" : "false";
+        case WS_XML_TEXT_TYPE_BOOL: {
+            const char *s = ((const WS_XML_BOOL_TEXT *)t)->value ? "true" : "false";
+            return app(s, strlen(s));
+        }
         case WS_XML_TEXT_TYPE_INT32: {
             char buf[32];
-            snprintf(buf, sizeof(buf), "%d", (int)((const WS_XML_INT32_TEXT *)t)->value);
-            return buf;
+            int n = snprintf(buf, sizeof(buf), "%d", (int)((const WS_XML_INT32_TEXT *)t)->value);
+            return n <= 0 || app(buf, (size_t)n);
         }
         case WS_XML_TEXT_TYPE_INT64: {
             char buf[32];
-            snprintf(buf, sizeof(buf), "%lld", (long long)((const WS_XML_INT64_TEXT *)t)->value);
-            return buf;
+            int n = snprintf(buf, sizeof(buf), "%lld", (long long)((const WS_XML_INT64_TEXT *)t)->value);
+            return n <= 0 || app(buf, (size_t)n);
         }
         case WS_XML_TEXT_TYPE_UINT64: {
             char buf[32];
-            snprintf(buf, sizeof(buf), "%llu", (unsigned long long)((const WS_XML_UINT64_TEXT *)t)->value);
-            return buf;
+            int n = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)((const WS_XML_UINT64_TEXT *)t)->value);
+            return n <= 0 || app(buf, (size_t)n);
         }
         case WS_XML_TEXT_TYPE_FLOAT: {
             float v = ((const WS_XML_FLOAT_TEXT *)t)->value;
-            if (std::isnan(v)) return "NaN";
-            if (std::isinf(v)) return v < 0 ? "-INF" : "INF";
+            if (std::isnan(v)) return app("NaN", 3);
+            if (std::isinf(v)) return v < 0 ? app("-INF", 4) : app("INF", 3);
             char buf[64];
             ws_c_snprintf(buf, sizeof(buf), "%.7G", (double)v);
             if (ws_c_strtof(buf, nullptr) != v) ws_c_snprintf(buf, sizeof(buf), "%.9G", (double)v);
-            return buf;
+            return app(buf, strlen(buf));
         }
         case WS_XML_TEXT_TYPE_DOUBLE: {
             double v = ((const WS_XML_DOUBLE_TEXT *)t)->value;
-            if (std::isnan(v)) return "NaN";
-            if (std::isinf(v)) return v < 0 ? "-INF" : "INF";
+            if (std::isnan(v)) return app("NaN", 3);
+            if (std::isinf(v)) return v < 0 ? app("-INF", 4) : app("INF", 3);
             char buf[64];
             if (v != 0.0 && std::fabs(v) < 0.1) {
                 ws_c_snprintf(buf, sizeof(buf), "%.14E", v);
@@ -773,52 +832,60 @@ static std::string xml_text_to_utf8(const WS_XML_TEXT *t, int depth = 0) {
                     if (exp.size() >= 3 && (exp[0] == '+' || exp[0] == '-') && exp[1] == '0') {
                         exp.erase(1, 1);
                     }
-                    return mant + "E" + exp;
+                    return app_s(mant) && app("E", 1) && app_s(exp);
                 }
-                return s;
+                return app_s(s);
             }
             ws_c_snprintf(buf, sizeof(buf), "%.15G", v);
             if (ws_c_strtod(buf, nullptr) != v) ws_c_snprintf(buf, sizeof(buf), "%.17G", v);
-            return buf;
+            return app(buf, strlen(buf));
         }
         case WS_XML_TEXT_TYPE_DECIMAL:
-            return format_decimal(((const WS_XML_DECIMAL_TEXT *)t)->value);
+            return app_s(format_decimal(((const WS_XML_DECIMAL_TEXT *)t)->value));
         case WS_XML_TEXT_TYPE_GUID:
-            return tt_guid_format_a(((const WS_XML_GUID_TEXT *)t)->value, false, false);
+            return app_s(tt_guid_format_a(((const WS_XML_GUID_TEXT *)t)->value, false, false));
         case WS_XML_TEXT_TYPE_UNIQUE_ID:
-            return "urn:uuid:" + tt_guid_format_a(((const WS_XML_UNIQUE_ID_TEXT *)t)->value, false, false);
+            return app("urn:uuid:", 9) && app_s(tt_guid_format_a(((const WS_XML_UNIQUE_ID_TEXT *)t)->value, false, false));
         case WS_XML_TEXT_TYPE_DATETIME:
-            return format_datetime(((const WS_XML_DATETIME_TEXT *)t)->value);
+            return app_s(format_datetime(((const WS_XML_DATETIME_TEXT *)t)->value));
         case WS_XML_TEXT_TYPE_TIMESPAN:
-            return format_timespan(((const WS_XML_TIMESPAN_TEXT *)t)->value);
+            return app_s(format_timespan(((const WS_XML_TIMESPAN_TEXT *)t)->value));
         case WS_XML_TEXT_TYPE_QNAME: {
             const auto *q = (const WS_XML_QNAME_TEXT *)t;
-            std::string s;
             if (q->prefix && q->prefix->length > 0 && q->prefix->bytes) {
-                s.append((const char *)q->prefix->bytes, q->prefix->length);
-                s.push_back(':');
+                if (!app((const char *)q->prefix->bytes, q->prefix->length) || !app(":", 1)) return false;
             }
             if (q->localName && q->localName->length > 0 && q->localName->bytes) {
-                s.append((const char *)q->localName->bytes, q->localName->length);
+                if (!app((const char *)q->localName->bytes, q->localName->length)) return false;
             }
-            return s;
+            return true;
         }
         case WS_XML_TEXT_TYPE_LIST: {
             const auto *l = (const WS_XML_LIST_TEXT *)t;
-            std::string s;
             for (ULONG i = 0; i < l->itemCount; ++i) {
-                if (i > 0) s.push_back(' ');
+                if (i > 0 && !app(" ", 1)) return false;
                 WS_XML_TEXT *own = nullptr;
                 if (!ws_take(l->items + i, &own)) break;
-                const WS_XML_TEXT *item = own;
+                if (!own) continue;
+                if (ws_text_in_seen(seen, own)) return false;
                 WsTextCopy ic;
-                if (take_xml_text(item, ic, depth + 1)) s += xml_text_to_utf8(item, depth + 1);
+                if (take_xml_text_single(own, ic)) {
+                    WsTextSeen cur{ own, seen };
+                    if (!xml_text_append_utf8(&ic.text, out, &cur)) return false;
+                }
             }
-            return s;
+            return true;
         }
         default:
-            return {};
+            return true;
     }
+}
+
+/* Convert any WS_XML_TEXT to UTF-8 text string */
+static std::string xml_text_to_utf8(const WS_XML_TEXT *t) {
+    std::string s;
+    if (!xml_text_append_utf8(t, s, nullptr)) return {};
+    return s;
 }
 
 static void xmlnode_set_text_from_ws_text(XmlNode *n, const WS_XML_TEXT *t) {
@@ -2006,33 +2073,11 @@ static HRESULT reader_emit_canon_chunk(WS_XML_READER *r, const std::string &s, W
 }
 
 static bool xml_escape_text_into(std::string &out, const std::string &in, bool forAttr, char quoteChar = '"') {
-    size_t add = 0;
-    for (unsigned char c : in) {
-        size_t n = 1;
-        if (c == '&') n = 5;
-        else if (c == '<') n = 4;
-        else if (!forAttr && c == '>') n = 4;
-        else if (forAttr && quoteChar == '"' && c == '"') n = 6;
-        else if (forAttr && quoteChar == '\'' && c == '\'') n = 6;
-        else if (forAttr && (c == '\r' || c == '\n' || c == '\t')) n = 5;
-        else if (!forAttr && c == '\r') n = 5;
-        if (__builtin_add_overflow(add, n, &add)) return false;
-    }
-    size_t need = 0;
-    if (__builtin_add_overflow(out.size(), add, &need) || !tt::try_str_reserve(out, need)) return false;
-    for (unsigned char c : in) {
-        if (c == '&') out.append("&amp;", 5);
-        else if (c == '<') out.append("&lt;", 4);
-        else if (!forAttr && c == '>') out.append("&gt;", 4);
-        else if (forAttr && quoteChar == '"' && c == '"') out.append("&quot;", 6);
-        else if (forAttr && quoteChar == '\'' && c == '\'') out.append("&apos;", 6);
-        else if (forAttr && c == '\r') out.append("&#xD;", 5);
-        else if (forAttr && c == '\n') out.append("&#xA;", 5);
-        else if (forAttr && c == '\t') out.append("&#x9;", 5);
-        else if (!forAttr && c == '\r') out.append("&#xD;", 5);
-        else out.push_back((char)c);
-    }
-    return true;
+    unsigned flags = forAttr
+        ? (TT_XML_ESC_CTRL_WS | TT_XML_ESC_KEEP_GT |
+           (quoteChar == '\'' ? TT_XML_ESC_APOS : (quoteChar == '"' ? TT_XML_ESC_QUOT : 0u)))
+        : (TT_XML_ESC_TEXT | TT_XML_ESC_CTRL_WS);
+    return tt_xml_escape_append_u8(out, in, flags);
 }
 
 static HRESULT reader_canon_current(WS_XML_READER *r, WS_ERROR *error) {

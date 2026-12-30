@@ -18,6 +18,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/url_pct.h"
+#include "util/xml_esc.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <new>
@@ -1623,35 +1624,54 @@ static HRESULT parse_xml(DocLife *life, const char *xml, size_t xml_len, Elem **
     *out = e;
     return S_OK;
 }
-static void escape(std::string &o, const std::string &s, bool attr)
+static bool append_lit(std::string &o, const char *p, size_t n)
 {
-    for (char c : s) {
-        if (c == '&') o += "&amp;";
-        else if (c == '<') o += "&lt;";
-        else if (c == '>') o += "&gt;";
-        else if (attr && c == '"') o += "&quot;";
-        else o += c;
-    }
+    size_t need = 0;
+    if (__builtin_add_overflow(o.size(), n, &need) || !tt::try_str_reserve(o, need)) return false;
+    o.append(p, n);
+    return true;
+}
+static bool append_spaces(std::string &o, size_t n)
+{
+    size_t need = 0;
+    if (__builtin_add_overflow(o.size(), n, &need) || !tt::try_str_reserve(o, need)) return false;
+    o.append(n, ' ');
+    return true;
+}
+static bool escape(std::string &o, const std::string &s, bool attr)
+{
+    return tt_xml_escape_append_u8(o, s, attr ? TT_XML_ESC_QUOT : TT_XML_ESC_TEXT);
 }
 /* as Windows writes it: the attributes, then (top element) both namespaces; no empty-element tags, every child on its
  * own CRLF line indented by two spaces per level, no line end after the last tag. Text content stays on the tag's line. */
-static void serialize(const Elem *e, std::string &o, bool top, size_t depth = 0)
+static bool serialize(const Elem *e, std::string &o, bool top, size_t depth = 0)
 {
-    o.append(depth * 2, ' ');
-    o += '<';
-    o += e->tag;
-    for (const Attr &a : e->attrs) { o += ' '; o += a.name; o += "=\""; escape(o, e->value(a), true); o += '"'; }
-    if (top) { o += " xmlns=\""; o += SVG_NS; o += "\" xmlns:xlink=\""; o += XLINK_NS; o += '"'; }
-    o += '>';
-    if (text_tag(e->tag)) escape(o, e->text, false);
-    else {
-        o += "\r\n";
-        for (const Elem *k : e->kids) { serialize(k, o, false, depth + 1); o += "\r\n"; }
-        o.append(depth * 2, ' ');
+    size_t pad = 0;
+    if (__builtin_mul_overflow(depth, (size_t)2u, &pad) || !append_spaces(o, pad) ||
+        !append_lit(o, "<", 1) || !append_lit(o, e->tag.data(), e->tag.size()))
+        return false;
+    for (const Attr &a : e->attrs) {
+        if (!append_lit(o, " ", 1) || !append_lit(o, a.name.data(), a.name.size()) ||
+            !append_lit(o, "=\"", 2) || !escape(o, e->value(a), true) || !append_lit(o, "\"", 1))
+            return false;
     }
-    o += "</";
-    o += e->tag;
-    o += '>';
+    if (top) {
+        if (!append_lit(o, " xmlns=\"", 8) || !append_lit(o, SVG_NS, strlen(SVG_NS)) ||
+            !append_lit(o, "\" xmlns:xlink=\"", 15) || !append_lit(o, XLINK_NS, strlen(XLINK_NS)) ||
+            !append_lit(o, "\"", 1))
+            return false;
+    }
+    if (!append_lit(o, ">", 1)) return false;
+    if (text_tag(e->tag)) {
+        if (!escape(o, e->text, false)) return false;
+    } else {
+        if (!append_lit(o, "\r\n", 2)) return false;
+        for (const Elem *k : e->kids) {
+            if (!serialize(k, o, false, depth + 1) || !append_lit(o, "\r\n", 2)) return false;
+        }
+        if (!append_spaces(o, pad)) return false;
+    }
+    return append_lit(o, "</", 2) && append_lit(o, e->tag.data(), e->tag.size()) && append_lit(o, ">", 1);
 }
 HRESULT WINAPI Doc::Serialize(tt::IUnknown *stream, ID2D1SvgElement *subtree)
 {
@@ -1670,7 +1690,7 @@ HRESULT WINAPI Doc::Serialize(tt::IUnknown *stream, ID2D1SvgElement *subtree)
         FLock l(life->f);
         Elem *e = subtree ? ep.p : root;
         if (!e || e->life != life) hr = E_INVALIDARG;
-        else serialize(e, *xml, true);
+        else if (!serialize(e, *xml, true)) hr = E_OUTOFMEMORY;
     }
     if (SUCCEEDED(hr) && !xml->empty())
         hr = tt_istream_write_all(s, xml->data(), xml->size());
