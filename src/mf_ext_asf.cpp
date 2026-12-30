@@ -3138,13 +3138,35 @@ ReadResult *acquire_own_read_result(tt::IUnknown *obj)
 
 /* read-only view of a byte stream from `base` on (where the index objects of an ASF file start) */
 class IndexerByteStream final : public tt::Com<IndexerByteStream, IMFByteStream_> {
+    LONG own_refs_ = 1;
     AsfLock lock_;
     IMFByteStream_ *inner_;
     QWORD base_, pos_ = 0;
 public:
     /* Takes an already-AddRef'd inner stream (no guest AppCall inside ctor). */
     IndexerByteStream(IMFByteStream_ *inner, QWORD base) : inner_(inner), base_(base) {}
-    ~IndexerByteStream() { tt::com_release_safe(inner_); }
+    ~IndexerByteStream() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<IndexerByteStream *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (auto *in = self->inner_) {
+            self->inner_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy, false, true);
+            tt::com_release_safe(in);
+            retry.end();
+        }
+        delete self;
+    }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(IndexerByteStream *self) { destroy(self); }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFByteStream }); }
     HRESULT WINAPI TT_NOSP GetCapabilities(DWORD *caps) override
     {
@@ -3553,8 +3575,7 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
     {
         IMFByteStream_ *bs = bs_;   /* immutable for the lifetime of AsfSink */
         if (!bs) return;
-        AddRef();   /* pin `this` across unlocked guest COM calls and at_end unwind_writing */
-        tt::UnwindUndo self_undo(this, [](void *p) { if (p && !tt_unwind_ending) ((AsfSink *)p)->Release(); });
+        tt::SelfPin<AsfSink> self_pin(this);
         { tt::AppCall app; bs->AddRef(); }   /* guest AddRef strictly outside lock_ */
         tt::UnwindUndo bs_undo((void *)bs, [](void *p) TT_NOSP {
             if (p && !tt_unwind_ending) { tt::AppCall app; ((IMFByteStream_ *)p)->Release(); }
@@ -3575,8 +3596,6 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
                 l.unlock();
                 bs_undo.end();
                 { tt::AppCall app; bs->Release(); }
-                self_undo.end();
-                Release();
                 return;
             }
             writing_ = true;
@@ -3620,8 +3639,6 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
         delete chunk;
         bs_undo.end();
         { tt::AppCall app; bs->Release(); }
-        self_undo.end();
-        Release();
     }
     bool take_packets_locked()
     {
@@ -3937,19 +3954,16 @@ public:
     }
     HRESULT WINAPI BeginFinalize(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
-        AddRef();   /* pin `this` across unlocked guest COM calls */
-        tt::UnwindUndo self_undo(this, [](void *p) { if (p && !tt_unwind_ending) ((AsfSink *)p)->Release(); });
+        tt::SelfPin<AsfSink> self_pin(this);
         QWORD packets, play, send;
         DWORD psize;
         {
             tt::ScopedLock l(lock_);
-            if (shut_) { l.unlock(); self_undo.end(); Release(); return MF_E_SHUTDOWN; }
-            if (finalized_) { l.unlock(); self_undo.end(); Release(); return MF_E_INVALIDREQUEST; }
+            if (shut_) return MF_E_SHUTDOWN;
+            if (finalized_) return MF_E_INVALIDREQUEST;
             HRESULT hr = ensure_locked();
-            if (hr < 0) { l.unlock(); self_undo.end(); Release(); return hr; }
-            if (!mux_.flush() || !take_packets_locked()) {
-                l.unlock(); self_undo.end(); Release(); return E_OUTOFMEMORY;
-            }
+            if (hr < 0) return hr;
+            if (!mux_.flush() || !take_packets_locked()) return E_OUTOFMEMORY;
             finalized_ = true;
             packets = mux_.packets; play = mux_.play_duration(); send = (QWORD)mux_.last_send * 10000; psize = mux_.psize;
         }
@@ -3995,17 +4009,15 @@ public:
             bs_undo.end();
             { tt::AppCall app; bs->Release(); }
         }
-        if (!cb) { self_undo.end(); Release(); return hr; }
+        if (!cb) return hr;
         IMFAsyncResult_ *r = nullptr;
         HRESULT hr2 = tt_mf_create_async_result(nullptr, cb, state, &r);
-        if (hr2 < 0) { self_undo.end(); Release(); return hr2; }
+        if (hr2 < 0) return hr2;
         tt::UnwindUndo r_undo(r, [](void *p) { if (p && !tt_unwind_ending) ((IMFAsyncResult_ *)p)->Release(); });
         r->SetStatus(hr);
         hr2 = tt_mf_invoke(r);
         r_undo.end();
         r->Release();
-        self_undo.end();
-        Release();
         return hr2;
     }
     HRESULT WINAPI EndFinalize(IMFAsyncResult_ *r) override
@@ -4018,30 +4030,29 @@ public:
     /* a stream sink's sample: multiplexed, its packets queued and written in order */
     HRESULT write_sample(WORD number, IMFSample_ *sample)
     {
-        AddRef();   /* pin `this` across unlocked guest COM calls and drain() */
-        tt::UnwindUndo self_undo(this, [](void *p) { if (p && !tt_unwind_ending) ((AsfSink *)p)->Release(); });
+        tt::SelfPin<AsfSink> self_pin(this);
         std::unique_ptr<ExtractWork> work(new (std::nothrow) ExtractWork());
-        if (!work) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+        if (!work) return E_OUTOFMEMORY;
         tt::UnwindUndo work_u(work.get(), unwind_delete_extract_work);
         bool audio;
         {
             tt::ScopedLock l(lock_);
-            if (shut_) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return MF_E_SHUTDOWN; }
-            if (finalized_) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return MF_E_INVALIDREQUEST; }
+            if (shut_) return MF_E_SHUTDOWN;
+            if (finalized_) return MF_E_INVALIDREQUEST;
             HRESULT hr = ensure_locked();
-            if (hr < 0) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return hr; }
+            if (hr < 0) return hr;
             MuxCore::Stream *st = mux_.find(number);
-            if (!st) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return MF_E_INVALIDSTREAMNUMBER; }
-            if (!tt::try_vec_grow(work->exts, st->exts.size())) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return E_OUTOFMEMORY; }
+            if (!st) return MF_E_INVALIDSTREAMNUMBER;
+            if (!tt::try_vec_grow(work->exts, st->exts.size())) return E_OUTOFMEMORY;
             work->exts = st->exts;
             audio = st->audio;
         }
         HRESULT hr = extract_sample(sample, number, 0, work->exts, audio, &work->s);   /* the program's sample, unlocked */
-        if (hr < 0) { work_u.end(); work.reset(); self_undo.end(); Release(); return hr; }
+        if (hr < 0) return hr;
         {
             tt::ScopedLock l(lock_);
-            if (shut_) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return MF_E_SHUTDOWN; }
-            if (finalized_) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return MF_E_INVALIDREQUEST; }
+            if (shut_) return MF_E_SHUTDOWN;
+            if (finalized_) return MF_E_INVALIDREQUEST;
             hr = mux_.add(work->s);
             if (hr >= 0 && !take_packets_locked()) hr = E_OUTOFMEMORY;
             if (hr >= 0 && write_hr_ < 0) hr = write_hr_;
@@ -4049,18 +4060,15 @@ public:
         work_u.end();
         work.reset();
         if (hr >= 0) drain();
-        self_undo.end();
-        Release();
         return hr;
     }
     WINAPI __attribute__((noinline)) void clock_event(MediaEventType type, bool request)
     {
-        AddRef();   /* keeps AsfSink and its owned stream sinks alive while emitting events unlocked */
-        tt::UnwindUndo self_undo(this, [](void *p) { if (p && !tt_unwind_ending) ((AsfSink *)p)->Release(); });
+        tt::SelfPin<AsfSink> self_pin(this);
         std::vector<AsfStreamSink *> streams;
         {
             tt::ScopedLock l(lock_);
-            if (shut_) { l.unlock(); self_undo.end(); Release(); return; }
+            if (shut_) return;
             ensure_locked();
             streams = streams_;
         }
@@ -4068,8 +4076,6 @@ public:
             s->event(type);
             if (request) s->event(MEStreamSinkRequestSample);
         }
-        self_undo.end();
-        Release();
     }
     void mark_broadcast() { ci_->set_stats(0, 0, 0, ci_->packet_size(), true); }
 };

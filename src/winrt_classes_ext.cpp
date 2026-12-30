@@ -194,6 +194,7 @@ public:
         pthread_mutex_destroy(&mu_);
         destroy_fields_cb(this);
     }
+    void drain_for_destroy() { destroy_fields_cb(this); }
     void adopt(T *owned) noexcept { ptr_ = owned; }
     void set(tt::IUnknown *owner, T *incoming)
     {
@@ -5081,10 +5082,22 @@ class ToastNotificationImpl final : public IToastNotification_ {
     LONG refs_ = 1;
     tt::IInspectable *content_ = nullptr;
     AgileComPtr<tt::IInspectable> expiration_;
-    ~ToastNotificationImpl()
+    ~ToastNotificationImpl() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (content_) { tt::AppCall app; content_->Release(); }
+        auto *self = static_cast<ToastNotificationImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *c = self->content_) {
+            self->content_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(c);
+        }
+        self->expiration_.drain_for_destroy();
+        retry.end();
+        delete self;
     }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(ToastNotificationImpl *self) { destroy(self); }
 public:
     /* Takes pre-retained ownership of content (no guest AddRef inside new ctor). */
     explicit ToastNotificationImpl(tt::IInspectable *content) : content_(content) {}
@@ -5099,7 +5112,12 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IToastNotification_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.UI.Notifications.ToastNotification", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -6262,7 +6280,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IJsonValueStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (!tt_probe_out_ptr((void **)out)) return E_POINTER; *out = JsonValueImpl::make_null(); return *out ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (!tt_probe_out_ptr((void **)out)) return E_POINTER; return wr_publish(out, JsonValueImpl::make_null()); }
 };
 
 class JsonObjectFactory final : public tt::IActivationFactory {
@@ -10847,17 +10865,17 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
                 ref_undo.end();
                 LONG r = __atomic_sub_fetch(&self->refs_, 1, __ATOMIC_ACQ_REL);
                 rem = (ULONG)r;
-                if (!r) {
-                    {
-                        tt::PlainLock l(self->mu_);
-                        self->closed_ = true;
-                        self->dispatch_stop_ = true;
-                        pthread_cond_broadcast(&self->dispatch_cv_);
-                    }
-                    self->drop_life_refs_deferred(1);
-                }
+                if (!r) self->drop_life_refs_deferred(1);
             }
-            if (rem == 0) drain_retired_pools();
+            if (rem == 0) {
+                {
+                    tt::ScopedLock l(self->mu_);
+                    self->closed_ = true;
+                    self->dispatch_stop_ = true;
+                    pthread_cond_broadcast(&self->dispatch_cv_);
+                }
+                drain_retired_pools();
+            }
             if (stop || rem == 0) break;
         }
         {

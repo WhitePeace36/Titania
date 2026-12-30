@@ -12730,11 +12730,33 @@ public:
 };
 
 class AsyncBindCtxObj final : public tt::Com<AsyncBindCtxObj, ttcom::IBindCtx> {
+    LONG own_refs_ = 1;
     ttcom::IBindCtx *inner_;
 public:
     /* Adopts an already-AddRef'd inner IBindCtx (pre-retained before operator new). */
     explicit AsyncBindCtxObj(ttcom::IBindCtx *owned_inner) : inner_(owned_inner) {}
-    ~AsyncBindCtxObj() { if (inner_ && tt_probe_com_slots(inner_, { 2 }, false)) { tt::AppCall app; inner_->Release(); } }
+    ~AsyncBindCtxObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AsyncBindCtxObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (auto *in = self->inner_) {
+            self->inner_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy, false, true);
+            tt::com_release_safe(in);
+            retry.end();
+        }
+        delete self;
+    }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(AsyncBindCtxObj *self) { destroy(self); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        return (ULONG)r;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -13909,6 +13931,7 @@ static WINAPI HRESULT tt_GetIUriPriv(IUri_ *pIUri, void **ppIUriPriv)
 
 /* Proxy IBindStatusCallback used by URLOpenBlockingStream / URLOpenStream / URLOpenPullStream / URLDownloadToFile */
 class ProxyUrlBsc final : public tt::Com<ProxyUrlBsc, IBindStatusCallback_> {
+    LONG own_refs_ = 1;
     IBindStatusCallback_ *inner_;
     IBinding_ *binding_ = nullptr;
     DWORD bindf_;
@@ -13918,10 +13941,32 @@ public:
     /* Adopts an already-AddRef'd inner callback (pre-retained before operator new). */
     ProxyUrlBsc(IBindStatusCallback_ *owned_inner, DWORD bindf, bool blocking, bool download_file = false)
         : inner_(owned_inner), bindf_(bindf), blocking_(blocking), download_file_(download_file) {}
-    ~ProxyUrlBsc()
+    ~ProxyUrlBsc() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (binding_) { IBinding_ *old = binding_; binding_ = nullptr; tt::com_release_safe(old); }
-        if (inner_) { IBindStatusCallback_ *old = inner_; inner_ = nullptr; tt::com_release_safe(old); }
+        auto *self = static_cast<ProxyUrlBsc *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *b = self->binding_) {
+            self->binding_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(b);
+        }
+        if (auto *in = self->inner_) {
+            self->inner_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(in);
+        }
+        retry.end();
+        delete self;
+    }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(ProxyUrlBsc *self) { destroy(self); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -15064,13 +15109,32 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
 public:
     BscMarshalProxy(IBindStatusCallback_ *owned, IBindStatusCallbackEx_ *owned_ex)
         : target_(owned), target_ex_(owned_ex) {}
-    ~BscMarshalProxy()
+    ~BscMarshalProxy() { pthread_mutex_destroy(&lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        release_held_unks();
-        if (target_ex_ && tt_probe_com_slots(target_ex_, { 2 }, false)) { tt::AppCall app; target_ex_->Release(); }
-        if (target_ && tt_probe_com_slots(target_, { 2 }, false)) { tt::AppCall app; target_->Release(); }
-        pthread_mutex_destroy(&lock_);
+        auto *self = static_cast<BscMarshalProxy *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->held_unks_.empty()) {
+            tt::IUnknown *u = self->held_unks_.back();
+            self->held_unks_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(u);
+        }
+        if (auto *tex = self->target_ex_) {
+            self->target_ex_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(tex);
+        }
+        if (auto *t = self->target_) {
+            self->target_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(t);
+        }
+        retry.end();
+        delete self;
     }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(BscMarshalProxy *self) { destroy(self); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -15096,7 +15160,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override { tt::AppCall app; return target_->OnStartBinding(dwReserved, pib); }

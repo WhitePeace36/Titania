@@ -102,6 +102,7 @@ pthread_rwlock_t classes_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<DWORD, reg_class> classes;
 std::unordered_map<GUID, std::vector<DWORD>, tt::GuidHash> classes_by_clsid;
 int classes_live_count;                                     /* atomic mirror of classes.size() for lock-free empty fast path */
+int classes_retired_pending;                                /* revoked reg_class entries waiting for off-TERM_STK drain */
 DWORD next_cookie;
 bool local_suspended;                                       /* CoSuspendClassObjects */
 
@@ -240,6 +241,47 @@ void disconnect_and_release(tt::IUnknown *o)
     tt_com_safe_disconnect_object(o);
     tt_com_safe_release(o);
 }
+void unpin_class_reap(DWORD cookie)
+{
+    tt::IUnknown *drop = nullptr;
+    {
+        tt::ScopedWrLock l(classes_lock);
+        auto it = classes.find(cookie);
+        if (it != classes.end() && it->second.revoked && __atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
+            drop = it->second.obj;
+            classes_erase_locked(it);
+        }
+    }
+    if (drop) disconnect_and_release(drop);
+}
+void drain_retired_classes()
+{
+    if (__builtin_expect(__atomic_load_n(&classes_retired_pending, __ATOMIC_ACQUIRE) == 0, 1))
+        return;
+    std::vector<tt::IUnknown *> drop;
+    {
+        tt::ScopedWrLock l(classes_lock);
+        __atomic_store_n(&classes_retired_pending, 0, __ATOMIC_SEQ_CST);
+        bool any_revoked_left = false;
+        for (auto it = classes.begin(); it != classes.end(); ) {
+            if (it->second.revoked) {
+                if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
+                    drop.push_back(it->second.obj);
+                    auto cur = it++;
+                    classes_erase_locked(cur);
+                } else {
+                    any_revoked_left = true;
+                    ++it;
+                }
+            } else {
+                ++it;
+            }
+        }
+        if (any_revoked_left)
+            __atomic_store_n(&classes_retired_pending, 1, __ATOMIC_RELEASE);
+    }
+    for (tt::IUnknown *o : drop) disconnect_and_release(o);
+}
 /* unpin a reg_class by cookie after unlocked AddRef(); classes_lock must NOT be held */
 void unpin_class(DWORD cookie)
 {
@@ -248,21 +290,27 @@ void unpin_class(DWORD cookie)
         tt::ScopedRdLock l(classes_lock);
         auto it = classes.find(cookie);
         if (it != classes.end() &&
-            __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 &&
-            it->second.revoked)
+            __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_SEQ_CST) == 0 &&
+            it->second.revoked) {
+            __atomic_add_fetch(&classes_retired_pending, 1, __ATOMIC_RELEASE);
             maybe_dead = true;
-    }
-    if (!maybe_dead) return;
-    tt::IUnknown *drop = nullptr;
-    {
-        tt::ScopedWrLock l(classes_lock);
-        auto it = classes.find(cookie);
-        if (it != classes.end() && it->second.revoked && __atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0) {
-            drop = it->second.obj;
-            classes_erase_locked(it);
         }
     }
-    if (drop) disconnect_and_release(drop);
+    if (!maybe_dead) return;
+    unpin_class_reap(cookie);
+}
+void unpin_class_unwind(void *p)
+{
+    auto *c = static_cast<reg_class *>(p);
+    if (!c) return;
+    if (tt_unwind_ending) {
+        /* Mark retired-drain pending BEFORE releasing our in_use pin so c cannot be
+         * erased before we finish touching it, and off-TERM_STK callers reap it safely. */
+        __atomic_add_fetch(&classes_retired_pending, 1, __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&c->in_use, 1, __ATOMIC_SEQ_CST);
+        return;
+    }
+    unpin_class(c->cookie);
 }
 /* a registration activations can still get: CoSuspendClassObjects (and CoReleaseServerProcess at 0) hides a local
  * server's class object as REGCLS_SUSPENDED does, also from its own process (Windows 10 1709+); classes_lock held */
@@ -304,6 +352,7 @@ bool single_use(const reg_class &c) { return (c.flags & (REGCLS_MULTIPLEUSE | RE
 /* a registered class object visible to apartment `apt` for `ctx`, referenced outside classes_lock */
 tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_apt_out = nullptr)
 {
+    drain_retired_classes();
     if (__builtin_expect(__atomic_load_n(&classes_live_count, __ATOMIC_ACQUIRE) == 0, 1)) return nullptr;
     reg_class *pinned_c = nullptr;
     tt::IUnknown *obj = nullptr;
@@ -311,12 +360,14 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
     long found_apt = apt;
     bool unpublish = false;
     bool need_wr = false;
+    tt::UnwindUndo pin_u(nullptr, unpin_class_unwind, /*at_end=*/true);
     {
         tt::ScopedRdLock l(classes_lock);
         if (reg_class *c = pick_locked(clsid, ctx, apt)) {
             if (single_use(*c)) need_wr = true;
             else {
                 __atomic_add_fetch(&c->in_use, 1, __ATOMIC_ACQ_REL);
+                pin_u.held(c);
                 pinned_c = c;
                 obj = c->obj;
                 cookie = c->cookie;
@@ -332,6 +383,7 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
                 if ((c->ctx & CLSCTX_LOCAL_SERVER) && !local_registered_locked(clsid)) unpublish = true;
             }
             __atomic_add_fetch(&c->in_use, 1, __ATOMIC_ACQ_REL);
+            pin_u.held(c);
             pinned_c = c;
             obj = c->obj;
             cookie = c->cookie;
@@ -341,10 +393,17 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
     if (unpublish) orpc::publish_class(clsid, false);
     if (!obj) return nullptr;
     if (reg_apt_out) *reg_apt_out = found_apt;
-    tt::UnwindUndo pin_u(pinned_c, [](void *p) { unpin_class(static_cast<reg_class *>(p)->cookie); }, false);
     bool added = tt::com_addref_safe(obj);
-    pin_u.end();
-    unpin_class(cookie);
+    bool maybe_dead = false;
+    {
+        tt::ScopedRdLock l(classes_lock);
+        pin_u.end();
+        if (__atomic_sub_fetch(&pinned_c->in_use, 1, __ATOMIC_SEQ_CST) == 0 && pinned_c->revoked) {
+            __atomic_add_fetch(&classes_retired_pending, 1, __ATOMIC_RELEASE);
+            maybe_dead = true;
+        }
+    }
+    if (maybe_dead) unpin_class_reap(cookie);
     return added ? obj : nullptr;
 }
 }
@@ -354,24 +413,34 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
 tt::IUnknown *tt_com_remote_class(const GUID &clsid, const GUID &iid, long *apt, HRESULT *hr)
 {
     (void)iid;
+    drain_retired_classes();
     reg_class *pinned_c = nullptr;
     tt::IUnknown *obj = nullptr;
     DWORD cookie = 0;
     bool unpublish = false;
+    tt::UnwindUndo pin_u(nullptr, unpin_class_unwind, /*at_end=*/true);
     {
         tt::ScopedWrLock l(classes_lock);
         if (reg_class *c = pick_locked(clsid, CLSCTX_LOCAL_SERVER, -1)) {
             if (single_use(*c)) c->used = true;
             __atomic_add_fetch(&c->in_use, 1, __ATOMIC_ACQ_REL);
+            pin_u.held(c);
             pinned_c = c; obj = c->obj; cookie = c->cookie; *apt = c->apt;
             unpublish = !local_registered_locked(clsid);
         }
     }
     if (obj) {
-        tt::UnwindUndo pin_u(pinned_c, [](void *p) { unpin_class(static_cast<reg_class *>(p)->cookie); }, false);
         bool added = tt::com_addref_safe(obj);
-        pin_u.end();
-        unpin_class(cookie);
+        bool maybe_dead = false;
+        {
+            tt::ScopedRdLock l(classes_lock);
+            pin_u.end();
+            if (__atomic_sub_fetch(&pinned_c->in_use, 1, __ATOMIC_SEQ_CST) == 0 && pinned_c->revoked) {
+                __atomic_add_fetch(&classes_retired_pending, 1, __ATOMIC_RELEASE);
+                maybe_dead = true;
+            }
+        }
+        if (maybe_dead) unpin_class_reap(cookie);
         if (!added) obj = nullptr;
     }
     if (unpublish) orpc::publish_class(clsid, false);
@@ -383,6 +452,7 @@ void tt_winrt_apartment_ended(long apt);   /* src/winrt.cpp */
 static void com_unload_all_servers(void);
 void tt_com_revoke_apartment(long apt)
 {
+    drain_retired_classes();
     tt_winrt_apartment_ended(apt);
     std::vector<tt::IUnknown *> drop;
     std::vector<GUID> unpublish;
@@ -393,7 +463,7 @@ void tt_com_revoke_apartment(long apt)
                 it->second.revoked = true;
                 GUID g = it->second.clsid;
                 bool local = (it->second.ctx & CLSCTX_LOCAL_SERVER) != 0;
-                if (__atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0) {
+                if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
                     drop.push_back(it->second.obj);
                     auto cur = it++;
                     classes_erase_locked(cur);
@@ -414,6 +484,7 @@ void tt_com_revoke_apartment(long apt)
 static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie);
 static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *obj, DWORD ctx, DWORD flags, DWORD *cookie)
 {
+    drain_retired_classes();
     long apt = tt_com_apartment();
     if (apt < 0) return CO_E_NOTINITIALIZED;   /* before the arguments */
     if ((ctx & ~0x3Fu) || (flags & ~0x1Fu) || ((flags & 3u) == 3u)) return E_INVALIDARG;
@@ -447,6 +518,7 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
 }
 static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
 {
+    drain_retired_classes();
     long apt = tt_com_apartment();
     if (apt < 0) return CO_E_NOTINITIALIZED;
     tt::IUnknown *o = nullptr;
@@ -462,7 +534,7 @@ static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
         it->second.revoked = true;
         g = it->second.clsid;
         bool local = (it->second.ctx & CLSCTX_LOCAL_SERVER) != 0;
-        if (__atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0) {
+        if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
             o = it->second.obj;
             classes_erase_locked(it);
         }
@@ -474,6 +546,7 @@ static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
 }
 static WINAPI HRESULT tt_CoResumeClassObjects(void)
 {
+    drain_retired_classes();
     std::vector<GUID> pub;
     bool pending = false;
     {
@@ -795,7 +868,7 @@ static HRESULT builtin_or_dll_class_object(const GUID &clsid, const GUID &iid, v
     }
     return tt_com_builtin_class_object(clsid, iid, out);
 }
-HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid, void **out)
+static WINAPI HRESULT co_get_class_object_ms(const GUID &clsid_in, DWORD ctx, const GUID &iid, void **out)
 {
     void *z = nullptr;
     if (!tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
@@ -915,6 +988,22 @@ static WINAPI __attribute__((noinline, cold)) void note_com_fail(const char *kin
     tt_diag_note_fail_slow(kind, g, (uint32_t)hr, caller);
 }
 
+static WINAPI HRESULT co_get_class_object_checked_ms(const GUID &local_clsid, DWORD ctx, const GUID &local_iid, void **out, const void *caller)
+{
+    if (tt_com_apartment() < 0) {
+        if (__builtin_expect(tt_debug, 0))
+            note_com_fail("com", local_clsid, CO_E_NOTINITIALIZED, caller);
+        return CO_E_NOTINITIALIZED;
+    }
+    HRESULT hr = co_get_class_object_ms(local_clsid, ctx, local_iid, out);
+    if (__builtin_expect(tt_debug && hr < 0, 0))
+        note_com_fail("com", local_clsid, hr, caller);
+    return hr;
+}
+HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid, void **out)
+{
+    return co_get_class_object_ms(clsid_in, ctx, iid, out);
+}
 static WINAPI HRESULT tt_CoGetClassObject(const GUID *clsid, DWORD ctx, void *server, const GUID *iid, void **out)
 {
     (void)server;
@@ -924,15 +1013,7 @@ static WINAPI HRESULT tt_CoGetClassObject(const GUID *clsid, DWORD ctx, void *se
         !tt_probe_peek_copy(&local_clsid, clsid, sizeof(GUID)) || !tt_probe_peek_copy(&local_iid, iid, sizeof(GUID)))
         return E_INVALIDARG;
     if (ctx & 0x400000u /* CLSCTX_APPCONTAINER */) return E_INVALIDARG;
-    if (tt_com_apartment() < 0) {
-        if (__builtin_expect(tt_debug, 0))
-            note_com_fail("com", local_clsid, CO_E_NOTINITIALIZED, __builtin_return_address(0));
-        return CO_E_NOTINITIALIZED;
-    }
-    HRESULT hr = tt_co_get_class_object(local_clsid, ctx, local_iid, out);
-    if (__builtin_expect(tt_debug && hr < 0, 0))
-        note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
-    return hr;
+    return co_get_class_object_checked_ms(local_clsid, ctx, local_iid, out, __builtin_return_address(0));
 }
 namespace tt_co {
 struct IGlobalOptions : tt::IUnknown {
@@ -1038,7 +1119,7 @@ WINAPI HRESULT tt_dll_get_class_object(const GUID *clsid, const GUID *iid, void 
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!clsid || !iid) return E_INVALIDARG;
-    HRESULT hr = tt_co_get_class_object(*clsid, CLSCTX_INPROC_SERVER, *iid, out);
+    HRESULT hr = co_get_class_object_ms(*clsid, CLSCTX_INPROC_SERVER, *iid, out);
     if (hr == (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */)
         hr = (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
     if (__builtin_expect(tt_debug && hr < 0, 0))
@@ -1378,7 +1459,7 @@ static bool is_sta_proxy_iid(const GUID &iid)
            iid == IID_IClientSecurity_c || iid == IID_IMultiQI_c || iid == IID_IClassFactory;
 }
 
-static HRESULT create_instance(const GUID &clsid, tt::IUnknown *outer, DWORD ctx, const GUID &iid, void **out)
+static WINAPI HRESULT create_instance(const GUID &clsid, tt::IUnknown *outer, DWORD ctx, const GUID &iid, void **out)
 {
     /* Fast path for builtin inproc classes when no SxS/registered/redist/urlmon override applies:
      * instantiates directly without allocating a transient ClassFactory. */
@@ -1393,7 +1474,7 @@ static HRESULT create_instance(const GUID &clsid, tt::IUnknown *outer, DWORD ctx
         }
     }
     IClassFactory *cf = nullptr;
-    HRESULT hr = tt_co_get_class_object(clsid, ctx, IID_IClassFactory, (void **)&cf);
+    HRESULT hr = co_get_class_object_ms(clsid, ctx, IID_IClassFactory, (void **)&cf);
     if (hr < 0 || !cf) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_slots(cf, { 3 })) {
         tt_com_safe_release(cf);
@@ -1421,17 +1502,12 @@ static HRESULT create_instance(const GUID &clsid, tt::IUnknown *outer, DWORD ctx
     if (hr < 0) return hr;
     return ok ? E_NOINTERFACE : E_POINTER;
 }
-static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, const GUID *iid, void **out)
+static WINAPI HRESULT co_create_instance_checked_ms(const GUID &local_clsid, tt::IUnknown *outer, DWORD ctx, const GUID &local_iid, void **out, const void *caller)
 {
-    if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
-    GUID local_clsid, local_iid;
-    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)) ||
-        !tt_probe_peek_copy(&local_clsid, clsid, sizeof(GUID)) || !tt_probe_peek_copy(&local_iid, iid, sizeof(GUID)))
-        return E_INVALIDARG;
     long apt = tt_com_apartment();
     if (apt < 0) {
         if (__builtin_expect(tt_debug, 0))
-            note_com_fail("com", local_clsid, CO_E_NOTINITIALIZED, __builtin_return_address(0));
+            note_com_fail("com", local_clsid, CO_E_NOTINITIALIZED, caller);
         return CO_E_NOTINITIALIZED;
     }
     if (local_clsid == CLSID_GlobalOptions && outer) return E_INVALIDARG;
@@ -1444,7 +1520,7 @@ static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer
         HRESULT hr = create_instance(local_clsid, nullptr, ctx, IID_IUnknown, (void **)&raw);
         if (hr < 0 || !raw) {
             if (__builtin_expect(tt_debug && hr < 0, 0))
-                note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
+                note_com_fail("com", local_clsid, hr, caller);
             return hr;
         }
         tt::UnwindUndo raw_undo(raw, [](void *p) { tt_com_safe_release(p); });
@@ -1452,13 +1528,22 @@ static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer
         raw_undo.end();
         tt_com_safe_release(raw);
         if (__builtin_expect(tt_debug && hr < 0, 0))
-            note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
+            note_com_fail("com", local_clsid, hr, caller);
         return hr;
     }
     HRESULT hr = create_instance(local_clsid, outer, ctx, local_iid, out);
     if (__builtin_expect(tt_debug && hr < 0, 0))
-        note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
+        note_com_fail("com", local_clsid, hr, caller);
     return hr;
+}
+static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, const GUID *iid, void **out)
+{
+    if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
+    GUID local_clsid, local_iid;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)) ||
+        !tt_probe_peek_copy(&local_clsid, clsid, sizeof(GUID)) || !tt_probe_peek_copy(&local_iid, iid, sizeof(GUID)))
+        return E_INVALIDARG;
+    return co_create_instance_checked_ms(local_clsid, outer, ctx, local_iid, out, __builtin_return_address(0));
 }
 /* the runtime's own in-process objects (MFT activation), also on a thread without an apartment */
 HRESULT tt_co_create_inproc(const GUID &clsid, const GUID &iid, void **out)
@@ -2587,8 +2672,10 @@ HRESULT rot_get(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnknown **ou
     HRESULT hr = rot_lookup_obj(name, comp, out);
     if (hr != MK_E_UNAVAILABLE) return hr;
     bool found;
-    *out = rot_remote(comp, false, &found);
-    return *out ? S_OK : MK_E_UNAVAILABLE;
+    tt::IUnknown *obj = rot_remote(comp, false, &found);
+    if (!obj) return MK_E_UNAVAILABLE;
+    if (!tt_poke(out, obj)) { tt_com_safe_release(obj); return E_POINTER; }
+    return S_OK;
 }
 
 class RunningObjectTable final : public IRunningObjectTable {
@@ -3274,9 +3361,11 @@ public:
     HRESULT WINAPI Clone(IEnumString **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_probe_write_obj(out)) return E_POINTER;
-        *out = StringEnum::create(items_, pos_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_write_obj(out) || !tt_poke(out, (IEnumString *)nullptr)) return E_POINTER;
+        IEnumString *e = StringEnum::create(items_, pos_);
+        if (!e) return E_OUTOFMEMORY;
+        if (!tt_poke(out, e)) { e->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 

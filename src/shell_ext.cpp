@@ -27,6 +27,7 @@
 #include "util/file_url.h"
 #include "util/reg_list.h"
 #include "util/guest_copy.h"
+#include "util/istream_read.h"
 #include "util/io_threads.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/guest_probe.h"
@@ -5642,8 +5643,6 @@ void acc_parse_accel(const WCHAR *src, int len, std::vector<WCHAR> *stripped, WC
     }
 }
 
-WCHAR *acc_alloc_bstr(const WCHAR *s, UINT len) { return tt_SysAllocStringLen(s, len); }
-
 void acc_var_clear(AccVar_ *v) { if (v) tt_VariantClear((VARIANT *)v); }
 
 class StdAccessible;
@@ -5961,14 +5960,17 @@ public:
         }
         std::u16string text = tt::window_text(src);
         if (text.empty()) return S_FALSE;
+        WCHAR *b = nullptr;
         if (strip_accel) {
             std::vector<WCHAR> stripped;
             acc_parse_accel((const WCHAR *)text.data(), (int)text.size(), &stripped, nullptr);
-            *pszName = acc_alloc_bstr(stripped.data(), (UINT)stripped.size());
+            b = tt_alloc_bstr(stripped.data(), stripped.size());
         } else {
-            *pszName = acc_alloc_bstr((const WCHAR *)text.data(), (UINT)text.size());
+            b = tt_alloc_bstr((const WCHAR *)text.data(), text.size());
         }
-        return *pszName ? S_OK : E_OUTOFMEMORY;
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_poke(pszName, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_accValue(AccVar_ varID, WCHAR **pszValue) override
     {
@@ -5982,8 +5984,10 @@ public:
         if (pGwl && (pGwl(hwnd_, -16 /* GWL_STYLE */) & 0x0020 /* ES_PASSWORD */))
             return (HRESULT)0x80070005u /* E_ACCESSDENIED */;
         std::u16string text = tt::window_text(hwnd_);
-        *pszValue = acc_alloc_bstr((const WCHAR *)text.c_str(), (UINT)text.size());
-        return *pszValue ? S_OK : E_OUTOFMEMORY;
+        WCHAR *b = tt_alloc_bstr((const WCHAR *)text.c_str(), text.size());
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_poke(pszValue, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_accDescription(AccVar_ varID, WCHAR **pszDescription) override
     {
@@ -6079,8 +6083,10 @@ public:
         acc_parse_accel((const WCHAR *)text.data(), (int)text.size(), nullptr, &accel);
         if (!accel) return S_FALSE;
         WCHAR out[6] = { 'A', 'l', 't', '+', accel, 0 };
-        *pszKeyboardShortcut = acc_alloc_bstr(out, 5);
-        return *pszKeyboardShortcut ? S_OK : E_OUTOFMEMORY;
+        WCHAR *b = tt_alloc_bstr(out, 5);
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_poke(pszKeyboardShortcut, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_accFocus(AccVar_ *pvarID) override
     {
@@ -6250,7 +6256,21 @@ class AccDAWrapper final : public IAccessible_acc {
 public:
     /* Adopts caller's already-owned reference to inner (no guest AddRef inside new). */
     explicit AccDAWrapper(IAccessible_acc *inner) : inner_(inner) {}
-    ~AccDAWrapper() { if (inner_) tt::com_release_safe(inner_); }
+    ~AccDAWrapper() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AccDAWrapper *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (auto *in = self->inner_) {
+            self->inner_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy, false, true);
+            tt::com_release_safe(in);
+            retry.end();
+        }
+        delete self;
+    }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(AccDAWrapper *self) { destroy(self); }
     IAccessible_acc *inner() const { return inner_; }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -6279,7 +6299,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *pctinfo) override { return call_inner<3>([&](IAccessible_acc *i) { return i->GetTypeInfoCount(pctinfo); }); }
@@ -6292,18 +6312,14 @@ public:
     HRESULT WINAPI get_accName(AccVar_ v, WCHAR **p) override
     {
         /* Win11 DA wrapper queries parent to compute the annotation key before delegating. */
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *o) { static_cast<AccDAWrapper *>(o)->Release(); });
+        tt::SelfPin<AccDAWrapper> self_pin(this);
         if (inner_ && tt_probe_com_slots(inner_, { 7 }, false)) {
             IDispatch_acc *par = nullptr;
             HRESULT phr = E_FAIL;
             { tt::AppCall app; phr = inner_->get_accParent(&par); }
             if (phr == S_OK && par) tt::com_release_safe(par);
         }
-        HRESULT hr = call_inner<10>([&](IAccessible_acc *i) { return i->get_accName(v, p); });
-        self_undo.end();
-        Release();
-        return hr;
+        return call_inner<10>([&](IAccessible_acc *i) { return i->get_accName(v, p); });
     }
     HRESULT WINAPI get_accValue(AccVar_ v, WCHAR **p) override { return call_inner<11>([&](IAccessible_acc *i) { return i->get_accValue(v, p); }); }
     HRESULT WINAPI get_accDescription(AccVar_ v, WCHAR **p) override { return call_inner<12>([&](IAccessible_acc *i) { return i->get_accDescription(v, p); }); }
@@ -6572,24 +6588,11 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
     if (hr < 0 || !stm) return (LRESULT)(hr < 0 ? hr : E_OUTOFMEMORY);
 
     uint64_t end_pos = 0;
-    hr = stm->Seek(0, 1 /* STREAM_SEEK_CUR */, &end_pos);
+    hr = tt_istream_seek(stm, 0, 1 /* STREAM_SEEK_CUR */, &end_pos);
     if (hr < 0 || end_pos == 0) return (LRESULT)(hr < 0 ? hr : E_FAIL);
     tt::TryBuf bytes;
-    stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-    uint8_t *chunk = new (std::nothrow) uint8_t[65536];
-    if (!chunk) { refs.undo(stm); return (LRESULT)E_OUTOFMEMORY; }
-    uint64_t left = end_pos;
-    hr = S_OK;
-    while (left > 0) {
-        ULONG want = (ULONG)std::min<uint64_t>(left, 65536u);
-        ULONG got = 0;
-        hr = stm->Read(chunk, want, &got);
-        if (hr < 0 || got == 0) { if (hr >= 0) hr = E_FAIL; break; }
-        if (got > want) got = want;
-        if (!bytes.append(chunk, got)) { hr = E_OUTOFMEMORY; break; }
-        left -= got;
-    }
-    delete[] chunk;
+    hr = tt_istream_seek(stm, 0, 0 /* STREAM_SEEK_SET */, nullptr);
+    if (hr >= 0) hr = tt_istream_read_all(stm, bytes, end_pos);
     refs.undo(stm);
     if (hr < 0 || bytes.size() != end_pos) return (LRESULT)(hr < 0 ? hr : E_FAIL);
 
@@ -6722,27 +6725,28 @@ static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WP
     HRESULT hr = pCsh(nullptr, TRUE, &stm);
     if (hr < 0 || !stm) return hr < 0 ? hr : E_OUTOFMEMORY;
 
-    size_t want_bytes = bytes.size(), off = 0;
-    hr = S_OK;
-    while (off < want_bytes) {
-        ULONG step = (ULONG)std::min<size_t>(want_bytes - off, 0x7FFFFFFFu);
-        ULONG written = 0;
-        hr = stm->Write(bytes.data() + off, step, &written);
-        if (hr < 0 || written != step) { if (hr >= 0) hr = E_FAIL; break; }
-        off += written;
-    }
-    bytes = tt::TryBuf();   /* free buffer before guest COM unmarshal may unwind */
     tt::UnwindUndo stm_undo(stm, acc_com_rel);
-    if (hr >= 0 && off == want_bytes) {
-        stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-        GUID iid = {};
-        memcpy(&iid, riid, sizeof iid);
-        hr = pCui(stm, &iid, ppvObject);
+    size_t want_bytes = bytes.size(), written_bytes = 0;
+    {
+        tt::Box<tt::TryBuf> staged;
+        if (!staged) { hr = E_OUTOFMEMORY; }
+        else {
+            staged->swap(bytes);
+            hr = tt_istream_write_exact(stm, staged->data(), want_bytes, &written_bytes);
+        }
+    }
+    if (hr >= 0 && written_bytes == want_bytes) {
+        hr = tt_istream_seek(stm, 0, 0 /* STREAM_SEEK_SET */, nullptr);
+        if (hr >= 0) {
+            GUID iid = {};
+            if (!tt_probe_peek_copy(&iid, riid, sizeof iid)) hr = E_INVALIDARG_;
+            else hr = pCui(stm, &iid, ppvObject);
+        }
     } else if (hr >= 0) {
         hr = E_FAIL;
     }
     stm_undo.end();
-    stm->Release();
+    tt::com_release_safe(stm);
     return hr;
 }
 
@@ -8587,14 +8591,39 @@ struct LinkInfoHdr_s32 {
     DWORD cchPath;
     WCHAR path[1];
 };
+struct LinkInfoHdrFixed_s32 {
+    DWORD cbSize;
+    DWORD cbHdrSize;
+    DWORD dwFlags;
+    DWORD offPath;
+    DWORD cchPath;
+};
+static bool link_info_read_hdr(const void *pLinkInfo, LinkInfoHdrFixed_s32 *hdr_out, size_t *path_bytes_out)
+{
+    constexpr size_t kHdr = offsetof(LinkInfoHdr_s32, path);
+    if (!pLinkInfo || !tt_probe_peek_copy(hdr_out, pLinkInfo, sizeof(*hdr_out))) return false;
+    if (hdr_out->cbHdrSize != kHdr || hdr_out->cbSize < kHdr + sizeof(WCHAR)) return false;
+    size_t max_chars = (hdr_out->cbSize - kHdr) / sizeof(WCHAR) - 1u;
+    if ((size_t)hdr_out->cchPath > max_chars) return false;
+    size_t path_bytes = ((size_t)hdr_out->cchPath + 1u) * sizeof(WCHAR);
+    if (path_bytes_out) *path_bytes_out = path_bytes;
+    return true;
+}
 static WINAPI BOOL tt_SHELL32_CreateLinkInfoW(const WCHAR *pszPath, void **ppLinkInfo)
 {
-    if (!ppLinkInfo || !tt_mem_writable(ppLinkInfo, sizeof(void *))) return FALSE;
-    *ppLinkInfo = nullptr;
-    if (!pszPath || !tt_mem_readable(pszPath, sizeof(WCHAR))) return FALSE;
+    if (!ppLinkInfo || !tt_poke(ppLinkInfo, (void *)nullptr)) return FALSE;
+    if (!pszPath) return FALSE;
+    tt::TryBuf snap;
     size_t len = 0;
-    while (len < 32767 && tt_mem_readable(pszPath + len, sizeof(WCHAR)) && pszPath[len]) len++;
-    size_t total = offsetof(LinkInfoHdr_s32, path) + (len + 1) * sizeof(WCHAR);
+    for (;;) {
+        WCHAR ch = 0;
+        if (!tt_probe_peek_copy(&ch, pszPath + len, sizeof(ch))) return FALSE;
+        if (!ch) break;
+        if (!snap.append(&ch, sizeof(ch))) return FALSE;
+        len++;
+        if (len > (UINT32_MAX - offsetof(LinkInfoHdr_s32, path)) / sizeof(WCHAR) - 1u) return FALSE;
+    }
+    size_t total = offsetof(LinkInfoHdr_s32, path) + (len + 1u) * sizeof(WCHAR);
     auto *li = (LinkInfoHdr_s32 *)tt_heap_alloc(total, true);
     if (!li) return FALSE;
     li->cbSize = (DWORD)total;
@@ -8602,9 +8631,12 @@ static WINAPI BOOL tt_SHELL32_CreateLinkInfoW(const WCHAR *pszPath, void **ppLin
     li->dwFlags = 1;
     li->offPath = (DWORD)offsetof(LinkInfoHdr_s32, path);
     li->cchPath = (DWORD)len;
-    if (len) memcpy(li->path, pszPath, len * sizeof(WCHAR));
+    if (len) memcpy(li->path, snap.data(), len * sizeof(WCHAR));
     li->path[len] = 0;
-    *ppLinkInfo = li;
+    if (!tt_poke(ppLinkInfo, (void *)li)) {
+        tt_heap_free(li);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI void tt_SHELL32_DestroyLinkInfo(void *pLinkInfo)
@@ -8613,36 +8645,36 @@ static WINAPI void tt_SHELL32_DestroyLinkInfo(void *pLinkInfo)
 }
 static WINAPI BOOL tt_SHELL32_IsValidLinkInfo(const void *pLinkInfo)
 {
-    if (!pLinkInfo || !tt_mem_readable(pLinkInfo, offsetof(LinkInfoHdr_s32, path))) return FALSE;
-    const auto *li = (const LinkInfoHdr_s32 *)pLinkInfo;
-    if (li->cbHdrSize != offsetof(LinkInfoHdr_s32, path) || li->cchPath > 32767) return FALSE;
-    size_t need = offsetof(LinkInfoHdr_s32, path) + ((size_t)li->cchPath + 1u) * sizeof(WCHAR);
-    return (li->cbSize >= need && tt_mem_readable(pLinkInfo, need)) ? TRUE : FALSE;
+    LinkInfoHdrFixed_s32 hdr{};
+    size_t path_bytes = 0;
+    if (!link_info_read_hdr(pLinkInfo, &hdr, &path_bytes)) return FALSE;
+    size_t need = offsetof(LinkInfoHdr_s32, path) + path_bytes;
+    return tt_mem_readable(pLinkInfo, need) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_SHELL32_GetLinkInfoData(const void *pLinkInfo, DWORD type, const void **ppv)
 {
     (void)type;
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return FALSE;
-    *ppv = nullptr;
+    if (!ppv || !tt_poke(ppv, (const void *)nullptr)) return FALSE;
     if (!tt_SHELL32_IsValidLinkInfo(pLinkInfo)) return FALSE;
-    const auto *li = (const LinkInfoHdr_s32 *)pLinkInfo;
-    *ppv = li->path;
-    return TRUE;
+    const void *p = static_cast<const uint8_t *>(pLinkInfo) + offsetof(LinkInfoHdr_s32, path);
+    return tt_poke(ppv, p) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_SHELL32_ResolveLinkInfoW(const void *pLinkInfo, WCHAR *pszResolved, DWORD dwFlags, HWND hwnd,
     DWORD *pdwOutFlags, void **ppUpdated)
 {
     (void)dwFlags; (void)hwnd;
-    if (pdwOutFlags && tt_mem_writable(pdwOutFlags, sizeof(DWORD))) *pdwOutFlags = 0;
-    if (ppUpdated && tt_mem_writable(ppUpdated, sizeof(void *))) *ppUpdated = nullptr;
-    if (!tt_SHELL32_IsValidLinkInfo(pLinkInfo) || !pszResolved) return FALSE;
-    const auto *li = (const LinkInfoHdr_s32 *)pLinkInfo;
-    size_t copy = li->cchPath < 259 ? li->cchPath : 259;
-    if (!tt_mem_writable(pszResolved, (copy + 1) * sizeof(WCHAR)) ||
-        (copy && !tt_mem_readable(li->path, copy * sizeof(WCHAR)))) return FALSE;
-    if (copy) memcpy(pszResolved, li->path, copy * sizeof(WCHAR));
-    pszResolved[copy] = 0;
-    return TRUE;
+    if (pdwOutFlags) (void)tt_poke(pdwOutFlags, (DWORD)0);
+    if (ppUpdated) (void)tt_poke(ppUpdated, (void *)nullptr);
+    if (!pLinkInfo || !pszResolved) return FALSE;
+    LinkInfoHdrFixed_s32 hdr{};
+    size_t path_bytes = 0;
+    if (!link_info_read_hdr(pLinkInfo, &hdr, &path_bytes)) return FALSE;
+    const void *src_path = static_cast<const uint8_t *>(pLinkInfo) + offsetof(LinkInfoHdr_s32, path);
+    tt::TryBuf snap;
+    if (!snap.resize(path_bytes)) return FALSE;
+    if (!tt_probe_peek_copy(snap.data(), src_path, path_bytes)) return FALSE;
+    reinterpret_cast<WCHAR *>(snap.data())[hdr.cchPath] = 0;
+    return tt_probe_poke_copy(pszResolved, snap.data(), path_bytes) ? TRUE : FALSE;
 }
 
 /* ---- SHELL32_Rating / AppID / CPL / MountPoint / CDBurn / COM Factories ---- */

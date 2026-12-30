@@ -25228,3 +25228,12 @@ src/advapi32_ext.cpp                   ^test_h54_p1_perf_dlk9_1440\b
 src/comsvcs.cpp                        ^test_h54_p1_perf_dlk9_1440\b
 src/ws2_32_afd.cpp                     ^test_h54_p1_perf_dlk9_1440\b
 tests/test_h54_p1_perf_dlk9_1440.c     ^test_h54_p1_perf_dlk9_1440\b
+src/com_runtime.cpp                  ^test_h54_p0_dlk1_shell_1440\b
+src/shell_ext.cpp                    ^test_h54_p0_dlk1_shell_1440\b
+src/mfwriter.cpp                     ^test_h54_p0_dlk1_shell_1440\b
+src/mfformat.cpp                     ^test_h54_p0_dlk1_shell_1440\b
+src/winrt_classes_ext.cpp            ^test_h54_p0_dlk1_shell_1440\b
+src/quartz.cpp                       ^test_h54_p0_dlk1_shell_1440\b
+src/urlmon.cpp                       ^test_h54_p0_dlk1_shell_1440\b
+src/mf_ext_asf.cpp                   ^test_h54_p0_dlk1_shell_1440\b
+tests/test_h54_p0_dlk1_shell_1440.c  ^test_h54_p0_dlk1_shell_1440\b
