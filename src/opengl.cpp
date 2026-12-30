@@ -38,6 +38,9 @@
 #include "util/code_ptr.h"
 #include "util/lru_map.h"
 #include "util/nosuspend.h"
+#include "util/plain_lock.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "util/try_alloc.h"
 #include "user.h"
 #include "gdi.h"
@@ -3719,16 +3722,32 @@ int tt_gl_h25_postwait_test(HDC dc)
 
 /* user32 DestroyWindow; keep_format: the window lives on without its Wayland surface (re-parented into another
  * process's window, review 107 M4): its EGL surface goes (or switches to a pbuffer if currently bound), its pixel format stays */
+static void gl_destroy_waiter_undo(void *p)
+{
+    auto *s = (glsurf *)p;
+    if (!s) return;
+    tt::PlainLock lk(gl_lock);
+    if (s->destroy_waiters > 0) s->destroy_waiters--;
+}
 static void wait_in_swap_locked(glsurf *s)
 {
     if (s->in_swap <= 0) return;
-    s->destroy_waiters++;
+    tt::UnwindUndo dw_undo(nullptr, gl_destroy_waiter_undo, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        s->destroy_waiters++;
+        dw_undo.held(s);
+    }
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     ts.tv_nsec += 200000000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
     while (s->in_swap > 0)
         if (pthread_cond_clockwait(&gl_cond, &gl_lock, CLOCK_MONOTONIC, &ts) == ETIMEDOUT) break;
-    s->destroy_waiters--;
+    {
+        tt::NoStop ns;
+        dw_undo.end();
+        if (s->destroy_waiters > 0) s->destroy_waiters--;
+    }
 }
 
 void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
@@ -4648,7 +4667,7 @@ static WINAPI int tt_wglGetSwapIntervalEXT(void)
 static WINAPI BOOL tt_wglSwapBuffers(HDC dc) { return swap_buffers(dc); }
 static WINAPI BOOL tt_wglSwapLayerBuffers(HDC dc, UINT planes) { return (planes & 1) ? swap_buffers(dc) : TRUE; }
 struct WGLSWAP_ { HDC hdc; UINT flags; };
-static WINAPI DWORD tt_wglSwapMultipleBuffers(UINT n, const WGLSWAP_ *s)
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_wglSwapMultipleBuffers(UINT n, const WGLSWAP_ *s)
 {
     if (n == 0) return 0;
     if (n > 16 /* WGL_SWAPMULTIPLE_MAX */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }

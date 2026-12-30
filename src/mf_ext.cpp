@@ -2287,7 +2287,12 @@ class TranscodeSinkActivate final : public ActivateBase<TranscodeSinkActivate> {
     }
 public:
     TranscodeSinkActivate() { info_.owner = this; }
-    ~TranscodeSinkActivate() { if (bs_activate_) bs_activate_->drop(); if (profile_) profile_->drop(); pthread_mutex_destroy(&cfg_lock_); }
+    void drain_derived_fields()
+    {
+        if (auto *b = bs_activate_) { bs_activate_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); b->drop(); }
+        if (auto *p = profile_) { profile_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); p->drop(); }
+    }
+    ~TranscodeSinkActivate() { bs_activate_ = nullptr; profile_ = nullptr; pthread_mutex_destroy(&cfg_lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -2407,7 +2412,12 @@ public:
         tt::com_addref_safe(type_);
         tt::com_addref_safe(props_);
     }
-    ~EncoderActivate() { tt::com_release_safe(type_); tt::com_release_safe(props_); }
+    void drain_derived_fields()
+    {
+        if (IMFMediaType_ *t = type_) { type_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(t); }
+        if (IPropertyStore_mfx *p = props_) { props_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(p); }
+    }
+    ~EncoderActivate() { type_ = nullptr; props_ = nullptr; }
     HRESULT create(tt::IUnknown **out)
     {
         struct TypeInfo { GUID major, sub; } info = { video_ ? MFMediaType_Video : MFMediaType_Audio, {} };
@@ -2640,12 +2650,34 @@ class AggregateSource;
 /* listens to one member source's events for the aggregate; `owner_` is weak (cleared under lock_ before
  * the aggregate goes away), so member sources never keep the aggregate alive */
 class Relay final : public tt::Com<Relay, IMFAsyncCallback_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     AggregateSource *owner_;
     IMFMediaSource_ *src_;
 public:
     Relay(AggregateSource *owner, IMFMediaSource_ *src) : owner_(owner), src_(src) { tt::com_addref_safe(src_); }
-    ~Relay() { tt::com_release_safe(src_); pthread_mutex_destroy(&lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Relay *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo cont(self, destroy, false, true);
+        if (IMFMediaSource_ *s = self->src_) {
+            self->src_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(s);
+        }
+        cont.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(Relay *p) { destroy(p); }
+    ~Relay() { src_ = nullptr; pthread_mutex_destroy(&lock_); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
+        return (ULONG)r;
+    }
     void detach() { tt::ScopedLock l(lock_); owner_ = nullptr; }
     HRESULT arm() { tt::AppCall app; return src_->BeginGetEvent(this, nullptr); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
@@ -2661,6 +2693,7 @@ class AggregateSource final : public EventGen<AggregateSource, IMFMediaSource_> 
         Relay *relay;
         bool active;
     };
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<Member> members_;
     IMFPresentationDescriptor_ *pd_ = nullptr;
@@ -2677,15 +2710,6 @@ class AggregateSource final : public EventGen<AggregateSource, IMFMediaSource_> 
         }
         return -1;
     }
-    void drop_members(std::vector<Member> &m)
-    {
-        for (Member &x : m) {
-            if (x.relay) { x.relay->detach(); x.relay->Release(); }
-            if (x.pd) x.pd->drop();
-            if (x.src) x.src->drop();
-        }
-        m.clear();
-    }
     /* the active members (atomic GuestObjRef grabs, zero guest calls under lock_) */
     HRESULT snapshot(bool only_active, std::vector<Member> &v)
     {
@@ -2701,11 +2725,59 @@ class AggregateSource final : public EventGen<AggregateSource, IMFMediaSource_> 
     }
     static void release_snapshot(std::vector<Member> &v) { for (Member &m : v) { m.src->drop(); m.pd->drop(); } }
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AggregateSource *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo cont(self, destroy, false, true);
+        while (!self->members_.empty()) {
+            Member &x = self->members_.back();
+            if (Relay *r = x.relay) {
+                x.relay = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                r->detach();
+                r->Release();
+            }
+            if (auto *pd = x.pd) {
+                x.pd = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                pd->drop();
+            }
+            if (auto *src = x.src) {
+                x.src = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                src->drop();
+            }
+            self->members_.pop_back();
+        }
+        if (IMFPresentationDescriptor_ *pd = self->pd_) {
+            self->pd_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(pd);
+        }
+        if (IMFMediaEventQueue_ *q = self->queue_) {
+            self->queue_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            q->Shutdown();
+            q->Release();
+        }
+        cont.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(AggregateSource *p) { destroy(p); }
     ~AggregateSource()
     {
-        drop_members(members_);
-        if (pd_) pd_->Release();
+        members_.clear();
+        pd_ = nullptr;
+        queue_ = nullptr;
         pthread_mutex_destroy(&lock_);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -3287,7 +3359,7 @@ static WINAPI HRESULT tt_MFCreateProxyLocator(const WCHAR *protocol, IPropertySt
     (void)config;
     if (!protocol || !out || !tt_mem_writable(out, sizeof *out) || !tt_poke(out, (IMFNetProxyLocator_ *)nullptr)) return E_POINTER;
     std::u16string p;
-    if (!tt_read_guest_wstr(protocol, p, 64) || p.empty() || p.size() >= 64) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(protocol, p) || p.empty()) return E_INVALIDARG;
     for (char16_t &ch : p) if (ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch + 32);
     auto *obj = new (std::nothrow) ProxyLocator(std::move(p));
     if (!obj) return E_OUTOFMEMORY;
@@ -4193,7 +4265,11 @@ public:
             if (!cfg_) { tt::AppCall app; cfg->Release(); }
         }
     }
-    ~MediaExtensionActivate() { if (cfg_) cfg_->drop(); }
+    void drain_derived_fields()
+    {
+        if (auto *c = cfg_) { cfg_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); c->drop(); }
+    }
+    ~MediaExtensionActivate() { cfg_ = nullptr; }
     HRESULT create(tt::IUnknown **out)
     {
         auto wcs = (HRESULT (WINAPI *)(const WCHAR *, UINT32, void **))tt_mfx_fn("combase", "WindowsCreateString");
@@ -4221,7 +4297,11 @@ class ByteStreamActivate final : public ActivateBase<ByteStreamActivate> {
     GuestObjRef<IMFByteStream_> *bs_;
 public:
     explicit ByteStreamActivate(GuestObjRef<IMFByteStream_> *bs) : bs_(bs) {}
-    ~ByteStreamActivate() { if (bs_) bs_->drop(); }
+    void drain_derived_fields()
+    {
+        if (auto *b = bs_) { bs_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); b->drop(); }
+    }
+    ~ByteStreamActivate() { bs_ = nullptr; }
     HRESULT create(tt::IUnknown **out)
     {
         GuestObjRef<IMFByteStream_> *r = bs_;
@@ -4641,10 +4721,47 @@ static WINAPI HRESULT tt_MFCreateWICBitmapBuffer(const GUID *riid, void *bmp, vo
 }
 
 class WicDecoderProxyObj final : public Attributes<WicDecoderProxyObj, IMFAttributes_> {
+    LONG own_refs_ = 1;
     GuestObjRef<tt::IUnknown> *fac_;
 public:
     explicit WicDecoderProxyObj(GuestObjRef<tt::IUnknown> *f) : fac_(f) {}
-    ~WicDecoderProxyObj() { if (fac_) fac_->drop(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<WicDecoderProxyObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo cont(self, destroy, false, true);
+        if (auto *f = self->fac_) {
+            self->fac_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            f->drop();
+        }
+        while (!self->items_.empty()) {
+            auto &v = self->items_.back().second;
+            tt_mfattr::UnkBox *ub = (v.vt == tt_mfattr::T_UNKNOWN) ? v.unk_box : nullptr;
+            v.unk_box = nullptr;
+            v.vt = 0;
+            self->items_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (ub) ub->unpin();
+        }
+        cont.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(WicDecoderProxyObj *p) { destroy(p); }
+    ~WicDecoderProxyObj()
+    {
+        fac_ = nullptr;
+        for (auto &it : items_) {
+            if (it.second.vt == tt_mfattr::T_UNKNOWN) { it.second.unk_box = nullptr; it.second.vt = 0; }
+        }
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;

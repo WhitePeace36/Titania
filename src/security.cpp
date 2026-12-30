@@ -452,7 +452,7 @@ token *token_new(DWORD kind)
 }
 token *proc_tok;   /* the process token: never freed, so never counted */
 void token_ref(token *t) { if (t != proc_tok) __atomic_add_fetch(&t->refs, 1, __ATOMIC_RELAXED); }
-void token_unref(token *t)
+WINAPI void token_unref(token *t)
 {
     if (t && t != proc_tok && __atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) { pthread_mutex_destroy(&t->lock); delete t->dacl; delete t; }
 }
@@ -614,7 +614,7 @@ HANDLE token_handle(token *t, DWORD access, tt::Ref *hold_out) { return token_ha
 /* the token a handle names (+ a reference); -4 GetCurrentProcessToken, -5 GetCurrentThreadToken,
  * -6 GetCurrentThreadEffectiveToken (the thread's token, else the process's). `need`: the rights the
  * call needs (ERROR_ACCESS_DENIED without them; pseudo handles have all). NULL with the error. */
-token *token_of(HANDLE h, DWORD need, DWORD *err, DWORD *granted_out)
+WINAPI token *token_of(HANDLE h, DWORD need, DWORD *err, DWORD *granted_out)
 {
     *err = 0;
     if (granted_out) *granted_out = 0;
@@ -2193,7 +2193,7 @@ bool tt_privilege_held(DWORD luid)
     if ((t.t->kind & IMP_ANONYMOUS) || (token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u)) return false;
     return priv_index(t.t, luid) >= 0;
 }
-bool tt_sec::priv_enabled(DWORD luid) { return tt_privilege_enabled(luid); }
+WINAPI bool tt_sec::priv_enabled(DWORD luid) { return tt_privilege_enabled(luid); }
 /* AdjustTokenPrivileges on one token: only privileges the token holds change (the others give
  * ERROR_NOT_ALL_ASSIGNED with success); PreviousState lists the privileges whose state changed,
  * and a PreviousState buffer that is too small fails the call before anything changes.

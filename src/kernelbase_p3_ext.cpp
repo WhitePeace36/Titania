@@ -240,18 +240,6 @@ static WINAPI BOOL tt_SetSystemFileCacheSize(SIZE_T min_size, SIZE_T max_size, D
     return TRUE;
 }
 
-struct PROCESS_HEAP_ENTRY_K32 {
-    void *lpData;
-    DWORD cbData;
-    BYTE cbOverhead;
-    BYTE iRegionIndex;
-    WORD wFlags;
-    union {
-        struct { HANDLE hMem; DWORD dwReserved[3]; } Block;
-        struct { DWORD dwCommittedSize, dwUnCommittedSize; void *lpFirstBlock, *lpLastBlock; } Region;
-    };
-};
-
 struct HEAP_SUMMARY_ {
     DWORD cb;
     SIZE_T cbAllocated;
@@ -259,6 +247,8 @@ struct HEAP_SUMMARY_ {
     SIZE_T cbReserved;
     SIZE_T cbMaxReserve;
 };
+
+extern "C" BOOL tt_heap_summary_internal(HANDLE heap, SIZE_T *allocated, SIZE_T *committed, SIZE_T *reserved);
 
 static WINAPI BOOL tt_HeapSummary(HANDLE heap, DWORD flags, HEAP_SUMMARY_ *summary)
 {
@@ -271,43 +261,11 @@ static WINAPI BOOL tt_HeapSummary(HANDLE heap, DWORD flags, HEAP_SUMMARY_ *summa
         return FALSE;
     }
 
-    static void *s_walk, *s_lock, *s_unlock, *s_get_proc_heap;
-    auto pWalk = k32_fn<BOOL (WINAPI *)(HANDLE, PROCESS_HEAP_ENTRY_K32 *)>(&s_walk, "HeapWalk");
-    auto pLock = k32_fn<BOOL (WINAPI *)(HANDLE)>(&s_lock, "HeapLock");
-    auto pUnlock = k32_fn<BOOL (WINAPI *)(HANDLE)>(&s_unlock, "HeapUnlock");
-    auto pProcHeap = k32_fn<HANDLE (WINAPI *)(void)>(&s_get_proc_heap, "GetProcessHeap");
-
-    if (!pWalk) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-
-    tt::GuestScratch<PROCESS_HEAP_ENTRY_K32> e;
-    if (!e) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     SIZE_T allocated = 0, committed = 0, reserved = 0;
-    BOOL locked = pLock ? pLock(heap) : FALSE;
-    bool walked_any = false;
-    while (pWalk(heap, e.get())) {
-        walked_any = true;
-        if (e->wFlags & 0x0001u /* PROCESS_HEAP_REGION */) {
-            committed += e->Region.dwCommittedSize;
-            reserved += (SIZE_T)e->Region.dwCommittedSize + (SIZE_T)e->Region.dwUnCommittedSize;
-        } else if (e->wFlags & 0x0004u /* PROCESS_HEAP_ENTRY_BUSY */) {
-            allocated += e->cbData;
-        }
-    }
-    DWORD walk_err = tt_get_last_error();
-    if (locked && pUnlock) pUnlock(heap);
-
-    if (!walked_any && walk_err != ERROR_NO_MORE_ITEMS) {
-        tt_set_last_error(walk_err ? walk_err : ERROR_INVALID_HANDLE);
+    if (!tt_heap_summary_internal(heap, &allocated, &committed, &reserved)) {
+        DWORD err = tt_get_last_error();
+        tt_set_last_error(err ? err : ERROR_INVALID_HANDLE);
         return FALSE;
-    }
-    if (!walked_any && pProcHeap && heap == pProcHeap()) {
-        struct tt_mem m{};
-        tt_mem_snapshot(&m);
-        SIZE_T bytes = (SIZE_T)(m.charge_kb * 1024ull);
-        if (!bytes) bytes = 4u * 1024u * 1024u;
-        allocated = bytes / 4u;
-        committed = bytes;
-        reserved = bytes;
     }
     summary->cbAllocated = allocated;
     summary->cbCommitted = committed;

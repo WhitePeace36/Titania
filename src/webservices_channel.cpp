@@ -2095,10 +2095,16 @@ static ssize_t nmf_io_read_some(const WsNmfIo &io, BYTE *buf, size_t maxLen, int
     ULONG sigSz = io.sspi->sigSize ? io.sspi->sigSize : 16u;
     if (bodyLen <= sigSz) return -1;
     std::vector<BYTE> raw;
-    if (!tt::try_vec_grow(raw, bodyLen)) return -1;
-    raw.resize(bodyLen);
-    hr = nmf_io_raw_read_exact(io, raw.data(), bodyLen, deadline);
-    if (FAILED(hr)) return hr == WS_E_OPERATION_TIMED_OUT ? -2 : -1;
+    BYTE chunk[4096];
+    while (raw.size() < bodyLen) {
+        size_t want = std::min<size_t>(bodyLen - raw.size(), sizeof(chunk));
+        ssize_t n = nmf_io_raw_read_some(io, chunk, want, deadline);
+        if (n <= 0) return n == -2 ? -2 : -1;
+        size_t need = 0;
+        if (!tt::checked_add(raw.size(), (size_t)n, &need) || !tt::try_vec_grow(raw, need))
+            return -1;
+        raw.insert(raw.end(), chunk, chunk + (size_t)n);
+    }
     ULONG dataLen = bodyLen - sigSz;
     WsSecBuf bufs[2] = {
         { sigSz, 2u /* SECBUFFER_TOKEN */, raw.data() },

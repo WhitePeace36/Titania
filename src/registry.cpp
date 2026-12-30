@@ -811,7 +811,7 @@ const NTSTATUS NOTIFY_CLEANUP = 0x10B, NOTIFY_ENUM_DIR = 0x10C;
 /* Refcounted heap state for synchronous RegNotifyChangeKeyValue/NtNotifyChangeKey waits so
  * terminating or unwinding the waiting thread can never cause a stack UAF when fire_watch fires. */
 struct SyncWatchState {
-    uint32_t refs = 2;   /* 1 for tt_reg_notify caller, 1 for Watch */
+    uint32_t refs = 1;   /* 1 for tt_reg_notify caller; add_watch adds 1 when Watch is registered */
     NTSTATUS st = NOTIFY_ENUM_DIR;
     HANDLE own = nullptr;
     tt_object *own_obj = nullptr;
@@ -9997,14 +9997,21 @@ static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref 
         }
         filter = o->u.key.notify & 0xF; subtree = o->u.key.notify & 0x10;
     }
-    if (ev) tt_event_reset(ev.get());
+    tt_object *watch_ev = ev ? ev.get() : (done.sync_st ? done.sync_st->own_obj : nullptr);
+    if (watch_ev) tt_event_reset(watch_ev);
     if (done.io) { const ULONG_PTR pending[2] = { 0x103 /* STATUS_PENDING */, 0 }; copy_user(done.io, pending, sizeof pending); }
     if (thread) thread->reg_watches = 1;
     {
         Key *wkey2 = second ? second : cr.on && cr.mach != key ? cr.mach : nullptr;
         key_ref(key); key_ref(wkey2);
         tt::ScopedLock wl(watches_lock);
-        watches.push_back({ key, wkey2, subtree != FALSE, filter & 0xF, ev ? ev.release() : nullptr,
+        tt_object *wev = ev ? ev.release() : nullptr;
+        if (!wev && done.sync_st) {
+            wev = done.sync_st->own_obj;
+            if (wev) __atomic_add_fetch(&wev->refs, 1, __ATOMIC_ACQ_REL);
+            __atomic_add_fetch(&done.sync_st->refs, 1, __ATOMIC_ACQ_REL);
+        }
+        watches.push_back({ key, wkey2, subtree != FALSE, filter & 0xF, wev,
                             cr.on && !second, key_births, o.get(), thread, done });
         __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
     }
@@ -10148,13 +10155,11 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
         return 0x103 /* STATUS_PENDING */;
     }
     /* Synchronous notify: wait on an internal event and signal the caller's event behind it.
-     * Keep wait_undo armed from resource acquisition through WaitForSingleObject with zero
-     * pre-arm/post-disarm tt_nosuspend == 0 gaps and no stack tt::Ref alive across the wait. */
+     * Keep NoStop strictly scoped to atomic pointer transfer + wait_undo arm/disarm, with handle
+     * creation/close, tt_object_release, add_watch/start_watcher, and allocation outside NoStop. */
     tt::UnwindUndo wait_undo(nullptr, sync_notify_undo, /*at_end=*/true);
     SyncWatchState *sst = nullptr;
-    LONG add_err = ERROR_SUCCESS;
     {
-        tt::NoSuspend ns;
         tt::Ref sync_ev = event ? tt::handle(event, TT_OBJ_EVENT) : tt::Ref();
         if (event && !sync_ev) return win32 | ERROR_INVALID_HANDLE;
         if (sync_ev) tt_event_reset(sync_ev.get());
@@ -10163,27 +10168,28 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
         if (!own) return win32 | ERROR_NOT_ENOUGH_MEMORY;
         tt::Ref ev = tt::handle(own, TT_OBJ_EVENT);
         if (!ev) return win32 | ERROR_NOT_ENOUGH_MEMORY;
-        __atomic_add_fetch(&ev.get()->refs, 1, __ATOMIC_ACQ_REL);
-        tt::Ref own_hold(ev.get());
         sst = new (std::nothrow) SyncWatchState();
         if (!sst) {
-            tt_handle_close_if(own, own_hold.get());
+            tt_handle_close_if(own, ev.get());
             return win32 | ERROR_NOT_ENOUGH_MEMORY;
         }
-        sst->own = own;
-        sst->own_obj = own_hold.release();
-        sst->sync_ev = sync_ev.release();
-        wait_undo.held(sst);
-        NotifyDone done{ nullptr, nullptr, nullptr, sst };
-        add_err = add_watch(k, sub, subtree, filter, ev, done);
-        if (add_err) {
-            ev = tt::Ref();   /* sst->own_obj still holds a ref, so non-last drop */
-            wait_undo.end();
-            sync_watch_release(sst);   /* watch was not registered: drop Watch's ref */
-            sync_notify_undo(sst);     /* retire sst for off-NoSuspend close/release */
+        {
+            tt::NoSuspend ns;
+            sst->own = own;
+            sst->own_obj = ev.release();
+            sst->sync_ev = sync_ev.release();
+            wait_undo.held(sst);
         }
     }
+    tt::Ref no_ev;
+    NotifyDone done{ nullptr, nullptr, nullptr, sst };
+    LONG add_err = add_watch(k, sub, subtree, filter, no_ev, done);
     if (add_err) {
+        {
+            tt::NoSuspend ns;
+            wait_undo.end();
+            sync_notify_undo(sst);
+        }
         drain_retired_sync_watches();
         return win32 | (NTSTATUS)add_err;
     }
@@ -10192,10 +10198,11 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
     ((wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(sst->own, 0xFFFFFFFF);
     sync_res = __atomic_load_n(&sst->st, __ATOMIC_ACQUIRE);
     if (sst->sync_ev) tt_event_set(sst->sync_ev);
-    tt_nosuspend_enter();
-    wait_undo.end();
-    sync_notify_undo(sst);
-    tt_nosuspend_leave();
+    {
+        tt::NoSuspend ns;
+        wait_undo.end();
+        sync_notify_undo(sst);
+    }
     drain_retired_sync_watches();
     return sync_res;
 }

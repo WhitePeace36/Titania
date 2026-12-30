@@ -201,7 +201,7 @@ public:
     void WINAPI ReleaseVarDesc(VARDESC *) override {}
 };
 
-HRESULT tt_mshtml_create_disp_typeinfo(const GUID &diid, ::ITypeInfo **out, bool coclass)
+WINAPI HRESULT tt_mshtml_create_disp_typeinfo(const GUID &diid, ::ITypeInfo **out, bool coclass)
 {
     if (!tt_probe_out_ptr(reinterpret_cast<void **>(out))) return E_POINTER;
     ::ITypeInfo *ti = new (std::nothrow) SimpleDispTypeInfo(diid, coclass);

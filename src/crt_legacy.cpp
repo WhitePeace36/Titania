@@ -75,18 +75,6 @@ struct win_systemtime {
     WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
 };
 
-struct win_phe_legacy {
-    void *lpData;
-    DWORD cbData;
-    BYTE cbOverhead;
-    BYTE iRegionIndex;
-    WORD wFlags;
-    union {
-        struct { HANDLE hMem; DWORD dwReserved[3]; } Block;
-        struct { DWORD dwCommittedSize, dwUnCommittedSize; void *lpFirstBlock, *lpLastBlock; } Region;
-    };
-};
-
 int day_of_year(int year, int month1, int day1)
 {
     static const int mdays[12] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
@@ -888,30 +876,17 @@ static CDECL unsigned int tt__setsystime(ms_tm *t, unsigned int ms)
     return gle ? (unsigned int)gle() : 1;
 }
 
-extern "C" BOOL tt_heap_walk_internal(HANDLE heap, void *e);   /* kernel32_heap.cpp */
+extern "C" BOOL tt_heap_summary_internal(HANDLE heap, SIZE_T *allocated, SIZE_T *committed, SIZE_T *reserved);   /* kernel32_heap.cpp */
 
 static CDECL size_t tt__heapused(size_t *pUsed, size_t *pCommit)
 {
     HANDLE heap = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
-    auto hl = k32<BOOL (WINAPI *)(HANDLE)>("HeapLock");
-    auto hu = k32<BOOL (WINAPI *)(HANDLE)>("HeapUnlock");
-    size_t used = 0, commit = 0;
-    if (heap) {
-        bool locked = hl && hl(heap);
-        win_phe_legacy phe = {};
-        while (tt_heap_walk_internal(heap, &phe)) {
-            if (phe.wFlags & 0x0001 /* PROCESS_HEAP_REGION */) {
-                commit += phe.Region.dwCommittedSize;
-            } else if (phe.wFlags & 0x0004 /* PROCESS_HEAP_ENTRY_BUSY */) {
-                used += phe.cbData;
-            }
-        }
-        if (locked && hu) hu(heap);
-    }
+    SIZE_T used = 0, commit = 0, reserved = 0;
+    if (heap) tt_heap_summary_internal(heap, &used, &commit, &reserved);
     if (commit < used) commit = used;
-    if (pUsed) *pUsed = used;
-    if (pCommit) *pCommit = commit;
-    return used;
+    if (pUsed) *pUsed = (size_t)used;
+    if (pCommit) *pCommit = (size_t)commit;
+    return (size_t)used;
 }
 
 static CDECL int tt__ismbbkalnum(unsigned int c) { return (mb_flags(c) & MB_MS) ? 1 : 0; }

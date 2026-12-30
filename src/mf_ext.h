@@ -115,14 +115,49 @@ protected:
         else if (o->QueryInterface(IID_IMFMediaSource, (void **)&src) >= 0 && src) { src->Shutdown(); src->Release(); }
         else if (o->QueryInterface(IID_IMFShutdown, (void **)&sd) >= 0 && sd) { sd->Shutdown(); sd->Release(); }
     }
+protected:
+    LONG own_refs_ = 1;
+    void drain_derived_fields() {}
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Derived *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo cont(self, destroy, false, true);
+        self->drain_derived_fields();
+        if (ObjRef<tt::IUnknown> *o = self->object_) {
+            self->object_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            o->drop();
+        }
+        while (!self->items_.empty()) {
+            auto &v = self->items_.back().second;
+            tt_mfattr::UnkBox *ub = (v.vt == tt_mfattr::T_UNKNOWN) ? v.unk_box : nullptr;
+            v.unk_box = nullptr;
+            v.vt = 0;
+            self->items_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (ub) ub->unpin();
+        }
+        cont.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(Derived *p) { destroy(p); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy_cold(static_cast<Derived *>(this)); return 0; }
+        return (ULONG)r;
+    }
     ~ActivateBase()
     {
-        ObjRef<tt::IUnknown> *o = object_;
         object_ = nullptr;
+        for (auto &it : this->items_) {
+            if (it.second.vt == tt_mfattr::T_UNKNOWN) { it.second.unk_box = nullptr; it.second.vt = 0; }
+        }
         pthread_cond_destroy(&obj_cond_);
         pthread_mutex_destroy(&obj_lock_);
-        if (o) o->drop();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return this->qi(iid, out, { &IID_IMFAttributes, &IID_IMFActivate }); }
     HRESULT WINAPI ActivateObject(const GUID &iid, void **out) override

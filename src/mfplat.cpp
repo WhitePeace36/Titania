@@ -447,6 +447,7 @@ class Sample final : public Attributes<Sample, IMFSample_> {
     bool has_time_ = false, has_duration_ = false;
     std::vector<tt_mfattr::UnkBox *> buffers_;
     uint64_t buf_gen_ = 0;
+    LONG own_refs_ = 1;
 public:
     /* tracked samples: once only the async result's references are left (it holds the sample, and
      * the state when that is the sample), the allocator's callback runs with it on a work queue */
@@ -459,7 +460,38 @@ public:
     DesiredIface desired_iface_{ this };
     IMFAsyncResult_ *tracked_result_ = nullptr;
     ULONG tracked_refs_ = 0;
-    ~Sample() { for (auto *b : buffers_) if (b) b->unpin(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Sample *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo cont(self, destroy, false, true);
+        while (!self->buffers_.empty()) {
+            tt_mfattr::UnkBox *b = self->buffers_.back();
+            self->buffers_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (b) b->unpin();
+        }
+        while (!self->items_.empty()) {
+            auto &v = self->items_.back().second;
+            tt_mfattr::UnkBox *ub = (v.vt == tt_mfattr::T_UNKNOWN) ? v.unk_box : nullptr;
+            v.unk_box = nullptr;
+            v.vt = 0;
+            self->items_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (ub) ub->unpin();
+        }
+        cont.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(Sample *p) { destroy(p); }
+    ~Sample()
+    {
+        buffers_.clear();
+        for (auto &it : items_) {
+            if (it.second.vt == tt_mfattr::T_UNKNOWN) { it.second.unk_box = nullptr; it.second.vt = 0; }
+        }
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -836,28 +868,34 @@ public:
  * Work-queue, async-result, timer, wait, periodic-callback and MMCSS implementations live in
  * src/rtworkq.cpp (Windows 8+ delegates mfplat to rtworkq). */
 
-ULONG WINAPI Sample::Release()
+ULONG WINAPI __attribute__((no_stack_protector)) Sample::Release()
 {
-    if (!tracked_) return Attributes::Release();
+    if (!tracked_) {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
+        return (ULONG)r;
+    }
     IMFAsyncResult_ *r = nullptr;
     ULONG n;
     {
         tt::CallLock l(&lock_);
         if (tracked_result_) {
-            n = Attributes::Release();   /* the result still holds a reference: the sample outlives this */
+            n = (ULONG)__atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);   /* the result still holds a reference: the sample outlives this */
             if (n == tracked_refs_) { r = tracked_result_; tracked_result_ = nullptr; tracked_refs_ = 0; }
-        } else if (Attributes::AddRef() == 2) {
-            /* Sole remaining reference: restore to 1 and delete off-lock */
-            Attributes::Release();
+        } else if (__atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE) == 1) {
+            /* Sole remaining reference: decrement and destroy off-lock */
             n = 0;
         } else {
-            /* refs_ >= 2 and every Release on a tracked sample takes lock_, so dropping
-             * the probe ref and this ref cannot reach 0 while lock_ is held. */
-            Attributes::Release();
-            n = Attributes::Release();
+            /* own_refs_ >= 2 and every Release on a tracked sample takes lock_, so dropping
+             * this ref cannot reach 0 while lock_ is held. */
+            n = (ULONG)__atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
         }
     }
-    if (!n && !r) return Attributes::Release();
+    if (!n && !r) {
+        LONG rem = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!rem, 0)) { destroy_cold(this); return 0; }
+        return (ULONG)rem;
+    }
     if (r) tt_rtwq_invoke_callback_take(r);   /* the work item owns the result (and so the sample) */
     return n;
 }
@@ -1050,10 +1088,47 @@ static void drain_event_vec(void *p)
     delete v;
 }
 class MediaEvent final : public Attributes<MediaEvent, IMFMediaEvent_> {
+    LONG own_refs_ = 1;
 public:
     MediaEventType type; GUID ext; HRESULT status;
     PROPVARIANT value = {};   /* any variant type (VT_I8 start positions, VT_R4 rates, VT_UNKNOWN objects...) */
-    ~MediaEvent() { prop_clear(&value); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<MediaEvent *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo cont(self, destroy, false, true);
+        if (self->value.vt != VT_EMPTY) {
+            PROPVARIANT pv = self->value;
+            memset(&self->value, 0, sizeof(self->value));
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            prop_clear(&pv);
+        }
+        while (!self->items_.empty()) {
+            auto &v = self->items_.back().second;
+            tt_mfattr::UnkBox *ub = (v.vt == tt_mfattr::T_UNKNOWN) ? v.unk_box : nullptr;
+            v.unk_box = nullptr;
+            v.vt = 0;
+            self->items_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (ub) ub->unpin();
+        }
+        cont.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(MediaEvent *p) { destroy(p); }
+    ~MediaEvent()
+    {
+        for (auto &it : items_) {
+            if (it.second.vt == tt_mfattr::T_UNKNOWN) { it.second.unk_box = nullptr; it.second.vt = 0; }
+        }
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFMediaEvent }); }
     HRESULT WINAPI GetType(MediaEventType *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; return tt_poke(t, type) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetExtendedType(GUID *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; return tt_poke_copy(e, &ext, sizeof(ext)) ? S_OK : E_POINTER; }

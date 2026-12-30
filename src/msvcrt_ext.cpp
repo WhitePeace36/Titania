@@ -568,16 +568,9 @@ static CDECL int tt__heapset(unsigned value)
     (void)value;
     auto gph = TT_BUILTIN_FN("kernel32", GetProcessHeap, HANDLE, void);
     HANDLE heap = gph ? gph() : nullptr;
-    auto hl = TT_BUILTIN_FN("kernel32", HeapLock, BOOL, HANDLE);
-    auto hu = TT_BUILTIN_FN("kernel32", HeapUnlock, BOOL, HANDLE);
-    if (hl && !hl(heap)) return -1 /* _HEAPBADBEGIN */;
-    ms_heapinfo hi = {};
-    int r;
-    while ((r = tt__heapwalk(&hi)) == -2 /* _HEAPOK */) {
-        /* Validate walked heap entries under HeapLock; never overwrite intrusive free-list metadata */
-    }
-    if (hu) hu(heap);
-    return r == -5 /* _HEAPEND */ ? -2 /* _HEAPOK */ : r;
+    auto hv = TT_BUILTIN_FN("kernel32", HeapValidate, BOOL, HANDLE, DWORD, const void *);
+    if (!heap || !hv) return -1 /* _HEAPBADBEGIN */;
+    return hv(heap, 0, nullptr) ? -2 /* _HEAPOK */ : -1 /* _HEAPBADBEGIN */;
 }
 static CDECL int tt__heapadd(void *mem, size_t size)
 {

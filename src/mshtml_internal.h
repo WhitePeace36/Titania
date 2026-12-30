@@ -254,7 +254,7 @@ void tt_mshtml_doc_set_readystate(tt::IUnknown *doc, const std::u16string &rs, b
 void tt_mshtml_doc_set_frame_hook(tt::IUnknown *doc, const std::shared_ptr<FrameNavHook> &hook);
 
 /* Shared minimal ITypeInfo returning a dispinterface or coclass GUID (src/mshtml_xhr.cpp) */
-HRESULT tt_mshtml_create_disp_typeinfo(const GUID &diid, ::ITypeInfo **out, bool coclass = false);
+WINAPI HRESULT tt_mshtml_create_disp_typeinfo(const GUID &diid, ::ITypeInfo **out, bool coclass = false);
 
 /* Trident Core DOM Engine (src/mshtml_dom.cpp) */
 std::shared_ptr<DomTree> tt_mshtml_create_dom_tree(IMshtmlDocumentHost *host, bool is_xmlview);

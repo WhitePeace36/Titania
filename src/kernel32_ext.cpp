@@ -2929,28 +2929,25 @@ struct TH32_PHE_ {
     void *lpData; DWORD cbData; BYTE cbOverhead, iRegionIndex; WORD wFlags;
     union { struct { HANDLE hMem; DWORD dwReserved[3]; } Block; struct { DWORD dwCommittedSize, dwUnCommittedSize; void *lpFirstBlock, *lpLastBlock; } Region; };
 };
+extern "C" BOOL tt_heap_walk_internal(HANDLE heap, void *e);   /* kernel32_heap.cpp */
 static BOOL heap32_step(HEAPENTRY32_ *he, DWORD pid, ULONG_PTR heap_id, bool first)
 {
     if (!he || he->dwSize < sizeof *he) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     pid = tt_linux_id(pid);
     if (pid && pid != (DWORD)getpid()) return set_error_ret(tt_process_scope(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER, FALSE);
-    typedef BOOL (WINAPI *hw_t)(HANDLE, TH32_PHE_ *);
-    K32(hw, hw_t, "HeapWalk");
-    if (!hw) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
-    tt::GuestScratch<TH32_PHE_> pe;
-    if (!pe) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    TH32_PHE_ pe = {};
     if (!first) {
         if (!he->dwAddress) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
-        pe->lpData = (void *)he->dwAddress;
-        pe->wFlags = he->dwFlags == 1 /* LF32_FIXED */ ? 4 /* PROCESS_HEAP_ENTRY_BUSY */ : 0;
+        pe.lpData = (void *)he->dwAddress;
+        pe.wFlags = he->dwFlags == 1 /* LF32_FIXED */ ? 4 /* PROCESS_HEAP_ENTRY_BUSY */ : 0;
     }
-    while (hw((HANDLE)heap_id, pe.get())) {
-        if (pe->wFlags & (1 /* PROCESS_HEAP_REGION */ | 2 /* PROCESS_HEAP_UNCOMMITTED_RANGE */)) continue;
+    while (tt_heap_walk_internal((HANDLE)heap_id, &pe)) {
+        if (pe.wFlags & (1 /* PROCESS_HEAP_REGION */ | 2 /* PROCESS_HEAP_UNCOMMITTED_RANGE */)) continue;
         he->dwSize = sizeof *he;
-        he->hHandle = (HANDLE)pe->lpData;
-        he->dwAddress = (ULONG_PTR)pe->lpData;
-        he->dwBlockSize = pe->cbData;
-        he->dwFlags = (pe->wFlags & 4 /* PROCESS_HEAP_ENTRY_BUSY */) ? 1u /* LF32_FIXED */ : 2u /* LF32_FREE */;
+        he->hHandle = (HANDLE)pe.lpData;
+        he->dwAddress = (ULONG_PTR)pe.lpData;
+        he->dwBlockSize = pe.cbData;
+        he->dwFlags = (pe.wFlags & 4 /* PROCESS_HEAP_ENTRY_BUSY */) ? 1u /* LF32_FIXED */ : 2u /* LF32_FREE */;
         he->dwLockCount = 0;
         he->dwResvd = 0;
         he->th32ProcessID = tt_win_id(getpid());
@@ -4712,20 +4709,54 @@ static DWORD mem_write(int memfd, uintptr_t a, const void *buf, size_t ok, size_
     if (done) *done = (SIZE_T)w;
     return (size_t)w == n ? 0 : ERROR_PARTIAL_COPY;
 }
-/* process pid is stopped as a whole (from Linux: SIGSTOP): its broker cannot answer until it continues */
+/* process pid is stopped as a whole (from Linux: SIGSTOP): its broker cannot answer until it continues.
+ * Cache only running (stopped == false) results for 20 ms; stopped == true invalidates any cached slot
+ * so a resumed (SIGCONT) process is never spuriously rejected. */
 bool tt_proc_stopped(pid_t pid)
 {
+    static uint64_t cache[16];   /* [0..23]: pid (1..0xFFFFFF), [25..63]: mono_ms (39-bit); only stopped==false cached */
+    uint64_t now_ms = 0;
+    bool cacheable = pid > 0 && (uint32_t)pid <= 0xFFFFFFu;
+    unsigned idx = 0;
+    if (cacheable) {
+        struct timespec ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+            now_ms = ((uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull) & 0x7FFFFFFFFFull;
+            idx = ((uint32_t)pid * 2654435761u) >> 28;
+            uint64_t v = __atomic_load_n(&cache[idx], __ATOMIC_RELAXED);
+            if ((v & 0xFFFFFFu) == (uint32_t)pid) {
+                uint64_t age = (now_ms - (v >> 25)) & 0x7FFFFFFFFFull;
+                if (age < 20u) return false;
+            }
+        } else {
+            cacheable = false;
+        }
+    }
     char p[48]; snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
     int fd;
     do { fd = open(p, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
-    char b[512]; ssize_t k;
-    do { k = read(fd, b, sizeof b - 1); } while (k < 0 && errno == EINTR);
-    close(fd);
-    if (k <= 0) return false;
-    b[k] = 0;
-    const char *e = strrchr(b, ')');
-    return e && e[1] == ' ' && (e[2] == 'T' || e[2] == 't');
+    bool stopped = false;
+    if (fd >= 0) {
+        char b[512]; ssize_t k;
+        do { k = read(fd, b, sizeof b - 1); } while (k < 0 && errno == EINTR);
+        close(fd);
+        if (k > 0) {
+            b[k] = 0;
+            const char *e = strrchr(b, ')');
+            stopped = e && e[1] == ' ' && (e[2] == 'T' || e[2] == 't');
+        }
+    }
+    if (cacheable) {
+        if (stopped) {
+            uint64_t cur = __atomic_load_n(&cache[idx], __ATOMIC_RELAXED);
+            if ((cur & 0xFFFFFFu) == (uint32_t)pid)
+                __atomic_store_n(&cache[idx], 0ull, __ATOMIC_RELAXED);
+        } else {
+            uint64_t entry = (uint64_t)(uint32_t)pid | (now_ms << 25);
+            __atomic_store_n(&cache[idx], entry, __ATOMIC_RELAXED);
+        }
+    }
+    return stopped;
 }
 /* a process whose broker does not answer (stopped from Linux, or not Titania): the Windows protection of a's page
  * from the Linux one the runtime gave it (win_to_prot: writable only for RW, WC, ERW, EWC; executable and not writable for
