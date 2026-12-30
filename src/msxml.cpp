@@ -4174,18 +4174,25 @@ struct Element : NodeImpl<IXMLDOMElement> {
         std::string n = utf8(name);
         if (xmlValidateName(X(n), 0)) return E_FAIL;   /* not an XML Name; checked before out (Windows) */
         if (!out) return S_FALSE;
-        LOCK;
-        xmlAttrPtr a = find_attr(node, n, cur_doc());
-        if (a) return msx_poke_com(out, (IXMLDOMAttribute *)wrap_typed((xmlNodePtr)a, cur_doc()));
-        if (n == "xmlns" || n.compare(0, 6, "xmlns:") == 0) {
-            for (xmlNsPtr ns = node->nsDef; ns; ns = ns->next) {
-                std::string bn = (ns->prefix && *ns->prefix) ? (std::string("xmlns:") + (const char *)ns->prefix) : std::string("xmlns");
-                if (bn == n) {
-                    xmlAttrPtr na = make_cached_attr_raw_locked(cur_doc(), node, bn, ns->href ? (const char *)ns->href : "");
-                    return msx_poke_com(out, na ? (IXMLDOMAttribute *)wrap_typed((xmlNodePtr)na, cur_doc()) : nullptr);
+        IXMLDOMAttribute *res = nullptr;
+        bool found = false;
+        {
+            LOCK;
+            xmlAttrPtr a = find_attr(node, n, cur_doc());
+            if (a) { res = (IXMLDOMAttribute *)wrap_typed((xmlNodePtr)a, cur_doc()); found = true; }
+            else if (n == "xmlns" || n.compare(0, 6, "xmlns:") == 0) {
+                for (xmlNsPtr ns = node->nsDef; ns; ns = ns->next) {
+                    std::string bn = (ns->prefix && *ns->prefix) ? (std::string("xmlns:") + (const char *)ns->prefix) : std::string("xmlns");
+                    if (bn == n) {
+                        xmlAttrPtr na = make_cached_attr_raw_locked(cur_doc(), node, bn, ns->href ? (const char *)ns->href : "");
+                        res = na ? (IXMLDOMAttribute *)wrap_typed((xmlNodePtr)na, cur_doc()) : nullptr;
+                        found = true;
+                        break;
+                    }
                 }
             }
         }
+        if (found) return msx_poke_com(out, res);
         *out = NULL;
         return S_FALSE;
     }
@@ -5029,8 +5036,12 @@ struct NodeList final : IXMLDOMSelection {
     HRESULT WINAPI get_expr(BSTR *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
-        LOCK;
-        return msx_poke_bstr(out, bstr8n(sel_expr));
+        std::string expr_copy;
+        {
+            LOCK;
+            expr_copy = sel_expr;
+        }
+        return msx_poke_bstr(out, bstr8n(expr_copy));
     }
     HRESULT WINAPI put_expr(BSTR expr) override
     {
@@ -5051,31 +5062,45 @@ struct NodeList final : IXMLDOMSelection {
     HRESULT WINAPI get_context(IXMLDOMNode **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
-        LOCK;
         *out = NULL;
-        Document *d = cur_doc();
-        if (!d) return S_FALSE;
-        if (sel_ctx_unk) {
-            sel_ctx_unk->AddRef();
-            IXMLDOMNode *w = wrap_node_from_unk(sel_ctx_unk);
-            if (!w) sel_ctx_unk->Release();
-            return msx_poke_com(out, w, S_FALSE);
+        IXMLDOMNode *res = nullptr;
+        NodeUnk *drop_unk = nullptr;
+        HRESULT null_hr = S_FALSE;
+        bool has_res = false;
+        {
+            LOCK;
+            Document *d = cur_doc();
+            if (d) {
+                if (sel_ctx_unk) {
+                    sel_ctx_unk->AddRef();
+                    res = wrap_node_from_unk(sel_ctx_unk);
+                    if (!res) drop_unk = sel_ctx_unk;
+                    has_res = true;
+                } else if (has_sel_ctx) {
+                    res = wrap_doc(d);
+                    null_hr = E_OUTOFMEMORY;
+                    has_res = true;
+                }
+            }
         }
-        if (has_sel_ctx) {
-            return msx_poke_com(out, wrap_doc(d));
-        }
-        return S_FALSE;
+        if (drop_unk) drop_unk->Release();
+        return has_res ? msx_poke_com(out, res, null_hr) : S_FALSE;
     }
     HRESULT WINAPI putref_context(IXMLDOMNode *node) override;
     HRESULT WINAPI peekNode(IXMLDOMNode **out) override
     {
-        LOCK;
         if (!out) return E_INVALIDARG;
-        if (live) {
-            xmlNodePtr n = live_peek_node();
-            return msx_poke_com(out, n ? wrap(n, cur_doc()) : nullptr, S_FALSE);
+        IXMLDOMNode *res = nullptr;
+        {
+            LOCK;
+            if (live) {
+                xmlNodePtr n = live_peek_node();
+                res = n ? wrap(n, cur_doc()) : nullptr;
+            } else {
+                res = at(pos);
+            }
         }
-        return msx_poke_com(out, at(pos), S_FALSE);
+        return msx_poke_com(out, res, S_FALSE);
     }
     HRESULT WINAPI matches(IXMLDOMNode *node, IXMLDOMNode **out) override;
     HRESULT WINAPI removeNext(IXMLDOMNode **out) override
@@ -5563,14 +5588,21 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     const tt::DispTable *msx_disp_table() const { return &kDom<IXMLDOMNamedNodeMap>; }
     HRESULT WINAPI getNamedItem(BSTR name, IXMLDOMNode **out) override
     {
-        LOCK; if (!out) return E_INVALIDARG;
+        if (!out) return E_INVALIDARG;
         std::string n = utf8(name);
-        xmlAttrPtr a = find_attr(elem, n, cur_doc());
-        if (a) return msx_poke_com(out, wrap((xmlNodePtr)a, cur_doc()));
-        if (xmlNsPtr ns = find_nsdef(elem, n)) {
-            xmlAttrPtr na = make_cached_attr_raw_locked(cur_doc(), elem, n, ns->href ? (const char *)ns->href : "");
-            return msx_poke_com(out, na ? wrap((xmlNodePtr)na, cur_doc()) : nullptr);
+        IXMLDOMNode *res = nullptr;
+        bool found = false;
+        {
+            LOCK;
+            xmlAttrPtr a = find_attr(elem, n, cur_doc());
+            if (a) { res = wrap((xmlNodePtr)a, cur_doc()); found = true; }
+            else if (xmlNsPtr ns = find_nsdef(elem, n)) {
+                xmlAttrPtr na = make_cached_attr_raw_locked(cur_doc(), elem, n, ns->href ? (const char *)ns->href : "");
+                res = na ? wrap((xmlNodePtr)na, cur_doc()) : nullptr;
+                found = true;
+            }
         }
+        if (found) return msx_poke_com(out, res);
         *out = NULL;
         return S_FALSE;
     }
@@ -5646,56 +5678,64 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     }
     HRESULT WINAPI get_item(LONG i, IXMLDOMNode **out) override
     {
-        LOCK; if (!out) return E_INVALIDARG;
+        if (!out) return E_INVALIDARG;
         if (i < 0) { *out = NULL; return S_FALSE; }
-        Document *d = cur_doc();
-        uint64_t gen = d ? d->dom_gen : 0;
-        if (!gen || cache_doc != d || cache_gen != gen) {
-            cache_doc = d; cache_gen = gen;
-            cache_attr_idx = -1; cache_attr = nullptr;
-            cache_prop_count = -1; cache_total_count = -1;
-        }
-        if (cache_prop_count < 0 || i < cache_prop_count) {
-            xmlAttrPtr a = nullptr;
-            LONG cur_i = 0;
-            if (cache_attr && cache_attr_idx >= 0) {
-                if (i == cache_attr_idx) {
-                    a = cache_attr; cur_i = i;
-                } else if (i > cache_attr_idx) {
-                    a = cache_attr; cur_i = cache_attr_idx;
-                    while (a && cur_i < i) { a = a->next; cur_i++; }
-                } else if (cache_attr_idx - i <= i) {
-                    a = cache_attr; cur_i = cache_attr_idx;
-                    while (a && cur_i > i) { a = (xmlAttrPtr)a->prev; cur_i--; }
+        IXMLDOMNode *res = nullptr;
+        bool found = false;
+        {
+            LOCK;
+            Document *d = cur_doc();
+            uint64_t gen = d ? d->dom_gen : 0;
+            if (!gen || cache_doc != d || cache_gen != gen) {
+                cache_doc = d; cache_gen = gen;
+                cache_attr_idx = -1; cache_attr = nullptr;
+                cache_prop_count = -1; cache_total_count = -1;
+            }
+            if (cache_prop_count < 0 || i < cache_prop_count) {
+                xmlAttrPtr a = nullptr;
+                LONG cur_i = 0;
+                if (cache_attr && cache_attr_idx >= 0) {
+                    if (i == cache_attr_idx) {
+                        a = cache_attr; cur_i = i;
+                    } else if (i > cache_attr_idx) {
+                        a = cache_attr; cur_i = cache_attr_idx;
+                        while (a && cur_i < i) { a = a->next; cur_i++; }
+                    } else if (cache_attr_idx - i <= i) {
+                        a = cache_attr; cur_i = cache_attr_idx;
+                        while (a && cur_i > i) { a = (xmlAttrPtr)a->prev; cur_i--; }
+                    } else {
+                        a = elem->properties; cur_i = 0;
+                        while (a && cur_i < i) { a = a->next; cur_i++; }
+                    }
                 } else {
                     a = elem->properties; cur_i = 0;
                     while (a && cur_i < i) { a = a->next; cur_i++; }
                 }
+                if (a) {
+                    if (gen) { cache_attr_idx = i; cache_attr = a; }
+                    res = wrap((xmlNodePtr)a, d);
+                    found = true;
+                } else {
+                    if (gen) cache_prop_count = cur_i;
+                    LONG ns_i = i - cur_i;
+                    xmlNsPtr ns = elem->nsDef; while (ns && ns_i > 0) { ns = ns->next; ns_i--; }
+                    if (ns && ns_i == 0) {
+                        xmlAttrPtr na = make_cached_attr_raw_locked(d, elem, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
+                        res = na ? wrap((xmlNodePtr)na, d) : nullptr;
+                        found = true;
+                    }
+                }
             } else {
-                a = elem->properties; cur_i = 0;
-                while (a && cur_i < i) { a = a->next; cur_i++; }
+                LONG ns_i = i - cache_prop_count;
+                xmlNsPtr ns = elem->nsDef; while (ns && ns_i > 0) { ns = ns->next; ns_i--; }
+                if (ns && ns_i == 0) {
+                    xmlAttrPtr na = make_cached_attr_raw_locked(d, elem, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
+                    res = na ? wrap((xmlNodePtr)na, d) : nullptr;
+                    found = true;
+                }
             }
-            if (a) {
-                if (gen) { cache_attr_idx = i; cache_attr = a; }
-                *out = wrap((xmlNodePtr)a, d);
-                return S_OK;
-            }
-            if (gen) cache_prop_count = cur_i;
-            LONG ns_i = i - cur_i;
-            xmlNsPtr ns = elem->nsDef; while (ns && ns_i > 0) { ns = ns->next; ns_i--; }
-            if (ns && ns_i == 0) {
-                xmlAttrPtr na = make_cached_attr_raw_locked(d, elem, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
-                return msx_poke_com(out, na ? wrap((xmlNodePtr)na, d) : nullptr);
-            }
-            *out = NULL;
-            return S_FALSE;
         }
-        LONG ns_i = i - cache_prop_count;
-        xmlNsPtr ns = elem->nsDef; while (ns && ns_i > 0) { ns = ns->next; ns_i--; }
-        if (ns && ns_i == 0) {
-            xmlAttrPtr na = make_cached_attr_raw_locked(d, elem, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
-            return msx_poke_com(out, na ? wrap((xmlNodePtr)na, d) : nullptr);
-        }
+        if (found) return msx_poke_com(out, res);
         *out = NULL;
         return S_FALSE;
     }
@@ -5724,19 +5764,27 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     }
     HRESULT WINAPI getQualifiedItem(BSTR name, BSTR uri, IXMLDOMNode **out) override
     {
-        LOCK; if (!out || !name) return E_INVALIDARG;   /* a NULL name leaves *out alone */
+        if (!out || !name) return E_INVALIDARG;   /* a NULL name leaves *out alone */
         std::string n = utf8(name), u = utf8(uri);
-        xmlAttrPtr a = u.empty() ? xmlHasProp(elem, X(n)) : xmlHasNsProp(elem, X(n), X(u));
-        if (a) return msx_poke_com(out, wrap((xmlNodePtr)a, cur_doc()));
-        if (u == "http://www.w3.org/2000/xmlns/") {
-            for (xmlNsPtr ns = elem->nsDef; ns; ns = ns->next) {
-                const char *bn = (ns->prefix && *ns->prefix) ? (const char *)ns->prefix : "xmlns";
-                if (n == bn) {
-                    xmlAttrPtr na = make_cached_attr_raw_locked(cur_doc(), elem, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
-                    return msx_poke_com(out, na ? wrap((xmlNodePtr)na, cur_doc()) : nullptr);
+        IXMLDOMNode *res = nullptr;
+        bool found = false;
+        {
+            LOCK;
+            xmlAttrPtr a = u.empty() ? xmlHasProp(elem, X(n)) : xmlHasNsProp(elem, X(n), X(u));
+            if (a) { res = wrap((xmlNodePtr)a, cur_doc()); found = true; }
+            else if (u == "http://www.w3.org/2000/xmlns/") {
+                for (xmlNsPtr ns = elem->nsDef; ns; ns = ns->next) {
+                    const char *bn = (ns->prefix && *ns->prefix) ? (const char *)ns->prefix : "xmlns";
+                    if (n == bn) {
+                        xmlAttrPtr na = make_cached_attr_raw_locked(cur_doc(), elem, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
+                        res = na ? wrap((xmlNodePtr)na, cur_doc()) : nullptr;
+                        found = true;
+                        break;
+                    }
                 }
             }
         }
+        if (found) return msx_poke_com(out, res);
         *out = NULL;
         return S_FALSE;
     }
@@ -5858,11 +5906,15 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
         *out = NULL;
         std::string n;
         if (!safe_utf8(name, &n)) return E_INVALIDARG;
-        LOCK;
-        for (const auto &kv : parse_pseudo(pi)) {
-            if (kv.first == n) return msx_poke_com(out, make_attr_locked(kv.first, kv.second));
+        IXMLDOMNode *res = nullptr;
+        bool found = false;
+        {
+            LOCK;
+            for (const auto &kv : parse_pseudo(pi)) {
+                if (kv.first == n) { res = make_attr_locked(kv.first, kv.second); found = true; break; }
+            }
         }
-        return S_FALSE;
+        return found ? msx_poke_com(out, res) : S_FALSE;
     }
     HRESULT WINAPI setNamedItem(IXMLDOMNode *item, IXMLDOMNode **out) override
     {
@@ -5872,23 +5924,27 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
         }
         tt::SelfPin<IUnknown> self_pin(this);
         NodeProbe np(item);
-        DocMultiLock lock_(owner_unk, nullptr, np.ptr);
-        xmlNodePtr a = unwrap_locked(np.ptr);
-        if (!a || a->type != XML_ATTRIBUTE_NODE) return E_INVALIDARG;
-        std::string n = qname(a), v = content(a);
-        auto items = parse_pseudo(pi);
-        bool replaced = false;
-        for (auto &kv : items) {
-            if (kv.first == n) { kv.second = v; replaced = true; break; }
+        IXMLDOMNode *res = nullptr;
+        {
+            DocMultiLock lock_(owner_unk, nullptr, np.ptr);
+            xmlNodePtr a = unwrap_locked(np.ptr);
+            if (!a || a->type != XML_ATTRIBUTE_NODE) return E_INVALIDARG;
+            std::string n = qname(a), v = content(a);
+            auto items = parse_pseudo(pi);
+            bool replaced = false;
+            for (auto &kv : items) {
+                if (kv.first == n) { kv.second = v; replaced = true; break; }
+            }
+            if (!replaced) items.push_back({ n, v });
+            std::string rebuilt;
+            for (const auto &kv : items) {
+                if (!rebuilt.empty()) rebuilt += ' ';
+                rebuilt += kv.first + "=\"" + kv.second + "\"";
+            }
+            xmlNodeSetContent(pi, X(rebuilt));
+            if (out) res = make_attr_locked(n, v);
         }
-        if (!replaced) items.push_back({ n, v });
-        std::string rebuilt;
-        for (const auto &kv : items) {
-            if (!rebuilt.empty()) rebuilt += ' ';
-            rebuilt += kv.first + "=\"" + kv.second + "\"";
-        }
-        xmlNodeSetContent(pi, X(rebuilt));
-        if (out) { HRESULT hr = msx_poke_com(out, make_attr_locked(n, v)); if (hr < 0) return hr; }
+        if (out) { HRESULT hr = msx_poke_com(out, res); if (hr < 0) return hr; }
         return S_OK;
     }
     HRESULT WINAPI removeNamedItem(BSTR name, IXMLDOMNode **out) override
@@ -5900,28 +5956,36 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
         if (!name) return E_INVALIDARG;
         std::string n;
         if (!safe_utf8(name, &n)) return E_INVALIDARG;
-        LOCK;
-        auto items = parse_pseudo(pi);
-        std::string rebuilt, removed_val;
-        bool found = false;
-        for (const auto &kv : items) {
-            if (!found && kv.first == n) { found = true; removed_val = kv.second; continue; }
-            if (!rebuilt.empty()) rebuilt += ' ';
-            rebuilt += kv.first + "=\"" + kv.second + "\"";
+        IXMLDOMNode *res = nullptr;
+        {
+            LOCK;
+            auto items = parse_pseudo(pi);
+            std::string rebuilt, removed_val;
+            bool found = false;
+            for (const auto &kv : items) {
+                if (!found && kv.first == n) { found = true; removed_val = kv.second; continue; }
+                if (!rebuilt.empty()) rebuilt += ' ';
+                rebuilt += kv.first + "=\"" + kv.second + "\"";
+            }
+            if (!found) return S_FALSE;
+            xmlNodeSetContent(pi, X(rebuilt));
+            if (out) res = make_attr_locked(n, removed_val);
         }
-        if (!found) return S_FALSE;
-        xmlNodeSetContent(pi, X(rebuilt));
-        if (out) { HRESULT hr = msx_poke_com(out, make_attr_locked(n, removed_val)); if (hr < 0) return hr; }
+        if (out) { HRESULT hr = msx_poke_com(out, res); if (hr < 0) return hr; }
         return S_OK;
     }
     HRESULT WINAPI get_item(LONG i, IXMLDOMNode **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
         *out = NULL;
-        LOCK;
-        auto items = parse_pseudo(pi);
-        if (i < 0 || (size_t)i >= items.size()) return S_FALSE;
-        return msx_poke_com(out, make_attr_locked(items[(size_t)i].first, items[(size_t)i].second));
+        IXMLDOMNode *res = nullptr;
+        {
+            LOCK;
+            auto items = parse_pseudo(pi);
+            if (i < 0 || (size_t)i >= items.size()) return S_FALSE;
+            res = make_attr_locked(items[(size_t)i].first, items[(size_t)i].second);
+        }
+        return msx_poke_com(out, res);
     }
     HRESULT WINAPI get_length(LONG *n) override { if (!n || !tt_mem_writable(n, sizeof(LONG))) return E_INVALIDARG; LOCK; *n = (LONG)parse_pseudo(pi).size(); return S_OK; }
     HRESULT WINAPI getQualifiedItem(BSTR name, BSTR uri, IXMLDOMNode **out) override
@@ -6314,9 +6378,13 @@ struct DetachedDtdItemBase : I {
     HRESULT WINAPI get_parentNode(IXMLDOMNode **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG;
-        LOCK;
-        xmlDtdPtr dtd = (owner_doc && owner_doc->xdoc) ? xmlGetIntSubset(owner_doc->xdoc) : NULL;
-        return msx_poke_com(o, dtd ? wrap((xmlNodePtr)dtd, owner_doc) : nullptr, S_FALSE);
+        IXMLDOMNode *res = nullptr;
+        {
+            LOCK;
+            xmlDtdPtr dtd = (owner_doc && owner_doc->xdoc) ? xmlGetIntSubset(owner_doc->xdoc) : NULL;
+            if (dtd) res = wrap((xmlNodePtr)dtd, owner_doc);
+        }
+        return msx_poke_com(o, res, S_FALSE);
     }
     HRESULT WINAPI get_childNodes(IXMLDOMNodeList **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG; LOCK; *o = static_list({}, owner_doc); return S_OK; }
     HRESULT WINAPI get_firstChild(IXMLDOMNode **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG; *o = NULL; return S_FALSE; }
@@ -6719,11 +6787,14 @@ struct XtlRuntimeTearOff final : IXTLRuntime {
     {
         if (!pID || !tt_mem_writable(pID, sizeof(LONG))) return E_INVALIDARG;
         NodeProbe np(pNode);
-        DocMultiLock lock_(nullptr, nullptr, np.ptr);
-        xmlNodePtr x = unwrap_locked(np.ptr);
-        if (!x) return E_INVALIDARG;
-        LONG id = (LONG)((uintptr_t)x ^ ((uintptr_t)x >> 16));
-        if (id == 0) id = 1;
+        LONG id = 0;
+        {
+            DocMultiLock lock_(nullptr, nullptr, np.ptr);
+            xmlNodePtr x = unwrap_locked(np.ptr);
+            if (!x) return E_INVALIDARG;
+            id = (LONG)((uintptr_t)x ^ ((uintptr_t)x >> 16));
+            if (id == 0) id = 1;
+        }
         if (!tt_probe_poke_copy(pID, &id, sizeof(id))) return E_POINTER;
         return S_OK;
     }
@@ -6930,10 +7001,16 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_attributes(IXMLDOMNamedNodeMa
 }
 template <class I> HRESULT WINAPI NodeImpl<I>::get_ownerDocument(IXMLDOMDocument **out)
 {
-    LOCK;
     if (!out) return E_INVALIDARG;
-    if (node->type == XML_DOCUMENT_NODE) { *out = NULL; return S_FALSE; }
-    return msx_poke_com(out, wrap_doc(cur_doc()));
+    IXMLDOMDocument *res = nullptr;
+    bool is_doc = false;
+    {
+        LOCK;
+        if (node->type == XML_DOCUMENT_NODE) is_doc = true;
+        else res = wrap_doc(cur_doc());
+    }
+    if (is_doc) return msx_poke_com(out, (IXMLDOMDocument *)nullptr, S_FALSE);
+    return msx_poke_com(out, res);
 }
 template <class I> HRESULT NodeImpl<I>::insert_locked(IXMLDOMNode *child_probed, xmlNodePtr before)
 {
@@ -8205,28 +8282,34 @@ HRESULT WINAPI NodeList::matches(IXMLDOMNode *node, IXMLDOMNode **out)
     if (!node) return E_INVALIDARG;
     tt::SelfPin<IUnknown> self_pin(this);
     NodeProbe np(node);
-    LOCK;
-    xmlNodePtr target = unwrap_locked(np.ptr);
-    if (!target) return E_INVALIDARG;
-    Document *d = cur_doc();
-    if (!d || sel_expr.empty()) return S_FALSE;
-    xmlNodePtr ctx_n = sel_ctx_unk ? sel_ctx_unk->node : (xmlNodePtr)d->xdoc;
-    if (!ctx_n) ctx_n = (xmlNodePtr)d->xdoc;
-    std::string saved_lang = d->sel_lang;
-    std::string saved_ns = d->sel_ns;
-    if (has_sel_lang) d->sel_lang = sel_lang_ovr;
-    if (has_sel_ns) d->sel_ns = sel_ns_ovr;
-    HRESULT hr = S_OK;
-    std::vector<xmlNodePtr> v = xpath(d, ctx_n, sel_expr, &hr);
-    d->sel_lang = std::move(saved_lang);
-    d->sel_ns = std::move(saved_ns);
-    if (hr < 0) return hr;
-    for (xmlNodePtr n : v) {
-        if (n == target) {
-            return msx_poke_com(out, (target->type == XML_DOCUMENT_NODE) ? (IXMLDOMNode *)wrap_doc(d) : wrap(target, d));
+    IXMLDOMNode *res = nullptr;
+    bool found = false;
+    {
+        LOCK;
+        xmlNodePtr target = unwrap_locked(np.ptr);
+        if (!target) return E_INVALIDARG;
+        Document *d = cur_doc();
+        if (!d || sel_expr.empty()) return S_FALSE;
+        xmlNodePtr ctx_n = sel_ctx_unk ? sel_ctx_unk->node : (xmlNodePtr)d->xdoc;
+        if (!ctx_n) ctx_n = (xmlNodePtr)d->xdoc;
+        std::string saved_lang = d->sel_lang;
+        std::string saved_ns = d->sel_ns;
+        if (has_sel_lang) d->sel_lang = sel_lang_ovr;
+        if (has_sel_ns) d->sel_ns = sel_ns_ovr;
+        HRESULT hr = S_OK;
+        std::vector<xmlNodePtr> v = xpath(d, ctx_n, sel_expr, &hr);
+        d->sel_lang = std::move(saved_lang);
+        d->sel_ns = std::move(saved_ns);
+        if (hr < 0) return hr;
+        for (xmlNodePtr n : v) {
+            if (n == target) {
+                res = (target->type == XML_DOCUMENT_NODE) ? (IXMLDOMNode *)wrap_doc(d) : wrap(target, d);
+                found = true;
+                break;
+            }
         }
     }
-    return S_FALSE;
+    return found ? msx_poke_com(out, res) : S_FALSE;
 }
 template <class I> HRESULT WINAPI NodeImpl<I>::selectNodes(BSTR expr, IXMLDOMNodeList **out)
 {

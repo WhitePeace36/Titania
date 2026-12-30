@@ -322,20 +322,6 @@ static inline HRESULT p2l_poke_bstr(BSTR *out, BSTR b)
     if (!tt_probe_poke_copy(out, &b, sizeof(b))) { tt_SysFreeString(b); return E_POINTER; }
     return S_OK;
 }
-template <class OutT, class ObjT>
-static inline HRESULT p2l_poke_com(OutT **out, ObjT *obj)
-{
-    if (!obj) return E_OUTOFMEMORY;
-    OutT *p = static_cast<OutT *>(obj);
-    if (!tt_probe_poke_copy(out, &p, sizeof(p))) { obj->Release(); return E_POINTER; }
-    return S_OK;
-}
-static inline HRESULT p2l_poke_comem(WCHAR **out, WCHAR *p)
-{
-    if (!p) return E_OUTOFMEMORY;
-    if (!tt_probe_poke_copy(out, &p, sizeof(p))) { tt_CoTaskMemFree(p); return E_POINTER; }
-    return S_OK;
-}
 static void il_free_cb(void *p)
 {
     if (p) {
@@ -9017,7 +9003,10 @@ public:
             else if (lq == u".html" || lq == u".htm") found = u"htmlfile";
             else return HRESULT_ERROR_NOT_FOUND_;
         }
-        return p2l_poke_comem(ppszAssociation, co_alloc_wstr(found));
+        WCHAR *res = co_alloc_wstr(found);
+        if (!res) return E_OUTOFMEMORY;
+        if (!p2_poke(ppszAssociation, res)) { tt_CoTaskMemFree(res); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI QueryAppIsDefault(const WCHAR *pszQuery, int32_t atQueryType, int32_t alQueryLevel, const WCHAR *pszApp, BOOL *pfDefault) override
     {
@@ -13956,7 +13945,7 @@ public:
     HRESULT WINAPI get_Application(IDispatch **p) override
     {
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
-        return p2l_poke_com(p, create_shell_dispatch_p2());
+        return p2_publish_com(p, create_shell_dispatch_p2());
     }
     HRESULT WINAPI get_Parent(IDispatch **p) override
     {
@@ -14018,7 +14007,7 @@ public:
     HRESULT WINAPI get_Application(IDispatch **p) override
     {
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
-        return p2l_poke_com(p, create_shell_dispatch_p2());
+        return p2_publish_com(p, create_shell_dispatch_p2());
     }
     HRESULT WINAPI get_Parent(IDispatch **p) override
     {

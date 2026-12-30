@@ -4699,7 +4699,13 @@ public:
         LPSTR res = w4_co_strdup_a(out);
         if (!res) return E_OUTOFMEMORY;
         ULONG sz = (ULONG)out.size();
-        if (!tt_probe_poke_copy(count, &sz, sizeof(sz)) || !tt_probe_poke_copy(data, &res, sizeof(res))) {
+        if (!tt_probe_poke_copy(count, &sz, sizeof(sz))) {
+            tt_CoTaskMemFree(res);
+            return E_POINTER;
+        }
+        if (!tt_probe_poke_copy(data, &res, sizeof(res))) {
+            ULONG zero = 0;
+            (void)tt_probe_poke_copy(count, &zero, sizeof(zero));
             tt_CoTaskMemFree(res);
             return E_POINTER;
         }
