@@ -926,6 +926,7 @@ static WINAPI HRESULT tt_OleLoadFromStream(IStream_ *stm, const GUID *iid, void 
 /* ------------------------------------------------------------------ advise holders */
 namespace {
 class StatEnum final : public tt::Com<StatEnum, IEnumSTATDATA_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<STATDATA_> v_; size_t pos_ = 0;
     explicit StatEnum(std::vector<STATDATA_> v, size_t pos) : v_(std::move(v)), pos_(pos) {}
@@ -962,7 +963,30 @@ public:
         refs.give(e);
         return e;
     }
-    ~StatEnum() { for (auto &s : v_) tt::com_release_safe(s.pAdvSink); pthread_mutex_destroy(&lock_); }
+    ~StatEnum() { pthread_mutex_destroy(&lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *e = static_cast<StatEnum *>(p);
+        if (!e || tt_unwind_ending) return;
+        if (!e->v_.empty()) {
+            tt::UnwindUndo retry(e, destroy);
+            while (!e->v_.empty()) {
+                IAdviseSink_ *sink = e->v_.back().pAdvSink;
+                e->v_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(sink);
+            }
+            retry.end();
+        }
+        delete e;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATDATA_ }); }
     HRESULT WINAPI Next(ULONG n, STATDATA_ *out, ULONG *fetched) override
     {
@@ -1062,18 +1086,19 @@ public:
     }
 };
 constexpr DWORD ADVF_NODATA = 1, ADVF_PRIMEFIRST = 2, ADVF_ONLYONCE = 4;
-/* Refcounted sink wrapper so advise holders never invoke guest COM AddRef/Release/callbacks under lock_. */
-struct SinkBox {
+/* Refcounted sink entries backed by tt::ComBoxNode so advise holders never invoke guest COM under lock_. */
+struct SinkEntry {
     STATDATA_ sd;
-    LONG refs;
-    explicit SinkBox(const STATDATA_ &s) : sd(s), refs(1) {}
-    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void unpin() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) { IAdviseSink_ *sink = sd.pAdvSink; delete this; if (sink) { tt::AppCall app; sink->Release(); } } }
+    tt::ComBoxNode<IAdviseSink_> *sink;
 };
-void unpin_sink_box(void *p) { static_cast<SinkBox *>(p)->unpin(); }
+struct PinnedSink {
+    STATDATA_ sd;
+    tt::ComBox<IAdviseSink_> sink;
+};
 class DataAdviseHolder final : public tt::Com<DataAdviseHolder, IDataAdviseHolder_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<SinkBox *> s_; DWORD next_ = 1;
+    std::vector<SinkEntry> s_; DWORD next_ = 1;
     static void notify(IDataObject_ *data, const STATDATA_ &sd)
     {
         FORMATETC_ f = sd.formatetc;
@@ -1083,6 +1108,7 @@ class DataAdviseHolder final : public tt::Com<DataAdviseHolder, IDataAdviseHolde
             MedGuard *mg = static_cast<MedGuard *>(tt_heap_alloc(sizeof(MedGuard), true));
             if (!mg) return;
             tt::UnwindUndo mg_u(mg, [](void *p) {
+                if (tt_unwind_ending) return;
                 MedGuard *q = static_cast<MedGuard *>(p);
                 STGMEDIUM_ m = q->m;
                 bool owned = q->owned;
@@ -1101,7 +1127,30 @@ class DataAdviseHolder final : public tt::Com<DataAdviseHolder, IDataAdviseHolde
         } else { STGMEDIUM_ m = {}; tt::AppCall app; sd.pAdvSink->OnDataChange(&f, &m); }
     }
 public:
-    ~DataAdviseHolder() { for (auto *b : s_) b->unpin(); pthread_mutex_destroy(&lock_); }
+    ~DataAdviseHolder() { pthread_mutex_destroy(&lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *h = static_cast<DataAdviseHolder *>(p);
+        if (!h || tt_unwind_ending) return;
+        if (!h->s_.empty()) {
+            tt::UnwindUndo retry(h, destroy);
+            while (!h->s_.empty()) {
+                tt::ComBoxNode<IAdviseSink_> *node = h->s_.back().sink;
+                h->s_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (node) node->release();
+            }
+            retry.end();
+        }
+        delete h;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDataAdviseHolder_ }); }
     HRESULT WINAPI Advise(IDataObject_ *data, FORMATETC_ *f, DWORD advf, IAdviseSink_ *sink, DWORD *conn) override
     {
@@ -1116,48 +1165,43 @@ public:
         tt::SelfPin<tt::IUnknown> pin(this);
         STATDATA_ sd = { f_snap, advf, sink, 0 };
         sd.formatetc.ptd = nullptr;
-        { tt::AppCall app; sink->AddRef(); }
-        SinkBox *b = new (std::nothrow) SinkBox(sd);
-        if (!b) { { tt::AppCall app; sink->Release(); } return E_OUTOFMEMORY_; }
+        tt::ComBoxPin<IAdviseSink_> sink_pin(tt::ComBoxNode<IAdviseSink_>::retain(sink));
+        if (!sink_pin) return E_OUTOFMEMORY_;
         bool prime = (advf & ADVF_PRIMEFIRST) && data;
         DWORD id = 0;
         bool pushed = false;
         {
             tt::ScopedLock l(lock_);
             if (tt::try_vec_grow(s_, s_.size() + 1)) {
-                if (prime) b->pin();
-                id = b->sd.dwConnection = next_++;
-                s_.push_back(b);
+                id = sd.dwConnection = next_++;
+                tt::ComBoxNode<IAdviseSink_> *node = prime ? sink_pin.node() : sink_pin.detach();
+                if (prime) node->pin();
+                s_.push_back({ sd, node });
                 pushed = true;
             }
         }
-        if (!pushed) {
-            b->unpin();
-            return E_OUTOFMEMORY_;
-        }
-        tt::CallRefs prime_refs;
-        if (prime) prime_refs.hold(b, unpin_sink_box);
+        if (!pushed) return E_OUTOFMEMORY_;
         if (conn && !tt_poke_copy(conn, &id, sizeof id)) {
             Unadvise(id);
             return E_POINTER_;
         }
         if (prime) {
-            notify(data, b->sd);
-            prime_refs.undo(b);
+            notify(data, sd);
+            sink_pin.reset();
             if (advf & ADVF_ONLYONCE) Unadvise(id);
         }
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD conn) override
     {
-        SinkBox *b = nullptr;
+        tt::ComBoxNode<IAdviseSink_> *node = nullptr;
         {
             tt::ScopedLock l(lock_);
             for (size_t i = 0; i < s_.size(); i++)
-                if (s_[i]->sd.dwConnection == conn) { b = s_[i]; s_.erase(s_.begin() + (long)i); break; }
+                if (s_[i].sd.dwConnection == conn) { node = s_[i].sink; s_.erase(s_.begin() + (long)i); break; }
         }
-        if (!b) return OLE_E_NOCONNECTION;
-        b->unpin();
+        if (!node) return OLE_E_NOCONNECTION;
+        node->release();
         return S_OK;
     }
     HRESULT WINAPI EnumAdvise(IEnumSTATDATA_ **out) override
@@ -1165,23 +1209,22 @@ public:
         if (!out) return E_INVALIDARG_;
         if (!tt_mem_writable(out, sizeof *out)) return E_POINTER_;
         if (!tt_poke(out, (IEnumSTATDATA_ *)nullptr)) return E_POINTER_;
-        tt::BoxVec<SinkBox *> snap;   /* both live across the sinks' AddRef */
+        tt::BoxVec<tt::ComBox<IAdviseSink_>> snap;   /* lives across the sinks' AddRef */
         tt::BoxVec<STATDATA_> v;
         if (!snap.v || !v.v) return E_OUTOFMEMORY_;
         bool ok_snap = false;
         {
             tt::ScopedLock l(lock_);
-            if (tt::try_vec_grow(*snap.v, s_.size())) {
-                snap.v->assign(s_.begin(), s_.end());
-                for (auto *b : *snap.v) b->pin();
+            if (tt::try_vec_grow(*snap.v, s_.size()) && tt::try_vec_grow(*v.v, s_.size())) {
+                for (const auto &e : s_) {
+                    e.sink->pin();
+                    snap.v->emplace_back(e.sink);
+                    v.v->push_back(e.sd);
+                }
                 ok_snap = true;
             }
         }
         if (!ok_snap) return E_OUTOFMEMORY_;
-        tt::CallRefs refs;
-        for (auto *b : *snap.v) refs.hold(b, unpin_sink_box);
-        if (!tt::try_vec_grow(*v.v, snap.v->size())) return E_OUTOFMEMORY_;
-        for (auto *b : *snap.v) v.v->push_back(b->sd);
         StatEnum *e = StatEnum::create(*v.v);
         if (!e) return E_OUTOFMEMORY_;
         if (!tt_poke(out, static_cast<IEnumSTATDATA_ *>(e))) { e->Release(); return E_POINTER_; }
@@ -1190,53 +1233,80 @@ public:
     HRESULT WINAPI SendOnDataChange(IDataObject_ *data, DWORD reserved, DWORD advf) override
     {
         (void)reserved; (void)advf;
-        tt::BoxVec<SinkBox *> now;   /* lives across the sinks' OnDataChange */
+        tt::SelfPin<tt::IUnknown> pin(this);
+        tt::BoxVec<PinnedSink> now;   /* lives across the sinks' OnDataChange */
         if (!now.v) return E_OUTOFMEMORY_;
         bool ok_snap = false;
         {
             tt::ScopedLock l(lock_);
             if (tt::try_vec_grow(*now.v, s_.size())) {
-                now.v->assign(s_.begin(), s_.end());
-                for (auto *b : *now.v) b->pin();
+                for (const auto &e : s_) {
+                    e.sink->pin();
+                    now.v->push_back({ e.sd, tt::ComBox<IAdviseSink_>(e.sink) });
+                }
                 ok_snap = true;
             }
         }
         if (!ok_snap) return E_OUTOFMEMORY_;
-        AddRef();
-        tt::CallRefs refs;
-        refs.hold(static_cast<IDataAdviseHolder_ *>(this));
-        for (auto *b : *now.v) refs.hold(b, unpin_sink_box);
-        for (auto *b : *now.v) {
-            notify(data, b->sd);
-            if (b->sd.advf & ADVF_ONLYONCE) Unadvise(b->sd.dwConnection);
+        for (const auto &e : *now.v) {
+            notify(data, e.sd);
+            if (e.sd.advf & ADVF_ONLYONCE) Unadvise(e.sd.dwConnection);
         }
         return S_OK;
     }
 };
 class OleAdviseHolder final : public tt::Com<OleAdviseHolder, IOleAdviseHolder_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<SinkBox *> s_; DWORD next_ = 1;
+    std::vector<SinkEntry> s_; DWORD next_ = 1;
     template <class F> void each(F f)
     {
         tt::SelfPin<tt::IUnknown> pin(this);
-        tt::BoxVec<SinkBox *> v;   /* lives across the sinks' OnRename/OnSave/OnClose */
+        tt::BoxVec<tt::ComBox<IAdviseSink_>> v;   /* lives across the sinks' OnRename/OnSave/OnClose */
         if (!v.v) return;
         bool ok_snap = false;
         {
             tt::ScopedLock l(lock_);
             if (tt::try_vec_grow(*v.v, s_.size())) {
-                v.v->assign(s_.begin(), s_.end());
-                for (auto *b : *v.v) b->pin();
+                for (const auto &e : s_) {
+                    e.sink->pin();
+                    v.v->emplace_back(e.sink);
+                }
                 ok_snap = true;
             }
         }
         if (!ok_snap) return;
-        tt::CallRefs refs;
-        for (auto *b : *v.v) refs.hold(b, unpin_sink_box);
-        for (auto *b : *v.v) { f(b->sd.pAdvSink); refs.undo(b); }
+        for (auto &b : *v.v) {
+            IAdviseSink_ *sink = b.get();
+            if (sink) f(sink);
+            b.reset();
+        }
     }
 public:
-    ~OleAdviseHolder() { for (auto *b : s_) b->unpin(); pthread_mutex_destroy(&lock_); }
+    ~OleAdviseHolder() { pthread_mutex_destroy(&lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *h = static_cast<OleAdviseHolder *>(p);
+        if (!h || tt_unwind_ending) return;
+        if (!h->s_.empty()) {
+            tt::UnwindUndo retry(h, destroy);
+            while (!h->s_.empty()) {
+                tt::ComBoxNode<IAdviseSink_> *node = h->s_.back().sink;
+                h->s_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (node) node->release();
+            }
+            retry.end();
+        }
+        delete h;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOleAdviseHolder_ }); }
     HRESULT WINAPI Advise(IAdviseSink_ *sink, DWORD *conn) override
     {
@@ -1247,23 +1317,19 @@ public:
         if (!sink || !tt_probe_com_iface(sink, 8, true)) return E_INVALIDARG_;
         tt::SelfPin<tt::IUnknown> pin(this);
         STATDATA_ sd = { { 0, nullptr, 1, -1, 0 }, 0, sink, 0 };
-        { tt::AppCall app; sink->AddRef(); }
-        SinkBox *b = new (std::nothrow) SinkBox(sd);
-        if (!b) { { tt::AppCall app; sink->Release(); } return E_OUTOFMEMORY_; }
+        tt::ComBoxPin<IAdviseSink_> sink_pin(tt::ComBoxNode<IAdviseSink_>::retain(sink));
+        if (!sink_pin) return E_OUTOFMEMORY_;
         DWORD id = 0;
         bool pushed = false;
         {
             tt::ScopedLock l(lock_);
             if (tt::try_vec_grow(s_, s_.size() + 1)) {
-                id = b->sd.dwConnection = next_++;
-                s_.push_back(b);
+                id = sd.dwConnection = next_++;
+                s_.push_back({ sd, sink_pin.detach() });
                 pushed = true;
             }
         }
-        if (!pushed) {
-            b->unpin();
-            return E_OUTOFMEMORY_;
-        }
+        if (!pushed) return E_OUTOFMEMORY_;
         if (!tt_poke_copy(conn, &id, sizeof id)) {
             Unadvise(id);
             return E_POINTER_;
@@ -1272,14 +1338,14 @@ public:
     }
     HRESULT WINAPI Unadvise(DWORD conn) override
     {
-        SinkBox *b = nullptr;
+        tt::ComBoxNode<IAdviseSink_> *node = nullptr;
         {
             tt::ScopedLock l(lock_);
             for (size_t i = 0; i < s_.size(); i++)
-                if (s_[i]->sd.dwConnection == conn) { b = s_[i]; s_.erase(s_.begin() + (long)i); break; }
+                if (s_[i].sd.dwConnection == conn) { node = s_[i].sink; s_.erase(s_.begin() + (long)i); break; }
         }
-        if (!b) return OLE_E_NOCONNECTION;
-        b->unpin();
+        if (!node) return OLE_E_NOCONNECTION;
+        node->release();
         return S_OK;
     }
     HRESULT WINAPI EnumAdvise(IEnumSTATDATA_ **out) override

@@ -13,6 +13,7 @@ enum tt_xml_esc_flags : unsigned {
     TT_XML_ESC_STRIP_CTRL = 4u,                              /* drop illegal XML 1.0 control chars */
     TT_XML_ESC_CTRL_WS    = 8u,                              /* escape \r -> &#xD; (and \n/\t in attr mode) */
     TT_XML_ESC_KEEP_GT    = 16u,                             /* leave '>' literal (C14N attributes) */
+    TT_XML_ESC_KEEP_LT    = 32u,                             /* leave '<' literal (HTML5/MSHTML attributes) */
 };
 
 static inline bool tt_xml_is_illegal_ctrl(uint32_t c) noexcept
@@ -24,7 +25,9 @@ static inline const char *tt_xml_esc_entity(uint32_t c, unsigned flags, size_t *
 {
     switch (c) {
     case '&': *elen = 5; return "&amp;";
-    case '<': *elen = 4; return "&lt;";
+    case '<':
+        if (flags & TT_XML_ESC_KEEP_LT) return nullptr;
+        *elen = 4; return "&lt;";
     case '>':
         if (flags & TT_XML_ESC_KEEP_GT) return nullptr;
         *elen = 4; return "&gt;";

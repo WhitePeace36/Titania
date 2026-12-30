@@ -2598,19 +2598,6 @@ static WINAPI HRESULT tt_GetClassFile(const WCHAR *path, GUID *clsid)
     return api<cfs_t>("ole32", "CLSIDFromString")(cls, clsid) >= 0 ? S_OK : MK_E_INVALIDEXTENSION;
 }
 
-template <class T> struct MkUnwindBox {
-    T *ptr = nullptr;
-    tt::UnwindUndo undo;
-    static void drop(void *p) { delete static_cast<T *>(p); }
-    __attribute__((always_inline)) MkUnwindBox() : ptr(new (std::nothrow) T()), undo(ptr, drop, false) {}
-    __attribute__((always_inline)) ~MkUnwindBox() { auto *old = ptr; ptr = nullptr; undo.end(); delete old; }
-    T *operator->() const { return ptr; }
-    T &operator*() const { return *ptr; }
-    explicit operator bool() const { return ptr != nullptr; }
-    MkUnwindBox(const MkUnwindBox &) = delete;
-    MkUnwindBox &operator=(const MkUnwindBox &) = delete;
-};
-
 HRESULT tt_class_moniker_parse(const std::u16string &name, ULONG *eaten, IMoniker **out);   /* ole32_ext.cpp */
 /* MkParseDisplayName: class monikers ("clsid:..."), ProgID-prefixed monikers ("winmgmts:...", etc.) via CLSIDFromProgID + IParseDisplayName,
  * otherwise a file path with optional "!item" parts. */
@@ -2620,7 +2607,7 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
     if (!tt_mem_readable(bc, sizeof(void *)) || !tt_mem_writable(eaten, sizeof(*eaten)) || !tt_mem_writable(out, sizeof(*out)))
         return E_POINTER;
     struct MkBufs { ustr s, prefix, path; };
-    MkUnwindBox<MkBufs> mb;
+    tt::Box<MkBufs> mb;
     if (!mb) return E_OUTOFMEMORY;
     ustr &s = mb->s;
     HRESULT phr = peek_guest_ustr(name, s);

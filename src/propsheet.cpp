@@ -34,19 +34,6 @@
 #include <memory>
 #include <new>
 #include <utility>
-
-namespace {
-template <class T> struct BoxObj {
-    T *p;
-    tt::UnwindUndo u;
-    template <class... A> __attribute__((always_inline)) explicit BoxObj(A &&...a)
-        : p(new (std::nothrow) T(std::forward<A>(a)...)),
-          u(p, [](void *x) { delete static_cast<T *>(x); }) {}
-    __attribute__((always_inline)) ~BoxObj() { u.end(); delete p; }
-    BoxObj(const BoxObj &) = delete;
-    BoxObj &operator=(const BoxObj &) = delete;
-};
-}
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -341,7 +328,8 @@ std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
     DWORD sz = 0;
     memcpy(&sz, src, sizeof sz);
     if (sz < PSP_V1_SIZE_ || !tt_mem_readable(src, sz)) return nullptr;
-    BoxObj<std::shared_ptr<page>> pg_b(tt::try_make_shared<page>());
+    tt::Box<std::shared_ptr<page>> pg_b;
+    if (pg_b.p) *pg_b.p = tt::try_make_shared<page>();
     if (!pg_b.p || !*pg_b.p) return nullptr;
     page *pg = pg_b.p->get();
     size_t alloc_sz = std::max<size_t>(sz, sizeof(PROPSHEETPAGE_));
@@ -403,7 +391,7 @@ std::shared_ptr<page> resolve_page_handle(void *h, bool sheet_ansi)
 bool destroy_page(page *pg)
 {
     if (!pg) return false;
-    BoxObj<std::shared_ptr<page>> held_b;
+    tt::Box<std::shared_ptr<page>> held_b;
     if (!held_b.p) return false;
     {
         tt::ScopedLock l(g_pages_lock);
@@ -510,7 +498,7 @@ void enable(HWND h, bool on) { UI("user32", EnableWindow, BOOL (WINAPI *)(HWND, 
 void undo_enable_owner(void *p) { enable((HWND)p, true); }
 void show(HWND h, bool on) { UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int)); if (h) ShowWindow_(h, on ? 5 : 0); }
 void set_text(HWND h, const std::u16string &s) { UI("user32", SetWindowTextW, BOOL (WINAPI *)(HWND, const WCHAR *)); if (h) SetWindowTextW_(h, (const WCHAR *)s.c_str()); }
-void set_text_in(HWND h, const void *lp, bool ansi) { BoxObj<std::u16string> t(text_in(lp, ansi)); if (t.p) set_text(h, *t.p); }
+void set_text_in(HWND h, const void *lp, bool ansi) { tt::Box<std::u16string> t; if (t.p) { *t.p = text_in(lp, ansi); set_text(h, *t.p); } }
 LRESULT page_notify(sheet *s, HWND page_hwnd, int code, LPARAM lp)
 {
     if (!page_hwnd) return 0;
@@ -631,7 +619,8 @@ int bare_slot(sheet *s, page *pg, int i)
 HWND create_page_window(sheet *s, int i)
 {
     if (s->pages[(size_t)i].hwnd) return s->pages[(size_t)i].hwnd;
-    BoxObj<std::shared_ptr<page>> pg_ref(s->pages[(size_t)i].pg);
+    tt::Box<std::shared_ptr<page>> pg_ref;
+    if (pg_ref.p) *pg_ref.p = s->pages[(size_t)i].pg;
     if (!pg_ref.p || !*pg_ref.p) return nullptr;
     page *pg = pg_ref.p->get();
     size_t lim = MAX_TEMPLATE_BYTES_;
@@ -725,7 +714,8 @@ bool show_page(sheet *s, int i)
 {
     if (i < 0 || i >= (int)s->pages.size()) return false;
     if (i == s->active && s->pages[(size_t)i].hwnd) return true;
-    BoxObj<std::shared_ptr<page>> pg_ref(s->pages[(size_t)i].pg);
+    tt::Box<std::shared_ptr<page>> pg_ref;
+    if (pg_ref.p) *pg_ref.p = s->pages[(size_t)i].pg;
     if (!pg_ref.p || !*pg_ref.p) return false;
     page *pg = pg_ref.p->get();
     HWND h = create_page_window(s, i);
@@ -735,8 +725,9 @@ bool show_page(sheet *s, int i)
     s->active = i;
     if (s->tab) send(s->tab, 0x130C /* TCM_SETCURSEL */, (WPARAM)i, 0);
     if (s->wizard) {
-        BoxObj<std::u16string> t(pg->title);
+        tt::Box<std::u16string> t;
         if (t.p) {
+            *t.p = pg->title;
             if (t.p->empty()) { size_t lim = MAX_TEMPLATE_BYTES_; const BYTE *tp = page_template(pg, &lim); if (tp) *t.p = template_caption(tp, lim); }
             if (!t.p->empty()) { set_text(s->hwnd, *t.p); if (s->dead) return false; }
         }
@@ -752,7 +743,8 @@ void remove_page(sheet *s, int i);
 bool set_cur_sel(sheet *s, int i, bool notify_kill)
 {
     if (i < 0 || i >= (int)s->pages.size()) return false;
-    BoxObj<std::shared_ptr<page>> pg_ref(s->pages[(size_t)i].pg);   /* indices go stale across notifications: track the page itself */
+    tt::Box<std::shared_ptr<page>> pg_ref;
+    if (pg_ref.p) *pg_ref.p = s->pages[(size_t)i].pg;   /* indices go stale across notifications: track the page itself */
     if (!pg_ref.p || !*pg_ref.p) return false;
     page *pg = pg_ref.p->get();
     if (notify_kill && s->active >= 0 && s->active != i && page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_KILLACTIVE, 0)) return false;
@@ -891,8 +883,9 @@ void add_tab(sheet *s, int at)
 {
     if (!s->tab) return;
     page *pg = s->pages[(size_t)at].pg.get();
-    BoxObj<std::u16string> t(pg->title);
+    tt::Box<std::u16string> t;
     if (!t.p) return;
+    *t.p = pg->title;
     if (t.p->empty()) { size_t lim = MAX_TEMPLATE_BYTES_; const BYTE *tp = page_template(pg, &lim); if (tp) *t.p = template_caption(tp, lim); }
     size_t wbytes = 0;
     if (!tt::checked_mul(t.p->size() + 1u, sizeof(WCHAR), &wbytes)) return;
@@ -913,7 +906,8 @@ void remove_page(sheet *s, int i)
 {
     if (i < 0 || i >= (int)s->pages.size()) return;
     UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
-    BoxObj<std::shared_ptr<page>> pg_ref(s->pages[(size_t)i].pg);
+    tt::Box<std::shared_ptr<page>> pg_ref;
+    if (pg_ref.p) *pg_ref.p = s->pages[(size_t)i].pg;
     if (!pg_ref.p || !*pg_ref.p) return;
     page *pg = pg_ref.p->get();
     if (i == s->active && s->pages.size() > 1) set_cur_sel(s, i + 1 < (int)s->pages.size() ? i + 1 : i - 1, false);
@@ -1186,7 +1180,8 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 103: case 0x0400 + 119: {   /* PSM_ADDPAGE, PSM_INSERTPAGE (wParam index or page to insert after) */
         if (s->pages.size() >= MAX_PROP_PAGES) return result(FALSE);
         bool caller_hpsp = (page_of((void *)lp) != nullptr);
-        BoxObj<std::shared_ptr<page>> pg_b(resolve_page_handle((void *)lp, s->ansi));
+        tt::Box<std::shared_ptr<page>> pg_b;
+        if (pg_b.p) *pg_b.p = resolve_page_handle((void *)lp, s->ansi);
         if (!pg_b.p || !*pg_b.p) return result(FALSE);
         page *pg = pg_b.p->get();
         int at = (int)s->pages.size();
@@ -1232,8 +1227,9 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 110: return result(apply(s, 0));   /* PSM_APPLY */
     case 0x0400 + 111: case 0x0400 + 120: {   /* PSM_SETTITLEA/W: PSH_PROPTITLE in wParam */
-        BoxObj<std::u16string> t(res_string(s->h.hInstance, (const void *)lp, m == 0x0400 + 111));
+        tt::Box<std::u16string> t;
         if (t.p) {
+            *t.p = res_string(s->h.hInstance, (const void *)lp, m == 0x0400 + 111);
             if (wp & PSH_PROPTITLE) *t.p = u"Properties for " + *t.p;
             s->caption = *t.p; set_text(h, *t.p);
         }

@@ -1881,16 +1881,6 @@ int next_item(listview *v, int start, UINT flags)
     for (int i = first; i >= 0 && i < n; i += step) if (ok(state_of(v, i))) return i;
     return -1;
 }
-template <class T> struct BoxObj {
-    T *v;
-    tt::UnwindUndo u;
-    __attribute__((always_inline)) BoxObj(T &&init) : v(new (std::nothrow) T(std::move(init))),
-        u(v, [](void *p) { delete static_cast<T *>(p); }) {}
-    __attribute__((always_inline)) void reset() { u.end(); delete v; v = nullptr; }
-    __attribute__((always_inline)) ~BoxObj() { reset(); }
-    BoxObj(const BoxObj &) = delete;
-    BoxObj &operator=(const BoxObj &) = delete;
-};
 
 int find_item(listview *v, int start, const LVFINDINFOW_ *arg, bool ansi)
 {
@@ -1935,8 +1925,9 @@ int find_item(listview *v, int start, const LVFINDINFOW_ *arg, bool ansi)
     if (start >= n) return -1;
     bool by_text = (fi->flags & (0x2 | 0x4 | 0x8)) != 0;
     bool prefix = (fi->flags & (0x4 | 0x8)) != 0;
-    BoxObj<std::u16string> sb(by_text ? lv_text_in(fi->psz, ansi) : std::u16string());
-    if (!sb.v) return -1;
+    tt::Box<std::u16string> sb;
+    if (!sb) return -1;
+    if (by_text) *sb = lv_text_in(fi->psz, ansi);
     for (int k = 0; k < n; k++) {
         int i = start + 1 + k;
         if (i >= n) { if (!(fi->flags & 0x20 /* LVFI_WRAP */)) break; i -= n; }
@@ -1945,7 +1936,7 @@ int find_item(listview *v, int start, const LVFINDINFOW_ *arg, bool ansi)
             if (v->dead || !valid(v, i)) return -1;
             std::u16string t = item_text(v, i, 0);
             if (v->dead) return -1;
-            if (prefix ? ci_prefix(t, *sb.v) : ci_compare(t, *sb.v) == 0) return i;
+            if (prefix ? ci_prefix(t, *sb) : ci_compare(t, *sb) == 0) return i;
         }
     }
     return -1;
@@ -2477,8 +2468,10 @@ HWND edit_label(listview *v, int i)
     if (v->dead || !valid(v, i)) return nullptr;
     if (!(lv_style(v) & LVS_EDITLABELS)) return nullptr;
     if (get_focus() != v->hwnd) return nullptr;
-    BoxObj<std::u16string> tb(item_text(v, i, 0));
-    if (v->dead || !valid(v, i) || !tb.v) return nullptr;
+    tt::Box<std::u16string> tb;
+    if (!tb) return nullptr;
+    *tb = item_text(v, i, 0);
+    if (v->dead || !valid(v, i)) return nullptr;
     RECT r = part(v, i, 2 /* LVIR_LABEL */);
     int lh = lv_font_height(v) + 3;
     if (v->dead || !valid(v, i)) return nullptr;   /* part() can call the program */
@@ -2487,21 +2480,21 @@ HWND edit_label(listview *v, int i)
     UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int));
     UI("comctl32", SetWindowSubclass, BOOL (WINAPI *)(HWND, void *, UINT_PTR, DWORD_PTR));
     DWORD st = 0x40000000 /* WS_CHILD */ | 0x04000000 /* WS_CLIPSIBLINGS */ | 0x00800000 /* WS_BORDER */ | 0x80 /* ES_AUTOHSCROLL */;
-    HWND e = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)tb.v->c_str(), st, -1, -1, 0, 0, v->hwnd, nullptr, nullptr, nullptr);
+    HWND e = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)tb->c_str(), st, -1, -1, 0, 0, v->hwnd, nullptr, nullptr, nullptr);
     if (!e || v->dead) return nullptr;
-    v->edit = e; v->edit_item = i; v->edit_orig = *tb.v; v->edit_dirty = false;
+    v->edit = e; v->edit_item = i; v->edit_orig = *tb; v->edit_dirty = false;
     send(e, 0x00C5 /* EM_LIMITTEXT */, 259, 0);
     send(e, 0x0030 /* WM_SETFONT */, (WPARAM)(v->font ? v->font : default_font()), FALSE);
     SetWindowSubclass_(e, (void *)lv_edit_subclass, 1, (DWORD_PTR)v->hwnd);
     if (v->header) set_window_pos(e, v->header, 0, 0, 0, 0, 0x13 /* SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE */);
     struct BeginEditBuf { NMLVDISPINFOW_ di; WCHAR wbuf[1024]; char abuf[1024]; };
     tt::GuestScratch<BeginEditBuf> gb;
-    if (!gb) { tb.reset(); return nullptr; }
+    if (!gb) return nullptr;
     tt::UnwindUndo gb_u(gb.heap ? (void *)gb.get() : nullptr, tt_heap_free);
     gb->di.item.mask = LVIF_PARAM | LVIF_STATE | LVIF_TEXT; gb->di.item.iItem = i; gb->di.item.stateMask = ~0u; gb->di.item.state = state_of(v, i);
     if (!owner_data(v) && valid(v, i)) gb->di.item.lParam = v->items[(size_t)i].lparam;   /* the edit's messages can have deleted it */
-    lv_text_out(*tb.v, v->unicode_notify ? (void *)gb->wbuf : (void *)gb->abuf, 1024, !v->unicode_notify);
-    tb.reset();
+    lv_text_out(*tb, v->unicode_notify ? (void *)gb->wbuf : (void *)gb->abuf, 1024, !v->unicode_notify);
+    tb->clear();
     gb->di.item.pszText = v->unicode_notify ? (void *)gb->wbuf : (void *)gb->abuf; gb->di.item.cchTextMax = 1024;
     if (lv_notify(v, &gb->di, v->unicode_notify ? LVN_BEGINLABELEDITW : LVN_BEGINLABELEDITA)) {
         if (!v->dead && v->edit == e) {

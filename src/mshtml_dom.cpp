@@ -19,6 +19,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/url_pct.h"
+#include "util/xml_esc.h"
 #include "wic.h"
 
 #include <algorithm>
@@ -89,22 +90,7 @@ static bool dom_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, l
 static bool dom_unwrap_byref(const VARIANT &in, VARIANT *out) { return mshtml_unwrap_byref(in, out); }
 
 template <class Obj>
-struct DomSelfPin {
-    Obj *p_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit DomSelfPin(Obj *p)
-        : p_(p), undo_(p, [](void *x) { static_cast<Obj *>(x)->Release(); })
-    {
-        p_->AddRef();
-    }
-    __attribute__((always_inline)) ~DomSelfPin()
-    {
-        undo_.end();
-        p_->Release();
-    }
-    DomSelfPin(const DomSelfPin &) = delete;
-    DomSelfPin &operator=(const DomSelfPin &) = delete;
-};
+using DomSelfPin = tt::SelfPin<Obj>;
 
 static void *mshtml_dom_own_fbase()
 {
@@ -1481,7 +1467,7 @@ static HRESULT variant_set_bstr_opt(const std::u16string &s, bool present, VARIA
     if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER;
     tt_VariantInit(out);
     if (!present) { out->vt = VT_NULL; return S_OK; }
-    BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(s.c_str()), (UINT)s.size());
+    BSTR b = tt_alloc_bstr(s);
     if (!b) return E_OUTOFMEMORY;
     out->vt = VT_BSTR;
     out->bstrVal = b;
@@ -1609,29 +1595,18 @@ static std::u16string decode_html_entities(const std::u16string &in)
     return out;
 }
 
-static std::u16string escape_html_text(const std::u16string &in)
+static bool append_u16_try(std::u16string &out, const char16_t *s, size_t n) noexcept
 {
-    std::u16string out;
-    out.reserve(in.size());
-    for (char16_t c : in) {
-        if (c == u'&') out += u"&amp;";
-        else if (c == u'<') out += u"&lt;";
-        else if (c == u'>') out += u"&gt;";
-        else out.push_back(c);
-    }
-    return out;
+    if (!n) return true;
+    size_t need = 0;
+    if (__builtin_add_overflow(out.size(), n, &need) || !tt::try_str_reserve(out, need)) return false;
+    out.append(s, n);
+    return true;
 }
 
-static std::u16string escape_html_attr(const std::u16string &in)
+static bool append_u16_try(std::u16string &out, const std::u16string &s) noexcept
 {
-    std::u16string out;
-    out.reserve(in.size());
-    for (char16_t c : in) {
-        if (c == u'&') out += u"&amp;";
-        else if (c == u'"') out += u"&quot;";
-        else out.push_back(c);
-    }
-    return out;
+    return append_u16_try(out, s.data(), s.size());
 }
 
 /* ================================================================== Forward Decls & Tree */
@@ -1826,8 +1801,8 @@ static DomNode *create_node_locked(const std::shared_ptr<DomTree> &tree, DomNode
 static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, DomNode *parent,
                                           const std::u16string &html, bool full_document,
                                           std::vector<DomNode *> *deferred_drop = nullptr);
-static std::u16string serialize_children_locked(DomNode *node, bool standards_mode);
-static std::u16string serialize_node_locked(DomNode *node, bool standards_mode);
+static bool serialize_children_locked(DomNode *node, bool standards_mode, std::u16string &out);
+static bool serialize_node_locked(DomNode *node, bool standards_mode, std::u16string &out);
 static std::u16string collect_text_locked(DomNode *node);
 static HRESULT create_children_collection(const std::shared_ptr<DomTree> &tree, DomNode *parent, void **ppv);
 static HRESULT query_selector_on_scope(const std::shared_ptr<DomTree> &tree, DomNode *scope,
@@ -4472,7 +4447,7 @@ public:
                 tt_VariantInit(&empty);
                 if (!tt_probe_poke_copy(out, &empty, sizeof(empty))) return E_POINTER;
             }
-            BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(v.c_str()), (UINT)v.size());
+            BSTR b = tt_alloc_bstr(v);
             if (!b) return E_OUTOFMEMORY;
             VARIANT out_v{};
             tt_VariantInit(&out_v);
@@ -4638,8 +4613,10 @@ public:
             _tlk.unlock();
             return mshtml_alloc_bstr(s, p);
         }
-        std::u16string s = serialize_children_locked(this, _tlk->standards_mode_);
+        std::u16string s;
+        bool ok = serialize_children_locked(this, _tlk->standards_mode_, s);
         _tlk.unlock();
+        if (!ok) return E_OUTOFMEMORY;
         return mshtml_alloc_bstr_opt(s, !s.empty(), p);
     }
     HRESULT elem_put_inner_text(BSTR v)
@@ -4717,16 +4694,19 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
         *p = nullptr;
         DomTreeLock _tlk(this);
-        std::u16string s = serialize_node_locked(this, _tlk->standards_mode_);
+        std::u16string s;
+        bool ok = serialize_node_locked(this, _tlk->standards_mode_, s);
         _tlk.unlock();
+        if (!ok) return E_OUTOFMEMORY;
         return mshtml_alloc_bstr(s, p);
     }
     HRESULT elem_put_outer_text(BSTR v)
     {
         std::u16string s;
         if (!read_bstr_d(v, s)) return E_INVALIDARG;
-        BSTR esc = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(escape_html_text(s).c_str()),
-                                        (UINT)escape_html_text(s).size());
+        std::u16string esc_s;
+        if (!tt_xml_escape_append_u16(esc_s, s, TT_XML_ESC_TEXT)) return E_OUTOFMEMORY;
+        BSTR esc = tt_alloc_bstr(esc_s);
         if (!esc) return E_OUTOFMEMORY;
         HRESULT hr = elem_put_outer_html(esc);
         tt_SysFreeString(esc);
@@ -6263,11 +6243,12 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             if (!mshtml_snapshot_dispparams(dp, 2, &sdp, args)) return E_INVALIDARG;
             std::u16string nm;
             if (!variant_to_u16(args[sdp.cArgs - 1], nm)) return E_INVALIDARG;
-            BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
-            tt::UnwindUndo bnm_u(bnm, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
+            BSTR bnm = tt_alloc_bstr(nm);
+            if (!bnm) return E_OUTOFMEMORY;
+            tt::UnwindUndo bnm_u(bnm, [](void *p) { if (p && !tt_unwind_ending) tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = elem_.setAttribute(bnm, args[sdp.cArgs - 2], 0);
             bnm_u.end();
-            if (bnm) tt_SysFreeString(bnm);
+            tt_SysFreeString(bnm);
             return hr;
         }
         if (id == -2147417610 /* getAttribute */) {
@@ -6275,11 +6256,12 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             if (!mshtml_snapshot_dispparams(dp, 1, &sdp, args)) return E_INVALIDARG;
             std::u16string nm;
             if (!variant_to_u16(args[sdp.cArgs - 1], nm)) return E_INVALIDARG;
-            BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
-            tt::UnwindUndo bnm_u(bnm, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
+            BSTR bnm = tt_alloc_bstr(nm);
+            if (!bnm) return E_OUTOFMEMORY;
+            tt::UnwindUndo bnm_u(bnm, [](void *p) { if (p && !tt_unwind_ending) tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = elem_.getAttribute(bnm, 0, res);
             bnm_u.end();
-            if (bnm) tt_SysFreeString(bnm);
+            tt_SysFreeString(bnm);
             return hr;
         }
         if (id == -2147417609 /* removeAttribute */) {
@@ -6287,12 +6269,13 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             if (!mshtml_snapshot_dispparams(dp, 1, &sdp, args)) return E_INVALIDARG;
             std::u16string nm;
             if (!variant_to_u16(args[sdp.cArgs - 1], nm)) return E_INVALIDARG;
-            BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
-            tt::UnwindUndo bnm_u(bnm, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
+            BSTR bnm = tt_alloc_bstr(nm);
+            if (!bnm) return E_OUTOFMEMORY;
+            tt::UnwindUndo bnm_u(bnm, [](void *p) { if (p && !tt_unwind_ending) tt_SysFreeString(static_cast<BSTR>(p)); });
             VARIANT_BOOL ok_vb = VARIANT_FALSE;
             HRESULT hr = elem_.removeAttribute(bnm, 0, &ok_vb);
             bnm_u.end();
-            if (bnm) tt_SysFreeString(bnm);
+            tt_SysFreeString(bnm);
             if (ok_vb != VARIANT_FALSE) {
                 std::shared_ptr<VariantBox> dropped;
                 DomTreeLock _tlk(this);
@@ -6331,10 +6314,11 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             if (!mshtml_snapshot_dispparams(dp, 1, &sdp, args)) return E_INVALIDARG;
             std::u16string nm;
             if (!variant_to_u16(args[0], nm)) return E_INVALIDARG;
-            BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
+            BSTR bnm = tt_alloc_bstr(nm);
+            if (!bnm) return E_OUTOFMEMORY;
             IHTMLDOMAttribute_d *a = nullptr;
             HRESULT hr = get_attr_node(bnm, &a);
-            if (bnm) tt_SysFreeString(bnm);
+            tt_SysFreeString(bnm);
             if (hr >= 0 && res) {
                 if (a) { res->vt = VT_DISPATCH; res->pdispVal = a; }
                 else res->vt = VT_NULL;
@@ -6351,12 +6335,13 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             VARIANT vf;
             if (!dom_unwrap_byref(args[sdp.cArgs - 2], &vf)) return E_INVALIDARG;
             IDispatch *fn = (vf.vt == VT_DISPATCH) ? vf.pdispVal : nullptr;
-            BSTR bev = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
-            tt::UnwindUndo bev_u(bev, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
+            BSTR bev = tt_alloc_bstr(ev);
+            if (!bev) return E_OUTOFMEMORY;
+            tt::UnwindUndo bev_u(bev, [](void *p) { if (p && !tt_unwind_ending) tt_SysFreeString(static_cast<BSTR>(p)); });
             VARIANT_BOOL ok = VARIANT_FALSE;
             HRESULT hr = elem2_.attachEvent(bev, fn, &ok);
             bev_u.end();
-            if (bev) tt_SysFreeString(bev);
+            tt_SysFreeString(bev);
             if (hr >= 0 && res) {
                 VARIANT out_v{}; tt_VariantInit(&out_v); out_v.vt = VT_BOOL; out_v.boolVal = ok;
                 if (!tt_probe_poke_copy(res, &out_v, sizeof(out_v))) return E_POINTER;
@@ -6371,11 +6356,12 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             VARIANT vf;
             if (!dom_unwrap_byref(args[sdp.cArgs - 2], &vf)) return E_INVALIDARG;
             IDispatch *fn = (vf.vt == VT_DISPATCH) ? vf.pdispVal : nullptr;
-            BSTR bev = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
-            tt::UnwindUndo bev_u(bev, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
+            BSTR bev = tt_alloc_bstr(ev);
+            if (!bev) return E_OUTOFMEMORY;
+            tt::UnwindUndo bev_u(bev, [](void *p) { if (p && !tt_unwind_ending) tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = elem2_.detachEvent(bev, fn);
             bev_u.end();
-            if (bev) tt_SysFreeString(bev);
+            tt_SysFreeString(bev);
             return hr;
         }
         if (id == 52 /* fireEvent */) {
@@ -6384,12 +6370,13 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             std::u16string ev;
             if (!variant_to_u16(args[sdp.cArgs - 1], ev)) return E_INVALIDARG;
             VARIANT *ev_obj = (sdp.cArgs >= 2) ? &args[sdp.cArgs - 2] : nullptr;
-            BSTR bev = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
-            tt::UnwindUndo bev_u(bev, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
+            BSTR bev = tt_alloc_bstr(ev);
+            if (!bev) return E_OUTOFMEMORY;
+            tt::UnwindUndo bev_u(bev, [](void *p) { if (p && !tt_unwind_ending) tt_SysFreeString(static_cast<BSTR>(p)); });
             VARIANT_BOOL ok = VARIANT_FALSE;
             HRESULT hr = elem3_.fireEvent(bev, ev_obj, &ok);
             bev_u.end();
-            if (bev) tt_SysFreeString(bev);
+            tt_SysFreeString(bev);
             if (hr >= 0 && res) {
                 VARIANT out_v{}; tt_VariantInit(&out_v); out_v.vt = VT_BOOL; out_v.boolVal = ok;
                 if (!tt_probe_poke_copy(res, &out_v, sizeof(out_v))) return E_POINTER;
@@ -6412,12 +6399,13 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                     (vc.vt == VT_I4 && vc.lVal != 0) || (vc.vt == VT_I2 && vc.iVal != 0))
                     cap = VARIANT_TRUE;
             }
-            BSTR bev = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
-            tt::UnwindUndo bev_u(bev, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
+            BSTR bev = tt_alloc_bstr(ev);
+            if (!bev) return E_OUTOFMEMORY;
+            tt::UnwindUndo bev_u(bev, [](void *p) { if (p && !tt_unwind_ending) tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = (id == 53) ? event_target_.addEventListener(bev, fn, cap)
                                     : event_target_.removeEventListener(bev, fn, cap);
             bev_u.end();
-            if (bev) tt_SysFreeString(bev);
+            tt_SysFreeString(bev);
             return hr;
         }
         if (id == 55 /* dispatchEvent */) {
@@ -6467,10 +6455,11 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             if (!mshtml_snapshot_dispparams(dp, 1, &sdp, args)) return E_INVALIDARG;
             std::u16string tag;
             if (!variant_to_u16(args[sdp.cArgs - 1], tag)) return E_INVALIDARG;
-            BSTR bt = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(tag.c_str()), (UINT)tag.size());
+            BSTR bt = tt_alloc_bstr(tag);
+            if (!bt) return E_OUTOFMEMORY;
             IHTMLElementCollection_d *coll = nullptr;
             HRESULT hr = elem2_.getElementsByTagName(bt, &coll);
-            if (bt) tt_SysFreeString(bt);
+            tt_SysFreeString(bt);
             if (hr >= 0 && res) {
                 if (coll) { res->vt = VT_DISPATCH; res->pdispVal = coll; }
                 else res->vt = VT_NULL;
@@ -6664,9 +6653,9 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
         std::u16string s;
         if (id >= 1 && id <= 40) {
             if (!variant_to_u16(dp->rgvarg[0], s)) return kDispEType;
-            BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(s.c_str()), (UINT)s.size());
+            BSTR b = tt_alloc_bstr(s);
             if (!b) return E_OUTOFMEMORY;
-            tt::UnwindUndo b_u(b, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
+            tt::UnwindUndo b_u(b, [](void *p) { if (p && !tt_unwind_ending) tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = kDispEMember;
             switch (id) {
             case 1:  hr = elem_.put_innerHTML(b); break;
@@ -8135,10 +8124,11 @@ public:
             if (slot < disp_names_.size()) nm = disp_names_[slot];
             _tlk.unlock();
             if (nm.empty()) return kDispEMember;
-            BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
+            BSTR bnm = tt_alloc_bstr(nm);
+            if (!bnm) return E_OUTOFMEMORY;
             IHTMLDOMAttribute_d *a = nullptr;
             HRESULT hr = owner_->get_attr_node(bnm, &a);
-            if (bnm) tt_SysFreeString(bnm);
+            tt_SysFreeString(bnm);
             if (hr >= 0 && res) {
                 if (a) { res->vt = VT_DISPATCH; res->pdispVal = a; }
                 else res->vt = VT_NULL;
@@ -8280,10 +8270,11 @@ public:
         }
         std::u16string nm;
         if (variant_to_u16(v, nm)) {
-            BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
+            BSTR bnm = tt_alloc_bstr(nm);
+            if (!bnm) return E_OUTOFMEMORY;
             IHTMLDOMAttribute_d *a = nullptr;
             HRESULT hr = owner_->get_attr_node(bnm, &a);
-            if (bnm) tt_SysFreeString(bnm);
+            tt_SysFreeString(bnm);
             if (hr >= 0 && a) {
                 if (!dom_poke(pdisp, static_cast<IDispatch *>(a))) { a->Release(); return E_POINTER; }
                 return S_OK;
@@ -8529,7 +8520,7 @@ public:
         if (id == 0 && (f & 2 /* DISPATCH_PROPERTYGET */)) {
             if (!res || !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
             tt_VariantInit(res);
-            BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u"[object]"), 8);
+            BSTR b = tt_alloc_bstr(u"[object]");
             if (!b) return E_OUTOFMEMORY;
             res->vt = VT_BSTR;
             res->bstrVal = b;
@@ -8632,7 +8623,7 @@ public:
         if (id == 0 && (f & 2 /* DISPATCH_PROPERTYGET */)) {
             if (!res || !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
             tt_VariantInit(res);
-            BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u"[object]"), 8);
+            BSTR b = tt_alloc_bstr(u"[object]");
             if (!b) return E_OUTOFMEMORY;
             res->vt = VT_BSTR;
             res->bstrVal = b;
@@ -9288,12 +9279,14 @@ public:
     {
         Snap sn = snapshot_self();
         std::u16string s;
+        bool ok = true;
         if (sn.sc) {
             DomTreeLock _tlk(sn.sc);
-            s = serialize_children_locked(sn.sc, _tlk ? _tlk->standards_mode_ : false);
+            ok = serialize_children_locked(sn.sc, _tlk ? _tlk->standards_mode_ : false, s);
             _tlk.unlock();
             sn.sc->Release();
         }
+        if (!ok) return E_OUTOFMEMORY;
         return mshtml_alloc_bstr(s, p);
     }
     HRESULT WINAPI put_text(BSTR v) override
@@ -10056,7 +10049,7 @@ static HRESULT set_elem_href_part(DomNode *n, HrefPart part, BSTR v)
         break;
     }
     std::u16string rebuilt = rebuild_elem_href(u);
-    BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(rebuilt.c_str()), (UINT)rebuilt.size());
+    BSTR b = tt_alloc_bstr(rebuilt);
     if (!b) return E_OUTOFMEMORY;
     HRESULT hr = n->set_attr_bstr(u"href", b);
     tt_SysFreeString(b);
@@ -12376,12 +12369,12 @@ static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, 
     }
 }
 
-static std::u16string serialize_node_locked(DomNode *node, bool standards_mode)
+static bool serialize_node_locked(DomNode *node, bool standards_mode, std::u16string &out)
 {
-    if (!node) return {};
-    std::u16string out;
+    if (!node) return true;
     struct Frame { DomNode *n; bool closing; size_t depth; };
     std::vector<Frame> stack;
+    if (!tt::try_vec_grow(stack, 1u)) return false;
     stack.push_back({ node, false, 0 });
     while (!stack.empty()) {
         Frame f = stack.back(); stack.pop_back();
@@ -12389,41 +12382,59 @@ static std::u16string serialize_node_locked(DomNode *node, bool standards_mode)
         if (f.depth > kMaxDomDepth) continue;
         if (cur->type_ == DOM_NODE_TEXT) {
             bool raw = (cur->parent_ && is_raw_text_tag_upper(cur->parent_->name_));
-            out += raw ? cur->data_ : escape_html_text(cur->data_);
+            if (raw ? !append_u16_try(out, cur->data_)
+                    : !tt_xml_escape_append_u16(out, cur->data_, TT_XML_ESC_TEXT))
+                return false;
         } else if (cur->type_ == DOM_NODE_COMMENT) {
-            out += u"<!--" + cur->data_ + u"-->";
+            if (!append_u16_try(out, u"<!--", 4) || !append_u16_try(out, cur->data_) || !append_u16_try(out, u"-->", 3))
+                return false;
         } else if (cur->type_ == DOM_NODE_DOCUMENT_TYPE) {
-            out += u"<!DOCTYPE " + cur->name_ + u">";
+            if (!append_u16_try(out, u"<!DOCTYPE ", 10) || !append_u16_try(out, cur->name_) || !append_u16_try(out, u">", 1))
+                return false;
         } else if (cur->type_ == DOM_NODE_ELEMENT) {
             std::u16string tag = standards_mode ? to_lower_u16(cur->name_) : cur->name_;
             if (f.closing) {
-                out += u"</" + tag + u">";
+                if (!append_u16_try(out, u"</", 2) || !append_u16_try(out, tag) || !append_u16_try(out, u">", 1))
+                    return false;
             } else {
-                out += u"<" + tag;
+                if (!append_u16_try(out, u"<", 1) || !append_u16_try(out, tag)) return false;
                 for (DomAttr *a : cur->attrs_) {
-                    out += u" " + a->name_locked() + u"=\"" + escape_html_attr(a->value_locked()) + u"\"";
+                    if (!append_u16_try(out, u" ", 1) || !append_u16_try(out, a->name_locked()) ||
+                        !append_u16_try(out, u"=\"", 2) ||
+                        !tt_xml_escape_append_u16(out, a->value_locked(), TT_XML_ESC_QUOT | TT_XML_ESC_KEEP_LT | TT_XML_ESC_KEEP_GT) ||
+                        !append_u16_try(out, u"\"", 1))
+                        return false;
                 }
-                out += u">";
+                if (!append_u16_try(out, u">", 1)) return false;
                 if (!is_void_tag_upper(cur->name_)) {
+                    size_t need = 0;
+                    if (__builtin_add_overflow(stack.size(), cur->children_.size() + 1u, &need) ||
+                        !tt::try_vec_grow(stack, need))
+                        return false;
                     stack.push_back({ cur, true, f.depth });
                     for (size_t i = cur->children_.size(); i > 0; i--)
                         stack.push_back({ cur->children_[i - 1], false, f.depth + 1 });
                 }
             }
         } else if (cur->type_ == DOM_NODE_DOCUMENT || cur->type_ == DOM_NODE_DOCUMENT_FRAGMENT) {
+            size_t need = 0;
+            if (__builtin_add_overflow(stack.size(), cur->children_.size(), &need) ||
+                !tt::try_vec_grow(stack, need))
+                return false;
             for (size_t i = cur->children_.size(); i > 0; i--)
                 stack.push_back({ cur->children_[i - 1], false, f.depth + 1 });
         }
     }
-    return out;
+    return true;
 }
 
-static std::u16string serialize_children_locked(DomNode *node, bool standards_mode)
+static bool serialize_children_locked(DomNode *node, bool standards_mode, std::u16string &out)
 {
-    if (!node) return {};
-    std::u16string out;
-    for (DomNode *ch : node->children_) out += serialize_node_locked(ch, standards_mode);
-    return out;
+    if (!node) return true;
+    for (DomNode *ch : node->children_) {
+        if (!serialize_node_locked(ch, standards_mode, out)) return false;
+    }
+    return true;
 }
 
 static std::u16string collect_text_locked(DomNode *node)
@@ -12663,7 +12674,8 @@ std::u16string tt_mshtml_dom_serialize_html(const std::shared_ptr<DomTree> &tree
 {
     if (!tree) return {};
     pthread_mutex_lock(&tree->mu_);
-    std::u16string s = serialize_node_locked(tree->root_, tree->standards_mode_);
+    std::u16string s;
+    if (!serialize_node_locked(tree->root_, tree->standards_mode_, s)) s.clear();
     pthread_mutex_unlock(&tree->mu_);
     return s;
 }
@@ -13613,8 +13625,10 @@ public:
                 if (!rebuilt.empty()) rebuilt.push_back(u'\n');
                 rebuilt += r.first + u" { " + r.second + u" }";
             }
-            BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(rebuilt.c_str()), (UINT)rebuilt.size());
-            if (b) { owner_->elem_put_inner_text(b); tt_SysFreeString(b); }
+            BSTR b = tt_alloc_bstr(rebuilt);
+            if (!b) return E_OUTOFMEMORY;
+            owner_->elem_put_inner_text(b);
+            tt_SysFreeString(b);
             if (plNewIndex) *plNewIndex = (LONG)ins;
         }
         return S_OK;
@@ -13652,8 +13666,10 @@ public:
             if (!rebuilt.empty()) rebuilt.push_back(u'\n');
             rebuilt += r.first + u" { " + r.second + u" }";
         }
-        BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(rebuilt.c_str()), (UINT)rebuilt.size());
-        if (b) { owner_->elem_put_inner_text(b); tt_SysFreeString(b); }
+        BSTR b = tt_alloc_bstr(rebuilt);
+        if (!b) return E_OUTOFMEMORY;
+        owner_->elem_put_inner_text(b);
+        tt_SysFreeString(b);
         return S_OK;
     }
     HRESULT WINAPI put_media(BSTR v) override { return owner_ ? owner_->set_attr_bstr(u"media", v) : S_OK; }

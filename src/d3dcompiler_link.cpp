@@ -7,6 +7,7 @@
  *   - D3DReflectLibrary (ID3D11LibraryReflection, ID3D11FunctionReflection, ID3D11FunctionParameterReflection).
  */
 #include "d3dcompiler_int.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/endian.h"
@@ -510,20 +511,6 @@ static void asm_close_inc(ID3DInclude_ *h, const void *d, bool guest)
     }
 }
 
-/* Heap-boxed per-frame state guarded by UnwindUndo so guest ID3DInclude SEH unwinds never leak. */
-template <class T> struct AsmUnwindBox {
-    T *p = nullptr;
-    tt::UnwindUndo u;
-    static void drop(void *x) { delete static_cast<T *>(x); }
-    __attribute__((always_inline)) AsmUnwindBox() : p(new (std::nothrow) T()), u(p, drop, false) {}
-    __attribute__((always_inline)) ~AsmUnwindBox() { auto *old = p; p = nullptr; u.end(); delete old; }
-    T *operator->() const { return p; }
-    T &operator*() const { return *p; }
-    explicit operator bool() const { return p != nullptr; }
-    AsmUnwindBox(const AsmUnwindBox &) = delete;
-    AsmUnwindBox &operator=(const AsmUnwindBox &) = delete;
-};
-
 bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                          std::unordered_map<std::string, std::string> &macros, ID3DInclude_ *inc, bool is_guest_inc,
                          tt::TryBuf &out, std::string &errors, bool nested)
@@ -537,7 +524,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
         std::vector<CondFrame> conds;
         std::string line, dir, inc_name;
     };
-    AsmUnwindBox<FrameState> fb;
+    tt::Box<FrameState> fb;
     if (!fb) { errors += "error: out of memory\n"; return false; }
 
     char fixed[256];
@@ -802,7 +789,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
 bool preprocess_asm(const char *src, size_t len, const char *filename, const SHADER_MACRO *defs, ID3DInclude_ *inc,
                     bool is_guest_inc, tt::TryBuf &out, std::string &errors)
 {
-    AsmUnwindBox<std::unordered_map<std::string, std::string>> macros;
+    tt::Box<std::unordered_map<std::string, std::string>> macros;
     if (!macros) { errors += "error: out of memory\n"; return false; }
     if (defs) {
         for (size_t i = 0; ; i++) {
@@ -4240,7 +4227,7 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
         tt::TryBuf pp;
         std::string pp_err;
     };
-    AsmUnwindBox<AsmCtx> ctx;
+    tt::Box<AsmCtx> ctx;
     if (!ctx) return E_OUTOFMEMORY;
     if (filename && !read_guest_cstr_buf(filename, ctx->fname))
         return D3DXERR_INVALIDDATA_;

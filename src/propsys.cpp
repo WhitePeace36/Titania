@@ -7313,7 +7313,7 @@ static WINAPI HRESULT tt_PSPropertyBag_WriteStr(IPropertyBag_ps *bag, const WCHA
     if (val) {
         size_t len = 0;
         if (!tt_peek_len(val, &len)) return E_INVALIDARG;
-        if (len > (size_t)UINT_MAX) return E_OUTOFMEMORY;
+        if (len > 0x7FFFFFFFu) return E_OUTOFMEMORY;
         b = tt_SysAllocStringLen(val, (UINT)len);
         if (!b) return E_OUTOFMEMORY;
     }

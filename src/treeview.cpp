@@ -1257,17 +1257,6 @@ void paint(treeview *t, HDC dc)
 
 /* ------------------------------------------------------------------ label editing */
 
-template <class T> struct BoxObj {
-    T *v;
-    tt::UnwindUndo u;
-    __attribute__((always_inline)) BoxObj(T &&init) : v(new (std::nothrow) T(std::move(init))),
-        u(v, [](void *p) { delete static_cast<T *>(p); }) {}
-    __attribute__((always_inline)) void reset() { u.end(); delete v; v = nullptr; }
-    __attribute__((always_inline)) ~BoxObj() { reset(); }
-    BoxObj(const BoxObj &) = delete;
-    BoxObj &operator=(const BoxObj &) = delete;
-};
-
 /* TVN_BEGINLABELEDIT may refuse; TVN_ENDLABELEDIT gets the new text (NULL when cancelled) and a
  * non-zero answer keeps it */
 void end_edit(treeview *t, bool cancel)
@@ -1312,8 +1301,10 @@ HWND edit_label(treeview *t, node *n)
     if (t->dead || !n || !item_of(t, n)) return nullptr;
     ensure_visible(t, n);
     if (t->dead || !item_of(t, n)) return nullptr;
-    BoxObj<std::u16string> sb(text_of(t, n));
-    if (t->dead || !item_of(t, n) || !sb.v) return nullptr;
+    tt::Box<std::u16string> sb;
+    if (!sb) return nullptr;
+    *sb = text_of(t, n);
+    if (t->dead || !item_of(t, n)) return nullptr;
     int row = row_of(t, n);
     if (row < 0) return nullptr;
     RECT r = text_rect(t, n, row);
@@ -1326,7 +1317,7 @@ HWND edit_label(treeview *t, node *n)
     int lh = font_height(t->hwnd, t->font) + 4;
     if (r.bottom - r.top < lh) r.bottom = r.top + lh;
     DWORD est = 0x40000000 /* WS_CHILD */ | 0x00800000 /* WS_BORDER */ | 0x80 /* ES_AUTOHSCROLL */;
-    HWND ed = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)sb.v->c_str(), est, r.left, r.top, r.right - r.left, r.bottom - r.top, t->hwnd, nullptr, nullptr, nullptr);
+    HWND ed = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)sb->c_str(), est, r.left, r.top, r.right - r.left, r.bottom - r.top, t->hwnd, nullptr, nullptr, nullptr);
     if (!ed) return nullptr;
     auto abort_unowned = [&]() -> HWND {
         if (win_alive(ed)) label_edit_finish(ed);
@@ -1355,11 +1346,11 @@ HWND edit_label(treeview *t, node *n)
     };
     struct BeginEditBuf { NMTVDISPINFO_ di; WCHAR wbuf[260]; char abuf[260]; };
     tt::GuestScratch<BeginEditBuf> gb;
-    if (!gb) { sb.reset(); return cancel_edit(); }
+    if (!gb) return cancel_edit();
     tt::UnwindUndo gb_u(gb.heap ? (void *)gb.get() : nullptr, tt_heap_free);
     gb->di.item.mask = TVIF_HANDLE | TVIF_STATE | TVIF_PARAM | TVIF_TEXT; gb->di.item.hItem = n; gb->di.item.state = n->state; gb->di.item.lParam = n->lparam;
-    tv_text_out(*sb.v, t->unicode_notify ? (void *)gb->wbuf : (void *)gb->abuf, 260, !t->unicode_notify);
-    sb.reset();
+    tv_text_out(*sb, t->unicode_notify ? (void *)gb->wbuf : (void *)gb->abuf, 260, !t->unicode_notify);
+    sb->clear();
     gb->di.item.pszText = t->unicode_notify ? (void *)gb->wbuf : (void *)gb->abuf; gb->di.item.cchTextMax = 260;
     if (tv_notify(t, &gb->di, (int)code(t, TVN_BEGINLABELEDIT))) return cancel_edit();
     if (!keep_edit() || !item_of(t, n)) return cancel_edit();

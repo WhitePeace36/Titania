@@ -20,6 +20,7 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/host_io.h"
 #include "util/io_threads.h"
 #include "util/peek_len.h"
 #include "util/call_refs.h"
@@ -328,14 +329,12 @@ class PipeTextStreamObj final : public tt::Com<PipeTextStreamObj, ITextStream_sr
         if (eof_ || closed_ || !pipe_) return false;
         rbuf_.clear();
         rpos_ = 0;
-        auto rf = api_web<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
-        if (!rf) { eof_ = true; return false; }
         HANDLE h = pipe_;
         io_.enter();
         pthread_mutex_unlock(&lock_);
         char tmp[2048];
         DWORD got = 0;
-        BOOL ok = rf(h, tmp, sizeof tmp, &got, nullptr);
+        BOOL ok = tt_file_read_host(h, tmp, sizeof tmp, &got, nullptr);
         pthread_mutex_lock(&lock_);
         io_.leave(tt_current()->tid);
         if (closed_ && io_.idle()) pthread_cond_broadcast(&io_cond_);
@@ -373,8 +372,6 @@ class PipeTextStreamObj final : public tt::Com<PipeTextStreamObj, ITextStream_sr
         if (closed_ || !pipe_) return E_FAIL_;
         if (mode_ == 1 /* ForReading */) return CTL_E_BADFILEMODE_;
         if (len == 0) return S_OK;
-        auto wf = api_web<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
-        if (!wf) return E_FAIL_;
         HANDLE h = pipe_;
         io_.enter();
         pthread_mutex_unlock(&lock_);
@@ -383,7 +380,7 @@ class PipeTextStreamObj final : public tt::Com<PipeTextStreamObj, ITextStream_sr
         while (off < len) {
             DWORD chunk = (len - off > 0x100000) ? 0x100000 : (DWORD)(len - off);
             DWORD wr = 0;
-            if (!wf(h, data + off, chunk, &wr, nullptr) || wr == 0) {
+            if (!tt_file_write_host(h, data + off, chunk, &wr, nullptr) || wr == 0) {
                 ok = false;
                 break;
             }
@@ -403,11 +400,11 @@ class PipeTextStreamObj final : public tt::Com<PipeTextStreamObj, ITextStream_sr
     static BSTR bytes_to_bstr(const char *data, size_t len)
     {
         if (!len) return tt_SysAllocStringLen(nullptr, 0);
-        if (len > (size_t)INT_MAX) return nullptr;
+        if (len > 0x7FFFFFFFu) return nullptr;
         auto mb2wc = api_web<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
         if (mb2wc) {
             int need = mb2wc(0, 0, data, (int)len, nullptr, 0);
-            if (need > 0) {
+            if (need > 0 && (size_t)need <= 0x7FFFFFFFu) {
                 BSTR b = tt_SysAllocStringLen(nullptr, (UINT)need);
                 if (!b) return nullptr;
                 if (mb2wc(0, 0, data, (int)len, b, need) > 0) return b;

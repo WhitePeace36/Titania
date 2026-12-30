@@ -5147,7 +5147,7 @@ HRESULT RE_THISCALL ts_TxGetText(re_ITextServices *iface, WCHAR **pbstrText)
     text_services *s = ts_from_ts(iface);
     /* Win11 26100: multiline ITextServices::TxGetText includes the final EOP '\r' (0x000D); single-line omits it. */
     std::u16string t = range_text(&s->editor, 0, len(&s->editor) + 1, false, true);
-    WCHAR *b = tt_SysAllocStringLen((const WCHAR *)t.data(), (UINT)t.size());
+    WCHAR *b = tt_alloc_bstr(t);
     if (!b) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
     if (!re_poke(pbstrText, b)) { tt_SysFreeString(b); return (HRESULT)0x80004003; }
     return 0;
@@ -5467,11 +5467,6 @@ const re_ITextServicesVtbl ts_vtbl = {
 static constexpr HRESULT E_CO_RELEASED = (HRESULT)0x800401FF; /* CO_E_RELEASED */
 static constexpr HRESULT E_ACCESS_DENIED_ = (HRESULT)0x80070005;
 static constexpr HRESULT E_DISP_UNKNOWNNAME = (HRESULT)0x80020006;
-
-static WCHAR *re_alloc_bstr(const char16_t *p, size_t n)
-{
-    return tt_SysAllocStringLen((const WCHAR *)p, (UINT)n);
-}
 
 static void re_tom_reg(re *e, void *child) { if (e && child) e->tom_children.push_back(child); }
 static void re_tom_unreg(re *e, void *child)
@@ -5818,6 +5813,7 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
         if (a) {
             const char16_t *nm = iface_name();
             size_t len = 0; while (nm[len]) ++len;
+            if (len > 0x7FFFFFFFu) return E_OUTOFMEMORY;
             WCHAR *bs = tt_SysAllocStringLen((const WCHAR *)nm, (UINT)len);
             if (!bs) return E_OUTOFMEMORY;
             if (!tt_probe_poke_copy(a, &bs, sizeof(bs))) { tt_SysFreeString(bs); return E_POINTER; }
@@ -6329,7 +6325,7 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         CF snap; uint32_t dmask = ~0u;
         snapshot_live(snap, dmask);
         std::u16string nm = (dmask & TF_NAME) ? interned(snap.face) : std::u16string();
-        WCHAR *bs = re_alloc_bstr(nm.data(), nm.size());
+        WCHAR *bs = tt_alloc_bstr(nm);
         if (!bs) return E_OUTOFMEMORY;
         if (!re_poke(v, bs)) { tt_SysFreeString(bs); return E_INVALIDARG; }
         return S_OK;
@@ -6842,7 +6838,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         std::u16string s;
         if (lo < n) s.append(ed->d.text, (size_t)lo, (size_t)(std::min<LONG>(hi, n) - lo));
         if (hi > n && (ed->text_mode & TM_RICHTEXT)) s.push_back(u'\r');
-        WCHAR *bs = re_alloc_bstr(s.data(), s.size());
+        WCHAR *bs = tt_alloc_bstr(s);
         if (!bs) return E_OUTOFMEMORY;
         if (!re_poke(bstr, bs)) { tt_SysFreeString(bs); return E_INVALIDARG; }
         return S_OK;
@@ -8244,7 +8240,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         if (face.empty()) face = u"System";
         WCHAR *bs = nullptr;
         if (b) {
-            bs = tt_SysAllocStringLen((const WCHAR *)face.data(), (UINT)face.size());
+            bs = tt_alloc_bstr(face);
             if (!bs) return E_OUTOFMEMORY;
             if (!re_poke(b, bs)) { tt_SysFreeString(bs); return E_INVALIDARG; }
         }

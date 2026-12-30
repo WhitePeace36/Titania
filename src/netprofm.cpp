@@ -393,20 +393,7 @@ typedef Enum<IEnumNetworks, INetwork, Network> NetEnum;
 
 enum { EV_LIST, EV_NETWORK, EV_CONNECTION, EV_COST, EV_KINDS };
 const GUID *const event_iids[EV_KINDS] = { &IID_INetworkListManagerEvents, &IID_INetworkEvents, &IID_INetworkConnectionEvents, &IID_INetworkCostManagerEvents };
-struct SinkBox {
-    LONG refs = 1;
-    IUnknown *p;
-    explicit SinkBox(IUnknown *u) : p(u) {}
-    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
-    void unpin()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            IUnknown *u = p;
-            delete this;
-            tt::com_release_safe(u);
-        }
-    }
-};
+using SinkBox = tt::ComBoxNode<IUnknown>;
 struct sink { int kind; SinkBox *box; DWORD cookie; int32_t apt; };   /* apt: the subscriber's (tt_com_apartment) */
 pthread_mutex_t ev_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<sink> sinks;
@@ -436,10 +423,11 @@ void unadvise_ended(DWORD cookie)   /* a sink whose apartment ended without Unad
 }
 void deliver_undo(void *arg)
 {
+    if (!arg || tt_unwind_ending) return;
     delivery *d = static_cast<delivery *>(arg);
     SinkBox *box = d->box;
     delete d;
-    box->unpin();
+    if (box) box->unpin();
 }
 void deliver(void *arg)
 {
@@ -452,7 +440,7 @@ void deliver(void *arg)
     for (const event &e : d->ev) {
         if (!live) break;
         if (!registered(d->cookie)) break;
-        IUnknown *sink_p = d->box->p;
+        IUnknown *sink_p = d->box->ptr;
         switch (e.what) {
         case 0:
             if (tt_probe_com_slots(sink_p, { 3 })) {
@@ -574,12 +562,33 @@ public:
  * and every guest AddRef/Release is probed and wrapped in tt::AppCall. */
 struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
     struct Entry { SinkBox *box; DWORD cookie; };
+    LONG own_refs_ = 1;
     std::vector<Entry> items;
     ULONG at = 0;
     ConnSnapEnum() = default;
-    ~ConnSnapEnum()
+    ~ConnSnapEnum() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        for (const Entry &e : items) e.box->unpin();
+        auto *e = static_cast<ConnSnapEnum *>(p);
+        if (!e || tt_unwind_ending) return;
+        if (!e->items.empty()) {
+            tt::UnwindUndo retry(e, destroy);
+            while (!e->items.empty()) {
+                SinkBox *box = e->items.back().box;
+                e->items.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (box) box->unpin();
+            }
+            retry.end();
+        }
+        delete e;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
     {
@@ -606,7 +615,7 @@ struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
             {
                 while (rel_idx < count) {
                     ULONG j = rel_idx++;
-                    tt::com_release_safe(self->items[base + j].box->p);
+                    tt::com_release_safe(self->items[base + j].box->ptr);
                 }
             }
             static void cleanup(void *p)
@@ -637,9 +646,9 @@ struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
         };
         for (ULONG k = 0; k < todo; k++) {
             const Entry &e = items[rb->base + k];
-            if (!tt::com_addref_safe(e.box->p)) return fail_rollback((HRESULT)0x8000FFFF /* E_UNEXPECTED */);
+            if (!tt::com_addref_safe(e.box->ptr)) return fail_rollback((HRESULT)0x8000FFFF /* E_UNEXPECTED */);
             rb->count++;
-            CONNECTDATA_ cd{ e.box->p, e.cookie };
+            CONNECTDATA_ cd{ e.box->ptr, e.cookie };
             if (!tt_poke_copy(out + k, &cd, sizeof(cd))) return fail_rollback(E_POINTER);
         }
         if (got && !tt_poke_copy(got, &rb->count, sizeof rb->count)) return fail_rollback(E_POINTER);
@@ -727,9 +736,9 @@ public:
         if (!tt_probe_com_slots(p, {})) return CONNECT_E_CANNOTCONNECT;
         int32_t apt = (int32_t)tt_com_apartment();
         if (apt > 0) orpc::prepare_apartment();   /* its thread receives the events through its message loop */
-        SinkBox *box = new (std::nothrow) SinkBox(p);
-        if (!box) return E_OUTOFMEMORY;
         refs.give(p);
+        tt::ComBoxPin<IUnknown> box_pin(SinkBox::adopt(p));
+        if (!box_pin) return E_OUTOFMEMORY;
         DWORD assigned = 0;
         bool start = false, oom = false;
         {
@@ -740,10 +749,10 @@ public:
                 start = !listening; listening = true;
                 if (start) last = tt_netlist_connected();   /* the state the sink knows: changes from here on */
                 assigned = next_cookie++;
-                sinks.push_back({ kind_, box, assigned, apt });
+                sinks.push_back({ kind_, box_pin.detach(), assigned, apt });
             }
         }
-        if (oom) { box->unpin(); return E_OUTOFMEMORY; }
+        if (oom) return E_OUTOFMEMORY;
         if (start) tt_iphlp_listen(on_change, nullptr);
         if (!tt_poke_copy(cookie, &assigned, sizeof assigned)) {
             unadvise_ended(assigned);

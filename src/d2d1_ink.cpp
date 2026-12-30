@@ -14,6 +14,7 @@
  */
 #include "d2d1_effect.h"
 #include "util/box_vec.h"
+#include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -171,9 +172,7 @@ struct Ink final : Com<Ink, ID2D1Ink> {
     HRESULT WINAPI StreamAsGeometry(ID2D1InkStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
         if (!sink || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
-        tt::UnwindUndo self_undo(static_cast<ID2D1Ink *>(this), [](void *p) { ((ID2D1Ink *)p)->Release(); });
-        AddRef();
-        struct SelfEnd { ID2D1Ink *self; tt::UnwindUndo &u; ~SelfEnd() { u.end(); self->Release(); } } self_end{ static_cast<ID2D1Ink *>(this), self_undo };
+        tt::SelfPin<ID2D1Ink> self_pin(this);
         Mat m = IDENTITY;
         if (xf) {
             if (!tt_mem_readable(xf, sizeof *xf)) return E_INVALIDARG;
@@ -518,11 +517,7 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
     /* Decodes off FLock (dropping FLock if caller already holds it) so guest WIC callbacks never deadlock FLock. */
     HRESULT ensure()
     {
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<ID2D1ImageSourceFromWic *>(this), [](void *p) {
-            if (p && !tt_unwind_ending) static_cast<ID2D1ImageSourceFromWic *>(p)->Release();
-        });
-        struct SelfEnd { ID2D1ImageSourceFromWic *self; tt::UnwindUndo &u; ~SelfEnd() { u.end(); self->Release(); } } self_end{ static_cast<ID2D1ImageSourceFromWic *>(this), self_undo };
+        tt::SelfPin<ID2D1ImageSourceFromWic> self_pin(this);
         {
             FLock l(dev->factory);
             if (cache) return S_OK;
