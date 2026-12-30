@@ -593,8 +593,10 @@ void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loade
     while (!__atomic_load_n(&game_named, __ATOMIC_ACQUIRE)) tt_futex_wait(&game_named, 0, NULL);
     tt_lazy_dir_plans_end();
 }
+extern int (*tt_unixlib_ntdll_prctl(void))(int, unsigned long, unsigned long, unsigned long, unsigned long);   /* unixlib.cpp */
 #ifdef __x86_64__
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
+extern long (*tt_unixlib_ntdll_arch_prctl(void))(int, unsigned long);                    /* unixlib.cpp */
 /* Replay full Proton-style main EXE mapping via ntdll.so on TID==PID before PRCTL #3 while GameThread is
  * parked on game_named: RW|ANON|FIXED_NOREPLACE SizeOfImage reserve -> RW|FIXED header + page-aligned
  * sections from real .exe fd -> restore unaligned sections & diff pages (relocs/IAT/TLS) -> mprotect. */
@@ -898,7 +900,6 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         bool gs_borrowed = false;
         std::string udir;
         sigset_t mask;
-        unsigned long saved_gs = 0;
         ULONG_PTR saved_tid = 0, saved_real_tid = 0;
         DWORD saved_gdi_tid = 0;
         extern void tt_ldr_eos_begin(void);     /* loader.cpp */
@@ -916,8 +917,9 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             sigfillset(&async);
             for (int s : { SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP }) sigdelset(&async, s);
             pthread_sigmask(SIG_BLOCK, &async, &mask);
-            if (syscall(SYS_arch_prctl, ARCH_GET_GS, &saved_gs) == 0 &&
-                syscall(SYS_arch_prctl, ARCH_SET_GS, game_main_teb) == 0) {
+            auto nt_arch = tt_unixlib_ntdll_arch_prctl();
+            if ((nt_arch ? nt_arch(ARCH_SET_GS, (unsigned long)game_main_teb)
+                         : syscall(SYS_arch_prctl, ARCH_SET_GS, game_main_teb)) == 0) {
                 gs_borrowed = true;
                 uint8_t *teb = (uint8_t *)game_main_teb;
                 DWORD orig_tid = tt_win_id((uint32_t)syscall(SYS_gettid));
@@ -936,7 +938,10 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             }
         }
 #endif
-        prctl(PR_SET_NAME, comm_name.c_str(), 0, 0, 0);   /* the kernel keeps 15 characters, as for Wine */
+        if (auto nt_prctl = tt_unixlib_ntdll_prctl())
+            nt_prctl(PR_SET_NAME, (unsigned long)comm_name.c_str(), 0, 0, 0);   /* the kernel keeps 15 characters, as for Wine */
+        else
+            prctl(PR_SET_NAME, comm_name.c_str(), 0, 0, 0);   /* the kernel keeps 15 characters, as for Wine */
 #ifdef __x86_64__
         if (tt_anticheat_eos_process()) {
             extern void tt_vm_release_eos_windows(void);   /* kernel32_vm.cpp */
@@ -946,11 +951,19 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         auto after_core_dll = [](const char *n, void *ctx) {
             if (!strcmp(n, "ntdll")) {
                 /* Match Proton's exact post-ntdll.dll sequence before kernel32.dll:
-                 * 1-page RW mmap(0x7FFE1000, 0x1000) via ntdll.so -> arch_prctl(ARCH_SET_GS, teb) -> SUD prctl. */
+                 * 1-page RW mmap(0x7FFE1000, 0x1000) via ntdll.so -> sigaction(SIGSYS) via ntdll.so ->
+                 * arch_prctl(ARCH_SET_GS, teb) via ntdll.so -> SUD prctl via ntdll.so. */
                 extern void tt_syscall_replay_eos_dispatcher_page(void);   /* syscall.cpp */
+                extern void tt_syscall_eos_register_sigsys(void);          /* syscall.cpp */
                 extern void tt_syscall_arm_eos_orig_thread(void);          /* syscall.cpp */
                 tt_syscall_replay_eos_dispatcher_page();
-                if (game_main_teb) syscall(SYS_arch_prctl, ARCH_SET_GS, game_main_teb);
+                tt_syscall_eos_register_sigsys();
+                if (game_main_teb) {
+                    if (auto nt_arch = tt_unixlib_ntdll_arch_prctl())
+                        nt_arch(ARCH_SET_GS, (unsigned long)game_main_teb);
+                    else
+                        syscall(SYS_arch_prctl, ARCH_SET_GS, game_main_teb);
+                }
                 tt_syscall_arm_eos_orig_thread();
                 return;
             }
@@ -966,7 +979,8 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR)) = saved_tid;
             *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR)) = saved_real_tid;
             *(DWORD *)(teb + 0x7F4) = saved_gdi_tid;
-            syscall(SYS_arch_prctl, ARCH_SET_GS, saved_gs);
+            /* Keep GS = game_main_teb on parked host-only TID==PID (Proton never zeroes GS on orig thread;
+             * bound_thread == NULL and tt_sud_sp == NULL keep TID==PID host-only). */
             pthread_sigmask(SIG_SETMASK, &mask, NULL);
         }
         extern void tt_builtin_log_core_file_back_paths(void);   /* loader.cpp */

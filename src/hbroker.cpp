@@ -48,6 +48,7 @@ extern NTSTATUS tt_handle_close_nt(HANDLE h);
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -99,6 +100,7 @@ bool tt_job_ask_serve(uint32_t id, uint32_t op, uint32_t arg, pid_t sender, int 
 constexpr uint32_t JOB_ASK = 0x80000010u;     /* HB_JOB, from here on: spawn.cpp JOB_FACTS, ...; m.access the argument, path both ways */
 constexpr uint32_t JOB_LIFELINE = 0x80000003u;   /* HB_JOB: the sender's job has us; fd is ours to keep (tt_hbroker_job_lifeline) */
 int tt_process_token_fd(void);   /* security_access.cpp */
+bool tt_anticheat_eos_process(void);   /* anticheat.cpp */
 void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed = nullptr);   /* process_thread.cpp */
 DWORD tt_queue_apc_by_id(DWORD tid, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);   /* ntdll_thread.cpp */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);                 /* loader.cpp */
@@ -1144,7 +1146,8 @@ bool listen_pidfd;   /* the listening socket passes pidfds (SO_PASSPIDFD; not on
 void *listener(void *arg)
 {
     int s = (int)(intptr_t)arg;
-    pthread_setname_np(pthread_self(), "tt-hbroker");
+    if (::tt_anticheat_eos_process() || getenv("EAC_LAUNCHERDIR")) syscall(SYS_prctl, PR_SET_NAME, "tt-hbroker", 0, 0, 0);
+    else pthread_setname_np(pthread_self(), "tt-hbroker");
     tt_runtime_exe_init();
     const int accept_delay = test_delay("TITANIA_TEST_HB_ACCEPT_DELAY");   /* between accept and the connector's check */
     int busy = test_delay("TITANIA_TEST_HB_BUSY");   /* before the first request is served, once */

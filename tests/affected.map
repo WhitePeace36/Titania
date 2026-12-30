@@ -24971,3 +24971,12 @@ src/gdi_text.cpp                       ^test_h53_p1_perf_iocp_tp_1440\b
 src/user32_msg.cpp                     ^test_h53_p1_perf_iocp_tp_1440\b
 src/user32_window.cpp                  ^test_h53_p1_perf_iocp_tp_1440\b
 tests/test_h53_p1_perf_iocp_tp_1440.c  ^test_h53_p1_perf_iocp_tp_1440\b
+src/ntdll_so.c                        ^(test_p0_bodycam_eac_p14_1440|test_p0_bodycam_eac_p13_1440|anticheat)\b
+src/unixlib.cpp                       ^(test_p0_bodycam_eac_p14_1440|test_p0_bodycam_eac_p13_1440|anticheat)\b
+src/anticheat.cpp                     ^(test_p0_bodycam_eac_p14_1440|test_p0_bodycam_eac_p13_1440|anticheat)\b
+src/hbroker.cpp                       ^test_p0_bodycam_eac_p14_1440\b
+src/kuser.cpp                         ^test_p0_bodycam_eac_p14_1440\b
+src/process.cpp                       ^test_p0_bodycam_eac_p14_1440\b
+src/syscall.cpp                       ^test_p0_bodycam_eac_p14_1440\b
+src/kernel32_vm.cpp                   ^test_p0_bodycam_eac_p14_1440\b
+tests/test_p0_bodycam_eac_p14_1440.c  ^test_p0_bodycam_eac_p14_1440\b

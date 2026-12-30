@@ -10223,6 +10223,217 @@ run "test_h52_p2_tail_flock_1440 (Bug Hunt 52 P2 tail + #3849 FLock fast path, I
 run "test_dshow_livelock_sib_1440 (DirectShow AudioRenderer write_ds small-buffer livelock + DirectSound small-buffer ring loops)" "TEST_DSHOW_LIVELOCK_SIB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_dshow_livelock_sib_1440.exe
 run "test_h53_p0_av1_uni1_1440 (Bug Hunt 53 P0 Wave 2: H53-AV-01/02/03/04, H53-ABI-01/02, H53-UNI-01/03)" "TEST_H53_P0_AV1_UNI1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h53_p0_av1_uni1_1440.exe
 run "test_h53_p1_perf_iocp_tp_1440 (H53-PRF-01/02/04/05/06/07 + H53-DLK-07/09 + H53-AV-04: NtRead/WriteFile, IOCP EPOLLONESHOT reuse, TP submit/waiter cleanup, D3DKMT per-sync async waiters, DSound Compressor fast pow, Win32/WS2/Loader/GDI)" "TEST_H53_P1_PERF_IOCP_TP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h53_p1_perf_iocp_tp_1440.exe
+run_serial "test_p0_bodycam_eac_p14_1440 (Bodycam Pass 14: zero pre-PRCTL#3 libc!prctl, ntdll.so caller VMA for PRCTL#2/#3/#4/ARCH_SET_GS/SIGSYS, ntdll.so SIGSYS trampoline & owned_sig)" "TEST_P0_BODYCAM_EAC_P14_1440 OK" python3 -c '
+import os, shutil, subprocess, sys, tempfile
+def fail(msg):
+    sys.stderr.write("FAIL: " + msg + "\n"); sys.exit(1)
+x64 = os.path.exists("../wine64-preloader") and os.path.exists("../wine64") and os.path.exists("../x86_64-unix/ntdll.so")
+exe = os.path.abspath("test_p0_bodycam_eac_p14_1440.exe")
+base_env = os.environ.copy()
+base_env.update({"WAYLAND_DISPLAY": "titania-none", "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+base_env.pop("EAC_LAUNCHERDIR", None)
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
+    r1 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p14"], env=e1, capture_output=True, text=True)
+    if r1.returncode != 0: fail("i386 --eos-p14 failed rc=%d out=%r err=%r" % (r1.returncode, r1.stdout, r1.stderr))
+    print("TEST_P0_BODYCAM_EAC_P14_1440 OK"); sys.exit(0)
+td = tempfile.mkdtemp(prefix="tt-p14-hook-")
+try:
+    hc = os.path.join(td, "p14_hook.c")
+    hso = os.path.join(td, "p14_hook.so")
+    lg = os.path.join(td, "p14.log")
+    tlog = os.path.join(td, "tt.log")
+    open(hc, "w").write(r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static int (*real_prctl)(int, ...);
+static long (*real_syscall)(long, ...);
+static int (*real_sigaction)(int, const struct sigaction *, struct sigaction *);
+static void *g_sigsys_handler;
+static int g_clobber_tested;
+static int g_p3_seen;
+static __thread int in_hook;
+static void log_line(const char *s) {
+    const char *p = getenv("TT_P14_LOG");
+    if (!p) return;
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) { ssize_t r = write(fd, s, strlen(s)); (void)r; close(fd); }
+}
+static int addr_in_ntdll_rx(void *addr) {
+    uintptr_t a = (uintptr_t)addr;
+    if (!a) return 0;
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[65536];
+    size_t len = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf + len, sizeof(buf) - 1 - len);
+        if (n <= 0) break;
+        len += (size_t)n;
+        if (len >= sizeof(buf) - 1) break;
+    }
+    close(fd);
+    buf[len] = 0;
+    char *p = buf;
+    while (*p) {
+        char *nl = strchr(p, 10);
+        if (nl) *nl = 0;
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = "";
+        if (sscanf(p, "%llx-%llx %7s", &lo, &hi, perms) == 3 &&
+            perms[0] == 114 && perms[2] == 120 &&
+            a >= (uintptr_t)lo && a < (uintptr_t)hi) {
+            const char *sl = strrchr(p, 47);
+            if (sl && !strcmp(sl + 1, "ntdll.so")) return 1;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 0;
+}
+static void ensure_syms(void) {
+    if (!real_prctl) real_prctl = dlsym(RTLD_NEXT, "prctl");
+    if (!real_syscall) real_syscall = dlsym(RTLD_NEXT, "syscall");
+    if (!real_sigaction) real_sigaction = dlsym(RTLD_NEXT, "sigaction");
+}
+__attribute__((constructor)) static void init(void) { ensure_syms(); }
+static void bogus_sigsys(int sig, siginfo_t *si, void *ucv) { (void)sig; (void)si; (void)ucv; }
+int prctl(int op, ...) {
+    void *ra = __builtin_return_address(0);
+    va_list ap; va_start(ap, op);
+    unsigned long a2 = va_arg(ap, unsigned long), a3 = va_arg(ap, unsigned long),
+                  a4 = va_arg(ap, unsigned long), a5 = va_arg(ap, unsigned long);
+    va_end(ap);
+    ensure_syms();
+    int r = real_prctl ? real_prctl(op, a2, a3, a4, a5) : (int)real_syscall(SYS_prctl, op, a2, a3, a4, a5);
+    if (!in_hook) {
+        in_hook = 1;
+        int orig = (real_syscall(SYS_gettid) == getpid()) ? 1 : 0;
+        int in_nt = addr_in_ntdll_rx(ra);
+        if (orig && op == 15) __atomic_store_n(&g_p3_seen, 1, __ATOMIC_RELEASE);
+        char b[160];
+        snprintf(b, sizeof b, "P14_PRCTL orig=%d op=%d in_ntdll=%d\n", orig, op, in_nt);
+        log_line(b);
+        /* Right after PRCTL #4 (SUD armed on TID==PID), verify sigaltstack is installed and owned_sig() blocks host sigaction(SIGSYS) clobbering. */
+        if (orig && op == 59 && !__atomic_exchange_n(&g_clobber_tested, 1, __ATOMIC_ACQ_REL)) {
+            stack_t cur_ss;
+            memset(&cur_ss, 0, sizeof cur_ss);
+            int ss_rc = sigaltstack(NULL, &cur_ss);
+            int ss_ok = (ss_rc == 0 && (cur_ss.ss_flags & SS_DISABLE) == 0 && cur_ss.ss_sp != NULL && cur_ss.ss_size >= 16384);
+            snprintf(b, sizeof b, "P14_ALTSTACK ok=%d flags=0x%x size=%zu\n", ss_ok, cur_ss.ss_flags, cur_ss.ss_size);
+            log_line(b);
+            typedef int (*sa_fn_t)(int, const struct sigaction *, struct sigaction *);
+            sa_fn_t host_sa = (sa_fn_t)dlsym(RTLD_DEFAULT, "__sigaction");
+            struct sigaction bogus, old_sa, after;
+            memset(&bogus, 0, sizeof bogus);
+            memset(&old_sa, 0, sizeof old_sa);
+            memset(&after, 0, sizeof after);
+            bogus.sa_sigaction = bogus_sigsys;
+            bogus.sa_flags = SA_SIGINFO;
+            int clobber_rc = host_sa ? host_sa(SIGSYS, &bogus, &old_sa) : -1;
+            int qrc = real_sigaction(SIGSYS, NULL, &after);
+            int kept = (clobber_rc == 0 && qrc == 0 && (void *)after.sa_sigaction == g_sigsys_handler &&
+                        addr_in_ntdll_rx((void *)after.sa_sigaction));
+            snprintf(b, sizeof b, "P14_OWNED_SIGSYS kept=%d clobber_rc=%d same=%d in_ntdll=%d\n",
+                     kept, clobber_rc, (void *)after.sa_sigaction == g_sigsys_handler ? 1 : 0,
+                     addr_in_ntdll_rx((void *)after.sa_sigaction));
+            log_line(b);
+        }
+        in_hook = 0;
+    }
+    return r;
+}
+long syscall(long num, ...) {
+    void *ra = __builtin_return_address(0);
+    va_list ap; va_start(ap, num);
+    long a1 = va_arg(ap, long), a2 = va_arg(ap, long), a3 = va_arg(ap, long),
+         a4 = va_arg(ap, long), a5 = va_arg(ap, long), a6 = va_arg(ap, long);
+    va_end(ap);
+    ensure_syms();
+    long r = real_syscall(num, a1, a2, a3, a4, a5, a6);
+    if (!in_hook && num == SYS_arch_prctl && a1 == 0x1001) {
+        in_hook = 1;
+        int orig = (real_syscall(SYS_gettid) == getpid()) ? 1 : 0;
+        int in_nt = addr_in_ntdll_rx(ra);
+        char b[160];
+        snprintf(b, sizeof b, "P14_ARCH_SET_GS orig=%d val=0x%lx in_ntdll=%d\n", orig, (unsigned long)a2, in_nt);
+        log_line(b);
+        in_hook = 0;
+    }
+    return r;
+}
+int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
+    void *ra = __builtin_return_address(0);
+    ensure_syms();
+    int r = real_sigaction(sig, act, old);
+    if (!in_hook && sig == SIGSYS) {
+        in_hook = 1;
+        int orig = (real_syscall(SYS_gettid) == getpid()) ? 1 : 0;
+        int p3 = __atomic_load_n(&g_p3_seen, __ATOMIC_ACQUIRE);
+        int ra_nt = addr_in_ntdll_rx(ra);
+        int h_nt = (act && act->sa_sigaction) ? addr_in_ntdll_rx((void *)act->sa_sigaction) : -1;
+        int fl = act ? act->sa_flags : 0;
+        int want_fl = SA_RESTART | SA_ONSTACK | SA_SIGINFO;
+        int fl_ok = act ? ((fl & want_fl) == want_fl ? 1 : 0) : -1;
+        if (act && act->sa_sigaction) g_sigsys_handler = (void *)act->sa_sigaction;
+        char b[192];
+        snprintf(b, sizeof b, "P14_SIGSYS orig=%d p3=%d set=%d ra_in_ntdll=%d h_in_ntdll=%d fl_ok=%d\n",
+                 orig, p3, act ? 1 : 0, ra_nt, h_nt, fl_ok);
+        log_line(b);
+        in_hook = 0;
+    }
+    return r;
+}
+""")
+    subprocess.check_call(["cc", "-O2", "-shared", "-fPIC", "-o", hso, hc, "-ldl"])
+    ep14 = base_env.copy()
+    ep14.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+                 "TITANIA_DEBUG": "1", "TITANIA_LOG": tlog, "LD_PRELOAD": hso, "TT_P14_LOG": lg})
+    rp14 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p14"],
+                          env=ep14, capture_output=True, text=True)
+    ltxt = open(lg).read() if os.path.exists(lg) else ""
+    if rp14.returncode != 0:
+        fail("--eos-p14 failed rc=%d out=%r err=%r log=%r" % (rp14.returncode, rp14.stdout, rp14.stderr, ltxt))
+    lines = ltxt.splitlines()
+    prctls = [l for l in lines if l.startswith("P14_PRCTL ")]
+    expect_prctls = [
+        "P14_PRCTL orig=1 op=1499557217 in_ntdll=1",
+        "P14_PRCTL orig=1 op=15 in_ntdll=1",
+        "P14_PRCTL orig=1 op=59 in_ntdll=1",
+    ]
+    if prctls != expect_prctls:
+        fail("unexpected libc!prctl sequence: got=%r want=%r full_log=%r" % (prctls, expect_prctls, ltxt))
+    arch_gs = [l for l in lines if l.startswith("P14_ARCH_SET_GS orig=1 ")]
+    if len(arch_gs) != 2 or any("in_ntdll=1" not in l or "val=0x0 " in l for l in arch_gs):
+        fail("ARCH_SET_GS on TID==PID expected exactly 2 non-zero ntdll.so calls: %r full_log=%r" % (arch_gs, ltxt))
+    sigsys_sets = [l for l in lines if l.startswith("P14_SIGSYS ") and " set=1 " in l]
+    if len(sigsys_sets) != 1 or "orig=1 p3=1 set=1 ra_in_ntdll=1 h_in_ntdll=1 fl_ok=1" not in sigsys_sets[0]:
+        fail("SIGSYS registration must fire once after PRCTL#3 via ntdll.so with SA_RESTART|SA_ONSTACK|SA_SIGINFO: %r full_log=%r" % (sigsys_sets, ltxt))
+    sigsys_all = [l for l in lines if l.startswith("P14_SIGSYS ")]
+    if any("ra_in_ntdll=1" not in l or "p3=1" not in l for l in sigsys_all):
+        fail("unexpected pre-PRCTL#3 or non-ntdll.so SIGSYS call: %r full_log=%r" % (sigsys_all, ltxt))
+    alt = [l for l in lines if l.startswith("P14_ALTSTACK ")]
+    if not alt or any("ok=1" not in l for l in alt):
+        fail("sigaltstack not installed on TID==PID: %r full_log=%r" % (alt, ltxt))
+    owned = [l for l in lines if l.startswith("P14_OWNED_SIGSYS ")]
+    if not owned or any("kept=1" not in l for l in owned):
+        fail("owned_sig() failed to block host sigaction(SIGSYS) clobber: %r full_log=%r" % (owned, ltxt))
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_P0_BODYCAM_EAC_P14_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

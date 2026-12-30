@@ -46,6 +46,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -237,16 +238,30 @@ static NTSTATUS WINAPI wine_syscall_dispatcher_stub(void) { return ST_NOT_IMPLEM
 #endif
 namespace {
 using ntdll_mmap_fn = void *(*)(void *, size_t, int, int, int, off_t);
+using ntdll_prctl_fn = int (*)(int, unsigned long, unsigned long, unsigned long, unsigned long);
+using ntdll_arch_prctl_fn = long (*)(int, unsigned long);
+using ntdll_sigaction_fn = int (*)(int, const struct sigaction *, struct sigaction *, void *);
+using ntdll_set_sigsys_fn = void (*)(void *);
 int shim_state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */
 void *shim_handle;                   /* dlopen handle for ntdll.so (under libs_lock) */
 ntdll_mmap_fn shim_mmap_fn;          /* __tt_ntdll_mmap resolved from shim_handle */
+ntdll_prctl_fn shim_prctl_fn;        /* __tt_ntdll_prctl resolved from shim_handle */
+ntdll_arch_prctl_fn shim_arch_prctl_fn; /* __tt_ntdll_arch_prctl resolved from shim_handle */
+ntdll_sigaction_fn shim_sigaction_fn;   /* __tt_ntdll_sigaction resolved from shim_handle */
+ntdll_set_sigsys_fn shim_set_sigsys_fn; /* __tt_set_sigsys_handler resolved from shim_handle */
+void *shim_sigsys_trampoline;        /* __tt_ntdll_sigsys_trampoline inside ntdll.so */
 void *shim_syscall_dispatcher;       /* __wine_syscall_dispatcher inside ntdll.so */
 void record_shim(void *h)
 {
     shim_handle = h;
     auto fn = (ntdll_mmap_fn)dlsym(h, "__tt_ntdll_mmap");
     __atomic_store_n(&shim_mmap_fn, fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_prctl_fn, (ntdll_prctl_fn)dlsym(h, "__tt_ntdll_prctl"), __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_sigaction_fn, (ntdll_sigaction_fn)dlsym(h, "__tt_ntdll_sigaction"), __ATOMIC_RELEASE);
 #ifdef __x86_64__
+    __atomic_store_n(&shim_arch_prctl_fn, (ntdll_arch_prctl_fn)dlsym(h, "__tt_ntdll_arch_prctl"), __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_set_sigsys_fn, (ntdll_set_sigsys_fn)dlsym(h, "__tt_set_sigsys_handler"), __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_sigsys_trampoline, dlsym(h, "__tt_ntdll_sigsys_trampoline"), __ATOMIC_RELEASE);
     if (auto set_disp = (void (*)(void *))dlsym(h, "__tt_set_syscall_dispatcher")) {
         set_disp((void *)tt_syscall_fast_dispatch);
         if (void *disp = dlsym(h, "__wine_syscall_dispatcher")) {
@@ -290,6 +305,26 @@ void tt_unixlib_preload_shim()
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t)
 {
     return __atomic_load_n(&shim_mmap_fn, __ATOMIC_ACQUIRE);
+}
+int (*tt_unixlib_ntdll_prctl(void))(int, unsigned long, unsigned long, unsigned long, unsigned long)
+{
+    return __atomic_load_n(&shim_prctl_fn, __ATOMIC_ACQUIRE);
+}
+long (*tt_unixlib_ntdll_arch_prctl(void))(int, unsigned long)
+{
+    return __atomic_load_n(&shim_arch_prctl_fn, __ATOMIC_ACQUIRE);
+}
+int (*tt_unixlib_ntdll_sigaction(void))(int, const struct sigaction *, struct sigaction *, void *)
+{
+    return __atomic_load_n(&shim_sigaction_fn, __ATOMIC_ACQUIRE);
+}
+void (*tt_unixlib_set_sigsys_handler(void))(void *)
+{
+    return __atomic_load_n(&shim_set_sigsys_fn, __ATOMIC_ACQUIRE);
+}
+void *tt_unixlib_sigsys_trampoline(void)
+{
+    return __atomic_load_n(&shim_sigsys_trampoline, __ATOMIC_ACQUIRE);
 }
 void *tt_unixlib_syscall_dispatcher(void)
 {

@@ -623,8 +623,14 @@ static int64_t own_cpu_ns(void)
 }
 static void *updater(void *)
 {
-    pthread_setname_np(pthread_self(), "tt-kuser");
-    prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);   /* 1 us: ticks land on time */
+    extern bool tt_anticheat_eos_process(void);
+    if (tt_anticheat_eos_process() || getenv("EAC_LAUNCHERDIR")) {
+        syscall(SYS_prctl, PR_SET_NAME, "tt-kuser", 0, 0, 0);
+        syscall(SYS_prctl, PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);   /* 1 us: ticks land on time */
+    } else {
+        pthread_setname_np(pthread_self(), "tt-kuser");
+        prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);   /* 1 us: ticks land on time */
+    }
     updater_set_slice();
     syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0);   /* (refused: the clock never slows down) */
     const uint64_t LOOK = (uint64_t)TICK_US * 1000;

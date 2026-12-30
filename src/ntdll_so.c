@@ -6,9 +6,13 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 typedef uint16_t WCHAR;
 typedef unsigned int NTSTATUS;
@@ -29,6 +33,33 @@ __attribute__((noinline, optimize("no-optimize-sibling-calls")))
 void *__tt_ntdll_mmap(void *a, size_t n, int p, int f, int fd, off_t o)
 {
     void *r = mmap(a, n, p, f, fd, o);
+    __asm__ __volatile__("" : "+r"(r) :: "memory");
+    return r;
+}
+
+__attribute__((noinline, optimize("no-optimize-sibling-calls")))
+int __tt_ntdll_prctl(int op, unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5)
+{
+    int r = prctl(op, a2, a3, a4, a5);
+    __asm__ __volatile__("" : "+r"(r) :: "memory");
+    return r;
+}
+
+#ifdef __x86_64__
+__attribute__((noinline, optimize("no-optimize-sibling-calls")))
+long __tt_ntdll_arch_prctl(int code, unsigned long addr)
+{
+    long r = syscall(SYS_arch_prctl, code, addr);
+    __asm__ __volatile__("" : "+r"(r) :: "memory");
+    return r;
+}
+#endif
+
+__attribute__((noinline, optimize("no-optimize-sibling-calls")))
+int __tt_ntdll_sigaction(int sig, const struct sigaction *act, struct sigaction *old, void *real_fn)
+{
+    typedef int (*sigaction_fn)(int, const struct sigaction *, struct sigaction *);
+    int r = ((sigaction_fn)real_fn)(sig, act, old);
     __asm__ __volatile__("" : "+r"(r) :: "memory");
     return r;
 }
@@ -97,6 +128,23 @@ __asm__(
     "    jmpq *__tt_syscall_dispatch_target(%rip)\n"
     "    .cfi_endproc\n"
     ".size __wine_syscall_dispatcher, . - __wine_syscall_dispatcher\n"
+    ".popsection\n"
+);
+static void uninit_sigsys_handler(int sig, siginfo_t *si, void *ucv) { (void)sig; (void)si; (void)ucv; }
+__attribute__((used, visibility("hidden"))) void *__tt_sigsys_target = (void *)uninit_sigsys_handler;
+void __tt_set_sigsys_handler(void *fn)
+{
+    if (fn) __atomic_store_n(&__tt_sigsys_target, fn, __ATOMIC_RELEASE);
+}
+__asm__(
+    ".pushsection .text\n"
+    ".globl __tt_ntdll_sigsys_trampoline\n"
+    ".type __tt_ntdll_sigsys_trampoline,@function\n"
+    "__tt_ntdll_sigsys_trampoline:\n"
+    "    .cfi_startproc\n"
+    "    jmpq *__tt_sigsys_target(%rip)\n"
+    "    .cfi_endproc\n"
+    ".size __tt_ntdll_sigsys_trampoline, . - __tt_ntdll_sigsys_trampoline\n"
     ".popsection\n"
 );
 #else

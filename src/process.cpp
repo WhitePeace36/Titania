@@ -209,7 +209,11 @@ static void log_atfork_child(void)
 }
 static void *log_writer_main(void *)
 {
-    pthread_setname_np(pthread_self(), "tt-log-writer");
+    extern int tt_anticheat_main_launcher(void);
+    if (getenv("EAC_LAUNCHERDIR") || tt_anticheat_main_launcher() == 2)
+        syscall(SYS_prctl, PR_SET_NAME, "tt-log-writer", 0, 0, 0);
+    else
+        pthread_setname_np(pthread_self(), "tt-log-writer");
     for (;;) {
         log_chunk *batch = nullptr;
         {
@@ -5095,7 +5099,22 @@ int main(int argc, char **argv, char **envp)
     /* other processes of this user may read our memory (ReadProcessMemory: crash reporters,
      * debuggers, anti-cheat-free tools), as same-user processes can on Windows; under Yama
      * ptrace_scope 1 that otherwise works only from an ancestor */
-    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+    extern int (*tt_unixlib_ntdll_prctl(void))(int, unsigned long, unsigned long, unsigned long, unsigned long);
+    if (auto nt_prctl = tt_unixlib_ntdll_prctl())
+        nt_prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+    else
+        prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#ifdef __x86_64__
+    {
+        extern bool tt_anticheat_eos_game(void);
+        if (tt_anticheat_eos_game()) {
+            /* Match Proton [665]: install a signal altstack on TID==PID right after PRCTL #2 (SIGSYS uses SA_ONSTACK). */
+            alignas(16) static unsigned char eos_orig_altstack[64 * 1024];
+            stack_t ss = { eos_orig_altstack, 0, sizeof eos_orig_altstack };
+            sigaltstack(&ss, NULL);
+        }
+    }
+#endif
     peb_init();
     tt_spawn_child_init();
     { extern void tt_proclist_handles_ready(void); tt_proclist_handles_ready(); }

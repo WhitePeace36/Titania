@@ -1029,8 +1029,10 @@ static WINAPI __attribute__((noinline, cold)) bool region_pool_grow_locked(void)
         eos = getenv("EAC_LAUNCHERDIR") ? 1 : 0;
         __atomic_store_n(&region_pool_eos, eos, __ATOMIC_RELAXED);
     }
-    if (eos == 0 || gettid() != getpid())
+    if (eos == 0)
         prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, slab_bytes, (unsigned long)"titania-vmpool");
+    else if (gettid() != getpid())
+        syscall(SYS_prctl, PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, slab_bytes, (unsigned long)"titania-vmpool");
     constexpr size_t hdr_bytes = (sizeof(region_slab_hdr) + alignof(region_node) - 1) & ~(alignof(region_node) - 1);
     if (region_in_fault || tt_in_fault_handler) {
         /* Never acquire hidden_lock inside SIGSEGV fault handler (self-deadlock if faulting thread holds hidden_lock). */
@@ -1560,8 +1562,12 @@ template <class T, int InitCap> struct vm_span_tab {
         if (!bytes) return false;
         void *p = vm_internal_mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, region_in_fault);
         if (p == MAP_FAILED) return false;
-        if (!tt_in_fault_handler && !region_in_fault && (gettid() != getpid() || !getenv("EAC_LAUNCHERDIR")))
-            prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, bytes, (unsigned long)"titania-vmpool");
+        if (!tt_in_fault_handler && !region_in_fault) {
+            if (!getenv("EAC_LAUNCHERDIR"))
+                prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, bytes, (unsigned long)"titania-vmpool");
+            else if (gettid() != getpid())
+                syscall(SYS_prctl, PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, bytes, (unsigned long)"titania-vmpool");
+        }
         slab *ns = (slab *)p;
         if (tt_in_fault_handler || region_in_fault)
             region_pending_hide_push_locked(&ns->hide_hdr, (uintptr_t)p, (uintptr_t)p + bytes);
