@@ -740,6 +740,7 @@ class Graph final : public IFilterGraph2_ {
     bool destroying_ = false;
     bool run_cancelled_ = false;
     size_t disconnect_idx_ = 0;
+    std::vector<Entry> teardown_filters_;
 public:
     void set_outer(tt::IUnknown *outer) { outer_ = outer; }
     tt::IUnknown *outer() const { return outer_; }
@@ -1030,27 +1031,37 @@ public:
             self->set_state(State_Stopped);
         }
         { tt::ScopedLock el(self->ev_lock_); pthread_cond_broadcast(&self->ev_cond_); }
-        /* break connections on both sides first: external filters may hold refs on our pins */
-        while (self->disconnect_idx_ < self->filters_.size()) {
-            IBaseFilter_ *f = self->filters_[self->disconnect_idx_++].f;
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (f) self->disconnect_all(f);
-        }
-        while (!self->filters_.empty()) {
-            Entry &e = self->filters_.back();
-            if (!(e.flags & 0x100u)) {
-                e.flags |= 0x100u;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                if (e.f) e.f->SetSyncSource(nullptr);
+        /* Move filters_ into private teardown_filters_ so reentrant AddFilter/RemoveFilter
+         * cannot dangle Entry references or observe internal teardown flag bits. */
+        for (;;) {
+            if (self->teardown_filters_.empty()) {
+                tt::CallLock l(&self->lock_);
+                if (self->filters_.empty()) break;
+                self->teardown_filters_.swap(self->filters_);
+                self->disconnect_idx_ = 0;
             }
-            if (!(e.flags & 0x200u)) {
-                e.flags |= 0x200u;
+            /* break connections on both sides first: external filters may hold refs on our pins */
+            while (self->disconnect_idx_ < self->teardown_filters_.size()) {
+                IBaseFilter_ *f = self->teardown_filters_[self->disconnect_idx_++].f;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                if (e.f) e.f->JoinFilterGraph(nullptr, nullptr);
+                if (f) self->disconnect_all(f);
             }
-            if (ComBoxQ *sk = e.seek) { e.seek = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); sk->unpin(); }
-            if (FilterBox *bx = e.box) { e.box = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); bx->unpin(); }
-            self->filters_.pop_back();
+            while (!self->teardown_filters_.empty()) {
+                Entry &e = self->teardown_filters_.back();
+                if (!(e.flags & 0x100u)) {
+                    e.flags |= 0x100u;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (e.f) e.f->SetSyncSource(nullptr);
+                }
+                if (!(e.flags & 0x200u)) {
+                    e.flags |= 0x200u;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (e.f) e.f->JoinFilterGraph(nullptr, nullptr);
+                }
+                if (ComBoxQ *sk = e.seek) { e.seek = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); sk->unpin(); }
+                if (FilterBox *bx = e.box) { e.box = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); bx->unpin(); }
+                self->teardown_filters_.pop_back();
+            }
         }
         while (!self->cached_filters_.empty()) {
             FilterBox *cb = self->cached_filters_.back();

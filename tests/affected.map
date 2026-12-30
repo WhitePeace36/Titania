@@ -25650,6 +25650,7 @@ src/d3d10.cpp                          ^test_h56_p1_d3d10_com1_1440\b
 src/d3drm.cpp                          ^test_h56_p1_d3d10_com1_1440\b
 src/mapi32.cpp                         ^test_h56_p1_d3d10_com1_1440\b
 src/d2d1.cpp                           ^test_h56_p1_d3d10_com1_1440\b
+src/d2d1.h                             ^test_h56_p1_d3d10_com1_1440\b
 src/d2d1_internal.h                    ^test_h56_p1_d3d10_com1_1440\b
 src/mfformat.cpp                       ^test_h56_p1_d3d10_com1_1440\b
 src/p123_com_classes.cpp               ^test_h56_p1_d3d10_com1_1440\b

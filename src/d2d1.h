@@ -413,8 +413,12 @@ template <class Derived, class I> class Com : public I {
     LONG refs_ = 1;
     void WINAPI __attribute__((noinline, cold)) destroy_cold()
     {
-        static_cast<Derived *>(this)->unpublish();
-        delete static_cast<Derived *>(this);
+        if constexpr (requires { Derived::destroy(static_cast<void *>(nullptr)); }) {
+            Derived::destroy(static_cast<Derived *>(this));
+        } else {
+            static_cast<Derived *>(this)->unpublish();
+            delete static_cast<Derived *>(this);
+        }
     }
 public:
     void unpublish() {}

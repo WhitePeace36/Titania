@@ -1691,7 +1691,6 @@ struct Layer final : Com<Layer, ID2D1Layer> {
 static inline bool d2d_poke_ptr(void *dst, void *val) { return d2d_poke_ptr_ms(dst, val); }
 
 struct StateBlock final : Com<StateBlock, ID2D1DrawingStateBlock1> {
-    LONG own_refs_ = 1;
     Factory *factory;
     D2D1_DRAWING_STATE_DESCRIPTION1 d = { 0, 0, 0, 0, IDENTITY, 0, 0 };
     tt::ComBox<IDWriteRenderingParams> params;
@@ -1711,13 +1710,6 @@ struct StateBlock final : Com<StateBlock, ID2D1DrawingStateBlock1> {
             retry.end();
         }
         delete self;
-    }
-    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI TT_NOSP Release() override
-    {
-        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
-        return (ULONG)r;
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {

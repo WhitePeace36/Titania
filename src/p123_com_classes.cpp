@@ -7315,8 +7315,11 @@ class ADsNamespaceObj final : public IADsOpenDSObject_ {
         void drop()
         {
             if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) {
-                tt_VariantClear(&v);
+                VARIANT tmp = v;
+                tt_VariantInit(&v);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 delete this;
+                tt_VariantClear(&tmp);
             }
         }
     };

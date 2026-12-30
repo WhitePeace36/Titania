@@ -1415,7 +1415,6 @@ HRESULT WINAPI Factory::CreateDrawingStateBlock1(const D2D1_DRAWING_STATE_DESCRI
 
 /* ---- ID2D1SvgGlyphStyle ---- */
 struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
-    LONG own_refs_ = 1;
     Factory *factory;
     tt::ComBox<ID2D1Brush> fill;
     tt::ComBox<ID2D1Brush> stroke;
@@ -1439,13 +1438,6 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
             retry.end();
         }
         delete self;
-    }
-    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI TT_NOSP Release() override
-    {
-        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
-        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1590,7 +1582,6 @@ HRESULT svg_glyph_style_check(tt::IUnknown *style, Factory *f, ID2D1Brush **fill
 
 /* ---- ID2D1GradientMesh ---- */
 struct GradientMesh final : Com<GradientMesh, ID2D1GradientMesh> {
-    LONG own_refs_ = 1;
     Device *dev;
     FallibleVec<D2D1_GRADIENT_MESH_PATCH> patches;
     GradientMesh(Device *d, FallibleVec<D2D1_GRADIENT_MESH_PATCH> &&p) : dev(d), patches(std::move(p)) { d->AddRef(); }
@@ -1610,13 +1601,6 @@ struct GradientMesh final : Com<GradientMesh, ID2D1GradientMesh> {
             retry.end();
         }
         delete self;
-    }
-    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI TT_NOSP Release() override
-    {
-        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
-        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1726,7 +1710,6 @@ struct D2DStream_ : tt::IUnknown {
     virtual HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *put) = 0;
 };
 struct GdiMetafile final : Com<GdiMetafile, ID2D1GdiMetafile1> {
-    LONG own_refs_ = 1;
     struct Rec { size_t off; DWORD type, size; };
     Factory *factory;
     FallibleVec<BYTE> data;
@@ -1751,13 +1734,6 @@ struct GdiMetafile final : Com<GdiMetafile, ID2D1GdiMetafile1> {
             retry.end();
         }
         delete self;
-    }
-    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI TT_NOSP Release() override
-    {
-        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
-        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
