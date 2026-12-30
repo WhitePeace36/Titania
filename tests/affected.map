@@ -23893,3 +23893,23 @@ src/mfplat.cpp                        ^test_h50_p0_av1_2_1440\b
 src/crypto.cpp                        ^test_h50_p0_av1_2_1440\b
 src/gdiplus_image.cpp                 ^test_h50_p0_av1_2_1440\b
 tests/test_h50_p0_av1_2_1440.c        ^test_h50_p0_av1_2_1440\b
+# test_h50_p1_av6_uni5_istm_1440: gdiplus liar_read istream_read clamping + H50-AV-06/AV-07/ABI-04/UNI-05
+src/util/istream_read.h                ^(gdiplus|wic|shlwapi|test_h50_p1_av6_uni5_istm_1440)\b
+src/cursoricon.cpp                     ^test_h50_p1_av6_uni5_istm_1440\b
+src/dwrite_fallback.cpp                ^(dwrite|test_h50_p1_av6_uni5_istm_1440)\b
+src/comsvcs.cpp                        ^test_h50_p1_av6_uni5_istm_1440\b
+src/console_output.cpp                 ^test_h50_p1_av6_uni5_istm_1440\b
+src/display.cpp                        ^test_h50_p1_av6_uni5_istm_1440\b
+src/fingerprint.cpp                    ^test_h50_p1_av6_uni5_istm_1440\b
+src/kernelbase_appmodel_ext.cpp        ^test_h50_p1_av6_uni5_istm_1440\b
+src/nls.cpp                            ^(codepage|test_h50_p1_av6_uni5_istm_1440)\b
+src/prntvpt.cpp                        ^test_h50_p1_av6_uni5_istm_1440\b
+src/syslink.cpp                        ^test_h50_p1_av6_uni5_istm_1440\b
+src/treeview.cpp                       ^(comctl32|test_h50_p1_av6_uni5_istm_1440)\b
+src/usrmarshal.cpp                     ^(marshal|test_h50_p1_av6_uni5_istm_1440)\b
+src/wgi_ff.cpp                         ^test_h50_p1_av6_uni5_istm_1440\b
+src/crypto_cng_sym.inc                 ^(bcrypt|test_h50_p1_av6_uni5_istm_1440)\b
+src/credman.cpp                        ^(credman|test_h50_p1_av6_uni5_istm_1440)\b
+src/crypto_ssl.inc                     ^(ncrypt|schannel|test_h50_p1_av6_uni5_istm_1440)\b
+src/crypt_chain.cpp                    ^(crypt32|test_h50_p1_av6_uni5_istm_1440)\b
+tests/test_h50_p1_av6_uni5_istm_1440.c ^test_h50_p1_av6_uni5_istm_1440\b

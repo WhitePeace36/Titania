@@ -1154,8 +1154,7 @@ static void test_review_aead(void)
     BYTE junk[16]; memset(junk, 0x5a, 16); a1.pbMacContext = junk;
     CHECK(BCryptEncrypt(key, pt, 16, &a1, civ, 16, c1, 16, &n, 0) == STATUS_INVALID_PARAMETER);
     BCryptDestroyKey(dup);
-    /* at most 64 abandoned chains per key, the least recently used goes first: a long-running message
-     * that keeps being continued survives 64 abandoned ones */
+    /* >64 concurrent chains per key: none are artificially evicted (H50-UNI-05) */
     {
         static BYTE ctxs[65][16]; BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO ab[65]; BYTE tb[65][16], cb[16];
         BYTE lc[32], lt[16]; BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO la;
@@ -1168,12 +1167,11 @@ static void test_review_aead(void)
             CHECK(!BCryptEncrypt(key, pt, 16, &ab[i], civ, 16, cb, 16, &n, 0));
             if (i == 31) CHECK(!BCryptEncrypt(key, pt + 8, 8, &la, civ, 16, lc + 8, 8, &n, 0));   /* the long message goes on */
         }
-        /* 66 chains were started: the two least recently used abandoned ones (0 and 1) are gone */
+        /* All 66 chains survive without eviction, including the earliest ones (0 and 2) and la */
         ab[0].dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-        CHECK(BCryptEncrypt(key, pt, 16, &ab[0], civ, 16, cb, 16, &n, 0) == STATUS_INVALID_PARAMETER);
+        CHECK(!BCryptEncrypt(key, pt + 16, 16, &ab[0], civ, 16, cb, 16, &n, 0) && !memcmp(cb, ref2 + 16, 16) && !memcmp(tb[0], rt2, 16));
         ab[2].dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
         CHECK(!BCryptEncrypt(key, pt + 16, 16, &ab[2], civ, 16, cb, 16, &n, 0) && !memcmp(cb, ref2 + 16, 16) && !memcmp(tb[2], rt2, 16));
-        /* bug: eviction went by creation order and dropped the long-running message */
         la.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
         CHECK(!BCryptEncrypt(key, pt + 16, 16, &la, civ, 16, lc + 16, 16, &n, 0) && !memcmp(lc, ref1, 32) && !memcmp(lt, rt1, 16));
     }

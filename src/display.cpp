@@ -118,9 +118,16 @@ static int amdgpu_is_fusion(const std::string &dev_dir)
         if (memo) for (auto &e : *memo) if (e.first == dev_dir) return e.second;
     }
     int r = amdgpu_is_fusion_uncached(dev_dir);
+    std::string key;
+    if (!tt::try_str_reserve(key, dev_dir.size())) return r;
+    key.assign(dev_dir);
     tt::ScopedLock l(mu);
     if (!memo) memo = new (std::nothrow) std::vector<std::pair<std::string, int>>();
-    if (memo) memo->emplace_back(dev_dir, r);
+    if (memo) {
+        for (auto &e : *memo) if (e.first == key) return e.second;
+        if (tt::try_vec_grow(*memo, memo->size() + 1))
+            memo->emplace_back(std::move(key), r);
+    }
     return r;
 }
 static int amdgpu_is_fusion_uncached(const std::string &dev_dir)

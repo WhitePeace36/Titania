@@ -696,7 +696,7 @@ static bool icon_alloc_slot_locked(icon_obj *o, size_t *out_idx)
         icon_free_slots.pop_back();
     } else {
         i = icons.size();
-        if (i >= ICON_STRIDE / 4u) return false;
+        if (i >= ICON_STRIDE / 4u || !tt::try_vec_grow(icons, i + 1)) return false;
         icons.push_back(nullptr);
     }
     o->gen = ++icon_next_gen;
@@ -709,7 +709,8 @@ static inline void icon_clear_slot_locked(size_t i)
 {
     tt_win32u_icon_destroyed(icon_handle(i));
     icons[i] = nullptr;
-    icon_free_slots.push_back((uint32_t)i);
+    if (tt::try_vec_grow(icon_free_slots, icon_free_slots.size() + 1))
+        icon_free_slots.push_back((uint32_t)i);
 }
 static void detach_frames_locked(icon_obj *o, std::vector<icon_obj *> &del_frames,
                                  std::vector<std::pair<uintptr_t, uint64_t>> &inval)
@@ -722,10 +723,13 @@ static void detach_frames_locked(icon_obj *o, std::vector<icon_obj *> &del_frame
             if (fi < icons.size() && icons[fi]) {
                 icon_obj *fo = icons[fi];
                 __atomic_store_n(&fo->destroyed, 1, __ATOMIC_RELEASE);
-                inval.push_back({ (uintptr_t)fh, fo->gen });
+                if (tt::try_vec_grow(inval, inval.size() + 1)) inval.push_back({ (uintptr_t)fh, fo->gen });
                 icon_clear_slot_locked(fi);
                 cleared = true;
-                if (__atomic_sub_fetch(&fo->refs, 1, __ATOMIC_ACQ_REL) == 0) del_frames.push_back(fo);
+                if (__atomic_sub_fetch(&fo->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                    if (tt::try_vec_grow(del_frames, del_frames.size() + 1)) del_frames.push_back(fo);
+                    else delete fo;
+                }
             }
         }
     }
@@ -786,7 +790,10 @@ icon_ref icon_take_locked(size_t i)
 bool free_orphans_locked(std::vector<icon_ref> &gone)
 {
     for (size_t i = 0; i < icons.size(); i++)
-        if (icons[i] && icons[i]->orphan && icons[i]->shared) gone.push_back(icon_take_locked(i));   /* (a private image or copy is the program's) */
+        if (icons[i] && icons[i]->orphan && icons[i]->shared) {
+            if (!tt::try_vec_grow(gone, gone.size() + 1)) break;
+            gone.push_back(icon_take_locked(i));   /* (a private image or copy is the program's) */
+        }
     return !gone.empty();
 }
 HICON add_icon(icon_obj *o)
@@ -2333,8 +2340,14 @@ static WINAPI HCURSOR tt_GetCursorFrameInfo(HCURSOR c, DWORD reserved, DWORD ste
     HICON fh = nullptr;
     if (fi >= 0 && (size_t)fi < o->frames.size()) {
         tt::ScopedWrLock lk(icons_lock);
-        if (o->frame_handles.size() < o->frames.size())
+        if (o->frame_handles.size() < o->frames.size()) {
+            if (!tt::try_vec_grow(o->frame_handles, o->frames.size())) {
+                lk.unlock();
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return nullptr;
+            }
             o->frame_handles.resize(o->frames.size(), nullptr);
+        }
         fh = o->frame_handles[fi];
         if (!fh) {
             icon_obj *fo = new (std::nothrow) icon_obj();

@@ -18,6 +18,7 @@
 #include "com.h"
 #include "util/guest_copy.h"
 #include "util/oleaut_decl.h"
+#include "util/try_alloc.h"
 #include <pthread.h>
 #include <atomic>
 #include <memory>
@@ -123,7 +124,14 @@ int layout(syslink *s, HDC dc, int w, bool draw, int *max_x_out = nullptr, bool 
     uint64_t gen = 0;
     {
         tt::ScopedLock lk(s->mu);
-        runs = s->runs;
+        if (!tt::try_vec_grow(runs, s->runs.size()) || !tt::try_vec_grow(lstates, s->links.size()))
+            return 0;
+        for (const run &rn : s->runs) {
+            std::u16string txt;
+            if (!tt::try_str_reserve(txt, rn.text.size())) return 0;
+            txt.assign(rn.text);
+            runs.push_back({ std::move(txt), rn.link });
+        }
         font = s->font;
         gen = s->layout_gen;
         lstates.resize(s->links.size());
@@ -233,7 +241,10 @@ void paint(syslink *s, HDC dc)
         std::vector<RECT> frects;
         {
             tt::ScopedLock lk(s->mu);
-            if (s->focus >= 0 && (size_t)s->focus < s->links.size()) frects = s->links[(size_t)s->focus].rects;
+            if (s->focus >= 0 && (size_t)s->focus < s->links.size()) {
+                const auto &src = s->links[(size_t)s->focus].rects;
+                if (tt::try_vec_grow(frects, src.size())) frects.assign(src.begin(), src.end());
+            }
         }
         for (const RECT &r : frects) g.focus(r);
     }
@@ -459,11 +470,17 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             }
             if ((it_copy->mask & LIF_ITEMID) && (it_copy->mask & LIF_ITEMINDEX)) {
                 size_t n = 0;
-                if (tt_safe_wcsnlen(it_copy->szID, MAX_LINKID_TEXT, &n)) l.id.assign((const char16_t *)it_copy->szID, n);
+                if (tt_safe_wcsnlen(it_copy->szID, MAX_LINKID_TEXT, &n)) {
+                    if (!tt::try_str_reserve(l.id, n)) return FALSE;
+                    l.id.assign((const char16_t *)it_copy->szID, n);
+                }
             }
             if (it_copy->mask & LIF_URL) {
                 size_t n = 0;
-                if (tt_safe_wcsnlen(it_copy->szUrl, L_MAX_URL_LENGTH, &n)) l.url.assign((const char16_t *)it_copy->szUrl, n);
+                if (tt_safe_wcsnlen(it_copy->szUrl, L_MAX_URL_LENGTH, &n)) {
+                    if (!tt::try_str_reserve(l.url, n)) return FALSE;
+                    l.url.assign((const char16_t *)it_copy->szUrl, n);
+                }
             }
         }
         invalidate(h);
@@ -627,6 +644,13 @@ public:
         {
             tt::ScopedLock lk(s->mu);
             if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+            size_t total = 0;
+            for (const run &rn : s->runs) {
+                if (id == 0 || rn.link == id - 1) {
+                    if (!tt::checked_add(total, rn.text.size(), &total)) return (HRESULT)0x8007000Eu;
+                }
+            }
+            if (!tt::try_str_reserve(name, total)) return (HRESULT)0x8007000Eu;
             if (id == 0) {
                 for (const run &rn : s->runs) name += rn.text;
             } else {
@@ -707,7 +731,11 @@ public:
         {
             tt::ScopedLock lk(s->mu);
             if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
-            if (id > 0) rs = s->links[(size_t)(id - 1)].rects;
+            if (id > 0) {
+                const auto &src = s->links[(size_t)(id - 1)].rects;
+                if (!tt::try_vec_grow(rs, src.size())) return (HRESULT)0x8007000Eu;
+                rs.assign(src.begin(), src.end());
+            }
         }
         if (id == 0) {
             RECT rc = {};
@@ -719,7 +747,9 @@ public:
             relayout(s);
             tt::ScopedLock lk(s->mu);
             if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
-            rs = s->links[(size_t)(id - 1)].rects;
+            const auto &src = s->links[(size_t)(id - 1)].rects;
+            if (!tt::try_vec_grow(rs, src.size())) return (HRESULT)0x8007000Eu;
+            rs.assign(src.begin(), src.end());
         }
         RECT u = {};
         for (size_t k = 0; k < rs.size(); k++) {

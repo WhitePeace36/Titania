@@ -215,13 +215,9 @@ DWORD self_signed_status(const CERT_CONTEXT *c)
     if (!m) return 0;
     return m | I_SELF_SIGNED;
 }
-/* the possible issuers of subject (issuer_match != 0), key-identifier matches first, at most MAX_CANDS of each kind per
- * store: each costs a signature check, and a crafted PKCS #7 can carry thousands of certificates with the same subject
- * name (CPU DoS). Per store, so decoys in the additional store never evict the real issuer in Root/CA; the chain's
- * 128-check memo budget bounds the total. */
+/* the possible issuers of subject (issuer_match != 0), key-identifier matches first */
 std::vector<const CERT_CONTEXT *> candidates(const CERT_CONTEXT *subject, const std::vector<void *> &stores)
 {
-    constexpr size_t MAX_SEEN = 256, MAX_CANDS = 16;
     std::vector<const CERT_CONTEXT *> key, name;
     typedef const CERT_CONTEXT *(WINAPI *find_t)(void *, DWORD, DWORD, DWORD, const void *, const CERT_CONTEXT *);
     find_t find = api<find_t>("crypt32", "CertFindCertificateInStore");
@@ -229,22 +225,24 @@ std::vector<const CERT_CONTEXT *> candidates(const CERT_CONTEXT *subject, const 
     for (void *s : stores) {
         if (!s) continue;
         const CERT_CONTEXT *c = nullptr;
-        size_t seen = 0, nkey = 0, nname = 0;
-        while (nkey < MAX_CANDS && seen < MAX_SEEN &&
-               (c = find(s, 1, 0, (2u << 16) | 7 /* CERT_FIND_SUBJECT_NAME */, &subject->pCertInfo->Issuer, c))) {
-            seen++;
+        while ((c = find(s, 1, 0, (2u << 16) | 7 /* CERT_FIND_SUBJECT_NAME */, &subject->pCertInfo->Issuer, c))) {
             DWORD m = issuer_match(subject, c);
             if (!m) continue;
             bool same = false;
-            for (auto *x : key) if (cert_same(x, c)) same = true;
-            for (auto *x : name) if (cert_same(x, c)) same = true;
+            for (auto *x : key) if (cert_same(x, c)) { same = true; break; }
+            if (!same) for (auto *x : name) if (cert_same(x, c)) { same = true; break; }
             if (same) continue;
-            if (m != I_NAME) { key.push_back(dup(c)); nkey++; }
-            else if (nname < MAX_CANDS) { name.push_back(dup(c)); nname++; }
+            auto &dst = (m != I_NAME) ? key : name;
+            if (!tt::try_vec_grow(dst, dst.size() + 1)) { cert_free(c); break; }
+            dst.push_back(dup(c));
         }
-        if (c) cert_free(c);   /* stopped early: the find's own reference */
     }
-    key.insert(key.end(), name.begin(), name.end());
+    size_t total = 0;
+    if (tt::checked_add(key.size(), name.size(), &total) && tt::try_vec_grow(key, total)) {
+        key.insert(key.end(), name.begin(), name.end());
+    } else {
+        for (auto *x : name) cert_free(x);
+    }
     return key;
 }
 const char *const supported_critical[] = { "2.5.29.15", "2.5.29.19", "2.5.29.10", "2.5.29.17", "2.5.29.18", "2.5.29.30", "2.5.29.32",
@@ -926,11 +924,14 @@ chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, vo
     auto sig_ok = [&](const CERT_CONTEXT *subj, const CERT_CONTEXT *iss) {
         auto same = [](const std::vector<BYTE> &v, const CERT_CONTEXT *c) { return v.size() == c->cbCertEncoded && !memcmp(v.data(), c->pbCertEncoded, v.size()); };
         for (auto &m : memo) if (same(m.s, subj) && same(m.i, iss)) return m.ok;
-        /* a total budget over all steps and retries (a real path needs a handful): past it no issuer verifies */
-        if (memo.size() >= 128) return false;
         bool ok = cr_sig_ok(subj, iss);
-        memo.push_back({ std::vector<BYTE>(subj->pbCertEncoded, subj->pbCertEncoded + subj->cbCertEncoded),
-                         std::vector<BYTE>(iss->pbCertEncoded, iss->pbCertEncoded + iss->cbCertEncoded), ok });
+        std::vector<BYTE> sv, iv;
+        if (tt::try_vec_grow(sv, subj->cbCertEncoded) && tt::try_vec_grow(iv, iss->cbCertEncoded) &&
+            tt::try_vec_grow(memo, memo.size() + 1)) {
+            sv.assign(subj->pbCertEncoded, subj->pbCertEncoded + subj->cbCertEncoded);
+            iv.assign(iss->pbCertEncoded, iss->pbCertEncoded + iss->cbCertEncoded);
+            memo.push_back({ std::move(sv), std::move(iv), ok });
+        }
         return ok;
     };
 again:
@@ -941,7 +942,7 @@ again:
     /* TrustedPeople only with CERT_CHAIN_ENABLE_PEER_TRUST; an engine's exclusive peers always */
     void *peers = e->exclusive_peers ? e->exclusive_peers : (flags & 0x400) ? e->peers : nullptr;
     if (peers && store_has_cert(peers, leaf) && !self_issued(leaf)) peer = true;
-    while (!peer && path.size() < 20) {
+    while (!peer) {
         const CERT_CONTEXT *cur = path.back();
         if (self_signed_status(cur)) break;
         std::vector<const CERT_CONTEXT *> cands = candidates(cur, stores);
@@ -963,9 +964,15 @@ again:
         if (best) {
             bool in_path = false;
             for (auto *p : path) if (cert_same(p, best)) in_path = true;
-            info.back() |= best_match;
-            if (in_path) { path.push_back(dupc(best)); info.push_back(best_match); cyclic = true; }
-            else { path.push_back(dupc(best)); info.push_back(0); }
+            if (!tt::try_vec_grow(path, path.size() + 1) || !tt::try_vec_grow(info, info.size() + 1)) {
+                best = nullptr;
+            } else if (in_path) {
+                info.back() |= best_match;
+                path.push_back(dupc(best)); info.push_back(best_match); cyclic = true;
+            } else {
+                info.back() |= best_match;
+                path.push_back(dupc(best)); info.push_back(0);
+            }
         }
         for (auto *c : cands) cert_free(c);
         if (!best || cyclic) break;

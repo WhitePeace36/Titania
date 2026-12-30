@@ -885,8 +885,24 @@ void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
         if (after && after->parent == parent) link_child_after(parent, after, n);
         else link_child_last(parent, n);
     }
+    if (!tt::try_hash_insert_probe(t->live)) {
+        if (parent->sort_idx) parent->sort_idx->erase(n);
+        unlink_child(parent, n);
+        delete n;
+        return nullptr;
+    }
+    {
+        tt::ScopedLock lk(g_tv_nodes_mu);
+        if (!tt::try_hash_insert_probe(g_tv_live_nodes)) {
+            lk.unlock();
+            if (parent->sort_idx) parent->sort_idx->erase(n);
+            unlink_child(parent, n);
+            delete n;
+            return nullptr;
+        }
+        g_tv_live_nodes.insert(n);
+    }
     t->live.insert(n);
-    { tt::ScopedLock lk(g_tv_nodes_mu); g_tv_live_nodes.insert(n); }
     if (is_visible(t, n)) {
         t->vis_dirty = true;
         if (t->vis_count >= 0) {

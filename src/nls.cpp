@@ -1199,11 +1199,10 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
     static pthread_mutex_t crt_cache_lock = PTHREAD_MUTEX_INITIALIZER;
     static std::unordered_map<std::string, const tt_nls_locale *> crt_cache;
     std::string ckey;
-    ckey.reserve(strlen(lang) + strlen(ctry) + 1);
-    for (const char *p = lang; *p; p++) ckey.push_back((char)tolower((unsigned char)*p));
-    ckey.push_back('|');
-    for (const char *p = ctry; *p; p++) ckey.push_back((char)tolower((unsigned char)*p));
-    {
+    if (tt::try_str_reserve(ckey, strlen(lang) + strlen(ctry) + 1)) {
+        for (const char *p = lang; *p; p++) ckey.push_back((char)tolower((unsigned char)*p));
+        ckey.push_back('|');
+        for (const char *p = ctry; *p; p++) ckey.push_back((char)tolower((unsigned char)*p));
         tt::ScopedLock l(crt_cache_lock);
         auto it = crt_cache.find(ckey);
         if (it != crt_cache.end()) {
@@ -1212,8 +1211,12 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
         }
     }
     auto cache_put = [&](const tt_nls_locale *res) -> const tt_nls_locale * {
-        tt::ScopedLock l(crt_cache_lock);
-        if (crt_cache.size() < 256) crt_cache.emplace(ckey, res);
+        if (!ckey.empty()) {
+            tt::ScopedLock l(crt_cache_lock);
+            if (crt_cache.size() < 256 && crt_cache.find(ckey) == crt_cache.end() &&
+                tt::try_hash_insert_probe(crt_cache))
+                crt_cache.emplace(std::move(ckey), res);
+        }
         if (!res) *ok = false;
         return res;
     };
@@ -2217,10 +2220,16 @@ bool transliterate(int which, ustr &s)
             else t = nullptr;
         }
         if (!t) {
-            int32_t len = (int32_t)s.size(), limit = len, cap = len * 2 + 16;
-            s.resize((size_t)cap);
+            int32_t len = (int32_t)s.size(), limit = len;
+            size_t cap = 0;
+            if (s.size() > (size_t)(INT32_MAX / 2 - 16) ||
+                !tt::checked_mul(s.size(), (size_t)2, &cap) ||
+                !tt::checked_add(cap, (size_t)16, &cap) ||
+                !tt::try_str_reserve(s, cap))
+                return false;
+            s.resize(cap);
             e = U_ZERO_ERROR;
-            utrans_transUChars(trans[which], (UChar *)s.data(), &len, cap, 0, &limit, &e);
+            utrans_transUChars(trans[which], (UChar *)s.data(), &len, (int32_t)cap, 0, &limit, &e);
             if (U_FAILURE(e)) return false;
             s.resize((size_t)len);
             return true;

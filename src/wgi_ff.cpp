@@ -25,6 +25,7 @@
 #include "util/locked_copy.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/try_alloc.h"
 #include <math.h>
 #include <unordered_map>
 #include <vector>
@@ -440,17 +441,31 @@ public:
              : (void *)static_cast<IConditionForceEffect *>(&condition);
     }
 
-    Effect(Type t, int k) : type(t), kind(k)
+    bool registered_ = false;
+    Effect(Type t, int k) : type(t), kind(k) {}
+    bool register_live()
     {
         tt::ScopedLock l(effect_live_lock);
+        size_t b = 0, rb = 0;
+        size_t bc = live_effects.bucket_count() < 16u ? 16u : live_effects.bucket_count();
+        if (!tt::hash_insert_probe_bytes(live_effects, &b) ||
+            !tt::checked_mul(bc, (size_t)(3u * sizeof(void *)), &rb) ||
+            !tt::checked_mul(b, (size_t)2u, &b) ||
+            !tt::checked_add(b, rb, &b) ||
+            !tt::try_alloc_probe(b))
+            return false;
         live_effects[static_cast<IInspectable *>(this)] = this;
         live_effects[typed_ptr()] = this;
+        registered_ = true;
+        return true;
     }
     void unreg()
     {
+        if (!registered_) return;
         tt::ScopedLock l(effect_live_lock);
         live_effects.erase(static_cast<IInspectable *>(this));
         live_effects.erase(typed_ptr());
+        registered_ = false;
     }
     ~Effect()
     {
@@ -709,6 +724,8 @@ public:
                 async_result = true; status = LOAD_SUCCEEDED;
             } else if (!supports(e)) {
                 async_result = true; status = LOAD_NOT_SUPPORTED;
+            } else if (!tt::try_vec_grow(loaded, loaded.size() + 1)) {
+                hr = E_OUTOFMEMORY;
             } else {
                 struct ff_effect fe;
                 e->slot = -1;
@@ -899,8 +916,16 @@ public:
             if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
             *v = nullptr;
             if (kind < 0 || kind > (o_->type == T_PERIODIC ? 4 : 3)) return E_INVALIDARG;
-            *v = static_cast<IForceFeedbackEffect *>(new (std::nothrow) Effect(o_->type, kind));
-            return *v ? S_OK : E_OUTOFMEMORY;
+            auto *e = new (std::nothrow) Effect(o_->type, kind);
+            if (!e || !e->register_live()) {
+                if (e) e->Release();
+                return E_OUTOFMEMORY;
+            }
+            if (!tt_poke(v, static_cast<IInspectable *>(static_cast<IForceFeedbackEffect *>(e)))) {
+                e->Release();
+                return E_POINTER;
+            }
+            return S_OK;
         }
     } kinds{ this };
     explicit EffectFactory(Type t) : type(t) {}
@@ -931,8 +956,16 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (kind_iid()) return E_NOTIMPL;
-        *out = static_cast<IForceFeedbackEffect *>(new (std::nothrow) Effect(type, 0));
-        return *out ? S_OK : E_OUTOFMEMORY;
+        auto *e = new (std::nothrow) Effect(type, 0);
+        if (!e || !e->register_live()) {
+            if (e) e->Release();
+            return E_OUTOFMEMORY;
+        }
+        if (!tt_poke(out, static_cast<IInspectable *>(static_cast<IForceFeedbackEffect *>(e)))) {
+            e->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
 };
 EffectFactory factories[] = { EffectFactory(T_CONSTANT), EffectFactory(T_RAMP), EffectFactory(T_PERIODIC), EffectFactory(T_CONDITION) };

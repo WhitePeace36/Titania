@@ -16,6 +16,7 @@
 #include "util/guid.h"
 #include "util/keep_errno.h"
 #include "util/open_eintr.h"
+#include "util/try_alloc.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -986,6 +987,9 @@ uint32_t volume_serial(dev_t dev, int fd, const char *path)
         vol_cache = new (std::nothrow) std::map<dev_t, uint32_t>;
         if (!vol_cache) return s;
     }
+    auto it = vol_cache->find(dev);
+    if (it != vol_cache->end()) return it->second;
+    if (!tt::try_alloc_probe(sizeof(std::pair<const dev_t, uint32_t>) + 64u)) return s;
     return vol_cache->emplace(dev, s).first->second;   /* a racing thread's value wins if it was first */
 }
 

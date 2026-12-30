@@ -1424,19 +1424,27 @@ template <class F> bool stream_text(F find, const char *s, size_t n, AnsiBuf *ou
     if (!n || (!rest && (uint8_t)s[n - 1] < 0x80)) return from_ansi_safe(s, n, out);   /* (such a byte ends or is a character) */
     const unsigned cp = tt_console_cp(true);
     if (!rest && !tt_mb_tail(cp, s, n)) return from_ansi_safe(s, n, out, cp);
-    size_t probe_sz = 0;
-    if (!tt::checked_add(n, (size_t)16u, &probe_sz) || !tt::try_alloc_probe(probe_sz)) return false;
     std::string t;
-    t.reserve(probe_sz);
+    if (!tt::try_str_reserve(t, n)) return false;
     t.assign(s, n);                       /* (the program's memory is not read under lock) */
     {
         tt::ScopedLock l(lock);
         if (Buffer *b = find()) {
+            const bool prepend = !b->rest.empty() && b->rest_cp == cp;
+            if (prepend) {
+                size_t need_t = 0;
+                if (!tt::checked_add(t.size(), b->rest.size(), &need_t) || !tt::try_str_reserve(t, need_t))
+                    return false;
+            }
             if (!b->rest.empty()) {
                 __atomic_sub_fetch(&rests, 1, __ATOMIC_RELAXED);
-                if (b->rest_cp == cp) t.insert(0, b->rest);
+                if (prepend) t.insert(0, b->rest);
             }
             const size_t cut = tt_mb_tail(cp, t.data(), t.size());
+            if (!tt::try_str_reserve(b->rest, cut)) {
+                b->rest.clear();
+                return false;
+            }
             b->rest.assign(t, t.size() - cut, cut);
             b->rest_cp = cp;
             if (cut) __atomic_add_fetch(&rests, 1, __ATOMIC_RELAXED);

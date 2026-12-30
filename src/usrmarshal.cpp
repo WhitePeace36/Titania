@@ -62,19 +62,24 @@ void *byref_alloc(size_t n)
 {
     void *p = tt_heap_alloc(n ? n : 1, true);
     if (!p) return nullptr;
-    pthread_mutex_lock(&g_byref_lock);
-    g_byref_allocs.insert(p);
-    pthread_mutex_unlock(&g_byref_lock);
+    {
+        tt::ScopedLock lk(g_byref_lock);
+        if (!tt::try_hash_insert_probe(g_byref_allocs)) {
+            lk.unlock();
+            tt_heap_free(p);
+            return nullptr;
+        }
+        g_byref_allocs.insert(p);
+    }
     return p;
 }
 bool byref_take(void *p)
 {
     if (!p) return false;
-    pthread_mutex_lock(&g_byref_lock);
+    tt::ScopedLock lk(g_byref_lock);
     auto it = g_byref_allocs.find(p);
     bool owned = it != g_byref_allocs.end();
     if (owned) g_byref_allocs.erase(it);
-    pthread_mutex_unlock(&g_byref_lock);
     return owned;
 }
 
@@ -601,26 +606,89 @@ static void drop_rec_field_pair(void *p)
     tt_heap_free(q);
 }
 
+static void drop_variant_stage(void *p)
+{
+    auto *v = static_cast<VARIANT *>(p);
+    if (!v) return;
+    if (!tt_unwind_ending && v->vt != VT_EMPTY) {
+        tt::UnwindUndo rearm(v, drop_variant_stage, false);
+        VARIANT tmp = *v;
+        tt_VariantInit(v);
+        tt_VariantClear(&tmp);
+        rearm.end();
+    }
+    tt_heap_free(v);
+}
+
 static bool record_extract_fields(IRecordInfo *ri, void *rec, RecFieldList &out)
 {
     if (!ri || !rec || !tt_probe_com_slots(ri, { 10, 12, 14 })) return false;
-    ULONG nf = 0;
+    ULONG *nf_stage = static_cast<ULONG *>(tt_heap_alloc(sizeof(ULONG), true));
+    if (!nf_stage) return false;
+    tt::UnwindUndo nf_u(nf_stage, tt_heap_free);
     HRESULT hr;
-    { tt::AppCall app; hr = ri->GetFieldNames(&nf, nullptr); }
+    { tt::AppCall app; hr = ri->GetFieldNames(nf_stage, nullptr); }
+    ULONG nf = *nf_stage;
+    nf_u.end();
+    tt_heap_free(nf_stage);
     if (hr < 0 || !nf) return false;
     if (!tt::try_vec_grow(out.names, nf) || !tt::try_vec_grow(out.vals, nf)) return false;
-    out.names.assign(nf, nullptr);
-    ULONG got = nf;
-    { tt::AppCall app; hr = ri->GetFieldNames(&got, out.names.data()); }
-    if (hr < 0 || !got || got > nf) return false;
-    if (got < nf) out.names.resize(got);
+    struct NamesStage {
+        ULONG cap;
+        ULONG got;
+        BSTR names[1];
+    };
+    size_t names_bytes = 0, stage_bytes = 0;
+    if (!tt::checked_mul((size_t)nf, sizeof(BSTR), &names_bytes) ||
+        !tt::checked_add(offsetof(NamesStage, names), names_bytes, &stage_bytes))
+        return false;
+    auto *st = static_cast<NamesStage *>(tt_heap_alloc(stage_bytes, true));
+    if (!st) return false;
+    st->cap = nf;
+    st->got = nf;
+    auto drop_stage = [](void *p) {
+        auto *s = static_cast<NamesStage *>(p);
+        if (!s) return;
+        for (ULONG i = 0; i < s->cap; i++) {
+            if (s->names[i]) { tt_SysFreeString(s->names[i]); s->names[i] = nullptr; }
+        }
+        tt_heap_free(s);
+    };
+    tt::UnwindUndo st_u(st, drop_stage);
+    { tt::AppCall app; hr = ri->GetFieldNames(&st->got, st->names); }
+    ULONG got = st->got;
+    if (hr < 0 || !got || got > nf) {
+        st_u.end();
+        drop_stage(st);
+        return false;
+    }
+    out.names.assign(st->names, st->names + got);
+    for (ULONG i = got; i < nf; i++) {
+        if (st->names[i]) { tt_SysFreeString(st->names[i]); st->names[i] = nullptr; }
+    }
+    st_u.end();
+    tt_heap_free(st);
+    auto *fv_stage = static_cast<VARIANT *>(tt_heap_alloc(sizeof(VARIANT), true));
+    if (!fv_stage) return false;
+    tt_VariantInit(fv_stage);
+    tt::UnwindUndo fv_u(fv_stage, drop_variant_stage, false);
     for (ULONG i = 0; i < got; i++) {
-        VARIANT fv{};
-        tt_VariantInit(&fv);
-        { tt::AppCall app; hr = ri->GetField(rec, out.names[i], &fv); }
-        if (hr < 0) { tt_VariantClear(&fv); return false; }
+        tt_VariantInit(fv_stage);
+        { tt::AppCall app; hr = ri->GetField(rec, out.names[i], fv_stage); }
+        if (hr < 0) {
+            VARIANT tmp = *fv_stage;
+            tt_VariantInit(fv_stage);
+            tt_VariantClear(&tmp);
+            fv_u.end();
+            tt_heap_free(fv_stage);
+            return false;
+        }
+        VARIANT fv = *fv_stage;
+        tt_VariantInit(fv_stage);
         out.vals.push_back(fv);
     }
+    fv_u.end();
+    tt_heap_free(fv_stage);
     return true;
 }
 

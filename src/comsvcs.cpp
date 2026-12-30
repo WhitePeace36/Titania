@@ -11,6 +11,7 @@
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
+#include "util/try_alloc.h"
 #include <cstring>
 #include <new>
 #include <string>
@@ -284,16 +285,23 @@ struct ServiceConfigObj final : tt::Com<ServiceConfigObj, IServiceTransactionCon
     int   tx_config_ = 0;  /* 0=NoTx, 1=IfContainerIsTx, 2=CreateIfNecessary, 3=NewTx */
     int   iso_level_ = 0;
     ULONG tx_timeout_ = 0;
+    bool  registered_ = false;
 
-    ServiceConfigObj()
+    ServiceConfigObj() = default;
+    bool register_self()
     {
         tt::ScopedLock lk(g_sc_lock);
+        if (!tt::try_hash_insert_probe(g_sc_objs)) return false;
         g_sc_objs.insert(static_cast<const void *>(this));
+        registered_ = true;
+        return true;
     }
     ~ServiceConfigObj()
     {
-        tt::ScopedLock lk(g_sc_lock);
-        g_sc_objs.erase(static_cast<const void *>(this));
+        if (registered_) {
+            tt::ScopedLock lk(g_sc_lock);
+            g_sc_objs.erase(static_cast<const void *>(this));
+        }
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -885,7 +893,10 @@ static HRESULT create_service_config(const GUID &iid, void **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     auto *obj = new (std::nothrow) ServiceConfigObj();
-    if (!obj) return E_OUTOFMEMORY;
+    if (!obj || !obj->register_self()) {
+        if (obj) obj->Release();
+        return E_OUTOFMEMORY;
+    }
     HRESULT hr = obj->QueryInterface(iid, out);
     obj->Release();
     return hr;

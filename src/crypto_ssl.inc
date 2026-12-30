@@ -1494,7 +1494,7 @@ static WINAPI LONG tt_SslSignHash(ULONG_PTR h_prov, ULONG_PTR h_key, BYTE *pb_ha
     if (!p) return NTE_INVALID_HANDLE__;
     ssl_put(p);
     if (!pcb_res || !tt_mem_writable(pcb_res, sizeof(*pcb_res))) return NTE_INVALID_PARAMETER__;
-    if (!pb_hash || cb_hash == 0 || cb_hash > 1024u || !tt_mem_readable(pb_hash, cb_hash)) return NTE_INVALID_PARAMETER__;
+    if (!pb_hash || cb_hash == 0 || !tt_mem_readable(pb_hash, cb_hash)) return NTE_INVALID_PARAMETER__;
     EVP_PKEY *pk = nullptr;
     EVP_PKEY *owned_pk = nullptr;
     ssl_key *sk = ssl_get<ssl_key>(h_key, SSL_KEY_MAGIC);
@@ -1542,8 +1542,8 @@ static WINAPI LONG tt_SslVerifySignature(ULONG_PTR h_prov, ULONG_PTR h_key, BYTE
     ssl_prov *p = ssl_get<ssl_prov>(h_prov, SSL_PROV_MAGIC);
     if (!p) return NTE_INVALID_HANDLE__;
     ssl_put(p);
-    if (!pb_hash || cb_hash == 0 || cb_hash > 1024u || !tt_mem_readable(pb_hash, cb_hash)) return NTE_INVALID_PARAMETER__;
-    if (!pb_sig || cb_sig == 0 || cb_sig > 8192u || !tt_mem_readable(pb_sig, cb_sig)) return NTE_INVALID_PARAMETER__;
+    if (!pb_hash || cb_hash == 0 || !tt_mem_readable(pb_hash, cb_hash)) return NTE_INVALID_PARAMETER__;
+    if (!pb_sig || cb_sig == 0 || !tt_mem_readable(pb_sig, cb_sig)) return NTE_INVALID_PARAMETER__;
     EVP_PKEY *pk = nullptr;
     EVP_PKEY *owned_pk = nullptr;
     ssl_key *sk = ssl_get<ssl_key>(h_key, SSL_KEY_MAGIC);

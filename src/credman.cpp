@@ -1260,8 +1260,7 @@ enum {
     CERT_CREDENTIAL_TYPE_ = 1,
     USERNAME_TARGET_CREDENTIAL_TYPE_ = 2,
     BINARY_BLOB_CREDENTIAL_TYPE_ = 3,
-    CERT_HASH_LENGTH_ = 20,
-    MAX_MARSHAL_BLOB_ = 65536
+    CERT_HASH_LENGTH_ = 20
 };
 struct CERT_CREDENTIAL_INFO_ { DWORD cbSize; BYTE rgbHashOfCert[CERT_HASH_LENGTH_]; };
 struct USERNAME_TARGET_CREDENTIAL_INFO_ { WCHAR *UserName; };
@@ -1347,7 +1346,14 @@ static bool cred_b64_valid(const WCHAR *in, size_t len)
 
 static size_t cred_b64_len(size_t byte_len)
 {
-    return (byte_len * 4u + 2u) / 3u;
+    return (byte_len / 3u) * 4u + (byte_len % 3u ? (byte_len % 3u) + 1u : 0u);
+}
+
+static bool cred_b64_len_checked(size_t byte_len, size_t *out)
+{
+    size_t q = byte_len / 3u, r = byte_len % 3u, n = 0;
+    return tt::checked_mul(q, (size_t)4u, &n) &&
+           tt::checked_add(n, r ? r + 1u : (size_t)0u, out);
 }
 
 static bool domain_target_match(const wstr &stored, const wstr &query)
@@ -1412,12 +1418,18 @@ static WINAPI BOOL tt_CredMarshalCredentialW(DWORD type, void *cred, WCHAR **out
         if (!tt_mem_readable(cred, sizeof(BINARY_BLOB_CREDENTIAL_INFO_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         BINARY_BLOB_CREDENTIAL_INFO_ bi{};
         memcpy(&bi, cred, sizeof bi);
-        if (bi.cbBlob == 0 || bi.cbBlob > MAX_MARSHAL_BLOB_ || !bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob)) {
+        if (bi.cbBlob == 0 || !bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        size_t chars = 3 + cred_b64_len(sizeof(DWORD)) + cred_b64_len(bi.cbBlob) + 1;
-        p = (WCHAR *)tt_heap_alloc(chars * sizeof(WCHAR), false);
+        size_t b64_blob = 0, chars = 0, alloc_bytes = 0;
+        if (!cred_b64_len_checked(bi.cbBlob, &b64_blob) ||
+            !tt::checked_add((size_t)(3 + cred_b64_len(sizeof(DWORD)) + 1), b64_blob, &chars) ||
+            !tt::checked_mul(chars, sizeof(WCHAR), &alloc_bytes)) {
+            tt_set_last_error(ERROR_OUTOFMEMORY_);
+            return FALSE;
+        }
+        p = (WCHAR *)tt_heap_alloc(alloc_bytes, false);
         if (!p) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
         p[0] = '@'; p[1] = '@'; p[2] = (WCHAR)('A' + type);
         size_t n = cred_b64_encode((const BYTE *)&bi.cbBlob, sizeof(DWORD), p + 3);
@@ -1459,7 +1471,7 @@ static WINAPI BOOL tt_CredUnmarshalCredentialW(const WCHAR *cred, DWORD *type_ou
     }
     *out = nullptr;
     size_t total_len = 0;
-    if (!cred || !tt_safe_wcsnlen(cred, 131072, &total_len) || total_len < 3 || cred[0] != '@' || cred[1] != '@') {
+    if (!cred || !tt_safe_cwcsnlen(cred, SIZE_MAX / sizeof(WCHAR), &total_len) || total_len < 3 || cred[0] != '@' || cred[1] != '@') {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1512,8 +1524,9 @@ static WINAPI BOOL tt_CredUnmarshalCredentialW(const WCHAR *cred, DWORD *type_ou
     }
     if (t == BINARY_BLOB_CREDENTIAL_TYPE_) {
         DWORD sz = 0;
+        size_t need_b64 = 0;
         if (len < 8 || !cred_b64_decode(cred + 3, 6, (BYTE *)&sz) || sz == 0 ||
-            sz > MAX_MARSHAL_BLOB_ || len - 6 != cred_b64_len(sz)) {
+            !cred_b64_len_checked(sz, &need_b64) || len - 6 != need_b64) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -1544,20 +1557,27 @@ static WINAPI BOOL tt_CredUnmarshalCredentialW(const WCHAR *cred, DWORD *type_ou
 static WINAPI BOOL tt_CredUnmarshalCredentialA(const char *cred, DWORD *type_out, void **out)
 {
     size_t slen = 0;
-    if (!cred || !tt_safe_cstrnlen(cred, 131072, &slen)) {
+    if (!cred || !tt_safe_cstrnlen(cred, SIZE_MAX, &slen)) {
         if (type_out && tt_mem_writable(type_out, sizeof(DWORD))) *type_out = 0;
         if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr;
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::A16 w(cred);
-    return tt_CredUnmarshalCredentialW(w.c_str(), type_out, out);
+    std::u16string w;
+    if (!tt::try_str_reset_resize(w, slen)) {
+        if (type_out && tt_mem_writable(type_out, sizeof(DWORD))) *type_out = 0;
+        if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr;
+        tt_set_last_error(ERROR_OUTOFMEMORY_);
+        return FALSE;
+    }
+    for (size_t i = 0; i < slen; i++) w[i] = (char16_t)(unsigned char)cred[i];
+    return tt_CredUnmarshalCredentialW((const WCHAR *)w.c_str(), type_out, out);
 }
 
 static WINAPI BOOL tt_CredIsMarshaledCredentialW(const WCHAR *name)
 {
     size_t total_len = 0;
-    if (name && tt_safe_wcsnlen(name, 131072, &total_len) && total_len >= 4 &&
+    if (name && tt_safe_cwcsnlen(name, SIZE_MAX / sizeof(WCHAR), &total_len) && total_len >= 4 &&
         name[0] == '@' && name[1] == '@' && name[2] > 'A') {
         unsigned t = (unsigned)(name[2] - 'A');
         size_t len = total_len - 3;
@@ -1575,8 +1595,9 @@ static WINAPI BOOL tt_CredIsMarshaledCredentialW(const WCHAR *name)
                 return TRUE;
         } else if (t == BINARY_BLOB_CREDENTIAL_TYPE_) {
             DWORD sz = 0;
+            size_t need_b64 = 0;
             if (len >= 8 && cred_b64_decode(name + 3, 6, (BYTE *)&sz) && sz > 0 &&
-                sz <= MAX_MARSHAL_BLOB_ && len - 6 == cred_b64_len(sz) &&
+                cred_b64_len_checked(sz, &need_b64) && len - 6 == need_b64 &&
                 cred_b64_valid(name + 9, len - 6))
                 return TRUE;
         }
@@ -1588,12 +1609,17 @@ static WINAPI BOOL tt_CredIsMarshaledCredentialW(const WCHAR *name)
 static WINAPI BOOL tt_CredIsMarshaledCredentialA(const char *name)
 {
     size_t slen = 0;
-    if (!name || !tt_safe_cstrnlen(name, 131072, &slen)) {
+    if (!name || !tt_safe_cstrnlen(name, SIZE_MAX, &slen)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::A16 w(name);
-    return tt_CredIsMarshaledCredentialW(w.c_str());
+    std::u16string w;
+    if (!tt::try_str_reset_resize(w, slen)) {
+        tt_set_last_error(ERROR_OUTOFMEMORY_);
+        return FALSE;
+    }
+    for (size_t i = 0; i < slen; i++) w[i] = (char16_t)(unsigned char)name[i];
+    return tt_CredIsMarshaledCredentialW((const WCHAR *)w.c_str());
 }
 
 template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD flags, DWORD *count, CREDENTIAL_<C> ***out)

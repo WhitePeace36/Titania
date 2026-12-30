@@ -625,7 +625,7 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         bool full = false;
         {
             tt::ScopedLock l(lock);
-            if (range_count > MAX_RANGES - total_ranges) full = true;
+            if (range_count > MAX_RANGES - total_ranges || !tt::try_vec_grow(maps, maps.size() + 1)) full = true;
             else {
                 total_ranges += range_count;
                 maps.push_back(std::move(added));
@@ -645,7 +645,11 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
             add_ranges += mp->range_count;
         }
         tt::ScopedLock l(lock);
-        if (add_ranges > MAX_RANGES - total_ranges) return E_OUTOFMEMORY;
+        size_t want = 0;
+        if (add_ranges > MAX_RANGES - total_ranges ||
+            !tt::checked_add(maps.size(), add.size(), &want) ||
+            !tt::try_vec_grow(maps, want))
+            return E_OUTOFMEMORY;
         total_ranges += add_ranges;
         maps.insert(maps.end(), add.begin(), add.end());
         return S_OK;
@@ -653,12 +657,22 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
     HRESULT WINAPI CreateFontFallback(IDWriteFontFallback **fallback) override
     {
         if (!fallback || !tt_mem_writable(fallback, sizeof *fallback)) return E_INVALIDARG;
+        *fallback = nullptr;
         Mappings copy;
-        { tt::ScopedLock l(lock); copy = maps; }
+        {
+            tt::ScopedLock l(lock);
+            if (!tt::try_vec_grow(copy, maps.size())) return E_OUTOFMEMORY;
+            copy.assign(maps.begin(), maps.end());
+        }
         auto *res = new (std::nothrow) FontFallback(std::move(copy), owner_factory.get());
-        if (res) res->publish();
-        *fallback = res;
-        return res ? S_OK : E_OUTOFMEMORY;
+        if (!res) return E_OUTOFMEMORY;
+        res->publish();
+        IDWriteFontFallback *pub = res;
+        if (!tt_poke_copy(fallback, &pub, sizeof pub)) {
+            res->Release();
+            return E_INVALIDARG;
+        }
+        return S_OK;
     }
     ~FallbackBuilder() { pthread_mutex_destroy(&lock); }
 };
@@ -666,24 +680,35 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
 
 HRESULT dwrite_system_fallback(IDWriteFontFallback **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     static tt_dwrite_fallback::FontFallback *system = []() -> tt_dwrite_fallback::FontFallback * {
         auto m = tt::try_make_shared<tt_dwrite_fallback::Mapping>();
         if (!m) return nullptr;
         m->system = true;
-        auto *fb = new (std::nothrow) tt_dwrite_fallback::FontFallback({ std::move(m) });
+        tt_dwrite_fallback::Mappings ms;
+        if (!tt::try_vec_grow(ms, ms.size() + 1)) return nullptr;
+        ms.push_back(std::move(m));
+        auto *fb = new (std::nothrow) tt_dwrite_fallback::FontFallback(std::move(ms));
         if (!fb) return nullptr;
         fb->publish();
         return fb;
     }();
     if (!system) return E_OUTOFMEMORY;
     system->AddRef();
-    *out = system;
+    if (!tt_poke(out, static_cast<IDWriteFontFallback *>(system))) {
+        system->Release();
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 HRESULT dwrite_create_fallback_builder(IDWriteFontFallbackBuilder **out, tt::IUnknown *owner_factory)
 {
-    if (!out) return E_INVALIDARG;
-    *out = new (std::nothrow) tt_dwrite_fallback::FallbackBuilder(owner_factory);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
+    auto *fb = new (std::nothrow) tt_dwrite_fallback::FallbackBuilder(owner_factory);
+    if (!fb) { (void)tt_poke(out, (IDWriteFontFallbackBuilder *)nullptr); return E_OUTOFMEMORY; }
+    if (!tt_poke(out, static_cast<IDWriteFontFallbackBuilder *>(fb))) {
+        fb->Release();
+        return E_INVALIDARG;
+    }
+    return S_OK;
 }

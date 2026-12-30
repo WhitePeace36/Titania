@@ -72,7 +72,11 @@ bool get_provider(void *h, tt_wstr *printer_out)
 {
     tt::ScopedLock g(pt_mu);
     if (!h || !pt_providers.count((pt_provider *)h)) return false;
-    if (printer_out) *printer_out = ((pt_provider *)h)->printer_name;
+    if (printer_out) {
+        const tt_wstr &src = ((pt_provider *)h)->printer_name;
+        if (!tt::try_str_reserve(*printer_out, src.size())) return false;
+        *printer_out = src;
+    }
     return true;
 }
 
@@ -756,9 +760,21 @@ static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DW
 #if !TT_64
     p->owner_serial = tt_issuer();
 #endif
-    { tt::ScopedLock g(pt_mu); pt_providers.insert(p); }
-    *provider = p;
-    *used_version = 1;
+    {
+        tt::ScopedLock g(pt_mu);
+        if (!tt::try_alloc_probe(sizeof(pt_provider *) + 64u)) {
+            delete p;
+            return E_OUTOFMEMORY;
+        }
+        pt_providers.insert(p);
+    }
+    if ((probe_used && !tt_poke(used_version, (DWORD)1)) || !tt_poke(provider, (void *)p)) {
+        tt::ScopedLock g(pt_mu);
+        pt_providers.erase(p);
+        delete p;
+        return E_INVALIDARG;
+    }
+    if (!probe_used) *used_version = 1;
     return S_OK;
 }
 

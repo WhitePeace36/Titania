@@ -1673,6 +1673,7 @@ static WINAPI HRESULT tt_AppContainerRegisterSid(void *sid, const WCHAR *moniker
     if (it != g_ac_registry.end()) {
         return hr_from_win32(ERROR_ALREADY_EXISTS_KB2);
     }
+    if (!tt::try_hash_insert_probe(g_ac_registry)) return E_OUTOFMEMORY;
     g_ac_registry.emplace(std::move(key), AcRegEntry{ std::move(mon), std::move(disp) });
     return S_OK;
 }
@@ -1703,12 +1704,18 @@ static HRESULT ac_lookup_string(void *sid, WCHAR **out, bool want_display)
     if (!tt_sid_probe_copy(sid, sid_bytes, &err)) return hr_from_win32(err);
     if (!is_appcontainer_sid_bytes(sid_bytes.data(), sid_bytes.size())) return E_INVALIDARG;
 
+    std::string key;
+    if (!tt::try_str_reserve(key, sid_bytes.size())) return E_OUTOFMEMORY;
+    key.assign((const char *)sid_bytes.data(), sid_bytes.size());
+
     std::u16string val;
     {
         tt::ScopedLock lk(g_ac_mu);
-        auto it = g_ac_registry.find(sid_bytes_key(sid_bytes));
+        auto it = g_ac_registry.find(key);
         if (it == g_ac_registry.end()) return hr_from_win32(ERROR_NOT_FOUND_KB2);
-        val = want_display ? it->second.display_name : it->second.moniker;
+        const std::u16string &src = want_display ? it->second.display_name : it->second.moniker;
+        if (!tt::try_str_reserve(val, src.size())) return E_OUTOFMEMORY;
+        val = src;
     }
 
     size_t nbytes = (val.size() + 1) * sizeof(WCHAR);
@@ -2747,6 +2754,7 @@ static WINAPI LONG tt_SaveAlternatePackageRootPath(const WCHAR *rootPath)
     for (const auto &r : g_alt_pkg_roots) {
         if (eq_ascii_ci(r, root)) return ERROR_SUCCESS;
     }
+    if (!tt::try_vec_grow(g_alt_pkg_roots, g_alt_pkg_roots.size() + 1)) return ERROR_NOT_ENOUGH_MEMORY;
     g_alt_pkg_roots.push_back(std::move(root));
     return ERROR_SUCCESS;
 }
@@ -2758,6 +2766,12 @@ static WINAPI LONG tt_GetAlternatePackageRoots(UINT32 *bufferLength, WCHAR *buff
     std::u16string joined;
     {
         tt::ScopedLock lk(g_status_mu);
+        size_t total = 0;
+        for (size_t i = 0; i < g_alt_pkg_roots.size(); i++) {
+            size_t add = g_alt_pkg_roots[i].size() + (i > 0 ? 1u : 0u);
+            if (!tt::checked_add(total, add, &total)) return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        if (!tt::try_str_reserve(joined, total)) return ERROR_NOT_ENOUGH_MEMORY;
         for (size_t i = 0; i < g_alt_pkg_roots.size(); i++) {
             if (i > 0) joined += u';';
             joined += g_alt_pkg_roots[i];
@@ -3306,9 +3320,20 @@ static WINAPI HRESULT_W705 tt_TryCreatePackageDependency(HANDLE user, const WCHA
     std::u16string id = am_ascii_to_u16(tmp);
     WCHAR *dup = am_heap_dup_wstr(id);
     if (!dup) return (HRESULT_W705)0x8007000E;
+    std::u16string id_val;
+    if (!tt::try_str_reserve(id_val, id.size())) {
+        tt_heap_free(dup);
+        return (HRESULT_W705)0x8007000E;
+    }
+    id_val = id;
     {
         tt::ScopedLock lk(g_pkgdep_lock);
-        g_pkgdeps[id] = { id, fam, full, {} };
+        if (!tt::try_hash_insert_probe(g_pkgdeps)) {
+            lk.unlock();
+            tt_heap_free(dup);
+            return (HRESULT_W705)0x8007000E;
+        }
+        g_pkgdeps.emplace(std::move(id), PkgDepEntry{ std::move(id_val), std::move(fam), std::move(full), {} });
     }
     *depIdOut = dup;
     return 0;
@@ -3326,9 +3351,8 @@ static WINAPI HRESULT_W705 tt_DeletePackageDependency(const WCHAR *depId)
 {
     std::u16string id;
     if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
-    pthread_mutex_lock(&g_pkgdep_lock);
+    tt::ScopedLock lk(g_pkgdep_lock);
     g_pkgdeps.erase(id);
-    pthread_mutex_unlock(&g_pkgdep_lock);
     return 0;
 }
 
@@ -3344,23 +3368,28 @@ static WINAPI HRESULT_W705 tt_AddPackageDependency(const WCHAR *depId, INT32 ran
     }
     std::u16string id;
     if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
-    std::u16string fn;
+    std::u16string fn, fn_ctx;
     uintptr_t k = 0;
-    pthread_mutex_lock(&g_pkgdep_lock);
-    auto it = g_pkgdeps.find(id);
-    if (it == g_pkgdeps.end()) { pthread_mutex_unlock(&g_pkgdep_lock); return (HRESULT_W705)0x80070490; }
-    fn = it->second.full_name;
-    k = g_pkgdep_next_ctx; g_pkgdep_next_ctx += 4;
-    if (!g_pkgdep_next_ctx) g_pkgdep_next_ctx = 0x50440001u;
-    g_pkgdep_ctxs[k] = { id, fn, rank };
-    pthread_mutex_unlock(&g_pkgdep_lock);
+    {
+        tt::ScopedLock lk(g_pkgdep_lock);
+        auto it = g_pkgdeps.find(id);
+        if (it == g_pkgdeps.end()) return (HRESULT_W705)0x80070490;
+        if (!tt::try_str_reserve(fn, it->second.full_name.size()) ||
+            !tt::try_str_reserve(fn_ctx, it->second.full_name.size()) ||
+            !tt::try_hash_insert_probe(g_pkgdep_ctxs))
+            return (HRESULT_W705)0x8007000E;
+        fn = it->second.full_name;
+        fn_ctx = it->second.full_name;
+        k = g_pkgdep_next_ctx; g_pkgdep_next_ctx += 4;
+        if (!g_pkgdep_next_ctx) g_pkgdep_next_ctx = 0x50440001u;
+        g_pkgdep_ctxs.emplace(k, PkgDepCtx{ std::move(id), std::move(fn_ctx), rank });
+    }
     WCHAR *dup = nullptr;
     if (pkgFullNameOut) {
         dup = am_heap_dup_wstr(fn);
         if (!dup) {
-            pthread_mutex_lock(&g_pkgdep_lock);
+            tt::ScopedLock lk(g_pkgdep_lock);
             g_pkgdep_ctxs.erase(k);
-            pthread_mutex_unlock(&g_pkgdep_lock);
             return (HRESULT_W705)0x8007000E;
         }
     }
@@ -3378,9 +3407,11 @@ static WINAPI HRESULT_W705 tt_AddPackageDependency2(const WCHAR *depId, INT32 ra
 static WINAPI HRESULT_W705 tt_RemovePackageDependency(HANDLE ctx)
 {
     if (!ctx) return (HRESULT_W705)0x80070057;
-    pthread_mutex_lock(&g_pkgdep_lock);
-    bool erased = g_pkgdep_ctxs.erase((uintptr_t)ctx) > 0;
-    pthread_mutex_unlock(&g_pkgdep_lock);
+    bool erased = false;
+    {
+        tt::ScopedLock lk(g_pkgdep_lock);
+        erased = g_pkgdep_ctxs.erase((uintptr_t)ctx) > 0;
+    }
     if (erased) g_pkg_graph_rev.fetch_add(1, std::memory_order_acq_rel);
     return erased ? 0 : (HRESULT_W705)0x80070006;
 }
@@ -3392,10 +3423,14 @@ static WINAPI HRESULT_W705 tt_GetResolvedPackageFullNameForPackageDependency(con
     std::u16string id;
     if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
     std::u16string fn;
-    pthread_mutex_lock(&g_pkgdep_lock);
-    auto it = g_pkgdeps.find(id);
-    if (it != g_pkgdeps.end()) fn = it->second.full_name;
-    pthread_mutex_unlock(&g_pkgdep_lock);
+    {
+        tt::ScopedLock lk(g_pkgdep_lock);
+        auto it = g_pkgdeps.find(id);
+        if (it != g_pkgdeps.end()) {
+            if (!tt::try_str_reserve(fn, it->second.full_name.size())) return (HRESULT_W705)0x8007000E;
+            fn = it->second.full_name;
+        }
+    }
     if (fn.empty()) return (HRESULT_W705)0x80070490;
     *pkgFullNameOut = am_heap_dup_wstr(fn);
     return *pkgFullNameOut ? 0 : (HRESULT_W705)0x8007000E;
@@ -3412,10 +3447,14 @@ static WINAPI HRESULT_W705 tt_GetIdForPackageDependencyContext(HANDLE ctx, WCHAR
     *depIdOut = nullptr;
     if (!ctx) return (HRESULT_W705)0x80070057;
     std::u16string id;
-    pthread_mutex_lock(&g_pkgdep_lock);
-    auto it = g_pkgdep_ctxs.find((uintptr_t)ctx);
-    if (it != g_pkgdep_ctxs.end()) id = it->second.dep_id;
-    pthread_mutex_unlock(&g_pkgdep_lock);
+    {
+        tt::ScopedLock lk(g_pkgdep_lock);
+        auto it = g_pkgdep_ctxs.find((uintptr_t)ctx);
+        if (it != g_pkgdep_ctxs.end()) {
+            if (!tt::try_str_reserve(id, it->second.dep_id.size())) return (HRESULT_W705)0x8007000E;
+            id = it->second.dep_id;
+        }
+    }
     if (id.empty()) return (HRESULT_W705)0x80070006;
     *depIdOut = am_heap_dup_wstr(id);
     return *depIdOut ? 0 : (HRESULT_W705)0x8007000E;
@@ -3446,13 +3485,19 @@ static WINAPI HRESULT_W705 tt_AddPackageNameAliasesByPackageDependency(const WCH
         const WCHAR *ptr = nullptr;
         if (!tt_probe_read_val(&aliases[i], &ptr)) return (HRESULT_W705)0x80070057;
         std::u16string a;
-        if (am_read_wstr(ptr, a, 256) && !a.empty()) parsed.push_back(std::move(a));
+        if (am_read_wstr(ptr, a, 256) && !a.empty()) {
+            if (!tt::try_vec_grow(parsed, parsed.size() + 1)) return (HRESULT_W705)0x8007000E;
+            parsed.push_back(std::move(a));
+        }
     }
-    pthread_mutex_lock(&g_pkgdep_lock);
+    tt::ScopedLock lk(g_pkgdep_lock);
     auto it = g_pkgdeps.find(id);
-    if (it == g_pkgdeps.end()) { pthread_mutex_unlock(&g_pkgdep_lock); return (HRESULT_W705)0x80070490; }
+    if (it == g_pkgdeps.end()) return (HRESULT_W705)0x80070490;
+    size_t want = 0;
+    if (!tt::checked_add(it->second.aliases.size(), parsed.size(), &want) ||
+        !tt::try_vec_grow(it->second.aliases, want))
+        return (HRESULT_W705)0x8007000E;
     for (auto &a : parsed) it->second.aliases.push_back(std::move(a));
-    pthread_mutex_unlock(&g_pkgdep_lock);
     return 0;
 }
 

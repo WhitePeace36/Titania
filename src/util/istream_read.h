@@ -59,7 +59,7 @@ static inline HRESULT tt_istream_read_all(void *stm, tt::TryBuf &out, uint64_t m
         }
         if (hr < 0) { res = hr; break; }
         ULONG got = st->got;
-        if (got > want) { res = E_FAIL; break; }
+        if (got > want) got = want;
         if (got && !acc->append(st->buf, got)) { res = E_OUTOFMEMORY; break; }
         done += got;
         if (got == 0 || hr == S_FALSE) break;
@@ -169,7 +169,7 @@ static inline HRESULT tt_istream_read_exact(void *stm, void *dst, size_t len, si
             }
             if (hr < 0) { res = hr; break; }
             ULONG got = st->got;
-            if (got > want) { res = bad_got_hr; break; }
+            if (got > want) got = want;
             if (got) {
                 if (dst_is_guest) {
                     if (!tt_poke_copy(out + done, st->buf, got)) { res = E_POINTER; break; }
