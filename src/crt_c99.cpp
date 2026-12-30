@@ -8,6 +8,7 @@
 #include "crt_refuse.h"
 #include "titania.h"
 #include "crt_x87.h"
+#include "util/keep_errno.h"
 #include "util/open_eintr.h"
 #include <complex>
 #include <math.h>
@@ -414,17 +415,19 @@ int console_key(bool wide)                     /* -2: no console, the bytes of s
     pushed = (int)(k >> 8 & 0xFF);
     return (int)(k & 0xFF);
 }
-int con_out() { static int fd = -2; if (fd == -2) { int t = tt_open_eintr("/dev/tty", O_WRONLY | O_CLOEXEC | O_NOCTTY); fd = t >= 0 ? t : 1; } return fd; }
+int con_out() { static int fd = -2; if (fd == -2) { tt::KeepErrno ke; int t = tt_open_eintr("/dev/tty", O_WRONLY | O_CLOEXEC | O_NOCTTY); fd = t >= 0 ? t : 1; } return fd; }
 int raw_byte()
 {
     struct termios old, raw;
     int r;
     bool tty = tt_tty_fg();
     if (tty) {
+        tt::KeepErrno ke;
         do { r = tcgetattr(0, &old); } while (r < 0 && errno == EINTR);
         tty = !r;
     }
     if (tty) {
+        tt::KeepErrno ke;
         raw = old;
         raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
         raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0;
@@ -435,6 +438,7 @@ int raw_byte()
     ssize_t n;
     do { n = tt_pipe_raw_read(0, &c, 1, nullptr); } while (n < 0 && errno == EINTR);
     if (tty && tt_tty_fg()) {
+        tt::KeepErrno ke;
         do { r = tcsetattr(0, TCSANOW, &old); } while (r < 0 && errno == EINTR);
     }
     return n == 1 ? (c == '\n' ? '\r' : c) : -1;

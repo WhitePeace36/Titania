@@ -2387,7 +2387,11 @@ static WINAPI NTSTATUS tt_NtCreateMailslotFile(HANDLE *out, ULONG access, const 
         if (!rr) return ST_INVALID_HANDLE;
     }
     if (!has_name) return (NTSTATUS)0xC000003B; /* STATUS_OBJECT_PATH_SYNTAX_BAD */
+    if ((oa_copy.Attributes & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return ST_PRIVILEGE_NOT_HELD;
     if (!access) return ST_ACCESS_DENIED;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return ST_PRIVILEGE_NOT_HELD;
 
     extern NTSTATUS tt_mailslot_create_nt(HANDLE *out, ULONG access, const std::u16string &name, ULONG oa_attrs, const void *sd,
                                           void *iosb_ptr, ULONG options, ULONG quota, ULONG max_msg_size, int64_t timeout);

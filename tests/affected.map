@@ -25435,3 +25435,12 @@ src/seh.cpp                            ^test_wwm_dosdev_lfh_1440\b
 src/ntdll.cpp                          ^test_wwm_dosdev_lfh_1440\b
 src/kernel32_heap.cpp                  ^test_wwm_dosdev_lfh_1440\b
 tests/test_wwm_dosdev_lfh_1440.c       ^test_wwm_dosdev_lfh_1440\b
+src/ntdll_proc_rtl.cpp                ^test_h55_p0_atend_crt_1440\b
+src/ws2_32_dns.cpp                    ^test_h55_p0_atend_crt_1440\b
+src/comm.cpp                          ^test_h55_p0_atend_crt_1440\b
+src/vulkan.cpp                        ^test_h55_p0_atend_crt_1440\b
+src/sync.cpp                          ^test_h55_p0_atend_crt_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h55_p0_atend_crt_1440\b
+src/console_input.cpp                 ^test_h55_p0_atend_crt_1440\b
+src/crt_c99.cpp                       ^test_h55_p0_atend_crt_1440\b
+tests/test_h55_p0_atend_crt_1440.c    ^test_h55_p0_atend_crt_1440\b

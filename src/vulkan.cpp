@@ -25,6 +25,7 @@
 #include "util/unwind_undo.h"
 #include "util/code_ptr.h"
 #include "util/io_threads.h"
+#include "util/plain_lock.h"
 #include "util/poll_eintr.h"
 #include "util/open_eintr.h"
 #include "util/rwlock.h"
@@ -41,6 +42,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include <vulkan/vulkan.h>
@@ -8631,7 +8633,7 @@ struct rswap {
     /* present-wait & VK_EXT_present_timing state (protected by mu; never held across poll/driver calls) */
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    bool reading = false;   /* one thread at a time reads r->sock via tt_xp_recv(..., 0); it cannot be terminated meanwhile */
+    bool reading = false;   /* one thread at a time reads r->sock via tt_xp_recv(..., 0); cleared by at_end UnwindUndo on unwind */
     tt_io_threads polling;  /* one thread at a time sleeps in poll(r->sock, timeout) */
     uint64_t completed_present_id = 0;
     uint32_t refresh_ns = 0;
@@ -8978,22 +8980,27 @@ timespec mono_deadline(uint64_t add_ns)
     ts.tv_nsec = (long)(nsec % 1000000000ull);
     return ts;
 }
+static void rswap_reading_undo(void *p)
+{
+    auto *r = static_cast<rswap *>(p);
+    if (!r) return;
+    tt::PlainLock l(r->mu);
+    r->reading = false;
+    pthread_cond_broadcast(&r->cv);
+}
 /* Non-blocking drain of every datagram queued on r->sock. Serialised via r->reading so two
  * threads (acquire + vkWaitForPresentKHR) never race tt_xp_recv on the same socket. */
 bool drain_nonblock(rswap *r, bool *got_any = NULL)
 {
     if (got_any) *got_any = false;
-    struct ns_guard {
-        bool on = false;
-        void enter() { tt_nosuspend_enter(); on = true; }
-        ~ns_guard() { if (on) tt_nosuspend_leave(); }
-    } ns;
+    tt::UnwindUndo read_undo(nullptr, rswap_reading_undo, /*at_end=*/true);
     {
         tt::ScopedLock l(r->mu);
-        while (r->reading) pthread_cond_wait(&r->cv, &r->mu);
-        if (r->lost) return false;
-        ns.enter();   /* only once we own r->reading: waiting above stays suspendable/terminatable */
+        while (r->reading && !tt_process_only_exiter())
+            tt_cond_wait_look(&r->cv, &r->mu);
+        if (r->lost || r->reading) return false;
         r->reading = true;
+        read_undo.held(r);
     }
     bool lost = false;
     for (;;) {
@@ -9070,6 +9077,7 @@ bool drain_nonblock(rswap *r, bool *got_any = NULL)
     tt::ScopedLock l(r->mu);
     if (lost) r->lost = true;
     r->reading = false;
+    read_undo.end();
     pthread_cond_broadcast(&r->cv);
     return !r->lost;
 }

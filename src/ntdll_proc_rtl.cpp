@@ -22,6 +22,7 @@
 #include "util/guest_raise.h"
 #include "util/handle_rights.h"
 #include "util/peek_len.h"
+#include "util/retire_drain.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -50,6 +51,7 @@
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
 extern bool tt_process_only_exiter(void);
+extern __thread bool tt_unwind_ending;
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 struct tt_heap_debug_info_ {
@@ -1322,6 +1324,7 @@ struct alignas(64) RcuDomain {
     alignas(64) uint32_t waiting[2] = { 0, 0 };
     uint32_t drain_seq[2] = { 0, 0 };
     alignas(64) uint32_t sync_lock = 0; /* 0 = free, 1 = held, 2 = held with waiters */
+    RcuDomain *next_retired = nullptr;
     RcuStripe stripes[RCU_STRIPES];
 };
 struct RcuCacheSlot {
@@ -1423,9 +1426,38 @@ static inline void rcu_domain_release(RcuDomain *d)
         rcu_domain_finish_free(d);
 }
 
+static RcuDomain *g_rcu_retired_head = nullptr;
+
+static void rcu_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_rcu_retired_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    RcuDomain *list = __atomic_exchange_n(&g_rcu_retired_head, (RcuDomain *)nullptr, __ATOMIC_ACQ_REL);
+    if (!list) return;
+    if (!rcu_wait_lookups_quiesce()) return;
+    while (list) {
+        RcuDomain *nx = list->next_retired;
+        if (rcu_domain_is_idle(list))
+            delete list;
+        list = nx;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_rcu_domain_drain_hook, rcu_drain_retired)
+
+static void rcu_domain_retire(RcuDomain *d)
+{
+    RcuDomain *head = __atomic_load_n(&g_rcu_retired_head, __ATOMIC_RELAXED);
+    do { d->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_rcu_retired_head, &head, d, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_rcu_domain_drain_hook);
+}
+
 static void rcu_domain_release_cb(void *p)
 {
-    rcu_domain_release(static_cast<RcuDomain *>(p));
+    RcuDomain *d = static_cast<RcuDomain *>(p);
+    if (!d) return;
+    if (__atomic_sub_fetch(&d->refs, 1u, __ATOMIC_ACQ_REL) == 0u)
+        rcu_domain_retire(d);
 }
 
 static RcuDomain *rcu_domain_get_slow(void *domain, bool create, tt::UnwindUndo *ref_undo = nullptr)
@@ -1507,6 +1539,7 @@ static void rcu_sync_unlock(void *p)
 
 static WINAPI void *tt_RtlRcuAllocate(SIZE_T size)
 {
+    rcu_drain_retired();
     void *p = tt_heap_alloc(size ? size : 1, true);
     if (!p) return nullptr;
     bool ok = false;
@@ -1523,6 +1556,7 @@ static WINAPI void *tt_RtlRcuAllocate(SIZE_T size)
 }
 static WINAPI void tt_RtlRcuFree(void *p)
 {
+    rcu_drain_retired();
     if (!p) return;
     bool owned = false;
     { tt::ScopedLock l(g_rtl_rcu_alloc_mu); owned = (g_rtl_rcu_allocs.erase(p) != 0); }

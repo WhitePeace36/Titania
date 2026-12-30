@@ -16,6 +16,7 @@
 #include "nt_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/keep_errno.h"
 #include "util/mb_tail.h"
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
@@ -60,6 +61,7 @@ static bool is_null_dev(const struct stat &st)
 {
     if (!S_ISCHR(st.st_mode)) return false;
     static const dev_t null_rdev = []() -> dev_t {
+        tt::KeepErrno ke;
         struct stat ns;
         return stat("/dev/null", &ns) == 0 && S_ISCHR(ns.st_mode) ? ns.st_rdev : (dev_t)-1;
     }();
@@ -68,6 +70,7 @@ static bool is_null_dev(const struct stat &st)
 
 DWORD tt_console_io_error(HANDLE h, DWORD file_err)
 {
+    tt::KeepErrno ke;
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     struct stat st;
     if (!o || o->u.file.fd < 0 || fstat(o->u.file.fd, &st)) return o && o->u.file.pipe ? ERROR_INVALID_FUNCTION : ERROR_INVALID_HANDLE;
@@ -282,7 +285,7 @@ tt_object *cib_cur;
 void cib_destroy(void *p) { tt_console_sess_release((tt_console_sess *)p); }
 static bool is_pcon() { return tt_pcon_in_fd() >= 0; }
 /* no terminal on stdin: the input is the queue alone; fd 0 holds the program's data and is never read as keys */
-bool headless() { if (is_pcon()) return false; static const bool h = !isatty(0); return h; }
+bool headless() { if (is_pcon()) return false; static const bool h = [] { tt::KeepErrno ke; return !isatty(0); }(); return h; }
 
 /* ---- waits on console handles (WaitForSingleObject): a handle is signaled while events are queued. sync.cpp reports the
  * objects threads wait for (waited: one entry each, valid while it is there because its waiter holds a reference).
@@ -752,7 +755,7 @@ void window_event_if_resized()
     resized = 0;
     if (!(tt_console_input_mode() & ENABLE_WINDOW_INPUT)) return;
     struct winsize ws = {};
-    if (ioctl(1, TIOCGWINSZ, &ws) || !ws.ws_col) return;
+    { tt::KeepErrno ke; if (ioctl(1, TIOCGWINSZ, &ws) || !ws.ws_col) return; }
     INPUT_RECORD_ r = {};
     r.EventType = WINDOW_BUFFER_SIZE_EVENT;
     r.Event.Size.X = (short)ws.ws_col; r.Event.Size.Y = (short)ws.ws_row;

@@ -38,7 +38,7 @@ static const struct { const char *name, *text; } table[] = {
     { "_o__atoi64", "0 e22|0|0|0 e22|AV|0|0|0|0 e22|0" },
     { "_o__cgets", "0 e22|||0 e22|||||0 e22" },
     { "_o__cgets_s", "22 e22|AV|22 e22|AV|AV|AV|AV|22 e22|AV|AV" },
-    { "_o__cgetws", "0 e22|0 e25|0 e25|0 e22|AV|AV|0 e25|0 e25|0 e22|0 e25" },
+    { "_o__cgetws", "0 e22|0|0|0 e22|AV|AV|0|0|0 e22|0" },
     { "_o__cgetws_s", "22 e22|AV|22 e22|AV|AV|AV|AV|22 e22|AV|AV" },
     { "_o__chdir", "-1 e22|||-1 e22|||||-1 e22" },
     { "_o__chdrive", "-1 e13|-1 e13|-1 e13|-1 e13|-1 e13|-1 e13|-1 e13|-1 e13|-1 e13|-1 e13" },

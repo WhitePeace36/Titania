@@ -1170,10 +1170,8 @@ static void async_start_undo(void *p)
             own_free = true;
         }
     }
-    if (own_free) {
-        if (tt_unwind_ending) async_retire(q);
-        else delete q;
-    }
+    if (own_free)
+        async_retire(q);
 }
 static HANDLE async_start(async_req *q)
 {
