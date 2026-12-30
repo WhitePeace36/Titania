@@ -1081,7 +1081,7 @@ public:
     void unregister_cb(IXAudio2EngineCallback *cb)
     {
         EngineHold l(e->lock);
-        for (size_t i = 0; i < e->cbs.size(); i++) if (e->cbs[i] == cb) { e->cbs.erase(e->cbs.begin() + i); break; }
+        for (size_t i = 0; i < e->cbs.size(); i++) if (e->cbs[i] == cb) { if (i + 1 < e->cbs.size()) e->cbs[i] = e->cbs.back(); e->cbs.pop_back(); break; }
         e->wait_idle(cb, true, false);   /* the application may free it once this returns */
     }
     HRESULT create_source(IXAudio2SourceVoice **out, const WAVEFORMATEX *wf, UINT32 flags, float max_ratio, IXAudio2VoiceCallback *cb,

@@ -41,7 +41,7 @@ extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));    
 namespace {
 constexpr int ENOMEM_ = 12, EINVAL_ = 22, ERANGE_ = 34;
 constexpr size_t MAX_FMT_INT = (size_t)0x7FFFFFFFu;   /* printf family returns int (INT_MAX chars max) */
-int *crt_errno() { static void *slot; return tt::builtin_fn<int *(CDECL *)(void)>(slot, "msvcrt", "_errno")(); }
+WINAPI int *crt_errno() { static void *slot; return tt::builtin_fn<int *(CDECL *)(void)>(slot, "msvcrt", "_errno")(); }
 static CDECL __attribute__((noinline, cold)) void set_errno(int e) { *crt_errno() = e; }
 static CDECL __attribute__((noinline, cold)) void fail_invalid_param(int e) { tt_crt_invalid_parameter(); *crt_errno() = e; }
 static CDECL __attribute__((noinline, cold)) void out_buf_free_cold(void *p) { free(p); }

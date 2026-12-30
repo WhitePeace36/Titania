@@ -62,7 +62,7 @@ static CrtLocaleLowData *crt_locale_low(void)
 }
 #endif
 
-namespace tt_crt { int crt_einval(int e = EINVAL); extern int mb_cur_max_var; extern WORD *ctype_ptr; }   /* msvcrt.cpp, msvcrt_str.cpp */
+namespace tt_crt { WINAPI int crt_einval(int e = EINVAL); extern int mb_cur_max_var; extern WORD *ctype_ptr; }   /* msvcrt.cpp, msvcrt_str.cpp */
 using tt_crt::crt_einval;
 namespace {
 struct crt_refcount { char *locale; WCHAR *wlocale; int32_t *refcount, *wrefcount; };   /* Windows long: 32 bits */
@@ -473,7 +473,7 @@ struct crt_locale_state {
     pthread_mutex_t pctype_fast_lock = PTHREAD_MUTEX_INITIALIZER;
 };
 crt_locale_state loc_state[2];
-static void pctype_fast_refresh(bool ucrt)
+static WINAPI void pctype_fast_refresh(bool ucrt)
 {
     int u = ucrt ? 1 : 0;
     crt_locale_state &st = loc_state[u];
@@ -488,7 +488,7 @@ static void pctype_fast_refresh(bool ucrt)
     pthread_mutex_unlock(&st.pctype_fast_lock);
 }
 void sync_legacy_globals(const crt_locinfo *li);
-crt_locinfo *c_locale()
+WINAPI crt_locinfo *c_locale()
 {
     crt_locinfo *li = c_locinfo.load(std::memory_order_acquire);
     if (!li) {
@@ -510,12 +510,12 @@ bool per_thread(bool ucrt)
     int u = ucrt ? 1 : 0;
     return thread_mode[u] ? thread_mode[u] == 1 : loc_state[u].default_per_thread.load(std::memory_order_relaxed) != 0;
 }
-crt_locinfo *global(bool ucrt)
+WINAPI crt_locinfo *global(bool ucrt)
 {
     crt_locinfo *g = loc_state[ucrt ? 1 : 0].global_locinfo.load(std::memory_order_acquire);
     return g ? g : c_locale();
 }
-crt_locinfo *current(bool ucrt)
+WINAPI crt_locinfo *current(bool ucrt)
 {
     int u = ucrt ? 1 : 0;
     if (per_thread(ucrt)) { if (!thread_locinfo[u]) thread_locinfo[u] = global(ucrt); return thread_locinfo[u]; }
@@ -545,7 +545,7 @@ void sync_legacy_globals(const crt_locinfo *li)
         __atomic_store_n(mb, li->mb_cur_max, __ATOMIC_RELEASE);
 #endif
 }
-void set_current(bool ucrt, crt_locinfo *li)
+WINAPI void set_current(bool ucrt, crt_locinfo *li)
 {
     int u = ucrt ? 1 : 0;
     if (per_thread(ucrt)) thread_locinfo[u] = li;
@@ -789,7 +789,7 @@ template <crt_dll D> static char *setlocale_(int cat, const char *s, bool ucrt)
 }
 static CDECL char *tt_setlocale(int cat, const char *s) { return setlocale_<CRT_MSVCRT>(cat, s, false); }
 static CDECL char *ucrt_setlocale(int cat, const char *s) { return setlocale_<CRT_UCRT>(cat, s, true); }
-void crt_lconv_init_unsigned(void)
+WINAPI void crt_lconv_init_unsigned(void)
 {
     c_locale();
     tt::ScopedLock l(intern_lock);

@@ -40,12 +40,12 @@ extern unsigned crt_abort_flags;   /* _set_abort_behavior (msvcrt_file.cpp) */
 namespace tt_crt {
 extern __thread int *tls_errno __attribute__((tls_model("local-exec")));   /* &errno of this thread, NULL before the first use (msvcrt.cpp) */
 CDECL int *tt__errno(void);
-int crt_einval(int e = EINVAL);   /* a parameter the CRT validates: the invalid-parameter handler, then errno; returns e */
+WINAPI int crt_einval(int e = EINVAL);   /* a parameter the CRT validates: the invalid-parameter handler, then errno; returns e */
 /* defined in one file of the msvcrt.cpp group and used by the others */
 /* errno at the CRT boundary: Windows' values (ENOTEMPTY 41, ENAMETOOLONG 38, EILSEQ 42, ...), never the host's */
 int crt_host_errno(int host);                 /* msvcrt.cpp: a host errno as the Windows CRT's */
 int crt_dosmaperr(DWORD win);                 /* msvcrt_io.cpp: _doserrno = win, errno = _dosmaperr(win); returns -1 */
-const char *crt_strerror(int e, bool ucrt = false);   /* msvcrt.cpp: the CRT's message (_sys_errlist; ucrt: + 100-140) */
+WINAPI const char *crt_strerror(int e, bool ucrt = false);   /* msvcrt.cpp: the CRT's message (_sys_errlist; ucrt: + 100-140) */
 ms_tm *crt_time_conv(int64_t t, int64_t max, bool local, ms_tm *out);
 extern WORD *ctype_ptr;
 extern int mb_cur_max_var;
@@ -89,7 +89,7 @@ CDECL WCHAR *tt__wgetenv(const WCHAR *n);
 /* the CRT's environment tables (msvcrt_str.cpp): NULL until env_init made that one */
 extern char **crt_environ, **crt_initenv;
 extern WCHAR **crt_wenviron, **crt_winitenv;
-void env_init(bool wide);
+WINAPI void env_init(bool wide);
 char *env_dup_a(const char *n);     /* malloc'd copy of the value, NULL when unset */
 WCHAR *env_dup_w(const WCHAR *n);
 WCHAR *env_dup_for(const WCHAR *name, bool wide);   /* the runtime's own readers: from the caller's kind of table */

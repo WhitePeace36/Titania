@@ -3984,7 +3984,7 @@ public:
             tt::ScopedLock l(sess_lock);
             auto erase_from = [&](Session *target) {
                 for (size_t i = 0; i < target->events.size(); i++)
-                    if (target->events[i]->ptr == cb) { found = target->events[i]; target->events.erase(target->events.begin() + i); break; }
+                    if (target->events[i]->ptr == cb) { found = target->events[i]; if (i + 1 < target->events.size()) target->events[i] = target->events.back(); target->events.pop_back(); break; }
             };
             erase_from(s);
             if (!found && (Session *)s != s_) erase_from(s_);
@@ -4478,7 +4478,7 @@ public:
         {
             tt::ScopedLock l(be.lock);
             for (size_t i = 0; i < be.vol_cbs.size(); i++)
-                if (be.vol_cbs[i].first == d_ && be.vol_cbs[i].second->ptr == cb) { found = be.vol_cbs[i].second; be.vol_cbs.erase(be.vol_cbs.begin() + i); break; }
+                if (be.vol_cbs[i].first == d_ && be.vol_cbs[i].second->ptr == cb) { found = be.vol_cbs[i].second; if (i + 1 < be.vol_cbs.size()) be.vol_cbs[i] = be.vol_cbs.back(); be.vol_cbs.pop_back(); break; }
         }
         if (!found) return E_INVALIDARG;
         found->release();
@@ -4711,7 +4711,7 @@ public:
         {
             tt::ScopedLock sl(sess_lock);
             for (size_t i = 0; i < sess_cbs.size(); i++)
-                if (sess_cbs[i].first == d_ && sess_cbs[i].second->ptr == cb) { found = sess_cbs[i].second; sess_cbs.erase(sess_cbs.begin() + i); break; }
+                if (sess_cbs[i].first == d_ && sess_cbs[i].second->ptr == cb) { found = sess_cbs[i].second; if (i + 1 < sess_cbs.size()) sess_cbs[i] = sess_cbs.back(); sess_cbs.pop_back(); break; }
         }
         if (!found) return E_INVALIDARG;
         found->release();
@@ -6215,7 +6215,7 @@ public:
         bool found = false;
         {
             tt::ScopedLock lk(be.lock);
-            for (size_t i = 0; i < be.dev_cbs.size(); i++) if (be.dev_cbs[i] == cb) { found = true; be.dev_cbs.erase(be.dev_cbs.begin() + i); break; }
+            for (size_t i = 0; i < be.dev_cbs.size(); i++) if (be.dev_cbs[i] == cb) { found = true; if (i + 1 < be.dev_cbs.size()) be.dev_cbs[i] = be.dev_cbs.back(); be.dev_cbs.pop_back(); break; }
         }
         if (!found) return E_NOTFOUND;
         /* Wait for any in-flight notify_main job to finish before returning so callers can

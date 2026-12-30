@@ -1110,7 +1110,7 @@ public:
         return S_OK;
     }
 
-    HRESULT unadvise(DWORD cookie)
+    HRESULT WINAPI unadvise(DWORD cookie)
     {
         if (cookie == TF_INVALID_COOKIE_) return E_INVALIDARG;
         ComBox<IUnknown> rel;

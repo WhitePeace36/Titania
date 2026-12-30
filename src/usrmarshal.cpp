@@ -37,11 +37,11 @@ constexpr DWORD RPC_S_INVALID_TAG = 1733, RPC_S_INVALID_BOUND = 1734, RPC_X_BAD_
                 RPC_S_CANNOT_SUPPORT = 1764, RPC_X_NULL_REF_POINTER = 1780, STATUS_ACCESS_VIOLATION_ = 0xC0000005u;
 constexpr DWORD DV_E_CLIPFORMAT_ = 0x8004006A;
 
-static __attribute__((noinline)) void raise(DWORD code)
+static WINAPI __attribute__((noinline)) void raise(DWORD code)
 {
     ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(code, 0, 0, nullptr);
 }
-static __attribute__((noinline)) void raise_av(const void *addr) { tt_raise_av(false, addr); }
+static WINAPI __attribute__((noinline)) void raise_av(const void *addr) { tt_raise_av(false, addr); }
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 ULONG flags_val(const ULONG *flags) { return (flags && tt_mem_readable(flags, sizeof(ULONG))) ? *flags : 0u; }
 DWORD ctx_of(const ULONG *flags) { return flags_val(flags) & 0xFFFFu; }

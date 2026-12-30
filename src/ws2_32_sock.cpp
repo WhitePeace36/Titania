@@ -1152,7 +1152,8 @@ static void snd_rest_run(int chan, std::vector<snd_rest> v)
             setsockopt(r.fd, SOL_SOCKET, SO_LINGER, r.off < r.len ? &reset : &r.lg, sizeof reset);
             close_sock_fd(r.fd, false);
             if (r.mapped) munmap(r.buf, r.len); else free(r.buf);
-            v.erase(v.begin() + (ptrdiff_t)i);
+            if (i + 1 < v.size()) v[i] = std::move(v.back());
+            v.pop_back();
         }
         if (p[0].revents && !snd_rest_take(chan, v, now + stall)) { close(chan); chan = -1; }
     }

@@ -922,6 +922,12 @@ static std::vector<ObjRefEntry> g_objref_table;
 static uint64_t g_next_oid = 1;
 static uintptr_t g_next_objref_pin = 1;
 
+template <class T> static inline void swap_erase(std::vector<T> &v, size_t i)
+{
+    if (i + 1 < v.size()) v[i] = std::move(v.back());
+    v.pop_back();
+}
+
 /* Count-only unpin safe inside at_end=true unwind (zero guest COM or orpc calls). */
 static void unpin_objref_count_only(void *p)
 {
@@ -933,7 +939,7 @@ static void unpin_objref_count_only(void *p)
         if (e.pin_id != pin_id) continue;
         if (e.in_use > 0) e.in_use--;
         if (e.in_use == 0 && e.removed && (e.mshlflags & MSHLFLAGS_TABLEWEAK_) && !e.has_remote)
-            g_objref_table.erase(g_objref_table.begin() + (long)i);
+            swap_erase(g_objref_table, i);
         break;
     }
     tt_mutex_unlock_plain(&g_state_lock);
@@ -955,7 +961,7 @@ static void drain_removed_objref(void *p)
             if (e.in_use == 0 && e.removed) {
                 if (!(e.mshlflags & MSHLFLAGS_TABLEWEAK_)) drop = e.itf;
                 if (e.has_remote) { drop_remote = e.remote_ref; do_drop_remote = true; }
-                g_objref_table.erase(g_objref_table.begin() + (long)i);
+                swap_erase(g_objref_table, i);
             }
             break;
         }
@@ -973,7 +979,7 @@ static void unpin_dde_count_only(void *p)
         if ((uintptr_t)g_dde_cache[i].key != key) continue;
         if (g_dde_cache[i].in_use > 0) g_dde_cache[i].in_use--;
         if (g_dde_cache[i].in_use == 0 && g_dde_cache[i].removed && !g_dde_cache[i].punk)
-            g_dde_cache.erase(g_dde_cache.begin() + (long)i);
+            swap_erase(g_dde_cache, i);
         break;
     }
     tt_mutex_unlock_plain(&g_state_lock);
@@ -990,7 +996,7 @@ static void drain_removed_dde(void *p)
             if ((uintptr_t)g_dde_cache[i].key != key) continue;
             if (g_dde_cache[i].in_use == 0 && g_dde_cache[i].removed) {
                 drop = g_dde_cache[i].punk;
-                g_dde_cache.erase(g_dde_cache.begin() + (long)i);
+                swap_erase(g_dde_cache, i);
             }
             break;
         }
@@ -1249,7 +1255,7 @@ static WINAPI BOOL tt_InternalCCSetDdeServerWindow(DWORD dwKey, HWND hwndDdeServ
         if (!e.removed && e.key == dwKey) {
             e.win_dde = win;
             if (!e.win_dde && !e.punk && e.in_use == 0)
-                g_dde_cache.erase(g_dde_cache.begin() + (long)i);
+                swap_erase(g_dde_cache, i);
             return TRUE;
         }
     }
@@ -1322,7 +1328,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationFromKey(DDECLASSINFO_ *lpDdeI
                 if (g_dde_cache[i].in_use > 0) g_dde_cache[i].in_use--;
                 if (g_dde_cache[i].in_use == 0 && g_dde_cache[i].removed) {
                     drop = g_dde_cache[i].punk;
-                    g_dde_cache.erase(g_dde_cache.begin() + (long)i);
+                    swap_erase(g_dde_cache, i);
                 }
                 break;
             }
@@ -1397,7 +1403,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
                     if (g_dde_cache[i].in_use > 0) g_dde_cache[i].in_use--;
                     if (g_dde_cache[i].in_use == 0 && g_dde_cache[i].removed) {
                         drop = g_dde_cache[i].punk;
-                        g_dde_cache.erase(g_dde_cache.begin() + (long)i);
+                        swap_erase(g_dde_cache, i);
                     }
                     break;
                 }
@@ -1546,7 +1552,7 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
                 if (ent.in_use == 0) {
                     if (!(ent.mshlflags & MSHLFLAGS_TABLEWEAK_)) drop_itf = ent.itf;
                     if (ent.has_remote) { drop_rem = ent.remote_ref; do_drop_rem = true; }
-                    g_objref_table.erase(g_objref_table.begin() + (long)i);
+                    swap_erase(g_objref_table, i);
                 }
                 break;
             }
@@ -1595,7 +1601,7 @@ static WINAPI HRESULT tt_InternalUnmarshalObjRef(OBJREF_ *objref, void **ppv, BO
                 e.removed = true;
                 if (e.in_use == 0) {
                     if (e.has_remote) { normal_drop_remote = e.remote_ref; normal_do_drop_remote = true; }
-                    g_objref_table.erase(g_objref_table.begin() + (long)i);
+                    swap_erase(g_objref_table, i);
                 }
             } else {
                 e.in_use++;
@@ -1659,7 +1665,7 @@ static WINAPI HRESULT tt_InternalReleaseMarshalObjRef(OBJREF_ *objref)
             if (e.in_use == 0) {
                 if (!(e.mshlflags & MSHLFLAGS_TABLEWEAK_)) drop = e.itf;
                 if (e.has_remote) { drop_remote = e.remote_ref; do_drop_remote = true; }
-                g_objref_table.erase(g_objref_table.begin() + (long)i);
+                swap_erase(g_objref_table, i);
             }
             found = true;
             break;
@@ -2073,7 +2079,7 @@ static WINAPI HRESULT tt_InternalCoRegisterDisconnectCallback(const GUID *riid, 
             for (size_t i = 0; i < g_disconnect_cookies.size(); i++) {
                 if (g_disconnect_cookies[i].cookie_id == cid) {
                     drop = g_disconnect_cookies[i].punk;
-                    g_disconnect_cookies.erase(g_disconnect_cookies.begin() + (long)i);
+                    swap_erase(g_disconnect_cookies, i);
                     break;
                 }
             }
@@ -2096,7 +2102,7 @@ static WINAPI HRESULT tt_InternalCoUnregisterDisconnectCallback(void *pvCookie)
         for (size_t i = 0; i < g_disconnect_cookies.size(); i++) {
             if (g_disconnect_cookies[i].cookie_id == cid) {
                 punk = g_disconnect_cookies[i].punk;
-                g_disconnect_cookies.erase(g_disconnect_cookies.begin() + (long)i);
+                swap_erase(g_disconnect_cookies, i);
                 found = true;
                 break;
             }
@@ -2141,7 +2147,7 @@ static WINAPI HRESULT tt_InternalRegisterWindowPropInterface(HWND hWnd, const ST
         tt::ScopedLock l(g_state_lock);
         for (size_t i = 0; i < g_winprop_table.size(); i++) {
             if (g_winprop_table[i].win == win && g_winprop_table[i].cookie == cookie) {
-                g_winprop_table.erase(g_winprop_table.begin() + (long)i);
+                swap_erase(g_winprop_table, i);
                 break;
             }
         }
@@ -2169,7 +2175,7 @@ static WINAPI HRESULT tt_InternalGetWindowPropInterface(HWND hWnd, DWORD_PTR dwC
         for (size_t i = 0; i < g_winprop_table.size(); i++) {
             if (g_winprop_table[i].win == win && g_winprop_table[i].cookie == dwCookie) {
                 saved = g_winprop_table[i];
-                if (fRevoke) g_winprop_table.erase(g_winprop_table.begin() + (long)i);
+                if (fRevoke) swap_erase(g_winprop_table, i);
                 found = true;
                 break;
             }
@@ -2386,7 +2392,7 @@ static WINAPI HRESULT tt_InternalRevokeWindowPropInterface(HWND hWnd, DWORD_PTR 
         for (size_t i = 0; i < g_winprop_table.size(); i++) {
             if (g_winprop_table[i].win == win && g_winprop_table[i].cookie == dwCookie) {
                 saved = g_winprop_table[i];
-                g_winprop_table.erase(g_winprop_table.begin() + (long)i);
+                swap_erase(g_winprop_table, i);
                 found = true;
                 break;
             }

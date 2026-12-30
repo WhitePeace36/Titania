@@ -702,7 +702,7 @@ template <class C> static bool env_ensure(CrtEnv<C> &t)
     env_fill(t, tt_env, (size_t)tt_env_n);
     return t.made;
 }
-void tt_crt::env_init(bool wide)
+WINAPI void tt_crt::env_init(bool wide)
 {
     tt::ScopedWrLock l(crt_env_lock);
     if (wide) env_ensure(env_w); else env_ensure(env_a);

@@ -3296,7 +3296,7 @@ static WINAPI int tt_ATMGetBuildStrW(LPWSTR lpBuf, int nBufSize)
     return ATM_NOERR_;
 }
 
-static int atm_enum_fonts_impl(void *lpEnumFunc, LPARAM lParam, bool wide, bool mm_only)
+static WINAPI int atm_enum_fonts_impl(void *lpEnumFunc, LPARAM lParam, bool wide, bool mm_only)
 {
     if (!lpEnumFunc || !tt_code_callable(lpEnumFunc)) return ATM_BADPARM_;
     tt::CallRefs refs;

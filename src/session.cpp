@@ -1033,10 +1033,10 @@ static WINAPI LONG tt_LsaRegisterPolicyChangeNotification(int cls, HANDLE evt)
     if (obj->type != TT_OBJ_EVENT) return ST_OBJECT_TYPE_MISMATCH_;
     tt::ScopedLock l(lsa_lock);
     /* Prune stale entries whose event handles were closed without unregistering */
-    for (size_t i = lsa_policy_notifs.size(); i-- > 0;) {
-        tt::Ref cur = tt::handle(lsa_policy_notifs[i].evt);
-        if (!cur || cur->type != TT_OBJ_EVENT) lsa_policy_notifs.erase(lsa_policy_notifs.begin() + (long)i);
-    }
+    std::erase_if(lsa_policy_notifs, [](const LsaPolicyNotif &e) {
+        tt::Ref cur = tt::handle(e.evt);
+        return !cur || cur->type != TT_OBJ_EVENT;
+    });
     for (const auto &e : lsa_policy_notifs)
         if (e.cls == cls && e.evt == evt) return ST_SUCCESS_;
     if (!tt::try_vec_grow(lsa_policy_notifs, lsa_policy_notifs.size() + 1u))
@@ -1052,16 +1052,15 @@ static WINAPI LONG tt_LsaUnregisterPolicyChangeNotification(int cls, HANDLE evt)
     if (!obj) {
         /* Evict any stale entry matching the closed handle before returning STATUS_INVALID_HANDLE */
         tt::ScopedLock l(lsa_lock);
-        for (size_t i = lsa_policy_notifs.size(); i-- > 0;)
-            if (lsa_policy_notifs[i].cls == cls && lsa_policy_notifs[i].evt == evt)
-                lsa_policy_notifs.erase(lsa_policy_notifs.begin() + (long)i);
+        std::erase_if(lsa_policy_notifs, [&](const LsaPolicyNotif &e) { return e.cls == cls && e.evt == evt; });
         return ST_INVALID_HANDLE_;
     }
     if (obj->type != TT_OBJ_EVENT) return ST_OBJECT_TYPE_MISMATCH_;
     tt::ScopedLock l(lsa_lock);
     for (size_t i = 0; i < lsa_policy_notifs.size(); i++) {
         if (lsa_policy_notifs[i].cls == cls && lsa_policy_notifs[i].evt == evt) {
-            lsa_policy_notifs.erase(lsa_policy_notifs.begin() + (long)i);
+            if (i + 1 < lsa_policy_notifs.size()) lsa_policy_notifs[i] = lsa_policy_notifs.back();
+            lsa_policy_notifs.pop_back();
             return ST_SUCCESS_;
         }
     }
@@ -1102,7 +1101,10 @@ void wts_post(unsigned code)
 {
     tt::ScopedLock l(wts_lock);
     for (size_t i = wts_regs.size(); i-- > 0;)
-        if (!tt_post_native(wts_regs[i].h, WM_WTSSESSION_CHANGE_, code, 1) && !tt_window_get(wts_regs[i].h)) wts_regs.erase(wts_regs.begin() + (long)i);
+        if (!tt_post_native(wts_regs[i].h, WM_WTSSESSION_CHANGE_, code, 1) && !tt_window_get(wts_regs[i].h)) {
+            if (i + 1 < wts_regs.size()) wts_regs[i] = wts_regs.back();
+            wts_regs.pop_back();
+        }
 }
 void wts_state(int *cur, bool on, unsigned code_on, unsigned code_off)
 {
@@ -1325,7 +1327,10 @@ static WINAPI BOOL tt_WTSUnRegisterSessionNotification(HWND h)
     if (!h || !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::ScopedLock l(wts_lock);
     for (size_t i = 0; i < wts_regs.size(); i++)
-        if (wts_regs[i].h == h) { if (!--wts_regs[i].count) wts_regs.erase(wts_regs.begin() + (long)i); return TRUE; }
+        if (wts_regs[i].h == h) {
+            if (!--wts_regs[i].count) { if (i + 1 < wts_regs.size()) wts_regs[i] = wts_regs.back(); wts_regs.pop_back(); }
+            return TRUE;
+        }
     return TRUE;   /* not registered: nothing to undo (Wine's answer too; Windows documents no failure for it) */
 }
 /* Server handle table for WTSOpenServer{,Ex}{A,W} / WTSCloseServer */

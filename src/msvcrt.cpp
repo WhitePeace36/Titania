@@ -46,7 +46,7 @@ CDECL __attribute__((no_stack_protector)) int *tt_crt::tt__errno(void)
     int *p = tls_errno;
     return __builtin_expect(p != NULL, 1) ? p : (int *)TT_COLD_CALL(errno_init_cold, 0, 0);
 }
-int tt_crt::crt_einval(int e) { tt_crt_invalid_parameter(); errno = e; return e; }
+WINAPI int tt_crt::crt_einval(int e) { tt_crt_invalid_parameter(); errno = e; return e; }
 template <crt_dll D> static CDECL __attribute__((noinline, cold)) int crt_invalid_param_einval_ms(void) { crt_invalid<D>(); return EINVAL; }
 template <crt_dll D> static CDECL __attribute__((noinline, cold)) int get_errno_slow_ms(int *e)
 {
@@ -105,7 +105,7 @@ static inline CrtTlsLow *crt_tls_low_get(void)
 extern WINAPI void *tt_builtin_export_hookable(void **slot, const char *dll, const char *name);   /* loader.cpp */
 #ifdef __x86_64__
 static __thread ULONG crt_doserrno;
-extern "C" ULONG *tt_crt_doserrno(void) { return &crt_doserrno; }
+extern "C" WINAPI ULONG *tt_crt_doserrno(void) { return &crt_doserrno; }
 static CDECL ULONG *tt___doserrno(void) { TT_LEAF(); return &crt_doserrno; }
 template <crt_dll D> static CDECL __attribute__((no_stack_protector)) int tt__get_doserrno(ULONG *e)
 {
@@ -117,7 +117,7 @@ template <crt_dll D> static CDECL __attribute__((no_stack_protector)) int tt__ge
 static CDECL int tt__set_doserrno(ULONG e) { TT_LEAF(); crt_doserrno = e; return 0; }
 #else
 static __thread ULONG crt_doserrno_oom_sink;
-extern "C" ULONG *tt_crt_doserrno(void) { CrtTlsLow *t = crt_tls_low_get(); return t ? &t->doserrno : &crt_doserrno_oom_sink; }
+extern "C" WINAPI ULONG *tt_crt_doserrno(void) { CrtTlsLow *t = crt_tls_low_get(); return t ? &t->doserrno : &crt_doserrno_oom_sink; }
 static CDECL ULONG *tt___doserrno(void) { CrtTlsLow *t = crt_tls_low_get(); return t ? &t->doserrno : NULL; }
 template <crt_dll D> static CDECL __attribute__((no_stack_protector)) int tt__get_doserrno(ULONG *e)
 {
@@ -302,7 +302,7 @@ static char *crt_acmdln; static WCHAR *crt_wcmdln;
 static unsigned crt_app_type;
 
 extern "C" void tt_crt_io_init(void);   /* msvcrt_io.cpp: the standard descriptors and streams before main */
-static void build_pgmptr(void);
+static WINAPI void build_pgmptr(void);
 extern "C" WCHAR **tt_cmdline_to_argv(const WCHAR *cl, bool ucrt, int *argc, void *(*alloc)(size_t), bool *quoted);
 static void expand_wildcards(std::vector<WCHAR *> &out, WCHAR *arg);
 extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
@@ -357,7 +357,7 @@ static void parse_args(bool ucrt, bool expand)
     else { crt_argc = (int)v.size(); crt_argv = na; crt_wargv = wa; }
 #endif
 }
-static void build_args(void)
+static WINAPI void build_args(void)
 {
     tt_crt_io_init();
     build_pgmptr();
@@ -393,7 +393,7 @@ static void build_args(void)
 #endif
     pthread_mutex_unlock(&args_lock);
 }
-static void build_ucrt_args(int mode)
+static WINAPI void build_ucrt_args(int mode)
 {
     build_args();
     pthread_mutex_lock(&args_lock);
@@ -542,7 +542,7 @@ void tt_crt_told_version(unsigned major, unsigned minor, unsigned build)   /* as
 }
 static int pgmptr_ready;
 static pthread_mutex_t pgmptr_lock = PTHREAD_MUTEX_INITIALIZER;
-static void build_pgmptr(void)
+static WINAPI void build_pgmptr(void)
 {
     if (__atomic_load_n(&pgmptr_ready, __ATOMIC_ACQUIRE)) return;
     typedef DWORD (WINAPI *gmfn_t)(HMODULE, WCHAR *, DWORD);
@@ -784,13 +784,13 @@ static CDECL void __attribute__((noreturn)) tt_quick_exit(int c)
     }
     tt_process_shutdown((UINT)c);
 }
-static void __attribute__((noreturn)) crt_abort(bool ucrt);
+static WINAPI void __attribute__((noreturn)) crt_abort(bool ucrt);
 static CDECL void __attribute__((noreturn)) tt_abort(void) { crt_abort(false); }
 static CDECL void __attribute__((noreturn)) ucrt_abort(void) { crt_abort(true); }
 /* _assert / _wassert (Win11 26100 RUN22 FF 4): write "Assertion failed: expr, file f, line n\n\n"
  * to the program's stderr, flush it, then invoke CRT abort() so SIGABRT handlers run (exit 3 in
  * msvcrt.dll, 0xC0000409 in ucrtbase.dll). */
-static void crt_assert_write(const char *m, const char *f, unsigned l, bool ucrt)
+static WINAPI void crt_assert_write(const char *m, const char *f, unsigned l, bool ucrt)
 {
     const char *ms = m ? m : "", *fs = f ? f : "";
     char stack_buf[512];
@@ -816,7 +816,7 @@ static void crt_assert_write(const char *m, const char *f, unsigned l, bool ucrt
     }
     if (buf != stack_buf) free(buf);
 }
-static void __attribute__((noreturn)) crt_wassert(const WCHAR *m, const WCHAR *f, unsigned l, bool ucrt)
+static WINAPI void __attribute__((noreturn)) crt_wassert(const WCHAR *m, const WCHAR *f, unsigned l, bool ucrt)
 {
     char *a = m ? tt_w2u(m, -1) : nullptr;
     char *b = f ? tt_w2u(f, -1) : nullptr;
@@ -833,7 +833,7 @@ typedef void (CDECL *terminate_t)(void);
 static terminate_t terminate_handler;
 static CDECL terminate_t tt__get_terminate(void) { TT_LEAF(); return __atomic_load_n(&terminate_handler, __ATOMIC_ACQUIRE); }
 /* terminate(): the set_terminate handler first, then abort, as the C++ runtime does */
-static void __attribute__((noreturn)) crt_terminate(bool ucrt)
+static WINAPI void __attribute__((noreturn)) crt_terminate(bool ucrt)
 {
     terminate_t h = __atomic_load_n(&terminate_handler, __ATOMIC_ACQUIRE);
     if (h && tt_code_callable((const void *)h)) { tt::AppCall app; h(); }
@@ -1034,7 +1034,7 @@ static CDECL int tt_raise(int sig)
 /* abort(): a SIGABRT handler runs first. Then the UCRT ends the process as __fastfail(FAST_FAIL_FATAL_APP_EXIT) does
  * under _CALL_REPORTFAULT (_set_abort_behavior's default): STATUS_STACK_BUFFER_OVERRUN, no DLL detach (Windows 11;
  * bug: exit code 3). msvcrt.dll, and the UCRT without that flag: _exit(3). */
-static void crt_abort(bool ucrt)
+static WINAPI void crt_abort(bool ucrt)
 {
     if (__atomic_load_n(&sig_handlers[22], __ATOMIC_ACQUIRE)) tt_raise(22 /* SIGABRT */);
     tt_log("abort() called by application\n");
@@ -2477,7 +2477,7 @@ template <crt_dll D> static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *
     if (D != CRT_SHARED && len < n) memset(buf + len, 0, (n - len) * sizeof(WCHAR));   /* all of it (sweep324 p3._wfullpath) */
     return buf;
 }
-extern void crt_lconv_init_unsigned(void);
+extern WINAPI void crt_lconv_init_unsigned(void);
 static CDECL int tt___lconv_init(void) { crt_lconv_init_unsigned(); return 0; }
 static CDECL int tt___initialize_lconv_for_unsigned_char(void) { crt_lconv_init_unsigned(); return 0; }
 static CDECL void tt__lock_locales(void) { TT_LEAF(); }
@@ -2558,7 +2558,7 @@ static MsvcrtLowData *msvcrt_low_init(void)
 /* strerror's text: the CRT's table, "Unknown error" outside it (bug: the host's strerror, "Success", "Cannot
  * allocate memory", and for Windows' own numbers Linux's text of a different error: 41 "Unknown error 41", 42 "No
  * message of desired type"); ucrt: ucrtbase's, which also names 100-140 (review 221 L5) */
-const char *tt_crt::crt_strerror(int e, bool ucrt)
+WINAPI const char *tt_crt::crt_strerror(int e, bool ucrt)
 {
 #ifdef __x86_64__
     static const char unknown[] = "Unknown error";

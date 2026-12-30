@@ -25,16 +25,16 @@
 #include "util/measured_copy.h"
 #include "util/try_alloc.h"
 
-namespace tt_crt { const char *crt_strerror(int e, bool ucrt = false); WCHAR *env_dup_for(const WCHAR *name, bool wide); int crt_seh_filter(unsigned code, void *ep, bool fallback_unhandled); }   /* msvcrt.cpp, msvcrt_str.cpp */
+namespace tt_crt { WINAPI const char *crt_strerror(int e, bool ucrt = false); WCHAR *env_dup_for(const WCHAR *name, bool wide); int crt_seh_filter(unsigned code, void *ep, bool fallback_unhandled); }   /* msvcrt.cpp, msvcrt_str.cpp */
 using tt_crt::crt_strerror;
 namespace {
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 #define CRT(name, T) using name##_t = T; static void *name##_slot_; name##_t const name##_ = ::tt::builtin_fn<name##_t>(name##_slot_, "msvcrt", #name)
-int *crt_errno() { auto f = TT_BUILTIN_CDECL("msvcrt", _errno, int *, void); return f(); }
+WINAPI int *crt_errno() { auto f = TT_BUILTIN_CDECL("msvcrt", _errno, int *, void); return f(); }
 extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
-int fail(int e) { *crt_errno() = e; return e; }
+WINAPI int fail(int e) { *crt_errno() = e; return e; }
 /* a parameter the CRT validates: the handler, then errno */
-int invalid(int e) { tt_crt_invalid_parameter(); return fail(e); }
+WINAPI int invalid(int e) { tt_crt_invalid_parameter(); return fail(e); }
 constexpr int EINVAL_ = 22, ERANGE_ = 34, EILSEQ_ = 42, EACCES_ = 13, EDEADLOCK_ = 36, STRUNCATE_ = 80, EBADF_ = 9;
 std::string u8(const WCHAR *w) { std::string s; if (!w) return s; int n = tt_utf16_to_utf8(w, -1, nullptr, 0); if (n > 0) { s.resize((size_t)n); tt_utf16_to_utf8(w, -1, s.data(), n); s.resize((size_t)n - 1); } return s; }
 }

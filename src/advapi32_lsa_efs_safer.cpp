@@ -731,7 +731,8 @@ void lsa_account_delete_hook(void *acct_handle_obj)
     tt::ScopedLock lk(g_lsa3_lock);
     for (size_t i = 0; i < g_lsa_accounts.size(); i++) {
         if (g_lsa_accounts[i] == hobj->rec) {
-            g_lsa_accounts.erase(g_lsa_accounts.begin() + (long)i);
+            if (i + 1 < g_lsa_accounts.size()) g_lsa_accounts[i] = std::move(g_lsa_accounts.back());
+            g_lsa_accounts.pop_back();
             break;
         }
     }
@@ -843,7 +844,8 @@ static WINAPI LONG tt_LsaCreateAccount(HANDLE pol, void *account_sid, DWORD desi
             tt::ScopedLock lk(g_lsa3_lock);
             for (size_t i = g_lsa_accounts.size(); i-- > 0; ) {
                 if (g_lsa_accounts[i] == created_rec) {
-                    g_lsa_accounts.erase(g_lsa_accounts.begin() + (long)i);
+                    if (i + 1 < g_lsa_accounts.size()) g_lsa_accounts[i] = std::move(g_lsa_accounts.back());
+                    g_lsa_accounts.pop_back();
                     break;
                 }
             }
@@ -1969,7 +1971,8 @@ static WINAPI LONG tt_LsaManageSidNameMapping(ULONG op_type, void *op_input, voi
             tt::ScopedLock lk(g_lsa3_lock);
             for (size_t i = 0; i < g_sid_name_maps.size(); i++) {
                 if (g_sid_name_maps[i].domain_lower == dl && g_sid_name_maps[i].account_lower == al) {
-                    g_sid_name_maps.erase(g_sid_name_maps.begin() + (long)i);
+                    if (i + 1 < g_sid_name_maps.size()) g_sid_name_maps[i] = std::move(g_sid_name_maps.back());
+                    g_sid_name_maps.pop_back();
                     err_code = 0;
                     break;
                 }

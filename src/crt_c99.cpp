@@ -25,11 +25,11 @@
 #include <errno.h>
 #define TT_NOSP __attribute__((no_stack_protector))
 
-namespace tt_crt { int crt_einval(int e = EINVAL); }   /* msvcrt.cpp: the invalid-parameter handler, then errno */
+namespace tt_crt { WINAPI int crt_einval(int e = EINVAL); }   /* msvcrt.cpp: the invalid-parameter handler, then errno */
 using tt_crt::crt_einval;
 namespace {
 template <class F> F crt(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
-int *crt_errno() { static auto f = crt<int *(CDECL *)(void)>("_errno"); return f(); }
+WINAPI int *crt_errno() { static auto f = crt<int *(CDECL *)(void)>("_errno"); return f(); }
 static CDECL __attribute__((noinline, cold)) int fail(int e) { *crt_errno() = e; return e; }
 constexpr int EINVAL_ = 22, ERANGE_ = 34, EDOM_ = 33;
 /* a forbidden argument: ucrtbase.dll calls the program's handler, msvcrt.dll has none (Win11 26100, sweep324 p3.*) */
@@ -443,7 +443,7 @@ int raw_byte()
     }
     return n == 1 ? (c == '\n' ? '\r' : c) : -1;
 }
-void put_utf8(unsigned cp)
+WINAPI void put_utf8(unsigned cp)
 {
     if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = 0xFFFDu;
     char b[4]; int k;

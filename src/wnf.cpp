@@ -996,11 +996,7 @@ static WINAPI NTSTATUS_ tt_NtDeleteWnfStateName(const uint64_t *state)
     if (it == stmap.end()) return ST_OBJECT_NAME_NOT_FOUND;
     if (!wnf_check_access(it->second.sd, WNF_ACCESS_DELETE_)) return ST_ACCESS_DENIED;
     stmap.erase(it);
-    auto &ks = wnf_ksubs();
-    for (size_t i = 0; i < ks.size(); ) {
-        if (ks[i].state == (uint64_t)state_val) ks.erase(ks.begin() + (long)i);
-        else i++;
-    }
+    std::erase_if(wnf_ksubs(), [&](const wnf_ksub &k) { return k.state == (uint64_t)state_val; });
     return ST_SUCCESS;
 }
 
@@ -1064,16 +1060,7 @@ static WINAPI NTSTATUS_ tt_NtUnsubscribeWnfStateChange(const uint64_t *state)
     if (!wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     uint64_t sname = (uint64_t)state_val;
     tt::ScopedLock lk(wnf_store_lock);
-    auto &ks = wnf_ksubs();
-    bool removed = false;
-    for (size_t i = 0; i < ks.size(); ) {
-        if (ks[i].state == sname) {
-            ks.erase(ks.begin() + (long)i);
-            removed = true;
-        } else {
-            i++;
-        }
-    }
+    const size_t removed = std::erase_if(wnf_ksubs(), [&](const wnf_ksub &k) { return k.state == sname; });
     return removed ? ST_SUCCESS : ST_OBJECT_NAME_NOT_FOUND;
 }
 

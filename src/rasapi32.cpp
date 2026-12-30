@@ -3358,7 +3358,7 @@ struct RasPbNode {
 pthread_mutex_t g_ras_nodes_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<void *, DWORD> g_ras_nodes;
 
-void *ras_node_alloc(DWORD kind, DWORD type)
+WINAPI void *ras_node_alloc(DWORD kind, DWORD type)
 {
     auto *n = new (std::nothrow) RasPbNode{ kind, type, {}, {} };
     if (!n) return nullptr;

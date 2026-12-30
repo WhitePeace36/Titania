@@ -2696,7 +2696,8 @@ static WINAPI LONG tt_LsaStorePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *dat
         for (size_t i = 0; i < g_lsa_priv_data.size(); i++) {
             if (g_lsa_priv_data[i]->key_lower == kl) {
                 /* unique_ptr destructor runs ~lsa_private_entry() and explicit_bzero's data. */
-                g_lsa_priv_data.erase(g_lsa_priv_data.begin() + (long)i);
+                if (i + 1 < g_lsa_priv_data.size()) g_lsa_priv_data[i] = std::move(g_lsa_priv_data.back());
+                g_lsa_priv_data.pop_back();
                 return ST_SUCCESS_;
             }
         }
@@ -2881,7 +2882,7 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
     if (!hobj) {
         tt::ScopedLock lk(lsa_ext_lock);
         for (size_t i = 0; i < g_lsa_secret_records.size(); i++)
-            if (g_lsa_secret_records[i] == rec) { g_lsa_secret_records.erase(g_lsa_secret_records.begin() + (long)i); break; }
+            if (g_lsa_secret_records[i] == rec) { if (i + 1 < g_lsa_secret_records.size()) g_lsa_secret_records[i] = std::move(g_lsa_secret_records.back()); g_lsa_secret_records.pop_back(); break; }
         return ST_NO_MEMORY_;
     }
     tt::Ref h_hold;
@@ -2889,7 +2890,7 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
     if (!h) {
         tt::ScopedLock lk(lsa_ext_lock);
         for (size_t i = 0; i < g_lsa_secret_records.size(); i++)
-            if (g_lsa_secret_records[i] == rec) { g_lsa_secret_records.erase(g_lsa_secret_records.begin() + (long)i); break; }
+            if (g_lsa_secret_records[i] == rec) { if (i + 1 < g_lsa_secret_records.size()) g_lsa_secret_records[i] = std::move(g_lsa_secret_records.back()); g_lsa_secret_records.pop_back(); break; }
         delete hobj;
         return ST_NO_MEMORY_;
     }
@@ -2897,7 +2898,7 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
         if (h_hold) tt_handle_close_if(h, h_hold.get());
         tt::ScopedLock lk(lsa_ext_lock);
         for (size_t i = 0; i < g_lsa_secret_records.size(); i++)
-            if (g_lsa_secret_records[i] == rec) { g_lsa_secret_records.erase(g_lsa_secret_records.begin() + (long)i); break; }
+            if (g_lsa_secret_records[i] == rec) { if (i + 1 < g_lsa_secret_records.size()) g_lsa_secret_records[i] = std::move(g_lsa_secret_records.back()); g_lsa_secret_records.pop_back(); break; }
         return (LONG)0xC0000005u;
     }
     return ST_SUCCESS_;
@@ -3061,7 +3062,8 @@ LONG tt_lsa_delete_impl(HANDLE obj_h)
         if (so->rec) {
             for (size_t i = 0; i < g_lsa_secret_records.size(); i++) {
                 if (g_lsa_secret_records[i] == so->rec) {
-                    g_lsa_secret_records.erase(g_lsa_secret_records.begin() + (long)i);
+                    if (i + 1 < g_lsa_secret_records.size()) g_lsa_secret_records[i] = std::move(g_lsa_secret_records.back());
+                    g_lsa_secret_records.pop_back();
                     break;
                 }
             }
@@ -3806,7 +3808,8 @@ static WINAPI BOOL tt_SaferCreateLevel(DWORD scope, DWORD level, DWORD open_flag
             tt::ScopedLock lk(safer_lock);
             for (size_t i = 0; i < g_safer_levels.size(); i++) {
                 if (g_safer_levels[i] == obj) {
-                    g_safer_levels.erase(g_safer_levels.begin() + (long)i);
+                    if (i + 1 < g_safer_levels.size()) g_safer_levels[i] = g_safer_levels.back();
+                    g_safer_levels.pop_back();
                     removed = true;
                     break;
                 }
@@ -3831,7 +3834,8 @@ static WINAPI BOOL tt_SaferCloseLevel(void *handle)
         for (size_t i = 0; i < g_safer_levels.size(); i++) {
             if (g_safer_levels[i] == handle) {
                 gone = g_safer_levels[i];
-                g_safer_levels.erase(g_safer_levels.begin() + (long)i);
+                if (i + 1 < g_safer_levels.size()) g_safer_levels[i] = g_safer_levels.back();
+                g_safer_levels.pop_back();
                 break;
             }
         }
@@ -4221,7 +4225,8 @@ static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
             tt::ScopedLock lk(efs_raw_lock);
             for (size_t i = 0; i < g_efs_ctxs.size(); i++) {
                 if (g_efs_ctxs[i] == c) {
-                    g_efs_ctxs.erase(g_efs_ctxs.begin() + (long)i);
+                    if (i + 1 < g_efs_ctxs.size()) g_efs_ctxs[i] = g_efs_ctxs.back();
+                    g_efs_ctxs.pop_back();
                     removed = true;
                     break;
                 }
@@ -4403,7 +4408,8 @@ static WINAPI void tt_CloseEncryptedFileRaw(void *ctx)
         for (size_t i = 0; i < g_efs_ctxs.size(); i++) {
             if (g_efs_ctxs[i] == ctx) {
                 gone = g_efs_ctxs[i];
-                g_efs_ctxs.erase(g_efs_ctxs.begin() + (long)i);
+                if (i + 1 < g_efs_ctxs.size()) g_efs_ctxs[i] = g_efs_ctxs.back();
+                g_efs_ctxs.pop_back();
                 break;
             }
         }
@@ -4456,7 +4462,8 @@ static WINAPI void tt_CloseThreadWaitChainSession(void *handle)
         for (size_t i = 0; i < g_wct_sessions.size(); i++) {
             if (g_wct_sessions[i] == handle) {
                 gone = g_wct_sessions[i];
-                g_wct_sessions.erase(g_wct_sessions.begin() + (long)i);
+                if (i + 1 < g_wct_sessions.size()) g_wct_sessions[i] = g_wct_sessions.back();
+                g_wct_sessions.pop_back();
                 break;
             }
         }

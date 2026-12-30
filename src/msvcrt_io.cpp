@@ -48,7 +48,7 @@
 namespace tt_crt {
 extern __thread int *tls_errno __attribute__((tls_model("local-exec")));
 CDECL int *tt__errno(void);
-const char *crt_strerror(int e, bool ucrt = false);
+WINAPI const char *crt_strerror(int e, bool ucrt = false);
 int crt_dosmaperr(DWORD e);
 }   /* (msvcrt_internal.h) */
 
@@ -190,7 +190,7 @@ int crt_lock_n(int n);
 void crt_unlock_n(int n);
 }
 
-extern "C" ULONG *tt_crt_doserrno(void);   /* msvcrt.cpp */
+extern "C" WINAPI ULONG *tt_crt_doserrno(void);   /* msvcrt.cpp */
 extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
 extern "C" void tt_crt_lock(int n);
 extern "C" void tt_crt_unlock(int n);

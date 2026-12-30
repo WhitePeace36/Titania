@@ -20,6 +20,10 @@
 #include <memory>
 #include <mutex>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 namespace d2d {
 extern bool lut3d_check_and_addref(tt::IUnknown *u, Factory *f, tt::IUnknown **out);
 class CustomEffect;
@@ -1618,7 +1622,7 @@ public:
         vs_cb_ = std::move(tmp);
         return S_OK;
     }
-    HRESULT WINAPI SetPixelShader(const GUID &id, UINT32 opts) override
+    HRESULT WINAPI TT_NOSP SetPixelShader(const GUID &id, UINT32 opts) override
     {
         const GUID *pid = tt_refiid_ptr(id);
         if (!pid || !tt_mem_readable(pid, sizeof(GUID)) || opts > 1u) return E_INVALIDARG;
@@ -1713,7 +1717,7 @@ public:
         cs_cb_ = std::move(tmp);
         return S_OK;
     }
-    HRESULT WINAPI SetComputeShader(const GUID &id) override
+    HRESULT WINAPI TT_NOSP SetComputeShader(const GUID &id) override
     {
         const GUID *pid = tt_refiid_ptr(id);
         if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_INVALIDARG;
@@ -2297,7 +2301,7 @@ public:
     HRESULT WINAPI LoadPixelShader(const GUID &id, const BYTE *buf, UINT32 size) override { return load_shader_common(id, buf, size, 0); }
     HRESULT WINAPI LoadVertexShader(const GUID &id, const BYTE *buf, UINT32 size) override { return load_shader_common(id, buf, size, 1); }
     HRESULT WINAPI LoadComputeShader(const GUID &id, const BYTE *buf, UINT32 size) override { return load_shader_common(id, buf, size, 5); }
-    BOOL WINAPI IsShaderLoaded(const GUID &id) override
+    BOOL WINAPI TT_NOSP IsShaderLoaded(const GUID &id) override
     {
         const GUID *pid = tt_refiid_ptr(id);
         if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return FALSE;

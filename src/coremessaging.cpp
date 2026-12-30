@@ -3373,7 +3373,7 @@ static NTSTATUS bi_user_call(const void *sid)
     return bi_system_only();
 }
 /* a session notification from the system: session 0 (services) or the console's session */
-static NTSTATUS bi_session_call(DWORD session_id)
+static WINAPI NTSTATUS bi_session_call(DWORD session_id)
 {
     NTSTATUS st = bi_system_only();
     if (st) return st;

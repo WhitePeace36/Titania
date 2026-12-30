@@ -81,7 +81,7 @@ struct UtilStrSlab {
 };
 static UtilStrSlab *g_util_str_slab = nullptr;
 
-static const WCHAR *util_guest_wstr(UtilStrId id)
+static WINAPI const WCHAR *util_guest_wstr(UtilStrId id)
 {
     UtilStrSlab *slab = __atomic_load_n(&g_util_str_slab, __ATOMIC_ACQUIRE);
     if (!slab) {
