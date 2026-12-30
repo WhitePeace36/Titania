@@ -2188,7 +2188,7 @@ struct OlePicPersistTearOff final : IPersistStream_pic {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI GetClassID(GUID *pClassID) override { if (!pClassID) return E_POINTER; *pClassID = CLSID_StdPicture_; return S_OK; }
+    HRESULT WINAPI GetClassID(GUID *pClassID) override { return tt_probe_poke_copy(pClassID, &CLSID_StdPicture_, sizeof(CLSID_StdPicture_)) ? S_OK : E_POINTER; }
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
     HRESULT WINAPI Load(IStream_ *pStm) override;
     HRESULT WINAPI Save(IStream_ *pStm, BOOL fClearDirty) override;
@@ -7042,7 +7042,8 @@ HRESULT WINAPI CreateTypeInfoView::GetRefTypeInfo(HREFTYPE href, ITypeInfo **out
     if (href == (HREFTYPE)-2 && (flags & 0x40 /* TYPEFLAG_FDUAL */)) {
         if (lib) lib->Release();
         parent->AddRef();
-        *out = static_cast<ITypeInfo *>(disp_view ? &parent->ti_view : &parent->dual_view);
+        ITypeInfo *out_p = static_cast<ITypeInfo *>(disp_view ? &parent->ti_view : &parent->dual_view);
+        if (!tt_probe_poke_copy(out, &out_p, sizeof(out_p))) { parent->Release(); return E_POINTER; }
         return S_OK;
     }
     if (!lib) return (HRESULT)0x8002802B;
@@ -7078,11 +7079,17 @@ HRESULT WINAPI CreateTypeInfoView::GetRefTypeInfo(HREFTYPE href, ITypeInfo **out
                              (sizeof(void *) == 4 && target_sk == 3 /* SYS_WIN64 */);
                 if (cross) {
                     CtlScaledTypeInfo *w = new (std::nothrow) CtlScaledTypeInfo(ext, target_sk);
-                    if (w) { *out = w; hr = S_OK; }
-                    else { tt::com_release_safe(ext); hr = E_OUTOFMEMORY; }
+                    if (w) {
+                        ITypeInfo *out_p = w;
+                        if (tt_probe_poke_copy(out, &out_p, sizeof(out_p))) hr = S_OK;
+                        else { w->Release(); hr = E_POINTER; }
+                    } else {
+                        tt::com_release_safe(ext);
+                        hr = E_OUTOFMEMORY;
+                    }
                 } else {
-                    *out = ext;
-                    hr = S_OK;
+                    if (tt_probe_poke_copy(out, &ext, sizeof(ext))) hr = S_OK;
+                    else { tt::com_release_safe(ext); hr = E_POINTER; }
                 }
             }
         }

@@ -20,6 +20,7 @@
 #include "util/unwind_lock.h"
 #include "util/plain_lock.h"
 #include "util/istream_read.h"
+#include "util/box_vec.h"
 #include "com.h"
 #include "com_server.h"
 #include "orpc.h"
@@ -850,19 +851,7 @@ struct ComPin {
     ComPin &operator=(const ComPin &) = delete;
 };
 
-/* Heap-backed RAII box freed on normal exit or SEH/longjmp unwind (never passes stack address to tt_undos). */
-template <class T> struct UmUnwindBox {
-    T *ptr = nullptr;
-    tt::UnwindUndo undo;
-    static void drop(void *p) { delete static_cast<T *>(p); }
-    __attribute__((always_inline)) UmUnwindBox() : ptr(new (std::nothrow) T()), undo(ptr, drop, false) {}
-    __attribute__((always_inline)) ~UmUnwindBox() { auto *old = ptr; ptr = nullptr; undo.end(); delete old; }
-    T *operator->() const { return ptr; }
-    T &operator*() const { return *ptr; }
-    explicit operator bool() const { return ptr != nullptr; }
-    UmUnwindBox(const UmUnwindBox &) = delete;
-    UmUnwindBox &operator=(const UmUnwindBox &) = delete;
-};
+/* Heap-backed RAII box is tt::Box<T> (src/util/box_vec.h). */
 
 /* Guest-heap staging buffer guarded by UnwindUndo(tt_heap_free) for outbound guest COM calls
  * (avoids host .rodata/STL pointers > 2 GiB on non-LAA i386 and SEH unwind leaks). */
@@ -6181,7 +6170,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         tt::IUnknown *cf_unk = nullptr;
         GUID clsid = {};
         {
-            UmUnwindBox<std::string> mime_lo;
+            tt::Box<std::string> mime_lo;
             if (!mime_lo) return false;
             *mime_lo = ascii_lower((const WCHAR *)mime_u16.c_str(), mime_u16.size());
             if (!session_find_mime_filter(*sess_, *mime_lo, &cf_unk, &clsid) || !cf_unk) return false;
@@ -6292,7 +6281,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
 
         if (code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) {
             {
-                UmUnwindBox<std::u16string> m;
+                tt::Box<std::u16string> m;
                 if (!m) return E_OUTOFMEMORY_;
                 if (text) read_guest_wstr(text, *m);
                 if (!from_filter && !has_filter && !m->empty() && try_install_mime_filter(*m, true))
@@ -6308,7 +6297,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
 
         if (code == 13 /* BINDSTATUS_MIMETYPEAVAILABLE */) {
             {
-                UmUnwindBox<std::u16string> m;
+                tt::Box<std::u16string> m;
                 if (!m) return E_OUTOFMEMORY_;
                 if (text) read_guest_wstr(text, *m);
                 if (!from_filter && !has_filter && !m->empty() && try_install_mime_filter(*m, false))
@@ -6579,7 +6568,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         refs.hold(this);
 
         struct StartBufs { std::u16string u; std::string scheme_lo; };
-        UmUnwindBox<StartBufs> bufs;
+        tt::Box<StartBufs> bufs;
         if (!bufs) return E_OUTOFMEMORY_;
         if (pUri) {
             if (!iuri_get_str(pUri, Uri_PROPERTY_RAW_URI_, bufs->u)) iuri_get_str(pUri, Uri_PROPERTY_ABSOLUTE_URI_, bufs->u);
@@ -11334,7 +11323,7 @@ static HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags, WCHAR 
     if (!pIUri || !tt_probe_com_slots(pIUri, { 3, 24 }, false) || dwReserved != 0) return E_INVALIDARG_;
 
     struct ParseIuriBufs { std::u16string out, a, b; };
-    UmUnwindBox<ParseIuriBufs> pb;
+    tt::Box<ParseIuriBufs> pb;
     if (!pb) return E_OUTOFMEMORY_;
 
     if (from_parse_iuri) {
@@ -11551,7 +11540,7 @@ static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseActi
     if (!pwzUrl || !pszResult || !pcchResult) return E_INVALIDARG_;
     if (!tt_mem_writable(pcchResult, sizeof(DWORD))) return E_POINTER;
     struct ParseUrlBufs { std::u16string raw, sc; };
-    UmUnwindBox<ParseUrlBufs> pub;
+    tt::Box<ParseUrlBufs> pub;
     if (!pub) return E_OUTOFMEMORY_;
     std::u16string &raw = pub->raw;
     if (!read_guest_wstr(pwzUrl, raw)) return E_INVALIDARG_;
@@ -11812,7 +11801,7 @@ static WINAPI HRESULT tt_CoInternetGetSecurityUrlEx(IUri_ *pUri, IUri_ **ppSecUr
     if (!tt_probe_com_slots(pUri, { 3, 6, 23 }, false)) return E_INVALIDARG_;
 
     struct SecUrlBufs { std::u16string scheme, host, path, query, raw, userinfo, resolved; };
-    UmUnwindBox<SecUrlBufs> sb;
+    tt::Box<SecUrlBufs> sb;
     if (!sb) return E_OUTOFMEMORY_;
     std::u16string &scheme = sb->scheme, &host = sb->host, &path = sb->path,
                    &query = sb->query, &raw = sb->raw, &userinfo = sb->userinfo;
@@ -11880,7 +11869,7 @@ static WINAPI HRESULT tt_CoInternetGetSecurityUrl(const WCHAR *pwszUrl, WCHAR **
     *ppwszSecUrl = nullptr;
     if (!pwszUrl || (psuAction != 1 && psuAction != 2)) return E_INVALIDARG_;
     struct SecStrBufs { std::u16string raw, resolved; };
-    UmUnwindBox<SecStrBufs> sb;
+    tt::Box<SecStrBufs> sb;
     if (!sb) return E_OUTOFMEMORY_;
     std::u16string &raw = sb->raw;
     if (!read_guest_wstr(pwszUrl, raw)) return E_INVALIDARG_;
@@ -12613,7 +12602,8 @@ public:
 
     HRESULT replace_callback(IBindStatusCallback_ *next, IBindStatusCallback_ **old_out)
     {
-        *old_out = nullptr;
+        IBindStatusCallback_ *null_cb = nullptr;
+        if (!old_out || !tt_probe_poke_copy(old_out, &null_cb, sizeof(null_cb))) return E_POINTER;
         tt::CallRefs refs;
         IBindStatusCallback_ *cb_raw = nullptr;
         IServiceProvider_um *sp_raw = nullptr;
@@ -12647,8 +12637,8 @@ public:
         else ret = nullptr;
         old_sp.reset();
         old_cb.reset();
+        if (!tt_probe_poke_copy(old_out, &ret, sizeof(ret))) return E_POINTER;
         if (ret) refs.give(ret);
-        *old_out = ret;
         return S_OK;
     }
 
@@ -13497,7 +13487,7 @@ static WINAPI HRESULT tt_FindMediaTypeClass(ttcom::IBindCtx *pBC, const char *sz
     if (!tt_mem_writable(pclsID, sizeof(GUID))) return E_POINTER;
     memset(pclsID, 0, sizeof(GUID));
     struct FindStrBufs { std::string type_s, low; std::u16string wtype; };
-    UmUnwindBox<FindStrBufs> fb;
+    tt::Box<FindStrBufs> fb;
     if (!fb) return E_OUTOFMEMORY_;
     if (!read_guest_astr(szType, fb->type_s) || fb->type_s.empty()) return E_INVALIDARG_;
     fb->low = to_lower_ascii_str(fb->type_s);
@@ -14124,7 +14114,7 @@ static WINAPI HRESULT tt_URLOpenBlockingStreamA(tt::IUnknown *pCaller, const cha
     if (!ppStream || !tt_mem_writable(ppStream, sizeof(IStream_um *))) return E_INVALIDARG_;
     *ppStream = nullptr;
     if (!szURL) return E_INVALIDARG_;
-    UmUnwindBox<std::u16string> wurl;
+    tt::Box<std::u16string> wurl;
     if (!wurl) return E_OUTOFMEMORY_;
     if (!acp_to_u16_um(szURL, *wurl)) return E_INVALIDARG_;
     return tt_URLOpenBlockingStreamW(pCaller, (const WCHAR *)wurl->c_str(), ppStream, dwReserved, lpfnCB);
@@ -14145,7 +14135,7 @@ static WINAPI HRESULT tt_URLOpenStreamA(tt::IUnknown *pCaller, const char *szURL
                                         IBindStatusCallback_ *lpfnCB)
 {
     if (!szURL) return E_INVALIDARG_;
-    UmUnwindBox<std::u16string> wurl;
+    tt::Box<std::u16string> wurl;
     if (!wurl) return E_OUTOFMEMORY_;
     if (!acp_to_u16_um(szURL, *wurl)) return E_INVALIDARG_;
     return tt_URLOpenStreamW(pCaller, (const WCHAR *)wurl->c_str(), dwReserved, lpfnCB);
@@ -14166,7 +14156,7 @@ static WINAPI HRESULT tt_URLOpenPullStreamA(tt::IUnknown *pCaller, const char *s
                                             IBindStatusCallback_ *lpfnCB)
 {
     if (!szURL) return E_INVALIDARG_;
-    UmUnwindBox<std::u16string> wurl;
+    tt::Box<std::u16string> wurl;
     if (!wurl) return E_OUTOFMEMORY_;
     if (!acp_to_u16_um(szURL, *wurl)) return E_INVALIDARG_;
     return tt_URLOpenPullStreamW(pCaller, (const WCHAR *)wurl->c_str(), dwReserved, lpfnCB);
@@ -14187,7 +14177,7 @@ static WINAPI HRESULT tt_URLDownloadA(tt::IUnknown *pCaller, const char *szURL, 
                                       IBindStatusCallback_ *lpfnCB, DWORD dwReserved)
 {
     if (!szURL) return E_INVALIDARG_;
-    UmUnwindBox<std::u16string> wurl;
+    tt::Box<std::u16string> wurl;
     if (!wurl) return E_OUTOFMEMORY_;
     if (!acp_to_u16_um(szURL, *wurl)) return E_INVALIDARG_;
     return tt_URLDownloadW(pCaller, (const WCHAR *)wurl->c_str(), dwType, lpfnCB, dwReserved);
@@ -14436,7 +14426,7 @@ static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *
     (void)pCaller; (void)dwReserved;
     if (!szURL || !szFileName) return E_INVALIDARG_;
     struct DlBufs { std::u16string url_s, file_s; };
-    UmUnwindBox<DlBufs> db;
+    tt::Box<DlBufs> db;
     if (!db) return E_OUTOFMEMORY_;
     std::u16string &url_s = db->url_s, &file_s = db->file_s;
     if (!read_guest_wstr(szURL, url_s) || url_s.empty()) return E_INVALIDARG_;
@@ -14539,7 +14529,7 @@ static WINAPI HRESULT tt_URLDownloadToFileA(tt::IUnknown *pCaller, const char *s
 {
     if (!szURL || !szFileName) return E_INVALIDARG_;
     struct DlABufs { std::u16string wurl, wfile; };
-    UmUnwindBox<DlABufs> db;
+    tt::Box<DlABufs> db;
     if (!db) return E_OUTOFMEMORY_;
     if (!acp_to_u16_um(szURL, db->wurl) || !acp_to_u16_um(szFileName, db->wfile)) return E_INVALIDARG_;
     return tt_URLDownloadToFileW(pCaller, (const WCHAR *)db->wurl.c_str(), (const WCHAR *)db->wfile.c_str(), dwReserved, lpfnCB);
@@ -14554,7 +14544,7 @@ static HRESULT url_download_to_cache_file_u16(tt::IUnknown *pCaller, const std::
     auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
 
     struct CacheBufs { std::u16string ext, cache_path; };
-    UmUnwindBox<CacheBufs> cb;
+    tt::Box<CacheBufs> cb;
     if (!cb) return E_OUTOFMEMORY_;
     std::u16string &ext = cb->ext, &cache_path = cb->cache_path;
 
@@ -14614,7 +14604,7 @@ static WINAPI HRESULT tt_URLDownloadToCacheFileW(tt::IUnknown *pCaller, const WC
         return E_POINTER;
 
     struct CacheWBufs { std::u16string url_s, cache_path; };
-    UmUnwindBox<CacheWBufs> wb;
+    tt::Box<CacheWBufs> wb;
     if (!wb) return E_OUTOFMEMORY_;
     if (!read_guest_wstr(szURL, wb->url_s) || wb->url_s.empty()) return E_INVALIDARG_;
 
@@ -14639,7 +14629,7 @@ static WINAPI HRESULT tt_URLDownloadToCacheFileA(tt::IUnknown *pCaller, const ch
     if (!szURL || !szFileName || cchFileName == 0) return E_INVALIDARG_;
     if (!tt_mem_writable(szFileName, cchFileName)) return E_POINTER;
     struct CacheABufs { std::u16string wurl, wpath; };
-    UmUnwindBox<CacheABufs> ab;
+    tt::Box<CacheABufs> ab;
     if (!ab) return E_OUTOFMEMORY_;
     if (!acp_to_u16_um(szURL, ab->wurl) || ab->wurl.empty()) return E_INVALIDARG_;
     bool cached = false;

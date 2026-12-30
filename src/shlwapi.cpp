@@ -8,6 +8,7 @@
 #include "istream.h"
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_array.h"
 #include "util/sized_read.h"
@@ -680,7 +681,10 @@ static WINAPI LONG tt_QISearch(void *self, const QITAB_ *tab, const GUID *iid, v
             tt::IUnknown *u = (tt::IUnknown *)((BYTE *)self + ent.dwOffset);
             if (!tt_probe_com_slots(u, {1}, false)) return E_INVALIDARG;
             { tt::AppCall app; u->AddRef(); }
-            *out = u;
+            if (!tt_probe_poke_copy(out, &u, sizeof(u))) {
+                tt::com_release_safe(u);
+                return E_POINTER;
+            }
             return S_OK;
         }
     }
@@ -688,7 +692,10 @@ static WINAPI LONG tt_QISearch(void *self, const QITAB_ *tab, const GUID *iid, v
         tt::IUnknown *u = (tt::IUnknown *)((BYTE *)self + first_off);
         if (!tt_probe_com_slots(u, {1}, false)) return E_INVALIDARG;
         { tt::AppCall app; u->AddRef(); }
-        *out = u;
+        if (!tt_probe_poke_copy(out, &u, sizeof(u))) {
+            tt::com_release_safe(u);
+            return E_POINTER;
+        }
         return S_OK;
     }
     return E_NOINTERFACE;

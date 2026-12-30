@@ -548,22 +548,24 @@ public:
             }
             return hr;
         }
-        if ((flags & 4 /* DISPATCH_PROPERTYPUT */) && dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs >= 1) {
-            if (!dp->rgvarg || !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return E_POINTER;
-            VARIANT raw{}, v;
-            memcpy(&raw, &dp->rgvarg[0], sizeof(raw));
-            if (!mshtml_unwrap_byref(raw, &v)) return E_INVALIDARG;
-            BSTR b = (v.vt == VT_BSTR) ? v.bstrVal : nullptr;
-            switch (id) {
-            case 0: return put_href(b);
-            case 1: return put_protocol(b);
-            case 2: return put_host(b);
-            case 3: return put_hostname(b);
-            case 4: return put_port(b);
-            case 5: return put_pathname(b);
-            case 6: return put_search(b);
-            case 7: return put_hash(b);
-            default: break;
+        if (flags & 4 /* DISPATCH_PROPERTYPUT */) {
+            DISPPARAMS dp_snap{};
+            if (dp && tt_peek_copy(&dp_snap, dp, sizeof(dp_snap)) && dp_snap.cArgs >= 1) {
+                VARIANT raw{}, v;
+                if (!dp_snap.rgvarg || !tt_peek_copy(&raw, dp_snap.rgvarg, sizeof(raw))) return E_POINTER;
+                if (!mshtml_unwrap_byref(raw, &v)) return E_INVALIDARG;
+                BSTR b = (v.vt == VT_BSTR) ? v.bstrVal : nullptr;
+                switch (id) {
+                case 0: return put_href(b);
+                case 1: return put_protocol(b);
+                case 2: return put_host(b);
+                case 3: return put_hostname(b);
+                case 4: return put_port(b);
+                case 5: return put_pathname(b);
+                case 6: return put_search(b);
+                case 7: return put_hash(b);
+                default: break;
+                }
             }
         }
         return DISP_E_MEMBERNOTFOUND;

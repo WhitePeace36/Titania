@@ -9,6 +9,7 @@
 #include "shlwapi_int.h"
 #include "oleauto.h"
 #include "util/oleaut_decl.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/com_slots.h"
@@ -157,9 +158,10 @@ HRESULT pack_params(DISPPARAMS *params, VARIANT *vars, UINT n, tt_va_list ap)
 
 static WINAPI void tt_IUnknown_AtomicRelease(IUnknown **pp)
 {
-    if (!pp || !tt_mem_writable(pp, sizeof(*pp)) || !*pp) return;
-    IUnknown *u = *pp;
-    *pp = nullptr;
+    IUnknown *u = nullptr;
+    if (!pp || !tt_peek_copy(&u, pp, sizeof(u)) || !u) return;
+    IUnknown *z = nullptr;
+    if (!tt_probe_poke_copy(pp, &z, sizeof(z))) return;
     release_safe(u);
 }
 static WINAPI void tt_IUnknown_Set(IUnknown **pp, IUnknown *u)
@@ -170,8 +172,11 @@ static WINAPI void tt_IUnknown_Set(IUnknown **pp, IUnknown *u)
         tt::AppCall app;
         u->AddRef();
     }
-    IUnknown *old = *pp;
-    *pp = u;
+    IUnknown *old = nullptr;
+    if (!tt_peek_copy(&old, pp, sizeof(old)) || !tt_probe_poke_copy(pp, &u, sizeof(u))) {
+        if (u) release_safe(u);
+        return;
+    }
     release_safe(old);
 }
 static WINAPI HRESULT tt_IUnknown_SetSite(IUnknown *obj, IUnknown *site)

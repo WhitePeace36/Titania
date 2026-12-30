@@ -429,7 +429,12 @@ public:
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
         *pp = nullptr;
         tt::SelfPin<ClassMonikerImpl> pin(this);
-        if (IsEqual(other) == S_OK) { AddRef(); *pp = this; return (HRESULT)0x000401E6 /* MK_S_US */; }
+        if (IsEqual(other) == S_OK) {
+            AddRef();
+            IMoniker_fs *self_p = this;
+            if (!tt_probe_poke_copy(pp, &self_p, sizeof(self_p))) { Release(); return E_POINTER; }
+            return (HRESULT)0x000401E6 /* MK_S_US */;
+        }
         return (HRESULT)0x800401EE /* MK_E_NOPREFIX */;
     }
     HRESULT WINAPI RelativePathTo(IMoniker_fs *other, IMoniker_fs **pp) override
@@ -441,7 +446,10 @@ public:
         auto fn = TT_BUILTIN_FN("ole32", MonikerRelativePathTo, HRESULT, IMoniker_fs *, IMoniker_fs *, IMoniker_fs **, BOOL);
         if (fn) return fn(this, other, pp, TRUE);
         if (!tt::com_addref_safe(other)) return E_INVALIDARG;
-        *pp = other;
+        if (!tt_probe_poke_copy(pp, &other, sizeof(other))) {
+            tt::com_release_safe(other);
+            return E_POINTER;
+        }
         return (HRESULT)0x000401E5 /* MK_S_HIM */;
     }
     HRESULT WINAPI GetDisplayName(void *, IMoniker_fs *, WCHAR **ppsz) override
@@ -1785,8 +1793,10 @@ static WINAPI HRESULT tt_SHLoadInProc(const GUID *rclsid)
 static WINAPI HRESULT tt_SHCreateQueryCancelAutoPlayMoniker(IMoniker_fs **ppmoniker)
 {
     if (!ppmoniker || !tt_mem_writable(ppmoniker, sizeof(*ppmoniker))) return E_INVALIDARG;
-    *ppmoniker = new (std::nothrow) ClassMonikerImpl(CLSID_QueryCancelAutoPlay_s32);
-    return *ppmoniker ? S_OK : E_OUTOFMEMORY;
+    IMoniker_fs *m = new (std::nothrow) ClassMonikerImpl(CLSID_QueryCancelAutoPlay_s32);
+    if (!m) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(ppmoniker, &m, sizeof(m))) { m->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 /* ------------------------------------------------------------------ Win26100 FS / Drive / Path / EFS Exports (25) */

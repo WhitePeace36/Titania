@@ -868,14 +868,16 @@ struct CssStyleStore {
             decls_[it->second].important = imp;
             return;
         }
-        size_t pb = (prop.size() + 1u) * sizeof(char16_t);
-        size_t vb = (val.size() + 1u) * sizeof(char16_t);
-        size_t extra = 0;
-        if (!tt::checked_add(pb, vb, &extra) || !tt::checked_add(extra, pb, &extra)) return;
-        if (!tt::try_hash_insert_probe(prop_index_, extra) ||
-            decls_.size() == SIZE_MAX || !tt::try_vec_grow(decls_, decls_.size() + 1u)) return;
+        if (decls_.size() == SIZE_MAX || !tt::try_vec_grow(decls_, decls_.size() + 1u)) return;
+        CssDecl d{};
+        if (!tt::try_str_reserve(d.prop, prop.size()) || !tt::try_str_reserve(d.val, val.size())) return;
+        d.prop = prop;
+        d.val = val;
+        d.important = imp;
+        size_t pb = (d.prop.size() + 1u) * sizeof(char16_t);
+        if (!tt::try_hash_insert_probe(prop_index_, pb)) return;
         size_t idx = decls_.size();
-        decls_.push_back(CssDecl{ prop, val, imp });
+        decls_.push_back(std::move(d));
         prop_index_.emplace(decls_.back().prop, idx);
     }
 
@@ -2251,23 +2253,18 @@ class HtmlStyleObj final : public IHTMLStyle_s {
     {
         std::u16string low = tt_u16_ascii_lower(nm);
         if (low.empty()) return -1;
-        pthread_mutex_lock(&disp_mu_);
+        tt::ScopedLock l(disp_mu_);
         auto it = disp_map_.find(low);
-        if (it != disp_map_.end()) {
-            DISPID id = it->second;
-            pthread_mutex_unlock(&disp_mu_);
-            return id;
-        }
-        size_t nm_bytes = (nm.size() + 1u) * sizeof(char16_t);
-        if (!tt::try_hash_insert_probe(disp_map_, nm_bytes) ||
-            disp_names_.size() == SIZE_MAX || !tt::try_vec_grow(disp_names_, disp_names_.size() + 1u)) {
-            pthread_mutex_unlock(&disp_mu_);
+        if (it != disp_map_.end()) return it->second;
+        if (disp_names_.size() == SIZE_MAX || !tt::try_vec_grow(disp_names_, disp_names_.size() + 1u))
             return -1;
-        }
+        std::u16string nm_copy;
+        if (!tt::try_str_reserve(nm_copy, nm.size())) return -1;
+        nm_copy = nm;
+        if (!tt::try_hash_insert_probe(disp_map_, 0)) return -1;
         DISPID id = (DISPID)(0x2000 + disp_names_.size());
-        disp_names_.push_back(nm);
+        disp_names_.push_back(std::move(nm_copy));
         disp_map_.emplace(std::move(low), id);
-        pthread_mutex_unlock(&disp_mu_);
         return id;
     }
 
@@ -2275,11 +2272,12 @@ class HtmlStyleObj final : public IHTMLStyle_s {
     {
         if (id < 0x2000) return false;
         size_t idx = (size_t)(id - 0x2000);
-        pthread_mutex_lock(&disp_mu_);
-        bool ok = idx < disp_names_.size();
-        if (ok) out = disp_names_[idx];
-        pthread_mutex_unlock(&disp_mu_);
-        return ok;
+        tt::ScopedLock l(disp_mu_);
+        if (idx >= disp_names_.size()) return false;
+        const auto &src = disp_names_[idx];
+        if (!tt::try_str_reserve(out, src.size())) return false;
+        out = src;
+        return true;
     }
 
     HRESULT disp_invoke_common(DISPID id, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes)

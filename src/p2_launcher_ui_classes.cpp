@@ -13510,64 +13510,79 @@ struct IPersistFile_p2 : tt::IUnknown {
     virtual HRESULT WINAPI GetCurFile(WCHAR **ppszFileName) = 0;
 };
 
-static const VARIANT *unwrap_var(const VARIANT *v)
+static bool unwrap_var_snap(const VARIANT *v, VARIANT *out)
 {
-    for (int depth = 0; depth < 16 && v && v->vt == (0x4000 /* VT_BYREF */ | 12 /* VT_VARIANT */); ++depth) {
-        if (!v->pvarVal || !tt_mem_readable(v->pvarVal, sizeof(VARIANT))) return nullptr;
-        v = v->pvarVal;
+    VARIANT cur{};
+    if (!v || !tt_peek_copy(&cur, v, sizeof(cur))) return false;
+    for (int depth = 0; depth < 16 && cur.vt == (0x4000 /* VT_BYREF */ | 12 /* VT_VARIANT */); ++depth) {
+        const VARIANT *next = cur.pvarVal;
+        if (!next || !tt_peek_copy(&cur, next, sizeof(cur))) return false;
     }
-    if (v && v->vt == (0x4000 /* VT_BYREF */ | 12 /* VT_VARIANT */)) return nullptr;
-    return v;
+    if (cur.vt == (0x4000 /* VT_BYREF */ | 12 /* VT_VARIANT */)) return false;
+    *out = cur;
+    return true;
 }
 
 static bool var_to_long(const VARIANT *v, LONG *out)
 {
-    v = unwrap_var(v);
-    if (!v) return false;
-    switch (v->vt) {
-    case 2 /* VT_I2 */: *out = v->iVal; return true;
-    case 3 /* VT_I4 */: *out = v->lVal; return true;
+    VARIANT snap{};
+    if (!unwrap_var_snap(v, &snap)) return false;
+    switch (snap.vt) {
+    case 2 /* VT_I2 */: *out = snap.iVal; return true;
+    case 3 /* VT_I4 */: *out = snap.lVal; return true;
     case 4 /* VT_R4 */:
-        if (!(v->fltVal >= -2147483648.0f && v->fltVal < 2147483648.0f)) return false;
-        *out = (LONG)v->fltVal; return true;
+        if (!(snap.fltVal >= -2147483648.0f && snap.fltVal < 2147483648.0f)) return false;
+        *out = (LONG)snap.fltVal; return true;
     case 5 /* VT_R8 */:
-        if (!(v->dblVal >= -2147483648.0 && v->dblVal <= 2147483647.0)) return false;
-        *out = (LONG)v->dblVal; return true;
-    case 16 /* VT_I1 */: *out = (LONG)(signed char)v->cVal; return true;
-    case 17 /* VT_UI1 */: *out = (LONG)v->bVal; return true;
-    case 18 /* VT_UI2 */: *out = (LONG)v->uiVal; return true;
-    case 19 /* VT_UI4 */: *out = (LONG)v->ulVal; return true;
+        if (!(snap.dblVal >= -2147483648.0 && snap.dblVal <= 2147483647.0)) return false;
+        *out = (LONG)snap.dblVal; return true;
+    case 16 /* VT_I1 */: *out = (LONG)(signed char)snap.cVal; return true;
+    case 17 /* VT_UI1 */: *out = (LONG)snap.bVal; return true;
+    case 18 /* VT_UI2 */: *out = (LONG)snap.uiVal; return true;
+    case 19 /* VT_UI4 */: *out = (LONG)snap.ulVal; return true;
     case 20 /* VT_I8 */:
-        if (v->llVal < (-2147483647LL - 1) || v->llVal > 2147483647LL) return false;
-        *out = (LONG)v->llVal; return true;
+        if (snap.llVal < (-2147483647LL - 1) || snap.llVal > 2147483647LL) return false;
+        *out = (LONG)snap.llVal; return true;
     case 21 /* VT_UI8 */:
-        if (v->ullVal > 2147483647ULL) return false;
-        *out = (LONG)v->ullVal; return true;
-    case 22 /* VT_INT */: *out = (LONG)v->intVal; return true;
-    case 23 /* VT_UINT */: *out = (LONG)v->uintVal; return true;
+        if (snap.ullVal > 2147483647ULL) return false;
+        *out = (LONG)snap.ullVal; return true;
+    case 22 /* VT_INT */: *out = (LONG)snap.intVal; return true;
+    case 23 /* VT_UINT */: *out = (LONG)snap.uintVal; return true;
     case 0x4000 | 2 /* VT_BYREF|VT_I2 */: {
-        if (!v->byref || !tt_mem_readable(v->byref, sizeof(SHORT))) return false;
-        SHORT tmp; memcpy(&tmp, v->byref, sizeof(tmp)); *out = tmp; return true;
+        void *ref = snap.byref;
+        SHORT tmp;
+        if (!ref || !tt_peek_copy(&tmp, ref, sizeof(tmp))) return false;
+        *out = tmp; return true;
     }
     case 0x4000 | 3 /* VT_BYREF|VT_I4 */: {
-        if (!v->byref || !tt_mem_readable(v->byref, sizeof(LONG))) return false;
-        LONG tmp; memcpy(&tmp, v->byref, sizeof(tmp)); *out = tmp; return true;
+        void *ref = snap.byref;
+        LONG tmp;
+        if (!ref || !tt_peek_copy(&tmp, ref, sizeof(tmp))) return false;
+        *out = tmp; return true;
     }
     case 0x4000 | 16 /* VT_BYREF|VT_I1 */: {
-        if (!v->byref || !tt_mem_readable(v->byref, 1)) return false;
-        signed char tmp; memcpy(&tmp, v->byref, 1); *out = (LONG)tmp; return true;
+        void *ref = snap.byref;
+        signed char tmp;
+        if (!ref || !tt_peek_copy(&tmp, ref, sizeof(tmp))) return false;
+        *out = (LONG)tmp; return true;
     }
     case 0x4000 | 17 /* VT_BYREF|VT_UI1 */: {
-        if (!v->byref || !tt_mem_readable(v->byref, 1)) return false;
-        BYTE tmp; memcpy(&tmp, v->byref, 1); *out = (LONG)tmp; return true;
+        void *ref = snap.byref;
+        BYTE tmp;
+        if (!ref || !tt_peek_copy(&tmp, ref, sizeof(tmp))) return false;
+        *out = (LONG)tmp; return true;
     }
     case 0x4000 | 18 /* VT_BYREF|VT_UI2 */: {
-        if (!v->byref || !tt_mem_readable(v->byref, sizeof(USHORT))) return false;
-        USHORT tmp; memcpy(&tmp, v->byref, sizeof(tmp)); *out = (LONG)tmp; return true;
+        void *ref = snap.byref;
+        USHORT tmp;
+        if (!ref || !tt_peek_copy(&tmp, ref, sizeof(tmp))) return false;
+        *out = (LONG)tmp; return true;
     }
     case 0x4000 | 19 /* VT_BYREF|VT_UI4 */: {
-        if (!v->byref || !tt_mem_readable(v->byref, sizeof(ULONG))) return false;
-        ULONG tmp; memcpy(&tmp, v->byref, sizeof(tmp)); *out = (LONG)tmp; return true;
+        void *ref = snap.byref;
+        ULONG tmp;
+        if (!ref || !tt_peek_copy(&tmp, ref, sizeof(tmp))) return false;
+        *out = (LONG)tmp; return true;
     }
     default: return false;
     }
@@ -13697,9 +13712,10 @@ public:
     }
     HRESULT WINAPI Save(VARIANT where) override
     {
-        const VARIANT *v = unwrap_var(&where);
+        VARIANT v{};
+        bool have = unwrap_var_snap(&where, &v);
         std::u16string to;   /* empty: the file the link came from */
-        if (v && v->vt == VT_BSTR && v->bstrVal && !tt_read_guest_wstr(v->bstrVal, to)) return E_INVALIDARG;
+        if (have && v.vt == VT_BSTR && v.bstrVal && !tt_read_guest_wstr(v.bstrVal, to)) return E_INVALIDARG;
         IPersistFile_p2 *pf = nullptr;
         if (!sl_ || sl_->QueryInterface(IID_IPersistFile_p2, (void **)&pf) != S_OK || !pf) return E_FAIL;
         HRESULT hr = pf->Save(to.empty() ? nullptr : (const WCHAR *)to.c_str(), TRUE);
@@ -14078,9 +14094,9 @@ public:
     HRESULT WINAPI InvokeVerbEx(VARIANT verb, VARIANT args) override
     {
         std::u16string sverb, sargs;   /* no verb: the default one */
-        const VARIANT *v = unwrap_var(&verb), *a = unwrap_var(&args);
-        if (v && v->vt == VT_BSTR && v->bstrVal && !tt_read_guest_wstr(v->bstrVal, sverb)) return E_INVALIDARG;
-        if (a && a->vt == VT_BSTR && a->bstrVal && !tt_read_guest_wstr(a->bstrVal, sargs)) return E_INVALIDARG;
+        VARIANT v{}, a{};
+        if (unwrap_var_snap(&verb, &v) && v.vt == VT_BSTR && v.bstrVal && !tt_read_guest_wstr(v.bstrVal, sverb)) return E_INVALIDARG;
+        if (unwrap_var_snap(&args, &a) && a.vt == VT_BSTR && a.bstrVal && !tt_read_guest_wstr(a.bstrVal, sargs)) return E_INVALIDARG;
         return shell_item_verb(path_, sverb, sargs);
     }
     HRESULT WINAPI ExtendedProperty(BSTR, VARIANT *ret) override
@@ -14291,10 +14307,10 @@ public:
     HRESULT WINAPI Item(VARIANT index, FolderItem_p2 **ppid) override
     {
         if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
-        const VARIANT *v = unwrap_var(&index);
-        if (!v || v->vt == 0 /* VT_EMPTY */) return E_NOTIMPL;
+        VARIANT v{};
+        if (!unwrap_var_snap(&index, &v) || v.vt == 0 /* VT_EMPTY */) return E_NOTIMPL;
         if (!dir_still_exists()) return S_FALSE;
-        if (v->vt == 10 /* VT_ERROR */) {
+        if (v.vt == 10 /* VT_ERROR */) {
             Folder2_p2 *f2 = nullptr;
             if (parent_ && parent_->QueryInterface(IID_Folder2_p2, (void **)&f2) == S_OK && f2) {
                 HRESULT hr = f2->get_Self(ppid);
@@ -14304,7 +14320,7 @@ public:
             return S_FALSE;
         }
         LONG idx = -1;
-        if (var_to_long(v, &idx)) {
+        if (var_to_long(&v, &idx)) {
             Entry e;
             {
                 tt::ScopedLock lk(mu_);
@@ -14314,8 +14330,8 @@ public:
             return p2_publish_com(ppid, new (std::nothrow) ShellFolderItemImpl(parent_, e.path, e.name, e.is_dir));
         }
         BSTR bstr = nullptr;
-        if (v->vt == 8 /* VT_BSTR */) bstr = v->bstrVal;
-        else if (v->vt == (0x4000 | 8) && v->pbstrVal && tt_mem_readable(v->pbstrVal, sizeof(BSTR))) bstr = *v->pbstrVal;
+        if (v.vt == 8 /* VT_BSTR */) bstr = v.bstrVal;
+        else if (v.vt == (0x4000 | 8) && v.pbstrVal) (void)tt_peek_copy(&bstr, v.pbstrVal, sizeof(bstr));
         if (bstr) {
             std::u16string rel;
             if (!tt_read_guest_wstr(bstr, rel)) return E_INVALIDARG;
@@ -14341,9 +14357,9 @@ public:
     HRESULT WINAPI InvokeVerbEx(VARIANT verb, VARIANT args) override
     {
         std::u16string sverb, sargs;
-        const VARIANT *v = unwrap_var(&verb), *a = unwrap_var(&args);
-        if (v && v->vt == VT_BSTR && v->bstrVal && !tt_read_guest_wstr(v->bstrVal, sverb)) return E_INVALIDARG;
-        if (a && a->vt == VT_BSTR && a->bstrVal && !tt_read_guest_wstr(a->bstrVal, sargs)) return E_INVALIDARG;
+        VARIANT v{}, a{};
+        if (unwrap_var_snap(&verb, &v) && v.vt == VT_BSTR && v.bstrVal && !tt_read_guest_wstr(v.bstrVal, sverb)) return E_INVALIDARG;
+        if (unwrap_var_snap(&args, &a) && a.vt == VT_BSTR && a.bstrVal && !tt_read_guest_wstr(a.bstrVal, sargs)) return E_INVALIDARG;
         if (!dir_still_exists()) return S_OK;
         std::vector<Entry> snap;
         {
@@ -14505,14 +14521,14 @@ public:
     HRESULT copy_or_move_here(VARIANT vItem, bool is_move)
     {
         if (path_.empty() || path_[0] == u':') return E_FAIL;
-        const VARIANT *v = unwrap_var(&vItem);
-        if (!v) return E_INVALIDARG;
+        VARIANT v{};
+        if (!unwrap_var_snap(&vItem, &v)) return E_INVALIDARG;
         std::u16string src;
-        if (v->vt == 8 /* VT_BSTR */ && v->bstrVal) {
-            if (!tt_read_guest_wstr(v->bstrVal, src)) return E_INVALIDARG;
-        } else if (v->vt == 9 /* VT_DISPATCH */ && v->pdispVal && guest_com_ok(v->pdispVal, 3)) {
+        if (v.vt == 8 /* VT_BSTR */ && v.bstrVal) {
+            if (!tt_read_guest_wstr(v.bstrVal, src)) return E_INVALIDARG;
+        } else if (v.vt == 9 /* VT_DISPATCH */ && v.pdispVal && guest_com_ok(v.pdispVal, 3)) {
             FolderItem_p2 *fi = nullptr;
-            HRESULT qhr = guest_qi(v->pdispVal, IID_FolderItem_p2, (void **)&fi);
+            HRESULT qhr = guest_qi(v.pdispVal, IID_FolderItem_p2, (void **)&fi);
             if (qhr >= 0 && fi) {
                 BSTR bs = nullptr;
                 BstrGuard bs_g;
@@ -14707,8 +14723,8 @@ public:
     HRESULT WINAPI NameSpace(VARIANT vDir, IDispatch **p) override
     {
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
-        const VARIANT *v = unwrap_var(&vDir);
-        if (!v) return S_FALSE;
+        VARIANT v{};
+        if (!unwrap_var_snap(&vDir, &v)) return S_FALSE;
         auto publish_folder = [&](const std::u16string &fp, const std::u16string &title) -> HRESULT {
             IDispatch *obj = new (std::nothrow) ShellFolderDispImpl(fp, title);
             if (!obj) return E_OUTOFMEMORY;
@@ -14716,7 +14732,7 @@ public:
             return S_OK;
         };
         LONG csidl = -1;
-        if (var_to_long(v, &csidl)) {
+        if (var_to_long(&v, &csidl)) {
             if (csidl == 0x04 /* ssfPRINTERS */) return publish_folder(u"::{2227A280-3AEA-1069-A2DE-08002B30309D}", u"Printers");
             if (csidl == 0x0A /* ssfBITBUCKET */) return publish_folder(u"::{645FF040-5081-101B-9F08-00AA002F954E}", u"Recycle Bin");
             if (csidl == 0x11 /* ssfDRIVES */) return publish_folder(u"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", u"This PC");
@@ -14763,9 +14779,9 @@ public:
             if (!path.empty()) return publish_folder(path, title_from_path(path));
             return S_FALSE;
         }
-        if (v->vt == 8 /* VT_BSTR */ && v->bstrVal) {
+        if (v.vt == 8 /* VT_BSTR */ && v.bstrVal) {
             std::u16string s;
-            if (!tt_read_guest_wstr(v->bstrVal, s)) return E_INVALIDARG;
+            if (!tt_read_guest_wstr(v.bstrVal, s)) return E_INVALIDARG;
             if (s.empty()) return S_FALSE;
             bool is_abs = (s.size() >= 3 && s[1] == u':' && (s[2] == u'\\' || s[2] == u'/')) ||
                           (s.size() >= 2 && s[0] == u'\\' && s[1] == u'\\') ||
@@ -14786,10 +14802,11 @@ public:
     /* a path, or the number of a special folder */
     HRESULT WINAPI Open(VARIANT where) override
     {
-        const VARIANT *v = unwrap_var(&where);
+        VARIANT v{};
+        bool have = unwrap_var_snap(&where, &v);
         std::u16string path;
-        if (v && v->vt == VT_BSTR) {
-            if (!v->bstrVal || !tt_read_guest_wstr(v->bstrVal, path)) return E_INVALIDARG;
+        if (have && v.vt == VT_BSTR) {
+            if (!v.bstrVal || !tt_read_guest_wstr(v.bstrVal, path)) return E_INVALIDARG;
             return path.empty() ? E_INVALIDARG : shell_run(path, {}, {});
         }
         IDispatch *folder = nullptr;
@@ -14831,11 +14848,11 @@ public:
         if (sfile.empty()) return S_OK;
         auto se = (HINSTANCE (WINAPI *)(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, int))tt_builtin_lookup("shell32", "ShellExecuteW");
         if (!se) return S_OK;
-        const VARIANT *va = unwrap_var(&args), *vd = unwrap_var(&dir), *vo = unwrap_var(&op);
+        VARIANT va{}, vd{}, vo{};
         bool has_a = false, has_d = false, has_o = false;
-        if (va && va->vt == 8 && va->bstrVal) { if (!tt_read_guest_wstr(va->bstrVal, sargs)) return E_INVALIDARG; has_a = true; }
-        if (vd && vd->vt == 8 && vd->bstrVal) { if (!tt_read_guest_wstr(vd->bstrVal, sdir)) return E_INVALIDARG; has_d = true; }
-        if (vo && vo->vt == 8 && vo->bstrVal) { if (!tt_read_guest_wstr(vo->bstrVal, sop)) return E_INVALIDARG; has_o = true; }
+        if (unwrap_var_snap(&args, &va) && va.vt == 8 && va.bstrVal) { if (!tt_read_guest_wstr(va.bstrVal, sargs)) return E_INVALIDARG; has_a = true; }
+        if (unwrap_var_snap(&dir, &vd) && vd.vt == 8 && vd.bstrVal) { if (!tt_read_guest_wstr(vd.bstrVal, sdir)) return E_INVALIDARG; has_d = true; }
+        if (unwrap_var_snap(&op, &vo) && vo.vt == 8 && vo.bstrVal) { if (!tt_read_guest_wstr(vo.bstrVal, sop)) return E_INVALIDARG; has_o = true; }
         LONG sh = 1;
         var_to_long(&show, &sh);
         se(nullptr, has_o ? (const WCHAR *)sop.c_str() : nullptr, (const WCHAR *)sfile.c_str(),

@@ -24692,3 +24692,14 @@ src/winspool_ext.cpp                   ^test_h52_p1_perf3_6_1440\b
 src/wic_meta.cpp                       ^test_h52_p1_perf3_6_1440\b
 src/qmgr.cpp                           ^test_h52_p1_perf3_6_1440\b
 tests/test_h52_p1_perf3_6_1440.c       ^test_h52_p1_perf3_6_1440\b
+src/dshow_classes.cpp                 ^test_h52_p0_com3_b_1440\b
+src/winrt_classes_ext.cpp             ^test_h52_p0_com3_b_1440\b
+src/urlmon.cpp                        ^test_h52_p0_com3_b_1440\b
+src/oleaut32_ext.cpp                  ^test_h52_p0_com3_b_1440\b
+src/shell32_fs.cpp                    ^test_h52_p0_com3_b_1440\b
+src/shlwapi.cpp                       ^test_h52_p0_com3_b_1440\b
+src/shlwapi_com.cpp                   ^test_h52_p0_com3_b_1440\b
+src/p2_launcher_ui_classes.cpp        ^test_h52_p0_com3_b_1440\b
+src/mshtml_location.cpp               ^test_h52_p0_com3_b_1440\b
+src/mshtml_style.cpp                  ^test_h52_p0_com3_b_1440\b
+tests/test_h52_p0_com3_b_1440.c       ^test_h52_p0_com3_b_1440\b
