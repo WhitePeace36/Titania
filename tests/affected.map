@@ -23405,3 +23405,13 @@ src/p2_inst_ext.cpp                   ^test_h48_p1_av08_stl_w1_1440\b
 src/user32_window.cpp                 ^test_h48_p1_av08_stl_w1_1440\b
 src/ws2_32_ext.cpp                    ^test_h48_p1_av08_stl_w1_1440\b
 tests/test_h48_p1_av08_stl_w1_1440.c  ^test_h48_p1_av08_stl_w1_1440\b
+
+# test_h48_p1_ter08_com_w2_1440: Bug Hunt 48 P1 H48-TER-08 Wave 2 COM/UI/Audio at_end=true unwind leaks
+src/imm.cpp                           ^test_h48_p1_ter08_com_w2_1440\b
+src/comctl32.cpp                      ^test_h48_p1_ter08_com_w2_1440\b
+src/marshal.cpp                       ^test_h48_p1_ter08_com_w2_1440\b
+src/amd_adl.cpp                       ^test_h48_p1_ter08_com_w2_1440\b
+src/mmdevapi.cpp                      ^test_h48_p1_ter08_com_w2_1440\b
+src/mmio.cpp                          ^test_h48_p1_ter08_com_w2_1440\b
+src/winmm_driver.cpp                  ^test_h48_p1_ter08_com_w2_1440\b
+tests/test_h48_p1_ter08_com_w2_1440.c ^test_h48_p1_ter08_com_w2_1440\b

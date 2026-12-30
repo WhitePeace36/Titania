@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/ascii.h"
@@ -187,22 +188,24 @@ static proc_entry dos_entry = { FOURCC_DOS, dos_ioproc, false, 0, &mem_entry };
 static bool builtin_entry(const proc_entry *e) { return e == &dos_entry || e == &mem_entry; }
 static proc_entry *procs = &dos_entry;   /* installed ones go in front */
 static pthread_mutex_t procs_lock = PTHREAD_MUTEX_INITIALIZER;
-static proc_entry *proc_acquire(FOURCC fcc)
+static proc_entry *proc_acquire(FOURCC fcc, tt::UnwindUndo *u = nullptr)
 {
-    pthread_mutex_lock(&procs_lock);
+    tt::ScopedLock l(procs_lock);
     proc_entry *e = procs;
     while (e && e->fcc != fcc) e = e->next;
     if (e && builtin_entry(e)) e = nullptr;   /* mmioOpen's own file and memory paths */
-    if (e) e->users++;
-    pthread_mutex_unlock(&procs_lock);
+    if (e) {
+        e->users++;
+        if (u) u->held(e);
+    }
     return e;
 }
-static void proc_release(proc_entry *e)
+static void proc_release(proc_entry *e, tt::UnwindUndo *u = nullptr)
 {
-    if (!e) return;
-    pthread_mutex_lock(&procs_lock);
+    if (!e) { if (u) u->end(); return; }
+    tt::ScopedLock l(procs_lock);
+    if (u) u->end();
     e->users--;
-    pthread_mutex_unlock(&procs_lock);
 }
 static void proc_release_plain(void *p)
 {
@@ -326,16 +329,18 @@ static void mmio_free(mmio *m);
 static void mmio_drain_retired(void)
 {
     if (__builtin_expect(!__atomic_load_n(&retired_mmios, __ATOMIC_RELAXED), 1)) return;
+    tt::NoStop ns;
     mmio *list = __atomic_exchange_n(&retired_mmios, (mmio *)nullptr, __ATOMIC_ACQ_REL);
     while (list) { mmio *n = list->next_open; mmio_free(list); list = n; }
 }
-static HANDLE publish(mmio *m)
+TT_RETIRE_DRAIN_HOOK(mmio_retire_hook, mmio_drain_retired)
+static HANDLE publish(mmio *m, tt::UnwindUndo *u = nullptr)
 {
     mmio_drain_retired();
     m->info.hmmio = (HANDLE)m;
-    pthread_mutex_lock(&files_lock);
+    tt::ScopedLock l(files_lock);
     m->next_open = open_files; open_files = m;
-    pthread_mutex_unlock(&files_lock);
+    if (u) u->end();
     return (HANDLE)m;
 }
 static void mmio_free(mmio *m)
@@ -345,18 +350,23 @@ static void mmio_free(mmio *m)
     tt_heap_free(m);
 }
 struct MmioUse {
+    /* an exception out of the program's MMIOPROC, or the thread's end in it (recorded: after a jump out of the procedure fs:0 is the program's record) */
+    tt::UnwindUndo use_unwind;
     mmio *const m;
     const bool calls;            /* it has a procedure (closed_ioproc keeps that true) */
-    /* an exception out of the program's MMIOPROC, or the thread's end in it. Without a procedure nothing leaves the call */
-    union { tt::UnwindUndo use_unwind; };
-    __attribute__((always_inline)) explicit MmioUse(HANDLE h) : m(use(h)), calls(m && m->proc) { if (calls) new (&use_unwind) tt::UnwindUndo(m, unuse, true, false); }   /* (recorded: after a jump out of the procedure fs:0 is the program's record) */
-    static mmio *use(HANDLE h)
+    __attribute__((always_inline)) explicit MmioUse(HANDLE h)
+        : use_unwind(nullptr, unuse, true, false), m(use(h, &use_unwind)), calls(m && m->proc) {}
+    static mmio *use(HANDLE h, tt::UnwindUndo *u)
     {
         mmio_drain_retired();
         if (!h) return nullptr;
         tt::ScopedLock l(files_lock);
         for (mmio *x = open_files; x; x = x->next_open)
-            if ((HANDLE)x == h) { __atomic_add_fetch(&x->users, 1, __ATOMIC_RELAXED); return x; }
+            if ((HANDLE)x == h) {
+                __atomic_add_fetch(&x->users, 1, __ATOMIC_RELAXED);
+                if (u) u->held(x);
+                return x;
+            }
         return nullptr;
     }
     static void unuse(void *p)
@@ -368,6 +378,7 @@ struct MmioUse {
                 mmio *h = __atomic_load_n(&retired_mmios, __ATOMIC_RELAXED);
                 do { m->next_open = h; }
                 while (!__atomic_compare_exchange_n(&retired_mmios, &h, m, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+                tt_retire_drain_mark(&mmio_retire_hook);
             } else {
                 mmio_free(m);
             }
@@ -375,8 +386,12 @@ struct MmioUse {
     }
     __attribute__((always_inline)) ~MmioUse()
     {
-        if (calls) use_unwind.~UnwindUndo();
-        unuse(m);
+        if (m) {
+            tt::NoStop ns;
+            use_unwind.end();
+            if (__builtin_expect(__atomic_fetch_sub(&m->users, 1, __ATOMIC_ACQ_REL) == (mmio::CLOSED | 1), 0))
+                mmio_free(m);
+        }
     }
     MmioUse(const MmioUse &) = delete;
     MmioUse &operator=(const MmioUse &) = delete;
@@ -498,12 +513,13 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
     bool mem = in_p && ((!proc && in_p->fccIOProc == FOURCC_MEM) || proc == mem_ioproc);
     if (dos || mem) proc = nullptr;
     proc_entry *ent = nullptr;
+    tt::UnwindUndo ent_undo(nullptr, proc_release_plain, true);
     FOURCC fcc = dos ? FOURCC_DOS : in_p ? in_p->fccIOProc : 0;
     bool wide = wide_call;
     if (!proc && !mem && !(flags & (MMIO_EXIST | MMIO_DELETE | MMIO_PARSE))) {
         if (!fcc) fcc = name_proc(name);   /* "archive.pak+element": the PAK procedure if one is installed, else a file */
         if (fcc && fcc != FOURCC_DOS) {
-            ent = proc_acquire(fcc);
+            ent = proc_acquire(fcc, &ent_undo);
             if (ent) { proc = ent->proc; wide = ent->wide; }
             else fcc = FOURCC_DOS;   /* Win11: an unknown fccIOProc opens with the file procedure */
         }
@@ -604,7 +620,7 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
     mmio *m = (mmio *)tt_heap_alloc(sizeof *m, true);
     if (!m) {
         if (dos_fh != INVALID_HANDLE_VALUE && name) ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&k32_CloseHandle, "kernel32", "CloseHandle"))(dos_fh);
-        proc_release(ent);
+        proc_release(ent, &ent_undo);
         return fail(MMIOERR_OUTOFMEMORY);
     }
     pthread_mutex_init(&m->mu, nullptr);
@@ -655,7 +671,7 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
         m->info.fccIOProc = fcc;
         if (!setup_buf(m, in_p, flags)) {
             free_m();
-            proc_release(ent);
+            proc_release(ent, &ent_undo);
             return fail(MMSYSERR_INVALPARAM);
         }
         m->info.hmmio = (HANDLE)m;
@@ -664,23 +680,21 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
         if (wide == wide_call) nm = wide ? (LPARAM)name : (LPARAM)aname;
         else if (wide) nm = (LPARAM)(conv = aname ? guest_acp2w(aname) : nullptr);
         else nm = (LPARAM)(conv = name ? guest_w2acp(name) : nullptr);
-        tt::UnwindUndo ent_undo(ent, proc_release_plain, true);
         tt::UnwindUndo m_undo(m, [](void *p) { mmio_free((mmio *)p); }, false);
         tt::UnwindUndo conv_undo(conv, tt_heap_free, false);
         LRESULT r = send(m, MMIOM_OPEN, nm, 0);
         conv_undo.end();
         tt_heap_free(conv);
         m_undo.end();
-        ent_undo.end();
         if (r) {
             if (m->own_buf) tt_heap_free(m->info.pchBuffer);
             m->info.hmmio = nullptr;
             free_m();
-            proc_release(ent);
+            proc_release(ent, &ent_undo);
             return fail((UINT)r);
         }
         if (!m->info.pchBuffer) m->info.lBufOffset = m->info.lDiskOffset;
-        return publish(m);
+        return publish(m, &ent_undo);
     } else {
         m->fh = dos_fh;
         m->info.fccIOProc = FOURCC_DOS;
@@ -750,7 +764,10 @@ static WINAPI UINT tt_mmioClose(HANDLE h, UINT flags)
         if (m->proc == closed_ioproc) return MMSYSERR_INVALHANDLE;   /* closed concurrently or re-entrantly during flush_buf */
         LRESULT c = send_locked(m, MMIOM_CLOSE, (LPARAM)flags, 0);
         if (c) r = (UINT)c;
-        if (unlink_file(m)) { m->proc = closed_ioproc; proc_release(m->entry); }
+        {
+            tt::NoStop ns;
+            if (unlink_file(m)) { m->proc = closed_ioproc; proc_release(m->entry); }
+        }
     } else {
         if (!unlink_file(m)) return MMSYSERR_INVALHANDLE;
         if (m->fh != INVALID_HANDLE_VALUE) {
@@ -1187,15 +1204,16 @@ static LRESULT rename_proc(const WCHAR *wfrom, const WCHAR *wto, const char *afr
 {
     IOPROC proc = info ? (IOPROC)info->pIOProc : nullptr;
     proc_entry *ent = nullptr;
+    tt::UnwindUndo ent_undo(nullptr, proc_release_plain, true);
     bool wide = wide_call;
     FOURCC fcc = info ? info->fccIOProc : 0;
     if (!proc) {
         if (!fcc) { if (wfrom) fcc = name_proc(wfrom); else if (afrom) { WCHAR *w = tt_acp2w(afrom, -1); fcc = name_proc(w); free(w); } }
-        if (!fcc || fcc == FOURCC_DOS || fcc == FOURCC_MEM || !(ent = proc_acquire(fcc))) return -1;
+        if (!fcc || fcc == FOURCC_DOS || fcc == FOURCC_MEM || !(ent = proc_acquire(fcc, &ent_undo))) return -1;
         proc = ent->proc; wide = ent->wide;
     }
     tt::GuestScratch<MMIOINFO_> mi;
-    if (!mi) { proc_release(ent); return -1; }
+    if (!mi) { proc_release(ent, &ent_undo); return -1; }
     if (info) *mi.get() = *info;
     mi->dwFlags = flags; mi->pIOProc = (void *)proc; mi->fccIOProc = fcc;
     void *c1 = nullptr, *c2 = nullptr;
@@ -1203,7 +1221,6 @@ static LRESULT rename_proc(const WCHAR *wfrom, const WCHAR *wto, const char *afr
     if (wide == wide_call) { a = wide ? (LPARAM)wfrom : (LPARAM)afrom; b = wide ? (LPARAM)wto : (LPARAM)ato; }
     else if (wide) { a = (LPARAM)(c1 = afrom ? guest_acp2w(afrom) : nullptr); b = (LPARAM)(c2 = ato ? guest_acp2w(ato) : nullptr); }
     else { a = (LPARAM)(c1 = wfrom ? guest_w2acp(wfrom) : nullptr); b = (LPARAM)(c2 = wto ? guest_w2acp(wto) : nullptr); }
-    tt::UnwindUndo ent_undo(ent, proc_release_plain, true);
     tt::UnwindUndo mi_undo(mi.heap ? mi.get() : nullptr, tt_heap_free, false, false);
     tt::UnwindUndo c1_undo(c1, tt_heap_free, false);
     tt::UnwindUndo c2_undo(c2, tt_heap_free, false);
@@ -1212,9 +1229,8 @@ static LRESULT rename_proc(const WCHAR *wfrom, const WCHAR *wto, const char *afr
     c2_undo.end();
     c1_undo.end();
     mi_undo.end();
-    ent_undo.end();
     tt_heap_free(c1); tt_heap_free(c2);
-    proc_release(ent);
+    proc_release(ent, &ent_undo);
     return r;
 }
 /* MoveFile knows what is a name for a file, and the way where the host cannot do it in one step (bug, DATA LOSS: "there:x" made the file a stream) */

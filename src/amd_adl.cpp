@@ -21,6 +21,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <dirent.h>
@@ -120,6 +121,19 @@ static void adl_delete_list(ADLContextImpl *list)
 {
     while (list) { ADLContextImpl *nx = list->next; delete list; list = nx; }
 }
+static void adl_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&adl_retired, __ATOMIC_ACQUIRE), 1)) return;
+    tt::NoStop ns;
+    ADLContextImpl *list = nullptr;
+    {
+        tt::ScopedLock l(adl_lock);
+        list = adl_retired;
+        __atomic_store_n(&adl_retired, (ADLContextImpl *)nullptr, __ATOMIC_RELAXED);
+    }
+    adl_delete_list(list);
+}
+TT_RETIRE_DRAIN_HOOK(adl_retire_hook, adl_drain_retired)
 
 static ADLContextImpl *build(adl_malloc_t alloc)
 {
@@ -172,17 +186,19 @@ static ADLContextImpl *build(adl_malloc_t alloc)
 }
 
 /* Acquire a refcounted context handle (NULL: ADL 1's) off-lock; drops ref safely on normal return or unwind. */
-static void adl_release(void *p)
+static void adl_release(void *p, tt::UnwindUndo *u = nullptr)
 {
-    if (!p) return;
+    if (!p) { if (u) u->end(); return; }
     ADLContextImpl *c = static_cast<ADLContextImpl *>(p);
+    tt::NoStop ns;
     bool del = false;
     ADLContextImpl *retired = nullptr;
     {
         tt::ScopedLock l(adl_lock);
+        if (u) u->end();
         if (--c->refs == 0) del = true;
         retired = adl_retired;
-        adl_retired = nullptr;
+        __atomic_store_n(&adl_retired, (ADLContextImpl *)nullptr, __ATOMIC_RELAXED);
     }
     if (del) delete c;
     adl_delete_list(retired);
@@ -194,30 +210,34 @@ static void adl_release_unwind(void *p)
     if (!p) return;
     ADLContextImpl *c = static_cast<ADLContextImpl *>(p);
     tt_mutex_lock_plain(&adl_lock);
-    if (--c->refs == 0) { c->next = adl_retired; adl_retired = c; }
+    if (--c->refs == 0) {
+        c->next = adl_retired;
+        __atomic_store_n(&adl_retired, c, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&adl_retire_hook);
+    }
     tt_mutex_unlock_plain(&adl_lock);
 }
 struct Held {
     adl_malloc_t alloc = nullptr;
     int err = ADL_OK;
-    ADLContextImpl *c = nullptr;
     tt::UnwindUndo on_unwind;
-    static ADLContextImpl *acquire(void *handle, adl_malloc_t *alloc_out, int *err_out)
+    ADLContextImpl *c = nullptr;
+    static ADLContextImpl *acquire(void *handle, adl_malloc_t *alloc_out, int *err_out, tt::UnwindUndo *u)
     {
         tt::ScopedLock l(adl_lock);
         ADLContextImpl *r = handle ? nullptr : adl_default;
         for (ADLContextImpl *p = adl_contexts; handle && p; p = p->next) if (p == handle) { r = p; break; }
         if (!r) { *err_out = handle ? ADL_ERR_INVALID_PARAM : ADL_ERR_NOT_INIT; return nullptr; }
         r->refs++;
+        if (u) u->held(r);
         *alloc_out = r->alloc;
         return r;
     }
     __attribute__((always_inline)) explicit Held(void *h)
-        : c(acquire(h, &alloc, &err)), on_unwind(c, adl_release_unwind, true) {}
-    ~Held()
+        : on_unwind(nullptr, adl_release_unwind, true), c(acquire(h, &alloc, &err, &on_unwind)) {}
+    __attribute__((always_inline)) ~Held()
     {
-        on_unwind.end();
-        adl_release(c);
+        adl_release(c, &on_unwind);
     }
     Held(const Held &) = delete;
     Held &operator=(const Held &) = delete;
@@ -276,6 +296,7 @@ static CDECL int tt_ADL2_Main_Control_Create(adl_malloc_t alloc, int enum_connec
 static CDECL int tt_ADL2_Main_Control_Destroy(void *handle)
 {
     if (!handle) return ADL_ERR_NULL_POINTER;
+    tt::NoStop ns;
     ADLContextImpl *doomed = nullptr, *retired = nullptr;
     {
         tt::ScopedLock l(adl_lock);
@@ -284,7 +305,8 @@ static CDECL int tt_ADL2_Main_Control_Destroy(void *handle)
         if (!c) return ADL_ERR_INVALID_PARAM;
         unlink_ctx_locked(c);
         if (--c->refs == 0) doomed = c;
-        retired = adl_retired; adl_retired = nullptr;
+        retired = adl_retired;
+        __atomic_store_n(&adl_retired, (ADLContextImpl *)nullptr, __ATOMIC_RELAXED);
     }
     delete doomed;
     adl_delete_list(retired);
@@ -313,6 +335,7 @@ static CDECL int tt_ADL_Main_Control_Create(adl_malloc_t alloc, int enum_connect
 }
 static CDECL int tt_ADL_Main_Control_Destroy(void)
 {
+    tt::NoStop ns;
     ADLContextImpl *doomed = nullptr, *retired = nullptr;
     {
         tt::ScopedLock l(adl_lock);
@@ -320,7 +343,8 @@ static CDECL int tt_ADL_Main_Control_Destroy(void)
         if (!c) return ADL_OK;   /* nothing to release */
         unlink_ctx_locked(c);
         if (--c->refs == 0) doomed = c;
-        retired = adl_retired; adl_retired = nullptr;
+        retired = adl_retired;
+        __atomic_store_n(&adl_retired, (ADLContextImpl *)nullptr, __ATOMIC_RELAXED);
     }
     delete doomed;
     adl_delete_list(retired);
