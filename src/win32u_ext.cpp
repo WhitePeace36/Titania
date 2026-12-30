@@ -251,6 +251,23 @@ static inline Fn w32_resolve(Fn *slot, const char *dll, const char *name)
 
 static inline bool w32_probe_r(const void *p, size_t n) { NTSTATUS st = 0; return !n || tt_probe_read_range(p, n, &st); }
 static inline bool w32_probe_w(void *p, size_t n) { NTSTATUS st = 0; return !n || tt_probe_write_range(p, n, &st); }
+static inline bool w32_probe_w_st(void *p, size_t n, NTSTATUS *st) { return !n || tt_probe_write_range(p, n, st); }
+static inline bool w32_poke_copy(void *dst, const void *src, size_t n, NTSTATUS *st)
+{
+    if (!n) return true;
+    uintptr_t a = (uintptr_t)dst;
+    uintptr_t max = tt_probe_user_max();
+    if (!a || a > max || a + n - 1u < a || a + n - 1u > max) {
+        if (st) *st = W32_ST_ACCESS_VIOLATION;
+        return false;
+    }
+    tt_peek_fault_vm = 0;
+    if (!tt_probe_poke_copy(dst, src, n)) {
+        if (st) *st = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : W32_ST_ACCESS_VIOLATION;
+        return false;
+    }
+    return true;
+}
 template <typename T> static inline bool w32_read_val(const T *p, T *out) { NTSTATUS st = 0; return tt_probe_read_val(p, out, &st); }
 static inline bool w32_mul_ok(size_t a, size_t b, size_t *out)
 {
@@ -2128,11 +2145,13 @@ static WINAPI UINT tt_NtUserAssociateInputContext(HWND hwnd, HANDLE ctx, ULONG f
 
 static WINAPI NTSTATUS tt_NtUserBuildHimcList(UINT thread_id, UINT count, HANDLE *buffer, UINT *size)
 {
-    if (!size || !w32_probe_w(size, sizeof(UINT))) return W32_ST_UNSUCCESSFUL;
+    if (!size) return W32_ST_UNSUCCESSFUL;
+    NTSTATUS pst = 0;
+    if (!w32_probe_w_st(size, sizeof(UINT), &pst)) return pst;
     if (count && !buffer) return W32_ST_UNSUCCESSFUL;
     size_t bytes = 0;
-    if (count && (!w32_mul_ok(count, sizeof(HANDLE), &bytes) || !w32_probe_w(buffer, bytes)))
-        return W32_ST_ACCESS_VIOLATION;
+    if (count && (!w32_mul_ok(count, sizeof(HANDLE), &bytes) || !w32_probe_w_st(buffer, bytes, &pst)))
+        return pst ? pst : W32_ST_ACCESS_VIOLATION;
     W32_FN(DWORD, "kernel32", GetCurrentThreadId, void);
     W32_FN2(DWORD, "kernel32", GetCurrentProcessId, void);
     DWORD cur_tid = fn ? fn() : 0;
@@ -2152,22 +2171,24 @@ static WINAPI NTSTATUS tt_NtUserBuildHimcList(UINT thread_id, UINT count, HANDLE
             if (tpid != cur_pid) return W32_ST_INVALID_PARAM;
         }
     }
-    if (!count) {
-        *size = 0;
-        return W32_ST_SUCCESS;
-    }
     std::vector<HANDLE> found;
     pthread_mutex_lock(&w32_state_lock);
     w32_ensure_default_imc_locked(cur_pid, all_threads ? cur_tid : thread_id);
+    bool oom = false;
     for (const auto &kv : w32_imcs) {
-        if (all_threads ? (kv.second.pid == cur_pid) : (kv.second.thread_id == thread_id))
+        if (all_threads ? (kv.second.pid == cur_pid) : (kv.second.thread_id == thread_id)) {
+            if (!tt::try_vec_grow(found, found.size() + 1u)) { oom = true; break; }
             found.push_back((HANDLE)kv.first);
+        }
     }
     pthread_mutex_unlock(&w32_state_lock);
+    if (oom) return W32_ST_NO_MEMORY;
     UINT n = (UINT)found.size();
     UINT copy = n < count ? n : count;
-    if (copy) memcpy(buffer, found.data(), (size_t)copy * sizeof(HANDLE));
-    *size = n;
+    if (copy && !w32_poke_copy(buffer, found.data(), (size_t)copy * sizeof(HANDLE), &pst))
+        return pst;
+    if (!w32_poke_copy(size, &n, sizeof(n), &pst))
+        return pst;
     return n > count ? W32_ST_BUFFER_TOO_SMALL : W32_ST_SUCCESS;
 }
 
@@ -2185,8 +2206,10 @@ static WINAPI BOOL w32_collect_name_cb(WCHAR *name, LPARAM lp)
 static WINAPI NTSTATUS tt_NtUserBuildNameList(HANDLE winsta, ULONG size, W32_NAME_LIST *buffer, ULONG *ret_size)
 {
     constexpr ULONG hdr = (ULONG)offsetof(W32_NAME_LIST, strings[1]);
-    if (!ret_size || !w32_probe_w(ret_size, sizeof(ULONG))) return W32_ST_INVALID_PARAM;
-    if (size > 0 && (!buffer || !w32_probe_w(buffer, size))) return W32_ST_ACCESS_VIOLATION;
+    if (!ret_size) return W32_ST_INVALID_PARAM;
+    NTSTATUS pst = 0;
+    if (!w32_probe_w_st(ret_size, sizeof(ULONG), &pst)) return pst;
+    if (size > 0 && (!buffer || !w32_probe_w_st(buffer, size, &pst))) return pst ? pst : W32_ST_ACCESS_VIOLATION;
     std::vector<std::u16string> names;
     if (!winsta) {
         W32_FN(BOOL, "user32", EnumWindowStationsW, BOOL (WINAPI *)(WCHAR *, LPARAM), LPARAM);
@@ -2203,32 +2226,37 @@ static WINAPI NTSTATUS tt_NtUserBuildNameList(HANDLE winsta, ULONG size, W32_NAM
     }
     size_t total_chars = 0;
     for (const auto &s : names) total_chars += s.size() + 1;
-    size_t total_bytes_sz = total_chars * sizeof(WCHAR);
-    if (total_bytes_sz > (size_t)UINT32_MAX - hdr) return W32_ST_BUFFER_TOO_SMALL;
+    size_t total_bytes_sz = 0;
+    if (!w32_mul_ok(total_chars, sizeof(WCHAR), &total_bytes_sz) || total_bytes_sz > (size_t)UINT32_MAX - hdr)
+        return W32_ST_BUFFER_TOO_SMALL;
     ULONG need = hdr + (ULONG)total_bytes_sz;
-    *ret_size = need;
+    if (!w32_poke_copy(ret_size, &need, sizeof(need), &pst)) return pst;
     if (!buffer || size < need) {
         if (buffer && size >= hdr) {
-            buffer->size = hdr;
-            buffer->count = (ULONG)names.size();
-            buffer->strings[0] = 0;
+            W32_NAME_LIST partial{ hdr, (ULONG)names.size(), { 0 } };
+            if (!w32_poke_copy(buffer, &partial, hdr, &pst)) return pst;
         }
         return W32_ST_BUFFER_TOO_SMALL;
     }
-    WCHAR *p = buffer->strings;
+    tt::TryBuf staged;
+    if (!staged.resize(need)) return W32_ST_NO_MEMORY;
+    auto *dst = (W32_NAME_LIST *)staged.data();
+    dst->size = need;
+    dst->count = (ULONG)names.size();
+    WCHAR *p = dst->strings;
     for (const auto &s : names) {
         if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
         p[s.size()] = 0;
         p += s.size() + 1;
     }
     *p = 0;
-    buffer->size = need;
-    buffer->count = (ULONG)names.size();
+    if (!w32_poke_copy(buffer, staged.data(), need, &pst)) return pst;
     return W32_ST_SUCCESS;
 }
 
 struct w32_prop_collect {
     std::vector<W32_PROP_LIST> items;
+    bool oom = false;
 };
 static WINAPI BOOL w32_collect_prop_cb(HWND hwnd, WCHAR *str, HANDLE data, ULONG_PTR lp)
 {
@@ -2244,25 +2272,33 @@ static WINAPI BOOL w32_collect_prop_cb(HWND hwnd, WCHAR *str, HANDLE data, ULONG
         e.atom = fn ? fn(str) : 0;
         e.string = TRUE;
     }
+    if (!tt::try_vec_grow(c->items, c->items.size() + 1u)) {
+        c->oom = true;
+        return FALSE;
+    }
     c->items.push_back(e);
     return TRUE;
 }
 
 static WINAPI NTSTATUS tt_NtUserBuildPropList(HWND hwnd, ULONG count, W32_PROP_LIST *buffer, ULONG *ret_count)
 {
-    if (!buffer || !ret_count || !w32_probe_w(ret_count, sizeof(ULONG))) return W32_ST_INVALID_PARAM;
+    if (!ret_count) return W32_ST_INVALID_PARAM;
+    NTSTATUS pst = 0;
+    if (!w32_probe_w_st(ret_count, sizeof(ULONG), &pst)) return pst;
     size_t bytes = 0;
-    if (count && (!w32_mul_ok(count, sizeof(W32_PROP_LIST), &bytes) || !w32_probe_w(buffer, bytes)))
-        return W32_ST_ACCESS_VIOLATION;
+    if (count && (!buffer || !w32_mul_ok(count, sizeof(W32_PROP_LIST), &bytes) || !w32_probe_w_st(buffer, bytes, &pst)))
+        return pst ? pst : W32_ST_ACCESS_VIOLATION;
     W32_FN(BOOL, "user32", IsWindow, HWND);
     if (!fn || !fn(hwnd)) return W32_ST_INVALID_HANDLE;
     w32_prop_collect col;
     W32_FN2(INT, "user32", EnumPropsExW, HWND, BOOL (WINAPI *)(HWND, WCHAR *, HANDLE, ULONG_PTR), LPARAM);
     if (p_EnumPropsExW) p_EnumPropsExW(hwnd, w32_collect_prop_cb, (LPARAM)&col);
+    if (col.oom) return W32_ST_NO_MEMORY;
     ULONG total = (ULONG)col.items.size();
-    *ret_count = total;
+    if (!w32_poke_copy(ret_count, &total, sizeof(total), &pst)) return pst;
     ULONG copy = total < count ? total : count;
-    if (copy) memcpy(buffer, col.items.data(), (size_t)copy * sizeof(W32_PROP_LIST));
+    if (copy && !w32_poke_copy(buffer, col.items.data(), (size_t)copy * sizeof(W32_PROP_LIST), &pst))
+        return pst;
     return total > count ? W32_ST_BUFFER_TOO_SMALL : W32_ST_SUCCESS;
 }
 

@@ -573,6 +573,24 @@ UINT32 left_to_play(wave_out *w)
     return w->held;
 }
 
+template <class D>
+static inline bool wave_deque_can_push(const D &d, size_t add = 1u) noexcept
+{
+    using T = typename D::value_type;
+    if (!add) return true;
+    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
+    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
+    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
+        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
+        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
+        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
+        !tt::checked_add(chunk_total, map_bytes, &need))
+        return false;
+    return tt::try_alloc_probe(need);
+}
+
 /* copy queued data into the endpoint buffer; returns headers that completed (to call back outside the lock) */
 void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
 {
@@ -653,9 +671,11 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
             }
         }
         if (q.len - w->cur_off < unit && w->dec_pos == w->dec_frames) {   /* this header is copied */
-            w->cur_off = 0;
             bool in_loop = w->loop_start != (size_t)-1, end_loop = in_loop && (q.flags & WHDR_ENDLOOP);
-            if (end_loop && w->loops_left > 1 && !w->break_loop && w->copied_bytes != w->loop_copied_start) { w->loops_left--; w->loop_copied_start = w->copied_bytes; w->cur = w->loop_start; continue; }
+            if (end_loop && w->loops_left > 1 && !w->break_loop && w->copied_bytes != w->loop_copied_start) { w->cur_off = 0; w->loops_left--; w->loop_copied_start = w->copied_bytes; w->cur = w->loop_start; continue; }
+            const size_t pend_add = end_loop ? (w->cur >= w->loop_start ? w->cur - w->loop_start + 1u : 0u) : (!in_loop ? 1u : 0u);
+            if (pend_add && !wave_deque_can_push(w->pending, pend_add)) break;
+            w->cur_off = 0;
             if (end_loop) {                                  /* the loop's headers complete together, after the last pass */
                 for (size_t i = w->loop_start; i <= w->cur; i++) w->pending.emplace_back(w->queue[i].hdr, w->copied_bytes);
                 w->loop_start = (size_t)-1; w->break_loop = false;
@@ -1028,6 +1048,7 @@ static WINAPI MMRESULT tt_waveOutWrite(HANDLE h, WAVEHDR_ *hdr, UINT size)
     if (s.dwBufferLength && (!s.lpData || !tt_mem_readable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
     {
         tt::ScopedLock l(w->lock);
+        if (!wave_deque_can_push(w->queue)) return MMSYSERR_NOMEM;
         if (MMRESULT r = hdr_take(hdr, false)) return r;
         w->queue.push_back({ hdr, s.lpData, s.dwBufferLength, s.dwFlags, s.dwLoops });
     }
@@ -1694,6 +1715,7 @@ static WINAPI MMRESULT tt_waveInAddBuffer(HANDLE h, WAVEHDR_ *hdr, UINT size)
     if (s.dwBufferLength && (!s.lpData || !tt_mem_writable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
     {
         tt::ScopedLock l(w->lock);
+        if (!wave_deque_can_push(w->queue)) return MMSYSERR_NOMEM;
         if (MMRESULT r = hdr_take(hdr, true)) return r;
         w->queue.push_back({ hdr, s.lpData, s.dwBufferLength, s.dwFlags, s.dwLoops });
     }

@@ -10142,6 +10142,24 @@ public:
     }
 };
 
+template <class D>
+static inline bool dshow_deque_can_push(const D &d, size_t add = 1u) noexcept
+{
+    using T = typename D::value_type;
+    if (!add) return true;
+    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
+    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
+    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
+        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
+        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
+        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
+        !tt::checked_add(chunk_total, map_bytes, &need))
+        return false;
+    return tt::try_alloc_probe(need);
+}
+
 HRESULT AMStreamPin::receive_audio(IMediaSample_ *ms)
 {
     if (!ms || !tt_probe_com_slots(ms, { 3, 4, 5, 11 })) return E_POINTER;
@@ -10170,13 +10188,17 @@ HRESULT AMStreamPin::receive_audio(IMediaSample_ *ms)
         if (state_ == State_Stopped) hr = VFW_E_WRONG_STATE;
         else if (flushing_) hr = S_FALSE;
         if (hr == S_OK && queue) {
-            recvs_.push_back({ ms, p, (DWORD)len, 0, st + seg_start_ });
-            queue = false;
-            process_audio_locked(rel);
+            if (!dshow_deque_can_push(recvs_)) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                recvs_.push_back({ ms, p, (DWORD)len, 0, st + seg_start_ });
+                queue = false;
+                process_audio_locked(rel);
+            }
         }
     }
-    if (queue) rel.push_back(ms);
     release_all(rel);
+    if (queue) tt::com_release_safe(ms);
     return hr;
 }
 

@@ -1121,7 +1121,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
         if (pd && tt_mem_readable(pd, sizeof(PROTOCOLDATA_m))) switch_pd_ = *pd;
         else switch_pd_ = {};
         has_switch_ = true;
-        pthread_cond_signal(&cv_);
+        pthread_cond_broadcast(&cv_);
         lk2.unlock();
         return S_OK;
     }
@@ -1204,7 +1204,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
     {
         tt::ScopedLock lk2(mu_);
         done_ = true;
-        pthread_cond_signal(&cv_);
+        pthread_cond_broadcast(&cv_);
         lk2.unlock();
         return S_OK;
     }

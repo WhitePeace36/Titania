@@ -23022,3 +23022,16 @@ src/msctf.cpp                         ^test_h47_p0_str02_03_w2_1440\b
 src/taskschd.cpp                      ^test_h47_p0_str02_03_w2_1440\b
 src/wbemdisp.cpp                      ^test_h47_p0_str02_03_w2_1440\b
 tests/test_h47_p0_str02_03_w2_1440.c  ^test_h47_p0_str02_03_w2_1440\b
+# test_h46_p1_oom89_sec6_1440: H46-SEC-06 (security.cpp) + H46-OOM-08/09 (wayland/xembed/quartz/dshow/winmm/vulkan) + H47-ABI-05 (win32u_ext) + H47-DLK-05 (p2_web_mshtml_classes)
+src/security.cpp                      ^test_h46_p1_oom89_sec6_1440\b
+src/wayland.cpp                       ^test_h46_p1_oom89_sec6_1440\b
+src/xembed.cpp                        ^test_h46_p1_oom89_sec6_1440\b
+src/quartz.cpp                        ^test_h46_p1_oom89_sec6_1440\b
+src/dshow_classes.cpp                 ^test_h46_p1_oom89_sec6_1440\b
+src/dshow_source.cpp                  ^test_h46_p1_oom89_sec6_1440\b
+src/winmm_wave.cpp                    ^test_h46_p1_oom89_sec6_1440\b
+src/winmm_midi.cpp                    ^test_h46_p1_oom89_sec6_1440\b
+src/vulkan.cpp                        ^test_h46_p1_oom89_sec6_1440\b
+src/win32u_ext.cpp                    ^test_h46_p1_oom89_sec6_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h46_p1_oom89_sec6_1440\b
+tests/test_h46_p1_oom89_sec6_1440.c   ^test_h46_p1_oom89_sec6_1440\b

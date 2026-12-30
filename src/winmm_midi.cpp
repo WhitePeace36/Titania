@@ -42,6 +42,7 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/known_wait.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
+#include "util/try_alloc.h"
 #include "mmcss.h"
 #include "winmm_int.h"
 #include "midi_synth.h"
@@ -2270,6 +2271,23 @@ static WINAPI MMRESULT tt_midiInUnprepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT si
     if (!tt_poke<true>(&hdr->dwFlags, (DWORD)(f & ~MHDR_PREPARED))) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
+template <class D>
+static inline bool midi_deque_can_push(const D &d, size_t add = 1u) noexcept
+{
+    using T = typename D::value_type;
+    if (!add) return true;
+    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
+    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
+    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
+        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
+        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
+        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
+        !tt::checked_add(chunk_total, map_bytes, &need))
+        return false;
+    return tt::try_alloc_probe(need);
+}
 static WINAPI MMRESULT tt_midiInAddBuffer(HANDLE h, MIDIHDR_ *hdr, UINT size)
 {
     MIDIHDR_ c;
@@ -2288,6 +2306,7 @@ static WINAPI MMRESULT tt_midiInAddBuffer(HANDLE h, MIDIHDR_ *hdr, UINT size)
         if (!tt_peek_u32(&hdr->dwFlags, &f)) return MMSYSERR_INVALPARAM;
         if (!(f & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
         if (f & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
+        if (!midi_deque_can_push(m->queued)) return MMSYSERR_NOMEM;
         if (!tt_poke(&hdr->dwBytesRecorded, (DWORD)0) ||
             !tt_poke(&hdr->dwFlags, (DWORD)((f & ~MHDR_DONE) | MHDR_INQUEUE)))
             return MMSYSERR_INVALPARAM;
@@ -2346,6 +2365,7 @@ static WINAPI MMRESULT tt_midiStreamOut(HANDLE h, MIDIHDR_ *hdr, UINT size)
         uint32_t f;
         if (!tt_peek_u32(&hdr->dwFlags, &f)) return MMSYSERR_INVALPARAM;
         if (f & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
+        if (!midi_deque_can_push(s->q)) return MMSYSERR_NOMEM;
         if (!tt_poke(&hdr->dwFlags, (DWORD)((f & ~MHDR_DONE) | MHDR_INQUEUE | MHDR_ISSTRM))) return MMSYSERR_INVALPARAM;
         s->q.push_back({ hdr, c.lpData, c.dwBytesRecorded });
     }

@@ -202,55 +202,98 @@ bool sid_eq(const void *a, const void *b)
 bool probe_sid_read(const void *sid, NTSTATUS *status) { return tt_probe_sid_read(sid, status); }
 bool probe_acl_read(const void *acl, NTSTATUS *status) { return tt_probe_acl_read(acl, status); }
 bool probe_sd_read(const SD_ *sd, NTSTATUS *status)    { return tt_probe_sd_read(sd, status); }
+static bool sec_range_ok(const void *p, size_t n, NTSTATUS *st)
+{
+    if (!n) return true;
+    if (st) return tt_sd_probe_user_ok(p, n, st);
+    uintptr_t a = (uintptr_t)p;
+    return a != 0 && a + n - 1u >= a;
+}
+static bool sec_peek(void *dst, const void *src, size_t n, NTSTATUS *st)
+{
+    if (!n) return true;
+    if (st) return tt_sd_probe_peek(dst, src, n, st);
+    if (!sec_range_ok(src, n, nullptr)) return false;
+    return tt_probe_peek_copy(dst, src, n);
+}
+static bool sec_probe_pages(const void *p, size_t n, NTSTATUS *st)
+{
+    if (!n) return true;
+    if (st) return tt_sd_probe_pages(p, n, st);
+    if (!sec_range_ok(p, n, nullptr)) return false;
+    uintptr_t cur = (uintptr_t)p;
+    uintptr_t last = cur + n - 1u;
+    for (;;) {
+        BYTE b = 0;
+        if (!tt_probe_peek_copy(&b, (const void *)cur, 1)) return false;
+        if ((cur | 4095u) >= last) return true;
+        cur = (cur | 4095u) + 1u;
+    }
+}
 bool sid_copy(sid_buf &out, const void *sid, NTSTATUS *st)
 {
-    auto readable = [&](size_t n) { return st ? tt_probe_read_range(sid, n, st) : tt_mem_readable(sid, n); };
     if (st) *st = 0;
-    if (!readable(8)) return false;
-    WORD h;
-    tt_read_once(h, sid);
-    const BYTE n = (BYTE)(h >> 8);
-    if ((BYTE)h != 1 || n > 15) return false;
-    if (!readable(8 + 4 * (size_t)n)) return false;
-    memcpy(out.b, sid, 8 + 4 * (size_t)n);
+    BYTE head[8];
+    if (!sec_peek(head, sid, sizeof(head), st)) return false;
+    const BYTE n = head[1];
+    if (head[0] != 1 || n > 15) return false;
+    const size_t total = 8 + 4 * (size_t)n;
+    if (!sec_range_ok(sid, total, st)) return false;
+    memcpy(out.b, head, sizeof(head));
+    if (n && !sec_peek(out.b + 8, (const BYTE *)sid + 8, 4 * (size_t)n, st)) return false;
     out.b[0] = 1; out.b[1] = n;
     return true;
 }
 bool acl_copy(std::vector<BYTE> &out, const ACL_ *acl, NTSTATUS *st)
 {
-    auto readable = [&](size_t n) { return st ? tt_probe_read_range(acl, n, st) : tt_mem_readable(acl, n); };
     if (st) *st = 0;
     ACL_ h;
-    if (!readable(sizeof h)) return false;
-    tt_read_once(h, acl);
-    if (h.AclSize < sizeof h || !readable(h.AclSize)) return false;
-    out.assign((const BYTE *)acl, (const BYTE *)acl + h.AclSize);
+    if (!sec_peek(&h, acl, sizeof h, st)) return false;
+    if (h.AclSize < sizeof h) return false;
+    if (!sec_range_ok(acl, h.AclSize, st)) return false;
+    if (!tt::try_vec_grow(out, h.AclSize)) {
+        if (st) *st = (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+        return false;
+    }
+    out.resize(h.AclSize);
     memcpy(out.data(), &h, sizeof h);
+    if (h.AclSize > sizeof h && !sec_peek(out.data() + sizeof h, (const BYTE *)acl + sizeof h, h.AclSize - sizeof h, st)) {
+        out.clear();
+        return false;
+    }
     return acl_ok((const ACL_ *)out.data(), h);
 }
 /* probe_sd_read and view_sd in one pass: every part is probed before the first one is judged */
 bool sd_copy(sd_snap &v, const SD_ *sd, NTSTATUS *st, bool *bad_acl, unsigned any)
 {
     auto refuse = [&](DWORD e) { v.err = e; if (bad_acl) *bad_acl = e == 1336 /* ERROR_INVALID_ACL */; return false; };
-    auto readable = [&](const void *p, size_t n) {
-        if (st ? tt_probe_read_range(p, n, st) : tt_mem_readable(p, n)) return true;
+    auto fail_mem = [&](const void *p, size_t n) {
         v.bad = (const BYTE *)p + n - 1;
         return refuse(998 /* ERROR_NOACCESS */);
+    };
+    auto peek_mem = [&](void *dst, const void *p, size_t n) {
+        if (sec_peek(dst, p, n, st)) return true;
+        return fail_mem(p, n);
+    };
+    auto probe_mem = [&](const void *p, size_t n) {
+        if (sec_probe_pages(p, n, st)) return true;
+        return fail_mem(p, n);
     };
     if (st) *st = 0;
     if (bad_acl) *bad_acl = false;
     v.err = 0; v.bad = nullptr;
-    if (!readable(sd, 4)) return false;
-    DWORD h;
-    tt_read_once(h, sd);
+    DWORD h = 0;
+    if (!peek_mem(&h, sd, sizeof h)) return false;
     v.rev = (BYTE)h; v.sbz1 = (BYTE)(h >> 8); v.ctrl = (WORD)(h >> 16);
     const bool rel = v.ctrl & 0x8000;   /* SE_SELF_RELATIVE */
-    if (!readable(sd, rel ? 20 : sizeof(SD_))) return false;
+    BYTE hdr_buf[sizeof(SD_)];
+    const size_t hdr_sz = rel ? 20u : sizeof(SD_);
+    if (!peek_mem(hdr_buf, sd, hdr_sz)) return false;
     if (v.rev != 1 && !(any & SD_UNCHECKED)) return refuse(1305 /* ERROR_UNKNOWN_REVISION */);
     const BYTE *src[4];
     if (rel) {
         DWORD off[4];
-        tt_read_once(off, (const BYTE *)sd + 4);
+        memcpy(off, hdr_buf + 4, sizeof off);
         for (int i = 0; i < 4; i++) {
             if (off[i] && !(any & (SD_ANY_PART | SD_ANY_OFFSET | SD_UNCHECKED))) {
                 if (off[i] & 3) return refuse(998);   /* Windows' probe wants aligned addresses */
@@ -258,7 +301,7 @@ bool sd_copy(sd_snap &v, const SD_ *sd, NTSTATUS *st, bool *bad_acl, unsigned an
             }
             src[i] = off[i] ? (const BYTE *)((uintptr_t)sd + off[i]) : nullptr;
         }
-    } else tt_read_once(src, (const BYTE *)sd + offsetof(SD_, Owner));
+    } else memcpy(src, hdr_buf + offsetof(SD_, Owner), sizeof src);
     if (!(v.ctrl & 0x10) && !(any & SD_ANY_PART)) src[2] = nullptr;
     if (!(v.ctrl & 0x4) && !(any & SD_ANY_PART)) src[3] = nullptr;
     BYTE head[4][8];
@@ -269,24 +312,33 @@ bool sd_copy(sd_snap &v, const SD_ *sd, NTSTATUS *st, bool *bad_acl, unsigned an
         len[i] = 0;
         if (!src[i]) continue;
         if (rel && src[i] < (const BYTE *)sd) { if (st) *st = STATUS_ACCESS_VIOLATION; return refuse(998); }   /* wraps around */
-        if (!readable(src[i], 8)) return false;
-        tt_read_once(head[i], src[i]);
+        if (!peek_mem(head[i], src[i], 8)) return false;
         if (i < 2) {
             if (!(any & SD_ANY_SID) && ((head[i][0] != 1 && !(any & SD_UNCHECKED)) || head[i][1] > 15)) { sid_bad = true; continue; }
             len[i] = 8 + 4 * (size_t)head[i][1];
         } else if ((len[i] = tt_rd16_le(head[i] + 2)) < (any & SD_UNCHECKED ? 4 : 8)) { acl_bad = true; continue; }
-        if (!readable(src[i], len[i])) return false;
+        if (len[i] > 8) {
+            if (!sec_range_ok(src[i], len[i], st)) return fail_mem(src[i], len[i]);
+            if (!probe_mem(src[i] + 8, len[i] - 8)) return false;
+        }
         total += (len[i] + 3) & ~(size_t)3;
     }
     if (sid_bad) return refuse(1337 /* ERROR_INVALID_SID */);
     if (acl_bad) return refuse(1336);
     v.used = total;
     BYTE *at = v.small;
-    if (total > sizeof v.small) { v.big.resize(total); at = v.big.data(); }
+    if (total > sizeof v.small) {
+        if (!tt::try_vec_grow(v.big, total)) {
+            if (st) *st = (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+            return refuse(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        }
+        v.big.resize(total);
+        at = v.big.data();
+    }
     for (int i = 0; i < 4; i++) {
         if (!len[i]) continue;
-        memcpy(at, src[i], len[i]);
         memcpy(at, head[i], len[i] < 8 ? len[i] : 8);
+        if (len[i] > 8 && !peek_mem(at + 8, src[i] + 8, len[i] - 8)) return false;
         if (i >= 2 && !(any & SD_UNCHECKED) && !acl_ok((const ACL_ *)at)) return refuse(1336);
         v.part[i] = at;
         at += (len[i] + 3) & ~(size_t)3;
@@ -299,19 +351,20 @@ bool sd_copy(sd_snap &v, const SD_ *sd, NTSTATUS *st, bool *bad_acl, unsigned an
 bool sd_measure_headers(const SD_ *sd, int expect_rel, unsigned any, DWORD need[4])
 {
     NTSTATUS pst = 0;
-    if (!sd || !tt_probe_read_range(sd, 4, &pst)) return false;
     DWORD h = 0;
-    tt_read_once(h, sd);
+    if (!sd || !tt_sd_probe_peek(&h, sd, sizeof h, &pst)) return false;
     BYTE rev = (BYTE)h;
     WORD ctrl = (WORD)(h >> 16);
     bool rel = (ctrl & 0x8000 /* SE_SELF_RELATIVE */) != 0;
     if (rev != 1 && !(any & SD_UNCHECKED)) return false;
     if (expect_rel >= 0 && rel != (expect_rel != 0)) return false;
-    if (!tt_probe_read_range(sd, rel ? 20 : sizeof(SD_), &pst)) return false;
+    BYTE hdr_buf[sizeof(SD_)];
+    const size_t hdr_sz = rel ? 20u : sizeof(SD_);
+    if (!tt_sd_probe_peek(hdr_buf, sd, hdr_sz, &pst)) return false;
     const BYTE *src[4] = {};
     if (rel) {
         DWORD off[4] = {};
-        tt_read_once(off, (const BYTE *)sd + 4);
+        memcpy(off, hdr_buf + 4, sizeof off);
         for (int i = 0; i < 4; i++) {
             if (!off[i]) continue;
             if (!(any & (SD_ANY_PART | SD_ANY_OFFSET | SD_UNCHECKED)) && ((off[i] & 3u) || off[i] < 20)) return false;
@@ -319,16 +372,15 @@ bool sd_measure_headers(const SD_ *sd, int expect_rel, unsigned any, DWORD need[
             if (src[i] < (const BYTE *)sd) return false;
         }
     } else {
-        tt_read_once(src, (const BYTE *)sd + offsetof(SD_, Owner));
+        memcpy(src, hdr_buf + offsetof(SD_, Owner), sizeof src);
     }
     if (!(ctrl & 0x10 /* SE_SACL_PRESENT */) && !(any & SD_ANY_PART)) src[2] = nullptr;
     if (!(ctrl & 0x4 /* SE_DACL_PRESENT */) && !(any & SD_ANY_PART)) src[3] = nullptr;
     for (int i = 0; i < 4; i++) {
         need[i] = 0;
         if (!src[i]) continue;
-        if (!tt_probe_read_range(src[i], 8, &pst)) return false;
         BYTE head[8];
-        tt_read_once(head, src[i]);
+        if (!tt_sd_probe_peek(head, src[i], sizeof head, &pst)) return false;
         if (i < 2) {
             if (!(any & SD_ANY_SID) && ((head[0] != 1 && !(any & SD_UNCHECKED)) || head[1] > 15)) return false;
             need[i] = 8u + 4u * (DWORD)head[1];

@@ -16,6 +16,7 @@
  */
 #include "wayland_internal.h"
 #include "monitor_list.h"
+#include "util/try_alloc.h"
 #include <deque>
 #include <sys/socket.h>
 struct tt_wl_state tt_wl::wl;
@@ -460,32 +461,60 @@ static void output_release(struct wl_output *o)
     if (wl_output_get_version(o) >= WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(o);
     else wl_output_destroy(o);
 }
+template <class D>
+static inline bool wl_deque_can_push(const D &d, size_t add = 1u) noexcept
+{
+    using T = typename D::value_type;
+    if (!add) return true;
+    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
+    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
+    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
+        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
+        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
+        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
+        !tt::checked_add(chunk_total, map_bytes, &need))
+        return false;
+    return tt::try_alloc_probe(need);
+}
 /* dynamic deque pool: pointers stay stable across growth and KDE primary swaps for listener user_data, slots reused on unplug */
 static std::deque<wl_monitor> mon_pool;
-static std::vector<bool> mon_pool_used;   /* (tt_wl_lock) */
+static std::vector<uint8_t> mon_pool_used;   /* (tt_wl_lock) */
 static wl_monitor *mon_pool_alloc(void)
 {
     for (size_t i = 0; i < mon_pool_used.size(); i++) {
         if (!mon_pool_used[i]) {
-            mon_pool_used[i] = true;
+            mon_pool_used[i] = 1;
             mon_pool[i] = wl_monitor{};
             return &mon_pool[i];
         }
     }
+    if (!tt::try_vec_grow(mon_pool_used, mon_pool_used.size() + 1u) || !wl_deque_can_push(mon_pool))
+        return nullptr;
     mon_pool.emplace_back();
-    mon_pool_used.push_back(true);
+    mon_pool_used.push_back(1);
     return &mon_pool.back();
 }
 static void mon_pool_free(tt_monitor *m)
 {
     if (!m) return;
     for (size_t i = 0; i < mon_pool.size(); i++) {
-        if (&mon_pool[i] == m) { mon_pool_used[i] = false; break; }
+        if (&mon_pool[i] == m) { mon_pool_used[i] = 0; break; }
     }
 }
 static void add_output(struct wl_output *o, uint32_t name)
 {
     wl_monitor *m = mon_pool_alloc();
+    if (!m ||
+        !tt::try_vec_grow(wl.output_names, wl.output_names.size() + 1u) ||
+        !tt::try_vec_grow(wl.xdg_outputs, wl.xdg_outputs.size() + 1u) ||
+        !tt::try_vec_grow(wl.cm_outputs, wl.cm_outputs.size() + 1u) ||
+        !tt::try_vec_grow(wl.monitors, wl.monitors.size() + 1u)) {
+        if (m) mon_pool_free(m);
+        output_release(o);
+        return;
+    }
     m->logical_w = m->native_w = 1920; m->logical_h = m->native_h = 1080;   /* the headless geometry until the mode event */
     m->refresh_mhz = 60000; m->scale = 1.0;
     m->output = o;
@@ -1504,6 +1533,14 @@ static void init_headless_test_monitors(void)
         if (hz <= 0) hz = 60;
         if (pct < 100) pct = 100;
         wl_monitor *m = mon_pool_alloc();
+        if (!m ||
+            !tt::try_vec_grow(wl.monitors, wl.monitors.size() + 1u) ||
+            !tt::try_vec_grow(wl.xdg_outputs, wl.xdg_outputs.size() + 1u) ||
+            !tt::try_vec_grow(wl.cm_outputs, wl.cm_outputs.size() + 1u) ||
+            !tt::try_vec_grow(wl.output_names, wl.output_names.size() + 1u)) {
+            if (m) mon_pool_free(m);
+            break;
+        }
         snprintf(m->name, sizeof m->name, "HEADLESS-%d", idx + 1);
         char dev[32];
         snprintf(dev, sizeof dev, "\\\\.\\DISPLAY%d", idx + 1);

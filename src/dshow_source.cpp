@@ -27,6 +27,7 @@
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/plain_lock.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -1082,6 +1083,23 @@ public:
         for (auto *o : s->streams_) o->eof_ = true;
         pthread_cond_broadcast(&s->q_cond_);
     }
+    template <class D>
+    static inline bool dshow_src_deque_can_push(const D &d, size_t add = 1u) noexcept
+    {
+        using T = typename D::value_type;
+        if (!add) return true;
+        const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+        const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+        const size_t new_chunks = (add - 1u) / per_chunk + 1u;
+        size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
+        if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
+            !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
+            !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
+            !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
+            !tt::checked_add(chunk_total, map_bytes, &need))
+            return false;
+        return tt::try_alloc_probe(need);
+    }
     static void demux(void *p)
     {
         Splitter *s = (Splitter *)p;
@@ -1126,7 +1144,19 @@ public:
             }
             SplitOut *dst = nullptr;
             for (auto *o : act) if (o->index_ == pkt->stream_index && !o->eof_) dst = o;
-            if (dst) { dst->q_.push_back(pkt); pkt = nullptr; pthread_cond_broadcast(&s->q_cond_); }
+            if (dst) {
+                if (dshow_src_deque_can_push(dst->q_)) {
+                    dst->q_.push_back(pkt);
+                    pkt = nullptr;
+                    pthread_cond_broadcast(&s->q_cond_);
+                } else {
+                    for (auto *o : act) o->eof_ = true;
+                    pthread_cond_broadcast(&s->q_cond_);
+                    pthread_mutex_unlock(&s->q_lock_);
+                    av.av_packet_free(&pkt);
+                    break;
+                }
+            }
             pthread_mutex_unlock(&s->q_lock_);
             if (pkt) av.av_packet_free(&pkt);
         }
