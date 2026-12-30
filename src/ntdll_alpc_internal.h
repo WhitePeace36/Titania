@@ -293,6 +293,15 @@ public:
         ws_ = ws;
         undo_.held(ws);
     }
+    /* allocate+arm in one step, before any channel ref goes into it: a ref filled in at tt_nosuspend == 0 before arm()
+     * leaked on TerminateThread (H48-TER-06). NULL: no memory. */
+    __attribute__((always_inline)) PortWaitState *arm_new()
+    {
+        tt::NoSuspend ns;
+        auto *ws = new (std::nothrow) PortWaitState();
+        if (ws) { ws_ = ws; undo_.held(ws); }
+        return ws;
+    }
     __attribute__((always_inline)) ~PortWaitGuard()
     {
         if (ws_) {

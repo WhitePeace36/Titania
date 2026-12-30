@@ -212,25 +212,33 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
     tt_alpc::port_drain_retired();
     NTSTATUS pst = 0;
     if (!probe_wr(reply_msg, sizeof *reply_msg, &pst)) return pst;
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    /* ws is armed before any channel ref is taken, and every ref goes into it (or lives) under tt_nosuspend: one held on
+     * the stack at tt_nosuspend == 0 leaked on TerminateThread (H48-TER-06) */
+    tt_alpc::PortWaitGuard wg;
+    tt_alpc::PortWaitState *ws = wg.arm_new();
+    if (!ws) return ST_NO_MEMORY;
+    {
+        tt::NoSuspend ns;
+        if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ws->ch)) return st;
+    }
     PortMsg m;
-    if (NTSTATUS st = copy_port_msg_in(reply_msg, ch->max_msg_len, m)) return st;
+    if (NTSTATUS st = copy_port_msg_in(reply_msg, ws->ch->max_msg_len, m)) return st;
 
     ULONG mid = m.hdr.MessageId;
     m.hdr.u2.s2.Type = LPC_REPLY;
-    m.reply_chan = ch;
+    m.reply_chan = ws->ch;
 
-    std::shared_ptr<PortChannel> target;
     {
+        tt::NoSuspend ns;
         std::shared_ptr<PortChannel> srv;
+        PortChannel *ch = ws->ch.get();
         pthread_mutex_lock(&ch->mu);
         auto rit = ch->pending_replies.find(mid);
         if (rit != ch->pending_replies.end()) {
-            target = rit->second.lock();
+            ws->peer = rit->second.lock();
             ch->pending_replies.erase(rit);
         } else {
-            target = ch->peer.lock();
+            ws->peer = ch->peer.lock();
             srv = ch->server.lock();
         }
         pthread_mutex_unlock(&ch->mu);
@@ -239,16 +247,10 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
             srv->pending_replies.erase(mid);
             pthread_mutex_unlock(&srv->mu);
         }
-        tt_alpc::port_erase_msg_token(ch.get(), mid);
+        tt_alpc::port_erase_msg_token(ch, mid);
         if (srv) tt_alpc::port_erase_msg_token(srv.get(), mid);
     }
-    if (!target) return ST_PORT_DISCONNECTED;
-
-    auto *ws = new (std::nothrow) tt_alpc::PortWaitState();
-    if (!ws) return ST_NO_MEMORY;
-    ws->ch = std::move(ch);
-    ws->peer = std::move(target);
-    tt_alpc::PortWaitGuard wg(ws);
+    if (!ws->peer) return ST_PORT_DISCONNECTED;
 
     {
         tt::ScopedLock clk(ws->ch->mu);

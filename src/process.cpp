@@ -2268,8 +2268,9 @@ static inline uint16_t thread_same_teb_flags(const tt_thread *t)
  * callbacks); later threads (including the main thread resumed after CreateRemoteThread) run DLL_THREAD_ATTACH instead.
  * Atomic + futex so no host mutex is ever held across guest DllMain callbacks. */
 static uint32_t proc_init_state;   /* 0 = pending, 1 = running, 2 = done */
-static void finish_process_init(void *)
+static void finish_process_init(void *armed)
 {
+    if (!armed) return;
     if (__atomic_exchange_n(&proc_init_state, 2u, __ATOMIC_RELEASE) != 2u)
         tt_futex_wake(&proc_init_state, INT32_MAX);
 }
@@ -2278,12 +2279,19 @@ static bool ensure_process_init(void)
     uint32_t st = __atomic_load_n(&proc_init_state, __ATOMIC_ACQUIRE);
     if (__builtin_expect(st == 2u, 1)) return false;
     uint32_t exp = 0;
-    if (__atomic_compare_exchange_n(&proc_init_state, &exp, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        tt::UnwindUndo guard((void *)1, finish_process_init, true /* at_end */);
+    /* CAS+arm and end+finish under tt_nosuspend: a TerminateThread between them left state 1 for good (H48-TER-05) */
+    tt::UnwindUndo guard(nullptr, finish_process_init, true /* at_end */);
+    tt_nosuspend_enter();
+    const bool mine = __atomic_compare_exchange_n(&proc_init_state, &exp, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (mine) guard.held((void *)1);
+    tt_nosuspend_leave();
+    if (mine) {
         tt_suspended_peb_restore();
         tt_process_attach_all();
+        tt_nosuspend_enter();
         guard.end();
-        finish_process_init(nullptr);
+        finish_process_init((void *)1);
+        tt_nosuspend_leave();
         return true;
     }
     while (__atomic_load_n(&proc_init_state, __ATOMIC_ACQUIRE) == 1u)

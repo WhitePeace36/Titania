@@ -112,6 +112,23 @@ static void release_fx_vec_unwind(void *p)
     delete v;
 }
 static pthread_mutex_t g_fx_drop_lock = PTHREAD_MUTEX_INITIALIZER;
+/* at_end, armed for the mixer thread's life: an end between run_app_fx/mix_pass and the end of drop_jobs left fx_inflight
+ * set for good (SetFX/Stop/Release waited forever, H48-TER-07). Only the mixer's own state; the jobs' interface
+ * references stay (no program call here). A no-op when nothing is in flight. */
+static void fx_mixer_unwind(void *p)
+{
+    Device *d = static_cast<Device *>(p);
+    if (!d || !__atomic_load_n(&d->fx_inflight, __ATOMIC_ACQUIRE)) return;
+    for (FxJob &j : d->fx_jobs) {
+        j.b->pins = 0;
+        __atomic_store_n(&j.b->fx_pending, (uint64_t)0, __ATOMIC_RELEASE);
+    }
+    d->fx_jobs.clear();
+    for (Buffer *b = d->mix_jobs; b; b = b->mix_next) b->pins = 0;
+    d->mix_jobs = nullptr;
+    if (__atomic_exchange_n(&d->fx_inflight, 0u, __ATOMIC_ACQ_REL) == 2u)
+        tt_futex_wake(&d->fx_inflight, INT32_MAX);
+}
 static void fx_guest_unwind(void *p)
 {
     Device *d = static_cast<Device *>(p);
@@ -546,6 +563,7 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
         t_mixer_dev = d;
         tt_mmcss_scope mmcss("Audio");
         HANDLE hs[2] = { d->quit, d->event };
+        tt::UnwindUndo fx_undo(d, fx_mixer_unwind, /*at_end=*/true);
         for (tt_own_thread own;;) {
             if (k32().WaitForMultipleObjects(2, hs, FALSE, d->keep.active() ? 10 : d->rests ? INFINITE : 100) == 0) break;
             d->lock.lock();
@@ -575,6 +593,7 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
             d->drop_jobs();
             if (hr == tt::AUDIO_DEVICE_LOST || d->keep.active()) d->renew(hr == tt::AUDIO_DEVICE_LOST, left);
         }
+        fx_undo.end();
         t_mixer_dev = nullptr;
         HANDLE self_th = nullptr;
         d->lock.lock();
@@ -922,10 +941,23 @@ void Device::run_app_fx(UINT32 frames)
 void Device::drop_jobs()
 {
     if (!__atomic_load_n(&fx_inflight, __ATOMIC_RELAXED)) return;   /* (only the mixer sets it) */
-    for (FxJob &j : fx_jobs) { j.b->pins = 0; j.b->iface_down(); }
-    fx_jobs.clear();
-    for (Buffer *b = mix_jobs, *next; b; b = next) { next = b->mix_next; b->pins = 0; b->iface_down(); }
-    mix_jobs = nullptr;
+    /* each job leaves the list before its iface_down, under tt_nosuspend: fx_mixer_unwind never sees a buffer the
+     * last reference may have deleted */
+    for (Buffer *b;; b->iface_down()) {
+        tt_nosuspend_enter();
+        if (fx_jobs.empty()) { tt_nosuspend_leave(); break; }
+        b = fx_jobs.back().b;
+        fx_jobs.pop_back();
+        b->pins = 0;
+        tt_nosuspend_leave();
+    }
+    for (Buffer *b;; b->iface_down()) {
+        tt_nosuspend_enter();
+        if (!(b = mix_jobs)) { tt_nosuspend_leave(); break; }
+        mix_jobs = b->mix_next;
+        b->pins = 0;
+        tt_nosuspend_leave();
+    }
     if (__builtin_expect(__atomic_exchange_n(&fx_inflight, 0u, __ATOMIC_ACQ_REL) == 2u, 0))
         tt_futex_wake(&fx_inflight, INT32_MAX);
 }

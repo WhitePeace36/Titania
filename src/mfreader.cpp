@@ -95,7 +95,7 @@ public:
         if (!(rate == rate)) return MF_E_UNSUPPORTED_RATE;
         if (rate < 0.0f) return MF_E_REVERSE_UNSUPPORTED_;
         if (rate > 16.0f) return MF_E_UNSUPPORTED_RATE;
-        tt::ScopedLock l(r_->lock_);
+        tt::UnwindLock l(r_->lock_);
         r_->thin_ = (thin != 0);
         r_->rate_ = rate;
         return S_OK;
@@ -107,7 +107,7 @@ public:
         bool t = false;
         float v = 1.0f;
         {
-            tt::ScopedLock l(r_->lock_);
+            tt::UnwindLock l(r_->lock_);
             t = r_->thin_;
             v = r_->rate_;
         }
@@ -218,8 +218,7 @@ template <class R> void async_worker(void *p)
 {
     R *r = (R *)p;
     tt::CallRefs refs;
-    refs.hold(r);
-    tt::UnwindUndo w_undo((void *)r, [](void *arg) {
+    tt::UnwindUndo w_undo(nullptr, [](void *arg) {
         if (!arg) return;
         R *x = (R *)arg;
         tt::PlainLock l(x->lock_);
@@ -228,10 +227,18 @@ template <class R> void async_worker(void *p)
         x->flushes_ = 0;
         x->requests_abandoned_ = true;
     }, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        refs.hold(r);
+        w_undo.held((void *)r);
+    }
     for (;;) {
         ReadRequest q;
         {
-            tt::ScopedLock l(r->lock_);
+            /* SourceReader::lock_ is an unregistered recursive mutex: UnwindLock prevents PlainLock deadlock
+             * on TerminateThread, and NoStop keeps worker_=false + w_undo.end() atomic (H48-TER-07). */
+            tt::UnwindLock l(r->lock_);
+            tt::NoStop ns;
             r->clear_abandoned_requests_locked();
             if (r->requests_.empty()) { r->worker_ = false; w_undo.end(); break; }
             q = r->requests_.front();
@@ -248,7 +255,7 @@ template <class R> void async_worker(void *p)
         HRESULT hr;
         { tt::AppCall app; hr = r->read_one(q.stream, q.flags, &actual, &flags, &ts, &s); }
         if (s) refs.hold(s, [](void *x) { tt::AppCall app; ((IMFSample_ *)x)->Release(); });
-        { tt::ScopedLock l(r->lock_); r->in_flight_ = false; }
+        { tt::UnwindLock l(r->lock_); tt::NoStop ns; r->in_flight_ = false; }
         { tt::AppCall app; r->callback_->OnReadSample(hr, actual, flags, ts, s); }
         if (s) refs.undo(s);
     }
@@ -770,7 +777,7 @@ public:
     }
     HRESULT WINAPI SetStreamSelection(DWORD index, BOOL selected) override
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         if (index == ALL_STREAMS) { for (auto &s : streams_) { s.selected = selected; if (!selected) clear_packets(s); } return S_OK; }
         Stream *s = stream(index);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
@@ -808,7 +815,7 @@ public:
         (void)reserved;
         if (!type) return E_POINTER;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!stream(index)) return MF_E_INVALIDSTREAMNUMBER;
         }
         if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
@@ -937,7 +944,7 @@ public:
                         auto *ref = tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft);
                         tt_mf_ifaces::ComRef<IMFTransform_> *old_mft = nullptr;
                         if (ref) {
-                            tt::ScopedLock l(lock_);
+                            tt::UnwindLock l(lock_);
                             if (Stream *s = stream(index); s && s->decode && s->current == expected_cur) {
                                 old_mft = s->dec_mft;
                                 s->dec_mft = ref;
@@ -986,7 +993,7 @@ public:
             if (actual || sflags || ts || sample) return E_INVALIDARG;
             bool kick = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 clear_abandoned_requests_locked();
                 if (flushes_) return MF_E_NOTACCEPTING;   /* a flush is pending */
                 requests_.push_back({ index, flags, false });
@@ -1034,7 +1041,7 @@ public:
     {
         bool kick = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             clear_abandoned_requests_locked();
             Stream *target = index == ALL_STREAMS ? nullptr : stream(index);
             if (index != ALL_STREAMS && !target) return MF_E_INVALIDSTREAMNUMBER;
@@ -1095,7 +1102,7 @@ public:
             std::string mime;
             HRESULT hr = S_OK;
             {
-                tt::ScopedLock l(r_->lock_);
+                tt::UnwindLock l(r_->lock_);
                 has_size = r_->has_file_size_;
                 fsize = r_->file_size_;
                 bool ids_ok = !r_->streams_.empty();
@@ -1190,7 +1197,7 @@ public:
         if (index != MEDIASOURCE) {
             tt_mf_ifaces::ComRef<IMFTransform_> *ref = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 Stream *s = stream(index);
                 if (!s) return MF_E_INVALIDSTREAMNUMBER;
                 if (tt_guid_eq(svc_g, GUID_NULL_r)) {
@@ -1292,7 +1299,7 @@ public:
         IMFMediaType_ *old_current = nullptr;
         HRESULT status = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             Stream *s = stream(stream_index);
             if (!s) {
                 status = MF_E_INVALIDSTREAMNUMBER;
@@ -1354,22 +1361,18 @@ public:
         auto *ref = tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft);
         if (!ref) return E_OUTOFMEMORY;
         tt_mf_ifaces::IMFSourceReaderCallback2_ *cb2 = nullptr;
+        HRESULT add_hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             Stream *s = stream(stream_index);
-            if (!s) {
-                l.unlock();
-                ref->drop();
-                return MF_E_INVALIDSTREAMNUMBER;
+            if (!s) add_hr = MF_E_INVALIDSTREAMNUMBER;
+            else if (!tt::try_vec_grow(s->transforms, s->transforms.size() + 1)) add_hr = E_OUTOFMEMORY;
+            else {
+                s->transforms.push_back(ref);
+                cb2 = callback2_;
             }
-            if (!tt::try_vec_grow(s->transforms, s->transforms.size() + 1)) {
-                l.unlock();
-                ref->drop();
-                return E_OUTOFMEMORY;
-            }
-            s->transforms.push_back(ref);
-            cb2 = callback2_;
         }
+        if (add_hr < 0) { ref->drop(); return add_hr; }
         if (cb2) { tt::AppCall app; cb2->OnTransformChange(); }
         return S_OK;
     }
@@ -1381,7 +1384,7 @@ public:
             tt::CallRefs old_refs;
             std::vector<tt_mf_ifaces::ComRef<IMFTransform_> *> old;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 Stream *s = stream(stream_index);
                 if (!s) return MF_E_INVALIDSTREAMNUMBER;
                 old.swap(s->transforms);
@@ -1405,7 +1408,7 @@ public:
         tt_mf_ifaces::ComRef<IMFTransform_> *ref = nullptr;
         bool is_video = false, is_dec = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             Stream *s = stream(stream_index);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
             DWORD base = s->dec_mft ? 1u : 0u;

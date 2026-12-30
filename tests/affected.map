@@ -23225,3 +23225,14 @@ src/fiber.cpp                         ^test_h48_p1_dlk01_08_atend_1440\b
 src/winmm_wave.cpp                    ^test_h48_p1_dlk01_08_atend_1440\b
 src/winmm_mci.cpp                     ^test_h48_p1_dlk01_08_atend_1440\b
 tests/test_h48_p1_dlk01_08_atend_1440.c ^test_h48_p1_dlk01_08_atend_1440\b
+src/util/retire_obj.h                 ^test_h48_p0_ter_core_p0_1440\b
+src/process.cpp                       ^test_h48_p0_ter_core_p0_1440\b
+src/ntdll_alpc_internal.h             ^test_h48_p0_ter_core_p0_1440\b
+src/ntdll_alpc_ext.cpp                ^test_h48_p0_ter_core_p0_1440\b
+src/msxml_http.cpp                    ^test_h48_p0_ter_core_p0_1440\b
+src/shell32_ui.cpp                    ^test_h48_p0_ter_core_p0_1440\b
+src/dsound.cpp                        ^test_h48_p0_ter_core_p0_1440\b
+src/wgi.cpp                           ^test_h48_p0_ter_core_p0_1440\b
+src/dshow_source.cpp                  ^test_h48_p0_ter_core_p0_1440\b
+src/mfreader.cpp                      ^test_h48_p0_ter_core_p0_1440\b
+tests/test_h48_p0_ter_core_p0_1440.c  ^test_h48_p0_ter_core_p0_1440\b

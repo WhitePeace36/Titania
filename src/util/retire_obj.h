@@ -19,29 +19,30 @@ extern void tt_retire_obj_defer_leave(void);
 extern void tt_retire_obj_drain(void);
 
 namespace tt {
+/* The node is allocated+armed and ended+freed under tt_nosuspend: a TerminateThread between them leaked the node (H48-TER-04). */
 class ObjRetireGuard {
-    tt_retire_obj_node *n_;
+    tt_retire_obj_node *n_ = nullptr;
     UnwindUndo u_;
 public:
     __attribute__((always_inline)) explicit ObjRetireGuard(tt_object *o, HANDLE h = nullptr)
-        : n_(o ? tt_retire_obj_alloc(o, h) : nullptr),
-          u_(n_, tt_retire_obj_at_end, /*at_end=*/true) {}
-    __attribute__((always_inline)) ~ObjRetireGuard()
+        : u_(nullptr, tt_retire_obj_at_end, /*at_end=*/true)
     {
-        if (n_) {
-            u_.end();
-            tt_retire_obj_free(n_);
-            n_ = nullptr;
-        }
+        if (!o) return;
+        tt_nosuspend_enter();
+        if ((n_ = tt_retire_obj_alloc(o, h))) u_.held(n_);
+        tt_nosuspend_leave();
     }
+    __attribute__((always_inline)) ~ObjRetireGuard() { disarm(); }
     /* Transfer ownership of h under a held lock while keeping obj ref guarded until scope exit. */
     void clear_handle_under_lock() { if (n_) __atomic_store_n(&n_->h, (HANDLE)nullptr, __ATOMIC_RELEASE); }
-    void disarm()
+    __attribute__((always_inline)) void disarm()
     {
         if (n_) {
+            tt_nosuspend_enter();
             u_.end();
             tt_retire_obj_free(n_);
             n_ = nullptr;
+            tt_nosuspend_leave();
         }
     }
     ObjRetireGuard(const ObjRetireGuard &) = delete;

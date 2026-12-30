@@ -1196,6 +1196,31 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         tt_http_req *r = NULL;
         unsigned g = 0;
         long send_tmo = 0;
+        /* guard cur/xfer_done/r against guest SEH unwind in IStream::Read or onreadystatechange. Armed under mu with
+         * xfer_done = false and ended under mu with xfer_done = true: a TerminateThread between the two left
+         * xfer_done false for good (H48-TER-07) */
+        drain_retired_send_guards();
+        SyncSendGuard *sg = nullptr;
+        tt::UnwindUndo send_end_undo(nullptr, [](void *p) {
+            auto *s = static_cast<SyncSendGuard *>(p);
+            if (!s) return;
+            if (!s->cleared) {
+                tt::PlainLock l(s->self->mu);
+                if (s->self->gen == s->gen) {
+                    s->self->cur = NULL;
+                    s->self->xfer_done = true;
+                    s->self->completed = false;
+                    s->self->state = UNINITIALIZED;
+                    s->self->body.drop_front(s->self->body.size());
+                    pthread_cond_broadcast(&s->self->done_cv);
+                }
+            }
+            if (tt_unwind_ending && s->req) tt_http_cancel_plain(s->req);
+            SyncSendGuard *h = __atomic_load_n(&retired_send_guards, __ATOMIC_RELAXED);
+            do { s->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_send_guards, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_msxml_http_send_drain_hook);
+        }, /*at_end=*/true);
         for (;;) {
             bool need_wnd = false;
             {
@@ -1224,7 +1249,17 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         return E_OUTOFMEMORY;
                     }
                     /* sync or async-with-streaming: register cur/xfer_done/g atomically under the same lock as start_locked() */
+                    sg = new (std::nothrow) SyncSendGuard{ this, r, gen, false };
+                    if (!sg) {
+                        state = UNINITIALIZED;
+                        pthread_cond_broadcast(&done_cv);
+                        l.unlock();
+                        tt_http_stop(r);
+                        delete r;
+                        return E_OUTOFMEMORY;
+                    }
                     cur = r; xfer_done = false; g = gen;
+                    send_end_undo.held(sg);
                     if (as) sender = pthread_self();
                     break;
                 }
@@ -1234,37 +1269,6 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 if (!w) return E_OUTOFMEMORY;
             }
         }
-        /* guard cur/xfer_done/r against guest SEH unwind in IStream::Read or onreadystatechange */
-        drain_retired_send_guards();
-        auto *sg = new (std::nothrow) SyncSendGuard{ this, r, g, false };
-        if (!sg) {
-            {
-                tt::ScopedLock l(mu);
-                if (gen == g) { cur = NULL; xfer_done = true; state = UNINITIALIZED; pthread_cond_broadcast(&done_cv); }
-            }
-            tt_http_stop(r);
-            delete r;
-            return E_OUTOFMEMORY;
-        }
-        tt::UnwindUndo send_end_undo(sg, [](void *p) {
-            auto *s = static_cast<SyncSendGuard *>(p);
-            if (!s->cleared) {
-                tt::PlainLock l(s->self->mu);
-                if (s->self->gen == s->gen) {
-                    s->self->cur = NULL;
-                    s->self->xfer_done = true;
-                    s->self->completed = false;
-                    s->self->state = UNINITIALIZED;
-                    s->self->body.drop_front(s->self->body.size());
-                    pthread_cond_broadcast(&s->self->done_cv);
-                }
-            }
-            if (tt_unwind_ending && s->req) tt_http_cancel_plain(s->req);
-            SyncSendGuard *h = __atomic_load_n(&retired_send_guards, __ATOMIC_RELAXED);
-            do { s->next_retired = h; }
-            while (!__atomic_compare_exchange_n(&retired_send_guards, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-            tt_retire_drain_mark(&g_msxml_http_send_drain_hook);
-        }, /*at_end=*/true);
         tt::UnwindUndo send_stop_undo(sg, [](void *p) {
             auto *s = static_cast<SyncSendGuard *>(p);
             {
@@ -1307,10 +1311,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         pthread_detach(th);
                         sg->cleared = true;
                         sg->req = nullptr;
-                        l.unlock();
                         send_stop_undo.end();
                         send_end_undo.end();
                         delete sg;
+                        l.unlock();
                         return S_OK;
                     }
                     __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
@@ -1318,12 +1322,12 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                     hr = E_OUTOFMEMORY;
                 }
             }
-            send_stop_undo.end();
-            send_end_undo.end();
-            delete sg;
             {
                 tt::ScopedLock l(mu);
                 if (live()) { cur = NULL; xfer_done = true; completed = false; state = UNINITIALIZED; body = tt::TryBuf(); pthread_cond_broadcast(&done_cv); }
+                send_stop_undo.end();
+                send_end_undo.end();
+                delete sg;
             }
             tt_http_stop(r);
             delete r;
@@ -1348,15 +1352,15 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 if (live() && hr >= 0) body.swap(rdata);
             }
         }
-        send_stop_undo.end();
-        send_end_undo.end();
-        delete sg;
         bool mine;
         {
             tt::ScopedLock l(mu);
             mine = live();
             if (mine) { cur = NULL; xfer_done = true; completed = hr >= 0; pthread_cond_broadcast(&done_cv); }
             if (mine && hr < 0) { state = UNINITIALIZED; body = tt::TryBuf(); }
+            send_stop_undo.end();
+            send_end_undo.end();
+            delete sg;
         }
         tt_http_stop(r);
         delete r;
