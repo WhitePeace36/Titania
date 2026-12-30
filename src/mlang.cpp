@@ -2242,7 +2242,7 @@ public:
         const Rfc1766Entry *e = find_rfc_by_lcid(Locale);
         if (!e) return E_FAIL;
         std::u16string u = tt_ascii_to_u16(e->rfc);
-        BSTR_ b = tt_SysAllocStringLen((const WCHAR *)u.c_str(), (UINT)u.size());
+        BSTR_ b = tt_alloc_bstr(u);
         if (!b) return E_OUTOFMEMORY;
         *pbstrRfc1766 = b;
         return S_OK;

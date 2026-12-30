@@ -1205,17 +1205,36 @@ typedef LONG (WINAPI *rgv_t)(HKEY_mfx, const WCHAR *, const WCHAR *, DWORD, DWOR
 rgv_t reg_get_value() { static const rgv_t f = (rgv_t)tt_mfx_fn("advapi32", "RegGetValueW"); return f; }
 constexpr DWORD RRF_RT_REG_SZ_ = 0x2, RRF_RT_REG_DWORD_ = 0x10, RRF_RT_ANY_ = 0xFFFF;
 
-bool valid_name(const WCHAR *name) { size_t n; return name && tt_safe_wcsnlen(name, 16383, &n) && n < 16383; }
-
-bool build_config_key(const WCHAR *base, const WCHAR *subkey, std::u16string *out)
+bool valid_name(const WCHAR *name, bool *oom = nullptr)
 {
-    out->assign((const char16_t *)base);
-    if (!subkey) return true;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(subkey, 1024, &n) || n >= 1024) return false;
-    if (n) {
+    if (oom) *oom = false;
+    if (!name) return false;
+    std::u16string tmp;
+    return tt_peek_guest_wstr(name, tmp, false, oom);
+}
+
+bool build_config_key(const WCHAR *base, const WCHAR *subkey, std::u16string *out, bool *oom = nullptr)
+{
+    if (oom) *oom = false;
+    out->clear();
+    std::u16string sub;
+    if (subkey && !tt_peek_guest_wstr(subkey, sub, false, oom)) return false;
+    size_t base_n = std::char_traits<char16_t>::length((const char16_t *)base);
+    size_t need = base_n;
+    if (!sub.empty()) {
+        if (!tt::checked_add(need, (size_t)1u, &need) || !tt::checked_add(need, sub.size(), &need)) {
+            if (oom) *oom = true;
+            return false;
+        }
+    }
+    if (!tt::try_str_reserve(*out, need)) {
+        if (oom) *oom = true;
+        return false;
+    }
+    out->assign((const char16_t *)base, base_n);
+    if (!sub.empty()) {
         out->push_back(u'\\');
-        out->append((const char16_t *)subkey, n);
+        out->append(sub);
     }
     return true;
 }
@@ -1229,7 +1248,9 @@ static WINAPI HRESULT tt_MFGetConfigurationDWORD(const WCHAR *subkey, const WCHA
 {
     if (!name || !value) return E_POINTER;
     std::u16string key;
-    if (!build_config_key(mf_key, subkey, &key) || !valid_name(name) || !tt_mem_writable(value, sizeof *value)) return E_INVALIDARG;
+    bool oom = false;
+    if (!build_config_key(mf_key, subkey, &key, &oom) || !valid_name(name, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (!tt_mem_writable(value, sizeof *value)) return E_INVALIDARG;
     if (!reg_get_value()) return E_FAIL;
     LONG r = 2 /* ERROR_FILE_NOT_FOUND */;
     for (HKEY_mfx root : { HKCU_, HKLM_ }) {
@@ -1243,7 +1264,9 @@ static WINAPI HRESULT tt_MFGetConfigurationPolicy(const WCHAR *subkey, const WCH
 {
     if (!name || !cb) return E_POINTER;
     std::u16string key;
-    if (!build_config_key(mf_policy_key, subkey, &key) || !valid_name(name) || !tt_mem_writable(cb, sizeof *cb)) return E_INVALIDARG;
+    bool oom = false;
+    if (!build_config_key(mf_policy_key, subkey, &key, &oom) || !valid_name(name, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (!tt_mem_writable(cb, sizeof *cb)) return E_INVALIDARG;
     if (buf && *cb && !tt_mem_writable(buf, *cb)) return E_INVALIDARG;
     if (!reg_get_value()) return E_FAIL;
     LONG r = 2;
@@ -1265,7 +1288,9 @@ static WINAPI HRESULT tt_MFGetConfigurationString(const WCHAR *subkey, const WCH
 {
     if (!name || !cch) return E_POINTER;
     std::u16string key;
-    if (!build_config_key(mf_key, subkey, &key) || !valid_name(name) || !tt_mem_writable(cch, sizeof *cch)) return E_INVALIDARG;
+    bool oom = false;
+    if (!build_config_key(mf_key, subkey, &key, &oom) || !valid_name(name, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (!tt_mem_writable(cch, sizeof *cch)) return E_INVALIDARG;
     if (*cch > UINT32_MAX / sizeof(WCHAR) || (buf && *cch && !tt_mem_writable(buf, (size_t)*cch * sizeof(WCHAR)))) return E_INVALIDARG;
     if (!reg_get_value()) return E_FAIL;
     LONG r = 2;
@@ -1291,7 +1316,8 @@ static WINAPI HRESULT tt_MFGetConfigurationStore(const WCHAR *subkey, const WCHA
     if (!out) return E_POINTER;
     if (!tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     std::u16string key;
-    if (!build_config_key(mf_key, subkey, &key) || (name && !valid_name(name))) return E_INVALIDARG;
+    bool oom = false;
+    if (!build_config_key(mf_key, subkey, &key, &oom) || (name && !valid_name(name, &oom))) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     return tt_mfx_create_property_store(out);
 }
 
@@ -1575,11 +1601,17 @@ static WINAPI HRESULT tt_MFBeginGetHostByName(const WCHAR *name, IMFAsyncCallbac
     if (!name || !cb) return E_POINTER;
     if (!tt_probe_com_iface(cb, 5, true)) return E_INVALIDARG;
     if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(name, 1024, &len) || !len || len >= 1024) return E_INVALIDARG;
+    std::u16string host;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, host, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (host.empty()) return E_INVALIDARG;
+    size_t need = 0;
+    if (!tt::checked_add(host.size(), (size_t)1u, &need)) return E_OUTOFMEMORY;
     HostLookup *l = new (std::nothrow) HostLookup;
     if (!l) return E_OUTOFMEMORY;
-    l->name.assign(name, name + len);
+    if (!tt::try_vec_grow(l->name, need)) { l->Release(); return E_OUTOFMEMORY; }
+    l->name.assign(reinterpret_cast<const WCHAR *>(host.data()),
+                   reinterpret_cast<const WCHAR *>(host.data() + host.size()));
     l->name.push_back(0);
     l->publish();
     IMFAsyncResult_ *r = nullptr;
@@ -3038,13 +3070,13 @@ class CredentialCache final : public tt::Com<CredentialCache, IMFNetCredentialCa
     struct Entry { std::u16string url, realm; NetCredential *cred; DWORD options; };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<Entry> entries_;
-    static bool read_lower(const WCHAR *s, std::u16string *out)
+    static bool read_lower(const WCHAR *s, std::u16string *out, bool *oom = nullptr)
     {
+        if (oom) *oom = false;
         out->clear();
         if (!s) return true;
-        size_t n = 0;
-        if (!tt_safe_wcsnlen(s, 8192, &n) || n >= 8192) return false;
-        for (size_t i = 0; i < n; i++) out->push_back((char16_t)(s[i] >= 'A' && s[i] <= 'Z' ? s[i] + 32 : s[i]));
+        if (!tt_peek_guest_wstr(s, *out, false, oom)) return false;
+        for (char16_t &c : *out) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
         return true;
     }
     Entry *find(IMFNetCredential_ *c) { for (Entry &e : entries_) if (static_cast<IMFNetCredential_ *>(e.cred) == c) return &e; return nullptr; }
@@ -3057,16 +3089,18 @@ public:
         if (!tt_mem_writable(cred, sizeof *cred) || !tt_mem_writable(req, sizeof *req)) return E_INVALIDARG;
         *cred = nullptr;
         std::u16string u, r;
-        if (!read_lower(url, &u) || !read_lower(realm, &r)) return E_INVALIDARG;
+        bool oom = false;
+        if (!read_lower(url, &u, &oom) || !read_lower(realm, &r, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         NetCredential *c = nullptr;
         DWORD opts = 0;
         {
             tt::ScopedLock l(lock_);
             for (Entry &e : entries_) if (e.url == u && e.realm == r) { c = e.cred; opts = e.options; break; }
             if (!c) {
+                if (!tt::try_vec_grow(entries_, entries_.size() + 1u)) return E_OUTOFMEMORY;
                 c = new (std::nothrow) NetCredential;
                 if (!c) return E_OUTOFMEMORY;
-                entries_.push_back({ u, r, c, 0 });
+                entries_.push_back({ std::move(u), std::move(r), c, 0 });
             }
         }
         /* entries_ never erases while CredentialCache lives, so c stays alive outside lock_ */
@@ -5134,19 +5168,38 @@ static WINAPI HRESULT tt_MFCreatePropertiesFromMediaType(void *mt, const GUID *r
     HRESULT hr = tt_mfx_create_property_store(&ps);
     if (hr < 0 || !ps) return hr < 0 ? hr : E_OUTOFMEMORY;
     refs.hold(ps, [](void *q) { static_cast<IPropertyStore_mfx *>(q)->Release(); });
-    UINT32 cnt = 0;
-    { tt::AppCall app; hr = attrs->GetCount(&cnt); }
+    struct Stage {
+        UINT32 cnt;
+        GUID key;
+        PROPVARIANT pv;
+    };
+    auto *st = static_cast<Stage *>(tt_heap_alloc(sizeof(Stage), true));
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st, [](void *x) {
+        if (tt_unwind_ending) return;
+        auto *s = static_cast<Stage *>(x);
+        PROPVARIANT local = s->pv;
+        tt_heap_free(s);
+        tt_PropVariantClear(&local);
+    });
+    { tt::AppCall app; hr = attrs->GetCount(&st->cnt); }
+    UINT32 cnt = st->cnt;
     for (UINT32 i = 0; hr >= 0 && i < cnt; i++) {
-        GUID key{};
-        PROPVARIANT pv{};
+        st->key = {};
+        st->pv = {};
         HRESULT ihr;
-        { tt::AppCall app; ihr = attrs->GetItemByIndex(i, &key, &pv); }
+        { tt::AppCall app; ihr = attrs->GetItemByIndex(i, &st->key, &st->pv); }
         if (ihr >= 0) {
-            PROPERTYKEY pk{ key, 0 };
-            ps->SetValue(pk, pv);
-            tt_PropVariantClear(&pv);
+            PROPERTYKEY pk{ st->key, 0 };
+            ps->SetValue(pk, st->pv);
+            PROPVARIANT local = st->pv;
+            st->pv = {};
+            tt_PropVariantClear(&local);
         }
     }
+    st_undo.back();
+    st_undo.end();
+    tt_heap_free(st);
     if (hr >= 0) {
         void *res = nullptr;
         hr = ps->QueryInterface(want_iid, &res);

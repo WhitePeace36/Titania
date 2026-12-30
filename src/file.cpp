@@ -26,6 +26,7 @@
 #include "util/mb_tail.h"
 #include "util/overlapped.h"
 #include "util/read_once.h"
+#include "util/readlink_str.h"
 #include "util/retire_drain.h"
 #include "util/retire_obj.h"
 #include "util/host_io.h"
@@ -701,21 +702,6 @@ void tt_file_object_destroy(tt_object *o)
     }
 }
 
-static bool readlink_str(const char *path, std::string &out)
-{
-    out.clear();
-    if (!path || !*path) return false;
-    for (size_t cap = 512;;) {
-        tt::Malloc<char> buf((char *)malloc(cap));
-        if (!buf) return false;
-        ssize_t n = readlink(path, buf.get(), cap);
-        if (n < 0) return false;
-        if ((size_t)n < cap) { out.assign(buf.get(), (size_t)n); return true; }
-        if (cap > SIZE_MAX / 2) return false;
-        cap *= 2;
-    }
-}
-
 static __attribute__((noinline)) bool has_dos_drive(char drive_lower)
 {
     tt::Malloc<char> buf((char *)malloc(65536));
@@ -774,7 +760,7 @@ static std::string canonical_prefix_path_fd(int fd)
     char lnk[48];
     snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", fd);
     std::string rp;
-    if (!readlink_str(lnk, rp) || rp.empty() || rp[0] != '/') return {};
+    if (!tt_readlink_str(lnk, rp) || rp.empty() || rp[0] != '/') return {};
     static constexpr char del[] = " (deleted)";
     constexpr size_t dlen = sizeof del - 1;
     struct stat st;
@@ -1483,7 +1469,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
                 if (disp == CREATE_ALWAYS) { free(up); set_file_win_err(123 /* ERROR_INVALID_NAME (sweep183 open.dangling.*) */); return INVALID_HANDLE_VALUE; }
                 /* Opening a dangling directory symlink with FILE_OPEN_IF | FILE_DIRECTORY_FILE creates the target directory. */
                 std::string rt;
-                if (readlink_str(up, rt) && !rt.empty()) {
+                if (tt_readlink_str(up, rt) && !rt.empty()) {
                     std::string tgt = rt[0] == '/' ? rt : std::string(up).substr(0, std::string(up).rfind('/') + 1) + rt;
                     if (!mkdir(tgt.c_str(), 0755) && !stat(tgt.c_str(), &st)) {
                         extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
@@ -1790,7 +1776,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", fd);
             std::string resolved;
             struct stat rst{};
-            if (readlink_str(lnk, resolved) && !resolved.empty() && resolved[0] == '/' &&
+            if (tt_readlink_str(lnk, resolved) && !resolved.empty() && resolved[0] == '/' &&
                 lstat(resolved.c_str(), &rst) == 0 && rst.st_dev == fst.st_dev && rst.st_ino == fst.st_ino &&
                 tt_file_may_have_streams(resolved.c_str())) {
                 purge_ads = true;
@@ -3646,19 +3632,22 @@ static WINAPI __attribute__((noinline, cold)) void trace_large_nt_read(const tt_
     static unsigned cnt[64];
     if (!tt_trace_budget(&cnt[(unsigned)st % 64], "NtReadFile")) return;
     extern void tt_code_name(const void *pc, char *out, size_t n);
-    char c[96], fname[256];
+    char c[96], fallback[32];
+    std::string fname;
     tt_code_name(tt_sud_unwrap_caller(ra), c, sizeof c);
+    const char *fstr = "(no-fd)";
     if (fd >= 0) {
         char linkp[64];
         snprintf(linkp, sizeof linkp, "/proc/self/fd/%d", fd);
-        ssize_t r = readlink(linkp, fname, sizeof fname - 1);
-        if (r > 0) fname[r] = '\0';
-        else snprintf(fname, sizeof fname, "(fd=%d)", fd);
-    } else {
-        snprintf(fname, sizeof fname, "(no-fd)");
+        if (tt_readlink_str(linkp, fname)) {
+            fstr = fname.c_str();
+        } else {
+            snprintf(fallback, sizeof fallback, "(fd=%d)", fd);
+            fstr = fallback;
+        }
     }
     tt_log("NtReadFile(len=%#lx, info=%#zx, st=0x%08x, file=%s) from %s\n",
-           (unsigned long)len, (size_t)info, (unsigned)st, fname, c);
+           (unsigned long)len, (size_t)info, (unsigned)st, fstr, c);
 }
 static __attribute__((noinline)) NTSTATUS nt_read_reg_ms(tt_object *o, IO_STATUS_BLOCK_ *io, void *buf, ULONG len)
 {
@@ -4120,7 +4109,7 @@ std::string tt_resolve_mount_path(const WCHAR *mount)
             }
             char *u = tt_win_to_unix(p.substr(0, i).c_str());
             std::string t;
-            if (u && readlink_str(u, t) && !t.empty()) {   /* a symbolic link: its target */
+            if (u && tt_readlink_str(u, t) && !t.empty()) {   /* a symbolic link: its target */
                 std::string abs = t[0] == '/' ? t : std::string(u).substr(0, std::string(u).rfind('/') + 1) + t;
                 char *w = tt_unix_to_win(abs.c_str());
                 if (w) {
@@ -5094,21 +5083,16 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         tt_wr32_le(b + 16, (DWORD)nlink - (dp && nlink ? 1u : 0u));
         b[20] = dp; b[21] = S_ISDIR(st.st_mode);
     } else if ((cls == 2 || cls == 24) && size >= 8) { /* FileNameInfo / FileNormalizedNameInfo */
-        char fd_sbo[512];
         std::string cur;
         const char *use_p = nullptr;
         if (!o->u.file.link) {
             char lpath[64];
             snprintf(lpath, sizeof lpath, "/proc/self/fd/%d", fd);
-            ssize_t rl = readlink(lpath, fd_sbo, sizeof fd_sbo - 1);
-            if (rl > 0 && (size_t)rl < sizeof fd_sbo - 1) {
-                fd_sbo[rl] = '\0';
+            if (tt_readlink_str(lpath, cur)) {
                 static const char del[] = " (deleted)";
-                if (!((size_t)rl > sizeof del - 1 && !memcmp(fd_sbo + rl - (sizeof del - 1), del, sizeof del - 1)))
-                    use_p = fd_sbo;
-            } else if (rl >= (ssize_t)(sizeof fd_sbo - 1)) {
-                extern bool tt_fd_path(int fd, std::string *out);
-                if (tt_fd_path(fd, &cur)) use_p = cur.c_str();
+                if (!(cur.size() > sizeof del - 1 &&
+                      !memcmp(cur.data() + cur.size() - (sizeof del - 1), del, sizeof del - 1)))
+                    use_p = cur.c_str();
             }
         }
         tt::Malloc<char> fp(use_p ? nullptr : tt_file_path_dup(o.get()));

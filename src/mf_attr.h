@@ -28,30 +28,10 @@ enum : DWORD { T_UINT32 = VT_UI4, T_UINT64 = VT_UI8, T_DOUBLE = VT_R8, T_GUID = 
                T_BLOB = VT_VECTOR | VT_UI1, T_UNKNOWN = VT_UNKNOWN };
 
 /* Atomic-refcounted holder so copying/pinning a COM pointer under a lock never invokes guest AddRef/Release. */
-struct UnkBox {
-    LONG refs = 1;
-    tt::IUnknown *p;
-    explicit UnkBox(tt::IUnknown *u) : p(u) {}
-    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void WINAPI unpin()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            tt::IUnknown *u = p;
-            delete this;
-            tt::com_release_safe(u);
-        }
-    }
-    static UnkBox *adopt(tt::IUnknown *owned_ref)
-    {
-        if (!owned_ref) return nullptr;
-        auto *b = new (std::nothrow) UnkBox(owned_ref);
-        if (!b) tt::com_release_safe(owned_ref);
-        return b;
-    }
-};
-inline void unkbox_drop(void *p) { if (p && !tt_unwind_ending) static_cast<UnkBox *>(p)->unpin(); }
+using UnkBox = tt::ComBoxNode<tt::IUnknown>;
+inline void unkbox_drop(void *p) { tt::ComBoxPin<tt::IUnknown>::drop(p); }
 inline void unk_drop(void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
-inline void unkbox_free_only(void *p) { delete static_cast<UnkBox *>(p); }
+inline void unkbox_free_only(void *p) { if (p && !tt_unwind_ending) delete static_cast<UnkBox *>(p); }
 
 struct Value {
     DWORD vt = 0;
@@ -87,7 +67,7 @@ struct Value {
         return *this;
     }
     ~Value() { clear(); }
-    tt::IUnknown *unk_ptr() const { return (vt == T_UNKNOWN && unk_box) ? unk_box->p : nullptr; }
+    tt::IUnknown *unk_ptr() const { return (vt == T_UNKNOWN && unk_box) ? unk_box->ptr : nullptr; }
     void clear() { if (vt == T_UNKNOWN && unk_box) unk_box->unpin(); vt = 0; u64 = 0; bytes.clear(); }
     bool operator==(const Value &o) const
     {
@@ -320,14 +300,10 @@ public:
             if (!copy_value(*v, &copy)) return E_OUTOFMEMORY;
         }
         if (copy.vt == T_UNKNOWN) {
-            UnkBox *box = copy.unk_box;
+            tt::ComBoxPin<tt::IUnknown> pin(copy.unk_box);
             copy.unk_box = nullptr;
             copy.vt = 0;
-            tt::UnwindUndo box_undo(box, unkbox_drop);
-            HRESULT hr = to_prop_unk(box ? box->p : nullptr, value);
-            box_undo.end();
-            if (box) box->unpin();
-            return hr;
+            return to_prop_unk(pin.get(), value);
         }
         return to_prop(copy, value);
     }
@@ -520,30 +496,22 @@ public:
         if (!tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
         GUID key;
         if (!copy_key(k, &key)) return E_POINTER;
-        UnkBox *box = nullptr;
+        tt::ComBoxPin<tt::IUnknown> pin;
         {
             CallLock l(&lock_);
             Value *v = find(key);
             if (!v) return MF_E_ATTRIBUTENOTFOUND;
             if (v->vt != T_UNKNOWN) return MF_E_INVALIDTYPE;
-            box = v->unk_box;
-            if (box) box->pin();
+            if (v->unk_box) {
+                v->unk_box->pin();
+                pin.set(v->unk_box);
+            }
         }
-        if (!box || !box->p) {
-            if (box) box->unpin();
-            return E_NOINTERFACE;
-        }
+        if (!pin) return E_NOINTERFACE;
         GUID g;
-        if (!copy_key(iid, &g)) {
-            box->unpin();
-            return E_POINTER;
-        }
-        tt::IUnknown *u = box->p;
-        if (!tt_probe_com_iface(u, 3, true)) {
-            box->unpin();
-            return E_NOINTERFACE;
-        }
-        tt::UnwindUndo box_undo(box, unkbox_drop);
+        if (!copy_key(iid, &g)) return E_POINTER;
+        tt::IUnknown *u = pin.get();
+        if (!tt_probe_com_iface(u, 3, true)) return E_NOINTERFACE;
         void *res = nullptr;
         HRESULT hr;
         {
@@ -552,8 +520,8 @@ public:
             hr = u->QueryInterface(g, &res);
         }
         tt::UnwindUndo res_undo((hr >= 0 && res) ? res : nullptr, unk_drop);
-        box_undo.end();
-        box->unpin();
+        pin.reset();
+        res_undo.back();
         res_undo.end();
         if (hr >= 0 && !tt_probe_poke_copy(out, &res, sizeof(res))) {
             tt::com_release_safe(static_cast<tt::IUnknown *>(res));
@@ -686,14 +654,10 @@ public:
         if (key && !tt_probe_poke_copy(key, &k_out, sizeof(k_out))) return E_POINTER;
         if (!value) return S_OK;
         if (copy.vt == T_UNKNOWN) {
-            UnkBox *box = copy.unk_box;
+            tt::ComBoxPin<tt::IUnknown> pin(copy.unk_box);
             copy.unk_box = nullptr;
             copy.vt = 0;
-            tt::UnwindUndo box_undo(box, unkbox_drop);
-            HRESULT hr = to_prop_unk(box ? box->p : nullptr, value);
-            box_undo.end();
-            if (box) box->unpin();
-            return hr;
+            return to_prop_unk(pin.get(), value);
         }
         return to_prop(copy, value);
     }

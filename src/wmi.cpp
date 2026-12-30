@@ -718,31 +718,65 @@ static std::vector<dimm> memory_devices()
     if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
     FILE *f = fd >= 0 ? fdopen(fd, "r") : nullptr;
     if (!f) { if (fd >= 0) close(fd); return r; }
-    char line[512];
-    while (fgets(line, sizeof line, f)) {
-        unsigned n = 0; int at = 0;
-        if (sscanf(line, "E:MEMORY_DEVICE_%u_%n", &n, &at) != 1 || !at || n >= 256) continue;
-        std::string kv(line + at);
-        while (!kv.empty() && (kv.back() == '\n' || kv.back() == '\r')) kv.pop_back();
-        size_t eq = kv.find('=');
-        if (eq == std::string::npos) continue;
-        std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
-        if (v == "Not Specified") v.clear();
-        if (r.size() <= n) r.resize(n + 1);
-        dimm &d = r[n];
-        if (k == "SIZE") d.size = strtoull(v.c_str(), nullptr, 10);
-        else if (k == "LOCATOR") d.locator = v;
-        else if (k == "BANK_LOCATOR") d.bank = v;
-        else if (k == "MANUFACTURER") d.mfg = v;
-        else if (k == "PART_NUMBER") d.part = v;
-        else if (k == "SERIAL_NUMBER") d.serial = v;
-        else if (k == "FORM_FACTOR") d.form = v;
-        else if (k == "TYPE") d.type = v;
-        else if (k == "SPEED_MTS") d.speed = (unsigned)strtoul(v.c_str(), nullptr, 10);
-        else if (k == "CONFIGURED_SPEED_MTS") d.conf_speed = (unsigned)strtoul(v.c_str(), nullptr, 10);
+    char *line = nullptr;
+    size_t cap = 0;
+    ssize_t len = 0;
+    std::vector<std::pair<uint64_t, dimm>> entries;
+    std::unordered_map<uint64_t, size_t> slot_of;
+    static const char pfx[] = "E:MEMORY_DEVICE_";
+    auto set_str = [](std::string &dst, const char *v, size_t vn) {
+        if (vn == 13 && !memcmp(v, "Not Specified", 13)) { dst.clear(); return; }
+        if (!tt::try_str_reserve(dst, vn)) return;
+        dst.assign(v, vn);
+    };
+    while ((len = getline(&line, &cap, f)) >= 0) {
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        if ((size_t)len <= sizeof(pfx) - 1 || memcmp(line, pfx, sizeof(pfx) - 1) != 0) continue;
+        char *p = line + (sizeof(pfx) - 1);
+        if (*p < '0' || *p > '9') continue;
+        errno = 0;
+        char *end = nullptr;
+        unsigned long long idx_ull = strtoull(p, &end, 10);
+        if (errno == ERANGE || !end || *end != '_') continue;
+        const char *kv = end + 1;
+        const char *eq = strchr(kv, '=');
+        if (!eq) continue;
+        const size_t klen = (size_t)(eq - kv);
+        const char *val = eq + 1;
+        const size_t vlen = strlen(val);
+        uint64_t idx = (uint64_t)idx_ull;
+        auto it = slot_of.find(idx);
+        size_t pos;
+        if (it == slot_of.end()) {
+            if (!tt::try_vec_grow(entries, entries.size() + 1u)) break;
+            if (!tt::try_hash_insert_probe(slot_of)) break;
+            pos = entries.size();
+            entries.push_back({ idx, {} });
+            slot_of.emplace(idx, pos);
+        } else {
+            pos = it->second;
+        }
+        dimm &d = entries[pos].second;
+        if (klen == 4 && !memcmp(kv, "SIZE", 4)) d.size = strtoull(val, nullptr, 10);
+        else if (klen == 7 && !memcmp(kv, "LOCATOR", 7)) set_str(d.locator, val, vlen);
+        else if (klen == 12 && !memcmp(kv, "BANK_LOCATOR", 12)) set_str(d.bank, val, vlen);
+        else if (klen == 12 && !memcmp(kv, "MANUFACTURER", 12)) set_str(d.mfg, val, vlen);
+        else if (klen == 11 && !memcmp(kv, "PART_NUMBER", 11)) set_str(d.part, val, vlen);
+        else if (klen == 13 && !memcmp(kv, "SERIAL_NUMBER", 13)) set_str(d.serial, val, vlen);
+        else if (klen == 11 && !memcmp(kv, "FORM_FACTOR", 11)) set_str(d.form, val, vlen);
+        else if (klen == 4 && !memcmp(kv, "TYPE", 4)) set_str(d.type, val, vlen);
+        else if (klen == 9 && !memcmp(kv, "SPEED_MTS", 9)) d.speed = (unsigned)strtoul(val, nullptr, 10);
+        else if (klen == 20 && !memcmp(kv, "CONFIGURED_SPEED_MTS", 20)) d.conf_speed = (unsigned)strtoul(val, nullptr, 10);
     }
+    free(line);
     fclose(f);
-    r.erase(std::remove_if(r.begin(), r.end(), [](const dimm &d) { return !d.size; }), r.end());
+    std::sort(entries.begin(), entries.end(),
+              [](const std::pair<uint64_t, dimm> &a, const std::pair<uint64_t, dimm> &b) { return a.first < b.first; });
+    size_t keep = 0;
+    for (const auto &e : entries) if (e.second.size) keep++;
+    if (keep && tt::try_vec_grow(r, keep)) {
+        for (auto &e : entries) if (e.second.size) r.push_back(std::move(e.second));
+    }
     return r;
 }
 /* the modules Win32_PhysicalMemory and SMBIOS type 17 report alike: memory_devices() (bug: Manufacturer and PartNumber
@@ -4547,22 +4581,21 @@ public:
     {
         if (num_bytes < 0 || (num_bytes > 0 && (!data || !tt_mem_readable(data, (size_t)num_bytes))))
             return WBEM_E_INVALID_PARAMETER;
-        struct FreeGuard { BYTE *p = nullptr; ~FreeGuard() { free(p); } } local_data;
+        size_t alloc_sz = 0;
+        if (num_bytes > 0 && !tt::checked_add((size_t)num_bytes, sizeof(WCHAR), &alloc_sz))
+            return WBEM_E_OUT_OF_MEMORY;
+        tt::Malloc<BYTE> local_data(num_bytes > 0 ? static_cast<BYTE *>(malloc(alloc_sz)) : nullptr);
         if (num_bytes > 0) {
-            size_t alloc_sz = 0;
-            if (!tt::checked_add((size_t)num_bytes, sizeof(WCHAR), &alloc_sz))
-                return WBEM_E_OUT_OF_MEMORY;
-            local_data.p = static_cast<BYTE *>(malloc(alloc_sz));
-            if (!local_data.p) return WBEM_E_OUT_OF_MEMORY;
-            memcpy(local_data.p, data, (size_t)num_bytes);
-            memset(local_data.p + num_bytes, 0, sizeof(WCHAR));
+            if (!local_data) return WBEM_E_OUT_OF_MEMORY;
+            memcpy(local_data.get(), data, (size_t)num_bytes);
+            memset(local_data.get() + num_bytes, 0, sizeof(WCHAR));
         }
         ObjLock ol(this);
         prop *pp = find_by_handle_mut_locked(handle);
         if (!pp) return WBEM_E_INVALID_HANDLE_REQUEST;
         prop &p = *pp;
         if (num_bytes == 0) { p.null = true; p.s.clear(); p.n = 0; p.d = 0.0; return S_OK; }
-        const BYTE *src = local_data.p;
+        const BYTE *src = local_data.get();
         if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE) {
             if (num_bytes < 2 || (num_bytes & 1)) return WBEM_E_INVALID_PARAMETER;
             p.s = u8(reinterpret_cast<const WCHAR *>(src));

@@ -30,6 +30,7 @@
 #include "util/fnv1a.h"
 #include "util/k32_alloc.h"
 #include "util/live_com.h"
+#include "util/oleaut_decl.h"
 #include "util/stream_copy.h"
 #include "util/try_alloc.h"
 #include <algorithm>
@@ -704,11 +705,14 @@ struct PropertyBag final : IPropertyBag_ {
                 if (chars > UINT32_MAX / sizeof(WCHAR)) return E_OUTOFMEMORY;
                 tmp.bstrVal = tt_SysAllocStringLen(ws, (UINT)chars);
             } else {
-                if (chars > UINT32_MAX / sizeof(WCHAR)) return E_OUTOFMEMORY;
-                wstr s(ws, chars);
+                wstr s;
+                if (!tt::try_str_reserve(s, chars)) return E_OUTOFMEMORY;
+                s.assign(ws, chars);
                 s = expand_env_w(s);
-                if (s.size() > UINT32_MAX / sizeof(WCHAR)) return E_OUTOFMEMORY;
-                tmp.bstrVal = tt_SysAllocStringLen(s.c_str(), (UINT)s.size());
+                std::u16string u16;
+                if (!tt::try_str_reserve(u16, s.size())) return E_OUTOFMEMORY;
+                u16.assign(reinterpret_cast<const char16_t *>(s.data()), s.size());
+                tmp.bstrVal = tt_alloc_bstr(u16);
             }
             if (!tmp.bstrVal) return E_OUTOFMEMORY;
         } else {

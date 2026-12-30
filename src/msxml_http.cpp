@@ -23,6 +23,7 @@
 #include "util/retire_drain.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
+#include "util/istream_read.h"
 #include "util/plain_lock.h"
 #include "util/nosuspend.h"
 #include <limits.h>
@@ -1017,47 +1018,35 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             /* Check if seekable so we know exact Content-Length without reading past EOF */
             if (is && tt_probe_com_iface(is, 6, true)) {
                 uint64_t pos = 0, end = 0, np = 0;
-                HRESULT shr, ehr = E_FAIL;
-                { tt::AppCall app; shr = is->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); }
-                if (shr >= 0) {
-                    { tt::AppCall app; ehr = is->Seek(0, 2 /* STREAM_SEEK_END */, &end); }
-                    if (ehr >= 0) {
-                        HRESULT hr;
-                        { tt::AppCall app; hr = is->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, &np); }
-                        if (hr < 0 && end >= pos) { tt::AppCall app; hr = is->Seek(-(int64_t)(end - pos), 1 /* STREAM_SEEK_CUR */, &np); }
-                        if (hr < 0) return hr;
-                        uint64_t rem = end > pos ? end - pos : 0;
-                        if (rem == 0) return S_OK;
-                        src.kind = BodySource::STREAM;
-                        src.stm = st;
-                        src.stm_left = rem;
-                        src.stm_exact = true;
-                        src.chunked = false;
-                        return S_OK;
-                    }
+                if (tt_istream_seek(is, 0, 1 /* STREAM_SEEK_CUR */, &pos) >= 0 &&
+                    tt_istream_seek(is, 0, 2 /* STREAM_SEEK_END */, &end) >= 0) {
+                    HRESULT hr = tt_istream_seek(is, (int64_t)pos, 0 /* STREAM_SEEK_SET */, &np);
+                    if (hr < 0 && end >= pos)
+                        hr = tt_istream_seek(is, -(int64_t)(end - pos), 1 /* STREAM_SEEK_CUR */, &np);
+                    if (hr < 0) return hr;
+                    uint64_t rem = end > pos ? end - pos : 0;
+                    if (rem == 0) return S_OK;
+                    src.kind = BodySource::STREAM;
+                    src.stm = st;
+                    src.stm_left = rem;
+                    src.stm_exact = true;
+                    src.chunked = false;
+                    return S_OK;
                 }
             }
             /* Forward-only stream: read up to 64 KiB first so small streams still send exact Content-Length,
              * while larger streams switch to Transfer-Encoding: chunked without buffering the whole body. */
-            char *buf = (char *)tt_heap_alloc(65536, false);
-            if (!buf) return E_OUTOFMEMORY;
-            refs.hold(buf, tt_heap_free);
+            tt::Box<tt::TryBuf> sniff;
+            if (!sniff || !sniff->resize(65536u)) return E_OUTOFMEMORY;
             size_t filled = 0;
-            bool eof = false;
-            while (filled < 65536u) {
-                ULONG want = (ULONG)(65536u - filled), got = 0;
-                HRESULT rhr;
-                { tt::AppCall app; rhr = st->Read(buf + filled, want, &got); }
-                if (rhr < 0 || !got) { eof = true; break; }
-                if (got > want) got = want;
-                filled += got;
-                if (rhr == S_FALSE) { eof = true; break; }
-            }
+            HRESULT rhr = tt_istream_read_exact(st, sniff->data(), 65536u, &filled, S_FALSE);
+            if (rhr == E_OUTOFMEMORY && filled == 0) return E_OUTOFMEMORY;
+            bool eof = (rhr != S_OK);
             if (filled > 0) {
-                if (!tt::try_str_reset_resize(src.bytes, filled)) { refs.undo(buf); return E_OUTOFMEMORY; }
-                memcpy(src.bytes.data(), buf, filled);
+                if (!tt::try_str_reset_resize(src.bytes, filled)) return E_OUTOFMEMORY;
+                memcpy(src.bytes.data(), sniff->data(), filled);
             }
-            refs.undo(buf);
+            sniff->reset();
             if (eof) {
                 if (!src.bytes.empty()) src.kind = BodySource::BYTES;
             } else {
@@ -1113,21 +1102,19 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 HRESULT hr = write_piece(src.bytes.data(), src.bytes.size());
                 if (hr < 0) return hr;
             }
-            tt::CallRefs buf_ref;
-            char *buf = (char *)tt_heap_alloc(CHUNK, false);
-            if (!buf) { tt_http_end_upload(r); return E_OUTOFMEMORY; }
-            buf_ref.hold(buf, tt_heap_free);
+            tt::Box<tt::TryBuf> chunk;
+            if (!chunk || !chunk->resize(CHUNK)) { tt_http_end_upload(r); return E_OUTOFMEMORY; }
             uint64_t left = src.stm_exact ? src.stm_left : ~0ull;
             while (left) {
-                ULONG want = left < CHUNK ? (ULONG)left : (ULONG)CHUNK, got = 0;
-                HRESULT rhr;
-                { tt::AppCall app; rhr = src.stm->Read(buf, want, &got); }
-                if (rhr < 0 || !got) break;
-                if (got > want) got = want;
-                HRESULT whr = write_piece(buf, got);
-                if (whr < 0) { tt_http_end_upload(r); return whr; }
-                if (rhr == S_FALSE) break;
-                if (src.stm_exact) left -= got;
+                size_t want = left < CHUNK ? (size_t)left : CHUNK, got = 0;
+                HRESULT rhr = tt_istream_read_exact(src.stm, chunk->data(), want, &got, S_FALSE);
+                if (rhr == E_OUTOFMEMORY && got == 0) { tt_http_end_upload(r); return E_OUTOFMEMORY; }
+                if (got) {
+                    HRESULT whr = write_piece(chunk->data(), got);
+                    if (whr < 0) { tt_http_end_upload(r); return whr; }
+                    if (src.stm_exact) left -= got;
+                }
+                if (rhr != S_OK) break;
             }
             tt_http_end_upload(r);
             return S_OK;
@@ -1756,30 +1743,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         IUnknown *u = NULL;
         HRESULT hr = create ? create(NULL, TRUE, &u) : E_NOTIMPL;
         if (hr < 0) return hr;
-        ISequentialStream_ *st = NULL;
-        GUID iid_seq = IID_ISequentialStream_;
-        HRESULT qhr = u->QueryInterface(iid_seq, (void **)&st);
-        HRESULT whr = S_OK;
-        if (b.size()) {
-            if (qhr < 0 || !st) whr = qhr < 0 ? qhr : E_NOINTERFACE;
-            else {
-                size_t off = 0;
-                while (off < b.size()) {
-                    ULONG step = (ULONG)std::min<size_t>(b.size() - off, 0x7FFFFFFFu);
-                    ULONG w = 0;
-                    whr = st->Write(b.data() + off, step, &w);
-                    if (whr < 0) break;
-                    if (w == 0) { whr = E_FAIL; break; }
-                    off += w;
-                }
-            }
-        }
-        if (st) st->Release();
+        HRESULT whr = b.size() ? tt_istream_write_all(u, b.data(), b.size()) : S_OK;
         if (whr < 0) { u->Release(); return whr; }
         /* positioned at the start */
-        typedef HRESULT (WINAPI *seek_fn)(IUnknown *, int64_t, DWORD, void *);
-        int64_t zero = 0;
-        ((seek_fn)(*(void ***)u)[5])(u, zero, 0, NULL);   /* IStream::Seek(0, STREAM_SEEK_SET) */
+        (void)tt_istream_seek(u, 0, 0, nullptr);
         v->vt = VT_UNKNOWN; v->punkVal = u;
         return S_OK;
     }

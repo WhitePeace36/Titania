@@ -709,12 +709,27 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
         : id(g_async_id.fetch_add(1)), op_iid(iid), err_hr(hr), cls_name(name),
           result(res ? tt::ComBoxNode<tt::IInspectable>::retain(res) : nullptr), info_iface(this)
     {}
-    ~CompletedOpenReadOp()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (handler) handler->release();
-        if (result) result->release();
-        pthread_mutex_destroy(&lock);
+        auto *self = static_cast<CompletedOpenReadOp *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->handler || self->result) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (auto *h = self->handler) {
+                self->handler = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                h->release();
+            }
+            if (auto *r = self->result) {
+                self->result = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                r->release();
+            }
+            retry.end();
+        }
+        delete self;
     }
+    ~CompletedOpenReadOp() { pthread_mutex_destroy(&lock); }
     void close()
     {
         tt::ComBoxNode<IAsyncOpCompletedHandler_> *drop_h = nullptr;
@@ -752,7 +767,7 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     ULONG WINAPI Release() override
     {
         ULONG r = --ref;
-        if (!r) tt_com_delete_ms(this);
+        if (!r) destroy(this);
         return r;
     }
     WS_INSPECTABLE_METHODS(cls_name, &op_iid, &IID_IAsyncInfo)
@@ -880,11 +895,16 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
 
     explicit CompletedWsAsyncAction(HRESULT hr)
         : id(g_async_id.fetch_add(1)), err_hr(hr), info_iface(this) {}
-    ~CompletedWsAsyncAction()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (handler) handler->release();
-        pthread_mutex_destroy(&lock);
+        auto *self = static_cast<CompletedWsAsyncAction *>(p);
+        if (!self || tt_unwind_ending) return;
+        auto *h = self->handler;
+        self->handler = nullptr;
+        delete self;
+        if (h) h->release();
     }
+    ~CompletedWsAsyncAction() { pthread_mutex_destroy(&lock); }
     void close()
     {
         tt::ComBoxNode<IAsyncOpCompletedHandler_> *drop_h = nullptr;
@@ -911,7 +931,7 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Foundation.IAsyncAction", &IID_IAsyncAction_ws, &IID_IAsyncInfo)
     HRESULT WINAPI put_Completed(IAsyncOpCompletedHandler_ *h) override
     {
@@ -1277,7 +1297,16 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
         : stream(s), content_type(std::move(ct)) {}
     RandomAccessStreamRefObj(std::u16string path, std::u16string ct, HRESULT err = S_OK, std::u16string url = {})
         : file_path(std::move(path)), http_url(std::move(url)), content_type(std::move(ct)), deferred_err(err) {}
-    ~RandomAccessStreamRefObj() { tt::com_release_safe(stream); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<RandomAccessStreamRefObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        IRandomAccessStream_ *s = self->stream;
+        self->stream = nullptr;
+        delete self;
+        tt::com_release_safe(s);
+    }
+    ~RandomAccessStreamRefObj() = default;
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1297,7 +1326,7 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
     ULONG WINAPI Release() override
     {
         ULONG r = --ref;
-        if (!r) tt_com_delete_ms(this);
+        if (!r) destroy(this);
         return r;
     }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.Streams.RandomAccessStreamReference", &IID_IRandomAccessStreamReference)
@@ -2156,7 +2185,16 @@ struct StreamedFileDataRequestObj final : IOutputStream_ {
     ReqTearOff rq{this};
     /* Adopts caller's pre-retained ref on os (no guest AddRef inside operator new). */
     explicit StreamedFileDataRequestObj(IOutputStream_ *os) : inner(os) {}
-    ~StreamedFileDataRequestObj() { tt::com_release_safe(inner); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<StreamedFileDataRequestObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        IOutputStream_ *os = self->inner;
+        self->inner = nullptr;
+        delete self;
+        tt::com_release_safe(os);
+    }
+    ~StreamedFileDataRequestObj() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2171,7 +2209,7 @@ struct StreamedFileDataRequestObj final : IOutputStream_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.StreamedFileDataRequest",
                            &IID_IOutputStream, &IID_IClosable, &IID_IStreamedFileDataRequest_ws)
     HRESULT WINAPI WriteAsync(tt::IInspectable *buf, tt::IInspectable **op) override
@@ -2627,7 +2665,16 @@ struct StorageItemObj final : IStorageItem_ws {
         size_t pos = path.find_last_of(u"\\/");
         name = (pos == std::u16string::npos) ? path : path.substr(pos + 1);
     }
-    ~StorageItemObj() { tt::com_release_safe(streamed_handler); pthread_mutex_destroy(&mu); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<StorageItemObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        IStreamedFileDataRequestedHandler_ws *h = self->streamed_handler;
+        self->streamed_handler = nullptr;
+        delete self;
+        tt::com_release_safe(h);
+    }
+    ~StorageItemObj() { pthread_mutex_destroy(&mu); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2646,7 +2693,7 @@ struct StorageItemObj final : IStorageItem_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy(this); return r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
     {
         if (is_folder) return tt_winrt_iids(c, iids, { &IID_IStorageFolder_ws, &IID_IStorageItem_ });
@@ -3254,7 +3301,16 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
     IEnumIDList_ws *inner;
     /* Takes pre-retained ownership of e (no guest AddRef inside new ctor). */
     explicit EnumShellItemsObj(IEnumIDList_ws *e) : inner(e) {}
-    ~EnumShellItemsObj() { if (inner) tt::com_release_safe(inner); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<EnumShellItemsObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        IEnumIDList_ws *e = self->inner;
+        self->inner = nullptr;
+        delete self;
+        tt::com_release_safe(e);
+    }
+    ~EnumShellItemsObj() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -3267,7 +3323,7 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy(this); return r; }
     HRESULT WINAPI Next(ULONG celt, IShellItem_ws **rgelt, ULONG *pceltFetched) override
     {
         if (!rgelt || (celt > 1 && !pceltFetched)) return E_INVALIDARG;

@@ -31,6 +31,7 @@
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
+#include "util/xml_esc.h"
 
 #ifndef SUCCEEDED
 #define SUCCEEDED(hr) (((HRESULT)(hr)) >= 0)
@@ -992,7 +993,7 @@ static bool wia_fill_pv_from_prop(const WiaPropVal_ &src, bool use_old, WIA_PROP
     if (src.vt == 8 || src.vt == 31) {
         const std::u16string &s = use_old ? src.old_sval : src.sval;
         if (src.vt == 8) {
-            out->bstrVal = tt_SysAllocStringLen((const WCHAR *)s.c_str(), (UINT)s.size());
+            out->bstrVal = tt_alloc_bstr(s);
         } else {
             out->bstrVal = w4_co_strdup_w(s);
         }
@@ -1754,7 +1755,7 @@ static CDECL BSTR tt_wiasFormatArgs(LPCSTR lpszFormat, ...)
     size_t out_n = (n < 0 || (size_t)n >= sizeof(buf)) ? (sizeof(buf) - 1) : (size_t)n;
     buf[out_n] = 0;
     std::u16string w = tt_acp_to_u16(buf, out_n);
-    return tt_SysAllocStringLen((const WCHAR *)w.c_str(), (UINT)w.size());
+    return tt_alloc_bstr(w);
 }
 
 static WINAPI void tt_wiasPrintDebugHResult(HINSTANCE hInstance, HRESULT hr)
@@ -1905,10 +1906,10 @@ static WINAPI HRESULT tt_wiasGetChangedValueStr(BYTE *pWiasContext, WIA_PROPERTY
     pInfo->bChanged = chg;
     pInfo->vt = 8 /* VT_BSTR */;
     if (have) {
-        BSTR cur = tt_SysAllocStringLen((const WCHAR *)snap.sval.c_str(), (UINT)snap.sval.size());
+        BSTR cur = tt_alloc_bstr(snap.sval);
         if (!cur) return E_OUTOFMEMORY;
         const auto &os = snap.has_old ? snap.old_sval : snap.sval;
-        BSTR old = tt_SysAllocStringLen((const WCHAR *)os.c_str(), (UINT)os.size());
+        BSTR old = tt_alloc_bstr(os);
         if (!old) { tt_SysFreeString(cur); return E_OUTOFMEMORY; }
         pInfo->Current.bstrVal = cur;
         pInfo->Old.bstrVal = old;
@@ -2209,8 +2210,7 @@ static WINAPI HRESULT tt_wiasParseEndorserString(BYTE *pWiasContext, LONG lFlags
     if (pOutputString) {
         std::u16string wout = tt_utf8_to_u16(tmpl.c_str(), tmpl.size());
         if (!tmpl.empty() && wout.empty()) return E_OUTOFMEMORY;
-        if (wout.size() > (size_t)UINT_MAX) return E_OUTOFMEMORY;
-        BSTR b = tt_SysAllocStringLen((const WCHAR *)wout.c_str(), (UINT)wout.size());
+        BSTR b = tt_alloc_bstr(wout);
         if (!b) return E_OUTOFMEMORY;
         if (!tt_probe_poke_copy(pOutputString, &b, sizeof(b))) {
             tt_SysFreeString(b);
@@ -2395,11 +2395,11 @@ static WINAPI HRESULT tt_wiasReadPropStr(BYTE *pWiasContext, ULONG propid, BSTR 
         if (it != ctx->props.end()) { snap = it->second; have = true; }
     }
     if (!have) return bMustExist ? E_FAIL : S_FALSE;
-    *pbstr = tt_SysAllocStringLen((const WCHAR *)snap.sval.c_str(), (UINT)snap.sval.size());
+    *pbstr = tt_alloc_bstr(snap.sval);
     if (!*pbstr) return E_OUTOFMEMORY;
     if (pbstrOld) {
         const auto &os = snap.has_old ? snap.old_sval : snap.sval;
-        *pbstrOld = tt_SysAllocStringLen((const WCHAR *)os.c_str(), (UINT)os.size());
+        *pbstrOld = tt_alloc_bstr(os);
         if (!*pbstrOld) { tt_SysFreeString(*pbstr); *pbstr = nullptr; return E_OUTOFMEMORY; }
     }
     return S_OK;
@@ -5634,17 +5634,22 @@ static WINAPI HRESULT tt_MimeOleConvertEnrichedToHTML(UINT cpi, IStream_w4 *pInS
     if (!in_buf) return E_OUTOFMEMORY;
     HRESULT hr = tt_istream_read_all(pInStream, *in_buf);
     if (FAILED(hr)) return hr;
-    tt::Box<tt::TryBuf> out_buf;
+    tt::Box<std::string> out_buf;
     if (!out_buf) return E_OUTOFMEMORY;
     {
         const char *in_p = in_buf->data();
         const size_t in_n = in_buf->size();
-        auto append_out = [&](const char *s, size_t n) -> bool { return out_buf->append(s, n); };
+        auto append_out = [&](const char *s, size_t n) -> bool {
+            size_t need = 0;
+            if (!tt::checked_add(out_buf->size(), n, &need) || !tt::try_str_reserve(*out_buf, need)) return false;
+            out_buf->append(s, n);
+            return true;
+        };
         if (!append_out("<html><body>", 12)) return E_OUTOFMEMORY;
         for (size_t i = 0; i < in_n; ) {
             if (in_p[i] == '<') {
                 if (i + 1 < in_n && in_p[i + 1] == '<') {
-                    if (!append_out("&lt;", 4)) return E_OUTOFMEMORY;
+                    if (!tt_xml_escape_append_impl(*out_buf, "<", 1, TT_XML_ESC_TEXT)) return E_OUTOFMEMORY;
                     i += 2;
                     continue;
                 }
@@ -5664,13 +5669,16 @@ static WINAPI HRESULT tt_MimeOleConvertEnrichedToHTML(UINT cpi, IStream_w4 *pInS
                     i = gt + 1;
                     continue;
                 }
-                if (!append_out("&lt;", 4)) return E_OUTOFMEMORY;
+                if (!tt_xml_escape_append_impl(*out_buf, "<", 1, TT_XML_ESC_TEXT)) return E_OUTOFMEMORY;
                 i++;
-            } else if (in_p[i] == '&') { if (!append_out("&amp;", 5)) return E_OUTOFMEMORY; i++; }
-            else if (in_p[i] == '>') { if (!append_out("&gt;", 4)) return E_OUTOFMEMORY; i++; }
-            else if (in_p[i] == '\n') { if (!append_out("<br>", 4)) return E_OUTOFMEMORY; i++; }
+            } else if (in_p[i] == '\n') { if (!append_out("<br>", 4)) return E_OUTOFMEMORY; i++; }
             else if (in_p[i] == '\r') { i++; }
-            else { char ch = in_p[i++]; if (!append_out(&ch, 1)) return E_OUTOFMEMORY; }
+            else {
+                size_t start = i;
+                while (i < in_n && in_p[i] != '<' && in_p[i] != '\n' && in_p[i] != '\r') i++;
+                if (!tt_xml_escape_append_impl(*out_buf, in_p + start, i - start, TT_XML_ESC_TEXT))
+                    return E_OUTOFMEMORY;
+            }
         }
         if (!append_out("</body></html>", 14)) return E_OUTOFMEMORY;
     }

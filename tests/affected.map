@@ -24514,3 +24514,18 @@ src/vcruntime.cpp                     ^test_h51_p1_abi3_uni9_caps_1440\b
 src/vulkan32.h                        ^test_h51_p1_abi3_uni9_caps_1440\b
 src/wmi_internal.h                    ^test_h51_p1_abi3_uni9_caps_1440\b
 tests/test_h51_p1_abi3_uni9_caps_1440.c ^test_h51_p1_abi3_uni9_caps_1440\b
+# test_h51_p0_mfattr_sibs_1440: Bug Hunt 51 P0 H51-UNI-02 mf_attr + #3703 siblings + H51-UNI-06/07/08/09 + H50-UNI-04
+src/mf_attr.h                          ^test_h51_p0_mfattr_sibs_1440\b
+src/mfplat.cpp                         ^test_h51_p0_mfattr_sibs_1440\b
+src/windows_storage.cpp                ^test_h51_p0_mfattr_sibs_1440\b
+src/mf_ext.cpp                         ^test_h51_p0_mfattr_sibs_1440\b
+src/wmi.cpp                            ^test_h51_p0_mfattr_sibs_1440\b
+src/devenum.cpp                        ^test_h51_p0_mfattr_sibs_1440\b
+src/file.cpp                           ^test_h51_p0_mfattr_sibs_1440\b
+src/hnetcfg.cpp                        ^test_h51_p0_mfattr_sibs_1440\b
+src/shlwapi_ext.cpp                    ^test_h51_p0_mfattr_sibs_1440\b
+src/mlang.cpp                          ^test_h51_p0_mfattr_sibs_1440\b
+src/p4_com_classes.cpp                 ^test_h51_p0_mfattr_sibs_1440\b
+src/p4_tail_w4.cpp                     ^test_h51_p0_mfattr_sibs_1440\b
+src/msxml_http.cpp                     ^test_h51_p0_mfattr_sibs_1440\b
+tests/test_h51_p0_mfattr_sibs_1440.c   ^test_h51_p0_mfattr_sibs_1440\b

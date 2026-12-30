@@ -33,6 +33,7 @@
 #include "hid.h"
 #include "fingerprint.h"
 #include "display.h"
+#include "util/readlink_str.h"
 #include "util/retire_drain.h"
 #include "util/gpu_name.h"
 #include "iphlpapi_shared.h"
@@ -8255,16 +8256,14 @@ int find_or_assign_drive_letter(const std::string &target, bool allow_create, bo
     for (const auto &kv : existing) {
         if (kv.second.letter >= 0 && kv.second.letter < 26) used[kv.second.letter] = true;
     }
-    std::unique_ptr<char[]> rbuf(has_prefix ? new (std::nothrow) char[PATH_MAX] : nullptr);
     if (has_prefix) {
+        std::string resolved;
         for (int i = 0; i < 26; i++) {
             if (i == 2 || i == 25) continue;
             std::string link = dosdir + "/" + (char)('a' + i) + ":";
-            ssize_t n = rbuf ? readlink(link.c_str(), rbuf.get(), PATH_MAX - 1) : -1;
-            if (n > 0) {
-                rbuf[n] = 0;
+            if (tt_readlink_str(link.c_str(), resolved)) {
                 used[i] = true;
-                if (target == rbuf.get()) return i;
+                if (target == resolved) return i;
             } else {
                 struct stat st;
                 if (lstat(link.c_str(), &st) == 0) used[i] = true;
@@ -8281,11 +8280,8 @@ int find_or_assign_drive_letter(const std::string &target, bool allow_create, bo
                 return i;
             }
             if (errno == EEXIST) {
-                ssize_t n = rbuf ? readlink(link.c_str(), rbuf.get(), PATH_MAX - 1) : -1;
-                if (n > 0) {
-                    rbuf[n] = 0;
-                    if (target == rbuf.get()) return i;
-                }
+                std::string resolved;
+                if (tt_readlink_str(link.c_str(), resolved) && target == resolved) return i;
                 continue;   /* concurrently claimed by another process for a different target */
             }
         }

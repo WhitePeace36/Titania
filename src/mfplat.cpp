@@ -548,10 +548,10 @@ public:
             b = buffers_[i];
             if (b) b->pin();
         }
-        if (!b || !b->p) { if (b) b->unpin(); return E_UNEXPECTED_; }
+        if (!b || !b->ptr) { if (b) b->unpin(); return E_UNEXPECTED_; }
         tt::CallRefs refs;
         refs.hold(b, tt_mfattr::unkbox_drop);
-        auto *mb = static_cast<IMFMediaBuffer_ *>(b->p);
+        auto *mb = static_cast<IMFMediaBuffer_ *>(b->ptr);
         if (!tt::com_addref_safe(mb)) return E_UNEXPECTED_;
         if (!tt_poke(out, mb)) {
             tt::com_release_safe(mb);
@@ -588,8 +588,8 @@ public:
                 }
             }
             if (snap->size() == 1) {
-                if (out && (*snap)[0] && (*snap)[0]->p) {
-                    auto *mb = static_cast<IMFMediaBuffer_ *>((*snap)[0]->p);
+                if (out && (*snap)[0] && (*snap)[0]->ptr) {
+                    auto *mb = static_cast<IMFMediaBuffer_ *>((*snap)[0]->ptr);
                     if (tt::com_addref_safe(mb) && !tt_poke(out, mb)) {
                         tt::com_release_safe(mb);
                         return E_POINTER;
@@ -601,9 +601,9 @@ public:
             uint64_t total64 = 0;
             for (auto *b : *snap) {
                 DWORD n = 0;
-                if (b && b->p && tt_probe_com_iface(b->p, 6, true)) {
+                if (b && b->ptr && tt_probe_com_iface(b->ptr, 6, true)) {
                     tt::AppCall app;
-                    static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
+                    static_cast<IMFMediaBuffer_ *>(b->ptr)->GetCurrentLength(&n);
                 }
                 total64 += n;
                 if (total64 > UINT32_MAX) return E_OUTOFMEMORY;
@@ -622,8 +622,8 @@ public:
                 refs.locked(nb);
                 DWORD off = 0;
                 for (auto *b : *snap) {
-                    if (!b || !b->p) continue;
-                    auto *sb = static_cast<IMFMediaBuffer_ *>(b->p);
+                    if (!b || !b->ptr) continue;
+                    auto *sb = static_cast<IMFMediaBuffer_ *>(b->ptr);
                     if (!tt_probe_com_iface(sb, 6, true)) { hr = E_INVALIDARG; break; }
                     BYTE *p = nullptr; DWORD n = 0;
                     { tt::AppCall app; hr = sb->Lock(&p, nullptr, &n); }
@@ -675,8 +675,8 @@ public:
             }
             refs.undo(drop);
             if (retry) continue;
-            if (hr >= 0 && out && ret_box && ret_box->p) {
-                auto *mb = static_cast<IMFMediaBuffer_ *>(ret_box->p);
+            if (hr >= 0 && out && ret_box && ret_box->ptr) {
+                auto *mb = static_cast<IMFMediaBuffer_ *>(ret_box->ptr);
                 if (tt::com_addref_safe(mb) && !tt_poke(out, mb)) {
                     tt::com_release_safe(mb);
                     return E_POINTER;
@@ -773,9 +773,9 @@ public:
         uint64_t t = 0;
         for (auto *b : *snap) {
             DWORD n = 0;
-            if (b && b->p && tt_probe_com_iface(b->p, 6, true)) {
+            if (b && b->ptr && tt_probe_com_iface(b->ptr, 6, true)) {
                 tt::AppCall app;
-                static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
+                static_cast<IMFMediaBuffer_ *>(b->ptr)->GetCurrentLength(&n);
             }
             t += n;
             if (t > UINT32_MAX) return (HRESULT)0x80070216;   /* HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW) */
@@ -799,9 +799,9 @@ public:
         DWORD max = 0;
         for (auto *b : *snap) {
             DWORD n = 0;
-            if (b && b->p && tt_probe_com_iface(b->p, 6, true)) {
+            if (b && b->ptr && tt_probe_com_iface(b->ptr, 6, true)) {
                 tt::AppCall app;
-                static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
+                static_cast<IMFMediaBuffer_ *>(b->ptr)->GetCurrentLength(&n);
             }
             total64 += n;
             if (total64 > UINT32_MAX) return MF_E_BUFFERTOOSMALL;
@@ -814,8 +814,8 @@ public:
         if (total64 > (uint64_t)max) return MF_E_BUFFERTOOSMALL;
         DWORD off = 0;
         for (auto *b : *snap) {
-            if (!b || !b->p) continue;
-            auto *sb = static_cast<IMFMediaBuffer_ *>(b->p);
+            if (!b || !b->ptr) continue;
+            auto *sb = static_cast<IMFMediaBuffer_ *>(b->ptr);
             if (!tt_probe_com_iface(sb, 6, true)) return E_INVALIDARG;
             BYTE *p = nullptr; DWORD n = 0;
             { tt::AppCall app; hr = sb->Lock(&p, nullptr, &n); }
@@ -1497,7 +1497,7 @@ class Collection final : public tt::Com<Collection, IMFCollection_> {
         if (!box) return E_OUTOFMEMORY;
         tt::UnwindUndo box_undo(box, [](void *p) { delete static_cast<tt_mfattr::UnkBox *>(p); });
         { tt::AppCall app; e->AddRef(); }
-        box->p = e;
+        box->ptr = e;
         box_undo.end();
         *out = box;
         return S_OK;
@@ -1505,8 +1505,8 @@ class Collection final : public tt::Com<Collection, IMFCollection_> {
     static void drop_unsent_box(tt_mfattr::UnkBox *box)
     {
         if (!box) return;
-        tt::IUnknown *u = box->p;
-        box->p = nullptr;
+        tt::IUnknown *u = box->ptr;
+        box->ptr = nullptr;
         delete box;
         if (u) tt::com_release_safe(u);
     }
@@ -1539,14 +1539,14 @@ public:
                 if (b) b->pin();
             }
         }
-        if (!b || !b->p) { if (b) b->unpin(); return E_UNEXPECTED_; }
+        if (!b || !b->ptr) { if (b) b->unpin(); return E_UNEXPECTED_; }
         tt::UnwindUndo elem_undo(nullptr, [](void *p) {
             if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p));
         });
         tt::UnwindUndo b_undo(b, [](void *p) {
             if (p && !tt_unwind_ending) static_cast<tt_mfattr::UnkBox *>(p)->unpin();
         });
-        tt::IUnknown *elem = b->p;
+        tt::IUnknown *elem = b->ptr;
         bool ok = tt::com_addref_safe(elem);
         if (ok) elem_undo.held(elem);
         b_undo.end();
@@ -1595,7 +1595,7 @@ public:
             for (size_t k = pos; k < nslots_; k++) slots_[k].idx--;
             count_--;
         }
-        if (b && b->p && tt::com_addref_safe(b->p)) *out = b->p;
+        if (b && b->ptr && tt::com_addref_safe(b->ptr)) *out = b->ptr;
         if (b) b->unpin();
         return S_OK;
     }

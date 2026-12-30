@@ -519,7 +519,7 @@ struct OptStr {
         if (!tt_probe_write_obj(out)) return E_POINTER;
         *out = nullptr;
         if (!set) return S_OK;
-        BSTR b = tt_SysAllocStringLen((const WCHAR *)val.c_str(), (UINT)val.size());
+        BSTR b = tt_alloc_bstr(val);
         if (!b) return E_OUTOFMEMORY;
         *out = b;
         return S_OK;
@@ -2962,7 +2962,7 @@ public:
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
         std::u16string nm = get([](const ServiceData &s) { return s.name; });
-        BSTR b = tt_SysAllocStringLen((const WCHAR *)nm.c_str(), (UINT)nm.size());
+        BSTR b = tt_alloc_bstr(nm);
         *v = b;
         return b ? S_OK : E_OUTOFMEMORY;
     }

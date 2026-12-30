@@ -485,22 +485,7 @@ struct ComBoxPin {
 };
 
 /* Unwind-safe self-pin for COM objects that call out to guest code via tt::AppCall. */
-struct SelfPin {
-    tt::IUnknown *self_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *s)
-        : self_(s), undo_(s, [](void *p) { if (p) static_cast<tt::IUnknown *>(p)->Release(); })
-    {
-        if (self_) self_->AddRef();
-    }
-    __attribute__((always_inline)) ~SelfPin()
-    {
-        undo_.end();
-        if (self_) self_->Release();
-    }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
+using SelfPin = tt::SelfPin<tt::IUnknown>;
 
 /* Non-throwing intrusive refcounted box (replaces std::make_shared / std::shared_ptr). */
 template <typename T>
@@ -2905,7 +2890,7 @@ public:
             if (index < 0 || (size_t)index >= items_.size()) return E_INVALIDARG;
             s = items_[(size_t)index];
         }
-        BSTR b = tt_SysAllocStringLen((const WCHAR *)s.c_str(), (UINT)s.size());
+        BSTR b = tt_alloc_bstr(s);
         if (!b) return E_OUTOFMEMORY;
         *retval = b;
         return S_OK;
@@ -11827,7 +11812,7 @@ public:
         std::u16string w;
         HRESULT hr = format_src_wstr(wSrcType, cbSrcLength, pSrc, dwFlags, &w);
         if (hr < 0) { if (hr == (HRESULT)0x80040E57 && pdbsDstStatus) *pdbsDstStatus = 6; return hr; }
-        BSTR b = tt_SysAllocStringLen((const WCHAR *)w.data(), (UINT)w.size());
+        BSTR b = tt_alloc_bstr(w);
         if (!b) return E_OUTOFMEMORY;
         memcpy(pDst, &b, sizeof(BSTR));
         if (pcbDstLength) *pcbDstLength = sizeof(BSTR);
