@@ -2588,13 +2588,15 @@ static void dwm_attr_gc(void)
     {
         tt::ScopedLock lk(dwm_attr_lock);
         if (dwm_attr_map.size() < dwm_attr_gc_next) return;
-        snap.reserve(dwm_attr_map.size());
+        if (!tt::try_vec_grow(snap, dwm_attr_map.size())) return;
         for (const auto &kv : dwm_attr_map) snap.push_back({ kv.first, kv.second.win });
     }
     std::vector<std::pair<HWND, tt_window *>> dead;
     for (const auto &e : snap) {
         tt_window *cur = tt_window_get(e.first);
-        if (cur != e.second || (!cur && !dwm_is_desktop(e.first))) dead.push_back(e);
+        if (cur != e.second || (!cur && !dwm_is_desktop(e.first))) {
+            if (tt::try_vec_grow(dead, dead.size() + 1u)) dead.push_back(e);
+        }
     }
     tt::ScopedLock lk(dwm_attr_lock);
     for (const auto &e : dead) {
@@ -2695,7 +2697,18 @@ static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWOR
         bool need_gc = false;
         {
             tt::ScopedLock lk(dwm_attr_lock);
-            auto &st = dwm_attr_map[h];
+            auto it = dwm_attr_map.find(h);
+            if (it == dwm_attr_map.end()) {
+                size_t bc = dwm_attr_map.bucket_count();
+                size_t nb = (dwm_attr_map.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
+                size_t rehash_b = 0, need = 0;
+                if (!tt::checked_mul(nb, 3u * sizeof(void *), &rehash_b) ||
+                    !tt::checked_add(rehash_b, sizeof(decltype(dwm_attr_map)::value_type) + 64u, &need) ||
+                    !tt::try_alloc_probe(need))
+                    return E_OUTOFMEMORY;
+                it = dwm_attr_map.emplace(h, dwm_attr_state{ w }).first;
+            }
+            auto &st = it->second;
             if (st.win != w) st = dwm_attr_state{ w };
             if (a == 15) st.freeze_rep = val != 0 ? 1u : 0u;
             else if (a == 16) st.passive_upd = val != 0 ? 1u : 0u;

@@ -8,6 +8,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "fingerprint.h"
 #include <algorithm>
@@ -24,6 +25,18 @@ namespace {
 
 using LPDWORD = DWORD *;
 using LPBYTE  = BYTE *;
+
+template <typename M>
+static inline bool try_hash_insert_probe(const M &m, size_t extra = 0) noexcept
+{
+    size_t bc = m.bucket_count();
+    size_t nb = (m.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
+    size_t rehash_b = 0, node_b = 0, need = 0;
+    return !__builtin_mul_overflow(nb, 3u * sizeof(void *), &rehash_b) &&
+           !__builtin_add_overflow(sizeof(typename M::value_type) + 64u, extra, &node_b) &&
+           !__builtin_add_overflow(rehash_b, node_b, &need) &&
+           tt::try_alloc_probe(need);
+}
 
 /* ---- WNet / Win32 constants ---- */
 enum : DWORD {
@@ -451,6 +464,10 @@ static DWORD add_connection_core(const std::u16string &local_in, const std::u16s
         return wnet_ret(WN_BAD_POINTER_);
 
     auto &st = mpr_state();
+    std::u16string prov_ready = provider_in.empty() ? default_provider_u16() : provider_in;
+    std::u16string user_ready = username_in.empty() ? tt_utf8_to_u16(tt_user_name()) : username_in;
+    std::u16string rem_ready = remote_in;
+    std::u16string cmt_ready = comment_in;
     DWORD rflags = 0;
     std::u16string assigned_w;
     std::string assigned_a;
@@ -474,12 +491,20 @@ static DWORD add_connection_core(const std::u16string &local_in, const std::u16s
         }
 
         if (accessName) {
-            const std::u16string &assigned = local.empty() ? remote_in : local;
+            const std::u16string &assigned = local.empty() ? rem_ready : local;
             if (out_is_wide) {
                 DWORD need = (DWORD)(assigned.size() + 1);
                 if (cap < need) { need_more = need; }
-                else assigned_w = assigned;
+                else {
+                    if (!tt::try_str_reserve(assigned_w, assigned.size())) return wnet_ret(WN_OUT_OF_MEMORY_);
+                    assigned_w = assigned;
+                }
             } else {
+                size_t acp_est = 0;
+                if (__builtin_mul_overflow(assigned.size(), (size_t)4u, &acp_est) ||
+                    __builtin_add_overflow(acp_est, (size_t)16u, &acp_est) ||
+                    !tt::try_alloc_probe(acp_est))
+                    return wnet_ret(WN_OUT_OF_MEMORY_);
                 assigned_a = tt_u16_to_acp(assigned);
                 DWORD need = (DWORD)(assigned_a.size() + 1);
                 if (cap < need) { need_more = need; }
@@ -487,13 +512,14 @@ static DWORD add_connection_core(const std::u16string &local_in, const std::u16s
         }
 
         if (!need_more) {
+            if (!tt::try_vec_grow(st.conns, st.conns.size() + 1u)) return wnet_ret(WN_OUT_OF_MEMORY_);
             WNetConn c;
             c.id          = st.next_conn_id++;
-            c.local_name  = local;
-            c.remote_name = remote_in;
-            c.comment     = comment_in;
-            c.provider    = provider_in.empty() ? default_provider_u16() : provider_in;
-            c.username    = username_in.empty() ? tt_utf8_to_u16(tt_user_name()) : username_in;
+            c.local_name  = std::move(local);
+            c.remote_name = std::move(rem_ready);
+            c.comment     = std::move(cmt_ready);
+            c.provider    = std::move(prov_ready);
+            c.username    = std::move(user_ready);
             c.type        = (res_type == RESOURCETYPE_ANY_) ? RESOURCETYPE_DISK_ : res_type;
             c.persistent  = (flags & CONNECT_UPDATE_PROFILE_) != 0;
             added_id = c.id;
@@ -559,12 +585,15 @@ static DWORD resolve_universal_core(const std::u16string &path, std::u16string &
     }
     if (path.size() >= 2 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':') {
         std::u16string drv = upper_u16(path.substr(0, 2));
-        auto &st = mpr_state();
-        tt::ScopedLock lk(st.mu);
-        WNetConn *c = st.find_by_local_locked(drv);
-        if (!c) return WN_NOT_CONNECTED_;
-        conn = c->remote_name;
-        rem  = path.substr(2);
+        {
+            auto &st = mpr_state();
+            tt::ScopedLock lk(st.mu);
+            WNetConn *c = st.find_by_local_locked(drv);
+            if (!c) return WN_NOT_CONNECTED_;
+            if (!tt::try_str_reserve(conn, c->remote_name.size())) return WN_OUT_OF_MEMORY_;
+            conn = c->remote_name;
+        }
+        rem = path.substr(2);
         if (!conn.empty() && conn.back() == '\\' && !rem.empty() && rem.front() == '\\')
             univ = conn + rem.substr(1);
         else
@@ -806,6 +835,7 @@ static WINAPI DWORD tt_WNetGetConnectionW(LPCWSTR localName, LPWSTR remoteName, 
         tt::ScopedLock lk(st.mu);
         WNetConn *c = st.find_by_local_locked(loc);
         if (!c) return wnet_ret(WN_NOT_CONNECTED_);
+        if (!tt::try_str_reserve(rem, c->remote_name.size())) return wnet_ret(WN_OUT_OF_MEMORY_);
         rem = c->remote_name;
     }
     return write_out_wstr(rem, remoteName, lpnLength);
@@ -825,6 +855,7 @@ static WINAPI DWORD tt_WNetGetConnectionA(LPCSTR localName, LPSTR remoteName, LP
         tt::ScopedLock lk(st.mu);
         WNetConn *c = st.find_by_local_locked(loc);
         if (!c) return wnet_ret(WN_NOT_CONNECTED_);
+        if (!tt::try_str_reserve(rem, c->remote_name.size())) return wnet_ret(WN_OUT_OF_MEMORY_);
         rem = c->remote_name;
     }
     return write_out_astr(rem, remoteName, lpnLength);
@@ -953,6 +984,7 @@ static DWORD get_user_core(const std::u16string &name, std::u16string &user_out)
     tt::ScopedLock lk(st.mu);
     WNetConn *c = st.find_conn_locked(name);
     if (!c) return WN_NOT_CONNECTED_;
+    if (!tt::try_str_reserve(user_out, c->username.size())) return WN_OUT_OF_MEMORY_;
     user_out = c->username;
     return WN_NO_ERROR_;
 }
@@ -997,28 +1029,11 @@ static DWORD open_enum_core(DWORD scope, DWORD type, DWORD usage, bool has_res,
         return wnet_ret(WN_BAD_VALUE_);
 
     WNetEnumState es;
-    auto &st = mpr_state();
-    tt::ScopedLock lk(st.mu);
-
-    if (scope == RESOURCE_CONNECTED_ || scope == RESOURCE_REMEMBERED_ || scope == RESOURCE_RECENT_) {
-        for (const auto &c : st.conns) {
-            if (scope == RESOURCE_REMEMBERED_ && !c.persistent) continue;
-            if (type != RESOURCETYPE_ANY_ && c.type != type) continue;
-            WNetEnumItem it;
-            it.scope        = scope;
-            it.type         = c.type;
-            it.display_type = RESOURCEDISPLAYTYPE_SHARE_;
-            it.usage        = RESOURCEUSAGE_CONNECTABLE_;
-            it.local_name   = c.local_name;
-            it.remote_name  = c.remote_name;
-            it.comment      = c.comment;
-            it.provider     = c.provider;
-            es.items.push_back(std::move(it));
-        }
-    } else if (scope == RESOURCE_GLOBALNET_ || scope == RESOURCE_CONTEXT_) {
+    if (scope == RESOURCE_GLOBALNET_ || scope == RESOURCE_CONTEXT_) {
         bool want_containers = (usage == 0) || ((usage & RESOURCEUSAGE_CONTAINER_) != 0);
         if (!has_res) {
             if (want_containers) {
+                if (!tt::try_vec_grow(es.items, es.items.size() + 1u)) return wnet_ret(WN_OUT_OF_MEMORY_);
                 WNetEnumItem net;
                 net.scope        = RESOURCE_GLOBALNET_;
                 net.type         = RESOURCETYPE_ANY_;
@@ -1032,6 +1047,7 @@ static DWORD open_enum_core(DWORD scope, DWORD type, DWORD usage, bool has_res,
                    (res_remote.empty() && ieq_u16(res_provider, default_provider_u16())) ||
                    ieq_u16(res_remote, default_provider_u16())) {
             if (want_containers) {
+                if (!tt::try_vec_grow(es.items, es.items.size() + 1u)) return wnet_ret(WN_OUT_OF_MEMORY_);
                 WNetEnumItem dom;
                 dom.scope        = RESOURCE_GLOBALNET_;
                 dom.type         = RESOURCETYPE_ANY_;
@@ -1043,6 +1059,7 @@ static DWORD open_enum_core(DWORD scope, DWORD type, DWORD usage, bool has_res,
             }
         } else if (res_display_type == RESOURCEDISPLAYTYPE_DOMAIN_ || ieq_u16(res_remote, u"WORKGROUP")) {
             if (want_containers) {
+                if (!tt::try_vec_grow(es.items, es.items.size() + 1u)) return wnet_ret(WN_OUT_OF_MEMORY_);
                 WNetEnumItem srv;
                 srv.scope        = RESOURCE_GLOBALNET_;
                 srv.type         = RESOURCETYPE_ANY_;
@@ -1055,6 +1072,33 @@ static DWORD open_enum_core(DWORD scope, DWORD type, DWORD usage, bool has_res,
         }
     }
 
+    auto &st = mpr_state();
+    tt::ScopedLock lk(st.mu);
+
+    if (scope == RESOURCE_CONNECTED_ || scope == RESOURCE_REMEMBERED_ || scope == RESOURCE_RECENT_) {
+        for (const auto &c : st.conns) {
+            if (scope == RESOURCE_REMEMBERED_ && !c.persistent) continue;
+            if (type != RESOURCETYPE_ANY_ && c.type != type) continue;
+            WNetEnumItem it;
+            it.scope        = scope;
+            it.type         = c.type;
+            it.display_type = RESOURCEDISPLAYTYPE_SHARE_;
+            it.usage        = RESOURCEUSAGE_CONNECTABLE_;
+            if (!tt::try_str_reserve(it.local_name, c.local_name.size()) ||
+                !tt::try_str_reserve(it.remote_name, c.remote_name.size()) ||
+                !tt::try_str_reserve(it.comment, c.comment.size()) ||
+                !tt::try_str_reserve(it.provider, c.provider.size()) ||
+                !tt::try_vec_grow(es.items, es.items.size() + 1u))
+                return wnet_ret(WN_OUT_OF_MEMORY_);
+            it.local_name   = c.local_name;
+            it.remote_name  = c.remote_name;
+            it.comment      = c.comment;
+            it.provider     = c.provider;
+            es.items.push_back(std::move(it));
+        }
+    }
+
+    if (!try_hash_insert_probe(st.enums)) return wnet_ret(WN_OUT_OF_MEMORY_);
     HANDLE h = nullptr;
     do {
         if (st.next_enum_id < 0x4D500001u) st.next_enum_id = 0x4D500001u;
@@ -1163,6 +1207,8 @@ static WINAPI DWORD tt_WNetEnumResourceW(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
                 count++;
             }
             if (early_err == WN_NO_ERROR_) {
+                if (!tt::try_vec_grow(batch, count) || (used_bytes && !tt::try_alloc_probe(used_bytes)))
+                    return wnet_ret(WN_OUT_OF_MEMORY_);
                 old_cursor = es.cursor;
                 batch.assign(es.items.begin() + (ptrdiff_t)es.cursor,
                              es.items.begin() + (ptrdiff_t)(es.cursor + count));
@@ -1256,6 +1302,14 @@ static WINAPI DWORD tt_WNetEnumResourceA(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
             size_t max_take = (req == 0xFFFFFFFFu) ? avail : std::min((size_t)req, avail);
             for (size_t i = 0; i < max_take; i++) {
                 const auto &e = es.items[es.cursor + i];
+                size_t total_chars = 0, acp_est = 0;
+                if (__builtin_add_overflow(e.local_name.size(), e.remote_name.size(), &total_chars) ||
+                    __builtin_add_overflow(total_chars, e.comment.size(), &total_chars) ||
+                    __builtin_add_overflow(total_chars, e.provider.size(), &total_chars) ||
+                    __builtin_mul_overflow(total_chars, (size_t)4u, &acp_est) ||
+                    __builtin_add_overflow(acp_est, (size_t)64u, &acp_est) ||
+                    !tt::try_alloc_probe(acp_est))
+                    return wnet_ret(WN_OUT_OF_MEMORY_);
                 AnsiItem ai{ e.scope, e.type, e.display_type, e.usage,
                              tt_u16_to_acp(e.local_name), tt_u16_to_acp(e.remote_name),
                              tt_u16_to_acp(e.comment), tt_u16_to_acp(e.provider) };
@@ -1274,6 +1328,7 @@ static WINAPI DWORD tt_WNetEnumResourceA(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
                     break;
                 }
                 used_bytes = next_bytes;
+                if (!tt::try_vec_grow(packed, packed.size() + 1u)) return wnet_ret(WN_OUT_OF_MEMORY_);
                 packed.push_back(std::move(ai));
             }
             if (early_err == WN_NO_ERROR_) {
@@ -1817,11 +1872,12 @@ static DWORD conn_perf_core(const std::u16string &loc, const std::u16string &rem
     if (info->cbStructure < sizeof(NETCONNECTINFOSTRUCT_)) return wnet_ret(WN_BAD_VALUE_);
     if (loc.empty() && rem.empty()) return wnet_ret(WN_BAD_NETNAME_);
 
+    std::u16string uloc = loc.empty() ? std::u16string{} : upper_u16(loc);
     bool connected = false;
     {
         auto &st = mpr_state();
         tt::ScopedLock lk(st.mu);
-        if (!loc.empty() && st.find_by_local_locked(upper_u16(loc))) connected = true;
+        if (!uloc.empty() && st.find_by_local_locked(uloc)) connected = true;
         else if (!rem.empty() && st.find_conn_locked(rem)) connected = true;
     }
     if (!connected) {
@@ -2049,7 +2105,12 @@ static WINAPI DWORD tt_NPSNotifyRegisterA(DWORD notifyType, void *pfNotifyCallBa
     if (notifyType > 3) return wnet_ret(WN_BAD_VALUE_);
     auto &st = mpr_state();
     tt::ScopedLock lk(st.mu);
-    st.nps_notifies[pfNotifyCallBack] = notifyType;
+    auto it = st.nps_notifies.find(pfNotifyCallBack);
+    if (it != st.nps_notifies.end()) it->second = notifyType;
+    else {
+        if (!try_hash_insert_probe(st.nps_notifies)) return wnet_ret(WN_OUT_OF_MEMORY_);
+        st.nps_notifies.emplace(pfNotifyCallBack, notifyType);
+    }
     return WN_NO_ERROR_;
 }
 
@@ -2082,11 +2143,12 @@ static WINAPI DWORD tt_PwdGetPasswordStatusW(LPCWSTR lpProvider, DWORD dwIndex, 
     if (!status || !tt_mem_writable(status, sizeof(*status))) return wnet_ret(WN_BAD_POINTER_);
     std::u16string prov;
     if (!read_guest_wstr(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    std::string key = pwd_status_key(prov, dwIndex);
     DWORD val = 0;
     {
         auto &st = mpr_state();
         tt::ScopedLock lk(st.mu);
-        auto it = st.pwd_status.find(pwd_status_key(prov, dwIndex));
+        auto it = st.pwd_status.find(key);
         val = (it != st.pwd_status.end()) ? it->second : 0u;
     }
     return tt_poke(status, val) ? WN_NO_ERROR_ : wnet_ret(WN_BAD_POINTER_);
@@ -2097,11 +2159,12 @@ static WINAPI DWORD tt_PwdGetPasswordStatusA(LPCSTR lpProvider, DWORD dwIndex, L
     if (!status || !tt_mem_writable(status, sizeof(*status))) return wnet_ret(WN_BAD_POINTER_);
     std::u16string prov;
     if (!read_guest_astr_as_u16(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    std::string key = pwd_status_key(prov, dwIndex);
     DWORD val = 0;
     {
         auto &st = mpr_state();
         tt::ScopedLock lk(st.mu);
-        auto it = st.pwd_status.find(pwd_status_key(prov, dwIndex));
+        auto it = st.pwd_status.find(key);
         val = (it != st.pwd_status.end()) ? it->second : 0u;
     }
     return tt_poke(status, val) ? WN_NO_ERROR_ : wnet_ret(WN_BAD_POINTER_);
@@ -2111,9 +2174,15 @@ static WINAPI DWORD tt_PwdSetPasswordStatusW(LPCWSTR lpProvider, DWORD dwIndex, 
 {
     std::u16string prov;
     if (!read_guest_wstr(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    std::string key = pwd_status_key(prov, dwIndex);
     auto &st = mpr_state();
     tt::ScopedLock lk(st.mu);
-    st.pwd_status[pwd_status_key(prov, dwIndex)] = status;
+    auto it = st.pwd_status.find(key);
+    if (it != st.pwd_status.end()) it->second = status;
+    else {
+        if (!try_hash_insert_probe(st.pwd_status)) return wnet_ret(WN_OUT_OF_MEMORY_);
+        st.pwd_status.emplace(std::move(key), status);
+    }
     return WN_NO_ERROR_;
 }
 
@@ -2121,9 +2190,15 @@ static WINAPI DWORD tt_PwdSetPasswordStatusA(LPCSTR lpProvider, DWORD dwIndex, D
 {
     std::u16string prov;
     if (!read_guest_astr_as_u16(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    std::string key = pwd_status_key(prov, dwIndex);
     auto &st = mpr_state();
     tt::ScopedLock lk(st.mu);
-    st.pwd_status[pwd_status_key(prov, dwIndex)] = status;
+    auto it = st.pwd_status.find(key);
+    if (it != st.pwd_status.end()) it->second = status;
+    else {
+        if (!try_hash_insert_probe(st.pwd_status)) return wnet_ret(WN_OUT_OF_MEMORY_);
+        st.pwd_status.emplace(std::move(key), status);
+    }
     return WN_NO_ERROR_;
 }
 
@@ -2170,9 +2245,17 @@ static WINAPI DWORD tt_WNetCachePassword(LPSTR pbResource, WORD cbResource, LPST
     auto &st = mpr_state();
     tt::ScopedLock lk(st.mu);
     auto it = st.pw_cache.find(key);
-    if (it != st.pw_cache.end() && !it->second.empty())
-        explicit_bzero(it->second.data(), it->second.size());
-    st.pw_cache[std::move(key)] = std::move(val);
+    if (it != st.pw_cache.end()) {
+        if (!it->second.empty()) explicit_bzero(it->second.data(), it->second.size());
+        it->second = std::move(val);
+    } else {
+        if (!try_hash_insert_probe(st.pw_cache)) {
+            lk.unlock();
+            if (!val.empty()) explicit_bzero(val.data(), val.size());
+            return wnet_ret(WN_OUT_OF_MEMORY_);
+        }
+        st.pw_cache.emplace(std::move(key), std::move(val));
+    }
     return WN_NO_ERROR_;
 }
 
@@ -2262,7 +2345,8 @@ static WINAPI DWORD tt_WNetGetCachedPassword(LPSTR pbResource, WORD cbResource, 
         tt::ScopedLock lk(st.mu);
         auto it = st.pw_cache.find(key);
         if (it != st.pw_cache.end()) {
-            val = it->second;
+            if (!tt::try_vec_grow(val, it->second.size())) return wnet_ret(WN_OUT_OF_MEMORY_);
+            val.assign(it->second.begin(), it->second.end());
             found = true;
         }
     }
@@ -2325,6 +2409,7 @@ static WINAPI UINT tt_WNetEnumCachedPasswords(LPSTR pbPrefix, WORD cbPrefix, BYT
     };
     EnumPwState *state = new (std::nothrow) EnumPwState();
     if (!state) return wnet_ret(WN_OUT_OF_MEMORY_);
+    bool snap_oom = false;
     {
         std::string prefix;
         if (cbPrefix > 0) prefix.assign(pbPrefix, cbPrefix);
@@ -2334,12 +2419,23 @@ static WINAPI UINT tt_WNetEnumCachedPasswords(LPSTR pbPrefix, WORD cbPrefix, BYT
             if (kv.first.size() < 2 || kv.first[1] != ':') continue;
             BYTE etype = (BYTE)kv.first[0];
             if (nType != 0xFFu && etype != nType) continue;
-            std::string res = kv.first.substr(2);
-            if (cbPrefix > 0 && (res.size() < cbPrefix || memcmp(res.data(), prefix.data(), cbPrefix) != 0))
+            size_t rlen = kv.first.size() - 2u;
+            if (cbPrefix > 0 && (rlen < cbPrefix || memcmp(kv.first.data() + 2, prefix.data(), cbPrefix) != 0))
                 continue;
-            state->snap.push_back(SnapEntry{ std::move(res), kv.second, etype });
+            std::string res;
+            std::vector<uint8_t> pw;
+            if (!tt::try_str_reserve(res, rlen) ||
+                !tt::try_vec_grow(pw, kv.second.size()) ||
+                !tt::try_vec_grow(state->snap, state->snap.size() + 1u)) {
+                snap_oom = true;
+                break;
+            }
+            res.assign(kv.first, 2, rlen);
+            pw.assign(kv.second.begin(), kv.second.end());
+            state->snap.push_back(SnapEntry{ std::move(res), std::move(pw), etype });
         }
     }
+    if (snap_oom) { delete state; return wnet_ret(WN_OUT_OF_MEMORY_); }
 
     tt::UnwindUndo undo(state, [](void *p) { delete static_cast<EnumPwState *>(p); }, false);
     BYTE idx = 0;

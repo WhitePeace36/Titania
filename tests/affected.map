@@ -23387,3 +23387,21 @@ src/msasn1.cpp                        ^test_h48_p1_av05_06_uni6_1440\b
 src/msvfw32.cpp                       ^test_h48_p1_av05_06_uni6_1440\b
 src/kernel32_ext.cpp                  ^test_h48_p1_av05_06_uni6_1440\b
 tests/test_h48_p1_av05_06_uni6_1440.c ^test_h48_p1_av05_06_uni6_1440\b
+
+# test_h48_p1_av08_stl_w1_1440: Bug Hunt 48 P1 H48-AV-08/09 locked STL OOM guards, H48-PRF-08 visible_children SBO, H48-PRF-09 ws2_32_ext merged poll + cached IsWindow
+src/msi_patch.cpp                     ^test_h48_p1_av08_stl_w1_1440\b
+src/mpr.cpp                           ^test_h48_p1_av08_stl_w1_1440\b
+src/ui_satellites.cpp                 ^test_h48_p1_av08_stl_w1_1440\b
+src/trayicon.cpp                      ^test_h48_p1_av08_stl_w1_1440\b
+src/crypt_msg.cpp                     ^test_h48_p1_av08_stl_w1_1440\b
+src/avrt.cpp                          ^test_h48_p1_av08_stl_w1_1440\b
+src/t2embed.cpp                       ^test_h48_p1_av08_stl_w1_1440\b
+src/propsheet.cpp                     ^test_h48_p1_av08_stl_w1_1440\b
+src/profile.cpp                       ^test_h48_p1_av08_stl_w1_1440\b
+src/power_events.cpp                  ^test_h48_p1_av08_stl_w1_1440\b
+src/misc.cpp                          ^test_h48_p1_av08_stl_w1_1440\b
+src/mapi32.cpp                        ^test_h48_p1_av08_stl_w1_1440\b
+src/p2_inst_ext.cpp                   ^test_h48_p1_av08_stl_w1_1440\b
+src/user32_window.cpp                 ^test_h48_p1_av08_stl_w1_1440\b
+src/ws2_32_ext.cpp                    ^test_h48_p1_av08_stl_w1_1440\b
+tests/test_h48_p1_av08_stl_w1_1440.c  ^test_h48_p1_av08_stl_w1_1440\b

@@ -294,7 +294,10 @@ static WINAPI LONG tt_TTEnableEmbeddingForFacename(LPCSTR facename, BOOL enable)
     std::string key = ascii_lower(face_snap.c_str());
     tt::ScopedLock g(t2_mu);
     if (enable) t2_disabled_faces.erase(key);
-    else t2_disabled_faces.insert(key);
+    else if (!t2_disabled_faces.count(key)) {
+        if (!tt::try_alloc_probe(sizeof(std::string) + 64u)) return T2_E_NOFREEMEMORY;
+        t2_disabled_faces.insert(std::move(key));
+    }
     return T2_E_NONE;
 }
 
@@ -448,7 +451,18 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
         rollback_ef();
         return 0x0013;
     }
-    { tt::ScopedLock g(t2_mu); t2_fonts.insert(ef); }
+    bool tracked = false;
+    {
+        tt::ScopedLock g(t2_mu);
+        if (tt::try_alloc_probe(sizeof(embedded_font *) + 64u)) {
+            t2_fonts.insert(ef);
+            tracked = true;
+        }
+    }
+    if (!tracked) {
+        rollback_ef();
+        return T2_E_NOFREEMEMORY;
+    }
     if (!tt_poke(phFontReference, (HANDLE)ef)) {
         { tt::ScopedLock g(t2_mu); t2_fonts.erase(ef); }
         rollback_ef();
@@ -719,6 +733,9 @@ static WINAPI LONG tt_TTGetNewFontName(HANDLE *phFontReference, LPWSTR wzWinFami
         tt::ScopedLock g(t2_mu);
         auto it = t2_fonts.find((embedded_font *)href);
         if (it == t2_fonts.end()) return T2_E_FONTREFERENCEINVALID;
+        if (!tt::try_str_reserve(wname, (*it)->win_family.size()) ||
+            !tt::try_str_reserve(mname, (*it)->mac_family.size()))
+            return T2_E_NOFREEMEMORY;
         wname = (*it)->win_family;
         mname = (*it)->mac_family;
     }

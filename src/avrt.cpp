@@ -21,6 +21,7 @@
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
 #include "util/random.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
 #include "mmcss.h"
@@ -179,12 +180,27 @@ HANDLE set_characteristics(const WCHAR *name, const Task &t, DWORD *index)
     uintptr_t h;
     {
         tt::ScopedLock sl(mm_lock);
-        DWORD &last = task_indexes[e->key];
-        if (idx > last) { delete e; tt_set_last_error(ERR_INVALID_TASK_INDEX); return nullptr; }
-        if (fresh) idx = ++last;
+        auto tit = task_indexes.find(e->key);
+        DWORD cur_last = (tit != task_indexes.end()) ? tit->second : 0;
+        if (idx > cur_last) { sl.unlock(); delete e; tt_set_last_error(ERR_INVALID_TASK_INDEX); return nullptr; }
+        size_t need = sizeof(decltype(handles)::value_type) + 64u;
+        if (tit == task_indexes.end()) {
+            size_t kbytes = 0;
+            if (__builtin_mul_overflow(e->key.size() + 1u, sizeof(char16_t), &kbytes) ||
+                __builtin_add_overflow(need, sizeof(decltype(task_indexes)::value_type) + 64u, &need) ||
+                __builtin_add_overflow(need, kbytes, &need)) {
+                sl.unlock();
+                delete e;
+                tt_set_last_error(ERR_OUTOFMEMORY);
+                return nullptr;
+            }
+        }
+        if (!tt::try_alloc_probe(need)) { sl.unlock(); delete e; tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
+        if (tit == task_indexes.end()) tit = task_indexes.emplace(e->key, 0).first;
+        if (fresh) idx = ++tit->second;
         h = next_handle;
         next_handle += 4;
-        handles[h] = e;
+        handles.emplace(h, e);
     }
     if (fresh) *index = idx;
     return (HANDLE)h;
@@ -583,10 +599,18 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
         OrderCtx *c = new (std::nothrow) OrderCtx{ g, 1, (DWORD)gettid_() };
         if (!c) { delete g; tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
         c->since = g->start;
+        if (!tt::try_vec_grow(g->members, g->members.size() + 1u) ||
+            !tt::try_vec_grow(to_groups, to_groups.size() + 1u) ||
+            !tt::try_alloc_probe(sizeof(decltype(to_handles)::value_type) + 64u)) {
+            l.unlock();
+            delete c; delete g;
+            tt_set_last_error(ERR_OUTOFMEMORY);
+            return FALSE;
+        }
         g->members.push_back(c);
         to_groups.push_back(g);
         h = to_new_handle();
-        to_handles[h] = c;
+        to_handles.emplace(h, c);
     }
     *id = g_id;
     *ctx = (HANDLE)h;
@@ -649,10 +673,17 @@ static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL b
         if (!c) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         c->joined = g->phase <= c->role ? g->k : g->k + 1;   /* its phase of this cycle has not passed yet: from this one */
         c->since = mono_ns();
+        if (!tt::try_vec_grow(g->members, g->members.size() + 1u) ||
+            !tt::try_alloc_probe(sizeof(decltype(to_handles)::value_type) + 64u)) {
+            l.unlock();
+            delete c;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         g->members.push_back(c);
         g->refs++;
         h = to_new_handle();
-        to_handles[h] = c;
+        to_handles.emplace(h, c);
     }
     *ctx = (HANDLE)h;
     return TRUE;

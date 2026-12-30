@@ -875,12 +875,22 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
             TT_TRACE("WSAEventSelect(%p fd %d, mask %#x) state %d rd_eof %d armed %#x\n", (void *)h, r.fd, (unsigned)mask, s->state, (int)s->rd_eof, s->armed);
     }
     s->nonblock = true;   /* WSAEventSelect makes the socket non-blocking, also after cancelling */
-    if (e && (mask & WS_FD_READ) && !(s->recorded & WS_FD_READ) && (s->enabled & WS_FD_READ)) {
-        LONG fire = 0;
-        if (s->type == SOCK_STREAM) {
-            if (s->state == ST_CONNECTED) {
-                pollfd pf = { r.fd, (short)(POLLIN | POLLRDHUP | POLLHUP | POLLERR), 0 };
-                if (tt_poll_eintr(&pf, 1, 0) > 0 && !(pf.revents & POLLERR)) {
+    if (e) {
+        const bool want_rd = (mask & WS_FD_READ) && !(s->recorded & WS_FD_READ) && (s->enabled & WS_FD_READ);
+        const bool want_rd_stream = want_rd && s->type == SOCK_STREAM && s->state == ST_CONNECTED;
+        const bool want_rd_dgram  = want_rd && s->type != SOCK_STREAM && s->state != ST_LISTENING && s->state != ST_CONNECTING;
+        const bool want_wr = !s->dead && (mask & WS_FD_WRITE) && !(s->recorded & WS_FD_WRITE) && (s->enabled & WS_FD_WRITE) &&
+            (s->state == ST_CONNECTED ||
+             (s->type != SOCK_STREAM && s->state != ST_LISTENING && s->state != ST_CONNECTING && __atomic_load_n(&s->bound_fd, __ATOMIC_ACQUIRE) >= 0));
+        short pev = 0;
+        if (want_rd_stream) pev |= (short)(POLLIN | POLLRDHUP | POLLHUP | POLLERR);
+        else if (want_rd_dgram) pev |= POLLIN;
+        if (want_wr) pev |= POLLOUT;
+        if (pev) {
+            pollfd pf = { r.fd, pev, 0 };
+            if (tt_poll_eintr(&pf, 1, 0) > 0) {
+                LONG fire = 0;
+                if (want_rd_stream && (pf.revents & (POLLIN | POLLRDHUP | POLLHUP)) && !(pf.revents & POLLERR)) {
                     char c;
                     ssize_t k;
                     do { k = recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT); } while (k < 0 && errno == EINTR);
@@ -897,24 +907,15 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
                         note_stream_rst(s, pe);
                         if (!s->peek_err) s->peek_err = pe;
                     }
+                } else if (want_rd_dgram && (pf.revents & POLLIN)) {
+                    fire |= WS_FD_READ;
+                    s->errs[0] = 0;
                 }
-            }
-        } else if (s->state != ST_LISTENING && s->state != ST_CONNECTING) {
-            pollfd pf = { r.fd, POLLIN, 0 };
-            if (tt_poll_eintr(&pf, 1, 0) > 0 && (pf.revents & POLLIN)) {
-                fire |= WS_FD_READ;
-                s->errs[0] = 0;
-            }
-        }
-        if (fire) post_events(s, fire);
-    }
-    if (e && !s->dead && (mask & WS_FD_WRITE) && !(s->recorded & WS_FD_WRITE) && (s->enabled & WS_FD_WRITE)) {
-        if (s->state == ST_CONNECTED ||
-            (s->type != SOCK_STREAM && s->state != ST_LISTENING && s->state != ST_CONNECTING && __atomic_load_n(&s->bound_fd, __ATOMIC_ACQUIRE) >= 0)) {
-            pollfd pf = { r.fd, POLLOUT, 0 };
-            if (tt_poll_eintr(&pf, 1, 0) > 0 && (pf.revents & POLLOUT) && !(pf.revents & POLLERR)) {
-                s->errs[1] = 0;
-                post_events(s, WS_FD_WRITE);
+                if (want_wr && !s->dead && (pf.revents & POLLOUT) && !(pf.revents & POLLERR)) {
+                    s->errs[1] = 0;
+                    fire |= WS_FD_WRITE;
+                }
+                if (fire) post_events(s, fire);
             }
         }
     }
@@ -933,7 +934,10 @@ static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
 {
     tt::KeepErrno keep_errno;
     sref r; if (!r.get(h)) return SOCKET_ERROR;
-    if (mask && !((BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow"))(hwnd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (mask) {
+        auto is_win = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
+        if (!is_win || !is_win(hwnd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    }
     tt_sock *s = r.s;
     pthread_mutex_lock(&s->m);
     tt_object *old = ev_bind_set_locked(s, nullptr);   /* cancels WSAEventSelect */

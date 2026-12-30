@@ -1312,14 +1312,37 @@ bool tt_user32::ancestor_needs_paint(const tt_window *w)
     }
     return false;
 }
+struct SmallWinList {
+    tt_window *buf[32];
+    int n = 0;
+    std::vector<tt_window *> extra;
+    void push(tt_window *c) noexcept {
+        if (n < 32) buf[n++] = c;
+        else if (tt::try_vec_grow(extra, extra.size() + 1u)) extra.push_back(c);
+    }
+    template <typename Fn> void each(Fn &&fn) const {
+        for (int i = 0; i < n; i++) fn(buf[i]);
+        for (tt_window *c : extra) fn(c);
+    }
+};
+static void collect_visible_children(tt_window *w, SmallWinList &out)
+{
+    if (!w || !w->first_child) return;
+    pthread_mutex_lock(&win_lock);
+    for (tt_window *c = w->first_child; c; c = c->next_sib)
+        if (!c->destroyed && c->visible && tt_is_child(c) && c->parent == w->hwnd) out.push(c);
+    pthread_mutex_unlock(&win_lock);
+}
 /* w has painted: windows of other threads below it, whose WM_PAINT waited for that (peek), may go on */
 __attribute__((noinline, cold)) void tt_user32::wake_painters(tt_window *w, const tt_thread *painted, int depth)
 {
     if (depth > 64) return;
-    for (tt_window *c : visible_children(w)) {
+    SmallWinList kids;
+    collect_visible_children(w, kids);
+    kids.each([&](tt_window *c) {
         if (c->thread != painted && __atomic_load_n(&c->needs_paint, __ATOMIC_ACQUIRE)) upd_changed(c);   /* (its hint may be used up) */
         wake_painters(c, painted, depth + 1);
-    }
+    });
 }
 /* needs_paint follows the region; the queue's hint makes peek() look for WM_PAINT */
 void tt_user32::upd_changed(tt_window *w)
@@ -1366,7 +1389,8 @@ static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
             RECT krc = tt_rect_load(&k->rect);
             if (krc.right <= krc.left || krc.bottom <= krc.top) continue;
             if (krc.right <= ext->x1 || krc.left >= ext->x2 || krc.bottom <= ext->y1 || krc.top >= ext->y2) continue;
-            if (nh < 16) hits[nh++] = krc; else extra.push_back(krc);
+            if (nh < 16) hits[nh++] = krc;
+            else if (tt::try_vec_grow(extra, extra.size() + 1u)) extra.push_back(krc);
         }
         pthread_mutex_unlock(&win_lock);
         auto sub_one = [&](const RECT &krc) {
@@ -1454,9 +1478,12 @@ static void upd_sub(tt_window *w, const pixman_region32_t *r)
 std::vector<tt_window *> tt_user32::visible_children(tt_window *w)
 {
     std::vector<tt_window *> kids;
+    if (!w || !w->first_child) return kids;
     pthread_mutex_lock(&win_lock);
     for (tt_window *c = w->first_child; c; c = c->next_sib)
-        if (!c->destroyed && c->visible && tt_is_child(c) && c->parent == w->hwnd) kids.push_back(c);
+        if (!c->destroyed && c->visible && tt_is_child(c) && c->parent == w->hwnd) {
+            if (tt::try_vec_grow(kids, kids.size() + 1u)) kids.push_back(c);
+        }
     pthread_mutex_unlock(&win_lock);
     return kids;
 }
@@ -1516,7 +1543,8 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
                 RECT crc = tt_rect_load(&c->rect);
                 if (crc.right <= crc.left || crc.bottom <= crc.top) continue;
                 if (crc.right <= ext->x1 || crc.left >= ext->x2 || crc.bottom <= ext->y1 || crc.top >= ext->y2) continue;
-                if (nh < 16) hits[nh++] = c; else extra.push_back(c);
+                if (nh < 16) hits[nh++] = c;
+                else if (tt::try_vec_grow(extra, extra.size() + 1u)) extra.push_back(c);
             }
             pthread_mutex_unlock(&win_lock);
             auto do_child = [&](tt_window *c) {
@@ -1541,10 +1569,12 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
         }
         if (!rgn) pixman_region32_fini(&cl);
     } else if (children && (f & (RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_))) {
-        for (tt_window *c : visible_children(w)) {
-            if ((f & RDW_INTERNALPAINT_) && tt_window_is_unredirected_layered(c)) continue;
+        SmallWinList kids;
+        collect_visible_children(w, kids);
+        kids.each([&](tt_window *c) {
+            if ((f & RDW_INTERNALPAINT_) && tt_window_is_unredirected_layered(c)) return;
             redraw_rgn(c, nullptr, f, depth + 1);
-        }
+        });
     }
     if (rgn) pixman_region32_fini(&win);
 }
@@ -1613,7 +1643,9 @@ static void clip_update_locked(tt_window *w, int depth = 0)
         }
         upd_changed(w);
     }
-    for (tt_window *c : visible_children(w)) clip_update_locked(c, depth + 1);
+    SmallWinList kids;
+    collect_visible_children(w, kids);
+    kids.each([&](tt_window *c) { clip_update_locked(c, depth + 1); });
 }
 void tt_user32::clip_update_tree(tt_window *w)
 {
@@ -1688,8 +1720,10 @@ void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect, 
             upd_add(p, &pu, w->erase_pending);
             pixman_region32_fini(&pu);
         }
-        for (tt_window *c : visible_children(w)) {
-            if (tt_window_is_unredirected_layered(c)) continue;
+        SmallWinList kids;
+        collect_visible_children(w, kids);
+        kids.each([&](tt_window *c) {
+            if (tt_window_is_unredirected_layered(c)) return;
             RECT crc = tt_rect_load(&c->rect), ccl = tt_rect_load(&c->client);
             pixman_region32_t cu;
             pixman_region32_init(&cu);
@@ -1697,7 +1731,7 @@ void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect, 
             pixman_region32_translate(&cu, -(crc.left + ccl.left), -(crc.top + ccl.top));
             upd_add(c, &cu, w->erase_pending);
             pixman_region32_fini(&cu);
-        }
+        });
     }
     pthread_mutex_unlock(&upd_lock);
     if (p->thread) tt_thread_wake(p->thread);
@@ -1858,10 +1892,26 @@ static void sub_rect(pixman_region32_t *r, const RECT &x)
 /* without the visible children of `parent` (all of them, or those above `below`) */
 static void sub_windows(pixman_region32_t *r, tt_window *parent, const tt_window *below)
 {
-    for (tt_window *s : visible_children(parent)) {
-        if (s == below || (below && s->zorder >= below->zorder)) continue;
-        sub_rect(r, screen_window_rect(s));
+    if (!parent || !parent->first_child) return;
+    const pixman_box32_t *ext = pixman_region32_extents(r);
+    if (ext->x1 >= ext->x2 || ext->y1 >= ext->y2) return;
+    LONG pox = 0, poy = 0;
+    client_origin(parent, &pox, &poy);
+    RECT hits[32]; int nh = 0; std::vector<RECT> extra;
+    pthread_mutex_lock(&win_lock);
+    for (tt_window *s = parent->first_child; s; s = s->next_sib) {
+        if (s == below || (below && s->zorder >= below->zorder)) break;
+        if (s->destroyed || !s->visible || !tt_is_child(s) || s->parent != parent->hwnd) continue;
+        RECT sr = tt_rect_load(&s->rect);
+        if (sr.right <= sr.left || sr.bottom <= sr.top) continue;
+        RECT scr = { pox + sr.left, poy + sr.top, pox + sr.right, poy + sr.bottom };
+        if (scr.right <= ext->x1 || scr.left >= ext->x2 || scr.bottom <= ext->y1 || scr.top >= ext->y2) continue;
+        if (nh < 32) hits[nh++] = scr;
+        else if (tt::try_vec_grow(extra, extra.size() + 1u)) extra.push_back(scr);
     }
+    pthread_mutex_unlock(&win_lock);
+    for (int i = 0; i < nh && pixman_region32_not_empty(r); i++) sub_rect(r, hits[i]);
+    for (const RECT &scr : extra) { if (!pixman_region32_not_empty(r)) break; sub_rect(r, scr); }
 }
 /* What a window DC may draw on, in its toplevel's surface pixels: the window (or its client area),
  * inside every ancestor's client area, without the siblings above it (DCX_CLIPSIBLINGS, then each
@@ -1906,7 +1956,7 @@ void tt_user32::overlay_uncover(tt_window *ov)
             else if ((tt_is_child(r)) && r->parent) r = tt_window_get(r->parent);
             else { r = NULL; break; }
         }
-        if (r == o) todo.v->push_back(c->hwnd);
+        if (r == o && tt::try_vec_grow(*todo.v, todo.v->size() + 1u)) todo.v->push_back(c->hwnd);
     }
     pthread_mutex_unlock(&win_lock);
     for (HWND h : *todo.v) tt_window_redraw_frame(h);
@@ -2443,8 +2493,11 @@ static void apply_create_minmax(tt_window *w, int cmd)
     if (to_min) {
         w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE;
         tt_wl_set_minimized(w->wl);
-        for (tt_window *c : visible_children(w))
+        SmallWinList kids;
+        collect_visible_children(w, kids);
+        kids.each([](tt_window *c) {
             redraw_locked(c, nullptr, RDW_VALIDATE_ | RDW_NOFRAME_ | RDW_NOERASE_ | RDW_ALLCHILDREN_);
+        });
     } else {
         w->style = (w->style | WS_MAXIMIZE) & ~WS_MINIMIZE;
         if (rect_covers_monitor(w, &target)) defer_max = true;
@@ -2739,8 +2792,11 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE;
         tt_wl_set_minimized(w->wl);
         if (!was_min) {
-            for (tt_window *c : visible_children(w))
+            SmallWinList kids;
+            collect_visible_children(w, kids);
+            kids.each([](tt_window *c) {
                 redraw_locked(c, nullptr, RDW_VALIDATE_ | RDW_NOFRAME_ | RDW_NOERASE_ | RDW_ALLCHILDREN_);
+            });
         }
     } else if (new_max) {
         w->style = (w->style | WS_MAXIMIZE) & ~WS_MINIMIZE;

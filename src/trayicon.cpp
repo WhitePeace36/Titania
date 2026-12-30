@@ -710,12 +710,30 @@ bool start_thread()
     pthread_mutex_unlock(&q_lock);
     return up;
 }
-void queue(Job *j)
+static bool try_jobs_deque_probe(const std::deque<Job *> &q) noexcept
+{
+    const size_t elem = sizeof(Job *);
+    const size_t chunk = elem >= 512u ? elem : 512u;
+    const size_t per_chunk = elem >= 512u ? 1u : (512u / elem);
+    const size_t chunks = q.size() / per_chunk + 2u;
+    size_t map_slots = 0, map_b = 0, need = 0;
+    return !__builtin_mul_overflow(chunks, (size_t)4u, &map_slots) &&
+           !__builtin_add_overflow(map_slots, (size_t)2u, &map_slots) &&
+           !__builtin_mul_overflow(map_slots, sizeof(void *), &map_b) &&
+           !__builtin_add_overflow(chunk, map_b, &need) &&
+           tt::try_alloc_probe(need);
+}
+bool queue(Job *j)
 {
     pthread_mutex_lock(&q_lock);
+    if (!try_jobs_deque_probe(jobs)) {
+        pthread_mutex_unlock(&q_lock);
+        return false;
+    }
     jobs.push_back(j);
     pthread_mutex_unlock(&q_lock);
     wake_thread();
+    return true;
 }
 
 /* the icon's pixels: ARGB32 in network byte order (the tray), RGBA (notification images) */
@@ -765,7 +783,17 @@ void init_names()
     typedef UINT (WINAPI *rwm_t)(const WCHAR *);
     rwm_t rwm = (rwm_t)tt_builtin_lookup("user32", "RegisterWindowMessageW");
     if (rwm) taskbar_created = rwm((const WCHAR *)u"TaskbarCreated");
-    app_id = n.empty() ? "titania" : u8(n);
+    if (!n.empty()) {
+        size_t max_u8 = 0;
+        if (!__builtin_mul_overflow(n.size(), (size_t)3u, &max_u8) &&
+            !__builtin_add_overflow(max_u8, (size_t)1u, &max_u8) &&
+            tt::try_alloc_probe(max_u8)) {
+            std::string tmp = u8(n);
+            if (!tmp.empty() && tt::try_str_reserve(app_id, tmp.size()))
+                app_id = std::move(tmp);
+        }
+    }
+    if (app_id.empty()) app_id = "titania";
 }
 BOOL notify(DWORD msg, Req &q)
 {
@@ -794,30 +822,48 @@ BOOL notify(DWORD msg, Req &q)
     }
     size_t at = reg.size();
     for (size_t i = 0; i < reg.size(); i++) if (same_key(reg[i], g, q.guid, q.hwnd, q.id)) { at = i; break; }
-    bool found = at < reg.size(), go = false, wake = false;
+    bool found = at < reg.size(), go = false, wake = false, oom = false;
     BOOL ok = FALSE;
+    /* queue() runs under reg_lock so two threads' calls on one icon reach the bus in answer order */
     switch (msg) {
     case NIM_ADD_:
         if (found) break;   /* there already */
         if (watcher_state <= 0) {   /* no notification area: told when one appears */
             bool seen = false; for (HWND h : taskbar_waiters) seen |= h == q.hwnd;
-            if (q.hwnd && !seen) taskbar_waiters.push_back(q.hwnd);
+            if (q.hwnd && !seen && tt::try_vec_grow(taskbar_waiters, taskbar_waiters.size() + 1u))
+                taskbar_waiters.push_back(q.hwnd);
             wake = true;
             break;
         }
+        if (!tt::try_vec_grow(reg, reg.size() + 1u) || !queue(j)) { oom = true; break; }
         reg.push_back({ q.hwnd, q.id, g, q.guid });
         ok = go = true;
         break;
-    case NIM_MODIFY_: ok = go = found; break;
-    case NIM_DELETE_: if (found) { reg.erase(reg.begin() + (long)at); ok = go = true; } break;
+    case NIM_MODIFY_:
+        if (found) {
+            if (!queue(j)) { oom = true; break; }
+            ok = go = true;
+        }
+        break;
+    case NIM_DELETE_:
+        if (found) {
+            if (!queue(j)) { oom = true; break; }
+            reg.erase(reg.begin() + (long)at);
+            ok = go = true;
+        }
+        break;
     case NIM_SETFOCUS_: ok = found; break;   /* (the area has no keyboard focus to give) */
-    case NIM_SETVERSION_: ok = go = found && q.level >= 2; break;
+    case NIM_SETVERSION_:
+        if (found && q.level >= 2) {
+            if (!queue(j)) { oom = true; break; }
+            ok = go = true;
+        }
+        break;
     }
-    if (go) queue(j);   /* (under reg_lock: two threads' calls on one icon reach the bus in the order answered) */
-    else if (wake) wake_thread();
+    if (!go && wake) wake_thread();
     pthread_mutex_unlock(&reg_lock);
     if (!go) delete j;
-    tt_set_last_error(ok ? 0 : (DWORD)E_FAIL);
+    tt_set_last_error(ok ? 0 : (oom ? ERROR_NOT_ENOUGH_MEMORY : (DWORD)E_FAIL));
     return ok;
 }
 }

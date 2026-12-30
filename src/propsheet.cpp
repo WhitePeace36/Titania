@@ -27,6 +27,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -116,6 +117,17 @@ struct page {
 };
 pthread_mutex_t g_pages_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<void *, std::shared_ptr<page>> g_pages;
+
+template <typename M>
+static inline bool try_hash_insert_probe(const M &m) noexcept
+{
+    size_t bc = m.bucket_count();
+    size_t nb = (m.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
+    size_t rehash_b = 0, need = 0;
+    return !__builtin_mul_overflow(nb, 3u * sizeof(void *), &rehash_b) &&
+           !__builtin_add_overflow(rehash_b, sizeof(typename M::value_type) + 64u, &need) &&
+           tt::try_alloc_probe(need);
+}
 
 std::shared_ptr<page> page_of(void *h)
 {
@@ -370,9 +382,18 @@ std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
     if ((p->dwFlags & PSP_USECALLBACK) && p->pfnCallback && !tt_code_callable(p->pfnCallback)) return nullptr;
     if ((p->dwFlags & PSP_USEREFPARENT) && sz >= offsetof(PROPSHEETPAGE_, pcRefParent) + sizeof(p->pcRefParent) && p->pcRefParent && tt_mem_writable(p->pcRefParent, sizeof(*p->pcRefParent))) (*p->pcRefParent)++;
     if ((p->dwFlags & PSP_USECALLBACK) && sz > PSP_V1_SIZE_ && p->pfnCallback) call_page_cb(p->pfnCallback, nullptr, PSPCB_ADDREF, p);
+    bool tracked = false;
     {
         tt::ScopedLock l(g_pages_lock);
-        g_pages.emplace(pg, *pg_b.p);
+        if (try_hash_insert_probe(g_pages)) {
+            g_pages.emplace(pg, *pg_b.p);
+            tracked = true;
+        }
+    }
+    if (!tracked) {
+        if ((p->dwFlags & PSP_USECALLBACK) && sz > PSP_V1_SIZE_ && p->pfnCallback) call_page_cb(p->pfnCallback, nullptr, PSPCB_RELEASE, p);
+        if ((p->dwFlags & PSP_USEREFPARENT) && sz >= offsetof(PROPSHEETPAGE_, pcRefParent) + sizeof(p->pcRefParent) && p->pcRefParent && tt_mem_writable(p->pcRefParent, sizeof(*p->pcRefParent))) (*p->pcRefParent)--;
+        return nullptr;
     }
     return std::move(*pg_b.p);
 }
@@ -1480,9 +1501,22 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     tt::UnwindUndo u_owner((void *)owner, undo_enable_owner);
     if (owner) enable(owner, false);
     UI("user32", CreateDialogIndirectParamW, HWND (WINAPI *)(HINSTANCE, const void *, HWND, DLGPROC_, LPARAM));
+    bool pend_ok = false;
     {
         tt::ScopedLock l(g_pending_sheets_lock);
-        g_pending_sheets.insert(s);
+        if (try_hash_insert_probe(g_pending_sheets)) {
+            g_pending_sheets.insert(s);
+            pend_ok = true;
+        }
+    }
+    if (!pend_ok) {
+        u_owner.end();
+        if (owner) enable(owner, true);
+        u_tmpl.end();
+        if (tmpl_buf && heap && HeapFree_) HeapFree_(heap, 0, tmpl_buf);
+        u_sheet.end();
+        cleanup_dead_sheet(s);
+        return -1;
     }
     HWND h = CreateDialogIndirectParamW_(snap.hInstance, tmpl_ptr, s->parent, sheet_proc, (LPARAM)s);
     unpending_sheet(s);

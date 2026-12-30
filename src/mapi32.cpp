@@ -341,6 +341,17 @@ static constexpr uint32_t MAPI_ALLOC_MAGIC = 0x4D415049u; /* 'MAPI' */
 static pthread_mutex_t g_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> g_live_allocs;
 
+template <typename M>
+static inline bool mapi_hash_insert_probe(const M &m) noexcept
+{
+    size_t bc = m.bucket_count();
+    size_t nb = (m.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
+    size_t rehash_b = 0, need = 0;
+    return !__builtin_mul_overflow(nb, 3u * sizeof(void *), &rehash_b) &&
+           !__builtin_add_overflow(rehash_b, sizeof(typename M::value_type) + 64u, &need) &&
+           tt::try_alloc_probe(need);
+}
+
 static inline bool checked_mul_sz(size_t a, size_t b, size_t *out)
 {
     return !__builtin_mul_overflow(a, b, out);
@@ -373,9 +384,15 @@ static SCODE mapi_alloc_buffer(ULONG cbSize, LPVOID *lppBuffer)
     hdr->next = nullptr;
     hdr->is_root = 1;
     void *user = (void *)(hdr + 1);
-    pthread_mutex_lock(&g_alloc_mu);
-    g_live_allocs.insert(user);
-    pthread_mutex_unlock(&g_alloc_mu);
+    {
+        tt::ScopedLock lk(g_alloc_mu);
+        if (!mapi_hash_insert_probe(g_live_allocs)) {
+            lk.unlock();
+            tt_heap_free(hdr);
+            return MAPI_E_NOT_ENOUGH_MEMORY;
+        }
+        g_live_allocs.insert(user);
+    }
     if (!tt_poke_copy(lppBuffer, &user, sizeof user)) {
         mapi_free_buffer(user);
         return MAPI_E_INVALID_PARAMETER;
@@ -412,6 +429,11 @@ static SCODE mapi_alloc_more(ULONG cbSize, LPVOID lpObject, LPVOID *lppBuffer)
         pthread_mutex_unlock(&g_alloc_mu);
         tt_heap_free(hdr);
         return MAPI_E_INVALID_PARAMETER;
+    }
+    if (!mapi_hash_insert_probe(g_live_allocs)) {
+        pthread_mutex_unlock(&g_alloc_mu);
+        tt_heap_free(hdr);
+        return MAPI_E_NOT_ENOUGH_MEMORY;
     }
     MapiAllocHdr *parent = ((MapiAllocHdr *)lpObject) - 1;
     hdr->next = parent->next;
@@ -463,19 +485,22 @@ static ULONG mapi_free_buffer(LPVOID lpBuffer)
         pthread_mutex_unlock(&g_alloc_mu);
         return (ULONG)MAPI_E_INVALID_PARAMETER;
     }
-    std::vector<MapiAllocHdr *> to_free;
+    MapiAllocHdr *head = cur;
     while (cur && cur->magic == MAPI_ALLOC_MAGIC) {
         MapiAllocHdr *nxt = cur->next;
         cur->magic = 0;
-        cur->next = nullptr;
         cur->is_root = 0;
         g_live_allocs.erase((void *)(cur + 1));
-        to_free.push_back(cur);
+        if (nxt && nxt->magic != MAPI_ALLOC_MAGIC) cur->next = nullptr;
         cur = nxt;
     }
     pthread_mutex_unlock(&g_alloc_mu);
-    for (MapiAllocHdr *p : to_free)
+    for (MapiAllocHdr *p = head; p; ) {
+        MapiAllocHdr *nxt = p->next;
+        p->next = nullptr;
         tt_heap_free(p);
+        p = nxt;
+    }
     return S_OK;
 }
 
@@ -1464,7 +1489,10 @@ struct IPropDataImpl final : IPropData_ {
         tt::UnwindUndo undo(st, [](void *p) { delete static_cast<ListState *>(p); });
         auto finish = [&](HRESULT hr) -> HRESULT { undo.end(); delete st; return hr; };
         pthread_mutex_lock(&mu_);
-        st->tags.reserve(props_.size());
+        if (!tt::try_vec_grow(st->tags, props_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return finish(MAPI_E_NOT_ENOUGH_MEMORY);
+        }
         for (const auto &e : props_) st->tags.push_back(e.val->ulPropTag);
         pthread_mutex_unlock(&mu_);
         size_t arr_bytes = 0, total = 0;
@@ -1626,6 +1654,8 @@ struct IPropDataImpl final : IPropData_ {
             if (HRESULT rhr = read_tag_array(lpTags, del_tags); rhr != S_OK) return rhr;
 
             std::vector<SPropValue *> to_free;
+            if (!tt::try_vec_grow(probs, del_tags.size()) || !tt::try_vec_grow(to_free, del_tags.size()))
+                return MAPI_E_NOT_ENOUGH_MEMORY;
             pthread_mutex_lock(&mu_);
             if (obj_access_ == 1) { pthread_mutex_unlock(&mu_); return MAPI_E_NO_ACCESS; }
             for (size_t i = 0; i < del_tags.size(); i++) {
@@ -1814,8 +1844,10 @@ struct IPropDataImpl final : IPropData_ {
             return hr;
         };
         pthread_mutex_lock(&mu_);
-        st->tags.reserve(props_.size());
-        st->acc.reserve(props_.size());
+        if (!tt::try_vec_grow(st->tags, props_.size()) || !tt::try_vec_grow(st->acc, props_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return finish(MAPI_E_NOT_ENOUGH_MEMORY);
+        }
         for (const auto &e : props_) { st->tags.push_back(e.val->ulPropTag); st->acc.push_back(e.access); }
         pthread_mutex_unlock(&mu_);
 
@@ -1967,8 +1999,15 @@ struct MapiMemoryStream final : IStream_ {
         {
             tt::ScopedLock lk(mu_);
             if (!rtf_backing_ || !rtf_dirty_) return S_OK;
-            ctx = new (std::nothrow) RtfFlushCtx{ data_, rtf_backing_ };
+            ctx = new (std::nothrow) RtfFlushCtx();
             if (!ctx) return E_OUTOFMEMORY;
+            if (!tt::try_vec_grow(ctx->copy, data_.size())) {
+                lk.unlock();
+                delete ctx;
+                return E_OUTOFMEMORY;
+            }
+            ctx->copy.assign(data_.begin(), data_.end());
+            ctx->back = rtf_backing_;
             snap_gen = rtf_gen_;
         }
         HRESULT hr = flush_rtf_ctx(ctx);
@@ -2477,6 +2516,27 @@ struct StoredMail {
     std::string orig_addr;
     ULONG flags = 0;
 };
+
+static bool try_copy_mail(StoredMail &dst, const StoredMail &src) noexcept
+{
+    if (!tt::try_str_reserve(dst.id, src.id.size()) ||
+        !tt::try_str_reserve(dst.subject, src.subject.size()) ||
+        !tt::try_str_reserve(dst.note, src.note.size()) ||
+        !tt::try_str_reserve(dst.msg_type, src.msg_type.size()) ||
+        !tt::try_str_reserve(dst.date_recv, src.date_recv.size()) ||
+        !tt::try_str_reserve(dst.orig_name, src.orig_name.size()) ||
+        !tt::try_str_reserve(dst.orig_addr, src.orig_addr.size()))
+        return false;
+    dst.id = src.id;
+    dst.subject = src.subject;
+    dst.note = src.note;
+    dst.msg_type = src.msg_type;
+    dst.date_recv = src.date_recv;
+    dst.orig_name = src.orig_name;
+    dst.orig_addr = src.orig_addr;
+    dst.flags = src.flags;
+    return true;
+}
 
 static pthread_mutex_t g_mapi_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_mapi_init_count = 0;
@@ -3368,6 +3428,10 @@ static WINAPI ULONG tt_MAPILogon(ULONG_PTR ulUIParam, LPSTR lpszProfileName, LPS
     if (!lplhSession || !tt_mem_writable(lplhSession, sizeof(ULONG_PTR)))
         return MAPI_E_FAILURE_SIMPLE;
     pthread_mutex_lock(&g_mapi_mu);
+    if (!mapi_hash_insert_probe(g_sessions)) {
+        pthread_mutex_unlock(&g_mapi_mu);
+        return MAPI_E_INSUFFICIENT_MEMORY;
+    }
     ULONG_PTR s = g_next_session++;
     g_sessions.insert(s);
     pthread_mutex_unlock(&g_mapi_mu);
@@ -3446,8 +3510,14 @@ static WINAPI ULONG tt_MAPISaveMail(ULONG_PTR lhSession, ULONG_PTR ulUIParam, Ma
         return MAPI_E_INVALID_SESSION;
     }
     char idbuf[64];
-    snprintf(idbuf, sizeof(idbuf), "TTMAIL-%08llX", (unsigned long long)g_next_mail_id++);
-    m.id = idbuf;
+    int idlen = snprintf(idbuf, sizeof(idbuf), "TTMAIL-%08llX", (unsigned long long)g_next_mail_id);
+    if (idlen < 0 || !tt::try_str_reserve(m.id, (size_t)idlen) ||
+        !tt::try_vec_grow(g_mail_store, g_mail_store.size() + 1u)) {
+        pthread_mutex_unlock(&g_mapi_mu);
+        return MAPI_E_INSUFFICIENT_MEMORY;
+    }
+    g_next_mail_id++;
+    m.id.assign(idbuf, (size_t)idlen);
     g_mail_store.push_back(std::move(m));
     pthread_mutex_unlock(&g_mapi_mu);
     if (!tt_poke_copy(lpszMessageID, idbuf, strlen(idbuf) + 1)) {
@@ -3485,19 +3555,17 @@ static WINAPI ULONG tt_MAPIFindNext(ULONG_PTR lhSession, ULONG_PTR ulUIParam, LP
         }
         if (!found_seed) { pthread_mutex_unlock(&g_mapi_mu); return MAPI_E_NO_MESSAGES_S; }
     }
-    std::string found_id;
+    char outbuf[64] = {};
     bool found = false;
     for (size_t i = start; i < g_mail_store.size(); i++) {
         if (!mtype.empty() && g_mail_store[i].msg_type != mtype)
             continue;
-        found_id = g_mail_store[i].id;
+        snprintf(outbuf, sizeof(outbuf), "%s", g_mail_store[i].id.c_str());
         found = true;
         break;
     }
     pthread_mutex_unlock(&g_mapi_mu);
     if (!found) return MAPI_E_NO_MESSAGES_S;
-    char outbuf[64];
-    snprintf(outbuf, sizeof(outbuf), "%s", found_id.c_str());
     if (!tt_poke_copy(lpszMessageID, outbuf, strlen(outbuf) + 1))
         return MAPI_E_FAILURE_SIMPLE;
     return MAPI_SUCCESS_SUCCESS;
@@ -3518,11 +3586,16 @@ static WINAPI ULONG tt_MAPIReadMail(ULONG_PTR lhSession, ULONG_PTR ulUIParam, LP
         return MAPI_E_INVALID_SESSION;
     }
     StoredMail copy;
-    bool found = false;
+    bool found = false, oom = false;
     for (const auto &m : g_mail_store) {
-        if (m.id == msgid) { copy = m; found = true; break; }
+        if (m.id == msgid) {
+            if (!try_copy_mail(copy, m)) oom = true;
+            else found = true;
+            break;
+        }
     }
     pthread_mutex_unlock(&g_mapi_mu);
+    if (oom) return MAPI_E_INSUFFICIENT_MEMORY;
     if (!found) return MAPI_E_INVALID_MESSAGE;
     LPVOID base = nullptr;
     if (mapi_alloc_buffer(sizeof(MapiMessageA), &base) != S_OK)
@@ -3928,6 +4001,13 @@ struct MapiTableViewImpl final : IMAPITable_ {
             return MAPI_E_INVALID_PARAMETER;
         }
         pthread_mutex_lock(&mu_);
+        if (!tt::try_alloc_probe(sizeof(decltype(sinks_)::value_type) + 64u)) {
+            pthread_mutex_unlock(&mu_);
+            box.reset();
+            self_undo.end();
+            Release();
+            return MAPI_E_NOT_ENOUGH_MEMORY;
+        }
         ULONG_PTR id = next_cxn_++;
         sinks_.emplace(id, std::move(box));
         pthread_mutex_unlock(&mu_);
@@ -4014,6 +4094,10 @@ struct MapiTableViewImpl final : IMAPITable_ {
     HRESULT WINAPI CreateBookmark(ULONG *lpbk) override {
         if (!lpbk || !tt_mem_writable(lpbk, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_alloc_probe(sizeof(decltype(bookmarks_)::value_type) + 64u)) {
+            pthread_mutex_unlock(&mu_);
+            return MAPI_E_NOT_ENOUGH_MEMORY;
+        }
         ULONG bm = next_bm_++;
         bookmarks_[bm] = pos_;
         pthread_mutex_unlock(&mu_);
@@ -4163,6 +4247,11 @@ struct MapiTableDataImpl final : ITableData_ {
             old_props = rows_[(size_t)idx].props;
             rows_[(size_t)idx] = nr;
         } else {
+            if (!tt::try_vec_grow(rows_, rows_.size() + 1u)) {
+                pthread_mutex_unlock(&mu_);
+                if (nr.props) mapi_free_buffer(nr.props);
+                return MAPI_E_NOT_ENOUGH_MEMORY;
+            }
             rows_.push_back(nr);
         }
         pthread_mutex_unlock(&mu_);
@@ -4265,6 +4354,11 @@ struct MapiTableDataImpl final : ITableData_ {
         StoredRow nr;
         if (!dup_row_to_mapi(lpRow, nr)) return MAPI_E_INVALID_PARAMETER;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(rows_, rows_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            if (nr.props) mapi_free_buffer(nr.props);
+            return MAPI_E_NOT_ENOUGH_MEMORY;
+        }
         if (ulRow >= rows_.size()) rows_.push_back(nr);
         else rows_.insert(rows_.begin() + (ptrdiff_t)ulRow, nr);
         pthread_mutex_unlock(&mu_);
@@ -4376,7 +4470,12 @@ HRESULT WINAPI MapiTableViewImpl::QueryRows(LONG lRowCount, ULONG ulFlags, SRowS
     bool advance = (ulFlags & 1u) == 0; /* TBL_NOADVANCE */
     pthread_mutex_lock(&mu_);
     ULONG cur = pos_;
-    std::vector<ULONG> cols = cols_;
+    std::vector<ULONG> cols;
+    if (!tt::try_vec_grow(cols, cols_.size())) {
+        pthread_mutex_unlock(&mu_);
+        return MAPI_E_NOT_ENOUGH_MEMORY;
+    }
+    cols.assign(cols_.begin(), cols_.end());
     pthread_mutex_unlock(&mu_);
     pthread_mutex_lock(&owner_->mu_);
     ULONG total = (ULONG)owner_->rows_.size();
@@ -4391,14 +4490,17 @@ HRESULT WINAPI MapiTableViewImpl::QueryRows(LONG lRowCount, ULONG ulFlags, SRowS
         start = cur - take;
     }
     std::vector<MapiTableDataImpl::StoredRow> snap;
-    snap.reserve(take);
-    bool oom = false;
-    for (ULONG i = 0; i < take; i++) {
+    bool oom = !tt::try_vec_grow(snap, take);
+    std::vector<SPropValue> projected;
+    if (!oom && !cols.empty()) {
+        if (!tt::try_vec_grow(projected, cols.size())) oom = true;
+        else projected.resize(cols.size());
+    }
+    for (ULONG i = 0; !oom && i < take; i++) {
         const auto &r = owner_->rows_[start + i];
         MapiTableDataImpl::StoredRow nr;
         bool ok = false;
         if (!cols.empty()) {
-            std::vector<SPropValue> projected(cols.size());
             for (size_t c = 0; c < cols.size(); c++) {
                 const SPropValue *p = MapiTableDataImpl::find_in_row(r, cols[c]);
                 if (p) {
@@ -4624,8 +4726,13 @@ struct IMsgOnIStgImpl final : IMessage_ {
             props_ ? props_->alloc_more_ : mapi_alloc_more_cb,
             props_ ? props_->free_ : tt_MAPIFreeBuffer);
         if (!att) return MAPI_E_NOT_ENOUGH_MEMORY;
-        att->ref_.fetch_add(1); /* 1 ref for attaches_ map, 1 ref returned to caller */
         pthread_mutex_lock(&mu_);
+        if (!tt::try_alloc_probe(sizeof(decltype(attaches_)::value_type) + 64u)) {
+            pthread_mutex_unlock(&mu_);
+            att->Release();
+            return MAPI_E_NOT_ENOUGH_MEMORY;
+        }
+        att->ref_.fetch_add(1); /* 1 ref for attaches_ map, 1 ref returned to caller */
         ULONG num = next_att_++;
         attaches_[num] = att;
         pthread_mutex_unlock(&mu_);
@@ -5833,8 +5940,12 @@ static WINAPI LPVOID tt_FtgRegisterIdleRoutine(PFN_IDLE pfnIdle, LPVOID pvIdlePa
 {
     if (!pfnIdle) return nullptr;
     pthread_mutex_lock(&g_idle_mu);
+    if (!mapi_hash_insert_probe(g_idle_routines)) {
+        pthread_mutex_unlock(&g_idle_mu);
+        return nullptr;
+    }
     uintptr_t ftg = g_next_ftg++;
-    g_idle_routines[ftg] = MapiIdleEntry{ pfnIdle, pvIdleParam, priIdle, csecIdle, iroIdle, (iroIdle & 0x0020u) == 0 };
+    g_idle_routines.emplace(ftg, MapiIdleEntry{ pfnIdle, pvIdleParam, priIdle, csecIdle, iroIdle, (iroIdle & 0x0020u) == 0 });
     pthread_mutex_unlock(&g_idle_mu);
     return (LPVOID)ftg;
 }
@@ -5918,9 +6029,15 @@ static WINAPI SCODE tt_OpenIMsgSession(void *lpMalloc, ULONG ulFlags, void **lpp
     if (ulFlags != 0) return MAPI_E_UNKNOWN_FLAGS;
     MapiMsgSession *s = new (std::nothrow) MapiMsgSession();
     if (!s) return MAPI_E_NOT_ENOUGH_MEMORY;
-    pthread_mutex_lock(&g_imsg_mu);
-    g_imsg_sessions.insert(s);
-    pthread_mutex_unlock(&g_imsg_mu);
+    bool tracked = false;
+    {
+        tt::ScopedLock lk(g_imsg_mu);
+        if (mapi_hash_insert_probe(g_imsg_sessions)) {
+            g_imsg_sessions.insert(s);
+            tracked = true;
+        }
+    }
+    if (!tracked) { delete s; return MAPI_E_NOT_ENOUGH_MEMORY; }
     void *sout = s;
     if (!tt_poke_copy(lppMsgSess, &sout, sizeof sout)) {
         tt_CloseIMsgSession(sout);
@@ -5985,10 +6102,30 @@ static WINAPI HRESULT tt_SetAttribIMsgOnIStg(LPVOID lpObject, SPropTagArray *lpP
             !tt_peek_copy(attrs.data(), lpPropAttrs->aPropAttr, bytes))
             return MAPI_E_INVALID_PARAMETER;
     }
-    pthread_mutex_lock(&g_imsg_mu);
-    auto &mp = g_imsg_attrs[lpObject];
-    for (ULONG i = 0; i < c; i++) mp[PROP_ID(tags[i])] = attrs[i];
-    pthread_mutex_unlock(&g_imsg_mu);
+    {
+        tt::ScopedLock lk(g_imsg_mu);
+        auto oit = g_imsg_attrs.find(lpObject);
+        bool created_outer = false;
+        if (oit == g_imsg_attrs.end()) {
+            if (!mapi_hash_insert_probe(g_imsg_attrs)) return MAPI_E_NOT_ENOUGH_MEMORY;
+            oit = g_imsg_attrs.emplace(lpObject, std::unordered_map<ULONG, ULONG>{}).first;
+            created_outer = true;
+        }
+        auto &mp = oit->second;
+        for (ULONG i = 0; i < c; i++) {
+            ULONG id = PROP_ID(tags[i]);
+            auto pit = mp.find(id);
+            if (pit != mp.end()) {
+                pit->second = attrs[i];
+            } else {
+                if (!mapi_hash_insert_probe(mp)) {
+                    if (created_outer && mp.empty()) g_imsg_attrs.erase(oit);
+                    return MAPI_E_NOT_ENOUGH_MEMORY;
+                }
+                mp.emplace(id, attrs[i]);
+            }
+        }
+    }
     return S_OK;
 }
 
@@ -6303,16 +6440,25 @@ static WINAPI ULONG tt_BMAPIReadMail(ULONG_PTR *lplMsg, ULONG *lpnRecips, ULONG 
         return MAPI_E_INVALID_SESSION;
     }
     StoredMail copy;
-    bool found = false;
+    bool found = false, oom = false;
     for (const auto &m : g_mail_store) {
-        if (m.id == msgid) { copy = m; found = true; break; }
+        if (m.id == msgid) {
+            if (!try_copy_mail(copy, m)) oom = true;
+            else found = true;
+            break;
+        }
     }
     ULONG_PTR h = 0;
     if (found) {
-        h = g_next_bmapi_handle++;
-        g_bmapi_reads[h] = std::move(copy);
+        if (!mapi_hash_insert_probe(g_bmapi_reads)) {
+            oom = true;
+        } else {
+            h = g_next_bmapi_handle++;
+            g_bmapi_reads.emplace(h, std::move(copy));
+        }
     }
     pthread_mutex_unlock(&g_mapi_mu);
+    if (oom) return MAPI_E_INSUFFICIENT_MEMORY;
     if (!found) return MAPI_E_INVALID_MESSAGE;
     if (!tt_poke_copy(lplMsg, &h, sizeof h)) {
         pthread_mutex_lock(&g_mapi_mu);
@@ -6393,6 +6539,10 @@ static WINAPI ULONG tt_cmc_logon(LPSTR service, LPSTR user, LPSTR password, LPST
     if (!session || !tt_poke_copy(session, &zero, sizeof zero)) return CMC_E_INVALID_PARAM_CODE;
     if (version > 100u) return CMC_E_UNSUPPORTED_VERSION;
     pthread_mutex_lock(&g_mapi_mu);
+    if (!mapi_hash_insert_probe(g_sessions)) {
+        pthread_mutex_unlock(&g_mapi_mu);
+        return CMC_E_INSUFFICIENT_MEM;
+    }
     ULONG_PTR s = g_next_session++;
     g_sessions.insert(s);
     pthread_mutex_unlock(&g_mapi_mu);
@@ -6435,11 +6585,18 @@ static WINAPI ULONG tt_cmc_list(ULONG session, LPSTR msg_type, ULONG flags, CMC_
     std::vector<StoredMail> matches;
     pthread_mutex_lock(&g_mapi_mu);
     if (!g_sessions.count((ULONG_PTR)session)) { pthread_mutex_unlock(&g_mapi_mu); return CMC_E_INVALID_SESSION_CODE; }
+    bool oom = false;
     for (const auto &m : g_mail_store) {
         if (!mtype.empty() && m.msg_type != mtype) continue;
-        matches.push_back(m);
+        StoredMail copy;
+        if (!try_copy_mail(copy, m) || !tt::try_vec_grow(matches, matches.size() + 1u)) {
+            oom = true;
+            break;
+        }
+        matches.push_back(std::move(copy));
     }
     pthread_mutex_unlock(&g_mapi_mu);
+    if (oom) return CMC_E_INSUFFICIENT_MEM;
     ULONG want = (*count && *count < matches.size()) ? *count : (ULONG)matches.size();
     *count = want;
     if (count_only || want == 0) return CMC_SUCCESS_CODE;
@@ -6479,13 +6636,18 @@ static WINAPI ULONG tt_cmc_read(ULONG session, CMC_counted_string_ *msg_ref, ULO
     if (idlen == 0 || idlen > 256 || !tt_mem_readable(msg_ref->string, idlen)) return CMC_E_INVALID_MSG_REF;
     std::string id(msg_ref->string, idlen);
     StoredMail copy;
-    bool found = false;
+    bool found = false, oom = false;
     pthread_mutex_lock(&g_mapi_mu);
     if (!g_sessions.count((ULONG_PTR)session)) { pthread_mutex_unlock(&g_mapi_mu); return CMC_E_INVALID_SESSION_CODE; }
     for (const auto &m : g_mail_store) {
-        if (m.id == id) { copy = m; found = true; break; }
+        if (m.id == id) {
+            if (!try_copy_mail(copy, m)) oom = true;
+            else found = true;
+            break;
+        }
     }
     pthread_mutex_unlock(&g_mapi_mu);
+    if (oom) return CMC_E_INSUFFICIENT_MEM;
     if (!found) return CMC_E_INVALID_MSG_REF;
     LPVOID base = nullptr;
     if (mapi_alloc_buffer(sizeof(CMC_message_), &base) != S_OK) return CMC_E_INSUFFICIENT_MEM;

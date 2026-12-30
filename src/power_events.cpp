@@ -4,6 +4,7 @@
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
 #include "util/sent_messages.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <atomic>
@@ -118,7 +119,8 @@ WINAPI DWORD tell(void *)
             teller = tt_current();
             ev = events.front();
             events.erase(events.begin());
-            list = listeners;
+            if (tt::try_vec_grow(list, listeners.size()))
+                list.assign(listeners.begin(), listeners.end());
         }
         if (ev.only) {   /* "soon after the return" (recorded): a program expects to have the handle by then */
             struct timespec ts = { 0, 10 * 1000000 };
@@ -138,6 +140,7 @@ uint32_t queue(ULONG pbt, uint32_t only, const uint8_t *guid)
     if (guid) memcpy(ev.guid, guid, 16);
     {
         tt::ScopedLock l(lock);
+        if (!tt::try_vec_grow(events, events.size() + 1u)) return 0;
         ev.number = ++last_number;
         events.push_back(ev);
         if (teller_on) return ev.number;
@@ -156,6 +159,7 @@ uint32_t tt_power_new_id()
 {
     tt::NoSuspend region;
     tt::ScopedLock l(lock);
+    if (!tt::try_vec_grow(listeners, listeners.size() + 1u)) return 0;
     static uint32_t last;
     if (!++last) last = 1;   /* (0: no listener) */
     listeners.push_back({ last, false, {}, nullptr, nullptr, {} });   /* (hears nothing: no setting, no recipient) */

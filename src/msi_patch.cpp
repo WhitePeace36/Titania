@@ -1357,6 +1357,18 @@ static std::vector<uint32_t> valid_transforms(Database *db, const PatchFile &pf)
     return out;
 }
 
+template <typename M>
+static inline bool msi_hash_insert_probe(const M &m, size_t extra = 0) noexcept
+{
+    size_t bc = m.bucket_count();
+    size_t nb = (m.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
+    size_t rehash_b = 0, node_b = 0, need = 0;
+    return !__builtin_mul_overflow(nb, 3u * sizeof(void *), &rehash_b) &&
+           !__builtin_add_overflow(sizeof(typename M::value_type) + 64u, extra, &node_b) &&
+           !__builtin_add_overflow(rehash_b, node_b, &need) &&
+           tt::try_alloc_probe(need);
+}
+
 UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>> &cl)
 {
     Database *db = p->db.get();
@@ -1410,7 +1422,11 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
     std::unordered_set<ustr> remove_set;
     for (ustr &x : remove) {
         if (!valid_guid(x)) { PatchFile pf; if (!patch_open(x, pf)) x = pf.code; }
-        remove_set.insert(norm_code(x));
+        ustr nx = norm_code(x);
+        if (!remove_set.count(nx)) {
+            if (!msi_hash_insert_probe(remove_set)) return ERROR_NOT_ENOUGH_MEMORY;
+            remove_set.insert(std::move(nx));
+        }
     }
     using Ver4 = std::array<unsigned, 4>;
     struct SeqEntry { ustr family; Ver4 ver; int attrs; };
@@ -1425,25 +1441,38 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
             Cand c{ kv.second, true, {}, {}, 1 };
             UINT r = patch_open(kv.second, c.pf);
             if (drop) {
-                p->patches_removed.push_back(kv.first);
+                if (!tt::try_vec_grow(p->patches_removed, p->patches_removed.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+                p->patches_removed.push_back(std::move(kv.first));
                 changed = true;
-                if (!r) { std::vector<uint32_t> v = valid_transforms(db, c.pf); removed.push_back({ c.pf, v }); }
+                if (!r) {
+                    std::vector<uint32_t> v = valid_transforms(db, c.pf);
+                    if (!tt::try_vec_grow(removed, removed.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+                    removed.push_back({ std::move(c.pf), std::move(v) });
+                }
                 continue;
             }
             if (r) { p->log("Registered patch %s cannot be applied (%u)", u8(kv.first).c_str(), r); return r; }
-            seen_codes.insert(norm_code(c.pf.code));
+            ustr nc = norm_code(c.pf.code);
+            if (!seen_codes.count(nc) && !msi_hash_insert_probe(seen_codes)) return ERROR_NOT_ENOUGH_MEMORY;
+            if (!tt::try_vec_grow(cands, cands.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+            seen_codes.insert(std::move(nc));
             cands.push_back(std::move(c));
         }
     for (auto &path : split_semicolons(cl_value(cl, "PATCH"))) {
         Cand c{ (path.size() > 1 && (path[1] == u':' || path[0] == u'\\')) ? path : dir + path, false, {}, {}, 1 };
         if (UINT r = patch_open(c.path, c.pf)) { p->log("Patch %s: cannot be opened (%u)", u8(c.path).c_str(), r); return r; }
         if (!targets(c.pf, pc)) { p->log("Patch %s (%s) does not target %s", u8(c.path).c_str(), u8(c.pf.code).c_str(), u8(pc).c_str()); return E_PATCH_TARGET_NOT_FOUND; }
-        if (seen_codes.insert(norm_code(c.pf.code)).second) cands.push_back(std::move(c));
+        ustr nc = norm_code(c.pf.code);
+        if (!seen_codes.count(nc)) {
+            if (!msi_hash_insert_probe(seen_codes) || !tt::try_vec_grow(cands, cands.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+            seen_codes.insert(std::move(nc));
+            cands.push_back(std::move(c));
+        }
         changed = true;
     }
     for (auto &c : cands) {
         auto raw = patch_sequence(c.pf, pc);
-        c.seq.reserve(raw.size());
+        if (!tt::try_vec_grow(c.seq, raw.size())) return ERROR_NOT_ENOUGH_MEMORY;
         for (auto &s : raw) {
             Ver4 v;
             version_parts(s.seq, v.data());
@@ -1478,7 +1507,9 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
         if (a->prio > b->prio) { a->r = self(self, a->r, b); pull(a); a->p = nullptr; return a; }
         b->l = self(self, a, b->l); pull(b); b->p = nullptr; return b;
     };
-    std::vector<OrderNode> nodes(cands.size());
+    std::vector<OrderNode> nodes;
+    if (!tt::try_vec_grow(nodes, cands.size())) return ERROR_NOT_ENOUGH_MEMORY;
+    nodes.resize(cands.size());
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
     for (auto &nd : nodes) { rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27; nd.prio = (uint32_t)((rng * 0x2545F4914F6CDD1DULL) >> 32); }
     OrderNode *root = nullptr;
@@ -1499,11 +1530,22 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
         root = merge_treap(merge_treap, merge_treap(merge_treap, L, &nodes[i]), R);
         OrderNode *nd = &nodes[i];
         for (const auto &a : cands[i].seq) {
-            auto &fm = fam_frontier[a.family];
+            auto fit = fam_frontier.find(a.family);
+            if (fit == fam_frontier.end()) {
+                size_t kbytes = 0;
+                if (__builtin_mul_overflow(a.family.size() + 1u, sizeof(char16_t), &kbytes) ||
+                    !msi_hash_insert_probe(fam_frontier, kbytes))
+                    return ERROR_NOT_ENOUGH_MEMORY;
+                fit = fam_frontier.emplace(a.family, std::map<Ver4, OrderNode *>{}).first;
+            }
+            auto &fm = fit->second;
             auto it = fm.lower_bound(a.ver);
             if (it != fm.end() && rank_of(it->second) <= at) continue;
             if (it != fm.end() && it->first == a.ver) it->second = nd;
-            else it = fm.emplace_hint(it, a.ver, nd);
+            else {
+                if (!tt::try_alloc_probe(sizeof(std::pair<const Ver4, OrderNode *>) + 64u)) return ERROR_NOT_ENOUGH_MEMORY;
+                it = fm.emplace_hint(it, a.ver, nd);
+            }
             while (it != fm.begin()) {
                 auto prev = std::prev(it);
                 if (rank_of(prev->second) >= at) fm.erase(prev);
@@ -1512,10 +1554,14 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
         }
     }
     std::vector<size_t> order;
-    order.reserve(cands.size());
+    if (!tt::try_vec_grow(order, cands.size())) return ERROR_NOT_ENOUGH_MEMORY;
     std::vector<const OrderNode *> stk;
     for (const OrderNode *cur = root; cur || !stk.empty(); ) {
-        while (cur) { stk.push_back(cur); cur = cur->l; }
+        while (cur) {
+            if (!tt::try_vec_grow(stk, stk.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+            stk.push_back(cur);
+            cur = cur->l;
+        }
         cur = stk.back(); stk.pop_back();
         order.push_back((size_t)(cur - nodes.data()));
         cur = cur->r;
@@ -1530,7 +1576,15 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
     for (size_t yi = 0; yi < cands.size(); yi++) {
         for (const auto &b : cands[yi].seq) {
             if (!(b.attrs & 1)) continue;
-            auto &fs = fam_sup[b.family];
+            auto fit = fam_sup.find(b.family);
+            if (fit == fam_sup.end()) {
+                size_t kbytes = 0;
+                if (__builtin_mul_overflow(b.family.size() + 1u, sizeof(char16_t), &kbytes) ||
+                    !msi_hash_insert_probe(fam_sup, kbytes))
+                    return ERROR_NOT_ENOUGH_MEMORY;
+                fit = fam_sup.emplace(b.family, FamSup{}).first;
+            }
+            auto &fs = fit->second;
             if (!fs.has_best) {
                 fs.has_best = true; fs.best_ver = b.ver; fs.best_owner = yi;
             } else if (yi == fs.best_owner) {
@@ -1558,8 +1612,16 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
         if (all) x.state = 2;
     }
     std::unordered_map<ustr, std::vector<size_t>> code_map;
-    code_map.reserve(cands.size());
-    for (size_t xi = 0; xi < cands.size(); xi++) code_map[norm_code(cands[xi].pf.code)].push_back(xi);
+    for (size_t xi = 0; xi < cands.size(); xi++) {
+        ustr nc = norm_code(cands[xi].pf.code);
+        auto cit = code_map.find(nc);
+        if (cit == code_map.end()) {
+            if (!msi_hash_insert_probe(code_map)) return ERROR_NOT_ENOUGH_MEMORY;
+            cit = code_map.emplace(std::move(nc), std::vector<size_t>{}).first;
+        }
+        if (!tt::try_vec_grow(cit->second, cit->second.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+        cit->second.push_back(xi);
+    }
     for (size_t yi = 0; yi < cands.size(); yi++) {
         if (cands[yi].state != 1 || !cands[yi].seq.empty()) continue;
         for (auto &code : obsoleted_codes(cands[yi].pf.obsoletes)) {
@@ -1582,7 +1644,8 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
         pi.state = c.state;
         patch_metadata(c.pf, pi);
         p->log("Patch %s %s", u8(c.pf.code).c_str(), c.state == 2 ? "superseded" : "obsoleted");
-        p->patches.push_back(pi);
+        if (!tt::try_vec_grow(p->patches, p->patches.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+        p->patches.push_back(std::move(pi));
     }
     /* removed patches: the files they changed are written again whatever their version (the patched file is
      * newer), the files and components only they added go (Bug: removal kept versioned files patched and left
@@ -1593,28 +1656,56 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
             std::string why;
             if (transform_apply(db, rm.first.db->stg, si, 0x3F, nullptr, why, false, &ds)) p->log("Patch %s: %s", u8(rm.first.code).c_str(), why.c_str());
         }
-        for (auto &k : ds.changed_files) p->revert_files.insert(k);
+        for (auto &k : ds.changed_files) {
+            if (!p->revert_files.count(k)) {
+                size_t kb = 0, need = 0;
+                if (__builtin_mul_overflow(k.size() + 1u, sizeof(char16_t), &kb) ||
+                    __builtin_add_overflow(sizeof(ustr) + 64u, kb, &need) ||
+                    !tt::try_alloc_probe(need))
+                    return ERROR_NOT_ENOUGH_MEMORY;
+                p->revert_files.insert(k);
+            }
+        }
         for (int pass = 0; pass < 2; pass++)    /* components before their files */
             for (auto &a : ds.added) {
                 if ((a.first == u"Component") != (pass == 0)) continue;
                 Table *t = db->table(a.first);
                 std::vector<Field> keys;
-                for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) keys.push_back(a.second[c]);
+                for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) {
+                    if (!tt::try_vec_grow(keys, keys.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+                    keys.push_back(a.second[c]);
+                }
                 if (keys.empty() || t->find(keys)) continue;
                 auto row = tt::try_make_shared<Row>();
-                if (!row) return ERROR_NOT_ENOUGH_MEMORY;
+                if (!row || !tt::try_vec_grow(row->v, a.second.size())) return ERROR_NOT_ENOUGH_MEMORY;
                 row->v = a.second;
                 t->add_row(row);
-                if (pass == 0) p->patch_gone_comps.insert(keys[0].str());
-                else {
+                auto insert_set = [](std::set<ustr> &dst, const ustr &val) -> bool {
+                    if (dst.count(val)) return true;
+                    size_t kb = 0, need = 0;
+                    if (__builtin_mul_overflow(val.size() + 1u, sizeof(char16_t), &kb) ||
+                        __builtin_add_overflow(sizeof(ustr) + 64u, kb, &need) ||
+                        !tt::try_alloc_probe(need))
+                        return false;
+                    dst.insert(val);
+                    return true;
+                };
+                if (pass == 0) {
+                    if (!insert_set(p->patch_gone_comps, keys[0].str())) return ERROR_NOT_ENOUGH_MEMORY;
+                } else {
                     int cc = t->col(u"Component_");
-                    if (cc < 0 || !p->patch_gone_comps.count(row->v[cc].str())) p->patch_gone_files.insert(keys[0].str());
+                    if (cc < 0 || !p->patch_gone_comps.count(row->v[cc].str())) {
+                        if (!insert_set(p->patch_gone_files, keys[0].str())) return ERROR_NOT_ENOUGH_MEMORY;
+                    }
                 }
                 p->log("Patch %s: %s %s goes with it", u8(rm.first.code).c_str(), u8(a.first).c_str(), u8(keys[0].str()).c_str());
             }
     }
     /* a patch for an installed product reinstalls it */
-    if (installed && changed && cl_value(cl, "REINSTALL").empty() && cl_value(cl, "REMOVE").empty()) cl.push_back({ u"REINSTALL", u"ALL" });
+    if (installed && changed && cl_value(cl, "REINSTALL").empty() && cl_value(cl, "REMOVE").empty()) {
+        if (!tt::try_vec_grow(cl, cl.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+        cl.push_back({ u"REINSTALL", u"ALL" });
+    }
     return ERROR_SUCCESS;
 }
 

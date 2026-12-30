@@ -2354,6 +2354,7 @@ void verdict_remember(const unsigned char key[32], unsigned g, uint64_t ts)
     uint64_t now = verdict_now_ms();
     for (auto &v : *verdicts) if (!memcmp(v.key, key, 32)) { v.gen = g; v.at = now; v.ts = ts; return; }
     if (verdicts->size() >= 256) verdicts->erase(verdicts->begin());
+    if (!tt::try_vec_grow(*verdicts, verdicts->size() + 1u)) return;
     verdict_entry v; memcpy(v.key, key, 32); v.gen = g; v.at = now; v.ts = ts;
     verdicts->push_back(v);
 }
@@ -3051,12 +3052,17 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
         s->sig_state.fNoMoreSigs = (verified_idx >= s->sig_state.cSecondarySigs) ? TRUE : FALSE;
         s->pSigState = &s->sig_state;
     }
+    bool tracked = false;
     {
         tt::ScopedLock lk(wvt_lock);
         alignas(std::vector<wvt_state *>) static unsigned char buf[sizeof(std::vector<wvt_state *>)];
         if (!wvt_states) wvt_states = new (buf) std::vector<wvt_state *>();
-        wvt_states->push_back(s);
+        if (tt::try_vec_grow(*wvt_states, wvt_states->size() + 1u)) {
+            wvt_states->push_back(s);
+            tracked = true;
+        }
     }
+    if (!tracked) { wvt_destroy(s); return nullptr; }
     return s;
 }
 wvt_state *wvt_make(HWND hwnd, Bytes f, void *data, const GUID *action,
@@ -3141,12 +3147,17 @@ wvt_state *wvt_make_from_cert(HWND hwnd, const CERT_CONTEXT *cert, void *extra_s
             s->pd.pasSigners = sgnr;
         }
     }
+    bool tracked = false;
     {
         tt::ScopedLock lk(wvt_lock);
         alignas(std::vector<wvt_state *>) static unsigned char buf[sizeof(std::vector<wvt_state *>)];
         if (!wvt_states) wvt_states = new (buf) std::vector<wvt_state *>();
-        wvt_states->push_back(s);
+        if (tt::try_vec_grow(*wvt_states, wvt_states->size() + 1u)) {
+            wvt_states->push_back(s);
+            tracked = true;
+        }
     }
+    if (!tracked) { wvt_destroy(s); return nullptr; }
     return s;
 }
 struct WINTRUST_CERT_INFO_ {

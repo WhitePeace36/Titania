@@ -393,6 +393,13 @@ static std::shared_ptr<IniEntry> get_or_create_entry(const std::string &key)
         else ini_cache.erase(victim);
     }
     if (nh) {
+        size_t bc = ini_cache.bucket_count();
+        if (ini_cache.size() + 1u >= bc) {
+            size_t nb = bc > 16u ? bc : 16u;
+            size_t rehash_b = 0;
+            if (!tt::checked_mul(nb, 3u * sizeof(void *), &rehash_b) || !tt::try_alloc_probe(rehash_b))
+                return nullptr;
+        }
         nh.key() = std::move(key_copy);
         nh.mapped() = e;
         auto ins = ini_cache.insert(std::move(nh));
@@ -879,7 +886,15 @@ bool open_ini_map(const ws &file, RegKey &out)
         tt::ScopedWrLock wr(ini_rwlock);
         if (ini_unmapped_gen != gen || ini_unmapped.size() >= INI_CACHE_MAX) ini_unmapped.clear();
         ini_unmapped_gen = gen;
-        ini_unmapped.insert(std::move(base));
+        if (!ini_unmapped.count(base)) {
+            size_t bc = ini_unmapped.bucket_count();
+            size_t nb = (ini_unmapped.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
+            size_t rehash_b = 0, need = 0;
+            if (tt::checked_mul(nb, 3u * sizeof(void *), &rehash_b) &&
+                tt::checked_add(rehash_b, sizeof(decltype(ini_unmapped)::value_type) + 64u, &need) &&
+                tt::try_alloc_probe(need))
+                ini_unmapped.insert(std::move(base));
+        }
     }
     return e == 0;
 }
